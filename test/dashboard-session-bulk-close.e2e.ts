@@ -10,8 +10,12 @@ describe('Dashboard bulk session close in Chromium', () => {
   let page: Page;
   let script: string;
   const requests: string[] = [];
+  const controlledBodies: Array<Record<string, unknown>> = [];
   let failedReply: 'unavailable' | 'invalid' | 'acknowledged';
   let holdUnsettledReply: Promise<void> | undefined;
+  // Stands in for the WeCom controlled-plane generation the server derives live
+  // (src/dashboard/wecom/sessions.ts compares body.expectedGeneration to it).
+  let controlledGeneration = 'A';
 
   beforeAll(async () => {
     const result = await build({
@@ -29,9 +33,13 @@ describe('Dashboard bulk session close in Chromium', () => {
           { sessionId: 'settled', title: 'Release notes', status: 'idle', cliId: 'codex', larkAppId: 'cli_fixture' },
           { sessionId: 'unsettled', title: 'Production checklist', status: 'idle', cliId: 'codex', larkAppId: 'cli_fixture' },
           { sessionId: 'untouched', title: 'Follow-up work', status: 'idle', cliId: 'codex', larkAppId: 'cli_fixture' },
+          { sessionId: 'controlled', title: 'Controlled WeCom session', status: 'idle', provider: 'wecom', cliId: 'wecom-gateway', larkAppId: 'cli_fixture', controlGeneration: 'A', capabilities: { close: true } },
+          { sessionId: 'caplost', title: 'Capability flip row', status: 'idle', cliId: 'codex', larkAppId: 'cli_fixture', capabilities: { close: true } },
         ]);
         renderSessionsPage(document.getElementById('root'));
         window.observeSessionClose = sessionId => store.applySse('session.update', { sessionId, patch: { status: 'closed' } });
+        window.observeSessionPatch = (sessionId, patch) => store.applySse('session.update', { sessionId, patch });
+        window.removeSessionRow = sessionId => { store.sessions.delete(sessionId); store.emit(); };
         createRoot(document.getElementById('dialogs')).render(
           createElement('div', null, createElement(ConfirmModalRoot), createElement(ToastStack))
         );
@@ -47,7 +55,9 @@ describe('Dashboard bulk session close in Chromium', () => {
   beforeEach(async () => {
     await page?.close();
     requests.length = 0;
+    controlledBodies.length = 0;
     failedReply = 'unavailable';
+    controlledGeneration = 'A';
     page = await browser.newPage({ viewport: { width: 1280, height: 850 } });
     await page.route(`${ORIGIN}/**`, async route => {
       const path = new URL(route.request().url()).pathname;
@@ -56,11 +66,22 @@ describe('Dashboard bulk session close in Chromium', () => {
         body: '<link rel="stylesheet" href="/style.css"><div id="root"></div><div id="dialogs"></div><script type="module" src="/entry.js"></script>',
       });
       if (path === '/entry.js') return route.fulfill({ contentType: 'text/javascript', body: script });
-      if (path === '/style.css') return route.fulfill({
-        contentType: 'text/css', body: ['design-tokens.css', 'style.css'].map(name => readFileSync(`src/dashboard/web/${name}`, 'utf8')).join('\n'),
-      });
+      if (path === '/style.css') {
+        // 非文本断言：这两个 CSS 文件只作为浏览器样式夹具原样下发，用例不断言其文本内容。
+        const css = ['design-tokens.css', 'style.css'].map(name => readFileSync(`src/dashboard/web/${name}`, 'utf8')).join('\n');
+        return route.fulfill({ contentType: 'text/css', body: css });
+      }
       if (path.endsWith('/close')) {
         requests.push(path);
+        if (path.includes('/controlled/')) {
+          const body = (route.request().postDataJSON() ?? {}) as Record<string, unknown>;
+          controlledBodies.push(body);
+          // Mirror src/dashboard/wecom/sessions.ts:501: a stale expectedGeneration is rejected.
+          if (body.expectedGeneration !== controlledGeneration) {
+            return route.fulfill({ status: 409, json: { ok: false, error: 'wecom_stale_session_generation' } });
+          }
+          return route.fulfill({ json: { ok: true } });
+        }
         if (path.includes('/unsettled/')) await holdUnsettledReply;
         if (path.includes('/unsettled/') && failedReply === 'unavailable') return route.fulfill({ status: 503, json: { ok: false } });
         if (path.includes('/unsettled/') && failedReply === 'invalid') return route.fulfill({ status: 200, contentType: 'text/html', body: '<p>Proxy error</p>' });
@@ -82,6 +103,18 @@ describe('Dashboard bulk session close in Chromium', () => {
   async function observeClose(sessionId: string): Promise<void> {
     await page.evaluate(sessionId => {
       (window as unknown as { observeSessionClose(id: string): void }).observeSessionClose(sessionId);
+    }, sessionId);
+  }
+
+  async function observePatch(sessionId: string, patch: Record<string, unknown>): Promise<void> {
+    await page.evaluate(({ id, patch }) => {
+      (window as unknown as { observeSessionPatch(id: string, patch: Record<string, unknown>): void }).observeSessionPatch(id, patch);
+    }, { id: sessionId, patch });
+  }
+
+  async function removeSessionRow(sessionId: string): Promise<void> {
+    await page.evaluate(id => {
+      (window as unknown as { removeSessionRow(id: string): void }).removeSessionRow(id);
     }, sessionId);
   }
 
@@ -140,5 +173,59 @@ describe('Dashboard bulk session close in Chromium', () => {
       releaseReply();
       holdUnsettledReply = undefined;
     }
+  });
+
+  it('sends the confirmed generation for controlled rows and keeps the stale-write fence on retry', async () => {
+    await selection('Controlled WeCom session').check();
+    await page.locator('#bulk-close').click();
+    // The controlled session advances to a new generation while the confirm is open.
+    await observePatch('controlled', { controlGeneration: 'B' });
+    controlledGeneration = 'B';
+    await page.getByRole('button', { name: '确认', exact: true }).click();
+    // The request must carry the generation the user confirmed (A), not the live B.
+    await expect.poll(() => controlledBodies.length).toBe(1);
+    expect(controlledBodies[0]?.expectedGeneration).toBe('A');
+    // The fence rejects the stale generation exactly like src/dashboard/wecom/sessions.ts.
+    await page.locator('.toast-item-error').waitFor();
+    expect(await selection('Controlled WeCom session').isChecked()).toBe(true);
+    // A fresh retry snapshots the current generation B; the fence accepts and the row closes.
+    await closeSelection();
+    await page.locator('#bulk-bar').waitFor({ state: 'hidden' });
+    expect(controlledBodies.map(body => body.expectedGeneration)).toEqual(['A', 'B']);
+    expect(await selection('Controlled WeCom session').isChecked()).toBe(false);
+  });
+
+  it('prunes a selection that lost close capability so a failed row stays retryable', async () => {
+    await selection('Capability flip row').check();
+    await selection('Production checklist').check();
+    await page.locator('#bulk-close').click();
+    // One selected row loses the server-declared close capability while the confirm is open.
+    await observePatch('caplost', { capabilities: { close: false } });
+    await page.getByRole('button', { name: '确认', exact: true }).click();
+    await page.locator('.toast-item-error').waitFor();
+    // The capability-lost row is removed from the close selection; the 503 row stays checked.
+    expect(await selection('Capability flip row').isChecked()).toBe(false);
+    expect(await selection('Production checklist').isChecked()).toBe(true);
+    // The bulk close button must stay rendered for the remaining retryable row.
+    await page.locator('#bulk-close').waitFor({ state: 'visible' });
+    expect(requests.filter(path => path.includes('/caplost/'))).toHaveLength(0);
+    expect(requests.filter(path => path.includes('/unsettled/'))).toHaveLength(1);
+    // Retry resends only the failed row and succeeds.
+    failedReply = 'acknowledged';
+    await closeSelection();
+    await page.locator('#bulk-bar').waitFor({ state: 'hidden' });
+    expect(requests.filter(path => path.includes('/unsettled/'))).toHaveLength(2);
+    expect(requests.filter(path => path.includes('/caplost/'))).toHaveLength(0);
+    expect(await selection('Production checklist').isChecked()).toBe(false);
+  });
+
+  it('does not count a selected row that vanished from the store as unconfirmed', async () => {
+    await selection('Follow-up work').check();
+    await page.locator('#bulk-close').click();
+    await removeSessionRow('untouched');
+    await page.getByRole('button', { name: '确认', exact: true }).click();
+    await page.locator('#bulk-bar').waitFor({ state: 'hidden' });
+    expect(requests).toEqual([]);
+    expect(await page.locator('.toast-item-error').count()).toBe(0);
   });
 });

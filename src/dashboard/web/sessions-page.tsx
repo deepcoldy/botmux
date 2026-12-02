@@ -2752,12 +2752,20 @@ export function SessionsPage(): React.JSX.Element {
   }, [openTerminalModal]);
 
   const runBulkClose = useCallback(async (): Promise<void> => {
-    const ids = selectedRows.filter(row => sessionSupports(row, 'close')).map(row => row.sessionId);
+    // Snapshot the rows the user confirmed against. Mutation options for
+    // controlled platforms carry the row's controlGeneration, and the server
+    // rejects a stale generation: the request must use the generation present
+    // when the batch started, not a newer one that arrives while the confirm
+    // modal is open. Live store rows are used only for the closed/capability
+    // gates inside the worker.
+    const targets = selectedRows.filter(row => sessionSupports(row, 'close'));
+    const ids = targets.map(row => row.sessionId);
     if (ids.length === 0) return;
     if (!await confirm({ title: '关闭会话', message: t('sessions.closeBulkConfirm', { count: ids.length }), danger: true })) return;
     setBulkCloseProgress({ done: 0, total: ids.length });
     let done = 0;
     const confirmed = new Set<string>();
+    const snapshotById = new Map(targets.map(row => [row.sessionId, row]));
     // Counted separately: a residual is NOT a failure (the row closed) but must
     // never be folded into the silent success total.
     const residualIds: string[] = [];
@@ -2767,9 +2775,10 @@ export function SessionsPage(): React.JSX.Element {
       while (queue.length) {
         const sid = queue.shift()!;
         try {
-          const row = store.sessions.get(sid);
-          if (!row || row.status === 'closed' || !sessionSupports(row, 'close')) continue;
-          const r = await fetch(`/api/sessions/${encodeURIComponent(sid)}/close`, { method: 'POST', ...providerMutationOptions(row) });
+          const live = store.sessions.get(sid);
+          if (!live || live.status === 'closed' || !sessionSupports(live, 'close')) continue;
+          const snapshot = snapshotById.get(sid) ?? live;
+          const r = await fetch(`/api/sessions/${encodeURIComponent(sid)}/close`, { method: 'POST', ...providerMutationOptions(snapshot) });
           const body = await r.json().catch(() => null);
           if (r.ok && body?.ok === true) {
             confirmed.add(sid);
@@ -2788,9 +2797,18 @@ export function SessionsPage(): React.JSX.Element {
     }
     await Promise.all(Array.from({ length: Math.min(6, ids.length) }, () => worker()));
     setBulkCloseProgress(null);
-    setSelected(prev => new Set([...prev].filter(id => !confirmed.has(id))));
+    // A failed row stays selected only while it is still a retryable close
+    // target: present in the store, open and still declaring close support.
+    // Rows that closed, vanished or lost the capability mid-batch are pruned
+    // here so they cannot flip canClose=false and hide the bulk-close button
+    // that retries the rows which actually failed.
+    const isRetryableClose = (id: string): boolean => {
+      const row = store.sessions.get(id);
+      return !!row && row.status !== 'closed' && sessionSupports(row, 'close');
+    };
+    setSelected(prev => new Set([...prev].filter(id => !confirmed.has(id) && isRetryableClose(id))));
     refresh();
-    const unconfirmed = ids.filter(id => !confirmed.has(id) && store.sessions.get(id)?.status !== 'closed').length;
+    const unconfirmed = ids.filter(id => !confirmed.has(id) && isRetryableClose(id)).length;
     if (unconfirmed > 0) toast(t('sessions.closeBulkUnconfirmed', { count: unconfirmed, total: ids.length }), { kind: 'error' });
     if (archiveErrors.length) toast(t('sessions.codexArchiveFailed', { count: archiveErrors.length, detail: archiveErrors.join(', ') }), { kind: 'warning' });
     if (residualIds.length > 0) {
