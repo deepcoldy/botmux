@@ -542,9 +542,8 @@ function buildPreamble(): string {
     '- 你的最终回复文本会被自动捕获并发送到群里，不要执行 botmux send 或任何发消息命令。',
     '- 每轮任务结束时必须给出最终回复，明确成功、失败或待确认；部署成功必须有实际观测依据，未经核实不得宣称成功。',
     `- ${t('ai.followup.feishu_safe_emphasis', undefined, i18nLocale)}`,
-    ...(process.env.BOTMUX_HIDE_LOCAL_ADDRESSES === '1'
-      ? [`- ${t('ai.routing.no_local_addresses', undefined, i18nLocale)}`]
-      : []),
+    // #4068: the conditional no_local_addresses preamble line was removed with
+    // the prompt rule; address safety is enforced by deterministic sanitization.
     `- 工作目录：${cwd}。语言：${locale}。`,
     ...(() => {
       const prompt = larkToolPromptFromEnv(locale);
