@@ -1171,6 +1171,7 @@ import {
   encodeCodexAppControlAck,
   encodeCodexAppControlAccepted,
   encodeCodexAppControlChallenge,
+  encodeCodexAppControlGuide,
   encodeCodexAppControlInterrupt,
   ensureCodexAppControlDirectory,
   generateCodexAppControlEpoch,
@@ -29828,6 +29829,8 @@ async function handleTrustedCodexAppMarker(
     codexAppInterruptTarget = {
       generation: control.generation,
       turnEpoch: payload.turnEpoch,
+      ...(typeof payload.queueTail === 'string' && typeof payload.queueCount === 'number' && payload.queueCount > 0
+        ? { guide: { count: payload.queueCount, tailId: payload.queueTail } } : {}),
       replyTurnId: reservation.turnId,
       dispatchAttempt: reservation.dispatchAttempt,
     };
@@ -54470,6 +54473,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       break;
     }
 
+    case 'codex_app_guide_queue':
     case 'codex_app_interrupt': {
       const socket = codexAppControlActiveSocket;
       const connection = socket && codexAppControlConnections.get(socket);
@@ -54478,7 +54482,8 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           || codexAppControlFatal || codexAppControlStopping || cliRestartInProgress || closeRequested
           || !lastInitConfig || !isCodexAppCliId(lastInitConfig.cliId) || lastInitConfig.adoptMode
           || connection.identity?.generation !== msg.generation
-          || !target || target.generation !== msg.generation || target.turnEpoch !== msg.turnEpoch) {
+          || !target || target.generation !== msg.generation || target.turnEpoch !== msg.turnEpoch
+          || (msg.type === 'codex_app_guide_queue' && target.guide?.tailId !== msg.tailId)) {
         send({ type: 'codex_app_interrupt_result', requestId: msg.requestId, status: 'stale_turn' });
         break;
       }
@@ -54491,10 +54496,11 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       const timer = setTimeout(fail, 9_000);
       timer.unref();
       codexAppInterruptRequests.set(msg.requestId, { socket, timer });
-      socket.write(`${encodeCodexAppControlInterrupt({
-        sessionId: lastInitConfig.sessionId, generation: msg.generation, challenge: connection.challenge,
-        requestId: msg.requestId, turnEpoch: msg.turnEpoch,
-      })}\n`, error => {
+      const command = { sessionId: lastInitConfig.sessionId, generation: msg.generation, challenge: connection.challenge,
+        requestId: msg.requestId, turnEpoch: msg.turnEpoch };
+      const wire = msg.type === 'codex_app_guide_queue'
+        ? encodeCodexAppControlGuide({ ...command, tailId: msg.tailId }) : encodeCodexAppControlInterrupt(command);
+      socket.write(wire + '\n', error => {
         if (error) fail();
       });
       break;
@@ -55937,7 +55943,7 @@ function dispatchDaemonMessage(raw: unknown, handle: unknown): unknown {
       const reject = () => {
         if (msg.type === 'cancel_queued_turn') send({ type: 'queued_turn_cancel_result', requestId: msg.requestId, turnId: msg.turnId, status: 'restart_required' });
         if (msg.type === 'interrupt_turn') send({ type: 'turn_interrupt_result', requestId: msg.requestId, turnId: msg.turnId, delivered: false, reason: 'stale_turn' });
-        if (msg.type === 'codex_app_interrupt') send({ type: 'codex_app_interrupt_result', requestId: msg.requestId, status: 'stale_turn' });
+        if (msg.type === 'codex_app_interrupt' || msg.type === 'codex_app_guide_queue') send({ type: 'codex_app_interrupt_result', requestId: msg.requestId, status: 'stale_turn' });
         if (msg.type === 'restart' && msg.attemptId) send({ type: 'restart_result', attemptId: msg.attemptId, status: 'failed', category: 'spawn_failed', untouched: true });
       };
       if (target) workerSessionEventScope.run(target, reject, msg.sessionCommand?.execution, msg.sessionCommand?.operationId);

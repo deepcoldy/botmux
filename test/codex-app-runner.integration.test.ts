@@ -40,6 +40,7 @@ import {
   encodeCodexAppControlAck,
   encodeCodexAppControlAccepted,
   encodeCodexAppControlChallenge,
+  encodeCodexAppControlGuide,
   encodeCodexAppControlInterrupt,
   ensureCodexAppControlDirectory,
   generateCodexAppControlChallenge,
@@ -133,6 +134,12 @@ class ControlCollector {
       sessionId: SESSION_ID, generation: this.bootstrap.identity.generation,
       challenge: connection.challenge, requestId, turnEpoch,
     })}\n`);
+  }
+
+  guide(requestId: string, turnEpoch: number, tailId: string): void {
+    const connection = this.interruptConnection!;
+    connection.socket.write(encodeCodexAppControlGuide({ sessionId: SESSION_ID,
+      generation: this.bootstrap.identity.generation, challenge: connection.challenge, requestId, turnEpoch, tailId }) + '\n');
   }
 
   listen(): Promise<void> {
@@ -1908,33 +1915,54 @@ describe('codex-app-runner app-server protocol integration', { timeout: 120_000,
     }
   });
 
-  it.each(['substitute', 'direct', 'private', 'finished'] as const)('keeps the %s root as the sole reply owner during duty steering', async mode => {
+  it.each(['substitute', 'direct', 'private', 'finished', 'public-only', 'no-click', 'private-no-click'] as const)('keeps the %s root as the sole reply owner during duty steering', async mode => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-duty-steer-'));
     const fakeCodex = join(dir, 'fake-codex');
     const logPath = join(dir, 'requests.jsonl');
     copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
     chmodSync(fakeCodex, 0o755);
     const control = new ControlCollector(dir);
+    control.turnInterrupt = true;
     await control.listen();
-    const harness = startRunner(fakeCodex, dir, logPath, '0.144.6', mode === 'finished' ? 'steer-admit-reject-buffered' : 'steer-started-first', control.bootstrap.path);
+    const finishGate = join(dir, 'finish');
+    const behavior = mode.endsWith('no-click') ? 'success' : mode === 'finished' ? 'steer-admit-reject-buffered' : 'steer-started-first';
+    const harness = startRunner(fakeCodex, dir, logPath, '0.144.6', behavior, control.bootstrap.path,
+      mode.endsWith('no-click') ? { env: { FAKE_CODEX_FINISH_GATE: finishGate } } : {});
     const write = (id: string, substitute = false) => {
       const encoded = encodeRunnerInput(id, { text: id, clientUserMessageId: id,
         ...(substitute ? { additionalContext: { botmux_substitute_policy: { kind: 'application' as const, value: 'substitute' } } } : {}) },
-        id, !substitute);
+        id, !substitute && id.startsWith('om_'));
       harness.child.stdin.write(CONTROL_PREFIX + encoded + '\r');
     };
-    const root = mode === 'private' ? 'trg_duty_history_A' : 'om_A';
-    const follower = mode === 'private' ? 'om_mention' : 'trg_duty_history_D';
+    const root = mode.startsWith('private') ? 'trg_duty_history_A' : 'om_A';
+    const follower = mode === 'public-only' ? 'om_mention' : 'trg_duty_history_D';
     try {
       await waitFor(harness, () => control.states.some(state => !state.busy));
       write(root, mode === 'substitute' || mode === 'finished');
       await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'turn/start'));
-      const substitutes = mode === 'private' ? [] : ['om_B', 'om_C'];
-      for (const id of substitutes) write(id, true);
+      const substitutes = ['om_B', 'om_C'];
+      write('om_B', true);
+      write('om_C');
       write(follower);
+      const pending = () => control.markers.findLast(m => m.kind === 'interrupt_target' && m.payload.queueTail === follower);
+      await waitFor(harness, () => !!pending());
+      expect(pending()!.payload.queueCount).toBe(3);
+      expect(readRequests(logPath).some(r => r.method === 'turn/steer')).toBe(false);
+      if (!mode.endsWith('no-click')) {
+        const epoch = pending()!.payload.turnEpoch;
+        control.guide('stale-click', epoch, 'om_C');
+        await waitFor(harness, () => control.markers.some(m => m.payload.requestId === 'stale-click' && m.payload.status === 'stale_turn'));
+        control.guide('click', epoch, follower);
+      } else writeFileSync(finishGate, '');
       await waitFor(harness, () => control.finals.length === 2 + substitutes.length);
       const reqs = readRequests(logPath);
       const starts = reqs.filter(r => r.method === 'turn/start');
+      if (mode.endsWith('no-click')) {
+        expect(starts.length).toBeGreaterThan(1);
+        expect(control.finals.at(-1)).toMatchObject({ turnId: follower, content: expect.stringMatching(/fake answer/) });
+        expect(reqs.filter(r => r.method === 'turn/steer').some(r => r.params.clientUserMessageId === follower)).toBe(false);
+        return;
+      }
       expect(starts).toHaveLength(mode === 'finished' ? 2 : 1);
       if (mode === 'finished') {
         const answer = starts[1].params.input.map((item: { text: string }) => item.text).join('');
@@ -1949,7 +1977,7 @@ describe('codex-app-runner app-server protocol integration', { timeout: 120_000,
       expect(steers[0].params.input.map((i: { text: string }) => i.text).slice(0, -1)).toEqual([...substitutes, follower]);
       expect(control.finals.map(f => [f.turnId, f.content])).toEqual([
         [root, 'fake answer 1'], ...substitutes.map(id => [id, '']),
-        [follower, mode === 'private' ? '' : 'botmux:guided:' + follower],
+        [follower, mode === 'public-only' ? '' : 'botmux:guided:' + follower],
       ]);
     } finally {
       await stopChild(harness.child);

@@ -41,7 +41,7 @@ interface RecordData extends TopicContext {
 export interface GuidanceView extends RecordData {
   title: string;
   busy: boolean;
-  active?: { question: string; substitutes: number };
+  active?: { question: string; queued?: number; target?: string };
   conversation?: GuidanceMessage[];
   conversationError?: string;
 }

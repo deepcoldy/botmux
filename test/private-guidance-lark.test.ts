@@ -13,11 +13,12 @@ vi.mock('../src/im/lark/client.js', () => ({
   resolveUserUnionId: vi.fn(async () => ({ unionId: 'on_staff' })),
 }));
 const live = vi.hoisted(() => new Map());
+const guide = vi.hoisted(() => vi.fn(async () => 'delivered'));
 const dispatch = vi.hoisted(() => vi.fn());
 const publish = vi.hoisted(() => vi.fn(async () => 'om_receipt'));
 vi.mock('../src/core/worker-pool.js', () => ({
   getActiveSessionsRegistry: () => live,
-  findActiveBySessionId: (id: string) => live.get(id), publishDutyReply: publish,
+  findActiveBySessionId: (id: string) => live.get(id), publishDutyReply: publish, guideCodexAppQueue: guide,
 }));
 vi.mock('../src/core/trigger-session.js', () => ({ triggerSessionTurn: dispatch }));
 vi.mock('../src/bot-registry.js', async original => ({
@@ -65,7 +66,7 @@ it('returns history replies to the operator and publishes exactly the earlier an
   }
   const [request, , internal] = dispatch.mock.lastCall!;
   expect(request).toMatchObject({ actor: 'owner', target: { sessionId: session.sessionId },
-    presentation: { topicMessage: null, thinking: 'hidden' }, options: { steer: true, waitForFinalOutput: true } });
+    presentation: { topicMessage: null, thinking: 'hidden' }, options: { steer: false, waitForFinalOutput: true } });
   expect(internal.stableTurnId).toMatch(/^trg_duty_/);
   expect(publish).not.toHaveBeenCalled();
   const history = await open();
@@ -85,4 +86,18 @@ it('rejects public publication when the original group routes replies to a DM', 
   });
   await expect(send('session', 'answer', 'uuid')).rejects.toThrow('配置为私聊回复');
   expect(sessionReply).not.toHaveBeenCalled();
+});
+
+it('uses the runner queue snapshot for the arrow without creating another assistant input', async () => {
+  const session = { sessionId: randomUUID(), larkAppId: 'app', chatId: 'oc_group', cliId: 'codex-app' } as Session;
+  const ds = { session, codexAppInterruptTarget: { generation: 'gen', turnEpoch: 7, replyTurnId: 'om_A',
+    guide: { count: 3, tailId: 'om_C' } } };
+  live.set(session.sessionId, ds);
+  const before = await handlePrivateGuidance(session, { op: 'open' });
+  if (!('active' in before)) throw Error('missing live queue');
+  expect(before.active?.queued).toBe(3);
+  const calls = dispatch.mock.calls.length;
+  await handlePrivateGuidance(session, { op: 'guide', target: before.active!.target });
+  expect(guide).toHaveBeenLastCalledWith(ds, JSON.stringify(['gen', 7, 'om_C']));
+  expect(dispatch.mock.calls).toHaveLength(calls);
 });

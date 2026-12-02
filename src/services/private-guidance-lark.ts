@@ -1,4 +1,4 @@
-import { guidanceReceipt, isHistoryInput, isSubstituteInput } from '../utils/duty-steering.js';
+import { guidanceQueueSnapshot, guidanceReceipt } from '../utils/duty-steering.js';
 import { randomUUID } from 'node:crypto';
 import { dirname } from 'node:path';
 import { getBot, getBotBrand } from '../bot-registry.js';
@@ -7,7 +7,7 @@ import { isNativeTopicId } from '../core/native-topic-id.js';
 import { botOneShotEnv } from '../core/session-env-resolve.js';
 import { resolveSessionReplyTarget } from '../core/reply-target.js';
 import { triggerSessionTurn } from '../core/trigger-session.js';
-import { findActiveBySessionId, getActiveSessionsRegistry, publishDutyReply } from '../core/worker-pool.js';
+import { findActiveBySessionId, getActiveSessionsRegistry, guideCodexAppQueue, publishDutyReply } from '../core/worker-pool.js';
 import { resolveDashboardAdminOpenIds } from '../dashboard/dashboard-admins.js';
 import { getMessageDetail, resolveUserUnionId } from '../im/lark/client.js';
 import { chatAppLink, threadAppLink } from '../im/lark/lark-hosts.js';
@@ -28,12 +28,20 @@ export async function handlePrivateGuidance(session: Session, body: unknown, ope
     if (!operators.some(operator => operator.unionId === operatorUnionId)) throw new Error('仅本机器人的值班人员可以纠偏');
   }
 
-  const request = body as { op?: unknown; text?: unknown } | null;
+  const request = body as { op?: unknown; target?: unknown; text?: unknown } | null;
   if (request?.op === 'summary') {
     if (session.cliId !== 'codex-app' || session.chatType === 'p2p' || !session.chatId.startsWith('oc_')) {
       throw new Error('请选择 Codex App 群会话');
     }
     return openingQuestion(session);
+  }
+  const ds = findActiveBySessionId(session.sessionId);
+  if (request?.op === 'guide') {
+    if (!ds || typeof request.target !== 'string' || getBot(app).config.groupSerialInput?.[session.chatId]
+      || await guideCodexAppQueue(ds, request.target) !== 'delivered') {
+      throw new Error('轮次或队列已更新，请刷新后再引导。');
+    }
+    body = { op: 'open' };
   }
   const view = await privateGuidance(config.session.dataDir, session, body, {
     context: () => openingQuestion(session),
@@ -47,13 +55,13 @@ export async function handlePrivateGuidance(session: Session, body: unknown, ope
     conversation: () => readPrivateGuidanceMessages(guidanceThread(session)),
     publish: (draft, id, target, beforeWrite) => publishDutyReply(session.sessionId, draft, id, target, beforeWrite),
   });
-  const ledger = findActiveBySessionId(session.sessionId)?.session.codexAppDispatchLedger ?? [];
-  const root = ledger[0];
-  if (root && !getBot(session.larkAppId!).config.groupSerialInput?.[session.chatId] && (isHistoryInput(root.turnId) || (root.deliverySink === 'lark' && (root.codexAppSteerable || isSubstituteInput({ ...root, replyTurnId: root.turnId }))))) {
-    const waiting = ledger.slice(1);
-    const boundary = waiting.findIndex(item => !isSubstituteInput({ ...item, replyTurnId: item.turnId }));
-    view.active = { question: root.codexAppInput?.text || session.title || '当前会话',
-      substitutes: boundary < 0 ? waiting.length : boundary };
+  const target = ds?.codexAppInterruptTarget;
+  if (target) {
+    const ledger = ds?.session.codexAppDispatchLedger ?? [];
+    const root = ledger.find(entry => entry.turnId === target.replyTurnId);
+    const guide = getBot(app).config.groupSerialInput?.[session.chatId] ? undefined : guidanceQueueSnapshot(target, ledger);
+    view.active = { question: root?.codexAppInput?.text || session.title || '当前会话',
+      ...guide };
   }
   return view;
 }
@@ -97,7 +105,7 @@ async function dispatchOperatorInput(session: Session, text: string, mode: 'draf
       '此次交流只在后台展示。返回 JSON 对象，answer 是给值班人员的答复，draft 是供其确认的用户答复。公开草稿只写可以告诉提问人的内容。',
     ].join('\n'),
     presentation: { topicMessage: null, thinking: 'hidden' },
-    options: { steer, waitForFinalOutput: true, timeoutMs: 300_000 },
+    options: { steer: !history && steer, waitForFinalOutput: true, timeoutMs: 300_000 },
   }, { larkAppId: ds.larkAppId, activeSessions }, {
     stableTurnId: id, operatorMessage: history ? undefined : text, persistInputHistory: false,
     validateBeforeDispatch: () => {

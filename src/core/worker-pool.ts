@@ -1,3 +1,4 @@
+import { guidanceQueueSnapshot } from '../utils/duty-steering.js';
 import { recordSessionTurnReplies } from '../services/session-turns.js';
 import { dutyTurnInProgress, isDutyOwnerTurn, isDutyTurn } from '../utils/duty-turn.js';
 import { linkRecoveryOutcomeContinuation, observeRecoveryStarted } from './recovery-outcome.js';
@@ -18091,12 +18092,24 @@ export function interruptCodexAppTurn(
   ds: DaemonSession,
   target = ds.codexAppInterruptTarget,
 ): Promise<CodexAppInterruptStatus> {
+  return requestCodexTurnControl(ds, target);
+}
+
+export function guideCodexAppQueue(ds: DaemonSession, targetKey: string): Promise<CodexAppInterruptStatus> {
+  const target = ds.codexAppInterruptTarget;
+  if (!target?.guide || targetKey !== guidanceQueueSnapshot(target, ds.session.codexAppDispatchLedger)?.target) {
+    return Promise.resolve('stale_turn');
+  }
+  return requestCodexTurnControl(ds, target, target.guide.tailId);
+}
+
+function requestCodexTurnControl(ds: DaemonSession, target: DaemonSession['codexAppInterruptTarget'], tailId?: string): Promise<CodexAppInterruptStatus> {
   const worker = ds.worker;
   if (!worker || worker.killed || !target || target !== ds.codexAppInterruptTarget
       || ds.session.status !== 'active' || isSessionTransferring(ds) || isSessionRestartInFlight(ds)) {
     return Promise.resolve('stale_turn');
   }
-  const key = `${target.generation}:${target.turnEpoch}`;
+  const key = JSON.stringify([target.generation, target.turnEpoch, tailId]);
   const pending = pendingCodexAppInterrupts.get(ds);
   if (pending?.target === key && pending.worker === worker) return pending.result;
   const requestId = randomUUID();
@@ -18118,7 +18131,9 @@ export function interruptCodexAppTurn(
     worker.on('message', onMessage);
     worker.once('exit', onExit);
     try {
-      worker.send({ type: 'codex_app_interrupt', requestId, generation: target.generation, turnEpoch: target.turnEpoch } satisfies DaemonToWorker);
+      const command = { requestId, generation: target.generation, turnEpoch: target.turnEpoch };
+      worker.send((tailId ? { type: 'codex_app_guide_queue', ...command, tailId }
+        : { type: 'codex_app_interrupt', ...command }) satisfies DaemonToWorker);
     } catch {
       finish('delivery_failed');
     }

@@ -62,8 +62,8 @@ export function usePrivateHistory(sessionId: string | undefined) {
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
   const generation = useRef(0);
-  const request = useCallback(async (op: 'open' | 'append' | 'publish-answer', data?: {
-    text?: string; turnId?: string; revision?: string;
+  const request = useCallback(async (op: 'open' | 'append' | 'guide' | 'publish-answer', data?: {
+    text?: string; turnId?: string; target?: string; revision?: string;
   }) => {
     if (!sessionId) return false;
     const seq = ++generation.current;
@@ -92,7 +92,7 @@ export function usePrivateHistory(sessionId: string | undefined) {
   }, [request]);
   useEffect(() => {
     if (!view || sending || error) return;
-    const timer = setTimeout(() => void request('open'), view.busy ? 1200 : 4000);
+    const timer = setTimeout(() => void request('open'), view.busy || view.active ? 1000 : 4000);
     return () => clearTimeout(timer);
   }, [view, sending, error, request]);
   const notes: HistoryMessageItem[] = [];
@@ -105,7 +105,7 @@ export function usePrivateHistory(sessionId: string | undefined) {
     if (!t.history || !t.askedAt) continue;
     add(t.id + '-input', t.input, t.askedAt);
     if (t.state === 'failed') add(t.id + '-status', '本次未收到助手回复', t.askedAt, true);
-    else if (t.state === 'guided') add(t.id + '-status', '已引导原轮次', t.answeredAt ?? t.askedAt, true);
+    else if (t.state === 'guided') add(t.id + '-status', '已合并处理', t.answeredAt ?? t.askedAt, true);
     else if (t.answer && t.answeredAt) add(t.id, t.answer, t.answeredAt, true);
   }
   return { view, notes, sending, error, request };
@@ -121,7 +121,11 @@ export function AssistantComposer({ history }: { history: ReturnType<typeof useP
   }
   return <div className="user-bridge-composer">
     <label className="user-bridge-header" htmlFor="history-assistant-input">{view?.active ? '当前正在处理：' + view.active.question : '与助手私聊 · 仅后台可见'}</label>
-    {view?.active && view.active.substitutes > 0 && <small>引导时将一并处理 {view.active.substitutes} 条排队消息</small>}
+    {view?.active?.target && <div className="user-bridge-input-row" role="group" aria-label="消息队列">
+      <span>{view.active.queued} 条消息排队中</span>
+      <button type="button" title="用排队消息引导当前轮" aria-label="用排队消息引导当前轮" disabled={sending}
+        onClick={() => void request('guide', { target: view.active!.target })}>↑</button>
+    </div>}
     <div className="user-bridge-input-row">
       <textarea id="history-assistant-input" className="user-bridge-textarea" rows={2} maxLength={8000}
         placeholder="给当前 AI 会话补充…" value={text} disabled={sending && !view?.busy} onChange={e => setText(e.target.value)} onKeyDown={e => {
@@ -131,7 +135,7 @@ export function AssistantComposer({ history }: { history: ReturnType<typeof useP
           }
         }} />
       <button type="button" className="user-bridge-send-btn" disabled={disabled || !text.trim()}
-        onClick={() => void send()}>{view?.active ? '引导当前处理' : '私下发送'}</button>
+        onClick={() => void send()}>{view?.active ? '加入队列' : '私下发送'}</button>
     </div>
     {(error || view?.error) && <div role="alert">{error || view?.error}
       <button type="button" onClick={() => void request('open')}>刷新</button></div>}

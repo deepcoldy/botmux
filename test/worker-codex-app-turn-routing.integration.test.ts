@@ -733,9 +733,16 @@ describe('Codex App worker queued-turn attribution', () => {
       await waitFor(child, logs, () => readRequests(log).some(r => r.method === 'turn/start'));
       for (const [i, id] of ids.entries()) {
         if (!i) continue;
-        child.send({ type: 'message', content: id, turnId: id, codexAppInput: input(id, i < 3),
-          codexAppDispatchId: 'dispatch' + i, ...(i === 3 ? { codexAppSteerable: true } : {}) } satisfies DaemonToWorker);
+        child.send({ type: 'message', content: id, turnId: id, codexAppInput: input(id, i === 1),
+          codexAppDispatchId: 'dispatch' + i, ...(i === 2 ? { codexAppSteerable: true } : {}) } satisfies DaemonToWorker);
       }
+      const guideTarget = () => messages.filter(m => m.type === 'codex_app_interrupt_target').map(m => m.target)
+        .find(t => t?.guide?.tailId === ids[3]);
+      await waitFor(child, logs, () => !!guideTarget());
+      const target = guideTarget()!;
+      expect(readRequests(log).filter(r => r.method === 'turn/steer')).toHaveLength(0);
+      child.send({ type: 'codex_app_guide_queue', requestId: 'manual', generation: target.generation,
+        turnEpoch: target.turnEpoch, tailId: ids[3] } satisfies DaemonToWorker);
       await waitFor(child, logs, () => messages.filter(msg => msg.type === 'final_output').length === 4);
       const finals = messages.filter(msg => msg.type === 'final_output');
       expect(finals.map(msg => [msg.codexAppSettlement?.dispatchId, msg.turnId, msg.content])).toEqual(

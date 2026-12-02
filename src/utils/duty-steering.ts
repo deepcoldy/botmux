@@ -1,4 +1,4 @@
-import type { CodexAppTurnInput } from '../types.js';
+import type { CodexAppDispatchLedgerEntry, CodexAppTurnInput, WorkerToDaemon } from '../types.js';
 
 interface Input {
   replyTurnId?: string;
@@ -10,25 +10,36 @@ export function isHistoryInput(id?: string): boolean {
   return id?.startsWith('trg_duty_history_') === true;
 }
 
-export function isSubstituteInput(input: Input): boolean {
-  return input.replyTurnId?.startsWith('om_') === true
-    && input.codexAppInput?.additionalContext?.botmux_substitute_policy?.kind === 'application';
-}
-
 function publicMention(input: Input): boolean {
   return input.replyTurnId?.startsWith('om_') === true && input.codexAppSteerable === true;
 }
 
-/** Only an operator may fold the consecutive, already queued substitutes into a steer. */
-export function dutySteerBatch<T extends Input>(root: Input | undefined, queue: readonly T[]): T[] | undefined {
-  if (!root || !(publicMention(root) || isSubstituteInput(root) || isHistoryInput(root.replyTurnId))) return;
-  const end = queue.findIndex(input => !isSubstituteInput(input));
-  if (end < 0) return;
-  const head = queue[end];
-  if (head.codexAppSteerable !== true || !head.codexAppInput || head.codexAppInput.steerTargetTurnId) return;
-  if (isHistoryInput(head.replyTurnId) || (end === 0 && isHistoryInput(root.replyTurnId) && publicMention(head))) {
-    return queue.slice(0, end + 1);
+function conversationInput(input: Input): boolean {
+  const substitute = input.replyTurnId?.startsWith('om_') && input.codexAppInput?.additionalContext?.botmux_substitute_policy?.kind === 'application';
+  return (publicMention(input) || substitute === true || isHistoryInput(input.replyTurnId))
+    && !input.codexAppInput?.steerTargetTurnId;
+}
+
+/** Snapshot the whole queue. A later input or a different turn invalidates a dashboard click. */
+export function dutySteerBatch<T extends Input>(root: Input | undefined, queue: readonly T[], tailId?: string): T[] | undefined {
+  if (!root || !conversationInput(root) || !queue.length) return;
+  if (tailId !== undefined) {
+    if (queue.at(-1)?.replyTurnId === tailId && queue.every(conversationInput)) return [...queue];
+    return;
   }
+  // A group mention may still guide a private root through its usual native admission.
+  if (isHistoryInput(root.replyTurnId) && publicMention(queue[0]) && conversationInput(queue[0])) return [queue[0]];
+}
+
+export function guidanceQueueSnapshot(
+  target: Extract<WorkerToDaemon, { type: 'codex_app_interrupt_target' }>['target'],
+  ledger?: readonly CodexAppDispatchLedgerEntry[],
+): { queued: number; target: string } | undefined {
+  if (!target?.guide) return;
+  // An input may already be accepted by the daemon but still in transit to the runner.
+  const last = ledger?.at(-1);
+  if (last && last.turnId !== target.guide.tailId && last.replyTurnId !== target.guide.tailId) return;
+  return { queued: target.guide.count, target: JSON.stringify([target.generation, target.turnEpoch, target.guide.tailId]) };
 }
 
 export function guidanceReceipt(id: string): string {
@@ -45,9 +56,10 @@ export function dutyInputContext(inputs: readonly Input[]): NonNullable<CodexApp
   return context;
 }
 
-export function dutyDeliveryInstruction(rootId: string | undefined, lastId?: string): string {
+export function dutyDeliveryInstruction(rootId: string | undefined, inputs: readonly Input[]): string {
   const destination = isHistoryInput(rootId) ? 'the private dashboard' : 'the original group or topic';
-  const origin = isHistoryInput(lastId) ? 'The last input is private operator guidance. ' : '';
+  const internal = inputs.flatMap((item, index) => isHistoryInput(item.replyTurnId) ? [index + 1] : []);
+  const origin = internal.length ? 'Private operator input positions: ' + internal.join(', ') + '. ' : '';
   return origin + 'Continue the original question using all of the above. The answer goes to ' + destination
     + '. Do not quote internal guidance. Return the answer directly without sending messages with tools.';
 }

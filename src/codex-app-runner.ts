@@ -714,6 +714,10 @@ function connectControlSocket(): void {
       } else if (action.type === 'ack' && controlAccepted) {
         if (action.seq > controlAckedSeq) controlAckedSeq = action.seq;
         while (controlQueue[0] && controlQueue[0].seq <= controlAckedSeq) controlQueue.shift();
+      } else if (action.type === 'guide_queue' && controlSupportsTurnInterrupt) {
+        const epoch = activeTurn?.epoch;
+        const guide = action.turnEpoch === epoch ? tryAdmitSteer(action.tailId) : Promise.resolve(false);
+        void guide.then(ok => emitMarker('interrupt_result', { requestId: action.requestId, status: ok ? 'delivered' : 'stale_turn' }));
       } else if (action.type === 'interrupt' && controlSupportsTurnInterrupt) {
         void interruptTurn(action.requestId, action.turnEpoch);
       } else {
@@ -931,9 +935,12 @@ function publishInterruptTarget(): void {
   const turn = activeTurn;
   const nativeId = turn?.canonicalNativeTurnId;
   const replyTurnId = replyOwner(turn)?.replyTurnId;
+  const tail = queue.at(-1)?.replyTurnId;
+  const canGuide = tail && turn && !turn.steerInFlight && turn.accepted?.every(m =>
+    m.replyTurnId?.startsWith('om_') || isHistoryInput(m.replyTurnId)) && dutySteerBatch(turn.accepted[0]?.input, queue, tail);
   emitMarker('interrupt_target', turn && turn.serverStarted && !turn.completed && nativeId
     && nativeId === nativeActiveTurnId && replyTurnId
-    ? { turnEpoch: turn.epoch, replyTurnId } : {});
+    ? { turnEpoch: turn.epoch, replyTurnId, ...(canGuide ? { queueCount: queue.length, queueTail: tail } : {}) } : {});
 }
 
 async function interruptTurn(requestId: string, turnEpoch: number): Promise<void> {
@@ -2331,15 +2338,17 @@ function resumeBufferedGroupCompletion(turn: ActiveTurn): boolean {
  * steer is accepted; a definite rejection closes steering; an unknown outcome
  * fences the generation (never falls back to a fresh start that would reorder).
  */
-async function tryAdmitSteer(): Promise<void> {
+let approvedFallback: QueuedInput[] | undefined;
+async function tryAdmitSteer(tailId?: string): Promise<boolean> {
   const turn = activeTurn;
-  if (!turn) return;
+  if (!turn) return false;
   const group = turn.accepted;
   const batch = group?.every(member => member.replyTurnId?.startsWith('om_') || isHistoryInput(member.replyTurnId))
-    ? dutySteerBatch(group[0]?.input, queue) : undefined;
+    ? dutySteerBatch(group[0]?.input, queue, tailId) : undefined;
+  if (tailId !== undefined && !batch) return false;
   const head = batch?.at(-1) ?? queue[0];
-  if (!head || (turn.dutyGuided && !batch && !head.replyTurnId?.startsWith('om_'))
-    || !canSteer(turn, head, !!batch)) return;
+  if (!head || (!batch && isHistoryInput(head.replyTurnId)) || (turn.dutyGuided && !batch && !head.replyTurnId?.startsWith('om_'))
+    || !canSteer(turn, head, !!batch)) return false;
   steerAdmitting = true;
   const expectedTurnId = turn.canonicalNativeTurnId!;
   const replyTurnId = head.replyTurnId;
@@ -2370,10 +2379,10 @@ async function tryAdmitSteer(): Promise<void> {
   if (batch) {
     // Keep each user's text and images in order; one native RPC accepts the whole prefix.
     built.params.input = batch.flatMap(item => buildCodexAppTurnStartParams({
-      threadId: threadId!, cwd: args.cwd, legacyContent: item.codexAppInput!.text,
+      threadId: threadId!, cwd: args.cwd, legacyContent: item.codexAppInput?.text ?? item.content,
       codexAppInput: item.codexAppInput, codexVersion: version, structuredDisabled: cleanInputUnsupported,
     }).params.input);
-    built.params.input.push({ type: 'text', text_elements: [], text: dutyDeliveryInstruction(group![0].replyTurnId, head.replyTurnId) });
+    built.params.input.push({ type: 'text', text_elements: [], text: dutyDeliveryInstruction(group![0].replyTurnId, batch) });
     if (built.structured) built.params.additionalContext = dutyInputContext(batch);
     turn.dutyGuided = true;
   }
@@ -2400,6 +2409,7 @@ async function tryAdmitSteer(): Promise<void> {
     steerAdmitting = false;
     if (isDefiniteRpcRejection(err)) {
       turn.dutyGuided = previouslyGuided;
+      if (tailId && batch) approvedFallback = batch;
       // Definite rejection (nit: full controller rejection vocabulary, incl.
       // -32600/-32601/-32602 and the explicit "not steerable / expected turn"
       // phrases): the head did NOT land. Do not shift/append. Close steering;
@@ -2424,14 +2434,14 @@ async function tryAdmitSteer(): Promise<void> {
           void reconcileSteeredGroupFromHistory(turn, bufferedId);
         }
       }
-      return;
+      return !!tailId && !!batch;
     }
     // Unknown outcome (transport/timeout/generic rpc/protocol): fence — never
     // guess a final for a turn whose acceptance is in doubt.
     const category = err instanceof AppServerRpcError ? 'rpc' : 'transport';
     fenceUnknown('turn/steer', category, turn);
     if (!turn.completed) { turn.completed = true; turn.resolveDone(); }
-    return;
+    return false;
   }
   // Only `result.turnId === expectedTurnId` proves acceptance into this group.
   if (result?.turnId !== expectedTurnId) {
@@ -2439,7 +2449,7 @@ async function tryAdmitSteer(): Promise<void> {
     steerAdmitting = false;
     fenceUnknown('turn/steer', 'protocol', turn);
     if (!turn.completed) { turn.completed = true; turn.resolveDone(); }
-    return;
+    return false;
   }
   // The accepted steer must correspond to the exact queue head we sent (nit): a
   // divergence means an out-of-band mutation reordered the FIFO under us, so the
@@ -2450,7 +2460,7 @@ async function tryAdmitSteer(): Promise<void> {
     steerAdmitting = false;
     fenceUnknown('turn/steer', 'protocol', turn);
     if (!turn.completed) { turn.completed = true; turn.resolveDone(); }
-    return;
+    return false;
   }
   if (batch) {
     queue.splice(0, batch.length);
@@ -2470,8 +2480,8 @@ async function tryAdmitSteer(): Promise<void> {
   });
   // A completion may have arrived while this steer was in flight (barrier): settle
   // now that the group is final. Otherwise chain the next queued follow-up.
-  if (resumeBufferedGroupCompletion(turn)) return;
-  void tryAdmitSteer();
+  if (!resumeBufferedGroupCompletion(turn)) void tryAdmitSteer();
+  return true;
 }
 
 /**
@@ -2559,11 +2569,13 @@ async function runTurn(message: QueuedInput): Promise<void> {
   }];
   // The preceding turn may have finished while the operator was guiding it. Fold
   // the waiting prefix into the new root before turn/start, even on a fast model.
-  const waiting = expectedSteerTurnId === undefined && queue.length ? dutySteerBatch(message, queue) : undefined;
-  if (waiting) {
+  const waiting = expectedSteerTurnId === undefined && approvedFallback?.[0] === message
+    && approvedFallback.slice(1).every((item, i) => item === queue[i]) ? approvedFallback.slice(1) : undefined;
+  approvedFallback = undefined;
+  if (waiting?.length) {
     const inputs = [message, ...waiting];
     const text = [...inputs.map(input => input.codexAppInput?.text ?? input.content),
-      dutyDeliveryInstruction(replyTurnId, waiting.at(-1)?.replyTurnId)].join('\n\n');
+      dutyDeliveryInstruction(replyTurnId, inputs)].join('\n\n');
     const localImages = inputs.flatMap(input => input.codexAppInput?.localImages ?? []);
     message = { ...message, content: text, codexAppInput: { ...message.codexAppInput, text, localImages,
       additionalContext: { ...message.codexAppInput?.additionalContext, ...dutyInputContext(waiting) } } };
@@ -3019,6 +3031,7 @@ function enqueueLine(line: string): void {
         // `await runTurn(root)` keeps the root active until its group settles, so
         // a head consumed by tryAdmitSteer is never double-processed by drain.
         void tryAdmitSteer();
+        publishInterruptTarget();
         void drainQueue();
       }
     } catch (err: any) {

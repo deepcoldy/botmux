@@ -1,3 +1,4 @@
+import { isHistoryInput } from '../utils/duty-steering.js';
 import { isDutyTurn } from '../utils/duty-turn.js';
 import { realpathSync } from 'node:fs';
 import { isAbsolute, relative, sep } from 'node:path';
@@ -1944,7 +1945,7 @@ async function dispatchSessionTurn(
               armFinalOutputSuppression(target, dispatchAttempt);
               const accepted = sendWorkerInput(target, content, triggerId, {
                 ...(owner ? { trustedCaller: content.trustedCaller } : {}),
-                ...(runAs !== undefined || (ownerActor && isDutyTurn(triggerId) && !steerRequested) ? { queueAfterActiveTurn: true as const } : {}),
+                ...(runAs !== undefined || (ownerActor && isDutyTurn(triggerId) && !isHistoryInput(triggerId) && !steerRequested) ? { queueAfterActiveTurn: true as const } : {}),
                 ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
                 ...(steerRequested ? { codexAppSteerable: true as const } : {}),
               });
