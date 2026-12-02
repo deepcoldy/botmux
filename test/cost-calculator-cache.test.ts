@@ -1513,17 +1513,82 @@ describe('readSessionTokenUsageFile caching', () => {
     expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('Skipping token usage scan for oversized transcript'));
   });
 
-  it('keeps the cached usage if a transcript grows past the scan cap', () => {
+  it('continues counting a warm Claude transcript past the cold scan cap without replaying old records', () => {
+    const path = join(dir, 'claude-crosses-scan-cap.jsonl');
+    const first = `${claudeLine('msg_first', 100, 10)}\n`;
+    writeSparsePrefix(path, MAX_USAGE_TRANSCRIPT_BYTES - Buffer.byteLength(first), '\n');
+    appendFileSync(path, first);
+    expect(readSessionTokenUsageFile(path, 'claude')).toMatchObject({ inputTokens: 100, turns: 1 });
+
+    const appended = `${first}${claudeLine('msg_next', 200, 20)}\n`;
+    appendFileSync(path, appended);
+    vi.mocked(readSync).mockClear();
+    const usage = readSessionTokenUsageFile(path, 'claude', { fresh: true });
+    expect(usage).toMatchObject({ inputTokens: 300, outputTokens: 30, turns: 2 });
+    expect(vi.mocked(readSync).mock.calls.reduce((sum, call) => sum + Number(call[3]), 0))
+      .toBe(Buffer.byteLength(appended));
+    expect(readSessionTokenUsageFile(path, 'claude', { fresh: true })).toBe(usage);
+
+    __resetSessionUsageCachesForTest();
+    vi.mocked(readSync).mockClear();
+    expect(readSessionTokenUsageFile(path, 'claude', { fresh: true })).toBeNull();
+    expect(readSync).not.toHaveBeenCalled();
+  });
+
+  it('keeps the cached usage when the unread Claude append exceeds the scan cap', () => {
     const p = join(dir, 'grows-too-large.jsonl');
     writeFileSync(p, `${claudeLine('msg_a', 100, 10)}\n`);
     const first = readSessionTokenUsageFile(p, 'claude');
     expect(first).toMatchObject({ turns: 1, inputTokens: 100 });
 
     now += 20_000;
-    truncateSync(p, MAX_USAGE_TRANSCRIPT_BYTES + 1);
+    truncateSync(p, statSync(p).size + MAX_USAGE_TRANSCRIPT_BYTES + 1);
+    vi.mocked(readSync).mockClear();
 
     expect(readSessionTokenUsageFile(p, 'claude', { fresh: true })).toBe(first);
+    expect(readSync).not.toHaveBeenCalled();
     expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('Skipping token usage scan for oversized transcript'));
+  });
+
+  it('rejects an oversized Claude transcript replaced between stat and open without returning the old totals', () => {
+    const path = join(dir, 'claude-growing.jsonl');
+    const replacement = join(dir, 'claude-replacement.jsonl');
+    const first = `${claudeLine('msg_old', 100, 10)}\n`;
+    writeSparsePrefix(path, MAX_USAGE_TRANSCRIPT_BYTES - Buffer.byteLength(first), '\n');
+    appendFileSync(path, first);
+    expect(readSessionTokenUsageFile(path, 'claude')).toMatchObject({ inputTokens: 100 });
+    appendFileSync(path, `${claudeLine('msg_next', 200, 20)}\n`);
+
+    writeSparsePrefix(replacement, MAX_USAGE_TRANSCRIPT_BYTES, '\n');
+    appendFileSync(replacement, `${claudeLine('msg_new', 500, 50)}\n`);
+    const realOpen = vi.mocked(openSync).getMockImplementation()!;
+    vi.mocked(openSync).mockImplementationOnce((...args) => {
+      renameSync(replacement, path);
+      return realOpen(...args);
+    });
+
+    expect(readSessionTokenUsageFile(path, 'claude', { fresh: true })).toBeNull();
+    expect(readSessionTokenUsageFile(path, 'claude', { fresh: true })).toBeNull();
+  });
+
+  it('retries an oversized Claude scan changed mid-read without folding an uncommitted record twice', () => {
+    const path = join(dir, 'claude-growing-during-read.jsonl');
+    const first = `${claudeLine('msg_first', 100, 10)}\n`;
+    writeSparsePrefix(path, MAX_USAGE_TRANSCRIPT_BYTES - Buffer.byteLength(first), '\n');
+    appendFileSync(path, first);
+    expect(readSessionTokenUsageFile(path, 'claude')).toMatchObject({ inputTokens: 100 });
+    appendFileSync(path, `${claudeLine(null, 200, 20)}\n`);
+
+    const realRead = vi.mocked(readSync).getMockImplementation()!;
+    vi.mocked(readSync).mockImplementationOnce((...args) => {
+      const bytes = realRead(...args);
+      appendFileSync(path, `${claudeLine(null, 300, 30)}\n`);
+      return bytes;
+    });
+
+    expect(readSessionTokenUsageFile(path, 'claude', { fresh: true })).toBeNull();
+    expect(readSessionTokenUsageFile(path, 'claude', { fresh: true }))
+      .toMatchObject({ inputTokens: 600, outputTokens: 60, turns: 3 });
   });
 
   it('warns once per oversized transcript even as it keeps growing', () => {
