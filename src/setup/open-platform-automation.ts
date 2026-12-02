@@ -1291,7 +1291,7 @@ export interface WriteRedirectWhitelistOptions {
  * referer 绑死单个 appId 的内联 postJson。
  *
  * 瞬态写入失败会在总截止时间内恢复至多两轮，每轮先重新读取现值再合并写；
- * 写成功后必须读回确认。尚未提交写入时，读现值遇到网络抖动也按同一退避重读；
+ * 写成功后必须读回确认。尚未提交写入时，读现值遇到网络抖动、HTTP 5xx 或 10008 也按同一退避重读；
  * 截止时间内始终读不回就保持零写入。权限/登录拒绝不重试，创建/发布等其它 POST 不受影响。
  * **只在「URL 被 console 判非法」这一类错误上**兜底写一次「线上现值 ∪
  * 127.0.0.1 那条」：`wanted` 里某条 URL 的格式被拒时整批会一起失败，最小集能保住
@@ -1353,7 +1353,7 @@ export async function writeRedirectWhitelist(
         const mutation = mutationSubmitted ? { mutationSubmitted: true } : {};
         if (result.status === 'skipped_unreadable') {
           if (!mutationSubmitted && attempt < TRANSIENT_FETCH_RETRY_DELAYS_MS.length
-            && isLikelyTransientNetworkError(readFailure)) {
+            && isTransientRedirectRequestError(readFailure)) {
             unreadable = result;
             await waitForRedirectRetry(TRANSIENT_FETCH_RETRY_DELAYS_MS[attempt], controller.signal);
             continue;
@@ -1413,12 +1413,16 @@ function latestRedirectWriteError(error: unknown): unknown {
 
 function isRetryableRedirectWriteError(err: unknown): boolean {
   err = latestRedirectWriteError(err);
+  return err instanceof RedirectWhitelistNotConfirmedError || isTransientRedirectRequestError(err);
+}
+
+function isTransientRedirectRequestError(err: unknown): boolean {
   if (openPlatformWebSessionExpired(err) || openPlatformOwnerAccessDenied(err)) return false;
   if (err instanceof OpenPlatformApiError) {
     if (err.status === 401 || err.status === 403) return false;
     return err.status >= 500 || asRecord(err.payload).code === 10008;
   }
-  return err instanceof RedirectWhitelistNotConfirmedError || isLikelyTransientNetworkError(err);
+  return isLikelyTransientNetworkError(err);
 }
 
 function waitForRedirectRetry(ms: number, signal: AbortSignal): Promise<void> {

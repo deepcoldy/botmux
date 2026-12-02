@@ -118,6 +118,20 @@ let providerFileUploadSequence = 0;
     console.log('CAPTURE_REPLY=' + JSON.stringify({ method, path: url.pathname, body }));
     data = { code: 0, data: { message_id: process.env.BOTMUX_TEST_DISTINCT_MESSAGE_IDS === '1'
       ? `om_sent_${++providerMessageSequence}` : 'om_separate_message' } };
+  } else if (url.pathname.includes('/cardkit/') && process.env.BOTMUX_TEST_CARD_COMMAND === '1') {
+    const body = typeof config.data === 'string' ? JSON.parse(config.data) : config.data;
+    console.log('CAPTURE_CARD=' + JSON.stringify({ method, path: url.pathname, body }));
+    data = method === 'POST' && body?.message_id
+      ? { code: 0, data: { card_id: `card_${body.message_id}` } }
+      : { code: 0, data: {} };
+  } else if (url.pathname.includes('/im/v1/messages/') && method === 'DELETE'
+    && process.env.BOTMUX_TEST_CARD_COMMAND === '1') {
+    data = { code: 0, data: {} };
+  } else if (url.pathname.includes('/im/v1/messages/') && method === 'GET'
+    && process.env.BOTMUX_TEST_CARD_COMMAND === '1') {
+    const messageId = url.pathname.split('/').at(-1)!;
+    data = { code: 0, data: { items: [{ message_id: messageId, chat_id: 'oc_card', root_id: 'om_root',
+      msg_type: 'interactive', deleted: false, body: { content: '{}' } }] } };
   } else if (url.pathname.includes('/cardkit/v1/cards/') && method === 'PUT') {
     const body = typeof config.data === 'string' ? JSON.parse(config.data) : config.data;
     console.log('CAPTURE_REPLY=' + JSON.stringify({ method, path: url.pathname, body }));

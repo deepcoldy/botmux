@@ -16,6 +16,51 @@ import { BYTEDCLI_EXEC_SCHEMA } from '../src/cli/bytedcli-exec-protocol.js';
 let ipc: IpcServerHandle | undefined;
 import {readProcessStartIdentity} from '../src/utils/process-identity.js';
 afterEach(async () => { await ipc?.close(); ipc = undefined;vi.restoreAllMocks(); });
+
+describe('broker missing actor authorization',()=>{
+  const writeArgv=['codebase','mr','close','42','--repo','ns/repo'];
+  function authFixture(options:{error?:string;outcome?:string;personal?:boolean;status?:string;throws?:boolean;staleAfter?:boolean}={}){
+    let executed=0,asked=0,stale=false;
+    const authority:any={daemonBootId:'boot',botAppId:'app',sessionId:'s-broker',turnId:'turn-A',workerGeneration:1,
+      dispatchAttempt:0,policyFingerprint:'p',executionIdentity:'actor',actor:{verifiedEmail:'a@example.com',credentialOpenId:'ou_A',source:'local'},
+      ...(options.personal===false?{}:{personalAuthOpenId:'ou_A'}),current:()=>stale?'execution_stale':undefined,recheck:async()=>stale?'execution_stale':undefined};
+    const broker=new BytedcliBroker({authority:async()=>({ok:true,authority}),
+      requestActorAuthorization:async(input:any)=>{
+        expect(input.authority).toBe(authority);expect(input.signal.aborted).toBe(false);asked++;
+        if(options.throws)throw new Error('https://secret.example/?token=private');
+        if(options.staleAfter)stale=true;
+        return {status:options.status??'delivered',message:'https://secret.example/?token=private'};
+      },
+      executor:{execute:async r=>{executed++;return {schema:BYTEDCLI_EXEC_SCHEMA,requestId:r.requestId,operationId:r.operation.id,
+        effectiveIdentity:{kind:'none'},outcome:options.outcome??'rejected',stdoutBase64:'',stderrBase64:'',exitCode:77,errorCode:options.error??'actor_auth_required'};},retireSession:async()=>{},close:async()=>{}}} as any);
+    return {broker,asked:()=>asked,executed:()=>executed};
+  }
+  it('requests the frozen actor card while preserving the refusal and never replaying the write',async()=>{
+    const f=authFixture();ipc=await startIpcServer({port:0,host:'127.0.0.1',authRequired:true,bytedcliBroker:f.broker});
+    const result=await (await post({...body,argv:writeArgv})).json();
+    expect(f.asked()).toBe(1);expect(f.executed()).toBe(1);
+    expect(result).toMatchObject({outcome:'rejected',errorCode:'actor_auth_required',exitCode:77});
+    expect(Buffer.from(result.stderrBase64,'base64').toString()).toContain('authorization=delivered');
+    expect([JSON.stringify(result),Buffer.from(result.stdoutBase64,'base64').toString(),Buffer.from(result.stderrBase64,'base64').toString()].join('\n'))
+      .not.toMatch(/secret|token=|https:/);
+  });
+  it.each([{personal:false},{error:'authorization_revoked'},{error:'actor_identity_unverified'},{error:'machine_auth_required'},
+    {outcome:'write_outcome_unknown'}])('does not request personal authorization for %j',async options=>{
+    const f=authFixture(options);ipc=await startIpcServer({port:0,host:'127.0.0.1',authRequired:true,bytedcliBroker:f.broker});
+    await (await post({...body,argv:writeArgv})).json();expect(f.asked()).toBe(0);
+  });
+  it('delivery failure preserves the missing-auth refusal without leaking provider details',async()=>{
+    const f=authFixture({throws:true});ipc=await startIpcServer({port:0,host:'127.0.0.1',authRequired:true,bytedcliBroker:f.broker});
+    const result=await (await post({...body,argv:writeArgv})).json();
+    expect(f.asked()).toBe(1);expect(result).toMatchObject({outcome:'rejected',errorCode:'actor_auth_required'});
+    expect(Buffer.from(result.stderrBase64,'base64').toString()).toContain('authorization=unavailable');
+    expect(Buffer.from(result.stderrBase64,'base64').toString()).not.toMatch(/secret|token=|https:/);
+  });
+  it('turn replacement during authorization does not publish an old result into its successor',async()=>{
+    const f=authFixture({staleAfter:true});ipc=await startIpcServer({port:0,host:'127.0.0.1',authRequired:true,bytedcliBroker:f.broker});
+    expect(await (await post({...body,argv:writeArgv})).json()).toMatchObject({outcome:'rejected',errorCode:'execution_stale'});
+  });
+});
 const body = { schema: BYTEDCLI_EXEC_SCHEMA, sessionId: 's-broker', requestId: 'r-1', argv: ['codebase','repo','list','--json'] };
 async function post(value: unknown, extraHeaders: Record<string,string> = {}) {
   return fetch(`http://127.0.0.1:${ipc!.port}/api/bytedcli-exec`, { method:'POST', headers:{'content-type':'application/json', ...extraHeaders}, body:JSON.stringify(value) });

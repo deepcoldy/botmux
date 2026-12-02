@@ -17,6 +17,23 @@ export type ResourceRangeRequest = (start: number, end: number) => Promise<Resou
 
 class RangeDownloadError extends Error {}
 
+/** Local byte-limit failures are terminal: never retry them or borrow a user token. */
+export class ResourceTooLargeError extends RangeDownloadError {
+  readonly code = 'RESOURCE_TOO_LARGE';
+
+  constructor(readonly maxBytes: number, readonly actualBytes: number) {
+    super(maxBytes === MAX_BYTES
+      ? 'Resource exceeds the 2 GiB download limit'
+      : `Resource exceeds the ${maxBytes}-byte download limit (${actualBytes} bytes)`);
+    this.name = 'ResourceTooLargeError';
+  }
+}
+
+export interface ResourceRangeDownloadOptions {
+  /** Optional caller limit; the existing 2 GiB safety ceiling still applies. */
+  maxBytes?: number;
+}
+
 /** SDK stream errors carry JSON in response.data, not response.data.code.
  * Read only a bounded error body; never serialize the SDK request/credentials. */
 export async function getResourceErrorCode(error: any): Promise<number | undefined> {
@@ -74,8 +91,13 @@ export async function downloadResourceWithRange(
   request: ResourceRangeRequest,
   savePath: string,
   guard?: DownloadDirGuard,
+  options: ResourceRangeDownloadOptions = {},
 ): Promise<void> {
   let total = 0;
+  const maxBytes = options.maxBytes === undefined ? MAX_BYTES : Math.min(options.maxBytes, MAX_BYTES);
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) {
+    throw new RangeDownloadError('Invalid resource download byte limit');
+  }
   // The destination directory may be writable by a sandbox; the caller validated
   // it before any network wait and it must be the same directory when the file
   // lands (identity, and containment when confined).
@@ -104,7 +126,7 @@ export async function downloadResourceWithRange(
       probe = await request(0, 0);
       total = validateRange(probe, 0, 0);
     } finally { probe?.destroy(); }
-    if (total > MAX_BYTES) throw new RangeDownloadError('Resource exceeds the 2 GiB download limit');
+    if (total > maxBytes) throw new ResourceTooLargeError(maxBytes, total);
 
     for (let offset = 0; offset < total;) {
       const end = Math.min(total - 1, offset + CHUNK_BYTES - 1);
@@ -117,6 +139,13 @@ export async function downloadResourceWithRange(
           let received = 0;
           for await (const chunk of response) {
             const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            const receivedThrough = offset + received + buffer.length;
+            // Probe metadata is authoritative, but keep a write-side ceiling as
+            // defense in depth so a malformed body can never cross the caller's
+            // limit even when validation logic changes later.
+            if (receivedThrough > maxBytes) {
+              throw new ResourceTooLargeError(maxBytes, receivedThrough);
+            }
             if (received + buffer.length > want) {
               throw new RangeDownloadError('Resource range body exceeds the requested size');
             }

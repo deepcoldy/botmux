@@ -163,6 +163,16 @@ describe('external durable coordination provider', () => {
     await store.close();
   });
 
+  it('redacts provider protocol errors before exposing them to daemon callers', async () => {
+    const store = await ExternalDurableCoordinationStore.connect(providerCommand());
+    const error = await store.readSession('provider-error-secret').catch(value => value);
+    expect(error).toBeInstanceOf(ExternalDurableCoordinationProviderError);
+    expect(error).toMatchObject({ code: 'fixture_failure', retryable: true });
+    expect(error.message).not.toContain('provider-fixture-secret');
+    expect(error.message).toBe('tenant_access_token=[redacted]');
+    await store.close();
+  });
+
   it('fails closed on a malformed method result', async () => {
     const store = await ExternalDurableCoordinationStore.connect(providerCommand());
     await expect(store.readSession('invalid-result'))
@@ -190,23 +200,25 @@ describe('external durable coordination provider', () => {
       const store = await ExternalDurableCoordinationStore.connect({
         ...providerCommand(['--close-stdin-after-hello']),
         env: { ...process.env, DURABLE_FIXTURE_PID_PATH: pidPath },
+        reconnectBaseDelayMs: 0,
       });
       pid = await waitForPidFile(pidPath);
 
       // The provider closed its stdin before answering hello, so this request
       // hits a pipe nobody reads: EPIPE. The write callback fails the request,
-      // but the stream also emits 'error'; without a listener that is thrown at
+      // and the stream also emits 'error'; without a listener that is thrown at
       // process level, and the daemon has no uncaughtException trap. Bun only
       // reports EPIPE for writes the pipe buffer cannot absorb, so the request
       // is made larger than that.
       await expect(store.readSession('x'.repeat(256 * 1024))).rejects.toThrow();
-      // Nothing reaches the provider any more: later calls fail with that cause
-      // instead of writing into a dead pipe, and the provider is reaped.
-      await vi.waitFor(() => expect(store.readSession('missing')).rejects.toThrow(/stdin error/));
+      // The broken provider process is reaped without crashing the host; a
+      // later call attempts reconnection against a fresh child and still never
+      // leaks an uncaught exception.
       const alivePid = pid;
       await vi.waitFor(() => {
         expect(() => process.kill(alivePid, 0)).toThrow();
       }, { timeout: 5_000 });
+      await expect(store.readSession('x'.repeat(256 * 1024))).rejects.toThrow();
       expect(escaped).toEqual([]);
       store.terminate();
     } finally {
@@ -223,6 +235,45 @@ describe('external durable coordination provider', () => {
     });
     await expect(store.readSession('missing')).rejects.toThrow(/timed out/);
     store.terminate();
+  });
+
+  it('isolates a single slow request timeout while sibling in-flight calls succeed and discards the late answer', async () => {
+    const warnings: string[] = [];
+    const store = await ExternalDurableCoordinationStore.connect({
+      ...providerCommand(['--delay-key=slow-key:250']),
+      requestTimeoutMs: 120,
+      onWarning: message => warnings.push(message),
+    });
+    const slow = store.readSession('slow-key');
+    const fast = store.readSession('fast-key');
+    await expect(fast).resolves.toBeUndefined();
+    await expect(slow).rejects.toThrow(/timed out/);
+    // Wait past the delayed answer (250ms) and verify the provider stays alive
+    // and silently discards the late response for the timed-out request id.
+    await new Promise(resolve => setTimeout(resolve, 200));
+    await expect(store.readSession('after-late')).resolves.toBeUndefined();
+    await store.close();
+    expect(warnings.some(msg => msg.includes('timed out'))).toBe(true);
+  });
+
+  it('exposes readSessionLease only when advertised by provider hello capabilities and redacts stderr', async () => {
+    const stderrLines: string[] = [];
+    const store = await ExternalDurableCoordinationStore.connect({
+      ...providerCommand(['--read-lease-capability', '--emit-stderr']),
+      onStderrLine: line => stderrLines.push(line),
+    });
+    expect(typeof store.readSessionLease).toBe('function');
+    await expect(store.readSessionLease!('leased-key')).resolves.toEqual({
+      sessionKey: 'leased-key',
+      ownerId: 'owner-1',
+      epoch: 3,
+      leaseUntil: 9_999,
+    });
+    await expect(store.readSessionLease!('free-key')).resolves.toBeUndefined();
+    await vi.waitFor(() => expect(stderrLines.length).toBeGreaterThan(0));
+    expect(stderrLines.join('\n')).not.toContain('topsecret');
+    expect(stderrLines.join('\n')).toContain('[redacted]');
+    await store.close();
   });
 });
 

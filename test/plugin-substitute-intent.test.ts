@@ -105,6 +105,26 @@ describe('substitute intent plugin', () => {
     expect(endpoints.some(candidate => upstreamPathMatchesReservedEndpoint('/INTERNAL/%63lassify/', candidate))).toBe(true);
   });
 
+  it('keeps the classifier and IM bridge callbacks and credentials independent in one service', () => {
+    const source = createPackage();
+    const bridgeDir = join(source, 'dist', 'im-user-bridge');
+    const endpoints = { status: '/bridge/status', send: '/bridge/send' };
+    mkdirSync(bridgeDir);
+    writeFileSync(join(bridgeDir, 'index.json'), JSON.stringify({
+      schemaVersion: 1, platforms: ['lark'], capabilities: ['status', 'send'], endpoints,
+    }));
+
+    const { record } = installLocalPlugin(source);
+    const reserved = collectReservedPluginCallbackEndpoints(record.contributions);
+    expect(reserved).toEqual(expect.arrayContaining([endpoint, endpoints.status, endpoints.send]));
+    const { env } = resolvePluginServiceSpec(record, {
+      port: 40121, pm2: { script: './service/server.js' },
+    }).external;
+    expect(env.BOTMUX_PLUGIN_SUBSTITUTE_INTENT_TOKEN).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(env.BOTMUX_PLUGIN_IM_USER_BRIDGE_TOKEN).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(env.BOTMUX_PLUGIN_SUBSTITUTE_INTENT_TOKEN).not.toBe(env.BOTMUX_PLUGIN_IM_USER_BRIDGE_TOKEN);
+  });
+
   it('rejects callback registration without a host service', () => {
     const source = createPackage({ withService: false });
     expect(() => scanPluginContributions(join(source, 'dist'), { schemaVersion: 1, id: pluginId }))

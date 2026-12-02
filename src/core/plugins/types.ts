@@ -115,6 +115,22 @@ export interface PluginWebhooksContribution {
   routes: PluginWebhookRouteEntry[];
 }
 
+export type PluginImUserBridgeCapability = 'status' | 'send' | 'react';
+
+export interface PluginImUserBridgeEndpoints {
+  status: string;
+  send: string;
+  react?: string;
+}
+
+/** Public, install-time declaration of a user-identity IM bridge exposed by a plugin service. */
+export interface PluginImUserBridgeContribution {
+  schemaVersion: 1;
+  platforms: string[];
+  capabilities: PluginImUserBridgeCapability[];
+  endpoints: PluginImUserBridgeEndpoints;
+}
+
 export interface PluginContributions {
   bytedcliOperationPresets?: PluginBytedcliOperationPresetsContribution;
   skills?: PluginSkillEntry[];
@@ -126,6 +142,7 @@ export interface PluginContributions {
   commands?: PluginCommandsContribution;
   substituteIntent?: PluginSubstituteIntentContribution;
   webhooks?: PluginWebhooksContribution;
+  imUserBridge?: PluginImUserBridgeContribution;
   prerequisites?: PluginRuntimeEntrypoint;
 }
 
@@ -228,4 +245,5 @@ export interface PluginMaterializedFile {
   commands?: PluginCommandsContribution;
   substituteIntent?: PluginSubstituteIntentContribution;
   webhooks?: PluginWebhooksContribution;
+  imUserBridge?: PluginImUserBridgeContribution;
 }

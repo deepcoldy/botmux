@@ -16,8 +16,15 @@
  * the person can get it — the link itself is never posted.
  */
 import { t, type Locale } from '../i18n/index.js';
+import { getLarkGatePriorAttemptErrors } from '../im/lark/api-gate.js';
 
 export type AuthLinkDelivery = 'inline' | 'dm' | 'ephemeral' | 'dm_failed' | 'cancelled_before_write';
+
+/** A queued egress fence refused before any provider write. Other errors
+ * may follow provider acceptance and must retain the delivery claim. */
+export class AuthLinkWriteCancelledError extends Error {
+  constructor() { super('authorization context changed before write'); }
+}
 
 export interface AuthLinkDeliveryInput {
   /** True only for a one-to-one chat between the initiator and the bot. */
@@ -51,9 +58,17 @@ export async function deliverAuthLink(input: AuthLinkDeliveryInput): Promise<Aut
   let providerAttempted = false;
   const attempt = async (send: () => Promise<unknown>): Promise<'sent' | 'failed' | 'cancelled'> => {
     if (input.isCurrent?.() === false) return 'cancelled';
+    const previouslyAttempted=providerAttempted;
     providerAttempted = true;
     try { await send(); return 'sent'; }
-    catch { return 'failed'; }
+    catch (error) {
+      // A retry fence can cancel after an earlier transient provider write.
+      // That write has an unknown outcome, so its delivery claim must survive.
+      if (error instanceof AuthLinkWriteCancelledError && getLarkGatePriorAttemptErrors(error).length === 0) {
+        providerAttempted=previouslyAttempted; return 'cancelled';
+      }
+      return 'failed';
+    }
   };
   if (input.openId) {
     const openId = input.openId;

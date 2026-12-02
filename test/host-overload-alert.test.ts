@@ -367,6 +367,21 @@ describe('computeOverloadThresholds — hysteresis (exit strictly below enter)',
     expect(t.exitMemUsedFrac).toBe(0.8);
   });
 
+  it('silently derives exit below enter when BOTMUX_OVERLOAD_EXIT_* env is unset', () => {
+    const warnings: string[] = [];
+    const t = computeOverloadThresholds({
+      cpuCount: 8,
+      configEnterLoadRatio: 0.9,
+      configEnterMemUsedFrac: 0.8,
+      warn: (m) => warnings.push(m),
+    });
+    expect(t.enterLoadRatio).toBe(0.9);
+    expect(t.exitLoadRatio).toBeCloseTo(0.855, 10);
+    expect(t.enterMemUsedFrac).toBe(0.8);
+    expect(t.exitMemUsedFrac).toBeCloseTo(0.76, 10);
+    expect(warnings).toEqual([]);
+  });
+
   it('clamps a misconfigured exit >= enter down to 95% of enter and warns', () => {
     const warnings: string[] = [];
     const t = computeOverloadThresholds({

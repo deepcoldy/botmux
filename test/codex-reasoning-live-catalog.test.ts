@@ -1,3 +1,4 @@
+import { selectionKeyForBot } from '../src/setup/cli-selection.js';
 /**
  * Codex reasoning levels follow the live model catalogue of the runtime that
  * launches the model (`codex debug models`), with the static table as the
@@ -206,6 +207,16 @@ describe('launch-time gate', () => {
     expect(loadCatalog).not.toHaveBeenCalled();
   });
 
+  it('requires a catalogue for custom launchers, including ordinary reasoning levels', async () => {
+    const loadCatalog = vi.fn(async () => [{ slug: 'custom-model', reasoningEfforts: ['high'] }]);
+    await expect(resolveCodexLaunchReasoningEffort({ cliId: 'codex', model: 'custom-model', effort: 'high', loadCatalog, requireCatalog: true }))
+      .resolves.toEqual({ effort: 'high' });
+    await expect(resolveCodexLaunchReasoningEffort({ cliId: 'codex', model: 'custom-model', effort: 'low', loadCatalog, requireCatalog: true }))
+      .resolves.toMatchObject({ dropped: { effort: 'low', supported: ['high'] } });
+    await expect(resolveCodexLaunchReasoningEffort({ cliId: 'codex', model: 'custom-model', effort: 'medium', loadCatalog: async () => null, requireCatalog: true }))
+      .resolves.toMatchObject({ dropped: { effort: 'medium', supported: [] } });
+  });
+
   it('launches a catalogue-only level and drops it when nothing vouches for it', async () => {
     const launch = (loadCatalog: (() => Promise<ReasoningCatalog | null>) | null, model = FUTURE) =>
       resolveCodexLaunchReasoningEffort({ cliId: 'codex', model, effort: 'max', loadCatalog });
@@ -226,7 +237,7 @@ describe('launch-time gate', () => {
     const send = vi.fn();
     const gate = loadWorkerFunction<(cfg: any, cliBin: string, env: NodeJS.ProcessEnv) => Promise<string | undefined>>(
       'codexLaunchReasoningEffort',
-      { resolveCodexLaunchReasoningEffort, codexReasoningEffortDroppedNotice, loadCodexServiceTierCatalog, isRemoteBackendType, log, send, currentBotmuxTurnId: 'om_turn' },
+      { resolveCodexLaunchReasoningEffort, codexReasoningEffortDroppedNotice, loadCodexServiceTierCatalog, isRemoteBackendType, selectionKeyForBot, log, send, currentBotmuxTurnId: 'om_turn' },
     );
     const cfg = { cliId: 'codex', model: FUTURE, reasoningEffort: 'max', backendType: 'tmux' };
     const env = { CODEX_HOME: '/fixture/codex-home' };

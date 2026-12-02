@@ -152,6 +152,47 @@ describe('reply-card recovery under partial writes and overlapping writers', () 
   expect(store.read(key)?.silentTurn).toBeUndefined();
   expect(remote).not.toContain('silent_superseded');
  });
+ it('maps superseded ambiguous terminals to superseded phase on unified cards without interruption copy',async()=>{
+  const ds:any={larkAppId:key.larkAppId,chatId:input.chatId,chatType:'group',rootMessageId:input.rootId,
+    session:{sessionId:key.sessionId,status:'active',rootMessageId:input.rootId}};
+  await drain(settleTurnReplyCardTerminal(ds,{turnId:key.turnId,status:'ambiguous',
+    errorCode:'antigravity_turn_superseded',durationMs:120,unprocessedQueuedCount:2},
+    async()=>{throw Error('must patch existing card')},()=>true));
+  expect(store.read(key)).toMatchObject({phase:'superseded',durationMs:120});
+  expect(store.read(key)?.unprocessedQueuedCount).toBeUndefined();
+  const elementIds=(JSON.parse(remote).body?.elements??[]).map((el:any)=>el.element_id);
+  expect(elementIds).toContain('botmux_turn_status');
+  expect(elementIds).not.toContain('botmux_turn_progress_0');
+  expect(elementIds).not.toContain('botmux_turn_queued_failed_notice');
+ });
+ it('silently retires an unshown unified card for a superseded ambiguous terminal without posting',async()=>{
+  const unshownKey={...key,turnId:'om_unshown_superseded'};
+  await store.prepare(unshownKey,{mode:'unified',chatId:input.chatId,rootId:input.rootId});
+  const ds:any={larkAppId:key.larkAppId,chatId:input.chatId,chatType:'group',rootMessageId:input.rootId,
+    session:{sessionId:key.sessionId,status:'active',rootMessageId:input.rootId}};
+  let sent=0;
+  await drain(settleTurnReplyCardTerminal(ds,{turnId:unshownKey.turnId,status:'ambiguous',
+    errorCode:'antigravity_turn_superseded',durationMs:50},async()=>{sent++;return 'om_unexpected';},()=>true));
+  expect(sent).toBe(0);
+  expect(store.read(unshownKey)).toMatchObject({phase:'superseded'});
+  expect(store.read(unshownKey)?.messageId).toBeUndefined();
+ });
+ it('keeps genuine ambiguous interruptions and failed terminals visible on unified cards',async()=>{
+  const ds:any={larkAppId:key.larkAppId,chatId:input.chatId,chatType:'group',rootMessageId:input.rootId,
+    session:{sessionId:key.sessionId,status:'active',rootMessageId:input.rootId}};
+  await drain(settleTurnReplyCardTerminal(ds,{turnId:key.turnId,status:'ambiguous',
+    errorCode:'antigravity_interrupted',durationMs:90},async()=>{throw Error('must patch existing card')},()=>true));
+  expect(store.read(key)).toMatchObject({phase:'ambiguous'});
+  const elementIds=(JSON.parse(remote).body?.elements??[]).map((el:any)=>el.element_id);
+  expect(elementIds).toContain('botmux_turn_status');
+  expect(elementIds).toContain('botmux_turn_progress_0');
+  const failedKey={...key,turnId:'om_failed_superseded_code'};
+  await store.prepare(failedKey,{mode:'unified',chatId:input.chatId,rootId:input.rootId});
+  await store.update(failedKey,{kind:'start'},io);
+  await drain(settleTurnReplyCardTerminal(ds,{turnId:failedKey.turnId,status:'failed',
+    errorCode:'antigravity_turn_superseded',durationMs:95},async()=>{throw Error('must patch existing card')},()=>true));
+  expect(store.read(failedKey)).toMatchObject({phase:'failed'});
+ });
  it('sweep re-renders a settled card when externalFinal is marked after the terminal',async()=>{
   await store.update(key,{kind:'terminal',phase:'completed',silent:true,durationMs:123},io);
   const settled=store.read(key)!;

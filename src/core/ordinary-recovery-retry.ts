@@ -20,6 +20,7 @@
  *    turn may have half-run (buildRecoveryRetryContent).
  */
 import { randomUUID } from 'node:crypto';
+import { recoveryReplyCardHandoff } from './reply-card-turn-start.js';
 import type { TrustedCaller } from '../types.js';
 import type { DaemonSession } from './types.js';
 import { advancePendingStreamingCardTurn } from './streaming-card-post-slot.js';
@@ -144,7 +145,9 @@ export async function retryOrdinaryRecoveryNotice(
       hookEnvelope: record.retry.hookEnvelope,
       willUseLiveWorker,
     });
+    const handoff = recoveryReplyCardHandoff(ds, turnId);
     let rejected = false;
+    let deferred = false;
     // sendWorkerInput reports IPC failure as `false`; forkWorker only throws
     // before spawning (e.g. a deleted working directory). Either way nothing
     // reached the CLI. `deferDuringDeviceIsolation: false` makes a fork that
@@ -152,14 +155,26 @@ export async function retryOrdinaryRecoveryNotice(
     // synchronously instead of reporting `deferred` and failing later, after
     // this click was already recorded as accepted.
     const accepted = willUseLiveWorker
-      ? sendWorkerInput(ds, replayed, turnId, { trustedCaller: recoveredCaller, atMostOnce: true, failedTurnResendOf: logicalTurnId })
+      ? sendWorkerInput(ds, replayed, turnId, {
+        trustedCaller: recoveredCaller, atMostOnce: true, failedTurnResendOf: logicalTurnId,
+        onDeferred: () => { deferred = true; handoff.deferred(); },
+      })
       : forkWorker(ds, replayed, {
         resume: ds.hasHistory, turnId, trustedCaller: recoveredCaller, atMostOnce: true,
       }, {
         deferDuringDeviceIsolation: false,
-        onAdmission: admission => { rejected = admission === 'rejected'; },
+        onAdmission: admission => {
+          rejected = admission === 'rejected';
+          if (admission === 'accepted') handoff.accepted();
+          else if (admission === 'deferred') { deferred = true; handoff.deferred(); }
+          else handoff.rejected();
+        },
       });
-    if (!accepted || rejected) throw new Error('worker refused the re-delivery');
+    if (!accepted || rejected) {
+      if (!deferred) handoff.rejected();
+      throw new Error('worker refused the re-delivery');
+    }
+    if (willUseLiveWorker && !deferred) handoff.accepted();
     rememberLastCliInput(ds, userPrompt, replayed, turnId);
     const settled = updateOrdinaryRecoveryNotice(ds, logicalTurnId, entry => {
       if (entry.retried?.turnId === turnId) entry.retried.state = 'accepted';
