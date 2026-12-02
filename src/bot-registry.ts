@@ -1,5 +1,6 @@
 import { CORE_ONLY_BACKENDS, validateCoreOnlyBotProfile } from './core/core-only-bot-profile.js';
 import { coreOnlyBotProfileJson, isCoreOnlyEnv } from './core/runtime-mode.js';
+import type { WorkflowHumanGatePolicy } from './types.js';
 import { normalizeCustomModels } from './core/model-value-pattern.js';
 import { normalizeOwnerGroupFollowConfig, type OwnerGroupFollowConfig } from './services/owner-group-follow-policy.js';
 import { validateSessionGroupCollaborationConfig, type SessionGroupCollaborationConfig } from './services/collab-group-config.js';
@@ -1492,7 +1493,7 @@ export interface SessionGroupConfig {
   avatar?: 'auto' | 'off';
 }
 
-export interface BotConfig {
+export interface BotConfig extends WorkflowHumanGatePolicy {
   larkAppId: string;
   larkAppSecret: string;
   /**
@@ -5090,6 +5091,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // 只落显式 true（undefined = 关），与 restrictGrantCommands 同款，保持 bots.json 干净。
       p2pOpen: entry.p2pOpen === true || undefined,
       scheduleCreateByTalkers: entry.scheduleCreateByTalkers === true || undefined,
+      workflowAutoApproveHumanGates: entry.workflowAutoApproveHumanGates === true || undefined,
       scheduleTalkerMaxTasks: typeof entry.scheduleTalkerMaxTasks === 'number'
         && Number.isInteger(entry.scheduleTalkerMaxTasks)
         && entry.scheduleTalkerMaxTasks >= 1 && entry.scheduleTalkerMaxTasks <= 100
