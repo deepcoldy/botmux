@@ -20,7 +20,7 @@
  *   masking `~/.qoder` with `bwrap --tmpfs` breaks `execvp` unless
  *   `<canonicalHostQoder>/bin` is selectively `--ro-bind` carved back in.
  */
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   closeSync,
   constants,
@@ -41,6 +41,7 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { withFileLockSync } from '../utils/file-lock.js';
 
 export const QODER_CONFIG_DIR_ENV = 'QODER_CONFIG_DIR';
 export const QODER_SUBDIR = 'qoder';
@@ -115,8 +116,23 @@ export interface ProvisionQoderIsolatedHomeResult {
 interface PinnedDirectory {
   realPath: string;
   anchorPath: string;
-  fd?: number;
-  procAnchored: boolean;
+  fd: number;
+}
+
+/** Deterministic seams for cross-process and directory-swap regression tests. */
+interface QoderIsolatedHomeTestHooks {
+  /** Runs after both host auth files have been read, while the provision lock is held. */
+  afterHostAuthRead?: () => void;
+  /** Runs immediately before an anchored unlink of the named leaf. */
+  beforePinnedFileUnlink?: (leafName: string) => void;
+}
+
+let qoderIsolatedHomeTestHooks: QoderIsolatedHomeTestHooks | undefined;
+
+export function __testOnly_setQoderIsolatedHomeHooks(
+  hooks?: QoderIsolatedHomeTestHooks,
+): void {
+  qoderIsolatedHomeTestHooks = hooks;
 }
 
 function sameInode(left: Pick<Stats, 'dev' | 'ino'>, right: Pick<Stats, 'dev' | 'ino'>): boolean {
@@ -148,9 +164,8 @@ function stripTrailingSlashes(p: string): string {
  * existing ancestor and appends the remaining segments.
  */
 function canonicalizeWorkingDir(dir: string): string | null {
-  const trimmed = dir.trim();
-  if (!trimmed) return null;
-  const abs = resolve(trimmed);
+  if (!dir.trim()) return null;
+  const abs = resolve(dir);
   try {
     return stripTrailingSlashes(realpathSync(abs));
   } catch {
@@ -211,21 +226,6 @@ export function resolveQoderPatEnvKey(
   return null;
 }
 
-function assertRealDirectoryPath(dirPath: string, label: string): Stats {
-  let st: Stats;
-  try {
-    st = lstatSync(dirPath);
-  } catch (error) {
-    throw new UnsafeQoderIsolatedHomeError(
-      `${label} is inaccessible: ${(error as Error).message}`,
-    );
-  }
-  if (st.isSymbolicLink() || !st.isDirectory()) {
-    throw new UnsafeQoderIsolatedHomeError(`${label} is not a regular directory`);
-  }
-  return st;
-}
-
 interface OpenPinnedDirectoryOptions {
   realPath?: string;
   enforceMode0700?: boolean;
@@ -237,6 +237,8 @@ interface OpenPinnedDirectoryOptions {
  * On Linux with procfs, subsequent leaf and child-directory operations route
  * through `/proc/self/fd/<fd>` so a concurrent rename of any bot-writable
  * directory cannot redirect host writes outside the pinned directory inode.
+ * Other platforms fail closed: Node/Bun exposes no portable unlinkat/renameat,
+ * and macOS `/dev/fd` fdesc nodes do not support child lookup or rename/remove.
  */
 function openPinnedDirectory(
   openPath: string,
@@ -256,22 +258,9 @@ function openPinnedDirectory(
   const enforceMode0700 = options.enforceMode0700 !== false;
 
   if (process.platform === 'win32') {
-    let st: Stats;
-    try {
-      st = lstatSync(openPath);
-    } catch (error) {
-      if (options.allowMissing && (error as NodeJS.ErrnoException).code === 'ENOENT') {
-        return null;
-      }
-      throw new UnsafeQoderIsolatedHomeError(
-        `${label} is inaccessible: ${(error as Error).message}`,
-      );
-    }
-    if (st.isSymbolicLink() || !st.isDirectory()) {
-      throw new UnsafeQoderIsolatedHomeError(`${label} is not a regular directory`);
-    }
-    const resolved = options.realPath ?? realpathSync(openPath);
-    return { realPath: resolved, anchorPath: resolved, procAnchored: false };
+    throw new UnsafeQoderIsolatedHomeError(
+      `${label} requires directory-descriptor anchoring, which is unavailable on Windows`,
+    );
   }
 
   let fd: number;
@@ -297,27 +286,29 @@ function openPinnedDirectory(
       fchmodSync(fd, 0o700);
     }
 
-    if (process.platform === 'linux') {
-      const procPath = `/proc/self/fd/${fd}`;
-      try {
-        const anchoredStats = statSync(procPath);
-        if (sameInode(openedStats, anchoredStats)) {
-          const resolvedRealPath = options.realPath ?? realpathSync(procPath);
-          return { realPath: resolvedRealPath, anchorPath: procPath, fd, procAnchored: true };
-        }
-        throw new UnsafeQoderIsolatedHomeError(`${label} directory descriptor inode mismatch`);
-      } catch (error) {
-        if (error instanceof UnsafeQoderIsolatedHomeError) throw error;
-        // Minimal/chrooted Linux without procfs: retain non-proc fallback.
-      }
+    const anchorBase = process.platform === 'linux' ? '/proc/self/fd' : null;
+    if (!anchorBase) {
+      throw new UnsafeQoderIsolatedHomeError(
+        `${label} cannot be provisioned safely without a directory-fd anchor`,
+      );
     }
 
-    const resolvedRealPath = options.realPath ?? realpathSync(openPath);
-    const pathStats = statSync(resolvedRealPath);
-    if (!sameInode(openedStats, pathStats)) {
-      throw new UnsafeQoderIsolatedHomeError(`${label} changed during validation`);
+    const anchorPath = join(anchorBase, String(fd));
+    let anchoredStats: Stats;
+    let resolvedRealPath: string;
+    try {
+      anchoredStats = statSync(anchorPath);
+      if (!sameInode(openedStats, anchoredStats)) {
+        throw new UnsafeQoderIsolatedHomeError(`${label} directory descriptor inode mismatch`);
+      }
+      resolvedRealPath = options.realPath ?? realpathSync(anchorPath);
+    } catch (error) {
+      if (error instanceof UnsafeQoderIsolatedHomeError) throw error;
+      throw new UnsafeQoderIsolatedHomeError(
+        `${label} cannot be provisioned safely without a directory-fd anchor: ${(error as Error).message}`,
+      );
     }
-    return { realPath: resolvedRealPath, anchorPath: resolvedRealPath, fd, procAnchored: false };
+    return { realPath: resolvedRealPath, anchorPath, fd };
   } catch (error) {
     try { closeSync(fd); } catch { /* best effort */ }
     throw error;
@@ -328,9 +319,7 @@ function withPinned<T>(pinned: PinnedDirectory, fn: (dir: PinnedDirectory) => T)
   try {
     return fn(pinned);
   } finally {
-    if (pinned.fd !== undefined) {
-      try { closeSync(pinned.fd); } catch { /* best effort */ }
-    }
+    try { closeSync(pinned.fd); } catch { /* best effort */ }
   }
 }
 
@@ -348,24 +337,10 @@ function ensureAndOpenPinnedSubdir(
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
   }
 
-  const pinned = openPinnedDirectory(childOpenPath, label, {
+  return openPinnedDirectory(childOpenPath, label, {
     realPath: childRealPath,
     enforceMode0700,
   });
-  if (!pinned.procAnchored) {
-    try {
-      const canonicalChild = realpathSync(childRealPath);
-      if (!isStrictlyInside(parent.realPath, canonicalChild)) {
-        throw new UnsafeQoderIsolatedHomeError(`${label} escapes parent directory`);
-      }
-    } catch (error) {
-      if (pinned.fd !== undefined) {
-        try { closeSync(pinned.fd); } catch { /* best effort */ }
-      }
-      throw error;
-    }
-  }
-  return pinned;
 }
 
 function openExistingPinnedSubdir(
@@ -376,26 +351,11 @@ function openExistingPinnedSubdir(
 ): PinnedDirectory | null {
   const childOpenPath = join(parent.anchorPath, name);
   const childRealPath = join(parent.realPath, name);
-  const pinned = openPinnedDirectory(childOpenPath, label, {
+  return openPinnedDirectory(childOpenPath, label, {
     realPath: childRealPath,
     enforceMode0700,
     allowMissing: true,
   });
-  if (pinned === null) return null;
-  if (!pinned.procAnchored) {
-    try {
-      const canonicalChild = realpathSync(childRealPath);
-      if (!isStrictlyInside(parent.realPath, canonicalChild)) {
-        throw new UnsafeQoderIsolatedHomeError(`${label} escapes parent directory`);
-      }
-    } catch (error) {
-      if (pinned.fd !== undefined) {
-        try { closeSync(pinned.fd); } catch { /* best effort */ }
-      }
-      throw error;
-    }
-  }
-  return pinned;
 }
 
 function assertLeafNotSymlinkOrNonRegular(leafPath: string, label: string): Stats | null {
@@ -453,11 +413,6 @@ function writePinnedFileAtomic0600(
     fd = undefined;
     closeSync(toClose);
 
-    if (!dir.procAnchored) {
-      assertRealDirectoryPath(dir.realPath, `${label} parent`);
-      assertLeafNotSymlinkOrNonRegular(leafPath, label);
-    }
-
     try {
       renameSync(tmpPath, leafPath);
     } catch (error) {
@@ -468,9 +423,7 @@ function writePinnedFileAtomic0600(
       throw error;
     }
     createdTmp = false;
-    if (dir.fd !== undefined) {
-      try { fsyncSync(dir.fd); } catch { /* best effort on filesystems without dir fsync */ }
-    }
+    try { fsyncSync(dir.fd); } catch { /* best effort on filesystems without dir fsync */ }
   } catch (error) {
     if (fd !== undefined) {
       try { closeSync(fd); } catch { /* best effort */ }
@@ -523,12 +476,6 @@ function syncPinnedFile(
       if (!st.isFile()) {
         throw new UnsafeQoderIsolatedHomeError(`${label} is not a regular file`);
       }
-      if (!dir.procAnchored) {
-        const pathStat = assertLeafNotSymlinkOrNonRegular(leafPath, label);
-        if (!pathStat || !sameInode(st, pathStat)) {
-          throw new UnsafeQoderIsolatedHomeError(`${label} changed during validation`);
-        }
-      }
       if (st.nlink === 1 && st.size === sourceBytes.length) {
         const existing = readFileSync(fd);
         if (existing.equals(sourceBytes)) {
@@ -562,11 +509,7 @@ function removePinnedRegularFile(
   const existing = assertLeafNotSymlinkOrNonRegular(leafPath, label);
   if (existing === null) return false;
 
-  if (!dir.procAnchored) {
-    assertRealDirectoryPath(dir.realPath, `${label} parent`);
-    assertLeafNotSymlinkOrNonRegular(leafPath, label);
-  }
-
+  qoderIsolatedHomeTestHooks?.beforePinnedFileUnlink?.(leafName);
   try {
     unlinkSync(leafPath);
   } catch (error) {
@@ -578,9 +521,7 @@ function removePinnedRegularFile(
     throw error;
   }
 
-  if (dir.fd !== undefined) {
-    try { fsyncSync(dir.fd); } catch { /* best effort */ }
-  }
+  try { fsyncSync(dir.fd); } catch { /* best effort */ }
   return true;
 }
 
@@ -635,6 +576,21 @@ function readHostRegularFile(path: string, maxBytes: number): HostFileReadResult
   }
 }
 
+const QODER_PROVISION_LOCK_ROOT = '.qoder-provision-locks';
+
+/**
+ * Host-private lock target for one canonical bot home. The lock root is a
+ * SIBLING of botHome, never inside the sandbox's read-write BOT_HOME grant or
+ * QODER_CONFIG_DIR. The hash avoids exposing custom path bytes in lock names.
+ * Used by tests to observe the same lock through its real path while production
+ * accesses the identical inode through the pinned lock-root descriptor.
+ */
+export function qoderProvisionLockTarget(botHome: string): string {
+  const canonicalBotHome = realpathSync(botHome);
+  const key = createHash('sha256').update(canonicalBotHome).digest('hex').slice(0, 32);
+  return join(dirname(canonicalBotHome), QODER_PROVISION_LOCK_ROOT, key);
+}
+
 function withSecuredQoderHome<T>(botHome: string, fn: (qoderDir: PinnedDirectory) => T): T {
   if (!botHome || !botHome.trim()) {
     throw new UnsafeQoderIsolatedHomeError('per-bot home path is empty');
@@ -664,18 +620,31 @@ function withSecuredQoderHome<T>(botHome: string, fn: (qoderDir: PinnedDirectory
     enforceMode0700: false,
   });
   return withPinned(botHomeDir, pinnedBotHome => {
-    const qoderDir = ensureAndOpenPinnedSubdir(
-      pinnedBotHome,
-      QODER_SUBDIR,
-      'per-bot Qoder home',
-      true,
-    );
-    return withPinned(qoderDir, pinnedQoder => {
-      if (!isStrictlyInside(pinnedBotHome.realPath, pinnedQoder.realPath)) {
-        throw new UnsafeQoderIsolatedHomeError('per-bot Qoder home escapes BOT_HOME');
-      }
-      return fn(pinnedQoder);
+    const lockTarget = qoderProvisionLockTarget(pinnedBotHome.anchorPath);
+    const lockRoot = dirname(lockTarget);
+    mkdirSync(lockRoot, { recursive: true, mode: 0o700 });
+    const lockRootDir = openPinnedDirectory(lockRoot, 'Qoder provision lock root', {
+      enforceMode0700: true,
     });
+    return withPinned(lockRootDir, pinnedLockRoot =>
+      // The lock covers settings seeding, HOST reads, and destination sync/scrub.
+      // withFileLockSync provides bounded blocking, live-holder identity checks,
+      // stale crash-lock recovery, and finally-release on every exit path.
+      withFileLockSync(join(pinnedLockRoot.anchorPath, basename(lockTarget)), () => {
+        const qoderDir = ensureAndOpenPinnedSubdir(
+          pinnedBotHome,
+          QODER_SUBDIR,
+          'per-bot Qoder home',
+          true,
+        );
+        return withPinned(qoderDir, pinnedQoder => {
+          if (!isStrictlyInside(pinnedBotHome.realPath, pinnedQoder.realPath)) {
+            throw new UnsafeQoderIsolatedHomeError('per-bot Qoder home escapes BOT_HOME');
+          }
+          return fn(pinnedQoder);
+        });
+      }),
+    );
   });
 }
 
@@ -861,6 +830,7 @@ export function provisionQoderIsolatedHome(
       join(hostAuthDir, QODER_AUTH_MACHINE_ID_FILE),
       MAX_AUTH_FILE_BYTES,
     );
+    qoderIsolatedHomeTestHooks?.afterHostAuthRead?.();
 
     const authDirPinned = ensureAndOpenPinnedSubdir(
       qoderDir,

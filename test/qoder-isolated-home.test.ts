@@ -9,6 +9,7 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -19,16 +20,37 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  FileLockTimeoutError,
+  withFileLockSync,
+} from '../src/utils/file-lock.js';
+import {
+  spawnSyncTsEvalWithRepoImports,
+  spawnTsEvalWithRepoImports,
+} from './helpers/ts-runner.js';
+import {
   QODER_CONFIG_DIR_ENV,
   UnsafeQoderIsolatedHomeError,
+  __testOnly_setQoderIsolatedHomeHooks,
   buildSeededQoderSettings,
   provisionQoderIsolatedHome,
+  qoderProvisionLockTarget,
   resolveQoderBinCarveOutPath,
   resolveQoderPatEnvKey,
   secureQoderHome,
 } from '../src/services/qoder-isolated-home.js';
 
 const tempRoots: string[] = [];
+const QODER_MODULE_URL = new URL('../src/services/qoder-isolated-home.ts', import.meta.url).href;
+const originalPlatformDescriptor = Object.getOwnPropertyDescriptor(process, 'platform')!;
+
+function setPlatformForTest(platform: NodeJS.Platform): void {
+  Object.defineProperty(process, 'platform', {
+    value: platform,
+    configurable: true,
+    enumerable: originalPlatformDescriptor.enumerable,
+    writable: originalPlatformDescriptor.writable,
+  });
+}
 
 function makeTempDir(prefix = 'botmux-qoder-isolated-'): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -76,6 +98,8 @@ function setupHostQoderDir(
 }
 
 afterEach(() => {
+  __testOnly_setQoderIsolatedHomeHooks(undefined);
+  Object.defineProperty(process, 'platform', originalPlatformDescriptor);
   for (const root of tempRoots.splice(0)) {
     rmSync(root, { recursive: true, force: true });
   }
@@ -241,6 +265,113 @@ describe('provisionQoderIsolatedHome — standard mode', () => {
     expect(existsSync(join(result.isolatedConfigDir, '.auth', 'user'))).toBe(false);
     expect(logs.join('\n')).toContain('empty');
   });
+  it('serializes host reads with destination writes so a paused pre-logout snapshot cannot resurrect credentials', async () => {
+    const root = makeTempDir();
+    const v0 = makeOpaqueAuthUserBlob('HOST_AUTH_V0_');
+    const v1 = makeOpaqueAuthUserBlob('HOST_AUTH_V1_');
+    const hostQoder = setupHostQoderDir(root, { userBlob: v0, machineId: makeMachineId() });
+    const botHome = join(root, 'bots', 'bot-concurrent-logout');
+    provisionQoderIsolatedHome({ botHome, sourceConfigDir: hostQoder, env: {} });
+    writeFileSync(join(hostQoder, '.auth', 'user'), v1, { mode: 0o600 });
+
+    const ready = join(root, 'a-host-read-ready');
+    const release = join(root, 'release-a');
+    const childSource = (pauseAfterHostRead: boolean) => `
+      import { existsSync, writeFileSync } from 'node:fs';
+      const qoder = await import(${JSON.stringify(QODER_MODULE_URL)});
+      if (${pauseAfterHostRead}) {
+        qoder.__testOnly_setQoderIsolatedHomeHooks({
+          afterHostAuthRead() {
+            writeFileSync(${JSON.stringify(ready)}, 'ready');
+            const slot = new Int32Array(new SharedArrayBuffer(4));
+            while (!existsSync(${JSON.stringify(release)})) Atomics.wait(slot, 0, 0, 5);
+          },
+        });
+      }
+      const result = qoder.provisionQoderIsolatedHome({
+        botHome: ${JSON.stringify(botHome)},
+        sourceConfigDir: ${JSON.stringify(hostQoder)},
+        assistantMode: false,
+        env: {},
+      });
+      process.stdout.write(JSON.stringify({
+        authMode: result.authMode,
+        copiedAuth: result.copiedAuth,
+        staleAuthRemoved: result.staleAuthRemoved,
+      }));
+    `;
+    const watch = (child: ReturnType<typeof spawnTsEvalWithRepoImports>) => {
+      let stdout = '';
+      let stderr = '';
+      child.stdout!.setEncoding('utf8');
+      child.stderr!.setEncoding('utf8');
+      child.stdout!.on('data', chunk => { stdout += chunk; });
+      child.stderr!.on('data', chunk => { stderr += chunk; });
+      const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveExit, rejectExit) => {
+        child.once('error', rejectExit);
+        child.once('exit', (code, signal) => resolveExit({ code, signal }));
+      });
+      return { child, exited, stdout: () => stdout, stderr: () => stderr };
+    };
+
+    const a = watch(spawnTsEvalWithRepoImports(childSource(true), {
+      cwd: process.cwd(),
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }));
+    let b: ReturnType<typeof watch> | undefined;
+    try {
+      const deadline = Date.now() + 10_000;
+      while (!existsSync(ready)) {
+        if (a.child.exitCode !== null || a.child.signalCode !== null) {
+          throw new Error(`A exited before its host-read barrier: ${a.stderr()}`);
+        }
+        if (Date.now() >= deadline) throw new Error(`A did not reach its host-read barrier: ${a.stderr()}`);
+        await new Promise(resolveWait => setTimeout(resolveWait, 5));
+      }
+
+      b = watch(spawnTsEvalWithRepoImports(childSource(false), {
+        cwd: process.cwd(),
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }));
+      const lockTarget = qoderProvisionLockTarget(botHome);
+      let lockContended = false;
+      try {
+        withFileLockSync(lockTarget, () => {}, { maxWaitMs: 0 });
+      } catch (error) {
+        if (!(error instanceof FileLockTimeoutError)) throw error;
+        lockContended = true;
+      }
+
+      unlinkSync(join(hostQoder, '.auth', 'user'));
+      unlinkSync(join(hostQoder, '.auth', 'machine_id'));
+      // Without the provision lock, drive B's logout cleanup to completion while
+      // A is paused, making the old final-state regression deterministic. With
+      // the lock, B cannot pass its host read until A has released the lock.
+      if (!lockContended) await b.exited;
+      writeFileSync(release, 'release');
+      const aExit = await a.exited;
+      const bExit = await b.exited;
+
+      expect(aExit).toEqual({ code: 0, signal: null });
+      expect(bExit).toEqual({ code: 0, signal: null });
+      expect(JSON.parse(b.stdout())).toEqual({
+        authMode: 'unauthenticated',
+        copiedAuth: false,
+        staleAuthRemoved: true,
+      });
+      expect(existsSync(join(botHome, 'qoder', '.auth', 'user'))).toBe(false);
+      expect(existsSync(join(botHome, 'qoder', '.auth', 'machine_id'))).toBe(false);
+      expect(existsSync(`${lockTarget}.lock`)).toBe(false);
+    } finally {
+      try { writeFileSync(release, 'release'); } catch { /* preserve test failure */ }
+      for (const watcher of [a, b]) {
+        if (watcher && watcher.child.exitCode === null && watcher.child.signalCode === null) {
+          watcher.child.kill('SIGKILL');
+        }
+      }
+      await Promise.allSettled([a.exited, ...(b ? [b.exited] : [])]);
+    }
+  }, 15_000);
 });
 
 describe('provisionQoderIsolatedHome — assistantMode security invariant', () => {
@@ -420,6 +551,23 @@ describe('one-time settings.json seeding', () => {
     expect(seeded).not.toHaveProperty('hooks');
     expect(seeded).not.toHaveProperty('mcpServers');
     expect(seeded).not.toHaveProperty('theme');
+  });
+
+  it('preserves leading and trailing spaces in real working-directory names while rejecting blank input', () => {
+    const root = makeTempDir();
+    const plain = join(root, 'repo');
+    const trailingSpace = join(root, 'repo ');
+    const leadingSpace = join(root, ' leading');
+    mkdirSync(plain);
+    mkdirSync(trailingSpace);
+    mkdirSync(leadingSpace);
+
+    expect(buildSeededQoderSettings(null, [trailingSpace, leadingSpace])).toEqual({
+      permissions: {
+        trustDirectories: [realpathSync(trailingSpace), realpathSync(leadingSpace)],
+      },
+    });
+    expect(buildSeededQoderSettings(null, [' \t '])).toEqual({});
   });
 
   it('preserves bot-local settings.json mutations on subsequent restarts even when host settings change', () => {
@@ -798,6 +946,66 @@ describe('symlink, hardlink, and non-regular file attack defenses', () => {
     expect(lstatSync(join(authDir, 'user')).mode & 0o777).toBe(0o600);
   });
 
+  it('fails closed before mutating auth on macOS and other platforms without a directory-fd anchor', () => {
+    const root = makeTempDir();
+    const userBlob = makeOpaqueAuthUserBlob('ANCHOR_REQUIRED_');
+    const hostQoder = setupHostQoderDir(root, { userBlob, machineId: makeMachineId() });
+    const botHome = join(root, 'bots', 'anchor-required');
+    const initial = provisionQoderIsolatedHome({ botHome, sourceConfigDir: hostQoder, env: {} });
+    const isolatedUser = join(initial.isolatedConfigDir, '.auth', 'user');
+
+    for (const platform of ['darwin', 'freebsd', 'win32'] as const) {
+      setPlatformForTest(platform);
+      expect(() => provisionQoderIsolatedHome({
+        botHome,
+        sourceConfigDir: hostQoder,
+        assistantMode: true,
+        env: { QODER_PAT: 'probe-pat' },
+      })).toThrow(UnsafeQoderIsolatedHomeError);
+    }
+    expect(readFileSync(isolatedUser)).toEqual(userBlob);
+    expect(existsSync(join(initial.isolatedConfigDir, '.auth', 'machine_id'))).toBe(true);
+  });
+
+  it('keeps proc-fd-anchored unlink on the pinned inode when .auth is swapped for a symlink', () => {
+    const root = makeTempDir();
+    const hostQoder = setupHostQoderDir(root, {
+      userBlob: makeOpaqueAuthUserBlob('PINNED_AUTH_'),
+      machineId: makeMachineId(),
+    });
+    const botHome = join(root, 'bots', 'proc-fd-exchange');
+    const initial = provisionQoderIsolatedHome({ botHome, sourceConfigDir: hostQoder, env: {} });
+    const authPath = join(initial.isolatedConfigDir, '.auth');
+    const pinnedAuthPath = join(initial.isolatedConfigDir, '.auth-pinned-original');
+    const outside = join(root, 'outside');
+    mkdirSync(outside);
+    writeFileSync(join(outside, 'user'), 'OUTSIDE_USER_CANARY');
+    writeFileSync(join(outside, 'machine_id'), 'OUTSIDE_MACHINE_CANARY');
+    let swapped = false;
+
+    __testOnly_setQoderIsolatedHomeHooks({
+      beforePinnedFileUnlink(leafName) {
+        if (leafName !== 'user' || swapped) return;
+        swapped = true;
+        renameSync(authPath, pinnedAuthPath);
+        symlinkSync(outside, authPath);
+      },
+    });
+    const result = provisionQoderIsolatedHome({
+      botHome,
+      sourceConfigDir: hostQoder,
+      assistantMode: true,
+      env: { QODER_PAT: 'probe-pat' },
+    });
+
+    expect(result.staleAuthRemoved).toBe(true);
+    expect(swapped).toBe(true);
+    expect(existsSync(join(pinnedAuthPath, 'user'))).toBe(false);
+    expect(existsSync(join(pinnedAuthPath, 'machine_id'))).toBe(false);
+    expect(readFileSync(join(outside, 'user'), 'utf8')).toBe('OUTSIDE_USER_CANARY');
+    expect(readFileSync(join(outside, 'machine_id'), 'utf8')).toBe('OUTSIDE_MACHINE_CANARY');
+  });
+
   it('rejects FIFO and Unix domain socket planted at .auth/user without blocking or leaking raw errors', async () => {
     const root = makeTempDir('q-sock-');
     const hostQoder = setupHostQoderDir(root, { userBlob: makeOpaqueAuthUserBlob('HOST_AUTH_') });
@@ -847,6 +1055,46 @@ describe('symlink, hardlink, and non-regular file attack defenses', () => {
         await new Promise<void>(resolveClose => server.close(() => resolveClose()));
       }
     }
+  });
+
+  it('rejects a host .auth/user FIFO promptly without blocking the provisioning worker', () => {
+    const root = makeTempDir();
+    const hostQoder = setupHostQoderDir(root, { userBlob: null, machineId: null });
+    mkdirSync(join(hostQoder, '.auth'), { recursive: true });
+    execFileSync('mkfifo', [join(hostQoder, '.auth', 'user')]);
+    const botHome = join(root, 'bots', 'host-fifo');
+
+    // Run in a child with a hard timeout: a synchronous blocking open must not
+    // hang the test worker itself when this guard regresses.
+    const run = spawnSyncTsEvalWithRepoImports(`
+      const qoder = await import(${JSON.stringify(QODER_MODULE_URL)});
+      const result = qoder.provisionQoderIsolatedHome({
+        botHome: ${JSON.stringify(botHome)},
+        sourceConfigDir: ${JSON.stringify(hostQoder)},
+        assistantMode: false,
+        env: {},
+      });
+      process.stdout.write(JSON.stringify({
+        authMode: result.authMode,
+        copiedAuth: result.copiedAuth,
+        isolatedConfigDir: result.isolatedConfigDir,
+      }));
+    `, {
+      cwd: process.cwd(),
+      encoding: 'utf8',
+      timeout: 5_000,
+    });
+    if (run.error || run.status !== 0) {
+      throw new Error(`Host FIFO child failed or timed out: ${String(run.error)} ${String(run.stderr)}`);
+    }
+    const result = JSON.parse(String(run.stdout)) as {
+      authMode: string;
+      copiedAuth: boolean;
+      isolatedConfigDir: string;
+    };
+    expect(result.authMode).toBe('unauthenticated');
+    expect(result.copiedAuth).toBe(false);
+    expect(existsSync(join(result.isolatedConfigDir, '.auth', 'user'))).toBe(false);
   });
 
   it('ignores pre-existing symlinked .tmp decoys in .auth/ and qoder/ without touching their targets', () => {
