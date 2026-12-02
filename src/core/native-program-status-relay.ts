@@ -174,28 +174,53 @@ export function tryExecNativeStatusRelay(plan: ProgramStatusRelayPlan, child: { 
   }
 }
 
-/** Only the current embedded image proves ownership in this checkpoint. An
- * older digest requires a durable per-pane proof before enabling releases. */
-export function isNativeStatusRelayProcess(pid: number): boolean {
-  const asset = nativeStatusRelayAsset;
-  if (!asset || process.platform !== 'linux' || !Number.isSafeInteger(pid) || pid <= 1) return false;
+export interface NativeStatusRelayImageIdentity {
+  pid: number;
+  /** Linux /proc stat start ticks. A persisted caller must bind the boot ID. */
+  startTicks: string;
+  device: string;
+  inode: string;
+  sha256: string;
+  launchPlanDigest: string;
+}
+
+/** Read the mapping and birth together. This is kernel evidence about one
+ * process. A caller also needs the managed pane address to establish ownership. */
+export function readNativeStatusRelayImageIdentity(pid: number): NativeStatusRelayImageIdentity | undefined {
+  if (process.platform !== 'linux' || !Number.isSafeInteger(pid) || pid <= 1) return undefined;
   const proc = `/proc/${pid}`;
   const readBirth = () => procStatStartTime(readFileSync(`${proc}/stat`, 'utf8'));
   let fd = -1;
   try {
     const start = readBirth();
     const cmdline = readFileSync(`${proc}/cmdline`);
-    if (cmdline.at(-1) !== 0 || !isCurrentNativeRelayArgv(cmdline.subarray(0, -1).toString('utf8').split('\0'))) return false;
+    if (cmdline.at(-1) !== 0) return undefined;
+    const argv = cmdline.subarray(0, -1).toString('utf8').split('\0');
+    if (!isCurrentNativeRelayArgv(argv)) return undefined;
     const exe = `${proc}/exe`;
     const link = `/memfd:${NATIVE_RELAY_ARGV0} (deleted)`;
-    if (!start || readlinkSync(exe) !== link) return false;
+    if (!start || readlinkSync(exe) !== link) return undefined;
     fd = openSync(exe, 'r');
     const loaded = fstatSync(fd, { bigint: true });
-    if (!loaded.isFile() || loaded.size < 1 || loaded.size > maxImageBytes) return false;
-    if (sha256(readFileSync(fd)) !== asset.sha256) return false;
+    if (!loaded.isFile() || loaded.size < 1 || loaded.size > maxImageBytes) return undefined;
+    const digest = sha256(readFileSync(fd));
     const current = statSync(exe, { bigint: true });
-    return current.dev === loaded.dev && current.ino === loaded.ino && readlinkSync(exe) === link
-      && readFileSync(`${proc}/cmdline`).equals(cmdline) && readBirth() === start;
-  } catch { return false; }
+    if (current.dev !== loaded.dev || current.ino !== loaded.ino || readlinkSync(exe) !== link
+      || !readFileSync(`${proc}/cmdline`).equals(cmdline) || readBirth() !== start) return undefined;
+    return {
+      pid,
+      startTicks: start,
+      device: loaded.dev.toString(),
+      inode: loaded.ino.toString(),
+      sha256: digest,
+      launchPlanDigest: argv[2],
+    };
+  } catch { return undefined; }
   finally { if (fd >= 0) closeSync(fd); }
+}
+
+/** The existing worker accepts the exact helper from this build. */
+export function isNativeStatusRelayProcess(pid: number): boolean {
+  return nativeStatusRelayAsset !== undefined
+    && readNativeStatusRelayImageIdentity(pid)?.sha256 === nativeStatusRelayAsset.sha256;
 }
