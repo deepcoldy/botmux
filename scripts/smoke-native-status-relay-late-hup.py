@@ -33,7 +33,8 @@ sys.exit(23)
 def proc_fields(pid):
     try:
         return Path('/proc/{}/stat'.format(pid)).read_text().rsplit(')', 1)[1].split()
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
+        # Linux can open the stat entry just before exit and return ESRCH on read.
         return []
 
 
