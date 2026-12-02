@@ -164,7 +164,26 @@ describe('botmux replicas CLI', () => {
       },
     );
     expect(waited.exitCode).toBe(0);
-    expect(JSON.parse(waited.output)).toMatchObject({ ok: true, drained: true, replicaId: 'pod-w' });
+    const waitedJson = JSON.parse(waited.output) as {
+      ok: boolean;
+      drained: boolean;
+      replicaId: string;
+      replica?: {
+        drainConfirmed: boolean;
+        drained: boolean;
+        activeSessions: number;
+        activeTurns: number;
+      };
+    };
+    expect(waitedJson).toMatchObject({ ok: true, drained: true, replicaId: 'pod-w' });
+    // The command must report success only on the poll where the generation is
+    // confirmed AND sessions/turns are zero. The intermediate poll state is
+    // already generation-confirmed but still has 1 active session; returning
+    // early on drainConfirmed alone would let a CI gate proceed mid-drain.
+    expect(waitedJson.replica?.drainConfirmed).toBe(true);
+    expect(waitedJson.replica?.drained).toBe(true);
+    expect(waitedJson.replica?.activeSessions).toBe(0);
+    expect(waitedJson.replica?.activeTurns).toBe(0);
 
     // 2. Superseded by concurrent resume -> immediate failure with drain_superseded.
     await daemon.publishBotNode({
