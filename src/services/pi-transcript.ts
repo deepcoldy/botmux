@@ -66,6 +66,8 @@
  * matching turn — identical to Codex/Grok. Non-steered turns stay strictly
  * interleaved (user → assistant_final → user → assistant_final).
  */
+import { isBridgeNothingToSendFinal } from './bridge-fallback-gate.js';
+import type { CodexPendingTurn } from './codex-bridge-queue.js';
 import { closeSync, constants, copyFileSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
@@ -106,6 +108,13 @@ export interface PiBridgeEvent {
    *  stay in the session JSONL / Web terminal. */
   terminalErrorSummary?: string;
   sourceSessionId?: string;
+}
+
+/** Pi can finish an answer while still processing the rest of its queue.
+ * Leave empty, failed and interrupted turns for normal prompt-ready settlement. */
+export function piAnswerCanPublishWhileBusy(turn: CodexPendingTurn): boolean {
+  return (turn.terminalStatus ?? 'completed') === 'completed'
+    && !!turn.finalText?.trim() && !isBridgeNothingToSendFinal(turn.finalText);
 }
 
 /** Assistant stopReason values that can CLOSE a turn (subject to the no-tool-call

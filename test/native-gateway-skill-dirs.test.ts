@@ -92,7 +92,7 @@ describe('built-in skill dirs on the spawn argv', () => {
   const argv = (cli: string, skillPluginDir?: string) => createCliAdapterSync(cli as any).buildArgs({
     sessionId: '00000000-0000-4000-8000-000000000001', resume: false, workingDir: tmpdir(),
     botName: APP, botOpenId: `bot_${APP}`, larkAppId: APP, noTransport: true, locale: 'zh',
-    promptInjection: 'default', hideLocalAddresses: false, disableCliBypass: false, skillPluginDir,
+    promptInjection: 'default', disableCliBypass: false, skillPluginDir,
   } as any) as string[];
   const valuesOf = (args: string[], flag: string) => args.flatMap((a, i) => (a === flag ? [args[i + 1]] : []));
   const shared = (dir: string) => dir.startsWith(join(homedir(), '.botmux'));

@@ -874,6 +874,22 @@ describe('webhook idempotency store (time-dependent branches)', () => {
     await expect(badPromise).resolves.toEqual({ kind: 'released' });
   });
 
+  it('shares a reservation across identities while withholding the first trigger ID', async () => {
+    const store = await import('../src/services/webhook-idempotency.js');
+    store.__testOnly_resetWebhookIdempotency();
+    const at = 1_000_000;
+    const reserve = store.inspectWebhookIdempotency('c', 'k', body, at, 'person@example.com');
+    const fallback = store.inspectWebhookIdempotency('c', 'k', body, at);
+    if (reserve.kind !== 'first' || fallback.kind !== 'in_flight') throw new Error('expected shared reservation');
+    const waiting = fallback.join();
+    store.settleWebhookIdempotency('c', 'k', reserve.token, 'trg_original', at);
+    await expect(waiting).resolves.toEqual({ kind: 'ran' });
+    expect(store.inspectWebhookIdempotency('c', 'k', body, at, 'other@example.com'))
+      .toEqual({ kind: 'duplicate', key: 'k' });
+    expect(store.inspectWebhookIdempotency('c', 'k', body, at, 'person@example.com'))
+      .toEqual({ kind: 'duplicate', key: 'k', firstTriggerId: 'trg_original' });
+  });
+
   it('resolves waiters when the owner reservation is reclaimed by expiry', async () => {
     const store = await import('../src/services/webhook-idempotency.js');
     store.__testOnly_resetWebhookIdempotency();
