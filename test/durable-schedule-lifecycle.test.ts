@@ -439,6 +439,31 @@ describe('durable schedule lifecycle settlement', () => {
     expect(local('a')).toMatchObject({ enabled: false, disabledReason: 'manual' });
   });
 
+  it('accepts a repeat cursor after a newer manual skip that consumed no count', async () => {
+    installBoth(task({ repeat: { times: 2, completed: 0 } }));
+    const triggers: string[] = [];
+    scheduler.setExecuteCallback(async (_fired, context) => {
+      triggers.push(context.trigger);
+      if (context.trigger === 'dashboard') return 'skipped';
+    });
+    vi.setSystemTime(START + 60_000);
+    await tick('a');
+
+    vi.setSystemTime(START + 90_000);
+    useReplica('b');
+    expect(scheduler.runNow('task-lifecycle')).toEqual({ ok: true });
+    await vi.waitFor(() => { expect(local('b')?.lastStatus).toBe('skipped'); });
+    expect(local('b')).toMatchObject({ repeat: { completed: 0 }, nextRunAt: new Date(START + 150_000).toISOString() });
+
+    vi.setSystemTime(START + 150_000);
+    await tick('b');
+    expect(local('b')).toMatchObject({ repeat: { completed: 1 }, nextRunAt: new Date(START + 150_000).toISOString() });
+    expect(triggers).toEqual(['scheduler', 'dashboard']);
+    await tick('b');
+    expect(local('b')).toMatchObject({ enabled: false, repeat: { completed: 2 } });
+    expect(triggers).toEqual(['scheduler', 'dashboard', 'scheduler']);
+  });
+
   it('publishes a newer operator done behind an in-flight expired write', async () => {
     const expired = task({
       enabled: false,

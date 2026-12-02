@@ -2241,14 +2241,17 @@ async function tick(): Promise<void> {
       if (claimRes.kind === 'repeat_state') {
         mutateRuntimeTask(task.id, current => {
           if (!finiteRepeatTimes(current) || current.lastStatus === 'running' || current.manualRunRequested) return;
-          if (current.lastRunAt && Date.parse(current.lastRunAt) > claimRes.state.settledAt) return;
+          const preserveLocalPlan = !!current.lastRunAt
+            && Date.parse(current.lastRunAt) > claimRes.state.settledAt;
           const completed = Math.max(current.repeat?.completed ?? 0, claimRes.state.completed);
           const exhausted = claimRes.state.exhausted || completed >= finiteRepeatTimes(current)!;
           return {
             ...current,
             ...(exhausted ? { enabled: false, disabledReason: 'once_completed' as const } : {}),
             lastRunAt: new Date(claimRes.state.settledAt).toISOString(),
-            nextRunAt: exhausted ? undefined : claimRes.state.plannedNextRunAt ?? current.nextRunAt,
+            nextRunAt: exhausted
+              ? undefined
+              : preserveLocalPlan ? current.nextRunAt : claimRes.state.plannedNextRunAt ?? current.nextRunAt,
             repeat: { ...current.repeat!, completed },
           };
         });
