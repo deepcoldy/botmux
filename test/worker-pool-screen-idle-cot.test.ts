@@ -109,7 +109,7 @@ vi.mock('@larksuiteoapi/node-sdk', () => ({
   LoggerLevel: { info: 2 },
 }));
 
-import { __testOnly_setupWorkerHandlers, initWorkerPool } from '../src/core/worker-pool.js';
+import { __testOnly_setSuspendBackingVerifier, __testOnly_setupWorkerHandlers, initWorkerPool, suspendWorker } from '../src/core/worker-pool.js';
 import type { DaemonSession } from '../src/core/types.js';
 
 interface SetupOptions {
@@ -282,7 +282,7 @@ describe('screen_update working -> idle CoT finalization (real adapter registry)
     // The working→idle edge with work still running must not swap the
     // received ack reaction to the done emoji yet. The latch snapshots the
     // exact pending batch captured at this edge.
-    expect(ds.turnReactionsDeferredForBackground).toEqual({ ackMessageIds: ['om_user_ack'] });
+    expect(ds.turnReactionsDeferredForBackground).toMatchObject({ ackMessageIds: ['om_user_ack'] });
     expect(reactionRemoveMock).not.toHaveBeenCalled();
     expect(reactionAddMock).not.toHaveBeenCalled();
     expect(ds.pendingAckReactions).toHaveLength(1);
@@ -311,7 +311,7 @@ describe('screen_update working -> idle CoT finalization (real adapter registry)
       turnId: 'om_turn',
       dispatchAttempt: 1,
     });
-    expect(ds.turnReactionsDeferredForBackground).toEqual({ ackMessageIds: ['om_user_ack'] });
+    expect(ds.turnReactionsDeferredForBackground).toMatchObject({ ackMessageIds: ['om_user_ack'] });
 
     // A new turn starts while the old background work is still tracked: the
     // deferral latch is cleared on entering working; the pending ack survives.
@@ -348,7 +348,7 @@ describe('screen_update working -> idle CoT finalization (real adapter registry)
       type: 'screen_update', content: 'ready', status: 'idle', backgroundTasks: 1,
       turnId: 'om_turn', dispatchAttempt: 1,
     });
-    expect(ds.turnReactionsDeferredForBackground).toEqual({ ackMessageIds: ['om_user_ack'] });
+    expect(ds.turnReactionsDeferredForBackground).toMatchObject({ ackMessageIds: ['om_user_ack'] });
 
     // Worker payload with no numeric count but cotHoldForBackground:true means a
     // bounded Monitor is still alive (backgroundWaitPayload shape): not a zero.
@@ -406,6 +406,66 @@ describe('screen_update working -> idle CoT finalization (real adapter registry)
     emitIdle(worker);
     await new Promise(resolve => setTimeout(resolve, 10));
     expect(reactionAddMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('defers reactions when the first working -> idle edge is cotHold-only and settles on the real zero', async () => {
+    const { ds, worker } = setup({ cliId: 'kimi' });
+    ds.pendingAckReactions = [
+      { messageId: 'om_user_ack', reactionId: 'react_received', turnId: 'om_turn' },
+    ];
+    worker.emit('message', {
+      type: 'screen_update', content: 'monitor wake', status: 'idle', cotHoldForBackground: true,
+      turnId: 'om_turn', dispatchAttempt: 1,
+    });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(ds.cotHeldForBackground).toBeDefined();
+    expect(reactionAddMock).not.toHaveBeenCalledWith('app_test', 'om_user_ack', 'DONE');
+    expect(ds.pendingAckReactions).toHaveLength(1);
+    expect(ds.turnReactionsDeferredForBackground).toMatchObject({
+      ackMessageIds: ['om_user_ack'], turnId: 'om_turn', dispatchAttempt: 1,
+      workerGeneration: ds.workerGeneration,
+    });
+
+    emitIdle(worker);
+    await vi.waitFor(() => expect(reactionAddMock).toHaveBeenCalledWith('app_test', 'om_user_ack', 'DONE'));
+    expect(reactionAddMock).toHaveBeenCalledTimes(1);
+    expect(ds.pendingAckReactions).toEqual([]);
+  });
+
+  it('does not release a deferred reaction batch from the destroyed CLI on cold resume', async () => {
+    const { ds, worker } = setup({ cliId: 'kimi' });
+    ds.pendingAckReactions = [
+      { messageId: 'om_user_ack', reactionId: 'react_received', turnId: 'om_turn' },
+    ];
+    worker.emit('message', {
+      type: 'screen_update', content: 'ready', status: 'idle', backgroundTasks: 1,
+      turnId: 'om_turn', dispatchAttempt: 1,
+    });
+    expect(ds.turnReactionsDeferredForBackground).toBeTruthy();
+    ds.initConfig = { backendType: 'tmux' } as DaemonSession['initConfig'];
+    __testOnly_setSuspendBackingVerifier(() => true);
+    try {
+      expect(suspendWorker(ds)).toBe(true);
+    } finally {
+      __testOnly_setSuspendBackingVerifier();
+    }
+    expect(ds.lastScreenStatus).toBeUndefined();
+    expect(ds.turnReactionsDeferredForBackground).toBeUndefined();
+
+    const replacement = Object.assign(new EventEmitter(), {
+      killed: false, send: vi.fn(), kill: vi.fn(), pid: 4243,
+      stdout: new EventEmitter(), stderr: new EventEmitter(),
+    });
+    ds.worker = replacement as any;
+    ds.workerGeneration = (ds.workerGeneration ?? 1) + 1;
+    __testOnly_setupWorkerHandlers(ds, replacement as any);
+    replacement.emit('message', {
+      type: 'screen_update', content: 'ready', status: 'idle', turnId: 'om_turn', dispatchAttempt: 1,
+    });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(reactionAddMock).not.toHaveBeenCalledWith('app_test', 'om_user_ack', 'DONE');
+    expect(ds.pendingAckReactions).toHaveLength(1);
+    expect(ds.turnReactionsDeferredForBackground).toBeUndefined();
   });
 
   it.each<[string, SetupOptions]>([

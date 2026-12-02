@@ -15195,6 +15195,7 @@ export function suspendWorker(ds: DaemonSession, reason = 'suspended_idle', stil
   ds.latestSilentScheduledTurn = undefined;
   ds.lastPublishedActiveTurnSilentSchedule = false;
   ds.backgroundTaskCount = undefined;
+  ds.turnReactionsDeferredForBackground = undefined;
   releaseHeldCotMessage(ds);
   failRequiredReplyCotHolds(ds);
   ds.awaySummaryPending = undefined;
@@ -29777,21 +29778,37 @@ function setupWorkerHandlers(
           // / just being processed. Grok card-off sessions hit this when the
           // ready-gate settle fired idle ~seconds after GoGoGo while the CLI
           // was still running the prompt.
-          if (ds.lastScreenStatus === 'working') {
+          const latestPendingAck = ds.pendingAckReactions?.at(-1);
+          const latestPendingAckTurnId = latestPendingAck?.turnId ?? latestPendingAck?.messageId;
+          if ((ds.lastScreenStatus === 'working' || ds.lastScreenStatus === 'analyzing')
+            && ds.turnReactionsDeferredForBackground
+            && shouldRebindDeferredBackgroundReaction(
+              ds.turnReactionsDeferredForBackground,
+              msg,
+              workerGeneration,
+              ds.currentTurnId,
+              latestPendingAckTurnId,
+            )) {
+            // Only a proven newer turn may replace the deferred batch. A
+            // background wake / in-flight frame for the original turn keeps it.
             ds.turnReactionsDeferredForBackground = undefined;
           }
           if (ds.lastScreenStatus === 'idle' || ds.lastScreenStatus === 'limited') {
             recordUsageForDaemonSession(ds);
             if (ds.lastScreenStatus === 'idle' && (prevStatus === 'working' || prevStatus === 'analyzing')) {
-              if (ds.backgroundTaskCount) {
-                // Snapshot the ack batch present at this edge; the later zero
-                // drain settles only these entries (see
-                // settleDeferredBackgroundReactions).
-                ds.turnReactionsDeferredForBackground = {
-                  ackMessageIds: (ds.pendingAckReactions ?? []).map(ack => ack.messageId),
-                };
-              } else {
-                ds.turnReactionsDeferredForBackground = undefined;
+              if (ds.backgroundTaskCount || msg.cotHoldForBackground === true) {
+                if (!ds.turnReactionsDeferredForBackground) {
+                  // Snapshot the ack batch and its exact worker identity. An
+                  // old-turn working/idle cycle cannot widen this batch with
+                  // acknowledgements accepted by a newer turn.
+                  ds.turnReactionsDeferredForBackground = {
+                    ackMessageIds: (ds.pendingAckReactions ?? []).map(ack => ack.messageId),
+                    ...(msg.turnId ? { turnId: msg.turnId } : {}),
+                    ...(msg.dispatchAttempt !== undefined ? { dispatchAttempt: msg.dispatchAttempt } : {}),
+                    workerGeneration,
+                  };
+                }
+              } else if (!ds.turnReactionsDeferredForBackground) {
                 void finishTurnReactions(ds);
               }
               if (screenTurnId && !sessionUsesTurnTerminal(ds, botCfg)) {
@@ -29850,7 +29867,7 @@ function setupWorkerHandlers(
         // Runs after this frame's status/count projection and edge bookkeeping
         // so the snapshot, the cotHold-only veto and cross-status recovery all
         // converge here exactly once.
-        settleDeferredBackgroundReactions(ds, msg);
+        settleDeferredBackgroundReactions(ds, msg, workerGeneration);
 
         // A hidden run retains its identity after the worker retires its capture
         // turn; retained sessions require an exact host-written run association.
@@ -35369,6 +35386,7 @@ function setupWorkerHandlers(
       ds.latestSilentScheduledTurn = undefined;
       ds.lastPublishedActiveTurnSilentSchedule = false;
       ds.backgroundTaskCount = undefined;
+      ds.turnReactionsDeferredForBackground = undefined;
       if (exitedPreviewTarget !== undefined) publishSessionPreviewCleared(ds.session.sessionId);
       dashboardEventBus.publish({
         type: 'session.update',
@@ -36259,6 +36277,41 @@ async function swapAckReactionBatch(
   }
 }
 
+type DeferredBackgroundReactionBatch = NonNullable<DaemonSession['turnReactionsDeferredForBackground']>;
+
+/** Return true only when a working/analyzing frame proves a newer admitted
+ * turn/attempt in the same generation. Missing or unrelated old identity keeps
+ * the original snapshot instead of falling back to a full pending-ack swap. */
+function shouldRebindDeferredBackgroundReaction(
+  deferred: DeferredBackgroundReactionBatch,
+  frame: { turnId?: string; dispatchAttempt?: number },
+  workerGeneration: number,
+  admittedTurnId: string | undefined,
+  latestPendingAckTurnId: string | undefined,
+): boolean {
+  // A replacement generation must never inherit the old deferred batch.
+  if (deferred.workerGeneration !== workerGeneration) return true;
+  if (!frame.turnId) return false;
+  // A synthesized local/scheduled background wake belongs to the existing
+  // background lifetime, not to a newly accepted user turn. If the deferred
+  // turn itself is synthetic, only the exact/newer identity rules below apply.
+  if (isSynthesizedBackgroundTurnId(frame.turnId)
+    && !isSynthesizedBackgroundTurnId(deferred.turnId)) return false;
+  if (deferred.turnId === frame.turnId) {
+    // A newer attempt of the same turn may rebind only when it is also the
+    // latest acknowledged turn; an older attempt cannot evict the snapshot.
+    return deferred.dispatchAttempt !== undefined
+      && frame.dispatchAttempt !== undefined
+      && frame.dispatchAttempt > deferred.dispatchAttempt
+      && frame.turnId === latestPendingAckTurnId
+      && (admittedTurnId === undefined || admittedTurnId === frame.turnId);
+  }
+  // A different turn must be both the currently admitted execution and the
+  // newest pending acknowledgement. An old current/previous frame therefore
+  // cannot capture a message that was accepted later but has not started.
+  return frame.turnId === admittedTurnId && frame.turnId === latestPendingAckTurnId;
+}
+
 /** Settle the reaction batch deferred at a background-busy working→idle edge.
  *
  * The latch carries the exact pending-ack message ids captured at that edge,
@@ -36276,9 +36329,14 @@ async function swapAckReactionBatch(
 function settleDeferredBackgroundReactions(
   ds: DaemonSession,
   frame: { cotHoldForBackground?: boolean } | undefined,
+  workerGeneration: number,
 ): void {
   const deferred = ds.turnReactionsDeferredForBackground;
   if (!deferred) return;
+  if (deferred.workerGeneration !== workerGeneration) {
+    ds.turnReactionsDeferredForBackground = undefined;
+    return;
+  }
   // Outcome-based reaction CLIs settle via the turn_terminal delivery path;
   // the screen idle edge's no-arg settlement is a no-op for them.
   if (usesOutcomeBasedTurnReactions(ds)) {

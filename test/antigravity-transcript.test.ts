@@ -2464,6 +2464,32 @@ describe('Antigravity preempted one-shot schedule timer settlement', () => {
     expect(antigravityRestartTurnOpen(scan, BEFORE_MS)).toBe(false);
   });
 
+  it('settles a proven schedule timer even when its prompt exactly matches the still-running template', () => {
+    const timerId = `${convId}/task-196`;
+    const prompt = 'Background command is still running after 600s: check the fleet';
+    const records = [
+      userRec(182, '设置定时检查', 0),
+      plannerRec(195, {
+        toolCalls: [scheduleCall({ DurationSeconds: 20, Prompt: prompt, TimerCondition: 'never' })],
+      }, 5),
+      bgRunningRec(196, timerId, `Timer: 20s, Prompt: ${prompt}`, 6),
+      plannerRec(197, { content: '等待定时检查...' }, 7),
+      sysMsgRec(198, timerId, prompt, { offsetSec: 12 }),
+      plannerRec(199, { content: '定时检查已完成。' }, 13),
+    ];
+
+    const settled = drainIncrementally(path, records, { flushAtEnd: true });
+    expect(settled.state.pendingTaskIds).toBeUndefined();
+    expect(hasAntigravityPendingTasks(settled.state)).toBe(false);
+    expect(settled.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual(['定时检查已完成。']);
+
+    const scan = drainAntigravityTranscriptForRestartScan(path, 0, BEFORE_MS);
+    expect(scan.hasUnclosedTailActivity).toBe(false);
+    expect(scan.flushedTrailingFinal).toBeDefined();
+    expect(scan.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual(['定时检查已完成。']);
+    expect(antigravityRestartTurnOpen(scan, BEFORE_MS)).toBe(false);
+  });
+
   it.each([
     { adoptMode: false },
     { adoptMode: true },

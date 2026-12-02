@@ -707,12 +707,16 @@ export interface DaemonSession {
    *  run; closing it renders 「任务已完成」. See finalizeOrHoldCotMessage. */
   cotHeldForBackground?: { turnId: string; dispatchAttempt?: number };
   /** Working→idle deferred the ✋→✅ reaction swap because background tasks
-   *  were still running at that edge. `ackMessageIds` is the exact pending-ack
-   *  batch captured at the edge; the later drain settles only that snapshot so
-   *  a message admitted during the deferral window (type-ahead / the next
-   *  turn's acceptance) is not marked DONE before it runs. Cleared on
-   *  re-entering working, on CLI loss, or once the snapshot settles. */
-  turnReactionsDeferredForBackground?: { ackMessageIds: string[] };
+   *  were still running at that edge. The exact ack batch and its worker
+   *  turn/attempt/generation are captured together: old-turn frames cannot
+   *  evict or widen the snapshot, and a replacement generation cannot settle
+   *  it. Cleared on a proven newer working turn, CLI loss, or snapshot drain. */
+  turnReactionsDeferredForBackground?: {
+    ackMessageIds: string[];
+    turnId?: string;
+    dispatchAttempt?: number;
+    workerGeneration: number;
+  };
   /** answerRequired turns need two independent settlement facts. A map avoids
    * a newer terminal evicting an older turn whose durable reply is still due. */
   requiredReplyCotHolds?: Map<string, {

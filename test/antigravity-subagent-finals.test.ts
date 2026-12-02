@@ -352,11 +352,10 @@ describe('Antigravity subagent final delivery', () => {
     'Task id "parent/task-1" timed out',
     'Task id "parent/task-1" completed',
     'Task id "parent/task-1" was cancelled',
-    // A schedule wakeup may carry arbitrary user-defined text that merely
-    // starts with the progress-notice wording; only the fixed
-    // "still running after <N>s:" NotificationTimeoutSeconds template is a
-    // non-terminal progress notice.
+    // Unknown task provenance retains legacy sender-terminal behavior (fail
+    // open), including text identical to the complete progress template.
     'Background task is still running; inspect the job',
+    'Background command is still running after 600s: check the fleet',
   ])('accepts task sender provenance without fixed completion text: %s', content => {
     drain([
       { type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task' },

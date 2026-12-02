@@ -535,7 +535,7 @@ const TASK_NOTIFICATION_ID_RE = /\/task-[A-Za-z0-9._-]+$/;
 // 600s: <command>"), not a loose prefix: schedule/timer wakeups reuse the same
 // task sender with ARBITRARY user-defined prompt text, and a prompt that merely
 // starts with "Background task is still running" must still settle the wait.
-const TASK_STILL_RUNNING_RE = /^Background (?:command|task) is still running after\s+\d+\s*(?:s|sec(?:ond)?s?)\b/i;
+const TASK_STILL_RUNNING_RE = /^Background (?:command|task) is still running after\s+\d+\s*(?:s|sec(?:ond)?s?)\s*:/i;
 const SUBAGENT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TIMER_TASK_DESC_RE = /^Timer:/i;
 const CRON_TASK_DESC_RE = /^Cron:/i;
@@ -687,6 +687,26 @@ export function hasAntigravityPendingTasks(state: AntigravityTranscriptState): b
 
 type AntigravityTaskRun = NonNullable<AntigravityTranscriptState['taskRuns']>[number];
 type AntigravityToolCallBatch = NonNullable<AntigravityTranscriptState['toolCallBatches']>[number];
+type AntigravityTaskNotificationProvenance = Pick<AntigravityTaskRun, 'timerCondition' | 'timerTaskKind'>;
+
+/** NotificationTimeoutSeconds progress is non-terminal only for a journal-proven
+ * non-timer command. A Timer/Cron sender may carry arbitrary user text, even the
+ * complete reminder template, and must retain sender-terminal semantics.
+ *
+ * Unknown provenance deliberately fails OPEN (not a progress notice): this keeps
+ * the pre-existing arbitrary-sender/schedule contract and avoids a permanent
+ * wait when no later completion exists. Unknown includes a missing run or a
+ * RUNNING record without a classifying Task Description. The tradeoff is that a
+ * progress notice observed before its RUNNING journal (or without a description)
+ * can be treated as terminal; ordinary described command RUNNING records are
+ * classified `other` and covered by the journal. */
+function isProvenCommandStillRunningNotice(
+  run: AntigravityTaskNotificationProvenance | undefined,
+  payload: string,
+): boolean {
+  if (!run || !TASK_STILL_RUNNING_RE.test(payload.trim())) return false;
+  return !run.timerCondition && run.timerTaskKind === 'other';
+}
 
 function batchContainsStep(batch: AntigravityToolCallBatch, step: number | undefined): step is number {
   return step !== undefined && batch.startStep <= step && step <= batch.endStep;
@@ -1902,7 +1922,10 @@ function foldRecord(
     const payload = header
       ? (header.match(/(?:^|\s)content=(.*)/)?.[1] ?? header)
       : systemMessagePayload(content);
-    const taskStillRunning = taskSender && TASK_STILL_RUNNING_RE.test(payload.trim());
+    const taskRun = taskSender && sender !== undefined
+      ? state.taskRuns?.find(run => run.taskId === sender)
+      : undefined;
+    const taskStillRunning = taskSender && isProvenCommandStillRunningNotice(taskRun, payload);
     const taskCompletion = taskSender && !taskStillRunning;
     // Older builds omit sender and sometimes [Message] itself. Match only a
     // task result at the payload's start, never a quoted result in a reminder
@@ -2254,9 +2277,11 @@ export function drainAntigravityTranscriptForRestartScan(
       const payload = header
         ? (header.match(/(?:^|\s)content=(.*)/)?.[1] ?? header)
         : systemMessagePayload(content);
+      const taskRun = taskSender && sender !== undefined ? openCrossTurnTasks.get(sender) : undefined;
+      const taskCompletion = taskSender && !isProvenCommandStillRunningNotice(taskRun, payload);
       const legacyMatch = !sender ? payload.match(LEGACY_TASK_RESULT_RE) : null;
       const legacyTaskId = legacyMatch?.[1];
-      const terminalTaskId = taskSender ? sender : legacyTaskId;
+      const terminalTaskId = taskCompletion ? sender : legacyTaskId;
       const wakingSender = extractWakingMessageSender(header, sender, legacyTaskId);
       if (!header && !legacyMatch) {
         const trimmedPayload = payload.trim();
