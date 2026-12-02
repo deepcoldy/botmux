@@ -191,7 +191,7 @@ describe('Codex App clean prompt sidecar', () => {
     expect(built.codexAppInput?.additionalContext?.botmux_attachments.value).toContain('/tmp/readme.md');
   });
 
-  it('keeps only the local-address reminder in codex-app additionalContext when hideLocalAddresses is enabled', () => {
+  it('injects no formatting block for codex-app follow-ups even when hideLocalAddresses is enabled (#4068 rule removed)', () => {
     registerBot({
       larkAppId: 'hide-local-codex-app',
       larkAppSecret: 's',
@@ -204,13 +204,14 @@ describe('Codex App clean prompt sidecar', () => {
       chatId: 'oc_chat',
       locale: 'zh',
     });
-    expect(built.codexAppInput?.additionalContext?.botmux_formatting).toEqual({
-      kind: 'application',
-      value: `<botmux_formatting>${t('ai.followup.no_local_addresses', undefined, 'zh')}</botmux_formatting>`,
-    });
-    expect(built.codexAppInput?.additionalContext?.botmux_formatting.value).not.toContain(
-      t('ai.followup.feishu_safe_emphasis', undefined, 'zh'),
-    );
+    // The prompt-based local-address rule was removed by maintainer decision;
+    // codex-app declares the safe-emphasis line once in its runner developer
+    // instructions, and ordinary follow-ups carry no botmux_formatting block.
+    expect(built.content).not.toContain('<botmux_formatting>');
+    expect(built.codexAppInput?.additionalContext?.botmux_formatting).toBeUndefined();
+    const formattingJson = JSON.stringify(built.codexAppInput?.additionalContext ?? {});
+    expect(formattingJson).not.toContain('无法访问开发机文件或本机服务');
+    expect(formattingJson).not.toContain('回复里不要放开发机路径');
   });
 
   it('omits the reply reminder for silent turns (group secretary) but keeps the rest', () => {
