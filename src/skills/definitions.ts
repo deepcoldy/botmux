@@ -512,14 +512,17 @@ botmux send --urgent=phone --mention-back "P0 故障，请立即上线处理"
 
 **正文输入契约**：\`botmux send [content]\` 接收原始正文，不是 JSON；只有 \`--card-json\` / \`--card-file\` 的卡片输入才按 JSON 解析。不要先对普通正文执行 \`JSON.stringify\`、把换行手动替换成 \`\\n\`，再把结果塞进位置参数；外层工具协议会自行编码命令字符串，shell / botmux 也不会把字面量 \`\\n\` 反解成换行。仅纯位置参数的单行文本会把字面量 \`\\n\\n\` 还原为段落空行；多行正文仍应使用 heredoc / stdin 或 \`--content-file\`。
 
-位置参数只用于单行正文。多行正文不要写成 \`botmux send "第一行\\n第二行"\`，必须直接走 quoted heredoc / stdin；在 Windows/PowerShell 里发送包含中文或 emoji 的多行内容时，必须先写 UTF-8 文件，再用 \`--content-file\`，不要把中文直接通过 here-string、\`echo\` 或管道送进 stdin。
+短单行正文可以直接用位置参数，优先用单引号 \`botmux send '...'\`：单引号内的反引号/\`$\` 不会被 shell 展开或执行（下文「正确」示例就含反引号）；但正文本身含单引号/apostrophe（例如英文 \`user's\`）时，单引号位置参数会提前闭合引号、触发 unmatched quote 错误且 botmux send 不会被调用、消息发不出去，必须改用 \`<<'EOF'\` heredoc 或 \`--content-file\`。**正文包含反引号（\`code\`）、\`$\`、\`$(...)\` 或双引号时，哪怕只有一行也禁止放进双引号 \`botmux send "..."\`**——bash/zsh 会把双引号里的反引号当作命令替换执行、\`$var\` 当作变量展开，导致代码名被吞空甚至误执行命令；请改用单引号 heredoc \`<<'EOF'\`、单引号位置参数（正文不含单引号时）或 \`--content-file\`。多行正文不要写成 \`botmux send "第一行\\n第二行"\`，必须直接走 quoted heredoc / stdin；在 Windows/PowerShell 里发送包含中文或 emoji 的多行内容时，必须先写 UTF-8 文件，再用 \`--content-file\`，不要把中文直接通过 here-string、\`echo\` 或管道送进 stdin。
 
 \`\`\`bash
+# 错误：双引号里的反引号 / $ 会被 shell 当作命令替换或变量展开吞掉甚至误执行
+botmux send --no-mention "已排查 \`service_name\` 的 $env 配置"
+
 # 错误：JSON.stringify / 二次转义后的外层引号和 \\n 会被原样发送
 botmux send --mention-back '"第一行\\n第二行"'
 
-# 直接传参
-botmux send "分析完成，核心问题是 X"
+# 正确：短单行直接传参（单引号不触发命令替换/变量展开；正文含单引号时改用 <<'EOF'）
+botmux send '分析完成，核心问题是 \`service_name\` 配置缺失'
 
 # Unix shell: heredoc
 botmux send <<'EOF'
@@ -532,7 +535,7 @@ botmux send <<'EOF'
 EOF
 
 # 管道
-echo "构建成功 ✅" | botmux send
+echo '构建成功 ✅' | botmux send
 \`\`\`
 
 \`\`\`powershell

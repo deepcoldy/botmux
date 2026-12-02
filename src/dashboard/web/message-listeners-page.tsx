@@ -134,14 +134,25 @@ function ListenerTabs(props: {
   );
 }
 
-function mergeRunResults(
-  previous: MessageListenerRunPreviewResult[] | undefined,
-  next: MessageListenerRunPreviewResult[] | undefined,
-): MessageListenerRunPreviewResult[] {
-  const merged = new Map<string, MessageListenerRunPreviewResult>();
-  for (const result of previous ?? []) merged.set(result.messageId, result);
-  for (const result of next ?? []) merged.set(result.messageId, { ...merged.get(result.messageId), ...result });
-  return [...merged.values()];
+const RUN_STATES = new Set(['triggered', 'running', 'replied', 'completed', 'failed']);
+
+function mergeRunReceipt(
+  admitted: readonly MessageListenerRunPreviewResult[],
+  results: readonly MessageListenerRunPreviewResult[],
+  runId: string,
+): MessageListenerRunPreviewResult[] | undefined {
+  // The run-status endpoint returns a full snapshot of the original batch.
+  const byMessage = new Map(admitted.map(row => [row.messageId, row]));
+  if (results.length !== byMessage.size) return undefined;
+  const merged: MessageListenerRunPreviewResult[] = [];
+  for (const row of results) {
+    const original = row && byMessage.get(row.messageId);
+    if (!original || (row.runId !== undefined && row.runId !== runId)
+      || typeof row.ok !== 'boolean' || !RUN_STATES.has(row.state ?? '')) return undefined;
+    byMessage.delete(row.messageId);
+    merged.push({ ...original, ...row });
+  }
+  return merged;
 }
 
 export function MessageListenersPage() {
@@ -378,6 +389,8 @@ export function MessageListenersPage() {
   useEffect(() => { invalidatePreview('global'); }, [botId, sampleChatId]);
   useEffect(() => { invalidatePreview('group'); }, [botId, expanded]);
   useEffect(() => () => {
+    globalPreviewGeneration.current += 1;
+    groupPreviewGeneration.current += 1;
     if (globalRunTimer.current !== undefined) window.clearTimeout(globalRunTimer.current);
     if (groupRunTimer.current !== undefined) window.clearTimeout(groupRunTimer.current);
   }, []);
@@ -509,29 +522,43 @@ export function MessageListenersPage() {
       const payload = payloadFor(scope, listener);
       const response = run ? await runMessageListenerPreview(botId, chatId, payload, limit) : await previewMessageListener(botId, chatId, payload, limit);
       if (generation !== generationRef.current) return;
-      setStatus(response.ok ? { kind: 'result', response, mode: run ? 'run' : 'preview' } : { kind: 'error', text: response.error ? listenerErrorText(response.error, tr) : tr('roles.listenerPreviewFailed') });
-      if (run && response.ok && response.runId) {
-        const timerRef = scope === 'global' ? globalRunTimer : groupRunTimer;
-        const poll = async (): Promise<void> => {
-          if (generation !== generationRef.current) return;
-          try {
-            const status = await loadMessageListenerRunPreviewStatus(botId, chatId, response.runId!);
-            if (generation !== generationRef.current) return;
-            if (!status.ok || !status.results) { timerRef.current = undefined; return; }
-            setStatus(previous => previous.kind === 'result' && previous.mode === 'run' && previous.response.runId === response.runId
-              ? { ...previous, response: { ...previous.response, results: mergeRunResults(previous.response.results, status.results) } }
-              : previous);
-            if (status.results.some(result => result.state === 'triggered' || result.state === 'running')) {
-              timerRef.current = window.setTimeout(() => void poll(), 1500);
-            } else {
-              timerRef.current = undefined;
-            }
-          } catch {
-            if (generation === generationRef.current) timerRef.current = window.setTimeout(() => void poll(), 2500);
-          }
-        };
-        timerRef.current = window.setTimeout(() => void poll(), 1500);
+      const runId = run ? response.runId : undefined;
+      const rows = response.results;
+      // A run may have admitted some messages even when another message failed.
+      // The daemon returns their individual receipts together with the run ID.
+      const tracked = runId && Array.isArray(rows) && rows.length > 0;
+      if (!response.ok && !tracked) {
+        setStatus({ kind: 'error', text: response.error ? listenerErrorText(response.error, tr) : tr('roles.listenerPreviewFailed') });
+        return;
       }
+      setStatus({ kind: 'result', response, mode: run ? 'run' : 'preview' });
+      const pending = (row: MessageListenerRunPreviewResult) => row.state === 'triggered' || row.state === 'running';
+      if (!tracked || !rows.some(pending)) return;
+
+      const timerRef = scope === 'global' ? globalRunTimer : groupRunTimer;
+      let reading = false;
+      const poll = async (): Promise<void> => {
+        if (generation !== generationRef.current || reading) return;
+        reading = true;
+        timerRef.current = undefined;
+        try {
+          const status = await loadMessageListenerRunPreviewStatus(botId, chatId, runId);
+          if (generation !== generationRef.current) return;
+          const merged = status.ok && status.results ? mergeRunReceipt(rows, status.results, runId) : undefined;
+          if (!merged) throw new Error('run_status_unavailable');
+          setStatus(previous => previous.kind === 'result' && previous.response.runId === runId
+            ? { ...previous, retryStatus: undefined, response: { ...previous.response, results: merged } }
+            : previous);
+          if (merged.some(pending)) timerRef.current = window.setTimeout(poll, 1500);
+        } catch {
+          if (generation === generationRef.current) {
+            setStatus(previous => previous.kind === 'result' && previous.response.runId === runId
+              ? { ...previous, retryStatus: poll }
+              : previous);
+          }
+        } finally { reading = false; }
+      };
+      timerRef.current = window.setTimeout(poll, 1500);
     } catch (error) {
       if (generation === generationRef.current) setStatus({ kind: 'error', text: listenerErrorText(error, tr) });
     }

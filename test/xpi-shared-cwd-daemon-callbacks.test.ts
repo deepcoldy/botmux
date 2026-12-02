@@ -145,6 +145,28 @@ describe('daemon XPI shared-cwd lifecycle callbacks', () => {
     }]);
   });
 
+  it.each([
+    { label: 'mentioned', value: true as boolean | undefined, initiallyArmed: false, expected: true },
+    { label: 'plain', value: false as boolean | undefined, initiallyArmed: true, expected: false },
+    { label: 'legacy', value: undefined as boolean | undefined, initiallyArmed: true, expected: true },
+  ])('restores receipt evidence at shared-cwd dispatch ($label)', async ({ value, initiallyArmed, expected }) => {
+    const { coordinator, member, ds } = fixture();
+    coordinator.xpiSharedCwdAdmissionLease = undefined;
+    const queued = member.xpiSharedCwdQueuedTurns![0]!;
+    queued.dispatchState = 'queued';
+    if (value !== undefined) queued.explicitMention = value;
+    sessionStore.updateSession(coordinator);
+    sessionStore.updateSession(member);
+    if (initiallyArmed) ds.turnExplicitMentions = new Set([queued.turnId]);
+    const send = vi.fn();
+    ds.worker = { killed: false, connected: true, send } as unknown as DaemonSession['worker'];
+    activeSessions.set('xpi-callback-receipt-driver', ds);
+
+    expect(await driveNextTurn('xpi-admission:callback-test')).toBe(true);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(ds.turnExplicitMentions?.has(queued.turnId) ?? false).toBe(expected);
+  });
+
   it('re-forks a dead adopt queue head and then dispatches the next group member', async () => {
     const coordinator = sessionStore.createSession('chat-adopt-coordinator', 'root-adopt-coordinator', 'Coordinator', 'group');
     const adopted = sessionStore.createSession('chat-adopted', 'root-adopted', 'Adopted', 'group');
