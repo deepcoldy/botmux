@@ -293,6 +293,10 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
       : 'always',
     docSubscribeDefaultMode: j?.docSubscribeDefaultMode === 'all' ? 'all' : 'mention-only',
     substituteMode: j?.substituteMode && typeof j.substituteMode === 'object' ? j.substituteMode : null,
+    substituteIntentPlugin: typeof j?.substituteIntentPlugin === 'string' && j.substituteIntentPlugin.trim()
+      ? j.substituteIntentPlugin
+      : null,
+    substituteTopicSessions: j?.substituteTopicSessions === true,
     feedback: j?.feedback && typeof j.feedback === 'object' ? j.feedback : null,
     oncallGroup: j?.oncallGroup && typeof j.oncallGroup === 'object' ? j.oncallGroup : null,
     steward: j?.steward && typeof j.steward === 'object' ? j.steward : null,
