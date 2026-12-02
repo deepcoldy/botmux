@@ -246,6 +246,12 @@ function RolesPage(props: { tab: RolesTab }) {
   const [profileFlash, setProfileFlash] = useState<FlashState>(null);
   const [applyStatus, setApplyStatus] = useState<ApplyStatus>({ kind: 'idle' });
   const selectSerial = useRef(0);
+  // 角色写操作（PUT/DELETE）的串行链：重选目标会复位 UI saving 锁，允许第二次写
+  // 在第一次网络请求完成前发出；并发写的服务端落盘顺序不由客户端保证，旧写可能
+  // 覆盖新写。所有角色写网络调用都经此链按发起顺序排队。
+  const roleWriteChain = useRef<Promise<unknown>>(Promise.resolve());
+  // 当前编辑器实际指向的目标（同步更新，供异步写回执判断用户是否仍停在同一目标）。
+  const selectedTargetRef = useRef<{ groupId: string | null; botId: string | null }>({ groupId: null, botId: null });
   const profileSelectSerial = useRef(0);
   const profileIdInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -310,6 +316,25 @@ function RolesPage(props: { tab: RolesTab }) {
     setProfiles(nextProfiles);
     return nextProfiles;
   }, [alive]);
+
+  // 把角色写网络调用接到串行链尾部：前一个写 settle（成功或失败）后才执行下一个，
+  // 保证同一目标的多次写按用户发起顺序到达服务端。
+  function enqueueRoleWrite<T>(task: () => Promise<T>): Promise<T> {
+    const result = roleWriteChain.current.then(() => task());
+    roleWriteChain.current = result.catch(() => undefined);
+    return result;
+  }
+
+  // 写成功后的全局收敛：groups 快照（已配置徽标、角色计数）与 Profile 上下文属于
+  // 跨编辑器代次的全局状态，不能被 editor serial 过期守卫跳过。
+  async function refreshRoleGlobalState(): Promise<void> {
+    try {
+      const snapshot = await refreshGroups();
+      if (alive.current) void refreshRoleContext(snapshot.groups, profiles);
+    } catch {
+      // 全局刷新失败不改变写操作本身的成功结论；下次手动刷新或重新加载会重建。
+    }
+  }
 
   const loadInitial = useCallback(async () => {
     setLoadingTree(true);
@@ -381,6 +406,7 @@ function RolesPage(props: { tab: RolesTab }) {
 
   async function handleSelectBot(groupId: string, botId: string): Promise<void> {
     const serial = ++selectSerial.current;
+    selectedTargetRef.current = { groupId, botId };
     setSelectedGroupId(groupId);
     setSelectedBotId(botId);
     setRoleFlash(null);
@@ -409,37 +435,42 @@ function RolesPage(props: { tab: RolesTab }) {
   async function handleGroupRefresh(): Promise<void> {
     const serial = selectSerial.current;
     const snapshot = await refreshGroups();
-    if (!alive.current || serial !== selectSerial.current) return;
+    if (!alive.current) return;
+    // 全局 Profile 上下文随刷新快照收敛，即使刷新期间用户切换了目标也不跳过。
     void refreshRoleContext(snapshot.groups, profiles);
+    if (serial !== selectSerial.current) return;
     if (selectedGroupId && selectedBotId) await handleSelectBot(selectedGroupId, selectedBotId);
   }
 
   async function handleSaveRole(): Promise<void> {
-    if (!selectedGroupId || !selectedBotId || !selectedRole) return;
+    const groupId = selectedGroupId;
+    const botId = selectedBotId;
+    if (!groupId || !botId || !selectedRole) return;
     const serial = selectSerial.current;
     setRoleSaving(true);
     try {
-      const ok = await saveRole(
-        selectedBotId,
-        selectedGroupId,
+      const ok = await enqueueRoleWrite(() => saveRole(
+        botId,
+        groupId,
         editingContent,
         editingInjectMode,
         editingDispatchCompletionEnabled,
-      );
-      if (!alive.current || serial !== selectSerial.current) return;
+      ));
+      if (!alive.current) return;
       if (ok) {
-        const snapshot = await refreshGroups();
-        if (!alive.current || serial !== selectSerial.current) return;
-        setSelectedRole(prev => prev ? {
-          ...prev,
-          content: editingContent,
-          hasRole: true,
-          injectMode: editingInjectMode,
-          dispatchCompletionEnabled: editingDispatchCompletionEnabled,
-        } : prev);
-        void refreshRoleContext(snapshot.groups, profiles);
-        flash(setRoleFlash, tr('roles.saved'));
-      } else {
+        // 全局徽标/计数收敛始终执行；编辑器本地补丁与成功提示只属于当前代次。
+        await refreshRoleGlobalState();
+        if (serial === selectSerial.current) {
+          setSelectedRole(prev => prev ? {
+            ...prev,
+            content: editingContent,
+            hasRole: true,
+            injectMode: editingInjectMode,
+            dispatchCompletionEnabled: editingDispatchCompletionEnabled,
+          } : prev);
+          flash(setRoleFlash, tr('roles.saved'));
+        }
+      } else if (serial === selectSerial.current) {
         flash(setRoleFlash, editingContent.trim().length === 0 ? tr('roles.emptyError') : tr('roles.saveFailed'), true);
       }
     } finally {
@@ -448,24 +479,39 @@ function RolesPage(props: { tab: RolesTab }) {
   }
 
   async function handleDeleteRole(): Promise<void> {
-    if (!selectedGroupId || !selectedBotId || !selectedRole) return;
+    const groupId = selectedGroupId;
+    const botId = selectedBotId;
+    if (!groupId || !botId || !selectedRole) return;
     const serial = selectSerial.current;
     if (!await confirm({ title: '删除角色', message: tr('roles.confirmDelete'), danger: true })) return;
-    if (!alive.current || serial !== selectSerial.current) return;
+    if (!alive.current) return;
     setRoleDeleting(true);
     try {
-      const ok = await deleteRole(selectedBotId, selectedGroupId);
-      if (!alive.current || serial !== selectSerial.current) return;
+      const ok = await enqueueRoleWrite(() => deleteRole(botId, groupId));
+      if (!alive.current) return;
       if (ok) {
-        const snapshot = await refreshGroups();
-        if (!alive.current || serial !== selectSerial.current) return;
-        setSelectedGroupId(null);
-        setSelectedBotId(null);
-        setSelectedRole(null);
-        setEditingContent('');
-        setEditingInjectMode('every');
-        setEditingDispatchCompletionEnabled(false);
-        void refreshRoleContext(snapshot.groups, profiles);
+        await refreshRoleGlobalState();
+        const current = selectedTargetRef.current;
+        if (serial === selectSerial.current) {
+          // 删除期间没有重选：回到未选择提示。
+          setSelectedGroupId(null);
+          setSelectedBotId(null);
+          setSelectedRole(null);
+          setEditingContent('');
+          setEditingPrivateReplyNotice('');
+          setEditingInjectMode('every');
+          setEditingDispatchCompletionEnabled(false);
+          selectedTargetRef.current = { groupId: null, botId: null };
+        } else if (current.groupId === groupId && current.botId === botId) {
+          // 删除在途时重选了同一目标：那次读取可能发生在删除落盘前，仍显示旧角色。
+          // 删除已成功，把当前编辑器收敛为已删除的空角色（删除按钮随之隐藏）。
+          setSelectedRole({ chatId: groupId, content: null, byteLength: 0, hasRole: false });
+          setEditingContent('');
+          setEditingPrivateReplyNotice('');
+          setEditingInjectMode('every');
+          setEditingDispatchCompletionEnabled(false);
+        }
+        // 用户已切到别的目标时，不动当前编辑器；全局徽标已由 refreshRoleGlobalState 收敛。
       }
     } finally {
       if (alive.current && serial === selectSerial.current) setRoleDeleting(false);
@@ -479,7 +525,7 @@ function RolesPage(props: { tab: RolesTab }) {
     setEditingInjectMode(mode);
     setInjectSaving(true);
     try {
-      const ok = await saveInjectMode(selectedBotId, selectedGroupId, mode);
+      const ok = await enqueueRoleWrite(() => saveInjectMode(selectedBotId, selectedGroupId, mode));
       if (!alive.current || serial !== selectSerial.current) return;
       if (!ok) setEditingInjectMode(prev);
       flash(setInjectFlash, ok ? tr('roles.saved') : tr('roles.saveFailed'), !ok);
@@ -493,7 +539,7 @@ function RolesPage(props: { tab: RolesTab }) {
     const serial = selectSerial.current;
     setPrivateReplySaving(true);
     try {
-      const ok = await saveReplyPrivately(selectedBotId, selectedGroupId, settings);
+      const ok = await enqueueRoleWrite(() => saveReplyPrivately(selectedBotId, selectedGroupId, settings));
       if (!alive.current || serial !== selectSerial.current) return;
       if (ok) {
         const role = await loadRole(selectedBotId, selectedGroupId).catch(() => null);
@@ -520,7 +566,7 @@ function RolesPage(props: { tab: RolesTab }) {
     setEditingDispatchCompletionEnabled(enabled);
     setDispatchCompletionSaving(true);
     try {
-      const ok = await saveDispatchCompletionEnabled(selectedBotId, selectedGroupId, enabled);
+      const ok = await enqueueRoleWrite(() => saveDispatchCompletionEnabled(selectedBotId, selectedGroupId, enabled));
       if (!alive.current || serial !== selectSerial.current) return;
       if (!ok) setEditingDispatchCompletionEnabled(prev);
       flash(setDispatchCompletionFlash, ok ? tr('roles.saved') : tr('roles.saveFailed'), !ok);
