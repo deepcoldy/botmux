@@ -211,7 +211,7 @@ import { buildClosedSessionCard } from './closed-session-card.js';
 import { cardMessageTitle, staleWorkingCardIds, streamingCardTitleClaimsWork } from './restored-card-status.js';
 import { codexServiceTierBadge, isCodexServiceTierCliId, type CodexServiceTier } from '../services/codex-service-tier.js';
 import { isFableModelId, normalizeClaudeModelId, ABSORBED_REPLY_MAX_CHARS } from '../services/claude-transcript.js';
-import { cliModelMayKeepReasoningEffort, cliModelSupportsReasoningEffort, isBackendVariantCliId, isConfigurableReasoningCliId, reasoningEffortsForCliModel } from '../services/codex-reasoning-effort.js';
+import { cliModelMayKeepReasoningEffort, cliModelSupportsReasoningEffort, isBackendVariantCliId, isCodexReasoningEffort, isConfigurableReasoningCliId, reasoningEffortsForCliModel } from '../services/codex-reasoning-effort.js';
 import { RPC_CAPABLE_CLIS } from '../codex-rpc-lifecycle.js';
 import { resolveCodexRpcInput } from '../services/codex-rpc-input-policy.js';
 import { loadFrozenCards, saveFrozenCards } from '../services/frozen-card-store.js';
@@ -11150,8 +11150,9 @@ export function latestModelForRespawn(
 
 export function latestPinEffortForRespawn(ds: DaemonSession): { reasoningEffort?: import('../services/codex-reasoning-effort.js').CodexReasoningEffort | null } {
   const claude = sessionUsesClaudeCode(ds);
+  const qoder = (ds.session.cliLaunchSnapshot?.cliId ?? ds.initConfig?.cliId ?? ds.session.cliId) === 'qodercli';
   const fallback = claude ? claudeLaunchEffortFallback(ds) : ds.session.reasoningEffort;
-  if (!ds.session.modelPin && !ds.modelPinCleared && !(claude && fallback)) return {};
+  if (!ds.session.modelPin && !ds.modelPinCleared && !((claude || qoder) && fallback)) return {};
   try {
     const cfg = getBot(ds.larkAppId).config;
     const model = resolveSessionLaunchModel(ds, cfg);
@@ -11227,6 +11228,40 @@ export function writeSessionModelPin(
     patch: { modelPin: resolveSessionModelPinView(ds, cfg) ?? null } } });
   try { scheduleActiveRuntimePatch(ds); } catch (error) { logger.warn(`[${tag(ds)}] Pin card refresh failed: ${String(error)}`); }
   return true;
+}
+
+/** Restore the previous topic modelPin / reasoningEffort snapshot when a live
+ *  hot-switch (e.g. Qoder ACP `session/set_model` + `session/set_config_option`)
+ *  is rejected as invalid by the running CLI. */
+export function rollbackSessionModelPin(
+  ds: DaemonSession,
+  previous: {
+    modelPin?: ModelPin;
+    reasoningEffort?: Session['reasoningEffort'];
+    snapshotReasoningEffort?: Session['reasoningEffort'] | null;
+    modelPinCleared?: boolean;
+  },
+): void {
+  ds.session.modelPin = previous.modelPin;
+  ds.session.reasoningEffort = previous.reasoningEffort;
+  if (ds.session.cliLaunchSnapshot && previous.snapshotReasoningEffort !== undefined) {
+    ds.session.cliLaunchSnapshot.reasoningEffort = previous.snapshotReasoningEffort;
+  }
+  if (previous.modelPinCleared) ds.modelPinCleared = true;
+  else delete ds.modelPinCleared;
+  try {
+    sessionStore.updateSession(ds.session, { modelPinWrite: true });
+  } catch (error) {
+    logger.warn(`[${tag(ds)}] Failed to persist modelPin rollback: ${String(error)}`);
+  }
+  try {
+    const cfg = getBot(ds.larkAppId).config;
+    dashboardEventBus.publish({
+      type: 'session.update',
+      body: { sessionId: ds.session.sessionId, patch: { modelPin: resolveSessionModelPinView(ds, cfg) ?? null } },
+    });
+  } catch { /* deregistered bot */ }
+  try { scheduleActiveRuntimePatch(ds); } catch { /* best-effort card refresh */ }
 }
 
 function latestTraexAutoModelForRespawn(ds: DaemonSession): TraexAutoModelConfig | null | undefined {
@@ -18351,8 +18386,9 @@ export function interruptCodexAppTurn(
 /** Native settings use their own receipt, without rotating business-turn state. */
 const pendingCodexCliEffort = new WeakSet<DaemonSession>();
 const pendingCodexAppEffort = new WeakSet<DaemonSession>();
+const pendingQoderConfig = new WeakSet<DaemonSession>();
 export function isSessionEffortChangeInFlight(ds: DaemonSession): boolean {
-  return pendingCodexCliEffort.has(ds) || pendingCodexAppEffort.has(ds);
+  return pendingCodexCliEffort.has(ds) || pendingCodexAppEffort.has(ds) || pendingQoderConfig.has(ds);
 }
 
 /** A native menu receipt saves a future-turn preference, never activeRuntime. */
@@ -18497,6 +18533,172 @@ export function updateCodexAppEffort(
         if (settled) return;
         if (ds.worker !== worker || isSharedAdoptSession(ds)) return finish({ status: 'unavailable' });
         worker.send({ type: 'codex_app_effort', requestId, effort } satisfies DaemonToWorker);
+      })) {
+        finish({ status: 'unavailable' });
+      }
+    } catch {
+      finish({ status: 'error' });
+    }
+  });
+}
+
+/** Hot-switch Qoder CLI reasoning_effort on a running ACP session without restarting the CLI. */
+export function updateQoderEffort(
+  ds: DaemonSession,
+  effort: string,
+  timeoutMs = 35_000,
+  canApply: () => boolean = () => true,
+  actor?: PinEffortActor,
+): Promise<import('../types.js').CodexAppEffortResult> {
+  const worker = ds.worker;
+  if (isSharedAdoptSession(ds)) return Promise.resolve({ status: 'unavailable', reason: 'shared_adopt' });
+  if ((ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId) !== 'qodercli'
+    || !worker || worker.killed || !ds.workerReady || !ds.cliReady
+    || ds.session.status !== 'active' || isSessionTransferring(ds)
+    || isSessionRestartInFlight(ds) || isSessionEffortChangeInFlight(ds) || !effortAuthorityAllowed(canApply)) {
+    return Promise.resolve({ status: 'unavailable' });
+  }
+  const stamp = effortSelectionStamp(ds);
+  const generation = ds.workerGeneration;
+  const nativeId = ds.session.cliSessionId;
+  const selectedModel = currentEffortModel(ds);
+  pendingQoderConfig.add(ds);
+  const requestId = randomUUID();
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = (result: import('../types.js').CodexAppEffortResult): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      worker.off('message', onMessage);
+      worker.off('exit', onExit);
+      worker.off('disconnect', onExit);
+      pendingQoderConfig.delete(ds);
+      resolve(result);
+    };
+    const onMessage = (msg: WorkerToDaemon): void => {
+      if (msg.type !== 'qoder_effort_result' || msg.requestId !== requestId) return;
+      if (ds.worker !== worker || ds.workerGeneration !== generation || ds.session.cliSessionId !== nativeId
+        || ds.session.status !== 'active' || isSharedAdoptSession(ds) || isSessionRestartInFlight(ds)
+        || !effortAuthorityAllowed(canApply) || effortSelectionStamp(ds) !== stamp) {
+        return finish({ status: 'error' });
+      }
+      if (msg.status === 'applied' || msg.status === 'future_only') {
+        if (isCodexReasoningEffort(effort)) {
+          try { persistEffortSelection(ds, effort, selectedModel, actor); }
+          catch { return finish({ status: 'error' }); }
+          if (ds.initConfig) ds.initConfig.reasoningEffort = effort;
+          if (msg.status === 'applied') ds.activeReasoningEffort = effort;
+          try { scheduleActiveRuntimePatch(ds); } catch { /* ignore */ }
+        }
+      }
+      finish(msg);
+    };
+    const onExit = (): void => finish({ status: 'error' });
+    const timer = setTimeout(() => finish({ status: 'error' }), timeoutMs);
+    timer.unref?.();
+    worker.on('message', onMessage);
+    worker.once('exit', onExit);
+    worker.once('disconnect', onExit);
+    try {
+      if (!afterWorkerIpcBootstrap(worker, () => {
+        if (settled) return;
+        if (ds.worker !== worker || isSharedAdoptSession(ds)) return finish({ status: 'unavailable' });
+        try {
+          worker.send({ type: 'qoder_effort', requestId, effort } satisfies DaemonToWorker);
+        } catch {
+          finish({ status: 'error' });
+        }
+      })) {
+        finish({ status: 'unavailable' });
+      }
+    } catch {
+      finish({ status: 'error' });
+    }
+  });
+}
+
+/** Hot-switch Qoder CLI model (and optional reasoning_effort) on a running ACP session
+ *  without restarting the CLI. */
+export function updateQoderConfig(
+  ds: DaemonSession,
+  patch: { model?: string; effort?: string; effortOptional?: boolean },
+  timeoutMs = 35_000,
+  canApply: () => boolean = () => true,
+): Promise<import('../types.js').QoderConfigResult> {
+  const worker = ds.worker;
+  if (isSharedAdoptSession(ds)) return Promise.resolve({ status: 'unavailable' });
+  if ((ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId) !== 'qodercli'
+    || !worker || worker.killed || !ds.workerReady || !ds.cliReady
+    || ds.session.status !== 'active' || isSessionTransferring(ds)
+    || isSessionRestartInFlight(ds) || isSessionEffortChangeInFlight(ds) || !effortAuthorityAllowed(canApply)) {
+    return Promise.resolve({ status: 'unavailable' });
+  }
+  const generation = ds.workerGeneration;
+  const nativeId = ds.session.cliSessionId;
+  pendingQoderConfig.add(ds);
+  const requestId = randomUUID();
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = (result: import('../types.js').QoderConfigResult): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      worker.off('message', onMessage);
+      worker.off('exit', onExit);
+      worker.off('disconnect', onExit);
+      pendingQoderConfig.delete(ds);
+      resolve(result);
+    };
+    const onMessage = (msg: WorkerToDaemon): void => {
+      if (msg.type !== 'qoder_config_result' || msg.requestId !== requestId) return;
+      if (ds.worker !== worker || ds.workerGeneration !== generation || ds.session.cliSessionId !== nativeId
+        || ds.session.status !== 'active' || isSharedAdoptSession(ds) || isSessionRestartInFlight(ds)
+        || !effortAuthorityAllowed(canApply)) {
+        return finish({ status: 'error' });
+      }
+      if (msg.status === 'applied' || msg.status === 'future_only') {
+        if (typeof msg.model === 'string' && msg.model.trim()) {
+          const resolved = msg.model.trim();
+          if (ds.initConfig) ds.initConfig.model = resolved;
+          if (msg.status === 'applied') ds.activeModel = resolved;
+          if (patch.model && ds.session.modelPin && ds.session.modelPin.model !== resolved) {
+            ds.session.modelPin = { ...ds.session.modelPin, model: resolved };
+            try { sessionStore.updateSession(ds.session, { modelPinWrite: true }); } catch { /* ignore */ }
+          }
+        }
+        if (msg.reasoningEffort === null) {
+          if (ds.initConfig) delete ds.initConfig.reasoningEffort;
+          if (msg.status === 'applied') ds.activeReasoningEffort = undefined;
+        } else if (typeof msg.reasoningEffort === 'string' && isCodexReasoningEffort(msg.reasoningEffort)) {
+          if (ds.initConfig) ds.initConfig.reasoningEffort = msg.reasoningEffort;
+          if (msg.status === 'applied') ds.activeReasoningEffort = msg.reasoningEffort;
+        }
+        try { scheduleActiveRuntimePatch(ds); } catch { /* ignore */ }
+      }
+      finish(msg);
+    };
+    const onExit = (): void => finish({ status: 'error' });
+    const timer = setTimeout(() => finish({ status: 'error' }), timeoutMs);
+    timer.unref?.();
+    worker.on('message', onMessage);
+    worker.once('exit', onExit);
+    worker.once('disconnect', onExit);
+    try {
+      if (!afterWorkerIpcBootstrap(worker, () => {
+        if (settled) return;
+        if (ds.worker !== worker || isSharedAdoptSession(ds)) return finish({ status: 'unavailable' });
+        try {
+          worker.send({
+            type: 'qoder_config',
+            requestId,
+            ...(patch.model !== undefined ? { model: patch.model } : {}),
+            ...(patch.effort !== undefined ? { effort: patch.effort } : {}),
+            ...(patch.effortOptional ? { effortOptional: true } : {}),
+          } satisfies DaemonToWorker);
+        } catch {
+          finish({ status: 'error' });
+        }
       })) {
         finish({ status: 'unavailable' });
       }
@@ -27853,10 +28055,10 @@ function setupWorkerHandlers(
         if (isFreshSpawn && ds.nativeReasoningObservation) {
           if (ds.nativeReasoningObservation.cliSpawnGeneration !== msg.cliSpawnGeneration) {
             ds.nativeReasoningObservation = undefined;
-            if (effectiveCliId === 'grok' || effectiveCliId === 'atomcode') ds.activeReasoningEffort = undefined;
+            if (effectiveCliId === 'grok' || effectiveCliId === 'atomcode' || effectiveCliId === 'qodercli') ds.activeReasoningEffort = undefined;
           }
           retiredReasoning = true;
-        } else if (isFreshSpawn && effectiveCliId === 'atomcode' && ds.activeReasoningEffort !== undefined) {
+        } else if (isFreshSpawn && (effectiveCliId === 'atomcode' || effectiveCliId === 'qodercli') && ds.activeReasoningEffort !== undefined) {
           ds.activeReasoningEffort = undefined;
           retiredReasoning = true;
         }
@@ -27867,7 +28069,7 @@ function setupWorkerHandlers(
         // generation's live activeModel would remain on the card indefinitely.
         // Until the new ACP reading arrives the card falls back to the frozen
         // launch model (withCardRuntimeIdentity's ds.session.model fallback).
-        if (isFreshSpawn && effectiveCliId === 'atomcode' && ds.activeModel !== undefined) {
+        if (isFreshSpawn && (effectiveCliId === 'atomcode' || effectiveCliId === 'qodercli') && ds.activeModel !== undefined) {
           ds.activeModel = undefined;
           retiredReasoning = true;
         }
@@ -32068,8 +32270,8 @@ function setupWorkerHandlers(
           // already told are noise, not attention events) — the same reports
           // master's worker never sent at all.
           logger.warn(`[${t}] Worker user_notify: ${msg.message}`);
-          if (ownsLifecycleMutation() && sessionCliId(ds, bot.config) === 'atomcode' && ds.session.cliSessionId) {
-            // AtomCode creates its replacement ACP session lazily on the first turn;
+          if (ownsLifecycleMutation() && (sessionCliId(ds, bot.config) === 'atomcode' || sessionCliId(ds, bot.config) === 'qodercli') && ds.session.cliSessionId) {
+            // AtomCode and Qoder CLI create their replacement ACP session lazily on the first turn;
             // drop the stale native ID synchronously BEFORE awaiting Lark delivery so
             // a fast replacement `cli_session_id` IPC cannot be overwritten later.
             ds.session.cliSessionId = undefined;
@@ -36831,7 +37033,7 @@ function deliverFinalOutput(
         : msg.userText;
       // Ordinary MiniMax IM finals may be up to 8 MB. Avoid parsing a whole
       // Markdown document into a card that can never fit the provider budget.
-      const canSendReplyFile = (effectiveCliId === 'minimax' || effectiveCliId === 'atomcode') && !managedReceiver && !imOrigin
+      const canSendReplyFile = (effectiveCliId === 'minimax' || effectiveCliId === 'atomcode' || effectiveCliId === 'qodercli') && !managedReceiver && !imOrigin
         && !msg.turnFailed && (!msg.kind || msg.kind === 'bridge');
       sendReplyFile = canSendReplyFile && Buffer.byteLength(safeAssistantText) > TURN_REPLY_CARD_MAX_BYTES;
       const renderedAssistantText = sendReplyFile ? 'reply.md' : await prepareLocalReplyImages(ds, safeAssistantText, imageFallback, isStillOwned);
@@ -36965,7 +37167,7 @@ function deliverFinalOutput(
           && !hasProtectedSessionMutationOwnership(ds) && !hasQueuedActivationAdmissionGate(ds) && !isSharedAdoptSession(ds)
           && !isRemoteBackendSession(ds) && !ds.adoptedFrom && !ds.initConfig?.adoptMode,
       });
-      if ((effectiveCliId === 'minimax' || effectiveCliId === 'atomcode') && msg.turnFailed
+      if ((effectiveCliId === 'minimax' || effectiveCliId === 'atomcode' || effectiveCliId === 'qodercli') && msg.turnFailed
           && ['turn_budget_exhausted', 'execution_failed'].includes(msg.turnFailureCode ?? '')) {
         // MiniMax/AtomCode use the legacy reply-card path. Keep the machine-readable
         // reason visible on that actual carrier, even when the native message

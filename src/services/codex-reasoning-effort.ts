@@ -1,3 +1,5 @@
+import { findQoderBuiltinModel, resolveQoderModelId } from './qoder-models.js';
+
 export const CODEX_REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
 /** Common verified effort levels honored by both Antigravity terminal and ACP. */
 export const ANTIGRAVITY_REASONING_EFFORTS: readonly CodexReasoningEffort[] = ['low', 'medium', 'high'];
@@ -34,6 +36,8 @@ export const CLAUDE_REASONING_EFFORTS = CLAUDE_ALL_REASONING_EFFORTS;
 const MINIMAX_REASONING_EFFORTS: readonly CodexReasoningEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
 /** AtomCode's ACP reasoning_effort select accepts off (unset), high, and max. */
 export const ATOMCODE_REASONING_EFFORTS: readonly CodexReasoningEffort[] = ['high', 'max'];
+/** Qoder CLI's ACP reasoning_effort config option supports standard effort levels per model. */
+export const QODERCLI_REASONING_EFFORTS: readonly CodexReasoningEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
 
 /** Only Haiku is withheld: it takes no effort parameter at all, yet the adapter
  *  lists it in `modelChoices` (both `haiku` and the pinned `claude-haiku-4-5-…`),
@@ -124,7 +128,7 @@ export function isBackendVariantCliId(cliId: string | undefined): boolean {
 
 export function isConfigurableReasoningCliId(cliId: string | undefined): boolean {
   return isCodexReasoningCliId(cliId) || cliId === 'grok' || isBackendVariantCliId(cliId)
-    || cliId === 'claude-code' || cliId === 'kimi' || cliId === 'minimax' || cliId === 'atomcode' || cliId === 'doubao'
+    || cliId === 'claude-code' || cliId === 'kimi' || cliId === 'minimax' || cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'doubao'
     // ZCode's per-model levels are declared in its own provider catalog and can
     // differ per model (grok-4.6 tops out at xhigh, GLM/Opus go to max, MiMo is
     // a switch). The launch path resolves the closest supported level, so the
@@ -323,9 +327,31 @@ export function traexReasoningEffortsForModel(model: string | undefined): readon
   return TRAEX_REASONING_EFFORTS_BY_MODEL.get(normalized) ?? TRAEX_COMMON_REASONING_EFFORTS;
 }
 
+/** Qoder CLI reasoning choices for a model: consults live catalog first, then
+ *  verified built-in capabilities (so non-reasoning models like `fast` return
+ *  `[]` and `gmodel_latest`/`GLM-5.4` returns `['low', 'high', 'max']`), and
+ *  falls back to `QODERCLI_REASONING_EFFORTS` for dynamic/BYOK models. */
+export function qodercliReasoningEffortsForModel(
+  model: string | undefined,
+  catalog?: ReasoningCatalog | null,
+): readonly CodexReasoningEffort[] {
+  const resolvedModel = model ? (resolveQoderModelId(model) || model) : undefined;
+  const advertised = catalogReasoningEffortsForModel(resolvedModel, catalog)
+    ?? (resolvedModel !== model ? catalogReasoningEffortsForModel(model, catalog) : undefined);
+  if (advertised) {
+    return advertised.filter(effort => QODERCLI_REASONING_EFFORTS.includes(effort));
+  }
+  const builtin = model ? findQoderBuiltinModel(model) : undefined;
+  if (builtin?.verifiedReasoningEfforts !== undefined) {
+    const supported = new Set<string>(builtin.verifiedReasoningEfforts);
+    return QODERCLI_REASONING_EFFORTS.filter(effort => supported.has(effort));
+  }
+  return QODERCLI_REASONING_EFFORTS;
+}
+
 /** Reasoning choices exposed by a CLI's Botmux control plane. `catalog` is the
  *  live catalogue of the runtime that will launch the model, when the caller
- *  has one; only Codex consults it (see codexReasoningEffortsForModel). */
+ *  has one; Codex and Qoder CLI consult it when provided. */
 export function reasoningEffortsForCliModel(
   cliId: string | undefined,
   model: string | undefined,
@@ -333,6 +359,7 @@ export function reasoningEffortsForCliModel(
 ): readonly CodexReasoningEffort[] {
   if (cliId === 'antigravity') return ANTIGRAVITY_REASONING_EFFORTS;
   if (cliId === 'atomcode') return ATOMCODE_REASONING_EFFORTS;
+  if (cliId === 'qodercli') return qodercliReasoningEffortsForModel(model, catalog);
   if (cliId === 'doubao') return DOUBAO_REASONING_EFFORTS;
   if (cliId === 'pi') return PI_REASONING_EFFORTS;
   if (cliId === 'grok') return grokReasoningEffortsForModel(model);

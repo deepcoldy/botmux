@@ -1,0 +1,986 @@
+#!/usr/bin/env node
+/** Long-lived Botmux framed stdin bridge around Qoder CLI's native ACP sessions. */
+import { resolve } from 'node:path';
+import { RunnerControlWriter } from './adapters/cli/runner-control-channel.js';
+import { MinimaxTurnBudget, parseMinimaxTurnTimeout } from './services/minimax-turn-budget.js';
+import { writeMinimaxFinal } from './services/minimax-final-control.js';
+import {
+  QoderAcpRpcError,
+  QoderAcpSession,
+  parseQoderIdleTimeout,
+  type QoderAcpModeId,
+  type QoderImagePromptBlock,
+  type QoderPromptBlock,
+} from './services/qoder-acp.js';
+import {
+  findQoderBuiltinModel,
+  resolveQoderModelId,
+  validateQoderReasoningEffort,
+  type QoderAcpModelInfo,
+} from './services/qoder-models.js';
+import { isNativeReasoningEffort } from './services/native-reasoning-observation.js';
+import { bindQoderTurnBudget, createQoderUserInputHandler } from './services/qoder-user-input.js';
+import { isIgnorableStreamError } from './utils/stdio-epipe-guard.js';
+
+const FRAME_PREFIX = '::botmux-qodercli:';
+const MAX_INPUT_FRAME_BYTES = 8 * 1024 * 1024;
+const VALID_PERMISSION_MODES = new Set<string>(['default', 'acceptEdits', 'auto', 'dontAsk', 'yolo']);
+
+const output = new RunnerControlWriter();
+const values = new Map<string, string>();
+const pluginDirs: string[] = [];
+const addDirs: string[] = [];
+let yoloFlag = false;
+
+// CLI dispatch keeps the hidden token in argv when re-execing a standalone binary.
+const argOffset = process.argv[2] === '__qoder-runner' ? 3 : 2;
+for (let i = argOffset; i < process.argv.length; ) {
+  const key = process.argv[i];
+  if (key === '--yolo') {
+    yoloFlag = true;
+    i += 1;
+    continue;
+  }
+  const value = process.argv[i + 1];
+  if (value === undefined) {
+    output.error('Invalid qoder runner arguments\n');
+    process.exit(2);
+  }
+  if (key === '--plugin-dir') {
+    if (value.trim()) pluginDirs.push(resolve(value));
+    i += 2;
+    continue;
+  }
+  if (key === '--add-dir') {
+    if (value.trim()) addDirs.push(resolve(value));
+    i += 2;
+    continue;
+  }
+  if (![
+    '--qoder-bin',
+    '--config-dir',
+    '--cwd',
+    '--native-session-id',
+    '--model',
+    '--effort',
+    '--permission-mode',
+    '--append-system-prompt',
+    '--turn-timeout-ms',
+    '--idle-timeout-ms',
+  ].includes(key)) {
+    output.error('Invalid qoder runner arguments\n');
+    process.exit(2);
+  }
+  values.set(key, value);
+  i += 2;
+}
+
+const executable = values.get('--qoder-bin');
+const rawPermissionMode = values.get('--permission-mode') ?? (yoloFlag ? 'yolo' : 'yolo');
+const permissionMode = (yoloFlag && !values.has('--permission-mode') ? 'yolo' : rawPermissionMode) as QoderAcpModeId;
+
+let timeoutMs: number | undefined;
+let idleTimeoutMs: number;
+try {
+  timeoutMs = parseMinimaxTurnTimeout(values.get('--turn-timeout-ms'));
+} catch {
+  output.error('qoder runner: invalid --turn-timeout-ms (expected an integer from 1 to 2147483647)\n');
+  process.exit(2);
+}
+try {
+  idleTimeoutMs = parseQoderIdleTimeout(values.get('--idle-timeout-ms'));
+} catch {
+  output.error('qoder runner: invalid --idle-timeout-ms (expected an integer from 0 to 2147483647)\n');
+  process.exit(2);
+}
+if (!executable || !VALID_PERMISSION_MODES.has(permissionMode)) {
+  output.error('qoder runner: missing --qoder-bin or invalid --permission-mode\n');
+  process.exit(2);
+}
+
+const cwd = resolve(values.get('--cwd') ?? process.cwd());
+const rawConfigDir = values.get('--config-dir')?.trim();
+const configDir = rawConfigDir ? resolve(rawConfigDir) : undefined;
+const appendSystemPrompt = values.get('--append-system-prompt');
+
+const nativeEnv: NodeJS.ProcessEnv = {
+  ...process.env,
+  ...(configDir ? { QODER_CONFIG_DIR: configDir } : {}),
+};
+
+const extraCliArgs: string[] = [];
+if (configDir) extraCliArgs.push('--config-dir', configDir);
+if (appendSystemPrompt !== undefined && appendSystemPrompt.length > 0) {
+  if (appendSystemPrompt.startsWith('-')) {
+    extraCliArgs.push(`--append-system-prompt=${appendSystemPrompt}`);
+  } else {
+    extraCliArgs.push('--append-system-prompt', appendSystemPrompt);
+  }
+}
+for (const dir of pluginDirs) extraCliArgs.push('--plugin-dir', dir);
+for (const dir of addDirs) extraCliArgs.push('--add-dir', dir);
+
+/** Emit an OSC 7501 Program Status Protocol report directly on stdout.
+ *  Display text is escaped through RunnerControlWriter, so only this helper
+ *  can produce a raw ESC ] 7501 frame. */
+function emitProgramStatus(state: 'idle' | 'working'): void {
+  process.stdout.write(`\x1b]7501;state=${state}:app=qodercli\x07`);
+}
+
+let nativeSessionId = values.get('--native-session-id');
+let observedModeId: string | undefined;
+let hasPublishedReasoningEffort = false;
+let lastPublishedReasoningEffort: string | null | undefined;
+
+function publishReasoningEffort(reasoningEffort: string | null): void {
+  if (closing || !nativeSessionId) return;
+  if (hasPublishedReasoningEffort && lastPublishedReasoningEffort === reasoningEffort) return;
+  hasPublishedReasoningEffort = true;
+  lastPublishedReasoningEffort = reasoningEffort;
+  output.marker('reasoning_observed', { nativeSessionId, reasoningEffort });
+}
+
+const initialModel = values.get('--model') ? resolveQoderModelId(values.get('--model')!) || undefined : undefined;
+const rawInitialEffort = values.get('--effort')?.trim();
+const initialBuiltin = initialModel ? findQoderBuiltinModel(initialModel) : undefined;
+const initialEffort = rawInitialEffort && (
+  initialBuiltin?.verifiedReasoningEfforts === undefined
+    || validateQoderReasoningEffort(rawInitialEffort, initialBuiltin.verifiedReasoningEfforts).ok
+)
+  ? rawInitialEffort.toLowerCase()
+  : undefined;
+
+const session = new QoderAcpSession({
+  executable,
+  cwd,
+  env: nativeEnv,
+  extraCliArgs,
+  additionalDirectories: addDirs.length > 0 ? addDirs : undefined,
+  nativeSessionId,
+  model: initialModel,
+  effort: initialEffort,
+  modeId: permissionMode,
+  idleTimeoutMs,
+  onSession(sessionId) {
+    // Publish immediately so a mid-turn runner crash still preserves this session for resume.
+    if (nativeSessionId === sessionId) return;
+    nativeSessionId = sessionId;
+    hasPublishedReasoningEffort = false;
+    lastPublishedReasoningEffort = undefined;
+    if (!closing) output.marker('thread', { threadId: sessionId });
+  },
+  onStateChange(state) {
+    observedModeId = state.currentModeId;
+    // Publish explicit `null` when a session reports configOptions without any
+    // reasoning_effort control (e.g., models that do not support reasoning effort).
+    if (
+      !closing
+      && nativeSessionId
+      && state.configOptions.length > 0
+      && state.currentReasoningEffort === undefined
+      && !state.configOptions.some(opt => opt.id === 'reasoning_effort' || opt.category === 'thought_level')
+    ) {
+      publishReasoningEffort(null);
+    }
+  },
+  onRuntime(runtime) {
+    if (closing || !nativeSessionId) return;
+    const mode = observedModeId ?? session.getState().currentModeId;
+    output.marker('runtime', {
+      threadId: nativeSessionId,
+      ...runtime,
+      ...(mode ? { mode } : {}),
+    });
+  },
+  onReasoningEffort(reasoningEffort) {
+    publishReasoningEffort(reasoningEffort);
+  },
+});
+
+interface QueuedTurn {
+  content: string;
+  images?: QoderImagePromptBlock[];
+  turnId?: string;
+  dispatchAttempt?: number;
+}
+
+interface DeferredQoderConfig {
+  model?: string;
+  effort?: string;
+  effortOptional?: boolean;
+}
+
+let active: AbortController | undefined;
+let activeBudget: MinimaxTurnBudget | undefined;
+let activeInterrupted = false;
+let closing = false;
+let shutdownExiting = false;
+let processing = false;
+let configUpdateTail: Promise<void> = Promise.resolve();
+let deferredConfig: DeferredQoderConfig | undefined;
+let buffer = '';
+let bufferBytes = 0;
+let discardingOversized = false;
+const queue: QueuedTurn[] = [];
+const prompt = () => output.line('›');
+let displayLineStart = true;
+
+// Prefix every displayed line and strip control bytes so model text can neither clear readyPattern nor forge OSC frames.
+function displayText(text: string): void {
+  for (const piece of text.replace(/\r/g, '').split(/(\n)/)) {
+    if (!piece) continue;
+    if (displayLineStart) output.display('│ ');
+    output.display(piece.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, ch => (ch === '\x1b' ? '␛' : '')));
+    displayLineStart = piece === '\n';
+  }
+}
+
+function finishDisplay(): void {
+  if (!displayLineStart) output.line();
+  displayLineStart = true;
+}
+
+function finalizeShutdown(): void {
+  // Idempotent across overlapping SIGTERM/SIGHUP/stdin-EOF events.
+  if (shutdownExiting) return;
+  shutdownExiting = true;
+  void session.close(true).finally(() => process.exit(0));
+}
+
+/** Cooperatively cancel the active turn via ACP `session/cancel` so the warm
+ *  subprocess survives for subsequent turns; fall back to aborting the turn
+ *  controller if cancellation arrives while the connection is still opening. */
+function cancelActiveTurn(): void {
+  if (!active || active.signal.aborted) return;
+  activeInterrupted = true;
+  // Dispose turn budget immediately so unwinding an Ask wait during cancel
+  // cannot resume the timer and misclassify user cancel as turn_budget_exhausted.
+  activeBudget?.dispose();
+  const signalled = session.cancel();
+  if (!signalled) {
+    active.abort('cancelled');
+  }
+}
+
+function buildTurnPromptBlocks(turn: QueuedTurn): { content?: string; prompt?: QoderPromptBlock[] } {
+  if (!turn.images || turn.images.length === 0) {
+    return { content: turn.content };
+  }
+  const blocks: QoderPromptBlock[] = [
+    { type: 'text', text: turn.content },
+    ...turn.images,
+  ];
+  return { prompt: blocks };
+}
+
+/** Process queued framed turns sequentially on the persistent ACP session. */
+async function drain(): Promise<void> {
+  if (processing || closing) return;
+  processing = true;
+  let emittedWorking = false;
+  try {
+    while (queue.length && !closing) {
+      // Wait for any idle-time config/effort RPC to finish before starting a turn.
+      await configUpdateTail.catch(() => {});
+      if (deferredConfig && !closing) {
+        await applyDeferredConfigIfNeeded();
+      }
+      if (closing) break;
+      const turn = queue.shift()!;
+      const startedAtMs = Date.now();
+      const controller = new AbortController();
+      active = controller;
+      activeInterrupted = false;
+      const budget = new MinimaxTurnBudget(timeoutMs, () => controller.abort('turn_budget_exhausted'));
+      activeBudget = budget;
+      if (!emittedWorking) {
+        emitProgramStatus('working');
+        emittedWorking = true;
+      }
+      output.line('[Qoder CLI] running…');
+      try {
+        const userInputHandler = createQoderUserInputHandler({
+          sessionId: nativeEnv.BOTMUX_SESSION_ID ?? '',
+          larkAppId: nativeEnv.BOTMUX_LARK_APP_ID ?? '',
+          chatId: nativeEnv.BOTMUX_CHAT_ID ?? '',
+          rootMessageId: nativeEnv.BOTMUX_ROOT_MESSAGE_ID,
+          originTurnId: turn.turnId,
+          env: nativeEnv,
+        });
+        const budgetInteractionHandler = bindQoderTurnBudget(budget, controller.signal);
+        const result = await session.runTurn({
+          ...buildTurnPromptBlocks(turn),
+          onInteractionPending: waiting => {
+            if (activeInterrupted || closing) budget.dispose();
+            else budgetInteractionHandler(waiting);
+          },
+          onUserInput: userInputHandler,
+          onUpdate(update) {
+            if (closing) return;
+            if (update.sessionUpdate === 'agent_message_chunk' && typeof update.content?.text === 'string') {
+              displayText(update.content.text);
+            } else if (update.sessionUpdate === 'tool_call') {
+              finishDisplay();
+              displayText(`[tool] ${update.title ?? 'tool'}`);
+              finishDisplay();
+            }
+          },
+        }, controller.signal);
+        if (!closing) {
+          if (result.stopReason === 'cancelled' || activeInterrupted) {
+            const message = result.content || 'Qoder CLI 本轮执行已中断。';
+            if (!result.content) {
+              finishDisplay();
+              displayText(message);
+              finishDisplay();
+            }
+            writeMinimaxFinal(output, {
+              content: message,
+              errorCode: 'cancelled',
+              ...(turn.turnId ? { turnId: turn.turnId } : {}),
+              ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
+              startedAtMs,
+              completedAtMs: Date.now(),
+            });
+          } else {
+            writeMinimaxFinal(output, {
+              content: result.content,
+              ...(turn.turnId ? { turnId: turn.turnId } : {}),
+              ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
+              startedAtMs,
+              completedAtMs: Date.now(),
+            });
+          }
+        }
+      } catch (error) {
+        if (!closing) {
+          const errorCode = activeInterrupted
+            ? 'cancelled'
+            : controller.signal.reason === 'turn_budget_exhausted'
+              ? 'turn_budget_exhausted'
+              : controller.signal.aborted
+                ? 'cancelled'
+                : 'execution_failed';
+          const message = errorCode === 'turn_budget_exhausted'
+            ? `Qoder CLI 单轮总预算已耗尽（${timeoutMs}ms）。模型输出和工具进度不会重置此预算；可在机器人设置中调大或清空单轮总预算后重新拉起会话。`
+            : errorCode === 'cancelled'
+              ? 'Qoder CLI 本轮执行已中断。'
+              : `Qoder CLI 执行失败：${(error instanceof Error ? error.message : String(error)).slice(0, 16_384)}`;
+          finishDisplay();
+          displayText(message);
+          finishDisplay();
+          writeMinimaxFinal(output, {
+            content: message,
+            errorCode,
+            ...(turn.turnId ? { turnId: turn.turnId } : {}),
+            ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
+            startedAtMs,
+            completedAtMs: Date.now(),
+          });
+        }
+      } finally {
+        budget.dispose();
+        activeBudget = undefined;
+        active = undefined;
+        activeInterrupted = false;
+      }
+      if (deferredConfig && !closing) {
+        await applyDeferredConfigIfNeeded();
+      }
+      if (!closing) {
+        finishDisplay();
+        // Avoid emitting a premature `idle` / prompt marker when another turn is already queued.
+        if (queue.length === 0) {
+          prompt();
+          emitProgramStatus('idle');
+          emittedWorking = false;
+        }
+      }
+    }
+  } finally {
+    processing = false;
+    if (closing) {
+      finalizeShutdown();
+    } else if (emittedWorking) {
+      // Guaranteed fallback: never leave worker.ts wedged in `working` even if an unexpected error escapes.
+      try {
+        finishDisplay();
+        prompt();
+        emitProgramStatus('idle');
+      } catch { /* stream error handler will close */ }
+      emittedWorking = false;
+    }
+  }
+}
+
+function parseOptionalTurnId(value: Record<string, unknown>): string | undefined {
+  if (typeof value.turnId === 'string' && value.turnId) return value.turnId;
+  if (typeof value.replyTurnId === 'string' && value.replyTurnId) return value.replyTurnId;
+  return undefined;
+}
+
+function parseOptionalDispatchAttempt(value: Record<string, unknown>): number | undefined {
+  if (typeof value.dispatchAttempt === 'number' && Number.isSafeInteger(value.dispatchAttempt)) {
+    return value.dispatchAttempt;
+  }
+  if (typeof value.replyDispatchAttempt === 'number' && Number.isSafeInteger(value.replyDispatchAttempt)) {
+    return value.replyDispatchAttempt;
+  }
+  return undefined;
+}
+
+function parseImages(raw: unknown): QoderImagePromptBlock[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) throw new Error('invalid images');
+  const images: QoderImagePromptBlock[] = [];
+  for (const item of raw) {
+    if (
+      !item
+      || typeof item !== 'object'
+      || Array.isArray(item)
+      || typeof (item as Record<string, unknown>).mimeType !== 'string'
+      || !(item as Record<string, string>).mimeType.trim()
+      || typeof (item as Record<string, unknown>).data !== 'string'
+    ) {
+      throw new Error('invalid image entry');
+    }
+    const entry = item as Record<string, unknown>;
+    images.push({
+      type: 'image',
+      mimeType: (entry.mimeType as string).trim(),
+      data: entry.data as string,
+      ...(typeof entry.uri === 'string' && entry.uri.trim() ? { uri: entry.uri.trim() } : {}),
+    });
+  }
+  return images.length > 0 ? images : undefined;
+}
+
+function isRpcInvalidError(error: unknown): boolean {
+  if (!(error instanceof QoderAcpRpcError)) return false;
+  return error.code === -32602
+    || error.code === -32600
+    || /invalid|unsupported|unknown|not found|does not support|model|effort/i.test(error.message);
+}
+
+function toAcpModelInfos(): QoderAcpModelInfo[] {
+  return session.getState().availableModels.map(m => ({
+    modelId: m.modelId,
+    name: m.name ?? m.modelId,
+    ...(m.description ? { description: m.description } : {}),
+  }));
+}
+
+function emitObservedEffortFromState(state = session.getState()): string | null {
+  const current = state.currentReasoningEffort;
+  const observed = current && isNativeReasoningEffort(current) ? current : null;
+  publishReasoningEffort(observed);
+  return observed;
+}
+
+function resolveSupportedEffortsForCurrentState(): readonly string[] | undefined {
+  const state = session.getState();
+  const desired = session.getDesiredConfig();
+  if (deferredConfig?.model) {
+    if (session.isConnected() && state.configOptions.length > 0 && deferredConfig.model === state.currentModelId) {
+      return state.availableReasoningEfforts.map(opt => opt.value);
+    }
+    const builtin = findQoderBuiltinModel(deferredConfig.model);
+    return builtin?.verifiedReasoningEfforts;
+  }
+  if (session.isConnected()) {
+    if (state.configOptions.length > 0) {
+      return state.availableReasoningEfforts.map(opt => opt.value);
+    }
+    const builtin = state.currentModelId ? findQoderBuiltinModel(state.currentModelId) : undefined;
+    return builtin?.verifiedReasoningEfforts;
+  }
+  if (state.configOptions.length > 0 && (!desired.model || desired.model === state.currentModelId)) {
+    return state.availableReasoningEfforts.map(opt => opt.value);
+  }
+  const targetModel = desired.model ?? state.currentModelId;
+  const builtin = targetModel ? findQoderBuiltinModel(targetModel) : undefined;
+  return builtin?.verifiedReasoningEfforts;
+}
+
+async function applyDeferredConfigIfNeeded(): Promise<void> {
+  while (deferredConfig && !closing) {
+    const patch = deferredConfig;
+    deferredConfig = undefined;
+    if (!session.isConnected()) continue;
+
+    const stateBefore = session.getState();
+    const prevModelId = stateBefore.currentModelId;
+    const prevEffort = stateBefore.currentReasoningEffort;
+    let modelSwitched = false;
+    const rollbackAcp = async (): Promise<void> => {
+      try {
+        if (modelSwitched && prevModelId && session.getState().currentModelId !== prevModelId) {
+          await session.setModel(prevModelId);
+        }
+        if (prevEffort && session.getState().currentReasoningEffort !== prevEffort) {
+          await session.setConfigOption('reasoning_effort', prevEffort).catch(() => {});
+        }
+        emitObservedEffortFromState(session.getState());
+      } catch { /* best-effort rollback */ }
+    };
+
+    try {
+      let currentState = stateBefore;
+      if (patch.model && patch.model !== stateBefore.currentModelId) {
+        currentState = await session.setModel(patch.model);
+        modelSwitched = true;
+      }
+      if (patch.effort) {
+        const builtin = (patch.model ?? currentState.currentModelId)
+          ? findQoderBuiltinModel(patch.model ?? currentState.currentModelId!)
+          : undefined;
+        const liveSupported = currentState.configOptions.length > 0
+          ? currentState.availableReasoningEfforts.map(opt => opt.value)
+          : builtin?.verifiedReasoningEfforts;
+        const check = validateQoderReasoningEffort(patch.effort, liveSupported);
+        if (check.ok) {
+          try {
+            currentState = await session.setConfigOption('reasoning_effort', check.normalized);
+          } catch (error) {
+            if (!patch.effortOptional || !isRpcInvalidError(error)) {
+              await rollbackAcp();
+            }
+          }
+        } else if (!patch.effortOptional) {
+          await rollbackAcp();
+        }
+      }
+      emitObservedEffortFromState(session.getState());
+    } catch {
+      if (modelSwitched) await rollbackAcp();
+    }
+  }
+}
+
+async function handleEffortCommand(requestId: string, rawEffort: string): Promise<void> {
+  if (closing) {
+    output.marker('effort_result', { requestId, status: 'unavailable' });
+    return;
+  }
+  const supported = resolveSupportedEffortsForCurrentState();
+  const check = validateQoderReasoningEffort(rawEffort, supported);
+  if (!check.ok) {
+    output.marker('effort_result', { requestId, status: 'invalid', choices: check.supported });
+    return;
+  }
+  if (!session.isConnected() || processing) {
+    session.setDesiredConfig({ effort: check.normalized });
+    if (processing) {
+      deferredConfig = { ...deferredConfig, effort: check.normalized, effortOptional: false };
+    }
+    output.marker('effort_result', { requestId, status: 'future_only' });
+    return;
+  }
+  try {
+    const nextState = await session.setConfigOption('reasoning_effort', check.normalized);
+    emitObservedEffortFromState(nextState);
+    output.marker('effort_result', { requestId, status: 'applied' });
+  } catch (error) {
+    if (isRpcInvalidError(error)) {
+      const latestSupported = session.getState().availableReasoningEfforts.map(opt => opt.value);
+      output.marker('effort_result', { requestId, status: 'invalid', choices: latestSupported });
+      return;
+    }
+    output.marker('effort_result', { requestId, status: 'error' });
+  }
+}
+
+async function handleConfigCommand(
+  requestId: string,
+  rawModel?: string,
+  rawEffort?: string,
+  effortOptional = false,
+): Promise<void> {
+  if (closing) {
+    output.marker('config_result', { requestId, status: 'unavailable' });
+    return;
+  }
+  const hasModel = rawModel !== undefined;
+  const hasEffort = rawEffort !== undefined;
+  if (!hasModel && !hasEffort) {
+    output.marker('config_result', { requestId, status: 'invalid', reason: 'Missing model or effort.' });
+    return;
+  }
+
+  // Effort-only config command shares the same validation & ACP path.
+  if (!hasModel && hasEffort) {
+    const supported = resolveSupportedEffortsForCurrentState();
+    const check = validateQoderReasoningEffort(rawEffort, supported);
+    if (!check.ok) {
+      output.marker('config_result', {
+        requestId,
+        status: 'invalid',
+        choices: check.supported,
+        reason: check.reason,
+      });
+      return;
+    }
+    if (!session.isConnected() || processing) {
+      session.setDesiredConfig({ effort: check.normalized });
+      if (processing) {
+        deferredConfig = { ...deferredConfig, effort: check.normalized, effortOptional };
+      }
+      output.marker('config_result', {
+        requestId,
+        status: 'future_only',
+        reasoningEffort: isNativeReasoningEffort(check.normalized) ? check.normalized : null,
+      });
+      return;
+    }
+    try {
+      const nextState = await session.setConfigOption('reasoning_effort', check.normalized);
+      const observedEffort = emitObservedEffortFromState(nextState);
+      output.marker('config_result', {
+        requestId,
+        status: 'applied',
+        ...(nextState.currentModelId ? { model: nextState.currentModelId } : {}),
+        reasoningEffort: observedEffort,
+        choices: nextState.availableReasoningEfforts.map(opt => opt.value),
+      });
+    } catch (error) {
+      output.marker('config_result', {
+        requestId,
+        status: isRpcInvalidError(error) ? 'invalid' : 'error',
+        choices: session.getState().availableReasoningEfforts.map(opt => opt.value),
+        reason: error instanceof Error ? error.message : String(error),
+      });
+    }
+    return;
+  }
+
+  const trimmedModel = rawModel!.trim();
+  if (!trimmedModel) {
+    output.marker('config_result', { requestId, status: 'invalid', reason: 'Model must be non-empty.' });
+    return;
+  }
+
+  const resolvedModelId = resolveQoderModelId(trimmedModel, toAcpModelInfos());
+  if (!resolvedModelId) {
+    output.marker('config_result', { requestId, status: 'invalid', reason: 'Model must be non-empty.' });
+    return;
+  }
+
+  const builtin = findQoderBuiltinModel(resolvedModelId);
+  let effectiveHasEffort = hasEffort;
+  if (effectiveHasEffort && builtin?.verifiedReasoningEfforts !== undefined) {
+    const preCheck = validateQoderReasoningEffort(rawEffort!, builtin.verifiedReasoningEfforts);
+    if (!preCheck.ok) {
+      if (effortOptional) {
+        effectiveHasEffort = false;
+      } else {
+        output.marker('config_result', {
+          requestId,
+          status: 'invalid',
+          choices: preCheck.supported,
+          reason: preCheck.reason,
+        });
+        return;
+      }
+    }
+  }
+
+  if (!session.isConnected() || processing) {
+    let normalizedEffort: string | undefined;
+    if (effectiveHasEffort) {
+      const check = validateQoderReasoningEffort(rawEffort!, builtin?.verifiedReasoningEfforts);
+      if (!check.ok) {
+        if (!effortOptional) {
+          output.marker('config_result', {
+            requestId,
+            status: 'invalid',
+            choices: check.supported,
+            reason: check.reason,
+          });
+          return;
+        }
+      } else {
+        normalizedEffort = check.normalized;
+      }
+    }
+    session.setDesiredConfig({
+      model: resolvedModelId,
+      effort: normalizedEffort ?? null,
+    });
+    if (processing) {
+      deferredConfig = {
+        model: resolvedModelId,
+        ...(normalizedEffort !== undefined ? { effort: normalizedEffort, effortOptional } : {}),
+      };
+    }
+    output.marker('config_result', {
+      requestId,
+      status: 'future_only',
+      model: resolvedModelId,
+      reasoningEffort: normalizedEffort !== undefined
+        ? (isNativeReasoningEffort(normalizedEffort) ? normalizedEffort : null)
+        : null,
+    });
+    return;
+  }
+
+  const stateBefore = session.getState();
+  const prevModelId = stateBefore.currentModelId;
+  const prevEffort = stateBefore.currentReasoningEffort;
+  let modelSwitched = false;
+  let rejectedChoices: string[] | undefined;
+
+  const rollbackAcp = async (): Promise<void> => {
+    try {
+      if (modelSwitched && prevModelId && session.getState().currentModelId !== prevModelId) {
+        await session.setModel(prevModelId);
+      }
+      if (prevEffort && session.getState().currentReasoningEffort !== prevEffort) {
+        await session.setConfigOption('reasoning_effort', prevEffort).catch(() => {});
+      }
+      emitObservedEffortFromState(session.getState());
+    } catch { /* best-effort rollback */ }
+  };
+
+  try {
+    let afterModelState = stateBefore;
+    if (resolvedModelId !== prevModelId) {
+      afterModelState = await session.setModel(resolvedModelId);
+      modelSwitched = true;
+    }
+    if (effectiveHasEffort) {
+      const liveSupported = afterModelState.configOptions.length > 0
+        ? afterModelState.availableReasoningEfforts.map(opt => opt.value)
+        : builtin?.verifiedReasoningEfforts;
+      const effortCheck = validateQoderReasoningEffort(rawEffort!, liveSupported);
+      if (!effortCheck.ok) {
+        if (!effortOptional) {
+          await rollbackAcp();
+          output.marker('config_result', {
+            requestId,
+            status: 'invalid',
+            choices: effortCheck.supported,
+            reason: effortCheck.reason,
+          });
+          return;
+        }
+      } else {
+        try {
+          const afterEffortState = await session.setConfigOption('reasoning_effort', effortCheck.normalized);
+          const observedEffort = emitObservedEffortFromState(afterEffortState);
+          output.marker('config_result', {
+            requestId,
+            status: 'applied',
+            model: afterEffortState.currentModelId ?? resolvedModelId,
+            reasoningEffort: observedEffort,
+            choices: afterEffortState.availableReasoningEfforts.map(opt => opt.value),
+          });
+          return;
+        } catch (effortError) {
+          if (!effortOptional || !isRpcInvalidError(effortError)) {
+            rejectedChoices = afterModelState.availableReasoningEfforts.map(opt => opt.value);
+            await rollbackAcp();
+            throw effortError;
+          }
+        }
+      }
+    }
+
+    const observedEffort = emitObservedEffortFromState(afterModelState);
+    output.marker('config_result', {
+      requestId,
+      status: 'applied',
+      model: afterModelState.currentModelId ?? resolvedModelId,
+      reasoningEffort: observedEffort,
+      choices: afterModelState.availableReasoningEfforts.map(opt => opt.value),
+    });
+  } catch (error) {
+    if (modelSwitched) await rollbackAcp();
+    output.marker('config_result', {
+      requestId,
+      status: isRpcInvalidError(error) ? 'invalid' : 'error',
+      ...(rejectedChoices ? { choices: rejectedChoices } : {}),
+      reason: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+function receiveLine(line: string): void {
+  if (!line.trim() || closing) return;
+  if (!line.startsWith(FRAME_PREFIX)) {
+    output.line('[Qoder CLI] ignoring non-frame input');
+    return;
+  }
+  try {
+    const encoded = line.slice(FRAME_PREFIX.length);
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded) || encoded.length % 4 !== 0) {
+      throw new Error('invalid encoding');
+    }
+    const value: unknown = JSON.parse(Buffer.from(encoded, 'base64').toString('utf8'));
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('invalid frame');
+    const frame = value as Record<string, unknown>;
+    const turnId = parseOptionalTurnId(frame);
+    const dispatchAttempt = parseOptionalDispatchAttempt(frame);
+
+    if (frame.type === 'interrupt') {
+      cancelActiveTurn();
+      return;
+    }
+    if (frame.type === 'effort') {
+      if (typeof frame.requestId !== 'string' || !frame.requestId || frame.requestId.length > 128) {
+        throw new Error('invalid effort frame');
+      }
+      if (typeof frame.effort !== 'string') {
+        output.marker('effort_result', { requestId: frame.requestId, status: 'invalid' });
+        return;
+      }
+      const requestId = frame.requestId;
+      const effort = frame.effort;
+      configUpdateTail = configUpdateTail.catch(() => {}).then(() => handleEffortCommand(requestId, effort));
+      return;
+    }
+    if (frame.type === 'config') {
+      if (typeof frame.requestId !== 'string' || !frame.requestId || frame.requestId.length > 128) {
+        throw new Error('invalid config frame');
+      }
+      if ((frame.model !== undefined && typeof frame.model !== 'string')
+        || (frame.effort !== undefined && typeof frame.effort !== 'string')
+        || (frame.effortOptional !== undefined && typeof frame.effortOptional !== 'boolean')) {
+        output.marker('config_result', { requestId: frame.requestId, status: 'invalid' });
+        return;
+      }
+      const requestId = frame.requestId;
+      const model = frame.model as string | undefined;
+      const effort = frame.effort as string | undefined;
+      const effortOptional = frame.effortOptional === true;
+      configUpdateTail = configUpdateTail.catch(() => {}).then(() => handleConfigCommand(requestId, model, effort, effortOptional));
+      return;
+    }
+    if (frame.type === 'compact') {
+      queue.push({
+        content: '/compact',
+        ...(turnId ? { turnId } : {}),
+        ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+      });
+      void drain();
+      return;
+    }
+    if (frame.type === 'prompt') {
+      if (typeof frame.text !== 'string') throw new Error('invalid prompt frame');
+      const images = parseImages(frame.images);
+      queue.push({
+        content: frame.text,
+        ...(images ? { images } : {}),
+        ...(turnId ? { turnId } : {}),
+        ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+      });
+      void drain();
+      return;
+    }
+    if (frame.type === 'message') {
+      if (typeof frame.content !== 'string') throw new Error('invalid message frame');
+      queue.push({
+        content: frame.content,
+        ...(turnId ? { turnId } : {}),
+        ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+      });
+      void drain();
+      return;
+    }
+    throw new Error('invalid frame type');
+  } catch {
+    output.line('[Qoder CLI] invalid input frame');
+  }
+}
+
+/** Initiate runner shutdown: drop queued turns, abort any active turn, and
+ *  gracefully close the ACP session once drain() unwinds. */
+function close(): void {
+  closing = true;
+  queue.length = 0;
+  active?.abort('closing');
+  if (!processing) finalizeShutdown();
+}
+
+// Swallow broken-pipe / closed-PTY writes (EPIPE/EIO) and enter graceful shutdown.
+for (const stream of [process.stdout, process.stderr]) {
+  stream.on('error', (err: NodeJS.ErrnoException) => {
+    if (isIgnorableStreamError(err) || err.code === 'EIO') {
+      close();
+      return;
+    }
+    throw err;
+  });
+}
+
+process.on('SIGTERM', close);
+process.on('SIGHUP', close);
+// SIGINT while busy cancels only the active turn (keeping the runner alive for
+// follow-up messages); SIGINT while idle exits cleanly.
+process.on('SIGINT', () => {
+  if (active) cancelActiveTurn();
+  else close();
+});
+if (process.stdin.isTTY) process.stdin.setRawMode(true);
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (data: string) => {
+  const controlPattern = /[\x03\r\n\x7f\b]/g;
+  let cursor = 0;
+
+  const appendSegment = (segment: string) => {
+    if (!segment || discardingOversized) return;
+    const segBytes = Buffer.byteLength(segment, 'utf8');
+    if (bufferBytes + segBytes > MAX_INPUT_FRAME_BYTES) {
+      buffer = '';
+      bufferBytes = 0;
+      discardingOversized = true;
+      output.line('[Qoder CLI] input frame exceeds limit');
+      output.error('Qoder CLI input frame exceeds limit\n');
+      return;
+    }
+    buffer += segment;
+    bufferBytes += segBytes;
+  };
+
+  for (;;) {
+    controlPattern.lastIndex = cursor;
+    const match = controlPattern.exec(data);
+    if (!match) {
+      appendSegment(data.slice(cursor));
+      break;
+    }
+    if (match.index > cursor) {
+      appendSegment(data.slice(cursor, match.index));
+    }
+    const ch = match[0];
+    cursor = match.index + 1;
+    if (ch === '\x03') {
+      cancelActiveTurn();
+      buffer = '';
+      bufferBytes = 0;
+      discardingOversized = false;
+    } else if (ch === '\r' || ch === '\n') {
+      if (discardingOversized) {
+        discardingOversized = false;
+        buffer = '';
+        bufferBytes = 0;
+      } else {
+        const line = buffer;
+        buffer = '';
+        bufferBytes = 0;
+        receiveLine(line);
+      }
+    } else if (ch === '\x7f' || ch === '\b') {
+      if (!discardingOversized && buffer.length > 0) {
+        buffer = buffer.slice(0, -1);
+        bufferBytes = Buffer.byteLength(buffer, 'utf8');
+      }
+    }
+  }
+});
+process.stdin.on('end', close);
+process.stdin.resume();
+
+if (nativeSessionId) output.marker('thread', { threadId: nativeSessionId });
+output.line('Qoder CLI runner ready (qodercli ACP).');
+prompt();
+emitProgramStatus('idle');

@@ -26,8 +26,10 @@ import { parseDebugModelCapabilitiesJson, type DebugModelCapabilities } from '..
 import type { CliAdapter, CliId, CliModelDetectionOptions } from '../adapters/cli/types.js';
 import { detectAidenCodexModels } from './aiden-model-catalog.js';
 import { codexConfigIdentity } from './codex-service-tier-catalog.js';
+import { qoderConfigDir } from './qoder-models.js';
 import { createHash } from 'node:crypto';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   catalogReasoningEffortsForModel,
   isCodexReasoningCliId,
@@ -138,6 +140,16 @@ interface DetectCacheEntry {
   readonly modelCapabilities?: readonly DebugModelCapabilities[];
 }
 
+function qoderConfigIdentity(env: NodeJS.ProcessEnv): string {
+  const dir = qoderConfigDir(env);
+  try {
+    const stat = statSync(join(dir, 'settings.json'));
+    return `${dir}:${stat.size}:${stat.mtimeMs}`;
+  } catch {
+    return `${dir}:absent`;
+  }
+}
+
 async function runtimeCacheIdentity(
   executable: string | undefined,
   resolveExecutable: (command: string) => string | Promise<string>,
@@ -212,8 +224,12 @@ async function detectModelCatalogWith(
               executable,
               opts?.resolveExecutable ?? resolveCommand,
             );
-        // Codex reads its catalogue under CODEX_HOME/config.toml; key on it too.
-        const configIdentity = isCodexReasoningCliId(opt.cliId) ? codexConfigIdentity(probeEnv ?? process.env) : '';
+        // Codex reads its catalogue under CODEX_HOME/config.toml; Qoder reads QODER_CONFIG_DIR/settings.json.
+        const configIdentity = isCodexReasoningCliId(opt.cliId)
+          ? codexConfigIdentity(probeEnv ?? process.env)
+          : opt.cliId === 'qodercli'
+            ? qoderConfigIdentity(probeEnv ?? process.env)
+            : '';
         const cacheKey = `${opt.key}\0${opts?.runtimeContext ?? ''}\0${envKey}\0${runtimeIdentity}\0${configIdentity}${isolated ? '\0isolated' : ''}`;
         const cached = cache.get(cacheKey);
         if (cached && now() - cached.at < MODEL_DETECT_TTL_MS) {
@@ -407,6 +423,11 @@ export async function buildModelChoicesResponse(
           return catalogReasoningEffortsForModel(entry.slug, live?.modelCapabilities)
             ? [entry.slug, [...reasoningEffortsForCliModel(selectedCliId, entry.slug, live?.modelCapabilities)]] as const
             : null;
+        }
+        if (selectedCliId === 'qodercli') {
+          if (!catalogReasoningEffortsForModel(entry.slug, live?.modelCapabilities)) return null;
+          const enforced = reasoningEffortsForCliModel(selectedCliId, entry.slug, live?.modelCapabilities);
+          return enforced.length > 0 ? [entry.slug, [...enforced]] as const : null;
         }
         const detected = (entry.reasoningEfforts ?? []).filter(isCodexReasoningEffort);
         const enforced = reasoningEffortsForCliModel(selectedCliId, entry.slug);
