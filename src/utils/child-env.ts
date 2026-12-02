@@ -525,9 +525,23 @@ export function applySessionOwnerEnv(
 /** Delete inherited session-level CLI data-root pointers from `env` in place
  *  (see SESSION_CLI_HOME_ENV_KEYS). Values a session actually needs are
  *  computed and re-set AFTER this scrub (worker isolation pins / adapter
- *  spawnEnv). */
+ *  spawnEnv).
+ *
+ *  ATOMCODE_HOME is an operator-configurable ambient path for non-isolated bots
+ *  (like HERMES_HOME/GROK_HOME), so we preserve legitimate host values while
+ *  stripping any value inherited from a botmux pane (`BOTMUX=1`) or pointing
+ *  into an agent-writable `bots/<appId>/.../atomcode` directory — preventing a
+ *  `botmux restart` from inside an isolated AtomCode session from poisoning
+ *  the fleet. */
+export function isManagedBotHomeAtomcodePath(value: string | undefined): boolean {
+  return !!value && /(?:^|[\\/])bots[\\/][^\\/]+[\\/](?:users[\\/][^\\/]+[\\/])?atomcode(?:[\\/]|$)/.test(value);
+}
+
 export function scrubSessionCliHomeEnv(env: NodeJS.ProcessEnv): void {
   for (const key of SESSION_CLI_HOME_ENV_KEYS) delete env[key];
+  if (isManagedBotHomeAtomcodePath(env.ATOMCODE_HOME) || env.BOTMUX === '1') {
+    delete env.ATOMCODE_HOME;
+  }
 }
 
 /**
@@ -1092,6 +1106,12 @@ export function scrubTraeGitAttributionEnv(
 export function scrubSessionTurnMarkerEnv(env: NodeJS.ProcessEnv): void {
   scrubTraeGitAttributionEnv(env);
   scrubCliIdentityEnv(env);
+  // Boot entrypoints call scrubSessionTurnMarkerEnv BEFORE scrubSessionCliHomeEnv;
+  // clear any pane-inherited ATOMCODE_HOME before deleting BOTMUX / BOTMUX_SESSION_ID
+  // so `botmux restart` from inside a bot session cannot poison the fleet.
+  if (env.BOTMUX === '1' || env.BOTMUX_SESSION_ID) {
+    delete env.ATOMCODE_HOME;
+  }
   for (const key of SESSION_TURN_MARKER_ENV_KEYS) delete env[key];
 }
 
@@ -1166,6 +1186,14 @@ export const ANTIGRAVITY_OSC7501_TRANSPORT_ENV_KEYS = [
   'AGY_CLI_OSC7501_MESSAGES',
 ] as const;
 
+/** AtomCode data-root pointer. Excluded from BOTMUX_INJECTED_ENV_KEYS so
+ *  scrubTmuxServerGlobalEnv() and PANE_ENV_UNSET_CLAUSE never delete a user's
+ *  own tmux-server or rcfile ATOMCODE_HOME export. Stripped from the tmux
+ *  client env so botmux never seeds an isolated per-bot ATOMCODE_HOME into a
+ *  shared server global, and forwarded per pane by buildBotmuxEnvAssignments
+ *  when set on childEnv. */
+export const ATOMCODE_HOME_TRANSPORT_ENV_KEYS = ['ATOMCODE_HOME'] as const;
+
 const TMUX_CLIENT_STRIP_KEYS: ReadonlySet<string> = new Set([
   ...BOTMUX_INJECTED_ENV_KEYS,
   ...REDACTED_CHILD_ENV_KEYS,
@@ -1186,6 +1214,9 @@ const TMUX_CLIENT_STRIP_KEYS: ReadonlySet<string> = new Set([
   // Keep botmux's per-pane Antigravity OSC 7501 settings out of a shared tmux
   // server's global env without scrubbing user-owned server or rcfile values.
   ...ANTIGRAVITY_OSC7501_TRANSPORT_ENV_KEYS,
+  // Keep per-bot isolated ATOMCODE_HOME out of a shared tmux server's global
+  // env without scrubbing user-owned server or rcfile values.
+  ...ATOMCODE_HOME_TRANSPORT_ENV_KEYS,
 ]);
 
 const TMUX_SERVER_GLOBAL_SCRUB_KEYS: ReadonlySet<string> = new Set([
