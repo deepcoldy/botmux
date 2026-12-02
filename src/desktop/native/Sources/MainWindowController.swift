@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import WebKit
 
 /// One window, one WKWebView. While the fleet runs it shows the web dashboard
@@ -282,16 +283,22 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, WKNaviga
         let key = ObjectIdentifier(download)
         activeDownloads.removeValue(forKey: key)
         guard let target = downloadTargets.removeValue(forKey: key) else { return }
-        do {
-            let fm = FileManager.default
-            // The temp file is a sibling of the destination, so moveItem is the
-            // POSIX rename(2) and atomically replaces a regular-file destination.
-            // Never remove the destination first: if the rename fails (concurrent
-            // target change, I/O or security software), the user's existing file
-            // must remain at finalURL. A failed rename leaves both files in place.
-            try fm.moveItem(at: target.tempURL, to: target.finalURL)
-        } catch {
-            // The destination was not replaced; clean up only the orphaned temp.
+        // Atomic replace via the POSIX rename(2) directly. FileManager.moveItem
+        // does NOT overwrite an existing destination — its contract stops with
+        // an error when a same-name item exists at dstURL — so using it here
+        // would make the confirmed-replace main scenario fail after a successful
+        // download (and the catch would discard the new temp). The temp is a
+        // sibling of finalURL, so rename is intra-filesystem and atomically
+        // replaces a regular-file destination; on failure (-1/errno) the old
+        // destination stays untouched. This matches RuntimeInstaller's reseed
+        // swap and the Node renameSync contract tested in desktop-native-build.
+        let rc = rename(target.tempURL.path, target.finalURL.path)
+        if rc != 0 {
+            let error = NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(errno),
+                userInfo: [NSLocalizedDescriptionKey: "rename failed with errno \(errno)"]
+            )
             try? FileManager.default.removeItem(at: target.tempURL)
             DispatchQueue.main.async {
                 let alert = NSAlert()

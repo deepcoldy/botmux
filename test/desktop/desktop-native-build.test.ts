@@ -375,16 +375,19 @@ describe('R2 review fixes — native Swift structural guards', () => {
     expect(startIdx).toBeLessThan(attachIdx);
   });
 
-  it('downloads to a unique temp file and atomically swaps it into place on finish', () => {
+  it('downloads to a unique temp file and atomically replaces via POSIX rename on finish', () => {
     const windowSwift = swiftSource('MainWindowController.swift');
     expect(windowSwift).toContain('struct DownloadTarget');
     expect(windowSwift).toContain('completionHandler(tempURL)');
-    expect(windowSwift).toContain('moveItem(at: target.tempURL, to: target.finalURL)');
-    expect(windowSwift).toContain('removeItem(at: target.tempURL)');
-    // R3 P2: the finish path must be a single atomic rename — never remove the
-    // user-chosen destination first (a failed move after the remove double-loses).
+    // R4 P2: FileManager.moveItem does not overwrite an existing destination
+    // (it errors on a same-name dst), so the confirmed-replace path must call
+    // Darwin rename(2) directly on the same-directory temp — the same primitive
+    // the Node renameSync contract test exercises.
+    expect(windowSwift).toContain('import Darwin');
+    expect(windowSwift).toContain('rename(target.tempURL.path, target.finalURL.path)');
+    // The finish swap must neither remove-first nor use the non-overwriting moveItem.
     expect(windowSwift).not.toContain('removeItem(at: target.finalURL)');
-    // The old behavior deleted the user-chosen destination before download completed.
+    expect(windowSwift).not.toContain('moveItem(at: target.tempURL, to: target.finalURL)');
     expect(windowSwift).not.toContain('removeItem(at: destination)');
   });
 
