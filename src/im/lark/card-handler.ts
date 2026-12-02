@@ -3387,7 +3387,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     let candidates = getCachedAdoptCandidates(rootId, Date.now());
     if (!candidates) {
       const { discoverResumableSessionsForBot, ADOPT_RESUME_LIMIT } = await import('../../core/command-handler.js');
-      const adoptBotEnv = botCfg.cliId === 'atomcode'
+      const adoptBotEnv = (botCfg.cliId === 'atomcode' || botCfg.cliId === 'qodercli')
         ? resolveAtomcodeAdoptEnv(process.env, botCfg, ds.session)
         : undefined;
       candidates = await collectAdoptCandidates(
@@ -3487,11 +3487,17 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const liveSessionIds = snapshot
         ? (snapshot.liveSessionIds ?? collectLiveSessionIds(snapshot.sessions))
         : undefined;
-      const adoptBotEnv = botCfg.cliId === 'atomcode'
+      const adoptBotEnv = (botCfg.cliId === 'atomcode' || botCfg.cliId === 'qodercli')
         ? resolveAtomcodeAdoptEnv(process.env, botCfg, ds.session)
         : undefined;
       const resumable = await discoverResumableSessionsForBot(
-        botCfg.cliId, botCfg.cliPathOverride, activeSessions, ADOPT_RESUME_LIMIT, liveSessionIds, adoptBotEnv,
+        botCfg.cliId,
+        botCfg.cliPathOverride,
+        activeSessions,
+        ADOPT_RESUME_LIMIT,
+        liveSessionIds,
+        adoptBotEnv,
+        (botCfg.cliId === 'atomcode' || botCfg.cliId === 'qodercli') ? cliSessionId : undefined,
       );
       if (
         ds.session !== sourceSession || ds.session.status !== 'active'

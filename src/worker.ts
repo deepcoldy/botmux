@@ -30048,6 +30048,9 @@ async function handleTrustedCodexAppMarker(
     return true;
   }
   if (kind === 'thread' && typeof payload.threadId === 'string') {
+    if (lastInitConfig?.forkSession && payload.threadId && payload.threadId !== lastInitConfig.cliSessionId) {
+      lastInitConfig.forkSession = false;
+    }
     persistCliSessionId(payload.threadId);
     return true;
   }
@@ -41787,6 +41790,7 @@ async function spawnCliBody(
       workingDir: cfg.workingDir,
       dataDir: claudeDataDir,
       stateDbPath: zcodeResumeDbPath ?? hermesResumeStateDbPath,
+      scratchMode: scratchRequested,
       env: {
         ...buildSessionChildEnv(process.env, cfg.envPolicy, cfg.envUnset, cfg.protectedMcpPolicy),
         ...botInjectedEnv(cfg.env, cfg.envPolicy, cfg.protectedMcpPolicy),
@@ -41826,6 +41830,12 @@ async function spawnCliBody(
     effectiveResume = false;
     effectiveCliSessionId = undefined;
     effectiveAdapterSessionId = cfg.sessionId;
+    if (cfg.forkSession) {
+      cfg.forkSession = false;
+      if (lastInitConfig && lastInitConfig.sessionId === cfg.sessionId) {
+        lastInitConfig.forkSession = false;
+      }
+    }
     if (effectiveCliId === 'atomcode' || effectiveCliId === 'qodercli') {
       // AtomCode creates its replacement ACP session lazily on the next turn;
       // clear the stale wire ID now so an interim /cd, /model, or /restart
