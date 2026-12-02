@@ -10,11 +10,27 @@
  *
  * `bytedcli` is a stub on PATH that keeps its login where meegle does
  * (`$HOME/.meegle`) and completes a challenge once the test approves it.
+ *
+ * The data roots are derived from `homedir()` at module load; the Vitest/Bun
+ * fences give every test file a private HOME, and `resetDataRoots()` below
+ * restores the empty-store state between cases (the same isolation the
+ * `vi.resetModules()` dynamic-import harness used to provide, without the
+ * module-registry API the Bun leg cannot run).
  */
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import * as auth from '../src/services/meego-auth.js';
+import * as home from '../src/services/bytedcli-home.js';
+import * as epoch from '../src/services/cli-auth-epoch.js';
+import * as directory from '../src/services/person-directory.js';
+import * as consent from '../src/services/shared-login-consent.js';
+import * as revoke from '../src/services/revoke-trigger-user-auth.js';
+
+// One namespace over the singletons; every call site below reads through `m`.
+const m = { ...auth, ...home, ...epoch, ...directory, ...consent, ...revoke };
 
 const APP_A = 'cli_appaaaa';
 const APP_B = 'cli_appbbbb';
@@ -25,15 +41,22 @@ const BOB_A = 'ou_bob_on_a';
 
 let dir: string;
 const saved: Record<string, string | undefined> = {};
-const loaded: Array<{ stopAllMeegoPollers: () => void }> = [];
+
+/** Wipe the HOME-derived credential stores and in-memory caches between cases. */
+function resetDataRoots(): void {
+  m.stopAllMeegoPollers();
+  const dataRoot = join(process.env.HOME!, '.botmux', 'data');
+  for (const name of ['meego-home', 'shared-login-consent', 'cli-auth-epoch']) {
+    rmSync(join(dataRoot, name), { recursive: true, force: true });
+  }
+  m.__resetPersonDirectoryForTest();
+}
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'botmux-meego-person-'));
   for (const key of ['HOME', 'PATH', 'STUB_DIR']) saved[key] = process.env[key];
-  process.env.HOME = join(dir, 'home');
-  mkdirSync(process.env.HOME);
   const bin = join(dir, 'bin');
-  mkdirSync(bin);
+  mkdirSync(bin, { recursive: true });
   writeFileSync(join(bin, 'bytedcli'), [
     '#!/bin/sh',
     'store="$HOME/.meegle"',
@@ -57,28 +80,16 @@ beforeEach(() => {
   chmodSync(join(bin, 'bytedcli'), 0o755);
   process.env.PATH = `${bin}:${saved.PATH}`;
   process.env.STUB_DIR = dir;
+  resetDataRoots();
 });
 
 afterEach(() => {
-  for (const mod of loaded.splice(0)) mod.stopAllMeegoPollers();
+  m.stopAllMeegoPollers();
   for (const [key, value] of Object.entries(saved)) {
     if (value === undefined) delete process.env[key]; else process.env[key] = value;
   }
   rmSync(dir, { recursive: true, force: true });
 });
-
-/** Fresh modules, so every HOME-derived root lands under this test's HOME. */
-async function load() {
-  vi.resetModules();
-  const auth = await import('../src/services/meego-auth.js');
-  const home = await import('../src/services/bytedcli-home.js');
-  const epoch = await import('../src/services/cli-auth-epoch.js');
-  const directory = await import('../src/services/person-directory.js');
-  const consent = await import('../src/services/shared-login-consent.js');
-  const revoke = await import('../src/services/revoke-trigger-user-auth.js');
-  loaded.push(auth);
-  return { ...auth, ...home, ...epoch, ...directory, ...consent, ...revoke };
-}
 
 const root = () => join(process.env.HOME!, '.botmux', 'data', 'meego-home');
 const begins = () => existsSync(join(dir, 'begins')) ? Number(readFileSync(join(dir, 'begins'), 'utf8')) : 0;
@@ -96,7 +107,6 @@ const credentialAt = (home: string) => readFileSync(join(home, '.meegle', 'crede
 
 describe('one Meego login per person across bots', () => {
   it('a login made through one bot is the one the person\'s other bot uses, once they allow that bot', async () => {
-    const m = await load();
     m.recordPerson(APP_A, ALICE_A, ALICE);
     m.recordPerson(APP_B, ALICE_B, ALICE);
 
@@ -118,7 +128,6 @@ describe('one Meego login per person across bots', () => {
   });
 
   it('a login stored under an open_id moves to the person, and the bot it was made through keeps its consent', async () => {
-    const m = await load();
     openIdLogin(ALICE_A, 'old-login');
     m.recordPerson(APP_A, ALICE_A, ALICE);
 
@@ -130,7 +139,6 @@ describe('one Meego login per person across bots', () => {
   });
 
   it('when two bots each held a login, the newer one is kept, the older deleted, and both bots keep their consent', async () => {
-    const m = await load();
     openIdLogin(ALICE_A, 'older', 0, 1_700_000_000);
     openIdLogin(ALICE_B, 'newer', 0, 1_800_000_000);
     m.recordPerson(APP_A, ALICE_A, ALICE);
@@ -145,7 +153,6 @@ describe('one Meego login per person across bots', () => {
   });
 
   it('only the open_id\'s current epoch moves, into the person\'s current epoch', async () => {
-    const m = await load();
     openIdLogin(ALICE_A, 'revoked-login', 0);
     m.bumpCliAuthEpoch(ALICE_A);
     openIdLogin(ALICE_A, 'relogin', 1);
@@ -157,7 +164,6 @@ describe('one Meego login per person across bots', () => {
   });
 
   it('a login older than the person\'s /logout all is deleted instead of moved, and grants no consent', async () => {
-    const m = await load();
     m.recordPerson(APP_A, ALICE_A, ALICE);
     openIdLogin(ALICE_B, 'from-before-logout-all', 0, 1_700_000_000);
     m.bumpCliAuthEpoch(ALICE);
@@ -169,7 +175,6 @@ describe('one Meego login per person across bots', () => {
   });
 
   it('a link a second bot also delivered counts as consent to both bots', async () => {
-    const m = await load();
     m.recordPerson(APP_A, ALICE_A, ALICE);
     m.recordPerson(APP_B, ALICE_B, ALICE);
     const first = await m.requestMeegoLogin(ALICE_A, undefined, APP_A);
@@ -181,7 +186,6 @@ describe('one Meego login per person across bots', () => {
   });
 
   it('declining is remembered until the person consents', async () => {
-    const m = await load();
     m.recordPerson(APP_B, ALICE_B, ALICE);
     m.declineSharedLoginConsent(APP_B, ALICE_B);
     expect(m.sharedLoginDeclined(APP_B, ALICE_B)).toBe(true);
@@ -191,13 +195,11 @@ describe('one Meego login per person across bots', () => {
   });
 
   it('a person the directory does not know keeps a store of this bot\'s own that needs no consent', async () => {
-    const m = await load();
     expect(m.meegoHomeFor(BOB_A)).toBe(join(root(), BOB_A, 'epoch-0'));
     expect(m.sharedLoginConsented(APP_A, BOB_A)).toBe(true);
   });
 
   it('an open_id never changes owner', async () => {
-    const m = await load();
     m.recordPerson(APP_A, ALICE_A, ALICE);
     m.recordPerson(APP_A, ALICE_A, 'on_someone_else');
     expect(m.personOf(ALICE_A)).toEqual({ unionId: ALICE, appId: APP_A });
@@ -206,7 +208,6 @@ describe('one Meego login per person across bots', () => {
 
 describe('revoking a shared Meego login', () => {
   async function aliceLoggedInThroughBothBots() {
-    const m = await load();
     openIdLogin(ALICE_A, 'alice-login');
     m.recordPerson(APP_A, ALICE_A, ALICE);
     m.recordPerson(APP_B, ALICE_B, ALICE);
@@ -216,7 +217,6 @@ describe('revoking a shared Meego login', () => {
   }
 
   it('/logout on a bot whose login was never moved still revokes it for good', async () => {
-    const m = await load();
     openIdLogin(ALICE_B, 'b-login');
     m.recordPerson(APP_B, ALICE_B, ALICE);
     await m.revokeTriggerUserAuth({ openId: ALICE_B, appId: APP_B, brand: 'feishu', sessionDataDir: join(dir, 'data') });
@@ -226,27 +226,27 @@ describe('revoking a shared Meego login', () => {
   });
 
   it('/logout on one bot withdraws only that bot; the login stays for the other', async () => {
-    const m = await aliceLoggedInThroughBothBots();
-    const result = await m.revokeTriggerUserAuth({ openId: ALICE_B, appId: APP_B, brand: 'feishu', sessionDataDir: join(dir, 'data') });
+    const m2 = await aliceLoggedInThroughBothBots();
+    const result = await m2.revokeTriggerUserAuth({ openId: ALICE_B, appId: APP_B, brand: 'feishu', sessionDataDir: join(dir, 'data') });
 
     expect(result).toMatchObject({ ok: true, removed: { meego: true } });
-    expect(m.sharedLoginConsented(APP_B, ALICE_B)).toBe(false);
-    expect(m.sharedLoginConsented(APP_A, ALICE_A)).toBe(true);
-    expect(credentialAt(m.meegoHomeFor(ALICE_A))).toBe('alice-login');
+    expect(m2.sharedLoginConsented(APP_B, ALICE_B)).toBe(false);
+    expect(m2.sharedLoginConsented(APP_A, ALICE_A)).toBe(true);
+    expect(credentialAt(m2.meegoHomeFor(ALICE_A))).toBe('alice-login');
   });
 
   it('/logout all removes the login and every bot\'s consent', async () => {
-    const m = await aliceLoggedInThroughBothBots();
-    const home = m.meegoHomeFor(ALICE_A);
-    const result = await m.revokeAllTriggerUserAuth({
+    const m2 = await aliceLoggedInThroughBothBots();
+    const home = m2.meegoHomeFor(ALICE_A);
+    const result = await m2.revokeAllTriggerUserAuth({
       openId: ALICE_B, appId: APP_B, brand: 'feishu', sessionDataDir: join(dir, 'data'), brandOf: () => 'feishu',
     });
 
     expect(result).toMatchObject({ ok: true, removed: { meego: true } });
     expect(existsSync(home)).toBe(false);
-    expect(m.meegoHomeFor(ALICE_A)).not.toBe(home);
-    expect(m.sharedLoginConsented(APP_A, ALICE_A)).toBe(false);
-    expect(m.sharedLoginConsented(APP_B, ALICE_B)).toBe(false);
+    expect(m2.meegoHomeFor(ALICE_A)).not.toBe(home);
+    expect(m2.sharedLoginConsented(APP_A, ALICE_A)).toBe(false);
+    expect(m2.sharedLoginConsented(APP_B, ALICE_B)).toBe(false);
   });
 });
 
