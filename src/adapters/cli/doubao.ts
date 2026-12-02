@@ -28,7 +28,7 @@ import {
 
 export { DOUBAO_BUSY_FOOTER };
 
-import { delay } from '../../utils/timing.js';
+import { delay, parseTestMsEnv } from '../../utils/timing.js';
 import { DOUBAO_REASONING_EFFORTS } from '../../services/codex-reasoning-effort.js';
 
 /** Doubao session ids are decimal snowflakes (`38450922917357570`). `--resume`
@@ -323,12 +323,13 @@ export async function awaitDoubaoSubmitReceipt(
     const result = receipt();
     return result && typeof result === 'object' && result.submitted ? result : undefined;
   };
+  const composerSettleMs = parseTestMsEnv('BOTMUX_TEST_DOUBAO_COMPOSER_SETTLE_MS') ?? DOUBAO_COMPOSER_SETTLE_MS;
   let lastLook = Number.NEGATIVE_INFINITY;
   for (;;) {
     const hit = confirmed();
     if (hit) return hit;
     if (now() >= deadline) break;
-    if (now() - enterAt >= DOUBAO_COMPOSER_SETTLE_MS && now() - lastLook >= DOUBAO_COMPOSER_SETTLE_MS) {
+    if (now() - enterAt >= composerSettleMs && now() - lastLook >= composerSettleMs) {
       lastLook = now();
       const screen = await captureDoubaoScreen(pty);
       if (screen && doubaoComposerState(screen) === 'empty'
@@ -749,8 +750,11 @@ export function createDoubaoAdapter(pathOverride?: string, deps: {
       // service start, see DOUBAO_SUBMIT_CAPTURE_BUDGET_MS). A capture miss
       // stays armed for the next input instead of costing the session its
       // resume id; a miss is "unverified" unless the draft is visibly stuck.
+      const budgetMs = launchCapture
+        ? DOUBAO_SUBMIT_CAPTURE_BUDGET_MS
+        : (parseTestMsEnv('BOTMUX_TEST_DOUBAO_SUBMIT_RECEIPT_BUDGET_MS') ?? DOUBAO_SUBMIT_RECEIPT_BUDGET_MS);
       return awaitDoubaoSubmitReceipt(pty, receipt, {
-        budgetMs: launchCapture ? DOUBAO_SUBMIT_CAPTURE_BUDGET_MS : DOUBAO_SUBMIT_RECEIPT_BUDGET_MS,
+        budgetMs,
         ...deps.submitClock,
       });
     },

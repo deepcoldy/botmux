@@ -12,6 +12,9 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
   return { Client: FakeClient };
 });
 
+import * as registry from '../src/bot-registry.js';
+import * as handler from '../src/im/lark/card-handler.js';
+
 const deps = {
   activeSessions: new Map(),
   sessionReply: vi.fn(async () => 'om_reply'),
@@ -22,14 +25,13 @@ let root: string;
 let configPath: string;
 
 async function fresh() {
-  vi.resetModules();
-  const registry = await import('../src/bot-registry.js');
-  const handler = await import('../src/im/lark/card-handler.js');
+  registry.__testOnly_resetBotRegistry();
   registry.loadBotConfigs().forEach(cfg => registry.registerBot(cfg));
   return { registry, handler };
 }
 
 beforeEach(() => {
+  registry.__testOnly_resetBotRegistry();
   root = mkdtempSync(join(tmpdir(), 'botmux-card-config-'));
   configPath = join(root, 'bots.json');
   writeFileSync(configPath, JSON.stringify([{
@@ -38,11 +40,12 @@ beforeEach(() => {
     cliId: 'claude-code',
     allowedUsers: ['ou_owner'],
   }], null, 2));
-  process.env.BOTS_CONFIG = configPath;
+  vi.stubEnv('BOTS_CONFIG', configPath);
 });
 
 afterEach(() => {
-  delete process.env.BOTS_CONFIG;
+  registry.__testOnly_resetBotRegistry();
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
   rmSync(root, { recursive: true, force: true });
 });
