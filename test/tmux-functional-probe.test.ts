@@ -158,9 +158,14 @@ describe.skipIf(process.getuid === undefined)('selected live tmux server evidenc
 
   it('rejects even valid-looking stdout if the query timed out', () => {
     mockedExecFileSync.mockImplementation(() => {
-      throw Object.assign(new Error('timeout'), { code: 'ETIMEDOUT', stdout: '3.5a\n' });
+      throw Object.assign(new Error('timeout'), {
+        code: 'ETIMEDOUT', status: 0, signal: null, stdout: '3.5a\n',
+      });
     });
     expect(probeLiveTmuxServerVersion('selected')).toBeNull();
+    const options = mockedExecFileSync.mock.calls[0]?.[2] as { timeout: number };
+    expect(options.timeout).toBeGreaterThan(0);
+    expect(options.timeout).toBeLessThanOrEqual(250);
   });
 
   it('leaves cwd-relative roots to the full probe', () => {

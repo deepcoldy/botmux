@@ -39629,9 +39629,11 @@ async function spawnCliBody(
         probeSession: () => placement.probe,
         binaryOnPath: () => locateExecutable('tmux', tmuxEnv()) !== null,
         probeFunctional: () => {
-          // Unsetting the socket root can make the real launch use a
-          // different server from this worker's control commands.
-          if (!cfg.envUnset?.includes('TMUX_TMPDIR') && !protectedMcpEnvKeys.includes('TMUX_TMPDIR')) {
+          // A launch that removes either key can change which server or
+          // client it uses. Per-bot pane injections do not affect this check.
+          const changesTmuxEnv = ['TMUX_TMPDIR', 'PATH'].some(key =>
+            cfg.envUnset?.includes(key) || protectedMcpEnvKeys.includes(key));
+          if (!changesTmuxEnv) {
             liveServerVersion = probeLiveTmuxServerVersion(placement.socketName);
           }
           return liveServerVersion ? { ok: true } : probeTmuxFunctionalWithRetry();

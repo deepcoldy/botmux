@@ -268,7 +268,9 @@ export function probeLiveTmuxServerVersion(socketName?: string): TmuxVersion | n
   try {
     // Skip even the read-only CLI round trip on a genuinely cold socket.
     if (!lstatSync(socket).isSocket()) return null;
-    const reply = readTmuxServerVersion(['-S', socket], 1_000).trim();
+    // This can only save work. Give a busy server a short chance to answer
+    // before proceeding with the full probe and its own existing budgets.
+    const reply = readTmuxServerVersion(['-S', socket], 200).trim();
     if (!/^\d+\.\d+[a-z]?$/.test(reply)) return null;
     const version = parseTmuxVersion(reply);
     return tmuxVersionAtLeast(version, 3, 2) ? version : null;
