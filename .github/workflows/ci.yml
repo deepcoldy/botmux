@@ -929,3 +929,19 @@ jobs:
           BIN="dist-bin/botmux-darwin-$(node -e 'process.stdout.write(process.arch)')"
           test -x "$BIN" || { echo "host-arch binary $BIN not built on this runner"; exit 1; }
           node scripts/smoke-bun-binary.mjs "$BIN"
+
+      - name: Build and verify native macOS Swift app (arm64 + x64, ad-hoc)
+        # Reuses the darwin CLI binaries compiled above to verify that all Swift
+        # shell sources compile cleanly for both arm64 and x64 on macOS 13.0+,
+        # assemble with Info.plist/icons/status page, preserve `--identifier com.botmux.cli`
+        # on Contents/Resources/bin/botmux, pass `codesign --verify --deep --strict`,
+        # and emit both DMG (with /Applications symlink) and ZIP archives.
+        run: |
+          for arch in arm64 x64; do
+            bun scripts/build-native-desktop.mjs \
+              --arch "$arch" \
+              --binary "dist-bin/botmux-darwin-$arch" \
+              --out-dir dist/native-desktop \
+              --dmg \
+              --zip
+          done

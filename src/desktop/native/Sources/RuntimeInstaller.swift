@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// The botmux binary the app actually runs lives OUTSIDE the bundle, at
@@ -7,6 +8,12 @@ import Foundation
 ///  · the fleet, the `~/.botmux/bin/botmux` launcher and launchd keep a stable
 ///    path when the app is moved or reinstalled
 /// The bundle carries a seed copy; whichever of the two is newer wins.
+///
+/// Cold-start performance: a tiny metadata sidecar (`.seed-meta.json`) records
+/// the last verified `(size, mtime)` of both the bundled seed and the installed
+/// runtime. When neither file changed on disk, startup skips spawning `--version`
+/// probes and skips scanning 100 MB binaries completely. All probing/copying also
+/// runs off the main thread via `ensureAsync` / `versionAsync`.
 enum RuntimeInstaller {
     struct Result {
         let binary: URL
@@ -16,8 +23,31 @@ enum RuntimeInstaller {
         let version: String?
     }
 
+    private struct FileFingerprint: Equatable {
+        let size: Int64
+        let mtimeUs: Int64
+    }
+
+    private struct SeedMetadata: Codable {
+        let bundledPath: String
+        let bundledSize: Int64
+        let bundledMtimeUs: Int64
+        let bundledVersion: String
+        let targetSize: Int64
+        let targetMtimeUs: Int64
+        let installedVersion: String
+    }
+
+    private static let workerQueue = DispatchQueue(label: "botmux.desktop.runtime-installer", qos: .userInitiated)
+    private static let timeoutQueue = DispatchQueue(label: "botmux.desktop.runtime-probe-timeout", qos: .utility)
+
     static var runtimeURL: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".botmux/app-runtime/botmux")
+    }
+
+    /// Backup written before an in-place binary swap (`binary-self-update.ts`).
+    static var previousRuntimeURL: URL {
+        runtimeURL.deletingLastPathComponent().appendingPathComponent("botmux.prev")
     }
 
     /// Read and cleared by the host (desktop-host.ts launchPolicy).
@@ -25,23 +55,95 @@ enum RuntimeInstaller {
         runtimeURL.deletingLastPathComponent().appendingPathComponent(".restart-needed")
     }
 
+    private static var seedMetadataURL: URL {
+        runtimeURL.deletingLastPathComponent().appendingPathComponent(".seed-meta.json")
+    }
+
+    /// Run `ensure` (or a dev-override `--version` probe) off the main thread and
+    /// deliver the result back on the main queue.
+    static func ensureAsync(bundled: URL, isDevOverride: Bool, completion: @escaping (Result) -> Void) {
+        workerQueue.async {
+            let result: Result
+            if isDevOverride {
+                result = Result(binary: bundled, replaced: false, version: version(of: bundled))
+            } else {
+                result = ensure(bundled: bundled)
+            }
+            DispatchQueue.main.async {
+                completion(result)
+            }
+        }
+    }
+
+    /// Probe `<binary> --version` off the main thread and deliver on main.
+    static func versionAsync(of binary: URL, completion: @escaping (String?) -> Void) {
+        workerQueue.async {
+            let detected = version(of: binary)
+            DispatchQueue.main.async {
+                completion(detected)
+            }
+        }
+    }
+
     static func ensure(bundled: URL) -> Result {
         let fm = FileManager.default
         let target = runtimeURL
-        let bundledVersion = version(of: bundled)
-        let installedVersion = fm.isExecutableFile(atPath: target.path) ? version(of: target) : nil
+        let bundledPath = bundled.standardizedFileURL.path
+        let bundledFp = fileFingerprint(at: bundled)
+        var targetFp = fm.isExecutableFile(atPath: target.path) ? fileFingerprint(at: target) : nil
+        let meta = loadMetadata()
+
+        // Fast path: neither the bundled seed nor the installed runtime changed
+        // since the last verified launch — skip process probes and byte compares.
+        if let meta, let bundledFp, let targetFp,
+           meta.bundledPath == bundledPath,
+           meta.bundledSize == bundledFp.size,
+           meta.bundledMtimeUs == bundledFp.mtimeUs,
+           meta.targetSize == targetFp.size,
+           meta.targetMtimeUs == targetFp.mtimeUs {
+            return Result(binary: target, replaced: false, version: meta.installedVersion)
+        }
+
+        let bundledMatchesMeta = meta != nil
+            && bundledFp != nil
+            && meta!.bundledPath == bundledPath
+            && meta!.bundledSize == bundledFp!.size
+            && meta!.bundledMtimeUs == bundledFp!.mtimeUs
+        let bundledVersion = bundledMatchesMeta ? meta!.bundledVersion : version(of: bundled)
+
+        var installedVersion = targetFp != nil ? version(of: target) : nil
+
+        // Auto-recover a broken installed runtime from its `.prev` backup when
+        // the backup is healthy and newer than the bundled seed.
+        if targetFp != nil && installedVersion == nil {
+            let prev = previousRuntimeURL
+            if fm.isExecutableFile(atPath: prev.path), let prevVersion = version(of: prev) {
+                let prevOutranksBundle = bundledVersion.map { compare(prevVersion, $0) > 0 } ?? true
+                if prevOutranksBundle, rename(prev.path, target.path) == 0 {
+                    NSLog("[botmux] restored previous app runtime \(prevVersion) from \(prev.path)")
+                    installedVersion = prevVersion
+                    targetFp = fileFingerprint(at: target)
+                }
+            }
+        }
 
         if let installed = installedVersion, let seed = bundledVersion {
             let order = compare(installed, seed)
-            // Newer (self-updated) runtime wins. Same version keeps it too, unless
-            // the bundle carries a different build of it (a reinstall/rebuild).
-            if order > 0 || (order == 0 && fm.contentsEqual(atPath: target.path, andPath: bundled.path)) {
+            if order > 0 {
+                saveMetadata(bundledPath: bundledPath, bundledFp: bundledFp, bundledVersion: seed, targetFp: targetFp, installedVersion: installed)
+                return Result(binary: target, replaced: false, version: installed)
+            }
+            // Same version: check file size first before streaming a byte compare,
+            // so a rebuilt binary of different size never pays a 100 MB scan.
+            if order == 0, let bundledFp, let targetFp, targetFp.size == bundledFp.size, filesEqual(target, bundled) {
+                saveMetadata(bundledPath: bundledPath, bundledFp: bundledFp, bundledVersion: seed, targetFp: targetFp, installedVersion: installed)
                 return Result(binary: target, replaced: false, version: installed)
             }
         }
         if installedVersion != nil && bundledVersion == nil {
             return Result(binary: target, replaced: false, version: installedVersion)
         }
+
         do {
             try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
             // Copy next to the target, then rename over it: a running fleet keeps
@@ -62,6 +164,15 @@ enum RuntimeInstaller {
                 // relaunch cannot silently leave the fleet on the old build.
                 fm.createFile(atPath: restartMarkerURL.path, contents: Data(ISO8601DateFormatter().string(from: Date()).utf8))
             }
+            if let seed = bundledVersion {
+                saveMetadata(
+                    bundledPath: bundledPath,
+                    bundledFp: bundledFp,
+                    bundledVersion: seed,
+                    targetFp: fileFingerprint(at: target),
+                    installedVersion: seed
+                )
+            }
             return Result(binary: target, replaced: replaced, version: bundledVersion)
         } catch {
             NSLog("[botmux] could not seed app runtime at \(target.path): \(error); using the bundled binary")
@@ -70,7 +181,7 @@ enum RuntimeInstaller {
     }
 
     /// `botmux --version`, probe mode (no side effects, no update checks).
-    static func version(of binary: URL) -> String? {
+    static func version(of binary: URL, timeout: TimeInterval = 15) -> String? {
         let proc = Process()
         proc.executableURL = binary
         proc.arguments = ["--version"]
@@ -81,9 +192,17 @@ enum RuntimeInstaller {
         proc.standardOutput = out
         proc.standardError = FileHandle.nullDevice
         do { try proc.run() } catch { return nil }
+
+        let killer = DispatchWorkItem {
+            if proc.isRunning { proc.terminate() }
+        }
+        timeoutQueue.asyncAfter(deadline: .now() + timeout, execute: killer)
+        let data = out.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
+        killer.cancel()
+
         guard proc.terminationStatus == 0 else { return nil }
-        let text = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+        let text = String(data: data, encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return text.range(of: #"^\d+\.\d+\.\d+"#, options: .regularExpression) != nil ? text : nil
     }
@@ -107,6 +226,70 @@ enum RuntimeInstaller {
         case (nil, _): return 1
         case (_, nil): return -1
         case let (x?, y?): return x == y ? 0 : (x.compare(y, options: .numeric) == .orderedAscending ? -1 : 1)
+        }
+    }
+
+    // MARK: - Private helpers
+
+    private static func fileFingerprint(at url: URL) -> FileFingerprint? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = (attrs[.size] as? NSNumber)?.int64Value,
+              let mtime = attrs[.modificationDate] as? Date else {
+            return nil
+        }
+        let mtimeUs = Int64((mtime.timeIntervalSince1970 * 1_000_000).rounded())
+        return FileFingerprint(size: size, mtimeUs: mtimeUs)
+    }
+
+    private static func loadMetadata() -> SeedMetadata? {
+        guard let data = try? Data(contentsOf: seedMetadataURL) else { return nil }
+        return try? JSONDecoder().decode(SeedMetadata.self, from: data)
+    }
+
+    private static func saveMetadata(
+        bundledPath: String,
+        bundledFp: FileFingerprint?,
+        bundledVersion: String,
+        targetFp: FileFingerprint?,
+        installedVersion: String
+    ) {
+        guard let bundledFp, let targetFp else { return }
+        let meta = SeedMetadata(
+            bundledPath: bundledPath,
+            bundledSize: bundledFp.size,
+            bundledMtimeUs: bundledFp.mtimeUs,
+            bundledVersion: bundledVersion,
+            targetSize: targetFp.size,
+            targetMtimeUs: targetFp.mtimeUs,
+            installedVersion: installedVersion
+        )
+        guard let data = try? JSONEncoder().encode(meta) else { return }
+        try? data.write(to: seedMetadataURL, options: .atomic)
+    }
+
+    private static func filesEqual(_ a: URL, _ b: URL) -> Bool {
+        guard let fa = try? FileHandle(forReadingFrom: a),
+              let fb = try? FileHandle(forReadingFrom: b) else {
+            return false
+        }
+        defer {
+            try? fa.close()
+            try? fb.close()
+        }
+        let chunkSize = 1_048_576
+        while true {
+            let step: Bool? = autoreleasepool {
+                do {
+                    let da = try fa.read(upToCount: chunkSize) ?? Data()
+                    let db = try fb.read(upToCount: chunkSize) ?? Data()
+                    if da != db { return false }
+                    if da.isEmpty { return true }
+                    return nil
+                } catch {
+                    return false
+                }
+            }
+            if let done = step { return done }
         }
     }
 }
