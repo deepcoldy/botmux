@@ -738,7 +738,9 @@ async function applyConfigFieldInternal(
         const entryConfigDir = typeof entry.cliConfigDir === 'string' && entry.cliConfigDir.trim()
           ? entry.cliConfigDir
           : undefined;
-        currentIdentity = claudeConfigIdentity(process.env, entryConfigDir);
+        // 与 handler 侧 probe 上下文同源的 env 叠层（Bot 配置 env），目录显式
+        // 时根解析只认 configDir；空目录时保证 CLAUDE_CONFIG_DIR 分层一致。
+        currentIdentity = claudeConfigIdentity(botOneShotEnv(process.env, bot.config), entryConfigDir);
       } catch {
         currentIdentity = '';
       }

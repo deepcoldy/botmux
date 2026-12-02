@@ -164,27 +164,42 @@ describe('Claude settings 缓存边界（R4）', () => {
     }
   });
 
-  it('R16: readClaudeReplaceCatalogue 只读快照返回声明模型与代际身份，replace 关闭/缺失返回 null', () => {
+  it('R16/R17: readClaudeReplaceCatalogue 只读快照返回声明模型与代际身份；边界条件 fail-soft', () => {
     const root = tempRoot();
     const settingsPath = join(root, 'settings.json');
+    // 评审 shell 可能继承 relay 的 ANTHROPIC_BASE_URL；正向用例用干净 env，
+    // 显式网关边界由下面专门的 override 用例覆盖。
+    const cleanEnv = { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR } as NodeJS.ProcessEnv;
     writeFileSync(settingsPath, JSON.stringify({
       modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'custom-model' }, { model: 'other-custom' }] },
     }));
     try {
-      const strict = readClaudeReplaceCatalogue(root);
+      const strict = readClaudeReplaceCatalogue({ configDir: root, env: cleanEnv });
       expect(strict?.models).toEqual(['custom-model', 'other-custom']);
       expect(strict?.identity).toContain(root);
       expect(strict?.identity).toMatch(/:[0-9]+:[0-9.]+:[0-9a-f]{64}$/);
+
+      // R17 边界 1：显式 ANTHROPIC_BASE_URL（Bot 网关 env 层）禁用 picker。
+      expect(readClaudeReplaceCatalogue({
+        configDir: root,
+        env: { ...cleanEnv, ANTHROPIC_BASE_URL: 'http://gw.example', ANTHROPIC_AUTH_TOKEN: 'tok' },
+      })).toBeNull();
+      // 显式 base override 也可能来自 botmux --settings overlay（settingsEnv）。
+      expect(readClaudeReplaceCatalogue({
+        configDir: root,
+        env: cleanEnv,
+        settingsEnv: { ANTHROPIC_BASE_URL: 'http://overlay.example' },
+      })).toBeNull();
 
       // append 语义：不再是严格目录。
       writeFileSync(settingsPath, JSON.stringify({
         modelPicker: { replaceBuiltInOptions: false, options: [{ model: 'custom-model' }] },
       }));
-      expect(readClaudeReplaceCatalogue(root)).toBeNull();
+      expect(readClaudeReplaceCatalogue({ configDir: root, env: cleanEnv })).toBeNull();
 
       // 无 settings 文件：fail-soft null（不抛异常）。
       rmSync(settingsPath, { force: true });
-      expect(readClaudeReplaceCatalogue(root)).toBeNull();
+      expect(readClaudeReplaceCatalogue({ configDir: root, env: cleanEnv })).toBeNull();
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

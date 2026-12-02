@@ -170,6 +170,8 @@ const staticModelChoicesMock = vi.fn(() => ['fable', 'opus', 'sonnet', 'haiku'])
 const detectModelsMock = vi.fn(async () => null);
 // R16：写路径轻量 settings 快照严格目录判定（card-handler 直接 import 的适配器 helper）。
 const readClaudeReplaceCatalogueMock = vi.fn(() => null);
+// R17：共享 probe 上下文（canProbe/configDir/probeEnv 分层），默认模拟原生可探测。
+const modelCatalogProbeContextMock = vi.fn();
 // R13：模拟 Claude settings replaceBuiltInOptions 的同源严格标记。
 let catalogReplaceBuiltIn = false;
 const readTraexModelLoadsMock = vi.fn(async (..._args: any[]) => null as Map<string, number> | null);
@@ -192,6 +194,9 @@ vi.mock('../src/services/model-catalog.js', () => ({
 }));
 vi.mock('../src/adapters/cli/claude-model-catalog.js', () => ({
   readClaudeReplaceCatalogue: (...args: any[]) => readClaudeReplaceCatalogueMock(...args),
+}));
+vi.mock('../src/dashboard/model-catalog-request.js', () => ({
+  modelCatalogProbeContext: (...args: any[]) => modelCatalogProbeContextMock(...args),
 }));
 
 import { buildDefaultModelPickerCard, buildSessionModelPickerCard, claudeSettingsPickerVersion, showSessionModelPicker } from '../src/im/lark/session-model-picker.js';
@@ -324,6 +329,18 @@ beforeEach(() => {
   detectModelsMock.mockReset().mockResolvedValue(null);
   catalogReplaceBuiltIn = false;
   readClaudeReplaceCatalogueMock.mockReset().mockReturnValue(null);
+  modelCatalogProbeContextMock.mockReset().mockImplementation((_key: string, botConfig: any, baseEnv: NodeJS.ProcessEnv) => ({
+    cliId: 'claude-code',
+    runtimeExecutable: undefined,
+    // 非空 runtimeContext：pickerLoad 对 traex 等 CLI 据此继续加载负载元数据。
+    runtimeContext: 'mock-probe-runtime-context',
+    probeEnv: baseEnv,
+    probeSettingsEnv: {},
+    fingerprint: undefined,
+    configDir: botConfig?.cliConfigDir,
+    canProbe: true,
+    wrapperCli: botConfig?.wrapperCli,
+  }));
   readTraexModelLoadsMock.mockReset().mockResolvedValue(null);
   remoteAccessEnabledMock.mockReset().mockReturnValue(false);
   platformTerminalBaseUrlMock.mockReset().mockReturnValue(null);
@@ -1055,6 +1072,43 @@ describe('/models bot defaults at top level', () => {
     const refreshedSelect = result.card.data.elements.flatMap((e: any) => e.actions ?? [])
       .find((action: any) => action.value?.action === 'models_default_pick');
     expect(refreshedSelect.options.map((option: any) => option.value)).toEqual(['__unset__', 'custom-model']);
+    // R17：轻量 helper 必须复用共享 probe 上下文解析出的 configDir/env 分层。
+    expect(readClaudeReplaceCatalogueMock).toHaveBeenCalledWith(
+      expect.objectContaining({ configDir: '/profiles/replace' }),
+    );
+  });
+
+  it('R17: readIsolation 使 probe 上下文 canProbe=false 时不读源 profile 严格名单，按普通前置落盘', async () => {
+    const bot = adminBot();
+    bot.config.cliConfigDir = '/profiles/source-profile';
+    bot.config.readIsolation = true;
+    // 即使 helper seam 返回严格名单，canProbe=false 时也不得调用它。
+    readClaudeReplaceCatalogueMock.mockReturnValue({ models: ['source-only-model'], identity: 'source-gen' });
+    modelCatalogProbeContextMock.mockReturnValue({
+      cliId: 'claude-code', canProbe: false, configDir: '/profiles/isolated-redirect',
+      probeEnv: {}, probeSettingsEnv: {},
+    });
+    vi.mocked(findConfigField).mockReturnValue(modelSpec);
+    vi.mocked(coerceConfigValue).mockReturnValue({ ok: true, value: 'custom-model' } as any);
+    vi.mocked(applyConfigField).mockImplementation(async (_app, _spec, value) => {
+      bot.config.model = value;
+      return { ok: true, newText: 'custom-model' } as any;
+    });
+
+    const result = await handleCardAction(
+      defaultPick('custom-model', { cli_config_dir: '/profiles/source-profile' }),
+      depsWith(undefined),
+      LARK_APP_ID,
+    );
+    expect(result.toast.type).toBe('success');
+    expect(readClaudeReplaceCatalogueMock).not.toHaveBeenCalled();
+    expect(applyConfigField).toHaveBeenCalledWith(
+      LARK_APP_ID, modelSpec, 'custom-model',
+      expect.objectContaining({ selectionKey: 'claude-code' }),
+    );
+    const precondition = vi.mocked(applyConfigField).mock.calls[0][3] as Record<string, unknown>;
+    expect(precondition).not.toHaveProperty('strictPickerModels');
+    expect(precondition).not.toHaveProperty('strictConfigIdentity');
   });
 
   it('R16: 点击 __unset__ 清除时不调用 replace 快照探测，直接落盘 null 且不带严格前置', async () => {

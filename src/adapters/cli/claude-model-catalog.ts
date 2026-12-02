@@ -307,17 +307,32 @@ export function readClaudeProbeSnapshot(
  * 扫描或适配器构造——卡片同步 ACK 上限约 2.5s，而端点探测超时为 3s，写前
  * 完整 live 探测会让离线网关下的保存/清除在 ACK 侧超时。
  *
+ * 账户边界与 {@link detectClaudeModels} 完全同源：
+ *  - `env`/`settingsEnv` 中存在显式 `ANTHROPIC_BASE_URL`（Bot 网关或
+ *    botmux overlay）时禁用 modelPicker——网关目录是唯一权威，不能用宿主/
+ *    profile settings 的 replace 列表限制保存；
+ *  - 调用方应只在共享 probe 上下文 `canProbe` 为真时调用（readIsolation/
+ *    oncall/凭据源重定向会把 Claude 数据根移到探针无法重建的 BOT_HOME），
+ *    并传入该上下文解析出的 `configDir`/`probeEnv`/`probeSettingsEnv`。
+ *
  * 仅当 `modelPicker.replaceBuiltInOptions === true` 且声明了有效 options
  * 时返回声明模型（与 `detectClaudeModels` replace 短路返回的列表同源）与
- * 该 settings 代际身份（root:size:mtime:sha256）；replace 关闭、无 picker
- * 或文件缺失/损坏时返回 null（调用方回退既有校验链）。绝不抛异常。
+ * 该 settings 代际身份（root:size:mtime:sha256）；其余情况返回 null。
+ * 绝不抛异常。
  */
-export function readClaudeReplaceCatalogue(
-  configDir?: string,
-  env?: NodeJS.ProcessEnv,
-): { readonly models: readonly string[]; readonly identity: string } | null {
+export function readClaudeReplaceCatalogue(inputs: {
+  configDir?: string;
+  env?: NodeJS.ProcessEnv;
+  settingsEnv?: NodeJS.ProcessEnv;
+} = {}): { readonly models: readonly string[]; readonly identity: string } | null {
   try {
-    const snapshot = readClaudeProbeSnapshot(env ?? process.env, configDir);
+    const env = inputs.env ?? process.env;
+    const hasExplicitBaseOverride = Boolean(
+      env?.ANTHROPIC_BASE_URL?.trim()
+      || inputs.settingsEnv?.ANTHROPIC_BASE_URL?.trim(),
+    );
+    if (hasExplicitBaseOverride) return null;
+    const snapshot = readClaudeProbeSnapshot(env, inputs.configDir);
     if (snapshot?.picker?.replaceBuiltInOptions) {
       return { models: snapshot.picker.models, identity: snapshot.identity };
     }

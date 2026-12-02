@@ -103,6 +103,7 @@ import {
 } from './completion-proposal-card.js';
 import { createCliAdapterSync } from '../../adapters/cli/registry.js';
 import { readClaudeReplaceCatalogue } from '../../adapters/cli/claude-model-catalog.js';
+import { modelCatalogProbeContext } from '../../dashboard/model-catalog-request.js';
 import { sessionCardSandboxMode } from '../../adapters/cli/sandbox-mode.js';
 import { buildClosedSessionCard } from '../../core/closed-session-card.js';
 import { cleanupSessionWorktree } from '../../core/session-worktree-cleanup.js';
@@ -3024,20 +3025,35 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (defaultPicker && raw !== CONFIG_UNSET && (effortPicker ? !isCodexReasoningEffort(raw) : !DEFAULT_MODEL_VALUE_PATTERN.test(raw))) {
         return { toast: { type: 'error', content: t(effortPicker ? 'card.models.effort_invalid' : 'card.reply_actions.model_unsupported', undefined, loc) } };
       }
-      // R13/R16：Claude settings replaceBuiltInOptions 的严格目录只取自当前
-      // settings 快照（声明 options 即探测器 replace 短路的权威列表），不请求
-      // 完整 live 目录、不做网络探测，保证 ACK 关键路径只有一次本地小文件读。
-      // 仅对原生 claude-code 的具体模型选择生效；__unset__ 清除、非 Claude、
-      // effort 动作跳过。名单外的卡片值（可能来自 replace 开启前的旧卡）直接
-      // 按「卡片已变更」拒绝；名单与代际身份传入写锁，锁内重读身份防 A→B 翻转。
+      // R13/R16/R17：Claude settings replaceBuiltInOptions 的严格目录只取自
+      // 当前 settings 快照（声明 options 即探测器 replace 短路的权威列表），
+      // 不请求完整 live 目录、不做网络探测，ACK 关键路径只有一次本地小文件读。
+      // 账户边界与探测链路同源：复用共享 probe 上下文——canProbe=false
+      // （readIsolation/oncall/凭据源重定向，数据根移到探针无法重建的 BOT_HOME）
+      // 时不读源 profile；显式 ANTHROPIC_BASE_URL（网关/overlay）时 helper
+      // 内部禁用 picker。仅对原生 claude-code 的具体模型选择生效；__unset__
+      // 清除、非 Claude、effort 动作跳过。名单外旧卡值落盘前拒绝；名单与
+      // 代际身份传入写锁，锁内重读身份防 A→B 翻转。
       if (defaultPicker && !effortPicker && raw !== CONFIG_UNSET
         && cbot.config.cliId === 'claude-code' && !cbot.config.wrapperCli) {
-        const strict = readClaudeReplaceCatalogue(cbot.config.cliConfigDir ?? undefined, process.env);
-        if (strict) {
-          strictPickerModels = strict.models;
-          strictConfigIdentity = strict.identity;
-          if (!strict.models.some(model => model === raw)) {
-            return { toast: { type: 'warning', content: t('card.models.changed', undefined, loc) } };
+        let probe: ReturnType<typeof modelCatalogProbeContext> | undefined;
+        try {
+          probe = modelCatalogProbeContext(String(value.selection_key), cbot.config, process.env);
+        } catch {
+          probe = undefined;
+        }
+        if (probe?.canProbe) {
+          const strict = readClaudeReplaceCatalogue({
+            configDir: probe.configDir,
+            env: probe.probeEnv,
+            settingsEnv: probe.probeSettingsEnv,
+          });
+          if (strict) {
+            strictPickerModels = strict.models;
+            strictConfigIdentity = strict.identity;
+            if (!strict.models.some(model => model === raw)) {
+              return { toast: { type: 'warning', content: t('card.models.changed', undefined, loc) } };
+            }
           }
         }
       }
