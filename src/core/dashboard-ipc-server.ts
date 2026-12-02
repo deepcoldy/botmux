@@ -759,10 +759,6 @@ import {
 } from './detached-scheduled-identity.js';
 import { noteSenderUnionId } from './platform-credential-source.js';
 import { larkToolBindingPath, readLarkToolBinding } from './lark-tool-binding.js';
-import { executeProtectedLarkTool, parseProtectedLarkToolRequest } from './lark-tool-host-execution.js';
-import { withProtectedLarkReadContext } from './protected-lark-read-context.js';
-import { larkHosts } from '../im/lark/lark-hosts.js';
-import { ProtectedResultStore } from '../services/protected-result-store.js';
 import { sessionAuthRequests } from './session-auth-requests.js';
 import { chooseTurnSpeaker, governedSpeakers } from './turn-speakers.js';
 import { resolveUserToken } from '../utils/user-token.js';
@@ -1623,7 +1619,7 @@ export function routeHasNarrowUntrustedAuth(method: string, pathname: string): b
     const action = pathname.match(/[0-9a-f]{64}\/(prepare|start|cancel)$/)?.[1];
     if ((method === 'GET' && action === undefined) || (method === 'POST' && action !== undefined)) return true;
   }
-  if (method === 'POST' && /^\/api\/sessions\/[^/]+\/lark-tool-(?:identity|execute)$/.test(pathname)) return true;
+  if (method === 'POST' && /^\/api\/sessions\/[^/]+\/lark-tool-identity$/.test(pathname)) return true;
   // The receiver action endpoint performs its own rotating worker-capability
   // verification and then enters the durable action ledger. Keeping this one
   // aperture is what preserves managed meeting actions from inside bwrap.
@@ -5271,182 +5267,6 @@ function ownerFallbackStillHolds(
     && ownerFallbackOriginStillHolds(fallback.reason, fallback.turnId, ownerFallbackLookups(ds, ds.larkAppId, fallback.turnId));
 }
 
-ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-execute', async (req, res, params) => {
-  res.setHeader('cache-control', 'no-store');
-  try {
-    const { body, raw } = await readBoundedJsonBodyWithRaw<{ argv?: unknown }>(req, 16_384, 1000);
-    const ds = findActiveBySessionId(params.sessionId);
-    const origin = ds?.managedTurnOrigin;
-    const caller = origin?.trustedCaller;
-    if (!body || Object.keys(body).some(key => key !== 'argv') || !ds || ds.session.status !== 'active'
-      || ds.session.protectedResults !== true || !origin?.turnId || !origin.callerOpenId
-      || caller?.senderType !== 'user' || caller.source || caller.requestLarkAppId !== ds.larkAppId
-      || caller.requestUserOpenId !== origin.callerOpenId || !caller.requestUserUnionId
-      || sessionTransportDisabled({ chatId: ds.chatId, larkAppId: ds.larkAppId })
-      || !boundLarkToolRequest(req, params.sessionId, ds.larkAppId)) {
-      return jsonRes(res, 403, { ok: false, error: 'protected_lark_tool_denied' });
-    }
-    const authority = { turnId: origin.turnId, callerOpenId: origin.callerOpenId,
-      callerUnionId: caller.requestUserUnionId, appId: ds.larkAppId, chatId: ds.chatId,
-      workerGeneration: ds.workerGeneration, dispatchAttempt: origin.dispatchAttempt,
-      capability: origin.capability };
-    const binding = readLarkToolBinding(larkToolBindingPath(config.session.dataDir, params.sessionId));
-    parseProtectedLarkToolRequest(body.argv, binding);
-    let execution: ReturnType<typeof attestCurrentExecutionLoopbackPeer> | undefined;
-    let executionInput: Parameters<typeof attestCurrentExecutionLoopbackPeer>[0] | undefined;
-    if (process.platform === 'linux') {
-      const proxyToken = req.headers[PROTECTED_LOOPBACK_ATTESTATION_HEADER];
-      const key = ds.protectedLoopbackProxyAttestation;
-      const attestedPeer = typeof proxyToken === 'string' && key && key.workerGeneration === ds.workerGeneration
-        ? verifyProtectedLoopbackProxyAttestation(key.secret, proxyToken, {
-          sessionId: params.sessionId, serviceId: 'lark-tool-execute', workerGeneration: key.workerGeneration,
-          turnId: origin.turnId, ...(origin.dispatchAttempt !== undefined ? { dispatchAttempt: origin.dispatchAttempt } : {}),
-          method: 'POST', path: `/api/sessions/${params.sessionId}/lark-tool-execute`,
-          headers: { 'content-type': String(req.headers['content-type'] ?? ''),
-            'x-botmux-lark-session': String(req.headers['x-botmux-lark-session'] ?? '') }, body: raw,
-        }) : null;
-      if (proxyToken !== undefined && !attestedPeer) return jsonRes(res, 403, { ok: false, error: 'current_execution_unverified' });
-      const peer = attestedPeer ? { ok: true as const, peer: attestedPeer }
-        : await resolveLoopbackPeerProcesses({ remoteAddress: req.socket.remoteAddress,
-          remotePort: req.socket.remotePort, localPort: req.socket.localPort });
-      if (!peer.ok) return jsonRes(res, 403, { ok: false, error: 'current_execution_unverified' });
-      executionInput = { sessionId: params.sessionId, peer: peer.peer, findSession: findActiveBySessionId };
-      execution = attestCurrentExecutionLoopbackPeer(executionInput);
-      if (!execution) return jsonRes(res, 403, { ok: false, error: 'current_execution_unverified' });
-    }
-    const current = () => findActiveBySessionId(params.sessionId) === ds && ds.session.status === 'active'
-      && ds.session.protectedResults === true && ds.managedTurnOrigin === origin
-      && ds.managedTurnOrigin?.trustedCaller === caller
-      && ds.managedTurnOrigin?.turnId === authority.turnId
-      && ds.managedTurnOrigin?.callerOpenId === authority.callerOpenId
-      && ds.managedTurnOrigin?.capability === authority.capability
-      && ds.managedTurnOrigin?.dispatchAttempt === authority.dispatchAttempt
-      && ds.workerGeneration === authority.workerGeneration
-      && ds.larkAppId === authority.appId && ds.chatId === authority.chatId
-      && caller.requestUserUnionId === authority.callerUnionId
-      && caller.requestUserOpenId === authority.callerOpenId && caller.requestLarkAppId === authority.appId
-      && caller.senderType === 'user' && caller.source === undefined
-      && (!execution || currentTurnPeerAttestationStable(execution, executionInput!))
-      && !sessionTransportDisabled({ chatId: ds.chatId, larkAppId: ds.larkAppId })
-      && boundLarkToolRequest(req, params.sessionId, ds.larkAppId);
-    const bot = getBot(ds.larkAppId).config;
-    const credential = await resolveBoundLarkUserCredential({ bot, openId: origin.callerOpenId,
-      unionId: caller.requestUserUnionId, sessionId: params.sessionId, turnId: origin.turnId, delegated: false,
-      botAppToken: openId => resolveUserToken(bot.larkAppId, bot.larkAppSecret, normalizeBrand(bot.brand), openId) });
-    if (!credential.ok || !current()) return jsonRes(res, 403, { ok: false, error: 'protected_lark_user_authorization_required' });
-    const api = async (path: string, signal?: AbortSignal) => {
-      if (!current()) throw new Error('protected_lark_tool_denied');
-      const response = await fetch(`${larkHosts(normalizeBrand(bot.brand)).openApi}/open-apis/${path}`, {
-        headers: { authorization: `Bearer ${credential.credential}` }, signal: signal ?? AbortSignal.timeout(10_000),
-        redirect: 'error',
-      });
-      if (!response.ok || Number(response.headers.get('content-length') ?? '0') > 1024 * 1024) throw new Error('protected_lark_tool_failed');
-      const reader = response.body?.getReader();
-      if (!reader) throw new Error('protected_lark_tool_failed');
-      const chunks: Uint8Array[] = [];
-      let bytes = 0;
-      try {
-        while (true) {
-          const part = await reader.read();
-          if (part.done) break;
-          bytes += part.value.byteLength;
-          if (bytes > 1024 * 1024) throw new Error('protected_lark_tool_failed');
-          chunks.push(part.value);
-        }
-      } catch (error) { await reader.cancel().catch(() => {}); throw error; }
-      const value = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { code?: number; data?: any };
-      if (value.code !== 0 || !current()) throw new Error('protected_lark_tool_failed');
-      return value.data;
-    };
-    const store = new ProtectedResultStore(config.session.dataDir);
-    const canonicalReadTypes = new Map<string, 'docx' | 'bitable'>();
-    const result = await withProtectedLarkReadContext({
-      binding: { appId: ds.larkAppId, userUnionId: caller.requestUserUnionId, sessionId: params.sessionId,
-        taskId: origin.turnId, chatId: ds.chatId }, callerOpenId: origin.callerOpenId, isCurrent: current,
-      resolveOriginal: async () => {
-        const data = await api(`im/v1/messages/${encodeURIComponent(origin.turnId!)}`);
-        const message = data?.items?.[0];
-        if (!message || message.msg_type !== 'text') return undefined;
-        let content: string;
-        try { content = JSON.parse(message.body?.content ?? '{}').text; } catch { return undefined; }
-        if (typeof content !== 'string') return undefined;
-        return { messageId: message.message_id, senderOpenId: message.sender?.id,
-          senderType: message.sender?.sender_type, chatId: message.chat_id, content, parentId: message.parent_id };
-      },
-      canonicalizeObject: async (object, request) => {
-        if (object.kind !== 'document') return { ...object };
-        const kinds = new Set([...request.content.matchAll(/https:\/\/[A-Za-z0-9.-]+\/(docx|wiki|base)\/([A-Za-z0-9_-]{1,200})(?=[/?#\s"<>]|$)/g)]
-          .filter(match => match[2] === object.id).map(match => match[1]));
-        if (kinds.size !== 1) return undefined;
-        if (!kinds.has('wiki')) {
-          canonicalReadTypes.set(object.id, kinds.has('base') ? 'bitable' : 'docx');
-          return { ...object };
-        }
-        const data = await api(`wiki/v2/spaces/get_node?token=${encodeURIComponent(object.id)}`);
-        if (!current() || !['docx', 'bitable'].includes(data?.node?.obj_type)
-          || typeof data.node.obj_token !== 'string' || !/^[A-Za-z0-9_-]{1,200}$/.test(data.node.obj_token)) return undefined;
-        canonicalReadTypes.set(data.node.obj_token, data.node.obj_type);
-        return { kind: 'document', id: data.node.obj_token };
-      },
-      checkPermission: async object => {
-        try {
-          if (object.kind === 'message') {
-            const data = await api(`im/v1/messages/${encodeURIComponent(object.id)}`);
-            return current() && data?.items?.some((item: any) => item.message_id === object.id
-              && item.chat_id === object.chatId && !item.deleted) === true;
-          }
-          if (object.kind !== 'document') return false;
-          const type = canonicalReadTypes.get(object.id);
-          if (!type) return false;
-          const result = await api(`drive/v1/permissions/${encodeURIComponent(object.id)}/members/auth?type=${type}&action=view`);
-          return current() && result?.auth_result === true;
-        }
-        catch { return false; }
-      },
-      audit: entry => logger.info(`[protected-result-read] ${JSON.stringify({ ...entry, grantedAt: Date.now() })}`),
-      work: () => executeProtectedLarkTool({ argv: body.argv, binding,
-        identity: { mode: 'user', credential: credential.credential, appId: credential.appId, brand: normalizeBrand(bot.brand) },
-        authorize: async request => {
-          if (!current()) return false;
-          try {
-            for (const object of request.objects) store.checkObjectReadable(object);
-            if (request.documentKind === 'wiki') {
-              const node = await api(`wiki/v2/spaces/get_node?token=${encodeURIComponent(request.objects[0].id)}`);
-              if (node?.node?.obj_type !== 'docx' || typeof node.node.obj_token !== 'string') return false;
-              store.checkObjectReadable({ kind: 'document', id: node.node.obj_token });
-            }
-            return current();
-          }
-          catch { return false; }
-        },
-        protectOutput: () => current(),
-        readMessage: async (request, options) => {
-          const items: any[] = [];
-          if (request.kind === 'message.detail') {
-            for (const object of request.objects) {
-              const data = await api(`im/v1/messages/${encodeURIComponent(object.id)}?card_msg_content_type=user_card_content`, options.signal);
-              items.push(...(data?.items ?? []));
-            }
-          } else {
-            const query = new URLSearchParams({ container_id_type: 'chat', container_id: request.chatId!,
-              page_size: String(request.pageSize ?? 50), sort_type: request.order === 'asc' ? 'ByCreateTimeAsc' : 'ByCreateTimeDesc' });
-            if (request.startTime) query.set('start_time', String(Math.floor(Date.parse(request.startTime) / 1000)));
-            if (request.endTime) query.set('end_time', String(Math.floor(Date.parse(request.endTime) / 1000)));
-            const data = await api(`im/v1/messages?${query}`, options.signal);
-            items.push(...(data?.items ?? []));
-          }
-          return { stdout: JSON.stringify({ code: 0, data: { items: items.map(item => store.redactMessage(item, request.chatId)) } }),
-            stderr: '', exitCode: 0 };
-        },
-      }),
-    });
-    if (!current()) return jsonRes(res, 403, { ok: false, error: 'protected_lark_tool_denied' });
-    return jsonRes(res, 200, { ok: true, ...result });
-  } catch {
-    return jsonRes(res, 403, { ok: false, error: 'protected_lark_tool_denied' });
-  }
-});
-
 ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res, params) => {
   let body: Record<string, unknown>;
   let rawBody: Buffer;
@@ -5528,24 +5348,6 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   let bot: ReturnType<typeof getBot>['config'];
   try { bot = getBot(targetLarkAppId!).config; }
   catch { return jsonRes(res, 403, { ok: false, error: 'lark_tool_session_unavailable' }); }
-  // Re-evaluate after credential resolution too: operator edits and protected
-  // deliveries may land while a grant/token request is awaiting a provider.
-  const protectedCredentialRefusal = (): string | undefined => {
-    try {
-      const live = getBot(targetLarkAppId!).config;
-      return live.protectedResults === true || ds?.session.protectedResults === true
-        || detachedScheduled?.session.protectedResults === true
-        || new ProtectedResultStore(config.session.dataDir).sessionHasProtection(live.larkAppId, params.sessionId)
-        ? 'protected_result_credential_export_denied' : undefined;
-    } catch { return 'protected_result_policy_unavailable'; }
-  };
-  const refuseProtectedCredential = (): boolean => {
-    const error = protectedCredentialRefusal();
-    if (!error) return false;
-    jsonRes(res, error === 'protected_result_policy_unavailable' ? 503 : 403, { ok: false, error });
-    return true;
-  };
-  if (refuseProtectedCredential()) return;
   if (body.policyOnly === true) return jsonRes(res, 200, { ok: true, policyOnly: true });
   // Per-person auth is on but lark-user is not among its capabilities: the machine's own lark-cli login serves `--as user`.
   if (body.mode === 'user' && larkUserNative(bot.triggerUserAuth)) {
@@ -5601,11 +5403,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
           || !boundLarkToolRequest(req, params.sessionId, targetLarkAppId, live)) {
           return jsonRes(res, 409, { ok: false, error: 'lark_tool_machine_policy_changed' });
         }
-        if (liveBackground?.session.protectedResults === true || liveBackground?.ds?.session.protectedResults === true) {
-          return jsonRes(res, 403, { ok: false, error: 'protected_result_credential_export_denied' });
-        }
       } catch { return jsonRes(res, 409, { ok: false, error: 'lark_tool_machine_policy_changed' }); }
-      if (refuseProtectedCredential()) return;
       return jsonRes(res, 200, { ok: true, ...identity, mode: 'user', issuer: 'machine', credentialType: 'user_access_token' });
     }
     return jsonRes(res, 200, { ok: true, appId: bot.larkAppId, mode: 'user', native: true });
@@ -5658,7 +5456,6 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     if (!stillValidSession || !boundLarkToolRequest(req, params.sessionId, bot.larkAppId)) {
       return jsonRes(res, 403, { ok: false, error: 'lark_tool_session_unavailable' });
     }
-    if (refuseProtectedCredential()) return;
     return jsonRes(res, 200, {
       ok: true, appId: bot.larkAppId, mode: 'bot', credentialType: 'tenant_access_token', credential: token,
     });
@@ -5940,7 +5737,6 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   if (!resolved.ok) return jsonRes(res, 403, { ok: false, error: delegated
     ? `The original user's authorization for ${bot.larkAppId} is missing. Run botmux auth request --scope "<required scopes>" --json and send the link to that human, then retry with --as user. Do not ask the dispatch bot to authorize.`
     : `Application ${bot.larkAppId} needs this user's authorization. Run ${asPrefix}botmux auth request --scope "<required scopes>" --json${asPrefix ? ` and ${asPrefix}botmux auth wait` : ', or send /login in this conversation'}, then retry with --as user.` });
-  if (refuseProtectedCredential()) return;
   auditOwnerFallback('granted');
   return jsonRes(res, 200, {
     ok: true, appId: resolved.appId, mode: 'user', credentialType: 'user_access_token', credential: resolved.credential,

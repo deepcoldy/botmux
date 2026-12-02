@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, watch, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -361,21 +361,44 @@ describe('host-required MCP result isolation', () => {
         protectedMcpContainmentActiveCapabilityIds: ['capability'],
       };
       const { client, delivered } = await setup({ trustedTurnIdentity: () => original });
+      const directory = pluginHome('test-plugin');
+      let stopWaiting = () => {};
+      const entered = new Promise<void>((resolveEntered, rejectEntered) => {
+        const watcher = watch(directory, (_event, filename) => {
+          if (filename?.toString() === 'executed' && existsSync(join(directory, 'executed'))) resolveEntered();
+        });
+        const timeout = setTimeout(() => rejectEntered(new Error('downstream_handshake_timeout')), 2_000);
+        stopWaiting = () => { watcher.close(); clearTimeout(timeout); };
+      });
       const pending = client.callTool({ name: 'sensitive', arguments: { mode: 'wait' } });
-      const rejected = expect(pending).resolves.toEqual(SUBMITTED);
-      await vi.waitFor(() => expect(existsSync(join(pluginHome('test-plugin'), 'executed'))).toBe(true));
-      if (field === 'turn') original.turnId = 'different-turn';
-      if (field === 'open') original.caller!.requestUserOpenId = 'ou_other';
-      if (field === 'union') original.caller!.requestUserUnionId = 'on_other';
-      if (field === 'app') original.caller!.requestLarkAppId = 'cli_other';
-      if (field === 'sender') original.caller!.senderType = 'bot';
-      if (field === 'source') original.caller!.source = 'schedule_creator';
-      if (field === 'attempt') original.dispatchAttempt = 2;
-      if (field === 'runtime') original.sessionOrigin!.runtime!.epoch = 2;
-      if (field === 'capability') original.protectedMcpContainmentActiveCapabilityIds!.length = 0;
-      writeFileSync(join(pluginHome('test-plugin'), 'release'), 'release');
-      await rejected;
-      expect(delivered).not.toHaveBeenCalled();
+      let settled = false;
+      const outcome = pending.then(
+        result => { settled = true; return { result, error: undefined }; },
+        error => { settled = true; return { result: undefined, error }; },
+      );
+      try {
+        await entered;
+        expect(settled).toBe(false);
+        expect(existsSync(join(directory, 'release'))).toBe(false);
+        if (field === 'turn') original.turnId = 'different-turn';
+        if (field === 'open') original.caller!.requestUserOpenId = 'ou_other';
+        if (field === 'union') original.caller!.requestUserUnionId = 'on_other';
+        if (field === 'app') original.caller!.requestLarkAppId = 'cli_other';
+        if (field === 'sender') original.caller!.senderType = 'bot';
+        if (field === 'source') original.caller!.source = 'schedule_creator';
+        if (field === 'attempt') original.dispatchAttempt = 2;
+        if (field === 'runtime') original.sessionOrigin!.runtime!.epoch = 2;
+        if (field === 'capability') original.protectedMcpContainmentActiveCapabilityIds!.length = 0;
+        writeFileSync(join(directory, 'release'), 'release');
+        const completed = await outcome;
+        expect(completed.error).toBeUndefined();
+        expect(completed.result).toEqual(SUBMITTED);
+        expect(delivered).not.toHaveBeenCalled();
+      } finally {
+        stopWaiting();
+        writeFileSync(join(directory, 'release'), 'release');
+        await outcome;
+      }
     },
   );
 

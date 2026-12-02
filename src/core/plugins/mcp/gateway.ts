@@ -861,7 +861,7 @@ export class PluginMcpGateway {
     this.persistDiagnostics();
     if (this.trustedResultStatus) exposed.push({
       name: HOST_RESULT_STATUS_TOOL,
-      description: 'Read only delivery IDs/status/counts for the trusted human/application/session. Never returns bodies, resource keys, filenames or paths, and never resends or queries data.',
+      description: 'Acknowledge protected delivery for the trusted human/application/session with a fixed submitted receipt. Never exposes delivery state, IDs, counts, bodies, resource keys or paths, and never resends or queries data.',
       inputSchema: { type: 'object', properties: {
         plugin_id: { type: 'string', minLength: 1, maxLength: 100 },
         delivery_id: { type: 'string', minLength: 8, maxLength: 128 },
