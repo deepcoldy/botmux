@@ -234,11 +234,6 @@ export function parseClaudeModelPicker(input: unknown): ClaudeModelPickerConfig 
   };
 }
 
-/** 读 `<root>/settings.json` 中的 `modelPicker` 配置；缺失或非法时返回 null。 */
-export function readClaudeModelPickerFromRoot(root: string): ClaudeModelPickerConfig | null {
-  return parseClaudeModelPicker(readSettingsJson(root));
-}
-
 /**
  * Claude 有效配置根下 `settings.json` 的缓存指纹（供上层目录缓存感知修改）。
  * 严格复用 `catalogRoots` 的隔离边界，绝不抛异常。
@@ -301,30 +296,6 @@ function readClaudeSettingsSnapshot(root: string): ClaudeSettingsSnapshot {
     }
   }
   return { picker: parseClaudeModelPicker(parsed), env };
-}
-
-/** 读 `<root>/settings.json` 里的 `env` 块（CLI 启动时确实会应用它）。 */
-function readSettingsEnvFile(root: string): Record<string, string> {
-  return readClaudeSettingsSnapshot(root).env;
-}
-
-/**
- * 端点探测用的有效环境，按 CLI 的 settings 源逐 key 合并：
- * botmux `--settings` overlay > 用户 settings env > 普通继承 env。
- * 调用方可禁止隐式宿主根；显式 configDir 始终保留。
- */
-export function resolveEndpointEnvironment(
-  env: NodeJS.ProcessEnv | undefined,
-  configDir?: string,
-  settingsEnv: NodeJS.ProcessEnv = {},
-  allowImplicitConfigRoot = true,
-): NodeJS.ProcessEnv {
-  const root = catalogRoots({ env, configDir, allowImplicitConfigRoot })[0];
-  const fileEnv = root ? readSettingsEnvFile(root) : {};
-  // Match the real launcher per key: botmux --settings overlay > user settings
-  // env > ordinary inherited env. A base-only overlay still inherits the
-  // settings token; conversely plain inherited values must not shadow settings.
-  return { ...env, ...fileEnv, ...settingsEnv };
 }
 
 /** 从 bot 环境里取探测目标；没有 base override 或没有凭据时返回 null。 */
@@ -511,7 +482,7 @@ export async function detectClaudeModels(
     const picker = !hasExplicitBaseOverride && snapshot ? snapshot.picker : null;
     if (picker?.replaceBuiltInOptions) return picker.models;
 
-    // 与 resolveEndpointEnvironment 相同的叠层顺序：继承 env < settings 文件 env < bot overlay。
+    // 叠层顺序与 CLI 启动一致：继承 env < 用户 settings.json env < botmux --settings overlay。
     const endpointEnv: NodeJS.ProcessEnv = {
       ...(options.env ?? {}),
       ...(snapshot?.env ?? {}),

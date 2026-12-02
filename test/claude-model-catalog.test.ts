@@ -19,8 +19,6 @@ import {
   parseEndpointModelsJson,
   readClaudeModelCatalog,
   readClaudeModelCatalogFromRoot,
-  readClaudeModelPickerFromRoot,
-  resolveEndpointEnvironment,
 } from '../src/adapters/cli/claude-model-catalog.js';
 import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
 
@@ -357,55 +355,31 @@ describe('detectModelsViaEndpoint', () => {
   });
 });
 
-describe('resolveEndpointEnvironment', () => {
-  it('botmux --settings overlay 覆盖用户 settings 与普通继承 env', () => {
-    const root = tempRoot();
-    writeFileSync(join(root, 'settings.json'), JSON.stringify({
-      env: { ANTHROPIC_BASE_URL: 'https://from-settings', ANTHROPIC_AUTH_TOKEN: 's' },
-    }));
-    const resolved = resolveEndpointEnvironment({
-      ANTHROPIC_BASE_URL: 'https://inherited',
-      ANTHROPIC_AUTH_TOKEN: 'i',
-    }, root, {
-      ANTHROPIC_BASE_URL: 'https://from-bot',
-      ANTHROPIC_AUTH_TOKEN: 'b',
-    });
-    expect(resolved).toMatchObject({
-      ANTHROPIC_BASE_URL: 'https://from-bot',
-      ANTHROPIC_AUTH_TOKEN: 'b',
-    });
-  });
-
-  it('没有 botmux overlay 时，用户 settings 覆盖普通继承 env', () => {
-    const root = tempRoot();
-    writeFileSync(join(root, 'settings.json'), JSON.stringify({
-      env: { ANTHROPIC_BASE_URL: 'https://from-settings', ANTHROPIC_AUTH_TOKEN: 's' },
-    }));
-    expect(resolveEndpointEnvironment({
-      ANTHROPIC_BASE_URL: 'https://inherited',
-      ANTHROPIC_AUTH_TOKEN: 'i',
-    }, root)).toMatchObject({
-      ANTHROPIC_BASE_URL: 'https://from-settings',
-      ANTHROPIC_AUTH_TOKEN: 's',
-    });
-  });
-
-  it('base-only botmux overlay 仍逐 key 继承 settings-only token', () => {
-    const root = tempRoot();
-    writeFileSync(join(root, 'settings.json'), JSON.stringify({
-      env: { ANTHROPIC_AUTH_TOKEN: 'from-settings' },
-    }));
-    const resolved = resolveEndpointEnvironment({
-      ANTHROPIC_BASE_URL: 'https://from-bot',
-    }, root, { ANTHROPIC_BASE_URL: 'https://from-bot' });
-    expect(resolved).toMatchObject({
-      ANTHROPIC_BASE_URL: 'https://from-bot',
-      ANTHROPIC_AUTH_TOKEN: 'from-settings',
-    });
-  });
-});
-
 describe('detectClaudeModels（优先级：端点 → 目录 → null）', () => {
+  it('端点环境按 bot overlay > 用户 settings env > 继承 env 叠层（经生产入口）', async () => {
+    const root = tempRoot();
+    writeFileSync(join(root, 'settings.json'), JSON.stringify({
+      env: { ANTHROPIC_BASE_URL: 'https://from-settings', ANTHROPIC_AUTH_TOKEN: 's-token' },
+    }));
+    const seen: { url?: string; authorization?: string } = {};
+    const fetchImpl = vi.fn(async (url: unknown, init?: { headers?: Record<string, string> }) => {
+      seen.url = String(url);
+      seen.authorization = init?.headers?.authorization;
+      return { ok: true, text: async () => JSON.stringify({ data: [{ id: 'endpoint-model' }] }) };
+    }) as unknown as typeof fetch;
+
+    const models = await detectClaudeModels({
+      env: { ANTHROPIC_BASE_URL: 'https://inherited', ANTHROPIC_AUTH_TOKEN: 'i-token' },
+      configDir: root,
+      settingsEnv: { ANTHROPIC_BASE_URL: 'https://from-bot', ANTHROPIC_AUTH_TOKEN: 'b-token' },
+      fetchImpl,
+    });
+
+    expect(models).toEqual(['endpoint-model']);
+    expect(seen.url).toBe('https://from-bot/v1/models');
+    expect(seen.authorization).toBe('Bearer b-token');
+  });
+
   it('端点成功时优先用端点，不读目录', async () => {
     const root = tempRoot();
     writeCatalog(root, 'published-a.json', catalogDocument([{ id: 'claude-opus-5-5' }]));
@@ -484,7 +458,7 @@ describe('detectClaudeModels（优先级：端点 → 目录 → null）', () =>
   });
 });
 
-describe('parseClaudeModelPicker 与 readClaudeModelPickerFromRoot', () => {
+describe('parseClaudeModelPicker', () => {
   it('提取 modelPicker.options 中的非空 model 并保序去重，忽略非法项', () => {
     expect(parseClaudeModelPicker({
       modelPicker: {
@@ -525,14 +499,6 @@ describe('parseClaudeModelPicker 与 readClaudeModelPickerFromRoot', () => {
       modelPicker: { replaceBuiltInOptions: true, options: [null, {}, { model: '  ' }, { model: 9 }] },
     })).toBeNull();
     expect(parseClaudeModelPicker({ modelPicker: { options: 'not-an-array' } })).toBeNull();
-  });
-
-  it('settings.json 缺失或 JSON 损坏时 fail-soft 返回 null 且不抛错', () => {
-    const root = tempRoot();
-    expect(readClaudeModelPickerFromRoot(root)).toBeNull();
-
-    writeFileSync(join(root, 'settings.json'), '{not valid json');
-    expect(readClaudeModelPickerFromRoot(root)).toBeNull();
   });
 });
 
