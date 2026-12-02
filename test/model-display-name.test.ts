@@ -1,15 +1,29 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { DaemonSession } from '../src/core/types.js';
 import { normalizeModelDisplayNames, withModelDisplayName } from '../src/services/model-display-name.js';
 import { normalizeCardUsageSnapshot } from '../src/cli/card-usage-normalize.js';
 import { cardUsageRuntimeSegment, type CardUsageSnapshot } from '../src/im/lark/md-card.js';
 
-const config = vi.hoisted(() => ({ names: { 'ep-alpha': 'Provider Alpha', 'ep-beta': 'Provider Beta' } }));
-vi.mock('../src/bot-registry.js', async importOriginal => ({
-  ...(await importOriginal<typeof import('../src/bot-registry.js')>()),
+// Fixture map shared by the pure-function cases. The daemon-path cases reach the
+// same map through the bot-registry mock below. The mock factory is deliberately
+// a zero-argument factory with no vi.hoisted/importOriginal: this file also runs
+// in the Bun test leg (test/helpers/bun-leg-selectors.ts defers only files that
+// use module-registry APIs Bun cannot reproduce), so the mock must stay in the
+// supported shape.
+const MODEL_DISPLAY_NAMES: Record<string, string> = {
+  'ep-alpha': 'Provider Alpha',
+  'ep-beta': 'Provider Beta',
+};
+
+vi.mock('../src/bot-registry.js', () => ({
   resolveUsageDisplay: () => 'off',
-  getBot: (appId: string) => ({ config: { modelDisplayNames: appId === 'cli_model_display_test' ? config.names : undefined } }),
+  getBot: (appId: string) => ({
+    config: {
+      modelDisplayNames: appId === 'cli_model_display_test' ? MODEL_DISPLAY_NAMES : undefined,
+    },
+  }),
 }));
+
 const { getDaemonReplyCardUsageSnapshot, getDaemonStreamingCardUsageSnapshot, getDaemonReplyCardRenderSnapshot }
   = await import('../src/core/worker-pool.js');
 
@@ -25,8 +39,6 @@ function session(): DaemonSession {
   } as unknown as DaemonSession;
 }
 
-beforeEach(() => { config.names = { 'ep-alpha': 'Provider Alpha', 'ep-beta': 'Provider Beta' }; });
-
 describe('model display names', () => {
   it('normalizes only bounded plain labels and exact IDs', () => {
     expect(normalizeModelDisplayNames({ 'ep-alpha': ' Provider Alpha ', ' ep-beta': 'Wrong', empty: '',
@@ -41,35 +53,35 @@ describe('model display names', () => {
 
   it('never substitutes the invocation ID, effort, variant or usage data', () => {
     const original = usage();
-    const mapped = withModelDisplayName(original, config.names);
+    const mapped = withModelDisplayName(original, MODEL_DISPLAY_NAMES);
     expect(original).toEqual(usage());
     expect(mapped).toMatchObject({ ...original, modelDisplayName: 'Provider Alpha', modelDisplayNameModel: 'ep-alpha' });
-    expect(cardUsageRuntimeSegment(mapped)).toBe('**Provider\u00a0Alpha** (XHigh)');
+    expect(cardUsageRuntimeSegment(mapped)).toBe('**Provider Alpha** (XHigh)');
     expect(mapped.modelBackendVariant).toBe('max');
   });
 
   it('keeps unmapped runtime IDs and their existing formatting', () => {
     const original = { ...usage(), model: 'unknown-model' };
-    expect(withModelDisplayName(original, config.names)).toBe(original);
-    expect(cardUsageRuntimeSegment(original)).toBe('**unknown-model**\u00a0Max · xhigh');
+    expect(withModelDisplayName(original, MODEL_DISPLAY_NAMES)).toBe(original);
+    expect(cardUsageRuntimeSegment(original)).toBe('**unknown-model** Max · xhigh');
   });
 
   it('does not match an ID across provider prefixes', () => {
     const original = { ...usage(), model: 'another/ep-alpha' };
-    expect(withModelDisplayName(original, config.names)).toBe(original);
+    expect(withModelDisplayName(original, MODEL_DISPLAY_NAMES)).toBe(original);
     expect(cardUsageRuntimeSegment(original)).toContain('**ep-alpha**');
   });
 
   it('drops a stale label when an actual model changes', () => {
-    const old = withModelDisplayName(usage(), config.names);
-    const next = withModelDisplayName({ ...old, model: 'unknown-model' }, config.names);
+    const old = withModelDisplayName(usage(), MODEL_DISPLAY_NAMES);
+    const next = withModelDisplayName({ ...old, model: 'unknown-model' }, MODEL_DISPLAY_NAMES);
     expect(next.modelDisplayName).toBeUndefined();
     expect(cardUsageRuntimeSegment(next)).toContain('**unknown-model**');
   });
 
   it('preserves a bound frozen label without a current map', () => {
-    const frozen = withModelDisplayName(usage(), config.names);
-    expect(cardUsageRuntimeSegment(withModelDisplayName(frozen))).toBe('**Provider\u00a0Alpha** (XHigh)');
+    const frozen = withModelDisplayName(usage(), MODEL_DISPLAY_NAMES);
+    expect(cardUsageRuntimeSegment(withModelDisplayName(frozen))).toBe('**Provider Alpha** (XHigh)');
   });
 
   it('requires a nonempty matching runtime ID in the renderer', () => {
@@ -82,12 +94,12 @@ describe('model display names', () => {
     const ds = session(); ds.activeReasoningEffort = undefined;
     const current = getDaemonReplyCardUsageSnapshot(ds, 'traex');
     expect(current.reasoningEffort).toBeUndefined();
-    expect(cardUsageRuntimeSegment(current)).toBe('**Provider\u00a0Alpha**');
+    expect(cardUsageRuntimeSegment(current)).toBe('**Provider Alpha**');
   });
 
   it('retains native Antigravity labels when no map is configured', () => {
     const native = { context: null, tokens: null, model: 'Gemini 4 Neon (XHigh)' };
-    expect(cardUsageRuntimeSegment(withModelDisplayName(native))).toBe('**Gemini\u00a04\u00a0Neon\u00a0(XHigh)**');
+    expect(cardUsageRuntimeSegment(withModelDisplayName(native))).toBe('**Gemini 4 Neon (XHigh)**');
   });
 
   it('escapes label markup instead of interpreting a configured label', () => {
@@ -98,9 +110,9 @@ describe('model display names', () => {
 
 describe('model display IPC and daemon paths', () => {
   it('preserves a matching name through the send IPC whitelist', () => {
-    const normalized = normalizeCardUsageSnapshot(withModelDisplayName(usage(), config.names))!;
+    const normalized = normalizeCardUsageSnapshot(withModelDisplayName(usage(), MODEL_DISPLAY_NAMES))!;
     expect(normalized.model).toBe('ep-alpha');
-    expect(cardUsageRuntimeSegment(normalized)).toBe('**Provider\u00a0Alpha** (XHigh)');
+    expect(cardUsageRuntimeSegment(normalized)).toBe('**Provider Alpha** (XHigh)');
   });
 
   it('rejects unbound, mismatched and control-character IPC labels', () => {
@@ -117,7 +129,7 @@ describe('model display IPC and daemon paths', () => {
       const current = getter(ds, 'traex');
       expect(current.model).toBe('ep-alpha');
       expect(current.reasoningEffort).toBe('xhigh');
-      expect(cardUsageRuntimeSegment(current)).toBe('**Provider\u00a0Alpha** (XHigh)');
+      expect(cardUsageRuntimeSegment(current)).toBe('**Provider Alpha** (XHigh)');
     }
     expect(ds.session.model).toBe('old-launch-model');
   });
@@ -130,7 +142,7 @@ describe('model display IPC and daemon paths', () => {
   it('resolves the final executor override instead of reusing the live model label', () => {
     const snapshot = getDaemonReplyCardRenderSnapshot(session(), { replyModel: 'ep-beta', replyReasoningEffort: 'high' }, 'traex');
     expect(snapshot.usage.model).toBe('ep-beta');
-    expect(cardUsageRuntimeSegment(snapshot.usage)).toBe('**Provider\u00a0Beta** (High)');
+    expect(cardUsageRuntimeSegment(snapshot.usage)).toBe('**Provider Beta** (High)');
     const unknown = getDaemonReplyCardRenderSnapshot(session(), { replyModel: 'unknown-model' }, 'traex');
     expect(unknown.usage.modelDisplayName).toBeUndefined();
   });
