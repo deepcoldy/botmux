@@ -308,6 +308,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     autoGrantRequestCards: j?.autoGrantRequestCards !== false,
     p2pOpen: j?.p2pOpen === true,
     scheduleCreateByTalkers: j?.scheduleCreateByTalkers === true,
+    workflowAutoApproveHumanGates: j?.workflowAutoApproveHumanGates === true,
     grantRequestToOwnerDm: j?.grantRequestToOwnerDm === true,
     trustSameOwnerBots: j?.trustSameOwnerBots !== false,
     grantDelegateBots: Array.isArray(j?.grantDelegateBots)
