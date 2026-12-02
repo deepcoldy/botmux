@@ -1216,13 +1216,17 @@ describe('AtomcodeAcpSession persistent lifecycle', () => {
 
   it('repairs AtomCode mcp.json before ACP spawn only when BOTMUX_MCP_GATEWAY_REQUIRED=1 and surfaces warnings non-fatally', async () => {
     // Without BOTMUX_MCP_GATEWAY_REQUIRED=1: never touches mcp.json.
+    // createFixture() inherits process.env, and review/CI-adjacent runs may
+    // carry an ambient BOTMUX_MCP_GATEWAY_REQUIRED=1 from the hosting Botmux
+    // worker; pin it to empty so this case stays hermetic (the gate is a strict
+    // `!== '1'` check, so '' disables the ensure path).
     const noGw = createFixture();
     const noGwHome = join(noGw.root, 'atom-nogw');
     mkdirSync(noGwHome, { recursive: true });
     const noGwSession = new AtomcodeAcpSession({
       executable: noGw.bin,
       cwd: noGw.root,
-      env: { ...noGw.env, ATOMCODE_HOME: noGwHome },
+      env: { ...noGw.env, ATOMCODE_HOME: noGwHome, BOTMUX_MCP_GATEWAY_REQUIRED: '' },
       permission: 'full',
       idleTimeoutMs: 0,
     });
