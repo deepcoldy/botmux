@@ -438,6 +438,76 @@ describe('background completion poller', () => {
     }
   });
 
+  it('an existing poller completes a live legacy challenge after its HOME migrates', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    vi.setSystemTime(new Date('2026-11-24T01:00:00Z'));
+    const m = await load();
+    const completed: string[] = [];
+    const unsubscribe = m.onMeegoLoginCompleted(openId => completed.push(openId));
+    try {
+      // The person mapping is unknown at login start, so the poller begins in
+      // the open_id HOME with an old, unfenced challenge document.
+      expect((await m.requestMeegoLogin(ALICE_B, 'dcar', APP_B)).state).toBe('link');
+      const legacyHome = join(m.meegoPersonRoot(ALICE_B), 'epoch-0');
+      expect(existsSync(join(legacyHome, '.botmux-meego-challenge-dcar'))).toBe(true);
+      m.recordPerson(APP_B, ALICE_B, PERSON);
+      const currentHome = m.meegoHomeFor(ALICE_B);
+      expect(currentHome).not.toBe(legacyHome);
+      expect(existsSync(join(currentHome, '.botmux-meego-challenge-dcar'))).toBe(true);
+      expect(existsSync(legacyHome)).toBe(false);
+
+      approve(PERSON, 'legacy-background-login');
+      vi.advanceTimersByTime(3_000);
+      await waitUntil(() => completed.includes(ALICE_B));
+      await settleRealIo();
+
+      expect(completed).toEqual([ALICE_B]);
+      expect(begins()).toBe(1);
+      expect(completeCalls('dcar')).toHaveLength(1);
+      expect(readFileSync(join(currentHome, '.meegle', 'credentials-bytedcli.enc'), 'utf8')).toBe('legacy-background-login');
+      // No persisted owner/requester fence existed in this old document.
+      expect(m.sharedLoginConsented(APP_B, ALICE_B)).toBe(false);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('does not migrate a pre-logout challenge when legacy and person numeric epochs match', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    vi.setSystemTime(new Date('2026-11-24T01:00:00Z'));
+    const m = await load();
+    const completed: string[] = [];
+    const unsubscribe = m.onMeegoLoginCompleted(openId => completed.push(openId));
+    try {
+      // Both keys will later be epoch 1. The wall-clock tombstone, not the
+      // numeric equality, decides whether this old flow may continue.
+      m.bumpCliAuthEpoch(ALICE_B);
+      expect((await m.requestMeegoLogin(ALICE_B, 'dcar', APP_B)).state).toBe('link');
+      m.recordPerson(APP_A, ALICE, PERSON);
+      vi.setSystemTime(Date.now() + 60_000);
+      await m.revokeAllTriggerUserAuth({
+        openId: ALICE, appId: APP_A, brand: 'feishu', sessionDataDir: join(dir, 'sessions'), brandOf: () => 'feishu',
+      });
+
+      m.recordPerson(APP_B, ALICE_B, PERSON);
+      const home = m.meegoHomeFor(ALICE_B);
+      expect(m.readCliAuthEpoch(ALICE_B)).toBe(1);
+      expect(m.readCliAuthEpoch(PERSON)).toBe(1);
+      expect(existsSync(join(home, '.botmux-meego-challenge-dcar'))).toBe(false);
+
+      approve(PERSON, 'pre-logout-token');
+      vi.advanceTimersByTime(60_000);
+      await settleRealIo();
+      expect(completed).toEqual([]);
+      expect(completeCalls('dcar')).toHaveLength(0);
+      expect(begins()).toBe(1);
+      expect(existsSync(join(home, '.meegle', 'credentials-bytedcli.enc'))).toBe(false);
+      expect(m.sharedLoginConsented(APP_B, ALICE_B)).toBe(false);
+    } finally {
+      unsubscribe();
+    }
+  });
+
   it('emits a tenant-scoped completion when a foreground /login finishes the challenge', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     vi.setSystemTime(new Date('2026-11-24T01:00:00Z'));

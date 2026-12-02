@@ -2,11 +2,13 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, renameSync, r
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { withFileLockSync } from '../utils/file-lock.js';
+import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { logger } from '../utils/logger.js';
 import { isUsableOpenId } from '../utils/user-token.js';
 import { cliAuthEpochChangedAt, readCliAuthEpoch } from './cli-auth-epoch.js';
 import { personOf, personStoreKey, type PersonRecord } from './person-directory.js';
 import { grantSharedLoginConsentForPerson } from './shared-login-consent.js';
+import { MEEGO_CHALLENGE_FILE, meegoChallengePath, readLiveMeegoChallenge } from './meego-challenge-layout.js';
 
 /** Host credentials and detached execution state share a fixed authority root,
  * independent of SESSION_DATA_DIR / core-only routing configuration. */
@@ -40,6 +42,15 @@ export function meegoPersonRoot(openId: string): string {
   if (!person) return join(MEEGO_HOME_ROOT, openId);
   adoptOpenIdMeegoStore(openId, person);
   return join(MEEGO_HOME_ROOT, person.unionId);
+}
+
+/** Serialize store adoption with person-wide logout cleanup. The callback gets
+ * the immutable current root without triggering adoption recursively. */
+export function withMeegoPersonStoreLock<T>(openId: string, fn: (root: string) => T): T {
+  if (!isUsableOpenId(openId)) throw new Error(`[meego-home] unusable open_id: ${JSON.stringify(openId)}`);
+  const root = join(MEEGO_HOME_ROOT, personOf(openId)?.unionId ?? openId);
+  mkdirSync(dirname(root), { recursive: true, mode: 0o700 });
+  return withFileLockSync(root, () => fn(root));
 }
 
 /** The revocation epoch of this person's Meego login. */
@@ -87,6 +98,43 @@ function liveMeegoLogins(home: string, revokedAt: number): Map<string, number> {
   return logins;
 }
 
+/** Move live device-flow control state without losing a link already delivered.
+ * Pollers re-resolve meegoHomeFor on every tick, so after this locked move they
+ * continue at the person's current HOME instead of the vanished legacy path. */
+function migrateLiveMeegoChallenges(legacyHome: string, home: string, now: number, revokedAt: number): void {
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  let entries: string[];
+  try { entries = readdirSync(legacyHome); } catch { return; }
+  for (const name of entries) {
+    const tenant = name === MEEGO_CHALLENGE_FILE ? undefined
+      : name === `${MEEGO_CHALLENGE_FILE}-dcar` ? 'dcar' : undefined;
+    if (name !== MEEGO_CHALLENGE_FILE && tenant === undefined) continue;
+    const legacyPath = meegoChallengePath(legacyHome, tenant);
+    const currentPath = meegoChallengePath(home, tenant);
+    withFileLockSync(legacyPath, () => {
+      withFileLockSync(currentPath, () => {
+        const legacy = readLiveMeegoChallenge(legacyPath, now);
+        if (!legacy || legacy.createdAt <= revokedAt) {
+          rmSync(legacyPath, { force: true });
+          return;
+        }
+        let current = readLiveMeegoChallenge(currentPath, now);
+        if (current && current.createdAt <= revokedAt) {
+          rmSync(currentPath, { force: true });
+          current = null;
+        }
+        if (current?.token === legacy.token) {
+          // Delivery confirmations may have updated one copy after creation.
+          if (legacy.mtimeMs > current.mtimeMs) atomicWriteFileSync(currentPath, legacy.raw, { mode: 0o600 });
+        } else if (!current || legacy.createdAt > current.createdAt) {
+          atomicWriteFileSync(currentPath, legacy.raw, { mode: 0o600 });
+        }
+        rmSync(legacyPath, { force: true });
+      });
+    });
+  }
+}
+
 /**
  * Move a login stored under one of the person's open_ids to their union_id.
  * Only the open_id's current epoch counts, and it lands in the person's current
@@ -102,13 +150,15 @@ function adoptOpenIdMeegoStore(openId: string, person: PersonRecord): void {
   withFileLockSync(personRoot, () => {
     if (!existsSync(legacyRoot)) return;
     const legacyHome = join(legacyRoot, `epoch-${readCliAuthEpoch(openId)}`);
-    const legacyLogin = meegoLoginMs(legacyHome);
-    const live = legacyLogin >= 0 && legacyLogin > cliAuthEpochChangedAt(person.unionId);
+    const revokedAt = cliAuthEpochChangedAt(person.unionId);
+    const legacy = liveMeegoLogins(legacyHome, revokedAt);
     const home = join(personRoot, `epoch-${readCliAuthEpoch(person.unionId)}`);
+    const current = liveMeegoLogins(home, revokedAt);
+    const live = legacy.size > 0;
+    // Complete all fallible challenge moves BEFORE the credential store swap;
+    // a failure therefore leaves the legacy login intact for a later retry.
+    migrateLiveMeegoChallenges(legacyHome, home, Date.now(), revokedAt);
     if (live) {
-      const revokedAt = cliAuthEpochChangedAt(person.unionId);
-      const legacy = liveMeegoLogins(legacyHome, revokedAt);
-      const current = liveMeegoLogins(home, revokedAt);
       // meegle encrypts the logins of a `.meegle` with the key kept beside them
       // (`.machine-key`, random per store): a credential file copied into
       // another store no longer authenticates. One store is kept whole. The
@@ -126,18 +176,23 @@ function adoptOpenIdMeegoStore(openId: string, person: PersonRecord): void {
         profile => (legacy.get(profile) ?? Number.NEGATIVE_INFINITY) > (current.get(profile) ?? Number.NEGATIVE_INFINITY),
       );
       if (coversAllCurrent && noSharedDowngrade && (addsProfile || hasNewerShared)) {
-        rmSync(home, { recursive: true, force: true });
-        mkdirSync(personRoot, { recursive: true, mode: 0o700 });
-        renameSync(legacyHome, home);
+        // Only the encrypted store changes hands. Login challenges live in the
+        // epoch HOME root and must survive a store replacement.
+        mkdirSync(home, { recursive: true, mode: 0o700 });
+        rmSync(join(home, MEEGO_STORE_DIR), { recursive: true, force: true });
+        renameSync(join(legacyHome, MEEGO_STORE_DIR), join(home, MEEGO_STORE_DIR));
       } else {
         const dropped = [...legacy.keys()].filter(profile => !current.has(profile));
         if (dropped.length) logger.warn(`[meego-home] ${openId} had Meego logins (${dropped.join(', ')}) the person's store has not; they are not kept`);
       }
     }
-    rmSync(legacyRoot, { recursive: true, force: true });
-    if (live && meegoLoginMs(home) > cliAuthEpochChangedAt(person.unionId)) {
+    // Consent is written before legacy cleanup too. If either the swap or the
+    // final removal fails, replaying adoption still finds the live login or
+    // the already-persisted consent instead of losing it halfway through.
+    if (live && meegoLoginMs(home) > revokedAt) {
       grantSharedLoginConsentForPerson(person.unionId, person.appId);
     }
+    rmSync(legacyRoot, { recursive: true, force: true });
     logger.info(`[meego-home] moved the Meego login of ${openId} to its person key`);
   });
 }

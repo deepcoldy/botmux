@@ -63,17 +63,18 @@ beforeEach(() => {
     '#!/bin/sh',
     'store="$HOME/.meegle"',
     'who=$(basename "$(dirname "$HOME")")',
+    'if [ "${BYTEDCLI_MEEGO_TENANT:-}" = dcar ]; then credential="$store/credentials-dcar.enc"; else credential="$store/credentials-bytedcli.enc"; fi',
     '[ "$1" = -j ] && shift; shift',
     'case "$1 $2" in',
     '  "status ")',
-    '    if [ -s "$store/credentials-bytedcli.enc" ]; then a=true; else a=false; fi',
+    '    if [ -s "$credential" ]; then a=true; else a=false; fi',
     '    printf \'{"status":"success","data":{"official_meegle_cli_authenticated":%s}}\\n\' "$a" ;;',
     '  "login --begin")',
     '    n=$(( $(cat "$STUB_DIR/begins" 2>/dev/null || echo 0) + 1 )); echo $n > "$STUB_DIR/begins"',
-    '    printf \'{"status":"success","data":{"verification_uri_complete":"https://meego.example/device?code=%s","complete_token":"tok"}}\\n\' "$who-$n" ;;',
+    '    printf \'{"status":"success","data":{"verification_uri_complete":"https://meego.example/device?code=%s","complete_token":"tok-%s"}}\\n\' "$who-$n" "$who" ;;',
     '  "login --complete")',
     '    if [ -f "$STUB_DIR/approved-$who" ]; then',
-    '      mkdir -p "$store" && cp "$STUB_DIR/approved-$who" "$store/credentials-bytedcli.enc"',
+    '      mkdir -p "$store" && cp "$STUB_DIR/approved-$who" "$credential"',
     '      echo \'{"status":"success","data":{"login_status":"success"}}\'',
     '    else echo \'{"status":"error","error":{"code":"MEEGO_LOGIN_TIMEOUT"}}\'; exit 1; fi ;;',
     'esac',
@@ -189,6 +190,146 @@ describe('one Meego login per person across bots', () => {
   // store must only ever hold credentials next to the key they came with.
   const machineKey = (openId: string, key: string) => writeFileSync(join(root(), openId, 'epoch-0', '.meegle', '.machine-key'), key);
   const keyAt = (home: string) => readFileSync(join(home, '.meegle', '.machine-key'), 'utf8');
+
+  it('preserves a pending current dcar challenge across a qualifying .meegle replacement', async () => {
+    m.recordPerson(APP_A, ALICE_A, ALICE);
+    m.recordPerson(APP_B, ALICE_B, ALICE);
+    const first = await m.requestMeegoLogin(ALICE_A, 'dcar', APP_A);
+    if (first.state !== 'link' || !first.deliveryId) throw new Error('expected a delivered dcar proof');
+    m.confirmMeegoLoginLinkDelivery(first.deliveryId);
+    m.stopAllMeegoPollers();
+
+    const home = m.meegoHomeFor(ALICE_A);
+    const challenge = join(home, '.botmux-meego-challenge-dcar');
+    expect(existsSync(challenge)).toBe(true);
+    writeFileSync(join(home, '.meegle', '.machine-key'), 'key-current');
+    writeFileSync(join(home, '.meegle', 'credentials-bytedcli.enc'), 'current-default');
+    utimesSync(join(home, '.meegle', 'credentials-bytedcli.enc'), 1_800_000_000, 1_800_000_000);
+
+    openIdLogin(ALICE_B, 'legacy-newer-default', 0, 1_900_000_000);
+    machineKey(ALICE_B, 'key-legacy');
+    m.meegoHomeFor(ALICE_B);
+
+    expect(existsSync(challenge)).toBe(true);
+    expect(keyAt(home)).toBe('key-legacy');
+    expect(credentialAt(home)).toBe('legacy-newer-default');
+
+    writeFileSync(join(dir, `approved-${ALICE}`), 'dcar-login');
+    expect(await m.requestMeegoLogin(ALICE_A, 'dcar', APP_A)).toEqual({ state: 'ready' });
+    expect(begins()).toBe(1);
+    expect(readFileSync(join(home, '.meegle', 'credentials-dcar.enc'), 'utf8')).toBe('dcar-login');
+    expect(m.sharedLoginConsented(APP_A, ALICE_A)).toBe(true);
+    expect(m.sharedLoginConsented(APP_B, ALICE_B)).toBe(true);
+  });
+
+  it('moves a live legacy challenge so its original link completes at the person store', async () => {
+    m.recordPerson(APP_A, ALICE_A, ALICE);
+    const home = m.ensureMeegoStore(ALICE_A);
+    writeFileSync(join(home, '.meegle', '.machine-key'), 'key-current');
+    writeFileSync(join(home, '.meegle', 'credentials-bytedcli.enc'), 'current-default');
+
+    // B starts before its mapping is known, so its pending challenge is under
+    // the legacy open_id HOME and carries no shared-owner/requester fence.
+    const first = await m.requestMeegoLogin(ALICE_B, 'dcar', APP_B);
+    expect(first).toMatchObject({ state: 'link' });
+    const legacyHome = join(root(), ALICE_B, 'epoch-0');
+    const legacyChallenge = join(legacyHome, '.botmux-meego-challenge-dcar');
+    const currentChallenge = join(home, '.botmux-meego-challenge-dcar');
+    expect(existsSync(legacyChallenge)).toBe(true);
+    m.stopAllMeegoPollers();
+
+    m.recordPerson(APP_B, ALICE_B, ALICE);
+    expect(m.meegoHomeFor(ALICE_B)).toBe(home);
+    expect(existsSync(legacyChallenge)).toBe(false);
+    expect(existsSync(currentChallenge)).toBe(true);
+    expect(existsSync(join(root(), ALICE_B))).toBe(false);
+    expect(keyAt(home)).toBe('key-current');
+    expect(credentialAt(home)).toBe('current-default');
+
+    writeFileSync(join(dir, `approved-${ALICE}`), 'legacy-dcar-login');
+    expect(await m.requestMeegoLogin(ALICE_B, 'dcar', APP_B)).toEqual({ state: 'ready' });
+    expect(begins()).toBe(1);
+    expect(readFileSync(join(home, '.meegle', 'credentials-dcar.enc'), 'utf8')).toBe('legacy-dcar-login');
+    // The old challenge had no persisted requester/epoch proof: completing it
+    // must not mint consent for B. The card or an explicit /login can do that.
+    expect(m.sharedLoginConsented(APP_B, ALICE_B)).toBe(false);
+  });
+
+  it('replays a failed challenge migration without losing the legacy login consent', async () => {
+    m.recordPerson(APP_A, ALICE_A, ALICE);
+    const home = m.ensureMeegoStore(ALICE_A);
+    expect((await m.requestMeegoLogin(ALICE_B, 'dcar', APP_B)).state).toBe('link');
+    m.stopAllMeegoPollers();
+    openIdLogin(ALICE_B, 'recoverable-legacy-login');
+    machineKey(ALICE_B, 'key-legacy');
+    const legacyStore = join(root(), ALICE_B, 'epoch-0', '.meegle');
+    const challenge = join(home, '.botmux-meego-challenge-dcar');
+
+    // A real directory at the target makes the challenge atomic write fail
+    // with EISDIR. No credential rename may have committed before that failure.
+    mkdirSync(challenge, { recursive: true });
+    m.recordPerson(APP_B, ALICE_B, ALICE);
+    expect(() => m.meegoHomeFor(ALICE_B)).toThrow();
+    expect(existsSync(join(legacyStore, 'credentials-bytedcli.enc'))).toBe(true);
+    expect(existsSync(join(home, '.meegle', 'credentials-bytedcli.enc'))).toBe(false);
+    expect(m.sharedLoginConsented(APP_B, ALICE_B)).toBe(false);
+
+    rmSync(challenge, { recursive: true, force: true });
+    expect(m.meegoHomeFor(ALICE_B)).toBe(home);
+    expect(existsSync(challenge)).toBe(true);
+    expect(existsSync(join(root(), ALICE_B))).toBe(false);
+    expect(credentialAt(home)).toBe('recoverable-legacy-login');
+    expect(m.sharedLoginConsented(APP_B, ALICE_B)).toBe(true);
+
+    writeFileSync(join(dir, `approved-${ALICE}`), 'recovered-dcar-login');
+    expect(await m.requestMeegoLogin(ALICE_B, 'dcar', APP_B)).toEqual({ state: 'ready' });
+    expect(begins()).toBe(1);
+    expect(readFileSync(join(home, '.meegle', 'credentials-dcar.enc'), 'utf8')).toBe('recovered-dcar-login');
+  });
+
+  it('does not overwrite a newer current challenge with an older legacy token', async () => {
+    const legacy = await m.requestMeegoLogin(ALICE_B, undefined, APP_B);
+    const current = await m.requestMeegoLogin(ALICE_A, undefined, APP_A);
+    if (legacy.state !== 'link' || current.state !== 'link') throw new Error('expected two pending challenges');
+    m.stopAllMeegoPollers();
+    const legacyPath = join(root(), ALICE_B, 'epoch-0', '.botmux-meego-challenge');
+    const legacyRaw = JSON.parse(readFileSync(legacyPath, 'utf8'));
+    legacyRaw.createdAt = Date.now() - 10_000;
+    writeFileSync(legacyPath, JSON.stringify(legacyRaw));
+
+    m.recordPerson(APP_A, ALICE_A, ALICE);
+    const home = m.meegoHomeFor(ALICE_A);
+    m.recordPerson(APP_B, ALICE_B, ALICE);
+    m.meegoHomeFor(ALICE_B);
+    const kept = JSON.parse(readFileSync(join(home, '.botmux-meego-challenge'), 'utf8'));
+    expect(kept.authUrl).toBe(current.authUrl);
+    expect(kept.token).not.toBe('tok-ou_alice_on_b');
+    expect(existsSync(join(root(), ALICE_B))).toBe(false);
+
+    writeFileSync(join(dir, `approved-${ALICE}`), 'newer-current-login');
+    expect(await m.requestMeegoLogin(ALICE_A, undefined, APP_A)).toEqual({ state: 'ready' });
+    expect(begins()).toBe(2);
+  });
+
+  it('drops an expired legacy challenge instead of extending its life through migration', async () => {
+    const first = await m.requestMeegoLogin(ALICE_B, 'dcar', APP_B);
+    expect(first.state).toBe('link');
+    m.stopAllMeegoPollers();
+    const legacyPath = join(root(), ALICE_B, 'epoch-0', '.botmux-meego-challenge-dcar');
+    const expired = JSON.parse(readFileSync(legacyPath, 'utf8'));
+    expired.createdAt = Date.now() - 26 * 60_000;
+    writeFileSync(legacyPath, JSON.stringify(expired));
+
+    m.recordPerson(APP_B, ALICE_B, ALICE);
+    const home = m.meegoHomeFor(ALICE_B);
+    expect(existsSync(join(home, '.botmux-meego-challenge-dcar'))).toBe(false);
+    expect(existsSync(join(root(), ALICE_B))).toBe(false);
+
+    // Approval of the expired URL cannot complete it; a fresh flow is required.
+    writeFileSync(join(dir, `approved-${ALICE}`), 'expired-approval');
+    expect(await m.requestMeegoLogin(ALICE_B, 'dcar', APP_B)).toMatchObject({ state: 'link' });
+    expect(begins()).toBe(2);
+  });
 
   it('keeps the person\'s store whole when another store has a tenant it lacks', async () => {
     openIdLogin(ALICE_A, 'default-login', 0, 1_800_000_000);

@@ -32,15 +32,12 @@ import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 import { logger } from '../utils/logger.js';
 import { parseEnvelope, runBytedcliInHome } from './bytedcli-auth.js';
-import { ensureMeegoStore, meegoAuthEpoch, meegoHomeFor, meegoPersonRoot, MEEGO_STORE_DIR, MEEGO_TENANTS, type MeegoTenant } from './bytedcli-home.js';
+import { ensureMeegoStore, meegoAuthEpoch, meegoHomeFor, meegoPersonRoot, withMeegoPersonStoreLock, MEEGO_STORE_DIR, MEEGO_TENANTS, type MeegoTenant } from './bytedcli-home.js';
 import { personOf } from './person-directory.js';
 import { withCliAuthEpochLock } from './cli-auth-epoch.js';
 import { grantSharedLoginConsentFromChallenge } from './shared-login-consent.js';
+import { MEEGO_CHALLENGE_TTL_MS as CHALLENGE_TTL_MS, meegoChallengePath } from './meego-challenge-layout.js';
 
-/** Ours, under bytedcli's 30-minute challenge lifetime. The device code itself
- *  may expire sooner; bytedcli then reports it and a new one is started. */
-const CHALLENGE_TTL_MS = 25 * 60_000;
-const CHALLENGE_FILE = '.botmux-meego-challenge';
 const MAX_CONSECUTIVE_POLL_ERRORS = 10;
 
 export type MeegoLoginRequest =
@@ -89,7 +86,7 @@ interface Ctx {
 }
 
 function challengePath({ home, tenant }: Ctx): string {
-  return join(home, tenant ? `${CHALLENGE_FILE}-${tenant}` : CHALLENGE_FILE);
+  return meegoChallengePath(home, tenant);
 }
 
 function readChallenge(ctx: Ctx, now: number): SavedChallenge | null {
@@ -605,8 +602,9 @@ export async function requestMeegoLogin(openId: string, tenant?: MeegoTenant, re
  *  Precondition: the revocation epoch was bumped first (revoke-trigger-user-auth). */
 export function clearMeegoAuth(openId: string): boolean {
   stopMeegoPollersForUser(openId);
-  const root = meegoPersonRoot(openId);
-  const existed = existsSync(root);
-  try { rmSync(root, { recursive: true, force: true }); } catch { /* absence is the goal */ }
-  return existed && !existsSync(root);
+  return withMeegoPersonStoreLock(openId, root => {
+    const existed = existsSync(root);
+    try { rmSync(root, { recursive: true, force: true }); } catch { /* absence is the goal */ }
+    return existed && !existsSync(root);
+  });
 }

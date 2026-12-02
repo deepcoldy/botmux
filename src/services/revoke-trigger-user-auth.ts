@@ -123,8 +123,11 @@ export async function revokeAllTriggerUserAuth(args: {
   const person = personOf(args.openId);
   if (!person) return { ok: false, error: 'person_unresolved' };
   // Bumped before anything is deleted, as for one bot: a refresh in flight
-  // can only write under an epoch that is never handed out again.
+  // can only write under an epoch that is never handed out again. The shared
+  // store is then removed under the same person lock used by migration, BEFORE
+  // any remote logout await, so no adoption can slip between the two steps.
   bumpCliAuthEpoch(person.unionId);
+  const meego = clearMeegoAuth(args.openId);
   const others = openIdsOfPerson(person.unionId).filter(other => other.openId !== args.openId);
   for (const other of others) {
     await revokeTriggerUserAuth({
@@ -133,7 +136,6 @@ export async function revokeAllTriggerUserAuth(args: {
   }
   const own = await revokeTriggerUserAuth(args);
   if (!own.ok) return own;
-  const meego = clearMeegoAuth(args.openId);
   clearSharedLoginConsents(person.unionId);
   return { ...own, removed: { ...own.removed, meego: own.removed.meego || meego } };
 }
