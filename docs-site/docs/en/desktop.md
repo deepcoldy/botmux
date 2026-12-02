@@ -94,7 +94,7 @@ On launch, the app checks `~/.botmux/app-runtime/botmux` and any running fleet, 
 | Already run by the app runtime | Shows the Dashboard directly; if a newer `Botmux.app` was just installed, smoothly restarts onto the new runtime |
 | Run by an **older, locatable packaged CLI** (the standalone binary the curl installer puts at `~/.botmux/bin/botmux`, or an npm/pnpm global install), with configured bots or an online daemon | On first app launch it automatically aligns the fleet to the app runtime (a normal handover: sessions restore automatically, config is untouched); the app runtime manages the fleet afterwards |
 | Run by a **git source checkout** or a **newer CLI** | **Never silently hijacks or downgrades**; it keeps following that install, routes start/stop/restart through its own program, and offers manual align / update actions in the menu bar and status page |
-| A botmux fleet is running but its launcher cannot be located (for example the launcher file was deleted) | It does not take over automatically; the menu bar and status page report that the launch method is unknown, and you can manually choose **Align to App Version** to recover with the bundled runtime (when bots are configured or a daemon is online) |
+| A botmux fleet is running but its launcher cannot be located (for example the launcher file was deleted) | It does not take over automatically; the menu-bar menu shows a **Switch to App Runtime (Restart Fleet)** entry to recover with the bundled runtime manually (when bots are configured or a daemon is online). The status page's **Align** button covers the older locatable-CLI row above |
 
 An alignment or takeover is a **normal handover**; your CLI install isn't being broken:
 

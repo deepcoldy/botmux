@@ -1,5 +1,9 @@
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import {
+  chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import vm from 'node:vm';
 import { describe, expect, it } from 'vitest';
 import { parse as parseYaml } from 'yaml';
@@ -371,12 +375,15 @@ describe('R2 review fixes — native Swift structural guards', () => {
     expect(startIdx).toBeLessThan(attachIdx);
   });
 
-  it('downloads to a unique temp file and swaps it into place only on finish', () => {
+  it('downloads to a unique temp file and atomically swaps it into place on finish', () => {
     const windowSwift = swiftSource('MainWindowController.swift');
     expect(windowSwift).toContain('struct DownloadTarget');
     expect(windowSwift).toContain('completionHandler(tempURL)');
     expect(windowSwift).toContain('moveItem(at: target.tempURL, to: target.finalURL)');
     expect(windowSwift).toContain('removeItem(at: target.tempURL)');
+    // R3 P2: the finish path must be a single atomic rename — never remove the
+    // user-chosen destination first (a failed move after the remove double-loses).
+    expect(windowSwift).not.toContain('removeItem(at: target.finalURL)');
     // The old behavior deleted the user-chosen destination before download completed.
     expect(windowSwift).not.toContain('removeItem(at: destination)');
   });
@@ -393,5 +400,121 @@ describe('R2 review fixes — native Swift structural guards', () => {
   it('rejects remote file:// hosts in the status-page boundary', () => {
     const windowSwift = swiftSource('MainWindowController.swift');
     expect(windowSwift).toContain('host != "localhost"');
+  });
+});
+
+// 真实脚本控制流测试（Kimi R2 P2-1）：纯文本断言抓不到 `lipo -archs` 对 x64
+// 输出 x86_64 而脚本拿循环键 x64 直接比较的回归。用 stub bun/lipo 在临时目录
+// 执行真实的 prepare 脚本，覆盖架构映射与 fail-closed 拒绝。
+describe('prepare-macos-desktop-binaries.sh — control flow with stub toolchain', () => {
+  const scriptPath = resolve(ROOT, 'scripts/prepare-macos-desktop-binaries.sh');
+
+  function harness(lipoMode: 'correct' | 'always-arm64') {
+    const root = mkdtempSync(join(tmpdir(), 'pr4332-prepare-'));
+    const bin = join(root, 'bin');
+    const dist = join(root, 'dist-bin');
+    mkdirSync(bin, { recursive: true });
+    mkdirSync(dist, { recursive: true });
+
+    // Stub bun: `bun run build` is a no-op; the compile invocation gets
+    // `--out <path>` and we create an empty executable at that path.
+    const bunStub = join(bin, 'bun');
+    writeFileSync(bunStub, [
+      '#!/usr/bin/env bash',
+      'set -euo pipefail',
+      'if [ "${1:-}" = "run" ]; then exit 0; fi',
+      'prev=""',
+      'for a in "$@"; do',
+      '  if [ "$prev" = "--out" ]; then mkdir -p "$(dirname "$a")"; : > "$a"; chmod +x "$a"; fi',
+      '  prev="$a"',
+      'done',
+      'exit 0',
+    ].join('\n'));
+    chmodSync(bunStub, 0o755);
+
+    // Stub lipo: report the Mach-O arch the real tool would print for the
+    // output path (x64 asset -> x86_64), or force arm64 to trigger the gate.
+    const lipoStub = join(bin, 'lipo');
+    const report = lipoMode === 'correct'
+      ? 'case "$base" in *x64*) echo x86_64 ;; *arm64*) echo arm64 ;; *) echo unknown ;; esac'
+      : 'echo arm64';
+    writeFileSync(lipoStub, [
+      '#!/usr/bin/env bash',
+      'set -euo pipefail',
+      'out=""',
+      'for a in "$@"; do case "$a" in -archs) ;; *) out="$a" ;; esac; done',
+      'base="$(basename "$out")"',
+      report,
+    ].join('\n'));
+    chmodSync(lipoStub, 0o755);
+
+    return { root, bin, dist };
+  }
+
+  function runPrepare(h: ReturnType<typeof harness>) {
+    return execFileSync('bash', [scriptPath, h.dist], {
+      env: { ...process.env, PATH: `${h.bin}${process.env.PATH ? `:${process.env.PATH}` : ''}` },
+      encoding: 'utf-8',
+    });
+  }
+
+  it('maps loop arch x64 to the lipo Mach-O arch x86_64 and builds both', () => {
+    const h = harness('correct');
+    try {
+      const out = runPrepare(h);
+      expect(out).toContain('botmux-darwin-arm64 (arm64)');
+      expect(out).toContain('botmux-darwin-x64 (x86_64)');
+      expect(existsSync(join(h.dist, 'botmux-darwin-arm64'))).toBe(true);
+      expect(existsSync(join(h.dist, 'botmux-darwin-x64'))).toBe(true);
+    } finally {
+      rmSync(h.root, { recursive: true, force: true });
+    }
+  });
+
+  it('fails closed when lipo reports an unexpected arch for x64', () => {
+    const h = harness('always-arm64');
+    try {
+      let status = 0;
+      let stderr = '';
+      try {
+        runPrepare(h);
+      } catch (e) {
+        status = (e as { status?: number }).status ?? 1;
+        stderr = String((e as { stderr?: Buffer | string }).stderr ?? '');
+      }
+      expect(status).not.toBe(0);
+      expect(stderr).toContain('REFUSING');
+      expect(stderr).toContain('expected "x86_64"');
+    } finally {
+      rmSync(h.root, { recursive: true, force: true });
+    }
+  });
+
+  it('atomic rename swaps bytes and a failed rename leaves destination and source intact', () => {
+    // The Swift downloadDidFinish relies on FileManager.moveItem == POSIX
+    // rename(2) within one directory. Pin the contract the fix depends on:
+    // a successful rename atomically replaces; a failing rename (file onto a
+    // directory -> EISDIR) leaves the destination untouched — the property
+    // the remove-first sequence violated.
+    const dir = mkdtempSync(join(tmpdir(), 'pr4332-rename-'));
+    try {
+      const final = join(dir, 'report.pdf');
+      const temp = join(dir, '.botmux-download-x-report.pdf');
+      writeFileSync(final, 'OLD-BYTES');
+      writeFileSync(temp, 'NEW-BYTES');
+      renameSync(temp, final);
+      expect(readFileSync(final, 'utf-8')).toBe('NEW-BYTES');
+      expect(existsSync(temp)).toBe(false);
+
+      const dirDest = join(dir, 'target-dir');
+      mkdirSync(dirDest);
+      const temp2 = join(dir, 'temp2');
+      writeFileSync(temp2, 'NEW2');
+      expect(() => renameSync(temp2, dirDest)).toThrow();
+      expect(existsSync(dirDest)).toBe(true);
+      expect(existsSync(temp2)).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

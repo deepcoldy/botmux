@@ -33,15 +33,25 @@ mkdir -p "$DIST_DIR"
 NODE_OPTIONS=--max-old-space-size=6144 bun run build
 
 for arch in arm64 x64; do
+  # Loop keys are the Bun/asset arch names (arm64/x64); `lipo -archs` reports
+  # the Mach-O arch (arm64 / x86_64). Keep this mapping identical to
+  # .github/workflows/ci.yml (the x64:x86_64 verify loop) and
+  # scripts/build-native-desktop.mjs ARCH_CONFIGS.machoArch — comparing the
+  # raw loop key against lipo output wrongly refuses the correct x64 build.
+  case "$arch" in
+    arm64) macho_arch="arm64" ;;
+    x64)   macho_arch="x86_64" ;;
+    *) echo "REFUSING: unsupported arch $arch"; exit 1 ;;
+  esac
   out="$DIST_DIR/botmux-darwin-$arch"
   echo "▶ building botmux-darwin-$arch from the pinned tag source"
   bun scripts/build-bun-binary.mjs --target "bun-darwin-$arch" --out "$out"
   chmod +x "$out"
-  # Architecture is load-bearing for the cross-built x64 artifact: the Swift
-  # packaging step asserts the same via `lipo -archs`.
   got="$(lipo -archs "$out" | tr -d '[:space:]')"
-  want="$arch"
-  [ "$got" = "$want" ] || { echo "REFUSING: $out is $got, expected $want"; exit 1; }
+  [ "$got" = "$macho_arch" ] || {
+    echo "REFUSING: $out has Mach-O arch \"$got\", expected \"$macho_arch\"" >&2
+    exit 1
+  }
   echo "✓ $out ($got)"
 done
 

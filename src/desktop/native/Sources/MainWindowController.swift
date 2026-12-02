@@ -284,13 +284,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, WKNaviga
         guard let target = downloadTargets.removeValue(forKey: key) else { return }
         do {
             let fm = FileManager.default
-            // WKDownload wrote the temp; replace the user-chosen destination
-            // atomically-ish (remove + rename within one directory).
-            if fm.fileExists(atPath: target.finalURL.path) {
-                try fm.removeItem(at: target.finalURL)
-            }
+            // The temp file is a sibling of the destination, so moveItem is the
+            // POSIX rename(2) and atomically replaces a regular-file destination.
+            // Never remove the destination first: if the rename fails (concurrent
+            // target change, I/O or security software), the user's existing file
+            // must remain at finalURL. A failed rename leaves both files in place.
             try fm.moveItem(at: target.tempURL, to: target.finalURL)
         } catch {
+            // The destination was not replaced; clean up only the orphaned temp.
             try? FileManager.default.removeItem(at: target.tempURL)
             DispatchQueue.main.async {
                 let alert = NSAlert()
