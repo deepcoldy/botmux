@@ -153,6 +153,45 @@ describe('skill injection-mode resolution', () => {
       expect(shouldInstallGlobalSkills(join(home, '.atomcode', 'skills'))).toBe(false);
       expect(shouldInstallGlobalSkills(join(isolatedHome, 'skills'))).toBe(true);
     });
+
+    it('composes the global sessionEnv layer before bot env when resolving atomcode skills dirs (cross-bot wrong-dir pollution)', () => {
+      // Review #6145598072 P2: the install gate must use the same
+      // resolveSessionEnv composition as the launch path (global sessionEnv →
+      // bot env/envUnset), otherwise a machine-wide ATOMCODE_HOME routes the
+      // global bot elsewhere while the gate still installs into the default
+      // dir that another zero-injection bot actually uses.
+      const globalIsolated = join(home, 'global-isolated-atomcode');
+      const botOverrideHome = join(home, 'bot-override-atomcode');
+      const zeroDefaultHome = join(home, '.atomcode');
+      writeConfig({ sessionEnv: { set: { ATOMCODE_HOME: globalIsolated } } });
+      const globalLayerBot = {
+        larkAppId: 'ac_global_layer',
+        larkAppSecret: 'secret',
+        cliId: 'atomcode',
+        skillInjection: 'global',
+      };
+      const overrideGlobalBot = {
+        larkAppId: 'ac_bot_override',
+        larkAppSecret: 'secret',
+        cliId: 'atomcode',
+        skillInjection: 'global',
+        env: { ATOMCODE_HOME: botOverrideHome },
+      };
+      const zeroBot = {
+        larkAppId: 'ac_zero_default',
+        larkAppSecret: 'secret',
+        cliId: 'atomcode',
+        promptInjection: 'none',
+        env: { ATOMCODE_HOME: zeroDefaultHome },
+      };
+      writeBots([globalLayerBot, overrideGlobalBot, zeroBot], home);
+      // The zero-injection bot's explicit dir is the shared default: no
+      // global-mode bot resolves there, so the gate must not mark it for install.
+      expect(shouldInstallGlobalSkills(join(zeroDefaultHome, 'skills'))).toBe(false);
+      // The global layer and the per-bot override each resolve their own global bot.
+      expect(shouldInstallGlobalSkills(join(globalIsolated, 'skills'))).toBe(true);
+      expect(shouldInstallGlobalSkills(join(botOverrideHome, 'skills'))).toBe(true);
+    });
   });
 });
 
