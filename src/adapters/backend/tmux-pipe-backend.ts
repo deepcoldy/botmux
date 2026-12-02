@@ -844,9 +844,9 @@ export function __testOnly_liveFifoReaderCount(): number {
   return liveFifoReaders.size;
 }
 
-/** `<server pid> <session id> <created>`: session ids restart at `$0` with
- *  every new tmux server, so the server pid and creation time are part of it. */
-const SESSION_IDENTITY_FORMAT = '#{pid} #{session_id} #{session_created}';
+/** The session receipt binds rollback to the server that created it. The
+ *  initial pane receipt also identifies the exact native relay launch. */
+const SESSION_IDENTITY_FORMAT = '#{pid} #{session_id} #{session_created} #{pane_id} #{pane_pid}';
 
 /** Printed by the guarded paste when the target pane turned out dead. */
 const PASTE_REFUSED_DEAD_PANE = 'botmux-paste-refused-dead-pane';
@@ -888,7 +888,7 @@ function deadPaneSubscriptionError(): Error {
 function parseSessionIdentity(raw: string): string | null {
   // A queued legacy pipe-pane guard may print a second, death-marker line.
   const identity = raw.trim().split('\n')[0]!;
-  return /^\d+ \$\d+ \d+$/.test(identity) ? identity : null;
+  return /^\d+ \$\d+ \d+(?: %\d+ \d+)?$/.test(identity) ? identity : null;
 }
 
 /**
@@ -1828,6 +1828,20 @@ export class TmuxPipeBackend implements SessionBackend {
 
   getChildPid(): number | null {
     return this.getStablePanePid();
+  }
+
+  getCreatedPaneIdentity(): {
+    serverPid: number;
+    sessionId: string;
+    paneId: string;
+    panePid: number;
+  } | undefined {
+    const parts = this.createdSession?.identity.split(' ');
+    if (!parts || parts.length !== 5) return undefined;
+    const [server, sessionId, , paneId, pane] = parts;
+    const serverPid = parsePositivePid(server);
+    const panePid = parsePositivePid(pane);
+    return serverPid && panePid ? { serverPid, sessionId, paneId, panePid } : undefined;
   }
 
   getStablePanePid(): number | null {

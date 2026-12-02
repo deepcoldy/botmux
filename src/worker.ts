@@ -896,8 +896,11 @@ import {
   type IdleEvidenceSource,
 } from './utils/idle-detector.js';
 import { ProgramStatusFramingStream } from './utils/program-status-parser.js';
-import { programStatusRelayLaunch } from './core/program-status-relay-launch.js';
+import { programStatusRelayLaunch, type ProgramStatusRelayLaunchReceipt } from './core/program-status-relay-launch.js';
 import { nativeStatusRelayAvailable } from './core/native-program-status-relay.js';
+import { captureNativeStatusRelayWitness } from './core/native-status-relay-witness.js';
+import { resolveTmuxSocketRoot } from './adapters/backend/tmux-socket-root.js';
+import type { NativeStatusRelayWitness } from './types.js';
 import {
   ANTIGRAVITY_PROGRAM_STATUS_BUSY_REFRESH_MAX_MS,
   applyAdapterSpawnEnv,
@@ -40411,8 +40414,12 @@ async function spawnCliBody(
     tmuxSocketName: persistentReattachBias(resolvedTmuxSessionProbe) ? resolvedTmuxSocketName : preferredTmuxSocket,
     // Only strict workers pin an absolute root. Persist it with the existing
     // target so daemon workerless probe/kill uses explicit -S on the SAME server.
-    tmuxSocketRoot: cfg.envPolicy?.mode === 'strict' && process.env.TMUX_TMPDIR && isAbsolute(process.env.TMUX_TMPDIR)
-      ? process.env.TMUX_TMPDIR : undefined,
+    tmuxSocketRoot: effectiveBackend === 'tmux' && cfg.cliId === 'claude-code'
+      && !cfg.adoptMode && !persistentReattachBias(resolvedTmuxSessionProbe)
+      && nativeStatusRelayAvailable() && process.env.BOTMUX_PROGRAM_STATUS_RELAY !== '0'
+      ? resolveTmuxSocketRoot(process.env, cfg.workingDir)
+      : cfg.envPolicy?.mode === 'strict' && process.env.TMUX_TMPDIR && isAbsolute(process.env.TMUX_TMPDIR)
+        ? process.env.TMUX_TMPDIR : undefined,
     zmxRecoveryStateDir: isolationRuntimeDataDir,
   });
   // Settle a reattach that rests on an indeterminate existence probe with one
@@ -44854,6 +44861,7 @@ async function spawnCliBody(
   // the candidate and proves the new key. The worker trusts cryptographic
   // proof, not a backend's prediction flag.
   let programStatusRelayPlanCleanup: (() => void) | undefined;
+  let programStatusRelayReceipt: ProgramStatusRelayLaunchReceipt | undefined;
   let programStatusRelayLaunched = false;
   let scopePayloadLauncherActive = false;
   try {
@@ -44917,6 +44925,7 @@ async function spawnCliBody(
         spawnBin = relayed.bin;
         spawnArgs = relayed.args;
         programStatusRelayPlanCleanup = relayed.cleanup;
+        programStatusRelayReceipt = relayed.receipt;
         programStatusRelayLaunched = true;
         if (nativeStatusRelayAvailable()) deferredNativeRelayOwnership = { generation: spawnGeneration };
         log('[program-status] launching CLI behind in-pane OSC 7501 relay');
@@ -45452,7 +45461,7 @@ async function spawnCliBody(
   // MARKER inference is unaffected (the launcher-pid marker is still a valid
   // ancestor of an in-CLI `botmux send`, and the env fallback covers it too).
   const applyResolvedCliPid = (realPid: number, label: string, launcherPid: number, expectedProcStart?: string,
-    statuslineReattach?: boolean): boolean => {
+    statuslineReattach?: boolean, nativeStatusRelayWitness?: NativeStatusRelayWitness): boolean => {
     if (expectedProcStart && readProcessStartIdentity(realPid) !== expectedProcStart) return false;
     const observed = backend as TmuxBackend | PtyBackend | ZellijBackend | ZmxBackend;
     const previousCliPid = observed.cliPid;
@@ -45463,8 +45472,8 @@ async function spawnCliBody(
     // module-level bridgeCliPid and re-points to the real CLI's jsonl.
     bridgeCliPid = realPid;
     if (typeof refreshActiveRuntimeContract === 'function') refreshActiveRuntimeContract();
-    const published = expectedProcStart || statuslineReattach
-      ? publishLocalProcessAttestation(realPid, undefined, { expectedCliProcStart: expectedProcStart, statuslineReattach })
+    const published = expectedProcStart || statuslineReattach || nativeStatusRelayWitness
+      ? publishLocalProcessAttestation(realPid, undefined, { expectedCliProcStart: expectedProcStart, statuslineReattach, nativeStatusRelayWitness })
       : publishLocalProcessAttestation(realPid);
     if (expectedProcStart && readProcessStartIdentity(realPid) !== expectedProcStart) {
       // The publisher refuses to substitute a replacement's birth. Roll back
@@ -45854,9 +45863,21 @@ async function spawnCliBody(
       if (!relayOwnership) { bindLaunchPayload(resolved, panePid); return true; }
       const payloadBirth = readProcessStartIdentity(resolved.pid);
       if (!payloadBirth || !paneStillCurrent() || deferredNativeRelayOwnership !== relayOwnership) return false;
+      // Only the receipt of this fresh managed creation can mint a durable
+      // witness. Existing or ambiguous panes keep the ordinary proof path.
+      const created = resolved.nativeRelay === 'verified' && !actuallyReattachedPersistent && !cfg.adoptMode
+        && programStatusRelayReceipt && backend instanceof TmuxPipeBackend
+        ? backend.getCreatedPaneIdentity() : undefined;
+      const witness = created?.panePid === panePid && programStatusRelayReceipt
+        ? captureNativeStatusRelayWitness(
+            { larkAppId: cfg.larkAppId, sessionId: cfg.sessionId, target: selectedBackend.persistentBackendTarget },
+            created, programStatusRelayReceipt,
+          )
+        : undefined;
+      if (!paneStillCurrent() || deferredNativeRelayOwnership !== relayOwnership) return false;
       relayOwnership.payloadPid = resolved.pid;
       applyResolvedCliPid(resolved.pid, resolved.layers.join(' → '), panePid, payloadBirth,
-        actuallyReattachedPersistent || cfg.adoptMode === true);
+        actuallyReattachedPersistent || cfg.adoptMode === true, witness);
       if (readProcessStartIdentity(resolved.pid) !== payloadBirth) {
         relayOwnership.payloadPid = undefined;
         return false;
@@ -53041,6 +53062,7 @@ function publishLocalProcessAttestation(
     publishRelayCapability?: boolean;
     republishTurnOrigin?: boolean;
     expectedCliProcStart?: string;
+    nativeStatusRelayWitness?: NativeStatusRelayWitness;
   } = {},
 ): boolean {
   if (typeof deferredNativeRelayOwnership !== 'undefined' && deferredNativeRelayOwnership.generation === cliSpawnGeneration
@@ -53157,6 +53179,7 @@ function publishLocalProcessAttestation(
     cliSpawnGeneration,
     ...(statuslineLaunchGen ? { statuslineLaunchGen } : {}),
     ...(opts.statuslineReattach ? { statuslineReattach: true } : {}),
+    ...(cliPid && cliProcStart && opts.nativeStatusRelayWitness ? { nativeStatusRelayWitness: opts.nativeStatusRelayWitness } : {}),
     ...(enginePid ? { enginePid } : {}),
     ...(engineProcStart ? { engineProcStart } : {}),
   });

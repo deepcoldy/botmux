@@ -117,27 +117,38 @@ function resolveRelayEntry(): { command: string; args: string[] } | null {
  * launch that never reached the relay (spawn failure, reattach instead of a
  * fresh pane); it is a no-op once the relay has consumed it.
  */
+export interface ProgramStatusRelayLaunchReceipt {
+  launchPlanDigest: string;
+  launchNonceDigest: string;
+}
+
 export function programStatusRelayLaunch(
   bin: string,
   args: string[],
   planRoot: string = tmpdir(),
-): { bin: string; args: string[]; cleanup: () => void } | null {
+): { bin: string; args: string[]; cleanup: () => void; receipt: ProgramStatusRelayLaunchReceipt } | null {
   const entry = resolveRelayEntry();
   if (!entry) return null;
   const dir = mkdtempSync(join(planRoot, PLAN_DIR_PREFIX));
   const planPath = join(dir, PLAN_FILE);
   const plan: ProgramStatusRelayPlan = { bin, args };
   const raw = JSON.stringify(plan);
+  const launchPlanDigest = planDigest(raw);
   writeFileSync(planPath, raw, { mode: 0o600 });
   return {
     bin: '/bin/sh',
-    args: ['-c', PARK_LOADER_ENV_SCRIPT, 'botmux-program-status-relay', entry.command, ...entry.args, planDigest(raw), planPath],
+    args: ['-c', PARK_LOADER_ENV_SCRIPT, 'botmux-program-status-relay', entry.command, ...entry.args, launchPlanDigest, planPath],
     cleanup: () => { rmSync(dir, { recursive: true, force: true }); },
+    receipt: { launchPlanDigest, launchNonceDigest: programStatusRelayLaunchNonceDigest(planPath) },
   };
 }
 
 function planDigest(raw: string): string {
   return createHash('sha256').update(raw, 'utf8').digest('hex');
+}
+
+export function programStatusRelayLaunchNonceDigest(planPath: string): string {
+  return planDigest(planPath);
 }
 
 /** Read and delete the plan file written by {@link programStatusRelayLaunch},

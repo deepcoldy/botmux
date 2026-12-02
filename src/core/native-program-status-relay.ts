@@ -3,7 +3,7 @@ import { closeSync, existsSync, fchmodSync, fstatSync, openSync, readFileSync, r
 import { createRequire } from 'node:module';
 import { isatty } from 'node:tty';
 import { procStatStartTime } from '../utils/proc-stat.js';
-import { isCurrentNativeRelayArgv, nativeRelayArgv, NATIVE_RELAY_ARGV0, type ProgramStatusRelayPlan } from './program-status-relay-launch.js';
+import { isCurrentNativeRelayArgv, nativeRelayArgv, NATIVE_RELAY_ARGV0, programStatusRelayLaunchNonceDigest, type ProgramStatusRelayPlan } from './program-status-relay-launch.js';
 import { nativeStatusRelayAsset } from './program-status-native-asset.js';
 import { isStandaloneBinary } from './self-spawn.js';
 
@@ -182,6 +182,7 @@ export interface NativeStatusRelayImageIdentity {
   inode: string;
   sha256: string;
   launchPlanDigest: string;
+  launchNonceDigest: string;
 }
 
 /** Read the mapping and birth together. This is kernel evidence about one
@@ -214,6 +215,7 @@ export function readNativeStatusRelayImageIdentity(pid: number): NativeStatusRel
       inode: loaded.ino.toString(),
       sha256: digest,
       launchPlanDigest: argv[2],
+      launchNonceDigest: programStatusRelayLaunchNonceDigest(argv[3]),
     };
   } catch { return undefined; }
   finally { if (fd >= 0) closeSync(fd); }
@@ -222,5 +224,9 @@ export function readNativeStatusRelayImageIdentity(pid: number): NativeStatusRel
 /** The existing worker accepts the exact helper from this build. */
 export function isNativeStatusRelayProcess(pid: number): boolean {
   return nativeStatusRelayAsset !== undefined
-    && readNativeStatusRelayImageIdentity(pid)?.sha256 === nativeStatusRelayAsset.sha256;
+    && isCurrentNativeStatusRelayImage(readNativeStatusRelayImageIdentity(pid));
+}
+
+export function isCurrentNativeStatusRelayImage(identity: NativeStatusRelayImageIdentity | undefined): boolean {
+  return nativeStatusRelayAsset !== undefined && identity?.sha256 === nativeStatusRelayAsset.sha256;
 }

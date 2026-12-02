@@ -1,0 +1,99 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import type { NativeStatusRelayWitness } from '../src/types.js';
+import { isCurrentNativeStatusRelayImage, readNativeStatusRelayImageIdentity } from '../src/core/native-program-status-relay.js';
+import { readLinuxBootIdentity, readProcessStartIdentity } from '../src/utils/process-identity.js';
+import {
+  captureNativeStatusRelayWitness,
+  nativeStatusRelayWitnessMatchesTarget,
+  nativeStatusRelayWitnessSocket,
+  verifyNativeStatusRelayWitness,
+} from '../src/core/native-status-relay-witness.js';
+
+vi.mock('node:child_process', async importOriginal => ({
+  ...(await importOriginal<typeof import('node:child_process')>()),
+  execFileSync: vi.fn(),
+}));
+vi.mock('../src/utils/process-identity.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('../src/utils/process-identity.js')>()),
+  readLinuxBootIdentity: vi.fn(),
+  readProcessStartIdentity: vi.fn(),
+  isLinuxZombie: vi.fn(() => false),
+}));
+vi.mock('../src/core/native-program-status-relay.js', () => ({
+  readNativeStatusRelayImageIdentity: vi.fn(),
+  isCurrentNativeStatusRelayImage: vi.fn(),
+}));
+
+const owner = {
+  larkAppId: 'fixture-bot',
+  sessionId: 'fixture-session',
+  target: { backendType: 'tmux' as const, sessionName: 'bmx-fixture', socketName: 'fixture', socketRoot: '/tmp' },
+};
+const bootId = '12ab0000-0000-0000-0000-000000000000';
+const created = { serverPid: 112, sessionId: '$5', paneId: '%7', panePid: 114 };
+const relay: NativeStatusRelayWitness['relay'] = {
+  pid: created.panePid, startTicks: '991', device: '1', inode: '43232',
+  sha256: 'a'.repeat(64), launchPlanDigest: 'b'.repeat(64), launchNonceDigest: 'c'.repeat(64),
+};
+
+function durable(): NativeStatusRelayWitness {
+  const socketPath = nativeStatusRelayWitnessSocket(owner.target);
+  if (!socketPath) throw new Error('Missing fixture socket');
+  return {
+    version: 1, larkAppId: owner.larkAppId, sessionId: owner.sessionId, bootId, relay,
+    route: { socketPath, sessionName: owner.target.sessionName, sessionId: '$5', paneId: '%7', serverPid: 112, serverStartTicks: '986' },
+  };
+}
+
+function answer(witness: NativeStatusRelayWitness, overrides: unknown[] = []): string {
+  const { route } = witness;
+  return [0, relay.pid, route.paneId, route.serverPid, route.sessionId, route.sessionName, route.socketPath]
+    .map((field, index) => overrides[index] ?? field).join('\t') + '\n';
+}
+
+beforeEach(() => {
+  vi.resetAllMocks();
+  vi.mocked(readLinuxBootIdentity).mockReturnValue(bootId);
+  vi.mocked(readProcessStartIdentity).mockImplementation(pid => pid === 112 ? '986' : pid === 114 ? '991' : undefined);
+  vi.mocked(readNativeStatusRelayImageIdentity).mockReturnValue(relay);
+  vi.mocked(isCurrentNativeStatusRelayImage).mockReturnValue(true);
+  vi.mocked(execFileSync).mockReturnValue(answer(durable()));
+});
+
+describe('native relay witness', () => {
+  it('captures only the exact initial tmux pane and generated plan nonce', () => {
+    expect(captureNativeStatusRelayWitness(owner, created, relay)).toEqual(durable());
+    expect(captureNativeStatusRelayWitness(owner, created, { ...relay, launchNonceDigest: 'd'.repeat(64) })).toBeUndefined();
+    expect(captureNativeStatusRelayWitness(owner, { ...created, paneId: '%8' }, relay)).toBeUndefined();
+    vi.mocked(isCurrentNativeStatusRelayImage).mockReturnValue(false);
+    expect(captureNativeStatusRelayWitness(owner, created, relay)).toBeUndefined();
+  });
+
+  it('uses the frozen absolute socket and exact pane to verify a prior image', () => {
+    const witness = durable();
+    vi.mocked(isCurrentNativeStatusRelayImage).mockReturnValue(false);
+    expect(verifyNativeStatusRelayWitness(witness, owner)).toBe(true);
+    expect(execFileSync).toHaveBeenCalledWith(
+      'tmux', ['-S', witness.route.socketPath, 'display-message', '-p', '-t', '%7', expect.any(String)], expect.any(Object),
+    );
+    vi.mocked(execFileSync).mockReturnValue(answer(witness, [0, 888]));
+    expect(verifyNativeStatusRelayWitness(witness, owner)).toBe(false);
+    vi.mocked(execFileSync).mockReturnValue(answer(witness));
+    vi.mocked(readNativeStatusRelayImageIdentity).mockReturnValue({ ...relay, inode: '555' });
+    expect(verifyNativeStatusRelayWitness(witness, owner)).toBe(false);
+  });
+
+  it('refuses an unavailable route, reboot, stale birth, wrong owner or extra data', () => {
+    const witness = durable();
+    expect(nativeStatusRelayWitnessMatchesTarget({ ...witness, command: 'unrelated' }, owner)).toBe(false);
+    expect(nativeStatusRelayWitnessMatchesTarget(witness, { ...owner, sessionId: 'different' })).toBe(false);
+    expect(nativeStatusRelayWitnessMatchesTarget(witness, { ...owner, target: { ...owner.target, socketName: 'other' } })).toBe(false);
+    vi.mocked(execFileSync).mockReturnValue(answer(witness, ['', '', '', 112, '', '', witness.route.socketPath]));
+    expect(verifyNativeStatusRelayWitness(witness, owner)).toBe(false);
+    vi.mocked(execFileSync).mockReturnValue(answer(witness));
+    expect(verifyNativeStatusRelayWitness({ ...witness, bootId: '11110000-0000-0000-0000-000000000000' }, owner)).toBe(false);
+    vi.mocked(readProcessStartIdentity).mockReturnValue('29292');
+    expect(verifyNativeStatusRelayWitness(witness, owner)).toBe(false);
+  });
+});
