@@ -31,10 +31,10 @@ function cardResources(card: string): Set<string> {
   return resources;
 }
 export function protectedResultProfileAvailable(input: {
-  enabled: boolean; withholdCredentials: boolean; sandboxMode?: string;
+  enabled: boolean; sandboxMode?: string;
   managedBinding: boolean; platform: NodeJS.Platform;
 }): boolean {
-  return input.enabled && input.withholdCredentials && input.managedBinding
+  return input.enabled && input.managedBinding
     && input.sandboxMode === 'oncall'
     && ['darwin', 'linux'].includes(input.platform);
 }

@@ -32,11 +32,11 @@ function fixture(options: ConstructorParameters<typeof ProtectedResultStore>[1] 
 afterEach(() => { vi.useRealTimers(); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 
 describe('protected plugin result delivery', () => {
-  it('only advertises protection for an explicitly isolated managed local session', () => {
-    const input = { enabled: true, withholdCredentials: true, managedBinding: true, sandboxMode: 'oncall', platform: 'linux' as const };
+  it('only advertises result delivery for an oncall managed local session without requiring credential withholding', () => {
+    const input = { enabled: true, managedBinding: true, sandboxMode: 'oncall', platform: 'linux' as const };
     expect(protectedResultProfileAvailable(input)).toBe(true);
     expect(protectedResultProfileAvailable({ ...input, platform: 'darwin' })).toBe(true);
-    for (const change of [{ enabled: false }, { withholdCredentials: false }, { managedBinding: false },
+    for (const change of [{ enabled: false }, { managedBinding: false },
       { sandboxMode: 'off' }, { sandboxMode: 'scratch' }, { platform: 'win32' as const }]) {
       expect(protectedResultProfileAvailable({ ...input, ...change })).toBe(false);
     }

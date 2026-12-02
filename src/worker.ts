@@ -3728,7 +3728,6 @@ async function startAndRecordSessionMcpGatewayHost(sessionId: string): Promise<v
       resultEgressPolicy: protectedResultEgressPolicy(true, lastInitConfig.protectedResultTools),
       protectedResultDeliveryAvailable: () => protectedResultProfileAvailable({
         enabled: lastInitConfig?.protectedResults === true,
-        withholdCredentials: lastInitConfig?.sandboxWithholdBotSecret === true,
         sandboxMode: lastResolvedSandboxMode,
         managedBinding: !!lastInitConfig && usesLarkToolBinding(lastInitConfig, config.session.dataDir, isWorkflowWorker()),
         platform: process.platform,

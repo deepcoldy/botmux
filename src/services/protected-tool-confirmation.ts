@@ -58,7 +58,7 @@ export function captureProtectedToolAuthority(input: {
     || ds.session.scope === 'thread' && !ds.session.rootMessageId
     || ds.session.status !== 'active' || !ds.worker || ds.worker.killed || ds.worker.exitCode !== null
     || !ds.worker.connected || ds.session.vcMeetingReceiver || ds.initConfig?.protectedResults !== true
-    || ds.initConfig.sandboxWithholdBotSecret !== true || !protectedPolicy()) return undefined;
+    || !protectedPolicy()) return undefined;
   const runtime = runtimeSnapshot(ds, policy);
   if (!runtime) return undefined;
   const worker = ds.worker, generation = ds.workerGeneration, originSnapshot = JSON.stringify(origin);
@@ -73,7 +73,7 @@ export function captureProtectedToolAuthority(input: {
     && JSON.stringify(ds.managedTurnOrigin) === originSnapshot && JSON.stringify(input.getPolicy()) === policySnapshot
     && runtimeSnapshot(ds, input.getPolicy()) === runtime
     && protectedPolicy() && ds.initConfig === initConfig && initConfig.protectedResults === true
-    && initConfig.sandboxWithholdBotSecret === true && destination() === destinationSnapshot };
+    && destination() === destinationSnapshot };
 }
 
 /** Host-derived actor and an in-process Ask result are the only authorities.

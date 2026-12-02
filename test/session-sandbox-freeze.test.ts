@@ -90,12 +90,12 @@ describe('freezeSessionSandboxDecision', () => {
     const cfg = botCfg({ sandbox: true, protectedResults: true });
     freezeSessionSandboxDecision(ds, cfg);
     expect(ds.session.protectedResults).toBe(true);
-    expect(ds.session.sandboxWithholdBotSecret).toBe(true);
+    expect(ds.session.sandboxWithholdBotSecret).toBeUndefined();
     cfg.protectedResults = false;
     cfg.sandbox = false;
     freezeSessionSandboxDecision(ds, cfg);
     expect(ds.session.protectedResults).toBe(true);
-    expect(ds.session.sandboxWithholdBotSecret).toBe(true);
+    expect(ds.session.sandboxWithholdBotSecret).toBeUndefined();
     expect(ds.session.sandbox).toBe(true);
   });
 
@@ -111,6 +111,16 @@ describe('freezeSessionSandboxDecision', () => {
     expect(ds.session.sandboxReadonlyPaths).toEqual(['/ro']);
     expect(mocks.updateSession).toHaveBeenCalledTimes(1);
     expect(mocks.updateSession).toHaveBeenCalledWith(ds.session);
+  });
+
+  it('does not clear withholding already frozen on a protected session', () => {
+    const ds = makeSession();
+    ds.session.sandbox = true;
+    ds.session.protectedResults = true;
+    ds.session.sandboxWithholdBotSecret = true;
+    freezeSessionSandboxDecision(ds, botCfg({ sandbox: true, protectedResults: true }), { resume: true });
+    expect(ds.session.sandboxWithholdBotSecret).toBe(true);
+    expect(mocks.updateSession).not.toHaveBeenCalled();
   });
 
   it('records sandboxWithholdBotSecret for the file sandbox only, and keeps it frozen', () => {

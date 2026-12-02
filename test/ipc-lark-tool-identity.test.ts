@@ -8,6 +8,7 @@ import * as workerPool from '../src/core/worker-pool.js';
 import * as bots from '../src/bot-registry.js';
 import * as identities from '../src/im/lark/identity-cache.js';
 import * as tokens from '../src/utils/user-token.js';
+import * as sessionStore from '../src/services/session-store.js';
 import * as larkClient from '../src/im/lark/client.js';
 import { parseTriggerUserAuthConfig, type TriggerUserAuthCredentialSourceConfig } from '../src/services/trigger-user-auth.js';
 import * as bytedcliAuth from '../src/services/bytedcli-auth.js';
@@ -97,6 +98,30 @@ function useRunAsTurn(allowedUsers: string[]) {
   return botConfig;
 }
 describe('session application identity route', () => {
+  it.each([
+    [{}, undefined, 200], [{ sandboxWithholdBotSecret: true }, true, 403], [{ assistantMode: true }, true, 403],
+  ])('keeps loader-derived protected-result credentials separate from explicit withholding: %j', async (extra, expectedWithhold, botStatus) => {
+    const filename = join(dir, 'protected-bots.json');
+    writeFileSync(filename, JSON.stringify([{ larkAppId: 'cli_bound', larkAppSecret: 'bound-secret',
+      sandbox: true, protectedResults: true, ...extra }]));
+    vi.stubEnv('BOTS_CONFIG', filename);
+    let loaded: bots.BotConfig;
+    try { loaded = bots.loadBotConfigs()[0]; } finally { vi.unstubAllEnvs(); }
+    expect(loaded.protectedResults).toBe(true);
+    expect(loaded.sandboxWithholdBotSecret).toBe(expectedWithhold);
+    vi.spyOn(sessionStore, 'updateSession').mockImplementation(() => {});
+    workerPool.freezeSessionSandboxDecision(session, loaded);
+    expect(session.session.protectedResults).toBe(true);
+    expect(session.session.sandboxWithholdBotSecret).toBe(expectedWithhold);
+    vi.mocked(bots.getBot).mockReturnValue({ config: loaded } as any);
+    const bot = await request('bot');
+    expect(bot.status).toBe(botStatus);
+    if (botStatus === 200) expect(await bot.json()).toMatchObject({ credential: 'bound-bot-token' });
+    else expect(await bot.text()).not.toContain('bound-bot-token');
+    const user = await request('user');
+    expect(user.status).toBe(200);
+    expect(await user.json()).toMatchObject({ credential: 'bound-user-token' });
+  });
   describe.skipIf(process.platform !== 'linux')('machine user credential bridge', () => {
     let fixture: ReturnType<typeof machineLarkFixture>;
     beforeEach(() => {

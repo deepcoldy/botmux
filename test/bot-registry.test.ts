@@ -2324,6 +2324,18 @@ describe('loadBotConfigs', () => {
     expect(mod.loadBotConfigs()[0]).toMatchObject({ protectedResults: true, protectedResultTools: tools });
   });
 
+  it.each([
+    [{}, undefined], [{ sandboxWithholdBotSecret: false }, undefined],
+    [{ sandboxWithholdBotSecret: true }, true], [{ assistantMode: true }, true],
+  ])('does not derive credential withholding from protected results: %j', (extra, expected) => {
+    process.env.BOTS_CONFIG = '/tmp/bots.json'; fsMock.existsSync.mockReturnValue(true);
+    fsMock.readFileSync.mockReturnValue(JSON.stringify([{ larkAppId: 'cli_protected', larkAppSecret: 'secret',
+      sandbox: true, protectedResults: true, ...extra }]));
+    const loaded = mod.loadBotConfigs()[0];
+    expect(loaded.protectedResults).toBe(true);
+    expect(loaded.sandboxWithholdBotSecret).toBe(expected);
+  });
+
   it('compatibly ignores legacy envelopeInjection for the indexed daemon slot', () => {
     process.env.BOTS_CONFIG = '/tmp/bots.json';
     fsMock.existsSync.mockReturnValue(true);

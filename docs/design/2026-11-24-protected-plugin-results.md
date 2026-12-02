@@ -19,6 +19,10 @@ botmux 自有读取入口的遮蔽，不保证阻止持有飞书凭据的模型�
 并要求本地 macOS/Linux 文件沙箱和托管工具绑定。此开关不额外改变原生
 飞书凭据流程，不接管 `lark-cli`，不引入命令白名单。botmux 自有
 history/quoted/事件入口继续遮蔽，查询结果状态工具只返回统一回执。
+结果投递能力不再要求凭据隐藏，但仍要求 oncall 沙箱和托管绑定；显式
+`sandboxWithholdBotSecret` 与 `assistantMode` 的原有身份限制独立保留。
+旧会话已冻结的隐藏策略不自动清除，因为无法区分用户显式配置和旧版自动派生；
+应使用新建会话验证新策略。
 应从新建干净会话启用，不支持把已泄露的上下文通过热更新变成隔离上下文。
 Windows、scratch/off、远程/未托管或 workflow 会话不提供该能力，插件必须在查数前检查
 `result_delivery_receipt_only_v1`，不可退回把正文传给模型的旧交付方式。

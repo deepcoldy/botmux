@@ -279,6 +279,10 @@ describe('sandboxWithholdsBotSecret (one decision for every freeze / snapshot pa
   it.each([
     [{ sandbox: 'oncall', sandboxWithholdBotSecret: true }, undefined, true],
     [{ sandbox: true, sandboxWithholdBotSecret: true }, undefined, true],
+    [{ sandbox: true, protectedResults: true }, undefined, false],
+    [{ sandbox: 'oncall', protectedResults: true, sandboxWithholdBotSecret: false }, undefined, false],
+    [{ sandbox: true, protectedResults: true, sandboxWithholdBotSecret: true }, undefined, true],
+    [{ sandbox: true, protectedResults: true, assistantMode: true }, undefined, true],
     [{ sandboxWithholdBotSecret: true }, '1', true],
     [{ sandbox: false, sandboxWithholdBotSecret: true }, 'oncall', true],
     [{ sandbox: 'scratch', sandboxWithholdBotSecret: true }, undefined, false],
