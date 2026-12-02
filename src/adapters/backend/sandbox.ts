@@ -2041,7 +2041,7 @@ export function validateRelayRequest(
   // chat and refuses it unless it equals the validated target chat
   // (dispatch_chat_mismatch), then applies that chat's dispatch policy. At most
   // one root, so the request cannot mean different things on either side.
-  const dispatchValueFlags = new Set(['--title', '--bot-app', '--chat-id', '--into', '--delegate', '--no-delegate', '--kind', '--task-id', '--task-url']);
+  const dispatchValueFlags = new Set(['--title', '--bot-app', '--chat-id', '--into', '--delegate', '--no-delegate', '--kind', '--task-id', '--task-url', '--session-mode', '--result-delivery']);
   let dispatchIntoSeen = false;
   const sendRoutingSeen = new Set<string>();
   for (let i = 0; i < rawFlags.length; i++) {
@@ -2070,6 +2070,13 @@ export function validateRelayRequest(
       // write. Same https normalisation as the card (safeRequirementUrl).
       if (f === '--kind' && v !== 'task' && v !== 'review') {
         return { ok: false, error: 'dispatch --kind must be task or review' };
+      }
+      if (f === '--session-mode' && v !== 'resume' && v !== 'fresh') {
+        return { ok: false, error: 'dispatch --session-mode must be resume or fresh' };
+      }
+      if (f === '--result-delivery'
+        && !['relay', 'publish', 'publish-and-relay', 'reply'].includes(v)) {
+        return { ok: false, error: 'dispatch --result-delivery must be relay|publish|publish-and-relay|reply' };
       }
       if (f === '--task-url' && !safeRequirementUrl(v)) {
         return { ok: false, error: 'dispatch --task-url must be an https URL' };

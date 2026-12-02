@@ -11,7 +11,9 @@ it('delegates only mixed-mode push to its credential-free client and preserves g
   const root = mkdtempSync(join(tmpdir(), 'strict-git-push-'));
   try {
     const wrapper = join(root, 'git');
-    writeFileSync(wrapper, renderGitCommitWrapper('/bin/echo', undefined, true, ['/bin/echo', 'broker']), { mode: 0o700 });
+    // Merge adaptation: renderGitCommitWrapper's third parameter is the #4055
+    // webhook config; the #4040 mixed-mode refusePush/pushClient follow it.
+    writeFileSync(wrapper, renderGitCommitWrapper('/bin/echo', undefined, undefined, true, ['/bin/echo', 'broker']), { mode: 0o700 });
     const push = spawnSync(wrapper, ['-C', root, 'push', '-u', 'origin', 'HEAD:topic/test'], { encoding: 'utf8' });
     expect(push.status).toBe(0); expect(push.stdout.trim()).toBe(`broker -C ${root} push -u origin HEAD:topic/test`);
     expect(spawnSync(wrapper, ['status'], { encoding: 'utf8' }).stdout.trim()).toBe('status');

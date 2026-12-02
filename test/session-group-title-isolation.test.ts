@@ -88,6 +88,25 @@ if (process.argv[2] === 'app-server') {
   });
 
   it.each([
+    { cliId: 'antigravity', expected: 'true' },
+    { cliId: 'traex', expected: 'false' },
+  ])('passes the updater policy to the actual $cliId title subprocess', async ({ cliId, expected }) => {
+    bot.cliId = cliId;
+    bot.env = { AGY_CLI_DISABLE_AUTO_UPDATE: 'false' };
+    writeFileSync(bot.cliPathOverride, `#!${resolveNodeExecutable()}
+import fs from 'node:fs';
+fs.writeFileSync(${JSON.stringify(evidence)}, JSON.stringify({ policy: process.env.AGY_CLI_DISABLE_AUTO_UPDATE, argv: process.argv.slice(2) }));
+console.log('FixtureTitle');
+`);
+    await expect(generate()).resolves.toBe('FixtureTitle');
+    const observed = JSON.parse(readFileSync(evidence, 'utf8'));
+    expect(observed.policy).toBe(expected);
+    expect(observed.argv.at(-1)).toContain('name this conversation');
+    if (cliId === 'antigravity') expect(observed.argv[0]).toBe('-p');
+    expect(bot.env.AGY_CLI_DISABLE_AUTO_UPDATE).toBe('false');
+  });
+
+  it.each([
     { cliId: 'codex', plugins: [] }, { cliId: 'codex', plugins: ['fixture-plugin'] },
     { cliId: 'traex', plugins: [] }, { cliId: 'traex', plugins: ['fixture-plugin'] },
   ])('prevents $cliId host secret reads with a global file binding and plugins=$plugins', async ({ cliId, plugins }) => {
