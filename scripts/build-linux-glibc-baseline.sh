@@ -151,6 +151,7 @@ docker run --rm \
       # loose helper in the build directory.
       rm "$helper"
       bun scripts/fenced-run.ts -- node scripts/smoke-native-status-relay.mjs "dist-bin/$OUTPUT_NAME" "$relay_sha"
+      bun scripts/fenced-run.ts -- python3 scripts/smoke-native-status-relay-late-hup.py "dist-bin/$OUTPUT_NAME"
     fi
     cp "dist-bin/$OUTPUT_NAME" "/out/$OUTPUT_NAME"
     chown "$HOST_UID:$HOST_GID" "/out/$OUTPUT_NAME" 2>/dev/null || true

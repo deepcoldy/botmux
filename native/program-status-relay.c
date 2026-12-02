@@ -208,7 +208,10 @@ static void send_child_signal(pid_t child, int master, int sig) {
         return;
     }
     pid_t foreground = tcgetpgrp(master);
-    if (foreground > 1 && foreground != child && foreground != getpgrp()) kill(-foreground, sig);
+    // The inner PTY can still report a departed foreground group. Only
+    // signal a distinct group with a visible leader in this CLI's session.
+    if (foreground > 1 && foreground != child
+        && getsid(foreground) == child && getpgid(foreground) == foreground) kill(-foreground, sig);
     if (kill(-child, sig) < 0 && errno == ESRCH) kill(child, sig);
 }
 
@@ -370,7 +373,7 @@ int main(int argc, char **argv) {
     int out_flags = has_inner ? fcntl(fd_out, F_GETFL) : -1;
     int master_flags = has_inner ? fcntl(master, F_GETFL) : -1;
     bool pane_gone = false, master_done = !has_inner, barrier = false;
-    bool reaped = false;
+    bool child_exited = false;
     int status = 0;
     int64_t held_until = 0, kill_at = 0, abort_at = 0, drain_until = 0;
     Queue frames = {0}, to_pane = {0}, to_cli = {0};
@@ -389,38 +392,35 @@ int main(int argc, char **argv) {
             size = pane_size();
             ioctl(master, TIOCSWINSZ, &size);
         }
-        if (!reaped) for (size_t i = 2; i < sizeof watched / sizeof watched[0]; ++i) {
+        for (size_t i = 2; i < sizeof watched / sizeof watched[0]; ++i) {
             if (signals & (1 << i)) begin_shutdown(child, master, watched[i], &kill_at);
         }
-        if (!reaped) {
+        if (!child_exited) {
             siginfo_t info = {0};
             if (waitid(P_PID, (id_t)child, &info, WEXITED | WNOHANG | WNOWAIT) == 0 && info.si_pid == child) {
-                // Kill remaining jobs on a closed pane before reaping the
-                // leader, whose pid still pins the original process group.
-                if (kill_at || abort_at || pane_gone) send_child_signal(child, master, SIGKILL);
-                if (waitpid(child, &status, WNOHANG) == child) {
-                    reaped = true;
-                    drain_until = now_ms() + 1000;
-                }
+                // Keep the leader's PID pinned until the output drain ends.
+                // A pane close during the drain can still own live jobs.
+                child_exited = true;
+                drain_until = now_ms() + 1000;
             }
         }
         int64_t now = now_ms();
-        if (kill_at && now >= kill_at && !reaped) {
+        if (kill_at && now >= kill_at && !child_exited) {
             send_child_signal(child, master, SIGKILL);
             kill_at = 0;
             abort_at = now + 2000;
         }
-        if (abort_at && now >= abort_at && !reaped) break;
-        if (reaped && (pane_gone || now >= drain_until || (master_done && !available(&frames) && !available(&to_pane)))) break;
+        if (abort_at && now >= abort_at && !child_exited) break;
+        if (child_exited && (pane_gone || now >= drain_until || (master_done && !available(&frames) && !available(&to_pane)))) break;
 
-        if (!pane_gone && (!barrier || !available(&to_cli) || master_done || reaped)) {
-            barrier = scan(&frames, &to_pane, &to_cli, master_done || (held_until && now >= held_until), !master_done && !reaped, &held_until);
+        if (!pane_gone && (!barrier || !available(&to_cli) || master_done || child_exited)) {
+            barrier = scan(&frames, &to_pane, &to_cli, master_done || (held_until && now >= held_until), !master_done && !child_exited, &held_until);
         }
-        short in_events = !pane_gone && !master_done && !reaped && !barrier && room(&to_cli) ? POLLIN : 0;
+        short in_events = !pane_gone && !master_done && !child_exited && !barrier && room(&to_cli) ? POLLIN : 0;
         short out_events = !pane_gone && available(&to_pane) ? POLLOUT : 0;
         short master_events = 0;
-        if (!master_done && ((!pane_gone && !barrier && room(&frames)) || (pane_gone && !reaped))) master_events |= POLLIN;
-        if (!master_done && !reaped && available(&to_cli)) master_events |= POLLOUT;
+        if (!master_done && ((!pane_gone && !barrier && room(&frames)) || (pane_gone && !child_exited))) master_events |= POLLIN;
+        if (!master_done && !child_exited && available(&to_cli)) master_events |= POLLOUT;
         struct pollfd fds[] = {
             {pipes[0], POLLIN, 0},
             {in_events ? fd_in : -1, in_events, 0},
@@ -428,7 +428,7 @@ int main(int argc, char **argv) {
             {master_events ? master : -1, master_events, 0},
         };
         int ms = -1;
-        int64_t deadlines[] = { held_until, reaped ? drain_until : kill_at, reaped ? 0 : abort_at };
+        int64_t deadlines[] = { held_until, child_exited ? drain_until : kill_at, child_exited ? 0 : abort_at };
         for (size_t i = 0; i < sizeof deadlines / sizeof deadlines[0]; ++i) {
             if (!deadlines[i]) continue;
             int64_t remaining = deadlines[i] - now;
@@ -438,12 +438,12 @@ int main(int argc, char **argv) {
         if (poll(fds, 4, ms) < 0) {
             if (errno == EINTR) continue;
             pane_gone = true;
-            if (!reaped) begin_shutdown(child, master, SIGHUP, &kill_at);
+            if (!child_exited) begin_shutdown(child, master, SIGHUP, &kill_at);
         }
         if ((fds[1].revents && read_queue(fd_in, &to_cli) < 0)
             || (fds[2].revents && write_queue(fd_out, &to_pane) < 0)) {
             pane_gone = true;
-            if (!reaped) begin_shutdown(child, master, SIGHUP, &kill_at);
+            if (!child_exited) begin_shutdown(child, master, SIGHUP, &kill_at);
         }
         if ((fds[3].revents & POLLOUT) && write_queue(master, &to_cli) < 0) master_done = true;
         if (fds[3].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
@@ -452,6 +452,16 @@ int main(int argc, char **argv) {
             if (got < 0) master_done = true;
             if (got > 0) held_until = 0;
         }
+    }
+    bool reaped = false;
+    if (child_exited) {
+        // Check the last drain iteration's signals before releasing the group
+        // leader. Normal exits keep the existing behavior for background jobs.
+        int signals = collect_signals(&watched_mask, pipes[0]);
+        if (kill_at || abort_at || pane_gone || (signals >> 2)) send_child_signal(child, master, SIGKILL);
+        pid_t waited;
+        do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+        reaped = waited == child;
     }
     if (has_inner) close(master);
     if (in_flags >= 0) fcntl(fd_in, F_SETFL, in_flags);
