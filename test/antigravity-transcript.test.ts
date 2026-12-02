@@ -2902,6 +2902,8 @@ describe('Antigravity preempted one-shot schedule timer settlement', () => {
     { label: 'in-order PLANNER -> RUNNING -> DAEMON_MSG', order: 'in-order' as const },
     { label: 'out-of-order PLANNER -> DAEMON_MSG -> RUNNING', order: 'planner-msg-running' as const },
     { label: 'out-of-order RUNNING -> DAEMON_MSG -> PLANNER', order: 'running-msg-planner' as const },
+    { label: 'out-of-order DAEMON_MSG -> PLANNER -> RUNNING (signal buffered before timer correlation exists)', order: 'msg-planner-running' as const },
+    { label: 'out-of-order DAEMON_MSG -> RUNNING -> PLANNER (signal buffered before timer correlation exists)', order: 'msg-running-planner' as const },
   ])('preempts schedule(any) on high-priority ignored-daemon [Message] ($label)', ({ order }) => {
     const daemonId = `${convId}/task-2`;
     const timerId = `${convId}/task-196`;
@@ -2915,7 +2917,11 @@ describe('Antigravity preempted one-shot schedule timer settlement', () => {
       ? [plannerTimer, runningTimer, daemonWake]
       : order === 'planner-msg-running'
         ? [plannerTimer, daemonWake, runningTimer]
-        : [runningTimer, daemonWake, plannerTimer];
+        : order === 'running-msg-planner'
+          ? [runningTimer, daemonWake, plannerTimer]
+          : order === 'msg-planner-running'
+            ? [daemonWake, plannerTimer, runningTimer]
+            : [daemonWake, runningTimer, plannerTimer];
 
     const records = [
       userRec(0, 'daemon wakes timer', 0),

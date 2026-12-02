@@ -740,22 +740,6 @@ function cloneTimerLaunchHint(hint: AntigravityTimerLaunchHint): AntigravityTime
   };
 }
 
-function hasUnresolvedTimerCorrelation(
-  runs: readonly AntigravityTaskRun[] | undefined,
-  batches: readonly AntigravityToolCallBatch[] | undefined,
-  timerHints: readonly AntigravityTimerLaunchHint[] | undefined,
-): boolean {
-  if (timerHints?.some(hint => hint.stepIndex !== undefined)) return true;
-  return runs?.some(run =>
-    !!run.taskId
-    && !run.timerCondition
-    && run.runningStep !== undefined
-    && run.timerTaskKind !== 'cron'
-    && run.timerTaskKind !== 'other'
-    && !batchForRunningStep(batches, run.runningStep),
-  ) === true;
-}
-
 function commandState(state: AntigravityTranscriptState | undefined): AntigravityTranscriptState {
   const pendingTaskIds = state?.pendingTaskIds?.length ? [...state.pendingTaskIds] : undefined;
   const hasAnonymous = !!state?.hasPendingAnonymousTask;
@@ -1239,17 +1223,17 @@ function settlePreemptedTimers(
   return { state: next, settledCount: preemptedIds.length };
 }
 
+/** Buffer every valid waking `[Message]` observation for the turn. The buffer
+ *  exists precisely for physical write orders where the message lands before
+ *  the timer's PLANNER/RUNNING; whether a signal can settle a timer is decided
+ *  later by `isTimerPreemptedByMessage` (strict step order, sender/condition
+ *  match, self guard). The 64-entry cap keeps this bounded. */
 function recordPendingWakeupSignal(
   state: AntigravityTranscriptState,
   wakingSender: string | undefined,
   messageStep: number | undefined,
-  onlyIfUnresolved = false,
 ): AntigravityTranscriptState {
   if (!wakingSender || messageStep === undefined) return state;
-  if (onlyIfUnresolved
-    && !hasUnresolvedTimerCorrelation(state.taskRuns, state.toolCallBatches, state.pendingTimerHints)) {
-    return state;
-  }
   const nextSignals = upsertWakeupSignal(state.pendingWakeupSignals, wakingSender, messageStep);
   return replaceCommandState(state, commandState({
     ...state,
@@ -1950,12 +1934,12 @@ function foldRecord(
       && !state.pendingTaskIds?.length
       && state.hasPendingTask
       && state.pendingDaemonHints) {
-      return recordPendingWakeupSignal(state, wakingSender, step, true);
+      return recordPendingWakeupSignal(state, wakingSender, step);
     }
     if (ignoredDaemonCompletion) {
       const preempted = settlePreemptedTimers(state, wakingSender, step);
       if (preempted.settledCount === 0) {
-        return recordPendingWakeupSignal(state, wakingSender, step, true);
+        return recordPendingWakeupSignal(state, wakingSender, step);
       }
       const nextDaemonState = recordPendingWakeupSignal(preempted.state, wakingSender, step);
       return {
