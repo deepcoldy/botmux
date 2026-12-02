@@ -1444,6 +1444,8 @@ export interface StructuredBridgeDrainContext {
   adoptMode: boolean;
   /** Effective backend used to submit the session's input. */
   backendType?: BackendType;
+  /** The worker may have tagged managed raw-PTY Cursor inputs. */
+  cursorInputMarkers?: boolean;
   /** `state` returned by the previous drain; undefined right after attach/detach. */
   state: unknown;
   /** Release a provisionally held trailing final (drivers that hold one). */

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { decideQueuedReadyTransition } from '../src/core/queued-ready-transition.js';
 import { ClaudeModelRequestClock } from '../src/services/claude-transcript.js';
+import { CodexBridgeQueue, preStartAttributionLeaseRemainingMs } from '../src/services/codex-bridge-queue.js';
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
 import {
   isAntigravityIdleComposerScreen,
@@ -95,6 +96,8 @@ function harness(opts: {
 }
 
 describe('a prompt-ready edge that is not the turn boundary keeps the turn authority', () => {
+  afterEach(() => vi.restoreAllMocks());
+
   it('keeps it while background agents of the turn are still running', () => {
     const h = harness({ backgroundAgents: 1 });
     loadWorkerFunction('markPromptReady', h)();
@@ -146,6 +149,66 @@ describe('a prompt-ready edge that is not the turn boundary keeps the turn autho
     expect(h.releaseActiveTurnAuthority).toHaveBeenCalledWith('prompt_ready');
     expect(h.activeTurnAuthority.snapshot()).toBeUndefined();
   });
+
+  it.each(['matches', 'other turn', 'old attempt', 'adopt', 'type-ahead', 'missed predecessor final'] as const)(
+    'defers Cursor ready only when a submitted pre-start marker matches the active attempt (%s)', scenario => {
+      const h = harness({ cliId: 'cursor' });
+      let now = 1_000;
+      vi.spyOn(Date, 'now').mockImplementation(() => now);
+      const queue = new CodexBridgeQueue(() => now);
+      const typeAhead = scenario === 'type-ahead';
+      const missedFinal = scenario === 'missed predecessor final';
+      if (typeAhead || missedFinal) {
+        const predecessor = typeAhead ? 'turn-a' : 'turn-old';
+        queue.mark(predecessor, 'First prompt', now);
+        queue.ingest([{ kind: 'user', text: 'First prompt', timestampMs: now, uuid: 'native-start' }]);
+        if (typeAhead) h.queuedTypeAheadTurns.push({ turnId: 'turn-b' });
+      }
+      const turnId = scenario === 'other turn' || typeAhead ? 'turn-b' : 'turn-a';
+      const attempt = scenario === 'old attempt' ? 1 : undefined;
+      queue.mark(turnId, 'Read the workspace', now, attempt);
+      queue.beginSubmitVerification(turnId, now, attempt);
+      queue.finishSubmitVerification(turnId, now, attempt);
+      Object.assign(h, {
+        effectiveBackendType: 'pty',
+        codexBridgeQueue: queue,
+        rpcTurnsAwaitingActivation: new Map(),
+        rpcLifecycleFailClosedOwners: new Map(),
+        rpcTerminalHydrationOwners: new Map(),
+        isStructuredBridgeLifecycleBlockingCli: () => false,
+        busyReadyLogThrottle: { shouldLog: () => false },
+        flushQueuedInputAfterTurnStartEvidence: vi.fn(),
+        scheduleStructuredStartGraceRecheck: vi.fn(),
+        preStartAttributionLeaseRemainingMs,
+      });
+      h.lastInitConfig.adoptMode = scenario === 'adopt';
+      h.cursorPreStartGraceRemainingMs = loadWorkerFunction('cursorPreStartGraceRemainingMs', h);
+      h.hasStructuredLifecycleBlock = loadWorkerFunction('hasStructuredLifecycleBlock', h);
+      const markReady = loadWorkerFunction('markPromptReady', h);
+
+      now += 3_500;
+      markReady();
+      if (scenario !== 'matches' && !typeAhead && !missedFinal) {
+        expect(h.isPromptReady).toBe(true);
+        expect(h.releaseActiveTurnAuthority).toHaveBeenCalledWith('prompt_ready');
+        return;
+      }
+      expect(h.isPromptReady).toBe(false);
+      expect(h.activeTurnAuthority.snapshot()?.turnId).toBe('turn-a');
+      expect(h.releaseActiveTurnAuthority).not.toHaveBeenCalled();
+      expect(h.scheduleStructuredStartGraceRecheck).toHaveBeenCalledWith(16_500);
+
+      // A swallowed submit expires through the normal bridge lease path.
+      now += 20_001;
+      // An open predecessor protects FIFO attribution but must not keep the
+      // successor's ability to veto an idle edge alive forever.
+      expect(queue.pruneExpiredPreStartHeads().map(turn => turn.turnId))
+        .toEqual(typeAhead || missedFinal ? [] : ['turn-a']);
+      markReady();
+      expect(h.isPromptReady).toBe(true);
+      expect(h.releaseActiveTurnAuthority).toHaveBeenCalledWith('prompt_ready');
+    },
+  );
 
   it('keeps it while an Antigravity background command is still pending (including when newly drained on ready)', () => {
     const h = harness({

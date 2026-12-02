@@ -317,6 +317,21 @@ function codexAsyncQuestionRecord(payload: any): CodexAsyncQuestionRecord | unde
   };
 }
 
+export function isCursorInputMarker(value: string | undefined): value is string {
+  return value !== undefined
+    && /^<botmux_routing>botmux_input_id: [0-9a-f]{32}<\/botmux_routing>$/.test(value);
+}
+
+/** Cursor's raw PTY can leave a backslash on the preceding line. Keep the
+ * correlation block on its own single line so the marker is unchanged. */
+export function readCursorInputMarker(text: string): string | undefined {
+  const input = text.trimEnd();
+  const lastBreak = Math.max(input.lastIndexOf('\n'), input.lastIndexOf('\r'));
+  if (lastBreak < 0) return undefined;
+  const candidate = input.slice(lastBreak + 1);
+  return isCursorInputMarker(candidate) ? candidate : undefined;
+}
+
 export interface CodexBridgeEvent {
   /** Synthetic uuid for dedup: `<absPath>:<byteOffset>` of the line start.
    *  Stable across re-drains because rollout files are append-only. The
@@ -373,6 +388,9 @@ export interface CodexBridgeEvent {
    * shares this object with the matching final so an ambiguous turn can be
    * ignored as a unit, including during buffered replay. */
   softNewlineInput?: { candidate: string };
+  /** Managed Cursor correlation. A terminal carries the same user record's
+   * marker and byte position. It identifies the reply route, not exact input. */
+  cursorInputMarker?: { value: string; userUuid: string; jsonlPath: string; userOffset: number };
   /** For kind 'cot': the thinking / tool-call entries parsed from this line. */
   cotEntries?: CodexCotEntry[];
   /** For kind 'async_question': a non-blocking question the model asked. The

@@ -309,6 +309,26 @@ describe('worker: expired structured heads', () => {
       h.prune('structured bridge tick');
       expect(h.scope.codexBridgeQueue.refreshUnstartedHeadAttributionLease).not.toHaveBeenCalled();
     });
+
+    it('keeps Cursor follow-ups attributable after a transient empty composer redraw', () => {
+      const cursorAdapter = createCursorAdapter('/bin/cursor-agent');
+      const turn: CodexPendingTurn = {
+        turnId: 'om_follow_up', started: false, writeSettledAtMs: Date.now() - 3_500,
+      };
+      let screen = '> Add a follow-up';
+      const h = harness([turn], undefined, {
+        cliAdapter: cursorAdapter,
+        captureBackendScreen: () => screen,
+      });
+      h.prune('structured bridge tick');
+      expect(h.scope.codexBridgeQueue.refreshUnstartedHeadAttributionLease).not.toHaveBeenCalled();
+
+      screen = '┌─ follow-ups ────┐\n│ Queued message │\n└────────────────┘\n> Add a follow-up';
+      h.scope.cliHeldInputProbe.atMs -= 1_000;
+      h.prune('structured bridge tick');
+      const eligible = h.scope.codexBridgeQueue.refreshUnstartedHeadAttributionLease.mock.calls[0][2];
+      expect(eligible(turn)).toBe(true);
+    });
   });
 
   it('keeps only the next pending head while the transcript driver waits at its request row', () => {
