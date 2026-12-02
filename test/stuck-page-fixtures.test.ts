@@ -74,6 +74,7 @@ const PAGES: Record<string, ReturnType<typeof classifyStuckPage>> = {
   'traex-0.213.1-sessionstart-detail-l2.txt': 'hook review level 2',
   'traex-0.213.1-migration-menu.txt': 'cli migration menu',
   'traex-0.213.1-migration-menu-after-paste-enter.txt': 'cli migration menu',
+  'codex-0.164.0-session-lock.txt': 'session lock',
   'traex-0.213.1-session-lock.txt': 'session lock',
   'traex-0.214.1-session-lock.txt': 'session lock',
 };
@@ -421,6 +422,28 @@ describe('session writer-lock page', () => {
       nowMs: 1000,
       lastActivityAtMs: 999,
     })).toEqual({ reason: 'session_locked', evidence: 'screen', matched: 'session_locked:writer_lock' });
+  });
+
+  it('diagnoses an active Codex writer lock with no PID using the visible PTY', () => {
+    const screen = fixture('codex-0.164.0-session-lock.txt');
+    expect(diagnoseBackendSubmitFailure({ backendType: 'pty', capturedScreenText: screen, cliId: 'codex',
+      nowMs: 1000, lastActivityAtMs: 999 })).toMatchObject({ reason: 'session_locked', evidence: 'screen' });
+    expect(classifyStuckPage(screen, 'kimi')).toBeUndefined();
+    expect(classifyStuckPage(screen, 'antigravity')).toBeUndefined();
+  });
+
+  it.each([
+    (screen: string) => screen + '› Explain this codebase\nmodel · Context 100% left',
+    (screen: string) => screen.replace('r to retry', ''),
+    (screen: string) => screen.replace('🔒', '>'),
+    (screen: string) => screen.replace('f fork', 'f help'),
+    (screen: string) => screen.replace('Close it there and press R to continue here.', 'Owner: PID unknown'),
+    (screen: string) => screen.split('\n').map(line => '> ' + line).join('\n'),
+    (screen: string) => screen.replace('r retry   f fork   esc/^c/q exit   ^t transcript', 'r retry  |  esc/ctrl+c/q exit  |  ctrl+o transcript'),
+  ])('does not hold input for stale, quoted, partial or mixed Codex writer-lock screens %#', change => {
+    const screen = change(fixture('codex-0.164.0-session-lock.txt'));
+    expect(classifyStuckPage(screen)).toBeUndefined();
+    expect(shouldHoldInputForStuckPage(screen)).toBe(false);
   });
 
   it('does not use a ZMX history snapshot as lock evidence', () => {

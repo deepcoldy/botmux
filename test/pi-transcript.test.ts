@@ -15,7 +15,8 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { mkdirSync, writeFileSync, appendFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { drainPiTranscript, resetPiPendingTurnState, PI_TURN_BOUNDARY_TIMEOUT_MS, type PiBridgeEvent } from '../src/services/pi-transcript.js';
+import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
+import { drainPiTranscript, piAnswerCanPublishWhileBusy, resetPiPendingTurnState, PI_TURN_BOUNDARY_TIMEOUT_MS, type PiBridgeEvent } from '../src/services/pi-transcript.js';
 import { PI_TURN_BOUNDARY_CUSTOM_TYPE } from '../src/adapters/cli/pi-turn-boundary-extension.js';
 import { shouldEmitEmptyCompletedBridgeFallback } from '../src/services/bridge-fallback-gate.js';
 
@@ -81,6 +82,29 @@ describe('drainPiTranscript: turn terminal contract', () => {
   // next and silently changes what is being asserted.
   beforeEach(() => { rmSync(ROOT, { recursive: true, force: true }); resetPiPendingTurnState(); });
   afterEach(() => { rmSync(ROOT, { recursive: true, force: true }); resetPiPendingTurnState(); });
+
+  it.each([
+    ['error', 'partial text'], ['aborted', 'interrupted draft'], ['stop', '   '], ['stop', 'BOTMUX_NOTHING_TO_SEND'],
+  ])('keeps the FIFO boundary around %s / %j while the Pi viewport remains busy', (reason, otherText) => {
+    for (const answerFirst of [true, false]) {
+      const queue = new CodexBridgeQueue();
+      const firstAt = '2026-08-03T05:14:01.000Z';
+      const secondAt = '2026-08-03T05:14:02.000Z';
+      const rows: object[] = [sessionHeader(), turnSettled(null)];
+      for (const [index, at] of [firstAt, secondAt].entries()) {
+        const isAnswer = (index === 0) === answerFirst;
+        const prompt = `Request number ${index + 1}`;
+        queue.mark(`turn-${index + 1}`, prompt, Date.parse(at));
+        rows.push(userMsg(prompt, at), assistantFinal(isAnswer ? 'stop' : reason, isAnswer ? 'answer' : otherText, at));
+        if (!isAnswer && reason === 'error') rows.push(turnSettled('error', at));
+      }
+      queue.ingest(drainAll(writeTranscript(rows)));
+      expect(queue.drainEmittable(piAnswerCanPublishWhileBusy).map(turn => turn.turnId))
+        .toEqual(answerFirst ? ['turn-1'] : []);
+      expect(queue.drainEmittable().map(turn => turn.turnId))
+        .toEqual(answerFirst ? ['turn-2'] : ['turn-1', 'turn-2']);
+    }
+  });
 
   it('emits user + a single assistant_final on stopReason:stop (normal turn)', () => {
     const path = writeTranscript([

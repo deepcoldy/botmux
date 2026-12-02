@@ -57,7 +57,7 @@ const okSession = async () => ({
  */
 function makeClient(opts: {
   existing?: Record<string, string[] | 'unreadable'>;
-  readErrors?: Record<string, Error>;
+  readErrors?: Record<string, Error | Error[]>;
   writeErrors?: Record<string, Array<Error | null>>;
 } = {}) {
   const reads: string[] = [];
@@ -80,7 +80,8 @@ function makeClient(opts: {
     if (read) {
       const appId = read[1];
       reads.push(appId);
-      const readError = (opts.readErrors ?? {})[appId];
+      const failures = opts.readErrors?.[appId];
+      const readError = Array.isArray(failures) ? failures.shift() : failures;
       if (readError) throw readError;
       const current = saved.get(appId) ?? (opts.existing ?? {})[appId];
       if (current === 'unreadable') throw new Error('safe_setting read endpoint missing');
@@ -161,6 +162,23 @@ describe('repairOpenPlatformRedirects', () => {
       redirectURL: [LOOPBACK, 'https://console.example.com/my-own-callback', PLATFORM],
     }]);
     expect(stub.reads).toEqual(['cli_a', 'cli_a', 'cli_b']);
+  });
+
+  it('批量修复遇到暂时 503，重读后已有全部回调的应用不再提交写入', async () => {
+    const stub = makeClient({
+      existing: { cli_a: [...WANTED, 'https://custom.example.com/callback'] },
+      readErrors: { cli_a: [new OpenPlatformApiError('HTTP 503', null, 503)] },
+    });
+    const result = await repairOpenPlatformRedirects({
+      prepareSession: okSession,
+      clientFactory: stub.clientFactory,
+      loadBots: () => [bot('cli_a')],
+      collectWanted: () => WANTED,
+    });
+
+    expect(result).toMatchObject({ ok: true, results: [{ appId: 'cli_a', status: 'unchanged' }] });
+    expect(stub.reads).toEqual(['cli_a', 'cli_a']);
+    expect(stub.writes).toEqual([]);
   });
 
   it('没有可用登录态 → login_required（且不去碰 console）', async () => {
