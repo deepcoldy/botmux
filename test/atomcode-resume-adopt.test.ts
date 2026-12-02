@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
+  existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -1046,6 +1047,63 @@ describe('AtomCode listResumableSessions (/adopt discovery)', () => {
       expect(lstatSync(bucketDir).isSymbolicLink()).toBe(true);
     } finally {
       lstatSpy.mockRestore();
+    }
+  });
+
+  it('checks working-dir existence per candidate without memoizing across shared-cwd sessions (cross-batch deletion)', async () => {
+    const home = process.env.ATOMCODE_HOME!;
+    const { promises: fsp } = await import('node:fs');
+    // 12 valid sessions sharing the beforeEach workDir, plus one oldest session
+    // processed last (the 13th candidate).
+    for (let i = 0; i < 12; i++) {
+      const nativeId = `cwdkeep-${String(i).padStart(2, '0')}`;
+      const w = writeAtomcodeSession({
+        home,
+        bucket: 'bucket-cwd',
+        nativeId,
+        indexOverrides: { updated_at: 1_795_849_900_000 + i },
+        userMessages: [`keep prompt ${i}`],
+      });
+      const t = new Date(1_800_000_000_000 + (i + 1) * 1000);
+      utimesSync(w.indexPath, t, t);
+    }
+    const last = writeAtomcodeSession({
+      home,
+      bucket: 'bucket-cwd',
+      nativeId: 'cwdlast',
+      indexOverrides: { updated_at: 1_795_849_900_000 - 1 },
+      userMessages: ['last prompt'],
+    });
+    const oldT = new Date(1_800_000_000_000);
+    utimesSync(last.indexPath, oldT, oldT);
+
+    // Count real cwd stats and remove the shared cwd right before the 13th
+    // check (the last-processed session). A memoized existence verdict would
+    // serve the first "exists" result to all 13 candidates and keep the
+    // deleted-cwd session; per-candidate fresh checks reject it.
+    const realStat = fsp.stat;
+    let workDirStatCount = 0;
+    const statSpy = vi.spyOn(fsp, 'stat');
+    statSpy.mockImplementation((async (path: unknown, ...rest: unknown[]) => {
+      if (String(path) === workDir) {
+        workDirStatCount += 1;
+        if (workDirStatCount === 13) rmSync(workDir, { recursive: true, force: true });
+      }
+      return (realStat as (...args: unknown[]) => Promise<unknown>)(path, ...rest);
+    }) as typeof fsp.stat);
+    try {
+      const out = await discoverAtomcodeSessions({ limit: 20, dataDir: home });
+      const ids = out.map(r => r.cliSessionId).sort();
+      expect(ids).toHaveLength(12);
+      expect(ids).not.toContain('acp-cwdlast');
+      expect(ids).toEqual(
+        Array.from({ length: 12 }, (_, i) => `acp-cwdkeep-${String(i).padStart(2, '0')}`).sort(),
+      );
+      // Positive control: the deletion hook fired on the 13th fresh check.
+      expect(workDirStatCount).toBe(13);
+      expect(existsSync(workDir)).toBe(false);
+    } finally {
+      statSpy.mockRestore();
     }
   });
 });

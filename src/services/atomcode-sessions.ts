@@ -712,20 +712,18 @@ export async function discoverAtomcodeSessions(opts: {
   // `.index` files never starve valid external sessions) and a tighter cap
   // specifically on `.events` stream reads. Processing batches strictly in
   // `orderedGroups` order preserves exact deterministic caps and results.
-  const PHASE2_BATCH_SIZE = 12;
-  // workingDir existence is memoized across groups sharing one cwd. The bucket
-  // real-directory verdict is deliberately NOT cached: each file reader
-  // re-validates the sessions/bucket path components immediately before open,
-  // so a bucket swapped to a parent symlink after an earlier check is rejected.
-  const workingDirExists = new Map<string, Promise<boolean>>();
-  const checkWorkingDirExists = (workingDir: string): Promise<boolean> => {
-    let cached = workingDirExists.get(workingDir);
-    if (!cached) {
-      cached = directoryExists(workingDir);
-      workingDirExists.set(workingDir, cached);
-    }
-    return cached;
-  };
+  // Bounded group concurrency. Each inspected group can hold multi-MB index
+  // contents plus an events scan buffer, so peak RSS scales with this batch
+  // size times the per-file read caps (a 12-way batch with near-cap files was
+  // measured at ~+101 MiB peak RSS). 4-way still overlaps the many small
+  // reads of a full store scan; the targeted single-id paths inspect one
+  // group and are unaffected.
+  const PHASE2_BATCH_SIZE = 4;
+  // Neither the bucket real-directory verdict nor the working-dir existence
+  // is memoized across candidates: file readers re-validate the sessions/bucket
+  // components immediately before every open (parent-symlink swap guard),
+  // and directoryExists(workingDir) runs per candidate so a cwd deleted
+  // mid-scan filters every session pointing at it.
 
   const inspectCandidateGroup = async (
     entries: RawIndexEntry[],
@@ -756,7 +754,7 @@ export async function discoverAtomcodeSessions(opts: {
     const eventsResult = await inspectAtomcodeEventsForAdopt(entry.eventsPath);
     if (eventsResult.kind !== 'ok') return { inspectedEvents: true, session: null };
 
-    if (!(await checkWorkingDirExists(workingDir))) return { inspectedEvents: true, session: null };
+    if (!(await directoryExists(workingDir))) return { inspectedEvents: true, session: null };
 
     const nativeTitle = (data.user_renamed === true || data.ai_named === true)
       && typeof data.name === 'string'
