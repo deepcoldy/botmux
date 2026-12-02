@@ -31,7 +31,8 @@ import { ensureDefaultTeam, DEFAULT_TEAM_ID, listTeams, createTeam, deleteTeam, 
 import { listTeamGroups, recordTeamGroup } from '../services/team-groups-store.js';
 import { createInvite, deleteInvitesForTeam } from '../services/invite-store.js';
 import { removeTeamFederation, removeDeployment } from '../services/federation-store.js';
-import { loadBotConfigs, registerBot, getBot, type BotConfig } from '../bot-registry.js';
+import { loadBotConfigs, getBot, type BotConfig } from '../bot-registry.js';
+import { ensureDashboardLarkClient } from './lark-client.js';
 import { setBotCapability, clearBotCapability } from '../services/bot-profile-store.js';
 import { readTeamRoleInjectMode, readTeamRoleInjectModeStrict, writeTeamRoleInjectMode, type RoleInjectMode } from '../core/role-resolver.js';
 import { setBotOwner } from '../services/bot-owner-store.js';
@@ -80,7 +81,7 @@ interface OwnerResolveDeps {
  *  - `ou_xxx` (open_id)   — 仅对签发该 open_id 的同一应用有效；跨应用会报 99992361 */
 export async function resolveOwnerCandidatesFromAllowedUsers(d: OwnerResolveDeps = {}): Promise<OwnerCandidate[]> {
   const loadConfigs = d.configs ?? loadBotConfigs;
-  const ensureClient = d.ensureClient ?? ((cfg: BotConfig) => { try { getBot(cfg.larkAppId); } catch { registerBot(cfg); } });
+  const ensureClient = d.ensureClient ?? ((cfg: BotConfig) => { ensureDashboardLarkClient(cfg.larkAppId); });
   const resolveAllowed = d.resolveAllowed ?? (async (id, a) => (await resolveAllowedUsersWithMap(id, a)).resolved);
   const resolveUnion = d.resolveUnion ?? resolveUserUnionId;
   const skipNames = d.skipNames === true;
