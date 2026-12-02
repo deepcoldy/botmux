@@ -224,6 +224,78 @@ describe('botmux replicas CLI', () => {
     await store.close();
   });
 
+  it('fails closed for a control-only replica that never reported node records', async () => {
+    let now = 20_000;
+    const store = new SqliteDurableCoordinationStore(':memory:', { now: () => now });
+    // No registry node publish: the drain write creates only the control record,
+    // so aggregation projects the id as offline/drained without any node evidence.
+    const phantom = await executeDurableReplicasCommand(
+      parseDurableReplicasArgs(['drain', 'never-registered', '--wait', '--timeout', '1', '--poll-ms', '100', '--json']),
+      {
+        store,
+        now: () => now,
+        sleep: async ms => { now += ms; },
+      },
+    );
+    expect(phantom.exitCode).toBe(1);
+    const phantomJson = JSON.parse(phantom.output) as {
+      ok: boolean;
+      error: string;
+      replica?: { liveness: string; bots: unknown[]; drainConfirmed: boolean; drained: boolean };
+    };
+    expect(phantomJson).toMatchObject({ ok: false, error: 'drain_target_not_registered' });
+    // The aggregation projection itself still looks offline/drained; the wait
+    // gate must refuse that control-only phantom instead of reporting success.
+    expect(phantomJson.replica?.liveness).toBe('offline');
+    expect(phantomJson.replica?.bots).toEqual([]);
+    expect(phantomJson.replica?.drained).toBe(true);
+
+    // Without --wait the control write is still an applied mutation (explicit
+    // operator intent); only the wait completion claim is gated on node evidence.
+    const writeOnly = await executeDurableReplicasCommand(
+      parseDurableReplicasArgs(['drain', 'never-registered', '--json']),
+      { store, now: () => now },
+    );
+    expect(writeOnly.exitCode).toBe(0);
+    expect(JSON.parse(writeOnly.output)).toMatchObject({ ok: true, replicaId: 'never-registered', control: { mode: 'draining' } });
+    await store.close();
+  });
+
+  it('accepts a previously registered replica whose node is an offline tombstone', async () => {
+    let now = 30_000;
+    const store = new SqliteDurableCoordinationStore(':memory:', { now: () => now });
+    const daemon = createDurableReplicaPoolRegistry({ store, ownerId: 'daemon', now: () => now, ttlMs: 60_000 });
+    await daemon.publishBotNode({
+      replicaId: 'pod-gone',
+      larkAppId: 'cli_gone',
+      status: 'offline',
+      claimPausedReason: 'shutdown',
+      activeSessions: 0,
+      activeTurns: 0,
+      startedAt: 1_000,
+      appliedControlGeneration: 0,
+    });
+    const result = await executeDurableReplicasCommand(
+      parseDurableReplicasArgs(['drain', 'pod-gone', '--wait', '--timeout', '5', '--poll-ms', '100', '--json']),
+      {
+        store,
+        now: () => now,
+        sleep: async ms => { now += ms; },
+      },
+    );
+    expect(result.exitCode).toBe(0);
+    const json = JSON.parse(result.output) as {
+      ok: boolean;
+      drained: boolean;
+      replicaId: string;
+      replica?: { liveness: string; bots: unknown[] };
+    };
+    expect(json).toMatchObject({ ok: true, drained: true, replicaId: 'pod-gone' });
+    expect(json.replica?.liveness).toBe('offline');
+    expect(json.replica?.bots).toHaveLength(1);
+    await store.close();
+  });
+
   it('blocks session-scoped execution and requires primary coordination mode', async () => {
     await expect(runDurableReplicasCommand(['list'], { isBlockedInSession: true }))
       .rejects.toThrow(/trusted host shell/);

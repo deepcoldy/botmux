@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { LarkConnectionHealth } from '../../im/lark/transport/connection-health.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { ModalDialog } from './modal-dialog.js';
@@ -585,6 +585,10 @@ export function MonitoringPage({
   const [replicas, setReplicas] = useState<ReplicaPoolApiSnapshot | null>(initialReplicas);
   const [sort, setSort] = useState<SortKey>('cpu');
   const [resourceDetail, setResourceDetail] = useState<ResourceDetail | null>(null);
+  // Monotonic token for replica snapshots: only the latest initiated load may
+  // apply, so a slow 10s poll response cannot overwrite the fresher snapshot
+  // from a post-action refresh (or a later poll).
+  const replicaLoadSeq = useRef(0);
 
   const loadReplicas = async (): Promise<ReplicaPoolApiSnapshot | null> => {
     try {
@@ -601,6 +605,7 @@ export function MonitoringPage({
     if (!poll) return;
     let disposed = false;
     async function load() {
+      const replicaSeq = ++replicaLoadSeq.current;
       try {
         const [currentRes, historyRes, nextReplicas] = await Promise.all([
           fetch('/api/resources/current', { cache: 'no-store' }),
@@ -611,7 +616,7 @@ export function MonitoringPage({
         if (!disposed) {
           setCurrent(nextCurrent);
           setHistory(nextHistory);
-          if (nextReplicas) setReplicas(nextReplicas);
+          if (nextReplicas && replicaSeq === replicaLoadSeq.current) setReplicas(nextReplicas);
         }
       } catch {
         if (!disposed) {
@@ -657,8 +662,9 @@ export function MonitoringPage({
       <ReplicaPoolPanel
         snapshot={replicas}
         onMutated={async () => {
+          const seq = ++replicaLoadSeq.current;
           const next = await loadReplicas();
-          if (next) setReplicas(next);
+          if (next && seq === replicaLoadSeq.current) setReplicas(next);
         }}
       />
 

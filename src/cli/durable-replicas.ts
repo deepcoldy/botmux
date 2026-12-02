@@ -170,6 +170,19 @@ function formatReplicaStatus(replica: AggregatedReplicaSnapshot): string {
   return replica.effectiveStatus;
 }
 
+/**
+ * Whether an aggregated row has any node-derived evidence. `bots` keeps every
+ * parsed bot node record (expired/offline records remain with liveness
+ * 'offline'), and `startedAt` is present whenever any bot/host node contributed
+ * a start timestamp. A replica bucket created solely by the control record we
+ * just wrote (typo'd id, replica never registered, missing node records) has
+ * neither: aggregation projects it as offline/drained, but that control-only
+ * phantom must not be accepted as a completed drain.
+ */
+function replicaHasNodeEvidence(replica: AggregatedReplicaSnapshot): boolean {
+  return replica.bots.length > 0 || replica.startedAt !== undefined;
+}
+
 export function formatReplicaClusterTable(snapshot: DurableReplicaClusterSnapshot): string {
   const lines: string[] = [];
   const s = snapshot.summary;
@@ -266,13 +279,19 @@ export async function executeDurableReplicasCommand(
     };
   }
 
-  // Drain with --wait: poll until confirmed + drained (or offline), failing fast if superseded.
+  // Drain with --wait: poll until confirmed + drained (or a previously
+  // registered replica goes offline), failing fast if superseded. The success
+  // terminal requires node evidence: a control-only row (the drain write
+  // created the control record for an id that never published a node) is
+  // projected offline/drained by aggregation but must not count as drained.
   const deadline = now() + command.timeoutSec * 1_000;
   let lastSnapshot: AggregatedReplicaSnapshot | undefined;
+  let everObservedNode = false;
   while (true) {
     const cluster = await registry.listClusterSnapshot();
     const replica = cluster.replicas.find(r => r.replicaId === command.replicaId);
     lastSnapshot = replica;
+    if (replica && replicaHasNodeEvidence(replica)) everObservedNode = true;
 
     if (replica && replica.controlGeneration > control.generation && replica.desiredMode !== 'draining') {
       const data = {
@@ -291,11 +310,12 @@ export async function executeDurableReplicasCommand(
       };
     }
 
-    if (replica && (replica.liveness === 'offline' || (replica.drainConfirmed && replica.drained))) {
+    if (replica && replicaHasNodeEvidence(replica)
+        && (replica.liveness === 'offline' || (replica.drainConfirmed && replica.drained))) {
       const data = {
         ok: true,
         replicaId: command.replicaId,
-        drained: true,
+        drained: replica.drained,
         control,
         replica,
       };
@@ -304,12 +324,29 @@ export async function executeDurableReplicasCommand(
         data,
         output: command.json
           ? JSON.stringify(data)
-          : `${command.replicaId}: drained (generation=${control.generation}, liveness=${replica.liveness})`,
+          : `${command.replicaId}: drained (generation=${replica.controlGeneration}, liveness=${replica.liveness})`,
       };
     }
 
     const remaining = deadline - now();
     if (remaining <= 0) {
+      if (!everObservedNode) {
+        const data = {
+          ok: false,
+          replicaId: command.replicaId,
+          error: 'drain_target_not_registered',
+          control,
+          ...(lastSnapshot ? { replica: lastSnapshot } : {}),
+        };
+        return {
+          exitCode: 1,
+          data,
+          output: command.json
+            ? JSON.stringify(data)
+            : `${command.replicaId}: no replica node records observed within ${command.timeoutSec}s; `
+              + 'the control-only state is not a drained replica (check the replica id or wait for registration)',
+        };
+      }
       const data = {
         ok: false,
         replicaId: command.replicaId,

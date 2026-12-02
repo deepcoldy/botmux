@@ -1,0 +1,112 @@
+# `botmux replicas`：多副本资源池运维命令
+
+`botmux replicas` 是多副本协调资源池（见
+[`docs/design/2026-12-01-durable-replica-pool.md`](design/2026-12-01-durable-replica-pool.md)）
+的宿主 shell 运维入口，与 Dashboard「监控 → 多副本资源池」面板操作同一份持久化控制态。
+后端存储与聚合由 `src/services/durable-replica-pool.ts` 提供，HTTP 接口由
+`src/dashboard/replica-pool-api.ts` 提供。
+
+## 生效前提
+
+命令直接复用 durable coordination 运行时，必须在**主协调副本所在主机的可信宿主 shell** 中运行：
+
+- `BOTMUX_COORDINATION_MODE=primary`；
+- `BOTMUX_COORDINATION_PROVIDER_BIN` 指向绝对路径、可执行的协调 provider
+  （可选 `BOTMUX_COORDINATION_PROVIDER_ARGS_JSON` 传 JSON 字符串数组），
+  环境契约见 [`docs/design/2026-10-05-durable-coordination-provider-runtime.md`](design/2026-10-05-durable-coordination-provider-runtime.md)。
+
+在 botmux 会话内派生的 CLI 进程（环境含 `BOTMUX_SESSION_ID` 或
+`BOTMUX_ORIGIN_CHANNEL_ID`，或处于隔离/沙盒 CLI 进程）执行本命令会被直接拒绝，
+退出码 2：`replicas command is available only from a trusted host shell`。
+
+单机默认模式（`BOTMUX_COORDINATION_MODE` 未设置或为 `disabled`）下没有资源池数据，
+Dashboard 面板也不渲染；本命令会报 `BOTMUX_COORDINATION_MODE=primary is required`。
+
+## 子命令
+
+```bash
+botmux replicas list [--bot <cli_AppId>] [--json]
+botmux replicas drain <replicaId> [--reason <text>] [--actor <id>]
+  [--wait] [--timeout <sec>] [--poll-ms <ms>] [--json]
+botmux replicas resume <replicaId> [--reason <text>] [--actor <id>] [--json]
+```
+
+- `<replicaId>` 必须通过 `normalizeReplicaId` 的安全标识校验（非空、≤128 字符、
+  不含 `::` 等）。
+- `--reason` 最长 512 字符、`--actor` 最长 256 字符，均为单行文本（不允许换行/NUL）；
+  不传 `--actor` 时默认 `cli:$USER`。
+- `--timeout` 范围 1–86400 秒，默认 300；`--poll-ms` 范围 50–60000 毫秒，默认 1000。
+- 所有子命令支持 `--json`，输出机器可读结果；不带 `--json` 时 `list` 输出对齐表格，
+  变更命令输出一行结果。
+
+### `list` 与 `--bot` 的语义
+
+`list` 始终展示**全集群**副本的状态表与汇总（在线/接单中/排空中/已排空/离线、
+会话数/上限、在途轮次、CPU、控制代次、Bot appId 列表）。
+
+`--bot <cli_AppId>`（格式 `cli_` 加字母数字）**只影响「推荐落点」的选点范围**：
+推荐目标只在该 app 对应、在线且接单中的 bot 所在副本中按最闲规则选择；
+它不过滤表格行，也不改变汇总计数。不传 `--bot` 时按全集群容量选点。
+
+### `drain` / `resume`
+
+`drain` 向控制键写入 `mode=draining` 的持久控制态（`generation` 单调递增），
+各副本心跳对账后暂停认领新会话、结算在途工作；`resume` 写入 `mode=serving` 恢复接单。
+
+不带 `--wait` 时，命令只确认控制记录已落盘（`ok:true`，返回新的 `control` 代次），
+不等待副本实际排空。
+
+带 `--wait` 时，命令按 `--poll-ms` 轮询集群快照，直到目标副本满足以下任一终态：
+
+- 该副本**曾上报过 node 记录**（有 bot/host 节点证据）且聚合为 `drainConfirmed && drained`
+  （所有在线 bot 已上报 draining 且 `appliedControlGeneration >= controlGeneration`，
+  活跃会话与在途轮次均为 0）；
+- 该副本曾注册、随后离线（节点过期或离线墓碑）。
+
+退出码：
+
+| 退出码 | JSON `error` | 含义 |
+| --- | --- | --- |
+| 0 | — | 控制写入成功；`--wait` 时表示已确认排空或曾注册副本已离线 |
+| 1 | `replica_control_<kind>` | 控制写入未应用（如租约占用 `occupied`、版本冲突 `conflict`） |
+| 1 | `drain_superseded` | 等待期间出现更高代次且目标模式不是 draining（被 resume/serving 覆盖），立即失败 |
+| 1 | `drain_timeout` | 超时仍未确认排空（快照中仍有会话/轮次） |
+| 1 | `drain_target_not_registered` | 等待全程未观察到该 replicaId 的任何 node 记录：control-only 幻影（ID 拼错、副本从未注册或 node 记录缺失）不被当作排空成功 |
+| 2 | — | 参数错误、会话内调用、缺少 primary/provider 环境或存储/协议异常（错误信息打到 stderr） |
+
+`drain_target_not_registered` 是 fail-closed 保护：聚合层会把只有控制记录的 ID
+投影成 `offline/drained`，但 `--wait` 不接受这种没有节点证据的终态，避免 CI/CD
+滚动门禁因 ID 错误或节点未注册而误放行。
+
+## CI/CD 滚动发布示例
+
+```bash
+# 1. 查看集群，拿到要排空的副本 ID
+botmux replicas list --json
+
+# 2. 下发排空并等待真正排空；被人工/其他流程 resume 覆盖时非零退出
+botmux replicas drain "$REPLICA_ID" \
+  --reason "rolling deploy $CI_COMMIT_SHA" \
+  --actor "ci:$CI_JOB_ID" \
+  --wait --timeout 600 --poll-ms 2000 --json
+
+# 3. 发布完成后恢复接单
+botmux replicas resume "$REPLICA_ID" \
+  --reason "deploy finished" --actor "ci:$CI_JOB_ID" --json
+```
+
+`--wait` 的超时是轮询预算：deadline 在控制写入之后建立，在每轮快照返回后检查；
+单次快照读取本身不被超时中断（本地 SQLite 读取为毫秒级，外部 provider 调用受
+provider 自身请求超时约束）。
+
+## Dashboard 面板
+
+Dashboard 监控页（`#/monitoring`）的「多副本资源池」面板与本命令操作同一 API：
+
+- 仅当 `/api/replicas` 返回 `coordinationMode === 'primary'` 时渲染；
+  单机默认模式下面板不出现，监控页只多一个只读轮询请求。
+- 排空/恢复按钮调用 `POST /api/replicas/:replicaId/drain|resume`，
+  携带页面注入的 CSRF 票据（`x-botmux-csrf`）；服务端要求管理员身份
+  （`canManageHost`）与 CSRF 校验，非 primary 模式写请求返回 409。
+- 操作失败在面板内以 `role="alert"` 显示服务端错误；成功后立即刷新快照，
+  10 秒常规轮询继续。

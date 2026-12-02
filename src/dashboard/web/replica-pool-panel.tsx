@@ -83,7 +83,9 @@ export function ReplicaPoolPanel({
   mutateReplica?: (replicaId: string, action: 'drain' | 'resume') => Promise<{ ok: boolean; error?: string }>;
 }) {
   const tr = useT();
-  const [busyId, setBusyId] = useState<string | null>(null);
+  // One in-flight set per row: a single busy id would let starting row B
+  // clear row A's disabled/working state when A's request settles.
+  const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   if (!snapshot || snapshot.coordinationMode !== 'primary') {
@@ -91,7 +93,7 @@ export function ReplicaPoolPanel({
   }
 
   const runAction = async (replicaId: string, action: 'drain' | 'resume') => {
-    setBusyId(replicaId);
+    setBusyIds(prev => new Set(prev).add(replicaId));
     setErrorMsg(null);
     try {
       const result = mutateReplica
@@ -116,7 +118,11 @@ export function ReplicaPoolPanel({
     } catch (error) {
       setErrorMsg(error instanceof Error ? error.message : tr('monitoring.replicas.actionFailed'));
     } finally {
-      setBusyId(null);
+      setBusyIds(prev => {
+        const next = new Set(prev);
+        next.delete(replicaId);
+        return next;
+      });
     }
   };
 
@@ -221,10 +227,10 @@ export function ReplicaPoolPanel({
                       <button
                         type="button"
                         className={`btn btn-sm replica-pool-action ${action === 'drain' ? 'btn-warn' : 'btn-primary'}`}
-                        disabled={busyId === row.replicaId}
+                        disabled={busyIds.has(row.replicaId)}
                         onClick={() => void runAction(row.replicaId, action)}
                       >
-                        {busyId === row.replicaId
+                        {busyIds.has(row.replicaId)
                           ? tr('monitoring.replicas.working')
                           : action === 'drain'
                             ? tr('monitoring.replicas.drainBtn')

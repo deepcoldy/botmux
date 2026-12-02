@@ -161,4 +161,146 @@ describe('dashboard replica pool panel', () => {
       && n.props.className.includes('replica-pool-block'));
     expect(replicaBlocks).toHaveLength(1);
   });
+
+  it('tracks in-flight actions per row so concurrent operations keep both buttons disabled', async () => {
+    let resolveFirst!: (value: { ok: boolean }) => void;
+    let resolveSecond!: (value: { ok: boolean }) => void;
+    const firstPending = new Promise<{ ok: boolean }>(resolve => { resolveFirst = resolve; });
+    const secondPending = new Promise<{ ok: boolean }>(resolve => { resolveSecond = resolve; });
+    const calls: Array<{ replicaId: string; action: string }> = [];
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(React.createElement(ReplicaPoolPanel, {
+        snapshot: makePrimarySnapshot(),
+        onMutated: () => undefined,
+        mutateReplica: async (replicaId: string, action: 'drain' | 'resume') => {
+          calls.push({ replicaId, action });
+          return replicaId === 'pod-1' ? firstPending : secondPending;
+        },
+      }));
+    });
+
+    const buttons = () => renderer.root.findAll(n => n.type === 'button');
+    expect(buttons()).toHaveLength(2);
+    expect(buttons()[0]!.props.disabled).toBe(false);
+    expect(buttons()[1]!.props.disabled).toBe(false);
+
+    await act(async () => {
+      buttons()[0]!.props.onClick();
+    });
+    expect(calls).toEqual([{ replicaId: 'pod-1', action: 'drain' }]);
+    expect(buttons()[0]!.props.disabled).toBe(true);
+    expect(buttons()[1]!.props.disabled).toBe(false);
+
+    await act(async () => {
+      buttons()[1]!.props.onClick();
+    });
+    expect(calls).toHaveLength(2);
+    // Starting row B must not clear row A's in-flight state.
+    expect(buttons()[0]!.props.disabled).toBe(true);
+    expect(buttons()[1]!.props.disabled).toBe(true);
+
+    await act(async () => {
+      resolveFirst({ ok: true });
+      await firstPending;
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    // Row A settled and re-enabled; row B is still in flight.
+    expect(buttons()[0]!.props.disabled).toBe(false);
+    expect(buttons()[1]!.props.disabled).toBe(true);
+
+    await act(async () => {
+      resolveSecond({ ok: true });
+      await secondPending;
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    expect(buttons()[0]!.props.disabled).toBe(false);
+    expect(buttons()[1]!.props.disabled).toBe(false);
+  });
+
+  it('does not let a stale poll response overwrite a newer post-action snapshot', async () => {
+    const fresh = makePrimarySnapshot();
+    const stale: ReplicaPoolApiSnapshot = {
+      ...makePrimarySnapshot(),
+      recommendedTarget: 'STALE-OLD-TARGET',
+    };
+    let resolveStale!: (value: unknown) => void;
+    const staleParked = new Promise<unknown>(resolve => { resolveStale = resolve; });
+    let replicaFetchCalls = 0;
+    const originalFetch = globalThis.fetch;
+    // The unit project runs in Node without a DOM; the poll effect only needs
+    // the interval handle/cleanup, so shim the timer surface for this test.
+    const originalWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window: unknown }).window = {
+      setInterval: () => 0,
+      clearInterval: () => undefined,
+    };
+    const fetchMock = async (url: string) => {
+      const target = String(url);
+      if (target.includes('/api/replicas')) {
+        replicaFetchCalls += 1;
+        if (replicaFetchCalls === 1) {
+          // The mount poll's replica request stays in flight until the refresh
+          // has applied the fresh snapshot.
+          await staleParked;
+          return { ok: true, json: async () => stale };
+        }
+        return { ok: true, json: async () => fresh };
+      }
+      if (target.includes('/api/resources/current')) {
+        return { ok: true, json: async () => ({ supported: true, bots: [], sessions: [] }) };
+      }
+      if (target.includes('/api/resources/history')) {
+        return { ok: true, json: async () => ({ supported: true, bots: [], sessions: [] }) };
+      }
+      return { ok: false, json: async () => ({}) };
+    };
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(React.createElement(MonitoringPage, {
+          initialCurrent: { supported: true, bots: [], sessions: [] },
+          initialHistory: { supported: true, bots: [], sessions: [] },
+          poll: true,
+        }));
+        await new Promise(resolve => setTimeout(resolve, 0));
+      });
+
+      const panel = renderer.root.findAllByType(ReplicaPoolPanel)[0]!;
+      // The post-action refresh seam (the same callback the panel invokes after
+      // a successful drain/resume POST) issues the second replica fetch.
+      await act(async () => {
+        await (panel.props.onMutated as () => Promise<void>)();
+        await new Promise(resolve => setTimeout(resolve, 0));
+      });
+      const afterRefresh = textContent(renderer.root);
+      expect(afterRefresh).toContain('pod-1');
+      expect(afterRefresh).toContain('pod-2');
+      expect(afterRefresh).not.toContain('STALE-OLD-TARGET');
+
+      // Release the older mount-poll response; its sequence token is stale and
+      // it must not overwrite the fresher snapshot.
+      await act(async () => {
+        resolveStale({});
+        await new Promise(resolve => setTimeout(resolve, 10));
+      });
+      const afterStale = textContent(renderer.root);
+      expect(afterStale).toContain('pod-1');
+      expect(afterStale).not.toContain('STALE-OLD-TARGET');
+
+      act(() => {
+        renderer.unmount();
+      });
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (originalWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window: unknown }).window = originalWindow;
+      }
+    }
+  });
 });
