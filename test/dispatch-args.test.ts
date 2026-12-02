@@ -112,6 +112,21 @@ describe('parseDispatchArgs', () => {
       .toMatchObject({ ok: false, errorCode: 'DUPLICATE_OPTION', option });
   });
 
+  it('parses --start-in as one directory option in both spellings', () => {
+    expect(parseDispatchArgs([
+      '--into', 'om_root', '--bot-app', 'cli_target',
+      '--start-in', '/workspace/project b', '--brief', 'do it',
+    ])).toMatchObject({ ok: true, value: { startIn: '/workspace/project b', into: 'om_root' } });
+    expect(parseDispatchArgs(['--start-in=/srv/repo'])).toMatchObject({
+      ok: true, value: { startIn: '/srv/repo' },
+    });
+  });
+
+  it('rejects a duplicate --start-in', () => {
+    expect(parseDispatchArgs(['--start-in', '/a', '--start-in', '/b']))
+      .toMatchObject({ ok: false, errorCode: 'DUPLICATE_OPTION', option: '--start-in' });
+  });
+
   it('preserves repeatable bot flags', () => {
     expect(parseDispatchArgs(['--bot-app', 'cli_a', '--bot-app', 'cli_b']))
       .toMatchObject({ ok: true, value: { botApps: ['cli_a', 'cli_b'] } });

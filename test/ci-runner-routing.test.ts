@@ -632,7 +632,11 @@ describe.skipIf(process.platform !== 'linux')('ci.yml Vitest shard worker cap on
     name?: string;
     run?: string;
   }
-  const testJob = CI.jobs.test as unknown as { steps?: CiStep[] };
+  const testJob = CI.jobs.test as unknown as {
+    strategy?: { matrix?: { shard?: unknown[] } };
+    steps?: CiStep[];
+  };
+  const shardCount = Array.isArray(testJob.strategy?.matrix?.shard) ? testJob.strategy.matrix.shard.length : 0;
   const shardStep = testJob.steps?.find(step => step.name?.startsWith('Unit tests (shard'));
 
   it('pins the --maxWorkers=6 conditional to the self-hosted pool in the shard step', () => {
@@ -677,7 +681,8 @@ describe.skipIf(process.platform !== 'linux')('ci.yml Vitest shard worker cap on
     expect(self.error).toBeUndefined();
     expect(self.status).toBe(0);
     const selfArgs = readFileSync(selfLog, 'utf8').trim();
-    expect(selfArgs).toContain('run test -- --shard=1/3');
+    expect(shardCount).toBeGreaterThan(0);
+    expect(selfArgs).toContain(`run test -- --shard=1/${shardCount}`);
     expect(selfArgs).toContain('--maxWorkers=6');
 
     const hostedLog = join(sandbox, 'bun-hosted.log');
@@ -685,7 +690,7 @@ describe.skipIf(process.platform !== 'linux')('ci.yml Vitest shard worker cap on
     expect(hosted.error).toBeUndefined();
     expect(hosted.status).toBe(0);
     const hostedArgs = readFileSync(hostedLog, 'utf8').trim();
-    expect(hostedArgs).toContain('run test -- --shard=1/3');
+    expect(hostedArgs).toContain(`run test -- --shard=1/${shardCount}`);
     expect(hostedArgs).not.toContain('--maxWorkers');
 
     const unsetLog = join(sandbox, 'bun-unset.log');
