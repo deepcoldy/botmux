@@ -3,6 +3,20 @@ import type { Session } from '../src/types.js';
 import { inheritSessionLaunchConfiguration } from '../src/core/session-launch-inheritance.js';
 
 describe('inheritSessionLaunchConfiguration', () => {
+  it('deeply snapshots protected tool lists independently for fork and recovery children', () => {
+    const source = { sandbox: 'oncall', protectedResults: true,
+      protectedResultTools: { 'data-plugin': ['query', 'export'], 'report-plugin': ['summarize'] } } as Session;
+    const fork = {} as Session; const recovery = {} as Session;
+    inheritSessionLaunchConfiguration(source, fork); inheritSessionLaunchConfiguration(source, recovery);
+    const expected = structuredClone(source.protectedResultTools);
+    source.protectedResultTools!['data-plugin'].push('new_live_tool');
+    source.protectedResultTools!['other-plugin'] = ['other'];
+    expect(fork.protectedResultTools).toEqual(expected);
+    expect(recovery.protectedResultTools).toEqual(expected);
+    fork.protectedResultTools!['data-plugin'].push('fork_only');
+    expect(recovery.protectedResultTools).toEqual(expected);
+    expect(source.protectedResultTools!['data-plugin']).not.toContain('fork_only');
+  });
   it('carries the protected-results isolation flag into fork and recovery sessions', () => {
     const source = {
       sandbox: 'oncall',

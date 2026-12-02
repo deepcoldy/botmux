@@ -5,6 +5,7 @@ import { loopbackFetch } from './core/loopback-fetch.js';
 import { isHeadlessSessionChatId } from './core/types.js';
 import { GRANT_ROUTE_CLIENT_TIMEOUT_MS } from './platform/credential-grant-budget.js';
 import { findOnlineDaemon, parseDaemonIpcPort } from './utils/daemon-discovery.js';
+import { LARK_TOOL_EXECUTE_ROUTE, PROTECTED_LARK_MAX_OUTPUT_BYTES } from './core/lark-tool-host-execution.js';
 
 const isLarkAppId = (value: string): boolean => /^cli_[A-Za-z0-9]{4,64}$/.test(value);
 
@@ -55,12 +56,35 @@ async function main(): Promise<void> {
       if (!response.ok || result.ok !== true) throw new Error(result.error ?? result.code ?? 'lark_tool_identity_unavailable');
       return result;
     };
-    let result = await request(payload);
+    const requestIdentity = async (body: string) => {
+      try { return await request(body); }
+      catch (error) {
+        if (!(error instanceof Error) || error.message !== 'protected_result_credential_export_denied') throw error;
+        try {
+          const response = await loopbackFetch(`http://127.0.0.1:${port}/api/sessions/${encodeURIComponent(binding.sessionId)}/${LARK_TOOL_EXECUTE_ROUTE}`, {
+            method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
+            body: JSON.stringify({ argv: argv.slice(3) }), signal: AbortSignal.timeout(GRANT_ROUTE_CLIENT_TIMEOUT_MS),
+          });
+          const output = await response.json() as { ok?: boolean; stdout?: unknown; stderr?: unknown; exitCode?: unknown };
+          if (!response.ok || output.ok !== true || typeof output.stdout !== 'string' || typeof output.stderr !== 'string'
+            || !Number.isInteger(output.exitCode) || (output.exitCode as number) < 0 || (output.exitCode as number) > 255
+            || Buffer.byteLength(output.stdout) + Buffer.byteLength(output.stderr) > PROTECTED_LARK_MAX_OUTPUT_BYTES) {
+            throw new Error('protected_lark_tool_failed');
+          }
+          process.stdout.write(output.stdout); process.stderr.write(output.stderr);
+          process.exitCode = output.exitCode as number;
+          return undefined;
+        } catch { throw new Error('protected_lark_tool_failed'); }
+      }
+    };
+    let result = await requestIdentity(payload);
+    if (!result) return;
     // The daemon says `native` when this bot leaves `--as user` to the machine's own lark-cli login.
     native = invocation.mode === 'user' && result.native === true;
     let machine = false;
     if (native && !isPassthrough && process.platform === 'linux') {
-      result = await request(JSON.stringify({ mode: 'user', machineCredential: true }));
+      result = await requestIdentity(JSON.stringify({ mode: 'user', machineCredential: true }));
+      if (!result) return;
       if (result.issuer !== 'machine' || result.native === true || !['feishu', 'lark'].includes(result.brand ?? '')) {
         throw new Error('The lark-cli machine identity does not match this invocation');
       }

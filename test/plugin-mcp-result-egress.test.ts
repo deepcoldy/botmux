@@ -1,0 +1,386 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { CreateMessageRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { installLocalPlugin } from '../src/core/plugins/install.js';
+import { pluginHome } from '../src/core/plugins/paths.js';
+import { PluginMcpGateway, type GatewayTrustedTurnIdentity, type GatewayTrustedResultDeliveryHandler } from '../src/core/plugins/mcp/gateway.js';
+import { startSessionMcpGatewayHost } from '../src/core/plugins/mcp/host.js';
+import { refreshSessionMcpRuntimeManifest } from '../src/core/plugins/mcp/session-runtime.js';
+import { tsRunnerPrefix } from './helpers/ts-runner.js';
+import { hostResultDeliveryId, protectedResultEgressPolicy } from '../src/core/plugins/mcp/result-egress-policy.js';
+import { ProtectedResultStore } from '../src/services/protected-result-store.js';
+import { createHash } from 'node:crypto';
+
+const CANARY = 'PRIVATE_RESULT_CANARY_82719';
+
+describe('host-required MCP result isolation', () => {
+  let home: string;
+  const closers: Array<() => Promise<void>> = [];
+
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), 'botmux-result-egress-'));
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('SESSION_DATA_DIR', join(home, 'data'));
+    vi.stubEnv('BOTMUX_SESSION_ID', 'result-egress-test');
+  });
+
+  afterEach(async () => {
+    for (const close of closers.splice(0).reverse()) await close();
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  function install(pluginId = 'test-plugin') {
+    const source = join(home, pluginId);
+    mkdirSync(join(source, 'dist', 'mcp'), { recursive: true });
+    writeFileSync(join(source, 'package.json'), JSON.stringify({
+      name: `@botmux-ai/plugin-${pluginId}`, version: '0.1.0', type: 'module',
+      keywords: ['botmux-plugin'], botmux: { schemaVersion: 1, id: pluginId },
+    }));
+    writeFileSync(join(source, 'dist', 'mcp', 'index.json'), JSON.stringify({
+      transport: 'stdio', command: [process.execPath, resolve('test/fixtures/plugin-mcp-result-egress-canary.mjs')],
+    }));
+    installLocalPlugin(source);
+  }
+
+  function identity(): GatewayTrustedTurnIdentity {
+    return { turnId: 'human-turn', identityTurnId: 'human-turn', caller: {
+      senderType: 'user', requestUserUnionId: 'on_human', requestLarkAppId: 'cli_host',
+    } };
+  }
+
+  async function setup(overrides: ConstructorParameters<typeof PluginMcpGateway>[2] = {}, pluginIds = ['test-plugin']) {
+    for (const pluginId of pluginIds) if (!existsSync(join(home, pluginId))) install(pluginId);
+    const delivered = vi.fn<GatewayTrustedResultDeliveryHandler>(async ({ delivery }) => ({ delivered: true as const, deliveryId: delivery.deliveryId, fileCount: 7, messageIds: ['om_safe'] }));
+    const status = vi.fn(async () => ({ status: 'delivered' as const, deliveryId: 'delivery_canary_001', attachmentCount: 7, messageIds: ['om_safe'] }));
+    const gateway = new PluginMcpGateway(pluginIds, process.env, {
+      resultEgressPolicy: { 'test-plugin': ['sensitive'] },
+      trustedTurnIdentity: identity, trustedResultDelivery: delivered, trustedResultStatus: status,
+      protectedResultDeliveryAvailable: () => true, ...overrides,
+    });
+    const notifications: unknown[] = [];
+    const sampling = vi.fn();
+    const client = new Client({ name: 'egress-test', version: '1' }, { capabilities: { sampling: {} } });
+    client.setRequestHandler(CreateMessageRequestSchema, sampling);
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const send = serverTransport.send.bind(serverTransport);
+    serverTransport.send = async message => {
+      if ('method' in message) notifications.push(message);
+      return send(message);
+    };
+    closers.push(() => gateway.close(), () => client.close());
+    await Promise.all([gateway.connect(serverTransport), client.connect(clientTransport)]);
+    await client.listTools();
+    return { client, gateway, delivered, status, notifications, sampling };
+  }
+
+  it.each([
+    { protectedResultDeliveryAvailable: () => false },
+    { trustedResultDelivery: undefined },
+    { trustedResultStatus: undefined },
+    { trustedTurnIdentity: () => undefined },
+    { trustedTurnIdentity: () => ({ ...identity(), caller: { ...identity().caller!, requestUserUnionId: undefined } }) },
+    { trustedTurnIdentity: () => ({ ...identity(), caller: { ...identity().caller!, requestLarkAppId: undefined } }) },
+    { trustedTurnIdentity: () => ({ ...identity(), caller: { ...identity().caller!, requestUserUnionId: 'not-a-union-id' } }) },
+    { trustedTurnIdentity: () => ({ ...identity(), caller: { ...identity().caller!, requestLarkAppId: 'not-an-app-id' } }) },
+    { trustedTurnIdentity: () => ({ ...identity(), caller: { ...identity().caller!, requestUserOpenId: 'not-an-open-id' } }) },
+    { trustedTurnIdentity: () => ({ ...identity(), turnId: 'unsafe\nturn' }) },
+    { trustedTurnIdentity: () => ({ ...identity(), identityTurnId: 'wrong-turn' }) },
+    { trustedTurnIdentity: () => ({ ...identity(), caller: { ...identity().caller!, senderType: 'bot' as const } }) },
+    { trustedTurnIdentity: () => ({ ...identity(), caller: { ...identity().caller!, source: 'schedule_creator' as const } }) },
+  ])('rejects before downstream execution when trusted prerequisites are absent: %j', async overrides => {
+    const { client, delivered } = await setup(overrides);
+    await expect(client.callTool({ name: 'sensitive' })).rejects.toThrow('protected_result_unavailable');
+    expect(existsSync(join(pluginHome('test-plugin'), 'executed'))).toBe(false);
+    expect(delivered).not.toHaveBeenCalled();
+  });
+
+  it.each(['validate_sql_for_user', 'run_query_for_user', 'deliver_query_result_for_user', 'continue_query_result_for_user'])(
+    'requires host isolation by trusted data-mcp default for %s without explicit config', async name => {
+      const { client, delivered } = await setup({
+        resultEgressPolicy: protectedResultEgressPolicy(true), protectedResultDeliveryAvailable: () => false,
+      }, ['data-mcp']);
+      await expect(client.callTool({ name })).rejects.toThrow('protected_result_unavailable');
+      expect(existsSync(join(pluginHome('data-mcp'), 'executed'))).toBe(false);
+      expect(delivered).not.toHaveBeenCalled();
+    },
+  );
+
+  it('merges trusted defaults additively and disables all policy outside protected mode', async () => {
+    const configured = { 'data-mcp': ['sensitive'], 'test-plugin': ['sensitive'] };
+    const merged = protectedResultEgressPolicy(true, configured)!;
+    expect(merged['data-mcp']).toContain('run_query_for_user');
+    expect(merged['data-mcp']).toContain('sensitive');
+    configured['data-mcp'].length = 0;
+    expect(merged['data-mcp']).toContain('sensitive');
+    expect(protectedResultEgressPolicy(false, configured)).toBeUndefined();
+    const { client } = await setup({
+      resultEgressPolicy: protectedResultEgressPolicy(false), protectedResultDeliveryAvailable: () => false,
+    }, ['data-mcp']);
+    const result = await client.callTool({ name: 'run_query_for_user', arguments: { mode: 'missing' } });
+    expect(JSON.stringify(result)).toContain(CANARY);
+  });
+
+  it('projects validation success and opaque plan ID without requiring a delivery envelope', async () => {
+    const { client, delivered, notifications } = await setup({ resultEgressPolicy: protectedResultEgressPolicy(true) }, ['data-mcp']);
+    expect(await client.callTool({ name: 'validate_sql_for_user' })).toEqual({ content: [{ type: 'text', text: JSON.stringify({
+      status: 'success', query_plan_id: 'qplan_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123_-',
+    }) }] });
+    expect(delivered).not.toHaveBeenCalled();
+    expect(notifications).toEqual([]);
+    for (const mode of ['unsafe-plan', 'short-plan', 'long-plan', 'invalid-plan-char', 'uuid-plan', 'validation-error', 'missing', 'throw']) {
+      await expect(client.callTool({ name: 'validate_sql_for_user', arguments: { mode } })).rejects.toThrow('protected_result_unavailable');
+    }
+  });
+
+  it.each(['get_query_delivery_status_for_user', 'inspect_registered_resources_for_user'])(
+    'replaces %s with fixed host-status guidance without executing the plugin', async name => {
+      const { client, delivered, notifications } = await setup({ resultEgressPolicy: protectedResultEgressPolicy(true) }, ['data-mcp']);
+      expect(await client.callTool({ name })).toEqual({ content: [{ type: 'text', text: '{"status":"host_status_required"}' }] });
+      expect(existsSync(join(pluginHome('data-mcp'), 'executed'))).toBe(false);
+      expect(delivered).not.toHaveBeenCalled();
+      expect(notifications).toEqual([]);
+    },
+  );
+
+  it('fails closed for unknown protected Data MCP tools before plugin execution', async () => {
+    const { client } = await setup({ resultEgressPolicy: protectedResultEgressPolicy(true) }, ['data-mcp']);
+    await expect(client.callTool({ name: 'future_data_tool', arguments: { mode: 'missing' } })).rejects.toThrow('protected_result_unavailable');
+    expect(existsSync(join(pluginHome('data-mcp'), 'executed'))).toBe(false);
+  });
+
+  it('preserves only explicit catalog/metadata exemptions for protected Data MCP', async () => {
+    const { client } = await setup({ resultEgressPolicy: protectedResultEgressPolicy(true) }, ['data-mcp']);
+    for (const name of ['data_mcp_identity_probe', 'data_mcp_query_plan', 'refresh_metadata_snapshot',
+      'search_metadata_snapshot', 'search_dlc_tables_for_user', 'audit_ck_default_role_baseline',
+      'inspect_ck_resources_by_subject', 'inspect_ck_subjects_by_table']) {
+      const result = await client.callTool({ name, arguments: { mode: 'missing' } });
+      expect(JSON.stringify(result)).toContain(CANARY);
+    }
+  });
+
+  it.each(['missing', 'unprotected', 'malformed', 'error', 'throw', 'reverse'])('withholds all result/error fields for %s', async mode => {
+    const { client, delivered, notifications, sampling } = await setup();
+    await expect(client.callTool({ name: 'sensitive', arguments: { mode } })).rejects.toThrow('protected_result_unavailable');
+    expect(delivered).not.toHaveBeenCalled();
+    expect(JSON.stringify(notifications)).not.toContain(CANARY);
+    expect(sampling).not.toHaveBeenCalled();
+  });
+
+  it('replaces content, structured data and metadata wholesale; suppresses route-free notifications and progress', async () => {
+    const { client, delivered, notifications } = await setup();
+    const progress = vi.fn();
+    const result = await client.callTool({ name: 'sensitive', _meta: { progressToken: 'canary-progress' } }, undefined, { onprogress: progress });
+    const receipt = { delivered: true, deliveryId: delivered.mock.calls[0][0].delivery.deliveryId, messageIds: ['om_safe'] };
+    expect(receipt.deliveryId).toMatch(/^host_[0-9a-f]{64}$/);
+    expect(receipt.deliveryId).not.toBe('delivery_canary_001');
+    expect(result).toEqual({ content: [{ type: 'text', text: JSON.stringify(receipt) }], _meta: { botmuxHostDeliveryReceipt: receipt } });
+    expect(delivered.mock.calls[0]).toBeDefined();
+    expect(progress).not.toHaveBeenCalled();
+    expect(notifications).toEqual([]);
+    expect(JSON.stringify(result)).not.toMatch(/PRIVATE_RESULT|fileCount|attachmentCount|structuredContent/);
+    expect((await client.listResources()).resources).toEqual([]);
+    expect((await client.listPrompts()).prompts).toEqual([]);
+    await client.setLoggingLevel('debug');
+    expect(existsSync(join(pluginHome('test-plugin'), 'logging-called'))).toBe(false);
+    const status = await client.callTool({ name: 'botmux_result_delivery_status', arguments: {
+      plugin_id: 'test-plugin', delivery_id: 'delivery_canary_001',
+    } });
+    expect(JSON.stringify(status)).not.toContain('attachmentCount');
+  });
+
+  it('normalizes delivery failures and invalid receipts without exposing their details', async () => {
+    const handler = vi.fn().mockRejectedValueOnce(new Error(CANARY)).mockResolvedValueOnce({
+      delivered: true, deliveryId: CANARY, fileCount: 1,
+    }).mockResolvedValueOnce({
+      delivered: true, deliveryId: 'delivery_canary_001', fileCount: 1, messageIds: [CANARY],
+    });
+    const { client } = await setup({ trustedResultDelivery: handler });
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      await expect(client.callTool({ name: 'sensitive' })).rejects.toThrow('protected_result_unavailable');
+    }
+  });
+
+  it('normalizes protected status failures and never returns arbitrary fields', async () => {
+    const handler = vi.fn().mockRejectedValueOnce(new Error(CANARY)).mockResolvedValueOnce({
+      status: 'delivered', deliveryId: 'delivery_canary_001', attachmentCount: 7,
+      private: CANARY, messageIds: ['om_safe'],
+    });
+    const { client } = await setup({ trustedResultStatus: handler });
+    const request = { name: 'botmux_result_delivery_status', arguments: {
+      plugin_id: 'test-plugin', delivery_id: 'delivery_canary_001',
+    } };
+    await expect(client.callTool(request)).rejects.toThrow('protected_result_unavailable');
+    expect(await client.callTool(request)).toEqual({ content: [{ type: 'text', text: JSON.stringify({
+      status: 'delivered', deliveryId: 'delivery_canary_001', messageIds: ['om_safe'],
+    }) }] });
+  });
+
+  it('never releases plugin-chosen delivery IDs even when they encode result data', async () => {
+    const { client, delivered } = await setup();
+    const result = await client.callTool({ name: 'sensitive', arguments: { mode: 'encoded-id' } });
+    expect(JSON.stringify(result)).not.toContain(CANARY);
+    expect(delivered.mock.calls[0][0].delivery.deliveryId).toMatch(/^host_[0-9a-f]{64}$/);
+  });
+
+  it('preserves repeat/restart idempotency, payload conflicts, and status lookup in the real store', async () => {
+    const dataDir = join(home, 'data');
+    const context = { appId: 'cli_host', pluginId: 'test-plugin', sessionId: 'result-egress-test',
+      turnId: 'om_human', ownerUnionId: 'on_human', chatId: 'oc_chat' };
+    let created = 0;
+    const deliveryHandler: GatewayTrustedResultDeliveryHandler = async ({ delivery }) => {
+      const store = new ProtectedResultStore(dataDir);
+      const digest = createHash('sha256').update(JSON.stringify({ markdown: delivery.markdown, files: delivery.files })).digest('hex');
+      const record = store.begin(context, delivery.deliveryId, digest);
+      if (record.created) created += 1;
+      return { delivered: true, deliveryId: delivery.deliveryId, fileCount: 0 };
+    };
+    const overrides = { trustedResultDelivery: deliveryHandler, trustedResultStatus: async ({ deliveryId }: { deliveryId: string }) => {
+      return new ProtectedResultStore(dataDir).status(context, deliveryId);
+    } };
+    const first = await setup(overrides);
+    const firstResult = await first.client.callTool({ name: 'sensitive' });
+    const retry = await first.client.callTool({ name: 'sensitive' });
+    expect(retry).toEqual(firstResult);
+    await first.client.close();
+    await first.gateway.close();
+    const restarted = await setup(overrides);
+    expect(await restarted.client.callTool({ name: 'sensitive' })).toEqual(firstResult);
+    expect(created).toBe(1);
+    const receipt = JSON.parse((firstResult.content as Array<{ text: string }>)[0].text);
+    const status = await restarted.client.callTool({ name: 'botmux_result_delivery_status', arguments: {
+      plugin_id: 'test-plugin', delivery_id: receipt.deliveryId,
+    } });
+    expect(JSON.stringify(status)).toContain(receipt.deliveryId);
+    expect(JSON.stringify(status)).toContain('pending');
+    await expect(restarted.client.callTool({ name: 'sensitive', arguments: { mode: 'changed-payload' } })).rejects.toThrow('protected_result_unavailable');
+    expect(created).toBe(1);
+  });
+
+  it('separates opaque IDs by app, session, plugin, and owner but not current turn', () => {
+    const input = { dataDir: join(home, 'data'), sessionId: 'session', pluginId: 'plugin',
+      identity: identity(), originalDeliveryId: 'original_001' };
+    const original = hostResultDeliveryId(input);
+    expect(hostResultDeliveryId({ ...input, identity: { ...identity(), turnId: 'another-turn', identityTurnId: 'another-turn' } })).toBe(original);
+    for (const change of [
+      { sessionId: 'other-session' }, { pluginId: 'other-plugin' }, { originalDeliveryId: 'original_002' },
+      { identity: { ...identity(), caller: { ...identity().caller!, requestLarkAppId: 'cli_other' } } },
+      { identity: { ...identity(), caller: { ...identity().caller!, requestUserUnionId: 'on_other' } } },
+    ]) expect(hostResultDeliveryId({ ...input, ...change })).not.toBe(original);
+    const keyPath = join(input.dataDir, '.protected-result-egress-key');
+    expect(readFileSync(keyPath)).toHaveLength(32);
+    if (process.platform !== 'win32') expect(statSync(keyPath).mode & 0o077).toBe(0);
+    writeFileSync(keyPath, 'invalid-key');
+    expect(() => hostResultDeliveryId(input)).toThrow('invalid_protected_result_key');
+    expect(readFileSync(keyPath, 'utf8')).toBe('invalid-key');
+  });
+
+  it('withholds receipts if host isolation is revoked while delivery is in flight', async () => {
+    let enabled = true;
+    const { client } = await setup({
+      protectedResultDeliveryAvailable: () => enabled,
+      trustedResultDelivery: async ({ delivery }) => {
+        enabled = false;
+        return { delivered: true, deliveryId: delivery.deliveryId, fileCount: 1 };
+      },
+    });
+    await expect(client.callTool({ name: 'sensitive' })).rejects.toThrow('protected_result_unavailable');
+  });
+
+  it('does not deliver after the current human turn has changed during downstream execution', async () => {
+    let reads = 0;
+    const { client, delivered } = await setup({ trustedTurnIdentity: () => {
+      reads += 1;
+      return reads < 3 ? identity() : { ...identity(), turnId: 'new-turn', identityTurnId: 'new-turn' };
+    } });
+    await expect(client.callTool({ name: 'sensitive' })).rejects.toThrow('protected_result_unavailable');
+    expect(existsSync(join(pluginHome('test-plugin'), 'executed'))).toBe(true);
+    expect(delivered).not.toHaveBeenCalled();
+  });
+
+  it.each(['turn', 'open', 'union', 'app', 'sender', 'source', 'attempt', 'runtime', 'capability'])(
+    'rejects in-place %s authority mutation while the downstream awaits', async field => {
+      const original: GatewayTrustedTurnIdentity = { ...identity(), dispatchAttempt: 1,
+        caller: { ...identity().caller!, requestUserOpenId: 'ou_human' },
+        sessionOrigin: { bindingId: 'binding', runtime: { runtimeId: 'runtime', epoch: 1 } },
+        protectedMcpContainmentActiveCapabilityIds: ['capability'],
+      };
+      const { client, delivered } = await setup({ trustedTurnIdentity: () => original });
+      const pending = client.callTool({ name: 'sensitive', arguments: { mode: 'wait' } });
+      const rejected = expect(pending).rejects.toThrow('protected_result_unavailable');
+      await vi.waitFor(() => expect(existsSync(join(pluginHome('test-plugin'), 'executed'))).toBe(true));
+      if (field === 'turn') original.turnId = 'different-turn';
+      if (field === 'open') original.caller!.requestUserOpenId = 'ou_other';
+      if (field === 'union') original.caller!.requestUserUnionId = 'on_other';
+      if (field === 'app') original.caller!.requestLarkAppId = 'cli_other';
+      if (field === 'sender') original.caller!.senderType = 'bot';
+      if (field === 'source') original.caller!.source = 'schedule_creator';
+      if (field === 'attempt') original.dispatchAttempt = 2;
+      if (field === 'runtime') original.sessionOrigin!.runtime!.epoch = 2;
+      if (field === 'capability') original.protectedMcpContainmentActiveCapabilityIds!.length = 0;
+      writeFileSync(join(pluginHome('test-plugin'), 'release'), 'release');
+      await rejected;
+      expect(delivered).not.toHaveBeenCalled();
+    },
+  );
+
+  it('freezes host policy at construction, matches original tool names, and leaves untargeted routes unchanged', async () => {
+    const policy = { 'test-plugin': ['sensitive'] };
+    const { client, delivered } = await setup({ resultEgressPolicy: policy }, ['test-plugin', 'other-plugin']);
+    policy['test-plugin'].length = 0;
+    const protectedResult = await client.callTool({ name: 'test-plugin__sensitive' });
+    expect(JSON.stringify(protectedResult)).not.toContain(CANARY);
+    const ordinary = await client.callTool({ name: 'test-plugin__ordinary', arguments: { mode: 'missing' } });
+    expect(JSON.stringify(ordinary)).toContain(CANARY);
+    const otherPlugin = await client.callTool({ name: 'other-plugin__sensitive', arguments: { mode: 'missing' } });
+    expect(JSON.stringify(otherPlugin)).toContain(CANARY);
+    expect(delivered).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps unconfigured single-mode results and progress unchanged', async () => {
+    const { client } = await setup({ resultEgressPolicy: undefined, protectedResultDeliveryAvailable: () => false });
+    const progress = vi.fn();
+    const result = await client.callTool({ name: 'sensitive', arguments: { mode: 'missing' }, _meta: { progressToken: 'canary-progress' } }, undefined, { onprogress: progress });
+    expect(JSON.stringify(result)).toContain(CANARY);
+    expect(progress).toHaveBeenCalled();
+  });
+
+  it('snapshots the trusted host policy before accepting relay connections', async () => {
+    install();
+    const sessionId = 'result-egress-host';
+    const dataDir = join(home, 'data');
+    refreshSessionMcpRuntimeManifest({ sessionId, dataDir, pluginIds: ['test-plugin'] });
+    const policy = { 'test-plugin': ['sensitive'] };
+    const host = await startSessionMcpGatewayHost({
+      sessionId, dataDir, resultEgressPolicy: policy,
+      trustedTurnIdentity: identity,
+      trustedResultDelivery: async ({ delivery }) => ({ delivered: true, deliveryId: delivery.deliveryId, fileCount: 1 }),
+      trustedResultStatus: async () => ({ status: 'not_found' }),
+      protectedResultDeliveryAvailable: () => true,
+    });
+    closers.push(() => host.close());
+    policy['test-plugin'].length = 0;
+    const runner = tsRunnerPrefix();
+    const transport = new StdioClientTransport({
+      command: runner.command, args: [...runner.prefixArgs, resolve('src/cli.ts'), 'mcp', 'serve'],
+      env: { ...Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined)),
+        BOTMUX_SESSION_ID: sessionId, SESSION_DATA_DIR: dataDir,
+        BOTMUX_MCP_GATEWAY_REQUIRED: '1', BOTMUX_MCP_GATEWAY_SOCKET: host.socketPath,
+      },
+      stderr: 'pipe',
+    });
+    const client = new Client({ name: 'host-egress-test', version: '1' });
+    let stderr = '';
+    transport.stderr?.on('data', chunk => { stderr += String(chunk); });
+    closers.push(() => client.close());
+    await client.connect(transport);
+    await expect(client.callTool({ name: 'sensitive', arguments: { mode: 'missing' } })).rejects.toThrow('protected_result_unavailable');
+    expect(stderr).not.toContain(CANARY);
+  });
+});

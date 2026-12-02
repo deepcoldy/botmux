@@ -106,10 +106,14 @@ describe('protected plugin result delivery', () => {
     expect(restarted.status(context, f.input.deliveryId).status).toBe('pending');
     expect(restarted.redactMessage(raw('om_provider_accepted')).body.content).toContain(PROTECTED_RESULT_PLACEHOLDER);
   });
-  it('protects copied resource keys and refuses opaque forwarded trees without provenance', async () => {
+  it('protects original messages without globally blocking completed copies or opaque forwarded trees', async () => {
     const f = fixture(); await deliverProtectedResult(f.input);
-    expect(JSON.stringify(f.store.redactMessage(raw('om_copy', 'oc_other', 'file')))).not.toContain('file_sensitive');
-    expect(JSON.stringify(f.store.redactMessage(raw('om_forward', 'oc_other', 'merge_forward')))).not.toContain(secret);
+    expect(f.store.redactMessage(raw()).body.content).toContain(PROTECTED_RESULT_PLACEHOLDER);
+    const copy = raw('om_copy', 'oc_other', 'file');
+    const forward = raw('om_forward', 'oc_other', 'merge_forward');
+    expect(f.store.redactMessage(copy)).toBe(copy);
+    expect(f.store.redactMessage(forward)).toBe(forward);
+    expect(() => f.store.assertResourceReadable('om_copy', 'file_sensitive', 'oc_other')).not.toThrow();
   });
   it('fails closed on a corrupted index and rejects a reused id with a different payload', async () => {
     const f = fixture(); await deliverProtectedResult(f.input);
@@ -153,8 +157,10 @@ describe('protected plugin result delivery', () => {
     expect(f.input.send).not.toHaveBeenCalled();
     const restarted = new ProtectedResultStore(f.root);
     expect(restarted.status(context, f.input.deliveryId).status).toBe('unknown');
-    expect(() => restarted.assertResourceReadable('om_copy', 'file_sensitive', 'oc_other')).toThrow(/read_denied/);
-    expect(restarted.redactMessage(raw('om_copy', 'oc_other', 'file')).body.content).toContain(PROTECTED_RESULT_PLACEHOLDER);
+    expect(() => restarted.assertResourceReadable('om_copy', 'file_sensitive', context.chatId)).toThrow(/read_denied/);
+    expect(() => restarted.assertResourceReadable('om_copy', 'file_sensitive')).toThrow(/read_denied/);
+    expect(() => restarted.assertResourceReadable('om_copy', 'file_sensitive', 'oc_other')).not.toThrow();
+    expect(restarted.redactMessage(raw('om_copy', context.chatId, 'file')).body.content).toContain(PROTECTED_RESULT_PLACEHOLDER);
     await expect(deliverProtectedResult({ ...f.input, store: restarted })).rejects.toThrow(/uncertain/);
     expect(f.input.upload).toHaveBeenCalledTimes(1);
   });
@@ -184,7 +190,7 @@ describe('protected plugin result delivery', () => {
     expect(f.store.completedFinal(context.appId, context.sessionId, context.turnId)).toBeUndefined();
   });
 
-  it('registers images from the real final card before publishing and protects copied keys', async () => {
+  it('registers images before publishing and retains originals without globally blocking completed copies', async () => {
     const f = fixture();
     const markdown = 'summary\n\n![](img_v3_sensitive_chart)';
     const input = { ...f.input, files: [], markdown, render: (text: string) => buildCanonicalFinalReplyCard({ markdown: text }) };
@@ -195,9 +201,11 @@ describe('protected plugin result delivery', () => {
     });
     await deliverProtectedResult(input);
     const restarted = new ProtectedResultStore(f.root);
-    expect(() => restarted.assertResourceReadable('om_copy', 'img_v3_sensitive_chart', 'oc_other')).toThrow(/read_denied/);
-    expect(JSON.stringify(restarted.redactMessage({ message_id: 'om_copy', chat_id: 'oc_other', msg_type: 'image',
-      body: { content: JSON.stringify({ image_key: 'img_v3_sensitive_chart' }) } }))).not.toContain('img_v3_sensitive_chart');
+    expect(() => restarted.assertResourceReadable('om_copy', 'img_v3_sensitive_chart', 'oc_other')).not.toThrow();
+    expect(() => restarted.assertResourceReadable('om_primary', 'img_v3_sensitive_chart', context.chatId)).toThrow(/read_denied/);
+    const copy = { message_id: 'om_copy', chat_id: 'oc_other', msg_type: 'image',
+      body: { content: JSON.stringify({ image_key: 'img_v3_sensitive_chart' }) } };
+    expect(restarted.redactMessage(copy)).toBe(copy);
   });
   it('delivers the eight-attachment protocol maximum together with an inline image', async () => {
     const f = fixture();
@@ -229,7 +237,9 @@ describe('protected plugin result delivery', () => {
     expect(f.input.send).not.toHaveBeenCalled();
     const restarted = new ProtectedResultStore(f.root);
     expect(restarted.status(context, f.input.deliveryId).status).toBe('unknown');
-    expect(() => restarted.assertResourceReadable('om_copy', 'img_v3_sensitive_chart', 'oc_other')).toThrow(/read_denied/);
+    expect(() => restarted.assertResourceReadable('om_copy', 'img_v3_sensitive_chart', context.chatId)).toThrow(/read_denied/);
+    expect(() => restarted.assertResourceReadable('om_copy', 'img_v3_sensitive_chart')).toThrow(/read_denied/);
+    expect(() => restarted.assertResourceReadable('om_copy', 'img_v3_sensitive_chart', 'oc_other')).not.toThrow();
   });
 
 });

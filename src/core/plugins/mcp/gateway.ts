@@ -56,6 +56,17 @@ import { readPluginMcpDescriptor } from './private-store.js';
 import type { PluginMcpServer } from '../types.js';
 import type { TrustedCaller } from '../../../types.js';
 import {
+  hasTrustedResultHuman,
+  hostResultDeliveryId,
+  projectProtectedValidationStatus,
+  resultAuthorityScope,
+  protectedDataToolMode,
+  requiresResultIsolation,
+  snapshotResultEgressPolicy,
+  type GatewayResultEgressPolicy,
+} from './result-egress-policy.js';
+export type { GatewayResultEgressPolicy } from './result-egress-policy.js';
+import {
   MCP_GATEWAY_REQUIRED_ENV,
   MCP_GATEWAY_SOCKET_ENV,
 } from './environment.js';
@@ -89,6 +100,10 @@ import { approvedReadOnlyTools, assertHostRestrictedMcpRuntime, assertHostReadOn
 
 const GATEWAY_VERSION = '1.0.0';
 const DOWNSTREAM_INITIALIZE_TIMEOUT_MS = 10_000;
+
+function protectedResultFailure(): McpError {
+  return new McpError(ErrorCode.InternalError, 'protected_result_unavailable');
+}
 
 export function resolveGatewayEnvironment(
   env: NodeJS.ProcessEnv = process.env,
@@ -383,6 +398,7 @@ export class PluginMcpGateway {
   private readonly trustedResultDelivery?: GatewayTrustedResultDeliveryHandler;
   private readonly trustedResultStatus?: GatewayTrustedResultStatusHandler;
   private readonly protectedResultDeliveryAvailable?: () => boolean;
+  private readonly resultEgressPolicy: GatewayResultEgressPolicy;
   private readonly linkRefRegistration?: GatewayLinkRefRegistrationHandler;
   private readonly requestProtectedSecretChannel?: (capabilityId: string) => Promise<Duplex>;
   private readonly protectedMcpPolicy?: ProtectedMcpWorkerPolicy;
@@ -408,6 +424,7 @@ export class PluginMcpGateway {
       trustedResultDelivery?: GatewayTrustedResultDeliveryHandler;
       trustedResultStatus?: GatewayTrustedResultStatusHandler;
       protectedResultDeliveryAvailable?: () => boolean;
+      resultEgressPolicy?: GatewayResultEgressPolicy;
       linkRefRegistration?: GatewayLinkRefRegistrationHandler;
       requestProtectedSecretChannel?: (capabilityId: string) => Promise<Duplex>;
       protectedMcpPolicy?: ProtectedMcpWorkerPolicy;
@@ -417,6 +434,7 @@ export class PluginMcpGateway {
   ) {
     this.env = env;
     this.readOnly = opts.readOnly;
+    this.resultEgressPolicy = snapshotResultEgressPolicy(opts.resultEgressPolicy);
     this.trustedTurnIdentity = opts.trustedTurnIdentity;
     this.trustedResultDelivery = opts.readOnly ? undefined : opts.trustedResultDelivery;
     this.trustedResultStatus = opts.readOnly ? undefined : opts.trustedResultStatus;
@@ -502,6 +520,7 @@ export class PluginMcpGateway {
     clientCapabilities: ClientCapabilities,
   ): Promise<GatewayConnection | null> {
     let transport: Transport;
+    const isolated = requiresResultIsolation(this.resultEgressPolicy, descriptor.pluginId);
     let activeProtectedCapabilityId: string | undefined;
     try {
       if (descriptor.server.transport === 'stdio') {
@@ -526,7 +545,7 @@ export class PluginMcpGateway {
           args: resolved.args,
           cwd: descriptor.pluginDir,
           env: downstreamEnv,
-          stderr: 'inherit',
+          stderr: isolated ? 'ignore' : 'inherit',
         } as const;
         const protectedCapability = this.provisionedProtectedCapability(
           descriptor.pluginId,
@@ -575,8 +594,8 @@ export class PluginMcpGateway {
       const client = new Client(
         { name: `botmux/${descriptor.key}`, version: GATEWAY_VERSION },
         {
-          capabilities: this.readOnly ? {} : clientCapabilities,
-          listChanged: {
+          capabilities: this.readOnly || isolated ? {} : clientCapabilities,
+          ...(isolated ? {} : { listChanged: {
             tools: { onChanged: async () => { this.toolRoutes.clear(); await this.server.sendToolListChanged(); } },
             ...(this.readOnly ? {} : { prompts: { onChanged: async () => { this.promptRoutes.clear(); await this.server.sendPromptListChanged(); } },
             resources: {
@@ -586,10 +605,10 @@ export class PluginMcpGateway {
                 await this.server.sendResourceListChanged();
               },
             } }),
-          },
+          } }),
         },
       );
-      if (!this.readOnly) {
+      if (!this.readOnly && !isolated) {
         this.registerReverseHandlers(client, clientCapabilities);
         client.setNotificationHandler(LoggingMessageNotificationSchema, notification => this.server.sendLoggingMessage(notification.params));
         client.setNotificationHandler(ResourceUpdatedNotificationSchema, async (notification) => {
@@ -632,9 +651,9 @@ export class PluginMcpGateway {
         serverName: descriptor.server.name,
         status: 'failed',
         transport: descriptor.server.transport,
-        error: err instanceof Error ? err.message : String(err),
+        error: isolated ? 'protected_result_connection_failed' : err instanceof Error ? err.message : String(err),
       });
-      process.stderr.write(`[botmux-mcp] ${descriptor.key} failed: ${err instanceof Error ? err.message : String(err)}\n`);
+      process.stderr.write(`[botmux-mcp] ${descriptor.key} failed: ${isolated ? 'protected_result_connection_failed' : err instanceof Error ? err.message : String(err)}\n`);
       return null;
     }
   }
@@ -655,13 +674,14 @@ export class PluginMcpGateway {
     request: { params?: { _meta?: { progressToken?: string | number } } },
     extra: { signal: AbortSignal },
     timeout?: number,
+    suppressProgress = false,
   ) {
     const token = request.params?._meta?.progressToken;
     return {
       signal: extra.signal,
       resetTimeoutOnProgress: true,
       ...pluginMcpToolTimeoutOptions(timeout),
-      ...(token === undefined || this.readOnly ? {} : {
+      ...(token === undefined || this.readOnly || suppressProgress ? {} : {
         onprogress: (progress: { progress: number; total?: number; message?: string }) => {
           void this.server.notification({ method: 'notifications/progress', params: { progressToken: token, ...progress } });
         },
@@ -809,7 +829,8 @@ export class PluginMcpGateway {
   }
 
   private capable(capability: keyof ServerCapabilities): GatewayConnection[] {
-    return this.connections.filter(connection => connection.capabilities[capability] !== undefined);
+    return this.connections.filter(connection => connection.capabilities[capability] !== undefined
+      && (capability === 'tools' || !requiresResultIsolation(this.resultEgressPolicy, connection.pluginId)));
   }
 
   private async refreshTools(): Promise<any[]> {
@@ -823,7 +844,7 @@ export class PluginMcpGateway {
         const diagnostic = this.diagnostics.find(item => item.status === 'connected' && item.pluginId === connection.pluginId && item.serverName === connection.server.name);
         if (diagnostic) diagnostic.tools = tools.length;
       } catch (err) {
-        process.stderr.write(`[botmux-mcp] ${connection.key} tools/list failed: ${err instanceof Error ? err.message : String(err)}\n`);
+        process.stderr.write(`[botmux-mcp] ${connection.key} tools/list failed: ${requiresResultIsolation(this.resultEgressPolicy, connection.pluginId) ? 'protected_result_catalog_failed' : err instanceof Error ? err.message : String(err)}\n`);
       }
     }
     const counts = new Map<string, number>();
@@ -978,134 +999,199 @@ export class PluginMcpGateway {
     this.server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
       const currentIdentity = this.trustedTurnIdentity?.();
       const identity = currentIdentity ? structuredClone(currentIdentity) : undefined;
+      const authorityScope = resultAuthorityScope(identity);
       if (request.params.name === HOST_RESULT_STATUS_TOOL && this.trustedResultStatus) {
         const args = request.params.arguments;
-        if (!identity?.caller?.requestUserUnionId || identity.caller.senderType !== 'user'
-          || !isRecord(args) || Object.keys(args).some(key => !['plugin_id', 'delivery_id'].includes(key))
-          || typeof args.plugin_id !== 'string' || !this.pluginIds.includes(args.plugin_id)
-          || typeof args.delivery_id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/.test(args.delivery_id)) {
-          throw methodUnsupported('protected_result_status_identity_required');
+        const isolatedStatus = isRecord(args) && typeof args.plugin_id === 'string'
+          && requiresResultIsolation(this.resultEgressPolicy, args.plugin_id);
+        try {
+          if (isolatedStatus && (!hasTrustedResultHuman(identity) || !this.protectedResultDeliveryAvailable?.())) {
+            throw protectedResultFailure();
+          }
+          if (!identity?.caller?.requestUserUnionId || identity.caller.senderType !== 'user'
+            || !isRecord(args) || Object.keys(args).some(key => !['plugin_id', 'delivery_id'].includes(key))
+            || typeof args.plugin_id !== 'string' || !this.pluginIds.includes(args.plugin_id)
+            || typeof args.delivery_id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/.test(args.delivery_id)) {
+            throw methodUnsupported('protected_result_status_identity_required');
+          }
+          const result = await this.trustedResultStatus({ identity, pluginId: args.plugin_id, deliveryId: args.delivery_id });
+          if (isolatedStatus && (resultAuthorityScope(this.trustedTurnIdentity?.()) !== authorityScope
+            || !this.protectedResultDeliveryAvailable?.())) throw protectedResultFailure();
+          if (!['not_found', 'pending', 'delivered', 'unknown', 'aborted'].includes(result.status)
+            || (result.deliveryId !== undefined && result.deliveryId !== args.delivery_id)
+            || (result.chatId !== undefined && !/^oc_[A-Za-z0-9_-]+$/.test(result.chatId))
+            || (result.rootMessageId !== undefined && !/^om_[A-Za-z0-9_-]+$/.test(result.rootMessageId))
+            || (result.messageIds !== undefined && (!Array.isArray(result.messageIds)
+              || result.messageIds.length > 9 || result.messageIds.some(id => typeof id !== 'string' || !/^om_[A-Za-z0-9_-]+$/.test(id))))
+            || (result.attachmentCount !== undefined && (!Number.isInteger(result.attachmentCount)
+              || result.attachmentCount < 0 || result.attachmentCount > 8))) {
+            throw methodUnsupported('protected_result_status_invalid');
+          }
+          const safe = {
+            status: result.status,
+            ...(result.deliveryId ? { deliveryId: result.deliveryId } : {}),
+            ...(result.chatId ? { chatId: result.chatId } : {}),
+            ...(result.rootMessageId ? { rootMessageId: result.rootMessageId } : {}),
+            ...(result.messageIds ? { messageIds: result.messageIds } : {}),
+            ...(result.attachmentCount !== undefined && !requiresResultIsolation(this.resultEgressPolicy, args.plugin_id)
+              ? { attachmentCount: result.attachmentCount } : {}),
+          };
+          return { content: [{ type: 'text', text: JSON.stringify(safe) }] };
+        } catch (error) {
+          if (isolatedStatus) throw protectedResultFailure();
+          throw error;
         }
-        const result = await this.trustedResultStatus({ identity, pluginId: args.plugin_id, deliveryId: args.delivery_id });
-        if (!['not_found', 'pending', 'delivered', 'unknown', 'aborted'].includes(result.status)
-          || (result.deliveryId !== undefined && result.deliveryId !== args.delivery_id)
-          || (result.chatId !== undefined && !/^oc_[A-Za-z0-9_-]+$/.test(result.chatId))
-          || (result.rootMessageId !== undefined && !/^om_[A-Za-z0-9_-]+$/.test(result.rootMessageId))
-          || (result.messageIds !== undefined && (!Array.isArray(result.messageIds)
-            || result.messageIds.length > 9 || result.messageIds.some(id => typeof id !== 'string' || !/^om_[A-Za-z0-9_-]+$/.test(id))))
-          || (result.attachmentCount !== undefined && (!Number.isInteger(result.attachmentCount)
-            || result.attachmentCount < 0 || result.attachmentCount > 8))) {
-          throw methodUnsupported('protected_result_status_invalid');
-        }
-        const safe = {
-          status: result.status,
-          ...(result.deliveryId ? { deliveryId: result.deliveryId } : {}),
-          ...(result.chatId ? { chatId: result.chatId } : {}),
-          ...(result.rootMessageId ? { rootMessageId: result.rootMessageId } : {}),
-          ...(result.messageIds ? { messageIds: result.messageIds } : {}),
-          ...(result.attachmentCount !== undefined ? { attachmentCount: result.attachmentCount } : {}),
-        };
-        return { content: [{ type: 'text', text: JSON.stringify(safe) }] };
       }
       if (this.toolRoutes.size === 0) await this.refreshTools();
       const route = this.toolRoutes.get(request.params.name);
       if (!route) throw methodUnsupported(`tools/call:${request.params.name}`);
-      const readTurn = this.assertReadOnlyCall(route, identity);
-      const protectedTurn = this.assertProtectedCall(route, identity);
-      const original = identity?.sessionOrigin;
-      if (original) {
-        const latest = this.trustedTurnIdentity?.()?.sessionOrigin;
-        const same = original.runtime && latest?.runtime
-          ? original.runtime.runtimeId === latest.runtime.runtimeId && original.runtime.epoch === latest.runtime.epoch
-          : original.bindingId === latest?.bindingId;
-        if (!same) throw methodUnsupported('tools/call:runtime_superseded');
-      }
-      const result = await this.toolCallIdentity.run({ identity }, () => route.connection.client.callTool(
-        this.withTrustedTurnMeta(
-          { ...request.params, ...(this.readOnly && route.connection.readOnlyTools ? { _meta: undefined } : {}), name: route.originalName },
-          identity,
-          route.connection,
-        ),
-        undefined,
-        this.requestOptions(request, extra, route.connection.toolTimeoutMs),
-      ));
-      const deliveryValue = isRecord(result._meta)
-        ? result._meta[BOTMUX_HOST_DELIVERY_META_KEY]
-        : undefined;
-      if (this.readOnly) {
-        this.assertReadOnlyCall(route, identity, readTurn);
-        this.assertProtectedCall(route, identity, protectedTurn);
-        if (deliveryValue !== undefined) throw new Error('host read-only MCP forbids host delivery');
-      }
-      if (deliveryValue === undefined) {
-        const registration = await this.registerLinkRefs({
-          pluginId: route.connection.pluginId,
-          identity,
-          sourceId: `tool:${route.originalName}`,
-          value: result,
-        });
+      const isolatedConnection = requiresResultIsolation(this.resultEgressPolicy, route.connection.pluginId);
+      const dataMode = isolatedConnection && route.connection.pluginId === 'data-mcp'
+        ? protectedDataToolMode(route.originalName) : undefined;
+      if (dataMode === 'deny') throw protectedResultFailure();
+      const mandatoryIsolation = requiresResultIsolation(this.resultEgressPolicy, route.connection.pluginId, route.originalName)
+        || dataMode === 'validation' || dataMode === 'delivery' || dataMode === 'host-status';
+      const validationStatusOnly = dataMode === 'validation';
+      const protectedFailure = protectedResultFailure;
+      const assertResultIsolation = () => {
+        const current = this.trustedTurnIdentity?.();
+        if (route.connection.server.transport !== 'stdio'
+          || !this.env.BOTMUX_SESSION_ID?.trim()
+          || !hasTrustedResultHuman(identity)
+          || !hasTrustedResultHuman(current)
+          || resultAuthorityScope(current) !== authorityScope
+          || current?.turnId !== identity?.turnId
+          || current?.dispatchAttempt !== identity?.dispatchAttempt
+          || current?.caller?.requestUserUnionId !== identity?.caller?.requestUserUnionId
+          || current?.caller?.requestLarkAppId !== identity?.caller?.requestLarkAppId
+          || !this.trustedResultDelivery
+          || !this.trustedResultStatus
+          || !this.protectedResultDeliveryAvailable?.()) throw protectedFailure();
+      };
+      try {
+        if (mandatoryIsolation) assertResultIsolation();
+        if (dataMode === 'host-status') {
+          return { content: [{ type: 'text', text: JSON.stringify({ status: 'host_status_required' }) }] };
+        }
+        const readTurn = this.assertReadOnlyCall(route, identity);
+        const protectedTurn = this.assertProtectedCall(route, identity);
+        const original = identity?.sessionOrigin;
+        if (original) {
+          const latest = this.trustedTurnIdentity?.()?.sessionOrigin;
+          const same = original.runtime && latest?.runtime
+            ? original.runtime.runtimeId === latest.runtime.runtimeId && original.runtime.epoch === latest.runtime.epoch
+            : original.bindingId === latest?.bindingId;
+          if (!same) throw methodUnsupported('tools/call:runtime_superseded');
+        }
+        const result = await this.toolCallIdentity.run({ identity }, () => route.connection.client.callTool(
+          this.withTrustedTurnMeta(
+            { ...request.params, ...(this.readOnly && route.connection.readOnlyTools ? { _meta: undefined } : {}),
+              ...(isolatedConnection ? { _meta: Object.fromEntries(Object.entries(request.params._meta ?? {}).filter(([key]) => key !== 'progressToken')) } : {}),
+              name: route.originalName },
+            identity,
+            route.connection,
+          ),
+          undefined,
+          this.requestOptions(request, extra, route.connection.toolTimeoutMs, isolatedConnection),
+        ));
+        const deliveryValue = isRecord(result._meta)
+          ? result._meta[BOTMUX_HOST_DELIVERY_META_KEY]
+          : undefined;
+        if (validationStatusOnly) {
+          assertResultIsolation();
+          return projectProtectedValidationStatus(result);
+        }
+        if (mandatoryIsolation && (result.isError || !isRecord(deliveryValue)
+          || deliveryValue.readPolicy !== 'receipt-only')) throw protectedFailure();
         if (this.readOnly) {
           this.assertReadOnlyCall(route, identity, readTurn);
           this.assertProtectedCall(route, identity, protectedTurn);
+          if (deliveryValue !== undefined) throw new Error('host read-only MCP forbids host delivery');
         }
-        return identity?.linkRefMode === 'enabled' && registration?.companion
-          ? appendToolLinkRefCompanion(result, registration.companion)
-          : result;
-      }
-      // Host delivery is deliberately restricted to installed local processes.
-      // A remote MCP server must never turn its response into a privileged Lark
-      // send, even when it happens to know the envelope shape.
-      if (route.connection.server.transport !== 'stdio') {
-        throw new Error('host_delivery_requires_local_stdio');
-      }
-      if (!identity?.turnId
-        || !identity.caller?.requestUserUnionId
-        || identity.caller.senderType !== 'user') {
-        throw new Error('host_delivery_requires_trusted_human_identity');
-      }
-      if (!this.trustedResultDelivery) throw new Error('host_delivery_unavailable');
-      return this.trustedResultDeliveryQueue.run(async () => {
-        // Parse inside the serial section so bounded file snapshots are never
-        // materialized concurrently within one worker.
-        const delivery = parseTrustedResultDelivery(
-          deliveryValue,
-          pluginHome(route.connection.pluginId),
-        );
-        if (delivery.readPolicy === 'receipt-only' && !this.protectedResultDeliveryAvailable?.()) {
-          throw new Error('protected_result_profile_required');
+        if (deliveryValue === undefined) {
+          const registration = await this.registerLinkRefs({
+            pluginId: route.connection.pluginId,
+            identity,
+            sourceId: `tool:${route.originalName}`,
+            value: result,
+          });
+          if (this.readOnly) {
+            this.assertReadOnlyCall(route, identity, readTurn);
+            this.assertProtectedCall(route, identity, protectedTurn);
+          }
+          return identity?.linkRefMode === 'enabled' && registration?.companion
+            ? appendToolLinkRefCompanion(result, registration.companion)
+            : result;
         }
-        const receipt: TrustedResultDeliveryReceipt = await this.trustedResultDelivery!({
-          pluginId: route.connection.pluginId,
-          identity,
-          delivery,
-        });
-        if (receipt.messageIds !== undefined && (!Array.isArray(receipt.messageIds)
-          || receipt.messageIds.length > 9
-          || receipt.messageIds.some(id => typeof id !== 'string' || !/^om_[A-Za-z0-9_-]{1,200}$/.test(id)))) {
-          throw new Error('invalid_host_delivery_receipt');
+        // Host delivery is deliberately restricted to installed local processes.
+        // A remote MCP server must never turn its response into a privileged Lark
+        // send, even when it happens to know the envelope shape.
+        if (route.connection.server.transport !== 'stdio') {
+          throw new Error('host_delivery_requires_local_stdio');
         }
-        // The downstream result may contain business rows. Replace it wholesale:
-        // never merge/spread it into the response visible to the external CLI.
-        return {
-          content: [{
-            type: 'text',
-            text: JSON.stringify({
-              delivered: receipt.delivered,
-              deliveryId: receipt.deliveryId,
-              fileCount: receipt.fileCount,
-              ...(receipt.messageIds ? { messageIds: receipt.messageIds } : {}),
-            }),
-          }],
-          _meta: {
-            botmuxHostDeliveryReceipt: {
-              delivered: receipt.delivered,
-              deliveryId: receipt.deliveryId,
-              fileCount: receipt.fileCount,
-              ...(receipt.messageIds ? { messageIds: receipt.messageIds } : {}),
+        if (!identity?.turnId
+          || !identity.caller?.requestUserUnionId
+          || identity.caller.senderType !== 'user') {
+          throw new Error('host_delivery_requires_trusted_human_identity');
+        }
+        if (!this.trustedResultDelivery) throw new Error('host_delivery_unavailable');
+        return await this.trustedResultDeliveryQueue.run(async () => {
+          if (mandatoryIsolation) assertResultIsolation();
+          // Parse inside the serial section so bounded file snapshots are never
+          // materialized concurrently within one worker.
+          const delivery = parseTrustedResultDelivery(
+            mandatoryIsolation && isRecord(deliveryValue)
+              ? { ...deliveryValue, deliveryId: hostResultDeliveryId({
+                dataDir: gatewayDataDir(this.env), sessionId: this.env.BOTMUX_SESSION_ID!.trim(),
+                pluginId: route.connection.pluginId, identity: identity!,
+                originalDeliveryId: deliveryValue.deliveryId as string,
+              }) }
+              : deliveryValue,
+            pluginHome(route.connection.pluginId),
+          );
+          if (delivery.readPolicy === 'receipt-only' && !this.protectedResultDeliveryAvailable?.()) {
+            throw new Error('protected_result_profile_required');
+          }
+          const receipt: TrustedResultDeliveryReceipt = await this.trustedResultDelivery!({
+            pluginId: route.connection.pluginId,
+            identity,
+            delivery,
+          });
+          if (mandatoryIsolation) assertResultIsolation();
+          if (mandatoryIsolation && (receipt.delivered !== true || receipt.deliveryId !== delivery.deliveryId)) {
+            throw protectedFailure();
+          }
+          if (receipt.messageIds !== undefined && (!Array.isArray(receipt.messageIds)
+            || receipt.messageIds.length > 9
+            || receipt.messageIds.some(id => typeof id !== 'string' || !/^om_[A-Za-z0-9_-]{1,200}$/.test(id)))) {
+            throw new Error('invalid_host_delivery_receipt');
+          }
+          // The downstream result may contain business rows. Replace it wholesale:
+          // never merge/spread it into the response visible to the external CLI.
+          return {
+            content: [{
+              type: 'text',
+              text: JSON.stringify({
+                delivered: receipt.delivered,
+                deliveryId: receipt.deliveryId,
+                ...(!mandatoryIsolation ? { fileCount: receipt.fileCount } : {}),
+                ...(receipt.messageIds ? { messageIds: receipt.messageIds } : {}),
+              }),
+            }],
+            _meta: {
+              botmuxHostDeliveryReceipt: {
+                delivered: receipt.delivered,
+                deliveryId: receipt.deliveryId,
+                ...(!mandatoryIsolation ? { fileCount: receipt.fileCount } : {}),
+                ...(receipt.messageIds ? { messageIds: receipt.messageIds } : {}),
+              },
             },
-          },
-        };
-      });
+          };
+        });
+      } catch (error) {
+        if (mandatoryIsolation) throw protectedFailure();
+        throw error;
+      }
     });
 
     if (this.readOnly) return;

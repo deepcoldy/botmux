@@ -68,6 +68,22 @@ beforeEach(() => {
 });
 
 describe('freezeSessionSandboxDecision', () => {
+  it.each(['claude-code', 'codex'])('deeply freezes protected tool maps and does not replace them on restore (%s)', cliId => {
+    const ds = makeSession(); ds.session.cliId = cliId;
+    const cfg = botCfg({ sandbox: true, protectedResults: true,
+      protectedResultTools: { 'data-plugin': ['query', 'export'] } });
+    freezeSessionSandboxDecision(ds, cfg);
+    const expected = { 'data-plugin': ['query', 'export'] };
+    expect(mocks.updateSession).toHaveBeenCalledWith(expect.objectContaining({ protectedResultTools: expected }));
+    cfg.protectedResultTools!['data-plugin'].push('unapproved_live_tool');
+    cfg.protectedResultTools!['new-plugin'] = ['new_tool'];
+    expect(ds.session.protectedResultTools).toEqual(expected);
+    freezeSessionSandboxDecision(ds, cfg, { resume: true });
+    expect(ds.session.protectedResultTools).toEqual(expected);
+    expect(mocks.updateSession).toHaveBeenCalledTimes(1);
+    ds.session.protectedResultTools!['data-plugin'].push('session_only');
+    expect(cfg.protectedResultTools!['data-plugin']).not.toContain('session_only');
+  });
   it.each(['claude-code', 'codex'])('freezes protected result isolation before live configuration changes (%s)', cliId => {
     const ds = makeSession();
     ds.session.cliId = cliId;

@@ -18,6 +18,11 @@ import type { ProtectedLoopbackService } from './protected-http-egress-host.js';
 export const LARK_TOOL_BINDING_FILE = 'lark-tool-binding.json';
 export const LARK_TOOL_ROUTE = 'lark-tool-identity';
 
+export function larkToolExecutionLoopbackService(sessionId: string, ipcPort: number): ProtectedLoopbackService {
+  return { ...larkToolLoopbackService(sessionId, ipcPort), id: 'lark-tool-execute',
+    path: `/api/sessions/${sessionId}/lark-tool-execute` };
+}
+
 export function larkToolLoopbackService(sessionId: string, ipcPort: number): ProtectedLoopbackService {
   if (!/^[A-Za-z0-9._-]{1,200}$/.test(sessionId) || /^\.+$/.test(sessionId)
     || !Number.isSafeInteger(ipcPort) || ipcPort < 1 || ipcPort > 65535) {

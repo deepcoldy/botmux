@@ -2302,6 +2302,28 @@ describe('loadBotConfigs', () => {
     expect(configs[0].cliId).toBe('claude-code'); // default
   });
 
+  it.each([
+    { protectedResults: false, protectedResultTools: { 'data-plugin': ['query'] } },
+    { protectedResultTools: [] }, { protectedResultTools: null },
+    { protectedResultTools: { 'data-plugin': 'query' } }, { protectedResultTools: { 'data-plugin': [] } },
+    { protectedResultTools: { 'bad/plugin': ['query'] } }, { protectedResultTools: { 'data-plugin': ['*'] } },
+    { protectedResultTools: { 'data-plugin': [123] } },
+  ])('rejects malformed protected tool declarations through the real config loader: %j', invalid => {
+    process.env.BOTS_CONFIG = '/tmp/bots.json';
+    fsMock.existsSync.mockReturnValue(true);
+    fsMock.readFileSync.mockReturnValue(JSON.stringify([{ larkAppId: 'cli_protected', larkAppSecret: 'secret',
+      sandbox: true, protectedResults: true, ...invalid }]));
+    expect(() => mod.loadBotConfigs()).toThrow(/protectedResultTools/);
+  });
+
+  it('loads explicit protected tool maps for managed sandbox configurations', () => {
+    process.env.BOTS_CONFIG = '/tmp/bots.json'; fsMock.existsSync.mockReturnValue(true);
+    const tools = { 'data-plugin': ['query', 'export'], 'report-plugin': ['report.summary'] };
+    fsMock.readFileSync.mockReturnValue(JSON.stringify([{ larkAppId: 'cli_protected', larkAppSecret: 'secret',
+      sandbox: true, protectedResults: true, protectedResultTools: tools }]));
+    expect(mod.loadBotConfigs()[0]).toMatchObject({ protectedResults: true, protectedResultTools: tools });
+  });
+
   it('compatibly ignores legacy envelopeInjection for the indexed daemon slot', () => {
     process.env.BOTS_CONFIG = '/tmp/bots.json';
     fsMock.existsSync.mockReturnValue(true);

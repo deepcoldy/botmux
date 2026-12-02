@@ -88,7 +88,7 @@ import { join, basename, dirname, delimiter, relative, extname, isAbsolute, reso
 import { resolveBotmuxWrapperBinDir, prependBotmuxBin } from './core/botmux-wrapper.js';
 import { sessionIdentityBinDir, publishActiveTurn, canonicalPathNearest, GIT_ASKPASS_BASENAME, prepareTurnGitConfigEnv } from './core/cli-identity.js';
 import { workerCliExecutionReport } from './core/cli-execution-mode.js';
-import { prepareLarkToolEnv, usesLarkToolBinding, cleanupLarkToolBinding, larkToolBindingPath, resolveLarkToolDataDir, resolveIdentityStorageModel, larkToolLoopbackService } from './core/lark-tool-binding.js';
+import { prepareLarkToolEnv, usesLarkToolBinding, cleanupLarkToolBinding, larkToolBindingPath, resolveLarkToolDataDir, resolveIdentityStorageModel, larkToolLoopbackService, larkToolExecutionLoopbackService } from './core/lark-tool-binding.js';
 import { ProtectedResultStore } from './services/protected-result-store.js';
 import { protectedResultProfileAvailable } from './services/protected-result-delivery.js';
 import { tokenStoreProtection, capabilityOn, larkUserNative } from './services/trigger-user-auth.js';
@@ -412,6 +412,7 @@ import type {
   GatewayTrustedTurnIdentity,
   GatewayTrustedResultDeliveryHandler,
 } from './core/plugins/mcp/gateway.js';
+import { protectedResultEgressPolicy } from './core/plugins/mcp/result-egress-policy.js';
 import {
   awaitTrustedResultDeliveryAck,
   consumeTrustedResultDeliverySources,
@@ -3631,6 +3632,7 @@ async function prepareCliPluginGenerationAndGateway(
         process.env.SESSION_DATA_DIR ?? config.session.dataDir,
         isWorkflowWorker(),
       ) ? [larkToolLoopbackService(cfg.sessionId, daemonIpcPort),
+        ...(cfg.protectedResults ? [larkToolExecutionLoopbackService(cfg.sessionId, daemonIpcPort)] : []),
         ...(cfg.bytedcliContainment ? bytedcliLoopbackServices(daemonIpcPort) : [])] : [];
       sessionProtectedHttpEgressHost = await startSessionProtectedHttpEgressHost({
         sessionId: cfg.sessionId,
@@ -3724,6 +3726,7 @@ async function startAndRecordSessionMcpGatewayHost(sessionId: string): Promise<v
     } } : {}),
     trustedResultDelivery: deliverPluginResultThroughHost,
     ...(lastInitConfig?.protectedResults === true ? {
+      resultEgressPolicy: protectedResultEgressPolicy(true, lastInitConfig.protectedResultTools),
       protectedResultDeliveryAvailable: () => protectedResultProfileAvailable({
         enabled: lastInitConfig?.protectedResults === true,
         withholdCredentials: lastInitConfig?.sandboxWithholdBotSecret === true,

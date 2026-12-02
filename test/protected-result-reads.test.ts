@@ -82,7 +82,7 @@ describe('protected result reads through production IM clients', () => {
     expect(request).toHaveBeenCalledTimes(1);
     expect(String(request.mock.calls[0][0].url)).not.toContain('/resources/');
   });
-  it('redacts opaque forwarded input and copied resource keys before automatic prompt parsing', () => {
+  it('keeps ordinary cross-chat forwards and copied resource keys available to automatic prompt parsing', () => {
     for (const [type, content] of [
       ['merge_forward', { items: [card()] }],
       ['file', { file_key: 'file_sensitive', file_name: `${secret}.xlsx` }],
@@ -90,9 +90,11 @@ describe('protected result reads through production IM clients', () => {
       const result = parseEventMessage({ sender: { sender_id: { open_id: 'ou_sender' }, sender_type: 'user' },
         message: { message_id: 'om_copy', chat_id: 'oc_other', message_type: type,
           content: JSON.stringify(content), create_time: '1700000000000' } });
-      expect(result.resources).toEqual([]);
-      expect(JSON.stringify(result)).not.toContain(secret);
-      expect(JSON.stringify(result)).not.toContain('file_sensitive');
+      expect(JSON.stringify(result)).not.toContain(PROTECTED_RESULT_PLACEHOLDER);
+      if (type === 'file') expect(result.resources).toEqual(expect.arrayContaining([
+        expect.objectContaining({ key: 'file_sensitive' }),
+      ]));
+      else expect(result.parsed.content).toContain('合并转发');
     }
   });
 });
