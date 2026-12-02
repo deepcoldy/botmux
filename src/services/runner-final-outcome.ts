@@ -14,7 +14,7 @@ export function runnerFinalOutcome(cliId: string | undefined, errorCode: unknown
     return { status: 'failed', errorCode: typeof errorCode === 'string' && isCodexRecoverableErrorCode(errorCode)
       ? errorCode : 'codex_app_turn_failed' };
   }
-  if (!['minimax', 'antigravity', 'atomcode'].includes(cliId ?? '') || errorCode === undefined) return { status: 'completed' };
+  if (!['minimax', 'antigravity', 'atomcode', 'qodercli'].includes(cliId ?? '') || errorCode === undefined) return { status: 'completed' };
   if (errorCode === 'cancelled') return { status: 'cancelled', errorCode };
   return {
     status: 'failed',
