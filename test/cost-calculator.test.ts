@@ -505,6 +505,71 @@ describe('getSessionTokenUsage', () => {
     }).context).toEqual({ usedTokens: 227 });
   });
 
+  it('flags contextCompactResetPending when the latest compact_boundary postdates the last context usage', () => {
+    // The post-/compact window: the pre-compact turn's 265,921 is still the
+    // last native context measurement, and the compact_boundary marker is the
+    // later line. The statusline all-zero frame in this window keeps the same
+    // session identity, so aggregation needs this order signal to suppress the
+    // stale fallback instead of restoring 265,921.
+    const compactBoundary = JSON.stringify({
+      type: 'system',
+      subtype: 'compact_boundary',
+      timestamp: '2026-12-01T07:56:29.867Z',
+      compactMetadata: { trigger: 'manual' },
+    });
+    setupJsonl([
+      assistantLine({ input: 1_000, output: 123, cacheRead: 264_921 }),
+      compactBoundary,
+    ].join('\n'));
+
+    const snap = getSessionUsageSnapshot({
+      cliId: 'claude-code',
+      sessionId: 's1',
+      cwd: '/tmp',
+      fresh: true,
+    });
+    // The fold intentionally preserves the last measurement across the marker.
+    expect(snap.context).toEqual({ usedTokens: 265_921 });
+    expect(snap.contextCompactResetPending).toBe(true);
+  });
+
+  it('clears contextCompactResetPending once a post-compact context usage is folded', () => {
+    const compactBoundary = JSON.stringify({
+      type: 'system',
+      subtype: 'compact_boundary',
+      timestamp: '2026-12-01T07:56:29.867Z',
+      compactMetadata: { trigger: 'auto' },
+    });
+    setupJsonl([
+      assistantLine({ input: 1_000, output: 123, cacheRead: 264_921 }),
+      compactBoundary,
+      assistantLine({ input: 500, output: 40, cacheRead: 46_606 }),
+    ].join('\n'));
+
+    const snap = getSessionUsageSnapshot({
+      cliId: 'claude-code',
+      sessionId: 's1',
+      cwd: '/tmp',
+      fresh: true,
+    });
+    expect(snap.context).toEqual({ usedTokens: 47_106 });
+    expect(snap.contextCompactResetPending).toBe(false);
+  });
+
+  it('leaves contextCompactResetPending false for a transcript without compact boundaries', () => {
+    setupJsonl([
+      assistantLine({ input: 100, output: 50, cacheRead: 20, cacheCreate: 5 }),
+    ].join('\n'));
+
+    const snap = getSessionUsageSnapshot({
+      cliId: 'claude-code',
+      sessionId: 's1',
+      cwd: '/tmp',
+      fresh: true,
+    });
+    expect(snap.contextCompactResetPending).toBe(false);
+  });
+
   it('reports the latest user turn delta (turnTokens) separate from the cumulative total', () => {
     // Turn 1: user + 1 assistant step. Turn 2: user + 2 assistant steps (a
     // tool_use step then the final answer). turnTokens is turn 2's own delta

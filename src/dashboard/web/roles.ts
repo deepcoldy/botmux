@@ -404,6 +404,7 @@ export async function runMessageListenerPreview(
   const body = await readJson(r);
   return {
     ok: r.ok && body.ok !== false,
+    runId: r.ok && typeof body.runId === 'string' && body.runId.trim() ? body.runId : undefined,
     requestedLimit: body.requestedLimit ?? normalizeListenerPreviewLimit(limit),
     matches: body.matches ?? [],
     results: body.results,
@@ -419,7 +420,7 @@ export async function loadMessageListenerRunPreviewStatus(
   const r = await fetch(`/api/message-listeners/${encodeURIComponent(larkAppId)}/${encodeURIComponent(chatId)}/run-preview/${encodeURIComponent(runId)}`);
   const body = await readJson(r);
   return {
-    ok: r.ok && body.ok !== false,
+    ok: r.ok && body.ok === true && body.runId === runId && Array.isArray(body.results),
     runId: body.runId,
     results: body.results,
     error: body.error,

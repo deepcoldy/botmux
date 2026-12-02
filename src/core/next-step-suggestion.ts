@@ -20,6 +20,7 @@ import { createHash } from 'node:crypto';
 import type { DaemonSession } from './types.js';
 import { serializeCardWrite } from './card-element-writes.js';
 import { sameMergedTurnGroup } from './turn-absorption-state.js';
+import { currentReplyCardTurnId } from './reply-card-turn-ownership.js';
 import {
   buildNextStepElement,
   nextStepPlacement,
@@ -175,6 +176,19 @@ export function editableSuggestionIsCurrent(
     && facts.lastTurnTerminalStatus === 'completed'
     && facts.lastTurnTerminalTurnId === msg.turnId
     && facts.lastTurnTerminalDispatchAttempt === msg.dispatchAttempt;
+}
+
+/** Production gate: recovery can own the reply card without replacing the IM cursor. */
+export function editableSuggestionIsCurrentForSession(
+  ds: DaemonSession,
+  msg: { turnId?: string; dispatchAttempt?: number },
+): boolean {
+  return editableSuggestionIsCurrent({
+    currentTurnId: currentReplyCardTurnId(ds),
+    lastTurnTerminalTurnId: ds.lastTurnTerminalTurnId,
+    lastTurnTerminalStatus: ds.lastTurnTerminalStatus,
+    lastTurnTerminalDispatchAttempt: ds.lastTurnTerminalDispatchAttempt,
+  }, msg);
 }
 
 export function noteNextStepSuggestion(ds: DaemonSession, turnId: string | undefined, text: string, io: NextStepIo, editable = false): void {
