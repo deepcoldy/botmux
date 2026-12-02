@@ -5068,8 +5068,12 @@ export async function handleCommand(
           sessionDataDir: config.session.dataDir,
         };
         if (logoutAll) {
+          // 生产 fleet 一个 daemon 只注册一个 bot（BOTMUX_BOT_INDEX），进程内 getBot
+          // 看不到目录里其他 appId；兄弟机器人的 brand 从 bots.json 全量配置解析，
+          // 否则跨 brand（feishu/lark）时 clearUserToken 的 brand 校验会跳过删 token 文件。
           await revokeAllTriggerUserAuth({ ...revokeArgs, brandOf: appId => {
-            try { return normalizeBrand(getBot(appId).config.brand); } catch { return undefined; }
+            const cfg = loadBotConfigs().find(candidate => candidate.larkAppId === appId);
+            return cfg ? normalizeBrand(cfg.brand) : undefined;
           } });
         } else {
           await revokeTriggerUserAuth(revokeArgs);

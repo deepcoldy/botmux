@@ -613,7 +613,14 @@ vi.mock('../src/services/revoke-trigger-user-auth.js', () => ({
   revokeTriggerUserAuth: vi.fn(async () => ({
     ok: true,
     openId: 'ou_sender',
-    removed: { larkCli: false, bytedcli: false, userToken: false },
+    removed: { larkCli: false, bytedcli: false, meego: false, userToken: false },
+    remoteLogout: { larkCli: 'skipped', bytedcli: 'skipped' },
+    identitiesDropped: 0,
+  })),
+  revokeAllTriggerUserAuth: vi.fn(async () => ({
+    ok: true,
+    openId: 'ou_sender',
+    removed: { larkCli: false, bytedcli: false, meego: true, userToken: false },
     remoteLogout: { larkCli: 'skipped', bytedcli: 'skipped' },
     identitiesDropped: 0,
   })),
@@ -841,7 +848,7 @@ import { createRepoWorktree, pushWorktreeBranch, isLinkedWorktree, mainWorktreeF
 import { discoverAdoptableSessions, validateAdoptTarget } from '../src/core/session-discovery.js';
 import { listCodexAppThreads } from '../src/services/codex-app-threads.js';
 import { discoverSlashCommandsForAdapter } from '../src/core/command-discovery.js';
-import { revokeTriggerUserAuth } from '../src/services/revoke-trigger-user-auth.js';
+import { revokeAllTriggerUserAuth, revokeTriggerUserAuth } from '../src/services/revoke-trigger-user-auth.js';
 
 // ─── Fixtures ───────────────────────────────────────────────────────────────
 
@@ -8406,6 +8413,7 @@ describe('handleCommand', () => {
   describe('/logout', () => {
     beforeEach(() => {
       vi.mocked(revokeTriggerUserAuth).mockClear();
+      vi.mocked(revokeAllTriggerUserAuth).mockClear();
     });
 
     it('revokes only the sender, even when the text names someone else', async () => {
@@ -8420,6 +8428,25 @@ describe('handleCommand', () => {
       const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
       expect(replyContent.length).toBeGreaterThan(0);
       expect(replyContent).not.toContain('ou_other');
+    });
+
+    it('/logout all uses the cross-bot revocation and resolves sibling brands from bots.json', async () => {
+      vi.mocked(loadBotConfigs).mockReturnValueOnce([
+        { larkAppId: 'app-1', brand: 'feishu' },
+        { larkAppId: 'app-2', brand: 'lark' },
+      ] as any);
+      const deps = makeDeps();
+      await handleCommand('/logout', ROOT_ID, makeLarkMessage('/logout all'), deps, LARK_APP_ID);
+      expect(revokeAllTriggerUserAuth).toHaveBeenCalledTimes(1);
+      expect(revokeTriggerUserAuth).not.toHaveBeenCalled();
+      const args = vi.mocked(revokeAllTriggerUserAuth).mock.calls[0]![0] as {
+        openId: string; appId: string; brand: string; brandOf: (appId: string) => string | undefined;
+      };
+      expect(args).toMatchObject({ openId: 'ou_sender', appId: 'app-1', brand: 'feishu' });
+      expect(args.brandOf('app-2')).toBe('lark');
+      expect(args.brandOf('app-missing')).toBeUndefined();
+      const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
+      expect(replyContent).toContain(t('cmd.logout.ok_all', undefined, 'zh'));
     });
 
     it('does not revoke when the sender id is unusable', async () => {
