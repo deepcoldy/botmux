@@ -40,3 +40,15 @@ export function scaleMs(ms: number): number {
 export function delay(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, scaleMs(ms)));
 }
+
+/**
+ * Parse a strictly positive finite millisecond override from a test-only env
+ * var. Returns `undefined` when unset or invalid so production defaults stay
+ * byte-for-byte unchanged.
+ */
+export function parseTestMsEnv(envName: string): number | undefined {
+  const raw = process.env[envName];
+  if (raw === undefined || raw === '') return undefined;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}

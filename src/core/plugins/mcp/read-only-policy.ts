@@ -5,6 +5,9 @@ import { pluginRuntimeDir, pluginsHome } from '../paths.js';
 import type { SessionMcpRuntimeManifest } from './session-runtime.js';
 import type { GatewayTrustedTurnIdentity } from './gateway.js';
 import type { WorkerSessionEventScope } from '../../../services/session-event-scope.js';
+import { PROTECTED_MCP_CONTAINMENT_PROFILE, PROTECTED_MCP_EGRESS_GUARD_CONTAINMENT_PROFILE, type ProtectedMcpWorkerPolicy } from '../../protected-mcp-capabilities.js';
+import { normalizeProtectedHttpEgressPolicy } from '../../protected-http-egress.js';
+import type { PluginMcpServer } from '../types.js';
 
 /** An administrator's exact, audited tool grants. MCP annotations are not authority. */
 export type HostReadOnlyMcpTools = Readonly<Record<string, readonly string[]>>;
@@ -23,6 +26,17 @@ export function parseHostReadOnlyMcpTools(raw: unknown): HostReadOnlyMcpTools | 
 
 export function approvedReadOnlyTools(policy: HostReadOnlyMcpTools | undefined, pluginId: string): readonly string[] {
   return policy && Object.hasOwn(policy, pluginId) ? policy[pluginId] : [];
+}
+
+/** Mixed host execution admits only a configured local capability with a
+ * supported containment contract. A descriptor alone is never authority. */
+export function approvedProtectedMcpServer(pluginId: string, server: PluginMcpServer, policy: ProtectedMcpWorkerPolicy | undefined): boolean {
+  if (server.transport !== 'stdio' || !server.protectedCapability) return false;
+  return !!policy?.capabilities.some(capability => capability.id === server.protectedCapability
+    && capability.allowedPluginIds.includes(pluginId)
+    && (capability.containmentProfile === PROTECTED_MCP_EGRESS_GUARD_CONTAINMENT_PROFILE
+      ? !!normalizeProtectedHttpEgressPolicy(server.protectedEgressPolicy)
+      : capability.containmentProfile === PROTECTED_MCP_CONTAINMENT_PROFILE && !server.protectedEgressPolicy));
 }
 
 /** Strict host execution consumes only a regular, private runtime tree. A link
@@ -62,6 +76,18 @@ export function assertHostReadOnlyMcpRuntime(manifest: SessionMcpRuntimeManifest
       || entry.readOnlyTools.some(tool => !approvedReadOnlyTools(grants, entry.pluginId).includes(tool)))) {
     throw new Error('host read-only MCP snapshot is missing or unapproved');
   }
+}
+
+/** Restricted snapshots can contain audited reads and configured protected
+ * stdio connections, each governed by its own existing policy. */
+export function assertHostRestrictedMcpRuntime(manifest: SessionMcpRuntimeManifest | null | undefined, tools: HostReadOnlyMcpTools | undefined, protectedPolicy: ProtectedMcpWorkerPolicy | undefined): void {
+  if (!manifest || !Array.isArray(manifest.entries)
+    || new Set(manifest.entries.map(entry => entry.pluginId)).size !== manifest.entries.length
+    || manifest.entries.some(entry => !manifest.pluginIds.includes(entry.pluginId)
+      || (!entry.readOnlyTools && !approvedProtectedMcpServer(entry.pluginId, entry.server, protectedPolicy)))) {
+    throw new Error('host restricted MCP snapshot is missing or unapproved');
+  }
+  assertHostReadOnlyMcpRuntime({ ...manifest, entries: manifest.entries.filter(entry => entry.readOnlyTools) }, tools ?? {});
 }
 
 /** Scheduled turns need a proven execution, but never a fabricated human caller. */

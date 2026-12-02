@@ -1,0 +1,11 @@
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  We're changing auto mode to no longer charge for classifier requests in Claude Code.
+
+  However, this session isn't eligible because your requests go through llmbox.bytedance.net, which isn't compatible with this update.
+
+  Auto mode works for now, and its classifier requests are billed as before. An upcoming release removes this fallback. In sessions like this one, each
+  checked action will then be asked about or denied.
+
+  To fix it and access the new version of auto mode, ask your gateway to implement: https://code.claude.com/docs/en/auto-mode-classifier-billing
+
+  Enter to continue · Esc to cancel

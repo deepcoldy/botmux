@@ -9,6 +9,7 @@ import {
 } from './preview-port-owner.js';
 import type { DaemonSession } from './types.js';
 import { larkToolIdentityEnabled } from './lark-tool-binding.js';
+import { isWebhookCredentialTurn } from './workflow-event-turn.js';
 import type { CliExecutionMode } from './cli-execution-mode.js';
 import { parseScheduledTurnId } from './scheduled-turn-provenance.js';
 import {
@@ -74,6 +75,44 @@ export function snapshotProcessIdentities(
     if (complete && identities.length > 0) return identities.sort();
   }
   return undefined;
+}
+
+/** Only admit processes proven to belong to an ordinary turn. Taking every
+ * live PID here would reclassify an earlier webhook's work as machine Git. */
+export function snapshotPreDispatchGitProcesses(
+  ds: DaemonSession, previous: ReadonlySet<string>, procRoot = '/proc',
+): ReadonlySet<string> {
+  const origin = ds.managedTurnOrigin;
+  const attestation = ds.localProcessAttestation;
+  if (!origin?.turnId || !origin.capability || !origin.preexistingProcessIdentities?.length
+    || isWebhookCredentialTurn(origin.turnId) || isWebhookCredentialTurn(origin.identityTurnId ?? origin.turnId)
+    || (procRoot === '/proc' && process.platform !== 'linux') || ds.session.status !== 'active'
+    || !ds.worker || ds.worker.killed || ds.worker.connected === false || !attestation
+    || attestation.workerGeneration !== ds.workerGeneration) return previous;
+  const roots = [
+    [attestation.cliPid, attestation.cliProcStart],
+    [attestation.enginePid, attestation.engineProcStart],
+  ] as const;
+  const trustedRootPids = new Set<number>();
+  for (const [pid, start] of roots) {
+    if (pid === undefined && start === undefined) continue;
+    if (pid === undefined || !start || readProcStart(pid, procRoot) !== start) return previous;
+    trustedRootPids.add(pid);
+  }
+  if (!trustedRootPids.size) return previous;
+  const live = collectProcfsSessionLineageStartTimes(procRoot, [...trustedRootPids], { strict: true });
+  if (!live || !roots.every(([pid, start]) => pid === undefined || live.get(pid) === start)) return previous;
+  const preexistingProcessIdentities = new Set(origin.preexistingProcessIdentities);
+  const codexCli = (ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId) === 'codex';
+  const ordinary = new Set<string>();
+  for (const [pid, procStart] of live) {
+    if (trustedRootPids.has(pid)) continue;
+    const identity = `${pid}:${procStart}`;
+    if (previous.has(identity) || (peerBelongsToCurrentTurn({
+      peer: { pid, procStart }, trustedRootPids, procRoot, preexistingProcessIdentities, codexCli,
+    }) && readProcStart(pid, procRoot) === procStart)) ordinary.add(identity);
+  }
+  return ordinary;
 }
 
 /** Resolve the process that owns the client half of one live loopback TCP request. */
@@ -161,6 +200,8 @@ function peerBelongsToCurrentTurn(input: {
   trustedRootPids: ReadonlySet<number>;
   procRoot: string;
   preexistingProcessIdentities: ReadonlySet<string>;
+  /** When present, prove an older non-native ancestor instead of the live turn. */
+  preDispatchGitProcesses?: ReadonlySet<string>;
   /** The session runs the Codex CLI. */
   codexCli: boolean;
   onRefusal?: (reason: string) => void;
@@ -169,8 +210,9 @@ function peerBelongsToCurrentTurn(input: {
   if (!supportsKernelProcessInspection(input.procRoot)) return stop('platform unsupported');
   const darwinMode = usesDarwinLibproc(input.procRoot);
   let pid = input.peer.pid;
+  let hasPriorGitAncestor = false;
   for (let depth = 0; depth < 32 && pid > 1; depth++) {
-    if (input.trustedRootPids.has(pid)) return true;
+    if (input.trustedRootPids.has(pid)) return input.preDispatchGitProcesses ? hasPriorGitAncestor : true;
     let parent: number;
     let started: string | undefined;
     let comm: () => string;
@@ -198,14 +240,23 @@ function peerBelongsToCurrentTurn(input: {
         return stop(`pid ${pid} is unreadable`);
       }
     }
-    if (input.preexistingProcessIdentities.has(`${pid}:${started}`)) {
-      // Only traverse the native dispatcher or the native Codex binary as an
-      // ancestor of a new tool. Neither can itself claim this turn, nor can
-      // old tool descendants.
-      if (pid === input.peer.pid) return stop(`pid ${pid} comm ${comm()} is the peer itself and was pre-existing`);
-      if (!isNativeCodexToolHost(pid, parent, input.procRoot, input.trustedRootPids, input.codexCli)
-        && !(input.codexCli && isNativeCodexProcess(pid, input.procRoot, input.trustedRootPids))) {
-        return stop(`pid ${pid} comm ${comm()} was pre-existing and is not ${input.codexCli ? 'a native Codex process under a trusted root' : 'the native Codex tool host (the session does not run the Codex CLI)'}`);
+    const processIdentity = `${pid}:${started}`;
+    const existedBeforeDispatch = input.preDispatchGitProcesses?.has(processIdentity);
+    if (input.preexistingProcessIdentities.has(processIdentity) || existedBeforeDispatch) {
+      const nativeHost = isNativeCodexToolHost(pid, parent, input.procRoot, input.trustedRootPids, input.codexCli)
+        || (input.codexCli && isNativeCodexProcess(pid, input.procRoot, input.trustedRootPids));
+      if (input.preDispatchGitProcesses) {
+        // A persistent CLI dispatcher belongs to every turn. Only an older
+        // task below it can establish that this Git call predates dispatch.
+        if (!nativeHost && existedBeforeDispatch) hasPriorGitAncestor = true;
+      } else {
+        // Only traverse the native dispatcher or the native Codex binary as an
+        // ancestor of a new tool. Neither can itself claim this turn, nor can
+        // old tool descendants.
+        if (pid === input.peer.pid) return stop(`pid ${pid} comm ${comm()} is the peer itself and was pre-existing`);
+        if (!nativeHost) {
+          return stop(`pid ${pid} comm ${comm()} was pre-existing and is not ${input.codexCli ? 'a native Codex process under a trusted root' : 'the native Codex tool host (the session does not run the Codex CLI)'}`);
+        }
       }
       if (readProcStart(pid, input.procRoot) !== started) return stop(`pid ${pid} comm ${comm()} changed start time`);
     }
@@ -263,6 +314,7 @@ export interface CurrentTurnPeerAttestationInput {
  */
 export function attestCurrentExecutionLoopbackPeer(
   input: CurrentTurnPeerAttestationInput,
+  preDispatchGitProcesses?: ReadonlySet<string>,
 ): CurrentExecutionPeerAttestation | null {
   const procRoot = input.procRoot ?? '/proc';
   const ds = input.findSession(input.sessionId);
@@ -301,6 +353,9 @@ export function attestCurrentExecutionLoopbackPeer(
     ?? expectedScheduledToolActor?.openId ?? expectedScheduledControlActor?.openId;
   const refuse = (reason: string): null => { input.onRefusal?.(reason); return null; };
   if (!ds) return refuse('no session');
+  if (preDispatchGitProcesses && (ds.session.sessionId !== input.sessionId || ds.worker?.connected === false)) {
+    return refuse('session or worker changed');
+  }
   if (ds.session.status !== 'active') return refuse('session not active');
   if (!larkToolIdentityEnabled({ chatId: ds.chatId, apiOnly: ds.initConfig?.apiOnly, headless: ds.session.headless })) return refuse('lark tool identity disabled');
   if (!turnId || generation === undefined) return refuse('no live turn');
@@ -344,7 +399,7 @@ export function attestCurrentExecutionLoopbackPeer(
   const roots = `trusted roots ${[...trustedRootPids].join(',')}`;
   if (!peerBelongsToCurrentTurn({
     peer: input.peer, trustedRootPids, procRoot,
-    preexistingProcessIdentities,
+    preexistingProcessIdentities, preDispatchGitProcesses,
     codexCli: (ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId) === 'codex',
     onRefusal: reason => input.onRefusal?.(`${reason}; ${roots}`),
   })) {
@@ -362,6 +417,14 @@ export function attestCurrentExecutionLoopbackPeer(
       : {}),
     processIdentities: [...processIdentities],
   };
+}
+
+/** A separate proof used only to retain ordinary Git for pre-existing tasks. */
+export function attestPreDispatchGitPeer(
+  input: CurrentTurnPeerAttestationInput,
+  preDispatchGitProcesses: ReadonlySet<string>,
+): boolean {
+  return attestCurrentExecutionLoopbackPeer(input, preDispatchGitProcesses) !== null;
 }
 
 /** Human identity remains a separate requirement for actor callers. An

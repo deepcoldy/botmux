@@ -291,6 +291,91 @@ describe('FeishuHistoryView & message renderers', () => {
     expect(JSON.stringify(renderer!.toJSON())).toContain('grandchild text');
   });
 
+  it('keeps the parent of an unavailable nested forward and retries only the selected message', async () => {
+    stubBrowserWindow();
+    let available = false;
+    const forward = (messageId: string, title: string): HistoryMessageItem => ({
+      messageId, msgType: 'merge_forward', parts: [{ type: 'merge_forward', messageId, title }],
+    });
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.endsWith('/outer/merge-forward')) return Response.json({ ok: true, messages: [
+        { messageId: 'sibling', content: 'visible parent context' }, forward('inner', 'Inner forward'),
+      ] });
+      return available ? Response.json({ ok: true, messages: [{ content: 'recovered content' }] })
+        : Response.json({ ok: false, error: 'message_not_found' }, { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    await act(async () => { renderer = TestRenderer.create(React.createElement(FeishuHistoryView, {
+      sessionId: 'allowed', messages: [forward('outer', 'Outer forward')],
+    })); });
+    const click = async (className: string) => {
+      const buttons = renderer!.root.findAllByProps({ className });
+      expect(buttons.length).toBeGreaterThan(0);
+      await act(async () => { buttons.at(-1)!.props.onClick(); });
+    };
+    await click('fh-merge-forward-card');
+    await click('fh-merge-forward-card');
+    expect(JSON.stringify(renderer!.toJSON())).not.toContain('message_not_found');
+    await click('fh-drawer-back');
+    expect(JSON.stringify(renderer!.toJSON())).toContain('visible parent context');
+    await click('fh-merge-forward-card');
+    available = true;
+    await click('fh-drawer-retry');
+    expect(JSON.stringify(renderer!.toJSON())).toContain('recovered content');
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      '/api/sessions/allowed/history/outer/merge-forward',
+      ...Array(3).fill('/api/sessions/allowed/history/inner/merge-forward'),
+    ]);
+  });
+
+  it('keeps session-level nested 404 details visible', async () => {
+    stubBrowserWindow();
+    const forward = (messageId: string): HistoryMessageItem => ({
+      messageId, msgType: 'merge_forward', parts: [{ type: 'merge_forward', messageId }],
+    });
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => url.endsWith('/outer/merge-forward')
+      ? Response.json({ ok: true, messages: [forward('inner')] })
+      : Response.json({ ok: false, error: 'unknown_session' }, { status: 404 })));
+    await act(async () => { renderer = TestRenderer.create(React.createElement(FeishuHistoryView, {
+      sessionId: 'removed-session', messages: [forward('outer')],
+    })); });
+    for (let index = 0; index < 2; index++) {
+      await act(async () => { renderer!.root.findAllByProps({ className: 'fh-merge-forward-card' }).at(-1)!.props.onClick(); });
+    }
+    expect(JSON.stringify(renderer!.toJSON())).toContain('unknown_session');
+    expect(renderer!.root.findAllByProps({ className: 'fh-drawer-back' })).toHaveLength(1);
+    expect(renderer!.root.findAllByProps({ className: 'fh-drawer-retry' })).toHaveLength(1);
+  });
+
+  it.each([true, false])('ignores the older expansion in the cache and drawer (switch session=%s)', async switchSession => {
+    stubBrowserWindow();
+    const pending: Array<(response: Response) => void> = [];
+    vi.stubGlobal('fetch', () => new Promise<Response>(resolve => pending.push(resolve)));
+    const props = (sessionId: string) => ({ sessionId, messages: [{ messageId: 'same', msgType: 'merge_forward',
+      parts: [{ type: 'merge_forward' as const, messageId: 'same', title: 'Forward' }] }] });
+    await act(async () => { renderer = TestRenderer.create(React.createElement(FeishuHistoryView, props('first'))); });
+    const click = async (className: string) => {
+      await act(async () => { renderer!.root.findByProps({ className }).props.onClick(); });
+    };
+    await click('fh-merge-forward-card');
+    if (switchSession) {
+      await act(async () => { renderer!.update(React.createElement(FeishuHistoryView, props('second'))); });
+    } else {
+      await click('fh-drawer-close');
+    }
+    await click('fh-merge-forward-card');
+    const resolve = async (index: number, content: string) => {
+      await act(async () => { pending[index]!(Response.json({ ok: true, messages: [{ content }] })); });
+    };
+    await resolve(1, 'current message');
+    await resolve(0, 'obsolete message');
+    await click('fh-drawer-close');
+    await click('fh-merge-forward-card');
+    expect(pending).toHaveLength(2);
+    expect(JSON.stringify(renderer!.toJSON())).toContain('current message');
+    expect(JSON.stringify(renderer!.toJSON())).not.toContain('obsolete message');
+  });
+
   it('renders Feishu Schema 2.0 card with colored header, table, collapsible panel toggle, and XSS-safe markdown', async () => {
     const cardHtml = renderFeishuMarkdownHtml(
       'Hello <script>alert(1)</script> [bad](javascript:alert(1)) [ok](https://example.com) <font color="green">**94%**</font> <at id="ou_1"></at>',
