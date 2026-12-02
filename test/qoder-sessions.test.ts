@@ -700,4 +700,73 @@ describe('discoverQoderSessions', () => {
       expect(await discoverQoderSessions({ configDir, workingDir: workDir, targetId: 'fifo-sess' })).toEqual([]);
     }
   });
+
+  it('applies the exclude set in listing mode before the limit truncation', async () => {
+    writeJsonl(configDir, qoderProjectSlug(workDir), UUID_1, [
+      { type: 'workspace-directories', directories: [workDir] },
+      { type: 'user', cwd: workDir, message: { role: 'user', content: 'Older live session' }, timestamp: '2026-12-01T00:00:00.000Z' },
+    ]);
+    writeJsonl(configDir, qoderProjectSlug(workDir), UUID_2, [
+      { type: 'workspace-directories', directories: [workDir] },
+      { type: 'user', cwd: workDir, message: { role: 'user', content: 'Newer live session' }, timestamp: '2026-12-02T00:00:00.000Z' },
+    ]);
+
+    const all = await discoverQoderSessions({ configDir });
+    expect(all.map((s) => s.cliSessionId).sort()).toEqual([UUID_1, UUID_2].sort());
+
+    const excluded = await discoverQoderSessions({ configDir, exclude: new Set([UUID_2]) });
+    expect(excluded.map((s) => s.cliSessionId)).toEqual([UUID_1]);
+
+    // Exclusion is applied before the limit slice: dropping the newest id lets the older one surface under limit=1.
+    const excludedWithLimit = await discoverQoderSessions({
+      configDir,
+      limit: 1,
+      exclude: new Set([UUID_2]),
+    });
+    expect(excludedWithLimit.map((s) => s.cliSessionId)).toEqual([UUID_1]);
+
+    // Without exclusion the limit still keeps the newest session.
+    const limited = await discoverQoderSessions({ configDir, limit: 1 });
+    expect(limited.map((s) => s.cliSessionId)).toEqual([UUID_2]);
+  });
+
+  it('recovers tail metadata via adaptive tail expansion when an oversized final line fills the default window', async () => {
+    const tailTimestamp = 1_796_400_000_000;
+    const filler = 'f'.repeat(8_000);
+    const lines: Array<Record<string, unknown>> = [
+      { type: 'workspace-directories', directories: [workDir] },
+      { type: 'runtime-config', model: 'auto', timestamp: 1_700_000_000_000 },
+      { type: 'user', cwd: workDir, message: { role: 'user', content: 'Head first prompt' }, timestamp: '2026-12-01T00:00:00.000Z' },
+    ];
+    // Over 256 KiB of complete filler lines: the head window ends inside the filler, so the
+    // metadata records below sit outside the head slice, while the first prompt/cwd are already
+    // found and head adaptive expansion therefore stays inactive.
+    for (let i = 0; i < 40; i++) {
+      lines.push({
+        type: 'assistant',
+        message: { role: 'assistant', model: 'auto', content: [{ type: 'text', text: `${i}:${filler}` }] },
+      });
+    }
+    lines.push({ type: 'ai-title', aiTitle: 'Adaptive Tail Title' });
+    lines.push({ type: 'runtime-config', model: 'performance', timestamp: tailTimestamp });
+    // Single oversized trailing record (>512 KiB) with no model/timestamp of its own: the
+    // default tail window then contains no complete JSON record, so adaptive tail expansion
+    // must recover title/model/timestamp from the preceding metadata lines.
+    lines.push({
+      type: 'assistant',
+      message: { role: 'assistant', content: [{ type: 'text', text: '🎉'.repeat(180_000) }] },
+    });
+
+    writeJsonl(configDir, qoderProjectSlug(workDir), 'big-tail-adaptive', lines);
+
+    const sessions = await discoverQoderSessions({ configDir, workingDir: workDir });
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0]).toEqual({
+      cliSessionId: 'big-tail-adaptive',
+      cwd: workDir,
+      title: 'Adaptive Tail Title',
+      lastActivityAt: tailTimestamp,
+      model: 'performance',
+    });
+  });
 });
