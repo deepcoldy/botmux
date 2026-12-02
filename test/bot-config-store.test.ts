@@ -12,6 +12,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { limitModelOptions } from '../src/core/model-value-pattern.js';
 import { validateCodexServiceTier } from '../src/services/codex-service-tier-catalog.js';
 import { resolveEffectiveFeedbackPolicy, type FeedbackPolicyLayer } from '../src/services/feedback-policy-resolver.js';
+import { claudeConfigIdentity } from '../src/adapters/cli/claude-model-catalog.js';
 
 vi.mock('../src/services/codex-service-tier-catalog.js', () => ({
   validateCodexServiceTier: vi.fn(async () => ({ ok: true })),
@@ -245,6 +246,35 @@ describe('bot-config store', () => {
     });
     expect(r).toMatchObject({ ok: true });
     expect(readConfig().model).toBeUndefined();
+  });
+
+  it('R16: 严格名单 + settings 代际身份一致才放行；点击后 replace A→B 身份翻转则拒绝', async () => {
+    const { store } = await loaded({ model: 'opus', cliConfigDir: '/profiles/replace' });
+    const model = store.findConfigField('model')!;
+    // 与锁内重读使用同一函数、同一进程环境与目录 → 身份逐字一致（目录不存在时为 :absent 指纹）。
+    const currentIdentity = claudeConfigIdentity(process.env, '/profiles/replace');
+    const precondition = {
+      selectionKey: 'claude-code',
+      cliConfigDir: '/profiles/replace',
+      requirePickerModelChoice: true,
+      strictPickerModels: ['custom-model'],
+    };
+
+    const accepted = await store.applyConfigField('app_default', model, 'custom-model', {
+      ...precondition,
+      strictConfigIdentity: currentIdentity,
+    });
+    expect(accepted).toMatchObject({ ok: true });
+    expect(readConfig().model).toBe('custom-model');
+
+    // 名单仍包含该值，但点击后 settings 代际已从 A 翻到 B（旧身份失效）→ 拒绝落盘。
+    const staleGeneration = await store.applyConfigField('app_default', model, 'custom-model', {
+      ...precondition,
+      strictConfigIdentity: 'replace-generation-A-old-fingerprint',
+    });
+    expect(staleGeneration).toMatchObject({ ok: false, reason: 'config_selection_changed' });
+    // 第二次写入被拒，持久值保持第一次成功写入的 custom-model。
+    expect(readConfig().model).toBe('custom-model');
   });
 
   it('keeps visible /botconfig choices eligible when the backend does not use the custom list', async () => {

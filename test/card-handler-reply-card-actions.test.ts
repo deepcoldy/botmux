@@ -168,6 +168,8 @@ vi.mock('../src/global-config.js', () => ({
 
 const staticModelChoicesMock = vi.fn(() => ['fable', 'opus', 'sonnet', 'haiku']);
 const detectModelsMock = vi.fn(async () => null);
+// R16：写路径轻量 settings 快照严格目录判定（card-handler 直接 import 的适配器 helper）。
+const readClaudeReplaceCatalogueMock = vi.fn(() => null);
 // R13：模拟 Claude settings replaceBuiltInOptions 的同源严格标记。
 let catalogReplaceBuiltIn = false;
 const readTraexModelLoadsMock = vi.fn(async (..._args: any[]) => null as Map<string, number> | null);
@@ -187,6 +189,9 @@ vi.mock('../src/services/model-catalog.js', () => ({
   // the fallback when live probing returns null/empty.
   mergeModelChoices: (stat: string[], live: string[] | null) => ({ models: live && live.length ? [...live] : [...stat] }),
   runtimeExecutableForBotSelection: () => undefined,
+}));
+vi.mock('../src/adapters/cli/claude-model-catalog.js', () => ({
+  readClaudeReplaceCatalogue: (...args: any[]) => readClaudeReplaceCatalogueMock(...args),
 }));
 
 import { buildDefaultModelPickerCard, buildSessionModelPickerCard, claudeSettingsPickerVersion, showSessionModelPicker } from '../src/im/lark/session-model-picker.js';
@@ -318,6 +323,7 @@ beforeEach(() => {
   staticModelChoicesMock.mockReset().mockImplementation(() => ['fable', 'opus', 'sonnet', 'haiku']);
   detectModelsMock.mockReset().mockResolvedValue(null);
   catalogReplaceBuiltIn = false;
+  readClaudeReplaceCatalogueMock.mockReset().mockReturnValue(null);
   readTraexModelLoadsMock.mockReset().mockResolvedValue(null);
   remoteAccessEnabledMock.mockReset().mockReturnValue(false);
   platformTerminalBaseUrlMock.mockReset().mockReturnValue(null);
@@ -998,9 +1004,8 @@ describe('/models bot defaults at top level', () => {
   it('R13: replace 目录开启后，replace 前发出的旧卡仍选内置 opus 时按当前严格目录拒绝落盘', async () => {
     const bot = adminBot();
     bot.config.cliConfigDir = '/profiles/replace';
-    // 当前 settings 代际为 replace=true，权威目录只有 custom-model。
-    catalogReplaceBuiltIn = true;
-    detectModelsMock.mockResolvedValue(['custom-model']);
+    // 当前 settings 代际为 replace=true，轻量快照守卫返回权威目录只有 custom-model。
+    readClaudeReplaceCatalogueMock.mockReturnValue({ models: ['custom-model'], identity: 'gen-replace-a' });
     vi.mocked(findConfigField).mockReturnValue(modelSpec);
     vi.mocked(coerceConfigValue).mockReturnValue({ ok: true, value: 'opus' } as any);
     vi.mocked(applyConfigField).mockClear();
@@ -1016,9 +1021,12 @@ describe('/models bot defaults at top level', () => {
     expect(applyConfigField).not.toHaveBeenCalled();
   });
 
-  it('R13: replace 严格目录内的声明模型正常落盘，并把严格名单传入写锁前置条件', async () => {
+  it('R13: replace 严格目录内的声明模型正常落盘，并把严格名单与代际身份传入写锁前置条件', async () => {
     const bot = adminBot();
     bot.config.cliConfigDir = '/profiles/replace';
+    // 写路径轻量快照 seam。
+    readClaudeReplaceCatalogueMock.mockReturnValue({ models: ['custom-model'], identity: 'gen-replace-a' });
+    // 保存后重建卡片仍走 picker 数据 seam（服务 mock 的 replace 标记驱动严格卡片）。
     catalogReplaceBuiltIn = true;
     detectModelsMock.mockResolvedValue(['custom-model']);
     vi.mocked(findConfigField).mockReturnValue(modelSpec);
@@ -1040,12 +1048,66 @@ describe('/models bot defaults at top level', () => {
         selectionKey: 'claude-code',
         cliConfigDir: '/profiles/replace',
         strictPickerModels: ['custom-model'],
+        strictConfigIdentity: 'gen-replace-a',
       }),
     );
     // 保存后重建的响应卡片同样是严格目录：只有清除项与声明模型。
     const refreshedSelect = result.card.data.elements.flatMap((e: any) => e.actions ?? [])
       .find((action: any) => action.value?.action === 'models_default_pick');
     expect(refreshedSelect.options.map((option: any) => option.value)).toEqual(['__unset__', 'custom-model']);
+  });
+
+  it('R16: 点击 __unset__ 清除时不调用 replace 快照探测，直接落盘 null 且不带严格前置', async () => {
+    const bot = adminBot();
+    bot.config.cliConfigDir = '/profiles/replace';
+    // 即使当前确实处于 replace 严格代际，清除动作也不需要目录校验。
+    readClaudeReplaceCatalogueMock.mockReturnValue({ models: ['custom-model'], identity: 'gen-replace-a' });
+    vi.mocked(findConfigField).mockReturnValue(modelSpec);
+    vi.mocked(applyConfigField).mockImplementation(async (_app, _spec, value) => {
+      bot.config.model = value ?? undefined;
+      return { ok: true, newText: 'cleared' } as any;
+    });
+
+    const result = await handleCardAction(
+      defaultPick('__unset__', { cli_config_dir: '/profiles/replace' }),
+      depsWith(undefined),
+      LARK_APP_ID,
+    );
+    expect(result.toast.type).toBe('success');
+    expect(readClaudeReplaceCatalogueMock).not.toHaveBeenCalled();
+    expect(applyConfigField).toHaveBeenCalledWith(
+      LARK_APP_ID, modelSpec, null,
+      expect.objectContaining({ selectionKey: 'claude-code', cliConfigDir: '/profiles/replace' }),
+    );
+    const precondition = vi.mocked(applyConfigField).mock.calls[0][3] as Record<string, unknown>;
+    expect(precondition).not.toHaveProperty('strictPickerModels');
+    expect(precondition).not.toHaveProperty('strictConfigIdentity');
+  });
+
+  it('R16: 非 Claude 选择（codex 有效卡片）跳过 replace 快照守卫，按普通前置落盘', async () => {
+    const bot = adminBot();
+    bot.config.cliId = 'codex';
+    vi.mocked(findConfigField).mockReturnValue(modelSpec);
+    vi.mocked(coerceConfigValue).mockReturnValue({ ok: true, value: 'gpt-5' } as any);
+    vi.mocked(applyConfigField).mockImplementation(async (_app, _spec, value) => {
+      bot.config.model = value;
+      return { ok: true, newText: 'gpt-5' } as any;
+    });
+
+    const result = await handleCardAction(
+      defaultPick('gpt-5', { selection_key: 'codex' }),
+      depsWith(undefined),
+      LARK_APP_ID,
+    );
+    expect(result.toast.type).toBe('success');
+    expect(readClaudeReplaceCatalogueMock).not.toHaveBeenCalled();
+    expect(applyConfigField).toHaveBeenCalledWith(
+      LARK_APP_ID, modelSpec, 'gpt-5',
+      expect.objectContaining({ selectionKey: 'codex' }),
+    );
+    const precondition = vi.mocked(applyConfigField).mock.calls[0][3] as Record<string, unknown>;
+    expect(precondition).not.toHaveProperty('strictPickerModels');
+    expect(precondition).not.toHaveProperty('strictConfigIdentity');
   });
 
   it.each([false, true])('top-level /models shows bot defaults with an existing flat session: %s', async existing => {

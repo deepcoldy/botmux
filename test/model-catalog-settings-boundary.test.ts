@@ -12,7 +12,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createModelCatalog } from '../src/services/model-catalog.js';
-import { detectClaudeModels, readClaudeSettingsSnapshot } from '../src/adapters/cli/claude-model-catalog.js';
+import { detectClaudeModels, readClaudeReplaceCatalogue, readClaudeSettingsSnapshot } from '../src/adapters/cli/claude-model-catalog.js';
 
 const fsState = vi.hoisted(() => ({
   realReadFileSync: ((..._args: unknown[]) => undefined) as (...args: any[]) => any,
@@ -159,6 +159,32 @@ describe('Claude settings 缓存边界（R4）', () => {
       const detected = await catalog.detectModelCatalog('claude-code', { probeConfigDir: root });
       expect(detected?.models).toContain('custom-model');
       expect(detected?.claudePickerReplace).toBeUndefined();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('R16: readClaudeReplaceCatalogue 只读快照返回声明模型与代际身份，replace 关闭/缺失返回 null', () => {
+    const root = tempRoot();
+    const settingsPath = join(root, 'settings.json');
+    writeFileSync(settingsPath, JSON.stringify({
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'custom-model' }, { model: 'other-custom' }] },
+    }));
+    try {
+      const strict = readClaudeReplaceCatalogue(root);
+      expect(strict?.models).toEqual(['custom-model', 'other-custom']);
+      expect(strict?.identity).toContain(root);
+      expect(strict?.identity).toMatch(/:[0-9]+:[0-9.]+:[0-9a-f]{64}$/);
+
+      // append 语义：不再是严格目录。
+      writeFileSync(settingsPath, JSON.stringify({
+        modelPicker: { replaceBuiltInOptions: false, options: [{ model: 'custom-model' }] },
+      }));
+      expect(readClaudeReplaceCatalogue(root)).toBeNull();
+
+      // 无 settings 文件：fail-soft null（不抛异常）。
+      rmSync(settingsPath, { force: true });
+      expect(readClaudeReplaceCatalogue(root)).toBeNull();
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

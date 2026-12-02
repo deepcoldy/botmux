@@ -301,6 +301,32 @@ export function readClaudeProbeSnapshot(
   }
 }
 
+/**
+ * 写路径专用的轻量 replace 严格目录判定：只对当前 `settings.json` 做一次
+ * 同步快照读取（读 + 哈希），**不**做端点 `/v1/models` 探测、磁盘签名目录
+ * 扫描或适配器构造——卡片同步 ACK 上限约 2.5s，而端点探测超时为 3s，写前
+ * 完整 live 探测会让离线网关下的保存/清除在 ACK 侧超时。
+ *
+ * 仅当 `modelPicker.replaceBuiltInOptions === true` 且声明了有效 options
+ * 时返回声明模型（与 `detectClaudeModels` replace 短路返回的列表同源）与
+ * 该 settings 代际身份（root:size:mtime:sha256）；replace 关闭、无 picker
+ * 或文件缺失/损坏时返回 null（调用方回退既有校验链）。绝不抛异常。
+ */
+export function readClaudeReplaceCatalogue(
+  configDir?: string,
+  env?: NodeJS.ProcessEnv,
+): { readonly models: readonly string[]; readonly identity: string } | null {
+  try {
+    const snapshot = readClaudeProbeSnapshot(env ?? process.env, configDir);
+    if (snapshot?.picker?.replaceBuiltInOptions) {
+      return { models: snapshot.picker.models, identity: snapshot.identity };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 /** 从 bot 环境里取探测目标；没有 base override 或没有凭据时返回 null。 */
 export function endpointTarget(env: NodeJS.ProcessEnv | undefined): { base: string; token: string } | null {
   const rawBase = env?.ANTHROPIC_BASE_URL?.trim();

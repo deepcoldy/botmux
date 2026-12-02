@@ -40,6 +40,7 @@ import { detectUnusableOwnerEntries } from '../setup/owner-identity.js';
 import { CLI_SELECT_OPTIONS, isTtadkWrapper, resolveCliSelection, selectionKeyForBot, ttadkAcceptsModel } from '../setup/cli-selection.js';
 import { cliSupportsConfigDir, normalizeCliConfigDir } from '../core/cli-config-dir.js';
 import { dropConfiguredCliRuntime } from '../adapters/cli/runtime.js';
+import { claudeConfigIdentity } from '../adapters/cli/claude-model-catalog.js';
 import { expandHomePath } from '../utils/working-dir.js';
 import { resolveTeamRoleFile } from '../core/role-resolver.js';
 import { existsSync, statSync } from 'node:fs';
@@ -499,6 +500,13 @@ export interface ConfigSelectionPrecondition {
    * null/缺省表示无严格目录条件（如 append 语义或非 Claude CLI）。
    */
   strictPickerModels?: readonly string[];
+  /**
+   * R16：点击时严格名单所来自的 Claude settings 代际身份
+   * （`root:size:mtime:sha256`，与 {@link claudeConfigIdentity} 同格式）。
+   * 写锁内重读当前身份比对：点击后若 replace 目录发生 A→B 翻转（同目录
+   * settings.json 变更），即使写入值仍在旧名单内也拒绝落盘。
+   */
+  strictConfigIdentity?: string;
 }
 
 function supportsConfiguredModelChoices(config: Pick<BotConfig, 'cliId' | 'backendType' | 'wrapperCli'>): boolean {
@@ -719,6 +727,24 @@ async function applyConfigFieldInternal(
     if (spec.configKey === 'model' && precondition?.strictPickerModels?.length && nextModel
       && !precondition.strictPickerModels.includes(nextModel)) {
       return { write: false, result: 'config_selection_changed' };
+    }
+    // R16：名单只是点击前快照；锁内重读当前 settings 代际身份，覆盖「解析后
+    // replace A→B 翻转、旧名单仍被落盘」的 TOCTOU。目录代际（cliConfigDir）
+    // 已由上面的 precondition.cliConfigDir 比较钉住，这里只比对 settings 内容身份。
+    if (spec.configKey === 'model' && precondition?.strictConfigIdentity
+      && cliSupportsConfigDir(currentCliId)) {
+      let currentIdentity = '';
+      try {
+        const entryConfigDir = typeof entry.cliConfigDir === 'string' && entry.cliConfigDir.trim()
+          ? entry.cliConfigDir
+          : undefined;
+        currentIdentity = claudeConfigIdentity(process.env, entryConfigDir);
+      } catch {
+        currentIdentity = '';
+      }
+      if (currentIdentity && currentIdentity !== precondition.strictConfigIdentity) {
+        return { write: false, result: 'config_selection_changed' };
+      }
     }
     const currentReasoningEffort = isCodexReasoningEffort(entry.reasoningEffort)
       ? entry.reasoningEffort

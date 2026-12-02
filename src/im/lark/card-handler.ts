@@ -102,6 +102,7 @@ import {
   type CompletionProposalCardHandlerDeps,
 } from './completion-proposal-card.js';
 import { createCliAdapterSync } from '../../adapters/cli/registry.js';
+import { readClaudeReplaceCatalogue } from '../../adapters/cli/claude-model-catalog.js';
 import { sessionCardSandboxMode } from '../../adapters/cli/sandbox-mode.js';
 import { buildClosedSessionCard } from '../../core/closed-session-card.js';
 import { cleanupSessionWorktree } from '../../core/session-worktree-cleanup.js';
@@ -2855,19 +2856,12 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     if (effortPicker && value.expected_model !== (cbot.config.model?.trim() || '')) {
       return { toast: { type: 'warning', content: t('card.models.changed', undefined, loc) } };
     }
-    // R13：Claude settings replaceBuiltInOptions 开启后，当前权威目录只含声明
-    // options。replace 开启前发出的旧卡片仍可能携带内置模型选项（卡片值本身
-    // 不带严格标记）；点击时按当前配置代际重新解析严格名单，名单外的值在落盘
-    // 前直接按「卡片已变更」拒绝，并把名单传入写锁前置条件做锁内二次校验。
-    // 解析预算耗尽（代际持续抖动）时 fail-closed 提示重开卡片。
+    // R16：严格名单与 settings 代际身份不在此处预取——旧实现对每次
+    // models_default_pick（含 __unset__ 清除）都先跑完整 defaultModelPickerData
+    // （可能触发 3s 端点探测，超过卡片同步 ACK ~2.5s）。改为在解析到具体模型
+    // 值后用 readClaudeReplaceCatalogue 做一次本地 settings 快照读取（见 raw 分支）。
     let strictPickerModels: readonly string[] | undefined;
-    if (defaultPicker && !effortPicker) {
-      const currentPickerData = await defaultModelPickerData(larkAppId);
-      if (!currentPickerData) {
-        return { toast: { type: 'warning', content: t('card.models.changed', undefined, loc) } };
-      }
-      if (currentPickerData.replaceBuiltIn) strictPickerModels = currentPickerData.models;
-    }
+    let strictConfigIdentity: string | undefined;
     // ttadk 网关 bot 用 ttadk 网关模型候选（glm-5.1…），非底层适配器的 opus/gpt-5
     // （否则被 worker 注入成 `ttadk -m opus` 用错模型启动失败）；CoCo 无候选。
     const modelChoicesFor = (bot: ReturnType<typeof getBot>) => {
@@ -3010,6 +3004,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           actorOpenId: operatorOpenId,
           cliConfigDir: String((value as any).cli_config_dir ?? ''),
           ...(strictPickerModels ? { strictPickerModels } : {}),
+          ...(strictConfigIdentity ? { strictConfigIdentity } : {}),
           ...(effortPicker
             ? { model: typeof value.expected_model === 'string' && value.expected_model ? value.expected_model : null }
             : { requirePickerModelChoice: true }),
@@ -3029,11 +3024,22 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (defaultPicker && raw !== CONFIG_UNSET && (effortPicker ? !isCodexReasoningEffort(raw) : !DEFAULT_MODEL_VALUE_PATTERN.test(raw))) {
         return { toast: { type: 'error', content: t(effortPicker ? 'card.models.effort_invalid' : 'card.reply_actions.model_unsupported', undefined, loc) } };
       }
-      // R13：replace 严格目录下，卡片值（可能来自 replace 开启前的旧卡）不在
-      // 当前声明名单内时直接拒绝，不进入 coerce/落盘；清除项 CONFIG_UNSET 放行。
-      if (defaultPicker && !effortPicker && raw !== CONFIG_UNSET && strictPickerModels
-        && !strictPickerModels.some(model => model === raw)) {
-        return { toast: { type: 'warning', content: t('card.models.changed', undefined, loc) } };
+      // R13/R16：Claude settings replaceBuiltInOptions 的严格目录只取自当前
+      // settings 快照（声明 options 即探测器 replace 短路的权威列表），不请求
+      // 完整 live 目录、不做网络探测，保证 ACK 关键路径只有一次本地小文件读。
+      // 仅对原生 claude-code 的具体模型选择生效；__unset__ 清除、非 Claude、
+      // effort 动作跳过。名单外的卡片值（可能来自 replace 开启前的旧卡）直接
+      // 按「卡片已变更」拒绝；名单与代际身份传入写锁，锁内重读身份防 A→B 翻转。
+      if (defaultPicker && !effortPicker && raw !== CONFIG_UNSET
+        && cbot.config.cliId === 'claude-code' && !cbot.config.wrapperCli) {
+        const strict = readClaudeReplaceCatalogue(cbot.config.cliConfigDir ?? undefined, process.env);
+        if (strict) {
+          strictPickerModels = strict.models;
+          strictConfigIdentity = strict.identity;
+          if (!strict.models.some(model => model === raw)) {
+            return { toast: { type: 'warning', content: t('card.models.changed', undefined, loc) } };
+          }
+        }
       }
       if (raw === CONFIG_UNSET) {
         if (!spec.clearable) return { toast: { type: 'error', content: t('cmd.config.not_clearable', { field: spec.key }, loc) }, ...(await reRender()) };
