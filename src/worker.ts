@@ -5348,6 +5348,10 @@ let startupCommandAckHold: {
   /** Exact command re-observed parked after the latest auto action (reset
    *  whenever a resubmit/Ctrl-U action is sent). */
   sawParkedAfterLastAction: boolean;
+  /** Web terminal input generation at the most recent poll that observed the
+   *  exact command parked; used to order the parked observation against the
+   *  Web keystrokes that later emptied the composer. */
+  webGenerationAtLastParked: number;
   resubmitAttempts: number;
   lastResubmitAtMs: number;
   clearAttempted: boolean;
@@ -7267,6 +7271,7 @@ function stepStartupCommandAckHold(
   if (classification.state === 'command-parked') {
     hold.sawCommandInComposer = true;
     hold.sawParkedAfterLastAction = true;
+    hold.webGenerationAtLastParked = webTerminalInputGeneration;
     hold.emptyComposerSinceMs = 0;
   } else if (classification.state === 'composer-empty') {
     if (hold.emptyComposerSinceMs === 0) hold.emptyComposerSinceMs = now;
@@ -7278,6 +7283,7 @@ function stepStartupCommandAckHold(
   const webSubmitChanged = webTerminalSubmitGeneration !== hold.webSubmitGenerationAtWrite;
   const webInputChangedSinceLastAction = webTerminalInputGeneration !== hold.webInputGenerationAtLastAction;
   const webSubmitChangedSinceLastAction = webTerminalSubmitGeneration !== hold.webSubmitGenerationAtLastAction;
+  const webInputAfterLastParked = webTerminalInputGeneration > hold.webGenerationAtLastParked;
   const sinceLastWebInputMs = webInputChanged && lastWebTerminalInputAtMs > 0
     ? Math.max(0, now - lastWebTerminalInputAtMs)
     : Number.POSITIVE_INFINITY;
@@ -7289,6 +7295,7 @@ function stepStartupCommandAckHold(
     commandSingleLine: classification.singleLine,
     sawCommandInComposer: hold.sawCommandInComposer,
     sawCommandParkedAfterLastAction: hold.sawParkedAfterLastAction,
+    webInputAfterLastParkedObservation: webInputAfterLastParked,
     programStatusActive: idleDetector?.programStatusActive?.() === true,
     programStatusIdleObserved: hold.programStatusIdleObserved,
     webInputChanged,
@@ -7424,6 +7431,7 @@ function holdForStartupCommandAck(
     webSubmitGenerationAtWrite: number;
     commandWrittenAtMs: number;
     sawCommandInComposer: boolean;
+    webGenerationAtLastParked: number;
   },
 ): void {
   const now = Date.now();
@@ -7444,6 +7452,7 @@ function holdForStartupCommandAck(
     heldSinceMs: now,
     sawCommandInComposer: meta.sawCommandInComposer,
     sawParkedAfterLastAction: false,
+    webGenerationAtLastParked: meta.webGenerationAtLastParked,
     resubmitAttempts: 0,
     lastResubmitAtMs: 0,
     clearAttempted: false,
@@ -7535,6 +7544,7 @@ async function runStartupCommands(): Promise<boolean> {
       const confirmed = () => startupCommandExecuted(probe, submitOutputGeneration);
       const confirmation = newStartupCommandConfirmationState(cmd);
       let sawCommandInComposer = false;
+      let webGenAtLastParked = webInputGenerationAtWrite;
       let lastParkedCheckAtMs = 0;
       let deadline = Date.now() + STARTUP_COMMAND_ACK_TIMEOUT_MS;
       while (!confirmed()) {
@@ -7551,6 +7561,7 @@ async function runStartupCommands(): Promise<boolean> {
             const screen = unattendedComposerScreen();
             if (screen && claudeComposerHoldsExactCommand(screenRowsText(screen.rows), cmd).matched) {
               sawCommandInComposer = true;
+              webGenAtLastParked = webTerminalInputGeneration;
             }
           }
         }
@@ -7560,6 +7571,7 @@ async function runStartupCommands(): Promise<boolean> {
             webSubmitGenerationAtWrite,
             commandWrittenAtMs,
             sawCommandInComposer,
+            webGenerationAtLastParked: webGenAtLastParked,
           });
           return false;
         }

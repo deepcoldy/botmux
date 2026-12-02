@@ -369,6 +369,7 @@ describe('claudeComposerHoldsExactCommand & classifyStartupCommandComposer', () 
       webInputChangedSinceLastAction: true,
       webSubmitChangedSinceLastAction: false,
       sawCommandParkedAfterLastAction: false,
+      webInputAfterLastParkedObservation: false,
       sinceLastWebInputMs: 4_000,
       emptyComposerSinceMs: 0,
       resubmitAttempts: 0,
@@ -408,6 +409,7 @@ describe('decideStartupCommandHoldAction', () => {
     resubmitAttempts: 0,
     lastResubmitAtMs: 0,
     sawCommandParkedAfterLastAction: false,
+    webInputAfterLastParkedObservation: true,
     clearAttempted: false,
     clearAttemptedAtMs: 0,
     stuckNoticeSent: false,
@@ -724,6 +726,68 @@ describe('decideStartupCommandHoldAction', () => {
       nowMs: 29_000,
       emptyComposerSinceMs: 25_500,
       sinceLastWebInputMs: 3_500,
+    })).toEqual({ action: 'wait' });
+  });
+
+  it('requires a post-write parked observation ordered before the Web clear for the initial-write fast path', () => {
+    // R4 P2 counterexample: the initial command was accepted and emptied the
+    // composer immediately (never observed parked) while its execution record
+    // is unreadable; the user sends a non-Enter key (Escape) on the empty
+    // composer and a slow confirmation page paints seconds later. The 3s
+    // human-clear fast path must not fire on the initial-write branch.
+    const initialAmbiguous = {
+      ...base,
+      composerState: 'composer-empty' as const,
+      sawCommandInComposer: false,
+      programStatusIdleObserved: true,
+      webInputChanged: true,
+      webSubmitChanged: false,
+      webInputChangedSinceLastAction: false,
+      webSubmitChangedSinceLastAction: false,
+      sawCommandParkedAfterLastAction: false,
+      webInputAfterLastParkedObservation: false,
+    };
+    // 5s into the hold, empty settled and Web input quiet 4s -> wait.
+    expect(decideStartupCommandHoldAction({
+      ...initialAmbiguous,
+      nowMs: 25_000,
+      heldSinceMs: 20_000,
+      emptyComposerSinceMs: 21_000,
+      sinceLastWebInputMs: 4_000,
+    })).toEqual({ action: 'wait' });
+    // At the bounded empty cap the queue is released with the cap reason,
+    // never attributed to a human clear.
+    expect(decideStartupCommandHoldAction({
+      ...initialAmbiguous,
+      nowMs: 80_000,
+      heldSinceMs: 20_000,
+      emptyComposerSinceMs: 21_000,
+      sinceLastWebInputMs: 60_000,
+    })).toEqual({ action: 'skip', reason: 'empty-hold-cap' });
+
+    // Positive control: the initial command was observed parked after the
+    // write AND a non-Enter Web input happened after that parked observation
+    // before the composer emptied -> the 3s fast clear stays valid.
+    expect(decideStartupCommandHoldAction({
+      ...initialAmbiguous,
+      sawCommandInComposer: true,
+      webInputAfterLastParkedObservation: true,
+      nowMs: 25_000,
+      heldSinceMs: 20_000,
+      emptyComposerSinceMs: 22_000,
+      sinceLastWebInputMs: 3_000,
+    })).toEqual({ action: 'skip', reason: 'cleared-from-composer' });
+
+    // A parked observation without a subsequent Web input (box emptied by
+    // the CLI itself) must not take the human-clear fast path either.
+    expect(decideStartupCommandHoldAction({
+      ...initialAmbiguous,
+      sawCommandInComposer: true,
+      webInputAfterLastParkedObservation: false,
+      nowMs: 25_000,
+      heldSinceMs: 20_000,
+      emptyComposerSinceMs: 22_000,
+      sinceLastWebInputMs: Number.POSITIVE_INFINITY,
     })).toEqual({ action: 'wait' });
   });
 

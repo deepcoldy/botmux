@@ -262,6 +262,13 @@ export interface StartupCommandHoldDecisionInput {
    *  already emptied the box, Escape/arrow keys on the empty composer must not
    *  take the fast clear path and bypass the confirmation grace. */
   sawCommandParkedAfterLastAction: boolean;
+  /** Ordering evidence for the INITIAL write path: a poll observed the exact
+   *  command parked after the write at web-input generation G_park, and the
+   *  current web-input generation is strictly greater — i.e. a non-Enter Web
+   *  input happened AFTER the last parked observation (the input that cleared
+   *  the box). A sticky "ever parked" boolean alone cannot order the parked
+   *  observation against the Web keystrokes. */
+  webInputAfterLastParkedObservation: boolean;
   /** Milliseconds since the latest Web terminal input (`Infinity` if none). */
   sinceLastWebInputMs: number;
   /** Epoch ms when the composer continuously entered `'composer-empty'` (`0` if not empty). */
@@ -392,8 +399,19 @@ export function decideStartupCommandHoldAction(
     return { action: 'skip', reason: 'unconfirmed-after-retry' };
   }
   // Non-submit Web terminal editing (Backspace / Ctrl-U / Esc, NO Enter) that
-  // leaves a continuously empty composer proves the user cleared the command.
-  if (input.webInputChanged && !webSubmitChanged) {
+  // leaves a continuously empty composer can prove the user cleared the command
+  // — but only for the complete ordered sequence on the INITIAL write too:
+  // the exact command was observed parked after the write, and a Web input
+  // occurred after that last parked observation. A non-Enter key pressed on
+  // an already-empty composer (the initial submit was accepted, execution
+  // record unreadable, a slow confirmation page may paint later) must not take
+  // this 3s fast path; it falls through to the full grace / bounded cap.
+  if (
+    input.webInputChanged
+    && !webSubmitChanged
+    && input.sawCommandInComposer
+    && input.webInputAfterLastParkedObservation
+  ) {
     return { action: 'skip', reason: 'cleared-from-composer' };
   }
   // If the user pressed Enter in the Web terminal OR the parked command
