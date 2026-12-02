@@ -52,6 +52,8 @@ export interface SessionTaskFacts {
   lastMessageAt?: unknown;
   lastTurn?: unknown;
   openTodos?: unknown;
+  /** Dashboard 内存诊断标记：本次启动恢复该会话失败（仅 dashboard 行携带）。 */
+  restoreFailed?: unknown;
 }
 
 /** dashboard 前端的行是宽松的 Record，这里一并接受。 */
@@ -174,6 +176,25 @@ export function deriveSessionTaskStatus(input: FactsInput, now: number = Date.no
   const remaining = remainingTodos(facts);
   if (remaining > 0) return { kind: 'unfinished', remaining };
   return { kind: 'idle' };
+}
+
+/**
+ * Dashboard 展示用任务态：`restoreFailed` 是「本次启动未能恢复此会话」的
+ * 内存诊断，属于需要人工处理的状态。非 closed 行统一按 needs_you 参与看板列、
+ * 状态色条、徽标 tone 与状态筛选，避免出现「已交付 Done 列 + 失败文案」的矛盾。
+ * 具体文案仍由 sessionTaskStatusText 的 restoreFailed 分支给出。
+ *
+ * 后端观察（session-observe）、决策看板与飞书项目群卡片继续用
+ * deriveSessionTaskStatus：它们的 facts 来自持久会话，不携带这个仅存在于
+ * dashboard 行上的内存标记。closed 行（含客户端浅合并残留标记）不走覆盖，
+ * 保持 closed 语义。
+ */
+export function deriveDisplayTaskStatus(input: FactsInput, now: number = Date.now()): SessionTaskStatus {
+  const facts = input as SessionTaskFacts;
+  if (facts.restoreFailed === true && String(facts.status ?? '') !== 'closed') {
+    return needsYou('attention');
+  }
+  return deriveSessionTaskStatus(input, now);
 }
 
 /**
