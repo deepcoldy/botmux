@@ -105,7 +105,12 @@ it('keeps known groups visible and distinguishes unread bot group lists from suc
     expect((await reload()).chats).toEqual([]);
     await expect.poll(() => page.getByText('Release planning', { exact: true }).count()).toBe(0);
     await note.waitFor();
-    expect(await page.getByText('没有符合条件的群聊。', { exact: true }).count()).toBe(0);
+    // Empty-state variant is asserted through a stable state hook (not pinned copy):
+    // the partial-read empty is shown, the normal empty variant is not.
+    const partialEmptyState = page.locator('#g-body[data-empty-state="partial"]');
+    await partialEmptyState.waitFor({ timeout: 2500 });
+    expect(await partialEmptyState.count()).toBe(1);
+    expect(await page.locator('#g-body[data-empty-state="default"]').count()).toBe(0);
     answers[1] = { status: 200, body: { chats: [null, {}, { chatId: 'oc_valid', name: 'Verified sibling' }] } };
     expect((await reload()).chats.map((row: { chatId: string }) => row.chatId)).toEqual(['oc_valid']);
     await page.getByText('Verified sibling', { exact: true }).first().waitFor({timeout: 2500});
@@ -114,7 +119,8 @@ it('keeps known groups visible and distinguishes unread bot group lists from suc
     expect(malformed.chats.map((row: { chatId: string }) => row.chatId)).toEqual(['oc_valid']);
     answers[1] = { status: 200, body: { chats: [] } };
     expect((await reload()).unavailableBotIds).toBeUndefined();
-    await page.getByText('没有符合条件的群聊。', { exact: true }).waitFor();
+    await page.locator('#g-body[data-empty-state="default"]').waitFor({ timeout: 5000 });
+    expect(await page.locator('#g-body[data-empty-state="partial"]').count()).toBe(0);
     expect(await note.count()).toBe(0);
   } finally {
     await browser?.close();

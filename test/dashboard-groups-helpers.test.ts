@@ -6,6 +6,7 @@ import {
   chatHasAddableBots,
   createAddBotsReconciler,
   createReconciledChatCommitter,
+  injectOptimisticChat,
   markBotsInChat,
   mergeReconciledChat,
   paginateGroupRows,
@@ -471,13 +472,20 @@ describe('createAddBotsReconciler — overlapping-batch snapshot reconciliation'
     expect(serverX.chats.find(c => c.chatId === 'oc_y')!.memberBots[0].inChat).toBe(false);
   });
 
-  it('mergeReconciledChat returns base unchanged when the source lacks the chat row', () => {
+  it('mergeReconciledChat keeps base rows/bots when the source lacks the chat row, but adopts source coverage', () => {
     const base = {
       bots: [{ larkAppId: 'cli_a' }],
       chats: [{ chatId: 'oc_x', name: 'X', memberBots: [{ larkAppId: 'cli_a', inChat: true }] }],
+      unavailableBotIds: ['cli_beta'],
     };
+    // Fresh source has no row for oc_x yet AND reports all reads recovered (no field).
     const source = { bots: [{ larkAppId: 'cli_a' }], chats: [] };
-    expect(mergeReconciledChat(base, 'oc_x', source)).toBe(base);
+    const merged = mergeReconciledChat(base as any, 'oc_x', source as any);
+    // The per-chat safety valve still keeps base's chat rows and bots by reference.
+    expect(merged.chats).toBe(base.chats);
+    expect(merged.bots).toBe(base.bots);
+    // Global coverage metadata comes from the newer source: stale warning must clear.
+    expect(merged.unavailableBotIds).toBeUndefined();
   });
 
   it('mixed React batch: a stale queued snapshot update cannot clobber committer ref/state', () => {
@@ -702,5 +710,105 @@ describe('summarizeGroupProfileMatches — group role/profile status', () => {
     );
 
     expect(matches).toEqual([]);
+  });
+});
+
+describe('unavailableBotIds coverage metadata — survives snapshot transforms', () => {
+  // The partial-roster warning is global coverage state carried on the snapshot.
+  // Optimistic add-bots/create transforms must preserve it; reconciliation merges
+  // must adopt the freshest source value, including its omission after recovery.
+  function snapshotWithCoverage() {
+    return {
+      bots: [
+        { larkAppId: 'cli_alpha', botName: 'Alpha' },
+        { larkAppId: 'cli_beta', botName: 'Beta' },
+      ],
+      chats: [
+        {
+          chatId: 'oc_one',
+          name: 'One',
+          memberBots: [{ larkAppId: 'cli_alpha', botName: 'Alpha', inChat: true }],
+        },
+      ],
+      unavailableBotIds: ['cli_beta'],
+    };
+  }
+
+  it('markBotsInChat preserves the current partial-read coverage', () => {
+    const next = markBotsInChat(snapshotWithCoverage() as any, 'oc_one', ['cli_beta']);
+    expect(next.unavailableBotIds).toEqual(['cli_beta']);
+  });
+
+  it('markBotsInChat keeps the field absent when the snapshot had no coverage failure', () => {
+    const snapshot = snapshotWithCoverage();
+    delete (snapshot as any).unavailableBotIds;
+    const next = markBotsInChat(snapshot as any, 'oc_one', ['cli_beta']);
+    expect(next.unavailableBotIds).toBeUndefined();
+  });
+
+  it('injectOptimisticChat preserves the current partial-read coverage', () => {
+    const next = injectOptimisticChat(
+      snapshotWithCoverage() as any,
+      'oc_new',
+      'New room',
+      ['cli_alpha'],
+      undefined,
+    );
+    expect(next.chats[0]?.chatId).toBe('oc_new');
+    expect(next.unavailableBotIds).toEqual(['cli_beta']);
+  });
+
+  it('injectOptimisticChat keeps the field absent when the snapshot had no coverage failure', () => {
+    const snapshot = snapshotWithCoverage();
+    delete (snapshot as any).unavailableBotIds;
+    const next = injectOptimisticChat(snapshot as any, 'oc_new', 'New room', ['cli_alpha'], undefined);
+    expect(next.unavailableBotIds).toBeUndefined();
+  });
+
+  it('mergeReconciledChat adopts the fresh source coverage while merging the target row', () => {
+    const live = snapshotWithCoverage(); // base still flags Beta
+    const source = {
+      bots: live.bots,
+      chats: [{
+        chatId: 'oc_one',
+        name: 'One',
+        memberBots: [{ larkAppId: 'cli_alpha', botName: 'Alpha', inChat: true }],
+      }],
+      unavailableBotIds: ['cli_beta'],
+    };
+    const merged = mergeReconciledChat(live as any, 'oc_one', source as any);
+    expect(merged.unavailableBotIds).toEqual(['cli_beta']);
+    expect(merged.chats.find(c => c.chatId === 'oc_one')).toBe(source.chats[0]);
+  });
+
+  it('mergeReconciledChat clears stale base coverage when the fresh source reports recovery', () => {
+    const live = snapshotWithCoverage(); // base still flags Beta
+    const recoveredSource = {
+      bots: live.bots,
+      chats: [{
+        chatId: 'oc_one',
+        name: 'One',
+        memberBots: [{ larkAppId: 'cli_alpha', botName: 'Alpha', inChat: true }],
+      }],
+      // No unavailableBotIds → every read succeeded again.
+    };
+    const merged = mergeReconciledChat(live as any, 'oc_one', recoveredSource as any);
+    expect(merged.unavailableBotIds).toBeUndefined();
+  });
+
+  it('mergeReconciledChat adopts source coverage even when the source lacks the target row', () => {
+    const base = snapshotWithCoverage();
+    const source = { bots: base.bots, chats: [], unavailableBotIds: ['cli_beta'] };
+    const merged = mergeReconciledChat(base as any, 'oc_missing', source as any);
+    expect(merged.chats).toBe(base.chats); // per-chat safety valve untouched
+    expect(merged.unavailableBotIds).toEqual(['cli_beta']);
+  });
+
+  it('mergeReconciledChat clears stale base coverage on a row-less recovered source', () => {
+    const base = snapshotWithCoverage();
+    const source = { bots: base.bots, chats: [] };
+    const merged = mergeReconciledChat(base as any, 'oc_missing', source as any);
+    expect(merged.chats).toBe(base.chats);
+    expect(merged.unavailableBotIds).toBeUndefined();
   });
 });

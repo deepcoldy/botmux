@@ -329,6 +329,9 @@ export function markBotsInChat(
   const botMetaById = new Map(snapshot.bots.map(bot => [bot.larkAppId, bot]));
   return {
     bots: snapshot.bots,
+    // Coverage state describes the last full roster read; an optimistic member
+    // flip does not change which bots were unreadable, so carry it forward.
+    ...(snapshot.unavailableBotIds ? { unavailableBotIds: snapshot.unavailableBotIds } : {}),
     chats: snapshot.chats.map(chat => {
       if (chat.chatId !== chatId) return chat;
       const seen = new Set<string>();
@@ -382,9 +385,18 @@ export function mergeReconciledChat(
   source: GroupsSnapshot,
 ): GroupsSnapshot {
   const sourceRow = (source.chats ?? []).find(chat => chat.chatId === chatId);
-  if (!sourceRow) return base;
+  // Coverage metadata is global (not per chat) and the fresh `source` is newer
+  // than the live optimistic `base`, so it always wins — including omission when
+  // every read has recovered. The per-chat row safety valve below is unchanged.
+  if (!sourceRow) {
+    const merged: GroupsSnapshot = { ...base };
+    if (source.unavailableBotIds) merged.unavailableBotIds = source.unavailableBotIds;
+    else delete merged.unavailableBotIds;
+    return merged;
+  }
   return {
     bots: source.bots ?? base.bots,
+    ...(source.unavailableBotIds ? { unavailableBotIds: source.unavailableBotIds } : {}),
     chats: (base.chats ?? []).map(chat => (chat.chatId === chatId ? sourceRow : chat)),
   };
 }
@@ -535,6 +547,9 @@ export function injectOptimisticChat(
   };
   return {
     bots: snapshot.bots,
+    // The optimistic chat insertion does not re-read any bot roster; keep the
+    // existing partial-read warning until a fresh full snapshot says otherwise.
+    ...(snapshot.unavailableBotIds ? { unavailableBotIds: snapshot.unavailableBotIds } : {}),
     chats: [optimistic, ...snapshot.chats.filter(chat => chat.chatId !== chatId)],
   };
 }

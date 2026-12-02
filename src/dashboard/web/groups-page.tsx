@@ -2350,7 +2350,13 @@ function GroupsPage() {
         ) : (
           <div className="groups-list-wrap" id="g-table-wrap">
             {rows.length === 0 ? (
-              <div className="empty groups-list-empty" id="g-body">{tr(unreadBots.length ? 'groups.emptyPartial' : view === 'session' ? 'groups.sessionEmpty' : 'groups.empty')}</div>
+              <div
+                className="empty groups-list-empty"
+                id="g-body"
+                data-empty-state={unreadBots.length ? 'partial' : view === 'session' ? 'session' : 'default'}
+              >
+                {tr(unreadBots.length ? 'groups.emptyPartial' : view === 'session' ? 'groups.sessionEmpty' : 'groups.empty')}
+              </div>
             ) : (
               <OverviewList id="g-body" className="groups-list">
                 {pageWindow.rows.map(renderRow)}
