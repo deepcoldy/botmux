@@ -383,16 +383,18 @@ export function defaultModelChoices(appId: string): Promise<readonly string[]> {
   return resolvedPickerModels(appId);
 }
 
-/** defaultModelPickerData 内层配置稳定重试上限；持续变化时把最后一代交给外层收敛。 */
+/** 默认模型卡片数据；cliConfigDir 是 models 对应的配置目录代际。 */
+export interface DefaultModelPickerData {
+  models: readonly string[];
+  load: ModelPickerLoad;
+  customModelsOnly: boolean;
+  cliConfigDir: string;
+}
+
+/** defaultModelPickerData 内层配置稳定重试上限；耗尽返回 null 由外层处理。 */
 const DEFAULT_PICKER_DATA_MAX_ATTEMPTS = 4;
 
-export async function defaultModelPickerData(appId: string) {
-  let last: {
-    models: readonly string[];
-    load: ModelPickerLoad;
-    customModelsOnly: boolean;
-    cliConfigDir: string;
-  } | null = null;
+export async function defaultModelPickerData(appId: string): Promise<DefaultModelPickerData | null> {
   for (let attempt = 0; attempt < DEFAULT_PICKER_DATA_MAX_ATTEMPTS; attempt++) {
     const cfg = getBot(appId).config;
     const key = defaultModelSelectionKey(appId);
@@ -405,23 +407,22 @@ export async function defaultModelPickerData(appId: string) {
     ]);
     const current = getBot(appId).config;
     const customModelsOnly = current.customModelsOnly === true && pickerUsesBotModels(current, true);
-    const result = {
-      models: customModelsOnly ? current.customModels ?? [] : models,
-      load,
-      customModelsOnly,
-      cliConfigDir: current.cliConfigDir ?? '',
-    };
-    last = result;
     // A strict-to-append flip or a cliConfigDir switch during the load may pair
     // choices from one profile generation with another; retry until the picker
     // configuration (including the config-dir generation) is stable.
     if (pickerSnapshot === JSON.stringify([customModelsOnly, current.customModels, current.cliConfigDir ?? ''])) {
-      return result;
+      return {
+        models: customModelsOnly ? current.customModels ?? [] : models,
+        load,
+        customModelsOnly,
+        cliConfigDir: current.cliConfigDir ?? '',
+      };
     }
   }
-  // 配置在整个预算内持续变化：返回最后一代，由 showDefaultModelPicker 的外层
-  // 有界收敛与最终代际校验决定是否渲染或提示变更，避免无界重试挂起。
-  return last!;
+  // 预算内配置持续变化：最后一代的 cliConfigDir 不能证明 models 来自同一代
+  // （configured/custom/live 可能跨代混合），返回 null 让消费方提示变更/不渲染，
+  // 而不是把未验证的 last 当作一致数据。
+  return null;
 }
 
 export function buildDefaultModelPickerCard(
@@ -481,17 +482,17 @@ export function buildDefaultModelPickerCard(
  */
 export async function resolveConsistentDefaultPickerData(
   appId: string,
-  fetchData: () => Promise<Awaited<ReturnType<typeof defaultModelPickerData>>> = () => defaultModelPickerData(appId),
+  fetchData: () => Promise<DefaultModelPickerData | null> = () => defaultModelPickerData(appId),
   readDir: () => string = () => getBot(appId).config.cliConfigDir ?? '',
   maxAttempts = 3,
-): Promise<{ data: Awaited<ReturnType<typeof defaultModelPickerData>>; cliConfigDir: string } | null> {
+): Promise<{ data: DefaultModelPickerData; cliConfigDir: string } | null> {
   let data = await fetchData();
   let dir = readDir();
-  for (let attempt = 1; attempt < maxAttempts && data.cliConfigDir !== dir; attempt++) {
+  for (let attempt = 1; attempt < maxAttempts && (!data || data.cliConfigDir !== dir); attempt++) {
     data = await fetchData();
     dir = readDir();
   }
-  if (data.cliConfigDir !== dir) return null;
+  if (!data || data.cliConfigDir !== dir) return null;
   return { data, cliConfigDir: dir };
 }
 

@@ -398,25 +398,24 @@ describe('resolveConsistentDefaultPickerData 渲染前代际收敛', () => {
   });
 });
 
-it('内层配置持续变化时有界重试并返回最后一代，不无限挂起', async () => {
+it('内层配置持续变化超过预算时返回 null（不返回未验证的最后一代），不无限挂起', async () => {
   bot.cliId = 'claude-code';
   bot.cliConfigDir = '/profiles/a';
-  bot.customModels = undefined;
-  bot.model = undefined;
+  // configured/custom 来源非空，模拟 D 代配置；目录逐次推进到 E 代。
+  bot.customModels = ['custom-d'];
+  bot.model = 'model-d';
   let calls = 0;
   detectModelsMock.mockImplementation(async () => {
     calls += 1;
     // 每次 load 探测期间把目录推进到新代际，使内层快照持续不稳定。
     bot.cliConfigDir = `/profiles/churn-${calls}`;
-    return ['churn-model'];
+    return ['live-d'];
   });
 
   const data = await defaultModelPickerData(app);
-  // 内层预算 4 次；旧的无界 for(;;) 会让本测试超时。
+  // 内层预算 4 次；旧的无界 for(;;) 会让本测试超时，旧的“返回 last”会泄漏混合代际。
   expect(calls).toBe(4);
-  expect(data.cliConfigDir).toBe('/profiles/churn-4');
-  // 探测代际与上下文目录不一致时 resolvedPickerModels 丢弃 live，回退静态候选。
-  expect(data.models).toEqual(['static-model']);
+  expect(data).toBeNull();
 });
 
 it('await 后重判 probe 上下文抛错（未知恢复 CLI）时 fail-soft 回退静态候选', async () => {

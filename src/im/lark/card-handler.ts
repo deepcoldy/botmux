@@ -2866,7 +2866,9 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     const reRender = async () => {
       if (defaultPicker) {
         const refreshKey = defaultModelSelectionKey(larkAppId);
-        const { models, load, customModelsOnly, cliConfigDir: dataCliConfigDir } = await defaultModelPickerData(larkAppId);
+        const pickerData = await defaultModelPickerData(larkAppId);
+        if (!pickerData) return {};
+        const { models, load, customModelsOnly, cliConfigDir: dataCliConfigDir } = pickerData;
         const current = getBot(larkAppId);
         if (defaultModelSelectionKey(larkAppId) !== refreshKey || !botAcceptsLaunchModel(current.config)
           || !current.resolvedAllowedUsers.includes(operatorOpenId)) return {};
@@ -3038,8 +3040,13 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     if (defaultPicker) {
       const pickerNote = await agentManagedNoteSuffix(larkAppId, spec.key, loc);
       const refreshKey = defaultModelSelectionKey(larkAppId);
-      const { models: choices, load, customModelsOnly, cliConfigDir: dataCliConfigDir } = await defaultModelPickerData(larkAppId);
+      const pickerData = await defaultModelPickerData(larkAppId);
       const current = getBot(larkAppId);
+      // 内层配置预算耗尽（代际持续不稳定）：保存已成功，只回 toast、不补卡片。
+      if (!pickerData) {
+        return { toast: { type: pickerNote ? 'info' : 'success', content: `✓ ${spec.key} = ${r.newText}${pickerNote}` } };
+      }
+      const { models: choices, load, customModelsOnly, cliConfigDir: dataCliConfigDir } = pickerData;
       if (defaultModelSelectionKey(larkAppId) !== refreshKey || !botAcceptsLaunchModel(current.config)
         || !current.resolvedAllowedUsers.includes(operatorOpenId)
         || dataCliConfigDir !== (current.config.cliConfigDir ?? '')) {
