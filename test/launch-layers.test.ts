@@ -9,7 +9,7 @@ const SCOPE_ARGV = wrapCommandInSessionScope('6b50f4a4-3392-43df-837b-02261f498b
   undefined, { cleanupSupported: true, memoryControllerSupported: false }, {}, undefined, { shared: true, basis: 'initial-namespace', namespace: 'pid:[4026531836]' }).args;
 const CLAUDE_ARGV = ['/root/.local/bin/claude', '--resume', 'x'];
 
-interface Proc { argv: string[]; children?: number[]; comm?: string; zombie?: boolean }
+interface Proc { argv: string[]; children?: number[]; comm?: string; zombie?: boolean; nativeRelayImage?: true }
 
 function walk(table: Record<number, Proc>, pane: number, relay = true) {
   const proc = (pid: number): Proc | undefined => table[pid];
@@ -20,6 +20,7 @@ function walk(table: Record<number, Proc>, pane: number, relay = true) {
       childrenOf: pid => proc(pid)?.children ?? [],
       commOf: pid => proc(pid)?.comm,
       isZombie: pid => proc(pid)?.zombie === true,
+      isNativeStatusRelay: pid => proc(pid)?.nativeRelayImage === true,
       scopePayloadOf: pid => sessionScopePayloadPid(pid, {
         platform: 'linux',
         readFile: path => {
@@ -41,6 +42,15 @@ describe('unwrapBotmuxLaunchLayers', () => {
       150: { argv: SCOPE_ARGV, children: [175], comm: 'sh' },
       175: { argv: CLAUDE_ARGV, comm: 'claude' },
     }, 100)).toEqual({ pid: 175, layers: ['program-status-relay', 'session-scope'], chain: [100, 150, 175] });
+  });
+
+  it('unwraps an authenticated native relay while rejecting the same argv without a mapped image', () => {
+    const argv = ['botmux-program-status-relay', '__botmux_native_psr'];
+    const child = { argv: CLAUDE_ARGV, comm: 'claude' };
+    expect(walk({ 100: { argv, children: [150], nativeRelayImage: true }, 150: child }, 100))
+      .toEqual({ pid: 150, layers: ['program-status-relay'], chain: [100, 150] });
+    expect(walk({ 100: { argv, children: [150] }, 150: child }, 100))
+      .toEqual({ pid: 100, layers: [], chain: [100] });
   });
 
   it('unwraps past an unreaped zombie the pane\'s login shell left under the relay', () => {

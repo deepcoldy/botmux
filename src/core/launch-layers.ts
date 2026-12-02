@@ -1,4 +1,5 @@
 import { isProgramStatusRelayArgv } from './program-status-relay-launch.js';
+import { isNativeStatusRelayProcess } from './native-program-status-relay.js';
 import { getChildPids, readCmdline, readComm } from './session-discovery.js';
 import { isZombieProcess, sessionScopePayloadPid } from './session-scope.js';
 
@@ -11,6 +12,8 @@ export interface LaunchLayerProbes {
   commOf: (pid: number) => string | undefined;
   /** An exited, unreaped child (see {@link isZombieProcess}). */
   isZombie: (pid: number) => boolean;
+  /** Native relays need exact mapped-image evidence beyond their cmdline. */
+  isNativeStatusRelay: (pid: number) => boolean;
   /** The session-scope supervisor's payload pid, or `pid` itself when `pid` is
    *  not that supervisor (see {@link sessionScopePayloadPid}). */
   scopePayloadOf: (pid: number) => number;
@@ -21,6 +24,7 @@ const DEFAULT_PROBES: LaunchLayerProbes = {
   childrenOf: getChildPids,
   commOf: readComm,
   isZombie: pid => isZombieProcess(pid),
+  isNativeStatusRelay: isNativeStatusRelayProcess,
   scopePayloadOf: pid => sessionScopePayloadPid(pid),
 };
 
@@ -59,7 +63,7 @@ export function unwrapBotmuxLaunchLayers(
   const layers: BotmuxLaunchLayer[] = [];
   const chain = [panePid];
   let pid = panePid;
-  if (opts.relay && isProgramStatusRelayArgv(probes.readCmdline(pid))) {
+  if (opts.relay && (isProgramStatusRelayArgv(probes.readCmdline(pid)) || probes.isNativeStatusRelay(pid))) {
     // An unreaped zombie is no payload: the pane's login shell may have left
     // one (a backgrounded rc hook) before it exec'd into the relay.
     const children = probes.childrenOf(pid)
