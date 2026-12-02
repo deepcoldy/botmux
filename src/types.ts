@@ -615,6 +615,8 @@ export interface WorkflowNodeSessionMarker {
 }
 
 export interface Session {
+  /** Terminal screenshots may retain operator input after a private turn finishes. */
+  dutyPrivateTranscript?: boolean;
   /** Host-sticky strict launch fence; a policy edit never reopens credential exports. */
   bytecloudBrokerStrict?: true;
   /** Persisted only before the first, credential-free managed generation. */

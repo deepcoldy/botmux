@@ -82,6 +82,8 @@ export interface TriggerSessionDeps {
  * public TriggerRequest schema: an untrusted connector must not choose a turn
  * identity that participates in durable delivery reconciliation. */
 export interface TriggerSessionInternalOptions {
+  /** Text entered by the authenticated operator, delivered as native user input. */
+  operatorMessage?: string;
   /** Reject a host-only event before reserving its at-most-once turn lease. */
   validateBeforeClaim?: () => void;
   /** Final synchronous host-side policy fence for internal metadata events.
@@ -1222,7 +1224,7 @@ async function dispatchSessionTurn(
   const topicMessage = buildExternalEventTopicMessage(req, larkAppId);
   const hasExplicitTopicMessage = typeof req.presentation?.topicMessage === 'string'
     && req.presentation.topicMessage.trim().length > 0;
-  const codexAppText = hostInstructionOnly ? prompt : buildExternalEventVisibleText(req, larkAppId);
+  const codexAppText = internal?.operatorMessage ?? (hostInstructionOnly ? prompt : buildExternalEventVisibleText(req, larkAppId));
   const {
     application: codexAppApplicationContext,
     message: codexAppMessageContext,

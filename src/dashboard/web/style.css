@@ -37445,3 +37445,6 @@ dialog.onboarding-dialog .onboarding-field > input[type="password"] { box-sizing
 .wg-inbox li button:hover { border-color: var(--accent); }
 .wg-inbox li strong { display: block; margin-top: .3rem; }
 .wg-inbox time, .wg-inbox small { color: var(--muted); }
+
+.wb-private-guidance .wg-pinned { position: sticky; top: -1.4rem; z-index: 1; background: var(--bg); padding-block: .3rem; }
+.wb-private-guidance .wg-pinned .wg-question p { max-height: 5rem; overflow: auto; }

@@ -1,3 +1,4 @@
+import { dutyTurnInProgress, isDutyTurn } from '../utils/duty-turn.js';
 import { linkRecoveryOutcomeContinuation, observeRecoveryStarted } from './recovery-outcome.js';
 import { finalBridgeSendMarkerCoversOwnThread, type BridgeSendMarker } from '../services/bridge-fallback-gate.js';
 import { canonicalPathNearest } from './cli-identity.js';
@@ -1953,6 +1954,7 @@ function finalOutputPolicyTurnId(msg: { turnId: string; replyTurnId?: string }):
 function freezeOutputSink(ds: DaemonSession, msg: Extract<WorkerToDaemon, { type: 'final_output' }>): OutputSink {
   if (isSilentMessageListenerSession(ds.session)) return { kind: 'suppressed', reason: 'silent_message_listener' };
   const policyTurnId = finalOutputPolicyTurnId(msg);
+  if (isDutyTurn(policyTurnId)) return { kind: 'http', mode: 'wait' };
   const journal = outputDeliveryJournal(config.session.dataDir, ds.larkAppId);
   const origin = journal.sink(ds.session.sessionId, msg.turnId);
   if (origin && origin.kind !== 'im') return origin;
@@ -2406,6 +2408,15 @@ export function collectSessionTurnGarbage(ds: DaemonSession): string[] {
   return collectProvenIdentityContents(config.session.dataDir, ds.session.sessionId, retained);
 }
 
+export async function publishDutyReply(sessionId: string, text: string, uuid: string): Promise<string> {
+  const ds = findActiveBySessionId(sessionId);
+  if (!ds) throw new Error('原会话已关闭，无法发送');
+  const receipt = await requireCallbacks().sessionReply(sessionAnchorId(ds), text, 'text', ds.larkAppId,
+    undefined, { uuid, sourceSessionId: sessionId });
+  if (!receipt) throw new Error('未收到发送回执');
+  return receipt;
+}
+
 /** Direct access to the active-sessions Map. Reserved for callers that need
  *  to mutate (e.g. resumeSession reactivating a closed record); read-only
  *  callers should prefer listActiveSessions / findActiveBySessionId. */
@@ -2495,6 +2506,7 @@ export function isResumeRecoveryPlaceholder(ds: DaemonSession): boolean {
 // takes effect without a daemon restart. The `/card` command can override it
 // per-session via `ds.streamingCardForced` (manually summon a live card).
 function streamingCardDisabled(ds: DaemonSession, turnId?: string): boolean {
+  if (dutyTurnInProgress(ds, turnId)) return true;
   if (isSilentMessageListenerSession(ds.session)) return true;
   if (privateReplyEnabled(ds.session)) return true;
   if (isDocNativeSession(ds) || handoffCardBlocksStreaming(ds, turnId)) return true;
@@ -6554,6 +6566,7 @@ export function managedAuxUiSuppressedFor(
   turnId?: string,
   dispatchAttempt?: number,
 ): boolean {
+  if (isDutyTurn(turnId)) return true;
   if (isSilentMessageListenerSession(ds.session)) return true;
   try {
     if (!larkTransportEnabled({ chatId: ds.chatId, apiOnly: getBot(ds.larkAppId).config.apiOnly })) return true;
@@ -6578,7 +6591,7 @@ export function screenshotSourceSuppressed(
   turnId?: string,
   dispatchAttempt?: number,
 ): boolean {
-  return managedAuxUiSuppressedFor(ds, turnId, dispatchAttempt) || isSubstituteTurn(ds, turnId);
+  return !!ds.session.dutyPrivateTranscript || managedAuxUiSuppressedFor(ds, turnId, dispatchAttempt) || isSubstituteTurn(ds, turnId);
 }
 
 type CaptureTuple = { turnId?: string; dispatchAttempt?: number };
@@ -19510,7 +19523,7 @@ function codexAppDeliverySinkForTurn(
   if (ds.session.docCommentTargets?.[turnId] || ds.docCommentTurns?.has(turnId)) {
     return 'doc_comment';
   }
-  if (ds.pendingWaitPromises?.has(turnId)) return 'http_wait';
+  if (isDutyTurn(turnId) || ds.pendingWaitPromises?.has(turnId)) return 'http_wait';
   if (ds.asyncTriggerResults?.has(turnId)) return 'http_async';
   return 'lark';
 }
@@ -24950,6 +24963,7 @@ function setupWorkerHandlers(
   /** Auxiliary worker UI is never an authorized output channel for a dedicated
    * VC receiver. Dashboard/audit state is still updated before these guards. */
   const managedAuxUiSuppressed = (turnId?: string, dispatchAttempt?: number): boolean => {
+    if (isDutyTurn(turnId)) return true;
     if (isSilentMessageListenerSession(ds.session)) return true;
     // No-transport session (apiOnly bot or HTTP virtual chat): there is no real
     // Feishu chat to render a card/reaction into. Suppress ALL auxiliary UI at

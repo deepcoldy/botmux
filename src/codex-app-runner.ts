@@ -60,6 +60,7 @@ import { registerPromptOverrideResolver } from './skills/effective-builtins.js';
 import { t } from './i18n/index.js';
 import { isBootstrapDisplayTitle, sessionTitleInput } from './core/session-title-content.js';
 import { titleBootstrapDigest } from './core/session-title-digest.js';
+import { isDutyTurn } from './utils/duty-turn.js';
 import { normalizeCodexAppTitlePrefix } from './utils/codex-app-title-prefix.js';
 import { readProcessStartIdentity } from './utils/process-identity.js';
 
@@ -2099,6 +2100,8 @@ function canSteerInputToNativeTurn(head: QueuedInput, nativeTurnId: string | und
 }
 
 function canSteer(turn: ActiveTurn, head: QueuedInput): boolean {
+  // A later public message must not become the delivery owner of a private answer.
+  if (turn.accepted?.some(member => isDutyTurn(member.replyTurnId)) && !isDutyTurn(head.replyTurnId)) return false;
   return !generationFenced
     && !turn.completed
     && turn.phase !== 'fenced'

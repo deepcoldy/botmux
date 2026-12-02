@@ -1828,7 +1828,11 @@ describe('codex-app-runner app-server protocol integration', { timeout: 120_000,
     }
   });
 
-  it.each(['om_sr_root', 'codex-async-answer-legacy'])('steers a human follow-up into %s before the start response returns', async rootTurnId => {
+  it.each([
+    ['om_sr_root', 'om_sr_follow'],
+    ['codex-async-answer-legacy', 'om_sr_follow'],
+    ['om_sr_root', 'trg_duty_original'],
+  ])('steers a human follow-up into %s before the start response returns (%s)', async (rootTurnId, followId) => {
     // B1: the app-server may publish an exact-client `turn/started` before it
     // replies to `turn/start`. That exact match proves the canonical native id,
     // so a follow-up must be able to steer into the SAME turn during the pending
@@ -1867,7 +1871,7 @@ describe('codex-app-runner app-server protocol integration', { timeout: 120_000,
       send('root', rootTurnId);
       await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'turn/start'));
       // Follow-up arrives while the root start response is STILL pending.
-      send('follow', 'om_sr_follow');
+      send('follow', followId);
 
       // One native completion → two finals (root superseded + follow-up real).
       await waitFor(harness, () => control.finals.length === 2
@@ -1880,17 +1884,17 @@ describe('codex-app-runner app-server protocol integration', { timeout: 120_000,
       expect(steers).toHaveLength(1);
       expect(steers[0].params).toMatchObject({
         expectedTurnId: 'turn-fake-1',
-        clientUserMessageId: 'om_sr_follow',
+        clientUserMessageId: followId,
       });
       expect(control.finals).toEqual([
         expect.objectContaining({ turnId: rootTurnId, content: '', disposition: 'steer_superseded' }),
-        expect.objectContaining({ turnId: 'om_sr_follow', content: 'fake answer 1' }),
+        expect.objectContaining({ turnId: followId, content: 'fake answer 1' }),
       ]);
       // steer lifecycle emitted for the follow-up.
       const accepted = control.markers
         .filter(m => m.kind === 'lifecycle' && m.payload.kind === 'steer_accepted')
         .map(m => m.payload.replyTurnId);
-      expect(accepted).toEqual(['om_sr_follow']);
+      expect(accepted).toEqual([followId]);
     } finally {
       await stopChild(harness.child);
       await control.close();

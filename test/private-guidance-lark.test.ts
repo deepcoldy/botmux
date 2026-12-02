@@ -11,9 +11,14 @@ vi.mock('../src/im/lark/client.js', () => ({
   replyMessage: vi.fn(async () => 'om_receipt'),
   resolveUserUnionId: vi.fn(async () => ({ unionId: 'on_staff' })),
 }));
-vi.mock('../src/services/codex-app-threads.js', () => ({
-  generatePrivateGuidance: vi.fn(async () => ({ answer: 'staff only', draft: 'answer for group' })),
+const live = vi.hoisted(() => new Map());
+const dispatch = vi.hoisted(() => vi.fn());
+const publish = vi.hoisted(() => vi.fn(async () => 'om_receipt'));
+vi.mock('../src/core/worker-pool.js', () => ({
+  getActiveSessionsRegistry: () => live,
+  findActiveBySessionId: (id: string) => live.get(id), publishDutyReply: publish,
 }));
+vi.mock('../src/core/trigger-session.js', () => ({ triggerSessionTurn: dispatch }));
 vi.mock('../src/bot-registry.js', async original => ({
   ...await original<typeof import('../src/bot-registry.js')>(),
   getDashboardAdminOpenIds: () => ['ou_staff'], getBot: () => ({ config: {} }),
@@ -22,16 +27,21 @@ vi.mock('../src/bot-registry.js', async original => ({
 it('keeps internal turns off the group transport and publishes only the selected draft', async () => {
   const session = { sessionId: randomUUID(), chatType: 'group', chatId: 'oc_group', cliId: 'codex-app',
     larkAppId: 'app', rootMessageId: 'om_original', cliSessionId: randomUUID(), cliInstanceBinding: { codexHome: '/fixture' } } as Session;
+  live.set(session.sessionId, { session, larkAppId: 'app' });
+  dispatch.mockResolvedValue({ ok: true, output: { content: JSON.stringify({ answer: 'staff only', draft: 'answer for group' }) } });
   expect(decideDashboardAuth({ method: 'POST', pathname: '/api/sessions/s/private-guidance', hasTokenParam: false,
     presentedToken: undefined, activeToken: 'admin' }).kind).toBe('deny401');
   await expect(handlePrivateGuidance(session, { op: 'open' }, 'on_member')).rejects.toThrow('值班人员');
   expect(lark.getMessageDetail).not.toHaveBeenCalled();
   const opened = await handlePrivateGuidance(session, { op: 'open' }, 'on_staff');
-  await handlePrivateGuidance(session, { op: 'ask', topic: opened.topic, text: 'internal clue', revision: opened.revision }, 'on_staff');
-  await vi.waitFor(async () => expect((await handlePrivateGuidance(session, { op: 'open' }, 'on_staff')).turns).toHaveLength(1));
+  if (!('revision' in opened)) throw new Error('missing conversation');
+  await handlePrivateGuidance(session, { op: 'ask', text: 'internal clue', revision: opened.revision }, 'on_staff');
+  await vi.waitFor(() => expect(dispatch).toHaveBeenCalledOnce());
   expect(lark.replyMessage).not.toHaveBeenCalled();
-  const same = await handlePrivateGuidance(session, { op: 'open', topic: opened.topic }, 'on_staff');
+  const same = await handlePrivateGuidance(session, { op: 'open',  }, 'on_staff');
+  if (!('turns' in same)) throw new Error('missing conversation');
+  expect(dispatch.mock.calls[0][0]).toMatchObject({ target: { sessionId: session.sessionId }, options: { steer: true, waitForFinalOutput: true } });
   expect(same.turns[0].input).toBe('internal clue');
-  await handlePrivateGuidance(session, { op: 'publish', topic: opened.topic, revision: same.revision }, 'on_staff');
-  expect(lark.replyMessage).toHaveBeenCalledExactlyOnceWith('app', 'om_original', 'answer for group', 'text', true, same.turns[0].id, { chatId: 'oc_group' });
+  await handlePrivateGuidance(session, { op: 'publish', revision: same.revision }, 'on_staff');
+  expect(publish).toHaveBeenCalledExactlyOnceWith(session.sessionId, 'answer for group', same.turns[0].id);
 });
