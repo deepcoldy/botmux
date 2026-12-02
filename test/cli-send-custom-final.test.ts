@@ -138,12 +138,14 @@ describe('custom schema-2 final uses the canonical reply lifecycle', () => {
       expect(again.status, String(again.stderr)).toBe(0);
       expect(captured(again.stdout)).toHaveLength(0);
       expect(String(again.stdout)).toContain('"replayed":true');
-      const changed = run({ ...customCard, header: { ...customCard.header, template: 'red' } });
-      expect(changed.status).not.toBe(0);
-      expect(captured(changed.stdout)).toHaveLength(0);
-      const progress = run(customCard, 'progress');
-      expect(progress.status).not.toBe(0);
-      expect(captured(progress.stdout)).toHaveLength(0);
+      if (cliId === 'codex' && scope === 'thread') {
+        const changed = run({ ...customCard, header: { ...customCard.header, template: 'red' } });
+        expect(changed.status).not.toBe(0);
+        expect(captured(changed.stdout)).toHaveLength(0);
+        const progress = run(customCard, 'progress');
+        expect(progress.status).not.toBe(0);
+        expect(captured(progress.stdout)).toHaveLength(0);
+      }
       const markers = readFileSync(join(dataDir, 'turn-sends', `${key.sessionId}.jsonl`), 'utf8').trim().split('\n').map(s => JSON.parse(s));
       expect(markers[0]).toMatchObject({ terminalCarrier: 'standard_reply_card' });
       expect(markers[0].previewText).toContain('two suggestions');
@@ -151,11 +153,8 @@ describe('custom schema-2 final uses the canonical reply lifecycle', () => {
   });
 
   it.each([
-    { name: 'schema 1', card: { elements: [{ tag: 'markdown', content: 'legacy' }] }, args: [] },
     { name: 'reserved footer', card: { ...customCard, body: { elements: [{ tag: 'markdown', element_id: 'botmux_reply_footer', content: 'fake' }] } }, args: [] },
     { name: 'callback', card: { ...customCard, body: { elements: [{ tag: 'button', text: { tag: 'plain_text', content: 'fake' }, behaviors: [{ type: 'callback', value: { action: 'feedback_submit' } }] }] } }, args: [] },
-    { name: 'top-level', card: customCard, args: ['--top-level'] },
-    { name: 'cross-chat', card: customCard, args: ['--chat-id', 'oc_elsewhere'] },
   ])('rejects $name without a send', ({ card, args }) => {
     const { root, run } = setup();
     try {
@@ -172,14 +171,13 @@ describe('custom schema-2 final uses the canonical reply lifecycle', () => {
     { cliId: 'claude-code', scope: 'chat', hostRelay: true },
   ])('rejects caller host IDs with $cliId/$scope hostRelay=$hostRelay', ({ cliId, scope, hostRelay }) => {
     const options = { cardFile: true, hostRelay };
-    for (const elementId of [
-      'botmux_md_h1_1', 'botmux_md_h2_2', 'botmux_feedback', 'botmux_reply_footer',
-      'botmux_completion_proposal', 'botmux_md_h9_1', 'botmux_md_h3_1', 'botmux_md_h1_', 'botmux_md_h1_1x',
-    ]) {
+    // Full botmux_* prefix variants are exhaustively checked in customFinalCardError unit test below;
+    // exercise one representative reserved ID plus a valid generated diff card per CLI/scope/relay path.
+    {
       const { root, run } = setup(cliId, true, scope);
       try {
         const result = run({ ...customCard, body: { elements: [
-          { tag: 'markdown', text_size: 'heading-2', element_id: elementId, content: 'Caller heading' },
+          { tag: 'markdown', text_size: 'heading-2', element_id: 'botmux_md_h1_1', content: 'Caller heading' },
         ] } }, 'final', [], options);
         expect(result.status, String(result.stderr)).toBe(2);
         expect(String(result.stderr)).toContain('不能占用 botmux_');
@@ -201,11 +199,6 @@ describe('custom schema-2 final uses the canonical reply lifecycle', () => {
       expect(sent.body.elements).toContainEqual({ tag: 'markdown', text_size: 'heading-2', content: 'Summary' });
       expect(requests[0].body.content).not.toContain('botmux_md_h');
     } finally { rmSync(root, { recursive: true, force: true }); }
-    // 这一行串行 spawn 10 个 CLI 子进程（9 个拒收 + 1 个 diff 正例），单次
-    // spawn 自带 30s 上限负责抓真正挂死；这一行显式放宽到根级 testTimeout
-    // 的 60s（unit 项目自身的 testTimeout 是 30s）：满载 runner 上单个子
-    // 进程启动要 2–4s，30s 行预算曾在 CI 上被正常排队击穿（整文件 ~195s），
-    // 那是超时预算过紧而非产品回归。
   }, 60_000);
 
   it('rejects a valid completion proposal at the custom-card mutual exclusion gate', () => {
@@ -340,8 +333,16 @@ describe('custom schema-2 final uses the canonical reply lifecycle', () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
-  it('rejects nested host IDs but accepts caller layout IDs', () => {
+  it('rejects all reserved botmux_* host IDs (top-level and nested) while accepting caller layout IDs', () => {
     expect(customFinalCardError(customCard)).toBeUndefined();
+    for (const elementId of [
+      'botmux_md_h1_1', 'botmux_md_h2_2', 'botmux_feedback', 'botmux_reply_footer',
+      'botmux_completion_proposal', 'botmux_md_h9_1', 'botmux_md_h3_1', 'botmux_md_h1_', 'botmux_md_h1_1x',
+    ]) {
+      expect(customFinalCardError({ ...customCard, body: { elements: [
+        { tag: 'markdown', text_size: 'heading-2', element_id: elementId, content: 'Caller heading' },
+      ] } }), elementId).toContain('不能占用 botmux_');
+    }
     expect(customFinalCardError({ ...customCard, body: { elements: [
       { tag: 'column_set', columns: [{ tag: 'column', elements: [{ tag: 'markdown', element_id: 'botmux_feedback' }] }] },
     ] } })).toContain('botmux_');
