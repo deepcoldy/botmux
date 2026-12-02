@@ -154,6 +154,32 @@ describe('Dashboard webhook mention client registration', () => {
     expect(getBotClient(APP)).toBe(rotated);
   });
 
+  it('pins secret-only, brand-only and apiOnly-only transport identity changes independently', () => {
+    let configs: BotConfig[] = [botConfig()];
+    const loadConfigs = () => configs;
+    const first = ensureDashboardLarkClient(APP, { loadConfigs });
+
+    // Credential rotation with the default brand unchanged must rebuild the
+    // client on the secret dimension alone; the combined secret+brand rotation
+    // above cannot show which dimension triggered the replacement.
+    configs = [botConfig({ larkAppSecret: 'secret-two' })];
+    const afterSecret = ensureDashboardLarkClient(APP, { loadConfigs });
+    expect(afterSecret).not.toBe(first);
+    expect(getBotClient(APP)).toBe(afterSecret);
+
+    // Brand switch with the same secret rebuilds on the brand dimension alone.
+    configs = [botConfig({ larkAppSecret: 'secret-two', brand: 'lark' })];
+    const afterBrand = ensureDashboardLarkClient(APP, { loadConfigs });
+    expect(afterBrand).not.toBe(afterSecret);
+    expect(getBotClient(APP)).toBe(afterBrand);
+
+    // Flipping to apiOnly with the same secret/brand has no Feishu client:
+    // the helper must throw from getBotClient rather than return a stale client.
+    configs = [botConfig({ larkAppSecret: 'secret-two', brand: 'lark', apiOnly: true })];
+    expect(() => ensureDashboardLarkClient(APP, { loadConfigs })).toThrow();
+    expect(getBot(APP).config.apiOnly).toBe(true);
+  });
+
   it('fails closed on missing credentials, warns, and safely degrades the mention to a name', async () => {
     const invalid = botConfig({ larkAppSecret: '' });
 
