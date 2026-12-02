@@ -507,7 +507,16 @@ describe('CLI progress timer at actual worker IPC seam', () => {
     await vi.waitFor(() => expect(h.ds.session.cliProgressNotices![0].settled).toBe(true));
     await advance(915_000);
     expect(h.ds.session.cliProgressNotices![0]).toMatchObject({ settled: true, claimed: 0, messages: [] });
-    expect(h.reply.mock.calls.filter(call => call[5]?.suppressHook === true)).toEqual([]);
+    // 本用例守护「turn_terminal 后不再发无进度提醒」。进度提醒走 suppressHook 通道
+    // （正向用例对 args[5].suppressHook === true 有钉死断言）；合并后的真实 IPC
+    // harness 还会 flush 出一张合法的 terminal 回执卡（灰色「本轮已结束」，无
+    // suppressHook；Bun 假时钟下可见、Vitest 下未 flush），所以不能用「完全无
+    // reply」一刀切。但任何 suppressHook 提醒、或不是 terminal 回执的普通回复都必须红
+    // （复审 R2 建议同修：原过滤断言只查 suppressHook 调用为空，会放过丢失标记的
+    // 普通提醒）。
+    const postTerminalReplies = h.reply.mock.calls as any[][];
+    expect(postTerminalReplies.filter(call => call[5]?.suppressHook === true)).toEqual([]);
+    expect(postTerminalReplies.every(call => call[2] === 'interactive' && String(call[1]).includes("color='grey'"))).toBe(true);
   });
 
   it('exit drains a terminal card without waiting for the next 15 second tick', async () => {

@@ -1,8 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+const APP = 'app-x';
+
 // ── Mocks ────────────────────────────────────────────────────────────────────
 const state = {
-  botConfig: { larkAppId: 'app-x' } as Record<string, any>,
+  botConfig: { larkAppId: APP } as Record<string, any>,
 };
 
 const mockGetBot = vi.fn(() => ({ config: state.botConfig, botOpenId: 'ou_bot' }));
@@ -48,7 +50,12 @@ vi.mock('../src/services/bot-config-store.js', () => ({
   applyConfigField: (...a: any[]) => mockApplyConfigField(...a),
 }));
 
-const mockRmwBotEntry = vi.fn(async (_appId: string, mutate: (entry: any) => { write: boolean; result: unknown }) => {
+const mockRmwBotEntry = vi.fn(async (appId: string, mutate: (entry: any) => { write: boolean; result: unknown }) => {
+  // 身份边界：rmwBotEntry 必须作用于当前命令所属 Bot。mock 不能忽略 appId 只改
+  // 共享配置，否则「命令把模式写到错误 Bot」的生产变异在本套件里永远绿（R2 阻断 2）。
+  if (appId !== APP) {
+    throw new Error(`mockRmwBotEntry: unexpected appId ${String(appId)} (expected ${APP})`);
+  }
   const out = mutate(state.botConfig);
   return { ok: true as const, result: out.result };
 });
@@ -64,7 +71,6 @@ import { tryHandleMentionModeCommand } from '../src/im/lark/mention-mode-command
 import { tryHandleReplyModeCommand } from '../src/im/lark/reply-mode-command.js';
 import { resolveGroupMentionMode } from '../src/services/chat-reply-mode-store.js';
 
-const APP = 'app-x';
 const USER = 'ou_user';
 
 function msg(text: string, chatType: 'group' | 'p2p' = 'group') {
@@ -103,6 +109,7 @@ describe('tryHandleMentionModeCommand — regular groups', () => {
       const handled = await tryHandleMentionModeCommand(APP, msg(`/mention-mode ${mode}`), USER, true);
       expect(handled).toBe(true);
       expect(mockRmwBotEntry).toHaveBeenCalledTimes(1);
+      expect(mockRmwBotEntry).toHaveBeenCalledWith(APP, expect.any(Function));
       expect(resolveGroupMentionMode(state.botConfig as any, 'oc_group')).toBe(mode);
       expect(lastReply()).toBe('cmd.mention_mode.updated');
     },
@@ -228,6 +235,7 @@ describe('tryHandleReplyModeCommand — group (tri-state incl. shared)', () => {
     expect(state.botConfig.chatReplyModes?.oc_group).toBe('shared');
     expect(mockApplyConfigField).not.toHaveBeenCalled();
     expect(lastReply()).toBe('cmd.reply_mode.updated');
+    expect(mockRmwBotEntry).toHaveBeenCalledWith(APP, expect.any(Function));
   });
 
   it('group `/reply-mode shared` remains a compatibility alias for topic/shared semantics', async () => {
@@ -236,6 +244,7 @@ describe('tryHandleReplyModeCommand — group (tri-state incl. shared)', () => {
     expect(state.botConfig.chatReplyModes?.oc_group).toBe('shared');
     expect(mockApplyConfigField).not.toHaveBeenCalled();
     expect(lastReply()).toBe('cmd.reply_mode.updated');
+    expect(mockRmwBotEntry).toHaveBeenCalledWith(APP, expect.any(Function));
   });
 
   it('group `/reply-mode new-topic` is the explicit independent-session mode', async () => {
@@ -243,6 +252,7 @@ describe('tryHandleReplyModeCommand — group (tri-state incl. shared)', () => {
     expect(handled).toBe(true);
     expect(state.botConfig.chatReplyModes?.oc_group).toBe('new-topic');
     expect(lastReply()).toBe('cmd.reply_mode.updated');
+    expect(mockRmwBotEntry).toHaveBeenCalledWith(APP, expect.any(Function));
   });
 
   it('group `/reply-mode chat-topic` sets the hybrid flat-top/per-native-topic mode', async () => {
@@ -250,6 +260,7 @@ describe('tryHandleReplyModeCommand — group (tri-state incl. shared)', () => {
     expect(handled).toBe(true);
     expect(state.botConfig.chatReplyModes?.oc_group).toBe('chat-topic');
     expect(lastReply()).toBe('cmd.reply_mode.updated');
+    expect(mockRmwBotEntry).toHaveBeenCalledWith(APP, expect.any(Function));
   });
 
   it('group without @mention → silently owned by the @mentioned bot only', async () => {
@@ -279,6 +290,7 @@ describe('tryHandleReplyModeCommand — group (tri-state incl. shared)', () => {
     expect(state.botConfig.chatReplyModes).toBeUndefined();
     expect(mockGetChatModeStrict).not.toHaveBeenCalled();
     expect(lastReply()).toBe('cmd.reply_mode.inherited');
+    expect(mockRmwBotEntry).toHaveBeenCalledWith(APP, expect.any(Function));
   });
 
   it('`/reply-mode inherit` still clears a dormant override after the chat became a topic group', async () => {
@@ -288,6 +300,7 @@ describe('tryHandleReplyModeCommand — group (tri-state incl. shared)', () => {
     await tryHandleReplyModeCommand(APP, msg('/reply-mode inherit', 'group'), USER, true);
     expect(state.botConfig.chatReplyModes).toBeUndefined();
     expect(lastReply()).toBe('cmd.reply_mode.inherited');
+    expect(mockRmwBotEntry).toHaveBeenCalledWith(APP, expect.any(Function));
   });
 
   it('`/reply-mode inherit` aliases (default/reset) and idempotent clear', async () => {
@@ -295,6 +308,7 @@ describe('tryHandleReplyModeCommand — group (tri-state incl. shared)', () => {
     expect(lastReply()).toBe('cmd.reply_mode.already_inherited');
     await tryHandleReplyModeCommand(APP, msg('/reply-mode reset', 'group'), USER, true);
     expect(mockRmwBotEntry).toHaveBeenCalledTimes(2);
+    expect(mockRmwBotEntry.mock.calls.every(call => call[0] === APP)).toBe(true);
   });
 
   it('`/reply-mode inherit` by non-owner → owner_only, no clear', async () => {
