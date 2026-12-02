@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CodexExecutable, CodexProcess } from '../src/services/codex-session-upgrade.js';
 import { classifyMergedRestart, decideRestartReceipt, decideUpgradeLaunchConvergence, restartLaunchSettings } from '../src/core/restart-followup-policy.js';
 import { isCodexAppCliId } from '../src/adapters/cli/types.js';
+import { minimaxCompactQueueSuppressesPromptReady } from '../src/core/inject-queue-policy.js';
 
 const source = readFileSync(join(process.cwd(), 'src/worker.ts'), 'utf8');
 const parsed = ts.createSourceFile('worker.ts', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
@@ -46,6 +47,11 @@ function harness() {
   const delivered: unknown[] = [];
   const state: Record<string, any> = {
     config: { autoUpgradeCodexSessions: true },
+    // `settleRestartAttemptOnReady` reads the session-contract scope to decide
+    // whether the readiness riding its receipt needs re-scoping. These cases
+    // exercise legacy IPC, so the identifier must exist and be unset — `with`
+    // throws ReferenceError on a name the scope object does not carry at all.
+    workerSessionEventScope: undefined,
     isCodexAppCliId,
     lastInitConfig: {
       cliId: 'codex', cliSessionId: threadId, sessionId: 'botmux-session',
@@ -57,6 +63,9 @@ function harness() {
     remoteThreadId: undefined,
     codexAutoUpgrade: undefined,
     cliRestartInProgress: false,
+    // These upgrade cases are not delivering a fatal error; the real flush
+    // entrypoint still reads this worker-global retirement fence first.
+    fatalWorkerErrorPending: false,
     replacementSpawnInProgress: false,
     rawInputRestartGate: false,
     cliSpawnGeneration: 9,
@@ -80,6 +89,9 @@ function harness() {
     // Captured unconditionally at every flush entry; unused while the fence
     // above stays disarmed.
     webTerminalInputGeneration: 0,
+    // No writable web terminal exists in these Codex upgrade scenarios, so the
+    // paste-uncertainty gate must never hold a flush.
+    webTerminalInputWireDirty: () => false,
     remoteRunnerRecoveredTurnInFlight: false,
     pendingMessages: [], pendingRawInputs: [], pendingInjections: [], pendingAdoptMessages: [],
     sessionRenameInFlight: () => false,
@@ -104,7 +116,7 @@ function harness() {
     codexUpgradeInspectionBlock: undefined,
     codexRunnerFreshness: 'current',
     shouldHoldCodexRunnerInput: () => false,
-    cliAdapter: {},
+    cliAdapter: { reliableTurnTerminal: true },
     hasPendingInputForFlush: vi.fn(() => false),
     log: vi.fn(),
     send: vi.fn(),
@@ -117,6 +129,7 @@ function harness() {
     restartWindowLaunch: undefined,
     pendingLaunchConvergence: undefined,
     decideRestartReceipt,
+    minimaxCompactQueueSuppressesPromptReady,
     classifyMergedRestart,
     decideUpgradeLaunchConvergence,
     restartLaunchSettings,
@@ -586,7 +599,7 @@ describe('worker Codex session automatic upgrade', () => {
     expect(await done).toBeUndefined();
     expect(h.state.spawnCli).toHaveBeenCalledTimes(1);
     expect(restartReceipts(h)).toEqual([
-      { type: 'restart_result', attemptId: 'folded-same-settings', status: 'succeeded', category: 'prompt_ready' },
+      { type: 'restart_result', attemptId: 'folded-same-settings', status: 'succeeded', category: 'prompt_ready', reliableTurnTerminal: true },
     ]);
     // After verification published the runtime version, prompt_ready first
     // (the daemon cleared cliReady when it requested this attempt).
@@ -646,7 +659,7 @@ describe('worker Codex session automatic upgrade', () => {
     expect(await done).toBeUndefined();
     expect(h.state.inspectCodexUpgradeRuntime).toHaveBeenCalledTimes(2);
     expect(restartReceipts(h)).toEqual([
-      { type: 'restart_result', attemptId: 'folded-config-edit', status: 'succeeded', category: 'prompt_ready' },
+      { type: 'restart_result', attemptId: 'folded-config-edit', status: 'succeeded', category: 'prompt_ready', reliableTurnTerminal: true },
     ]);
     const steps = h.steps;
     expect(steps.lastIndexOf('verify thread fd')).toBeGreaterThan(steps.lastIndexOf('spawn'));

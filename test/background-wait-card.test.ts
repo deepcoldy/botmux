@@ -22,9 +22,11 @@ vi.mock('@larksuiteoapi/node-sdk', () => ({ Client: class {
 } }));
 import {
   initWorkerPool, setActiveSessionsRegistry, getActiveSessionsRegistry, streamCardLabel,
-  usageRefreshShouldRun, syncUsageRefreshTimer, USAGE_REFRESH_INTERVAL_MS,
+  usageRefreshShouldRun, syncUsageRefreshTimer, USAGE_REFRESH_INTERVAL_MS, sendWorkerInput, retireWorkerProcessOnly,
+  refreshStreamingCardUsage,
   __testOnly_setupWorkerHandlers as setupWorkerHandlers,
 } from '../src/core/worker-pool.js';
+import { clearMemoryWaiting, recordMemoryWaiting, sessionWaiting } from '../src/core/session-waiting.js';
 import { registerBot } from '../src/bot-registry.js';
 import { config } from '../src/config.js';
 import { mergeDashboardConfig } from '../src/global-config.js';
@@ -37,6 +39,7 @@ import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { dashboardEventBus } from '../src/core/dashboard-events.js';
 import { composeRowFromActive } from '../src/core/dashboard-rows.js';
+import { armSilentScheduledTurn, noteNonSilentTurnActivity } from '../src/core/silent-schedule-turns.js';
 import { markSessionActivity } from '../src/core/session-activity.js';
 import { normalizeExecutionActivity } from '../src/core/execution-activity.js';
 import { sessionLastActivityAt } from '../src/dashboard/web/sessions.js';
@@ -97,16 +100,22 @@ afterEach(() => {
   vi.unstubAllEnvs(); __testOnly_resetLarkGate();
 });
 
-async function screenUpdate(status: 'working' | 'idle' | 'limited', backgroundTasks?: number): Promise<void> {
+async function screenUpdate(status: 'working' | 'idle' | 'limited', backgroundTasks?: number, extra: Record<string, unknown> = {}): Promise<void> {
   await worker.listeners('message')[0]({
     type: 'screen_update', content: 'screen', status, turnId: 'om_turn',
     ...(backgroundTasks !== undefined ? { backgroundTasks } : {}),
+    ...extra,
   });
   await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
 }
 
 function patchedHeaders(): string[] {
   return mocks.patch.mock.calls.map(([request]) => JSON.parse(request.data.content).header.title.content as string);
+}
+
+function patchedWaitingContent(): string | undefined {
+  const card = JSON.parse(mocks.patch.mock.calls.at(-1)![0].data.content);
+  return card.elements.find((element: any) => element.element_id === 'botmux_stream_waiting')?.content;
 }
 
 async function withActivityClock(run: () => Promise<void>): Promise<void> {
@@ -227,7 +236,7 @@ describe('activity-triggered refresh boundaries', () => {
   });
 
   it.each([
-    ['codex', 'streaming', 0], ['codex', 'footer', 0], ['codex', 'off', 0],
+    ['codex', 'streaming', 1], ['codex', 'footer', 1], ['codex', 'off', 1],
     ['traex', 'streaming', 1], ['traex', 'footer', 1], ['traex', 'off', 1],
   ] as const)('%s with usage %s adds %s stage-change PATCH', async (cliId, usageDisplay, patches) => {
     await withActivityClock(async () => {
@@ -235,10 +244,108 @@ describe('activity-triggered refresh boundaries', () => {
       await worker.listeners('message')[0]({ type: 'turn_progress', turnId: 'om_turn', dispatchAttempt: 1, stage: 'tool_started' });
       await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
       expect(mocks.patch).toHaveBeenCalledTimes(patches);
+      const waitingCard = JSON.parse(mocks.patch.mock.calls.at(-1)![0].data.content);
+      expect(waitingCard.elements.some((element: any) => element.element_id === 'botmux_stream_waiting')).toBe(true);
+      expect(streamCardLabel(ds)).toMatchObject({ waiting: { reason: 'tool' } });
       if (cliId === 'traex') {
         const content = JSON.parse(mocks.patch.mock.calls.at(-1)![0].data.content);
         expect(content.elements.some((element: any) => element.element_id === 'botmux_stream_activity')).toBe(true);
       }
+      await worker.listeners('message')[0]({ type: 'turn_progress', turnId: 'om_turn', dispatchAttempt: 1, stage: 'tool_returned' });
+      await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+      const resumed = JSON.parse(mocks.patch.mock.calls.at(-1)![0].data.content);
+      expect(resumed.elements.some((element: any) => element.element_id === 'botmux_stream_waiting')).toBe(false);
+      if (cliId === 'codex' && usageDisplay !== 'streaming') expect(ds.usageRefreshTimer).toBeUndefined();
+    });
+  });
+
+  it('advances host_memory without a worker or native usage and clears on recovery', async () => {
+    await withActivityClock(async () => {
+      ds.currentTurnId = 'om_turn';
+      ds.worker = undefined;
+      ds.workerReady = false;
+      ds.lastScreenStatus = 'idle';
+      recordMemoryWaiting(ds, 'om_turn', Date.now());
+      syncUsageRefreshTimer(ds);
+      refreshStreamingCardUsage(ds, { stateChange: true });
+      await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+      expect(mocks.patch).toHaveBeenCalledTimes(1);
+      expect(ds.usageRefreshTimer).toBeDefined();
+      expect(patchedWaitingContent()).toContain(t('card.wait.elapsed', { seconds: 0 }, 'zh'));
+
+      await vi.advanceTimersByTimeAsync(USAGE_REFRESH_INTERVAL_MS);
+      await vi.waitFor(() => expect(mocks.patch).toHaveBeenCalledTimes(2));
+      expect(patchedWaitingContent()).toContain(t('card.wait.elapsed', { seconds: 12 }, 'zh'));
+
+      clearMemoryWaiting(ds);
+      syncUsageRefreshTimer(ds);
+      refreshStreamingCardUsage(ds, { stateChange: true });
+      await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+      expect(ds.usageRefreshTimer).toBeUndefined();
+      expect(patchedWaitingContent()).toBeUndefined();
+
+      ds.streamCardId = undefined;
+      recordMemoryWaiting(ds, 'om_turn', Date.now());
+      syncUsageRefreshTimer(ds);
+      expect(ds.usageRefreshTimer).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(USAGE_REFRESH_INTERVAL_MS);
+      expect(mocks.patch).toHaveBeenCalledTimes(3);
+    });
+  });
+
+  it('advances model_limit while limited without enabling native usage reads', async () => {
+    await withActivityClock(async () => {
+      ds.currentTurnId = 'om_turn';
+      ds.lastScreenStatus = 'limited';
+      ds.usageLimit = { limited: true, kind: 'rate', retryAtMs: Date.now() + 60_000,
+        retryLabel: 'later', retryReady: false };
+      syncUsageRefreshTimer(ds);
+      refreshStreamingCardUsage(ds, { stateChange: true });
+      await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+      expect(mocks.patch).toHaveBeenCalledTimes(1);
+      expect(ds.usageRefreshTimer).toBeDefined();
+
+      await vi.advanceTimersByTimeAsync(USAGE_REFRESH_INTERVAL_MS);
+      await vi.waitFor(() => expect(mocks.patch).toHaveBeenCalledTimes(2));
+      expect(patchedWaitingContent()).toContain(t('card.wait.elapsed', { seconds: 12 }, 'zh'));
+    });
+  });
+
+  it('advances cli_start before the worker is ready', async () => {
+    await withActivityClock(async () => {
+      ds.currentTurnId = 'om_turn';
+      ds.lastScreenStatus = 'starting';
+      ds.workerReady = false;
+      ds.cliReady = false;
+      syncUsageRefreshTimer(ds);
+      refreshStreamingCardUsage(ds, { stateChange: true });
+      await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+      expect(mocks.patch).toHaveBeenCalledTimes(1);
+      expect(ds.usageRefreshTimer).toBeDefined();
+
+      await vi.advanceTimersByTimeAsync(USAGE_REFRESH_INTERVAL_MS);
+      await vi.waitFor(() => expect(mocks.patch).toHaveBeenCalledTimes(2));
+      expect(patchedWaitingContent()).toContain(t('card.wait.elapsed', { seconds: 12 }, 'zh'));
+    });
+  });
+
+  it('advances previous_turn for a CLI without native usage', async () => {
+    await withActivityClock(async () => {
+      registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'opencode', replyCardMode: 'legacy', usageDisplay: 'off' });
+      ds.session.cliId = 'opencode';
+      ds.currentTurnId = 'om_next';
+      ds.captureIdentity = { workerGeneration: ds.workerGeneration!, revision: 1, turnId: 'om_turn', dispatchAttempt: 1 };
+      ds.streamCardDisplayTarget = { messageId: 'om_card', publication: 1,
+        mode: 'waiting-exact-turn', turnId: 'om_next' };
+      syncUsageRefreshTimer(ds);
+      refreshStreamingCardUsage(ds, { stateChange: true });
+      await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+      expect(mocks.patch).toHaveBeenCalledTimes(1);
+      expect(ds.usageRefreshTimer).toBeDefined();
+
+      await vi.advanceTimersByTimeAsync(USAGE_REFRESH_INTERVAL_MS);
+      await vi.waitFor(() => expect(mocks.patch).toHaveBeenCalledTimes(2));
+      expect(patchedWaitingContent()).toContain(t('card.wait.elapsed', { seconds: 12 }, 'zh'));
     });
   });
 
@@ -348,6 +455,86 @@ describe('Dashboard execution activity patches', () => {
       await screenUpdate('idle');
       expect(view.current().backgroundTaskCount ?? null).toBeNull();
     } finally { view.stop(); }
+  });
+
+  it('publishes capacity entry and exit to the merged row even when card queue notify is off', async () => {
+    await withActivityClock(async () => {
+      await beginActivity('traex', 'off');
+      mergeDashboardConfig({ modelQueueNotify: false });
+      const view = dashboardRow();
+      try {
+        await activityScreen('◆ Queued for capacity (3s • esc to interrupt)');
+        expect(view.current().waiting).toMatchObject({ reason: 'model_capacity' });
+        await activityScreen('✧ Thinking… (5s • esc to interrupt)');
+        expect(view.current().waiting ?? null).toBeNull();
+      } finally { view.stop(); }
+    });
+  });
+
+  it('clears tool waiting through the working to idle status patch', async () => {
+    await withActivityClock(async () => {
+      await beginActivity('codex', 'off');
+      const view = dashboardRow();
+      try {
+        await worker.listeners('message')[0]({ type: 'turn_progress', turnId: 'om_turn', dispatchAttempt: 1, stage: 'tool_started' });
+        expect(view.current().waiting).toMatchObject({ reason: 'tool' });
+        await settle('om_turn');
+        expect(view.current().status).toBe('idle');
+        expect(view.current().waiting ?? null).toBeNull();
+      } finally { view.stop(); }
+    });
+  });
+
+  it('clears tool waiting through a screenshot idle status patch', async () => {
+    await withActivityClock(async () => {
+      await beginActivity('codex', 'off');
+      const view = dashboardRow();
+      try {
+        await worker.listeners('message')[0]({ type: 'turn_progress', turnId: 'om_turn', dispatchAttempt: 1, stage: 'tool_started' });
+        expect(view.current().waiting).toMatchObject({ reason: 'tool' });
+        await worker.listeners('message')[0]({ type: 'screenshot_uploaded', imageKey: 'img_idle',
+          status: 'idle', turnId: 'om_turn', dispatchAttempt: 1, captureRevision: 1 });
+        await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+        expect(view.current().status).toBe('idle');
+        expect(view.current().waiting ?? null).toBeNull();
+      } finally { view.stop(); }
+    });
+  });
+
+  it('clears cli_start on prompt_ready in the merged row', async () => {
+    await withActivityClock(async () => {
+      ds.currentTurnId = 'om_turn';
+      ds.lastScreenStatus = 'starting';
+      ds.workerReady = false;
+      ds.cliReady = false;
+      expect(sessionWaiting(ds)).toMatchObject({ reason: 'cli_start' });
+      const view = dashboardRow();
+      try {
+        expect(view.current().waiting).toMatchObject({ reason: 'cli_start' });
+        await worker.listeners('message')[0]({ type: 'prompt_ready' });
+        expect(sessionWaiting(ds)).toBeUndefined();
+        await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+        expect(view.current().waiting ?? null).toBeNull();
+      } finally { view.stop(); }
+    });
+  });
+
+  it('clears previous_turn when capture promotes the exact waiting card target', async () => {
+    await withActivityClock(async () => {
+      ds.currentTurnId = 'om_next';
+      ds.captureIdentity = { workerGeneration: ds.workerGeneration!, revision: 1, turnId: 'om_turn', dispatchAttempt: 1 };
+      ds.streamCardDisplayTarget = { messageId: 'om_card', publication: 1,
+        mode: 'waiting-exact-turn', turnId: 'om_next' };
+      expect(sessionWaiting(ds)).toMatchObject({ reason: 'previous_turn' });
+      const view = dashboardRow();
+      try {
+        expect(view.current().waiting).toMatchObject({ reason: 'previous_turn' });
+        await worker.listeners('message')[0]({ type: 'capture_identity', revision: 2,
+          turnId: 'om_next', dispatchAttempt: 1 });
+        await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+        expect(view.current().waiting ?? null).toBeNull();
+      } finally { view.stop(); }
+    });
   });
 
   it('releases an excluded HTTP round after its terminal without inventing a new result', async () => {
@@ -689,5 +876,272 @@ describe('background-wait label on the live card', () => {
     await screenUpdate('limited', 3);
     expect(ds.backgroundTaskCount).toBeUndefined();
     expect(patchedHeaders().every(header => !header.includes('后台子任务'))).toBe(true);
+  });
+});
+
+// The same frame also carries the transcript's latest served model request,
+// which the idle auto-compact times the prompt cache from.
+describe('last served model request on screen_update', () => {
+  it('keeps the latest proof of a cache read and of use; an older or missing report never moves them back', async () => {
+    const read = Date.now() - 10 * 60_000;
+    const used = read - 5 * 60_000;
+    await screenUpdate('working', 1, { lastModelRequestAt: read, lastActivityRequestAt: used });
+    expect([ds.lastModelRequestAt, ds.lastActivityRequestAt]).toEqual([read, used]);
+    await screenUpdate('idle', 1, { lastModelRequestAt: read - 60_000, lastActivityRequestAt: used - 60_000 });
+    await screenUpdate('idle', 1);
+    expect([ds.lastModelRequestAt, ds.lastActivityRequestAt]).toEqual([read, used]);
+    await screenUpdate('idle', undefined, { lastModelRequestAt: read + 60_000, lastActivityRequestAt: read + 60_000 });
+    expect([ds.lastModelRequestAt, ds.lastActivityRequestAt]).toEqual([read + 60_000, read + 60_000]);
+  });
+});
+
+describe('away-summary pending on screen_update', () => {
+  it('mirrors the worker pending flag in both directions', async () => {
+    await screenUpdate('idle', 1, { awaySummaryPending: true });
+    expect(ds.awaySummaryPending).toBe(true);
+    await screenUpdate('idle', 1, { awaySummaryPending: false });
+    expect(ds.awaySummaryPending).toBe(false);
+  });
+});
+
+describe('activeTurnSilentSchedule projection and SSE updates', () => {
+  it('publishes activeTurnSilentSchedule on dashboard row and SSE transitions', async () => {
+    const patches: Array<Record<string, unknown>> = [];
+    const unsubscribe = dashboardEventBus.subscribe(ev => {
+      if (ev.type === 'session.update' && ev.body.sessionId === ds.session.sessionId) {
+        patches.push(ev.body.patch);
+      }
+    });
+    try {
+      await screenUpdate('idle');
+      patches.length = 0;
+
+      armSilentScheduledTurn(ds, 'schedule:poll:1');
+      ds.currentTurnId = 'schedule:poll:1';
+      await screenUpdate('working', undefined, { turnId: 'schedule:poll:1' });
+      expect(composeRowFromActive(ds, { includeTokenUsage: false }).activeTurnSilentSchedule).toBe(true);
+      expect(patches.at(-1)).toMatchObject({ status: 'working', activeTurnSilentSchedule: true });
+
+      // A human turn takes over while status stays working → patch flips false immediately.
+      ds.currentTurnId = 'om_human_next';
+      await screenUpdate('working', undefined, { turnId: 'om_human_next' });
+      expect(composeRowFromActive(ds, { includeTokenUsage: false }).activeTurnSilentSchedule).toBeUndefined();
+      expect(patches.at(-1)).toMatchObject({ activeTurnSilentSchedule: false });
+
+      // Settling back to idle clears lastScreenTurnId and keeps flag absent.
+      await screenUpdate('idle', undefined, { turnId: 'om_human_next' });
+      expect(ds.lastScreenTurnId).toBeUndefined();
+      expect(composeRowFromActive(ds, { includeTokenUsage: false }).activeTurnSilentSchedule).toBeUndefined();
+      expect(patches.at(-1)).toMatchObject({ status: 'idle', activeTurnSilentSchedule: false });
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('recognizes shared-session silent schedule after finished human turn and clears on Web Terminal direct submit or terminated turn frame', async () => {
+    const patches: Array<Record<string, unknown>> = [];
+    const unsubscribe = dashboardEventBus.subscribe(ev => {
+      if (ev.type === 'session.update' && ev.body.sessionId === ds.session.sessionId) {
+        patches.push(ev.body.patch);
+      }
+    });
+    try {
+      // Previous human turn finished; ds.currentTurnId still holds the old human ID.
+      ds.currentTurnId = 'om_human_prev';
+      noteNonSilentTurnActivity(ds);
+      await screenUpdate('idle', undefined, { turnId: 'om_human_prev' });
+      patches.length = 0;
+
+      // Silent schedule fires on shared session without modifying ds.currentTurnId.
+      armSilentScheduledTurn(ds, 'schedule:poll:2');
+      await screenUpdate('working', undefined, { turnId: 'schedule:poll:2' });
+      expect(composeRowFromActive(ds, { includeTokenUsage: false }).activeTurnSilentSchedule).toBe(true);
+      expect(patches.at(-1)).toMatchObject({ status: 'working', activeTurnSilentSchedule: true });
+
+      // Silent schedule terminates, then a user submits directly in Web Terminal.
+      ds.lastTurnTerminalTurnId = 'schedule:poll:2';
+      ds.lastTurnTerminalStatus = 'completed';
+      await worker.listeners('message')[0]({ type: 'terminal_input', submitted: true });
+      expect(composeRowFromActive(ds, { includeTokenUsage: false }).activeTurnSilentSchedule).toBeUndefined();
+      expect(patches.at(-1)).toMatchObject({ activeTurnSilentSchedule: false });
+
+      // Direct-submit busy frame (no turnId) and stale frame naming terminated schedule must stay non-silent.
+      await screenUpdate('working', undefined, { turnId: undefined, directSubmit: true });
+      expect(composeRowFromActive(ds, { includeTokenUsage: false }).activeTurnSilentSchedule).toBeUndefined();
+
+      await screenUpdate('working', undefined, { turnId: 'schedule:poll:2' });
+      expect(ds.lastScreenTurnId).toBeUndefined();
+      expect(composeRowFromActive(ds, { includeTokenUsage: false }).activeTurnSilentSchedule).toBeUndefined();
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('flips activeTurnSilentSchedule false immediately when sendWorkerInput admits a non-silent retry without touching ds.currentTurnId', async () => {
+    const patches: Array<Record<string, unknown>> = [];
+    const unsubscribe = dashboardEventBus.subscribe(ev => {
+      if (ev.type === 'session.update' && ev.body.sessionId === ds.session.sessionId) {
+        patches.push(ev.body.patch);
+      }
+    });
+    try {
+      (worker as any).send.mockReturnValue(true);
+      await screenUpdate('idle');
+      patches.length = 0;
+
+      armSilentScheduledTurn(ds, 'schedule:poll:retry');
+      expect(sendWorkerInput(ds, { content: 'silent poll' }, 'schedule:poll:retry')).toBe(true);
+      await screenUpdate('working', undefined, { turnId: 'schedule:poll:retry' });
+      expect(composeRowFromActive(ds, { includeTokenUsage: false }).activeTurnSilentSchedule).toBe(true);
+      expect(patches.at(-1)).toMatchObject({ status: 'working', activeTurnSilentSchedule: true });
+      patches.length = 0;
+
+      // Mirror retry_turn / retry_last_task / decision-board non-silent injection:
+      // sendWorkerInput admits a new non-silent turnId without updating ds.currentTurnId.
+      const accepted = sendWorkerInput(ds, { content: 'human retry' }, 'retry-human-1');
+      expect(accepted).toBe(true);
+      expect(composeRowFromActive(ds, { includeTokenUsage: false }).activeTurnSilentSchedule).toBeUndefined();
+      expect(patches.at(-1)).toEqual({ activeTurnSilentSchedule: false });
+
+      // A lagging or type-ahead folded frame still naming the old silent turnId must stay non-silent.
+      await screenUpdate('working', undefined, { turnId: 'schedule:poll:retry' });
+      expect(composeRowFromActive(ds, { includeTokenUsage: false }).activeTurnSilentSchedule).toBeUndefined();
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('flips activeTurnSilentSchedule false on a directSubmit working frame even without a preceding terminal_input', async () => {
+    const patches: Array<Record<string, unknown>> = [];
+    const unsubscribe = dashboardEventBus.subscribe(ev => {
+      if (ev.type === 'session.update' && ev.body.sessionId === ds.session.sessionId) {
+        patches.push(ev.body.patch);
+      }
+    });
+    try {
+      await screenUpdate('idle');
+      patches.length = 0;
+
+      armSilentScheduledTurn(ds, 'schedule:poll:direct');
+      await screenUpdate('working', undefined, { turnId: 'schedule:poll:direct' });
+      expect(composeRowFromActive(ds, { includeTokenUsage: false }).activeTurnSilentSchedule).toBe(true);
+      patches.length = 0;
+
+      // Direct-submit busy frame arrives WITHOUT any prior terminal_input IPC.
+      await screenUpdate('working', undefined, { turnId: undefined, directSubmit: true });
+      expect(composeRowFromActive(ds, { includeTokenUsage: false }).activeTurnSilentSchedule).toBeUndefined();
+      expect(patches.at(-1)).toMatchObject({ activeTurnSilentSchedule: false });
+
+      // Subsequent lagging frame naming the old silent turnId stays non-silent.
+      await screenUpdate('working', undefined, { turnId: 'schedule:poll:direct' });
+      expect(composeRowFromActive(ds, { includeTokenUsage: false }).activeTurnSilentSchedule).toBeUndefined();
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('clears activeTurnSilentSchedule and publishes SSE false when turn_terminal lands for the silent turn', async () => {
+    const patches: Array<Record<string, unknown>> = [];
+    const unsubscribe = dashboardEventBus.subscribe(ev => {
+      if (ev.type === 'session.update' && ev.body.sessionId === ds.session.sessionId) {
+        patches.push(ev.body.patch);
+      }
+    });
+    try {
+      await screenUpdate('idle');
+      patches.length = 0;
+
+      armSilentScheduledTurn(ds, 'schedule:poll:terminal');
+      await screenUpdate('working', undefined, { turnId: 'schedule:poll:terminal' });
+      expect(composeRowFromActive(ds, { includeTokenUsage: false }).activeTurnSilentSchedule).toBe(true);
+      patches.length = 0;
+
+      // Exact turn_terminal arrives before any idle screen_update.
+      await worker.listeners('message')[0]({
+        type: 'turn_terminal',
+        sessionId: ds.session.sessionId,
+        turnId: 'schedule:poll:terminal',
+        status: 'completed',
+      });
+      expect(composeRowFromActive(ds, { includeTokenUsage: false }).activeTurnSilentSchedule).toBeUndefined();
+      expect(patches.at(-1)).toEqual({ activeTurnSilentSchedule: false });
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('clears activeTurnSilentSchedule and backgroundTaskCount on worker exit in both row and SSE patch', async () => {
+    const patches: Array<Record<string, unknown>> = [];
+    const unsubscribe = dashboardEventBus.subscribe(ev => {
+      if (ev.type === 'session.update' && ev.body.sessionId === ds.session.sessionId) {
+        patches.push(ev.body.patch);
+      }
+    });
+    try {
+      await screenUpdate('idle');
+      patches.length = 0;
+
+      armSilentScheduledTurn(ds, 'schedule:poll:exit');
+      await screenUpdate('working', 2, { turnId: 'schedule:poll:exit' });
+      expect(composeRowFromActive(ds, { includeTokenUsage: false })).toMatchObject({
+        activeTurnSilentSchedule: true,
+        backgroundTaskCount: 2,
+      });
+      patches.length = 0;
+
+      worker.killed = true;
+      worker.emit('exit', 1, null);
+      expect(composeRowFromActive(ds, { includeTokenUsage: false }).activeTurnSilentSchedule).toBeUndefined();
+      expect(composeRowFromActive(ds, { includeTokenUsage: false }).backgroundTaskCount).toBeUndefined();
+      const mergedPatch = Object.assign({}, ...patches);
+      expect(mergedPatch).toMatchObject({
+        status: 'dormant',
+        webPort: null,
+        workerPid: null,
+        backgroundTaskCount: null,
+        activeTurnSilentSchedule: false,
+      });
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('clears stale projections during process-only retirement instead of waiting for the later exit event', async () => {
+    const patches: Array<Record<string, unknown>> = [];
+    const unsubscribe = dashboardEventBus.subscribe(ev => {
+      if (ev.type === 'session.update' && ev.body.sessionId === ds.session.sessionId) {
+        patches.push(ev.body.patch);
+      }
+    });
+    try {
+      armSilentScheduledTurn(ds, 'schedule:poll:process-retire');
+      await screenUpdate('working', 2, { turnId: 'schedule:poll:process-retire' });
+      expect(composeRowFromActive(ds, { includeTokenUsage: false }).activeTurnSilentSchedule).toBe(true);
+      expect(ds.backgroundTaskCount).toBe(2);
+      const publishMissing = vi.fn();
+      const requiredKey = 'om_required_retire\0' + 3;
+      ds.requiredReplyCotHolds = new Map([[requiredKey, {
+        turnId: 'om_required_retire', dispatchAttempt: 3, finishStatus: 'failed',
+        replyPending: false, backgroundPending: true,
+      }]]);
+      ds.pendingRequiredReplyMissingReceipts = new Map([[requiredKey, {
+        turnId: 'om_required_retire', dispatchAttempt: 3, publish: publishMissing,
+      }]]);
+      patches.length = 0;
+
+      // The mocked worker never emits `exit`, matching the race where the
+      // synchronous ds.worker=null would otherwise suppress all exit cleanup.
+      retireWorkerProcessOnly(ds, 'process-retire-regression');
+
+      expect(composeRowFromActive(ds, { includeTokenUsage: false }).backgroundTaskCount).toBeUndefined();
+      expect(ds.requiredReplyCotHolds).toBeUndefined();
+      expect(ds.pendingRequiredReplyMissingReceipts).toBeUndefined();
+      expect(publishMissing).toHaveBeenCalledOnce();
+      expect(patches.at(-1)).toEqual({
+        status: 'dormant', activeTurnSilentSchedule: false, backgroundTaskCount: null,
+      });
+    } finally {
+      unsubscribe();
+    }
   });
 });

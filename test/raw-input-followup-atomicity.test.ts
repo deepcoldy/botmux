@@ -22,6 +22,48 @@ import {
 } from '../src/core/raw-command-writer.js';
 
 describe('raw command backend acceptance', () => {
+  it.each(['write', 'sendText', 'pasteText', 'sendBracketedPaste', 'coco'] as const)(
+    'stops later command bytes after ownership changes during %s delivery', async mode => {
+      let current = true;
+      const text: string[] = [], keys: string[] = [];
+      const backend = {
+        write: (data: string) => { text.push(data); },
+        ...(mode !== 'write' ? {
+          sendText: (data: string) => { text.push(data); },
+          sendSpecialKeys: (key: string) => { keys.push(key); },
+        } : {}),
+        ...(mode === 'sendBracketedPaste' ? {
+          sendBracketedPaste: (data: string) => { text.push(data); },
+        } : {}),
+        ...(mode === 'pasteText' ? {
+          supportsRawCommandPasteLine: true,
+          pasteText: (data: string) => { text.push(data); },
+        } : {}),
+      };
+      const opts = { coco: mode === 'coco', pasteLine: mode === 'pasteText', bracketedPaste: mode === 'sendBracketedPaste',
+        delay: async () => { current = false; }, isCurrent: () => current };
+      expect(await writeRawCommandLine(backend, '/compact', opts)).toBe(false);
+      expect(text).toEqual([mode === 'coco' ? '/' : '/compact']);
+      expect(keys).toEqual([]);
+    },
+  );
+  it('never replays a bracketed submit whose result is ambiguous', async () => {
+    const submitBracketedPaste = vi.fn(() => false);
+    const write = vi.fn();
+    const sendSpecialKeys = vi.fn();
+    expect(await writeRawCommandLine({ submitBracketedPaste, write, sendSpecialKeys }, '/rename title', {
+      bracketedPaste: true,
+    })).toBe(false);
+    expect(submitBracketedPaste).toHaveBeenCalledExactlyOnceWith('/rename title');
+    expect(write).not.toHaveBeenCalled();
+    expect(sendSpecialKeys).not.toHaveBeenCalled();
+  });
+
+  it.each([typeRawCommandLine, writeRawCommandLine])('refuses a retired writer before the first byte (%s)', async writer => {
+    const write = vi.fn();
+    expect(await writer({ write }, '/compact', { isCurrent: () => false })).toBe(false);
+    expect(write).not.toHaveBeenCalled();
+  });
   const immediateDelay = vi.fn(async () => {});
 
   it('uses pasteText before Enter when pasteLine is enabled', async () => {
@@ -352,7 +394,7 @@ describe('worker input fences', () => {
     expect(topLevelBody('function recoverBareShellLaunchFromPty('))
       .toMatch(/backend !== observedBackend[\s\S]*isBareShellComm\([\s\S]*bareShellLaunchBlocked = false/);
 
-    const markReady = topLevelBody('function markPromptReady(): void');
+    const markReady = topLevelBody('function markPromptReady(');
     const hold = markReady.search(/if \(bareShellLaunchBlocked\)/);
     expect(hold).toBeGreaterThanOrEqual(0);
     expect(markReady.indexOf('isPromptReady = true')).toBeGreaterThan(hold);

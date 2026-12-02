@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { nextCardSequence } from '../src/core/card-element-writes.js';
 import {
+  editableSuggestionIsCurrent,
   nextStepIdle,
   noteNextStepCard,
   noteNextStepSuggestion,
@@ -8,7 +9,7 @@ import {
   type NextStepIo,
 } from '../src/core/next-step-suggestion.js';
 import { NEXT_STEP_ELEMENT_ID } from '../src/im/lark/next-step-card.js';
-import { PromptSuggestionPublisher } from '../src/utils/prompt-suggestion-publisher.js';
+import { PromptSuggestionPublisher, promptSuggestionReportTurn } from '../src/utils/prompt-suggestion-publisher.js';
 import type { DaemonSession } from '../src/core/types.js';
 
 function session(id = 'sess-next-step', currentTurnId?: string): DaemonSession {
@@ -381,10 +382,83 @@ describe('PromptSuggestionPublisher', () => {
     expect(publisher.take('idle', { turnId: 't2' })).toEqual({ text: '可以合了', turnId: 't2' });
   });
 
+  it('reports a suggestion for the turn that answers it, keyed by the screen\'s own turn', () => {
+    const publisher = new PromptSuggestionPublisher();
+    publisher.observe('push 一下', t1);
+    const folded = { turnId: 't2', dispatchAttempt: 1 };
+    expect(publisher.take('idle', t1, folded)).toEqual({ text: 'push 一下', turnId: 't2', dispatchAttempt: 1 });
+    expect(publisher.take('idle', t1, folded)).toBeUndefined();
+  });
+
+  it('reports the same text again once it answers a newly folded turn', () => {
+    const publisher = new PromptSuggestionPublisher();
+    publisher.observe('push 一下', t1);
+    expect(publisher.take('idle', t1)?.turnId).toBe('t1');
+    // t2's terminal (folded into t1) goes out after the first report.
+    expect(publisher.take('idle', t1, { turnId: 't2' })).toEqual({ text: 'push 一下', turnId: 't2' });
+  });
+
+  it('answers the newest type-ahead turn the CLI folded into the screen\'s turn', () => {
+    const ended = new Set(['t1', 't2']);
+    const isEnded = (turnId: string) => ended.has(turnId);
+    const folded = { turnId: 't2', dispatchAttempt: 1, into: 't1' };
+    expect(promptSuggestionReportTurn(t1, folded, isEnded)).toEqual({ turnId: 't2', dispatchAttempt: 1 });
+    // While the screen's own turn runs, the folded one is not answered yet.
+    expect(promptSuggestionReportTurn({ turnId: 't0' }, { ...folded, into: 't0' }, isEnded)).toEqual({ turnId: 't0' });
+    // A turn folded into an earlier screen turn says nothing about this one.
+    expect(promptSuggestionReportTurn({ turnId: 't3' }, folded, () => true)).toEqual({ turnId: 't3' });
+    expect(promptSuggestionReportTurn(t1, undefined, isEnded)).toBe(t1);
+  });
+
   it('never publishes a frame captured under the previous turn as the new turn\'s', () => {
     const publisher = new PromptSuggestionPublisher();
     publisher.observe('确认发版', t1);
     // The next turn's input is written; no frame has been captured since.
     expect(publisher.take('idle', { turnId: 't2' })).toBeUndefined();
+  });
+});
+
+it('requests generation for the current settled card once and never shows a late edit on its successor', async () => {
+  const ds = session();
+  const requestSuggestion = vi.fn(() => true);
+  const { io } = fakeIo({ requestSuggestion });
+  const publish = vi.fn(async () => {});
+  const card = { kind: 'unified', publish } as const;
+  noteNextStepTurnStarted(ds, 'turn-1', io);
+  expect(requestSuggestion).not.toHaveBeenCalled();
+  noteNextStepCard(ds, 'turn-1', card, io, 3);
+  noteNextStepCard(ds, 'turn-1', card, io, 3);
+  expect(requestSuggestion).toHaveBeenCalledExactlyOnceWith(ds, 'turn-1', 3);
+  noteNextStepTurnStarted(ds, 'turn-2', io);
+  noteNextStepSuggestion(ds, 'turn-1', '迟到的建议', io, true);
+  await nextStepIdle(ds);
+  expect(publish).not.toHaveBeenCalled();
+});
+
+describe('editableSuggestionIsCurrent staleness gate', () => {
+  const facts = {
+    currentTurnId: 'turn-1',
+    lastTurnTerminalTurnId: 'turn-1',
+    lastTurnTerminalStatus: 'completed',
+    lastTurnTerminalDispatchAttempt: 2,
+  };
+
+  it('accepts the matching turn at the matching dispatch attempt', () => {
+    expect(editableSuggestionIsCurrent(facts, { turnId: 'turn-1', dispatchAttempt: 2 })).toBe(true);
+  });
+
+  it('treats two absent dispatch attempts as equal (pre-attempt terminals)', () => {
+    const noAttempt = { currentTurnId: 'turn-1', lastTurnTerminalTurnId: 'turn-1', lastTurnTerminalStatus: 'completed' };
+    expect(editableSuggestionIsCurrent(noAttempt, { turnId: 'turn-1' })).toBe(true);
+  });
+
+  it.each([
+    ['a newer current turn', { ...facts, currentTurnId: 'turn-2' }, { turnId: 'turn-1', dispatchAttempt: 2 }],
+    ['a non-completed terminal', { ...facts, lastTurnTerminalStatus: 'failed' }, { turnId: 'turn-1', dispatchAttempt: 2 }],
+    ['a terminal belonging to another turn', { ...facts, lastTurnTerminalTurnId: 'turn-2' }, { turnId: 'turn-1', dispatchAttempt: 2 }],
+    ['a stale dispatch attempt', facts, { turnId: 'turn-1', dispatchAttempt: 1 }],
+    ['an attempt arriving after an attempt-less terminal', facts, { turnId: 'turn-1' }],
+  ])('rejects %s', (_label, variantFacts, msg) => {
+    expect(editableSuggestionIsCurrent(variantFacts, msg)).toBe(false);
   });
 });

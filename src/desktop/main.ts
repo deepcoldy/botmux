@@ -8,20 +8,60 @@ import { resolveDesktopPaths } from './main/paths.js';
 import { resolveBundledRuntimeCandidate } from './main/bundled-runtime.js';
 import { probeShellPathEnv } from './main/external-runtime.js';
 import { listFleetApps } from './main/fleet-apps.js';
+import { createElectronFleetOwner } from './main/fleet-owner-wiring.js';
+import { runRuntimeAction, type RuntimeStateMonitor } from './main/runtime-actions.js';
 import { createRuntimeService } from './main/runtime-service.js';
 import { createDesktopTray } from './main/tray.js';
 import { createMainWindow } from './main/window.js';
+import {
+  createDesktopHostLeaseRegistry,
+  type DesktopHostLeaseRegistry,
+} from '../core/desktop-host-leases.js';
+import {
+  createZeroBotLifecycle,
+  isSupervisorOwnedByBundledRuntime,
+  readLiveSupervisorSnapshot,
+} from './main/zero-bot-lifecycle.js';
 import { normalizeBotmuxVersion, resolveEffectiveBotmuxVersion } from '../utils/version-info.js';
 
 const dashboardWebviewPartition = 'persist:botmux-dashboard';
 let quitting = false;
+let quitCleanupState: 'idle' | 'cleaning' | 'ready' = 'idle';
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
+let activeMonitor: RuntimeStateMonitor | null = null;
+let activeHostLease: DesktopHostLeaseRegistry | null = null;
+let activeZeroBotLifecycle: ReturnType<typeof createZeroBotLifecycle> | null = null;
 
 configureDesktopCommandLine();
 
-app.on('before-quit', () => {
+app.on('before-quit', event => {
   quitting = true;
+  activeHostLease?.unregister();
+  activeZeroBotLifecycle?.markClosing();
+  if (quitCleanupState === 'ready') return;
+  if (quitCleanupState === 'cleaning') {
+    event.preventDefault();
+    return;
+  }
+  if (!activeZeroBotLifecycle?.needsQuitCleanup()) {
+    activeMonitor?.stop();
+    quitCleanupState = 'ready';
+    return;
+  }
+  event.preventDefault();
+  quitCleanupState = 'cleaning';
+  activeMonitor?.stop();
+  void activeZeroBotLifecycle.cleanupOnQuit({ totalTimeoutMs: 5_000 })
+    .catch(error => console.warn('[desktop] 0-bot quit cleanup failed', error))
+    .finally(() => {
+      quitCleanupState = 'ready';
+      app.quit();
+    });
+});
+
+app.on('will-quit', () => {
+  activeHostLease?.unregister();
 });
 
 app.on('activate', () => {
@@ -70,7 +110,19 @@ async function bootstrap(): Promise<void> {
     appVersion,
     env: process.env,
   });
-  const runtime = createRuntimeService({
+  // Recognize and follow a fleet already started by a separately installed
+  // botmux CLI — the install.sh layout puts a standalone binary at
+  // ~/.botmux/bin/botmux, and npm/pnpm globals or source checkouts record their
+  // own launcher in fleet-state.json. Without this seam Desktop treated such a
+  // live fleet as an unlocatable "other botmux install" and disabled every
+  // control (the 检测到由其他 botmux 安装… dead end). The native shell host
+  // wires the same classifier via src/desktop/host/desktop-host.ts.
+  const fleetOwner = createElectronFleetOwner({
+    botmuxHome: paths.botmuxHome,
+    bundledExecPath: bundledRuntime.cliPath,
+    bundledRoot: bundledRuntime.root,
+  });
+  const rawRuntime = createRuntimeService({
     paths,
     appVersion,
     execPath: process.execPath,
@@ -81,14 +133,37 @@ async function bootstrap(): Promise<void> {
     // user's real shell PATH (zsh/bash, profile+rc) to find per-bot CLIs.
     shellPathEnv: () => probeShellPathEnv(),
     fleetApps: () => listFleetApps(paths),
+    fleetOwner,
   });
+  const hostLease = createDesktopHostLeaseRegistry(paths.botmuxHome);
+  activeHostLease = hostLease;
+  const initialLeaseRegistered = await hostLease.ensureRegistered();
+  if (quitting) return;
+
+  const zeroBotLifecycle = createZeroBotLifecycle({
+    runtime: rawRuntime,
+    readLiveSupervisor: () => readLiveSupervisorSnapshot(paths.botmuxHome),
+    isOwnedByApp: live => isSupervisorOwnedByBundledRuntime(live, bundledRuntime),
+    hasOtherActiveHost: () => hostLease.hasOtherActiveHost(),
+    hostPid: process.pid,
+    warn: message => console.warn(`[desktop] ${message}`),
+  });
+  // If a prior Electron session crashed abnormally while leaving an app-owned
+  // 0-bot onboarding supervisor alive, adopt it only after holding a fenced lease.
+  if (initialLeaseRegistered) zeroBotLifecycle.adoptRunningZeroBot();
+  activeZeroBotLifecycle = zeroBotLifecycle;
+  const runtime = zeroBotLifecycle.runtime;
 
   const win = createMainWindow(join(desktopDir, 'preload.cjs'), join(desktopDir, 'renderer'));
   mainWindow = win;
   let ownershipRepair: Promise<void> | null = null;
   const monitor = createRuntimeStateMonitor({
     runtime,
+    watchDir: paths.botmuxHome,
     sendState: state => {
+      if (quitting) return;
+      void hostLease.ensureRegistered();
+      zeroBotLifecycle.observeState(state);
       if (!win.isDestroyed()) win.webContents.send('desktop:state-changed', state);
       // A user may invoke an older/global `botmux restart` after Desktop has
       // launched. Reclaim the fleet instead of allowing the external runtime
@@ -101,12 +176,23 @@ async function bootstrap(): Promise<void> {
       }
     },
   });
+  activeMonitor = monitor;
   registerDesktopIpc({ paths, runtime, monitor });
   void autoStartCliRuntimeOnLaunch({
     runtime,
     monitor,
     warn: message => console.warn(`[desktop] ${message}`),
-  }).finally(() => monitor.start());
+  })
+    .then(async outcome => {
+      if (quitting) return;
+      const leaseRegistered = await hostLease.ensureRegistered();
+      if (!quitting && outcome === 'skipped' && leaseRegistered) {
+        zeroBotLifecycle.adoptRunningZeroBot();
+      }
+    })
+    .finally(() => {
+      if (!quitting) monitor.start();
+    });
   win.on('close', event => {
     // Closing the window should not stop the supervised daemon; explicit Quit
     // exits the shell, explicit Stop controls the runtime.
@@ -120,13 +206,13 @@ async function bootstrap(): Promise<void> {
     iconPath: join(desktopDir, 'assets', 'trayTemplate.png'),
     window: win,
     onStart: () => {
-      void runtime.start();
+      void runRuntimeAction(() => runtime.start(), monitor);
     },
     onStop: () => {
-      void runtime.stop();
+      void runRuntimeAction(() => runtime.stop(), monitor);
     },
     onRestart: () => {
-      void runtime.restart();
+      void runRuntimeAction(() => runtime.restart(), monitor);
     },
     onOpenLogs: () => {
       void shell.openPath(paths.logsDir);

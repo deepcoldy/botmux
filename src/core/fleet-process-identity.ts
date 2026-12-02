@@ -1,8 +1,9 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readlinkSync } from 'node:fs';
-import { readDurableProcessIdentity } from '../utils/process-identity.js';
+import { readFleetDurableProcessIdentity } from '../utils/process-identity.js';
 import { pidNotProvablyGone } from '../utils/process-alive.js';
 import type { FleetState } from './fleet-supervisor-policy.js';
+import type { BotmuxEntry } from './self-spawn.js';
 
 export interface FleetProcessAttestation {
   pid: number;
@@ -13,7 +14,7 @@ export interface FleetProcessAttestation {
 }
 
 export interface FleetProcessIdentityRuntime {
-  readIdentity(pid: number): string | undefined;
+  readIdentity(pid: number, recordedProcessStart?: string): string | undefined;
   readCommandLine(pid: number): string | undefined;
   readPidNamespace(pid: number): string | undefined;
   pidExists(pid: number): boolean;
@@ -24,13 +25,14 @@ export type FleetProcessInspection =
   | { status: 'stale' }
   | { status: 'unverifiable' };
 
-const BUILTIN_FLEET_ENTRY_MARKERS = {
+const BUILTIN_FLEET_ENTRY_MARKERS: Partial<Record<BotmuxEntry, { token: string; script: string }>> = {
   daemon: { token: '__daemon', script: 'index-daemon.js' },
   dashboard: { token: '__dashboard', script: 'index-dashboard.js' },
+  'topic-indexer': { token: '__topic-indexer', script: 'index-topic-indexer.js' },
   supervisor: { token: '__supervisor', script: 'index-supervisor.js' },
   // Session workers: `fork(<dist>/worker.js)`, or `<binary> __worker` compiled.
   worker: { token: '__worker', script: 'worker.js' },
-} as const;
+};
 
 function commandLineHasArg(commandLine: string, arg: string): boolean {
   const escaped = arg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -44,10 +46,12 @@ function commandLineHasArg(commandLine: string, arg: string): boolean {
  * token. Both markers survive upgrades and worktree switches.
  */
 export function builtinFleetEntryMatches(
-  entry: keyof typeof BUILTIN_FLEET_ENTRY_MARKERS,
+  entry: BotmuxEntry,
   commandLine: string,
 ): boolean {
-  const { token, script } = BUILTIN_FLEET_ENTRY_MARKERS[entry];
+  const marker = BUILTIN_FLEET_ENTRY_MARKERS[entry];
+  if (!marker) return false;
+  const { token, script } = marker;
   if (commandLineHasArg(commandLine, token)) return true;
   const escaped = script.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   return new RegExp(`(?:^|[\\s\"'\\\\/])${escaped}(?:$|[\\s\"'])`).test(commandLine);
@@ -94,7 +98,7 @@ export function readFleetProcessCommandLine(pid: number): string | undefined {
 }
 
 export const fleetProcessIdentityRuntime: FleetProcessIdentityRuntime = {
-  readIdentity: readDurableProcessIdentity,
+  readIdentity: readFleetDurableProcessIdentity,
   readCommandLine: readFleetProcessCommandLine,
   readPidNamespace(pid): string | undefined {
     if (process.platform !== 'linux') return undefined;
@@ -120,7 +124,7 @@ export function inspectFleetProcess(
   verifyPersistedCommand = true,
 ): FleetProcessInspection {
   if (!Number.isSafeInteger(pid) || pid <= 1) return { status: 'stale' };
-  const first = runtime.readIdentity(pid);
+  const first = runtime.readIdentity(pid, recordedProcessStart);
   if (recordedProcessStart && first && first !== recordedProcessStart) return { status: 'stale' };
   const pidNamespace = runtime.readPidNamespace(pid);
   if (recordedPidNamespace && pidNamespace && pidNamespace !== recordedPidNamespace) return { status: 'stale' };
@@ -134,7 +138,7 @@ export function inspectFleetProcess(
     return runtime.pidExists(pid) ? { status: 'unverifiable' } : { status: 'stale' };
   }
   if (commandLine !== undefined && !legacyCommandMatches(commandLine)) return { status: 'stale' };
-  const second = runtime.readIdentity(pid);
+  const second = runtime.readIdentity(pid, first);
   if (!second) return runtime.pidExists(pid) ? { status: 'unverifiable' } : { status: 'stale' };
   return first === second
     ? {
@@ -175,19 +179,38 @@ export function inspectSupervisorState(
 }
 
 /** Re-check the birth identity immediately before addressing a PID. */
+export function captureFleetProcessIdentity(
+  pid: number = process.pid,
+  runtime: FleetProcessIdentityRuntime = fleetProcessIdentityRuntime,
+): FleetProcessAttestation | null {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return null;
+  const first = runtime.readIdentity(pid);
+  if (!first) return null;
+  const pidNamespace = runtime.readPidNamespace(pid);
+  const commandLine = runtime.readCommandLine(pid);
+  const second = runtime.readIdentity(pid, first);
+  if (!second || second !== first) return null;
+  return {
+    pid,
+    processStart: first,
+    ...(commandLine !== undefined ? { commandLine } : {}),
+    ...(pidNamespace ? { pidNamespace } : {}),
+  };
+}
+
 export function signalAttestedFleetProcess(
   target: FleetProcessAttestation,
   signal: NodeJS.Signals,
   runtime: FleetProcessIdentityRuntime = fleetProcessIdentityRuntime,
 ): boolean {
-  if (runtime.readIdentity(target.pid) !== target.processStart) return false;
+  if (runtime.readIdentity(target.pid, target.processStart) !== target.processStart) return false;
   if (target.pidNamespace && runtime.readPidNamespace(target.pid) !== target.pidNamespace) return false;
   if (target.commandLine !== undefined && runtime.readCommandLine(target.pid) !== target.commandLine) return false;
   // Narrow the remaining PID-reuse window once more after the command read. A
   // true atomic guarantee would require pidfd (not exposed by Node/Bun); this
   // second generation check prevents a replacement during either read from
   // inheriting the signal.
-  if (runtime.readIdentity(target.pid) !== target.processStart) return false;
+  if (runtime.readIdentity(target.pid, target.processStart) !== target.processStart) return false;
   if (target.pidNamespace && runtime.readPidNamespace(target.pid) !== target.pidNamespace) return false;
   try {
     process.kill(target.pid, signal);

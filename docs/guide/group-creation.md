@@ -4,9 +4,14 @@
 
 ```text
 /g 项目讨论 --agents Review,Build,Check --tag 项目群 --avatar name
-/g Project work --agents cli_review_app --tag "Project work"
+/g Project work --agents cli_review_app --tag "Project work" --dir ~/code/my-app --branch feat/demo
+/g --card
 /g --avatar off
 ```
+
+`--dir <目录>` 为新群绑定默认工作目录（存入本机共享的 `created-groups.json`），新群内任意本机机器人开会话时优先使用该目录（优先级低于显式 `/oncall bind`，高于默认 Oncall、Bot 默认目录与同群继承）。配合 `--branch <分支>` 会先为该仓库创建独立 git worktree 并绑定到新群。
+
+`--card` 弹出交互式建群卡片（下拉选择或手填工作目录、可选分支、可选群名，群名留空时沿用占位名与首条消息 AI 自动起名）。所有 `/g` 路径的成功、失败与前置校验错误均统一通过交互卡片回执（发送卡片失败时自动降级纯文本）。
 
 `--agents` 接受逗号分隔的机器人显示名或 app ID；名称不区分大小写。机器人可以不在来源群内，但必须存在于本机当前 `bots.json` 配置中且启用飞书连接；`bots-info.json` 只辅助解析显示名，历史条目不参与成员选择。未知名称或重名会在建群前报错，重名时请使用 app ID。创建机器人始终保留。
 
@@ -17,16 +22,31 @@
   "groupCreation": {
     "agents": ["cli_review_app", "cli_build_app", "cli_check_app"],
     "tag": "项目群",
-    "avatar": "name"
+    "avatar": "name",
+    "card": true
   }
 }
 ```
+
+`"card": true` 开启后，不带群名/目录/分支/任务的裸 `/g` 会弹出建群卡片（默认 `false`，保持直接建群 + AI 自动起名的既有行为）；单次可用 `--no-card` 跳过卡片直接建群，或未开启时用 `--card` 单次弹出卡片。`--card` 不能与自动开工的任务（`--start`）同时使用。
 
 显式参数覆盖相应默认值。命令有 `@机器人` 时继续由第一个被 @ 的机器人创建群，并补齐默认名单，按 app ID 去重。例如默认配置三个机器人时，只 @ 其中一个执行 `/g`，也会邀请整个组合。显式 `--agents` 替换默认名单，`--no-agents` 忽略默认名单，`--no-tag` 忽略默认分组，`--avatar off` 忽略默认头像。这些选项不会删除明确 @ 的机器人。
 
 未配置 `groupCreation` 且未传选项时，只有当前机器人及明确 @ 的机器人入群。`--role-profile` 可以与上述选项组合使用。
 
 `--tag` 指飞书**发起人个人侧边栏的消息分组**，不是租户共享的企业群标签。分组名最多 60 个 Unicode 码点。使用创建机器人对应应用下、属于命令发起人的用户授权；没有授权时群仍会建好，回执提示缺少授权。需要该应用开启用户权限 `im:feed_group_v1:read` 和 `im:feed_group_v1:write`，并完成 `/login --scope im:feed_group_v1:read im:feed_group_v1:write offline_access`。旧的无用户归属凭证不会冒充当前发起人。按名称复用分组；如果同名分组属于其他应用且不可访问，会明确报告失败，不会静默换名。
+
+## 建群后 @ 群主提醒
+
+新群建好、群主转给发起人之后，创建群的机器人默认会在群里 @ 群主发一条「群已创建，后续进展将在本群同步。」，让新群出现在对方的消息列表里。自动建群很频繁时（例如每个 PR 建一个评审群），可以整机关掉这条提醒，三种改法等价：
+
+- Dashboard：设置 → 群聊创建 →「建群后 @ 群主提醒」。
+- 命令行：`botmux create-group owner-notice off`；`on` 恢复，不带参数（或 `status`）查看当前状态。文件沙盒内这三种用法都会明确拒绝执行：那里读到的配置不代表宿主，写入也可能只落在临时文件系统；请改用宿主终端或 Dashboard。
+- 配置文件：在 `~/.botmux/config.json` 顶层写 `"groupOwnerNotice": false`（必须是 JSON 布尔值）；删掉这一项即恢复默认开。
+
+开关是本机全局的，对本机所有会发这条提醒的建群入口生效：`/g`（`/group`）、`botmux create-group`、Dashboard 建群与「创建会话」、Webhook 生命周期群、Dashboard 团队页拉群、会议监听群；团队页拉群延后转让群主时补发的那条单独 @ 也一并不发。团队页拉群在本机没有可用的建群机器人时会交给团队里另一台部署代建，这时按代建那台机器的开关算。关闭只去掉这条提醒，群主转让、邀请成员、设管理员、kickoff 消息照常。改完不用重启：下一次建群就按新设置执行（单次 `botmux create-group` 每次都读最新配置，daemon 最多约 2 秒读到新值）。
+
+私聊转群（群聊模式的会话群）、`/relay --create`、`/fork --create` 和领取 issue 建群本来就不发这条提醒（会话群里 @ 发起人的引子消息是本轮回复的锚点，不受这个开关影响）；Dashboard 发起 Workflow 时建的话题群在任何设置下都不发。`botmux create-group --team` 由中心平台代建，平台自己发的「群已建好」@ 不归这个本机开关管。
 
 ## 自动群名
 

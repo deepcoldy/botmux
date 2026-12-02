@@ -64,6 +64,7 @@
 import { createHash } from 'node:crypto';
 import type { TurnTerminalCarrierKind } from '../core/types.js';
 import { normaliseForFingerprint } from './bridge-turn-queue.js';
+import { ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE } from './antigravity-transcript.js';
 import { CODEX_RATE_LIMIT_ERROR_CODE } from './codex-transcript.js';
 import type { TurnSendKind } from './turn-send-ledger.js';
 
@@ -236,6 +237,8 @@ export function bridgePostText(finalText: string, adoptMode: boolean): string {
 }
 
 export interface BridgeSendMarker {
+  attachmentsExpected?: number;
+  deliveryReceipt?: { status: 'delivered' | 'partial' | 'unknown'; messages: Array<{ messageId: string; kind: 'primary' | 'attachment' }> };
   sentAtMs: number;
   /** Owning worker session. Older markers omit this and remain window-gated. */
   sessionId?: string;
@@ -248,6 +251,14 @@ export interface BridgeSendMarker {
   targetRootMessageId?: string;
   targetSessionId?: string;
   dispatchRootId?: string;
+  /** Cross-chat thread reply follow-up policy ('at' by default when sent to another chat). */
+  crossChatFollowThread?: 'at' | 'off';
+  /** Exact source turn that authorized a followed cross-chat delivery. Host-only
+   * follow bindings persist this so a later bot reply can recover the original
+   * task principal without treating the reply bot as a human. */
+  sourceTurnId?: string;
+  /** Source session lifecycle captured when the provider delivery was accepted. */
+  followThreadEpoch?: string;
   responseKind?: TurnSendKind;
   turnId?: string;
   dispatchAttempt?: number;
@@ -276,6 +287,19 @@ export interface BridgeSendMarker {
  *  and legacy markers without responseKind must not retire a pending turn. */
 export function isFinalBridgeSendMarker(marker: Pick<BridgeSendMarker, 'responseKind'>): boolean {
   return marker.responseKind === 'final';
+}
+
+/** Whether an explicit final actually answers THIS conversation. Target-less
+ * legacy markers keep their historical credit; a final sent to another chat,
+ * another topic, or an orchestrator does not prove the source turn was delivered. */
+export function finalBridgeSendMarkerCoversOwnThread(
+  turn: Pick<BridgeGateInput, 'sessionId' | 'chatId' | 'rootMessageId'>,
+  marker: BridgeSendMarker,
+): boolean {
+  return isFinalBridgeSendMarker(marker)
+    && marker.terminalIndependent !== true
+    && (marker.replyCardResponseKind === undefined || marker.replyCardResponseKind === 'final')
+    && markerCoversOwnThread(turn, marker);
 }
 
 /** Recognize the narrow self-report a model appends after it has already
@@ -540,7 +564,7 @@ function markerMatchesSupersededFinal(turn: BridgeGateInput, marker: BridgeSendM
   // exact body proof for non-empty output. Durable attempts keep their separate recovery owner.
   if (turn.markTimeMs === undefined || !Number.isFinite(turn.markTimeMs)
     || !Number.isFinite(marker.sentAtMs) || marker.sentAtMs < turn.markTimeMs
-    || turn.dispatchAttempt !== undefined || marker.dispatchAttempt !== undefined) return false;
+    || turn.dispatchAttempt !== undefined) return false;
   const emptyCompletion = turn.finalText !== undefined && !normalizedFinal
     && (turn.terminalStatus === undefined || turn.terminalStatus === 'completed');
   const sameBody = !!normalizedFinal && (marker.contentHash !== undefined
@@ -554,7 +578,7 @@ function markerMatchesSupersededFinal(turn: BridgeGateInput, marker: BridgeSendM
     && marker.sessionId === turn.sessionId
     && isFinalBridgeSendMarker(marker)
     && turn.supersededTurns?.some(identity => marker.turnId === identity.turnId
-      && identity.dispatchAttempt === undefined) === true;
+      && marker.dispatchAttempt === identity.dispatchAttempt) === true;
 }
 
 /** Whether a folded predecessor's explicit final marker explains a successor
@@ -608,6 +632,24 @@ function supersededFinalMarkerExplainsCompletionNarration(
   return marker.sentAtMs >= turn.markTimeMs && marker.sentAtMs < upper;
 }
 
+/** Explicit final send markers from a proven superseded predecessor that
+ *  already delivered this completed merged turn's final answer into its own
+ *  conversation (Codex/TraeX steer). Non-completed turns, detoured sends, and
+ *  terminal-independent reports are rejected fail-closed. */
+export function attributableSupersededFinalMarkers(
+  turn: BridgeGateInput,
+  nextBoundaryMs: number | undefined,
+  markers: readonly BridgeSendMarker[],
+): BridgeSendMarker[] {
+  if (!turn.turnId || !turn.supersededTurns?.length) return [];
+  if (turn.terminalStatus !== undefined && turn.terminalStatus !== 'completed') return [];
+  return markers.filter(marker =>
+    marker.terminalIndependent !== true
+    && markerCoversOwnThread(turn, marker)
+    && (markerMatchesSupersededFinal(turn, marker)
+      || supersededFinalMarkerExplainsCompletionNarration(turn, nextBoundaryMs, marker)));
+}
+
 /** Whether this delivery can replace the non-empty answer expected here.
  *
  * A cross-chat delivery or a dispatch report still explains an EMPTY terminal,
@@ -615,7 +657,10 @@ function supersededFinalMarkerExplainsCompletionNarration(
  * notice. A same-chat detour into another topic is handled separately: an
  * explicit final there already answered this turn. Legacy markers predate
  * routing metadata and retain their historical credit. */
-function markerCoversOwnThread(turn: BridgeGateInput, marker: BridgeSendMarker): boolean {
+function markerCoversOwnThread(
+  turn: Pick<BridgeGateInput, 'sessionId' | 'chatId' | 'rootMessageId'>,
+  marker: BridgeSendMarker,
+): boolean {
   if (marker.deliveryKind === undefined) return true;
   if (turn.chatId && marker.targetChatId && marker.targetChatId !== turn.chatId) {
     return false;
@@ -871,6 +916,68 @@ export function shouldEmitFailedBridgeFallback(
   return true;
 }
 
+/** Shared exact-identity predicate for a confirmed `responseKind === 'final'`
+ * delivery to the current thread. Used by both the experimental local
+ * structured-bridge gate (`shouldSuppressStructuredFallback`, with a bounded
+ * transcript window) and Remote Runner post-final failure suppression. */
+export function hasDeliveredFinalBridgeMarker(
+  turn: BridgeGateInput,
+  markers: readonly BridgeSendMarker[],
+  window?: { lowerMs: number; upperMs: number },
+): boolean {
+  if (!turn.turnId) return false;
+  return markers.some(marker => isFinalBridgeSendMarker(marker)
+    && markerMatchesExactTurn(turn, marker)
+    && markerCoversOwnThread(turn, marker)
+    && typeof marker.messageId === 'string' && marker.messageId.trim().length > 0
+    && (window === undefined || (marker.sentAtMs >= window.lowerMs && marker.sentAtMs < window.upperMs))
+    && marker.terminalIndependent !== true
+    && (marker.replyCardResponseKind === undefined || marker.replyCardResponseKind === 'final'));
+}
+
+/** Failure codes that mean a turn's outbound delivery itself did not settle or
+ * could not be verified, so an earlier final receipt does not prove the full
+ * intended output reached the user.
+ * Note: any new unconfirmed-delivery failure code must be added here so a
+ * turn with uncertain outbound delivery is never suppressed. */
+export const UNCONFIRMED_OUTBOUND_FAILURE_CODES: ReadonlySet<string> = new Set([
+  'remote_host_delivery_unconfirmed',
+  'outbound_delivery_unknown',
+  'outbound_result_invalid',
+  'outbound_result_oversized',
+  'outbound_child_failed',
+]);
+
+const DIAGNOSTIC_CODE_RE = /(?:^|[\s`（(])([A-Za-z][A-Za-z0-9_.-]{2,63})(?:$|[\s`）)])/g;
+
+function diagnosticMentionsUnconfirmedCode(diagnosticMessage: string | undefined): boolean {
+  if (!diagnosticMessage) return false;
+  for (const match of diagnosticMessage.matchAll(DIAGNOSTIC_CODE_RE)) {
+    const token = match[1];
+    if (token && UNCONFIRMED_OUTBOUND_FAILURE_CODES.has(token)) return true;
+  }
+  return false;
+}
+
+export function isUnconfirmedOutboundDeliveryFailure(
+  code: string | undefined,
+  diagnosticMessage?: string,
+): boolean {
+  if (code && UNCONFIRMED_OUTBOUND_FAILURE_CODES.has(code)) return true;
+  return diagnosticMentionsUnconfirmedCode(diagnosticMessage);
+}
+
+export function shouldSuppressRemoteRunnerFailureNotice(input: {
+  status: 'failed' | 'ambiguous' | 'cancelled';
+  code?: string;
+  message?: string;
+  finalOutboundDelivered?: boolean;
+}): boolean {
+  if (input.status === 'cancelled') return false;
+  if (input.finalOutboundDelivered !== true) return false;
+  return !isUnconfirmedOutboundDeliveryFailure(input.code, input.message);
+}
+
 /** Failure fallbacks are terminal diagnostics, not another model answer. Do not
  * apply the ordinary length/preview heuristic to them. By default only the
  * adopt / isLocal / bare-sentinel gates apply. The experimental opt-in
@@ -900,15 +1007,10 @@ export function shouldSuppressStructuredFallback(
   if (adoptMode || turn.isLocal || isBridgeNothingToSendFinal(turn.finalText)) return true;
   if (suppressDeliveredFinalFailureNotice !== true) return false;
   if (!turn.turnId || turn.markTimeMs === undefined) return false;
-  const lower = turn.markTimeMs;
-  const upper = nextBoundaryMs ?? Number.POSITIVE_INFINITY;
-  return markers.some(marker => isFinalBridgeSendMarker(marker)
-    && markerMatchesExactTurn(turn, marker)
-    && markerCoversOwnThread(turn, marker)
-    && typeof marker.messageId === 'string' && marker.messageId.trim().length > 0
-    && marker.sentAtMs >= lower && marker.sentAtMs < upper
-    && marker.terminalIndependent !== true
-    && (marker.replyCardResponseKind === undefined || marker.replyCardResponseKind === 'final'));
+  return hasDeliveredFinalBridgeMarker(turn, markers, {
+    lowerMs: turn.markTimeMs,
+    upperMs: nextBoundaryMs ?? Number.POSITIVE_INFINITY,
+  });
 }
 
 /** Compose a failed-turn diagnostic without replaying partial text that the
@@ -963,4 +1065,107 @@ export function structuredFallbackKind(
     return 'empty_completed';
   }
   return 'none';
+}
+
+/**
+ * Explicit `botmux send --response-kind final` markers proving that THIS exact
+ * `(sessionId, turnId, dispatchAttempt)` delivered its own final answer into
+ * this conversation with a concrete provider `messageId` receipt.
+ *
+ * Deliberately unbounded on the upper clock edge: a folded follow-up's
+ * `USER_INPUT` can open a successor window before this host turn's background
+ * work finishes and executes `botmux send --response-kind final` under the
+ * host turn's own preserved identity. Every other dimension stays fail-closed:
+ * progress/auxiliary/unclassified sends, other turns, other dispatch attempts,
+ * other sessions, cross-chat/other-topic detours, `terminalIndependent` sends,
+ * missing `messageId` receipts, and markers before `turn.markTimeMs` never
+ * qualify.
+ */
+export function exactDeliveredFinalBridgeSendMarkers(
+  turn: BridgeGateInput,
+  markers: readonly BridgeSendMarker[],
+): BridgeSendMarker[] {
+  if (turn.isLocal || !turn.turnId) return [];
+  if (turn.markTimeMs === undefined || !Number.isFinite(turn.markTimeMs)) return [];
+  const lower = turn.markTimeMs;
+  return markers.filter(marker =>
+    markerMatchesExactTurn(turn, marker)
+    && (!turn.sessionId || marker.sessionId === turn.sessionId)
+    && isFinalBridgeSendMarker(marker)
+    && marker.terminalIndependent !== true
+    && (marker.replyCardResponseKind === undefined || marker.replyCardResponseKind === 'final')
+    && typeof marker.messageId === 'string' && marker.messageId.trim().length > 0
+    && markerCoversOwnThread(turn, marker)
+    && Number.isFinite(marker.sentAtMs) && marker.sentAtMs >= lower,
+  );
+}
+
+/**
+ * Resolve exact delivered final markers for an Antigravity host turn whose
+ * `turn_aborted` came solely from a newer explicit `USER_INPUT` arriving while
+ * background work was pending (`antigravity_turn_superseded`).
+ *
+ * When a folded follow-up arrives during background tasks, Antigravity's
+ * transcript parser closes the old collecting owner with
+ * `antigravity_turn_superseded`, yet the host keeps running its background
+ * tasks and delivers its final answer via `botmux send --response-kind final`
+ * under the host's own `(turnId, dispatchAttempt)`. Returning a non-empty
+ * marker list allows the worker to settle the host as `completed`
+ * (`explicit_final_delivered`) instead of falsely reporting `ambiguous` /
+ * `interrupted`.
+ *
+ * Fail-closed on every real interruption or failure:
+ *  - non-Antigravity CLIs, adopt mode, and local turns return `[]`;
+ *  - any unrecovered transcript error (`endedWithError: true`) returns `[]`;
+ *  - any other terminal status/code (`failed`, `structured_turn_aborted`,
+ *    `antigravity_interrupted`, `cli_exit`, etc.) returns `[]`;
+ *  - progress-only sends, foreign turn/attempt finals, or missing receipts
+ *    return `[]`.
+ */
+export function resolveAntigravityFoldedHostDeliveredFinalMarkers(input: {
+  cliId: string | undefined;
+  adoptMode: boolean;
+  endedWithError?: boolean;
+  turn: BridgeGateInput & { terminalErrorCode?: string };
+  markers: readonly BridgeSendMarker[];
+}): BridgeSendMarker[] {
+  if (input.cliId !== 'antigravity' || input.adoptMode || input.turn.isLocal) return [];
+  if (input.endedWithError === true) return [];
+  if (input.turn.terminalStatus !== 'ambiguous') return [];
+  if (input.turn.terminalErrorCode !== ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE) return [];
+  return exactDeliveredFinalBridgeSendMarkers(input.turn, input.markers);
+}
+
+/**
+ * Whether `emitReadyCodexTurns` should keep a leading managed Antigravity
+ * `antigravity_turn_superseded` host turn in `CodexBridgeQueue` rather than
+ * emitting `ambiguous` prematurely while a folded successor is still open.
+ *
+ * Premature drains (`drainBridges()` at a folded follow-up's prompt_ready or
+ * during the synthesis window after background tasks wake before `botmux send
+ * --response-kind final` lands) would otherwise close the host as `ambiguous`
+ * before its own final receipt exists. Holding only while the head lacks an
+ * exact final receipt, no unrecovered error is latched, and a managed started
+ * successor remains open preserves strict FIFO ordering and immediately
+ * releases as soon as the final receipt lands or the folded execution ends.
+ */
+export function shouldDeferAntigravitySupersededHostEmit(input: {
+  cliId: string | undefined;
+  adoptMode: boolean;
+  endedWithError?: boolean;
+  ready: ReadonlyArray<BridgeGateInput & { terminalErrorCode?: string }>;
+  remaining: ReadonlyArray<{ started: boolean; finalText?: string; isLocal?: boolean }>;
+  markers: readonly BridgeSendMarker[];
+}): boolean {
+  if (input.cliId !== 'antigravity' || input.adoptMode) return false;
+  if (input.endedWithError === true) return false;
+  const head = input.ready[0];
+  if (!head || head.isLocal) return false;
+  if (head.terminalStatus !== 'ambiguous' || head.terminalErrorCode !== ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE) {
+    return false;
+  }
+  if (!input.remaining.some(turn => turn.started && turn.finalText === undefined && !turn.isLocal)) {
+    return false;
+  }
+  return exactDeliveredFinalBridgeSendMarkers(head, input.markers).length === 0;
 }

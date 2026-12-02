@@ -36,6 +36,18 @@ const configuredDashboardExternalHost =
   nonBlankHost(process.env.BOTMUX_DASHBOARD_EXTERNAL_HOST) ?? configuredWebExternalHost;
 const configuredDashboardBindHost = nonBlankHost(process.env.BOTMUX_DASHBOARD_HOST);
 
+/**
+ * Dedicated IPC base for fenced probe / hand-written harness processes that set
+ * BOTMUX_FENCED_RUN=1 but do not allocate their own BOTMUX_DAEMON_IPC_BASE_PORT
+ * (scripts/fenced-run.ts allocates one; custom harnesses might not). Falling back
+ * to the production 7950 segment let an orphaned fenced fleet grab 7950/7951
+ * during a production restart race on 2026-11-30 and crash-loop production bot
+ * index 0/1 for 2h16m. 27950 stays clear of the production IPC range
+ * (7950–8004), the dashboard probe range (7891–7911), the web proxy base
+ * (8800), e2e (17950) and the plugin-market verify script (19960).
+ */
+const FENCED_RUN_IPC_BASE_PORT = 27950;
+
 export function getWebExternalHost(): string {
   return configuredWebExternalHost ?? getLocalIp();
 }
@@ -344,7 +356,8 @@ export const config = {
     // the web-terminal proxy base (8800). The port is advertised per-daemon via
     // the daemon descriptor (daemon.ts → desc.ipcPort), so nothing assumes it.
     // Guarded by test/dashboard-ipc-port-range.test.ts.
-    ipcBasePort: Number(process.env.BOTMUX_DAEMON_IPC_BASE_PORT) || 7950,
+    ipcBasePort: Number(process.env.BOTMUX_DAEMON_IPC_BASE_PORT)
+      || (process.env.BOTMUX_FENCED_RUN === '1' ? FENCED_RUN_IPC_BASE_PORT : 7950),
     /** Public read-only mode (default ON): GET/HEAD surfaces — sessions,
      *  schedules, SSE — are reachable WITHOUT a token, so a stale dashboard
      *  link degrades to read-only browsing instead of a dead "link expired"
@@ -467,6 +480,15 @@ export const config = {
   // stored `false` limits every key to bot operators. Read at click time by the
   // stuck_key gate and at card build time for the who-may-press hint.
   get stuckCardInitiatorKeys(): boolean { return readGlobalConfig().dashboard?.stuckCardInitiatorKeys !== false; },
+  // Live getter: whether a newly created group @-mentions its owner with the
+  // "group is ready" notice (services/group-creator.ts, and the bare @ after a
+  // deferred team-group owner transfer). Default ON (absent ⇒ true); an
+  // explicit stored `false` silences it on every creation path. Read per
+  // creation: a one-shot `botmux create-group` reads the file fresh and a
+  // daemon sees a Dashboard/CLI flip within the 2s cache, no restart needed.
+  // Callers compare `!== false` so a test double without the getter keeps the
+  // default.
+  get groupOwnerNotice(): boolean { return readGlobalConfig().groupOwnerNotice !== false; },
 };
 
 export type Config = typeof config;

@@ -314,6 +314,48 @@ describe('buildFollowUpContent role injection', () => {
       globalDefault.mockRestore();
     }
   });
+  it.each(['codex', 'opencode'] as const)('shares stable role context before session ids across %s openings and follow-ups', async (cliId) => {
+    await fresh();
+    const { writeRoleFile } = await import('../src/core/role-resolver.js');
+    writeRoleFile('app1', 'oc_cache', 'CACHEABLE_ROLE\nKeep the verified permission boundary.');
+    const { buildNewTopicPrompt, buildFollowUpContent, buildReforkCliInput } = await import('../src/core/session-manager.js');
+    const opts = { larkAppId: 'app1', chatId: 'oc_cache', cliId };
+    const builders = [
+      {
+        expectsSessionId: true,
+        build: (sid: string) => buildNewTopicPrompt('hello', sid, cliId, undefined,
+          undefined, undefined, undefined, undefined, { name: 'Bot', openId: 'ou_bot' }, 'en', undefined, opts),
+      },
+      {
+        expectsSessionId: cliId === 'opencode',
+        build: (sid: string) => buildFollowUpContent('continue', sid, opts),
+      },
+      {
+        expectsSessionId: true,
+        build: (sid: string) => buildReforkCliInput({
+          larkAppId: 'app1', chatId: 'oc_cache', hasHistory: true,
+          session: { sessionId: sid, chatId: 'oc_cache', status: 'active', cliId, backendType: 'pty' },
+        } as any, 'resume', { cliId }).content,
+      },
+    ];
+    for (const { build, expectsSessionId } of builders) {
+      const first = build('cache-session-a');
+      const second = build('cache-session-b');
+      if (expectsSessionId) {
+        const prefix = first.slice(0, first.indexOf('cache-session-a'));
+        expect(prefix).toContain('CACHEABLE_ROLE');
+        expect(second.slice(0, second.indexOf('cache-session-b'))).toBe(prefix);
+        expect(first.indexOf('<role ')).toBeLessThan(first.indexOf('<session_id>'));
+        expect(first.indexOf('<session_id>')).toBeLessThan(first.indexOf('<user_message>'));
+      } else {
+        expect(first).toContain('CACHEABLE_ROLE');
+        expect(first).toBe(second);
+        expect(first).not.toContain('<session_id>');
+        expect(first.indexOf('<role ')).toBeLessThan(first.indexOf('<user_message>'));
+      }
+    }
+  });
+
   it('places stable role context before the follow-up user message', async () => {
     await fresh();
     const { writeRoleFile } = await import('../src/core/role-resolver.js');
@@ -322,17 +364,27 @@ describe('buildFollowUpContent role injection', () => {
     const prompt = buildFollowUpContent('follow up', 'sess-follow', {
       larkAppId: 'app1',
       chatId: 'oc_follow',
+      cliId: 'codex',
       sender: { openId: 'ou_sender', type: 'user', name: 'Sender' },
       mentions: [{ name: 'Reviewer', openId: 'ou_reviewer' }],
     });
 
     expect(prompt).toContain('<role context="group" chat_id="oc_follow">');
     expect(prompt).toContain('FOLLOWUP_PERSONA');
-    expect(prompt.indexOf('<session_id>')).toBeLessThan(prompt.indexOf('<role '));
+    expect(prompt).not.toContain('<session_id>');
     expect(prompt.indexOf('<role ')).toBeLessThan(prompt.indexOf('<botmux_reminder>'));
     expect(prompt.indexOf('<botmux_reminder>')).toBeLessThan(prompt.indexOf('<user_message>'));
     expect(prompt.indexOf('<sender ')).toBeGreaterThan(prompt.indexOf('</user_message>'));
     expect(prompt.indexOf('<mentions>')).toBeGreaterThan(prompt.indexOf('</user_message>'));
+
+    // Marker-dependent CLIs still place stable role context ahead of <session_id>.
+    const opencodePrompt = buildFollowUpContent('follow up', 'sess-follow', {
+      larkAppId: 'app1',
+      chatId: 'oc_follow',
+      cliId: 'opencode',
+    });
+    expect(opencodePrompt.indexOf('<role ')).toBeLessThan(opencodePrompt.indexOf('<session_id>'));
+    expect(opencodePrompt.indexOf('<session_id>')).toBeLessThan(opencodePrompt.indexOf('<botmux_reminder>'));
   });
 
   it('keeps every daemon TraeX RPC payload self-contained; the write edge deduplicates by receipt and budgets', async () => {

@@ -1,7 +1,7 @@
 // 第一个 import：测试围栏（unit-setup / bun-test-fence）没生效时整个文件直接拒跑。
 import './helpers/require-fenced-data-dir.js';
 import { describe, expect, it, vi } from 'vitest';
-import { accessSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { accessSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -18,9 +18,19 @@ import type {
   GlobalConfig,
   MaintenanceConfig,
 } from '../src/global-config.js';
-import { GROUP_NAME_PREFIX_MAX_LENGTH } from '../src/global-config.js';
+import {
+  GROUP_NAME_PREFIX_MAX_LENGTH,
+  invalidateGlobalConfigCache,
+  mergeGlobalConfig as realMergeGlobalConfig,
+  readGlobalConfig as realReadGlobalConfig,
+  writeGlobalTaskRoutingConfig as realWriteGlobalTaskRoutingConfig,
+  patchGlobalTaskRoutingConfig as realPatchGlobalTaskRoutingConfig,
+} from '../src/global-config.js';
+import { config } from '../src/config.js';
+import { validateGlobalTaskRoutingConfig } from '../src/core/task-routing/model.js';
 import {
   applySettingsWrite,
+  resolveGroupCreationSettings,
   hasResolvedCodexNotifierRecipient,
   resolveCodexNotifierRecipientView,
   type ResolvedDashboardSettingsView,
@@ -63,6 +73,7 @@ function makeDeps(overrides: Partial<SettingsWriteApplierDeps> = {}): SettingsWr
     promptCache: null,
     providerRecovery: null,
     multiTopic: { enabled: true },
+    taskRouting: { enabled: false },
     maintenance: {},
     localDevInstall: false,
   };
@@ -82,6 +93,21 @@ function makeDeps(overrides: Partial<SettingsWriteApplierDeps> = {}): SettingsWr
       storedGlobal.hostOverloadAlert = config;
     }),
     writeScheduleBotGrantConfig: vi.fn(),
+    patchGlobalTaskRoutingConfig: vi.fn((raw: unknown) => {
+      const merged = raw && typeof raw === 'object' && !Array.isArray(raw)
+        ? { ...storedGlobal.taskRouting, ...raw as Record<string, unknown> }
+        : raw;
+      const validated = validateGlobalTaskRoutingConfig(merged);
+      if (!validated.ok) return validated;
+      storedGlobal.taskRouting = validated.value ?? undefined;
+      return { ok: true as const, value: storedGlobal.taskRouting };
+    }),
+    writeGlobalTaskRoutingConfig: vi.fn((raw: unknown) => {
+      const validated = validateGlobalTaskRoutingConfig(raw);
+      if (!validated.ok) return validated;
+      storedGlobal.taskRouting = validated.value ?? undefined;
+      return { ok: true as const, value: storedGlobal.taskRouting };
+    }),
     mergeMaintenanceConfig: vi.fn((patch) => {
       Object.assign(storedMaintenance, patch);
       return storedMaintenance;
@@ -447,6 +473,35 @@ describe('applySettingsWrite happy paths', () => {
       .toEqual({ ok: false, error: 'invalid_multiTopic' });
     expect(await applySettingsWrite({ multiTopic: { enabled: 'no' } }, deps))
       .toEqual({ ok: false, error: 'invalid_multiTopic_enabled' });
+  });
+
+  it('sends taskRouting.enabled as an atomic patch rather than a stale whole-block snapshot', async () => {
+    const current = {
+      enabled: true,
+      policy: '优先低成本且空闲的 Bot',
+      matcher: { mode: 'bot' as const, botAppId: 'cli_judge', timeoutMs: 5_000 },
+    };
+    const deps = makeDeps({ readGlobalConfig: vi.fn(() => ({ taskRouting: current })) });
+    const r = await applySettingsWrite({ taskRouting: { enabled: false } }, deps);
+    expect(r.ok).toBe(true);
+    expect(deps.patchGlobalTaskRoutingConfig).toHaveBeenCalledWith({ enabled: false });
+    expect(deps.writeGlobalTaskRoutingConfig).not.toHaveBeenCalled();
+  });
+
+  it('clears taskRouting only on an explicit null and rejects invalid matcher patches', async () => {
+    const deps = makeDeps();
+    expect((await applySettingsWrite({ taskRouting: null }, deps)).ok).toBe(true);
+    expect(deps.writeGlobalTaskRoutingConfig).toHaveBeenCalledWith(null);
+
+    const invalid = await applySettingsWrite({ taskRouting: { matcher: { mode: 'http' } } }, deps);
+    expect(invalid).toMatchObject({ ok: false, error: expect.stringContaining('invalid_taskRouting') });
+  });
+
+  it('rejects an empty taskRouting object instead of clearing saved configuration', async () => {
+    const deps = makeDeps();
+    expect(await applySettingsWrite({ taskRouting: {} }, deps)).toEqual({ ok: false, error: 'invalid_taskRouting' });
+    expect(deps.writeGlobalTaskRoutingConfig).not.toHaveBeenCalled();
+    expect(deps.patchGlobalTaskRoutingConfig).not.toHaveBeenCalled();
   });
 
   it('writes vcMeetingAgent.enabled toggle via mergeGlobalConfig', async () => {
@@ -1174,6 +1229,8 @@ describe('applySettingsWrite — oauthRedirectBase', () => {
 describe('applySettingsWrite — httpProxy', () => {
   for (const [label, value, stored] of [
     ['a plain http proxy', 'http://127.0.0.1:7890', 'http://127.0.0.1:7890'],
+    ['a bracketed IPv6 proxy', 'http://[2001:db8::1]:3128', 'http://[2001:db8::1]:3128'],
+    ['a bracketed IPv6 proxy with credentials', 'http://user:p%40ss@[::1]:3128/', 'http://user:p%40ss@[::1]:3128'],
     ['embedded credentials', 'http://user:p%40ss@proxy.example.com:8080', 'http://user:p%40ss@proxy.example.com:8080'],
     ['surrounding whitespace and trailing slashes', '  http://127.0.0.1:7890//  ', 'http://127.0.0.1:7890'],
   ] as Array<[string, string, string]>) {
@@ -1536,5 +1593,110 @@ describe('Codex idle cleanup setting', () => {
     const deps = makeDeps();
     expect(await applySettingsWrite({ sessionCleanup: { archiveCodex: 'true' } }, deps)).toEqual({ ok: false, error: 'invalid_sessionCleanup_archiveCodex' });
     expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
+  });
+});
+
+describe('applySettingsWrite — atomic taskRouting patch', () => {
+  it('preserves a concurrent advanced edit instead of writing back an older Dashboard snapshot', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-task-routing-settings-'));
+    const configFile = join(dir, 'config.json');
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', configFile);
+    invalidateGlobalConfigCache();
+    try {
+      expect(realWriteGlobalTaskRoutingConfig({
+        enabled: true,
+        policy: 'OLD_POLICY',
+        matcher: { mode: 'bot', botAppId: 'cli_old', timeoutMs: 5_000 },
+      }).ok).toBe(true);
+      invalidateGlobalConfigCache();
+
+      let interleaved = false;
+      const deps = makeDeps({
+        readGlobalConfig: realReadGlobalConfig,
+        writeGlobalTaskRoutingConfig: realWriteGlobalTaskRoutingConfig,
+        patchGlobalTaskRoutingConfig: (raw: unknown) => {
+          if (!interleaved) {
+            interleaved = true;
+            // A different entry point commits before the switch's atomic PATCH.
+            expect(realWriteGlobalTaskRoutingConfig({
+              enabled: true,
+              policy: 'NEW_POLICY',
+              matcher: { mode: 'bot', botAppId: 'cli_new', timeoutMs: 9_000 },
+            }).ok).toBe(true);
+          }
+          return realPatchGlobalTaskRoutingConfig(raw);
+        },
+      });
+      expect((await applySettingsWrite({ taskRouting: { enabled: false } }, deps)).ok).toBe(true);
+      invalidateGlobalConfigCache();
+      expect(realReadGlobalConfig().taskRouting).toEqual({
+        enabled: false,
+        policy: 'NEW_POLICY',
+        matcher: { mode: 'bot', botAppId: 'cli_new', timeoutMs: 9_000 },
+      });
+      expect(JSON.parse(readFileSync(configFile, 'utf-8')).taskRouting.policy).toBe('NEW_POLICY');
+    } finally {
+      vi.unstubAllEnvs();
+      invalidateGlobalConfigCache();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('applySettingsWrite — groupOwnerNotice', () => {
+  it('a Dashboard flip lands in config.json and is what the next group creation reads', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-owner-notice-'));
+    const configFile = join(dir, 'config.json');
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', configFile);
+    invalidateGlobalConfigCache();
+    try {
+      writeFileSync(configFile, JSON.stringify({ groupNamePrefix: 'AI·' }));
+      const deps = makeDeps({ mergeGlobalConfig: realMergeGlobalConfig, readGlobalConfig: realReadGlobalConfig });
+      expect(config.groupOwnerNotice).toBe(true);
+
+      // The page reloads its snapshot from the same file it just wrote.
+      const snapshot = () => resolveGroupCreationSettings(realReadGlobalConfig());
+      expect(snapshot()).toEqual({ groupNamePrefix: 'AI·', groupOwnerNotice: true });
+
+      expect((await applySettingsWrite({ groupOwnerNotice: false }, deps)).ok).toBe(true);
+      expect(JSON.parse(readFileSync(configFile, 'utf-8'))).toEqual({ groupNamePrefix: 'AI·', groupOwnerNotice: false });
+      expect(config.groupOwnerNotice).toBe(false);
+      expect(snapshot().groupOwnerNotice).toBe(false);
+
+      // Back on removes the key rather than pinning the default.
+      expect((await applySettingsWrite({ groupOwnerNotice: true }, deps)).ok).toBe(true);
+      expect(JSON.parse(readFileSync(configFile, 'utf-8'))).toEqual({ groupNamePrefix: 'AI·' });
+      expect(config.groupOwnerNotice).toBe(true);
+      expect(snapshot().groupOwnerNotice).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+      invalidateGlobalConfigCache();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects a non-boolean without writing', async () => {
+    for (const groupOwnerNotice of ['false', 0, null, {}]) {
+      const deps = makeDeps();
+      expect(await applySettingsWrite({ groupOwnerNotice }, deps)).toEqual({ ok: false, error: 'invalid_groupOwnerNotice' });
+      expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
+    }
+  });
+
+  it('does not persist the switch when another field in the same save is invalid', async () => {
+    const deps = makeDeps();
+    expect((await applySettingsWrite({ groupOwnerNotice: false, publicReadOnly: 'yes' }, deps)).ok).toBe(false);
+    expect((await applySettingsWrite({ groupOwnerNotice: false, repoPickerMode: 'invalid' }, deps)).ok).toBe(false);
+    expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
+  });
+});
+
+
+describe('new version notification settings writes', () => {
+  it('allows reminders on source installs with automatic updates disabled', async () => {
+    const deps = makeDeps({ isLocalDevInstall: () => true, isAutoUpdateSupportedInstall: () => false });
+    const result = await applySettingsWrite({ maintenance: { notifyOnNewVersion: true } }, deps);
+    expect(result.ok).toBe(true);
+    expect(deps.mergeMaintenanceConfig).toHaveBeenCalledWith({ notifyOnNewVersion: true });
   });
 });

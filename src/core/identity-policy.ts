@@ -1,26 +1,43 @@
 import {
   capabilitiesOf,
+  capabilityOn,
+  credentialSourceOf,
   type TriggerUserAuthCapability,
   type TriggerUserAuthConfig,
   type TriggerUserAuthCredentialSource,
+  type TriggerUserAuthCredentialSourceCapability,
   type IdentityRouteTool,
 } from '../services/trigger-user-auth.js';
+
+/** Selection only: actual containment and authority are checked at admission
+ * and at every execution. A dormant enum never changes legacy behavior. */
+export function bytecloudBrokerEnabled(
+  config: Pick<TriggerUserAuthConfig, 'enabled' | 'tools' | 'capabilities' | 'bytecloudExecution'> | null | undefined,
+): boolean {
+  return config?.bytecloudExecution === 'read-machine-write-actor' && capabilityOn(config, 'bytecloud');
+}
 
 export interface IdentityPolicy {
   /** Capabilities that run as the message sender; empty while the policy is off. */
   capabilities: ReadonlySet<TriggerUserAuthCapability>;
-  credentialSource: TriggerUserAuthCredentialSource;
+  credentialSources: Readonly<Record<TriggerUserAuthCredentialSourceCapability, TriggerUserAuthCredentialSource>>;
 }
 
 export function policyFromConfig(
   config: Pick<TriggerUserAuthConfig, 'enabled' | 'tools' | 'capabilities' | 'credentialSource'> | null | undefined,
 ): IdentityPolicy {
-  return { capabilities: capabilitiesOf(config), credentialSource: config?.credentialSource ?? 'auto' };
+  return {
+    capabilities: capabilitiesOf(config),
+    credentialSources: {
+      'lark-user': credentialSourceOf(config, 'lark-user'),
+      bytecloud: credentialSourceOf(config, 'bytecloud'),
+    },
+  };
 }
 
 /** The capability whose switch governs a published tool's identity. Meego is
  *  published through bytedcli but is its own switch (see publishMeegoOnly). */
-export function capabilityOfTool(tool: IdentityRouteTool): TriggerUserAuthCapability {
+export function capabilityOfTool(tool: IdentityRouteTool): TriggerUserAuthCredentialSourceCapability {
   return tool === 'lark-cli' ? 'lark-user' : 'bytecloud';
 }
 

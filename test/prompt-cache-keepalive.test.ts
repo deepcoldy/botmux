@@ -7,22 +7,32 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const globalConfig: { promptCache?: unknown } = {};
-const statusline: { contextPercent?: number; contextWindowTokens?: number } = {};
+const statusline: {
+  contextPercent?: number;
+  contextUsedTokens?: number;
+  contextWindowTokens?: number;
+  contextEmpty?: boolean;
+  contextPlaceholderZero?: boolean;
+  claudeSessionId?: string;
+} = {};
 
 vi.mock('../src/global-config.js', () => ({
   readGlobalConfig: () => globalConfig,
 }));
-vi.mock('../src/services/statusline-snapshot.js', () => ({
+vi.mock('../src/services/statusline-snapshot.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/services/statusline-snapshot.js')>()),
   readStatuslineSnapshot: () => ({ ts: Date.now(), ...statusline }),
 }));
 
 import {
   notePromptCacheKeepaliveResult,
   notePromptCacheKeepaliveScreenStatus,
+  notePromptCacheKeepaliveTurnStarted,
   promptCacheKeepaliveIneligibility,
   resetPromptCacheKeepalive,
   resolvedPromptCacheTtl,
   runPromptCacheKeepaliveSweep,
+  statuslineContextTokens,
 } from '../src/core/prompt-cache-keepalive.js';
 import type { DaemonSession } from '../src/core/types.js';
 
@@ -56,7 +66,11 @@ function sweep(sessions: DaemonSession[], bot: { promptCache?: unknown } = {}, n
 beforeEach(() => {
   globalConfig.promptCache = undefined;
   statusline.contextPercent = 40;
+  statusline.contextUsedTokens = undefined;
   statusline.contextWindowTokens = 1_000_000;
+  statusline.contextEmpty = undefined;
+  statusline.contextPlaceholderZero = undefined;
+  statusline.claudeSessionId = undefined;
 });
 
 describe('prompt-cache keep-alive sweep', () => {
@@ -121,6 +135,7 @@ describe('eligibility', () => {
   it('a local claude-code idle session is eligible', () => {
     expect(promptCacheKeepaliveIneligibility(session())).toBeUndefined();
     expect(promptCacheKeepaliveIneligibility(session({ initConfig: { cliId: 'claude-code', backendType: 'pty' } }))).toBeUndefined();
+    expect(promptCacheKeepaliveIneligibility(session({ initConfig: { cliId: 'claude-code', backendType: 'hc' } }))).toBeUndefined();
   });
 
   it('only a pending recovery wait holds keep-alives back, not a settled recovery', () => {
@@ -172,6 +187,31 @@ describe('ack and idle-clock bookkeeping', () => {
     resetPromptCacheKeepalive(ds);
     expect(ds.promptCacheKeepalive).toBeUndefined();
   });
+
+  it('an unattended /compact the worker refuses leaves the keep-alive schedule alone', () => {
+    globalConfig.promptCache = { keepalive: { enabled: true } };
+    const pinged = { pings: 1, lastPingAt: NOON.getTime() - MIN, idleSinceAt: idleStart };
+    // An ordinary turn ends the stretch: the next sweep pings at once.
+    const human = session({ promptCacheKeepalive: { ...pinged } });
+    notePromptCacheKeepaliveTurnStarted(human, {}, NOON.getTime());
+    expect(sweep([human]).sent).toBe(1);
+    // The refused maintenance write changed nothing on screen: no extra ping.
+    const refused = session({ promptCacheKeepalive: { ...pinged } });
+    notePromptCacheKeepaliveTurnStarted(refused, { unattended: true }, NOON.getTime());
+    expect(refused.promptCacheKeepalive).toEqual(pinged);
+    expect(sweep([refused]).sent).toBe(0);
+    // When it does run, its own busy edge ends the stretch as any turn would.
+    refused.lastScreenStatus = 'working';
+    refused.idleSinceAt = undefined;
+    notePromptCacheKeepaliveScreenStatus(refused, 'idle', NOON.getTime() + 1_000);
+    expect(refused.promptCacheKeepalive).toBeUndefined();
+  });
+
+  it('with a keep-alive in flight an unattended turn still resets, so its busy edge is not taken for the ping', () => {
+    const ds = session({ promptCacheKeepalive: { pings: 0, idleSinceAt: idleStart, inFlightSince: NOON.getTime() } });
+    notePromptCacheKeepaliveTurnStarted(ds, { unattended: true }, NOON.getTime() + 1_000);
+    expect(ds.promptCacheKeepalive).toBeUndefined();
+  });
 });
 
 describe('resolvedPromptCacheTtl', () => {
@@ -180,5 +220,31 @@ describe('resolvedPromptCacheTtl', () => {
     globalConfig.promptCache = { ttl: '5m' };
     expect(resolvedPromptCacheTtl({})).toBe('5m');
     expect(resolvedPromptCacheTtl({ promptCache: { ttl: '1h' } })).toBe('1h');
+  });
+});
+
+describe('statuslineContextTokens', () => {
+  it('prefers exact contextUsedTokens and returns 0 for explicit empty or rotated /clear sessions', () => {
+    statusline.contextUsedTokens = 265_921;
+    expect(statuslineContextTokens('/tmp/unused', 'sid', NOON.getTime())).toBe(265_921);
+
+    // Explicit `/clear` empty frame returns 0 (never undefined, so idle auto-compact won't read old transcript)
+    statusline.contextUsedTokens = undefined;
+    statusline.contextPercent = undefined;
+    statusline.contextEmpty = true;
+    expect(statuslineContextTokens('/tmp/unused', 'sid', NOON.getTime())).toBe(0);
+
+    // Rotated `/clear` session with placeholder zero returns 0 when native session mismatches
+    statusline.contextEmpty = undefined;
+    statusline.contextPlaceholderZero = true;
+    statusline.claudeSessionId = 'native-new';
+    expect(statuslineContextTokens('/tmp/unused', 'sid', NOON.getTime(), {
+      claudeSession: { claudeSessionId: 'native-old' },
+    })).toBe(0);
+
+    // Same-session proxy placeholder zero returns undefined so caller can fall back to verified transcript
+    expect(statuslineContextTokens('/tmp/unused', 'sid', NOON.getTime(), {
+      claudeSession: { claudeSessionId: 'native-new' },
+    })).toBeUndefined();
   });
 });

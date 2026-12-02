@@ -1,6 +1,19 @@
 // Reactive client cache + SSE consumer for the botmux dashboard SPA.
+import { isWecomSource } from './providers/registry.js';
+
 type Session = Record<string, any> & { sessionId: string; status: string };
 type Schedule = Record<string, any> & { id: string };
+
+export interface ContentSearchMatch { snippet: string; time: number | null; rank: number }
+export interface ContentSearchSnapshot { query: string; matches: ReadonlyMap<string, ContentSearchMatch> }
+interface SessionPageResponse {
+  sessions: Session[];
+  closedCursor?: string | null;
+  closedTotal?: number;
+  contentMatches?: Array<{ sessionId: string; snippet: string; time: number | null }>;
+  contentSearch?: string;
+  wecomSessionIds?:string[];
+}
 
 export interface StoreSnapshot {
   sessions: ReadonlyMap<string, Session>;
@@ -29,6 +42,7 @@ export interface StoreSnapshot {
   closedTotal: number;
   /** Changes only when an authoritative session snapshot replaces cached rows. */
   sessionSnapshotVersion: number;
+  contentSearch: ReadonlyMap<string, ContentSearchSnapshot>;
 }
 
 /** A page read whose snapshot generation was replaced while it was in flight. */
@@ -40,7 +54,21 @@ const HISTORY_PAGES_PER_CLICK = 20;
 /** Mirrors the server's `q` bound (session-pagination.ts); longer input is cut, not rejected. */
 const SESSION_QUERY_MAX_LENGTH = 200;
 
-class Store {
+export function normalizeSessionSearchQuery(query: string): string {
+  return query.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().replace(/\s+/g, ' ')
+    .slice(0, SESSION_QUERY_MAX_LENGTH).trim();
+}
+const NO_CONTENT_MATCHES: ReadonlyMap<string, ContentSearchMatch> = new Map();
+export function contentMatchesForQuery(
+  snapshots: ReadonlyMap<string, ContentSearchSnapshot>, query: string, owner = 'default',
+): ReadonlyMap<string, ContentSearchMatch> {
+  const normalized = normalizeSessionSearchQuery(query);
+  const snapshot = snapshots.get(owner);
+  return normalized && snapshot && normalized === snapshot.query ? snapshot.matches : NO_CONTENT_MATCHES;
+}
+
+export class Store {
+  constructor(private readonly request: (path: string) => Promise<Response> = path => fetch(path)) {}
   sessions = new Map<string, Session>();
   schedules = new Map<string, Schedule>();
   online = true;
@@ -51,9 +79,14 @@ class Store {
   private closedCursor: string | null = null;
   private closedTotal = 0;
   private sessionGeneration = 0;
+  private providerSessionIds: Set<string> | null = null;
+  private providerAvailabilityGeneration = 0;
   private sessionReads = new Map<string, Promise<number | typeof STALE_PAGE>>();
   private historyLoad: Promise<void> | null = null;
   private sessionReadEvents = new Set<Array<{ type: string; body: Record<string, unknown> }>>();
+  private contentRequest = 0;
+  private contentRequests = new Map<string, number>();
+  private contentSearch = new Map<string, ContentSearchSnapshot>();
   private version = 0;
   private snapshot: StoreSnapshot = {
     sessions: this.sessions,
@@ -67,6 +100,7 @@ class Store {
     closedCursor: null,
     closedTotal: 0,
     sessionSnapshotVersion: 0,
+    contentSearch: this.contentSearch,
   };
   private listeners = new Set<() => void>();
   // Bot roster changes don't live in this cache (the Bot 配置 page owns its own
@@ -90,7 +124,7 @@ class Store {
    * 快照照常落库**——P1-14 的整个要害就是别让排程的失败连累会话列表。
    */
   replaceSnapshot(rows: Session[], schedules: Schedule[] | null, scheduleTimeZone?: string,
-    history?: { closedCursor?: string | null; closedTotal?: number }) {
+    history?: { closedCursor?: string | null; closedTotal?: number; wecomSessionIds?: string[] }) {
     this.replaceSessionRows(rows, history);
     this.schedules.clear();
     for (const schedule of schedules ?? []) this.schedules.set(schedule.id, schedule);
@@ -104,7 +138,7 @@ class Store {
     }
   }
   /** Commit the critical session list without waiting for optional schedules. */
-  replaceSessionsSnapshot(rows: Session[], history?: { closedCursor?: string | null; closedTotal?: number }) {
+  replaceSessionsSnapshot(rows: Session[], history?: { closedCursor?: string | null; closedTotal?: number; wecomSessionIds?: string[] }) {
     this.replaceSessionRows(rows, history);
     this.bootstrapped = true;
     this.emit();
@@ -120,8 +154,9 @@ class Store {
     if (schedules !== null) for (const fn of this.scheduleRunLogListeners) fn();
   }
 
-  private replaceSessionRows(rows: Session[], history?: { closedCursor?: string | null; closedTotal?: number }) {
+  private replaceSessionRows(rows: Session[], history?: { closedCursor?: string | null; closedTotal?: number; wecomSessionIds?: string[] }) {
     this.sessionGeneration += 1;
+    if (Array.isArray(history?.wecomSessionIds)) { this.providerSessionIds = new Set(history.wecomSessionIds); this.providerAvailabilityGeneration++; }
     this.closedCursor = history?.closedCursor ?? null;
     this.closedTotal = history?.closedTotal ?? 0;
     // A paginated snapshot only carries the newest closed rows. Older closed rows
@@ -131,7 +166,7 @@ class Store {
     // field) is complete, so nothing is carried over.
     const keptClosed = history?.closedCursor === undefined
       ? []
-      : [...this.sessions.values()].filter(row => row.status === 'closed');
+      : [...this.sessions.values()].filter(row => row.status === 'closed' && (!isWecomSource(row) || !Array.isArray(history?.wecomSessionIds) || history.wecomSessionIds.includes(row.sessionId)));
     this.sessions.clear();
     for (const row of rows) this.sessions.set(row.sessionId, row);
     for (const row of keptClosed) {
@@ -175,8 +210,7 @@ class Store {
    */
   searchClosedSessions(query: string): Promise<void> {
     // The server rejects control characters and over-long queries; cut instead of failing.
-    const q = query.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().replace(/\s+/g, ' ')
-      .slice(0, SESSION_QUERY_MAX_LENGTH).trim();
+    const q = normalizeSessionSearchQuery(query);
     if (!q) return Promise.resolve();
     // closedCursor null = every closed row is already in the browser: nothing to ask for.
     return this.readCurrent(() => (
@@ -184,35 +218,71 @@ class Store {
     ), false).then(() => undefined);
   }
 
+  /** Content can belong to active rows too; never gate it on the history cursor.
+   * Each mounted consumer owns an independent query generation and snapshot. */
+  searchContent(query: string, owner = 'default'): Promise<void> {
+    const q = normalizeSessionSearchQuery(query);
+    const request = ++this.contentRequest;
+    this.contentRequests.set(owner,request);
+    this.contentSearch.set(owner,{ query: q,matches: NO_CONTENT_MATCHES });
+    this.emit();
+    if (!q) return Promise.resolve();
+    return this.readCurrent(() => this.contentRequests.get(owner) === request
+      ? `/api/sessions?view=content&q=${encodeURIComponent(q)}` : null, false, page => {
+      if (this.contentRequests.get(owner) !== request) return false;
+      const matches = new Map<string, ContentSearchMatch>();
+      if (page.contentSearch === 'ok') {
+        for (const [rank, match] of (page.contentMatches ?? []).entries()) {
+          matches.set(match.sessionId, { snippet: match.snippet, time: match.time, rank });
+        }
+      }
+      this.contentSearch.set(owner,{ query: q,matches });
+      return true;
+    }, owner).then(() => undefined).catch(() => undefined);
+  }
+
   /** Read one page; when a snapshot replacement made it stale, retry once against
    *  the new snapshot. Resolves to the number of rows added, or null when there is
    *  nothing left to read or the retry went stale too. */
-  private async readCurrent(path: () => string | null, history: boolean): Promise<number | null> {
+  private async readCurrent(
+    path: () => string | null, history: boolean,
+    accept?: (page: SessionPageResponse) => boolean, dedupKey = '',
+  ): Promise<number | null> {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const next = path();
       if (next === null) return null;
-      const result = await this.readSessionPage(next, history);
+      const result = await this.readSessionPage(next, history, accept, dedupKey);
       if (result !== STALE_PAGE) return result;
     }
     return null;
   }
 
   /** Merge missing rows, replay racing session events, and discard responses from an older snapshot. */
-  private readSessionPage(path: string, history: boolean): Promise<number | typeof STALE_PAGE> {
+  private readSessionPage(
+    path: string, history: boolean, accept?: (page: SessionPageResponse) => boolean, dedupKey = '',
+  ): Promise<number | typeof STALE_PAGE> {
     const generation = this.sessionGeneration;
-    const key = `${generation}:${path}`;
+    const providerGeneration = this.providerAvailabilityGeneration;
+    const key = `${generation}:${path}:${dedupKey}`;
     const existing = this.sessionReads.get(key);
     if (existing) return existing;
     const events: Array<{ type: string; body: Record<string, unknown> }> = [];
     this.sessionReadEvents.add(events);
     const request = (async (): Promise<number | typeof STALE_PAGE> => {
-      const response = await fetch(path);
+      const response = await this.request(path);
       if (!response.ok) throw new Error('session_page_unavailable');
-      const page: { sessions: Session[]; closedCursor?: string | null; closedTotal?: number } = await response.json();
+      const page: SessionPageResponse = await response.json();
       if (!Array.isArray(page.sessions)) throw new Error('invalid_session_page');
-      if (generation !== this.sessionGeneration) return STALE_PAGE;
+      if (generation !== this.sessionGeneration || (accept && !accept(page))) return STALE_PAGE;
+      // A current history page may discover a newly added source. Never let an
+      // older in-flight page override a newer provider deletion snapshot.
+      if (providerGeneration === this.providerAvailabilityGeneration && Array.isArray(page.wecomSessionIds)) {
+        this.providerSessionIds = new Set(page.wecomSessionIds); this.providerAvailabilityGeneration++;
+        for (const [id,row] of this.sessions) if(isWecomSource(row) && !this.providerSessionIds.has(id)) this.sessions.delete(id);
+      }
       const added = new Set<string>();
       for (const row of page.sessions) {
+        if (isWecomSource(row) && this.providerSessionIds && !this.providerSessionIds.has(row.sessionId)) continue;
         if (!this.sessions.has(row.sessionId)) {
           this.sessions.set(row.sessionId, row);
           added.add(row.sessionId);
@@ -249,7 +319,14 @@ class Store {
       if (cur) this.sessions.set(body.sessionId, { ...cur, ...body.patch });
     } else if (type === 'session.exited') {
       const cur = this.sessions.get(body.sessionId);
-      if (cur) this.sessions.set(body.sessionId, { ...cur, status: 'closed' });
+      if (cur) {
+        this.sessions.set(body.sessionId, {
+          ...cur,
+          status: 'closed',
+          queuedActivationPending: null,
+          queuedActivationTailCount: null,
+        });
+      }
     } else if (type === 'schedule.created') {
       this.schedules.set(body.schedule.id, body.schedule);
     } else if (type === 'schedule.updated') {
@@ -299,6 +376,35 @@ class Store {
     if (changed) this.emit();
     return changed;
   }
+  /**
+   * Replace the separately read native-provider rows without overwriting Lark SSE updates.
+   * With `allIds` (a complete read) every open provider row is replaced and closed ones
+   * not listed are dropped; without it nothing is deleted.
+   */
+  replaceProviderRows(rows: Session[], allIds?: readonly string[]): void {
+    const available = allIds ? new Set(allIds) : undefined;
+    if (available) {
+      this.providerSessionIds = available;
+      this.providerAvailabilityGeneration++;
+      for (const [id, row] of this.sessions) {
+        if (isWecomSource(row) && (!available.has(id) || row.status !== 'closed')) this.sessions.delete(id);
+      }
+    }
+    for (const row of rows) {
+      if (isWecomSource(row) && (!available || available.has(row.sessionId))) this.sessions.set(row.sessionId, row);
+    }
+    this.emit();
+  }
+
+  /** 缓存里是否有、或最近一次完整快照里是否列出了 provider 会话。 */
+  hasProviderSessions(): boolean {
+    if (this.providerSessionIds && this.providerSessionIds.size > 0) return true;
+    for (const row of this.sessions.values()) {
+      if (isWecomSource(row)) return true;
+    }
+    return false;
+  }
+
   onBotsChanged(fn: () => void) { this.botsListeners.add(fn); return () => this.botsListeners.delete(fn); }
   onScheduleRunLogsChanged(fn: (taskId?: string) => void) {
     this.scheduleRunLogListeners.add(fn);
@@ -323,6 +429,7 @@ class Store {
       closedCursor: this.closedCursor,
       closedTotal: this.closedTotal,
       sessionSnapshotVersion: this.sessionGeneration,
+      contentSearch: this.contentSearch,
     };
     for (const fn of this.listeners) fn();
   }
@@ -343,7 +450,22 @@ export interface DashboardBootstrapOptions {
    * 快照**——那条容错在 {@link fetchSchedulesSnapshot} 里兜底。
    */
   canReadSchedules?: () => boolean;
+  /** 本次身份能否读到 provider（企业微信）会话；不给就从不读 provider 会话。 */
+  canReadProviderSessions?: () => boolean;
+  /**
+   * 每份看板快照（启动、对齐）和每次企业微信会话读取落库之后回调一次，供名册读取其中的
+   * 附加字段（`wecomConnectionCount`）。
+   */
+  onSessionSnapshot?: (body: Record<string, unknown>) => void;
 }
+
+/**
+ * 服务端有企业微信会话变化时，只往本机管理身份的 `/events` 推这个不带数据的提示帧
+ * （dashboard/wecom/session-observer.ts 的 WECOM_SESSIONS_HINT_EVENT），浏览器收到后
+ * 读一次 {@link WECOM_SESSIONS_PATH}。前端不能 import 服务端模块，两边的名字靠测试对齐。
+ */
+const WECOM_SESSIONS_HINT = 'wecom.sessions.changed';
+const WECOM_SESSIONS_PATH = '/api/wecom/sessions';
 
 interface SchedulesSnapshot {
   schedules: Schedule[];
@@ -407,9 +529,13 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}) {
     'session.spawned', 'session.update', 'session.exited',
     'schedule.created', 'schedule.updated', 'schedule.deleted',
     'schedule.fired', 'schedule.timezone', 'bots.changed', 'bots.roster', 'heartbeat',
+    WECOM_SESSIONS_HINT,
   ];
 
   let syncInFlight: Promise<void> | null = null;
+  // 企业微信会话读取（见 readProviderSessions）：在途的那一次，以及在途期间又来了提示。
+  let providerRead: Promise<void> | null = null;
+  let providerReadWanted = false;
   let requestedReconcile = 0;
   let completedReconcile = 0;
   const reconcileSnapshot = (): Promise<void> => {
@@ -430,6 +556,7 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}) {
           if (!response.ok) throw new Error('session_snapshot_unavailable');
           const s = await response.json();
           store.replaceSessionsSnapshot(s.sessions ?? [], s);
+          options.onSessionSnapshot?.(s);
           sessionsReady = true;
           // Session events must remain live even while an optional schedule
           // response hangs. Keep schedule events buffered until its own snapshot
@@ -453,8 +580,39 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}) {
       }
     })().finally(() => {
       syncInFlight = null;
+      // 对齐期间到达的企业微信提示等快照落库之后再读（见 readProviderSessions）。
+      if (providerReadWanted) readProviderSessions();
     });
     return syncInFlight;
+  };
+
+  // 企业微信会话不在 `/events` 里：服务端只给本机管理身份的流推一个不带数据的提示帧，收到后
+  // 经 REST 读一次，能不能读由那条接口把关。读取在途时又来提示，结束后再读一次，不并发、不丢
+  // 最后一次；全量对齐在途时等它落库之后再读，免得对齐里较早取的看板快照盖掉较新的企业微信行。
+  // 断线期间漏掉的提示由每次重连的全量对齐补上。纯飞书部署收不到提示帧，这里一次都不会走到。
+  const readProviderSessions = (): void => {
+    const canRead = options.canReadProviderSessions;
+    if (!canRead?.()) return;
+    providerReadWanted = true;
+    if (providerRead || syncInFlight) return;
+    providerRead = (async () => {
+      while (providerReadWanted && !syncInFlight) {
+        providerReadWanted = false;
+        try {
+          const response = await fetch(WECOM_SESSIONS_PATH);
+          if (!response.ok) continue;
+          const body = await response.json();
+          if (!canRead() || !Array.isArray(body?.sessions)) continue;
+          const providerIds = Array.isArray(body.wecomSessionIds) ? body.wecomSessionIds : undefined;
+          store.replaceProviderRows(body.sessions, providerIds);
+          options.onSessionSnapshot?.(body);
+        } catch {
+          // 下一次提示或对齐会再读。
+        }
+      }
+    })().finally(() => {
+      providerRead = null;
+    });
   };
 
   // 当前这条流及其活性记录；后台挂起期间为 null。流被替换后，旧流迟到的回调一律按
@@ -485,6 +643,10 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}) {
   };
 
   const onFrame = (stream: LiveStream, type: string, body: any): void => {
+    if (type === WECOM_SESSIONS_HINT) {
+      readProviderSessions();
+      return;
+    }
     if (type === 'heartbeat') {
       // 只看 dashboard 自己的心跳：daemon 的心跳也经 aggregator 转发进来，几条挤在同一刻
       // 到达很正常，拿它们比节奏会把实时链路误判成「攒批」。

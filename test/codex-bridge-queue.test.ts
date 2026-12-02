@@ -1159,6 +1159,60 @@ describe('CodexBridgeQueue', () => {
     expect(q.pruneExpiredPreStartHeads().map(turn => turn.turnId)).toEqual(['queued-bare']);
   });
 
+  it('re-anchors busy-refresh caps and multi-follow-up leases when a >120s predecessor finishes', () => {
+    let now = 0;
+    const q = new CodexBridgeQueue(() => now);
+
+    // Predecessor turn 1 starts at t=0 and runs for 180s (exceeding the 120s cap).
+    q.mark('turn-1', 'long predecessor task', 0);
+    q.ingest([userEv('long predecessor task', 'u-turn-1', 10)]);
+
+    // Two type-ahead follow-ups arrive at t=10s and t=40s while turn 1 is busy.
+    now = 10_000;
+    q.mark('followup-1', 'first queued follow-up', now);
+    q.beginSubmitVerification('followup-1', now);
+    q.finishSubmitVerification('followup-1', now + 500);
+
+    now = 40_000;
+    q.mark('followup-2', 'second queued follow-up', now);
+    q.beginSubmitVerification('followup-2', now);
+    q.finishSubmitVerification('followup-2', now + 500);
+
+    // Turn 1 completes at t=180s. Both follow-ups waited >120s behind turn 1,
+    // so hand-off must refresh BOTH leases and re-anchor maxSinceMarkMs to 180s.
+    now = 180_000;
+    q.ingest([asstEv('turn 1 answer', 'a-turn-1', now)]);
+    expect(q.drainEmittable().map(t => t.turnId)).toEqual(['turn-1']);
+
+    // Cursor auto-dequeues followup-1, thinking 45s before flushing its user line.
+    for (now = 181_000; now <= 225_000; now += 1_000) {
+      expect(q.refreshUnstartedHeadAttributionLease(now, 120_000)).toBe(2);
+      expect(q.pruneExpiredPreStartHeads(now)).toEqual([]);
+    }
+
+    // followup-1 user line flushes at 225.5s and completes at 310s.
+    now = 225_500;
+    q.ingest([userEv('first queued follow-up', 'u-f1', now)]);
+    now = 310_000;
+    q.ingest([asstEv('followup 1 answer', 'a-f1', now)]);
+    expect(q.drainEmittable().map(t => t.turnId)).toEqual(['followup-1']);
+
+    // followup-2 now gets its own fresh 120s window anchored at 310s.
+    for (now = 311_000; now <= 345_000; now += 1_000) {
+      expect(q.refreshUnstartedHeadAttributionLease(now, 120_000)).toBe(1);
+      expect(q.pruneExpiredPreStartHeads(now)).toEqual([]);
+    }
+
+    // Hard cap still holds from the hand-off edge if a head never starts.
+    expect(q.refreshUnstartedHeadAttributionLease(310_000 + 120_001, 120_000)).toBe(0);
+
+    now = 345_500;
+    q.ingest([userEv('second queued follow-up', 'u-f2', now)]);
+    now = 360_000;
+    q.ingest([asstEv('followup 2 answer', 'a-f2', now)]);
+    expect(q.drainEmittable().map(t => t.turnId)).toEqual(['followup-2']);
+  });
+
   it('keeps status queries pure when pruning would replay a complete buffered successor', () => {
     let now = 19_000;
     const q = new CodexBridgeQueue(() => now);
@@ -2144,6 +2198,66 @@ describe('input the CLI holds in its own queue', () => {
     expect(q.peek().map(turn => turn.cliQueuedAtMs !== undefined)).toEqual([true, false]);
     q.ingest([queuedEv('queued-2', now + 400)]);
     expect(q.peek().map(turn => turn.cliQueuedAtMs !== undefined)).toEqual([true, true]);
+  });
+});
+
+describe('input a FIFO CLI is holding (Doubao send queue)', () => {
+  it('lets a later received input expire the dead heads ahead of it, so its own start is not parked', () => {
+    let now = 0;
+    const q = new CodexBridgeQueue(() => now);
+    // Turn 2 went into Doubao's queue and was removed there by hand.
+    q.mark('t2', 'second task: summarize the failures', now);
+    q.beginSubmitVerification('t2', now);
+    q.finishSubmitVerification('t2', now);
+    now = 5_000;
+    q.mark('t3', 'third task: list the owners', now);
+    q.beginSubmitVerification('t3', now);
+    // Doubao writes turn 3's request; it cannot start turn 2's head.
+    q.ingest([userEv('third task: list the owners', 'u-t3', 5_300)]);
+    expect(q.peek().map(turn => [turn.turnId, turn.started])).toEqual([['t2', false], ['t3', false]]);
+    // The receipt for turn 3 arrives: turn 2 can no longer be sent before it.
+    q.confirmPendingTurn('t3', 5_400);
+    expect(q.expireUnstartedBefore('t3').map(turn => turn.turnId)).toEqual(['t2']);
+    expect(q.pruneExpiredPreStartHeads().map(turn => turn.turnId)).toEqual(['t2']);
+    // The buffered request of turn 3 now starts it; its answer is its own.
+    expect(q.peek()[0]).toMatchObject({ turnId: 't3', started: true });
+    q.ingest([asstEv('THIRD_ANSWER', 'a-t3', 40_000)]);
+    expect(q.drainEmittable()).toEqual([expect.objectContaining({ turnId: 't3', finalText: 'THIRD_ANSWER' })]);
+  });
+
+  it('never expires a head that is quarantined, verifying, CLI-queued or behind the received input', () => {
+    let now = 0;
+    const q = new CodexBridgeQueue(() => now);
+    q.mark('parked', 'draft left in the composer', now);
+    q.beginSubmitVerification('parked', now);
+    q.finishSubmitVerification('parked', now);
+    q.setInputDeliveryQuarantined('parked', true);
+    q.mark('verifying', 'write still awaiting its receipt', now);
+    q.beginSubmitVerification('verifying', now);
+    q.mark('received', 'later input', now);
+    q.confirmPendingTurn('received', now);
+    q.mark('after', 'queued behind it', now);
+    q.confirmPendingTurn('after', now);
+    expect(q.expireUnstartedBefore('received')).toEqual([]);
+    expect(q.expireUnstartedBefore('missing')).toEqual([]);
+    expect(q.pruneExpiredPreStartHeads()).toEqual([]);
+  });
+
+  it('refreshes only the heads the caller\'s evidence still covers', () => {
+    let now = 0;
+    const q = new CodexBridgeQueue(() => now);
+    q.mark('dead', 'removed from the CLI queue', now);
+    q.beginSubmitVerification('dead', now);
+    q.finishSubmitVerification('dead', now);
+    q.mark('held', 'still in the CLI queue', now);
+    q.beginSubmitVerification('held', now);
+    q.finishSubmitVerification('held', now);
+    expect(q.peek().map(turn => turn.writeSettledAtMs)).toEqual([0, 0]);
+    for (now = 1_000; now <= 30_000; now += 1_000) {
+      expect(q.refreshUnstartedHeadAttributionLease(now, undefined, turn => turn.turnId !== 'dead')).toBe(1);
+    }
+    expect(q.pruneExpiredPreStartHeads().map(turn => turn.turnId)).toEqual(['dead']);
+    expect(q.peek().map(turn => turn.turnId)).toEqual(['held']);
   });
 });
 

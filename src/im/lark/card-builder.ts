@@ -1,3 +1,4 @@
+import { normalizeSessionWaiting, sessionWaitingMatchesCardStatus, type SessionWaiting } from '../../core/session-wait-state.js';
 import { isRemoteCliId } from '../../core/remote-cli-ids.js';
 import { cliSupportsCompactAction } from '../../core/passthrough-commands.js';
 import type { ProjectInfo } from '../../services/project-scanner.js';
@@ -36,6 +37,11 @@ import { REPLY_CARD_FOOTER_ELEMENT_ID } from './reply-card-footer-signature.js';
 import { callbackButton, cardHeader, cardHeaderTemplateFirst, larkMdDiv, simpleCard, urlButton, wideCard } from './card-primitives.js';
 import { CLEANUP_SESSION_WORKTREE_ACTION } from './session-worktree-cleanup-card.js';
 import { stuckPageSpec } from '../../core/stuck-page-catalog.js';
+import {
+  REMOTE_RUNNER_STARTUP_STAGES,
+  type RemoteRunnerTurnTodos,
+} from '../../adapters/backend/remote-runner-protocol.js';
+import { remoteReopenHint, type RemoteReopenPlace } from '../../core/remote-runner-reopen.js';
 
 /** select_static 里代表「清回默认 / 未设置」的哨兵值（model / lang 下拉用）。 */
 export const CONFIG_UNSET = '__unset__';
@@ -89,12 +95,12 @@ function findCardElementById(value: unknown, elementId: string): any | undefined
 }
 
 function withoutKnownTurnTerminalReceipt(content: string): string {
-  const known = [
-    t('worker.turn_terminal_receipt.completed', undefined, 'zh'),
-    t('worker.turn_terminal_receipt.silent', undefined, 'zh'),
-    t('worker.turn_terminal_receipt.completed', undefined, 'en'),
-    t('worker.turn_terminal_receipt.silent', undefined, 'en'),
-  ];
+  const known = (['zh', 'en'] as const).flatMap(locale => [
+    'worker.turn_terminal_receipt.completed',
+    'worker.turn_terminal_receipt.silent',
+    'worker.turn_terminal_receipt.completed_superseded',
+    'worker.turn_terminal_receipt.silent_superseded',
+  ].map(key => t(key, undefined, locale)));
   let result = content;
   for (const label of known) {
     const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -113,12 +119,20 @@ function appendTurnTerminalReceiptToFooter(content: string, label: string): stri
   return `${base} · <font color='grey'>${label}</font>`;
 }
 
+function carriesTurnTerminalReceipt(content: string): boolean {
+  const body = /^<font color=['"]grey['"]>([\s\S]*)<\/font>$/.exec(content)?.[1] ?? content;
+  return withoutKnownTurnTerminalReceipt(body) !== body.trimEnd();
+}
+
 /** Build a footer-only CardKit update. Message reads may normalize Markdown;
  * never submit their body as the source of a full-card update. */
 export function buildTurnTerminalFooterPatch(
   cardJson: string,
   kind: TurnTerminalReceiptKind,
   locale?: Locale,
+  /** A newer turn is already running: the card's turn ended, but the session
+   * is not awaiting input. */
+  opts: { superseded?: boolean } = {},
 ): { content: string; alreadyApplied: boolean } | undefined {
   let card: any;
   try { card = JSON.parse(cardJson); } catch { return undefined; }
@@ -127,8 +141,11 @@ export function buildTurnTerminalFooterPatch(
   if (footer?.tag !== 'markdown' || typeof footer.content !== 'string' || !footer.content.trim()) {
     return undefined;
   }
+  // The receipt is the card's one fixed-sequence CardKit write: once any
+  // variant is on the footer, a replay must not try to write another.
+  if (carriesTurnTerminalReceipt(footer.content)) return { content: footer.content, alreadyApplied: true };
   const content = appendTurnTerminalReceiptToFooter(
-    footer.content, t(`worker.turn_terminal_receipt.${kind}`, undefined, locale),
+    footer.content, t(`worker.turn_terminal_receipt.${kind}${opts.superseded ? '_superseded' : ''}`, undefined, locale),
   );
   // The append is idempotent, so an unchanged footer already carries this
   // receipt (a replayed terminal). Re-sending its fixed CardKit sequence would
@@ -146,16 +163,16 @@ export function contextCompactThreshold(): number {
 
 /** 布尔字段按配置页的逻辑分组（与 dashboard 的 Bot Profiles 区块对应）。 */
 const CONFIG_CARD_BOOLEAN_GROUPS: ReadonlyArray<{ sec: string; keys: readonly string[] }> = [
-  { sec: 'card.config.sec.card', keys: ['disableStreamingCard', 'silentTurnReactions', 'writableTerminalLinkInCard', 'privateCard', 'replyCardActions', 'replyCardNextStep', 'replyCardRecap', 'replyCardRecapModel'] },
+  { sec: 'card.config.sec.card', keys: ['disableStreamingCard', 'silentTurnReactions', 'writableTerminalLinkInCard', 'privateCard', 'replyCardActions', 'replyCardNextStep', 'replyCardRecap'] },
   { sec: 'card.config.sec.autostart', keys: ['autoStartOnGroupJoin', 'autoStartOnNewTopic'] },
-  { sec: 'card.config.sec.security', keys: ['disableCliBypass', 'restrictGrantCommands', 'p2pOpen', 'grantRequestToOwnerDm', 'trustSameOwnerBots'] },
+  { sec: 'card.config.sec.security', keys: ['disableCliBypass', 'restrictGrantCommands', 'p2pOpen', 'grantRequestToOwnerDm', 'trustSameOwnerBots', 'larkUserOwnerFallback'] },
 ];
 
-function configSelect(placeholder: string, initial: string, options: Array<{ text: string; value: string }>, value: Record<string, string>): any {
+function configSelect(placeholder: string, initial: string | undefined, options: Array<{ text: string; value: string }>, value: Record<string, string>): any {
   return {
     tag: 'select_static',
     placeholder: { tag: 'plain_text', content: placeholder },
-    initial_option: initial,
+    ...(initial !== undefined ? { initial_option: initial } : {}),
     options: options.map(o => ({ text: { tag: 'plain_text', content: o.text }, value: o.value })),
     value,
   };
@@ -225,8 +242,11 @@ export function buildConfigCard(data: ConfigCardData, locale?: Locale): string {
   const runSelects: any[] = [
     configSelect('CLI', data.cliId, data.cliOptions.map(o => ({ text: o.label, value: o.id })), { action: 'config_set', field: 'cli', ...locVal }),
   ];
-  if (data.modelChoices.length > 0) {
-    runSelects.push(configSelect('model', data.model ?? CONFIG_UNSET,
+  if (data.modelChoices.length > 0 || data.customModelsOnly) {
+    const currentOutsideChoices = data.customModelsOnly && data.model && !data.modelChoices.includes(data.model)
+      ? data.model : undefined;
+    const initialModel = currentOutsideChoices ? undefined : (data.model && data.modelChoices.includes(data.model) ? data.model : CONFIG_UNSET);
+    runSelects.push(configSelect(currentOutsideChoices ?? 'model', initialModel,
       [{ text: def, value: CONFIG_UNSET }, ...data.modelChoices.map(m => ({ text: data.modelChoiceLabels?.[m] ?? m, value: m }))],
       { action: 'config_set', field: 'model', ...locVal }));
   }
@@ -629,22 +649,26 @@ export function buildSessionClosedCard(
   runtimeDisplayName?: string,
   resumeStartsFresh?: boolean,
   worktreeCleanup?: ClosedCardWorktreeCleanup,
+  remoteReopen?: RemoteReopenPlace & { retentionSeconds?: number },
 ): string {
   const cliName = runtimeDisplayName?.trim() || getCliDisplayName(cliId ?? 'claude-code');
   const actionBase = { root_id: rootId, session_id: sessionId, cli_id: cliId ?? 'claude-code' };
-  const dirLine = workingDir ? `\n${t('card.body.working_dir', undefined, locale)}\`${escapeMd(workingDir)}\`` : '';
-  const cmdBlock = cliResumeCommand
-    ? `${t('card.body.click_resume_or_run', undefined, locale)}\n\`\`\`\n${cliResumeCommand}\n\`\`\``
-    : resumeStartsFresh
-      // The CLI can only resume a precise session id and none was persisted:
-      // resuming reactivates the topic's message route, but the next spawn
-      // starts a FRESH session — say so instead of implying history is back.
-      ? t('card.body.resume_starts_fresh', { cliName: escapeMd(cliName) }, locale)
-      : `${t('card.body.click_resume_only', undefined, locale)}\n${t('card.body.cli_no_cli_resume', { cliName: escapeMd(cliName) }, locale)}`;
-  const body =
-    `**${escapeMd(title || cliName)}**\n` +
-    `${t('card.body.cli_terminated', { cliName: escapeMd(cliName) }, locale)}${cmdBlock}` +
-    dirLine;
+  const body = remoteReopen
+    ? `**${escapeMd(title || cliName)}**\n${remoteReopenHint(remoteReopen, remoteReopen.retentionSeconds, locale)}`
+    : (() => {
+        const dirLine = workingDir ? `\n${t('card.body.working_dir', undefined, locale)}\`${escapeMd(workingDir)}\`` : '';
+        const cmdBlock = cliResumeCommand
+          ? `${t('card.body.click_resume_or_run', undefined, locale)}\n\`\`\`\n${cliResumeCommand}\n\`\`\``
+          : resumeStartsFresh
+            // The CLI can only resume a precise session id and none was persisted:
+            // resuming reactivates the topic's message route, but the next spawn
+            // starts a FRESH session — say so instead of implying history is back.
+            ? t('card.body.resume_starts_fresh', { cliName: escapeMd(cliName) }, locale)
+            : `${t('card.body.click_resume_only', undefined, locale)}\n${t('card.body.cli_no_cli_resume', { cliName: escapeMd(cliName) }, locale)}`;
+        return `**${escapeMd(title || cliName)}**\n`
+          + `${t('card.body.cli_terminated', { cliName: escapeMd(cliName) }, locale)}${cmdBlock}`
+          + dirLine;
+      })();
   const resumeButton = callbackButton(
     t('card.btn.resume_session', undefined, locale),
     'primary',
@@ -985,9 +1009,14 @@ export interface BackgroundWaitCardLabel {
 }
 
 export interface ActivityCardLabel {
+  waiting?: SessionWaiting;
   activity: 'working' | 'tool' | 'model_queue';
   elapsedSeconds: number;
   progressAgeSeconds?: number;
+  /** Cross-cutting Remote Runner TODO snapshot may ride the same rebuild label. */
+  todos?: RemoteRunnerTurnTodos;
+  /** Idle replacement label may co-occur on a combined label object. */
+  idleLabel?: IdleCardLabel;
 }
 
 /** 普通轮次因暂态模型服务故障中断、自动续跑正在等上游恢复（续跑处于 backoff）。
@@ -998,9 +1027,100 @@ export interface RecoveryWaitCardLabel {
   due?: boolean;
 }
 
-/** 卡头的替代标签：idle 专用的 {@link IdleCardLabel}、{@link RecoveryWaitCardLabel}，
- *  或 {@link BackgroundWaitCardLabel}。 */
-export type StreamCardLabel = IdleCardLabel | BackgroundWaitCardLabel | ActivityCardLabel | RecoveryWaitCardLabel;
+/** Remote Runner startup stage while a turn is preparing before busy ack. */
+export interface StartupStageCardLabel {
+  startupStage: string;
+  elapsedMs?: number;
+  previous?: { stage: string; ms: number };
+  todos?: RemoteRunnerTurnTodos;
+}
+
+/** Remote Runner elapsed timer and turn hints once accepted (busy). */
+export interface WorkingElapsedCardLabel {
+  workingElapsedMs: number;
+  notice?: 'model_slow' | 'model_retrying';
+  followUpQueued?: true;
+  remoteActivity?: { kind: string; agoMs: number };
+  todos?: RemoteRunnerTurnTodos;
+}
+
+/** Idle card label with an optional Remote Runner plan/TODO snapshot. */
+export interface IdleTodosCardLabel {
+  idleLabel?: IdleCardLabel;
+  todos: RemoteRunnerTurnTodos;
+}
+
+/** 卡头的替代标签：idle 专用的 {@link IdleCardLabel}、{@link IdleTodosCardLabel}、
+ *  {@link RecoveryWaitCardLabel}、{@link BackgroundWaitCardLabel}、
+ *  {@link ActivityCardLabel}、{@link StartupStageCardLabel}、{@link WorkingElapsedCardLabel}
+ *  或 {@link WaitingCardLabel}。各字段可跨接口共存，消费侧按 `in` 守卫分别提取。 */
+export type StreamCardLabel =
+  | IdleCardLabel
+  | IdleTodosCardLabel
+  | BackgroundWaitCardLabel
+  | ActivityCardLabel
+  | RecoveryWaitCardLabel
+  | StartupStageCardLabel
+  | WorkingElapsedCardLabel
+  | WaitingCardLabel;
+
+/** #4053 等待原因标签（无执行活动时）；可与 Remote Runner TODO / idle 替代标签共存。 */
+export interface WaitingCardLabel {
+  waiting: SessionWaiting;
+  todos?: RemoteRunnerTurnTodos;
+  idleLabel?: IdleCardLabel;
+}
+
+const KNOWN_STARTUP_STAGES: ReadonlySet<string> = new Set(REMOTE_RUNNER_STARTUP_STAGES);
+
+function formatRemoteElapsed(ms: number | undefined, locale?: Locale): string | undefined {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 5_000) return undefined;
+  const totalSec = Math.floor(ms / 1_000);
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  if (locale === 'en') {
+    return mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
+  }
+  return mins > 0 ? `${mins} 分 ${secs} 秒` : `${secs} 秒`;
+}
+
+function remoteTurnTodos(label: boolean | StreamCardLabel | undefined): RemoteRunnerTurnTodos | undefined {
+  if (!label || typeof label !== 'object' || !('todos' in label)) return undefined;
+  return label.todos;
+}
+
+function renderRemoteTurnTodosMarkdown(
+  todos: RemoteRunnerTurnTodos,
+  status: StreamStatus,
+  locale?: Locale,
+): string {
+  if (status === 'idle' && todos.remaining === 0) {
+    return `<font color='grey'>${t('card.turn_todos.all_done', { done: todos.done, total: todos.total }, locale)}</font>`;
+  }
+  const header = `**${t('card.turn_todos.title', { done: todos.done, total: todos.total }, locale)}**`;
+  const lines = todos.items.map(item => {
+    const icon = item.status === 'completed' ? '✅' : item.status === 'in_progress' ? '🔄' : '⏳';
+    // Provider todo text is untrusted. Convert mention tags to a literal '@'
+    // and remove EVERY angle bracket (complete sanitization, same idiom as
+    // plainTitle) before markdown escaping, so no tag-like sequence — including
+    // malformed ones without a closing '>' — can reach the card markup.
+    const safe = escapeMd(
+      item.text
+        .replace(/<at\b[^>]*>/gi, '@')
+        .replace(/<\/at\s*>/gi, '')
+        .replace(/[<>]/g, ''),
+    );
+    return `${icon} ${safe}`;
+  });
+  return [header, ...lines].join('\n');
+}
+
+function waitingCardLabel(status: StreamStatus, label: boolean | StreamCardLabel | undefined): SessionWaiting | undefined {
+  if (!label || typeof label !== 'object' || !('waiting' in label)) return undefined;
+  const waiting = normalizeSessionWaiting(label.waiting);
+  if (!waiting || !sessionWaitingMatchesCardStatus(waiting.reason, status)) return undefined;
+  return waiting;
+}
 
 /** 续跑等待标签；仅当状态为 idle 时有值。 */
 function recoveryWaitLabel(status: StreamStatus, label: boolean | StreamCardLabel | undefined): RecoveryWaitCardLabel | undefined {
@@ -1012,6 +1132,7 @@ function recoveryWaitLabel(status: StreamStatus, label: boolean | StreamCardLabe
 function normalizeIdleLabel(v: boolean | StreamCardLabel | undefined): IdleCardLabel | undefined {
   if (v === true) return 'silent';
   if (v === 'silent' || v === 'completed' || v === 'failed') return v;
+  if (v && typeof v === 'object' && 'idleLabel' in v) return v.idleLabel;
   return undefined;
 }
 
@@ -1031,6 +1152,16 @@ export function frozenIdleLabel(fc: { idleLabel?: IdleCardLabel; silentIdle?: bo
 /** Header status label for a streaming/snapshot card. Shared by the live card
  *  and the private snapshot so the two never drift. */
 function streamStatusLabel(status: StreamStatus, usageLimit: CliUsageLimitState | undefined, locale?: Locale, idleLabel?: boolean | StreamCardLabel): string {
+  const waiting = waitingCardLabel(status, idleLabel);
+  // cli_start keeps the canonical starting header (「启动中…」/「Starting…」):
+  // restored/not-yet-initialized cards and the #4067 restored-card contract
+  // rely on that exact status label. The wait reason/elapsed/hint still render
+  // in the botmux_stream_waiting body line below.
+  if (waiting && waiting.reason !== 'cli_start'
+    && !(idleLabel && typeof idleLabel === 'object' && 'activity' in idleLabel
+      && (waiting.reason === 'tool' || waiting.reason === 'model_capacity'))) {
+    return t(`card.wait.${waiting.reason}`, undefined, locale);
+  }
   const backgroundTasks = backgroundWaitCount(status, idleLabel);
   if (backgroundTasks !== undefined) return t('card.status.background_wait', { count: backgroundTasks }, locale);
   const recoveryWait = recoveryWaitLabel(status, idleLabel);
@@ -1042,6 +1173,21 @@ function streamStatusLabel(status: StreamStatus, usageLimit: CliUsageLimitState 
   if (status === 'working' && idleLabel && typeof idleLabel === 'object' && 'activity' in idleLabel) {
     if (idleLabel.activity === 'model_queue') return t('card.status.model_queue', undefined, locale);
     if (idleLabel.activity === 'tool') return t('card.status.tool_running', undefined, locale);
+  }
+  if ((status === 'starting' || status === 'working')
+      && idleLabel && typeof idleLabel === 'object' && 'startupStage' in idleLabel) {
+    const stageText = KNOWN_STARTUP_STAGES.has(idleLabel.startupStage)
+      ? t(`card.startup_stage.${idleLabel.startupStage}` as any, undefined, locale)
+      : t('card.status.starting', undefined, locale);
+    const elapsed = formatRemoteElapsed(idleLabel.elapsedMs, locale);
+    return elapsed ? `${stageText} · ${elapsed}` : stageText;
+  }
+  if (status === 'working' && idleLabel && typeof idleLabel === 'object' && 'workingElapsedMs' in idleLabel) {
+    const base = idleLabel.notice
+      ? t(`card.turn_notice.${idleLabel.notice}`, undefined, locale)
+      : t('card.status.working', undefined, locale);
+    const elapsed = formatRemoteElapsed(idleLabel.workingElapsedMs, locale);
+    return elapsed ? `${base} · ${elapsed}` : base;
   }
   switch (status) {
     case 'starting': return t('card.status.starting', undefined, locale);
@@ -1082,12 +1228,23 @@ function pushStreamBody(
 ): void {
   const { status, usageLimit, displayMode, imageKey, cliName, locale, usage, screenshotUnavailable } = opts;
   const activity = opts.activity;
+  const waiting = waitingCardLabel(status, activity);
+  if (waiting) elements.push({ tag: 'markdown', element_id: 'botmux_stream_waiting', text_size: 'notation_small_v2',
+      content: `${t('card.wait.elapsed', { seconds: waiting.elapsedSeconds }, locale)} · ${t(`card.wait.hint.${waiting.reason}`, undefined, locale)}` });
   if (status === 'working' && activity && typeof activity === 'object' && 'activity' in activity) {
     const elapsed = t('card.status.activity_elapsed', { seconds: activity.elapsedSeconds }, locale);
     const progress = activity.progressAgeSeconds === undefined ? ''
       : ` · ${t('card.status.activity_progress_age', { seconds: activity.progressAgeSeconds }, locale)}`;
     elements.push({ tag: 'markdown', element_id: 'botmux_stream_activity', text_size: 'notation_small_v2',
       content: `<font color='grey'>${elapsed}${progress}</font>` });
+  }
+  const todos = remoteTurnTodos(activity);
+  if (todos) {
+    elements.push({
+      tag: 'markdown',
+      element_id: 'botmux_remote_turn_todos',
+      content: renderRemoteTurnTodosMarkdown(todos, status, locale),
+    });
   }
   if (status === 'limited' && usageLimit) {
     elements.push({
@@ -1200,6 +1357,10 @@ export function buildStreamingCard(
    *  through every PATCH so streaming refreshes don't snap the grid shut. */
   keysPanelOpen = false,
   codexAppStopTarget?: string,
+  /** Default true preserves the current card; false restores the pre-folding layout. */
+  foldedLayout = true,
+  /** Safe daemon-owned startup diagnosis (never raw terminal output). */
+  startupFailureReason?: string,
 ): string {
   const effectiveCliId = cliId ?? 'claude-code';
   const cliName = runtimeDisplayName?.trim() || getCliDisplayName(effectiveCliId);
@@ -1215,6 +1376,8 @@ export function buildStreamingCard(
   const recoveryWait = recoveryWaitLabel(status, silentIdle) !== undefined;
 
   const elements: any[] = [];
+
+  if (startupFailureReason) elements.push({ tag: 'markdown', content: startupFailureReason });
 
   // ── Output body (shared with the private snapshot card) ──────────────────
   pushStreamBody(elements, { status, usageLimit, displayMode, imageKey, cliName, locale, usage, screenshotUnavailable, activity: silentIdle });
@@ -1276,7 +1439,7 @@ export function buildStreamingCard(
   // 生效；不设时窄屏把每个按钮拉成整行竖排。flow 让按钮按文字宽度横排、放不下才折行：
   // 手机上主区行数减少（中文工作中常见 4 行 → 2 行），桌面宽卡排法不变。不用 bisected：
   // 等分半宽列放不下「打开 Web 终端」「Open Web Terminal」等标签，会被截断。
-  if (primaryActions.length > 0) elements.push({ tag: 'action', layout: 'flow', actions: primaryActions });
+  if (foldedLayout && primaryActions.length > 0) elements.push({ tag: 'action', layout: 'flow', actions: primaryActions });
 
   // ── Secondary row + collapsible panels ──────────────────────────────────
   // The terminal-key grid is a daemon-controlled toggle (state must survive
@@ -1287,7 +1450,7 @@ export function buildStreamingCard(
   // back on the next streaming PATCH is harmless.
   const keysAvailable = displayMode === 'screenshot' && !isRemoteCliId(cliId);
   const primaryMode = coordinationModeIsPrimary();
-  if (keysAvailable && !primaryMode) {
+  if (foldedLayout && keysAvailable && !primaryMode) {
     elements.push({
       tag: 'action',
       actions: [
@@ -1369,7 +1532,25 @@ export function buildStreamingCard(
       { action: 'toggle_substitute', desired: substituteControl.enabled ? 'off' : 'on', ...actionBase },
     ));
   }
-  if (morePanelButtons.length > 0) {
+  const effortControl = !adoptMode && usage?.reasoningControl;
+  const hasEffortControl = !!effortControl && effortControl.choices.length > 0;
+  let foldedMorePanelElements: any[] | undefined;
+  if (!foldedLayout) {
+    // Restore the pre-#3101 order without rebuilding callbacks: capability,
+    // visibility, nonce and durable desired-state guards remain identical.
+    const order = [
+      'toggle_display', 'export_text', 'refresh_screenshot', 'terminal',
+      'open_local_cli', 'retry_last_task', 'get_write_link', 'compact_session',
+      'toggle_idle_compact', 'toggle_kimi_expiry_compact', 'toggle_substitute',
+      'stop_turn', 'takeover', 'disconnect', 'close',
+    ];
+    const rank = (button: any): number => {
+      const index = order.indexOf(button.value?.action ?? 'terminal');
+      return index === -1 ? order.length : index;
+    };
+    const actions = [...primaryActions, ...morePanelButtons].sort((a, b) => rank(a) - rank(b));
+    if (actions.length > 0) elements.push({ tag: 'action', actions });
+  } else if (morePanelButtons.length > 0 || hasEffortControl) {
     // Two weighted columns keep labels on one line even on a phone-sized card;
     // an odd last button simply occupies the first column of the final row.
     const panelRows: any[] = [];
@@ -1389,6 +1570,7 @@ export function buildStreamingCard(
         })),
       });
     }
+    foldedMorePanelElements = [...panelRows];
     elements.push({
       tag: 'collapsible_panel',
       expanded: false,
@@ -1399,28 +1581,54 @@ export function buildStreamingCard(
         icon_position: 'right',
         icon_expanded_angle: -180,
       },
-      elements: panelRows,
+      elements: foldedMorePanelElements,
     });
   }
-  const effortControl = !adoptMode && usage?.reasoningControl;
   if (effortControl && effortControl.choices.length > 0) {
-    // Display executor truth; keep CAS bound to the saved session setting.
-    const displayedEffort = effortControl.choices.find(effort => effort === usage?.reasoningEffort) ?? effortControl.selected;
-    elements.push({ tag: 'action', actions: [{
+    const claude = effortControl.claude;
+    // Keep the saved Claude selection visible while the usage line reports
+    // the live runtime. Codex continues to show the executor's current effort.
+    const candidate = claude ? effortControl.selected : usage?.reasoningEffort;
+    const displayedEffort = effortControl.choices.find(effort => effort === candidate)
+      ?? effortControl.choices.find(effort => effort === effortControl.selected);
+    const effortSelect = {
       tag: 'select_static',
       placeholder: { tag: 'plain_text', content: t('card.effort.select', undefined, locale) },
       ...(displayedEffort ? { initial_option: displayedEffort } : {}),
+      ...(claude?.disabledBy ? { disabled: true } : {}),
       options: effortControl.choices.map(effort => ({
         text: { tag: 'plain_text', content: `${t('card.effort.select', undefined, locale)}: ${t(`card.effort.${effort}`, undefined, locale)}` },
         value: effort,
       })),
-      value: { action: 'set_reasoning_effort', ...actionBase, expected_effort: effortControl.selected ?? '' },
-    }] });
-    const effortScope = effortControl.pending && effortControl.nextTurn
-      ? t('card.effort.next_turn', { effort: effortControl.selected ?? '' }, locale)
-      : t(effortControl.pending ? 'card.effort.pending' : 'card.effort.scope', undefined, locale)
-        + (effortControl.pending && effortControl.selected ? ` (${effortControl.selected})` : '');
-    elements.push({ tag: 'note', elements: [{ tag: 'plain_text', content: effortScope }] });
+      value: { action: 'set_reasoning_effort', ...actionBase, expected_effort: effortControl.selected ?? '',
+        ...(claude ? { expected_model: claude.model } : {}) },
+    };
+    const effortScope = claude
+      ? t(claude.disabledBy ? `card.effort.claude_${claude.disabledBy}_override`
+        : effortControl.pending ? 'card.effort.claude_pending' : 'card.effort.claude_scope', undefined, locale)
+      : effortControl.pending && effortControl.nextTurn
+        ? t('card.effort.next_turn', { effort: effortControl.selected ?? '' }, locale)
+        : t(effortControl.pending ? 'card.effort.pending' : 'card.effort.scope', undefined, locale)
+          + (effortControl.pending && effortControl.selected ? ` (${effortControl.selected})` : '');
+    if (foldedMorePanelElements) {
+      // collapsible_panel is a native Schema 2.0 container even in this legacy
+      // card shell, and the client sends the JSON unchanged. Its children must
+      // therefore be native elements: direct select_static + markdown, not the
+      // legacy action + note wrappers used by the classic flat layout. Keep the
+      // select's callback value byte-for-byte equivalent in both layouts.
+      foldedMorePanelElements.push({
+        ...effortSelect,
+        width: 'fill',
+        margin: '6px 0px 0px 0px',
+      }, {
+        tag: 'markdown',
+        text_size: 'notation',
+        content: effortScope,
+      });
+    } else {
+      elements.push({ tag: 'action', actions: [effortSelect] });
+      elements.push({ tag: 'note', elements: [{ tag: 'plain_text', content: effortScope }] });
+    }
   }
 
   // ── Writable terminal link (opt-in) ─────────────────────────────────────
@@ -1454,11 +1662,27 @@ export function buildStreamingCard(
   //    事实源，新增远端 CLI 自动跟随）。weighted columns pin the keys into a
   //    fixed grid: the old `action` rows stacked every key full-width on narrow
   //    cards, which is what made the card a long vertical strip.
-  if (keysAvailable && (primaryMode || keysPanelOpen)) {
-    const mkKey = (label: string, key: string) => ({
-      ...callbackButton(label, 'default', { action: 'term_action', ...actionBase, key }),
-      width: 'fill' as const,
+  const mkKey = (label: string, key: string) => ({
+    ...callbackButton(label, 'default', { action: 'term_action', ...actionBase, key }),
+    ...(foldedLayout ? { width: 'fill' as const } : {}),
+  });
+  if (keysAvailable && !foldedLayout) {
+    elements.push({
+      tag: 'action',
+      actions: [
+        mkKey('Esc', 'esc'), mkKey('^C', 'ctrlc'), mkKey('Tab', 'tab'),
+        mkKey('␣ Space', 'space'), mkKey('↵ Enter', 'enter'),
+      ],
+    }, {
+      tag: 'action',
+      actions: [
+        mkKey('←', 'left'), mkKey('↑', 'up'), mkKey('↓', 'down'), mkKey('→', 'right'),
+        mkKey(t('card.btn.half_page_up', undefined, locale), 'half_page_up'),
+        mkKey(t('card.btn.half_page_down', undefined, locale), 'half_page_down'),
+      ],
     });
+  }
+  if (foldedLayout && keysAvailable && (primaryMode || keysPanelOpen)) {
     // Row widths are deliberately unequal: Feishu truncates button text with an
     // ellipsis when a weighted column gets narrower than the label. Labels are
     // therefore single symbols wherever possible (×/⇥/␣/↵/▲/▼) — even a
@@ -1699,7 +1923,7 @@ export interface RepoSelectRecovery {
   opening?: boolean;
 }
 
-function renderRepoSelectCard(projects: ProjectInfo[], currentPath: string | undefined, rootMessageId: string | undefined, locale: Locale | undefined, multiPicker: boolean | undefined, hiddenCount: number, recovery?: RepoSelectRecovery): string {
+function renderRepoSelectCard(projects: ProjectInfo[], currentPath: string | undefined, rootMessageId: string | undefined, locale: Locale | undefined, multiPicker: boolean | undefined, hiddenCount: number, recovery?: RepoSelectRecovery, recent: readonly ProjectInfo[] = []): string {
   const currentMarker = t('card.repo.current_marker', undefined, locale);
   const options = projects.map((p, i) => {
     const currentTag = p.path === currentPath ? currentMarker : '';
@@ -1798,6 +2022,18 @@ function renderRepoSelectCard(projects: ProjectInfo[], currentPath: string | und
       {
         tag: 'hr',
       },
+      ...(recent.length > 0 ? [{
+        tag: 'action',
+        actions: [{
+          tag: 'select_static',
+          placeholder: { tag: 'plain_text', content: t('card.repo.recent', undefined, locale) },
+          options: recent.map(p => ({
+            text: { tag: 'plain_text', content: `${p.name} (${p.branch})` },
+            value: p.path,
+          })),
+          value: { key: 'repo_switch', root_id: rootMessageId ?? '' },
+        }],
+      }] : []),
       // A recovery card is published with whatever the scan finds, possibly
       // nothing; it then offers manual entry (below) instead of an empty select.
       ...(options.length > 0 || !recovery ? [{
@@ -1977,13 +2213,20 @@ export const REPO_SELECT_CARD_MAX_BYTES = 80_000;
  *  `/repo <N>` indexes through lastRepoScan, so a visible option means the same
  *  thing before and after a truncation. The scanner sorts repos ahead of
  *  worktrees, so in practice the tail that goes is worktrees. */
-export function buildRepoSelectCard(projects: ProjectInfo[], currentPath?: string, rootMessageId?: string, locale?: Locale, multiPicker?: boolean, recovery?: RepoSelectRecovery): string {
+export function buildRepoSelectCard(projects: ProjectInfo[], currentPath?: string, rootMessageId?: string, locale?: Locale, multiPicker?: boolean, recovery?: RepoSelectRecovery, recent?: readonly ProjectInfo[]): string {
+  let shortcuts = recent;
   const render = (visible: number): string =>
-    renderRepoSelectCard(projects.slice(0, visible), currentPath, rootMessageId, locale, multiPicker, projects.length - visible, recovery);
+    renderRepoSelectCard(projects.slice(0, visible), currentPath, rootMessageId, locale, multiPicker, projects.length - visible, recovery, shortcuts);
   const fits = (json: string): boolean => Buffer.byteLength(json, 'utf-8') <= REPO_SELECT_CARD_MAX_BYTES;
 
   const full = render(projects.length);
   if (fits(full)) return full;
+  // Optional shortcuts must leave enough room for a usable scanner result.
+  if (shortcuts?.length && !fits(render(1))) {
+    shortcuts = undefined;
+    const regular = render(projects.length);
+    if (fits(regular)) return regular;
+  }
 
   // Largest head slice that fits. Option size varies (name, branch, path), so
   // search rather than divide by an assumed per-option cost. Floor at 1: an
@@ -2421,6 +2664,8 @@ export interface RecoveryFailedCardOpts {
   failedAt?: Date;
   /** See {@link TurnFailedCardOpts.repeatedFailures}. */
   repeatedFailures?: number;
+  /** Number of absorbed queued follow-up messages folded into this host failure card. */
+  unprocessedQueuedCount?: number;
   /** `available` renders the retry button; `retried` replaces it with who
    *  retried and when; `none` explains why there is nothing to re-deliver. */
   retry:
@@ -2462,6 +2707,11 @@ export function buildRecoveryFailedCard(o: RecoveryFailedCardOpts): string {
   }
   if (o.task) {
     lines.push(t('card.recovery_failed.field_task', { task: escapeMd(o.task) }, locale));
+  }
+  if (o.unprocessedQueuedCount !== undefined && o.unprocessedQueuedCount > 0) {
+    lines.push(t('card.recovery_failed.field_queued_unprocessed', {
+      count: String(o.unprocessedQueuedCount),
+    }, locale));
   }
   if (o.failedAt) {
     lines.push(t('card.recovery_failed.field_when', {

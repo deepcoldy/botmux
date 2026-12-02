@@ -4,18 +4,19 @@
  * 把 botmux 的 askUserQuestion hook 写入各 CLI 的配置文件。
  * 幂等：写前比对内容，相同则跳过；展开 ~ 路径；出错只 warn 不抛。
  */
-import { readFileSync, mkdirSync, existsSync, chmodSync } from 'node:fs';
+import { readFileSync, mkdirSync, existsSync, chmodSync, statSync } from 'node:fs';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { join, dirname } from 'node:path';
 import { homedir } from 'node:os';
 import { logger } from '../utils/logger.js';
 import { hookCommandParts, zcodeSessionHookCommandParts } from './hook-command.js';
+import { shellQuote } from '../core/cli-launch-mode.js';
 
 // ─── 类型 ────────────────────────────────────────────────────────────────────
 
 export interface HookInstallConfig {
   readonly configPath: string;
-  readonly format: 'claude-settings' | 'opencode-plugin' | 'opencode2-plugin' | 'grok-hooks' | 'zcode-hooks';
+  readonly format: 'claude-settings' | 'opencode-plugin' | 'opencode2-plugin' | 'grok-hooks' | 'zcode-hooks' | 'antigravity-hooks';
   /** Claude read-isolation: merge the shared settings `env` map into a
    *  per-bot settings file before installing hooks. Shared values win so
    *  rotated auth/provider/proxy settings refresh on every cold spawn; global
@@ -344,25 +345,77 @@ export function hasInstalledPromptHook(hookInstall: HookInstallConfig): boolean 
  *  effective 路径（与 worker 的 effectiveReadyHookInstall 改写同逻辑）。 */
 export function hasInstalledPromptHookAtPath(configPath: string): boolean {
   const settings = readJsonFile<ClaudeSettings>(expandHome(configPath));
+  if (settings?.disableAllHooks === true) return false;
   const groups = settings?.hooks?.UserPromptSubmit;
   return Array.isArray(groups) && groups.some((group) => isBotmuxPromptHookGroup(group));
 }
 
 /**
- * 带 60s TTL 缓存的 preflight——每个 follow-up turn 都会判定一次模式，读文件虽便宜
- * 也没必要每 turn 读。缓存按 configPath 键控（全局 vs per-bot 自然分键）；安装发生在
- * daemon 启动时（ensureCliSkills），60s 内的滞后可接受（最坏情况是新装 hook 后
- * 60s 内仍走 inline）。
+ * 带 60s TTL + 文件元数据（ino/size/mtimeMs/ctimeMs）校验的正向 preflight——
+ * 每个 turn 都会判定一次模式，读文件虽便宜也没必要每 turn 重读，同时经一次廉价
+ * `statSync` 感知外部删除/改写，避免设置被清空后仍盲目信任 60s 旧缓存。
+ * 只缓存已安装的 `true`，**不缓存 `false`**：隔离沙盒 / credentialsSourceDir 的
+ * per-bot `<BOT_HOME>/claude/settings.json` 由 worker 子进程安装（不同进程内存），
+ * 缓存负向结果会把随后 60s 内的所有续轮/新会话错钉在 inline 模式。缓存键按 `expandHome`
+ * 归一化，保证 `~/...` 与展开路径一致命中和失效。
  */
-const promptHookPreflightCache = new Map<string, { at: number; ok: boolean }>();
+interface CachedPromptHookStat {
+  at: number;
+  ino: number;
+  size: number;
+  mtimeMs: number;
+  ctimeMs: number;
+  ok: true;
+}
+const promptHookPreflightCache = new Map<string, CachedPromptHookStat>();
 const PROMPT_HOOK_PREFLIGHT_TTL_MS = 60_000;
 
+export function invalidatePromptHookPreflightCache(configPath?: string): void {
+  if (configPath === undefined) {
+    promptHookPreflightCache.clear();
+    return;
+  }
+  promptHookPreflightCache.delete(expandHome(configPath));
+}
+
 export function hasInstalledPromptHookCached(configPath: string): boolean {
+  const key = expandHome(configPath);
+  let st: ReturnType<typeof statSync>;
+  try {
+    st = statSync(key);
+    if (!st.isFile()) {
+      promptHookPreflightCache.delete(key);
+      return false;
+    }
+  } catch {
+    promptHookPreflightCache.delete(key);
+    return false;
+  }
   const now = Date.now();
-  const cached = promptHookPreflightCache.get(configPath);
-  if (cached && now - cached.at < PROMPT_HOOK_PREFLIGHT_TTL_MS) return cached.ok;
-  const ok = hasInstalledPromptHookAtPath(configPath);
-  promptHookPreflightCache.set(configPath, { at: now, ok });
+  const cached = promptHookPreflightCache.get(key);
+  if (
+    cached
+    && now - cached.at < PROMPT_HOOK_PREFLIGHT_TTL_MS
+    && cached.ino === st.ino
+    && cached.size === st.size
+    && cached.mtimeMs === st.mtimeMs
+    && cached.ctimeMs === st.ctimeMs
+  ) {
+    return true;
+  }
+  const ok = hasInstalledPromptHookAtPath(key);
+  if (ok) {
+    promptHookPreflightCache.set(key, {
+      at: now,
+      ino: st.ino,
+      size: st.size,
+      mtimeMs: st.mtimeMs,
+      ctimeMs: st.ctimeMs,
+      ok: true,
+    });
+  } else {
+    promptHookPreflightCache.delete(key);
+  }
   return ok;
 }
 
@@ -462,7 +515,7 @@ function installClaudeSettings(
   }
 
   // UserPromptSubmit per-turn 上下文 hook（#794，幂等替换旧的 botmux 条目）。
-  // timeout 10s：hook 本身是纯文件读，10s 足够；防任何意外挂起。
+  // timeout 10s：本地 IPC + 有界的 type-ahead 注册等待远低于该预算；同时防意外挂起。
   if (userPromptSubmitCommand) {
     removeBotmuxPromptHookGroups(existingHooks, 'UserPromptSubmit');
     existingHooks['UserPromptSubmit'] = [
@@ -492,6 +545,7 @@ function installClaudeSettings(
     // succeeds, so a failed settings update cannot claim per-bot keys as shared.
     writeIfChanged(inheritedEnvState.path, inheritedEnvState.content, 0o600);
   }
+  invalidatePromptHookPreflightCache(configPath);
   if (changed) {
     logger.info(`[hook] 已写入 Claude hook → ${configPath}`);
   } else {
@@ -1056,6 +1110,86 @@ function installZcodeHooks(configPath: string, parts: { cmd: string; args: strin
   }
 }
 
+// ─── Antigravity hooks.json 格式 ──────────────────────────────────────────────
+//
+// agy reads global lifecycle hooks from `~/.gemini/config/hooks.json`; each
+// top-level key is a named hook (merged with the others — the user's, a
+// plugin's, another tool's):
+//   { "botmux": { "PreToolUse": [ { "matcher": "ask_question",
+//       "hooks": [ { "type": "command", "command": "…", "timeout": 90000 } ] } ] } }
+// `--settings` rejects a `hooks` key ("unknown setting"), so there is no
+// per-process scope: like Claude's settings.json hook, the global hook also
+// runs in standalone agy, where `botmux hook antigravity` finds no session and
+// prints nothing (agy then draws its own picker).
+//
+// agy differs from Claude in one way that shapes the command: a PreToolUse
+// handler that exits non-zero, prints invalid JSON or is killed at its timeout
+// FAILS the tool call (measured on 1.5.12). An uninstalled/moved botmux would
+// otherwise break ask_question in every agy session, so the command checks
+// its own files first; see antigravityHookCommand for why it then `exec`s.
+
+/** Our named hook in agy's hooks.json. */
+export const ANTIGRAVITY_HOOK_NAME = 'botmux';
+/** agy kills the handler at this many seconds and fails the tool call. Above
+ *  the hook client's own default ask wait (24h, cli.ts runHook), so the client
+ *  answers "nobody answered" before agy kills it. */
+const ANTIGRAVITY_HOOK_TIMEOUT_S = 90_000;
+
+/** POSIX `sh -c` command for `botmux hook antigravity`.
+ *
+ *  `exec`: agy gives up on a handler (Esc, a stopped turn, its timeout) by
+ *  SIGKILLing the process it started — only that one. Were the shell to stay
+ *  in between, the hook client would survive as an orphan still holding its
+ *  ask: the card would stay answerable and the next text in the thread would
+ *  be read as the answer to a question nobody waits for (seen on 1.5.12).
+ *
+ *  The checks first: with the runtime or the script gone (a moved checkout,
+ *  an uninstall) the command drains stdin and prints nothing — no decision,
+ *  agy opens its own picker — instead of failing every ask_question. */
+export function antigravityHookCommand(parts: { cmd: string; args: string[] }): string {
+  const checks = [`[ -x ${shellQuote(parts.cmd)} ]`,
+    ...parts.args.filter(arg => arg.startsWith('/')).map(arg => `[ -f ${shellQuote(arg)} ]`)];
+  const run = [parts.cmd, ...parts.args].map(arg => /^[A-Za-z0-9_-]+$/.test(arg) ? arg : shellQuote(arg)).join(' ');
+  return `if ${checks.join(' && ')}; then exec ${run}; fi; cat >/dev/null 2>&1 || :`;
+}
+
+function installAntigravityHooks(configPath: string, parts: { cmd: string; args: string[] }): void {
+  if (process.platform === 'win32') {
+    // agy runs hook commands through cmd.exe there; the guard above is POSIX
+    // sh, and a broken command would fail every ask_question.
+    logger.info(`[hook] Windows 上不安装 Antigravity ask hook（命令是 POSIX sh）→ ${configPath}`);
+    return;
+  }
+  // Never rebuild a file agy (or the user) owns from scratch: an unparseable
+  // one would lose every other named hook.
+  let existing: Record<string, unknown> = {};
+  if (existsSync(configPath)) {
+    let parsed: unknown;
+    try { parsed = JSON.parse(readFileSync(configPath, 'utf-8').replace(/^\uFEFF/, '')); } catch { parsed = undefined; }
+    if (!isRecord(parsed)) {
+      logger.warn(`[hook] ${configPath} 不是合法 JSON 对象，拒绝写入以免覆盖用户配置；Antigravity 提问不会转飞书卡片`);
+      return;
+    }
+    existing = parsed;
+  }
+  const previous = isRecord(existing[ANTIGRAVITY_HOOK_NAME]) ? existing[ANTIGRAVITY_HOOK_NAME] as Record<string, unknown> : {};
+  const spec: Record<string, unknown> = {
+    // An explicit `"enabled": false` on our hook is the user's choice.
+    ...(previous.enabled === false ? { enabled: false } : {}),
+    PreToolUse: [{
+      matcher: 'ask_question',
+      hooks: [{ type: 'command', command: antigravityHookCommand(parts), timeout: ANTIGRAVITY_HOOK_TIMEOUT_S }],
+    }],
+  };
+  const content = JSON.stringify({ ...existing, [ANTIGRAVITY_HOOK_NAME]: spec }, null, 2) + '\n';
+  const changed = writeIfChanged(configPath, content);
+  if (changed) {
+    logger.info(`[hook] 已写入 Antigravity ask_question hook → ${configPath}`);
+  } else {
+    logger.info(`[hook] Antigravity ask_question hook 已是最新，跳过写入 → ${configPath}`);
+  }
+}
+
 // ─── 主入口 ───────────────────────────────────────────────────────────────────
 
 /**
@@ -1102,6 +1236,10 @@ export function installHook(
         // ZCode has no ask-hook surface: the bridge records session identity and
         // submit receipts, which is what makes submit confirmation work at all.
         installZcodeHooks(configPath, zcodeSessionHookCommandParts());
+        break;
+      case 'antigravity-hooks':
+        // agy runs `sh -c` command strings: argv parts rendered with a guard.
+        installAntigravityHooks(configPath, hookCommandParts(cliId));
         break;
       default: {
         // TypeScript exhaustiveness（编译时保障，运行时防御）

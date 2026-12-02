@@ -1,7 +1,8 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { lstatSync } from 'node:fs';
+import { lstatSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { readSecureHostFileSync, withSecureHostParentSync } from '../platform/secure-host-file.js';
+import { isCoreOnlyProcess } from './runtime-mode.js';
 
 const DOMAIN = 'botmux.dispatch-report-binding.v1';
 
@@ -32,6 +33,8 @@ export interface DispatchReportBindingPayload {
   issuedAt: string;
   /** 单项目直投范围由来源宿主签发，执行端不能改写落点。 */
   reply?: { rootMessageId: string; sourceTurnId: string; reporterLarkAppId: string };
+  /** Owner of the dedicated cross-chat workstream, frozen at seed creation. */
+  taskOwner?: { openId: string; receivingAppId: string; receivingChatId: string; consentMessageId?: string };
   attachment?: DispatchReportAttachment;
 }
 
@@ -53,7 +56,7 @@ export function dispatchReportBindingSecretPath(
   dataDir: string,
   options: { coreOnly?: boolean } = {},
 ): string {
-  const coreOnly = options.coreOnly ?? process.env.BOTMUX_CORE_ONLY === '1';
+  const coreOnly = options.coreOnly ?? isCoreOnlyProcess();
   return coreOnly
     ? join(dataDir, '.dashboard-secret.report-binding')
     : join(dirname(dataDir), '.dashboard-secret.report-binding');
@@ -71,7 +74,7 @@ export function loadOrCreateDispatchReportBindingSecret(
   dataDir: string,
   options: { coreOnly?: boolean } = {},
 ): string {
-  const coreOnly = options.coreOnly ?? process.env.BOTMUX_CORE_ONLY === '1';
+  const coreOnly = options.coreOnly ?? isCoreOnlyProcess();
   const currentPath = dispatchReportBindingSecretPath(dataDir, { coreOnly });
   return withSecureHostParentSync(currentPath, (parent) => parent.withLeafLock(() => {
     const current = parent.readLeaf(256)?.trim();
@@ -118,7 +121,7 @@ export function loadOrCreateDispatchReportBindingSecret(
  * credentials. Returns undefined when absent or unreadable.
  */
 export function readDispatchReportBindingSecret(dataDir: string): string | undefined {
-  const coreOnly = process.env.BOTMUX_CORE_ONLY === '1';
+  const coreOnly = isCoreOnlyProcess();
   try {
     const secret = readSecureHostFileSync(
       dispatchReportBindingSecretPath(dataDir, { coreOnly }),
@@ -176,6 +179,7 @@ function canonicalPayload(input: {
   sourceName?: string;
   issuedAt?: string;
   reply?: DispatchReportBindingPayload['reply'];
+  taskOwner?: DispatchReportBindingPayload['taskOwner'];
   attachment?: DispatchReportAttachment;
 }): DispatchReportBindingPayload {
   const dispatchRoot = input.dispatchRoot.trim();
@@ -198,6 +202,14 @@ function canonicalPayload(input: {
   if (input.reply && (!validDispatchRoot(input.reply.rootMessageId)
     || !validDispatchRoot(input.reply.sourceTurnId) || !/^cli_[A-Za-z0-9_]+$/.test(input.reply.reporterLarkAppId)
     || !targetChatId || input.targetScope !== 'thread')) throw new Error('invalid dispatch reply target');
+  const owner = input.taskOwner;
+  if (owner !== undefined && (!owner || !/^ou_[A-Za-z0-9_-]{1,128}$/.test(owner.openId)
+      || !/^cli_[A-Za-z0-9_-]{1,128}$/.test(owner.receivingAppId)
+      || !/^oc_[A-Za-z0-9_-]{1,128}$/.test(owner.receivingChatId)
+      || (owner.consentMessageId !== undefined && !validDispatchRoot(owner.consentMessageId))
+      || !targetChatId || owner.receivingChatId === targetChatId || input.targetScope !== 'thread')) {
+    throw new Error('invalid dispatch task owner');
+  }
   return {
     domain: DOMAIN,
     dispatchRoot,
@@ -209,6 +221,8 @@ function canonicalPayload(input: {
     issuedAt,
     ...(input.reply ? { reply: { rootMessageId: input.reply.rootMessageId,
       sourceTurnId: input.reply.sourceTurnId, reporterLarkAppId: input.reply.reporterLarkAppId } } : {}),
+    ...(owner ? { taskOwner: { openId: owner.openId, receivingAppId: owner.receivingAppId, receivingChatId: owner.receivingChatId,
+      ...(owner.consentMessageId ? { consentMessageId: owner.consentMessageId } : {}) } } : {}),
     ...(input.attachment !== undefined ? { attachment: canonicalAttachment(input.attachment) } : {}),
   };
 }
@@ -254,6 +268,7 @@ export function verifyDispatchReportBinding(
       sourceName: typeof candidate.sourceName === 'string' ? candidate.sourceName : '',
       issuedAt: typeof candidate.issuedAt === 'string' ? candidate.issuedAt : '',
       ...(candidate.reply !== undefined ? { reply: candidate.reply as DispatchReportBindingPayload['reply'] } : {}),
+      ...(candidate.taskOwner !== undefined ? { taskOwner: candidate.taskOwner as DispatchReportBindingPayload['taskOwner'] } : {}),
       ...(candidate.attachment !== undefined
         ? { attachment: candidate.attachment as DispatchReportAttachment } : {}),
     });
@@ -289,4 +304,56 @@ export function resolveVerifiedDispatchReportTarget(input: {
     return { ok: false, error: 'dispatch_attachment_inactive' };
   }
   return { ok: true, binding };
+}
+
+/** 校验派单根是否持有指向当前调用方的有效回报绑定（含同 app 同群的 chat-scope 会话续接） */
+export function hasVerifiedDispatchReportBindingForCaller(input: {
+  registry: Record<string, unknown>;
+  secret: string;
+  dispatchRoot: string;
+  callerAppId: string;
+  callerSessionId: string;
+  callerChatId?: string;
+  callerScope?: 'thread' | 'chat';
+}): boolean {
+  const resolved = resolveVerifiedDispatchReportTarget({
+    registry: input.registry,
+    dispatchRoot: input.dispatchRoot,
+    secret: input.secret,
+  });
+  if (!resolved.ok) return false;
+  const { binding } = resolved;
+  if (binding.targetLarkAppId !== input.callerAppId) return false;
+  if (binding.targetSessionId === input.callerSessionId) return true;
+  return binding.targetScope === 'chat'
+    && input.callerScope === 'chat'
+    && !!binding.targetChatId
+    && binding.targetChatId === input.callerChatId;
+}
+
+/**
+ * Whether `dispatchRoot` is a registered dispatch in `<dataDir>/orchestrate-dispatch.json`.
+ *
+ * - `registered`: a binding signed with the fleet secret exists.
+ * - `unregistered`: the registry was read and has no entry for this root, or
+ *   only an unverifiable one (a forged/foreign entry does not make it a dispatch).
+ * - `unknown`: the registry exists but could not be read or parsed. Callers
+ *   deciding whether to keep a report protocol treat this like `registered`
+ *   so a real dispatch never loses its instructions.
+ */
+export function dispatchRootRegistration(input: {
+  dataDir: string;
+  dispatchRoot: string;
+  secret: string;
+}): 'registered' | 'unregistered' | 'unknown' {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(join(input.dataDir, 'orchestrate-dispatch.json'), 'utf8'));
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === 'ENOENT' ? 'unregistered' : 'unknown';
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return 'unknown';
+  return resolveVerifiedDispatchReportTarget({
+    registry: parsed as Record<string, unknown>, dispatchRoot: input.dispatchRoot, secret: input.secret,
+  }).ok ? 'registered' : 'unregistered';
 }

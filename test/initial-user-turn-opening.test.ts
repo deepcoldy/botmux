@@ -253,6 +253,7 @@ function openingExpectations(cliId: CliId, mode: 'prompt' | 'off' | 'global') {
 describe('empty-started session — first real business turn must use the new-topic opening', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    preflightMock.mockReturnValue(false);
     // Production forkWorker has a strict boolean contract: false is reserved
     // for an unaccepted fork. Keep the default fixture on the successful path
     // so orchestration that reads the return value does not misclassify an
@@ -274,6 +275,10 @@ describe('empty-started session — first real business turn must use the new-to
       larkAppId: APP,
       larkAppSecret: 's',
       cliId: 'codex',
+      // These cases tell the opening envelope from the follow-up one by the
+      // follow-up's <botmux_reminder>, which only send delivery injects; codex
+      // otherwise defaults to transcript (no reminder at all).
+      replyDelivery: 'send',
       allowedUsers: [OWNER],
       oncallChats: [{ chatId: CHAT, workingDir: '/tmp' }],
     });
@@ -365,7 +370,7 @@ describe('empty-started session — first real business turn must use the new-to
     expect(opening).not.toContain('启用按当前消息发起人身份注入授权');
   });
 
-  it('live resumed worker receives current Feishu emphasis guidance on its next turn', async () => {
+  it('live resumed Codex follow-up omits repeated <botmux_formatting> and <session_id> while keeping <botmux_reminder>', async () => {
     const anchor = 'om_live_resumed_emphasis_root';
     seedEmptyStarted(anchor, { hasHistory: true, pending: false, cliId: 'codex' });
 
@@ -376,10 +381,12 @@ describe('empty-started session — first real business turn must use the new-to
 
     const followUp = liveInputs()[0]!.content;
     expect(followUp).toContain('<botmux_reminder>');
-    expect(followUp).toContain(t('ai.followup.feishu_safe_emphasis', undefined, 'zh'));
+    expect(followUp).not.toContain('<botmux_formatting>');
+    expect(followUp).not.toContain('<session_id>');
+    expect(followUp).not.toContain(t('ai.followup.feishu_safe_emphasis', undefined, 'zh'));
   });
 
-  it('live resumed Claude hook receives current Feishu emphasis guidance in its sidecar', async () => {
+  it('live resumed Claude hook omits repeated <botmux_formatting> in its sidecar while keeping location and reminder', async () => {
     const anchor = 'om_live_resumed_hook_emphasis_root';
     const ds = seedEmptyStarted(anchor, { hasHistory: true, pending: false, cliId: 'claude-code' });
     ds.session.backendType = 'pty';
@@ -389,7 +396,6 @@ describe('empty-started session — first real business turn must use the new-to
       cliId: 'claude-code',
       allowedUsers: [OWNER],
       oncallChats: [{ chatId: CHAT, workingDir: '/tmp' }],
-      envelopeInjection: 'auto' as const,
     });
     bot.resolvedAllowedUsers = [OWNER];
     preflightMock.mockReturnValue(true);
@@ -409,10 +415,12 @@ describe('empty-started session — first real business turn must use the new-to
       prefixOf(followUp),
     );
     expect(envelope).toContain('<message_location message_id="om_live_resumed_hook_emphasis" placement="thread" root_message_id="om_live_resumed_hook_emphasis_root" />');
-    expect(envelope).toContain(t('ai.followup.feishu_safe_emphasis', undefined, 'zh'));
+    expect(envelope).toContain('<botmux_reminder>');
+    expect(envelope).not.toContain('<botmux_formatting>');
+    expect(envelope).not.toContain(t('ai.followup.feishu_safe_emphasis', undefined, 'zh'));
   });
 
-  it('live resumed transcript Claude hook receives format-only guidance in its sidecar', async () => {
+  it('live resumed transcript Claude hook omits same-chat <message_location>, <botmux_formatting>, and <botmux_reminder> from its sidecar', async () => {
     const anchor = 'om_live_resumed_transcript_hook_emphasis_root';
     const ds = seedEmptyStarted(anchor, { hasHistory: true, pending: false, cliId: 'claude-code' });
     ds.session.backendType = 'pty';
@@ -423,7 +431,6 @@ describe('empty-started session — first real business turn must use the new-to
       replyDelivery: 'transcript',
       allowedUsers: [OWNER],
       oncallChats: [{ chatId: CHAT, workingDir: '/tmp' }],
-      envelopeInjection: 'auto' as const,
     });
     bot.resolvedAllowedUsers = [OWNER];
     preflightMock.mockReturnValue(true);
@@ -442,9 +449,10 @@ describe('empty-started session — first real business turn must use the new-to
       fingerprintPromptText(followUp),
       prefixOf(followUp),
     );
-    expect(envelope).toContain('<message_location message_id="om_live_resumed_transcript_hook_emphasis" placement="thread" root_message_id="om_live_resumed_transcript_hook_emphasis_root" />');
-    expect(envelope).toContain('<botmux_formatting>');
-    expect(envelope).toContain(t('ai.followup.feishu_safe_emphasis', undefined, 'zh'));
+    expect(envelope).toContain('<sender ');
+    expect(envelope).not.toContain('<message_location');
+    expect(envelope).not.toContain('<botmux_formatting>');
+    expect(envelope).not.toContain('<botmux_reminder>');
     expect(envelope).not.toContain('botmux send');
     expect(envelope).not.toContain('BOTMUX_NOTHING_TO_SEND');
   });
@@ -648,7 +656,6 @@ describe('empty-started session — first real business turn must use the new-to
       cliId: 'claude-code',
       allowedUsers: [OWNER],
       oncallChats: [{ chatId: CHAT, workingDir: '/tmp' }],
-      envelopeInjection: 'auto' as const,
     });
     bot.resolvedAllowedUsers = [OWNER];
     bot.botName = 'TestBot';
@@ -1012,6 +1019,7 @@ describe('computeCodexAppSteerable — fail-closed positive-human gate (R7-B1)',
     messageListener: false,
     vcMeetingReceiver: false,
     vcMeetingImTurnOrigin: false,
+    crossChatFollowUp: false,
   };
 
   it('authorizes ONLY a positive human sender with no special semantics', () => {
@@ -1028,7 +1036,7 @@ describe('computeCodexAppSteerable — fail-closed positive-human gate (R7-B1)',
   it('each special-source fact independently forces serial', () => {
     for (const key of [
       'adopted', 'isForeignBot', 'isBotSenderType', 'substituteTrigger',
-      'controlRewrite', 'messageListener', 'vcMeetingReceiver', 'vcMeetingImTurnOrigin',
+      'controlRewrite', 'messageListener', 'vcMeetingReceiver', 'vcMeetingImTurnOrigin', 'crossChatFollowUp',
     ] as const) {
       expect(computeCodexAppSteerable({ ...humanFacts, [key]: true })).toBe(false);
     }

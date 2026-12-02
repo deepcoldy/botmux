@@ -1,18 +1,31 @@
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { historyReadFilterArgs } from '../core/history-read-options.js';
 import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
   lstatSync,
+  openSync,
   readFileSync,
+  readSync,
   realpathSync,
 } from 'node:fs';
-import { basename, join, sep } from 'node:path';
+import { attachmentsRoot } from '../core/attachment-path.js';
+import { basename, relative, sep } from 'node:path';
 import {
   botmuxCliInvocation,
   buildRelayHostEnv,
 } from '../adapters/backend/sandbox.js';
 import {
   MAX_REMOTE_RUNNER_SESSION_TOOL_ATTACHMENT_BYTES,
+  MAX_REMOTE_RUNNER_SESSION_TOOL_FILE_ATTACHMENT_BYTES,
+  MAX_REMOTE_RUNNER_SESSION_TOOL_FILE_ATTACHMENTS_TOTAL_BYTES,
   MAX_REMOTE_RUNNER_SESSION_TOOL_TEXT_BYTES,
   type RemoteRunnerSessionToolAttachment,
+  type RemoteRunnerSessionToolHostCapabilities,
+  type RemoteRunnerSessionToolHostFileAttachment,
+  type RemoteRunnerSessionToolInlineAttachment,
   type RemoteRunnerSessionToolRequest,
   type RemoteRunnerSessionToolResult,
 } from '../adapters/backend/remote-runner-protocol.js';
@@ -44,6 +57,31 @@ export interface RemoteRunnerSessionToolHostContext {
   env?: NodeJS.ProcessEnv;
   cliPath?: string;
   timeoutMs?: number;
+  /** Total quoted-attachment budget. Defaults to the remote-runner wire limit;
+   *  the local sandbox relay (outbox) passes a larger one. */
+  maxAttachmentBytes?: number;
+  /** Defaults to `inline` (base64 inside the result line). */
+  attachmentTransfer?: RemoteRunnerSessionToolHostCapabilities['attachmentTransfer'];
+}
+
+function fileSha256(path: string, expected: { dev: number; ino: number }): string {
+  const digest = createHash('sha256');
+  const buffer = Buffer.allocUnsafe(1024 * 1024);
+  const fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.dev !== expected.dev || st.ino !== expected.ino) {
+      throw new Error('quoted attachment changed while it was being read');
+    }
+    for (;;) {
+      const read = readSync(fd, buffer, 0, buffer.length, null);
+      if (read === 0) break;
+      digest.update(buffer.subarray(0, read));
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return digest.digest('hex');
 }
 
 function boundedDiagnostic(value: string, fallback: string): string {
@@ -54,7 +92,7 @@ function boundedDiagnostic(value: string, fallback: string): string {
 export function remoteRunnerSessionToolArgs(
   request: RemoteRunnerSessionToolRequest,
   sessionId: string,
-  chatId: string,
+  chatId?: string,
 ): string[] {
   switch (request.tool) {
     case 'history':
@@ -62,7 +100,8 @@ export function remoteRunnerSessionToolArgs(
         'history',
         ...(request.limit !== undefined ? ['--limit', String(request.limit)] : []),
         ...(request.scope ? ['--scope', request.scope] : []),
-        ...(request.withCardJson ? ['--with-card-json'] : []),
+        ...(request.chatId ? [`--chat-id=${request.chatId}`] : []),
+        ...historyReadFilterArgs(request),
         '--session-id', sessionId,
       ];
     case 'quoted':
@@ -70,6 +109,7 @@ export function remoteRunnerSessionToolArgs(
         'quoted', request.messageId,
         '--remote-runner-session-tool',
         ...(request.raw ? ['--raw'] : []),
+        ...(request.download === false ? ['--no-download'] : []),
         '--session-id', sessionId,
       ];
     case 'bots.list':
@@ -84,7 +124,9 @@ export function remoteRunnerSessionToolArgs(
       return ['skill', 'resources', request.name];
     case 'schedule.list':
       return [
-        'schedule', 'list', '--chat-id', chatId, '--remote-runner-session-tool',
+        'schedule', 'list',
+        ...(chatId ? ['--chat-id', chatId] : []),
+        '--remote-runner-session-tool',
       ];
     case 'schedule.add': {
       const position = request.position ?? 'top-level';
@@ -92,7 +134,9 @@ export function remoteRunnerSessionToolArgs(
         'schedule', 'add', `--schedule=${request.schedule}`,
         `--prompt=${request.prompt}`,
         ...(request.name ? [`--name=${request.name}`] : []),
+        ...(request.chatId ? [`--chat-id=${request.chatId}`] : []),
         position === 'topic' ? '--topic' : position === 'new-topic' ? '--new-topic' : '--top-level',
+        ...(request.bindSession ? ['--bind-session'] : []),
         ...(request.followActive ? ['--follow-active'] : []),
         ...(request.topicTitle ? [`--topic-title=${request.topicTitle}`] : []),
         ...(request.silent ? ['--silent'] : []),
@@ -108,6 +152,12 @@ export function remoteRunnerSessionToolArgs(
         'schedule', 'update', request.taskId,
         ...(request.schedule !== undefined ? [`--schedule=${request.schedule}`] : []),
         ...(request.prompt !== undefined ? [`--prompt=${request.prompt}`] : []),
+        ...(request.name !== undefined ? [`--name=${request.name}`] : []),
+        ...(request.chatId !== undefined ? [`--chat-id=${request.chatId}`] : []),
+        ...(request.model !== undefined
+          ? [`--model=${request.model === null ? 'none' : request.model}`]
+          : []),
+        ...(request.silent === true ? ['--silent'] : request.silent === false ? ['--no-silent'] : []),
         ...(request.calendar !== undefined
           ? [`--calendar=${request.calendar === null ? 'none' : request.calendar}`]
           : []),
@@ -128,8 +178,42 @@ export function remoteRunnerSessionToolArgs(
 export function quotedAttachments(
   stdout: string,
   env: NodeJS.ProcessEnv,
-  maxAttachmentBytes = MAX_REMOTE_RUNNER_SESSION_TOOL_ATTACHMENT_BYTES,
+  maxAttachmentBytes?: number,
+  transfer?: 'inline',
+  softOverflow?: boolean,
+): { stdout: string; attachments?: RemoteRunnerSessionToolInlineAttachment[] };
+export function quotedAttachments(
+  stdout: string,
+  env: NodeJS.ProcessEnv,
+  maxAttachmentBytes: number | undefined,
+  transfer: 'host_file',
+  softOverflow?: boolean,
+): { stdout: string; attachments?: RemoteRunnerSessionToolHostFileAttachment[] };
+export function quotedAttachments(
+  stdout: string,
+  env: NodeJS.ProcessEnv,
+  maxAttachmentBytes?: number,
+  transfer?: RemoteRunnerSessionToolHostCapabilities['attachmentTransfer'],
+  softOverflow?: boolean,
+): { stdout: string; attachments?: RemoteRunnerSessionToolAttachment[] };
+export function quotedAttachments(
+  stdout: string,
+  env: NodeJS.ProcessEnv,
+  maxAttachmentBytes?: number,
+  transfer: RemoteRunnerSessionToolHostCapabilities['attachmentTransfer'] = 'inline',
+  softOverflow = false,
 ): { stdout: string; attachments?: RemoteRunnerSessionToolAttachment[] } {
+  const hostFile = transfer === 'host_file';
+  const perAttachmentLimit = maxAttachmentBytes !== undefined
+    ? maxAttachmentBytes
+    : hostFile
+      ? MAX_REMOTE_RUNNER_SESSION_TOOL_FILE_ATTACHMENT_BYTES
+      : MAX_REMOTE_RUNNER_SESSION_TOOL_ATTACHMENT_BYTES;
+  const totalLimit = maxAttachmentBytes !== undefined
+    ? maxAttachmentBytes
+    : hostFile
+      ? MAX_REMOTE_RUNNER_SESSION_TOOL_FILE_ATTACHMENTS_TOTAL_BYTES
+      : MAX_REMOTE_RUNNER_SESSION_TOOL_ATTACHMENT_BYTES;
   let parsed: unknown;
   try {
     parsed = JSON.parse(stdout);
@@ -160,7 +244,7 @@ export function quotedAttachments(
 
   const dataDir = env.SESSION_DATA_DIR?.trim();
   if (!dataDir) throw new Error('SESSION_DATA_DIR is unavailable for quoted attachments');
-  const attachmentRootInput = join(dataDir, 'attachments');
+  const attachmentRootInput = attachmentsRoot(env, dataDir);
   const attachmentRootInfo = lstatSync(attachmentRootInput);
   if (attachmentRootInfo.isSymbolicLink() || !attachmentRootInfo.isDirectory()) {
     throw new Error('BotMux attachment root is unsafe');
@@ -171,7 +255,7 @@ export function quotedAttachments(
   let totalBytes = 0;
   let placeholderIndex = 0;
 
-  const transfer = (raw: unknown): void => {
+  const transferOne = (raw: unknown): void => {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
       throw new Error('quoted returned an invalid attachment');
     }
@@ -188,30 +272,51 @@ export function quotedAttachments(
         || (resolved !== attachmentRoot && !resolved.startsWith(attachmentPrefix))) {
       throw new Error('quoted attachment escaped the BotMux attachment root');
     }
-    totalBytes += info.size;
-    if (totalBytes > maxAttachmentBytes) {
-      throw new QuotedAttachmentLimitError(totalBytes, maxAttachmentBytes);
+    if (info.size > perAttachmentLimit || totalBytes + info.size > totalLimit) {
+      if (!softOverflow) {
+        throw new QuotedAttachmentLimitError(totalBytes + info.size, totalLimit);
+      }
+      // Keep the quoted text and attachments that fit. Failing the whole call
+      // would hide the message body too; mark only the oversized item.
+      delete item.path;
+      item.unavailable = 'exceeds_remote_transfer_limit';
+      item.sizeBytes = info.size;
+      item.transferLimitBytes = info.size > perAttachmentLimit ? perAttachmentLimit : totalLimit;
+      return;
     }
+    totalBytes += info.size;
     const placeholder = `botmux-session-tool://attachment/${placeholderIndex++}`;
     item.path = placeholder;
-    transferred.push({
+    const base = {
       placeholder,
       name,
       type,
       ...(typeof item.mimeType === 'string' && item.mimeType.length <= 256
         ? { mimeType: item.mimeType }
         : {}),
-      dataBase64: readFileSync(resolved).toString('base64'),
-    });
+    } as const;
+    transferred.push(hostFile
+      ? {
+          ...base,
+          hostFile: {
+            path: relative(attachmentRoot, resolved).split(sep).join('/'),
+            sizeBytes: info.size,
+            sha256: fileSha256(resolved, info),
+          },
+        }
+      : {
+          ...base,
+          dataBase64: readVerifiedFile(resolved, info).toString('base64'),
+        });
   };
 
   for (const holder of holders) {
-    for (const item of holder.attachments as unknown[]) transfer(item);
+    for (const item of holder.attachments as unknown[]) transferOne(item);
   }
 
   return {
     stdout: `${JSON.stringify(root, null, 2)}\n`,
-    attachments: transferred,
+    ...(transferred.length > 0 ? { attachments: transferred } : {}),
   };
 }
 
@@ -230,6 +335,7 @@ export async function runRemoteRunnerSessionTool(
   ];
   const env = buildRelayHostEnv(context.env ?? process.env);
   env.BOTMUX_HOST_RELAY_AUTHORIZED = '1';
+  env.BOTMUX_REMOTE_RUNNER_SESSION_TOOL = '1';
   env.BOTMUX_SESSION_ID = context.sessionId;
   env.BOTMUX_TURN_ID = context.turnId;
   env.BOTMUX_CHAT_ID = context.chatId;
@@ -320,7 +426,13 @@ export async function runRemoteRunnerSessionTool(
       }
       try {
         const packaged = request.tool === 'quoted'
-          ? quotedAttachments(stdout, env)
+          ? quotedAttachments(
+              stdout,
+              env,
+              context.maxAttachmentBytes,
+              context.attachmentTransfer,
+              context.maxAttachmentBytes === undefined,
+            )
           : { stdout };
         finish({
           outcome: 'completed',
@@ -343,4 +455,17 @@ export async function runRemoteRunnerSessionTool(
       }
     });
   });
+}
+
+/** Read the file that was validated, not whatever the path names now: open
+ *  without following a symlink and require the same inode. */
+export function readVerifiedFile(path: string, expected: { dev: number; ino: number }): Buffer {
+  const fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.dev !== expected.dev || st.ino !== expected.ino) {
+      throw new Error('quoted attachment changed while it was being read');
+    }
+    return readFileSync(fd);
+  } finally { closeSync(fd); }
 }

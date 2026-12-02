@@ -1,6 +1,6 @@
 import { guardSessionDirectoryWrites, reserveManagedDirectories } from './managed-directory-retention.js';
 import { resolveCodexProfileHome } from './codex-profiles.js';
-import { sessionContractStore } from './session-contract-store.js';
+import { isContractOnlyDatabase, sessionContractStore } from './session-contract-store.js';
 import { sessionContractsEnabled, type ControlKind } from './session-contract.js';
 import { readFileSync, mkdirSync, existsSync, renameSync, readdirSync, unlinkSync, copyFileSync, realpathSync } from 'node:fs';
 import { join, dirname, basename, resolve, relative, isAbsolute } from 'node:path';
@@ -20,9 +20,11 @@ import { getSessionTokenUsage } from '../core/cost-calculator.js';
 import { deleteFrozenCards } from './frozen-card-store.js';
 import { removePromptContextDir } from './prompt-context-store.js';
 import { removeStatuslineDir } from './statusline-snapshot.js';
+import { crossChatFollowThreadPath } from './cross-chat-follow-thread-store.js';
 import { removePaneLaunchDir } from '../adapters/backend/pane-launch.js';
 import { removeCodexModelLaunchReceipt } from './codex-model-selection.js';
 import { removeSessionSkillRuntime } from '../core/skills/snapshot.js';
+import { cleanupSessionTurns, resumeSessionTurns } from './session-turns.js';
 import {
   applySessionRowCommand,
   type HostSessionCommand,
@@ -2180,7 +2182,7 @@ export function persistActiveRemoteLineagesExactBatch(
  *  the serialized row identical skips the write — the daemon fires several
  *  updateSession() calls per inbound message (activity bump, pid, stream-card
  *  state, …) and many of them change nothing. */
-function persistRow(session: Session, modelPinWrite = false, executionCapacityWrite = false): void {
+function persistRow(session: Session, modelPinWrite = false, executionCapacityWrite = false, sharedThreadOpeningWrite = false): void {
   if (loadFailure) throw new SessionStoreUnavailableError(loadFailure);
   if (!ownStore) {
     throw new SessionStoreUnavailableError(
@@ -2193,6 +2195,17 @@ function persistRow(session: Session, modelPinWrite = false, executionCapacityWr
   const existing = ownStore.selectRow.get(session.sessionId) as { row: string } | undefined;
   if (existing) {
     const durable = JSON.parse(existing.row) as Session;
+    if (durable.bytecloudBrokerStrict) session = { ...session, bytecloudBrokerStrict: true };
+    if (durable.bytecloudBrokerColdStart) session = { ...session, bytecloudBrokerColdStart: true };
+    // Late metadata must not rewind creation or erase a received identity.
+    const opening = durable.sharedThreadOpening;
+    if (opening?.phase && !sharedThreadOpeningWrite) {
+      session = { ...session, sharedThreadOpening: opening };
+    }
+    if (opening?.threadId && durable.existingAppServerEndpoint && !session.existingAppServerEndpoint) {
+      session = { ...session, cliSessionId: durable.cliSessionId,
+        existingAppServerEndpoint: durable.existingAppServerEndpoint };
+    }
     // Only explicit pin writers may change intent. Late metadata copies cannot
     // resurrect a cleared pin or erase a newer choice.
     if (!modelPinWrite) session = { ...session, modelPin: durable.modelPin };
@@ -2295,7 +2308,20 @@ function creatorBirthWithinTransaction(facts?: CreatorBirthFacts, declaration?: 
 }
 
 /** Freeze one existing birth without changing execution token/input/worker. */
+/** Freeze one existing birth without changing execution token/input/worker.
+ * When invoked inside a capacity housekeeping batch, the outer mutateExecutionCapacity
+ * already holds an open BEGIN IMMEDIATE on this connection; opening
+ * mutateOwnedSessionsAtomically's own transaction would fail with
+ * "cannot start a transaction within a transaction" and kill every drain tick.
+ * Assign the legacy birth on the batch's snapshot row in-transaction instead; the
+ * outer commit persists the row together with the capacity projection. */
 export function freezeLegacySessionCreatorBirth(sessionId: string): CreatorBirth {
+  if (executionCapacityBatch) {
+    const batchRow = executionCapacityBatch.rows.get(sessionId);
+    if (!batchRow) throw new Error(`legacy birth freeze: capacity batch row missing for ${sessionId}`);
+    batchRow.creatorBirth ??= creatorBirthWithinTransaction(undefined, undefined, true);
+    return batchRow.creatorBirth;
+  }
   const result = mutateOwnedSessionsAtomically([sessionId], rows => {
     const row = rows.get(sessionId)!;
     row.creatorBirth ??= creatorBirthWithinTransaction(undefined, undefined, true);
@@ -2476,6 +2502,11 @@ function buildNewSession(
   if ((intent.freezeCreator || intent.creatorFacts || intent.creatorBirth || intent.source)
     && resolveExecutionConcurrencyPolicy(readGlobalConfig().executionConcurrency, bot?.executionConcurrency).enabled) {
     session.creatorBirth = creatorBirthWithinTransaction(intent.creatorFacts, intent.creatorBirth, false, intent.creatorBirthAlarm);
+  }
+  if (!intent.inherit && source === 'ordinary-feishu' && bot?.cliId === 'codex'
+    && bot.existingAppServer?.newTopics === 'create') {
+    session.cliId = 'codex';
+    session.sharedThreadOpening = { endpoint: bot.existingAppServer.endpoint };
   }
   if (source !== 'external' && isCodexServiceTierCliId(bot?.cliId)) {
     session.serviceTier = bot?.serviceTier ?? 'inherit';
@@ -2688,15 +2719,25 @@ function findInOtherFiles(sessionId: string): Session | undefined {
 
 export function cleanupSessionBridgeSendMarkersNow(sessionId: string): void {
   try { unlinkSync(join(config.session.dataDir, 'turn-sends', `${sessionId}.jsonl`)); } catch { /* absent/best effort */ }
+  try { unlinkSync(crossChatFollowThreadPath(config.session.dataDir, sessionId)); } catch { /* absent/best effort */ }
 }
 
 export function cleanupSessionBridgeSendMarkers(sessionId: string): void {
   const fence = bridgeMarkerCleanupFences.get(sessionId);
   if (fence) {
-    void fence.then(
-      () => cleanupSessionBridgeSendMarkersNow(sessionId),
-      () => cleanupSessionBridgeSendMarkersNow(sessionId),
-    );
+    const expectedEpoch = getOwnedSession(sessionId)?.followThreadEpoch;
+    const cleanupIfLifecycleUnchanged = () => {
+      try {
+        const current = getOwnedSession(sessionId);
+        // A close fence belongs to the lifecycle that created it. If resume or
+        // another close has moved the session forward, its cleanup must not
+        // delete the new lifecycle's host binding.
+        if (current?.status === 'closed' && current.followThreadEpoch === expectedEpoch) {
+          cleanupSessionBridgeSendMarkersNow(sessionId);
+        }
+      } catch { /* an unreadable lifecycle is not proof it is safe to delete */ }
+    };
+    void fence.then(cleanupIfLifecycleUnchanged, cleanupIfLifecycleUnchanged);
     return;
   }
   cleanupSessionBridgeSendMarkersNow(sessionId);
@@ -3070,6 +3111,7 @@ export function closeSession(
       ...(opts.clearRiffParentTaskId ? { clearRiffParentTaskId: true } : {}),
     }, { now: new Date() });
     if (applied.outcome === 'applied') {
+      next.followThreadEpoch = randomUUID();
       commitContractLifecycle(basis, 'close', () => {
         const latest = ownStore?.selectRow.get(sessionId) as { row: string } | undefined;
         const closed = latest ? JSON.parse(latest.row) as Session : undefined;
@@ -3094,6 +3136,11 @@ export function closeSession(
     // user-visible, so workerless/forced closes must apply the same cleanup;
     // otherwise closed sessions retain private reply text indefinitely.
     if (opts.cleanupBridgeMarkers !== false) cleanupSessionBridgeSendMarkers(sessionId);
+    try {
+      cleanupSessionTurns(config.session.dataDir, sessionId);
+    } catch {
+      logger.warn('Failed to clean structured session turns');
+    }
     // #794: per-turn hook sidecar 与 turn-sends 同生命周期，关会话一并清掉，
     // 否则 prompt-ctx/<sid>/ 成为孤儿目录（24h TTL 兜底但 daemon 长命会累积）。
     removePromptContextDir(sessionId);
@@ -3139,6 +3186,7 @@ export function reactivateClosedSession(
   // starts a new lifecycle, so the previous close-time token snapshot must not
   // survive into the active row or the next close.
   const next: Session = { ...session };
+  if (next.followThreadEpoch === undefined) next.followThreadEpoch = randomUUID();
   next.status = 'active';
   next.closedAt = undefined;
   next.userClosedAt = undefined;
@@ -3153,6 +3201,8 @@ export function reactivateClosedSession(
   next.queuedActivationPending = undefined;
   next.queuedActivationToken = undefined;
   next.queuedActivationInput = undefined;
+  next.queuedActivationRawInput = undefined;
+  next.queuedActivationRawTurnId = undefined;
   next.queuedActivationTurnId = undefined;
   next.queuedActivationDispatchAttempt = undefined;
   next.queuedActivationResume = undefined;
@@ -3165,6 +3215,11 @@ export function reactivateClosedSession(
   next.mojoCloseJournal = undefined;
   next.tokenUsage = undefined;
 
+  try {
+    resumeSessionTurns(config.session.dataDir, sessionId);
+  } catch {
+    logger.warn('Failed to reset structured session turns on reactivation');
+  }
   commitContractLifecycle(session, 'resume', () => persistRow(next));
   const committed = ownStore?.selectRow.get(sessionId) as { row: string } | undefined;
   Object.assign(session, next, committed ? JSON.parse(committed.row) : {});
@@ -3370,7 +3425,13 @@ export function mutateExecutionCapacity<T>(
   // existing exact mutation writers and are not overwritten from this snapshot.
   for (const [id, row] of changed) {
     const cached = sessions.get(id);
-    if (cached) cached.executionCapacity = structuredClone(row.executionCapacity);
+    if (cached) {
+      cached.executionCapacity = structuredClone(row.executionCapacity);
+      // A housekeeping batch may grandfather-freeze a legacy creatorBirth on the
+      // row inside the transaction; publish that durable identity to the live
+      // cached session too so the next admission does not re-freeze it.
+      if (row.creatorBirth && !cached.creatorBirth) cached.creatorBirth = structuredClone(row.creatorBirth);
+    }
   }
   return result;
 }
@@ -3402,6 +3463,8 @@ export function mutateOwnedSessionsAtomically<T>(
     nonblocking?: boolean;
     /** Explicit pin writer, never ordinary metadata. */
     modelPinWrite?: true;
+    /** Creation checkpoints are changed only from fresh transactional rows. */
+    sharedThreadOpeningWrite?: true;
   } = {},
 ): { result: T; rows: Map<string, Session> } {
   loadForWrite();
@@ -3422,7 +3485,7 @@ export function mutateOwnedSessionsAtomically<T>(
       fresh.set(sessionId, structuredClone(JSON.parse(hit.row) as Session));
     }
     result = mutate(fresh);
-    for (const row of fresh.values()) persistRow(row, options.modelPinWrite);
+    for (const row of fresh.values()) persistRow(row, options.modelPinWrite, false, options.sharedThreadOpeningWrite);
   });
   for (const [sessionId, row] of fresh) {
     const cached = sessions.get(sessionId);
@@ -4335,8 +4398,8 @@ const PRINCIPAL_LANE_RUNTIME_KEYS = [
   'codexProfile', 'codexProfileHome', 'cliConfigDir', 'wrapperCli', 'agentFrozen', 'model', 'modelPin', 'reasoningEffort', 'modelBackendVariant',
   'backendType', 'mojoIdentity', 'mojoIdentityHostDefault',
   'sandbox', 'sandboxPaths', 'sandboxHidePaths',
-  'sandboxReadonlyPaths', 'sandboxNetwork', 'sandboxNetworkPolicy',
-  'protectedHttpEgressPolicy',
+  'sandboxReadonlyPaths', 'sandboxNetwork', 'sandboxNetworkPolicy', 'sandboxWithholdBotSecret', 'protectedResults',
+  'protectedHttpEgressPolicy', 'bytecloudBrokerStrict', 'bytecloudBrokerColdStart',
 ] as const satisfies readonly (keyof Session)[];
 
 function copyPrincipalLaneRuntimeConfig(source: Session, target: Session): void {
@@ -6491,6 +6554,16 @@ export function listActiveSessionIdsAcrossStores(
   for (const ref of refs) {
     const db = openDbForRead(ref.path);
     try {
+      const tables = new Set((db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[])
+        .map(table => table.name));
+      if (!tables.has('sessions') && isContractOnlyDatabase(db)) {
+        const known = (opts.knownAppIds ?? (() => knownBotAppIds({ dataDir, strict: true })))();
+        // Contract-store probes can leave their namespace under session-stores.
+        // Only an unregistered, positively recognized non-session store is
+        // absent from the inventory. A configured bot's missing table still
+        // fails closed, as do corrupt or unknown database formats.
+        if (!known.has(ref.appId)) continue;
+      }
       const rows = db.prepare("SELECT session_id FROM sessions WHERE status = 'active'").all() as { session_id: string }[];
       for (const r of rows) ids.add(r.session_id);
     } finally {

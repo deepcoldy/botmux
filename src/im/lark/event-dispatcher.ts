@@ -1,3 +1,4 @@
+import { redactProtectedLarkEvent } from './protected-event.js';
 import { OwnerGroupFollowStore } from '../../services/owner-group-follow-store.js';
 import { canInviterTalkToMeeting } from '../../services/vc-meeting-inviter-access.js';
 /**
@@ -13,9 +14,11 @@ import { startLarkConnection, type LarkConnection } from './transport/connection
 import { getBot, getAllBots, getBotOpenId, findOncallChat, getOwnerOpenId, loadBotConfigs, loadBotConfigsCached, vcMeetingAgentConfigActive, type BotConfig, type BotState, type SubstituteModeConfig } from '../../bot-registry.js';
 import { botHasConfiguredAllowlist } from '../../core/bot-allowlist.js';
 import { config, isVcMeetingAgentGloballyEnabled, vcMeetingAgentGlobalListenerBotAppId } from '../../config.js';
-import { getChatInfo, getChatMode, getChatModeStrict, getCachedChatMode, getChatName, getUserProfile, getMessageDetail, listChatMessagesUntil, resolveSiblingBotBySenderOpenId, resolveUnionIdFromOpenId, resolveUnionIdFromOpenIdStrict, replyMessage, sendUserMessage, isHumanOpenId, updateMessage } from './client.js';
+import { getChatInfo, findCurrentChatUserMembers, getChatMode, getChatModeStrict, getCachedChatMode, getChatName, getUserProfile, getMessageDetail, listChatMessagesUntil, resolveSiblingBotBySenderOpenId, resolveUnionIdFromOpenId, resolveUnionIdFromOpenIdStrict, replyMessage, sendUserMessage, sendUserMessageReceipt, forwardMessageReceipt, isHumanOpenId, updateInteractiveCardByToken, updateMessage } from './client.js';
+import * as larkClient from './client.js';
+import type { SubtopicMentionlessHandoff } from '../../services/subtopic-mentionless-handoff.js';
 import { listChats, type ChatBrief } from '../../services/groups-store.js';
-import { classifyLarkError } from './error-classify.js';
+import { classifyLarkError, extractLarkErrorShape } from './error-classify.js';
 import { ListenerCircuitBreaker } from '../../services/listener-circuit-breaker.js';
 import { messageListenerTaskAnchor } from '../../core/message-listener-silence.js';
 import { logger } from '../../utils/logger.js';
@@ -28,19 +31,23 @@ import { commandSpec, isBuiltinMentionlessInvocation } from '../../core/command-
 import { isTopicHeader, parseTopicHeader } from '../../core/topic-header.js';
 import { commandTriggerArgs, matchCommandTrigger, type CommandTriggerMatch } from '../../services/command-trigger.js';
 import { shouldAutoStartOnNewTopic } from '../../core/auto-start.js';
-import { stripBotMentions, stripLeadingMentions, mentionOpenId, mentionAppId, extractMentionIdentities, messageMentionsBot, resolveNonsupportMessage, daemonCommandLanePreview, type MentionIdentity } from './message-parser.js';
+import { observeSecretaryV2OwnerMessage, tryHandleSecretaryV2Command } from '../../secretary-v2/command.js';
+import { stripBotMentions, stripLeadingMentions, mentionOpenId, mentionAppId, extractMentionIdentities, extractResources, messageMentionsBot, resolveNonsupportMessage, daemonCommandLanePreview, unwrapParagraphWrappedText, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, type MentionIdentity } from './message-parser.js';
 import { reportMentionDrop, type MentionDropReason } from './mention-drop-telemetry.js';
 import { matchesSubstituteKeywords } from '../../services/substitute-keywords.js';
 import { emitHookEvent, runGroupJoinCommand } from '../../services/hook-runner.js';
+import { isTraeLoginCallbackEvent } from '../../services/trae-login-message.js';
 import { commandPrecedesMentions, isCommandTargetOnly } from './mention-targets.js';
 import { recordObservedBots, listObservedBots } from '../../services/observed-bots-store.js';
 import { isTeamBot, recordTeamBot } from '../../services/team-bots-store.js';
 import { isPlatformTeamBotTrustedBy, isPlatformHallChat, isPlatformTeamMember, isTeamGroupChatFor, isLegacyTeamGroupChat } from '../../services/platform-team-store.js';
 import { getBotUnionId, recordBotUnionId, recordBotUnionIdFromMentions } from '../../services/bot-union-ids-store.js';
 import { readBotAdminUnions } from '../../services/bot-admin-unions-store.js';
+import { trustsFederatedSameOwnerBot } from '../../services/federated-bot-trust.js';
 import { isStewardSilentJoin } from '../../services/steward-auto-join.js';
 import { docWatchAnchor, getDocSubscription, putDocSubscription, removeDocSubscription, listAllDocSubscriptions, recordDocWatchActivity, setDocTitle, settleDocCommentWsDelivery, type DocSubscription, type DocWatchOutcome } from '../../services/doc-subs-store.js';
 import { wasPendingReviewNotified, markPendingReviewNotified } from '../../services/under-review-notify-store.js';
+import { beginVcScopeObservation, notifyVcMissingScopesOnce } from '../../services/vc-scope-notify-store.js';
 import { getDocComment, isBotAuthoredReply, hasBotSentinel, commentTriggerAllowed, fetchDocTitle, BOT_REPLY_SENTINEL, addCommentReactionChecked } from './doc-comment.js';
 import {
   BOTMUX_REQUIRED_SCOPES,
@@ -52,8 +59,13 @@ import {
   VC_MEETING_REALTIME_VOICE_SCOPES,
   buildEventSubDeepLink,
   buildScopeDeepLink,
+  type RequiredScope,
 } from '../../setup/verify-permissions.js';
-import { automateOpenPlatformSetup, MESSAGE_UPDATED_EVENT, MESSAGE_RECALLED_EVENT, CHAT_DISBANDED_EVENT, ensureAppEventSubscriptions, probeVcMeetingEventSubscription, readDefaultScopeManifest, filterScopeManifest, inspectUnderReviewConfigHints } from '../../setup/open-platform-automation.js';
+import { buildApprovalConsoleUrl, type ApprovalDeferredScopeBuckets, type DeferredApprovalScope } from '../../setup/approval-scope-resolver.js';
+import { approvalAutomationOptionsForBot, mergeApprovalDeferredScopeBuckets, persistNewApprovalDeferredScopes } from '../../services/approval-deferred-scopes-store.js';
+import { automateOpenPlatformSetup, withOpenPlatformAppLock, MESSAGE_UPDATED_EVENT, MESSAGE_RECALLED_EVENT, CHAT_DISBANDED_EVENT, ensureAppEventSubscriptions, probeVcMeetingEventSubscription, readDefaultScopeManifest, filterScopeManifest, inspectUnderReviewConfigHints } from '../../setup/open-platform-automation.js';
+import { tryRegisterApp } from '../../setup/register-app.js';
+import { describeMissingScopes, diffScopeBuckets, readRegistrationScopes, registrationScopeBuckets, scopeBucketCount } from '../../setup/registration-manifest.js';
 import { type Brand, larkHosts, normalizeBrand } from './lark-hosts.js';
 import { isGrantTargetOnly, tryHandleGrantCommand } from './grant-command.js';
 import { applyDelegatedGrants } from './delegated-grant.js';
@@ -62,8 +74,8 @@ import { autoInviteOwnerOnGroupJoin } from '../../services/groups-store.js';
 import { tryHandleReplyModeCommand } from './reply-mode-command.js';
 import { tryHandleChatTabsCommand } from './chat-tabs-command.js';
 import { tryHandleMentionModeCommand } from './mention-mode-command.js';
-import { tryHandleSecretaryCommand } from './secretary-command.js';
-import { observeGroupSecretaryMessage } from '../../services/group-secretary-runtime.js';
+import { assistantGroupIsMultiUser, assistantSoloGroupOwnerCheck, tryHandleAssistantCommand, tryHandleAssistantMultiUserGroup } from './assistant-command.js';
+import { assistantMultiUserGroupsOff, assistantSoloGroupAdmission } from '../../core/assistant-spawn.js';
 import { isChatManager } from '../../services/chat-manager.js';
 import { resolveSubstituteAppMentions, substituteMentionIdentities } from './substitute-app-mentions.js';
 import { tryHandleSubstituteCommand } from './substitute-command.js';
@@ -77,9 +89,9 @@ import {
   globalQuotaKey,
   removeExpiredGrant,
 } from '../../services/grant-store.js';
-import { ForwardFollowupBuffer } from './forward-followup-buffer.js';
+import { ForwardFollowupBuffer, type ForwardFollowupSeed } from './forward-followup-buffer.js';
 import { listForwardFollowups, putForwardFollowup, removeForwardFollowup } from './forward-followup-store.js';
-import { claimMessageOnce, _resetCacheForTest as _resetSeenMessagesForTest } from '../../services/seen-message-store.js';
+import { claimMessageOnce, hasClaimedMessage, _resetCacheForTest as _resetSeenMessagesForTest } from '../../services/seen-message-store.js';
 import {
   acquireReverifySlot,
   contentHasMentionPlaceholder,
@@ -94,12 +106,16 @@ import { ensureDefaultOncallBound } from '../../services/oncall-store.js';
 import { ensureSignedChatDefault } from '../../services/signed-chat-defaults.js';
 import { getSessionGroup } from '../../services/session-groups-store.js';
 import { resolveRegularGroupMode, resolveGroupMentionMode, isSoloGroupMentionBypassEnabled, type GroupMentionMode } from '../../services/chat-reply-mode-store.js';
-import type { ImportedTopicHandoff } from '../../services/imported-topic-handoff.js';
 import { buildSummaryCommandPrompt, type SummaryChatKind, type SummaryCommandMatch, type SummaryCommandRuntimeContext } from './summary-command.js';
 import { DEFAULT_SUMMARY_PROMPT, summaryRangeFromBotConfig } from '../../services/summary-range-store.js';
 import { isSubstituteEnabledForChat } from '../../services/substitute-chat-toggle-store.js';
+import { oncallPrivateIntakeEnabled } from '../../services/oncall-group-policy.js';
+import { OncallPrivateIntakeStore, privateIntakeDeliveryId, type OncallPrivateIntake } from '../../services/oncall-private-intake.js';
+import { OncallGroupStore } from '../../services/oncall-group-store.js';
+import { evaluatePrivateOncallAccess } from '../../services/oncall-private-access.js';
+import { classifyStreamingCardPostError } from '../../core/streaming-card-post-slot.js';
 import { isP2pForceTopicRoot, recordP2pForceTopicRoot } from '../../services/p2p-force-topic-store.js';
-import { evaluateMessageListenerWithDocumentTitles, resolveListenerSenderIdentity, buildListenerBotAppIdToOpenId, collectListenerBotAppIds, type MessageListenerMatch } from '../../services/message-listener.js';
+import { extractListenerMessageText, evaluateMessageListenerWithDocumentTitles, resolveListenerSenderIdentity, buildListenerBotAppIdToOpenId, collectListenerBotAppIds, type MessageListenerMatch } from '../../services/message-listener.js';
 import {
   parseVcMeetingPushEvent,
   VC_BOT_MEETING_ACTIVITY_EVENT,
@@ -129,12 +145,19 @@ import type {
   DurableLarkPostAdmissionOutput,
 } from '../../services/durable-lark-canonical-dispatch.js';
 import {
+  durableInteractiveSessionControlPartition,
   durableLarkSessionControlEventId,
-  durableLarkSessionControlPartition,
 } from '../../services/durable-lark-session-control.js';
 import { isInputCaptureTerminalRejection } from '../../core/plugins/input-capture/runtime.js';
 import { shouldPersistTriggeredMessage } from '../../services/durable-primary-turn-admission.js';
-import { LARK_CODE_APP_SCOPE_MISSING } from './lark-errors.js';
+import { coordinationModeIsPrimary } from '../../services/durable-coordination-runtime.js';
+import { LARK_CODE_APP_SCOPE_MISSING, larkChatUnavailableCode } from './lark-errors.js';
+import {
+  frequencyLimitBackoffMs,
+  isLarkFrequencyLimited,
+  PrimaryRecoveryPacer,
+} from './primary-recovery-pacer.js';
+import { BotLoopBreaker, botLoopKey } from '../../services/bot-loop-breaker.js';
 
 function vcMeetingEventPayloadForLog(data: any): string {
   try {
@@ -303,17 +326,30 @@ function getAdminOpenId(bot: BotState): string | undefined {
  * 先记「已通知」再发的话，一次网络失败就把那个版本永久节流掉，人再也收不到提醒，
  * 且是零信号的静默丢失。所以由这里如实回报，让**只有关心的那一处**去判断。
  */
-async function dmAdmin(larkAppId: string, adminOpenId: string, content: string, contextTag: string): Promise<boolean> {
+async function dmAdmin(
+  larkAppId: string, adminOpenId: string, content: string, contextTag: string, beforeWrite?: () => void,
+): Promise<boolean> {
   try {
-    await sendUserMessage(larkAppId, adminOpenId, content, 'text');
+    if (beforeWrite) await sendUserMessage(larkAppId, adminOpenId, content, 'text', undefined, undefined, { beforeWrite });
+    else await sendUserMessage(larkAppId, adminOpenId, content, 'text');
     logger.info(`[${larkAppId}] notified admin ${adminOpenId.substring(0, 12)} about ${contextTag}`);
     return true;
-  } catch (err: any) {
-    logger.warn(`[${larkAppId}] failed to DM admin about ${contextTag}: ${err?.message ?? err}`);
+  } catch (error) {
+    const { larkCode, httpStatus } = extractLarkErrorShape(error);
+    const code = (error as { code?: unknown } | undefined)?.code;
+    const reason = [
+      larkCode !== undefined && `Lark code=${larkCode}`,
+      httpStatus !== undefined && `HTTP ${httpStatus}`,
+      typeof code === 'string' && /^E[A-Z0-9_]{1,19}$/.test(code) && code,
+      error instanceof Error && error.message === 'scope_repair_owner_changed' && error.message,
+    ].filter(Boolean).join(', ');
+    logger.warn(`[${larkAppId}] failed to DM admin about ${contextTag}: ${reason || 'message delivery failed'}`);
     return false;
   }
 }
 
+// 有有效网页登录态时的静默补齐（与 master 一致，用户无需操作）。没有可用登录态、或网页补齐
+// 失败时，再由下面的 tryAutoFixScopes 私信 owner 一条飞书确认链接。
 /**
  * Try to auto-fix missing scopes using the same Open Platform web-session
  * automation that powers `botmux setup`. If ~/.botmux/feishu-session.json holds
@@ -335,6 +371,8 @@ async function dmAdmin(larkAppId: string, adminOpenId: string, content: string, 
 /**
  * `kind`：
  *   • `'fixed'` = 已处理完，调用方停止
+ *   • `'deferred'` = 版本已处理，但至少一项权限因需人工审批被暂缓、仍未开通；
+ *     已给出独立提示，调用方停止，不得再经自动确认链接把同一权限加回去。
  *   • `'under_review'` = 应用正在飞书审核中、配置被写锁。调用方**不该**再让管理员去点
  *     权限链接（审核期间连 scope/update 都被拒，点了也写不进去），也不该说「等审批通过
  *     就好」——触发审批通常意味着有配置不合规，那一版不会自己通过，得人工修配置。
@@ -345,9 +383,30 @@ async function dmAdmin(larkAppId: string, adminOpenId: string, content: string, 
  * 节流**（那意味着模型与飞书实际状态不一致，每次都值得说；万一是我们判据有 bug，
  * 节流会掐掉唯一的信号）。
  */
-type AutoFixOutcome = { kind: 'fixed' | 'under_review' | 'failed'; inReviewVersionId?: string };
+type AutoFixOutcome = { kind: 'fixed' | 'deferred' | 'under_review' | 'failed'; inReviewVersionId?: string };
 
-async function tryAutoFixScopes(
+/** Partial-manifest automation may only union discoveries; full configure owns clearing. */
+async function persistDiscoveredApprovalDeferrals(
+  larkAppId: string,
+  bot: BotState,
+  deferred: readonly DeferredApprovalScope[] | undefined,
+): Promise<string | undefined> {
+  if (!deferred?.length) return undefined;
+  const persisted = await persistNewApprovalDeferredScopes(larkAppId, deferred, {
+    onCommitted: buckets => {
+      bot.config.approvalDeferredScopes = mergeApprovalDeferredScopeBuckets(
+        bot.config.approvalDeferredScopes,
+        buckets,
+      );
+    },
+  });
+  if (persisted.ok) return undefined;
+  const warning = `未能把本次 ${deferred.length} 项审批暂缓权限写入 bots.json（${persisted.reason}）；下次启动仍会重试，且这些权限当前未开通`;
+  logger.warn(`[${larkAppId}] ${warning}`);
+  return warning;
+}
+
+async function tryWebAutoFixScopes(
   larkAppId: string,
   bot: BotState,
   brand: Brand,
@@ -366,42 +425,49 @@ async function tryAutoFixScopes(
     // 分桶归属仍以默认 manifest 为准（见 filterScopeManifest）。
     const wantedScopeNames = [...missingCritical, ...missingOptional].map(s => s.name);
     const scopeManifest = filterScopeManifest(readDefaultScopeManifest(), wantedScopeNames);
-    const result = await automateOpenPlatformSetup({
-      appId: bot.config.larkAppId,
-      brand,
-      maxWaitMs: 60_000,
-      disableQrLogin: opts?.disableQrLogin,
-      scopeManifest,
-      // 已授权集合（按 tenant/user 分桶）：automation 据此对上面这份 manifest 再按桶
-      // 各自做一次差集，并按「确有新增」而非「发过 scope/update」置 mutated——「配置本
-      // 就齐全」时才能命中无变更短路。分桶是为了不让 tenant 授权误伤 user 桶同名
-      // scope（#1044）。与 scopeManifest 叠加安全：缺失判定用的扁平集合是分桶集合的
-      // 超集，故本路径上二次差集恒为空操作；它真正兜住的是「裁剪后为空」那一轮。
-      // 拿不到 granted（self_manage 冷启动）时不传，退回保守近似。
-      grantedScopeNames: opts?.grantedScopeNames,
-      onStatus: (msg) => logger.info(`[${larkAppId}] auto-fix: ${msg}`),
-      onQrCode: (info) => {
-        logger.warn(
-          `[${larkAppId}] auto-fix: cached Feishu web session expired, QR login needed. ` +
-          `Run \`botmux setup\` to refresh session, or manually apply scopes from deep links below. ` +
-          `QR text (first 80 chars): ${info.qrText.substring(0, 80)}...`,
-        );
-      },
+    const { result, deferredPersistWarning } = await withOpenPlatformAppLock(larkAppId, async () => {
+      const result = await automateOpenPlatformSetup({
+        appId: bot.config.larkAppId,
+        brand,
+        maxWaitMs: 60_000,
+        disableQrLogin: opts?.disableQrLogin,
+        scopeManifest,
+        ...approvalAutomationOptionsForBot(bot.config),
+        grantedScopeNames: opts?.grantedScopeNames,
+        onStatus: (msg) => logger.info(`[${larkAppId}] auto-fix: ${msg}`),
+        onQrCode: (info) => {
+          logger.warn(
+            `[${larkAppId}] auto-fix: cached Feishu web session expired, QR login needed. ` +
+            `Run \`botmux setup\` to refresh session, or manually apply scopes from deep links below. ` +
+            `QR text (first 80 chars): ${info.qrText.substring(0, 80)}...`,
+          );
+        },
+      });
+      const deferredPersistWarning = result.approvalDeferredScopes?.length
+        ? await persistDiscoveredApprovalDeferrals(larkAppId, bot, result.approvalDeferredScopes)
+        : undefined;
+      return { result, deferredPersistWarning };
     });
 
     if (result.ok) {
-      // ⚠️ `scopeCount === 0` 有三种**互相矛盾**的成因，不能共用一句话。自从申请集合
+      const deferredScopes = result.approvalDeferredScopes ?? [];
+      const hasDeferred = deferredScopes.length > 0;
+      const deferredNames = deferredScopes.map(scope => `${scope.name}(${scope.bucket})`).join('、');
+      // ⚠️ `scopeCount === 0` 有四种**互相矛盾**的成因，不能共用一句话。自从申请集合
       // 被裁成「缺失项」后（见上方 filterScopeManifest），它的语义从「整份清单导入了
       // 多少」变成「**缺失的那几项里成功了多少**」，于是 0 不再等于「本来就齐」，
       // 反而最可能是「一项都没补上」——照旧说「所有必需权限已在应用清单中」就成了
-      // 恰在全部失败时谎报齐全。三种成因按可诊断性分开：
+      // 恰在全部失败时谎报齐全。按可诊断性分开：
+      //   ⓪ approvalDeferredScopes 有值 → 至少一项被明确暂缓，绝不能报已修复
       //   ① scopeWarning 有值 → scope/update 被租户整批拒了（开放平台明确报错）
       //   ② skippedScopeCount > 0 → 这些名字不在该租户的开放平台目录里，不可授予
       //      （automation 自己 warn 过「not present in the Open Platform catalog」）
       //   ③ 都没有 → 申请集合本就是空的（缺失项已在清单中），才是真的「已齐全」
       // 这句同时进 daemon 日志**和**下面的管理员 DM，DM 开头写着「✅ 已自动修复了
       // 缺失的权限」，一旦这里说反就自相矛盾，管理员会以为不用管。
-      const scopeDetail = result.scopeCount > 0
+      const scopeDetail = hasDeferred
+        ? `${result.scopeCount} 项权限已导入，${deferredScopes.length} 项权限因需人工审批已暂缓且尚未开通`
+        : result.scopeCount > 0
         ? `${result.scopeCount} 项权限已导入${result.skippedScopeCount > 0 ? `（${result.skippedScopeCount} 项跳过）` : ''}`
         : result.scopeWarning
           ? `0 项权限已导入——开放平台拒绝了本次权限申请（${result.scopeWarning}），需到「权限管理」手动开通`
@@ -409,7 +475,7 @@ async function tryAutoFixScopes(
             ? `0 项权限已导入——这 ${result.skippedScopeCount} 项不在当前租户的开放平台权限目录中，无法自动申请，需到「权限管理」手动开通`
             : '所有必需权限已在应用清单中';
       // 一项都没申请上时，这次自愈**没有**修好任何东西，日志级别也不该是「succeeded」。
-      const autoFixEffective = result.scopeCount > 0 || (!result.scopeWarning && result.skippedScopeCount === 0);
+      const autoFixEffective = !hasDeferred && (result.scopeCount > 0 || (!result.scopeWarning && result.skippedScopeCount === 0));
       // 数据范围只在**真做了事**或**真出错**时才进日志：常态是「没有待配的」，
       // 那句话对读日志的人零信息量，还会淹没上面真正的 scope 结论。
       const privilegeRangeDetail = result.privilegeRangeCount > 0
@@ -427,24 +493,53 @@ async function tryAutoFixScopes(
         ? '无变更，已跳过发版'
         : result.versionWarning
           ? `version ${result.versionId ?? 'n/a'} NOT published（${result.versionWarning}）`
-          : `version ${result.versionId ?? 'n/a'} ${result.versionReused ? '(复用既有草稿) ' : ''}published`;
+          : result.versionPendingReview
+            ? `version ${result.pendingReviewAppVersion ?? result.versionId ?? 'n/a'} ${result.versionReused ? '(复用既有草稿) ' : ''}submitted, awaiting enterprise review`
+            : `version ${result.versionId ?? 'n/a'} ${result.versionReused ? '(复用既有草稿) ' : ''}published`;
       // 「秒过」与「要人审」是两种截然不同的结局，日志必须分开——否则运维看到
       // published 会以为权限已经生效，而实际上可能还在等某个人点同意。
-      const approvalDetail = result.approvalAutoPassed === true
-        ? '（审批流自动通过，已即时生效）'
+      // 回读到「停在审核中」是事实，优先于审批预判（预判说自动通过的版本也会卡在审核中）。
+      const approvalDetail = result.versionPendingReview
+        ? '（等待企业管理员审核，审核通过前新权限不生效）'
+        : result.approvalAutoPassed === true
+        ? hasDeferred ? '（版本审批流自动通过；暂缓权限未包含在内）' : '（审批流自动通过，已即时生效）'
         : result.approvalHumanApprovers?.length
           ? `（需人工审批：${result.approvalHumanApprovers.join('、')}）`
           : '';
       const summary =
-        `[${larkAppId}] auto-fix ${autoFixEffective ? 'succeeded' : 'could NOT apply the missing scopes'}: ${scopeDetail}${privilegeRangeDetail}, ` +
-        `${versionDetail}${approvalDetail}, ` +
-        `${result.subscribedEventCount} events subscribed`;
+        `[${larkAppId}] auto-fix ${hasDeferred ? 'deferred some scopes' : autoFixEffective ? 'succeeded' : 'could NOT apply the missing scopes'}: ${scopeDetail}${privilegeRangeDetail}, ` +
+        `${versionDetail}${approvalDetail}, ${result.subscribedEventCount} events subscribed` +
+        `${hasDeferred ? `; deferred: ${deferredNames}` : ''}${deferredPersistWarning ? `; ${deferredPersistWarning}` : ''}`;
       if (autoFixEffective && !result.versionWarning) logger.info(summary);
       else logger.warn(summary);
       // opt-in / optional-only path: succeeded silently, no admin DM (a bot that
       // never enabled the feature must not be pinged just because a non-critical
       // scope was topped up in the background). The log line above is the record.
-      if (opts?.silent) return { kind: 'fixed' };
+      if (opts?.silent) return { kind: hasDeferred ? 'deferred' : 'fixed' };
+      if (hasDeferred) {
+        const adminOpenId = getAdminOpenId(bot);
+        if (adminOpenId) {
+          const deferredList = deferredScopes.map(scope =>
+            `• ${scope.desc ? `${scope.desc} ` : ''}(\`${scope.name}\`, ${scope.bucket})`,
+          ).join('\n');
+          const deferredVersionAdvice = result.versionWarning
+            ? `⚠️ 本次版本未确认提交（${result.versionWarning}）；暂缓权限仍未开通。`
+            : result.versionPendingReview
+              ? `本次版本 ${result.pendingReviewAppVersion ?? result.versionId ?? ''} 仍在等待审核；上述暂缓权限未纳入该版本。`
+              : '其余保留权限已随本次版本提交；上述暂缓权限未纳入版本，不会因本次发布而生效。';
+          await dmAdmin(
+            larkAppId,
+            adminOpenId,
+            `⏸️ botmux 为机器人 "${bot.botName ?? larkAppId}" 避开了需人工审批的权限，以下能力仍处于**暂缓、未开通**状态：\n\n`
+            + `${deferredList}\n\n${scopeDetail}。${deferredVersionAdvice}\n`
+            + `如确需这些能力，请到开放平台「权限管理」手动勾选并提交审批：${buildApprovalConsoleUrl(larkAppId, brand)}\n`
+            + `后续无需重复自动补齐；若已手动开通，可运行 \`botmux setup configure ${larkAppId}\` 刷新记录。`
+            + (deferredPersistWarning ? `\n\n⚠️ ${deferredPersistWarning}。` : ''),
+            `approval-deferred ${deferredScopes.length} scopes`,
+          );
+        }
+        return { kind: 'deferred' };
+      }
       // Notify admin that auto-fix worked — even if im:message was missing before,
       // the newly published version should now have it.
       const adminOpenId = getAdminOpenId(bot);
@@ -463,6 +558,13 @@ async function tryAutoFixScopes(
         //   ③ 判不出来 → 保持中性措辞，不猜
         const versionLine = result.versionWarning
           ? `⚠️ 但新版本**没有成功提交发布**（${result.versionWarning}）。权限要等版本发布后才生效。`
+          : result.versionPendingReview
+            ? `新版本 ${result.pendingReviewAppVersion ?? result.versionId ?? ''} 已提交，正在**等待企业管理员审核**`
+              + `${result.approvalHumanApprovers?.length ? `（审批人：${result.approvalHumanApprovers.join('、')}）` : ''}，`
+              + '通过后权限才生效——不用重复提交，审批进度可在飞书「审批」里查看。'
+              + '若审批长时间没有进展或被驳回，通常是版本里有需要企业管理员审批的权限（例如用户身份的 `im:resource`），'
+              + '或权限数据范围为「全部/全员」等配置问题：在开放平台这一版的版本详情里，用不到的敏感权限直接取消该项；'
+              + '配置问题则改好后撤回该版本再重新提交（botmux 不会自动取消或撤回）。'
           : result.approvalAutoPassed === true
             ? '新版本已提交，审批流**自动通过**，权限已即时生效。'
             : result.approvalHumanApprovers?.length
@@ -472,12 +574,17 @@ async function tryAutoFixScopes(
         await dmAdmin(
           larkAppId,
           adminOpenId,
-          (autoFixEffective && !result.versionWarning
+          (autoFixEffective && !result.versionWarning && result.versionPendingReview
+            ? `⏳ botmux 已为机器人 "${bot.botName ?? larkAppId}" 补齐以下缺失权限并提交了新版本，正在等待企业管理员审核：\n\n`
+            : autoFixEffective && !result.versionWarning
             ? `✅ botmux 已自动为机器人 "${bot.botName ?? larkAppId}" 修复了缺失的权限：\n\n`
             : `⚠️ botmux 尝试自动为机器人 "${bot.botName ?? larkAppId}" 补齐以下权限，但没能全部落地，需要你手动收尾：\n\n`) +
           `${missingList}\n\n` +
           `${scopeDetail}，${versionLine}\n` +
-          `权限变更可能需要 1-2 分钟生效。如仍有问题执行 \`botmux restart\`。`,
+          (result.versionPendingReview
+            // 一项都没补进清单时，审核通过了也不会多出权限，不能说「即生效」。
+            ? (autoFixEffective ? '审核通过后权限即生效。' : '')
+            : `权限变更可能需要 1-2 分钟生效。如仍有问题执行 \`botmux restart\`。`),
           autoFixEffective ? `auto-fixed ${fixedList.length} scopes` : `auto-fix could not apply ${fixedList.length} scopes`,
         );
       }
@@ -530,13 +637,175 @@ async function tryAutoFixScopes(
   }
 }
 
+const activeScopeRepairs = new Map<string, { owner: string; cancel: AbortController }>();
+
+async function tryAutoFixScopes(
+  larkAppId: string,
+  bot: BotState,
+  brand: Brand,
+  names: string[],
+  granted?: { tenant: string[]; user: string[] },
+): Promise<boolean> {
+  const owner = getOwnerOpenId(larkAppId);
+  const active = activeScopeRepairs.get(larkAppId);
+  if (active && active.owner === owner && !active.cancel.signal.aborted) return true;
+  active?.cancel.abort();
+  if (!owner) return false;
+  const requested = registrationScopeBuckets(filterScopeManifest(readDefaultScopeManifest(), names));
+  const rawMissing = granted ? diffScopeBuckets(requested, granted) : requested;
+  const deferredBuckets = bot.config.approvalDeferredScopes;
+  const missing = deferredBuckets
+    ? diffScopeBuckets(rawMissing, {
+        tenant: deferredBuckets.tenant ?? [],
+        user: deferredBuckets.user ?? [],
+      })
+    : rawMissing;
+  if (scopeBucketCount(missing) === 0) return false;
+
+  const cancel = new AbortController();
+  const repair = { owner, cancel };
+  activeScopeRepairs.set(larkAppId, repair);
+  const signal = AbortSignal.any([cancel.signal, AbortSignal.timeout(10 * 60_000)]);
+  const isCurrentOwner = () => getOwnerOpenId(larkAppId) === owner;
+  const assertCurrentOwner = () => {
+    if (signal.aborted || !isCurrentOwner()) throw new Error('scope_repair_owner_changed');
+  };
+  let delivered: Promise<boolean> | undefined;
+  try {
+    const result = await tryRegisterApp({
+      appId: larkAppId,
+      addons: { preset: false, scopes: missing },
+      signal,
+      onStatusChange: () => {},
+      onQRCodeReady: ({ url }) => {
+        if (signal.aborted || !isCurrentOwner()) {
+          cancel.abort();
+          return;
+        }
+        delivered = dmAdmin(larkAppId, owner,
+          `机器人「${bot.botName ?? larkAppId}」需要补齐以下权限。请打开飞书确认链接（10 分钟内），确认后 botmux 会再次回读：\n\n`
+          + `${describeMissingScopes(missing)}\n\n${url}`,
+          'scope repair confirmation',
+          assertCurrentOwner,
+        ).then(ok => {
+          if (!ok) cancel.abort();
+          return ok;
+        });
+      },
+    });
+    if (!await delivered) return !isCurrentOwner() || activeScopeRepairs.get(larkAppId) !== repair;
+    if (!result.ok || result.brand !== brand) {
+      logger.info(`[${larkAppId}] scope repair confirmation did not complete`);
+      return true;
+    }
+
+    // 使用当前配置的应用凭证回读，确认页的凭证不写入配置。
+    if (signal.aborted || !isCurrentOwner()) return true;
+    const currentBot = getBot(larkAppId);
+    const readback = await readRegistrationScopes({
+      appId: larkAppId, appSecret: currentBot.config.larkAppSecret, brand,
+    }, missing);
+    const detail = !readback
+      ? '飞书已返回确认结果，当前无法回读授权状态，请到开放平台检查。'
+      : scopeBucketCount(readback.missing) === 0
+        ? `已回读确认 ${readback.grantedCount} 项缺失权限全部补齐。`
+        : `授权回读仍缺失：${describeMissingScopes(readback.missing)}。请在开放平台检查租户可授权范围。`;
+    if (isCurrentOwner()) {
+      await dmAdmin(larkAppId, owner, detail, 'scope repair readback', assertCurrentOwner);
+    }
+    return true;
+  } finally {
+    cancel.abort();
+    if (activeScopeRepairs.get(larkAppId) === repair) activeScopeRepairs.delete(larkAppId);
+  }
+}
+
+/**
+ * 过滤掉建 bot / 自动配置时因命中企业管理员审批而被主动跳过的权限，避免 daemon
+ * 启动自愈把它们悄悄补进草稿并再次把应用锁在审核中。
+ *
+ * 按桶语义对齐：如果某项缺失只在 `missingBuckets.tenant` 里，检查 `deferred.tenant`；
+ * 只在 `missingBuckets.user` 里，检查 `deferred.user`；两桶都缺时需两桶都已被延迟才跳过。
+ * 一旦用户后续在开放平台手动开通了该权限，它本就不在 `missing*` 里，历史延迟记录自然失效。
+ */
+export function filterDeferredRequiredScopes(
+  missingCritical: readonly RequiredScope[],
+  missingOptional: readonly RequiredScope[],
+  wholeMissingOptional: readonly RequiredScope[],
+  missingBuckets: { tenant: readonly string[]; user: readonly string[] },
+  deferred?: ApprovalDeferredScopeBuckets,
+): {
+  missingCritical: RequiredScope[];
+  missingOptional: RequiredScope[];
+  wholeMissingOptional: RequiredScope[];
+  skippedDeferred: RequiredScope[];
+} {
+  const deferredTenant = new Set(deferred?.tenant ?? []);
+  const deferredUser = new Set(deferred?.user ?? []);
+  if (deferredTenant.size === 0 && deferredUser.size === 0) {
+    return {
+      missingCritical: [...missingCritical],
+      missingOptional: [...missingOptional],
+      wholeMissingOptional: [...wholeMissingOptional],
+      skippedDeferred: [],
+    };
+  }
+  const missingT = new Set(missingBuckets.tenant);
+  const missingU = new Set(missingBuckets.user);
+  const isDeferred = (scopeName: string): boolean => {
+    const needT = missingT.has(scopeName);
+    const needU = missingU.has(scopeName);
+    if (needT || needU) {
+      return (!needT || deferredTenant.has(scopeName)) && (!needU || deferredUser.has(scopeName));
+    }
+    return deferredTenant.has(scopeName) || deferredUser.has(scopeName);
+  };
+  const skippedMap = new Map<string, RequiredScope>();
+  const keep = (list: readonly RequiredScope[]): RequiredScope[] => {
+    const out: RequiredScope[] = [];
+    for (const s of list) {
+      if (isDeferred(s.name)) {
+        skippedMap.set(s.name, s);
+      } else {
+        out.push(s);
+      }
+    }
+    return out;
+  };
+  return {
+    missingCritical: keep(missingCritical),
+    missingOptional: keep(missingOptional),
+    wholeMissingOptional: keep(wholeMissingOptional),
+    skippedDeferred: [...skippedMap.values()],
+  };
+}
+
+const activeScopeChecks = new Map<string, { owner: string | undefined }>();
+
 export async function checkRequiredScopes(larkAppId: string): Promise<void> {
+  const owner = getOwnerOpenId(larkAppId);
+  const active = activeScopeChecks.get(larkAppId);
+  if (active && active.owner === owner) return;
+  activeScopeRepairs.get(larkAppId)?.cancel.abort();
+  const check = { owner };
+  activeScopeChecks.set(larkAppId, check);
+  const isCurrent = () => activeScopeChecks.get(larkAppId) === check && getOwnerOpenId(larkAppId) === owner;
+  try {
+    await checkRequiredScopesOnce(larkAppId, isCurrent);
+  } finally {
+    if (activeScopeChecks.get(larkAppId) === check) activeScopeChecks.delete(larkAppId);
+  }
+}
+
+async function checkRequiredScopesOnce(larkAppId: string, isCurrent: () => boolean): Promise<void> {
   const bot = getBot(larkAppId);
+  const vcObservationId = beginVcScopeObservation();
   const brand = normalizeBrand(bot.config.brand);
   const openApi = larkHosts(brand).openApi;
   try {
     const tokenRes = await fetch(`${openApi}/open-apis/auth/v3/tenant_access_token/internal`, {
       method: 'POST',
+      signal: AbortSignal.timeout(10_000),
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ app_id: bot.config.larkAppId, app_secret: bot.config.larkAppSecret }),
     });
@@ -547,27 +816,32 @@ export async function checkRequiredScopes(larkAppId: string): Promise<void> {
     }
     const infoRes = await fetch(
       `${openApi}/open-apis/application/v6/applications/${bot.config.larkAppId}?lang=zh_cn`,
-      { headers: { Authorization: `Bearer ${tokenData.tenant_access_token}` } },
+      { headers: { Authorization: `Bearer ${tokenData.tenant_access_token}` }, signal: AbortSignal.timeout(10_000) },
     );
     const infoData = await infoRes.json() as any;
+    if (!isCurrent()) return;
 
     // 99991672 = 应用身份缺权限。最常见就是 admin:app.info:readonly /
     // application:application:self_manage 都没拿到，导致根本查不到自己的
     // scope 列表。这种"鸡生蛋"情况单独提示：让 admin 开通免审批的
     // self_manage 后下次重启就能自检了。
     if (infoData.code === LARK_CODE_APP_SCOPE_MISSING) {
-      // Chicken-and-egg: app lacks self_manage so we can't even check what scopes
-      // are missing. Try the Open Platform web-session auto-fix to add every
-      // botmux-required scope (including self_manage) in one shot — passing the
-      // full BOTMUX_REQUIRED_SCOPES so the next restart's self-check finds them
-      // all present, without over-applying the whole 300+ scope manifest.
+      // 如果 self_manage 本身在 approvalDeferredScopes 里，跳过冷启动自愈与确认链接，
+      // 避免每次重启反复烧版本号或反复给 owner 发确认链接。
+      if (bot.config.approvalDeferredScopes?.tenant?.includes(SELF_MANAGE_SCOPE)) {
+        logger.info(
+          `[${larkAppId}] scope 自检 API 返回 99991672，但 ${SELF_MANAGE_SCOPE} 已记录在 approvalDeferredScopes 中，跳过自动补权。`,
+        );
+        return;
+      }
+      // 有有效网页登录态时静默补齐全部必需权限，用户无需操作；审核中同样直接返回。
       if (brand === 'feishu') {
         const requiredNow = BOTMUX_REQUIRED_SCOPES.map(s => ({ name: s.name, desc: s.desc }));
-        const fixed = await tryAutoFixScopes(larkAppId, bot, brand, requiredNow, []);
-        // 审核中同样直接返回：这条路径下游是让管理员去点 self_manage 深链，而审核期间
-        // 写锁生效，点了也开不了——等审批通过下次重启自检即可。
-        if (fixed.kind !== 'failed') return;
+        const fixed = await tryWebAutoFixScopes(larkAppId, bot, brand, requiredNow, [], { disableQrLogin: true });
+        if (fixed.kind !== 'failed' || !isCurrent()) return;
       }
+      // 自查被拒时无法证明其他权限缺失，先只申请用于自查的权限。
+      if (await tryAutoFixScopes(larkAppId, bot, brand, [SELF_MANAGE_SCOPE]) || !isCurrent()) return;
       const selfManageAuthUrl = buildScopeDeepLink(bot.config.larkAppId, SELF_MANAGE_SCOPE, brand);
       const targetAuthUrl = buildScopeDeepLink(bot.config.larkAppId, REQUIRED_BOT_AT_SCOPE, brand);
       logger.warn(
@@ -595,26 +869,20 @@ export async function checkRequiredScopes(larkAppId: string): Promise<void> {
       return;
     }
     // Lark 文档示例把 scopes 放在 data.app.scopes；为防响应结构变化，
-    // 同时兜底 data.scopes / data.application.scopes，取到的第一个非空数组为准。
+    // 同时兼容 data.scopes / data.application.scopes。空数组视为无法核验。
     const scopesRaw: any[] =
       infoData.data?.app?.scopes
       ?? infoData.data?.application?.scopes
-      ?? infoData.data?.scopes
-      ?? [];
+      ?? infoData.data?.scopes;
     if (!Array.isArray(scopesRaw) || scopesRaw.length === 0) {
-      logger.debug(`[${larkAppId}] scope check inconclusive: scopes array empty or shape unexpected — skipping`);
+      logger.debug(`[${larkAppId}] scope check inconclusive: scopes array unavailable — skipping`);
       return;
     }
     const grantedScopes = new Set(
       scopesRaw.map(s => typeof s === 'string' ? s : s?.scope).filter(Boolean) as string[],
     );
 
-    // 按 token 类型分桶的已授权集合，专供 automation 的「无变更短路」按桶做差用。
-    // application/v6 每个 scope 条目自带 token_types:(tenant|user)[]（SDK 类型可查）。
-    // 之所以不能复用上面的扁平 grantedScopes：约 121 个名字同时在 tenant/user 两桶，
-    // tenant/user 是两份独立授权；扁平集合会让「tenant 已授权」误伤 user 桶同名 scope，
-    // 把真正缺的 user 权限静默吞掉（PR #1044 R2）。缺 token_types 的条目**两桶都不放**，
-    // 退回保守近似（该名字照发 scope/update），宁可多发一版也不少发。
+    // 旧响应只带名称时无法确认桶归属。保留它已有授权的兼容判定。
     const grantedScopeBuckets = { tenant: [] as string[], user: [] as string[] };
     for (const s of scopesRaw) {
       const name = typeof s === 'string' ? s : s?.scope;
@@ -623,6 +891,9 @@ export async function checkRequiredScopes(larkAppId: string): Promise<void> {
       if (Array.isArray(tokenTypes)) {
         if (tokenTypes.includes('tenant')) grantedScopeBuckets.tenant.push(name);
         if (tokenTypes.includes('user')) grantedScopeBuckets.user.push(name);
+      } else {
+        grantedScopeBuckets.tenant.push(name);
+        grantedScopeBuckets.user.push(name);
       }
     }
 
@@ -693,17 +964,26 @@ export async function checkRequiredScopes(larkAppId: string): Promise<void> {
             `[${larkAppId}] vcMeetingAgent 已启用但缺 ${missingVc.length} 项 VC 权限：${summary}。` +
             `会议智能体入会/读事件可能失败。请到权限管理开通，并确认事件订阅页包含 ${VC_MEETING_BOT_EVENTS.join(', ')}。`,
           );
-          const adminVc = getAdminOpenId(bot);
-          if (adminVc) {
+        }
+        const adminVc = getAdminOpenId(bot);
+        await notifyVcMissingScopesOnce({
+          dataDir: config.session.dataDir,
+          larkAppId,
+          adminOpenId: adminVc,
+          missingScopes: missingVc.map(scope => scope.name),
+          observationId: vcObservationId,
+          notify: async () => {
+            if (!adminVc) return false;
             const lines = missingVc.map((s, i) => `${i + 1}. **${s.desc}** (\`${s.name}\`)\n   ${buildScopeDeepLink(bot.config.larkAppId, s.name, brand)}`).join('\n\n');
-            await dmAdmin(larkAppId, adminVc,
+            return dmAdmin(larkAppId, adminVc,
               `⚠️ 机器人 "${bot.botName ?? larkAppId}" 已启用 \`vcMeetingAgent\`，但缺少会议智能体所需权限：\n\n${lines}\n\n` +
-              `另外请确认开发者后台「事件订阅」里已添加这 3 个事件：${eventList}\n\n` +
+              `另外请确认开发者后台「事件订阅」里已添加这 ${VC_MEETING_BOT_EVENTS.length} 个事件：${eventList}\n\n` +
               `事件订阅页：${eventSubUrl}\n\n` +
-              `注意：飞书目前没有公开 API 可自动确认这 3 个事件是否已订阅/发布；缺事件时 daemon 只会收不到 push，不会有运行时错误。开通 + 发布后执行 \`botmux restart\`。`,
+              `注意：飞书目前没有公开 API 可自动确认这 ${VC_MEETING_BOT_EVENTS.length} 个事件是否已订阅/发布；缺事件时 daemon 只会收不到 push，不会有运行时错误。开通 + 发布后执行 \`botmux restart\`。`,
               `missing vc-meeting scopes: ${missingVc.map(s => s.name).join(',')}`);
-          }
-        } else {
+          },
+        });
+        if (missingVc.length === 0) {
           logger.info(
             `[${larkAppId}] vcMeetingAgent VC 权限齐全；请确保后台事件订阅页已添加 ${VC_MEETING_BOT_EVENTS.join(', ')} ` +
             `并已发布（无法自动检测）：${eventSubUrl}`,
@@ -711,57 +991,86 @@ export async function checkRequiredScopes(larkAppId: string): Promise<void> {
         }
       }
     } catch (err: any) {
-      logger.debug(`[${larkAppId}] vc-meeting readiness check errored: ${err?.message ?? err}`);
+      logger.warn(`[${larkAppId}] vc-meeting readiness check errored: ${err?.message ?? err}`);
     }
 
-    // Diff against the canonical list. Critical-missing is the main signal;
-    // non-critical is mentioned only when something critical is also missing,
-    // so deployments don't get nagged about purely optional scopes like
-    // `application:application:self_manage`.
-    const missingCritical = BOTMUX_REQUIRED_SCOPES.filter(s => s.critical && !grantedScopes.has(s.name));
-    const missingOptional = BOTMUX_REQUIRED_SCOPES.filter(s => !s.critical && !grantedScopes.has(s.name));
+    if (!isCurrent()) return;
+    const required = registrationScopeBuckets(filterScopeManifest(
+      readDefaultScopeManifest(), BOTMUX_REQUIRED_SCOPES.map(scope => scope.name),
+    ));
+    const missingBuckets = diffScopeBuckets(required, grantedScopeBuckets);
+    const missingNames = new Set([...missingBuckets.tenant, ...missingBuckets.user]);
+    const rawMissingCritical = BOTMUX_REQUIRED_SCOPES.filter(scope =>
+      scope.critical && (!grantedScopes.has(scope.name) || missingBuckets.tenant.includes(scope.name)),
+    );
+    const criticalNames = new Set(rawMissingCritical.map(scope => scope.name));
+    const rawMissingOptional = BOTMUX_REQUIRED_SCOPES.filter(scope => !criticalNames.has(scope.name)
+      && (missingNames.has(scope.name) || (!scope.critical && !grantedScopes.has(scope.name))),
+    );
+    // 网页静默补齐沿用 master 的判定：只补名字整项缺失的可选权限。只缺用户身份那一份的
+    // 不在此列，否则这类存量应用每次重启都会被静默提交一个新版本。
+    const rawWholeMissingOptional = BOTMUX_REQUIRED_SCOPES.filter(scope => !scope.critical && !grantedScopes.has(scope.name));
+    const filteredRequired = filterDeferredRequiredScopes(
+      rawMissingCritical,
+      rawMissingOptional,
+      rawWholeMissingOptional,
+      missingBuckets,
+      bot.config.approvalDeferredScopes,
+    );
+    if (filteredRequired.skippedDeferred.length > 0) {
+      logger.info(
+        `[${larkAppId}] skipping ${filteredRequired.skippedDeferred.length} approval-deferred required scope(s) during startup self-heal `
+        + `(${filteredRequired.skippedDeferred.map(s => s.name).join(', ')}); user may enable manually on Open Platform`,
+      );
+    }
+    const { missingCritical, missingOptional, wholeMissingOptional } = filteredRequired;
 
-    if (missingCritical.length === 0) {
-      // All critical scopes present. If an opt-in feature added a non-critical
-      // scope that isn't granted yet, top it up SILENTLY — but only when a cached
-      // Feishu web session already exists (disableQrLogin makes a missing session
-      // fail cleanly with no second QR code and no DM). This makes `botmux restart`
-      // actually pick up newly-declared optional scopes (e.g. the foreign-bot
-      // group-message scope) without the admin having to visit the Open Platform,
-      // while a bot with nothing missing — or no web session — behaves exactly as
-      // before (no API call / no prompt / no nag).
-      if (missingOptional.length > 0 && brand === 'feishu') {
-        const toppedUp = await tryAutoFixScopes(larkAppId, bot, brand, [], missingOptional,
-          { disableQrLogin: true, silent: true, grantedScopeNames: grantedScopeBuckets });
-        // 只有真的补上了才说「auto-topped-up」：审核中什么都没写进去（开放平台
-        // 连 scope/update 都拒），说补上了就是谎报。审核中静默跳过，等审批通过。
-        if (toppedUp.kind === 'fixed') {
-          logger.info(`[${larkAppId}] auto-topped-up ${missingOptional.length} optional scope(s): ${missingOptional.map(s => s.name).join('、')}`);
-          return;
+    const reviewVersion = infoData.data?.app?.unaudit_version_id;
+    let inReviewVersionId = typeof reviewVersion === 'string' && reviewVersion ? reviewVersion : undefined;
+    let underReview = inReviewVersionId !== undefined;
+    if (!underReview && missingCritical.length > 0) {
+      // 先用本机有效网页登录态静默补齐，用户无需操作；没有登录态时快速失败，不在 daemon 里弹码。
+      if (brand === 'feishu') {
+        const fixed = await tryWebAutoFixScopes(larkAppId, bot, brand, missingCritical, wholeMissingOptional,
+          { disableQrLogin: true, grantedScopeNames: grantedScopeBuckets });
+        if (fixed.kind === 'fixed' || fixed.kind === 'deferred' || !isCurrent()) return;
+        if (fixed.kind === 'under_review') {
+          underReview = true;
+          inReviewVersionId = fixed.inReviewVersionId;
         }
-        if (toppedUp.kind === 'under_review') return;
-        logger.debug(`[${larkAppId}] optional scope(s) missing (${missingOptional.map(s => s.name).join('、')}); no cached web session to auto-apply — leaving to opt-in feature owner`);
+      }
+      if (!underReview) {
+        const confirmed = await tryAutoFixScopes(larkAppId, bot, brand,
+          [...missingCritical, ...missingOptional].map(scope => scope.name), grantedScopeBuckets);
+        if (confirmed || !isCurrent()) return;
+      }
+    }
+    if (missingCritical.length === 0) {
+      if (missingOptional.length > 0) {
+        // 只缺可选权限：有有效网页登录态时静默补上整项缺失的那些（不发私信），否则只记日志。
+        if (brand === 'feishu' && wholeMissingOptional.length > 0) {
+          const toppedUp = await tryWebAutoFixScopes(larkAppId, bot, brand, [], wholeMissingOptional,
+            { disableQrLogin: true, silent: true, grantedScopeNames: grantedScopeBuckets });
+          if (toppedUp.kind === 'fixed') {
+            logger.info(`[${larkAppId}] auto-topped-up ${wholeMissingOptional.length} optional scope(s): ${wholeMissingOptional.map(s => s.name).join('、')}`);
+            return;
+          }
+          if (toppedUp.kind === 'deferred') {
+            logger.info(`[${larkAppId}] optional scope top-up completed with approval deferrals; see the deferred-scope log above`);
+            return;
+          }
+          if (toppedUp.kind === 'under_review' || !isCurrent()) return;
+        }
+        logger.debug(`[${larkAppId}] optional scopes missing: ${missingOptional.map(scope => scope.name).join(', ')}`);
       }
       logger.info(`[${larkAppId}] all critical scopes granted (${BOTMUX_REQUIRED_SCOPES.filter(s => s.critical).length} checked)`);
       return;
     }
-
-    // Auto-fix: try the same Open Platform automation used by `botmux setup`.
-    // If a cached Feishu web session exists (~/.botmux/feishu-session.json), we can
-    // directly add missing scopes and publish a new version without user interaction.
-    // Falls through to manual DM warning if session is missing/expired.
-    const autoFixed = await tryAutoFixScopes(larkAppId, bot, brand, missingCritical, missingOptional,
-      { grantedScopeNames: grantedScopeBuckets });
-    if (autoFixed.kind === 'fixed') return;
-    // 审核中：**不推权限深链**（审核期间连 scope/update 都被拒，点了写不进去），
-    // 也**不说「等审批通过就好」**——触发审批通常意味着有配置不合规，那一版不会自己
-    // 通过（模板建的应用出生带「数据范围=全部」，正撞租户「非必要不申请全员数据」的
-    // 加签规则）。所以这里只做一件事：**如实告诉管理员卡在哪、为什么卡、怎么修**。
-    if (autoFixed.kind === 'under_review') {
+    if (underReview) {
       const summary = missingCritical.map(s => `${s.name} (${s.desc})`).join('、');
       logger.warn(
         `[${larkAppId}] 缺少 ${missingCritical.length} 项必需权限（${summary}），` +
-        '但应用有一个版本卡在飞书审核中、配置暂时不可写；需人工修配置后撤回重提，botmux 无法自动解决。',
+        '但应用有一个版本在等待企业管理员审核、配置暂时不可写；若审批被驳回或长期没有进展，需人工修配置后撤回重提，botmux 不会自动撤回。',
       );
       const reviewAdmin = getAdminOpenId(bot);
       // 🔴 同一个待审版本只打扰一次。不做节流的话，卡在审核中是个持续数天的状态
@@ -770,7 +1079,7 @@ export async function checkRequiredScopes(larkAppId: string): Promise<void> {
       // key 用待审版本 id：对齐「事情有没有变化」而非「过了多久」——人撤回重提了新版本，
       // 该说；同一版还卡着，不必再说。拿不到 id 时**刻意不节流**（见 store 注释）。
       const alreadyNotified = wasPendingReviewNotified(
-        config.session.dataDir, larkAppId, autoFixed.inReviewVersionId,
+        config.session.dataDir, larkAppId, inReviewVersionId,
       );
       if (reviewAdmin && !alreadyNotified) {
         const rangeHint = await inspectUnderReviewConfigHints(bot.config.larkAppId, brand);
@@ -780,26 +1089,26 @@ export async function checkRequiredScopes(larkAppId: string): Promise<void> {
           `⏳ 机器人 "${bot.botName ?? larkAppId}" 还缺 ${missingCritical.length} 项必需权限，`
           + `而它有一个版本**卡在飞书审核中**，开放平台锁定了配置写入，botmux 补不了：\n\n`
           + `${missingCritical.map(s => `• ${s.desc} (\`${s.name}\`)`).join('\n')}\n\n`
-          + `**为什么会进审核**：触发企业审批通常说明有配置不合规，最常见是权限的「数据范围」`
-          + `没配、默认成「全部/全员」，撞上租户「非必要不申请全员数据，如申请全员范围需提供`
-          + `充分理由、视情况加签至 CEO-2」的规则。${rangeHint}\n\n`
-          + `**怎么修**（这一版不会自己通过，需要人工）：\n`
-          + `1. 开放平台 →「版本管理与发布」→ 点进审核中那一版的**版本详情**，看审批详情里被卡的项\n`
-          + `2. 修掉不合规项（如把权限的数据范围从「全部」改成「与应用的可用范围一致」）\n`
-          + `3. 在版本详情页点 **Withdraw** 撤回该版本\n`
-          + `4. 执行 \`botmux restart\` —— botmux 会自动补齐权限并重新提交\n\n`
-          + `⚠️ 直接撤回重提**不管用**：不改配置的话同一条规则会再拦一次。\n`
+          + `审批进度可在飞书「审批」里查看。**如果审批长时间没有进展或被驳回**，通常是这一版里有需要企业管理员审批的权限`
+          + `（例如用户身份的 \`im:resource\`），或有配置不合规——最常见是权限的「数据范围」没配、默认成「全部/全员」，`
+          + `撞上租户「非必要不申请全员数据，如申请全员范围需提供充分理由、视情况加签至 CEO-2」的规则。${rangeHint}\n\n`
+          + `**怎么处理**（审批长时间没有进展或被驳回时，需要人工）：\n`
+          + `1. 开放平台 →「版本管理与发布」→ 点进审核中那一版的**版本详情**，看是哪一项需要审批\n`
+          + `2. 用不到的敏感权限：直接在版本详情里取消该项\n`
+          + `3. 配置不合规：修掉不合规项（如把权限的数据范围从「全部」改成「与应用的可用范围一致」），再点 **Withdraw** 撤回该版本\n`
+          + `4. 执行 \`botmux restart\`，botmux 会自动补齐权限（本机没有可用登录态时改发权限确认链接）\n\n`
+          + `⚠️ 不改配置直接撤回重提**不管用**：同一条规则会再拦一次。\n`
           + `⚠️ 此时去权限管理页手动点开通也**无效**：审核期间飞书连「申请权限」都拒绝。`,
           `app under review, ${missingCritical.length} scopes deferred`,
         );
         // ⚠️ **发送成功才记账**。反了的话一次网络失败就把这个 versionId 永久节流掉，
         // 管理员再也收不到提醒，而且是零信号的静默丢失，比刷屏更难发现。
         if (delivered) {
-          markPendingReviewNotified(config.session.dataDir, larkAppId, autoFixed.inReviewVersionId);
+          markPendingReviewNotified(config.session.dataDir, larkAppId, inReviewVersionId);
         }
       } else if (alreadyNotified) {
         logger.info(
-          `[${larkAppId}] 待审版本 ${autoFixed.inReviewVersionId} 已通知过管理员，本次不重复打扰`,
+          `[${larkAppId}] 待审版本 ${inReviewVersionId} 已通知过管理员，本次不重复打扰`,
         );
       }
       return;
@@ -826,10 +1135,73 @@ export async function checkRequiredScopes(larkAppId: string): Promise<void> {
       `⚠️ botmux 启动检查发现机器人 "${bot.botName ?? larkAppId}" 缺少 ${missingCritical.length} 项必需权限\n\n` +
       `**操作步骤（点链接 → 申请开通 → 重启 daemon）**：\n\n` +
       `${criticalLines}\n\n` +
-      `开通完成后执行 \`botmux restart\`，botmux 会再次自检并把结果发到这里。${optionalBlock}`;
+      `开通完成后执行 \`botmux restart\`，botmux 会再次自检。${optionalBlock}`;
     await dmAdmin(larkAppId, adminOpenId, dm, `missing scopes: ${missingCritical.map(s => s.name).join(',')}`);
   } catch (err: any) {
     logger.debug(`[${larkAppId}] scope check errored: ${err?.message ?? err}`);
+  }
+}
+
+type VcDeferredGrantState =
+  | { required: false }
+  | { required: true; ok: false; reason: string }
+  | { required: true; ok: true; deferredMissing: string[]; granted: { tenant: string[]; user: string[] } };
+
+/** Only historical VC deferrals need a grant readback before deciding whether publishing is worthwhile. */
+async function readVcDeferredGrantState(
+  larkAppId: string,
+  bot: BotState,
+  brand: Brand,
+): Promise<VcDeferredGrantState> {
+  const deferred = bot.config.approvalDeferredScopes;
+  const vcNames = new Set(VC_MEETING_FEATURE_SCOPES.map(scope => scope.name));
+  const hasDeferredVc = [...(deferred?.tenant ?? []), ...(deferred?.user ?? [])].some(name => vcNames.has(name));
+  if (!hasDeferredVc) return { required: false };
+  try {
+    const openApi = larkHosts(brand).openApi;
+    const tokenRes = await fetch(`${openApi}/open-apis/auth/v3/tenant_access_token/internal`, {
+      method: 'POST',
+      signal: AbortSignal.timeout(10_000),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ app_id: bot.config.larkAppId, app_secret: bot.config.larkAppSecret }),
+    });
+    const tokenData = await tokenRes.json() as any;
+    if (tokenData.code !== 0) return { required: true, ok: false, reason: `tenant_access_token failed (${tokenData.msg ?? tokenData.code})` };
+    const infoRes = await fetch(`${openApi}/open-apis/application/v6/applications/${bot.config.larkAppId}?lang=zh_cn`, {
+      headers: { Authorization: `Bearer ${tokenData.tenant_access_token}` },
+      signal: AbortSignal.timeout(10_000),
+    });
+    const infoData = await infoRes.json() as any;
+    if (infoData.code !== 0) return { required: true, ok: false, reason: `app info failed (code=${infoData.code} ${infoData.msg ?? ''})` };
+    const scopesRaw: any[] = infoData.data?.app?.scopes ?? infoData.data?.application?.scopes ?? infoData.data?.scopes;
+    if (!Array.isArray(scopesRaw) || scopesRaw.length === 0) {
+      return { required: true, ok: false, reason: 'granted scope list unavailable' };
+    }
+    const granted = { tenant: [] as string[], user: [] as string[] };
+    for (const scope of scopesRaw) {
+      const name = typeof scope === 'string' ? scope : scope?.scope;
+      if (!name) continue;
+      const tokenTypes = typeof scope === 'string' ? undefined : scope?.token_types;
+      if (Array.isArray(tokenTypes)) {
+        if (tokenTypes.includes('tenant')) granted.tenant.push(name);
+        if (tokenTypes.includes('user')) granted.user.push(name);
+      } else {
+        granted.tenant.push(name);
+        granted.user.push(name);
+      }
+    }
+    const required = registrationScopeBuckets(filterScopeManifest(
+      readDefaultScopeManifest(),
+      VC_MEETING_FEATURE_SCOPES.map(scope => scope.name),
+    ));
+    const missing = diffScopeBuckets(required, granted);
+    const deferredMissing = [
+      ...missing.tenant.filter(name => deferred?.tenant?.includes(name)),
+      ...missing.user.filter(name => deferred?.user?.includes(name)),
+    ];
+    return { required: true, ok: true, deferredMissing, granted };
+  } catch (err: any) {
+    return { required: true, ok: false, reason: err?.message ?? String(err) };
   }
 }
 
@@ -867,21 +1239,64 @@ export async function ensureVcMeetingEventsSubscribed(larkAppId: string): Promis
       logger.info(`[${larkAppId}] VC meeting events already subscribed (long-connection mode)`);
       return;
     }
+    // Historical deferrals remain excluded. Repair events only after their recorded
+    // scopes are actually granted; otherwise a persistent scope gap would republish
+    // the same still-missing events on every daemon restart.
+    const deferredGrantState = await readVcDeferredGrantState(larkAppId, bot, brand);
+    if (deferredGrantState.required && !deferredGrantState.ok) {
+      logger.info(
+        `[${larkAppId}] VC events missing, but current grants for historical deferred scopes are inconclusive (${deferredGrantState.reason}); skipping auto-subscribe to avoid repeated version publishes.`,
+      );
+      return;
+    }
+    if (deferredGrantState.required && deferredGrantState.ok && deferredGrantState.deferredMissing.length > 0) {
+      logger.info(
+        `[${larkAppId}] VC events missing, but deferred VC scope(s) are still ungranted (${deferredGrantState.deferredMissing.join(', ')}); skipping auto-subscribe to avoid repeated version publishes.`,
+      );
+      return;
+    }
     logger.info(
       `[${larkAppId}] VC events missing (${probe.missingVcEvents.join('、') || '事件模式非长连接'}); auto-subscribing via Open Platform...`,
     );
-    const result = await automateOpenPlatformSetup({
-      appId: bot.config.larkAppId,
-      brand,
-      maxWaitMs: 60_000,
-      disableQrLogin: true,
-      onStatus: (msg) => logger.info(`[${larkAppId}] vc-event-autoconfig: ${msg}`),
-      onQrCode: () => {
-        logger.warn(`[${larkAppId}] vc-event-autoconfig: cached Feishu web session expired; run \`botmux setup\` to refresh, then restart.`);
-      },
+    const vcScopeManifest = filterScopeManifest(
+      readDefaultScopeManifest(),
+      VC_MEETING_FEATURE_SCOPES.map(s => s.name),
+    );
+    const { result, deferredPersistWarning } = await withOpenPlatformAppLock(larkAppId, async () => {
+      const result = await automateOpenPlatformSetup({
+        appId: bot.config.larkAppId,
+        brand,
+        maxWaitMs: 60_000,
+        disableQrLogin: true,
+        scopeManifest: vcScopeManifest,
+        ...approvalAutomationOptionsForBot(bot.config),
+        grantedScopeNames: deferredGrantState.required && deferredGrantState.ok ? deferredGrantState.granted : undefined,
+        onStatus: (msg) => logger.info(`[${larkAppId}] vc-event-autoconfig: ${msg}`),
+        onQrCode: () => {
+          logger.warn(`[${larkAppId}] vc-event-autoconfig: cached Feishu web session expired; run \`botmux setup\` to refresh, then restart.`);
+        },
+      });
+      const deferredPersistWarning = result.approvalDeferredScopes?.length
+        ? await persistDiscoveredApprovalDeferrals(larkAppId, bot, result.approvalDeferredScopes)
+        : undefined;
+      return { result, deferredPersistWarning };
     });
     if (result.ok) {
-      logger.info(`[${larkAppId}] VC events auto-subscribed: ${result.subscribedEventCount} events, version ${result.versionId ?? 'n/a'} published`);
+      const knownDeferredVcScopes = VC_MEETING_FEATURE_SCOPES.filter(scope =>
+        bot.config.approvalDeferredScopes?.tenant?.includes(scope.name)
+        || bot.config.approvalDeferredScopes?.user?.includes(scope.name),
+      );
+      const versionState = result.versionWarning
+        ? `NOT published (${result.versionWarning})`
+        : result.versionPendingReview
+          ? 'submitted, awaiting enterprise review (events take effect after approval)'
+          : 'published';
+      const deferralDetail = knownDeferredVcScopes.length > 0
+        ? `; ${knownDeferredVcScopes.length} 项 VC 权限仍记录为审批暂缓（本次未重新申请：${knownDeferredVcScopes.map(s => s.name).join(', ')}；手动开通后请运行 configure 清理记录）`
+        : '';
+      const line = `[${larkAppId}] VC events auto-subscribed: ${result.subscribedEventCount} events, version ${result.pendingReviewAppVersion ?? result.versionId ?? 'n/a'} ${versionState}${deferralDetail}${deferredPersistWarning ? `; ${deferredPersistWarning}` : ''}`;
+      if (result.versionWarning || result.approvalDeferredScopes?.length || deferredPersistWarning) logger.warn(line);
+      else logger.info(line);
       return;
     }
     // Automation failed (session expired mid-run / api error). Log; DM the admin
@@ -1174,7 +1589,7 @@ const CARD_ACTION_TIMEOUT = Symbol('card-action-timeout');
 const cardActionInFlight = new Set<string>();
 
 function cardActionMessageId(data: any): string | undefined {
-  return data?.context?.open_message_id ?? data?.open_message_id;
+  return data?.context?.open_message_id ?? data?.open_message_id ?? data?.message_id;
 }
 
 const PRIMARY_UNSAFE_SESSION_LIFECYCLE_ACTIONS = new Set([
@@ -1249,7 +1664,13 @@ function shapeCardActionResult(result: any): any {
   // The handler may return:
   //   - an already-shaped Lark response ({toast} and/or {card}) -> pass through;
   //   - a raw card body (e.g. toggle_stream) -> wrap as an in-place card patch.
-  if (result && (result.toast || result.card || result.deferredCard || result.afterAck)) return result;
+  if (result && (result.toast || result.card || result.deferredCard || result.afterAck)) {
+    if (result.card && !result.deferredCard) {
+      const { card, ...rest } = result;
+      return { ...rest, deferredCard: card };
+    }
+    return result;
+  }
   if (result) return { card: { type: 'raw', data: result } };
   // The Lark WS SDK only serializes callback `data` for truthy results. An
   // empty object therefore means "ACK with no UI update", while undefined
@@ -1262,11 +1683,72 @@ function serializeRawCardForPatch(cardData: any): string | undefined {
   return typeof cardData === 'string' ? cardData : JSON.stringify(cardData);
 }
 
+function cardActionPatchErrorDetail(err: unknown): string {
+  const shape = extractLarkErrorShape(err);
+  const responseData = (err as any)?.response?.data;
+  return `${shape.message}`
+    + `${shape.httpStatus !== undefined ? ` httpStatus=${shape.httpStatus}` : ''}`
+    + `${shape.larkCode !== undefined ? ` larkCode=${shape.larkCode}` : ''}`
+    + `${responseData ? ` response=${JSON.stringify(responseData).slice(0, 1000)}` : ''}`;
+}
+
+function cardActionToken(data: any): string | undefined {
+  const token = data?.token ?? data?.event?.token;
+  return typeof token === 'string' && token.trim() ? token.trim() : undefined;
+}
+
+function cardActionOperatorOpenId(data: any): string | undefined {
+  const openId = data?.operator?.open_id ?? data?.operator_id ?? data?.event?.operator?.open_id;
+  return typeof openId === 'string' && openId.trim() ? openId.trim() : undefined;
+}
+
+function delayedUpdateCardFromRaw(raw: any, operatorOpenId?: string): Record<string, unknown> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const card = (raw as any).card && typeof (raw as any).card === 'object' && !Array.isArray((raw as any).card)
+    ? (raw as any).card
+    : raw;
+  if (!card || typeof card !== 'object' || Array.isArray(card)) return undefined;
+
+  // interactive/v1/card/update targets the callback token, not the message id.
+  // Card 1.0 uses update_multi to select the audience: shared cards update every
+  // recipient and must NOT carry open_ids; exclusive cards (including the
+  // default update_multi=false) require a non-empty recipient list (300090).
+  // Card 2.0 and template updates do not use this legacy field.
+  const legacyCard = !(card as any).schema && (card as any).type !== 'template';
+  const sharedLegacyCard = legacyCard && (card as any).config?.update_multi === true;
+  if (sharedLegacyCard) {
+    if (!Object.hasOwn(card, 'open_ids')) return card as Record<string, unknown>;
+    const { open_ids: _openIds, ...sharedCard } = card as Record<string, unknown>;
+    return sharedCard;
+  }
+  const hasLegacyRecipients = Array.isArray((card as any).open_ids) && (card as any).open_ids.length > 0;
+  if (legacyCard && !hasLegacyRecipients) {
+    // Do not spend one of the two token uses on a request that must fail with
+    // 300090, and do not fall through to message.patch (which cannot perform an
+    // exclusive/partial update). The deferred lane catches this and still runs
+    // the business continuation.
+    if (!operatorOpenId) {
+      throw new Error('Delayed update of an exclusive Card 1.0 requires an operator open_id or non-empty open_ids');
+    }
+    return { ...(card as Record<string, unknown>), open_ids: [operatorOpenId] };
+  }
+  return card as Record<string, unknown>;
+}
+
 async function patchTimedOutCardActionResult(larkAppId: string, data: any, shapedResult: any): Promise<void> {
   const messageId = cardActionMessageId(data);
   const card = shapedResult?.card ?? shapedResult?.deferredCard;
-  if (!messageId || !card) return;
+  if (!card) return;
   const raw = card.type === 'raw' ? card.data : card;
+  const token = cardActionToken(data);
+  if (token) {
+    const delayedCard = delayedUpdateCardFromRaw(raw, cardActionOperatorOpenId(data));
+    if (delayedCard) {
+      await updateInteractiveCardByToken(larkAppId, token, delayedCard);
+      return;
+    }
+  }
+  if (!messageId) return;
   const body = serializeRawCardForPatch(raw);
   if (!body) return;
   await updateMessage(larkAppId, messageId, body);
@@ -1294,6 +1776,7 @@ async function handleCardActionAckSafe(data: any, larkAppId: string, handlers: E
   const ackTimeoutMs = resolveCardActionAckTimeoutMs(getBot(larkAppId).config.cardActionAckTimeoutMs);
   cardActionInFlight.add(key);
   let timedOut = false;
+  let deferredCardUpdateScheduled = false;
   const work = handlers.handleCardAction(data, larkAppId)
     .then(shapeCardActionResult)
     .then(result => {
@@ -1301,22 +1784,33 @@ async function handleCardActionAckSafe(data: any, larkAppId: string, handlers: E
       // ACK the callback before patching. If we await message.patch here, Lark
       // applies the callback completion after the API patch and can restore the
       // pre-click card, making the expanded follow-up flash and disappear.
-      if (result.deferredCard) {
-        setTimeout(() => {
-          void patchTimedOutCardActionResult(larkAppId, data, result)
-            .catch(err => logger.warn(`Failed to patch deferred card action result: ${err}`));
-        }, 0);
-      }
-      if (typeof result.afterAck === 'function') {
-        setTimeout(() => {
-          // Pass the REAL ACK-timeout state observed by this wrapper. Existing
-          // afterAck callbacks ignore the extra argument; callbacks that must
-          // decide between a synchronous toast and a visible fallback (e.g. the
-          // substitute toggle) use it instead of estimating elapsed time.
-          void Promise.resolve(result.afterAck(timedOut))
-            .catch(err => logger.warn(`Failed to run deferred card continuation: ${err}`));
-        }, 0);
-      }
+      // A result such as {card: running, afterAck: publishResult} has two writes
+      // to the same message. Settle the intermediate update before starting the
+      // continuation; otherwise a slow token request can overwrite the result.
+      if (result.deferredCard) deferredCardUpdateScheduled = true;
+      setTimeout(() => {
+        void (async () => {
+          if (result.deferredCard) {
+            try {
+              await patchTimedOutCardActionResult(larkAppId, data, result);
+            } catch (err) {
+              logger.warn(`Failed to patch deferred card action result: ${cardActionPatchErrorDetail(err)}`);
+            }
+          }
+          if (typeof result.afterAck === 'function') {
+            try {
+              // Pass the REAL ACK-timeout state observed by this wrapper. Existing
+              // afterAck callbacks ignore the extra argument; callbacks that must
+              // decide between a synchronous toast and a visible fallback (e.g. the
+              // substitute toggle) use it instead of estimating elapsed time.
+              // A card-update failure must not suppress the business continuation.
+              await result.afterAck(timedOut);
+            } catch (err) {
+              logger.warn(`Failed to run deferred card continuation: ${err}`);
+            }
+          }
+        })();
+      }, 0);
       if (result.deferredCard) return result.toast ? { toast: result.toast } : {};
       const { afterAck: _afterAck, ...response } = result;
       return response;
@@ -1328,6 +1822,10 @@ async function handleCardActionAckSafe(data: any, larkAppId: string, handlers: E
 
   void work.then(result => {
     if (!timedOut || !result) return;
+    // The deferred lane already owns this card update. Its stripped ACK-shaped
+    // result may still contain a toast; do not misreport that as toast-only or
+    // issue a second, empty patch from this timeout fallback.
+    if (deferredCardUpdateScheduled) return;
     if (!result.card && result.toast) {
       // A toast-only result can't be re-surfaced after we already ACKed with the
       // generic "后台处理中" toast: toasts ride the synchronous callback response,
@@ -1963,6 +2461,146 @@ export function mentionsAnotherMember(larkAppId: string, message: any): boolean 
   return false;
 }
 
+interface OtherMentionTarget {
+  openId?: string;
+  appId?: string;
+  name?: string;
+  unresolved?: boolean;
+}
+
+function extractOtherMentions(larkAppId: string, message: any): OtherMentionTarget[] {
+  const botOpenId = getBot(larkAppId).botOpenId;
+  const out: OtherMentionTarget[] = [];
+  const mentionKeys = new Set<string>();
+
+  const mentions: any[] = message.mentions ?? [];
+  for (const m of mentions) {
+    if (typeof m?.key === 'string' && m.key) {
+      mentionKeys.add(m.key);
+    }
+    const name = typeof m?.name === 'string' && m.name.trim() ? m.name.trim() : undefined;
+    const oid = mentionOpenId(m);
+    if (oid) {
+      if (oid === botOpenId || oid === 'all') continue;
+      const explicitAppId = mentionAppId(m);
+      const inferredAppId = explicitAppId ?? (/^cli_/.test(oid) ? oid : undefined);
+      if (inferredAppId === larkAppId) continue;
+      out.push({
+        openId: oid,
+        ...(inferredAppId ? { appId: inferredAppId } : {}),
+        ...(name ? { name } : {}),
+      });
+      continue;
+    }
+    const appId = mentionAppId(m);
+    if (appId) {
+      if (appId === larkAppId || appId === 'all') continue;
+      out.push({ appId, ...(name ? { name } : {}) });
+      continue;
+    }
+    out.push({ unresolved: true });
+  }
+
+  try {
+    const content = JSON.parse(message.content ?? '{}');
+    const inner = content.zh_cn ?? content.en_us ?? content;
+    if (Array.isArray(inner?.content)) {
+      for (const paragraph of inner.content) {
+        if (!Array.isArray(paragraph)) continue;
+        for (const node of paragraph) {
+          if (node.tag !== 'at') continue;
+          const uid: string | undefined = node.user_id;
+          if (!uid || uid === botOpenId || uid === larkAppId || uid === 'all') continue;
+          if (mentionKeys.has(uid)) continue;
+          const name = typeof node.user_name === 'string' && node.user_name.trim()
+            ? node.user_name.trim()
+            : undefined;
+          if (/^@_/.test(uid)) {
+            out.push({ unresolved: true, ...(name ? { name } : {}) });
+            continue;
+          }
+          if (/^cli_/.test(uid)) {
+            out.push({ openId: uid, appId: uid, ...(name ? { name } : {}) });
+          } else {
+            out.push({ openId: uid, ...(name ? { name } : {}) });
+          }
+        }
+      }
+    }
+  } catch { /* ignore parse errors */ }
+
+  return out;
+}
+
+/**
+ * Membership-aware variant of `mentionsAnotherMember`: returns `true` iff at
+ * least one `@`-mentioned non-self target is a member (human or bot) of `chatId`
+ * — or if membership cannot be verified authoritatively (fail closed: keep the
+ * existing yield behavior).
+ *
+ * Bot membership comes from the authoritative `/members/bots` roster
+ * (`listCurrentChatBotMembers`, which throws on any failure), never from the
+ * discovery helper `listChatBotMembers`: when that endpoint fails, discovery
+ * degrades to configured/observed rows and silently drops in-chat third-party
+ * bots, which would turn "@thatBot …" into an unmentioned message here. The
+ * roster carries observer-scoped open_ids only, so a target known only by its
+ * app_id cannot be checked and counts as in-chat.
+ *
+ * When ALL `@`-mentioned targets are provably outside `chatId` (e.g. quoting or
+ * naming an out-of-group person/bot in prose), returns `false` so top-level
+ * group manager / ambient coordinator and managed subtopic handoffs treat the
+ * message as unmentioned.
+ */
+export async function mentionsAnotherInChatMember(
+  larkAppId: string,
+  message: any,
+  chatId: string,
+  senderOpenId: string | undefined,
+  isAllowed: boolean,
+): Promise<boolean> {
+  if (!mentionsAnotherMember(larkAppId, message)) return false;
+  if (!isAllowed || !senderOpenId) return true;
+
+  const others = extractOtherMentions(larkAppId, message);
+  if (others.length === 0) return false;
+  // Unresolved `@_user_N` placeholders and app_id-only targets (no observer-scoped
+  // open_id to compare against the roster) cannot be decided: keep yielding.
+  if (others.some(t => t.unresolved || !t.openId || t.openId.startsWith('cli_'))) {
+    return true;
+  }
+  const selfOpenId = getBot(larkAppId).botOpenId;
+  if (!selfOpenId) return true;
+
+  try {
+    const [humanOpenIds, botMembers] = await Promise.all([
+      larkClient.listChatMemberOpenIds(larkAppId, chatId),
+      larkClient.listCurrentChatBotMembers(larkAppId, chatId),
+    ]);
+    if (!Array.isArray(humanOpenIds) || !Array.isArray(botMembers)) {
+      return true;
+    }
+    const humanSet = new Set(humanOpenIds);
+    const botSet = new Set(botMembers.map(b => b.openId));
+    // Self-consistency guard: the human sender and this bot are both known to be
+    // in `chatId`. If either roster omits them (partial/stale response), treat the
+    // lookup as incomplete and fail closed (do not steal).
+    if (!humanSet.has(senderOpenId) || !botSet.has(selfOpenId)) {
+      return true;
+    }
+    if (others.some(t => humanSet.has(t.openId!) || botSet.has(t.openId!))) {
+      return true;
+    }
+
+    logger.info(
+      `[mention-routing:${larkAppId}] all ${others.length} @mentioned target(s) are outside ` +
+      `chat=${chatId.substring(0, 12)} — treating as unmentioned`,
+    );
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 function substituteTargetMatchesMention(target: {
   appId?: string;
   openId?: string;
@@ -2146,6 +2784,7 @@ export const TALK_REASONS = [
   'oncall',
   'peer',
   'sameOwnerBot',
+  'federatedSameOwnerBot',
   'teamBot',
   'teamMember',
   'allowedChatGroup',
@@ -2401,6 +3040,9 @@ export function evaluateTalk(
   if (isTrustedSameOwnerSiblingBot(config.session.dataDir, larkAppId, senderUnionId)) {
     return { allowed: true, reason: 'sameOwnerBot' };
   }
+  if (bot.config.trustSameOwnerBots !== false && trustsFederatedSameOwnerBot(
+    config.session.dataDir, larkAppId, bot.config.allowedUsers, senderUnionId,
+  )) return { allowed: true, reason: 'federatedSameOwnerBot' };
   // 跨部署团队 peer bot（旧版联邦学来的 union_id / 平台 roster 下发的 union_id）——
   // 与 isKnownPeerBot 兄弟 bot 对等的 talk 放行。没有这一腿，外部 bot 闸门
   //（isTrustedTeamBotSender）放进来的团队 bot 消息会在 enforceMessageQuotaForCliInput
@@ -2711,6 +3353,52 @@ export function canRunDaemonCommand(
 }
 
 /**
+ * Daemon-command authorization for an authenticated same-host bot IPC call.
+ * The transport has already authenticated senderAppId; the sender union is
+ * read from the target-side learned record, never accepted as request
+ * testimony, and must resolve back to that exact configured sibling app.
+ * This is the IPC counterpart of Lark's event-stamped bot union identity.
+ */
+export function resolveAuthenticatedLocalBotSenderUnionId(input: {
+  larkAppId: string;
+  senderAppId: string;
+}): string | undefined {
+  const recordedUnionId = getBotUnionId(config.session.dataDir, input.senderAppId);
+  const sibling = resolveLocalSiblingBotByUnionId(
+    config.session.dataDir, input.larkAppId, recordedUnionId,
+  );
+  return sibling?.larkAppId === input.senderAppId ? recordedUnionId : undefined;
+}
+
+/** Bot-talk authorization with the same target-owned IPC identity as /repo. */
+export function evaluateAuthenticatedLocalBotTalk(input: {
+  larkAppId: string;
+  chatId: string;
+  senderOpenId: string;
+  senderAppId: string;
+}): TalkEvaluation {
+  return evaluateBotTalk(
+    input.larkAppId, input.chatId, input.senderOpenId,
+    resolveAuthenticatedLocalBotSenderUnionId(input), input.senderAppId,
+  );
+}
+
+export function canRunAuthenticatedLocalBotDaemonCommand(input: {
+  larkAppId: string;
+  chatId: string;
+  senderOpenId: string;
+  senderAppId: string;
+  cmd: string;
+  chatType?: 'p2p' | 'group';
+}): boolean {
+  const senderUnionId = resolveAuthenticatedLocalBotSenderUnionId(input);
+  return canRunDaemonCommand(
+    input.larkAppId, input.chatId, input.senderOpenId, senderUnionId, input.cmd,
+    undefined, input.chatType, true, senderUnionId !== undefined, input.senderAppId,
+  );
+}
+
+/**
  * 真人在群里打 daemon 命令 `cmd` 能不能执行——daemon.ts 两条路由对真人依次过的两道闸：
  * 先 `restrictGrantCommands` 的授权用户限制（grantRestrictedSlashCommandText 同一判定），
  * 再 {@link canRunDaemonCommand}（真人：无 union 信任腿、不是 bot 发送方）。
@@ -2977,11 +3665,30 @@ async function sendGrantRequestToApproverDm(o: {
  * 认领记录，只有本 bot 认领过本群时才去飞书读群描述，所以放在最后。
  */
 async function addressedAsChatManager(
-  larkAppId: string, message: any, chatId: string, isAllowed: boolean,
+  larkAppId: string,
+  message: any,
+  chatId: string,
+  isAllowed: boolean,
+  senderOpenId?: string,
+  mentionsOtherInChat?: () => Promise<boolean>,
 ): Promise<boolean> {
-  return isAllowed && getBot(larkAppId).config.chatManagerEnabled === true
-    && message.chat_type === 'group' && !message.root_id && !message.thread_id
-    && !mentionsAnotherMember(larkAppId, message) && await isChatManager(larkAppId, chatId);
+  if (!isAllowed
+      || getBot(larkAppId).config.chatManagerEnabled !== true
+      || message.chat_type !== 'group'
+      || !!message.root_id
+      || !!message.thread_id) {
+    return false;
+  }
+  if (!await isChatManager(larkAppId, chatId)) {
+    return false;
+  }
+  if (!mentionsAnotherMember(larkAppId, message)) {
+    return true;
+  }
+  const hasInChatOtherMention = mentionsOtherInChat
+    ? await mentionsOtherInChat()
+    : await mentionsAnotherInChatMember(larkAppId, message, chatId, senderOpenId, isAllowed);
+  return !hasInChatOtherMention;
 }
 
 /**
@@ -3014,7 +3721,7 @@ export async function checkGroupMessageAccess(
   // answering un-@ messages as manager without touching the group name/marker.
   const managerAddressed = groupStatsOptions?.chatManagerAddressed
     ? await groupStatsOptions.chatManagerAddressed()
-    : await addressedAsChatManager(larkAppId, message, chatId, isAllowed);
+    : await addressedAsChatManager(larkAppId, message, chatId, isAllowed, senderOpenId);
   if (managerAddressed) {
     return 'allowed';
   }
@@ -3103,6 +3810,9 @@ export interface RoutingContext {
   commandTrigger?: CommandTriggerMatch;
   /** This turn was triggered by a configured group message listener. */
   messageListener?: MessageListenerMatch;
+  /** This turn arrived in another group's thread on a message sent by this
+   *  bot's session in `sourceChatId` (follow-thread-at). */
+  crossChatThreadFollowUp?: import('../../services/cross-chat-thread-binding.js').CrossChatFollowedThreadMatch;
   /** Daemon-minted turn created after a requester accepted a Completion
    * Proposal. It has no native inbound Lark message, so consumers must not
    * emit message reactions, quote its synthetic turn id, or run unrelated
@@ -3156,20 +3866,39 @@ export interface RoutingContext {
     /** See DurableInboxPrimaryDispatchResult.progressToken. */
     retryProgressToken?: string;
   };
+  /** Trusted group provenance of a conversation physically delivered in a DM. */
+  oncallPrivateIntake?: OncallPrivateIntake;
   /** Ephemeral durable-primary claim identity; never persisted in Session. */
-  durablePrimaryDispatch?: { attempt: number; signal: AbortSignal };
+  durablePrimaryDispatch?: {
+    attempt: number;
+    signal: AbortSignal;
+    admissionEvidence?: { inputReachedWorker: boolean };
+  };
   /** Preserve confirmed command state while its task remains in the Inbox. */
   checkpointPreAdmissionSession?: (session: Session, isCurrent?: () => boolean) => Promise<void>;
   /** Durable-primary only: queue one provider effect behind fenced Session admission. */
   queuePostAdmissionOutput?: (output: DurableLarkPostAdmissionOutput) => void;
   /** Durable-primary only: queue one lifecycle control after Session admission. */
   queuePostAdmissionControl?: (event: DurableInboxEvent) => void;
+  /** Durable-primary only: read the canonical Session before creating a local row. */
+  readPrimarySession?: (sessionKey: string) => Promise<Session | undefined>;
 }
+
+type ForwardFollowupKind = 'topic-seed' | 'chat-forward';
 
 interface PendingForwardTopicPayload {
   data: any;
   ctx: RoutingContext;
   ownsSession: boolean;
+  beforeDispatch?: () => void;
+  /** Seed auto-started by `autoStartOnNewTopic` (no @). Held under every
+   *  mention mode so a root-linked clarification ("forward + comment") that
+   *  arrives a moment later pairs with it instead of being dropped as an
+   *  un-@ reply in a topic the bot does not own yet (#3784). */
+  autoTopicSeed?: boolean;
+  /** Distinguishes regular-group chat-scope / p2p non-text forward seeds from
+   *  legacy topic-chat new-topic seeds (omitted on older persisted records). */
+  forwardKind?: ForwardFollowupKind;
 }
 
 function listenerRoutingContext(input: {
@@ -3411,30 +4140,6 @@ function historyMessageSender(message: any): {
   };
 }
 
-/**
- * 飞书「修改」消息走的是富文本编辑器：一条原本的 text 消息保存后，REST 回读的
- * body.content 会变成 {"text":"<p>正文</p>"}（多段为多个 <p>），而正常 WS 事件
- * 是 {"text":"正文"}。若不解包，字面 HTML 会漏给 CLI，且 `<p>/solve …</p>` 这类
- * 编辑补 @ 的斜杠命令会让群闸 startsWith('/') 失效。这里把「整段恰好被一个或多个
- * <p> 包裹」的 text 还原成按换行连接的纯文本；只在能确认整体就是段落包裹时处理，
- * 用户正文里本来就含 `<p>` 字样的消息绝不误伤。
- */
-function unwrapEditedTextContent(rawContent: string): string {
-  let parsed: any;
-  try {
-    parsed = JSON.parse(rawContent);
-  } catch {
-    return rawContent;
-  }
-  const text = parsed?.text;
-  if (typeof text !== 'string' || !text.includes('<p>')) return rawContent;
-  const paragraphs = [...text.matchAll(/<p>([\s\S]*?)<\/p>/g)].map(m => m[1]);
-  // 去掉所有 <p>…</p> 后若还有非空白残留，说明 <p> 只是正文的一部分，保持原样。
-  const residual = text.replace(/<p>[\s\S]*?<\/p>/g, '').trim();
-  if (paragraphs.length === 0 || residual !== '') return rawContent;
-  return JSON.stringify({ ...parsed, text: paragraphs.join('\n') });
-}
-
 function larkReceiveEventFromHistoryMessage(
   message: any,
   chatId: string,
@@ -3451,11 +4156,16 @@ function larkReceiveEventFromHistoryMessage(
   const isBotSenderType = senderIdType === 'app_id' || senderTypeRaw === 'app' || senderTypeRaw === 'bot';
   const isOpenIdDomain = senderIdType === 'open_id'
     || (typeof senderOpenId === 'string' && senderOpenId.startsWith('ou_'));
+  const messageType = message?.message_type ?? message?.msg_type;
+  const rawContent = message?.content ?? message?.body?.content;
+  const content = (!messageType || messageType === 'text') && typeof rawContent === 'string'
+    ? unwrapParagraphWrappedTextContent(rawContent)
+    : rawContent;
   return {
     message: {
       ...message,
-      message_type: message?.message_type ?? message?.msg_type,
-      content: message?.content ?? message?.body?.content,
+      message_type: messageType,
+      content,
       chat_id: message?.chat_id ?? chatId,
       chat_type: message?.chat_type ?? chatType,
     },
@@ -3552,10 +4262,31 @@ const PRIMARY_INGRESS_RECOVERY_RUN_TIMEOUT_MS = Math.max(
   PRIMARY_INGRESS_RECOVERY_REQUEST_TIMEOUT_MS + 5_000,
   Number(process.env.BOTMUX_PRIMARY_INGRESS_RECOVERY_RUN_TIMEOUT_MS) || 120_000,
 );
+export function primaryIngressRecoveryScope(value: string | undefined): 'recent' | 'all' {
+  // Full chat enumeration is the durable default: a first-contact chat has no
+  // canonical Session and therefore cannot be discovered by recent-only scans.
+  return value?.trim() === 'recent' ? 'recent' : 'all';
+}
+const PRIMARY_INGRESS_RECOVERY_SCOPE = primaryIngressRecoveryScope(
+  process.env.BOTMUX_PRIMARY_INGRESS_RECOVERY_SCOPE,
+);
+const PRIMARY_INGRESS_RECOVERY_LIST_CHATS_TIMEOUT_MS = Math.max(
+  PRIMARY_INGRESS_RECOVERY_REQUEST_TIMEOUT_MS,
+  Number(process.env.BOTMUX_PRIMARY_INGRESS_RECOVERY_LIST_CHATS_TIMEOUT_MS) || 120_000,
+);
 const PRIMARY_INGRESS_RECOVERY_CONCURRENCY = Math.min(16, Math.max(
   1,
   Number(process.env.BOTMUX_PRIMARY_INGRESS_RECOVERY_CONCURRENCY) || 6,
 ));
+const PRIMARY_INGRESS_RECOVERY_RPS = Math.min(50, Math.max(
+  0.5,
+  Number(process.env.BOTMUX_PRIMARY_INGRESS_RECOVERY_RPS) || 12,
+));
+const PRIMARY_INGRESS_RECOVERY_BURST = Math.min(50, Math.max(
+  1,
+  Number(process.env.BOTMUX_PRIMARY_INGRESS_RECOVERY_BURST) || 20,
+));
+const PRIMARY_INGRESS_RECOVERY_RATE_LIMIT_RETRIES = 4;
 const PRIMARY_INGRESS_RECOVERY_RETRY_MS = Math.max(
   250,
   Number(process.env.BOTMUX_PRIMARY_INGRESS_RECOVERY_RETRY_MS) || 1_000,
@@ -3573,11 +4304,23 @@ const PRIMARY_INGRESS_UPDATE_CHAT_LOOKUP_TIMEOUT_MS = Math.min(400, Math.max(
   Number(process.env.BOTMUX_PRIMARY_INGRESS_UPDATE_CHAT_LOOKUP_TIMEOUT_MS) || 400,
 ));
 
+/**
+ * 读某个群历史时飞书给出的、重试也不会变的答复：机器人已不在群里（230002）、
+ * 群已解散（232009）。这样的群没有能补的消息，跳过它，不让整遍补收失败重来。
+ */
+export function primaryRecoveryChatSkippable(error: unknown): number | undefined {
+  return larkChatUnavailableCode(error);
+}
+
 interface PrimaryIngressRecoverySummary {
   chats: number;
   scanned: number;
   enqueued: number;
+  /** 机器人已不在、或群已解散而跳过的群。 */
+  skippedChatIds: string[];
   fingerprint: string;
+  /** Every chat listed for this recovery pass. */
+  chatIds: string[];
 }
 
 function recoveryChatType(chat: ChatBrief): 'group' | 'p2p' {
@@ -3611,63 +4354,171 @@ async function primaryUpdatedMessageIngressAnchor(
   return rawMessageIngressAnchor(larkAppId, { ...message, chat_id: chatId.trim() });
 }
 
+/** Run one recovery read through the pacer. A Feishu frequency-control answer
+ * pauses every recovery worker and retries this read instead of failing the
+ * pass; after PRIMARY_INGRESS_RECOVERY_RATE_LIMIT_RETRIES it surfaces, and the
+ * caller keeps the chats it already finished. */
+async function pacedPrimaryRecoveryRead<T>(
+  larkAppId: string,
+  pacer: PrimaryRecoveryPacer,
+  label: string,
+  signal: AbortSignal,
+  read: (requestSignal: AbortSignal, beforePage: () => Promise<void>) => Promise<T>,
+  timeoutMs = PRIMARY_INGRESS_RECOVERY_REQUEST_TIMEOUT_MS,
+): Promise<T> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await pacer.acquire(signal);
+      let firstPage = true;
+      return await runWithAbortDeadline(
+        requestSignal => read(requestSignal, async () => {
+          if (firstPage) { firstPage = false; return; }
+          await pacer.acquire(requestSignal);
+        }),
+        timeoutMs,
+        label,
+        signal,
+      );
+    } catch (error) {
+      if (signal.aborted || !isLarkFrequencyLimited(error)
+          || attempt >= PRIMARY_INGRESS_RECOVERY_RATE_LIMIT_RETRIES) throw error;
+      const waitMs = frequencyLimitBackoffMs(attempt, error);
+      pacer.pause(waitMs);
+      logger.info(
+        `[durable-primary:${larkAppId}] ingress recovery rate limited (${label}); `
+        + `pausing recovery reads ${waitMs}ms`,
+      );
+    }
+  }
+}
+
+/** 一遍补收的整体上限：按要扫的群数和每秒读数估算时间并留 50% 余量，下限维持固定值。 */
+export function primaryRecoveryRunTimeoutMs(chats: number): number {
+  const paced = Math.ceil((Math.max(0, chats) / PRIMARY_INGRESS_RECOVERY_RPS) * 1_000 * 1.5);
+  return Math.max(PRIMARY_INGRESS_RECOVERY_RUN_TIMEOUT_MS, paced + PRIMARY_INGRESS_RECOVERY_REQUEST_TIMEOUT_MS);
+}
+
+function newPrimaryRecoveryPacer(): PrimaryRecoveryPacer {
+  return new PrimaryRecoveryPacer({
+    rps: PRIMARY_INGRESS_RECOVERY_RPS,
+    burst: PRIMARY_INGRESS_RECOVERY_BURST,
+  });
+}
+
+function newPrimaryRecoveryProgress() {
+  const chats = new Set<string>();
+  const first = new Set<string>();
+  const second = new Map<string, string>();
+  const settled = new Set<string>();
+  return {
+    chats,
+    first,
+    second,
+    settled,
+    noteChats(chatIds: readonly string[]): void {
+      for (const chatId of chatIds) chats.add(chatId);
+    },
+    unsettled(chatIds: readonly string[]): number {
+      return chatIds.filter(chatId => !settled.has(chatId)).length;
+    },
+  };
+}
+
 async function recoverDurablePrimaryIngressOnce(input: {
   larkAppId: string;
   enqueue: NonNullable<LarkEventDispatcherRuntimeOptions['enqueuePrimary']>;
   signal: AbortSignal;
   now?: number;
   until?: number;
+  pacer?: PrimaryRecoveryPacer;
+  /** 要扫的群；不给就列出机器人所在的全部群。 */
+  listChats?: () => Promise<ChatBrief[]>;
+  /** Chats this pass already finished in an earlier round of the same recovery. */
+  skipChat?: (chatId: string) => boolean;
+  /** One chat finished: its sorted recovered event ids, fingerprinted. */
+  onChatRecovered?: (chatId: string, fingerprint: string) => void;
 }): Promise<PrimaryIngressRecoverySummary> {
   await ensureBotOpenId(input.larkAppId);
   if (!getBot(input.larkAppId).botOpenId) {
     throw new Error(`primary ingress recovery bot open_id unresolved for ${input.larkAppId}`);
   }
+  const pacer = input.pacer ?? newPrimaryRecoveryPacer();
   const startedAt = input.now ?? Date.now();
   const cutoff = startedAt - PRIMARY_INGRESS_RECOVERY_WINDOW_MS;
-  const chats = await runWithAbortDeadline(
-    () => listChats(input.larkAppId),
-    PRIMARY_INGRESS_RECOVERY_REQUEST_TIMEOUT_MS,
-    'primary ingress list chats',
-    input.signal,
-  );
+  const chats = input.listChats
+    ? await input.listChats()
+    : await pacedPrimaryRecoveryRead(
+      input.larkAppId,
+      pacer,
+      'primary ingress list chats',
+      input.signal,
+      () => listChats(input.larkAppId),
+      PRIMARY_INGRESS_RECOVERY_LIST_CHATS_TIMEOUT_MS,
+    );
   input.signal.throwIfAborted();
   const uniqueChats = [...new Map(chats.map(chat => [chat.chatId, chat])).values()];
+  const pendingChats = input.skipChat
+    ? uniqueChats.filter(chat => !input.skipChat!(chat.chatId))
+    : uniqueChats;
   let nextChat = 0;
   let scanned = 0;
   let enqueued = 0;
+  const skippedChatIds: string[] = [];
   const recoveredEventIds: string[] = [];
 
   const recoverChat = async (chat: ChatBrief, signal: AbortSignal): Promise<void> => {
     let stoppedAtCutoff = false;
     let stoppedAtLimit = false;
-    const messages = await runWithAbortDeadline(
-      requestSignal => listChatMessagesUntil(input.larkAppId, chat.chatId, {
-        pageSize: PRIMARY_INGRESS_RECOVERY_PAGE_SIZE,
-        timeoutMs: PRIMARY_INGRESS_RECOVERY_REQUEST_TIMEOUT_MS,
-        signal: requestSignal,
-        stopAfter: (message, seenCount) => {
-          const createdAt = messageCreateTimeMs(message);
-          if (Number.isFinite(createdAt) && (createdAt as number) < cutoff) {
-            stoppedAtCutoff = true;
-            return true;
-          }
-          if (seenCount >= PRIMARY_INGRESS_RECOVERY_SCAN_LIMIT) {
-            stoppedAtLimit = true;
-            return true;
-          }
-          return false;
+    let messages: any[];
+    try {
+      messages = await pacedPrimaryRecoveryRead(
+        input.larkAppId,
+        pacer,
+        `primary ingress recover chat ${chat.chatId.substring(0, 12)}`,
+        signal,
+        (requestSignal, beforePage) => {
+          stoppedAtCutoff = false;
+          stoppedAtLimit = false;
+          return listChatMessagesUntil(input.larkAppId, chat.chatId, {
+            pageSize: PRIMARY_INGRESS_RECOVERY_PAGE_SIZE,
+            timeoutMs: PRIMARY_INGRESS_RECOVERY_REQUEST_TIMEOUT_MS,
+            signal: requestSignal,
+            startTimeMs: cutoff,
+            ...(input.until !== undefined ? { endTimeMs: input.until } : {}),
+            beforePage,
+            stopAfter: (message, seenCount) => {
+              const createdAt = messageCreateTimeMs(message);
+              if (Number.isFinite(createdAt) && (createdAt as number) < cutoff) {
+                stoppedAtCutoff = true;
+                return true;
+              }
+              if (seenCount >= PRIMARY_INGRESS_RECOVERY_SCAN_LIMIT) {
+                stoppedAtLimit = true;
+                return true;
+              }
+              return false;
+            },
+          });
         },
-      }),
-      PRIMARY_INGRESS_RECOVERY_REQUEST_TIMEOUT_MS,
-      `primary ingress recover chat ${chat.chatId.substring(0, 12)}`,
-      signal,
-    );
+      );
+    } catch (error) {
+      const code = signal.aborted ? undefined : primaryRecoveryChatSkippable(error);
+      if (code === undefined) throw error;
+      skippedChatIds.push(chat.chatId);
+      logger.warn(
+        `[durable-primary:${input.larkAppId}] ingress recovery skipped chat ${chat.chatId.substring(0, 12)}: `
+        + `Lark code ${code}`,
+      );
+      input.onChatRecovered?.(chat.chatId, createHash('sha256').update('').digest('hex'));
+      return;
+    }
     if (stoppedAtLimit && !stoppedAtCutoff) {
       throw new Error(
         `primary ingress recovery exceeded ${PRIMARY_INGRESS_RECOVERY_SCAN_LIMIT} messages `
         + `inside the lookback window for chat ${chat.chatId}`,
       );
     }
+    const chatEventIds: string[] = [];
     for (const rawMessage of messages) {
       signal.throwIfAborted();
       const messageId = typeof rawMessage?.message_id === 'string' ? rawMessage.message_id : '';
@@ -3680,12 +4531,17 @@ async function recoverDurablePrimaryIngressOnce(input: {
       if (input.until !== undefined && (createdAt as number) > input.until) continue;
       const message = await hydratePrimaryRecoveryMessage(input.larkAppId, rawMessage, signal);
       scanned += 1;
-      recoveredEventIds.push(`${chat.chatId}:${messageId}`);
+      const entryId = `${chat.chatId}:${messageId}`;
+      recoveredEventIds.push(entryId);
+      chatEventIds.push(entryId);
       const data = larkReceiveEventFromHistoryMessage(
         message,
         chat.chatId,
         recoveryChatType(chat),
       );
+      // A callback belongs to one in-memory native login. Recovery cannot
+      // recreate that request and must not persist/replay its credentials.
+      if (isTraeLoginCallbackEvent(data)) continue;
       data.__durableRecovery = { source: 'lark-history' };
       await input.enqueue({
         eventId: `im.message.receive_v1:${input.larkAppId}:${messageId}`,
@@ -3694,29 +4550,36 @@ async function recoverDurablePrimaryIngressOnce(input: {
       });
       enqueued += 1;
     }
+    chatEventIds.sort();
+    input.onChatRecovered?.(
+      chat.chatId,
+      createHash('sha256').update(chatEventIds.join('\n')).digest('hex'),
+    );
   };
 
   await runWithAbortDeadline(async runSignal => {
     const workers = Array.from(
-      { length: Math.min(PRIMARY_INGRESS_RECOVERY_CONCURRENCY, uniqueChats.length) },
+      { length: Math.min(PRIMARY_INGRESS_RECOVERY_CONCURRENCY, pendingChats.length) },
       async () => {
         while (!runSignal.aborted) {
           const index = nextChat;
           nextChat += 1;
-          if (index >= uniqueChats.length) return;
-          await recoverChat(uniqueChats[index]!, runSignal);
+          if (index >= pendingChats.length) return;
+          await recoverChat(pendingChats[index]!, runSignal);
         }
       },
     );
     await Promise.all(workers);
-  }, PRIMARY_INGRESS_RECOVERY_RUN_TIMEOUT_MS, 'primary ingress recovery', input.signal);
+  }, primaryRecoveryRunTimeoutMs(pendingChats.length), 'primary ingress recovery', input.signal);
 
   recoveredEventIds.sort();
   return {
     chats: uniqueChats.length,
     scanned,
     enqueued,
+    skippedChatIds,
     fingerprint: createHash('sha256').update(recoveredEventIds.join('\n')).digest('hex'),
+    chatIds: uniqueChats.map(chat => chat.chatId),
   };
 }
 
@@ -3770,23 +4633,43 @@ async function dispatchHumanMessageViaHandlers(
   capMs?: number,
 ): Promise<void> {
   const appId = payload.ctx.larkAppId ?? larkAppId;
+  // This helper is also a dispatch seam for flows that may run without a registered
+  // bot (tests, in-flight unregistration). Resolve policy defensively; an unknown
+  // app must fall through to the ordinary handlers, not throw "Bot not registered".
+  const intakePolicy = getAllBots().find(bot => bot.config.larkAppId === appId)?.config.oncallGroup;
+  if (payload.ctx.chatType === 'group' && oncallPrivateIntakeEnabled(intakePolicy, payload.ctx.chatId)) return;
   const messageId = payload.ctx.messageId;
-  if (messageId && isMessageTriggerClaimed(appId, messageId)) {
+  // Primary retries must reach the daemon's existing-turn admission receipt.
+  const primaryIntake = payload.ctx.oncallPrivateIntake && payload.ctx.durablePrimaryDispatch;
+  if (messageId && !primaryIntake && isMessageTriggerClaimed(appId, messageId)) {
     logger.debug(`[message-trigger:${appId}] duplicate dispatch ignored msg=${messageId.substring(0, 12)}`);
     return;
   }
-  const key = messageId ? messageTriggerKey(appId, messageId) : undefined;
+  const key = messageId && !primaryIntake ? messageTriggerKey(appId, messageId) : undefined;
   if (key) pendingMessageTriggers.add(key);
   let completed = false;
   try {
+    if (payload.ctx.crossChatThreadFollowUp) {
+      const targetAnchor = payload.ctx.runtimeRoutingAnchor ?? payload.ctx.anchor;
+      await serializeByAnchor(targetAnchor, () => handlers.handleThreadReply(payload.data, payload.ctx), capMs);
+      completed = true;
+      return;
+    }
     const ownsSession = handlers.isSessionOwner?.(payload.ctx.anchor, larkAppId)
       ?? payload.ownsSession;
-    if (handlers.handlePrincipalLaneMessage
+    if (!payload.ctx.oncallPrivateIntake && handlers.handlePrincipalLaneMessage
         && await handlers.handlePrincipalLaneMessage(payload.data, payload.ctx, ownsSession)) {
       completed = true;
       return;
     }
-    await serializeByAnchor(payload.ctx.anchor, () => {
+    await serializeByAnchor(payload.ctx.anchor, async () => {
+      if (payload.ctx.oncallPrivateIntake) {
+        payload.ctx.durablePrimaryDispatch?.signal.throwIfAborted();
+        payload.beforeDispatch?.();
+        const intake = payload.ctx.oncallPrivateIntake;
+        if (!getBot(appId).config.oncallGroup?.chatIds.includes(intake.groupChatId)) return;
+        new OncallPrivateIntakeStore(config.session.dataDir).recordReply(intake, payload.ctx.messageId);
+      }
       const ownsSession = handlers.isSessionOwner?.(payload.ctx.anchor, larkAppId) ?? payload.ownsSession;
       return ownsSession
         ? handlers.handleThreadReply(payload.data, payload.ctx)
@@ -3800,8 +4683,13 @@ async function dispatchHumanMessageViaHandlers(
       durablePrimaryDispatch: !!payload.ctx.durablePrimaryDispatch,
       handlerCompleted: completed,
       admitted: payload.ctx.ingressAdmission?.admitted === true,
+      retryPending: !!payload.ctx.ingressAdmission?.retryReason,
     })) {
       markMessageTriggered(appId, messageId);
+      const seedMessageId = payload.ctx.forwardSeedData?.message?.message_id;
+      if (typeof seedMessageId === 'string' && seedMessageId && seedMessageId !== messageId) {
+        markMessageTriggered(appId, seedMessageId);
+      }
     }
     if (key) pendingMessageTriggers.delete(key);
   }
@@ -3817,6 +4705,28 @@ async function dispatchPolledMessageListenerMatch(input: {
   chatId: string;
   messageId: string;
 }): Promise<void> {
+  // 只读预检避免合法重复消息每拍重新查成员。真正的 claim 在准入后：明确非法的丢弃是终态，
+  // 但 lookup_failed 只是本轮 fail closed，绝不能消费消息、挡住 Lark 恢复后的重试。
+  if (hasClaimedMessage(input.larkAppId, input.messageId)) {
+    logger.debug(`[message-listener:${input.larkAppId}] polled duplicate ignored msg=${input.messageId.substring(0, 12)}`);
+    return;
+  }
+  if (assistantMultiUserGroupsOff(input.larkAppId)) {
+    const admission = await assistantSoloGroupAdmission(input.larkAppId, input.chatId);
+    if (!admission.ok && admission.reason === 'lookup_failed') {
+      logger.debug(`[message-listener:${input.larkAppId}] owner lookup failed for ${input.chatId.substring(0, 12)}; retry next poll`);
+      return;
+    }
+    if (!admission.ok && admission.reason !== 'unclaimed') {
+      if (admission.reason === 'owner_absent' && admission.ownerOpenId) {
+        logger.info(`[assistant-mode:${input.larkAppId}] owner ${admission.ownerOpenId.slice(0, 12)}… absent before polled routing in ${input.chatId.substring(0, 12)}; treating as left`);
+        await input.handlers.handleChatMemberUserDeleted?.(input.chatId, [admission.ownerOpenId], input.larkAppId);
+      }
+      claimMessageOnce(input.larkAppId, input.messageId);
+      logger.debug(`[message-listener:${input.larkAppId}] polled message ignored permanently: ${admission.reason}`);
+      return;
+    }
+  }
   if (!claimMessageOnce(input.larkAppId, input.messageId)) {
     logger.debug(`[message-listener:${input.larkAppId}] polled duplicate ignored msg=${input.messageId.substring(0, 12)}`);
     return;
@@ -4026,6 +4936,33 @@ function usesForwardFollowupDelay(mentionMode: GroupMentionMode): boolean {
   return mentionMode === 'never' || mentionMode === 'ambient';
 }
 
+/** Default grace window (ms) for coalescing a forwarded non-text seed with its
+ *  immediate follow-up comment in regular-group chat-scope or p2p chats.
+ *  Capped by `config.daemon.forwardFollowupWaitMs` and disabled when that is 0. */
+export const CHAT_SCOPE_FORWARD_FOLLOWUP_DEFAULT_WAIT_MS = 700;
+
+/** Non-plain-text message types commonly sent as the first message of a Lark
+ *  "forward + comment" pair in regular groups and DMs. Plain `text` stays
+ *  zero-latency so everyday chat typing responsiveness is unaffected. */
+export const CHAT_SCOPE_FORWARD_SEED_TYPES: ReadonlySet<string> = new Set([
+  'share_chat',
+  'share_user',
+  'merge_forward',
+  'file',
+  'image',
+  'media',
+  'audio',
+  'interactive',
+  'post',
+]);
+
+export function resolveChatForwardFollowupWaitMs(
+  configuredWaitMs = config.daemon.forwardFollowupWaitMs,
+): number {
+  if (!Number.isFinite(configuredWaitMs) || configuredWaitMs <= 0) return 0;
+  return Math.min(CHAT_SCOPE_FORWARD_FOLLOWUP_DEFAULT_WAIT_MS, configuredWaitMs);
+}
+
 /**
  * Per-app barriers that resolve once `restoreActiveSessions()` completes.
  *
@@ -4056,6 +4993,23 @@ export interface EventHandlers {
   /** Validate a syntactically valid topic header before routing mutates scope.
    * The daemon supplies the same semantic resolver used by handleNewTopic. */
   validateTopicHeader?: (header: import('../../core/topic-header.js').TopicHeader, larkAppId: string) => boolean | Promise<boolean>;
+  /** A bot sender @-mentioned this bot in a group. When the message matches a
+   *  scheduled task's message trigger (`schedule update --on-message-from`),
+   *  the daemon fires that task — running as the task creator, never as the
+   *  sending bot — and returns true; the dispatcher then opens no ordinary turn
+   *  for it. false leaves the message on the ordinary bot-message path. See
+   *  core/schedule-message-trigger.ts. */
+  handleScheduleMessageTrigger?: (input: {
+    larkAppId: string;
+    chatId: string;
+    chatType: 'group' | 'p2p';
+    messageId: string;
+    sender: { openId?: string; unionId?: string; appId?: string };
+    /** Plain text of the message (mention placeholders removed); used for the
+     *  trigger's content filter and handed to the run as untrusted data. */
+    content?: string;
+    attachments?: Array<{ type: 'image' | 'file' | 'video'; key: string; name: string }>;
+  }) => Promise<boolean>;
   /** Optional live principal-lane adapter. It runs after dispatcher trust and
    * message-shape gates but before the legacy chat-anchor serializer. Returning
    * false preserves the legacy path byte-for-byte. */
@@ -4076,20 +5030,30 @@ export interface EventHandlers {
    *  from it (`im.chat.member.bot.deleted_v1`). Runs after the event ACK, once
    *  per event id. Each bot's daemon receives its own copy. */
   handleChatGone?: (chatId: string, larkAppId: string, reason: 'disbanded' | 'bot_removed') => Promise<void>;
+  /** 群成员退出（im.chat.member.user.deleted_v1）。个人助理模式用它判断 owner 是否退群。 */
+  handleChatMemberUserDeleted?: (chatId: string, userOpenIds: string[], larkAppId: string) => Promise<void> | void;
   /** Check if this bot owns an active session anchored at the given id
    *  (rootMessageId for thread-scope, chatId for chat-scope). */
   isSessionOwner?: (anchor: string, larkAppId: string) => boolean;
-  /** Inspect an active imported (`/relay` / `/adopt` / `/fork` / `bind`) thread-scope
-   *  session anchored at `rootId` in `chatId` that ANOTHER bot owns. Consulted only
-   *  for un-@ human replies inside a topic, by bots whose own mention mode is not
-   *  'always'; null when no such session exists. Errors fail open (regular routing). */
-  resolveImportedTopicMentionlessHandoff?: (
+  /** Inspect a managed subtopic (`imported` / `dispatch` / `workstream`) anchored
+   *  at `rootId` in `chatId`. When `sourceAnswersWithoutMention` is false, the
+   *  project group's coordinator picks up mentionless human replies in that
+   *  subtopic; when true, other bots yield so only the live免@ worker replies. */
+  resolveSubtopicMentionlessHandoff?: (
     rootId: string,
     chatId: string,
     larkAppId: string,
-  ) => ImportedTopicHandoff | null | Promise<ImportedTopicHandoff | null>;
+  ) => SubtopicMentionlessHandoff | null | Promise<SubtopicMentionlessHandoff | null>;
   /** Resolve a persisted topic reply alias back to its owning chat-scope session. */
   resolveReplyThreadAlias?: (rootId: string, chatId: string, larkAppId: string) => { chatId: string; sessionId: string; anchor?: string } | null;
+  /** Resolve whether an inbound message in `chatId` under `candidateRootIds`
+   *  replies to a cross-chat message sent by an active session of `larkAppId`
+   *  in another chat. */
+  resolveCrossChatFollowedThread?: (
+    candidateRootIds: readonly string[],
+    chatId: string,
+    larkAppId: string,
+  ) => import('../../services/cross-chat-thread-binding.js').CrossChatFollowedThreadMatch | null;
   /** True when this chat's chat-scope session already answered `rootId` as a FLAT
    *  top-level turn. Identifies the "user @'d at top level, then opened a 话题 on
    *  that same message" case, where the regular-group fold must keep the turn in
@@ -4167,7 +5131,7 @@ export function extractMessageTextForRouting(message: any): string | null {
     // before parseTopicHeader sees the content. Mirrors the
     // resolveMentions logic in parseEventMessage.
     if (typeof obj?.text === 'string') {
-      let text: string = obj.text;
+      let text: string = unwrapParagraphWrappedText(obj.text);
       const mentions = message?.mentions;
       if (Array.isArray(mentions)) {
         for (const m of mentions) {
@@ -4296,10 +5260,11 @@ async function maybeApplySharedTopicSeed(input: {
    * 本来就只对人生效。
    */
   chatManagerAddressed?: () => Promise<boolean>;
+  mentionsOtherInChat?: () => Promise<boolean>;
 }): Promise<string | undefined> {
   const {
     larkAppId, chatId, chatType, message, senderOpenId, messageId, routing,
-    forceTopicApplied, chatManagerAddressed,
+    forceTopicApplied, chatManagerAddressed, mentionsOtherInChat,
   } = input;
   if (forceTopicApplied) return undefined;
   // This helper only seeds a shared reply topic. A message with both fields is
@@ -4313,14 +5278,17 @@ async function maybeApplySharedTopicSeed(input: {
   // must still OPEN a topic (reply in a thread reusing the chat session), not
   // fall back to a flat top-level reply. So allow non-@ seeding under 'never'
   // (unconditional) or 'ambient' — but for 'ambient' NOT when the message
-  // @mentions another specific member (person/bot) without @ing us: that is a
-  // redirect to someone else, so we back off (mentionsAnotherMember).
+  // @mentions another specific in-chat member (person/bot) without @ing us: that is a
+  // redirect to someone else, so we back off (mentionsOtherInChat / mentionsAnotherMember).
   // Bot-originated seeds can precede an authorized human turn. A cold signed
   // default intentionally falls back to the stricter global mention mode.
   const seedMentionMode = resolveGroupMentionMode(larkAppId, chatId);
   const mentioned = isBotMentioned(larkAppId, message, senderOpenId);
+  const ambientBlockedByMention = seedMentionMode === 'ambient' && !mentioned
+    ? (mentionsOtherInChat ? await mentionsOtherInChat() : mentionsAnotherMember(larkAppId, message))
+    : false;
   const policyAnswersUnmentioned = seedMentionMode === 'never'
-    || (seedMentionMode === 'ambient' && !mentionsAnotherMember(larkAppId, message));
+    || (seedMentionMode === 'ambient' && !ambientBlockedByMention);
   // 群负责人免 @ 接的顶层消息：默认（开关关）照旧平铺回复、不开话题；bot 显式开了
   // `chatManagerSharedTopic` 时，和 @ 本 bot 的顶层消息一样开话题。开关关着时不做任何查询。
   // `!!chatManagerAddressed` 同时是 bot 路径护栏：bot 发送方的 seed 调用点不传该回调，
@@ -4543,6 +5511,72 @@ function regularGroupRouting(larkAppId: string, messageId: string, chatId: strin
   return { scope: 'chat', anchor: chatId, source: 'regular-group-chat' };
 }
 
+function findPrivateOncallReply(appId: string, message: {
+  chat_id: string; root_id?: string; parent_id?: string;
+}) {
+  const intake = new OncallPrivateIntakeStore(config.session.dataDir);
+  const store = new OncallGroupStore(config.session.dataDir);
+  const ids = [message.root_id, message.parent_id].filter((id): id is string => !!id?.startsWith('om_'));
+  return intake.findReply(appId, message.chat_id, ids, id => {
+    const source = store.findSource(appId, id);
+    return source?.chatId === message.chat_id ? source.rootId : undefined;
+  });
+}
+
+/** Sensitive ingress must reach the private routing gate before any plugin captures it. */
+function privateOncallIngressKind(appId: string, data: any): 'group' | 'bound' | 'pending' | undefined {
+  const message = data?.message ?? data?.event?.message;
+  const chatId = message?.chat_id;
+  if (typeof chatId !== 'string' || !chatId) return;
+  const owner = (data?.sender ?? data?.event?.sender)?.sender_id?.open_id;
+  const store = new OncallPrivateIntakeStore(config.session.dataDir);
+  if (message.chat_type !== 'p2p') {
+    return data?.__oncallPrivateGroupIngress === true || oncallPrivateIntakeEnabled(getBot(appId).config.oncallGroup, chatId)
+      || !!store.findDelivery(appId, owner, message.message_id) ? 'group' : undefined;
+  }
+  if (!message.root_id && !message.parent_id) return;
+  if (findPrivateOncallReply(appId, message) !== undefined) return 'bound';
+  return store.awaitingReceipt(appId, owner, message.create_time) ? 'pending' : undefined;
+}
+
+function hasPrivateOncallIngress(appId: string, data: any): boolean {
+  return privateOncallIngressKind(appId, data) !== undefined;
+}
+
+/** Only a bare address gets the prompt. Unknown or non-text nodes belong to the user. */
+function isPrivateIntakeMentionOnly(message: any, appId: string): boolean {
+  if (message.message_type !== 'text' && message.message_type !== 'post') return false;
+  const botOpenId = getBotOpenId(appId);
+  const targets = new Set([appId, botOpenId].filter(Boolean));
+  const keys = new Set<string>();
+  for (const mention of message.mentions ?? []) {
+    if (messageMentionsBot({ mentions: [mention] }, appId, botOpenId) && mention.key) {
+      keys.add(mention.key);
+      targets.add(mention.key);
+    }
+  }
+  try {
+    const body = JSON.parse(message.content);
+    if (message.message_type === 'text') {
+      return typeof body.text === 'string' && body.text.trim().split(/\s+/).every((word: string) => keys.has(word));
+    }
+    const variants = Array.isArray(body.content) ? [body] : Object.values(body);
+    return variants.length > 0 && variants.every((post: any) => {
+      if (post?.title?.trim() || !Array.isArray(post?.content)) return false;
+      const nodes = post.content.flat();
+      return nodes.some((node: any) => node?.tag === 'at')
+        && nodes.every((node: any) => node?.tag === 'at' ? !!node.user_id && targets.has(node.user_id)
+          : node?.tag === 'text' && typeof node.text === 'string' && !node.text.trim());
+    });
+  } catch {
+    return false;
+  }
+}
+
+function privateIntakeDeliveryLane(appId: string, ownerOpenId: string): string {
+  return 'oncall-private-intake:' + appId + ':' + ownerOpenId;
+}
+
 async function decideRoutingWithSource(
   larkAppId: string,
   message: any,
@@ -4552,6 +5586,9 @@ async function decideRoutingWithSource(
   const chatType: string = message.chat_type ?? 'group';
   const messageId: string = message.message_id;
   const chatId: string = message.chat_id;
+
+  if (chatType === 'p2p') {
+  }
 
   // 私聊 chat 模式（默认）：整段 DM 一律折进同一个扁平 chat-scope 会话。必须先于
   // 下面的 real-thread（root_id+thread_id）分支判断 —— 否则用户在 DM 里"回复某条
@@ -5175,7 +6212,20 @@ export interface LarkEventDispatcherRuntimeOptions {
     eventType?: DurableLarkMessageEventType;
     partitionKey: string;
     data: unknown;
+    orderingKey?: string;
   }) => Promise<unknown>;
+  /** Ordering for an edit event, started when the frame arrives. */
+  resolvePrimaryUpdatedOrdering?: (
+    data: unknown,
+    options?: {
+      /** The caller gives up its arrival slot and asks again when the receive row is missing. */
+      deferrable?: boolean;
+      /** Wait (bounded) for the receive row of the same message to be stored. */
+      waitForReceiveRow?: boolean;
+    },
+  ) => Promise<{ orderingKey?: string; reason?: string }>;
+  /** Wait (bounded) for the chat's topology before a receive row is keyed. */
+  awaitPrimaryOrderingChatMode?: (chatId: string | undefined) => Promise<void> | undefined;
   /** Leader-fenced history recovery ingress. Defaults to enqueuePrimary for
    * backward compatibility with single-replica callers and tests. */
   enqueuePrimaryRecovery?: (input: {
@@ -5183,7 +6233,10 @@ export interface LarkEventDispatcherRuntimeOptions {
     eventType?: DurableLarkMessageEventType;
     partitionKey: string;
     data: unknown;
+    orderingKey?: string;
   }) => Promise<unknown>;
+  /** 补收要扫的群：最近用过机器人的群。不给，或 env 把范围设成 `all`，就列全部群。 */
+  listPrimaryRecoveryChats?: () => Promise<ChatBrief[]>;
   enqueuePrimaryControl?: (input: {
     eventId: string;
     partitionKey: string;
@@ -5251,9 +6304,19 @@ export function createLarkEventDispatcherRuntime(
   // on it so isSessionOwner reads the populated activeSessions map. If the app
   // was already marked ready (e.g. tests or a restart within the same process),
   // resolve immediately.
+  let sessionsRestored = sessionsReadyApps.has(larkAppId);
+  // Per-anchor tails stay visible after sessionsReady resolves until the
+  // corresponding flush has finished. A Set cleared by markReady cannot cover
+  // a message that is still crossing its own async routing awaits.
+  const startupDeferredAnchors = new Map<string, Promise<void>>();
   let resolveSessionsReady!: () => void;
-  const sessionsReady = new Promise<void>(resolve => { resolveSessionsReady = resolve; });
-  if (sessionsReadyApps.has(larkAppId)) resolveSessionsReady();
+  const sessionsReady = new Promise<void>(resolve => {
+    resolveSessionsReady = () => {
+      sessionsRestored = true;
+      resolve();
+    };
+  });
+  if (sessionsRestored) resolveSessionsReady();
   sessionsReadyBarriers.set(larkAppId, { promise: sessionsReady, resolve: resolveSessionsReady });
   const dispatchHumanMessage = async (payload: PendingForwardTopicPayload): Promise<void> => {
     // capMs=0: forward-followup dispatch serializes STRICTLY per anchor (wait for
@@ -5263,15 +6326,35 @@ export function createLarkEventDispatcherRuntime(
     // message-listener) keeps serializeByAnchor's default cap.
     await dispatchHumanMessageViaHandlers(larkAppId, handlers, payload, 0);
   };
+  const queueStartupDeferredAnchor = (anchor: string, task: () => Promise<void>): Promise<void> => {
+    const previous = startupDeferredAnchors.get(anchor) ?? Promise.resolve();
+    const run = previous.then(task);
+    // A failed flush is logged by its caller but must not cancel later work on
+    // this anchor. Keep a resolved-on-failure tail solely for FIFO sequencing.
+    const tail = run.catch(() => undefined);
+    startupDeferredAnchors.set(anchor, tail);
+    void tail.then(() => {
+      if (startupDeferredAnchors.get(anchor) === tail) startupDeferredAnchors.delete(anchor);
+    });
+    return run;
+  };
   const dispatchPersistedForwardFollowup = async (
     seedMessageId: string,
     payload: PendingForwardTopicPayload,
   ): Promise<void> => {
     // Wait for activeSessions to be rehydrated before checking ownership, so a
     // thread reply isn't misrouted to handleNewTopic during daemon startup.
-    await sessionsReady;
-    await dispatchHumanMessage(payload);
-    removeForwardFollowup(larkAppId, seedMessageId);
+    const dispatch = async () => {
+      await sessionsReady;
+      await dispatchHumanMessage(payload);
+      removeForwardFollowup(larkAppId, seedMessageId);
+    };
+    // Register synchronously, before the first await. Join an existing tail even
+    // when readiness was published while this message was crossing other awaits.
+    if (!sessionsRestored || startupDeferredAnchors.has(payload.ctx.anchor)) {
+      return queueStartupDeferredAnchor(payload.ctx.anchor, dispatch);
+    }
+    return dispatch();
   };
   // Load persisted seeds into the buffer immediately so root-linked
   // clarifications can pair with them while the WS is already receiving
@@ -5293,7 +6376,10 @@ export function createLarkEventDispatcherRuntime(
     const isUnpairedSeed = !record.payload.ctx.forwardSeedData;
     // Startup restore precedes signed-default hydration; cold cache is
     // deliberately fail-closed until the next authorized human message.
-    const delayStillEnabled = usesForwardFollowupDelay(resolveGroupMentionMode(larkAppId, chatId));
+    const delayStillEnabled = record.payload.forwardKind === 'chat-forward'
+      ? resolveChatForwardFollowupWaitMs(config.daemon.forwardFollowupWaitMs) > 0
+      : (usesForwardFollowupDelay(resolveGroupMentionMode(larkAppId, chatId))
+        || record.payload.autoTopicSeed === true);  // auto-start seeds are held under any mode (#3784)
     if (isUnpairedSeed && delayStillEnabled && remainingMs > 0 && forwardFollowups.hold({
       larkAppId,
       chatId,
@@ -5384,6 +6470,12 @@ export function createLarkEventDispatcherRuntime(
     if (typeof primary.context.checkpointPreAdmissionSession === 'function') {
       ctx.checkpointPreAdmissionSession = primary.context.checkpointPreAdmissionSession;
     }
+    if (primary.context.admissionEvidence) {
+      ctx.durablePrimaryDispatch.admissionEvidence = primary.context.admissionEvidence;
+    }
+    if (runtimeOptions.readPrimarySession) {
+      ctx.readPrimarySession = runtimeOptions.readPrimarySession;
+    }
   };
 
   const assertPrimaryRouteOwner = async (
@@ -5412,6 +6504,27 @@ export function createLarkEventDispatcherRuntime(
     );
   };
 
+  const dispatchPrivateConsultation = async (
+    data: any,
+    binding: OncallPrivateIntake,
+    primary: PrimaryProcessContext | undefined,
+    beforeDispatch: () => void,
+  ): Promise<DurableLarkCanonicalHandlerResult | void> => {
+    const ctx: RoutingContext = {
+      larkAppId, chatId: binding.chatId, chatType: 'p2p', scope: 'thread', anchor: binding.rootMessageId,
+      messageId: data.message.message_id, oncallPrivateIntake: binding,
+    };
+    let ownsSession = false;
+    if (primary) {
+      preparePrimaryRoutingContext(ctx, primary);
+      const owner = await assertPrimaryRouteOwner(ctx, primary);
+      if (owner === 'retry') return primaryResult(ctx, primary);
+      ownsSession = owner === 'owned';
+    }
+    await dispatchHumanMessageViaHandlers(larkAppId, handlers, { data, ctx, ownsSession, beforeDispatch }, 0);
+    if (primary) return primaryResult(ctx, primary);
+  };
+
   const ignoredUnsupportedPrimarySideEffect = (
     feature: string,
   ): DurableLarkCanonicalHandlerResult => ({
@@ -5427,7 +6540,7 @@ export function createLarkEventDispatcherRuntime(
     if (!rawText) return false;
     const text = stripLeadingMentions(rawText.trim(), message?.mentions ?? []);
     if (/^\/introduce(?:\s|$)/i.test(text)) return true;
-    const match = /^\/(reply-mode|tabs?|mention-mode|secretary|substitute|grant|revoke|invite)(?:\s|$)/i.exec(text);
+    const match = /^\/(reply-mode|tabs?|mention-mode|secretary|assistant|substitute|grant|revoke|invite)(?:\s|$)/i.exec(text);
     if (!match) return false;
     const command = match[1]!.toLowerCase();
     if (message.chat_type !== 'p2p' && !isBotMentioned(larkAppId, message, senderOpenId)) {
@@ -5449,7 +6562,12 @@ export function createLarkEventDispatcherRuntime(
     seedRoutingGate?: { ready: Promise<void>; complete: () => void },
     primary?: PrimaryProcessContext,
   ): Promise<DurableLarkCanonicalHandlerResult | void> {
+    let pairedForwardSeed: ForwardFollowupSeed<PendingForwardTopicPayload> | undefined;
+    let pairedForwardSeedDispatched = false;
+    let stalePendingSeed: ForwardFollowupSeed<PendingForwardTopicPayload> | undefined;
+    let stalePendingSeedDispatched = false;
     try {
+      data = normalizeInboundTextEvent(redactProtectedLarkEvent(data, config.session.dataDir));
       let message = data.message;
       const sender = data.sender;
       if (!message) return;
@@ -5476,6 +6594,8 @@ export function createLarkEventDispatcherRuntime(
       // before enqueue, so a later content lookup failure cannot erase the task.
       if (data.__durableRecovery?.source === 'lark-history') {
         await resolveNonsupportMessage(data, larkAppId);
+        data = redactProtectedLarkEvent(data, config.session.dataDir);
+        message = data.message;
       }
 
       // Learn other bots' open_ids from @mentions in this event.
@@ -5495,6 +6615,180 @@ export function createLarkEventDispatcherRuntime(
       const chatType = (message.chat_type === 'p2p' ? 'p2p' : 'group') as 'group' | 'p2p';
       const messageId = message.message_id;
 
+      // 个人助理模式且不允许多人群：真人 ≥2 的群里什么都不做（不旁听、不路由、不认领），被真人 @ 时回一句。
+      if (chatType === 'group') {
+        const st = sender?.sender_type;
+        const senderIsBot = st === 'app' || st === 'bot';
+        if (await tryHandleAssistantMultiUserGroup(larkAppId, message, sender?.sender_id?.open_id, senderIsBot)) return;
+        // 单人群里主人已不在（真人发言者不是主人，或 bot 发言时现查成员没有主人）：按主人退群处理，
+        // 之后这条消息按未认领的群走。bot 发言且核对不了 ⇒ 丢弃。
+        const { drop, absentOwner } = await assistantSoloGroupOwnerCheck(larkAppId, message, sender?.sender_id?.open_id, senderIsBot);
+        if (drop) return;
+        if (absentOwner) {
+          logger.info(`[assistant-mode:${larkAppId}] owner ${absentOwner.slice(0, 12)}… is not in solo group ${chatId.substring(0, 12)}; treating as left`);
+          await handlers.handleChatMemberUserDeleted?.(chatId, [absentOwner], larkAppId);
+        }
+      }
+
+      const oncallPolicy = getBot(larkAppId).config.oncallGroup;
+      const intakeStore = new OncallPrivateIntakeStore(config.session.dataDir);
+      const intakeOwner = sender?.sender_id?.open_id as string | undefined;
+      if (chatType === 'group') {
+        const enabled = oncallPrivateIntakeEnabled(oncallPolicy, chatId);
+        // Replayed events retain their original privacy policy after an administrator disables intake.
+        if (!enabled && (data.__oncallPrivateGroupIngress === true
+          || intakeStore.findDelivery(larkAppId, intakeOwner, messageId))) return;
+        if (enabled) {
+          const user = intakeOwner;
+          if (data.__protectedResultRedacted || sender?.sender_type !== 'user' || !user?.startsWith('ou_') || user === getBot(larkAppId).botOpenId
+            || isKnownPeerBot(config.session.dataDir, larkAppId, user)
+            || !isBotMentioned(larkAppId, message, user) || isMessageTriggerClaimed(larkAppId, messageId)) return;
+          return await serializeByAnchor(privateIntakeDeliveryLane(larkAppId, user), async () => {
+            const union = sender?.sender_id?.union_id;
+            const stillAuthorized = () => oncallPrivateIntakeEnabled(getBot(larkAppId).config.oncallGroup, chatId)
+              && canTalk(larkAppId, chatId, user, undefined, union, 'group');
+            const beforeIntakeWrite = () => {
+              primary?.context.signal.throwIfAborted();
+              if (!stillAuthorized()) throw new Error('Private Oncall authorization changed');
+            };
+            await bindDefaultOncallBeforeTalk(larkAppId, chatId, chatType);
+            if (!stillAuthorized()) return;
+            beforeIntakeWrite();
+            // The binding is local to the daemon. A clustered Inbox could deliver the DM
+            // follow-up to a different replica, which cannot distinguish it from ordinary DM.
+            if (coordinationModeIsPrimary()) {
+              await replyMessage(larkAppId, messageId, '当前部署暂不支持私聊接待，请联系该群管理员。', 'text', true,
+                privateIntakeDeliveryId(larkAppId, messageId + '-unavailable'), undefined, { beforeWrite: beforeIntakeWrite });
+              return;
+            }
+            const original = message.message_type === 'post' ? extractListenerMessageText(message)
+              : message.message_type === 'text' ? extractMessageTextForRouting(message) : undefined;
+            const question = original && stripHeaderMentions(original, message, larkAppId).trim();
+            const mentionOnly = isPrivateIntakeMentionOnly(message, larkAppId);
+            let forwarded: Awaited<ReturnType<typeof forwardMessageReceipt>> | undefined;
+            // Persist the privacy decision before the provider can show the DM to the user.
+            let binding = intakeStore.beginDelivery(larkAppId, user, messageId);
+            if (!binding) {
+              let receipt: Awaited<ReturnType<typeof forwardMessageReceipt>>;
+              let uncertainReceipt = false;
+              try {
+                const uuid = privateIntakeDeliveryId(larkAppId, messageId);
+                const deadline = { timeoutMs: 15_000, signal: primary?.context.signal };
+                if (!mentionOnly) {
+                  forwarded = await forwardMessageReceipt(larkAppId, messageId, { type: 'open_id', id: user }, uuid,
+                    { ...deadline, beforeWrite: beforeIntakeWrite });
+                  receipt = forwarded;
+                } else {
+                  receipt = await sendUserMessageReceipt(larkAppId, user, '请回复这条消息，补充你的问题。',
+                    'text', uuid, deadline, { beforeWrite: beforeIntakeWrite });
+                }
+                if (!receipt.chatId && receipt.messageId) {
+                  const delivered = await getMessageDetail(larkAppId, receipt.messageId, {
+                    timeoutMs: 15_000, signal: primary?.context.signal, userCardContent: false,
+                  }).catch(() => undefined);
+                  const resolvedChatId = delivered?.items?.find((item: { message_id: string; chat_id?: string }) =>
+                    item.message_id === receipt.messageId)?.chat_id;
+                  if (resolvedChatId && resolvedChatId !== chatId) receipt.chatId = resolvedChatId;
+                }
+                if (!receipt.chatId || receipt.chatId === chatId) {
+                  // A provider success without a usable private chat receipt is
+                  // commit-unknown, never a definite miss. It may already be visible.
+                  intakeStore.markDeliveryUncertain({ appId: larkAppId, ownerOpenId: user, groupMessageId: messageId });
+                  uncertainReceipt = true;
+                  throw new Error('Missing private chat receipt');
+                }
+              } catch (error) {
+                // A definite failure must not leave an owner-wide receipt window
+                // swallowing unrelated DM threads. Keep commit-unknown attempts
+                // pending: their provider identity may still become available.
+                if (uncertainReceipt || classifyStreamingCardPostError(error).mayHaveCommitted) {
+                  intakeStore.markDeliveryUncertain({ appId: larkAppId, ownerOpenId: user, groupMessageId: messageId });
+                } else {
+                  intakeStore.finishDelivery({ appId: larkAppId, ownerOpenId: user, groupMessageId: messageId });
+                }
+                beforeIntakeWrite();
+                await replyMessage(larkAppId, messageId, '暂时无法将这条消息发送到私聊，请联系该群管理员。', 'text', true,
+                  privateIntakeDeliveryId(larkAppId, messageId + '-notice'), undefined, { beforeWrite: beforeIntakeWrite }).catch(() => {});
+                return;
+              }
+              binding = intakeStore.record({
+                appId: larkAppId, chatId: receipt.chatId, rootMessageId: receipt.messageId, groupChatId: chatId,
+                groupMessageId: messageId, ownerOpenId: user, createdAtMs: Date.now(),
+              });
+            }
+            beforeIntakeWrite();
+            const { rootMessageId: privateRoot, chatId: dmChatId } = binding;
+            const unsupportedCommand = question && (question.startsWith('/') || isTopicHeader(parseTopicHeader(question)));
+            if (!mentionOnly && unsupportedCommand) {
+              await replyMessage(larkAppId, privateRoot, '私聊接待暂不支持斜杠命令或话题指令，请直接描述问题。', 'text', false,
+                privateIntakeDeliveryId(larkAppId, messageId + '-command-notice'), undefined, { beforeWrite: beforeIntakeWrite });
+            } else if (!mentionOnly) {
+              // Use the delivered copy: attachment keys and mention placeholders are scoped to that message.
+              let copy;
+              try {
+                copy = forwarded?.messageType && forwarded.content
+                  ? { msg_type: forwarded.messageType, body: { content: forwarded.content }, mentions: forwarded.mentions }
+                  : (await getMessageDetail(larkAppId, privateRoot, {
+                      timeoutMs: 15_000, signal: primary?.context.signal, userCardContent: message.message_type !== 'merge_forward',
+                    })).items?.find((item: { message_id: string }) => item.message_id === privateRoot);
+                if (!copy?.msg_type || !copy.body?.content) throw new Error('无法读取已转发的私聊消息');
+              } catch (error) {
+                if (primary) throw error; // Durable replay reuses the saved DM receipt.
+                await replyMessage(larkAppId, privateRoot, '消息已转到私聊，但机器人暂时无法读取内容。请回复这条消息继续咨询。',
+                  'text', false, privateIntakeDeliveryId(larkAppId, messageId + '-read-notice'), undefined, { beforeWrite: beforeIntakeWrite });
+                intakeStore.finishDelivery(binding);
+                markMessageTriggered(larkAppId, messageId);
+                return;
+              }
+              const result = await dispatchPrivateConsultation({
+                sender, message: { message_id: privateRoot, chat_id: dmChatId, chat_type: 'p2p',
+                  message_type: copy.msg_type, content: copy.body.content, mentions: copy.mentions, create_time: message.create_time },
+              }, binding, primary, beforeIntakeWrite);
+              if (primary) {
+                if (result?.kind !== 'retry') intakeStore.finishDelivery(binding);
+                return result;
+              }
+            }
+            intakeStore.finishDelivery(binding);
+            markMessageTriggered(larkAppId, messageId);
+          }, 0);
+        }
+      }
+      if (chatType === 'p2p' && (message.root_id || message.parent_id) && sender?.sender_type === 'user' && intakeOwner?.startsWith('ou_')) {
+        const binding = findPrivateOncallReply(larkAppId, message);
+        if (binding ? intakeStore.isStarting(binding) : intakeStore.awaitingReceipt(larkAppId, intakeOwner, message.create_time)) {
+          await serializeByAnchor(privateIntakeDeliveryLane(larkAppId, intakeOwner), async () => {}, 0);
+          primary?.context.signal.throwIfAborted();
+          const confirmed = findPrivateOncallReply(larkAppId, message);
+          if (confirmed && primary && intakeStore.isStarting(confirmed)
+            && getBot(larkAppId).config.oncallGroup?.chatIds.includes(confirmed.groupChatId)) {
+            return { kind: 'retry', reason: 'private Oncall is starting the consultation' };
+          }
+          if (confirmed === undefined) {
+            if (intakeStore.awaitingReceipt(larkAppId, intakeOwner, message.create_time)) {
+              if (primary) return { kind: 'retry', reason: 'private Oncall receipt outcome is uncertain' };
+              await replyMessage(larkAppId, messageId, '私聊投递结果待核对，请稍后重试或联系管理员。', 'text', false,
+                privateIntakeDeliveryId(larkAppId, messageId + '-receipt-unknown')).catch(() => {});
+              return;
+            }
+            // Once the receipt lane settles without an unresolved delivery, no
+            // exact binding means this is an ordinary DM: offer it to host capture.
+            let captured = false;
+            try {
+              captured = handlers.captureHumanInput?.(data) === true;
+            } catch (error) {
+              if (!primary || !isInputCaptureTerminalRejection(error)) throw error;
+              captured = true;
+            }
+            if (captured) {
+              markMessageTriggered(larkAppId, messageId);
+              return primary ? { kind: 'ignored', reason: 'ordinary DM captured after private receipt miss' } : undefined;
+            }
+            // No capture claimed it; continue through the ordinary DM gates below.
+          }
+        }
+      }
+
       // 群聊上下文共享：静默旁听写入（group-context-ingest），放在任何 sender 分支 /
       // self return / mention gate 之前，让没被 @ 的消息也进共享记录。它自带开关
       // （默认关）与错误隔离，永不抛出、不推进 seen-message 去重、不启动 worker；
@@ -5502,8 +6796,6 @@ export function createLarkEventDispatcherRuntime(
       // 编辑事件走 processMessageUpdatedEvent 时已按「确认过的群类型」采集过（或判定不采集），
       // 这里不再二次处理，避免用回落猜测的 chat_type 把查不到群类型的编辑也收进去。
       if (chatType === 'group' && !data.__groupContextHandled) ingestGroupContextEvent(larkAppId, data);
-      // 群秘书旁听（/secretary on 的群）：只喂判定引擎，不改变下面的唤醒 / 权限判定，永不抛出。
-      if (chatType === 'group') observeGroupSecretaryMessage(data);
 
       // Bot-originated messages — bots historically only post inside threads
       // (their own thread replies). With chat-scope sessions a bot can also
@@ -5517,6 +6809,11 @@ export function createLarkEventDispatcherRuntime(
       // 日志。
       const senderType = sender?.sender_type;
       const isBotSenderType = senderType === 'app' || senderType === 'bot';
+      // 接收端防乒乓：真人在这个话题发的新消息（非历史回放、非合并转发）清零 Bot↔Bot 计数。
+      if (senderType === 'user' && !data.__durableRecovery && message.message_type !== 'merge_forward') {
+        try { BotLoopBreaker.open(config.session.dataDir, larkAppId).humanMessage(botLoopKey(chatId, message.root_id)); }
+        catch (err) { logger.warn(`[bot-loop:${larkAppId}] reset failed: ${err}`); }
+      }
       const appTargets = getBot(larkAppId).config.substituteMode;
       const selfOpenId = getBot(larkAppId).botOpenId;
       if (appTargets?.enabled && appTargets.targets.some(target => target.appId)
@@ -5620,6 +6917,39 @@ export function createLarkEventDispatcherRuntime(
           return;
         }
         const explicitlyMentionedThisBot = isBotMentioned(larkAppId, message, undefined);
+        // A bot @ that matches a scheduled task's message trigger fires that
+        // task (as its creator) instead of opening a bot-identity turn. Anything
+        // the handler does not claim continues below unchanged.
+        if (explicitlyMentionedThisBot && chatType === 'group' && handlers.handleScheduleMessageTrigger) {
+          let consumed = false;
+          try {
+            const msgType = message.message_type ?? message.msg_type;
+            consumed = await handlers.handleScheduleMessageTrigger({
+              larkAppId, chatId, chatType, messageId,
+              sender: {
+                openId: sender.sender_id?.open_id,
+                unionId: senderUnionId,
+                appId: sender.sender_id?.app_id,
+              },
+              content: extractListenerMessageText(message).replace(/@_user_\d+/g, '').replace(/[ \t]+/g, ' ').trim(),
+              attachments: typeof message.content === 'string' && msgType
+                ? extractResources(msgType, message.content)
+                  .map(resource => ({ type: resource.type, key: resource.key, name: resource.name }))
+                : [],
+            });
+          } catch (err) {
+            logger.error(`[schedule-message-trigger:${larkAppId}] evaluation failed; ordinary routing kept: ${err}`);
+          }
+          if (consumed) {
+            logger.info(
+              `[schedule-message-trigger:${larkAppId}] bot message handed to scheduled task(s) `
+              + `chat=${chatId.substring(0, 12)} msg=${messageId.substring(0, 12)}`,
+            );
+            return primary
+              ? { kind: 'ignored', reason: 'handed to a message-triggered scheduled task' }
+              : undefined;
+          }
+        }
         const substituteDecision = !explicitlyMentionedThisBot && chatType === 'group'
             && resolveSubstituteMention(getBot(larkAppId).config.substituteMode, message, true)
           ? await decideRoutingWithSource(larkAppId, message)
@@ -5776,6 +7106,46 @@ export function createLarkEventDispatcherRuntime(
         if (botTalk.reason === 'sameOwnerBot') {
           learnSameOwnerSiblingCrossRef(config.session.dataDir, larkAppId, senderOpenId, senderUnionId);
         }
+        const botCrossChatCandidates = [message.root_id, message.parent_id]
+          .filter((id): id is string => typeof id === 'string' && id.startsWith('om_'));
+        const botCrossChatFollowUp = explicitlyMentionedThisBot
+          && !substituteTrigger
+          && chatType === 'group'
+          && botCrossChatCandidates.length > 0
+          && botTalk.reason !== 'blocked'
+          ? (handlers.resolveCrossChatFollowedThread?.(botCrossChatCandidates, chatId, larkAppId) ?? null)
+          : null;
+        if (botCrossChatFollowUp) {
+          logger.info(
+            `[cross-chat-thread:${larkAppId}] bot @mention in chat=${chatId.substring(0, 12)} `
+            + `root=${botCrossChatFollowUp.followedRootMessageId.substring(0, 12)} → `
+            + `sourceChat=${botCrossChatFollowUp.sourceChatId.substring(0, 12)} session=${botCrossChatFollowUp.sourceSessionId.substring(0, 8)}`,
+          );
+          const routedCtx: RoutingContext = {
+            scope: botCrossChatFollowUp.scope,
+            anchor: botCrossChatFollowUp.anchor,
+            ...(botCrossChatFollowUp.runtimeRoutingAnchor
+              ? { runtimeRoutingAnchor: botCrossChatFollowUp.runtimeRoutingAnchor }
+              : {}),
+            chatId: botCrossChatFollowUp.sourceChatId,
+            messageId,
+            chatType: 'group',
+            larkAppId,
+            crossChatThreadFollowUp: botCrossChatFollowUp,
+          };
+          const targetAnchor = routedCtx.runtimeRoutingAnchor ?? routedCtx.anchor;
+          if (primary) {
+            preparePrimaryRoutingContext(routedCtx, primary);
+            if (await assertPrimaryRouteOwner(routedCtx, primary) === 'retry') {
+              return primaryResult(routedCtx, primary);
+            }
+            await serializeByAnchor(targetAnchor, () => handlers.handleThreadReply(data, routedCtx), 0);
+            return primaryResult(routedCtx, primary);
+          }
+          void serializeByAnchor(targetAnchor, () => handlers.handleThreadReply(data, routedCtx), 0)
+            .catch(err => logger.error(`Error handling cross-chat bot @mention: ${err}`));
+          return;
+        }
         if (botTalk.allowed) {
           await promoteExplicitP2pTopicIfNeeded({
             larkAppId, chatId, chatType, message, routing: ctx, routingSource: decision.source,
@@ -5867,6 +7237,16 @@ export function createLarkEventDispatcherRuntime(
         if (chatType === 'p2p' && forcedTopic) {
           recordP2pForceTopicRoot(larkAppId, messageId, chatId);
         }
+        // 接收端熔断（放在授权闸门之后：只有真正会唤醒本 Bot 的消息计数，未授权/黑名单 Bot 耗不掉额度）：同一话题自上次真人发言以来，30 分钟内点名本 Bot 的 Bot 消息超过上限就丢弃。
+        if (!substituteTrigger && !data.__durableRecovery && isBotMentioned(larkAppId, message, sender?.sender_id?.open_id)) {
+          let admitted = true;
+          try { admitted = BotLoopBreaker.open(config.session.dataDir, larkAppId).admitBotMessage(botLoopKey(chatId, message.root_id), messageId); }
+          catch (err) { logger.warn(`[bot-loop:${larkAppId}] breaker unavailable: ${err}`); }
+          if (!admitted) {
+            logger.warn(`[bot-loop:${larkAppId}] dropped bot message ${messageId.substring(0, 12)} in ${chatId.substring(0, 12)}/${String(message.root_id ?? '-').substring(0, 12)}: too many bot-to-bot turns since the last human message`);
+            return;
+          }
+        }
         logger.info(`Bot-to-bot @mention detected (scope=${ctx.scope}): routing to handleThreadReply`);
         const routedCtx = { ...ctx, chatId, messageId, chatType, larkAppId, replyRootId, substituteTrigger };
         // Only substitute turns add a post-wait check; ordinary direct mentions
@@ -5934,12 +7314,60 @@ export function createLarkEventDispatcherRuntime(
           );
         }
       }
+      const privateOncallReply = chatType === 'p2p' ? findPrivateOncallReply(larkAppId, message) : undefined;
+      if (privateOncallReply === null) return;
+      if (privateOncallReply) {
+        const group = privateOncallReply.groupChatId;
+        if (senderType !== 'user' || !senderOpenId) return;
+        const access = await evaluatePrivateOncallAccess(
+          { appId: larkAppId, chatId, privateIntake: privateOncallReply },
+          { openId: senderOpenId, unionId: humanSenderUnionId },
+          {
+            policy: getBot(larkAppId).config.oncallGroup,
+            evaluateTalk,
+            findCurrentChatUserMembers,
+          },
+        );
+        if (!access.allowed) {
+          if (access.reason === 'membership') {
+            await replyMessage(larkAppId, messageId, '暂时无法确认咨询权限，请联系原群管理员。', 'text', false).catch(() => {});
+          }
+          return;
+        }
+        return await dispatchPrivateConsultation(data, privateOncallReply, primary, () => {
+          if (!canTalk(larkAppId, group, senderOpenId, undefined, humanSenderUnionId, 'group')) {
+            throw new Error('Private Oncall authorization changed');
+          }
+        });
+      }
+
+      // Memoize in-chat mention membership verification once per inbound message
+      // so top-level manager, shared-topic seed, subtopic handoff, and group relax
+      // share one consistent snapshot and pay at most one roster lookup when `@` is present.
+      let mentionsOtherInChatResult: Promise<boolean> | undefined;
+      const mentionsOtherInChat = (): Promise<boolean> => {
+        mentionsOtherInChatResult ??= mentionsAnotherInChatMember(
+          larkAppId,
+          message,
+          chatId,
+          senderOpenId,
+          isAllowed,
+        );
+        return mentionsOtherInChatResult;
+      };
       // One message gets one fail-closed manager decision. Shared-topic seeding
       // and the later generic addressing gate must not observe different remote
       // group-description snapshots or pay for the same lookup twice.
       let chatManagerAddressedResult: Promise<boolean> | undefined;
       const chatManagerAddressed = (): Promise<boolean> => {
-        chatManagerAddressedResult ??= addressedAsChatManager(larkAppId, message, chatId, isAllowed);
+        chatManagerAddressedResult ??= addressedAsChatManager(
+          larkAppId,
+          message,
+          chatId,
+          isAllowed,
+          senderOpenId,
+          mentionsOtherInChat,
+        );
         return chatManagerAddressedResult;
       };
       // Trusted creator metadata affects addressing only. Unauthorized senders
@@ -5980,8 +7408,15 @@ export function createLarkEventDispatcherRuntime(
         return commandConsumed();
       }
 
-      if (await tryHandleSecretaryCommand(larkAppId, message, senderOpenId, isAllowed)) {
+      // Secretary v2：主人本人回复即消警（在 @ 闸之前，不 @ 秘书的回复也算；不改路由）。
+      observeSecretaryV2OwnerMessage(larkAppId, data, config.session.dataDir);
+
+      if (await tryHandleSecretaryV2Command(larkAppId, message, sender, config.session.dataDir)) {
         return commandConsumed();
+      }
+
+      if (await tryHandleAssistantCommand(larkAppId, message, senderOpenId, isAllowed)) {
+        return;
       }
 
       if (await tryHandleSubstituteCommand(larkAppId, message, senderOpenId)) {
@@ -6200,68 +7635,78 @@ export function createLarkEventDispatcherRuntime(
       }
 
       const mentionModeForAlias = resolveGroupMentionMode(larkAppId, chatId);
-      // Un-@ human reply inside a topic that ANOTHER bot imported (`/relay` /
-      // `/adopt` / `/fork` / `bind`). Only bots that answer un-@ messages at all
-      // (own mention mode ≠ 'always', same gate as the alias fold-back below)
-      // consult the cross-bot lookup, so 'always' bots — the default — keep their
-      // regular routing and stay quiet as before.
-      //   • The importing bot answers un-@ itself → every other bot yields
-      //     (source first), including one that answered an explicit @ earlier
+      // Un-@ human reply inside a managed subtopic (`imported` / `dispatch` /
+      // `workstream`). Only bots that answer un-@ messages in groups at all
+      // (own mention mode ≠ 'always' or `chatManagerEnabled`) consult the
+      // cross-bot lookup, so ordinary 'always' workers keep their regular
+      // routing and stay quiet without extra lookups.
+      //   • A live免@ worker owns the subtopic → every other bot yields
+      //     (worker first), including one that answered an explicit @ earlier
       //     in this topic; @ it again to hand the topic over.
-      //   • The importing bot requires @ → a bot already continuing this root
-      //     (its own thread session here, or a shared-topic alias) keeps it;
-      //     otherwise the project coordinator folds the reply into its
-      //     chat-scope session (unless such a third bot exists — see
-      //     resolveImportedTopicHandoff) and every other bot yields, so
-      //     ambient/never workers cannot hijack the topic. The chat manager
-      //     does not take over: it only adds top-level addressing
-      //     (checkGroupMessageAccess).
-      //   • Undecidable from this process ('unknown': the importing bot's
-      //     signed chat default is cached only in its own daemon) → never
-      //     fold, which could double-reply; bots without a claim yield.
+      //   • Worker requires @ (or its thread session is closed) → a bot already
+      //     continuing this root without @ (its own thread session here, or a
+      //     shared-topic alias) keeps it; otherwise the project coordinator
+      //     folds the reply into its chat-scope session and every other bot
+      //     yields, so ambient/never bystanders cannot hijack the subtopic.
+      //     In non-project groups, the chat manager only adds top-level
+      //     addressing and does not take over another bot's imported topic.
+      //   • Undecidable from this process ('unknown') → never fold, which could
+      //     double-reply; bots without a claim yield.
       // Lookup errors fail open to the regular routing.
       let yieldToImportedTopicHandler = false;
+      let importedTopicCoordinatorFolded = false;
       let aliasForRoot: { chatId: string; sessionId: string; anchor?: string } | null | undefined;
+      const inboundMessageType = message.message_type ?? message.msg_type;
+      const canAnswerGroupUnmentioned = mentionModeForAlias !== 'always'
+        || getBot(larkAppId).config.chatManagerEnabled === true;
       if (isAllowed
+          && sender?.sender_type === 'user'
+          && !!senderOpenId
+          && inboundMessageType !== 'system'
           && !explicitlyMentionedThisBot
           && !messageListener
           && !substituteTrigger
-          && mentionModeForAlias !== 'always'
+          && canAnswerGroupUnmentioned
           && routing.scope === 'thread'
           && message.root_id
           && message.thread_id
-          && chatType === 'group'
-          && !mentionsAnotherMember(larkAppId, message)) {
+          && chatType === 'group') {
         const rootId: string = message.root_id;
-        let handoff: ImportedTopicHandoff | null = null;
+        let handoff: SubtopicMentionlessHandoff | null = null;
         try {
-          handoff = await handlers.resolveImportedTopicMentionlessHandoff?.(rootId, chatId, larkAppId) ?? null;
+          if (!mentionsAnotherMember(larkAppId, message) || !(await mentionsOtherInChat())) {
+            handoff = await handlers.resolveSubtopicMentionlessHandoff?.(rootId, chatId, larkAppId) ?? null;
+          }
         } catch (err) {
           logger.warn(
-            `[project-import-routing:${larkAppId}] imported-topic lookup failed root=${rootId.substring(0, 12)}; `
+            `[subtopic-mentionless-routing:${larkAppId}] subtopic handoff lookup failed root=${rootId.substring(0, 12)}; `
             + `keeping regular routing: ${err instanceof Error ? err.message : String(err)}`,
           );
         }
         if (handoff?.sourceAnswersWithoutMention === true) {
           yieldToImportedTopicHandler = true;
         } else if (handoff) {
-          let continuesRoot = handlers.isSessionOwner?.(rootId, larkAppId) ?? false;
-          if (!continuesRoot) {
+          let continuesRoot = mentionModeForAlias !== 'always'
+            && (handlers.isSessionOwner?.(rootId, larkAppId) ?? false);
+          if (!continuesRoot && mentionModeForAlias !== 'always') {
             aliasForRoot = handlers.resolveReplyThreadAlias?.(rootId, chatId, larkAppId) ?? null;
             continuesRoot = !!aliasForRoot;
           }
+          const coordinatorMayFold = handoff.coordinatorMayFold
+            ?? (handoff.hasProjectCoordinator && handoff.isProjectCoordinator && handoff.sourceAnswersWithoutMention === false);
           if (continuesRoot) {
             // Keep the regular routing: this bot already continues this root.
-          } else if (handoff.coordinatorMayFold) {
+          } else if (coordinatorMayFold) {
             // 话题群 has no chat-scope session to fold into; the coordinator
             // then keeps its regular thread routing.
             if (await getChatMode(larkAppId, chatId, { forceRefresh: true }) === 'group') {
               routing.scope = 'chat';
               routing.anchor = chatId;
               replyRootId = rootId;
+              importedTopicCoordinatorFolded = true;
               logger.info(
-                `[project-import-routing] un-@ reply in imported topic root=${rootId.substring(0, 12)} `
-                + `(owner=${handoff.sourceLarkAppId} requires @) routed to coordinator=${larkAppId} chat=${chatId.substring(0, 12)}`,
+                `[subtopic-mentionless-routing] un-@ reply in ${handoff.kind} subtopic root=${rootId.substring(0, 12)} `
+                + `(owner=${handoff.sourceLarkAppId}) routed to coordinator=${larkAppId} chat=${chatId.substring(0, 12)}`,
               );
             }
           } else {
@@ -6279,13 +7724,14 @@ export function createLarkEventDispatcherRuntime(
       // a shared topic); 'topic', 'never' and 'ambient' enable the seamless
       // no-@ fold-back. Carve-out: under 'topic' / 'ambient', a non-@ reply
       // that @mentions another specific member (person/bot) is a redirect to
-      // someone else → back off, don't fold it in (mentionsAnotherMember).
+      // someone else → back off, don't fold it in (mentionsOtherInChat).
       // 'never' stays unconditional by design.
       if (!explicitlyMentionedThisBot
           && !yieldToImportedTopicHandler
+          && !importedTopicCoordinatorFolded
           && mentionModeForAlias !== 'always'
-          && !((mentionModeForAlias === 'topic' || mentionModeForAlias === 'ambient') && mentionsAnotherMember(larkAppId, message))
-          && routing.scope === 'thread' && message.root_id && message.thread_id && chatType === 'group') {
+          && routing.scope === 'thread' && message.root_id && message.thread_id && chatType === 'group'
+          && !((mentionModeForAlias === 'topic' || mentionModeForAlias === 'ambient') && await mentionsOtherInChat())) {
         const alias = aliasForRoot !== undefined
           ? aliasForRoot
           : handlers.resolveReplyThreadAlias?.(message.root_id, chatId, larkAppId) ?? null;
@@ -6355,23 +7801,50 @@ export function createLarkEventDispatcherRuntime(
       const ownsThreadSessionBeforeFold = routing.scope === 'thread'
         ? (handlers.isSessionOwner?.(routing.anchor, larkAppId) ?? false)
         : false;
-      const foldedReplyRootId = await maybeFoldMentionedRegularGroupThreadToChat({
-        larkAppId, chatId, chatType, message, routing, forceTopicApplied, mentionedThisBot: explicitlyMentionedThisBot, ownsThreadSession: ownsThreadSessionBeforeFold,
-        answeredRootAtTopLevel: root => handlers.chatSessionAnsweredRootAtTopLevel?.(root, chatId, larkAppId) ?? false,
-      });
-      if (foldedReplyRootId) {
-        replyRootId = foldedReplyRootId;
-        ownsSession = handlers.isSessionOwner?.(routing.anchor, larkAppId) ?? false;
-      } else {
-        const seedReplyRootId = await maybeApplySharedTopicSeed({
-          larkAppId, chatId, chatType, message, senderOpenId, messageId, routing, forceTopicApplied,
-          // 群监听命中的消息归属监听自己的会话路由（独立 thread/per_message 或 chat + autoClose），
-          // 负责人 seed 不得把它并进群级会话；监听支路不传负责人回调即可保持原路由。
-          chatManagerAddressed: messageListener ? undefined : chatManagerAddressed,
+      const candidateCrossChatRoots = [message.root_id, message.parent_id]
+        .filter((id): id is string => typeof id === 'string' && id.startsWith('om_'));
+      const crossChatFollowUp = !forceTopicApplied
+        && !ownsThreadSessionBeforeFold
+        && !messageListener
+        && !substituteTrigger
+        && explicitlyMentionedThisBot
+        && chatType === 'group'
+        && candidateCrossChatRoots.length > 0
+        && evaluateTalk(larkAppId, chatId, senderOpenId, undefined, humanSenderUnionId, chatType).reason !== 'blocked'
+        ? (handlers.resolveCrossChatFollowedThread?.(candidateCrossChatRoots, chatId, larkAppId) ?? null)
+        : null;
+      if (crossChatFollowUp) {
+        isAllowed = true;
+        routing.scope = crossChatFollowUp.scope;
+        routing.anchor = crossChatFollowUp.anchor;
+        routingSource = crossChatFollowUp.scope === 'chat' ? 'regular-group-chat' : 'real-thread';
+        replyRootId = undefined;
+        ownsSession = true;
+        logger.info(
+          `[cross-chat-thread:${larkAppId}] human @mention in chat=${chatId.substring(0, 12)} `
+          + `root=${crossChatFollowUp.followedRootMessageId.substring(0, 12)} → `
+          + `sourceChat=${crossChatFollowUp.sourceChatId.substring(0, 12)} session=${crossChatFollowUp.sourceSessionId.substring(0, 8)}`,
+        );
+      } else if (!importedTopicCoordinatorFolded && !yieldToImportedTopicHandler) {
+        const foldedReplyRootId = await maybeFoldMentionedRegularGroupThreadToChat({
+          larkAppId, chatId, chatType, message, routing, forceTopicApplied, mentionedThisBot: explicitlyMentionedThisBot, ownsThreadSession: ownsThreadSessionBeforeFold,
+          answeredRootAtTopLevel: root => handlers.chatSessionAnsweredRootAtTopLevel?.(root, chatId, larkAppId) ?? false,
         });
-        if (seedReplyRootId) {
-          replyRootId = seedReplyRootId;
+        if (foldedReplyRootId) {
+          replyRootId = foldedReplyRootId;
           ownsSession = handlers.isSessionOwner?.(routing.anchor, larkAppId) ?? false;
+        } else {
+          const seedReplyRootId = await maybeApplySharedTopicSeed({
+            larkAppId, chatId, chatType, message, senderOpenId, messageId, routing, forceTopicApplied,
+            // 群监听命中的消息归属监听自己的会话路由（独立 thread/per_message 或 chat + autoClose），
+            // 负责人 seed 不得把它并进群级会话；监听支路不传负责人回调即可保持原路由。
+            chatManagerAddressed: messageListener ? undefined : chatManagerAddressed,
+            mentionsOtherInChat,
+          });
+          if (seedReplyRootId) {
+            replyRootId = seedReplyRootId;
+            ownsSession = handlers.isSessionOwner?.(routing.anchor, larkAppId) ?? false;
+          }
         }
       }
 
@@ -6388,7 +7861,7 @@ export function createLarkEventDispatcherRuntime(
       // Skip p2p: a DM is always 'p2p' and can never be a topic group, so the
       // check can only waste a forceRefresh roundtrip (relevant now that
       // p2pMode==='chat' makes DMs land on chat-scope).
-      if (routing.scope === 'chat' && ownsSession && chatType !== 'p2p') {
+      if (!crossChatFollowUp && routing.scope === 'chat' && ownsSession && chatType !== 'p2p') {
         const freshMode = await getChatMode(larkAppId, chatId, { forceRefresh: true });
         if (freshMode === 'topic') {
           logger.info(
@@ -6407,7 +7880,7 @@ export function createLarkEventDispatcherRuntime(
         }
       }
 
-      const summaryCommandMatch = await resolveSummaryCommandMatch({
+      const summaryCommandMatch = crossChatFollowUp ? undefined : await resolveSummaryCommandMatch({
         larkAppId,
         chatId,
         chatType,
@@ -6438,69 +7911,127 @@ export function createLarkEventDispatcherRuntime(
       // extractMessageTextForRouting 只 join text 节点，拼出来的正文天然以命令开头，
       // 拿它做位置判断会把前导 @ 误判成「命令在最前」（见 commandPrecedesMentions）。
       const commandLeadsMessage = commandPrecedesMentions(message);
-      let pairedForwardSeed;
-      let stalePendingSeed;
-      // Require isAllowed before pairing: a root-linked clarification from a
-      // sender who was /revoked within the grace window must not consume the
-      // seed from the buffer or overwrite the durable paired record. The seed
-      // stays in the buffer and flushes on its original timer. Paired seeds
-      // only arise under never/ambient modes, where a legitimate merge always
-      // requires isAllowed anyway.
-      if (!yieldToImportedTopicHandler && senderOpenId && isAllowed && message.root_id && !isControlCommand) {
-        await waitForSeedRoutingGate(message.root_id);
-        const pairingInput = {
-          larkAppId,
-          chatId,
-          senderOpenId,
-          rootId: message.root_id,
-        };
-        const pairingMentionMode = resolveGroupMentionMode(larkAppId, chatId);
-        const ambientRedirect = pairingMentionMode === 'ambient'
-          && !explicitlyMentionedThisBot
-          && mentionsAnotherMember(larkAppId, message);
-        const pairingDelayEnabled = usesForwardFollowupDelay(pairingMentionMode);
-        if (pairingDelayEnabled && !ambientRedirect) {
-          pairedForwardSeed = forwardFollowups.take(pairingInput);
-        } else if (!pairingDelayEnabled) {
-          stalePendingSeed = forwardFollowups.take(pairingInput);
+      // Require isAllowed before pairing: a root/parent-linked clarification
+      // from a sender who was /revoked within the grace window must not consume
+      // the seed from the buffer or overwrite the durable paired record. The
+      // seed stays in the buffer and flushes on its original timer.
+      const candidateForwardLinkIds: string[] = [];
+      if (typeof message.root_id === 'string' && message.root_id) {
+        candidateForwardLinkIds.push(message.root_id);
+      }
+      if (typeof message.parent_id === 'string' && message.parent_id && message.parent_id !== message.root_id) {
+        candidateForwardLinkIds.push(message.parent_id);
+      }
+      if (
+        !crossChatFollowUp
+        && !yieldToImportedTopicHandler
+        && !messageListener
+        && !substituteTrigger
+        && !forceTopicApplied
+        && senderOpenId
+        && isAllowed
+        && candidateForwardLinkIds.length > 0
+        && !isControlCommand
+      ) {
+        for (const linkId of candidateForwardLinkIds) {
+          await waitForSeedRoutingGate(linkId);
+        }
+        let matchedLinkId: string | undefined;
+        let peekedSeed: ForwardFollowupSeed<PendingForwardTopicPayload> | undefined;
+        for (const linkId of candidateForwardLinkIds) {
+          const candidate = forwardFollowups.peek({
+            larkAppId,
+            chatId,
+            senderOpenId,
+            rootId: linkId,
+          });
+          if (!candidate) continue;
+          // Preserve root_id-only matching for legacy topic seeds; chat-forward
+          // seeds match either root_id or parent_id.
+          if (candidate.payload.forwardKind === 'chat-forward' || linkId === message.root_id) {
+            matchedLinkId = linkId;
+            peekedSeed = candidate;
+            break;
+          }
+        }
+        if (peekedSeed && matchedLinkId) {
+          const pairingInput = {
+            larkAppId,
+            chatId,
+            senderOpenId,
+            rootId: matchedLinkId,
+          };
+          if (peekedSeed.payload.forwardKind === 'chat-forward') {
+            if (routingSource === 'topic-chat' || resolveChatForwardFollowupWaitMs(config.daemon.forwardFollowupWaitMs) <= 0) {
+              stalePendingSeed = forwardFollowups.take(pairingInput);
+            } else {
+              const groupRedirect = chatType === 'group'
+                && resolveGroupMentionMode(larkAppId, chatId) !== 'never'
+                && !explicitlyMentionedThisBot
+                && await mentionsOtherInChat();
+              if (!groupRedirect) {
+                pairedForwardSeed = forwardFollowups.take(pairingInput);
+              }
+            }
+          } else {
+            const pairingMentionMode = resolveGroupMentionMode(larkAppId, chatId);
+            const pairingDelayEnabled = usesForwardFollowupDelay(pairingMentionMode);
+            const ambientRedirect = pairingDelayEnabled
+              && pairingMentionMode === 'ambient'
+              && !explicitlyMentionedThisBot
+              && await mentionsOtherInChat();
+            if (pairingDelayEnabled && !ambientRedirect) {
+              pairedForwardSeed = forwardFollowups.take(pairingInput);
+            } else if (!pairingDelayEnabled) {
+              // A held auto-start seed pairs under any mention mode (#3784); any
+              // other held seed here is stale (the chat left never/ambient).
+              const held = forwardFollowups.take(pairingInput);
+              if (held?.payload.autoTopicSeed) pairedForwardSeed = held;
+              else stalePendingSeed = held;
+            }
+          }
         }
       }
       if (pairedForwardSeed) {
-        // The clarification becomes the visible Lark topic root. The earlier
-        // forwarded seed is retained only as prompt context, so the bot never
-        // emits a reply under the forwarding bubble itself.
-        routing.scope = 'thread';
-        routing.anchor = messageId;
-        routingSource = 'topic-chat';
-        replyRootId = undefined;
-        ownsSession = false;
-        try {
-          putForwardFollowup(larkAppId, {
-            messageId: pairedForwardSeed.messageId,
-            dueAt: Date.now(),
-            payload: {
-              data,
-              ctx: {
-                ...pairedForwardSeed.payload.ctx,
-                chatId,
-                messageId,
-                chatType,
-                larkAppId,
-                scope: 'thread',
-                anchor: messageId,
-                replyRootId: undefined,
-                forwardSeedData: pairedForwardSeed.payload.data,
-              },
-              ownsSession: false,
-            },
-          });
-        } catch (err) {
-          logger.warn(`[forward-followup] failed to persist provisional paired payload: ${err}`);
+        // Keep the unpaired seed record intact on disk until all pre-dispatch
+        // gates (`beforeSessionTurn`, summary prompt, etc.) succeed; only then
+        // overwrite it with the paired payload before dispatching below.
+        if (pairedForwardSeed.payload.forwardKind === 'chat-forward') {
+          const seedCtx = pairedForwardSeed.payload.ctx;
+          if (seedCtx.scope === 'chat') {
+            routing.scope = 'chat';
+            routing.anchor = seedCtx.anchor;
+            routingSource = chatType === 'p2p' ? 'p2p' : 'regular-group-chat';
+            replyRootId = replyRootId ?? seedCtx.replyRootId;
+            ownsSession = handlers.isSessionOwner?.(routing.anchor, larkAppId) ?? pairedForwardSeed.payload.ownsSession;
+          } else {
+            const p2pMode = getBot(larkAppId)?.config?.p2pMode;
+            routing.scope = 'thread';
+            routing.anchor = (p2pMode !== 'group' && message.root_id === pairedForwardSeed.messageId && message.thread_id)
+              ? pairedForwardSeed.messageId
+              : messageId;
+            routingSource = 'p2p';
+            replyRootId = undefined;
+            ownsSession = handlers.isSessionOwner?.(routing.anchor, larkAppId) ?? false;
+          }
+          logger.info(
+            `[forward-followup] merged chat-forward seed=${pairedForwardSeed.messageId.substring(0, 12)} ` +
+            `into msg=${messageId.substring(0, 12)} chat=${chatId.substring(0, 12)} scope=${routing.scope}`,
+          );
+        } else {
+          // The clarification becomes the visible Lark topic root. The earlier
+          // forwarded seed is retained only as prompt context, so the bot never
+          // emits a reply under the forwarding bubble itself.
+          routing.scope = 'thread';
+          routing.anchor = messageId;
+          routingSource = 'topic-chat';
+          replyRootId = undefined;
+          ownsSession = false;
+          logger.info(
+            `[forward-followup] merged seed=${pairedForwardSeed.messageId.substring(0, 12)} ` +
+            `into msg=${messageId.substring(0, 12)} chat=${chatId.substring(0, 12)}`,
+          );
         }
-        logger.info(
-          `[forward-followup] merged seed=${pairedForwardSeed.messageId.substring(0, 12)} ` +
-          `into msg=${messageId.substring(0, 12)} chat=${chatId.substring(0, 12)}`,
-        );
       }
 
       // Permission gating — same shape as before, just keyed on
@@ -6512,6 +8043,8 @@ export function createLarkEventDispatcherRuntime(
       //   p2p                     → allowlist only
       // 免@ 斜杠命令的命中结果：在群聊闸里结算，随 ctx 下发给 daemon 渲染 prompt。
       let commandTrigger: CommandTriggerMatch | undefined;
+      /** Set when this message is admitted only as an autoStartOnNewTopic seed. */
+      let autoTopicSeed = false;
       if (chatType === 'group') {
         const mentionMode = resolveGroupMentionMode(larkAppId, chatId);
         const soloGroupMentionBypass = isSoloGroupMentionBypassEnabled(larkAppId, chatId);
@@ -6519,11 +8052,22 @@ export function createLarkEventDispatcherRuntime(
         // 用户 @ 新 bot」窗口）,用 revalidateSolo 重查真实人数;但 @ 不等于对方在
         // 群里——飞书允许 @ 群外的人,重查后仍是 1人1bot 就照常走末条 solo 放行。
         // 缓存已是多人/多 bot 时直接用缓存,多 bot 群里的 @ 不会多打 API。
-        const mentionsOther = mentionsAnotherMember(larkAppId, message);
+        const mentionsOtherSyntactic = mentionsAnotherMember(larkAppId, message);
         let stats: { userCount: number; botCount: number } | null = null;
         if (soloGroupMentionBypass && ownsSession && !replyRootId && mentionMode !== 'never') {
-          stats = await getGroupStats(larkAppId, chatId, { requireFresh: !!primary, revalidateSolo: mentionsOther });
+          stats = await getGroupStats(larkAppId, chatId, { requireFresh: !!primary, revalidateSolo: mentionsOtherSyntactic });
         }
+        // ambient / 已拥有话题的 topic 条款要用 mentionsOther：@ 的对象都不在本群时不算点名让路，
+        // 按群内成员核验。免@ 命令的让路判定（commandYieldsToMention）只在候选命令真的命中后
+        // 才核验——默认 always 的 bot 收到「@别的 bot /status」时用不上这个结果，不为它拉名单。
+        const mentionsOther = isAllowed && mentionsOtherSyntactic && (
+          mentionMode === 'ambient'
+          || (mentionMode === 'topic' && ownsSession && !!message.thread_id)
+        )
+          ? await mentionsOtherInChat()
+          : mentionsOtherSyntactic;
+        const commandYieldsToMention = async (): Promise<boolean> =>
+          !commandLeadsMessage && mentionsOtherSyntactic && await mentionsOtherInChat();
         // 免@ 斜杠命令（commandTriggers）：与「群聊 @ 策略」正交 —— 它不放开整个群
         // 的免@，只放开配置里那几条命令，所以 mentionMode 留在默认 'always' 的群
         // 也能用。三道闸（群范围 / 命令白名单 / 保留命令 fail-closed）都在
@@ -6534,17 +8078,19 @@ export function createLarkEventDispatcherRuntime(
         //   • `!!triggeredCommand` 必须在前 —— 它让 resolvePassthroughCommands
         //     （建 Set + 解析 adapter 默认集）只在真是斜杠命令时才求值，不进每条
         //     群消息的热路径。
-        //   • `!mentionsOther` 与 ambient 同款语义：`@张三 /solve` 是指给张三的，
+        //   • 让路（commandYieldsToMention）与 ambient 同款语义：`@张三 /solve` 是指给张三的，
         //     命令形态不改变「点名了别人就让路」这条群礼仪。但只有**命令之前**的
         //     @ 才算点名让路：`/solve @张三` 里的 @ 是命令自己的参数，命令仍然是
         //     冲本 bot 来的，所以用 commandLeadsMessage 放行（见其定义处）。
         //   • 只认普通群顶层（regular-group-*）：话题群（topic-chat）与话题内回复
         //     （real-thread）各有自己的续话规则，不该被一条裸命令另开一路。
-        const commandTriggerEntry = isAllowed
-          && (!mentionsOther || commandLeadsMessage)
+        const commandTriggerCandidate = !crossChatFollowUp && isAllowed
           && (routingSource === 'regular-group-chat' || routingSource === 'regular-group-thread')
           && triggeredCommand
           ? matchCommandTrigger(larkAppId, chatId, triggeredCommand, resolvePassthroughCommands(larkAppId))
+          : undefined;
+        const commandTriggerEntry = commandTriggerCandidate && !(await commandYieldsToMention())
+          ? commandTriggerCandidate
           : undefined;
         // 命中的条目连同本条消息的参数一起下发；模板渲染在 daemon 侧做（与
         // messageListener 同款：dispatcher 只判定，daemon 才拼 prompt）。
@@ -6569,9 +8115,9 @@ export function createLarkEventDispatcherRuntime(
         // 解析不出同一条内置命令，群闸就不放行，杜绝「放行后 daemon 落建会话/
         // auto-worktree」。
         const builtinMentionlessCommand = isAllowed
-          && (!mentionsOther || commandLeadsMessage)
           && isBuiltinMentionlessInvocation(triggeredCommand, strippedRoutingText)
           && builtinMentionlessConfirmedByDaemonLane(data, triggeredCommand)
+          && !(await commandYieldsToMention())
           ? triggeredCommand
           : undefined;
         // replyRootId means this turn has already been explicitly addressed
@@ -6605,9 +8151,10 @@ export function createLarkEventDispatcherRuntime(
         // 默认 'always' 在多人群里必须 @，想要话题内免@续话就把 mentionMode 配成
         // 'topic'（下方条款已同时覆盖话题群 thread 与普通群 shared topic），
         // 'never'/'ambient' 亦按各自语义生效。1人1bot 群在 solo 开关启用时走末条放行。
-        // 注：pairedForwardSeed 仅在 never/ambient 模式下产生，且 ambient redirect
-        // 已在配对前排除，故 isAllowed=true 时下方 never/ambient 条款必然放行；
-        // 不在此单独加 clause，以免 isAllowed=false 时绕过权限检查。
+        // 注：pairedForwardSeed 在 never/ambient 模式下产生（ambient redirect 已在配对前
+        // 排除，isAllowed=true 时下方 never/ambient 条款必然放行）；另有一种是和
+        // autoStartOnNewTopic 自动开工的种子配对（任何 @ 模式，#3784），下方单列一条
+        // 带 isAllowed 的放行，isAllowed=false 时不会绕过权限检查。
         // 末条 solo 放行不看 mentionsOther：消息 @ 了别的具体成员时,上面已用
         // revalidateSolo 重查过人数——「刚拉新 bot、缓存仍是陈旧 {1,1}」会查出多 bot
         // 而不放行；重查后仍是 1人1bot,说明被 @ 的人不在群里（飞书允许 @ 群外的人）,
@@ -6619,12 +8166,17 @@ export function createLarkEventDispatcherRuntime(
           );
           return;
         }
-        const relax = (!!replyRootId && isAllowed)
+        const relax = !!crossChatFollowUp
+          || (!!replyRootId && isAllowed)
           || (!!substituteTrigger && isAllowed)
           || !!messageListener
           || (isAllowed && mentionMode === 'never')
           || (isAllowed && mentionMode === 'ambient' && !mentionsOther)
           || (isAllowed && mentionMode === 'topic' && ownsSession && !!message.thread_id && !mentionsOther)
+          // A clarification paired with a held auto-start seed (#3784) or an
+          // already-admitted chat-scope forward seed: the seed already passed
+          // group admission, and pairing itself required isAllowed + non-redirect.
+          || (isAllowed && (!!pairedForwardSeed?.payload.autoTopicSeed || pairedForwardSeed?.payload.forwardKind === 'chat-forward'))
           || commandTriggerRelax
           || !!builtinMentionlessCommand
           || (soloGroupMentionBypass && ownsSession && isAllowed && !!stats && stats.userCount <= 1 && stats.botCount <= 1);
@@ -6702,6 +8254,7 @@ export function createLarkEventDispatcherRuntime(
               return;
             }
             logger.info(`[auto-start:新话题] ${chatId.substring(0, 12)} 新话题免@自动开工 msg=${messageId.substring(0, 12)}`);
+            autoTopicSeed = true;
           }
         }
       } else if (!isAllowed) {
@@ -6729,12 +8282,16 @@ export function createLarkEventDispatcherRuntime(
         );
       }
       const ctx: RoutingContext = {
-        chatId,
+        chatId: crossChatFollowUp?.sourceChatId ?? chatId,
         messageId,
         chatType,
         larkAppId,
         ...routing,
-        regularGroupTopLevel: routingSource === 'regular-group-chat' || routingSource === 'regular-group-thread',
+        ...(crossChatFollowUp?.runtimeRoutingAnchor
+          ? { runtimeRoutingAnchor: crossChatFollowUp.runtimeRoutingAnchor }
+          : {}),
+        ...(crossChatFollowUp ? { crossChatThreadFollowUp: crossChatFollowUp } : {}),
+        regularGroupTopLevel: !crossChatFollowUp && (routingSource === 'regular-group-chat' || routingSource === 'regular-group-thread'),
         replyRootId,
         promptOverride,
         commandTrigger,
@@ -6762,7 +8319,7 @@ export function createLarkEventDispatcherRuntime(
             : {}
         ),
       };
-      if (explicitlyMentionedThisBot) {
+      if (explicitlyMentionedThisBot && !crossChatFollowUp) {
         const before = await handlers.beforeSessionTurn?.(data, ctx, { senderOpenId, explicitlyMentionedThisBot });
         if (before?.block) return;
         if (before?.anchorOverride) ctx.anchor = before.anchorOverride;
@@ -6779,10 +8336,11 @@ export function createLarkEventDispatcherRuntime(
       if (chatType === 'p2p' && forceTopicApplied) {
         recordP2pForceTopicRoot(larkAppId, messageId, chatId);
       }
-      const payload = { data, ctx, ownsSession } satisfies PendingForwardTopicPayload;
       const groupMentionMode = resolveGroupMentionMode(larkAppId, chatId);
       const shouldDelayTopicSeed = config.daemon.forwardFollowupWaitMs > 0
-        && usesForwardFollowupDelay(groupMentionMode)
+        // Durable primary routing cannot hold seeds yet (it throws below), so an
+        // auto-start seed there keeps starting at once, as before (#3784).
+        && (usesForwardFollowupDelay(groupMentionMode) || (autoTopicSeed && !primary))
         && !pairedForwardSeed
         && !isControlCommand
         && !!senderOpenId
@@ -6790,14 +8348,64 @@ export function createLarkEventDispatcherRuntime(
         && ctx.scope === 'thread'
         && ctx.anchor === messageId
         && !ownsSession;
-      if (shouldDelayTopicSeed) {
+      const chatForwardWaitMs = resolveChatForwardFollowupWaitMs(config.daemon.forwardFollowupWaitMs);
+      const isChatOrP2pForwardTarget =
+        (chatType === 'p2p' && routingSource === 'p2p')
+        || (chatType === 'group' && ctx.scope === 'chat' && routingSource === 'regular-group-chat');
+      const shouldDelayChatForwardSeed = !shouldDelayTopicSeed
+        && chatForwardWaitMs > 0
+        && !primary
+        && !pairedForwardSeed
+        && !isControlCommand
+        && !forceTopicApplied
+        && !!senderOpenId
+        && !message.root_id
+        && !message.thread_id
+        && !message.parent_id
+        && !ctx.messageListener
+        && !ctx.substituteTrigger
+        && !ctx.crossChatThreadFollowUp
+        && !ctx.summaryCommand
+        && isChatOrP2pForwardTarget
+        && CHAT_SCOPE_FORWARD_SEED_TYPES.has(inboundMessageType);
+      const payload = {
+        data,
+        ctx,
+        ownsSession,
+        ...(autoTopicSeed ? { autoTopicSeed: true } : {}),
+        ...(shouldDelayChatForwardSeed ? { forwardKind: 'chat-forward' as const } : {}),
+      } satisfies PendingForwardTopicPayload;
+
+      // Preserve strict FIFO ordering on chat-scope anchors: if the same sender
+      // has an earlier unlinked chat-forward seed held on this anchor and sends a
+      // new non-control message that did NOT pair with it, drain the earlier
+      // seed(s) ahead of this message so a newer turn never overtakes an older seed.
+      const priorChatForwardSeeds = (
+        !primary
+        && !pairedForwardSeed
+        && !isControlCommand
+        && ctx.scope === 'chat'
+        && !!senderOpenId
+      )
+        ? forwardFollowups.takeMatching(seed =>
+            seed.larkAppId === larkAppId
+            && seed.chatId === chatId
+            && seed.senderOpenId === senderOpenId
+            && seed.payload.forwardKind === 'chat-forward'
+            && seed.payload.ctx.scope === 'chat'
+            && seed.payload.ctx.anchor === ctx.anchor,
+          )
+        : [];
+
+      if (shouldDelayTopicSeed || shouldDelayChatForwardSeed) {
         if (primary) {
           throw new Error('durable primary routing does not yet support delayed forward-followup seeds');
         }
+        const holdWaitMs = shouldDelayTopicSeed ? config.daemon.forwardFollowupWaitMs : chatForwardWaitMs;
         try {
           putForwardFollowup(larkAppId, {
             messageId,
-            dueAt: Date.now() + config.daemon.forwardFollowupWaitMs,
+            dueAt: Date.now() + holdWaitMs,
             payload,
           });
           if (forwardFollowups.hold({
@@ -6807,10 +8415,16 @@ export function createLarkEventDispatcherRuntime(
             messageId,
             payload,
             flush: delayedPayload => dispatchPersistedForwardFollowup(messageId, delayedPayload),
-          })) {
+          }, holdWaitMs)) {
+            for (const prior of priorChatForwardSeeds) {
+              void dispatchPersistedForwardFollowup(prior.messageId, prior.payload)
+                .catch(err => logger.warn(
+                  `[forward-followup] failed to flush prior chat-forward seed=${prior.messageId.substring(0, 12)}: ${err}`,
+                ));
+            }
             logger.debug(
-              `[forward-followup] holding topic seed msg=${messageId.substring(0, 12)} ` +
-              `for ${config.daemon.forwardFollowupWaitMs}ms`,
+              `[forward-followup] holding ${shouldDelayChatForwardSeed ? 'chat-forward' : 'topic'} seed ` +
+              `msg=${messageId.substring(0, 12)} for ${holdWaitMs}ms`,
             );
             return;
           }
@@ -6824,39 +8438,58 @@ export function createLarkEventDispatcherRuntime(
         if (primary) {
           throw new Error('durable primary routing does not yet support paired forward-followup seeds');
         }
+        const pairedPayload: PendingForwardTopicPayload = {
+          ...payload,
+          ...(pairedForwardSeed.payload.forwardKind ? { forwardKind: pairedForwardSeed.payload.forwardKind } : {}),
+        };
         try {
           putForwardFollowup(larkAppId, {
             messageId: pairedForwardSeed.messageId,
             dueAt: Date.now(),
-            payload,
+            payload: pairedPayload,
           });
         } catch (err) {
           logger.warn(`[forward-followup] failed to persist paired payload before dispatch: ${err}`);
         }
-        void dispatchPersistedForwardFollowup(pairedForwardSeed.messageId, payload)
+        pairedForwardSeedDispatched = true;
+        void dispatchPersistedForwardFollowup(pairedForwardSeed.messageId, pairedPayload)
           .catch(err => logger.error(`Error handling paired message event: ${err}`));
         return;
       }
 
-      if (stalePendingSeed) {
+      const pendingSeedsToFlush = [
+        ...(stalePendingSeed ? [stalePendingSeed] : []),
+        ...priorChatForwardSeeds.filter(seed => seed.messageId !== stalePendingSeed?.messageId),
+      ];
+      if (pendingSeedsToFlush.length > 0) {
         if (primary) {
           throw new Error('durable primary routing does not yet support stale forward-followup seeds');
         }
-        // The mention mode changed while a seed was held. Release the raw chat
-        // ingress lane immediately, but enqueue the stale seed before the
-        // current reply once session restoration is complete. Both calls append
-        // synchronously to the same canonical FIFO; their handler completion is
-        // deliberately not awaited by the raw lane.
-        void sessionsReady.then(() => {
-          void dispatchHumanMessage(stalePendingSeed.payload)
-            .then(() => removeForwardFollowup(larkAppId, stalePendingSeed.messageId))
-            .catch(err => logger.warn(
-              `[forward-followup] failed to flush stale seed=${stalePendingSeed.messageId.substring(0, 12)}; `
-              + `continuing current msg=${messageId.substring(0, 12)}: ${err}`,
-            ));
+        stalePendingSeedDispatched = true;
+        const enqueuePendingThenCurrent = () => {
+          for (const pendingSeed of pendingSeedsToFlush) {
+            void dispatchHumanMessage(pendingSeed.payload)
+              .then(() => removeForwardFollowup(larkAppId, pendingSeed.messageId))
+              .catch(err => logger.warn(
+                `[forward-followup] failed to flush pending seed=${pendingSeed.messageId.substring(0, 12)}; `
+                + `continuing current msg=${messageId.substring(0, 12)}: ${err}`,
+              ));
+          }
           void dispatchHumanMessage(payload)
             .catch(err => logger.error(`Error handling message event: ${err}`));
-        }).catch(err => logger.error(`Error awaiting restored sessions for stale seed: ${err}`));
+        };
+        // Release the raw chat ingress lane immediately, but enqueue earlier
+        // pending seeds ahead of the current message once session restoration
+        // is complete. All calls append synchronously to the same canonical
+        // FIFO; their handler completion is deliberately not awaited by the raw lane.
+        if (!sessionsRestored || startupDeferredAnchors.has(ctx.anchor)) {
+          void queueStartupDeferredAnchor(ctx.anchor, async () => {
+            await sessionsReady;
+            enqueuePendingThenCurrent();
+          }).catch(err => logger.error(`Error awaiting restored sessions for pending seed: ${err}`));
+        } else {
+          enqueuePendingThenCurrent();
+        }
         return;
       }
 
@@ -6874,12 +8507,38 @@ export function createLarkEventDispatcherRuntime(
         await dispatchHumanMessage(payload);
         return primaryResult(ctx, primary);
       }
+      // Join the per-anchor tail even after sessionsRestored flips true: the
+      // restored flush may still be running, and this message may have crossed
+      // its own async gates while readiness was published.
+      const startupDeferred = startupDeferredAnchors.get(ctx.anchor);
+      if (startupDeferred) {
+        void startupDeferred.then(() => dispatchHumanMessage(payload))
+          .catch(err => logger.error(`Error handling message event: ${err}`));
+        return;
+      }
       void dispatchHumanMessage(payload)
         .catch(err => logger.error(`Error handling message event: ${err}`));
     } catch (err) {
       logger.error(`Error handling message event: ${err}`);
       if (primary) throw err;
     } finally {
+      // Taking a paired/stale candidate clears its only in-memory timer. Any
+      // return or throw before the canonical dispatch was enqueued must flush
+      // the original unpaired payload here, not just the catch/blocked paths.
+      // Successful paths set the dispatched flag before enqueueing; setting it
+      // here before the async attempt also gives each taken seed one rescue.
+      if (!primary && pairedForwardSeed && !pairedForwardSeedDispatched) {
+        pairedForwardSeedDispatched = true;
+        const seedToRescue = pairedForwardSeed;
+        void dispatchPersistedForwardFollowup(seedToRescue.messageId, seedToRescue.payload)
+          .catch(flushErr => logger.warn(`[forward-followup] failed to rescue paired seed=${seedToRescue.messageId.substring(0, 12)}: ${flushErr}`));
+      }
+      if (!primary && stalePendingSeed && !stalePendingSeedDispatched) {
+        stalePendingSeedDispatched = true;
+        const staleToRescue = stalePendingSeed;
+        void dispatchPersistedForwardFollowup(staleToRescue.messageId, staleToRescue.payload)
+          .catch(flushErr => logger.warn(`[forward-followup] failed to rescue stale seed=${staleToRescue.messageId.substring(0, 12)}: ${flushErr}`));
+      }
       seedRoutingGate?.complete();
     }
   }
@@ -6953,8 +8612,11 @@ export function createLarkEventDispatcherRuntime(
       // 让下游与 WS 事件完全同形：REST 正文在 body.content，把它提升到 content
       //（resolveNonsupportMessage 回读时也是这么做的）。编辑富文本编辑器额外包了
       // <p> 段落，需先还原为普通 text 消息形态。
-      if (current.body?.content) {
-        data.message.content = unwrapEditedTextContent(current.body.content);
+      if (typeof current.body?.content === 'string') {
+        const msgType = data.message.message_type ?? current.msg_type;
+        data.message.content = (!msgType || msgType === 'text')
+          ? unwrapParagraphWrappedTextContent(current.body.content)
+          : current.body.content;
       }
 
       // 群聊上下文共享：编辑后的正文也要进旁听记录，而且必须在下面各种早退
@@ -6968,7 +8630,10 @@ export function createLarkEventDispatcherRuntime(
       data.__groupContextHandled = true;
       try {
         const editedChatId: string | undefined = data.message?.chat_id;
-        if (editedChatId && data.message.chat_type !== 'p2p' && isGroupContextEnabled(larkAppId, editedChatId)) {
+        // 个人助理模式不允许多人群：多人群的编辑不旁听（私聊本就不采集）。
+        if (editedChatId && !hasPrivateOncallIngress(larkAppId, data)
+          && data.message.chat_type !== 'p2p' && isGroupContextEnabled(larkAppId, editedChatId)
+          && !(assistantMultiUserGroupsOff(larkAppId) && await assistantGroupIsMultiUser(larkAppId, editedChatId))) {
           const mode = getCachedChatMode(larkAppId, editedChatId) ?? await getChatModeStrict(larkAppId, editedChatId);
           if (mode === 'p2p') data.message.chat_type = 'p2p';
           else if (mode === 'group' || mode === 'topic') {
@@ -7179,7 +8844,10 @@ export function createLarkEventDispatcherRuntime(
     // 标记已处理避免复入链路重复采集。
     const data = larkReceiveEventFromHistoryMessage(current, current.chat_id ?? chatId);
     if (typeof current.body?.content === 'string') {
-      data.message.content = unwrapEditedTextContent(current.body.content);
+      const msgType = data.message.message_type ?? current.msg_type;
+      data.message.content = (!msgType || msgType === 'text')
+        ? unwrapParagraphWrappedTextContent(current.body.content)
+        : current.body.content;
     }
     data.__groupContextHandled = true;
     await ensureBotOpenId(larkAppId).catch(() => { /* degrade; heartbeat retries */ });
@@ -7226,12 +8894,15 @@ export function createLarkEventDispatcherRuntime(
     runtimeOptions.primaryRecoverySettleMs ?? PRIMARY_INGRESS_RECOVERY_SETTLE_MS,
   ));
 
+  const primaryRecoveryPacer = newPrimaryRecoveryPacer();
+
   type PrimaryIngressInput = Parameters<
     NonNullable<LarkEventDispatcherRuntimeOptions['enqueuePrimary']>
   >[0];
+  const DEFERRED_PRIMARY_ENQUEUE = Symbol('deferred_primary_enqueue');
   let primaryIngressReservationTail = Promise.resolve();
   const enqueuePrimaryInArrivalOrder = (
-    buildInput: () => PrimaryIngressInput | Promise<PrimaryIngressInput>,
+    buildInput: () => PrimaryIngressInput | null | Promise<PrimaryIngressInput | null>,
   ): Promise<unknown> => {
     let resolveAck!: (value: unknown) => void;
     let rejectAck!: (error: unknown) => void;
@@ -7244,6 +8915,10 @@ export function createLarkEventDispatcherRuntime(
       .then(async () => {
         try {
           const input = await buildInput();
+          if (input === null) {
+            resolveAck(DEFERRED_PRIMARY_ENQUEUE);
+            return;
+          }
           // Register the concrete partition tail before releasing the app-wide
           // arrival slot. In primary multi-replica mode this write is valid on
           // every SDK client: Feishu uses cluster delivery and randomly picks
@@ -7296,6 +8971,12 @@ export function createLarkEventDispatcherRuntime(
         // 这次入群不跑入群钩子 / 入群命令 / 拉 owner / 自动开工，不发言也不开会话。
         if (isStewardSilentJoin(config.session.dataDir, larkAppId, chatId)) {
           logger.info(`[steward-join] joined chat=${chatId.substring(0, 12)} silently as a steward; skipping group-join actions`);
+          return;
+        }
+        // 个人助理模式不允许多人群：被拉进真人 ≥2 的群时入群钩子 / 入群命令 / 拉 owner / 归属 / 自动开工一概不做。
+        if (assistantMultiUserGroupsOff(larkAppId)
+          && (await getGroupStats(larkAppId, chatId, { requireFresh: true })).userCount !== 1) {
+          logger.info(`[assistant-mode:${larkAppId}] bot added to multi-user group ${chatId.substring(0, 12)}; ignoring`);
           return;
         }
         logger.info(`[auto-start:入群] bot added to chat=${chatId.substring(0, 12)} by ${String(operatorOpenId ?? '?').substring(0, 12)}`);
@@ -7355,6 +9036,16 @@ export function createLarkEventDispatcherRuntime(
     'im.chat.member.user.deleted_v1': (data: any) => {
       const chatId: string | undefined = data?.chat_id;
       if (chatId) invalidateChatStats(larkAppId, chatId);
+      if (chatId && handlers.handleChatMemberUserDeleted) {
+        const users: unknown = data?.users;
+        const ids = (Array.isArray(users) ? users : [])
+          .map((u: any) => u?.user_id?.open_id)
+          .filter((v: unknown): v is string => typeof v === 'string' && v.length > 0);
+        if (ids.length) {
+          void Promise.resolve(handlers.handleChatMemberUserDeleted(chatId, ids, larkAppId))
+            .catch(err => logger.warn(`[event] handleChatMemberUserDeleted failed: ${String(err)}`));
+        }
+      }
     },
     // 文档评论入口（/watch-comment / /subscribe-lark-doc）。notice 事件主要覆盖 @Bot
     // 通知；普通评论由 daemon 应用身份轮询补齐，不依赖逐文件 subscribe API。
@@ -7411,7 +9102,7 @@ export function createLarkEventDispatcherRuntime(
               throw new Error('stable card interaction/session identity is missing');
             }
             const eventId = durableLarkSessionControlEventId(larkAppId, stableEventId);
-            const partitionKey = durableLarkSessionControlPartition(larkAppId, sessionId);
+            const partitionKey = durableInteractiveSessionControlPartition(larkAppId, sessionId);
             const inserted = await runtimeOptions.enqueuePrimaryControl({ eventId, partitionKey, data });
             if ((inserted as { kind?: unknown } | undefined)?.kind === 'duplicate') {
               return {
@@ -7483,14 +9174,35 @@ export function createLarkEventDispatcherRuntime(
     // botmux 不消费表情事件，注册显式 no-op 把这条噪声静默掉。
     'im.message.reaction.created_v1': () => {},
     'im.message.reaction.deleted_v1': () => {},
-    'im.message.receive_v1': (data: any) => {
+    'im.message.receive_v1': function receiveMessage(rawData: any, privateReceiptSettled = false): any {
+      // Redact and unwrap `<p>…</p>` rich-text wrappers at the earliest synchronous
+      // boundary, before pre-ACK capture, slash-command routing, or durable Inbox
+      // persistence can observe an alternate raw representation. The settled-receipt
+      // re-entry passes the already redacted and normalized event.
+      let data = privateReceiptSettled
+        ? rawData
+        : normalizeInboundTextEvent(redactProtectedLarkEvent(rawData, config.session.dataDir));
       // The SDK acknowledges when this callback returns. Capture before the
       // ordinary ACK-safe async scheduler, or a crash could lose accepted input.
       // Durable primary is the exception: its callback must first persist the
-      // complete event in Inbox. The claimed consumer performs capture below,
+      // redacted event in Inbox. The claimed consumer performs capture below,
       // so a crash before ACK cannot lose accepted input and a crash after ACK
       // cannot bypass the provider-neutral retry/fencing path.
-      if (!runtimeOptions.enqueuePrimary && handlers.captureHumanInput?.(data)) {
+      const privateIngressKind = privateOncallIngressKind(larkAppId, data);
+      const privateIngress = privateIngressKind !== undefined;
+      if (!privateReceiptSettled && !runtimeOptions.enqueuePrimary
+        && privateIngressKind === 'pending' && data?.sender?.sender_type === 'user') {
+        const owner = data.sender.sender_id?.open_id;
+        if (owner?.startsWith('ou_')) {
+          // Do not claim or capture an ambiguous DM before the provider identity
+          // is known. Waiting before ACK lets a crash safely redeliver the event;
+          // the settled receipt then decides between private and ordinary capture.
+          return serializeByAnchor(privateIntakeDeliveryLane(larkAppId, owner), async () => {}, 0)
+            .then(() => receiveMessage(data, true));
+        }
+      }
+      if (privateIngress && data?.message?.chat_type !== 'p2p') data = { ...data, __oncallPrivateGroupIngress: true };
+      if (!runtimeOptions.enqueuePrimary && !privateIngress && handlers.captureHumanInput?.(data)) {
         if (data?.message?.message_id) markMessageTriggered(larkAppId, data.message.message_id);
         return;
       }
@@ -7501,16 +9213,24 @@ export function createLarkEventDispatcherRuntime(
       const messageIdForKey = data?.message?.message_id;
       const eventKey = `im.message.receive_v1:${larkAppId}:${messageIdForKey ?? eventIdForKey(data) ?? unkeyableEventKey()}`;
       const claim = messageIdForKey
-        ? () => claimMessageOnce(larkAppId, messageIdForKey)
+        ? privateIngress && data?.message?.chat_type !== 'p2p'
+          ? () => !isMessageTriggerClaimed(larkAppId, messageIdForKey)
+          : () => claimMessageOnce(larkAppId, messageIdForKey)
         : () => claimEventOnce(eventKey);
       const rawMessage = data?.message;
       const ingressAnchor = rawMessageIngressAnchor(larkAppId, rawMessage);
-      if (runtimeOptions.enqueuePrimary) {
-        return enqueuePrimaryInArrivalOrder(() => ({
-          eventId: eventKey,
-          partitionKey: ingressAnchor,
-          data,
-        })).then(() => undefined);
+      if (runtimeOptions.enqueuePrimary && !isTraeLoginCallbackEvent(data)) {
+        const chatModeReady = rawMessage?.chat_type === 'group'
+          ? runtimeOptions.awaitPrimaryOrderingChatMode?.(rawMessage?.chat_id)
+          : undefined;
+        return enqueuePrimaryInArrivalOrder(async () => {
+          if (chatModeReady) await chatModeReady;
+          return {
+            eventId: eventKey,
+            partitionKey: ingressAnchor,
+            data,
+          };
+        }).then(() => undefined);
       }
       let seedRoutingGate: { ready: Promise<void>; complete: () => void } | undefined;
       // Reserve the app/chat ingress lane before any routing await. Canonical
@@ -7523,7 +9243,7 @@ export function createLarkEventDispatcherRuntime(
           // SDK ACK path. It runs beside the existing SQLite route and cannot
           // suppress or delay that route on failure. `primary` remains blocked
           // until a durable claim loop owns processing instead of this mirror.
-          if (durableInboxShadow) {
+          if (durableInboxShadow && !isTraeLoginCallbackEvent(data)) {
             void enqueueDurableLarkMessage(durableInboxShadow, {
               larkAppId,
               eventId: eventKey,
@@ -7549,11 +9269,15 @@ export function createLarkEventDispatcherRuntime(
         claim,
       );
       const rawSenderType = data?.sender?.sender_type;
+      const rawMsgType = rawMessage?.message_type ?? rawMessage?.msg_type;
+      const mayHoldSeed = rawMessage?.chat_type !== 'p2p'
+        || (!rawMessage?.parent_id && CHAT_SCOPE_FORWARD_SEED_TYPES.has(rawMsgType));
       if (
         scheduled
+        && !privateIngress
         && config.daemon.forwardFollowupWaitMs > 0
         && rawMessage?.message_id
-        && rawMessage.chat_type !== 'p2p'
+        && mayHoldSeed
         && !rawMessage.root_id
         && !rawMessage.thread_id
         && rawSenderType !== 'app'
@@ -7588,7 +9312,7 @@ export function createLarkEventDispatcherRuntime(
     'im.message.updated_v1': async (data: any) => {
       const eventMessage = data?.message ?? data?.event?.message;
       const eventKey = `im.message.updated_v1:${larkAppId}:${eventIdForKey(data) ?? eventMessage?.message_id ?? unkeyableEventKey()}`;
-      if (runtimeOptions.enqueuePrimary) {
+      if (runtimeOptions.enqueuePrimary && !isTraeLoginCallbackEvent(data)) {
         // updated_v1 frequently omits chat_id.  Resolve it before durable
         // enqueue so an edit cannot escape to __chatless__ and overtake the
         // recovered receive row in the real chat partition.  Lookup failure
@@ -7602,12 +9326,32 @@ export function createLarkEventDispatcherRuntime(
         // consumes their results in order. Attach a handler immediately so a
         // fast rejection cannot become unhandled while an earlier slot waits.
         void ingressAnchor.catch(() => undefined);
-        return enqueuePrimaryInArrivalOrder(async () => ({
+        const ordering = runtimeOptions.resolvePrimaryUpdatedOrdering?.(data, { deferrable: true })
+          .catch(() => undefined);
+        const editInput = async (orderingKey: string | undefined) => ({
           eventId: eventKey,
-          eventType: 'lark.im.message.updated_v1',
+          eventType: 'lark.im.message.updated_v1' as const,
           partitionKey: await ingressAnchor,
           data,
-        })).then(() => undefined);
+          ...(orderingKey ? { orderingKey } : {}),
+        });
+        return enqueuePrimaryInArrivalOrder(async () => {
+          const resolved = ordering ? await ordering : undefined;
+          // If the receive row has not been persisted yet (e.g. arrived at
+          // another replica slightly later), give up the arrival slot and
+          // wait briefly before enqueuing so this edit inherits its topic key.
+          if (resolved?.orderingKey === undefined && resolved?.reason === 'receive-row-missing') {
+            return null;
+          }
+          return editInput(resolved?.orderingKey);
+        }).then(async outcome => {
+          if (outcome !== DEFERRED_PRIMARY_ENQUEUE) return;
+          const waited = await runtimeOptions.resolvePrimaryUpdatedOrdering?.(data, { waitForReceiveRow: true })
+            .catch(() => undefined);
+          const enqueue = runtimeOptions.enqueuePrimary;
+          if (!enqueue) throw new Error('durable primary enqueue is not configured');
+          await enqueue(await editInput(waited?.orderingKey));
+        });
       }
       const ingressAnchor = rawMessageIngressAnchor(larkAppId, eventMessage);
       // 事件常不带 chat_id（字段不可靠）；缺时 rawMessageIngressAnchor 收敛到 __chatless__
@@ -7675,6 +9419,7 @@ export function createLarkEventDispatcherRuntime(
   const beginPrimaryRecovery = (
     leadershipSignal: AbortSignal,
     afterFirstPass?: Promise<void>,
+    transportAlreadyReady = false,
   ): Promise<void> => {
     const enqueue = runtimeOptions.enqueuePrimaryRecovery ?? runtimeOptions.enqueuePrimary;
     if (!enqueue) throw new Error('durable primary recovery requires enqueuePrimary');
@@ -7693,19 +9438,45 @@ export function createLarkEventDispatcherRuntime(
     const recovery: PrimaryRecoveryState = { controller, ready };
     primaryRecovery = recovery;
     const recoveryStartedAt = Date.now();
-    let recoveryUpperBound: number | undefined;
+    let recoveryUpperBound: number | undefined = transportAlreadyReady ? recoveryStartedAt : undefined;
+    const firstPassUntil = recoveryStartedAt;
+    const progress = newPrimaryRecoveryProgress();
+    const listRecentChats = PRIMARY_INGRESS_RECOVERY_SCOPE === 'recent'
+      ? runtimeOptions.listPrimaryRecoveryChats
+      : undefined;
+    let recoveryChats: Promise<ChatBrief[]> | undefined;
+    const listRecoveryChats = listRecentChats
+      ? () => (recoveryChats ??= listRecentChats().catch(error => {
+        recoveryChats = undefined;
+        throw error;
+      }))
+      : undefined;
+    let rounds = 0;
+    let scanned = 0;
+    const skippedChats = new Set<string>();
+    let enqueued = 0;
     void (async () => {
       try {
         while (!controller.signal.aborted && primaryRecovery === recovery) {
+          rounds += 1;
           try {
-            const first = await recoverDurablePrimaryIngressOnce({
-              larkAppId,
-              enqueue,
-              signal: controller.signal,
-              now: recoveryStartedAt,
-              ...(recoveryUpperBound === undefined ? {} : { until: recoveryUpperBound }),
-            });
-            let summary = first;
+            if (recoveryUpperBound === undefined) {
+              const first = await recoverDurablePrimaryIngressOnce({
+                larkAppId,
+                enqueue,
+                signal: controller.signal,
+                now: recoveryStartedAt,
+                until: firstPassUntil,
+                pacer: primaryRecoveryPacer,
+                listChats: listRecoveryChats,
+                skipChat: chatId => progress.first.has(chatId),
+                onChatRecovered: chatId => { progress.first.add(chatId); },
+              });
+              progress.noteChats(first.chatIds);
+              for (const chatId of first.skippedChatIds) skippedChats.add(chatId);
+              scanned += first.scanned;
+              enqueued += first.enqueued;
+            }
             if (afterFirstPass) {
               await runWithAbortDeadline(
                 () => afterFirstPass,
@@ -7721,34 +9492,60 @@ export function createLarkEventDispatcherRuntime(
                 signal: controller.signal,
                 now: recoveryStartedAt,
                 until: recoveryUpperBound,
+                pacer: primaryRecoveryPacer,
+                listChats: listRecoveryChats,
+                skipChat: chatId => progress.second.has(chatId),
+                onChatRecovered: (chatId, fingerprint) => { progress.second.set(chatId, fingerprint); },
               });
+              progress.noteChats(second.chatIds);
+              for (const chatId of second.skippedChatIds) skippedChats.add(chatId);
+              scanned += second.scanned;
+              enqueued += second.enqueued;
               await waitForPrimaryRecoverySettle(
                 primaryRecoverySettleMs,
                 controller.signal,
               );
+              let changed = 0;
               const settled = await recoverDurablePrimaryIngressOnce({
                 larkAppId,
                 enqueue,
                 signal: controller.signal,
                 now: recoveryStartedAt,
                 until: recoveryUpperBound,
+                pacer: primaryRecoveryPacer,
+                listChats: listRecoveryChats,
+                skipChat: chatId => !progress.second.has(chatId) || progress.settled.has(chatId),
+                onChatRecovered: (chatId, fingerprint) => {
+                  if (progress.second.get(chatId) === fingerprint) {
+                    progress.settled.add(chatId);
+                  } else {
+                    progress.second.set(chatId, fingerprint);
+                    changed += 1;
+                  }
+                },
               });
-              if (second.fingerprint !== settled.fingerprint) {
-                throw new Error('primary ingress recovery history changed during settle window');
+              progress.noteChats(settled.chatIds);
+              for (const chatId of settled.skippedChatIds) skippedChats.add(chatId);
+              scanned += settled.scanned;
+              enqueued += settled.enqueued;
+              if (changed > 0) {
+                throw new Error(
+                  `primary ingress recovery history changed during settle window in ${changed} chat(s)`,
+                );
               }
-              summary = {
-                chats: Math.max(first.chats, second.chats, settled.chats),
-                scanned: first.scanned + second.scanned + settled.scanned,
-                enqueued: first.enqueued + second.enqueued + settled.enqueued,
-                fingerprint: settled.fingerprint,
-              };
+              const unsettled = progress.unsettled(settled.chatIds);
+              if (unsettled > 0) {
+                throw new Error(`primary ingress recovery left ${unsettled} chat(s) unsettled`);
+              }
             }
             if (controller.signal.aborted || primaryRecovery !== recovery) {
               throw controller.signal.reason ?? new Error('durable primary ingress recovery superseded');
             }
             logger.info(
               `[durable-primary:${larkAppId}] ingress recovery complete `
-              + `chats=${summary.chats} scanned=${summary.scanned} enqueued=${summary.enqueued}`,
+              + `chats=${progress.chats.size} scanned=${scanned} enqueued=${enqueued} `
+              + `skipped=${skippedChats.size} rounds=${rounds} `
+              + `scope=${listRecoveryChats ? 'recent' : 'all'} elapsedMs=${Date.now() - recoveryStartedAt}`,
             );
             resolveReady();
             return;
@@ -7861,7 +9658,7 @@ export function createLarkEventDispatcherRuntime(
   } => {
     primaryLeadershipSignal = input.signal;
     const ready = primaryTransportReady
-      ? beginPrimaryRecovery(input.signal, Promise.resolve())
+      ? beginPrimaryRecovery(input.signal, Promise.resolve(), true)
       : armPrimaryTransportRecovery(input.signal);
     const client = connect();
     return { client, ready };
@@ -7887,6 +9684,11 @@ export function createLarkEventDispatcherRuntime(
     processDurableMessage: async (message, context) => {
       if (message.larkAppId !== larkAppId) {
         throw new Error('durable primary message belongs to another Lark application');
+      }
+      // Inbox rows written before this guard may still be raw. Sanitize again
+      // at claim time because capture runs before the canonical routing step.
+      if (message.eventType === 'lark.im.message.receive_v1') {
+        message = { ...message, data: normalizeInboundTextEvent(redactProtectedLarkEvent(message.data as any, config.session.dataDir)) };
       }
       const primary = { message, context };
       const result = await serializeByAnchor(
@@ -7923,7 +9725,7 @@ export function createLarkEventDispatcherRuntime(
           // inside the claimed partition lane. InputCaptureRuntime is
           // message-id idempotent; a claim retry after an uncertain process
           // outcome therefore cannot duplicate the accepted answer.
-          if (message.eventType === 'lark.im.message.receive_v1') {
+          if (message.eventType === 'lark.im.message.receive_v1' && !hasPrivateOncallIngress(larkAppId, message.data)) {
             try {
               if (handlers.captureHumanInput?.(message.data)) {
                 markMessageTriggered(larkAppId, message.messageId);
@@ -7946,6 +9748,7 @@ export function createLarkEventDispatcherRuntime(
           if (rawMessage?.chat_type !== 'p2p'
               && typeof chatId === 'string'
               && chatId
+              && !hasPrivateOncallIngress(larkAppId, message.data)
               && isGroupContextEnabled(larkAppId, chatId)
               && runtimeOptions.readPrimaryGroupContextRecalls) {
             const recalls = await runtimeOptions.readPrimaryGroupContextRecalls({ larkAppId, chatId });

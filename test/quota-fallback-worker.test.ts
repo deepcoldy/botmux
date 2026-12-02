@@ -7,7 +7,7 @@ import { EventEmitter } from 'node:events';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
   resolveCurrent: vi.fn(),
@@ -45,11 +45,16 @@ import {
   __testOnly_setupWorkerHandlers,
   clearUsageLimitState,
   initWorkerPool,
+  sendWorkerSessionInput,
 } from '../src/core/worker-pool.js';
 import * as sessionStore from '../src/services/session-store.js';
 import type { DaemonSession } from '../src/core/types.js';
+import { resolveSessionReplyTarget } from '../src/core/reply-target.js';
+import { armSilentScheduledTurn } from '../src/core/silent-schedule-turns.js';
 import type { CliUsageLimitState } from '../src/utils/cli-usage-limit.js';
 import { __testOnly_resetQuotaFallbackEvents } from '../src/services/quota-fallback.js';
+import { startQuotaFallbackChainSwitch } from '../src/core/quota-fallback-chain-switch.js';
+import { withBotTurnMutation } from '../src/core/bot-turn-mutation-gate.js';
 
 const SOURCE = 'cli_qfsource';
 const TARGET = 'cli_qftarget';
@@ -123,6 +128,7 @@ function fallbackReplies(sessionReply: ReturnType<typeof vi.fn>) {
 }
 
 describe('daemon quota fallback handoff', () => {
+  afterEach(() => vi.useRealTimers());
   beforeEach(() => {
     vi.clearAllMocks();
     __testOnly_resetQuotaFallbackEvents();
@@ -196,6 +202,80 @@ describe('daemon quota fallback handoff', () => {
     // The handoff uses daemon transport only; it never injects text back into
     // the exhausted worker/model input channel.
     expect(worker.send).not.toHaveBeenCalled();
+  });
+
+  it('notifies the owner and fallback once when a screenshot carries the first frame of a new refusal', async () => {
+    vi.useFakeTimers();
+    const sessionReply = vi.fn(async () => 'om_reply');
+    setup(sessionReply);
+    const worker = fakeWorker();
+    const ds = makeDs({ worker, workerPort: 9999 });
+    __testOnly_setupWorkerHandlers(ds, worker);
+    const expiry = 6 * 60_000;
+    const first = { ...limit('usage'), retryAtMs: Date.now() + expiry, relativeResetKey: `usage:${expiry}:first`,
+      source: 'antigravity-error-composer' as const };
+    const emitFrame = async (type: 'screen_update' | 'screenshot_uploaded', usageLimit: CliUsageLimitState, captureRevision?: number) => {
+      const content = type === 'screen_update' ? { content: 'native quota' } : { imageKey: 'img_quota', captureRevision };
+      for (const listener of worker.listeners('message')) {
+        await listener({ type, status: 'limited', usageLimit, turnId: TURN, ...content });
+      }
+      await vi.advanceTimersByTimeAsync(0);
+    };
+    await emitFrame('screen_update', first);
+    expect(fallbackReplies(sessionReply)).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(expiry);
+    const second = { ...first, retryLabel: '1h', retryAtMs: Date.now() + 3_600_000, relativeResetKey: 'usage:3600000:second' };
+    await emitFrame('screenshot_uploaded', second, 1);
+    expect(ds.usageLimit?.relativeResetKey).toBe(first.relativeResetKey);
+    expect(fallbackReplies(sessionReply)).toHaveLength(1);
+    await emitFrame('screenshot_uploaded', second);
+    await emitFrame('screen_update', second);
+    const ownerReplies = sessionReply.mock.calls.filter(call => String(call[1]).includes('<at id=ou_owner>'));
+    expect(ownerReplies).toHaveLength(2);
+    expect(String(ownerReplies.at(-1)?.[1])).toContain('1h');
+    expect(fallbackReplies(sessionReply)).toHaveLength(2);
+    expect(mocks.resolveCurrent).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['previous', 'current', 'previous with a silent successor'])('checks the active reply topic for a valid screenshot (%s)', async source => {
+    const sessionReply = vi.fn(async () => 'om_reply');
+    setup(sessionReply);
+    const worker = fakeWorker();
+    const ds = makeDs({ worker, workerPort: 9999 });
+    const oldTopic = { rootMessageId: 'om_old_topic', turnId: TURN, updatedAt: new Date().toISOString() };
+    const currentTopic = { rootMessageId: 'om_current_topic', turnId: 'om_current_turn', updatedAt: oldTopic.updatedAt };
+    ds.session.replyTargets = { [TURN]: oldTopic, [currentTopic.turnId]: currentTopic };
+    __testOnly_setupWorkerHandlers(ds, worker);
+    const turnId = source === 'current' ? currentTopic.turnId : TURN;
+    if (source !== 'current') {
+      worker.emit('message', { type: 'capture_identity', revision: 1, turnId });
+      await flush();
+    }
+    ds.currentTurnId = currentTopic.turnId;
+    ds.currentReplyTarget = currentTopic;
+    if (source === 'previous with a silent successor') armSilentScheduledTurn(ds, currentTopic.turnId);
+    if (source === 'current') {
+      worker.emit('message', { type: 'capture_identity', revision: 1, turnId });
+      await flush();
+    }
+    worker.emit('message', {
+      type: 'screenshot_uploaded', imageKey: 'img_limit', captureRevision: 1,
+      status: 'limited', usageLimit: limit(), turnId,
+    });
+    await flush();
+    expect(ds.currentImageKey).toBe('img_limit');
+    if (source === 'previous with a silent successor') {
+      expect(sessionReply).not.toHaveBeenCalled();
+      return;
+    }
+    expect(fallbackReplies(sessionReply)).toHaveLength(1);
+    const notices = sessionReply.mock.calls.filter(call => call[2] === 'text');
+    expect(notices).toHaveLength(2);
+    expect(notices.map(call => resolveSessionReplyTarget(ds, call[4] as string))).toEqual([
+      { mode: 'thread', rootMessageId: currentTopic.rootMessageId },
+      { mode: 'thread', rootMessageId: currentTopic.rootMessageId },
+    ]);
   });
 
   it('deduplicates repeated frames and a same-bot event in another session for five minutes', async () => {
@@ -367,17 +447,259 @@ describe('daemon quota fallback handoff', () => {
     expect(fallbackReplies(sessionReply)).toHaveLength(1);
   });
 
-  it('does not backfill a stale handoff during daemon restore silence', async () => {
+  it.each(['screen_update', 'screenshot_uploaded'] as const)('keeps %s quiet during daemon restore', async type => {
     const sessionReply = vi.fn(async () => 'om_reply');
     setup(sessionReply);
     const worker = fakeWorker();
     const ds = makeDs({ worker, workerPort: 9999, suppressRecoveryCard: true });
     __testOnly_setupWorkerHandlers(ds, worker);
 
-    worker.emit('message', { type: 'screen_update', content: '429', status: 'limited', usageLimit: limit(), turnId: TURN });
+    const evidence = type === 'screen_update' ? { content: '429' } : { imageKey: 'img_quota' };
+    worker.emit('message', { type, ...evidence, status: 'limited', usageLimit: limit(), turnId: TURN });
     await flush();
 
-    expect(fallbackReplies(sessionReply)).toHaveLength(0);
+    expect(sessionReply).not.toHaveBeenCalled();
     expect(mocks.resolveCurrent).not.toHaveBeenCalled();
+  });
+});
+
+describe('same-bot quota fallback chain wiring', () => {
+  afterEach(() => vi.useRealTimers());
+  beforeEach(() => {
+    vi.clearAllMocks();
+    __testOnly_resetQuotaFallbackEvents();
+    process.env.SESSION_DATA_DIR = mkdtempSync(join(tmpdir(), 'botmux-quota-chain-'));
+    sessionStore.init(SOURCE);
+    registerBot({
+      larkAppId: SOURCE,
+      larkAppSecret: 'source-secret',
+      cliId: 'claude-code',
+      allowedUsers: ['ou_owner'],
+      disableStreamingCard: true,
+      quotaFallbackBot: { enabled: true, targetAppId: TARGET, kinds: ['usage', 'rate'], message: 'Fixed daemon handoff.' },
+    });
+    registerBot({ larkAppId: TARGET, larkAppSecret: 'target-secret', cliId: 'codex', allowedUsers: ['ou_owner'] });
+    mocks.resolveCurrent.mockResolvedValue({ ok: true, mappings: [{ larkAppId: TARGET, subjectOpenId: TARGET_OPEN_ID }] });
+  });
+
+  function setupChain(
+    sessionReply: ReturnType<typeof vi.fn>,
+    startSwitch: (ds: DaemonSession, trigger: any) => boolean,
+  ): void {
+    initWorkerPool({
+      sessionReply,
+      getSessionWorkingDir: () => '/repo',
+      getActiveCount: () => 1,
+      closeSession: vi.fn(),
+      startQuotaFallbackChainSwitch: startSwitch,
+    } as any);
+  }
+
+  function recordTerminalFailure(ds: DaemonSession): void {
+    ds.lastUserPrompt = 'interrupted task';
+    ds.lastCliInput = 'interrupted task';
+    ds.lastCliInputTurnId = TURN;
+    ds.session.lastFailedTurn = {
+      turnId: TURN, failedAt: '2026-11-24T00:00:00.000Z', status: 'failed', retryCount: 0,
+      userPrompt: 'interrupted task', cliInput: 'interrupted task',
+    };
+  }
+
+  it('hands a limited edge to the chain before the owner notice and backup-bot handoff', async () => {
+    const sessionReply = vi.fn(async () => 'om_reply');
+    const chain = vi.fn(() => true);
+    setupChain(sessionReply, chain);
+    const worker = fakeWorker();
+    const ds = makeDs({ worker, workerPort: 9999 });
+    __testOnly_setupWorkerHandlers(ds, worker);
+
+    worker.emit('message', { type: 'screen_update', content: '429', status: 'limited', usageLimit: limit('rate'), turnId: TURN });
+    await flush();
+
+    expect(chain).toHaveBeenCalledTimes(1);
+    expect(chain.mock.calls[0]![1]).toMatchObject({ kind: 'rate', transient: false, sourceTurnId: TURN, worker });
+    expect(sessionReply.mock.calls.filter(call => String(call[1]).includes('<at id=ou_owner>'))).toHaveLength(0);
+    expect(fallbackReplies(sessionReply)).toHaveLength(0);
+  });
+
+  it('settles the newer limit episode when the earlier in-flight switch declines', async () => {
+    vi.useFakeTimers();
+    registerBot({
+      larkAppId: SOURCE,
+      larkAppSecret: 'source-secret',
+      cliId: 'claude-code',
+      allowedUsers: ['ou_owner'],
+      disableStreamingCard: true,
+      quotaFallbackBot: { enabled: true, targetAppId: TARGET, kinds: ['usage', 'rate'], message: 'Fixed daemon handoff.' },
+      quotaFallbackChain: { enabled: true, kinds: ['usage', 'rate'], steps: [{ cliId: 'traex', model: 'GPT-6.1-Sol' }] },
+    });
+    const sessionReply = vi.fn(async () => 'om_reply');
+    setupChain(sessionReply, startQuotaFallbackChainSwitch);
+    let releaseGate!: () => void;
+    const holding = withBotTurnMutation(SOURCE, () => new Promise<void>(resolve => { releaseGate = resolve; }));
+    await vi.advanceTimersByTimeAsync(0);
+    const worker = fakeWorker();
+    const ds = makeDs({ worker, workerPort: 9999 });
+    ds.lastUserPrompt = 'interrupted task';
+    ds.lastCliInput = 'interrupted task';
+    ds.lastCliInputTurnId = TURN;
+    ds.activeInteractiveTurn = {
+      turnId: TURN,
+      caller: { requestUserOpenId: HUMAN, requestLarkAppId: SOURCE, senderType: 'user' },
+      userPrompt: 'interrupted task',
+    };
+    __testOnly_setupWorkerHandlers(ds, worker);
+
+    worker.emit('message', { type: 'screen_update', content: 'quota A', status: 'limited', usageLimit: limit('usage'), turnId: TURN });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ds.quotaFallbackChainSwitching).toBe(true);
+    clearUsageLimitState(ds);
+    ds.lastScreenStatus = 'working';
+    worker.emit('message', { type: 'screen_update', content: '429 B', status: 'limited', usageLimit: limit('rate'), turnId: TURN });
+    await vi.advanceTimersByTimeAsync(0);
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    releaseGate();
+    await holding;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fallbackReplies(sessionReply)).toHaveLength(1);
+    expect(fallbackReplies(sessionReply)[0][4]).toBe(TURN);
+  });
+
+  it('marks a rate limit without a provider reset time as transient', async () => {
+    const sessionReply = vi.fn(async () => 'om_reply');
+    const chain = vi.fn(() => true);
+    setupChain(sessionReply, chain);
+    const worker = fakeWorker();
+    const ds = makeDs({ worker, workerPort: 9999 });
+    __testOnly_setupWorkerHandlers(ds, worker);
+
+    worker.emit('message', {
+      type: 'screen_update', content: '429', status: 'limited', turnId: TURN,
+      usageLimit: { ...limit('rate'), retryLabel: '5-10 min' },
+    });
+    await flush();
+
+    expect(chain.mock.calls[0]![1]).toMatchObject({ kind: 'rate', transient: true });
+  });
+
+  it('keeps the existing notice and handoff when the chain declines', async () => {
+    const sessionReply = vi.fn(async () => 'om_reply');
+    const chain = vi.fn(() => false);
+    setupChain(sessionReply, chain);
+    const worker = fakeWorker();
+    const ds = makeDs({ worker, workerPort: 9999 });
+    __testOnly_setupWorkerHandlers(ds, worker);
+
+    worker.emit('message', { type: 'screen_update', content: 'quota', status: 'limited', usageLimit: limit('usage'), turnId: TURN });
+    await flush();
+
+    expect(chain).toHaveBeenCalledTimes(1);
+    expect(sessionReply.mock.calls.filter(call => String(call[1]).includes('<at id=ou_owner>'))).toHaveLength(1);
+    expect(fallbackReplies(sessionReply)).toHaveLength(1);
+  });
+
+  it('runs the handed-back notice only while the same limit is still active', async () => {
+    const sessionReply = vi.fn(async () => 'om_reply');
+    const chain = vi.fn((..._args: any[]) => true);
+    setupChain(sessionReply, chain);
+    const worker = fakeWorker();
+    const ds = makeDs({ worker, workerPort: 9999 });
+    __testOnly_setupWorkerHandlers(ds, worker);
+    worker.emit('message', { type: 'screen_update', content: 'quota', status: 'limited', usageLimit: limit('usage'), turnId: TURN });
+    await flush();
+    const ownerNotices = () => sessionReply.mock.calls.filter(call => String(call[1]).includes('<at id=ou_owner>'));
+
+    const { fallThrough } = chain.mock.calls[0]![1];
+    clearUsageLimitState(ds);
+    ds.lastScreenStatus = 'working';
+    fallThrough();
+    await flush();
+    expect(ownerNotices()).toHaveLength(0);
+    expect(fallbackReplies(sessionReply)).toHaveLength(0);
+
+    worker.emit('message', { type: 'screen_update', content: 'quota', status: 'limited', usageLimit: limit('usage'), turnId: TURN });
+    await flush();
+    chain.mock.calls.at(-1)![1].fallThrough();
+    await flush();
+    expect(ownerNotices()).toHaveLength(1);
+    expect(fallbackReplies(sessionReply)).toHaveLength(1);
+  });
+
+  it('cancels a waiting same-CLI retry when the user stops the turn', () => {
+    const sessionReply = vi.fn(async () => 'om_reply');
+    setupChain(sessionReply, vi.fn(() => true));
+    const worker = fakeWorker();
+    const ds = makeDs({ worker, workerPort: 9999 });
+    const fired = vi.fn();
+    ds.quotaFallbackChainRetries = { logicalTurnId: TURN, sourceTurnId: TURN, worker, attempts: 1, timer: setTimeout(fired, 60_000) };
+
+    sendWorkerSessionInput(ds, { type: 'term_action', key: 'ctrlc' } as any);
+
+    expect(ds.quotaFallbackChainRetries).toBeUndefined();
+  });
+
+  it('treats a TraeX quota failure terminal as a usage limit', async () => {
+    const sessionReply = vi.fn(async () => 'om_reply');
+    const chain = vi.fn(() => true);
+    setupChain(sessionReply, chain);
+    const worker = fakeWorker();
+    const ds = makeDs({ worker, workerPort: 9999 });
+    __testOnly_setupWorkerHandlers(ds, worker);
+
+    worker.emit('message', {
+      type: 'turn_terminal', sessionId: ds.session.sessionId, turnId: TURN,
+      status: 'failed', errorCode: 'traex_usage_limit_exceeded',
+    });
+    await flush();
+
+    expect(chain).toHaveBeenCalledTimes(1);
+    expect(chain.mock.calls[0]![1]).toMatchObject({ kind: 'usage', sourceTurnId: TURN, worker });
+  });
+
+  it('hands a TraeX quota terminal to the backup bot when the chain declines', async () => {
+    const sessionReply = vi.fn(async () => 'om_reply');
+    setupChain(sessionReply, vi.fn(() => false));
+    const worker = fakeWorker();
+    const ds = makeDs({ worker, workerPort: 9999 });
+    recordTerminalFailure(ds);
+    __testOnly_setupWorkerHandlers(ds, worker);
+
+    worker.emit('message', {
+      type: 'turn_terminal', sessionId: ds.session.sessionId, turnId: TURN,
+      status: 'failed', errorCode: 'traex_usage_limit_exceeded',
+    });
+    await flush();
+    expect(fallbackReplies(sessionReply)).toHaveLength(1);
+  });
+
+  it('hands a TraeX quota terminal to the backup bot when the chain is exhausted', async () => {
+    registerBot({
+      larkAppId: SOURCE,
+      larkAppSecret: 'source-secret',
+      cliId: 'claude-code',
+      allowedUsers: ['ou_owner'],
+      disableStreamingCard: true,
+      quotaFallbackBot: { enabled: true, targetAppId: TARGET, kinds: ['usage', 'rate'], message: 'Fixed daemon handoff.' },
+      quotaFallbackChain: { enabled: true, kinds: ['usage', 'rate'], steps: [{ cliId: 'traex', model: 'GPT-6.1-Sol' }] },
+    });
+    const sessionReply = vi.fn(async () => 'om_reply');
+    setupChain(sessionReply, startQuotaFallbackChainSwitch);
+    const worker = fakeWorker();
+    const ds = makeDs({ worker, workerPort: 9999 });
+    Object.assign(ds.session, {
+      cliId: 'traex', model: 'GPT-6.1-Sol', cliSessionId: 'traex-thread-1',
+      cliLaunchSnapshot: { version: 1, state: 'resolved', entryId: 'traex', cliId: 'traex', model: 'GPT-6.1-Sol' },
+      quotaFallback: { step: 1, cliId: 'traex', model: 'GPT-6.1-Sol' },
+    });
+    recordTerminalFailure(ds);
+    __testOnly_setupWorkerHandlers(ds, worker);
+
+    worker.emit('message', {
+      type: 'turn_terminal', sessionId: ds.session.sessionId, turnId: TURN,
+      status: 'failed', errorCode: 'traex_usage_limit_exceeded',
+    });
+    await flush();
+    expect(fallbackReplies(sessionReply)).toHaveLength(1);
   });
 });

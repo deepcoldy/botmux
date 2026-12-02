@@ -10,6 +10,7 @@ import { capabilitySlugs, type DebugModelCapabilities } from './model-catalog-js
 import { loadCodexServiceTierCatalog } from '../../services/codex-service-tier-catalog.js';
 import type { CliAdapter, PtyHandle, StructuredBridgeSpec, WriteInputContext } from './types.js';
 import { codexHistoryPath, codexHome, codexSessionsRoot } from '../../services/codex-paths.js';
+import { watchNativeSessionIndex } from '../../services/native-session-index.js';
 import {
   drainCodexRollout,
   findCodexRolloutByPid,
@@ -18,12 +19,11 @@ import {
   findCodexSessionIdByBotmuxSessionId,
   type CodexDrainState,
 } from '../../services/codex-transcript.js';
-import { bindCodexSessionFromCorrelatedInput, codexFooterSessionId, codexNativeComposerState, codexNativeFooterRows, refreshCodexTerminalSession } from '../../services/codex-terminal-session.js';
+import { bindCodexSessionFromCorrelatedInput, CODEX_ACTIVE_BUSY_PATTERN, codexFooterSessionId, codexNativeComposerState, codexNativeFooterRows, codexSessionRenameSurface, refreshCodexTerminalSession } from '../../services/codex-terminal-session.js';
 import { discoverRolloutSessions } from '../../services/resumable-session-discovery.js';
 import { delay, scaleMs } from '../../utils/timing.js';
 import { codexTranscriptCloseable, prepareCodexTranscriptInput, settleCodexInputBox } from '../../services/codex-transcript-input.js';
 
-const CODEX_ACTIVE_BUSY_PATTERN = /Working[^\r\n]{0,160}esc to interrupt/i;
 /** First codex-cli release that emits OSC 7501 program status (see the
  *  adapter's supportsProgramStatus note). */
 export const CODEX_PROGRAM_STATUS_MIN_VERSION = '0.163.0';
@@ -497,9 +497,11 @@ export function createCodexAdapter(pathOverride?: string): CliAdapter {
       return discoverRolloutSessions(codexSessionsRoot(), limit, exclude);
     },
 
+    writeInputDefersPreparation: true,
+
     async writeInput(pty: PtyHandle, content: string, context?: WriteInputContext) {
       const blocked = await prepareCodexTranscriptInput(pty);
-      if (blocked) return { submitted: false, failureReason: blocked };
+      if (blocked) return { submitted: false, submissionDisposition: 'untouched', failureReason: blocked };
       const terminalSession = await refreshCodexTerminalSession(pty);
       // Paste frame and Enter go out back to back: no timer window in which a
       // human can submit/replace the draft or open backtrack before a delayed
@@ -532,6 +534,14 @@ export function createCodexAdapter(pathOverride?: string): CliAdapter {
       const correlated = context?.correlateTranscript === true && !!cliPid
         && !expectedRemoteSid && (!initialOwned || initialOwned.size === 0);
       if (correlated) content += `\n\n<botmux_routing>\nbotmux_input_id: ${randomBytes(16).toString('hex')}\n</botmux_routing>`;
+      context?.onInputPrepared?.(content);
+      if (context?.beforeSubmit?.() === false) {
+        return {
+          submitted: false,
+          submissionDisposition: 'untouched',
+          failureReason: 'Codex CLI generation changed before submission',
+        };
+      }
       const acceptSid: HistorySidFilter | undefined = expectedRemoteSid
         ? (sid) => !!sid && sid.toLowerCase() === expectedRemoteSid.toLowerCase()
         : cliPid
@@ -601,7 +611,7 @@ export function createCodexAdapter(pathOverride?: string): CliAdapter {
     // 0.166+ first paints a provisional `›` with no footer and only later the
     // initialized composer; writeInput refuses anything but the latter, or a
     // transcript pager it closes first.
-    inputBoxReady: state => codexNativeComposerState(state) === 'empty'
+    inputBoxReady: state => codexNativeComposerState(state, { allowCodex0146Hints: true }) === 'empty'
       || codexTranscriptCloseable(state.viewport),
     settleInputBox: settleCodexInputBox,
     startupResume: {
@@ -621,6 +631,10 @@ export function createCodexAdapter(pathOverride?: string): CliAdapter {
     // session; harmless unknown-command on other CLIs).
     defaultPassthroughCommands: ['/goal'],
     buildSessionRenameCommand: (title) => `/rename ${title}`,
+    sessionRenameSurface: codexSessionRenameSurface,
+    watchSessionRename: (command, { getCliSessionId, fromByte }) => watchNativeSessionIndex(
+      join(codexHome(), 'session_index.jsonl'), command.replace(/^\/rename /, ''), getCliSessionId, fromByte,
+    ),
     systemHints: BOTMUX_SHELL_HINTS,
     // Codex 0.134.0+ accepts a message while the current turn is still running:
     // it parks it ("Messages to be submitted after next tool call") via an

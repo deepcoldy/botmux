@@ -1,3 +1,4 @@
+import { bytecloudExportBlocked } from './bytedcli-strict-session.js';
 /**
  * Mid-turn renewal of locally minted bytedcli identities.
  *
@@ -32,6 +33,10 @@ interface RenewalEntry {
   sessionDataDir: string;
   sessionId: string;
   credentialOpenId: string;
+  taskAuthorized?: () => Promise<boolean>;
+  /** The ordinary person-turn authority fence captured at publication. Checked
+   *  again around asynchronous renewal; a throw fails closed. */
+  validateBeforeWrite?: () => boolean;
   identity: BytedCliIdentity & { turnId: string };
 }
 
@@ -64,7 +69,7 @@ export function trackBytedcliIdentityRenewal(entry: RenewalEntry): void {
   // Registered jobs have their own per-invocation authority/lease checks. The
   // ordinary-turn timer must never renew their cache or derive its HOME after
   // the job has been retired in the authority store.
-  if (entry.identity.turnId.startsWith('background:')) return;
+  if (entry.identity.turnId.startsWith('background:') || bytecloudExportBlocked(entry.sessionDataDir, entry.sessionId)) return;
   entries.set(entryKey(entry.sessionDataDir, entry.sessionId, entry.identity.turnId), {
     ...entry,
     identity: { ...entry.identity },
@@ -83,6 +88,10 @@ export function forgetBytedcliIdentityRenewals(): void {
 function stillPublished(entry: RenewalEntry): boolean {
   const current = recallProvenIdentityContent(entry.sessionDataDir, entry.sessionId, entry.identity.turnId, 'bytedcli');
   return current !== undefined && current === renderIdentityEnv(publishedIdentityShape(entry.sessionDataDir, entry.sessionId, entry.identity));
+}
+
+function publicationValid(entry: RenewalEntry): boolean {
+  try { return !bytecloudExportBlocked(entry.sessionDataDir, entry.sessionId) && entry.validateBeforeWrite?.() !== false; } catch { return false; }
 }
 
 const inFlight = new Set<string>();
@@ -104,13 +113,54 @@ export async function renewExpiringBytedcliIdentities(
     if (expiresAt === undefined || expiresAt - now() > renewBeforeMs) continue;
     inFlight.add(key);
     try {
+      if (entry.taskAuthorized) {
+        let holds: boolean;
+        try {
+          holds = await entry.taskAuthorized();
+        } catch (error) {
+          // Transient validation unavailability is not a revocation: keep the
+          // entry so a later sweep can renew once the platform recovers.
+          logger.warn(`[bytedcli-renewal] task authorization check unavailable for ${entry.sessionId.slice(0, 8)}/${entry.identity.turnId.slice(0, 12)}: ${error instanceof Error ? error.message : String(error)}`);
+          continue;
+        }
+        if (!holds) {
+          // A republished turn owns this key now; a stale entry must not delete it.
+          if (entries.get(key) !== entry) continue;
+          entries.delete(key);
+          continue;
+        }
+      }
+      // The task check above may itself await. Re-check the ordinary person-turn
+      // fence immediately before minting, without letting a stale entry remove
+      // a replacement registered for the same turn meanwhile.
+      if (!publicationValid(entry)) {
+        if (entries.get(key) === entry) entries.delete(key);
+        continue;
+      }
       const jwts = await renewBytedcliJwts(entry.credentialOpenId);
       if (!jwts) {
         logger.warn(`[bytedcli-renewal] could not renew ${entry.sessionId.slice(0, 8)}/${entry.identity.turnId.slice(0, 12)}; keeping current tokens`);
         continue;
       }
+      if (entry.taskAuthorized) {
+        let holds: boolean;
+        try {
+          holds = await entry.taskAuthorized();
+        } catch (error) {
+          logger.warn(`[bytedcli-renewal] task authorization check unavailable for ${entry.sessionId.slice(0, 8)}/${entry.identity.turnId.slice(0, 12)}: ${error instanceof Error ? error.message : String(error)}`);
+          continue;
+        }
+        if (!holds) {
+          if (entries.get(key) !== entry) continue;
+          entries.delete(key);
+          continue;
+        }
+      }
       // The turn may have ended or been republished while the CLI ran.
       if (entries.get(key) !== entry) continue;
+      // Authority may also have changed while the CLI ran. This check and the
+      // body CAS below are synchronous with the write that follows them.
+      if (!publicationValid(entry)) { entries.delete(key); continue; }
       if (!stillPublished(entry)) { entries.delete(key); continue; }
       // A default token that claims CN serves CN itself, and renewal then
       // mints no separate CN token: an earlier one must not stay in its place.
@@ -126,6 +176,7 @@ export async function renewExpiringBytedcliIdentities(
         turnId: entry.identity.turnId,
         ...(entry.identity.openId ? { openId: entry.identity.openId } : {}),
         ...(entry.identity.meegoHome ? { meegoHome: entry.identity.meegoHome } : {}),
+        ...(entry.identity.meegoConsentRequired ? { meegoConsentRequired: true as const } : {}),
       };
       writeSessionIdentity(entry.sessionDataDir, entry.sessionId, identity, 'proven');
       entries.set(key, { ...entry, identity });

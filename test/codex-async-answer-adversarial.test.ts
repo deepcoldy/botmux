@@ -2,10 +2,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { codexAsyncAnswerSteerTarget, codexAsyncAnswerSteerable, codexAsyncSteerTargetMatches } from '../src/services/codex-async-user-input.js';
 import { buildCodexAppTurnStartParams, supportsClientUserMessageId } from '../src/adapters/cli/codex-app-turn.js';
 import { productionFunction, productionClass, delivery, deliveryIsCurrent } from './helpers/codex-async-answer-function-harness.js';
-import { beginReplyTargetTurn, pickTurnReplyTarget } from '../src/core/reply-target.js';
+import { beginReplyTargetTurn, pickTurnReplyTarget, registryTurnMayAuthenticateHuman } from '../src/core/reply-target.js';
 import { dispatchCallerFromReply } from '../src/core/dispatch-user-delegation.js';
 import { publishTurnCliIdentity } from '../src/core/turn-cli-identity.js';
-import { isUnattendedIdentityTurnId } from '../src/core/workflow-event-turn.js';
+import { allowsPersonalIdentityForTurn, isPersonActorTurnId, isRunAsTurnId, isUnattendedIdentityTurnId } from '../src/core/workflow-event-turn.js';
 import { clearRestoredLapses, unattendedTask } from '../src/core/capability-authorization.js';
 import { recallProvenIdentityContent, forgetProvenIdentityContent } from '../src/core/cli-identity.js';
 import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
@@ -34,6 +34,9 @@ function runnerScope(): Record<string, any> {
     codexAsyncSteerTargetMatches, steerAdmitting: false,
     // Runner marker sink extracted out of the steer-driver functions under test.
     publishInterruptTarget: vi.fn(),
+    // Title naming is outside the async-answer probe's scope; the sliced
+    // tryAdmitSteer/runTurn closures call it after a native acceptance.
+    queueThreadTitle: vi.fn(),
   };
   scope.codexAsyncSteerTargetMatches = productionFunction('src/services/codex-async-user-input.ts', 'codexAsyncSteerTargetMatches', scope);
   scope.canSteerInputToNativeTurn = productionFunction('src/codex-app-runner.ts', 'canSteerInputToNativeTurn', scope);
@@ -59,7 +62,7 @@ function daemonScope(): Record<string, any> {
     randomUUID: () => 'probe', getBot: () => ({ config: {}, botName: 'Bot', botOpenId: 'ou_bot' }),
     asyncOriginMessageId: 'om_original', asyncOriginTurn: 'om_original', audience: { kind: 'human', answererOpenId: 'ou_owner' },
     boundAsk: { sessionId: 'session', larkAppId: 'app', chatId: 'oc_chat', rootMessageId: 'om_root' },
-    beginReplyTargetTurn: vi.fn(), sessionPromptInjection: () => undefined,
+    beginReplyTargetTurn: vi.fn(), registryTurnMayAuthenticateHuman, sessionPromptInjection: () => undefined,
     buildFollowUpCliInput: (_text: string, _session: string, opts: any) => ({ content: _text, codexAppInput: { text: opts.codexAppText } }),
     documentDelivery: undefined, asyncDocumentTarget: undefined,
     noteTurnReceived: vi.fn(async () => undefined),
@@ -177,6 +180,8 @@ describe('correlated async answer adversarial production probes', () => {
     expect(scope.client.request).toHaveBeenCalledTimes(1); expect(scope.queue).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(20); await first;
     expect(scope.queue).toHaveLength(0); expect(scope.activeTurn.accepted).toHaveLength(2);
+    // The accepted steer is the first effective input, so the native-title hook fires once.
+    expect(scope.queueThreadTitle).toHaveBeenCalledTimes(1);
     expect(scope.client.request.mock.calls[0][1].expectedTurnId).toBe('native-original');
     expect(scope.client.request.mock.calls[0][1].steerTargetTurnId).toBeUndefined();
   });
@@ -206,7 +211,8 @@ describe('correlated async answer adversarial production probes', () => {
     Object.assign(scope, {
       config: { session: { dataDir: dir } }, getBot: () => ({ config: botConfig }),
       pickTurnReplyTarget, dispatchCallerFromReply, publishTurnCliIdentity,
-      isUnattendedIdentityTurnId, clearRestoredLapses, unattendedTask,
+      isUnattendedIdentityTurnId, allowsPersonalIdentityForTurn, isPersonActorTurnId, isRunAsTurnId, clearRestoredLapses, unattendedTask,
+      getStrictOwnerOpenId: () => undefined,
       beginReplyTargetTurn, identityPublicationConflicted: () => false,
       identityModelForPublication: () => 'proven', localeForBot: () => 'en',
       triggerUserAuthEnabledFor: () => true, streamingCardDisabledFor: () => false,
@@ -263,6 +269,9 @@ describe('correlated async answer adversarial production probes', () => {
       process: { env: { SESSION_DATA_DIR: dir } }, config: { session: { dataDir: dir } },
       parseDaemonIpcPort: () => undefined, randomBytes, managedOriginCapabilityPath,
       replaceManagedOriginCapabilityFile, writeCliPidMarker: vi.fn(), send: vi.fn(), log: vi.fn(),
+      // markActiveTurnStarted now calls the AGY footer-baseline hook first; this
+      // is a Codex turn-origin probe with no AGY viewport, so stub it to a no-op.
+      baselineAntigravityFooterTasksForActiveTurn: () => {},
     };
     scope.turnAuthorityIdentity = productionFunction('src/worker.ts', 'turnAuthorityIdentity', scope);
     const mark = productionFunction('src/worker.ts', 'markActiveTurnStarted', scope);

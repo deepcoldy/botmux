@@ -7,6 +7,10 @@ import { mergeOutputReplay, validateOutputSnapshot, isOutputJournalAppId, type O
 /** Independent of transcript format, local/remote backend and native queue.
  * No eviction: a failed write must retain the producer's original owner. */
 export class WorkerOutputJournal {
+  static exists(dataDir: string, appId: string, sessionId: string): boolean {
+    return isOutputJournalAppId(appId) && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(sessionId)
+      && existsSync(join(dataDir, 'worker-final-outputs', appId, sessionId));
+  }
   readonly directory: string;
   constructor(dataDir: string, readonly appId: string, readonly sessionId: string) {
     if (!isOutputJournalAppId(appId) || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(sessionId)) throw new Error('invalid_output_journal_identity');
@@ -39,8 +43,22 @@ export class WorkerOutputJournal {
     });
   }
   readPending(): OutputSnapshot[] {
-    return readdirSync(this.directory).filter(name => /^[a-f0-9]{64}\.json$/.test(name))
-      .map(name => this.read(join(this.directory, name))).sort((a, b) => a.createdAt - b.createdAt);
+    const pending: OutputSnapshot[] = [];
+    for (const name of readdirSync(this.directory)) {
+      if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
+      try {
+        pending.push(this.read(join(this.directory, name)));
+      } catch (error) {
+        // The handoff ACK/consumer path removes records concurrently. A record
+        // listed by readdir but unlinked before read (lstat/read ENOENT) is no
+        // longer pending — skip it instead of failing the whole enumeration
+        // (CI load turned this TOCTOU into a flaky doubao-export poll failure,
+        // 2026-12-02 run 46771059920 test (1/3)). Every other failure
+        // (unsafe symlink, bad JSON, invalid snapshot) must still surface.
+        if ((error as NodeJS.ErrnoException | null)?.code !== 'ENOENT') throw error;
+      }
+    }
+    return pending.sort((a, b) => a.createdAt - b.createdAt);
   }
   private read(path: string): OutputSnapshot {
     const stat = lstatSync(path);

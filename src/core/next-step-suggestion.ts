@@ -19,6 +19,8 @@
 import { createHash } from 'node:crypto';
 import type { DaemonSession } from './types.js';
 import { serializeCardWrite } from './card-element-writes.js';
+import { sameMergedTurnGroup } from './turn-absorption-state.js';
+import { currentReplyCardTurnId } from './reply-card-turn-ownership.js';
 import {
   buildNextStepElement,
   nextStepPlacement,
@@ -39,7 +41,8 @@ export interface NextStepIo {
   enabled(ds: DaemonSession): boolean;
   locale(ds: DaemonSession): 'zh' | 'en';
   /** Signed card-click token that sends `prompt` to this session. */
-  issue(ds: DaemonSession, prompt: string): { payload: string; sig: string } | undefined;
+  issue(ds: DaemonSession, prompt: string, responseToTurnId?: string): { payload: string; sig: string } | undefined;
+  requestSuggestion?(ds: DaemonSession, turnId: string, dispatchAttempt?: number): boolean;
   /** The sent card's current JSON (user_card_content), or undefined. */
   readCard(ds: DaemonSession, messageId: string): Promise<string | undefined>;
   cardId(ds: DaemonSession, messageId: string): Promise<string>;
@@ -50,6 +53,8 @@ export interface NextStepIo {
   remove(ds: DaemonSession, cardId: string, messageId: string, sequence: number, uuid: string): Promise<void>;
   now(): number;
   warn(message: string): void;
+  /** One line per decision that changes (or keeps off) a card. */
+  info?(message: string): void;
 }
 
 interface Shown {
@@ -73,7 +78,10 @@ interface State {
   turnId?: string;
   /** That turn's last card, once settled. */
   card?: NextStepCard;
-  suggestion?: { turnId: string; text: string };
+  /** Exact turnId that published `card` (may be a merged host turn of `turnId`). */
+  cardTurnId?: string;
+  suggestion?: { turnId: string; text: string; editable: boolean };
+  requestedTurnId?: string;
   /** The row this module may have put on a card and not removed yet. */
   shown?: Shown;
   leftovers: Leftover[];
@@ -110,33 +118,93 @@ function latestTurn(ds: DaemonSession, state: State): string | undefined {
   return state.turnId ?? ds.currentTurnId;
 }
 
+function tag(ds: DaemonSession): string {
+  return `[next-step] ${ds.session.sessionId.slice(0, 8)}`;
+}
+
+function short(id: string): string {
+  return id.slice(0, 16);
+}
+
 export function noteNextStepTurnStarted(ds: DaemonSession, turnId: string, io: NextStepIo): void {
   const state = stateFor(ds);
   if (state.turnId === turnId) return;
   state.turnId = turnId;
   state.card = undefined;
+  state.cardTurnId = undefined;
   if (state.suggestion?.turnId !== turnId) state.suggestion = undefined;
   if (state.shown || state.leftovers.length) reconcile(ds, io);
 }
 
-export function noteNextStepCard(ds: DaemonSession, turnId: string, card: NextStepCard, io: NextStepIo): void {
+export function noteNextStepCard(ds: DaemonSession, turnId: string, card: NextStepCard, io: NextStepIo, dispatchAttempt?: number): void {
   const state = stateFor(ds);
   const latest = latestTurn(ds, state);
-  if (latest !== undefined && latest !== turnId) return;
-  state.turnId = turnId;
+  if (latest !== undefined && !sameMergedTurnGroup(ds, latest, turnId)) {
+    io.info?.(`${tag(ds)}: card of ${short(turnId)} ignored: the session's latest turn is ${short(latest)}`);
+    return;
+  }
+  if (latest !== undefined && state.cardTurnId === latest && turnId !== latest) {
+    io.info?.(`${tag(ds)}: card of ${short(turnId)} ignored: ${short(latest)} already owns the latest card`);
+    return;
+  }
+  const effectiveTurnId = latest ?? turnId;
+  state.turnId = effectiveTurnId;
+  state.cardTurnId = turnId;
   state.card = card;
+  if (io.enabled(ds) && state.requestedTurnId !== effectiveTurnId
+    && io.requestSuggestion?.(ds, effectiveTurnId, dispatchAttempt)) {
+    state.requestedTurnId = effectiveTurnId;
+  }
   reconcile(ds, io);
 }
 
-export function noteNextStepSuggestion(ds: DaemonSession, turnId: string | undefined, text: string, io: NextStepIo): void {
+/** Daemon-side staleness gate for a worker-generated editable suggestion.
+ * The producing turn must still be the session's current turn, whose latest
+ * terminal is a completed one for the same turn and dispatch attempt.
+ * CLI-native (non-editable) suggestions bypass it: their own latest-turn check
+ * in noteNextStepSuggestion is the contract for that path. */
+export function editableSuggestionIsCurrent(
+  facts: {
+    currentTurnId?: string;
+    lastTurnTerminalTurnId?: string;
+    lastTurnTerminalStatus?: string;
+    lastTurnTerminalDispatchAttempt?: number;
+  },
+  msg: { turnId?: string; dispatchAttempt?: number },
+): boolean {
+  return facts.currentTurnId === msg.turnId
+    && facts.lastTurnTerminalStatus === 'completed'
+    && facts.lastTurnTerminalTurnId === msg.turnId
+    && facts.lastTurnTerminalDispatchAttempt === msg.dispatchAttempt;
+}
+
+/** Production gate: recovery can own the reply card without replacing the IM cursor. */
+export function editableSuggestionIsCurrentForSession(
+  ds: DaemonSession,
+  msg: { turnId?: string; dispatchAttempt?: number },
+): boolean {
+  return editableSuggestionIsCurrent({
+    currentTurnId: currentReplyCardTurnId(ds),
+    lastTurnTerminalTurnId: ds.lastTurnTerminalTurnId,
+    lastTurnTerminalStatus: ds.lastTurnTerminalStatus,
+    lastTurnTerminalDispatchAttempt: ds.lastTurnTerminalDispatchAttempt,
+  }, msg);
+}
+
+export function noteNextStepSuggestion(ds: DaemonSession, turnId: string | undefined, text: string, io: NextStepIo, editable = false): void {
   const trimmed = text.trim();
   if (!turnId || !trimmed) return;
   const state = stateFor(ds);
   const latest = latestTurn(ds, state);
-  if (latest !== undefined && latest !== turnId) return;
-  if (state.suggestion?.turnId === turnId && state.suggestion.text === trimmed) return;
-  state.turnId = turnId;
-  state.suggestion = { turnId, text: trimmed };
+  if (latest !== undefined && !sameMergedTurnGroup(ds, latest, turnId)) {
+    io.info?.(`${tag(ds)}: suggestion of ${short(turnId)} ignored: the session's latest turn is ${short(latest)}`);
+    return;
+  }
+  const effectiveTurnId = latest ?? turnId;
+  if (state.suggestion && sameMergedTurnGroup(ds, state.suggestion.turnId, effectiveTurnId)
+    && state.suggestion.text === trimmed && state.suggestion.editable === editable) return;
+  state.turnId = effectiveTurnId;
+  state.suggestion = { turnId: effectiveTurnId, text: trimmed, editable };
   reconcile(ds, io);
 }
 
@@ -159,12 +227,14 @@ function describe(error: unknown): string {
 async function removeRow(ds: DaemonSession, shown: Shown, io: NextStepIo): Promise<void> {
   if (shown.card.kind === 'unified') {
     await shown.card.publish(undefined);
+    io.info?.(`${tag(ds)}: row of ${short(shown.turnId)} removed`);
     return;
   }
   const { messageId } = shown.card;
   const cardId = shown.cardId ?? await io.cardId(ds, messageId);
   await serializeCardWrite(messageId, io.now, sequence =>
     io.remove(ds, cardId, messageId, sequence, writeUuid(messageId, 'remove', sequence)));
+  io.info?.(`${tag(ds)}: row of ${short(shown.turnId)} removed from ${messageId}`);
 }
 
 /** Removal targets only the card it was placed on, so a failure never blocks
@@ -195,23 +265,31 @@ async function retryLeftovers(ds: DaemonSession, state: State, io: NextStepIo): 
 async function apply(ds: DaemonSession, state: State, io: NextStepIo): Promise<void> {
   await retryLeftovers(ds, state, io);
   const turnId = state.turnId;
-  const card = state.card;
-  const desired = io.enabled(ds) && card && turnId !== undefined && state.suggestion?.turnId === turnId
+  const card = state.card && (!state.cardTurnId || sameMergedTurnGroup(ds, state.cardTurnId, turnId))
+    ? state.card
+    : undefined;
+  const desired = io.enabled(ds) && card && turnId !== undefined
+    && state.suggestion && sameMergedTurnGroup(ds, state.suggestion.turnId, turnId)
     ? state.suggestion.text : undefined;
   if (state.shown && (!desired || state.shown.turnId !== turnId || !sameCard(state.shown.card, card))) {
     await removeShown(ds, state, io);
   }
   if (!desired || !card || turnId === undefined) return;
   if (state.shown?.confirmed && state.shown.text === desired) return;
-  const token = io.issue(ds, desired);
-  if (!token) return;
-  const next: NextStepButton = { text: desired, ...token };
+  const editable = state.suggestion?.editable === true;
+  const token = editable ? io.issue(ds, desired, turnId) : io.issue(ds, desired);
+  if (!token) {
+    io.warn(`${tag(ds)}: no button token for ${short(turnId)}; row not shown`);
+    return;
+  }
+  const next: NextStepButton = { text: desired, ...token, ...(editable ? { editable: true } : {}) };
   if (card.kind === 'unified') {
     // Recorded before the write: the record may be persisted (and replayed by
     // recovery) even when its PATCH fails, so the next turn must clear it.
     state.shown = { turnId, card, text: desired, confirmed: false };
     await card.publish(next);
     state.shown.confirmed = true;
+    io.info?.(`${tag(ds)}: row shown for ${short(turnId)}`);
     return;
   }
   const { messageId } = card;
@@ -225,7 +303,10 @@ async function apply(ds: DaemonSession, state: State, io: NextStepIo): Promise<v
     const json = await io.readCard(ds, messageId);
     placement = json ? nextStepPlacement(json) : undefined;
     // Not a card this can edit (gone, not schema 2.0): show nothing.
-    if (!placement) return;
+    if (!placement) {
+      io.info?.(`${tag(ds)}: ${messageId} cannot take the row (gone, or not an editable reply card)`);
+      return;
+    }
   }
   // Recorded before the write, for the same reason as above.
   state.shown = { turnId, card, text: desired, cardId, confirmed: false };
@@ -234,4 +315,5 @@ async function apply(ds: DaemonSession, state: State, io: NextStepIo): Promise<v
     ? io.replace(ds, cardId, messageId, element, sequence, writeUuid(messageId, 'replace', sequence))
     : io.insert(ds, cardId, messageId, write.placement, element, sequence, writeUuid(messageId, 'insert', sequence)));
   state.shown.confirmed = true;
+  io.info?.(`${tag(ds)}: row ${write.kind === 'present' ? 'updated' : 'placed'} on ${messageId} for ${short(turnId)}`);
 }

@@ -20,7 +20,13 @@ import {
   backgroundTaskDispatchToolUseIds,
   backgroundTaskLaunches,
   backgroundTaskSettledIds,
+  hasTranscriptRole,
+  isClaudeApiRequestBlob,
+  isClaudeStopHookContinuationEvent,
+  isClaudeStopHookStoppedContinuationEvent,
   isClaudeTurnTerminalEvent,
+  isClaudeUserInterruptEvent,
+  isMainThreadApiRequestEvent,
   isMeaningfulQueuedCommand,
   isMeaningfulUserEvent,
   isScheduledTurnStartEvent,
@@ -32,17 +38,21 @@ import type { PendingCliInput } from '../utils/pending-input-queue.js';
 import { t } from '../i18n/index.js';
 
 /** Transient reason for one CLI restart; never stored in session config. */
-export type CliRestartCause = 'traex-auto-model';
+export type CliRestartCause = 'traex-auto-model' | 'antigravity-account-rotation';
 
 /** Only a planned TraeX continuation resuming the requested native session
- *  may skip interruption scanning. Preferred-model resets without a queued
- *  continuation and later crash recovery leave restartCause unset. */
+ *  or an automatic Antigravity account-rotation restart (where the daemon owns
+ *  turn replay) may skip interruption scanning. Preferred-model resets without
+ *  a queued continuation and later crash recovery leave restartCause unset. */
 export function shouldSuppressRestartInterruptionScan(input: {
   restartCause?: CliRestartCause;
   cliId: string;
   exactResumeSessionId?: string;
   effectiveCliSessionId?: string;
 }): boolean {
+  if (input.restartCause === 'antigravity-account-rotation' && input.cliId === 'antigravity') {
+    return true;
+  }
   return input.restartCause === 'traex-auto-model'
     && input.cliId === 'traex'
     && input.exactResumeSessionId !== undefined
@@ -221,7 +231,7 @@ export function claudeInterruptedWork(
   };
 
   for (const ev of events) {
-    if (!ev || typeof ev !== 'object' || ev.isSidechain === true) continue;
+    if (!ev || typeof ev !== 'object' || isClaudeApiRequestBlob(ev) || ev.isSidechain === true) continue;
     const atMs = eventTimeMs(ev);
     // Untimestamped lines are Claude Code's own bookkeeping (titles, modes,
     // snapshots), not conversation; anything at/after the launch is the new
@@ -240,18 +250,20 @@ export function claudeInterruptedWork(
       continue;
     }
 
-    const role = ev.message?.role ?? ev.type;
-    if (role === 'user' && typeof (ev as { interruptedMessageId?: unknown }).interruptedMessageId === 'string') {
+    const isUser = hasTranscriptRole(ev, 'user');
+    const isAssistant = hasTranscriptRole(ev, 'assistant');
+    if (isClaudeUserInterruptEvent(ev) || isClaudeStopHookStoppedContinuationEvent(ev)) {
       turnOpen = false;
-    } else if (isMeaningfulUserEvent(ev) || isMeaningfulQueuedCommand(ev) || isScheduledTurnStartEvent(ev)) {
+    } else if (isMeaningfulUserEvent(ev) || isMeaningfulQueuedCommand(ev) || isScheduledTurnStartEvent(ev)
+      || isClaudeStopHookContinuationEvent(ev) || isMainThreadApiRequestEvent(ev)) {
       turnOpen = true;
     } else if (isClaudeTurnTerminalEvent(ev)) {
       turnOpen = false;
-    } else if (role === 'assistant') {
+    } else if (isAssistant) {
       turnOpen = true;
     }
 
-    if (role === 'assistant' && Array.isArray(ev.message?.content)) {
+    if (isAssistant && Array.isArray(ev.message?.content)) {
       for (const block of ev.message!.content as any[]) {
         if (block && block.type === 'tool_use' && typeof block.id === 'string') {
           toolUses.set(block.id, toolUseDescription(block.input));
@@ -261,7 +273,7 @@ export function claudeInterruptedWork(
         legacyAwaitingAck.set(toolUseId, toolUses.get(toolUseId));
       }
     }
-    if (role === 'user') {
+    if (isUser) {
       const resultToolUseIds = toolResultToolUseIds(ev);
       const launchDescription = resultToolUseIds.length === 1 ? toolUses.get(resultToolUseIds[0]) : undefined;
       for (const l of backgroundTaskLaunches(ev)) {
@@ -345,6 +357,20 @@ export function structuredTurnOpen(
     }
   }
   return open;
+}
+
+/** Whether an Antigravity restart-scan result leaves an open turn before
+ *  `beforeMs`. Composes `structuredTurnOpen` over the flushed pre-restart
+ *  events with `hasUnclosedTailActivity` when `transcriptTailOffset` cut off
+ *  the opening `USER_INPUT`. */
+export function antigravityRestartTurnOpen(
+  scan: {
+    events: ReadonlyArray<Pick<CodexBridgeEvent, 'kind' | 'timestampMs'>>;
+    hasUnclosedTailActivity: boolean;
+  },
+  beforeMs: number,
+): boolean {
+  return structuredTurnOpen(scan.events, beforeMs) || scan.hasUnclosedTailActivity;
 }
 
 /** First line boundary of the last `maxBytes` of `path` (0 for a smaller

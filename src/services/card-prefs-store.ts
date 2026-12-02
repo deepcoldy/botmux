@@ -10,6 +10,9 @@ import { REPLY_FOOTER_KEYS, normalizeReplyFooter, type ReplyFooterPreferences } 
  *                                  'streaming' (default) = live streaming card
  *                                  body, 'footer' = ordinary reply-card footer,
  *                                  'off' = nowhere
+ *   • showUsageQuota            — whether to show 5h / 7d rolling account quota
+ *                                  segments in the card usage line (default on;
+ *                                  only explicit false persists)
  *   • disableStreamingCard      — suppress the live streaming session card
  *   • hiddenStreamingCardButtons — omit selected controls from live cards
  *   • silentTurnReactions       — drop the ✋→✅ lightweight status reactions on
@@ -19,6 +22,10 @@ import { REPLY_FOOTER_KEYS, normalizeReplyFooter, type ReplyFooterPreferences } 
  *   • writableTerminalLinkInCard — embed a directly-usable writable terminal
  *                                  link in the streaming card body
  *   • goalStatusCard            — Codex / TRAE native-goal status card
+ *                                  (opt-in, default off)
+ *   • followUpReply             — mid-turn replies: answer a folded Lark
+ *                                  message at once (Claude Code adopt, Codex
+ *                                  steer) and post Codex mid-turn progress
  *                                  (opt-in, default off)
  *   • privateCard               — `/card` sends a private ephemeral snapshot
  *                                  (visible to the talk-grant audience) instead
@@ -50,8 +57,11 @@ import {
   notifyPinStreamingCardChanged,
   serializePinStreamingCardConfigChange,
 } from './pin-streaming-card-change.js';
+import { notifyFollowUpReplyChanged } from './follow-up-reply-change.js';
+import { notifyFoldBackgroundUpdatesChanged } from './fold-background-updates-change.js';
 import {
   normalizeHiddenStreamingCardButtons,
+  resolveStreamingCardFoldedLayout,
   type StreamingCardButtonId,
 } from '../im/lark/streaming-card-buttons.js';
 
@@ -65,9 +75,14 @@ export interface BotCardPrefs extends ReplyFooterPreferences {
    *  'streaming' (default) = live streaming card body, 'footer' = ordinary
    *  reply-card footer, 'off' = nowhere. */
   usageDisplay: UsageDisplayMode;
+  /** Whether to show 5h / 7d rolling account quota percentages in the card
+   *  usage line. Default TRUE (absent = on; only explicit false persists). */
+  showUsageQuota: boolean;
   disableStreamingCard: boolean;
   replyCardMode: ReplyCardMode;
   hiddenStreamingCardButtons: StreamingCardButtonId[];
+  /** Default true; only false is persisted to restore the classic live-card layout. */
+  streamingCardFoldedLayout: boolean;
   pinStreamingCard: boolean;
   silentTurnReactions: boolean;
   /** Experimental Codex App presentation mode. Default false preserves the
@@ -81,6 +96,10 @@ export interface BotCardPrefs extends ReplyFooterPreferences {
   writableTerminalLinkInCard: boolean;
   /** Codex / TRAE native-goal status card. Default false; only true persists. */
   goalStatusCard: boolean;
+  /** Mid-turn replies (see BotConfig.followUpReply). Default false; only true persists. */
+  followUpReply: boolean;
+  /** Fold intermediate waiting updates while watching background tasks. Default false; only true persists. */
+  foldBackgroundUpdates: boolean;
   privateCard: boolean;
   /** Compact overflow menu (terminal/model/close) on ordinary reply cards.
    *  Default false; only an explicit true enables it. */
@@ -91,9 +110,6 @@ export interface BotCardPrefs extends ReplyFooterPreferences {
   /** Collapsed「本轮回顾」panel on the last reply card of a turn.
    *  Default false; only an explicit true enables it. */
   replyCardRecap: boolean;
-  /** Small-model recap for turns the CLI left without one (extra model call).
-   *  Default false; only an explicit true enables it. */
-  replyCardRecapModel: boolean;
   /** In-card activity in unified replies, native CoT in legacy replies.
    *  Default TRUE (absent = on; only explicit false persists). Per-chat
    *  opt-out lives in noCotChats (`/cot off`), not here. */
@@ -138,8 +154,6 @@ export interface BotCardPrefs extends ReplyFooterPreferences {
   chatManagerEnabled: boolean;
   /** 共享回复模式下，群负责人免 @ 接的顶层消息也开话题，默认关。 */
   chatManagerSharedTopic: boolean;
-  /** 群秘书（/secretary）开关，默认关。 */
-  groupSecretaryEnabled: boolean;
   autoStartExcludedChats: string[];
   /** 主动开工 — 入群执行命令开关（不经 LLM，见 BotConfig.groupJoinCommandEnabled）。 */
   groupJoinCommandEnabled: boolean;
@@ -166,9 +180,11 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       ...Object.fromEntries(REPLY_FOOTER_KEYS.map(key => [key, c[key] !== false])),
       showReplyTiming: c.showReplyTiming === true,
       usageDisplay: normalizeUsageDisplay(c),
+      showUsageQuota: c.showUsageQuota !== false,
       disableStreamingCard: c.disableStreamingCard === true,
       replyCardMode: normalizeReplyCardMode(c.replyCardMode),
       hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(c.hiddenStreamingCardButtons) ?? [],
+      streamingCardFoldedLayout: resolveStreamingCardFoldedLayout(c),
       pinStreamingCard: c.pinStreamingCard === true,
       silentTurnReactions: c.silentTurnReactions === true,
       codexAppCleanInput: c.codexAppCleanInput === true,
@@ -179,11 +195,12 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       replyCardNativeCot: c.replyCardNativeCot === true,
       writableTerminalLinkInCard: c.writableTerminalLinkInCard === true,
       goalStatusCard: c.goalStatusCard === true,
+      followUpReply: c.followUpReply === true,
+      foldBackgroundUpdates: c.foldBackgroundUpdates === true,
       privateCard: c.privateCard === true,
       replyCardActions: c.replyCardActions === true,
       replyCardNextStep: c.replyCardNextStep === true,
       replyCardRecap: c.replyCardRecap === true,
-      replyCardRecapModel: c.replyCardRecapModel === true,
       cotEnabled: c.cotEnabled !== false,
       senderTag: c.senderTag !== false,
       senderTagHideEmail: c.senderTagHideEmail === true,
@@ -197,7 +214,6 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       autoStartOnNewTopic: c.autoStartOnNewTopic === true,
       chatManagerEnabled: c.chatManagerEnabled === true,
       chatManagerSharedTopic: c.chatManagerSharedTopic === true,
-      groupSecretaryEnabled: c.groupSecretaryEnabled === true,
       autoStartExcludedChats: c.autoStartExcludedChats ?? [],
       groupJoinCommandEnabled: c.groupJoinCommandEnabled === true,
       groupJoinCommand: typeof c.groupJoinCommand === 'string' ? c.groupJoinCommand : '',
@@ -213,9 +229,11 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       ...Object.fromEntries(REPLY_FOOTER_KEYS.map(key => [key, true])),
       showReplyTiming: false,
       usageDisplay: DEFAULT_USAGE_DISPLAY,
+      showUsageQuota: true,
       disableStreamingCard: false,
       replyCardMode: 'legacy',
       hiddenStreamingCardButtons: [],
+      streamingCardFoldedLayout: true,
       pinStreamingCard: false,
       silentTurnReactions: false,
       codexAppCleanInput: false,
@@ -226,11 +244,12 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       replyCardNativeCot: false,
       writableTerminalLinkInCard: false,
       goalStatusCard: false,
+      followUpReply: false,
+      foldBackgroundUpdates: false,
       privateCard: false,
       replyCardActions: false,
       replyCardNextStep: false,
       replyCardRecap: false,
-      replyCardRecapModel: false,
       cotEnabled: true,
       senderTag: true,
       senderTagHideEmail: false,
@@ -244,7 +263,6 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       autoStartOnNewTopic: false,
       chatManagerEnabled: false,
       chatManagerSharedTopic: false,
-      groupSecretaryEnabled: false,
       autoStartExcludedChats: [],
       groupJoinCommandEnabled: false,
       groupJoinCommand: '',
@@ -345,12 +363,14 @@ async function updateBotCardPrefsInternal(
     for (const key of REPLY_FOOTER_KEYS) applyDefaultTrue(entry, key, patch[key]);
     apply(entry, 'showReplyTiming', patch.showReplyTiming);
     applyUsageDisplay(entry, 'usageDisplay', patch.usageDisplay);
+    applyDefaultTrue(entry, 'showUsageQuota', patch.showUsageQuota);
     apply(entry, 'disableStreamingCard', patch.disableStreamingCard);
     if (patch.replyCardMode !== undefined) {
       if (patch.replyCardMode === 'legacy') delete entry.replyCardMode;
       else entry.replyCardMode = patch.replyCardMode;
     }
     applyHiddenButtons(entry, patch.hiddenStreamingCardButtons);
+    applyDefaultTrue(entry, 'streamingCardFoldedLayout', patch.streamingCardFoldedLayout);
     apply(entry, 'pinStreamingCard', patch.pinStreamingCard);
     apply(entry, 'silentTurnReactions', patch.silentTurnReactions);
     apply(entry, 'codexAppCleanInput', patch.codexAppCleanInput);
@@ -370,11 +390,12 @@ async function updateBotCardPrefsInternal(
     apply(entry, 'replyCardNativeCot', patch.replyCardNativeCot);
     apply(entry, 'writableTerminalLinkInCard', patch.writableTerminalLinkInCard);
     apply(entry, 'goalStatusCard', patch.goalStatusCard);
+    apply(entry, 'followUpReply', patch.followUpReply);
+    apply(entry, 'foldBackgroundUpdates', patch.foldBackgroundUpdates);
     apply(entry, 'privateCard', patch.privateCard);
     apply(entry, 'replyCardActions', patch.replyCardActions);
     apply(entry, 'replyCardNextStep', patch.replyCardNextStep);
     apply(entry, 'replyCardRecap', patch.replyCardRecap);
-    apply(entry, 'replyCardRecapModel', patch.replyCardRecapModel);
     // [legacy-thinkingCard] 显式拨开关时清旧名（懒迁移）；随 normalizeCotEnabled 一并移除（不早于 v3.33.0）。
     if (patch.cotEnabled !== undefined) delete entry.thinkingCard;
     applyDefaultTrue(entry, 'cotEnabled', patch.cotEnabled);
@@ -390,7 +411,6 @@ async function updateBotCardPrefsInternal(
     apply(entry, 'autoStartOnNewTopic', patch.autoStartOnNewTopic);
     apply(entry, 'chatManagerEnabled', patch.chatManagerEnabled);
     apply(entry, 'chatManagerSharedTopic', patch.chatManagerSharedTopic);
-    apply(entry, 'groupSecretaryEnabled', patch.groupSecretaryEnabled);
     if (patch.autoStartExcludedChats !== undefined) {
       if (patch.autoStartExcludedChats.length) entry.autoStartExcludedChats = patch.autoStartExcludedChats;
       else delete entry.autoStartExcludedChats;
@@ -408,9 +428,11 @@ async function updateBotCardPrefsInternal(
         ...normalizeReplyFooter(entry),
         showReplyTiming: entry.showReplyTiming === true,
         usageDisplay: normalizeUsageDisplay(entry),
+        showUsageQuota: entry.showUsageQuota !== false,
         disableStreamingCard: entry.disableStreamingCard === true,
         replyCardMode: normalizeReplyCardMode(entry.replyCardMode),
         hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(entry.hiddenStreamingCardButtons) ?? [],
+        streamingCardFoldedLayout: entry.streamingCardFoldedLayout !== false,
         pinStreamingCard: entry.pinStreamingCard === true,
         silentTurnReactions: entry.silentTurnReactions === true,
         codexAppCleanInput: entry.codexAppCleanInput === true,
@@ -422,11 +444,12 @@ async function updateBotCardPrefsInternal(
         replyCardNativeCot: entry.replyCardNativeCot === true,
         writableTerminalLinkInCard: entry.writableTerminalLinkInCard === true,
         goalStatusCard: entry.goalStatusCard === true,
+        followUpReply: entry.followUpReply === true,
+        foldBackgroundUpdates: entry.foldBackgroundUpdates === true,
         privateCard: entry.privateCard === true,
         replyCardActions: entry.replyCardActions === true,
         replyCardNextStep: entry.replyCardNextStep === true,
         replyCardRecap: entry.replyCardRecap === true,
-        replyCardRecapModel: entry.replyCardRecapModel === true,
         cotEnabled: normalizeCotEnabled(entry),
         senderTag: entry.senderTag !== false,
         senderTagHideEmail: entry.senderTagHideEmail === true,
@@ -440,7 +463,6 @@ async function updateBotCardPrefsInternal(
         autoStartOnNewTopic: entry.autoStartOnNewTopic === true,
         chatManagerEnabled: entry.chatManagerEnabled === true,
         chatManagerSharedTopic: entry.chatManagerSharedTopic === true,
-        groupSecretaryEnabled: entry.groupSecretaryEnabled === true,
         autoStartExcludedChats: entry.autoStartExcludedChats ?? [],
         groupJoinCommandEnabled: entry.groupJoinCommandEnabled === true,
         groupJoinCommand: typeof entry.groupJoinCommand === 'string' ? entry.groupJoinCommand : '',
@@ -472,6 +494,10 @@ async function updateBotCardPrefsInternal(
       ? patch.usageDisplay
       : undefined;
   }
+  if (patch.showUsageQuota !== undefined) {
+    // Default true: store false explicitly, clear (→ default on) when true.
+    bot.config.showUsageQuota = patch.showUsageQuota === false ? false : undefined;
+  }
   if (patch.disableStreamingCard !== undefined) {
     bot.config.disableStreamingCard = patch.disableStreamingCard || undefined;
   }
@@ -480,6 +506,9 @@ async function updateBotCardPrefsInternal(
   }
   if (patch.hiddenStreamingCardButtons !== undefined) {
     bot.config.hiddenStreamingCardButtons = normalizeHiddenStreamingCardButtons(patch.hiddenStreamingCardButtons);
+  }
+  if (patch.streamingCardFoldedLayout !== undefined) {
+    bot.config.streamingCardFoldedLayout = patch.streamingCardFoldedLayout ? undefined : false;
   }
   if (patch.pinStreamingCard !== undefined) {
     bot.config.pinStreamingCard = patch.pinStreamingCard || undefined;
@@ -499,6 +528,12 @@ async function updateBotCardPrefsInternal(
   if (patch.goalStatusCard !== undefined) {
     bot.config.goalStatusCard = patch.goalStatusCard || undefined;
   }
+  if (patch.followUpReply !== undefined) {
+    bot.config.followUpReply = patch.followUpReply || undefined;
+  }
+  if (patch.foldBackgroundUpdates !== undefined) {
+    bot.config.foldBackgroundUpdates = patch.foldBackgroundUpdates || undefined;
+  }
   if (patch.privateCard !== undefined) {
     bot.config.privateCard = patch.privateCard || undefined;
   }
@@ -510,9 +545,6 @@ async function updateBotCardPrefsInternal(
   }
   if (patch.replyCardRecap !== undefined) {
     bot.config.replyCardRecap = patch.replyCardRecap || undefined;
-  }
-  if (patch.replyCardRecapModel !== undefined) {
-    bot.config.replyCardRecapModel = patch.replyCardRecapModel || undefined;
   }
   if (patch.thinkingCardToolResult !== undefined) {
     bot.config.thinkingCardToolResult = patch.thinkingCardToolResult === false ? false : undefined;
@@ -568,9 +600,6 @@ async function updateBotCardPrefsInternal(
   if (patch.chatManagerSharedTopic !== undefined) {
     bot.config.chatManagerSharedTopic = patch.chatManagerSharedTopic || undefined;
   }
-  if (patch.groupSecretaryEnabled !== undefined) {
-    bot.config.groupSecretaryEnabled = patch.groupSecretaryEnabled || undefined;
-  }
   if (patch.groupJoinCommandEnabled !== undefined) {
     bot.config.groupJoinCommandEnabled = patch.groupJoinCommandEnabled || undefined;
   }
@@ -605,15 +634,20 @@ async function updateBotCardPrefsInternal(
   if (patch.pinStreamingCard !== undefined && previousPinStreamingCard !== nextPinStreamingCard) {
     notifyPinStreamingCardChanged(larkAppId, nextPinStreamingCard);
   }
+  if (patch.followUpReply !== undefined) notifyFollowUpReplyChanged(larkAppId, r.result.followUpReply);
+  if (patch.foldBackgroundUpdates !== undefined) {
+    notifyFoldBackgroundUpdatesChanged(larkAppId, r.result.foldBackgroundUpdates);
+  }
   logger.info(
     `[card-prefs:${larkAppId}] usageDisplay=${r.result.usageDisplay} ` +
+    `showUsageQuota=${r.result.showUsageQuota} ` +
     `disableStreamingCard=${r.result.disableStreamingCard} ` +
     `hiddenStreamingCardButtons=${r.result.hiddenStreamingCardButtons.join(',') || '-'} ` +
     `pinStreamingCard=${r.result.pinStreamingCard} ` +
     `silentTurnReactions=${r.result.silentTurnReactions} ` +
     `codexAppCleanInput=${r.result.codexAppCleanInput} ` +
     `codexBrowser=${r.result.codexBrowser} ` +
-    `writableTerminalLinkInCard=${r.result.writableTerminalLinkInCard} goalStatusCard=${r.result.goalStatusCard} privateCard=${r.result.privateCard} ` +
+    `writableTerminalLinkInCard=${r.result.writableTerminalLinkInCard} goalStatusCard=${r.result.goalStatusCard} followUpReply=${r.result.followUpReply} foldBackgroundUpdates=${r.result.foldBackgroundUpdates} privateCard=${r.result.privateCard} ` +
     `cotEnabled=${r.result.cotEnabled} ` +
     `thinkingCardToolResult=${r.result.thinkingCardToolResult} ` +
     `senderTag=${r.result.senderTag} ` +

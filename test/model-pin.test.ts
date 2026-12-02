@@ -1,8 +1,13 @@
 import { applyWorkerLaunchModel } from '../src/core/worker-launch-model.js';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as store from '../src/services/session-store.js';
+import * as registry from '../src/bot-registry.js';
+import { composeRowFromActive } from '../src/core/dashboard-rows.js';
+import { getDaemonStreamingCardUsageSnapshot, __testOnly_sessionAgentConfig } from '../src/core/worker-pool.js';
 import { clearTakeoverModelSources, modelPinText, modelPinView, validateModelPin, type ModelPin } from '../src/core/model-pin.js';
-import { resolveSessionLaunchModel, resolveSessionLaunchEffort } from '../src/core/session-model.js';
+import { resolveSessionLaunchModel, resolveSessionLaunchEffort, resolveSessionModelPinView } from '../src/core/session-model.js';
 import { inheritSessionLaunchConfiguration } from '../src/core/session-launch-inheritance.js';
+import { buildSessionCard } from '../src/im/lark/card-builder.js';
 import type { Session } from '../src/types.js';
 const pin: ModelPin = { model: 'gpt-6.1-terra', effort: 'high', source: 'topic-header', setBy: 'owner', setAt: '2026-11-06T00:00:00.000Z' };
 const bot = { cliId: 'codex' as const, model: 'gpt-6.1-sol' };
@@ -74,8 +79,18 @@ describe('explicit topic launch choice', () => {
     [{ cliId: 'codex' }, { model: 'x y' }],
     [{ cliId: 'codex' }, { model: 'gpt-5.2', effort: 'ultra' }],
     [{ cliId: 'cursor' }, { model: 'm', effort: 'high' }],
+    [{ cliId: 'pi' }, { model: 'provider/new', effort: 'high' }],
   ] as const)('rejects unsupported explicit writes %j %j', (cfg, input) => {
     expect(validateModelPin(input, cfg)).toBeTruthy();
+  });
+  it('distinguishes Pi resume pinning from a model capability rejection', () => {
+    const input = { model: 'provider/new', effort: 'high' };
+    const piError = validateModelPin(input, { cliId: 'pi' });
+    const capabilityError = validateModelPin(input, { cliId: 'cursor' });
+    expect(piError).toBeTruthy();
+    expect(capabilityError).toBeTruthy();
+    // Do not pin prose: the two semantic failures must not share one message.
+    expect(piError).not.toBe(capabilityError);
   });
   it('accepts model-capable CLIs without a curated model list and a second CLI effort', () => {
     expect(validateModelPin({ model: 'provider/new' }, { cliId: 'pi' })).toBeUndefined();
@@ -91,9 +106,10 @@ describe('explicit topic launch choice', () => {
 });
 
 it('App takeover clears every model source together', () => {
-  const ds = { session: { model: 'record', modelPin: { ...pin } }, spawnModelOverride: 'one-shot' };
+  const ds = { session: { model: 'record', modelPin: { ...pin } }, spawnModelOverride: 'one-shot', codexCapacityOverride: { model: 'one-shot' } };
   clearTakeoverModelSources(ds);
   expect(ds.session.model).toBeUndefined(); expect(ds.session.modelPin).toBeUndefined(); expect(ds.spawnModelOverride).toBeUndefined();
+  expect(ds.codexCapacityOverride).toBeUndefined();
 });
 
 it('the worker applies restart/message launch fields and clears flags without changing an absent legacy payload', () => {
@@ -124,8 +140,59 @@ it.each([
   expect(modelPinText(view)).toContain(override);
 });
 it('a dispatch choice for the same model keeps its own effort above a persisted pin', async () => {
-  const { resolveSessionModelPinView } = await import('../src/core/session-model.js');
   const ds: any = { session: { cliId: 'codex', reasoningEffort: 'high', modelPin: { ...pin }, dispatchLaunchSpec: { effective: { model: pin.model, reasoningEffort: 'low' } } } };
   expect(resolveSessionModelPinView(ds, bot)).toMatchObject({ active: false, shadowedBy: 'dispatch', launchModel: pin.model, launchEffort: 'low' });
   expect(resolveSessionLaunchEffort(ds, bot, pin.model, 'high')).toBe('low');
+});
+
+describe('model pin presentation across dashboard and card snapshots', () => {
+  const presentationBot = { cliId: 'codex' as const, model: 'gpt-6.1-sol', reasoningEffort: 'low' as const, apiOnly: true };
+  afterEach(() => vi.restoreAllMocks());
+
+  it.each(['gpt-6-astra', 'gpt-6.1-terra'])('dashboard and card snapshots match actual spawn choice under override %s', override => {
+    vi.spyOn(store, 'updateSession').mockImplementation(() => {});
+    vi.spyOn(registry, 'getBotBrand').mockReturnValue('feishu');
+    vi.spyOn(registry, 'getBot').mockReturnValue({ config: presentationBot } as any);
+    const ds: any = { session: { sessionId: 'presentation-pin', cliId: 'codex', agentFrozen: true, reasoningEffort: 'low',
+      modelPin: { model: 'gpt-6.1-terra', effort: 'high', source: 'command', setBy: 'owner', setAt: 'now' },
+      larkAppId: 'presentation-app', chatId: 'virtual_pin', rootMessageId: 'root', chatType: 'p2p', scope: 'thread', status: 'active', createdAt: new Date().toISOString() },
+      larkAppId: 'presentation-app', chatId: 'virtual_pin', chatType: 'p2p', scope: 'thread', worker: { killed: false }, workerReady: true, hasHistory: true,
+      spawnedAt: Date.now(), lastMessageAt: Date.now(), spawnModelOverride: override };
+    const launch = __testOnly_sessionAgentConfig(ds, presentationBot);
+    const view = resolveSessionModelPinView(ds, presentationBot)!;
+    expect(view).toMatchObject({ active: false, shadowedBy: 'spawn-override', launchModel: launch.model, launchEffort: launch.reasoningEffort });
+    expect(composeRowFromActive(ds, { includeTokenUsage: false }).modelPin).toEqual(view);
+    expect(getDaemonStreamingCardUsageSnapshot(ds).modelPin).toEqual(view);
+    const card = JSON.parse(buildSessionCard('id', 'root', '', 'topic', 'codex', false, false, 'zh', false, undefined, undefined, view));
+    expect(JSON.stringify(card.elements)).toContain('spawn-override');
+    expect(ds.spawnModelOverride).toBe(override);
+  });
+
+  it('explains the current model effort separately from the waiting pin on every existing presentation path', () => {
+    vi.spyOn(store, 'updateSession').mockImplementation(() => {});
+    vi.spyOn(registry, 'getBotBrand').mockReturnValue('feishu');
+    vi.spyOn(registry, 'getBot').mockReturnValue({ config: presentationBot } as any);
+    const ds: any = { session: { sessionId: 'waiting-pin', cliId: 'codex', agentFrozen: true, reasoningEffort: 'low',
+      modelPin: { model: 'gpt-6.1-terra', effort: 'high', source: 'command', setBy: 'owner', setAt: 'now' },
+      larkAppId: 'presentation-app', chatId: 'virtual_pin', rootMessageId: 'root', status: 'active', createdAt: new Date().toISOString() },
+      activeModel: 'gpt-6-astra', activeReasoningEffort: 'low', larkAppId: 'presentation-app', chatId: 'virtual_pin',
+      worker: { killed: false }, workerReady: true, hasHistory: true, spawnedAt: Date.now(), lastMessageAt: Date.now() };
+    const view = resolveSessionModelPinView(ds, presentationBot)!;
+    expect(view.launchEffort).toBe('high');
+    for (const value of ['gpt-6-astra', 'low', 'gpt-6.1-terra', 'high']) expect(view.pendingEffortNote).toContain(value);
+    expect(composeRowFromActive(ds, { includeTokenUsage: false }).modelPin?.pendingEffortNote).toBe(view.pendingEffortNote);
+    expect(getDaemonStreamingCardUsageSnapshot(ds).modelPin?.pendingEffortNote).toBe(view.pendingEffortNote);
+    expect(modelPinText(view)).toContain(view.pendingEffortNote);
+    const card = JSON.parse(buildSessionCard('id', 'root', '', 'topic', 'codex', false, false, 'zh', false, undefined, undefined, view));
+    expect(JSON.stringify(card.elements)).toContain(view.pendingEffortNote);
+  });
+
+  it('does not promise an unsupported waiting pin effort will apply', () => {
+    const view = resolveSessionModelPinView({ session: { cliId: 'codex', reasoningEffort: 'low',
+      modelPin: { model: 'gpt-6-luna', effort: 'ultra', source: 'command', setBy: 'owner', setAt: 'now' } },
+      activeModel: 'gpt-6-astra', activeReasoningEffort: 'low' }, presentationBot)!;
+    expect(view.effortDowngradeNote).toBeTruthy();
+    expect(view.pendingEffortNote).toBeUndefined();
+    expect(view.launchEffort).toBe('low');
+  });
 });

@@ -12,7 +12,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync, appendFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { IdleDetector } from '../src/utils/idle-detector.js';
+import { IdleDetector, PROGRAM_STATUS_RECORD_CAP } from '../src/utils/idle-detector.js';
 import {
   ClaudeTranscriptTurnEnd,
   claudeTranscriptLatestTurnState,
@@ -119,6 +119,84 @@ describe('IdleDetector.releaseStaleProgramStatus', () => {
   });
 });
 
+describe('completed-turn question status recovery', () => {
+  beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(1_000); });
+  afterEach(() => { vi.useRealTimers(); });
+  const detector = () => new IdleDetector({ ...makeCli(), programStatusYieldsToTranscriptTerminal: true });
+
+  it('keeps a newly reported question, then releases its stale status after transcript completion and silence', () => {
+    const d = detector();
+    d.observeProgramStatus({ state: 'working' });
+    d.observeProgramStatus({ state: 'blocked', id: 'ask', kind: 'question' });
+    vi.advanceTimersByTime(5_000);
+    expect(d.releaseStaleQuestionStatus()).toBe(false);
+    d.noteTranscriptTerminal();
+    d.fireIdle();
+    expect(d.releaseStaleQuestionStatus()).toBe(false);
+    vi.advanceTimersByTime(2_000);
+    expect(d.releaseStaleQuestionStatus()).toBe(true);
+    expect(d.programStatusBlock()).toBeNull();
+    expect(d.programStatusActive()).toBe(false);
+    d.dispose();
+  });
+
+  it.each(['permission', 'approval', undefined] as const)('preserves a concurrent %s block', kind => {
+    const d = detector();
+    d.observeProgramStatus({ state: 'working' });
+    d.observeProgramStatus({ state: 'blocked', id: 'gate', kind });
+    d.observeProgramStatus({ state: 'blocked', id: 'ask', kind: 'question' });
+    d.noteTranscriptTerminal();
+    d.fireIdle();
+    vi.advanceTimersByTime(5_000);
+    expect(d.releaseStaleQuestionStatus()).toBe(false);
+    d.dispose();
+  });
+
+  it('preserves an active child even when the main transcript has ended', () => {
+    const d = detector();
+    d.observeProgramStatus({ state: 'working' });
+    d.observeProgramStatus({ state: 'working', id: 'background' });
+    d.observeProgramStatus({ state: 'blocked', id: 'ask', kind: 'question' });
+    d.noteTranscriptTerminal();
+    vi.advanceTimersByTime(5_000);
+    expect(d.releaseStaleQuestionStatus()).toBe(false);
+    d.dispose();
+  });
+
+  it('retains unknown busy children after status-table overflow', () => {
+    const d = detector();
+    d.observeProgramStatus({ state: 'working' });
+    const count = PROGRAM_STATUS_RECORD_CAP * 4;
+    for (let i = 0; i < count; i++) d.observeProgramStatus({ state: 'working', id: `background-${i}` });
+    // Retire only the newest children that still fit beside the root record;
+    // older evicted children have never reported a terminal.
+    for (let i = count - PROGRAM_STATUS_RECORD_CAP + 1; i < count; i++) d.observeProgramStatus({ state: 'done', id: `background-${i}` });
+    d.observeProgramStatus({ state: 'blocked', id: 'ask', kind: 'question' });
+    d.noteTranscriptTerminal();
+    vi.advanceTimersByTime(5_000);
+    expect(d.releaseStaleQuestionStatus()).toBe(false);
+    d.dispose();
+  });
+
+  it.each(['input', 'working', 'child-working', 'question', 'transcript'] as const)('does not reuse an old completion after a new %s cycle', change => {
+    const d = detector();
+    d.observeProgramStatus({ state: 'working' });
+    d.observeProgramStatus({ state: 'blocked', id: 'ask', kind: 'question' });
+    d.noteTranscriptTerminal();
+    d.fireIdle();
+    if (change === 'input') d.reset({ inputCycle: true });
+    else if (change === 'transcript') d.noteTranscriptTurnStarted();
+    else if (change === 'child-working') {
+      d.observeProgramStatus({ state: 'working', id: 'child' });
+      d.observeProgramStatus({ state: 'blocked', id: 'child', kind: 'question' });
+    } else if (change === 'question') d.observeProgramStatus({ state: 'blocked', kind: 'question' });
+    else d.observeProgramStatus({ state: 'working' });
+    vi.advanceTimersByTime(5_000);
+    expect(d.releaseStaleQuestionStatus()).toBe(false);
+    d.dispose();
+  });
+});
+
 describe('ClaudeTranscriptTurnEnd', () => {
   it('is closed only while the latest main-thread record ended the turn', () => {
     const end = new ClaudeTranscriptTurnEnd();
@@ -179,6 +257,52 @@ describe('claudeTranscriptLatestTurnState (re-attach: is the turn still running?
     expect(claudeTranscriptLatestTurnState(join(dir, 'missing.jsonl'))).toBeUndefined();
     expect(claudeTranscriptLatestTurnState(write('empty.jsonl', []))).toBeUndefined();
   });
+
+  it('treats user interrupts (with or without interruptedMessageId), API errors, and synthetic no-model-reply as closed', () => {
+    const p1 = write('int-tool.jsonl', [
+      userLine('u1'),
+      toolUse('a1'),
+      { type: 'user', uuid: 'int1', message: { role: 'user', content: [{ type: 'text', text: '[Request interrupted by user for tool use]' }] } },
+    ]);
+    expect(claudeTranscriptLatestTurnState(p1)).toBe('closed');
+
+    const p2 = write('int-id.jsonl', [
+      userLine('u1'),
+      { type: 'user', uuid: 'int2', interruptedMessageId: 'msg_1', message: { role: 'user', content: [{ type: 'text', text: '[Request interrupted by user]' }] } },
+    ]);
+    expect(claudeTranscriptLatestTurnState(p2)).toBe('closed');
+
+    const p3 = write('api-err.jsonl', [
+      userLine('u1'),
+      { type: 'assistant', uuid: 'e1', isApiErrorMessage: true, error: 'server_error', message: { role: 'assistant', model: '<synthetic>', stop_reason: null, content: [{ type: 'text', text: 'API Error: 500' }] } },
+    ]);
+    expect(claudeTranscriptLatestTurnState(p3)).toBe('closed');
+
+    const p4 = write('synth.jsonl', [
+      userLine('u1'),
+      { type: 'assistant', uuid: 's1', isApiErrorMessage: false, message: { role: 'assistant', model: '<synthetic>', stop_reason: null, content: [{ type: 'text', text: 'No response requested.' }] } },
+    ]);
+    expect(claudeTranscriptLatestTurnState(p4)).toBe('closed');
+  });
+
+  it('ignores api-request-blob and local slash-command wrappers when scanning for open turns', () => {
+    const p1 = write('blob.jsonl', [
+      userLine('u1'),
+      finalAnswer('a1'),
+      turnDuration('d1'),
+      { type: 'api-request-blob', hash: 'h1', message: { role: 'user', content: [{ type: 'text', text: 'blob copy' }] } },
+    ]);
+    expect(claudeTranscriptLatestTurnState(p1)).toBe('closed');
+
+    const p2 = write('slash.jsonl', [
+      userLine('u1'),
+      finalAnswer('a1'),
+      turnDuration('d1'),
+      { type: 'user', uuid: 'c1', message: { role: 'user', content: '<command-name>/model</command-name>' } },
+      { type: 'user', uuid: 'c2', message: { role: 'user', content: '<local-command-stdout>ok</local-command-stdout>' } },
+    ]);
+    expect(claudeTranscriptLatestTurnState(p2)).toBe('closed');
+  });
 });
 
 describe('staleProgramStatusVerdict', () => {
@@ -211,4 +335,35 @@ describe('staleProgramStatusVerdict', () => {
     expect(staleProgramStatusVerdict(evidence({ heldWorking: false, backgroundTasksRunning: 2 }))).toBe('stop');
     expect(staleProgramStatusVerdict(evidence({ transcriptEndedForMs: undefined }))).toBe('stop');
   });
+
+  it('ignores api-request-blob records in ClaudeTranscriptTurnEnd and claudeTranscriptLatestTurnState', () => {
+    const tracker = new ClaudeTranscriptTurnEnd();
+    const base = 1_762_344_000_000;
+    tracker.observe([
+      { type: 'system', subtype: 'turn_duration', timestamp: new Date(base).toISOString() },
+    ], base);
+    expect(tracker.endedForMs(base + 5000)).toBe(5000);
+
+    // Trailing user/assistant api-request-blob must NOT reopen the closed turn
+    tracker.observe([
+      { type: 'api-request-blob', message: { role: 'user', content: 'copied prompt' } },
+      { type: 'api-request-blob', message: { role: 'assistant', content: [{ type: 'text', text: 'copied' }] } },
+    ], base + 6000);
+    expect(tracker.endedForMs(base + 10_000)).toBe(10_000);
+
+    // Same for file-tail inspection
+    const dir = mkdtempSync(join(tmpdir(), 'stale-blob-'));
+    try {
+      const file = join(dir, 'session.jsonl');
+      writeFileSync(file, [
+        JSON.stringify({ type: 'assistant', message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'done' }] } }),
+        JSON.stringify({ type: 'system', subtype: 'turn_duration' }),
+        JSON.stringify({ type: 'api-request-blob', message: { role: 'user', content: 'copied' } }),
+      ].join('\n') + '\n');
+      expect(claudeTranscriptLatestTurnState(file)).toBe('closed');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
+

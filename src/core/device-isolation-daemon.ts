@@ -32,11 +32,14 @@ import {
   type DeviceIsolationFreezeLease,
 } from './device-isolation-activation.js';
 import {
+  isSuspendableBackendType,
   killPersistentBackendTarget,
   probePersistentBackendTarget,
   resolvePersistentBackendTarget,
+  type PersistentBackendType,
 } from './persistent-backend.js';
 import { readProcessStartIdentity } from './session-marker.js';
+import { readAttestedProcessStartIdentity } from '../utils/process-identity.js';
 import type { DaemonSession } from './types.js';
 import { killWorker, listActiveSessions } from './worker-pool.js';
 
@@ -44,7 +47,7 @@ export const DEVICE_ISOLATION_PREPARE_PATH = '/api/device-isolation/activation/p
 export const DEVICE_ISOLATION_COMMIT_PATH = '/api/device-isolation/activation/commit';
 export const DEVICE_ISOLATION_RELEASE_PATH = '/api/device-isolation/activation/release';
 
-type LocalPersistentBackend = 'tmux' | 'herdr' | 'zellij' | 'zmx';
+type LocalPersistentBackend = PersistentBackendType;
 type InventoryBackend = BackendType | 'unknown';
 type ProcessIdentity = { pid: number; procStart: string };
 
@@ -171,6 +174,8 @@ export interface DeviceIsolationDaemonDependencies {
   now: () => number;
   listSessions: () => DeviceIsolationRuntimeSession[];
   processStart: (pid: number) => string | undefined;
+  /** High-resolution identity used only for worker-published CLI attestation. */
+  attestedProcessStart: (pid: number) => string | undefined;
   processExists: (pid: number) => boolean;
   signalProcess: (pid: number, signal: NodeJS.Signals) => void;
   probePersistent: (target: PersistentBackendTarget) => SessionProbe;
@@ -206,7 +211,7 @@ let transaction: ActivationTransaction | null = null;
 const QUARANTINE_UNREADABLE_SENTINEL = 'BOTMUX_MOJO_QUARANTINE_UNREADABLE';
 
 function isPersistentBackend(value: InventoryBackend): value is LocalPersistentBackend {
-  return value === 'tmux' || value === 'herdr' || value === 'zellij' || value === 'zmx';
+  return value !== 'unknown' && isSuspendableBackendType(value);
 }
 
 /**
@@ -608,6 +613,7 @@ const defaultDependencies: DeviceIsolationDaemonDependencies = {
   now: () => Date.now(),
   listSessions: defaultRuntimeSessions,
   processStart: readProcessStartIdentity,
+  attestedProcessStart: readAttestedProcessStartIdentity,
   processExists: safeProcessExists,
   signalProcess: (pid, signal) => { process.kill(pid, signal); },
   probePersistent: probePersistentBackendTarget,
@@ -801,7 +807,7 @@ function classifySession(session: DeviceIsolationRuntimeSession): DeviceIsolatio
   }
   if (
     dependencies.processStart(session.worker.pid) !== session.worker.procStart
-    || dependencies.processStart(session.attestation.cli.pid) !== session.attestation.cli.procStart
+    || dependencies.attestedProcessStart(session.attestation.cli.pid) !== session.attestation.cli.procStart
   ) {
     return {
       ...blockerEntry(session, backendType, 'stale_attestation'),
@@ -949,14 +955,21 @@ function currentTransaction(input: {
   return transaction;
 }
 
-function processIdentityGone(identity: ProcessIdentity): 'gone' | 'alive' | 'unknown' {
-  const current = dependencies.processStart(identity.pid);
+function processIdentityGone(
+  identity: ProcessIdentity,
+  readStart: (pid: number) => string | undefined = dependencies.processStart,
+): 'gone' | 'alive' | 'unknown' {
+  const current = readStart(identity.pid);
   if (current !== undefined) return current === identity.procStart ? 'alive' : 'gone';
   return dependencies.processExists(identity.pid) ? 'unknown' : 'gone';
 }
 
-function signalExact(identity: ProcessIdentity, signal: NodeJS.Signals): void {
-  if (processIdentityGone(identity) !== 'alive') return;
+function signalExact(
+  identity: ProcessIdentity,
+  signal: NodeJS.Signals,
+  readStart: (pid: number) => string | undefined = dependencies.processStart,
+): void {
+  if (processIdentityGone(identity, readStart) !== 'alive') return;
   try { dependencies.signalProcess(identity.pid, signal); } catch { /* verified below */ }
 }
 
@@ -992,9 +1005,12 @@ async function quiesceOwnedSessions(
     let clean = true;
     let unknown = false;
     for (const target of targets) {
-      for (const identity of [target.cli, target.worker]) {
+      for (const [identity, readStart] of [
+        [target.cli, dependencies.attestedProcessStart],
+        [target.worker, dependencies.processStart],
+      ] as const) {
         if (!identity) continue;
-        const state = processIdentityGone(identity);
+        const state = processIdentityGone(identity, readStart);
         if (state === 'alive') clean = false;
         if (state === 'unknown') unknown = true;
       }
@@ -1017,14 +1033,14 @@ async function quiesceOwnedSessions(
     if (!escalatedTerm && elapsed >= 250) {
       escalatedTerm = true;
       for (const target of targets) {
-        if (target.cli) signalExact(target.cli, 'SIGTERM');
+        if (target.cli) signalExact(target.cli, 'SIGTERM', dependencies.attestedProcessStart);
         if (target.worker) signalExact(target.worker, 'SIGTERM');
       }
     }
     if (!escalatedKill && elapsed >= 1_250) {
       escalatedKill = true;
       for (const target of targets) {
-        if (target.cli) signalExact(target.cli, 'SIGKILL');
+        if (target.cli) signalExact(target.cli, 'SIGKILL', dependencies.attestedProcessStart);
         if (target.worker) signalExact(target.worker, 'SIGKILL');
       }
     }
@@ -1224,7 +1240,17 @@ export function releaseDeviceIsolationActivation(body: unknown): DeviceIsolation
 export function setDeviceIsolationDaemonDependenciesForTest(
   overrides: Partial<DeviceIsolationDaemonDependencies> | null,
 ): void {
-  dependencies = overrides ? { ...defaultDependencies, ...overrides } : defaultDependencies;
+  dependencies = overrides
+    ? {
+        ...defaultDependencies,
+        ...overrides,
+        // Preserve legacy test doubles: before the CLI-specific dependency was
+        // introduced, one processStart mock served both comparisons.
+        attestedProcessStart: overrides.attestedProcessStart
+          ?? overrides.processStart
+          ?? defaultDependencies.attestedProcessStart,
+      }
+    : defaultDependencies;
 }
 
 export function resetDeviceIsolationDaemonForTest(): void {

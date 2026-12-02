@@ -63,10 +63,10 @@ In three cases botmux sends the final reply to Lark for you, and the AI doesn't 
 | Case | What happens |
 |------|------|
 | `codex-app` (Codex App protocol) | The final reply is forwarded automatically. Use `botmux send` only for mid-turn progress, attachments, or @-ing another bot |
-| `replyDelivery: "transcript"` | botmux takes the last answer of the turn from the CLI's transcript and sends it. The prompt stops mentioning `botmux send` |
+| `replyDelivery: "transcript"` (Auto-forward final reply, opt-in) | botmux takes the last answer of the turn from the CLI's session record and sends it. The routing prompt stops requiring `botmux send` (keeping only `--mention` / `--mention-back` for bot-to-bot collaboration) |
 | `promptInjection: "none"` (zero injection) | botmux adds nothing to the prompt and injects no Skills; the final answer is sent back automatically |
 
-The last two only work with CLIs whose transcripts botmux can read. See [bots.json](/en/bots-json) for setup.
+The last two only work with CLIs whose session records botmux can read. See [bots.json](/en/bots-json) for setup.
 
 ## Built-in Skills
 

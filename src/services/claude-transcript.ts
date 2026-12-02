@@ -21,6 +21,7 @@ import type { ModelFallbackState } from '../types.js';
 import { boundSubjectForTransport, subjectFromInputObject } from './cot-subject.js';
 // provider-retry-hint 同样零依赖（只用语言内建）。
 import { parseProviderRetryAtMs } from './provider-retry-hint.js';
+import { PROMPT_CACHE_KEEPALIVE_TAG } from './prompt-cache-policy.js';
 
 /** Read the session identity published by one live Claude Code process. */
 export function readClaudeSessionMeta(
@@ -56,6 +57,12 @@ export interface TranscriptEvent {
   type?: string;
   subtype?: string;
   uuid?: string;
+  /** Parent record UUID in Claude Code's conversation tree (`null` on a root record). */
+  parentUuid?: string | null;
+  /** Request identifier present on `type:"api-request"` records. */
+  id?: string;
+  /** Present on user interrupt records when Claude Code cancels an active message. */
+  interruptedMessageId?: string;
   sessionId?: string;
   timestamp?: string;
   message?: {
@@ -66,11 +73,19 @@ export interface TranscriptEvent {
     stop_reason?: string | null;
     /** Model that actually served this reply (e.g. `claude-opus-4-8`). Claude
      *  Code writes the placeholder `<synthetic>` on records no model produced:
-     *  API-error records (`isApiErrorMessage:true`) and the bridge-resume
-     *  placeholder (`isApiErrorMessage:false`, text "No response requested.",
+     *  API-error records (`isApiErrorMessage:true`), local tool calls, and the
+     *  bridge-resume placeholder (`isApiErrorMessage:false`, text "No response requested.",
      *  usage all zero, no `requestId`) — see {@link isSyntheticNoModelReplyEvent}. */
     model?: string;
+    /** API usage of the request this assistant record answers. */
+    usage?: { input_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number };
   };
+  /** `type:"api-request"` records (Claude Code ≥2.1.304): which loop sent the
+   *  request; the main conversation's are `repl_main_thread`. */
+  querySource?: string;
+  /** Who put a user record's prompt in (Claude Code ≥2.1.3xx): `human` for one
+   *  typed into the CLI, `plugin` for one a plugin injected, … */
+  origin?: { kind?: string };
   /** API-error records. When the model call fails, Claude Code writes a
    *  `type:"assistant"` line with `isApiErrorMessage:true` and a machine
    *  `error` code (e.g. "rate_limit", "server_error", "authentication_failed",
@@ -93,7 +108,28 @@ export interface TranscriptEvent {
     type?: string;
     prompt?: unknown;
     commandMode?: string;
+    /** A peer Agent report is internal context, not a newly submitted prompt. */
+    origin?: { kind?: string };
+    /** Hook event / name for hook_* attachments (e.g. `Stop`, `PostToolUse`). */
+    hookEvent?: string;
+    hookName?: string;
+    /** Content array/text carried by `hook_additional_context` / `hook_error_during_execution`. */
+    content?: unknown;
+    /** Blocking payload carried by `hook_blocking_error`. */
+    blockingError?: unknown;
+    /** Stop reason carried by `hook_stopped_continuation`. */
+    message?: string;
   };
+  /** Present on `type:"system", subtype:"stop_hook_summary"` records. */
+  hookErrors?: unknown;
+  /** Indices in `hookErrors` produced by non-blocking hook failures (Claude Code ≥2.1.332). */
+  failedHookErrorIndexes?: unknown;
+  /** Additional contexts returned by Stop hooks (triggers continuation when non-empty). */
+  hookAdditionalContext?: unknown;
+  /** True when a Stop hook returned `{"continue":false}` and halted continuation. */
+  preventedContinuation?: boolean;
+  /** Stop reason reported by `stop_hook_summary`. */
+  stopReason?: string;
   /** Present on `type:"system"` model-switch records (see
    *  {@link parseClaudeModelFallbackEvent}). `scope:"local"` marks a sub-agent /
    *  side-question fallback that leaves the main session model untouched. */
@@ -126,6 +162,8 @@ export interface TranscriptEvent {
    *  records — both excluded from meaningful turn attribution. */
   isSidechain?: boolean;
   isCompactSummary?: boolean;
+  /** Present on `type:"system", subtype:"compact_boundary"` lines (`manual` vs `auto`). */
+  compactMetadata?: { trigger?: string };
   /** Claude Code ≥2.1.259 stamps this on a `model_refusal_fallback` copied into
    *  a FORKED session: the record is history the fork inherited, and the switch
    *  it describes does NOT apply to this conversation. Treated as positive
@@ -169,6 +207,43 @@ export function apiErrorMessageText(ev: TranscriptEvent): string {
       .join(' ');
   }
   return '';
+}
+
+/** Claude Code's `/goal` clears itself after an API failure it will not retry
+ *  (its own backoff for transient errors runs before this) and records it as
+ *  `{type:"system", subtype:"informational", content:"Goal cleared after an
+ *  unrecoverable error (<label>): …"}`. Returns that notice, else undefined. */
+export function claudeGoalAbortNotice(ev: TranscriptEvent | null | undefined): string | undefined {
+  if (!ev || typeof ev !== 'object' || ev.type !== 'system' || ev.subtype !== 'informational' || ev.isSidechain === true) return undefined;
+  const content = (ev as { content?: unknown }).content;
+  if (typeof content !== 'string') return undefined;
+  return /^Goal cleared after an unrecoverable error\b/.test(content) ? content : undefined;
+}
+
+/** Follows one main transcript for a goal abort. Remembers the latest API-error
+ *  text (the record Claude writes right before clearing the goal, e.g.
+ *  "Please run /login · API Error: 403") and yields a single failure message
+ *  naming both once the goal is cleared; nothing after that. */
+export class ClaudeGoalAbortWatch {
+  private lastApiError: string | undefined;
+  private reported = false;
+
+  observe(events: readonly TranscriptEvent[]): string | undefined {
+    if (this.reported) return undefined;
+    for (const ev of events) {
+      if (!ev || typeof ev !== 'object' || ev.isSidechain === true) continue;
+      if (ev.type === 'assistant') {
+        // A real reply after an error means that error was recovered from.
+        this.lastApiError = ev.isApiErrorMessage === true ? apiErrorMessageText(ev).trim() : undefined;
+        continue;
+      }
+      const notice = claudeGoalAbortNotice(ev);
+      if (!notice) continue;
+      this.reported = true;
+      return this.lastApiError ? `${notice} Cause: ${this.lastApiError}` : notice;
+    }
+    return undefined;
+  }
 }
 
 /** Kind of automatic model switch Claude Code recorded, mapped from the raw
@@ -269,14 +344,28 @@ export function parseClaudeModelFallbackEvent(
   };
 }
 
+/** True when `ev` is an actual conversation record of the given role (`user` or
+ *  `assistant`). Rejects non-conversation records that embed a nested
+ *  `message.role` (e.g. Claude Code 2.1.330 `type: "api-request-blob"` carrying
+ *  `message.role: "user"` or `"assistant"`), while still accepting synthetic
+ *  records that omit `ev.type`. */
+export function hasTranscriptRole(
+  ev: TranscriptEvent | null | undefined,
+  role: 'user' | 'assistant',
+): boolean {
+  if (!ev || typeof ev !== 'object') return false;
+  if (ev.type !== undefined && ev.type !== role) return false;
+  return (ev.message?.role ?? ev.type) === role;
+}
+
 /** Model that actually served an assistant record. Sub-agent output, API-error
  *  placeholders and Claude's `<synthetic>` sentinel are not the main session's
  *  model, so they yield undefined rather than a false "model changed". */
 export function servingModelFromAssistantEvent(ev: TranscriptEvent): string | undefined {
-  if (!ev || typeof ev !== 'object') return undefined;
+  if (!ev || typeof ev !== 'object' || isClaudeApiRequestBlob(ev)) return undefined;
   if ((ev as any).isSidechain === true) return undefined;
   if (ev.isApiErrorMessage === true || isTranscriptRateLimitEvent(ev)) return undefined;
-  if ((ev.message?.role ?? ev.type) !== 'assistant') return undefined;
+  if (!hasTranscriptRole(ev, 'assistant')) return undefined;
   const model = ev.message?.model?.trim();
   if (!model || model === '<synthetic>') return undefined;
   return model;
@@ -554,6 +643,7 @@ export type ClaudeTerminalOutcome =
     retryAtMs?: number;
   }
   | { status: 'ambiguous'; errorCode: string; retryable: false }
+  | { status: 'cancelled'; errorCode: 'user_interrupted'; retryable: false }
   | { status: 'rate_limited'; errorCode: 'provider_rate_limited'; retryable: false };
 
 function normalizedApiErrorCode(ev: TranscriptEvent): string {
@@ -577,6 +667,14 @@ function withProviderRetryHint(
 /** Model placeholder Claude Code writes on assistant records no model produced. */
 export const SYNTHETIC_MODEL_PLACEHOLDER = '<synthetic>';
 
+/** Any non-API-error assistant record Claude Code wrote locally, regardless of
+ *  its content shape. Provider-success accounting must exclude all of these;
+ *  turn-terminal classification narrows this further for local tool calls. */
+export function isSyntheticAssistantRecord(ev: TranscriptEvent | null | undefined): boolean {
+  if (!ev || typeof ev !== 'object' || isClaudeApiRequestBlob(ev) || ev.isApiErrorMessage === true) return false;
+  return hasTranscriptRole(ev, 'assistant') && ev.message?.model === SYNTHETIC_MODEL_PLACEHOLDER;
+}
+
 /**
  * A `type:"assistant"` record that Claude Code wrote WITHOUT calling the model
  * and WITHOUT flagging it as an API error. Observed shape (Claude Code 2.1.263,
@@ -595,20 +693,18 @@ export const SYNTHETIC_MODEL_PLACEHOLDER = '<synthetic>';
  * the user's message was never answered. Treating it as `completed` closes the
  * Lark turn silently (measured: 53 such records across 26 local sessions, 39 of
  * them directly after a Lark-delivered user message, none surfaced anywhere).
- * Only `message.model` distinguishes it from a real reply.
+ * Claude also uses `<synthetic>` for local tool calls. Their `tool_use` blocks
+ * keep the logical turn open even when stamped with `stop_sequence`.
  */
 export function isSyntheticNoModelReplyEvent(ev: TranscriptEvent | null | undefined): boolean {
-  if (!ev || typeof ev !== 'object') return false;
-  if (ev.isApiErrorMessage === true) return false;
-  const role = ev.message?.role ?? ev.type;
-  if (role !== 'assistant') return false;
-  return ev.message?.model === SYNTHETIC_MODEL_PLACEHOLDER;
+  if (!ev || !isSyntheticAssistantRecord(ev)) return false;
+  return !hasToolUseBlock(ev);
 }
 
 export function classifyClaudeTerminalEvent(
   ev: TranscriptEvent,
 ): ClaudeTerminalOutcome | undefined {
-  if (!ev || typeof ev !== 'object' || (ev as any).isSidechain === true) return undefined;
+  if (!ev || typeof ev !== 'object' || isClaudeApiRequestBlob(ev) || (ev as any).isSidechain === true) return undefined;
   if (isTranscriptRateLimitEvent(ev)) {
     return {
       status: 'rate_limited',
@@ -661,12 +757,7 @@ export function classifyClaudeTerminalEvent(
   if (isSyntheticNoModelReplyEvent(ev)) {
     return { status: 'failed', errorCode: 'provider_no_model_reply', retryable: true };
   }
-  const role = ev.message?.role ?? ev.type;
-  if (role !== 'assistant') return undefined;
-  const reason = ev.message?.stop_reason;
-  if (typeof reason !== 'string' || reason.length === 0
-    || reason === 'tool_use' || reason === 'pause_turn') return undefined;
-  return { status: 'completed' };
+  return isClaudeTurnTerminalEvent(ev) ? { status: 'completed' } : undefined;
 }
 
 /**
@@ -687,10 +778,11 @@ export function classifyClaudeTerminalEvent(
  * of them.
  */
 export function isClaudeTurnTerminalEvent(ev: TranscriptEvent): boolean {
-  if (!ev || typeof ev !== 'object' || (ev as any).isSidechain === true) return false;
+  if (!ev || typeof ev !== 'object' || isClaudeApiRequestBlob(ev) || (ev as any).isSidechain === true) return false;
   if (isClaudeTurnDurationEvent(ev)) return true;
-  const role = ev.message?.role ?? ev.type;
-  if (role !== 'assistant') return false;
+  if (!hasTranscriptRole(ev, 'assistant')) return false;
+  if (ev.isApiErrorMessage !== true && ev.message?.model === SYNTHETIC_MODEL_PLACEHOLDER
+    && hasToolUseBlock(ev)) return false;
   const reason = ev.message?.stop_reason;
   return typeof reason === 'string'
     && reason.length > 0
@@ -775,9 +867,8 @@ const BACKGROUND_LAUNCH_AGENT_ID_RE = /\bagentId:\s*(\S+)/;
  *  none. The launch-ack lives in the FOLLOWING user event's tool_result, so the
  *  caller pairs this with {@link backgroundTaskDispatchAcks}. */
 export function backgroundTaskDispatchToolUseIds(ev: TranscriptEvent): string[] {
-  if (!ev || (ev as any).isSidechain === true) return [];
-  const role = ev.message?.role ?? ev.type;
-  if (role !== 'assistant') return [];
+  if (!ev || isClaudeApiRequestBlob(ev) || (ev as any).isSidechain === true) return [];
+  if (!hasTranscriptRole(ev, 'assistant')) return [];
   const content = ev.message?.content;
   if (!Array.isArray(content)) return [];
   const ids: string[] = [];
@@ -796,9 +887,8 @@ export function backgroundTaskDispatchToolUseIds(ev: TranscriptEvent): string[] 
  *  tool_results whose text carries BOTH the launch phrasing and an `agentId:`
  *  line qualify, so a synchronous tool result is never counted. */
 export function backgroundTaskDispatchAcks(ev: TranscriptEvent): Array<{ toolUseId: string; agentId: string }> {
-  if (!ev || (ev as any).isSidechain === true) return [];
-  const role = ev.message?.role ?? ev.type;
-  if (role !== 'user') return [];
+  if (!ev || isClaudeApiRequestBlob(ev) || (ev as any).isSidechain === true) return [];
+  if (!hasTranscriptRole(ev, 'user')) return [];
   const content = ev.message?.content;
   if (!Array.isArray(content)) return [];
   const acks: Array<{ toolUseId: string; agentId: string }> = [];
@@ -821,13 +911,13 @@ export function backgroundTaskDispatchAcks(ev: TranscriptEvent): Array<{ toolUse
  *  START WITH the tag — a tool_result that merely contains the literal string
  *  (e.g. grep over this source) is not one. */
 function deliveredTaskNotificationText(ev: TranscriptEvent): string | undefined {
+  if (isClaudeApiRequestBlob(ev)) return undefined;
   let text: string;
   if (ev.type === 'attachment' && ev.attachment?.type === 'queued_command') {
     const prompt = ev.attachment.prompt;
     text = typeof prompt === 'string' ? prompt : stringifyUserContent(prompt);
   } else {
-    const role = ev.message?.role ?? ev.type;
-    if (role !== 'user') return undefined;
+    if (!hasTranscriptRole(ev, 'user')) return undefined;
     const raw = ev.message?.content;
     text = typeof raw === 'string'
       ? raw
@@ -853,20 +943,98 @@ function anyTaskNotificationText(ev: TranscriptEvent): string | undefined {
   return deliveredTaskNotificationText(ev);
 }
 
+/** Whitelist of `<status>` values that prove a background task has ended. */
+const TERMINAL_TASK_NOTIFICATION_STATUSES = new Set([
+  'completed',
+  'failed',
+  'killed',
+  'stopped',
+  'cancelled',
+  'error',
+]);
+
+/** Recognises Claude Code's Monitor timeout/expiry markers (e.g.
+ *  `[Monitor expired after 30m]` as a standalone result/summary/body tag, or
+ *  `<summary>Monitor "watch CI" expired</summary>`) without matching ordinary
+ *  log lines that merely quote `[Monitor expired]` or mention "expired". */
+const MONITOR_EXPIRY_BRACKET_LINE_RE = /^\[\s*Monitor\s+(?:expired|timed\s+out|timeout)(?:\s+[^\]]*)?\]$/i;
+const MONITOR_EXPIRY_SUMMARY_RE = /^Monitor(?:\s+(?:"[^"]*"|'[^']*'))?(?:\s*:)?\s+(?:has\s+)?(?:expired|timed\s+out)\b/i;
+
+export function isTerminalTaskNotificationStatus(status: string | undefined): boolean {
+  return status !== undefined && TERMINAL_TASK_NOTIFICATION_STATUSES.has(status.trim().toLowerCase());
+}
+
+/** Split a `<task-notification>` payload into outer envelope metadata and inner
+ *  `<result>` body by matching from the FIRST `<result>` to the LAST `</result>`
+ *  (or EOF if unclosed). Prevents monitored stdout containing literal `</result>`
+ *  followed by `<status>` or `<task-id>` XML from breaking out into metadata. */
+export function extractTaskNotificationParts(text: string): { metaText: string; resultText: string } {
+  const openTag = '<result>';
+  const closeTag = '</result>';
+  const openIdx = text.indexOf(openTag);
+  if (openIdx === -1) return { metaText: text, resultText: '' };
+  const closeIdx = text.lastIndexOf(closeTag);
+  if (closeIdx < openIdx) {
+    return {
+      metaText: text.slice(0, openIdx),
+      resultText: text.slice(openIdx + openTag.length).trim(),
+    };
+  }
+  return {
+    metaText: text.slice(0, openIdx) + text.slice(closeIdx + closeTag.length),
+    resultText: text.slice(openIdx + openTag.length, closeIdx).trim(),
+  };
+}
+
+export function isMonitorExpiryNotificationParts(parts: { metaText: string; resultText: string }): boolean {
+  if (parts.resultText && MONITOR_EXPIRY_BRACKET_LINE_RE.test(parts.resultText)) return true;
+  const summary = /<summary>([\s\S]*?)<\/summary>/i.exec(parts.metaText)?.[1]?.trim();
+  if (summary && (MONITOR_EXPIRY_SUMMARY_RE.test(summary) || MONITOR_EXPIRY_BRACKET_LINE_RE.test(summary))) {
+    return true;
+  }
+  const bareBody = parts.metaText
+    .replace(/<\/?task-notification>/gi, '')
+    .replace(/<([a-z0-9_-]+)>[\s\S]*?<\/\1>/gi, '');
+  for (const line of bareBody.split('\n')) {
+    const trimmed = line.trim();
+    if (trimmed && MONITOR_EXPIRY_BRACKET_LINE_RE.test(trimmed)) return true;
+  }
+  return false;
+}
+
+export interface ParsedTaskNotification {
+  taskId: string;
+  toolUseId?: string;
+  /** Raw trimmed `<status>` tag when present and non-empty; omitted (never
+   *  fabricated as `'completed'`) when `<status>` is absent or blank. */
+  status?: string;
+  /** True iff `<status>` matches the terminal whitelist
+   *  (`completed | failed | killed | stopped | cancelled | error`). */
+  hasTerminalStatus: boolean;
+  /** True when the notification reports Monitor timeout/expiry
+   *  (e.g. `[Monitor expired...]`), even without a `<status>` tag. */
+  isMonitorExpiry: boolean;
+}
+
 /** A delivered `<task-notification>` (see {@link deliveredTaskNotificationText}).
- *  `status` is the task's terminal state; the same task-id may notify more
- *  than once (a resumed agent stops again), so a completed/failed notice only
- *  ever RETIRES a tracked id, it never adds one. */
-export function parseTaskNotification(ev: TranscriptEvent):
-  { taskId: string; toolUseId?: string; status: string } | undefined {
+ *  Status-less Monitor per-event notifications yield `status: undefined`,
+ *  `hasTerminalStatus: false`, keeping them distinct from terminal notices. */
+export function parseTaskNotification(ev: TranscriptEvent): ParsedTaskNotification | undefined {
   if (!ev) return undefined;
   const text = deliveredTaskNotificationText(ev);
   if (text === undefined) return undefined;
-  const taskId = /<task-id>([^<]+)<\/task-id>/.exec(text)?.[1]?.trim();
+  const parts = extractTaskNotificationParts(text);
+  const taskId = /<task-id>([^<]+)<\/task-id>/.exec(parts.metaText)?.[1]?.trim();
   if (!taskId) return undefined;
-  const toolUseId = /<tool-use-id>([^<]+)<\/tool-use-id>/.exec(text)?.[1]?.trim();
-  const status = /<status>([^<]+)<\/status>/.exec(text)?.[1]?.trim() ?? 'completed';
-  return { taskId, ...(toolUseId ? { toolUseId } : {}), status };
+  const toolUseId = /<tool-use-id>([^<]+)<\/tool-use-id>/.exec(parts.metaText)?.[1]?.trim();
+  const status = /<status>([^<]*)<\/status>/.exec(parts.metaText)?.[1]?.trim() || undefined;
+  return {
+    taskId,
+    ...(toolUseId ? { toolUseId } : {}),
+    ...(status !== undefined ? { status } : {}),
+    hasTerminalStatus: isTerminalTaskNotificationStatus(status),
+    isMonitorExpiry: isMonitorExpiryNotificationParts(parts),
+  };
 }
 
 export type BackgroundTaskKind = 'agent' | 'shell' | 'monitor';
@@ -876,6 +1044,9 @@ export interface BackgroundTaskLaunch {
   kind: BackgroundTaskKind;
   /** Hard end Claude Code itself enforces (non-persistent Monitor timeout). */
   expiresAtMs?: number;
+  /** For Monitor launches, whether the Monitor is persistent (`true`) or
+   *  bounded by `timeoutMs` (`false`). Persistent Monitors must never be muted. */
+  persistent?: boolean;
   /** A stopped agent started again (SendMessage), under its original id. */
   resumed?: true;
 }
@@ -889,6 +1060,8 @@ export function eventTimeMs(ev: TranscriptEvent): number | undefined {
  *  Code's structured `toolUseResult` (the launch-ack text is for the model and
  *  is not parsed here):
  *  - Agent `run_in_background` → `{ isAsync:true, status:'async_launched', agentId }`;
+ *  - Workflow → `{ status:'async_launched', taskType:'local_workflow', taskId }`,
+ *    tracked like an agent: it wakes the model when it finishes;
  *  - Bash `run_in_background` (or a command the user backgrounded) →
  *    `{ backgroundTaskId }`;
  *  - Monitor → `{ taskId, timeoutMs, persistent }`. A non-persistent Monitor
@@ -901,13 +1074,15 @@ export function eventTimeMs(ev: TranscriptEvent): number | undefined {
  *    running (`Message queued for delivery …`) changes nothing.
  *  The id is the one the task's `<task-notification>` later reports as `<task-id>`. */
 export function backgroundTaskLaunches(ev: TranscriptEvent): BackgroundTaskLaunch[] {
-  if (!ev || ev.isSidechain === true) return [];
-  const role = ev.message?.role ?? ev.type;
-  if (role !== 'user') return [];
+  if (!ev || isClaudeApiRequestBlob(ev) || ev.isSidechain === true) return [];
+  if (!hasTranscriptRole(ev, 'user')) return [];
   const r = ev.toolUseResult as Record<string, unknown> | undefined;
   if (!r || typeof r !== 'object' || Array.isArray(r)) return [];
   if ((r.isAsync === true || r.status === 'async_launched') && typeof r.agentId === 'string' && r.agentId) {
     return [{ taskId: r.agentId, kind: 'agent' }];
+  }
+  if (r.status === 'async_launched' && r.taskType === 'local_workflow' && typeof r.taskId === 'string' && r.taskId) {
+    return [{ taskId: r.taskId, kind: 'agent' }];
   }
   if (typeof r.backgroundTaskId === 'string' && r.backgroundTaskId) {
     return [{ taskId: r.backgroundTaskId, kind: 'shell' }];
@@ -915,7 +1090,12 @@ export function backgroundTaskLaunches(ev: TranscriptEvent): BackgroundTaskLaunc
   if (typeof r.taskId === 'string' && r.taskId && typeof r.timeoutMs === 'number' && typeof r.persistent === 'boolean') {
     const at = eventTimeMs(ev);
     const expiresAtMs = !r.persistent && r.timeoutMs > 0 && at !== undefined ? at + r.timeoutMs : undefined;
-    return [{ taskId: r.taskId, kind: 'monitor', ...(expiresAtMs !== undefined ? { expiresAtMs } : {}) }];
+    return [{
+      taskId: r.taskId,
+      kind: 'monitor',
+      persistent: r.persistent,
+      ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
+    }];
   }
   const resumedAgentId = typeof r.resumedAgentId === 'string' && r.resumedAgentId ? r.resumedAgentId
     : typeof r.revivedAgentId === 'string' && r.revivedAgentId ? r.revivedAgentId : undefined;
@@ -926,22 +1106,25 @@ export function backgroundTaskLaunches(ev: TranscriptEvent): BackgroundTaskLaunc
 }
 
 /** Background task ids an event proves have stopped:
- *  - a `<task-notification>` that carries a `<status>` (completed / failed /
- *    killed / stopped), in any of its three shapes. A resume-time orphan
- *    summary lists several `<task-id>` tags, so every one is taken. A Monitor's
- *    per-event notice has no `<status>` and the Monitor keeps running;
+ *  - a `<task-notification>` carrying a whitelisted terminal `<status>`
+ *    (completed / failed / killed / stopped / cancelled / error) OR a Monitor
+ *    expiry marker (`[Monitor expired...]`), in any of its three shapes. A
+ *    resume-time orphan summary lists several `<task-id>` tags, so every one is
+ *    taken. A Monitor's per-event notice has no terminal `<status>` and the
+ *    Monitor keeps running;
  *  - a successful TaskStop result (`toolUseResult.task_id` + `task_type`).
  *    Stopping a shell this way usually writes no notification at all. */
 export function backgroundTaskSettledIds(ev: TranscriptEvent): string[] {
-  if (!ev || ev.isSidechain === true) return [];
+  if (!ev || isClaudeApiRequestBlob(ev) || ev.isSidechain === true) return [];
   const text = anyTaskNotificationText(ev);
   if (text !== undefined) {
-    if (!/<status>[^<]+<\/status>/.test(text)) return [];
-    return [...text.matchAll(/<task-id>([^<]+)<\/task-id>/g)].map(m => m[1].trim()).filter(Boolean);
+    const parts = extractTaskNotificationParts(text);
+    const status = /<status>([^<]*)<\/status>/.exec(parts.metaText)?.[1]?.trim() || undefined;
+    if (!isTerminalTaskNotificationStatus(status) && !isMonitorExpiryNotificationParts(parts)) return [];
+    return [...parts.metaText.matchAll(/<task-id>([^<]+)<\/task-id>/g)].map(m => m[1].trim()).filter(Boolean);
   }
-  const role = ev.message?.role ?? ev.type;
   const r = ev.toolUseResult as Record<string, unknown> | undefined;
-  if (role === 'user' && r && typeof r === 'object' && !Array.isArray(r)
+  if (hasTranscriptRole(ev, 'user') && r && typeof r === 'object' && !Array.isArray(r)
     && typeof r.task_id === 'string' && r.task_id && typeof r.task_type === 'string') {
     return [r.task_id];
   }
@@ -987,11 +1170,18 @@ export function backgroundTaskStopsInSiblingTranscripts(
   return ids;
 }
 
+/** Claude Code >= 2.1.31x logs copied request messages as `type:"api-request-blob"`
+ *  with no `uuid` or `timestamp`, carrying `message.role: "user" | "assistant"`.
+ *  These are wire-level debug blobs, never conversation turn events. */
+export function isClaudeApiRequestBlob(ev: TranscriptEvent | null | undefined): boolean {
+  return !!ev && typeof ev === 'object' && ev.type === 'api-request-blob';
+}
+
 /** True when the main agent is (re)starting work: a real prompt (typed, or
  *  dequeued type-ahead), a scheduler fire, a delivered task notification, or a
  *  `queue-operation dequeue` (Claude Code took a queued item to run). */
 export function isClaudeMainTurnStart(ev: TranscriptEvent | null | undefined): boolean {
-  if (!ev || typeof ev !== 'object' || ev.isSidechain === true) return false;
+  if (!ev || typeof ev !== 'object' || isClaudeApiRequestBlob(ev) || ev.isSidechain === true) return false;
   if (ev.type === 'queue-operation') return ev.operation === 'dequeue';
   return isMeaningfulUserEvent(ev)
     || isMeaningfulQueuedCommand(ev)
@@ -999,9 +1189,17 @@ export function isClaudeMainTurnStart(ev: TranscriptEvent | null | undefined): b
     || deliveredTaskNotificationText(ev) !== undefined;
 }
 
-interface TrackedBackgroundTask {
+export interface BackgroundTaskInfo {
   kind: BackgroundTaskKind;
+  persistent?: boolean;
   expiresAtMs?: number;
+}
+
+export interface LiveBackgroundTaskSnapshot extends BackgroundTaskInfo {
+  taskId: string;
+}
+
+interface TrackedBackgroundTask extends BackgroundTaskInfo {
   /** Value of `promptSeq` when launched — see {@link BackgroundTaskTracker.pendingTurnAgents}. */
   promptSeq: number;
   /** When this run started (its launch or resume was written). A stop written
@@ -1048,17 +1246,31 @@ export class BackgroundTaskTracker {
   private mainTurnOpen = false;
 
   observe(ev: TranscriptEvent): void {
-    if (!ev || ev.isSidechain === true) return;
-    if (isClaudeMainTurnStart(ev)) this.mainTurnOpen = true;
-    else if (isClaudeTurnTerminalEvent(ev)) this.mainTurnOpen = false;
-    else if ((ev.message?.role ?? ev.type) === 'assistant') this.mainTurnOpen = true;
+    if (!ev || isClaudeApiRequestBlob(ev) || ev.isSidechain === true) return;
+    if (isClaudeUserInterruptEvent(ev) || isClaudeStopHookStoppedContinuationEvent(ev)) {
+      this.mainTurnOpen = false;
+      return;
+    }
+    if (isClaudeMainTurnStart(ev) || isPeerQueuedCommand(ev)
+      || isClaudeStopHookContinuationEvent(ev) || isMainThreadApiRequestEvent(ev)) {
+      this.mainTurnOpen = true;
+    } else if (isClaudeTurnTerminalEvent(ev)) {
+      this.mainTurnOpen = false;
+    } else if (hasTranscriptRole(ev, 'assistant')) {
+      this.mainTurnOpen = true;
+    }
     if (isMeaningfulUserEvent(ev) || isMeaningfulQueuedCommand(ev)) {
       this.promptSeq++;
       return;
     }
     const atMs = eventTimeMs(ev);
     for (const launch of backgroundTaskLaunches(ev)) {
-      this.launch(launch.taskId, launch.kind, { atMs, expiresAtMs: launch.expiresAtMs, resumed: launch.resumed });
+      this.launch(launch.taskId, launch.kind, {
+        atMs,
+        expiresAtMs: launch.expiresAtMs,
+        persistent: launch.persistent,
+        resumed: launch.resumed,
+      });
     }
     // Builds that predate the structured `toolUseResult` are still recognised
     // from the dispatch tool_use + launch-ack text pair.
@@ -1078,7 +1290,7 @@ export class BackgroundTaskTracker {
    *  than the current CLI process (see {@link reset}) is ignored. A `resumed`
    *  agent runs again after it stopped: it revives a settled id, but only when
    *  written after that stop (a re-drained resume is older than the next stop). */
-  launch(taskId: string, kind: BackgroundTaskKind, opts: { atMs?: number; expiresAtMs?: number; resumed?: boolean } = {}): void {
+  launch(taskId: string, kind: BackgroundTaskKind, opts: { atMs?: number; expiresAtMs?: number; persistent?: boolean; resumed?: boolean } = {}): void {
     if (opts.atMs !== undefined && opts.atMs < this.liveSinceMs) return;
     const running = this.live.get(taskId);
     if (running) {
@@ -1096,6 +1308,7 @@ export class BackgroundTaskTracker {
     this.live.set(taskId, {
       kind,
       promptSeq: this.promptSeq,
+      ...(opts.persistent !== undefined ? { persistent: opts.persistent } : {}),
       ...(opts.expiresAtMs !== undefined ? { expiresAtMs: opts.expiresAtMs } : {}),
       ...(opts.atMs !== undefined ? { sinceMs: opts.atMs } : {}),
     });
@@ -1125,6 +1338,41 @@ export class BackgroundTaskTracker {
       if (task.expiresAtMs === undefined || task.expiresAtMs > nowMs) ids.push(taskId);
     }
     return ids;
+  }
+
+  /** True when at least one non-persistent (`persistent === false`) Monitor is
+   *  still live at `nowMs`. Used to keep the launching turn's held CoT bubble
+   *  open while a suppressed Monitor micro-turn temporarily sets `mainTurnOpen`. */
+  hasPendingNonPersistentMonitor(nowMs = Date.now()): boolean {
+    for (const task of this.live.values()) {
+      if (task.kind === 'monitor' && task.persistent === false
+        && (task.expiresAtMs === undefined || task.expiresAtMs > nowMs)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** Snapshot of all background tasks still live at `nowMs`, for seeding
+   *  `BridgeTurnQueue` after a worker re-attach scan. */
+  liveTasksSnapshot(nowMs = Date.now()): LiveBackgroundTaskSnapshot[] {
+    const out: LiveBackgroundTaskSnapshot[] = [];
+    for (const [taskId, task] of this.live) {
+      if (task.expiresAtMs === undefined || task.expiresAtMs > nowMs) {
+        out.push({
+          taskId,
+          kind: task.kind,
+          ...(task.persistent !== undefined ? { persistent: task.persistent } : {}),
+          ...(task.expiresAtMs !== undefined ? { expiresAtMs: task.expiresAtMs } : {}),
+        });
+      }
+    }
+    return out;
+  }
+
+  /** The CLI lifetime floor last passed to {@link reset}. */
+  liveSinceMsValue(): number {
+    return this.liveSinceMs;
   }
 
   /** Mark the main turn open or ended from a source other than a Claude
@@ -1160,6 +1408,163 @@ export class BackgroundTaskTracker {
     this.liveSinceMs = liveSinceMs;
     this.mainTurnOpen = false;
   }
+}
+
+/** `querySource` of the main conversation's `api-request` records. */
+const MAIN_THREAD_QUERY_SOURCE = 'repl_main_thread';
+/** Transcript tail {@link ClaudeModelRequestClock.seedFromTail} reads: a
+ *  busy session writes about this much in a few hours. */
+const MODEL_REQUEST_CLOCK_SEED_BYTES = 4 * 1024 * 1024;
+
+/**
+ * When the main conversation's latest model request was served, read from its
+ * transcript. The prompt cache lives from the START of the request that read
+ * it (generation time counts against it), and only a request the model
+ * answered read it; one rejected as overloaded or rate-limited did not. So:
+ *  - an `api-request` record (`querySource:"repl_main_thread"`, Claude Code
+ *    ≥2.1.304) gives a request's start. It is written as the request goes out,
+ *    also for requests that then fail, so on its own it proves nothing;
+ *  - the main-thread `assistant` record carrying real usage proves the request
+ *    was served, and is credited with the start before it. Builds without
+ *    `api-request` records credit the response's own time, the approximation
+ *    the idle edge after a botmux turn already makes;
+ *  - API-error and `<synthetic>` records, sidechains, and the content blobs
+ *    (`api-request-blob`, whose `message.role` can be `assistant`) prove
+ *    nothing. A sub-agent's or a fork's request does not read this prefix.
+ * Two readings with different time anchors: every served request keeps the
+ * cache warm FROM ITS START, whoever sent it; every response except those of
+ * idle upkeep turns also means the session was in use AT ITS COMPLETION.
+ * Keeping those anchors separate prevents a long generation from counting as
+ * idle time. Idle upkeep is botmux's own prompt-cache keep-alive (recognised
+ * by its tag) and a prompt a plugin injected (`origin.kind:"plugin"`, e.g. a
+ * cache-keeping plugin's "stepping away" summary): keeping a session warm
+ * must not look like using it.
+ */
+export class ClaudeModelRequestClock {
+  /** Native Claude conversation every remembered timestamp belongs to. */
+  private claudeSessionId = '';
+  private requestStartMs: number | undefined;
+  private servedMs: number | undefined;
+  private activityAtMs: number | undefined;
+  private turnOpen = false;
+  /** The open turn is idle upkeep. Unknown (a worker attached mid-turn, a
+   *  turn whose start no record marks) counts as activity: errs toward not
+   *  compacting. */
+  private upkeepTurn = false;
+  /** Start of the last request credited to upkeep: later records of that same
+   *  request (a response split over several records) stay upkeep after its
+   *  turn has ended. */
+  private upkeepRequestStartMs: number | undefined;
+
+  get boundClaudeSessionId(): string {
+    return this.claudeSessionId;
+  }
+
+  /** Rebind to another native conversation. Request and response timestamps
+   *  from the old transcript say nothing about this one's cache or activity;
+   *  carrying them over can make a cold `/resume` target look freshly read. */
+  bind(claudeSessionId: string): boolean {
+    if (claudeSessionId === this.claudeSessionId) return false;
+    this.claudeSessionId = claudeSessionId;
+    this.requestStartMs = undefined;
+    this.servedMs = undefined;
+    this.activityAtMs = undefined;
+    this.turnOpen = false;
+    this.upkeepTurn = false;
+    this.upkeepRequestStartMs = undefined;
+    return true;
+  }
+
+  observe(ev: TranscriptEvent): void {
+    if (!ev || typeof ev !== 'object' || isClaudeApiRequestBlob(ev) || ev.isSidechain === true) return;
+    if (ev.type !== 'queue-operation' && isClaudeMainTurnStart(ev)) {
+      const upkeep = isIdleUpkeepTurnStart(ev);
+      // Upkeep folded into a running turn does not take that turn over.
+      this.upkeepTurn = upkeep && (!this.turnOpen || this.upkeepTurn);
+      this.turnOpen = true;
+      return;
+    }
+    if (isPeerQueuedCommand(ev)) {
+      // Peer input can fold into an upkeep turn or wake the main thread after
+      // an idle edge. Either way its model work is real activity; only the
+      // human prompt sequence and Lark attribution stay unchanged.
+      this.turnOpen = true;
+      this.upkeepTurn = false;
+      return;
+    }
+    if (isMidTurnAbsorbedQueuedCommand(ev)) {
+      // Someone's input folded into the running turn: it is real work now.
+      this.upkeepTurn = false;
+      return;
+    }
+    if (ev.type === 'api-request') {
+      const at = ev.querySource === MAIN_THREAD_QUERY_SOURCE ? eventTimeMs(ev) : undefined;
+      if (at !== undefined) this.requestStartMs = at;
+      return;
+    }
+    const served = this.servedRequest(ev);
+    if (served !== undefined) {
+      // Cache TTL starts at the request; activity starts at the response. A
+      // long generation keeps the screen busy and must not also count as idle.
+      if (this.servedMs === undefined || served.startedAt > this.servedMs) this.servedMs = served.startedAt;
+      if (this.upkeepTurn || served.startedAt === this.upkeepRequestStartMs) {
+        this.upkeepRequestStartMs = served.startedAt;
+      } else if (this.activityAtMs === undefined || served.completedAt > this.activityAtMs) {
+        this.activityAtMs = served.completedAt;
+      }
+    }
+    if (isClaudeTurnTerminalEvent(ev) || isClaudeUserInterruptEvent(ev)) {
+      // Whatever the next turn is, nothing here says it is upkeep: a slash
+      // command typed in the terminal writes no record that starts a turn.
+      this.turnOpen = false;
+      this.upkeepTurn = false;
+    }
+  }
+
+  /** Start and completion of a main-thread assistant record that proves a
+   *  served request; undefined for any other record. */
+  private servedRequest(ev: TranscriptEvent): { startedAt: number; completedAt: number } | undefined {
+    if (ev.type !== 'assistant' || ev.isApiErrorMessage === true || isSyntheticAssistantRecord(ev)) return undefined;
+    const usage = ev.message?.usage;
+    const tokens = (usage?.input_tokens ?? 0) + (usage?.cache_read_input_tokens ?? 0) + (usage?.cache_creation_input_tokens ?? 0);
+    if (!(tokens > 0)) return undefined;
+    const completedAt = eventTimeMs(ev);
+    if (completedAt === undefined) return undefined;
+    const startedAt = this.requestStartMs !== undefined && this.requestStartMs <= completedAt
+      ? this.requestStartMs
+      : completedAt;
+    return { startedAt, completedAt };
+  }
+
+  /**
+   * Read the last `maxBytes` of a transcript the caller is about to follow
+   * from its end (a worker starting after a daemon restart, a resume), so
+   * the clock does not start out knowing nothing. Its requests are as real
+   * as live ones; a partial first line is skipped.
+   */
+  seedFromTail(path: string, maxBytes = MODEL_REQUEST_CLOCK_SEED_BYTES): void {
+    const size = statSync(path).size;
+    for (const ev of drainTranscript(path, Math.max(0, size - maxBytes)).events) this.observe(ev);
+  }
+
+  /** Start (epoch ms) of the latest served request seen; undefined until one. */
+  lastServedAt(): number | undefined {
+    return this.servedMs;
+  }
+
+  /** Completion of the latest served response that was not idle upkeep. This
+   *  is deliberately later than its request start: response-generation time
+   *  is busy time, not idle time. */
+  lastActivityAt(): number | undefined {
+    return this.activityAtMs;
+  }
+}
+
+/** A turn start that only keeps an idle session warm: botmux's own keep-alive
+ *  (typed, so stamped as a person's prompt, but tagged) or a plugin's prompt. */
+function isIdleUpkeepTurnStart(ev: TranscriptEvent): boolean {
+  return ev.origin?.kind === 'plugin'
+    || extractTurnStartText(ev).trimStart().startsWith(PROMPT_CACHE_KEEPALIVE_TAG);
 }
 
 /** Extract the user-typed prompt text for a "turn start" event — works for
@@ -1237,14 +1642,13 @@ export function drainTranscript(
  */
 export function pickAssistantTextEvents(events: TranscriptEvent[]): TranscriptEvent[] {
   return events.filter(e => {
-    if (!e || typeof e !== 'object') return false;
+    if (!e || typeof e !== 'object' || isClaudeApiRequestBlob(e)) return false;
     if ((e as any).isSidechain === true) return false;
     // API-error lines are execution metadata rather than assistant answers.
     // The bridge emits a structured terminal outcome (or the existing limited
     // state) and daemon-owned recovery/attention provides user visibility.
     if (e.isApiErrorMessage === true || isTranscriptRateLimitEvent(e)) return false;
-    const role = e.message?.role ?? e.type;
-    if (role !== 'assistant') return false;
+    if (!hasTranscriptRole(e, 'assistant')) return false;
     if (!e.uuid) return false;
     const content = e.message?.content;
     if (!content) return false;
@@ -1410,16 +1814,29 @@ export function trailingAssistantText(
     if (events[i]?.uuid === lastUuid) { end = i; break; }
   }
   if (end === -1) return '';
-  // The turn must actually END in text: if an assistant tool_use line follows
-  // the last text event (before any real next-turn user message), the turn
-  // closed mid-tooling — there is no final answer to fall back with.
+  // The turn must actually END in text: if an assistant tool_use line or an
+  // un-halted Stop-hook continuation follows the last text event (before the
+  // turn's duration marker or any next-turn boundary), there is no final answer
+  // to fall back with — never leak a draft that a Stop hook already rejected.
+  const lastIsProvisionalTerminal = isClaudeTurnTerminalEvent(events[end]!);
+  let stopHookContinued = false;
   for (let i = end + 1; i < events.length; i++) {
     const ev = events[i];
-    if (!ev || typeof ev !== 'object') continue;
-    const role = ev.message?.role ?? ev.type;
-    if (role === 'assistant' && hasToolUseBlock(ev)) return '';
-    if (role === 'user' && isMeaningfulUserEvent(ev)) break;
+    if (!ev || typeof ev !== 'object' || isClaudeApiRequestBlob(ev)) continue;
+    if (isClaudeTurnDurationEvent(ev)
+      || isMeaningfulQueuedCommand(ev)
+      || isScheduledTurnStartEvent(ev)) break;
+    if (hasTranscriptRole(ev, 'user')
+      && (isMeaningfulUserEvent(ev) || isClaudeUserInterruptEvent(ev) || isSyntheticUserPrefixEvent(ev))) break;
+    if (hasTranscriptRole(ev, 'assistant') && hasToolUseBlock(ev)) return '';
+    if (isClaudeStopHookStoppedContinuationEvent(ev)) {
+      stopHookContinued = false;
+    } else if (isClaudeStopHookContinuationEvent(ev)
+      || (lastIsProvisionalTerminal && isMainThreadApiRequestEvent(ev))) {
+      stopHookContinued = true;
+    }
   }
+  if (stopHookContinued) return '';
   const { run, boundary } = collectTrailingTextRun(events, end, uuids);
   const trailing = joinAssistantText(run);
   if (!opts.isHousekeepingToolUse || !trailing || opts.endsWithSentinel?.(trailing)) return trailing;
@@ -1442,6 +1859,106 @@ export interface TrailingAnswerOptions {
   endsWithSentinel?: (text: string) => boolean;
 }
 
+/**
+ * The reply to a message Claude Code folded into the running turn (the
+ * `attachment(queued_command)` record shown to the model as a mid-turn system
+ * reminder). That input has no turn of its own, so whatever the model says in
+ * response lands inside the host turn — and it may say it only in a thinking
+ * summary, which the CLI displays inline (`⏺ … · summary`) but the host
+ * turn's reply leaves out.
+ *
+ * Fed the records that follow the fold in transcript order — live as the
+ * worker reads them, or all at once by {@link absorbedInputReplyText} — it
+ * keeps the first output: the run of non-empty `text` / `thinking` blocks
+ * that starts with the first one and ends at the next tool call. Text wins
+ * when the run has any; otherwise the thinking summary is the answer.
+ * Sidechain and API-error records never contribute. Another folded input
+ * ends the run too: what the model writes after it answers that one.
+ */
+export class AbsorbedReplyCollector {
+  private readonly run: Array<{ kind: 'text' | 'thinking'; text: string; uuid: string }> = [];
+  private complete = false;
+
+  /** Feed the next record. Returns true once the reply is complete — output
+   *  was written and the model then called a tool, or the turn ended
+   *  (`turn_duration`, the next real user prompt), or another input was folded
+   *  in — and keeps returning true; records fed after that are ignored. */
+  feed(ev: TranscriptEvent): boolean {
+    if (this.complete) return true;
+    if (!ev || typeof ev !== 'object' || isClaudeApiRequestBlob(ev) || (ev as any).isSidechain === true) return false;
+    // Claude Code ≥ 2.1.31x writes an `api-request-blob` (a copy of the
+    // request's user content: role "user", no uuid) between a folded input and
+    // the model's answer to it. Read only uuid records, as the bridge queue
+    // does, or that copy passes for the next user prompt.
+    if (!ev.uuid) return false;
+    if (isClaudeTurnDurationEvent(ev) || isMeaningfulUserEvent(ev) || isClaudeUserInterruptEvent(ev) || isFoldedQueuedCommandBoundary(ev)) {
+      return (this.complete = true);
+    }
+    if (!hasTranscriptRole(ev, 'assistant') || !ev.uuid) return false;
+    if (ev.isApiErrorMessage === true || isSyntheticNoModelReplyEvent(ev)) return false;
+    const content = ev.message?.content;
+    if (!Array.isArray(content)) return false;
+    for (const block of content as any[]) {
+      if (!block || typeof block !== 'object') continue;
+      if (block.type === 'tool_use') {
+        if (this.run.length > 0) this.complete = true;
+        return this.complete;
+      }
+      const text = block.type === 'text' ? block.text : block.type === 'thinking' ? block.thinking : undefined;
+      if (typeof text === 'string' && text.trim().length > 0) {
+        this.run.push({ kind: block.type, text: text.trim(), uuid: ev.uuid });
+      }
+    }
+    return false;
+  }
+
+  /** The reply collected so far, undefined while nothing was said;
+   *  `lastUuid` is the uuid of the last block used, `source` the kind of
+   *  block it came from. */
+  reply(): AbsorbedInputReply | undefined {
+    const texts = this.run.filter(part => part.kind === 'text');
+    const picked = texts.length > 0 ? texts : this.run;
+    if (picked.length === 0) return undefined;
+    return {
+      text: picked.map(part => part.text).join('\n\n'),
+      lastUuid: picked[picked.length - 1].uuid,
+      uuids: [...new Set(picked.map(part => part.uuid))],
+      source: texts.length > 0 ? 'text' : 'thinking',
+    };
+  }
+}
+
+/** The reply to a folded input. `source: 'thinking'` means the model said it
+ *  only in a thinking summary — possibly a plan rather than an answer, and
+ *  content a bot with its thinking display off does not show. `uuids` are
+ *  the records it was read from, in transcript order. */
+export interface AbsorbedInputReply {
+  text: string;
+  lastUuid: string;
+  uuids: string[];
+  source: 'text' | 'thinking';
+}
+
+/** Longest folded-turn reply the daemon posts whole; a longer one is cut in
+ *  its card. The worker leaves only a reply posted whole out of the host
+ *  turn's final. */
+export const ABSORBED_REPLY_MAX_CHARS = 6_000;
+
+/** {@link AbsorbedReplyCollector} over a whole transcript: the reply to the
+ *  input folded in at the record `absorbedAtUuid`, read up to the end of the
+ *  turn that absorbed it. Undefined when that record is not in `events` or
+ *  nothing was said after it. */
+export function absorbedInputReplyText(
+  events: readonly TranscriptEvent[],
+  absorbedAtUuid: string,
+): AbsorbedInputReply | undefined {
+  const start = events.findIndex(ev => ev?.uuid === absorbedAtUuid);
+  if (start < 0) return undefined;
+  const collector = new AbsorbedReplyCollector();
+  for (let i = start + 1; i < events.length && !collector.feed(events[i]); i++) { /* feed until complete */ }
+  return collector.reply();
+}
+
 /** Walk back from `end` over this turn's contiguous assistant-text run.
  *  `boundary` is the index of the tool_use / user event that ended the walk
  *  (-1 when it reached the start of the transcript). */
@@ -1451,19 +1968,25 @@ function collectTrailingTextRun(
   uuids: ReadonlySet<string>,
 ): { run: TranscriptEvent[]; boundary: number } {
   const run: TranscriptEvent[] = [];
+  let sawApiRequest = false;
   for (let i = end; i >= 0; i--) {
     const ev = events[i];
-    if (!ev || typeof ev !== 'object') continue;
-    const role = ev.message?.role ?? ev.type;
-    if (role === 'assistant') {
+    if (!ev || typeof ev !== 'object' || isClaudeApiRequestBlob(ev)) continue;
+    if (isMainThreadApiRequestEvent(ev)) {
+      sawApiRequest = true;
+      continue;
+    }
+    if (hasTranscriptRole(ev, 'assistant')) {
       if (hasToolUseBlock(ev)) return { run, boundary: i };
+      if (sawApiRequest && isClaudeTurnTerminalEvent(ev)) return { run, boundary: i };
       if (ev.uuid && uuids.has(ev.uuid)) { run.unshift(ev); continue; }
       // Thinking-only / non-turn assistant lines: cross unless they belong to
       // a DIFFERENT turn's visible text (then we've walked past our turn).
       if (pickAssistantTextEvents([ev]).length > 0) return { run, boundary: i };
       continue;
     }
-    if (role === 'user') return { run, boundary: i };
+    if (hasTranscriptRole(ev, 'user')) return { run, boundary: i };
+    if (isClaudeStopHookContinuationEvent(ev) || isClaudeStopHookSummaryEvent(ev)) return { run, boundary: i };
     // system / attachment / meta lines (last-prompt, ai-title, …): cross.
   }
   return { run, boundary: -1 };
@@ -1484,10 +2007,9 @@ function textBeforeHousekeeping(
   let i = boundary;
   for (; i >= 0; i--) {
     const ev = events[i];
-    if (!ev || typeof ev !== 'object') continue;
-    const role = ev.message?.role ?? ev.type;
+    if (!ev || typeof ev !== 'object' || isClaudeApiRequestBlob(ev)) continue;
     const content = Array.isArray(ev.message?.content) ? ev.message.content as any[] : [];
-    if (role === 'assistant') {
+    if (hasTranscriptRole(ev, 'assistant')) {
       const hasText = pickAssistantTextEvents([ev]).length > 0;
       const uses = content.filter(b => b?.type === 'tool_use');
       if (uses.length === 0) {
@@ -1498,11 +2020,12 @@ function textBeforeHousekeeping(
       for (const use of uses) if (typeof use.id === 'string') toolUseIds.add(use.id);
       continue;
     }
-    if (role === 'user') {
+    if (hasTranscriptRole(ev, 'user')) {
       if (!isPureToolResultUserEvent(ev.message?.content)) return '';
       for (const block of content) toolResultIds.push(block.tool_use_id);
       continue;
     }
+    if (isClaudeStopHookContinuationEvent(ev) || isClaudeStopHookSummaryEvent(ev)) return '';
   }
   if (i < 0 || toolUseIds.size === 0) return '';
   if (!toolResultIds.every(id => typeof id === 'string' && toolUseIds.has(id))) return '';
@@ -1557,22 +2080,223 @@ const SYNTHETIC_USER_PREFIXES = [
   '<task-notification>',
 ];
 
+const CLAUDE_USER_INTERRUPT_TEXT_RE = /^\[Request interrupted by user(?: for tool use)?\]$/;
+
+/** True when a main-thread `role:'user'` record is Claude Code's synthetic
+ *  user-interrupt marker (Esc / Ctrl-C): either stamped with
+ *  `interruptedMessageId` or matching the exact standalone bracketed marker
+ *  `[Request interrupted by user]` / `[Request interrupted by user for tool use]`.
+ *  Human prose merely quoting that string will not match the anchored pattern. */
+export function isClaudeUserInterruptEvent(ev: TranscriptEvent | null | undefined): boolean {
+  if (!hasTranscriptRole(ev, 'user')) return false;
+  if ((ev as any).isSidechain === true) return false;
+  if (typeof ev!.interruptedMessageId === 'string' && ev!.interruptedMessageId.length > 0) return true;
+  if ((ev as any).isMeta === true || (ev as any).isCompactSummary === true) return false;
+  const content = ev!.message?.content;
+  if (isPureToolResultUserEvent(content)) return false;
+  const trimmed = stringifyUserContent(content).trim();
+  if (CLAUDE_USER_INTERRUPT_TEXT_RE.test(trimmed)) return true;
+  // Combined `[tool_result, text: "[Request interrupted by user for tool use]"]`:
+  // Claude Code can pair a tool_result with the standalone interrupt notice in
+  // one user record. Require at least one text block and EVERY non-tool_result
+  // block to be a text block matching the exact anchored interrupt marker.
+  if (Array.isArray(content) && content.length > 0) {
+    let sawInterruptText = false;
+    for (const block of content as any[]) {
+      if (!block || typeof block !== 'object') return false;
+      if (block.type === 'tool_result') continue;
+      if (block.type !== 'text' || typeof block.text !== 'string') return false;
+      if (!CLAUDE_USER_INTERRUPT_TEXT_RE.test(block.text.trim())) return false;
+      sawInterruptText = true;
+    }
+    return sawInterruptText;
+  }
+  return false;
+}
+
+/** True when a user-role event carries a Claude synthetic/command prefix
+ *  (`<command-name>`, `<local-command-*>`, `<task-notification>`, …). */
+export function isSyntheticUserPrefixEvent(ev: TranscriptEvent | null | undefined): boolean {
+  if (!hasTranscriptRole(ev, 'user')) return false;
+  const text = normaliseForFingerprint(stringifyUserContent(ev!.message?.content));
+  return text.length > 0 && SYNTHETIC_USER_PREFIXES.some(p => text.startsWith(p));
+}
+
+/** Tool-use block ids requested by a non-sidechain, non-API-error assistant record.
+ *  Includes `<synthetic>` local tool calls (which keep the logical turn open). */
+export function assistantToolUseIds(ev: TranscriptEvent | null | undefined): string[] {
+  if (!hasTranscriptRole(ev, 'assistant') || (ev as any).isSidechain === true) return [];
+  if (ev!.isApiErrorMessage === true) return [];
+  const content = ev!.message?.content;
+  if (!Array.isArray(content)) return [];
+  const ids: string[] = [];
+  for (const block of content as any[]) {
+    if (block && block.type === 'tool_use' && typeof block.id === 'string' && block.id.length > 0) {
+      ids.push(block.id);
+    }
+  }
+  return ids;
+}
+
+/** Tool-result `tool_use_id` values returned in a non-sidechain `role:'user'` record. */
+export function userToolResultIds(ev: TranscriptEvent | null | undefined): string[] {
+  if (!hasTranscriptRole(ev, 'user') || (ev as any).isSidechain === true) return [];
+  const content = ev!.message?.content;
+  if (!Array.isArray(content)) return [];
+  const ids: string[] = [];
+  for (const block of content as any[]) {
+    if (block && block.type === 'tool_result' && typeof block.tool_use_id === 'string' && block.tool_use_id.length > 0) {
+      ids.push(block.tool_use_id);
+    }
+  }
+  return ids;
+}
+
+/** True when a record is Claude Code's main-thread outgoing API request marker
+ *  (`type:"api-request"`, `querySource:"repl_main_thread"`). Note: has no `uuid`. */
+export function isMainThreadApiRequestEvent(ev: TranscriptEvent | null | undefined): boolean {
+  return !!ev && typeof ev === 'object'
+    && ev.type === 'api-request'
+    && ev.querySource === MAIN_THREAD_QUERY_SOURCE;
+}
+
+const CLAUDE_STOP_HOOK_FEEDBACK_RE = /^(?:Stop|TaskCompleted|TeammateIdle) hook feedback:(?:\s|$)/;
+const CLAUDE_STOP_HOOK_EVENTS = new Set(['Stop', 'TaskCompleted', 'TeammateIdle']);
+
+function matchesStopHookEventName(value: unknown): boolean {
+  if (typeof value !== 'string' || value.length === 0) return false;
+  if (CLAUDE_STOP_HOOK_EVENTS.has(value)) return true;
+  const colonIdx = value.indexOf(':');
+  return colonIdx > 0 && CLAUDE_STOP_HOOK_EVENTS.has(value.slice(0, colonIdx));
+}
+
+function isClaudeStopHookSummaryEvent(ev: TranscriptEvent | null | undefined): boolean {
+  return !!ev && typeof ev === 'object' && ev.isSidechain !== true
+    && ev.type === 'system' && ev.subtype === 'stop_hook_summary';
+}
+
+/** True when a main-thread `role:'user'` record is Claude Code's internal Stop-
+ *  family hook feedback (`isMeta:true`, `"Stop hook feedback:\n..."` etc.)
+ *  written when a Stop hook returns `{"decision":"block","reason":"..."}` or
+ *  exits with blocking code 2. Requiring `isMeta === true` ensures human prompts
+ *  that literally mention "Stop hook feedback:" are never swallowed. */
+export function isClaudeStopHookFeedbackEvent(ev: TranscriptEvent | null | undefined): boolean {
+  if (!ev || typeof ev !== 'object' || isClaudeApiRequestBlob(ev) || ev.isSidechain === true) return false;
+  if (!hasTranscriptRole(ev, 'user') || ev.isMeta !== true || ev.isCompactSummary === true) return false;
+  if (isPureToolResultUserEvent(ev.message?.content)) return false;
+  const text = stringifyUserContent(ev.message?.content).trimStart();
+  return CLAUDE_STOP_HOOK_FEEDBACK_RE.test(text);
+}
+
+/** True when a main-thread `type:'attachment'` record carries a Stop-family
+ *  continuation trigger (`hook_blocking_error` for Stop/TaskCompleted/TeammateIdle,
+ *  or non-empty `hook_additional_context` for Stop). */
+export function isClaudeStopHookContinuationAttachment(ev: TranscriptEvent | null | undefined): boolean {
+  if (!ev || typeof ev !== 'object' || ev.isSidechain === true || ev.type !== 'attachment') return false;
+  const att = ev.attachment;
+  if (!att || typeof att !== 'object') return false;
+  if (att.type === 'hook_blocking_error') {
+    return matchesStopHookEventName(att.hookEvent) || matchesStopHookEventName(att.hookName);
+  }
+  const isStopHook = att.hookEvent === 'Stop'
+    || (att.hookEvent === undefined && (att.hookName === 'Stop' || (typeof att.hookName === 'string' && att.hookName.startsWith('Stop:'))));
+  if (att.type === 'hook_additional_context' && isStopHook) {
+    if (Array.isArray(att.content)) {
+      return att.content.some(item => typeof item === 'string' && item.trim().length > 0);
+    }
+    return typeof att.content === 'string' && att.content.trim().length > 0;
+  }
+  return false;
+}
+
+/** True when a main-thread `type:'attachment'` record reports a non-blocking
+ *  Stop-family hook failure (exit code != 0 and != 2, or execution error).
+ *  These populate `stop_hook_summary.hookErrors` without continuing the turn. */
+export function isClaudeStopHookNonBlockingErrorAttachment(ev: TranscriptEvent | null | undefined): boolean {
+  if (!ev || typeof ev !== 'object' || ev.isSidechain === true || ev.type !== 'attachment') return false;
+  const att = ev.attachment;
+  if (!att || typeof att !== 'object') return false;
+  if (att.type !== 'hook_non_blocking_error' && att.type !== 'hook_error_during_execution') return false;
+  return matchesStopHookEventName(att.hookEvent) || matchesStopHookEventName(att.hookName);
+}
+
+/** True when a main-thread `system/stop_hook_summary` deterministically proves
+ *  that a Stop hook forced same-turn model continuation (`preventedContinuation`
+ *  is not true).
+ *
+ *  - Non-empty `hookAdditionalContext` always triggers continuation.
+ *  - When `failedHookErrorIndexes` is present (Claude Code ≥2.1.332), any index
+ *    in `hookErrors` outside `failedHookErrorIndexes` is a blocking hook error.
+ *  - On older builds lacking `failedHookErrorIndexes`, `hookErrors` mixes
+ *    non-blocking exit-1/127 stderr with blocking reasons, so this predicate
+ *    stays fail-closed (blocking hooks on those builds already emit `Stop hook
+ *    feedback:`, `hook_blocking_error`, and/or a main-thread `api-request`). */
+export function isClaudeStopHookBlockingSummary(
+  ev: TranscriptEvent | null | undefined,
+): boolean {
+  if (!isClaudeStopHookSummaryEvent(ev)) return false;
+  if (ev!.preventedContinuation === true) return false;
+  if (Array.isArray(ev!.hookAdditionalContext)
+    && ev!.hookAdditionalContext.some(item => typeof item === 'string' && item.trim().length > 0)) {
+    return true;
+  }
+  if (!Array.isArray(ev!.hookErrors) || ev!.hookErrors.length === 0) return false;
+  if (!Array.isArray(ev!.failedHookErrorIndexes)) return false;
+  const failed = new Set(ev!.failedHookErrorIndexes.filter((n): n is number => typeof n === 'number'));
+  return ev!.hookErrors.some((item, idx) => !failed.has(idx) && typeof item === 'string' && item.trim().length > 0);
+}
+
+/** True when a main-thread record deterministically proves a Stop-family hook
+ *  blocked turn completion and triggered same-turn continuation. */
+export function isClaudeStopHookContinuationEvent(ev: TranscriptEvent | null | undefined): boolean {
+  return isClaudeStopHookFeedbackEvent(ev)
+    || isClaudeStopHookContinuationAttachment(ev)
+    || isClaudeStopHookBlockingSummary(ev);
+}
+
+/** True when a main-thread Stop-family hook record explicitly halted
+ *  continuation (`attachment(hook_stopped_continuation)` or
+ *  `system/stop_hook_summary` with `preventedContinuation: true`). Overrides
+ *  any earlier blocking hook in the same Stop-hook batch so the turn settles. */
+export function isClaudeStopHookStoppedContinuationEvent(ev: TranscriptEvent | null | undefined): boolean {
+  if (!ev || typeof ev !== 'object' || ev.isSidechain === true) return false;
+  if (ev.type === 'attachment') {
+    const att = ev.attachment;
+    return !!att && typeof att === 'object'
+      && att.type === 'hook_stopped_continuation'
+      && (matchesStopHookEventName(att.hookEvent) || matchesStopHookEventName(att.hookName));
+  }
+  return isClaudeStopHookSummaryEvent(ev) && ev.preventedContinuation === true;
+}
+
+/** True when a non-sidechain `type:"attachment"` record is intra-turn machinery
+ *  (e.g. inactivity reminders, `hook_additional_context`, `edited_text_file`,
+ *  mid-turn absorbed `queued_command`, or absorbed `task-notification`) rather
+ *  than a standalone new-turn `queued_command`. */
+export function isIntraTurnAttachmentEvent(ev: TranscriptEvent | null | undefined): boolean {
+  if (!ev || typeof ev !== 'object' || (ev as any).isSidechain === true) return false;
+  if (ev.type !== 'attachment') return false;
+  if (ev.attachment?.type === 'queued_command' && !isMidTurnAbsorbedQueuedCommand(ev) && isMeaningfulQueuedCommand(ev)) {
+    return false;
+  }
+  return true;
+}
+
 /** True when a `type:'user'` (or `message.role:'user'`) event represents a
  *  *real* prompt the human typed — not Claude Code's internal machinery
  *  (tool_result, slash-command wrappers, isMeta/isCompactSummary markers,
- *  sidechain spawn events). The bridge attribution queue and the adopt
- *  preamble extractor share this predicate to ensure they're seeing the
- *  same notion of "user input". */
+ *  sidechain spawn events, user-interrupt markers). The bridge attribution queue
+ *  and the adopt preamble extractor share this predicate to ensure they're seeing
+ *  the same notion of "user input". */
 export function isMeaningfulUserEvent(ev: TranscriptEvent | null | undefined): boolean {
-  if (!ev || typeof ev !== 'object') return false;
-  const role = ev.message?.role ?? ev.type;
-  if (role !== 'user') return false;
+  if (!hasTranscriptRole(ev, 'user')) return false;
   const flags = ev as any;
   if (flags.isMeta === true) return false;
   if (flags.isCompactSummary === true) return false;
   if (flags.isSidechain === true) return false;
-  const content = ev.message?.content;
+  const content = ev!.message?.content;
   if (isPureToolResultUserEvent(content)) return false;
+  if (isClaudeUserInterruptEvent(ev)) return false;
   const text = normaliseForFingerprint(stringifyUserContent(content));
   if (text.length === 0) return false;
   if (SYNTHETIC_USER_PREFIXES.some(p => text.startsWith(p))) return false;
@@ -1589,9 +2313,8 @@ export const CLAUDE_CRON_CREATE_TOOL = 'CronCreate';
  *  the caller pairs this with {@link cronCreateAcks} — same dispatch/ack split
  *  as background Task dispatches. */
 export function cronCreateToolUseIds(ev: TranscriptEvent | null | undefined): string[] {
-  if (!ev || (ev as any).isSidechain === true) return [];
-  const role = ev.message?.role ?? ev.type;
-  if (role !== 'assistant') return [];
+  if (!ev || isClaudeApiRequestBlob(ev) || (ev as any).isSidechain === true) return [];
+  if (!hasTranscriptRole(ev, 'assistant')) return [];
   const content = ev.message?.content;
   if (!Array.isArray(content)) return [];
   const ids: string[] = [];
@@ -1619,9 +2342,8 @@ const CRON_CREATE_ACK_TASK_ID_RE =
 
 export function cronCreateAcks(ev: TranscriptEvent | null | undefined):
   Array<{ toolUseId: string; taskId: string }> {
-  if (!ev || (ev as any).isSidechain === true) return [];
-  const role = ev.message?.role ?? ev.type;
-  if (role !== 'user') return [];
+  if (!ev || isClaudeApiRequestBlob(ev) || (ev as any).isSidechain === true) return [];
+  if (!hasTranscriptRole(ev, 'user')) return [];
   const content = ev.message?.content;
   if (!Array.isArray(content)) return [];
   const acks: Array<{ toolUseId: string; taskId: string }> = [];
@@ -1659,25 +2381,23 @@ export function cronCreateAcks(ev: TranscriptEvent | null | undefined):
  *  (`botmux schedule add`), whose turns carry daemon-assigned
  *  `schedule:<taskId>:<uuid>` ids and never touch this path. */
 export function isScheduledTurnStartEvent(ev: TranscriptEvent | null | undefined): boolean {
-  if (!ev || typeof ev !== 'object') return false;
-  const role = ev.message?.role ?? ev.type;
-  if (role !== 'user') return false;
+  if (!ev || typeof ev !== 'object' || isClaudeApiRequestBlob(ev) || !hasTranscriptRole(ev, 'user')) return false;
   // Hard guard: only internal meta records. Must stay ahead of the
   // promptSource fallback below.
-  if (ev.isMeta !== true) return false;
-  if (ev.turnOrigin !== undefined) {
+  if (ev!.isMeta !== true) return false;
+  if (ev!.turnOrigin !== undefined) {
     // Newer builds stamp the discriminator explicitly.
-    if (ev.turnOrigin !== 'scheduled') return false;
+    if (ev!.turnOrigin !== 'scheduled') return false;
   } else {
     // Older builds (≤2.1.280) omit turnOrigin; recognise the fire via
     // promptSource. isMeta already passed; scheduledFireId still required.
-    if (ev.promptSource !== 'system') return false;
+    if (ev!.promptSource !== 'system') return false;
   }
   // Require the fire identity: every real CronCreate fire carries it, and it
   // rules out isMeta + promptSource:'system' lookalikes (cross-session
   // messages) that happen to lack it.
-  if (typeof ev.scheduledFireId !== 'string' || ev.scheduledFireId.length === 0) return false;
-  if (ev.isSidechain === true || ev.isCompactSummary === true) return false;
+  if (typeof ev!.scheduledFireId !== 'string' || ev!.scheduledFireId.length === 0) return false;
+  if (ev!.isSidechain === true || ev!.isCompactSummary === true) return false;
   return true;
 }
 
@@ -1705,7 +2425,10 @@ export function isMidTurnAbsorbedQueuedCommand(ev: TranscriptEvent | null | unde
   return isSubmittedQueuedCommand(ev) && isMidTurnAbsorbedRendering(ev);
 }
 
-function isSubmittedQueuedCommand(ev: TranscriptEvent | null | undefined): ev is TranscriptEvent {
+/** A queued-command payload after the shared safety filters, irrespective of
+ *  who submitted it. Provenance-specific consumers layer their own policy on
+ *  top instead of conflating turn admission with reply/activity boundaries. */
+function isQueuedCommandRecord(ev: TranscriptEvent | null | undefined): ev is TranscriptEvent {
   if (!ev || typeof ev !== 'object') return false;
   if (ev.type !== 'attachment') return false;
   if (ev.attachment?.type !== 'queued_command') return false;
@@ -1715,6 +2438,28 @@ function isSubmittedQueuedCommand(ev: TranscriptEvent | null | undefined): ev is
   if (text.length === 0) return false;
   if (SYNTHETIC_USER_PREFIXES.some(p => text.startsWith(p))) return false;
   return true;
+}
+
+/** Peer input is real main-thread model work, but not a human prompt boundary. */
+function isPeerQueuedCommand(ev: TranscriptEvent | null | undefined): boolean {
+  return isQueuedCommandRecord(ev) && ev.attachment?.origin?.kind === 'peer';
+}
+
+function isSubmittedQueuedCommand(ev: TranscriptEvent | null | undefined): ev is TranscriptEvent {
+  if (!isQueuedCommandRecord(ev)) return false;
+  // Peer reports use commandMode:'prompt' too, but must not end the current
+  // human turn or reset its background-agent prompt sequence. Inspect the
+  // structured origin rather than isMeta or text: real human submissions can
+  // also carry isMeta, or contain a literal <agent-message> example.
+  return ev.attachment?.origin?.kind !== 'peer';
+}
+
+/** Any folded queued command ends the preceding folded input's reply run.
+ *  This deliberately includes peer reports: their answers belong to that peer
+ *  input, not to an earlier human fold, but peer still must not become an
+ *  absorbed Lark turn via isMidTurnAbsorbedQueuedCommand. */
+function isFoldedQueuedCommandBoundary(ev: TranscriptEvent | null | undefined): boolean {
+  return isQueuedCommandRecord(ev) && isMidTurnAbsorbedRendering(ev);
 }
 
 function isMidTurnAbsorbedRendering(ev: TranscriptEvent): boolean {
@@ -1752,7 +2497,7 @@ function collectAssistantTurns(
   };
 
   for (const ev of events) {
-    if (!ev || typeof ev !== 'object') continue;
+    if (!ev || typeof ev !== 'object' || isClaudeApiRequestBlob(ev)) continue;
     if (isMeaningfulUserEvent(ev)) {
       // New turn boundary — reset the assistant accumulator.
       flush();
@@ -1760,8 +2505,7 @@ function collectAssistantTurns(
       assistantTexts = [];
       continue;
     }
-    const role = ev.message?.role ?? ev.type;
-    if (role !== 'assistant') continue;
+    if (!hasTranscriptRole(ev, 'assistant')) continue;
     if ((ev as any).isSidechain === true) continue;
     const text = extractAssistantText(ev);
     if (text.length === 0) continue;
@@ -1822,13 +2566,40 @@ export function stringifyUserContent(content: unknown): string {
 }
 
 /**
- * Collapse whitespace + trim. Same normalisation applied on both sides
- * of the fingerprint compare (the Lark message that produces the
- * fingerprint, and the transcript user content we search through),
- * so newlines / tabs / double-spaces don't break the match.
+ * Collapse whitespace + trim. This is the stable identity normalisation used
+ * when a Lark mark or a persisted fingerprint/hash is created. Keep literal
+ * backslashes significant: removing them here would make distinct inputs
+ * collide and would make pre-upgrade journal entries impossible to migrate
+ * (their line breaks have already been collapsed to spaces).
  */
+/**
+ * Invisible control/joiner/BiDi characters stripped by `sanitizeClaudeInput`
+ * before writing prompts to Claude Code's PTY. Shared by prompt fingerprinting,
+ * hook composer-prefix safety checks, and submit-failure composer matching so
+ * every side normalises the exact same character class.
+ */
+export const CLAUDE_STRIPPED_INVISIBLE_RE = /[\u200B-\u200D\u2060\uFEFF\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
+
 export function normaliseForFingerprint(s: string): string {
   return s.replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Normalisation candidates for input read back from a CLI transcript.
+ * The first candidate is always the legacy identity above. The second drops
+ * at most one backslash immediately before each LF/CRLF, tolerating the
+ * soft-newline markers that CLIs can leave behind (e.g. Ink paste bursts).
+ *
+ * The second candidate is comparison-only: never use it to create a mark, a
+ * persisted hash, or full-content consumption evidence. In particular, a
+ * genuine line-ending backslash remains significant in the first candidate,
+ * while N genuine backslashes plus one residual marker still normalise back
+ * to N in the second.
+ */
+export function normaliseTranscriptFingerprintCandidates(s: string): string[] {
+  const legacy = normaliseForFingerprint(s);
+  const withoutSoftNewlineResidue = normaliseForFingerprint(s.replace(/\\(?=\r?\n)/g, ''));
+  return withoutSoftNewlineResidue === legacy ? [legacy] : [legacy, withoutSoftNewlineResidue];
 }
 
 /**
@@ -1911,6 +2682,10 @@ export interface JsonlFingerprintSearchOptions {
   minEventTimestampMs?: number;
   /** Also match Claude Code type-ahead enqueue events, whose content is not role:user. */
   includeQueueOperations?: boolean;
+  /** Called on each normalized transcript candidate. When supplied, this
+   *  replaces the legacy substring predicate so callers can require stronger
+   *  exact-payload proof without changing other fingerprint consumers. */
+  candidateMatcher?: (candidate: string) => boolean;
   /** Called on each candidate that already passed the fingerprint match.
    *  Returning `false` skips the candidate and continues searching older
    *  files in the directory (mtime-descending walk). Used by the bridge
@@ -1963,7 +2738,11 @@ function eventAtOrAfter(ev: { timestamp?: unknown }, floorMs: number): boolean {
 export function jsonlContainsFingerprint(
   path: string,
   fingerprint: string,
-  opts?: { includeQueueOperations?: boolean; minEventTimestampMs?: number },
+  opts?: {
+    includeQueueOperations?: boolean;
+    minEventTimestampMs?: number;
+    candidateMatcher?: (candidate: string) => boolean;
+  },
 ): boolean {
   if (fingerprint.length === 0 || !existsSync(path)) return false;
   let size: number;
@@ -2018,8 +2797,10 @@ export function jsonlContainsFingerprint(
     } else {
       continue;
     }
-    const normalisedText = normaliseForFingerprint(lineText);
-    if (normalisedText.length > 0 && normalisedText.includes(fingerprint)) return true;
+    const candidates = normaliseTranscriptFingerprintCandidates(lineText);
+    if (opts?.candidateMatcher
+      ? candidates.some(opts.candidateMatcher)
+      : candidates.some(candidate => candidate.length > 0 && candidate.includes(fingerprint))) return true;
   }
   return false;
 }
@@ -2115,8 +2896,10 @@ function jsonlTailMatchFingerprint(
         } else {
           continue;
         }
-        const normalisedText = normaliseForFingerprint(text);
-        if (normalisedText.length > 0 && normalisedText.includes(fingerprint)) {
+        const candidates = normaliseTranscriptFingerprintCandidates(text);
+        if (opts.candidateMatcher
+          ? candidates.some(opts.candidateMatcher)
+          : candidates.some(candidate => candidate.length > 0 && candidate.includes(fingerprint))) {
           hit = true;
           break;
         }
@@ -2279,8 +3062,7 @@ export function findJsonlsContainingExactContent(
           } else {
             continue;
           }
-          const normalised = normaliseForFingerprint(raw);
-          if (normalised === normalisedContent) {
+          if (normaliseTranscriptFingerprintCandidates(raw).includes(normalisedContent)) {
             hit = true;
             break;
           }

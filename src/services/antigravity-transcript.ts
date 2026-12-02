@@ -36,42 +36,27 @@
  * new tool calls; the user-facing answer only comes later. Emitting the first
  * content-only step immediately would dequeue the turn and lose the real
  * final. The candidate therefore stays in the drainer STATE until either:
- *   - the next USER_INPUT arrives (proves the previous loop ended), or
+ *   - the next USER_INPUT arrives and no previous task or subagent is pending, or
  *   - the worker's guarded quiet-tick confirms (1s of unchanged offset AND a
  *     viewport that is both not-busy and shows the ready marker) and calls
  *     drain with flushTrailingFinal:true.
  *
  * Pending-task self-attestation — why the screen gate alone is not enough:
- * While a task runs in the BACKGROUND the TUI itself goes back to the ready
- * composer, so a 1s quiet tick could coincide with a screen that looks idle
- * even though the task has not reported back yet (the wake-up SYSTEM_MESSAGE
- * arrives tens of seconds later — p50 ~20s, p90 ~81s in real logs). The
- * transcript records that wait deterministically:
- *   - a GENERIC record with status:"RUNNING" (every RUNNING GENERIC in
- *     observed logs is one) whose content says "Tool is running as a
- *     background task"
- * sets hasPendingTask. Tool NAMES are deliberately NOT used to SET the flag:
- * `manage_task` / `schedule` are ALSO called synchronously to poll task status
- * (their GENERIC result is DONE, not RUNNING), so a name alone would latch
- * waits that already ended. While the flag is set, flushTrailingFinal is
- * refused no matter how quiet the screen is. The flag clears only on proof the
- * wait actually ended:
- *   - the completion SYSTEM_MESSAGE / an ERROR,
- *   - a FOREGROUND tool call (run_command/read/edit/…), including when a
- *     background task finishes WITHOUT a SYSTEM_MESSAGE and the planner wraps
- *     up itself (session 098f4ab3),
- *   - the next USER_INPUT.
- * A call whose tools are ALL `manage_task`/`schedule` does NOT clear it —
- * those calls ARE the launch/poll mechanism, and the RUNNING record plus them
- * are written out of step_index order in real logs (clearing on every
- * PLANNER tool_call dropped the flag for ~63% of build/review waits).
+ * Background commands and subagents both leave the TUI at a ready composer.
+ * A RUNNING GENERIC latches hasPendingTask for command waits; a GENERIC saying
+ * "Created the following subagent" records its conversationId even though the
+ * launch itself is DONE. Quiet flushes are refused while either wait exists.
+ * Command waits end on a task-result SYSTEM_MESSAGE, an error, a foreground
+ * tool call, or the next USER_INPUT (legacy agy can omit command callbacks).
+ * Subagent waits survive foreground work, errors and unrelated system notices:
+ * only that agent's [Message] sender, an explicit manage_subagents kill/kill_all
+ * call abandoning the wait, or a new USER_INPUT removes them. Each agent is
+ * tracked separately so the first of several replies cannot close the turn.
  *
- * Continuation records cancel a held candidate: a PLANNER_RESPONSE whose
- * tool_calls include any FOREGROUND tool, a GENERIC tool-output line, or a
- * SYSTEM_MESSAGE / ERROR_MESSAGE. A PLANNER_RESPONSE whose tool_calls are all
- * task launch/poll tools (manage_task/schedule) neither confirms nor cancels.
- * CHECKPOINT / TASK_NOTIFICATION neither confirm nor cancel (they can follow a
- * real final while the turn is done).
+ * Continuation records cancel a held candidate: a PLANNER_RESPONSE with a
+ * foreground tool, GENERIC tool output, or SYSTEM_MESSAGE / ERROR_MESSAGE.
+ * Task launch/poll calls preserve it. CHECKPOINT / TASK_NOTIFICATION neither
+ * confirm nor cancel (they can follow a real final while the turn is done).
  *
  * Other accepted gaps:
  *   - An EMPTY content/no-tool_calls PLANNER_RESPONSE precedes a
@@ -89,11 +74,13 @@
  *
  * Pure I/O. Attribution belongs in CodexBridgeQueue.
  */
-import { existsSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { closeSync, constants, existsSync, fstatSync, openSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import type { CodexBridgeEvent } from './codex-transcript.js';
-import { beginJsonlDrain, iterateJsonlLines, scanJsonlFromOffset } from './jsonl-cursor.js';
+import type { AntigravityTranscriptWriteBoundary } from '../utils/cli-usage-limit.js';
+import { beginJsonlDrain, iterateJsonlLines, scanJsonlFromFd, scanJsonlFromOffset } from './jsonl-cursor.js';
 
 const CONVERSATION_ID_RE = /^[A-Za-z0-9._-]+$/;
 const COMPACT_TRANSCRIPT_NAME = 'transcript.jsonl';
@@ -267,6 +254,100 @@ export function mapAntigravityCompactOffsetToFull(
   return aligned ? mapped : undefined;
 }
 
+/**
+ * Inverse of {@link mapAntigravityCompactOffsetToFull}: re-express a byte
+ * offset in `transcript_full.jsonl` as the equivalent byte offset in its
+ * `transcript.jsonl` compact sibling using record count + first/boundary
+ * `step_index:type` alignment on single-fd reads (fail closed on any skew).
+ */
+export function mapAntigravityFullOffsetToCompact(
+  fullPath: string,
+  fullOffset: number,
+  compactPath: string,
+): number | undefined {
+  if (!Number.isSafeInteger(fullOffset) || fullOffset < 0 || !existsSync(compactPath)) return undefined;
+  if (fullOffset === 0) return 0;
+
+  let records = 0;
+  let firstLine: string | undefined;
+  let lastLine: string | undefined;
+  let fullFd: number | undefined;
+  try {
+    fullFd = openSync(fullPath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+    const st = fstatSync(fullFd);
+    if (!st.isFile() || st.size < fullOffset) return undefined;
+    const scanned = scanJsonlFromFd(fullFd, 0, {
+      endOffset: fullOffset,
+      onLine: line => {
+        if (!line.trim()) return;
+        records++;
+        firstLine ??= line;
+        lastLine = line;
+      },
+    });
+    if (!scanned) return undefined;
+    if (scanned.newOffset + Buffer.byteLength(scanned.pendingTail, 'utf8') < fullOffset) return undefined;
+    if (scanned.pendingTail.trim()) {
+      records++;
+      firstLine ??= scanned.pendingTail;
+      lastLine = scanned.pendingTail;
+    }
+  } catch {
+    return undefined;
+  } finally {
+    if (fullFd !== undefined) {
+      try { closeSync(fullFd); } catch { /* ignore */ }
+    }
+  }
+  if (records === 0 || !firstLine || !lastLine) return undefined;
+  const origin = stepIdentity(firstLine);
+  const boundary = stepIdentity(lastLine);
+  if (origin === undefined || boundary === undefined) return undefined;
+
+  let seen = 0;
+  let mapped: number | undefined;
+  let aligned = true;
+  let compactFd: number | undefined;
+  try {
+    compactFd = openSync(compactPath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+    const st = fstatSync(compactFd);
+    if (!st.isFile()) return undefined;
+    const scanned = scanJsonlFromFd(compactFd, 0, {
+      onLine: (line, lineStart) => {
+        if (!aligned || mapped !== undefined || !line.trim()) return;
+        seen++;
+        if (seen === 1 && stepIdentity(line) !== origin) {
+          aligned = false;
+          return;
+        }
+        if (seen < records) return;
+        if (stepIdentity(line) !== boundary) {
+          aligned = false;
+          return;
+        }
+        mapped = lineStart + Buffer.byteLength(line, 'utf8') + 1;
+      },
+    });
+    if (!scanned) return undefined;
+    if (aligned && mapped === undefined && scanned.pendingTail.trim()) {
+      seen++;
+      if (seen === 1 && stepIdentity(scanned.pendingTail) !== origin) {
+        aligned = false;
+      } else if (seen === records) {
+        if (stepIdentity(scanned.pendingTail) !== boundary) aligned = false;
+        else mapped = scanned.newOffset + Buffer.byteLength(scanned.pendingTail, 'utf8');
+      }
+    }
+  } catch {
+    return undefined;
+  } finally {
+    if (compactFd !== undefined) {
+      try { closeSync(compactFd); } catch { /* ignore */ }
+    }
+  }
+  return aligned ? mapped : undefined;
+}
+
 /** Appended to a final reply that was read from the compact log with its
  *  content cut (`truncated_fields` lists "content"): the marker alone looks
  *  like model output, and a half reply must not pass as a complete one. */
@@ -298,29 +379,195 @@ export function unwrapAntigravityUserInput(content: string): string {
   return content.slice(innerStart, closeAt);
 }
 
+/** Early-termination condition carried by a one-shot `schedule` timer
+ *  (`DurationSeconds`, never recurring crons or `IsDaemon: true`).
+ *  - `'any'`: agy silently cancels the timer when any waking `[Message]`
+ *    arrives after the timer was created, without writing a cancel record.
+ *  - `'sender'`: agy silently cancels the timer when a waking `[Message]`
+ *    arrives whose exact `sender=` matches `senderId` (a specific task or
+ *    subagent ID). */
+export type AntigravityTimerCondition =
+  | { kind: 'any' }
+  | { kind: 'sender'; senderId: string };
+
+type AntigravityTimerTaskKind = 'timer' | 'cron' | 'other';
+
+interface AntigravityTimerLaunchHint {
+  stepIndex?: number;
+  condition: AntigravityTimerCondition;
+  hasExplicitDuration?: boolean;
+  prompt?: string;
+  ambiguousStepless?: boolean;
+}
+
+interface AntigravityWakeupSignal {
+  sender: string;
+  step: number;
+}
+
 /** A content-only PLANNER_RESPONSE held as the turn's candidate final until a
  *  later record proves continuation (it gets dropped) or the quiet-tick/next
  *  user turn confirms it (it gets emitted). */
 export interface AntigravityTranscriptState {
   provisionalFinal?: CodexBridgeEvent;
   sourceTurnId?: string;
-  /** A background task (manage_task / schedule / RUNNING background GENERIC)
-   *  is outstanding: the transcript itself proves the turn is not done, so the
-   *  quiet-tick flush is refused until the completion SYSTEM_MESSAGE or the
-   *  next user turn clears it. */
+  /** Legacy command wait, separate from subagent waits: foreground work can
+   *  clear this even when an agy build omitted the command callback. */
   hasPendingTask?: boolean;
+  /** Tracked background command/timer task IDs whose completion notifications
+   *  have not yet arrived (deduplicated). When multiple tasks run in parallel,
+   *  a completion notification removes only its own ID instead of dropping the
+   *  remaining waits. */
+  pendingTaskIds?: string[];
+  /** A background RUNNING record without a task ID is a separate anonymous
+   *  wait. Removing the last known sibling ID must not clear it. */
+  hasPendingAnonymousTask?: boolean;
+  /** Legacy anonymous-command adjacency projection. Known task IDs use the
+   *  per-run journal below so an interleaved RUNNING cannot overwrite their
+   *  ownership or completion evidence. */
+  pendingTaskRunningStep?: number;
+  /** The anonymous command RUNNING step's immediate non-launch DONE successor
+   *  landed. invoke_subagent may use this narrower callback-less recovery
+   *  signal; the launch alone does not prove an independent command ended. */
+  hasPendingTaskResult?: boolean;
+  /** Projected known task IDs with their own adjacent DONE evidence. The run
+   *  journal is authoritative; this array retains the established carried-state
+   *  shape and supports legacy callers that only inspect the projection. */
+  pendingTaskResultIds?: string[];
+  /** Turn-scoped RUNNING/result journal keyed by task ID (one anonymous slot).
+   *  A heuristic recovery keeps a tombstone (`recovered`) until its launching
+   *  planner arrives: if the adjacent DONE was actually a sibling slot, the
+   *  evidence is retracted and that task becomes pending again. A genuine
+   *  completion notification or explicit kill removes the journal entry. For a
+   *  notification-addressable `/task-*` ID, an unresolved recovered tombstone
+   *  remains turn-blocking so quiet flush cannot destroy it before reconciliation;
+   *  legacy IDs and anonymous waits retain their historical recovery behavior. */
+  taskRuns?: {
+    taskId?: string;
+    runningStep?: number;
+    resultStep?: number;
+    recovered?: boolean;
+    /** Preemptible early-termination condition for a one-shot `schedule` timer.
+     *  Never set on real background commands, recurring crons, or `never`/`all`
+     *  timers. */
+    timerCondition?: AntigravityTimerCondition;
+    /** Classification of `Task Description:` on the RUNNING record so late or
+     *  stepless timer correlation never attaches to a real command or `Cron:`. */
+    timerTaskKind?: AntigravityTimerTaskKind;
+  }[];
+  /** DONE slots observed before their adjacent RUNNING record. A later RUNNING
+   *  consumes the exact `runningStep + 1` entry and applies the same sibling
+   *  batch check as a normally ordered result. */
+  unmatchedDoneSteps?: number[];
+  /** Every observed PLANNER_RESPONSE tool-call range in the current turn.
+   *  Physical write order is not logical provenance: a newer planner must not
+   *  erase an older range whose GENERIC records have not all landed yet. */
+  toolCallBatches?: { startStep: number; endStep: number }[];
+  /** Turn-scoped launch hints for one-shot preemptible `schedule` timers whose
+   *  `GENERIC RUNNING` record has not yet landed. */
+  pendingTimerHints?: AntigravityTimerLaunchHint[];
+  /** Bounded turn-scoped waking `[Message]` observations (deduplicated by
+   *  sender, capped at 64, cleared at turn end) so all physical write orders
+   *  between `PLANNER_RESPONSE`, `GENERIC RUNNING`, and `SYSTEM_MESSAGE`
+   *  deterministically settle preempted one-shot timers. */
+  pendingWakeupSignals?: AntigravityWakeupSignal[];
+  /** Logical `step_index` values of `GENERIC` records that physically landed
+   *  before their launching `PLANNER_RESPONSE` batch (pruned automatically as
+   *  soon as that batch arrives). Prevents a late `PLANNER_RESPONSE(schedule)`
+   *  for an already-completed timer/step from leaving a zombie hint. */
+  observedOrphanGenericSteps?: number[];
+  /** Launched subagents whose first notifications have not arrived,
+   *  deduplicated by id. A notification can request guidance rather than
+   *  finish the work; send_message does not re-arm this wait because it does
+   *  not promise a reply. An array keeps carried worker state serializable. */
+  pendingSubagentIds?: string[];
+  /** Daemon task IDs intentionally excluded from turn-blocking waits. Their
+   *  completion/scheduled notifications must not settle an anonymous command. */
+  ignoredDaemonTaskIds?: string[];
+  /** Ephemeral launch hints for `IsDaemon: true` background calls in the latest
+   *  tool_calls batch so standing daemons (dev servers / standing crons) are
+   *  not latched as turn-blocking waits. Mixed batches retain ordinary
+   *  descriptions and logical-step hints: only positive launch correlation may
+   *  exclude a RUNNING record; unresolved description collisions stay pending. */
+  pendingDaemonHints?: {
+    allDaemon?: boolean;
+    descriptions?: string[];
+    nonDaemonDescriptions?: string[];
+    /** GENERIC's logical step is the planner step plus the tool call's
+     *  one-based ordinal. A matching step + description can disambiguate a
+     *  mixed batch even when another candidate shares the description. */
+    stepHints?: { stepIndex: number; isDaemon: boolean; descriptions: string[] }[];
+  };
+  /** True when the latest substantive record in the current turn was an
+   *  ERROR_MESSAGE, ERROR, or failed PLANNER_RESPONSE. Cleared only by a
+   *  subsequent planner/tool/task recovery record with a strictly newer
+   *  logical `step_index`; preserved across no-ops and out-of-order older
+   *  records so a later explicit USER_INPUT does not misclassify an
+   *  unrecovered error turn as superseded. */
+  endedWithError?: boolean;
+  /** Logical `step_index` of the latched error record when all latched errors
+   *  in the current turn carried numeric steps. */
+  errorStep?: number;
+  /** True when the active error latch merged both step-indexed and unindexed
+   *  error records in the current turn, making recovery order uncomparable
+   *  and disqualifying the pure-legacy step-less content fallback. */
+  errorLatchMixed?: boolean;
 }
 
-/** Every GENERIC record in observed logs with this phrase has status RUNNING;
- *  the phrase is the deterministic "the TUI is back at ready but the turn is
- *  still alive" marker. Status RUNNING alone is accepted too (it never occurs
- *  for foreground tool results in observed logs). */
-const BACKGROUND_TASK_PHRASE_RE = /running as a background task/i;
+/** Terminal error code emitted when a newer explicit `USER_INPUT` arrives
+ *  while an Antigravity turn has pending background work (or an open adopt
+ *  sourceTurnId) and no unrecovered error is latched. */
+export const ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE = 'antigravity_turn_superseded';
+
+/** Real background-task launches emit GENERIC with status RUNNING (and optional
+ *  leading `Created At:` metadata before the launch header line). Completed or
+ *  failed foreground tool outputs (status DONE / ERROR) such as read_file or
+ *  run_command can quote historical transcript/log text containing the same
+ *  phrase and must never latch a phantom pending task. Only status-less
+ *  legacy records fall back to matching the header line. (PR #4063) */
+const BACKGROUND_TASK_HEADER_LINE_RE = /^(?:Created At: [^\r\n]+\r?\n|\r?\n)*([^\r\n]+)/i;
+const BACKGROUND_TASK_PHRASE_RE = /^(?:Tool is |Command )?running as a background task\b/i;
+const BACKGROUND_TASK_ID_RE = /\b(?:with\s+)?task\s+id:?\s*([A-Za-z0-9._/-]+)/i;
+const TASK_NOTIFICATION_ID_RE = /\/task-[A-Za-z0-9._-]+$/;
+const SUBAGENT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const TIMER_TASK_DESC_RE = /^Timer:/i;
+const CRON_TASK_DESC_RE = /^Cron:/i;
+const TIMER_TASK_PROMPT_RE = /^Timer:[^,\r\n]*,\s*Prompt:\s*(.+)$/i;
+const MESSAGE_PRIORITY_LOW_RE = /(?:^|\s)priority=MESSAGE_PRIORITY_LOW(?:\s|$)/;
+const MESSAGE_PRIORITY_HIGH_RE = /(?:^|\s)priority=MESSAGE_PRIORITY_HIGH(?:\s|$)/;
+const MAX_PENDING_WAKEUP_SIGNALS = 64;
+const LEGACY_TASK_RESULT_RE = /^[Tt]ask(?:\s+id)?\s*:?[ \t]*"?([A-Za-z0-9._/-]+)"?[ \t]+(?:finished|completed|was cancel(?:l)?ed|failed|timed out)\b/;
+// Unheaded cancellation is necessarily a coarse recovery signal. Restrict the
+// clear-all reset to an explicit user/request/turn cancellation (or a terse
+// leading "canceled/interrupted/aborted"); a notice about one background task
+// must not erase unrelated command/subagent waits that are still outstanding.
+const SYSTEM_CANCEL_RE = /^(?:(?:the\s+)?user\s+)?(?:cancell?ed|interrupted|aborted)\b|^(?:the\s+)?(?:(?:user\s+)?request|turn)\s+(?:was\s+)?(?:cancell?ed|interrupted|aborted)\b/i;
+const SYSTEM_SINGLE_TASK_CANCEL_RE = /^(?:the\s+)?(?:background\s+)?task\s+(?:was\s+)?(?:cancell?ed|interrupted|aborted)\b/i;
+
+function backgroundTaskHeaderLine(obj: any): string {
+  const content = typeof obj?.content === 'string' ? obj.content : '';
+  const line = content.match(BACKGROUND_TASK_HEADER_LINE_RE)?.[1]?.trim() ?? '';
+  if (!line || /^Created At:/i.test(line)) return '';
+  return line;
+}
 
 function isBackgroundTaskRunningRecord(obj: any): boolean {
   if (obj?.type !== 'GENERIC') return false;
-  return obj?.status === 'RUNNING'
-    || (typeof obj?.content === 'string' && BACKGROUND_TASK_PHRASE_RE.test(obj.content));
+  if (obj?.status === 'RUNNING') return true;
+  if (obj?.status !== undefined) return false;
+  return BACKGROUND_TASK_PHRASE_RE.test(backgroundTaskHeaderLine(obj));
+}
+
+function backgroundTaskId(obj: any): string | undefined {
+  const header = backgroundTaskHeaderLine(obj);
+  if (!header || /^Task Description:/i.test(header)) return undefined;
+  return header.match(BACKGROUND_TASK_ID_RE)?.[1];
+}
+
+function backgroundTaskDescription(obj: any): string | undefined {
+  const content = typeof obj?.content === 'string' ? obj.content : '';
+  const line = content.match(/(?:^|\n)Task Description:\s*([^\r\n]+)/i)?.[1]?.trim();
+  return line || undefined;
 }
 
 export interface AntigravityDrainResult {
@@ -339,6 +586,8 @@ export interface AntigravityDrainOptions {
   /** Worker-only: release the held trailing candidate after the viewport
    *  quiet-tick probe confirmed the TUI is idle and on the ready marker. */
   flushTrailingFinal?: boolean;
+  /** A quiet viewport attests only the candidate and offset it observed. */
+  expectedTrailingFinal?: { uuid: string; offset: number };
   /** Bind replies to native inputs when a person can also type in the pane. */
   adoptMode?: boolean;
 }
@@ -352,9 +601,896 @@ function cloneState(state: AntigravityTranscriptState | undefined): AntigravityT
   const candidate = state?.provisionalFinal;
   return {
     ...(candidate ? { provisionalFinal: { ...candidate } } : {}),
-    ...(state?.hasPendingTask ? { hasPendingTask: true } : {}),
+    ...pendingState(state),
+    ...daemonHintState(state),
     ...(state?.sourceTurnId ? { sourceTurnId: state.sourceTurnId } : {}),
+    ...(state?.endedWithError ? { endedWithError: true } : {}),
+    ...(state?.endedWithError && !state.errorLatchMixed
+      && typeof state.errorStep === 'number' && Number.isInteger(state.errorStep)
+      ? { errorStep: state.errorStep } : {}),
+    ...(state?.endedWithError && state.errorLatchMixed ? { errorLatchMixed: true } : {}),
   };
+}
+
+function recordStepIndex(obj: any): number | undefined {
+  return typeof obj?.step_index === 'number' && Number.isInteger(obj.step_index)
+    ? obj.step_index
+    : undefined;
+}
+
+/** Preserve an active error latch unless a recovery record proves a strictly
+ *  newer logical `step_index`. Missing, mixed, or non-newer steps stay
+ *  conservative so out-of-order older or uncomparable records never mask a
+ *  real error. */
+function errorLatchState(
+  state: AntigravityTranscriptState,
+  recoveryStep?: number,
+): Pick<AntigravityTranscriptState, 'endedWithError' | 'errorStep' | 'errorLatchMixed'> {
+  if (!state.endedWithError) return {};
+  if (
+    !state.errorLatchMixed
+    && state.errorStep !== undefined
+    && recoveryStep !== undefined
+    && recoveryStep > state.errorStep
+  ) {
+    return {};
+  }
+  return {
+    endedWithError: true,
+    ...(state.errorLatchMixed
+      ? { errorLatchMixed: true }
+      : state.errorStep !== undefined
+        ? { errorStep: state.errorStep }
+        : {}),
+  };
+}
+
+function latchErrorState(
+  state: AntigravityTranscriptState,
+  step: number | undefined,
+  turn: Pick<AntigravityTranscriptState, 'sourceTurnId'>,
+): AntigravityTranscriptState {
+  const mixed = state.endedWithError === true && (
+    state.errorLatchMixed === true
+    || (state.errorStep === undefined) !== (step === undefined)
+  );
+  const nextErrorStep = mixed
+    ? undefined
+    : state.endedWithError && state.errorStep !== undefined && step !== undefined
+      ? Math.max(state.errorStep, step)
+      : step;
+  return {
+    ...turn,
+    ...subagentState(state.pendingSubagentIds),
+    ...ignoredDaemonTaskState(state),
+    endedWithError: true,
+    ...(mixed
+      ? { errorLatchMixed: true }
+      : nextErrorStep !== undefined
+        ? { errorStep: nextErrorStep }
+        : {}),
+  };
+}
+
+/** Shared by the worker's quiet latch and both drainer flush paths. */
+export function hasAntigravityPendingTasks(state: AntigravityTranscriptState): boolean {
+  return !!state.hasPendingTask || !!state.pendingTaskIds?.length || !!state.pendingSubagentIds?.length
+    || hasUnresolvedRecoveredTask(state);
+}
+
+type AntigravityTaskRun = NonNullable<AntigravityTranscriptState['taskRuns']>[number];
+type AntigravityToolCallBatch = NonNullable<AntigravityTranscriptState['toolCallBatches']>[number];
+
+function batchContainsStep(batch: AntigravityToolCallBatch, step: number | undefined): step is number {
+  return step !== undefined && batch.startStep <= step && step <= batch.endStep;
+}
+
+function batchForRunningStep(
+  batches: readonly AntigravityToolCallBatch[] | undefined,
+  runningStep: number | undefined,
+): AntigravityToolCallBatch | undefined {
+  return runningStep === undefined ? undefined : batches?.find(batch => batchContainsStep(batch, runningStep));
+}
+
+function isSiblingResult(
+  run: AntigravityTaskRun,
+  batches: readonly AntigravityToolCallBatch[] | undefined,
+): boolean {
+  if (run.runningStep === undefined || run.resultStep === undefined) return false;
+  const batch = batchForRunningStep(batches, run.runningStep);
+  return !!batch && run.resultStep > run.runningStep && run.resultStep <= batch.endStep;
+}
+
+function hasRunResult(
+  run: AntigravityTaskRun,
+  batches: readonly AntigravityToolCallBatch[] | undefined,
+): boolean {
+  return run.resultStep !== undefined && !isSiblingResult(run, batches);
+}
+
+function hasUnresolvedRecoveredTask(state: AntigravityTranscriptState): boolean {
+  return state.taskRuns?.some(run => run.recovered && run.taskId
+    && TASK_NOTIFICATION_ID_RE.test(run.taskId)
+    && run.runningStep !== undefined
+    && !batchForRunningStep(state.toolCallBatches, run.runningStep)) === true;
+}
+
+function cloneTimerCondition(condition: AntigravityTimerCondition): AntigravityTimerCondition {
+  return condition.kind === 'any'
+    ? { kind: 'any' }
+    : { kind: 'sender', senderId: condition.senderId };
+}
+
+function sameTimerCondition(
+  a: AntigravityTimerCondition | undefined,
+  b: AntigravityTimerCondition | undefined,
+): boolean {
+  if (!a || !b) return a === b;
+  if (a.kind !== b.kind) return false;
+  return a.kind === 'any' || (b.kind === 'sender' && a.senderId === b.senderId);
+}
+
+function cloneTimerLaunchHint(hint: AntigravityTimerLaunchHint): AntigravityTimerLaunchHint {
+  return {
+    ...(hint.stepIndex !== undefined ? { stepIndex: hint.stepIndex } : {}),
+    condition: cloneTimerCondition(hint.condition),
+    ...(hint.hasExplicitDuration ? { hasExplicitDuration: true } : {}),
+    ...(hint.prompt !== undefined ? { prompt: hint.prompt } : {}),
+    ...(hint.ambiguousStepless ? { ambiguousStepless: true } : {}),
+  };
+}
+
+function commandState(state: AntigravityTranscriptState | undefined): AntigravityTranscriptState {
+  const pendingTaskIds = state?.pendingTaskIds?.length ? [...state.pendingTaskIds] : undefined;
+  const hasAnonymous = !!state?.hasPendingAnonymousTask;
+  const hasPending = !!state?.hasPendingTask || !!pendingTaskIds?.length || hasAnonymous;
+  const batches = state?.toolCallBatches?.length
+    ? state.toolCallBatches.map(batch => ({ ...batch }))
+    : undefined;
+  const unmatchedDoneSteps = state?.unmatchedDoneSteps?.length
+    ? [...state.unmatchedDoneSteps]
+    : undefined;
+  const runs = state?.taskRuns?.filter(run => run.recovered
+    || (run.taskId ? pendingTaskIds?.includes(run.taskId) : hasAnonymous));
+  const anonymousRun = runs?.find(run => !run.taskId && !run.recovered);
+  const hasAnonymousJournal = runs?.some(run => !run.taskId) === true;
+  const resultIds = pendingTaskIds?.filter(id => {
+    const run = runs?.find(candidate => candidate.taskId === id && !candidate.recovered);
+    return run ? hasRunResult(run, batches) : state?.pendingTaskResultIds?.includes(id) === true;
+  });
+  const timerHints = state?.pendingTimerHints?.length
+    ? state.pendingTimerHints.map(cloneTimerLaunchHint)
+    : undefined;
+  const wakeupSignals = state?.pendingWakeupSignals?.length
+    ? state.pendingWakeupSignals.map(signal => ({ ...signal }))
+    : undefined;
+  const orphanGenericSteps = state?.observedOrphanGenericSteps?.filter(s => !batchForRunningStep(batches, s));
+  return {
+    ...(hasPending ? {
+      hasPendingTask: true,
+      ...(pendingTaskIds?.length ? { pendingTaskIds } : {}),
+      ...(hasAnonymous ? { hasPendingAnonymousTask: true } : {}),
+      ...(anonymousRun
+        ? (anonymousRun.runningStep !== undefined ? { pendingTaskRunningStep: anonymousRun.runningStep } : {})
+        : (!hasAnonymousJournal && state?.pendingTaskRunningStep !== undefined
+          ? { pendingTaskRunningStep: state.pendingTaskRunningStep } : {})),
+      ...(anonymousRun
+        ? (hasRunResult(anonymousRun, batches) ? { hasPendingTaskResult: true } : {})
+        : (!hasAnonymousJournal && state?.hasPendingTaskResult ? { hasPendingTaskResult: true } : {})),
+      ...(resultIds?.length ? { pendingTaskResultIds: [...new Set(resultIds)] } : {}),
+    } : {}),
+    ...(runs?.length ? {
+      taskRuns: runs.map(run => ({
+        ...run,
+        ...(run.timerCondition ? { timerCondition: cloneTimerCondition(run.timerCondition) } : {}),
+      })),
+    } : {}),
+    ...(batches?.length ? { toolCallBatches: batches } : {}),
+    ...(unmatchedDoneSteps?.length ? { unmatchedDoneSteps } : {}),
+    ...(timerHints?.length ? { pendingTimerHints: timerHints } : {}),
+    ...(wakeupSignals?.length ? { pendingWakeupSignals: wakeupSignals } : {}),
+    ...(orphanGenericSteps?.length ? { observedOrphanGenericSteps: [...new Set(orphanGenericSteps)] } : {}),
+  };
+}
+
+/** Replace every command-wait/provenance field while retaining final/daemon
+ *  turn state. In particular, absent arrays must delete their old value rather
+ *  than leaving a stale projection beside the authoritative run journal. */
+function replaceCommandState(
+  state: AntigravityTranscriptState,
+  command: AntigravityTranscriptState,
+): AntigravityTranscriptState {
+  const {
+    hasPendingTask: _pending,
+    pendingTaskIds: _ids,
+    hasPendingAnonymousTask: _anonymous,
+    pendingTaskRunningStep: _step,
+    hasPendingTaskResult: _result,
+    pendingTaskResultIds: _resultIds,
+    taskRuns: _runs,
+    toolCallBatches: _batches,
+    unmatchedDoneSteps: _unmatchedDoneSteps,
+    pendingTimerHints: _timerHints,
+    pendingWakeupSignals: _wakeupSignals,
+    observedOrphanGenericSteps: _orphanGenericSteps,
+    ...rest
+  } = state;
+  return { ...rest, ...command };
+}
+
+function pendingState(state: AntigravityTranscriptState | undefined): AntigravityTranscriptState {
+  return {
+    ...commandState(state),
+    ...(state?.pendingSubagentIds?.length ? { pendingSubagentIds: [...state.pendingSubagentIds] } : {}),
+    ...ignoredDaemonTaskState(state),
+  };
+}
+
+function ignoredDaemonTaskState(state: AntigravityTranscriptState | undefined): AntigravityTranscriptState {
+  return state?.ignoredDaemonTaskIds?.length
+    ? { ignoredDaemonTaskIds: [...state.ignoredDaemonTaskIds] }
+    : {};
+}
+
+function commandWaitCount(state: AntigravityTranscriptState | undefined): number {
+  const identifiedAndAnonymous = (state?.pendingTaskIds?.length ?? 0) + (state?.hasPendingAnonymousTask ? 1 : 0);
+  return identifiedAndAnonymous || (state?.hasPendingTask ? 1 : 0);
+}
+
+function subagentState(ids: readonly string[] | undefined): AntigravityTranscriptState {
+  return ids?.length ? { pendingSubagentIds: [...ids] } : {};
+}
+
+function daemonHintState(state: AntigravityTranscriptState | undefined): AntigravityTranscriptState {
+  const hints = state?.pendingDaemonHints;
+  if (!hints || (!hints.allDaemon && !hints.descriptions?.length)) return {};
+  return {
+    pendingDaemonHints: {
+      ...(hints.allDaemon ? { allDaemon: true } : {}),
+      ...(hints.descriptions?.length ? { descriptions: [...hints.descriptions] } : {}),
+      ...(hints.nonDaemonDescriptions?.length ? { nonDaemonDescriptions: [...hints.nonDaemonDescriptions] } : {}),
+      ...(hints.stepHints?.length ? {
+        stepHints: hints.stepHints.map(hint => ({ ...hint, descriptions: [...hint.descriptions] })),
+      } : {}),
+    },
+  };
+}
+
+function daemonHintsFromToolCalls(
+  toolCalls: readonly any[],
+  plannerStepIndex?: number,
+): AntigravityTranscriptState['pendingDaemonHints'] {
+  let daemonCount = 0;
+  let nonDaemonBgCapableCount = 0;
+  const descriptions: string[] = [];
+  const nonDaemonDescriptions: string[] = [];
+  const stepHints: { stepIndex: number; isDaemon: boolean; descriptions: string[] }[] = [];
+  for (const [callIndex, call] of toolCalls.entries()) {
+    const name = call?.name ?? call?.function?.name;
+    if (name !== 'run_command' && name !== 'schedule') continue;
+    const args = toolCallArguments(call);
+    const isDaemon = decodeArgumentValue(args?.IsDaemon) === true;
+    if (isDaemon) daemonCount++;
+    else nonDaemonBgCapableCount++;
+
+    const callDescriptions: string[] = [];
+    for (const rawField of [args?.CommandLine, args?.Prompt, args?.CronExpression]) {
+      const decoded = decodeArgumentValue(rawField);
+      if (typeof decoded === 'string' && decoded.trim()) callDescriptions.push(decoded.trim());
+    }
+    const cronExpression = decodeArgumentValue(args?.CronExpression);
+    if (typeof cronExpression === 'string' && cronExpression.trim()) {
+      // RUNNING records wrap schedule expressions as `Cron: <expression>`;
+      // retain the raw form too for builds that omit the wrapper.
+      callDescriptions.push(`Cron: ${cronExpression.trim()}`);
+    }
+    (isDaemon ? descriptions : nonDaemonDescriptions).push(...callDescriptions);
+    if (typeof plannerStepIndex === 'number' && Number.isInteger(plannerStepIndex)) {
+      stepHints.push({
+        stepIndex: plannerStepIndex + callIndex + 1,
+        isDaemon,
+        descriptions: callDescriptions,
+      });
+    }
+  }
+  if (daemonCount === 0) return undefined;
+  return {
+    ...(nonDaemonBgCapableCount === 0 ? { allDaemon: true } : {}),
+    ...(descriptions.length > 0 ? { descriptions } : {}),
+    ...(nonDaemonDescriptions.length > 0 ? { nonDaemonDescriptions } : {}),
+    ...(stepHints.length > 0 ? { stepHints } : {}),
+  };
+}
+
+function isDaemonBackgroundRecord(
+  obj: any,
+  hints: AntigravityTranscriptState['pendingDaemonHints'],
+): boolean {
+  if (!hints) return false;
+  if (hints.allDaemon) {
+    // The latest batch being all-daemon says nothing about older/out-of-order
+    // records. Exact logical-step correlation alone is sufficient for its own
+    // launches, even when a compact RUNNING omits Task Description.
+    return hints.stepHints?.some(hint => hint.isDaemon && hint.stepIndex === obj.step_index) === true;
+  }
+  const desc = backgroundTaskDescription(obj);
+  if (!desc) return false;
+  const matches = (candidate: string) => candidate.startsWith(desc) || desc.startsWith(candidate);
+  const stepHint = hints.stepHints?.find(hint =>
+    hint.stepIndex === obj.step_index && hint.descriptions.some(matches));
+  if (stepHint) return stepHint.isDaemon;
+  if (!hints.descriptions?.length) return false;
+  if (!hints.descriptions.some(matches)) return false;
+  // A compact log may truncate either side of a description. If the same
+  // observation also matches an ordinary launch, its daemon provenance is
+  // ambiguous: keep the turn-blocking wait rather than releasing authority
+  // while an ordinary background command is still running.
+  return !hints.nonDaemonDescriptions?.some(matches);
+}
+
+function classifyTimerTaskKind(obj: any): AntigravityTimerTaskKind | undefined {
+  const desc = backgroundTaskDescription(obj);
+  if (!desc) return undefined;
+  if (TIMER_TASK_DESC_RE.test(desc)) return 'timer';
+  if (CRON_TASK_DESC_RE.test(desc)) return 'cron';
+  return 'other';
+}
+
+function extractTimerDescriptionPrompt(desc: string | undefined): string | undefined {
+  if (!desc) return undefined;
+  const prompt = desc.match(TIMER_TASK_PROMPT_RE)?.[1]?.trim();
+  return prompt || undefined;
+}
+
+type ParsedScheduleTimer =
+  | { kind: 'preemptible'; condition: AntigravityTimerCondition; hasExplicitDuration: boolean; prompt?: string }
+  | { kind: 'non-preemptible-timer'; prompt?: string };
+
+function normalizeSingleLinePrompt(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const firstLine = raw.trim().split(/\r?\n/, 1)[0]?.trim();
+  return firstLine || undefined;
+}
+
+function recordOrphanGenericStep(
+  existing: readonly number[] | undefined,
+  batches: readonly AntigravityToolCallBatch[] | undefined,
+  step: number | undefined,
+): number[] | undefined {
+  if (step === undefined || batchForRunningStep(batches, step)) {
+    return existing ? [...existing] : undefined;
+  }
+  return existing?.includes(step) ? [...existing] : [...(existing ?? []), step];
+}
+
+/** Classify a `schedule` tool call's arguments. Only a one-shot timer
+ *  (no `CronExpression`, `MaxIterations`, `ExactTiming`, `IsDaemon`, or other
+ *  recurring markers) with an explicit early-termination `TimerCondition`
+ *  (`'any'` or an exact task/subagent sender ID) is preemptible. `TimerCondition`
+ *  omitted, `'never'`, `'all'`, `'system'`, or bare short `'task-N'` without
+ *  `<conv>/` — as well as disqualified non-cron schedule variants — stay
+ *  non-preemptible and retain their single-line prompt for stepless collision
+ *  detection so agy timers that keep running are never cleared early. */
+function parseScheduleTimerCall(call: any): ParsedScheduleTimer | undefined {
+  if ((call?.name ?? call?.function?.name) !== 'schedule') return undefined;
+  const args = toolCallArguments(call);
+  if (!args || typeof args !== 'object') return undefined;
+  const cronExpr = decodeArgumentValue(args.CronExpression);
+  if (typeof cronExpr === 'string' && cronExpr.trim().length > 0) return undefined;
+
+  const prompt = normalizeSingleLinePrompt(decodeArgumentValue(args.Prompt));
+  if (decodeArgumentValue(args.IsDaemon) === true) return { kind: 'non-preemptible-timer', prompt };
+  const maxIterations = decodeArgumentValue(args.MaxIterations);
+  if (maxIterations !== undefined && maxIterations !== null && maxIterations !== '') {
+    return { kind: 'non-preemptible-timer', prompt };
+  }
+  if (decodeArgumentValue(args.ExactTiming) === true) return { kind: 'non-preemptible-timer', prompt };
+  if (decodeArgumentValue(args.Recurring) === true || decodeArgumentValue(args.Repeat) === true) {
+    return { kind: 'non-preemptible-timer', prompt };
+  }
+  const intervalSeconds = decodeArgumentValue(args.IntervalSeconds);
+  if (intervalSeconds !== undefined && intervalSeconds !== null && intervalSeconds !== '') {
+    return { kind: 'non-preemptible-timer', prompt };
+  }
+
+  const duration = decodeArgumentValue(args.DurationSeconds);
+  let hasExplicitDuration = false;
+  if (duration !== undefined && duration !== null) {
+    if (typeof duration !== 'number' || !Number.isFinite(duration) || duration <= 0) {
+      return { kind: 'non-preemptible-timer', prompt };
+    }
+    hasExplicitDuration = true;
+  }
+
+  const rawCondition = decodeArgumentValue(args.TimerCondition);
+  if (typeof rawCondition !== 'string') return { kind: 'non-preemptible-timer', prompt };
+  const condition = rawCondition.trim();
+  if (!condition) return { kind: 'non-preemptible-timer', prompt };
+  const lower = condition.toLowerCase();
+  if (lower === 'never' || lower === 'all' || lower === 'system') {
+    return { kind: 'non-preemptible-timer', prompt };
+  }
+  if (lower === 'any') {
+    return { kind: 'preemptible', condition: { kind: 'any' }, hasExplicitDuration, prompt };
+  }
+  if (TASK_NOTIFICATION_ID_RE.test(condition) || SUBAGENT_UUID_RE.test(condition)) {
+    return {
+      kind: 'preemptible',
+      condition: { kind: 'sender', senderId: condition },
+      hasExplicitDuration,
+      prompt,
+    };
+  }
+  return { kind: 'non-preemptible-timer', prompt };
+}
+
+function timerLaunchHintsFromToolCalls(
+  toolCalls: readonly any[],
+  plannerStepIndex?: number,
+): AntigravityTimerLaunchHint[] {
+  const stepIndexed = typeof plannerStepIndex === 'number' && Number.isInteger(plannerStepIndex);
+  const hints: AntigravityTimerLaunchHint[] = [];
+  const nonPreemptiblePrompts: Array<string | undefined> = [];
+  for (const [callIndex, call] of toolCalls.entries()) {
+    const name = call?.name ?? call?.function?.name;
+    if (name === 'run_command' && !stepIndexed) {
+      const cmd = decodeArgumentValue(toolCallArguments(call)?.CommandLine);
+      if (typeof cmd === 'string' && TIMER_TASK_DESC_RE.test(cmd.trim())) {
+        nonPreemptiblePrompts.push(extractTimerDescriptionPrompt(cmd.trim()));
+      }
+      continue;
+    }
+    const parsed = parseScheduleTimerCall(call);
+    if (!parsed) continue;
+    if (parsed.kind === 'non-preemptible-timer') {
+      nonPreemptiblePrompts.push(parsed.prompt);
+      continue;
+    }
+    hints.push({
+      ...(stepIndexed ? { stepIndex: plannerStepIndex + callIndex + 1 } : {}),
+      condition: parsed.condition,
+      ...(parsed.hasExplicitDuration ? { hasExplicitDuration: true } : {}),
+      ...(parsed.prompt !== undefined ? { prompt: parsed.prompt } : {}),
+    });
+  }
+  if (!stepIndexed && hints.length > 0 && nonPreemptiblePrompts.length > 0) {
+    for (const hint of hints) {
+      const collides = nonPreemptiblePrompts.some(otherPrompt =>
+        !hint.prompt
+        || !otherPrompt
+        || hint.prompt.startsWith(otherPrompt)
+        || otherPrompt.startsWith(hint.prompt),
+      );
+      if (collides) hint.ambiguousStepless = true;
+    }
+  }
+  return hints;
+}
+
+function timerHintMatchesRecord(
+  hint: AntigravityTimerLaunchHint,
+  runningStep: number | undefined,
+  timerTaskKind: AntigravityTimerTaskKind | undefined,
+  desc: string | undefined,
+): boolean {
+  if (timerTaskKind === 'cron' || timerTaskKind === 'other') return false;
+  if (hint.stepIndex !== undefined) {
+    return runningStep !== undefined
+      && hint.stepIndex === runningStep
+      && (timerTaskKind === 'timer' || (timerTaskKind === undefined && hint.hasExplicitDuration === true));
+  }
+  if (hint.ambiguousStepless || timerTaskKind !== 'timer') return false;
+  const descPrompt = extractTimerDescriptionPrompt(desc);
+  if (hint.prompt) {
+    return !!descPrompt && (hint.prompt.startsWith(descPrompt) || descPrompt.startsWith(hint.prompt));
+  }
+  return !descPrompt && hint.hasExplicitDuration === true;
+}
+
+function matchAndConsumeTimerLaunchHint(
+  hints: readonly AntigravityTimerLaunchHint[] | undefined,
+  runningStep: number | undefined,
+  timerTaskKind: AntigravityTimerTaskKind | undefined,
+  desc: string | undefined,
+): { condition?: AntigravityTimerCondition; remainingHints?: AntigravityTimerLaunchHint[] } {
+  if (!hints?.length) return { remainingHints: undefined };
+  if (runningStep !== undefined) {
+    const exactIndex = hints.findIndex(hint => hint.stepIndex === runningStep);
+    if (exactIndex >= 0) {
+      const hint = hints[exactIndex]!;
+      const remaining = hints.filter((_, index) => index !== exactIndex).map(cloneTimerLaunchHint);
+      const condition = timerHintMatchesRecord(hint, runningStep, timerTaskKind, desc)
+        ? cloneTimerCondition(hint.condition)
+        : undefined;
+      return { condition, remainingHints: remaining.length ? remaining : undefined };
+    }
+  }
+  const steplessMatches: number[] = [];
+  for (let i = 0; i < hints.length; i++) {
+    const hint = hints[i]!;
+    if (hint.stepIndex !== undefined) continue;
+    if (timerHintMatchesRecord(hint, runningStep, timerTaskKind, desc)) {
+      steplessMatches.push(i);
+    }
+  }
+  if (steplessMatches.length === 0) {
+    return { remainingHints: hints.map(cloneTimerLaunchHint) };
+  }
+  const firstCondition = hints[steplessMatches[0]!]!.condition;
+  const allSameCondition = steplessMatches.every(idx => sameTimerCondition(hints[idx]!.condition, firstCondition));
+  if (!allSameCondition) {
+    // Ambiguous stepless hints with disagreeing conditions: fail closed.
+    return { remainingHints: hints.map(cloneTimerLaunchHint) };
+  }
+  const consumedIndex = steplessMatches[0]!;
+  const remaining = hints.filter((_, index) => index !== consumedIndex).map(cloneTimerLaunchHint);
+  return {
+    condition: cloneTimerCondition(firstCondition),
+    remainingHints: remaining.length ? remaining : undefined,
+  };
+}
+
+function pruneTimerHintForStep(
+  hints: readonly AntigravityTimerLaunchHint[] | undefined,
+  step: number | undefined,
+): AntigravityTimerLaunchHint[] | undefined {
+  if (!hints?.length || step === undefined) return hints ? hints.map(cloneTimerLaunchHint) : undefined;
+  const next = hints.filter(hint => hint.stepIndex !== step).map(cloneTimerLaunchHint);
+  return next.length ? next : undefined;
+}
+
+/** Metadata prefix of a `[Message] ...` header strictly BEFORE `content=`, so
+ *  payload text quoting `sender=` or `priority=MESSAGE_PRIORITY_LOW/HIGH` can
+ *  never forge or suppress header metadata (and compact line-joining truncation
+ *  cannot cause compact/full skew). */
+function systemMessageHeaderMeta(header: string): string {
+  const contentAt = header.search(/(?:^|\s)content=/);
+  return contentAt >= 0 ? header.slice(0, contentAt) : header;
+}
+
+/** Extract the waking message sender that can satisfy a one-shot timer's
+ *  `TimerCondition`. Pure reminders/notices without a `[Message]` header and
+ *  `MESSAGE_PRIORITY_LOW` piggybacked notices do NOT wake the planner and never
+ *  preempt a timer. `sender=system` qualifies only when marked `MESSAGE_PRIORITY_HIGH`. */
+function extractWakingMessageSender(
+  header: string,
+  sender: string | undefined,
+  legacyTaskId: string | undefined,
+): string | undefined {
+  const meta = systemMessageHeaderMeta(header);
+  if (meta && MESSAGE_PRIORITY_LOW_RE.test(meta)) return undefined;
+  if (sender) {
+    if (sender === 'system') {
+      return MESSAGE_PRIORITY_HIGH_RE.test(meta) ? sender : undefined;
+    }
+    return sender;
+  }
+  return legacyTaskId;
+}
+
+function isTimerPreemptedByMessage(
+  timerTaskId: string,
+  timerRunningStep: number | undefined,
+  condition: AntigravityTimerCondition,
+  wakingSender: string,
+  messageStep: number | undefined,
+): boolean {
+  if (wakingSender === timerTaskId) return false;
+  if (timerRunningStep !== undefined && messageStep !== undefined && !(messageStep > timerRunningStep)) {
+    return false;
+  }
+  return condition.kind === 'any' || wakingSender === condition.senderId;
+}
+
+function upsertWakeupSignal(
+  signals: readonly AntigravityWakeupSignal[] | undefined,
+  sender: string,
+  step: number,
+): AntigravityWakeupSignal[] {
+  const bySender = new Map<string, number>();
+  for (const sig of signals ?? []) {
+    const prev = bySender.get(sig.sender);
+    bySender.set(sig.sender, prev === undefined ? sig.step : Math.max(prev, sig.step));
+  }
+  const prev = bySender.get(sender);
+  bySender.set(sender, prev === undefined ? step : Math.max(prev, step));
+  return [...bySender.entries()]
+    .map(([s, st]) => ({ sender: s, step: st }))
+    .sort((a, b) => b.step - a.step)
+    .slice(0, MAX_PENDING_WAKEUP_SIGNALS);
+}
+
+function settlePreemptedTimers(
+  state: AntigravityTranscriptState,
+  wakingSender: string | undefined,
+  messageStep: number | undefined,
+): { state: AntigravityTranscriptState; settledCount: number } {
+  if (!wakingSender || !state.taskRuns?.length) return { state, settledCount: 0 };
+  const activeIds = new Set(state.pendingTaskIds ?? []);
+  const preemptedIds: string[] = [];
+  for (const run of state.taskRuns) {
+    if (!run.taskId || !run.timerCondition) continue;
+    if (!activeIds.has(run.taskId) && !run.recovered) continue;
+    if (isTimerPreemptedByMessage(run.taskId, run.runningStep, run.timerCondition, wakingSender, messageStep)) {
+      preemptedIds.push(run.taskId);
+    }
+  }
+  if (preemptedIds.length === 0) return { state, settledCount: 0 };
+  let next = state;
+  for (const taskId of preemptedIds) {
+    next = removePendingTaskId(next, taskId);
+  }
+  return { state: next, settledCount: preemptedIds.length };
+}
+
+/** Buffer every valid waking `[Message]` observation for the turn. The buffer
+ *  exists precisely for physical write orders where the message lands before
+ *  the timer's PLANNER/RUNNING; whether a signal can settle a timer is decided
+ *  later by `isTimerPreemptedByMessage` (strict step order, sender/condition
+ *  match, self guard). The 64-entry cap keeps this bounded. */
+function recordPendingWakeupSignal(
+  state: AntigravityTranscriptState,
+  wakingSender: string | undefined,
+  messageStep: number | undefined,
+): AntigravityTranscriptState {
+  if (!wakingSender || messageStep === undefined) return state;
+  const nextSignals = upsertWakeupSignal(state.pendingWakeupSignals, wakingSender, messageStep);
+  return replaceCommandState(state, commandState({
+    ...state,
+    pendingWakeupSignals: nextSignals,
+  }));
+}
+
+function reconcileTimerLaunchHints(
+  state: AntigravityTranscriptState,
+  newHints: readonly AntigravityTimerLaunchHint[],
+): AntigravityTranscriptState {
+  const existingStepHints = (state.pendingTimerHints ?? [])
+    .filter(hint => hint.stepIndex !== undefined)
+    .map(cloneTimerLaunchHint);
+  const hadSteplessHints = (state.pendingTimerHints?.length ?? 0) !== existingStepHints.length;
+  if (newHints.length === 0 && !hadSteplessHints) return state;
+
+  let nextRuns = state.taskRuns
+    ? state.taskRuns.map(run => ({
+      ...run,
+      ...(run.timerCondition ? { timerCondition: cloneTimerCondition(run.timerCondition) } : {}),
+    }))
+    : undefined;
+  const activeIds = new Set(state.pendingTaskIds ?? []);
+  const retroactivelyPreemptedIds: string[] = [];
+  const nextHints = [...existingStepHints];
+
+  for (const hint of newHints) {
+    if (hint.stepIndex !== undefined) {
+      const runIndex = nextRuns?.findIndex(run =>
+        run.taskId !== undefined && run.runningStep === hint.stepIndex) ?? -1;
+      if (runIndex >= 0) {
+        const run = nextRuns![runIndex]!;
+        if (!run.timerCondition && timerHintMatchesRecord(hint, run.runningStep, run.timerTaskKind, undefined)) {
+          const attached = cloneTimerCondition(hint.condition);
+          nextRuns![runIndex] = { ...run, timerCondition: attached };
+          if (
+            (activeIds.has(run.taskId!) || run.recovered)
+            && state.pendingWakeupSignals?.some(sig =>
+              isTimerPreemptedByMessage(run.taskId!, run.runningStep, attached, sig.sender, sig.step))
+          ) {
+            retroactivelyPreemptedIds.push(run.taskId!);
+          }
+        }
+        continue;
+      }
+      // If a GENERIC record for this exact logical step already landed and
+      // completed (or ended as DONE/ERROR/daemon) before this late planner
+      // arrived, do not retain a zombie hint for an already-settled step.
+      if (state.observedOrphanGenericSteps?.includes(hint.stepIndex)) continue;
+      const existingIdx = nextHints.findIndex(existing => existing.stepIndex === hint.stepIndex);
+      if (existingIdx >= 0) nextHints[existingIdx] = cloneTimerLaunchHint(hint);
+      else nextHints.push(cloneTimerLaunchHint(hint));
+    } else {
+      nextHints.push(cloneTimerLaunchHint(hint));
+    }
+  }
+
+  let nextState = replaceCommandState(state, commandState({
+    ...state,
+    taskRuns: nextRuns,
+    pendingTimerHints: nextHints.length ? nextHints : undefined,
+  }));
+  for (const taskId of retroactivelyPreemptedIds) {
+    nextState = removePendingTaskId(nextState, taskId);
+  }
+  return nextState;
+}
+
+function removePendingTaskId(
+  state: AntigravityTranscriptState,
+  completedId: string | undefined,
+  recoverable = false,
+): AntigravityTranscriptState {
+  const ids = state.pendingTaskIds ?? [];
+  const runs = state.taskRuns ?? [];
+  const isActiveKnown = completedId !== undefined && ids.includes(completedId);
+  const targetRun = runs.find(run => run.taskId === completedId);
+
+  if (recoverable) {
+    if (!isActiveKnown) return state;
+    const remaining = ids.filter(id => id !== completedId);
+    const nextRuns = targetRun
+      ? runs.map(run => run.taskId === completedId ? { ...run, recovered: true } : { ...run })
+      : runs;
+    return replaceCommandState(state, commandState({
+      ...state,
+      hasPendingTask: remaining.length > 0 || !!state.hasPendingAnonymousTask,
+      pendingTaskIds: remaining,
+      taskRuns: nextRuns,
+    }));
+  }
+
+  // A completion/kill can arrive after heuristic recovery removed the active
+  // ID. It is still authoritative and must delete the recoverable tombstone.
+  if (completedId && targetRun?.recovered && !isActiveKnown) {
+    return replaceCommandState(state, commandState({
+      ...state,
+      taskRuns: runs.filter(run => run.taskId !== completedId),
+    }));
+  }
+
+  if (ids.length > 0) {
+    // Once concrete IDs are tracked, an absent or unrelated ID proves nothing
+    // about those waits. This applies to completion notifications and explicit
+    // manage_task kills alike, including a sole tracked task.
+    if (!isActiveKnown) return state;
+    const remaining = ids.filter(id => id !== completedId);
+    return replaceCommandState(state, commandState({
+      ...state,
+      hasPendingTask: remaining.length > 0 || !!state.hasPendingAnonymousTask,
+      pendingTaskIds: remaining,
+      taskRuns: runs.filter(run => run.taskId !== completedId),
+    }));
+  }
+
+  // Legacy RUNNING records without an ID retain their historical clear-all
+  // completion behavior. Known recovered tombstones are independent identities
+  // and survive an unrelated legacy/anonymous completion.
+  return replaceCommandState(state, commandState({
+    ...state,
+    hasPendingTask: false,
+    hasPendingAnonymousTask: false,
+    pendingTaskRunningStep: undefined,
+    hasPendingTaskResult: false,
+    pendingTaskResultIds: undefined,
+    taskRuns: runs.filter(run => run.taskId),
+  }));
+}
+
+function recoverAnonymousWait(state: AntigravityTranscriptState): AntigravityTranscriptState {
+  const runs = state.taskRuns?.map(run => !run.taskId && state.hasPendingAnonymousTask
+    ? { ...run, recovered: true }
+    : { ...run });
+  return replaceCommandState(state, commandState({
+    ...state,
+    hasPendingTask: false,
+    hasPendingAnonymousTask: false,
+    taskRuns: runs,
+  }));
+}
+
+/** Add one logical planner range and reconcile every matching run, including
+ *  heuristic-recovery tombstones. A sibling DONE can be retracted for every
+ *  task in the batch rather than only for the most recently observed RUNNING. */
+function reconcileToolCallBatch(
+  state: AntigravityTranscriptState,
+  batch: AntigravityToolCallBatch,
+): AntigravityTranscriptState {
+  const batches = state.toolCallBatches?.some(candidate =>
+    candidate.startStep === batch.startStep && candidate.endStep === batch.endStep)
+    ? [...state.toolCallBatches!]
+    : [...(state.toolCallBatches ?? []), batch];
+  const reactivatedIds: string[] = [];
+  let reactivateAnonymous = false;
+  const runs = state.taskRuns?.map(run => {
+    if (!batchContainsStep(batch, run.runningStep) || !isSiblingResult(run, batches)) return { ...run };
+    const { resultStep: _siblingResult, recovered: _recovered, ...withoutEvidence } = run;
+    if (run.recovered) {
+      if (run.taskId) reactivatedIds.push(run.taskId);
+      else reactivateAnonymous = true;
+    }
+    return withoutEvidence;
+  });
+  const pendingTaskIds = [...new Set([...(state.pendingTaskIds ?? []), ...reactivatedIds])];
+  const hasAnonymous = !!state.hasPendingAnonymousTask || reactivateAnonymous;
+  return replaceCommandState(state, commandState({
+    ...state,
+    hasPendingTask: !!state.hasPendingTask || reactivatedIds.length > 0 || reactivateAnonymous,
+    pendingTaskIds,
+    hasPendingAnonymousTask: hasAnonymous,
+    taskRuns: runs,
+    toolCallBatches: batches,
+  }));
+}
+
+function hasRunInToolCallBatch(
+  state: AntigravityTranscriptState,
+  batch: AntigravityToolCallBatch,
+): boolean {
+  return state.taskRuns?.some(run => batchContainsStep(batch, run.runningStep)) === true
+    || batchContainsStep(batch, state.pendingTaskRunningStep);
+}
+
+/** Match the tool's result header, not arbitrary conversationIds in output. */
+function createdSubagentIds(content: string): string[] {
+  // A launch has only timestamp metadata before this header. read_file and
+  // run_command output can quote the same text later in their result bodies.
+  const match = content.match(/^(?:(?:Created|Completed) At: [^\r\n]+\r?\n)*Created the following subagent:\s*\{\s*"conversationId"\s*:\s*"([A-Za-z0-9._-]+)"/);
+  return match ? [match[1]] : [];
+}
+
+/** Only the notification header supplies provenance; a report body may quote
+ *  other agents' sender= strings. */
+function systemMessageHeader(content: string): string {
+  return systemMessagePayload(content).match(/^\[Message\] ([^\n]*)/)?.[1] ?? '';
+}
+
+/** Strip only agy's system envelope, so legacy unheaded task results can be
+ *  matched at the start of the payload rather than anywhere in a reminder. */
+function systemMessagePayload(content: string): string {
+  return content.match(/(?:^|\n)<SYSTEM_MESSAGE>\r?\n([\s\S]*?)(?:\r?\n<\/SYSTEM_MESSAGE>|$)/)?.[1] ?? content;
+}
+
+/** Compact transcripts JSON-encode each args field separately; full logs and
+ *  function-call encodings can already carry native values. Decode one layer. */
+function decodeArgumentValue(value: unknown): unknown {
+  if (typeof value !== 'string') return value;
+  try { return JSON.parse(value); } catch { return value; }
+}
+
+function toolCallArguments(call: any): any {
+  const args = call?.args ?? call?.function?.arguments;
+  if (typeof args !== 'string') return args;
+  try { return JSON.parse(args); } catch { return undefined; }
+}
+
+/** An explicit kill abandons the requested waits. list/send_message/ordinary
+ *  tools cannot do that. Support agy's args and the function-call encoding. */
+function abandonSubagentWaits(state: AntigravityTranscriptState, toolCalls: any[]): AntigravityTranscriptState {
+  for (const call of toolCalls) {
+    if ((call?.name ?? call?.function?.name) !== 'manage_subagents') continue;
+    const args = toolCallArguments(call);
+    const action = decodeArgumentValue(args?.Action);
+    const conversationIds = decodeArgumentValue(args?.ConversationIds);
+    if (action !== 'kill_all' && !(action === 'kill' && Array.isArray(conversationIds))) continue;
+    const ids = action === 'kill_all'
+      ? undefined
+      : state.pendingSubagentIds?.filter(id => !(conversationIds as unknown[]).includes(id));
+    // Cancel the old "waiting" narration as well: otherwise kill_all could
+    // immediately flush that stale candidate before the kill's result lands.
+    const { provisionalFinal: _final, pendingSubagentIds: _ids, ...rest } = state;
+    state = { ...rest, ...subagentState(ids) };
+  }
+  return state;
+}
+
+/** An explicit `manage_task(Action="kill", TaskId=...)` abandons that
+ *  background task wait without clearing unrelated tasks or subagents. */
+function abandonCommandWaits(state: AntigravityTranscriptState, toolCalls: any[]): AntigravityTranscriptState {
+  for (const call of toolCalls) {
+    if ((call?.name ?? call?.function?.name) !== 'manage_task') continue;
+    const args = toolCallArguments(call);
+    const action = decodeArgumentValue(args?.Action);
+    const taskId = decodeArgumentValue(args?.TaskId);
+    if (action !== 'kill' || typeof taskId !== 'string' || !taskId.trim()) continue;
+    // A concrete kill ID cannot be correlated to an anonymous legacy wait.
+    // Completion notifications retain their legacy recovery semantics, but an
+    // explicit kill for another/unknown task must not erase that wait.
+    const normalizedTaskId = taskId.trim();
+    const hasKnownRun = state.taskRuns?.some(run => run.taskId === normalizedTaskId) === true;
+    if (!state.pendingTaskIds?.length && state.hasPendingTask && !hasKnownRun) continue;
+    state = removePendingTaskId(state, normalizedTaskId);
+    const { provisionalFinal: _final, ...rest } = state;
+    state = rest;
+  }
+  return state;
 }
 
 /** Tool calls that are part of the background-task mechanism itself —
@@ -366,12 +1502,20 @@ function cloneState(state: AntigravityTranscriptState | undefined): AntigravityT
  *  these tools must NOT clear it — the wait it is part of is still in flight.
  *  Empirically the RUNNING record and these calls are written out of
  *  step_index order, so clearing on every PLANNER tool_call dropped the flag
- *  for the majority of real build/review waits (63%). */
-const TASK_POLL_TOOL_NAMES = new Set(['manage_task', 'schedule']);
+ *  for the majority of real build/review waits (63%). manage_subagents also
+ *  preserves both waits: managing agents says nothing about a command.
+ *  invoke_subagent is deliberately NOT in this set. It is substantive new
+ *  work, so the ordinary foreground branch clears the legacy command wait
+ *  and old candidate while retaining every outstanding subagent id. */
+const TASK_POLL_TOOL_NAMES = new Set(['manage_task', 'schedule', 'manage_subagents']);
 
 function isTaskPollToolCall(toolCall: any): boolean {
   const name = toolCall?.name ?? toolCall?.function?.name;
   return typeof name === 'string' && TASK_POLL_TOOL_NAMES.has(name);
+}
+
+function isSubagentLaunchToolCall(toolCall: any): boolean {
+  return (toolCall?.name ?? toolCall?.function?.name) === 'invoke_subagent';
 }
 
 /** Fold one parsed record into the drain: push confirmed events, hold/cancel
@@ -387,34 +1531,54 @@ function foldRecord(
   adoptMode: boolean,
 ): AntigravityTranscriptState {
   const type = obj?.type;
+  const step = recordStepIndex(obj);
   const turn = state.sourceTurnId ? { sourceTurnId: state.sourceTurnId } : {};
-
   if (type === 'USER_INPUT') {
     // Only agy's own explicit submits start bridge turns. Any other source is
     // ignored entirely (and neither confirms nor cancels a candidate).
     if (obj.source !== undefined && obj.source !== 'USER_EXPLICIT') return state;
-    // A new explicit user turn proves the previous loop really ended AND no
-    // background task from it is outstanding: release its held final BEFORE
-    // the user event so turns stay interleaved, and reset the turn state.
+    // A new explicit input ends the previous loop. Pending work disproves
+    // completion, so discard its waiting narration and close the old owner.
     const uuid = `${path}:${lineStart}`;
-    if (state.provisionalFinal && !(adoptMode && state.hasPendingTask)) {
+    const pending = hasAntigravityPendingTasks(state);
+    if (state.provisionalFinal && !pending) {
       events.push(state.provisionalFinal);
-    } else if (state.sourceTurnId) {
-      events.push({ uuid: `${uuid}:abort`, timestampMs, kind: 'turn_aborted', text: '', ...turn });
+    } else if (state.sourceTurnId || pending || state.endedWithError) {
+      // Managed states have no native id; the queue's current collecting owner
+      // receives this abort. Adopt states route by their exact sourceTurnId.
+      // When the prior turn ended on an unrecovered error, keep the abort
+      // untyped (`structured_turn_aborted`) so the real failure stays distinct
+      // from a clean folded/superseded follow-up (and is never silently
+      // HOL-dropped even after ERROR cleared command waits).
+      events.push({
+        uuid: `${uuid}:abort`,
+        timestampMs,
+        kind: 'turn_aborted',
+        text: '',
+        ...(state.endedWithError ? {} : { terminalErrorCode: ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE }),
+        ...turn,
+      });
     }
     const raw = typeof obj.content === 'string' ? obj.content : '';
     const text = unwrapAntigravityUserInput(raw);
+    // Turn-scoped waits reset at an explicit input, but daemon identity must
+    // survive so a late notification from an older turn cannot settle a new
+    // anonymous ordinary wait.
+    const carriedDaemonIds = ignoredDaemonTaskState(state);
     if (text) {
       const next = adoptMode ? { sourceTurnId: uuid } : {};
       events.push({ uuid, timestampMs, kind: 'user', text, ...next,
         ...(adoptMode ? { inputTextAliases: [] } : {}),
       });
-      return next;
+      return { ...next, ...carriedDaemonIds };
     }
-    return {};
+    return carriedDaemonIds;
   }
 
   if (type === 'PLANNER_RESPONSE') {
+    if (obj.status === 'ERROR' || obj.status === 'FAILED') {
+      return latchErrorState(state, step, turn);
+    }
     if (Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0) {
       // Provenance decides whether the wait is over:
       //  - EVERY call is a task launch/poll tool → the background-wait
@@ -422,20 +1586,109 @@ function foldRecord(
       //    Keep BOTH a held candidate and the pending flag intact (the RUNNING
       //    record and these calls are observed out of step order).
       //  - ANY call is an ordinary FOREGROUND tool (run_command/read/edit/…)
-      //    → the model has moved on with a real tool after the wait: hard
-      //    evidence the outstanding wait ended. Drop the candidate and clear
-      //    pending. This is what lets a turn that launched a background task
-      //    and then wrapped up on its own (NO completion SYSTEM_MESSAGE, e.g.
+      //    → drop the candidate and clear the legacy command wait, retaining
+      //    all outstanding subagent ids. This lets a turn with a command task
+      //    that wrapped up on its own (NO completion SYSTEM_MESSAGE, e.g.
       //    session 098f4ab3's 491-char release summary) still emit its real
       //    final instead of latching forever.
-      if (obj.tool_calls.every(isTaskPollToolCall)) return state;
-      return turn;
+      state = abandonSubagentWaits(state, obj.tool_calls);
+      state = abandonCommandWaits(state, obj.tool_calls);
+      const daemonHints = daemonHintsFromToolCalls(obj.tool_calls, obj.step_index);
+      const timerHints = timerLaunchHintsFromToolCalls(obj.tool_calls, step);
+      const batch = typeof obj.step_index === 'number' && Number.isInteger(obj.step_index)
+        ? { startStep: obj.step_index + 1, endStep: obj.step_index + obj.tool_calls.length }
+        : undefined;
+      const runningBelongsToPlannerBatchBeforeReconcile = batch !== undefined
+        && hasRunInToolCallBatch(state, batch);
+      // Reconcile timer launch hints BEFORE adding `batch` so a late planner
+      // can still inspect `pendingWakeupSignals` before `commandState` prunes
+      // them once the run's batch is known.
+      state = reconcileTimerLaunchHints(state, timerHints);
+      // Reconcile before every return, including task-poll batches. The journal
+      // covers all matching tasks and any heuristic-recovery tombstones, so a
+      // late planner can retract several sibling results or re-arm a task whose
+      // false evidence was already consumed by earlier foreground work.
+      if (batch) state = reconcileToolCallBatch(state, batch);
+      const runningBelongsToPlannerBatch = runningBelongsToPlannerBatchBeforeReconcile
+        || (batch !== undefined && hasRunInToolCallBatch(state, batch));
+      if (obj.tool_calls.every(isTaskPollToolCall)) {
+        const {
+          pendingDaemonHints: _staleDaemon,
+          endedWithError: _staleError,
+          errorStep: _staleErrorStep,
+          errorLatchMixed: _staleErrorMixed,
+          ...rest
+        } = state;
+        return {
+          ...rest,
+          ...errorLatchState(state, step),
+          ...(daemonHints ? { pendingDaemonHints: daemonHints } : {}),
+        };
+      }
+      const hasOrdinaryForeground = obj.tool_calls.some((call: any) =>
+        !isTaskPollToolCall(call) && !isSubagentLaunchToolCall(call));
+      // A launching planner is provenance, not subsequent foreground recovery.
+      // This applies to active and recoverable runs from the same logical batch.
+      const foregroundRecovery = hasOrdinaryForeground && !runningBelongsToPlannerBatch;
+      // Ordinary foreground work retains the legacy recovery heuristic. A
+      // subagent launch is narrower: it recovers a missing callback only after
+      // a command-result DONE, never while the command is still merely RUNNING.
+      const launchRecovery = (state.hasPendingTaskResult || !!state.pendingTaskResultIds?.length)
+        && obj.tool_calls.some(isSubagentLaunchToolCall);
+      const provenResultIds = [...new Set(state.pendingTaskResultIds ?? [])];
+      if (foregroundRecovery || launchRecovery) {
+        if (state.pendingTaskIds?.length) {
+          // Keep a per-task tombstone for heuristic recovery. If a later
+          // planner proves this DONE was a sibling slot, reconciliation restores
+          // the wait instead of permanently losing the still-running task.
+          for (const taskId of provenResultIds) {
+            state = removePendingTaskId(state, taskId, true);
+          }
+        } else if (commandWaitCount(state) <= 1) {
+          // Only the anonymous legacy wait retains the old foreground recovery
+          // heuristic; a concrete task ID requires its own result evidence.
+          state = recoverAnonymousWait(state);
+        }
+      }
+      return {
+        ...turn,
+        ...commandState(state),
+        ...subagentState(state.pendingSubagentIds),
+        ...ignoredDaemonTaskState(state),
+        ...errorLatchState(state, step),
+        ...(daemonHints ? { pendingDaemonHints: daemonHints } : {}),
+      };
+    }
+    if (obj.status !== undefined && obj.status !== 'DONE') {
+      return {
+        ...turn,
+        ...pendingState(state),
+        ...daemonHintState(state),
+        ...errorLatchState(state),
+      };
     }
     const text = typeof obj.content === 'string' ? obj.content : '';
     if (!text.trim() || (adoptMode && !state.sourceTurnId)) {
       // Empty content-only step: the "model output must contain either output
       // text or tool calls" ERROR precursor. Never a final; do not disturb a
       // held candidate or the pending flag.
+      return state;
+    }
+    const nextErrorLatch = errorLatchState(state, step);
+    const legacySteplessContent = !state.errorLatchMixed
+      && state.errorStep === undefined
+      && step === undefined;
+    // A pure legacy ERROR -> DONE content sequence is the recovery signal that
+    // the live quiet flush already accepts. Clear its latch when this NEW
+    // candidate is created; mixed/indexed errors retain the strict newer-step
+    // requirement, and an error still discards any older candidate outright.
+    const acceptedErrorLatch = legacySteplessContent ? {} : nextErrorLatch;
+    if (nextErrorLatch.endedWithError && !legacySteplessContent) {
+      // An active error latch blocks content-only candidates unless logical
+      // recovery is proven (`step > errorStep`) or both records are pure
+      // legacy step-less entries (never mixed with an indexed error). Ignore
+      // stale/uncomparable candidates so neither quiet flush nor a later
+      // USER_INPUT promotes an errored turn.
       return state;
     }
     // Content-only step: newest candidate wins (a later content-only step
@@ -449,7 +1702,8 @@ function foldRecord(
         uuid: `${path}:${lineStart}`, timestampMs, kind: 'assistant_final', text: finalText, ...turn,
         ...(model && !model.endsWith('-worker-agy') ? { replyModel: model } : {}),
       },
-      ...(state.hasPendingTask ? { hasPendingTask: true } : {}),
+      ...pendingState(state),
+      ...acceptedErrorLatch,
     };
   }
 
@@ -458,20 +1712,271 @@ function foldRecord(
   // outstanding-task state must survive it; the completion SYSTEM_MESSAGE is
   // the actual wake-up that clears it.
   if (isBackgroundTaskRunningRecord(obj)) {
-    return { ...state, hasPendingTask: true };
+    if (isDaemonBackgroundRecord(obj, state.pendingDaemonHints)) {
+      // Standing daemon processes (`IsDaemon: true`, e.g. dev servers or
+      // recurring crons meant to outlive the turn) must not block turn idle.
+      // Retain their IDs only to distinguish their notifications from an
+      // anonymous ordinary command completion.
+      const daemonTaskId = backgroundTaskId(obj);
+      const nextOrphanSteps = recordOrphanGenericStep(state.observedOrphanGenericSteps, state.toolCallBatches, step);
+      const withDaemonId = {
+        ...state,
+        ...(daemonTaskId ? { ignoredDaemonTaskIds: [...new Set([...(state.ignoredDaemonTaskIds ?? []), daemonTaskId])] } : {}),
+        ...(nextOrphanSteps?.length ? { observedOrphanGenericSteps: nextOrphanSteps } : {}),
+      };
+      return {
+        ...turn,
+        ...pendingState(withDaemonId),
+        ...daemonHintState(state),
+        ...errorLatchState(state, step),
+      };
+    }
+    const runningStep = typeof obj.step_index === 'number' && Number.isInteger(obj.step_index)
+      ? obj.step_index
+      : undefined;
+    const nextOrphanSteps = recordOrphanGenericStep(state.observedOrphanGenericSteps, state.toolCallBatches, runningStep);
+    const taskId = backgroundTaskId(obj);
+    const timerTaskKind = classifyTimerTaskKind(obj);
+    const timerMatch = taskId
+      ? matchAndConsumeTimerLaunchHint(
+        state.pendingTimerHints,
+        runningStep,
+        timerTaskKind,
+        backgroundTaskDescription(obj),
+      )
+      : {
+        condition: undefined,
+        remainingHints: pruneTimerHintForStep(state.pendingTimerHints, runningStep),
+      };
+    const matchedTimerCondition = timerMatch.condition;
+    const alreadyPreempted = !!taskId
+      && runningStep !== undefined
+      && !!matchedTimerCondition
+      && state.pendingWakeupSignals?.some(sig =>
+        isTimerPreemptedByMessage(taskId, runningStep, matchedTimerCondition, sig.sender, sig.step)) === true;
+    const {
+      endedWithError: _staleError,
+      errorStep: _staleErrorStep,
+      errorLatchMixed: _staleErrorMixed,
+      ...baseState
+    } = state;
+    if (alreadyPreempted) {
+      return {
+        ...replaceCommandState(baseState, commandState({
+          ...baseState,
+          pendingTimerHints: timerMatch.remainingHints,
+          observedOrphanGenericSteps: nextOrphanSteps,
+        })),
+        ...errorLatchState(state, step),
+      };
+    }
+    const nextTaskIds = taskId
+      ? [...new Set([...(state.pendingTaskIds ?? []), taskId])]
+      : state.pendingTaskIds;
+    // Rebind only this task's adjacency anchor. Other known tasks and the
+    // anonymous slot retain their own evidence across interleaved RUNNINGs.
+    const nextRuns = (state.taskRuns ?? []).filter(run => taskId
+      ? run.taskId !== taskId
+      : run.taskId !== undefined);
+    const orphanResultStep = runningStep !== undefined
+      && state.unmatchedDoneSteps?.includes(runningStep + 1)
+      ? runningStep + 1
+      : undefined;
+    const orphanCandidate: AntigravityTaskRun = {
+      ...(taskId ? { taskId } : {}),
+      ...(runningStep !== undefined ? { runningStep } : {}),
+      ...(orphanResultStep !== undefined ? { resultStep: orphanResultStep } : {}),
+    };
+    // A physically early DONE is consumed by its exact adjacent RUNNING, but a
+    // known sibling slot still never becomes completion evidence.
+    const acceptOrphanResult = orphanResultStep !== undefined
+      && !isSiblingResult(orphanCandidate, state.toolCallBatches);
+    nextRuns.push({
+      ...(taskId ? { taskId } : {}),
+      ...(runningStep !== undefined ? { runningStep } : {}),
+      ...(acceptOrphanResult ? { resultStep: orphanResultStep } : {}),
+      ...(timerTaskKind ? { timerTaskKind } : {}),
+      ...(matchedTimerCondition ? { timerCondition: matchedTimerCondition } : {}),
+    });
+    const unmatchedDoneSteps = orphanResultStep === undefined
+      ? state.unmatchedDoneSteps
+      : state.unmatchedDoneSteps?.filter(step => step !== orphanResultStep);
+    return {
+      ...replaceCommandState(baseState, commandState({
+        ...baseState,
+        hasPendingTask: true,
+        ...(nextTaskIds?.length ? { pendingTaskIds: nextTaskIds } : {}),
+        hasPendingAnonymousTask: taskId ? state.hasPendingAnonymousTask : true,
+        taskRuns: nextRuns,
+        unmatchedDoneSteps,
+        pendingTimerHints: timerMatch.remainingHints,
+        observedOrphanGenericSteps: nextOrphanSteps,
+      })),
+      ...errorLatchState(state, step),
+    };
   }
   if (type === 'GENERIC') {
     // Foreground tool output after a content-only step cancels the candidate;
-    // a possibly-outstanding background task stays recorded.
-    return state.hasPendingTask ? { ...turn, hasPendingTask: true } : turn;
+    // a possibly-outstanding background task stays recorded. A DONE result can
+    // later support invoke_subagent's callback-less recovery, but a subagent
+    // creation result is not evidence about the independent command.
+    const content = typeof obj.content === 'string' ? obj.content : '';
+    const ids = obj.status === 'DONE' ? createdSubagentIds(content) : [];
+    // Real background RUNNING/result pairs are consecutive logical steps even
+    // when lower-step planner records physically land between them. Poll DONE
+    // or ERROR records have no such relationship, including reversed writes.
+    let withCommandResult = state;
+    const prunedHints = pruneTimerHintForStep(state.pendingTimerHints, step);
+    const nextOrphanSteps = recordOrphanGenericStep(state.observedOrphanGenericSteps, state.toolCallBatches, step);
+    if (
+      (prunedHints?.length ?? 0) !== (state.pendingTimerHints?.length ?? 0)
+      || (nextOrphanSteps?.length ?? 0) !== (state.observedOrphanGenericSteps?.length ?? 0)
+    ) {
+      withCommandResult = replaceCommandState(withCommandResult, commandState({
+        ...withCommandResult,
+        pendingTimerHints: prunedHints,
+        observedOrphanGenericSteps: nextOrphanSteps,
+      }));
+    }
+    if (obj.status === 'DONE' && ids.length === 0 && Number.isInteger(obj.step_index)) {
+      const resultStep = obj.step_index as number;
+      const runIndex = withCommandResult.taskRuns?.findIndex(run =>
+        run.runningStep !== undefined && resultStep === run.runningStep + 1) ?? -1;
+      if (runIndex >= 0) {
+        const run = withCommandResult.taskRuns![runIndex]!;
+        const candidate = { ...run, resultStep };
+        // Without a known launching range this is provisional legacy evidence;
+        // reconciliation may retract it later. With a known sibling range it
+        // never becomes completion evidence in the first place.
+        if (!isSiblingResult(candidate, withCommandResult.toolCallBatches)) {
+          const nextRuns = withCommandResult.taskRuns!.map((current, index) =>
+            index === runIndex ? candidate : { ...current });
+          withCommandResult = replaceCommandState(
+            withCommandResult,
+            commandState({ ...withCommandResult, taskRuns: nextRuns }),
+          );
+        }
+      } else if (withCommandResult.hasPendingTask
+        && withCommandResult.pendingTaskRunningStep !== undefined
+        && resultStep === withCommandResult.pendingTaskRunningStep + 1) {
+        // Compatibility for a legacy incoming anonymous state with no journal.
+        withCommandResult = { ...withCommandResult, hasPendingTaskResult: true };
+      } else {
+        // The adjacent RUNNING may be the record whose physical write is late.
+        // Retain only its logical step; no wait is created until RUNNING lands.
+        const unmatchedDoneSteps = [...new Set([...(withCommandResult.unmatchedDoneSteps ?? []), resultStep])];
+        withCommandResult = replaceCommandState(
+          withCommandResult,
+          commandState({ ...withCommandResult, unmatchedDoneSteps }),
+        );
+      }
+    }
+    const isErrorGeneric = obj.status === 'ERROR' || obj.status === 'FAILED';
+    return {
+      ...turn,
+      ...pendingState(withCommandResult),
+      ...subagentState([...new Set([...(state.pendingSubagentIds ?? []), ...ids])]),
+      ...daemonHintState(state),
+      ...(isErrorGeneric ? errorLatchState(state) : errorLatchState(state, step)),
+    };
   }
 
-  // SYSTEM_MESSAGE is the background-task result / stop-hook wake-up: the
-  // wait is over, so clear hasPendingTask, AND cancel any provisional
-  // narration — the planner either continues with tools (re-cancelling) or
-  // emits the real final afterwards. ERROR records cancel the candidate too.
-  if (type === 'SYSTEM_MESSAGE' || type === 'ERROR_MESSAGE' || type === 'ERROR') {
-    return turn;
+  if (type === 'SYSTEM_MESSAGE') {
+    const content = typeof obj.content === 'string' ? obj.content : '';
+    const header = systemMessageHeader(content);
+    const headerMeta = systemMessageHeaderMeta(header);
+    const sender = headerMeta.match(/(?:^|\s)sender=([A-Za-z0-9._/-]+)(?:\s|$)/)?.[1];
+    // Sender provenance is sufficient for command/timer wakeups: schedule
+    // delivers arbitrary user-defined prompts, not a fixed completion phrase.
+    const taskSender = sender !== undefined && TASK_NOTIFICATION_ID_RE.test(sender);
+    const payload = header
+      ? (header.match(/(?:^|\s)content=(.*)/)?.[1] ?? header)
+      : systemMessagePayload(content);
+    // Older builds omit sender and sometimes [Message] itself. Match only a
+    // task result at the payload's start, never a quoted result in a reminder
+    // or a subagent's report body.
+    const legacyMatch = !sender ? payload.match(LEGACY_TASK_RESULT_RE) : null;
+    const legacyTaskResult = !!legacyMatch;
+    const legacyTaskId = legacyMatch?.[1];
+    const terminalTaskId = taskSender ? sender : legacyTaskId;
+    const wakingSender = extractWakingMessageSender(header, sender, legacyTaskId);
+    const completionMatchesKnownRun = !!terminalTaskId
+      && state.taskRuns?.some(run => run.taskId === terminalTaskId) === true;
+    // Pure system notices do not wake the planner with a result and may land
+    // after its real final. Preserve both pending work and the held candidate,
+    // except explicit user cancellation notices which terminate pending waits.
+    if (!header && !legacyTaskResult) {
+      const trimmedPayload = payload.trim();
+      if (!/^Reminder:/i.test(trimmedPayload) && SYSTEM_CANCEL_RE.test(trimmedPayload)) {
+        return { ...turn, ...ignoredDaemonTaskState(state), ...errorLatchState(state) };
+      }
+      const pendingCommands = commandWaitCount(state);
+      if (!/^Reminder:/i.test(trimmedPayload)
+        && pendingCommands === 1
+        && !state.pendingSubagentIds?.length
+        && SYSTEM_SINGLE_TASK_CANCEL_RE.test(trimmedPayload)) {
+        return { ...turn, ...ignoredDaemonTaskState(state), ...errorLatchState(state) };
+      }
+      return state;
+    }
+    const ids = state.pendingSubagentIds?.filter(id => id !== sender);
+    const ignoredDaemonCompletion = (taskSender && sender !== undefined
+      && state.ignoredDaemonTaskIds?.includes(sender) === true)
+      || (legacyTaskResult && legacyTaskId !== undefined
+        && state.ignoredDaemonTaskIds?.includes(legacyTaskId) === true);
+    // While a daemon launch is still awaiting its RUNNING record, an unrelated
+    // or early completion cannot prove that an anonymous ordinary task ended.
+    // Keep both the wait and launch hints so a later RUNNING can establish the
+    // daemon identity instead of being latched or killed as ordinary work.
+    if (!ignoredDaemonCompletion
+      && (taskSender || legacyTaskResult)
+      && !completionMatchesKnownRun
+      && !state.pendingTaskIds?.length
+      && state.hasPendingTask
+      && state.pendingDaemonHints) {
+      return recordPendingWakeupSignal(state, wakingSender, step);
+    }
+    if (ignoredDaemonCompletion) {
+      const preempted = settlePreemptedTimers(state, wakingSender, step);
+      if (preempted.settledCount === 0) {
+        return recordPendingWakeupSignal(state, wakingSender, step);
+      }
+      const nextDaemonState = recordPendingWakeupSignal(preempted.state, wakingSender, step);
+      return {
+        ...turn,
+        ...commandState(nextDaemonState),
+        ...subagentState(state.pendingSubagentIds),
+        ...ignoredDaemonTaskState(state),
+        ...daemonHintState(state),
+        ...(adoptMode ? errorLatchState(state, step) : errorLatchState(state)),
+      };
+    }
+    let nextState = taskSender || legacyTaskResult
+      ? removePendingTaskId(state, terminalTaskId)
+      : state;
+    nextState = settlePreemptedTimers(nextState, wakingSender, step).state;
+    nextState = recordPendingWakeupSignal(nextState, wakingSender, step);
+    return {
+      ...turn,
+      ...commandState(nextState),
+      ...subagentState(ids),
+      ...ignoredDaemonTaskState(state),
+      ...daemonHintState(state),
+      // Error-latch recovery across an async task/subagent callback is mode
+      // dependent (merge of PR #4054 and PR #4133):
+      //  - adopt mode observes the user's own CLI; a waking callback carrying a
+      //    strictly newer logical step is forward progress and clears the latch
+      //    so a later explicit follow-up is classified as a clean supersession
+      //    (PR #4054, antigravity-subagent-adopt latch test);
+      //  - managed botmux sessions own the Lark delivery path; async callbacks
+      //    are not model recovery from a fatal ERROR, so the latch stays until
+      //    the planner itself resumes at a strictly newer step (PR #4133's
+      //    post-fold ERROR + late callback fail-closed regression).
+      ...(adoptMode ? errorLatchState(state, step) : errorLatchState(state)),
+    };
+  }
+  if (type === 'ERROR_MESSAGE' || type === 'ERROR') {
+    return latchErrorState(state, step, turn);
   }
 
   // CHECKPOINT / TASK_NOTIFICATION / unknown types neither confirm nor cancel;
@@ -498,6 +2003,11 @@ export function drainAntigravityTranscript(
   incomingState: AntigravityTranscriptState = {},
   options: AntigravityDrainOptions = {},
 ): AntigravityDrainResult {
+  const canFlush = (state: AntigravityTranscriptState, offset: number) =>
+    options.flushTrailingFinal && state.provisionalFinal && !hasAntigravityPendingTasks(state)
+    && (options.expectedTrailingFinal === undefined
+      || (offset === options.expectedTrailingFinal.offset
+        && state.provisionalFinal.uuid === options.expectedTrailingFinal.uuid));
   const step = beginJsonlDrain(path, fromOffset, { onShrink: 'hold', missingOffset: 'keep' });
   if (step.kind === 'skip') {
     return { events: [], newOffset: step.newOffset, pendingTail: '', state: cloneState(incomingState) };
@@ -505,11 +2015,12 @@ export function drainAntigravityTranscript(
   if (step.kind === 'idle') {
     // Nothing new on disk, but the caller may be releasing a held candidate.
     // Refuse while a background task is still outstanding: its completion
-    // SYSTEM_MESSAGE (which clears the flag) has not arrived, so a quiet
+    // result notification has not arrived, so a quiet
     // screen cannot prove the turn is done.
-    if (options.flushTrailingFinal && incomingState.provisionalFinal && !incomingState.hasPendingTask) {
+    if (incomingState.provisionalFinal && canFlush(incomingState, fromOffset)) {
       const events = [incomingState.provisionalFinal];
-      return { events, newOffset: fromOffset, pendingTail: '', state: { ...(incomingState.hasPendingTask ? { hasPendingTask: true } : {}) } };
+      const nextState = ignoredDaemonTaskState(incomingState);
+      return { events, newOffset: fromOffset, pendingTail: '', state: nextState };
     }
     return { events: [], newOffset: fromOffset, pendingTail: '', state: cloneState(incomingState) };
   }
@@ -540,12 +2051,1534 @@ export function drainAntigravityTranscript(
   }
 
   // Release the candidate only when the flush is requested AND no background
-  // task is outstanding. With hasPendingTask set the candidate rides another
-  // tick until the completion SYSTEM_MESSAGE / next user turn clears it.
-  if (options.flushTrailingFinal && state.provisionalFinal && !state.hasPendingTask) {
+  // command or subagent is outstanding. The candidate rides another tick
+  // until the corresponding result / next user turn clears the wait.
+  if (state.provisionalFinal && !pendingTail && canFlush(state, newOffset)) {
     events.push(state.provisionalFinal);
-    state.provisionalFinal = undefined;
-    delete state.sourceTurnId;
+    // The turn is now delivered and no wait remains. Turn-scoped journals must
+    // not leak into the next turn; daemon identity deliberately survives.
+    state = ignoredDaemonTaskState(state);
   }
   return { events, newOffset, pendingTail, state };
+}
+
+export interface AntigravityRestartScanResult {
+  events: CodexBridgeEvent[];
+  /** True when the bounded pre-restart tail holds pending background work,
+   *  an unrecovered error, a torn trailing record, or unclosed non-final
+   *  activity (used when `fromOffset > 0` truncated the opening `USER_INPUT`). */
+  hasUnclosedTailActivity: boolean;
+  /** The exact pre-restart candidate this scan actually flushed, plus the
+   *  complete-line offset at which it was verified. A cold-recovery ingest may
+   *  flush only this identity; a post-restart candidate must await its own
+   *  viewport-confirmed quiet tick. */
+  flushedTrailingFinal?: { uuid: string; offset: number };
+  state: AntigravityTranscriptState;
+}
+
+/**
+ * Read-only restart-interruption scan for an Antigravity transcript tail.
+ *
+ * Unlike live incremental draining (which holds a trailing content-only
+ * `PLANNER_RESPONSE` in `state.provisionalFinal` until a quiet viewport tick),
+ * cold-resume scanning runs after the previous CLI process has already exited
+ * (e.g. after a clean `manual_suspend`). Folding only records strictly before
+ * `beforeMs` and flushing a clean trailing `provisionalFinal` (no pending
+ * background tasks/subagents, no unrecovered error, no torn trailing record)
+ * lets `antigravityRestartTurnOpen` see the real completion boundary without
+ * masking genuine mid-turn crashes, pending waits, or errors.
+ */
+const RESTART_CROSS_TURN_TASK_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+export function drainAntigravityTranscriptForRestartScan(
+  path: string,
+  fromOffset: number,
+  beforeMs: number,
+): AntigravityRestartScanResult {
+  const step = beginJsonlDrain(path, fromOffset, { onShrink: 'hold', missingOffset: 'keep' });
+  if (step.kind !== 'read') {
+    return { events: [], hasUnclosedTailActivity: false, state: {} };
+  }
+
+  const { size, completeText } = step.window;
+  let pendingTail = step.window.pendingTail;
+  let newOffset = step.window.newOffset;
+
+  const events: CodexBridgeEvent[] = [];
+  let state: AntigravityTranscriptState = {};
+  let sawPostRestartRecord = false;
+  let sawUnclosedActivitySinceLastClose = false;
+  // Concrete non-daemon background tasks and subagents launched before a folded
+  // USER_INPUT still belong to the live CLI process until they complete, are
+  // explicitly killed, or are cancelled. Track them across folded turns so a
+  // crash/suspend right after a folded follow-up reply does not hide an open
+  // background task launched by the host turn.
+  interface CrossTurnTaskEntry {
+    atMs: number;
+    runningStep?: number;
+    timerCondition?: AntigravityTimerCondition;
+    timerTaskKind?: AntigravityTimerTaskKind;
+  }
+  const openCrossTurnTasks = new Map<string, CrossTurnTaskEntry>();
+  const openCrossTurnSubagents = new Map<string, number>();
+  let crossTurnTimerHints: AntigravityTimerLaunchHint[] = [];
+  let crossTurnWakeupSignals: AntigravityWakeupSignal[] = [];
+  const observedGenericSteps = new Set<number>();
+
+  const consumeRecord = (lineStart: number, obj: any): void => {
+    const explicitTs = typeof obj?.created_at === 'string' ? Date.parse(obj.created_at) : Number.NaN;
+    const hasExplicitTs = Number.isFinite(explicitTs);
+    if (hasExplicitTs && !(explicitTs < beforeMs)) {
+      sawPostRestartRecord = true;
+      return;
+    }
+    if (!hasExplicitTs && sawPostRestartRecord) {
+      return;
+    }
+    const foldTs = hasExplicitTs ? explicitTs : Math.min(beforeMs - 1, Date.now());
+    const prevState = state;
+    const prevEventsLen = events.length;
+    const type = obj?.type;
+    const recordStep = recordStepIndex(obj);
+
+    if (type === 'GENERIC' && recordStep !== undefined) {
+      observedGenericSteps.add(recordStep);
+    }
+
+    if (type === 'USER_INPUT' && (obj.source === undefined || obj.source === 'USER_EXPLICIT')) {
+      // One-shot timers survive USER_INPUT in agy until their condition fires or
+      // they expire, so openCrossTurnTasks stays intact; only drop stepless hints
+      // so they cannot bind to a later turn's stepless RUNNING.
+      crossTurnTimerHints = crossTurnTimerHints.filter(hint => hint.stepIndex !== undefined);
+    } else if (isBackgroundTaskRunningRecord(obj) && !isDaemonBackgroundRecord(obj, prevState.pendingDaemonHints)) {
+      const tid = backgroundTaskId(obj);
+      const timerTaskKind = classifyTimerTaskKind(obj);
+      const timerMatch = tid
+        ? matchAndConsumeTimerLaunchHint(
+          crossTurnTimerHints,
+          recordStep,
+          timerTaskKind,
+          backgroundTaskDescription(obj),
+        )
+        : { condition: undefined, remainingHints: pruneTimerHintForStep(crossTurnTimerHints, recordStep) };
+      crossTurnTimerHints = timerMatch.remainingHints ?? [];
+      if (tid) {
+        const matchedCondition = timerMatch.condition;
+        const alreadyPreempted = recordStep !== undefined
+          && matchedCondition !== undefined
+          && crossTurnWakeupSignals.some(sig =>
+            isTimerPreemptedByMessage(tid, recordStep, matchedCondition, sig.sender, sig.step));
+        if (alreadyPreempted) {
+          openCrossTurnTasks.delete(tid);
+        } else {
+          openCrossTurnTasks.set(tid, {
+            atMs: foldTs,
+            ...(recordStep !== undefined ? { runningStep: recordStep } : {}),
+            ...(timerTaskKind ? { timerTaskKind } : {}),
+            ...(matchedCondition ? { timerCondition: matchedCondition } : {}),
+          });
+        }
+      }
+    } else if (type === 'GENERIC' && !isBackgroundTaskRunningRecord(obj)) {
+      crossTurnTimerHints = pruneTimerHintForStep(crossTurnTimerHints, recordStep) ?? [];
+      if (obj.status === 'DONE') {
+        const content = typeof obj.content === 'string' ? obj.content : '';
+        for (const sid of createdSubagentIds(content)) openCrossTurnSubagents.set(sid, foldTs);
+      }
+    } else if (type === 'PLANNER_RESPONSE' && obj.status !== 'ERROR' && obj.status !== 'FAILED' && Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0) {
+      for (const call of obj.tool_calls) {
+        const name = call?.name ?? call?.function?.name;
+        const args = toolCallArguments(call);
+        const action = decodeArgumentValue(args?.Action);
+        if (name === 'manage_task' && action === 'kill') {
+          const tid = decodeArgumentValue(args?.TaskId);
+          if (typeof tid === 'string' && tid.trim()) openCrossTurnTasks.delete(tid.trim());
+        } else if (name === 'manage_subagents') {
+          if (action === 'kill_all') {
+            openCrossTurnSubagents.clear();
+          } else if (action === 'kill') {
+            const cids = decodeArgumentValue(args?.ConversationIds);
+            if (Array.isArray(cids)) {
+              for (const cid of cids) {
+                if (typeof cid === 'string') openCrossTurnSubagents.delete(cid);
+              }
+            }
+          }
+        }
+      }
+      const timerHints = timerLaunchHintsFromToolCalls(obj.tool_calls, recordStep);
+      const retainedStepHints = crossTurnTimerHints.filter(hint => hint.stepIndex !== undefined);
+      for (const hint of timerHints) {
+        if (hint.stepIndex !== undefined) {
+          let matchedExisting = false;
+          for (const [tid, entry] of openCrossTurnTasks.entries()) {
+            if (entry.runningStep !== hint.stepIndex) continue;
+            matchedExisting = true;
+            if (!entry.timerCondition && timerHintMatchesRecord(hint, entry.runningStep, entry.timerTaskKind, undefined)) {
+              entry.timerCondition = cloneTimerCondition(hint.condition);
+              if (crossTurnWakeupSignals.some(sig =>
+                isTimerPreemptedByMessage(tid, entry.runningStep, entry.timerCondition!, sig.sender, sig.step))) {
+                openCrossTurnTasks.delete(tid);
+              }
+            }
+            break;
+          }
+          if (!matchedExisting && !observedGenericSteps.has(hint.stepIndex)) {
+            const existingIdx = retainedStepHints.findIndex(existing => existing.stepIndex === hint.stepIndex);
+            if (existingIdx >= 0) retainedStepHints[existingIdx] = cloneTimerLaunchHint(hint);
+            else retainedStepHints.push(cloneTimerLaunchHint(hint));
+          }
+        } else {
+          retainedStepHints.push(cloneTimerLaunchHint(hint));
+        }
+      }
+      crossTurnTimerHints = retainedStepHints;
+    } else if (type === 'SYSTEM_MESSAGE') {
+      const content = typeof obj.content === 'string' ? obj.content : '';
+      const header = systemMessageHeader(content);
+      const headerMeta = systemMessageHeaderMeta(header);
+      const sender = headerMeta.match(/(?:^|\s)sender=([A-Za-z0-9._/-]+)(?:\s|$)/)?.[1];
+      const taskSender = sender !== undefined && TASK_NOTIFICATION_ID_RE.test(sender);
+      const payload = header
+        ? (header.match(/(?:^|\s)content=(.*)/)?.[1] ?? header)
+        : systemMessagePayload(content);
+      const legacyMatch = !sender ? payload.match(LEGACY_TASK_RESULT_RE) : null;
+      const legacyTaskId = legacyMatch?.[1];
+      const terminalTaskId = taskSender ? sender : legacyTaskId;
+      const wakingSender = extractWakingMessageSender(header, sender, legacyTaskId);
+      if (!header && !legacyMatch) {
+        const trimmedPayload = payload.trim();
+        if (!/^Reminder:/i.test(trimmedPayload) && SYSTEM_CANCEL_RE.test(trimmedPayload)) {
+          openCrossTurnTasks.clear();
+          openCrossTurnSubagents.clear();
+          crossTurnTimerHints = [];
+          crossTurnWakeupSignals = [];
+        } else if (!/^Reminder:/i.test(trimmedPayload)
+          && SYSTEM_SINGLE_TASK_CANCEL_RE.test(trimmedPayload)
+          && openCrossTurnTasks.size === 1
+          && openCrossTurnSubagents.size === 0
+          && !hasAntigravityPendingTasks(state)) {
+          // A sender-less single-task notice is attributable only when the map
+          // contains the sole outstanding task and the current folded turn has
+          // no anonymous/named work or subagent that the notice could mean.
+          openCrossTurnTasks.clear();
+        }
+      } else {
+        if (sender) openCrossTurnSubagents.delete(sender);
+        if (terminalTaskId) openCrossTurnTasks.delete(terminalTaskId);
+        if (wakingSender) {
+          for (const [tid, entry] of [...openCrossTurnTasks.entries()]) {
+            if (entry.timerCondition
+              && isTimerPreemptedByMessage(tid, entry.runningStep, entry.timerCondition, wakingSender, recordStep)) {
+              openCrossTurnTasks.delete(tid);
+            }
+          }
+          if (recordStep !== undefined) {
+            crossTurnWakeupSignals = upsertWakeupSignal(crossTurnWakeupSignals, wakingSender, recordStep);
+          }
+        }
+      }
+    }
+
+    state = foldRecord(path, lineStart, obj, foldTs, events, state, false);
+
+    // If a non-USER_INPUT step legitimately settled a legacy command task via
+    // foreground recovery (not merely reset by a folded USER_INPUT), retire its
+    // cross-turn entry as well.
+    if (type !== 'USER_INPUT' && prevState.pendingTaskIds?.length) {
+      for (const tid of prevState.pendingTaskIds) {
+        if (!state.pendingTaskIds?.includes(tid) && !hasUnresolvedRecoveredTask(state)) {
+          openCrossTurnTasks.delete(tid);
+        }
+      }
+    }
+
+    if (events.slice(prevEventsLen).some(ev => ev.kind === 'assistant_final' || ev.kind === 'turn_aborted')) {
+      sawUnclosedActivitySinceLastClose = false;
+    }
+    if (
+      type === 'PLANNER_RESPONSE'
+      || type === 'GENERIC'
+      || type === 'ERROR_MESSAGE'
+      || type === 'ERROR'
+      || (type === 'SYSTEM_MESSAGE' && state !== prevState)
+    ) {
+      sawUnclosedActivitySinceLastClose = true;
+    }
+  };
+
+  for (const { line, lineStart } of iterateJsonlLines(completeText, fromOffset)) {
+    let obj: any;
+    try { obj = JSON.parse(line); } catch { continue; }
+    consumeRecord(lineStart, obj);
+  }
+
+  if (pendingTail.length > 0) {
+    try {
+      const obj = JSON.parse(pendingTail);
+      consumeRecord(newOffset, obj);
+      newOffset = size;
+      pendingTail = '';
+    } catch {
+      // Torn trailing record.
+    }
+  }
+
+  const hasOpenCrossTurnWork = [
+    ...[...openCrossTurnTasks.values()].map(entry => entry.atMs),
+    ...openCrossTurnSubagents.values(),
+  ].some(atMs => beforeMs - atMs <= RESTART_CROSS_TURN_TASK_MAX_AGE_MS);
+  const hasOldProcessPendingTail = pendingTail.length > 0 && !sawPostRestartRecord;
+  let flushedTrailingFinal: { uuid: string; offset: number } | undefined;
+  if (
+    state.provisionalFinal
+    && !hasOldProcessPendingTail
+    && !hasAntigravityPendingTasks(state)
+    && !hasOpenCrossTurnWork
+    && !state.endedWithError
+  ) {
+    flushedTrailingFinal = { uuid: state.provisionalFinal.uuid, offset: newOffset };
+    events.push(state.provisionalFinal);
+    state = ignoredDaemonTaskState(state);
+    sawUnclosedActivitySinceLastClose = false;
+  }
+
+  const hasUnclosedTailActivity = hasAntigravityPendingTasks(state)
+    || hasOpenCrossTurnWork
+    || state.endedWithError === true
+    || hasOldProcessPendingTail
+    || sawUnclosedActivitySinceLastClose;
+
+  return {
+    events,
+    hasUnclosedTailActivity,
+    ...(flushedTrailingFinal ? { flushedTrailingFinal } : {}),
+    state,
+  };
+}
+
+/** Read a completed native side turn by its receipt's conversation ID. Refuse
+ * unrelated transcripts, including another side question typed in the TUI. */
+export function readAntigravitySideAnswer(conversationId: string, question: string, brainDir?: string): string | undefined {
+  const path = resolveAntigravityTranscriptPath(conversationId, { brainDir });
+  if (!path) return;
+  const { events } = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
+  const input = events.filter(event => event.kind === 'user');
+  if (input.length !== 1 || input[0]!.text.trim() !== question) return;
+  return events.reverse().find(event => event.kind === 'assistant_final')?.text.trim() || undefined;
+}
+
+const PENDING_SCAN_INITIAL_CHUNK = 64 * 1024;
+const PENDING_SCAN_FULL_MAX_CHUNK = 1024 * 1024;
+const PENDING_SCAN_COMPACT_MAX_CHUNK = 4 * 1024 * 1024;
+
+function isExplicitUserInput(rec: any): boolean {
+  return rec?.type === 'USER_INPUT' && (rec.source === undefined || rec.source === 'USER_EXPLICIT');
+}
+
+function isTaskResultRecord(rec: any): boolean {
+  if (rec?.type !== 'SYSTEM_MESSAGE' || typeof rec.content !== 'string') return false;
+  const content = rec.content;
+  const header = systemMessageHeader(content);
+  const sender = systemMessageHeaderMeta(header).match(/(?:^|\s)sender=([A-Za-z0-9._/-]+)(?:\s|$)/)?.[1];
+  if (sender !== undefined && /\/task-[A-Za-z0-9._-]+$/.test(sender)) return true;
+  const payload = header
+    ? (header.match(/(?:^|\s)content=(.*)/)?.[1] ?? header)
+    : systemMessagePayload(content);
+  return LEGACY_TASK_RESULT_RE.test(payload);
+}
+
+function scanTranscriptTailForPendingTasks(
+  transcriptPath: string,
+  maxChunkBytes: number,
+): { bounded: boolean; pending: boolean } {
+  if (!existsSync(transcriptPath)) return { bounded: true, pending: false };
+  try {
+    const fd = openSync(transcriptPath, 'r');
+    try {
+      const stats = fstatSync(fd);
+      if (stats.size === 0) return { bounded: true, pending: false };
+
+      let chunkSize = Math.min(stats.size, PENDING_SCAN_INITIAL_CHUNK);
+      let lastParsed: any[] = [];
+      while (chunkSize <= stats.size) {
+        const buf = Buffer.alloc(chunkSize);
+        readSync(fd, buf, 0, chunkSize, stats.size - chunkSize);
+        const text = buf.toString('utf-8');
+        const rawLines = text.split('\n');
+        const candidateLines = stats.size > chunkSize ? rawLines.slice(1) : rawLines;
+        const parsed: any[] = [];
+        for (const raw of candidateLines) {
+          const line = raw.trim();
+          if (!line) continue;
+          try { parsed.push(JSON.parse(line)); } catch { /* ignore partial/corrupt lines */ }
+        }
+        lastParsed = parsed;
+
+        let turnStart = -1;
+        for (let i = parsed.length - 1; i >= 0; i--) {
+          if (isExplicitUserInput(parsed[i])) {
+            turnStart = i;
+            break;
+          }
+        }
+        const needsEarlierProvenance = stats.size > chunkSize && parsed.some(isTaskResultRecord);
+        if (turnStart >= 0 && !needsEarlierProvenance) {
+          let state: AntigravityTranscriptState = {};
+          const events: CodexBridgeEvent[] = [];
+          // Fold the whole retained window: each USER_INPUT resets turn waits,
+          // while daemon IDs are deliberately carried forward. Starting at the
+          // latest input would lose older daemon identity needed to reject its
+          // late notification in a newer anonymous-task turn.
+          for (let i = 0; i < parsed.length; i++) {
+            state = foldRecord(transcriptPath, i, parsed[i], 0, events, state, false);
+          }
+          return { bounded: true, pending: hasAntigravityPendingTasks(state) };
+        }
+        if (chunkSize >= stats.size) return { bounded: false, pending: false };
+        if (chunkSize >= maxChunkBytes) break;
+        chunkSize = Math.min(stats.size, Math.min(chunkSize * 4, maxChunkBytes));
+      }
+
+      let state: AntigravityTranscriptState = {};
+      const events: CodexBridgeEvent[] = [];
+      for (let i = 0; i < lastParsed.length; i++) {
+        state = foldRecord(transcriptPath, i, lastParsed[i], 0, events, state, false);
+      }
+      return { bounded: false, pending: hasAntigravityPendingTasks(state) };
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return { bounded: true, pending: false };
+  }
+}
+
+/**
+ * Inspect the latest explicit user turn in an Antigravity transcript on disk
+ * and report whether any non-daemon background command task or subagent is
+ * still pending.
+ *
+ * Used by the worker's prompt-ready authority guard when the structured
+ * transcript bridge is not active (ordinary `replyDelivery: 'send'` mode) or
+ * has not yet attached, reusing the exact same `foldRecord` state machine as
+ * `drainAntigravityTranscript`.
+ */
+export function hasAntigravityTranscriptPendingTasks(transcriptPath: string): boolean {
+  if (!transcriptPath || !existsSync(transcriptPath)) return false;
+  const fullLimit = antigravityCompactSiblingPath(transcriptPath)
+    ? PENDING_SCAN_FULL_MAX_CHUNK
+    : PENDING_SCAN_COMPACT_MAX_CHUNK;
+  const primary = scanTranscriptTailForPendingTasks(transcriptPath, fullLimit);
+  if (primary.bounded) return primary.pending;
+  const compactSibling = antigravityCompactSiblingPath(transcriptPath);
+  if (compactSibling && existsSync(compactSibling)) {
+    const compact = scanTranscriptTailForPendingTasks(compactSibling, PENDING_SCAN_COMPACT_MAX_CHUNK);
+    if (compact.bounded) return compact.pending;
+  }
+  // A capped window without an explicit USER_INPUT boundary is inconclusive,
+  // not proof of either state. Widen once to the whole file so long completed
+  // turns can release while a RUNNING beyond the cap still holds authority.
+  // Only a file with no explicit turn boundary at all remains fail-closed.
+  const exhaustive = scanTranscriptTailForPendingTasks(transcriptPath, Number.MAX_SAFE_INTEGER);
+  return exhaustive.bounded ? exhaustive.pending : true;
+}
+
+export interface AntigravityCompletedTurnCandidate {
+  turnId: string;
+  submittedText?: string;
+  /** 归一化 submittedText 的 SHA-256 摘要（用于从 PID marker 恢复而不落盘明文）。 */
+  submittedTextSha256?: string;
+  /** 采样 minByteOffset 时的 transcript 文件路径（用于 compact → full 视图切换时换算偏移）。 */
+  sampledTranscriptPath?: string;
+  /** 提交该候选回合前采样的 transcript 字节偏移下界；纯文本匹配仅接受 >= 换算后下界的 USER_INPUT，
+   *  避免同文重复提示词（如静态定时巡检或零注入下的「继续」）误命中更早的已完成回合。 */
+  minByteOffset?: number;
+  /** 提交前同会话内排在它之前、且尚未落盘到 minByteOffset 之前的同文/未知正文在途回合数；
+   *  纯文本匹配必须跳过前 skipPriorMatches 条命中，才把后续独立 occurrence 归属给本候选。 */
+  skipPriorMatches?: number;
+}
+
+export function hashAntigravitySubmittedText(text: string): string {
+  return createHash('sha256').update(text.replace(/\r\n?/g, '\n')).digest('hex');
+}
+
+/** 将采样文件坐标系下的字节下界换算到当前读取的 transcriptPath；
+ *  compact → full 走 mapAntigravityCompactOffsetToFull，其余无法安全对齐的跨文件切换一律 fail-closed（返回 null）。 */
+export function resolveAntigravityCandidateMinByteOffset(
+  candidate: Pick<AntigravityCompletedTurnCandidate, 'minByteOffset' | 'sampledTranscriptPath'>,
+  transcriptPath: string,
+): number | undefined | null {
+  if (candidate.minByteOffset === undefined) return undefined;
+  const sampled = candidate.sampledTranscriptPath;
+  if (!sampled || sampled === transcriptPath) return candidate.minByteOffset;
+  if (antigravityFullSiblingPath(sampled) === transcriptPath) {
+    const mapped = mapAntigravityCompactOffsetToFull(sampled, candidate.minByteOffset, transcriptPath);
+    return mapped === undefined ? null : mapped;
+  }
+  if (antigravityCompactSiblingPath(sampled) === transcriptPath) {
+    if (candidate.minByteOffset === 0) return 0;
+    const mapped = mapAntigravityFullOffsetToCompact(sampled, candidate.minByteOffset, transcriptPath);
+    return mapped === undefined ? null : mapped;
+  }
+  return null;
+}
+
+export interface AntigravityUserInputMatch {
+  /** Line start offset in the scanned file. */
+  offset: number;
+  /** agy's step_index, shared by the compact and full transcripts of a conversation. */
+  stepIndex?: number;
+}
+
+/** Incremental scan for USER_INPUT records whose unwrapped payload hashes to
+ *  `textSha256`, from `fromOffset` to the last complete line. Returns the
+ *  matches and the next resume offset (never past a partial trailing line),
+ *  or null when the file cannot be read. */
+export function scanAntigravityUserInputMatches(
+  transcriptPath: string,
+  textSha256: string,
+  fromOffset: number,
+): { matches: AntigravityUserInputMatch[]; nextOffset: number } | null {
+  if (!transcriptPath || !existsSync(transcriptPath)) return null;
+  const matches: AntigravityUserInputMatch[] = [];
+  let failed = false;
+  const cursor = scanJsonlFromOffset(transcriptPath, fromOffset, {
+    onError: () => { failed = true; },
+    onLine: (line, lineStart) => {
+      if (!line.includes('USER_INPUT')) return;
+      let rec: any;
+      try {
+        rec = JSON.parse(line);
+      } catch {
+        return;
+      }
+      if (!isExplicitUserInput(rec)) return;
+      const unwrapped = unwrapAntigravityUserInput(typeof rec.content === 'string' ? rec.content : '');
+      if (hashAntigravitySubmittedText(unwrapped) !== textSha256) return;
+      matches.push({ offset: lineStart, ...(Number.isInteger(rec.step_index) ? { stepIndex: rec.step_index } : {}) });
+    },
+  });
+  if (!cursor || failed) return null;
+  return { matches, nextOffset: cursor.newOffset };
+}
+
+/** transcriptPath 的 [minByteOffset, maxByteOffset) 区间内，正文 SHA-256 命中 textSha256 的 USER_INPUT 行起始偏移（升序）。 */
+export function listAntigravityUserInputMatchOffsets(
+  transcriptPath: string,
+  textSha256: string,
+  minByteOffset = 0,
+  maxByteOffset?: number,
+): number[] {
+  if (!transcriptPath || !existsSync(transcriptPath)) return [];
+  if (maxByteOffset !== undefined && maxByteOffset <= minByteOffset) return [];
+  const offsets: number[] = [];
+  scanJsonlFromOffset(transcriptPath, minByteOffset, {
+    ...(maxByteOffset !== undefined ? { endOffset: maxByteOffset } : {}),
+    onLine: (line, lineStart) => {
+      if (!line.trim()) return;
+      let rec: any;
+      try {
+        rec = JSON.parse(line);
+      } catch {
+        return;
+      }
+      if (!isExplicitUserInput(rec)) return;
+      const unwrapped = unwrapAntigravityUserInput(typeof rec.content === 'string' ? rec.content : '');
+      if (hashAntigravitySubmittedText(unwrapped) === textSha256) offsets.push(lineStart);
+    },
+  });
+  return offsets;
+}
+
+/** 统计 transcriptPath 的 [minByteOffset, maxByteOffset) 区间内，正文 SHA-256 命中 textSha256 的 USER_INPUT 次数。 */
+export function countAntigravityUserInputMatches(
+  transcriptPath: string,
+  textSha256: string,
+  minByteOffset = 0,
+  maxByteOffset?: number,
+): number {
+  return listAntigravityUserInputMatchOffsets(transcriptPath, textSha256, minByteOffset, maxByteOffset).length;
+}
+
+const COMPLETED_TURN_INITIAL_TAIL_BYTES = 256 * 1024;
+const COMPLETED_TURN_MAX_TAIL_BYTES = 4 * 1024 * 1024;
+
+/** 从 BotMux 注入的 envelope 头部提取 `<message_location message_id="..."/>`。
+ *  仅扫描 `<user_message>` 之前的系统头，防止正文引用伪造回执归属。 */
+function extractBotmuxMessageLocationId(unwrappedUserInput: string): string | undefined {
+  const userMsgIdx = unwrappedUserInput.indexOf('<user_message>');
+  const header = userMsgIdx >= 0 ? unwrappedUserInput.slice(0, userMsgIdx) : unwrappedUserInput;
+  const match = header.match(/(?:^|\n)<message_location\b[^>]*\bmessage_id="([^"]+)"[^>]*\/>(?:\n|$)/);
+  return match?.[1];
+}
+
+// ─── Single Stat-Bounded Paired Transcript Snapshots ─────────────────────────
+
+export interface StatBoundedFileMeta {
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly size: number;
+  readonly mtimeNs: bigint;
+}
+
+export type PairedSnapshotFailureReason =
+  | 'sibling-missing'
+  | 'empty-file'
+  | 'incomplete-tail'
+  | 'unstable-concurrent-write'
+  | 'not-regular-file'
+  | 'unreadable'
+  | 'offset-unmappable';
+
+export interface ParsedTranscriptRecord {
+  readonly rec: Record<string, unknown>;
+  readonly lineStart: number;
+  readonly lineEnd: number;
+}
+
+export interface ParsedTranscriptSnapshot {
+  readonly path: string;
+  readonly meta: StatBoundedFileMeta;
+  readonly windowStart: number;
+  readonly isWholeFile: boolean;
+  readonly records: readonly ParsedTranscriptRecord[];
+}
+
+export type PairedTranscriptSnapshotsResult =
+  | { readonly ok: true; readonly full: ParsedTranscriptSnapshot; readonly compact: ParsedTranscriptSnapshot }
+  | { readonly ok: false; readonly reason: PairedSnapshotFailureReason; readonly pendingSibling: boolean };
+
+export interface ReadVerifiedSnapshotOptions {
+  readonly initialTailBytes: number;
+  readonly maxTailBytes: number;
+  readonly isSufficient?: (
+    records: readonly ParsedTranscriptRecord[],
+    windowStart: number,
+    path: string,
+  ) => boolean;
+  /** Deterministic test hook fired on the opened fd right before stability check. */
+  readonly onAfterReadForTest?: (path: string) => void;
+}
+
+export interface ReadPairedSnapshotsOptions extends Omit<ReadVerifiedSnapshotOptions, 'isSufficient'> {
+  readonly isSufficient?: (
+    records: readonly ParsedTranscriptRecord[],
+    windowStart: number,
+    path: string,
+    compactSibling?: ParsedTranscriptSnapshot,
+  ) => boolean;
+  /** Deterministic test hook fired between reading compact and full siblings. */
+  readonly onAfterFirstSiblingForTest?: () => void;
+}
+
+const MAX_SNAPSHOT_ATTEMPTS = 2;
+const NO_OUTPUT_INITIAL_TAIL_BYTES = 256 * 1024;
+const NO_OUTPUT_MAX_TAIL_BYTES = 4 * 1024 * 1024;
+const PAIRED_COMPLETION_PROVENANCE_MAX_BYTES = 64 * 1024 * 1024;
+const ALLOWED_NO_OUTPUT_TRAILING_TYPES = new Set(['CHECKPOINT', 'TASK_NOTIFICATION']);
+
+function isPendingFailureReason(reason: PairedSnapshotFailureReason): boolean {
+  return reason === 'sibling-missing'
+    || reason === 'empty-file'
+    || reason === 'incomplete-tail'
+    || reason === 'unstable-concurrent-write'
+    || reason === 'offset-unmappable';
+}
+
+function sameBigIntMeta(meta: StatBoundedFileMeta, st: { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint }): boolean {
+  return st.dev === meta.dev
+    && st.ino === meta.ino
+    && Number(st.size) === meta.size
+    && st.mtimeNs === meta.mtimeNs;
+}
+
+function readExactBytes(fd: number, length: number, position: number): Buffer | null {
+  const buf = Buffer.allocUnsafe(length);
+  let filled = 0;
+  while (filled < length) {
+    const n = readSync(fd, buf, filled, length - filled, position + filled);
+    if (n <= 0) return null;
+    filled += n;
+  }
+  return buf;
+}
+
+function parseStrictJsonlWindow(
+  buf: Buffer,
+  windowStart: number,
+): { ok: true; records: ParsedTranscriptRecord[] } | { ok: false; reason: 'incomplete-tail' } {
+  if (buf.length === 0 || buf[buf.length - 1] !== 0x0a) {
+    return { ok: false, reason: 'incomplete-tail' };
+  }
+  let pos = 0;
+  if (windowStart > 0) {
+    const firstNl = buf.indexOf(0x0a);
+    if (firstNl < 0) return { ok: false, reason: 'incomplete-tail' };
+    pos = firstNl + 1;
+  }
+  const records: ParsedTranscriptRecord[] = [];
+  while (pos < buf.length) {
+    const nl = buf.indexOf(0x0a, pos);
+    if (nl < 0) return { ok: false, reason: 'incomplete-tail' };
+    const lineStart = windowStart + pos;
+    const lineEnd = windowStart + nl + 1;
+    const text = buf.subarray(pos, nl).toString('utf8').trim();
+    pos = nl + 1;
+    if (!text) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return { ok: false, reason: 'incomplete-tail' };
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ok: false, reason: 'incomplete-tail' };
+    }
+    records.push({ rec: parsed as Record<string, unknown>, lineStart, lineEnd });
+  }
+  return { ok: true, records };
+}
+
+/**
+ * Read a transcript file tail on ONE opened fd with strict pre/post stability
+ * checks (`fstatSync` + `statSync` on `(dev, ino, size, mtimeNs)`) and strict
+ * line-by-line JSON parsing. Eliminates TOCTOU between tail validation,
+ * pending-task scanning, and completion / no-output proofs.
+ */
+export function readVerifiedTranscriptSnapshot(
+  path: string,
+  opts: ReadVerifiedSnapshotOptions,
+): { readonly ok: true; readonly snapshot: ParsedTranscriptSnapshot }
+  | { readonly ok: false; readonly reason: PairedSnapshotFailureReason } {
+  let lastReason: PairedSnapshotFailureReason = 'unreadable';
+  for (let attempt = 0; attempt < MAX_SNAPSHOT_ATTEMPTS; attempt++) {
+    let fd: number | undefined;
+    try {
+      fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+    } catch (err: any) {
+      if (err?.code === 'ENOENT') return { ok: false, reason: 'sibling-missing' };
+      return { ok: false, reason: 'unreadable' };
+    }
+    try {
+      const stBefore = fstatSync(fd, { bigint: true });
+      if (!stBefore.isFile()) return { ok: false, reason: 'not-regular-file' };
+      const size = Number(stBefore.size);
+      if (!Number.isSafeInteger(size) || size <= 0) return { ok: false, reason: 'empty-file' };
+      const meta: StatBoundedFileMeta = {
+        dev: stBefore.dev,
+        ino: stBefore.ino,
+        size,
+        mtimeNs: stBefore.mtimeNs,
+      };
+
+      let span = Math.min(size, Math.max(1, opts.initialTailBytes));
+      let windowStart = size - span;
+      let buf = readExactBytes(fd, span, windowStart);
+      if (!buf) {
+        lastReason = 'unstable-concurrent-write';
+        continue;
+      }
+
+      let parsed = parseStrictJsonlWindow(buf, windowStart);
+      while (
+        windowStart > 0
+        && span < opts.maxTailBytes
+        && (!parsed.ok || (opts.isSufficient && !opts.isSufficient(parsed.records, windowStart, path)))
+      ) {
+        const nextSpan = Math.min(size, Math.min(span * 4, opts.maxTailBytes));
+        if (nextSpan <= span) break;
+        const nextWindowStart = size - nextSpan;
+        const delta = readExactBytes(fd, windowStart - nextWindowStart, nextWindowStart);
+        if (!delta) {
+          buf = null;
+          break;
+        }
+        buf = Buffer.concat([delta, buf]);
+        span = nextSpan;
+        windowStart = nextWindowStart;
+        parsed = parseStrictJsonlWindow(buf, windowStart);
+      }
+
+      if (!buf) {
+        lastReason = 'unstable-concurrent-write';
+        continue;
+      }
+
+      opts.onAfterReadForTest?.(path);
+
+      // Re-verify fd and path stability BEFORE returning any verdict.
+      let stAfter: ReturnType<typeof fstatSync> | undefined;
+      let stPath: ReturnType<typeof statSync> | undefined;
+      try {
+        stAfter = fstatSync(fd, { bigint: true });
+        stPath = statSync(path, { bigint: true });
+      } catch {
+        lastReason = 'unstable-concurrent-write';
+        continue;
+      }
+      if (!sameBigIntMeta(meta, stAfter as any) || !sameBigIntMeta(meta, stPath as any)) {
+        lastReason = 'unstable-concurrent-write';
+        continue;
+      }
+
+      if (!parsed.ok) {
+        return { ok: false, reason: parsed.reason };
+      }
+
+      return {
+        ok: true,
+        snapshot: {
+          path,
+          meta,
+          windowStart,
+          isWholeFile: windowStart === 0,
+          records: parsed.records,
+        },
+      };
+    } catch {
+      return { ok: false, reason: 'unreadable' };
+    } finally {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+  return { ok: false, reason: lastReason };
+}
+
+/**
+ * Read BOTH `transcript.jsonl` (compact) and `transcript_full.jsonl` (full) as
+ * a single stability-verified paired snapshot. For native transcript paths, a
+ * missing sibling unconditionally fails closed (never infers legacy single-log
+ * capability). For non-native custom test file paths, reads that single file
+ * through the same stat-bounded snapshot verifier.
+ */
+export function readPairedAntigravitySnapshots(
+  transcriptPath: string,
+  opts: ReadPairedSnapshotsOptions,
+): PairedTranscriptSnapshotsResult {
+  if (!transcriptPath) {
+    return { ok: false, reason: 'sibling-missing', pendingSibling: true };
+  }
+  const base = basename(transcriptPath);
+  const isNativePair = base === COMPACT_TRANSCRIPT_NAME || base === FULL_TRANSCRIPT_NAME;
+  if (!isNativePair) {
+    const single = readVerifiedTranscriptSnapshot(transcriptPath, {
+      ...opts,
+      isSufficient: opts.isSufficient
+        ? (records, windowStart, path) => opts.isSufficient!(records, windowStart, path, undefined)
+        : undefined,
+    });
+    if (!single.ok) {
+      return { ok: false, reason: single.reason, pendingSibling: isPendingFailureReason(single.reason) };
+    }
+    return { ok: true, full: single.snapshot, compact: single.snapshot };
+  }
+
+  const compactPath = base === COMPACT_TRANSCRIPT_NAME
+    ? transcriptPath
+    : antigravityCompactSiblingPath(transcriptPath)!;
+  const fullPath = base === FULL_TRANSCRIPT_NAME
+    ? transcriptPath
+    : antigravityFullSiblingPath(transcriptPath)!;
+
+  let lastReason: PairedSnapshotFailureReason = 'unstable-concurrent-write';
+  for (let attempt = 0; attempt < MAX_SNAPSHOT_ATTEMPTS; attempt++) {
+    const compactRes = readVerifiedTranscriptSnapshot(compactPath, {
+      ...opts,
+      isSufficient: opts.isSufficient
+        ? (records, windowStart, path) => opts.isSufficient!(records, windowStart, path, undefined)
+        : undefined,
+    });
+    if (!compactRes.ok) {
+      if (compactRes.reason === 'unstable-concurrent-write') {
+        lastReason = compactRes.reason;
+        continue;
+      }
+      return {
+        ok: false,
+        reason: compactRes.reason,
+        pendingSibling: isPendingFailureReason(compactRes.reason),
+      };
+    }
+
+    opts.onAfterFirstSiblingForTest?.();
+
+    const fullRes = readVerifiedTranscriptSnapshot(fullPath, {
+      ...opts,
+      isSufficient: opts.isSufficient
+        ? (records, windowStart, path) => opts.isSufficient!(records, windowStart, path, compactRes.snapshot)
+        : undefined,
+    });
+    if (!fullRes.ok) {
+      if (fullRes.reason === 'unstable-concurrent-write') {
+        lastReason = fullRes.reason;
+        continue;
+      }
+      return {
+        ok: false,
+        reason: fullRes.reason,
+        pendingSibling: isPendingFailureReason(fullRes.reason),
+      };
+    }
+
+    // Cross-sibling stability fence: neither sibling may have changed, rotated,
+    // or disappeared while the other sibling was being read.
+    try {
+      const compactStat = statSync(compactPath, { bigint: true });
+      const fullStat = statSync(fullPath, { bigint: true });
+      if (!sameBigIntMeta(compactRes.snapshot.meta, compactStat)
+        || !sameBigIntMeta(fullRes.snapshot.meta, fullStat)) {
+        lastReason = 'unstable-concurrent-write';
+        continue;
+      }
+    } catch {
+      lastReason = 'unstable-concurrent-write';
+      continue;
+    }
+
+    return { ok: true, full: fullRes.snapshot, compact: compactRes.snapshot };
+  }
+
+  return { ok: false, reason: lastReason, pendingSibling: isPendingFailureReason(lastReason) };
+}
+
+function findLastUserInputIndex(records: readonly ParsedTranscriptRecord[]): number {
+  for (let i = records.length - 1; i >= 0; i--) {
+    if (records[i]!.rec.type === 'USER_INPUT') return i;
+  }
+  return -1;
+}
+
+function pairMatchesLastUserInput(
+  full: ParsedTranscriptSnapshot,
+  compact: ParsedTranscriptSnapshot,
+  writtenInput: string,
+): { fullIdx: number; compactIdx: number } | null {
+  const expected = writtenInput.replace(/\r\n?/g, '\n');
+  const fullIdx = findLastUserInputIndex(full.records);
+  const compactIdx = findLastUserInputIndex(compact.records);
+  if (fullIdx < 0 || compactIdx < 0) return null;
+
+  const fullRec = full.records[fullIdx]!.rec;
+  const compactRec = compact.records[compactIdx]!.rec;
+  if (!isExplicitUserInput(fullRec) || !isExplicitUserInput(compactRec)) return null;
+  if (hasTruncatedContent(fullRec) || typeof fullRec.content !== 'string') return null;
+
+  const fullUnwrapped = unwrapAntigravityUserInput(fullRec.content).replace(/\r\n?/g, '\n');
+  if (fullUnwrapped !== expected) return null;
+
+  if (Number.isInteger(fullRec.step_index) && Number.isInteger(compactRec.step_index)
+    && fullRec.step_index !== compactRec.step_index) {
+    return null;
+  }
+
+  if (hasTruncatedContent(compactRec)) {
+    // Long prompts may be truncated in compact `transcript.jsonl`; require exact
+    // step_index and source alignment with the untruncated full USER_INPUT.
+    if (!Number.isInteger(fullRec.step_index)
+      || !Number.isInteger(compactRec.step_index)
+      || fullRec.step_index !== compactRec.step_index
+      || fullRec.source !== compactRec.source) {
+      return null;
+    }
+  } else {
+    if (typeof compactRec.content !== 'string') return null;
+    const compactUnwrapped = unwrapAntigravityUserInput(compactRec.content).replace(/\r\n?/g, '\n');
+    if (compactUnwrapped !== expected) return null;
+  }
+
+  return { fullIdx, compactIdx };
+}
+
+type TranscriptProofTestHooks = Pick<
+  ReadPairedSnapshotsOptions,
+  'onAfterReadForTest' | 'onAfterFirstSiblingForTest'
+>;
+
+interface PairedCurrentUserInputProof {
+  readonly full: ParsedTranscriptSnapshot;
+  readonly compact: ParsedTranscriptSnapshot;
+  readonly matched: { fullIdx: number; compactIdx: number };
+}
+
+/** Shared fail-closed prefix for no-output and answered proofs. The last
+ * USER_INPUT must belong to THIS write, not an older identical-text turn. */
+function readPairedCurrentUserInput(
+  transcriptPath: string,
+  writtenInput: string,
+  boundary: AntigravityTranscriptWriteBoundary | undefined,
+  testHooks?: TranscriptProofTestHooks,
+): PairedCurrentUserInputProof | undefined {
+  if (!transcriptPath || !writtenInput || !boundary
+    || !Number.isSafeInteger(boundary.minByteOffset) || boundary.minByteOffset < 0) {
+    return undefined;
+  }
+  const skipPriorMatches = boundary.skipPriorMatches ?? 0;
+  if (!Number.isSafeInteger(skipPriorMatches) || skipPriorMatches < 0) return undefined;
+
+  const base = basename(transcriptPath);
+  const isNativePair = base === COMPACT_TRANSCRIPT_NAME || base === FULL_TRANSCRIPT_NAME;
+  const needsCrossSiblingWholeFile = isNativePair
+    && boundary.minByteOffset > 0
+    && boundary.sampledTranscriptPath !== undefined;
+
+  const pair = readPairedAntigravitySnapshots(transcriptPath, {
+    initialTailBytes: NO_OUTPUT_INITIAL_TAIL_BYTES,
+    maxTailBytes: needsCrossSiblingWholeFile ? PAIRED_COMPLETION_PROVENANCE_MAX_BYTES : NO_OUTPUT_MAX_TAIL_BYTES,
+    isSufficient: (records, windowStart, snapPath) => {
+      if (needsCrossSiblingWholeFile && windowStart > 0) return false;
+      if (boundary.minByteOffset > 0
+        && (!boundary.sampledTranscriptPath || boundary.sampledTranscriptPath === snapPath)
+        && windowStart > 0
+        && windowStart >= boundary.minByteOffset) {
+        return false;
+      }
+      if (skipPriorMatches > 0 && windowStart > 0) return false;
+      return findLastUserInputIndex(records) >= 0
+        && !(windowStart > 0 && records.some(r => isTaskResultRecord(r.rec)));
+    },
+    ...testHooks,
+  });
+  if (!pair.ok) return undefined;
+
+  const matched = pairMatchesLastUserInput(pair.full, pair.compact, writtenInput);
+  if (!matched) return undefined;
+  const fullMinOffset = mapMinByteOffsetInSnapshots(boundary, pair.full, pair.compact);
+  const compactMinOffset = mapMinByteOffsetInSnapshots(boundary, pair.compact, pair.full);
+  if (fullMinOffset === null || fullMinOffset === undefined
+    || compactMinOffset === null || compactMinOffset === undefined) {
+    return undefined;
+  }
+  if (pair.full.records[matched.fullIdx]!.lineStart < fullMinOffset
+    || pair.compact.records[matched.compactIdx]!.lineStart < compactMinOffset) {
+    return undefined;
+  }
+  if (skipPriorMatches > 0) {
+    if ((pair.full.windowStart > 0 && pair.full.windowStart >= fullMinOffset)
+      || (pair.compact.windowStart > 0 && pair.compact.windowStart >= compactMinOffset)) {
+      return undefined;
+    }
+    const expected = writtenInput.replace(/\r\n?/g, '\n');
+    const fullByStep = buildFullUserInputStepIndex(pair.full);
+    const fullMatches = countMatchingUserInputsFromOffset(pair.full, expected, fullMinOffset, false, undefined);
+    const compactMatches = countMatchingUserInputsFromOffset(pair.compact, expected, compactMinOffset, true, fullByStep);
+    if (fullMatches <= skipPriorMatches || compactMatches <= skipPriorMatches) return undefined;
+  }
+  return { full: pair.full, compact: pair.compact, matched };
+}
+
+export interface AntigravityNoOutputTurnOptions extends TranscriptProofTestHooks {
+  readonly writeBoundary?: AntigravityTranscriptWriteBoundary;
+}
+
+/**
+ * Paired no-progress proof for safe Antigravity quota auto-replay.
+ *
+ * Requires the current turn's pre-write boundary and returns true ONLY when the
+ * LAST `USER_INPUT` in both siblings matches `writtenInput` at/after that mapped
+ * boundary and has zero subsequent records other than CHECKPOINT/TASK_NOTIFICATION.
+ */
+export function antigravityTurnFailedWithoutOutput(
+  transcriptPath: string,
+  writtenInput: string,
+  opts?: AntigravityNoOutputTurnOptions,
+): boolean {
+  const proof = readPairedCurrentUserInput(
+    transcriptPath,
+    writtenInput,
+    opts?.writeBoundary,
+    opts,
+  );
+  if (!proof) return false;
+
+  for (let i = proof.matched.fullIdx + 1; i < proof.full.records.length; i++) {
+    const type = proof.full.records[i]!.rec.type;
+    if (typeof type !== 'string' || !ALLOWED_NO_OUTPUT_TRAILING_TYPES.has(type)) return false;
+  }
+  for (let i = proof.matched.compactIdx + 1; i < proof.compact.records.length; i++) {
+    const type = proof.compact.records[i]!.rec.type;
+    if (typeof type !== 'string' || !ALLOWED_NO_OUTPUT_TRAILING_TYPES.has(type)) return false;
+  }
+  return true;
+}
+
+function hasPendingTasksInSnapshot(snap: ParsedTranscriptSnapshot): boolean {
+  let turnStart = -1;
+  for (let i = snap.records.length - 1; i >= 0; i--) {
+    if (isExplicitUserInput(snap.records[i]!.rec)) {
+      turnStart = i;
+      break;
+    }
+  }
+  const needsEarlierProvenance = !snap.isWholeFile && snap.records.some(r => isTaskResultRecord(r.rec));
+  if (turnStart < 0 || needsEarlierProvenance) {
+    // Fail closed when the snapshot cannot prove the full turn boundary.
+    return true;
+  }
+  let state: AntigravityTranscriptState = {};
+  const events: CodexBridgeEvent[] = [];
+  for (let i = 0; i < snap.records.length; i++) {
+    state = foldRecord(snap.path, i, snap.records[i]!.rec, 0, events, state, false);
+  }
+  return hasAntigravityPendingTasks(state);
+}
+
+export interface AntigravityAnsweredTurnOptions extends TranscriptProofTestHooks {
+  /** Mandatory pre-write transcript boundary so repeated prompts cannot match
+   *  an earlier already-answered turn before the new turn's USER_INPUT flushes. */
+  readonly writeBoundary?: AntigravityTranscriptWriteBoundary;
+  /** Optional native-log refusal timestamp (ms); when set, requires the final
+   *  DONE PLANNER_RESPONSE `created_at` to be at or after this refusal time. */
+  readonly minAnsweredAtMs?: number;
+}
+
+function parseAnswerRecordTimeMs(rec: Record<string, unknown>): { ms: number; wholeSecond: boolean } | undefined {
+  if (typeof rec.created_at !== 'string' || !rec.created_at.trim()) return undefined;
+  const ms = Date.parse(rec.created_at);
+  if (!Number.isFinite(ms)) return undefined;
+  const wholeSecond = !/\.\d{1,9}/.test(rec.created_at);
+  return { ms, wholeSecond };
+}
+
+function resolveMatchedUserInputRawContent(
+  rec: Record<string, unknown>,
+  isCompact: boolean,
+  fullUserInputsByStep: ReadonlyMap<number, Record<string, unknown> | null> | undefined,
+): string | undefined {
+  if (hasTruncatedContent(rec)) {
+    if (!isCompact || !Number.isInteger(rec.step_index) || typeof rec.content !== 'string') return undefined;
+    const siblingRec = fullUserInputsByStep?.get(rec.step_index as number);
+    if (
+      !siblingRec
+      || hasTruncatedContent(siblingRec)
+      || siblingRec.source !== rec.source
+      || typeof siblingRec.content !== 'string'
+    ) {
+      return undefined;
+    }
+    return siblingRec.content;
+  }
+  return typeof rec.content === 'string' ? rec.content : undefined;
+}
+
+function buildFullUserInputStepIndex(
+  full: ParsedTranscriptSnapshot,
+): Map<number, Record<string, unknown> | null> {
+  const byStep = new Map<number, Record<string, unknown> | null>();
+  for (const { rec } of full.records) {
+    if (!isExplicitUserInput(rec) || !Number.isInteger(rec.step_index)) continue;
+    const step = rec.step_index as number;
+    // Fail closed on duplicate step_index in full sibling.
+    byStep.set(step, byStep.has(step) ? null : rec);
+  }
+  return byStep;
+}
+
+function countMatchingUserInputsFromOffset(
+  snap: ParsedTranscriptSnapshot,
+  expected: string,
+  minOffset: number,
+  isCompact: boolean,
+  fullUserInputsByStep: ReadonlyMap<number, Record<string, unknown> | null> | undefined,
+): number {
+  let count = 0;
+  for (const { rec, lineStart } of snap.records) {
+    if (lineStart < minOffset || !isExplicitUserInput(rec)) continue;
+    const rawContent = resolveMatchedUserInputRawContent(rec, isCompact, fullUserInputsByStep);
+    if (rawContent === undefined) continue;
+    const unwrapped = unwrapAntigravityUserInput(rawContent).replace(/\r\n?/g, '\n');
+    if (unwrapped === expected) count += 1;
+  }
+  return count;
+}
+
+/**
+ * Paired answered-turn proof on the same stat-bounded snapshot pair.
+ * Used in default `replyDelivery: 'send'` mode to detect when `agy` internally
+ * retried after a native log 429 and completed the turn with a final answer
+ * without issuing a new `HandleUserInput`.
+ *
+ * Requires an explicit `writeBoundary` (fail-closed when absent or unmappable)
+ * and, when `minAnsweredAtMs` is supplied, requires the answering `PLANNER_RESPONSE`
+ * timestamp to be at or after the refusal timestamp so pre-429 responses or
+ * older repeated prompts can never retire a genuine new refusal.
+ */
+export function antigravityTurnAnsweredInTranscript(
+  transcriptPath: string,
+  writtenInput: string,
+  opts?: AntigravityAnsweredTurnOptions,
+): boolean {
+  const proof = readPairedCurrentUserInput(
+    transcriptPath,
+    writtenInput,
+    opts?.writeBoundary,
+    opts,
+  );
+  if (!proof) return false;
+  const { full, compact, matched } = proof;
+
+  if (hasPendingTasksInSnapshot(full) || hasPendingTasksInSnapshot(compact)) return false;
+
+  const minAnsweredAtMs = opts?.minAnsweredAtMs;
+  const isAnsweredTail = (records: readonly ParsedTranscriptRecord[], userIdx: number): boolean => {
+    let busy = true;
+    let answered = false;
+    let finalAnswerTime: { ms: number; wholeSecond: boolean } | undefined;
+    for (let i = userIdx + 1; i < records.length; i++) {
+      const rec = records[i]!.rec;
+      const type = rec.type;
+      if (type === 'CHECKPOINT' || type === 'TASK_NOTIFICATION') continue;
+      if (type === 'PLANNER_RESPONSE') {
+        if (Array.isArray(rec.tool_calls) && rec.tool_calls.length > 0) {
+          busy = true;
+          answered = false;
+          finalAnswerTime = undefined;
+          continue;
+        }
+        const content = typeof rec.content === 'string' ? rec.content.trim() : '';
+        if (content.length > 0 && (rec.status === undefined || rec.status === 'DONE')) {
+          busy = false;
+          answered = true;
+          finalAnswerTime = parseAnswerRecordTimeMs(rec);
+        }
+        continue;
+      }
+      if (type === 'GENERIC') {
+        busy = true;
+        answered = false;
+        finalAnswerTime = undefined;
+        continue;
+      }
+      if (type === 'ERROR_MESSAGE' || type === 'ERROR' || type === 'SYSTEM_MESSAGE' || type === 'USER_INPUT') {
+        busy = false;
+        answered = false;
+        finalAnswerTime = undefined;
+        continue;
+      }
+    }
+    if (busy || !answered) return false;
+    if (minAnsweredAtMs !== undefined) {
+      if (!finalAnswerTime) return false;
+      const floorMs = finalAnswerTime.wholeSecond
+        ? Math.floor(minAnsweredAtMs / 1000) * 1000
+        : minAnsweredAtMs;
+      if (finalAnswerTime.ms < floorMs) return false;
+    }
+    return true;
+  };
+
+  return isAnsweredTail(full.records, matched.fullIdx)
+    && isAnsweredTail(compact.records, matched.compactIdx);
+}
+
+function recordStepId(rec: Record<string, unknown>): string | undefined {
+  return Number.isInteger(rec.step_index) && typeof rec.type === 'string'
+    ? `${rec.step_index}:${rec.type}`
+    : undefined;
+}
+
+function mapMinByteOffsetInSnapshots(
+  candidate: Pick<AntigravityCompletedTurnCandidate, 'minByteOffset' | 'sampledTranscriptPath'>,
+  target: ParsedTranscriptSnapshot,
+  sibling: ParsedTranscriptSnapshot,
+): number | undefined | null {
+  if (candidate.minByteOffset === undefined) return undefined;
+  const sampled = candidate.sampledTranscriptPath;
+  if (!sampled || sampled === target.path) {
+    if (target.windowStart > 0 && target.windowStart >= candidate.minByteOffset) return null;
+    return candidate.minByteOffset;
+  }
+  if (sampled === sibling.path) {
+    if (candidate.minByteOffset === 0) return 0;
+    // Stay strictly inside the verified stat-bounded snapshot pair (zero post-snapshot disk re-opens).
+    if (!sibling.isWholeFile || !target.isWholeFile) return null;
+    if (sibling.meta.size < candidate.minByteOffset) return null;
+    let count = 0;
+    for (const r of sibling.records) {
+      if (r.lineStart < candidate.minByteOffset) count += 1;
+      else break;
+    }
+    if (count === 0) return null;
+    if (target.records.length < count) return null;
+    const originS = recordStepId(sibling.records[0]!.rec);
+    const originT = recordStepId(target.records[0]!.rec);
+    const boundaryS = recordStepId(sibling.records[count - 1]!.rec);
+    const boundaryT = recordStepId(target.records[count - 1]!.rec);
+    if (!originS || originS !== originT || !boundaryS || boundaryS !== boundaryT) return null;
+    return target.records[count - 1]!.lineEnd;
+  }
+  return null;
+}
+
+function evaluateCompletedTurnsInSnapshot(
+  snap: ParsedTranscriptSnapshot,
+  sibling: ParsedTranscriptSnapshot,
+  candidates: readonly AntigravityCompletedTurnCandidate[],
+  isCompact: boolean,
+): { busy: boolean; completed: Set<string>; offsetUnmappable: boolean } {
+  const candidateIds = new Set<string>();
+  const hashToCandidates = new Map<string, Array<{
+    turnId: string;
+    minByteOffset?: number;
+    skipPriorMatches: number;
+  }>>();
+  let offsetUnmappable = false;
+
+  for (const candidate of candidates) {
+    if (!candidate.turnId) continue;
+    candidateIds.add(candidate.turnId);
+    const textSha256 = candidate.submittedTextSha256
+      ?? (candidate.submittedText ? hashAntigravitySubmittedText(candidate.submittedText) : undefined);
+    if (textSha256) {
+      const effectiveMinOffset = mapMinByteOffsetInSnapshots(candidate, snap, sibling);
+      if (effectiveMinOffset === null) {
+        offsetUnmappable = true;
+        continue;
+      }
+      const entry = {
+        turnId: candidate.turnId,
+        minByteOffset: effectiveMinOffset,
+        skipPriorMatches: Math.max(0, candidate.skipPriorMatches ?? 0),
+      };
+      const list = hashToCandidates.get(textSha256);
+      if (list) {
+        if (!list.some(item => item.turnId === candidate.turnId)) list.push(entry);
+      } else {
+        hashToCandidates.set(textSha256, [entry]);
+      }
+    }
+  }
+
+  const fullUserInputsByStep = isCompact ? buildFullUserInputStepIndex(sibling) : undefined;
+
+  let busy = false;
+  const pending = new Set<string>();
+  const completed = new Set<string>();
+  const plainTextSeenCounts = new Map<string, number>();
+  const plainTextClaimed = new Set<string>();
+
+  for (const { rec, lineStart } of snap.records) {
+    const type = rec.type;
+    if (type === 'USER_INPUT') {
+      if (rec.source !== undefined && rec.source !== 'USER_EXPLICIT') continue;
+      busy = true;
+      const rawContent = resolveMatchedUserInputRawContent(rec, isCompact, fullUserInputsByStep);
+      if (rawContent === undefined) continue;
+      const unwrapped = unwrapAntigravityUserInput(rawContent).replace(/\r\n?/g, '\n');
+      const matched: string[] = [];
+      const locId = extractBotmuxMessageLocationId(unwrapped);
+      if (locId && candidateIds.has(locId)) {
+        matched.push(locId);
+      }
+      if (hashToCandidates.size > 0) {
+        const byHash = hashToCandidates.get(hashAntigravitySubmittedText(unwrapped));
+        if (byHash) {
+          let claimedThisOccurrence = false;
+          for (const entry of byHash) {
+            if (locId && locId !== entry.turnId) continue;
+            if (entry.minByteOffset !== undefined && lineStart < entry.minByteOffset) continue;
+            const seen = (plainTextSeenCounts.get(entry.turnId) ?? 0) + 1;
+            plainTextSeenCounts.set(entry.turnId, seen);
+            if (claimedThisOccurrence || plainTextClaimed.has(entry.turnId)) continue;
+            if (seen <= entry.skipPriorMatches) continue;
+            plainTextClaimed.add(entry.turnId);
+            claimedThisOccurrence = true;
+            if (!matched.includes(entry.turnId)) matched.push(entry.turnId);
+          }
+        }
+      }
+      for (const turnId of matched) {
+        completed.delete(turnId);
+        pending.add(turnId);
+      }
+      continue;
+    }
+    if (type === 'PLANNER_RESPONSE') {
+      if (Array.isArray(rec.tool_calls) && rec.tool_calls.length > 0) {
+        busy = true;
+        continue;
+      }
+      const content = typeof rec.content === 'string' ? rec.content.trim() : '';
+      if (content.length > 0 && (rec.status === undefined || rec.status === 'DONE')) {
+        busy = false;
+        for (const turnId of pending) completed.add(turnId);
+        pending.clear();
+      }
+      continue;
+    }
+    if (type === 'GENERIC') {
+      busy = true;
+      continue;
+    }
+    if (type === 'ERROR_MESSAGE' || type === 'ERROR') {
+      busy = false;
+      continue;
+    }
+    if (type === 'SYSTEM_MESSAGE') {
+      if (/cancell?ed|interrupted|aborted/i.test(String(rec.content ?? ''))) {
+        busy = false;
+      }
+      continue;
+    }
+  }
+
+  return { busy, completed: busy ? new Set() : completed, offsetUnmappable };
+}
+
+export interface PairedCompletedTurnsResult {
+  readonly completed: Set<string>;
+  readonly pendingSibling: boolean;
+  readonly reason?: PairedSnapshotFailureReason | 'sibling-skew';
+}
+
+/**
+ * Paired folded-turn completion proof evaluated entirely in memory over ONE
+ * stat-bounded stability-verified `(full, compact)` snapshot pair.
+ *
+ * Returns `pendingSibling: true` whenever one sibling is transiently missing,
+ * incomplete, unstable, or lagging behind the other so callers can re-reconcile
+ * once the sibling flushes without prematurely transferring authority.
+ */
+export function findCompletedAntigravityTurnIdsPaired(
+  transcriptPath: string,
+  candidates: readonly AntigravityCompletedTurnCandidate[],
+  testHooks?: Pick<ReadPairedSnapshotsOptions, 'onAfterReadForTest' | 'onAfterFirstSiblingForTest'>,
+): PairedCompletedTurnsResult {
+  if (candidates.length === 0) {
+    return { completed: new Set(), pendingSibling: false };
+  }
+  if (!transcriptPath) {
+    return { completed: new Set(), pendingSibling: true, reason: 'sibling-missing' };
+  }
+
+  const base = basename(transcriptPath);
+  const isNativePair = base === COMPACT_TRANSCRIPT_NAME || base === FULL_TRANSCRIPT_NAME;
+  const compactPath = isNativePair
+    ? (base === COMPACT_TRANSCRIPT_NAME ? transcriptPath : antigravityCompactSiblingPath(transcriptPath)!)
+    : transcriptPath;
+  const fullPath = isNativePair
+    ? (base === FULL_TRANSCRIPT_NAME ? transcriptPath : antigravityFullSiblingPath(transcriptPath)!)
+    : transcriptPath;
+
+  const candidateIds = new Set<string>();
+  const candidateHashes = new Set<string>();
+  const earliestOffsetByPath = new Map<string, number>();
+  let needsCrossSiblingWholeFile = false;
+
+  const recordMinOffset = (pathKey: string, offset: number): void => {
+    const existing = earliestOffsetByPath.get(pathKey);
+    earliestOffsetByPath.set(pathKey, existing === undefined ? offset : Math.min(existing, offset));
+  };
+
+  for (const c of candidates) {
+    if (!c.turnId) continue;
+    candidateIds.add(c.turnId);
+    const hash = c.submittedTextSha256
+      ?? (c.submittedText ? hashAntigravitySubmittedText(c.submittedText) : undefined);
+    if (hash) candidateHashes.add(hash);
+    if (c.minByteOffset !== undefined) {
+      if (c.minByteOffset === 0) {
+        if (!c.sampledTranscriptPath || c.sampledTranscriptPath === compactPath || c.sampledTranscriptPath === fullPath) {
+          recordMinOffset(compactPath, 0);
+          recordMinOffset(fullPath, 0);
+        }
+      } else {
+        const targetPath = c.sampledTranscriptPath ?? transcriptPath;
+        recordMinOffset(targetPath, c.minByteOffset);
+        if (isNativePair && hash && (targetPath === compactPath || targetPath === fullPath)) {
+          needsCrossSiblingWholeFile = true;
+        }
+      }
+    }
+  }
+
+  const pair = readPairedAntigravitySnapshots(transcriptPath, {
+    initialTailBytes: COMPLETED_TURN_INITIAL_TAIL_BYTES,
+    maxTailBytes: PAIRED_COMPLETION_PROVENANCE_MAX_BYTES,
+    isSufficient: (records, windowStart, snapPath, compactSibling) => {
+      if (windowStart > 0 && records.some(r => isTaskResultRecord(r.rec))) return false;
+      if (!records.some(r => isExplicitUserInput(r.rec))) return false;
+      if (needsCrossSiblingWholeFile && windowStart > 0) return false;
+      const targetMinOffset = earliestOffsetByPath.get(snapPath);
+      if (targetMinOffset !== undefined && windowStart > 0 && windowStart >= targetMinOffset) {
+        return false;
+      }
+      // If compact sibling already observed a candidate at an earlier step_index than
+      // full's current window, keep widening full up to 64 MiB so >4 MiB full logs
+      // never split from compact with a false sibling-skew.
+      if (compactSibling && windowStart > 0 && records.length > 0) {
+        const earliestFullStep = records.find(r => Number.isInteger(r.rec.step_index))?.rec.step_index as number | undefined;
+        if (earliestFullStep !== undefined) {
+          for (const r of compactSibling.records) {
+            if (!isExplicitUserInput(r.rec) || !Number.isInteger(r.rec.step_index)) continue;
+            const step = r.rec.step_index as number;
+            if (step < earliestFullStep) {
+              const content = typeof r.rec.content === 'string' ? r.rec.content : '';
+              const unwrapped = unwrapAntigravityUserInput(content).replace(/\r\n?/g, '\n');
+              const locId = extractBotmuxMessageLocationId(unwrapped);
+              if (
+                (locId && candidateIds.has(locId))
+                || (candidateHashes.size > 0 && (hasTruncatedContent(r.rec) || candidateHashes.has(hashAntigravitySubmittedText(unwrapped))))
+              ) {
+                return false;
+              }
+            }
+          }
+        }
+      }
+      // Within the 4 MiB completion window, expand further if not all explicit message_location
+      // or plain-text hash candidates were observed yet.
+      if (windowStart > 0 && records.length > 0) {
+        const windowSize = records[records.length - 1]!.lineEnd - windowStart;
+        if (windowSize < COMPLETED_TURN_MAX_TAIL_BYTES) {
+          const seenIds = new Set<string>();
+          const seenHashes = new Set<string>();
+          for (const r of records) {
+            if (!isExplicitUserInput(r.rec) || typeof r.rec.content !== 'string') continue;
+            const unwrapped = unwrapAntigravityUserInput(r.rec.content).replace(/\r\n?/g, '\n');
+            const locId = extractBotmuxMessageLocationId(unwrapped);
+            if (locId && candidateIds.has(locId)) seenIds.add(locId);
+            if (candidateHashes.size > 0) {
+              const h = hashAntigravitySubmittedText(unwrapped);
+              if (candidateHashes.has(h)) seenHashes.add(h);
+            }
+          }
+          if (seenIds.size + seenHashes.size < candidateIds.size) return false;
+        }
+      }
+      return true;
+    },
+    ...testHooks,
+  });
+
+  if (!pair.ok) {
+    return { completed: new Set(), pendingSibling: pair.pendingSibling, reason: pair.reason };
+  }
+
+  const pendingFull = hasPendingTasksInSnapshot(pair.full);
+  const pendingCompact = hasPendingTasksInSnapshot(pair.compact);
+  const fullRes = evaluateCompletedTurnsInSnapshot(pair.full, pair.compact, candidates, false);
+  const compactRes = evaluateCompletedTurnsInSnapshot(pair.compact, pair.full, candidates, true);
+
+  if (pendingFull || pendingCompact || fullRes.busy || compactRes.busy) {
+    const skew = pendingFull !== pendingCompact || fullRes.busy !== compactRes.busy;
+    return {
+      completed: new Set(),
+      pendingSibling: skew,
+      ...(skew ? { reason: 'sibling-skew' as const } : {}),
+    };
+  }
+
+  const completed = new Set<string>();
+  for (const turnId of fullRes.completed) {
+    if (compactRes.completed.has(turnId)) completed.add(turnId);
+  }
+  const skew = fullRes.completed.size !== completed.size
+    || compactRes.completed.size !== completed.size
+    || (fullRes.offsetUnmappable || compactRes.offsetUnmappable);
+  return {
+    completed,
+    pendingSibling: skew,
+    ...(skew ? { reason: fullRes.offsetUnmappable || compactRes.offsetUnmappable ? 'offset-unmappable' : 'sibling-skew' } : {}),
+  };
 }

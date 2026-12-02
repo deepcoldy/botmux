@@ -61,6 +61,8 @@ export const CLI_ID_CHOICES: Record<string, CliId> = {
   '33': 'codem',
   '34': 'zcode',
   '35': 'doubao',
+  '36': 'nca',
+  '37': 'atomcode',
 };
 
 const VALID_CLI_IDS: ReadonlySet<string> = new Set(Object.values(CLI_ID_CHOICES));
@@ -244,6 +246,10 @@ export interface BotConfigEditInput {
    *   - '' / '-' → 清空（回到默认 ON）
    */
   showInTeam?: string;
+  /** 飞书开放平台预判卡审批时草稿态自动二分避开需审权限（默认 ON；仅 false 落盘）。 */
+  autoAvoidApproval?: string;
+  /** AI 在后台盯长任务时将等待进展收进折叠区（默认 OFF；仅 true 落盘）。 */
+  foldBackgroundUpdates?: string;
   /** UI 语言：zh 或 en；'-' 或 null 清空。 */
   lang?: string | null;
 }
@@ -343,6 +349,10 @@ export function assertUniqueBotProcessNames(
     if (reserved.has(name)) {
       throw new Error(`进程名 "${name}" 是保留名, 请改用其他 "name" 值.`);
     }
+    const pluginPrefix = `${prefix}-plugin-`;
+    if (name.startsWith(pluginPrefix)) {
+      throw new Error(`进程名 "${name}" 使用了插件 service 保留前缀 "${pluginPrefix}", 请改 "name" 避免使用该前缀.`);
+    }
     const firstIndex = seen.get(name);
     if (firstIndex !== undefined) {
       throw new Error(
@@ -402,7 +412,7 @@ function applyOptionalBoolean(
 
 export function parseBotSelection(
   input: string,
-  bots: Array<{ larkAppId?: string; name?: unknown }>,
+  bots: Array<{ larkAppId?: string; name?: unknown; displayName?: unknown }>,
 ): number | undefined {
   const raw = input.trim();
   if (!raw) return undefined;
@@ -424,7 +434,10 @@ export function parseBotSelection(
   if (byConfiguredName >= 0) return byConfiguredName;
 
   const byProcessName = bots.findIndex((b, i) => botProcessName(b, i) === raw);
-  return byProcessName >= 0 ? byProcessName : undefined;
+  if (byProcessName >= 0) return byProcessName;
+  const displayed = bots.map((bot, index) => ({ bot, index }))
+    .filter(({ bot }) => typeof bot.displayName === 'string' && bot.displayName.trim() === raw);
+  return displayed.length === 1 ? displayed[0]!.index : undefined;
 }
 
 /**
@@ -470,6 +483,7 @@ export const CLONE_EXCLUDED_KEYS = [
   'activationStarting',
   'activationCommitted',
   'extraScopesFile',
+  'approvalDeferredScopes',
 ] as const;
 
 /**
@@ -483,6 +497,7 @@ export const CLONE_IDENTITY_KEYS = [
   'brand',
   'allowedUsers',
   'ownerOpenId',
+  'ownerUnionId',
 ] as const;
 
 const CLONE_LAUNCH_MODE_KEYS = [
@@ -559,7 +574,13 @@ export function applyBotConfigEdits<T extends Record<string, any>>(
   const out: Record<string, any> = { ...bot };
 
   const appId = trimmed(input.larkAppId);
-  if (appId) out.larkAppId = appId;
+  if (appId) {
+    if (appId !== bot.larkAppId) {
+      // approvalDeferredScopes 是原飞书应用的权限审批记录，换绑新应用后不得继承。
+      delete out.approvalDeferredScopes;
+    }
+    out.larkAppId = appId;
+  }
 
   const name = normalizeBotProcessName(input.name);
   if (input.name !== undefined) {
@@ -680,8 +701,8 @@ export function applyBotConfigEdits<T extends Record<string, any>>(
     if (backendType === '-') {
       delete out.backendType;
     } else if (backendType) {
-      if (backendType !== 'pty' && backendType !== 'tmux' && backendType !== 'herdr' && backendType !== 'zellij' && backendType !== 'zmx' && backendType !== 'riff' && backendType !== 'mojo' && backendType !== 'remote-runner') {
-        throw new Error(`backendType must be "pty", "tmux", "herdr", "zellij", "zmx", "riff", "mojo", or "remote-runner": ${backendType}`);
+      if (backendType !== 'pty' && backendType !== 'tmux' && backendType !== 'herdr' && backendType !== 'zellij' && backendType !== 'zmx' && backendType !== 'hc' && backendType !== 'riff' && backendType !== 'mojo' && backendType !== 'remote-runner') {
+        throw new Error(`backendType must be "pty", "tmux", "herdr", "zellij", "zmx", "hc", "riff", "mojo", or "remote-runner": ${backendType}`);
       }
       out.backendType = backendType;
     }
@@ -717,6 +738,10 @@ export function applyBotConfigEdits<T extends Record<string, any>>(
 
   // 平台团队展示默认 ON → 只把显式 false 落盘。
   applyOptionalBoolean(out, 'showInTeam', input.showInTeam, true);
+  // 开放平台卡审批自动避开默认 ON → 只把显式 false 落盘。
+  applyOptionalBoolean(out, 'autoAvoidApproval', input.autoAvoidApproval, true);
+  // 折叠后台等待进展默认 OFF → 只把显式 true 落盘。
+  applyOptionalBoolean(out, 'foldBackgroundUpdates', input.foldBackgroundUpdates, false);
 
   if (input.lang !== undefined) {
     if (input.lang === null || input.lang.trim() === '-') {

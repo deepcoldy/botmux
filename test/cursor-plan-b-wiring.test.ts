@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import { hasStructuredBridgeTurnTerminal } from '../src/services/turn-terminal-capability.js';
 
 // Source-level wiring for plan B (#932) ON TOP of #2009's footer-aware drain
 // and baseline. #2009 already guarantees attach never needs to wait on an
@@ -32,19 +33,21 @@ describe('cursor plan B worker wiring (on #2009)', () => {
   it('poller refreshes queued leases while busy (non-adopt) with a hard since-mark cap', () => {
     const tickStart = source.indexOf("if (structuredBridgeIs('cursor')) {", source.indexOf('function codexBridgeStartTimer'));
     const tickBody = source.slice(tickStart, source.indexOf("if (isPromptReady) emitReadyCodexTurns();", tickStart));
-    // Refreshes EVERY queued head (argv confirmed first turn + successors).
-    expect(tickBody).toContain('codexBridgeQueue.refreshUnstartedHeadAttributionLease(Date.now(), CURSOR_BUSY_REFRESH_MAX_MS)');
+    // Refreshes EVERY queued head (argv confirmed first turn + successors),
+    // BEFORE codexBridgeIngest()'s own prune runs.
+    const refreshAt = tickBody.indexOf('codexBridgeQueue.refreshUnstartedHeadAttributionLease(Date.now(), CURSOR_BUSY_REFRESH_MAX_MS)');
+    const ingestAt = tickBody.indexOf('codexBridgeIngest()');
+    expect(refreshAt).toBeGreaterThanOrEqual(0);
+    expect(ingestAt).toBeGreaterThan(refreshAt);
     // Only while the CLI is busy and not in adopt mode.
     expect(tickBody).toContain('!isPromptReady && !lastInitConfig?.adoptMode');
-    expect(source).toContain('const CURSOR_BUSY_REFRESH_MAX_MS = 120_000;');
   });
 
-  // 源码结构护栏(K3)：兜底链路埋在 worker.ts 闭包无行为入口，钉住源码不变量（理由见 describe 上方总注）。
-  it('codexBridgeFallbackActive suppresses cursor under the scratch COW sandbox for non-adopt spawns', () => {
-    const body = functionSlice('codexBridgeFallbackActive', 'isExistingAppServerSharedBridge');
-    expect(body).toContain("lastInitConfig?.cliId === 'cursor'");
-    expect(body).toContain("lastInitConfig?.adoptMode !== true");
-    expect(body).toContain("lastResolvedSandboxMode === 'scratch'");
+  // scratch 判定已抽成可导出的纯函数，直接验证行为而非读取实现文本。
+  it('structured bridge capability suppresses cursor under the scratch COW sandbox for non-adopt spawns', () => {
+    expect(hasStructuredBridgeTurnTerminal({ cliId: 'cursor', scratch: true, adoptMode: false })).toBe(false);
+    expect(hasStructuredBridgeTurnTerminal({ cliId: 'cursor', scratch: true, adoptMode: true })).toBe(true);
+    expect(hasStructuredBridgeTurnTerminal({ cliId: 'cursor', scratch: false, adoptMode: false })).toBe(true);
   });
 
   // 源码结构护栏(K3)：兜底链路埋在 worker.ts 闭包无行为入口，钉住源码不变量（理由见 describe 上方总注）。

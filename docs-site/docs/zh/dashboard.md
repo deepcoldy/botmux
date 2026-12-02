@@ -382,7 +382,7 @@ Content-Type: application/json
 
 | 字段 | 含义 |
 |------|------|
-| `backendType` | 最近一次启动时用的后端（`pty` / `tmux` / `herdr` / `zellij` / `zmx`），可用于筛选和展示；冷恢复后可能随配置变化 |
+| `backendType` | 最近一次启动时用的后端（`pty` / `tmux` / `herdr` / `zellij` / `zmx` / `hc`），可用于筛选和展示；冷恢复后可能随配置变化 |
 | `backendSessionName` | 只有受管的持久后端会话才有，目前规则是 `bmx-<sessionId 前 8 位>`。PTY 会话、adopt 会话和部分老数据没有。它只是定位信息，**不代表进程或 socket 还活着** |
 | `titleUpdatedAt` | 标题最后更新时间（ISO-8601） |
 | `titleSource` | 标题来源：`initial` / `user` / `agent` / `cli` / `dashboard` / `system`。只用于展示和调试，**不能当作身份或审计依据** |
@@ -410,3 +410,9 @@ Content-Type: application/json
 Dashboard 是独立进程 `botmux-dashboard`，由内置 supervisor 托管，和 daemon 一起启动、一起停止。
 
 每个 daemon 只在 `127.0.0.1` 上开放内部接口，Dashboard 进程负责转发请求并做签名校验。签名密钥存在 `~/.botmux/.dashboard-secret`（权限 0600），只在 daemon 和 Dashboard 之间使用，**不会发给浏览器**；浏览器那边用的是上文的登录 token。
+
+## 任务等待原因
+
+会话表格和看板会显示已经观察到的等待原因，例如等待主机资源、上一轮结束、CLI 启动、工具完成或你的选择。飞书流式卡片同时提供下一步提示，隐藏终端输出时也能看到。
+
+“已等待至少 N 秒”从本轮首次观察到当前原因开始计算；原因切换或任务恢复后重新计时。待激活与资源等待分别显示，缺少可靠信号时不会推断模型阶段或故障。

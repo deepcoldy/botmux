@@ -14,7 +14,7 @@ function fixture(files: Record<string, string>) {
   temporary.push(dir);
   mkdirSync(join(dir, 'scripts'));
   mkdirSync(join(dir, 'test/helpers'), { recursive: true });
-  for (const file of ['run-bun-tests.mjs', 'bun-test-shards.mjs', 'duration-shards.mjs', 'test-concurrency.mjs', 'merge-bun-test-timings.mjs']) {
+  for (const file of ['run-bun-tests.mjs', 'bun-test-shards.mjs', 'duration-shards.mjs', 'test-concurrency.mjs', 'merge-bun-test-timings.mjs', 'test-process-reaper.mjs']) {
     copyFileSync(join(ROOT, 'scripts', file), join(dir, 'scripts', file));
   }
   copyFileSync(join(ROOT, 'test/helpers/bun-leg-selectors.ts'), join(dir, 'test/helpers/bun-leg-selectors.ts'));
@@ -150,6 +150,19 @@ describe('real Bun runner shard execution', () => {
     const result = await launch(dir, [artifactDir, '--shards=1', `--output=${output}`], 'merge-bun-test-timings.mjs').completed;
     expect(result.code, result.output).toBe(1);
     expect(existsSync(output)).toBe(false);
+  });
+
+  it('fails closed when an explicit --files-from target is deferred/absent instead of silently skipping it (R3 guard-eligibility hole)', async () => {
+    const dir = fixture({
+      'test/pass.test.ts': passing,
+      'test/deferred.test.ts': "import { vi } from 'vitest'; vi." + "hoisted(); throw new Error('deferred must not run');",
+    });
+    const listFile = join(dir, 'targets.txt');
+    writeFileSync(listFile, 'test/pass.test.ts\ntest/deferred.test.ts\n');
+    const result = await launch(dir, ['--files-from', listFile]).completed;
+    expect(result.code, result.output).toBe(1);
+    expect(result.output).toContain('deferred or absent');
+    expect(result.output).toContain('test/deferred.test.ts');
   });
 
   it('invalidates old successful evidence before selector startup can fail', async () => {

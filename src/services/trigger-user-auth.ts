@@ -10,10 +10,11 @@
  *
  * A trigger-user call uses the credentials of the current message's sender, or
  * the call is refused with an authorization entry. There is no downgrade to a
- * bot or machine identity, and falling back to *another person's* login is
+ * bot or machine identity for writes, and falling back to *another person's* login is
  * never allowed — not even the owner's. That is what the feature exists to
- * remove, so there is deliberately no config value that asks for it (the old
- * `fallback` field is parsed and ignored).
+ * remove (the old `fallback` field is parsed and ignored). The opt-in ByteCloud
+ * broker mode separately allows catalogued reads with host credentials while
+ * preserving that actor-only rule for writes.
  *
  * Why no owner exception: the moment one exists, "whose permissions ran this?"
  * loses its single answer, and every credential lookup grows a branch. Those
@@ -27,6 +28,7 @@
  * here: the CLI itself declares it.
  */
 import type { SandboxMode } from '../adapters/cli/sandbox-mode.js';
+import { parseBytedcliOperationPolicy, type BytedcliOperationPolicy } from '../core/bytedcli-operation-policy-config.js';
 
 /** Tools whose credentials botmux can inject per person. */
 export const TRIGGER_USER_AUTH_TOOLS = ['lark-cli', 'bytedcli'] as const;
@@ -40,11 +42,9 @@ export type IdentityRouteTool = typeof IDENTITY_ROUTE_TOOLS[number];
 /**
  * Where a person's credentials come from.
  *
- * - `auto` (default): ask the central platform first when this machine is
- *   bound to one; otherwise, or when the platform knows nothing about the
- *   person, fall back to the per-person HOME on this machine. A bound machine
- *   never STARTS a local device login on its own — the person is pointed at
- *   the platform, so one authorization serves every machine.
+ * - `auto` (default): use the central platform when this machine is bound.
+ *   Managed lark-cli first prefers an existing grant to the bot's own app.
+ *   An unbound machine uses the per-person local credentials.
  * - `platform`: platform only. An unbound machine, or an unreachable platform,
  *   refuses the call. For deployments that require central audit.
  * - `local`: today's behaviour — per-person HOME on this machine only, the
@@ -56,6 +56,13 @@ export type IdentityRouteTool = typeof IDENTITY_ROUTE_TOOLS[number];
  */
 export const TRIGGER_USER_AUTH_CREDENTIAL_SOURCES = ['auto', 'platform', 'local'] as const;
 export type TriggerUserAuthCredentialSource = typeof TRIGGER_USER_AUTH_CREDENTIAL_SOURCES[number];
+export type TriggerUserAuthCredentialSourceCapability = 'lark-user' | 'bytecloud';
+export type TriggerUserAuthCredentialSourceConfig =
+  | TriggerUserAuthCredentialSource
+  | Partial<Record<'default' | TriggerUserAuthCredentialSourceCapability, TriggerUserAuthCredentialSource>>;
+
+export const BYTECLOUD_EXECUTION_MODES = ['trigger-user', 'read-machine-write-actor'] as const;
+export type BytecloudExecutionMode = typeof BYTECLOUD_EXECUTION_MODES[number];
 
 /**
  * Per-bot capability switches. Each is either native (off: the CLI runs with
@@ -80,7 +87,13 @@ export interface TriggerUserAuthConfig {
   /** See {@link TRIGGER_USER_AUTH_CREDENTIAL_SOURCES}. The parser always fills
    *  it; it is optional on the type only so hand-built configs (tests, legacy
    *  callers) keep compiling — read it through {@link credentialSourceOf}. */
-  credentialSource?: TriggerUserAuthCredentialSource;
+  credentialSource?: TriggerUserAuthCredentialSourceConfig;
+  /** Absent retains the legacy whole-capability actor identity. The broker
+   * mode is effective only while ByteCloud and this policy are enabled. */
+  bytecloudExecution?: BytecloudExecutionMode;
+  /** Valid operation rules remain stored while disabled or in legacy modes.
+   * Only the enabled ByteCloud broker applies them. Explicit null clears. */
+  bytedcliOperationPolicy?: BytedcliOperationPolicy;
   /** The legacy `fallback` value as stored. Never acted on; it only keeps the
    *  background-job policy key of an unedited config what it was. */
   legacyFallback?: 'bot-identity' | 'none';
@@ -101,6 +114,7 @@ export interface TriggerUserAuthConfig {
    * prompts do not mention it.
    */
   allowSpeakerSwitch?: boolean;
+  allowOwnerActor?: boolean;
   /** Extra tools signed for a direct human's dispatch, or allowed to pass
    * through from an already verified delegation, into the exact listed chat
    * and target apps. They never govern this bot's own CLI calls. */
@@ -118,6 +132,7 @@ export interface TriggerUserAuthConfig {
    * of source.
    */
   gitHost?: string;
+  gitCommitIdentity?: boolean;
   /**
    * Optional second source for a Codebase JWT, used only when `bytedcli` cannot
    * produce one (missing, broken, mid-upgrade). Same reason as `gitHost` for
@@ -251,16 +266,9 @@ export function parseTriggerUserAuthConfig(raw: unknown): TriggerUserAuthConfig 
     throw new TriggerUserAuthConfigError('triggerUserAuth.tools must be an array');
   }
 
-  let credentialSource: TriggerUserAuthCredentialSource = 'auto';
-  if (rec.credentialSource !== undefined && rec.credentialSource !== null) {
-    if (!(TRIGGER_USER_AUTH_CREDENTIAL_SOURCES as readonly unknown[]).includes(rec.credentialSource)) {
-      throw new TriggerUserAuthConfigError(
-        `triggerUserAuth.credentialSource must be one of ${TRIGGER_USER_AUTH_CREDENTIAL_SOURCES.join(' | ')}`
-        + ` (got ${JSON.stringify(rec.credentialSource)})`,
-      );
-    }
-    credentialSource = rec.credentialSource as TriggerUserAuthCredentialSource;
-  }
+  const credentialSource = parseCredentialSource(rec.credentialSource);
+  const bytecloudExecution = parseBytecloudExecution(rec.bytecloudExecution);
+  const bytedcliOperationPolicy = parseBytedcliOperationPolicy(rec.bytedcliOperationPolicy);
 
   if (rec.delegateOnMention !== undefined && rec.delegateOnMention !== null
     && typeof rec.delegateOnMention !== 'boolean') {
@@ -271,7 +279,13 @@ export function parseTriggerUserAuthConfig(raw: unknown): TriggerUserAuthConfig 
     && typeof rec.allowSpeakerSwitch !== 'boolean') {
     throw new TriggerUserAuthConfigError('triggerUserAuth.allowSpeakerSwitch must be a boolean');
   }
+  if (rec.allowOwnerActor !== undefined && typeof rec.allowOwnerActor !== 'boolean') {
+    throw new TriggerUserAuthConfigError('triggerUserAuth.allowOwnerActor must be a boolean');
+  }
 
+  if (rec.gitCommitIdentity !== undefined && typeof rec.gitCommitIdentity !== 'boolean') {
+    throw new TriggerUserAuthConfigError('triggerUserAuth.gitCommitIdentity must be a boolean');
+  }
   const gitHost = optionalHost(rec.gitHost, 'triggerUserAuth.gitHost');
   const gitTokenExchangeUrl = optionalHttpsUrl(
     rec.gitTokenExchangeUrl,
@@ -279,34 +293,31 @@ export function parseTriggerUserAuthConfig(raw: unknown): TriggerUserAuthConfig 
   );
 
   let dispatchOnly: TriggerUserAuthConfig['dispatchOnly'];
-  // dispatchOnly only takes effect while the policy is enabled, so a disabled
-  // policy accepts and drops the field instead of validating it. Flipping
-  // `enabled` to false by hand is a natural kill switch; rejecting the load
-  // here would make that one bot's edit fail the whole bots.json and take
-  // every other bot in the file down on the next daemon start. Re-enabling
-  // re-runs this parser, so a malformed scope is still refused before it can
-  // ever govern a dispatch.
-  if (rec.dispatchOnly !== undefined && enabled) {
-    if (typeof rec.dispatchOnly !== 'object' || rec.dispatchOnly === null
-      || Array.isArray(rec.dispatchOnly)) {
-      throw new TriggerUserAuthConfigError('triggerUserAuth.dispatchOnly requires an object');
-    }
-    const entry = rec.dispatchOnly as Record<string, unknown>;
-    const identifiers = (key: 'targetAppIds' | 'chatIds', pattern: RegExp): string[] => {
-      const value = entry[key];
-      if (!Array.isArray(value) || value.length === 0 || value.some(id => typeof id !== 'string' || !pattern.test(id))) {
-        throw new TriggerUserAuthConfigError(`triggerUserAuth.dispatchOnly.${key} must contain valid IDs`);
+  // Disabled policies keep valid scopes for a reversible UI toggle. A malformed
+  // dormant scope still cannot prevent an emergency disable; enabling validates it.
+  if (rec.dispatchOnly !== undefined) {
+    try {
+      if (typeof rec.dispatchOnly !== 'object' || rec.dispatchOnly === null
+        || Array.isArray(rec.dispatchOnly)) {
+        throw new TriggerUserAuthConfigError('triggerUserAuth.dispatchOnly requires an object');
       }
-      return [...new Set(value as string[])];
-    };
-    if (!Array.isArray(entry.tools) || entry.tools.length === 0 || entry.tools.some(tool => !isTool(tool))) {
-      throw new TriggerUserAuthConfigError('triggerUserAuth.dispatchOnly.tools must contain supported tools');
-    }
-    dispatchOnly = {
-      tools: [...new Set(entry.tools as TriggerUserAuthTool[])],
-      targetAppIds: identifiers('targetAppIds', /^cli_[A-Za-z0-9_-]{1,128}$/),
-      chatIds: identifiers('chatIds', /^oc_[A-Za-z0-9_-]{1,128}$/),
-    };
+      const entry = rec.dispatchOnly as Record<string, unknown>;
+      const identifiers = (key: 'targetAppIds' | 'chatIds', pattern: RegExp): string[] => {
+        const value = entry[key];
+        if (!Array.isArray(value) || value.length === 0 || value.some(id => typeof id !== 'string' || !pattern.test(id))) {
+          throw new TriggerUserAuthConfigError(`triggerUserAuth.dispatchOnly.${key} must contain valid IDs`);
+        }
+        return [...new Set(value as string[])];
+      };
+      if (!Array.isArray(entry.tools) || entry.tools.length === 0 || entry.tools.some(tool => !isTool(tool))) {
+        throw new TriggerUserAuthConfigError('triggerUserAuth.dispatchOnly.tools must contain supported tools');
+      }
+      dispatchOnly = {
+        tools: [...new Set(entry.tools as TriggerUserAuthTool[])],
+        targetAppIds: identifiers('targetAppIds', /^cli_[A-Za-z0-9_-]{1,128}$/),
+        chatIds: identifiers('chatIds', /^oc_[A-Za-z0-9_-]{1,128}$/),
+      };
+    } catch (error) { if (enabled) throw error; }
   }
 
   return {
@@ -314,14 +325,26 @@ export function parseTriggerUserAuthConfig(raw: unknown): TriggerUserAuthConfig 
     tools,
     ...(capabilities ? { capabilities } : {}),
     credentialSource,
+    ...(bytecloudExecution !== undefined ? { bytecloudExecution } : {}),
+    ...(bytedcliOperationPolicy !== undefined ? { bytedcliOperationPolicy } : {}),
     ...(rec.fallback === 'none' || rec.fallback === 'bot-identity' ? { legacyFallback: rec.fallback } : {}),
     // Equal to the default → not stored.
     ...(rec.delegateOnMention === false ? { delegateOnMention: false } : {}),
     ...(rec.allowSpeakerSwitch === true ? { allowSpeakerSwitch: true } : {}),
+    ...(rec.allowOwnerActor === true ? { allowOwnerActor: true } : {}),
     ...(dispatchOnly ? { dispatchOnly } : {}),
+    ...(rec.gitCommitIdentity === true ? { gitCommitIdentity: true } : {}),
     ...(gitHost ? { gitHost } : {}),
     ...(gitTokenExchangeUrl ? { gitTokenExchangeUrl } : {}),
   };
+}
+
+function parseBytecloudExecution(value: unknown): BytecloudExecutionMode | undefined {
+  if (value === undefined) return undefined;
+  if (!(BYTECLOUD_EXECUTION_MODES as readonly unknown[]).includes(value)) {
+    throw new TriggerUserAuthConfigError('triggerUserAuth.bytecloudExecution must be trigger-user | read-machine-write-actor');
+  }
+  return value as BytecloudExecutionMode;
 }
 
 /** Restrict dispatch-only credentials to a direct human or an already verified
@@ -409,11 +432,41 @@ export function larkUserNative(config: Pick<TriggerUserAuthConfig, 'enabled' | '
   return config?.enabled === true && config.capabilities !== undefined && !capabilityOn(config, 'lark-user');
 }
 
-/** The effective credential source; absent means `auto`. */
+function isCredentialSource(value: unknown): value is TriggerUserAuthCredentialSource {
+  return (TRIGGER_USER_AUTH_CREDENTIAL_SOURCES as readonly unknown[]).includes(value);
+}
+
+function parseCredentialSource(raw: unknown): TriggerUserAuthCredentialSourceConfig {
+  if (raw == null) return 'auto';
+  if (isCredentialSource(raw)) return raw;
+  const field = 'triggerUserAuth.credentialSource';
+  const modes = TRIGGER_USER_AUTH_CREDENTIAL_SOURCES.join(' | ');
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new TriggerUserAuthConfigError(`${field} must be one of ${modes}, or a per-capability object`);
+  }
+  const keys = ['default', 'lark-user', 'bytecloud'] as const;
+  const entries = Object.keys(raw);
+  if (!entries.length) throw new TriggerUserAuthConfigError(`${field} must not be empty`);
+  const unknown = entries.find(key => !(keys as readonly string[]).includes(key));
+  if (unknown !== undefined) throw new TriggerUserAuthConfigError(`${field} has unknown key: ${unknown}`);
+  const result: Exclude<TriggerUserAuthCredentialSourceConfig, string> = {};
+  for (const key of keys) {
+    if (!Object.hasOwn(raw, key)) continue;
+    const value = (raw as Record<string, unknown>)[key];
+    if (!isCredentialSource(value)) throw new TriggerUserAuthConfigError(`${field}.${key} must be one of ${modes}`);
+    result[key] = value;
+  }
+  return result;
+}
+
+/** Without a capability, return the configured default for legacy callers. */
 export function credentialSourceOf(
   config: Pick<TriggerUserAuthConfig, 'credentialSource'> | null | undefined,
+  capability?: TriggerUserAuthCredentialSourceCapability,
 ): TriggerUserAuthCredentialSource {
-  return config?.credentialSource ?? 'auto';
+  const source = config?.credentialSource;
+  if (!source || typeof source === 'string') return source ?? 'auto';
+  return (capability ? source[capability] : undefined) ?? source.default ?? 'auto';
 }
 
 /** Whether this policy governs `tool` right now. */

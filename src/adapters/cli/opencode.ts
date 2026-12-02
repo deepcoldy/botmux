@@ -5,7 +5,7 @@ import { resolveCommand } from './registry.js';
 import { detectModelsViaExec } from './model-catalog-json.js';
 import { BOTMUX_SHELL_HINTS } from './shared-hints.js';
 import { wrapBracketedPaste } from './tui-input.js';
-import { TMUX_INITIAL_PROMPT_ARG_BUDGET, type CliAdapter, type PtyHandle, type ResumableSession } from './types.js';
+import { TMUX_INITIAL_PROMPT_ARG_BUDGET, type CliAdapter, type CliModelDetectionOptions, type PtyHandle, type ResumableSession } from './types.js';
 import { opencodeDbPath } from '../../services/opencode-paths.js';
 
 import { delay, scaleMs } from '../../utils/timing.js';
@@ -600,15 +600,11 @@ export function createOpenCodeLikeAdapter(pathOverride: string | undefined, runt
     },
 
     passesInitialPromptViaArgs: true,
-    // tmux `new-session` rejects launch command strings well below OS ARG_MAX
-    // (~12 KB ok, ~16 KB "command too long" on Linux + tmux 3.3a).  OpenCode
-    // bakes the full first-round prompt into `--prompt <content>`, so a long
-    // routing/role/user prompt blows the tmux limit before OpenCode starts.
-    // Budget set to 8 KB: the botmux routing envelope alone is ~5.8–6.2 KB
-    // (zh/en) for a typical new topic, so 8 KB keeps short user messages on
-    // the reliable `--prompt` cold-start path while leaving ~6 KB headroom
-    // below the measured tmux ceiling.  Over-limit prompts defer to the
-    // normal post-start input queue.
+    // OpenCode bakes the full first-round prompt into `--prompt <content>`.
+    // The 8 KB budget came from the old inline tmux launch, but tmux panes now
+    // load their full argv from a private pane-launch file, so that limit no
+    // longer binds. Keep the budget unchanged so short prompts retain the
+    // reliable cold-start path and longer prompts retain the post-start queue.
     maxInitialPromptArgBytes: TMUX_INITIAL_PROMPT_ARG_BUDGET,
     // OpenCode 只在"新会话"应用 --prompt，`-s` 续接时静默忽略（消息会丢）。
     // 置位后 worker 在 resume spawn 时把初始 prompt 转入常规输入队列。
@@ -737,8 +733,12 @@ export function createOpenCodeLikeAdapter(pathOverride: string | undefined, runt
     // 展示元数据，见 parseModelList）。仅 dashboard 在用户选中该 CLI 时按需调用，
     // 不在 daemon/worker 启动路径上；任何异常（spawn 失败/超时/输出为空）一律
     // fail-soft 返回 null，picker 回退到下面的 modelChoices。
-    async detectModels(): Promise<readonly string[] | null> {
-      return detectModelsViaExec(this.resolvedBin, runtime.modelListArgs, parseModelList);
+    // 命令始终按 login shell 解析（resolvedBin）。子进程环境默认沿用本进程；
+    // 只有调用方声明 isolatedEnv（为另行启动的 core 探测，如企微托管 core）
+    // 时才改用传入的 env。
+    async detectModels(options?: CliModelDetectionOptions): Promise<readonly string[] | null> {
+      const env = options?.isolatedEnv ? options.env : undefined;
+      return detectModelsViaExec(this.resolvedBin, runtime.modelListArgs, parseModelList, env);
     },
     // OpenCode model 通常 provider/name 形式（anthropic/claude-sonnet-4、openai/gpt-5），
     // 自由度高，候选只做引导，setup 时选 Other 自定义最常见。

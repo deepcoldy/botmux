@@ -1,3 +1,4 @@
+import { REPORT_RELAY_CONNECTOR_ID } from '../services/trigger-types.js';
 import { createHash } from 'node:crypto';
 import type { VcMeetingLiveManagedOrigin } from '../services/vc-meeting-send-policy.js';
 import { authorizeSessionScopedIpc } from './daemon-ipc-session-auth.js';
@@ -407,13 +408,21 @@ export function authorizeReportRelayFallbackPublication(
   };
 }
 
-/** Whether a registry miss should publish instead of failing: only when the
- * caller named the dispatch root. An implicit candidate miss is an ordinary
- * report, which the CLI places itself. */
-export function wantsReportRelayFallbackOnMissingTarget(raw: unknown): boolean {
+/** Whether a registry miss should publish the marked card instead of failing.
+ *
+ * The topic is a dispatch topic when the caller named the root (`--dispatch-root`,
+ * copied from a dispatch brief) OR the daemon holds a signed kickoff bound into
+ * this exact topic for this bot. The second leg makes an auto-inferred root
+ * behave exactly like a named one. A miss with neither is an ordinary topic
+ * (e.g. a same-topic handoff), which the CLI reports there itself. */
+export function wantsReportRelayFallbackOnMissingTarget(
+  raw: unknown,
+  evidence: { dispatchKickoffBound: boolean },
+): boolean {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
   const body = raw as Record<string, unknown>;
-  return body.relayFallback === 'publish' && body.explicitDispatchRoot === true;
+  return body.relayFallback === 'publish'
+    && (body.explicitDispatchRoot === true || evidence.dispatchKickoffBound);
 }
 
 export function buildRelayFallbackReportMarkdown(
@@ -467,14 +476,19 @@ export function resolveReportRelayFallbackTarget(input: {
   originalSession?: ReportSessionRelayTargetView;
   sessions: readonly ReportSessionRelayTargetView[];
 }): ReportSessionRelayFallbackDecision {
-  if (input.originalTarget.scope === 'thread') {
+  const original = input.originalSession;
+  const signedChatId = input.originalTarget.chatId;
+  const recordedChatId = original?.chatId;
+  const originalChatId = signedChatId ?? recordedChatId;
+  // 持久行可以补充旧绑定缺失的 scope/chat，但不能推翻已签字段；原会话实际是
+  // thread 时也不能借旧绑定缺少 scope 而落到同群 chat 会话。
+  if (input.originalTarget.scope === 'thread' || original?.scope === 'thread') {
     return {
       ok: false,
       error: 'fallback_scope_unsupported',
-      ...(input.originalTarget.chatId ? { originalChatId: input.originalTarget.chatId } : {}),
+      ...(originalChatId ? { originalChatId } : {}),
     };
   }
-  const original = input.originalSession;
   if (original && original.sessionId !== input.originalTarget.sessionId) {
     return { ok: false, error: 'fallback_not_applicable' };
   }
@@ -482,7 +496,6 @@ export function resolveReportRelayFallbackTarget(input: {
     return { ok: false, error: 'original_session_not_closed' };
   }
 
-  const originalChatId = original?.chatId ?? input.originalTarget.chatId;
   if (!originalChatId || !/^oc_[A-Za-z0-9_-]{1,128}$/.test(originalChatId)) {
     return { ok: false, error: 'original_chat_unproven' };
   }
@@ -547,7 +560,7 @@ export function buildOrchestratorReportTrigger(
     options,
     source: {
       type: 'ui',
-      connectorId: 'botmux-report',
+      connectorId: REPORT_RELAY_CONNECTOR_ID,
       requestId: meta.requestId,
       receivedAt: meta.receivedAt,
     },

@@ -311,6 +311,7 @@ describe('forkSession — frozen launch posture inheritance', () => {
       sandboxReadonlyPaths: ['/ro/here'],
       sandboxNetwork: false,
       sandboxNetworkPolicy: { version: 1, public: { mode: 'block' }, private: { mode: 'allowlist', rules: [{ cidr: '10.0.0.0/8' }] } },
+      sandboxWithholdBotSecret: true,
     });
     registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
 
@@ -325,6 +326,7 @@ describe('forkSession — frozen launch posture inheritance', () => {
     expect(child.sandboxNetwork).toBe(false);
     expect(child.sandboxNetworkPolicy).toEqual(src.session.sandboxNetworkPolicy);
     expect(child.sandboxNetworkPolicy).not.toBe(src.session.sandboxNetworkPolicy);
+    expect(child.sandboxWithholdBotSecret).toBe(true);
   });
 
   // ── childOwnerOpenId: an admin forking someone else's session is stamped as
@@ -472,6 +474,16 @@ describe('forkSession — frozen launch posture inheritance', () => {
     // …and it stays out of the persisted row.
     const child = vi.mocked(sessionStore.createSession).mock.results[0].value as Session;
     expect(child.model).toBeUndefined();
+  });
+
+  it('carries temporary capacity ownership to the child without aliasing the parent', async () => {
+    const src = makeSourceDs({}, { spawnModelOverride: 'gpt-5.6-terra',
+      codexCapacityOverride: { model: 'gpt-5.6-terra', previousSpawnModelOverride: 'trigger-model' } });
+    registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
+    expect((await callFork(src)).ok).toBe(true);
+    const [childDs] = forkWorkerSpy.mock.calls[0] as [DaemonSession];
+    expect(childDs.codexCapacityOverride).toEqual(src.codexCapacityOverride);
+    expect(childDs.codexCapacityOverride).not.toBe(src.codexCapacityOverride);
   });
 
   // ── The larkAppId gap codex caught: the persisted child row must carry the
@@ -979,6 +991,26 @@ describe('forkSession：等目标锁期间源会话变化', () => {
     });
     expect(res).toEqual({ ok: false, error: 'session_not_active' });
     expect(sessionStore.createSession).not.toHaveBeenCalled();
+  });
+
+  it.each(['native source changed', 'command withdrawn'] as const)('revalidates the queued fork at commit when the %s', async change => {
+    const src = makeSourceDs();
+    const registry = new Map([[sessionKey('om_source_root', 'cli_app_test'), src]]);
+    setActiveSessionsRegistry(registry);
+
+    const result = await forkSession(src.session.sessionId, 'oc_child', 'oc_child', 'group', 'chat', {
+      forkWorkerImpl: forkWorkerSpy as any,
+      expectedSourceCliSessionId: src.session.cliSessionId,
+      checkSourceMessage: async () => {
+        await Promise.resolve();
+        if (change === 'command withdrawn') return 'source_withdrawn';
+        src.session.cliSessionId = 'cli-replacement';
+      },
+    });
+
+    expect(result).toEqual({ ok: false, error: change === 'command withdrawn' ? 'source_withdrawn' : 'source_changed' });
+    expect(sessionStore.createSession).not.toHaveBeenCalled();
+    expect(forkWorkerSpy).not.toHaveBeenCalled();
   });
 });
 

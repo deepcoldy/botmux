@@ -1,18 +1,21 @@
 import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+import { BoundedLogFile } from '../src/utils/bounded-log-file.js';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
-import { existsSync, mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, truncateSync, statSync, rmSync, writeFileSync, mkdirSync, readFileSync, realpathSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { createEphemeralPool, buildGoalCommand, GOAL_COMMAND, spawnWorkerFactory, v3WorkerBackendType } from '../src/workflows/v3/ephemeral-pool.js';
+import { assertNotAssistantModeBot, createEphemeralPool, buildGoalCommand, GOAL_COMMAND, spawnWorkerFactory, v3WorkerBackendType } from '../src/workflows/v3/ephemeral-pool.js';
 import { config } from '../src/config.js';
 import { GOAL_COMMAND_OBJECTIVE, GOAL_ENV, isBotmuxGoalObjective, V3_NATIVE_GOAL_COMMAND_CLIS, type RunNodeRequest } from '../src/workflows/v3/contract.js';
 import { syntheticSessionUuid, type WorkerHandle, type WorkerProcessFactory, type WorkerSpawnOptions } from '../src/workflows/shared/worker-process.js';
 import { readV3AttemptWorkerFence } from '../src/workflows/v3/worker-fence.js';
 import { botToSnapshot, parseFrozenBotSnapshots } from '../src/workflows/v3/bot-resolve.js';
-import type { BotConfig } from '../src/bot-registry.js';
+import { getBot, loadBotConfigsCached, registerBot, __testOnly_resetBotRegistry, type BotConfig } from '../src/bot-registry.js';
 import { invalidateGlobalConfigCache } from '../src/global-config.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 
@@ -52,29 +55,20 @@ beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'wf-v3-pool-'));
   config.session.dataDir = join(dir, 'data');
   vi.stubEnv('SESSION_DATA_DIR', config.session.dataDir);
+  // Default-path nodes come from the run's bots.json, so the node bot that
+  // request() names must be configured there (tests may overwrite this file).
+  // Its profile differs from request()'s snapshot, so folder-trust seeding
+  // stays out of tests that do not exercise it.
+  const botsPath = join(dir, 'bots.json');
+  writeFileSync(botsPath, JSON.stringify([{ larkAppId: 'cli_app', larkAppSecret: 'test-only', cliId: 'claude-code',
+    cliConfigDir: join(dir, 'fixture-profile') }]));
+  vi.stubEnv('BOTS_CONFIG', botsPath);
 });
 
-afterEach(async () => {
+afterEach(() => {
   config.session.dataDir = originalDataDir;
   vi.unstubAllEnvs();
-  // The pool deliberately fire-and-forgets its diagnostic log writes
-  // (`void appendLine(...)` in ephemeral-pool.ts — each one mkdir+append into
-  // the attempt dir). A straggler landing after runNode resolves can RECREATE
-  // a directory the recursive delete just emptied, which rmSync's internal
-  // maxRetries never wins: they retry the same rmdir, they do not re-walk.
-  // An outer retry restarts the whole recursive walk from a fresh readdir, and
-  // the writers all finish within milliseconds, so a couple of spaced re-walks
-  // are deterministic where a single walk (however many inner retries) is not.
-  for (let attempt = 0; ; attempt++) {
-    try {
-      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-      break;
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (attempt >= 4 || (code !== 'ENOTEMPTY' && code !== 'EBUSY')) throw err;
-      await new Promise(r => setTimeout(r, 100));
-    }
-  }
+  rmSync(dir, { recursive: true, force: true });
 });
 
 // A v3 attempt runs on a SYNTHETIC session id with no persistent row, so
@@ -191,6 +185,92 @@ describe('v3WorkerBackendType', () => {
 });
 
 describe('v3 ephemeral pool', () => {
+  it.each(['stdout', 'stderr'] as const)('fails on a full %s log even after a claimed success', async (stream) => {
+    const worker = Object.assign(new ScriptedWorker(), { stdout: new PassThrough(), stderr: new PassThrough() });
+    const req = request();
+    const path = join(req.attemptDir, stream + '.log');
+    mkdirSync(req.attemptDir, { recursive: true });
+    writeFileSync(path, '');
+    truncateSync(path, 64_000_000);
+    const running = createEphemeralPool({ factory: factoryFor(worker), resolveLarkAppSecret: () => 'secret' }).runNode(req);
+    await worker.waitForInit();
+    worker.emitMessage({ type: 'claude_exit', code: 0, signal: null });
+    worker[stream].write('more');
+    worker.emitExit(0);
+    await expect(running).resolves.toMatchObject({ status: 'fail', error: { code: 'WORKFLOW_LOG_LIMIT' } });
+    expect(statSync(path).size).toBe(64_000_000);
+  });
+
+  it('counts pending stdout and stderr writes together when they share a log file', async () => {
+    const worker = Object.assign(new ScriptedWorker(), { stdout: new PassThrough(), stderr: new PassThrough() });
+    const req = request();
+    const path = join(req.attemptDir, 'combined.log');
+    mkdirSync(req.attemptDir, { recursive: true });
+    writeFileSync(path, '');
+    truncateSync(path, 64_000_000 - 2);
+    const pool = createEphemeralPool({ factory: factoryFor(worker), resolveLarkAppSecret: () => 'secret' });
+    const running = pool.runNode({ ...req, stdoutPath: path, stderrPath: path });
+    await worker.waitForInit();
+    worker.stdout.write('ab');
+    const closeAfterStdout = worker.closeRequests;
+    worker.stderr.write('cd');
+    const closeAfterStderr = worker.closeRequests;
+    worker.emitExit(0);
+    await expect(running).resolves.toMatchObject({ status: 'fail', error: { code: 'WORKFLOW_LOG_LIMIT' } });
+    expect(closeAfterStdout).toBe(0);
+    expect(closeAfterStderr).toBe(1);
+    expect(statSync(path).size).toBe(64_000_000);
+  });
+
+  it('rejects a custom diagnostic path that aliases the worker-owned replay before spawning', async () => {
+    const req = request();
+    mkdirSync(req.attemptDir, { recursive: true });
+    const stdoutPath = join(req.attemptDir, 'custom.log');
+    symlinkSync('pty.log', stdoutPath);
+    const factory = factoryFor(new ScriptedWorker());
+    const pool = createEphemeralPool({ factory, resolveLarkAppSecret: () => 'secret' });
+    await expect(pool.runNode({ ...req, stdoutPath })).rejects.toThrow(/pty.log/);
+    expect(factory.lastOpts).toBeUndefined();
+    expect(readV3AttemptWorkerFence(req.attemptDir, req)?.phase).toBe('closed_no_spawn');
+  });
+
+  it('requests worker close on oversized final output and preserves a user cancellation during shutdown', async () => {
+    const worker = new ScriptedWorker();
+    const ac = new AbortController();
+    const running = createEphemeralPool({ factory: factoryFor(worker), resolveLarkAppSecret: () => 'secret' })
+      .runNode({ ...request(), cancelSignal: ac.signal });
+    await worker.waitForInit();
+    worker.emitMessage({ type: 'final_output', content: 'x'.repeat(16_000_000), lastUuid: 'u', turnId: 't' });
+    const closeRequests = worker.closeRequests;
+    ac.abort('operator');
+    worker.emitExit(0);
+    await expect(running).resolves.toMatchObject({ status: 'cancelled', cancelReason: 'operator' });
+    expect(closeRequests).toBe(1);
+  });
+
+  it('propagates a terminal replay limit received during worker shutdown', async () => {
+    const worker = new ScriptedWorker();
+    const req = request();
+    const running = createEphemeralPool({ factory: factoryFor(worker), resolveLarkAppSecret: () => 'secret' }).runNode(req);
+    await worker.waitForInit();
+    worker.emitMessage({ type: 'claude_exit', code: 0, signal: null });
+    const path = join(req.attemptDir, 'pty.log');
+    writeFileSync(path, '');
+    truncateSync(path, 64_000_000);
+    const stamp = loadWorkerFunction('sessionEventMetadata', { workerSessionEventScope: worker.contractScope });
+    const append = loadWorkerFunction('appendWorkflowPtyLog', {
+      isWorkflowWorker: () => true, process: { env: { BOTMUX_WORKFLOW_PTY_LOG_PATH: path } },
+      workflowPtyLogStream: undefined, workflowPtyLogOpenFailed: false, BoundedLogFile, mkdirSync, dirname,
+      send: (event: unknown) => worker.emit('message', stamp(event)),
+    });
+    // PTY callbacks carry their runtime binding even while the worker is closing.
+    const scope = worker.contractScope!;
+    scope.run(scope.currentBinding()!, () => append('more'));
+    worker.emitExit(0);
+    await expect(running).resolves.toMatchObject({ status: 'fail', error: { code: 'WORKFLOW_LOG_LIMIT', message: 'pty.log exceeded the disk limit' } });
+    expect(statSync(path).size).toBe(64_000_000);
+  });
+
   it('does not inherit machine protected env names even when the workflow bot enables no matching plugin', async () => {
     vi.stubEnv('FIXTURE_SECRET', 'machine-secret');
     vi.stubEnv('FIXTURE_TOKEN', 'machine-token');
@@ -280,6 +360,401 @@ describe('v3 ephemeral pool', () => {
       await waitFor(() => worker.kills.includes('SIGTERM')); worker.emitExit(0);
       await expect(running).resolves.toMatchObject({ status: 'ok' });
     } finally { vi.unstubAllEnvs(); }
+  });
+
+  describe('live bot env resolution', () => {
+    beforeEach(() => { __testOnly_resetBotRegistry(); });
+    afterEach(() => { __testOnly_resetBotRegistry(); });
+
+    const configureBots = (bots: BotConfig[]) => {
+      const botsPath = join(dir, 'bots.json');
+      writeFileSync(botsPath, JSON.stringify(bots));
+      vi.stubEnv('BOTS_CONFIG', botsPath);
+    };
+
+    it('resolves an unregistered node bot from bots.json', async () => {
+      const hostBot: BotConfig = { larkAppId: 'cli_host', larkAppSecret: 'test-only', cliId: 'claude-code',
+        apiOnly: true, env: { MODEL_AUTH: 'host-sentinel' } };
+      registerBot(hostBot);
+      configureBots([hostBot, { larkAppId: 'cli_app', larkAppSecret: 'test-only', cliId: 'claude-code',
+        env: { MODEL_AUTH: 'node-sentinel' }, envUnset: ['WORKFLOW_DROP_ME'] }]);
+      expect(() => getBot('cli_app')).toThrow();
+      const worker = new ScriptedWorker();
+      const running = createEphemeralPool({ factory: factoryFor(worker), workerPath: '/tmp/worker.js',
+        resolveLarkAppSecret: () => 'secret' }).runNode(request());
+      try {
+        await worker.waitForInit();
+        expect(worker.init.env?.MODEL_AUTH).toBe('node-sentinel');
+        expect(worker.init.envUnset).toContain('WORKFLOW_DROP_ME');
+      } finally {
+        worker.emitExit(0);
+        await running;
+      }
+    });
+
+    it('keeps the hosted bot config ahead of bots.json', async () => {
+      const bot: BotConfig = { larkAppId: 'cli_app', larkAppSecret: 'test-only', cliId: 'claude-code',
+        apiOnly: true, env: { MODEL_AUTH: 'registered-sentinel' } };
+      registerBot(bot);
+      configureBots([{ ...bot, env: { MODEL_AUTH: 'file-sentinel' } }]);
+      const worker = new ScriptedWorker();
+      const running = createEphemeralPool({ factory: factoryFor(worker), workerPath: '/tmp/worker.js',
+        resolveLarkAppSecret: () => 'secret' }).runNode(request());
+      try {
+        await worker.waitForInit();
+        expect(worker.init.env?.MODEL_AUTH).toBe('registered-sentinel');
+      } finally {
+        worker.emitExit(0);
+        await running;
+      }
+    });
+
+    it('refuses an unregistered assistant-mode node bot before spawning', async () => {
+      configureBots([{ larkAppId: 'cli_app', larkAppSecret: 'test-only', cliId: 'claude-code', assistantMode: true }]);
+      const spawn = vi.fn((): WorkerHandle => { throw new Error('unexpected spawn'); });
+      await expect(createEphemeralPool({ factory: { spawn }, workerPath: '/tmp/worker.js',
+        resolveLarkAppSecret: () => 'secret' }).runNode(request())).rejects.toThrow();
+      expect(spawn).not.toHaveBeenCalled();
+    });
+
+    it('fails an unregistered node bot with the read error when bots.json turns invalid instead of starting without its env', async () => {
+      configureBots([{ larkAppId: 'cli_app', larkAppSecret: 'test-only', cliId: 'claude-code',
+        env: { MODEL_AUTH: 'node-sentinel' } }]);
+      const botsPath = join(dir, 'bots.json');
+      // Rewritten mid-run (hand edit, torn write): no longer valid JSON.
+      writeFileSync(botsPath, '[{"larkAppId": "cli_app", "env": {');
+      const spawn = vi.fn((): WorkerHandle => { throw new Error('unexpected spawn'); });
+      const req = request();
+      const failure = await createEphemeralPool({ factory: { spawn }, workerPath: '/tmp/worker.js',
+        resolveLarkAppSecret: () => 'secret' }).runNode(req).then(() => undefined, (err: unknown) => err);
+      expect(failure).toBeInstanceOf(Error);
+      expect((failure as Error).message).toContain('cli_app');
+      expect((failure as Error).message).toContain(botsPath);
+      expect(spawn).not.toHaveBeenCalled();
+      expect(readV3AttemptWorkerFence(req.attemptDir, req)).toBeNull();
+    });
+
+    // Real permission bits: POSIX only, and root bypasses them, so the probe
+    // would prove nothing there. bot-registry.test.ts covers the errno mapping
+    // with mocked fs on every platform.
+    const permissionsEnforced = process.platform !== 'win32'
+      && typeof process.getuid === 'function' && process.getuid() !== 0;
+    const rejectsBeforeSpawn = async (
+      resolveLarkAppSecret: (larkAppId: string) => string | undefined = () => 'secret',
+    ) => {
+      const spawn = vi.fn((): WorkerHandle => { throw new Error('unexpected spawn'); });
+      const failure = await createEphemeralPool({ factory: { spawn }, workerPath: '/tmp/worker.js',
+        resolveLarkAppSecret }).runNode(request()).then(() => undefined, (err: unknown) => err);
+      expect(spawn).not.toHaveBeenCalled();
+      expect(failure).toBeInstanceOf(Error);
+      return failure as Error;
+    };
+
+    it.skipIf(!permissionsEnforced)('fails an unregistered node bot when the default bots.json directory cannot be searched', async () => {
+      const home = join(dir, 'home');
+      const configDir = join(home, '.botmux');
+      mkdirSync(configDir, { recursive: true });
+      writeFileSync(join(configDir, 'bots.json'), JSON.stringify([{ larkAppId: 'cli_app', larkAppSecret: 'test-only',
+        cliId: 'claude-code', env: { MODEL_AUTH: 'node-sentinel' } }]));
+      vi.stubEnv('HOME', home);
+      vi.stubEnv('USERPROFILE', home);
+      vi.stubEnv('BOTS_CONFIG', '');
+      chmodSync(configDir, 0o000);
+      try {
+        const failure = await rejectsBeforeSpawn();
+        expect(failure.message).toContain('cli_app');
+        expect(failure.message).toMatch(/EACCES|EPERM/);
+      } finally { chmodSync(configDir, 0o700); }
+    });
+
+    it.skipIf(!permissionsEnforced)('fails an unregistered node bot when the pinned BOTS_CONFIG parent cannot be searched', async () => {
+      const pinnedDir = join(dir, 'pinned');
+      mkdirSync(pinnedDir);
+      const pinnedPath = join(pinnedDir, 'bots.json');
+      writeFileSync(pinnedPath, JSON.stringify([{ larkAppId: 'cli_app', larkAppSecret: 'test-only',
+        cliId: 'claude-code', env: { MODEL_AUTH: 'node-sentinel' } }]));
+      vi.stubEnv('BOTS_CONFIG', pinnedPath);
+      chmodSync(pinnedDir, 0o000);
+      try {
+        const failure = await rejectsBeforeSpawn();
+        expect(failure.message).toContain('cli_app');
+        expect(failure.message).toContain(pinnedPath);
+        expect(failure.cause).toMatchObject({ reason: 'permission_denied' });
+      } finally { chmodSync(pinnedDir, 0o700); }
+    });
+
+    it('fails an unregistered node bot when the default bots.json is a dangling symlink', async (ctx) => {
+      const home = join(dir, 'home');
+      const configDir = join(home, '.botmux');
+      mkdirSync(configDir, { recursive: true });
+      const linkPath = join(configDir, 'bots.json');
+      try { symlinkSync(join(dir, 'moved-away.json'), linkPath); } catch { ctx.skip(); }
+      // os.homedir() reads USERPROFILE on Windows, HOME elsewhere.
+      vi.stubEnv('HOME', home);
+      vi.stubEnv('USERPROFILE', home);
+      vi.stubEnv('BOTS_CONFIG', '');
+      const failure = await rejectsBeforeSpawn();
+      expect(failure.message).toContain('cli_app');
+      expect(failure.message).toContain(linkPath);
+      expect(failure.cause).toMatchObject({ reason: 'unreadable' });
+    });
+
+    it.skipIf(!permissionsEnforced)('fails an unregistered node bot on an unreadable bots.json even under read isolation', async () => {
+      configureBots([{ larkAppId: 'cli_app', larkAppSecret: 'test-only', cliId: 'claude-code',
+        env: { MODEL_AUTH: 'node-sentinel' } }]);
+      const botsPath = join(dir, 'bots.json');
+      vi.stubEnv('BOTMUX_READ_ISOLATION', '1');
+      chmodSync(botsPath, 0o000);
+      try {
+        // An isolated CLI's ordinary read keeps degrading to "no bots"…
+        expect(loadBotConfigsCached()).toEqual([]);
+        // …but a workflow node must not read that as "this bot has no env".
+        const failure = await rejectsBeforeSpawn();
+        expect(failure.message).toContain('cli_app');
+        expect(failure.message).toContain(botsPath);
+      } finally { chmodSync(botsPath, 0o600); }
+    });
+
+    it('never copies another bot entry\'s raw values into the persisted node failure', async () => {
+      const secret = 'sk-live-SENTINEL-4f9c';
+      const botsPath = join(dir, 'bots.json');
+      vi.stubEnv('BOTS_CONFIG', botsPath);
+      // The node's own entry is fine; a sibling has a secret pasted into a boolean field.
+      writeFileSync(botsPath, JSON.stringify([
+        { larkAppId: 'cli_app', larkAppSecret: 'test-only', cliId: 'claude-code' },
+        { larkAppId: 'cli_other', larkAppSecret: 'test-only', cliId: 'claude-code', sandboxWithholdBotSecret: secret },
+      ]));
+      const failure = await rejectsBeforeSpawn();
+      expect(failure.message).not.toContain(secret);
+      expect(failure.message).toContain('cli_app');
+      expect(failure.message).toContain(botsPath);
+    });
+
+    it('returns cancelled (not a config failure) for an attempt already aborted while bots.json is invalid', async () => {
+      configureBots([{ larkAppId: 'cli_app', larkAppSecret: 'test-only', cliId: 'claude-code' }]);
+      writeFileSync(join(dir, 'bots.json'), '{ not json');
+      const factory = factoryFor(new ScriptedWorker());
+      const ac = new AbortController();
+      ac.abort({ kind: 'run', cancelRequestId: 'cancel-before-config' });
+      await expect(createEphemeralPool({ factory, workerPath: '/tmp/worker.js', resolveLarkAppSecret: () => 'secret' })
+        .runNode({ ...request(), cancelSignal: ac.signal })).resolves.toMatchObject({
+        status: 'cancelled',
+        cancelReason: { kind: 'run', cancelRequestId: 'cancel-before-config' },
+      });
+      expect(readV3AttemptWorkerFence(request().attemptDir, request())).toMatchObject({
+        phase: 'closed_no_spawn',
+        reason: 'pre_aborted',
+      });
+      expect(factory.lastOpts).toBeUndefined();
+    });
+
+    it('fails an unregistered node bot when HOME itself is a dangling symlink', async (ctx) => {
+      const home = join(dir, 'home-link');
+      try { symlinkSync(join(dir, 'moved-home'), home); } catch { ctx.skip(); }
+      // os.homedir() reads USERPROFILE on Windows, HOME elsewhere.
+      vi.stubEnv('HOME', home);
+      vi.stubEnv('USERPROFILE', home);
+      vi.stubEnv('BOTS_CONFIG', '');
+      const failure = await rejectsBeforeSpawn();
+      expect(failure.message).toContain('cli_app');
+      expect(failure.cause).toMatchObject({ reason: 'unreadable' });
+    });
+
+    it('fails an unregistered node bot when the default config directory is a regular file', async () => {
+      const home = join(dir, 'home');
+      mkdirSync(home, { recursive: true });
+      writeFileSync(join(home, '.botmux'), 'not a directory');
+      // os.homedir() reads USERPROFILE on Windows, HOME elsewhere.
+      vi.stubEnv('HOME', home);
+      vi.stubEnv('USERPROFILE', home);
+      vi.stubEnv('BOTS_CONFIG', '');
+      const failure = await rejectsBeforeSpawn();
+      expect(failure.message).toContain('cli_app');
+      expect(failure.cause).toMatchObject({ reason: 'unreadable' });
+    });
+
+    it('fails an unregistered node bot when the default config directory is a dangling symlink', async (ctx) => {
+      const home = join(dir, 'home');
+      mkdirSync(home, { recursive: true });
+      const configDir = join(home, '.botmux');
+      try { symlinkSync(join(dir, 'moved-config-dir'), configDir); } catch { ctx.skip(); }
+      // os.homedir() reads USERPROFILE on Windows, HOME elsewhere.
+      vi.stubEnv('HOME', home);
+      vi.stubEnv('USERPROFILE', home);
+      vi.stubEnv('BOTS_CONFIG', '');
+      const failure = await rejectsBeforeSpawn();
+      expect(failure.message).toContain('cli_app');
+      expect(failure.cause).toMatchObject({ reason: 'unreadable' });
+    });
+
+    it('keeps starting a hosted node bot from the registry while bots.json is invalid', async () => {
+      const bot: BotConfig = { larkAppId: 'cli_app', larkAppSecret: 'test-only', cliId: 'claude-code',
+        apiOnly: true, env: { MODEL_AUTH: 'registered-sentinel' } };
+      registerBot(bot);
+      configureBots([bot]);
+      writeFileSync(join(dir, 'bots.json'), '{ not json');
+      const worker = new ScriptedWorker();
+      const running = createEphemeralPool({ factory: factoryFor(worker), workerPath: '/tmp/worker.js',
+        resolveLarkAppSecret: () => 'secret' }).runNode(request());
+      try {
+        await worker.waitForInit();
+        expect(worker.init.env?.MODEL_AUTH).toBe('registered-sentinel');
+      } finally {
+        worker.emitExit(0);
+        await running;
+      }
+    });
+
+    it.each(['missing', 'throwing'] as const)('does not override an explicit %s resolver with bots.json', async (behavior) => {
+      configureBots([{ larkAppId: 'cli_app', larkAppSecret: 'test-only', cliId: 'claude-code',
+        env: { MODEL_AUTH: 'file-sentinel' } }]);
+      const worker = new ScriptedWorker();
+      const resolveBot = vi.fn(() => {
+        if (behavior === 'throwing') throw new Error('resolver unavailable');
+        return undefined;
+      });
+      const running = createEphemeralPool({ factory: factoryFor(worker), workerPath: '/tmp/worker.js',
+        resolveLarkAppSecret: () => 'secret', resolveBot }).runNode(request());
+      try {
+        await worker.waitForInit();
+        expect(resolveBot).toHaveBeenCalledWith('cli_app');
+        expect(worker.init.env?.MODEL_AUTH).toBeUndefined();
+      } finally {
+        worker.emitExit(0);
+        await running;
+      }
+    });
+
+    // The run pins secrets in memory at start, so a node bot that disappears
+    // from bots.json mid-run still resolves a secret. The default path must not
+    // read that as "not configured": no env-less worker, no assistant pass.
+    const nodeBot: BotConfig = { larkAppId: 'cli_app', larkAppSecret: 'test-only', cliId: 'claude-code',
+      env: { MODEL_AUTH: 'node-sentinel' } };
+    const otherBot: BotConfig = { larkAppId: 'cli_other', larkAppSecret: 'test-only', cliId: 'claude-code',
+      env: { MODEL_AUTH: 'other-sentinel' } };
+
+    it('fails before spawn when the node bot is removed from bots.json mid-run', async () => {
+      configureBots([nodeBot, otherBot]);
+      const secrets = new Map([[nodeBot.larkAppId, nodeBot.larkAppSecret]]);
+      configureBots([otherBot]);
+      const failure = await rejectsBeforeSpawn(id => secrets.get(id));
+      expect(failure.message).toContain('cli_app');
+      expect(failure.message).toContain('bots.json');
+      expect(failure.message).not.toContain('other-sentinel');
+    });
+
+    it('fails before spawn when the default bots.json is deleted mid-run', async () => {
+      const home = join(dir, 'home');
+      const homeBots = join(home, '.botmux', 'bots.json');
+      mkdirSync(dirname(homeBots), { recursive: true });
+      writeFileSync(homeBots, JSON.stringify([nodeBot]));
+      const secrets = new Map([[nodeBot.larkAppId, nodeBot.larkAppSecret]]);
+      vi.stubEnv('HOME', home);
+      vi.stubEnv('USERPROFILE', home);
+      vi.stubEnv('BOTS_CONFIG', '');
+      rmSync(homeBots);
+      const failure = await rejectsBeforeSpawn(id => secrets.get(id));
+      expect(failure.message).toContain('cli_app');
+      expect(failure.message).toContain('bots.json');
+    });
+
+    it('fails before spawn when the node bot is removed while its secret is being resolved', async () => {
+      configureBots([nodeBot, otherBot]);
+      const spawn = vi.fn((): WorkerHandle => { throw new Error('unexpected spawn'); });
+      const req = request();
+      const failure = await createEphemeralPool({ factory: { spawn }, workerPath: '/tmp/worker.js',
+        resolveLarkAppSecret: async () => {
+          // The entry check already passed; the bot leaves bots.json during the wait.
+          configureBots([otherBot]);
+          return 'secret';
+        } }).runNode(req).then(() => undefined, (err: unknown) => err);
+      expect(failure).toBeInstanceOf(Error);
+      expect((failure as Error).message).toContain('cli_app');
+      expect((failure as Error).message).not.toContain('other-sentinel');
+      expect(spawn).not.toHaveBeenCalled();
+      expect(readV3AttemptWorkerFence(req.attemptDir, req)).toMatchObject({ phase: 'closed_no_spawn', reason: 'setup_failed' });
+    });
+
+    it('launches with the env from the final pre-spawn read when bots.json changes during the wait', async () => {
+      configureBots([nodeBot]);
+      const worker = new ScriptedWorker();
+      const running = createEphemeralPool({ factory: factoryFor(worker), workerPath: '/tmp/worker.js',
+        resolveLarkAppSecret: async () => {
+          configureBots([{ ...nodeBot, env: { MODEL_AUTH: 'rotated-sentinel' } }]);
+          return 'secret';
+        } }).runNode(request());
+      try {
+        await worker.waitForInit();
+        expect(worker.init.env?.MODEL_AUTH).toBe('rotated-sentinel');
+      } finally {
+        worker.emitExit(0);
+        await running;
+      }
+    });
+
+    it('fails before spawn when assistantMode turns on while its secret is being resolved', async () => {
+      configureBots([nodeBot]);
+      const spawn = vi.fn((): WorkerHandle => { throw new Error('unexpected spawn'); });
+      const req = request();
+      const failure = await createEphemeralPool({ factory: { spawn }, workerPath: '/tmp/worker.js',
+        resolveLarkAppSecret: async () => {
+          // The entry assistant check passed; the flag flips on during the wait,
+          // so only the authoritative pre-spawn re-read can refuse it.
+          configureBots([{ ...nodeBot, assistantMode: true }]);
+          return 'secret';
+        } }).runNode(req).then(() => undefined, (err: unknown) => err);
+      expect(failure).toBeInstanceOf(Error);
+      expect((failure as Error).message).toContain('assistant');
+      expect(spawn).not.toHaveBeenCalled();
+      expect(readV3AttemptWorkerFence(req.attemptDir, req)).toMatchObject({ phase: 'closed_no_spawn', reason: 'setup_failed' });
+    });
+
+    it('still returns cancelled when the attempt is cancelled during the wait in which its bot left bots.json', async () => {
+      configureBots([nodeBot]);
+      const factory = factoryFor(new ScriptedWorker());
+      const ac = new AbortController();
+      const req = request();
+      await expect(createEphemeralPool({ factory, workerPath: '/tmp/worker.js',
+        resolveLarkAppSecret: async () => {
+          configureBots([otherBot]);
+          ac.abort('user-requested');
+          return 'secret';
+        } }).runNode({ ...req, cancelSignal: ac.signal })).resolves.toMatchObject({ status: 'cancelled' });
+      expect(factory.lastOpts).toBeUndefined();
+      expect(readV3AttemptWorkerFence(req.attemptDir, req)).toMatchObject({ phase: 'closed_no_spawn', reason: 'pre_aborted' });
+    });
+
+    it('fails the assistant-mode check closed for a default-path bot missing from bots.json', () => {
+      configureBots([otherBot]);
+      expect(() => assertNotAssistantModeBot('cli_app', true)).toThrow(/cli_app/);
+      // Explicit-resolver callers keep leaving an absent bot to the credential resolver.
+      expect(() => assertNotAssistantModeBot('cli_app')).not.toThrow();
+    });
+
+    it('still returns cancelled for an attempt aborted on arrival after its bot left bots.json', async () => {
+      configureBots([otherBot]);
+      const factory = factoryFor(new ScriptedWorker());
+      const ac = new AbortController();
+      ac.abort('user-requested');
+      await expect(createEphemeralPool({ factory, workerPath: '/tmp/worker.js', resolveLarkAppSecret: () => 'secret' })
+        .runNode({ ...request(), cancelSignal: ac.signal })).resolves.toMatchObject({ status: 'cancelled' });
+      expect(factory.lastOpts).toBeUndefined();
+    });
+
+    it('keeps an explicit resolver authoritative when the node bot is absent from bots.json', async () => {
+      configureBots([otherBot]);
+      const worker = new ScriptedWorker();
+      const running = createEphemeralPool({ factory: factoryFor(worker), workerPath: '/tmp/worker.js',
+        resolveLarkAppSecret: () => 'secret', resolveBot: appId => appId === nodeBot.larkAppId ? nodeBot : undefined })
+        .runNode(request());
+      try {
+        await worker.waitForInit();
+        expect(worker.init.env?.MODEL_AUTH).toBe('node-sentinel');
+      } finally {
+        worker.emitExit(0);
+        await running;
+      }
+    });
   });
 
   it('persists the explicit default instance and replays it into the existing PTY worker after config changes', async () => {
@@ -750,6 +1225,7 @@ describe('v3 ephemeral pool', () => {
     await expect(pool.runNode(req)).resolves.toEqual({
       status: 'fail',
       manifestPath: join(req.attemptDir, 'manifest.json'),
+      failureDetail: 'no Lark app secret available for cli_app',
     });
     expect(readV3AttemptWorkerFence(req.attemptDir, req)).toMatchObject({
       phase: 'closed_no_spawn',
@@ -1296,7 +1772,8 @@ describe('optional scheduler current query preserves the legacy absent-field wir
           larkAppId: 'cli_app', larkAppSecret: 'fixture-not-network', botName: 'cli_app', locale: 'zh',
           sessionContract: { version: 2, session: { appId: 'cli_app', sessionId }, worker: { workerId: originalWorkerId, generation: 1 },
             executionContinuations: true, executionContinuationFailures: true, executions: [] },
-          sessionCommand: { version: 2, execution: { executionId: 'cd691725092b8fa625cd477837e4ee358e2a7eedabb38a168b9896c95f378b33', turnId: req.attemptId } },
+          // master 线协议重构后 sessionCommand.execution 随首轮 input 发送，不再挂在 init 上；
+          // 本用例只验证可选 isExecutionCurrent 查询不改变 legacy init/goal 线。
         });
         worker.emitMessage({ type: 'ready', port: 3001, token: 'tok' });
         worker.emitMessage({ type: 'prompt_ready' });
@@ -1313,6 +1790,344 @@ describe('optional scheduler current query preserves the legacy absent-field wir
       }
     });
   }
+});
+
+describe('workflow node startup: folder trust and startup blockers', () => {
+  afterEach(() => { __testOnly_resetBotRegistry(); });
+
+  it.each(['configured', 'override', 'sandbox', 'different profile'] as const)(
+    'prepares the frozen Claude profile only for its configured project: %s', async (scenario) => {
+      const req = request();
+      const cwd = join(dir, 'repo');
+      const alias = join(dir, 'repo-link');
+      const profile = join(dir, 'claude-profile');
+      mkdirSync(cwd);
+      mkdirSync(profile);
+      symlinkSync(cwd, alias);
+      req.botSnapshot.workingDir = alias;
+      req.botSnapshot.cliConfigDir = profile;
+      if (scenario === 'sandbox') req.botSnapshot.sandbox = true;
+      registerBot({
+        larkAppId: req.botSnapshot.larkAppId, larkAppSecret: 'test-only', cliId: 'claude-code', apiOnly: true,
+        defaultWorkingDir: scenario === 'override' ? dir : cwd,
+        cliConfigDir: scenario === 'different profile' ? dir : profile,
+      });
+      const stateFile = join(profile, '.claude.json');
+      writeFileSync(stateFile, JSON.stringify({ account: 'preserved', projects: { other: { keep: true } } }));
+      const worker = new ScriptedWorker();
+      let stateAtSpawn: any;
+      const running = createEphemeralPool({
+        factory: { spawn: () => { stateAtSpawn = JSON.parse(readFileSync(stateFile, 'utf8')); return worker; } },
+        workerPath: '/tmp/worker.js',
+        resolveLarkAppSecret: () => 'secret',
+      }).runNode(req);
+      await worker.waitForInit();
+      worker.emitExit(1);
+      await running;
+      // Claude keys trust by realpath(cwd); other keys in its hot state file survive.
+      expect(stateAtSpawn).toEqual({ account: 'preserved', projects: {
+        other: { keep: true }, ...(scenario === 'configured' ? { [realpathSync(cwd)]: { hasTrustDialogAccepted: true } } : {}),
+      } });
+    },
+  );
+
+  it.each(['folder_trust', 'login', 'api_key', 'update', 'terms', 'permission_mode'] as const)(
+    'fails a node blocked on %s at once as retryable, waiting for the real worker close', async (kind) => {
+      const req = { ...request(), timeoutMs: 1_800_000 };
+      const worker = new ScriptedWorker();
+      const running = createEphemeralPool({
+        factory: factoryFor(worker), workerPath: '/tmp/worker.js', resolveLarkAppSecret: () => 'secret',
+      }).runNode(req);
+      await worker.waitForInit();
+      worker.emitMessage({ type: 'ready', port: 3001, token: 'tok' });
+      let settled = false;
+      void running.then(() => { settled = true; });
+      worker.emitMessage({ type: 'user_notify', kind: 'cli_startup_blocked', message: 'startup requires intervention',
+        startupBlocker: { kind, rule: `known-${kind}` } });
+      // A readiness edge after the claimed failure must never submit the goal.
+      worker.emitMessage({ type: 'prompt_ready' });
+      await new Promise<void>(resolve => setImmediate(resolve));
+      const closeRequests = worker.closeRequests;
+      const settledBeforeClose = settled;
+      worker.emit('exit', 0);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      const settledOnExit = settled;
+      worker.emit('close', 0);
+      const result = await running;
+      expect(closeRequests).toBe(1);
+      expect(worker.rawInputs).toEqual([]);
+      expect(settledBeforeClose).toBe(false);
+      expect(settledOnExit).toBe(false);
+      expect(result).toMatchObject({ status: 'fail',
+        error: { code: `CLI_STARTUP_${kind.toUpperCase()}`, retryable: true, message: expect.stringContaining(kind) } });
+    },
+  );
+
+  it('names the folder and the bot\'s CLI profile the person has to fix', async () => {
+    const req = request();
+    req.botSnapshot.cliConfigDir = join(dir, 'claude-profile');
+    const worker = new ScriptedWorker();
+    const running = createEphemeralPool({
+      factory: factoryFor(worker), workerPath: '/tmp/worker.js', resolveLarkAppSecret: () => 'secret',
+    }).runNode(req);
+    await worker.waitForInit();
+    worker.emitMessage({ type: 'user_notify', kind: 'cli_startup_blocked', message: 'trust?',
+      startupBlocker: { kind: 'folder_trust', rule: 'claude-folder-trust', folder: '/work/repo' } });
+    await waitFor(() => worker.closeRequests === 1);
+    worker.emitExit(0);
+    const result = await running;
+    expect(result.error?.message).toContain('/work/repo');
+    expect(result.error?.message).toContain(join(dir, 'claude-profile'));
+  });
+
+  it('keeps ordinary notices informational', async () => {
+    const req = request();
+    req.botSnapshot.cliId = 'codex';
+    const worker = new ScriptedWorker();
+    const running = createEphemeralPool({
+      factory: factoryFor(worker), workerPath: '/tmp/worker.js', resolveLarkAppSecret: () => 'secret',
+    }).runNode(req);
+    await worker.waitForInit();
+    worker.emitMessage({ type: 'user_notify', message: 'ordinary status', kind: 'input_not_submitted' });
+    worker.emitMessage({ type: 'user_notify', message: 'no kind at all' });
+    expect(worker.closeRequests).toBe(0);
+    worker.emitMessage({ type: 'ready', port: 3001, token: 'tok' });
+    worker.emitMessage({ type: 'prompt_ready' });
+    expect(worker.rawInputs).toHaveLength(1);
+    worker.emitExit(0);
+    await expect(running).resolves.toMatchObject({ status: 'ok' });
+  });
+
+  it('lets cancellation win over a claimed startup failure', async () => {
+    const worker = new ScriptedWorker();
+    const ac = new AbortController();
+    const running = createEphemeralPool({
+      factory: factoryFor(worker), workerPath: '/tmp/worker.js', resolveLarkAppSecret: () => 'secret',
+    }).runNode({ ...request(), cancelSignal: ac.signal });
+    await worker.waitForInit();
+    worker.emitMessage({ type: 'user_notify', kind: 'cli_startup_blocked', message: 'login required',
+      startupBlocker: { kind: 'login', rule: 'known-login' } });
+    ac.abort('manual-cancel');
+    worker.emitMessage({ type: 'prompt_ready' });
+    worker.emitExit(0);
+    await expect(running).resolves.toMatchObject({ status: 'cancelled', cancelReason: 'manual-cancel' });
+    expect(worker.rawInputs).toEqual([]);
+  });
+
+  it('does not reclassify a running goal from a late startup notice', async () => {
+    const worker = new ScriptedWorker();
+    const running = createEphemeralPool({
+      factory: factoryFor(worker), workerPath: '/tmp/worker.js', resolveLarkAppSecret: () => 'secret',
+    }).runNode(request());
+    await worker.waitForInit();
+    worker.emitMessage({ type: 'ready', port: 3001, token: 'tok' });
+    worker.emitMessage({ type: 'prompt_ready' });
+    worker.emitMessage({ type: 'user_notify', kind: 'cli_startup_blocked', message: 'stale startup notice',
+      startupBlocker: { kind: 'login', rule: 'known-login' } });
+    const closeRequests = worker.closeRequests;
+    worker.emitExit(0);
+    await expect(running).resolves.toMatchObject({ status: 'ok' });
+    expect(closeRequests).toBe(0);
+    expect(worker.rawInputs).toHaveLength(1);
+  });
+
+  it('keeps a goal-scoped Codex runtime mismatch authoritative over a startup failure', async () => {
+    const worker = new ScriptedWorker();
+    const req = request();
+    req.botSnapshot.cliId = 'codex';
+    req.botSnapshot.model = 'gpt-6.1-sol';
+    req.botSnapshot.reasoningEffort = 'high';
+    req.botSnapshot.cliInstanceBinding = {
+      version: 1, source: 'goal', instanceId: null, cliId: 'codex', codexHome: '/private/codex-repairer', authMode: 'shared',
+    };
+    const running = createEphemeralPool({
+      factory: factoryFor(worker), workerPath: '/tmp/worker.js', quiesceMs: 1, resolveLarkAppSecret: () => 'secret',
+    }).runNode(req);
+    await worker.waitForInit();
+    worker.emitMessage({ type: 'ready', port: 3001, token: 'tok' });
+    worker.emitMessage({ type: 'active_runtime', model: 'gpt-5.6-sol', reasoningEffort: 'high' });
+    worker.emitMessage({ type: 'user_notify', kind: 'cli_startup_blocked', message: 'login required',
+      startupBlocker: { kind: 'login', rule: 'codex-sign-in' } });
+    await waitFor(() => worker.kills.includes('SIGTERM'));
+    worker.emitExit(0);
+    await expect(running).resolves.toMatchObject({ status: 'fail', error: { code: 'GOAL_RUNTIME_MISMATCH' } });
+  });
+});
+
+describe('workflow node failure detail', () => {
+  const pool = (worker: ScriptedWorker) => createEphemeralPool({
+    factory: factoryFor(worker), workerPath: '/tmp/worker.js', quiesceMs: 1, resolveLarkAppSecret: () => 'secret',
+  });
+
+  it('fails at once on a worker error and keeps its message as the root cause', async () => {
+    const worker = new ScriptedWorker();
+    const running = pool(worker).runNode({ ...request(), timeoutMs: 1_800_000 });
+    await worker.waitForInit();
+    worker.emitMessage({ type: 'ready', port: 3001, token: 'tok' });
+    worker.emitMessage({ type: 'prompt_ready' });
+    worker.emitMessage({ type: 'error', message: 'Goal cleared after an unrecoverable error (model unavailable)' });
+    await waitFor(() => worker.closeRequests === 1);
+    worker.emitExit(0);
+    await expect(running).resolves.toMatchObject({
+      status: 'fail', failureDetail: 'Goal cleared after an unrecoverable error (model unavailable)',
+    });
+  });
+
+  it('names a non-zero CLI exit', async () => {
+    const worker = new ScriptedWorker();
+    const running = pool(worker).runNode(request());
+    await worker.waitForInit();
+    worker.emitMessage({ type: 'claude_exit', code: 2, signal: null });
+    await waitFor(() => worker.closeRequests === 1);
+    worker.emitExit(0);
+    await expect(running).resolves.toMatchObject({ status: 'fail', failureDetail: 'CLI exited code=2 signal=null' });
+  });
+
+  it('names the exit code of a worker that died without a claimed outcome', async () => {
+    const worker = new ScriptedWorker();
+    const running = pool(worker).runNode(request());
+    await worker.waitForInit();
+    worker.emitExit(9);
+    await expect(running).resolves.toMatchObject({ status: 'fail', failureDetail: 'worker exited code=9' });
+  });
+
+  it('names the node deadline when it expires', async () => {
+    const worker = new ScriptedWorker();
+    const running = pool(worker).runNode({ ...request(), timeoutMs: 20 });
+    await worker.waitForInit();
+    await waitFor(() => worker.closeRequests === 1);
+    worker.emitExit(0);
+    await expect(running).resolves.toMatchObject({ status: 'fail', failureDetail: 'node timed out after 0s' });
+  });
+
+  it('fails at once when Claude clears its goal before any manifest exists', async () => {
+    const worker = new ScriptedWorker();
+    const running = pool(worker).runNode({ ...request(), timeoutMs: 1_800_000 });
+    await worker.waitForInit();
+    worker.emitMessage({ type: 'ready', port: 3001, token: 'tok' });
+    worker.emitMessage({ type: 'prompt_ready' });
+    worker.emitMessage({ type: 'error', message: 'Goal cleared after an unrecoverable error (authentication failed)', goalAborted: true });
+    await waitFor(() => worker.closeRequests === 1);
+    worker.emitExit(0);
+    await expect(running).resolves.toMatchObject({
+      status: 'fail', failureDetail: 'Goal cleared after an unrecoverable error (authentication failed)',
+    });
+  });
+
+  it('settles on a manifest the goal already wrote when Claude clears the goal afterwards', async () => {
+    const worker = new ScriptedWorker();
+    const req = { ...request(), timeoutMs: 1_800_000 };
+    const running = createEphemeralPool({
+      factory: factoryFor(worker), workerPath: '/tmp/worker.js', manifestPollMs: 5, manifestSettleMs: 40,
+      resolveLarkAppSecret: () => 'secret',
+    }).runNode(req);
+    await worker.waitForInit();
+    worker.emitMessage({ type: 'ready', port: 3001, token: 'tok' });
+    worker.emitMessage({ type: 'prompt_ready' });
+    mkdirSync(dirname(req.env[GOAL_ENV.MANIFEST_PATH]!), { recursive: true });
+    writeFileSync(req.env[GOAL_ENV.MANIFEST_PATH]!, '{"schemaVersion":1,"status":"ok"}');
+    // Inside the manifest settle window: the closing turn's API call failed.
+    worker.emitMessage({ type: 'error', message: 'Goal cleared after an unrecoverable error (context limit reached)', goalAborted: true });
+    expect(worker.closeRequests).toBe(0);
+    await waitFor(() => worker.closeRequests === 1);
+    worker.emitExit(0);
+    // Settled on the manifest; the cause stays with it in case the runtime
+    // finds that manifest invalid.
+    await expect(running).resolves.toMatchObject({
+      status: 'ok', failureDetail: 'Goal cleared after an unrecoverable error (context limit reached)',
+    });
+  });
+
+  it('fails at once with the abort cause when the deferred-to manifest disappears', async () => {
+    const worker = new ScriptedWorker();
+    const req = { ...request(), timeoutMs: 1_800_000 };
+    const running = createEphemeralPool({
+      factory: factoryFor(worker), workerPath: '/tmp/worker.js', manifestPollMs: 5, manifestSettleMs: 10_000,
+      resolveLarkAppSecret: () => 'secret',
+    }).runNode(req);
+    await worker.waitForInit();
+    worker.emitMessage({ type: 'ready', port: 3001, token: 'tok' });
+    worker.emitMessage({ type: 'prompt_ready' });
+    const manifestPath = req.env[GOAL_ENV.MANIFEST_PATH]!;
+    mkdirSync(dirname(manifestPath), { recursive: true });
+    writeFileSync(manifestPath, '{"schemaVersion":1');
+    worker.emitMessage({ type: 'error', message: 'Goal cleared after an unrecoverable error (authentication failed)', goalAborted: true });
+    rmSync(manifestPath);
+    await waitFor(() => worker.closeRequests === 1);
+    worker.emitExit(0);
+    await expect(running).resolves.toMatchObject({
+      status: 'fail', failureDetail: 'Goal cleared after an unrecoverable error (authentication failed)',
+    });
+  });
+
+  it('keeps the abort cause when the node deadline ends a deferred settle', async () => {
+    const worker = new ScriptedWorker();
+    const req = { ...request(), timeoutMs: 150 };
+    const running = createEphemeralPool({
+      factory: factoryFor(worker), workerPath: '/tmp/worker.js', manifestPollMs: 5, manifestSettleMs: 60_000,
+      resolveLarkAppSecret: () => 'secret',
+    }).runNode(req);
+    await worker.waitForInit();
+    worker.emitMessage({ type: 'ready', port: 3001, token: 'tok' });
+    worker.emitMessage({ type: 'prompt_ready' });
+    const manifestPath = req.env[GOAL_ENV.MANIFEST_PATH]!;
+    mkdirSync(dirname(manifestPath), { recursive: true });
+    writeFileSync(manifestPath, '{"schemaVersion":1}');
+    worker.emitMessage({ type: 'error', message: 'Goal cleared after an unrecoverable error (billing)', goalAborted: true });
+    await waitFor(() => worker.closeRequests === 1);
+    worker.emitExit(0);
+    await expect(running).resolves.toMatchObject({
+      status: 'fail', failureDetail: 'Goal cleared after an unrecoverable error (billing); node timed out after 0s',
+    });
+  });
+
+  it('keeps the abort cause when the CLI exits non-zero during a deferred settle', async () => {
+    const worker = new ScriptedWorker();
+    const req = { ...request(), timeoutMs: 1_800_000 };
+    const running = createEphemeralPool({
+      factory: factoryFor(worker), workerPath: '/tmp/worker.js', manifestPollMs: 5, manifestSettleMs: 60_000,
+      resolveLarkAppSecret: () => 'secret',
+    }).runNode(req);
+    await worker.waitForInit();
+    worker.emitMessage({ type: 'ready', port: 3001, token: 'tok' });
+    worker.emitMessage({ type: 'prompt_ready' });
+    const manifestPath = req.env[GOAL_ENV.MANIFEST_PATH]!;
+    mkdirSync(dirname(manifestPath), { recursive: true });
+    writeFileSync(manifestPath, '{"schemaVersion":1}');
+    worker.emitMessage({ type: 'error', message: 'Goal cleared after an unrecoverable error (billing)', goalAborted: true });
+    worker.emitMessage({ type: 'claude_exit', code: 1, signal: null });
+    await waitFor(() => worker.closeRequests === 1);
+    worker.emitExit(0);
+    await expect(running).resolves.toMatchObject({
+      status: 'fail', failureDetail: 'Goal cleared after an unrecoverable error (billing); CLI exited code=1 signal=null',
+    });
+  });
+
+  it('names the pool\'s own reason when it closed the worker itself', async () => {
+    const worker = new ScriptedWorker();
+    const send = worker.send.bind(worker);
+    worker.send = (msg: unknown) => {
+      if ((msg as any)?.type === 'raw_input') throw new Error('ipc closed');
+      send(msg);
+    };
+    const running = pool(worker).runNode(request());
+    await worker.waitForInit();
+    worker.emitMessage({ type: 'ready', port: 3001, token: 'tok' });
+    worker.emitMessage({ type: 'prompt_ready' });
+    await waitFor(() => worker.closeRequests === 1);
+    worker.emitExit(0);
+    await expect(running).resolves.toMatchObject({ status: 'fail', failureDetail: 'node ended by the pool (goal-send-failed)' });
+  });
+
+  it('carries no failure detail on success', async () => {
+    const worker = new ScriptedWorker();
+    const running = pool(worker).runNode(request());
+    await worker.waitForInit();
+    worker.emitExit(0);
+    const result = await running;
+    expect(result.status).toBe('ok');
+    expect(result.failureDetail).toBeUndefined();
+  });
 });
 
 function request(): RunNodeRequest {
@@ -1366,8 +2181,9 @@ class ScriptedWorker extends EventEmitter implements WorkerHandle {
   readonly kills: string[] = [];
   readonly rawInputs: string[] = [];
   readonly autoReadyAfterInit: boolean;
+  closeRequests = 0;
   init: any;
-  private contractScope?: WorkerSessionEventScope;
+  contractScope?: WorkerSessionEventScope;
   readyEmitted = false;
   private initResolve?: () => void;
   private initPromise = new Promise<void>((resolve) => { this.initResolve = resolve; });
@@ -1378,6 +2194,7 @@ class ScriptedWorker extends EventEmitter implements WorkerHandle {
   }
 
   send(msg: unknown): void {
+    if ((msg as any)?.type === 'close') this.closeRequests++;
     if ((msg as any)?.type === 'init' && !this.init) {
       this.init = msg;
       const contract = (msg as any).sessionContract;
@@ -1412,7 +2229,10 @@ class ScriptedWorker extends EventEmitter implements WorkerHandle {
 
   emitMessage(msg: unknown): void {
     const binding = this.contractScope?.currentBinding();
-    this.emit('message', binding && this.contractScope ? { ...(msg as any), sessionContract: this.contractScope.envelope({ bindingId: binding.bindingId, runtime: binding.runtime }) } : msg);
+    // Startup timers capture the execution supplied with init, just as spawnCli does.
+    const execution = (msg as any).type === 'prompt_ready' ? this.init?.sessionCommand?.execution : undefined;
+    const origin = binding && { bindingId: binding.bindingId, runtime: binding.runtime, execution };
+    this.emit('message', this.contractScope && origin ? { ...(msg as any), sessionContract: this.contractScope.envelope(origin) } : msg);
   }
 
   emitExit(code: number | null): void {
@@ -1446,6 +2266,16 @@ function sleep(ms: number): Promise<void> {
 }
 
 describe('capacity closure probe: v3 must share the Bot total limit', () => {
+  // Scoped receiver fixture: this probe drives the real cli_app SQLite authority.
+  // It must NOT be a file-level beforeEach — the minimal registration (no
+  // cliConfigDir) would shadow the richer BOTS_CONFIG fixture used by the
+  // log-limit tests earlier in this file and change their pre-spawn folder-trust
+  // path (a synthetic /work/repo cwd warning would trip the pre-filled 64MB log
+  // before the worker is spawned, leaving waitForInit hanging).
+  beforeEach(() => {
+    registerCapacityFixtureBot({ larkAppId: 'cli_app', larkAppSecret: '', apiOnly: true, cliId: 'claude-code' });
+    capacityFixtureStore.init('cli_app');
+  });
   it('never spawns a second live ephemeral worker when Bot total is one', async () => {
     vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(dir, 'capacity-global.json'));
     writeFileSync(join(dir, 'capacity-global.json'), JSON.stringify({ executionConcurrency: { enabled: true, defaultPerInitiator: 1, totalPerBot: 1 } }));
@@ -1484,10 +2314,7 @@ describe('capacity closure probe: v3 must share the Bot total limit', () => {
 
 
 // External receiver fixture only: native SQLite authority; all original controls
-// and the preserved external spawn assertion remain byte-identical.
+// and the preserved external spawn assertion remain byte-identical. The fixture
+// registration is scoped to the capacity closure describe above.
 import * as capacityFixtureStore from '../src/services/session-store.js';
 import { registerBot as registerCapacityFixtureBot } from '../src/bot-registry.js';
-beforeEach(() => {
-  registerCapacityFixtureBot({ larkAppId: 'cli_app', larkAppSecret: '', apiOnly: true, cliId: 'claude-code' });
-  capacityFixtureStore.init('cli_app');
-});

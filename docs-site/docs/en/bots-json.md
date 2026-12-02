@@ -78,6 +78,7 @@ Two bots, one on Claude Code and one on Codex:
 | Start working without being @-mentioned | `autoStartOnNewTopic`, `autoStartOnGroupJoin` |
 | DM the owner a welcome message when the bot first comes online | `welcomeMessage` (see [Welcome message](#welcome-message)) |
 | Watch an alert group and handle every alert | Group message listener (see [Group message listener](#message-listener)) |
+| Continue on another CLI / model when quota runs out | `quotaFallbackChain` |
 | Hand off to another bot when quota runs out | `quotaFallbackBot` |
 | Stop botmux from adding anything to the prompt | `promptInjection: "none"` |
 | Control how much memory sessions use | `maxLiveWorkers`, `idleSuspendMinutes` |
@@ -102,6 +103,8 @@ The optional `brand` says which platform the app belongs to: `feishu` (default, 
 | `displayName` | Nickname shown in the Dashboard. Display only; it does not rename the app in Feishu |
 | `cliId` | Which CLI to run. Defaults to `claude-code`. See [Multi-CLI adapters](/en/adapters) for the options. `gemini` has been removed: a bot still set to `"gemini"` refuses to start and tells you to switch to `"antigravity"` |
 | `model` | Model passed to the CLI at launch (e.g. `claude --model opus`); empty means the CLI's own default. Several bots on the same CLI can run different models. It is read every time a session starts or resumes, so after a change, existing sessions without a per-group model pick up the new model on their next resume |
+| `customModels` | Up to 50 extra model IDs for the Feishu pickers in `/models`, `/models default`, `/botconfig`, and the reply-card model menu. For example, `["gateway/model-v2:1"]`. IDs are case-sensitive, start with an ASCII letter or digit, support `.`, `_`, `:`, `/`, and `-`, and are limited to 64 characters. List models your CLI or gateway accepts |
+| `customModelsOnly` | Set to `true` to offer only `customModels` in these Feishu pickers for the bot's configured runtime. An empty list offers no named models. The default is to add `customModels` to the runtime catalog. Your CLI or gateway still validates which models it can run |
 | `reasoningEffort` | Default reasoning effort for new sessions: `low` / `medium` / `high` / `xhigh` / `max` / `ultra`. Supported CLIs: Claude Code, Codex, Codex App, TraeX, Grok, Kimi, ZCode, Doubao, `remote-runner`. Checked against the CLI and model; unsupported combinations are ignored. For example, Kimi only applies with model `kimi-code/k3` or `kimi-code/k3-256k`, and only has `low` / `high` / `max`; Claude's Haiku models take no reasoning effort |
 | `groupDefaultModels` | Per-group default model for new topics; Codex and Claude Code for now. See [Per-group default model](#group-default-models) below |
 | `serviceTier` | Codex only: speed tier for new sessions, `default` / `priority` / `ultrafast`. Empty keeps Codex's own setting |
@@ -117,9 +120,12 @@ The optional `brand` says which platform the app belongs to: `feishu` (default, 
 | `providerRecovery` | Claude Code only: continue automatically after a transient model-service failure, e.g. `{"enabled":true,"maxWaitMinutes":30}`. Fields you leave out follow the global setting; off by default. See [Global settings: auto-continue after provider failures](/global-settings#provider-recovery) |
 | `skillInjection` | How botmux's built-in skills reach the CLI: `prompt` (per session), `global` (installed into the CLI's global skills dir), or `off`. If unset, it follows the global setting, which defaults to `prompt`. See [Skills](/en/skill-cli) |
 | `customPassthroughCommands` | Extra slash commands passed through to the CLI, e.g. `["/export"]`. Entries that would clash with botmux's own commands are dropped. `/list-slash-command` shows the full list. See [Slash commands](/en/slash-commands) |
+| `bareRenamePassthrough` | Off by default. When `true`, a `/rename` without a title goes to the CLI as is, and the CLI names the session from the conversation (Claude Code only for now, adopted sessions included). See [Slash commands](/en/slash-commands#rename-cli) |
 | `startupCommands` | Commands sent to the CLI after it starts and before the first message, e.g. `["/effort ultracode"]`. Re-sent on every fresh start and resume |
+| `quotaFallbackChain` | When CLI quota runs out, the same bot moves the session to the next CLI / model and continues. Off by default. See [Quota CLI / model switch](#quota-fallback-chain) below |
 | `quotaFallbackBot` | Hand the session to another bot when CLI quota runs out. Off by default. See [Quota handoff](#quota-fallback) below |
 | `codexCapacityRecovery` | Codex / Codex App only: automatically continue after an explicit model-capacity error. Off by default; at most two recovery inputs per task. Ordinary rate limits and exhausted quota don't count |
+| `codexTransientRecovery` | Codex / Codex App only: automatically continue after a model-gateway/upstream 5xx (such as 503) or a dropped connection, after 15/30/60/120/240 seconds — at most five times. Off by default; at most five recovery inputs per task. Authentication, invalid-request, rate-limit and exhausted-quota errors don't count |
 | `suppressDeliveredFinalFailureNotice` | Experimental, off by default. Once a turn's final answer has been delivered, a later model-service error no longer posts a "model connection failed" notice |
 | `turnTimeoutMs` | dsh / MiniMax only: per-turn time limit (ms, positive integer). Unset by default, meaning no limit. dsh: an idle watchdog that ends the turn after this long with no new events, plus a hard cap of 4x this value; MiniMax: total execution time for the turn, not reset by model output or tool progress, and time spent waiting for a human doesn't count. Other CLIs ignore it |
 | `codexRpcInput` | Experimental, Codex / TraeX only: send input over app-server JSON-RPC instead of typing into the terminal. `true` on, `false` off; if unset it follows the Dashboard global switch. `/stop` (use `/close` instead) and `/fast` are not supported in this mode. Can't be combined with `existingAppServer` |
@@ -154,6 +160,39 @@ This only affects new subagents created by TraeX's native `spawn_agent`, not the
 - Leaving both out: delete the whole field. `inherit` is not a valid mode.
 
 Switching to another CLI removes this field automatically.
+
+### Quota CLI / model switch {#quota-fallback-chain}
+
+With `quotaFallbackChain`, when a session hits a quota limit the same bot moves it, in place, to the next CLI and model and continues the interrupted request. The chain starts from the bot's own `cliId` and `model` and walks `steps` in order.
+
+```json
+{
+  "cliId": "claude-code",
+  "model": "claude-opus-5-5",
+  "quotaFallbackChain": {
+    "enabled": true,
+    "kinds": ["usage", "rate"],
+    "steps": [
+      { "cliId": "traex", "model": "GPT-6.1-Sol" },
+      { "cliId": "traex", "model": "DeepSeek-V4.1-Flash" }
+    ]
+  }
+}
+```
+
+| Field | Description |
+|------|------|
+| `enabled` | Only `true` turns it on |
+| `kinds` | `usage` (usage cap) and/or `rate` (rate limit); both if omitted. Claude Code quota exhaustion is only recognized as `rate`, so with `usage` alone Claude never switches |
+| `steps` | Ordered switch steps, each with a `cliId`; omit `model` to use that CLI's default model. A step that stays on the same CLI must name a model |
+
+Good to know:
+
+- A rate limit without a reset time (e.g. a bare 429) is first retried on the same CLI 5 times, with the delay doubling from 30 seconds; a limit with a reset time or a quota error code switches at once.
+- A model change on the same CLI resumes the native conversation. A CLI change starts a new native conversation whose first message is a handoff: read the previous CLI's session file, then the topic with `botmux history`, check the working directory, and continue the interrupted request from where it stopped.
+- The continued request runs as its original sender and replies in the original topic; a notice is posted once the switch is done. When the switch cannot start (for example a newer message is already waiting, or the original sender is unknown), the usual owner notice and backup-bot handoff happen instead.
+- A different CLI starts with its own local sign-in and without this bot's `env`. The chain cannot return to a CLI it has left.
+- A session only moves forward and never switches back; it stays on its step across daemon restarts. New sessions start from the bot's own configuration.
 
 ### Quota handoff {#quota-fallback}
 
@@ -306,8 +345,8 @@ Requirements and limits:
 
 | Field | Description |
 |------|------|
-| `backendType` | Session backend: `tmux` (default), `zellij` (≥ 0.44), `herdr`, `zmx`, `pty`. If a persistent backend like tmux isn't available on the machine, you get a card asking you to install it; botmux never silently falls back to pty. `pty` is used only when set explicitly, and its sessions don't survive a daemon restart. See [tmux backend](/en/tmux), [ZMX backend](/en/zmx) |
-| `launchShell` | Shell used to launch the CLI, overriding the daemon's `$SHELL`. Use `zsh` / `bash` / `fish` / `sh` or an absolute path. For when the login shell's rc file does something like `exec zsh` and the session never starts (you see `parse error` in the terminal). Once set, put PATH, nvm and so on in that shell's rc file (`~/.config/fish/config.fish` for fish). Applies to new tmux / zellij / zmx sessions |
+| `backendType` | Session backend: `tmux` (default), `zellij` (≥ 0.44), `herdr`, `zmx`, `hc` (Linux or macOS, explicit opt-in, bring your own herdr-core ≥ 0.1.19), `pty`. If a persistent backend like tmux isn't available on the machine, you get a card asking you to install it; botmux never silently falls back to pty. `pty` is used only when set explicitly, and its sessions don't survive a daemon restart. See [tmux backend](/en/tmux), [ZMX backend](/en/zmx), [hc backend](/en/hc) |
+| `launchShell` | Shell used to launch the CLI, overriding the daemon's `$SHELL`. Use `zsh` / `bash` / `fish` / `sh` or an absolute path. For when the login shell's rc file does something like `exec zsh` and the session never starts (you see `parse error` in the terminal). Once set, put PATH, nvm and so on in that shell's rc file (`~/.config/fish/config.fish` for fish). Applies to new tmux / zellij / zmx / hc sessions |
 | `lang` | UI language `zh` / `en`; falls back to the `BOTMUX_LANG` / `LANG` environment variables |
 | `p2pMode` | DM mode: `chat` (default, one continuous session), `thread` (each DM message starts its own session), `group` (each DM message gets its own session group). See [Group modes](/en/group) |
 | `regularGroupReplyMode` | Default reply shape after @bot in regular groups: `chat-topic` (default: top-level @-mentions share one continuous session, and each native topic opened in the group gets its own session), `chat` (the whole group shares one session, native topics fold into it too), `new-topic` (each @ opens a topic), `shared` (replies go in a topic but share one session). Override per group with `/reply-mode`. See [Slash commands](/en/slash-commands) |
@@ -376,6 +415,7 @@ For the full permission model see [Permissions](/en/permissions).
 |------|------|
 | `allowedUsers` | Admin list: can run admin commands and press card buttons. Prefer full email, phone number or `on_xxx`. An `ou_xxx` is only valid for the app that issued it, so don't copy it from another bot. If `allowedChatGroups` is set, you need at least one admin |
 | `ownerOpenId` | Explicit primary admin `ou_xxx`. Only counts while it is still in `allowedUsers`; defaults to the first person in `allowedUsers` |
+| `ownerUnionId` | Explicit primary admin by `on_xxx`, which can be copied between one person's bots. Only counts while the same `on_xxx` is listed in `allowedUsers` and resolves; together with `ownerOpenId`, both must name the same person, otherwise no primary admin is set explicitly |
 | `allowedChatGroups` | Groups (`oc_xxx`) where anyone can talk to the bot. Admin actions still require `allowedUsers` |
 | `p2pOpen` | `true` lets anyone within the Feishu app's availability scope DM the bot (talk only). Groups are unaffected |
 | `oncallChats` | Oncall bindings: `[{ "chatId": "oc_xxx", "workingDir": "~/projects/foo" }]`. See [Oncall](/en/oncall) |
@@ -407,7 +447,8 @@ Details in [File sandbox](/en/sandbox).
 | `scratchDenyPaths` | `scratch` only: extra paths to hide. botmux's own credentials are always hidden |
 | `sandboxNetwork` | Default `true` keeps network access; `false` cuts ordinary outbound network |
 | `sandboxNetworkPolicy` | Advanced network policy that filters target IPs separately for public and private ranges |
-| `credentialsSourceDir` | A sandboxed bot copies its CLI login from this directory on every start, instead of the machine's shared login. Useful for several accounts on one machine |
+| `sandboxWithholdBotSecret` | `oncall` only, off by default. When on, the sandbox cannot read this bot's Lark App Secret; `botmux send` / `history` / `quoted` are all carried out by the daemon outside the sandbox. See [File sandbox](/en/sandbox#withhold-bot-secret) |
+| `credentialsSourceDir` | A `claude-code` bot copies its login from this directory on every cold start instead of using the machine's shared login, with allowlist isolation (`oncall`) or the sandbox off; `scratch` refuses to start. An unsandboxed bot switches to its own CLI data directory. Useful for several accounts on one machine |
 | `codexAuthSync` | Codex login policy: `shared` (default) uses the global login; `isolated` always uses this bot's own `CODEX_HOME` and never reads or copies global credentials |
 | `triggerUserAuth` | Off by default. When on, tools such as `lark-cli` in the session run with the authorization of the person who sent the message; people who haven't authorized get an authorization link |
 | `larkToolBinding` | On by default: `lark-cli` in the session uses the current bot's app identity, and `--as user` / `--profile` can switch. `false` injects no bot credentials at all |
@@ -492,6 +533,7 @@ Rules:
 - When someone who hasn't authorized makes a call, the command is refused and the refusal carries an authorization link. The AI can also send that person a link itself with `botmux auth request` (see [Agent-initiated authorization](/en/cli-commands#agent-auth-request)), or ask them to send `/login` in the topic. Retry after authorizing.
 - It never falls back to running as the bot or as anyone else, and there is no machine-login fallback option; a legacy `fallback` field in old configs is ignored. `bytedcli` has no bot identity, so an unauthorized call simply fails.
 - Optional fields: `credentialSource` (`auto` by default / `platform` [central platform](/en/platform) only / `local` local QR login only), `delegateOnMention` (default `true`, see [Carry the sender over on @ handoffs](/en/permissions#delegate-on-mention)), `allowSpeakerSwitch` (default `false`: when `true`, a multi-speaker topic lets you prefix a single command with `BOTMUX_AS=<open_id>` to run it as another speaker of the current turn; when off, the default, `BOTMUX_AS` is always refused), `gitHost` (git pushes to that code host also authenticate as the current turn's sender).
+- Set `triggerUserAuth.gitCommitIdentity: true` on a shared Linux host to use the verified turn actor as the default Git author and committer for `commit`, `commit-tree`, `merge`, `cherry-pick`, `revert`, `rebase`, `am` and `pull`. The session PATH wrapper resolves the actor on each invocation and refuses these commands if verification fails (including fast-forward pulls). Git retains original authors during replay and honors explicit identity overrides. Ambient `GIT_AUTHOR_*` / `GIT_COMMITTER_*` identity environment variables are cleared on the governed path so shell profiles cannot override the attested actor. Absolute Git paths and aliases are outside this wrapper’s coverage. Governed commands do not currently support `BOTMUX_AS` and refuse it. Oncall with networking disabled, or slirp isolating the daemon loopback, is rejected at session startup. The option defaults to false and takes effect on session spawn; it is also available as a toggle in the bot's Security section of the Dashboard.
 
 #### Upgrade note: old-format authorizations need a fresh `/login` {#legacy-user-token}
 
@@ -512,10 +554,11 @@ What the cards look like and what each switch does: see [Live streaming cards](/
 | `pinStreamingCard` | `true` pins the current live status card; off by default. A failed pin doesn't affect anything else. Turn it off for one group with `/card pin off` |
 | `cotEnabled` | On by default: show the model's thinking and tool calls live as a native Feishu "thinking" message. Turn off for one group with `/cot off` |
 | `usageDisplay` | Where Context / Token usage shows: `streaming` (default, live card body), `footer` (answer card footer), `off`. Display only; usage accounting is unaffected. Legacy `showUsageInCardFooter: false` means `off` |
+| `showUsageQuota` | Whether to show `5h` / `7d` rolling account quota in the card usage line; on by default. Set `false` to hide `5h` / `7d` while keeping context usage, token stats, custom extensions, and model info. Display only |
 | `cardFooterExtension` | Append a few custom text segments after the usage, produced by a command you configure: `{"command": "<command>", "refreshSeconds": 60}`. The command runs via `/bin/sh -c`, one copy per bot; `refreshSeconds` defaults to 60, range 10–3600. Output is read line by line (or as `{"segments": [...]}`), up to 4 segments of up to 40 characters each. A command that takes over 3 seconds counts as failed; failures keep the last result, and after 10 minutes without a success the text is hidden. See [Live streaming cards](/en/cards) |
 | `brandLabel` | Card signature. Empty shows the default `botmux` link; `""` hides it; any other text is shown as-is (markdown allowed). If the master switch in Dashboard "Global Settings → Feishu cards" is off, no bot shows a signature |
 | `replyCardActions` | Show a compact action menu (open terminal / switch model / close session) on ordinary answer cards. Off by default |
-| `askOptionLayout` | Layout of `botmux ask` option buttons: `compact` (default, wraps) or `vertical` (one per row, easier for long options) |
+| `askOptionLayout` | No longer changes the layout: question cards now show one checkbox row per option. Existing `compact` / `vertical` values are still accepted |
 | `writableTerminalLinkInCard` | `true` puts a writable terminal link directly in the card (anyone who can see the card can drive the terminal). By default it's behind a "get write link" button and sent privately to whoever clicks |
 | `goalStatusCard` | `true` makes Codex / TRAE sessions post one goal status card when a native goal is set, updated in place with the status and the CLI-counted elapsed time. Off by default. Silent, private-reply, document and meeting sessions never show it |
 | `privateCard` | `true` makes `/card` send a private card visible only to admins; regular groups only, and it doesn't refresh live |
@@ -574,36 +617,53 @@ Edit it visually in Dashboard "Bot Config → Message Cards → Final answer fee
 
 | Field | Description |
 |------|------|
-| `replyDelivery` | How the final answer reaches Feishu. `send` (default for every CLI except Doubao): the model runs `botmux send` itself; `transcript`: botmux takes the turn's last answer from the CLI's session record and sends it. See below |
+| `replyDelivery` | How the final answer reaches Feishu. `send` (default for every CLI except Doubao): the model runs `botmux send` itself; `transcript` (auto-forward final reply, off by default and opt-in; default for Doubao): botmux takes the turn's last answer from the CLI's session record and sends it. See below |
 | `senderTag` | On by default: every message forwarded to the CLI carries a `<sender ... />` tag saying who spoke. Only `false` turns it off |
 | `senderTagHideEmail` | Off by default. When on, the `<sender>` tag leaves out the email; name and ID stay |
 | `hideLocalAddresses` | Off by default: model replies reach Feishu as written. When on, host paths and local service addresses are kept out of replies. See [Hide development host addresses](#hide-local-addresses) below |
 | `promptInjection` | `"default"` (default) or `"none"`. `none` is zero-injection mode: botmux adds no system prompt or reminders, passes only the task and attachments, and forwards the final answer automatically. See below |
-| `envelopeInjection` | Claude Code only: `auto` moves the per-turn reminder into a hook, so the terminal input box shows only the message itself. Default `off` keeps it as is |
-| `topicUnavailablePolicy` | What to do when the original topic is deleted or unavailable. See [Topic unavailable policy](/en/topic-unavailable-policy) |
+| `topicUnavailablePolicy` | What to do when the original topic is unavailable. See [Topic unavailable policy](/en/topic-unavailable-policy) |
 | `turnResults` | Structured per-turn results for external systems to read. See [Turn results](/en/turn-results) |
 
-### Transcript replies (`replyDelivery: "transcript"`)
+> For Claude Code on local backends with the `UserPromptSubmit` hook installed, per-turn context injection via hook is now enabled by default (falling back automatically to inline when zero-injection is set, on remote backends, in non-loopback sandboxes, or when the hook is absent). Legacy `envelopeInjection` entries in existing `bots.json` files are compatibly ignored without errors.
 
-Doubao defaults to `transcript` (its tool commands run in an account-wide resident process, so a model-run `botmux send` can land in the wrong topic; see [CLI Adapters](/en/adapters)). Every other CLI defaults to `send`, where the model has to run `botmux send` to post its answer to Feishu. With `transcript`, botmux takes the turn's last answer from the CLI's session record and sends it; the model just answers.
+### Auto-forward final reply (`replyDelivery: "transcript"`)
 
-Three things change:
+Every CLI except Doubao defaults to `send`, where the model runs `botmux send` to post its answer to Feishu. Doubao defaults to `transcript` (its tool commands run in an account-wide resident process, so a model-run `botmux send` can land in the wrong topic; see [CLI Adapters](/en/adapters)).
 
-1. The system prompt no longer teaches `botmux send`. When the model really needs it (attachments, mentioning another bot), it can find out how through the built-in `botmux-send` skill.
+For CLIs whose session record botmux can read, you can opt in to **Auto-forward final reply** (`replyDelivery: "transcript"`): botmux automatically takes the turn's last answer from the CLI's session record and posts it to Feishu, so the model can just answer directly.
+
+Compared with `send`, three things change:
+
+1. The system prompt switches to "your final assistant message is automatically forwarded back to Lark by botmux" and no longer teaches `botmux send` as a required reply channel or forbids progress updates. Only the multi-bot collaboration block keeps `botmux send --mention` / `--mention-back` for replying to or @-mentioning another bot; attachments, cards, and cross-chat usage stay on-demand in the built-in `botmux-send` skill.
 2. No more `<botmux_reminder>` each turn.
 3. In DMs, or 1:1 groups with only the admin and this bot, messages are no longer wrapped in `<user_message>` and `<sender/>`; the model sees the raw text.
 
-Supported CLIs: Claude Code, Codex, TraeX, CoCo, Hermes, MTR, Pi, Oh My Pi, ebsd, Grok, Cursor, Doubao. Antigravity only captures answers in zero-injection mode, so setting it explicitly is rejected; if you later switch to an unsupported CLI, runtime falls back to `send` and no answer is lost. Cursor and Doubao don't support transcript under `sandbox: "scratch"` (setting it is rejected and the default falls back to `send` at runtime); the oncall sandbox is unaffected.
+Supported CLIs: Claude Code, Codex, TraeX, CoCo, Hermes, MTR, Pi, Oh My Pi, ebsd, Grok, Cursor, Doubao. Other CLIs (Antigravity, OpenCode, Relay, codex-app, …) do not support it; Antigravity only captures answers in zero-injection mode, so setting it explicitly is rejected. If you set `transcript` and later switch to an unsupported CLI, runtime falls back to `send` and no answer is lost. Under `sandbox: "scratch"` only Claude Code, Codex and TraeX session records are readable from the host; every other CLI falls back to `send` there at runtime (an explicit `transcript` is rejected for Cursor and Doubao). The oncall sandbox has one exception: Hermes' adapter does not mount `~/.hermes/state.db` into the host, so it also falls back to `send` at runtime; other CLIs are unaffected by oncall.
 
-```text
-/botconfig set replyDelivery transcript   # turn on
-/botconfig set replyDelivery send         # explicitly use botmux send (not recommended for Doubao)
-/botconfig unset replyDelivery            # back to default
+**How to turn it on**:
+
+- **Dashboard**: open "Bot Config → Advanced → Reply Delivery" and turn on **Auto-forward final reply** (turning it on writes `replyDelivery: "transcript"`, turning it off writes `replyDelivery: "send"`; greyed out when the current CLI or sandbox doesn't support it).
+- **`bots.json`**: set it explicitly on the bot entry:
+
+```json
+{ "replyDelivery": "transcript" }
 ```
 
-- Per-turn reminders and wrappers change from the next turn. The system prompt is set when a session starts, so running sessions need `/restart`.
-- Trade-off: 1:1 sessions lose the `<user_message>` / `<sender>` structure, so `/adopt` no longer recognizes them as botmux's own sessions.
-- The Dashboard "Transcript reply mode" switch writes this field; it's greyed out when the current CLI doesn't support it.
+- **Lark command**:
+
+```text
+/botconfig set replyDelivery transcript   # turn on auto-forward final reply
+/botconfig set replyDelivery send         # explicitly use botmux send (not recommended for Doubao)
+/botconfig unset replyDelivery            # back to this CLI's default (send except Doubao)
+```
+
+- After changing `replyDelivery`, the per-turn reminder and wrapper change from the next turn; the system prompt and how the final reply is forwarded follow the CLI process, so they switch after `/restart` or when the session relaunches its CLI. When a restarted daemon re-attaches a CLI that kept running (tmux and other persistent backends), that CLI keeps the mode it was launched with.
+- When upgrading from v3.59.25–v3.59.29 (where `transcript` was temporarily the default): bots without an explicit `replyDelivery` return to `send` on new sessions or `/restart`, while surviving persistent panes keep their launch mode without dropping replies. Bots with an explicit `"transcript"` stay enabled.
+- When a legacy pane has no launch snapshot, the compatibility value inferred on its first reattach is frozen into the session record; later daemon reattachments no longer recompute it from live config, and only a CLI switch invalidates it. If you edited `replyDelivery` **before that first post-upgrade reattach** without restarting the CLI, no evidence can exactly recover its historical config: run `/restart` once so its prompt and forwarding gate converge on the new config.
+- Bot-to-bot collaboration is unchanged: replying to or @-mentioning another bot still takes `botmux send --mention` (or `--mention-back`); the final reply card does not @ the other bot.
+- Silent scheduled tasks are unchanged: their final reply never reaches the chat, and the model still runs `botmux send` when the notify condition is met.
+- Cost: 1:1 sessions lose the `<user_message>` / `<sender>` structure, so `/adopt` no longer recognizes them as botmux's own sessions by content (exclusion by session ID still applies).
 
 ### Turning off the sender tag (`senderTag: false`)
 
@@ -636,7 +696,7 @@ When off (the default), replies and cards are sent as written and no related rul
 - Reply processing and the per-turn reminder apply immediately; the full rule in the system prompt applies from the next new session.
 - The Dashboard switch "Bot Config → Message Cards → Development host addresses" writes this field.
 
-### Zero prompt injection (`promptInjection: "none"`)
+### Zero prompt injection (`promptInjection: "none"`) {#zero-prompt-injection}
 
 For multi-agent pipelines where a lead bot hands out work and sub-bots just execute, or whenever you don't want botmux adding anything to the prompt.
 
@@ -649,7 +709,7 @@ What happens:
 
 - **Only the task and attachments are passed**: no botmux system prompt, per-turn reminders, identity info, role, whiteboard, memory or skill catalog. The CLI's own system prompt and the project's `AGENTS.md` are still handled by the CLI.
 - **Answers are forwarded automatically**: the final answer is taken from the CLI's session record and sent back to Feishu, mentioning the person who sent the task by default. Names of other bots in the group (like `@Reviewer`) become real Feishu mentions.
-- **Supported CLIs**: Claude Code, Codex, TraeX, CoCo, Hermes, MTR, Pi, Oh My Pi, ebsd, Grok, Cursor, Doubao, Antigravity. Local backends only: tmux / pty / zellij / herdr / zmx (Antigravity doesn't support zmx). Cursor and Antigravity don't support the `scratch` sandbox. Remote backends and v3 workflows are not supported yet.
+- **Supported CLIs**: Claude Code, Codex, TraeX, CoCo, Hermes, MTR, Pi, Oh My Pi, ebsd, Grok, Cursor, Doubao, Antigravity. Local backends only: tmux / pty / zellij / herdr / zmx / hc (Antigravity doesn't support zmx). Cursor and Antigravity don't support the `scratch` sandbox. Hermes doesn't support the `oncall` sandbox (`~/.hermes/state.db` is not mounted into the host). Remote backends and v3 workflows are not supported yet.
 
 Technical details: [`docs/zero-prompt-injection.md`](https://github.com/deepcoldy/botmux/blob/master/docs/zero-prompt-injection.md).
 
@@ -896,7 +956,7 @@ Rules:
 - Within a layer, a variable is either "set" or "removed". "Restore inheritance" deletes this layer's entry, so the value falls back to the layer below.
 - `PATH` and `HOME` can be overridden but not removed.
 - A layer's sets and removes together are capped at 4 KB (tmux limits single command length). Saving more is rejected; an old config that's already over can always be made smaller.
-- For tmux / zellij / zmx sessions, removal is the last step of session startup, so same-named variables from the tmux server's global environment or shell startup files are removed too.
+- For tmux / zellij / zmx / hc sessions, removal is the last step of session startup, so same-named variables from the tmux server's global environment or shell startup files are removed too.
 - With lark-cli app binding on, botmux takes over `ZDOTDIR` / `BASH_ENV`; with trigger-user auth on, also `GIT_ASKPASS` / `GIT_CONFIG_*`. These can't be set or removed on that bot.
 - No migration needed: `env` is the bot layer's "set". Without `envUnset` / `sessionEnv`, everything works as before.
 - riff / mojo sessions don't run on this machine; only this bot's `env` goes with them, and the global layer and removals don't apply.
@@ -937,7 +997,7 @@ Bad formats, unknown fields and reserved names are rejected outright, never sile
 
 **When it applies**: on the next cold start of a session. Offline CLI edits only change the file; the daemon reads it on its next start. When the daemon restarts and restores sessions whose policy no longer matches, it closes the old session first and starts fresh; if it can't confirm the old one is gone, it refuses to start. Environment a CLI has already read can't be revoked.
 
-**Coverage**: strict mode covers PTY, tmux, zellij and zmx sessions started by botmux, plus local Codex / TraeX App Servers and helper processes such as title generation. tmux / zellij no longer load the `launchShell` startup files and launch the CLI with a clean environment, so PATH, nvm, mise and the like must come from the baseline or your explicit config. `TERM` defaults to `xterm-256color` when missing.
+**Coverage**: strict mode covers PTY, tmux, zellij, zmx and hc sessions started by botmux, plus local Codex / TraeX App Servers and helper processes such as title generation. tmux / zellij / hc no longer load the `launchShell` startup files and launch the CLI with a clean environment, so PATH, nvm, mise and the like must come from the baseline or your explicit config. `TERM` defaults to `xterm-256color` when missing.
 
 **Not supported**: Herdr, Riff, Mojo, Forge launch mode, adopted external processes and external App Servers can't provide the same isolation yet; strict mode refuses them. Config and credential files the CLI reads itself, file permissions and cloud accounts are outside this policy.
 

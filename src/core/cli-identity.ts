@@ -1,3 +1,4 @@
+import { bytecloudExportBlocked, forgetBytedcliSessionPolicyReader } from './bytedcli-strict-session.js';
 /**
  * Session credential handoff for trigger-user CLI authentication.
  *
@@ -38,16 +39,20 @@ import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { jwtClaims } from '../utils/bytecloud-jwt-claims.js';
+import type { BytedcliGrantRegion, BytedcliPublishedRegionState, BytedcliPublishedRegionStates } from '../platform/bytedcli-grant-regions.js';
 import { clearLarkToolDelegations } from './lark-tool-delegation.js';
 import { GIT_CONFIG_PAIR_ENV_KEY, isCliIdentityPath } from '../utils/child-env.js';
 import { resolveEntrySpawn } from './self-spawn.js';
 import type { IdentityStorageModel } from './lark-tool-binding.js';
-import { capabilitiesOf, type TriggerUserAuthCapability as Capability, type TriggerUserAuthConfig, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
+import { capabilityOn, capabilitiesOf, type TriggerUserAuthCapability as Capability, type TriggerUserAuthConfig, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
 import { isUsableOpenId } from '../utils/user-token.js';
+import { readCliAuthEpoch } from '../services/cli-auth-epoch.js';
+import { personOf } from '../services/person-directory.js';
 import { logger } from '../utils/logger.js';
 import { ensureSessionTempLayout, sessionTempDir, sessionTempDirWithoutAlias } from './session-temp.js';
 import { ensureBackgroundJobHome, ensureMeegoStore, MEEGO_ENV_CREDENTIALS, MEEGO_STORE_DIR } from '../services/bytedcli-home.js';
-import { isUnattendedIdentityTurnId } from './workflow-event-turn.js';
+import { sharedLoginConsented } from '../services/shared-login-consent.js';
+import { isRunAsTurnId, isUnattendedIdentityTurnId, isWebhookCredentialTurn, WEBHOOK_CREDENTIAL_TURN_PREFIX } from './workflow-event-turn.js';
 import { NOT_AUTHORIZED_REASONS, PLATFORM_NOT_AUTHORIZED_REASONS, reasonTag } from './refusal-reasons.js';
 import { resolveBotmuxWrapperBinDir } from './botmux-wrapper.js';
 
@@ -67,9 +72,20 @@ export function sessionIdentityDir(sessionDataDir: string): string {
  * selection at them. Keyed on realpath so data-dir aliases cannot split the
  * store for one session.
  */
+/** A new object for every publication, even if the credentials are identical. */
+export interface ProvenIdentitySnapshot {
+  readonly body: string;
+  /** Local revocation fence captured at publication; checked again on every recall. */
+  readonly openId?: string;
+  readonly authEpoch?: number;
+  /** Known person-wide revocation fence, for /logout all's first atomic step. */
+  readonly personKey?: string;
+  readonly personEpoch?: number;
+}
+
 const provenIdentityContents = new Map<
   string,
-  Map<string, Partial<Record<IdentityTool, string>>>
+  Map<string, Partial<Record<IdentityTool, ProvenIdentitySnapshot>>>
 >();
 
 function provenSessionKey(sessionDataDir: string, sessionId: string): string {
@@ -96,10 +112,20 @@ export function rememberProvenIdentityContent(
   tool: IdentityTool,
   body: string,
 ): void {
+  if (tool !== 'lark-cli' && bytecloudExportBlocked(sessionDataDir, sessionId)) return;
   const key = provenSessionKey(sessionDataDir, sessionId);
   const turns = provenSessionMap(key, true)!;
   const tools = turns.get(turnId) ?? {};
-  tools[tool] = body;
+  const openId = stampedOpenId(body);
+  const denied = body.split('\n').includes(`${MODE_VAR}='denied'`);
+  const person = openId && !denied ? personOf(openId) : undefined;
+  tools[tool] = {
+    body,
+    // Denials carry no credential and must remain readable after a revocation;
+    // only granted snapshots are fenced by the shared auth epoch.
+    ...(openId && !denied ? { openId, authEpoch: readCliAuthEpoch(openId) } : {}),
+    ...(person ? { personKey: person.unionId, personEpoch: readCliAuthEpoch(person.unionId) } : {}),
+  };
   turns.set(turnId, tools);
 }
 
@@ -111,7 +137,31 @@ export function recallProvenIdentityContent(
   turnId: string,
   tool: IdentityTool,
 ): string | undefined {
-  return provenSessionMap(provenSessionKey(sessionDataDir, sessionId), false)?.get(turnId)?.[tool];
+  return recallProvenIdentitySnapshot(sessionDataDir, sessionId, turnId, tool)?.body;
+}
+
+export function recallProvenIdentitySnapshot(
+  sessionDataDir: string, sessionId: string, turnId: string, tool: IdentityTool,
+): ProvenIdentitySnapshot | undefined {
+  if (tool !== 'lark-cli' && bytecloudExportBlocked(sessionDataDir, sessionId)) return undefined;
+  const key = provenSessionKey(sessionDataDir, sessionId);
+  const turns = provenSessionMap(key, false);
+  const tools = turns?.get(turnId);
+  const snapshot = tools?.[tool];
+  if (!snapshot) return undefined;
+  const openIdRevoked = snapshot.openId && snapshot.authEpoch !== undefined
+    && readCliAuthEpoch(snapshot.openId) !== snapshot.authEpoch;
+  const personRevoked = snapshot.personKey && snapshot.personEpoch !== undefined
+    && readCliAuthEpoch(snapshot.personKey) !== snapshot.personEpoch;
+  if (openIdRevoked || personRevoked) {
+    // Another daemon may have performed /logout all. Its disk epoch is shared
+    // even though its in-memory identity map is not, so serving must fail closed.
+    delete tools![tool];
+    if (tools && Object.keys(tools).length === 0) turns?.delete(turnId);
+    if (turns?.size === 0) provenIdentityContents.delete(key);
+    return undefined;
+  }
+  return snapshot;
 }
 
 /** Forget one turn/tool, one whole turn, or everything the session holds. */
@@ -218,14 +268,14 @@ export function dropPublishedIdentitiesForOpenId(sessionDataDir: string, openId:
       if (!tools) continue;
       let removedBytedcli = false;
       for (const tool of Object.keys(tools) as IdentityTool[]) {
-        const body = tools[tool];
+        const body = tools[tool]?.body;
         if (typeof body !== 'string' || !identityMatchesOpenId(body, openId)) continue;
         delete tools[tool];
         dropped += 1;
         if (tool === 'bytedcli') removedBytedcli = true;
       }
       for (const name of COMPANION_TOOLS) {
-        const body = tools[name];
+        const body = tools[name]?.body;
         if (!removedBytedcli || typeof body !== 'string') continue;
         const stamped = stampedOpenId(body);
         if (stamped === undefined || stamped === openId) {
@@ -239,6 +289,62 @@ export function dropPublishedIdentitiesForOpenId(sessionDataDir: string, openId:
   }
   dropped += dropMatchingEnvFiles(sessionIdentityDir(sessionDataDir), openId);
   return dropped;
+}
+
+function bodyWithRequiredMeegoConsent(body: string, openId: string): string | undefined {
+  if (!identityMatchesOpenId(body, openId) || !body.split('\n').some(line => line.startsWith(`${MEEGO_HOME_VAR}=`))) return undefined;
+  if (body.split('\n').some(line => line === `${MEEGO_CONSENT_VAR}=required`)) return undefined;
+  return `${body}${body.endsWith('\n') ? '' : '\n'}${MEEGO_CONSENT_VAR}=required`;
+}
+
+/** A card denial does not revoke ByteCloud/Lark credentials, but an already
+ * published bytedcli snapshot must stop bypassing the Meego consent IPC. */
+export function requireMeegoConsentForPublishedIdentities(sessionDataDir: string, openId: string): number {
+  if (!isUsableOpenId(openId)) return 0;
+  const wanted = new Set<string>();
+  try { wanted.add(realpathSync(sessionDataDir)); } catch { /* dir may be missing */ }
+  wanted.add(resolve(sessionDataDir));
+  let changed = 0;
+  for (const key of [...provenIdentityContents.keys()]) {
+    let parsed: unknown;
+    try { parsed = JSON.parse(key); } catch { continue; }
+    if (!Array.isArray(parsed) || typeof parsed[0] !== 'string' || !wanted.has(parsed[0])) continue;
+    const turns = provenIdentityContents.get(key);
+    if (!turns) continue;
+    for (const tools of turns.values()) {
+      for (const tool of Object.keys(tools) as IdentityTool[]) {
+        const snapshot = tools[tool];
+        if (!snapshot) continue;
+        const body = bodyWithRequiredMeegoConsent(snapshot.body, openId);
+        if (!body) continue;
+        tools[tool] = { ...snapshot, body };
+        changed += 1;
+      }
+    }
+  }
+  const updateFiles = (dir: string): void => {
+    let entries: Dirent[];
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const ent of entries) {
+      if (ent.isSymbolicLink()) continue;
+      const path = join(dir, ent.name);
+      if (ent.isDirectory()) { updateFiles(path); continue; }
+      if (!ent.isFile() || !ent.name.endsWith('.env')) continue;
+      let before: string;
+      try { before = readFileSync(path, 'utf8'); } catch { continue; }
+      const after = bodyWithRequiredMeegoConsent(before, openId);
+      if (!after) continue;
+      try {
+        atomicWriteFileSync(path, after, { mode: 0o600 });
+        changed += 1;
+      } catch {
+        // If the old snapshot cannot be fenced, it must not remain executable.
+        try { rmSync(path, { force: true }); } catch { /* absence is retried on the next denial/logout */ }
+      }
+    }
+  };
+  updateFiles(sessionIdentityDir(sessionDataDir));
+  return changed;
 }
 
 /**
@@ -404,8 +510,10 @@ export function sessionActiveTurnIdentityPath(sessionDataDir: string, sessionId:
  * queued input to the CLI, which is later than the daemon's acceptance of that
  * message and possibly much later.
  *
- * Best-effort: a failure here can only cost a refused command, never a wrong
- * identity, because the wrapper treats an unreadable turn file as a mismatch.
+ * Best-effort for ordinary turns. A runAs turn is different: before its marker
+ * changes, synchronously invalidate the previous single-model snapshots. If that
+ * invalidation or the marker write fails, throw so the worker cannot hand the
+ * turn to the CLI with the previous person's file still executable.
  */
 export function publishActiveTurn(
   sessionDataDir: string,
@@ -416,6 +524,21 @@ export function publishActiveTurn(
   identityTurnId: string | undefined = turnId,
 ): void {
   const dir = sessionIdentityDataDir(sessionDataDir, sessionId);
+  const runAsTurn = isRunAsTurnId(turnId);
+  if (runAsTurn) {
+    let sameActiveTurn = false;
+    try {
+      const current = readFileSync(sessionActiveTurnPath(sessionDataDir, sessionId), 'utf8').split('\n');
+      sameActiveTurn = current[0] === turnId && current[1] === (callerOpenId ?? '')
+        && current[3] === (identityTurnId ?? turnId ?? '');
+    } catch { /* no readable old marker means this is a new runAs activation */ }
+    if (!sameActiveTurn) {
+      // Deliberately strict: a failure must escape before the live marker changes.
+      for (const tool of Object.keys(IDENTITY_ENV_KEYS) as TriggerUserAuthTool[]) {
+        rmSync(join(dir, `${tool}.env`), { force: true });
+      }
+    }
+  }
   try {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     // turn, caller, identity key and identity turn live in ONE file so readers
@@ -428,7 +551,10 @@ export function publishActiveTurn(
       `${turnId ?? ''}\n${callerOpenId ?? ''}\n${identityTurnId ? identityTurnKey(identityTurnId) : ''}\n${identityTurnId ?? ''}\n`,
       { mode: 0o600 },
     );
-  } catch { /* best-effort: a stale/absent turn file refuses, never misattributes */ }
+  } catch (error) {
+    if (runAsTurn) throw error;
+    // Ordinary turns keep the legacy best-effort marker behavior.
+  }
   try {
     atomicWriteFileSync(
       sessionActiveTurnIdentityPath(sessionDataDir, sessionId),
@@ -562,6 +688,9 @@ export interface BytedCliIdentity extends TurnBound {
   /** Who was asked for {@link regionalCloudJwts}; only shapes the refusal
    *  text for a missing region. See {@link BytedcliRegionalJwtSource}. */
   regionalCloudJwtSource?: BytedcliRegionalJwtSource;
+  regionalCloudJwtStates?: BytedcliPublishedRegionStates;
+  /** This proven publication can ask the platform again within the turn. */
+  retryRegionalCloudJwts?: true;
   /** See {@link LarkCliIdentity.openId}. */
   openId?: string;
   /**
@@ -580,6 +709,9 @@ export interface BytedCliIdentity extends TurnBound {
    * {@link writeSessionIdentity} for an identity with an open_id.
    */
   meegoHome?: string;
+  /** The person has not let this bot use their Meego login yet
+   *  (services/shared-login-consent.ts): a Meego call asks botmux first. */
+  meegoConsentRequired?: true;
   /** ByteCloud is native for this bot and only Meego is the person's: `cloudJwt`
    *  is empty and no companion identity is published. */
   meegoOnly?: true;
@@ -626,6 +758,7 @@ export interface DeniedIdentity extends TurnBound {
 export interface CodebaseCliIdentity extends TurnBound {
   tool: typeof CODEBASE_COMPANION_TOOL;
   codeJwt: string;
+  home?: string;
   /** See {@link LarkCliIdentity.openId}. */
   openId?: string;
 }
@@ -635,6 +768,7 @@ export interface CodebaseCliIdentity extends TurnBound {
 export interface BitscliIdentity extends TurnBound {
   tool: typeof BITSCLI_COMPANION_TOOL;
   cloudJwt: string;
+  webhookUsername?: string;
   codeJwt?: string;
   /** The bytedcli identity's per-person HOME: bitscli reads machine config
    *  files from HOME, so it must see the same scratch directory. */
@@ -669,13 +803,15 @@ const UNATTENDED_VAR = 'BOTMUX_IDENTITY_UNATTENDED';
 const HOME_VAR = 'BOTMUX_IDENTITY_HOME';
 /** See {@link BytedCliIdentity.meegoHome}. */
 const MEEGO_HOME_VAR = 'BOTMUX_MEEGO_HOME';
+/** See {@link BytedCliIdentity.meegoConsentRequired}. */
+const MEEGO_CONSENT_VAR = 'BOTMUX_MEEGO_CONSENT';
 
 /**
  * ByteCloud JWTs are partition-scoped. The daemon mints one per region and
  * the bytedcli wrapper picks the one matching the call's `--site` (or
  * BYTEDCLI_CLOUD_SITE), so these never reach the child under their own names.
  */
-export type BytedcliRegion = 'i18n' | 'i18nbd' | 'tx' | 'cn';
+export type BytedcliRegion = BytedcliGrantRegion;
 const BYTEDCLI_REGIONAL_JWT_VARS: Record<BytedcliRegion, string> = {
   i18n: 'BOTMUX_IDENTITY_CLOUD_JWT_I18N',
   i18nbd: 'BOTMUX_IDENTITY_CLOUD_JWT_I18NBD',
@@ -715,8 +851,20 @@ const BYTEDCLI_SITE_ALIASES: Readonly<Record<string, string>> = {
  */
 export type BytedcliRegionalJwtSource = 'local' | 'platform' | 'platform-legacy';
 const BYTEDCLI_REGIONAL_SOURCE_VAR = 'BOTMUX_IDENTITY_REGIONAL_SOURCE';
-// A turn's tickets are fixed when the turn is prepared, so a retry inside the
-// same turn gets the same answer: the hints say to send a new message.
+const BYTEDCLI_REGIONAL_STATE_VARS: Record<BytedcliRegion, string> = {
+  i18n: 'BOTMUX_IDENTITY_REGIONAL_STATE_I18N',
+  i18nbd: 'BOTMUX_IDENTITY_REGIONAL_STATE_I18NBD',
+  tx: 'BOTMUX_IDENTITY_REGIONAL_STATE_TX',
+  cn: 'BOTMUX_IDENTITY_REGIONAL_STATE_CN',
+};
+const BYTEDCLI_REGIONAL_RETRY_VAR = 'BOTMUX_IDENTITY_REGIONAL_RETRY';
+const BYTEDCLI_REGION_STATE_HINTS: Partial<Record<BytedcliPublishedRegionState, string>> = {
+  not_authorized: '发起人尚未授权这个站点，请前往平台凭据页授权后发一条新消息再试。',
+  reauth_required: '发起人在这个站点的授权已失效，请前往平台凭据页重新授权后发一条新消息再试。',
+  pending: '平台仍在签发这个分区的凭据。',
+  failed: '平台本次未能签发这个分区的凭据。',
+  retry_exhausted: '本轮这个分区的补票已达上限，请发一条新消息再试；若仍缺票，请检查平台凭据页的站点授权。',
+};
 const BYTEDCLI_REGIONAL_MISSING_HINTS: Record<BytedcliRegionalJwtSource, string> = {
   local: '本机为发起人签票时没有签到这个分区的票：bytedcli 的登录按站点分开保存，本机的按人授权只登录了默认站点，发起人没在该站点另外登录过就签不出；也可能发起人没有该分区权限，或这次签票失败。可让 bot 改用平台授权（平台凭据页可为海外站点单独授权）。本轮内重试拿不到新票，处理后发一条新消息再试。',
   platform: '平台为发起人签票时没有签出这个分区的票：海外站点要在平台凭据页单独授权，发起人可能还没授权该站点，或该站点授权已失效；也可能这次签票失败。本轮内重试拿不到新票；授权该站点后发一条新消息再试。',
@@ -725,9 +873,9 @@ const BYTEDCLI_REGIONAL_MISSING_HINTS: Record<BytedcliRegionalJwtSource, string>
 const BYTEDCLI_REGIONAL_MISSING_DEFAULT_HINT = '请确认发起人有该分区的权限后，发一条新消息再试。';
 
 /** bytedcli's root options that take a value (`ROOT_OPTIONS_WITH_VALUE` in its
- *  root-argv, 0.191), so the command after them can be found. */
+ *  root-argv, 0.203), so the command after them can be found. */
 const BYTEDCLI_ROOT_OPTIONS_WITH_VALUE = [
-  '--jq', '--site', '--cloud-site', '--auth-site', '--as', '--ai-auth-subject', '--ai-auth-app-key',
+  '--jq', '--site', '--network-profile', '--cloud-site', '--auth-site', '--as', '--ai-auth-subject', '--ai-auth-app-key',
   '--bytecloud-user-jwt-file', '--profile', '--vregion', '--vdc', '--socks5-proxy', '--http-proxy',
   '--http-print', '--http-header', '--http-trace-file', '--http-body-limit', '--http-timeout-ms',
   '--http-retry-count', '--http-retry-base-delay-ms', '--http-retry-max-delay-ms',
@@ -742,12 +890,13 @@ const BYTEDCLI_REGION_FREE_COMMANDS = ['help', 'codebase', 'meego'] as const;
  * `__botmux_bd_region_free "$@"`: 0 when this invocation does not use the
  * ByteCloud JWT of its site's partition — help or version output, no command
  * at all, or a {@link BYTEDCLI_REGION_FREE_COMMANDS} command. Finds the command
- * the way bytedcli's getFirstCommandArgIndex does. Anything it cannot place
- * answers 1, so a missing ticket is refused rather than let through.
+ * the way bytedcli's getFirstCommandArgIndex does. It also marks a Codebase
+ * command that was not short-circuited by a help/version flag.
+ * Anything it cannot place answers 1, so a missing ticket is refused.
  */
 const BYTEDCLI_REGION_FREE_FN: readonly string[] = [
   '__botmux_bd_region_free() {',
-  '  __botmux_rf_skip=; __botmux_rf_cmd=',
+  '  __botmux_rf_skip=; __botmux_rf_cmd=; __botmux_rf_codebase=',
   '  for __botmux_rf_a in "$@"; do',
   '    if [ -n "$__botmux_rf_skip" ]; then __botmux_rf_skip=; continue; fi',
   '    case "$__botmux_rf_a" in',
@@ -759,10 +908,12 @@ const BYTEDCLI_REGION_FREE_FN: readonly string[] = [
   '    case "$__botmux_rf_a" in',
   '      -h|--version|-V) return 0 ;;',
   `      ${BYTEDCLI_ROOT_OPTIONS_WITH_VALUE.join('|')}) __botmux_rf_skip=1 ;;`,
+  '      --*=*) ;;',
   '      -*) ;;',
   '      *) __botmux_rf_cmd=$__botmux_rf_a ;;',
   '    esac',
   '  done',
+  '  [ "$__botmux_rf_cmd" != codebase ] || __botmux_rf_codebase=1',
   '  case "$__botmux_rf_cmd" in',
   `    ''|${BYTEDCLI_REGION_FREE_COMMANDS.join('|')}) return 0 ;;`,
   '  esac',
@@ -777,14 +928,16 @@ function anyCaseGlob(site: string): string {
 
 /** Shell lines: `case "$<siteVar>"` setting `<jwtVar>` to this identity's
  *  token for that site's region, and `<regionVar>` (when given) to the region. */
-function bytedcliSiteRegionCase(siteVar: string, jwtVar: string, regionVar?: string): string[] {
+function bytedcliSiteRegionCase(siteVar: string, jwtVar?: string, regionVar?: string, stateVar?: string): string[] {
   const cases = (Object.keys(BYTEDCLI_SITE_REGIONS) as BytedcliRegion[]).map(region => {
     const sites = BYTEDCLI_SITE_REGIONS[region];
     const aliases = Object.keys(BYTEDCLI_SITE_ALIASES).filter(alias => sites.includes(BYTEDCLI_SITE_ALIASES[alias]));
     // The `|` alternatives are joined here, as literal text: sh does not read
     // a `|` that comes out of a parameter expansion as a pattern separator.
     const setRegion = regionVar ? `${regionVar}=${region}; ` : '';
-    return `    ${[...sites, ...aliases].map(anyCaseGlob).join('|')}) ${setRegion}${jwtVar}=$${BYTEDCLI_REGIONAL_JWT_VARS[region]} ;;`;
+    const setJwt = jwtVar ? `${jwtVar}=$${BYTEDCLI_REGIONAL_JWT_VARS[region]}` : ':';
+    const setState = stateVar ? ` ${stateVar}=$${BYTEDCLI_REGIONAL_STATE_VARS[region]}` : '';
+    return `    ${[...sites, ...aliases].map(anyCaseGlob).join('|')}) ${setRegion}${setJwt}${setState} ;;`;
   });
   return [`  case "$${siteVar}" in`, ...cases, '  esac'];
 }
@@ -799,29 +952,10 @@ function bytedcliSiteTrim(siteVar: string): string[] {
   ];
 }
 
-/**
- * Shell lines selecting the regional ByteCloud JWT for this call's site.
- *
- * A call whose global site requires a missing partition token reports that
- * partition before invoking bytedcli. Help and commands with their own
- * credentials can still run (see {@link BYTEDCLI_REGION_FREE_FN}).
- *
- * The global site is read the way bytedcli 0.191 reads it: from the root
- * options only — it enables positional options, so a `--site` after the
- * command is that command's own option (a filter for `bytecloud
- * list-legacy-vregions`, a preset for `forge`), not the site the call is
- * authenticated against; `--cloud-site` is its spelling of `--site`; an empty
- * `--site` counts as not given (the variable then decides); the value is
- * trimmed with JS `trim()` and matched in any case.
- *
- * Which token is swapped in is decided separately and as before (#2472): by
- * the last `--site` anywhere, so a command that authenticates against its own
- * `--site` (nac) keeps getting the partition token it was getting.
- */
-function bytedcliRegionalSelection(): string[] {
+/** Resolve the global authentication site from root options, before the first
+ * command. A subcommand's own --site is still used for token overrides below. */
+function bytedcliGlobalSite(): string[] {
   const rootValueOptions = BYTEDCLI_ROOT_OPTIONS_WITH_VALUE.filter(option => option !== '--site' && option !== '--cloud-site');
-  const hints = (Object.keys(BYTEDCLI_REGIONAL_MISSING_HINTS) as BytedcliRegionalJwtSource[]).map(source =>
-    `      ${source}) __botmux_hint=${shellSingleQuote(BYTEDCLI_REGIONAL_MISSING_HINTS[source])} ;;`);
   return [
     // The global site: the last --site among the root options, which end at
     // the first command the way bytedcli's getFirstCommandArgIndex finds it.
@@ -843,25 +977,13 @@ function bytedcliRegionalSelection(): string[] {
     '  done',
     '  if [ -z "$__botmux_gsite" ]; then __botmux_gsite=${BYTEDCLI_CLOUD_SITE:-}; fi',
     ...bytedcliSiteTrim('__botmux_gsite'),
-    '  __botmux_region=',
-    '  __botmux_regional=',
-    ...bytedcliSiteRegionCase('__botmux_gsite', '__botmux_regional', '__botmux_region'),
-    '  if [ -n "$__botmux_region" ] && [ -z "$__botmux_regional" ] && ! __botmux_bd_region_free "$@"; then',
-    `    case "$${BYTEDCLI_REGIONAL_SOURCE_VAR}" in`,
-    ...hints,
-    `      *) __botmux_hint=${shellSingleQuote(BYTEDCLI_REGIONAL_MISSING_DEFAULT_HINT)} ;;`,
-    '    esac',
-    // printf's format carries no prose: the site is the caller's argument.
-    "    printf '%s%s%s%s%s%s%s\\n' "
-      + `${shellSingleQuote('botmux: bytedcli 这次调用的站点 ')} "$__botmux_gsite" `
-      + `${shellSingleQuote(' 属于 ')} "$__botmux_region" `
-      + `${shellSingleQuote(' 分区，需要发起人在该分区的 ByteCloud JWT，但本轮发起人身份里没有这张票，命令未执行。botmux 不会拿默认分区的票去请求 ')} "$__botmux_region" `
-      + `${shellSingleQuote(' 分区（那只会被对方以 401 / 未登录拒绝）。')} >&2`,
-    `    printf '%s\\n' "$__botmux_hint" '[reason=regional_jwt_missing]' >&2`,
-    `    exit ${IDENTITY_DENIED_EXIT_CODE}`,
-    '  fi',
-    // The token to send: by the last --site anywhere (#2472). Arguments are
-    // only read, never rewritten: "$@" is passed to the tool unchanged.
+  ];
+}
+
+/** The last --site anywhere still controls token selection for commands whose
+ * subcommand authenticates against its own site. Arguments are only read. */
+function bytedcliSelectedSite(): string[] {
+  return [
     '  __botmux_site=',
     '  __botmux_next=',
     '  for __botmux_arg in "$@"; do',
@@ -875,10 +997,55 @@ function bytedcliRegionalSelection(): string[] {
     '  done',
     '  if [ -z "$__botmux_site" ]; then __botmux_site=${BYTEDCLI_CLOUD_SITE:-}; fi',
     ...bytedcliSiteTrim('__botmux_site'),
+  ];
+}
+
+/** Refuse a missing global partition and then select the token. */
+function bytedcliRegionalSelection(): string[] {
+  const hints = (Object.keys(BYTEDCLI_REGIONAL_MISSING_HINTS) as BytedcliRegionalJwtSource[]).map(source =>
+    `      ${source}) __botmux_hint=${shellSingleQuote(BYTEDCLI_REGIONAL_MISSING_HINTS[source])} ;;`);
+  const stateHints = Object.entries(BYTEDCLI_REGION_STATE_HINTS).map(([state, hint]) =>
+    `      ${state}) __botmux_hint=${shellSingleQuote(hint)} ;;`);
+  const retryHint = '可稍等后重试本命令。若持续失败，请发一条新消息再试。';
+  return [
+    '  __botmux_region=',
+    '  __botmux_state=',
+    '  __botmux_regional=',
+    ...bytedcliSiteRegionCase('__botmux_gsite', '__botmux_regional', '__botmux_region', '__botmux_state'),
+    '  if [ -n "$__botmux_region" ] && [ -z "$__botmux_regional" ] && ! __botmux_bd_region_free "$@"; then',
+    `    case "$${BYTEDCLI_REGIONAL_SOURCE_VAR}" in`,
+    ...hints,
+    `      *) __botmux_hint=${shellSingleQuote(BYTEDCLI_REGIONAL_MISSING_DEFAULT_HINT)} ;;`,
+    '    esac',
+    '    case "$__botmux_state" in',
+    ...stateHints,
+    '    esac',
+    '    case "$__botmux_state" in',
+    '      not_authorized|reauth_required|retry_exhausted) ;;',
+    `      pending|failed) if [ -n "$${BYTEDCLI_REGIONAL_RETRY_VAR}" ] && [ "$__botmux_region" != cn ]; then`,
+    `        __botmux_hint="$__botmux_hint"${shellSingleQuote(retryHint)}`,
+    '      else',
+    `        __botmux_hint="$__botmux_hint"${shellSingleQuote('请稍等后发一条新消息再试。')}`,
+    '      fi ;;',
+    `      *) if [ -n "$${BYTEDCLI_REGIONAL_RETRY_VAR}" ] && [ "$__botmux_region" != cn ]; then`,
+    `        __botmux_hint=${shellSingleQuote('平台本次没有返回该分区的票。' + retryHint + '若仍缺这张票，请在平台凭据页确认该站点授权。')}`,
+    '      fi ;;',
+    '    esac',
+    // printf's format carries no prose: the site is the caller's argument.
+    "    printf '%s%s%s%s%s%s%s\\n' "
+      + `${shellSingleQuote('botmux: bytedcli 这次调用的站点 ')} "$__botmux_gsite" `
+      + `${shellSingleQuote(' 属于 ')} "$__botmux_region" `
+      + `${shellSingleQuote(' 分区，需要发起人在该分区的 ByteCloud JWT，但本轮发起人身份里没有这张票，命令未执行。botmux 不会拿默认分区的票去请求 ')} "$__botmux_region" `
+      + `${shellSingleQuote(' 分区（那只会被对方以 401 / 未登录拒绝）。')} >&2`,
+    `    printf '%s\\n' "$__botmux_hint" '[reason=regional_jwt_missing]' >&2`,
+    `    exit ${IDENTITY_DENIED_EXIT_CODE}`,
+    '  fi',
     '  __botmux_regional=',
     ...bytedcliSiteRegionCase('__botmux_site', '__botmux_regional'),
-    '  if [ -n "$__botmux_regional" ]; then BYTEDCLI_USER_CLOUD_JWT=$__botmux_regional; fi',
-    `  unset __botmux_site __botmux_gsite __botmux_next __botmux_skip __botmux_arg __botmux_region __botmux_regional ${BYTEDCLI_REGIONAL_SOURCE_VAR} ${Object.values(BYTEDCLI_REGIONAL_JWT_VARS).join(' ')}`,
+    // Once the fallback was selected, a concurrent publication that gains a
+    // regional JWT must not replace the default ticket we actually resolved.
+    '  if [ -n "$__botmux_regional" ] && [ "$__botmux_followup_region" != default ]; then BYTEDCLI_USER_CLOUD_JWT=$__botmux_regional; fi',
+    `  unset __botmux_site __botmux_gsite __botmux_next __botmux_skip __botmux_arg __botmux_region __botmux_regional __botmux_state __botmux_requested_region __botmux_codebase __botmux_global_region __botmux_selected_region __botmux_global_regional __botmux_followup_region ${BYTEDCLI_REGIONAL_SOURCE_VAR} ${BYTEDCLI_REGIONAL_RETRY_VAR} ${Object.values(BYTEDCLI_REGIONAL_JWT_VARS).join(' ')} ${Object.values(BYTEDCLI_REGIONAL_STATE_VARS).join(' ')}`,
   ];
 }
 
@@ -922,10 +1089,12 @@ export function renderIdentityEnv(identity: CliIdentity): string {
     );
   } else if (identity.tool === CODEBASE_COMPANION_TOOL) {
     pairs.push([MODE_VAR, 'user'], ['CODEBASE_CLI_USER_JWT', identity.codeJwt]);
+    if (identity.home) pairs.push([HOME_VAR, identity.home]);
   } else if (identity.tool === BITSCLI_COMPANION_TOOL) {
     pairs.push([MODE_VAR, 'user'], ['AIME_USER_CLOUD_JWT', identity.cloudJwt], ['CLOUD_JWT', identity.cloudJwt],
       ['BYTEDCLI_USER_CLOUD_JWT', identity.cloudJwt]);
     if (identity.codeJwt) pairs.push(['CODEBASE_CLI_USER_JWT', identity.codeJwt]);
+    if (identity.webhookUsername) pairs.push(['USER', identity.webhookUsername], ['USERNAME', identity.webhookUsername]);
     if (identity.home) pairs.push([HOME_VAR, identity.home]);
   } else {
     pairs.push([MODE_VAR, 'user']);
@@ -939,10 +1108,16 @@ export function renderIdentityEnv(identity: CliIdentity): string {
       if (key && jwt) pairs.push([key, jwt]);
     }
     if (identity.regionalCloudJwtSource) pairs.push([BYTEDCLI_REGIONAL_SOURCE_VAR, identity.regionalCloudJwtSource]);
+    if (identity.retryRegionalCloudJwts) pairs.push([BYTEDCLI_REGIONAL_RETRY_VAR, '1']);
+    for (const [region, state] of Object.entries(identity.regionalCloudJwtStates ?? {})) {
+      const key = BYTEDCLI_REGIONAL_STATE_VARS[region as BytedcliRegion];
+      if (key && state) pairs.push([key, state]);
+    }
     // Same variable the lark-cli device-code identity uses: the wrapper scopes
     // HOME to this exec only (see renderIdentityWrapper).
     if (identity.home) pairs.push([HOME_VAR, identity.home]);
     if (identity.meegoHome) pairs.push([MEEGO_HOME_VAR, identity.meegoHome]);
+    if (identity.meegoHome && identity.meegoConsentRequired) pairs.push([MEEGO_CONSENT_VAR, 'required']);
   }
   if (identity.turnId) pairs.push([TURN_VAR, identity.turnId]);
   if (isUnattendedIdentityTurnId(identity.turnId)) pairs.push([UNATTENDED_VAR, '1']);
@@ -999,7 +1174,7 @@ function shellSingleQuoteMultiline(value: string): string {
 export function bytedcliTurnHome(
   sessionDataDir: string,
   sessionId: string,
-  identity: Pick<BytedCliIdentity, 'openId'>,
+  identity: Pick<BytedCliIdentity, 'openId' | 'turnId'>,
 ): string {
   return bytedcliHomeFromBase(sessionTempDir(sessionDataDir, sessionId), sessionId, identity);
 }
@@ -1018,14 +1193,15 @@ export function bytedcliTurnHome(
 function bytedcliHomeFromBase(
   base: string,
   sessionId: string,
-  identity: Pick<BytedCliIdentity, 'openId'>,
+  identity: Pick<BytedCliIdentity, 'openId' | 'turnId'>,
 ): string {
   return canonicalPathNearest(join(base, 'identity-home', 'bytedcli', bytedcliHomeDigest(sessionId, identity)));
 }
 
-/** Directory name for one person (or the session fallback) within a scratch. */
-function bytedcliHomeDigest(sessionId: string, identity: Pick<BytedCliIdentity, 'openId'>): string {
-  const key = identity.openId ? `open_id:${identity.openId}` : `session:${sessionId}`;
+/** Stored authorizations share a per-person HOME. Webhook credentials get a fresh HOME per request. */
+function bytedcliHomeDigest(sessionId: string, identity: Pick<BytedCliIdentity, 'openId' | 'turnId'>): string {
+  const key = identity.turnId && isWebhookCredentialTurn(identity.turnId) ? `webhook:${identity.turnId}`
+    : identity.openId ? `open_id:${identity.openId}` : `session:${sessionId}`;
   return createHash('sha256').update(key).digest('hex').slice(0, 16);
 }
 
@@ -1067,6 +1243,8 @@ function bytedcliHomeRoot(sessionDataDir: string, sessionId: string): string {
  *  short-alias layout (or falls back to the cache-root spelling) and only then
  *  computes the path, so the published HOME is the short one and the executor is
  *  never the first writer of the layout. See {@link bytedcliHomeRoot}. */
+export function publishedIdentityShape(sessionDataDir: string, sessionId: string, identity: BytedCliIdentity): BytedCliIdentity;
+export function publishedIdentityShape(sessionDataDir: string, sessionId: string, identity: CliIdentity): CliIdentity;
 export function publishedIdentityShape(sessionDataDir: string, sessionId: string, identity: CliIdentity): CliIdentity {
   if (identity.tool !== 'bytedcli' || 'mode' in identity) return identity;
   if (identity.home) return identity;
@@ -1080,10 +1258,11 @@ export function publishedIdentityShape(sessionDataDir: string, sessionId: string
 /** Created here, on the host, so a session that can see the directory can use
  *  it and one that cannot (a sandbox masks it) is told so by its absence. A
  *  failure only costs this turn the shared Meego login, never the identity. */
-export function meegoStoreShape(openId: string | undefined): Pick<BytedCliIdentity, 'meegoHome'> {
+export function meegoStoreShape(openId: string | undefined, appId: string): Pick<BytedCliIdentity, 'meegoHome' | 'meegoConsentRequired'> {
   if (!isUsableOpenId(openId)) return {};
   try {
-    return { meegoHome: ensureMeegoStore(openId) };
+    const meegoHome = ensureMeegoStore(openId);
+    return sharedLoginConsented(appId, openId) ? { meegoHome } : { meegoHome, meegoConsentRequired: true };
   } catch (error) {
     logger.warn(`[cli-identity] Meego store unavailable, publishing without it: ${
       error instanceof Error ? error.message : String(error)}`);
@@ -1110,6 +1289,9 @@ export function writeSessionIdentity(
   published: CliIdentity,
   model: IdentityStorageModel,
 ): string {
+  if (published.tool !== 'lark-cli' && bytecloudExportBlocked(sessionDataDir, sessionId)) {
+    throw new Error('ByteCloud credential export is unavailable for a strict session');
+  }
   const identity = publishedIdentityShape(sessionDataDir, sessionId, published);
   const body = renderIdentityEnv(identity);
   const path = sessionIdentityPath(sessionDataDir, sessionId, identity.tool, identity.turnId);
@@ -1303,6 +1485,7 @@ export function clearSessionIdentity(
  *  only; single-snapshot files and any on-disk leftovers from an older layout
  *  are removed as well. */
 export function clearAllSessionIdentities(sessionDataDir: string, sessionId: string): void {
+  forgetBytedcliSessionPolicyReader(sessionDataDir, sessionId);
   clearLarkToolDelegations(sessionDataDir, sessionId);
   forgetProvenIdentityContent(sessionDataDir, sessionId);
   for (const tool of Object.keys(IDENTITY_ENV_KEYS) as TriggerUserAuthTool[]) {
@@ -1389,8 +1572,8 @@ const BYTEDCLI_SCAN_FN: readonly string[] = [
   '        --) __botmux_sc_end=1; continue ;;',
   `        ${[...BYTEDCLI_ROOT_OPTIONS_WITH_VALUE, '--tenant', '--session-id'].join('|')}) __botmux_sc_skip=1; continue ;;`,
   '        -h|--help|-V|--version) [ -n "$__botmux_sc_optprev" ] || __botmux_sc_help=1; continue ;;',
-  '        -d|--debug|-j|--json|--nomask|--yes|--color|--no-color|--tls1.2|--http-debug|--no-auto-upgrade|--all-help) continue ;;',
-  '        -[dhjV][dhjV]*) case "$__botmux_sc_a" in *[hV]*) [ -n "$__botmux_sc_optprev" ] || __botmux_sc_help=1 ;; esac; continue ;;',
+  '        -d|--debug|-j|--json|-json|-v|--verbose|--nomask|--yes|--color|--no-color|--tls1.2|--http-debug|--no-auto-upgrade|--all-help) continue ;;',
+  '        -[dhjvV][dhjvV]*) case "$__botmux_sc_a" in *[hV]*) [ -n "$__botmux_sc_optprev" ] || __botmux_sc_help=1 ;; esac; continue ;;',
   // `--session[=…]` / `--session-method[=…]` make `auth login` the browser-session login, not the ByteCloud one (`--session-id` is another option).
   '        --session-method) __botmux_sc_websess=1; __botmux_sc_skip=1; continue ;;',
   '        --session|--session=*|--session-method=*) __botmux_sc_websess=1; continue ;;',
@@ -1446,6 +1629,17 @@ const BYTEDCLI_MEEGO_FN: readonly string[] = [
   '  [ "$__botmux_sc_w1" = meego ] || return 1',
   `  if [ -n "$__botmux_sc_login" ]; then printf '%s' login; return 0; fi`,
   '  case "$__botmux_sc_w2" in ""|status|logout|config|help) return 1 ;; esac',
+  `  printf '%s' "$__botmux_sc_w2"`,
+  '}',
+  // Consent also covers operations that read or mutate an existing shared
+  // store without needing a login first (status/logout/config). Keep this
+  // separate from the missing-login classifier so e.g. logout with no store
+  // does not mint a device link.
+  '__botmux_meego_access() {',
+  '  [ -z "$__botmux_sc_help" ] || return 1',
+  '  [ "$__botmux_sc_w1" = meego ] || return 1',
+  '  [ -z "$__botmux_sc_login" ] || return 1',
+  '  case "$__botmux_sc_w2" in ""|help) return 1 ;; esac',
   `  printf '%s' "$__botmux_sc_w2"`,
   '}',
   // The Meego tenant this call runs under, in bytedcli's order: the
@@ -1507,6 +1701,9 @@ const BYTECLOUD_LOGIN_UNREACHABLE_MSG = 'botmux: ByteCloud 登录由 botmux 发�
 const MEEGO_LOGIN_UNREACHABLE_MSG = 'botmux: Meego 登录由 botmux 发起，授权链接只私下发给你本人；但现在联系不上 botmux，命令未执行。请稍后重试。';
 const MEEGO_SANDBOX_LOGIN_MSG = 'botmux: 这个会话在沙盒里，看不到你在本机器人里的 Meego 登录，也不能在这里登录（授权链接不会经过会话转发）。请在和我的私聊里完成 Meego 操作。';
 
+const MEEGO_CONSENT_UNREACHABLE_MSG = 'botmux: 本轮发起人还没同意这个机器人使用其 Meego 登录，同意卡片由 botmux 私下发给本人；但现在联系不上 botmux，命令未执行。请稍后重试。';
+const UNATTENDED_MEEGO_CONSENT_MSG = 'botmux: 任务执行人还没同意这个机器人使用其 Meego 登录（或还没登录 Meego），命令未执行；已私下通知本人，处理后任务下次触发时会正常运行。';
+
 const MEEGO_TENANT_INVALID_MSG = 'botmux: Meego 的 --tenant 只能是 dcar（不写即默认租户），命令未执行。';
 
 /** Runs inside the `[ -n HOME_VAR ]` block, after `__botmux_home` exists. */
@@ -1518,12 +1715,60 @@ function bytedcliMeegoBlock(realBinaryPath: string): string[] {
     `    unset ${MEEGO_ENV_CREDENTIALS.join(' ')}`,
     `    __botmux_mg_store="$${MEEGO_HOME_VAR}/${MEEGO_STORE_DIR}"`,
     '    __botmux_mg_sub=$(__botmux_meego_sub) || __botmux_mg_sub=',
+    '    __botmux_mg_access=$(__botmux_meego_access) || __botmux_mg_access=',
+    // The login is the person's, shared by their bots; this bot may use it only
+    // with their consent. botmux checks it (and asks them privately) before any
+    // command that would read or mutate an existing shared login. Without one,
+    // the missing-login request below sends this bot's link only for commands
+    // that actually need authentication; `meego login` asks botmux below.
+    '    __botmux_mg_shared=',
+    '    __botmux_mg_detached=',
+    `    if [ -n "$${MEEGO_CONSENT_VAR}" ] && [ -n "$__botmux_mg_access" ]; then`,
+    '      for __botmux_mg_f in "$__botmux_mg_store"/credentials*.enc; do',
+    '        if [ -s "$__botmux_mg_f" ]; then __botmux_mg_shared=1; fi',
+    '      done',
+    '    fi',
+    `    if [ -n "$${MEEGO_CONSENT_VAR}" ] && [ -n "$__botmux_mg_access" ] && [ -z "$__botmux_mg_shared" ]; then`,
+    // A login arriving after this scan is outside this exec's authority. Keep
+    // status/logout/config and the missing-login path on an empty scratch store
+    // instead of exposing a shared store that was empty a moment ago.
+    '      __botmux_mg_detached=1',
+    '    fi',
+    '    if [ -n "$__botmux_mg_shared" ]; then',
+    '      __botmux_meego_tenant "$__botmux_home" "$@" || __botmux_mg_tenant=',
+    `      if [ -n "$${UNATTENDED_VAR}" ]; then`,
+    '        __botmux_auth_request --provider meego --unattended ${__botmux_mg_tenant:+--tenant "$__botmux_mg_tenant"}',
+    `        if [ $? -ne 0 ]; then printf '%s\\n' ${shellSingleQuote(UNATTENDED_MEEGO_CONSENT_MSG)} >&2; exit ${IDENTITY_DENIED_EXIT_CODE}; fi`,
+    '      else',
+    '        __botmux_auth_request --provider meego ${__botmux_mg_tenant:+--tenant "$__botmux_mg_tenant"}',
+    '        case $? in',
+    '          0) ;;',
+    `          3|4) printf '%s\\n' "$__botmux_ar_out" >&2; exit ${IDENTITY_DENIED_EXIT_CODE} ;;`,
+    `          *) printf '%s\\n' ${shellSingleQuote(MEEGO_CONSENT_UNREACHABLE_MSG)} >&2; exit ${IDENTITY_DENIED_EXIT_CODE} ;;`,
+    '        esac',
+    '      fi',
+    '    fi',
     // A sandbox masks the store, so `-d` is also the "can this session use
     // it" check. Linking replaces a session-local store (a login made here
     // before this existed) and a link into a revoked epoch. `-n` matters when
     // two calls race here: without it, `ln` onto the other's fresh link to a
     // directory would create a link inside the person's store instead.
-    '    if [ -d "$__botmux_mg_store" ]; then',
+    '    if [ -n "$__botmux_mg_detached" ]; then',
+    '      __botmux_mg_link="$__botmux_home/.meegle"',
+    '      rm -rf "$__botmux_mg_link"',
+    '      mkdir -p "$__botmux_mg_link"',
+    '      __botmux_mg_tok=1',
+    '      __botmux_meego_tenant "$__botmux_home" "$@" || __botmux_mg_tok=',
+    '      __botmux_mg_has=',
+    '      for __botmux_mg_f in "$__botmux_home/.meegle"/credentials*.enc; do',
+    '        if [ -s "$__botmux_mg_f" ]; then __botmux_mg_has=1; fi',
+    '      done',
+    '      if [ -n "$__botmux_mg_sub" ] && [ -n "$__botmux_mg_tok" ] && [ -z "$__botmux_mg_has" ]; then',
+    `        if [ -n "$${UNATTENDED_VAR}" ]; then __botmux_unattended_refuse meego ${shellSingleQuote(UNATTENDED_MEEGO_MSG)} "$__botmux_mg_tenant"; fi`,
+    '        __botmux_auth_request --provider meego ${__botmux_mg_tenant:+--tenant "$__botmux_mg_tenant"}',
+    `        if [ $? -eq 3 ]; then printf '%s\\n' "$__botmux_ar_out" >&2; exit ${IDENTITY_DENIED_EXIT_CODE}; fi`,
+    '      fi',
+    '    elif [ -d "$__botmux_mg_store" ]; then',
     '      __botmux_mg_link="$__botmux_home/.meegle"',
     '      if [ "$(readlink "$__botmux_mg_link" 2>/dev/null)" != "$__botmux_mg_store" ]; then',
     '        [ -L "$__botmux_mg_link" ] || rm -rf "$__botmux_mg_link"',
@@ -1556,7 +1801,7 @@ function bytedcliMeegoBlock(realBinaryPath: string): string[] {
     // `meego login` above then asks for this one. botmux unreachable or the
     // provider down (4): the command runs and fails as it would have.
     '      __botmux_mg_has=',
-    '      for __botmux_mg_f in "$__botmux_mg_store"/credentials*.enc; do',
+    '      for __botmux_mg_f in "$__botmux_home/.meegle"/credentials*.enc; do',
     '        if [ -s "$__botmux_mg_f" ]; then __botmux_mg_has=1; fi',
     '      done',
     '      if [ -n "$__botmux_mg_sub" ] && [ -n "$__botmux_mg_tok" ] && [ -z "$__botmux_mg_has" ]; then',
@@ -1570,7 +1815,7 @@ function bytedcliMeegoBlock(realBinaryPath: string): string[] {
     `      printf '%s\\n' ${shellSingleQuote(MEEGO_SANDBOX_LOGIN_MSG)} >&2`,
     `      exit ${IDENTITY_DENIED_EXIT_CODE}`,
     '    fi',
-    '    unset __botmux_mg_store __botmux_mg_sub __botmux_mg_link __botmux_mg_tok __botmux_mg_has __botmux_mg_f __botmux_ar_out',
+    '    unset __botmux_mg_store __botmux_mg_sub __botmux_mg_access __botmux_mg_link __botmux_mg_tok __botmux_mg_has __botmux_mg_shared __botmux_mg_detached __botmux_mg_f __botmux_ar_out',
     '  fi',
   ];
 }
@@ -1586,12 +1831,15 @@ export interface NativeBytedcliCapabilities {
   meego?: boolean;
   /** Everything except Meego runs natively. */
   bytecloud?: boolean;
+  /** Credential-free host broker entry. Never fall through to a native CLI. */
+  brokerClient?: readonly string[];
 }
 
 const AS_UNAVAILABLE_MSG = 'botmux: 这次调用无法使用 BOTMUX_AS（命令使用本机原生登录，或本会话按单快照模式运行，不逐次向 daemon 取身份），命令未执行；去掉 BOTMUX_AS 重试。';
+const GIT_COMMIT_AS_UNAVAILABLE_MSG = 'botmux: gitCommitIdentity 暂不支持 BOTMUX_AS，命令未执行；去掉 BOTMUX_AS 后重试。';
 /** Shell line refusing a call that names `BOTMUX_AS` where the wrapper cannot honour it. */
-const refuseBotmuxAs = (leave: string): string =>
-  `[ -z "\${BOTMUX_AS:-}" ] || { printf '%s\\n' ${shellSingleQuote(AS_UNAVAILABLE_MSG)} >&2; ${leave} ${IDENTITY_DENIED_EXIT_CODE}; }`;
+const refuseBotmuxAs = (leave: string, message = AS_UNAVAILABLE_MSG): string =>
+  `[ -z "\${BOTMUX_AS:-}" ] || { printf '%s\\n' ${shellSingleQuote(message)} >&2; ${leave} ${IDENTITY_DENIED_EXIT_CODE}; }`;
 
 function bytedcliNativePassthrough(realBinaryPath: string, native: NativeBytedcliCapabilities): string[] {
   if (!native.meego && !native.bytecloud) return [];
@@ -1612,17 +1860,28 @@ export function renderIdentityWrapper(
   identityResolver?: readonly string[],
   nativeCapabilities: NativeBytedcliCapabilities = {},
 ): string {
+  if (nativeCapabilities.brokerClient && tool !== 'lark-cli') {
+    return ['#!/bin/sh', IDENTITY_WRAPPER_MARKER, refuseBotmuxAs('exit'),
+      tool === 'bytedcli'
+        ? `[ "$#" = 1 ] && [ "$1" = --botmux-skill-api-contract ] && { printf '%s\\n' 'botmux.skill-api.v1'; exit 0; }; exec ${nativeCapabilities.brokerClient.map(shellSingleQuote).join(' ')} "$@"`
+        : `printf '%s\\n' 'botmux: standalone credential tools are unavailable in broker mode' >&2; exit 77`,
+      ''].join('\n');
+  }
   const exportKeys = IDENTITY_ENV_KEYS[tool].join(' ');
   const governsByteCloud = !(tool === 'bytedcli' && nativeCapabilities.bytecloud);
   const governsMeego = tool === 'bytedcli' && !nativeCapabilities.meego;
   const isBytecloudFamily = tool === 'bytedcli' || tool === CODEBASE_COMPANION_TOOL || tool === BITSCLI_COMPANION_TOOL;
   const authProvider = tool === 'lark-cli' ? 'lark-cli' : 'bytedcli';
+  const requestsBytedcliGrant = tool === 'bytedcli' && model === 'proven' && governsByteCloud;
+  const demandArgs = requestsBytedcliGrant ? ' ${1:+--region} ${1:+"$1"} ${2:+--codebase}' : '';
+  const resolveInitial = requestsBytedcliGrant ? '__botmux_resolve "$__botmux_requested_region" "$__botmux_codebase"' : '__botmux_resolve';
+  const webhookCodebaseArg = isBytecloudFamily ? ' ${__botmux_needs_codebase:+--codebase-jwt}' : '';
   const resolveBlock = model === 'proven' ? [
     // The runner proves this process tree over the daemon loopback channel and
     // prints the identity env ASSIGNMENTS, never a path. eval consumes that
     // body straight from the pipe: nothing in the session directory can select
     // or alter the identity, and no token rests on disk to be read.
-    `__botmux_cred_body=$(${[...identityResolver!, tool].map(shellSingleQuote).join(' ')}) || return ${IDENTITY_DENIED_EXIT_CODE}`,
+    `__botmux_cred_body=$(${[...identityResolver!, tool].map(shellSingleQuote).join(' ')}${webhookCodebaseArg}${demandArgs}) || return ${IDENTITY_DENIED_EXIT_CODE}`,
     // An empty body is a missing/empty response (no mode assignment below),
     // never silent permission to run: deny it like a failed proof.
     `[ -n "$__botmux_cred_body" ] || return ${IDENTITY_DENIED_EXIT_CODE}`,
@@ -1642,15 +1901,32 @@ export function renderIdentityWrapper(
     '    . "$__botmux_cred"',
     '  fi',
     '  if [ -f "$__botmux_d/turn" ]; then',
-    '    { read -r __botmux_live; read -r __botmux_live_caller; } < "$__botmux_d/turn" || true',
+    '    { read -r __botmux_live; read -r __botmux_live_caller; read -r __botmux_key; read -r __botmux_live_identity; } < "$__botmux_d/turn" || true',
     '  fi',
     '  unset __botmux_d __botmux_cred',
     'fi',
-    // Only enforced when both sides state a turn. An identity published without
-    // one predates turn binding; a session with no live turn file has nothing to
-    // contradict. Neither is evidence of a mismatch, so neither refuses here.
-    `if [ -n "$${TURN_VAR}" ] && [ -n "$__botmux_live" ] \\`,
-    `   && [ "$${TURN_VAR}" != "$__botmux_live" ]; then`,
+    ...(isBytecloudFamily ? [
+      `case "$__botmux_live:$__botmux_live_identity:$${TURN_VAR}" in`,
+      `  ${WEBHOOK_CREDENTIAL_TURN_PREFIX}*:*|*:${WEBHOOK_CREDENTIAL_TURN_PREFIX}*:*|*:${WEBHOOK_CREDENTIAL_TURN_PREFIX}*)`,
+      `    printf '%s\\n' 'botmux: 使用 Webhook JWT 需要支持按轮凭据隔离的会话。' >&2; return ${IDENTITY_DENIED_EXIT_CODE} ;;`,
+      'esac',
+    ] : []),
+    // Ordinary legacy snapshots retain the historical both-sides-present check.
+    // If either side names runAs, however, a missing turn/marker is itself a
+    // refusal: there is no safe legacy identity to fall back to for that turn.
+    '  __botmux_turn_mismatch=',
+    `  if [ -n "$${TURN_VAR}" ] && [ -n "$__botmux_live" ] \\`,
+    `     && [ "$${TURN_VAR}" != "$__botmux_live" ]; then`,
+    '    __botmux_turn_mismatch=1',
+    '  fi',
+    `  case "$__botmux_live:$${TURN_VAR}" in`,
+    '    trg_runas_*:*|*:trg_runas_*)',
+    `      if [ -z "$${TURN_VAR}" ] || [ -z "$__botmux_live" ]; then`,
+    '        __botmux_turn_mismatch=1',
+    '      fi',
+    '      ;;',
+    '  esac',
+    '  if [ -n "$__botmux_turn_mismatch" ]; then',
     `  __botmux_published_mode=$${MODE_VAR}`,
     `  ${MODE_VAR}=turn-mismatch`,
     // Same human across consecutive turns (their follow-up was accepted while
@@ -1658,12 +1934,12 @@ export function renderIdentityWrapper(
     // person the worker is now executing, so keep it. Only a NAMED match on both
     // sides relaxes; anything missing stays a refusal. Restore the published
     // mode (user/user-home/bot) so the case dispatch below runs normally.
-    `  if [ -n "$${OPEN_ID_VAR}" ] && [ -n "$__botmux_live_caller" ] \\`,
+    `  if [ -n "$${TURN_VAR}" ] && [ -n "$${OPEN_ID_VAR}" ] && [ -n "$__botmux_live_caller" ] \\`,
     `     && [ "$${OPEN_ID_VAR}" = "$__botmux_live_caller" ]; then`,
     `    ${MODE_VAR}=$__botmux_published_mode`,
     '  fi',
     'fi',
-    'unset __botmux_live __botmux_live_caller __botmux_published_mode',
+    'unset __botmux_live __botmux_live_caller __botmux_key __botmux_live_identity __botmux_published_mode __botmux_turn_mismatch',
   ];
   return [
     '#!/bin/sh',
@@ -1678,7 +1954,7 @@ export function renderIdentityWrapper(
     // the exec site below, after identity resolution where it applies.
     ...BYTEDCLI_AUTH_REQUEST_FN,
     ...(isBytecloudFamily ? [...BYTEDCLI_SCAN_FN, ...BYTECLOUD_CLEAN_RUN_FN] : []),
-    ...(tool === 'bytedcli' ? BYTEDCLI_REGION_FREE_FN : []),
+    ...(tool === 'bytedcli' ? ['__botmux_requested_region=', '__botmux_codebase=', '__botmux_followup_region=', ...BYTEDCLI_REGION_FREE_FN] : []),
     ...(governsMeego ? BYTEDCLI_MEEGO_FN : []),
     '__botmux_resolve() {',
     `  ${MODE_VAR}=`,
@@ -1691,19 +1967,26 @@ export function renderIdentityWrapper(
     `  ${OPEN_ID_VAR}=`,
     `  ${UNATTENDED_VAR}=`,
     ...(tool === 'bytedcli'
-      ? [...Object.values(BYTEDCLI_REGIONAL_JWT_VARS), BYTEDCLI_REGIONAL_SOURCE_VAR].map(key => `  ${key}=`)
+      ? [...Object.values(BYTEDCLI_REGIONAL_JWT_VARS), ...Object.values(BYTEDCLI_REGIONAL_STATE_VARS),
+        BYTEDCLI_REGIONAL_SOURCE_VAR, BYTEDCLI_REGIONAL_RETRY_VAR].map(key => `  ${key}=`)
       : []),
     // Same for the per-exec HOME: an inherited value must not redirect an
     // identity that does not carry one.
     `  ${HOME_VAR}=`,
-    ...(tool === 'bytedcli' ? [`  ${MEEGO_HOME_VAR}=`] : []),
-    ...(tool === BITSCLI_COMPANION_TOOL ? [`  unset ${IDENTITY_ENV_KEYS.bitscli.join(' ')}`] : []),
+    ...(tool === 'bytedcli' ? [`  ${MEEGO_HOME_VAR}=`, `  ${MEEGO_CONSENT_VAR}=`] : []),
+    ...(isBytecloudFamily ? [`  unset ${exportKeys}`] : []),
     '  __botmux_live=',
     '  __botmux_live_caller=',
+    '  __botmux_live_identity=',
     ...resolveBlock.map(line => `  ${line}`),
     '}',
     ...(isBytecloudFamily ? [
       '__botmux_scan "$@"',
+      '__botmux_needs_codebase=',
+      ...(tool === 'bytedcli'
+        ? ['if [ "$__botmux_sc_w1:$__botmux_sc_w2" = auth:get-codebase-jwt-token ]; then __botmux_needs_codebase=1; fi']
+        : tool === BITSCLI_COMPANION_TOOL
+          ? ['if [ "$__botmux_sc_w1" = codebase ]; then __botmux_needs_codebase=1; fi'] : []),
       ...(tool === 'bytedcli' ? bytedcliNativePassthrough(realBinaryPath, nativeCapabilities) : []),
       // Bare invocation or exactly one help/version flag needs no credential:
       // it runs in a private throwaway HOME with a clean environment. Any other
@@ -1749,7 +2032,78 @@ export function renderIdentityWrapper(
         'fi',
       ] : []),
     ] : []),
-    `__botmux_resolve || exit ${IDENTITY_DENIED_EXIT_CODE}`,
+    ...(tool === 'bytedcli' ? [...bytedcliGlobalSite(), ...bytedcliSelectedSite()] : []),
+    ...(requestsBytedcliGrant ? [
+      'if ! __botmux_bd_region_free "$@"; then',
+      ...bytedcliSiteRegionCase('__botmux_gsite', undefined, '__botmux_requested_region'),
+      '  __botmux_global_region=$__botmux_requested_region',
+      '  __botmux_selected_region=',
+      ...bytedcliSiteRegionCase('__botmux_site', undefined, '__botmux_selected_region'),
+      '  case "$__botmux_requested_region" in',
+      '    cn|"")',
+      // Unlisted sites and BOE aliases use the default JWT too. A subcommand
+      // CN site can reuse the default CN ticket, so let the daemon apply its
+      // dedicated-CN/default-CN choice rather than bypassing renewal here.
+      '      case "$__botmux_requested_region:$__botmux_selected_region" in',
+      '        cn:cn) ;;',
+      '        :cn) __botmux_requested_region=cn ;;',
+      '        *:) __botmux_requested_region=default ;;',
+      '        *) __botmux_requested_region= ;;',
+      '      esac ;;',
+      '  esac',
+      'elif [ -n "$__botmux_rf_codebase" ] && [ -z "$__botmux_sc_unknown$__botmux_sc_help" ]; then',
+      '  case "$__botmux_sc_w2" in ""|help) ;; *) __botmux_codebase=1 ;; esac',
+      'fi',
+    ] : []),
+    ...(requestsBytedcliGrant ? [
+      '__botmux_has_selected_regional() {',
+      '  __botmux_regional=',
+      ...bytedcliSiteRegionCase('__botmux_site', '__botmux_regional'),
+      '  [ -n "$__botmux_regional" ]',
+      '}',
+      '__botmux_resolve_selected() {',
+      '  __botmux_followup_region=',
+      `  [ "$${MODE_VAR}" = user ] && ! __botmux_bd_region_free "$@" || return 0`,
+      // The global partition remains a prerequisite even when the subcommand
+      // selects another token. Keep the original missing-region guidance.
+      '  if [ -n "$__botmux_global_region" ]; then',
+      '    __botmux_global_regional=',
+      ...bytedcliSiteRegionCase('__botmux_gsite', '__botmux_global_regional'),
+      '    [ -n "$__botmux_global_regional" ] || return 0',
+      '  fi',
+      // A subcommand site only selects a regional ticket when the published
+      // identity has one. Preserve the default fallback for an absent ticket.
+      '  __botmux_followup_region=default',
+      '  if __botmux_has_selected_regional; then',
+      '    __botmux_followup_region=$__botmux_selected_region',
+      '  fi',
+      '  [ "$__botmux_followup_region" != "$__botmux_requested_region" ] || return 0',
+      `  __botmux_first_turn=$${TURN_VAR}; __botmux_first_open_id=$${OPEN_ID_VAR}`,
+      '  __botmux_resolve "$__botmux_followup_region" || return',
+      // The second RPC can independently prove a newer turn. Use its result
+      // only if it serves the same identity as the first resolution.
+      `  if [ -z "$__botmux_first_turn" ] || [ -z "$__botmux_first_open_id" ] || [ "$${TURN_VAR}" != "$__botmux_first_turn" ] || [ "$${OPEN_ID_VAR}" != "$__botmux_first_open_id" ]; then`,
+      `    printf '%s\\n' 'botmux: 获取凭据时轮次或发起人已变更，命令未执行。请重试。' '[reason=lineage_unproven]' >&2`,
+      `    return ${IDENTITY_DENIED_EXIT_CODE}`,
+      '  fi',
+      '  unset __botmux_first_turn __botmux_first_open_id',
+      // A republish of the same turn could have withdrawn the selected token
+      // between lookups. The next command can resolve the default explicitly.
+      `  if [ "$${MODE_VAR}" = user ] && [ "$__botmux_followup_region" != default ] && ! __botmux_has_selected_regional; then`,
+      `    printf '%s\\n' 'botmux: 当前轮次的所选分区凭据已变更，命令未执行。请重试。' '[reason=regional_jwt_missing]' >&2`,
+      `    return ${IDENTITY_DENIED_EXIT_CODE}`,
+      '  fi',
+      '}',
+    ] : []),
+    `${resolveInitial} || exit ${IDENTITY_DENIED_EXIT_CODE}`,
+    ...(requestsBytedcliGrant ? [`__botmux_resolve_selected "$@" || exit ${IDENTITY_DENIED_EXIT_CODE}`] : []),
+    ...(tool === 'bytedcli' ? [
+      // A credential helper can run after the session has advanced to another
+      // turn. Never let it borrow the next turn's Codebase login.
+      'if [ -n "${BOTMUX_MANAGED_CODEBASE_GIT_TURN:-}" ]; then',
+      `  [ "$${TURN_VAR}" = "$BOTMUX_MANAGED_CODEBASE_GIT_TURN" ] && [ "$${MODE_VAR}" = user ] || exit ${IDENTITY_DENIED_EXIT_CODE}`,
+      'fi',
+    ] : []),
     // A refusal of an unattended run (published for exactly the lapse of a
     // credential): the single place that asks botmux for the private notice.
     `if [ "$${MODE_VAR}" = denied ]; then`,
@@ -1766,7 +2120,8 @@ export function renderIdentityWrapper(
     `    __botmux_auth_request --provider ${authProvider}`,
     '    __botmux_rc=$?',
     '    if [ "$__botmux_rc" -eq 0 ]; then',
-    `      __botmux_resolve || { printf '%s\\n' "$__botmux_ar_out" >&2; exit ${IDENTITY_DENIED_EXIT_CODE}; }`,
+    `      ${resolveInitial} || { printf '%s\\n' "$__botmux_ar_out" >&2; exit ${IDENTITY_DENIED_EXIT_CODE}; }`,
+    ...(requestsBytedcliGrant ? [`      __botmux_resolve_selected "$@" || { printf '%s\\n' "$__botmux_ar_out" >&2; exit ${IDENTITY_DENIED_EXIT_CODE}; }`] : []),
     // Only the same turn and the same person may pick up the new identity;
     // an identity that names neither is never taken for the same one.
     `      if [ "$${MODE_VAR}" != user ] || [ -z "$__botmux_t0" ] || [ -z "$__botmux_o0" ] || [ "$${TURN_VAR}" != "$__botmux_t0" ] || [ "$${OPEN_ID_VAR}" != "$__botmux_o0" ]; then`,
@@ -1782,8 +2137,22 @@ export function renderIdentityWrapper(
     '',
     `case "$${MODE_VAR}" in`,
     '  user|bot)',
-    ...(tool === 'bytedcli' ? bytedcliRegionalSelection().map(line => `  ${line}`) : []),
+    ...(tool === 'bytedcli' ? [
+      `  case "$${TURN_VAR}:$__botmux_sc_w1:$__botmux_sc_w2" in`,
+      `    ${WEBHOOK_CREDENTIAL_TURN_PREFIX}*:auth:get-codebase-jwt-token)`,
+      '      [ "${BOTMUX_MANAGED_CODEBASE_GIT_TURN:-}" = "$BOTMUX_IDENTITY_TURN" ] && [ -n "$BYTEDCLI_USER_CODE_JWT" ] || exit 77',
+      '      case " $* " in',
+      '        *" -j "*|*" --json "*) printf \'{"status":"success","data":{"jwt":"%s"}}\n\' "$BYTEDCLI_USER_CODE_JWT" ;;',
+      '        *) printf \'%s\n\' "$BYTEDCLI_USER_CODE_JWT" ;;',
+      '      esac',
+      '      exit 0 ;;',
+      `    ${WEBHOOK_CREDENTIAL_TURN_PREFIX}*:auth:get-bytecloud-jwt-token)`,
+      '      printf \'%s\n\' "botmux: 本轮 Webhook JWT 仅由受管工具使用。" >&2; exit 77 ;;',
+      '  esac',
+      ...bytedcliRegionalSelection().map(line => `  ${line}`),
+    ] : []),
     `    export ${exportKeys}`,
+    ...(tool === BITSCLI_COMPANION_TOOL ? ['    export USER USERNAME'] : []),
     '    ;;',
     '  user-home)',
     // Device-code identity. HOME is scoped to THIS exec only: assign it inline
@@ -1841,13 +2210,18 @@ export function renderIdentityWrapper(
     `    exit ${IDENTITY_DENIED_EXIT_CODE}`,
     '  fi',
     ...(governsMeego ? bytedcliMeegoBlock(realBinaryPath) : []),
-    `  unset ${MODE_VAR} ${DENY_MSG_VAR} ${TURN_VAR} ${OPEN_ID_VAR} ${UNATTENDED_VAR} ${HOME_VAR}${tool === 'bytedcli' ? ` ${MEEGO_HOME_VAR}` : ''}`,
+    ...(tool === 'bytedcli' || tool === CODEBASE_COMPANION_TOOL ? [
+      `  case "$${TURN_VAR}" in ${WEBHOOK_CREDENTIAL_TURN_PREFIX}*)`,
+      `    __botmux_run_clean "$__botmux_home" ${shellSingleQuote(exportKeys + (tool === 'bytedcli' ? ' BYTEDCLI_CLOUD_SITE' : ''))} exec ${shellSingleQuote(realBinaryPath)} "$@" ;;`,
+      '  esac',
+    ] : []),
+    `  unset ${MODE_VAR} ${DENY_MSG_VAR} ${TURN_VAR} ${OPEN_ID_VAR} ${UNATTENDED_VAR} ${HOME_VAR}${tool === 'bytedcli' ? ` ${MEEGO_HOME_VAR} ${MEEGO_CONSENT_VAR}` : ''}`,
     tool === BITSCLI_COMPANION_TOOL
       ? `  __botmux_run_clean "$__botmux_home" ${shellSingleQuote(IDENTITY_ENV_KEYS.bitscli.join(' '))} exec ${shellSingleQuote(realBinaryPath)} "$@"`
       : `  HOME="$__botmux_home" exec ${shellSingleQuote(realBinaryPath)} "$@"`,
     'fi',
     ...(tool === BITSCLI_COMPANION_TOOL ? [`printf '%s\\n' 'botmux: bitscli 的按人目录缺失，命令未执行。' >&2`, `exit ${IDENTITY_DENIED_EXIT_CODE}`] : []),
-    `unset ${MODE_VAR} ${DENY_MSG_VAR} ${TURN_VAR} ${OPEN_ID_VAR} ${UNATTENDED_VAR} ${HOME_VAR}${tool === 'bytedcli' ? ` ${MEEGO_HOME_VAR}` : ''}`,
+    `unset ${MODE_VAR} ${DENY_MSG_VAR} ${TURN_VAR} ${OPEN_ID_VAR} ${UNATTENDED_VAR} ${HOME_VAR}${tool === 'bytedcli' ? ` ${MEEGO_HOME_VAR} ${MEEGO_CONSENT_VAR}` : ''}`,
     `exec ${shellSingleQuote(realBinaryPath)} "$@"`,
     '',
   ].join('\n');
@@ -1918,6 +2292,21 @@ export function ensureSessionIdentityStorage(
 
 /** A bytedcli identity file left by a policy that still governed ByteCloud keeps its JWTs in
  *  plaintext; with ByteCloud off, only what Meego needs may stay in it. */
+export function clearStrictBytecloudArtifacts(sessionDataDir: string, sessionId: string): void {
+  const turns = provenSessionMap(provenSessionKey(sessionDataDir, sessionId), false);
+  for (const tools of turns?.values() ?? []) {
+    delete tools.bytedcli; delete tools.codebase; delete tools.bitscli;
+  }
+  const dir = sessionIdentityDataDir(sessionDataDir, sessionId);
+  const dirs = [dir];
+  try { for (const turn of readdirSync(join(dir, 'turns'))) dirs.push(join(dir, 'turns', turn)); } catch { /* no old turn files */ }
+  for (const tool of ['bytedcli', 'codebase', 'bitscli']) {
+    for (const target of [...dirs.map(d => join(d, `${tool}.env`)), join(sessionIdentityDir(sessionDataDir), `${assertSafeSegment(sessionId)}.${tool}.env`)]) {
+      rmSync(target, { force: true });
+    }
+  }
+}
+
 function stripByteCloudCredentials(sessionDataDir: string, sessionId: string): void {
   const dir = sessionIdentityDataDir(sessionDataDir, sessionId);
   const files = [join(dir, 'bytedcli.env')];
@@ -2070,15 +2459,86 @@ export function installLoginShellPathShim(binDir: string): { zdotdir: string; ba
   return { zdotdir, bashEnv };
 }
 
+/** Reason tag emitted on stderr by a fail-closed missing-tool placeholder wrapper. */
+export const MISSING_TOOL_WRAPPER_REASON = 'managed_tool_not_on_daemon_path';
+
+/**
+ * Render a fail-closed placeholder wrapper for a governed tool that was NOT
+ * found on the host daemon PATH when the session spawned.
+ *
+ * Skipping wrapper installation on a narrow daemon PATH (e.g. after a
+ * non-interactive `ssh host 'botmux restart'`) leaves the session without PATH
+ * interception or login-shell shims — an agent that sources `.zshrc` or
+ * extends PATH then silently executes the real binary with host owner
+ * credentials. Installing this placeholder keeps the wrapper dir first on PATH
+ * (and re-prepended by ZDOTDIR/BASH_ENV) and refuses execution with exit 77.
+ *
+ * Keeps `IDENTITY_WRAPPER_MARKER` on line 2 so `removeUngovernedIdentityWrappers`
+ * removes it cleanly whenever the policy or capability is later turned off.
+ */
+export function renderMissingToolIdentityWrapper(commandName: string): string {
+  const msg = [
+    `botmux: 宿主 daemon 的 PATH 未找到被管工具 ${commandName}，已拒绝执行以避免退回宿主凭证（fail-closed）。请联系维护者检查 ${commandName} 安装，或在完整 PATH 下重启 daemon（botmux restart）。`,
+    `botmux: managed tool "${commandName}" was not found on the host daemon PATH; execution refused (fail-closed) to avoid falling back to host credentials. Ask the maintainer to verify installation or restart the daemon with a complete PATH (botmux restart).`,
+    `[reason=${MISSING_TOOL_WRAPPER_REASON}]`,
+  ].join('\n');
+  return [
+    '#!/bin/sh',
+    IDENTITY_WRAPPER_MARKER,
+    '# Fail-closed placeholder: governed tool missing on host daemon PATH.',
+    `printf '%s\\n' ${shellSingleQuoteMultiline(msg)} >&2`,
+    `exit ${IDENTITY_DENIED_EXIT_CODE}`,
+    '',
+  ].join('\n');
+}
+
+/** Install a fail-closed exit-77 placeholder wrapper for a missing governed tool. */
+export function installMissingToolIdentityWrapper(
+  binDir: string,
+  commandName: string,
+): string {
+  mkdirSync(binDir, { recursive: true });
+  const path = join(binDir, commandName);
+  atomicWriteFileSync(path, renderMissingToolIdentityWrapper(commandName), { mode: 0o755 });
+  return path;
+}
+
+/**
+ * Report primary governed tools (`policy.tools`: `lark-cli`, `bytedcli`) that
+ * are absent from the daemon PATH while `triggerUserAuth` is enabled.
+ *
+ * Checks only the primary policy tools (not optional companions like `codebase`
+ * or `bitscli`) so hosts that only install `bytedcli` do not see false-alarm
+ * warnings while still surfacing a broken/narrow daemon PATH clearly.
+ */
+export function missingManagedToolsAdvisory(
+  policy: Pick<TriggerUserAuthConfig, 'enabled' | 'tools' | 'capabilities'> | null | undefined,
+  pathValue: string | undefined = process.env.PATH,
+  extraPresentTools: ReadonlySet<TriggerUserAuthTool> = new Set(),
+): { missingTools: TriggerUserAuthTool[]; advisory?: string } {
+  if (!policy?.enabled || !policy.tools.length) return { missingTools: [] };
+  const missingTools = policy.tools.filter(
+    tool => !extraPresentTools.has(tool) && !findRealToolBinary(tool, pathValue),
+  );
+  if (!missingTools.length) return { missingTools: [] };
+  return {
+    missingTools,
+    advisory:
+      `宿主 daemon 的 PATH 未找到受管工具（${missingTools.join('、')}）：`
+      + `会话内将安装 fail-closed 占位包装（退出码 ${IDENTITY_DENIED_EXIT_CODE}）以防止退回宿主凭证。`
+      + '请确认工具已安装，并在完整 PATH 下执行 `botmux restart` 重启 daemon。',
+  };
+}
+
 /**
  * Install the wrapper for `tool` into `binDir`.
  *
  * `binDir` must be prepended to the session PATH by the caller, so the wrapper
  * shadows the tool for that session only.
  *
- * Returns the wrapper path, or null when the real tool is not installed (nothing
- * to wrap, and a wrapper pointing at a missing binary would turn "tool not
- * installed" into a confusing wrapper error).
+ * Returns the wrapper path, or null when the real tool is not installed (callers
+ * enforcing trigger-user auth install {@link installMissingToolIdentityWrapper}
+ * instead so missing tools fail closed).
  */
 export function installIdentityWrapper(
   binDir: string,
@@ -2142,6 +2602,9 @@ export function renderGitAskpassScript(bytedcliPath: string, exchangeUrl?: strin
     '# botmux trigger-user git credential helper — generated, do not edit.',
     '# Answers git\'s username/password prompts with a Codebase JWT minted for the',
     '# CURRENT acting identity, so a push is attributed to the person who asked.',
+    // Only the hostname-scoped helper may use a Webhook credential. Git may
+    // reach askpass for a different remote or after an HTTP redirect.
+    `case "\${BOTMUX_MANAGED_CODEBASE_GIT_TURN:-}" in ${WEBHOOK_CREDENTIAL_TURN_PREFIX}*) exit 1 ;; esac`,
     'case "$1" in',
     '  *Username*) printf %s x-access-token ;;',
     '  *)',
@@ -2163,6 +2626,169 @@ export function renderGitAskpassScript(bytedcliPath: string, exchangeUrl?: strin
     '  printf %s "$__botmux_token"',
     '  ;;',
     'esac',
+    '',
+  ].join('\n');
+}
+
+const GIT_COMMIT_WRAPPER_MARKER = '# botmux trigger-user git commit identity';
+const GIT_MIXED_MODE_REMOTE_MSG = 'botmux: git_remote_unavailable_in_mixed_mode: 混合模式不向会话导出 Git 远端凭据；普通 git push 使用宿主适配和本轮触发人的授权。请使用会话 PATH 中的 git wrapper；直接 SSH/askpass 认证不受支持，不要读取宿主密钥或导出 token。';
+
+/** The legacy askpass and its fallback remain in place for ordinary turns. */
+export function renderWebhookGitCredentialHelper(bytedcliPath: string, host: string): string {
+  return [
+    '#!/bin/sh',
+    '[ "$1" = get ] || exit 0',
+    '__botmux_protocol=; __botmux_host=',
+    'while IFS= read -r line && [ -n "$line" ]; do',
+    '  case "$line" in protocol=*) __botmux_protocol=${line#protocol=} ;; host=*) __botmux_host=${line#host=} ;; esac',
+    'done',
+    '__botmux_host=$(printf %s "${__botmux_host%:443}" | LC_ALL=C tr "[:upper:]" "[:lower:]")',
+    `[ "$__botmux_protocol:$__botmux_host" = ${shellSingleQuote(`https:${host.toLowerCase()}`)} ] || exit 0`,
+    'unset GIT_CONFIG_PARAMETERS',
+    'case "${BOTMUX_MANAGED_CODEBASE_GIT_TURN:-}" in',
+    `  ${WEBHOOK_CREDENTIAL_TURN_PREFIX}*) token=$(GIT_CONFIG_COUNT=0 GIT_SSH_COMMAND=false ${shellSingleQuote(bytedcliPath)} auth get-codebase-jwt-token) || token= ;;`,
+    '  *) token= ;;',
+    'esac',
+    'if [ -n "$token" ]; then',
+    '  printf \'username=x-access-token\\npassword=%s\\n\\n\' "$token"',
+    'else',
+    // Git's credential protocol stops before other helpers or askpass.
+    '  printf \'quit=true\\n\\n\'',
+    'fi',
+    '',
+  ].join('\n');
+}
+
+/** Parse global options in a function so exec receives the original argv. */
+export function renderGitCommitWrapper(
+  realGit: string,
+  resolver?: readonly string[],
+  webhook?: { turnPath: string; host: string; helperPath: string; resolver?: readonly string[] },
+  refusePush = false,
+  pushClient?: readonly string[],
+): string {
+  const helperKey = webhook ? `credential.https://${webhook.host}.helper` : '';
+  const webhookGitConfig = webhook ? [
+    [helperKey, ''], [helperKey, `!${shellSingleQuote(webhook.helperPath)}`],
+    ...gitSshRewritePairs(webhook.host),
+  ].map(([key, value]) => `-c ${shellSingleQuote(`${key}=${value}`)}`).join(' ') : '';
+  return [
+    '#!/bin/sh',
+    GIT_COMMIT_WRAPPER_MARKER,
+    `real_git=${shellSingleQuote(realGit)}`,
+    'run_git() {',
+    ...(webhook && !resolver ? [
+      // Keep Git selection equivalent to a normal PATH search, including
+      // paths added by login profiles after the worker started.
+      '  remaining=${PATH-}',
+      '  while :; do',
+      '    directory=${remaining%%:*}',
+      '    candidate=${directory:-.}/git',
+      '    case "$candidate" in',
+      '      */cli-identity/*.bin/git) ;;',
+      '      *) if [ -f "$candidate" ] && [ -x "$candidate" ] && ! [ "$candidate" -ef "$0" ]; then',
+      '        real_git=$candidate; break',
+      '      fi ;;',
+      '    esac',
+      '    case "$remaining" in *:*) remaining=${remaining#*:} ;; *) return 127 ;; esac',
+      '  done',
+    ] : []),
+    ...(webhook ? [
+      // The marker is a hint to check the caller. A registered background
+      // process can legitimately use ordinary Git during this session turn.
+      '  unset BOTMUX_MANAGED_CODEBASE_GIT_TURN',
+      '  turn=; identity_turn=',
+      `  marker=${shellSingleQuote(webhook.turnPath)}`,
+      '  if [ -r "$marker" ]; then',
+      '    { IFS= read -r turn; IFS= read -r caller; IFS= read -r key; IFS= read -r identity_turn; } < "$marker"',
+      '  fi',
+      '  case "$turn:$identity_turn" in',
+      `    ${WEBHOOK_CREDENTIAL_TURN_PREFIX}*:*|*:${WEBHOOK_CREDENTIAL_TURN_PREFIX}*)`,
+      ...(webhook.resolver ? [
+        `      scope=$(${webhook.resolver.map(shellSingleQuote).join(' ')} 2>/dev/null) || scope=`,
+        '      if [ "$scope" = legacy ]; then exec "$real_git" "$@"; fi',
+      ] : ['      scope=']),
+      // On proof failure remain strict for the managed host. The credential
+      // helper still needs its own proof and cannot fall back to a cached login.
+      `      export BOTMUX_MANAGED_CODEBASE_GIT_TURN="\${scope:-${WEBHOOK_CREDENTIAL_TURN_PREFIX}unverified}"`,
+      `      exec "$real_git" ${webhookGitConfig} "$@" ;;`,
+      '  esac',
+    ] : []),
+    '  exec "$real_git" "$@"',
+    '}',
+    ...(resolver || refusePush ? [
+      // Role-specific config outranks user.* even across config scopes. Capture
+      // explicit user.* options before overriding the host's four role defaults.
+      'capture_user_config() {',
+      '  case "$1" in -c) pair=$2 ;; *) pair=${1#--config-env=} ;; esac',
+      '  case "${pair%%=*}" in',
+      '    [uU][sS][eE][rR].[eE][mM][aA][iI][lL]) override_email=$("$real_git" "$@" config --get user.email) || exit 1 ;;',
+      '    [uU][sS][eE][rR].[nN][aA][mM][eE]) override_name=$("$real_git" "$@" config --get user.name) || exit 1 ;;',
+      '  esac',
+      '}',
+      'unset override_name override_email',
+      'needs_actor() {',
+      '  while [ "$#" -gt 0 ]; do',
+      '    case "$1" in',
+      // These global forms terminate in version/path/help output (or their own
+      // usage error); Git never executes a later subcommand. Do not demand an
+      // actor for read-only informational invocations such as `git --help commit`.
+      '      -h|--help|--version|--exec-path|--html-path|--man-path|--info-path|--list-cmds|--list-cmds=*) return 1 ;;',
+      '      -c) [ "$#" -ge 2 ] || return 1; capture_user_config -c "$2"; shift 2 ;;',
+      '      --config-env=*) capture_user_config "$1"; shift ;;',
+      '      --config-env) [ "$#" -ge 2 ] || return 1; capture_user_config "--config-env=$2"; shift 2 ;;',
+      // Every value-taking global option must list its separate argv form: a
+      // missing entry lets the value hit the `*) return 1` passthrough and the
+      // commit-family subcommand below it runs unwrapped. --shallow-file is
+      // accepted by git 2.39; --replace-git-ref / --attr-source arrive with newer
+      // git and the equals forms already stop at the generic `-*)` branch.
+      '      -C|--git-dir|--work-tree|--namespace|--super-prefix|--attr-source|--shallow-file|--replace-git-ref)',
+      '        [ "$#" -ge 2 ] || return 1; shift 2 ;;',
+      '      -*) shift ;;',
+      // Mixed-mode (#4040): explain the mode restriction before an SSH remote
+      // can fail host-key verification, or route push through the authorized
+      // push client (exit 2 from needs_actor). The credential boundary itself
+      // remains the sandbox. Webhook per-turn mode (#4055) is mutually exclusive
+      // with strictBroker, so run_git's webhook classification is inert here.
+      ...(refusePush ? [pushClient ? '      push) return 2 ;;'
+        : `      push) printf '%s\\n' ${shellSingleQuote(GIT_MIXED_MODE_REMOTE_MSG)} >&2; exit 77 ;;`] : []),
+      '      commit|commit-tree|merge|cherry-pick|revert|rebase|am|pull)',
+      '        case "$#:${2-}" in 2:--abort|2:--quit|2:-h|2:--help) return 1 ;; esac',
+      '        return 0 ;;',
+      '      *) return 1 ;;',
+      '    esac',
+      '  done',
+      '  return 1',
+      '}',
+      'needs_actor "$@"',
+      'action=$?',
+      'case "$action" in',
+      // Exit 1: read-only/non-commit invocation — pass through run_git so the
+      // webhook marker classification still applies on webhook turns.
+      '  1) run_git "$@" ;;',
+      ...(pushClient ? [`  2) exec ${pushClient.map(shellSingleQuote).join(' ')} "$@" ;;`] : []),
+      'esac',
+      ...(resolver ? [
+        // The current-actor route attests the turn principal, not a speaker selected
+        // for one command. Until it has speaker-aware semantics, never silently
+        // attribute a requested BOTMUX_AS call to the principal. Read-only and push
+        // paths never reach this guard; the existing askpass flow keeps its own AS handling.
+        refuseBotmuxAs('exit', GIT_COMMIT_AS_UNAVAILABLE_MSG),
+        `email="$(${resolver.map(shellSingleQuote).join(' ')})" || exit ${IDENTITY_DENIED_EXIT_CODE}`,
+        // Ambient identity env vars outrank every -c config key (git gives them
+        // precedence over all config scopes). A shell profile or an export inside
+        // the session would otherwise let a PATH-wrapped commit land with the
+        // machine's identity, exactly the mis-attribution this wrapper exists to
+        // stop. The IDENT combined forms are cleared too: ignored by some git
+        // versions, but the same channel wherever they are honored. Explicit argv
+        // overrides (-c user.*, --author) still win via the capture above.
+        'unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_AUTHOR_IDENT',
+        'unset GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL GIT_COMMITTER_IDENT',
+        'name=${override_name-${email%@*}}',
+        'email=${override_email-$email}',
+        'run_git -c "user.name=$name" -c "user.email=$email" -c "author.name=$name" -c "author.email=$email" -c "committer.name=$name" -c "committer.email=$email" "$@"',
+      ] : ['run_git "$@"']),
+    ] : ['run_git "$@"']),
     '',
   ].join('\n');
 }
@@ -2221,6 +2847,12 @@ export function gitIdentityConfigPairs(
 ): Array<[string, string]> {
   return [
     [`credential.https://${host}.helper`, `!f() { "${askpassPath}" "$@"; }; f`],
+    ...gitSshRewritePairs(host),
+  ];
+}
+
+function gitSshRewritePairs(host: string): Array<[string, string]> {
+  return [
     [`url.https://${host}/.insteadOf`, `ssh://git@${host}/`],
     [`url.https://${host}/.insteadOf`, `git@${host}:`],
   ];
@@ -2283,6 +2915,22 @@ export function applyTurnGitConfigEnv(
   if (pairs.length) Object.assign(env, encodeGitConfigPairs(pairs));
 }
 
+export interface TriggerUserCliEnvOptions {
+  /** Actual live protected relay; never taken from Bot configuration. */
+  attestedLoopback?: boolean;
+  /** The session runs in a fresh bwrap root that only mounts CANONICAL paths.
+   *  A symlinked home / data root (`/home/u` -> `/data00/home/u`) has no alias
+   *  there, so every path written into the session env or a generated script
+   *  must be the realpath. Left off, nothing changes for unsandboxed sessions. */
+  canonicalPaths?: boolean;
+  /** Actual spawn-network fact, not a value re-derived from frozen config.
+   *  False means the engaged sandbox cuts the daemon loopback (--unshare-net or
+   *  slirp); undefined preserves the legacy callers that have no network fact. */
+  loopbackShared?: boolean;
+  /** Effective PATH to search for real governed binaries (defaults to `childEnv.PATH`). */
+  effectivePath?: string;
+}
+
 /**
  * The single wiring seam every CLI/engine spawn site must call to install the
  * trigger-user identity: it prepares the wrapper env (PATH shim, askpass,
@@ -2305,7 +2953,7 @@ export function prepareTurnGitConfigEnv(
   log: (message: string) => void,
   model: IdentityStorageModel,
   execution?: { appId: string; ipcPort?: number },
-  options?: { canonicalPaths?: boolean },
+  options?: TriggerUserCliEnvOptions,
 ): Array<[string, string]> {
   const pairs = prepareTriggerUserCliEnv(env, sessionDataDir, sessionId, policy, log, model, execution, options);
   applyTurnGitConfigEnv(env, pairs);
@@ -2376,13 +3024,24 @@ export function prepareTriggerUserCliEnv(
   policy: TriggerUserAuthConfig | undefined, log: (message: string) => void,
   model: IdentityStorageModel,
   execution?: { appId: string; ipcPort?: number },
-  /** `canonicalPaths`: the session runs in a fresh bwrap root that only mounts
-   *  CANONICAL paths. A symlinked home / data root (`/home/u` -> `/data00/home/u`)
-   *  has no alias there, so every path written into the session env or into a
-   *  generated script must be the realpath or it is `not found` inside. Left
-   *  off, nothing changes for unsandboxed sessions. */
-  options?: { canonicalPaths?: boolean },
+  options?: TriggerUserCliEnvOptions,
 ): Array<[string, string]> {
+  const strictBroker = !!sessionDataDir && bytecloudExportBlocked(sessionDataDir, sessionId, policy);
+  if (strictBroker) {
+    if (process.platform !== 'linux' || model !== 'proven' || !execution?.ipcPort || (options?.loopbackShared === false && options.attestedLoopback !== true)) {
+      throw new Error('ByteCloud broker requires Linux proven identity and host loopback');
+    }
+    // A disabled live mode never relaxes a previously strict session.
+    policy = { ...policy, enabled: true, tools: [...new Set([...(policy?.enabled ? policy.tools : []), 'bytedcli' as const])] };
+    clearStrictBytecloudArtifacts(sessionDataDir!, sessionId);
+  }
+  if (policy?.enabled && policy.gitCommitIdentity && options?.loopbackShared === false && options.attestedLoopback !== true) {
+    throw new Error('triggerUserAuth.gitCommitIdentity 需要会话内可访问 daemon loopback；'
+      + '当前沙盒通过 --unshare-net 或 slirp 隔离了 loopback，无法核验当前回合触发人。'
+      + '请关闭 gitCommitIdentity，或调整沙盒网络后重启会话');
+  }
+  const gitCommitIdentity = policy?.enabled === true && policy.gitCommitIdentity === true;
+  const webhookGitHost = !strictBroker && capabilityOn(policy, 'bytecloud') ? policy?.gitHost : undefined;
   // Before anything else, including the early return below: a policy that is
   // off now may have been on when this session last spawned.
   if (sessionDataDir) {
@@ -2393,7 +3052,25 @@ export function prepareTriggerUserCliEnv(
       log(`[trigger-user-auth] WARN could not remove ungoverned wrappers: ${(e as Error).message}`);
     }
   }
-  if (!policy?.enabled || !policy.tools.length || !sessionDataDir) return [];
+  if (sessionDataDir && !gitCommitIdentity && !webhookGitHost) {
+    const git = join(sessionIdentityBinDir(sessionDataDir, sessionId), 'git');
+    try {
+      const stat = lstatSync(git);
+      if (stat.isFile() && stat.size <= 64 * 1024
+        && readFileSync(git, 'utf8').split('\n', 2)[1] === GIT_COMMIT_WRAPPER_MARKER) {
+        rmSync(git, { force: true });
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        log(`[trigger-user-auth] WARN could not remove git commit wrapper: ${(error as Error).message}`);
+      }
+    }
+  }
+  // The worker may legitimately filter every ordinary tool out (the dedicated
+  // Lark binding owns lark-cli). Git attribution is an independent opt-in and
+  // must still be installed; otherwise an explicit request silently falls back
+  // to the host's author/committer.
+  if (!policy?.enabled || (!policy.tools.length && !gitCommitIdentity) || !sessionDataDir) return [];
   const canonicalPaths = options?.canonicalPaths === true;
   sessionDataDir = sessionVisiblePath(sessionDataDir, canonicalPaths);
   childEnv.SESSION_DATA_DIR = sessionDataDir;
@@ -2402,23 +3079,31 @@ export function prepareTriggerUserCliEnv(
   // Turn-authored git -c pairs; returned to the caller for the pane carrier.
   let gitConfigPairs: Array<[string, string]> = [];
   let identityResolver: string[] | undefined;
-  if (model === 'proven' && process.platform === 'linux' && execution) {
+  let gitResolver: string[] | undefined;
+  let gitWebhookResolver: string[] | undefined;
+  if (gitCommitIdentity || (model === 'proven' && process.platform === 'linux' && execution)) {
     const moduleDir = dirname(fileURLToPath(import.meta.url));
     const sourceExecArgs = process.execArgv.map((arg, index, args) =>
       args[index - 1] === '--import' && arg === 'tsx' ? createRequire(import.meta.url).resolve('tsx') : arg);
     const runner = moduleDir.endsWith('/src/core')
       ? { command: process.execPath, args: [...sourceExecArgs, resolve(moduleDir, '../cli-identity-runner.ts')] }
       : resolveEntrySpawn('cli-identity-runner', resolve(moduleDir, '..'));
-    identityResolver = [...[runner.command, ...runner.args].map(p => sessionVisiblePath(p, canonicalPaths)),
-      '--data-dir', sessionDataDir, '--session-id', sessionId, '--app-id', execution.appId,
-      '--ipc-port', String(execution.ipcPort), '--tool'];
+    const launcher = [runner.command, ...runner.args].map(p => sessionVisiblePath(p, canonicalPaths));
+    if (gitCommitIdentity) gitResolver = [...launcher, '--git-actor-email'];
+    if (model === 'proven' && process.platform === 'linux' && execution) {
+      const sessionArgs = ['--session-id', sessionId, '--app-id', execution.appId, '--ipc-port', String(execution.ipcPort)];
+      identityResolver = [...launcher, '--data-dir', sessionDataDir, ...sessionArgs, '--tool'];
+      if (webhookGitHost && execution.ipcPort && (options?.loopbackShared !== false || options.attestedLoopback)) {
+        gitWebhookResolver = [...launcher, ...sessionArgs, '--git-webhook-turn'];
+      }
+    }
   }
   // Initialize the directory for THIS model before sandbox spawn so its bound
   // directory survives the existence-filter and leftovers from the other model
   // (or an older layout) are cleared rather than reused. Expand the governed
   // tool list to include the Codebase companion exactly as publication does.
   const capabilities = capabilitiesOf(policy);
-  const identityTools = identityToolsFor(policy.tools, capabilities);
+  const identityTools = identityToolsFor(policy.tools, strictBroker ? new Set([...capabilities, 'bytecloud']) : capabilities);
   if (!capabilities.has('bytecloud')) stripByteCloudCredentials(sessionDataDir, sessionId);
   try {
     ensureSessionIdentityStorage(
@@ -2428,38 +3113,90 @@ export function prepareTriggerUserCliEnv(
       model,
     );
   } catch (e) {
+    if (strictBroker) throw e;
     log(`[trigger-user-auth] WARN could not initialize identity storage: ${(e as Error).message}`);
   }
+  const brokerRunner = strictBroker
+    ? resolveEntrySpawn('bytedcli-exec-runner', resolve(dirname(fileURLToPath(import.meta.url)), '..')) : undefined;
+  const brokerClient = brokerRunner ? [brokerRunner.command, ...brokerRunner.args,
+    '--session-id', sessionId, '--ipc-port', String(execution!.ipcPort), '--'].map(value => sessionVisiblePath(value, canonicalPaths)) : undefined;
+  const toolSearchPath = options?.effectivePath ?? childEnv.PATH;
   let installedAny = false;
+  const missingTools: string[] = [];
+  if (gitResolver || webhookGitHost || strictBroker) {
+    if (gitResolver && process.platform !== 'linux') {
+      // The resolver proves lineage through /proc and the daemon's loopback
+      // peer scan, neither of which exists off Linux. The wrapper still fails
+      // closed (every governed subcommand exits 77); say why in the log so the
+      // refusal is not mistaken for an authorization problem.
+      log('[trigger-user-auth] WARN gitCommitIdentity is supported only on Linux; '
+        + 'on this platform git commit-family commands will be refused until it is turned off');
+    }
+    const realGit = findRealToolBinary('git', toolSearchPath, [wrapperDir]);
+    if (!realGit && gitResolver) throw new Error('gitCommitIdentity requires git on PATH');
+    mkdirSync(wrapperDir, { recursive: true });
+    const helperPath = join(wrapperDir, 'botmux-webhook-git-credential');
+    if (webhookGitHost) {
+      atomicWriteFileSync(helperPath, renderWebhookGitCredentialHelper(join(wrapperDir, 'bytedcli'), webhookGitHost), { mode: 0o755 });
+    }
+    // Install the git wrapper when a real git is visible on the effective
+    // daemon PATH (aligned with the login-shell probe via effectivePath), or
+    // in webhook mode where run_git re-searches PATH at invocation time (so a
+    // git added by a later login shell is still found). In strict mode without
+    // an initial git (#4040 behavior), writing a real_git='' wrapper would
+    // intercept that later PATH git and fail with 126.
+    if (realGit || webhookGitHost) {
+      // #4040 mixed-mode push authorization client (strict broker mode). The
+      // webhook per-turn path (#4055) is mutually exclusive with strictBroker.
+      const pushClient = strictBroker && brokerRunner && realGit ? [brokerRunner.command, ...brokerRunner.args,
+        '--session-id', sessionId, '--ipc-port', String(execution!.ipcPort), '--git-push',
+        realGit, '--git-host', policy?.gitHost ?? '', '--'].map(value => sessionVisiblePath(value, canonicalPaths)) : undefined;
+      atomicWriteFileSync(join(wrapperDir, 'git'), renderGitCommitWrapper(
+        realGit ? sessionVisiblePath(realGit, canonicalPaths) : '', gitResolver,
+        webhookGitHost ? { turnPath: sessionActiveTurnPath(sessionDataDir, sessionId), host: webhookGitHost,
+          helperPath, resolver: gitWebhookResolver } : undefined,
+        strictBroker, pushClient,
+      ), { mode: 0o755 });
+    }
+  }
   for (const [tool, commandName] of identityTools.flatMap(tool =>
     [tool, ...(IDENTITY_WRAPPER_ALIASES[tool] ?? [])].map(name => [tool, name] as const))) {
     try {
-      const real = findRealToolBinary(commandName, childEnv.PATH, [wrapperDir]);
+      const real = strictBroker && tool !== 'lark-cli' ? '/bin/false' : findRealToolBinary(commandName, toolSearchPath, [wrapperDir]);
       if (!real) {
-        log(`[trigger-user-auth] ${commandName} is not installed; no wrapper written`);
+        installMissingToolIdentityWrapper(wrapperDir, commandName);
+        installedAny = true;
+        missingTools.push(commandName);
+        log(`[trigger-user-auth] WARN ${commandName} not found on host daemon PATH; installed fail-closed placeholder wrapper (exit ${IDENTITY_DENIED_EXIT_CODE})`);
         continue;
       }
       const realInSession = sessionVisiblePath(real, canonicalPaths);
       installIdentityWrapper(wrapperDir, tool, realInSession, model, identityResolver,
-        { meego: !capabilities.has('meego'), bytecloud: !capabilities.has('bytecloud') }, commandName);
+        { meego: !capabilities.has('meego'), bytecloud: !capabilities.has('bytecloud'), ...(brokerClient ? { brokerClient } : {}) }, commandName);
       installedAny = true;
       log(`[trigger-user-auth] wrapping ${commandName} -> ${realInSession}`);
     } catch (e) {
       // A missing wrapper means the tool keeps its previous behavior; it must
       // not stop the session from starting.
+      if (strictBroker) throw e;
       log(`[trigger-user-auth] WARN could not wrap ${tool}: ${(e as Error).message}`);
     }
+  }
+  if (missingTools.length) {
+    log(`[trigger-user-auth] WARN governed tool(s) missing from host daemon PATH (${missingTools.join(', ')}); `
+      + `calls will exit ${IDENTITY_DENIED_EXIT_CODE} instead of falling back to host credentials — `
+      + 'verify installation or restart daemon under a complete PATH (`botmux restart`)');
   }
   // Every governed tool failed to wrap, yet the policy is on. The session
   // then runs completely unprotected while the operator believes otherwise —
   // the failure mode observed in production, where the agent cheerfully
   // reported `identity: user` (the machine account) as "normal". Absence of a
   // wrapper is invisible by nature, so it has to be said out loud.
-  if (!installedAny) {
+  if (!installedAny && identityTools.length) {
     log('[trigger-user-auth] WARN no tool wrapper installed — this session is NOT running under '
       + 'trigger-user identity; calls will use whatever credentials the machine has');
   }
-  if (installedAny) {
+  if (installedAny || gitResolver || webhookGitHost) {
     childEnv.PATH = [wrapperDir, ...(childEnv.PATH ?? '').split(delimiter).filter(p => p !== wrapperDir)].join(delimiter);
     // A prepend alone loses to path_helper in the login shell the agent's
     // tool calls run through — see installLoginShellPathShim. These three
@@ -2475,6 +3212,7 @@ export function prepareTriggerUserCliEnv(
       // Without the shim a login shell resolves the REAL tool, which is the
       // silent-bypass this feature exists to prevent. Say so loudly rather
       // than letting the session look protected while it is not.
+      if (strictBroker || webhookGitHost) throw e;
       log(`[trigger-user-auth] WARN login-shell PATH shim not installed (${(e as Error).message}); `
         + `tool calls made through a login shell may bypass the identity wrapper`);
     }
@@ -2485,7 +3223,16 @@ export function prepareTriggerUserCliEnv(
   // machine's identity — and "who opened this MR" is exactly what this feature
   // exists to fix. The helper asks the WRAPPED bytedcli, so it inherits the
   // per-turn identity with no second credential path to keep in sync.
-  if (capabilities.has('bytecloud')
+  if (strictBroker) {
+    const denied = join(wrapperDir, GIT_ASKPASS_BASENAME);
+    atomicWriteFileSync(denied, '#!/bin/sh\n'
+      + `printf '%s\\n' ${shellSingleQuote(GIT_MIXED_MODE_REMOTE_MSG)} >&2\n`
+      + 'exit 77\n', { mode: 0o755 });
+    childEnv.GIT_ASKPASS = denied;
+    childEnv.GIT_TERMINAL_PROMPT = '0';
+    gitConfigPairs = [['credential.helper', ''], ['core.askPass', denied]];
+  }
+  if (!strictBroker && capabilities.has('bytecloud')
       && identityWrapperInstalled(wrapperDir, 'bytedcli')) {
     try {
       const askpass = installGitAskpass(

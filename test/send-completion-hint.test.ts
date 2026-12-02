@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { sendCompletionHintKey } from '../src/services/send-completion-hint.js';
+import { REPLY_DELIVERY_ENV, replyDeliveryFromEnv, sendCompletionHintKey } from '../src/services/send-completion-hint.js';
 import { t } from '../src/i18n/index.js';
 
 describe('post-send completion guidance', () => {
@@ -37,6 +37,36 @@ describe('post-send completion guidance', () => {
     for (const unified of [false, true]) {
       expect(sendCompletionHintKey(kind, unified, 'next-turn')).toBe('ai.send.after_success_steer_advanced');
     }
+  });
+
+  describe('transcript sessions (auto-forward final reply)', () => {
+    it('non-steer sends emit no extra completion hint or persuasion', () => {
+      for (const unified of [false, true]) {
+        for (const kind of ['progress', 'final', 'auxiliary'] as const) {
+          expect(sendCompletionHintKey(kind, unified, undefined, 'transcript')).toBeNull();
+        }
+      }
+    });
+
+    it.each(['zh', 'en'] as const)('a promoted successor emits a factual steer-advance notice without persuasion (%s)', locale => {
+      for (const kind of ['progress', 'final', 'auxiliary'] as const) {
+        const key = sendCompletionHintKey(kind, false, 'next-turn', 'transcript');
+        expect(key).toBe('ai.send.after_success_steer_advanced_transcript');
+        const text = t(key!, undefined, locale);
+        expect(text).not.toBe(key);
+        expect(text).not.toContain('--response-kind final');
+        expect(text).not.toContain('不必 send');
+        expect(text).not.toContain('progress');
+        expect(text).toContain('BOTMUX_NOTHING_TO_SEND');
+      }
+    });
+
+    it('reads the spawn snapshot strictly: only an exact transcript value switches the wording', () => {
+      expect(replyDeliveryFromEnv({ [REPLY_DELIVERY_ENV]: 'transcript' })).toBe('transcript');
+      for (const value of [undefined, '', 'send', 'TRANSCRIPT', 'transcript ']) {
+        expect(replyDeliveryFromEnv(value === undefined ? {} : { [REPLY_DELIVERY_ENV]: value })).toBe('send');
+      }
+    });
   });
 
   it.each(['zh', 'en'] as const)('opening, inline and hook followups carry the same delivery requirement (%s)', locale => {

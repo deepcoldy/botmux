@@ -62,8 +62,10 @@ describe('native skill discovery reaches every CLI that ships skills', () => {
       mimocode: 'global',
       grok: 'global', 'kiro-cli': 'global',
       reasonix: 'global', mojo: 'global',
+      // agy 1.5.x discovers global skills from ~/.gemini/config/skills (verified on 1.5.12).
+      antigravity: 'global',
       // no skill mechanism at all
-      aiden: 'none', 'codex-app': 'none', antigravity: 'none', hermes: 'none', ebsd: 'none',
+      aiden: 'none', 'codex-app': 'none', hermes: 'none', ebsd: 'none',
       // Added by upstream #858: a bundled Node JSON-RPC runner with no skills dir.
       dsh: 'none',
       // PTY-driven TUI variant of dsh; no skills dir of its own.
@@ -78,6 +80,9 @@ describe('native skill discovery reaches every CLI that ships skills', () => {
       zcode: 'global',
       // Doubao CLI discovers user skills under ~/Doubao/skills.
       doubao: 'global',
+      nca: 'none',
+      // AtomCode discovers user skills under ~/.atomcode/skills.
+      atomcode: 'global',
     };
     // Two-way key equality. `Record<CliId, …>` looks like tsc enforces
     // exhaustiveness, but this file lives in test/ and tsconfig only includes

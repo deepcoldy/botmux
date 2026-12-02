@@ -6,6 +6,8 @@ import {
   HARD_RATE_LIMIT_COOLDOWN_MS,
   usageLimitStateKey,
   structuredRateLimitState,
+  isTransientRateLimit,
+  structuredCodexLimitState,
   isStructuredRateLimitAuthoritative,
 } from '../src/utils/cli-usage-limit.js';
 import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
@@ -103,6 +105,31 @@ describe('detectCliUsageLimit', () => {
     expect(result.retryReady).toBe(false);
   });
 
+  it('detects the provider 429 JSON envelope Pi prints (MiMo v2.6 Flash)', () => {
+    // Real screen from a MiMo v2.6 Flash session over Pi, 2026-11-29:
+    //   Error: 429: {"code":"429","message":"Too many requests","type":"limitation"}
+    //   Retry failed after 3 attempts: 429: {"code":"429",...}
+    // None of the earlier patterns matched it — there is no `status:` word, it
+    // is not the full "429 Too Many Requests" phrase, and Pi says "Retry failed
+    // after N attempts" rather than "exceeded retry limit" — so the turn failed
+    // silently, never entered the hard-429 cooldown, and the conversation
+    // stopped accepting work.
+    const now = new Date(2026, 4, 19, 17, 30, 12);
+    const result = detectCliUsageLimit(
+      'Error: 429: {"code":"429","message":"Too many requests","type":"limitation"}\n'
+        + 'Retry failed after 3 attempts: 429: {"code":"429","message":"Too many requests","type":"limitation"}',
+      now,
+    );
+
+    expect(result.limited).toBe(true);
+    if (!result.limited) return;
+    expect(result.kind).toBe('rate');
+    expect(result.retryLabel).toBe('5-10 min');
+    expect(result.retryReady).toBe(false);
+    const bucketStart = Math.floor(now.getTime() / HARD_RATE_LIMIT_COOLDOWN_MS) * HARD_RATE_LIMIT_COOLDOWN_MS;
+    expect(result.retryAtMs).toBe(bucketStart + 2 * HARD_RATE_LIMIT_COOLDOWN_MS);
+  });
+
   it('keeps hard 429 fallback state key stable across screen ticks in the same bucket', () => {
     const text = 'exceeded retry limit, last status: 429 Too Many Requests, request id: req_stable';
     const a = detectCliUsageLimit(text, new Date(2026, 4, 19, 17, 30, 0));
@@ -126,6 +153,90 @@ describe('detectCliUsageLimit', () => {
       const result = detectCliUsageLimit(text, new Date(2026, 4, 19, 17, 30));
       expect(result.limited, `should not flag: ${text}`).toBe(false);
     }
+  });
+
+  it('does not flag a 429 mapping key or bare status number as an error envelope', () => {
+    // The envelope pattern must require the provider's `code` field AND an
+    // error-context prefix on the same line, otherwise ordinary code/output
+    // trips it: a dict keyed by status, a branch on the status, a log summary,
+    // or a JS Error constructed around an envelope-shaped object.
+    for (const text of [
+      'if (res.status === 429) { return retry(); }',
+      'const byStatus = {429: {count: 12}, 500: {count: 3}}',
+      'status 429: grouped by route',
+      // The inner `code: 429` field alone is not enough — a real status map can
+      // carry it. Only the line's `error:` / retry-exhaustion prefix proves a
+      // provider envelope rather than agent-printed code or tool output.
+      'const byStatus = {429: {code: 429, message: "Too many requests"}};',
+      'console.log({429: {code: 429}});',
+      'throw new Error(`429: {code: 429}`);',
+    ]) {
+      const result = detectCliUsageLimit(text, new Date(2026, 4, 19, 17, 30));
+      expect(result.limited, `should not flag: ${text}`).toBe(false);
+    }
+  });
+
+  it('does not flag an error label that is not the first token of its line', () => {
+    // The `error:` / retry label must sit at the logical line start. Otherwise
+    // an identifier containing the token, or a string literal, anchors a match
+    // against an envelope-shaped object on the same line. Verified on both the
+    // pure classifier and the parked-screen path (working + output quiescent).
+    const now = new Date(2026, 4, 19, 17, 30);
+    const texts = [
+      'const error: StatusMap = {429: {code: 429}};',
+      'const parseError: StatusMap = {429: {code: 429}};',
+      'console.log("error:", {429: {code: 429}});',
+      // A different first token on the line is not the provider's Error label.
+      'HTTPError: 429: {"code":"429","message":"Too many requests"}',
+      // Line-start object property: the brace right after the label separates it
+      // from the provider's `Error: <status>: {envelope}` shape.
+      '  error: {429: {code: 429}}',
+      // The label on a previous line must not pair with an envelope below it.
+      'Error: something else happened\n429: {"code":"429"}',
+    ];
+    for (const text of texts) {
+      expect(detectCliUsageLimit(text, now).limited, `pure: ${text}`).toBe(false);
+      expect(detectScreenUsageLimit(text, 'idle', now).limited, `idle: ${text}`).toBe(false);
+      expect(
+        detectScreenUsageLimit(text, 'working', now, { outputActive: false }).limited,
+        `parked: ${text}`,
+      ).toBe(false);
+    }
+  });
+
+  it('does not flag a 429 that is only a suffix of a longer number or identifier', () => {
+    // The outer status 429 keeps its word boundary. `1429:` / `x429:` must not
+    // match even after a valid Error/Retry label — a regression that appeared
+    // when the boundary was dropped while adding the label anchor.
+    const now = new Date(2026, 4, 19, 17, 30);
+    const texts = [
+      'Error: 1429: {"code":"429","message":"not HTTP 429"}',
+      'Error: x429: {"code":429}',
+      'Retry failed after 3 attempts: 1429: {"code":"429"}',
+      'Retry failed after 3 attempts: x429: {"code":"429"}',
+    ];
+    for (const text of texts) {
+      expect(detectCliUsageLimit(text, now).limited, `should not flag: ${text}`).toBe(false);
+    }
+  });
+
+  it('detects the envelope on either the Error line or the retry-exhaustion line alone', () => {
+    const now = new Date(2026, 4, 19, 17, 30, 12);
+    // Each prefix must anchor a match by itself: Pi prints the envelope twice,
+    // but a viewport may retain only one of the two lines.
+    const retryLine = 'Retry failed after 3 attempts: 429: {"code":"429","message":"Too many requests"}';
+    const retryResult = detectCliUsageLimit(retryLine, now);
+    expect(retryResult.limited).toBe(true);
+    if (retryResult.limited) {
+      expect(retryResult.kind).toBe('rate');
+      expect(retryResult.retryLabel).toBe('5-10 min');
+    }
+    // The prefix stays on the same line as `429: {`; whitespace inside the
+    // object (including a line break before `code`) still belongs to it.
+    const pretty = 'Error: 429: {\n  "code": "429",\n  "message": "Too many requests"\n}';
+    const prettyResult = detectCliUsageLimit(pretty, now);
+    expect(prettyResult.limited).toBe(true);
+    if (prettyResult.limited) expect(prettyResult.kind).toBe('rate');
   });
 
   it('does not flag documentation/code output that mentions "Too Many Requests"', () => {
@@ -405,5 +516,17 @@ describe('detectScreenUsageLimit — runtime-status gate (误报根治)', () => 
 
   it('omitting outputActive keeps the conservative suppress-on-working default', () => {
     expect(detectScreenUsageLimit(business429Screen, 'working', now).limited).toBe(false);
+  });
+});
+
+describe('isTransientRateLimit', () => {
+  const now = new Date('2026-11-24T10:00:00');
+  it('marks a rate limit without a provider reset time as transient', () => {
+    expect(isTransientRateLimit(structuredRateLimitState('', now))).toBe(true);
+    expect(isTransientRateLimit(structuredCodexLimitState('429 Too Many Requests', 'rate', now))).toBe(true);
+  });
+  it('treats a stated reset time or a usage quota as exhausted', () => {
+    expect(isTransientRateLimit(structuredRateLimitState("You've hit your session limit · resets 10:40pm", now))).toBe(false);
+    expect(isTransientRateLimit(structuredCodexLimitState('', 'usage', now))).toBe(false);
   });
 });

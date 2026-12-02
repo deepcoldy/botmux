@@ -248,6 +248,7 @@ const DIAG_KEYS = [
   'submitDiag.logged_out',
   'submitDiag.interactive_menu',
   'submitDiag.draft_parked',
+  'submitDiag.draft_parked_held',
   'submitDiag.session_locked',
 ] as const;
 
@@ -342,6 +343,25 @@ describe('collapsed pasted-text chip in Claude composer', () => {
   it('is gated to the claude-code family like the expanded-composer rule', () => {
     expect(diagnoseSubmitFailure({ screenText: parkedChipScreen, cliId: 'codex' }).reason).toBe('unknown');
     expect(diagnoseSubmitFailure({ screenText: parkedChipScreen }).reason).toBe('unknown');
+  });
+});
+
+describe('Doubao composer draft', () => {
+  const rule = '─'.repeat(40);
+  const NOW = 1_000_000;
+  it('reports a draft Doubao kept in its composer as parked, even while the pane is active', () => {
+    const screen = ['◆ FIRST_ANSWER', rule, '❯ second task: summarize the failures', rule, '  Default model · Default · /work'].join('\n');
+    expect(diagnoseSubmitFailure({ screenText: screen, cliId: 'doubao', nowMs: NOW, lastActivityAtMs: NOW }))
+      .toEqual({ reason: 'draft_parked', evidence: 'screen', matched: 'draft_parked:doubao_composer' });
+    // The same rows from another CLI are not read as a Doubao composer.
+    expect(diagnoseSubmitFailure({ screenText: screen, cliId: 'kimi' }).reason).toBe('unknown');
+  });
+
+  it('does not call an empty composer or a queued input a parked draft', () => {
+    const empty = [rule, '❯  Ask Doubao to do anything', rule].join('\n');
+    expect(diagnoseSubmitFailure({ screenText: empty, cliId: 'doubao' }).reason).toBe('unknown');
+    const queued = [rule, '❯  Ask Doubao to do anything', rule, '1 queued · second task · Ctrl+Q manage'].join('\n');
+    expect(diagnoseSubmitFailure({ screenText: queued, cliId: 'doubao' }).reason).toBe('unknown');
   });
 });
 
@@ -532,5 +552,50 @@ describe('shouldWaitThroughBusyTurn', () => {
     expect(shouldWaitThroughBusyTurn({ ...base, waitsSoFar: 11, maxWaits: 12 })).toBe(true);
     expect(shouldWaitThroughBusyTurn({ ...base, waitsSoFar: 12, maxWaits: 12 })).toBe(false);
     expect(shouldWaitThroughBusyTurn({ ...base, waitsSoFar: 99 })).toBe(false);
+  });
+
+  it('recognizes expanded hook-mode opening context blocks parked in Claude composer and keeps scrolled tail match', () => {
+    const rule = '─'.repeat(50);
+    const screen = [
+      'Claude Code',
+      rule,
+      '❯ <chat_context_policy>policy</chat_context_policy>',
+      '  帮我查一下接口延迟',
+      rule,
+    ].join('\n');
+    const diagnosis = diagnoseSubmitFailure({
+      cliId: 'claude-code',
+      screenText: screen,
+      nowMs: NOW,
+    });
+    expect(diagnosis.reason).toBe('draft_parked');
+    expect(diagnosis.matched).toBe('draft_parked:claude_composer');
+
+    const fullHookOpening = `${'很长的开场消息内容'.repeat(20)}\n\n<botmux_skills mode="priority">- deploy-service-alpha</botmux_skills>`;
+    const scrolledScreen = [
+      '─── ↑ 12 more ───',
+      '  <botmux_skills mode="priority">- deploy-service-alpha</botmux_skills>',
+      rule,
+    ].join('\n');
+    expect(claudeComposerHoldsInput(scrolledScreen, fullHookOpening)).toBe(true);
+
+    // Plain single-line bare hook draft (no XML tags) + ZWJ/ZWSP sanitization match.
+    const zwsp = String.fromCharCode(0x200B);
+    const zwj = String.fromCharCode(0x200D);
+    const bareHookInput = `${zwsp}👨${zwj}👩 排查登录接口超时`;
+    const plainScreen = [
+      rule,
+      '❯ 👨👩 排查登录接口超时',
+      rule,
+    ].join('\n');
+    expect(claudeComposerHoldsInput(plainScreen, bareHookInput)).toBe(true);
+    const bareDiag = diagnoseSubmitFailure({
+      cliId: 'claude-code',
+      screenText: plainScreen,
+      submittedInput: bareHookInput,
+      nowMs: NOW,
+    });
+    expect(bareDiag.reason).toBe('draft_parked');
+    expect(bareDiag.matched).toBe('draft_parked:claude_composer_input');
   });
 });

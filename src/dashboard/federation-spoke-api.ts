@@ -21,8 +21,11 @@ import { formatUrlHost } from '../core/dashboard-url.js';
 import { jsonRes } from './http.js';
 import { buildTeamRoster, type LiveBot } from '../services/team-roster.js';
 import { buildFederatedRoster } from '../services/federation-roster.js';
+import { advertisedBotAdminUnions, advertisedDispatchAdminUnions } from '../services/federated-bot-admins.js';
 import { getDeploymentIdentity, setDeploymentName } from '../services/deployment-identity.js';
 import { addMembership, listMemberships, removeMembership } from '../services/federation-membership-store.js';
+import { refreshFederationHubRosters } from '../services/federation-hub-roster.js';
+import { getBotUnionId } from '../services/bot-union-ids-store.js';
 import type { FederatedBot } from '../services/federation-store.js';
 import { ensureDefaultTeam, DEFAULT_TEAM_ID, listTeams, createTeam, deleteTeam, getTeam, setTeamFeedbackPolicy } from '../services/team-store.js';
 import { listTeamGroups, recordTeamGroup } from '../services/team-groups-store.js';
@@ -30,7 +33,7 @@ import { createInvite, deleteInvitesForTeam } from '../services/invite-store.js'
 import { removeTeamFederation, removeDeployment } from '../services/federation-store.js';
 import { loadBotConfigs, registerBot, getBot, type BotConfig } from '../bot-registry.js';
 import { setBotCapability, clearBotCapability } from '../services/bot-profile-store.js';
-import { readTeamRoleInjectMode, writeTeamRoleInjectMode, type RoleInjectMode } from '../core/role-resolver.js';
+import { readTeamRoleInjectMode, readTeamRoleInjectModeStrict, writeTeamRoleInjectMode, type RoleInjectMode } from '../core/role-resolver.js';
 import { setBotOwner } from '../services/bot-owner-store.js';
 import { setDeploymentOwner } from '../services/deployment-identity.js';
 import { createPairing, getPairingStatus, consumePairing } from '../services/pairing-store.js';
@@ -130,7 +133,7 @@ const MAX_ROLE_BYTES = 32 * 1024;
 function teamRolePath(dataDir: string, larkAppId: string): string {
   return join(dataDir, 'team-roles', `${larkAppId}.md`);
 }
-function writeTeamRole(dataDir: string, larkAppId: string, content: string): void {
+function writeTeamRole(dataDir: string, larkAppId: string, content: string): string {
   const fp = teamRolePath(dataDir, larkAppId);
   mkdirSync(dirname(fp), { recursive: true });
   let out = content.trim();
@@ -141,6 +144,7 @@ function writeTeamRole(dataDir: string, larkAppId: string, content: string): voi
     out = buf.subarray(0, end).toString('utf-8');
   }
   atomicWriteFileSync(fp, out);
+  return out;
 }
 
 async function readBody(req: IncomingMessage, maxBytes = 64 * 1024): Promise<any> {
@@ -193,7 +197,9 @@ function localBots(dataDir: string, live?: LiveBot[]): FederatedBot[] {
     // owner (union_id+name) federated so the hub can pull owners into 拉群
     ownerUnionId: b.owner?.unionId,
     ownerName: b.owner?.name,
-    // botUnionId: not needed — 拉群 adds bots by app_id (larkAppId), see docs
+    botUnionId: getBotUnionId(dataDir, b.larkAppId),
+    adminUnionIds: advertisedBotAdminUnions(dataDir, b.larkAppId),
+    dispatchAdminUnionIds: advertisedDispatchAdminUnions(dataDir, b.larkAppId),
   }));
 }
 
@@ -341,7 +347,7 @@ export async function handleFederationSpokeApi(
 ): Promise<boolean> {
   const path = url.pathname;
   const LOCAL = new Set(['/api/team/local', '/api/team/local-invite', '/api/team/rename-deployment', '/api/team/federated-group',
-    '/api/team/identity/start', '/api/team/identity/status', '/api/team/identity/consume', '/api/team/identity/auto-bind',
+    '/api/team/identity/start', '/api/team/identity/status', '/api/team/identity/consume', '/api/team/identity/auto-bind', '/api/team/federation-status',
     '/api/team/hosted']);
   const REMOTE = new Set(['/api/team/join-remote', '/api/team/remote-roster', '/api/team/sync-remote', '/api/team/leave-remote', '/api/team/remote-group',
     '/api/team/remote-board', '/api/team/remote-board-move']);
@@ -354,6 +360,14 @@ export async function handleFederationSpokeApi(
   const fetcher = deps.fetcher ?? fetch;
   const method = req.method ?? 'GET';
   const live = deps.liveBots?.(); // live registry bots (authoritative over bots-info.json)
+
+  if (path === '/api/team/federation-status' && method === 'GET') {
+    jsonRes(res, 200, { ok: true, memberships: listMemberships(dataDir).map(member => ({
+      teamId: member.teamId, teamName: member.teamName, hubDeploymentId: member.hubDeploymentId,
+      hubIdentityConflict: member.hubIdentityConflict === true,
+    })) });
+    return true;
+  }
 
   // Edit a LOCAL bot's capability label / team role (federated bots are read-only
   // — they're owned by another deployment and synced over). Local bots only.
@@ -373,13 +387,36 @@ export async function handleFederationSpokeApi(
     }
     if (method === 'PUT') {
       let body: any;
-      try { body = await readBody(req); } catch { jsonRes(res, 400, { ok: false, error: 'bad_json' }); return true; }
+      // Conditional role writes carry old and new values; JSON can escape each
+      // byte as six characters. Keep the persisted role's own limit unchanged.
+      const bodyLimit = field === 'role' ? 2 * MAX_ROLE_BYTES * 6 + 1024 : undefined;
+      try { body = await readBody(req, bodyLimit); } catch { jsonRes(res, 400, { ok: false, error: 'bad_json' }); return true; }
+      let storedRole: string | undefined;
       if (field === 'capability') {
         const cap = String(body?.capability ?? '').trim();
         if (cap) setBotCapability(dataDir, larkAppId, cap); else clearBotCapability(dataDir, larkAppId);
       } else {
+        // Compare after reading the request, with no await before the write.
+        // Legacy callers omit both expectations and retain their existing API.
+        if (body?.expectedRole !== undefined || body?.expectedInjectMode !== undefined) {
+          const fp = teamRolePath(dataDir, larkAppId);
+          let current: string;
+          let currentInjectMode: RoleInjectMode;
+          try {
+            current = existsSync(fp) ? readFileSync(fp, 'utf-8') : '';
+            currentInjectMode = readTeamRoleInjectModeStrict(larkAppId);
+          } catch {
+            jsonRes(res, 500, { ok: false, error: 'role_read_failed' });
+            return true;
+          }
+          if (body.expectedRole !== current || body.expectedInjectMode !== currentInjectMode) {
+            jsonRes(res, 409, { ok: false, error: 'role_changed' });
+            return true;
+          }
+        }
         const role = String(body?.role ?? '').trim();
-        if (role) writeTeamRole(dataDir, larkAppId, role);
+        storedRole = '';
+        if (role) storedRole = writeTeamRole(dataDir, larkAppId, role);
         else { try { unlinkSync(teamRolePath(dataDir, larkAppId)); } catch { /* already gone */ } }
         // Bot-level default injection mode travels with the team role. Only
         // persist when the caller sends it (older clients omit the field).
@@ -387,7 +424,11 @@ export async function handleFederationSpokeApi(
           writeTeamRoleInjectMode(larkAppId, body.injectMode as RoleInjectMode);
         }
       }
-      jsonRes(res, 200, { ok: true, injectMode: readTeamRoleInjectMode(larkAppId) });
+      jsonRes(res, 200, {
+        ok: true,
+        ...(storedRole !== undefined ? { role: storedRole } : {}),
+        injectMode: readTeamRoleInjectMode(larkAppId),
+      });
       return true;
     }
     jsonRes(res, 405, { ok: false, error: 'method_not_allowed' });
@@ -633,6 +674,7 @@ export async function handleFederationSpokeApi(
       return true;
     }
     addMembership(dataDir, { hubUrl, teamId: j.teamId, teamName: j.teamName, syncToken: j.syncToken, deploymentId: me.deploymentId, delegationToken });
+    await refreshFederationHubRosters(dataDir, fetcher as typeof fetch);
     jsonRes(res, 200, { ok: true, hubUrl, teamId: j.teamId, teamName: j.teamName });
     return true;
   }

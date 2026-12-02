@@ -24,21 +24,15 @@ const previousScale = process.env.BOTMUX_TIME_SCALE;
 process.env.HOME = home;
 process.env.BOTMUX_TIME_SCALE = String(SCALE);
 
-const { createAntigravityAdapter } = await import(
+const {
+  createAntigravityAdapter,
+  isAntigravityProactiveFeedbackScreen,
+  isAntigravityWorkingScreen,
+} = await import(
   '../src/adapters/cli/antigravity.js'
 );
 
 const HISTORY_PATH = join(home, '.gemini', 'antigravity-cli', 'history.jsonl');
-
-/** Mirror of antigravity.ts's private `historyMarker` (kept in sync with
- *  the copy in antigravity-history.test.ts). */
-function jsonEncodedPrefix(content: string): string {
-  return JSON.stringify(content.slice(0, 40))
-    .slice(1, -1)
-    .replace(/</g, '\\u003c')
-    .replace(/>/g, '\\u003e')
-    .replace(/&/g, '\\u0026');
-}
 
 /** agy is Go and writes history.jsonl with encoding/json's default
  *  SetEscapeHTML(true), so `<` / `>` / `&` land as `<` / `>` /
@@ -250,7 +244,7 @@ describe('antigravity writeInput — single-Enter submit', () => {
       expect(fake.texts).toEqual([]);
       expect(fake.specialKeys).toEqual([]);
       appendHistory(content);
-      expect(result?.recheck?.()).toBe(true);
+      expect(result?.recheck?.()).toEqual({ submitted: true, proveConsumed: expect.any(Function), settleConsumed: expect.any(Function) });
     });
   }
 
@@ -260,7 +254,7 @@ describe('antigravity writeInput — single-Enter submit', () => {
     let calls = 0;
     const fake = makePty();
     fake.pty.submitBracketedPaste = () => { calls++; void delay(800).then(() => appendHistory(content)); return false; };
-    expect(await adapterForVersion('1.5.4').writeInput(fake.pty, content)).toBeUndefined();
+    expect(await adapterForVersion('1.5.4').writeInput(fake.pty, content)).toEqual({ submitted: true, proveConsumed: expect.any(Function), settleConsumed: expect.any(Function) });
     expect(calls).toBe(1);
     expect(fake.specialKeys).toEqual([]);
   });
@@ -276,6 +270,51 @@ describe('antigravity writeInput — single-Enter submit', () => {
     const blocked = await selected.writeInput(fake.pty, 'payload\x1b[201~\r/clear');
     expect(blocked?.submitted).toBe(false);
     expect(writes).toHaveLength(1);
+  });
+
+  it('does not falsely confirm when a sibling session appends a prompt sharing the same 40-char reminder prefix', async () => {
+    resetHistory();
+    const sharedPrefix = '<botmux_reminder>需要回复的请求，结束前必须用 botmux send 发结论。</botmux_reminder>\n\n';
+    const promptA = `${sharedPrefix}<message_location message_id="om_A" placement="chat" />\n\n<user_message>\nA\n</user_message>`;
+    const promptB = `${sharedPrefix}<message_location message_id="om_B" placement="chat" />\n\n<user_message>\nB\n</user_message>`;
+    const selected = adapterForVersion('1.5.4');
+    // 1.5.4 submits through one bracketed-paste `pty.write(frame + '\r')` (not
+    // sendSpecialKeys('Enter')), so the sibling's history line must be appended
+    // from the write edge — wiring onEnter alone never fires on this path and
+    // would leave the delta empty, making the assertion vacuous. Session A's own
+    // Enter is dropped: only sibling B's line (same leading boilerplate,
+    // different full content) lands in the shared history.jsonl delta.
+    const fake = makePty();
+    fake.pty.write = (data: string) => {
+      expect(data).toContain('\x1b[200~');
+      appendHistory(promptB);
+      return true;
+    };
+    const res = await selected.writeInput(fake.pty, promptA);
+    expect(res?.submitted).toBe(false);
+    // Positive control for the full-content guard: B's prefix-sharing line must
+    // not satisfy the recheck, while A's own exact line landing later does.
+    expect(res?.recheck?.()).toBe(false);
+    appendHistory(promptA);
+    expect(res?.recheck?.()).toBeTruthy();
+  });
+
+  it('matches Go-escaped U+2028/U+2029 beyond the legacy 40-character prefix window', async () => {
+    resetHistory();
+    const prefix = 'x'.repeat(60);
+    const content = `${prefix}before middle after`;
+    // Explicit bytes produced by Go encoding/json, not the JS encoder above:
+    // Go escapes these two codepoints even though JSON.stringify leaves them
+    // literal. Keeping them after 60 ASCII chars proves the old 40-char prefix
+    // matched while a full-content needle without these escapes does not.
+    const goDisplay = `"${prefix}before\\u2028middle\\u2029after"`;
+    const fake = makePty();
+    fake.pty.write = () => {
+      appendFileSync(HISTORY_PATH, `{"display":${goDisplay},"timestamp":1,"workspace":"/x"}\n`);
+      return true;
+    };
+    const result = await adapterForVersion('1.5.4').writeInput(fake.pty, content);
+    expect(result?.submitted ?? true).toBe(true);
   });
 
   it('keeps version selection local to each launch and resets it on unknown launches', async () => {
@@ -386,7 +425,7 @@ describe('antigravity writeInput — single-Enter submit', () => {
       resetHistory();
       const convId = 'aaaaaaaa-0000-4000-8000-000000000001';
       const { selected, fake } = freshLaunch('agy-grace-fresh-finished', convId);
-      expect(await selected.writeInput(fake.pty, 'quick question')).toEqual({ submitted: true, cliSessionId: convId });
+      expect(await selected.writeInput(fake.pty, 'quick question')).toEqual({ submitted: true, cliSessionId: convId, proveConsumed: expect.any(Function), settleConsumed: expect.any(Function) });
 
       // Before agy creates the transcript, the grace still holds the turn busy.
       expect(selected.isSessionBusy!({ cliSessionId: convId, getCurrentScreen: () => idleScreen })).toBe(true);
@@ -406,7 +445,7 @@ describe('antigravity writeInput — single-Enter submit', () => {
       writeFileSync(nativeLogOf('agy-grace-new'), `Streaming conversation ${oldId}\nStreaming conversation ${newId}\n`);
       const fake = makePty();
       fake.pty.submitBracketedPaste = text => { appendHistory(text); return true; };
-      expect(await selected.writeInput(fake.pty, 'first turn after new')).toEqual({ submitted: true, cliSessionId: newId });
+      expect(await selected.writeInput(fake.pty, 'first turn after new')).toEqual({ submitted: true, cliSessionId: newId, proveConsumed: expect.any(Function), settleConsumed: expect.any(Function) });
       writeFileSync(transcriptOf(newId), finishedTurn);
       expect(selected.isSessionBusy!({ cliSessionId: newId, getCurrentScreen: () => idleScreen })).toBe(false);
     });
@@ -467,9 +506,9 @@ describe('antigravity writeInput — single-Enter submit', () => {
       fake.pty.submitBracketedPaste = text => { appendHistory(text); return true; };
       await selected.writeInput(fake.pty, 'turn with unknown id at submit');
       appendFileSync(transcript, '{"type":"USER_INPUT","status":"DONE"}\n');
-      // Regular verdict: a running transcript yields to an empty composer on screen
-      // (cancelled turn), which the grace must not override.
-      expect(selected.isSessionBusy!({ cliSessionId: convId, getCurrentScreen: () => idleScreen })).toBe(false);
+      // The new USER_INPUT is live even while the type-ahead composer is visible.
+      expect(selected.isSessionBusy!({ cliSessionId: convId, getCurrentScreen: () => idleScreen })).toBe(true);
+      expect(selected.isSessionBusy!({ getCurrentScreen: () => idleScreen })).toBe(true);
     });
 
     it('stays busy during the grace when no viewport can be read', async () => {
@@ -480,6 +519,163 @@ describe('antigravity writeInput — single-Enter submit', () => {
       await selected.writeInput(fake.pty, 'no viewport');
       expect(selected.isSessionBusy!({ cliSessionId: undefined })).toBe(true);
       expect(selected.isSessionBusy!({ cliSessionId: undefined, getCurrentScreen: () => { throw new Error('pane gone'); } })).toBe(true);
+    });
+  });
+
+  describe('proactive feedback survey guard', () => {
+    const surveyBanner = [
+      '⚠ Individual quota reached. Please upgrade your subscription to increase your limits.',
+      'Error ID: 9a295ca9-0fc2-4b27-8093-9edff973f739-151',
+      '────────────────────────────────────────────────────────────',
+      "How's the CLI experience so far? Help us improve:",
+      '  [1] Bad   [2] Fine   [3] Good   [0] Dismiss',
+      '────────────────────────────────────────────────────────────',
+      '>',
+      '────────────────────────────────────────────────────────────',
+      '? for shortcuts',
+    ].join('\n');
+
+    it('detects the live survey banner at the viewport tail but ignores quoted scrollback above', () => {
+      expect(isAntigravityProactiveFeedbackScreen(surveyBanner)).toBe(true);
+      expect(isAntigravityProactiveFeedbackScreen(
+        [
+          "How's the CLI experience so far? Help us improve:",
+          '  [1] Bad   [2] Fine   [3] Good   [0] Dismiss',
+          ...Array.from({ length: 15 }, (_, i) => `tool output line ${i}`),
+          '────────────────────────────────────────────────────────────',
+          '>',
+          '────────────────────────────────────────────────────────────',
+          '? for shortcuts',
+        ].join('\n'),
+      )).toBe(false);
+      expect(isAntigravityProactiveFeedbackScreen('>\n? for shortcuts\n')).toBe(false);
+    });
+
+    it('dismisses a visible proactive feedback banner with Escape before bracketed paste', async () => {
+      resetHistory();
+      const events: string[] = [];
+      const selected = adapterForVersion('1.5.17');
+      let screen = surveyBanner;
+      const fake = makePty();
+      fake.pty.captureCurrentScreen = () => screen;
+      fake.pty.sendSpecialKeys = (...keys: string[]) => {
+        events.push(`key:${keys.join('+')}`);
+        if (keys[0] === 'Escape') screen = '>\n? for shortcuts';
+        return true;
+      };
+      fake.pty.submitBracketedPaste = text => {
+        events.push(`paste:${text}`);
+        appendHistory(text);
+        return true;
+      };
+
+      const result = await selected.writeInput(fake.pty, '继续？');
+      expect(result).toEqual({ submitted: true, proveConsumed: expect.any(Function), settleConsumed: expect.any(Function) });
+      expect(events).toEqual(['key:Escape', 'paste:继续？']);
+    });
+
+    it('does not send Escape before pasting on a normal idle composer screen', async () => {
+      resetHistory();
+      const events: string[] = [];
+      const selected = adapterForVersion('1.5.17');
+      const fake = makePty();
+      fake.pty.captureCurrentScreen = () => [
+        '────────────────────────────────────────────────────────────',
+        '>',
+        '────────────────────────────────────────────────────────────',
+        '? for shortcuts',
+      ].join('\n');
+      fake.pty.sendSpecialKeys = (...keys: string[]) => {
+        events.push(`key:${keys.join('+')}`);
+        return true;
+      };
+      fake.pty.submitBracketedPaste = text => {
+        events.push(`paste:${text}`);
+        appendHistory(text);
+        return true;
+      };
+
+      const result = await selected.writeInput(fake.pty, '继续');
+      expect(result).toEqual({ submitted: true, proveConsumed: expect.any(Function), settleConsumed: expect.any(Function) });
+      expect(events).toEqual(['paste:继续']);
+    });
+
+    it('does not mistake survey-shaped text quoted on a busy working screen for the live survey', () => {
+      const busyQuotedSurvey = [
+        'Here is a replica of the feedback prompt:',
+        "How's the CLI experience so far? Help us improve:",
+        '  [1] Bad   [2] Fine   [3] Good   [0] Dismiss',
+        'It renders inline while the turn keeps running.',
+        '⠋ Thinking about the layout…',
+        'esc to cancel',
+      ].join('\n');
+      expect(isAntigravityWorkingScreen(busyQuotedSurvey)).toBe(true);
+      expect(isAntigravityProactiveFeedbackScreen(busyQuotedSurvey)).toBe(false);
+    });
+
+    it('still recognizes the real idle survey when upper scrollback quotes the busy footer phrase', () => {
+      // The guard is tail-anchored: an `esc to cancel` phrase lingering in
+      // upper output at idle must not suppress dismissal of the live widget.
+      const surveyWithStaleScrollback = [
+        'esc to cancel — this is the footer shown while a turn is running.',
+        ...surveyBanner.split('\n'),
+      ].join('\n');
+      expect(isAntigravityWorkingScreen(surveyWithStaleScrollback)).toBe(true);
+      expect(isAntigravityProactiveFeedbackScreen(surveyWithStaleScrollback)).toBe(true);
+    });
+
+    it('sends no Escape for a type-ahead paste while the busy screen quotes survey text', async () => {
+      resetHistory();
+      const events: string[] = [];
+      const selected = adapterForVersion('1.5.17');
+      const busyScreen = [
+        'Here is a replica of the feedback prompt:',
+        "How's the CLI experience so far? Help us improve:",
+        '  [1] Bad   [2] Fine   [3] Good   [0] Dismiss',
+        '⠋ Thinking about the layout…',
+        'esc to cancel',
+      ].join('\n');
+      const fake = makePty();
+      fake.pty.captureCurrentScreen = () => busyScreen;
+      fake.pty.sendSpecialKeys = (...keys: string[]) => {
+        events.push(`key:${keys.join('+')}`);
+        return true;
+      };
+      fake.pty.submitBracketedPaste = text => {
+        events.push(`paste:${text}`);
+        appendHistory(text);
+        return true;
+      };
+
+      const result = await selected.writeInput(fake.pty, 'please keep working');
+      expect(result).toEqual({ submitted: true, proveConsumed: expect.any(Function), settleConsumed: expect.any(Function) });
+      expect(events).toEqual(['paste:please keep working']);
+    });
+
+    it('still dismisses the real survey with Escape when a busy-footer phrase lingers in scrollback', async () => {
+      resetHistory();
+      const events: string[] = [];
+      const selected = adapterForVersion('1.5.17');
+      let screen = [
+        'esc to cancel — this is the footer shown while a turn is running.',
+        ...surveyBanner.split('\n'),
+      ].join('\n');
+      const fake = makePty();
+      fake.pty.captureCurrentScreen = () => screen;
+      fake.pty.sendSpecialKeys = (...keys: string[]) => {
+        events.push(`key:${keys.join('+')}`);
+        if (keys[0] === 'Escape') screen = '>\n? for shortcuts';
+        return true;
+      };
+      fake.pty.submitBracketedPaste = text => {
+        events.push(`paste:${text}`);
+        appendHistory(text);
+        return true;
+      };
+
+      const result = await selected.writeInput(fake.pty, '继续？');
+      expect(result).toEqual({ submitted: true, proveConsumed: expect.any(Function), settleConsumed: expect.any(Function) });
+      expect(events).toEqual(['key:Escape', 'paste:继续？']);
     });
   });
 });

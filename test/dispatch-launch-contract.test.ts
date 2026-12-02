@@ -222,6 +222,11 @@ describe('dispatch launch versioned codecs', () => {
     })).toThrow();
   });
 
+  it('round-trips a launch identity frozen on an hc target bot', () => {
+    const hcOperation = { ...operation(), launchIdentity: { ...identity, backendType: 'hc' as const } };
+    expect(parseDispatchLaunchOperation(hcOperation).launchIdentity.backendType).toBe('hc');
+  });
+
   it('rejects requested/effective drift, unsupported identity, and invalid generations', () => {
     expect(() => parseDispatchLaunchOperation({
       ...operation(), effectiveOverride: { model: 'other', reasoningEffort: 'high' },
@@ -232,6 +237,9 @@ describe('dispatch launch versioned codecs', () => {
     expect(() => parseDispatchLaunchOperation({
       ...operation(), launchIdentity: { ...identity, codexRpcInput: true },
     })).toThrow('Invalid literal value');
+    expect(() => parseDispatchLaunchOperation({
+      ...operation(), launchIdentity: { ...identity, backendType: 'riff' },
+    })).toThrow('Invalid enum value');
     expect(() => parseDispatchLaunchOperation({
       ...operation(), state: 'awaiting_proof', rootMessageId: 'r', targetSessionId: 's',
       kickoffTurnId: 't', workerGeneration: 0,
@@ -310,6 +318,37 @@ describe('dispatch launch versioned codecs', () => {
       ...request,
       targetLarkAppId: 'cli_other',
     })).toThrow('target identity mismatch');
+  });
+
+  it('binds the topicStart root and directory to the kickoff digest', () => {
+    const topicStart = { rootMessageId: 'om_topic_root_0123456789', workingDir: '/workspace/project b' };
+    const kickoff = canonicalizeDispatchLaunchKickoff({
+      title: '话题任务', brief: 'Do the work', sourceDisplay: 'Source', targetLarkAppId: 'cli_target',
+      topicStart,
+    });
+    const request = {
+      schemaVersion: 1, protocol: 'v1', dispatchId: `dl_${'a'.repeat(32)}`,
+      source: { larkAppId: 'cli_source', sessionId: 's', turnId: 't' },
+      targetLarkAppId: 'cli_target', chatId: 'oc_chat', kickoff,
+      requestedOverride: { model: 'gpt-5.6-sol' }, expiresAt: LATER,
+    };
+    const parsed = parseDispatchLaunchPrepareRequest(request);
+    expect(parsed.kickoff.payload.topicStart).toEqual(topicStart);
+
+    const tamperedParse = (patch: Partial<typeof topicStart>) => () => parseDispatchLaunchPrepareRequest({
+      ...request,
+      kickoff: {
+        ...kickoff,
+        payload: { ...kickoff.payload, topicStart: { ...topicStart, ...patch } },
+      },
+    });
+    expect(tamperedParse({ workingDir: '/etc' })).toThrow('kickoff canonicalization mismatch');
+    expect(tamperedParse({ rootMessageId: 'om_other_root' })).toThrow('kickoff canonicalization mismatch');
+
+    expect(() => canonicalizeDispatchLaunchKickoff({
+      title: 't', brief: 'b', sourceDisplay: 's', targetLarkAppId: 'cli_target',
+      topicStart: { rootMessageId: 'not-an-om-id', workingDir: '/workspace/x' },
+    })).toThrow();
   });
 
   it('validates prepare target binding, admission settlement and fork provenance', () => {

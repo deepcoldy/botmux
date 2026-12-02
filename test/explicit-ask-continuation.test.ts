@@ -189,7 +189,8 @@ describe('explicit Ask durable continuation', () => {
     await waiting;
     broker.restart();
     expect(broker.store.list()).toHaveLength(0);
-    expect(continuation().inspect(request).card).toEqual({ askId: broker.card().askId, cardMessageId: 'card', cardDeliveredAt: deliveredAt });
+    expect(continuation().inspect(request).card).toEqual({ askId: broker.card().askId, nonce: broker.card().nonce,
+      cardMessageId: 'card', cardDeliveredAt: deliveredAt });
   });
 
   it('restarts receipt retention when a retirement is recorded on a long-settled decision', async () => {
@@ -533,7 +534,9 @@ describe('explicit Ask durable continuation', () => {
       const session = { larkAppId: 'app', chatId: 'chat', replyCardRunningTurnId: key.turnId,
         session: { sessionId: 'session', rootMessageId: 'om_root', scope: 'thread',
           cliId: 'claude-code', sandbox: false, workerGeneration: 1 } } as DaemonSession;
-      const semanticInput = { ...input, rootMessageId: 'om_root', timeoutMs: 0 };
+      // One-click (no own-answer box): only draftless asks are embedded in the reply card.
+      const semanticInput = { ...input, rootMessageId: 'om_root', timeoutMs: 0,
+        questions: [{ ...input.questions[0], allowCustom: false }] };
       const originalTarget = replyCardAskTarget(session, semanticInput, { originTurnId: key.turnId });
       expect(originalTarget).toMatchObject({ turnId: key.turnId });
       const persistedTarget = JSON.parse(JSON.stringify(originalTarget));

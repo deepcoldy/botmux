@@ -1,3 +1,6 @@
+import { recentRepoChoices } from '../../core/recent-repo-choices.js';
+import { answerDispatchTaskConsent, TASK_CONSENT_ACTION } from './dispatch-task-consent.js';
+import { readDispatchReportBindingSecret } from '../../core/dispatch-report-binding.js';
 import { modelPinText } from '../../core/model-pin.js';
 import { resolveSessionModelPinView } from '../../core/session-model.js';
 import { sessionContractPrimary } from '../../core/session-contract-primary.js';
@@ -5,39 +8,52 @@ import { forkManualTurn } from '../../core/manual-turn-dispatch.js';
 import { isCodexReasoningEffort } from '../../services/codex-reasoning-effort.js';
 import { botAcceptsLaunchModel } from '../../core/launch-model-capability.js';
 import { randomUUID } from 'node:crypto';
-import { DEFAULT_MODEL_VALUE_PATTERN, MODEL_SLUG_PATTERN, sessionModelChoices, sessionModelPickerData, buildSessionModelPickerCard, buildDefaultModelPickerCard, defaultModelPickerData, defaultModelSelectionKey } from './session-model-picker.js';
+import { DEFAULT_MODEL_VALUE_PATTERN, MODEL_SLUG_PATTERN, sessionModelChoices, sessionModelPickerData, buildSessionModelPickerCard, buildDefaultModelPickerCard, claudeSettingsPickerVersion, deliverSessionModelPicker, defaultModelPickerData, defaultModelSelectionKey } from './session-model-picker.js';
+import { canSaveClaudeSessionSettings, sessionUsesClaudeCode, supportsClaudeSessionSettings } from '../../core/worker-pool.js';
 /**
  * Lark card action handler — processes button clicks and dropdown selections
  * from Feishu interactive cards.
  * Extracted from daemon.ts for modularity.
  */
 import { sessionPromptInjection } from '../../core/prompt-injection.js';
+import { plannedOpeningBackendType } from '../../core/opening-backend.js';
+import { prepareHookEnvelopeForReplay } from '../../core/prompt-hook-replay.js';
 import { normalizeCardActionData } from './card-action-data.js';
 import { logCardActionDiagnostics } from './card-action-diagnostics.js';
 import { existsSync } from 'node:fs';
 import { basename as pathBasename, join } from 'node:path';
 import { closeResidualIsLocal, describeCloseResidual } from '../../core/close-residual.js';
+import { previewCardPath, resolvePreviewAction } from '../../features/preview-card/store.js';
+import { runPreviewHook } from '../../features/preview-card/lifecycle-hook.js';
 import { config } from '../../config.js';
 import { replyCardKey, updateTurnReplyCard } from '../../core/turn-reply-card.js';
 import { TurnReplyCardStore, replyCardIsTerminal } from '../../services/turn-reply-card.js';
 import { getBot, getAllBots, getOwnerOpenId } from '../../bot-registry.js';
-import { NEXT_STEP_CLICK_NOTICE } from './next-step-card.js';
+import { resolveAtomcodeAdoptEnv } from '../../core/session-env-resolve.js';
+import { NEXT_STEP_CLICK_NOTICE, NEXT_STEP_PROMPT_FIELD } from './next-step-card.js';
 import { noteReplyCardTurnStarted } from '../../core/reply-card-turn-start.js';
-import { resolveHiddenStreamingCardButtons } from './streaming-card-buttons.js';
+import {
+  advancePendingStreamingCardTurn,
+  invalidateTurnStreamingCardPostSlot,
+  restoreTurnStreamingCardPostSlotIfUnchanged,
+  snapshotTurnStreamingCardPostSlot,
+} from '../../core/streaming-card-post-slot.js';
+import { resolveHiddenStreamingCardButtons, resolveStreamingCardFoldedLayout } from './streaming-card-buttons.js';
 import { writeSessionModelPin, recordTurnExplicitMention } from '../../core/worker-pool.js';
 import { failedTurnRewindInFlight } from '../../core/failed-turn-rewind.js';
 import { messageMentionsBot } from './message-parser.js';
 import { validateModelPin } from '../../core/model-pin.js';
-import { canOperate, canTalk, canRunDaemonCommand } from './event-dispatcher.js';
+import { canOperate, canTalk, canRunDaemonCommand, humanCanRunDaemonCommand } from './event-dispatcher.js';
 import { isBotAdmin } from './grant-owner.js';
 import { handleTmuxUpgradeCardAction, isTmuxUpgradeAction } from '../../core/tmux-upgrade.js';
-import { updateMessage, deleteMessage, replyMessage, sendMessage, sendUserMessage, sendEphemeralCard, getMessageDetail, getChatModeStrict, getCachedChatModeStrict, isHumanOpenId, resolveUserUnionId as defaultResolveUserUnionId } from './client.js';
+import { updateMessage, deleteMessage, replyMessage, sendMessage, sendUserMessage, sendEphemeralCard, deleteEphemeralCard, getMessageDetail, getChatModeStrict, getCachedChatModeStrict, isHumanOpenId, resolveUserUnionId as defaultResolveUserUnionId } from './client.js';
 import { buildSessionCard, buildStreamingCard, buildTuiPromptCard, buildTuiPromptProcessingCard, buildGrantResultCard, buildGrantRequesterNoticeCard, getCliDisplayName, truncateContent, buildConfigCard, buildConfigQuotaCard, buildConfigTextCard, CONFIG_UNSET, buildRepoSelectCard, frozenIdleLabel, STREAMING_CARD_PATCH_VERSION } from './card-builder.js';
 import type { GrantCardDelivery } from './card-builder.js';
 import { codexServiceTierBadge } from '../../services/codex-service-tier.js';
 import {
   findConfigField,
   applyConfigField,
+  configBooleanOn,
   coerceConfigValue,
   getConfigCardData,
 } from '../../services/bot-config-store.js';
@@ -45,6 +61,10 @@ import { updateBotGrantPrefs } from '../../services/grant-prefs-store.js';
 import { MAX_GRANT_QUOTA } from '../../services/grant-policy.js';
 import { writeTeamRoleFile, deleteTeamRoleFile } from '../../core/role-resolver.js';
 import { addChatGrant, addGlobalGrant } from '../../services/grant-store.js';
+import { declineSharedLoginConsent, grantSharedLoginConsent, sharedLoginConsented, sharedLoginDeclined } from '../../services/shared-login-consent.js';
+import { requireMeegoConsentForPublishedIdentities } from '../../core/cli-identity.js';
+import { noteSenderUnionId } from '../../core/platform-credential-source.js';
+import { SHARED_LOGIN_CONSENT_ACTION, SHARED_LOGIN_CONSENT_CARD_TTL_MS, sharedLoginConsentResultCard } from './shared-login-consent-card.js';
 import {
   checkNonce,
   claimPendingGrant,
@@ -107,8 +127,10 @@ import { loadFrozenCards, saveFrozenCards } from '../../services/frozen-card-sto
 import { resumeSuccessMessage } from '../../core/resume-result-message.js';
 import { cliHasNoRawPassthroughSurface, cliSupportsCompactAction } from '../../core/passthrough-commands.js';
 import { coordinationModeIsPrimary } from '../../services/durable-coordination-runtime.js';
+import { buildFailedPromptEditCard, failedPromptCanRetry, FAILED_PROMPT_FIELD, FAILED_IMAGE_FIELD, MAX_FAILED_PROMPT_CHARS } from './failed-prompt-card.js';
+import { editFailedPrompt } from '../../services/failed-prompt-edit.js';
 import { REPLY_CARD_MENU_ACTION } from './reply-card-actions.js';
-import { sessionReasoningControl, updateCodexCliEffort, topicReasoningControl, setTopicReasoningEffort, isSessionRestartInFlight, setSessionReasoningEffort, sessionSupportsIdleAutoCompact, sessionSupportsKimiCacheExpiryAutoCompact, sendKimiCacheExpiryAutoCompactSetting, forkWorker, killWorker, suspendWorker, sendWorkerInput, sendWorkerSessionInput, interruptCodexAppTurn, codexAppStopCardTarget, closeSession as closeWorkerPoolSession, teardownAuthoritativePersistentBackingBeforeClose, scheduleCardPatch, parkStreamCard, clearUsageLimitState, cardUsageLimit, cachedStreamingCardStatus, cachedStreamCardLabel, writableTerminalLinkFor, workerHasInitialized, sessionSupportsWebTerminal, readableTerminalUrlFor, liveReadableTerminalUrlFor, resolvePrivateCardAudience, deliverWriteLinkCard, deliverEphemeralOrReply, CARD_POSTING_SENTINEL, requestSessionRestart, isSessionTransferring, getDaemonStreamingCardUsageSnapshot, withActiveSessionKeyLock, freezeSessionSandboxDecision, sessionAcceptsDirectCommand, buildStreamingCardJson, substituteCardControlFor, streamCardLabel, dshRuntimeForSession, type WorkerSessionReplyOptions, postFreshStreamingCard, displayableStreamingCardImageKey, canExpectFreshStreamingScreenshot, restoreStreamingCardIdentityFromProof, streamingCardPresentationImageKey } from '../../core/worker-pool.js';
+import { sessionReasoningControl, updateCodexCliEffort, topicReasoningControl, setTopicReasoningEffort, isSessionRestartInFlight, setSessionReasoningEffort, sessionSupportsIdleAutoCompact, sessionSupportsKimiCacheExpiryAutoCompact, sendKimiCacheExpiryAutoCompactSetting, forkWorker, killWorker, suspendWorker, sendWorkerInput, sendWorkerSessionInput, interruptCodexAppTurn, codexAppStopCardTarget, closeSession as closeWorkerPoolSession, teardownAuthoritativePersistentBackingBeforeClose, scheduleCardPatch, parkStreamCard, clearUsageLimitState, cardUsageLimit, cachedStreamingCardStatus, cachedStreamCardLabel, writableTerminalLinkFor, workerHasInitialized, sessionSupportsWebTerminal, readableTerminalUrlFor, liveReadableTerminalUrlFor, resolvePrivateCardAudience, deliverWriteLinkCard, deliverEphemeralOrReply, CARD_POSTING_SENTINEL, requestSessionRestart, isSessionTransferring, getDaemonStreamingCardUsageSnapshot, withActiveSessionKeyLock, freezeSessionSandboxDecision, sessionAcceptsDirectCommand, buildStreamingCardJson, substituteCardControlFor, streamCardLabel, dshRuntimeForSession, type WorkerSessionReplyOptions, postFreshStreamingCard, displayableStreamingCardImageKey, canExpectFreshStreamingScreenshot, restoreStreamingCardIdentityFromProof, streamingCardPresentationImageKey, resumeProbeEnvForSession } from '../../core/worker-pool.js';
 import { reconcileResumedStreamingCard } from '../../core/resume-streaming-card.js';
 import { getSessionWorkingDir, buildNewTopicCliInput, getAvailableBots, persistStreamCardState, resumeSession, rememberLastCliInput, ensureSessionWhiteboard } from '../../core/session-manager.js';
 import { markInitialUserTurnPending } from '../../core/initial-user-turn.js';
@@ -124,11 +146,20 @@ import type { DaemonSession } from '../../core/types.js';
 import { readPrincipalLaneTurnBinding } from '../../core/principal-lane-turn.js';
 import { buildTerminalUrl, platformTerminalReadEntryActive } from '../../core/terminal-url.js';
 import type { ProjectInfo } from '../../services/project-scanner.js';
-import { createRepoWorktree, removeRepoWorktree, restoreDeletedWorktree, dirSuffixForBranch, pushWorktreeBranch, worktreeTargetPath } from '../../services/git-worktree.js';
+import { createRepoWorktree, isValidBranchName, removeRepoWorktree, restoreDeletedWorktree, dirSuffixForBranch, pushWorktreeBranch, worktreeTargetPath } from '../../services/git-worktree.js';
 import { repinSessionWorkingDir } from '../../core/session-cwd.js';
 import { answerRestartWithoutWorkingDir, reclaimUnstartedOpening, recoveryCardForm, workingDirRecoveryPending } from '../../core/working-dir-recovery.js';
 import { withCodexAppContext } from '../../utils/codex-app-context.js';
-import { configWriteFailureText, handleCommand } from '../../core/command-handler.js';
+import { configWriteFailureText, createSlashGroup, handleCommand, slashGroupReceiptText } from '../../core/command-handler.js';
+import {
+  GROUP_CREATE_DIR_ACTION,
+  GROUP_CREATE_SUBMIT_ACTION,
+  buildGroupCreatedCard,
+  claimGroupCreateForm,
+  getGroupCreateForm,
+  releaseGroupCreateForm,
+  selectGroupCreateDir,
+} from '../../core/group-create-card.js';
 import {
   DISMISS_CLEANUP_WT_ACTION,
   DISMISS_CONFIRM_ACTION,
@@ -151,7 +182,7 @@ import {
   openLocalCliInIterm,
   preflightLocalCliOpen,
 } from '../../services/local-cli-opener.js';
-import { hasProtectedSessionMutationOwnership } from '../../core/session-mutation-guard.js';
+import { hasNonActivationSessionMutationOwnership, hasProtectedSessionMutationOwnership } from '../../core/session-mutation-guard.js';
 import { persistPendingRepoCardMessageId } from '../../core/pending-repo-journal.js';
 import { runDetachedBotTurnAdmission, withBotTurnMutation, tryWithBotTurnMutation } from '../../core/bot-turn-mutation-gate.js';
 import { setSubstituteEnabledForChat } from '../../services/substitute-chat-toggle-store.js';
@@ -213,6 +244,7 @@ export interface CardHandlerDeps {
     operatorUnionId?: string;
     payload?: string;
     sig?: string;
+    editedPrompt?: unknown;
   }) => Promise<{ ok: true; chatId: string; anchorId?: string; prompt?: string; run: () => Promise<unknown> } | { ok: false; reason: string }>;
 }
 
@@ -428,6 +460,7 @@ function captureTurnStateBeforePurgeClick(ds: DaemonSession): () => void {
     suppressRecoveryCard: ds.suppressRecoveryCard,
     lastUserPrompt: ds.lastUserPrompt,
     lastCliInput: ds.lastCliInput,
+    lastHookEnvelope: ds.lastHookEnvelope,
     lastCliInputTurnId: ds.lastCliInputTurnId,
     lastCodexAppInput: ds.lastCodexAppInput,
     currentTurnTitle: ds.currentTurnTitle,
@@ -436,17 +469,35 @@ function captureTurnStateBeforePurgeClick(ds: DaemonSession): () => void {
   const persisted = {
     lastUserPrompt: ds.session.lastUserPrompt,
     lastCliInput: ds.session.lastCliInput,
+    lastHookEnvelope: ds.session.lastHookEnvelope,
     lastCliInputTurnId: ds.session.lastCliInputTurnId,
     lastCodexAppInput: ds.session.lastCodexAppInput,
   };
-  const { lastScreenStatus, streamCardPending } = ds;
+  const { lastScreenStatus, streamCardPending, streamCardPendingTurnId } = ds;
+  const savedTurnSlot = snapshotTurnStreamingCardPostSlot(ds);
+  const expectedClickGeneration = (ds.streamCardTurnGeneration ?? 0) + 1;
   return () => {
     Object.assign(ds, live);
     Object.assign(ds.session, persisted);
-    // Worker screen updates own these after the click; only undo the click's marks.
+    // Worker screen updates own these after the click; only undo the click's marks
+    // while no newer turn has superseded this speculative purge click.
     if (ds.lastScreenStatus === 'working') ds.lastScreenStatus = lastScreenStatus;
-    if (ds.streamCardPending) ds.streamCardPending = streamCardPending;
+    if (ds.streamCardPending && (ds.streamCardTurnGeneration ?? 0) === expectedClickGeneration) {
+      ds.streamCardPending = streamCardPending;
+      ds.streamCardPendingTurnId = streamCardPendingTurnId;
+      invalidateTurnStreamingCardPostSlot(ds);
+      if (streamCardPending) {
+        restoreTurnStreamingCardPostSlotIfUnchanged(ds, savedTurnSlot);
+      }
+    }
   };
+}
+
+function isStreamingCardParkedOrPending(ds: DaemonSession): boolean {
+  return Boolean(
+    ds.streamCardPending
+    || (ds.streamCardNonce && ds.parkedStreamCardNonce === ds.streamCardNonce),
+  );
 }
 
 function isLegacySelfHealAction(actionType?: string): boolean {
@@ -894,7 +945,7 @@ export async function commitRepoSelection(
               turnId: pendingRawInput
                 ? undefined
                 : (ds.pendingTurnId ?? ds.session.pendingRepoSetup?.turnId),
-              sessionBackendType: ds.session.backendType,
+              sessionBackendType: plannedOpeningBackendType(ds, effectiveCliId, botCfg),
               promptInjection: sessionPromptInjection(ds),
             },
           )
@@ -932,7 +983,7 @@ export async function commitRepoSelection(
       // 被 @ 回执的来源记录挂在交给 forkWorker 的同一 turnId 上（turn_terminal 带回的就是它）；
       // raw 冷启动的 turnId 不经 forkWorker，而是在 prompt_ready 随 raw_input 下发，这里不记。
       if (!emptyStart && !pendingRawInput && pendingTurnId) {
-        recordTurnExplicitMention(ds, pendingTurnId, messageMentionsBot(
+        recordTurnExplicitMention(ds, pendingTurnId, ds.pendingInlineMention === true || messageMentionsBot(
           { mentions: ds.pendingMentions },
           ds.larkAppId,
           selfBot.botOpenId,
@@ -965,6 +1016,7 @@ export async function commitRepoSelection(
       ds.pendingGroupJoinContext = undefined;
       ds.pendingTrustedCaller = undefined;
       ds.pendingAttachments = undefined;
+      ds.pendingInlineMention = undefined;
       ds.pendingMentions = undefined;
       ds.pendingSubstituteTrigger = undefined;
       ds.pendingSender = undefined;
@@ -1136,6 +1188,7 @@ export async function commitRepoSelection(
         current.streamCardNonce = undefined;
         rehomeReplyTargetState(current);
         current.streamCardPending = undefined;
+        current.streamCardPendingTurnId = undefined;
         current.lastScreenContent = undefined;
         current.lastScreenStatus = undefined;
         activeSessions.set(key, current);
@@ -1627,6 +1680,7 @@ export function nextStepNoticeText(prompt: string): string {
 
 function cardClickTurnToastKey(reason: string): string {
   switch (reason) {
+    case 'invalid_prompt': return 'card.next_step.invalid_prompt';
     case 'expired': return 'card.click_turn.expired';
     case 'replayed': return 'card.click_turn.replayed';
     case 'no_identity': return 'card.click_turn.no_identity';
@@ -1643,6 +1697,7 @@ function cardClickTurnToastKey(reason: string): string {
     case 'delivery_failed': return 'card.click_turn.delivery_failed';
     case 'principal_lane': return 'card.click_turn.principal_lane';
     case 'cross_principal': return 'card.click_turn.cross_principal';
+    case 'assistant_group': return 'card.click_turn.assistant_group';
     default: return 'card.click_turn.rejected';
   }
 }
@@ -1682,10 +1737,18 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
   const { activeSessions, lastRepoScan } = deps;
   // turnId is forwarded only when the caller actually has a turn anchor
   // (e.g. the pendingRepo confirmation) — most card actions have none.
-  const sessionReply = (rid: string, content: string, msgType?: string, turnId?: string) =>
-    turnId !== undefined
-      ? deps.sessionReply(rid, content, msgType, larkAppId, turnId)
-      : deps.sessionReply(rid, content, msgType, larkAppId);
+  const sessionReply = (
+    rid: string,
+    content: string,
+    msgType?: string,
+    turnId?: string,
+    opts?: WorkerSessionReplyOptions,
+  ) =>
+    opts !== undefined
+      ? deps.sessionReply(rid, content, msgType, larkAppId, turnId, opts)
+      : turnId !== undefined
+        ? deps.sessionReply(rid, content, msgType, larkAppId, turnId)
+        : deps.sessionReply(rid, content, msgType, larkAppId);
   const action = data?.action;
   const value = action?.value;
   const cardMessageId = data?.context?.open_message_id ?? data?.open_message_id;
@@ -1701,6 +1764,25 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
   // Use the receiving bot's allowedUsers — the operator open_id in card actions
   // is scoped to the app that received the callback.
   const operatorOpenId = data?.operator?.open_id;
+  if (value?.action === 'preview_card_action') {
+    const ds = getSessionByActionValue(activeSessions, undefined, larkAppId, value.session_id, value.action);
+    if (!ds || !larkAppId || !operatorOpenId || !cardMessageId || typeof value.card_key !== 'string'
+      || !canOperate(larkAppId, ds.chatId, operatorOpenId, data.operator?.union_id)
+      || !validatePrincipalLaneCardActionAuthority(ds, cardMessageId, activeSessions)) {
+      return { toast: { type: 'warning', content: '预览操作不可用' } };
+    }
+    const path = previewCardPath(config.session.dataDir, larkAppId, ds.session.sessionId, value.card_key);
+    const action = resolvePreviewAction(path, cardMessageId, value);
+    if (!action) return { toast: { type: 'warning', content: '预览按钮已失效' } };
+    const hook = process.env.BOTMUX_PREVIEW_ACTION_HOOK;
+    if (!hook) return { toast: { type: 'warning', content: '尚未配置预览动作处理器' } };
+    try {
+      await runPreviewHook(hook, [ds.session.sessionId, action.action, action.id, ...(action.target ? [action.target] : [])]);
+      return { toast: { type: 'success', content: '预览操作已完成' } };
+    } catch {
+      return { toast: { type: 'error', content: '预览动作处理失败' } };
+    }
+  }
   // ─── 机器过载告警卡动作（overload_clean_stopped / overload_suspend_idle / noop）──
   // 不绑 session。owner 强闸门 + nonce 一次性核销（每按钮各一次，防重复点/超时重投/旧卡）。
   // 点完不替换成死卡：重建同一张卡，把点过的按钮标 done+数量并 disabled，另一个仍可点。
@@ -1841,6 +1923,32 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       operatorOpenId,
       larkAppId,
     }, localeForBot(larkAppId));
+  }
+  // The person answers whether this bot may use the login they share across
+  // bots. Only the person the card was sent to may answer it.
+  if (value?.action === SHARED_LOGIN_CONSENT_ACTION && larkAppId) {
+    const loc = localeForBot(larkAppId);
+    if (!operatorOpenId || operatorOpenId !== value.target_open_id) {
+      return { toast: { type: 'error', content: t('card.shared_login_consent.not_you', undefined, loc) } };
+    }
+    if (typeof value.issued_at !== 'number' || Date.now() - value.issued_at > SHARED_LOGIN_CONSENT_CARD_TTL_MS) {
+      return { toast: { type: 'error', content: t('card.shared_login_consent.expired', undefined, loc) } };
+    }
+    const allowed = value.decision === 'allow';
+    const { unionId } = await resolveCardOperatorUnionId(data, larkAppId);
+    noteSenderUnionId(larkAppId, operatorOpenId, unionId);
+    if (allowed) grantSharedLoginConsent(larkAppId, operatorOpenId);
+    else declineSharedLoginConsent(larkAppId, operatorOpenId);
+    if (allowed && !sharedLoginConsented(larkAppId, operatorOpenId)) {
+      return { toast: { type: 'error', content: t('card.shared_login_consent.unsaved', undefined, loc) } };
+    }
+    if (!allowed) {
+      if (sharedLoginConsented(larkAppId, operatorOpenId) || !sharedLoginDeclined(larkAppId, operatorOpenId)) {
+        return { toast: { type: 'error', content: t('card.shared_login_consent.unsaved', undefined, loc) } };
+      }
+      requireMeegoConsentForPublishedIdentities(config.session.dataDir, operatorOpenId);
+    }
+    return JSON.parse(sharedLoginConsentResultCard(allowed, 'Meego', loc));
   }
   // ─── 群内授权卡片动作（限制提交 + grant/revoke，talk-only）──────────────────
   // 不绑定 session，必须在 session 解析之前处理。owner 强闸门 + nonce 校验。
@@ -2156,6 +2264,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       operatorUnionId: typeof data?.operator?.union_id === 'string' ? data.operator.union_id : undefined,
       payload: value.payload,
       sig: value.sig,
+      ...(action?.form_value?.[NEXT_STEP_PROMPT_FIELD] !== undefined
+        ? { editedPrompt: action.form_value[NEXT_STEP_PROMPT_FIELD] } : {}),
     });
     if (!accepted.ok) {
       return { toast: { type: 'error', content: t(cardClickTurnToastKey(accepted.reason), undefined, loc) } };
@@ -2164,16 +2274,18 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       toast: { type: 'info', content: t('card.click_turn.pending', undefined, loc) },
       afterAck: () => accepted.run().then(async result => {
         const failed = result && typeof result === 'object' && 'ok' in result && result.ok === false;
+        const failureKey = failed && 'reason' in result && result.reason === 'expired'
+          ? 'card.click_turn.expired' : 'card.click_turn.delivery_failed';
         try {
           if (nextStep && accepted.anchorId) {
             // Stays in the session's own thread, like the reply it came from.
             const notice = failed
-              ? t('card.click_turn.delivery_failed', undefined, loc)
+              ? t(failureKey, undefined, loc)
               : t('card.next_step.started', { text: nextStepNoticeText(accepted.prompt ?? '') }, loc);
             await deps.sessionReply(accepted.anchorId, notice, 'text', larkAppId);
             return;
           }
-          const key = failed ? 'card.click_turn.delivery_failed' : 'card.click_turn.started';
+          const key = failed ? failureKey : 'card.click_turn.started';
           await sendMessage(larkAppId, accepted.chatId, t(key, undefined, loc), 'text');
         } catch (err) {
           logger.warn(`[card-click-turn] ${failed ? 'failure' : 'started'} notice failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -2230,6 +2342,14 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       result[key].data = reconcileOncallReplyCard(larkAppId, data.context.open_message_id, result[key].data);
     }
     return result;
+  }
+
+  if (value?.action === TASK_CONSENT_ACTION && larkAppId) {
+    const secret = readDispatchReportBindingSecret(config.session.dataDir);
+    const ok = secret && await answerDispatchTaskConsent(config.session.dataDir, secret, larkAppId, data);
+    return { toast: { type: ok ? 'success' : 'error', content: ok
+      ? value.choice === 'approve' ? '已授权本任务' : '已停止本任务的后续授权'
+      : '仅发起人可在原话题的有效授权卡上操作。' } };
   }
 
   if (
@@ -2589,7 +2709,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     // visible cause and no way for the user to revive it.
     rememberLastCliInput(ds, transcript.text, cliInput, turnId);
     ds.lastScreenStatus = 'working';
-    ds.streamCardPending = true;
+    advancePendingStreamingCardTurn(ds);
     ds.currentTurnId = turnId;
     // Like beginNewTurn: the previous turn's「下一步」row and「本轮回顾」panel are retired.
     noteReplyCardTurnStarted(ds, turnId);
@@ -2624,6 +2744,109 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     return;
   }
 
+  // ─── /g 建群卡片：下拉选目录（记录在表单内存态） / 提交建群 ──────────────
+  if (larkAppId && (value?.action === GROUP_CREATE_DIR_ACTION || value?.action === GROUP_CREATE_SUBMIT_ACTION)) {
+    const loc = localeForBot(larkAppId);
+    const opened = getGroupCreateForm(value.form, operatorOpenId);
+    if (!opened.ok) {
+      return { toast: { type: 'error', content: t(`card.group_create.${opened.reason}`, undefined, loc) } };
+    }
+    const { form } = opened;
+    // Re-run the live command-entry permission gate on every interaction. The
+    // owner id stored when the card opened is historical: within the 30-min
+    // TTL the user may have lost allowedUsers / entered blockedUsers / become
+    // restrictGrantCommands-blocked, and a forwarded card must not let them
+    // create groups, invite bots or worktrees anyway.
+    // humanCanRunDaemonCommand is the exact command-entry pair for a caller
+    // without a real inbound message: grantCommandRestriction (restrictGrantCommands
+    // on chat/global-grant users) FIRST, then canRunDaemonCommand. The command
+    // token is the one that opened the card (`/g` or `/group`) so a bot that
+    // allows only one spelling still authorizes correctly. Card callbacks carry
+    // no union_id, so that leg stays fail-closed; an empty open_id cannot pass.
+    if (!humanCanRunDaemonCommand(
+      larkAppId, form.sourceChatId, operatorOpenId ?? '',
+      undefined, form.sourceCommand, form.sourceChatType,
+    )) {
+      logger.info(`[group-create-card] blocked card action for unauthorized operator: ${operatorOpenId}`);
+      return { toast: { type: 'error', content: t('card.group_create.need_auth', undefined, loc) } };
+    }
+    if (value.action === GROUP_CREATE_DIR_ACTION) {
+      const raw = typeof action?.option === 'string' ? action.option.trim() : '';
+      const dir = validateWorkingDir(raw, loc);
+      if (!dir.ok) return { toast: { type: 'error', content: dir.error } };
+      selectGroupCreateDir(form, dir.resolvedPath);
+      return { toast: { type: 'success', content: t('card.group_create.dir_selected', { dir: dir.resolvedPath }, loc) } };
+    }
+    const fv: Record<string, unknown> = (action as any)?.form_value ?? {};
+    const name = String(fv.group_name ?? '').trim();
+    const typedDir = String(fv.group_dir ?? '').trim();
+    let workingDir = form.selectedDir;
+    if (typedDir) {
+      const dir = validateWorkingDir(typedDir, loc);
+      if (!dir.ok) return { toast: { type: 'error', content: dir.error } };
+      workingDir = dir.resolvedPath;
+    }
+    const branch = String(fv.group_branch ?? '').trim();
+    // Synchronous pre-checks happen before claiming so a rejected submit keeps
+    // the form open for correction.
+    if (branch && !workingDir) {
+      return { toast: { type: 'error', content: t('card.group_create.repo_required', undefined, loc) } };
+    }
+    // Atomic claim BEFORE the async branch validation: concurrent submits have
+    // distinct event ids and both reach this point; only the claimant that
+    // actually removes the form may build an afterAck (single createSlashGroup).
+    if (!claimGroupCreateForm(form)) {
+      return { toast: { type: 'error', content: t('card.group_create.expired', undefined, loc) } };
+    }
+    if (branch) {
+      let branchOk = true;
+      try {
+        branchOk = await isValidBranchName(branch);
+      } catch (err) {
+        releaseGroupCreateForm(form);
+        throw err;
+      }
+      if (!branchOk) {
+        releaseGroupCreateForm(form);
+        return { toast: { type: 'error', content: t('daemon.topic_header_branch_invalid', { arg: branch }, loc) } };
+      }
+    }
+    return {
+      toast: { type: 'info', content: t('card.group_create.creating', undefined, loc) },
+      afterAck: async () => {
+        const created = await createSlashGroup({
+          creatorAppId: form.creatorAppId,
+          senderOpenId: form.senderOpenId,
+          groupArgs: {
+            ...form.groupArgs,
+            name,
+            body: name,
+            workingDir,
+            branch: branch || undefined,
+          },
+          larkAppIdsForGroup: form.larkAppIdsForGroup,
+          appIdToName: new Map(Object.entries(form.appIdToName)),
+          loc,
+          logTag: 'group-create-card',
+        });
+        // A v1 form card cannot be patched into another card, so the result goes
+        // out as a new card where `/g` was sent and the used form is withdrawn
+        // after the callback ACK. If the card cannot be sent, keep the form and
+        // fall back to the text receipt under it.
+        try {
+          await sessionReply(form.rootId, buildGroupCreatedCard(created, loc), 'interactive');
+          deferRepoCardWithdraw(larkAppId, cardMessageId);
+        } catch (err) {
+          logger.warn(`[group-create-card] result card failed: ${err instanceof Error ? err.message : String(err)}`);
+          if (cardMessageId) {
+            try { await replyMessage(larkAppId, cardMessageId, slashGroupReceiptText(created, loc), 'text', false); }
+            catch (replyErr) { logger.warn(`[group-create-card] receipt reply failed: ${replyErr instanceof Error ? replyErr.message : String(replyErr)}`); }
+          }
+        }
+      },
+    };
+  }
+
   // ─── /botconfig 交互卡片：切换布尔开关 / 选择 cli·model·lang / 编辑自由输入项 ──
   const CONFIG_CARD_ACTIONS = [
     'config_toggle', 'config_set', 'models_default_pick', 'models_default_effort_pick', 'config_quota', 'config_quota_open',
@@ -2656,21 +2879,23 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     }
     // ttadk 网关 bot 用 ttadk 网关模型候选（glm-5.1…），非底层适配器的 opus/gpt-5
     // （否则被 worker 注入成 `ttadk -m opus` 用错模型启动失败）；CoCo 无候选。
-    const modelChoices = (() => {
-      const ttadkChoices = ttadkConfigModelChoices(cbot.config.wrapperCli);
+    const modelChoicesFor = (bot: ReturnType<typeof getBot>) => {
+      const ttadkChoices = ttadkConfigModelChoices(bot.config.wrapperCli);
       if (ttadkChoices !== null) return ttadkChoices;
-      try { return createCliAdapterSync(cbot.config.cliId, cbot.config.cliPathOverride).modelChoices ?? []; } catch { return []; }
-    })();
+      try { return createCliAdapterSync(bot.config.cliId, bot.config.cliPathOverride).modelChoices ?? []; } catch { return []; }
+    };
+    const modelChoices = modelChoicesFor(cbot);
     const reRender = async () => {
       if (defaultPicker) {
         const refreshKey = defaultModelSelectionKey(larkAppId);
-        const { models, load } = await defaultModelPickerData(larkAppId);
+        const { models, load, customModelsOnly } = await defaultModelPickerData(larkAppId);
         const current = getBot(larkAppId);
         if (defaultModelSelectionKey(larkAppId) !== refreshKey || !botAcceptsLaunchModel(current.config)
           || !current.resolvedAllowedUsers.includes(operatorOpenId)) return {};
-        return { card: { type: 'raw' as const, data: JSON.parse(buildDefaultModelPickerCard(larkAppId, models, current.config.model, loc, refreshKey, { cliId: current.config.cliId, effort: current.config.reasoningEffort }, load)) } };
+        return { card: { type: 'raw' as const, data: JSON.parse(buildDefaultModelPickerCard(larkAppId, models, current.config.model, loc,
+          refreshKey, { cliId: current.config.cliId, effort: current.config.reasoningEffort }, load, customModelsOnly)) } };
       }
-      const d = getConfigCardData(larkAppId, modelChoices);
+      const d = getConfigCardData(larkAppId, modelChoicesFor(getBot(larkAppId)));
       return d ? { card: { type: 'raw' as const, data: JSON.parse(buildConfigCard(d, loc)) } } : {};
     };
     // 「文本设置」子卡：点主卡按钮 → **私信新发**一张含输入框的子卡（v1 form 须新发、
@@ -2786,13 +3011,19 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           selectionKey: String(value.selection_key),
           requireLaunchModelSupport: true,
           actorOpenId: operatorOpenId,
-          ...(effortPicker ? { model: typeof value.expected_model === 'string' && value.expected_model ? value.expected_model : null } : {}),
+          ...(effortPicker
+            ? { model: typeof value.expected_model === 'string' && value.expected_model ? value.expected_model : null }
+            : { requirePickerModelChoice: true }),
         })
-      : applyConfigField(larkAppId, spec, fieldValue);
+      : applyConfigField(larkAppId, spec, fieldValue, spec.configKey === 'model' ? {
+          selectionKey: defaultModelSelectionKey(larkAppId),
+          requirePickerModelChoice: true,
+          actorOpenId: operatorOpenId,
+        } : undefined);
     let r;
     if (value.action === 'config_toggle') {
       if (spec.kind !== 'boolean') return { toast: { type: 'error', content: t('cmd.config.invalid_bool', { field: spec.key, value: '' }, loc) } };
-      const cur = (cbot.config as any)[spec.configKey] === true;
+      const cur = configBooleanOn(spec, (cbot.config as any)[spec.configKey]);
       r = await applyConfigField(larkAppId, spec, !cur);
     } else {
       const raw = (action as any)?.option ?? (action as any)?.input_value ?? '';
@@ -2809,8 +3040,11 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       }
     }
     if (!r.ok) {
-      if (defaultPicker && r.reason === 'config_selection_changed') {
-        return { toast: { type: 'warning', content: t('card.models.changed', undefined, loc) } };
+      if (r.reason === 'model_not_in_custom_picker') {
+        return { toast: { type: 'warning', content: t('card.reply_actions.model_not_in_custom_picker', undefined, loc) }, ...(await reRender()) };
+      }
+      if (r.reason === 'config_selection_changed') {
+        return { toast: { type: 'warning', content: t('card.models.changed', undefined, loc) }, ...(defaultPicker ? {} : await reRender()) };
       }
       if (defaultPicker && r.reason === 'reasoning_effort_not_supported_by_model') {
         return { toast: { type: 'warning', content: t(effortPicker ? 'card.models.effort_invalid' : 'card.models.effort_incompatible', undefined, loc) }, ...(await reRender()) };
@@ -2819,16 +3053,17 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       return { toast: { type: failure.actionable ? 'warning' : 'error', content: failure.text } };
     }
     if (defaultPicker) {
-      const refreshKey = defaultModelSelectionKey(larkAppId);
-      const { models: choices, load } = await defaultModelPickerData(larkAppId);
-      const current = getBot(larkAppId);
       const pickerNote = await agentManagedNoteSuffix(larkAppId, spec.key, loc);
+      const refreshKey = defaultModelSelectionKey(larkAppId);
+      const { models: choices, load, customModelsOnly } = await defaultModelPickerData(larkAppId);
+      const current = getBot(larkAppId);
       if (defaultModelSelectionKey(larkAppId) !== refreshKey || !botAcceptsLaunchModel(current.config)
         || !current.resolvedAllowedUsers.includes(operatorOpenId)) {
         return { toast: { type: pickerNote ? 'info' : 'success', content: `✓ ${spec.key} = ${r.newText} · ${t('card.models.changed', undefined, loc)}${pickerNote}` } };
       }
       return { toast: { type: pickerNote ? 'info' : 'success', content: `✓ ${spec.key} = ${r.newText}${pickerNote}` },
-        card: { type: 'raw' as const, data: JSON.parse(buildDefaultModelPickerCard(larkAppId, choices, current.config.model, loc, refreshKey, { cliId: current.config.cliId, effort: current.config.reasoningEffort }, load)) } };
+        card: { type: 'raw' as const, data: JSON.parse(buildDefaultModelPickerCard(larkAppId, choices, current.config.model, loc,
+          refreshKey, { cliId: current.config.cliId, effort: current.config.reasoningEffort }, load, customModelsOnly)) } };
     }
     const fieldNote = await agentManagedNoteSuffix(larkAppId, spec.key, loc);
     return { toast: { type: fieldNote ? 'info' : 'success', content: `✓ ${spec.key} = ${r.newText}${fieldNote}` }, ...(await reRender()) };
@@ -3016,8 +3251,9 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     return await v3Route.run({ value, operatorOpenId, larkAppId, cardMessageId, formValue: action?.form_value, deps });
   }
 
-  // 过 canOperate 门的动作清单与两处例外（拒绝 toast / pendingRepo 发起人放行）
-  // 登记在 card-action-routes.ts 的 SENSITIVE_CARD_ACTIONS；漏登记 = 任何人都能点。
+  // 过 canOperate 门的动作清单与三处例外（拒绝 toast / pendingRepo 发起人放行 /
+  // 话题会话发起人关闭自己的会话）登记在 card-action-routes.ts 的 SENSITIVE_CARD_ACTIONS；
+  // 漏登记 = 任何人都能点。
   const sensitiveMeta = sensitiveCardActionMeta(value?.action);
   if (sensitiveMeta) {
     const rootId = value?.root_id;
@@ -3049,8 +3285,20 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     const pendingRepoOwnerException =
       sensitiveMeta.pendingRepoOwnerException === true && !!ds?.pendingRepo &&
       !!operatorOpenId && operatorOpenId === ds.session.ownerOpenId;
+    // 按话题划分的会话（含私聊）的发起人（含 chat-granted 用户）可以关闭自己发起的会话。
+    // 开启 sessionOwnerReminder 后，botmux 会定期 @ 发起人跟进，却没给 ta 收尾的入口，点
+    // 「关闭会话」被这道门静默丢弃，最后只能找管理员代关。open_id 是 app-scoped：ds 按收到
+    // 回调的 larkAppId 解析，两侧是同一个 bot 视角下的身份，不能拿别的应用下的 open_id 来比。
+    const sessionOwnerException = sensitiveMeta.sessionOwnerException === true
+      && !!ds && !!operatorOpenId
+      && operatorOpenId === ds.session.ownerOpenId
+      && (ds.scope ?? ds.session.scope) === 'thread'
+      && !isSharedAdoptSession(ds);
     if (effectiveAppId) {
-      if (!pendingRepoOwnerException && !canOperate(effectiveAppId, chatId, operatorOpenId)) {
+      if (sessionOwnerException && !canOperate(effectiveAppId, chatId, operatorOpenId)) {
+        logger.info(`Card action "${value?.action}" allowed for session owner without operate permission: ${operatorOpenId} (chat=${chatId})`);
+      }
+      if (!pendingRepoOwnerException && !sessionOwnerException && !canOperate(effectiveAppId, chatId, operatorOpenId)) {
         logger.info(`Card action "${value?.action}" blocked for non-operator user: ${operatorOpenId} (chat=${chatId})`);
         // get_write_link 显式破例：其余敏感动作沿用「静默 block（仅日志）」的既有设计
         // （test/card-handler-repo-select.test.ts 把这点 pin 住了），但「获取操作链接」是
@@ -3169,13 +3417,19 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     let candidates = getCachedAdoptCandidates(rootId, Date.now());
     if (!candidates) {
       const { discoverResumableSessionsForBot, ADOPT_RESUME_LIMIT } = await import('../../core/command-handler.js');
+      const adoptBotEnv = botCfg.cliId === 'atomcode'
+        ? resolveAtomcodeAdoptEnv(process.env, botCfg, ds.session)
+        : undefined;
       candidates = await collectAdoptCandidates(
         botCfg.cliId, botCfg.cliPathOverride, activeSessions,
         discoverResumableSessionsForBot, ADOPT_RESUME_LIMIT,
         botCfg.cliRuntime?.executable,
         // Re-collecting inside the callback: keep live-name lookups within
         // Lark's 3 s budget.
-        { deadlineMs: callbackStartedAt + ADOPT_CALLBACK_COLLECT_BUDGET_MS },
+        {
+          deadlineMs: callbackStartedAt + ADOPT_CALLBACK_COLLECT_BUDGET_MS,
+          ...(adoptBotEnv ? { botEnv: adoptBotEnv } : {}),
+        },
       );
       cacheAdoptCandidates(rootId, candidates, Date.now());
     } else if (value.action === 'adopt_pick') {
@@ -3249,7 +3503,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     }
 
     const botCfg = getBot(ds.larkAppId).config;
-    const { clearAdoptCandidates, getCachedAdoptCandidates } = await import('../../services/adopt-picker.js');
+    const { clearAdoptCandidates, getCachedAdoptCandidates, collectLiveSessionIds } = await import('../../services/adopt-picker.js');
 
     // ── Resume-import path (key = "resume:<cliSessionId>") ──────────────
     if (entryKey.startsWith('resume:')) {
@@ -3261,11 +3515,18 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       // expired snapshot falls back to the query without live ids.
       const snapshot = getCachedAdoptCandidates(rootId, Date.now());
       const liveSessionIds = snapshot
-        ? new Set(snapshot.sessions.flatMap(s => s.sessionId ? [s.sessionId] : []))
+        ? (snapshot.liveSessionIds ?? collectLiveSessionIds(snapshot.sessions))
         : undefined;
-      const resumable = await discoverResumableSessionsForBot(
-        botCfg.cliId, botCfg.cliPathOverride, activeSessions, ADOPT_RESUME_LIMIT, liveSessionIds,
-      );
+      const adoptBotEnv = botCfg.cliId === 'atomcode'
+        ? resolveAtomcodeAdoptEnv(process.env, botCfg, ds.session)
+        : undefined;
+      const resumable = botCfg.cliId === 'atomcode'
+        ? await discoverResumableSessionsForBot(
+            botCfg.cliId, botCfg.cliPathOverride, activeSessions, ADOPT_RESUME_LIMIT, liveSessionIds, adoptBotEnv, cliSessionId,
+          )
+        : await discoverResumableSessionsForBot(
+            botCfg.cliId, botCfg.cliPathOverride, activeSessions, ADOPT_RESUME_LIMIT, liveSessionIds, adoptBotEnv,
+          );
       if (
         ds.session !== sourceSession || ds.session.status !== 'active'
         || activeSessions.get(sKey) !== ds || isSessionTransferring(ds)
@@ -3727,6 +3988,84 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       };
     }
 
+    if (ds && (actionType === 'session_effort_pick' || actionType === 'session_model_pick'
+      || actionType === 'reply_model_pick' || actionType === 'session_model_unpin')
+      && (value.claude_settings_version !== undefined || sessionUsesClaudeCode(ds))) {
+      const loc = localeForBot(ds.larkAppId);
+      const warning = (key: string) => ({ toast: { type: 'warning', content: t(key, undefined, loc) } });
+      const pickerAction = value.picker_action;
+      const privateRecipient = value.private_recipient;
+      if (!sessionUsesClaudeCode(ds) || !operatorOpenId || (pickerAction !== 'reply_model_pick' && pickerAction !== 'session_model_pick')
+        || (privateRecipient !== undefined && (privateRecipient !== operatorOpenId || ds.scope !== 'chat' || ds.chatType === 'p2p'))
+        || !cardMessageId || value.claude_settings_version !== claudeSettingsPickerVersion(ds)) {
+        return warning('card.session_settings.stale');
+      }
+      const changingModel = actionType === 'session_model_pick' || actionType === 'reply_model_pick';
+      if (changingModel && actionType !== pickerAction) return warning('card.session_settings.stale');
+      const selected = typeof action?.option === 'string' ? action.option : '';
+      const pickerConfig = getBot(ds.larkAppId).config;
+      const configured = JSON.stringify([pickerConfig.customModelsOnly, pickerConfig.customModels]);
+      const models = await sessionModelChoices(ds);
+      const mutation = await tryWithBotTurnMutation(ds.larkAppId, 1000, () => {
+        const current = getSessionByActionValue(activeSessions, rootId, ds.larkAppId, value.session_id, actionType);
+        const currentConfig = getBot(ds.larkAppId).config;
+        if (current !== ds || value.session_id !== ds.session.sessionId
+          || !sessionUsesClaudeCode(ds)
+          || value.lark_app_id !== ds.larkAppId || value.chat_id !== ds.chatId || rootId !== sessionAnchorId(ds)
+          || !canOperate(ds.larkAppId, ds.chatId, operatorOpenId, data?.operator?.union_id)
+          || !validatePrincipalLaneCardActionAuthority(ds, cardMessageId, activeSessions)
+          || (pickerAction === 'reply_model_pick' && currentConfig.replyCardActions !== true)
+          || (changingModel && configured !== JSON.stringify([currentConfig.customModelsOnly, currentConfig.customModels]))
+          || value.claude_settings_version !== claudeSettingsPickerVersion(ds)) return 'card.session_settings.stale';
+        if (!supportsClaudeSessionSettings(ds)) return 'card.session_settings.unsupported';
+        if (!canSaveClaudeSessionSettings(ds)) return 'card.session_settings.busy';
+        try {
+          if (actionType === 'session_effort_pick') {
+            const control = sessionReasoningControl(ds);
+            if (control?.claude?.disabledBy) return `card.effort.claude_${control.claude.disabledBy}_override`;
+            const result = setSessionReasoningEffort(ds, selected, { source: 'card', setBy: operatorOpenId });
+            return result === 'saved' ? undefined : `card.effort.${result}`;
+          }
+          if (changingModel && (!models.includes(selected) || !MODEL_SLUG_PATTERN.test(selected)
+            || validateModelPin({ model: selected }, { cliId: 'claude-code', backendType: ds.initConfig?.backendType ?? ds.session.backendType }))) {
+            return 'card.reply_actions.model_unsupported';
+          }
+          const pin = ds.session.modelPin;
+          if (!changingModel && (!pin || value.expected_pin_set_at !== pin.setAt)) return 'card.session_settings.stale';
+          // Claude's interactive commands can persist user-wide defaults. Use
+          // the managed launch path for both model and effort preferences.
+          writeSessionModelPin(ds, changingModel
+            ? { model: selected, source: 'card', setBy: operatorOpenId, setAt: new Date().toISOString() }
+            : undefined, { compareAndSet: true });
+        } catch (error) {
+          logger.warn(`[${tag(ds)}] Claude session settings save failed: ${String(error)}`);
+          return 'card.session_settings.save_failed';
+        }
+      });
+      if (!mutation.acquired) return warning('card.session_settings.busy');
+      if (mutation.value === 'card.session_settings.stale') return warning(mutation.value);
+      if (!mutation.value && actionType === 'session_effort_pick') {
+        scheduleCardPatch(ds, buildStreamingCardJson(ds, ds.session.suspendedColdResume ? 'idle' : undefined), undefined, { userInitiated: true });
+      }
+      const pinView = changingModel ? resolveSessionModelPinView(ds, getBot(ds.larkAppId).config) : undefined;
+      const feedback = mutation.value ? warning(mutation.value) : pinView?.shadowedBy ? warning('card.session_settings.shadowed') : {
+        toast: { type: 'success', content: t('card.session_settings.saved', undefined, loc) },
+      };
+      const card = buildSessionModelPickerCard(ds, rootId, models, ds.activeModel ?? ds.session.model, loc, pickerAction,
+        undefined, privateRecipient);
+      if (!privateRecipient) return { ...feedback, card: { type: 'raw' as const, data: JSON.parse(card) } };
+      const refreshVersion = claudeSettingsPickerVersion(ds);
+      return { ...feedback, afterAck: async () => {
+        if (!canOperate(ds.larkAppId, ds.chatId, operatorOpenId, data?.operator?.union_id)
+          || getSessionByActionValue(activeSessions, rootId, ds.larkAppId, value.session_id, actionType) !== ds
+          || claudeSettingsPickerVersion(ds) !== refreshVersion) return;
+        // The ephemeral delivery API only supports send and delete. Keep
+        // the old picker visible if the replacement could not be delivered.
+        await sendEphemeralCard(ds.larkAppId, ds.chatId, operatorOpenId, card);
+        await deleteEphemeralCard(ds.larkAppId, cardMessageId, { acceptWithdrawn: true });
+      } };
+    }
+
     if (actionType === 'session_effort_pick' || actionType === 'session_effort_apply') {
       const loc = localeForBot(ds?.larkAppId ?? larkAppId);
       const warning = (key: string) => ({ toast: { type: 'warning', content: t(key, undefined, loc) } });
@@ -3779,7 +4118,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const warning = (key: string) => ({
         toast: { type: 'warning', content: t(key, undefined, loc) },
         // A rejected dropdown selection must not keep displaying the unsaved value.
-        ...(ds && ds.streamCardId === cardMessageId ? {
+        ...(ds && ds.streamCardId === cardMessageId && !isStreamingCardParkedOrPending(ds) ? {
           card: { type: 'raw' as const, data: JSON.parse(buildStreamingCardJson(ds, ds.session.suspendedColdResume ? 'idle' : undefined)) },
         } : {}),
       });
@@ -3791,11 +4130,25 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         if (current !== ds || value.session_id !== ds.session.sessionId
           || !cardMessageId || cardMessageId !== ds.streamCardId
           || value.card_nonce !== ds.streamCardNonce
-          || value.expected_effort !== (ds.session.reasoningEffort ?? '')) return 'stale' as const;
+          || isStreamingCardParkedOrPending(ds)) return 'stale' as const;
         const control = sessionReasoningControl(ds);
         if (!control) return 'unsupported' as const;
+        if (control.claude && (!canOperate(ds.larkAppId, ds.chatId, operatorOpenId)
+          || !validatePrincipalLaneCardActionAuthority(ds, cardMessageId, activeSessions))) return 'unavailable' as const;
+        if (control.claude?.disabledBy) return `claude_${control.claude.disabledBy}_override` as const;
+        if (value.expected_effort !== (control.claude ? control.selected ?? '' : ds.session.reasoningEffort ?? '')
+          || (control.claude && value.expected_model !== control.claude.model)) return 'stale' as const;
         const effort = control.choices.find(choice => choice === data.action?.option);
         if (!effort) return 'invalid' as const;
+        if (control.claude) {
+          try {
+            const result = setSessionReasoningEffort(ds, effort, { source: 'card', setBy: operatorOpenId });
+            return result === 'saved' ? 'claude_saved' as const : result;
+          } catch (error) {
+            logger.warn(`[${tag(ds)}] Claude session effort save failed: ${String(error)}`);
+            return 'claude_save_failed' as const;
+          }
+        }
         // Keep the verified cold-start path for suspended sessions and wrappers.
         // A live Codex uses the same native, receipt-confirmed menu as /effort.
         const worker = ds.worker;
@@ -3829,9 +4182,9 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (mutation.value === 'updating') return {
         toast: { type: 'info', content: t('card.effort.updating', undefined, loc) },
       };
-      if (mutation.value !== 'saved') return warning(`card.effort.${mutation.value}`);
+      if (mutation.value !== 'saved' && mutation.value !== 'claude_saved') return warning(`card.effort.${mutation.value}`);
       return {
-        toast: { type: 'success', content: t('card.effort.saved', undefined, loc) },
+        toast: { type: 'success', content: t(`card.effort.${mutation.value}`, undefined, loc) },
         card: { type: 'raw' as const, data: JSON.parse(buildStreamingCardJson(ds, ds.session.suspendedColdResume ? 'idle' : undefined)) },
       };
     }
@@ -3879,7 +4232,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       // Codex App: an accepted-but-unsettled dispatch still owns the turn route.
       // requestSessionRestart does not itself gate on dispatch ownership, so
       // reject here before the restart coordinator tears the worker down.
-      if (hasProtectedSessionMutationOwnership(ds)) {
+      if (hasNonActivationSessionMutationOwnership(ds)) {
         await sessionReply(
           rootId,
           '当前 Codex App 仍有未结算消息，暂不能重启；请等待本轮完成或关闭会话。',
@@ -3904,7 +4257,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           render: status => buildRestartStatusCard({ status, cliName, source: 'card', locale: locDs }),
           post: card => sessionReply(rootId, card, 'interactive'),
         }),
-      });
+      }, { allowUnconfirmedActivationReplay: true });
     }
 
     if (actionType === 'close') {
@@ -4105,7 +4458,11 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           // the adapter can only resume a precise cliSessionId and none was
           // persisted, the next spawn starts a FRESH session — say so instead
           // of claiming history is back.
-          const resumeMsg = resumeSuccessMessage(result, cliName, localeForBot(result.ds.larkAppId), dshRuntimeForSession(result.ds));
+          const resumeMsg = resumeSuccessMessage(
+            result, cliName, localeForBot(result.ds.larkAppId), dshRuntimeForSession(result.ds),
+            resumeProbeEnvForSession(result.ds, getBot(result.ds.larkAppId)?.config),
+            getSessionWorkingDir(result.ds),
+          );
           // Restore the ORIGINAL live streaming card (🖥️ header + usage line +
           // 显示输出/终端/操作链接/关闭会话) as a WITHDRAW-then-REPOST when live
           // cards are enabled. Card-off bots only withdraw the stale closed card
@@ -4127,7 +4484,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
                 const reconciled = await reconcileResumedStreamingCard(
                   resumedDs,
                   staleCardId,
-                  cardJson => sessionReply(rootId, cardJson, 'interactive'),
+                  (cardJson, uuid) => sessionReply(rootId, cardJson, 'interactive', undefined, uuid ? { uuid } : undefined),
                 );
                 if (reconciled.status !== 'committed') return;
                 // Also send the "✅ 会话已恢复…" text follow-up (the original
@@ -4235,19 +4592,29 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const retryCodexAppInput = ds.lastCodexAppInput
         ? (({ clientUserMessageId: _priorMessageId, ...input }) => input)(ds.lastCodexAppInput)
         : undefined;
-      const retryInput = {
-        content: cliInput,
-        ...(retryCodexAppInput ? { codexAppInput: retryCodexAppInput } : {}),
-      };
       if ((!ds.worker || ds.worker.killed) && hasProtectedSessionMutationOwnership(ds)) {
         await sessionReply(rootId, t('card.action.retry_last_task_unavailable', undefined, locDs));
         return;
       }
       const retryTurnId = `retry-${randomUUID()}`;
+      const willUseLiveWorker = !!(ds.worker && !ds.worker.killed);
+      const replayed = prepareHookEnvelopeForReplay({
+        ds,
+        content: cliInput,
+        turnId: retryTurnId,
+        hookEnvelope: ds.lastHookEnvelope ?? ds.session.lastHookEnvelope,
+        willUseLiveWorker,
+      });
+      const retryInput = {
+        content: replayed.content,
+        ...((ds.lastCliInputIsFollowUp ?? ds.session.lastCliInputIsFollowUp) ? { isFollowUp: true as const } : {}),
+        ...(replayed.hookEnvelope ? { hookEnvelope: replayed.hookEnvelope } : {}),
+        ...(retryCodexAppInput ? { codexAppInput: retryCodexAppInput } : {}),
+      };
       const rollbackReplyRouting = inheritTurnReplyRouting(ds, ds.lastCliInputTurnId, retryTurnId);
       let accepted = false;
       try {
-        if (ds.worker && !ds.worker.killed) accepted = sendWorkerInput(ds, retryInput, retryTurnId);
+        if (willUseLiveWorker) accepted = sendWorkerInput(ds, retryInput, retryTurnId);
         else {
           accepted = forkManualTurn(ds, retryInput, retryTurnId, forkWorker);
         }
@@ -4270,7 +4637,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       // IPC or the durable activation tail already owns the exact retry input.
       clearUsageLimitState(ds);
       ds.lastScreenStatus = 'working';
-      ds.streamCardPending = true;
+      advancePendingStreamingCardTurn(ds);
       ds.currentTurnTitle = (ds.lastUserPrompt || ds.currentTurnTitle || ds.session.title || getCliDisplayName(sessionCliId(ds))).substring(0, 50);
       ds.currentImageKey = undefined;
       persistStreamCardState(ds);
@@ -4305,6 +4672,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           substituteCardControlFor(ds),
           ds.keysPanelOpen === true,
           codexAppStopCardTarget(ds),
+          resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
         );
         scheduleCardPatch(ds, cardJson);
       }
@@ -4356,7 +4724,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       });
     }
 
-    if (actionType === 'retry_turn' && ds) {
+    if (['retry_turn', 'edit_failed_prompt', 'retry_edited_prompt'].includes(actionType) && ds) {
       const locDs = localeForBot(ds.larkAppId);
       if (isSessionTransferring(ds)) {
         return {
@@ -4379,6 +4747,38 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           + `current=${failedTurn.turnId.slice(0, 8)}) — refused`,
         );
         return { toast: { type: 'warning', content: t('card.action.retry_turn_stale', undefined, locDs) } };
+      }
+      const promptRecovery = sessionCliId(ds) === 'traex';
+      const editing = actionType === 'retry_edited_prompt';
+      if (promptRecovery && (ds.session.headless || ds.adoptedFrom || ds.initConfig?.adoptMode
+        || isSharedAdoptSession(ds) || isRemoteBackendSession(ds) || hasProtectedSessionMutationOwnership(ds)
+        || (ds.lastCliInputTurnId && ds.lastCliInputTurnId !== failedTurn.turnId)
+        || !isLiveWorkerIdleOrLimited(ds) || !ds.worker || ds.worker.killed)) {
+        return { toast: { type: 'warning', content: t('card.action.retry_turn_stale', undefined, locDs) } };
+      }
+      if (actionType !== 'retry_turn' && (!promptRecovery || !failedPromptCanRetry(failedTurn))) {
+        return { toast: { type: 'warning', content: t('card.action.retry_turn_stale', undefined, locDs) } };
+      }
+      if (actionType === 'edit_failed_prompt') {
+        const card = buildFailedPromptEditCard(failedTurn, { rootId: sessionAnchorId(ds), sessionId: ds.session.sessionId }, locDs);
+        // Keep the original carrier: a principal-lane card is authorized by
+        // this message's provenance. A new ephemeral message would lose it.
+        return { card: { type: 'raw', data: JSON.parse(card) },
+          toast: { type: 'success', content: locDs === 'en' ? 'Edit the saved prompt; nothing has been sent.' : '可编辑已保存的输入；尚未发送。' } };
+      }
+      let editedInput: ReturnType<typeof editFailedPrompt>;
+      let editedText: string | undefined;
+      if (editing) {
+        const text = action?.form_value?.[FAILED_PROMPT_FIELD];
+        const imageChoice = action?.form_value?.[FAILED_IMAGE_FIELD];
+        const hasImages = failedTurn.attachments?.some(a => a.type === 'image');
+        if (typeof text !== 'string' || !text.trim() || text.length > MAX_FAILED_PROMPT_CHARS
+          || (hasImages && imageChoice !== 'keep' && imageChoice !== 'remove')) {
+          return { toast: { type: 'warning', content: locDs === 'en' ? 'Enter a prompt and choose whether to keep the original image.' : '请输入文本并选择是否保留原图。' } };
+        }
+        editedText = text;
+        editedInput = editFailedPrompt(failedTurn, text, imageChoice !== 'remove');
+        if (!editedInput) return { toast: { type: 'warning', content: t('card.action.retry_turn_submit_failed', undefined, locDs) } };
       }
       const cooldownMs = retryCooldownRemaining(failedTurn);
       if (cooldownMs > 0) {
@@ -4408,26 +4808,42 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       //               （读现场 → 从 checkpoint 接着做 → 判断不了就交回人工）。
       // 旧卡片没有 mode 字段：按 continue 处理（fail-safe —— 宁可让模型先看
       // 现场，也不要在可能已执行过的轮次上闷头重发一遍）。
-      const continueMode = value?.mode !== 'resend';
+      const continueMode = !editing && (value?.mode !== 'resend' || (promptRecovery && !failedPromptCanRetry(failedTurn)));
       // 续跑不带原任务文本：这个 fork 走 resume（下面 ds.hasHistory），CLI 自己
       // 就能读到原任务和它已经做过的事，重复一遍纯属浪费 token。
       const submittedContent = continueMode
         ? buildTurnContinuePrompt()
         : failedTurn.cliInput;
-      const retryInput = {
+      const retryTurnId = `retry-${randomUUID()}`;
+      const willUseLiveWorker = !!(ds.worker && !ds.worker.killed);
+      const replayed = editing ? undefined : prepareHookEnvelopeForReplay({
+        ds,
         content: submittedContent,
+        turnId: retryTurnId,
+        hookEnvelope: failedTurn.hookEnvelope,
+        willUseLiveWorker,
+      });
+      const retryInput = editedInput ?? {
+        content: replayed?.content ?? submittedContent,
+        ...(failedTurn.isFollowUp ? { isFollowUp: true as const } : {}),
+        ...(replayed?.hookEnvelope ? { hookEnvelope: replayed.hookEnvelope } : {}),
+        ...(!continueMode && failedTurn.attachments ? { attachments: structuredClone(failedTurn.attachments) } : {}),
+        ...(failedTurn.trustedCaller ? { trustedCaller: { ...failedTurn.trustedCaller } } : {}),
         // codexAppInput 描述的是「原样重发那条结构化输入」。续跑发的是一条新指令，
         // 带上旧 sidecar 会让 CLI 收到与正文不符的结构化载荷。
         ...(!continueMode && retryCodexAppInput ? { codexAppInput: retryCodexAppInput } : {}),
       };
-      const retryTurnId = `retry-${randomUUID()}`;
       const rollbackReplyRouting = inheritTurnReplyRouting(ds, failedTurn.turnId, retryTurnId);
       let accepted = false;
       try {
         // A turn that failed without any output is cut first and its input
         // re-sent as it was — nothing ran, so there is nothing to continue
         // from (core/failed-turn-rewind.ts). Otherwise the mode above applies.
-        if (ds.worker && !ds.worker.killed) accepted = sendWorkerInput(ds, retryInput, retryTurnId, { failedTurnResendOf: failedTurn.turnId });
+        if (willUseLiveWorker) accepted = sendWorkerInput(ds, retryInput, retryTurnId, {
+          ...(failedTurn.trustedCaller ? { trustedCaller: { ...failedTurn.trustedCaller } } : {}),
+          ...(!continueMode ? { failedTurnResendOf: failedTurn.turnId } : {}),
+          ...(editing ? { failedTurnEditedInput: true } : {}),
+        });
         else {
           accepted = forkManualTurn(ds, retryInput, retryTurnId, forkWorker);
         }
@@ -4444,13 +4860,15 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       }
       // Start the cooldown only after acceptance: a rejected click must not
       // burn it (same post-acceptance ordering as /retry and retry_last_task).
-      markRetryAttempt(ds.session);
-      rememberLastCliInput(ds, failedTurn.userPrompt, retryInput, retryTurnId);
+      const restoreTurnState = captureTurnStateBeforePurgeClick(ds);
+      const receipt = markRetryAttempt(ds.session);
+      if (promptRecovery && !continueMode) holdPurgeClickRollback(ds, retryTurnId, { ...(receipt ? { receipt } : {}), restoreTurnState });
+      rememberLastCliInput(ds, editedText ?? failedTurn.userPrompt, retryInput, retryTurnId);
       // The retry is this session's latest turn now: retire the previous card's rows.
       noteReplyCardTurnStarted(ds, retryTurnId);
       sessionStore.updateSession(ds.session);
       ds.lastScreenStatus = 'working';
-      ds.streamCardPending = true;
+      advancePendingStreamingCardTurn(ds);
       ds.currentTurnTitle = (failedTurn.userPrompt || ds.currentTurnTitle || ds.session.title
         || getCliDisplayName(sessionCliId(ds))).substring(0, 50);
       ds.currentImageKey = undefined;
@@ -4473,6 +4891,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     }
 
     if (actionType === 'purge_images_continue' && ds) {
+      const toolImages = value?.image_kind === 'traex_tool_images';
       const locDs = localeForBot(ds.larkAppId);
       // Same gates as retry_turn, plus the /restart gate set: the worker action
       // rewrites the transcript and respawns --resume, which shared-adopt and
@@ -4485,7 +4904,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (isSharedAdoptSession(ds) || isRemoteBackendSession(ds)) {
         return { toast: { type: 'warning', content: t('card.action.purge_images_unsupported', undefined, locDs) } };
       }
-      if (sessionCliId(ds) !== 'claude-code') {
+      if (sessionCliId(ds) !== (toolImages ? 'traex' : 'claude-code') || ds.session.headless
+        || ds.adoptedFrom || ds.initConfig?.adoptMode) {
         return { toast: { type: 'warning', content: t('card.action.purge_images_unsupported', undefined, locDs) } };
       }
       if (hasProtectedSessionMutationOwnership(ds)) {
@@ -4494,6 +4914,11 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const failedTurn = ds.session.lastFailedTurn;
       if (!failedTurn) {
         return { toast: { type: 'warning', content: t('card.action.retry_turn_missing', undefined, locDs) } };
+      }
+      if (toolImages && (failedTurn.errorCode !== 'traex_tool_image_upload_failed'
+        || failedTurn.status !== 'failed'
+        || (ds.lastCliInputTurnId && ds.lastCliInputTurnId !== failedTurn.turnId))) {
+        return { toast: { type: 'warning', content: t('card.action.retry_turn_stale', undefined, locDs) } };
       }
       const clickedTurnId = value?.turn_id;
       if (!clickedTurnId || clickedTurnId !== failedTurn.turnId) {
@@ -4512,7 +4937,9 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           },
         };
       }
-      const continueInput = { content: buildTurnContinuePrompt() };
+      const continueInput = { content: buildTurnContinuePrompt() + (toolImages
+        ? '\n历史工具图片因上传失败已移除。先用文本与工作区状态检查已完成工作；图片服务恢复前不要再次调用返回图片的工具。若剩余任务必须读图，请明确说明阻碍，不要猜测图片内容或声称任务完成。'
+        : '') };
       // Same turnId handling as retry_turn: never reuse failedTurn.turnId — that
       // om_ id is a committed ordinary turn the worker would dedupe before the
       // purge branch.
@@ -4523,7 +4950,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         // No live worker: nothing to purge-and-respawn. Reject rather than a
         // plain fork that would replay the poisoned transcript.
         if (ds.worker && !ds.worker.killed) {
-          accepted = sendWorkerInput(ds, continueInput, retryTurnId, { purgeUndersizedImages: true });
+          accepted = sendWorkerInput(ds, continueInput, retryTurnId, toolImages
+            ? { purgeToolImages: true } : { purgeUndersizedImages: true });
         }
       } catch (err) {
         logger.warn(
@@ -4546,7 +4974,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       noteReplyCardTurnStarted(ds, retryTurnId);
       sessionStore.updateSession(ds.session);
       ds.lastScreenStatus = 'working';
-      ds.streamCardPending = true;
+      advancePendingStreamingCardTurn(ds);
       ds.currentTurnTitle = (failedTurn.userPrompt || ds.currentTurnTitle || ds.session.title
         || getCliDisplayName(sessionCliId(ds))).substring(0, 50);
       ds.currentImageKey = undefined;
@@ -4555,7 +4983,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         `[${tag(ds)}] purge_images_continue accepted for turn ${failedTurn.turnId.slice(0, 8)} `
         + `(attempt #${ds.session.lastFailedTurn?.retryCount ?? 1})`,
       );
-      return { toast: { type: 'success', content: t('card.action.purge_images_started', undefined, locDs) } };
+      return { toast: { type: 'success', content: t(toolImages ? 'card.action.purge_tool_images_started' : 'card.action.purge_images_started', undefined, locDs) } };
     }
 
     // Safe keys on the "CLI is stuck on a blocking page" card. Deliberately
@@ -4872,7 +5300,11 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const clickedNonce: string | undefined = value?.card_nonce;
       const needsPatchContractMigration =
         value?.stream_card_version !== STREAMING_CARD_PATCH_VERSION;
-      const isFrozenClick = clickedNonce && ds.streamCardNonce && clickedNonce !== ds.streamCardNonce;
+      const isFrozenClick = Boolean(
+        clickedNonce
+        && ds.streamCardNonce
+        && (clickedNonce !== ds.streamCardNonce || isStreamingCardParkedOrPending(ds)),
+      );
 
       const requestedDisplayMode: DisplayMode | undefined =
         value?.target_display_mode === 'hidden' || value?.target_display_mode === 'screenshot'
@@ -5015,6 +5447,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           substituteCardControlFor(ds),
           ds.keysPanelOpen === true,
           codexAppStopCardTarget(ds),
+          resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
         );
         return { cardJson, unavailable };
       };
@@ -5117,6 +5550,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const isCurrentTarget = Boolean(
         ds.streamCardId
         && ds.streamCardId !== CARD_POSTING_SENTINEL
+        && !isStreamingCardParkedOrPending(ds)
         && (!cardMessageId || cardMessageId === ds.streamCardId),
       );
       const { cardJson, unavailable } = buildToggleCard(next, {
@@ -5172,6 +5606,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       }
       if (!ds.streamCardId
         || ds.streamCardId === CARD_POSTING_SENTINEL
+        || isStreamingCardParkedOrPending(ds)
         || cardMessageId !== ds.streamCardId
         || value?.card_nonce !== ds.streamCardNonce) {
         return { toast: { type: 'warning', content: t('card.action.keys_panel_stale', undefined, locKeys) } };
@@ -5250,6 +5685,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           substituteCardControlFor(ds),
           ds.keysPanelOpen === true,
           codexAppStopCardTarget(ds),
+          resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
         );
         if (cardMessageId && cardMessageId !== ds.streamCardId) {
           updateMessage(ds.larkAppId, cardMessageId, cardJson).catch(err =>
@@ -5348,6 +5784,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           substituteCardControlFor(ds),
           ds.keysPanelOpen === true,
           codexAppStopCardTarget(ds),
+          resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
         );
         return {
           toast: { type: 'success', content: t('card.action.stop_sent', { cliName: sessionCliDisplayName(ds) }, locDs) },
@@ -5381,12 +5818,13 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       // the model as an ordinary user message. Refuse here too, so the button path can
       // never reopen a channel the router deliberately closed.
       const compactCliId = sessionCliId(ds);
+      const isAcpCompact = compactCliId === 'minimax' || compactCliId === 'atomcode';
       if (!cliSupportsCompactAction(compactCliId, { dshRuntime: getBot(ds.larkAppId).config.dshRuntime })) {
         return { toast: { type: 'warning', content: t('card.action.compact_unsupported', undefined, locDs) } };
       }
       // ACP compaction is a separate turn, not interactive steering. Wait for
       // the business turn and any queued input before rotating reply ownership.
-      if (compactCliId === 'minimax' && (!ds.cliReady || !sessionAcceptsDirectCommand(ds))) {
+      if (isAcpCompact && (!ds.cliReady || !sessionAcceptsDirectCommand(ds))) {
         return { toast: { type: 'warning', content: t('card.action.compact_busy', undefined, locDs) } };
       }
       if (!deps.deliverPassthroughCommand) {
@@ -5397,7 +5835,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         delivered = true;
         // Fence at IPC acceptance, before subsequent card persistence can
         // throw. A second click must not replay an already submitted command.
-        if (compactCliId === 'minimax') ds.cliReady = false;
+        if (isAcpCompact) ds.cliReady = false;
       };
       try {
         const accepted = deps.deliverPassthroughCommand(ds, '/compact', {
@@ -5405,7 +5843,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           senderOpenId: operatorOpenId,
           senderIsBot: false,
           messageId: cardMessageId ?? `compact-${Date.now()}`,
-          ...(compactCliId === 'minimax' ? { turnId: `compact-${randomUUID()}` } : {}),
+          // Every click is a distinct execution, even on the same stable card.
+          turnId: `compact-${randomUUID()}`,
           // A chat-scope card's root_id is the chat id, not a message: passing it
           // on would freeze an unreplyable thread target for this turn.
           replyRootId: ds.scope === 'chat' ? undefined : rootId,
@@ -5459,8 +5898,10 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         // Same pre-check the submission does: CLIs without a raw passthrough
         // surface cannot switch via /model — say so instead of showing a picker
         // whose only outcome is a refusal.
-        if (cliHasNoRawPassthroughSurface(sessionCliId(ds), { dshRuntime: getBot(ds.larkAppId).config.dshRuntime })) {
-          const cardJson = menuNoticeCard(t('card.reply_actions.model_unsupported', undefined, loc));
+        const claude = sessionUsesClaudeCode(ds);
+        if ((claude && (!supportsClaudeSessionSettings(ds) || ds.session.principalLane))
+          || cliHasNoRawPassthroughSurface(sessionCliId(ds), { dshRuntime: getBot(ds.larkAppId).config.dshRuntime })) {
+          const cardJson = menuNoticeCard(t(claude ? 'card.session_settings.unsupported' : 'card.reply_actions.model_unsupported', undefined, loc));
           await deliverEphemeralOrReply(ds, operatorOpenId, cardJson, 'interactive',
             () => sessionReply(rootId, cardJson, 'interactive'));
           return {};
@@ -5472,22 +5913,22 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           toast: { type: 'info', content: t('card.reply_actions.model_loading', undefined, loc) },
           afterAck: async () => {
             const { models, load } = await sessionModelPickerData(pickerDs);
-            if (!canOperate(pickerDs.larkAppId, pickerDs.chatId, operatorOpenId)
+            if (!canOperate(pickerDs.larkAppId, pickerDs.chatId, operatorOpenId, data?.operator?.union_id)
               || pickerDs.worker !== pickerWorker || pickerDs.workerGeneration !== pickerGeneration
-              || pickerDs.worker?.killed || isSessionTransferring(pickerDs)) return;
-            const cardJson = models.length > 0
-              ? buildSessionModelPickerCard(
-                pickerDs,
-                rootId,
-                models,
-                pickerDs.activeModel?.trim() || pickerDs.session.model?.trim() || undefined,
-                loc,
-                'reply_model_pick',
-                load,
-              )
-              : menuNoticeCard(t('card.reply_actions.model_empty', undefined, loc));
-            await deliverEphemeralOrReply(pickerDs, operatorOpenId, cardJson, 'interactive',
-              () => sessionReply(rootId, cardJson, 'interactive'));
+              || (pickerDs.worker?.killed && !(claude && pickerDs.session.suspendedColdResume))
+              || (claude && !supportsClaudeSessionSettings(pickerDs)) || isSessionTransferring(pickerDs)) return;
+            const render = (recipient?: string) => buildSessionModelPickerCard(
+              pickerDs,
+              rootId,
+              models,
+              pickerDs.activeModel?.trim() || pickerDs.session.model?.trim() || undefined,
+              loc,
+              'reply_model_pick',
+              load,
+              recipient,
+            );
+            await deliverSessionModelPicker(pickerDs, operatorOpenId, render,
+              card => sessionReply(rootId, card, 'interactive'));
           },
         };
       }
@@ -5656,6 +6097,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           substituteCardControlFor(ds),
           ds.keysPanelOpen === true,
           codexAppStopCardTarget(ds),
+          resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
         );
         try { return JSON.parse(cardJson); } catch { /* fall through */ }
       }
@@ -5818,7 +6260,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const projects = lastRepoScan.get(ds.chatId) ?? [];
       const recovery = ds.workingDirRecovery?.cardMessageId === cardMessageId ? ds.workingDirRecovery : undefined;
       const newCard = buildRepoSelectCard(projects, getSessionWorkingDir(ds), rootId, locDs, next,
-        recovery ? recoveryCardForm(ds, recovery) : undefined);
+        recovery ? recoveryCardForm(ds, recovery) : undefined, recentRepoChoices(ds, projects, operatorOpenId));
       const oldCardMessageId = ds.repoCardMessageId;
       let newCardMessageId: string;
       try {

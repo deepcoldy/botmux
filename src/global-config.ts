@@ -1,5 +1,7 @@
 import { normalizeExecutionConcurrencyConfig } from './core/execution-capacity-policy.js';
 import { detectSandboxContext } from './cli/sandbox-host-hint.js';
+import { parseBytedcliMachineProfile } from './core/bytedcli-broker-credentials.js';
+import { parseHostReadOnlyMcpTools } from './core/plugins/mcp/read-only-policy.js';
 import { normalizeVcMeetingListenerPolicy, type VcMeetingListenerPolicy } from './services/vc-meeting-listener-policy.js';
 /**
  * Global botmux configuration stored at `~/.botmux/config.json`.
@@ -17,8 +19,9 @@ import { normalizeVcMeetingListenerPolicy, type VcMeetingListenerPolicy } from '
  * a future client that adds a setting we don't know about doesn't lose it.
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import type { ProjectScanOptions } from './services/project-scanner.js';
-import { join, dirname, isAbsolute } from 'node:path';
+import { join, dirname, isAbsolute, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { isLocale, type Locale } from './i18n/types.js';
 import type { VoiceConfig } from './services/voice/types.js';
@@ -26,6 +29,8 @@ import { parseVolcengineConfig } from './services/voice/volcengine-config.js';
 import type { VcMeetingConsumerProfileConfig } from './types.js';
 import { normalizePluginIdList } from './core/plugins/ids.js';
 import { assertDurableConfigMutationAllowed } from './services/durable-config-mutation.js';
+import { withFileLockSync } from './utils/file-lock.js';
+import { normalizeCodexAppTitlePrefix } from './utils/codex-app-title-prefix.js';
 import { normalizeLinkRefConfig } from './services/link-ref-config.js';
 import type { LinkRefConfig } from './services/link-ref-types.js';
 import { applyEnvOps, envLayerWithinBudget, globalEnvLayer, isEmptyEnvLayer, type EnvLayer, type EnvOp } from './core/session-env.js';
@@ -38,6 +43,13 @@ import {
   protectedMcpConfiguredEnvKeys,
   type ProtectedMcpCapabilityConfigMap,
 } from './core/protected-mcp-capabilities.js';
+import {
+  readGlobalTaskRoutingConfigFromRaw,
+  validateGlobalTaskRoutingConfig,
+  type TaskRoutingGlobalConfig,
+} from './core/task-routing/model.js';
+
+export type { TaskRoutingGlobalConfig } from './core/task-routing/model.js';
 
 export type RepoPickerMode = 'all' | 'repos';
 export type LocalCliOpenMode = 'attach' | 'resume';
@@ -304,15 +316,48 @@ export const SCHEDULE_CHILD_ONE_SHOT_MAX_DELAY_MINUTES = 7 * 24 * 60;
 export const SCHEDULE_CHILD_ONE_SHOT_DEFAULT_MAX_TASKS_PER_TURN = 1;
 export const SCHEDULE_CHILD_ONE_SHOT_MAX_TASKS_PER_TURN = 16;
 
+/** Invalid host identity selection must never silently become the default account. */
+export interface BytedcliBrokerConfig {
+  machineProfile?: string;
+  cliEntrypoint?: string;
+  /** Audited, fixed-purpose machine reads. No wildcards; new grants need a cold worker. */
+  hostReadOnlyMcpTools?: import('./core/plugins/mcp/read-only-policy.js').HostReadOnlyMcpTools;
+}
+export function parseBytedcliBrokerConfig(raw: unknown): BytedcliBrokerConfig | undefined {
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).some(key => !['machineProfile', 'cliEntrypoint', 'hostReadOnlyMcpTools'].includes(key))) {
+    throw new Error('invalid bytedcliBroker config');
+  }
+  const machineProfile = parseBytedcliMachineProfile((raw as { machineProfile?: unknown }).machineProfile);
+  const cliEntrypoint = (raw as { cliEntrypoint?: unknown }).cliEntrypoint;
+  if (cliEntrypoint !== undefined && (typeof cliEntrypoint !== 'string' || !isAbsolute(cliEntrypoint)
+    || resolve(cliEntrypoint) !== cliEntrypoint || cliEntrypoint === '/' || cliEntrypoint.startsWith('/$bunfs/')
+    || /[\u0000-\u001f\u007f]/.test(cliEntrypoint))) throw new Error('invalid bytedcliBroker CLI entrypoint');
+  const hostReadOnlyMcpTools = parseHostReadOnlyMcpTools((raw as BytedcliBrokerConfig).hostReadOnlyMcpTools);
+  return { ...(machineProfile ? { machineProfile } : {}), ...(cliEntrypoint !== undefined ? { cliEntrypoint: cliEntrypoint as string } : {}),
+    ...(hostReadOnlyMcpTools === undefined ? {} : { hostReadOnlyMcpTools }) };
+}
+
 export interface GlobalConfig {
+  /** Host only. Credential/runtime selection freezes per daemon; MCP grants freeze per cold worker. */
+  bytedcliBroker?: BytedcliBrokerConfig;
   lang?: Locale;
   /** Defaults applied independently by each Bot's execution-capacity authority. */
   executionConcurrency?: import('./core/execution-capacity-policy.js').ExecutionConcurrencyConfig;
+  codexAppTitlePrefix?: string;
   /** Machine-wide LinkRef rollout setting. Missing keeps legacy behavior. */
   linkRefs?: LinkRefConfig;
   /** Machine-wide default prefix for groups created via `/group` or `/g`.
    *  Other creation paths intentionally ignore it. Missing means disabled. */
   groupNamePrefix?: string;
+  /** Machine-wide switch for the @-mention notice a freshly created group posts
+   *  to its new owner (「群已创建，后续进展将在本群同步。」, plus the bare @ a
+   *  deferred team-group owner transfer posts). Missing / `true` keeps the
+   *  notice; only an explicit `false` suppresses it on every creation path.
+   *  Owner transfer, invites and managers are unaffected. Only `false` is ever
+   *  written (turning it back on deletes the key). Read per creation, so a flip
+   *  applies without restarting any daemon — see config.ts `groupOwnerNotice`. */
+  groupOwnerNotice?: boolean;
   /** Machine-wide repo picker display mode. Missing / 'all' preserves legacy
    *  behavior (repos + linked worktrees). 'repos' lists only main worktrees in
    *  selection cards; explicit /repo /abs/path/to/worktree still works. */
@@ -365,6 +410,9 @@ export interface GlobalConfig {
   /** Machine-wide multi-topic orchestration switch. Missing / enabled !== false
    *  preserves legacy behavior. `BOTMUX_MULTI_TOPIC_ENABLED` overrides it. */
   multiTopic?: MultiTopicGlobalConfig;
+  /** Machine-wide task routing (`botmux assign`). Missing / enabled !== true keeps
+   *  the feature OFF by default. */
+  taskRouting?: TaskRoutingGlobalConfig;
   /** Optional proxy for GitHub release assets and checksums, preferred over
    *  HTTP_PROXY/HTTPS_PROXY. Registry metadata and platform-package downloads
    *  use only environment proxies + NO_PROXY; package-manager installs use
@@ -441,6 +489,8 @@ export interface MaintenanceConfig {
   /** Whether an intentional restart sends the owner a restart report DM.
    *  Missing preserves the legacy behavior (enabled). */
   notifyOnRestart?: boolean;
+  /** Opt-in owner DMs when a newer botmux release is discovered; no installation. */
+  notifyOnNewVersion?: boolean;
 }
 
 export interface MaintenanceTask {
@@ -665,6 +715,10 @@ export function parseMaintenancePatch(
     if (typeof b.notifyOnRestart !== 'boolean') return { ok: false, error: 'invalid_notify_on_restart' };
     patch.notifyOnRestart = b.notifyOnRestart;
   }
+  if ('notifyOnNewVersion' in b) {
+    if (typeof b.notifyOnNewVersion !== 'boolean') return { ok: false, error: 'invalid_notify_on_new_version' };
+    patch.notifyOnNewVersion = b.notifyOnNewVersion;
+  }
   if (Object.keys(patch).length === 0) return { ok: false, error: 'empty' };
   return { ok: true, patch };
 }
@@ -678,6 +732,7 @@ function readMaintenance(raw: unknown): MaintenanceConfig | undefined {
   const ar = readMaintenanceToggle(m.autoRestart);
   if (ar) out.autoRestart = ar;
   if (typeof m.notifyOnRestart === 'boolean') out.notifyOnRestart = m.notifyOnRestart;
+  if (typeof m.notifyOnNewVersion === 'boolean') out.notifyOnNewVersion = m.notifyOnNewVersion;
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
@@ -1104,43 +1159,57 @@ const lastValidGlobalConfig = new Map<string, GlobalConfig>();
 let vcMeetingAgentLiveCache: { path: string; mtimeMs: number; config: VcMeetingAgentGlobalConfig } | null = null;
 let lastConfiguredProtectedMcpEnvKeys: string[] = [];
 
+interface GlobalConfigReadSnapshot {
+  read: () => GlobalConfig;
+  refresh?: () => void;
+  /** Raw document behind read(), so live readers never touch storage. */
+  readRaw?: () => Record<string, unknown>;
+  /** Receives the document a same-process write just committed. */
+  publish?: (raw: Record<string, unknown>) => void;
+}
+
+let processReadSnapshot: GlobalConfigReadSnapshot | null = null;
+
+/**
+ * 将当前进程的配置热读路径切到与存储后端解耦的只读快照。
+ * 单机默认模式下未安装快照，沿用原有的短 TTL 文件读取语义。返回 disposer 供测试或宿主清理。
+ */
+export function installGlobalConfigReadSnapshot(provider: GlobalConfigReadSnapshot): () => void {
+  const previous = processReadSnapshot;
+  processReadSnapshot = provider;
+  return () => {
+    if (processReadSnapshot === provider) processReadSnapshot = previous;
+  };
+}
+
 export function configuredProtectedMcpEnvKeys(): string[] {
+  if (processReadSnapshot?.readRaw) {
+    return protectedMcpConfiguredEnvKeys(processReadSnapshot.readRaw().protectedMcpCapabilities);
+  }
   return [...lastConfiguredProtectedMcpEnvKeys];
 }
 
-/** Typed view of the global config. Validates `lang` so a malformed file
- *  can't propagate a bad value into the i18n module. */
-export function readGlobalConfig(options: { strict?: boolean } = {}): GlobalConfig {
-  const path = globalConfigPath();
-  if (!options.strict && readCache && readCache.path === path && Date.now() - readCache.at < READ_CACHE_TTL_MS) {
-    return readCache.value;
-  }
-  let raw: Record<string, unknown>;
-  let executionConcurrency: GlobalConfig['executionConcurrency'];
-  try {
-    raw = readRawConfig(true);
-    executionConcurrency = normalizeExecutionConcurrencyConfig(raw.executionConcurrency);
-  } catch (error) {
-    const masked = ['EPERM', 'EACCES'].includes(String((error as { code?: string }).code)) && detectSandboxContext().inSandbox;
-    // A CLI's masked secret file is still unavailable, not permission to read it.
-    if (!options.strict && masked && !lastValidGlobalConfig.has(path)) return {};
-    console.warn(`[botmux] Invalid global config ${path}; executionConcurrency candidate refused: ${String(error)}`);
-    const lastValid = lastValidGlobalConfig.get(path);
-    if (!options.strict && lastValid) {
-      const value = structuredClone(lastValid);
-      readCache = { path, value, at: Date.now() };
-      return value;
-    }
-    throw error;
-  }
-  lastConfiguredProtectedMcpEnvKeys = protectedMcpConfiguredEnvKeys(raw.protectedMcpCapabilities);
+/**
+ * 将原始配置文档纯函数地投影为类型化配置，使异步快照读取复用与同步路径一致的校验和默认值规则。
+ * executionConcurrency 的合法性在投影内校验：非法显式容量字段直接抛错，不静默回退成不限额。
+ */
+export function normalizeGlobalConfig(rawInput: unknown): GlobalConfig {
+  const raw = rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput)
+    ? rawInput as Record<string, unknown>
+    : {};
   const out: GlobalConfig = {};
+  const bytedcliBroker = parseBytedcliBrokerConfig(raw.bytedcliBroker);
+  if (bytedcliBroker) out.bytedcliBroker = bytedcliBroker;
   if (isLocale(raw.lang)) out.lang = raw.lang;
+  const codexAppTitlePrefix = normalizeCodexAppTitlePrefix(raw.codexAppTitlePrefix);
+  if (codexAppTitlePrefix) out.codexAppTitlePrefix = codexAppTitlePrefix;
+  const executionConcurrency = normalizeExecutionConcurrencyConfig(raw.executionConcurrency);
   if (executionConcurrency) out.executionConcurrency = executionConcurrency;
   const linkRefs = normalizeLinkRefConfig(raw.linkRefs);
   if (linkRefs) out.linkRefs = linkRefs;
   const groupNamePrefix = normalizeGroupNamePrefix(raw.groupNamePrefix);
   if (groupNamePrefix) out.groupNamePrefix = groupNamePrefix;
+  if (typeof raw.groupOwnerNotice === 'boolean') out.groupOwnerNotice = raw.groupOwnerNotice;
   const repoPickerMode = readRepoPickerMode(raw.repoPickerMode);
   if (repoPickerMode) out.repoPickerMode = repoPickerMode;
   const worktreeRoot = normalizeWorktreeRoot(raw.worktreeRoot);
@@ -1171,6 +1240,8 @@ export function readGlobalConfig(options: { strict?: boolean } = {}): GlobalConf
   if (workflow) out.workflow = workflow;
   const multiTopic = readMultiTopic(raw.multiTopic);
   if (multiTopic) out.multiTopic = multiTopic;
+  const taskRouting = readGlobalTaskRoutingConfigFromRaw(raw.taskRouting);
+  if (taskRouting) out.taskRouting = taskRouting;
   if (typeof raw.httpProxy === 'string' && raw.httpProxy.trim()) out.httpProxy = raw.httpProxy.trim();
   // Lenient http(s) origin check; resolveOAuthRedirectUri re-validates shape.
   if (typeof raw.oauthRedirectBase === 'string' && /^https?:\/\//.test(raw.oauthRedirectBase.trim())) {
@@ -1195,6 +1266,82 @@ export function readGlobalConfig(options: { strict?: boolean } = {}): GlobalConf
   if (scheduleDelegation) out.scheduleDelegation = scheduleDelegation;
   const sessionEnv = globalEnvLayer(raw.sessionEnv);
   if (!isEmptyEnvLayer(sessionEnv)) out.sessionEnv = sessionEnv;
+  return out;
+}
+
+/** 不接触文件系统，直接解析一份 global-config 文档。 */
+export function parseGlobalConfigFromText(jsonText: string): {
+  raw: Record<string, unknown>;
+  config: GlobalConfig;
+} {
+  const parsed: unknown = JSON.parse(jsonText);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Global config file must contain a JSON object');
+  }
+  const raw = parsed as Record<string, unknown>;
+  return { raw, config: normalizeGlobalConfig(raw) };
+}
+
+/** Read and parse the global config off the event loop. A missing file is the
+ *  empty document; unreadable or invalid JSON rejects so a caller holding a
+ *  last-known-good snapshot can keep it. */
+export async function readGlobalConfigDocument(path: string = globalConfigPath()): Promise<{
+  raw: Record<string, unknown>;
+  config: GlobalConfig;
+}> {
+  let text: string;
+  try {
+    text = await readFile(path, 'utf-8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    text = '{}\n';
+  }
+  return parseGlobalConfigFromText(text);
+}
+
+/** Typed view of the global config. Validates `lang` and executionConcurrency.
+ *  `strict` is the daemon startup guard: an unreadable/invalid document throws
+ *  instead of falling back to a last-valid snapshot. Ordinary hot reads keep the
+ *  last complete valid snapshot for this file when a refresh fails; the file
+ *  sandbox's masked EPERM/EACCES with no snapshot yields empty defaults. */
+export function readGlobalConfig(opts: { fresh?: boolean; strict?: boolean } = {}): GlobalConfig {
+  if (processReadSnapshot && !opts.strict) return processReadSnapshot.read();
+  const path = globalConfigPath();
+  if (!opts.fresh && !opts.strict && readCache && readCache.path === path && Date.now() - readCache.at < READ_CACHE_TTL_MS) {
+    return readCache.value;
+  }
+  let raw: Record<string, unknown>;
+  try {
+    raw = readRawConfig(true);
+  } catch (error) {
+    const masked = ['EPERM', 'EACCES'].includes(String((error as { code?: string }).code)) && detectSandboxContext().inSandbox;
+    // A CLI's masked secret file is still unavailable, not permission to read it.
+    if (!opts.strict && masked && !lastValidGlobalConfig.has(path)) return {};
+    console.warn(`[botmux] Invalid global config ${path}; read refused: ${String(error)}`);
+    const lastValid = lastValidGlobalConfig.get(path);
+    if (!opts.strict && lastValid) {
+      const value = structuredClone(lastValid);
+      readCache = { path, value, at: Date.now() };
+      return value;
+    }
+    throw error;
+  }
+  lastConfiguredProtectedMcpEnvKeys = protectedMcpConfiguredEnvKeys(raw.protectedMcpCapabilities);
+  let out: GlobalConfig;
+  try {
+    out = normalizeGlobalConfig(raw);
+  } catch (error) {
+    // Invalid explicit capacity (or any projection validation) keeps the last
+    // complete valid snapshot on ordinary hot reads; strict startup rethrows.
+    console.warn(`[botmux] Invalid global config ${path}; executionConcurrency candidate refused: ${String(error)}`);
+    const lastValid = lastValidGlobalConfig.get(path);
+    if (!opts.strict && lastValid) {
+      const value = structuredClone(lastValid);
+      readCache = { path, value, at: Date.now() };
+      return value;
+    }
+    throw error;
+  }
   lastValidGlobalConfig.set(path, structuredClone(out));
   readCache = { path, value: out, at: Date.now() };
   return out;
@@ -1209,12 +1356,46 @@ export function invalidateGlobalConfigCache(): void {
   readCache = null;
   vcMeetingAgentLiveCache = null;
   terminalEffortLiveCache = null;
+  taskRoutingLiveCache = null;
+  processReadSnapshot?.refresh?.();
+}
+
+let taskRoutingLiveCache: { path: string; identity: string; value: TaskRoutingGlobalConfig | undefined } | null = null;
+/** Live global `taskRouting` config backed by file stat identity (`ino:mtimeMs:size`).
+ *  Bypasses the 2s `readGlobalConfig()` TTL so disabling `taskRouting.enabled` from
+ *  another process or Dashboard takes effect immediately mid-dispatch. */
+export function readGlobalTaskRoutingConfigLive(): TaskRoutingGlobalConfig | undefined {
+  if (processReadSnapshot?.readRaw) {
+    return readGlobalTaskRoutingConfigFromRaw(processReadSnapshot.readRaw().taskRouting);
+  }
+  const path = globalConfigPath();
+  try {
+    const stat = statSync(path);
+    const identity = `${stat.ino}:${stat.mtimeMs}:${stat.size}`;
+    if (taskRoutingLiveCache?.path === path && taskRoutingLiveCache.identity === identity) {
+      return taskRoutingLiveCache.value;
+    }
+    const value = readGlobalTaskRoutingConfigFromRaw(readRawConfig().taskRouting);
+    taskRoutingLiveCache = { path, identity, value };
+    return value;
+  } catch {
+    taskRoutingLiveCache = null;
+    return undefined;
+  }
 }
 
 let terminalEffortLiveCache: { path: string; identity: string; value: { enabled: boolean; epoch: number; enabledAtMs: number } } | null = null;
 /** Preference authority cannot use the general two-second cache: a rapid
  * off/on must invalidate a pending terminal choice in every process. */
 export function globalTerminalEffortWritebackConfigLive(): { enabled: boolean; epoch: number; enabledAtMs: number } {
+  if (processReadSnapshot?.readRaw) {
+    const dashboard = readDashboard(processReadSnapshot.readRaw().dashboard);
+    return {
+      enabled: dashboard?.terminalEffortWriteback === true,
+      epoch: dashboard?.terminalEffortWritebackEpoch ?? 0,
+      enabledAtMs: dashboard?.terminalEffortWritebackEnabledAtMs ?? 0,
+    };
+  }
   const path = globalConfigPath();
   try {
     const stat = statSync(path);
@@ -1236,6 +1417,7 @@ export function globalTerminalEffortWritebackConfigLive(): { enabled: boolean; e
  * every event.
  */
 export function globalVcMeetingAgentConfigLive(): VcMeetingAgentGlobalConfig {
+  if (processReadSnapshot?.readRaw) return vcMeetingAgentConfigFromRaw(processReadSnapshot.readRaw());
   const path = globalConfigPath();
   if (!existsSync(path)) {
     const config = { enabled: true };
@@ -1251,16 +1433,19 @@ export function globalVcMeetingAgentConfigLive(): VcMeetingAgentGlobalConfig {
   if (vcMeetingAgentLiveCache && vcMeetingAgentLiveCache.path === path && vcMeetingAgentLiveCache.mtimeMs === mtimeMs) {
     return vcMeetingAgentLiveCache.config;
   }
-  const raw = readRawConfig();
+  const config = vcMeetingAgentConfigFromRaw(readRawConfig());
+  vcMeetingAgentLiveCache = { path, mtimeMs, config };
+  return config;
+}
+
+function vcMeetingAgentConfigFromRaw(raw: Record<string, unknown>): VcMeetingAgentGlobalConfig {
   const parsed = readVcMeetingAgent(raw.vcMeetingAgent);
-  const config: VcMeetingAgentGlobalConfig = {
+  return {
     enabled: parsed?.enabled !== false,
     ...(parsed?.listenerBotAppId ? { listenerBotAppId: parsed.listenerBotAppId } : {}),
     ...(parsed?.consumerCatalog ? { consumerCatalog: parsed.consumerCatalog } : {}),
     ...(parsed?.listenerPolicy ? { listenerPolicy: parsed.listenerPolicy } : {}),
   };
-  vcMeetingAgentLiveCache = { path, mtimeMs, config };
-  return config;
 }
 
 /** 共享角色预设目录（live 读，随 mtime 失效）。undefined = 还没配置过。 */
@@ -1306,6 +1491,19 @@ export function isGlobalVcMeetingAgentEnabled(): boolean {
 
 export function globalVcMeetingAgentListenerBotAppId(): string | undefined {
   return globalVcMeetingAgentConfigLive().listenerBotAppId;
+}
+
+/** The stored `groupOwnerNotice` exactly as written, so a hand edit that the
+ *  typed read ignores (e.g. the string "false") can be pointed out. */
+export function readRawGroupOwnerNotice(): unknown {
+  return readRawConfig().groupOwnerNotice;
+}
+
+/** Persist the `groupOwnerNotice` switch (read live via config.ts
+ *  `config.groupOwnerNotice`). Only the non-default `false` is stored; turning
+ *  it back on deletes the key, so the file never pins the default. */
+export function setGroupOwnerNoticeEnabled(enabled: boolean): void {
+  mergeGlobalConfig({ groupOwnerNotice: enabled ? null : false });
 }
 
 /** 远程访问 enabled? Reads the (short-TTL cached) global config — cheap enough to
@@ -1453,6 +1651,7 @@ export function repoPickerScanOptions(): ProjectScanOptions {
 export function mergeGlobalConfig(patch: Partial<Record<keyof GlobalConfig, GlobalConfig[keyof GlobalConfig] | null>>): void {
   assertDurableConfigMutationAllowed('global');
   if (Object.hasOwn(patch, 'executionConcurrency')) normalizeExecutionConcurrencyConfig(patch.executionConcurrency);
+  if (patch.bytedcliBroker != null) parseBytedcliBrokerConfig(patch.bytedcliBroker);
   const path = globalConfigPath();
   const dir = dirname(path);
   const current = readRawConfig(true);
@@ -1477,6 +1676,8 @@ export function mergeGlobalConfig(patch: Partial<Record<keyof GlobalConfig, Glob
   readCache = null;
   vcMeetingAgentLiveCache = null;
   terminalEffortLiveCache = null;
+  taskRoutingLiveCache = null;
+  processReadSnapshot?.publish?.(current);
 }
 
 /** The stored `sessionEnv` exactly as written (for hand-edit diagnostics). */
@@ -1617,4 +1818,51 @@ export function mergeMaintenanceConfig(patch: MaintenanceConfig): MaintenanceCon
 /** Convenience: set the global UI locale (or clear it when `null`). */
 export function setGlobalLocale(loc: Locale | null): void {
   mergeGlobalConfig({ lang: loc });
+}
+
+/** Machine-wide task routing (`botmux assign`) kill-switch. Off unless explicitly enabled. */
+export function isTaskRoutingEnabled(): boolean {
+  return readGlobalTaskRoutingConfigLive()?.enabled === true;
+}
+
+/** Read current global task routing configuration (undefined when not configured). */
+export function readGlobalTaskRoutingConfig(): TaskRoutingGlobalConfig | undefined {
+  return readGlobalTaskRoutingConfigLive();
+}
+
+type TaskRoutingConfigWriteResult =
+  | { ok: true; value: TaskRoutingGlobalConfig | undefined }
+  | { ok: false; reason: string };
+
+function withTaskRoutingConfigLock<T>(fn: () => T): T {
+  const path = globalConfigPath();
+  mkdirSync(dirname(path), { recursive: true });
+  return withFileLockSync(path, fn);
+}
+
+function writeGlobalTaskRoutingConfigUnlocked(raw: unknown): TaskRoutingConfigWriteResult {
+  const validated = validateGlobalTaskRoutingConfig(raw);
+  if (!validated.ok) return validated;
+  mergeGlobalConfig({ taskRouting: validated.value });
+  return { ok: true, value: readGlobalConfig().taskRouting };
+}
+
+/** Validate and persist global `taskRouting` configuration (null clears the block).
+ *  Full writes and PATCHes share the same cross-process config.json lock. */
+export function writeGlobalTaskRoutingConfig(raw: unknown): TaskRoutingConfigWriteResult {
+  return withTaskRoutingConfigLock(() => writeGlobalTaskRoutingConfigUnlocked(raw));
+}
+
+/** Apply only explicitly supplied fields to the latest on-disk taskRouting block.
+ *  Reading a Dashboard snapshot before this call cannot overwrite a concurrent
+ *  advanced edit: the sibling merge happens after acquiring the shared lock. */
+export function patchGlobalTaskRoutingConfig(raw: unknown): TaskRoutingConfigWriteResult {
+  if (raw === null) return writeGlobalTaskRoutingConfig(null);
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).length === 0) {
+    return { ok: false, reason: 'taskRouting patch must be a non-empty object or null' };
+  }
+  return withTaskRoutingConfigLock(() => {
+    const latest = readGlobalTaskRoutingConfigFromRaw(readRawConfig().taskRouting) ?? {};
+    return writeGlobalTaskRoutingConfigUnlocked({ ...latest, ...raw as Record<string, unknown> });
+  });
 }

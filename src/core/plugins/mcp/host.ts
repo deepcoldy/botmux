@@ -8,7 +8,9 @@ import {
   PluginMcpGateway,
   type GatewayLinkRefRegistrationHandler,
   type GatewayTrustedResultDeliveryHandler,
+  type GatewayTrustedResultStatusHandler,
   type GatewayTrustedTurnIdentityProvider,
+  type GatewayReadOnlyPolicy,
 } from './gateway.js';
 import { acceptMcpGatewayHandshake, mcpGatewayAuthTokenPath } from './socket-auth.js';
 import { ensurePrivateGatewayDir, sessionMcpGatewaySocketDir } from './socket-dir.js';
@@ -64,10 +66,13 @@ export async function startSessionMcpGatewayHost(opts: {
   dataDir: string;
   trustedTurnIdentity?: GatewayTrustedTurnIdentityProvider;
   trustedResultDelivery?: GatewayTrustedResultDeliveryHandler;
+  trustedResultStatus?: GatewayTrustedResultStatusHandler;
+  protectedResultDeliveryAvailable?: () => boolean;
   linkRefRegistration?: GatewayLinkRefRegistrationHandler;
   requestProtectedSecretChannel?: (capabilityId: string) => Promise<Duplex>;
   protectedMcpPolicy?: ProtectedMcpWorkerPolicy;
   protectedEgressSocketPath?: string;
+  readOnly?: GatewayReadOnlyPolicy;
   onError?: (error: Error) => void;
 }): Promise<SessionMcpGatewayHost> {
   const socketDir = sessionMcpGatewaySocketDir(opts.sessionId, opts.dataDir);
@@ -101,10 +106,13 @@ export async function startSessionMcpGatewayHost(opts: {
       }, {
         trustedTurnIdentity: opts.trustedTurnIdentity,
         trustedResultDelivery: opts.trustedResultDelivery,
+        trustedResultStatus: opts.trustedResultStatus,
+        protectedResultDeliveryAvailable: opts.protectedResultDeliveryAvailable,
         linkRefRegistration: opts.linkRefRegistration,
         requestProtectedSecretChannel: opts.requestProtectedSecretChannel,
         protectedMcpPolicy: opts.protectedMcpPolicy,
         protectedEgressSocketPath: opts.protectedEgressSocketPath,
+        readOnly: opts.readOnly,
       });
       let gatewayClose: Promise<void> | undefined;
       const closeGateway = (): Promise<void> => {

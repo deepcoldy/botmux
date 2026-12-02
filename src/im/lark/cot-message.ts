@@ -153,7 +153,7 @@ export function canResumeCotMessage(ds: Pick<DaemonSession, 'session' | 'larkApp
     const sandbox = ds.session.sandbox ?? ds.initConfig?.sandbox ?? cfg.sandbox;
     return ds.session.status === 'active'
       && ['antigravity', 'codex'].includes(ds.session.cliId ?? cfg.cliId)
-      && ds.session.backendType === 'tmux'
+      && (ds.session.backendType === 'tmux' || ds.session.backendType === 'hc')
       && !ds.session.adoptedFrom && !ds.initConfig?.adoptMode
       && typeof ds.session.cliSessionId === 'string' && !!ds.session.cliSessionId
       && (!sandbox || sandbox === 'off')
@@ -179,9 +179,9 @@ function recoveryIdentityMatches(
 
 function cotTargetKey(session: DaemonSession['session']): string {
   const target = session.persistentBackendTarget;
-  return target?.backendType === 'tmux'
-    ? JSON.stringify([target.sessionName, target.socketName ?? ''])
-    : JSON.stringify([`bmx-${session.sessionId.slice(0, 8)}`, '']);
+  if (target?.backendType === 'tmux') return JSON.stringify([target.sessionName, target.socketName ?? '']);
+  if (target?.backendType === 'hc') return JSON.stringify([target.sessionName, target.hcSession, target.socket]);
+  return JSON.stringify([`bmx-${session.sessionId.slice(0, 8)}`, '']);
 }
 
 const states = new WeakMap<DaemonSession, CotState>();
@@ -1358,6 +1358,21 @@ export function abortCotMessage(ds: DaemonSession): void {
     state.workerDisconnected = true;
     void pump(ds, state);
   }
+}
+
+/** Terminal status already recorded for this exact turn/attempt, if any.
+ *  Callers holding UI open for background work must not re-open a turn whose
+ *  terminal was already finalized (especially after an interrupted CLI exit). */
+export function cotMessageFinishStatus(
+  ds: DaemonSession,
+  binding: { turnId: string; dispatchAttempt?: number },
+): 'done' | 'interrupted' | undefined {
+  const key = turnKeyOf(binding);
+  const early = earlyTerminals.get(ds)?.get(key);
+  if (early) return early;
+  let state = states.get(ds);
+  if (state?.turnKey !== key) state = recentStates.get(ds)?.get(key);
+  return state?.finishStatus;
 }
 
 /**

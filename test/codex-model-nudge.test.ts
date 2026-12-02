@@ -53,14 +53,23 @@ describe('Codex-family low-quota model-switch protection', () => {
           expect(args).not.toContain('notice.hide_rate_limit_model_nudge=false');
           if (enabled !== false) {
             expect(args[args.indexOf(override) - 1]).toBe(configFlag);
-            if (args.includes('existing-thread')) {
+            // CoCo's buildArgs puts the resume target first (`--resume <id>`),
+            // so the generic "config override precedes the thread id" ordering
+            // does not apply to it; the --config pairing above and the CoCo
+            // arg-contract block below cover its protection wiring.
+            if (args.includes('existing-thread') && adapter.id !== 'coco') {
               expect(args.indexOf(override)).toBeLessThan(args.indexOf('existing-thread'));
             }
           }
           if (adapter.id === 'coco') {
             expect(args).toContain('model.name=gpt-6-astra');
             expect(args[args.indexOf('model.name=gpt-6-astra') - 1]).toBe('--config');
-            expect(args.slice(0, 2)).toEqual([launch.resume ? '--resume' : '--session-id', 'botmux-thread']);
+            // CoCo resume now targets the persisted native conversation id
+            // (resumeSessionId) when the worker supplies one; the botmux
+            // session id remains the fresh-launch --session-id value and the
+            // fallback when no valid native id is stored.
+            const expectedFirstId = launch.resume ? (launch.resumeSessionId ?? 'botmux-thread') : 'botmux-thread';
+            expect(args.slice(0, 2)).toEqual([launch.resume ? '--resume' : '--session-id', expectedFirstId]);
           } else if (!launch.remoteWsUrl) {
             expect(args[args.indexOf('--model') + 1]).toBe('gpt-6-astra');
           }

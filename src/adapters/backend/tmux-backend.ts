@@ -3,7 +3,7 @@ import { lstatSync, readFileSync } from 'node:fs';
 import { basename } from 'node:path';
 import type { SessionProbe } from './types.js';
 import { probeTmuxFunctional, scrubTmuxServerGlobalEnv, tmuxEnv, getTmuxVersionCached, tmuxVersionAtLeast } from '../../setup/ensure-tmux.js';
-import { BOTMUX_INJECTED_ENV_KEYS, CA_BUNDLE_ENV_KEYS, GIT_CONFIG_PAIR_ENV_KEY, GIT_CONFIG_PAIR_ENV_SHELL_PATTERN, PROXY_ENV_KEYS, REDACTED_CHILD_ENV_KEYS, SESSION_TEMP_ENV_KEYS, WORKFLOW_WORKER_ENV_KEYS } from '../../utils/child-env.js';
+import { ANTIGRAVITY_OSC7501_TRANSPORT_ENV_KEYS, BOTMUX_INJECTED_ENV_KEYS, CA_BUNDLE_ENV_KEYS, GIT_CONFIG_PAIR_ENV_KEY, GIT_CONFIG_PAIR_ENV_SHELL_PATTERN, PROXY_ENV_KEYS, REDACTED_CHILD_ENV_KEYS, SESSION_TEMP_ENV_KEYS, WORKFLOW_WORKER_ENV_KEYS } from '../../utils/child-env.js';
 import { sanitizePerBotEnv } from '../../core/per-bot-env.js';
 import { sessionEnvUnsetFlags, trustedSessionEnvUnsetFlags } from '../../core/session-env.js';
 import { logger } from '../../utils/logger.js';
@@ -339,8 +339,8 @@ export class TmuxBackend {
    * those as its own clean exits 127/126, which this classifier would wrongly
    * read as 'missing'.
    */
-  static probeSession(name: string, socketName?: string): SessionProbe {
-    return TmuxBackend.classifyHasSession(name, false, socketName);
+  static probeSession(name: string, socketName?: string, socketRoot?: string): SessionProbe {
+    return TmuxBackend.classifyHasSession(name, false, socketName, false, socketRoot);
   }
 
   /**
@@ -390,9 +390,10 @@ export class TmuxBackend {
     socketMissingIsMissing: boolean,
     socketName?: string,
     coldEvidenceOnDefaultServer = false,
+    socketRoot?: string,
   ): SessionProbe {
     try {
-      execFileSync('tmux', [...tmuxSocketArgs(socketName), 'has-session', '-t', name], {
+      execFileSync('tmux', [...tmuxSocketArgs(socketName, socketRoot), 'has-session', '-t', name], {
         stdio: ['ignore', 'ignore', 'pipe'],
         env: tmuxEnv(),
         timeout: 3000,
@@ -515,12 +516,12 @@ export class TmuxBackend {
   }
 
   /** Kill a named tmux session (no-op if it doesn't exist). */
-  static killSession(name: string, socketName?: string): void {
+  static killSession(name: string, socketName?: string, socketRoot?: string): void {
     try {
       // Runtime recovery calls this from many workers. Bound the command so a
       // wedged shared server cannot pin every worker forever; restart jitter
       // keeps the bounded attempts from landing simultaneously.
-      execFileSync('tmux', [...tmuxSocketArgs(socketName), 'kill-session', '-t', name], {
+      execFileSync('tmux', [...tmuxSocketArgs(socketName, socketRoot), 'kill-session', '-t', name], {
         stdio: 'ignore',
         timeout: 3000,
         env: tmuxEnv(),
@@ -771,6 +772,14 @@ export function buildBotmuxEnvAssignments(
     // CLI and overrides a stale server-global one, while a user's own value on
     // their tmux server survives untouched for every other CLI.
     for (const key of CA_BUNDLE_ENV_KEYS) {
+      const val = env[key];
+      if (val === undefined) continue;
+      out.push(`${key}=${val}`);
+    }
+    // Antigravity OSC 7501 knobs: forwarded per pane when present on childEnv
+    // (same pattern as CA_BUNDLE_ENV_KEYS) without scrubbing user-owned server
+    // globals or rcfile exports on older agy / ACP / non-botmux panes.
+    for (const key of ANTIGRAVITY_OSC7501_TRANSPORT_ENV_KEYS) {
       const val = env[key];
       if (val === undefined) continue;
       out.push(`${key}=${val}`);

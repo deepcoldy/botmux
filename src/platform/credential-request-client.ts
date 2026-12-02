@@ -45,7 +45,7 @@ export type CredentialRequestFailure =
   | { ok: false; reason: 'not_deployed' }
   /** Several cards were already sent to this person today; nothing was sent. */
   | { ok: false; reason: 'request_cap' }
-  | { ok: false; reason: 'failed'; detail: string };
+  | { ok: false; reason: 'failed'; detail: string; writeOutcomeUnknown?: true };
 
 export type CredentialRequestResult = ({ ok: true } & CredentialRequestOutcome) | CredentialRequestFailure;
 
@@ -68,7 +68,8 @@ function classify(status: number, json: unknown): CredentialRequestFailure {
   // platform without this endpoint.
   if (status === 404) return { ok: false, reason: 'not_deployed' };
   if (status === 429 && error === 'request_cap') return { ok: false, reason: 'request_cap' };
-  return { ok: false, reason: 'failed', detail: `http ${status}${error ? ` ${error}` : ''}` };
+  return { ok: false, reason: 'failed', detail: `http ${status}${error ? ` ${error}` : ''}`,
+    ...(status >= 500 ? {writeOutcomeUnknown:true as const} : {}) };
 }
 
 /**
@@ -98,20 +99,25 @@ async function requestInner(req: CredentialRequest, opts: CredentialRequestClien
     machineId: binding.machineId,
   };
   const timeoutMs = opts.timeoutMs ?? REQUEST_TIMEOUT_MS;
-  const { status, json } = await withHardTimeout(signal => http.post(url, body, {
-    headers: { authorization: `Bearer ${binding.machineToken}` },
-    timeoutMs,
-    freshConnection: true,
-    signal,
-  }), timeoutMs);
+  new URL(url); // A malformed binding fails before dispatch.
+  let response: Awaited<ReturnType<typeof postJson>>;
+  try {
+    response = await withHardTimeout(signal => http.post(url, body, {
+      headers: { authorization: `Bearer ${binding.machineToken}` },
+      timeoutMs, freshConnection: true, signal,
+    }), timeoutMs);
+  } catch (error) {
+    return {ok:false,reason:'failed',detail:error instanceof Error ? error.message : String(error),writeOutcomeUnknown:true};
+  }
+  const {status,json}=response;
   if (status < 200 || status >= 300) return classify(status, json);
   const rec = (json && typeof json === 'object' ? json : {}) as Record<string, unknown>;
-  if (rec.ok !== true) return { ok: false, reason: 'failed', detail: 'ok flag missing' };
+  if (rec.ok !== true) return { ok: false, reason: 'failed', detail: 'ok flag missing',writeOutcomeUnknown:true };
   switch (rec.status) {
     case 'ready': return { ok: true, status: 'ready' };
     case 'sent':
       return { ok: true, status: 'sent', deduped: rec.deduped === true };
     case 'undeliverable': return { ok: true, status: 'undeliverable', detail: typeof rec.detail === 'string' ? rec.detail : '' };
-    default: return { ok: false, reason: 'failed', detail: 'unknown status' };
+    default: return { ok: false, reason: 'failed', detail: 'unknown status',writeOutcomeUnknown:true };
   }
 }

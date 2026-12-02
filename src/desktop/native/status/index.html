@@ -11,20 +11,22 @@
   body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--bg); color: var(--text);
          font: 14px/1.55 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; }
   main { width: min(560px, calc(100vw - 48px)); background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 28px 30px; }
-  h1 { margin: 0 0 4px; font-size: 20px; display: flex; align-items: center; gap: 10px; }
-  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); }
+  .header-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 4px; }
+  h1 { margin: 0; font-size: 20px; display: flex; align-items: center; gap: 10px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); flex-shrink: 0; }
   .dot[data-s="running"] { background: var(--ok); } .dot[data-s="degraded"] { background: var(--warn); }
   .dot[data-s="stopped"], .dot[data-s="not_configured"] { background: var(--bad); }
   .meta { color: var(--muted); margin: 0 0 18px; word-break: break-all; }
-  .notice { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin: 0 0 14px; }
+  .notice { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin: 0 0 14px; word-break: break-word; }
   .notice[hidden] { display: none; }
   .notice.warn { border-color: var(--warn); }
   .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
   button { font: inherit; border: 1px solid var(--line); background: transparent; color: var(--text); border-radius: 8px; padding: 6px 14px; cursor: pointer; }
   button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.lang-toggle { font-size: 12px; padding: 3px 9px; color: var(--muted); }
   button[hidden] { display: none; }
   button:disabled { opacity: .5; cursor: default; }
-  footer { margin-top: 20px; color: var(--muted); font-size: 12px; display: flex; justify-content: space-between; gap: 12px; }
+  footer { margin-top: 20px; color: var(--muted); font-size: 12px; display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
   label { display: inline-flex; align-items: center; gap: 6px; }
   pre { max-height: 220px; overflow: auto; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 10px; font-size: 11px; white-space: pre-wrap; }
   pre[hidden] { display: none; }
@@ -32,10 +34,15 @@
 </head>
 <body>
 <main>
-  <h1><span class="dot" id="dot"></span><span id="title">正在连接运行时…</span></h1>
+  <div class="header-row">
+    <h1><span class="dot" id="dot"></span><span id="title">正在连接运行时…</span></h1>
+    <button class="lang-toggle" id="lang-toggle" type="button">EN</button>
+  </div>
   <p class="meta" id="meta"></p>
   <div class="notice warn" id="align" hidden></div>
   <div class="notice" id="update" hidden></div>
+  <div class="notice warn" id="legacy-autostart" hidden></div>
+  <div class="notice warn" id="launch-error" hidden></div>
   <div class="notice warn" id="dash" hidden></div>
   <div class="actions">
     <button class="primary" id="start" hidden>启动 Botmux</button>
@@ -49,46 +56,188 @@
   <pre id="log" hidden></pre>
   <footer>
     <span id="version"></span>
-    <label><input type="checkbox" id="login" /> 开机启动</label>
+    <label id="login-label"><input type="checkbox" id="login" /> <span id="login-text">开机启动</span></label>
   </footer>
 </main>
 <script>
 (() => {
   const api = window.botmuxDesktop;
   const $ = id => document.getElementById(id);
-  const labels = { running: '运行中', stopped: '已停止', starting: '启动中', degraded: '需要处理', not_configured: '还没有配置机器人' };
+
+  const I18N = {
+    zh: {
+      htmlLang: 'zh-CN',
+      langSwitch: 'EN',
+      connecting: '正在连接运行时…',
+      checking: '检查中',
+      bridgeUnavailable: '桌面桥接不可用',
+      statuses: {
+        running: '运行中',
+        stopped: '已停止',
+        starting: '启动中',
+        degraded: '需要处理',
+        not_configured: '未配置机器人',
+      },
+      metaRunningOnboarding: '本地引导控制台已启动，正在打开…',
+      metaRunningBots: (online, total) => `${online}/${total} 个 bot 在线，正在打开控制台…`,
+      metaStopped: 'fleet 未运行。启动后这里会切换为 Botmux 控制台。',
+      metaOnboarding: '点击下方按钮启动本地引导控制台，完成飞书机器人配置，无需先在终端运行 botmux setup。',
+      metaNotConfiguredCli: '在终端运行 botmux setup 添加机器人，完成后点击启动。',
+      version: (cur, isExternal, path) =>
+        `App 运行时 ${cur || '?'}` + (isExternal ? ` · fleet 由 ${path || '外部 CLI'} 运行` : ''),
+      alignOlder: (owner, app) => `当前 fleet 跑的是 ${owner}，比 App 的 ${app} 旧。对齐后由 App 运行时接管 fleet。`,
+      alignNewer: (owner, app) => `当前 fleet 跑的是 ${owner}，比 App 的 ${app} 新。建议先更新 App 运行时。`,
+      updating: latest => `正在更新到 ${latest}…`,
+      updateAvailable: (latest, current, isCliAuto, autoTime) =>
+        `botmux ${latest} 可用（当前 ${current}）。`
+        + (isCliAuto ? `已开启自动更新${autoTime ? `，daemon 将在每天 ${autoTime} 更新` : ''}。` : ''),
+      restartPending: '运行时已更新，重启 fleet 后生效。',
+      legacyAutostart: path =>
+        `检测到旧版命令行开机自启（${path || '~/Library/LaunchAgents/com.botmux.daemon.plist'}）。如改用桌面版，建议在终端执行 botmux autostart disable，避免登录后重复拉起。`,
+      launchError: msg => `自动启动失败：${msg}`,
+      dashError: msg => `控制台暂时打不开：${msg}`,
+      loginError: msg => `无法修改开机启动：${msg}`,
+      startOnboarding: '开始配置 / 添加机器人',
+      startBotmux: '启动 Botmux',
+      restart: '重启',
+      takeover: '对齐到 App 版本',
+      applyUpdate: '更新运行时',
+      retry: '重新打开控制台',
+      logs: '查看日志',
+      openLogs: '日志目录',
+      loginAtBoot: '开机启动',
+      noLogs: '暂无日志',
+    },
+    en: {
+      htmlLang: 'en',
+      langSwitch: '中文',
+      connecting: 'Connecting to runtime…',
+      checking: 'Checking',
+      bridgeUnavailable: 'Desktop bridge unavailable',
+      statuses: {
+        running: 'Running',
+        stopped: 'Stopped',
+        starting: 'Starting',
+        degraded: 'Needs Attention',
+        not_configured: 'No Bot Configured',
+      },
+      metaRunningOnboarding: 'Local onboarding dashboard started, opening…',
+      metaRunningBots: (online, total) => `${online}/${total} bot(s) online, opening dashboard…`,
+      metaStopped: 'Fleet is stopped. Start Botmux to open the dashboard here.',
+      metaOnboarding: 'Click below to start the local onboarding dashboard and add your first bot — no terminal setup required.',
+      metaNotConfiguredCli: 'Run botmux setup in a terminal to add a bot, then click Start.',
+      version: (cur, isExternal, path) =>
+        `App Runtime ${cur || '?'}` + (isExternal ? ` · fleet managed by ${path || 'external CLI'}` : ''),
+      alignOlder: (owner, app) => `Active fleet runs ${owner}, older than App runtime ${app}. Align to hand over to App runtime.`,
+      alignNewer: (owner, app) => `Active fleet runs ${owner}, newer than App runtime ${app}. Update App runtime first.`,
+      updating: latest => `Updating to ${latest}…`,
+      updateAvailable: (latest, current, isCliAuto, autoTime) =>
+        `botmux ${latest} available (current ${current}).`
+        + (isCliAuto ? ` Auto-update enabled${autoTime ? ` (daemon updates daily at ${autoTime})` : ''}.` : ''),
+      restartPending: 'Runtime updated. Restart the fleet to apply.',
+      legacyAutostart: path =>
+        `Legacy CLI LaunchAgent detected (${path || '~/Library/LaunchAgents/com.botmux.daemon.plist'}). Run "botmux autostart disable" in a terminal to avoid duplicate login launches.`,
+      launchError: msg => `Auto-start failed: ${msg}`,
+      dashError: msg => `Dashboard temporarily unavailable: ${msg}`,
+      loginError: msg => `Failed to update Launch at Login: ${msg}`,
+      startOnboarding: 'Set Up / Add Bot',
+      startBotmux: 'Start Botmux',
+      restart: 'Restart',
+      takeover: 'Align to App Version',
+      applyUpdate: 'Update Runtime',
+      retry: 'Reopen Dashboard',
+      logs: 'View Logs',
+      openLogs: 'Logs Folder',
+      loginAtBoot: 'Launch at Login',
+      noLogs: 'No logs yet',
+    },
+  };
+
+  let lang = (navigator.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en';
+  let lastOverview = null;
+  let lastLoginState = null;
   let busy = false;
 
+  const T = () => I18N[lang] || I18N.en;
+
+  function applyStaticCopy() {
+    const t = T();
+    document.documentElement.lang = t.htmlLang;
+    $('lang-toggle').textContent = t.langSwitch;
+    $('restart').textContent = t.restart;
+    $('takeover').textContent = t.takeover;
+    $('apply-update').textContent = t.applyUpdate;
+    $('retry').textContent = t.retry;
+    $('logs').textContent = t.logs;
+    $('open-logs').textContent = t.openLogs;
+    $('login-text').textContent = t.loginAtBoot;
+    if (!lastOverview) $('title').textContent = api ? t.connecting : t.bridgeUnavailable;
+  }
+
+  function renderLoginState(s) {
+    lastLoginState = s || {};
+    const t = T();
+    $('login').checked = !!lastLoginState.openAtLogin;
+    const legacy = !!lastLoginState.legacyAutostart;
+    const legacyPath = lastLoginState.legacyPath || '';
+    $('legacy-autostart').hidden = !legacy;
+    $('legacy-autostart').textContent = legacy ? t.legacyAutostart(legacyPath) : '';
+    $('login-label').title = legacy ? t.legacyAutostart(legacyPath) : '';
+  }
+
   function render(o) {
+    lastOverview = o;
+    const t = T();
     const s = (o && o.state) || {};
     const a = (o && o.alignment) || {};
     const u = (o && o.update) || {};
     $('dot').dataset.s = s.status || '';
-    $('title').textContent = labels[s.status] || '正在检查运行时';
+    $('title').textContent = t.statuses[s.status] || t.checking;
+    const onboarding = s.status === 'not_configured' && s.runtimeSource === 'bundled' && s.runtimeManaged === true;
     let meta = s.message || '';
-    if (s.status === 'running') meta = meta || `${s.onlineDaemonCount}/${s.botCount} 个 bot 在线，正在打开控制台…`;
-    if (s.status === 'stopped') meta = meta || 'fleet 未运行。启动后这里会切换为 Botmux 控制台。';
-    if (s.status === 'not_configured') meta = meta || '在终端运行 botmux setup 添加机器人，完成后点击启动。';
+    if (s.status === 'running') meta = meta || (s.botCount === 0 ? t.metaRunningOnboarding : t.metaRunningBots(s.onlineDaemonCount, s.botCount));
+    if (s.status === 'stopped') meta = meta || t.metaStopped;
+    if (s.status === 'not_configured') {
+      meta = meta || (onboarding ? t.metaOnboarding : t.metaNotConfiguredCli);
+    }
     $('meta').textContent = meta;
-    $('version').textContent = `App 运行时 ${u.current || '?'}` + (s.runtimeSource === 'global-cli' ? ` · fleet 由 ${s.runtimePath || '外部 CLI'} 运行` : '');
+    $('version').textContent = t.version(u.current, s.runtimeSource === 'global-cli', s.runtimePath);
 
     $('align').hidden = !(a.kind === 'owner-older' || a.kind === 'owner-newer');
-    if (a.kind === 'owner-older') $('align').textContent = `当前 fleet 跑的是 ${a.ownerVersion}，比 App 的 ${a.appVersion} 旧。对齐后由 App 运行时接管 fleet。`;
-    if (a.kind === 'owner-newer') $('align').textContent = `当前 fleet 跑的是 ${a.ownerVersion}，比 App 的 ${a.appVersion} 新。建议先更新 App 运行时。`;
+    if (a.kind === 'owner-older') $('align').textContent = t.alignOlder(a.ownerVersion, a.appVersion);
+    if (a.kind === 'owner-newer') $('align').textContent = t.alignNewer(a.ownerVersion, a.appVersion);
     $('update').hidden = !u.available;
-    if (u.available) $('update').textContent = u.inProgress ? `正在更新到 ${u.latest}…`
-      : `botmux ${u.latest} 可用（当前 ${u.current}）。` + (u.policy === 'cli-auto' ? `已开启自动更新${u.autoUpdateTime ? `，daemon 将在每天 ${u.autoUpdateTime} 更新` : ''}。` : '');
-    if (!u.available && u.restartPending) { $('update').hidden = false; $('update').textContent = '运行时已更新，重启 fleet 后生效。'; }
-    $('dash').hidden = !o.dashboardError;
-    $('dash').textContent = o.dashboardError ? `控制台暂时打不开：${o.dashboardError}` : '';
+    if (u.available) {
+      $('update').textContent = u.inProgress
+        ? t.updating(u.latest)
+        : t.updateAvailable(u.latest, u.current, u.policy === 'cli-auto', u.autoUpdateTime);
+    }
+    if (!u.available && u.restartPending) {
+      $('update').hidden = false;
+      $('update').textContent = t.restartPending;
+    }
+    const launchError = o && o.launchError;
+    $('launch-error').hidden = !launchError;
+    $('launch-error').textContent = launchError ? t.launchError(launchError) : '';
+    $('dash').hidden = !(o && o.dashboardError);
+    $('dash').textContent = (o && o.dashboardError) ? t.dashError(o.dashboardError) : '';
 
     const running = s.status === 'running' || s.status === 'degraded';
-    $('start').hidden = running || s.status === 'not_configured';
+    const canStart = (s.status === 'stopped' && s.runtimeManaged !== false) || onboarding;
+    $('start').hidden = !canStart;
+    $('start').textContent = onboarding ? t.startOnboarding : t.startBotmux;
     $('restart').hidden = !running;
     $('takeover').hidden = a.kind !== 'owner-older';
     $('apply-update').hidden = !u.available || u.inProgress;
-    $('retry').hidden = !(s.status === 'running' && o.dashboardError);
+    $('retry').hidden = !(s.status === 'running' && o && o.dashboardError);
     for (const id of ['start', 'restart', 'takeover', 'apply-update']) $(id).disabled = busy;
+  }
+
+  function setLang(next) {
+    lang = next === 'en' ? 'en' : 'zh';
+    applyStaticCopy();
+    if (lastLoginState) renderLoginState(lastLoginState);
+    if (lastOverview) render(lastOverview);
   }
 
   async function act(id, fn) {
@@ -97,7 +246,9 @@
     $(id).disabled = true;
     try {
       const r = await fn();
-      if (r && typeof r.code === 'number' && r.code !== 0) showLog((r.stderr || r.stdout || '').trim());
+      if (r && typeof r.code === 'number' && r.code !== 0) {
+        showLog((r.stderr && r.stderr.trim()) || (r.stdout && r.stdout.trim()) || `exit code ${r.code}`);
+      }
       if (r && r.ok === false) showLog(r.message || '');
     } catch (e) {
       showLog(String(e && e.message || e));
@@ -114,7 +265,14 @@
   }
 
   window.botmuxStatus = { render };
-  if (!api) { $('title').textContent = '桌面桥接不可用'; return; }
+  applyStaticCopy();
+  $('lang-toggle').onclick = () => {
+    const next = lang === 'zh' ? 'en' : 'zh';
+    setLang(next);
+    if (api && api.setLanguage) api.setLanguage(next).then(setLang, () => {});
+  };
+  if (!api) return;
+  if (api.getLanguage) api.getLanguage().then(setLang, () => {});
   $('start').onclick = () => act('start', api.start);
   $('restart').onclick = () => act('restart', api.restart);
   $('takeover').onclick = () => act('takeover', api.takeover);
@@ -124,14 +282,20 @@
   $('logs').onclick = async () => {
     const targets = await api.listLogTargets();
     const all = targets.find(t => t.id === 'all') || targets[0];
-    if (!all) return showLog('暂无日志');
+    if (!all) return showLog(T().noLogs);
     const tail = await api.tailLogs(all.id);
     $('log').hidden = false;
     $('log').textContent = tail.text.split('\n').slice(-120).join('\n');
     $('log').scrollTop = $('log').scrollHeight;
   };
-  api.getLoginItem().then(s => { $('login').checked = !!s.openAtLogin; }, () => {});
-  $('login').onchange = e => api.setLoginItem(e.target.checked).then(s => { $('login').checked = !!s.openAtLogin; }, () => {});
+  api.getLoginItem().then(renderLoginState, () => {});
+  $('login').onchange = e => {
+    const desired = e.target.checked;
+    api.setLoginItem(desired).then(renderLoginState, err => {
+      $('login').checked = !desired;
+      showLog(T().loginError(String(err && err.message || err)));
+    });
+  };
   api.getOverview().then(render, () => {});
 })();
 </script>

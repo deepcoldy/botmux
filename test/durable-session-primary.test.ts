@@ -23,7 +23,9 @@ import {
   admitDurableLarkSession,
   checkpointDurableLarkSession,
   claimDurableLarkActiveSession,
+  commitDurableLarkBackgroundClose,
   commitDurableLarkSessionControl,
+  commitDurableLarkRemoteSnapshot,
   durablePrimarySessionProjection,
   listValidDurablePrimarySessions,
   parseDurablePrimarySessionRecord,
@@ -696,6 +698,51 @@ describe('durable primary Session admission', () => {
     })).toThrow(/mismatched routing identity/);
   });
 
+  it('remote snapshots propagate recovered-marker resolution and terminal owner removal', async () => {
+    const { store } = fakeStore();
+    const facade = createDurableSessionFacade({ store, ownerId: 'remote-snapshot' });
+    const caller = { requestUserOpenId: 'ou_user', requestLarkAppId: 'cli_test', senderType: 'user' as const };
+    const failedAt = '2026-10-05T00:02:00.000Z';
+    const canonical = session({
+      cliId: 'remote-runner', backendType: 'remote-runner',
+      remoteBackendState: { version: 1, provider: 'demo', generation: 2, remoteSessionId: 'rs-2' },
+      lastFailedTurn: {
+        turnId: 'om_recovered', failedAt, status: 'ambiguous', userPrompt: 'work', cliInput: 'work',
+        retryCount: 0, recoveredRemoteTurn: true,
+      },
+      activeTurnOwners: [
+        { turnId: 'om_done', caller, recordedAtMs: 1 },
+        { turnId: 'om_running', caller, recordedAtMs: 2 },
+      ],
+    });
+    await admitDurableLarkSession({ facade, message: message('om_root'), session: canonical });
+    const mixedVersion = session({ ...canonical, activeTurnOwners: undefined });
+    await commitDurableLarkRemoteSnapshot({ facade, session: mixedVersion });
+    expect(parseDurablePrimarySessionRecord((await store.readSession('om_root::cli_test'))!)
+      .session.activeTurnOwners?.map(owner => owner.turnId)).toEqual(['om_done', 'om_running']);
+    const resolved = session({
+      ...canonical,
+      lastFailedTurn: {
+        turnId: 'om_recovered', failedAt, status: 'ambiguous', userPrompt: 'work', cliInput: 'work', retryCount: 0,
+      },
+      activeTurnOwners: [{ turnId: 'om_running', caller, recordedAtMs: 2 }],
+    });
+    const committed = await commitDurableLarkRemoteSnapshot({ facade, session: resolved });
+    expect(committed.kind).toBe('committed');
+    let persisted = parseDurablePrimarySessionRecord((await store.readSession('om_root::cli_test'))!);
+    expect(persisted.session.lastFailedTurn?.recoveredRemoteTurn).toBeUndefined();
+    expect(persisted.session.lastFailedTurn?.turnId).toBe('om_recovered');
+    expect(persisted.session.activeTurnOwners?.map(owner => owner.turnId)).toEqual(['om_running']);
+
+    const drained = session({ ...resolved, lastFailedTurn: undefined, activeTurnOwners: [] });
+    await commitDurableLarkRemoteSnapshot({ facade, session: drained });
+    persisted = parseDurablePrimarySessionRecord((await store.readSession('om_root::cli_test'))!);
+    expect(persisted.session.lastFailedTurn).toMatchObject({ turnId: 'om_recovered' });
+    expect(persisted.session.lastFailedTurn?.recoveredRemoteTurn).toBeUndefined();
+    expect(persisted.session.activeTurnOwners).toBeUndefined();
+    await facade.stop();
+  });
+
   it('quarantines a malformed legacy row without hiding valid Dashboard rows', () => {
     const projected = durablePrimarySessionProjection(session(), message('om_current'));
     const valid: DurableSessionRecord = {
@@ -716,5 +763,96 @@ describe('durable primary Session admission', () => {
       onInvalid,
     )).toEqual([expect.objectContaining({ sessionId: 'session-1' })]);
     expect(onInvalid).toHaveBeenCalledWith(invalid, expect.any(Error));
+  });
+
+  it('releases the Session lease after background close commits or finds canonical already closed', async () => {
+    const tempBase = join(homedir(), 'temp');
+    mkdirSync(tempBase, { recursive: true });
+    const dir = mkdtempSync(join(tempBase, 'botmux-bg-close-lease-'));
+    try {
+      const store = new SqliteDurableCoordinationStore(join(dir, 'coordination.db'), { now: () => 100 });
+      const facade = createDurableSessionFacade({
+        store,
+        ownerId: 'bg-close-owner',
+        keepLeaseAlive: value => (value as { session?: { status?: string } })?.session?.status === 'active',
+      });
+      const activeSession = session();
+      await admitDurableLarkSession({ facade, message: message('om_bg_close'), session: activeSession });
+      expect(facade.ownsLease('om_root::cli_test')).toBe(true);
+
+      const closed = { ...activeSession, status: 'closed' as const, closedAt: '2026-10-09T00:05:00.000Z' };
+      const committed = await commitDurableLarkBackgroundClose({
+        facade,
+        session: closed,
+        reason: 'group-idle-close',
+      });
+      expect(committed.kind).toBe('committed');
+      expect(facade.ownsLease('om_root::cli_test')).toBe(false);
+      expect(await store.readSessionLease('om_root::cli_test')).toBeUndefined();
+
+      // Re-running after canonical is already closed must not leak or renew a lease.
+      const repeated = await commitDurableLarkBackgroundClose({
+        facade,
+        session: closed,
+        reason: 'group-idle-close',
+      });
+      expect(repeated).toEqual({ kind: 'not_applicable', reason: 'canonical Session is already closed' });
+      expect(facade.ownsLease('om_root::cli_test')).toBe(false);
+      expect(await store.readSessionLease('om_root::cli_test')).toBeUndefined();
+      await facade.stop();
+      await store.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('releases a pre-held lane when a late background close finds a successor canonical Session', async () => {
+    const tempBase = join(homedir(), 'temp');
+    mkdirSync(tempBase, { recursive: true });
+    const dir = mkdtempSync(join(tempBase, 'botmux-bg-close-replaced-'));
+    let now = 10;
+    const store = new SqliteDurableCoordinationStore(join(dir, 'coordination.db'), { now: () => now });
+    const makeFacade = (ownerId: string) => createDurableSessionFacade({
+      store,
+      ownerId,
+      leaseDurationMs: 1_000,
+      keepLeaseAlive: value => (value as { session?: { status?: string } })?.session?.status === 'active',
+    });
+    const a = makeFacade('bg-close-old-owner');
+    const b = makeFacade('bg-close-successor-owner');
+    try {
+      const old = session({ sessionId: 'session-old' });
+      await admitDurableLarkSession({ facade: a, message: message('om_old'), session: old });
+      expect(a.ownsLease('om_root::cli_test')).toBe(true);
+
+      // A is suspended past its lease expiry while B closes the old row, admits
+      // a successor, and releases the lane. A's in-memory lane still remembers
+      // its old lease when the late local close finally runs.
+      now = 5_000;
+      const closedOld = { ...old, status: 'closed' as const, closedAt: '2026-10-05T00:05:00.000Z' };
+      expect(await commitDurableLarkBackgroundClose({ facade: b, session: closedOld, reason: 'takeover' }))
+        .toMatchObject({ kind: 'committed' });
+      await admitDurableLarkSession({
+        facade: b,
+        message: message('om_successor'),
+        session: session({ sessionId: 'session-successor' }),
+      });
+      expect(await b.releaseLease('om_root::cli_test')).toBe(true);
+
+      expect(await commitDurableLarkBackgroundClose({ facade: a, session: closedOld, reason: 'late-close' }))
+        .toEqual({ kind: 'not_applicable', reason: 'canonical Session was replaced' });
+      expect(a.ownsLease('om_root::cli_test')).toBe(false);
+      expect(await store.readSessionLease('om_root::cli_test')).toBeUndefined();
+      const acquired = await store.acquireSessionLease({
+        sessionKey: 'om_root::cli_test', ownerId: 'bg-close-third-owner', leaseDurationMs: 1_000,
+      });
+      expect(acquired.kind).toBe('acquired');
+      if (acquired.kind === 'acquired') await store.releaseSessionLease(acquired.lease);
+    } finally {
+      a.terminate();
+      b.terminate();
+      await store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

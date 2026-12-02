@@ -28,13 +28,15 @@
  * DSH_SESSION_ROOT but cross-process resume is not wired up yet).
  */
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { parse as parseYaml } from 'yaml';
 import { RunnerControlWriter } from './adapters/cli/runner-control-channel.js';
 import { larkToolPromptFromEnv } from './core/lark-tool-binding.js';
+import { registerPromptOverrideResolver } from './skills/effective-builtins.js';
+import { t } from './i18n/index.js';
 import { JsonRpcStdioCore } from './utils/jsonrpc-stdio.js';
 import { errorMessage } from './utils/error-message.js';
 import { createRunnerTerminal } from './runner-common.js';
@@ -42,6 +44,7 @@ import { parseArgs, MAX_TURN_TIMEOUT_MS, type Args } from './dsh-runner-args.js'
 import { appendPendingNotification } from './dsh-runner-pending.js';
 import { resolveDshModel } from './dsh-runner-config.js';
 import { cotEntriesFromAssistantMessage, cotEntryFromToolCall, cotEntryFromToolResult } from './services/dsh-cot.js';
+import { createDshProcessAttestationFd } from './services/dsh-process-attestation.js';
 
 const DSH_MARKER = '::botmux-dsh:';
 const EMPTY_TURN_REPLY = 'DeepSeek Harness 已结束本轮处理，但没有生成最终回复；无法确认任务是否成功，请查看会话执行记录。';
@@ -381,6 +384,7 @@ function addUsage(a: DshUsage, b: DshUsage): DshUsage {
 /** Minimal JSON-RPC client over the dsh runtime's stdio transport. */
 class DshJsonRpcClient {
   private child?: ChildProcessWithoutNullStreams;
+  private attestationFd?: number;
   private readonly rpc = new JsonRpcStdioCore({
     mapRpcError: (_method, error) => new Error(`dsh error: ${error.message ?? JSON.stringify(error)}`),
     onMessage: msg => {
@@ -400,21 +404,40 @@ class DshJsonRpcClient {
   ) {}
 
   start(): void {
-    this.child = spawn(this.dshBin, this.launchArgs, {
-      env: this.env,
-      cwd: this.cwd,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
+    this.attestationFd = createDshProcessAttestationFd();
+    if (process.platform === 'linux' && this.attestationFd === undefined) {
+      output.error('[dsh] engine attestation unavailable; continuing without an engine root\n');
+    }
+    try {
+      this.child = spawn(this.dshBin, this.launchArgs, {
+        env: this.env,
+        cwd: this.cwd,
+        stdio: ['pipe', 'pipe', 'pipe', this.attestationFd ?? 'ignore'],
+      }) as ChildProcessWithoutNullStreams;
+    } catch (error) {
+      this.closeAttestationFd();
+      throw error;
+    }
     this.child.stdout.setEncoding('utf8');
     this.child.stdout.on('data', chunk => this.rpc.push(String(chunk)));
     this.child.stderr.setEncoding('utf8');
     this.child.stderr.on('data', chunk => output.error(`[dsh] ${String(chunk)}`));
-    this.child.on('error', err => this.rpc.failAll(err));
+    this.child.on('error', err => {
+      this.closeAttestationFd();
+      this.rpc.failAll(err);
+    });
     this.child.on('exit', (code, signal) => {
       this.exited = true;
+      this.closeAttestationFd();
       this.rpc.failAll(new Error(`dsh process exited (code=${code}, signal=${signal})`));
       this.onExit?.(code, signal);
     });
+  }
+
+  private closeAttestationFd(): void {
+    if (this.attestationFd === undefined) return;
+    closeSync(this.attestationFd);
+    this.attestationFd = undefined;
   }
 
   request<T>(method: string, params: unknown, timeoutMs: number): Promise<T> {
@@ -477,18 +500,45 @@ let inputBuffer = '';
 let processing = false;
 
 function buildPreamble(): string {
+  if (args.nativeGateway) return buildNativeGatewayPreamble();
   const name = args.botName?.trim() || 'bot';
   const locale = args.locale?.trim() || 'zh';
+  const i18nLocale = locale === 'en' ? 'en' : 'zh';
   return [
     '<botmux_identity>',
     `你是飞书群机器人「${name}」，通过 deepseek-harness 运行。`,
     '- 你的最终回复文本会被自动捕获并发送到群里，不要执行 botmux send 或任何发消息命令。',
     '- 每轮任务结束时必须给出最终回复，明确成功、失败或待确认；部署成功必须有实际观测依据，未经核实不得宣称成功。',
+    `- ${t('ai.followup.feishu_safe_emphasis', undefined, i18nLocale)}`,
+    // #4068: the conditional no_local_addresses preamble line was removed with
+    // the prompt rule; address safety is enforced by deterministic sanitization.
     `- 工作目录：${cwd}。语言：${locale}。`,
     ...(() => {
       const prompt = larkToolPromptFromEnv(locale);
       return prompt ? [`- ${prompt}`] : [];
     })(),
+    '</botmux_identity>',
+    '',
+  ].join('\n');
+}
+
+/**
+ * First-turn preamble in a native IM gateway's core. The channel gateway posts
+ * the final reply into the chat the turn came from; `botmux send` follows the
+ * turn's <botmux_task> (as <botmux_http_response_mode> says). No Feishu/Lark
+ * identity or tools there (an apiOnly bot gets no lark-cli binding), and the
+ * name is a configured display name or nothing (runnerIdentityArgs).
+ */
+function buildNativeGatewayPreamble(): string {
+  const name = args.botName?.trim();
+  const locale = args.locale?.trim() || 'zh';
+  return [
+    '<botmux_identity>',
+    name ? `你是「${name}」，通过 botmux 运行在 deepseek-harness 上。` : '你通过 botmux 运行在 deepseek-harness 上。',
+    '- 你的最终回复文本会由通道网关发到当前聊天，聊天里的人会看到它；只输出最终回答。',
+    '- 不要自己发送消息：只有本轮 `<botmux_task>` 明确给出了发送方式时，才严格按它发送，不使用其它形式的 `botmux send`。',
+    '- 每轮任务结束时必须给出最终回复，明确成功、失败或待确认；部署成功必须有实际观测依据，未经核实不得宣称成功。',
+    `- 工作目录：${cwd}。语言：${locale}。`,
     '</botmux_identity>',
     '',
   ].join('\n');
@@ -806,6 +856,7 @@ function handleInput(data: Buffer): void {
 }
 
 async function main(): Promise<void> {
+  registerPromptOverrideResolver();
   const profileName = args.dshProfile?.trim() || DEFAULT_DSH_PROFILE;
   ensureProfileDir(profileName, args.dshBin);
   // Sessions live under the native dsh home (~/.dsh/sessions/botmux/<id>),
@@ -869,6 +920,9 @@ async function main(): Promise<void> {
   }
   const { serverInfo } = parseInitializeResult(initializeResult);
   writeLine(`dsh connected (${serverInfo.name} ${serverInfo.version}).`);
+  // A hint only: the worker discovers the exact runner/RPC child in procfs.
+  // Emit before the visible prompt can release the first queued model input.
+  emitMarker('process_ready', {});
 
   if (process.stdin.isTTY) process.stdin.setRawMode(true);
   process.stdin.resume();

@@ -8,8 +8,10 @@
  * migration picker and session writer-lock page — each matched against text
  * captured from a real build.
  * Kimi Code's "cache expired" menu is a separate family (see
- * utils/kimi-cache-expiry-menu.ts): pages are classified per adapter family,
- * so a Codex-family CLI never matches the Kimi menu and vice versa.
+ * utils/kimi-cache-expiry-menu.ts), and so are Antigravity's question picker
+ * and permission dialog (utils/antigravity-blocking-page.ts): pages are
+ * classified per adapter family, so a Codex-family CLI never matches the Kimi
+ * menu and vice versa.
  * Generic [Y/n]/permission/Press-to-continue prompts are NOT handled here —
  * they require semantic parsing that cannot be safely inferred from a regex.
  * Which keys a card may send for each page lives in core/stuck-page-catalog.ts.
@@ -58,6 +60,7 @@
  *    them must carry that level's semantic rows.
  */
 import { matchKimiCacheExpiryMenu } from './kimi-cache-expiry-menu.js';
+import { matchAntigravityBlockingPage, type AntigravityBlockingPageType } from './antigravity-blocking-page.js';
 
 const VIEWPORT_LINES = 40;
 
@@ -133,9 +136,10 @@ export type HookReviewPageType = 'hook review startup' | 'hook review level 1' |
  *  Kimi puts it), or anywhere else / nowhere (`moved`) — Enter then picks a
  *  different row, so that page offers no key at all. */
 export type KimiCacheExpiryPageType = 'kimi cache expiry' | 'kimi cache expiry moved';
-export type StuckPageType = HookReviewPageType | 'cli migration menu' | 'session lock' | KimiCacheExpiryPageType;
+export type StuckPageType = HookReviewPageType | 'cli migration menu' | 'session lock' | KimiCacheExpiryPageType
+  | AntigravityBlockingPageType | 'claude auto mode billing';
 /** CliAdapter.stuckPageFamily: which CLI's blocking pages a screen is read as. */
-export type StuckPageFamily = 'codex-family' | 'kimi';
+export type StuckPageFamily = 'codex-family' | 'kimi' | 'antigravity' | 'claude';
 
 export function isKimiCacheExpiryPage(pageType: string | undefined): pageType is KimiCacheExpiryPageType {
   return pageType === 'kimi cache expiry' || pageType === 'kimi cache expiry moved';
@@ -218,11 +222,18 @@ function isCliMigrationMenu(snapshot: string): boolean {
 
 function isSessionLockScreen(snapshot: string): boolean {
   const rows = activeViewport(snapshot).map(row => row.trim()).filter(Boolean);
+  // Codex 0.164 does not print the owner's PID. Its fork/exit/transcript row
+  // and lowercase retry hint distinguish it from the TraeX lock screen.
+  const instruction = 'Close it there and press R to continue here.';
+  if (rows.at(-2) === instruction
+    && /^🔒\uFE0F?\s+This conversation is open in another app\s+r to retry$/.test(rows.at(-3) ?? '')
+    && /^r retry\s+f fork\s+esc\/\^c\/q exit\s+\^t transcript$/.test(rows.at(-1) ?? '')) return true;
+
   const tail = rows.slice(-4);
   return tail.length === 4
     && /^(?:🔒\uFE0F?\s+)?This conversation is open in another app(?:\s+R to Retry)?$/.test(tail[0]!)
     && /^Owner:\s+PID\s+[1-9]\d*$/.test(tail[1]!)
-    && tail[2] === 'Close it there and press R to continue here.'
+    && tail[2] === instruction
     && footerIs(tail[3]!, SESSION_LOCK_FOOTERS);
 }
 
@@ -233,11 +244,24 @@ function isSessionLockScreen(snapshot: string): boolean {
  *  key. */
 export function classifyStuckPage(snapshot: string, family: StuckPageFamily = 'codex-family'): StuckPageType | undefined {
   if (!snapshot) return undefined;
+  if (family === 'claude') {
+    const rows = activeViewport(snapshot);
+    if (!/^Enter to continue · Esc to cancel$/.test(rows.at(-1)?.trim() ?? '')) return undefined;
+    const region = rows.join('\n').replace(/\s+/g, ' ');
+    return region.includes("We're changing auto mode to no longer charge for classifier requests in Claude Code.")
+      && region.includes("this session isn't eligible because your requests go through")
+      && region.includes("which isn't compatible with this update.")
+      && region.includes('its classifier requests are billed as before.')
+      && region.includes('https://code.claude.com/docs/en/auto-mode-classifier-billing')
+      ? 'claude auto mode billing' : undefined;
+  }
   if (family === 'kimi') {
     const menu = matchKimiCacheExpiryMenu(snapshot);
     if (!menu) return undefined;
     return menu.highlighted === 'compact' ? 'kimi cache expiry' : 'kimi cache expiry moved';
   }
+  // agy's question picker / permission dialog (utils/antigravity-blocking-page.ts).
+  if (family === 'antigravity') return matchAntigravityBlockingPage(snapshot);
   const hookPage = matchHookReviewScreen(snapshot);
   if (hookPage) return hookPage;
   if (isStartupHookReviewScreen(snapshot)) return 'hook review startup';
@@ -272,6 +296,8 @@ export interface StuckDetectorCallbacks {
   onStuck: (elapsedMs: number, matchedLabel?: string) => void;
   /** Optional: return the current terminal snapshot for pattern matching. */
   getSnapshot?: () => string;
+  /** Adapter-family classifier; legacy callers retain Codex-family matching. */
+  matchSnapshot?: (snapshot: string) => string | undefined;
 }
 
 export class StuckDetector {
@@ -335,6 +361,6 @@ export class StuckDetector {
 
   private matchSnapshot(): string | undefined {
     const snap = this.callbacks.getSnapshot?.();
-    return snap ? classifyStuckPage(snap) : undefined;
+    return snap ? (this.callbacks.matchSnapshot ?? classifyStuckPage)(snap) : undefined;
   }
 }

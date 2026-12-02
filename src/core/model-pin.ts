@@ -25,6 +25,8 @@ export function validateModelPin(
   if (!/^[A-Za-z0-9][A-Za-z0-9._:/@+-]*(\[[A-Za-z0-9_.-]+\])?$/.test(input.model) || input.model.length > 64) return '模型名无效（仅支持不含空白的 ASCII 模型 ID，最长 64 字符）';
   if (!botAcceptsLaunchModel(cfg)) return `CLI ${cfg.cliId ?? 'unknown'} / ${cfg.backendType ?? 'default'} 不支持启动模型覆盖`;
   if (input.effort !== undefined && (!isCodexReasoningEffort(input.effort) || !cliModelSupportsReasoningEffort(cfg.cliId, input.model, input.effort, catalog))) return `模型 ${input.model} 不支持推理强度 ${input.effort}`;
+  // Pi restores thinking from the transcript, so a pin cannot enforce it on restart.
+  if (input.effort !== undefined && cfg.cliId === 'pi') return 'Pi 会话恢复时沿用会话自己的推理强度，模型固定仅支持模型。';
   return undefined;
 }
 
@@ -32,9 +34,12 @@ export function samePinModel(a: string | undefined, b: string | undefined): bool
   return !!a && !!b && a.trim().toLowerCase() === b.trim().toLowerCase();
 }
 
-/** Omitted effort keeps only an existing choice for this exact model. */
-export function retainPinEffort(pin: ModelPin, previous: ModelPin | undefined): ModelPin {
-  return pin.effort === undefined && previous?.effort && samePinModel(pin.model, previous.model)
+/** Omitted effort keeps only an existing choice for the same model. Claude
+ * gateway IDs are case-sensitive; other CLIs retain their legacy comparison. */
+export function retainPinEffort(pin: ModelPin, previous: ModelPin | undefined, cliId: CliId | undefined): ModelPin {
+  const sameModel = cliId === 'claude-code'
+    ? pin.model === previous?.model : samePinModel(pin.model, previous?.model);
+  return pin.effort === undefined && previous?.effort && sameModel
     ? { ...pin, effort: previous.effort } : pin;
 }
 
@@ -96,8 +101,9 @@ export function modelPinClearErrorText(body: { error?: string; busySessions?: { 
 }
 
 /** App thread takeover owns its native model; no BotMux source may leak in. */
-export function clearTakeoverModelSources(ds: { session: { model?: string; modelPin?: ModelPin }; spawnModelOverride?: string }): void {
+export function clearTakeoverModelSources(ds: { session: { model?: string; modelPin?: ModelPin }; spawnModelOverride?: string; codexCapacityOverride?: unknown }): void {
   delete ds.session.model;
   delete ds.session.modelPin;
   delete ds.spawnModelOverride;
+  delete ds.codexCapacityOverride;
 }

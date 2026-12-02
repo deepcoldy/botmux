@@ -1,23 +1,23 @@
 import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { setTimeout as realSetTimeout } from 'node:timers';
 import ts from 'typescript';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { resolveCardActionAckTimeoutMs } from '../src/core/card-action-ack.js';
 
-const mocks = vi.hoisted(() => ({
-  config: { session: { dataDir: '' } },
+const mocks = {
   bot: { config: { brand: 'feishu', oncallGroup: { enabled: false, chatIds: ['oc_source'] } } },
   invite: vi.fn(), patch: vi.fn(), reply: vi.fn(), sender: vi.fn(), warn: vi.fn(),
-}));
-vi.mock('../src/config.js', () => ({ config: mocks.config }));
+};
 vi.mock('../src/bot-registry.js', () => ({ getBot: () => mocks.bot }));
-vi.mock('../src/utils/logger.js', () => ({ logger: { warn: mocks.warn, info: vi.fn(), debug: vi.fn(), error: vi.fn() } }));
+vi.mock('../src/utils/logger.js', () => ({ logger: { warn: (...a: any[]) => mocks.warn(...a), info: vi.fn(), debug: vi.fn(), error: vi.fn() } }));
 vi.mock('../src/im/lark/md-card.js', () => ({ omitReplyCardImages: (card: string) => card }));
-vi.mock('../src/im/lark/identity-cache.js', () => ({ resolveSender: mocks.sender }));
+vi.mock('../src/im/lark/identity-cache.js', () => ({ resolveSender: (...a: any[]) => mocks.sender(...a) }));
 vi.mock('../src/im/lark/client.js', () => ({
-  getChatInviteLink: mocks.invite, updateMessage: mocks.patch, replyMessage: mocks.reply, getMessageDetail: vi.fn(),
+  getChatInviteLink: (...a: any[]) => mocks.invite(...a),
+  updateMessage: (...a: any[]) => mocks.patch(...a),
+  replyMessage: (...a: any[]) => mocks.reply(...a),
+  getMessageDetail: vi.fn(),
 }));
 import { handleOncallGroupAction, retryPendingOncallHandoffs } from '../src/im/lark/oncall-group.js';
 import { OncallGroupStore, type OncallGroupSource } from '../src/services/oncall-group-store.js';
@@ -35,7 +35,7 @@ let dispatcher: (data: any, appId: string, handlers: any) => Promise<any>;
 // 非文本断言：执行真实 dispatcher ACK 函数，隔离整个事件模块启动；不检查源码措辞或位置。
 function loadAckDispatcher(): typeof dispatcher {
   const parsed = ts.createSourceFile('event-dispatcher.ts', readFileSync(join(process.cwd(), 'src/im/lark/event-dispatcher.ts'), 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
-  const names = ['handleCardActionAckSafe', 'shapeCardActionResult', 'patchTimedOutCardActionResult', 'serializeRawCardForPatch', 'cardActionMessageId'];
+  const names = ['handleCardActionAckSafe', 'shapeCardActionResult', 'patchTimedOutCardActionResult', 'serializeRawCardForPatch', 'cardActionMessageId', 'cardActionToken', 'cardActionOperatorOpenId', 'delayedUpdateCardFromRaw', 'cardActionPatchErrorDetail'];
   const printer = ts.createPrinter();
   const declarations = names.map(name => {
     const declaration = parsed.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === name);
@@ -55,6 +55,8 @@ function loadAckDispatcher(): typeof dispatcher {
     localeForBot: () => 'zh-CN',
     t: (key: string) => key,
     updateMessage: mocks.patch,
+    updateInteractiveCardByToken: mocks.patch,
+    extractLarkErrorShape: (err: unknown) => ({ message: err instanceof Error ? err.message : String(err) }),
   };
   const proxy = new Proxy(scope, {
     has: (_target, key) => key !== Symbol.unscopables,
@@ -63,7 +65,10 @@ function loadAckDispatcher(): typeof dispatcher {
   return new Function('scope', `with (scope) { ${code}; return handleCardActionAckSafe; }`)(proxy);
 }
 async function until(predicate: () => boolean): Promise<void> {
-  for (let count = 0; count < 200 && !predicate(); count++) await new Promise(resolve => realSetTimeout(resolve, 5));
+  const deadline = performance.now() + 5_000;
+  while (!predicate() && performance.now() < deadline) {
+    await new Promise<void>(resolve => setImmediate(resolve));
+  }
   expect(predicate()).toBe(true);
 }
 function click(): any {
@@ -92,7 +97,7 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
   vi.setSystemTime(new Date('2026-11-01T00:00:00Z'));
   dir = mkdtempSync(join(tmpdir(), 'oncall-join-ack-'));
-  mocks.config.session.dataDir = dir;
+  vi.stubEnv('SESSION_DATA_DIR', dir);
   groups = new OncallGroupStore(dir);
   source = { appId: 'app', sessionId: 'session', chatId: 'oc_source', messageId: 'om_reply', questionId: 'om_question', answer: 'fixture', cardJson: originalCard };
   order = []; visibleCard = originalCard; handlerSettled = false;
@@ -101,7 +106,7 @@ beforeEach(() => {
   mocks.reply.mockReset().mockImplementation(async () => { order.push('REPLY'); return 'om_synthetic'; });
   dispatcher = loadAckDispatcher();
 });
-afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); rmSync(dir, { recursive: true, force: true }); });
+afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); vi.unstubAllEnvs(); rmSync(dir, { recursive: true, force: true }); });
 
 describe('Oncall join callback ACK ordering', () => {
   it('patches a fast existing invitation after ACK so callback completion cannot restore the old button', async () => {
@@ -110,10 +115,9 @@ describe('Oncall join callback ACK ordering', () => {
     expect(result.toast.type).toBe('success');
     expect(order).toEqual(['ACK']);
     await vi.advanceTimersByTimeAsync(0);
-    await until(() => order.includes('PATCH'));
+    await until(() => groups.getRequest(source)?.cardRefreshPending === false);
     expect(order).toEqual(['ACK', 'PATCH']);
     expect(visibleCard).toContain(inviteLink);
-    expect(groups.getRequest(source)?.cardRefreshPending).toBe(false);
     expect(mocks.invite).not.toHaveBeenCalled();
   });
   it('sends the legacy invitation reply after ACK when no card snapshot exists', async () => {

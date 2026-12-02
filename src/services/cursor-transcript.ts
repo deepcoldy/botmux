@@ -68,6 +68,10 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { CodexBridgeEvent } from './codex-transcript.js';
 import type { JsonlCursor } from './jsonl-cursor.js';
+import {
+  BRIDGE_NOTHING_TO_SEND_SENTINEL,
+  BRIDGE_NO_REPLY_SENTINEL_LEGACY,
+} from './bridge-fallback-gate.js';
 import { listProcessOpenFiles } from '../utils/process-open-files.js';
 
 
@@ -176,44 +180,243 @@ function hasToolUse(content: unknown): boolean {
   return content.some(b => b && typeof b === 'object' && (b as any).type === 'tool_use');
 }
 
-const CURSOR_REASONING_LEAK_HEADING_RE = new RegExp([
-  '\\n{2,}\\*\\*(?:',
-  [
-    'Considering',
-    'Thinking',
-    'Planning',
-    'Inspecting',
-    'Exploring',
-    'Reviewing',
-    'Troubleshooting',
-    'Diagnosing',
-    'Evaluating',
-    'Running',
-    'Checking',
-    'Reading',
-    'Understanding',
-    'Analyzing',
-    'Debugging',
-    'Responding',
-  ].join('|'),
-  ')\\b[^*\\n]{0,80}\\*\\*\\n{2,}',
-].join(''));
+const BRIDGE_SENTINEL_LINE_RE = new RegExp(
+  `^(?:${BRIDGE_NOTHING_TO_SEND_SENTINEL}|${BRIDGE_NO_REPLY_SENTINEL_LEGACY})$`,
+);
 
-function stripCursorReasoningLeak(text: string): string {
-  // Cursor's mirror can append the model's internal planning/debug summary to
-  // the same text-only assistant line that otherwise represents the final user
-  // reply. The leak starts with a bold English activity heading after a blank
-  // paragraph, e.g. "**Considering user response**".
-  const marker = CURSOR_REASONING_LEAK_HEADING_RE.exec(text);
-  if (!marker || marker.index <= 0) return text;
-  return text.slice(0, marker.index).trimEnd();
+/**
+ * Fixed heading vocabulary for reasoning-summary blocks. The first 16 words
+ * are the original stripper's observed Cursor activity headings; the extra
+ * six are the open-ended Gemini labels captured in the 2026-12 incident
+ * (Delivering / Examining / Processing / Discovered / Acquiring / Final).
+ *
+ * Heading matching is intentionally a finite observed set rather than an
+ * open-ended English-title regex: generic answer sections ("**Task
+ * Summary**", "**Next Steps**", "**Key Findings**", "**Deployment
+ * Complete**") are textually isomorphic to mirror headings, and the bridge's
+ * fail-open delivery contract must not swallow a real reply. The body gate
+ * below still has to match, so a known heading with generic prose stays
+ * fail-open.
+ */
+const REASONING_KNOWN_HEADING_WORDS = [
+  'Considering', 'Thinking', 'Planning', 'Inspecting', 'Exploring',
+  'Reviewing', 'Troubleshooting', 'Diagnosing', 'Evaluating', 'Running',
+  'Checking', 'Reading', 'Understanding', 'Analyzing', 'Debugging',
+  'Responding',
+];
+
+/** Rule 1 (sentinel-prefixed block): the 16 classic words plus the observed
+ *  Gemini incident labels. Matched against `raw.trimEnd()` so leading
+ *  indentation never matches; the trailing `[^*\n]{0,80}` mirrors the
+ *  original heading shape (e.g. "**Delivering Final Adaptation**"). */
+const REASONING_SENTINEL_HEADING_RE = new RegExp(
+  `^\\*\\*(?:${[
+    ...REASONING_KNOWN_HEADING_WORDS,
+    'Delivering', 'Examining', 'Processing', 'Discovered', 'Acquiring', 'Final',
+  ].join('|')})\\b[^*\\n]{0,80}\\*\\*$`,
+);
+
+/**
+ * Rule 2 (a reasoning summary appended after a real reply) only accepts the
+ * original 16-word activity-heading vocabulary. Open-ended English gerund
+ * headings are common as ordinary answer sections ("**Writing
+ * Documentation**", "**Updating the Configuration**"), so the sentinel-prefixed
+ * path (rule 1) uses the slightly larger observed set
+ * (`REASONING_SENTINEL_HEADING_RE`) but never an open-ended title regex.
+ * Case-sensitive, matching the released regex; matched against
+ * `raw.trimEnd()` so leading indentation never matches.
+ */
+const REASONING_REPLY_HEADING_RE = new RegExp(
+  `^\\*\\*(?:${REASONING_KNOWN_HEADING_WORDS.join('|')})\\b[^*\\n]{0,80}\\*\\*$`,
+);
+
+/**
+ * Body evidence for the Cursor/Gemini reasoning mirror. Every first-person
+ * branch is restricted to narration about the agent's OWN inspection,
+ * reasoning or discovery. Generic task-execution / delivery / plan sentences
+ * ("I'm updating the service now", "I've confirmed the release",
+ * "I'll update the configuration", "Let me verify the deployment") are normal
+ * user-facing status prose and must not satisfy the gate. The meta frames in
+ * `INTERNAL_REASONING_BODY_RE` ("My latest progress ...", "This paragraph is
+ * internal reasoning ...") are the strongest mirror signal and stay as-is.
+ */
+const REASONING_BODY_ING =
+  '(?:reviewing|checking|reflecting|investigating|analyzing|analysing|looking|monitoring|waiting|noting|reading|scanning|examining|tracking|debugging|evaluating|planning|considering|thinking|exploring|summarizing|summarising|clarifying|pinpointing|inspecting|gathering|comparing|assessing|observing|validating|focusing|trying|continuing|rechecking|acknowledging|locating|finding|identifying|diagnosing|troubleshooting|responding|formulating|refining|digging)';
+
+const REASONING_BODY_PAST =
+  '(?:identified|unearthed|spotted|found|noticed|discovered|captured|gathered|received|located|isolated|reproduced|narrowed|pinned|determined|concluded|decided)';
+
+const REASONING_BODY_BASE =
+  '(?:check|look|inspect|review|dig|read|examine|investigate|analyze|analyse|recheck|trace|locate|find|search|grep|ensure|make sure|double-check|note|report|reply|respond|acknowledge|summarize|summarise|proceed|continue|wait|keep|skip)';
+
+/** Positive internal-narration guard for Cursor/Gemini thought-summary bodies
+ *  so normal English documentation ("Install the CLI with bun.", "I have just
+ *  used bun for this guide.") is never stripped even under a bold heading. */
+const INTERNAL_REASONING_BODY_RE = new RegExp([
+  '^(?:(?:Okay|Alright|Hmm|Wait|Whoa|Wow|Now|Next|First|Finally|Great|Good|Actually|So|Well),\\s*)?',
+  '(?:',
+  [
+    `I(?:['’]m|\\s+am)\\s+(?:(?:now|currently|just|still|also|about\\s+to)\\s+)?${REASONING_BODY_ING}\\b`,
+    `I(?:['’]ve|\\s+have)\\s+(?:(?:just|already|successfully|now)\\s+)?${REASONING_BODY_PAST}\\b`,
+    `I(?:['’]ll|\\s+will|\\s+need\\s+to|\\s+should|\\s+can\\s+now|\\s+just\\s+need\\s+to)\\s+${REASONING_BODY_BASE}\\b`,
+    `Let\\s+me\\s+${REASONING_BODY_BASE}\\b`,
+    `My\\s+(?:latest\\s+progress|analysis|current\\s+(?:focus|goal|plan|step)|next\\s+step|goal|plan)\\s+(?:has|is|aims|was|will)\\b`,
+    `The\\s+user(?:['’]s\\s+(?:question|request|message|prompt)|\\s+(?:asked|wants|requested|replied|mentioned|is\\s+asking))\\b`,
+    `This\\s+(?:paragraph\\s+is\\s+internal\\s+reasoning|finding\\s+appears\\s+to\\s+be|task\\s+(?:is|has|was))\\b`,
+  ].join('|'),
+  ')',
+].join(''), 'i');
+
+interface IndexedLine {
+  start: number;
+  raw: string;
+  trimmed: string;
 }
 
-function eventFromLine(path: string, lineStart: number, obj: any, timestampMs: number): CodexBridgeEvent | undefined {
+function splitIndexedLines(text: string): IndexedLine[] {
+  const result: IndexedLine[] = [];
+  let start = 0;
+  for (let i = 0; i <= text.length; i++) {
+    if (i === text.length || text.charCodeAt(i) === 10 /* \n */) {
+      const end = i > start && text.charCodeAt(i - 1) === 13 /* \r */ ? i - 1 : i;
+      const raw = text.slice(start, end);
+      result.push({ start, raw, trimmed: raw.trim() });
+      start = i + 1;
+    }
+  }
+  return result;
+}
+
+function stripCursorReasoningLeak(text: string, adoptMode = false): string {
+  // `adoptMode` is the terminal `/adopt` contract: an adopted Cursor CLI is
+  // botmux-unaware, so a literal leading BOTMUX_NOTHING_TO_SEND is ordinary
+  // content (bridge-fallback-gate preserves sentinel text verbatim in adopt)
+  // and must NOT be read as a silence signal. Rule 1 — the sentinel-prefixed
+  // leak strip — is therefore disabled under adopt; rule 2 (reasoning suffix
+  // after a real reply) still applies.
+  // Cursor's mirror can append the model's internal planning/debug summary to
+  // the same text-only assistant line that otherwise represents the final user
+  // reply (or the standalone BOTMUX_NOTHING_TO_SEND silence sentinel). Single
+  // O(n) pass over lines tracks code-fence state and sentinel-only prefixes so
+  // adversarial long inputs, indented code blocks, or fenced Markdown examples
+  // never trigger O(n^2) backtracking or false positives.
+  const lines = splitIndexedLines(text);
+  const n = lines.length;
+  if (n < 2) return text;
+
+  // Precompute the next non-empty line index after each line in O(n).
+  const nextNonEmpty = new Int32Array(n).fill(-1);
+  let nextIdx = -1;
+  for (let i = n - 1; i >= 0; i--) {
+    nextNonEmpty[i] = nextIdx;
+    if (lines[i].trimmed.length > 0) nextIdx = i;
+  }
+
+  let inFence = false;
+  let fenceChar = '';
+  let fenceLen = 0;
+  let seenContent = false;
+  let onlySentinelsSoFar = true;
+  let blankBefore = 0;
+
+  for (let i = 0; i < n; i++) {
+    const { raw, trimmed, start } = lines[i];
+
+    // Track CommonMark fenced code blocks so Markdown examples inside code
+    // fences are never truncated.
+    const fenceMatch = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(raw);
+    if (fenceMatch) {
+      const ch = fenceMatch[1][0];
+      const len = fenceMatch[1].length;
+      if (!inFence) {
+        inFence = true;
+        fenceChar = ch;
+        fenceLen = len;
+      } else if (ch === fenceChar && len >= fenceLen && /^[ \t]*$/.test(raw.slice(fenceMatch[0].length))) {
+        inFence = false;
+      }
+      seenContent = true;
+      onlySentinelsSoFar = false;
+      blankBefore = 0;
+      continue;
+    }
+
+    if (inFence) continue;
+
+    if (trimmed.length === 0) {
+      blankBefore++;
+      continue;
+    }
+
+    if (seenContent) {
+      const bodyIdx = nextNonEmpty[i];
+      if (bodyIdx > i) {
+        const blankAfter = bodyIdx - i - 1;
+        const heading = raw.trimEnd();
+        const bodyRaw = lines[bodyIdx].raw;
+        // Skip Markdown indented code blocks (4+ spaces or leading tab) as body.
+        if (/^(?: {4}|\t)/.test(bodyRaw)) {
+          seenContent = true;
+          if (!BRIDGE_SENTINEL_LINE_RE.test(trimmed)) onlySentinelsSoFar = false;
+          blankBefore = 0;
+          continue;
+        }
+        const bodyTrimmed = lines[bodyIdx].trimmed;
+
+        // 1) Sentinel-prefixed Cursor/Gemini reasoning leak (supports 1-block \n\n,
+        //    2-block \n, and 3-block [sentinel, heading, body] joins). The heading
+        //    must be one of the observed mirror labels (finite set, not an
+        //    open-ended title regex) and the body must match the tightened
+        //    internal-narration gate; anything unproven stays fail-open so a
+        //    real status/plan/conclusion reply after a sentinel is not silenced.
+        //    Disabled in adopt mode: there the leading sentinel is content, not
+        //    a silence signal (see stripCursorReasoningLeak's adoptMode note).
+        if (!adoptMode && onlySentinelsSoFar && REASONING_SENTINEL_HEADING_RE.test(heading) && INTERNAL_REASONING_BODY_RE.test(bodyTrimmed)) {
+          return text.slice(0, start).trimEnd();
+        }
+
+        // 2) Normal reply followed by a paragraph-separated reasoning summary
+        //    whose heading uses the fixed known activity vocabulary (the
+        //    released conservative set) plus the tightened internal-narration
+        //    body gate. Open-ended gerund headings in ordinary answer sections
+        //    are deliberately not matched here.
+        if (blankBefore >= 1 && blankAfter >= 1 && REASONING_REPLY_HEADING_RE.test(heading) && INTERNAL_REASONING_BODY_RE.test(bodyTrimmed)) {
+          return text.slice(0, start).trimEnd();
+        }
+      }
+    }
+
+    seenContent = true;
+    if (!BRIDGE_SENTINEL_LINE_RE.test(trimmed)) onlySentinelsSoFar = false;
+    blankBefore = 0;
+  }
+
+  return text;
+}
+
+const CURSOR_USER_QUERY_OPEN = '<user_query>';
+const CURSOR_USER_QUERY_CLOSE = '</user_query>';
+
+/** Unwrap cursor-agent's outer `<user_query>\n...\n</user_query>` envelope on
+ *  user transcript records, preserving any literal inner tags via lastIndexOf. */
+export function unwrapCursorUserInput(content: string): string {
+  if (!content.startsWith(CURSOR_USER_QUERY_OPEN)) return content;
+  const afterOpen = CURSOR_USER_QUERY_OPEN.length;
+  const innerStart = content.charCodeAt(afterOpen) === 10 /* \n */ ? afterOpen + 1 : afterOpen;
+  const closeAt = content.lastIndexOf(CURSOR_USER_QUERY_CLOSE);
+  if (closeAt < innerStart) return content;
+  const trailing = content.slice(closeAt + CURSOR_USER_QUERY_CLOSE.length).trim();
+  if (trailing.length > 0) return content;
+  const innerEnd = closeAt > innerStart && content.charCodeAt(closeAt - 1) === 10 ? closeAt - 1 : closeAt;
+  return content.slice(innerStart, innerEnd);
+}
+
+function eventFromLine(path: string, lineStart: number, obj: any, timestampMs: number, adoptMode = false): CodexBridgeEvent | undefined {
   const role = obj?.role ?? obj?.message?.role;
   const content = obj?.message?.content;
   if (role === 'user') {
-    const t = joinTextBlocks(content);
+    const raw = joinTextBlocks(content);
+    const t = unwrapCursorUserInput(raw);
     if (!t) return undefined;
     return { uuid: `${path}:${lineStart}`, timestampMs, kind: 'user', text: t };
   }
@@ -221,7 +424,7 @@ function eventFromLine(path: string, lineStart: number, obj: any, timestampMs: n
     // A turn ends with a text-only assistant line; any line carrying a
     // tool_use block is an intermediate step and must not be forwarded.
     if (hasToolUse(content)) return undefined;
-    const t = stripCursorReasoningLeak(joinTextBlocks(content));
+    const t = stripCursorReasoningLeak(joinTextBlocks(content), adoptMode);
     if (!t) return undefined;
     return { uuid: `${path}:${lineStart}`, timestampMs, kind: 'assistant_final', text: t };
   }
@@ -268,7 +471,7 @@ interface CursorWindowScan {
  *  the original bytes, so `Buffer.byteLength(line)` arithmetic would push
  *  every later offset off the real line boundaries. Such a leading fragment
  *  simply fails JSON.parse here and costs nothing else. */
-function scanCursorWindow(path: string, data: Buffer, base: number, emit: boolean): CursorWindowScan {
+function scanCursorWindow(path: string, data: Buffer, base: number, emit: boolean, adoptMode = false): CursorWindowScan {
   const events: CodexBridgeEvent[] = [];
   let footerRunStart: number | undefined;
   let segStart = 0;
@@ -287,7 +490,7 @@ function scanCursorWindow(path: string, data: Buffer, base: number, emit: boolea
           // wall-clock. Combined with byte-offset baselining at attach, this
           // keeps the CodexBridgeQueue freshness gates happy without a real
           // timestamp.
-          const ev = eventFromLine(path, lineStart, obj, Date.now());
+          const ev = eventFromLine(path, lineStart, obj, Date.now(), adoptMode);
           if (ev) events.push(ev);
         }
       }
@@ -321,7 +524,15 @@ function openRegularFile(path: string): { fd: number; size: number } | null {
  *  cost is re-reading the ~40-300 byte footer on each poll; it re-parses to
  *  zero events, so nothing duplicates. A message line after the footer ends
  *  the run, so the frontier still only moves forward. */
-export function drainCursorTranscript(path: string, fromOffset: number): CursorDrainResult {
+export function drainCursorTranscript(
+  path: string,
+  fromOffset: number,
+  opts: { adoptMode?: boolean } = {},
+): CursorDrainResult {
+  // Adopt sessions preserve the sentinel as ordinary content (see
+  // stripCursorReasoningLeak); the adapter spec and the adopt attach preamble
+  // pass adoptMode=true. Spawned sessions default to the sentinel contract.
+  const adoptMode = opts.adoptMode === true;
   // Missing / unreadable / not a regular file: keep the offset. Shrunk below
   // it: hold — Cursor's mirror can briefly disappear or shrink while it
   // rewrites, and replaying the full history would pollute attribution state
@@ -345,7 +556,7 @@ export function drainCursorTranscript(path: string, fromOffset: number): CursorD
   }
   // Line offsets keep synthetic uuids stable across re-drains (message lines
   // are append-only; only the footer moves).
-  const scan = scanCursorWindow(path, data, fromOffset, true);
+  const scan = scanCursorWindow(path, data, fromOffset, true, adoptMode);
   const { events } = scan;
   let footerRunStart = scan.footerRunStart;
   let newOffset = scan.completeEnd;
@@ -364,7 +575,7 @@ export function drainCursorTranscript(path: string, fromOffset: number): CursorD
       footerRunStart ??= scan.completeEnd;
     } else {
       footerRunStart = undefined;
-      const ev = eventFromLine(path, scan.completeEnd, obj, Date.now());
+      const ev = eventFromLine(path, scan.completeEnd, obj, Date.now(), adoptMode);
       if (ev) events.push(ev);
       newOffset = fromOffset + data.length;
     }

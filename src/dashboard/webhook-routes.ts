@@ -3,6 +3,9 @@ import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto
 import { connectorPayloadTrustBlocker, getConnector, listConnectors, type ConnectorDefinition } from '../services/connector-store.js';
 import { getWebhookSecret } from '../services/webhook-key.js';
 import type { TriggerRequest, TriggerResponse } from '../services/trigger-types.js';
+import { hasTriggerIdentityClaim } from '../services/trigger-types.js';
+import { isPlatformTunnelPeer } from '../platform/tunnel-peers.js';
+import { userWebhookPrefix, webhookAssertionHeader, webhookCredentialProofHeader, verifyWebhookUserProof } from '../platform/webhook-user.js';
 import {
   appendTriggerLog,
   pruneTriggerLogsByConnectorRetention,
@@ -215,25 +218,29 @@ function parsePayload(rawBody: Buffer): { payload: unknown; rawText: string } {
 function pickAllowedHeaders(req: IncomingMessage, allowlist: string[]): Record<string, string> {
   const out: Record<string, string> = {};
   for (const h of allowlist) {
+    if (h.toLowerCase() === 'rpc-persist-jwt-token') continue;
     const v = headerValue(req, h);
     if (typeof v === 'string') out[h.toLowerCase()] = v;
   }
   return out;
 }
 
-/** Resolve the connector-owned topic seed once at the trusted webhook edge.
+/** Resolve connector-owned presentation once at the trusted webhook edge.
  * The request body can never override this presentation setting. */
 export function connectorTriggerPresentation(
   connector: ConnectorDefinition,
 ): TriggerRequest['presentation'] | undefined {
+  const presentation: TriggerRequest['presentation'] = connector.hideThinking === true && connector.target.kind === 'turn'
+    ? { thinking: 'hidden' }
+    : undefined;
   const mode = connector.topicMessage?.mode ?? 'default';
-  if (mode === 'none') return { topicMessage: null };
-  if (mode !== 'custom') return undefined;
+  if (mode === 'none') return { ...presentation, topicMessage: null };
+  if (mode !== 'custom') return presentation;
   const text = connector.topicMessage?.text?.trim();
-  if (!text) return undefined;
+  if (!text) return presentation;
   const source = connector.promptEnvelope.sourceName || connector.name;
   const resolved = text.replaceAll('{source}', source);
-  return { topicMessage: Array.from(resolved).slice(0, 200).join('') };
+  return { ...presentation, topicMessage: Array.from(resolved).slice(0, 200).join('') };
 }
 
 interface ConnectorMentionIdentityDeps {
@@ -277,9 +284,10 @@ export async function resolveConnectorTriggerPresentation(
   payload: unknown,
   resolveMentions: ResolveConnectorMentionIdentities = defaultResolveMentionIdentities,
 ): Promise<TriggerRequest['presentation'] | undefined> {
-  if (connector.topicMessage?.mode !== 'template') return connectorTriggerPresentation(connector);
+  const presentation = connectorTriggerPresentation(connector);
+  if (connector.topicMessage?.mode !== 'template') return presentation;
   const topicMessage = await renderConnectorTopicTemplate(connector, payload, resolveMentions);
-  return topicMessage ? { topicMessage } : undefined;
+  return topicMessage ? { ...presentation, topicMessage } : presentation;
 }
 
 /** Headers accepted as an inbound idempotency key, in priority order.
@@ -489,8 +497,29 @@ async function handleWebhookRouteImpl(
   // Second path segment (optional) carries the bearer token for `token` mode:
   //   /webhook/<connectorId>            → token via query / Authorization header
   //   /webhook/<connectorId>/<token>    → token baked into the URL (default)
+  const userRoute = url.pathname.startsWith(userWebhookPrefix + '/');
+  const target = userRoute ? req.url?.slice(userWebhookPrefix.length) : undefined;
+  if (userRoute) {
+    if (req.method !== 'POST' || !req.url?.startsWith(userWebhookPrefix + '/webhook/') || !target || !isPlatformTunnelPeer(req.socket)) {
+      jsonRes(res, 403, { ok: false, errorCode: 'actor_not_allowed', error: 'user webhook requires the authenticated platform tunnel' });
+      return true;
+    }
+    url = new URL(target, 'http://localhost');
+  }
   const m = url.pathname.match(/^\/webhook\/([^/]+)(?:\/([^/]+))?$/);
   if (!m) return false;
+  const assertion = req.headers[webhookAssertionHeader];
+  // Neither the assertion nor an accidentally supplied user JWT belongs in
+  // the audit log or a connector's prompt header allowlist.
+  delete req.headers[webhookAssertionHeader];
+  delete req.headers[webhookCredentialProofHeader];
+  const optIn = req.method === 'POST' && req.headers['x-botmux-webhook-user-auth'] === 'v1';
+  if (((userRoute || optIn) && req.headers['rpc-persist-jwt-token'] !== undefined)
+    || (!userRoute && assertion !== undefined)) {
+    jsonRes(res, 401, { ok: false, errorCode: 'invalid_signature', error: 'submit the user JWT through the platform' });
+    return true;
+  }
+  if (userRoute) delete req.headers['x-botmux-webhook-user-auth'];
   pruneExpiredWebhookLogs();
   const createdAt = new Date().toISOString();
   const startedAtMs = Date.now();
@@ -658,7 +687,29 @@ async function handleWebhookRouteImpl(
     requestId = nonce;
   }
 
+  if (hasTriggerIdentityClaim(parsed.payload)) {
+    fail(403, 'actor_not_allowed', 'actor and runAs require the local Dashboard administrator token');
+    return true;
+  }
+
   const responseOptions = parseTriggerResponseOptions(req, url);
+  let webhookUser: { email: string; credentialProof?: string } | undefined;
+  if (userRoute && target) {
+    const person = verifyWebhookUserProof(assertion, target, req.headers, rawBody);
+    if (!person) {
+      fail(401, 'invalid_signature', 'invalid webhook user assertion');
+      return true;
+    }
+    if (!claimNonce('platform-webhook-user/v1', person.nonce, person.expiresAt - Math.floor(Date.now() / 1000))) {
+      fail(409, 'replay', 'webhook user assertion already consumed');
+      return true;
+    }
+    if (connector.target.kind !== 'turn' || connector.target.mode === 'new-group' || url.searchParams.get('durable') === '1') {
+      fail(400, 'bad_request', 'user webhooks require a turn in an existing chat');
+      return true;
+    }
+    webhookUser = { email: person.email, credentialProof: person.credential && typeof assertion === 'string' ? assertion : undefined };
+  }
 
   // ── Inbound idempotency (duplicate-delivery suppression) ──
   // Ordering matters in three ways:
@@ -713,7 +764,7 @@ async function handleWebhookRouteImpl(
     // pass either returns, becomes `first`, or the owner reservation's deadline
     // has passed and the slot is reclaimed.
     for (;;) {
-      idempotency = inspectWebhookIdempotency(connector.id, idempotencyKey, rawBody);
+      idempotency = inspectWebhookIdempotency(connector.id, idempotencyKey, rawBody, Date.now(), webhookUser?.email);
       if (idempotency.kind !== 'in_flight') break;
       // Tie the wait to THIS request's lifetime: if our client hangs up we stop
       // holding a resolver on the owner's entry. This cancels only our own waiter —
@@ -784,7 +835,9 @@ async function handleWebhookRouteImpl(
    *  at-least-once sender's retry can still run an event that never happened. */
   const dispatchWithIdempotency = async (trigger: TriggerRequest) => {
     try {
-      const result = await dispatchTriggerRequest(trigger, deps, auditMeta());
+      // Only the verified path can select the person. Event bytes keep the
+      // ordinary external-event envelope even for a user-bound turn.
+      const result = await dispatchTriggerRequest(trigger, deps, auditMeta(), webhookUser);
       if (idempotency.kind === 'first') {
         guard.release = undefined;
         settleWebhookIdempotency(

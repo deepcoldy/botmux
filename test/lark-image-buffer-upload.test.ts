@@ -1,15 +1,23 @@
 import { describe, expect, it, vi } from 'vitest';
 
-const mocks = vi.hoisted(() => ({
-  file: vi.fn(async (_request: { data: { file_type: string; file_name: string; file: Buffer } }) => ({ file_key: 'file_reply' })),
+const mocks = {
+  sent: [] as Buffer[],
+  file: vi.fn(async (request: { data: { file_type: string; file_name: string; file: AsyncIterable<Buffer> } }) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request.data.file) chunks.push(chunk);
+    mocks.sent.push(Buffer.concat(chunks));
+    return { file_key: 'file_reply' };
+  }),
   create: vi.fn(async () => ({ image_key: 'img_v3_uploaded' })),
-}));
+};
 
 vi.mock('../src/bot-registry.js', () => ({
   getBot: () => ({ config: { apiOnly: false } }),
-  getBotUploadClient: () => ({ im: { v1: { image: { create: mocks.create }, file: { create: mocks.file } } } }),
+  getBotUploadClient: () => ({ im: { v1: { image: { create: (...a: any[]) => mocks.create(...a) }, file: { create: (...a: any[]) => mocks.file(...a) } } } }),
   getBotClient: vi.fn(), getAllBots: () => [], loadBotConfigs: () => [],
   formatLarkError: (value: unknown) => String(value),
+  LarkTransportDisabledError: class LarkTransportDisabledError extends Error {},
+  LARK_REQUEST_TIMEOUT_MS: 10_000,
 }));
 
 import { uploadFile, uploadImage } from '../src/im/lark/client.js';
@@ -31,5 +39,6 @@ it('uploads the full in-memory Markdown answer with its filename and stream type
   expect(mocks.file).toHaveBeenCalledTimes(1);
   const { file, ...metadata } = mocks.file.mock.calls[0]![0].data;
   expect(metadata).toEqual({ file_type: 'stream', file_name: 'reply.md' });
-  expect(file.equals(Buffer.from(answer))).toBe(true);
+  expect(file).toHaveProperty('path', expect.stringMatching(/reply\.md$/));
+  expect(mocks.sent[0]!.equals(Buffer.from(answer))).toBe(true);
 });

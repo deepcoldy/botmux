@@ -1,8 +1,9 @@
 import { describe, it, expect } from 'vitest';
 import { buildBotWorkerEnv, buildSessionChildEnv, botInjectedEnv, inheritBotEnv, normalizeEnvPolicy } from '../src/core/env-policy.js';
 import { applySessionOwnerEnv } from '../src/utils/child-env.js';
+import { wecomManagedCoreEnvironment } from '../src/im/wecom/config/managed-core-env.js';
 import { envPolicyId, envPolicyRequiresColdStart, readEnvPolicyStamp, writeEnvPolicyStamp } from '../src/services/env-policy-stamp.js';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ProtectedMcpWorkerPolicy } from '../src/core/protected-mcp-capabilities.js';
@@ -79,12 +80,83 @@ describe('per-bot environment policy', () => {
     const child = buildSessionChildEnv(worker, { mode: 'strict' });
     for (const key of Object.keys(base)) expect(key in child, key).toBe(false);
   });
+  it('keeps the whole core-only configuration in a strict worker, so it re-synthesizes its daemon bot', () => {
+    // The worker reloads bot configs itself; under BOTMUX_CORE_ONLY=1 that is
+    // the synthetic bot built from these keys, which must match the daemon's.
+    const coreEnv: NodeJS.ProcessEnv = {
+      ...wecomManagedCoreEnvironment({
+        managedCore: { botId: 'local_wecom_fixture', cli: 'codex', backend: 'pty', workingDirectory: '/test/work', port: 19997, stateDir: '/test/core', model: 'fixture-model' },
+      }, { HOME: '/test/home', PATH: '/usr/bin' }),
+      BOTMUX_CORE_CODEX_AUTH_SYNC: 'isolated',
+    };
+    const worker = buildBotWorkerEnv(coreEnv, { mode: 'strict' });
+    const coreKeys = Object.keys(coreEnv).filter(key => /^BOTMUX_(CORE_|API_)/.test(key));
+    expect(coreKeys).toContain('BOTMUX_CORE_CODEX_AUTH_SYNC');
+    for (const key of coreKeys) expect(worker[key], key).toBe(coreEnv[key]);
+  });
   it('keeps the fenced-run marker through strict worker, CLI and backend boundaries', () => {
     const worker = buildBotWorkerEnv({ ...host, BOTMUX_FENCED_RUN: '1' }, strict);
     const child = buildSessionChildEnv(worker, strict);
     const pane = inheritBotEnv(child, { mode: 'strict' });
     for (const [name, env] of Object.entries({ worker, child, pane })) expect(env.BOTMUX_FENCED_RUN, name).toBe('1');
     expect('BOTMUX_FENCED_RUN' in buildSessionChildEnv(buildBotWorkerEnv(host, strict), strict)).toBe(false);
+  });
+  it('retains the frozen TraeX snapshot, helper and ownership identity under strict policy', () => {
+    const runtime = {
+      BOTMUX_TRAEX_SNAPSHOT_DIR: '/snapshots/combo-a',
+      TRAEX_CODE_MODE_HOST_PATH: '/snapshots/combo-a/traex-code-mode-host',
+      BOTMUX_TRAEX_OCCUPANT_ID: 'occupant-a',
+      BOTMUX_TRAEX_DOMAIN_KEY: 'domain-a',
+    };
+    const worker = buildBotWorkerEnv({ ...host, ...runtime }, strict);
+    const child = buildSessionChildEnv(worker, strict);
+    for (const [key, value] of Object.entries(runtime)) {
+      expect(worker[key], `worker ${key}`).toBe(value);
+      expect(child[key], `child ${key}`).toBe(value);
+    }
+  });
+  it.each([
+    { mode: 'strict' as const, socketRoot: '/test/private-tmux' },
+    { mode: 'strict' as const, socketRoot: undefined },
+    { mode: 'inherit' as const, socketRoot: '/test/private-tmux' },
+    { mode: 'inherit' as const, socketRoot: undefined },
+  ])('keeps the host tmux socket root on $mode workers without adding a CLI grant ($socketRoot)', ({ mode, socketRoot }) => {
+    const base = { ...host, ...(socketRoot !== undefined ? { TMUX_TMPDIR: socketRoot } : {}) };
+    const before = { ...base };
+    const worker = buildBotWorkerEnv(base, { mode });
+    expect(worker.TMUX_TMPDIR).toBe(socketRoot);
+    const child = buildSessionChildEnv(worker, { mode });
+    expect(child.TMUX_TMPDIR).toBe(mode === 'strict' ? undefined : socketRoot);
+    if (socketRoot === undefined) expect(Object.hasOwn(worker, 'TMUX_TMPDIR')).toBe(false);
+    expect(base).toEqual(before);
+  });
+  it('pins a relative tmux socket root only at the strict daemon/worker boundary', () => {
+    const controlCwd = mkdtempSync(join(tmpdir(), 'worker-root-'));
+    const relativeRoot = join(controlCwd, 'rel');
+    mkdirSync(relativeRoot);
+    const absoluteRoot = realpathSync(relativeRoot);
+    const base = { ...host, TMUX_TMPDIR: 'rel' };
+    const before = { ...base };
+    const redaction: ProtectedMcpWorkerPolicy = {
+      capabilities: [], protectedHomePaths: [], redactEnv: ['TMUX_TMPDIR'],
+    };
+    try {
+      const worker = buildBotWorkerEnv(base, strict, undefined, controlCwd);
+      expect(worker.TMUX_TMPDIR).toBe(absoluteRoot);
+      expect(buildSessionChildEnv(worker, strict).TMUX_TMPDIR).toBeUndefined();
+      // A missing relative path resolves to the same /tmp fallback as tmux.
+      expect(buildBotWorkerEnv({ TMUX_TMPDIR: 'missing' }, strict, undefined, controlCwd).TMUX_TMPDIR).toBe('/tmp');
+      // Path normalization must not resurrect a protected value.
+      expect(buildBotWorkerEnv(base, strict, redaction, controlCwd).TMUX_TMPDIR).toBeUndefined();
+      // Historical inheritance is unchanged for the worker and the CLI.
+      const inherited = buildBotWorkerEnv(base, { mode: 'inherit' }, undefined, controlCwd);
+      expect(inherited.TMUX_TMPDIR).toBe('rel');
+      expect(buildSessionChildEnv(inherited, { mode: 'inherit' }).TMUX_TMPDIR).toBe('rel');
+      expect(buildBotWorkerEnv({ TMUX_TMPDIR: 'missing' }, { mode: 'inherit' }, undefined, controlCwd).TMUX_TMPDIR).toBe('missing');
+      expect(base).toEqual(before);
+    } finally {
+      rmSync(controlCwd, { recursive: true, force: true });
+    }
   });
   it('preserves per-session homes and workflows after trusted injection', () => {
     const env = buildSessionChildEnv({ ...host, CODEX_HOME: '/test/bot/codex', BOTMUX_WORKFLOW: '1', BOTMUX_GOAL_PATH: '/test/goal', SESSION_DATA_DIR: '/test/data' }, strict);

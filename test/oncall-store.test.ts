@@ -18,10 +18,11 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
   return { Client: FakeClient };
 });
 
+import * as registry from '../src/bot-registry.js';
+import * as store from '../src/services/oncall-store.js';
+
 async function freshModules() {
-  vi.resetModules();
-  const registry = await import('../src/bot-registry.js');
-  const store = await import('../src/services/oncall-store.js');
+  registry.__testOnly_resetBotRegistry();
   return { registry, store };
 }
 
@@ -29,15 +30,17 @@ describe('default-oncall store persistence', () => {
   let configPath: string;
 
   beforeEach(() => {
+    registry.__testOnly_resetBotRegistry();
     vi.useFakeTimers();
     const dir = mkdtempSync(join(tmpdir(), 'botmux-oncall-store-'));
     configPath = join(dir, 'bots.json');
-    process.env.BOTS_CONFIG = configPath;
+    vi.stubEnv('BOTS_CONFIG', configPath);
   });
 
   afterEach(() => {
+    registry.__testOnly_resetBotRegistry();
     vi.useRealTimers();
-    delete process.env.BOTS_CONFIG;
+    vi.unstubAllEnvs();
   });
 
   function writeConfig(entry: Record<string, unknown> = {}) {

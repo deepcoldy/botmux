@@ -9,6 +9,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { limitModelOptions } from '../src/core/model-value-pattern.js';
 import { validateCodexServiceTier } from '../src/services/codex-service-tier-catalog.js';
 import { resolveEffectiveFeedbackPolicy, type FeedbackPolicyLayer } from '../src/services/feedback-policy-resolver.js';
 
@@ -54,8 +55,70 @@ async function freshModules() {
   const store = await import('../src/services/bot-config-store.js');
   const pinStreamingCardChange = await import('../src/services/pin-streaming-card-change.js');
   const sessionGroups = await import('../src/services/session-groups-store.js');
-  return { registry, store, pinStreamingCardChange, sessionGroups };
+  const awaySummaryFocusRevocation = await import('../src/services/away-summary-focus-revocation.js');
+  return { registry, store, pinStreamingCardChange, sessionGroups, awaySummaryFocusRevocation };
 }
+
+it('loads safe gateway model IDs and preserves the configured order', async () => {
+  const { registry } = await freshModules();
+  const additional = Array.from({ length: 50 }, (_, i) => `gateway/model-${i}`);
+  const [config] = registry.parseBotConfigsFromText(JSON.stringify([{
+    larkAppId: 'app_custom_models', larkAppSecret: 'secret', cliId: 'claude-code',
+    customModels: [' gateway/model_v2:1.0 ', 'gateway/model_v2:1.0', 'Gateway/model_v2:1.0', 'two-2', '', 'two words',
+      'newline\n', 'command;separator', '../relative', 'x'.repeat(65), 1, ...additional],
+  }]));
+  expect(config.customModels).toEqual(['gateway/model_v2:1.0', 'Gateway/model_v2:1.0', 'two-2', ...additional.slice(0, 47)]);
+});
+
+it('enables customModelsOnly only for a JSON boolean true', async () => {
+  const { registry } = await freshModules();
+  const configs = registry.parseBotConfigsFromText(JSON.stringify([true, false, 'true', 1].map((value, index) => ({
+    larkAppId: `app_custom_models_only_${index}`, larkAppSecret: 'secret', cliId: 'claude-code',
+    customModels: ['gateway/model'], customModelsOnly: value,
+  }))));
+  expect(configs.map(config => config.customModelsOnly === true)).toEqual([true, false, false, false]);
+});
+
+it('keeps the configured model inside the /botconfig dropdown cap', async () => {
+  const { registry, store } = await freshModules();
+  const { buildConfigCard } = await import('../src/im/lark/card-builder.js');
+  const models = Array.from({ length: 75 }, (_, i) => `gateway/model-${i}`);
+  const current = `gateway/${'x'.repeat(120)}`;
+  const appId = 'app_custom_model_dropdown';
+  registry.registerBot({ larkAppId: appId, larkAppSecret: 'secret', cliId: 'claude-code',
+    model: current, customModels: models });
+  const data = store.getConfigCardData(appId, ['sonnet']);
+  const card = JSON.parse(buildConfigCard(data!));
+  const select = card.elements.flatMap((e: any) => e.actions ?? [])
+    .find((action: any) => action.value?.field === 'model');
+  expect(select.initial_option).toBe(current);
+  expect(select.options.map((option: any) => option.value)).toEqual(['__unset__', ...models.slice(0, 48), current]);
+});
+
+it.each([
+  { customModels: ['gateway/second', 'gateway/first'] },
+  { customModels: [] },
+])('shows a previous model without offering it in a custom-only /botconfig card ($customModels)', async ({ customModels }) => {
+  const { registry, store } = await freshModules();
+  const { buildConfigCard } = await import('../src/im/lark/card-builder.js');
+  const appId = 'app_custom_models_only_dropdown';
+  registry.registerBot({ larkAppId: appId, larkAppSecret: 'secret', cliId: 'claude-code',
+    model: 'previous-model', customModels, customModelsOnly: true });
+
+  const data = store.getConfigCardData(appId, ['sonnet']);
+  const card = JSON.parse(buildConfigCard(data!));
+  const select = card.elements.flatMap((element: any) => element.actions ?? [])
+    .find((action: any) => action.value?.field === 'model');
+  expect(select.options.map((option: any) => option.value)).toEqual(['__unset__', ...customModels]);
+  expect(select.placeholder.content).toContain('previous-model');
+  expect(select.initial_option).toBeUndefined();
+});
+
+it('keeps a pending selection and the active model inside a full session dropdown', () => {
+  const models = Array.from({ length: 50 }, (_, i) => `gateway/model-${i}`);
+  expect(limitModelOptions([...models, 'gateway/active', 'gateway/pinned'], 'gateway/pinned', false, 'gateway/active'))
+    .toEqual([...models.slice(0, 48), 'gateway/active', 'gateway/pinned']);
+});
 
 describe('bot-config store', () => {
   let configPath: string;
@@ -85,10 +148,84 @@ describe('bot-config store', () => {
   }
   async function loaded(entry: Record<string, unknown> = {}) {
     writeConfig(entry);
-    const { registry, store, pinStreamingCardChange, sessionGroups } = await freshModules();
+    const { registry, store, pinStreamingCardChange, sessionGroups, awaySummaryFocusRevocation } = await freshModules();
     registry.loadBotConfigs().forEach((c: any) => registry.registerBot(c));
-    return { registry, store, pinStreamingCardChange, sessionGroups };
+    return { registry, store, pinStreamingCardChange, sessionGroups, awaySummaryFocusRevocation };
   }
+
+  it('rechecks a card model pick against the persisted custom-only list', async () => {
+    const { registry, store } = await loaded({ model: 'opus' });
+    const model = store.findConfigField('model')!;
+    const picker = { selectionKey: 'claude-code', requirePickerModelChoice: true };
+    writeConfig({ model: 'opus', customModelsOnly: true, customModels: [' gateway/model ', 'not a valid model'] });
+
+    expect(await store.applyConfigField('app_default', model, 'sonnet', picker))
+      .toMatchObject({ ok: false, reason: 'model_not_in_custom_picker' });
+    expect(readConfig().model).toBe('opus');
+    expect(registry.getBot('app_default').config.model).toBe('opus');
+
+    expect(await store.applyConfigField('app_default', model, 'gateway/model', picker)).toMatchObject({ ok: true });
+    expect(readConfig().model).toBe('gateway/model');
+    expect(await store.applyConfigField('app_default', model, null, picker)).toMatchObject({ ok: true });
+    expect(readConfig().model).toBeUndefined();
+  });
+
+  it('keeps visible /botconfig choices eligible when the backend does not use the custom list', async () => {
+    const { store } = await loaded({
+      backendType: 'riff', model: 'opus', customModelsOnly: true, customModels: ['gateway/model'],
+    });
+    const data = store.getConfigCardData('app_default', ['sonnet']);
+    expect(data?.modelChoices).toEqual(['sonnet']);
+
+    const model = store.findConfigField('model')!;
+    const picker = { selectionKey: 'claude-code', requirePickerModelChoice: true };
+    expect(await store.applyConfigField('app_default', model, 'sonnet', picker)).toMatchObject({ ok: true });
+    expect(readConfig().model).toBe('sonnet');
+  });
+
+  it('assistantGroupChat: an immediate boolean that persists and reaches the live config', async () => {
+    const { registry, store } = await loaded({ assistantMode: true });
+    const spec = store.findConfigField('assistantGroupChat')!;
+    expect(spec).toMatchObject({ kind: 'boolean', effect: 'immediate' });
+    expect((await store.applyConfigField('app_default', spec, true)).ok).toBe(true);
+    expect(registry.getBot('app_default').config.assistantGroupChat).toBe(true);
+    expect(readConfig().assistantGroupChat).toBe(true);
+    expect((await store.applyConfigField('app_default', spec, false)).ok).toBe(true);
+    expect(registry.getBot('app_default').config.assistantGroupChat).not.toBe(true);
+  });
+
+  it('publishes recap revocation to live config before a queued card settlement', async () => {
+    const { registry, store, awaySummaryFocusRevocation } = await loaded({ replyCardRecap: true });
+    const { noteRecapCard, noteRecapTurnStarted } = await import('../src/core/turn-recap-state.js');
+    const events: string[] = [];
+    const ds = { session: { sessionId: 'sess-config-race' }, larkAppId: 'app_default' } as any;
+    noteRecapTurnStarted(ds, 'turn1');
+    const io = {
+      enabled: () => registry.getBot('app_default').config.replyCardRecap === true,
+      awaySummaryWanted: () => true,
+      requestAwaySummary: () => { events.push('request'); },
+      locale: () => 'zh' as const,
+      readCard: async () => undefined,
+      cardId: async () => 'card',
+      insert: async () => {},
+      replace: async () => {},
+      now: () => Date.now(),
+      warn: () => {},
+    };
+    const dispose = awaySummaryFocusRevocation.registerAwaySummaryFocusRevocationHandler(() => {
+      events.push('cancel');
+      queueMicrotask(() => noteRecapCard(ds, 'turn1', { kind: 'legacy', messageId: 'card1' }, io));
+    });
+    try {
+      await store.applyConfigField('app_default', store.findConfigField('replyCardRecap')!, false);
+      await Promise.resolve();
+      expect(events).toEqual(['cancel']);
+      expect(registry.getBot('app_default').config.replyCardRecap).not.toBe(true);
+      expect(readConfig().replyCardRecap).not.toBe(true);
+    } finally {
+      dispose();
+    }
+  });
 
   it('checks a picker model snapshot inside the file lock before writing effort', async () => {
     const { registry, store } = await loaded({ model: 'opus' });
@@ -307,6 +444,8 @@ describe('bot-config store', () => {
     expect(readConfig()).toMatchObject({ promptInjection: 'none', replyDelivery: 'send' });
     const { effectiveReplyDelivery } = await import('../src/core/reply-delivery.js');
     expect(effectiveReplyDelivery('app_default', 'codex')).toBe('transcript');
+    // An unconfigured codex bot defaults to send; turning zero injection off
+    // below must still land on app_default's explicit send.
     registry.registerBot({ larkAppId: 'plain', larkAppSecret: 's', cliId: 'codex' });
     expect(effectiveReplyDelivery('plain', 'codex')).toBe('send');
     const cli = store.findConfigField('cli')!;
@@ -435,6 +574,33 @@ describe('bot-config store', () => {
     } finally {
       delete process.env.BACKEND_TYPE;
     }
+  });
+
+  it('/config set backendType accepts hc and persists it, and still rejects names that are not backends', async () => {
+    const { registry, store } = await loaded({ cliId: 'claude-code' });
+    const backend = store.findConfigField('backendType')!;
+    expect(store.coerceConfigValue(backend, 'herdr-core')).toEqual({ ok: false, reason: 'invalid_enum' });
+    const coerced = store.coerceConfigValue(backend, 'HC');
+    expect(coerced).toEqual({ ok: true, value: 'hc' });
+    expect((await store.applyConfigField('app_default', backend, coerced.ok ? coerced.value : undefined)).ok).toBe(true);
+    expect(readConfig().backendType).toBe('hc');
+    expect(registry.getBot('app_default').config.backendType).toBe('hc');
+  });
+
+  it('defaults hc Herdr tabs off and round-trips the opt-in through live config and reload', async () => {
+    const { registry, store } = await loaded({ backendType: 'hc' });
+    const tabs = store.findConfigField('hcHerdrTabs')!;
+    expect(registry.getBot('app_default').config.hcHerdrTabs).toBeUndefined();
+
+    expect(await store.applyConfigField('app_default', tabs, true)).toMatchObject({ ok: true });
+    expect(readConfig().hcHerdrTabs).toBe(true);
+    expect(registry.getBot('app_default').config.hcHerdrTabs).toBe(true);
+    expect(registry.loadBotConfigs()[0]?.hcHerdrTabs).toBe(true);
+
+    expect(await store.applyConfigField('app_default', tabs, false)).toMatchObject({ ok: true });
+    expect(readConfig()).not.toHaveProperty('hcHerdrTabs');
+    expect(registry.getBot('app_default').config.hcHerdrTabs).toBeUndefined();
+    expect(registry.loadBotConfigs()[0]?.hcHerdrTabs).toBeUndefined();
   });
 
   it('pairs a remote daemon default back to pty for a local CLI, as spawning does', async () => {
@@ -921,6 +1087,18 @@ describe('bot-config store', () => {
     expect(registry.getBot('app_default').config.inviteConfig).toEqual(value);
   });
 
+  it('retires envelopeInjection from CONFIG_FIELDS while tolerating legacy bots.json entries on unrelated edits', async () => {
+    const { registry, store } = await loaded({ envelopeInjection: 'off' });
+    expect(store.findConfigField('envelopeInjection')).toBeUndefined();
+    expect(registry.getBot('app_default').config).not.toHaveProperty('envelopeInjection');
+
+    const p2pSpec = store.findConfigField('p2pMode')!;
+    expect(await store.applyConfigField('app_default', p2pSpec, 'thread')).toMatchObject({ ok: true });
+    expect(readConfig()).toMatchObject({ p2pMode: 'thread', envelopeInjection: 'off' });
+    expect(registry.loadBotConfigs()[0].p2pMode).toBe('thread');
+    expect(registry.loadBotConfigs()[0]).not.toHaveProperty('envelopeInjection');
+  });
+
   it('persists Oncall button settings without changing feedback or chat overrides', async () => {
     const original = { feedback: { enabled: true, allowReselect: true }, chatFeedbackPolicies: { oc_a: { enabled: false } } };
     const { registry, store } = await loaded(original);
@@ -993,6 +1171,25 @@ describe('bot-config store', () => {
     expect(r2.ok).toBe(true);
     expect(readConfig().model).toBeUndefined();
     expect(registry.getBot('app_default').config.model).toBeUndefined();
+  });
+
+  it('bareRenamePassthrough is off by default, persists only true and applies without restart', async () => {
+    const { registry, store } = await loaded();
+    const spec = store.findConfigField('bareRenamePassthrough')!;
+    expect(spec.effect).toBe('immediate');
+    expect(registry.getBot('app_default').config.bareRenamePassthrough).toBeUndefined();
+
+    expect((await store.applyConfigField('app_default', spec, true)).ok).toBe(true);
+    expect(readConfig().bareRenamePassthrough).toBe(true);
+    expect(registry.getBot('app_default').config.bareRenamePassthrough).toBe(true);
+    const [reloaded] = registry.parseBotConfigsFromText(readFileSync(configPath, 'utf8'));
+    expect(reloaded.bareRenamePassthrough).toBe(true);
+
+    expect((await store.applyConfigField('app_default', spec, false)).ok).toBe(true);
+    expect(readConfig()).not.toHaveProperty('bareRenamePassthrough');
+    expect(registry.getBot('app_default').config.bareRenamePassthrough).toBeUndefined();
+    const [invalid] = registry.parseBotConfigsFromText(JSON.stringify([{ ...readConfig(), bareRenamePassthrough: 'true' }]));
+    expect(invalid.bareRenamePassthrough).toBeUndefined();
   });
 
   it('archiveCodex preserves both overrides across reload and unset restores inheritance', async () => {
@@ -1431,6 +1628,29 @@ describe('bot-config store', () => {
     expect(r3.ok).toBe(true);
     if (r3.ok) expect(r3.newText).toBe('on');
     expect(readConfig().replyCardShowTools).toBeUndefined();
+  });
+
+  it('defaultOn boolean (streamingCardFoldedLayout): inverted persistence — only explicit false is written', async () => {
+    const { registry, store } = await loaded();
+    const spec = store.findConfigField('streamingCardFoldedLayout')!;
+
+    const r1 = await store.applyConfigField('app_default', spec, false);
+    expect(r1.ok).toBe(true);
+    if (r1.ok) { expect(r1.oldText).toBe('on'); expect(r1.newText).toBe('off'); }
+    expect(readConfig().streamingCardFoldedLayout).toBe(false);
+    expect(registry.getBot('app_default').config.streamingCardFoldedLayout).toBe(false);
+
+    const r2 = await store.applyConfigField('app_default', spec, true);
+    expect(r2.ok).toBe(true);
+    if (r2.ok) { expect(r2.oldText).toBe('off'); expect(r2.newText).toBe('on'); }
+    expect(readConfig().streamingCardFoldedLayout).toBeUndefined();
+    expect(registry.getBot('app_default').config.streamingCardFoldedLayout).toBeUndefined();
+
+    await store.applyConfigField('app_default', spec, false);
+    const r3 = await store.applyConfigField('app_default', spec, null);
+    expect(r3.ok).toBe(true);
+    if (r3.ok) expect(r3.newText).toBe('on');
+    expect(readConfig().streamingCardFoldedLayout).toBeUndefined();
   });
 
   it('usageDisplay is an immediate three-state enum persisted verbatim, cleared via unset', async () => {
@@ -1879,7 +2099,7 @@ describe('bot-config store', () => {
     expect(switched.registry.getBot('app_default').config.serviceTier).toBeUndefined();
   });
 
-  it('replyDelivery: defaults to send on every CLI; both values persist; unset clears back to that default', async () => {
+  it('replyDelivery: claude-code defaults to send; both values persist; unset clears back to that default', async () => {
     const { registry, store } = await loaded({ cliId: 'claude-code' });
     const spec = store.findConfigField('replyDelivery')!;
     expect(spec.kind).toBe('enum');
@@ -1889,7 +2109,7 @@ describe('bot-config store', () => {
     expect(store.coerceConfigValue(spec, 'send')).toEqual({ ok: true, value: 'send' });
     expect(store.coerceConfigValue(spec, 'auto')).toEqual({ ok: false, reason: 'invalid_enum' });
 
-    // 缺省展示是 send（而非 ∅），claude-code 也不例外——transcript 不随 CLI 自动翻转。
+    // 缺省展示是 send（而非 ∅），claude-code 也不例外——自动转发最终回复按需显式开启。
     const before = store.getConfigSnapshot('app_default');
     expect(before.ok && before.rows.find(r => r.key === 'replyDelivery')?.value).toBe('send');
     expect('replyDelivery' in readConfig()).toBe(false);
@@ -1928,7 +2148,7 @@ describe('bot-config store', () => {
     expect(snap.ok && snap.rows.find(r => r.key === 'replyDelivery')?.value).toBe('send');
   });
 
-  it('replyDelivery: non-claude CLIs default to send; transcript persists on structured-bridge CLIs (codex) and unset clears', async () => {
+  it('replyDelivery: non-claude CLIs (codex) default to send; transcript persists on opt-in and unset clears back', async () => {
     const { registry, store } = await loaded({ cliId: 'codex' });
     const spec = store.findConfigField('replyDelivery')!;
     const before = store.getConfigSnapshot('app_default');
@@ -2240,6 +2460,28 @@ describe('bot-config store', () => {
     expect(store2.getConfigCardData('app_default')?.customPassthroughCommands).toBeNull();
   });
 
+  it('larkUserOwnerFallback is default on: only off is stored, it applies at once, and the /botconfig card shows the live state', async () => {
+    const { registry, store } = await loaded();
+    const spec = store.findConfigField('larkUserOwnerFallback')!;
+    const cardState = (key: string) => store.getConfigCardData('app_default')?.booleans.find(b => b.key === key)?.on;
+    // Unset means on, and the card says so (default-on toggles used to read as off).
+    expect(cardState('larkUserOwnerFallback')).toBe(true);
+    expect(cardState('trustSameOwnerBots')).toBe(true);
+    const off = await store.applyConfigField('app_default', spec, false);
+    expect(off).toMatchObject({ ok: true, oldText: 'on', newText: 'off', effect: 'immediate' });
+    expect(readConfig().larkUserOwnerFallback).toBe(false);
+    expect(registry.getBot('app_default').config.larkUserOwnerFallback).toBe(false);
+    expect(cardState('larkUserOwnerFallback')).toBe(false);
+    const on = await store.applyConfigField('app_default', spec, true);
+    expect(on).toMatchObject({ ok: true, oldText: 'off', newText: 'on' });
+    expect(readConfig()).not.toHaveProperty('larkUserOwnerFallback');
+    expect(registry.getBot('app_default').config.larkUserOwnerFallback).toBeUndefined();
+    expect(cardState('larkUserOwnerFallback')).toBe(true);
+    // A saved off survives a reload of bots.json.
+    const { registry: reloaded } = await loaded({ larkUserOwnerFallback: false });
+    expect(reloaded.getBot('app_default').config.larkUserOwnerFallback).toBe(false);
+  });
+
   it('startupCommands is a next-session stringList that keeps argument spaces (own parser)', async () => {
     const { store } = await freshModules();
     const spec = store.findConfigField('startupCommands')!;
@@ -2418,6 +2660,17 @@ describe('bot-config store', () => {
     // pty/tmux are capable → the ordinary matrix verdict.
     const { store: pty } = await loaded({ oncallChats: [{ chatId: 'oc_y', workingDir: '/tmp' }] });
     expect(pty.getConfigCardData('app_default')?.sandboxAdvice?.cliSupport).toBe('verified');
+  });
+
+  it('judges hc sandbox advice by the same worker gate that would launch it', async () => {
+    const { backendSandboxCompatibilityError } = await import('../src/adapters/backend/session-backend-selector.js');
+    const refused = backendSandboxCompatibilityError({
+      backendType: 'hc', cliId: 'claude-code', fileSandboxRequested: true, effectiveReadIsolationRequested: false,
+    });
+    const { store } = await loaded({ backendType: 'hc', oncallChats: [{ chatId: 'oc_y', workingDir: '/tmp' }] });
+    const advice = store.getConfigCardData('app_default')?.sandboxAdvice;
+    expect(advice?.reasons).toEqual(['oncall']);
+    expect(advice?.cliSupport).toBe(refused ? 'blocked' : 'verified');
   });
 
   it('a local mojo session (cloud off or unprovable env) is shown as blocked, cloud mojo is silent', async () => {

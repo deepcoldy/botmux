@@ -2,6 +2,8 @@ import type { CliAdapter, PtyHandle } from './types.js';
 import { writeRunnerInput } from './runner-input.js';
 import { runnerArgv0 } from '../../core/self-spawn.js';
 import { resolveRunnerPath } from './runner-path.js';
+import { runnerIdentityArgs } from './shared-hints.js';
+import { isNativeGatewayCoreProcess } from '../../core/runtime-mode.js';
 import { resolveCommandReal } from './registry.js';
 
 /**
@@ -56,10 +58,11 @@ export function createMirAdapter(pathOverride?: string): CliAdapter {
       return bin ? [bin] : [];
     },
 
-    buildArgs({ sessionId, botName, botOpenId, locale }) {
+    buildArgs({ sessionId, botName, botOpenId, larkAppId, locale, noTransport }) {
       const args = [runnerArgv0('mir-runner', resolveRunnerPath('mir-runner.js')), '--session-id', sessionId];
-      pushOpt(args, '--bot-name', botName);
-      pushOpt(args, '--bot-open-id', botOpenId);
+      // Native gateway core: display name only, never an open_id (runnerIdentityArgs).
+      args.push(...runnerIdentityArgs(botName, botOpenId, larkAppId));
+      if (noTransport || isNativeGatewayCoreProcess()) args.push('--no-transport');
       pushOpt(args, '--locale', locale);
       pushOpt(args, '--mircli-bin', mircliBin());
       return args;

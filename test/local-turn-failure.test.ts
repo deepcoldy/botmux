@@ -153,7 +153,18 @@ describe('worker emitReadyTurns: failed turns', () => {
     // No provider timing in this fixture: the trailing continuation-failure and
     // provider-timing arguments stay empty.
     expect(h.terminals).toEqual([['om_review', 'failed', 'provider_server_error', 1, undefined, true,
-      undefined, 'API Error: Connection lost mid-response.', undefined, undefined]]);
+      undefined, 'API Error: Connection lost mid-response.', undefined, undefined, undefined, undefined]]);
     expect(h.sent).toEqual([]);
+  });
+
+  it('stays silent for a user-interrupted local turn (cancelled is not a provider failure)', () => {
+    expect(localTurnFailureNotice({
+      turnId: 'local-u1',
+      terminalOutcome: { status: 'cancelled', errorCode: 'user_interrupted', retryable: false },
+      terminalOutcomeAtMs: LIVE_AT,
+    }, {
+      liveSinceMs: LIVE_AT - 1_000,
+      zeroPromptTerminalSync: false,
+    })).toBeUndefined();
   });
 });

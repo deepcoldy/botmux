@@ -9,10 +9,29 @@
  * Pure functions only — persistence and IPC stay with the daemon/command-handler
  * callers, mirroring the ordinary-turn-recovery split.
  */
-import type { CodexAppTurnInput, FailedTurnRecord, TrustedCaller } from '../types.js';
+import type { CodexAppTurnInput, FailedTurnRecord, LarkAttachment, TrustedCaller } from '../types.js';
+import {
+  sameAntigravityTranscriptWriteBoundary,
+  type CliUsageLimitState,
+} from '../utils/cli-usage-limit.js';
 
 /** Cooldown between two `/retry` attempts on the same session. */
 export const RETRY_COOLDOWN_MS = 10_000;
+
+/** Clear only the current-orphan-evidence bit, retaining the real failed-turn
+ * record for /retry. An exact recovered-turn completion or a newer admitted
+ * input proves that the old recovered failure is no longer a stranded runtime. */
+export function clearRecoveredRemoteTurnMarker(
+  session: Pick<import('../types.js').Session, 'lastFailedTurn'>,
+  turnId?: string,
+): boolean {
+  const record = session.lastFailedTurn;
+  if (!record?.recoveredRemoteTurn || (turnId !== undefined && record.turnId !== turnId)) return false;
+  const next = { ...record };
+  delete next.recoveredRemoteTurn;
+  session.lastFailedTurn = next;
+  return true;
+}
 
 /** Build the persisted record for a failed/interrupted turn. Returns undefined
  *  when there is no CLI input to re-inject (e.g. a turn that died before its
@@ -26,9 +45,10 @@ export function buildFailedTurnRecord(
     retryable?: boolean;
     /** turn_terminal `directFailure`: nothing but API errors answered it. */
     directFailure?: true;
+    traexPromptCheckpoint?: FailedTurnRecord["traexPromptCheckpoint"];
   },
-  sources: { userPrompt?: string; cliInput?: string; codexAppInput?: CodexAppTurnInput;
-    trustedCaller?: TrustedCaller; originalTurnId?: string; silent?: boolean },
+  sources: { userPrompt?: string; cliInput?: string; isFollowUp?: boolean; hookEnvelope?: string; codexAppInput?: CodexAppTurnInput;
+    attachments?: LarkAttachment[]; trustedCaller?: TrustedCaller; originalTurnId?: string; silent?: boolean },
   now: Date = new Date(),
 ): FailedTurnRecord | undefined {
   if (!sources.cliInput) return undefined;
@@ -36,17 +56,55 @@ export function buildFailedTurnRecord(
     turnId: terminal.turnId,
     userPrompt: sources.userPrompt ?? sources.cliInput,
     cliInput: sources.cliInput,
+    ...(sources.isFollowUp ? { isFollowUp: true as const } : {}),
+    ...(sources.hookEnvelope ? { hookEnvelope: sources.hookEnvelope } : {}),
     ...(sources.codexAppInput ? { codexAppInput: sources.codexAppInput } : {}),
+    ...(sources.attachments?.length ? { attachments: structuredClone(sources.attachments) } : {}),
     failedAt: now.toISOString(),
     ...(terminal.errorCode ? { errorCode: terminal.errorCode } : {}),
     status: terminal.status,
     ...(terminal.retryable !== undefined ? { retryable: terminal.retryable } : {}),
     ...(terminal.directFailure && terminal.status === 'failed' ? { directFailure: true as const } : {}),
+    ...(terminal.directFailure && terminal.traexPromptCheckpoint ? { traexPromptCheckpoint: { ...terminal.traexPromptCheckpoint } } : {}),
     retryCount: 0,
     ...(sources.silent ? { silent: true } : {}),
     ...(sources.trustedCaller ? { trustedCaller: { ...sources.trustedCaller } } : {}),
     ...(sources.originalTurnId ? { originalTurnId: sources.originalTurnId } : {}),
   };
+}
+
+/** Whether the persisted provisional proof and its current-turn transcript
+ * boundary both match the latest worker evidence. Boundary-only upgrades must
+ * be persisted too; directFailure without a boundary remains manual-only. */
+export function failedTurnDirectFailureProofMatches(
+  record: FailedTurnRecord,
+  limit: Pick<CliUsageLimitState, 'directFailure' | 'antigravityWriteBoundary'>,
+): boolean {
+  const directFailure = limit.directFailure === true ? true : undefined;
+  const boundary = directFailure ? limit.antigravityWriteBoundary : undefined;
+  return record.directFailure === directFailure
+    && sameAntigravityTranscriptWriteBoundary(record.antigravityWriteBoundary, boundary);
+}
+
+/** Atomically project directFailure and its boundary into a failed-turn record.
+ * Revoking the proof always revokes the boundary as well. */
+export function syncFailedTurnDirectFailureProof(
+  record: FailedTurnRecord,
+  limit: Pick<CliUsageLimitState, 'directFailure' | 'antigravityWriteBoundary'>,
+): FailedTurnRecord {
+  const next: FailedTurnRecord = { ...record };
+  if (limit.directFailure === true) {
+    next.directFailure = true;
+    if (limit.antigravityWriteBoundary) {
+      next.antigravityWriteBoundary = { ...limit.antigravityWriteBoundary };
+    } else {
+      delete next.antigravityWriteBoundary;
+    }
+  } else {
+    delete next.directFailure;
+    delete next.antigravityWriteBoundary;
+  }
+  return next;
 }
 
 /** Remaining cooldown in ms before `/retry` may fire again (0 = ready). */

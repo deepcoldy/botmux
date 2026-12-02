@@ -1,5 +1,7 @@
+import { durableImRepliesEnabled } from '../bot-registry.js';
 import type { DaemonSession } from './types.js';
 import type { FrozenSessionReplyContext, FrozenSessionReplyTarget, LarkMention, ReplyTargetEntry, Session, TurnParticipant } from '../types.js';
+import { clearStreamingCardPostSlots } from './streaming-card-post-slot.js';
 
 /** Merge participants by open_id, keeping the richest label (a later entry can
  *  fill a missing name / promote isBot). Order-stable on first appearance so a
@@ -218,10 +220,13 @@ export function normalizeBackgroundTaskPins(turnIds: unknown): string[] | undefi
  *  task the current worker still reports as running. All three replyTargets
  *  writers prune through this set. */
 export function replyTargetPinnedTurnIds(
-  ds: Pick<DaemonSession, 'session' | 'backgroundTaskPinnedTurnIds'>,
+  ds: Pick<DaemonSession, 'session' | 'backgroundTaskPinnedTurnIds'> & {
+    managedTurnOrigin?: { turnId?: string };
+  },
 ): Set<string> {
   const pinned = cronPinnedTurnIds(ds.session.cronTaskReplyAnchors);
   for (const turnId of ds.backgroundTaskPinnedTurnIds ?? []) pinned.add(turnId);
+  if (ds.managedTurnOrigin?.turnId) pinned.add(ds.managedTurnOrigin.turnId);
   return pinned;
 }
 
@@ -291,10 +296,13 @@ export function registryTurnMayAuthenticateHuman(
     ordinaryTurnRecovery?: { logicalTurnId: string; currentTurnId: string };
     failedTurnRecovery?: { turnId: string };
     readonlyTaskContinuation?: { logicalTurnId: string; currentTurnId: string };
+    replyTargets?: Record<string, { crossChatOrigin?: unknown; senderOpenId?: string }>;
+    turnReplyContexts?: Record<string, { crossChatOrigin?: unknown; target?: unknown }>;
   },
   turnId: string,
 ): boolean {
   if (!isHumanInboundTurnId(turnId)) return false;
+  if (s.replyTargets?.[turnId]?.crossChatOrigin || s.turnReplyContexts?.[turnId]?.crossChatOrigin) return false;
   const ordinary = s.ordinaryTurnRecovery;
   if (ordinary && ordinary.currentTurnId === turnId && turnId !== ordinary.logicalTurnId) return false;
   if (s.failedTurnRecovery?.turnId === turnId) return false;
@@ -308,8 +316,9 @@ export function registryTurnMayAuthenticateHuman(
  * the turn's own participant window as a non-bot. Entries predating the
  * participant window (or written without it) fail closed. */
 export function registryEntryProvesHumanSender(
-  entry: Pick<ReplyTargetEntry, 'senderOpenId' | 'participants'> | undefined,
+  entry: Pick<ReplyTargetEntry, 'senderOpenId' | 'participants' | 'crossChatOrigin'> | undefined,
 ): entry is ReplyTargetEntry & { senderOpenId: string } {
+  if (entry?.crossChatOrigin) return false;
   const sender = entry?.senderOpenId;
   return !!sender && !!entry?.participants?.some(p => p.openId === sender && p.isBot === false);
 }
@@ -418,7 +427,12 @@ export function resolveSendTarget(opts: {
   return { mode: 'thread', rootMessageId: opts.rootMessageId };
 }
 
-let finalOutputOriginRecorder: ((ds: DaemonSession, turnId: string, context: FrozenSessionReplyContext) => void) | undefined;
+let finalOutputOriginRecorder: ((
+  ds: DaemonSession,
+  turnId: string,
+  context: FrozenSessionReplyContext,
+  opts?: { noAnswerRequired?: true },
+) => void) | undefined;
 const TURN_REPLY_CONTEXTS_MAX = 256;
 
 export function setFinalOutputOriginRecorder(recorder: typeof finalOutputOriginRecorder): void {
@@ -462,7 +476,7 @@ export function beginReplyTargetTurn(
   replyRootId: string | undefined,
   turnId: string,
   nowIso = new Date().toISOString(),
-  opts?: { quoteOnly?: boolean; substitute?: boolean; senderOpenId?: string; participants?: TurnParticipant[]; participantsIncomplete?: boolean; inThread?: boolean; foldedRootId?: string; sourceMessageId?: string },
+  opts?: { quoteOnly?: boolean; substitute?: boolean; senderOpenId?: string; participants?: TurnParticipant[]; participantsIncomplete?: boolean; inThread?: boolean; foldedRootId?: string; sourceMessageId?: string; synthetic?: true; registerSharedTopic?: true; noAnswerRequired?: true; crossChatOrigin?: { sourceChatId: string; followedChatId: string; followedRootMessageId: string } },
 ): void {
   if (isLarkChatId(replyRootId)) replyRootId = undefined;
   // #597: the frozen per-turn dispatch context — the authoritative reply target
@@ -480,7 +494,7 @@ export function beginReplyTargetTurn(
   delete exactContexts[turnId];
   exactContexts[turnId] = {
     target: exactTarget,
-    ...(opts?.senderOpenId && (process.env.BOTMUX_FINAL_OUTPUT_HANDOFF === '1' || ds.initConfig?.finalOutputHandoff?.admitNew)
+    ...(opts?.senderOpenId && (process.env.BOTMUX_FINAL_OUTPUT_HANDOFF === '1' || durableImRepliesEnabled(ds.larkAppId) || ds.initConfig?.finalOutputHandoff?.admitNew)
       ? { requesterOpenId: opts.senderOpenId,
           ...(opts.participants?.some(p => p.openId === opts.senderOpenId)
             ? { requesterIsBot: opts.participants.find(p => p.openId === opts.senderOpenId)!.isBot }
@@ -488,13 +502,19 @@ export function beginReplyTargetTurn(
               ? { requesterIsBot: ds.session.quoteTargetSenderIsBot } : {}) } : {}),
     ...(opts?.sourceMessageId && /^om_[a-zA-Z0-9_-]+$/.test(opts.sourceMessageId)
       ? { sourceMessageId: opts.sourceMessageId } : {}),
-    ...(ds.session.quoteTargetId ? { quoteTargetId: ds.session.quoteTargetId } : {}),
-    ...(ds.session.quoteTargetSenderOpenId
-      ? { replyTargetSenderOpenId: ds.session.quoteTargetSenderOpenId }
-      : {}),
-    ...(ds.session.quoteTargetSenderIsBot !== undefined
-      ? { replyTargetSenderIsBot: ds.session.quoteTargetSenderIsBot }
-      : {}),
+    ...(!opts?.synthetic && ds.session.quoteTargetId && !opts?.crossChatOrigin ? { quoteTargetId: ds.session.quoteTargetId } : {}),
+    ...(opts?.crossChatOrigin
+      ? ((opts.senderOpenId ?? ds.session.quoteTargetSenderOpenId)
+        ? { replyTargetSenderOpenId: (opts.senderOpenId ?? ds.session.quoteTargetSenderOpenId)! } : {})
+      : (!opts?.synthetic && ds.session.quoteTargetSenderOpenId
+        ? { replyTargetSenderOpenId: ds.session.quoteTargetSenderOpenId } : {})),
+    ...(opts?.crossChatOrigin
+      ? (opts.participants?.find(p => p.openId === opts.senderOpenId)?.isBot !== undefined
+        ? { replyTargetSenderIsBot: opts.participants.find(p => p.openId === opts.senderOpenId)!.isBot }
+        : {})
+      : (!opts?.synthetic && ds.session.quoteTargetSenderIsBot !== undefined
+        ? { replyTargetSenderIsBot: ds.session.quoteTargetSenderIsBot } : {})),
+    ...(opts?.crossChatOrigin ? { crossChatOrigin: opts.crossChatOrigin } : {}),
     // Chat-scope only: distinguishes "answered flat AT TOP LEVEL" from
     // "answered flat but the inbound was already inside a topic" (a native
     // topic seed). Thread-scope turns route off session.rootMessageId and
@@ -505,7 +525,12 @@ export function beginReplyTargetTurn(
   };
   // The output owner records the authenticated origin before bounded UI
   // projections can prune it. Failure prevents admission, not a forged ACK.
-  finalOutputOriginRecorder?.(ds, turnId, exactContexts[turnId]);
+  finalOutputOriginRecorder?.(
+    ds,
+    turnId,
+    exactContexts[turnId],
+    opts?.noAnswerRequired ? { noAnswerRequired: true } : undefined,
+  );
   const overflow = Object.keys(exactContexts).length - TURN_REPLY_CONTEXTS_MAX;
   if (overflow > 0) {
     for (const staleTurnId of Object.keys(exactContexts).slice(0, overflow)) {
@@ -534,6 +559,7 @@ export function beginReplyTargetTurn(
     ...(opts?.senderOpenId ? { senderOpenId: opts.senderOpenId } : {}),
     ...(opts?.participants?.length ? { participants: dedupeParticipants(opts.participants) } : {}),
     ...(opts?.participantsIncomplete ? { participantsIncomplete: true } : {}),
+    ...(opts?.crossChatOrigin ? { crossChatOrigin: opts.crossChatOrigin } : {}),
   };
   ds.session.replyTargetsPrunedThrough = pruneReplyTargets(
     targets,
@@ -542,7 +568,7 @@ export function beginReplyTargetTurn(
   );
   ds.session.replyTargets = targets;
 
-  if (ds.scope !== 'chat') return;
+  if (ds.scope !== 'chat' || (opts?.synthetic && !opts?.registerSharedTopic)) return;
   if (replyRootId) {
     const aliases = { ...(ds.replyThreadAliases ?? ds.session.replyThreadAliases ?? {}) };
     aliases[replyRootId] = {
@@ -715,6 +741,7 @@ export function rehomeReplyTargetState(ds: DaemonSession): void {
         ...(context.replyTargetSenderIsBot !== undefined
           ? { replyTargetSenderIsBot: context.replyTargetSenderIsBot }
           : {}),
+        ...(context.crossChatOrigin ? { crossChatOrigin: context.crossChatOrigin } : {}),
         // `inThread` is deliberately NOT carried over: it describes the shape of
         // the inbound message in the SOURCE chat, which says nothing about the
         // new destination. Readers treat its absence as "unknown" and fall back
@@ -732,6 +759,7 @@ export function rehomeReplyTargetState(ds: DaemonSession): void {
         ...(entry.senderOpenId ? { senderOpenId: entry.senderOpenId } : {}),
         ...(entry.participants?.length ? { participants: entry.participants } : {}),
         ...(entry.participantsIncomplete ? { participantsIncomplete: true } : {}),
+        ...(entry.crossChatOrigin ? { crossChatOrigin: entry.crossChatOrigin } : {}),
       };
     }
     ds.session.replyTargets = targets;
@@ -746,6 +774,7 @@ export function rehomeReplyTargetState(ds: DaemonSession): void {
   ds.session.quoteTargetSenderIsBot = undefined;
   ds.streamCardReplyTargetKey = undefined;
   ds.session.streamCardReplyTargetKey = undefined;
+  clearStreamingCardPostSlots(ds);
 }
 
 /**

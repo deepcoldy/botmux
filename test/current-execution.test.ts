@@ -2,8 +2,9 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { resolveDaemonCurrentActor } from '../src/core/current-actor-attestation.js';
+import { resolveDaemonCurrentActor, attestCurrentExecutionLoopbackPeer } from '../src/core/current-actor-attestation.js';
 import { resolveDaemonCurrentExecution } from '../src/core/current-execution.js';
+import { configuredCliExecutionMode } from '../src/core/cli-execution-mode.js';
 import {
   CURRENT_EXECUTION_IDENTITY_SCHEMA,
   CURRENT_EXECUTION_ORIGINS, CURRENT_EXECUTION_SCHEMA, CURRENT_EXECUTION_TRIGGER_SOURCES,
@@ -43,6 +44,43 @@ const document = { schema: CURRENT_EXECUTION_SCHEMA, status: 'verified', larkApp
   sessionId: 'session-a', chatId: 'oc_chat', turnId: 'trigger-a', workerGeneration: 7, dispatchAttempt: 3 };
 
 describe('current execution proof', () => {
+  it('keeps native control identity out of managed actor and tool credential attestation', async () => {
+    const { ds, input } = fixture();
+    ds.scheduledControlActors = new Map([['trigger-a', { openId: 'ou_controller', unionId: 'on_controller' }]]);
+    let config = { larkToolBinding: false, triggerUserAuth: { enabled: false, tools: [] as string[] } };
+    const scheduledControlActorMode = () => configuredCliExecutionMode(config);
+    expect(attestCurrentExecutionLoopbackPeer({ ...input, allowScheduledToolActor: true })?.callerOpenId)
+      .toBeUndefined();
+    expect(attestCurrentExecutionLoopbackPeer({ ...input, scheduledControlActorMode })?.callerOpenId)
+      .toBe('ou_controller');
+    const resolveIdentity = vi.fn(async () => ({ type: 'user' as const, openId: 'ou_controller', email: 'operator@example.com' }));
+    expect(await resolveDaemonCurrentActor({ ...input, scheduledControlActorMode, resolveIdentity }))
+      .toMatchObject({ ok: true, document: { actor: { email: 'operator@example.com' } } });
+
+    config = { larkToolBinding: true, triggerUserAuth: { enabled: false, tools: [] } };
+    expect(attestCurrentExecutionLoopbackPeer({ ...input, scheduledControlActorMode })?.callerOpenId)
+      .toBeUndefined();
+    expect(await resolveDaemonCurrentActor({ ...input, scheduledControlActorMode, resolveIdentity }))
+      .toEqual({ ok: false, error: 'current_actor_unverified' });
+  });
+
+  it('returns CLI mode only when requested and keeps the original protocol unchanged', async () => {
+    const { input } = fixture();
+    const cliExecution = { mode: 'native' as const, nativeAuthorized: true,
+      executor: { kind: 'os-user' as const, username: 'operator', uid: 1000 } };
+    expect(resolveDaemonCurrentExecution(input)).toEqual(document);
+    expect(resolveDaemonCurrentExecution(input, { includeCli: true, cliExecution: () => cliExecution }))
+      .toEqual({ ...document, cliExecution });
+    expect(resolveDaemonCurrentExecution(input, { includeCli: true }))
+      .toEqual({ ...document, cliExecution: { mode: 'unknown', nativeAuthorized: false } });
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ ...document, cliExecution })));
+    expect(await resolveCurrentExecution({ ipcPort: 12345, sessionId: 'session-a', larkAppId: 'cli_a',
+      includeCli: true, fetchImpl })).toMatchObject({ cliExecution });
+    expect(JSON.parse(String(fetchImpl.mock.calls[0][1]?.body))).toEqual({ sessionId: 'session-a', fields: ['origin', 'cli'] });
+    expect(parseCurrentExecutionArgs(['current', '--json', '--cli'])).toBe(true);
+    expect(isCurrentExecutionDocument({ ...document, cliExecution: { ...cliExecution, token: 'forbidden' } })).toBe(false);
+  });
+
   it('proves a machine turn without resolving or authorizing a human actor', async () => {
     const { ds, input } = fixture(); const before = JSON.stringify(ds);
     expect(resolveDaemonCurrentExecution(input)).toEqual(document);
@@ -331,5 +369,47 @@ describe('identity fetch refusal reasons', () => {
     expect(error).toMatchObject({ message: 'current_execution_route_unavailable', reason: 'invalid_invocation' });
     expect(fetchImpl).not.toHaveBeenCalled();
     expect(IDENTITY_REFUSAL_REASONS).toContain(error.reason);
+  });
+
+  it('rejects an unknown region before any request', async () => {
+    const fetchImpl = vi.fn();
+    const error = await resolveCurrentExecutionIdentity({ ipcPort: 12345, sessionId: 'session-a', larkAppId: 'cli_a',
+      tool: 'bytedcli', region: 'bogus' as 'i18n', fetchImpl }).catch(e => e);
+    expect(error).toMatchObject({ message: 'current_execution_route_unavailable', reason: 'invalid_invocation' });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it('rejects a region attached to a non-bytedcli tool before any request', async () => {
+    const fetchImpl = vi.fn();
+    const error = await resolveCurrentExecutionIdentity({ ipcPort: 12345, sessionId: 'session-a', larkAppId: 'cli_a',
+      tool: 'lark-cli', region: 'i18n', fetchImpl }).catch(e => e);
+    expect(error).toMatchObject({ message: 'current_execution_route_unavailable', reason: 'invalid_invocation' });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it.each(['i18n', 'cn', 'default'] as const)('sends a supported bytedcli identity region through to the daemon: %s', async region => {
+    const fetchImpl = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      schema: CURRENT_EXECUTION_IDENTITY_SCHEMA, status: 'verified', larkAppId: 'cli_a',
+      sessionId: 'session-a', tool: 'bytedcli', identityTurnId: 'turn-a', env: "BOTMUX_IDENTITY_MODE='user'",
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    await resolveCurrentExecutionIdentity({ ipcPort: 12345, sessionId: 'session-a', larkAppId: 'cli_a',
+      tool: 'bytedcli', region, fetchImpl });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(JSON.parse((fetchImpl.mock.calls[0]![1] as RequestInit).body as string)).toMatchObject({ region });
+  });
+
+  it('sends the bytedcli Codebase demand and rejects combining it with a region', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      schema: CURRENT_EXECUTION_IDENTITY_SCHEMA, status: 'verified', larkAppId: 'cli_a',
+      sessionId: 'session-a', tool: 'bytedcli', identityTurnId: 'turn-a', env: "BOTMUX_IDENTITY_MODE='user'",
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    const options = { ipcPort: 12345, sessionId: 'session-a', larkAppId: 'cli_a', tool: 'bytedcli', codebase: true as const, fetchImpl };
+    await resolveCurrentExecutionIdentity(options);
+    expect(JSON.parse((fetchImpl.mock.calls[0]![1] as RequestInit).body as string)).toEqual({
+      sessionId: 'session-a', tool: 'bytedcli', codebase: true,
+    });
+    await expect(resolveCurrentExecutionIdentity({ ...options, region: 'cn' })).rejects.toMatchObject({ reason: 'invalid_invocation' });
+    await expect(resolveCurrentExecutionIdentity({ ...options, tool: 'lark-cli' })).rejects.toMatchObject({ reason: 'invalid_invocation' });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 });

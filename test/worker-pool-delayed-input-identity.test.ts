@@ -63,6 +63,10 @@ function fixture(withCapacity = true) {
     message: { type: 'message', content: input.payload.content, turnId: TURN, dispatchAttempt: ATTEMPT },
     transferGate: undefined, shouldTrackOrdinaryImDelivery: () => false,
     codexAppDispatchId: 'fixture_dispatch_old', effectiveTurnId: TURN, opts: { dispatchAttempt: ATTEMPT },
+    // 与最新 master 合并后，抽取的 sendWorkerSessionInput/performSend 会经过助理归属门；
+    // 本套件只验证容量身份窗与精确回滚，助理门由其专属测试覆盖，这里桩成放行。
+    assistantTransferInputDeliveryAllowed: () => true,
+    assistantLiveInputAdmission: () => true,
   };
   for (const name of ['refreshExecutionCapacityOwner', 'publishExecutionCapacity', 'turnCallerOpenIdFor', 'withTurnCaller',
     'bufferTransferInput', 'afterWorkerIpcBootstrap', 'releaseWorkerIpcBootstrap']) scope[name] = loadWorkerPoolFunction(name, scope);

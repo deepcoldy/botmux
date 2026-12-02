@@ -11,6 +11,7 @@ import { pickTurnReplyTarget, registryTurnMayAuthenticateHuman } from '../src/co
 import { parseScheduledTurnId } from '../src/core/scheduled-turn-provenance.js';
 import { isUntilDoneClosed, UNTIL_DONE_NOTE_MAX_CHARS } from '../src/services/schedule-until-done.js';
 import { readManagedScheduleUpdate } from '../src/core/schedule-managed-update.js';
+import { effectiveTalkerSchedulePolicy, isTalkerScheduledTask, talkerSchedulePolicy } from '../src/core/schedule-talker.js';
 
 // A real directory: capabilityScheduleWorkingDir realpaths both sides.
 const REPO = realpathSync(mkdtempSync(join(tmpdir(), 'botmux-sched-repo-')));
@@ -57,6 +58,9 @@ function harness(action = 'pause', turnId = 'om_human', id = 'a1b2c3d4') {
     pickTurnReplyTarget, dispatchCallerFromReply, registryTurnMayAuthenticateHuman,
     isTrustedHostIpcRequest: () => false,
     getDashboardAdminOpenIds: () => ['ou_admin'],
+    // Talker policy inputs (core/schedule-talker): off unless a test enables it.
+    isTalkerScheduledTask, talkerSchedulePolicy,
+    getBot: () => ({ config: {} }),
     parseScheduledTurnId,
     isUntilDoneClosed,
     UNTIL_DONE_NOTE_MAX_CHARS,
@@ -78,6 +82,11 @@ function harness(action = 'pause', turnId = 'om_human', id = 'a1b2c3d4') {
     }),
     jsonRes: (_res: unknown, status: number, value: unknown) => ({ status, value }),
   };
+  // Personal-assistant ownership of a chat: nobody owns one unless a test says so.
+  scope.isAssistantOwnerOfChat = vi.fn((_app: string, _chat: string, _type: string, _openId?: string): boolean => false);
+  scope.talkerSchedulePolicyFor = (appId: string, target: { chatId: string; chatType: string; openId?: string }) =>
+    effectiveTalkerSchedulePolicy(talkerSchedulePolicy(scope.getBot(appId).config),
+      scope.isAssistantOwnerOfChat(appId, target.chatId, target.chatType, target.openId));
   const run = new Function('scope', `with (scope) { ${code}; return handler; }`)(scope);
   return { ds, record, scheduler, authorizeScheduleSelfManage, scope, run: () => run({}, {}) };
 }
@@ -726,4 +735,124 @@ describe('direct schedule mutation after the active-turn hint is cleared', () =>
       expect(h.scheduler.disableTask).not.toHaveBeenCalled();
     },
   );
+});
+
+/** The current human is a talk-only person managing a task they created under
+ *  scheduleCreateByTalkers (core/schedule-talker). */
+function talkerOwnerHarness(action: 'update' | 'remove' | 'pause' | 'resume' | 'run' = 'pause') {
+  const h = harness(action);
+  h.ds.activeInteractiveTurn.caller.requestUserOpenId = 'ou_talker';
+  h.ds.activeInteractiveTurn.caller.requestUserUnionId = 'on_talker';
+  h.record.kind = 'direct';
+  h.record.controlOpenId = 'ou_talker';
+  h.record.controlUnionId = 'on_talker';
+  h.record.task = { ...h.record.task, enabled: true, ownerAccess: 'talk', ownerOpenId: 'ou_talker', ownerUnionId: 'on_talker' };
+  h.scope.getBot = () => ({ config: { scheduleCreateByTalkers: true } });
+  return h;
+}
+
+describe('talker-owned schedule management', () => {
+  it.each([
+    ['pause', 'disableTask'], ['resume', 'enableTask'], ['remove', 'removeTask'], ['run', 'runTaskNow'],
+    ['update', 'updateTask'],
+  ] as const)('lets the creator %s their own talker task', async (action, method) => {
+    const h = talkerOwnerHarness(action);
+    expect((await h.run()).status).toBe(200);
+    expect(h.scheduler[method]).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['someone else\'s talker task', (h: ReturnType<typeof harness>) => { h.record.controlOpenId = 'ou_other'; h.record.task.ownerOpenId = 'ou_other'; }],
+    ['an administrator-created task', (h: ReturnType<typeof harness>) => { delete h.record.task.ownerAccess; }],
+    ['a delegated task', (h: ReturnType<typeof harness>) => { h.record.kind = 'delegated'; }],
+    ['a task in another chat', (h: ReturnType<typeof harness>) => { h.record.task.chatId = 'oc_elsewhere'; }],
+    ['the switch turned off', (h: ReturnType<typeof harness>) => { h.scope.getBot = () => ({ config: {} }); }],
+    ['a union_id that no longer matches', (h: ReturnType<typeof harness>) => { h.record.controlUnionId = 'on_someone'; }],
+    ['a record without a controller union', (h: ReturnType<typeof harness>) => { delete h.record.controlUnionId; }],
+    ['a bot caller', (h: ReturnType<typeof harness>) => { h.ds.activeInteractiveTurn.caller.senderType = 'bot'; }],
+  ])('refuses a non-administrator on %s', async (_label, arrange) => {
+    const h = talkerOwnerHarness('remove');
+    arrange(h);
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_mutation_current_human_required' } });
+    expect(h.scheduler.removeTask).not.toHaveBeenCalled();
+  });
+
+  it('lets an assistant owner manage their own task without the talker switch', async () => {
+    const h = talkerOwnerHarness('remove');
+    h.scope.getBot = () => ({ config: {} });
+    h.scope.isAssistantOwnerOfChat = vi.fn((_app: string, _chat: string, _type: string, openId?: string) =>
+      openId === 'ou_talker');
+    expect((await h.run()).status).toBe(200);
+    expect(h.scheduler.removeTask).toHaveBeenCalledOnce();
+    expect(h.scope.isAssistantOwnerOfChat).toHaveBeenCalledWith('cli_target', 'oc_chat', 'group', 'ou_talker');
+  });
+
+  it('keeps an administrator able to manage a talker task even with the switch off', async () => {
+    const h = talkerOwnerHarness('remove');
+    h.scope.getBot = () => ({ config: {} });
+    h.scope.getDashboardAdminOpenIds = () => ['ou_talker'];
+    expect((await h.run()).status).toBe(200);
+    expect(h.scheduler.removeTask).toHaveBeenCalledOnce();
+  });
+});
+
+describe('message trigger updates through the managed route', () => {
+  const triggerBody = (h: ReturnType<typeof harness>) => {
+    h.scope.readJsonBody = async () => ({ sessionId: 's1', originCapability: 'c'.repeat(64),
+      originTurnId: 'om_human', action: 'update', id: 'a1b2c3d4',
+      messageTrigger: { senderIds: ['ou_mail_bot'], maxPerHour: 5 } });
+  };
+
+  it('lets the current human administrator set a trigger', async () => {
+    const h = harness('update');
+    h.record.kind = 'direct';
+    h.record.task.enabled = true;
+    triggerBody(h);
+    expect((await h.run()).status).toBe(200);
+    expect(h.scope.applyManagedScheduleUpdate).toHaveBeenCalledWith('a1b2c3d4', 'cli_target',
+      { messageTrigger: { senderIds: ['ou_mail_bot'], maxPerHour: 5 } });
+  });
+
+  it('lets the creator of a talker task set a trigger on their own task', async () => {
+    const h = talkerOwnerHarness('update');
+    triggerBody(h);
+    expect((await h.run()).status).toBe(200);
+    expect(h.scope.applyManagedScheduleUpdate).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['a non-administrator who did not create the task', (h: ReturnType<typeof harness>) => {
+      h.record.kind = 'direct';
+      h.ds.activeInteractiveTurn.caller.requestUserOpenId = 'ou_bystander';
+    }],
+    ['another talker on someone else\'s talker task', (h: ReturnType<typeof harness>) => {
+      h.record.controlOpenId = 'ou_other'; h.record.task.ownerOpenId = 'ou_other';
+    }],
+    ['a bot turn (the sending bot itself)', (h: ReturnType<typeof harness>) => {
+      h.record.kind = 'direct';
+      h.ds.activeInteractiveTurn.caller.senderType = 'bot';
+    }],
+  ])('refuses %s', async (_label, arrange) => {
+    const h = talkerOwnerHarness('update');
+    h.scope.getDashboardAdminOpenIds = () => ['ou_admin'];
+    arrange(h);
+    triggerBody(h);
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_mutation_current_human_required' } });
+    expect(h.scope.applyManagedScheduleUpdate).not.toHaveBeenCalled();
+  });
+
+  it('refuses a trigger on a delegated task before anything is written', async () => {
+    const h = harness('update');
+    triggerBody(h);
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'delegated_schedule_reauthorization_required' } });
+    expect(h.scope.applyManagedScheduleUpdate).not.toHaveBeenCalled();
+  });
+
+  it('rejects a malformed trigger at the wire boundary', async () => {
+    const h = harness('update');
+    h.record.kind = 'direct';
+    h.scope.readJsonBody = async () => ({ sessionId: 's1', originCapability: 'c'.repeat(64),
+      originTurnId: 'om_human', action: 'update', id: 'a1b2c3d4', messageTrigger: { senderIds: ['any bot'] } });
+    expect(await h.run()).toMatchObject({ status: 400, value: { error: 'invalid_message_trigger_senders' } });
+  });
 });

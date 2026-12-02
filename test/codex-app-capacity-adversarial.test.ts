@@ -2,8 +2,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { generateKeyPairSync } from 'node:crypto';
 import * as recovery from '../src/services/ordinary-turn-recovery.js';
 import { CODEX_CAPACITY_ERROR_CODE } from '../src/services/codex-transcript.js';
-import { codexCapacityRecoveryCli } from '../src/services/codex-app-failure.js';
-import { runnerFinalOutcome, codexAppSettlementOutcome } from '../src/services/runner-final-outcome.js';
+import { codexCapacityRecoveryCli, codexRecoveryEnabled } from '../src/services/codex-app-failure.js';
+import { runnerFinalOutcome, codexAppSettlementOutcome, appRunnerSilenceDisposition } from '../src/services/runner-final-outcome.js';
+import { isNativeGatewayCoreProcess } from '../src/core/runtime-mode.js';
 import { isCodexAppCliId } from '../src/adapters/cli/types.js';
 import { normalizeFinalUsage } from '../src/services/codex-app-runner-protocol.js';
 import { bridgePostText } from '../src/services/bridge-fallback-gate.js';
@@ -21,13 +22,47 @@ function deferred() { let resolve!: () => void; const promise = new Promise<void
 afterEach(() => { for (const s of sessions.splice(0)) recovery.disposeOrdinaryTurnRecovery(s); vi.useRealTimers(); });
 
 describe('capacity recovery adversarial interleavings', () => {
+  it('links the exact continuation lineage before accepting the input', async () => {
+    vi.useFakeTimers(); const h = host();
+    const previous = { resultId: 'a'.repeat(64), recoveryLogicalTurnId: 'om_original', recoveryAttempt: 0,
+      originalTurnId: 'om_original', turnId: 'om_original', caller: {} };
+    h.ds.session.failedTurnRecovery = previous;
+    const linked = vi.fn((session: any, logicalTurnId: string, turnId: string, recoveryAttempt: number) => {
+      session.session.failedTurnRecovery = { ...previous, recoveryLogicalTurnId: logicalTurnId, turnId, recoveryAttempt };
+      return { previous };
+    });
+    h.scope.linkRecoveryOutcomeContinuation = linked;
+    recovery.beginOrdinaryTurnRecovery(h.ds.session, 'om_original'); h.fail();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(linked).toHaveBeenCalledOnce();
+    expect(linked.mock.calls[0].slice(1)).toEqual(['om_original', expect.stringMatching(/^bmx-recovery-/), 1]);
+    expect(h.ds.session.failedTurnRecovery).toMatchObject({ recoveryLogicalTurnId: 'om_original', recoveryAttempt: 1 });
+    expect(h.send).toHaveBeenCalledOnce();
+    expect(h.ds.session.ordinaryTurnRecovery.status).toBe('running');
+  });
+
+  it('restores the previous recovery routing when continuation enqueue is rejected', async () => {
+    vi.useFakeTimers(); const h = host(); h.send.mockReturnValue(false);
+    const previous = { resultId: 'a'.repeat(64), recoveryLogicalTurnId: 'om_original', recoveryAttempt: 0,
+      originalTurnId: 'om_original', turnId: 'om_original', caller: {} };
+    h.ds.session.failedTurnRecovery = previous;
+    h.scope.linkRecoveryOutcomeContinuation = (session: any) => {
+      session.session.failedTurnRecovery = { ...previous, turnId: 'bmx-recovery-rejected', recoveryAttempt: 1 };
+      return { previous };
+    };
+    recovery.beginOrdinaryTurnRecovery(h.ds.session, 'om_original'); h.fail();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(h.ds.session.failedTurnRecovery).toBe(previous);
+    expect(h.ds.session.ordinaryTurnRecovery.status).toBe('attention_required');
+  });
+
   it('records one opt-out notice and cancels the timer even if disabling recovery cannot persist', async () => {
     vi.useFakeTimers(); const h = host();
     recovery.beginOrdinaryTurnRecovery(h.ds.session, 'om_original'); h.fail();
     h.botCfg.codexCapacityRecovery = false;
     h.persist.mockImplementation(() => { throw new Error('disk unavailable'); });
     const dispose = loadWorkerPoolFunction<any>('disposeIneligibleOrdinaryTurnRecovery', {
-      codexCapacityRecoveryCli, sessionCliId: () => 'codex-app',
+      codexCapacityRecoveryCli, codexRecoveryEnabled, sessionCliId: () => 'codex-app',
       ordinaryTurnRecoveryEligible: () => true, ordinaryTurnRecoveryStillOwnsSession: () => true,
       cancelOrdinaryRecoveryForUserInput: recovery.cancelOrdinaryTurnRecoveryForUserInput,
       disposeOrdinaryTurnRecovery: recovery.disposeOrdinaryTurnRecovery,
@@ -144,6 +179,7 @@ function signedWorker() {
   const send = vi.fn(), terminal = vi.fn();
   const scope: any = {
     lastInitConfig: { cliId: 'codex-app' }, isCodexAppCliId, normalizeFinalUsage, bridgePostText, runnerFinalOutcome,
+    appRunnerSilenceDisposition, isNativeGatewayCoreProcess,
     codexAppTurnDispatchQueue: queue, codexAppCompletionAwaitingFinal: true,
     codexAppTurnLiveness: { completeCurrent: vi.fn() }, codexAppGenerationCommits: [], codexAppRecoveredDispatches: [],
     randomBytes: () => ({ toString: () => 'request' }), turnExecutionClock: { peek: () => undefined },

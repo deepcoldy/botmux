@@ -2,16 +2,35 @@ import { execFileSync, type ChildProcess } from 'node:child_process';
 import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
-import { spawnNodeTsScript } from './helpers/ts-runner.js';
+import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { useWorkerTestModulesCleanup, workerTestModules } from './helpers/worker-test-modules.js';
+import { SessionController } from '../src/core/session-controller.js';
+import { SessionContractStore } from '../src/services/session-contract-store.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 
 const children = new Set<ChildProcess>();
 const tempDirs = new Set<string>();
 const tmuxSessions = new Set<string>();
+const contractStores = new Set<SessionContractStore>();
 const tmuxAvailable = (() => {
   try { execFileSync('tmux', ['-V'], { stdio: 'ignore' }); return true; } catch { return false; }
 })();
+
+beforeAll(() => {
+  workerTestModules();
+}, 120_000);
+useWorkerTestModulesCleanup();
+
+function spawnCompiledWorker(env: NodeJS.ProcessEnv): ChildProcess {
+  const modules = workerTestModules();
+  const child = modules.spawn(modules.path('worker.ts'), [], {
+    cwd: resolve('.'),
+    env,
+    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+  });
+  children.add(child);
+  return child;
+}
 
 async function stopChild(child: ChildProcess): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null) return;
@@ -30,6 +49,8 @@ afterEach(async () => {
     try { execFileSync('tmux', ['kill-session', '-t', session]); } catch { /* already stopped */ }
   }
   tmuxSessions.clear();
+  for (const store of contractStores) store.close();
+  contractStores.clear();
   for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
   tempDirs.clear();
 });
@@ -217,19 +238,14 @@ setInterval(() => {}, 1_000);
 
     const messages: WorkerToDaemon[] = [];
     const logs: string[] = [];
-    const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
-      cwd: resolve('.'),
-      env: {
-        ...process.env,
-        HOME: root,
-        SESSION_DATA_DIR: dataDir,
-        BOTMUX_SESSION_ID: 'sid-worker-traex-variant',
-        LARK_APP_ID: 'app_test',
-        LARK_APP_SECRET: 'secret',
-      },
-      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    const child = spawnCompiledWorker({
+      ...process.env,
+      HOME: root,
+      SESSION_DATA_DIR: dataDir,
+      BOTMUX_SESSION_ID: 'sid-worker-traex-variant',
+      LARK_APP_ID: 'app_test',
+      LARK_APP_SECRET: 'secret',
     });
-    children.add(child);
     child.on('message', raw => messages.push(raw as WorkerToDaemon));
     child.stdout?.on('data', chunk => logs.push(chunk.toString()));
     child.stderr?.on('data', chunk => logs.push(chunk.toString()));
@@ -277,19 +293,14 @@ setInterval(() => {}, 1_000);
 
     const messages: WorkerToDaemon[] = [];
     const logs: string[] = [];
-    const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
-      cwd: resolve('.'),
-      env: {
-        ...process.env,
-        HOME: root,
-        SESSION_DATA_DIR: dataDir,
-        BOTMUX_SESSION_ID: sessionId,
-        LARK_APP_ID: 'app_test',
-        LARK_APP_SECRET: 'secret',
-      },
-      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    const child = spawnCompiledWorker({
+      ...process.env,
+      HOME: root,
+      SESSION_DATA_DIR: dataDir,
+      BOTMUX_SESSION_ID: sessionId,
+      LARK_APP_ID: 'app_test',
+      LARK_APP_SECRET: 'secret',
     });
-    children.add(child);
     child.on('message', raw => {
       const message = raw as WorkerToDaemon;
       messages.push(message);
@@ -371,20 +382,15 @@ setInterval(() => {}, 1_000);
 
     const messages: WorkerToDaemon[] = [];
     const logs: string[] = [];
-    const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
-      cwd: resolve('.'),
-      env: {
-        ...process.env,
-        HOME: root,
-        SESSION_DATA_DIR: dataDir,
-        BOTMUX_SESSION_ID: sessionId,
-        LARK_APP_ID: 'app_test',
-        LARK_APP_SECRET: 'secret',
-        CLI_EXTRA_ARGS: '--forbidden-extra',
-      },
-      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    const child = spawnCompiledWorker({
+      ...process.env,
+      HOME: root,
+      SESSION_DATA_DIR: dataDir,
+      BOTMUX_SESSION_ID: sessionId,
+      LARK_APP_ID: 'app_test',
+      LARK_APP_SECRET: 'secret',
+      CLI_EXTRA_ARGS: '--forbidden-extra',
     });
-    children.add(child);
     child.on('message', raw => messages.push(raw as WorkerToDaemon));
     child.stdout?.on('data', chunk => logs.push(chunk.toString()));
     child.stderr?.on('data', chunk => logs.push(chunk.toString()));
@@ -470,29 +476,32 @@ setInterval(() => {}, 1_000);
     const transcriptPath = join(piSessionsDir, `20260810120000_${cliSessionId}.jsonl`);
     writeFileSync(transcriptPath, '');
 
+    const clearTrigger = join(root, 'clear-busy');
     const fakePi = join(root, 'fake-pi');
     writeFileSync(fakePi, `#!/usr/bin/env node
+const fs = require('node:fs');
 process.stdout.write('Working...\\n');
-setTimeout(() => process.stdout.write('\\x1b[2J\\x1b[HDone after transcript final\\n'), 4_500);
+const iv = setInterval(() => {
+  if (!fs.existsSync(${JSON.stringify(clearTrigger)})) return;
+  clearInterval(iv);
+  process.stdout.write('\\x1b[2J\\x1b[HDone after transcript final\\n');
+}, 25);
 setInterval(() => {}, 1_000);
 `);
     chmodSync(fakePi, 0o755);
 
     const messages: WorkerToDaemon[] = [];
     const logs: string[] = [];
-    const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
-      cwd: resolve('.'),
-      env: {
-        ...process.env,
-        HOME: root,
-        SESSION_DATA_DIR: dataDir,
-        BOTMUX_SESSION_ID: 'sid-worker-pi-busy',
-        LARK_APP_ID: 'app_test',
-        LARK_APP_SECRET: 'secret',
-      },
-      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    const child = spawnCompiledWorker({
+      ...process.env,
+      HOME: root,
+      SESSION_DATA_DIR: dataDir,
+      BOTMUX_SESSION_ID: 'sid-worker-pi-busy',
+      BOTMUX_TEST_IDLE_QUIESCENCE_MS: '700',
+      BOTMUX_TEST_IDLE_PROBE_INTERVAL_MS: '800',
+      LARK_APP_ID: 'app_test',
+      LARK_APP_SECRET: 'secret',
     });
-    children.add(child);
     child.on('message', raw => messages.push(raw as WorkerToDaemon));
     child.stdout?.on('data', chunk => logs.push(chunk.toString()));
     child.stderr?.on('data', chunk => logs.push(chunk.toString()));
@@ -516,13 +525,12 @@ setInterval(() => {}, 1_000);
     await waitForLog(child, logs, 'Codex bridge fresh-empty:');
     appendFileSync(transcriptPath, piTranscriptRecord('user', 'hello from argv'));
 
-    const deadline = Date.now() + 3_500;
-    while (Date.now() < deadline) {
-      await new Promise(resolvePromise => setTimeout(resolvePromise, 25));
-    }
+    await waitForLog(child, logs, 'screen-idle: authoritative viewport still shows busy marker');
+    await new Promise(resolvePromise => setTimeout(resolvePromise, 1_000));
     expect(messages.some(message => message.type === 'prompt_ready'), JSON.stringify(messages)).toBe(false);
 
     appendFileSync(transcriptPath, piTranscriptRecord('assistant', 'final answer', 'stop'));
+    writeFileSync(clearTrigger, '');
 
     const updates = await waitForSettledIdle(child, messages, logs);
     expect(updates[0]?.status).toBe('working');
@@ -544,22 +552,24 @@ setInterval(() => {}, 1_000);
     // Byte shape copied from a real Pi 1.3.0 pane: the editor's top border
     // carries `<braille frame> Working` with no ellipsis, each part in its own
     // SGR span, repainted every 80ms until the turn's TUI work ends.
+    const stopTrigger = join(root, 'stop-busy');
     const busyStopMarker = join(root, 'busy-stopped');
     const fakePi = join(root, 'fake-pi');
     writeFileSync(fakePi, `#!/usr/bin/env node
+const fs = require('node:fs');
 const frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 let frame = 0;
 const spin = setInterval(() => {
+  if (fs.existsSync(${JSON.stringify(stopTrigger)})) {
+    clearInterval(spin);
+    fs.writeFileSync(${JSON.stringify(busyStopMarker)}, String(Date.now()));
+    process.stdout.write('\\x1b[2J\\x1b[H' + '─'.repeat(40) + '\\n');
+    return;
+  }
   process.stdout.write('\\x1b[6;1H\\x1b[2K\\x1b[38;5;104m── \\x1b[39m\\x1b[38;5;104m'
     + frames[frame++ % frames.length] + '\\x1b[39m \\x1b[38;5;104mWorking\\x1b[39m\\x1b[38;5;104m '
     + '─'.repeat(40) + '\\x1b[39m');
 }, 80);
-setTimeout(() => {
-  clearInterval(spin);
-  const stoppedAt = String(Date.now());
-  void import('node:fs').then(fs => fs.writeFileSync(${JSON.stringify(busyStopMarker)}, stoppedAt));
-  process.stdout.write('\\x1b[2J\\x1b[H' + '─'.repeat(40) + '\\n');
-}, 6_000);
 setInterval(() => {}, 1_000);
 `);
     chmodSync(fakePi, 0o755);
@@ -567,19 +577,18 @@ setInterval(() => {}, 1_000);
     const messages: WorkerToDaemon[] = [];
     const promptReadyAt: number[] = [];
     const logs: string[] = [];
-    const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
-      cwd: resolve('.'),
-      env: {
-        ...process.env,
-        HOME: root,
-        SESSION_DATA_DIR: dataDir,
-        BOTMUX_SESSION_ID: 'sid-worker-pi13-busy',
-        LARK_APP_ID: 'app_test',
-        LARK_APP_SECRET: 'secret',
-      },
-      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    const child = spawnCompiledWorker({
+      ...process.env,
+      HOME: root,
+      SESSION_DATA_DIR: dataDir,
+      BOTMUX_SESSION_ID: 'sid-worker-pi13-busy',
+      BOTMUX_TEST_SCREEN_UPDATE_INTERVAL_MS: '500',
+      BOTMUX_TEST_IDLE_QUIESCENCE_MS: '700',
+      BOTMUX_TEST_IDLE_SPINNER_GUARD_MS: '900',
+      BOTMUX_TEST_IDLE_PROBE_INTERVAL_MS: '800',
+      LARK_APP_ID: 'app_test',
+      LARK_APP_SECRET: 'secret',
     });
-    children.add(child);
     child.on('message', raw => {
       const message = raw as WorkerToDaemon;
       messages.push(message);
@@ -615,6 +624,9 @@ setInterval(() => {}, 1_000);
       piTranscriptRecord('user', 'hello from argv')
       + piTranscriptRecord('assistant', 'final answer', 'stop'));
     await waitForLog(child, logs, 'authoritative viewport still shows busy marker; deferring prompt ready');
+    await new Promise(resolvePromise => setTimeout(resolvePromise, 600));
+    expect(promptReadyAt, logs.join('')).toHaveLength(0);
+    writeFileSync(stopTrigger, '');
 
     await waitForPromptReady(child, messages, logs);
     const busyStoppedAt = Number(readFileSync(busyStopMarker, 'utf8'));
@@ -623,30 +635,32 @@ setInterval(() => {}, 1_000);
   }, 30_000);
 
   it('does not fail open to idle at the 90s grace while the PTY is still streaming', async () => {
-    // The argv first-turn gate fails open after 90s without start evidence.
+    // The argv first-turn gate fails open after 90s without start evidence
+    // (compressed to 6s via BOTMUX_TEST_SPAWN_ARGV_TURN_START_EVIDENCE_GRACE_MS).
     // Here Pi animates a busy line busyPattern does not know (a future label
     // rename — exactly how 1.3.0 broke `Working...`), so the only remaining
-    // signal is that the PTY never goes quiet. Long by necessity: the grace
-    // is a real 90s timer inside the worker process.
+    // signal is that the PTY never goes quiet.
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-pi-failopen-'));
     tempDirs.add(root);
     const dataDir = join(root, 'session');
     mkdirSync(dataDir, { recursive: true });
 
+    const stopTrigger = join(root, 'stop-spin');
     const busyStopMarker = join(root, 'busy-stopped');
     const fakePi = join(root, 'fake-pi');
     writeFileSync(fakePi, `#!/usr/bin/env node
+const fs = require('node:fs');
 const frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 let frame = 0;
 const spin = setInterval(() => {
+  if (fs.existsSync(${JSON.stringify(stopTrigger)})) {
+    clearInterval(spin);
+    fs.writeFileSync(${JSON.stringify(busyStopMarker)}, String(Date.now()));
+    process.stdout.write('\\x1b[2J\\x1b[H' + '─'.repeat(40) + '\\n');
+    return;
+  }
   process.stdout.write('\\x1b[6;1H\\x1b[2K── ' + frames[frame++ % frames.length] + ' Pondering ' + '─'.repeat(40));
 }, 80);
-setTimeout(() => {
-  clearInterval(spin);
-  const stoppedAt = String(Date.now());
-  void import('node:fs').then(fs => fs.writeFileSync(${JSON.stringify(busyStopMarker)}, stoppedAt));
-  process.stdout.write('\\x1b[2J\\x1b[H' + '─'.repeat(40) + '\\n');
-}, 96_000);
 setInterval(() => {}, 1_000);
 `);
     chmodSync(fakePi, 0o755);
@@ -654,19 +668,21 @@ setInterval(() => {}, 1_000);
     const messages: WorkerToDaemon[] = [];
     const promptReadyAt: number[] = [];
     const logs: string[] = [];
-    const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
-      cwd: resolve('.'),
-      env: {
-        ...process.env,
-        HOME: root,
-        SESSION_DATA_DIR: dataDir,
-        BOTMUX_SESSION_ID: 'sid-worker-pi-failopen',
-        LARK_APP_ID: 'app_test',
-        LARK_APP_SECRET: 'secret',
-      },
-      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    const child = spawnCompiledWorker({
+      ...process.env,
+      HOME: root,
+      SESSION_DATA_DIR: dataDir,
+      BOTMUX_SESSION_ID: 'sid-worker-pi-failopen',
+      // Preserve production ordering: firstPromptTimeout (15s) < structured pre-start
+      // grace (20s) < argv fail-open grace (90s), uniformly compressed (~10x).
+      BOTMUX_TEST_FIRST_PROMPT_TIMEOUT_MS: '1500',
+      BOTMUX_TEST_STRUCTURED_SUBMIT_START_GRACE_MS: '2000',
+      BOTMUX_TEST_STRUCTURED_UNCONFIRMED_ATTRIBUTION_GRACE_MS: '2000',
+      BOTMUX_TEST_STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS: '2500',
+      BOTMUX_TEST_SPAWN_ARGV_TURN_START_EVIDENCE_GRACE_MS: '6000',
+      LARK_APP_ID: 'app_test',
+      LARK_APP_SECRET: 'secret',
     });
-    children.add(child);
     child.on('message', raw => {
       const message = raw as WorkerToDaemon;
       messages.push(message);
@@ -691,13 +707,15 @@ setInterval(() => {}, 1_000);
       turnId: 'om_turn',
     } satisfies DaemonToWorker);
 
-    await waitForLog(child, logs, 'holding fail-open until it goes quiet', 100_000);
+    await waitForLog(child, logs, 'holding fail-open until it goes quiet', 25_000);
+    await new Promise(resolvePromise => setTimeout(resolvePromise, 1_000));
     expect(promptReadyAt, logs.join('')).toHaveLength(0);
+    writeFileSync(stopTrigger, '');
 
     await waitForPromptReady(child, messages, logs);
     const busyStoppedAt = Number(readFileSync(busyStopMarker, 'utf8'));
     expect(promptReadyAt[0]).toBeGreaterThanOrEqual(busyStoppedAt);
-  }, 130_000);
+  }, 60_000);
 
   it('defers a Pi transcript final that lands while the viewport still shows Working...', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-pi-external-busy-'));
@@ -713,33 +731,32 @@ setInterval(() => {}, 1_000);
     const transcriptPath = join(piSessionsDir, `20260810120000_${cliSessionId}.jsonl`);
     writeFileSync(transcriptPath, '');
 
+    const clearTrigger = join(root, 'clear-busy');
     const fakePi = join(root, 'fake-pi');
-    // The marker stays up long enough for the worst-case ingest path: even if
-    // fs.watch drops the append (documented macOS FSEvents gap) and the 1s
-    // bridge poller has to pick it up, the external idle still lands while
-    // the viewport is busy.
     writeFileSync(fakePi, `#!/usr/bin/env node
+const fs = require('node:fs');
 process.stdout.write('Working...\\n');
-setTimeout(() => process.stdout.write('\\x1b[2J\\x1b[HDone after transcript final\\n'), 6_000);
+const iv = setInterval(() => {
+  if (!fs.existsSync(${JSON.stringify(clearTrigger)})) return;
+  clearInterval(iv);
+  process.stdout.write('\\x1b[2J\\x1b[HDone after transcript final\\n');
+}, 25);
 setInterval(() => {}, 1_000);
 `);
     chmodSync(fakePi, 0o755);
 
     const messages: WorkerToDaemon[] = [];
     const logs: string[] = [];
-    const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
-      cwd: resolve('.'),
-      env: {
-        ...process.env,
-        HOME: root,
-        SESSION_DATA_DIR: dataDir,
-        BOTMUX_SESSION_ID: 'sid-worker-pi-external-busy',
-        LARK_APP_ID: 'app_test',
-        LARK_APP_SECRET: 'secret',
-      },
-      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    const child = spawnCompiledWorker({
+      ...process.env,
+      HOME: root,
+      SESSION_DATA_DIR: dataDir,
+      BOTMUX_SESSION_ID: 'sid-worker-pi-external-busy',
+      BOTMUX_TEST_IDLE_QUIESCENCE_MS: '700',
+      BOTMUX_TEST_IDLE_PROBE_INTERVAL_MS: '800',
+      LARK_APP_ID: 'app_test',
+      LARK_APP_SECRET: 'secret',
     });
-    children.add(child);
     child.on('message', raw => messages.push(raw as WorkerToDaemon));
     child.stdout?.on('data', chunk => logs.push(chunk.toString()));
     child.stderr?.on('data', chunk => logs.push(chunk.toString()));
@@ -760,41 +777,21 @@ setInterval(() => {}, 1_000);
       turnId: 'om_turn',
     } satisfies DaemonToWorker);
 
-    // The bridge must be attached before the terminal record lands, otherwise
-    // the append below is never ingested and no external idle fires at all.
     await waitForLog(child, logs, 'Codex bridge fresh-empty:');
-    // The turn's start: real Pi writes the user record when it begins
-    // consuming the argv prompt (required now that a started-without-terminal
-    // pi turn lifecycle-blocks ready).
     appendFileSync(transcriptPath, piTranscriptRecord('user', 'hello from argv'));
-    // Wait until the authoritative viewport provably shows Working... — the
-    // first quiescence screen-idle deferral is that proof. Appending earlier
-    // would race the fake's first write into the backend capture and the
-    // external idle would correctly fall through instead of being deferred.
     await waitForLog(child, logs, 'screen-idle: authoritative viewport still shows busy marker');
 
-    // assistant_final while the TUI still shows Working... — the race this
-    // regression covers. drainPiTranscript maps a stopReason:"stop" record
-    // without tool calls to a terminal assistant_final, and codexBridgeIngest
-    // fireIdle()s on it (source=external).
     appendFileSync(transcriptPath, piTranscriptRecord('assistant', 'final answer', 'stop'));
 
-    // The external idle MUST reach the busy-viewport guard (this log line is
-    // the proof the transcript final was ingested and deferred — without it
-    // the ready assertions below could pass vacuously)...
     await waitForLog(child, logs, 'external-idle: authoritative viewport still shows busy marker');
-    // ...and no prompt_ready may escape while the marker remains on screen.
-    // (Without the guard this fireIdle marks ready immediately, so the 1.5s
-    // window is ample for the bug to surface.)
-    await new Promise(resolvePromise => setTimeout(resolvePromise, 1_500));
+    await new Promise(resolvePromise => setTimeout(resolvePromise, 1_200));
     expect(messages.some(message => message.type === 'prompt_ready'), JSON.stringify(messages)).toBe(false);
     expect(
       messages.some(message => message.type === 'screen_update' && message.status === 'idle'),
       JSON.stringify(messages),
     ).toBe(false);
 
-    // Once the fake clears Working..., readiness follows (busy probe or the
-    // clear redraw's quiescence, whichever matures first).
+    writeFileSync(clearTrigger, '');
     await waitForPromptReady(child, messages, logs);
 
     const updates = await waitForScreenUpdates(
@@ -813,6 +810,16 @@ setInterval(() => {}, 1_000);
     tempDirs.add(root);
     const dataDir = join(root, 'session');
     mkdirSync(dataDir, { recursive: true });
+    const ds: any = {
+      session: { sessionId: 'sid-worker-pi-first-turn', status: 'active', cliId: 'pi', workerGeneration: 1 },
+      larkAppId: 'app_test', workerGeneration: 1,
+    };
+    const store = new SessionContractStore(root, 'app_test');
+    contractStores.add(store);
+    const controller = new SessionController(ds, store);
+    const sessionContract = controller.bindWorker(1);
+    const execution = controller.admitInput('om_turn');
+    const admissions: Array<{ type: string; status?: string; kind: string; reason?: string }> = [];
 
     // Realistic transcript shape (user at start, terminal at end) — a started
     // pi turn without a terminal lifecycle-blocks ready.
@@ -826,30 +833,62 @@ setInterval(() => {}, 1_000);
     // whole first turn, then clears the screen so the turn settles idle. The
     // window must span at least a couple of SCREEN_UPDATE_INTERVAL_MS ticks so the
     // first-turn publisher gets a chance to emit the projected working.
+    const clearTrigger = join(root, 'clear-busy');
     const fakePi = join(root, 'fake-pi');
     writeFileSync(fakePi, `#!/usr/bin/env node
+const fs = require('node:fs');
 process.stdout.write('Working...\\n');
-setTimeout(() => process.stdout.write('\\x1b[2J\\x1b[HDone after transcript final\\n'), 6_000);
+const iv = setInterval(() => {
+  if (!fs.existsSync(${JSON.stringify(clearTrigger)})) return;
+  clearInterval(iv);
+  process.stdout.write('\\x1b[2J\\x1b[HDone after transcript final\\n');
+}, 25);
 setInterval(() => {}, 1_000);
 `);
     chmodSync(fakePi, 0o755);
 
     const messages: WorkerToDaemon[] = [];
     const logs: string[] = [];
-    const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
-      cwd: resolve('.'),
-      env: {
-        ...process.env,
-        HOME: root,
-        SESSION_DATA_DIR: dataDir,
-        BOTMUX_SESSION_ID: 'sid-worker-pi-first-turn',
-        LARK_APP_ID: 'app_test',
-        LARK_APP_SECRET: 'secret',
-      },
-      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    const child = spawnCompiledWorker({
+      ...process.env,
+      HOME: root,
+      SESSION_DATA_DIR: dataDir,
+      BOTMUX_SESSION_ID: 'sid-worker-pi-first-turn',
+      BOTMUX_TEST_SCREEN_UPDATE_INTERVAL_MS: '500',
+      BOTMUX_TEST_IDLE_QUIESCENCE_MS: '700',
+      BOTMUX_TEST_IDLE_PROBE_INTERVAL_MS: '800',
+      LARK_APP_ID: 'app_test',
+      LARK_APP_SECRET: 'secret',
     });
-    children.add(child);
-    child.on('message', raw => messages.push(raw as WorkerToDaemon));
+    child.on('message', raw => {
+      const message = raw as WorkerToDaemon;
+      messages.push(message);
+      // Minimal production-shaped host: reserve/bind the real contract, then
+      // admit every ordinary worker event through the real controller.
+      if (message.type === 'runtime_binding_started') {
+        controller.reserveBinding(message.bindingId, sessionContract.worker);
+        const reservation = controller.store.binding(controller.ref, message.bindingId)!;
+        child.send({ type: 'runtime_contract_reserved', bindingId: message.bindingId, runtime: reservation.ref, mayStart: true });
+        return;
+      }
+      if (message.type === 'runtime_binding') {
+        const runtime = controller.bindRuntime(message.bindingId, sessionContract.worker, message.identity);
+        child.send({
+          type: 'runtime_contract_assigned', bindingId: message.bindingId, runtime: runtime.ref,
+          mayExecute: runtime.phase !== 'retiring',
+          executions: store.executions(controller.ref).filter(value => value.runtime?.runtimeId === runtime.ref.runtimeId).map(value => value.ref),
+          admissionStates: store.executions(controller.ref).map(({ ref, runtime, phase }) => ({ ref, runtime, phase })),
+        });
+        return;
+      }
+      const admission = controller.ingest(message, sessionContract.worker);
+      admissions.push({
+        type: message.type,
+        ...(message.type === 'screen_update' ? { status: message.status } : {}),
+        kind: admission.kind,
+        ...('reason' in admission ? { reason: admission.reason } : {}),
+      });
+    });
     child.stdout?.on('data', chunk => logs.push(chunk.toString()));
     child.stderr?.on('data', chunk => logs.push(chunk.toString()));
 
@@ -867,6 +906,8 @@ setInterval(() => {}, 1_000);
       larkAppId: 'app_test',
       larkAppSecret: 'secret',
       turnId: 'om_turn',
+      sessionContract,
+      sessionCommand: { version: 2, execution },
     } satisfies DaemonToWorker);
 
     await waitForLog(child, logs, 'Codex bridge fresh-empty:');
@@ -888,10 +929,17 @@ setInterval(() => {}, 1_000);
     );
     expect(preReady.some(message => message.status === 'working'), JSON.stringify(messages)).toBe(true);
     expect(messages.some(message => message.type === 'prompt_ready'), JSON.stringify(messages)).toBe(false);
+    // Raw worker output alone is insufficient: the old cold start emitted a
+    // working frame whose execution had never been bound, so the host refused it.
+    expect(admissions.filter(value => value.type === 'turn_execution_started').map(value => value.kind)).toEqual(['current']);
+    expect(admissions, JSON.stringify(admissions)).toContainEqual({ type: 'screen_update', status: 'working', kind: 'current' });
+    expect(store.execution(controller.ref, execution.executionId)).toMatchObject({ phase: 'submitting' });
+    expect(store.execution(controller.ref, execution.executionId)?.runtime).toBeDefined();
+    // Let another screen-update tick run to prove working dedup before clearing.
+    await new Promise(resolvePromise => setTimeout(resolvePromise, 700));
     // The turn's terminal: readiness follows once the fake clears Working...
-    // (external idle defers on the busy viewport, then the probe/quiescence
-    // finishes the turn).
     appendFileSync(transcriptPath, piTranscriptRecord('assistant', 'final answer', 'stop'));
+    writeFileSync(clearTrigger, '');
     // Dedup: the publisher sends `working` at most once per first turn even
     // though it runs every tick (lastSentStatus guard). Count the working
     // updates emitted before the first prompt_ready lands.
@@ -955,19 +1003,16 @@ setInterval(() => {
 
     const messages: WorkerToDaemon[] = [];
     const logs: string[] = [];
-    const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
-      cwd: resolve('.'),
-      env: {
-        ...process.env,
-        HOME: root,
-        SESSION_DATA_DIR: dataDir,
-        BOTMUX_SESSION_ID: 'sid-worker-pi-startup-gap',
-        LARK_APP_ID: 'app_test',
-        LARK_APP_SECRET: 'secret',
-      },
-      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    const child = spawnCompiledWorker({
+      ...process.env,
+      HOME: root,
+      SESSION_DATA_DIR: dataDir,
+      BOTMUX_SESSION_ID: 'sid-worker-pi-startup-gap',
+      BOTMUX_TEST_SCREEN_UPDATE_INTERVAL_MS: '500',
+      BOTMUX_TEST_IDLE_QUIESCENCE_MS: '700',
+      LARK_APP_ID: 'app_test',
+      LARK_APP_SECRET: 'secret',
     });
-    children.add(child);
     child.on('message', raw => messages.push(raw as WorkerToDaemon));
     child.stdout?.on('data', chunk => logs.push(chunk.toString()));
     child.stderr?.on('data', chunk => logs.push(chunk.toString()));
@@ -1056,19 +1101,16 @@ setInterval(() => {}, 1_000);
 
     const messages: WorkerToDaemon[] = [];
     const logs: string[] = [];
-    const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
-      cwd: resolve('.'),
-      env: {
-        ...process.env,
-        HOME: root,
-        SESSION_DATA_DIR: dataDir,
-        BOTMUX_SESSION_ID: 'sid-worker-pi-queued-deadlock',
-        LARK_APP_ID: 'app_test',
-        LARK_APP_SECRET: 'secret',
-      },
-      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    const child = spawnCompiledWorker({
+      ...process.env,
+      HOME: root,
+      SESSION_DATA_DIR: dataDir,
+      BOTMUX_SESSION_ID: 'sid-worker-pi-queued-deadlock',
+      BOTMUX_TEST_IDLE_QUIESCENCE_MS: '700',
+      BOTMUX_TEST_IDLE_PROBE_INTERVAL_MS: '800',
+      LARK_APP_ID: 'app_test',
+      LARK_APP_SECRET: 'secret',
     });
-    children.add(child);
     child.on('message', raw => messages.push(raw as WorkerToDaemon));
     child.stdout?.on('data', chunk => logs.push(chunk.toString()));
     child.stderr?.on('data', chunk => logs.push(chunk.toString()));
@@ -1133,29 +1175,32 @@ setInterval(() => {}, 1_000);
 
     // Input box at spawn, then one later output burst so a quiescence edge can
     // re-drive markPromptReady() after the user record lands.
+    const streamTrigger = join(root, 'emit-stream');
     const fakePi = join(root, 'fake-pi');
     writeFileSync(fakePi, `#!/usr/bin/env node
+const fs = require('node:fs');
 process.stdout.write('┌─ pi ──────────┐\\n│ ❯ type here   │\\n└───────────────┘\\n');
-setTimeout(() => process.stdout.write('streaming tokens\\n'), 10_000);
+const iv = setInterval(() => {
+  if (!fs.existsSync(${JSON.stringify(streamTrigger)})) return;
+  clearInterval(iv);
+  process.stdout.write('streaming tokens\\n');
+}, 25);
 setInterval(() => {}, 1_000);
 `);
     chmodSync(fakePi, 0o755);
 
     const messages: WorkerToDaemon[] = [];
     const logs: string[] = [];
-    const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
-      cwd: resolve('.'),
-      env: {
-        ...process.env,
-        HOME: root,
-        SESSION_DATA_DIR: dataDir,
-        BOTMUX_SESSION_ID: 'sid-worker-pi-startup-hold',
-        LARK_APP_ID: 'app_test',
-        LARK_APP_SECRET: 'secret',
-      },
-      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    const child = spawnCompiledWorker({
+      ...process.env,
+      HOME: root,
+      SESSION_DATA_DIR: dataDir,
+      BOTMUX_SESSION_ID: 'sid-worker-pi-startup-hold',
+      BOTMUX_TEST_IDLE_QUIESCENCE_MS: '700',
+      BOTMUX_TEST_IDLE_PROBE_INTERVAL_MS: '900',
+      LARK_APP_ID: 'app_test',
+      LARK_APP_SECRET: 'secret',
     });
-    children.add(child);
     child.on('message', raw => messages.push(raw as WorkerToDaemon));
     child.stdout?.on('data', chunk => logs.push(chunk.toString()));
     child.stderr?.on('data', chunk => logs.push(chunk.toString()));
@@ -1190,17 +1235,17 @@ setInterval(() => {}, 1_000);
     // ...and must NOT deliver the queued message while there is still no
     // turn-start evidence (this window also covers the queued-message busy
     // probe's rejected markPromptReady()).
-    await new Promise(resolvePromise => setTimeout(resolvePromise, 3_000));
+    await new Promise(resolvePromise => setTimeout(resolvePromise, 1_500));
     expect(
       logs.some(entry => entry.includes('Writing to PTY (flush)')),
       logs.join(''),
     ).toBe(false);
     expect(messages.some(message => message.type === 'prompt_ready'), JSON.stringify(messages)).toBe(false);
 
-    // Turn-start evidence lands (started turn, still no terminal). The next
-    // rejected-ready edge (quiescence after the fake's 10s output, or the 15s
-    // first-prompt timeout probe) must deliver the queued message.
+    // Turn-start evidence lands (started turn, still no terminal). Trigger the
+    // follow-up output so quiescence re-drives markPromptReady().
     appendFileSync(transcriptPath, piTranscriptRecord('user', 'hello from argv'));
+    writeFileSync(streamTrigger, '');
     await waitForLog(child, logs, 'Writing to PTY (flush): "second message please');
     expect(messages.some(message => message.type === 'prompt_ready'), JSON.stringify(messages)).toBe(false);
   }, 35_000);
@@ -1234,24 +1279,21 @@ setInterval(() => {}, 1_000);
 
     const messages: WorkerToDaemon[] = [];
     const logs: string[] = [];
-    const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
-      cwd: resolve('.'),
-      env: {
-        ...process.env,
-        HOME: root,
-        SESSION_DATA_DIR: dataDir,
-        BOTMUX_SESSION_ID: 'sid-worker-pi-slow-evidence',
-        LARK_APP_ID: 'app_test',
-        LARK_APP_SECRET: 'secret',
-      },
-      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    const child = spawnCompiledWorker({
+      ...process.env,
+      HOME: root,
+      SESSION_DATA_DIR: dataDir,
+      BOTMUX_SESSION_ID: 'sid-worker-pi-slow-evidence',
+      BOTMUX_TEST_FIRST_PROMPT_TIMEOUT_MS: '3000',
+      BOTMUX_TEST_IDLE_QUIESCENCE_MS: '700',
+      BOTMUX_TEST_IDLE_PROBE_INTERVAL_MS: '900',
+      LARK_APP_ID: 'app_test',
+      LARK_APP_SECRET: 'secret',
     });
-    children.add(child);
     child.on('message', raw => messages.push(raw as WorkerToDaemon));
     child.stdout?.on('data', chunk => logs.push(chunk.toString()));
     child.stderr?.on('data', chunk => logs.push(chunk.toString()));
 
-    const initSentAt = Date.now();
     child.send({
       type: 'init',
       sessionId: 'sid-worker-pi-slow-evidence',
@@ -1269,6 +1311,7 @@ setInterval(() => {}, 1_000);
     } satisfies DaemonToWorker);
 
     await waitForLog(child, logs, 'Codex bridge fresh-empty:');
+    const bridgeReadyAt = Date.now();
     child.send({
       type: 'message',
       content: 'second message please',
@@ -1276,10 +1319,10 @@ setInterval(() => {}, 1_000);
     } satisfies DaemonToWorker);
     await waitForLog(child, logs, 'Queued message (');
 
-    // Outlive the 15s first-prompt timeout (its probe fires one rejected
+    // Outlive the scaled 3s first-prompt timeout (its probe fires one rejected
     // markPromptReady and stops). Everything that could deliver has now died.
-    while (Date.now() - initSentAt < 17_000) {
-      await new Promise(resolvePromise => setTimeout(resolvePromise, 100));
+    while (Date.now() - bridgeReadyAt < 4_200) {
+      await new Promise(resolvePromise => setTimeout(resolvePromise, 50));
     }
     expect(
       logs.some(entry => entry.includes('Writing to PTY (flush)')),
@@ -1308,6 +1351,18 @@ setInterval(() => {}, 1_000);
     tempDirs.add(root);
     const dataDir = join(root, 'session');
     mkdirSync(dataDir, { recursive: true });
+    const ds: any = {
+      session: { sessionId: 'sid-worker-grok-first-turn', status: 'active', cliId: 'grok', workerGeneration: 1 },
+      initConfig: { cliId: 'grok', backendType: 'pty' },
+      larkAppId: 'app_test', workerGeneration: 1,
+    };
+    const store = new SessionContractStore(root, 'app_test');
+    contractStores.add(store);
+    const controller = new SessionController(ds, store);
+    const sessionContract = controller.bindWorker(1);
+    const execution = controller.admitInput('om_turn');
+    let delayedAssignment: Extract<DaemonToWorker, { type: 'runtime_contract_assigned' }> | undefined;
+    const admissions: Array<{ type: string; kind: string; reason?: string }> = [];
 
     // Fake Grok: emit output for ~4s (so the 2s first-turn publisher tick fires and
     // sends the projected working while awaitingFirstPrompt), WITHOUT ever rendering
@@ -1322,27 +1377,46 @@ setInterval(() => {}, 1_000);
     writeFileSync(fakeGrok, `#!/usr/bin/env node
 process.stdout.write('❯ booting\\n');
 let n = 0;
-const iv = setInterval(() => { process.stdout.write('.'); if (++n >= 8) clearInterval(iv); }, 500);
+const iv = setInterval(() => { process.stdout.write('.'); if (++n >= 5) clearInterval(iv); }, 300);
 setInterval(() => {}, 1_000);
 `);
     chmodSync(fakeGrok, 0o755);
 
     const messages: WorkerToDaemon[] = [];
     const logs: string[] = [];
-    const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
-      cwd: resolve('.'),
-      env: {
-        ...process.env,
-        HOME: root,
-        SESSION_DATA_DIR: dataDir,
-        BOTMUX_SESSION_ID: 'sid-worker-grok-first-turn',
-        LARK_APP_ID: 'app_test',
-        LARK_APP_SECRET: 'secret',
-      },
-      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    const child = spawnCompiledWorker({
+      ...process.env,
+      HOME: root,
+      SESSION_DATA_DIR: dataDir,
+      BOTMUX_SESSION_ID: 'sid-worker-grok-first-turn',
+      BOTMUX_TEST_SCREEN_UPDATE_INTERVAL_MS: '500',
+      BOTMUX_TEST_IDLE_QUIESCENCE_MS: '700',
+      LARK_APP_ID: 'app_test',
+      LARK_APP_SECRET: 'secret',
     });
-    children.add(child);
-    child.on('message', raw => messages.push(raw as WorkerToDaemon));
+    child.on('message', raw => {
+      const message = raw as WorkerToDaemon;
+      messages.push(message);
+      if (message.type === 'runtime_binding_started') {
+        controller.reserveBinding(message.bindingId, sessionContract.worker);
+        const reservation = controller.store.binding(controller.ref, message.bindingId)!;
+        child.send({ type: 'runtime_contract_reserved', bindingId: message.bindingId, runtime: reservation.ref, mayStart: true });
+        return;
+      }
+      if (message.type === 'runtime_binding') {
+        const runtime = controller.bindRuntime(message.bindingId, sessionContract.worker, message.identity);
+        // Deliberately hold the assignment until the first pre-execution ready.
+        delayedAssignment = {
+          type: 'runtime_contract_assigned', bindingId: message.bindingId, runtime: runtime.ref,
+          mayExecute: runtime.phase !== 'retiring',
+          executions: store.executions(controller.ref).filter(value => value.runtime?.runtimeId === runtime.ref.runtimeId).map(value => value.ref),
+          admissionStates: store.executions(controller.ref).map(({ ref, runtime, phase }) => ({ ref, runtime, phase })),
+        };
+        return;
+      }
+      const admission = controller.ingest(message, sessionContract.worker);
+      admissions.push({ type: message.type, kind: admission.kind, ...('reason' in admission ? { reason: admission.reason } : {}) });
+    });
     child.stdout?.on('data', chunk => logs.push(chunk.toString()));
     child.stderr?.on('data', chunk => logs.push(chunk.toString()));
 
@@ -1359,6 +1433,8 @@ setInterval(() => {}, 1_000);
       larkAppId: 'app_test',
       larkAppSecret: 'secret',
       turnId: 'om_turn',
+      sessionContract,
+      sessionCommand: { version: 2, execution },
     } satisfies DaemonToWorker);
 
     // The first-turn publisher emits the projected working before any ready edge.
@@ -1367,6 +1443,13 @@ setInterval(() => {}, 1_000);
     // working. Reaching this log proves we passed the generic-snapshot point (9337)
     // that the fix must keep from emitting idle.
     await waitForLog(child, logs, 'reporting working (not idle) so turn reactions can settle later');
+    expect(delayedAssignment).toBeDefined();
+    child.send(delayedAssignment!);
+    const started = await waitForMessage(child, messages, 'turn_execution_started', logs);
+    expect(started.sessionContract?.scope.runtime).toBeDefined();
+    expect(admissions).toContainEqual({ type: 'turn_execution_started', kind: 'current' });
+    expect(store.execution(controller.ref, execution.executionId)).toMatchObject({ phase: 'submitting' });
+    expect(store.execution(controller.ref, execution.executionId)?.runtime).toBeDefined();
     // Let any stray snapshot land.
     await new Promise(resolvePromise => setTimeout(resolvePromise, 500));
 
@@ -1423,19 +1506,16 @@ setInterval(() => {}, 1_000);
 
     const messages: WorkerToDaemon[] = [];
     const logs: string[] = [];
-    const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
-      cwd: resolve('.'),
-      env: {
-        ...process.env,
-        HOME: root,
-        SESSION_DATA_DIR: dataDir,
-        BOTMUX_SESSION_ID: 'sid-worker-pi-adopt-busy',
-        LARK_APP_ID: 'app_test',
-        LARK_APP_SECRET: 'secret',
-      },
-      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    const child = spawnCompiledWorker({
+      ...process.env,
+      HOME: root,
+      SESSION_DATA_DIR: dataDir,
+      BOTMUX_SESSION_ID: 'sid-worker-pi-adopt-busy',
+      BOTMUX_TEST_IDLE_QUIESCENCE_MS: '700',
+      BOTMUX_TEST_IDLE_PROBE_INTERVAL_MS: '900',
+      LARK_APP_ID: 'app_test',
+      LARK_APP_SECRET: 'secret',
     });
-    children.add(child);
     child.on('message', raw => messages.push(raw as WorkerToDaemon));
     child.stdout?.on('data', chunk => logs.push(chunk.toString()));
     child.stderr?.on('data', chunk => logs.push(chunk.toString()));
@@ -1463,9 +1543,9 @@ setInterval(() => {}, 1_000);
 
     // Quiescence fires while Working... is on screen: the adopt idle exit must
     // defer, and the busy probe that takes over must keep deferring for as long
-    // as the marker stays (one probe interval is 3.5s).
+    // as the marker stays (one scaled probe interval is 0.9s).
     await waitForLog(child, logs, 'adopt-idle: authoritative viewport still shows busy marker; deferring prompt ready');
-    await new Promise(resolvePromise => setTimeout(resolvePromise, 4_500));
+    await new Promise(resolvePromise => setTimeout(resolvePromise, 1_500));
     expect(messages.some(message => message.type === 'prompt_ready'), JSON.stringify(messages)).toBe(false);
 
     writeFileSync(finishBusy, '');
@@ -1495,19 +1575,14 @@ setInterval(() => {}, 1_000);
 
     const messages: WorkerToDaemon[] = [];
     const logs: string[] = [];
-    const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
-      cwd: resolve('.'),
-      env: {
-        ...process.env,
-        HOME: root,
-        SESSION_DATA_DIR: dataDir,
-        BOTMUX_SESSION_ID: 'sid-worker-adopt-attest',
-        LARK_APP_ID: 'app_test',
-        LARK_APP_SECRET: 'secret',
-      },
-      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    const child = spawnCompiledWorker({
+      ...process.env,
+      HOME: root,
+      SESSION_DATA_DIR: dataDir,
+      BOTMUX_SESSION_ID: 'sid-worker-adopt-attest',
+      LARK_APP_ID: 'app_test',
+      LARK_APP_SECRET: 'secret',
     });
-    children.add(child);
     child.on('message', raw => messages.push(raw as WorkerToDaemon));
     child.stdout?.on('data', chunk => logs.push(chunk.toString()));
     child.stderr?.on('data', chunk => logs.push(chunk.toString()));
@@ -1574,19 +1649,14 @@ setInterval(() => {}, 1_000);
 
     const messages: WorkerToDaemon[] = [];
     const logs: string[] = [];
-    const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
-      cwd: resolve('.'),
-      env: {
-        ...process.env,
-        HOME: root,
-        SESSION_DATA_DIR: dataDir,
-        BOTMUX_SESSION_ID: 'sid-worker-argv-reaction',
-        LARK_APP_ID: 'app_test',
-        LARK_APP_SECRET: 'secret',
-      },
-      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    const child = spawnCompiledWorker({
+      ...process.env,
+      HOME: root,
+      SESSION_DATA_DIR: dataDir,
+      BOTMUX_SESSION_ID: 'sid-worker-argv-reaction',
+      LARK_APP_ID: 'app_test',
+      LARK_APP_SECRET: 'secret',
     });
-    children.add(child);
     child.on('message', raw => messages.push(raw as WorkerToDaemon));
     child.stdout?.on('data', chunk => logs.push(chunk.toString()));
     child.stderr?.on('data', chunk => logs.push(chunk.toString()));

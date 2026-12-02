@@ -33,6 +33,7 @@ import { accessForPath, compileToBwrap, relocateSymlinkedBaselineRules, type FsP
 import { bwrapExecutable, bwrapNamespaceDocUrl, classifyBwrapNamespaceFailure, type BwrapNamespaceFailure } from '../../core/system-bwrap.js';
 import { CA_BUNDLE_ENV_KEYS, PROXY_ENV_KEYS } from '../../utils/child-env.js';
 import { isStandaloneBinary } from '../../core/self-spawn.js';
+import { isCoreOnlyProcess } from '../../core/runtime-mode.js';
 import { linuxIsolationLaunch, linuxIsolationLaunchViaArgsFile } from '../../core/linux-isolation.js';
 import {
   MCP_GATEWAY_REQUIRED_ENV,
@@ -49,6 +50,7 @@ import { isValidPluginId } from '../../core/plugins/ids.js';
 import { cliSurvivesWorkerExit } from '../../core/cli-pid-marker-handoff.js';
 import { SANDBOX_RELAY_ROUTE_GATE_ENV } from '../../core/sandbox-send-route.js';
 import { safeRequirementUrl } from '../../core/dispatch-task-tree.js';
+import { normalizeRemoteRunnerSessionToolRequest, type RemoteRunnerSessionToolRequest } from './remote-runner-protocol.js';
 
 /** Verify (and best-effort auto-install) bubblewrap so the user needn't
  *  pre-install. Installs via the system package manager when the daemon can
@@ -287,6 +289,11 @@ export interface CredentialOnlyRelayOutbox {
   cleanup: () => void;
 }
 
+export interface SandboxRelayOutbox {
+  outbox: string;
+  cleanup: () => void;
+}
+
 function credentialOnlyRelayPaths(opts: { sessionId: string; dataDir: string }): {
   sessionsRoot: string;
   sessionRoot: string;
@@ -358,6 +365,49 @@ export function reattachableRelayOutbox(sessionRoot: string): string | null {
     return null;
   }
   return outbox;
+}
+
+/** Provision the host-owned relay used by the macOS Seatbelt file sandbox.
+ *
+ * Linux's full sandbox creates this same tree as part of prepareDirectSandbox,
+ * while Seatbelt has no mount namespace setup phase. Keep provisioning here so
+ * the worker can add the exact outbox to the shared FsPolicy before compiling
+ * the profile, then inject BOTMUX_SEND_RELAY into the confined child.
+ *
+ * This helper is intentionally platform-neutral for deterministic tests; the
+ * worker is the platform gate. */
+export function prepareSandboxRelayOutbox(opts: {
+  sessionId: string;
+  dataDir: string;
+}): SandboxRelayOutbox | null {
+  const sessionsRoot = join(canonical(opts.dataDir), 'sandboxes');
+  const sessionRoot = join(sessionsRoot, opts.sessionId);
+  const outbox = join(sessionRoot, 'outbox');
+  try {
+    mkdirSync(sessionsRoot, { recursive: true, mode: 0o700 });
+    const uid = process.getuid?.();
+    const existingSession = (() => { try { return lstatSync(sessionRoot); } catch { return null; } })();
+    if (existingSession && (!existingSession.isDirectory()
+      || existingSession.isSymbolicLink()
+      || (uid !== undefined && existingSession.uid !== uid))) return null;
+    if (!existingSession) mkdirSync(sessionRoot, { mode: 0o700 });
+    const existingOutbox = (() => { try { return lstatSync(outbox); } catch { return null; } })();
+    if (existingOutbox && (!existingOutbox.isDirectory()
+      || existingOutbox.isSymbolicLink()
+      || (uid !== undefined && existingOutbox.uid !== uid))) return null;
+    if (!existingOutbox) mkdirSync(outbox, { mode: 0o700 });
+    chmodSync(outbox, 0o700);
+  } catch {
+    return null;
+  }
+  if (reattachableRelayOutbox(sessionRoot) !== outbox) return null;
+  return {
+    outbox,
+    cleanup: () => {
+      reclaimMaskMounts(sessionRoot);
+      removeSandboxTree(sessionRoot);
+    },
+  };
 }
 
 /** Warm-reattach counterpart of {@link prepareCredentialOnlyRelayOutbox}.
@@ -755,7 +805,7 @@ export function coreOnlyPidNamespaceDegrade(
   opts: { credentialBearingHostChannel?: boolean } = {},
 ): boolean {
   if (opts.credentialBearingHostChannel) return false;
-  const coreOnly = process.env.BOTMUX_CORE_ONLY === '1';
+  const coreOnly = isCoreOnlyProcess();
   if (!coreOnly) return false;
   return coreOnlyPidNamespaceDegradeDecision({
     coreOnly,
@@ -1115,6 +1165,41 @@ function createMaskMount(leaf: string, kind: 'dir' | 'file', sink: MaskMountEntr
   }
 }
 
+/** A missing credential path must not require writes into a host system
+ * directory. Project its nearest existing parent into a private tmpfs, with
+ * existing children bound read-only. Missing children are then namespace-only
+ * mountpoints; future host files cannot appear through this directory view. */
+function strictMissingMaskProjections(policy: FsPolicy, maskMounts: readonly { path: string }[]): {
+  policy: FsPolicy;
+  directories: Map<string, { name: string; symlinkTarget?: string }[]>;
+  namespaceMasks: Set<string>;
+} {
+  const directories = new Map<string, { name: string; symlinkTarget?: string }[]>();
+  const namespaceMasks = new Set<string>();
+  const rules = [...policy.rules];
+  for (const mask of maskMounts) {
+    if (!policy.protectedDenyPaths?.some(root => root === mask.path || root.startsWith(mask.path + '/') || mask.path.startsWith(root + '/'))) continue;
+    try { lstatSync(mask.path); continue; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+    let parent = dirname(mask.path);
+    while (!existsSync(parent) && dirname(parent) !== parent) parent = dirname(parent);
+    if (!statSync(parent).isDirectory() || accessForPath(policy.rules, parent).access !== 'readOnly') {
+      throw new Error('missing strict mask requires an exposed read-only parent');
+    }
+    if (!directories.has(parent)) {
+      const children = readdirSync(parent, { withFileTypes: true }).map(entry => ({
+        name: entry.name,
+        ...(entry.isSymbolicLink() ? { symlinkTarget: readlinkSync(join(parent, entry.name)) } : {}),
+      }));
+      directories.set(parent, children);
+      if (!rules.some(rule => rule.path === parent)) rules.push({ path: parent, access: 'readOnly', source: 'mandatory' });
+    }
+    namespaceMasks.add(mask.path);
+  }
+  rules.sort((a, b) => a.path.split('/').length - b.path.split('/').length || a.path.localeCompare(b.path));
+  return { policy: { ...policy, rules }, directories, namespaceMasks };
+}
+
 // Test-only surface for the deny-mask lifecycle (trust-boundary regression
 // coverage: manifest tamper defense, dev+ino identity, multi-level cleanup,
 // partial-create rollback).
@@ -1169,6 +1254,8 @@ export function sandboxTarOptions(inherited: string | undefined, uid: number | u
 }
 
 export function prepareDirectSandbox(opts: {
+  /** Broker credentials live on the host: PID namespace degradation is forbidden. */
+  bytedcliBroker?: boolean;
   networkPolicy?: SandboxNetworkPolicy;
   sessionId: string;
   dataDir: string;
@@ -1221,9 +1308,21 @@ export function prepareDirectSandbox(opts: {
   childTarOptions?: string;
 }): DirectSandboxSpawn | null {
   if (process.platform !== 'linux') return null;
+  if (opts.bytedcliBroker) {
+    for (const path of opts.policy.protectedDenyPaths ?? []) {
+      try {
+        if (lstatSync(path).isSymbolicLink()) throw new Error('ByteCloud broker refuses a symlink at a protected credential root');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
+    }
+  }
+  // The outer network runner owns model/local-service bridges and connects to
+  // the host guard before entering bwrap. With host MCP disabled, task processes
+  // need no guard socket mount. If one is mounted, it must still match.
   if (opts.protectedHttpBridge && (!opts.networkPolicy
-    || !opts.protectedEgressSocketPath
-    || resolve(opts.protectedHttpBridge.socketPath) !== resolve(opts.protectedEgressSocketPath))) {
+    || (opts.protectedEgressSocketPath
+      && resolve(opts.protectedHttpBridge.socketPath) !== resolve(opts.protectedEgressSocketPath)))) {
     throw new Error('protected HTTP loopback bridge requires the matching guarded network sandbox');
   }
   if (opts.localServiceBridges?.length && !opts.networkPolicy) {
@@ -1304,6 +1403,22 @@ export function prepareDirectSandbox(opts: {
   const usrmergePaths = new Set(symlinks.map(link => link.path));
   for (const link of relocated.symlinks) if (!usrmergePaths.has(link.path)) symlinks.push(link);
   const policy: FsPolicy = { ...opts.policy, rules: relocated.rules };
+  if (opts.bytedcliBroker) {
+    policy.rules = policy.rules.filter(rule => {
+      if (rule.access !== 'readOnly' || !opts.policy.protectedReadOnlyPaths?.includes(rule.path)) return true;
+      try {
+        if (!lstatSync(rule.path).isSymbolicLink()) return true;
+        const parent = policy.rules.filter(other => other.path !== rule.path
+          && (rule.path.startsWith(other.path + '/') || other.path === '/'))
+          .sort((a, b) => b.path.length - a.path.length)[0];
+        if (parent?.access !== 'readOnly') throw new Error('ByteCloud executable alias has no read-only parent');
+        return false;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        return true;
+      }
+    });
+  }
   const filePaths = new Set<string>();
   for (const r of policy.rules) {
     if (r.access !== 'deny') continue;
@@ -1315,16 +1430,30 @@ export function prepareDirectSandbox(opts: {
     } catch { /* absent → dir-shaped mask */ }
   }
 
-  const compiled = compileToBwrap(policy, {
+  const compileOptions = {
     symlinks,
     emptyDir,
     emptiesDir: empties,
     filePaths,
     chdir: opts.chdir,
     skipPidNamespace: coreOnlyPidNamespaceDegrade({
-      credentialBearingHostChannel: !!opts.mcpGatewaySocketPath || !!opts.localServiceBridges?.length,
+      credentialBearingHostChannel: opts.bytedcliBroker === true || !!opts.mcpGatewaySocketPath || !!opts.localServiceBridges?.length,
     }),
-  });
+  };
+  let compiled = compileToBwrap(policy, compileOptions);
+  let namespaceMasks = new Set<string>();
+  if (opts.bytedcliBroker) {
+    try {
+      const projection = strictMissingMaskProjections(policy, compiled.maskMounts);
+      namespaceMasks = projection.namespaceMasks;
+      if (projection.directories.size) compiled = compileToBwrap(projection.policy, {
+        ...compileOptions, directoryProjections: projection.directories,
+      });
+    } catch (error) {
+      rollbackSandboxSetup(sessionRoot, []);
+      throw error;
+    }
+  }
   if (minimaxAlias) {
     // After tmpfs setup and before any host binds. Parent directories are
     // empty namespace scaffolding; the alias grants no additional host path.
@@ -1353,6 +1482,9 @@ export function prepareDirectSandbox(opts: {
   // path. Pre-creating a DIRECTORY for a not-yet-existing deny also blocks the
   // host from later creating a same-named FILE there — fail-closed, an accepted
   // compat cost of never leaking a denied path.
+  // Strict missing credential masks instead live under a private directory
+  // projection: bwrap creates those targets only in the namespace, so they are
+  // excluded from host creation and the host cleanup manifest.
   //
   // FAIL CLOSED: if creating a mountpoint OR persisting the manifest fails, roll
   // back everything and abort the spawn — starting the session anyway would
@@ -1361,6 +1493,7 @@ export function prepareDirectSandbox(opts: {
   const createdMasks: MaskMountEntry[] = [];
   try {
     for (const m of compiled.maskMounts) {
+      if (namespaceMasks.has(m.path)) continue;
       // createMaskMount pushes each level into createdMasks IMMEDIATELY, so a
       // mid-chain throw still leaves the partial ancestors visible for rollback.
       createMaskMount(m.path, m.kind, createdMasks);
@@ -1623,16 +1756,16 @@ export function prepareDirectSandbox(opts: {
 
 /**
  * Re-attach the daemon/worker side to an ALREADY-spawned sandbox session (a
- * live bwrap'd CLI surviving in a tmux pane across a daemon restart or a topic
+ * live sandboxed CLI surviving in a tmux pane across a daemon restart or a topic
  * transfer). Only the outbox path is needed back so the watcher keeps servicing
  * the live CLI's `botmux send`, plus a cleanup that removes the tree at
- * close/exit. Returns null when the pane's outbox is no longer on disk (never
- * sandboxed, or the tree was lost): it is never recreated — see
- * {@link reattachableRelayOutbox}. Linux-only, mirrors prepareDirectSandbox's
- * layout.
+ * close/exit. Returns null when the pane's outbox is no longer on disk (legacy
+ * Seatbelt pane, never sandboxed, or the tree was lost): it is never recreated
+ * because a live legacy pane has no BOTMUX_SEND_RELAY in its environment, while
+ * a live bwrap pane holds the old directory by inode. Mirrors the shared
+ * `<data>/sandboxes/<sid>/outbox` layout on Linux and macOS.
  */
 export function attachSandboxOutbox(opts: { sessionId: string; dataDir: string }): { outbox: string; cleanup: () => void } | null {
-  if (process.platform !== 'linux') return null;
   const sessionRoot = join(canonical(opts.dataDir), 'sandboxes', opts.sessionId);
   const outbox = reattachableRelayOutbox(sessionRoot);
   if (!outbox) return null;
@@ -1717,6 +1850,8 @@ export function sweepOrphanSandboxes(dataDir: string, activeSessionIds: Set<stri
 //   { contentFile: <basename>, preparedContentFile?: <basename>, cardFile?: <basename>, ... }
 export interface RelayRequest {
   command?: unknown;
+  /** `command: 'session-tool'` only: the structured tool request. */
+  tool?: unknown;
   contentFile?: unknown;
   preparedContentFile?: unknown;
   cardFile?: unknown;
@@ -1748,6 +1883,8 @@ const RELAY_FLAGS_NOVAL = new Set([
   '--slash',
   '--urgent',
   '--schedule-remove-self',
+  '--follow-thread-at',
+  '--no-follow-thread',
 ]);
 const RELAY_FLAGS_VAL = new Set([
   '--mention',
@@ -1759,6 +1896,50 @@ const RELAY_FLAGS_VAL = new Set([
   '--layout',
   '--plugin-card-action',
 ]);
+
+/** Read-only session tools a sandbox may ask the host to run for it. The
+ *  request reuses the remote-runner session-tool contract (one structured
+ *  object, never argv); the host forces this session's id and, for `quoted`,
+ *  refuses a message outside this session's chat. */
+const RELAY_SESSION_TOOLS = new Set(['history', 'quoted']);
+
+export interface ValidatedRelaySessionTool {
+  request: Extract<RemoteRunnerSessionToolRequest, { tool: 'history' | 'quoted' }>;
+  originCapability?: string;
+}
+
+/** PURE validation of a `command: 'session-tool'` outbox request. */
+export function validateRelaySessionToolRequest(
+  req: RelayRequest,
+): { ok: true; value: ValidatedRelaySessionTool } | { ok: false; error: string } {
+  if (req.command !== 'session-tool') return { ok: false, error: 'command must be session-tool' };
+  const request = normalizeRemoteRunnerSessionToolRequest(req.tool);
+  if (!request || !RELAY_SESSION_TOOLS.has(request.tool)) {
+    return { ok: false, error: 'tool must be a well-formed history or quoted request' };
+  }
+  const originCapability = req.originCapability === undefined
+    ? undefined
+    : typeof req.originCapability === 'string' && /^[a-f0-9]{32,128}$/i.test(req.originCapability)
+      ? req.originCapability
+      : null;
+  if (originCapability === null) return { ok: false, error: 'originCapability must be a bounded hex token' };
+  return {
+    ok: true,
+    value: {
+      request: request as ValidatedRelaySessionTool['request'],
+      ...(originCapability !== undefined ? { originCapability } : {}),
+    },
+  };
+}
+
+/** Written into the outbox by a watcher that serves session tools. The
+ *  sandbox CLI relays history / quoted only when it is present, so panes whose
+ *  watcher does not serve them (credential-only relay, flag off) keep their
+ *  existing direct path. Forging it only misroutes the forger's own call. */
+export const RELAY_SESSION_TOOLS_MARKER = '.botmux-session-tools';
+
+/** Quoted attachments travel back base64-encoded inside `<id>.res.json`. */
+export const RELAY_SESSION_TOOL_ATTACHMENT_BYTES = 32 * 1024 * 1024;
 
 export interface ValidatedRelay {
   command: 'send' | 'dispatch';
@@ -1860,7 +2041,7 @@ export function validateRelayRequest(
   // chat and refuses it unless it equals the validated target chat
   // (dispatch_chat_mismatch), then applies that chat's dispatch policy. At most
   // one root, so the request cannot mean different things on either side.
-  const dispatchValueFlags = new Set(['--title', '--bot-app', '--chat-id', '--into', '--delegate', '--no-delegate', '--kind', '--task-id', '--task-url']);
+  const dispatchValueFlags = new Set(['--title', '--bot-app', '--chat-id', '--into', '--delegate', '--no-delegate', '--kind', '--task-id', '--task-url', '--session-mode', '--result-delivery']);
   let dispatchIntoSeen = false;
   const sendRoutingSeen = new Set<string>();
   for (let i = 0; i < rawFlags.length; i++) {
@@ -1889,6 +2070,13 @@ export function validateRelayRequest(
       // write. Same https normalisation as the card (safeRequirementUrl).
       if (f === '--kind' && v !== 'task' && v !== 'review') {
         return { ok: false, error: 'dispatch --kind must be task or review' };
+      }
+      if (f === '--session-mode' && v !== 'resume' && v !== 'fresh') {
+        return { ok: false, error: 'dispatch --session-mode must be resume or fresh' };
+      }
+      if (f === '--result-delivery'
+        && !['relay', 'publish', 'publish-and-relay', 'reply'].includes(v)) {
+        return { ok: false, error: 'dispatch --result-delivery must be relay|publish|publish-and-relay|reply' };
       }
       if (f === '--task-url' && !safeRequirementUrl(v)) {
         return { ok: false, error: 'dispatch --task-url must be an https URL' };
@@ -2003,6 +2191,40 @@ export function validateRelayRequest(
  * is false → rejected here). Reads from the fd (not the path), so the inode can't
  * be swapped under us. Returns false (reject) on symlink / non-regular / any error.
  */
+/**
+ * The sandbox-side CLI copies each attachment into the outbox as
+ * `<request id>-<8 hex>-<original basename>` so concurrent sends can't collide.
+ * Recover the original basename so the uploaded file keeps the name the agent
+ * gave it; anything not carrying that exact prefix is returned unchanged.
+ */
+export function relayOriginalAttachmentName(requestId: string, outboxName: string): string {
+  const prefix = `${requestId}-`;
+  if (!outboxName.startsWith(prefix)) return outboxName;
+  const rest = outboxName.slice(prefix.length);
+  const m = /^[0-9a-f]{8}-(.+)$/.exec(rest);
+  return m ? m[1] : outboxName;
+}
+
+/**
+ * Stage one outbox file into its own private subdirectory of `staging`, under
+ * its original basename: the per-file directory keeps concurrent requests apart
+ * while the upload (which names the file after its path) shows the real name.
+ * Returns the staged path, or null when the outbox entry is not a regular file.
+ */
+export function stageRelayMedia(staging: string, outbox: string, requestId: string, slot: string, outboxName: string): string | null {
+  const dir = join(staging, `${requestId}-${slot}`);
+  try { mkdirSync(dir, { mode: 0o700 }); } catch { return null; }
+  const dest = join(dir, relayOriginalAttachmentName(requestId, outboxName));
+  if (!materializeOutboxFile(outbox, outboxName, dest)) {
+    // Same mount guard as every sandbox-tree removal: relay-staging is
+    // host-private and never bound into the sandbox, but a recursive delete
+    // must still refuse to traverse a mount point rather than rm through it.
+    removeTreeUnlessMounted(dir);
+    return null;
+  }
+  return dest;
+}
+
 export function materializeOutboxFile(outbox: string, name: string, dest: string): boolean {
   let fd: number;
   try { fd = openSync(join(outbox, name), fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK); }
@@ -2037,6 +2259,12 @@ export function buildRelayHostEnv(
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...baseEnv };
   delete env.BOTMUX_SEND_RELAY;
+  // The watcher re-exec runs on the trusted host, outside Seatbelt/bwrap. Do
+  // not let the confined child's classification markers make cmdSend enter the
+  // read-isolated direct-send path after the relay itself was stripped; that
+  // path then correctly demands a pane channel we intentionally remove below.
+  delete env.BOTMUX_READ_ISOLATED;
+  delete env.BOTMUX_READ_ISOLATION;
   delete env.BOTMUX_LINK_REFS_MODE;
   delete env.BOTMUX_LINK_REF_TURN_MODE;
   // This channel locates the pane's read-isolation proof, not the host
@@ -2121,6 +2349,9 @@ export function startOutboxWatcher(
      *  file / scratch sandbox watchers set this; the credential-only relay
      *  keeps rejecting them. */
     allowRouting?: boolean;
+    /** Serve `session-tool` requests (history / quoted) for this session's
+     *  chat. Absent → such requests are rejected. Requires `authorize`. */
+    sessionToolChatId?: string;
   } = {},
 ): () => void {
   const cliInvocation = botmuxCliInvocation(opts.cliPath);
@@ -2128,16 +2359,83 @@ export function startOutboxWatcher(
   const inFlight = new Set<string>();
   // Host-private staging — a sibling of the outbox, NOT bound into the sandbox.
   const staging = join(dirname(outbox), 'relay-staging');
+  // The pane can write inside the outbox; on macOS it could also try to replace
+  // the directory itself while a request is in flight. Remember what we were
+  // started on and refuse to write a response anywhere else.
+  let outboxIdentity: { dev: number; ino: number } | null = null;
+  try { const st = lstatSync(outbox); if (st.isDirectory() && !st.isSymbolicLink()) outboxIdentity = { dev: st.dev, ino: st.ino }; } catch { /* */ }
+  const outboxIntact = (): boolean => {
+    if (!outboxIdentity) return false;
+    try { const st = lstatSync(outbox); return st.isDirectory() && !st.isSymbolicLink() && st.dev === outboxIdentity.dev && st.ino === outboxIdentity.ino; }
+    catch { return false; }
+  };
 
-  const finish = (id: string, reqPath: string, name: string, staged: string[], code: number, stdout: string, stderr: string) => {
+  const finish = (id: string, reqPath: string, name: string, staged: string[], code: number, stdout: string, stderr: string, extra?: Record<string, unknown>) => {
     // 先消费请求、再发布响应：任何人看到 res.json 时，req.json 都已不在。
     // 反过来的话，两步之间这条已执行完的请求看上去仍在排队，接手同一 outbox
     // 的 watcher（restore / transfer 之后）会把它再执行一遍。
     try { rmSync(reqPath, { force: true }); } catch { /* */ }
     // 原子写：沙盒侧 CLI 在 existsSync 轮询这个 res.json，rename 保证它读到完整 JSON。
-    try { atomicWriteFileSync(join(outbox, `${id}.res.json`), JSON.stringify({ code, stdout, stderr })); } catch { /* */ }
-    for (const p of staged) { try { rmSync(p, { force: true }); } catch { /* */ } }
+    // outbox 对沙盒可写：res.json 可能被预先放成指向宿主文件的软链，必须替换而不是写穿；
+    // outbox 目录本身被换掉（rename + 软链）时干脆不写。
+    if (outboxIntact()) {
+      try {
+        atomicWriteFileSync(join(outbox, `${id}.res.json`), JSON.stringify({ code, stdout, stderr, ...extra }), { followTargetSymlink: false });
+      } catch { /* */ }
+    }
+    // else: the outbox was replaced while serving this request — the response
+    // is dropped and the sandbox-side CLI reports its relay timeout.
+    // Entries are either flat content/card files or per-file media dirs;
+    // all removals go through the mount-guarded helper (no bare recursive rm).
+    for (const p of staged) { removeTreeUnlessMounted(p); }
     inFlight.delete(name);
+  };
+
+  if (opts.sessionToolChatId) {
+    try {
+      atomicWriteFileSync(join(outbox, RELAY_SESSION_TOOLS_MARKER), '1\n', { mode: 0o600, followTargetSymlink: false });
+    } catch { /* the sandbox then keeps its direct path and fails visibly */ }
+  }
+
+  const serveSessionTool = async (id: string, reqPath: string, name: string, req: RelayRequest): Promise<void> => {
+    const v = validateRelaySessionToolRequest(req);
+    if (!v.ok) { finish(id, reqPath, name, [], 1, '', `relay rejected: ${v.error}`); return; }
+    const chatId = opts.sessionToolChatId;
+    if (!chatId || !authorize) {
+      finish(id, reqPath, name, [], 2, '', 'relay rejected: session tools are not served for this sandbox');
+      return;
+    }
+    const authorization = authorize({ capability: v.value.originCapability });
+    if (!authorization.ok) { finish(id, reqPath, name, [], 2, '', `relay rejected: ${authorization.error}`); return; }
+    const turnId = authorization.origin.turnId;
+    if (!turnId) { finish(id, reqPath, name, [], 2, '', 'relay rejected: session tools need a live turn'); return; }
+    try {
+      const { runRemoteRunnerSessionTool } = await import('../../services/remote-runner-session-tool.js');
+      // Relayed `quoted` downloads land in a host-private sibling of the outbox,
+      // never in the shared attachments bucket the sandbox can write to (where a
+      // pre-planted symlink could redirect the host's write). Only bytes go back.
+      const attachmentsRoot = join(dirname(outbox), 'relay-attachments');
+      mkdirSync(attachmentsRoot, { recursive: true, mode: 0o700 });
+      const result = await runRemoteRunnerSessionTool(v.value.request, {
+        sessionId,
+        turnId,
+        chatId,
+        ...(authorization.origin.dispatchAttempt !== undefined
+          ? { dispatchAttempt: authorization.origin.dispatchAttempt }
+          : {}),
+        env: { ...baseEnv, BOTMUX_ATTACHMENTS_ROOT: attachmentsRoot },
+        ...(opts.cliPath ? { cliPath: opts.cliPath } : {}),
+        maxAttachmentBytes: RELAY_SESSION_TOOL_ATTACHMENT_BYTES,
+      });
+      if (result.outcome === 'completed') {
+        finish(id, reqPath, name, [], result.exitCode, result.stdout, result.stderr,
+          result.attachments?.length ? { attachments: result.attachments } : undefined);
+      } else {
+        finish(id, reqPath, name, [], 1, '', `relay ${result.outcome}: ${result.code}: ${result.message}`);
+      }
+    } catch (e) {
+      finish(id, reqPath, name, [], 1, '', `relay failed: ${(e as Error).message}`);
+    }
   };
 
   const tick = () => {
@@ -2153,6 +2451,10 @@ export function startOutboxWatcher(
       try { req = JSON.parse(readFileSync(reqPath, 'utf8')); }
       catch { finish(id, reqPath, name, staged, 1, '', 'relay: bad json'); continue; }
 
+      if (req && typeof req === 'object' && req.command === 'session-tool') {
+        void serveSessionTool(id, reqPath, name, req);
+        continue;
+      }
       const v = validateRelayRequest(req, { allowRouting: opts.allowRouting === true });
       if (!v.ok) { finish(id, reqPath, name, staged, 1, '', `relay rejected: ${v.error}`); continue; }
       const authorization = authorize?.({ capability: v.value.originCapability });
@@ -2200,36 +2502,36 @@ export function startOutboxWatcher(
       const imagePaths: string[] = [];
       v.value.imageNames.forEach((imageName, i) => {
         if (imageBad) return;
-        const dest = join(staging, `${id}-image${i}-${imageName}`);
-        if (!materializeOutboxFile(outbox, imageName, dest)) { imageBad = true; return; }
-        staged.push(dest); imagePaths.push(dest);
+        const dest = stageRelayMedia(staging, outbox, id, `image${i}`, imageName);
+        if (!dest) { imageBad = true; return; }
+        staged.push(dirname(dest)); imagePaths.push(dest);
       });
       if (imageBad) { finish(id, reqPath, name, staged, 1, '', 'relay rejected: image not a regular file in outbox'); continue; }
       let attBad = false;
       const attPaths: string[] = [];
       v.value.attachmentNames.forEach((an, i) => {
         if (attBad) return;
-        const dest = join(staging, `${id}-att${i}-${an}`);
-        if (!materializeOutboxFile(outbox, an, dest)) { attBad = true; return; }
-        staged.push(dest); attPaths.push(dest);
+        const dest = stageRelayMedia(staging, outbox, id, `att${i}`, an);
+        if (!dest) { attBad = true; return; }
+        staged.push(dirname(dest)); attPaths.push(dest);
       });
       if (attBad) { finish(id, reqPath, name, staged, 1, '', 'relay rejected: attachment not a regular file in outbox'); continue; }
       let videoBad = false;
       const videoPaths: string[] = [];
       v.value.videoNames.forEach((vn, i) => {
         if (videoBad) return;
-        const dest = join(staging, `${id}-video${i}-${vn}`);
-        if (!materializeOutboxFile(outbox, vn, dest)) { videoBad = true; return; }
-        staged.push(dest); videoPaths.push(dest);
+        const dest = stageRelayMedia(staging, outbox, id, `video${i}`, vn);
+        if (!dest) { videoBad = true; return; }
+        staged.push(dirname(dest)); videoPaths.push(dest);
       });
       if (videoBad) { finish(id, reqPath, name, staged, 1, '', 'relay rejected: video not a regular file in outbox'); continue; }
       let coverBad = false;
       const videoCoverPaths: string[] = [];
       v.value.videoCoverNames.forEach((cn, i) => {
         if (coverBad) return;
-        const dest = join(staging, `${id}-video-cover${i}-${cn}`);
-        if (!materializeOutboxFile(outbox, cn, dest)) { coverBad = true; return; }
-        staged.push(dest); videoCoverPaths.push(dest);
+        const dest = stageRelayMedia(staging, outbox, id, `video-cover${i}`, cn);
+        if (!dest) { coverBad = true; return; }
+        staged.push(dirname(dest)); videoCoverPaths.push(dest);
       });
       if (coverBad) { finish(id, reqPath, name, staged, 1, '', 'relay rejected: video cover not a regular file in outbox'); continue; }
 

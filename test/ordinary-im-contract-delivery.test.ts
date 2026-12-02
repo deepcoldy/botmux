@@ -8,14 +8,13 @@ import { WorkerSessionEventScope } from '../src/services/session-event-scope.js'
 import { sameWorker, contractTerminalStatus } from '../src/services/session-contract.js';
 import { loadWorkerPoolFunction, loadWorkerPoolClosure } from './helpers/worker-pool-function-harness.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
-import type { DaemonSession } from '../src/core/types.js';
+import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
 
-const fixtureConfig = vi.hoisted(() => ({ dataDir: '' }));
-vi.mock('../src/config.js', () => ({ config: { session: { get dataDir() { return fixtureConfig.dataDir; } } } }));
 const stores: SessionContractStore[] = [];
 const directories: string[] = [];
 afterEach(() => {
   vi.useRealTimers();
+  vi.unstubAllEnvs();
   for (const store of stores.splice(0)) store.close();
   for (const path of directories.splice(0)) rmSync(path, { recursive: true, force: true });
 });
@@ -23,7 +22,7 @@ afterEach(() => {
 function fixture() {
   vi.useFakeTimers();
   const data = mkdtempSync(join(tmpdir(), 'ordinary-im-contract-'));
-  directories.push(data); fixtureConfig.dataDir = data;
+  directories.push(data); vi.stubEnv('SESSION_DATA_DIR', data);
   const ref = { appId: 'cli_receipt_test', sessionId: 'receipt-session' };
   const ds = { larkAppId: ref.appId, chatId: 'oc_test', scope: 'chat', workerGeneration: 1,
     session: { sessionId: ref.sessionId, larkAppId: ref.appId, status: 'active', workerGeneration: 1 },
@@ -48,8 +47,10 @@ function fixture() {
     ensurePrincipalLaneInboundTurnBinding: vi.fn(), workerIpcBootstrapStates: new WeakMap(),
     ORDINARY_IM_TRANSPORT_TIMEOUT_MS: 100, ORDINARY_IM_MAX_ATTEMPTS: 3,
     logger: { info: vi.fn(), debug: vi.fn(), warn: vi.fn(), error: vi.fn() }, tag: () => 'receipt',
+    getBot: () => ({ config: {} }),
     failOrdinaryImDelivery: failures, recordWorkerCommittedTurn: vi.fn(),
   };
+  env.assistantLiveInputAdmission = loadWorkerPoolFunction('assistantLiveInputAdmission', env);
   for (const name of ['ordinaryImDeliveryKey', 'clearOrdinaryImDelivery', 'clearOrdinaryImDeliveryTimer',
     'retryOrFailOrdinaryImDelivery', 'sendOrdinaryImDeliveryAttempt', 'sendOrdinaryImDeliveryTracked',
     'acknowledgeOrdinaryImDeliveryReceipt', 'completeOrdinaryImDelivery', 'completeWorkerOrdinaryImDelivery',
@@ -76,6 +77,39 @@ function fixture() {
 }
 
 describe('ordinary IM delivery through the strict session contract', () => {
+  it('runs the accepted input callback once after the scoped receipt, before commit', async () => {
+    const s = fixture();
+    s.env.activeSessionsRegistry = new Map([[activeSessionKey(s.ds), s.ds]]);
+    const received = vi.fn();
+    s.env.sendOrdinaryImDeliveryTracked(s.ds, { type: 'message', content: 'question', turnId: 'om_notice' }, undefined, received);
+    expect(received).not.toHaveBeenCalled();
+    await s.handle(s.receipt('turn_input_received'));
+    await s.handle(s.receipt('turn_input_received'));
+    expect(received).toHaveBeenCalledTimes(1);
+    expect([...s.pending.values()][0].received).toBe(true);
+    await s.handle(s.receipt('turn_input_committed'));
+    expect(s.pending.size).toBe(0);
+    expect(received).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['closed', 'registry', 'worker', 'generation'])('keeps a late receipt from notifying a superseded input owner (%s)', kind => {
+    const s = fixture();
+    const registry = new Map([[activeSessionKey(s.ds), s.ds]]);
+    s.env.activeSessionsRegistry = registry;
+    const received = vi.fn();
+    s.env.sendOrdinaryImDeliveryTracked(s.ds, { type: 'message', content: 'question', turnId: 'om_late_notice' }, undefined, received);
+    if (kind === 'closed') s.ds.session.status = 'closed';
+    if (kind === 'registry') registry.set(activeSessionKey(s.ds), { ...s.ds });
+    if (kind === 'worker') s.ds.worker = { ...s.worker };
+    if (kind === 'generation') s.ds.workerGeneration = 2;
+    s.env.acknowledgeOrdinaryImDeliveryReceipt(s.ds, 'om_late_notice', 1);
+    expect([...s.pending.values()][0].received).toBe(true);
+    expect([...s.pending.values()][0].onInputReceived).toBeUndefined();
+    expect(received).not.toHaveBeenCalled();
+    s.env.completeOrdinaryImDelivery(s.ds, 'om_late_notice', 1);
+    expect(s.pending.size).toBe(0);
+  });
+
   it.each(['om_followup', 'bmx-recovery-retry', 'board:cli_receipt_test:1'])('settles the queued receipt before retirement: %s', async turnId => {
     const s = fixture();
     expect(s.env.sendOrdinaryImDeliveryTracked(s.ds, { type: 'message', content: 'question', turnId })).toBe(true);

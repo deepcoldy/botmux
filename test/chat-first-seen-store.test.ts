@@ -2,46 +2,28 @@
  * Unit tests for chat-first-seen-store's `markSeenBulkDetailed` — the
  * provenance signal that defaultOncall's auto-bind judge relies on to
  * distinguish "we already knew about this chat" from "we're stamping it
- * right now". Codex review point #1: a backfill that missed a chat must
- * NOT cause it to be later misclassified as new.
- *
- * Run:  pnpm vitest run test/chat-first-seen-store.test.ts
+ * right now".
  */
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-
-vi.mock('@larksuiteoapi/node-sdk', () => {
-  class FakeClient { constructor(public opts: Record<string, unknown>) {} }
-  return { Client: FakeClient };
-});
-
-async function freshStore() {
-  vi.resetModules();
-  const cfg = await import('../src/config.js');
-  const store = await import('../src/services/chat-first-seen-store.js');
-  return { cfg, store };
-}
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as store from '../src/services/chat-first-seen-store.js';
 
 describe('chat-first-seen-store.markSeenBulkDetailed', () => {
   let dataDir: string;
-  let prevDataDir: string | undefined;
 
   beforeEach(() => {
     dataDir = mkdtempSync(join(tmpdir(), 'botmux-fs-store-'));
-    prevDataDir = process.env.SESSION_DATA_DIR;
-    process.env.SESSION_DATA_DIR = dataDir;
+    vi.stubEnv('SESSION_DATA_DIR', dataDir);
   });
 
   afterEach(() => {
-    if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
-    else process.env.SESSION_DATA_DIR = prevDataDir;
+    vi.unstubAllEnvs();
+    rmSync(dataDir, { recursive: true, force: true });
   });
 
-  it('reports preexisting=false on first stamp, then preexisting=true on subsequent reads', async () => {
-    const { cfg, store } = await freshStore();
-    void cfg; // touch import so it ranks ahead of any side-effecting re-imports
+  it('reports preexisting=false on first stamp, then preexisting=true on subsequent reads', () => {
     store.init('app_x');
 
     const first = store.markSeenBulkDetailed(['chat_a']);
@@ -54,8 +36,7 @@ describe('chat-first-seen-store.markSeenBulkDetailed', () => {
     expect(again.get('chat_a')?.firstSeenAt).toBe(firstStamp);
   });
 
-  it('mixed call: each id reports its own preexisting flag', async () => {
-    const { store } = await freshStore();
+  it('mixed call: each id reports its own preexisting flag', () => {
     store.init('app_x');
     store.markSeenBulkDetailed(['chat_old']); // seed
 
@@ -64,8 +45,7 @@ describe('chat-first-seen-store.markSeenBulkDetailed', () => {
     expect(r.get('chat_new')?.preexisting).toBe(false);
   });
 
-  it('back-compat markSeenBulk still returns plain timestamps', async () => {
-    const { store } = await freshStore();
+  it('back-compat markSeenBulk still returns plain timestamps', () => {
     store.init('app_x');
     const r = store.markSeenBulk(['chat_a', 'chat_b']);
     expect(r.get('chat_a')).toBeTypeOf('number');

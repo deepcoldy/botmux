@@ -28,6 +28,8 @@ import {
   writeCodexNotifierConfig,
   writeHostOverloadAlertConfig,
   writeScheduleBotGrantConfig,
+  writeGlobalTaskRoutingConfig,
+  patchGlobalTaskRoutingConfig,
   type ScheduleBotGrant,
   SESSION_CLEANUP_HOUR_OPTIONS,
   SESSION_CLEANUP_MIN_INTERVAL_MINUTES,
@@ -55,6 +57,8 @@ import { isValidTimeZone } from '../utils/timezone.js';
  */
 export interface ResolvedDashboardSettingsView {
   groupNamePrefix: string;
+  /** Whether new groups @-mention their owner with the "group is ready" notice. Default ON. */
+  groupOwnerNotice: boolean;
   worktreeRoot: string;
   publicReadOnly: boolean;
   openTerminalInFeishu: boolean;
@@ -157,6 +161,17 @@ export interface ResolvedDashboardSettingsView {
   /** Machine-wide multi-topic orchestration switch. Default ON. The nested
    *  task-tree card switch is default OFF and optional. */
   multiTopic: { enabled: boolean; taskTreeCard?: boolean };
+  /** Machine-wide task-routing config; enabled defaults false. */
+  taskRouting: import('../core/task-routing/model.js').TaskRoutingGlobalConfig & {
+    enabled: boolean;
+    botOptions?: Array<{
+      larkAppId: string;
+      botName: string | null;
+      cliId: string;
+      online: boolean;
+      oneShotAllowed: boolean;
+    }>;
+  };
   /** OAuth 授权回跳基址（`<base>/oauth/callback`），null/absent = 未配置。 */
   oauthRedirectBase?: string | null;
   /** Proxy for binary self-update downloads, null/absent = unset. */
@@ -169,6 +184,18 @@ export interface ResolvedDashboardSettingsView {
   /** The TRUE effective zone (scheduleTimeZone(): env → config → host). The UI
    *  must use this for "currently effective", not configured||host. */
   effectiveScheduleTimeZone?: string;
+}
+
+/** Group-creation fields of the Dashboard settings snapshot. `groupOwnerNotice`
+ *  must agree with what group creation reads (config.ts `groupOwnerNotice`):
+ *  only an explicit stored `false` shows the switch off. */
+export function resolveGroupCreationSettings(
+  global: Pick<GlobalConfig, 'groupNamePrefix' | 'groupOwnerNotice'>,
+): Pick<ResolvedDashboardSettingsView, 'groupNamePrefix' | 'groupOwnerNotice'> {
+  return {
+    groupNamePrefix: global.groupNamePrefix ?? '',
+    groupOwnerNotice: global.groupOwnerNotice !== false,
+  };
 }
 
 export type ParseMaintenanceResult =
@@ -192,6 +219,10 @@ export interface SettingsWriteApplierDeps {
   writeHostOverloadAlertConfig: (config: import('../global-config.js').HostOverloadAlertGlobalConfig) => void;
   /** Write the bot-grant entry; defaults are removed, other scheduleDelegation keys kept. */
   writeScheduleBotGrantConfig: (patch: Parameters<typeof writeScheduleBotGrantConfig>[0]) => void;
+  /** Validate and write the machine-wide task-routing block (null clears it). */
+  writeGlobalTaskRoutingConfig: (raw: unknown) => ReturnType<typeof writeGlobalTaskRoutingConfig>;
+  /** Atomically patch explicit fields against the latest on-disk taskRouting block. */
+  patchGlobalTaskRoutingConfig: (raw: unknown) => ReturnType<typeof patchGlobalTaskRoutingConfig>;
   /** Atomic write of maintenance-level fields (autoUpdate / autoRestart). */
   mergeMaintenanceConfig: (patch: MaintenanceConfig) => MaintenanceConfig;
   /** Set global UI locale (null = clear). Fans out to daemons via IPC. */
@@ -241,6 +272,8 @@ export function defaultSettingsWriteApplierDeps(
     writeCodexNotifierConfig,
     writeHostOverloadAlertConfig,
     writeScheduleBotGrantConfig,
+    writeGlobalTaskRoutingConfig,
+    patchGlobalTaskRoutingConfig,
     mergeMaintenanceConfig,
     setGlobalLocale,
     parseMaintenancePatch,
@@ -269,6 +302,7 @@ export type ApplySettingsWriteResult =
  */
 export type ApplySettingsWriteError =
   | 'invalid_groupNamePrefix'
+  | 'invalid_groupOwnerNotice'
   | 'invalid_worktreeRoot'
   | 'invalid_publicReadOnly'
   | 'invalid_openTerminalInFeishu'
@@ -473,6 +507,16 @@ export async function applySettingsWrite(
       return { ok: false, error: 'invalid_groupNamePrefix' };
     }
     groupNamePrefixPatch = groupNamePrefix ?? null;
+  }
+
+  // Default ON: only `false` is stored; writing `true` deletes the key so the
+  // file never pins the default (same shape as stuckCardInitiatorKeys).
+  let groupOwnerNoticePatch: false | null | undefined;
+  if ('groupOwnerNotice' in obj) {
+    if (typeof obj.groupOwnerNotice !== 'boolean') {
+      return { ok: false, error: 'invalid_groupOwnerNotice' };
+    }
+    groupOwnerNoticePatch = obj.groupOwnerNotice ? null : false;
   }
 
   // The directory must already exist: a typo would otherwise have the next
@@ -941,6 +985,24 @@ export async function applySettingsWrite(
     touched = true;
   }
 
+  if ('taskRouting' in obj) {
+    const raw = obj.taskRouting;
+    if (raw === null) {
+      const result = deps.writeGlobalTaskRoutingConfig(null);
+      if (!result.ok) return { ok: false, error: `invalid_taskRouting: ${result.reason}` };
+      touched = true;
+    } else {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).length === 0) {
+        return { ok: false, error: 'invalid_taskRouting' };
+      }
+      // Merge explicit fields against the latest disk generation inside the
+      // shared config lock; a pre-read Dashboard snapshot must not win a race.
+      const result = deps.patchGlobalTaskRoutingConfig(raw);
+      if (!result.ok) return { ok: false, error: `invalid_taskRouting: ${result.reason}` };
+      touched = true;
+    }
+  }
+
   if ('vcMeetingAgent' in obj) {
     const raw = obj.vcMeetingAgent;
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -1064,6 +1126,11 @@ export async function applySettingsWrite(
   // 返回失败却已经改变了 `/group` 的建群命名。
   if (groupNamePrefixPatch !== undefined) {
     deps.mergeGlobalConfig({ groupNamePrefix: groupNamePrefixPatch });
+    touched = true;
+  }
+
+  if (groupOwnerNoticePatch !== undefined) {
+    deps.mergeGlobalConfig({ groupOwnerNotice: groupOwnerNoticePatch });
     touched = true;
   }
 

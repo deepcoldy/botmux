@@ -14,16 +14,6 @@ import { tmpdir } from 'node:os';
 
 let tempDir: string;
 
-vi.mock('../src/config.js', () => ({
-  config: {
-    session: {
-      get dataDir() {
-        return join(tempDir, 'data');
-      },
-    },
-  },
-}));
-
 vi.mock('../src/utils/logger.js', () => ({
   logger: {
     info: vi.fn(),
@@ -32,6 +22,8 @@ vi.mock('../src/utils/logger.js', () => ({
     debug: vi.fn(),
   },
 }));
+
+import * as scheduleStore from '../src/services/schedule-store.js';
 
 const BASE_PARAMS = {
   name: 'Daily build',
@@ -46,16 +38,18 @@ const BASE_PARAMS = {
 const TEST_APP = 'cli_testapp0000000001';
 
 async function freshImport() {
-  vi.resetModules();
-  const mod = await import('../src/services/schedule-store.js');
-  mod.setScheduleScope(TEST_APP);
-  return mod;
+  scheduleStore.__resetScheduleStoreForTest();
+  scheduleStore.setScheduleScope(TEST_APP);
+  return scheduleStore;
 }
 
 beforeEach(() => {
   tempDir = mkdtempSync(join(tmpdir(), 'schedule-store-idem-'));
+  vi.stubEnv('SESSION_DATA_DIR', join(tempDir, 'data'));
 });
 afterEach(() => {
+  scheduleStore.__resetScheduleStoreForTest();
+  vi.unstubAllEnvs();
   rmSync(tempDir, { recursive: true, force: true });
 });
 
@@ -223,6 +217,18 @@ describe('createTask — id provided, task exists with identical canonical input
     const task = reload.getTask('wf_owner_reload');
     expect(task?.ownerOpenId).toBe('ou_creator');
     expect(task?.ownerUnionId).toBe('on_creator');
+  });
+
+  it('rehydrates the talker marker from disk and treats it as canonical', async () => {
+    const { createTask, IdempotencyConflictError } = await freshImport();
+    createTask({ ...BASE_PARAMS, id: 'wf_talker_reload', ownerAccess: 'talk',
+      owner: { kind: 'human', openId: 'ou_talker', unionId: 'on_talker' } });
+    const reload = await freshImport();
+    expect(reload.getTask('wf_talker_reload')?.ownerAccess).toBe('talk');
+    // An administrator-shaped request for the same id is a different schedule.
+    expect(() => reload.createTask({ ...BASE_PARAMS, id: 'wf_talker_reload',
+      owner: { kind: 'human', openId: 'ou_talker', unionId: 'on_talker' } })).toThrow(reload.IdempotencyConflictError);
+    void IdempotencyConflictError;
   });
 
   it('treats chatType as canonical because it changes future session semantics', async () => {

@@ -7,7 +7,6 @@ import { buildTurnReplyCard } from '../src/im/lark/turn-reply-card.js';
 import { buildCanonicalFinalReplyCard, buildImageCardElements } from '../src/im/lark/md-card.js';
 import { extractCardContent, extractResources } from '../src/im/lark/message-parser.js';
 import { stampBotmuxCallbackMarkers } from '../src/im/lark/callback-button-marker.js';
-import { buildTurnReplyAskElements } from '../src/im/lark/turn-reply-ask-elements.js';
 import type { TurnReplyCardRecord } from '../src/services/turn-reply-card.js';
 
 const presentation = { showProcess: true, showToolResults: true, canStop: true, showLiveUsage: true };
@@ -55,6 +54,44 @@ describe('group-context card projection', () => {
     },
   );
 
+  it.each(['working', 'completed', 'failed'] as const)(
+    'stamps a %s turn status card on its usage row instead of appending a marker-only footer', phase => {
+      const raw = buildTurnReplyCard(record({ phase }), presentation);
+      const card = JSON.parse(raw);
+      const ids = card.body.elements.map((e: any) => e.element_id);
+      expect(ids).toContain('botmux_turn_usage');
+      const marker = '\u2063'.repeat(12);
+      // No element may carry only the invisible marker.
+      const bare = (JSON.stringify(card).match(/"content":"(?:<font[^>]*>)?\u2063+(?:<\/font>)?"/g) ?? []);
+      expect(bare).toEqual([]);
+      const usage = card.body.elements.find((e: any) => e.element_id === 'botmux_turn_usage');
+      expect(usage.content.endsWith(marker)).toBe(true);
+      expect(usage.content.slice(0, -marker.length)).not.toBe('');
+      expect(projectGroupContextCard(raw)).toEqual({ kind: 'runtime' });
+      expect(projectGroupContextCard(simplified(raw))).toEqual({ kind: 'runtime' });
+    });
+
+  it('falls back to the last runtime row when a turn card has no usage row, and still avoids a bare footer', () => {
+    const raw = JSON.stringify({ schema: '2.0', body: { elements: [
+      { tag: 'markdown', element_id: 'botmux_turn_status', content: '✅ **已完成**' },
+      { tag: 'markdown', element_id: 'botmux_turn_progress_0', content: 'PROGRESS_ROW' },
+    ] } });
+    const stamped = markGroupContextCardPurpose(raw, 'runtime');
+    const elements = JSON.parse(stamped).body.elements;
+    expect(elements).toHaveLength(2);
+    expect(elements[0].content).toBe('✅ **已完成**');
+    expect(elements[1].content).toBe(`PROGRESS_ROW${'\u2063'.repeat(12)}`);
+    expect(markGroupContextCardPurpose(stamped, 'runtime')).toBe(stamped);
+    expect(projectGroupContextCard(stamped)).toEqual({ kind: 'runtime' });
+  });
+
+  it('keeps the marker-only footer for cards with no usable carrier at all', () => {
+    const stamped = JSON.parse(markGroupContextCardPurpose(JSON.stringify({ schema: '2.0', body: { elements: [
+      { tag: 'markdown', element_id: 'botmux_turn_status', content: '✅ **已完成**' },
+    ] } }), 'runtime'));
+    expect(stamped.body.elements.at(-1).element_id).toBe('botmux_reply_footer');
+  });
+
   it('shares a final published while working and retains custom body IDs, layout, and images', () => {
     const final = JSON.parse(buildCanonicalFinalReplyCard({ markdown: 'FINAL_PUBLIC' }));
     final.header = { title: { tag: 'plain_text', content: 'Custom title' }, template: 'green' };
@@ -101,6 +138,23 @@ describe('group-context card projection', () => {
     expect(projected.content).not.toMatch(/PRIVATE|SECRET_NONCE|ask_submit|ask_toggle|stop_turn|button|deadline/);
     expect(projected.text).not.toMatch(/提交|截止|等待你确认/);
     expect(projectGroupContextCard(simplified(raw))).toEqual({ kind: 'unresolved' });
+  });
+
+  it('renders synthetic multi-question numbers without the display-only escaped dot', () => {
+    const raw = buildTurnReplyCard(record({ asks: [{ ask: {
+      askId: 'ask', nonce: 'SECRET_NONCE', larkAppId: 'app_test', chatId: 'chat', rootMessageId: 'root', sessionId: 'session',
+      createdAt: 1, deadlineAt: 100000, settled: false,
+      questions: [
+        { prompt: 'Q_ONE', multiSelect: false, options: [{ key: 'yes', label: 'PUBLIC_YES' }, { key: 'no', label: 'PUBLIC_NO' }] },
+        { prompt: 'Q_TWO', multiSelect: false, options: [{ key: 'go', label: 'PUBLIC_GO' }, { key: 'stop', label: 'PUBLIC_STOP' }] },
+      ],
+    } }] }), presentation);
+    const projected = conversation(stampBotmuxCallbackMarkers(raw));
+    expect(projected.text).toContain('1. Q_ONE');
+    expect(projected.text).toContain('2. Q_TWO');
+    expect(projected.text).not.toContain('\\.');
+    expect(projected.text).toContain('PUBLIC_YES');
+    expect(projected.text).toContain('PUBLIC_STOP');
   });
 
   it('stamps standalone progress and messages with an invisible purpose that survives Format A', () => {
@@ -305,17 +359,22 @@ describe('group-context card projection', () => {
   });
 
   it('retains a verified legacy question prefix and options while excluding deadline and tool output', () => {
-    const ask = { ask: {
-      askId: 'legacy_ask', nonce: 'NONCE', larkAppId: 'app_test', chatId: 'chat', rootMessageId: 'root', sessionId: 'session',
-      createdAt: 1, deadlineAt: 100000, settled: false,
-      questions: [
-        { prompt: 'LEGACY_QUESTION_ONE?', multiSelect: false, options: [{ key: 'a', label: 'ONE_A' }, { key: 'b', label: 'ONE_B' }] },
-        { prompt: 'LEGACY_QUESTION_TWO?', multiSelect: true, options: [{ key: 'a', label: 'TWO_A' }, { key: 'b', label: 'TWO_B' }] },
-      ],
-    } };
+    // Frozen copy of what the embedded Ask looked like before role IDs (cards already in chat history).
+    const button = (label: string, value: Record<string, string>, type = 'default') => ({ tag: 'column', width: 'auto', elements: [{
+      tag: 'button', text: { tag: 'plain_text', content: label }, type,
+      behaviors: [{ type: 'callback', value: { ...value, ask_id: 'legacy_ask', nonce: 'NONCE' } }],
+    }] });
+    const options = (i: number, labels: string[]) => ({ tag: 'column_set', flex_mode: 'flow', columns: labels.map((label, j) =>
+      button(label, { action: 'ask_toggle', key: 'ab'[j]!, question_index: String(i) })) });
+    const legacyAsk = [
+      { tag: 'markdown', content: 'LEGACY_QUESTION_ONE?' }, options(0, ['ONE_A', 'ONE_B']),
+      { tag: 'markdown', content: 'LEGACY_QUESTION_TWO?' }, options(1, ['TWO_A', 'TWO_B']),
+      { tag: 'column_set', flex_mode: 'flow', columns: [button('提交', { action: 'ask_submit' }, 'primary')] },
+      { tag: 'markdown', text_size: 'notation', content: '💬 选项都不合适？直接在话题里回复你的答案即可。\n截止: 1969/12/31 16:01:40\n本群可对话成员' },
+    ];
     const raw = JSON.stringify({ schema: '2.0', body: { elements: [
       { tag: 'markdown', element_id: 'botmux_turn_status', content: '🙋 **等待你确认**' },
-      ...buildTurnReplyAskElements(ask),
+      ...legacyAsk,
       { tag: 'collapsible_panel', header: { title: { tag: 'plain_text', content: '📋 执行过程' } },
         elements: [{ tag: 'markdown', content: 'TOOL_PRIVATE' }] },
     ] } });
@@ -432,11 +491,14 @@ describe('group-context card projection', () => {
       createdAt: 1, deadlineAt: 100000, settled: false,
       questions: [{ prompt: 'PUBLIC_QUESTION?', multiSelect: false, options: [{ key: 'yes', label: 'PUBLIC_YES' }, { key: 'no', label: 'PUBLIC_NO' }] }],
     } }] }), presentation));
-    for (const element of card.body.elements) {
-      if (!element.element_id?.startsWith('botmux_turn_options_')) continue;
-      for (const column of element.columns) for (const button of column.elements) {
-        button.text = { tag: 'plain_text', property: { content: button.text.content } };
-        delete button.behaviors;
+    const all = (node: any): any[] => node && typeof node === 'object' ? [node, ...Object.values(node).flatMap(all)] : [];
+    const regions = all(card).filter(node => node.element_id?.startsWith?.('botmux_turn_options_'));
+    expect(regions).toHaveLength(2);
+    for (const region of regions) {
+      delete region.behaviors;
+      for (const node of all(region)) {
+        if (node.tag === 'markdown') { node.property = { content: node.content }; delete node.content; }
+        if (node.tag === 'checker') node.text = { tag: 'plain_text', property: { content: node.text.content } };
       }
     }
     const projected = conversation(JSON.stringify(card));

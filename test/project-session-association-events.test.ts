@@ -3,18 +3,18 @@ import type { Session } from '../src/types.js';
 import type { GroupCollaborationModeConfig } from '../src/services/group-collaboration-mode-store.js';
 import type { ProjectGroupState } from '../src/services/project-group-store.js';
 
-const mocks = vi.hoisted(() => ({
+const mocks = {
   dataDir: '/synthetic/project-association-data',
   readMode: vi.fn(),
   readProject: vi.fn(),
-}));
+};
 
-vi.mock('../src/config.js', () => ({ config: { session: { dataDir: mocks.dataDir } } }));
+vi.mock('../src/config.js', () => ({ config: { session: { get dataDir() { return mocks.dataDir; } } } }));
 vi.mock('../src/services/group-collaboration-mode-store.js', () => ({
-  readGroupCollaborationMode: mocks.readMode,
+  readGroupCollaborationMode: (...a: any[]) => mocks.readMode(...a),
 }));
 vi.mock('../src/services/project-group-store.js', () => ({
-  readProjectGroup: mocks.readProject,
+  readProjectGroup: (...a: any[]) => mocks.readProject(...a),
 }));
 
 import {

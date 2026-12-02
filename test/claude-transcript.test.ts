@@ -13,6 +13,7 @@ import { join, basename } from 'node:path';
 import { hasTrailingBridgeSentinelLine, shouldSuppressBridgeEmit } from '../src/services/bridge-fallback-gate.js';
 import {
   drainTranscript,
+  normaliseForFingerprint,
   pickAssistantTextEvents,
   extractAssistantText,
   joinAssistantText,
@@ -24,6 +25,9 @@ import {
   extractAssistantTurns,
   extractLastAssistantTurn,
   isMeaningfulUserEvent,
+  isMeaningfulQueuedCommand,
+  isMidTurnAbsorbedQueuedCommand,
+  isIntraTurnAttachmentEvent,
   isScheduledTurnStartEvent,
   cronCreateToolUseIds,
   cronCreateAcks,
@@ -34,10 +38,76 @@ import {
   classifyClaudeTerminalEvent,
   isSyntheticNoModelReplyEvent,
   apiErrorMessageText,
+  claudeGoalAbortNotice,
+  ClaudeGoalAbortWatch,
   transcriptShowsTurnDurationMarker,
   transcriptHoldsConversation,
+  absorbedInputReplyText,
+  AbsorbedReplyCollector,
   type TranscriptEvent,
 } from '../src/services/claude-transcript.js';
+
+describe('queued command provenance', () => {
+  const queued = (metadata: Record<string, unknown> = {}, prompt = 'Continue the request'): TranscriptEvent => ({
+    type: 'attachment',
+    uuid: 'queued-provenance',
+    attachment: { type: 'queued_command', commandMode: 'prompt', prompt, ...metadata },
+  });
+
+  it.each([
+    ['with nested metadata', { origin: { kind: 'peer' }, isMeta: true }],
+    ['without the optional metadata flag', { origin: { kind: 'peer' } }],
+    ['with a false metadata flag', { origin: { kind: 'peer' }, isMeta: false }],
+    ['with additional sender fields', { origin: { kind: 'peer', from: 'worker', senderTaskId: 'agent-1' }, isMeta: true }],
+  ])('keeps a peer report %s inside the current turn', (_name, metadata) => {
+    const event = queued(metadata, '<agent-message from="worker">Partial result</agent-message>');
+    expect(isMeaningfulQueuedCommand(event)).toBe(false);
+    expect(isMidTurnAbsorbedQueuedCommand(event)).toBe(false);
+    expect(isIntraTurnAttachmentEvent(event)).toBe(true);
+  });
+
+  it('recognizes peer provenance without relying on an XML wrapper', () => {
+    const event = queued({ origin: { kind: 'peer' } }, 'Partial result without markup');
+    expect(isMeaningfulQueuedCommand(event)).toBe(false);
+    expect(isIntraTurnAttachmentEvent(event)).toBe(true);
+  });
+
+  it('does not treat a peer report rendered as a reminder as an absorbed human input', () => {
+    const event = { ...queued({ origin: { kind: 'peer' }, isMeta: true }), renderedRole: 'system' };
+    expect(isMeaningfulQueuedCommand(event)).toBe(false);
+    expect(isMidTurnAbsorbedQueuedCommand(event)).toBe(false);
+    expect(isIntraTurnAttachmentEvent(event)).toBe(true);
+  });
+
+  it.each([
+    ['legacy input without provenance', {}],
+    ['human input with metadata', { origin: { kind: 'human' }, isMeta: true }],
+    ['human input without metadata', { origin: { kind: 'human' } }],
+  ])('continues to recognize %s as a submitted prompt', (_name, metadata) => {
+    const event = queued(metadata, '<agent-message from="worker">User-supplied literal text</agent-message>');
+    expect(isMeaningfulQueuedCommand(event)).toBe(true);
+    expect(isMidTurnAbsorbedQueuedCommand(event)).toBe(false);
+    expect(isIntraTurnAttachmentEvent(event)).toBe(false);
+  });
+
+  it('preserves the existing mid-turn rendering of a real human input', () => {
+    const event = { ...queued({ origin: { kind: 'human' }, isMeta: true }), renderedRole: 'system' };
+    expect(isMeaningfulQueuedCommand(event)).toBe(false);
+    expect(isMidTurnAbsorbedQueuedCommand(event)).toBe(true);
+    expect(isIntraTurnAttachmentEvent(event)).toBe(true);
+  });
+
+  it.each([
+    ['task notification', queued({ commandMode: 'task-notification' })],
+    ['empty prompt', queued({}, '')],
+    ['sidechain prompt', { ...queued(), isSidechain: true }],
+    ['non-queued attachment', { type: 'attachment', attachment: { type: 'edited_text_file', prompt: 'changed' } }],
+  ])('does not start a turn for a %s', (_name, event) => {
+    expect(isMeaningfulQueuedCommand(event)).toBe(false);
+    expect(isMidTurnAbsorbedQueuedCommand(event)).toBe(false);
+    expect(isIntraTurnAttachmentEvent(event)).toBe((_name !== 'sidechain prompt'));
+  });
+});
 
 let dir: string;
 let path: string;
@@ -1496,6 +1566,27 @@ describe('isMeaningfulUserEvent', () => {
   it('rejects assistant-role events', () => {
     expect(isMeaningfulUserEvent(assistantEv('hi'))).toBe(false);
   });
+  it('rejects non-user record types (such as api-request-blob) carrying message.role:"user"', () => {
+    const blob = {
+      type: 'api-request-blob',
+      hash: 'deadbeef',
+      message: { role: 'user', content: [{ type: 'text', text: 'check PR status' }] },
+    } as unknown as TranscriptEvent;
+    expect(isMeaningfulUserEvent(blob)).toBe(false);
+  });
+  it('still accepts synthetic user events that omit ev.type', () => {
+    const synthetic = { message: { role: 'user', content: 'synthetic prompt' } } as TranscriptEvent;
+    expect(isMeaningfulUserEvent(synthetic)).toBe(true);
+  });
+  it('trailingAssistantText ignores interleaved api-request-blob records', () => {
+    const events: TranscriptEvent[] = [
+      userEv('hello'),
+      { type: 'assistant', uuid: 'a1', message: { role: 'assistant', content: [{ type: 'text', text: 'final answer' }] } } as TranscriptEvent,
+      { type: 'api-request-blob', hash: 'h1', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'tu-blob', name: 'Bash', input: {} }] } } as unknown as TranscriptEvent,
+      { type: 'api-request-blob', hash: 'h2', message: { role: 'user', content: 'copied prompt' } } as unknown as TranscriptEvent,
+    ];
+    expect(trailingAssistantText(events, ['a1'])).toBe('final answer');
+  });
 });
 
 describe('isScheduledTurnStartEvent', () => {
@@ -1771,6 +1862,32 @@ describe('findJsonlContainingFingerprint: acceptCandidate', () => {
     );
     const got = findJsonlContainingFingerprint(dir, 'test');
     expect(got).toBe(path);
+  });
+});
+
+describe('soft-newline residue in transcript fingerprint searches', () => {
+  const sent = 'echo foo\\\nbar with enough content to identify the turn';
+  const recorded = 'echo foo\\\\\nbar with enough content to identify the turn';
+  const fingerprint = normaliseForFingerprint(sent).slice(0, 30);
+
+  it('matches residue-bearing user records in direct, fan-out, and exact-content searches', () => {
+    appendLine({ type: 'user', message: { role: 'user', content: recorded } });
+    expect(jsonlContainsFingerprint(path, fingerprint)).toBe(true);
+    expect(findJsonlContainingFingerprint(dir, fingerprint)).toBe(path);
+    expect(findJsonlsContainingExactContent(dir, normaliseForFingerprint(sent))).toEqual([path]);
+  });
+
+  it('matches residue-bearing queue operations when the caller opts in', () => {
+    appendLine({ type: 'queue-operation', operation: 'enqueue', content: recorded });
+    expect(jsonlContainsFingerprint(path, fingerprint, { includeQueueOperations: true })).toBe(true);
+    expect(findJsonlsContainingExactContent(dir, normaliseForFingerprint(sent), { includeQueueOperations: true })).toEqual([path]);
+  });
+
+  it('does not match a different record missing the genuine backslash', () => {
+    appendLine({ type: 'user', message: { role: 'user', content: 'echo foo\nbar with enough content to identify the turn' } });
+    expect(jsonlContainsFingerprint(path, fingerprint)).toBe(false);
+    expect(findJsonlContainingFingerprint(dir, fingerprint)).toBeNull();
+    expect(findJsonlsContainingExactContent(dir, normaliseForFingerprint(sent))).toEqual([]);
   });
 });
 
@@ -2256,5 +2373,214 @@ describe('transcriptHoldsConversation', () => {
   it('does not take a nested "type":"user" for a conversation record', () => {
     appendLine({ type: 'file-history-snapshot', snapshot: { note: { type: 'user' } } });
     expect(transcriptHoldsConversation(path)).toBe(false);
+  });
+});
+
+describe('absorbedInputReplyText', () => {
+  const block = (uuid: string, content: unknown, extra: Record<string, unknown> = {}): TranscriptEvent => ({
+    type: 'assistant', uuid, message: { role: 'assistant', content: [content] }, ...extra,
+  } as TranscriptEvent);
+  const text = (uuid: string, t: string) => block(uuid, { type: 'text', text: t });
+  const thinking = (uuid: string, t: string) => block(uuid, { type: 'thinking', thinking: t, signature: 'sig' });
+  const tool = (uuid: string) => block(uuid, { type: 'tool_use', id: `tu-${uuid}`, name: 'Bash', input: {} });
+  const toolResult = (uuid: string): TranscriptEvent => ({
+    type: 'user', uuid, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'x', content: 'ok' } as any] },
+  });
+  const folded = (uuid: string): TranscriptEvent => ({
+    type: 'attachment', uuid, attachment: { type: 'queued_command', prompt: '现在用的是什么模型？', commandMode: 'prompt' },
+  } as TranscriptEvent);
+  const duration: TranscriptEvent = { type: 'system', subtype: 'turn_duration', uuid: 'dur' };
+
+  it('answers with a thinking summary when the model wrote no text after the fold', () => {
+    // Shape of the reported session: redacted thinking + a lookup, then the
+    // answer only as a thinking summary, then the turn keeps working.
+    const events = [
+      text('a0', 'Verifying which code each kernel runs.'),
+      tool('t0'), toolResult('r0'),
+      folded('q1'),
+      thinking('a1', ''), tool('t1'), toolResult('r1'),
+      thinking('a2', ''),
+      thinking('a3', '这 3 个 case 用的是 gpt-6-astra，评分用 gpt-6.1-sol。\n\n'),
+      tool('t2'), toolResult('r2'),
+      thinking('a4', 'Both builds differ, so the identical result is real.'),
+      text('a5', 'Final summary of the whole turn.'),
+      duration,
+    ];
+    expect(absorbedInputReplyText(events, 'q1')).toEqual({
+      text: '这 3 个 case 用的是 gpt-6-astra，评分用 gpt-6.1-sol。',
+      lastUuid: 'a3',
+      uuids: ['a3'],
+      source: 'thinking',
+    });
+  });
+
+  it('prefers text over the thinking that precedes it in the same run', () => {
+    const events = [
+      folded('q1'),
+      thinking('a1', 'The user asks which model; the rollout says gpt-6-astra.'),
+      text('a2', 'Cases run on gpt-6-astra.'),
+      text('a3', 'Grading uses gpt-6.1-sol.'),
+      tool('t1'),
+      text('a4', 'Back to the audit.'),
+    ];
+    expect(absorbedInputReplyText(events, 'q1')).toEqual({
+      text: 'Cases run on gpt-6-astra.\n\nGrading uses gpt-6.1-sol.',
+      lastUuid: 'a3',
+      uuids: ['a2', 'a3'],
+      source: 'text',
+    });
+  });
+
+  it('ignores output before the fold, sidechain chatter and API-error records', () => {
+    const events = [
+      text('a0', 'said before the message arrived'),
+      folded('q1'),
+      text('s1', 'sub-agent chatter'),
+      { ...text('e1', 'API Error: 500'), isApiErrorMessage: true } as TranscriptEvent,
+      text('a1', 'the answer'),
+    ];
+    (events[2] as any).isSidechain = true;
+    expect(absorbedInputReplyText(events, 'q1')).toEqual({ text: 'the answer', lastUuid: 'a1', uuids: ['a1'], source: 'text' });
+  });
+
+  it('does not reach past the end of the host turn', () => {
+    const userPrompt: TranscriptEvent = { type: 'user', uuid: 'u2', message: { role: 'user', content: 'next question' } };
+    expect(absorbedInputReplyText([folded('q1'), tool('t1'), duration, text('a1', 'next turn')], 'q1')).toBeUndefined();
+    expect(absorbedInputReplyText([folded('q1'), tool('t1'), userPrompt, text('a1', 'next turn')], 'q1')).toBeUndefined();
+  });
+
+  it('returns undefined when the fold record is not in the transcript', () => {
+    expect(absorbedInputReplyText([text('a1', 'anything')], 'missing')).toBeUndefined();
+  });
+
+  it('stops at the next folded input: what follows answers that one', () => {
+    // Claude Code renders a folded input to the model as a system reminder.
+    const reminder = (uuid: string, prompt: string): TranscriptEvent => ({
+      type: 'attachment', uuid, renderedRole: 'system',
+      attachment: { type: 'queued_command', prompt, commandMode: 'prompt' },
+    } as TranscriptEvent);
+    const events = [
+      reminder('qB', 'which model?'), thinking('aB', ''), tool('t1'), toolResult('r1'),
+      reminder('qC', 'is CI green?'), text('aC', 'CI is green.'), tool('t2'),
+    ];
+    expect(absorbedInputReplyText(events, 'qB')).toBeUndefined();
+    expect(absorbedInputReplyText(events, 'qC')).toEqual({ text: 'CI is green.', lastUuid: 'aC', uuids: ['aC'], source: 'text' });
+  });
+
+  it('stops a human fold at a later peer reminder instead of taking the peer answer', () => {
+    const reminder = (uuid: string, kind: 'human' | 'peer', prompt: string): TranscriptEvent => ({
+      type: 'attachment', uuid, renderedRole: 'system',
+      attachment: {
+        type: 'queued_command', prompt, commandMode: 'prompt',
+        origin: { kind }, isMeta: true,
+      },
+    } as TranscriptEvent);
+    const events = [
+      reminder('human-fold', 'human', 'is CI green?'),
+      reminder('peer-fold', 'peer', 'acknowledge the worker'),
+      text('peer-answer', 'Acknowledged'),
+      duration,
+    ];
+    expect(absorbedInputReplyText(events, 'human-fold')).toBeUndefined();
+    // The reply boundary must not turn the internal peer into an absorbed
+    // human turn; only the collector's attribution window changes.
+    expect(isMidTurnAbsorbedQueuedCommand(events[1])).toBe(false);
+  });
+
+  it('reads past the request copy Claude Code writes before the answer', () => {
+    // Shape of a live 2.1.323 transcript: two messages folded together, then
+    // a uuid-less copy of the request's user content, then the answer.
+    const reminder = (uuid: string, prompt: string): TranscriptEvent => ({
+      type: 'attachment', uuid, renderedRole: 'system',
+      attachment: { type: 'queued_command', prompt, commandMode: 'prompt' },
+    } as TranscriptEvent);
+    const requestCopy = {
+      type: 'api-request-blob', sessionId: 's', hash: 'h',
+      message: { role: 'user', content: [
+        { type: 'tool_result', tool_use_id: 'x', content: 'ok' },
+        { type: 'text', text: '<system-reminder>\nThe user sent a new message while you were working:\n等一下，先让我登录\n</system-reminder>' },
+        { type: 'text', text: '<system-reminder>\nThe user sent a new message while you were working:\n你先启动一个 case\n</system-reminder>' },
+      ] },
+    } as unknown as TranscriptEvent;
+    const events = [
+      tool('t0'), toolResult('r0'),
+      reminder('q1', '等一下，先让我登录'), reminder('q2', '你先启动一个 case'),
+      requestCopy, { type: 'api-request' } as unknown as TranscriptEvent,
+      thinking('a1', ''), thinking('a2', '已登录，先启动一个 case。'), tool('t1'),
+    ];
+    expect(absorbedInputReplyText(events, 'q1')).toBeUndefined();
+    expect(absorbedInputReplyText(events, 'q2')).toEqual({ text: '已登录，先启动一个 case。', lastUuid: 'a2', uuids: ['a2'], source: 'thinking' });
+  });
+});
+
+describe('AbsorbedReplyCollector (live feed)', () => {
+  const ev = (uuid: string, block: unknown): TranscriptEvent => ({
+    type: 'assistant', uuid, message: { role: 'assistant', content: [block] },
+  } as TranscriptEvent);
+
+  it('completes at the first tool call after output and ignores what follows', () => {
+    const c = new AbsorbedReplyCollector();
+    expect(c.feed(ev('a1', { type: 'tool_use', id: 't1', name: 'Bash', input: {} }))).toBe(false);
+    expect(c.reply()).toBeUndefined();
+    expect(c.feed(ev('a2', { type: 'thinking', thinking: 'it is gpt-6-astra' }))).toBe(false);
+    expect(c.reply()).toEqual({ text: 'it is gpt-6-astra', lastUuid: 'a2', uuids: ['a2'], source: 'thinking' });
+    expect(c.feed(ev('a3', { type: 'tool_use', id: 't2', name: 'Bash', input: {} }))).toBe(true);
+    expect(c.feed(ev('a4', { type: 'text', text: 'later narration' }))).toBe(true);
+    expect(c.reply()).toEqual({ text: 'it is gpt-6-astra', lastUuid: 'a2', uuids: ['a2'], source: 'thinking' });
+  });
+
+  it('stops at a peer reminder and ignores the peer answer in the previous fold', () => {
+    const c = new AbsorbedReplyCollector();
+    const peer = {
+      type: 'attachment', uuid: 'peer-fold', renderedRole: 'system',
+      attachment: {
+        type: 'queued_command', commandMode: 'prompt', prompt: 'acknowledge the worker',
+        origin: { kind: 'peer' }, isMeta: true,
+      },
+    } as TranscriptEvent;
+    expect(c.feed(peer)).toBe(true);
+    expect(c.feed(ev('peer-answer', { type: 'text', text: 'Acknowledged' }))).toBe(true);
+    expect(c.reply()).toBeUndefined();
+  });
+});
+
+describe('Claude /goal abort record', () => {
+  // Shape of the records Claude Code writes when it gives up a goal: the API
+  // error reply, then the system notice that clears the goal.
+  const apiError = {
+    type: 'assistant', isApiErrorMessage: true, error: 'authentication_failed', apiErrorStatus: 403, isSidechain: false,
+    message: { role: 'assistant', model: '<synthetic>', content: [{ type: 'text', text: 'Please run /login · API Error: 403 Forbidden' }] },
+  } as TranscriptEvent;
+  const cleared = {
+    type: 'system', subtype: 'informational', level: 'warning', isMeta: false, isSidechain: false,
+    content: 'Goal cleared after an unrecoverable error (authentication failed): "Read $BOTMUX_GOAL_PATH…". Run /goal again to continue.',
+  } as TranscriptEvent;
+
+  it('recognizes only the main-thread system notice', () => {
+    expect(claudeGoalAbortNotice(cleared)).toBe((cleared as any).content);
+    expect(claudeGoalAbortNotice({ ...cleared, content: 'Goal set: write the report' } as TranscriptEvent)).toBeUndefined();
+    expect(claudeGoalAbortNotice({ ...cleared, isSidechain: true } as TranscriptEvent)).toBeUndefined();
+    expect(claudeGoalAbortNotice({ type: 'user', message: { content: (cleared as any).content } } as TranscriptEvent)).toBeUndefined();
+    expect(claudeGoalAbortNotice({ ...cleared, subtype: 'local_command' })).toBeUndefined();
+    expect(claudeGoalAbortNotice(undefined)).toBeUndefined();
+  });
+
+  it('reports the abort once, naming the API error that caused it', () => {
+    const watch = new ClaudeGoalAbortWatch();
+    expect(watch.observe([apiError])).toBeUndefined();
+    expect(watch.observe([cleared])).toBe(`${(cleared as any).content} Cause: Please run /login · API Error: 403 Forbidden`);
+    expect(watch.observe([apiError, cleared])).toBeUndefined();
+  });
+
+  it('does not attribute a newer error without text to an older error', () => {
+    const watch = new ClaudeGoalAbortWatch();
+    const newer = { ...apiError, error: 'billing_error', message: { role: 'assistant', content: [] } } as TranscriptEvent;
+    expect(watch.observe([apiError, newer, cleared])).toBe((cleared as any).content);
+  });
+
+  it('does not blame an API error the CLI already recovered from', () => {
+    const watch = new ClaudeGoalAbortWatch();
+    const reply = { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'working' }] } } as TranscriptEvent;
+    expect(watch.observe([apiError, reply, cleared])).toBe((cleared as any).content);
   });
 });

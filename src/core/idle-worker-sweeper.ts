@@ -17,6 +17,7 @@ import {
 import { tryWithBotTurnMutation } from './bot-turn-mutation-gate.js';
 import { hasProtectedSessionMutationOwnership } from './session-mutation-guard.js';
 import { logger } from '../utils/logger.js';
+import { hasDurableIngressWaiting } from './durable-ingress-wait.js';
 
 /**
  * Default per-bot live-session cap applied when a bot has no explicit
@@ -232,6 +233,76 @@ export function hasUnsettledIdleSuspendState(ds: DaemonSession): boolean {
     || ds.pendingSuspendGeneration !== undefined
     || ds.remoteCloseState !== undefined
     || ds.remoteShutdownState !== undefined;
+}
+
+/**
+ * Rolling release in durable primary handoff mode: a remote session nobody has
+ * talked to for `idleMs` should not be handed to the successor, which would
+ * relaunch its worker and runner only for them to sit idle. Activity is the
+ * persisted `session.lastMessageAt` only: the in-memory `ds.lastMessageAt`
+ * restarts at every restore or takeover, so a worker relaunched by the
+ * previous release would look fresh. The runner still refuses to detach a busy
+ * session, so this only has to be conservative about Host-side state.
+ */
+export function isIdleForReleaseDetach(ds: DaemonSession, nowMs: number, idleMs: number): boolean {
+  if (idleMs <= 0 || hasUnsettledIdleSuspendState(ds)) return false;
+  if (ds.activeInteractiveTurn || ds.preparingInteractiveTurn) return false;
+  if (hasDurableIngressWaiting(ds, nowMs)) return false;
+  const lastActivity = Date.parse(ds.session.lastMessageAt ?? '');
+  return Number.isFinite(lastActivity) && nowMs - lastActivity >= idleMs;
+}
+
+/** Durable primary idle TTL for remote sessions. A bot's `idleSuspendMinutes`
+ * wins; otherwise this env, 0 disables. 60 minutes stays clear of a runner's
+ * shorter idle pause so retirement does not land in the middle of one. */
+export const REMOTE_IDLE_TTL_ENV = 'BOTMUX_REMOTE_IDLE_TTL_MINUTES';
+export const DEFAULT_REMOTE_IDLE_TTL_MINUTES = 60;
+/** Each retirement is one detach round trip with the runner under the bot-wide
+ * turn gate; a backlog drains a few per sweep instead of stalling admissions. */
+export const REMOTE_IDLE_RETIRE_MAX_PER_SWEEP = 4;
+/** An idle session's runner has nothing to drain; a longer wait would only
+ * hold the turn gate on a session that is not idle after all. */
+export const REMOTE_IDLE_RETIRE_DRAIN_TIMEOUT_MS = 5_000;
+export const REMOTE_IDLE_RETIRE_REFUSED_BACKOFF_MS = 10 * 60_000;
+
+export function parseRemoteIdleTtlMs(value: string | undefined): number {
+  if (value === undefined) return DEFAULT_REMOTE_IDLE_TTL_MINUTES * 60_000;
+  if (!/^(0|[1-9]\d*)$/.test(value) || Number(value) > 7 * 24 * 60) {
+    throw new Error(`${REMOTE_IDLE_TTL_ENV} must be an integer between 0 and 10080`);
+  }
+  return Number(value) * 60_000;
+}
+
+export const REMOTE_IDLE_TTL_MS = parseRemoteIdleTtlMs(process.env[REMOTE_IDLE_TTL_ENV]);
+
+export function remoteIdleTtlMs(idleSuspendMinutes: number | undefined): number {
+  return typeof idleSuspendMinutes === 'number' && idleSuspendMinutes > 0
+    ? idleSuspendMinutes * 60_000
+    : REMOTE_IDLE_TTL_MS;
+}
+
+/**
+ * Live remote-runner workers whose session nobody has talked to for `idleMs`,
+ * least recently used first. Same activity clock as the release-time detach
+ * (persisted `lastMessageAt`), and a worker must have finished starting so
+ * retiring it mid-start never races its own reattach.
+ */
+export function selectIdleRemoteRetirementCandidates(
+  activeSessions: Map<string, DaemonSession>,
+  nowMs: number,
+  idleMs: number,
+  limit: number = REMOTE_IDLE_RETIRE_MAX_PER_SWEEP,
+): DaemonSession[] {
+  if (idleMs <= 0 || limit <= 0) return [];
+  return uniqueLiveWorkers(activeSessions)
+    .filter(ds => ds.session.status === 'active')
+    .filter(ds => (ds.initConfig?.backendType ?? ds.session.backendType) === 'remote-runner')
+    .filter(ds => !ds.adoptedFrom && !ds.session.adoptedFrom)
+    .filter(ds => ds.workerReady === true)
+    .filter(ds => (ds.scheduledRunTurnIds?.size ?? 0) === 0 && !ds.principalLaneRunningTurn)
+    .filter(ds => isIdleForReleaseDetach(ds, nowMs, idleMs))
+    .sort((a, b) => Date.parse(a.session.lastMessageAt!) - Date.parse(b.session.lastMessageAt!))
+    .slice(0, limit);
 }
 
 function expectedReleasedProcessTypes(ds: DaemonSession, backendType: string): string[] {
@@ -538,7 +609,8 @@ function holdsReclaimForUnsettledTurn(ds: DaemonSession, now: number): boolean {
  *  - no input delivered to it is still waiting for its CLI to take it, and
  *  - no answer of its last turn is still on its way to the group (bounded,
  *    see {@link unsettledTurnHold}).
- * Ordered least-recently-messaged first so all policies evict LRU.
+ * Order by the last activity, including the idle edge: a long-running turn
+ * can have the oldest message and still have just finished work.
  */
 function suspendableIdleCandidates(
   activeSessions: Map<string, DaemonSession>,
@@ -570,7 +642,8 @@ function suspendableIdleCandidates(
     // The input landed, but the turn it started has not settled (output side
     // of the guard above): its answer would be lost with the worker.
     .filter(ds => !holdsReclaimForUnsettledTurn(ds, now))
-    .sort((a, b) => (a.lastMessageAt || 0) - (b.lastMessageAt || 0));
+    .sort((a, b) => (conservativeIdleActivityAt(a) ?? 0) - (conservativeIdleActivityAt(b) ?? 0)
+      || (a.lastMessageAt || 0) - (b.lastMessageAt || 0));
 }
 
 function isCurrentSuspendableIdleCandidate(
@@ -620,8 +693,8 @@ function suspendAutomaticCandidate(
 
 /**
  * Count-based live-worker cap plus optional idle TTL. When this bot has more
- * live workers than its configured `maxLiveWorkers`, its longest-idle (by
- * lastMessageAt) eligible sessions are suspended down to the cap
+ * live workers than its configured `maxLiveWorkers`, its least recently
+ * active eligible sessions are suspended down to the cap
  * ('live_worker_cap'). Independently, when `idleTtlMs` is set, every eligible
  * session that has stayed idle past the TTL is suspended ('idle_ttl'), even
  * while under the cap. The two policies take the UNION of the same ordered,

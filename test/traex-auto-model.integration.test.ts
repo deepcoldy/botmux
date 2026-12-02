@@ -131,7 +131,7 @@ describe('TraeX auto-model real Worker and PTY', () => {
 
     // The replacement's submitted continuation now owns the still-open turn.
     // Its real process death must arm the ordinary interruption scan again.
-    await new Promise(resolveWait => setTimeout(resolveWait, 1_500));
+    await new Promise(resolveWait => setTimeout(resolveWait, 600));
     writeFileSync(f.crash, '1');
     await f.wait(() => f.messages.some(message => message.type === 'claude_exit'), 'genuine replacement crash');
     f.child.send({ type: 'restart', reason: 'cli_crash' } satisfies DaemonToWorker);
@@ -172,7 +172,7 @@ describe('TraeX auto-model real Worker and PTY', () => {
     await f.wait(() => rows(f.submissions).length === 1, 'first request before activity repaint');
     f.child.send({ type: 'message', content: 'second request', turnId: 'om_second' } satisfies DaemonToWorker);
     f.child.send({ type: 'message', content: 'third request', turnId: 'om_third' } satisfies DaemonToWorker);
-    await new Promise(resolveWait => setTimeout(resolveWait, 700));
+    await new Promise(resolveWait => setTimeout(resolveWait, 300));
     expect(rows(f.submissions)).toHaveLength(1);
     await f.wait(() => rows(f.submissions).length === 4, 'recovery and both buffered requests');
     expect(rows(f.launches).map(row => row.model)).toEqual(['core', 'backup']);
@@ -215,14 +215,24 @@ describe('TraeX auto-model real Worker and PTY', () => {
     await f.wait(() => rows(f.submissions).length === 1, 'original working submit');
     f.child.send({ type: 'message', content: 'correction changes capacity', turnId: 'om_capacity' } satisfies DaemonToWorker);
     f.child.send({ type: 'message', content: 'held successor', turnId: 'om_held' } satisfies DaemonToWorker);
-    await f.wait(() => rows(f.submissions).length === 2, 'correction submitted');
-    await new Promise(resolveWait => setTimeout(resolveWait, 1_000));
+    await f.wait(() => rows(f.submissions).length >= 2, 'correction submitted');
+    // The fake CLI received both real type-ahead writes before its capacity
+    // repaint and appended their receipts in one observation window (1 -> 3).
+    // Receipt is not execution: the native FIFO must still hold both successors.
     expect(rows(f.submissions).map(row => row.text.split(/[\r\n]/)[0])).toEqual([
-      'original working ask', 'correction changes capacity',
+      'original working ask', 'correction changes capacity', 'held successor',
     ]);
+    writeFileSync(f.capacityPaint, 'paint');
+    await f.wait(() => f.messages.some(message => message.type === 'screen_update'
+      && message.content.includes('position 1590')), 'capacity queue painted');
+    expect(rows(f.dequeued).map(row => row.text.split(/[\r\n]/)[0])).toEqual(['original working ask']);
     expect(rows(f.launches).map(row => row.model)).toEqual(['core']);
     writeFileSync(f.release, 'finish');
-    await f.wait(() => rows(f.submissions).length === 3, 'held input after composer');
+    await f.wait(() => rows(f.dequeued).filter(row => row.text.startsWith('held successor')).length === 1,
+      'held input dequeued after composer');
+    expect(rows(f.dequeued).map(row => row.text.split(/[\r\n]/)[0])).toEqual([
+      'original working ask', 'correction changes capacity', 'held successor',
+    ]);
     expect(rows(f.submissions).filter(row => row.text.startsWith('held successor'))).toHaveLength(1);
   }, 45_000);
 
@@ -240,10 +250,18 @@ describe('TraeX auto-model real Worker and PTY', () => {
     f.child.send({ type: 'message', content: 'correction changes capacity', turnId: 'om_capacity' } satisfies DaemonToWorker);
     f.child.send({ type: 'message', content: 'held successor', turnId: 'om_held' } satisfies DaemonToWorker);
     await f.wait(() => f.logs.join('').includes(`after unconfirmed submit turn=${quarantinedTurn} `), 'late receipt quarantined');
-    await f.wait(() => rows(f.submissions).length === 2, 'correction submitted');
-    writeFileSync(f.release, 'finish');
-    await f.wait(() => rows(f.submissions).length === 3, 'held input after deferred recheck');
+    await f.wait(() => rows(f.submissions).length >= 2, 'correction submitted');
     expect(rows(f.submissions).map(row => row.text.split(/[\r\n]/)[0])).toEqual([
+      'original working ask', 'correction changes capacity', 'held successor',
+    ]);
+    writeFileSync(f.capacityPaint, 'paint');
+    await f.wait(() => f.messages.some(message => message.type === 'screen_update'
+      && message.content.includes('position 1590')), 'capacity queue painted');
+    expect(rows(f.dequeued).filter(row => row.text.startsWith('held successor'))).toHaveLength(0);
+    writeFileSync(f.release, 'finish');
+    await f.wait(() => rows(f.dequeued).filter(row => row.text.startsWith('held successor')).length === 1,
+      'held input dequeued after deferred recheck');
+    expect(rows(f.dequeued).map(row => row.text.split(/[\r\n]/)[0])).toEqual([
       'original working ask', 'correction changes capacity', 'held successor',
     ]);
     expect(rows(f.launches).map(row => row.model)).toEqual(['core']);
@@ -271,7 +289,7 @@ describe('TraeX auto-model real Worker and PTY', () => {
     expect(rows(f.launches)[2].args).toEqual(rows(f.launches)[1].args);
 
     const queryCount = rows(f.rpcRequests).length;
-    await new Promise(resolveWait => setTimeout(resolveWait, 6_000));
+    await new Promise(resolveWait => setTimeout(resolveWait, 2_400));
     expect(rows(f.launches)).toHaveLength(3);
     expect(rows(f.rpcRequests)).toHaveLength(queryCount);
     expect(currentRuntime()).toMatchObject({ model: 'last', waitingOnFinalModel: true,
@@ -312,7 +330,7 @@ describe('TraeX auto-model real Worker and PTY', () => {
     expect(rows(f.launches).every(row => row.args.at(-1) === f.nativeId)).toBe(true);
     // Let the fake CLI's history receipt finish before completing its turn;
     // this scenario exercises startup recovery, not terminal-before-receipt.
-    await new Promise(resolveWait => setTimeout(resolveWait, 3_000));
+    await new Promise(resolveWait => setTimeout(resolveWait, 800));
     writeFileSync(f.release, 'finish');
     await f.wait(() => rows(f.submissions).length === 3, 'queued follow-up submit', 15_000);
     expect(rows(f.submissions).filter(row => row.text.startsWith('follow-up image'))).toHaveLength(1);
@@ -331,10 +349,10 @@ describe('TraeX auto-model real Worker and PTY', () => {
   }, 45_000);
 
   it('resumes exact native history through exhaustion, then runs the next input on the preferred model', async () => {
-    // Composer repaint precedes the authoritative terminal by 5.5s. A
-    // follow-up stamped while capacity owns the pane must survive that gap
-    // and still be submitted as its own turn after the preferred reset.
-    const f = await fixture(true, false, true, undefined, false, undefined, false, undefined, 5_500, 0, false, true);
+    // Composer repaint precedes the authoritative terminal by 2.4s (2x scaled
+    // queueTimeoutMs). A follow-up stamped while capacity owns the pane must
+    // survive that gap and still be submitted as its own turn after reset.
+    const f = await fixture(true, false, true, undefined, false, undefined, false, undefined, 2_400, 0, false, true);
     f.child.send({ type: 'message', content: 'original ask', turnId: 'om_first' } satisfies DaemonToWorker);
     await f.wait(() => rows(f.submissions).length === 1, 'original submit');
     // Arrives during the queue: stays a distinct turn through both restarts.
@@ -352,7 +370,7 @@ describe('TraeX auto-model real Worker and PTY', () => {
       expect(launch.args.at(-1)).toBe(f.nativeId);
     }
     const notices = f.messages.filter(message => message.type === 'user_notify' && message.message.includes('均持续排队')).length;
-    await new Promise(resolveWait => setTimeout(resolveWait, 6_000));
+    await new Promise(resolveWait => setTimeout(resolveWait, 2_400));
     expect(rows(f.launches)).toHaveLength(3);
     expect(f.messages.filter(message => message.type === 'user_notify' && message.message.includes('均持续排队'))).toHaveLength(notices);
     writeFileSync(f.release, 'go');
@@ -371,7 +389,7 @@ describe('TraeX auto-model real Worker and PTY', () => {
     expect(rows(f.launches).map(row => row.model)).toEqual(['core', 'backup', 'last', 'core']);
     expect(rows(f.submissions).filter(row => row.text.startsWith('next ask'))).toEqual([expect.objectContaining({ model: 'core' })]);
     expect(interruptionNotices(f.messages)).toHaveLength(0);
-    await new Promise(resolveWait => setTimeout(resolveWait, 1_500));
+    await new Promise(resolveWait => setTimeout(resolveWait, 600));
     writeFileSync(f.crash, '1');
     await f.wait(() => f.messages.some(message => message.type === 'claude_exit'), 'preferred successor crash');
     f.child.send({ type: 'restart', reason: 'cli_crash' } satisfies DaemonToWorker);
@@ -389,7 +407,7 @@ describe('TraeX auto-model real Worker and PTY', () => {
     // and the predecessor turn owns it. A follow-up arriving here must be
     // tagged from the latched exhausted state plus the live queued pane — not
     // type-ahead written into "last". Composer still precedes the terminal.
-    const f = await fixture(true, false, true, undefined, false, undefined, false, undefined, 5_500);
+    const f = await fixture(true, false, true, undefined, false, undefined, false, undefined, 2_400);
     f.child.send({ type: 'message', content: 'original ask', turnId: 'om_first' } satisfies DaemonToWorker);
     await f.wait(() => rows(f.submissions).length === 1, 'original submit');
     await f.wait(() => f.messages.some(message => message.type === 'screen_update'
@@ -401,7 +419,7 @@ describe('TraeX auto-model real Worker and PTY', () => {
     expect(rows(f.launches).map(row => row.model)).toEqual(['core', 'backup', 'last']);
     expect(rows(f.submissions).filter(row => row.text.startsWith('next ask'))).toHaveLength(0);
     const notices = f.messages.filter(message => message.type === 'user_notify' && message.message.includes('均持续排队')).length;
-    await new Promise(resolveWait => setTimeout(resolveWait, 6_000));
+    await new Promise(resolveWait => setTimeout(resolveWait, 2_400));
     expect(rows(f.launches)).toHaveLength(3);
     expect(f.messages.filter(message => message.type === 'user_notify' && message.message.includes('均持续排队'))).toHaveLength(notices);
     writeFileSync(f.release, 'go');
@@ -418,7 +436,7 @@ describe('TraeX auto-model real Worker and PTY', () => {
   it('holds a follow-up stamped before the capacity latch until the preferred reset', async () => {
     // The follow-up arrives right after the submit, before any screen tick
     // has seen the queue, so nothing tags it to wait behind the active turn.
-    const f = await fixture(true, false, true, undefined, false, undefined, false, undefined, 5_500);
+    const f = await fixture(true, false, true, undefined, false, undefined, false, undefined, 2_400);
     f.child.send({ type: 'message', content: 'original ask', turnId: 'om_first' } satisfies DaemonToWorker);
     await f.wait(() => rows(f.submissions).length === 1, 'original submit');
     f.child.send({ type: 'message', content: 'next ask', turnId: 'om_next' } satisfies DaemonToWorker);
@@ -464,7 +482,7 @@ describe('TraeX auto-model real Worker and PTY', () => {
     expect(f.messages).toContainEqual(expect.objectContaining({ type: 'active_runtime', model: 'last',
       reasoningEffort: 'xhigh', modelBackendVariant: 'max' }));
     expect(f.messages.filter(message => message.type === 'user_notify' && message.message.includes('120%'))).toHaveLength(1);
-    await new Promise(resolveWait => setTimeout(resolveWait, 8_000));
+    await new Promise(resolveWait => setTimeout(resolveWait, 2_400));
     expect(rows(f.launches)).toHaveLength(2);
     expect(rows(f.submissions).filter(row => row.text.startsWith('original ask'))).toHaveLength(1);
     // Initial catalog + capacity load + replacement catalog; no inference RPC.
@@ -481,8 +499,8 @@ describe('TraeX auto-model real Worker and PTY', () => {
 
   it('prefers the earlier available model, proceeds if it queues, then retains it for the next turn', async () => {
     // Last positional arg: hold the 2nd capacity-switch notice in the worker
-    // for 4s (deterministic stand-in for CI IPC scheduling lag — see fixture).
-    const f = await fixture(true, 'ordered', false, undefined, undefined, undefined, undefined, undefined, undefined, 4_000);
+    // for 1.8s (deterministic stand-in for CI IPC scheduling lag — see fixture).
+    const f = await fixture(true, 'ordered', false, undefined, undefined, undefined, undefined, undefined, undefined, 1_800);
     f.child.send({ type: 'message', content: 'original ask', turnId: 'om_first' } satisfies DaemonToWorker);
     await f.wait(() => rows(f.submissions).length === 2, 'earlier available backup');
     expect(rows(f.launches).map(row => row.model)).toEqual(['core', 'backup']);
@@ -514,7 +532,7 @@ describe('TraeX auto-model real Worker and PTY', () => {
       expect(launch.args.at(-1)).toBe(f.nativeId);
     }
     await f.wait(() => f.messages.some(message => message.type === 'user_notify' && message.message.includes('保持等待')), 'final wait');
-    await new Promise(resolveWait => setTimeout(resolveWait, 6_000));
+    await new Promise(resolveWait => setTimeout(resolveWait, 2_400));
     expect(rows(f.launches)).toHaveLength(3);
     expect(new Set(rows(f.rpcRequests).map(row => row.method))).toEqual(new Set(['initialize', 'initialized', 'model/list']));
     // Three launch catalogs and one load check for each queued candidate.
@@ -530,7 +548,7 @@ describe('TraeX auto-model real Worker and PTY', () => {
     const f = await fixture(false);
     f.child.send({ type: 'message', content: 'original ask', turnId: 'om_first' } satisfies DaemonToWorker);
     await f.wait(() => rows(f.submissions).length === 1, 'submit');
-    await new Promise(resolveWait => setTimeout(resolveWait, 8_000));
+    await new Promise(resolveWait => setTimeout(resolveWait, 2_400));
     expect(rows(f.launches)).toHaveLength(1);
     expect(f.messages.filter(message => message.type === 'user_notify' && /白名单|allowlist/.test(message.message))).toHaveLength(0);
   }, 50_000);

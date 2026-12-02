@@ -40,6 +40,13 @@ async function fakeDaemon(verdict: Record<string, unknown>, chatTool?: (body: an
     req.on('end', async () => {
       let body: any = {};
       try { body = JSON.parse(raw || '{}'); } catch { /* keep {} */ }
+      // Only the known GET / discovery probe is not a route call. Every other
+      // request stays visible to the exact route assertions below.
+      if (req.method === 'GET' && req.url === '/') {
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'not_found' }));
+        return;
+      }
       requests.push({ path: req.url ?? '', body });
       if (req.url === SESSION_CHAT_TOOLS_ROUTE && chatTool) {
         const result = await chatTool(body);
@@ -116,15 +123,15 @@ describe('host re-exec of a sandboxed routed send', () => {
     }, {
       route: {
         lookupMessageChatId: async () => null, getChatInfo: async () => ({ external: false, mode: 'group' }),
-        isBotInChat: async () => true, listMemberOpenIds: async () => ['ou_caller', 'ou_qa'], canTalk: () => true,
+        isBotInChat: async () => true, listMemberOpenIds: async () => ['ou_caller', 'ou_3e5618afe13ac9ee18f0fcc2c3ae0ef2'], canTalk: () => true,
       },
       canCreateChat: () => true,
       canTalkInNewChat: () => true,
-      resolveMembers: async () => new Map([['qa@example.com', 'ou_qa']]),
-      listMembers: async () => [{ openId: 'ou_qa', name: 'QA' }],
+      resolveMembers: async () => new Map([['qa@example.com', 'ou_3e5618afe13ac9ee18f0fcc2c3ae0ef2']]),
+      listMembers: async () => [{ openId: 'ou_3e5618afe13ac9ee18f0fcc2c3ae0ef2', name: 'QA' }],
       create: async input => {
         creations++;
-        expect(input.userIds).toEqual(['ou_caller', 'ou_qa']);
+        expect(input.userIds).toEqual(['ou_caller', 'ou_3e5618afe13ac9ee18f0fcc2c3ae0ef2']);
         return { chatId: 'oc_created', invalidUserIds: [] };
       },
     }));
@@ -147,12 +154,12 @@ describe('host re-exec of a sandboxed routed send', () => {
     expect(creations).toBe(1);
     const members = await callRiffHostTool(binding, { operationId: 'riff-members-0001', argv: ['chat', 'members', '--chat-id', 'oc_created'] });
     expect(members.exitCode, members.stderr).toBe(0);
-    expect(JSON.parse(members.stdout)).toMatchObject({ larkAppId: APP, members: [{ openId: 'ou_qa' }] });
+    expect(JSON.parse(members.stdout)).toMatchObject({ larkAppId: APP, members: [{ openId: 'ou_3e5618afe13ac9ee18f0fcc2c3ae0ef2' }] });
     const sent = await callRiffHostTool(binding, { operationId: 'riff-notify-0001',
-      argv: ['send', '--chat-id', 'oc_created', '--top-level', '--mention', 'ou_qa', 'ready for verification'] });
+      argv: ['send', '--chat-id', 'oc_created', '--top-level', '--mention', 'ou_3e5618afe13ac9ee18f0fcc2c3ae0ef2', 'ready for verification'] });
     expect(sent.exitCode, sent.stderr).toBe(0);
     expect(captured(sent.stdout, 'CAPTURE_SEND=')).toEqual([{ receiveId: 'oc_created' }]);
-    expect(captured(sent.stdout, 'CAPTURE_CONTENT=').join()).toContain('<at id=ou_qa>');
+    expect(captured(sent.stdout, 'CAPTURE_CONTENT=').join()).toContain('<at id=ou_3e5618afe13ac9ee18f0fcc2c3ae0ef2>');
     expect(daemon.requests.filter(q => q.path === SESSION_CHAT_TOOLS_ROUTE).map(q => q.body)).toEqual([
       { sessionId: 'route-session', action: 'create', name: 'Verification', members: ['qa@example.com'], chatMode: 'group', turnId: 'turn-live' },
       { sessionId: 'route-session', action: 'members', chatId: 'oc_created', turnId: 'turn-live' },
@@ -169,7 +176,7 @@ describe('host re-exec of a sandboxed routed send', () => {
     delete env[SANDBOX_RELAY_ROUTE_GATE_ENV];
     if (!isBunRuntime()) env.NODE_OPTIONS = `--import=${createRequire(import.meta.url).resolve('tsx')}`;
     const result = await executeRiffHostTool({ operationId: 'riff-route-0001',
-      argv: ['send', '--chat-id=oc_team', '--top-level', '--mention', 'ou_qa', 'ready for verification'] }, {
+      argv: ['send', '--chat-id=oc_team', '--top-level', '--mention', 'ou_3e5618afe13ac9ee18f0fcc2c3ae0ef2', 'ready for verification'] }, {
       sessionId: 'route-session', turnId: 'turn-live', dataDir: env.SESSION_DATA_DIR!,
       workingDir: root, env,
       cliPath: join(repoRoot, 'test/fixtures/sandbox-route-send-capture.ts'), isCurrent: () => true,
@@ -179,7 +186,7 @@ describe('host re-exec of a sandboxed routed send', () => {
     ]);
     expect(result.exitCode, result.stderr).toBe(allowed ? 0 : 2);
     expect(captured(result.stdout, 'CAPTURE_SEND=')).toEqual(allowed ? [{ receiveId: 'oc_team' }] : []);
-    if (allowed) expect(captured(result.stdout, 'CAPTURE_CONTENT=').join()).toContain('<at id=ou_qa>');
+    if (allowed) expect(captured(result.stdout, 'CAPTURE_CONTENT=').join()).toContain('<at id=ou_3e5618afe13ac9ee18f0fcc2c3ae0ef2>');
     else expect(result.stderr).toContain('principal_not_authorized');
   }, 30_000);
 
@@ -212,9 +219,12 @@ describe('host re-exec of a sandboxed routed send', () => {
   }, 30_000);
 
   it('fails closed when the daemon cannot be asked', async () => {
-    const daemon = await fakeDaemon({ ok: true });
-    const { root, env } = prepare(daemon.port);
-    await new Promise(resolve => servers.pop()!.close(resolve));
+    // Hold the port and reset every request instead of closing it: another
+    // shard process can never bind this endpoint and answer the route check.
+    const unavailable = createServer(req => { req.socket.destroy(); });
+    servers.push(unavailable);
+    await new Promise<void>(resolve => unavailable.listen(0, '127.0.0.1', resolve));
+    const { root, env } = prepare((unavailable.address() as AddressInfo).port);
     const r = await runSend(['--chat-id', 'oc_team', '--top-level', '--no-mention', 'x'], env, root);
     expect(r.code, r.stderr).toBe(2);
     expect(r.stderr).toContain('ROUTE_NOT_AUTHORIZED');

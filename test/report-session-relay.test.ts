@@ -543,6 +543,33 @@ describe('report session relay fallback target', () => {
     });
   });
 
+  it.each([undefined, 'chat'] as const)('rejects a closed thread-scope original row when signed scope is %s', scope => {
+    expect(resolveReportRelayFallbackTarget({
+      originalTarget: {
+        larkAppId: 'cli_orchestrator', sessionId: 'session-orchestrator', chatId: 'oc_original',
+        ...(scope ? { scope } : {}),
+      },
+      originalSession: {
+        larkAppId: 'cli_orchestrator', sessionId: 'session-orchestrator', chatId: 'oc_original',
+        scope: 'thread', status: 'closed',
+      },
+      sessions: [successor],
+    })).toMatchObject({ ok: false, error: 'fallback_scope_unsupported' });
+  });
+
+  it('rejects a moved original row instead of overriding the signed target chat', () => {
+    expect(resolveReportRelayFallbackTarget({
+      originalTarget,
+      originalSession: { ...originalClosed, chatId: 'oc_moved' },
+      sessions: [{ ...successor, chatId: 'oc_moved' }],
+    })).toEqual({
+      ok: false,
+      error: 'fallback_target_unavailable',
+      originalChatId: 'oc_original',
+      candidateCount: 0,
+    });
+  });
+
   it('can use the signed original chat when the original session row is missing', () => {
     expect(resolveReportRelayFallbackTarget({
       originalTarget,
@@ -943,11 +970,19 @@ describe('report relay fallback (#2262)', () => {
       .toEqual({ ok: false, status: 400, error: 'relay_fallback_requires_relay' });
   });
 
-  it('treats a registry miss as a failure only for a named dispatch root', () => {
-    expect(wantsReportRelayFallbackOnMissingTarget(fallbackRaw({ explicitDispatchRoot: true }))).toBe(true);
-    expect(wantsReportRelayFallbackOnMissingTarget(fallbackRaw())).toBe(false);
-    expect(wantsReportRelayFallbackOnMissingTarget(fallbackRaw({ relayFallback: undefined, explicitDispatchRoot: true })))
-      .toBe(false);
+  it('publishes a registry miss for any proven dispatch topic, named or auto-inferred', () => {
+    const none = { dispatchKickoffBound: false };
+    const bound = { dispatchKickoffBound: true };
+    expect(wantsReportRelayFallbackOnMissingTarget(fallbackRaw({ explicitDispatchRoot: true }), none)).toBe(true);
+    // Auto-inferred root: same outcome as a named one once the daemon holds a
+    // bound dispatch kickoff for this topic.
+    expect(wantsReportRelayFallbackOnMissingTarget(fallbackRaw(), bound)).toBe(true);
+    // Neither: an ordinary topic, reported there by the CLI.
+    expect(wantsReportRelayFallbackOnMissingTarget(fallbackRaw(), none)).toBe(false);
+    for (const evidence of [none, bound]) {
+      expect(wantsReportRelayFallbackOnMissingTarget(fallbackRaw({ relayFallback: undefined, explicitDispatchRoot: true }), evidence))
+        .toBe(false);
+    }
   });
 
   it('leads the visible report with the undelivered reason and keeps the report intact', () => {

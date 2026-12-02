@@ -28,6 +28,8 @@ export interface OnlineDaemonInfo {
   executionCapacityIpcProtocol?: 'v1';
   /** Internal target-authoritative dispatch launch protocol. */
   dispatchLaunchIpcProtocol?: 'v1';
+  /** Existing-topic first-turn launch with target-verified working directory. */
+  dispatchLaunchTopicStartProtocol?: 'v1';
   /** Applies a workflow run's Gate-2 working dir to its node sessions
    *  (design 2026-11-03 §15.4). Absent = an older daemon that ignores it. */
   workflowNodeWorkingDir?: 'v1';
@@ -117,6 +119,9 @@ export function listOnlineDaemons(dataDir?: string, opts: { strict?: boolean } =
         ...(d.executionCapacityIpcProtocol === 'v1' ? { executionCapacityIpcProtocol: d.executionCapacityIpcProtocol } : {}),
         ...(d.dispatchLaunchIpcProtocol === 'v1'
           ? { dispatchLaunchIpcProtocol: d.dispatchLaunchIpcProtocol }
+          : {}),
+        ...(d.dispatchLaunchTopicStartProtocol === 'v1'
+          ? { dispatchLaunchTopicStartProtocol: d.dispatchLaunchTopicStartProtocol }
           : {}),
         ...(d.workflowNodeWorkingDir === 'v1' ? { workflowNodeWorkingDir: d.workflowNodeWorkingDir } : {}),
         ...(d.workflowNodeProjectDir === 'v1' ? { workflowNodeProjectDir: d.workflowNodeProjectDir } : {}),

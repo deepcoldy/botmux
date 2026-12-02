@@ -42,6 +42,8 @@ vi.mock('../src/bot-registry.js', () => ({
     botName: 'TestBot',
   })),
   getAllBots: vi.fn(() => []),
+  // Unconfigured replyDelivery: the per-CLI default applies (both test legs).
+  resolveReplyDelivery: vi.fn(() => undefined),
 }));
 
 vi.mock('../src/config.js', () => ({
@@ -68,6 +70,7 @@ vi.mock('../src/services/frozen-card-store.js', () => ({
 }));
 
 vi.mock('../src/core/session-manager.js', () => ({
+  prepareFollowUpReforkInput: (_ds: unknown, input: unknown) => input,
   persistStreamCardState: vi.fn(),
   ensureSessionWhiteboard: vi.fn(),
   rememberLastCliInput: vi.fn(),
@@ -114,7 +117,7 @@ import { initWorkerPool, __testOnly_setupWorkerHandlers, __testOnly_resetRestart
 import type { DaemonSession } from '../src/core/types.js';
 import { getBot } from '../src/bot-registry.js';
 import { createWorkerStderrRing, WORKER_ERROR_MARKER } from '../src/core/worker-stderr-ring.js';
-import { sandboxNamespaceNotice } from '../src/core/system-bwrap.js';
+import { sandboxNamespaceNotice } from '../src/core/system-bwrap-notice.js';
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 import { RESTART_WINDOW_MS } from '../src/core/restart-policy.js';
 
@@ -221,6 +224,21 @@ describe("crash-loop diagnostic terminal (daemon 'claude_exit' handler)", () => 
     expect(sessionReplyMock).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { code: 0, before: 'idle', after: 'idle' },
+    { code: 0, before: 'working', after: 'interrupted' },
+    { code: 0, before: 'starting', after: 'interrupted' },
+    { code: 1, before: 'idle', after: 'interrupted' },
+    { code: 1, before: 'working', after: 'interrupted' },
+  ] as const)('projects exit $code after $before as $after without inventing an active task', async ({ code, before, after }) => {
+    const worker = makeFakeWorker();
+    const ds = makeDs('sid-exit-projection', worker);
+    ds.lastScreenStatus = before;
+    __testOnly_setupWorkerHandlers(ds, worker);
+    await crashTimes(worker, 1, false, code);
+    expect(ds.lastScreenStatus).toBe(after);
+  });
+
   it('after >3 tmux crashes: keeps the worker + marks lazy cold-resume (survives restart)', async () => {
     const worker = makeFakeWorker();
     const ds = makeDs('sid-diag-keep', worker);
@@ -230,14 +248,18 @@ describe("crash-loop diagnostic terminal (daemon 'claude_exit' handler)", () => 
 
     // First 3 auto-restart in place; the 4th asks the worker to park a
     // diagnostic shell (deferred park) and keeps it alive (no close).
-    // auto-restart 捎带最新 per-bot env + 最新模型 + larkToolBinding（本 fixture 的 mock getBot
-    // env/model 未配 → 均为 null；larkToolBinding 默认开启 → 为 true；三分态 contract: true 启用 / null 明确清空 / undefined 保持），
+    // auto-restart 捎带最新 per-bot env、模型、两个鉴权配置和 replyDelivery；本 fixture 未配置
+    // env/model/triggerUserAuth，均以 null 明确清空，larkToolBinding 默认开启为 true；
+    // replyDelivery 未配 → 按 claude-code 缺省 send。
     // 并标记 reason: 'cli_crash' 区分 operator 主动 restart；经 restart coordinator 发出，
     // 必带 attemptId（#1863：只有关联回执能放开 workerReady 栅栏）。
     expect(worker.send).toHaveBeenCalledWith({
       type: 'restart', attemptId: expect.any(String), reason: 'cli_crash',
       env: null, envUnset: null, envFingerprint: expect.any(String), model: null, larkToolBinding: true,
+      replyDelivery: 'send',
+      triggerUserAuth: null,
       codexRpcInput: false, traexAutoModel: null, startupCommands: null, launchShell: null,
+      statuslineLaunchGen: expect.any(String),
     });
     expect(worker.send).toHaveBeenCalledWith({ type: 'park_diagnostic' });
     expect(worker.send).not.toHaveBeenCalledWith({ type: 'close' });
@@ -273,6 +295,7 @@ describe("crash-loop diagnostic terminal (daemon 'claude_exit' handler)", () => 
 
     const message = worker.send.mock.calls.map((c: any[]) => c[0]).find((m: any) => m.type === 'message');
     expect(message?.model).toBe('opus');
+    expect(message?.replyDelivery).toBe('send');
     // Same for the startup commands / shell edited while parked (the recovery
     // spawn replays them).
     expect(message?.startupCommands).toEqual(['/effort xhigh']);

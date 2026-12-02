@@ -8,7 +8,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { __testOnly_resetBotRegistry, loadBotConfigs, registerBot } from '../src/bot-registry.js';
+import { __testOnly_resetBotRegistry, getBot, loadBotConfigs, registerBot } from '../src/bot-registry.js';
 import { setLarkAppId, startIpcServer, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
 import { config } from '../src/config.js';
 import { codexCleanupArchiveEnabled } from '../src/services/codex-cleanup-archive.js';
@@ -38,29 +38,39 @@ const ROUTES: ReadonlyArray<readonly [string, object]> = [
   ['/api/bot-max-live-workers', LEGACY],
   ['/api/bot-idle-suspend-minutes', LEGACY],
   ['/api/bot-archive-codex', LEGACY],
+  ['/api/bot-bare-rename-passthrough', LEGACY],
   ['/api/bot-riff', LEGACY],
   ['/api/bot-herdr', LEGACY],
+  ['/api/bot-hc-herdr-tabs', LEGACY],
   ['/api/bot-skills', LEGACY],
   ['/api/bot-sandbox-network-policy', LEGACY],
   ['/api/bot-lark-tool-binding', LEGACY],
+  ['/api/bot-lark-user-owner-fallback', LEGACY],
+  ['/api/bot-task-routing', LEGACY],
 ];
 
 /** [path, 请求体, 期望 status, 期望 body（toMatchObject）, 期望落盘的 config 字段（undefined = 不应出现）] */
 type Case = readonly [string, string, number, unknown, Record<string, unknown>?];
+const followInclude = { field: 'description', op: 'contains', pattern: 'alarm group' };
+const followExclude = { field: 'name', op: 'contains', pattern: '[已关单]' };
+const followConfig = { enabled: true, includeRules: [followInclude], excludeRules: [followExclude] };
 const CASES: readonly Case[] = [
   ['/api/bot-owner-group-follow', '{"ownerGroupFollow":{"enabled":true,"excludeChatIds":["oc_skip"]}}', 200, { ok: true, ownerGroupFollow: { enabled: true, excludeChatIds: ['oc_skip'] } }, { ownerGroupFollow: { enabled: true, excludeChatIds: ['oc_skip'] } }],
+  ['/api/bot-owner-group-follow', JSON.stringify({ ownerGroupFollow: { ...followConfig, includeRules: [followInclude, { ...followInclude, caseSensitive: false }] } }), 200, { ok: true, ownerGroupFollow: followConfig }, { ownerGroupFollow: followConfig }],
+  ['/api/bot-owner-group-follow', JSON.stringify({ ownerGroupFollow: { excludeRules: [{ field: 'any', op: 'regex', pattern: '(a|aa)+' }] } }), 400, { ok: false, error: 'invalid_json' }],
   ['/api/bot-owner-group-follow', '{"ownerGroupFollow":{"enabled":false}}', 200, { ok: true, ownerGroupFollow: null }, { ownerGroupFollow: undefined }],
   ['/api/bot-owner-group-follow', '{"ownerGroupFollow":{"enabled":"true"}}', 400, { ok: false, error: 'invalid_json' }],
   ['/api/bot-owner-group-follow', '{"ownerGroupFollow":{"excludeChatIds":["ou_other"]}}', 400, { ok: false, error: 'invalid_json' }],
   ['/api/bot-p2p-mode', '{"p2pMode":"thread"}', 200, { ok: true, p2pMode: 'thread' }, { p2pMode: 'thread' }],
   ['/api/bot-p2p-mode', '{"p2pMode":5}', 200, { ok: true, p2pMode: 'chat' }, { p2pMode: undefined }],
-  ['/api/bot-envelope-injection', '{"envelopeInjection":"auto"}', 200, { ok: true, envelopeInjection: 'auto' }, { envelopeInjection: 'auto' }],
-  ['/api/bot-envelope-injection', '{"envelopeInjection":"off"}', 200, { ok: true, envelopeInjection: 'off' }, { envelopeInjection: undefined }],
+  ['/api/bot-envelope-injection', '{"envelopeInjection":"auto"}', 200, { ok: true, envelopeInjection: 'auto' }, { envelopeInjection: undefined }],
+  ['/api/bot-envelope-injection', '{"envelopeInjection":"off"}', 200, { ok: true, envelopeInjection: 'auto' }, { envelopeInjection: undefined }],
   ['/api/bot-topic-unavailable-policy', '{"topicUnavailablePolicy":"stop"}', 200, { ok: true, topicUnavailablePolicy: 'stop' }, { topicUnavailablePolicy: 'stop' }],
   ['/api/bot-topic-unavailable-policy', '{"topicUnavailablePolicy":"x"}', 400, { ok: false, error: 'invalid_topic_unavailable_policy' }],
   ['/api/bot-topic-unavailable-policy', '[]', 400, { ok: false, error: 'invalid_topic_unavailable_policy' }],
   // Zero injection forces transcript delivery; the response carries the effective value.
   ['/api/bot-prompt-injection', '{"promptInjection":"none"}', 200, { ok: true, promptInjection: 'none', replyDelivery: 'transcript' }, { promptInjection: 'none' }],
+  // Leaving zero injection falls back to the CLI default (claude-code: send).
   ['/api/bot-prompt-injection', '{"promptInjection":"default"}', 200, { ok: true, promptInjection: 'default', replyDelivery: 'send' }, { promptInjection: 'default' }],
   ['/api/bot-prompt-injection', '{"promptInjection":"x"}', 400, { ok: false, error: 'invalid_prompt_injection' }],
   ['/api/bot-reply-delivery', '{"replyDelivery":"transcript"}', 200, { ok: true, replyDelivery: 'transcript', replyDeliveryDefault: 'send' }, { replyDelivery: 'transcript' }],
@@ -111,6 +121,11 @@ const CASES: readonly Case[] = [
   ['/api/bot-archive-codex', '{"archiveCodex":"off"}', 400, { ok: false, error: 'invalid_archive_codex' }],
   ['/api/bot-archive-codex', '{}', 400, { ok: false, error: 'invalid_archive_codex' }],
   ['/api/bot-archive-codex', '[]', 400, { ok: false, error: 'invalid_archive_codex' }],
+  // 默认关：true 落盘，false 删键；缺键 / 非布尔一律 400，不当成关闭。
+  ['/api/bot-bare-rename-passthrough', '{"bareRenamePassthrough":true}', 200, { ok: true, bareRenamePassthrough: true }, { bareRenamePassthrough: true }],
+  ['/api/bot-bare-rename-passthrough', '{"bareRenamePassthrough":false}', 200, { ok: true, bareRenamePassthrough: false }, { bareRenamePassthrough: undefined }],
+  ['/api/bot-bare-rename-passthrough', '{"bareRenamePassthrough":"on"}', 400, { ok: false, error: 'invalid_bare_rename_passthrough' }],
+  ['/api/bot-bare-rename-passthrough', '{}', 400, { ok: false, error: 'invalid_bare_rename_passthrough' }],
   ['/api/bot-sandbox-network-policy', '{"policy":null}', 200, { ok: true, sandboxNetworkPolicy: null, warnings: [] }],
   ['/api/bot-sandbox-network-policy', '{"policy":1,"x":2}', 400, { ok: false, error: 'policy_required' }],
   // 校验通过后由 applyConfigField 拒绝：reason 原样作为 400 的 error。
@@ -121,7 +136,12 @@ const CASES: readonly Case[] = [
     ok: true,
     riff: '{\n  "baseUrl": "https://riff.example.com",\n  "model": "m",\n  "sandboxCluster": "boe"\n}',
   }, { riff: { baseUrl: 'https://riff.example.com', model: 'm', sandboxCluster: 'boe' } }],
+  ['/api/bot-riff', '{"riff":"{\\"baseUrl\\":\\"https://riff.example.com\\",\\"agent\\":\\"claude\\",\\"model\\":\\"gemini-4-neon\\"}"}', 200, {
+    ok: true,
+    riff: '{\n  "baseUrl": "https://riff.example.com",\n  "agent": "claude",\n  "model": "gemini-4-neon",\n  "sandboxCluster": "boe"\n}',
+  }, { riff: { baseUrl: 'https://riff.example.com', agent: 'claude', model: 'gemini-4-neon', sandboxCluster: 'boe' } }],
   ['/api/bot-riff', '{"riff":"   "}', 200, { ok: true, riff: '' }, { riff: undefined }],
+  ['/api/bot-riff', '{"riff":"{\\"baseUrl\\":\\"https://riff.example.com\\",\\"agent\\":\\"bogus\\"}"}', 400, { ok: false, error: 'invalid_agent' }],
   ['/api/bot-riff', '{"riff":"{\\"baseUrl\\":\\"https://riff.example.com\\",\\"sandboxCluster\\":\\"nope\\"}"}', 400, { ok: false, error: 'invalid_sandbox_cluster' }],
   ['/api/bot-riff', '{"riff":"{\\"baseUrl\\":\\"ftp://x\\"}"}', 400, { ok: false, error: 'invalid_base_url' }],
   // herdr：合法值经 normalizeHerdrBackendConfig 归一落盘；非法字段显式拒绝；空串 / 空对象清除。
@@ -140,6 +160,10 @@ const CASES: readonly Case[] = [
   ['/api/bot-herdr', '{"herdr":"{\\"sessionName\\":\\"default\\",\\"chatTypes\\":[\\"group\\",\\"group\\"]}"}', 200, { ok: true }, { herdr: { sessionName: 'default', chatTypes: ['group'] } }],
   // 非字符串 body 不能静默当清除（破坏性字段类型门）。
   ['/api/bot-herdr', '{"herdr":{"tab":"3"}}', 400, { ok: false, error: expect.stringContaining('invalid_herdr_config') }],
+  ['/api/bot-hc-herdr-tabs', '{"enabled":true}', 200, { ok: true, hcHerdrTabs: true }, { hcHerdrTabs: true }],
+  ['/api/bot-hc-herdr-tabs', '{"enabled":false}', 200, { ok: true, hcHerdrTabs: false }, { hcHerdrTabs: undefined }],
+  ['/api/bot-hc-herdr-tabs', '{"enabled":"true"}', 400, { ok: false, error: 'invalid_boolean' }],
+  ['/api/bot-hc-herdr-tabs', 'null', 400, { ok: false, error: 'invalid_boolean' }],
   ['/api/bot-skills', '{"action":"set","policy":null}', 200, { ok: true, skills: null }],
   ['/api/bot-skills', '{"action":"x"}', 400, { ok: false, error: 'invalid_action' }],
   ['/api/bot-skills', '{"action":"attach"}', 400, { ok: false, error: 'name_required' }],
@@ -151,6 +175,22 @@ const CASES: readonly Case[] = [
   ['/api/bot-lark-tool-binding', 'null', 400, { ok: false, error: 'no_valid_fields' }],
   ['/api/bot-lark-tool-binding', '[]', 400, { ok: false, error: 'no_valid_fields' }],
   ['/api/bot-lark-tool-binding', '"not_an_object"', 400, { ok: false, error: 'no_valid_fields' }],
+  // Default on: only an explicit off is stored.
+  ['/api/bot-lark-user-owner-fallback', '{"enabled":false}', 200, { ok: true, larkUserOwnerFallback: false }, { larkUserOwnerFallback: false }],
+  ['/api/bot-lark-user-owner-fallback', '{"enabled":true}', 200, { ok: true, larkUserOwnerFallback: true }, { larkUserOwnerFallback: undefined }],
+  ['/api/bot-lark-user-owner-fallback', '{"larkUserOwnerFallback":false}', 200, { ok: true, larkUserOwnerFallback: false }, { larkUserOwnerFallback: false }],
+  ['/api/bot-lark-user-owner-fallback', '{"enabled":true,"larkUserOwnerFallback":false}', 400, { ok: false, error: 'no_valid_fields' }],
+  ['/api/bot-lark-user-owner-fallback', '{"enabled":"off"}', 400, { ok: false, error: 'no_valid_fields' }],
+  ['/api/bot-lark-user-owner-fallback', 'null', 400, { ok: false, error: 'no_valid_fields' }],
+  ['/api/bot-task-routing', '{"taskRouting":{"enabled":true,"costTier":"low","strengths":"小修和文案","limitations":"不做大重构"}}', 200, {
+    ok: true,
+    taskRouting: { enabled: true, costTier: 'low', strengths: '小修和文案', limitations: '不做大重构' },
+  }, {
+    taskRouting: { enabled: true, costTier: 'low', strengths: '小修和文案', limitations: '不做大重构' },
+  }],
+  ['/api/bot-task-routing', '{"taskRouting":{"enabled":false}}', 200, { ok: true, taskRouting: null }, { taskRouting: undefined }],
+  ['/api/bot-task-routing', '{"taskRouting":null}', 200, { ok: true, taskRouting: null }, { taskRouting: undefined }],
+  ['/api/bot-task-routing', '{"taskRouting":{"enabled":true,"costTier":"ultra"}}', 400, { ok: false }],
 ];
 
 describe('config-field PUT routes (botConfigPutRoute)', () => {
@@ -310,6 +350,25 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     expect(persistedBot()).not.toHaveProperty('archiveCodex');
   });
 
+  it('/api/bot-bare-rename-passthrough toggles the live switch and is echoed by the defaults GET', async () => {
+    const shown = async () => {
+      const res = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`);
+      expect(res.status).toBe(200);
+      return (await res.json()).bareRenamePassthrough;
+    };
+    expect(await shown()).toBe(false);
+
+    expect((await put('/api/bot-bare-rename-passthrough', '{"bareRenamePassthrough":true}')).status).toBe(200);
+    // /rename 读的就是这份内存配置：保存后下一条 /rename 即按新值，无需重启。
+    expect(getBot(APP_ID).config.bareRenamePassthrough).toBe(true);
+    expect(await shown()).toBe(true);
+
+    expect((await put('/api/bot-bare-rename-passthrough', '{"bareRenamePassthrough":false}')).status).toBe(200);
+    expect(getBot(APP_ID).config.bareRenamePassthrough).toBeUndefined();
+    expect(await shown()).toBe(false);
+    expect(persistedBot()).not.toHaveProperty('bareRenamePassthrough');
+  });
+
   it('/api/bot-env merges and removes keys, then clears an empty merge result', async () => {
     const seed = await put('/api/bot-env', JSON.stringify({
       env: JSON.stringify({ KEEP: 'old', DROP: 'delete', UNTOUCHED: 'same' }),
@@ -423,5 +482,30 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
         expect(await res.text(), `${path} ${body}`).not.toContain('spec_missing');
       }
     }
+  });
+
+  it('keeps /api/bot-envelope-injection as a read-only no-op compat route and reports auto on /api/bot-default-oncall', async () => {
+    const rawBefore = JSON.stringify([{
+      larkAppId: APP_ID,
+      larkAppSecret: 's',
+      cliId: 'claude-code',
+      envelopeInjection: 'off',
+    }]);
+    writeFileSync(configPath, rawBefore);
+
+    const resOff = await put('/api/bot-envelope-injection', JSON.stringify({ envelopeInjection: 'off' }));
+    expect(resOff.status).toBe(200);
+    expect(await resOff.json()).toEqual({ ok: true, envelopeInjection: 'auto' });
+
+    const resAuto = await put('/api/bot-envelope-injection', JSON.stringify({ envelopeInjection: 'auto' }));
+    expect(resAuto.status).toBe(200);
+    expect(await resAuto.json()).toEqual({ ok: true, envelopeInjection: 'auto' });
+
+    // Must not mutate bots.json on disk.
+    expect(readFileSync(configPath, 'utf8')).toBe(rawBefore);
+
+    const defaultsRes = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`);
+    expect(defaultsRes.status).toBe(200);
+    expect(await defaultsRes.json()).toMatchObject({ envelopeInjection: 'auto' });
   });
 });

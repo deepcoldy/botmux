@@ -1,15 +1,19 @@
 import type {
   RemoteRunnerBackendState,
+  RemoteRunnerOrphanVerdict,
   RemoteRunnerOutboundMessage,
   RemoteRunnerOutboundMessageResult,
+  RemoteRunnerSessionToolHostCapabilities,
   RemoteRunnerSessionToolOperation,
   RemoteRunnerSessionToolResult,
   RemoteRunnerRecoveredTurn,
+  RemoteRunnerTerminalHistorySnapshot,
   RemoteRunnerTrustedCaller,
+  RemoteRunnerTurnTodos,
   RemoteRunnerUsageReport,
 } from './remote-runner-protocol.js';
 
-export type BackendType = 'pty' | 'tmux' | 'herdr' | 'zellij' | 'zmx' | 'riff' | 'mojo' | 'remote-runner' | 'orca';
+export type BackendType = 'pty' | 'tmux' | 'herdr' | 'zellij' | 'zmx' | 'hc' | 'riff' | 'mojo' | 'remote-runner' | 'orca';
 
 export type HerdrBackendPlacement = 'workspace' | 'tab' | 'split';
 
@@ -128,10 +132,18 @@ export interface BackendTurnInput {
   sessionOrigin?: import('../../services/session-event-scope.js').CapturedSessionOrigin;
   content: string;
   turnId: string;
+  /** Add this input to the currently active provider execution. Success commits
+   * `turnId` as a subordinate ingress receipt while final/output ownership stays
+   * with the pre-existing active turn. */
+  activeTurnSteer?: true;
   replyTurnId?: string;
   dispatchAttempt?: number;
   linkRefMode?: 'observe' | 'enabled';
   trustedCaller?: RemoteRunnerTrustedCaller;
+  /** With `activeTurnSteer`: open_id of whoever actually sent the steer, for
+   * the provider's audit when it negotiated `turn_steer_sender`. The steer
+   * itself runs as `trustedCaller`. */
+  steerSenderOpenId?: string;
 }
 
 /** Host-owned state frozen beside a Remote Runner turn. Providers never send
@@ -139,6 +151,7 @@ export interface BackendTurnInput {
 export interface RemoteRunnerTurnHostContext {
   sessionOrigin?: import('../../services/session-event-scope.js').CapturedSessionOrigin;
   linkRefMode?: 'observe' | 'enabled';
+  attachmentTransfer?: RemoteRunnerSessionToolHostCapabilities['attachmentTransfer'];
 }
 
 export interface BackendTurnSubmission {
@@ -150,11 +163,44 @@ export interface BackendTurnSubmission {
 
 export interface BackendTurnFailure {
   sessionOrigin?: import('../../services/session-event-scope.js').CapturedSessionOrigin;
-  turnId: string;
+  /** The turn this failure ends. Omitted when the backend has no id for it
+   *  (a Mojo write the worker never bound via bindNextTurn); the worker then
+   *  attributes it to its current turn, exactly as it does for onTurnFinal. */
+  turnId?: string;
   code: string;
   message: string;
   status: 'failed' | 'ambiguous' | 'cancelled';
   retryable: boolean;
+  /** True when the host already confirmed an explicit `responseKind === 'final'`
+   * outbound delivery for this exact turn, backend generation, and dispatch
+   * attempt, and no later outbound operation in the same turn failed or
+   * remained unsettled. */
+  finalOutboundDelivered?: true;
+  /** Provider message id of the confirmed final outbound message, for audit logs. */
+  finalOutboundMessageId?: string;
+}
+
+/** Receipt of a Remote Runner active-turn stop request. `sent` only proves the
+ * provider delivered Ctrl-C to a natively started turn; the turn's own terminal
+ * still decides whether it actually stopped. */
+export type ActiveTurnInterruptOutcome = 'sent' | 'not_ready' | 'no_active_turn' | 'unknown';
+
+export interface ActiveTurnInterruptResult {
+  outcome: ActiveTurnInterruptOutcome;
+  /** The turn the request targeted, when there was one. */
+  turnId?: string;
+}
+
+/** Which active turn a stop request may hit. A turn that does not match is
+ * reported as `no_active_turn` and never receives Ctrl-C. */
+export interface ActiveTurnInterruptTarget {
+  /** Only this exact turn. */
+  expectedTurnId?: string;
+  /** Epoch ms at which the user issued the stop (Lark message create_time).
+   * A turn this host submitted clearly after that instant is a successor the
+   * user never saw — e.g. a durable redelivery of an old /stop — and is left
+   * alone. */
+  issuedAtMs?: number;
 }
 
 /**
@@ -168,10 +214,15 @@ export interface BackendTurnFailure {
 export type PersistentBackendTarget =
   // New tmux targets freeze the server (`-L <socketName>`, see tmux-socket.ts);
   // a tmux target without it lives on the default server (every older row).
-  | { backendType: 'tmux'; sessionName: string; socketName?: string }
+  // strict workers may additionally freeze an absolute socketRoot so daemon-side
+  // workerless probe/kill addresses the SAME server with explicit -S.
+  | { backendType: 'tmux'; sessionName: string; socketName?: string; socketRoot?: string }
   | { backendType: 'zellij'; sessionName: string }
   // New ZMX targets freeze the native socket directory; older rows may omit it.
   | { backendType: 'zmx'; sessionName: string; socketDir?: string }
+  // The hc core (HC_SESSION + socket) the terminal was created on; the terminal
+  // name is `bmx-<sid8>`, its owner the `botmux_sid` label (hc/cli-ops.ts).
+  | { backendType: 'hc'; sessionName: string; hcSession: string; socket: string }
   | {
     backendType: 'herdr';
     sessionName: string;
@@ -252,7 +303,7 @@ export interface SpawnOpts {
   strictEnvReattach?: boolean;
   /** Why a Remote Runner state is being resumed. Explicit reactivation may
    * require the provider to replace a resource that was previously cancelled. */
-  remoteResumeMode?: 'reattach' | 'rebuild';
+  remoteResumeMode?: 'reattach' | 'rebuild' | 'close-control' | 'orphan-reconcile';
   /**
    * Per-bot shell override (BotConfig.launchShell). When set, the persistent
    * backends (tmux/zellij/zmx) launch the CLI under this shell instead of `$SHELL`
@@ -281,6 +332,8 @@ export interface SpawnOpts {
    *  restartAttemptId: restarts must finish inside the restart coordinator's
    *  deadline, and a wake-up from suspend (resume attempt id) is left off too. */
   retryPaneAgentStart?: boolean;
+  /** Herdr: CLI session id this launch resumes; panes already running it are closed first. */
+  resumeCliSessionId?: string;
 }
 
 export type AmbiguousSubmissionRecoveryFailure =
@@ -307,6 +360,19 @@ export interface SessionBackend {
    * bypass terminal keystroke adapters and receive the daemon-authenticated
    * turn envelope directly. */
   submitTurn?(input: BackendTurnInput): Promise<BackendTurnSubmission>;
+  /** Provider-negotiated controls for an in-flight turn (Remote Runner only):
+   * `steer` adds a follow-up to the running turn, `interrupt` accepts Ctrl-C. */
+  activeTurnControls?(): { steer: boolean; interrupt: boolean };
+  /** Remote Runner: `ready` / `pending` (turn not yet acknowledged) / `none`. */
+  activeTurnSteerReadiness?(): 'ready' | 'pending' | 'none';
+  /** Remote Runner: the active turn was acknowledged by the provider. */
+  onActiveTurnAccepted?(cb: () => void): void;
+  /** Remote Runner: the provider refused terminal input it could not apply
+   * (no active turn, turn not ready, or input other than Ctrl-C). */
+  onTerminalInputRejected?(cb: (code: string) => void): void;
+  /** Remote Runner: send Ctrl-C to the active turn and report what the
+   * provider proved before `deadlineMs` (epoch ms). */
+  interruptActiveTurn?(deadlineMs: number, target?: ActiveTurnInterruptTarget): Promise<ActiveTurnInterruptResult>;
   /**
    * Begin one logical adapter submission and return its recovery fence.
    * Backends with a persistent ambiguity journal may arm it here so all
@@ -345,6 +411,13 @@ export interface SessionBackend {
    *  (another server now answers on the socket), not the CLI exiting. A
    *  restart for that exit must not spend the fresh-session fallback budget. */
   exitedBecauseServerReplaced?(): boolean;
+  /** After onExit: how the shared multiplexer server holding the pane was lost
+   *  (`replaced` / `gone` / `unreachable`), or undefined for an ordinary CLI
+   *  exit. The daemon folds every session that lost the same server into ONE
+   *  backend outage instead of N CLI crashes. `backend` names the server
+   *  family (absent = tmux, whose `socketName` is the `-L` name; hc's is the
+   *  core's socket path). */
+  exitedBecauseServerLost?(): { backend?: 'tmux' | 'hc'; kind: 'replaced' | 'gone' | 'unreachable'; socketName?: string } | undefined;
   kill(): void;
   /** Permanently destroy the backing session (e.g. kill tmux session).
    *  Called only on explicit /close. Default: same as kill(). */
@@ -387,7 +460,19 @@ export interface SessionBackend {
     viewport: string;
     cursor: { x: number; y: number };
   } | null;
+  /**
+   * The pane's current viewport as cells (dim / inverse kept), read
+   * synchronously from the backend's own screen. Unattended maintenance writes
+   * judge the composer on this rather than on the worker's long-lived
+   * renderer, which keeps its spawn size while a web terminal resizes the real
+   * pane. Null when the viewport cannot be read now; backends without an
+   * authoritative synchronous viewport omit it.
+   */
+  captureViewportCells?(): import('../../utils/terminal-cells.js').ScreenRow[] | null;
   getPaneSize?(): { cols: number; rows: number } | null;
+  /** Fresh, bounded pane size read without blocking the Worker event loop.
+   *  Returns null when the backend has exited or its dimensions are unavailable. */
+  getPaneSizeAsync?(): Promise<{ cols: number; rows: number } | null>;
   /**
    * Remote sandbox access URL — backends that run on a remote sandbox (e.g.
    * riff) expose a web terminal link instead of a local PTY. The worker
@@ -396,6 +481,29 @@ export interface SessionBackend {
    * never implement it.
    */
   onAccessUrl?(cb: (url: string) => void): void;
+  /**
+   * Remote Runner startup milestone (sandbox create/resume, CLI start, …) while
+   * the session or the current turn is still preparing. Display-only: it never
+   * signals readiness or turn admission. Only RemoteRunnerBackend implements it.
+   */
+  onStartupProgress?(cb: (stage: string) => void): void;
+  /** Remote Runner `turn_notice`: the accepted turn is waiting on a slow model,
+   * or the provider resubmitted it once. Display-only. */
+  onTurnNotice?(cb: (notice: string) => void): void;
+  /** Remote Runner `turn_activity`: the accepted turn just made a tool call of
+   * this kind (a fixed code, never the command). Display-only. */
+  onTurnActivity?(cb: (kind: string) => void): void;
+  /** Remote Runner `turn_todos`: latest plan/TODO snapshot for the accepted
+   * turn. Display-only. */
+  onTurnTodos?(cb: (todos: RemoteRunnerTurnTodos) => void): void;
+  /** Remote Runner `terminal_history`: bounded ANSI scrollback snapshot of the
+   * latest turn for wake-free read-only web terminal viewing. */
+  onTerminalHistory?(cb: (history: RemoteRunnerTerminalHistorySnapshot) => void): void;
+  /** Whether the active turn has a usable live terminal screenshot. */
+  hasActiveTurnTerminalFrame?(): boolean;
+  /** True once the provider advertised `startup_progress`, so the host may
+   * hold the card in starting state until the turn's busy acknowledgement. */
+  reportsStartupProgress?(): boolean;
   /**
    * Remote-task turn boundary — backends that execute discrete remote tasks
    * (Riff/Mojo) invoke this when the current task finishes or fails. The worker
@@ -422,7 +530,16 @@ export interface SessionBackend {
     text: string,
     turnId?: string,
     hostContext?: RemoteRunnerTurnHostContext,
+    unresolvedCredentialErrors?: string[],
   ) => void): void;
+  /** Finals of earlier turns that the provider still holds because no host
+   * confirmed their durable delivery. Deliver each by its own turn id, then
+   * acknowledge it. */
+  onPendingFinal?(cb: (final: { turnId: string; content: string }) => void): void;
+  /** Tell the provider that the final of `turnId` is durably handed off, so it
+   * stops offering it to later hosts. Resolves false when not negotiated or the
+   * provider could not record it; the final is then offered again. */
+  acknowledgeFinal?(turnId: string): Promise<boolean>;
   /** Exact provider-reported terminal failure for a submitted turn. */
   onTurnFailure?(cb: (failure: BackendTurnFailure) => void): void;
   /** Provider-requested chat output for the active turn. A negotiated final
@@ -450,11 +567,18 @@ export interface SessionBackend {
   setRecoveredTurnHostContext?(
     turnId: string,
     context: RemoteRunnerTurnHostContext,
+    beforeReplay?: () => void,
   ): boolean;
   /** Provider handshake/startup is complete and turns may be accepted. */
   onReady?(cb: () => void): void;
+  /** Await the same provider startup boundary exposed by onReady. Backends
+   * whose spawn() is asynchronous use this to keep the worker-level ready IPC
+   * behind their own handshake and durable-state publication. */
+  waitUntilReady?(): Promise<void>;
   /** Durable, provider-neutral lineage/runtime state changed. */
   onBackendState?(cb: (state: RemoteRunnerBackendState) => void): void;
+  /** An `orphan-reconcile` resume proved the Session is not an orphan. */
+  onOrphanReconciliationVerdict?(cb: (verdict: RemoteRunnerOrphanVerdict) => void): void;
   /** Provider-native usage observed at a generation-fenced turn boundary. */
   onUsageSnapshot?(cb: (usage: RemoteRunnerUsageReport) => void): void;
   /** Remote-session lineage updates — the worker forwards these to the daemon
@@ -480,10 +604,15 @@ export interface SessionBackend {
    * writes, drain every write accepted before the fence, and return the exact
    * final lineage without cancelling it. The daemon persists that lineage
    * before telling the worker it may exit. */
-  prepareShutdownDetach?(drainTimeoutMs?: number): Promise<SessionShutdownDetachResult>;
+  prepareShutdownDetach?(
+    drainTimeoutMs?: number,
+    operationTimeoutMs?: number,
+  ): Promise<SessionShutdownDetachResult>;
   /** Restore admission/streaming when the daemon cannot complete a prepared
    * shutdown detach (for example, lineage persistence failed). */
-  abortShutdownDetach?(): SessionShutdownDetachResult | Promise<SessionShutdownDetachResult>;
+  abortShutdownDetach?(
+    operationTimeoutMs?: number,
+  ): SessionShutdownDetachResult | Promise<SessionShutdownDetachResult>;
   /** Finalize a shutdown detach after exact lineage persistence has been
    * acknowledged by the daemon. Shutdown refusal never cancels remote work. */
   commitShutdownDetach?(): void;

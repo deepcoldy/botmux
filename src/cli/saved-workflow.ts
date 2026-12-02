@@ -5,6 +5,7 @@ import { dirname, resolve } from 'node:path';
 import { loadBotConfigs, type BotConfig } from '../bot-registry.js';
 import { resolveCurrentTurnProvenance } from '../core/current-turn-provenance.js';
 import { isHumanInboundTurnId } from '../core/reply-target.js';
+import { parseScheduledTurnId } from '../core/scheduled-turn-provenance.js';
 import { findOnlineDaemon } from '../utils/daemon-discovery.js';
 import type { RawParamInput } from '../workflows/shared/params.js';
 import { defaultBaseDir } from '../workflows/v3/grill-state.js';
@@ -134,6 +135,7 @@ export function contextFromEnv(
     sessionId: provenance.sessionId,
     turnId: provenance.turnId,
     humanTurn: isHumanInboundTurnId(provenance.turnId),
+    ...(parseScheduledTurnId(provenance.turnId) ? { scheduledTurnId: provenance.turnId } : {}),
   };
 }
 

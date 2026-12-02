@@ -94,6 +94,8 @@ import {
   markMojoClosePrepared,
   finishMojoCloseAbort,
   closeSession,
+  cleanupSessionBridgeSendMarkers,
+  registerSessionBridgeSendMarkerCleanupFence,
   reactivateClosedSession,
   updateSession,
   updateSessionPid,
@@ -128,6 +130,9 @@ import {
 } from '../src/services/session-store.js';
 import { settlePrincipalLaneOutboundProvenance } from '../src/core/principal-lane-outbound-provenance.js';
 import { topicResumeBlockReason } from '../src/core/topic-session-continuity.js';
+import { recordBridgeReplyMarker } from '../src/services/bridge-reply-marker.js';
+import { resolveCrossChatFollowedThread } from '../src/services/cross-chat-thread-binding.js';
+import { crossChatFollowThreadPath } from '../src/services/cross-chat-follow-thread-store.js';
 import { seedPersistedSessionRows, readPersistedSessionRows, sessionStorePath } from './helpers/session-store-disk.js';
 import { paneLaunchDir, writePaneLaunchFile } from '../src/adapters/backend/pane-launch.js';
 import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
@@ -150,6 +155,111 @@ import {
 function makeTempDir(): string {
   return mkdtempSync(join(tmpdir(), 'session-store-test-'));
 }
+
+describe('shared new topic persistence', () => {
+  it('freezes creation policy only for ordinary Codex topics', () => {
+    init('shared-test');
+    registerCodexInstanceBot({ larkAppId: 'shared-test', larkAppSecret: 'test', cliId: 'codex',
+      existingAppServer: { endpoint: 'unix:///tmp/shared.sock', newTopics: 'create' } });
+    const ordinary = createSession('chat', 'root-shared', 'shared', 'group', 'thread', { source: 'ordinary-feishu' });
+    expect(ordinary.sharedThreadOpening).toEqual({ endpoint: 'unix:///tmp/shared.sock' });
+    const external = createSession('chat', 'root-external', 'adopt', 'group', 'thread', { source: 'external' });
+    expect(external.sharedThreadOpening).toBeUndefined();
+    const inherited = createSession('chat', 'root-fork', 'fork', 'group', 'thread', { inherit: ordinary });
+    expect(inherited.sharedThreadOpening).toBeUndefined();
+  });
+
+  it('resets the bot service tier when binding an auto-created shared thread', async () => {
+    init('shared-test');
+    registerCodexInstanceBot({ larkAppId: 'shared-test', larkAppSecret: 'test', cliId: 'codex',
+      serviceTier: 'priority',
+      existingAppServer: { endpoint: 'unix:///tmp/shared.sock', newTopics: 'create' } } as any);
+    const session = createSession('chat', 'root-tier', 'shared', 'group', 'thread',
+      { source: 'ordinary-feishu' });
+    // The fresh ordinary topic carries the bot tier; the remote attachment
+    // worker rejects any defined tier, so binding must normalize it to inherit.
+    expect(session.serviceTier).toBe('priority');
+    session.sharedThreadOpening = { endpoint: 'unix:///tmp/shared.sock', cwd: '/tmp/project', title: 'shared' };
+    updateSession(session);
+    const { openSharedThread } = await import('../src/core/shared-thread-opening.js');
+    const mutate = <T>(change: (row: import('../src/types.js').Session) => T) =>
+      mutateOwnedSessionsAtomically([session.sessionId], rows => change(rows.get(session.sessionId)!),
+        { sharedThreadOpeningWrite: true }).result;
+    await openSharedThread(mutate, { request: async (method: string) => {
+      if (method === 'thread/start') return { thread: { id: 'native-tier' } };
+      if (method === 'thread/read') return { thread: { id: 'native-tier', name: '' } };
+      return {};
+    } });
+    expect(getOwnedSession(session.sessionId)).toMatchObject({
+      cliSessionId: 'native-tier', serviceTier: 'inherit',
+      existingAppServerEndpoint: 'unix:///tmp/shared.sock',
+    });
+  });
+
+  it('keeps the received identity across reload and a stale metadata update', () => {
+    init('shared-test');
+    const session = createSession('chat', 'root-shared', 'shared');
+    const stale = structuredClone(session);
+    session.sharedThreadOpening = { endpoint: 'unix:///tmp/shared.sock', cwd: '/tmp/project',
+      title: 'shared', phase: 'created', threadId: 'native-thread' };
+    session.cliSessionId = 'native-thread';
+    session.existingAppServerEndpoint = 'unix:///tmp/shared.sock';
+    updateSession(session);
+    stale.title = 'later title';
+    updateSession(stale);
+    init('shared-test');
+    expect(getOwnedSession(session.sessionId)).toMatchObject({
+      cliSessionId: 'native-thread', existingAppServerEndpoint: 'unix:///tmp/shared.sock',
+      sharedThreadOpening: { phase: 'created', threadId: 'native-thread' },
+    });
+  });
+
+  it('does not rewind an uncertain creation through a stale metadata writer', () => {
+    init('shared-test');
+    const session = createSession('chat', 'root-creating', 'shared');
+    session.sharedThreadOpening = { endpoint: 'unix:///tmp/shared.sock', cwd: '/tmp/project', title: 'shared' };
+    updateSession(session);
+    const stale = structuredClone(session);
+    mutateOwnedSessionsAtomically([session.sessionId], rows => {
+      rows.get(session.sessionId)!.sharedThreadOpening!.phase = 'creating';
+    }, { sharedThreadOpeningWrite: true });
+    updateSession(stale);
+    init('shared-test');
+    expect(getOwnedSession(session.sessionId)?.sharedThreadOpening?.phase).toBe('creating');
+  });
+
+  it('recovers a received ID and its activation journal from SQLite without a second creation', async () => {
+    const { openSharedThread } = await import('../src/core/shared-thread-opening.js');
+    init('shared-test');
+    const session = createSession('chat', 'root-recovery', 'shared');
+    session.cliId = 'codex';
+    session.sharedThreadOpening = { endpoint: 'unix:///tmp/shared.sock', cwd: '/tmp/project', title: 'shared' };
+    session.queuedActivationPending = true;
+    session.queuedActivationToken = 'activation-first';
+    session.queuedActivationInput = { content: 'first' };
+    session.queuedActivationTurnId = 'om_first';
+    updateSession(session);
+    const mutate = <T>(change: (row: import('../src/types.js').Session) => T) => mutateOwnedSessionsAtomically(
+      [session.sessionId], rows => change(rows.get(session.sessionId)!),
+      { sharedThreadOpeningWrite: true },
+    ).result;
+    let starts = 0;
+    const remote = { request: async (method: string) => {
+      if (method === 'thread/start') { starts++; return { thread: { id: 'native-recovered' } }; }
+      throw new Error('server disconnected');
+    } };
+    await expect(openSharedThread(mutate, remote)).rejects.toThrow('server disconnected');
+    init('shared-test');
+    await openSharedThread(mutate, { request: async method => {
+      expect(method).not.toBe('thread/start');
+      return { thread: { id: 'native-recovered' } };
+    } });
+    expect(starts).toBe(1);
+    expect(getOwnedSession(session.sessionId)).toMatchObject({ cliSessionId: 'native-recovered',
+      queuedActivationPending: true, queuedActivationToken: 'activation-first',
+      queuedActivationInput: { content: 'first' }, queuedActivationTurnId: 'om_first' });
+  });
+});
 
 // db-else-json 读盘夹具：引擎替换后，daemon store 的持久化状态落在 sessions*.db
 // （既有 JSON 冻结不再更新）；混合窗口场景仍可能只有 .json。读断言统一走这里。
@@ -741,6 +851,7 @@ describe('principal lane durable store', () => {
     source.backendType = 'pty';
     source.sandbox = true;
     source.sandboxNetwork = true;
+    source.sandboxWithholdBotSecret = true;
     source.sandboxNetworkPolicy = {
       version: 1, public: { mode: 'allow' },
       private: { mode: 'allowlist', rules: [{ cidr: '10.77.0.1', protocol: 'tcp', ports: [443] }] },
@@ -776,6 +887,7 @@ describe('principal lane durable store', () => {
     expect(shadow.session).toMatchObject({
       sandbox: true,
       sandboxNetwork: true,
+      sandboxWithholdBotSecret: true,
       sandboxNetworkPolicy: frozen,
       protectedHttpEgressPolicy: frozenProtectedEgress,
     });
@@ -2563,6 +2675,17 @@ describe('createSession()', () => {
     });
   });
 
+  it('round-trips the frozen legacy reply delivery across store reloads', () => {
+    const session = createSession('chat-legacy-delivery', 'root-legacy-delivery', 'Legacy pane');
+    session.replyDeliveryLegacy = { cliId: 'claude-code', mode: 'transcript' };
+    updateSession(session);
+
+    init('other-app');
+    init('test-app');
+    expect(getSessionFresh(session.sessionId)?.replyDeliveryLegacy)
+      .toEqual({ cliId: 'claude-code', mode: 'transcript' });
+  });
+
   it('should default chatType to undefined when not provided', () => {
     const session = createSession('chat1', 'root1', 'No ChatType');
     expect(session.chatType).toBeUndefined();
@@ -3334,6 +3457,91 @@ describe('closeSession()', () => {
 });
 
 describe('reactivateClosedSession()', () => {
+  it('does not revive a late cross-chat binding from the previous lifecycle', () => {
+    const session = createSession('oc_origin', 'om_root', 'Cross Chat Lifecycle');
+    const oldEpoch = session.followThreadEpoch;
+    const marker = {
+      dataDir: tempDir, sessionId: session.sessionId, sentAtMs: 1000, messageId: 'om_sent_to_b',
+      deliveryKind: 'detoured_send' as const, content: 'cross-chat', targetChatId: 'oc_followed',
+      crossChatFollowThread: 'at' as const, followThreadEpoch: oldEpoch,
+    };
+    recordBridgeReplyMarker(marker);
+    const resolve = () => resolveCrossChatFollowedThread({
+      dataDir: tempDir, larkAppId: session.larkAppId ?? 'test-app', chatId: 'oc_followed',
+      candidateRootIds: ['om_sent_to_b'],
+      sessions: [{
+        sessionId: session.sessionId, larkAppId: session.larkAppId ?? 'test-app', chatId: session.chatId,
+        rootMessageId: session.rootMessageId, scope: 'chat', status: session.status,
+        followThreadEpoch: session.followThreadEpoch,
+      }],
+    });
+    expect(resolve()).not.toBeNull();
+
+    closeSession(session.sessionId);
+    recordBridgeReplyMarker({ ...marker, sentAtMs: 2000 });
+    const resumed = reactivateClosedSession(session.sessionId);
+    expect(resumed.ok).toBe(true);
+    expect(session.followThreadEpoch).toBeDefined();
+    expect(session.followThreadEpoch).not.toBe(oldEpoch);
+    expect(resolve()).toBeNull();
+  });
+
+  it('does not let an old cleanup fence delete a resumed lifecycle binding', async () => {
+    const session = createSession('oc_origin', 'om_root', 'Deferred Binding Cleanup');
+    let release!: () => void;
+    const fence = new Promise<void>(resolve => { release = resolve; });
+    registerSessionBridgeSendMarkerCleanupFence(session.sessionId, fence);
+    closeSession(session.sessionId);
+    cleanupSessionBridgeSendMarkers(session.sessionId);
+    expect(reactivateClosedSession(session.sessionId).ok).toBe(true);
+    recordBridgeReplyMarker({
+      dataDir: tempDir, sessionId: session.sessionId, sentAtMs: 1000, messageId: 'om_new_lifecycle',
+      deliveryKind: 'detoured_send', content: 'new lifecycle', targetChatId: 'oc_followed',
+      crossChatFollowThread: 'at', followThreadEpoch: session.followThreadEpoch,
+    });
+
+    release();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    // The old fence used to unlink the new lifecycle file immediately.
+    expect(existsSync(crossChatFollowThreadPath(tempDir, session.sessionId))).toBe(true);
+  });
+
+  it('assigns a new epoch when resuming a pre-epoch closed row', () => {
+    const session = createSession('oc_origin', 'om_root', 'Legacy Closed Cross Chat');
+    closeSession(session.sessionId);
+    session.followThreadEpoch = undefined;
+    updateSession(session);
+    recordBridgeReplyMarker({
+      dataDir: tempDir, sessionId: session.sessionId, sentAtMs: 1000, messageId: 'om_sent_to_b',
+      deliveryKind: 'detoured_send', content: 'legacy binding', targetChatId: 'oc_followed',
+      crossChatFollowThread: 'at',
+    });
+
+    const resumed = reactivateClosedSession(session.sessionId);
+    expect(resumed.ok).toBe(true);
+    expect(session.followThreadEpoch).toBeDefined();
+    expect(resolveCrossChatFollowedThread({
+      dataDir: tempDir, larkAppId: session.larkAppId ?? 'test-app', chatId: 'oc_followed',
+      candidateRootIds: ['om_sent_to_b'],
+      sessions: [{
+        sessionId: session.sessionId, larkAppId: session.larkAppId ?? 'test-app', chatId: session.chatId,
+        rootMessageId: session.rootMessageId, scope: 'chat', status: session.status,
+        followThreadEpoch: session.followThreadEpoch,
+      }],
+    })).toBeNull();
+  });
+
+  it('still reactivates when the structured session turns side-store is unreadable', () => {
+    const session = createSession('chat-turns-corrupt', 'root-turns-corrupt', 'Corrupt Turns Store');
+    closeSession(session.sessionId);
+    // Emulate a torn write / disk fault in the non-essential read model store.
+    writeFileSync(join(tempDir, 'session-turns', 'turns.sqlite'), `not a database${'x'.repeat(256)}`);
+    const result = reactivateClosedSession(session.sessionId);
+    expect(result.ok).toBe(true);
+    init('test-app');
+    expect(getSession(session.sessionId)?.status).toBe('active');
+  });
+
   it.each(['awaiting_classification', 'terminal_notice_pending'] as const)(
     'does not revive %s XPI work left on a legacy closed row', (phase) => {
       const session = createSession('chat-xpi-resume', 'root-xpi-resume', 'Legacy Closed XPI');
@@ -3370,6 +3578,8 @@ describe('reactivateClosedSession()', () => {
     legacy.queuedActivationPending = true;
     legacy.queuedActivationToken = 'legacy-token';
     legacy.queuedActivationInput = { content: 'legacy head' };
+    legacy.queuedActivationRawInput = '/goal legacy raw';
+    legacy.queuedActivationRawTurnId = 'legacy-raw-turn';
     legacy.queuedActivationTail = [{
       id: 'legacy-tail', order: 1, userPrompt: 'tail', cliInput: { content: 'legacy tail' }, turnId: 'tail-turn',
     }];
@@ -3399,6 +3609,8 @@ describe('reactivateClosedSession()', () => {
     expect(reloaded.queuedActivationPending).toBeUndefined();
     expect(reloaded.queuedActivationToken).toBeUndefined();
     expect(reloaded.queuedActivationInput).toBeUndefined();
+    expect(reloaded.queuedActivationRawInput).toBeUndefined();
+    expect(reloaded.queuedActivationRawTurnId).toBeUndefined();
     expect(reloaded.queuedActivationTail).toBeUndefined();
     expect(reloaded.principalLaneQueuedTurns).toBeUndefined();
   });

@@ -96,6 +96,9 @@ vi.mock('../src/bot-registry.js', () => ({
   // per case. Default 'footer' keeps the positive usage-render tests below green.
   resolveUsageDisplay: vi.fn(() => 'footer'),
   normalizeUsageDisplay: vi.fn(() => 'footer'),
+  // Sibling per-bot display gate read by the same reply-card usage reader;
+  // default ON keeps 5h/7d quota segments in the synthesized snapshot.
+  resolveShowUsageQuota: vi.fn(() => true),
   // Per-bot replyDelivery 的显式配置值。缺省给显式 'send'（绝大多数用例的前提）；
   // transcript 用例逐个翻转。undefined = 未配置，交由 effectiveReplyDelivery 按缺省
   // 解析（见 completedIdleTurnId 用例）。
@@ -1032,6 +1035,36 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     await vi.waitFor(() => expect(onComplete).toHaveBeenCalledWith(true, 'om_durable'));
   });
 
+  it('freezes scheduled authority at final arrival and preserves it across terminal revocation and retry', async () => {
+    const sessionReply = vi.fn(async () => 'om_direct_should_not_run');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const {
+      __testOnly_deliverFinalOutput: deliver,
+      setDurableBridgeFinalOutputHandler,
+    } = await import('../src/core/worker-pool.js');
+    const durable = vi.fn()
+      .mockRejectedValueOnce(new Error('transient durable failure'))
+      .mockResolvedValueOnce({ kind: 'delivered' as const, messageId: 'om_scheduled_durable' });
+    setDurableBridgeFinalOutputHandler(durable);
+    const ds = makeDs();
+    const turnId = 'schedule:a1b2c3d4:00000000-0000-4000-8000-000000000000';
+    ds.managedTurnOrigin = { turnId, capability: 'capability', preexistingProcessIdentities: [] };
+    const onComplete = vi.fn();
+
+    deliver(ds, { ...finalOutputMsg(), turnId }, 'tag', 0, onComplete, () => true,
+      { mode: 'thread', rootMessageId: 'om_root' });
+    // turn_terminal wins before the asynchronous durable handler runs.
+    ds.managedTurnOrigin = undefined;
+    await vi.advanceTimersByTimeAsync(30_000);
+
+    expect(durable).toHaveBeenCalledTimes(2);
+    for (const [request] of durable.mock.calls) {
+      expect(request).toMatchObject({ turnId, frozenScheduledTurnId: turnId });
+    }
+    expect(sessionReply).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(onComplete).toHaveBeenCalledWith(true, 'om_scheduled_durable'));
+  });
+
   it('keeps the reply-card write fence on the non-primary final path', async () => {
     vi.useRealTimers();
     const bot = getBot('app_test');
@@ -1292,6 +1325,46 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     if (source === 'bridge') expect(record?.tools[0]?.subject).toBe('README.md');
     expect(record?.finalDelivered).toBe(true);
     expect(record?.finalSource).toBe(source);
+  });
+
+  it.each([
+    { cliId: 'claude-code', configuredMode: 'legacy' },
+    { cliId: 'minimax', configuredMode: 'unified' },
+  ] as const)('attaches private Oncall to $cliId legacy final cards (configured=$configuredMode)', async ({ cliId, configuredMode }) => {
+    vi.useRealTimers();
+    const bot = getBot('app_test');
+    bot.config.cliId = cliId;
+    bot.config.replyCardMode = configuredMode;
+    bot.config.oncallGroup = { enabled: true, chatIds: ['oc_source'] };
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.session.cliId = cliId;
+    ds.session.chatId = ds.chatId = 'oc_private_dm';
+    ds.session.chatType = ds.chatType = 'p2p';
+    ds.session.rootMessageId = 'om_private_legacy_root';
+    ds.session.scope = ds.scope = 'thread';
+    ds.currentTurnId = `om_private_${cliId}_turn`;
+    const binding = {
+      appId: ds.larkAppId, groupChatId: 'oc_source', groupMessageId: `om_${cliId}_source`,
+      chatId: ds.chatId, rootMessageId: 'om_private_legacy_root', ownerOpenId: 'ou_owner', createdAtMs: Date.now(),
+    };
+    const { OncallPrivateIntakeStore } = await import('../src/services/oncall-private-intake.js');
+    new OncallPrivateIntakeStore(config.session.dataDir).record(binding);
+    const sessionReply = vi.fn(async () => `om_${cliId}_legacy_answer`);
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    deliver(ds, { type: 'final_output', kind: 'bridge', content: 'private answer', lastUuid: `uuid-${cliId}`,
+      turnId: ds.currentTurnId }, 'private-legacy', 0);
+    const { OncallGroupStore } = await import('../src/services/oncall-group-store.js');
+    const groups = new OncallGroupStore(config.session.dataDir);
+    await vi.waitFor(() => {
+      expect(sessionReply).toHaveBeenCalledOnce();
+      expect(sessionReply.mock.calls[0]?.[1]).toContain('oncall_group_create');
+      expect(groups.findSource(ds.larkAppId, `om_${cliId}_legacy_answer`)).toMatchObject({
+        chatId: 'oc_private_dm', questionId: ds.currentTurnId, answer: '',
+        privateIntake: { groupChatId: 'oc_source', ownerOpenId: 'ou_owner', rootMessageId: 'om_private_legacy_root' },
+      });
+    }, { timeout: 5000 });
   });
 
   it.each([
@@ -1936,8 +2009,8 @@ describe('Bridge final_output delivery (P2 retry)', () => {
 
   // ─── transcript 模式：最终回复卡投递成功后给本轮打「已完成」标签 ──────────
   // replyDelivery=transcript 时最终回复由这条 bridge fallback 主投递；成功后
-  // ds.completedIdleTurnId 记住该轮，idle 卡头改「已完成」。send 模式（缺省）
-  // 必须一个字节都不变。
+  // ds.completedIdleTurnId 记住该轮，idle 卡头改「已完成」。send 模式（显式配置或
+  // CLI 不支持转写）必须一个字节都不变。
   describe('transcript replyDelivery → completedIdleTurnId', () => {
     function armTranscript(): ReturnType<typeof vi.fn> {
       vi.mocked(resolveReplyDelivery).mockReturnValue('transcript');
@@ -2124,6 +2197,38 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       'ca_dispatch-2',
     ]);
     expect(sessionReply.mock.calls[0][5]).not.toHaveProperty('suppressHook');
+  });
+
+  it('posts an Antigravity side answer below its command with a valid, stable Lark dedupe key', async () => {
+    const sessionReply = vi.fn(async () => 'om_side_reply');
+    initWorkerPool({
+      sessionReply,
+      getSessionWorkingDir: () => '/tmp',
+      getActiveCount: () => 1,
+      closeSession: vi.fn(),
+    });
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.scope = 'chat';
+    ds.session.scope = 'chat';
+    ds.session.cliId = 'antigravity';
+    __testOnly_setupWorkerHandlers(ds, ds.worker!);
+    const messageId = 'om_0123456789abcdef0123456789abcdef';
+    const result = { type: 'antigravity_btw_result', messageId, question: 'Read the inherited value', answer: 'QA-42' } as const;
+    ds.worker!.emit('message', { type: result.type, messageId, question: result.question, reason: 'busy' });
+    ds.worker!.emit('message', result);
+    ds.worker!.emit('message', result);
+    await vi.waitFor(() => expect(sessionReply).toHaveBeenCalledTimes(3));
+    const [status, ...replies] = sessionReply.mock.calls as unknown as [string, string, string, string, string, { replyTarget: unknown; uuid: string }][];
+    expect(status[2]).toBe('text');
+    expect(status[5].uuid).toMatch(/^[A-Za-z0-9_-]{1,50}$/);
+    expect(status[5].uuid).not.toBe(replies[0][5].uuid);
+    for (const call of replies) {
+      expect(call[1]).toContain('QA-42');
+      expect(call[5].replyTarget).toEqual({ mode: 'thread', rootMessageId: messageId });
+      expect(call[5].uuid).toMatch(/^[A-Za-z0-9_-]{1,50}$/);
+    }
+    expect(replies[1][5].uuid).toBe(replies[0][5].uuid);
   });
 
   it('routes sequential Codex App settlements through each ledger-frozen shared-chat root', async () => {
@@ -6402,6 +6507,9 @@ describe('Worker turn_terminal routing', () => {
     expect(onWorkerExit).toHaveBeenCalledWith(ds, {
       sessionId: ds.session.sessionId,
       workerGeneration: 1,
+      currentWorker: true,
+      replacementActivationPending: false,
+      replacementActivationTurnIds: new Set(),
       code: 17,
       signal: 'SIGTERM',
     });
