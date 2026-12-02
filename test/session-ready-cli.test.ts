@@ -18,6 +18,7 @@ import {
 } from '../src/utils/session-ready-local-signal.js';
 
 const CLI_PATH = join(__dirname, '..', 'src', 'cli.ts');
+const STANDALONE_PATH = join(__dirname, '..', 'src', 'standalone-entry.ts');
 const tempDirs: string[] = [];
 
 afterEach(() => {
@@ -32,6 +33,7 @@ function runSessionReady(
   port: number,
   command = 'session-ready',
   envOverrides: Record<string, string | undefined> = {},
+  entryPath = CLI_PATH,
 ): Promise<{ status: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     const env: NodeJS.ProcessEnv = {
@@ -45,13 +47,14 @@ function runSessionReady(
     delete env.BOTMUX_TURN_ID;
     delete env.BOTMUX_DISPATCH_ATTEMPT;
     delete env.BOTMUX_WORKFLOW;
+    delete env.BOTMUX_RIFF_HOST_TOOLS;
     for (const [key, value] of Object.entries(envOverrides)) {
       if (value === undefined) delete env[key];
       else env[key] = value;
     }
 
     const child = spawnTsScript(
-      CLI_PATH,
+      entryPath,
       [command],
       { env, stdio: ['pipe', 'pipe', 'pipe'] },
     ) as ChildProcessWithoutNullStreams;
@@ -103,7 +106,11 @@ async function startCapturingDaemon(): Promise<{
 }
 
 describe('botmux session-ready — isolated CLI fallback', () => {
-  it.each(['session-ready', '__claude-compaction-v1'])('uses authenticated isolated IPC for %s without the discovery directory', async (command) => {
+  it.each([
+    { command: 'session-ready', entry: 'CLI', path: CLI_PATH },
+    { command: 'session-ready', entry: 'standalone', path: STANDALONE_PATH },
+    { command: '__claude-compaction-v1', entry: 'CLI', path: CLI_PATH },
+  ])('uses authenticated isolated IPC for $command via $entry without the discovery directory', async ({ command, path }) => {
     const dataDir = mkdtempSync(join(tmpdir(), 'botmux-session-ready-data-'));
     const relayDir = mkdtempSync(join(tmpdir(), 'botmux-session-ready-relay-'));
     tempDirs.push(dataDir, relayDir);
@@ -117,7 +124,7 @@ describe('botmux session-ready — isolated CLI fallback', () => {
 
     const daemon = await startCapturingDaemon();
     try {
-      const result = await runSessionReady(dataDir, relayDir, daemon.port, command);
+      const result = await runSessionReady(dataDir, relayDir, daemon.port, command, {}, path);
       expect(result).toEqual({ status: 0, stdout: '', stderr: '' });
       expect(daemon.received.url).toBe(command === 'session-ready' ? '/api/session-ready' : '/api/claude-compaction-start-v1');
       expect(JSON.parse(daemon.received.body)).toMatchObject({
@@ -171,7 +178,7 @@ describe('botmux __claude-compaction-v1 — never steers or blocks compaction', 
 });
 
 describe('botmux session-ready — workflow worker local channel', () => {
-  it('hands the signal to the worker channel and does not call the daemon', async () => {
+  it.each([CLI_PATH, STANDALONE_PATH])('hands the signal to the worker channel through %s and does not call the daemon', async (entryPath) => {
     const dataDir = mkdtempSync(join(tmpdir(), 'botmux-session-ready-data-'));
     const relayDir = mkdtempSync(join(tmpdir(), 'botmux-session-ready-relay-'));
     const channelRoot = mkdtempSync(join(tmpdir(), 'botmux-session-ready-channel-'));
@@ -179,7 +186,7 @@ describe('botmux session-ready — workflow worker local channel', () => {
     const channel = createLocalSessionReadyChannel(channelRoot);
     const daemon = await startCapturingDaemon();
     try {
-      const result = await runSessionReady(dataDir, relayDir, daemon.port, 'session-ready', channel.env());
+      const result = await runSessionReady(dataDir, relayDir, daemon.port, 'session-ready', { ...channel.env(), BOTMUX_WORKFLOW: '1' }, entryPath);
       expect(result).toEqual({ status: 0, stdout: '', stderr: '' });
       expect(consumeLocalSessionReadySignal(channel)).toMatchObject({ kind: 'signal', source: 'startup' });
       expect(daemon.received.url).toBe('');
@@ -207,6 +214,27 @@ describe('botmux session-ready — workflow worker local channel', () => {
     } finally {
       await daemon.close();
       channel.dispose();
+    }
+  });
+});
+
+describe('botmux session-ready — standalone dispatcher', () => {
+  it('still uses the Riff host-tool dispatcher when that transport is configured', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'botmux-session-ready-data-'));
+    tempDirs.push(dataDir);
+    const daemon = await startCapturingDaemon();
+    try {
+      const result = await runSessionReady(dataDir, dataDir, daemon.port, 'session-ready', {
+        BOTMUX_RIFF_HOST_TOOLS: '1',
+        BOTMUX_RIFF_HOST_BINDING: join(dataDir, 'missing-riff-binding.json'),
+        BOTMUX_HOST_RELAY_AUTHORIZED: undefined,
+      }, STANDALONE_PATH);
+      expect(result.status).toBe(1);
+      expect(result.stdout).toBe('');
+      expect(result.stderr).toContain('riff_host_binding_missing');
+      expect(daemon.received.url).toBe('');
+    } finally {
+      await daemon.close();
     }
   });
 });

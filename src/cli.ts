@@ -340,6 +340,7 @@ import {
   readWorkflowSessionRelayContext,
 } from './workflows/v3/session-relay-client.js';
 import { fetchDaemonIpc, loadDaemonIpcSecret } from './core/daemon-ipc-auth.js';
+import { postSessionScopedSignal } from './core/session-scoped-signal.js';
 import {
   SANDBOX_STATUS_NOTE,
   detectSandboxContext,
@@ -21850,48 +21851,6 @@ function exitWhenHookParentGone(intervalMs = 1_000): void {
   timer.unref();
 }
 
-// ─── botmux session-ready ─────────────────────────────────────────────────────
-//
-// Claude 家族（claude/seed）的 SessionStart hook 客户端。它通知 daemon 已越过
-// 外层 startup selector；worker 随即清除 selector 留下的旧 ❯ 证据，再等待所有
-// 并行 hook 完成后新渲染的输入框，避免 cjadk 选择器误吞首条消息。
-//
-// 会话归属只靠 hook 子进程继承的 env（worker spawn 时设的 BOTMUX_SESSION_ID /
-// BOTMUX_LARK_APP_ID）。任何失败（env 缺失=adopt/非 botmux 会话、daemon 不可达）
-// 都静默 exit 0：绝不挂死 CLI 启动；信号丢了 worker 有超时兜底。
-async function cmdSessionReady(): Promise<void> {
-  // 排空 stdin：Claude 把 SessionStart payload 写到这里。我们只取 source 字段
-  // （诊断用），但务必消费掉，避免 CLI 端写满管道阻塞。best-effort。
-  let payloadText = '';
-  try {
-    const chunks: Buffer[] = [];
-    for await (const chunk of process.stdin) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-    payloadText = Buffer.concat(chunks).toString('utf-8');
-  } catch { /* stdin 读不到也无所谓 */ }
-  let source: string | undefined;
-  let nativeSessionId: string | undefined;
-  try {
-    const p = JSON.parse(payloadText);
-    if (p && typeof p.source === 'string') source = p.source;
-    if (p && typeof p.session_id === 'string') nativeSessionId = p.session_id;
-  } catch { /* 非 JSON / 空 → 不带 source */ }
-
-  // v3 workflow worker 没有 daemon 会话记录，daemon 路由会静默丢弃信号；worker
-  // 为本次 spawn 注入了本地通道时直接交给它（见 utils/session-ready-local-signal.ts）。
-  // 通道不可用（env 缺失/目录不私有/写失败）时退回原 daemon 路由。
-  // 与 daemon 路由同构：等 worker 跑完 handler 的 ack（上限 2s，超时 fail-open），
-  // 保证 Claude 在 hook 退出后才画出的提示符落在 SessionStart 边界之后。
-  const { writeLocalSessionReadySignal, waitForLocalSessionReadyAck } = await import('./utils/session-ready-local-signal.js');
-  const localSignalId = writeLocalSessionReadySignal(process.env, source);
-  if (localSignalId) {
-    await waitForLocalSessionReadyAck(process.env, localSignalId, 2_000);
-    process.exit(0);
-  }
-
-  await postSessionScopedSignal('/api/session-ready', { source, nativeSessionId });
-  process.exit(0);
-}
-
 /** 独立版本化入口与路由：新 CLI / 旧 daemon / 旧 worker 混装时只能丢维护
  *  信号，不能把它降级成 session-ready。PreCompact hook 退出码 0 时 stdout 会被
  *  Claude 当成自定义压缩指令、退出码 2 会拦下压缩：本命令不写 stdout，始终 exit 0。 */
@@ -21904,87 +21863,6 @@ async function cmdClaudeCompactionStart(): Promise<void> {
     }
   } catch { /* hook best-effort，绝不阻塞 CLI */ }
   process.exit(0);
-}
-
-// ─── 会话作用域信号投递（session-ready / turn-idle 共用） ──────────────────────
-//
-// 两条信号同构：会话归属只靠子进程继承的 env（worker spawn 时设的
-// BOTMUX_SESSION_ID / BOTMUX_LARK_APP_ID）。鉴权双路径：能读 host secret（非沙箱）
-// 走 HMAC；读不到（沙箱 / read-isolation）带本会话 rotating per-turn capability。
-//
-// Host sessions discover the owning daemon through its descriptor. Linux bwrap /
-// read-isolated sessions deliberately cannot read that directory, so use the
-// worker-injected loopback port as a fallback. The port is not a credential: the
-// route still verifies the rotating per-turn capability carried below.
-//
-// fail-open 铁律：env 缺失（adopt / 非 botmux 会话）、daemon 不可达、未授权一律
-// 静默返回 —— 绝不挂死 CLI 的启动或回合结算（worker 侧各有兜底）。
-//
-// payload 是路由专属字段；sessionId 与 origin* 凭据/身份由本函数统一填。origin*
-// 同 session-ready：turnId 取 worker 发布的 active-turn marker（不可读时回落 env），
-// 它是**上报者声明的**回合身份，不是凭据 —— capability 才是凭据。
-async function postSessionScopedSignal(
-  route: string,
-  payload: Record<string, unknown>,
-  opts?: {
-    /** Frozen-at-the-event origin (turn-idle v2): transport it verbatim instead
-     *  of resolving the live marker here — the marker may already name the NEXT
-     *  dispatch by the time this child runs (see utils/turn-idle-report.ts). */
-    frozenOrigin?: { turnId: string; dispatchAttempt?: number; capability?: string };
-  },
-): Promise<boolean> {
-  const sessionId = process.env.BOTMUX_SESSION_ID;
-  const larkAppId = process.env.BOTMUX_LARK_APP_ID;
-  if (!sessionId || !larkAppId) return false;
-  try {
-    let discoveredPort: number | undefined;
-    try { discoveredPort = findDaemon(larkAppId)?.ipcPort; } catch { /* masked/unreadable registry */ }
-    const ipcPort = resolveDaemonIpcPort(
-      discoveredPort,
-      process.env.BOTMUX_DAEMON_IPC_PORT,
-    );
-    if (!ipcPort) return false;
-    const relayDir = process.env.BOTMUX_SEND_RELAY;
-    const frozenOrigin = opts?.frozenOrigin;
-    const originCapability = frozenOrigin?.capability
-      ?? readManagedOriginCapability(
-        resolveDataDir(),
-        sessionId,
-        relayDir,
-        process.env.BOTMUX_ORIGIN_CHANNEL_ID,
-      )?.capability;
-    // Frozen origins never consult the live marker nor its env fallback: the
-    // report must name the turn that was in flight AT THE EVENT, not whatever
-    // this child can read after the fact.
-    const liveOrigin = frozenOrigin ? undefined : resolveSessionContext(resolveDataDir(), sessionId);
-    const envAttempt = Number(process.env.BOTMUX_DISPATCH_ATTEMPT);
-    const init = {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        sessionId,
-        originCapability,
-        originTurnId: frozenOrigin
-          ? frozenOrigin.turnId
-          : (liveOrigin?.turnId ?? process.env.BOTMUX_TURN_ID),
-        originDispatchAttempt: frozenOrigin
-          ? frozenOrigin.dispatchAttempt
-          : (liveOrigin?.dispatchAttempt
-            ?? (Number.isSafeInteger(envAttempt) && envAttempt > 0 ? envAttempt : undefined)),
-        ...payload,
-        runtimeBindingId: process.env.BOTMUX_RUNTIME_BINDING_ID,
-      }),
-    } satisfies RequestInit;
-    let hostSecret: string | undefined;
-    if (!relayDir) {
-      try { hostSecret = loadDaemonIpcSecret(); } catch { /* Seatbelt/read-isolated CLI */ }
-    }
-    const res = hostSecret
-      ? await fetchDaemonIpc(ipcPort, route, init, hostSecret)
-      : await loopbackFetch(`http://127.0.0.1:${ipcPort}${route}`, init);
-    return res.ok;
-  } catch { /* daemon 不可达 → 放弃，worker 走超时兜底 */ }
-  return false;
 }
 
 // ─── botmux __claude-stop-failure-v1 ─────────────────────────────────────────────
@@ -24846,8 +24724,9 @@ switch (command) {
   case 'session-ready': {
     // `botmux session-ready` — Claude 家族 SessionStart hook 客户端，通知 daemon
     // 已越过外层 selector；worker 再等待 hook 后的新 prompt 证据。
-    await cmdSessionReady();
-    break;
+    const { runSessionReady } = await import('./services/session-ready-command.js');
+    await runSessionReady();
+    process.exit(0);
   }
   case 'zcode-session-hook': {
     // `botmux zcode-session-hook` — ZCode 生命周期 hook 客户端（SessionStart /
