@@ -27,7 +27,7 @@
  * (the next runner restores the exact native session with session/resume).
  */
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { parse as parseYaml } from 'yaml';
@@ -37,6 +37,7 @@ import { registerPromptOverrideResolver } from './skills/effective-builtins.js';
 import { t } from './i18n/index.js';
 import { JsonRpcStdioCore } from './utils/jsonrpc-stdio.js';
 import { errorMessage } from './utils/error-message.js';
+import { atomicWriteFileSync } from './utils/atomic-write.js';
 import { createRunnerTerminal } from './runner-common.js';
 import { parseArgs, MAX_TURN_TIMEOUT_MS, type Args } from './dsh-runner-args.js';
 import { appendPendingNotification } from './dsh-runner-pending.js';
@@ -58,9 +59,9 @@ const EMPTY_TURN_REPLY = 'DeepSeek Harness 已结束本轮处理，但没有生�
  * smaller idle timeout, which shrinks the hard cap proportionally.
  */
 const MAX_TURN_DURATION_MULTIPLIER = 4;
-/** Upper bound on notifications buffered while waiting for this turn's inbox
- *  spliced receipt — see dsh-runner-pending.ts. */
 const HANDSHAKE_TIMEOUT_MS = 30_000;
+// Native runtime and plugin loading can take longer than RPCs to a ready SDK.
+const INITIALIZE_TIMEOUT_MS = 60_000;
 const INITIALIZE_RETRY_INTERVAL_MS = 1_000;
 const PROMPT_ACK_TIMEOUT_MS = 30_000;
 const SHUTDOWN_GRACE_MS = 2_000;
@@ -386,12 +387,20 @@ function addUsage(a: DshUsage, b: DshUsage): DshUsage {
   };
 }
 
+class DshRpcError extends Error {
+  constructor(readonly rpcCode: unknown, readonly rpcMessage: string) {
+    super(`dsh error: ${rpcMessage}`);
+  }
+}
+
 /** Minimal JSON-RPC client over the dsh runtime's stdio transport. */
 class DshJsonRpcClient {
   private child?: ChildProcessWithoutNullStreams;
   private attestationFd?: number;
   private readonly rpc = new JsonRpcStdioCore({
-    mapRpcError: (_method, error) => new Error(`dsh error: ${error.message ?? JSON.stringify(error)}`),
+    mapRpcError: (_method, error) => new DshRpcError(
+      error.code, typeof error.message === 'string' ? error.message : JSON.stringify(error),
+    ),
     onMessage: msg => {
       if (msg.method) this.onNotification?.(msg.method, msg.params);
     },
@@ -499,6 +508,24 @@ let client: DshJsonRpcClient;
 let activeTurn: PendingTurn | undefined;
 let shuttingDown = false;
 let firstTurn = true;
+let unstartedMarker: string | undefined;
+const UNSTARTED_MARKER = '.botmux-before-first-prompt';
+const UNSTARTED_STATE = 'before-first-prompt-v1\n';
+const ATTEMPTED_STATE = 'first-prompt-attempted-v1\n';
+
+function hasUnstartedMarker(path: string): boolean {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  return stat?.isFile() === true && stat.size === UNSTARTED_STATE.length
+    && readFileSync(path, 'utf8') === UNSTARTED_STATE;
+}
+
+function recordNativeSessionMayExist(): void {
+  if (!unstartedMarker) return;
+  atomicWriteFileSync(unstartedMarker, ATTEMPTED_STATE, {
+    mode: 0o600, durable: true, followTargetSymlink: false,
+  });
+  unstartedMarker = undefined;
+}
 
 const queue: string[] = [];
 let inputBuffer = '';
@@ -708,6 +735,9 @@ function refreshTurnIdleWatchdog(turn: PendingTurn): void {
 }
 
 async function runTurn(content: string): Promise<void> {
+  // Persist before sending: the SDK can create history before returning the
+  // prompt ACK that lets the daemon save its native session ID.
+  recordNativeSessionMayExist();
   const startedAtMs = Date.now();
   writeLine();
   writeLine('[user]');
@@ -869,11 +899,18 @@ function handleInput(data: Buffer): void {
 async function main(): Promise<void> {
   registerPromptOverrideResolver();
   const profileName = args.dshProfile?.trim() || DEFAULT_DSH_PROFILE;
-  ensureProfileDir(profileName, args.dshBin);
   // Sessions live under the native dsh home (~/.dsh/sessions/botmux/<id>),
   // not ~/.botmux — the adapter binds ~/.dsh into the sandbox.
   const sessionRoot = join(dshHomeDir(), 'sessions', 'botmux', args.sessionId);
-  mkdirSync(sessionRoot, { recursive: true });
+  const newRoot = mkdirSync(sessionRoot, { recursive: true });
+  const markerPath = join(sessionRoot, UNSTARTED_MARKER);
+  // Missing history for a legacy or previously attempted session is not
+  // evidence of a first launch. Only a newly created root starts this state.
+  if (!args.resume && newRoot) {
+    atomicWriteFileSync(markerPath, UNSTARTED_STATE, { mode: 0o600, durable: true, followTargetSymlink: false });
+  }
+  if (hasUnstartedMarker(markerPath)) unstartedMarker = markerPath;
+  ensureProfileDir(profileName, args.dshBin);
 
   // Credentials from ~/.dsh/.credentials.yaml fill gaps; the ambient
   // environment (bots.json env) wins on conflict, and the runner's
@@ -913,7 +950,7 @@ async function main(): Promise<void> {
   // A plugin provider registers its models asynchronously after the plugin
   // loader settles, so an initialize sent right after spawn can be rejected
   // with "has no configured model" until that finishes.
-  const handshakeDeadline = Date.now() + HANDSHAKE_TIMEOUT_MS;
+  const handshakeDeadline = Date.now() + INITIALIZE_TIMEOUT_MS;
   let initializeResult: unknown;
   for (;;) {
     try {
@@ -933,9 +970,12 @@ async function main(): Promise<void> {
   const { serverInfo } = parseInitializeResult(initializeResult);
   writeLine(`dsh connected (${serverInfo.name} ${serverInfo.version}).`);
   if (args.resume) {
+    let restored = false;
     try {
       const result = await client.request<unknown>('session/resume', { sessionId: dshSessionId }, HANDSHAKE_TIMEOUT_MS);
       if (shuttingDown) return;
+      restored = true;
+      recordNativeSessionMayExist();
       if (!isRecord(result)) throw new Error('invalid session/resume result');
       // Native resume preserves its stored directory; initialize.cwd does not
       // override it. Botmux's selected workspace remains the execution target.
@@ -968,11 +1008,23 @@ async function main(): Promise<void> {
         if (!matchesCwd(changed)) throw new Error('DSH did not apply the selected working directory');
       }
     } catch (err) {
-      throw new Error(`Cannot resume exact DSH session ${dshSessionId}: ${errorMessage(err)}. `
-        + 'No fresh session was started. Use a DSH SDK profile with session/resume support (tested with 0.2.1-rc.2).');
+      if (shuttingDown) return;
+      // DSH reports missing sessions as an internal error. Match the exact
+      // ID and message as the code alone also covers locks/corruption.
+      const definitelyUnstarted = !restored && !args.resumeSessionId && unstartedMarker
+        && err instanceof DshRpcError && err.rpcCode === -32603
+        && err.rpcMessage === `session ${JSON.stringify(dshSessionId)} not found`
+        && readdirSync(sessionRoot).length === 1 && hasUnstartedMarker(markerPath);
+      if (!definitelyUnstarted) {
+        throw new Error(`Cannot resume exact DSH session ${dshSessionId}: ${errorMessage(err)}. `
+          + 'No fresh session was started. Use a DSH SDK profile with session/resume support (tested with 0.2.1-rc.2).');
+      }
+      writeLine('dsh: no previous conversation was created; ready to accept the first prompt.');
     }
-    firstTurn = false;
-    emitMarker('thread', { threadId: dshSessionId });
+    if (restored) {
+      firstTurn = false;
+      emitMarker('thread', { threadId: dshSessionId });
+    }
   }
   // A hint only: the worker discovers the exact runner/RPC child in procfs.
   // Emit before the visible prompt can release the first queued model input.

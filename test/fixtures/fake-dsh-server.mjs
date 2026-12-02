@@ -30,6 +30,7 @@ import { join } from 'node:path';
  *   model-not-ready - the first two initialize calls fail with "has no configured
  *                     model" (a plugin provider still registering its models)
  *   initialize-error - every initialize fails with an unrelated JSON-RPC error
+ *   initialize-timeout-once - the first process drops initialize, the next responds
  *   error           - session/prompt fails with a JSON-RPC error
  *   turn-error      - prompt accepted, but the turn ends with an LLM error
  *                     (like the real 401 path): no assistant/message, a
@@ -330,6 +331,14 @@ function handleLine(line) {
   if (msg.method === 'initialize') {
     if (logPath) appendFileSync(logPath, JSON.stringify({ initialize: msg.params }) + '\n');
     initializeCount++;
+    if (scenario === 'initialize-timeout-once') {
+      const attempt = join(storeDir, '.first-initialize');
+      mkdirSync(storeDir, { recursive: true });
+      if (!existsSync(attempt)) {
+        writeFileSync(attempt, '');
+        return;
+      }
+    }
     if (scenario === 'model-not-ready' && initializeCount <= 2) {
       send({
         jsonrpc: '2.0',
@@ -375,7 +384,10 @@ function handleLine(line) {
       const delay = Number(process.env.FAKE_DSH_RESUME_DELAY_MS ?? 0);
       if (delay) setTimeout(reply, delay); else reply();
     } catch (err) {
-      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: String(err) } });
+      const error = err?.code === 'ENOENT'
+        ? { code: -32603, message: `session ${JSON.stringify(msg.params.sessionId)} not found` }
+        : { code: -32000, message: String(err) };
+      send({ jsonrpc: '2.0', id: msg.id, error });
     }
     return;
   }

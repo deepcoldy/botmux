@@ -174,7 +174,7 @@ describe('dsh-runner', () => {
     expect(h.stdout).not.toContain('STALE RESUME OUTPUT');
   });
 
-  it('recovers native creation before the prompt ACK and daemon identity publication', async () => {
+  it.each([false, true])('recovers native creation before the prompt ACK only in the same store (store changed: %s)', async storeChanged => {
     const home = mkdtempSync(join(tmpdir(), 'dsh-partial-'));
     const env = { FAKE_DSH_STORE: join(home, 'native-store') };
     const first = spawnRunner('durable-before-ack', [], env, home);
@@ -184,7 +184,17 @@ describe('dsh-runner', () => {
     expect(parseMarkers(first.stdout).some(m => m.kind === 'thread')).toBe(false);
     first.child.kill('SIGTERM');
     await waitFor(() => first.child.exitCode !== null);
-    h = spawnRunner('happy', ['--resume'], env, home);
+    const startOfRetry = readLog(first).length;
+    h = spawnRunner('happy', ['--resume'], storeChanged ? { FAKE_DSH_STORE: join(home, 'different-store') } : env, home);
+    if (storeChanged) {
+      h.child.stdin.write(makeFrame('must not create another conversation'));
+      await waitFor(() => h!.child.exitCode !== null);
+      expect(h.child.exitCode).toBe(1);
+      expect(h.stderr).toContain('Cannot resume exact DSH session');
+      expect(readLog(h).slice(startOfRetry).filter(row => row.prompt)).toEqual([]);
+      expect(existsSync(join(env.FAKE_DSH_STORE, 'session-test-session.json'))).toBe(true);
+      return;
+    }
     await waitFor(() => h!.stdout.includes('›'));
     h.child.stdin.write(makeFrame('recall'));
     await waitFor(() => parseMarkers(h!.stdout).some(m => m.kind === 'final'));

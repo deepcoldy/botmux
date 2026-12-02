@@ -389,7 +389,7 @@ TraeX 机器人可以把 `model` 设成 `auto`，再给一个有序的模型池�
 - 冷启动恢复需要原生 SDK 的 `session/resume`（已验证 DSH `0.2.1-rc.2`）。先执行 `dsh sdk --dump-default-config` 初始化官方 SDK profile，再设置机器人 `dshProfile: "sdk"`；模型提供方和认证仍使用 DSH 原生配置。Botmux 识别 `@deepseek-ai/dsh-sdk-app` bundle，不会给它安装旧版 SDK 插件或改写 profile。
 - 每个 Botmux 会话具有固定的 DSH 原生 ID；已有的 `cliSessionId` 优先，首次创建的 ID 从 Botmux 会话 UUID 派生。重启后先精确恢复，再接收新消息，不会回放历史回复。原生记录由 DSH 的 `session-persistence-jsonl.root` 决定：官方 SDK 默认在 `$DSH_HOME/sessions/`；旧 profile 可使用 Botmux 注入的 `DSH_SESSION_ROOT`。
 - 恢复后以 Botmux 当前选定的工作目录为准，通过原生 working-directory API 同步；包括 DSH 内部曾切换目录的情况。目录核验或同步失败时不接收新任务，避免在旧项目执行。
-- SDK 不支持恢复、记录缺失/损坏或被占用时启动会明确失败，重试也不会自动更换会话。旧版 Botmux 每次生成随机 ID，未持久化该 ID 的历史会话不能自动猜测迁移；请保留原生记录并新建 Topic。首次发送前就退出、尚未创建原生记录的会话，恢复同样会报告记录缺失。
+- 首次进程在提交第一条消息前退出时，重试可以用原先派生的 ID 启动会话。Botmux 需要本地标记证明从未尝试提交，并要求 SDK 明确返回该 ID 不存在。已有记录缺失、损坏或被占用，以及 SDK 不支持恢复时，启动会明确失败。旧版随机 ID 未保存的会话请保留原生记录并新建 Topic。
 - 想用全屏 TUI 而不是 runner：保持 `cliId: "dsh"`，设 `dshRuntime: "tui"`（Dashboard 里也能切）。这时启动的是 `dsh-tui` 命令，模型由 TUI 自己的配置和 `/model` 决定，TUI 自身状态在 `~/.dsh-tui`。
 - 模型调用 `ask_user_question` 时会弹飞书问答卡片。TUI 模式下优先用飞书作答，卡片表示不了的问题回退到原生 TUI。要关掉这个桥接，设 `BOTMUX_DSH_ASK_BRIDGE=0` 后重启会话。
 
