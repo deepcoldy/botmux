@@ -1473,6 +1473,9 @@ describe('contract gateway and real worker boundaries', () => {
     expect(env.doubaoRestoredExecution).toBeUndefined();
     if (matching) expect(env.doubaoRestoredRuntimeIdentity).toEqual({ pid: 111, procStart: 'start1', nativeSessionId });
     else expect(env.doubaoRestoredRuntimeIdentity).toBeUndefined();
+    // The export reader must regain an observed id only after this exact
+    // native proof, not from the configured resume target alone.
+    expect(env.inputDeliveryObservedCliSessionId).toBe(matching ? nativeSessionId : undefined);
     const identity = loadWorkerFunction<(binding: any) => any>('runtimeIdentityForContract', env);
     s.controller.reserveBinding(binding.bindingId, replacement);
     const runtime = s.controller.bindRuntime(binding.bindingId, replacement, identity(binding));
@@ -2584,9 +2587,9 @@ describe('session_ready across a worker-local rebind', () => {
   const cleanups: Array<() => void> = [];
   afterEach(() => { for (const cleanup of cleanups.splice(0)) cleanup(); });
 
-  function readyHarness() {
-    const scope = new WorkerSessionEventScope({ appId: 'app', sessionId: 'session' }, { workerId: 'worker', generation: 1 });
-    const oldRuntime = { runtimeId: 'runtime-old', epoch: 1 };
+  function readyHarness(providedScope?: WorkerSessionEventScope, providedRuntime?: { runtimeId: string; epoch: number }) {
+    const scope = providedScope ?? new WorkerSessionEventScope({ appId: 'app', sessionId: 'session' }, { workerId: 'worker', generation: 1 });
+    const oldRuntime = providedRuntime ?? { runtimeId: 'runtime-old', epoch: 1 };
     const old = scope.beginRuntime(undefined, 'same-process');
     scope.assign(old.bindingId, oldRuntime);
     const readyCalls: any[] = [];
@@ -2599,13 +2602,16 @@ describe('session_ready across a worker-local rebind', () => {
       currentBotmuxTurnId: undefined,
       pendingMessages: [],
       closeRequested: false,
+      flushPending: vi.fn(),
+      restoredObserverGrantWait: { decide: () => false },
+      codexBridgeDrainAndMaybeEmit: vi.fn(),
     };
     state.deferSessionReadyUntilRuntimeAssigned = loadWorkerFunction('deferSessionReadyUntilRuntimeAssigned', state);
     state.takeDeferredSessionReady = loadWorkerFunction('takeDeferredSessionReady', state);
     state.replayDeferredSessionReady = loadWorkerFunction('replayDeferredSessionReady', state);
     const assigned = loadWorkerFunction<(msg: any) => void>('handleContractDaemonMessage', state);
     state.handleContractDaemonMessage = (msg: any) => {
-      if (msg.type === 'runtime_contract_assigned') return assigned(msg);
+      if (msg.type === 'runtime_contract_assigned' || msg.type === 'runtime_contract_physical_assigned') return assigned(msg);
       readyCalls.push(msg);
     };
     state.dispatchDaemonMessage = loadWorkerFunction('dispatchDaemonMessage', state);
@@ -2672,5 +2678,109 @@ describe('session_ready across a worker-local rebind', () => {
 
     assign(h, next.binding.bindingId, next.runtime);
     expect(h.readyCalls).toHaveLength(0);
+  });
+
+  it('discards held readiness when a different physical CLI replaces the pending one', async () => {
+    vi.useFakeTimers();
+    const h = readyHarness(); const next = replacement(h);
+    h.state.dispatchDaemonMessage(readyMessage(h.oldRuntime));
+    await h.state.handleContractDaemonMessage({ type: 'runtime_contract_assigned', bindingId: next.binding.bindingId,
+      runtime: next.runtime, mayExecute: true, physicalOnly: true });
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(h.state.deferredSessionReady).toHaveLength(1);
+    const fresh = replacement(h, 'different-process');
+    assign(h, fresh.binding.bindingId, fresh.runtime);
+    expect(h.state.deferredSessionReady).toEqual([]);
+    expect(h.readyCalls).toEqual([]);
+  });
+
+  it.each([false, true])('retires a confirmed suspended runtime even if another control starts (cancel: %s)', async cancel => {
+    const s = fixture(); const host = nativeSessionHandler(s, 'claude-code');
+    const execution = s.controller.admitInput('suspended-turn');
+    s.store.bindQueuedExecution(s.ref, execution, s.runtime);
+    s.store.apply(s.ref, { type: 'execution_phase', execution, runtime: s.runtime, phase: 'accepted' });
+    const suspend = s.controller.beginControl('suspend').operation;
+    s.controller.controlStarted(suspend.operationId); s.controller.controlResult(suspend.operationId, 'confirmed');
+    if (cancel) {
+      const operation = s.controller.beginControl('cancel', undefined, execution).operation;
+      s.controller.controlStarted(operation.operationId);
+    }
+    await host.handle({ type: 'runtime_binding', bindingId: 'binding-old',
+      identity: { backend: 'tmux', physicalId: '111:start1', nativeSessionId: 'native1', proof: 'process_start' },
+      sessionContract: { ...s.context(1), bindingId: 'binding-old' } });
+    expect(host.env.worker.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'runtime_contract_assigned', bindingId: 'binding-old', runtime: s.runtime, mayExecute: false,
+    }));
+    expect(host.env.worker.send.mock.calls.some(([message]: any[]) => message.type === 'runtime_contract_physical_assigned')).toBe(false);
+    expect(s.store.read(s.ref)?.lifecycle).toBe('suspended');
+  });
+
+  it('does not carry held readiness through confirmed suspend and cold resume', async () => {
+    vi.useFakeTimers();
+    const s = fixture(); const h = readyHarness(new WorkerSessionEventScope(s.ref, s.worker), s.runtime);
+    const next = replacement(h);
+    h.state.dispatchDaemonMessage(readyMessage(s.runtime));
+    await h.state.handleContractDaemonMessage({ type: 'runtime_contract_assigned', bindingId: next.binding.bindingId,
+      runtime: next.runtime, mayExecute: true, physicalOnly: true });
+    const suspend = s.controller.beginControl('suspend').operation;
+    s.controller.controlStarted(suspend.operationId); s.controller.controlResult(suspend.operationId, 'confirmed');
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(s.store.read(s.ref)?.lifecycle).toBe('suspended');
+    expect(h.readyCalls).toEqual([]);
+    loadWorkerFunction<() => void>('clearDeferredSessionReady', h.state)();
+    s.controller.workerLost(s.worker);
+    const resume = s.controller.prepareResume()!;
+    const worker = s.controller.bindWorker(2).worker;
+    const runtime = s.controller.reserveBinding('resumed', worker);
+    s.controller.bindRuntime('resumed', worker, { backend: 'tmux', physicalId: '333:start3',
+      proof: 'process_start', nativeSessionId: 'native1' }, resume);
+    s.controller.controlResult(resume, 'confirmed', runtime);
+    expect(s.store.read(s.ref)?.lifecycle).toBe('active');
+    expect(runtime).not.toEqual(s.runtime);
+    expect(h.state.deferredSessionReady).toEqual([]);
+    expect(h.readyCalls).toEqual([]);
+  });
+
+  it.each(['cancel', 'suspend'] as const)('keeps deferred and new readiness gated through a long %s checkpoint and rejection', async kind => {
+    vi.useFakeTimers();
+    const s = fixture();
+    const h = readyHarness(new WorkerSessionEventScope(s.ref, s.worker), s.runtime);
+    const next = replacement(h);
+    const runtime = s.controller.reserveBinding(next.binding.bindingId, s.worker);
+    const identity = { backend: 'tmux', physicalId: '222:start2', proof: 'process_start' as const, nativeSessionId: 'native1' };
+    h.state.dispatchDaemonMessage(readyMessage(s.runtime));
+    const execution = s.controller.admitInput('control-target');
+    s.store.bindQueuedExecution(s.ref, execution, s.runtime);
+    s.store.apply(s.ref, { type: 'execution_phase', execution, runtime: s.runtime, phase: 'accepted' });
+    const host = nativeSessionHandler(s, 'codex');
+    host.env.handleWorkerMessage = host.handle;
+    const deliveries: Promise<void>[] = [];
+    host.env.worker.send.mockImplementation((message: any) => {
+      if (message.type === 'runtime_contract_assigned' || message.type === 'runtime_contract_physical_assigned') {
+        deliveries.push(Promise.resolve(h.state.dispatchDaemonMessage(message)));
+      }
+    });
+    let release!: () => void;
+    const flush = vi.spyOn(s.controller, 'flushPrimary').mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
+    cleanups.push(() => flush.mockRestore());
+    const registration = { type: 'runtime_binding', bindingId: next.binding.bindingId, identity, continuesBindingId: 'binding-old',
+      sessionContract: { ...s.context(1, { runtime }), bindingId: next.binding.bindingId } };
+    const pending = host.handle(registration);
+    await vi.advanceTimersByTimeAsync(0);
+    const operation = s.controller.beginControl(kind, undefined, kind === 'cancel' ? execution : undefined).operation;
+    s.controller.controlStarted(operation.operationId);
+    release(); await pending; await Promise.all(deliveries.splice(0));
+    expect(host.env.worker.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'runtime_contract_physical_assigned' }));
+    expect(h.scope.canSubmit('new-input')).toBe(false);
+    h.state.dispatchDaemonMessage({ ...readyMessage(runtime), requestId: 'new-ready' });
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(h.readyCalls).toEqual([]);
+    expect(h.state.deferredSessionReady).toHaveLength(2);
+    s.controller.controlResult(operation.operationId, 'rejected');
+    for (let index = 0; index < 20; index += 1) await Promise.resolve();
+    await Promise.all(deliveries.splice(0));
+    expect(h.readyCalls.map(message => message.sessionCommand.runtime)).toEqual([runtime, runtime]);
+    expect(h.state.deferredSessionReady).toEqual([]);
+    expect(h.scope.canSubmit('new-input')).toBe(true);
   });
 });
