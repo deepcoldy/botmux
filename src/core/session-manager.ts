@@ -1,3 +1,4 @@
+import { isDutyTurn } from '../utils/duty-turn.js';
 import { recentRepoChoices } from './recent-repo-choices.js';
 import { createdGroupWorkingDir } from '../services/created-groups-store.js';
 import { renderInboundMessageLocation, type InboundMessageLocation } from './reply-message.js';
@@ -2216,7 +2217,7 @@ function buildFollowUpBlocks(
     // A native gateway's core: still no transport of its own, but the gateway
     // posts the reply into a chat people read, and the turn's <botmux_task> may
     // hand the model a delivery command — so not the program-only reminder.
-    const reminderKey = noTransport
+    const reminderKey = isDutyTurn(opts?.turnId) ? 'ai.followup.reminder_no_transport' : noTransport
       ? (isNativeGatewayCoreProcess() ? 'ai.followup.reminder_native_gateway' : 'ai.followup.reminder_no_transport')
       : hookMode
         ? 'ai.followup.reminder_hook'

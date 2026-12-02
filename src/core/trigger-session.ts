@@ -1214,10 +1214,11 @@ async function dispatchSessionTurn(
   }
 
   const dryRun = !!req.options?.dryRun;
+  const privateHistoryContext = ownerActor && isDutyTurn(triggerId)
+    ? '<botmux_http_response_mode>该轮已绑定后台会话历史。最终回答仅返回值班人员的窗口，飞书发布由窗口内的按钮单独完成。直接回答本轮问题，不调用发信工具。</botmux_http_response_mode>'
+    : '';
   const promptForSession = (target?: DaemonSession) => {
-    if (ownerActor && isDutyTurn(triggerId)) {
-      return '当前轮是值班人员在会话历史中的私下对话。沿用当前任务的上下文，直接用最终回答回复值班人员。由值班人员通过界面按钮决定是否发布。请勿调用 botmux send 或其他飞书发信工具。\n\n' + req.instruction;
-    }
+    if (privateHistoryContext) return privateHistoryContext + '\n\n' + req.instruction;
     if (hostInstructionOnly) return req.instruction!;
     if (!deps.verifiedUserWebhook && zeroPromptInjectionForBot(larkAppId, undefined, target && sessionPromptInjection(target))) {
       return buildZeroInjectionTriggerPrompt(req);
@@ -1228,11 +1229,11 @@ async function dispatchSessionTurn(
   const topicMessage = buildExternalEventTopicMessage(req, larkAppId);
   const hasExplicitTopicMessage = typeof req.presentation?.topicMessage === 'string'
     && req.presentation.topicMessage.trim().length > 0;
-  const codexAppText = internal?.operatorMessage ?? (hostInstructionOnly ? prompt : buildExternalEventVisibleText(req, larkAppId));
+  const codexAppText = internal?.operatorMessage ?? (privateHistoryContext ? req.instruction! : hostInstructionOnly ? prompt : buildExternalEventVisibleText(req, larkAppId));
   const {
     application: codexAppApplicationContext,
     message: codexAppMessageContext,
-  } = hostInstructionOnly ? { application: '', message: '' } : buildExternalEventCodexAppContexts(req, triggerId);
+  } = hostInstructionOnly ? { application: privateHistoryContext, message: '' } : buildExternalEventCodexAppContexts(req, triggerId);
   const promptPreview = prompt.length > 4000 ? prompt.slice(0, 4000) + '\n...[truncated]' : prompt;
 
   // ── Idempotency (fresh async virtual only — validator guarantees the shape) ──
