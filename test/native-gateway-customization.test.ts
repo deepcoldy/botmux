@@ -203,7 +203,7 @@ describe('every core-side WeCom-tab fragment reaches a WeCom render, and only a 
     ensureSessionWhiteboard(ds);
     const out: string[] = [];
     for (const locale of ['zh', 'en'] as const) {
-      out.push(buildBotmuxSystemPromptText({ locale, botName: 'Bot', botOpenId: 'bot_x', larkAppId: APP, noTransport, hideLocalAddresses: false, cliId: 'claude-code' }));
+      out.push(buildBotmuxSystemPromptText({ locale, botName: 'Bot', botOpenId: 'bot_x', larkAppId: APP, noTransport, cliId: 'claude-code' }));
       for (const cli of ['codex', 'claude-code']) {
         out.push(buildNewTopicCliInput('hello', session.sessionId, cli, undefined, undefined, undefined, [], undefined, { name: 'Bot', openId: 'bot_x' }, locale, undefined,
           { larkAppId: APP, chatId, whiteboardId: ds.session.whiteboardId, larkToolResume: false }).content);
