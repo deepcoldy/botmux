@@ -259,6 +259,11 @@ const extraArgs = options.extraArgs;
 // ran **0 of 994** — caught only by CI, on a green-looking headline. The failure lives
 // inside `runOne`, so nothing short of launching a child can see it.
 const hasOwnTimeout = extraArgs.some(a => a === '--timeout' || a.startsWith('--timeout='));
+// Bun's default `--max-concurrency` is 20, which oversubscribes 2-4 vCPU CI
+// runners that already run 4 test files concurrently (`4 at a time`). Bounding
+// per-file concurrency to 2 keeps `it.concurrent` suites (such as CLI capture
+// tests) bounded without starting extra per-test timeout clocks early.
+const hasOwnMaxConcurrency = extraArgs.some(a => a === '--max-concurrency' || a.startsWith('--max-concurrency='));
 
 // In self-check mode, run the guard for the selectors themselves: it is fast, has no
 // external dependencies, and asserts a real result — so "the runner works" and "the
@@ -512,7 +517,13 @@ for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
 
 function runOne(file) {
   return new Promise(resolve => {
-    const args = ['test', ...(hasOwnTimeout ? [] : [`--timeout=${TEST_TIMEOUT_MS}`]), ...extraArgs, file];
+    const args = [
+      'test',
+      ...(hasOwnTimeout ? [] : [`--timeout=${TEST_TIMEOUT_MS}`]),
+      ...(hasOwnMaxConcurrency ? [] : ['--max-concurrency=2']),
+      ...extraArgs,
+      file,
+    ];
     // Per-child scratch root, used for BOTH tmp and home.
     //
     // TMPDIR: most `tmpdir()` uses in `src/` go through `mkdtemp`, but a few derive
