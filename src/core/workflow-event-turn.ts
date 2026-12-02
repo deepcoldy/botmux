@@ -62,6 +62,17 @@ export function isOwnerActorTurnId(turnId: string | undefined): boolean {
   return turnId?.startsWith('trg_owner_') === true;
 }
 
+/** A host-verified webhook with a credential scoped to this execution. */
+export const WEBHOOK_CREDENTIAL_TURN_PREFIX = 'trg_runas_webhook_';
+
+export function isWebhookCredentialTurn(turnId: string): boolean {
+  return turnId.startsWith(WEBHOOK_CREDENTIAL_TURN_PREFIX);
+}
+
+export function webhookCredentialTurnId(suffix: string): string {
+  return WEBHOOK_CREDENTIAL_TURN_PREFIX + suffix;
+}
+
 /** A trigger turn that runs under a person the host admin named (`runAs`). */
 export function isRunAsTurnId(turnId: string | undefined): boolean {
   return turnId?.startsWith('trg_runas_') === true;

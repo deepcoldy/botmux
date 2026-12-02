@@ -979,7 +979,7 @@ export async function commitRepoSelection(
       // 被 @ 回执的来源记录挂在交给 forkWorker 的同一 turnId 上（turn_terminal 带回的就是它）；
       // raw 冷启动的 turnId 不经 forkWorker，而是在 prompt_ready 随 raw_input 下发，这里不记。
       if (!emptyStart && !pendingRawInput && pendingTurnId) {
-        recordTurnExplicitMention(ds, pendingTurnId, messageMentionsBot(
+        recordTurnExplicitMention(ds, pendingTurnId, ds.pendingInlineMention === true || messageMentionsBot(
           { mentions: ds.pendingMentions },
           ds.larkAppId,
           selfBot.botOpenId,
@@ -1012,6 +1012,7 @@ export async function commitRepoSelection(
       ds.pendingGroupJoinContext = undefined;
       ds.pendingTrustedCaller = undefined;
       ds.pendingAttachments = undefined;
+      ds.pendingInlineMention = undefined;
       ds.pendingMentions = undefined;
       ds.pendingSubstituteTrigger = undefined;
       ds.pendingSender = undefined;
@@ -5804,7 +5805,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           senderOpenId: operatorOpenId,
           senderIsBot: false,
           messageId: cardMessageId ?? `compact-${Date.now()}`,
-          ...(isAcpCompact ? { turnId: `compact-${randomUUID()}` } : {}),
+          // Every click is a distinct execution, even on the same stable card.
+          turnId: `compact-${randomUUID()}`,
           // A chat-scope card's root_id is the chat id, not a message: passing it
           // on would freeze an unreplyable thread target for this turn.
           replyRootId: ds.scope === 'chat' ? undefined : rootId,

@@ -350,9 +350,10 @@ function appDeveloperInstructions(args: Args): string {
 
   const locale = zh ? 'zh' : 'en';
   const formattingGuidance = t('ai.followup.feishu_safe_emphasis', undefined, locale);
-  const localAddressRule = process.env.BOTMUX_HIDE_LOCAL_ADDRESSES === '1'
-    ? t('ai.routing.no_local_addresses', undefined, locale)
-    : '';
+  // #4068: the conditional `ai.routing.no_local_addresses` developer instruction
+  // was removed with the prompt rule; address safety is enforced by deterministic
+  // output sanitization (the BOTMUX_HIDE_LOCAL_ADDRESSES snapshot still drives
+  // the `botmux send`/card sanitizers in env-only sessions).
 
   if (zh) {
     return [
@@ -362,7 +363,6 @@ function appDeveloperInstructions(args: Args): string {
       '需要用户选择时，原生 `request_user_input` 会桥接为飞书问答卡片并等待答复；也可使用 `botmux ask`。不要通过聊天卡片索取密码等秘密。',
       '`botmux history`、`botmux quoted`、`botmux bots` 等 shell helper 仍然可用；需要读取飞书上下文时可以调用。',
       formattingGuidance,
-      localAddressRule,
       args.browserFamily
         ? '当 `botmux_browser` 工具存在时，Chrome/Edge 操作必须使用该工具；不要寻找或回退到 `node_repl`、Playwright 服务或其它浏览器控制面。'
         : '',
@@ -378,7 +378,6 @@ function appDeveloperInstructions(args: Args): string {
     'Native request_user_input questions are bridged to Lark ask cards and wait for a human answer; botmux ask is also available. Do not request secrets through chat cards.',
     '`botmux history`, `botmux quoted`, and `botmux bots` remain available as shell helpers when you need Lark context.',
     formattingGuidance,
-    localAddressRule,
     args.browserFamily
       ? 'When the `botmux_browser` tool is present, use it for Chrome/Edge operations. Do not look for or fall back to node_repl, standalone Playwright, or another browser-control surface.'
       : '',
