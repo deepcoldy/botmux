@@ -330,6 +330,32 @@ describe('sanitizeObserveTerminalTail: secret masking', () => {
     expect(out).not.toContain('duplicate-secret-value');
   });
 
+  it('does not let an ineligible generic variable occupy a shared value before a sensitive one', () => {
+    // R6 P2-2: dedup used to run before eligibility filtering, so insertion
+    // order could skip the sensitive MY_PASSWORD needle for value `flag`.
+    const out = sanitizeObserveTerminalTail('the flag value here', 5, {
+      env: { GENERIC: 'flag', MY_PASSWORD: 'flag' },
+    }).join('\n');
+    expect(out).not.toContain('flag');
+  });
+
+  it('fails closed with a full redaction when the span budget is exhausted', () => {
+    // R6 P2-1: hitting the span cap must not return uncollected secret matches.
+    const text = 'secr '.repeat(110_000);
+    const out = sanitizeObserveTerminalTail(text, 5, { env: { API_KEY: 'secr' } }).join('\n');
+    expect(out).toBe('[REDACTED]');
+    expect(out).not.toContain('secr');
+  });
+
+  it('extends the prefix backstop along the real env suffix including punctuation', () => {
+    // R6 P2-3: a generic extension class stopped at `~` and leaked the suffix;
+    // the code-driven continuation follows the actual env value.
+    const secret = `${'a'.repeat(1024)}~tail-secret`;
+    const out = sanitizeObserveTerminalTail(secret, 5, { env: { API_KEY: secret } }).join('\n');
+    expect(out).not.toContain('tail-secret');
+    expect(out).not.toContain('~');
+  });
+
   it('masks a token-shape secret the terminal wrapped onto the next row', () => {
     const raw = ['row above', 'token ghp_0123456789abcd', 'efGHJKL99887766zz', 'row below'].join('\n');
     const out = sanitizeObserveTerminalTail(raw, 10).join('\n');

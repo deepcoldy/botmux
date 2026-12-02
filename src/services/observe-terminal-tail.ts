@@ -65,13 +65,9 @@ const ENV_WRAP_NEEDLE_MAX = 256;
 const ENV_WRAP_PREFIX_CAP = 20_000;
 /** Hard cap on collected redaction spans per sanitize call: duplicate needles
  *  × repeated matches must not be able to allocate hundreds of millions of
- *  span objects (worker blocking/OOM). Legitimate captures never approach it. */
+ *  span objects (worker blocking/OOM). When the cap is hit collection stops and
+ *  the sanitizer fails closed by redacting the whole capture. */
 const MAX_COLLECTED_SPANS = 100_000;
-/** Cap on matches collected from any single regex/needle. */
-const MAX_MATCHES_PER_PATTERN = 20_000;
-/** Prefix backstop extension only consumes token characters, so adjacent
- *  diagnostic punctuation (e.g. `,permission_denied`) is not swallowed. */
-const PREFIX_EXTENSION_RE = '[A-Za-z0-9_+/=.-]*';
 
 const REDACTED = '[REDACTED]';
 const REDACTED_PEM = '[REDACTED-PEM]';
@@ -202,34 +198,33 @@ function applyLongestWinsRedactions(text: string, spans: readonly RedactionSpan[
       groups.push({ start: span.start, end: span.end, marker: span.marker, maxLen: len });
     }
   }
-  let out = text;
-  for (let i = groups.length - 1; i >= 0; i -= 1) {
-    const group = groups[i]!;
-    out = out.slice(0, group.start) + group.marker + out.slice(group.end);
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const group of groups) {
+    parts.push(text.slice(cursor, group.start), group.marker);
+    cursor = group.end;
   }
-  return out;
+  parts.push(text.slice(cursor));
+  return parts.join('');
 }
 
 interface EnvNeedles {
   /** Values that fit the needle cap: matched literally. */
   exact: string[];
-  /** Full values longer than the cap: matched literally as a whole so internal
-   *  spaces/newlines are covered (the prefix-only regex stopped at the first
-   *  whitespace and leaked the remainder of a long secret). */
+  /** Full values longer than the cap: matched literally as a whole; the
+   *  prefix backstop for truncated captures is derived from these. */
   long: string[];
-  /** Prefixes of values longer than the cap: a backstop for captures that cut
-   *  the secret mid-value; the regex extends over the rest of the token. */
-  prefix: string[];
 }
 
 /** Build the bounded list of env-value mask needles. Pure and deterministic. */
 function envNeedles(env: Record<string, string | undefined> | undefined): EnvNeedles {
-  const needles: EnvNeedles = { exact: [], long: [], prefix: [] };
+  const needles: EnvNeedles = { exact: [], long: [] };
   if (!env) return needles;
   let count = 0;
-  // Identical values from differently-named variables must become one needle:
-  // otherwise the same matches are collected once per duplicate needle and
-  // span count grows as needleCount × matchCount.
+  // Dedup only values that actually become needles (after eligibility
+  // filters): an ineligible entry (e.g. a short generic value) must not occupy
+  // the value and skip a later sensitive-named variable carrying the same
+  // value (insertion-order dependent leak).
   const seenValues = new Set<string>();
   for (const [name, raw] of Object.entries(env)) {
     if (count >= ENV_NEEDLE_MAX_COUNT) break;
@@ -238,8 +233,6 @@ function envNeedles(env: Record<string, string | undefined> | undefined): EnvNee
     // (CRLF/CR -> LF), otherwise a CRLF env needle cannot match the
     // LF-normalized capture and leaks its second line.
     const value = raw.trim().replace(/\r\n?/g, '\n');
-    if (seenValues.has(value)) continue;
-    seenValues.add(value);
     const sensitive = SENSITIVE_NAME_RE.test(name);
     if (!sensitive && STRUCTURAL_ENV_NAMES.has(name)) continue;
     const minLen = sensitive ? ENV_NEEDLE_SENSITIVE_MIN_LEN : ENV_NEEDLE_GENERIC_MIN_LEN;
@@ -247,19 +240,48 @@ function envNeedles(env: Record<string, string | undefined> | undefined): EnvNee
     // Generic needles must contain a letter: pure numbers/flags/symbols are
     // too likely to be ordinary output.
     if (!sensitive && !/[A-Za-z]/.test(value)) continue;
+    if (seenValues.has(value)) continue;
+    seenValues.add(value);
     count += 1;
-    if (value.length > ENV_NEEDLE_MAX_LEN) {
-      needles.long.push(value);
-      needles.prefix.push(value.slice(0, ENV_NEEDLE_MAX_LEN));
-    } else {
-      needles.exact.push(value);
-    }
+    if (value.length > ENV_NEEDLE_MAX_LEN) needles.long.push(value);
+    else needles.exact.push(value);
   }
   // Longest first so a compound value never leaves its longer prefix exposed.
   needles.exact.sort((a, b) => b.length - a.length);
   needles.long.sort((a, b) => b.length - a.length);
-  needles.prefix.sort((a, b) => b.length - a.length);
   return needles;
+}
+
+/**
+ * Prefix backstop for over-cap env values in captures that truncate the
+ * secret: match the known first {@link ENV_NEEDLE_MAX_LEN} chars and extend
+ * the span over characters that actually continue the SAME env value (the
+ * real suffix, including `~`, `.` or other punctuation), stopping at the first
+ * divergence so adjacent diagnostic text (e.g. `,permission_denied`) is
+ * preserved. This replaces a generic `\S*`/character-class extension that
+ * either leaked suffix chars outside its class or swallowed neighboring
+ * diagnostics.
+ */
+function collectPrefixBackstopSpans(
+  text: string,
+  longValues: readonly string[],
+  addSpan: (span: RedactionSpan) => void,
+): void {
+  for (const value of longValues) {
+    const prefix = value.slice(0, ENV_NEEDLE_MAX_LEN);
+    if (prefix.length < ENV_NEEDLE_MAX_LEN) continue;
+    let from = 0;
+    while (from <= text.length - prefix.length) {
+      const at = text.indexOf(prefix, from);
+      if (at === -1) break;
+      let end = at + prefix.length;
+      while (end < text.length && end - at < value.length && text[end] === value[end - at]) {
+        end += 1;
+      }
+      addSpan({ start: at, end, marker: REDACTED });
+      from = at + prefix.length;
+    }
+  }
 }
 
 /**
@@ -373,18 +395,19 @@ export function sanitizeObserveTerminalTail(
     const needles = envNeedles(opts?.env);
     const spans: RedactionSpan[] = [];
     let spanCount = 0;
+    let budgetExceeded = false;
     const addSpan = (span: RedactionSpan): void => {
-      if (spanCount < MAX_COLLECTED_SPANS) {
-        spans.push(span);
-        spanCount += 1;
+      if (spanCount >= MAX_COLLECTED_SPANS) {
+        // Collection is bounded; the caller fails closed by redacting all.
+        budgetExceeded = true;
+        return;
       }
+      spans.push(span);
+      spanCount += 1;
     };
     const addRegexSpans = (re: RegExp, marker: string, secretGroup?: number): void => {
       re.lastIndex = 0;
-      let matches = 0;
       for (const match of clean.matchAll(re)) {
-        if (matches >= MAX_MATCHES_PER_PATTERN || spanCount >= MAX_COLLECTED_SPANS) break;
-        matches += 1;
         const base = match.index ?? 0;
         if (secretGroup !== undefined && match[secretGroup] !== undefined) {
           // Rules that keep a label/prefix (`NAME=`, `scheme://user:`) only
@@ -408,6 +431,7 @@ export function sanitizeObserveTerminalTail(
       pemClosedSpans.push(span);
       addSpan(span);
     }
+    const closedBeginStarts = new Set(pemClosedSpans.map(s => s.start));
     // The greedy unterminated regex (`...[\s\S]*$`) yields only one match from
     // the FIRST begin (it consumes to EOF), which may belong to a closed block.
     // Instead scan every PEM begin marker, skip those inside closed spans, and
@@ -419,7 +443,7 @@ export function sanitizeObserveTerminalTail(
     let firstUnclosedPemStart = -1;
     for (const match of clean.matchAll(pemBeginRe)) {
       const base = match.index ?? 0;
-      if (pemClosedSpans.some(s => base >= s.start && base < s.end)) continue;
+      if (closedBeginStarts.has(base)) continue;
       if (firstUnclosedPemStart === -1) firstUnclosedPemStart = base;
     }
     if (firstUnclosedPemStart !== -1) {
@@ -435,18 +459,21 @@ export function sanitizeObserveTerminalTail(
     for (const needle of needles.long) {
       addRegexSpans(new RegExp(escapeRegExp(needle), 'g'), REDACTED);
     }
-    for (const prefix of needles.prefix) {
-      // Token-char continuation only: a truncated long secret's tail is covered
-      // while adjacent diagnostic punctuation (e.g. `,permission_denied`) is
-      // not swallowed. Complete long values are already exact spans above.
-      addRegexSpans(new RegExp(`${escapeRegExp(prefix)}${PREFIX_EXTENSION_RE}`, 'g'), REDACTED);
-    }
+    // Prefix backstop for truncated over-cap values, extended along the real
+    // env value suffix rather than a generic character class.
+    collectPrefixBackstopSpans(clean, needles.long, addSpan);
     // Cross-line hard wraps of short env secrets derive fragment spans from the
     // original text here, so the longest-wins merge beats a short overlapping
     // env needle that would otherwise destroy the reconstruction prefix.
     collectWrappedEnvSpans(clean, needles.exact, addSpan);
 
-    clean = applyLongestWinsRedactions(clean, spans);
+    if (budgetExceeded) {
+      // Span budget exhausted: some matches were not collected. Fail closed by
+      // redacting the whole capture rather than returning unmasked secret spans.
+      clean = REDACTED;
+    } else {
+      clean = applyLongestWinsRedactions(clean, spans);
+    }
 
     // Reuse failure-diagnostic masking for wrapped values, quoted credentials,
     // and signed URL query strings. It chains wrapped rows only for its own
