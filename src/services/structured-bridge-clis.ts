@@ -154,12 +154,13 @@ export function supportsZeroPromptStructuredBridge(cliId: string | undefined): b
 }
 
 /** Automatic final replies for ordinary bot-spawned CLI sessions. Claude uses
- * its own transcript bridge; the remaining drivers share the structured one.
+ * its own transcript bridge; qodercli delivers finals directly over its OSC 777
+ * `final` control channel; the remaining drivers share the structured one.
  * This predicate governs opting into `replyDelivery: transcript`. Antigravity
  * keeps its ordinary send mode and can harvest a missing reply via the
  * runtime fallback in turn-terminal-capability.ts. */
 export function supportsTranscriptReplyDelivery(cliId: string | undefined): boolean {
-  return cliId === 'claude-code' || (!!cliId && ALWAYS_SET.has(cliId));
+  return cliId === 'claude-code' || cliId === 'qodercli' || (!!cliId && ALWAYS_SET.has(cliId));
 }
 
 /** Daemon adopt path — forward transcript bind fields. */
