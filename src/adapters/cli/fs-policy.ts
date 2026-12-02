@@ -70,6 +70,9 @@ export interface FsPolicy {
   finalDenyPaths?: string[];
   /** Narrow read-only exceptions emitted after denyRegexes (macOS gateway socket). */
   finalReadOnlyPaths?: string[];
+  /** Trusted native-capability files re-opened read-only AFTER finalDenyPaths.
+   *  Used only for exact, daemon-computed paths; never populated from user grants. */
+  finalReadOnlyCarvePaths?: string[];
   /** No-transport turns: caller-supplied allow paths (extraWrite / readonlyRoots /
    *  user RW+RO) that fell inside a Feishu-authority root and were dropped before
    *  merge (fail-closed). Empty/absent otherwise. The worker LOGS these so a
@@ -85,6 +88,32 @@ export interface FsPolicyUserPaths {
   readWrite?: readonly string[];
   readOnly?: readonly string[];
   deny?: readonly string[];
+}
+
+export interface HostBytedcliMaskOptions {
+  /** Govern ByteCloud (`bytedcli`, `codebase`, `bitscli` / `bits-cli`). */
+  bytecloud?: boolean;
+  /** Govern Meego (`bytedcli meego`). */
+  meego?: boolean;
+  /** Extra canonical equivalents of `<home>/.local/share/bytedcli/data`
+   *  (notably its symlink target). */
+  extraPaths?: readonly string[];
+  /** Extra canonical HOME roots (host `BYTEDCLI_HOME`) carrying the same
+   *  `.local/share/bytedcli/data` + `.meegle` layout. */
+  homePaths?: readonly string[];
+  /** Extra canonical ByteCloud config roots (`BYTEDCLI_CONFIG_DIR`). */
+  configPaths?: readonly string[];
+}
+
+export interface HostBytedcliCredentialMask {
+  /** Mandatory credential denies. ByteCloud uses the data root as a ceiling so
+   *  host/site-suffixed JWT files created later cannot escape the mask. */
+  denyPaths: string[];
+  /** Exact native-Meego files allowed below a ByteCloud data-root deny.
+   *  Empty when Meego is governed (no native exception is then safe). */
+  nativeReadOnlyPaths: string[];
+  /** Data-root aliases used to validate native symlink targets. */
+  nativeReadOnlyRoots: string[];
 }
 
 export interface FsPolicyContext {
@@ -246,6 +275,16 @@ export interface FsPolicyContext {
    *  whenever LARKSUITE_CLI_DATA_DIR is unset/relative — the common case — and still
    *  protective otherwise). Ignored on darwin. */
   larkCliLinuxStore?: string;
+  /** Mask host owner's bytedcli / ByteCloud / Meego credential stores (notably
+   *  `~/.local/share/bytedcli/data`, which is otherwise exposed read-only via
+   *  `commonHomeBaseline`'s `ro(~/.local/share)` on both Linux and macOS) when
+   *  `triggerUserAuth` governs `bytecloud` and/or `meego`. Wrapped trigger-user
+   *  calls use their own per-session scratch `$HOME` or host broker and never
+   *  read the host directory. Absent / false leaves host paths untouched. */
+  maskHostBytedcliCredentials?: boolean | HostBytedcliMaskOptions;
+  /** Worker-resolved existing native paths whose realpath stays on an approved
+   *  data-root alias. Pure policy tests may omit this to use lexical candidates. */
+  hostBytedcliNativeReadOnlyPaths?: readonly string[];
 }
 
 /** Normalize: require absolute, collapse `//` and `/./`, strip trailing slashes,
@@ -612,6 +651,162 @@ export function cleanPosixAbsPath(p: string): string | null {
     out.push(seg);
   }
   return '/' + out.join('/');
+}
+
+/**
+ * Meego-owned state below bytedcli's shared data directory. The default and
+ * `dcar` spellings are the only tenants accepted by botmux's governed wrapper.
+ * Login-challenge directories are Meego-owned as a whole. Shared non-secret
+ * metadata is handled separately below.
+ */
+const HOST_MEEGO_DATA_RELATIVE_PATHS = [
+  'meego_config.json',
+  'meego_auth.json',
+  'meego_auth.dcar.json',
+  'meego_mcp_token.json',
+  'meego_mcp_client.json',
+  'meego_session.json',
+  'meego_session.dcar.json',
+  'meego_project_keys.json',
+  'meego_project_keys.dcar.json',
+  'meego_login_challenges',
+  'feishu_login_challenges',
+  'feishu_session.json',
+] as const;
+
+// Native Meego additionally needs this shared, non-credential username/uid
+// cache. It is NOT a Meego-owned secret: Meego-only governance must leave it
+// readable for native ByteCloud too. Both capabilities governed seals it with
+// the data root because no native consumer remains.
+const HOST_NATIVE_MEEGO_DATA_RELATIVE_PATHS = [
+  ...HOST_MEEGO_DATA_RELATIVE_PATHS,
+  'userinfo.json',
+] as const;
+
+/**
+ * Compute the host credential boundary for bytedcli's SHARED data directory.
+ *
+ * ByteCloud SSO/JWT files include open-ended host/site suffixes (`jwt.<host>.json`,
+ * `jwt_override.<host>.json`, …). A static filename list would silently expose a
+ * credential created after spawn, so a governed ByteCloud keeps the whole data
+ * root as a mandatory deny ceiling. When Meego is native, ONLY the exact
+ * Meego-owned paths above are re-opened read-only; no ByteCloud path or unknown
+ * future file is carved back out. When Meego alone is governed there is no data
+ * root deny at all: its own subpaths are denied and every ByteCloud-native file
+ * (including dynamic JWT names) keeps the previous readable behaviour.
+ *
+ * `userinfo.json` is the one intentional shared non-secret exception. In
+ * contrast `sso_session*.json` stays behind the ByteCloud ceiling and
+ * `feishu_session.json` is Meego's GoAPI cookie session, not a shared file.
+ */
+export function hostBytedcliCredentialMask(
+  homeDir: string,
+  mask: boolean | HostBytedcliMaskOptions | undefined,
+): HostBytedcliCredentialMask {
+  const empty = { denyPaths: [], nativeReadOnlyPaths: [], nativeReadOnlyRoots: [] };
+  if (!mask) return empty;
+  const bytecloud = mask === true || mask.bytecloud === true;
+  const meego = mask === true || mask.meego === true;
+  if (!bytecloud && !meego) return empty;
+  const home = normalizeFsPath(homeDir);
+  if (!home) return empty;
+  const options = typeof mask === 'object' ? mask : {};
+  const safeAliases = (values: readonly string[] | undefined): string[] => (values ?? [])
+    .map(normalizeFsPath)
+    .filter((p): p is string => !!p && p !== '/' && p !== home && !coversPath(p, home));
+  const homes = [...new Set([home, ...safeAliases(options.homePaths)])];
+  const dataRoots = [...new Set([
+    ...homes.map(h => `${h}/.local/share/bytedcli/data`),
+    ...safeAliases(options.extraPaths),
+  ])];
+  const configRoots = [...new Set([
+    ...homes.map(h => `${h}/.config/bytedcli`),
+    ...safeAliases(options.configPaths),
+  ])];
+  const deny = new Set<string>();
+  if (bytecloud) {
+    for (const root of dataRoots) deny.add(root);
+    for (const root of configRoots) deny.add(root);
+    for (const h of homes) {
+      deny.add(`${h}/.config/codebase`);
+      deny.add(`${h}/.codebase`);
+      deny.add(`${h}/.bits`);
+      deny.add(`${h}/.bits-cli`);
+      deny.add(`${h}/.config/bitscli`);
+    }
+  } else if (meego) {
+    for (const root of dataRoots) {
+      for (const rel of HOST_MEEGO_DATA_RELATIVE_PATHS) deny.add(`${root}/${rel}`);
+    }
+  }
+  if (meego) for (const h of homes) deny.add(`${h}/.meegle`);
+  const nativeReadOnlyRoots = bytecloud && !meego ? dataRoots : [];
+  const nativeReadOnlyPaths = nativeReadOnlyRoots.flatMap(root =>
+    HOST_NATIVE_MEEGO_DATA_RELATIVE_PATHS.map(rel => `${root}/${rel}`));
+  return { denyPaths: [...deny], nativeReadOnlyPaths, nativeReadOnlyRoots };
+}
+
+/** Back-compatible deny-only projection used by the scratch/macOS channels. */
+export function hostBytedcliCredentialPaths(
+  homeDir: string,
+  mask: boolean | HostBytedcliMaskOptions | undefined,
+): string[] {
+  return hostBytedcliCredentialMask(homeDir, mask).denyPaths;
+}
+
+/**
+ * Keep native carves below the feature's OWN deny roots, but never below any
+ * other denied ancestor. Callers canonicalize all three inputs together first.
+ */
+export function hostBytedcliNativeCarvesForDenyPaths(
+  nativePaths: readonly string[],
+  ownDenyPaths: readonly string[],
+  allDenyPaths: readonly string[],
+): string[] {
+  const own = new Set(ownDenyPaths.map(normalizeFsPath).filter((p): p is string => !!p));
+  return [...new Set(nativePaths.map(normalizeFsPath).filter((p): p is string => !!p))]
+    .filter(path => !allDenyPaths.some(deny => {
+      const normalized = normalizeFsPath(deny);
+      return normalized && !own.has(normalized) && coversPath(normalized, path);
+    }));
+}
+
+/**
+ * Resolve native exceptions without allowing a planted file symlink to turn a
+ * Meego carve into a ByteCloud-secret bind. A candidate is accepted only when
+ * its realpath equals the same relative file below a CANONICAL approved data
+ * root. Both the lexical candidate and its validated realpath are returned so
+ * symlinked data roots keep working in bwrap and the macOS clone-home mirror.
+ */
+export function existingHostBytedcliNativeReadOnlyPaths(
+  homeDir: string,
+  mask: boolean | HostBytedcliMaskOptions | undefined,
+  io: {
+    canonicalRoot: (path: string) => string;
+    existingRealpath: (path: string) => string | undefined;
+  },
+): string[] {
+  const plan = hostBytedcliCredentialMask(homeDir, mask);
+  if (!plan.nativeReadOnlyPaths.length) return [];
+  const expected = new Set<string>();
+  for (const root of plan.nativeReadOnlyRoots) {
+    try {
+      const canonical = normalizeFsPath(io.canonicalRoot(root));
+      if (!canonical) continue;
+      for (const rel of HOST_NATIVE_MEEGO_DATA_RELATIVE_PATHS) expected.add(`${canonical}/${rel}`);
+    } catch { /* an unresolvable root cannot safely authorize native files */ }
+  }
+  const out = new Set<string>();
+  for (const candidate of plan.nativeReadOnlyPaths) {
+    try {
+      const real = normalizeFsPath(io.existingRealpath(candidate) ?? '');
+      if (real && expected.has(real)) {
+        out.add(candidate);
+        out.add(real);
+      }
+    } catch { /* absent or unsafe: no carve */ }
+  }
+  return [...out];
 }
 
 /**
@@ -1213,6 +1408,26 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     }
   }
 
+  // Host bytedcli / ByteCloud / Meego credential stores. A governed ByteCloud
+  // seals the shared data root to cover dynamic SSO/JWT filenames. Exact native
+  // Meego files are the ONLY deeper read-only exceptions; a governed Meego has
+  // no exception. Meego-only governance denies its own files without touching
+  // native ByteCloud's data/config trees.
+  const hostBytedcliMask = hostBytedcliCredentialMask(ctx.homeDir, ctx.maskHostBytedcliCredentials);
+  const maskedHostBytedcliRoots = hostBytedcliMask.denyPaths;
+  const nativeHostBytedcliCandidates = new Set(hostBytedcliMask.nativeReadOnlyPaths);
+  const nativeHostBytedcliPaths = ctx.bytedcliBrokerEnabled ? [] : [...new Set(
+    (ctx.hostBytedcliNativeReadOnlyPaths ?? hostBytedcliMask.nativeReadOnlyPaths)
+      .map(normalizeFsPath)
+      .filter((p): p is string => !!p && nativeHostBytedcliCandidates.has(p)),
+  )];
+  if (maskedHostBytedcliRoots.length) {
+    push(maskedHostBytedcliRoots, 'deny', 'mandatory');
+  }
+  if (nativeHostBytedcliPaths.length) {
+    push(nativeHostBytedcliPaths, 'readOnly', 'mandatory');
+  }
+
   // User config — highest precedence.
   // User config — highest precedence, but readWrite/readOnly grants are
   // FAIL-CLOSED against the authority roots for a no-transport turn (a hostile
@@ -1289,9 +1504,9 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     .filter((normalized): normalized is string => {
       if (!normalized || insideHostOnlyRoot(normalized) || outsideAssistantAllowedRoots(normalized)) return false;
       // This final pass runs after ordinary rules. A service-credential exception
-      // under a withheld lark-cli store would otherwise re-open the exact key the
-      // mandatory ceiling just denied.
-      return ![...withheldLarkStores].some(root => coversPath(root, normalized));
+      // under a withheld lark-cli store or masked host bytedcli store would
+      // otherwise re-open the exact credential the mandatory ceiling just denied.
+      return ![...withheldLarkStores, ...maskedHostBytedcliRoots].some(root => coversPath(root, normalized));
     }))];
 
   // No-Lark-transport HOST-AUTHORITY denies + minimal carve-out (codex escalation
@@ -1347,12 +1562,30 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
   // Cap that ancestor too; explicit unrelated sibling grants remain writable.
   const protectedAncestors = [...readonlyCeilings, ...(ctx.protectedDenyPaths ?? []).map(path => normalizeFsPath(path)!)];
   push(readonlyCeilings, 'readOnly', 'mandatory');
+  // A native exception may pierce ONLY this feature's own bytedcli data mask.
+  // It must never re-open another daemon/user authority boundary reached via a
+  // custom BYTEDCLI_HOME or data-root alias.
+  const nativeForbiddenRoots = [
+    ...withheldLarkStores,
+    ...hostOnlyRoots,
+    ...botmuxRoots,
+    ...authorityRoots,
+    ...narrowedBotmuxDenies,
+    ...(ctx.mandatoryDenyPaths ?? []),
+    ...(ctx.userPaths?.deny ?? []),
+    ...(ctx.protectedDenyPaths ?? []),
+    ...(ctx.botmuxInstallRootMaskPaths ?? []),
+  ].map(normalizeFsPath).filter((p): p is string => !!p);
+  const effectiveNativeHostBytedcliPaths = nativeHostBytedcliPaths.filter(path =>
+    !nativeForbiddenRoots.some(root => coversPath(root, path)));
+  const nativeHostBytedcliPathSet = new Set(effectiveNativeHostBytedcliPaths);
   const rules = mergeFsRules(candidates.map(rule => rule.access === 'readWrite'
     && (readonlyCeilings.some(root => coversPath(root, rule.path))
       || protectedAncestors.some(root => coversPath(rule.path, root)))
     ? { ...rule, access: 'readOnly' as const } : rule)).filter(rule =>
     rule.access === 'deny'
-    || ![...withheldLarkStores, ...hostOnlyRoots].some(root => coversPath(root, rule.path)));
+    || ![...withheldLarkStores, ...hostOnlyRoots, ...maskedHostBytedcliRoots].some(root =>
+      coversPath(root, rule.path) && !nativeHostBytedcliPathSet.has(rule.path)));
 
   // Post-merge self-check for the loaded bots-config (codex P1). Being inside a
   // frozen authority root is necessary but NOT sufficient: this is a white-in-black
@@ -1403,6 +1636,7 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     // when the ordinary rules exclude them.
     finalDenyPaths: [...new Set([
       ...hostOnlyRoots,
+      ...maskedHostBytedcliRoots,
       ...(sealLarkKeyStore ? [
         ...withheldLarkStores,
         ...(ctx.assistantMode ? [
@@ -1417,6 +1651,7 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
       .map(normalizeFsPath)
       .filter((p): p is string => p !== null))],
     finalReadOnlyPaths,
+    finalReadOnlyCarvePaths: effectiveNativeHostBytedcliPaths,
     suppressedAuthorityPaths: suppressedAuthorityPaths.length
       ? [...new Set(suppressedAuthorityPaths)].sort()
       : undefined,
@@ -1537,6 +1772,12 @@ export function compileToSeatbelt(policy: FsPolicy): string {
   // re-open every secret in a withheld store, even exact mandatory denies.
   for (const path of policy.finalDenyPaths ?? []) {
     lines.push(`(deny file-read* (subpath "${escSb(path)}"))`);
+    lines.push(`(deny file-write* (subpath "${escSb(path)}"))`);
+  }
+  // Exact native-capability exceptions come last so a data-root final deny
+  // cannot hide them. This list is daemon-derived; user grants never reach it.
+  for (const path of policy.finalReadOnlyCarvePaths ?? []) {
+    lines.push(`(allow file-read* (subpath "${escSb(path)}"))`);
     lines.push(`(deny file-write* (subpath "${escSb(path)}"))`);
   }
   for (const p of policy.pinnedDirs ?? []) lines.push(`(deny file-write-unlink (literal "${escSb(p)}"))`);

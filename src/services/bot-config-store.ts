@@ -66,12 +66,18 @@ import { notifyFoldBackgroundUpdatesChanged } from './fold-background-updates-ch
 import {
   cliModelMayKeepReasoningEffort,
   cliModelSupportsReasoningEffort,
+  isBackendVariantCliId,
   isCodexReasoningCliId,
   isCodexReasoningEffort,
   isConfigurableReasoningCliId,
   reasoningEffortsForCliModel,
   type ReasoningCatalog,
 } from './codex-reasoning-effort.js';
+import {
+  formatClearedRemoteRunnerOptions,
+  unsupportedRemoteRunnerModelOptions,
+  type RemoteRunnerModelOptions,
+} from './remote-runner-model-options.js';
 import { loadBotCodexReasoningCatalog } from './codex-bot-reasoning-catalog.js';
 import { isCodexServiceTier, isCodexServiceTierCliId } from './codex-service-tier.js';
 import { validateCodexServiceTier } from './codex-service-tier-catalog.js';
@@ -140,6 +146,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'codexRpcInput', configKey: 'codexRpcInput', kind: 'boolean', effect: 'next-session', clearable: true, hint: 'Codex/TraeX RPC 输入 on|off；off 显式使用终端输入，unset 跟随全局；Auto 启用时自动使用终端输入' },
   { key: 'archiveCodex', configKey: 'archiveCodex', kind: 'boolean', effect: 'immediate', clearable: true, hint: '关闭/清理会话时同步归档原生 Codex on|off；unset 继承全局 sessionCleanup.archiveCodex；不影响已有归档的恢复和标题同步' },
   { key: 'reasoningEffort', configKey: 'reasoningEffort', kind: 'enum', effect: 'next-session', clearable: true, enumValues: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], hint: '支持的 CLI 上新会话默认思考强度 low|medium|high|xhigh|max|ultra；unset 回 CLI 默认' },
+  { key: 'modelBackendVariant', configKey: 'modelBackendVariant', kind: 'enum', effect: 'next-session', clearable: true, enumValues: ['standard', 'max'], hint: '支持的 CLI / Remote Runner 新会话后端档位 standard|max；模型不支持的档位会被拒绝，改模型时自动清掉；unset 跟随默认' },
   { key: 'serviceTier', configKey: 'serviceTier', kind: 'enum', effect: 'next-session', clearable: true, enumValues: ['default', 'priority', 'ultrafast'], hint: 'Codex 新会话速度档位 default|priority|ultrafast；default 显式覆盖原生加速配置；unset 回 Codex 原生配置' },
   { key: 'cli', configKey: 'cliId', kind: 'cli', effect: 'next-session', clearable: false, hint: 'CLI 适配器（序号 1-16 或 id，如 claude-code）' },
   { key: 'launchShell', configKey: 'launchShell', kind: 'string', effect: 'next-session', clearable: true, hint: '启动 CLI 用的 shell（zsh|bash|fish|sh 或绝对路径），覆盖 $SHELL；用于 .bashrc/.zshrc 里 exec 切到别的 shell 导致会话起不来的场景；fish 用户把 PATH/nvm 放进 ~/.config/fish/config.fish，无需回填 bash/zsh；unset 回 $SHELL' },
@@ -353,7 +360,7 @@ export function getConfigSnapshot(larkAppId: string): {
 }
 
 export type ApplyFieldResult =
-  | { ok: true; oldText: string; newText: string; effect: ConfigEffect }
+  | { ok: true; oldText: string; newText: string; effect: ConfigEffect; cleared?: RemoteRunnerModelOptions }
   | { ok: false; reason: 'bot_not_registered' | 'bot_not_in_config' | string };
 
 // 展示名热更新钩子：daemon 启动时注册。displayName 落盘后立即刷新 dashboard
@@ -601,7 +608,9 @@ async function applyConfigFieldInternal(
     });
   }
 
+  let clearedRemoteOptions: RemoteRunnerModelOptions = {};
   const r = await rmwBotEntry<string | null>(larkAppId, (entry) => {
+    clearedRemoteOptions = {};
     // Snapshot for the pane-argv budget check on env / envUnset below (the
     // callback mutates `entry` in place before the generic write branch).
     const prevEnvLayer = spec.configKey === 'env' || spec.configKey === 'envUnset'
@@ -696,6 +705,32 @@ async function applyConfigFieldInternal(
           : cliModelMayKeepReasoningEffort(nextCliId, nextModel, nextReasoningEffort))) {
       return { write: false, result: 'reasoning_effort_not_supported_by_model' };
     }
+    const currentModelBackendVariant = entry.modelBackendVariant === 'standard' || entry.modelBackendVariant === 'max'
+      ? entry.modelBackendVariant
+      : undefined;
+    const nextModelBackendVariant = spec.configKey === 'modelBackendVariant'
+      ? effective === 'standard' || effective === 'max' ? effective : undefined
+      : currentModelBackendVariant;
+    if (spec.configKey === 'modelBackendVariant' && effective !== null
+        && (!nextModelBackendVariant || !isBackendVariantCliId(nextCliId))) {
+      return { write: false, result: 'model_backend_variant_not_supported' };
+    }
+    // Validate Remote Runner model options against the deployment model catalog:
+    // reject explicitly requested unsupported values, and auto-clear inherited
+    // values that became unsupported after switching models.
+    if (nextCliId === 'remote-runner') {
+      const unsupported = unsupportedRemoteRunnerModelOptions(nextModel, {
+        modelBackendVariant: nextModelBackendVariant,
+        reasoningEffort: nextReasoningEffort,
+      });
+      if (spec.configKey === 'modelBackendVariant' && unsupported.modelBackendVariant) {
+        return { write: false, result: 'model_backend_variant_not_supported_by_model' };
+      }
+      if (spec.configKey === 'reasoningEffort' && unsupported.reasoningEffort) {
+        return { write: false, result: 'reasoning_effort_not_supported_by_model' };
+      }
+      clearedRemoteOptions = unsupported;
+    }
     const currentServiceTier = isCodexServiceTier(entry.serviceTier)
       ? entry.serviceTier
       : undefined;
@@ -772,6 +807,11 @@ async function applyConfigFieldInternal(
     if (spec.configKey === 'cliId' && !isCodexServiceTierCliId(nextCliId)) {
       delete entry.serviceTier;
     }
+    if (spec.configKey === 'cliId' && !isBackendVariantCliId(nextCliId)) {
+      delete entry.modelBackendVariant;
+    }
+    if (clearedRemoteOptions.modelBackendVariant) delete entry.modelBackendVariant;
+    if (clearedRemoteOptions.reasoningEffort) delete entry.reasoningEffort;
     // Legacy /botconfig env / envUnset writes share the retained layer budget.
     // Private pane-launch files removed the old deterministic tmux failure, but
     // keep shrinking (including clear) allowed so an already-oversized legacy
@@ -817,6 +857,12 @@ async function applyConfigFieldInternal(
   if (spec.configKey === 'cliId' && !isCodexServiceTierCliId(bot.config.cliId)) {
     bot.config.serviceTier = undefined;
   }
+  if (spec.configKey === 'cliId' && !isBackendVariantCliId(bot.config.cliId)) {
+    bot.config.modelBackendVariant = undefined;
+  }
+  if (clearedRemoteOptions.modelBackendVariant) bot.config.modelBackendVariant = undefined;
+  if (clearedRemoteOptions.reasoningEffort) bot.config.reasoningEffort = undefined;
+  const cleared = formatClearedRemoteRunnerOptions(clearedRemoteOptions) ? clearedRemoteOptions : undefined;
   const newText = spec.kind === 'cli'
     ? selectionKeyForBot(bot.config.cliId, bot.config.wrapperCli, bot.config.cliLaunchMode)
     : formatFieldValue(spec, (bot.config as any)[spec.configKey], bot.config);
@@ -855,8 +901,8 @@ async function applyConfigFieldInternal(
   if (spec.configKey === 'foldBackgroundUpdates') {
     notifyFoldBackgroundUpdatesChanged(larkAppId, bot.config.foldBackgroundUpdates === true);
   }
-  logger.info(`[config:${larkAppId}] set ${spec.key}: ${oldText} -> ${newText}`);
-  return { ok: true, oldText, newText, effect: spec.effect };
+  logger.info(`[config:${larkAppId}] set ${spec.key}: ${oldText} -> ${newText}${cleared ? ` (cleared unsupported ${formatClearedRemoteRunnerOptions(cleared, ', ')})` : ''}`);
+  return { ok: true, oldText, newText, effect: spec.effect, ...(cleared ? { cleared } : {}) };
 }
 
 export type SetFeedbackPolicyResult = { ok: true } | { ok: false; reason: string };
