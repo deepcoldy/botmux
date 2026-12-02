@@ -6943,7 +6943,13 @@ async function cmdList(): Promise<void> {
   const active = [...sessions.values()].filter(s => s.status === 'active'
     && (!selfOwner || (s as any).assistantOwnerOpenId === selfOwner));
   if (process.argv.includes('--json')) {
+    // An in-session reader only gets the migration status of its own bot.
+    const callerAppId = (selfSid && sessions.get(selfSid)?.larkAppId) || process.env.BOTMUX_LARK_APP_ID;
+    const partial = hasUnmigratedStores() && (selfSid || isSessionScopedCliProcess() || isolatedCliProcess()
+      ? !!callerAppId && lastUnmigratedAppIds.includes(callerAppId)
+      : true);
     console.log(JSON.stringify({
+      ...(partial ? { partial: true, reason: 'unmigrated_store' } : {}),
       sessions: active.map(session => ({
         ...session,
         ...(session.dispatchLaunchSpec ? {
@@ -6954,6 +6960,7 @@ async function cmdList(): Promise<void> {
         } : {}),
       })),
     }));
+    if (partial && active.length === 0) process.exitCode = 1;
     return;
   }
   // One immutable control-plane snapshot per invocation. In particular, ZMX's
