@@ -11,11 +11,13 @@ import type {
   PluginCardActionsContribution,
   PluginCommandEntry,
   PluginCommandsContribution,
+  PluginImUserBridgeContribution,
   PluginMcpServer,
   PluginServiceMode,
   PluginWebhooksContribution,
   ScannedPluginContributions,
 } from './types.js';
+import { parsePluginImUserBridgeContribution } from './im-user-bridge/protocol.js';
 import {
   assertWebhookRoutesAvoidReservedEndpoints,
   collectReservedPluginCallbackEndpoints,
@@ -356,6 +358,16 @@ const scanWebhooks = (
   return parsePluginWebhooksContribution(JSON.parse(readFileSync(join(runtimeDir, rel), 'utf-8')));
 };
 
+const scanImUserBridge = (
+  runtimeDir: string,
+  service: ScannedPluginContributions['service'],
+): PluginImUserBridgeContribution | undefined => {
+  const rel = 'im-user-bridge/index.json';
+  if (!isFile(join(runtimeDir, rel))) return undefined;
+  if (!service) throw new Error('plugin_im_user_bridge_service_required');
+  return parsePluginImUserBridgeContribution(JSON.parse(readFileSync(join(runtimeDir, rel), 'utf-8')));
+};
+
 export function scanPluginContributions(runtimeDir: string, manifest: BotmuxPluginManifest): ScannedPluginContributions | undefined {
   const bytedcliOperationPresets = scanPluginBytedcliOperationPresets(runtimeDir);
   const skills = scanSkills(runtimeDir, manifest.id);
@@ -366,10 +378,11 @@ export function scanPluginContributions(runtimeDir: string, manifest: BotmuxPlug
   const cardActions = scanCardActions(runtimeDir, service);
   const commands = scanCommands(runtimeDir, service);
   const webhooks = scanWebhooks(runtimeDir, service);
+  const imUserBridge = scanImUserBridge(runtimeDir, service);
   if (webhooks) {
     assertWebhookRoutesAvoidReservedEndpoints(
       webhooks,
-      collectReservedPluginCallbackEndpoints({ cardActions, commands }),
+      collectReservedPluginCallbackEndpoints({ cardActions, commands, imUserBridge }),
     );
   }
   const prerequisiteEntry = 'prerequisites/index.mjs';
@@ -388,6 +401,7 @@ export function scanPluginContributions(runtimeDir: string, manifest: BotmuxPlug
   if (cardActions) contributions.cardActions = cardActions;
   if (commands) contributions.commands = commands;
   if (webhooks) contributions.webhooks = webhooks;
+  if (imUserBridge) contributions.imUserBridge = imUserBridge;
   return Object.keys(contributions).length > 0 ? contributions : undefined;
 }
 

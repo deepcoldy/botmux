@@ -19,6 +19,7 @@ export interface TurnDeliveryReceipt {
 }
 
 export interface TurnResultBinding {
+  recoveryResult?: import('./recovery-outcomes.js').RecoveryResultRef;
   ref: TurnResult['ref'];
   source: TurnResult['source'];
   workerGeneration: number;

@@ -811,4 +811,97 @@ describe('durable inbox primary consumer', () => {
     await vi.waitFor(() => expect(completed.some(c => c.event.eventId === afterPause.event.eventId)).toBe(true));
     await consumer.stop();
   });
+
+  it('requeues a claim returned after pause and drains every in-flight admission', async () => {
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    const delayed = claim('om_inflight_pause');
+    const store = inboxStore({ claims: [] });
+    vi.mocked(store.claimNextInbox).mockImplementationOnce(async input => {
+      entered.resolve();
+      await release.promise;
+      return { ...delayed, workerId: input.workerId };
+    });
+    const dispatch = vi.fn();
+    const consumer = startDurableInboxPrimaryConsumer({
+      store,
+      workerId: 'primary-boot',
+      concurrency: 1,
+      intervalMs: 60_000,
+      now: () => 1_000,
+      dispatch,
+    });
+    await entered.promise;
+    expect(consumer.inFlightClaims()).toBe(1);
+
+    let quiesced = false;
+    const barrier = consumer.pauseClaimsAndDrain().then(() => { quiesced = true; });
+    await Promise.resolve();
+    expect(quiesced).toBe(false);
+    release.resolve();
+    await barrier;
+
+    expect(quiesced).toBe(true);
+    expect(consumer.inFlightClaims()).toBe(0);
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(store.completeInboxClaim).not.toHaveBeenCalled();
+    expect(store.retryInboxClaim).toHaveBeenCalledWith({
+      claim: { ...delayed, workerId: 'primary-boot:0' },
+      visibleAt: 1_000,
+    });
+    await consumer.stop();
+  });
+
+  it('requeues a pre-pause provider claim even if resume reopens the latest gate', async () => {
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    const delayed = claim('om_pause_resume_epoch');
+    const store = inboxStore({ claims: [] });
+    vi.mocked(store.claimNextInbox).mockImplementationOnce(async input => {
+      entered.resolve();
+      await release.promise;
+      return { ...delayed, workerId: input.workerId };
+    });
+    const dispatch = vi.fn();
+    const consumer = startDurableInboxPrimaryConsumer({
+      store,
+      workerId: 'primary-boot',
+      concurrency: 1,
+      intervalMs: 60_000,
+      now: () => 1_000,
+      dispatch,
+    });
+    await entered.promise;
+    const barrier = consumer.pauseClaimsAndDrain();
+    consumer.resumeClaims();
+    release.resolve();
+    await barrier;
+
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(store.retryInboxClaim).toHaveBeenCalledWith({
+      claim: { ...delayed, workerId: 'primary-boot:0' },
+      visibleAt: 1_000,
+    });
+    expect(store.completeInboxClaim).not.toHaveBeenCalled();
+    await consumer.stop();
+  });
+
+  it('initiallyPaused prevents the ready tick from issuing any claim', async () => {
+    const completed: InboxClaim[] = [];
+    const store = inboxStore({ claims: [claim('om_initially_paused')], completed });
+    const consumer = startDurableInboxPrimaryConsumer({
+      store,
+      workerId: 'primary-boot',
+      initiallyPaused: true,
+      intervalMs: 60_000,
+      dispatch: async message => committed(message),
+    });
+    await consumer.ready;
+    expect(store.claimNextInbox).not.toHaveBeenCalled();
+    expect(completed).toEqual([]);
+
+    consumer.resumeClaims();
+    await vi.waitFor(() => expect(completed).toHaveLength(1));
+    await consumer.stop();
+  });
 });

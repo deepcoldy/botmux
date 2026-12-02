@@ -334,6 +334,12 @@ function normalizeConnectorInput(
       : prior?.verify.type ?? 'token';
   const topicMessage = normalizeTopicMessage(c.topicMessage, prior?.topicMessage);
   if (!topicMessage.ok) return topicMessage;
+  if (c.hideThinking !== undefined && typeof c.hideThinking !== 'boolean') {
+    return { ok: false, error: 'invalid_hide_thinking' };
+  }
+  if (c.hideThinking === true && targetKind !== 'turn') {
+    return { ok: false, error: 'hide_thinking_requires_turn_target' };
+  }
 
   const now = new Date().toISOString();
   const next: ConnectorDefinition = {
@@ -383,6 +389,7 @@ function normalizeConnectorInput(
       ...(bool(promptEnvelope.trustPayload, prior?.promptEnvelope.trustPayload === true) ? { trustPayload: true } : {}),
     },
     topicMessage: topicMessage.value,
+    ...(targetKind === 'turn' && (c.hideThinking ?? prior?.hideThinking) === true ? { hideThinking: true } : {}),
     ...(bool(c.suppressFinalOutput, prior?.suppressFinalOutput ?? false) ? { suppressFinalOutput: true } : {}),
     loggingPolicy: {
       storePayload: bool(loggingPolicy.storePayload, prior?.loggingPolicy.storePayload ?? true),
