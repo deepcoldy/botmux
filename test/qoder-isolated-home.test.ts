@@ -768,6 +768,36 @@ describe('symlink, hardlink, and non-regular file attack defenses', () => {
     expect(readFileSync(stdUser)).toEqual(userBlob);
   });
 
+  it('tightens pre-existing loose-mode (0777) qoder and .auth directories to 0700 in place', () => {
+    const root = makeTempDir();
+    const hostQoder = setupHostQoderDir(root, {
+      userBlob: makeOpaqueAuthUserBlob('LOOSE_DIR_AUTH_'),
+      machineId: makeMachineId(),
+    });
+    const botHome = join(root, 'bots', 'loose-dirs');
+    const qoderDir = join(botHome, 'qoder');
+    const authDir = join(qoderDir, '.auth');
+    mkdirSync(authDir, { recursive: true, mode: 0o777 });
+    chmodSync(qoderDir, 0o777);
+    chmodSync(authDir, 0o777);
+    const qoderInoBefore = lstatSync(qoderDir).ino;
+    const authInoBefore = lstatSync(authDir).ino;
+
+    const res = provisionQoderIsolatedHome({
+      botHome,
+      sourceConfigDir: hostQoder,
+      env: {},
+    });
+
+    expect(res.copiedAuth).toBe(true);
+    expect(lstatSync(qoderDir).mode & 0o777).toBe(0o700);
+    expect(lstatSync(authDir).mode & 0o777).toBe(0o700);
+    // Tightening is an in-place fchmod, not a replace/recreate.
+    expect(lstatSync(qoderDir).ino).toBe(qoderInoBefore);
+    expect(lstatSync(authDir).ino).toBe(authInoBefore);
+    expect(lstatSync(join(authDir, 'user')).mode & 0o777).toBe(0o600);
+  });
+
   it('rejects FIFO and Unix domain socket planted at .auth/user without blocking or leaking raw errors', async () => {
     const root = makeTempDir('q-sock-');
     const hostQoder = setupHostQoderDir(root, { userBlob: makeOpaqueAuthUserBlob('HOST_AUTH_') });
