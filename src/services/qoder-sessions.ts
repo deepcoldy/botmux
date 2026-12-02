@@ -31,6 +31,11 @@ const SYNC_CWD_FULL_READ_BYTES = 256 * 1024;
 const SYNC_CWD_HEAD_BYTES = 128 * 1024;
 const SYNC_CWD_TAIL_BYTES = 128 * 1024;
 const MIN_READ_CHUNK_BYTES = 4 * 1024;
+/** A cut front line whose visible span in the default tail window reaches one
+ *  head-window size is treated as an oversized record dominating the window;
+ *  this triggers the bounded adaptive tail expansion even when a few small
+ *  trailing records still parse. */
+const TAIL_CUT_OVERSIZED_BYTES = HEAD_SLICE_BYTES;
 /** Upper bound on project directories visited during synchronous fallback scans. */
 const MAX_SYNC_PROJECT_DIRS_SCAN = 2_000;
 /** Bounded parallel concurrency for async directory/file operations. */
@@ -297,6 +302,38 @@ function splitTailSliceLines(bufWithLeadingByte: Buffer, hasLeadingByte: boolean
   return bufWithLeadingByte.subarray(firstNl + 1).toString('utf8').split(/\r?\n/);
 }
 
+/** Boundary-aware tail split for the async discovery path. In addition to the
+ *  complete lines, reports `frontCutSpan`: the buffer index of the cut front
+ *  line's terminating newline (0 when the window starts on a line boundary).
+ *  A large span means the default tail window is dominated by one oversized
+ *  line even though a few small trailing records may parse. */
+function splitTailWindow(
+  bufWithLeadingByte: Buffer,
+  hasLeadingByte: boolean,
+): { lines: string[]; frontCutSpan: number } {
+  if (bufWithLeadingByte.length === 0) return { lines: [], frontCutSpan: 0 };
+  if (!hasLeadingByte) {
+    return {
+      lines: bufWithLeadingByte.toString('utf8').split(/\r?\n/),
+      frontCutSpan: 0,
+    };
+  }
+  if (bufWithLeadingByte[0] === 0x0a) {
+    return {
+      lines: bufWithLeadingByte.subarray(1).toString('utf8').split(/\r?\n/),
+      frontCutSpan: 0,
+    };
+  }
+  const firstNl = bufWithLeadingByte.indexOf(0x0a, 1);
+  if (firstNl === -1 || firstNl + 1 >= bufWithLeadingByte.length) {
+    return { lines: [], frontCutSpan: bufWithLeadingByte.length };
+  }
+  return {
+    lines: bufWithLeadingByte.subarray(firstNl + 1).toString('utf8').split(/\r?\n/),
+    frontCutSpan: firstNl,
+  };
+}
+
 function extractRecordedDirsFromRecord(rec: Record<string, unknown>, out: Set<string>): void {
   if (rec.isSidechain === true) return;
   if (rec.type === 'workspace-directories' && Array.isArray(rec.directories)) {
@@ -382,6 +419,13 @@ function inspectJsonlForResumeSync(
           return { kind: 'match', size: st.size, mtimeMs: st.mtimeMs };
         }
       }
+      // For a truncated file the head/tail reads are samples only: the matching
+      // cwd may sit in the unread middle. A sampled non-match is not proof of
+      // mismatch — report inconclusive so the tri-state preflight yields undefined
+      // and the caller keeps the resume target instead of dropping the id as false.
+      if (truncated) {
+        return { kind: 'inconclusive' };
+      }
       return { kind: 'mismatch', size: st.size, mtimeMs: st.mtimeMs };
     }
 
@@ -452,7 +496,10 @@ export function findQoderSessionJsonlPath(
       if (probe.kind !== 'ok') continue;
       if (probe.size > 0) {
         const inspected = inspectJsonlForResumeSync(candidate, requestedCwd, effectiveEnv);
-        const directMatch = inspected.kind === 'match' || inspected.kind === 'valid_no_dirs';
+        // Only a verified cwd match is a cwd proof. A dir-less valid transcript
+        // (valid_no_dirs) stays a loose candidate ranked below verified matches and
+        // is still returned as a fallback when no better copy exists.
+        const directMatch = inspected.kind === 'match';
         considerBest(candidate, directMatch, true, probe.mtimeMs);
       } else {
         considerBest(candidate, false, false, probe.mtimeMs);
@@ -850,39 +897,46 @@ async function inspectQoderJsonlCandidate(
         if (botmuxOrigin) return null;
       }
 
-      // Bounded tail read strictly after headConsumedBytes (zero overlap / double-processing),
-      // with adaptive expansion up to MAX_ADAPTIVE_TAIL_BYTES when an oversized trailing line
-      // fills the default tail window.
+      // Bounded tail read strictly after headConsumedBytes (no overlap with the
+      // head range). The default 512 KiB window is probed first; when it is
+      // thwarted by an oversized line — either no complete record is recovered,
+      // or the cut front line already spans >= 256 KiB even though a few small
+      // trailing records parse (e.g. a tiny usage record after a ~720 KiB
+      // assistant line) — expand to the bounded 2 MiB window. The default slice
+      // is used only for the trigger decision; the chosen slice's lines are
+      // processed exactly once (no overlap double-processing).
       if (!headReachedEof && headConsumedBytes < st.size) {
-        const readTailSlice = async (
+        const readTailWindow = async (
           windowBytes: number,
-        ): Promise<{ lines: string[]; reachedHead: boolean }> => {
+        ): Promise<{ lines: string[]; reachedHead: boolean; frontCutSpan: number }> => {
           const tailStart = Math.max(headConsumedBytes, st.size - windowBytes);
           const reachedHead = tailStart <= headConsumedBytes;
           // When tailStart === headConsumedBytes, headConsumedBytes is guaranteed to sit at
           // byte 0 or immediately after a '\n' boundary, so no leading-byte probe is needed.
           const hasLead = !reachedHead && tailStart > 0;
-          const tailBuf = await readRangeAsync(
-            handle!,
-            hasLead ? tailStart - 1 : tailStart,
-            st.size - tailStart + (hasLead ? 1 : 0),
-          );
-          return { lines: splitTailSliceLines(tailBuf, hasLead), reachedHead };
+          const readPos = hasLead ? tailStart - 1 : tailStart;
+          const tailBuf = await readRangeAsync(handle!, readPos, st.size - readPos);
+          const split = splitTailWindow(tailBuf, hasLead);
+          return { ...split, reachedHead };
         };
 
-        const initialTail = await readTailSlice(TAIL_SLICE_BYTES);
-        const parsedTailCount = processLines(initialTail.lines);
-        if (botmuxOrigin) return null;
-
-        if (
-          parsedTailCount === 0
-          && !initialTail.reachedHead
+        const initialTail = await readTailWindow(TAIL_SLICE_BYTES);
+        const initialParsedCount = initialTail.lines.filter(
+          (raw) => parseJsonRecord(raw) !== null,
+        ).length;
+        const tailNeedsExpand =
+          !initialTail.reachedHead
           && MAX_ADAPTIVE_TAIL_BYTES > TAIL_SLICE_BYTES
-        ) {
-          const expandedTail = await readTailSlice(MAX_ADAPTIVE_TAIL_BYTES);
-          processLines(expandedTail.lines);
-          if (botmuxOrigin) return null;
-        }
+          && (
+            initialParsedCount === 0
+            || initialTail.frontCutSpan >= TAIL_CUT_OVERSIZED_BYTES
+          );
+
+        const tailLines = tailNeedsExpand
+          ? (await readTailWindow(MAX_ADAPTIVE_TAIL_BYTES)).lines
+          : initialTail.lines;
+        processLines(tailLines);
+        if (botmuxOrigin) return null;
       }
     }
 

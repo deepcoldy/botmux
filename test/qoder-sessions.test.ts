@@ -185,6 +185,26 @@ describe('findQoderSessionJsonlPath', () => {
     expect(findQoderSessionJsonlPath('../outside', workDir, configDir)).toBeNull();
     expect(findQoderSessionJsonlPath('a/b', workDir, configDir)).toBeNull();
   });
+
+  it('prefers a cwd-verified copy in another slug over a dir-less valid copy in the colliding direct slug', () => {
+    // R2 非阻断项：直查 slug 下没有任何 cwd/目录记录的合法小转录（valid_no_dirs 宽松候选）
+    // 不得抢占其他 slug 下已验证 cwd 的副本。
+    writeJsonl(configDir, qoderProjectSlug(workDir), UUID_1, [
+      { type: 'runtime-config', model: 'auto' },
+    ]);
+    const verifiedPath = writeJsonl(configDir, '-verified-legacy-bucket', UUID_1, [
+      { type: 'workspace-directories', directories: [workDir] },
+      { type: 'user', cwd: workDir, message: { role: 'user', content: 'Verified copy' } },
+    ]);
+    expect(findQoderSessionJsonlPath(UUID_1, workDir, configDir)).toBe(verifiedPath);
+  });
+
+  it('still returns a dir-less valid direct-slug transcript as the loose fallback when no verified copy exists', () => {
+    const loosePath = writeJsonl(configDir, qoderProjectSlug(workDir), UUID_2, [
+      { type: 'runtime-config', model: 'auto' },
+    ]);
+    expect(findQoderSessionJsonlPath(UUID_2, workDir, configDir)).toBe(loosePath);
+  });
 });
 
 describe('qoderResumeTargetExists', () => {
@@ -287,6 +307,42 @@ describe('qoderResumeTargetExists', () => {
     mkdirSync(symlinkConfig, { recursive: true });
     symlinkSync(join(configDir, 'projects'), join(symlinkConfig, 'projects'));
     expect(qoderResumeTargetExists({ sessionId: UUID_1, configDir: symlinkConfig })).toBeUndefined();
+  });
+
+  it('returns undefined instead of false when the matching cwd record exists only in the unsampled middle of a huge JSONL', () => {
+    // R2 P2-1：同步预检对大于 256 KiB 的文件只采样首尾各 128 KiB。若采样到的目录记录
+    // 均不匹配，不能据此返回确定性 false（会让调用方丢弃 cliSessionId 改开 fresh）；
+    // 未采样中段仍可能含有匹配 cwd，应保守返回 undefined 交给二级续接保护。
+    const slug = qoderProjectSlug(workDir);
+    const projDir = join(configDir, 'projects', slug);
+    mkdirSync(projDir, { recursive: true });
+    const filePath = join(projDir, `${UUID_1}.jsonl`);
+    const line = (rec: Record<string, unknown>): string => `${JSON.stringify(rec)}\n`;
+    const fillerLine = (i: number): string =>
+      line({
+        type: 'assistant',
+        message: { role: 'assistant', content: [{ type: 'text', text: `${i}:${'f'.repeat(8000)}` }] },
+      });
+
+    const parts: string[] = [
+      line({ type: 'workspace-directories', directories: [otherDir] }),
+    ];
+    // 约 162 KiB filler：把中段的匹配记录推出 128 KiB 头部采样窗。
+    for (let i = 0; i < 20; i++) parts.push(fillerLine(i));
+    parts.push(line({ type: 'workspace-directories', directories: [workDir] }));
+    // 再约 162 KiB filler：把匹配记录留在 128 KiB 尾部采样窗之前。
+    for (let i = 0; i < 20; i++) parts.push(fillerLine(100 + i));
+    parts.push(line({ type: 'workspace-directories', directories: [otherDir] }));
+
+    const body = parts.join('');
+    writeFileSync(filePath, body);
+
+    // 正对照：匹配 cwd 记录确实在磁盘文件中；文件超过同步全读阈值。
+    expect(body).toContain(workDir);
+    expect(Buffer.byteLength(body, 'utf8')).toBeGreaterThan(256 * 1024);
+
+    // 修复前返回 false（错误降级）；修复后返回 undefined（保守不可判定）。
+    expect(qoderResumeTargetExists({ sessionId: UUID_1, workingDir: workDir, configDir })).toBeUndefined();
   });
 });
 
@@ -766,6 +822,52 @@ describe('discoverQoderSessions', () => {
       cwd: workDir,
       title: 'Adaptive Tail Title',
       lastActivityAt: tailTimestamp,
+      model: 'performance',
+    });
+  });
+
+  it('expands the tail window when an oversized trailing line is followed by a small record, recovering preceding metadata', async () => {
+    // R2 P2-2：默认 512 KiB 尾窗被约 720 KiB 的超长 assistant 行占据、但末尾还有一条
+    // 小 usage 记录时，旧逻辑因 parsedTailCount>0 抑制自适应扩展，超长记录之前的
+    // ai-title / runtime-config（新模型、新时间戳）全部丢失，回退成头部旧提示。
+    const newTimestamp = 1_796_500_000_000;
+    const filler = 'g'.repeat(8_000);
+    const lines: Array<Record<string, unknown>> = [
+      { type: 'workspace-directories', directories: [workDir] },
+      { type: 'runtime-config', model: 'auto', timestamp: 1_700_000_000_000 },
+      { type: 'user', cwd: workDir, message: { role: 'user', content: 'Head first prompt' }, timestamp: '2026-12-01T00:00:00.000Z' },
+    ];
+    // 超过 256 KiB 的完整 filler：元数据记录落在头部窗之外，而首条用户提示与 cwd
+    // 已在头部找到，头部自适应扩展不会触发。
+    for (let i = 0; i < 40; i++) {
+      lines.push({
+        type: 'assistant',
+        message: { role: 'assistant', model: 'auto', content: [{ type: 'text', text: `${i}:${filler}` }] },
+      });
+    }
+    lines.push({ type: 'ai-title', aiTitle: 'R3 Recovered Title' });
+    lines.push({ type: 'runtime-config', model: 'performance', timestamp: newTimestamp });
+    // 约 720 KiB 的单行超长记录，自身不带 model/timestamp，避免覆盖元数据。
+    lines.push({
+      type: 'assistant',
+      message: { role: 'assistant', content: [{ type: 'text', text: '🎉'.repeat(180_000) }] },
+    });
+    // 超长记录之后的一条小记录：使默认尾窗解析数 > 0。
+    lines.push({ type: 'usage', usage: { inputTokens: 1, outputTokens: 2 } });
+
+    writeJsonl(configDir, qoderProjectSlug(workDir), 'big-tail-small-tail-record', lines);
+
+    const sessions = await discoverQoderSessions({
+      configDir,
+      workingDir: workDir,
+      targetId: 'big-tail-small-tail-record',
+    });
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0]).toEqual({
+      cliSessionId: 'big-tail-small-tail-record',
+      cwd: workDir,
+      title: 'R3 Recovered Title',
+      lastActivityAt: newTimestamp,
       model: 'performance',
     });
   });
