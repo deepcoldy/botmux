@@ -183,6 +183,22 @@ function stillOwnsLiveWorker(activeSessions: Map<string, DaemonSession>, target:
     && target.ds.workerGeneration === target.generation;
 }
 
+function isUniqueLiveWorkerRepresentative(
+  activeSessions: Map<string, DaemonSession>,
+  target: LiveWorkerTarget,
+): boolean {
+  // Strict selection de-duplicates live rows by session id BEFORE checking
+  // eligibility. Preserve that ownership rule across a yield: a previously
+  // worker-less earlier route may have become live, and suspending the later
+  // snapshot could release the backing shared by that newer generation.
+  for (const ds of activeSessions.values()) {
+    if (ds.session.sessionId !== target.sessionId) continue;
+    if (!ds.worker || ds.worker.killed) continue;
+    return ds === target.ds;
+  }
+  return false;
+}
+
 function conservativeIdleActivityAt(ds: DaemonSession): number | undefined {
   const persisted = Date.parse(ds.session.lastMessageAt ?? '');
   // idleSinceAt and spawnedAt are conservative safety clocks: an old message
@@ -504,6 +520,7 @@ export async function suspendSelectedIdleCandidatesAsync(
     if (opts.shouldAbort?.()) break;
     const { candidate, ds } = target;
     const stillEligible = stillOwnsLiveWorker(activeSessions, target)
+      && isUniqueLiveWorkerRepresentative(activeSessions, target)
       && (selectIds === undefined || selectIds.has(target.sessionId))
       && strictIdleCandidateState(ds, opts.olderThanMs, opts.now ?? Date.now());
     // The same worker can publish a new backing address over IPC. Leave it

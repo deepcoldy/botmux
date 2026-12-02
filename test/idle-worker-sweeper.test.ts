@@ -39,6 +39,7 @@ import {
   withBotTurnMutation,
 } from '../src/core/bot-turn-mutation-gate.js';
 import { updateSession } from '../src/services/session-store.js';
+import { persistentBackendTargetForSession } from '../src/core/persistent-backend.js';
 import { __testOnly_setSuspendBackingVerifier } from '../src/core/worker-pool.js';
 
 function ds(sessionId: string, backendType: string, lastMessageAt: number, worker = {}) {
@@ -360,6 +361,27 @@ describe('maintenance idle suspension', () => {
       expect(replacement.worker).not.toBeNull();
     },
   );
+
+  it('leaves a strict candidate live when an earlier same-id route becomes live during the yield', async () => {
+    const earlier = ds('shared-id', 'tmux', now - 9 * day);
+    earlier.worker = null;
+    const later = ds('shared-id', 'tmux', now - 8 * day);
+    const activeSessions = new Map([['earlier', earlier], ['later', later]]);
+    expect(persistentBackendTargetForSession(earlier)).toEqual(persistentBackendTargetForSession(later));
+
+    const result = await sweepIdleWorkersByAgeAsync(activeSessions, { olderThanMs: 7 * day, now }, async () => {
+      earlier.worker = ds('new-working-generation', 'tmux', now).worker;
+      earlier.workerGeneration = (earlier.workerGeneration ?? 0) + 1;
+      earlier.lastScreenStatus = 'working';
+    });
+
+    expect(result.suspended).toEqual([]);
+    expect(result.failures).toEqual([
+      { candidate: expect.objectContaining({ sessionId: 'shared-id' }), error: 'session_changed' },
+    ]);
+    expect(earlier.worker).not.toBeNull();
+    expect(later.worker).not.toBeNull();
+  });
 
   it('uses the same strict guard for the selected-candidate action loop', async () => {
     const a = ds('sel-a', 'tmux', now - 9 * day);
