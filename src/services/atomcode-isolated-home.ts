@@ -266,10 +266,14 @@ export function stripAtomcodeRefreshToken(raw: string): string {
   let parsed: Record<string, unknown>;
   try {
     parsed = parseToml(clean) as Record<string, unknown>;
-  } catch (error) {
+  } catch {
+    // smol-toml's error message embeds the offending source lines (including
+    // secret values such as refresh_token), so it must never be propagated:
+    // this error reaches worker logs and the IPC error.message shown upstream.
+    // Keep the message generic; the parse failure itself is the signal.
     if (/refresh_token/i.test(clean)) {
       throw new Error(
-        `refusing to copy unparseable AtomCode auth.toml containing refresh_token in assistant mode: ${(error as Error).message}`,
+        'refusing to copy unparseable AtomCode auth.toml containing refresh_token in assistant mode (TOML parse failed)',
       );
     }
     return raw;

@@ -665,8 +665,14 @@ describe('AtomCode worker read-isolation integration', () => {
     await waitForFile(recordPath, worker, () => logs);
     const capture = JSON.parse(readFileSync(recordPath, 'utf8')) as RunnerCapture;
     const expectedDataDir = realpathSync(customHome);
+    // The adapter canonicalizes only the `--data-dir` argv (realpath). The
+    // runner process env carries the daemon-inherited path verbatim; under a
+    // symlinked TMPDIR/HOME the lexical spelling differs from realpath, so the
+    // env assertion must compare against `customHome`, not `expectedDataDir`
+    // (R4 finding 7). The real atomcode-runner later overrides its native
+    // child's ATOMCODE_HOME from the canonical argv (src/atomcode-runner.ts).
     expect(capture.argv[capture.argv.indexOf('--data-dir') + 1]).toBe(expectedDataDir);
-    expect(capture.atomcodeHome).toBe(expectedDataDir);
+    expect(capture.atomcodeHome).toBe(customHome);
   }, 30_000);
 
   it('seeds the isolated AtomCode home from a daemon-ambient ATOMCODE_HOME on a sandbox worker with BOTMUX=1', async () => {

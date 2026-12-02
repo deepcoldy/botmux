@@ -87,9 +87,24 @@ describe('stripAtomcodeRefreshToken', () => {
     expect(stripped).toContain(ASSISTANT_NO_REFRESH_TOKEN);
   });
 
-  it('fails closed when unparseable TOML contains refresh_token', () => {
-    const broken = 'refresh_token = "unclosed-secret\naccess_token = "at"\n';
-    expect(() => stripAtomcodeRefreshToken(broken)).toThrow(/unparseable AtomCode auth\.toml/);
+  it('fails closed when unparseable TOML contains refresh_token without leaking the source excerpt', () => {
+    const secretRt = 'rt-secret-unclosed-xyz';
+    const secretAt = 'at-secret-neighbor-xyz';
+    const broken = `access_token = "${secretAt}"\nrefresh_token = "${secretRt}\n`;
+    let thrown: unknown;
+    try {
+      stripAtomcodeRefreshToken(broken);
+    } catch (e) {
+      thrown = e;
+    }
+    expect(thrown).toBeInstanceOf(Error);
+    const message = (thrown as Error).message;
+    expect(message).toMatch(/unparseable AtomCode auth\.toml/);
+    // smol-toml embeds the offending source lines (with secret values) in its
+    // own message; the wrapped error reaching logs/IPC must not (R4 finding 1).
+    expect(message).not.toContain(secretRt);
+    expect(message).not.toContain(secretAt);
+    expect(message).not.toContain('refresh_token =');
   });
 
   it('returns content unchanged when no refresh_token key is present', () => {
@@ -310,26 +325,54 @@ describe('AtomCode read-isolation contract wiring', () => {
       .toContain('ATOMCODE_HOME=/bot/a/atomcode');
   });
 
-  it('scrubs managed BOT_HOME ATOMCODE_HOME but preserves operator ambient values on production BOTMUX=1 workers', () => {
-    const leakedBot: NodeJS.ProcessEnv = { ATOMCODE_HOME: '/home/u/.botmux/bots/cli_a/atomcode' };
+  it('scrubs root-derived managed BOT_HOME ATOMCODE_HOME but preserves operator ambient values', () => {
+    // Production shape: SESSION_DATA_DIR=<botmuxHome>/data, so the authoritative
+    // bots root is <botmuxHome>/bots (R4 finding 3: derive the root, do not
+    // match any directory named `bots`).
+    const fleetDataDir = '/home/u/.botmux/data';
+    const leakedBot: NodeJS.ProcessEnv = {
+      SESSION_DATA_DIR: fleetDataDir,
+      ATOMCODE_HOME: '/home/u/.botmux/bots/cli_a/atomcode',
+    };
     scrubSessionCliHomeEnv(leakedBot);
     expect('ATOMCODE_HOME' in leakedBot).toBe(false);
 
     const leakedAsst: NodeJS.ProcessEnv = {
+      SESSION_DATA_DIR: fleetDataDir,
       ATOMCODE_HOME: '/home/u/.botmux/bots/cli_a/users/ou_0123456789abcdef0123456789abcdef/atomcode',
     };
     scrubSessionCliHomeEnv(leakedAsst);
     expect('ATOMCODE_HOME' in leakedAsst).toBe(false);
 
-    // Production worker shape: worker-pool forks EVERY worker with BOTMUX=1 and
-    // BOTMUX_SESSION_ID, and worker.ts runs this scrub at module load. The marker
-    // marks a trusted daemon->worker child, so a daemon-inherited operator
-    // ATOMCODE_HOME for a non-isolated AtomCode bot must survive (review #6146069210:
-    // the old `|| env.BOTMUX === '1'` clause deleted it and --data-dir fell back
-    // to ${HOME}/.atomcode).
+    // `..` normalization in the managed candidate still matches the derived root.
+    const leakedDotdot: NodeJS.ProcessEnv = {
+      SESSION_DATA_DIR: '/srv/bm/data',
+      ATOMCODE_HOME: '/srv/bm/data/../bots/cli_x/atomcode',
+    };
+    scrubSessionCliHomeEnv(leakedDotdot);
+    expect('ATOMCODE_HOME' in leakedDotdot).toBe(false);
+
+    // Legitimate operator roots that merely contain a `bots/<segment>/atomcode`
+    // segment outside the authoritative bots root must survive (R4 finding 3).
+    const legitBotsSegment: NodeJS.ProcessEnv = {
+      SESSION_DATA_DIR: '/opt/botmux/data',
+      ATOMCODE_HOME: '/opt/bots/personal/atomcode',
+    };
+    scrubSessionCliHomeEnv(legitBotsSegment);
+    expect(legitBotsSegment.ATOMCODE_HOME).toBe('/opt/bots/personal/atomcode');
+
+    // Without an authoritative SESSION_DATA_DIR the predicate never guesses.
+    const noRoot: NodeJS.ProcessEnv = { ATOMCODE_HOME: '/opt/bots/personal/atomcode' };
+    scrubSessionCliHomeEnv(noRoot);
+    expect(noRoot.ATOMCODE_HOME).toBe('/opt/bots/personal/atomcode');
+
+    // Production worker shape (worker-pool forks every worker with BOTMUX=1 and
+    // BOTMUX_SESSION_ID; worker.ts runs this scrub at module load): a trusted
+    // daemon-inherited operator ATOMCODE_HOME must survive (review #6146069210).
     const productionWorker: NodeJS.ProcessEnv = {
       BOTMUX: '1',
       BOTMUX_SESSION_ID: 'sess-1',
+      SESSION_DATA_DIR: fleetDataDir,
       ATOMCODE_HOME: '/opt/operator-atomcode',
     };
     scrubSessionCliHomeEnv(productionWorker);
@@ -356,6 +399,36 @@ describe('AtomCode read-isolation contract wiring', () => {
     scrubSessionTurnMarkerEnv(ambientOperator);
     scrubSessionCliHomeEnv(ambientOperator);
     expect(ambientOperator.ATOMCODE_HOME).toBe('/opt/my-atomcode');
+  });
+
+  it('cleans inherited pane markers before loading trusted .env ATOMCODE_HOME (boot order, R4 #4)', async () => {
+    const { config: dotenvConfig } = await import('dotenv');
+    const dir = tmp();
+    const envFile = join(dir, '.env');
+    writeFileSync(envFile, 'ATOMCODE_HOME=/opt/operator-from-dotenv\n');
+    // A `botmux restart` from inside a pane reaches the new daemon with the
+    // pane marker and a leaked ATOMCODE_HOME in the inherited process env.
+    const env: NodeJS.ProcessEnv = { BOTMUX: '1', ATOMCODE_HOME: '/pane-leaked-atomcode' };
+
+    // New index-daemon/index-core-only boot order: marker scrub FIRST ...
+    scrubSessionTurnMarkerEnv(env);
+    // ... then the trusted .env is loaded. The inherited ATOMCODE_HOME was
+    // removed, so dotenv applies the operator value instead of being blocked.
+    dotenvConfig({ path: envFile, processEnv: env });
+    // The post-dotenv boot scrubs are idempotent and must not kill the trusted
+    // value now that the inherited BOTMUX marker is gone.
+    scrubSessionTurnMarkerEnv(env);
+    scrubSessionCliHomeEnv(env);
+
+    expect(env.BOTMUX).toBeUndefined();
+    expect(env.ATOMCODE_HOME).toBe('/opt/operator-from-dotenv');
+
+    // Control: without the pre-dotenv marker scrub, the inherited BOTMUX=1
+    // survives and the post-dotenv marker scrub deletes the .env value.
+    const env2: NodeJS.ProcessEnv = { BOTMUX: '1' };
+    dotenvConfig({ path: envFile, processEnv: env2 });
+    scrubSessionTurnMarkerEnv(env2);
+    expect(env2.ATOMCODE_HOME).toBeUndefined();
   });
 
   it('expands bare ATOMCODE_HOME="~" to HOME', () => {

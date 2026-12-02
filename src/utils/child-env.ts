@@ -1,6 +1,6 @@
 // Node built-ins only: this boundary module imports no other repo module.
 import { realpathSync } from 'node:fs';
-import { basename, delimiter as pathDelimiter, dirname, join } from 'node:path';
+import { basename, delimiter as pathDelimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 /**
  * Session-identity markers Claude Code exports into every Bash child it runs
@@ -540,13 +540,75 @@ export function applySessionOwnerEnv(
  *  arbitrary values carrying session markers are stripped by
  *  scrubSessionTurnMarkerEnv at fleet entrypoints, which call that scrub before
  *  this one (daemon / supervisor / dashboard / topic-indexer boot). */
-export function isManagedBotHomeAtomcodePath(value: string | undefined): boolean {
-  return !!value && /(?:^|[\\/])bots[\\/][^\\/]+[\\/](?:users[\\/][^\\/]+[\\/])?atomcode(?:[\\/]|$)/.test(value);
+/**
+ * Resolve a path lexically and, when it exists, through symlinks so a
+ * symlinked botmux home (e.g. /home/u -> /data00/home/u) compares equal.
+ */
+function canonicalEnvPath(p: string): string {
+  const resolved = resolve(p);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+/**
+ * The authoritative bots root for a process env:
+ * `<dirname(SESSION_DATA_DIR)>/bots`. SESSION_DATA_DIR is `<botmuxHome>/data`
+ * on the fleet and `<botmuxHome>/core-only/<botId>/data` for core-only.
+ * Returns undefined when SESSION_DATA_DIR is absent so callers never guess a
+ * managed root from a generic directory name.
+ */
+function botsRootFromSessionDataDir(sessionDataDir: string | undefined): string | undefined {
+  const sd = sessionDataDir?.trim();
+  if (!sd) return undefined;
+  return join(dirname(resolve(sd)), 'bots');
+}
+
+/**
+ * True only when `value` is a botmux-MANAGED AtomCode isolation root under the
+ * authoritative bots root derived from `sessionDataDir`:
+ *   `<botsRoot>/<appId>/atomcode`
+ *   `<botsRoot>/<appId>/users/<openId>/atomcode`
+ * A path that merely contains a `bots/<segment>/atomcode` segment elsewhere
+ * (for example an operator's legitimate `/opt/bots/personal/atomcode`) is an
+ * ambient data root and must NOT match (review #6147295874 finding 3).
+ */
+export function isManagedBotHomeAtomcodePath(
+  value: string | undefined,
+  sessionDataDir?: string,
+): boolean {
+  if (!value) return false;
+  const botsRoot = botsRootFromSessionDataDir(sessionDataDir);
+  if (!botsRoot) return false;
+
+  const candidateLexical = resolve(value);
+  const candidates = [candidateLexical];
+  const candidateCanonical = canonicalEnvPath(value);
+  if (candidateCanonical !== candidateLexical) candidates.push(candidateCanonical);
+
+  const rootLexical = resolve(botsRoot);
+  const roots = [rootLexical];
+  const rootCanonical = canonicalEnvPath(botsRoot);
+  if (rootCanonical !== rootLexical) roots.push(rootCanonical);
+
+  for (const root of roots) {
+    for (const candidate of candidates) {
+      const rel = relative(root, candidate);
+      if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) continue;
+      // Exactly `<appId>/atomcode` or `<appId>/users/<openId>/atomcode`.
+      if (/^[^/\\]+[\\/](?:users[\\/][^/\\]+[\\/])?atomcode(?:[\\/]|$)/.test(rel)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 export function scrubSessionCliHomeEnv(env: NodeJS.ProcessEnv): void {
   for (const key of SESSION_CLI_HOME_ENV_KEYS) delete env[key];
-  if (isManagedBotHomeAtomcodePath(env.ATOMCODE_HOME)) {
+  if (isManagedBotHomeAtomcodePath(env.ATOMCODE_HOME, env.SESSION_DATA_DIR)) {
     delete env.ATOMCODE_HOME;
   }
 }
