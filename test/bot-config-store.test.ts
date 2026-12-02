@@ -322,6 +322,50 @@ describe('bot-config store', () => {
     }
   });
 
+  it('R19: customModelsOnly 独占时锁内 fresh settings replace 复核让位，Bot custom 名单内值放行', async () => {
+    const profileDir = mkdtempSync(join(tmpdir(), 'botmux-r19-profile-'));
+    // settings replace 名单与 Bot custom 名单冲突（Kimi R19 复现形态）。
+    writeFileSync(join(profileDir, 'settings.json'), JSON.stringify({
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'settings-model' }] },
+    }));
+    const saved = {
+      base: process.env.ANTHROPIC_BASE_URL,
+      token: process.env.ANTHROPIC_AUTH_TOKEN,
+      sandbox: process.env.BOTMUX_SANDBOX,
+    };
+    delete process.env.ANTHROPIC_BASE_URL;
+    delete process.env.ANTHROPIC_AUTH_TOKEN;
+    delete process.env.BOTMUX_SANDBOX;
+    try {
+      const { store } = await loaded({
+        model: 'opus',
+        cliConfigDir: profileDir,
+        customModelsOnly: true,
+        customModels: ['team-model'],
+        allowedUsers: ['ou_owner'],
+      });
+      const model = store.findConfigField('model')!;
+      // 卡片前置带 cliConfigDir 代际；custom-only 校验应放行 team-model，
+      // 且 fresh settings replace 块因 customModelsOnly 门控不得拒绝。
+      const r = await store.applyConfigField('app_default', model, 'team-model', {
+        selectionKey: 'claude-code',
+        cliConfigDir: profileDir,
+        requirePickerModelChoice: true,
+        actorOpenId: 'ou_owner',
+      });
+      expect(r).toMatchObject({ ok: true });
+      expect(readConfig().model).toBe('team-model');
+    } finally {
+      if (saved.base !== undefined) process.env.ANTHROPIC_BASE_URL = saved.base;
+      else delete process.env.ANTHROPIC_BASE_URL;
+      if (saved.token !== undefined) process.env.ANTHROPIC_AUTH_TOKEN = saved.token;
+      else delete process.env.ANTHROPIC_AUTH_TOKEN;
+      if (saved.sandbox !== undefined) process.env.BOTMUX_SANDBOX = saved.sandbox;
+      else delete process.env.BOTMUX_SANDBOX;
+      rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+
   it('keeps visible /botconfig choices eligible when the backend does not use the custom list', async () => {
     const { store } = await loaded({
       backendType: 'riff', model: 'opus', customModelsOnly: true, customModels: ['gateway/model'],

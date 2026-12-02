@@ -755,8 +755,11 @@ async function applyConfigFieldInternal(
     // 「点击时 append、落盘前翻转为 replace」的绕过。canProbe=false
     // （readIsolation/重定向根不可重建）时不读源 profile；显式网关
     // override 由 helper 禁用 picker。任何异常 fail-open 到既有校验链。
+    // R19：Bot 级 customModelsOnly 是更高优先级的独占轴（上方 custom-only
+    // 校验已按 entry.customModels 把关），此时不再叠加 settings replace 名单。
     if (spec.configKey === 'model' && nextModel
       && currentCliId === 'claude-code'
+      && entry.customModelsOnly !== true
       && !(typeof entry.wrapperCli === 'string' && entry.wrapperCli.trim())) {
       try {
         const freshKey = selectionKeyForBot(

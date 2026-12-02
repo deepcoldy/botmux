@@ -264,6 +264,12 @@ export function readSessionStrictModels(ds: DaemonSession): readonly string[] | 
   try {
     const config = getBot(ds.larkAppId).config;
     const ctx = sessionModelCatalogueContext(ds, config);
+    // R19：Bot 级 customModelsOnly 独占轴优先（与 resolvedPickerCatalogue 的
+    // custom-only 早返回同源）；此时会话 pin 只受 Bot custom 名单约束，不叠加
+    // settings replace 名单，避免两套严格轴互相误拒。
+    if (config.customModelsOnly === true && pickerUsesBotModels(config, ctx.matchesBot)) {
+      return null;
+    }
     const probe = modelCatalogProbeContext(
       ctx.key,
       ctx.matchesBot ? config : undefined,

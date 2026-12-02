@@ -544,3 +544,22 @@ describe('R18 readSessionStrictModels 写 pin 前新鲜复核', () => {
     }
   });
 });
+
+describe('R19 readSessionStrictModels customOnly 优先级', () => {
+  it('Bot customModelsOnly 生效时返回 null（不叠加 settings replace 名单）', () => {
+    const root = mkdtempSync(join(tmpdir(), 'pr4370-r19-session-strict-'));
+    writeFileSync(join(root, 'settings.json'), JSON.stringify({
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'settings-model' }] },
+    }));
+    bot.cliConfigDir = root;
+    bot.customModelsOnly = true;
+    bot.customModels = ['team-model'];
+    const session = sessionFixture();
+    session.session.cliConfigDir = root;
+    try {
+      expect(readSessionStrictModels(session)).toBeNull();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
