@@ -31,7 +31,10 @@ export function dingtalkTextParts(text: string, budget = 3000): string[] {
     part += point; bytes += size;
   }
   if (part) result.push(part);
-  return result;
+  // A boundary can split off a whitespace-only fragment (e.g. a trailing newline
+  // right after an exact-budget chunk). It would be sent as an empty message and
+  // may be rejected by the platform; whitespace carries no content.
+  return result.filter(part => part.trim().length > 0);
 }
 
 export interface DingtalkOutboundOptions {

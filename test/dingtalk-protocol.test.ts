@@ -54,6 +54,20 @@ describe('DingTalk protocol boundaries', () => {
     expect(sanitizeDingtalkText('see http://127.1:456/t and https://[::1]:44/a')).not.toMatch(/127\.1|\[::1\]/);
     expect(sanitizeDingtalkText('https://example.com')).toBe('https://example.com');
   });
+  it('drops whitespace-only fragments split off at a chunk boundary', () => {
+    // A trailing newline after an exact-budget chunk must not become a blank message.
+    const trailingNewline = dingtalkTextParts('a'.repeat(3000) + '\n');
+    expect(trailingNewline).toHaveLength(1);
+    expect(trailingNewline[0]).toBe('a'.repeat(3000));
+    // The author-noted shape: a long trailing whitespace run crossing the boundary.
+    const whitespaceTail = dingtalkTextParts('a' + ' '.repeat(3000));
+    expect(whitespaceTail).toHaveLength(1);
+    expect(whitespaceTail[0].trim()).toBe('a');
+    // Positive control: real content after a boundary still produces multiple parts.
+    const withTailContent = dingtalkTextParts('a'.repeat(3000) + 'b');
+    expect(withTailContent).toHaveLength(2);
+    expect(withTailContent[1]).toBe('b');
+  });
   it('allows only the trusted WSS endpoint family and encodes one-use tickets', () => {
     expect(new URL(dingtalkSocketUrl('wss://wss-open-connection-cn.dingtalk.com/connect?x=y', 'a&b')).searchParams.get('ticket')).toBe('a&b');
     for (const url of ['ws://wss-open-connection.dingtalk.com/connect',
