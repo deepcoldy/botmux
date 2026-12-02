@@ -3,6 +3,7 @@ import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-c
 import { createDurableReplicaPoolRegistry } from '../src/services/durable-replica-pool.js';
 import {
   executeDurableReplicasCommand,
+  isReplicasTimeoutResult,
   parseDurableReplicasArgs,
   runDurableReplicasCommand,
 } from '../src/cli/durable-replicas.js';
@@ -336,6 +337,16 @@ describe('botmux replicas CLI', () => {
     expect(JSON.parse(res.output)).toMatchObject({ ok: false, error: 'drain_timeout' });
     expect(elapsedMs).toBeLessThan(1_800);
     await store.close();
+  });
+
+  it('classifies timeout results for hard provider teardown', () => {
+    const timeout = (error: string) => ({ exitCode: 1, output: '', data: { ok: false, error } });
+    expect(isReplicasTimeoutResult(timeout('drain_timeout'))).toBe(true);
+    expect(isReplicasTimeoutResult(timeout('drain_target_not_registered'))).toBe(true);
+    expect(isReplicasTimeoutResult(timeout('drain_superseded'))).toBe(false);
+    expect(isReplicasTimeoutResult(timeout('replica_control_occupied'))).toBe(false);
+    expect(isReplicasTimeoutResult({ exitCode: 0, output: '', data: { ok: true } })).toBe(false);
+    expect(isReplicasTimeoutResult({ exitCode: 1, output: '', data: null })).toBe(false);
   });
 
   it('blocks session-scoped execution and requires primary coordination mode', async () => {

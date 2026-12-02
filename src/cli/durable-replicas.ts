@@ -296,13 +296,22 @@ export async function executeDurableReplicasCommand(
   if (command.action === 'drain' && command.wait && waitDeadline !== undefined) {
     const racedControl = await raceWithBudget(setControlPromise, waitDeadline - now());
     if (racedControl.kind === 'timed_out') {
-      const data = { ok: false, replicaId: command.replicaId, error: 'drain_timeout' };
+      // The race only stops waiting; the underlying setControlMode write is not
+      // cancelled and may still commit (remote applied / local no response).
+      const data = {
+        ok: false,
+        replicaId: command.replicaId,
+        error: 'drain_timeout',
+        phase: 'control_write',
+        outcome: 'unknown',
+        verifyWith: 'botmux replicas list --json',
+      };
+      const advisory = `${command.replicaId}: drain timed out after ${command.timeoutSec}s while applying control mode; `
+        + 'the control write was not cancelled and may still be applied — run `botmux replicas list` to verify before retrying or resuming';
       return {
         exitCode: 1,
         data,
-        output: command.json
-          ? JSON.stringify(data)
-          : `${command.replicaId}: drain timed out after ${command.timeoutSec}s while applying control mode`,
+        output: command.json ? JSON.stringify(data) : advisory,
       };
     }
     result = racedControl.value;
@@ -437,6 +446,22 @@ export async function executeDurableReplicasCommand(
   }
 }
 
+const REPLICAS_TIMEOUT_ERRORS = new Set(['drain_timeout', 'drain_target_not_registered']);
+
+/**
+ * Timeout-class results may leave raced control-write/snapshot I/O in flight
+ * against the coordination provider. The CLI entry uses this to choose hard
+ * provider termination instead of a graceful close that could wait on the
+ * provider request timeout outside the declared --timeout budget.
+ */
+export function isReplicasTimeoutResult(result: DurableReplicasExecutionResult): boolean {
+  if (result.exitCode !== 1 || typeof result.data !== 'object' || result.data === null) {
+    return false;
+  }
+  const error = (result.data as { error?: unknown }).error;
+  return typeof error === 'string' && REPLICAS_TIMEOUT_ERRORS.has(error);
+}
+
 export async function runDurableReplicasCommand(
   args: readonly string[],
   options?: { isBlockedInSession?: boolean; env?: NodeJS.ProcessEnv },
@@ -452,11 +477,20 @@ export async function runDurableReplicasCommand(
     await runtime?.close().catch(() => undefined);
     throw new Error('BOTMUX_COORDINATION_MODE=primary is required for botmux replicas');
   }
+  let result: DurableReplicasExecutionResult | undefined;
   try {
-    const res = await executeDurableReplicasCommand(command, { store: runtime.store });
-    process.stdout.write(`${res.output}\n`);
-    return res.exitCode;
+    result = await executeDurableReplicasCommand(command, { store: runtime.store });
+    process.stdout.write(`${result.output}\n`);
+    return result.exitCode;
   } finally {
-    await runtime.close().catch(() => runtime.terminate());
+    if (result && isReplicasTimeoutResult(result)) {
+      // Timeout paths can have detached provider I/O (raced control write or
+      // snapshot). Terminate the provider immediately so process exit stays
+      // within the --timeout budget; graceful close would await the provider
+      // request timeout outside that budget.
+      runtime.terminate();
+    } else {
+      await runtime.close().catch(() => runtime.terminate());
+    }
   }
 }

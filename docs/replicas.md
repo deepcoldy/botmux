@@ -70,13 +70,23 @@ botmux replicas resume <replicaId> [--reason <text>] [--actor <id>] [--json]
 | 0 | — | 控制写入成功；`--wait` 时表示已确认排空或曾注册副本已离线 |
 | 1 | `replica_control_<kind>` | 控制写入未应用（如租约占用 `occupied`、版本冲突 `conflict`） |
 | 1 | `drain_superseded` | 等待期间出现更高代次且目标模式不是 draining（被 resume/serving 覆盖），立即失败 |
-| 1 | `drain_timeout` | 总预算耗尽仍未确认排空：快照中仍有会话/轮次，或控制写入/某轮快照 I/O 超过剩余预算（含慢 provider）；尚未成功拉回任何快照时的超时也归此类 |
+| 1 | `drain_timeout` | 总预算耗尽仍未确认排空：快照中仍有会话/轮次，或控制写入/某轮快照 I/O 超过剩余预算（含慢 provider）；尚未成功拉回任何快照时的超时也归此类。控制写阶段超时带 `phase:"control_write"`、`outcome:"unknown"`，须先 `list` 核查（见下） |
 | 1 | `drain_target_not_registered` | 已成功拉回集群快照、但等待全程未观察到该 replicaId 的任何 node 记录：control-only 幻影（ID 拼错、副本从未注册或 node 记录缺失）不被当作排空成功 |
 | 2 | — | 参数错误、会话内调用、缺少 primary/provider 环境或存储/协议异常（错误信息打到 stderr） |
 
 `drain_target_not_registered` 是 fail-closed 保护：聚合层会把只有控制记录的 ID
 投影成 `offline/drained`，但 `--wait` 不接受这种没有节点证据的终态，避免 CI/CD
 滚动门禁因 ID 错误或节点未注册而误放行。
+
+**超时不等于变更未发生。** `raceWithBudget` 只让命令停止等待，不取消底层
+`setControlMode` 写入或 provider I/O：控制写阶段超时（JSON 带
+`phase:"control_write"`、`outcome:"unknown"`）时，控制记录可能在命令返回后才
+落盘（外部 provider 还存在「远端已提交、本地未收到响应」的窗口）。自动化遇到
+`drain_timeout` 后应先执行 `botmux replicas list --json` 核查目标副本的
+`control` 代次与 `desiredMode`，再决定重试 drain 还是 resume，不要把超时当作
+「没有下发过排空」。超时类结果返回时，CLI 入口会直接 `terminate()` 协调
+provider 子进程（不等 graceful close 的 provider 请求超时），保证进程退出时间
+不超出 `--timeout` 预算；非超时路径仍走 graceful close。
 
 ## CI/CD 滚动发布示例
 
@@ -97,11 +107,11 @@ botmux replicas resume "$REPLICA_ID" \
 
 `--wait` 的 `--timeout` 是覆盖整个等待过程的总墙钟预算：deadline 在
 `setControlMode` 控制写入之前建立，控制写入与每轮 `listClusterSnapshot()`
-都通过 `raceWithBudget` 施加剩余预算上限——慢的在途 I/O 不会把命令拖到
-`--timeout` 之外（实测 2.5s 慢快照配合 `--timeout 1` 约 1s 返回）。预算竞速
-不通过 AbortSignal 取消底层 I/O；命令返回后 `runDurableReplicasCommand`
-的 finally 会关闭 coordination runtime（外部 provider 子进程随之回收）。
-轮询间隔仍由 `--poll-ms` 控制，每轮结束按剩余预算 sleep。
+都通过 `raceWithBudget` 施加剩余预算上限——慢的在途 I/O 不会把命令的等待
+拖到 `--timeout` 之外（实测 2.5s 慢快照配合 `--timeout 1` 约 1s 返回）。
+预算竞速不通过 AbortSignal 取消底层 I/O；超时返回后 CLI 硬终止 coordination
+provider（见上「超时不等于变更未发生」），进程随即退出。轮询间隔仍由
+`--poll-ms` 控制，每轮结束按剩余预算 sleep。
 
 ## Dashboard 面板
 
