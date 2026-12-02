@@ -6,10 +6,11 @@ import { join } from 'node:path';
 
 // Vitest-only: these cases replay coarse-timestamp filesystem semantics
 // (Apple msdosfs/FAT quantizes mtime and ctime to 2-second DOS ticks with
-// ctime == mtime; 1-second granularity filesystems quantize to whole seconds)
-// and clock rollback, which real ext4 temp dirs cannot reproduce because the
-// kernel keeps nanosecond ctime. Real open/read/write/rename run against a
-// temp directory; only stat timestamps and the clock are controlled.
+// ctime == mtime; 1-second granularity filesystems quantize to whole seconds;
+// an NFS server's coarse clock may also lag the daemon) and clock rollback,
+// which real ext4 temp dirs cannot reproduce because the kernel keeps
+// nanosecond ctime. Real open/read/write/rename run against a temp directory;
+// only stat timestamps and the clock are controlled.
 const ctrl = vi.hoisted(() => ({
   pinIndexStats: false,
   pinSessionsDirStats: false,
@@ -131,9 +132,8 @@ describe('AtomCode usage cache: coarse timestamp quanta and clock rollback', () 
     writeTokens(10);
     expect(readAtomcodeUsage(indexPath, WIRE_ID, true)?.tokens?.inputTokens).toBe(10);
 
-    // T0+1.1s: past the old 1050ms coarse window but still inside the 2050ms
-    // guard that must cover the 2s FAT tick. The unchanged read ages the entry
-    // without dropping the racy digest.
+    // T0+1.1s: an unchanged re-read verifies the retained digest and keeps
+    // the coarse entry racy (coarse stamps never age out of the digest backstop).
     vi.setSystemTime(t0 + 1100);
     expect(readAtomcodeUsage(indexPath, WIRE_ID, true)?.tokens?.inputTokens).toBe(10);
 
@@ -148,11 +148,11 @@ describe('AtomCode usage cache: coarse timestamp quanta and clock rollback', () 
     expect(ctrl.readSyncCalls).toBeGreaterThan(0);
   });
 
-  it('clock rollback after the racy window aged out re-checks racy on the file hit and re-parses', () => {
-    // 1-second-granularity FS: the entry ages to racy=false at T0+2.1s (past
-    // both 1050ms and 2050ms windows, digest dropped); the clock then rolls
-    // back to T0+0.2s and a same-stamp same-size overwrite lands. Trusting the
-    // historical racy=false would serve the old snapshot with zero reads.
+  it('clock rollback with a same-stamp overwrite is caught by the retained coarse digest', () => {
+    // Coarse 1s stamps stay racy for the entry's whole life. Advance the clock
+    // and re-read unchanged bytes (digest verified, snapshot retained), then
+    // roll the clock back to T0+0.2s and land a same-stamp same-size overwrite;
+    // the digest mismatch must force a re-parse instead of serving stale 10.
     const t0 = alignedTime('2026-12-02T09:00:00Z', 1000);
     vi.useFakeTimers();
     vi.setSystemTime(t0);
@@ -206,6 +206,61 @@ describe('AtomCode usage cache: coarse timestamp quanta and clock rollback', () 
 
     // Roll the clock back and rename the bucket inside the same quantum.
     vi.setSystemTime(t0 + 200);
+    renameSync(bucketA, bucketB);
+    ctrl.sessionsReaddirCalls = 0;
+    const found = findAtomcodeSessionIndexPath(root, WIRE_ID, CWDS);
+    expect(found).toBe(indexPathB);
+    expect(ctrl.sessionsReaddirCalls).toBeGreaterThan(0);
+  });
+
+  it('NFS server coarse clock lagging the daemon: same-stamp overwrite is re-parsed', () => {
+    // An NFS server may assign 1-second-quantized timestamps from a clock that
+    // lags the daemon by several seconds. The first read then sees a large
+    // positive now-minus-ctime delta and the absolute window classifies the
+    // fresh coarse file as stable; the coarse stamp must stay racy instead.
+    const daemonT0 = alignedTime('2026-12-02T10:00:00Z', 1000);
+    const serverStampNs = BigInt(daemonT0 - 5_000) * 1_000_000n;
+    vi.useFakeTimers();
+    vi.setSystemTime(daemonT0);
+    ctrl.pinIndexStats = true;
+    ctrl.fileStampNs = serverStampNs;
+
+    const bucketDir = join(root, 'sessions', 'bucket01');
+    mkdirSync(bucketDir, { recursive: true });
+    const indexPath = join(bucketDir, `${NATIVE_ID}.index`);
+    const writeTokens = (input: number) => writeFileSync(indexPath, JSON.stringify(indexDocument(input)));
+
+    writeTokens(10);
+    expect(readAtomcodeUsage(indexPath, WIRE_ID, true)?.tokens?.inputTokens).toBe(10);
+
+    // Same server-side 1s quantum, same byte length (10 -> 20), content changed.
+    writeTokens(20);
+    ctrl.readSyncCalls = 0;
+    const snapshot = readAtomcodeUsage(indexPath, WIRE_ID, true);
+    expect(snapshot?.tokens?.inputTokens).toBe(20);
+    expect(ctrl.readSyncCalls).toBeGreaterThan(0);
+  });
+
+  it('NFS server coarse clock lag: directory cache rescans after an in-quantum bucket rename', () => {
+    const daemonT0 = alignedTime('2026-12-02T10:30:00Z', 1000);
+    const serverDirStampNs = BigInt(daemonT0 - 5_000) * 1_000_000n;
+    vi.useFakeTimers();
+    vi.setSystemTime(daemonT0);
+    ctrl.pinSessionsDirStats = true;
+    ctrl.dirStampNs = serverDirStampNs;
+
+    const sessionsDir = join(root, 'sessions');
+    const bucketA = join(sessionsDir, 'bucket-a');
+    const bucketB = join(sessionsDir, 'bucket-b');
+    mkdirSync(bucketA, { recursive: true });
+    const indexPathA = join(bucketA, `${NATIVE_ID}.index`);
+    const indexPathB = join(bucketB, `${NATIVE_ID}.index`);
+    writeFileSync(indexPathA, JSON.stringify(indexDocument(10)));
+
+    expect(findAtomcodeSessionIndexPath(root, WIRE_ID, CWDS)).toBe(indexPathA);
+
+    // Rename inside the same server timestamp quantum; the pinned dir stamp
+    // is unchanged but the cached bucket list must not be reused.
     renameSync(bucketA, bucketB);
     ctrl.sessionsReaddirCalls = 0;
     const found = findAtomcodeSessionIndexPath(root, WIRE_ID, CWDS);

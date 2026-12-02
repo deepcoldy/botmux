@@ -23,20 +23,18 @@ const MAX_ATOMCODE_TURN_STATS = 100_000;
 const CACHE_TTL_MS = 1_000;
 const CACHE_MAX_ENTRIES = 128;
 const SESSIONS_DIR_CACHE_MAX_ENTRIES = 64;
-/** Classic Git racy-stat guard window: when a file's mtime/ctime is within this
- *  window of the observation time, coarse filesystem timestamp quanta (1–4 ms on
- *  Linux jiffies; widened to 2,050 ms when sub-second ns are zero on coarse
- *  filesystems) can mask a same-size in-place overwrite. The coarse window must
- *  span the full timestamp quantum plus the fine window's margin: 1-second
- *  granularity filesystems (HFS+, ext3, Linux vfat) quantize to whole seconds,
- *  and Apple msdosfs/FAT quantizes DOS timestamps to 2-second ticks with
- *  ctime == mtime (`t & ~1` in msdosfs_conv.c), so 1,050 ms would age an entry
- *  out of racy inside the same 2-second bucket. Entries read inside this window
- *  store a SHA-256 digest of the raw bytes so back-to-back calls skip
- *  `JSON.parse` on unchanged bytes while still catching same-quantum,
- *  same-size mutations immediately. */
+/** Fine-grained (nanosecond) timestamp racy-stat window, matching the classic
+ *  Git guard: when a file's mtime/ctime is within this window of the observation
+ *  time, Linux jiffy quanta (1–4 ms) can mask a same-size in-place overwrite.
+ *  Coarse-quantum filesystems (zero sub-second ns) are handled differently:
+ *  `isRacyTimestamp` treats every read of such a stamp as racy for the whole
+ *  cache lifetime, because the absolute wall-clock window cannot bound the
+ *  uncertainty when the timestamp clock itself is coarse or skewed (e.g. an
+ *  NFS server clock lagging the daemon, Apple msdosfs 2-second DOS ticks with
+ *  ctime == mtime). Racy entries store a SHA-256 digest of the raw bytes so
+ *  back-to-back calls skip `JSON.parse` on unchanged bytes while still
+ *  catching same-quantum, same-size mutations immediately. */
 const RACY_STAT_WINDOW_MS = 50;
-const COARSE_FS_RACY_STAT_WINDOW_MS = 2_050;
 const NATIVE_SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
 interface FileStamp {
@@ -172,17 +170,26 @@ function dirStampsEqual(a: DirStamp, b: DirStamp): boolean {
 function isRacyTimestamp(nowMs: number, stat: BigIntStats): boolean {
   const mtimeMs = Number(stat.mtimeNs) / 1e6;
   const ctimeMs = Number(stat.ctimeNs) / 1e6;
-  // Coarse-timestamp filesystems report zero sub-second ns: 1s ticks on
-  // HFS+/ext3/Linux vfat, or 2s DOS ticks (ctime == mtime) on Apple msdosfs.
-  // The widened 2,050 ms window spans the 2s quantum plus observation margin.
-  const coarseSecondFs = (stat.mtimeNs % 1_000_000_000n === 0n)
+  // Both timestamps on a coarse quantum (zero sub-second ns): whole-second
+  // ticks on HFS+/ext3/NFS, or 2-second DOS ticks with ctime == mtime on
+  // Apple msdosfs/FAT. (Linux vfat is mixed — mtime 2s but ctime ~10ms — so
+  // it does not match this AND; its fine ctime still advances on writes.)
+  // For these stamps the five-field equality cannot prove content identity,
+  // and the absolute wall-clock window is unreliable when the timestamp
+  // clock is skewed relative to the daemon — an NFS server with a coarse
+  // clock several seconds BEHIND makes a freshly written file look far
+  // outside any window on the first read. Stay racy for the entry's whole
+  // life so callers keep the digest comparison / directory rescan backstop.
+  const coarseQuantum = (stat.mtimeNs % 1_000_000_000n === 0n)
     && (stat.ctimeNs % 1_000_000_000n === 0n);
-  const windowMs = coarseSecondFs ? COARSE_FS_RACY_STAT_WINDOW_MS : RACY_STAT_WINDOW_MS;
-  // Never use Math.abs on ctimeMs: userspace cannot forge a future ctime on
-  // POSIX, so ctimeMs > nowMs (backward NTP step, NFS skew, or past fake clock)
-  // produces a negative delta and safely stays racy rather than serving stale data.
-  return Math.abs(nowMs - mtimeMs) < windowMs
-    || (nowMs - ctimeMs) < windowMs;
+  if (coarseQuantum) return true;
+  // Fine-grained stamps: the proximity window covers jiffy quanta and clock
+  // skew in the conservative ctime direction. Never use Math.abs on ctimeMs:
+  // userspace cannot forge a future ctime on POSIX, so ctimeMs > nowMs
+  // (backward NTP step, NFS skew, or past fake clock) produces a negative
+  // delta and safely stays racy rather than serving stale data.
+  return Math.abs(nowMs - mtimeMs) < RACY_STAT_WINDOW_MS
+    || (nowMs - ctimeMs) < RACY_STAT_WINDOW_MS;
 }
 
 function lstatBigIntOrNull(path: string): BigIntStats | null {
