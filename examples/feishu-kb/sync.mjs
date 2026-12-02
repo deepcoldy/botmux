@@ -196,11 +196,15 @@ export async function syncKnowledgePacks(rawCfg, {
   // 1. Discover target allowlisted docx documents across configured packs
   const targets = [];
   const skipped = [];
-  const seenTokens = new Set();
+  // Dedup is scoped per pack: the same Wiki node may be declared in several
+  // packs (e.g. a shared policy doc) and must be materialized under each
+  // pack's path so per-profile mounts each see it.
+  const seenTargets = new Set();
 
   const addTarget = item => {
-    if (seenTokens.has(item.node_token) || targets.length >= cfg.max_documents) return;
-    seenTokens.add(item.node_token);
+    const key = `${item.pack_id}\u0000${item.node_token}`;
+    if (seenTargets.has(key) || targets.length >= cfg.max_documents) return;
+    seenTargets.add(key);
     targets.push(item);
   };
 
@@ -301,7 +305,7 @@ export async function syncKnowledgePacks(rawCfg, {
     const baseUrl = String(mediaCfg.base_url || 'https://api.openai.com/v1').trim();
     const apiStyle = String(mediaCfg.api_style || 'responses').trim();
     const model = String(mediaCfg.model || '').trim();
-    const maxNew = Math.max(1, Number(mediaCfg.max_new_per_sync || 50));
+    const maxNew = Math.max(1, Math.floor(Number.isFinite(Number(mediaCfg.max_new_per_sync)) ? Number(mediaCfg.max_new_per_sync) : 50));
     let processedNew = 0;
 
     for (const { item, markdown } of rawDocs) {
@@ -325,8 +329,9 @@ export async function syncKnowledgePacks(rawCfg, {
             if (proc.status !== 0 || !existsSync(outFile)) throw new Error(`media_preview_failed:${proc.status}`);
           }
           const imgBytes = readFileSync(outFile);
-          let summary = img.alt || '';
-          if (apiKey && model) {
+          const visionReady = Boolean(apiKey && model);
+          let summary = '';
+          if (visionReady) {
             summary = await callVisionApi({
               baseUrl,
               apiKey,
@@ -339,22 +344,32 @@ export async function syncKnowledgePacks(rawCfg, {
               alt: img.alt,
               fetchImpl,
             });
+          } else {
+            // Alt text is a free fallback for this snapshot's annotations only.
+            // It must NOT be persisted as a vision_summary: doing so would poison
+            // the media cache and permanently skip the real model once credentials
+            // are configured later.
+            summary = img.alt || '';
           }
-          if (summary) {
-            itemsMap[img.token] = {
+          if (!summary) continue;
+          if (visionReady) {
+            const record = {
               token: img.token,
               mime: img.mime,
               file: `${img.token}${ext}`,
               sha256: sha256(imgBytes),
               doc_token: item.node_token,
               pack_id: item.pack_id,
-              vision_model: model || null,
+              vision_model: model,
               vision_summary: summary,
               updated_at: syncedAt,
             };
-            mediaItems[img.token] = itemsMap[img.token];
+            itemsMap[img.token] = record;
+            mediaItems[img.token] = record;
             mediaSummary.understood += 1;
             processedNew += 1;
+          } else {
+            mediaItems[img.token] = { token: img.token, vision_summary: summary };
           }
         } catch {
           mediaSummary.errors += 1;
@@ -410,7 +425,25 @@ export async function syncKnowledgePacks(rawCfg, {
   const contentEntries = fetched
     .map(f => ({ relative_path: f.meta.relative_path, sha256: f.meta.sha256, title: f.meta.title }))
     .sort((a, b) => a.relative_path.localeCompare(b.relative_path));
-  const bundleDigest = sha256(JSON.stringify(contentEntries));
+  // Pack-level label/authority and per-source usage/authority are rendered into
+  // INDEX.md/manifest but are not part of the document bytes; the snapshot digest
+  // must cover them too, otherwise editing those semantics returns "unchanged"
+  // and agents keep reading the old guidance. synced_at is excluded (it changes
+  // on every run and must not force a new snapshot).
+  const packsSummary = cfg.packs.map(({ sources: _sources, ...rest }) => rest);
+  const semanticEntries = fetched
+    .map(f => ({
+      relative_path: f.meta.relative_path,
+      usage: f.meta.usage || '',
+      authority_note: f.meta.authority_note || '',
+    }))
+    .sort((a, b) => a.relative_path.localeCompare(b.relative_path));
+  const bundleDigest = sha256(JSON.stringify({
+    docs: contentEntries,
+    space_name: cfg.space_name,
+    packs: packsSummary,
+    semantics: semanticEntries,
+  }));
   const snapshotId = bundleDigest.slice(0, 16);
 
   if (dryRun) {
@@ -423,6 +456,14 @@ export async function syncKnowledgePacks(rawCfg, {
       total_bytes: totalBytes,
       packs: cfg.packs.map(p => ({ id: p.id, label: p.label, source_count: p.source_count })),
     };
+  }
+
+  // If every fetched document was filtered by the total-byte budget, do not
+  // publish an empty snapshot and repoint `current` at it: that would silently
+  // invalidate a previously good knowledge base. Fail loudly and leave the
+  // existing current pointer/snapshot untouched; the operator raises budgets.
+  if (fetched.length === 0) {
+    throw new Error('all_documents_exceed_total_bytes_budget');
   }
 
   const snapshotsDir = join(cfg.snapshot_root, 'snapshots');
@@ -458,7 +499,6 @@ export async function syncKnowledgePacks(rawCfg, {
       chmodSync(outPath, 0o444);
       docsMeta.push(meta);
     }
-    const packsSummary = cfg.packs.map(({ sources: _s, ...rest }) => rest);
     const indexMd = renderIndexMarkdown({
       docs: docsMeta,
       skipped,

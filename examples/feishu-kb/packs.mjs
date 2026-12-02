@@ -73,6 +73,17 @@ export function atomicSymlink(target, linkPath) {
   }
 }
 
+// Operator-tunable bounds must be finite integers; a NaN would silently disable
+// the document/byte caps and distort snapshot retention slicing.
+function positiveIntConfig(value, fallback, field, min) {
+  if (value === undefined || value === null || value === '') return fallback;
+  const n = Number(value);
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n < min) {
+    throw new Error(`Invalid ${field}: expected an integer >= ${min}, got ${String(value)}`);
+  }
+  return n;
+}
+
 export function normalizeConfig(rawCfg) {
   if (!rawCfg || typeof rawCfg !== 'object' || Array.isArray(rawCfg)) {
     throw new Error('Knowledge Pack config must be a JSON object');
@@ -136,7 +147,10 @@ export function normalizeConfig(rawCfg) {
         space_id: String(rawSrc.space_id || spaceId).trim(),
         node_token: token,
         title: String(rawSrc.title || token).trim(),
-        url: String(rawSrc.url || `${wikiBaseUrl}/${token}`).trim(),
+        // Config-supplied URLs may carry signed query secrets (token /
+        // X-Amz-Signature); redact at this normalization chokepoint so the
+        // value reaching frontmatter, INDEX.md and manifest.json is clean.
+        url: sanitizeMarkdown(String(rawSrc.url || `${wikiBaseUrl}/${token}`).trim()),
         usage: String(rawSrc.usage || '').trim(),
         expand_children: Boolean(rawSrc.expand_children),
         max_depth: Math.max(1, Math.min(3, Number(rawSrc.max_depth || 2))),
@@ -169,11 +183,11 @@ export function normalizeConfig(rawCfg) {
     space_id: String(rawCfg.space_id || '').trim(),
     space_name: String(rawCfg.space_name || rawCfg.space_id || 'Feishu Knowledge').trim(),
     snapshot_root: String(rawCfg.snapshot_root || ''),
-    keep_snapshots: Math.max(1, Number(rawCfg.keep_snapshots || 5)),
+    keep_snapshots: positiveIntConfig(rawCfg.keep_snapshots, 5, 'keep_snapshots', 1),
     allowed_obj_types: ['docx'],
-    max_documents: Math.max(1, Number(rawCfg.max_documents || 80)),
-    max_doc_bytes: Math.max(4096, Number(rawCfg.max_doc_bytes || 524288)),
-    max_total_bytes: Math.max(16384, Number(rawCfg.max_total_bytes || 8388608)),
+    max_documents: positiveIntConfig(rawCfg.max_documents, 80, 'max_documents', 1),
+    max_doc_bytes: positiveIntConfig(rawCfg.max_doc_bytes, 524288, 'max_doc_bytes', 4096),
+    max_total_bytes: positiveIntConfig(rawCfg.max_total_bytes, 8388608, 'max_total_bytes', 16384),
     media_enrichment: rawCfg.media_enrichment && typeof rawCfg.media_enrichment === 'object'
       ? { ...rawCfg.media_enrichment }
       : { enabled: false },

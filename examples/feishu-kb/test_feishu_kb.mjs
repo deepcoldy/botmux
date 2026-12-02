@@ -325,3 +325,149 @@ test('init, add, sync (responses + chat_completions vision), profile-scoped moun
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('R4 review regressions: pack-scoped dedup, budget-empty guard, metadata digest, url redaction, alt cache, numeric config', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'botmux-feishu-kb-r4-'));
+  try {
+    const fakeRunner = (docContentByToken = {}) => (cmd, args) => {
+      if (args.includes('+node-list')) {
+        return { status: 0, stdout: JSON.stringify({ ok: true, data: { has_more: false, nodes: [] } }), stderr: '' };
+      }
+      if (args.includes('+fetch')) {
+        const ref = args[args.indexOf('--doc') + 1];
+        const token = ref.includes('/') ? ref.split('/').pop().split('?')[0] : ref;
+        const content = docContentByToken[token] ?? `Body ${token}`;
+        return { status: 0, stdout: JSON.stringify({ ok: true, data: { document: { revision_id: 1, content } } }), stderr: '' };
+      }
+      if (args.includes('+media-preview')) {
+        writeFileSync(args[args.indexOf('--output') + 1], Buffer.from('\x89PNG fake'));
+        return { status: 0, stdout: '', stderr: '' };
+      }
+      throw new Error(`Unexpected command: ${cmd} ${args.join(' ')}`);
+    };
+
+    // F1: the same node declared in two packs must materialize under both packs.
+    const f1 = join(dir, 'f1');
+    const cfg1 = {
+      schema_version: 1, identity: 'bot', space_id: '7000000000000000001', snapshot_root: join(f1, 'snap'),
+      packs: [
+        { id: 'product', label: 'Product', sources: [{ node_token: 'SharedTok0001', title: 'Shared' }] },
+        { id: 'incidents', label: 'Incidents', sources: [{ node_token: 'SharedTok0001', title: 'Shared' }] },
+      ],
+    };
+    const r1 = await syncKnowledgePacks(cfg1, { runner: fakeRunner({ SharedTok0001: 'shared body' }), env: {} });
+    assert.equal(r1.documents, 2);
+    assert.ok(existsSync(join(f1, 'snap', 'current', 'feishu', 'product', 'SharedTok0001.md')));
+    assert.ok(existsSync(join(f1, 'snap', 'current', 'feishu', 'incidents', 'SharedTok0001.md')));
+    const m1 = mountPacksView({ snapshotRoot: join(f1, 'snap'), targetDir: join(f1, 'mount-inc'), packIds: ['incidents'] });
+    assert.equal(m1.document_count, 1);
+
+    // F2: when every doc exceeds the total budget, fail and keep the old current.
+    const f2 = join(dir, 'f2');
+    const cfg2 = {
+      schema_version: 1, identity: 'bot', space_id: '7000000000000000002', snapshot_root: join(f2, 'snap'),
+      max_total_bytes: 8388608,
+      packs: [{ id: 'kb', label: 'KB', sources: [{ node_token: 'BudgetTok0001', title: 'Budget' }] }],
+    };
+    await syncKnowledgePacks(cfg2, { runner: fakeRunner({ BudgetTok0001: 'small' }), env: {} });
+    const before = JSON.parse(readFileSync(join(f2, 'snap', 'current', 'manifest.json'), 'utf8'));
+    assert.equal(before.document_count, 1);
+    await assert.rejects(
+      syncKnowledgePacks({ ...cfg2, max_total_bytes: 16384 }, { runner: fakeRunner({ BudgetTok0001: 'y'.repeat(20000) }), env: {} }),
+      /budget/,
+    );
+    const after = JSON.parse(readFileSync(join(f2, 'snap', 'current', 'manifest.json'), 'utf8'));
+    assert.equal(after.document_count, 1);
+
+    // F3: pack/source semantic metadata changes must produce a new rendered snapshot.
+    const f3 = join(dir, 'f3');
+    const cfg3 = {
+      schema_version: 1, identity: 'bot', space_id: '7000000000000000003', snapshot_root: join(f3, 'snap'),
+      packs: [{ id: 'kb', label: 'Old Label', authority_note: 'OLD authority', sources: [{ node_token: 'MetaTok0001', title: 'Meta', usage: 'OLD usage' }] }],
+    };
+    const runner3 = fakeRunner({ MetaTok0001: 'stable body' });
+    await syncKnowledgePacks(cfg3, { runner: runner3, env: {} });
+    const cfg3b = JSON.parse(JSON.stringify(cfg3));
+    cfg3b.packs[0].label = 'New Label';
+    cfg3b.packs[0].authority_note = 'NEW authority';
+    cfg3b.packs[0].sources[0].usage = 'NEW usage';
+    const r3 = await syncKnowledgePacks(cfg3b, { runner: runner3, env: {} });
+    assert.equal(r3.status, 'updated');
+    const idx3 = readFileSync(join(f3, 'snap', 'current', 'feishu', 'INDEX.md'), 'utf8');
+    assert.ok(idx3.includes('New Label'));
+    assert.ok(idx3.includes('NEW authority'));
+    assert.ok(idx3.includes('NEW usage'));
+    assert.ok(!idx3.includes('OLD authority'));
+
+    // F4: signed query secrets in a configured source URL are redacted everywhere.
+    const f4 = join(dir, 'f4');
+    const signedUrl = 'https://feishu.cn/wiki/UrlTok00001?token=secretvalue123456&X-Amz-Signature=abcdef123456&x=1';
+    const cfg4 = {
+      schema_version: 1, identity: 'bot', space_id: '7000000000000000004', snapshot_root: join(f4, 'snap'),
+      packs: [{ id: 'kb', label: 'KB', sources: [{ node_token: 'UrlTok00001', title: 'URL', url: signedUrl }] }],
+    };
+    await syncKnowledgePacks(cfg4, { runner: fakeRunner({ UrlTok00001: 'body' }), env: {} });
+    const s4 = join(f4, 'snap', 'current');
+    const all4 = [
+      readFileSync(join(s4, 'feishu', 'kb', 'UrlTok00001.md'), 'utf8'),
+      readFileSync(join(s4, 'feishu', 'INDEX.md'), 'utf8'),
+      readFileSync(join(s4, 'manifest.json'), 'utf8'),
+    ].join('\n');
+    assert.ok(!all4.includes('secretvalue123456'));
+    assert.ok(!all4.includes('abcdef123456'));
+    assert.ok(all4.includes('[REDACTED]'));
+
+    // H1: alt text is annotation-only and must not poison the persistent vision cache.
+    const h1 = join(dir, 'h1');
+    const cfgH = {
+      schema_version: 1, identity: 'bot', space_id: '7000000000000000005', snapshot_root: join(h1, 'snap'),
+      media_enrichment: { enabled: true, media_root: join(h1, 'media'), base_url: 'https://api.example.invalid/v1', model: '', api_key: '' },
+      packs: [{ id: 'kb', label: 'KB', sources: [{ node_token: 'AltTok00001', title: 'Alt' }] }],
+    };
+    const runnerAlt = (cmd, args) => {
+      if (args.includes('+fetch')) {
+        return { status: 0, stdout: JSON.stringify({ ok: true, data: { document: { revision_id: 1, content: '<img src="AltImg000001" mime="image/png" alt="Fallback alt text" />' } } }), stderr: '' };
+      }
+      return fakeRunner({})(cmd, args);
+    };
+    const calls1 = [];
+    await syncKnowledgePacks(cfgH, {
+      runner: runnerAlt,
+      fetchImpl: async u => { calls1.push(u); return { ok: true, async json() { return { output_text: 'REAL' }; } }; },
+      env: {},
+    });
+    const idxH1 = JSON.parse(readFileSync(join(h1, 'media', 'index.json'), 'utf8'));
+    assert.equal(idxH1.items['AltImg000001'], undefined);
+    const cfgHb = JSON.parse(JSON.stringify(cfgH));
+    cfgHb.media_enrichment.api_key = 'k';
+    cfgHb.media_enrichment.model = 'vision-model';
+    const calls2 = [];
+    await syncKnowledgePacks(cfgHb, {
+      runner: runnerAlt,
+      fetchImpl: async u => { calls2.push(u); return { ok: true, async json() { return { output_text: 'REAL VISION' }; } }; },
+      env: {},
+    });
+    assert.equal(calls2.length, 1);
+    const idxH2 = JSON.parse(readFileSync(join(h1, 'media', 'index.json'), 'utf8'));
+    assert.equal(idxH2.items['AltImg000001']?.vision_summary, 'REAL VISION');
+
+    // H2: non-finite / non-integer numeric config is rejected; numeric strings accepted.
+    assert.throws(
+      () => normalizeConfig({ schema_version: 1, packs: [{ id: 'p', sources: [{ node_token: 'NaNtok00001' }] }], max_documents: 'unbounded' }),
+      /Invalid max_documents/,
+    );
+    assert.throws(
+      () => normalizeConfig({ schema_version: 1, packs: [{ id: 'p', sources: [{ node_token: 'NaNtok00001' }] }], keep_snapshots: 'five' }),
+      /Invalid keep_snapshots/,
+    );
+    const okCfg = normalizeConfig({
+      schema_version: 1, packs: [{ id: 'p', sources: [{ node_token: 'NaNtok00001' }] }],
+      max_total_bytes: '20000', max_documents: '3',
+    });
+    assert.equal(okCfg.max_total_bytes, 20000);
+    assert.equal(okCfg.max_documents, 3);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
