@@ -257,19 +257,39 @@ export function mountPacksView({ snapshotRoot, targetDir, packIds = null, profil
     throw new Error('Synced knowledge snapshot is incomplete');
   }
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
-  const wantedSet = packIds && packIds.length ? new Set(packIds) : null;
+  const wantedSet = packIds !== null && packIds !== undefined ? new Set(packIds) : null;
+  if (wantedSet?.size === 0) throw new Error('Pack selection must not be empty');
+  const allPacks = Array.isArray(manifest.packs) ? manifest.packs : [];
+  if (wantedSet) {
+    const available = new Set(allPacks.map(p => p.id));
+    const unknown = [...wantedSet].filter(id => !available.has(id));
+    if (unknown.length) throw new Error(`Unknown Knowledge Pack id(s): ${unknown.join(', ')}`);
+  }
   const allDocs = Array.isArray(manifest.documents) ? manifest.documents : [];
   const selected = wantedSet
     ? allDocs.filter(d => wantedSet.has(d.pack_id || d.category))
     : allDocs;
-  const allPacks = Array.isArray(manifest.packs) ? manifest.packs : [];
   const selectedPacks = wantedSet
     ? allPacks.filter(p => wantedSet.has(p.id))
     : allPacks;
 
   const absTarget = resolve(targetDir);
-  if (existsSync(absTarget) && lstatSync(absTarget).isSymbolicLink()) {
-    throw new Error('Mount target must not be a symlink');
+  if (existsSync(absTarget)) {
+    const stat = lstatSync(absTarget);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new Error('Mount target must be a real directory, not a symlink or file');
+    }
+    if (readdirSync(absTarget).length > 0) {
+      let previous = null;
+      try {
+        previous = JSON.parse(readFileSync(join(absTarget, 'manifest.json'), 'utf8'));
+      } catch {
+        // Unrecognized non-empty directories are never replaced.
+      }
+      if (previous?.kind !== 'feishu-kb-mounted-view') {
+        throw new Error('Refusing to replace a non-Feishu-Knowledge-Pack directory');
+      }
+    }
   }
   const staging = `${absTarget}.staging-${process.pid}-${randomUUID().slice(0, 8)}`;
   mkdirSync(staging, { recursive: true });
@@ -307,6 +327,7 @@ export function mountPacksView({ snapshotRoot, targetDir, packIds = null, profil
     writeFileSync(join(staging, 'INDEX.md'), indexMd, { encoding: 'utf8', mode: 0o444 });
     const mountedManifest = {
       schema_version: 1,
+      kind: 'feishu-kb-mounted-view',
       profile: profileName || null,
       mounted_packs: wantedSet ? [...wantedSet] : selectedPacks.map(p => p.id),
       snapshot_id: mountDigest.slice(0, 16),
@@ -325,11 +346,19 @@ export function mountPacksView({ snapshotRoot, targetDir, packIds = null, profil
       { encoding: 'utf8', mode: 0o444 },
     );
 
-    if (existsSync(absTarget)) {
-      rmSync(absTarget, { recursive: true, force: true });
-    }
     mkdirSync(dirname(absTarget), { recursive: true });
-    renameSync(staging, absTarget);
+    const backup = `${absTarget}.backup-${process.pid}-${randomUUID().slice(0, 8)}`;
+    const hadPrevious = existsSync(absTarget);
+    if (hadPrevious) renameSync(absTarget, backup);
+    try {
+      renameSync(staging, absTarget);
+    } catch (err) {
+      if (hadPrevious && existsSync(backup)) renameSync(backup, absTarget);
+      throw err;
+    }
+    if (hadPrevious) {
+      try { rmSync(backup, { recursive: true, force: true }); } catch { /* previous view remains recoverable */ }
+    }
     return {
       ok: true,
       target_dir: absTarget,

@@ -168,7 +168,7 @@ export async function runFeishuKbCommand(argv, { defaultConfigPath = '', cwd = p
   if (subcmd === 'mount') {
     if (!f.target) throw new Error('Require --target <dir>');
     const cfg = normalizeConfig(loadConfig(cfgPath));
-    const packIds = f.packs ? f.packs.split(',').map(s => s.trim()).filter(Boolean) : null;
+    const packIds = f.packs !== undefined ? f.packs.split(',').map(s => s.trim()).filter(Boolean) : null;
     return mountPacksView({
       snapshotRoot: cfg.snapshot_root,
       targetDir: f.target,

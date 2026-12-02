@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -244,6 +244,37 @@ test('init, add, sync (responses + chat_completions vision), profile-scoped moun
     assert.equal(alertIndex.includes('13812345678'), false);
     assert.equal(alertIndex.includes('child-oncall@example.com'), false);
     assert.ok(alertIndex.includes('[REDACTED_PHONE]'));
+
+    // A valid mounted view can be replaced, but an unrelated non-empty directory
+    // must never be recursively deleted by a mistaken --target.
+    const remountRes = mountPacksView({
+      snapshotRoot: snapRoot,
+      targetDir: alertMountDir,
+      packIds: ['incidents'],
+      profileName: 'alert',
+    });
+    assert.equal(remountRes.document_count, 2);
+    const mountedManifest = JSON.parse(readFileSync(join(alertMountDir, 'manifest.json'), 'utf8'));
+    assert.equal(mountedManifest.kind, 'feishu-kb-mounted-view');
+    const unrelatedDir = join(dir, 'unrelated-worktree');
+    mkdirSync(unrelatedDir);
+    writeFileSync(join(unrelatedDir, 'UNCOMMITTED.txt'), 'must survive');
+    assert.throws(() => mountPacksView({ snapshotRoot: snapRoot, targetDir: unrelatedDir }),
+      /Refusing to replace/);
+    assert.equal(readFileSync(join(unrelatedDir, 'UNCOMMITTED.txt'), 'utf8'), 'must survive');
+
+    // An explicitly empty selection must not widen to every pack; typos must not
+    // silently produce an empty profile view.
+    for (const selection of ['', ',', '   ']) {
+      await assert.rejects(runFeishuKbCommand([
+        'mount', '--config', cfgPath, '--target', join(dir, 'empty-selection'), '--packs', selection,
+      ]), /must not be empty/);
+    }
+    await assert.rejects(runFeishuKbCommand([
+      'mount', '--config', cfgPath, '--target', join(dir, 'unknown-selection'), '--packs', 'incidnets',
+    ]), /Unknown Knowledge Pack id/);
+    assert.equal(existsSync(join(dir, 'empty-selection')), false);
+    assert.equal(existsSync(join(dir, 'unknown-selection')), false);
 
     // Local bounded search. Three matching lines: the rate-limit body line in
     // each incidents doc, plus the rate-limit phrase in ChildDocx's (redacted) title.
