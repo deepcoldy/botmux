@@ -98,7 +98,7 @@ botmux session publish "$SID" --create-group --name "依赖升级排查"
 
 退出码：状态为 `failed` 或 `not_found` 时非 0；参数写错时为 2。
 
-> `session start` 失败（退出码非 0）时，输出的是底层 `headless run` 的原始 JSON，不是上面那种精简格式；会话 ID 在 `created.headlessId` 里。
+> `session start` 等待结束但轮次失败或超时（退出码非 0、输出中带 `result`）时，仍输出上面那种精简格式并沿用退出码，其中 `sessionId` 即底层的 `created.headlessId`，完整原始响应在 `raw` 字段里；只有提交被拒、参数错误等没有等待结果的非零退出，才原样输出底层 `headless run` 的 JSON。
 
 ## 发布和绑定：让人接手
 

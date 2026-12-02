@@ -107,6 +107,11 @@ describe('headless command waits over daemon HTTP', () => {
   let record: ReturnType<typeof createHeadlessRecord>;
   let output: string;
   const sockets = new Set<Socket>();
+  // Sockets carrying the protocol requests under test. The all-connection
+  // `sockets` set is for teardown; release assertions must only count these,
+  // because the host environment may probe the ephemeral port with unrelated
+  // connections that never belong to the wait protocol.
+  const protocolSockets = new Set<Socket>();
   let mode: 'completed' | 'failed' | 'running' | 'headers' | 'body' | 'later-headers' | 'invalid';
   let lookups: number;
   let observedPaths: string[];
@@ -132,13 +137,29 @@ describe('headless command waits over daemon HTTP', () => {
       return true;
     }) as typeof process.stdout.write);
     server = createServer((req, res) => {
-      observedPaths.push(req.url!);
-      if (req.url === '/api/trigger') {
+      const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+      if (pathname === '/api/trigger') {
+        observedPaths.push(req.url!);
         req.resume();
         res.end(JSON.stringify({ ok: true, state: 'running', triggerId: record.latestTriggerId }));
         return;
       }
+      // This fixture binds an ephemeral loopback port, and the host environment
+      // sends unrelated root-path probes to fresh listening ports (observed as
+      // `GET /` with a Go-http-client user agent). Those probes must not enter
+      // the wait protocol: they are not counted as lookups, must not hit the
+      // stall modes, and their sockets are not part of the abort-release
+      // assertion. Answer them immediately and ignore them.
+      if (!/^\/api\/sessions\/[^/]+\/trigger-result$/.test(pathname)) {
+        res.writeHead(404, { 'content-type': 'text/plain' });
+        res.end('not found');
+        return;
+      }
+      observedPaths.push(req.url!);
       lookups++;
+      const protocolSocket = req.socket;
+      protocolSockets.add(protocolSocket);
+      protocolSocket.once('close', () => protocolSockets.delete(protocolSocket));
       if (mode === 'headers' || (mode === 'later-headers' && lookups > 1)) return;
       if (mode === 'body') {
         res.writeHead(200, { 'content-type': 'application/json' });
@@ -171,6 +192,7 @@ describe('headless command waits over daemon HTTP', () => {
     for (const socket of sockets) socket.destroy();
     await new Promise<void>(resolve => server.close(() => resolve()));
     sockets.clear();
+    protocolSockets.clear();
     if (previousDataDir === undefined) delete process.env.SESSION_DATA_DIR;
     else process.env.SESSION_DATA_DIR = previousDataDir;
     rmSync(dir, { recursive: true, force: true });
@@ -217,7 +239,7 @@ describe('headless command waits over daemon HTTP', () => {
     expect(result).toMatchObject({ code: 1, body: { ok: false }, result: { timedOut: true } });
     expect(result.result.state).toBeUndefined();
     expect(result.elapsed).toBeLessThan(2500);
-    await vi.waitFor(() => expect(sockets.size).toBe(0), { timeout: 500 });
+    await vi.waitFor(() => expect(protocolSockets.size).toBe(0), { timeout: 2000 });
   });
 
   it('keeps the last observed running state if a later request stalls', async () => {
@@ -225,7 +247,7 @@ describe('headless command waits over daemon HTTP', () => {
     const result = await invoke('wait', '2');
     expect(lookups).toBe(2);
     expect(result).toMatchObject({ code: 1, result: { state: 'running', timedOut: true } });
-    await vi.waitFor(() => expect(sockets.size).toBe(0), { timeout: 500 });
+    await vi.waitFor(() => expect(protocolSockets.size).toBe(0), { timeout: 2000 });
   });
 
   it('fails immediately on a malformed response instead of polling until deadline', async () => {

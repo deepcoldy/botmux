@@ -98,7 +98,7 @@ Result states (`state`):
 
 Exit codes: non-zero when the state is `failed` or `not_found`; 2 for invalid arguments.
 
-> When `session start` fails (non-zero exit), it prints the raw JSON from the underlying `headless run`, not the compact format above; the session ID is in `created.headlessId`.
+> When `session start` ends because the turn failed or the wait timed out (non-zero exit and the output carries `result`), it still prints the compact format above with the same exit code; its `sessionId` is the underlying `created.headlessId`, and the full raw response is in `raw`. Only non-zero exits without a wait result (a rejected submission, invalid arguments, and similar) pass through the underlying `headless run` JSON unchanged.
 
 ## Publish and bind: hand it to people
 
