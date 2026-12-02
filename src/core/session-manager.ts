@@ -23,6 +23,7 @@ import { expandHome, validateWorkingDir } from './working-dir.js';
 import { config } from '../config.js';
 import { assistantMultiUserGroupsOff, assistantSoloGroupAdmission, resolveAssistantSpawn } from './assistant-spawn.js';
 import * as sessionStore from '../services/session-store.js';
+import type { TakeoverFailureBudget } from './takeover-failure-budget.js';
 import { groupContextEpoch, groupContextForPrompt } from '../services/group-context-prompt.js';
 import { getRuntimeTask, scheduledWorkingDirSwapReason, updateRuntimeTaskState } from './scheduler.js';
 import * as messageQueue from '../services/message-queue.js';
@@ -4654,6 +4655,12 @@ export async function ensureTerminalWorkerPort(ds: DaemonSession): Promise<numbe
   return ds.workerPort ?? undefined;
 }
 
+export interface DurableActiveSessionTakeoverOptions {
+  remoteResumeMode?: 'reattach' | 'close-control' | 'orphan-reconcile';
+  /** Ordinary message/handoff takeovers only; orphan proofs stay unbudgeted. */
+  failureBudget?: { budget: TakeoverFailureBudget; sessionKey: string };
+}
+
 export type DurableActiveSessionTakeoverResult =
   | { ok: true; ds: DaemonSession }
   | {
@@ -4668,14 +4675,20 @@ export type DurableActiveSessionTakeoverResult =
       activeSessionId?: string;
     };
 
-function activeCanonicalTakeoverUnsupportedReason(session: Session): string | undefined {
+function activeCanonicalTakeoverUnsupportedReason(
+  session: Session,
+  options?: DurableActiveSessionTakeoverOptions,
+): string | undefined {
   if (session.status !== 'active') return 'canonical Session is not active';
   if (!session.larkAppId) return 'canonical Session has no Lark application identity';
   if (session.backendType !== 'remote-runner' && session.cliId !== 'remote-runner') {
     return 'canonical Session does not use the Remote Runner backend';
   }
   const remote = normalizeRemoteRunnerBackendState(session.remoteBackendState);
-  if (!remote?.remoteSessionId) {
+  const allowProviderOnlyReattach = options?.remoteResumeMode === 'reattach'
+    && (session.remoteBackendState == null
+      || (remote?.generation === 0 && !remote.remoteSessionId && !remote.agentThreadId));
+  if (!remote?.remoteSessionId && !allowProviderOnlyReattach) {
     return 'canonical Session has no resumable Remote Runner state';
   }
   let requiredCapabilities: readonly string[] | undefined;
@@ -4684,8 +4697,13 @@ function activeCanonicalTakeoverUnsupportedReason(session: Session): string | un
   } catch {
     return 'canonical Session application is not configured on this replica';
   }
-  if (!requiredCapabilities?.includes('turn_recovery')) {
+  if (options?.remoteResumeMode !== 'orphan-reconcile'
+      && !requiredCapabilities?.includes('turn_recovery')) {
     return 'Remote Runner turn_recovery is not required on this replica';
+  }
+  if (options?.remoteResumeMode === 'orphan-reconcile'
+      && !requiredCapabilities?.includes('orphan_reconciliation')) {
+    return 'Remote Runner orphan_reconciliation is not required on this replica';
   }
   if (session.title?.startsWith('Adopt:') || session.adoptedFrom) {
     return 'adopted Sessions do not support active takeover';
@@ -4710,8 +4728,9 @@ function activeCanonicalTakeoverUnsupportedReason(session: Session): string | un
 export async function takeOverDurableActiveRemoteSession(
   canonical: Session,
   activeSessions: Map<string, DaemonSession>,
+  options?: DurableActiveSessionTakeoverOptions,
 ): Promise<DurableActiveSessionTakeoverResult> {
-  const unsupported = activeCanonicalTakeoverUnsupportedReason(canonical);
+  const unsupported = activeCanonicalTakeoverUnsupportedReason(canonical, options);
   if (unsupported) return { ok: false, error: 'unsupported_session', detail: unsupported };
   const expectedAppId = canonical.larkAppId!;
   const expectedSessionId = canonical.sessionId;
@@ -4841,7 +4860,13 @@ export async function takeOverDurableActiveRemoteSession(
     let admission: 'accepted' | 'deferred' | 'rejected' | undefined;
     let started = false;
     try {
-      started = forkWorker(ds, '', { resume: true, remoteResumeMode: 'reattach' }, {
+      const resumeMode = options?.remoteResumeMode ?? 'reattach';
+      started = forkWorker(ds, '', { resume: true }, {
+        remoteResumeMode: resumeMode,
+        ...(options?.failureBudget ? {
+          onPreReadyExit: () => options.failureBudget!.budget.recordFailure(options.failureBudget!.sessionKey),
+          onWorkerReady: () => options.failureBudget!.budget.recordSuccess(options.failureBudget!.sessionKey),
+        } : {}),
         deferDuringDeviceIsolation: false,
         onAdmission: value => { admission = value; },
       });
@@ -4852,6 +4877,7 @@ export async function takeOverDurableActiveRemoteSession(
       );
     }
     if (!started || admission !== 'accepted' || !ds.worker || ds.worker.killed) {
+      options?.failureBudget?.budget.recordFailure(options.failureBudget.sessionKey);
       if (activeSessions.get(key) === ds) activeSessions.delete(key);
       persisted.restoreQuarantinedAt = new Date().toISOString();
       try { sessionStore.updateSession(persisted); } catch { /* retry remains fail-closed */ }
