@@ -1,4 +1,8 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { createServer, type Server } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 vi.mock('node:child_process', () => ({
   execFileSync: vi.fn(),
@@ -7,6 +11,7 @@ vi.mock('node:child_process', () => ({
 
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
+  probeLiveTmuxServerVersion,
   probeTmuxFunctional,
   probeTmuxFunctionalWithRetry,
   classifyTmuxProbeFailure,
@@ -110,6 +115,58 @@ describe('tmux functional probe diagnostics', () => {
     const result = probeTmuxFunctionalWithRetry({ attempts: 3, baseDelayMs: 0 });
     expect(result).toEqual({ ok: true, version: 'tmux 3.3a' });
     expect(newSessionAttempts).toBe(3);
+  });
+});
+
+describe.skipIf(process.getuid === undefined)('selected live tmux server evidence', () => {
+  let root: string;
+  let socket: string;
+  let listener: Server;
+
+  beforeEach(async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'bp-')));
+    vi.stubEnv('TMUX_TMPDIR', root);
+    const socketDir = join(root, `tmux-${process.getuid!()}`);
+    mkdirSync(socketDir);
+    socket = join(socketDir, 'selected');
+    listener = createServer();
+    await new Promise<void>((resolve, reject) => {
+      listener.once('error', reject);
+      listener.listen(socket, resolve);
+    });
+  });
+
+  afterEach(async () => {
+    if (listener?.listening) await new Promise<void>(resolve => listener.close(() => resolve()));
+    if (root) rmSync(root, { recursive: true, force: true });
+    vi.unstubAllEnvs();
+  });
+
+  it('reads the version only from the exact selected socket', () => {
+    mockedExecFileSync.mockReturnValue('3.5a\n');
+    expect(probeLiveTmuxServerVersion('selected')).toEqual({ major: 3, minor: 5 });
+    expect(mockedExecFileSync.mock.calls[0]?.[1]).toEqual(['-S', socket, 'display-message', '-p', '#{version}']);
+    expect(probeLiveTmuxServerVersion('other')).toBeNull();
+    expect(probeLiveTmuxServerVersion()).toBeNull();
+    expect(mockedExecFileSync).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['', '3.1c', 'warning from a wrapper mentioning 3.5'])('rejects a non-modern version reply %j', (reply) => {
+    mockedExecFileSync.mockReturnValue(reply);
+    expect(probeLiveTmuxServerVersion('selected')).toBeNull();
+  });
+
+  it('rejects even valid-looking stdout if the query timed out', () => {
+    mockedExecFileSync.mockImplementation(() => {
+      throw Object.assign(new Error('timeout'), { code: 'ETIMEDOUT', stdout: '3.5a\n' });
+    });
+    expect(probeLiveTmuxServerVersion('selected')).toBeNull();
+  });
+
+  it('leaves cwd-relative roots to the full probe', () => {
+    vi.stubEnv('TMUX_TMPDIR', 'relative');
+    expect(probeLiveTmuxServerVersion('selected')).toBeNull();
+    expect(mockedExecFileSync).not.toHaveBeenCalled();
   });
 });
 
