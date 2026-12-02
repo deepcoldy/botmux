@@ -395,7 +395,13 @@ beforeEach(() => {
 describe('im.message.receive_v1 — forwarded topic clarification coalescing', () => {
   let handlers: ReturnType<typeof makeHandlers>;
 
+  async function flushForwardingEvents() {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    await vi.advanceTimersByTimeAsync(0);
+  }
+
   beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
     capturedHandlers = {};
     __resetAnchorQueues();
     __resetEventClaimsForTest();
@@ -412,6 +418,10 @@ describe('im.message.receive_v1 — forwarded topic clarification coalescing', (
     // Release the sessions-ready barrier so delayed seeds can flush during tests
     // (no real restoreActiveSessions() runs in the unit test harness).
     markForwardFollowupsSessionsReady(MY_APP_ID);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
   it('holds a topic seed, then starts from its root-linked clarification', async () => {
@@ -433,11 +443,11 @@ describe('im.message.receive_v1 — forwarded topic clarification coalescing', (
     });
 
     await capturedHandlers['im.message.receive_v1'](seed);
-    await flushEventWork();
+    await flushForwardingEvents();
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
 
     await capturedHandlers['im.message.receive_v1'](clarification);
-    await flushEventWork();
+    await flushForwardingEvents();
 
     expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
     expect(handlers.handleNewTopic).toHaveBeenCalledWith(clarification, expect.objectContaining({
@@ -446,7 +456,7 @@ describe('im.message.receive_v1 — forwarded topic clarification coalescing', (
       messageId: 'msg-forward-clarification',
       forwardSeedData: seed,
     }));
-    await new Promise(resolve => setTimeout(resolve, 30));
+    await vi.advanceTimersByTimeAsync(30);
     expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
   });
 
@@ -473,11 +483,11 @@ describe('im.message.receive_v1 — forwarded topic clarification coalescing', (
 
     capturedHandlers['im.message.receive_v1'](seed);
     capturedHandlers['im.message.receive_v1'](clarification);
-    await flushEventWork();
+    await flushForwardingEvents();
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
 
     resolveTopic('topic');
-    await flushEventWork();
+    await flushForwardingEvents();
 
     expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
     expect(handlers.handleNewTopic).toHaveBeenCalledWith(clarification, expect.objectContaining({
@@ -497,10 +507,10 @@ describe('im.message.receive_v1 — forwarded topic clarification coalescing', (
     });
 
     await capturedHandlers['im.message.receive_v1'](seed);
-    await flushEventWork();
+    await flushForwardingEvents();
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
 
-    await new Promise(resolve => setTimeout(resolve, 30));
+    await vi.advanceTimersByTimeAsync(30);
     expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
     expect(handlers.handleNewTopic).toHaveBeenCalledWith(seed, expect.objectContaining({
       scope: 'thread',
@@ -519,10 +529,10 @@ describe('im.message.receive_v1 — forwarded topic clarification coalescing', (
     });
 
     await capturedHandlers['im.message.receive_v1'](seed);
-    await flushEventWork();
+    await flushForwardingEvents();
     handlers.isSessionOwner.mockImplementation(anchor => anchor === 'msg-delayed-owner');
 
-    await new Promise(resolve => setTimeout(resolve, 30));
+    await vi.advanceTimersByTimeAsync(30);
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
     expect(handlers.handleThreadReply).toHaveBeenCalledOnce();
     expect(handlers.handleThreadReply).toHaveBeenCalledWith(seed, expect.objectContaining({
@@ -560,13 +570,13 @@ describe('im.message.receive_v1 — forwarded topic clarification coalescing', (
     });
 
     capturedHandlers['im.message.receive_v1'](seed);
-    await flushEventWork();
+    await flushForwardingEvents();
     capturedHandlers['im.message.receive_v1'](control);
-    await flushEventWork();
-    await new Promise(resolve => setTimeout(resolve, 30));
+    await flushForwardingEvents();
+    await vi.advanceTimersByTimeAsync(30);
 
     releaseControl();
-    await flushEventWork();
+    await flushForwardingEvents();
 
     expect(handlers.handleNewTopic).toHaveBeenCalledWith(control, expect.objectContaining({
       anchor: 'msg-serializer-seed',
@@ -589,7 +599,7 @@ describe('im.message.receive_v1 — forwarded topic clarification coalescing', (
     });
 
     await capturedHandlers['im.message.receive_v1'](event);
-    await flushEventWork();
+    await flushForwardingEvents();
 
     expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
     expect(handlers.handleNewTopic).toHaveBeenCalledWith(event, expect.objectContaining({
@@ -618,10 +628,10 @@ describe('im.message.receive_v1 — forwarded topic clarification coalescing', (
       });
 
       await capturedHandlers['im.message.receive_v1'](event);
-      await flushEventWork();
+      await flushForwardingEvents();
 
       expect(handlers.handleNewTopic).not.toHaveBeenCalled();
-      await new Promise(resolve => setTimeout(resolve, 30));
+      await vi.advanceTimersByTimeAsync(30);
       expect(handlers.handleNewTopic).toHaveBeenCalledWith(event, expect.objectContaining({
         anchor: `msg-${mentionMode}-delayed`,
       }));
@@ -647,7 +657,7 @@ describe('im.message.receive_v1 — forwarded topic clarification coalescing', (
       });
 
       await capturedHandlers['im.message.receive_v1'](event);
-      await flushEventWork();
+      await flushForwardingEvents();
 
       expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
       expect(handlers.handleNewTopic).toHaveBeenCalledWith(event, expect.objectContaining({
@@ -683,16 +693,19 @@ describe('im.message.receive_v1 — forwarded topic clarification coalescing', (
     });
 
     await capturedHandlers['im.message.receive_v1'](seed);
-    await flushEventWork();
+    await flushForwardingEvents();
     await capturedHandlers['im.message.receive_v1'](redirectedClarification);
-    await flushEventWork();
+    await flushForwardingEvents();
 
+    await vi.advanceTimersByTimeAsync(config.daemon.forwardFollowupWaitMs - 1);
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
-    await new Promise(resolve => setTimeout(resolve, 30));
+    await vi.advanceTimersByTimeAsync(1);
     expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
     expect(handlers.handleNewTopic).toHaveBeenCalledWith(seed, expect.objectContaining({
       forwardSeedData: undefined,
     }));
+    await vi.advanceTimersByTimeAsync(config.daemon.forwardFollowupWaitMs);
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
   });
 
   it('does not merge a root-linked clarification after the sender is revoked', async () => {
@@ -714,7 +727,7 @@ describe('im.message.receive_v1 — forwarded topic clarification coalescing', (
     });
 
     await capturedHandlers['im.message.receive_v1'](seed);
-    await flushEventWork();
+    await flushForwardingEvents();
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
 
     // Simulate /revoke between seed and clarification: keep an allowlist
@@ -725,12 +738,12 @@ describe('im.message.receive_v1 — forwarded topic clarification coalescing', (
     });
 
     await capturedHandlers['im.message.receive_v1'](clarification);
-    await flushEventWork();
+    await flushForwardingEvents();
     // Clarification must not merge with the seed
     expect(handlers.handleNewTopic).not.toHaveBeenCalledWith(clarification, expect.anything());
 
     // Seed still flushes on its original timer, dispatched exactly once
-    await new Promise(resolve => setTimeout(resolve, 30));
+    await vi.advanceTimersByTimeAsync(30);
     expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
     expect(handlers.handleNewTopic).toHaveBeenCalledWith(seed, expect.objectContaining({
       anchor: 'msg-revoked-seed',
@@ -758,13 +771,13 @@ describe('im.message.receive_v1 — forwarded topic clarification coalescing', (
     });
 
     await capturedHandlers['im.message.receive_v1'](seed);
-    await flushEventWork();
+    await flushForwardingEvents();
     setupBotState({
       allowedUsers: [USER_OPEN_ID],
       regularGroupMentionMode: 'always',
     });
     await capturedHandlers['im.message.receive_v1'](clarification);
-    await flushEventWork();
+    await flushForwardingEvents();
 
     expect(handlers.handleNewTopic).toHaveBeenCalledTimes(2);
     expect(handlers.handleNewTopic).toHaveBeenCalledWith(seed, expect.objectContaining({
@@ -795,7 +808,7 @@ describe('im.message.receive_v1 — forwarded topic clarification coalescing', (
     });
 
     await capturedHandlers['im.message.receive_v1'](seed);
-    await flushEventWork();
+    await flushForwardingEvents();
     setupBotState({
       allowedUsers: [USER_OPEN_ID],
       regularGroupMentionMode: 'always',
@@ -805,7 +818,7 @@ describe('im.message.receive_v1 — forwarded topic clarification coalescing', (
     });
 
     await capturedHandlers['im.message.receive_v1'](clarification);
-    await flushEventWork();
+    await flushForwardingEvents();
 
     expect(handlers.handleNewTopic).toHaveBeenCalledWith(clarification, expect.objectContaining({
       forwardSeedData: undefined,
@@ -842,7 +855,7 @@ describe('im.message.receive_v1 — forwarded topic clarification coalescing', (
     capturedHandlers['im.message.receive_v1'](p2p);
     capturedHandlers['im.message.receive_v1'](existingThread);
     capturedHandlers['im.message.receive_v1'](control);
-    await flushEventWork();
+    await flushForwardingEvents();
 
     expect(handlers.handleThreadReply).toHaveBeenCalledWith(existingThread, expect.objectContaining({
       anchor: 'root-existing-topic',
@@ -875,8 +888,8 @@ describe('im.message.receive_v1 — forwarded topic clarification coalescing', (
 
     capturedHandlers['im.message.receive_v1'](seed);
     capturedHandlers['im.message.receive_v1'](otherSender);
-    await flushEventWork();
-    await new Promise(resolve => setTimeout(resolve, 30));
+    await flushForwardingEvents();
+    await vi.advanceTimersByTimeAsync(30);
 
     expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
     expect(handlers.handleNewTopic).toHaveBeenCalledWith(seed, expect.anything());
@@ -896,7 +909,7 @@ describe('im.message.receive_v1 — forwarded topic clarification coalescing', (
     });
 
     capturedHandlers['im.message.receive_v1'](event);
-    await flushEventWork();
+    await flushForwardingEvents();
 
     expect(handlers.handleNewTopic).toHaveBeenCalledWith(event, expect.objectContaining({
       anchor: 'msg-wait-disabled',
@@ -936,7 +949,7 @@ describe('im.message.receive_v1 — forwarded topic clarification coalescing', (
 
     startLarkEventDispatcher(MY_APP_ID, 'secret', handlers);
     markForwardFollowupsSessionsReady(MY_APP_ID);
-    await new Promise(resolve => setTimeout(resolve, 30));
+    await vi.advanceTimersByTimeAsync(30);
 
     expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
     expect(handlers.handleNewTopic).toHaveBeenCalledWith(restoredData, expect.objectContaining({
@@ -980,7 +993,7 @@ describe('im.message.receive_v1 — forwarded topic clarification coalescing', (
 
     startLarkEventDispatcher(MY_APP_ID, 'secret', handlers);
     markForwardFollowupsSessionsReady(MY_APP_ID);
-    await flushEventWork();
+    await flushForwardingEvents();
 
     expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
     expect(handlers.handleNewTopic).toHaveBeenCalledWith(restoredData, expect.objectContaining({
