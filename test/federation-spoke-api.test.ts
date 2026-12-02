@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
-const state = vi.hoisted(() => ({ dataDir: '' }));
+const state = { dataDir: '' };
 vi.mock('../src/config.js', () => ({ config: {
   session: { get dataDir() { return state.dataDir; } },
   dashboard: { externalHost: 'localhost', port: 7891 },

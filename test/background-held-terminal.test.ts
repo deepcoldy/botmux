@@ -1,21 +1,16 @@
 import { EventEmitter } from 'node:events';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { finalizeCotMessageMock, cotFinishStatuses, botState } = vi.hoisted(() => {
-  const statuses = new Map<string, 'done' | 'interrupted'>();
-  return {
-    cotFinishStatuses: statuses,
-    finalizeCotMessageMock: vi.fn((_ds: unknown, turnId: string, status: string, dispatchAttempt?: number) => {
-      const key = `${turnId}|${dispatchAttempt ?? ''}`;
-      if (!statuses.has(key)) statuses.set(key, status === 'completed' ? 'done' : 'interrupted');
-    }),
-    botState: {
-      cliId: 'antigravity' as string,
-      env: undefined as Record<string, string> | undefined,
-      dshRuntime: undefined as 'official' | 'tui' | undefined,
-    },
-  };
+const cotFinishStatuses = new Map<string, 'done' | 'interrupted'>();
+const finalizeCotMessageMock = vi.fn((_ds: unknown, turnId: string, status: string, dispatchAttempt?: number) => {
+  const key = `${turnId}|${dispatchAttempt ?? ''}`;
+  if (!cotFinishStatuses.has(key)) cotFinishStatuses.set(key, status === 'completed' ? 'done' : 'interrupted');
 });
+const botState = {
+  cliId: 'antigravity' as string,
+  env: undefined as Record<string, string> | undefined,
+  dshRuntime: undefined as 'official' | 'tui' | undefined,
+};
 
 vi.mock('../src/im/lark/cot-message.js', () => ({
   handleCotThinkingUpdate: vi.fn(),

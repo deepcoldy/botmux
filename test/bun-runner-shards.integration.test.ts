@@ -152,6 +152,19 @@ describe('real Bun runner shard execution', () => {
     expect(existsSync(output)).toBe(false);
   });
 
+  it('fails closed when an explicit --files-from target is deferred/absent instead of silently skipping it (R3 guard-eligibility hole)', async () => {
+    const dir = fixture({
+      'test/pass.test.ts': passing,
+      'test/deferred.test.ts': "import { vi } from 'vitest'; vi." + "hoisted(); throw new Error('deferred must not run');",
+    });
+    const listFile = join(dir, 'targets.txt');
+    writeFileSync(listFile, 'test/pass.test.ts\ntest/deferred.test.ts\n');
+    const result = await launch(dir, ['--files-from', listFile]).completed;
+    expect(result.code, result.output).toBe(1);
+    expect(result.output).toContain('deferred or absent');
+    expect(result.output).toContain('test/deferred.test.ts');
+  });
+
   it('invalidates old successful evidence before selector startup can fail', async () => {
     const dir = fixture({ 'test/pass.test.ts': passing });
     const output = join(dir, 'bun-shard-1.json');
