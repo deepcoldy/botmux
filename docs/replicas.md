@@ -70,8 +70,8 @@ botmux replicas resume <replicaId> [--reason <text>] [--actor <id>] [--json]
 | 0 | — | 控制写入成功；`--wait` 时表示已确认排空或曾注册副本已离线 |
 | 1 | `replica_control_<kind>` | 控制写入未应用（如租约占用 `occupied`、版本冲突 `conflict`） |
 | 1 | `drain_superseded` | 等待期间出现更高代次且目标模式不是 draining（被 resume/serving 覆盖），立即失败 |
-| 1 | `drain_timeout` | 超时仍未确认排空（快照中仍有会话/轮次） |
-| 1 | `drain_target_not_registered` | 等待全程未观察到该 replicaId 的任何 node 记录：control-only 幻影（ID 拼错、副本从未注册或 node 记录缺失）不被当作排空成功 |
+| 1 | `drain_timeout` | 总预算耗尽仍未确认排空：快照中仍有会话/轮次，或控制写入/某轮快照 I/O 超过剩余预算（含慢 provider）；尚未成功拉回任何快照时的超时也归此类 |
+| 1 | `drain_target_not_registered` | 已成功拉回集群快照、但等待全程未观察到该 replicaId 的任何 node 记录：control-only 幻影（ID 拼错、副本从未注册或 node 记录缺失）不被当作排空成功 |
 | 2 | — | 参数错误、会话内调用、缺少 primary/provider 环境或存储/协议异常（错误信息打到 stderr） |
 
 `drain_target_not_registered` 是 fail-closed 保护：聚合层会把只有控制记录的 ID
@@ -95,9 +95,13 @@ botmux replicas resume "$REPLICA_ID" \
   --reason "deploy finished" --actor "ci:$CI_JOB_ID" --json
 ```
 
-`--wait` 的超时是轮询预算：deadline 在控制写入之后建立，在每轮快照返回后检查；
-单次快照读取本身不被超时中断（本地 SQLite 读取为毫秒级，外部 provider 调用受
-provider 自身请求超时约束）。
+`--wait` 的 `--timeout` 是覆盖整个等待过程的总墙钟预算：deadline 在
+`setControlMode` 控制写入之前建立，控制写入与每轮 `listClusterSnapshot()`
+都通过 `raceWithBudget` 施加剩余预算上限——慢的在途 I/O 不会把命令拖到
+`--timeout` 之外（实测 2.5s 慢快照配合 `--timeout 1` 约 1s 返回）。预算竞速
+不通过 AbortSignal 取消底层 I/O；命令返回后 `runDurableReplicasCommand`
+的 finally 会关闭 coordination runtime（外部 provider 子进程随之回收）。
+轮询间隔仍由 `--poll-ms` 控制，每轮结束按剩余预算 sleep。
 
 ## Dashboard 面板
 
