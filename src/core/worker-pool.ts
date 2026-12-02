@@ -22187,6 +22187,8 @@ export type ForkWorkerOptions = {
   remoteResumeMode?: 'reattach' | 'rebuild' | 'close-control' | 'orphan-reconcile';
   /** Replace the direct provider reply when the caller owns a durable output lane. */
   onAdmissionBlocked?: (notice: WorkerAdmissionBlockedNotice) => void;
+  /** Report a final host-memory refusal for this exact input before worker startup. */
+  onHostMemoryAdmissionRejected?: (turnId: string) => void;
   /** Called once when an admitted worker exits before its ready boundary. */
   onPreReadyExit?: () => void;
   /** Called once after this exact fork reaches its process-level ready IPC. */
@@ -23450,6 +23452,7 @@ function forkWorkerPrepared(
         // registry guard also rejects revived-generation forks.
         if (findActiveBySessionId(ds.session.sessionId) !== ds) return;
         if (outcome.result !== 'allowed') {
+          if (initTurnId) opts.onHostMemoryAdmissionRejected?.(initTurnId);
           notifyBlocked(outcome.decision, outcome.reclaimed);
           opts.onAdmission?.('rejected');
           return;
@@ -23512,6 +23515,7 @@ function forkWorkerPrepared(
       });
       return true;
     }
+    if (initTurnId) opts.onHostMemoryAdmissionRejected?.(initTurnId);
     notifyBlocked(admission, opts.admissionReclaimedCount ?? 0);
     reportAdmission('rejected');
     return true;
