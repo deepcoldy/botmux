@@ -10,7 +10,7 @@ import { assertFeedbackAdmission } from '../src/services/feedback-maintenance.js
 const directories: string[] = [];
 const stdinTTY = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');
 const stdoutTTY = Object.getOwnPropertyDescriptor(process.stdout, 'isTTY');
-const promptAnswers = vi.hoisted(() => [] as string[]);
+const promptAnswers: string[] = [];
 vi.mock('node:readline/promises', () => ({
   createInterface: () => ({ question: async () => promptAnswers.shift() ?? '', close: () => {} }),
 }));

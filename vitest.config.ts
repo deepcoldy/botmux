@@ -1,6 +1,6 @@
 import { defineConfig } from 'vitest/config';
 import { BaseSequencer, type TestSpecification } from 'vitest/node';
-import { selectShard } from './scripts/duration-shards.mjs';
+import { isVitestAllowlistOnlyMode, selectShard, sortSpecsByRecordedDuration } from './scripts/duration-shards.mjs';
 import { gateVitestRun, resolveTestConcurrency } from './scripts/test-concurrency.mjs';
 
 /**
@@ -11,18 +11,25 @@ const concurrency = resolveTestConcurrency();
 
 /**
  * `--shard=i/N` (CI's unit matrix) splits by recorded duration instead of
- * vitest's equal-file-count hash split; see scripts/duration-shards.mjs. Only
- * the shard selection changes — ordering within a shard stays vitest's own.
+ * vitest's equal-file-count hash split; see scripts/duration-shards.mjs.
+ * When `BOTMUX_VITEST_ALLOWLIST_ONLY=1` is set (CI split-engine mode), sharding
+ * restricts the Vitest leg to `test/vitest-only-allowlist.json` so Bun-compatible
+ * tests are not executed twice; local `bun run test` / `npx vitest run <file>`
+ * never sets this switch and keeps full discovery untouched.
  */
 class DurationShardSequencer extends BaseSequencer {
   override async shard(files: TestSpecification[]): Promise<TestSpecification[]> {
-    return selectShard(files, this.ctx.config);
+    const allowlistOnly = isVitestAllowlistOnlyMode(process.env);
+    return selectShard(files, this.ctx.config, undefined, { allowlistOnly });
   }
 
   // 排序发生在任何测试文件启动之前，且拿得到本次真正要跑的文件数（分片之后）：
-  // 大批量运行在这里排队等整机名额。
+  // 大批量运行在这里排队等整机名额；分片模式下保持按记录耗时降序启动，避免慢集成测试落到尾部。
   override async sort(files: TestSpecification[]): Promise<TestSpecification[]> {
     await gateVitestRun(files.length, concurrency);
+    if (this.ctx.config.shard) {
+      return sortSpecsByRecordedDuration(files, this.ctx.config.root);
+    }
     return super.sort(files);
   }
 }
