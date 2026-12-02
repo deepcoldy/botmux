@@ -8,6 +8,8 @@
  */
 
 import { buildBotWorkerEnv } from '../../core/env-policy.js';
+import { botmuxExecutionCapacityPort, v3ExecutionCapacityEnabled } from './botmux-execution-capacity.js';
+import type { ExecutionCapacityPort } from './runtime-host-contract.js';
 import { protectedMcpCurrentRedactedEnvKeys, protectedMcpIsolationPolicy } from '../../core/protected-mcp-capabilities.js';
 import { configuredProtectedMcpEnvKeys, readGlobalConfig } from '../../global-config.js';
 import { SessionController } from '../../core/session-controller.js';
@@ -76,6 +78,7 @@ export interface EphemeralPoolDeps {
    *  to the daemon's bot registry. */
   resolveBot?: (larkAppId: string) => SessionEnvBotInput | undefined;
   factory?: WorkerProcessFactory;
+  executionCapacity?: ExecutionCapacityPort;
   workerPath?: string;
   quiesceMs?: number;
   cancelGraceMs?: number;
@@ -101,14 +104,16 @@ function v3WorkerSessionEnv(
 
 export function createEphemeralPool(deps: EphemeralPoolDeps): { runNode: RunNode } {
   const factory = deps.factory ?? spawnWorkerFactory;
+  const executionCapacity = deps.executionCapacity;
   const workerPath = deps.workerPath ?? defaultWorkerPath();
   const quiesceMs = deps.quiesceMs ?? 500;
   const cancelGraceMs = deps.cancelGraceMs ?? 5000;
   const manifestPollMs = deps.manifestPollMs ?? 1000;
   const manifestSettleMs = deps.manifestSettleMs ?? 1000;
   return {
-    runNode: (req) => runNodeImpl(req, {
+    runNode: (req) => runNodeWithCapacity(req, {
       ...deps,
+      executionCapacity,
       factory,
       workerPath,
       quiesceMs,
@@ -120,7 +125,18 @@ export function createEphemeralPool(deps: EphemeralPoolDeps): { runNode: RunNode
 }
 
 type RunNodeInternalDeps = Required<Pick<EphemeralPoolDeps, 'factory' | 'workerPath' | 'quiesceMs' | 'cancelGraceMs' | 'manifestPollMs' | 'manifestSettleMs'>> &
-  Pick<EphemeralPoolDeps, 'resolveLarkAppSecret' | 'resolveBot'>;
+  Pick<EphemeralPoolDeps, 'resolveLarkAppSecret' | 'resolveBot' | 'executionCapacity'>;
+
+async function runNodeWithCapacity(req: RunNodeRequest, deps: RunNodeInternalDeps): Promise<RunNodeResult> {
+  if (!req.executionCapacityGrant && !v3ExecutionCapacityEnabled(req.botSnapshot.larkAppId)) return runNodeImpl(req, deps);
+  // This pool cannot publish a workflow verdict: final_output/outer close does
+  // not validate the manifest or durably quarantine an UNKNOWN input. Refuse
+  // direct enabled calls BEFORE creating a subject, quota token or worker.
+  if (!req.executionCapacityGrant) throw new Error('v3 ephemeral pool requires a durable runtime settlement owner before execution capacity reservation');
+  const capacity = deps.executionCapacity ?? botmuxExecutionCapacityPort(req.botSnapshot.larkAppId);
+  if (!capacity) throw new Error('v3 ephemeral pool execution capacity receiver adapter was not installed');
+  return runNodeImpl(req, { ...deps, executionCapacity: capacity });
+}
 
 async function runNodeImpl(
   req: RunNodeRequest,
@@ -132,6 +148,8 @@ async function runNodeImpl(
     );
   }
   const cancelSignal = req.attemptLease?.signal ?? req.cancelSignal;
+  const capacityGrant = req.executionCapacityGrant;
+  const capacity = capacityGrant ? deps.executionCapacity : undefined;
   const manifestPath = req.env[GOAL_ENV.MANIFEST_PATH] ?? join(req.attemptDir, 'manifest.json');
   const ptyLogPath = join(req.attemptDir, 'pty.log');
   if (!req.workerFence) await mkdir(req.attemptDir, { recursive: true });
@@ -141,6 +159,7 @@ async function runNodeImpl(
       runId: req.runId,
       attemptId: req.attemptId,
     });
+  if (capacityGrant && !req.attemptLease) await capacity!.bind(capacityGrant, { auditKind: 'workerFence', hostToken: armedFence });
   // A durable run cancel may beat this dispatch into the pool. Never resolve
   // credentials or fork a worker for an already-aborted attempt.
   if (cancelSignal?.aborted) {
@@ -200,6 +219,15 @@ async function runNodeImpl(
   const workerDataDir = workerEnv.SESSION_DATA_DIR || config.session.dataDir;
   let worker: WorkerHandle;
   try {
+    if (capacityGrant) {
+      await capacity!.beforeDispatch(capacityGrant, 'spawn');
+      // The receiver ACK covers its ledger operation, not a still-current
+      // scheduler decision. A durable edit/cancel can precede signal delivery.
+      if (cancelSignal?.aborted || req.isExecutionCurrent?.() === false) {
+        closeV3ArmedFenceWithoutSpawn(req.attemptDir, armedFence, 'pre_aborted');
+        return { status: 'cancelled', manifestPath, cancelReason: cancelSignal?.reason };
+      }
+    }
     worker = deps.factory.spawn({
       workerPath: deps.workerPath,
       cwd,
@@ -220,6 +248,7 @@ async function runNodeImpl(
     resolveOuterClose = resolve;
     worker.on('close', () => {
       outerCloseSeen = true;
+      if (capacityGrant) capacity!.outerClosed(capacityGrant);
       // The attempt's synthetic session has no persistent row, so
       // sessionStore.closeSession() never runs for it: reclaim its skill
       // manifest + runtime-skills snapshot here, once the worker process
@@ -455,6 +484,7 @@ async function runNodeImpl(
       if (settled || cancelRequested || pendingResult) return;
       if (status === 'cancelled') return;
       pendingResult = { status, reason };
+      if (capacityGrant) capacity!.mainTerminal(capacityGrant);
       void appendLine(stderrPath(req), `[v3] worker outcome claimed status=${status} reason=${reason}; waiting for worker exit`);
       requestWorkerExit();
     }
@@ -500,19 +530,46 @@ async function runNodeImpl(
       quiesceTimer = setTimeout(() => finish('ok', 'final_output'), deps.quiesceMs);
     }
 
-    function sendInit(): void {
-      if (initSent) return;
-      worker.send(scopedInit);
-      initSent = true;
+    let initAuthorizing = false;
+    let goalAuthorizing = false;
+    function sendInit(): void | Promise<void> {
+      if (initSent || initAuthorizing) return;
+      const send = () => {
+        if (capacityGrant) {
+          if (req.isExecutionCurrent?.() === false) return;
+          if (cancelRequested || settled || pendingResult || cancelSignal?.aborted || outerCloseSeen) return;
+          initSent = true;
+        }
+        worker.send(scopedInit); initSent = true;
+      };
+      if (capacityGrant) {
+        const authorization = capacity!.beforeDispatch(capacityGrant, 'init');
+        if (authorization) {
+          initAuthorizing = true;
+          return authorization.then(() => { initAuthorizing = false; send(); return sendGoalIfReady(); });
+        }
+      }
+      send();
     }
 
-    function sendGoalIfReady(): void {
-      if (!initSent || webPort === undefined || goalSent) return;
+    function sendGoalIfReady(): void | Promise<void> {
+      if (!initSent || webPort === undefined || goalSent || goalAuthorizing) return;
       if (controller && !controller.ds.cliReady) return;
-      worker.send({ type: 'raw_input', content: buildGoalCommand(req), turnId: req.attemptId,
-        ...(controller ? { sessionCommand: { version: 2, runtime: controller.currentRuntime(), execution } } : {}) });
-      goalSent = true;
-      startManifestWatch();
+      const send = () => {
+        if (capacityGrant) {
+          if (req.isExecutionCurrent?.() === false) return;
+          if (cancelRequested || settled || pendingResult || cancelSignal?.aborted || outerCloseSeen) return;
+          goalSent = true;
+        }
+        worker.send({ type: 'raw_input', content: buildGoalCommand(req), turnId: req.attemptId,
+          ...(controller ? { sessionCommand: { version: 2, runtime: controller.currentRuntime(), execution } } : {}) });
+        goalSent = true; startManifestWatch();
+      };
+      if (capacityGrant) {
+        const authorization = capacity!.beforeDispatch(capacityGrant, 'input');
+        if (authorization) { goalAuthorizing = true; return authorization.then(() => { goalAuthorizing = false; send(); }); }
+      }
+      send();
     }
 
     function startManifestWatch(): void {
@@ -570,7 +627,8 @@ async function runNodeImpl(
           viewToken = event.viewToken;
           notifySessionReady();
           try {
-            sendInit();
+            const authorization = sendInit();
+            if (authorization) void authorization.catch(() => finish('fail', 'init-send-failed'));
           } catch {
             finish('fail', 'init-send-failed');
           }
@@ -579,11 +637,15 @@ async function runNodeImpl(
           void appendLine(stdoutPath(req), event.content);
           armQuiesce();
           break;
+        case 'native_input_consumed':
+          if (capacityGrant && event.turnId === req.attemptId) capacity!.nativeAccepted(capacityGrant);
+          break;
         case 'screen_update':
           break;
         case 'prompt_ready':
           try {
-            sendGoalIfReady();
+            const authorization = sendGoalIfReady();
+            if (authorization) void authorization.catch(() => finish('fail', 'goal-send-failed'));
           } catch {
             finish('fail', 'goal-send-failed');
           }
@@ -659,7 +721,8 @@ async function runNodeImpl(
     });
 
     try {
-      sendInit();
+      const authorization = sendInit();
+      if (authorization) void authorization.catch(() => finish('fail', 'init-send-failed'));
     } catch {
       // Real worker emits `ready` from inside its init handler.  Keep the
       // ready-branch retry for scripted or partially-started workers, but never

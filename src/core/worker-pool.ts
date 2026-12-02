@@ -1,3 +1,13 @@
+import { resolveExecutionConcurrencyPolicy } from './execution-capacity-policy.js';
+import { executionCapacitySubjectDriver, executionCapacitySubjectDrivers, executionCapacityDriverReceiver } from './execution-capacity-drivers.js';
+import {
+  admitExecutionCapacity, dequeueExecutionCapacity, markExecutionCapacityDispatch,
+  markExecutionCapacitySpawn, failExecutionCapacityStart, observeExecutionCapacityInput,
+  settleExecutionCapacityTurn, observeExecutionCapacityScreen, reconcileExecutionCapacity,
+  releaseExecutionCapacityAfterTeardown, seedExistingExecutionCapacity, cancelWaitingExecutionCapacity,
+  claimExecutionCapacityQueueNotice, finishExecutionCapacityQueueNotice, executionCapacityTrustedCaller, type CapacityRequest,
+  executionCapacityRecoveryReceipt, beginExecutionCapacityRecovery, bindExecutionCapacityWorker, assertExecutionCapacityDispatch, type ExecutionCapacityRecoveryReceipt,
+} from '../services/execution-capacity.js';
 import { isLeadOnlySession } from './lead-only.js';
 import { controllerForSession, type WorkerContractContext } from './session-controller.js';
 import { sameWorker, sameRuntime, sameExecution, executionObserverSupported, contractTerminalStatus } from '../services/session-contract.js';
@@ -424,16 +434,16 @@ function releaseWorkerIpcBootstrap(
 
 function afterWorkerIpcBootstrap(
   worker: ChildProcess,
-  dispatch: () => void,
+  dispatch: (queued?: boolean) => void,
   onAbort?: () => void,
 ): boolean {
   const state = workerIpcBootstrapStates.get(worker);
   if (!state || state.ready) {
-    dispatch();
+    dispatch(false);
     return true;
   }
   if (worker.killed || worker.connected === false) return false;
-  state.pending.push({ dispatch, onAbort });
+  state.pending.push({ dispatch: () => dispatch(true), onAbort });
   return true;
 }
 
@@ -1519,7 +1529,17 @@ let callbacks: WorkerPoolCallbacks | undefined;
  * Initialise worker-pool callbacks. Must be called once before forkWorker().
  */
 export function initWorkerPool(cb: WorkerPoolCallbacks): void {
+  executionCapacitySessionOwners.clear();
+  executionCapacityObservations.clear();
+  capacityAdministrativeStops.clear();
+  executionCapacityWaiterOptions.clear();
+  executionCapacityAdoptWaiters.clear();
+  executionCapacityRecoveryReady = !cb.larkAppId;
+  if (executionCapacityTimer) clearInterval(executionCapacityTimer);
+  executionCapacityTimer = undefined;
+  executionCapacityTimerKey = undefined;
   callbacks = cb;
+  refreshExecutionCapacityQueueTimer();
   setFinalOutputOriginRecorder((ds, turnId, context) => {
     if (context.requesterOpenId && finalOutputHandoffAdmitNew(ds)) {
       const journal = outputDeliveryJournal(config.session.dataDir, ds.larkAppId);
@@ -12194,10 +12214,19 @@ export function suspendWorker(ds: DaemonSession, reason = 'suspended_idle', stil
 
   const w = ds.worker;
   trackLifecycleRetirement(ds, w);
+  const suspendedCapacity = ds.session.executionCapacity
+    ? sessionStore.readExecutionCapacityState(ds.larkAppId)?.records[ds.session.sessionId] : undefined;
+  const suspendedReceipt = suspendedCapacity?.token
+    ? executionCapacityRecoveryReceipt(suspendedCapacity, sessionStore.getOwnedSession(ds.session.sessionId)) : undefined;
   if (!suspendBackingVerifier(ds)) {
     if (operationId) controller!.controlResult(operationId, 'uncertain', undefined, 'suspend_backing_not_proven');
     clearLifecycleRetirement(ds, w);
     return false;
+  }
+  if (suspendedCapacity?.token && suspendedReceipt) {
+    const { token, workerGeneration } = suspendedCapacity;
+    w.once('exit', () => observeCapacity(ds, () => releaseExecutionCapacityAfterTeardown(
+      ds.larkAppId, ds.session.sessionId, workerGeneration, token, suspendedReceipt)));
   }
   // The daemon verifier already proved the exact backing absent. IPC cleanup
   // may be lost; it does not change the confirmed suspend effect.
@@ -13076,7 +13105,8 @@ export interface CloseResidual {
  * So the invariant is held by the consumer TESTS, not by this type. Any new close
  * consumer needs one.
  */
-export type CloseSessionResult =
+type CapacityRecoveryStatus = { released: boolean; occupied: Array<{ sessionId: string; token: string; initiator: string; occupiedMs: number }> };
+export type CloseSessionResult = { capacityRecovery?: CapacityRecoveryStatus } & (
   | {
       ok: true;
       outcome: 'closed';
@@ -13093,7 +13123,9 @@ export type CloseSessionResult =
   | ({
       ok: false;
       alreadyClosed: false;
-    } & Exclude<RemoteClosePreparation, { ok: true }>);
+    } & Omit<Exclude<RemoteClosePreparation, { ok: true }>, 'error'> & {
+      error: Exclude<RemoteClosePreparation, { ok: true }>['error'] | `capacity_${string}`;
+    }));
 
 /**
  * Close from a BACKGROUND path — one with no user surface to report to
@@ -13133,8 +13165,58 @@ export async function closeSessionForBackgroundCleanup(
   return result;
 }
 
+// Administrative close owns release until its bounded stop attempt succeeds.
+// Failed attempts retain this fence so late callbacks cannot free the receipt.
+const capacityAdministrativeStops = new Map<string, { confirmed: boolean; stopReceipt?: ExecutionCapacityRecoveryReceipt; pending?: Promise<CloseSessionResult> }>();
+async function recoverCapacityWithClose(sessionId: string, opts: NonNullable<Parameters<typeof closeSessionBody>[1]>): Promise<CloseSessionResult> {
+  const recovery = opts.executionCapacityRecovery!;
+  const row = sessionStore.getOwnedSession(sessionId);
+  if (!row) return {ok:true, outcome:'closed', alreadyClosed:true, known:false,
+    capacityRecovery:{released:false, occupied:[]}};
+  const appId = row?.larkAppId ?? callbacks?.larkAppId ?? '';
+  const state = sessionStore.readExecutionCapacityState(appId);
+  const receipt = state?.records[sessionId];
+  const snapshot = (released = false): CapacityRecoveryStatus => ({ released, occupied:
+    Object.values(sessionStore.readExecutionCapacityState(appId)?.records ?? {})
+      .filter(r => r.token && (!receipt || r.initiator === receipt.initiator))
+      .map(r => ({sessionId:r.sessionId, token:r.token!, initiator:r.initiator,
+        occupiedMs:Math.max(0, Date.now() - (r.reservedAt ?? r.inFlight[0]?.admittedAt ?? Date.now()))})) });
+  if (!receipt?.token || receipt.token !== recovery.token) return {
+    ok:true, outcome:'closed', alreadyClosed:row?.status === 'closed', known:!!row, capacityRecovery:snapshot(),
+  };
+  const {token, workerGeneration} = receipt;
+  const existing = capacityAdministrativeStops.get(token);
+  if (existing?.pending) return existing.pending;
+  const attempt: { confirmed: boolean; stopReceipt?: ExecutionCapacityRecoveryReceipt; pending?: Promise<CloseSessionResult> } = {confirmed:false};
+  capacityAdministrativeStops.set(token, attempt);
+  const fail = (error: `capacity_${string}`): CloseSessionResult => {
+    const capacityRecovery=snapshot();
+    logger.warn(`[capacity] Administrative stop failed session=${sessionId} error=${error} occupied=${JSON.stringify(capacityRecovery.occupied)}`);
+    return {ok:false, alreadyClosed:false, error, retryable:true, capacityRecovery};
+  };
+  const work = async (): Promise<CloseSessionResult> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const result = await Promise.race([
+        closeSession(sessionId, {...opts, executionCapacityRecovery:undefined, awaitWorkerExit:true}),
+        new Promise<CloseSessionResult>(resolve => {timer=setTimeout(() => resolve(fail('capacity_stop_timeout')),
+          Math.max(1, recovery.timeoutMs ?? 35_000)); timer.unref?.();}),
+      ]);
+      if (!result.ok) return {...result, capacityRecovery:snapshot()};
+      if (result.outcome === 'closed_with_residual' || !attempt.confirmed || !attempt.stopReceipt) return fail('capacity_stop_unconfirmed');
+      const released=releaseExecutionCapacityAfterTeardown(appId,sessionId,workerGeneration,token,attempt.stopReceipt);
+      capacityAdministrativeStops.delete(token);
+      if (released) drainExecutionCapacityQueue(1);
+      return {...result, capacityRecovery:snapshot(released)};
+    } catch (error) { return fail(`capacity_stop_failed: ${String(error)}`); }
+    finally { if (timer) clearTimeout(timer); attempt.pending=undefined; }
+  };
+  attempt.pending=work();
+  return attempt.pending;
+}
 const contractCloseInFlight = new Map<string, Promise<CloseSessionResult>>();
 export function closeSession(sessionId: string, opts?: Parameters<typeof closeSessionBody>[1]): Promise<CloseSessionResult> {
+  if (opts?.executionCapacityRecovery) return recoverCapacityWithClose(sessionId, opts);
   const ds = findActiveBySessionId(sessionId);
   const controller = ds ? controllerForSession(ds) : undefined;
   if (!controller || controller.store.read(controller.ref)!.lifecycle === 'closed') return closeSessionBody(sessionId, opts);
@@ -13166,7 +13248,7 @@ export function closeSession(sessionId: string, opts?: Parameters<typeof closeSe
 
 async function closeSessionBody(
   sessionId: string,
-  opts?: { awaitWorkerExit?: boolean; workspaceRetirement?: Session['workspaceRetirement']; cardVisibility?: 'private' | 'public'; explicitClose?: boolean; userClosed?: boolean; backgroundExecutionCleanup?: boolean; archiveCodex?: boolean; onArchiveError?: (error: string) => Promise<unknown>; onCodexCleanupRelease?: (ticket: CodexCleanupReleaseTicket) => void },
+  opts?: { executionCapacityRecovery?: { token: string; timeoutMs?: number }; awaitWorkerExit?: boolean; workspaceRetirement?: Session['workspaceRetirement']; cardVisibility?: 'private' | 'public'; explicitClose?: boolean; userClosed?: boolean; backgroundExecutionCleanup?: boolean; archiveCodex?: boolean; onArchiveError?: (error: string) => Promise<unknown>; onCodexCleanupRelease?: (ticket: CodexCleanupReleaseTicket) => void },
 ): Promise<CloseSessionResult> {
   // `awaitWorkerExit` (default true): whether to block on the worker process
   // actually exiting before returning. A busy CLI wedges in node-pty teardown
@@ -13222,6 +13304,12 @@ async function closeSessionBody(
   const hadLiveWorker = !!ds?.worker && !ds.worker.killed;
   const closingWorker = ds?.worker ?? undefined;
   const closeWorkerGeneration = ds ? closeFenceGeneration(ds) : undefined;
+  const capacityAppId = ds?.larkAppId ?? stored?.larkAppId ?? '';
+  const capacityRecord = (ds?.session.executionCapacity ?? stored?.executionCapacity)
+    ? sessionStore.readExecutionCapacityState(capacityAppId)?.records[sessionId] : undefined;
+  const closeCapacity = capacityRecord?.token
+    ? { token: capacityRecord.token, generation: capacityRecord.workerGeneration, pid: capacityRecord.workerPid ?? stored?.pid,
+      receipt: executionCapacityRecoveryReceipt(capacityRecord, sessionStore.getOwnedSession(sessionId)) } : undefined;
   // IPC freezes the policy before contract persistence; other callers resolve
   // it here. Release and archive must use the same snapshot throughout close.
   const archiveCodex = opts?.archiveCodex ?? codexCleanupArchiveEnabled(ds?.larkAppId ?? stored?.larkAppId);
@@ -13520,8 +13608,33 @@ async function closeSessionBody(
       return sessionStore.getOwnedSession(sessionId)?.status === 'closed';
     }, () => removeSessionMcpGatewayDir(sessionId, config.session.dataDir));
   }
+  const settleClosedCapacity = (workerExitProven: boolean): void => {
+    if (!closedSnapshot) return;
+    if (workerExitProven && closeCapacity && isOwnedClose && !prepared.residual) {
+      const target = persistentBackendTargetForSession(ds ?? { session: closedSnapshot, larkAppId: capacityAppId } as DaemonSession);
+      // Worker exit is not backend absence: tmux/adopt/remote work can outlive it.
+      const backingAbsent = !target || (target.backendType === 'tmux'
+        ? TmuxBackend.probeSessionForTeardown(target.sessionName, target.socketName)
+        : probePersistentBackendTarget(target)) === 'missing';
+      const workers = [...retiringWorkersForSession(sessionId), ...(closingWorker ? [closingWorker] : [])];
+      const noWorker = workers.every(worker => worker.exitCode != null || worker.signalCode != null)
+        && (!closeCapacity.pid || !defaultPidLiveness(closeCapacity.pid));
+      const spawnBoundOrJoined = !closeCapacity.receipt.spawnAttempted || closeCapacity.receipt.workerPid !== undefined
+        || (!!closingWorker && closeWorkerGeneration === closeCapacity.generation);
+      if (backingAbsent && noWorker && spawnBoundOrJoined) {
+        const administrative = capacityAdministrativeStops.get(closeCapacity.token);
+        if (administrative) { administrative.confirmed = true; administrative.stopReceipt = closeCapacity.receipt; return; }
+        const release = () => releaseExecutionCapacityAfterTeardown(capacityAppId, sessionId,
+          closeCapacity.generation, closeCapacity.token, closeCapacity.receipt);
+        if (ds) observeCapacity(ds, release);
+        else if (release()) queueMicrotask(drainExecutionCapacityQueue);
+      }
+    }
+  };
   const runClosedLifecycle = async (workerExitProven: boolean): Promise<void> => {
-    if (!closedSnapshot || !callbacks?.onSessionClosed) return;
+    if (!closedSnapshot) return;
+    settleClosedCapacity(workerExitProven);
+    if (!callbacks?.onSessionClosed) return;
     try {
       await callbacks.onSessionClosed(structuredClone(closedSnapshot), {
         workerGeneration: closeWorkerGeneration,
@@ -13538,6 +13651,15 @@ async function closeSessionBody(
     }
   };
 
+  if (closedSnapshot?.executionCapacity && !hadLiveWorker) {
+    cancelWaitingExecutionCapacity(capacityAppId, sessionId);
+    // `.killed` only records a sent signal, and a cleared pointer may have a
+    // retirement still in flight. Neither is proof that execution has ended.
+    const workers = [...retiringWorkersForSession(sessionId), ...(closingWorker ? [closingWorker] : [])];
+    const exited = workers.every(worker => worker.exitCode != null || worker.signalCode != null);
+    const pidAbsent = !closeCapacity?.pid || !defaultPidLiveness(closeCapacity.pid);
+    if (exited && pidAbsent) settleClosedCapacity(true);
+  }
   if (wasOpen && hadLiveWorker) {
     if (awaitWorkerExit) {
       const closeFence = closeFenceFor(sessionId, closeWorkerGeneration);
@@ -14868,6 +14990,18 @@ function withTurnCaller(ds: DaemonSession, message: TransferBufferedInput): Tran
 export function sendWorkerSessionInput(
   ds: DaemonSession,
   message: TransferBufferedInput,
+  delivery?: {
+    onAbort?: () => void;
+    snapshot?: {
+      worker: ChildProcess | null;
+      generation: number;
+      daemonGeneration: number | undefined;
+      sessionGeneration: number | undefined;
+      identity: { pid?: number; procStart?: string };
+      capacityRequired: boolean;
+      capacityOwner?: { token: string; ownerEpoch?: string };
+    };
+  },
 ): boolean {
   // Evaluate the cheap message-shape guards FIRST: getBot() THROWS for an
   // unregistered app (IPC tests / in-flight teardown), and every other input
@@ -14898,9 +15032,58 @@ export function sendWorkerSessionInput(
     : message;
   const annotated = withTurnCaller(ds, scoped);
   if (bufferTransferInput(ds, annotated)) return true;
-  const worker = ds.worker;
+  const snapshot = delivery?.snapshot;
+  const worker = snapshot ? snapshot.worker : ds.worker;
   if (!worker || worker.killed) return false;
-  return afterWorkerIpcBootstrap(worker, () => worker.send(annotated));
+  const generation = snapshot ? snapshot.generation : ds.workerGeneration ?? ds.session.workerGeneration ?? 0;
+  const daemonGeneration = snapshot ? snapshot.daemonGeneration : ds.workerGeneration;
+  const sessionGeneration = snapshot ? snapshot.sessionGeneration : ds.session.workerGeneration;
+  const capacityRequired = snapshot ? snapshot.capacityRequired : !!ds.session.executionCapacity?.token;
+  const owner = snapshot ? snapshot.capacityOwner : capacityRequired ? executionCapacityOwnerReceipts.get(ds) : undefined;
+  const capacityOwner = owner && { ...owner };
+  const identity = snapshot ? { ...snapshot.identity } : {
+    pid: worker.pid, procStart: capacityRequired ? readWorkerProcessStart(worker.pid) : undefined,
+  };
+  let aborted = false;
+  const abort = (queued = true): void => {
+    if (aborted) return;
+    aborted = true;
+    if (queued) delivery?.onAbort?.();
+  };
+  const current = (queued: boolean): boolean => ds.worker === worker && !worker.killed && worker.connected !== false
+    && ds.workerGeneration === daemonGeneration && ds.session.workerGeneration === sessionGeneration
+    && worker.pid === identity.pid
+    && (!queued || !capacityRequired || readWorkerProcessStart(identity.pid) === identity.procStart);
+  const accepted = afterWorkerIpcBootstrap(worker, (queued = false) => {
+    try {
+      if (!current(queued)) { abort(queued); return; }
+      if (annotated.type === 'message' && capacityRequired && annotated.turnId) {
+        const record = sessionStore.readExecutionCapacityState(ds.larkAppId)?.records[ds.session.sessionId];
+        if (!record?.token || !capacityOwner || capacityOwner.token !== record.token
+          || capacityOwner.ownerEpoch !== record.ownerEpoch || record.phase === 'reconciliation_required') {
+          abort(queued); return;
+        }
+        const input = record.inFlight.find(request => request.turnId === annotated.turnId
+          && request.dispatchAttempt === annotated.dispatchAttempt);
+        if (input?.state === 'prepared') {
+          markExecutionCapacityDispatch(ds.larkAppId, ds.session.sessionId,
+            capacityOwner.token, input.id, generation, { ...identity, ownerEpoch: capacityOwner.ownerEpoch });
+          publishExecutionCapacity(ds);
+        }
+        if (!current(queued)) { abort(queued); return; }
+        if (input) assertExecutionCapacityDispatch(ds.larkAppId, ds.session.sessionId,
+          capacityOwner.token, input.id, generation, { ...identity, ownerEpoch: capacityOwner.ownerEpoch });
+      }
+      if (!current(queued)) { abort(queued); return; }
+      worker.send(annotated);
+    } catch (error) {
+      if (!queued) throw error;
+      // A queued bootstrap callback cannot return rejection to its original caller.
+      abort();
+      logger.error(`[${tag(ds)}] Worker input rejected at captured IPC identity: ${String(error)}`);
+    }
+  }, () => abort(true));
+  return accepted && !aborted;
 }
 
 /** Prompt-cache keep-alive delivery. Deliberately NOT routed through the
@@ -16976,7 +17159,394 @@ export function applyFailedTurnRewindResult(
   }
 }
 
+interface ExecutionCapacityReceipt { token: string; requestId: string; ownerEpoch?: string }
+const executionCapacityOwnerReceipts = new WeakMap<DaemonSession, { token: string; ownerEpoch?: string }>();
+const executionCapacitySessionOwners = new Map<string, DaemonSession>();
+const executionCapacityWaiterOptions = new Map<string, ForkWorkerOptions>();
+const executionCapacityObservations = new Map<DaemonSession, Array<{ token: string; ownerEpoch?: string; observe: (ownerEpoch?: string) => unknown }>>();
+/** Test carrier: detached metadata only, never called by a runtime hot path. */
+export function __testOnly_executionCapacityRuntimeMetadata() {
+  return {
+    owners: [...executionCapacitySessionOwners.values()].map(ds => ({
+      sessionId: ds.session.sessionId, larkAppId: ds.larkAppId,
+      token: ds.session.executionCapacity?.token, workerGeneration: ds.workerGeneration,
+      registered: activeSessionsRegistry?.get(activeSessionKey(ds)) === ds,
+    })),
+    observations: [...executionCapacityObservations].map(([ds, entries]) => ({
+      sessionId: ds.session.sessionId, tokens: entries.map(entry => entry.token),
+    })),
+    waiterOptionIds: [...executionCapacityWaiterOptions.keys()],
+    adoptWaiterIds: [...executionCapacityAdoptWaiters.keys()],
+  };
+}
+let executionCapacityDrainRunning = false;
+let executionCapacityRecoveryReady = false;
+let executionCapacityTimer: ReturnType<typeof setInterval> | undefined;
+let executionCapacityTimerKey: string | undefined;
+let executionCapacityWakeScheduled = false;
+function refreshExecutionCapacityQueueTimer(): void {
+  const appId = callbacks?.larkAppId ?? executionCapacitySessionOwners.values().next().value?.larkAppId ?? executionCapacityDriverReceiver();
+  const key = appId ? JSON.stringify([appId, config.session.dataDir]) : undefined;
+  if (key === executionCapacityTimerKey) return;
+  if (executionCapacityTimer) clearInterval(executionCapacityTimer);
+  executionCapacityTimerKey = key;
+  executionCapacityTimer = appId ? setInterval(() => {
+    try { drainExecutionCapacityQueue(); }
+    catch (error) { logger.error(`[capacity] Queue recheck failed: ${String(error)}`); }
+    refreshExecutionCapacityQueueTimer();
+  }, 1000) : undefined;
+  executionCapacityTimer?.unref?.();
+}
+/** Coalesce wake requests; ordinary and v3 subjects share the owned Bot tick. */
+export function requestExecutionCapacityQueueWake(): void {
+  refreshExecutionCapacityQueueTimer();
+  if (executionCapacityWakeScheduled) return;
+  executionCapacityWakeScheduled = true;
+  queueMicrotask(() => {
+    executionCapacityWakeScheduled = false;
+    try { drainExecutionCapacityQueue(); }
+    catch (error) { logger.error(`[capacity] Queue wake failed: ${String(error)}`); }
+    refreshExecutionCapacityQueueTimer();
+  });
+}
+function executionPolicyFor(appId: string) {
+  return resolveExecutionConcurrencyPolicy(readGlobalConfig().executionConcurrency, getBot(appId).config.executionConcurrency);
+}
+const executionCapacityPublished = new WeakMap<DaemonSession, string>();
+function refreshExecutionCapacityOwner(ds: DaemonSession): void {
+  const id = ds.session.sessionId;
+  if (executionCapacitySessionOwners.get(id) !== ds) return;
+  const record = sessionStore.readExecutionCapacityState(ds.larkAppId)?.records[id];
+  if (record?.token || record?.pending.length || executionCapacityObservations.get(ds)?.length) return;
+  executionCapacitySessionOwners.delete(id);
+  for (const request of [...(record?.history ?? [])]) {
+    executionCapacityWaiterOptions.delete(request.id);
+    executionCapacityAdoptWaiters.delete(`${id}:${request.id}`);
+  }
+}
+function publishExecutionCapacity(ds: DaemonSession): void {
+  const fresh = sessionStore.getOwnedSession(ds.session.sessionId);
+  if (fresh) ds.session.executionCapacity = fresh.executionCapacity;
+  const value = JSON.stringify(ds.session.executionCapacity ?? null);
+  refreshExecutionCapacityOwner(ds);
+  if (executionCapacityPublished.get(ds) === value) return;
+  executionCapacityPublished.set(ds, value);
+  dashboardEventBus.publish({ type: 'session.update', body: { sessionId: ds.session.sessionId,
+    patch: { executionCapacity: ds.session.executionCapacity ?? null } } });
+}
+function flushCapacityObservations(ds: DaemonSession): void {
+  const pending = executionCapacityObservations.get(ds);
+  if (!pending) return;
+  try {
+    while (pending.length) {
+      const entry = pending[0];
+      const record = sessionStore.readExecutionCapacityState(ds.larkAppId)?.records[ds.session.sessionId];
+      // A late observation may never borrow a successor's reservation.
+      if (record?.token === entry.token && record.ownerEpoch === entry.ownerEpoch && !capacityAdministrativeStops.has(entry.token)
+          && entry.observe(entry.ownerEpoch)) queueMicrotask(drainExecutionCapacityQueue);
+      pending.shift();
+    }
+    executionCapacityObservations.delete(ds);
+    publishExecutionCapacity(ds);
+  } catch (error) {
+    // Keep the ordered receipt for timer retry. A later idle frame must not
+    // overtake a terminal whose SQLite commit failed.
+    logger.error(`[${tag(ds)}] Execution capacity observation failed: ${String(error)}`);
+  }
+}
+function observeCapacity(ds: DaemonSession, observe: (ownerEpoch?: string) => unknown): void {
+  const owner = executionCapacityOwnerReceipts.get(ds);
+  const token = owner?.token ?? ds.session.executionCapacity?.token;
+  if (!token) return;
+  const pending = executionCapacityObservations.get(ds) ?? [];
+  pending.push({ token, ownerEpoch: owner?.ownerEpoch, observe });
+  executionCapacityObservations.set(ds, pending);
+  flushCapacityObservations(ds);
+}
+function withExecutionCapacityIpcBarrier(ds: DaemonSession, receipt: ExecutionCapacityReceipt, callback?: () => void): void {
+  const worker = ds.worker;
+  const generation = ds.workerGeneration ?? ds.session.workerGeneration ?? 0;
+  const identity = { pid: worker?.pid, procStart: readWorkerProcessStart(worker?.pid), ownerEpoch: receipt.ownerEpoch };
+  markExecutionCapacityDispatch(ds.larkAppId, ds.session.sessionId, receipt.token, receipt.requestId, generation, identity);
+  publishExecutionCapacity(ds);
+  callback?.();
+  // User/runtime callbacks may commit a takeover on another store connection.
+  // Verify the original receipt, never rebind it from the now-current journal.
+  if (ds.worker !== worker || (ds.workerGeneration ?? ds.session.workerGeneration ?? 0) !== generation
+    || !canForkRegisteredSession(ds)) throw new Error('execution capacity runtime lost at native IPC boundary');
+  assertExecutionCapacityDispatch(ds.larkAppId, ds.session.sessionId, receipt.token, receipt.requestId, generation, identity);
+}
+function capacityRequestFor(ds: DaemonSession, payload: string | CliTurnPayload, turnId: string | undefined, kind: CapacityRequest['kind']): CapacityRequest {
+  const id = turnId ?? `capacity-turn-${randomUUID()}`;
+  const reply = frozenReplyContextForTurn(ds, turnId);
+  return { id: JSON.stringify([kind, id, null]), kind, turnId: id,
+    payload: structuredClone(typeof payload === 'string' ? { content: payload } : payload),
+    replyContext: structuredClone(ds.session.turnReplyContexts?.[id] ?? reply),
+    state: 'prepared', admittedAt: Date.now() };
+}
+function seedLiveExecutionCapacity(appId: string): void {
+  const live = [...(activeSessionsRegistry?.values() ?? [])].filter(ds => ds.larkAppId === appId && ds.worker
+    && ((ds.backgroundTaskCount ?? 0) > 0 || ds.lastScreenStatus !== 'idle'))
+    .map(ds => ({ sessionId: ds.session.sessionId, generation: ds.workerGeneration,
+      backgroundTasks: ds.backgroundTaskCount }));
+  seedExistingExecutionCapacity(appId, live, DAEMON_BOOT_ID);
+}
+
+/** Inert test carrier: primitive metadata only, no live journal references.
+ * Called outside any store transaction, after proof selection and before commit.
+ * Undefined by default; optional-call arguments are not evaluated when unarmed.
+ * The callback return value is ignored and never authorizes recovery. */
+export type ExecutionCapacityRestoreSnapshot = Readonly<{
+  botId: string; sessionId: string; token: string | undefined;
+  workerGeneration: number | undefined; workerPid: number | undefined;
+  workerProcStart: string | undefined; spawnAttempted: boolean | undefined;
+  phase: string; proof: 'absent' | 'live' | 'unknown';
+}>;
+let executionCapacityRestoreSnapshotHook: ((snapshot: ExecutionCapacityRestoreSnapshot) => void) | undefined;
+export function __testOnly_setExecutionCapacityRestoreSnapshotHook(
+  hook: ((snapshot: ExecutionCapacityRestoreSnapshot) => void) | undefined,
+): void { executionCapacityRestoreSnapshotHook = hook; }
+
+/** Reconcile before the restore loop can fork any journal head. A reservation
+ * with no attempted spawn is known not-executed; every other interrupted
+ * receipt stays explicitly quarantined until backing absence is proved. */
+export function reconcileExecutionCapacityBeforeRestore(sessions: Session[]): void {
+  const appId = callbacks?.larkAppId ?? sessions.find(session => session.larkAppId)?.larkAppId;
+  if (!appId || (!executionPolicyFor(appId).enabled && !sessions.some(session => session.executionCapacity))) return;
+  const state = sessionStore.readExecutionCapacityState(appId);
+  if (!state) return;
+  for (const initial of Object.values(state.records)) {
+    if (!initial.token || initial.subject?.kind === 'v3_attempt') continue;
+    const session = sessions.find(current => current.sessionId === initial.sessionId);
+    let record = initial;
+    if (session && !session.creatorBirth) {
+      session.creatorBirth = sessionStore.freezeLegacySessionCreatorBirth(session.sessionId);
+      seedExistingExecutionCapacity(appId, [{ sessionId: session.sessionId, generation: record.workerGeneration, backgroundTasks: record.backgroundTasks }], DAEMON_BOOT_ID);
+      record = sessionStore.readExecutionCapacityState(appId)!.records[initial.sessionId];
+    }
+    const target = session ? persistentBackendTargetForSession({ session, larkAppId: appId,
+      adoptedFrom: session.adoptedFrom } as DaemonSession) : undefined;
+    const snapshot = executionCapacityRecoveryReceipt(record, sessionStore.getOwnedSession(record.sessionId), JSON.stringify(target ?? null));
+    // A primitive candidate barrier is not a stop/liveness proof. No external
+    // process/backing observation is used before the durable fence commits.
+    const candidate = record.phase === 'reserved' && !record.spawnAttempted
+      && record.inFlight.length > 0 && record.inFlight.every(request => request.state === 'prepared') ? 'absent' : 'unknown';
+    executionCapacityRestoreSnapshotHook?.(Object.freeze({
+      botId: appId, sessionId: record.sessionId, token: record.token,
+      workerGeneration: record.workerGeneration, workerPid: record.workerPid,
+      workerProcStart: record.workerProcStart, spawnAttempted: record.spawnAttempted,
+      phase: record.phase, proof: candidate,
+    }));
+    const fence = beginExecutionCapacityRecovery(appId, record.sessionId, snapshot, DAEMON_BOOT_ID);
+    if (!fence) continue; // Another owner advanced the same token; retain it.
+    let proof: 'absent' | 'live' | 'unknown' = !fence.staleSnapshot && !fence.spawnAttempted && fence.preparedOnly ? 'absent' : 'unknown';
+    let kind: 'never_spawned' | 'backing_absent' | 'unknown' = proof === 'absent' ? 'never_spawned' : 'unknown';
+    if (proof === 'unknown' && !fence.staleSnapshot && fence.workerPid && fence.workerProcStart && session) {
+      const birth = readWorkerProcessStart(fence.workerPid);
+      if (birth === fence.workerProcStart) proof = 'live';
+      else if (birth === undefined && target) {
+        const backing = probePersistentBackendTarget(target);
+        proof = backing === 'exists' ? 'live' : backing === 'missing' && !defaultPidLiveness(fence.workerPid) ? 'absent' : 'unknown';
+        if (proof === 'absent') kind = 'backing_absent';
+      }
+    }
+    reconcileExecutionCapacity(appId, record.sessionId, proof, DAEMON_BOOT_ID, fence.token, { receipt: fence, kind });
+    const cached = sessionStore.getOwnedSession(record.sessionId);
+    if (session && cached) session.executionCapacity = cached.executionCapacity;
+  }
+}
+
+function capacityAdmissionFor(ds: DaemonSession, request: CapacityRequest, botConfig?: BotConfig) {
+  const policy = resolveExecutionConcurrencyPolicy(readGlobalConfig().executionConcurrency, botConfig ? botConfig.executionConcurrency : getBot(ds.larkAppId).config.executionConcurrency);
+  if (!policy.enabled && !ds.session.executionCapacity) return undefined;
+  if (policy.enabled) {
+    seedLiveExecutionCapacity(ds.larkAppId);
+    if (!ds.session.creatorBirth) ds.session.creatorBirth = sessionStore.freezeLegacySessionCreatorBirth(ds.session.sessionId);
+  }
+  const executionCaller = executionCapacityTrustedCaller(request);
+  if (executionCaller?.source === 'schedule_creator' && executionCaller.taskId
+    && executionCaller.requestLarkAppId === ds.larkAppId) request.executionKind = 'scheduled';
+  executionCapacitySessionOwners.set(ds.session.sessionId, ds);
+  const admission = admitExecutionCapacity({ botId: ds.larkAppId, sessionId: ds.session.sessionId, request, policy, bootId: DAEMON_BOOT_ID });
+  if (admission.kind === 'dispatch') executionCapacityOwnerReceipts.set(ds, { token: admission.token, ownerEpoch: admission.ownerEpoch });
+  publishExecutionCapacity(ds);
+  if (admission.kind === 'waiting') notifyExecutionCapacityQueue(ds);
+  return admission;
+}
+
+function notifyExecutionCapacityQueue(ds: DaemonSession, claimed?: ReturnType<typeof claimExecutionCapacityQueueNotice>): void {
+  if (!callbacks) return;
+  let notice = claimed;
+  if (!notice) {
+    const pending = sessionStore.readExecutionCapacityState(ds.larkAppId)?.records[ds.session.sessionId];
+    if (pending?.phase !== 'waiting_for_capacity' || pending.queueNotice?.state !== 'pending') return;
+    try { notice = claimExecutionCapacityQueueNotice(ds.larkAppId, ds.session.sessionId); }
+    catch (error) {
+      logger.warn(`[capacity] Queue notice intent remains pending: ${String(error)}`);
+      return;
+    }
+  }
+  if (!notice) return;
+  // The existing native adapter preserves msgType=text, reply destination and
+  // silent/private transport rules. Intent is committed before crossing it.
+  void callbacks.sessionReply(sessionAnchorId(ds),
+    `Queued for execution (position ${notice.position}). Your input is saved; it will start when capacity is available.`,
+    'text', ds.larkAppId, notice.turnId, { uuid: notice.uuid, replyContext: notice.replyContext,
+      replyTarget: notice.replyContext?.target }).then(messageId => {
+        finishExecutionCapacityQueueNotice(ds.larkAppId, ds.session.sessionId, notice.uuid, messageId);
+      }).catch(error => {
+        // An ACK-lost provider write is UNKNOWN, not permission to send again.
+        logger.warn(`[capacity] Queue notice outcome unknown: ${String(error)}`);
+      });
+}
+
+/** Enable dequeue only after restore has reconciled backing processes. */
+export function resumeExecutionCapacityQueue(): void {
+  executionCapacityRecoveryReady = true;
+  const appId = callbacks?.larkAppId ?? executionCapacityDriverReceiver();
+  const records = appId ? sessionStore.readExecutionCapacityState(appId)?.records : undefined;
+  for (const ds of activeSessionsRegistry?.values() ?? []) {
+    const record = records?.[ds.session.sessionId];
+    if (record?.token || record?.pending.length || executionCapacityObservations.get(ds)?.length) {
+      executionCapacitySessionOwners.set(ds.session.sessionId, ds);
+      if (record?.token && record.bootId === DAEMON_BOOT_ID && !executionCapacityOwnerReceipts.has(ds)) {
+        executionCapacityOwnerReceipts.set(ds, { token: record.token, ownerEpoch: record.ownerEpoch });
+      }
+    }
+  }
+  drainExecutionCapacityQueue();
+}
+export function drainExecutionCapacityQueue(maxDispatch = 100): void {
+  if (executionCapacityDrainRunning || (!executionCapacityRecoveryReady && callbacks?.larkAppId)) return;
+  const appId = callbacks?.larkAppId ?? executionCapacitySessionOwners.values().next().value?.larkAppId ?? executionCapacityDriverReceiver();
+  if (!appId) return;
+  const policy = executionPolicyFor(appId);
+  if (!policy.enabled && !executionCapacityDriverReceiver() && ![...executionCapacitySessionOwners.values()].some(ds => ds.session.executionCapacity)) return;
+  executionCapacityDrainRunning = true;
+  try {
+    // Retry native terminal/stop obligations separately from housekeeping.
+    for (const ds of executionCapacityObservations.keys()) flushCapacityObservations(ds);
+    const admissions: Array<NonNullable<ReturnType<typeof dequeueExecutionCapacity>>> = [];
+    const notices: Array<{ ds: DaemonSession; notice: NonNullable<ReturnType<typeof claimExecutionCapacityQueueNotice>> }> = [];
+    const rejectedSubjects: Array<{ driver: NonNullable<ReturnType<typeof executionCapacitySubjectDriver>>; reason: string }> = [];
+    sessionStore.runExecutionCapacityHousekeeping(appId, () => {
+      if (policy.enabled) seedLiveExecutionCapacity(appId);
+      for (let count = 0; count < maxDispatch; count++) {
+        const selected = dequeueExecutionCapacity({ botId: appId, policy, bootId: DAEMON_BOOT_ID, now: Date.now(),
+        registered: id => {
+          if (executionCapacitySubjectDriver(id)?.receiverBot === appId) return true;
+          const ds = findActiveBySessionId(id) ?? executionCapacitySessionOwners.get(id);
+          return !!ds && canForkRegisteredSession(ds);
+        },
+        canSendFollowup: id => {
+          const ds = findActiveBySessionId(id) ?? executionCapacitySessionOwners.get(id);
+          return !!ds?.worker && !ds.worker.killed && ds.workerReady === true;
+        },
+        allowedSubject: (record, request) => executionCapacitySubjectDriver(record.sessionId)?.allowed(request) ?? true,
+        allowed: (row, request) => {
+          const caller = executionCapacityTrustedCaller(request);
+          return canTalk(appId, row.chatId, row.creatorOpenId, undefined, undefined, row.chatType)
+            && (!caller || canTalk(appId, row.chatId, caller.requestUserOpenId, undefined, caller.requestUserUnionId, row.chatType));
+        },
+      });
+        if (!selected) break;
+        admissions.push(selected);
+      }
+      // Filter once; claims remain CAS decisions in the same fresh transaction.
+      const records = sessionStore.readExecutionCapacityState(appId)?.records ?? {};
+      for (const [id, driver] of executionCapacitySubjectDrivers(appId)) {
+        const record = records[id];
+        if (record?.phase === 'rejected' || record?.phase === 'cancelled') {
+          rejectedSubjects.push({ driver, reason: record.reason ?? 'capacity request rejected' });
+        }
+      }
+      for (const record of Object.values(records)) {
+        if (record.phase !== 'waiting_for_capacity' || record.queueNotice?.state !== 'pending') continue;
+        const ds = findActiveBySessionId(record.sessionId) ?? executionCapacitySessionOwners.get(record.sessionId);
+        if (!ds || ds.larkAppId !== appId || !callbacks) continue;
+        const notice = claimExecutionCapacityQueueNotice(appId, record.sessionId);
+        if (notice) notices.push({ ds, notice });
+      }
+    });
+    for (const ds of executionCapacitySessionOwners.values()) if (ds.larkAppId === appId) publishExecutionCapacity(ds);
+    for (const { ds, notice } of notices) notifyExecutionCapacityQueue(ds, notice);
+    for (const { driver, reason } of rejectedSubjects) driver.rejected?.(reason);
+    // The reservation batch is committed before any external spawn/IPC/send.
+    for (const selected of admissions) {
+      const subjectDriver = executionCapacitySubjectDriver(selected.sessionId);
+      if (subjectDriver) { subjectDriver.dispatch(selected); continue; }
+      const ds = findActiveBySessionId(selected.sessionId) ?? executionCapacitySessionOwners.get(selected.sessionId);
+      if (!ds || !canForkRegisteredSession(ds)) throw new Error('capacity owner disappeared after dequeue');
+      const request = selected.request;
+      const trustedCaller = executionCapacityTrustedCaller(request);
+      const receipt = { token: selected.token, requestId: request.id, ownerEpoch: selected.ownerEpoch };
+      executionCapacityOwnerReceipts.set(ds, { token: receipt.token, ownerEpoch: receipt.ownerEpoch });
+      publishExecutionCapacity(ds);
+      try {
+        if (request.replyContext) {
+          (ds.session.turnReplyContexts ??= {})[request.turnId] = structuredClone(request.replyContext);
+          sessionStore.updateSession(ds.session);
+        }
+        if (ds.worker && !ds.worker.killed && request.payload.content.length > 0) {
+          const accepted = sendWorkerInputUnmetered(ds, request.payload, request.turnId, {
+            ...request.inputOptions, dispatchAttempt: request.dispatchAttempt, trustedCaller,
+          }, receipt);
+          if (!accepted) failExecutionCapacityStart(appId, selected.sessionId, selected.token, 'capacity_input_rejected', selected.ownerEpoch);
+        } else if (ds.adoptedFrom) {
+          const options = executionCapacityAdoptWaiters.get(`${ds.session.sessionId}:${request.id}`) ?? request.adoptOptions ?? {};
+          executionCapacityAdoptWaiters.delete(`${ds.session.sessionId}:${request.id}`);
+          startCapacityAdopt(ds, { ...options, payload: request.payload, turnId: request.turnId,
+            atMostOnce: options.atMostOnce ?? request.inputOptions?.atMostOnce,
+            trustedCaller }, receipt);
+        } else {
+          const options = executionCapacityWaiterOptions.get(request.id) ?? request.forkOptions ?? {};
+          executionCapacityWaiterOptions.delete(request.id);
+          const resume: Exclude<ForkResumeOrTurnId, boolean | string> = typeof request.resume === 'object' && request.resume !== null
+            ? request.resume : { resume: typeof request.resume === 'boolean' ? request.resume
+              : request.resume === undefined ? ds.hasHistory : false };
+          // Launch identity comes from the committed request, never from the
+          // Boolean shorthand or a stale nested resume carrier.
+          forkWorker(ds, request.payload, { ...resume, turnId: request.turnId,
+            dispatchAttempt: request.dispatchAttempt, atMostOnce: resume.atMostOnce ?? request.inputOptions?.atMostOnce,
+            trustedCaller }, { ...options, executionCapacityReceipt: receipt });
+        }
+      } catch (error) {
+        failExecutionCapacityStart(appId, selected.sessionId, selected.token, `capacity_start_failed: ${String(error)}`, selected.ownerEpoch);
+        logger.error(`[${tag(ds)}] Capacity dequeue failed: ${String(error)}`);
+      }
+      publishExecutionCapacity(ds);
+    }
+  } finally { executionCapacityDrainRunning = false; }
+}
+
 export function sendWorkerInput(
+  ds: DaemonSession,
+  payload: string | CliTurnPayload,
+  turnId?: string,
+  opts: Parameters<typeof sendWorkerInputUnmetered>[3] = {},
+): boolean {
+  if (feedbackMaintenanceActive(config.session.dataDir) || remoteRetirementAdmissionPhase(ds)) return sendWorkerInputUnmetered(ds, payload, turnId, opts);
+  if ((!ds.worker || ds.worker.killed) && ds.session.executionCapacity && !transferInputGates.has(ds)) {
+    const request = capacityRequestFor(ds, payload, turnId, 'input');
+    request.dispatchAttempt = opts.dispatchAttempt;
+    request.id = JSON.stringify([request.turnId, request.dispatchAttempt ?? null]);
+    request.inputOptions = { ...opts };
+    const admission = capacityAdmissionFor(ds, request);
+    if (admission?.kind === 'rejected') return false;
+    if (admission?.kind === 'dispatch' && ds.adoptedFrom) return startCapacityAdopt(ds, {
+      payload: request.payload, turnId: request.turnId, atMostOnce: opts.atMostOnce,
+      trustedCaller: opts.trustedCaller,
+    }, { token: admission.token, requestId: request.id, ownerEpoch: admission.ownerEpoch }) === 'accepted';
+    if (admission?.kind === 'dispatch') return forkWorker(ds, payload, {
+      resume: ds.hasHistory, turnId: request.turnId, dispatchAttempt: opts.dispatchAttempt,
+      atMostOnce: opts.atMostOnce, trustedCaller: opts.trustedCaller,
+    }, { executionCapacityReceipt: { token: admission.token, requestId: request.id, ownerEpoch: admission.ownerEpoch } });
+    if (admission) return true;
+  }
+  return sendWorkerInputUnmetered(ds, payload, turnId, opts);
+}
+
+function sendWorkerInputUnmetered(
   ds: DaemonSession,
   payload: string | CliTurnPayload,
   turnId?: string,
@@ -17010,6 +17580,7 @@ export function sendWorkerInput(
      *  sent together with such a failed input (core/failed-turn-rewind.ts). */
     failedTurnResendOf?: string;
   } = {},
+  executionCapacityReceipt?: ExecutionCapacityReceipt,
 ): boolean {
   cancelDeploymentContinuation(ds.session, previous => sessionStore.updateDeploymentContinuation(ds.session, previous));
   if (feedbackMaintenanceActive(config.session.dataDir)) return false;
@@ -17049,6 +17620,22 @@ export function sendWorkerInput(
   let normalized = typeof payload === 'string' ? { content: payload } : payload;
   const trustedController = trustedSessionController(ds);
   const bot = getBot(ds.larkAppId);
+  if (!executionCapacityReceipt) {
+    const request = capacityRequestFor(ds, payload, turnId, 'input');
+    request.dispatchAttempt = opts.dispatchAttempt;
+    request.id = JSON.stringify([request.turnId, request.dispatchAttempt ?? null]);
+    request.inputOptions = { ...opts };
+    const admission = capacityAdmissionFor(ds, request, bot.config);
+    if (admission?.kind === 'rejected') {
+      logger.warn(`[${tag(ds)}] Execution capacity input rejected: ${admission.reason}`);
+      return false;
+    }
+    if (admission && admission.kind !== 'dispatch') return true;
+    if (admission?.kind === 'dispatch') {
+      executionCapacityReceipt = { token: admission.token, requestId: request.id, ownerEpoch: admission.ownerEpoch };
+      turnId = request.turnId;
+    }
+  }
   const effectiveCliId = sessionCliId(ds, bot.config);
   const effectiveTurnId = turnId ?? (isCodexAppCliId(effectiveCliId)
     ? `codex-app-dispatch-${randomUUID()}`
@@ -17204,10 +17791,36 @@ export function sendWorkerInput(
   // keeps a phantom accepted turn. master's ordinary-IM-delivery tracking runs
   // inside the same protected send so a tracked delivery still rolls back.
   const performSend = (): boolean => {
+    const capacityRequired = !!executionCapacityReceipt || !!ds.session.executionCapacity?.token;
+    const onAbort = (): void => { rollbackAcceptedCodexAppDispatch(ds, codexAppDispatchId, effectiveTurnId, opts.dispatchAttempt); };
+    // Gate acceptance owns buffered input even while there is no live worker.
+    // Capture its dispatch identity later, when the original helper replays it.
+    if (transferGate || !capacityRequired) {
+      if (!transferGate && shouldTrackOrdinaryImDelivery(ds, message)) return sendOrdinaryImDeliveryTracked(ds, message);
+      return sendWorkerSessionInput(ds, message, { onAbort });
+    }
+    const worker = ds.worker;
+    if (!worker || worker.killed) return false;
+    const owner = executionCapacityReceipt ?? (capacityRequired ? executionCapacityOwnerReceipts.get(ds) : undefined);
+    const snapshot = {
+      worker, generation: ds.workerGeneration ?? ds.session.workerGeneration ?? 0,
+      daemonGeneration: ds.workerGeneration, sessionGeneration: ds.session.workerGeneration,
+      identity: { pid: worker.pid, procStart: capacityRequired ? readWorkerProcessStart(worker.pid) : undefined },
+      capacityRequired, capacityOwner: owner && { token: owner.token, ownerEpoch: owner.ownerEpoch },
+    };
+    const current = (): boolean => ds.worker === snapshot.worker && !worker.killed && worker.connected !== false
+      && ds.workerGeneration === snapshot.daemonGeneration && ds.session.workerGeneration === snapshot.sessionGeneration
+      && worker.pid === snapshot.identity.pid;
+    if (!current()) return false;
+    if (executionCapacityReceipt) markExecutionCapacityDispatch(ds.larkAppId, ds.session.sessionId,
+      executionCapacityReceipt.token, executionCapacityReceipt.requestId, snapshot.generation,
+      { ...snapshot.identity, ownerEpoch: executionCapacityReceipt.ownerEpoch });
+    if (executionCapacityReceipt) publishExecutionCapacity(ds);
+    if (!current()) return false;
     if (!transferGate && shouldTrackOrdinaryImDelivery(ds, message)) {
       return sendOrdinaryImDeliveryTracked(ds, message);
     }
-    return sendWorkerSessionInput(ds, message);
+    return sendWorkerSessionInput(ds, message, { snapshot, onAbort });
   };
   try {
     if (!performSend()) {
@@ -17799,6 +18412,8 @@ export interface WorkerAdmissionBlockedNotice {
   turnId?: string;
 }
 export type ForkWorkerOptions = {
+  /** Internal: an already committed executing-session reservation. */
+  executionCapacityReceipt?: ExecutionCapacityReceipt;
   /** Background recovery must never post host diagnostics into old conversations. */
   memoryNoticeAudience?: 'owner-only';
   deploymentContinuation?: import('../services/deployment-continuation.js').DeploymentContinuation;
@@ -18283,6 +18898,37 @@ export function forkWorker(
   resumeOrTurnId: ForkResumeOrTurnId = false,
   opts: ForkWorkerOptions = {},
 ): boolean {
+  if (!opts.executionCapacityReceipt) return forkWorkerAdmitted(ds, promptInput, resumeOrTurnId, opts);
+  const receipt = Object.freeze({ ...opts.executionCapacityReceipt });
+  let admission: WorkerForkAdmission | undefined;
+  const failStart = (reason: string): void => {
+    failExecutionCapacityStart(ds.larkAppId, ds.session.sessionId, receipt.token, reason, receipt.ownerEpoch);
+    publishExecutionCapacity(ds);
+  };
+  try {
+    const accepted = forkWorkerAdmitted(ds, promptInput, resumeOrTurnId, { ...opts, executionCapacityReceipt: receipt,
+      onAdmission: value => {
+        admission = value;
+        if (value === 'rejected') failStart('capacity_fork_rejected');
+        opts.onAdmission?.(value);
+      } });
+    // A deferral retains its exact reservation for the existing continuation.
+    // A false refusal without a callback must still settle the held receipt;
+    // failExecutionCapacityStart keeps attempted spawns conservative.
+    if (!accepted && admission !== 'deferred' && admission !== 'rejected') failStart('capacity_fork_rejected');
+    return accepted;
+  } catch (error) {
+    failStart(`capacity_start_failed: ${String(error)}`);
+    throw error;
+  }
+}
+
+function forkWorkerAdmitted(
+  ds: DaemonSession,
+  promptInput: string | CliTurnPayload,
+  resumeOrTurnId: ForkResumeOrTurnId,
+  opts: ForkWorkerOptions,
+): boolean {
   if (feedbackMaintenanceActive(config.session.dataDir)) {
     opts.onAdmission?.('rejected');
     return false;
@@ -18299,7 +18945,8 @@ export function forkWorker(
   }
   if (deferWorkerSpawnDuringDeviceIsolation(ds.session.sessionId, () => {
     if (findActiveBySessionId(ds.session.sessionId) === ds) {
-      forkWorker(ds, promptInput, resumeOrTurnId, { memoryNoticeAudience: opts.memoryNoticeAudience });
+      forkWorker(ds, promptInput, resumeOrTurnId, { memoryNoticeAudience: opts.memoryNoticeAudience,
+        executionCapacityReceipt: opts.executionCapacityReceipt });
     }
   })) {
     logger.info(`[${tag(ds)}] worker spawn deferred during device credential activation`);
@@ -18308,6 +18955,37 @@ export function forkWorker(
   }
 
   const bot = getBot(ds.larkAppId);
+  if (!opts.executionCapacityReceipt) {
+    const turn = protectedHttpEgressForkTurn(resumeOrTurnId);
+    const request = capacityRequestFor(ds, promptInput, turn.turnId, 'fork');
+    request.dispatchAttempt = turn.dispatchAttempt;
+    request.id = JSON.stringify([request.turnId, turn.dispatchAttempt ?? null]);
+    if (typeof resumeOrTurnId === 'object' && resumeOrTurnId !== null) {
+      request.resume = { ...resumeOrTurnId, onWorkerGenerationReserved: undefined, onIpcDispatchAttempted: undefined };
+    } else request.resume = resumeOrTurnId;
+    request.forkOptions = { memoryNoticeAudience: opts.memoryNoticeAudience,
+      deferDuringDeviceIsolation: opts.deferDuringDeviceIsolation, reattachLiveBackend: opts.reattachLiveBackend,
+      ...(opts.deploymentContinuation ? { deploymentContinuation: opts.deploymentContinuation } : {}) };
+    const admission = capacityAdmissionFor(ds, request, bot.config);
+    if (admission?.kind === 'rejected') {
+      logger.warn(`[${tag(ds)}] Execution capacity fork rejected: ${admission.reason}`);
+      opts.onAdmission?.('rejected');
+      return false;
+    }
+    if (admission && admission.kind !== 'dispatch') {
+      if (admission.kind === 'waiting') executionCapacityWaiterOptions.set(request.id, opts);
+      opts.onAdmission?.('deferred');
+      return true; // Exact input/identity is committed before callers clear buffers.
+    }
+    if (admission?.kind === 'dispatch') {
+      const forkTurn = turn.turnId || request.payload.content.length === 0 ? resumeOrTurnId
+        : typeof resumeOrTurnId === 'object' && resumeOrTurnId !== null
+          ? { ...resumeOrTurnId, turnId: request.turnId }
+          : { resume: resumeOrTurnId === true, turnId: request.turnId };
+      return forkWorker(ds, promptInput, forkTurn, { ...opts,
+        executionCapacityReceipt: { token: admission.token, requestId: request.id, ownerEpoch: admission.ownerEpoch } });
+    }
+  }
   let pending = pendingProtectedHttpEgressForks.get(ds.session.sessionId);
   if (pending?.abortCleanupPending) {
     const cleanupRetried = pending.retryAbortCleanup?.() === true;
@@ -18677,7 +19355,8 @@ function forkWorkerPrepared(
     if (findActiveBySessionId(ds.session.sessionId) === ds) {
       // Deliberately do not replay opts.deploymentContinuation: a deferred
       // device-isolation spawn cannot carry an earlier claim into a new owner.
-      forkWorker(ds, promptInput, resumeOrTurnId, { memoryNoticeAudience: opts.memoryNoticeAudience });
+      forkWorker(ds, promptInput, resumeOrTurnId, { memoryNoticeAudience: opts.memoryNoticeAudience,
+        executionCapacityReceipt: opts.executionCapacityReceipt });
     }
   })) {
     logger.info(`[${tag(ds)}] worker spawn deferred during device credential activation`);
@@ -18738,6 +19417,11 @@ function forkWorkerPrepared(
     onIpcDispatchAttempted = resumeOrTurnId.onIpcDispatchAttempted;
   } else {
     resume = resumeOrTurnId;
+  }
+  if (opts.executionCapacityReceipt) {
+    const receipt = Object.freeze({ ...opts.executionCapacityReceipt });
+    const previousBeforeIpc = onIpcDispatchAttempted;
+    onIpcDispatchAttempted = () => withExecutionCapacityIpcBarrier(ds, receipt, previousBeforeIpc);
   }
   if (prompt.length > 0) cancelDeploymentContinuation(ds.session, previous => sessionStore.updateDeploymentContinuation(ds.session, previous));
   const initTrustedCaller = promptPayload.trustedCaller
@@ -19410,6 +20094,8 @@ function forkWorkerPrepared(
 
   // Node: fork `dist/worker.js`. Standalone binary: re-exec THIS binary with the
   // hidden `__worker` subcommand over the same IPC channel (see self-spawn.ts).
+  if (opts.executionCapacityReceipt) markExecutionCapacitySpawn(ds.larkAppId, ds.session.sessionId,
+    opts.executionCapacityReceipt.token, ds.workerGeneration ?? ds.session.workerGeneration ?? 0, opts.executionCapacityReceipt.ownerEpoch);
   worker = spawnWorker({
     distDir: join(__dirname, '..'),
     cwd,
@@ -19432,6 +20118,9 @@ function forkWorkerPrepared(
   });
   serveProtectedMcpSecrets(worker, protectedMcpProvisioning.secrets);
   spawnedWorker = worker;
+  if (opts.executionCapacityReceipt) bindExecutionCapacityWorker(ds.larkAppId, ds.session.sessionId,
+    opts.executionCapacityReceipt.token, ds.workerGeneration ?? ds.session.workerGeneration ?? 0,
+    { pid: worker.pid, procStart: readWorkerProcessStart(worker.pid) }, opts.executionCapacityReceipt.ownerEpoch);
   startupState = {
     ready: false, failureNotified: false,
     initTurnId: initAttributionTurnId,
@@ -19932,6 +20621,7 @@ function forkWorkerPrepared(
     if (sendOrdinaryImDeliveryTracked(ds, initMsg, onIpcDispatchAttempted)) commitAcceptedInputTitle(ds, initTitlePlan);
   } else {
     afterWorkerIpcBootstrap(worker, () => {
+      if (ds.worker !== worker || ds.workerGeneration !== workerGeneration || !canForkRegisteredSession(ds)) return;
       // Bootstrap may wait while a human stops or supersedes the task. A blank
       // worker can still serve that new input, but must not inherit the claim.
       if (!continuationStillAllowed()) delete initMsg.deploymentContinuation;
@@ -21433,6 +22123,8 @@ function setupWorkerHandlers(
         // Native proof upgrades the phase, but a submitted turn is still owned
         // work until its terminal: reclaim must wait for that boundary too.
         noteNativeAcceptedInputTurn(ds, msg.turnId, msg.dispatchAttempt, workerGeneration);
+        observeCapacity(ds, ownerEpoch => observeExecutionCapacityInput(ds.larkAppId, ds.session.sessionId,
+          msg.turnId, workerGeneration, msg.dispatchAttempt, ownerEpoch));
         try {
           cb.onNativeInputConsumed?.(ds, msg, { workerGeneration });
         } catch (err) {
@@ -21452,6 +22144,8 @@ function setupWorkerHandlers(
         // A native submit proof still leaves the turn running; keep it protected
         // until the terminal arrives.
         noteNativeAcceptedInputTurn(ds, msg.turnId, msg.dispatchAttempt, workerGeneration);
+        observeCapacity(ds, ownerEpoch => observeExecutionCapacityInput(ds.larkAppId, ds.session.sessionId,
+          msg.turnId, workerGeneration, msg.dispatchAttempt, ownerEpoch));
         try {
           cb.onPromptSubmittedInput?.(ds, msg.turnId, { workerGeneration });
         } catch (err) {
@@ -21519,6 +22213,8 @@ function setupWorkerHandlers(
         // No lastProgressAtMs yet: "last activity" only ever comes from a real
         // turn_progress event, never from the write itself.
         starts.set(key, { startedAtMs: msg.startedAtMs, workerGeneration });
+        observeCapacity(ds, ownerEpoch => observeExecutionCapacityInput(ds.larkAppId, ds.session.sessionId,
+          msg.turnId, workerGeneration, msg.dispatchAttempt, ownerEpoch));
         if (starts.size > 512) starts.delete(starts.keys().next().value!);
         publishExecutionActivityPatch(ds);
         if (ds.session.workflowNode) cb.onWorkflowNodeTurnStarted?.(ds, { turnId: msg.turnId, startedAt: msg.startedAtMs });
@@ -22861,6 +23557,18 @@ function setupWorkerHandlers(
           && typeof msg.backgroundTasks === 'number' && msg.backgroundTasks > 0
           ? Math.floor(msg.backgroundTasks)
           : undefined;
+        if (!stalePostTerminalBusy) {
+          const capacityStatus = ds.lastScreenStatus ?? '';
+          const capacityBackground = ds.backgroundTaskCount ?? 0;
+          const capacityOptions = {
+            inputsPending: hasUnsettledAcceptedInput(ds) || ds.session.queuedActivationPending === true
+              || (ds.session.queuedActivationTail?.length ?? 0) > 0 || hasPendingSessionTurns(ds.session.sessionId),
+            mainSettled: capacityStatus === 'idle' && !hasUnsettledAcceptedInput(ds)
+              && !turnTerminalReportingCliIds.has(workerCliId(ds) ?? ''),
+          };
+          observeCapacity(ds, ownerEpoch => observeExecutionCapacityScreen(ds.larkAppId,
+            ds.session.sessionId, workerGeneration, capacityStatus, capacityBackground, { ...capacityOptions, ownerEpoch }));
+        }
         stampIdleSinceAt(ds, prevStatus);
         // Stale post-terminal busy frames must not move the card revision: a
         // bump here would invalidate the in-flight post-terminal idle
@@ -24852,6 +25560,8 @@ function setupWorkerHandlers(
         // accepted-input guard for it, and only for the exact attempt it names:
         // a late terminal from an older attempt must not release a newer one.
         settleAcceptedInputTurn(ds, msg.turnId, msg.dispatchAttempt, true);
+        observeCapacity(ds, ownerEpoch => settleExecutionCapacityTurn(ds.larkAppId, ds.session.sessionId,
+          msg.turnId, workerGeneration, msg.dispatchAttempt, ownerEpoch));
         // The health entry owns the exact attempt decision: an attempt-less
         // compatibility terminal closes its turn, while an explicitly older
         // attempt cannot close a newer retry. Keep this OUTSIDE the high-water
@@ -26546,6 +27256,21 @@ function setupWorkerHandlers(
       ? taskContinuationWorkerExitRecovery(ds, workerGeneration)
       : undefined;
     const preReadyExit = !startupState.ready;
+    if (ds.session.executionCapacity && !transferRetirement && !lifecycleRetirement && ds.worker === worker && preReadyExit) {
+      const receipt = sessionStore.readExecutionCapacityState(ds.larkAppId)?.records[ds.session.sessionId];
+      const target = persistentBackendTargetForSession(ds);
+      const backingAbsent = !target || (target.backendType === 'tmux'
+        ? TmuxBackend.probeSessionForTeardown(target.sessionName, target.socketName)
+        : probePersistentBackendTarget(target)) === 'missing';
+      if (receipt?.token && receipt.workerGeneration === workerGeneration
+          && receipt.inFlight.every(input => input.state === 'prepared') && backingAbsent) {
+        const token = receipt.token;
+        observeCapacity(ds, ownerEpoch => {
+          failExecutionCapacityStart(ds.larkAppId, ds.session.sessionId, token, 'worker_exited_before_input', ownerEpoch);
+          return true;
+        });
+      }
+    }
     // The worker ended itself because this daemon retired its live runtime and
     // no lifecycle operation took it over: as deliberate as a suspend, and it
     // handed its unwritten inputs to the next worker the same way.
@@ -28631,18 +29356,54 @@ export function adoptSandboxBlocked(
     || sandboxEnabled();
 }
 
-export function forkAdoptWorker(
+export interface AdoptWorkerOptions {
+  restoredFromMetadata?: boolean;
+  prompt?: string;
+  payload?: CliTurnPayload;
+  turnId?: string;
+  atMostOnce?: boolean;
+  trustedCaller?: TrustedCaller;
+  onWorkerGenerationReserved?: (workerGeneration: number) => void;
+  onIpcDispatchAttempted?: () => void;
+}
+const executionCapacityAdoptWaiters = new Map<string, AdoptWorkerOptions>();
+
+export function forkAdoptWorker(ds: DaemonSession, opts: AdoptWorkerOptions = {}): 'accepted' | 'rejected' {
+  if (feedbackMaintenanceActive(config.session.dataDir) || remoteRetirementAdmissionPhase(ds)
+    || isSessionTransferring(ds) || !canForkRegisteredSession(ds)) return 'rejected';
+  if (!ds.adoptedFrom) throw new Error('forkAdoptWorker called without adoptedFrom');
+  const request = capacityRequestFor(ds, opts.payload ?? opts.prompt ?? '', opts.turnId, 'adopt');
+  request.adoptOptions = { restoredFromMetadata: opts.restoredFromMetadata,
+    atMostOnce: opts.atMostOnce, trustedCaller: opts.trustedCaller };
+  const admission = capacityAdmissionFor(ds, request);
+  if (admission?.kind === 'rejected') return 'rejected';
+  if (admission && admission.kind !== 'dispatch') {
+    if (admission.kind === 'waiting') executionCapacityAdoptWaiters.set(`${ds.session.sessionId}:${request.id}`, opts);
+    return 'accepted'; // Durable input ownership, not proof of native submission.
+  }
+  return startCapacityAdopt(ds, opts, admission?.kind === 'dispatch'
+    ? { token: admission.token, requestId: request.id, ownerEpoch: admission.ownerEpoch } : undefined, request.turnId);
+}
+
+function startCapacityAdopt(ds: DaemonSession, opts: AdoptWorkerOptions,
+  receipt?: ExecutionCapacityReceipt, turnId = opts.turnId): 'accepted' | 'rejected' {
+  if (receipt) receipt = Object.freeze({ ...receipt });
+  try {
+    const result = forkAdoptWorkerUnmetered(ds, receipt ? { ...opts, turnId,
+      onIpcDispatchAttempted: () => withExecutionCapacityIpcBarrier(ds, receipt, opts.onIpcDispatchAttempted),
+    } : opts, receipt);
+    if (result === 'rejected' && receipt) failExecutionCapacityStart(ds.larkAppId, ds.session.sessionId, receipt.token, 'capacity_adopt_rejected', receipt.ownerEpoch);
+    return result;
+  } catch (error) {
+    if (receipt) failExecutionCapacityStart(ds.larkAppId, ds.session.sessionId, receipt.token, `capacity_adopt_failed: ${String(error)}`, receipt.ownerEpoch);
+    throw error;
+  } finally { if (receipt) publishExecutionCapacity(ds); }
+}
+
+function forkAdoptWorkerUnmetered(
   ds: DaemonSession,
-  opts?: {
-    restoredFromMetadata?: boolean;
-    prompt?: string;
-    payload?: CliTurnPayload;
-    turnId?: string;
-    atMostOnce?: boolean;
-    trustedCaller?: TrustedCaller;
-    onWorkerGenerationReserved?: (workerGeneration: number) => void;
-    onIpcDispatchAttempted?: () => void;
-  },
+  opts?: AdoptWorkerOptions,
+  executionCapacityReceipt?: ExecutionCapacityReceipt,
 ): 'accepted' | 'rejected' {
   if (ds.session.cliInstanceBinding) throw new Error('External adoption cannot carry a Codex instance binding');
   if (isSessionTransferring(ds)) {
@@ -28737,6 +29498,8 @@ export function forkAdoptWorker(
   );
   // Node: fork `dist/worker.js`. Standalone binary: re-exec THIS binary with the
   // hidden `__worker` subcommand over the same IPC channel (see self-spawn.ts).
+  if (executionCapacityReceipt) markExecutionCapacitySpawn(ds.larkAppId, ds.session.sessionId,
+    executionCapacityReceipt.token, workerGeneration, executionCapacityReceipt.ownerEpoch);
   const worker = spawnWorker({
     distDir: join(__dirname, '..'),
     cwd: adoptCwd,
@@ -28759,6 +29522,9 @@ export function forkAdoptWorker(
   const previousInitConfig = ds.initConfig;
 
   try {
+  if (executionCapacityReceipt) bindExecutionCapacityWorker(ds.larkAppId, ds.session.sessionId,
+    executionCapacityReceipt.token, workerGeneration, { pid: worker.pid, procStart: readWorkerProcessStart(worker.pid) },
+    executionCapacityReceipt.ownerEpoch);
   // A fork-level failure emits 'error'; without a handler it crashes the daemon.
   // Adopt has no worker IPC in this case either, so reply from the daemon just
   // like the normal-session fork guard.
@@ -29003,6 +29769,7 @@ export function forkAdoptWorker(
   ds.worker = worker;
   initializeWorkerIpcBootstrap(worker);
   afterWorkerIpcBootstrap(worker, () => {
+    if (ds.worker !== worker || ds.workerGeneration !== workerGeneration || !canForkRegisteredSession(ds)) return;
     opts?.onIpcDispatchAttempted?.();
     worker.send(initMsg);
   });

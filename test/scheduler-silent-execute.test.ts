@@ -112,6 +112,8 @@ vi.mock('../src/core/worker-pool.js', () => ({
   killStalePids: vi.fn(),
   sweepDeadPidMarkers: vi.fn(),
   getCurrentCliVersion: vi.fn(() => 'test-cli-v1'),
+  reconcileExecutionCapacityBeforeRestore: vi.fn(),
+  resumeExecutionCapacityQueue: vi.fn(),
   restoreUsageLimitRuntimeState: vi.fn(),
   setActiveSessionIfActive: vi.fn((map: Map<string, any>, k: string, ds: any) => {
     if (map.has(k) && map.get(k) !== ds) return false;

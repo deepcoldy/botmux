@@ -124,6 +124,8 @@ export interface V3SavedWorkflowExecutionInput {
   /** Host-authorized operate permission for run-level mutations. Ownership is
    * checked independently against the immutable run binding. */
   operatorCanOperate?: boolean;
+  /** Receiver-native action issuer; actor context alone never proves a creator. */
+  authorizeCreatorBirth?: Parameters<typeof instantiatePublishedSavedWorkflow>[0]['authorizeCreatorBirth'];
 }
 
 export interface V3SavedWorkflowExecutionDeps {
@@ -313,6 +315,7 @@ export async function executeV3SavedWorkflowCommand(
       rawParams,
       bots: deps.loadBots(),
       baseDir,
+      ...(input.authorizeCreatorBirth ? { authorizeCreatorBirth: input.authorizeCreatorBirth } : {}),
       ...(nodeExecutorPolicy ? { nodeExecutorPolicy } : {}),
     });
     const executorNote = materialized.executorNote ? `\n${materialized.executorNote}` : '';

@@ -22,6 +22,7 @@ export { KANBAN_COLUMN_IDS, normalizeKanbanColumn, type SessionKanbanColumn };
 interface KanbanRowLike extends SessionTaskFacts {
   status?: string;
   queued?: unknown;
+  executionCapacity?: { phase?: string };
   backgroundTaskCount?: unknown;
   kanbanColumn?: unknown;
   kanbanColumnAt?: unknown;
@@ -76,6 +77,7 @@ export function kanbanColumnForTaskStatus(status: SessionTaskStatus): SessionKan
  *  放置以手动为准；其余按会话任务状态归列。 */
 export function deriveKanbanColumn(s: KanbanRowLike): SessionKanbanColumn {
   if (s.status === 'closed') return 'done';
+  if (s.executionCapacity?.phase === 'waiting_for_capacity') return 'todo';
   if (s.queued) return 'backlog';
   return activeManualColumn(s) ?? kanbanColumnForTaskStatus(deriveSessionTaskStatus(s));
 }
@@ -83,6 +85,7 @@ export function deriveKanbanColumn(s: KanbanRowLike): SessionKanbanColumn {
 /** 看板上默认不放的会话：休眠（进程已退出、下条消息冷恢复）、没有仍有效的手动放置，
  *  且最近一轮不在 24 小时内。休眠会话动辄几千个，全铺上去既看不过来、又拖垮渲染。 */
 export function isOffBoardDormant(s: KanbanRowLike, now: number = Date.now()): boolean {
+  if (s.executionCapacity?.phase === 'waiting_for_capacity' || s.executionCapacity?.phase === 'reconciliation_required') return false;
   if (s.status !== 'dormant' || activeManualColumn(s)) return false;
   const turnAt = normalizeLastTurn(s.lastTurn)?.at;
   return turnAt === undefined || now - turnAt >= RECENT_TURN_ON_BOARD_MS;
@@ -97,6 +100,8 @@ export function isOffBoardIdle(s: KanbanRowLike): boolean {
   // this exception; heldThrough still excludes maintenance activity.
   const awaitingTurnOutcome = normalizeLastTurn(s.lastTurn) !== undefined && currentLastTurn(s) === undefined;
   return s.status === 'idle' && !s.queued && !awaitingTurnOutcome
+    && s.executionCapacity?.phase !== 'waiting_for_capacity'
+    && s.executionCapacity?.phase !== 'reconciliation_required'
     && finiteOrZero(s.backgroundTaskCount) <= 0
     && !activeManualColumn(s) && deriveSessionTaskStatus(s).kind === 'idle';
 }

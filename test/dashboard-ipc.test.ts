@@ -5415,6 +5415,21 @@ describe('POST /api/sessions/:sessionId/rename', () => {
 });
 
 describe('POST /api/sessions/:sessionId/close', () => {
+  it('admin recovery requires a host signature and an exact token; stale receipts do not stop a session', async () => {
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+    const path = '/api/sessions/nonexistent/close';
+    const url = `http://127.0.0.1:${handle.port}${path}`;
+    expect((await fetch(url, {method:'POST', body:JSON.stringify({executionCapacityRecovery:{token:'stale'}})})).status).toBe(403);
+    const malformed = await fetch(url, {method:'POST', headers:trustedHostHeaders('POST',path,handle.port),
+      body:JSON.stringify({executionCapacityRecovery:{}})});
+    expect(malformed.status).toBe(400);
+    const result = await fetch(url, {method:'POST', headers:trustedHostHeaders('POST',path,handle.port),
+      body:JSON.stringify({executionCapacityRecovery:{token:'stale'}})});
+    expect(result.status).toBe(200);
+    expect((await result.json()).capacityRecovery?.released).toBe(false);
+  });
+
   it('returns 200 with ok=true even when session does not exist (idempotent)', async () => {
     setIpcAuthSecret(TEST_IPC_SECRET);
     handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
@@ -12518,6 +12533,92 @@ describe('role profile IPC routes', () => {
       expect(messageChatSpy).toHaveBeenCalledWith('cli_listener_run', 'om_match_run');
       expect(forkSpy).toHaveBeenCalledTimes(1);
       expect(forkSpy.mock.calls[0][2]).toMatch(/^mlrp_turn_/);
+    } finally {
+      workerPool.setActiveSessionsRegistry(new Map());
+      forkSpy.mockRestore();
+      messageChatSpy.mockRestore();
+      chatModeSpy.mockRestore();
+      inChatSpy.mockRestore();
+      historySpy.mockRestore();
+    }
+  });
+
+  it('keeps unverified preview history out of human creator identity', async () => {
+    setLarkAppId('cli_listener_run');
+    sessionStore.init('cli_listener_run');
+    registerBot({
+      larkAppId: 'cli_listener_run',
+      larkAppSecret: 'secret',
+      cliId: 'codex',
+      workingDir: process.cwd(),
+      executionConcurrency: { enabled: true },
+    });
+    const activeSessions = new Map<string, any>();
+    const now = Date.now();
+    const historySpy = vi.spyOn(larkClient, 'listChatMessagesUntil').mockResolvedValue([
+      {
+        message_id: 'om_match_run',
+        create_time: String(now - 5_000),
+        msg_type: 'text',
+        body: { content: JSON.stringify({ text: 'CPU 告警' }) },
+        sender: { id: 'ou_allowed', sender_type: 'user', sender_name: '张三' },
+      },
+    ]);
+    const inChatSpy = vi.spyOn(groupsStore, 'isInChat').mockResolvedValue(true);
+    const chatModeSpy = vi.spyOn(larkClient, 'getChatMode').mockResolvedValue('topic');
+    const messageChatSpy = vi.spyOn(larkClient, 'getMessageChatId').mockResolvedValue('oc_alerts');
+    const forkSpy = vi.spyOn(workerPool, 'forkWorker').mockImplementation(() => true);
+    try {
+      workerPool.setActiveSessionsRegistry(activeSessions);
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const base = `http://127.0.0.1:${handle.port}`;
+      const res = await fetch(`${base}/api/message-listeners/oc_alerts/run-preview`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          limit: 5,
+          listener: {
+            enabled: true,
+            prompt: '分析告警',
+            senderPolicy: {
+              mode: 'include_only',
+              includeSenderOpenIds: ['ou_allowed'],
+              includeSenderTypes: ['user'],
+            },
+            messagePolicy: { includeMsgTypes: ['text'], scope: 'top_level' },
+          },
+        }),
+      });
+
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body.ok, JSON.stringify(body.results)).toBe(true);
+      expect(body.runId).toMatch(/^mlrp_/);
+      expect(body.matches).toHaveLength(1);
+      expect(body.matches[0].messageId).toBe('om_match_run');
+      expect(body.matches[0].messageText).toBe('CPU 告警');
+      expect(body.results).toHaveLength(1);
+      expect(body.results[0]).toMatchObject({
+        messageId: 'om_match_run',
+        ok: true,
+        action: 'queued',
+        state: 'triggered',
+      });
+      expect(body.results[0].runId).toMatch(/^mlrp_/);
+      expect(body.results[0].triggerId).toMatch(/^mlrp_turn_/);
+      expect(body.results[0].runId).toBe(body.runId);
+      expect(messageChatSpy).toHaveBeenCalledWith('cli_listener_run', 'om_match_run');
+      expect(forkSpy).toHaveBeenCalledTimes(1);
+      expect(forkSpy.mock.calls[0][2]).toMatch(/^mlrp_turn_/);
+      const created = forkSpy.mock.calls[0][0].session;
+      // A service-selected preview has no authenticated birth event. Its
+      // historical human is context only: retain the explicit capped alarm
+      // rather than inventing a Dashboard-to-person identity bridge.
+      expect(created.creatorOpenId).toBeUndefined();
+      expect(created.creatorBirth).toMatchObject({ kind: 'unattributed', alarm: 'run_preview_history_is_not_birth_event' });
+      const persisted = sessionStore.getSession(created.sessionId);
+      expect(persisted?.creatorOpenId).toBeUndefined();
+      expect(persisted?.creatorBirth).toEqual(created.creatorBirth);
     } finally {
       workerPool.setActiveSessionsRegistry(new Map());
       forkSpy.mockRestore();

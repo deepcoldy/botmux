@@ -685,6 +685,70 @@ describe('ordinary ingress terminal failure → actionable notice', () => {
     },
   );
 
+  it.each(['current', 'legacy', 'legacy-type'] as const)('audits retired sender flips before birth admission without submitting a new input (%s)', async schema => {
+    const birthModule = await import('../src/services/run-birth-authorization.js');
+    const birthIngress = vi.spyOn(birthModule, 'recordReceiverNativeBirthEvent');
+    try {
+      getBot(APP).config.cliId = 'codex';
+      const anchor = `om_effort_retired_sender_audit_${schema}`;
+      const messageId = `om_effort_retired_sender_audit_task_${schema}`;
+      const ds = seedThreadSession(anchor, 'seeded');
+      ds.session.cliId = 'codex';
+      ds.worker = { killed: false, send: vi.fn() } as any;
+      ds.workerGeneration = ds.session.workerGeneration = 1;
+      ds.session.cliSessionId = 'native';
+      const data = makeEventData(messageId, '/effort ultra check', anchor);
+      const checkpoints: any[] = [];
+      const context = () => ({ ...makeCtx(anchor, messageId),
+        checkpointPreAdmissionSession: async (session: any, current: () => boolean) => {
+          expect(current()).toBe(true);
+          checkpoints.push(structuredClone(session));
+        }, durablePrimaryDispatch: { attempt: 1, signal: new AbortController().signal } });
+      await handleThreadReply(data, context());
+      const inputHash = ds.session.codexEffortTaskConfirmations![0]!.inputHash;
+      if (schema !== 'current') delete ds.session.codexEffortTaskConfirmations![0]!.senderIdentityHash;
+      expect(birthIngress).toHaveBeenCalledOnce();
+      birthIngress.mockClear(); checkpoints.length = 0;
+      if (schema === 'legacy-type') data.sender.sender_type = 'app';
+      else data.sender.sender_id.open_id = 'ou_other';
+      getBot(APP).resolvedAllowedUsers = [OWNER, 'ou_other'];
+      ds.cliReady = true;
+      mocks.sendWorkerInput.mockReturnValue(false);
+      const retry = context();
+      await expect(handleThreadReply(data, retry), 'retired sender reconciliation must complete before native birth conflict').resolves.toBeUndefined();
+      expect(retry.ingressAdmission.admitted).toBe(false);
+      expect(retry.ingressAdmission.retryReason).toBeUndefined();
+      expect(birthIngress).not.toHaveBeenCalled();
+      expect(mocks.sendWorkerInput).not.toHaveBeenCalled();
+      expect(mocks.createSession).not.toHaveBeenCalled();
+      expect(ds.session.codexEffortTaskConfirmations![0]).toMatchObject({ inputHash, terminal: 'ignored',
+        senderFlipAudit: { event: 'sender_identity_changed', count: 1 } });
+      expect(checkpoints).toHaveLength(1);
+      expect(checkpoints[0].codexEffortTaskConfirmations[0].senderFlipAudit).toEqual(
+        ds.session.codexEffortTaskConfirmations![0]!.senderFlipAudit);
+      expect(repliedText()).toContain(tr('cmd.effort.task_not_submitted', { task: 'check' }, localeForBot(APP)));
+      // Observability survives the same canonical Session snapshot used by retry.
+      ds.session = structuredClone(checkpoints[0]);
+      await handleThreadReply(data, context());
+      expect(ds.session.codexEffortTaskConfirmations![0]!.senderFlipAudit!.count).toBe(2);
+      expect(birthIngress).not.toHaveBeenCalled();
+      // A retired ID stays retired even if the replay is no longer a command.
+      data.message.content = JSON.stringify({ text: 'replacement ordinary input' });
+      const retiredReplay = context();
+      await handleThreadReply(data, retiredReplay);
+      expect(retiredReplay.ingressAdmission.admitted).toBe(false);
+      expect(retiredReplay.ingressAdmission.retryReason).toBeUndefined();
+      expect(ds.session.codexEffortTaskConfirmations![0]!.terminal).toBe('ignored');
+      expect(ds.session.codexEffortTaskConfirmations![0]!.senderFlipAudit!.count).toBe(3);
+      expect(birthIngress).not.toHaveBeenCalled();
+      expect(mocks.sendWorkerInput).not.toHaveBeenCalled();
+      // Retirement bypasses admission, not the immutable native identity guard.
+      expect(() => birthModule.recordReceiverNativeBirthEvent({ receiverBot: APP, chatId: CHAT, eventId: messageId,
+        caller: { requestLarkAppId: APP, requestUserOpenId: 'ou_other', senderType: 'user' } }))
+        .toThrow('receiver birth event identity changed');
+    } finally { birthIngress.mockRestore(); }
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.replyMessage.mockResolvedValue('om_reply');

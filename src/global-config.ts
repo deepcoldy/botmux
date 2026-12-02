@@ -1,3 +1,5 @@
+import { normalizeExecutionConcurrencyConfig } from './core/execution-capacity-policy.js';
+import { detectSandboxContext } from './cli/sandbox-host-hint.js';
 import { normalizeVcMeetingListenerPolicy, type VcMeetingListenerPolicy } from './services/vc-meeting-listener-policy.js';
 /**
  * Global botmux configuration stored at `~/.botmux/config.json`.
@@ -7,8 +9,9 @@ import { normalizeVcMeetingListenerPolicy, type VcMeetingListenerPolicy } from '
  * defaults, etc.) can extend the same file without proliferating env vars or
  * sidecar files.
  *
- * Read path is forgiving: missing file → empty config (callers fall back to
- * code defaults). Malformed JSON → empty config + a single stderr warning.
+ * Read path: missing file → empty defaults. First malformed capacity/JSON or
+ * unmasked read error is refused; hot failures retain that file's last-valid
+ * complete snapshot. Daemon startup always performs a fresh strict read.
  * Write path is conservative: only the keys the caller actually passes get
  * touched; unknown keys in the on-disk file are preserved across writes so
  * a future client that adds a setting we don't know about doesn't lose it.
@@ -303,6 +306,8 @@ export const SCHEDULE_CHILD_ONE_SHOT_MAX_TASKS_PER_TURN = 16;
 
 export interface GlobalConfig {
   lang?: Locale;
+  /** Defaults applied independently by each Bot's execution-capacity authority. */
+  executionConcurrency?: import('./core/execution-capacity-policy.js').ExecutionConcurrencyConfig;
   /** Machine-wide LinkRef rollout setting. Missing keeps legacy behavior. */
   linkRefs?: LinkRefConfig;
   /** Machine-wide default prefix for groups created via `/group` or `/g`.
@@ -1045,13 +1050,14 @@ let warnedOnce = false;
 /** Load `~/.botmux/config.json`. Returns `{}` when the file is missing or
  *  unreadable. The raw JSON is also returned (untyped) so writers can
  *  preserve unknown keys round-trip — see `mergeGlobalConfig`. */
-function readRawConfig(): Record<string, unknown> {
+function readRawConfig(strict = false): Record<string, unknown> {
   const path = globalConfigPath();
   if (!existsSync(path)) return {};
   try {
     const parsed = JSON.parse(readFileSync(path, 'utf-8'));
     return parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : {};
   } catch (err: any) {
+    if (strict) throw Object.assign(new Error(`[botmux] Failed to read ${path}: ${err?.message ?? err}`, { cause: err }), { code: err?.code });
     // Under the file sandbox config.json is intentionally NOT exposed (it can
     // hold voice TTS credentials); EPERM/EACCES here is EXPECTED, not a parse
     // failure — return defaults silently. Only warn on a genuine corrupt-JSON.
@@ -1064,6 +1070,27 @@ function readRawConfig(): Record<string, unknown> {
   }
 }
 
+/** Per-call display/convenience projection only. Never use for admission,
+ * startup, actions or config writes; those retain the R5 strict reader below.
+ * This path cannot publish capacity or seed any strict last-valid/TTL cache. */
+export function readGlobalConfigBestEffort(): Pick<GlobalConfig, 'lang' | 'dashboard' | 'multiTopic' | 'repoPickerMode' | 'worktreeRoot'> {
+  try {
+    const raw = readRawConfig(true);
+    const out: Pick<GlobalConfig, 'lang' | 'dashboard' | 'multiTopic' | 'repoPickerMode' | 'worktreeRoot'> = {};
+    if (isLocale(raw.lang)) out.lang = raw.lang;
+    const dashboard = readDashboard(raw.dashboard); if (dashboard) out.dashboard = dashboard;
+    const multiTopic = readMultiTopic(raw.multiTopic); if (multiTopic) out.multiTopic = multiTopic;
+    const repoPickerMode = readRepoPickerMode(raw.repoPickerMode); if (repoPickerMode) out.repoPickerMode = repoPickerMode;
+    const worktreeRoot = normalizeWorktreeRoot(raw.worktreeRoot); if (worktreeRoot) out.worktreeRoot = worktreeRoot;
+    return out;
+  } catch (error) {
+    const failure = error as { cause?: unknown; code?: unknown };
+    const kind = failure.cause instanceof SyntaxError ? 'invalid JSON' : String(failure.code ?? 'read error');
+    console.warn(`[botmux] Convenience config read failed (${kind}); UI locale unavailable, using defaults for this call.`);
+    return {};
+  }
+}
+
 // Short TTL cache: readGlobalConfig sits on hot paths (card-builder rebuilds
 // the streaming card on every screen_update, i.e. ~per second per active
 // session), and reading + parsing the file each time is wasted IO. 2s keeps
@@ -1072,6 +1099,8 @@ function readRawConfig(): Record<string, unknown> {
 // Keyed by path so tests that re-point HOME don't read a stale entry.
 const READ_CACHE_TTL_MS = 2_000;
 let readCache: { path: string; value: GlobalConfig; at: number } | null = null;
+// Survives TTL eviction and explicit invalidation, independently per file.
+const lastValidGlobalConfig = new Map<string, GlobalConfig>();
 let vcMeetingAgentLiveCache: { path: string; mtimeMs: number; config: VcMeetingAgentGlobalConfig } | null = null;
 let lastConfiguredProtectedMcpEnvKeys: string[] = [];
 
@@ -1081,15 +1110,33 @@ export function configuredProtectedMcpEnvKeys(): string[] {
 
 /** Typed view of the global config. Validates `lang` so a malformed file
  *  can't propagate a bad value into the i18n module. */
-export function readGlobalConfig(): GlobalConfig {
+export function readGlobalConfig(options: { strict?: boolean } = {}): GlobalConfig {
   const path = globalConfigPath();
-  if (readCache && readCache.path === path && Date.now() - readCache.at < READ_CACHE_TTL_MS) {
+  if (!options.strict && readCache && readCache.path === path && Date.now() - readCache.at < READ_CACHE_TTL_MS) {
     return readCache.value;
   }
-  const raw = readRawConfig();
+  let raw: Record<string, unknown>;
+  let executionConcurrency: GlobalConfig['executionConcurrency'];
+  try {
+    raw = readRawConfig(true);
+    executionConcurrency = normalizeExecutionConcurrencyConfig(raw.executionConcurrency);
+  } catch (error) {
+    const masked = ['EPERM', 'EACCES'].includes(String((error as { code?: string }).code)) && detectSandboxContext().inSandbox;
+    // A CLI's masked secret file is still unavailable, not permission to read it.
+    if (!options.strict && masked && !lastValidGlobalConfig.has(path)) return {};
+    console.warn(`[botmux] Invalid global config ${path}; executionConcurrency candidate refused: ${String(error)}`);
+    const lastValid = lastValidGlobalConfig.get(path);
+    if (!options.strict && lastValid) {
+      const value = structuredClone(lastValid);
+      readCache = { path, value, at: Date.now() };
+      return value;
+    }
+    throw error;
+  }
   lastConfiguredProtectedMcpEnvKeys = protectedMcpConfiguredEnvKeys(raw.protectedMcpCapabilities);
   const out: GlobalConfig = {};
   if (isLocale(raw.lang)) out.lang = raw.lang;
+  if (executionConcurrency) out.executionConcurrency = executionConcurrency;
   const linkRefs = normalizeLinkRefConfig(raw.linkRefs);
   if (linkRefs) out.linkRefs = linkRefs;
   const groupNamePrefix = normalizeGroupNamePrefix(raw.groupNamePrefix);
@@ -1148,6 +1195,7 @@ export function readGlobalConfig(): GlobalConfig {
   if (scheduleDelegation) out.scheduleDelegation = scheduleDelegation;
   const sessionEnv = globalEnvLayer(raw.sessionEnv);
   if (!isEmptyEnvLayer(sessionEnv)) out.sessionEnv = sessionEnv;
+  lastValidGlobalConfig.set(path, structuredClone(out));
   readCache = { path, value: out, at: Date.now() };
   return out;
 }
@@ -1404,14 +1452,16 @@ export function repoPickerScanOptions(): ProjectScanOptions {
  *  a known key from the file. */
 export function mergeGlobalConfig(patch: Partial<Record<keyof GlobalConfig, GlobalConfig[keyof GlobalConfig] | null>>): void {
   assertDurableConfigMutationAllowed('global');
+  if (Object.hasOwn(patch, 'executionConcurrency')) normalizeExecutionConcurrencyConfig(patch.executionConcurrency);
   const path = globalConfigPath();
   const dir = dirname(path);
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-  const current = readRawConfig();
+  const current = readRawConfig(true);
   for (const [k, v] of Object.entries(patch)) {
     if (v === null || v === undefined) delete current[k];
     else current[k] = v;
   }
+  normalizeExecutionConcurrencyConfig(current.executionConcurrency);
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
   // Atomic write (tmp + rename): readers in other processes poll this file on
   // hot paths; a plain writeFileSync window could serve a torn/partial JSON,
   // which readRawConfig would silently treat as {} (settings flap to defaults

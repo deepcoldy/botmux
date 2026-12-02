@@ -1139,13 +1139,16 @@ describe('/rename production routing — must not pre-create a session (review P
       const send = vi.fn();
       ds.worker = mode === 'no-worker' ? null : { killed: mode === 'killed', send } as any;
       ds.pendingRepo = mode === 'pending-repo';
-      const data = makeEventData('om_queue_refusal', mode === 'empty' ? '/queue' : '/queue later', root);
+      // Native birth IDs are immutable per sender. Each parameter is a
+      // separate event; reusing the ID across cases fabricated a sender flip.
+      const messageId = `om_queue_refusal_${mode}`;
+      const data = makeEventData(messageId, mode === 'empty' ? '/queue' : '/queue later', root);
       if (mode === 'post') {
         data.message.message_type = 'post';
         data.message.content = JSON.stringify({ zh_cn: { title: '', content: [[{ tag: 'text', text: '/queue later' }, { tag: 'img', image_key: 'img_fake' }]] } });
       }
       if (mode === 'sender-denied') data.sender.sender_id.open_id = 'ou_unknown';
-      await handleThreadReply(data, makeCtx(root, 'om_queue_refusal'));
+      await handleThreadReply(data, makeCtx(root, messageId));
       expect(send.mock.calls.filter(([m]) => m.type === 'message')).toHaveLength(0);
       expect(ds.session.codexAppDispatchLedger ?? []).toHaveLength(0);
       expect(repliedText()).not.toContain('已接纳');

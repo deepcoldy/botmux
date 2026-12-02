@@ -396,7 +396,7 @@ import {
 } from './core/cross-principal-choice.js';
 import { registerPromptOverrideResolver } from './skills/effective-builtins.js';
 import { type Brand, chatAppLink, larkHosts, normalizeBrand } from './im/lark/lark-hosts.js';
-import { clearWorkerConfig, mergeDashboardConfig, mergeGlobalConfig, mergeWorkerConfig, readGlobalConfig, setGlobalLocale, globalConfigPath, type WorkerConfig } from './global-config.js';
+import { clearWorkerConfig, mergeDashboardConfig, mergeGlobalConfig, mergeWorkerConfig, readGlobalConfig, readGlobalConfigBestEffort, setGlobalLocale, globalConfigPath, type WorkerConfig } from './global-config.js';
 import { evaluateWorkerAdmission, formatMemoryBytes, readHostMemoryPressure } from './core/worker-budget.js';
 import { sessionScopeCapabilities } from './core/session-scope.js';
 import {
@@ -486,8 +486,15 @@ import {
 // the user's chosen language. Daemon entrypoint sets this separately for the
 // daemon process.
 {
-  const cfg = readGlobalConfig();
-  if (cfg.lang) setDefaultLocale(cfg.lang);
+  // Locale is a convenience read, not daemon/worker/config-write admission.
+  // An unread file must still reach read-only diagnostics as unknown, without
+  // caching defaults or weakening any fresh strict capacity guard.
+  try {
+    const cfg = readGlobalConfigBestEffort();
+    if (cfg.lang) setDefaultLocale(cfg.lang);
+  } catch {
+    console.warn('[botmux] UI locale unavailable; keeping the default locale.');
+  }
   const langFlagIdx = process.argv.findIndex(a => a === '--lang' || a.startsWith('--lang='));
   if (langFlagIdx !== -1) {
     const raw = process.argv[langFlagIdx].startsWith('--lang=')

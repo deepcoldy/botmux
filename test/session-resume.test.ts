@@ -60,6 +60,8 @@ vi.mock('../src/core/worker-pool.js', () => ({
   killStalePids: vi.fn(),
   sweepDeadPidMarkers: vi.fn(),
   getCurrentCliVersion: vi.fn(() => '1.0.0-test'),
+  reconcileExecutionCapacityBeforeRestore: vi.fn(),
+  resumeExecutionCapacityQueue: vi.fn(),
   restoreUsageLimitRuntimeState: vi.fn(),
   ensureOrdinaryTurnRecoveryAttached: vi.fn(),
   resumeTurnNotices: vi.fn(),

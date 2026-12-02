@@ -267,6 +267,13 @@ export interface RunNodeRequest {
   /** Host-neutral scheduler ownership. New runtime calls always provide this;
    * optional during the compatibility window for older RunNode adapters. */
   attemptLease?: AttemptLease;
+  creatorBirthRef?: import('./runtime-host-contract.js').ExecutionCreatorBirthReference;
+  executionCapacityGrant?: import('./runtime-host-contract.js').ExecutionCapacityGrant;
+  /** Process-local read of this exact attempt's current scheduler authority.
+   * Installed only for capacity-managed requests. A refusal may request only
+   * the existing original controller drain; no new authorization or journal write.
+   * Absent preserves the legacy executor path without an extra await. */
+  isExecutionCurrent?: () => boolean;
   node: V3GoalNode;
   /** Frozen at run start; do NOT re-resolve the bot here. */
   botSnapshot: BotSnapshot;

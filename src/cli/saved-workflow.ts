@@ -104,6 +104,9 @@ function positionals(args: string[], flagsWithValue: string[]): string[] {
   return out;
 }
 
+import { resolveV3RunBirthForAuthorization } from '../workflows/v3/botmux-run-birth.js';
+import { v3ExecutionCapacityEnabled } from '../workflows/v3/botmux-execution-capacity.js';
+
 export function contextFromEnv(
   env: NodeJS.ProcessEnv = process.env,
   startPid: number = process.ppid,
@@ -129,6 +132,7 @@ export function contextFromEnv(
     ...(provenance.chatType ? { chatType: provenance.chatType } : {}),
     ...(provenance.rootMessageId ? { rootMessageId: provenance.rootMessageId } : {}),
     sessionId: provenance.sessionId,
+    turnId: provenance.turnId,
     humanTurn: isHumanInboundTurnId(provenance.turnId),
   };
 }
@@ -359,6 +363,9 @@ export async function cmdSavedWorkflow(sub: string, args: string[]): Promise<voi
       bots,
       baseDir,
       runId: argValue(args, '--run-id'),
+      authorizeCreatorBirth: request => v3ExecutionCapacityEnabled(request.binding.larkAppId)
+        ? resolveV3RunBirthForAuthorization(request.runId, request.binding, context.turnId, { kind: 'saved-workflow-run',
+          workflowId: request.scope.source.workflowId!, revisionId: request.scope.source.revisionId!, rawParams: request.rawParams }) : undefined,
       ...(nodeExecutorPolicy ? { nodeExecutorPolicy } : {}),
     });
     await startMaterializedRun(materialized.runId, context.actor.larkAppId);

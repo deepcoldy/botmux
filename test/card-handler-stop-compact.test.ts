@@ -171,9 +171,12 @@ vi.mock('../src/services/local-cli-opener.js', () => ({
   preflightLocalCliOpen: vi.fn(() => ({ ok: false })),
 }));
 
-vi.mock('../src/global-config.js', () => ({
+vi.mock('../src/global-config.js', () => {
+  const mock = {
   readGlobalConfig: vi.fn(() => ({})),
-}));
+  };
+  return { ...mock, readGlobalConfigBestEffort: () => mock.readGlobalConfig() };
+});
 
 // ─── Imports (after mocks) ────────────────────────────────────────────────
 

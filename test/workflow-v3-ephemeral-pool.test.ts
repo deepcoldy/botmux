@@ -14,6 +14,7 @@ import { readV3AttemptWorkerFence } from '../src/workflows/v3/worker-fence.js';
 import { botToSnapshot, parseFrozenBotSnapshots } from '../src/workflows/v3/bot-resolve.js';
 import type { BotConfig } from '../src/bot-registry.js';
 import { invalidateGlobalConfigCache } from '../src/global-config.js';
+import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 
 // The default factory delegates to self-spawn's spawnWorker, which is the only
 // path that gets the compiled-binary case right. Mock node:child_process so we
@@ -1261,6 +1262,59 @@ describe('v3 default worker factory (spawnWorkerFactory) across runtime shapes',
   });
 });
 
+describe('optional scheduler current query preserves the legacy absent-field wire', () => {
+  for (const form of ['absent', 'undefined', 'disabled-present'] as const) {
+    it(`ACK current-query ${form}: unchanged default init and exact goal bytes without an extra query`, async () => {
+      const req = request();
+      const query = vi.fn(() => false);
+      if (form === 'undefined') Object.assign(req, { isExecutionCurrent: undefined });
+      if (form === 'disabled-present') Object.assign(req, { isExecutionCurrent: query });
+      expect(req.executionCapacityGrant).toBeUndefined();
+      const worker = new ScriptedWorker();
+      const pool = createEphemeralPool({ factory: factoryFor(worker), workerPath: '/not-executed-query-worker.js',
+        quiesceMs: 1, cancelGraceMs: 10000, resolveLarkAppSecret: () => 'fixture-not-network' });
+      const running = pool.runNode(req).then(result => ({ result }), error => ({ error: String(error) }));
+      try {
+        await Promise.race([worker.waitForInit(), running]);
+        expect(worker.init, 'an absent optional callback must not suppress legacy init').toBeDefined();
+        const sessionId = syntheticSessionUuid(`v3-${req.runId}-${req.attemptId}`);
+        // Read the actual contract independently: workerId is the only volatile
+        // field in the captured default wire, never an expected value from init.
+        const observer = openDatabaseSyncOrThrow(join(config.session.dataDir, 'session-stores', 'cli_app', 'sessions.db'), { readOnly: true });
+        let originalWorkerId: string;
+        try {
+          const row = observer.prepare('SELECT value FROM contracts WHERE session_key=?').get(JSON.stringify(['cli_app', sessionId])) as { value: string };
+          originalWorkerId = JSON.parse(row.value).worker.workerId;
+          expect(originalWorkerId).toMatch(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/);
+        } finally { observer.close(); }
+        expect(JSON.parse(JSON.stringify(worker.init))).toEqual({
+          type: 'init', sessionId, chatId: `v3-chat-${req.runId}`, rootMessageId: `v3-root-${req.attemptId}`,
+          workingDir: '/work/repo', cliId: 'claude-code',
+          protectedMcpPolicy: { capabilities: [], protectedHomePaths: [], redactEnv: ['BOTMUX_PROTECTED_SECRET_FD'] },
+          disableCliBypass: false, sandboxHidePaths: [], sandboxReadonlyPaths: [], sandboxNetwork: true,
+          backendType: config.daemon.backendType === 'tmux' ? 'tmux' : 'pty', prompt: '', resume: false,
+          larkAppId: 'cli_app', larkAppSecret: 'fixture-not-network', botName: 'cli_app', locale: 'zh',
+          sessionContract: { version: 2, session: { appId: 'cli_app', sessionId }, worker: { workerId: originalWorkerId, generation: 1 },
+            executionContinuations: true, executionContinuationFailures: true, executions: [] },
+          sessionCommand: { version: 2, execution: { executionId: 'cd691725092b8fa625cd477837e4ee358e2a7eedabb38a168b9896c95f378b33', turnId: req.attemptId } },
+        });
+        worker.emitMessage({ type: 'ready', port: 3001, token: 'tok' });
+        worker.emitMessage({ type: 'prompt_ready' });
+        await waitFor(() => worker.rawInputs.length === 1);
+        expect(Buffer.from(worker.rawInputs[0], 'utf8')).toEqual(Buffer.from(`${GOAL_COMMAND} ${GOAL_COMMAND_OBJECTIVE}`, 'utf8'));
+        expect(query).not.toHaveBeenCalled();
+        worker.emitMessage({ type: 'final_output', content: 'done', lastUuid: 'query-wire', turnId: req.attemptId });
+        await waitFor(() => worker.kills.includes('SIGTERM'));
+        worker.emitExit(0);
+        expect(await running).toMatchObject({ result: { status: 'ok' } });
+      } finally {
+        worker.emitExit(0);
+        await running;
+      }
+    });
+  }
+});
+
 function request(): RunNodeRequest {
   const attemptDir = join(dir, 'research', 'attempts', '001');
   return {
@@ -1390,3 +1444,50 @@ async function waitFor(predicate: () => boolean): Promise<void> {
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
+
+describe('capacity closure probe: v3 must share the Bot total limit', () => {
+  it('never spawns a second live ephemeral worker when Bot total is one', async () => {
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(dir, 'capacity-global.json'));
+    writeFileSync(join(dir, 'capacity-global.json'), JSON.stringify({ executionConcurrency: { enabled: true, defaultPerInitiator: 1, totalPerBot: 1 } }));
+    invalidateGlobalConfigCache();
+    const workers: ScriptedWorker[] = [];
+    const factory: WorkerProcessFactory = { spawn: () => { const worker = new ScriptedWorker(); workers.push(worker); return worker; } };
+    const pool = createEphemeralPool({ factory, workerPath: '/not-executed-worker.js', quiesceMs: 1, resolveLarkAppSecret: () => 'fixture-not-network' });
+    const controllers = [new AbortController(), new AbortController()];
+    const first = request();
+    const second = request();
+    second.attemptId = 'research/attempts/002';
+    second.attemptDir = second.attemptDir.replace(/001$/, '002');
+    second.env = Object.fromEntries(Object.entries(second.env).map(([key, value]) => [key, value.replaceAll('/001', '/002')]));
+    // Approved direct-pool boundary (om_x100b60ce4b23d8a4dd531179418f4b7):
+    // keep the original spawn-count assertion, but supply its durable owner.
+    const { runWorkflow } = await import('../src/workflows/v3/runtime.js');
+    const { validateDag } = await import('../src/workflows/v3/dag.js');
+    const running = [first, second].map((req, index) => runWorkflow(
+      validateDag({ runId: `capacity-pool-${index}`, nodes: [{ id: 'research', type: 'goal', goal: 'original pool capacity control' }] }),
+      { runNode: pool.runNode, resolveBotSnapshot: () => req.botSnapshot, validateManifest: async () => ({ ok: false }) },
+      { baseDir: join(dir, 'managed-runs'), cancelSignal: controllers[index].signal },
+    ));
+    try {
+      await waitFor(() => workers.length >= 1);
+      await sleep(100);
+      expect(workers).toHaveLength(1);
+    } finally {
+      for (const controller of controllers) controller.abort('test-cleanup');
+      await sleep(5);
+      for (const worker of workers) worker.emitExit(130);
+      await Promise.allSettled(running);
+      invalidateGlobalConfigCache();
+    }
+  });
+});
+
+
+// External receiver fixture only: native SQLite authority; all original controls
+// and the preserved external spawn assertion remain byte-identical.
+import * as capacityFixtureStore from '../src/services/session-store.js';
+import { registerBot as registerCapacityFixtureBot } from '../src/bot-registry.js';
+beforeEach(() => {
+  registerCapacityFixtureBot({ larkAppId: 'cli_app', larkAppSecret: '', apiOnly: true, cliId: 'claude-code' });
+  capacityFixtureStore.init('cli_app');
+});

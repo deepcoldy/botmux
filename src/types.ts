@@ -806,6 +806,11 @@ export interface Session {
    *  「开始」/ 群里来第一条消息）时才 forkWorker 把 queuedPrompt 当首轮发给 CLI。
    *  与 pendingRepo（等选 repo）不同——queued 会持久化，daemon 重启后仍是停起态。*/
   queued?: boolean;
+  /** Durable executing-session capacity projection. Independent of the manual
+   * backlog flag; exact input/reservation receipts live in the owned SQLite store. */
+  executionCapacity?: import('./services/execution-capacity.js').ExecutionCapacityProjection;
+  /** Receiver-authored immutable creator provenance, independently of owner/last caller. */
+  creatorBirth?: import('./services/creator-birth.js').CreatorBirth;
   /** queued 会话被激活时要作为首轮发给 CLI 的原始内容（用户在弹框里写的任务）。
    *  仅 queued===true 时有意义；激活后清空。持久化以扛 daemon 重启。 */
   queuedPrompt?: string;

@@ -11,6 +11,7 @@ import * as idempotencyStore from '../services/idempotency-store.js';
 import * as groupsStore from '../services/groups-store.js';
 import * as oncallStore from '../services/oncall-store.js';
 import { randomUUID } from 'node:crypto';
+import { creatorFactsFromTrustedCaller } from '../services/creator-birth.js';
 import { getBot, effectiveDefaultWorkingDir } from '../bot-registry.js';
 import { getChatMode, getMessageChatId, sendMessage, replyMessage, type ChatMode } from '../im/lark/client.js';
 import { resolveRegularGroupMode, type ChatReplyMode } from '../services/chat-reply-mode-store.js';
@@ -55,6 +56,11 @@ export interface TriggerSessionDeps {
  * public TriggerRequest schema: an untrusted connector must not choose a turn
  * identity that participates in durable delivery reconciliation. */
 export interface TriggerSessionInternalOptions {
+  /** Receiver-app identity observed by a trusted ingress (e.g. Lark history),
+   * never read from TriggerRequest/envelope or borrowed from a session owner. */
+  authenticatedCreator?: { larkAppId: string; openId: string; senderType?: 'user' | 'bot'; evidenceId?: string };
+  /** Receiver-internal warning for an otherwise permitted unproved birth. */
+  creatorBirthAlarm?: string;
   /** Reject a host-only event before reserving its at-most-once turn lease. */
   validateBeforeClaim?: () => void;
   /** Final synchronous host-side policy fence for internal metadata events.
@@ -866,6 +872,10 @@ async function triggerSessionTurnAdmitted(
   deps: TriggerSessionDeps,
   internal?: TriggerSessionInternalOptions,
 ): Promise<TriggerResponse> {
+  if (internal?.authenticatedCreator && (internal.authenticatedCreator.larkAppId !== deps.larkAppId
+    || !/^ou_[A-Za-z0-9_-]+$/.test(internal.authenticatedCreator.openId))) {
+    return { ok: false, errorCode: 'bad_request', error: 'creator identity must belong to the receiving app' };
+  }
   const stableTurnId = internal?.stableTurnId?.trim();
   const triggerId = stableTurnId || `trg_${randomUUID()}`;
   rememberTriggerTurn(triggerId, req.source.type);
@@ -1899,13 +1909,23 @@ async function triggerSessionTurnAdmitted(
     const current = deps.activeSessions.get(key);
     if (current) return { kind: 'existing' as const, ds: current };
 
+    const creatorFacts = creatorFactsFromTrustedCaller(larkAppId, internal?.authenticatedCreator ? {
+      requestLarkAppId: internal.authenticatedCreator.larkAppId, requestUserOpenId: internal.authenticatedCreator.openId,
+      senderType: internal.authenticatedCreator.senderType,
+    } : undefined, internal?.authenticatedCreator?.evidenceId ?? triggerId, 'listener_history');
+    // source=http already freezes an unknown birth. Do not widen the legacy
+    // constructor wire with redundant flags or undefined internal fields.
     const session = sessionStore.createSession(chatId, anchor, triggerTitle(req), 'group', undefined, {
-      source: 'http', messageListenerRun: internal?.messageListenerRun,
+      source: 'http', ...(internal?.messageListenerRun ? { messageListenerRun: internal.messageListenerRun } : {}),
+      ...(creatorFacts ? { creatorFacts } : {}),
+      ...(internal?.creatorBirthAlarm ? { creatorBirthAlarm: internal.creatorBirthAlarm } : {}),
     });
     if (internal?.messageListenerAutoClose) session.messageListenerAutoClose = true;
     const now = Date.now();
     const nowIso = new Date(now).toISOString();
     session.larkAppId = larkAppId;
+    // Birth only: subsequent callers never replace the original initiator.
+    session.creatorOpenId = internal?.authenticatedCreator?.openId;
     session.scope = scope;
     if (shouldOpenOwnTopic && topicMessage === null) session.externalTriggerTopicless = true;
     if (requestedHeadlessId) {
