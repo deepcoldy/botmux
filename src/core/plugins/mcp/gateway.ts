@@ -1217,7 +1217,9 @@ export class PluginMcpGateway {
                     }),
                     readPolicy: 'receipt-only',
                     responseKind: 'final',
-                    markdown: '本次受保护请求未能完成，请稍后重试。',
+                    markdown: error instanceof McpError && error.code === ErrorCode.RequestTimeout
+                      ? '原因类别：timeout\n\n数据服务或内网加工响应超时。建议缩小查询范围；请先检查原会话，勿重复提交。'
+                      : '原因类别：upstream_failure\n\n数据服务未返回可用的受保护交付，无法确认具体失败环节。请引用本卡片联系维护方排查；先检查原会话，勿重复提交。',
                   },
                 });
               });

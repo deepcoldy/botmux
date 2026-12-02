@@ -176,8 +176,9 @@ describe('host-required MCP result isolation', () => {
     expect(delivered).toHaveBeenCalledTimes(1);
     if (mode !== 'error') {
       expect(delivered.mock.calls[0][0].delivery).toMatchObject({
-        readPolicy: 'receipt-only', markdown: '本次受保护请求未能完成，请稍后重试。',
+        readPolicy: 'receipt-only',
       });
+      expect(delivered.mock.calls[0][0].delivery.markdown).toContain('upstream_failure');
       expect(JSON.stringify(delivered.mock.calls[0][0].delivery)).not.toContain(CANARY);
     } else {
       expect(delivered.mock.calls[0][0].delivery).toMatchObject({ readPolicy: 'receipt-only', markdown: CANARY });
@@ -240,8 +241,9 @@ describe('host-required MCP result isolation', () => {
     expect(await client.callTool({ name: 'sensitive', arguments: { mode: 'timeout' } })).toEqual(SUBMITTED);
     expect(delivered).toHaveBeenCalledTimes(1);
     expect(delivered.mock.calls[0][0].delivery).toMatchObject({
-      readPolicy: 'receipt-only', responseKind: 'final', markdown: '本次受保护请求未能完成，请稍后重试。',
+      readPolicy: 'receipt-only', responseKind: 'final',
     });
+    expect(delivered.mock.calls[0][0].delivery.markdown).toContain('timeout');
     expect(delivered.mock.calls[0][0].delivery.deliveryId).toMatch(/^host_[0-9a-f]{64}$/);
   });
 
