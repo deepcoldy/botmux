@@ -253,6 +253,8 @@ describe('revoking a shared Meego login', () => {
 describe('one resolver decides where a person\'s Meego login lives', () => {
   const read = (path: string) => readFileSync(join(__dirname, '..', path), 'utf8');
 
+  // 源码结构护栏(K4)：Meego 存储根路径只能由 services/bytedcli-home.ts 的 meegoPersonRoot 一处构造；
+  // 全仓扫描守的是「不存在第二个拼 MEEGO_HOME_ROOT 的路径点」这一机器可校验一致性，行为测试覆盖不到全仓。
   it('only bytedcli-home.ts builds paths under the Meego root', () => {
     const src = join(__dirname, '..', 'src');
     const offenders = (readdirSync(src, { recursive: true }) as string[])
@@ -261,6 +263,8 @@ describe('one resolver decides where a person\'s Meego login lives', () => {
     expect(offenders).toEqual([]);
   });
 
+  // 源码结构护栏(K4)：共用后 Meego 轮询/围栏必须读 person（union_id）代次；
+  // 断言 meego-auth.ts 不再出现 readCliAuthEpoch( 调用，守的是代次键不回退到 app 级 open_id。
   it('meego-auth.ts reads the person\'s epoch, never an open_id\'s', () => {
     expect(read('src/services/meego-auth.ts')).not.toMatch(/readCliAuthEpoch\(/);
   });
