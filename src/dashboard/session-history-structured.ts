@@ -832,12 +832,14 @@ function extractCardHeader(card: Record<string, unknown>): HistoryCardHeader | u
 const CARD_LOCALES = ['en_us', 'zh_cn', 'zh_hk', 'zh_tw', 'ja_jp', 'id_id', 'vi_vn', 'th_th',
   'pt_br', 'es_es', 'ko_kr', 'de_de', 'fr_fr', 'it_it', 'ru_ru', 'ms_my'];
 
-// Invisible/format characters with no visible glyph: zero-width spaces,
-// joiners and marks (U+200B–U+200F), invisible math separators / word
-// joiner (U+2060–U+2064), and BOM (U+FEFF). A translation body made only of
-// these must count as unreadable, matching the empty output the Markdown
-// renderer produces after stripping U+200B.
-const INVISIBLE_CARD_CHARS_RE = /[\u200B-\u200F\u2060-\u2064\uFEFF]/g;
+// Code points with the Unicode Default_Ignorable property: zero-width
+// spaces/joiners/marks, bidi controls and isolates (U+202E, U+2066-U+2069),
+// soft hyphen (U+00AD), standalone variation selectors (U+FE0F), BOM and
+// other format characters. A translation body made only of these has no
+// visible glyph and must count as unreadable, matching the blank output the
+// Markdown renderer produces after stripping zero-width characters. The
+// property covers the full set instead of a hand-maintained range list.
+const INVISIBLE_CARD_CHARS_RE = /\p{Default_Ignorable_Code_Point}/gu;
 
 function hasVisibleCardText(text: string): boolean {
   return text.replace(INVISIBLE_CARD_CHARS_RE, '').trim().length > 0;

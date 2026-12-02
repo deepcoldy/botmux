@@ -124,3 +124,25 @@ it('treats a zero-width-only translation as unreadable and falls back to the rea
   expect(enHtml).toContain('Release ready');
   expect(enHtml).not.toContain('fh-card-md fh-markdown"></div>');
 });
+
+it.each([
+  ['U+2066 bidi isolate', '\u2066'],
+  ['U+2067 bidi isolate', '\u2067'],
+  ['U+2068 bidi isolate', '\u2068'],
+  ['U+2069 bidi isolate', '\u2069'],
+  ['U+202E bidi override', '\u202e'],
+  ['U+00AD soft hyphen', '\u00ad'],
+  ['U+FE0F variation selector', '\ufe0f'],
+])('falls back when the zh translation is only %s', (_label, invisible) => {
+  // Other default-ignorable code points are visually blank on their own but
+  // were not covered by the explicit zero-width range set.
+  const card = {
+    i18n_elements: {
+      zh_cn: [{ tag: 'markdown', content: invisible }],
+      en_us: [{ tag: 'markdown', content: 'Release ready' }],
+    },
+  };
+  const html = fromHistory(card, 'cache', 'zh');
+  expect(html).toContain('Release ready');
+  expect(html).not.toContain('fh-card-md fh-markdown"></div>');
+});
