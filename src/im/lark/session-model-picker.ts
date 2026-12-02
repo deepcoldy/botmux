@@ -163,17 +163,24 @@ async function resolvedPickerModels(
   // 探测在途时配置可能变化（例如管理员开启 readIsolation，使共享 probe 上下文
   // 对当前配置判定禁探）。await 后用同一个 modelCatalogProbeContext 对当前配置
   // 重新判定可探测性；禁探或身份变化时丢弃旧 live 结果，回退静态候选。
-  const currentProbe = modelCatalogProbeContext(
-    launch.key,
-    current.matchesBot ? config : undefined,
-    process.env,
-  );
+  // 未知/已移除的恢复 CLI 会让 probe 上下文解析抛错，这里 fail-soft 按不可探测处理。
+  let probeStillAllowed = true;
+  try {
+    const currentProbe = modelCatalogProbeContext(
+      launch.key,
+      current.matchesBot ? config : undefined,
+      process.env,
+    );
+    probeStillAllowed = currentProbe.canProbe;
+  } catch {
+    probeStillAllowed = false;
+  }
   const useConfigured = pickerUsesBotModels(config, current.matchesBot);
   const custom = useConfigured ? config.customModels ?? [] : [];
   const accepts = session ? isSessionModelPickerValue : (model: string) => DEFAULT_MODEL_VALUE_PATTERN.test(model);
   if (useConfigured && config.customModelsOnly) return custom.filter(accepts);
   const compatible = launch.key === current.key && launch.matchesBot === current.matchesBot
-    && launch.configDir === current.configDir && current.canProbe && currentProbe.canProbe;
+    && launch.configDir === current.configDir && current.canProbe && probeStillAllowed;
   const models = mergeModelChoices(staticModelChoices(current.key), compatible ? live : null).models;
   const activeModel = session?.activeModel?.trim() || session?.session.model?.trim();
   const fallback = [useConfigured ? config.model : undefined, activeModel, session?.session.modelPin?.model]
@@ -376,29 +383,45 @@ export function defaultModelChoices(appId: string): Promise<readonly string[]> {
   return resolvedPickerModels(appId);
 }
 
+/** defaultModelPickerData 内层配置稳定重试上限；持续变化时把最后一代交给外层收敛。 */
+const DEFAULT_PICKER_DATA_MAX_ATTEMPTS = 4;
+
 export async function defaultModelPickerData(appId: string) {
-  for (;;) {
+  let last: {
+    models: readonly string[];
+    load: ModelPickerLoad;
+    customModelsOnly: boolean;
+    cliConfigDir: string;
+  } | null = null;
+  for (let attempt = 0; attempt < DEFAULT_PICKER_DATA_MAX_ATTEMPTS; attempt++) {
     const cfg = getBot(appId).config;
     const key = defaultModelSelectionKey(appId);
     const pickerSnapshot = JSON.stringify([
       cfg.customModelsOnly === true && pickerUsesBotModels(cfg, true), cfg.customModels, cfg.cliConfigDir ?? '',
     ]);
     const [models, load] = await Promise.all([
-      defaultModelChoices(appId), pickerLoad(key, cfg),
+      defaultModelChoices(appId),
+      pickerLoad(key, cfg),
     ]);
     const current = getBot(appId).config;
     const customModelsOnly = current.customModelsOnly === true && pickerUsesBotModels(current, true);
-    // A strict-to-append flip or a cliConfigDir switch during the load may pair
-    // choices from one profile generation with another; retry until the picker
-    // configuration (including the config-dir generation) is stable.
-    if (pickerSnapshot !== JSON.stringify([customModelsOnly, current.customModels, current.cliConfigDir ?? ''])) continue;
-    return {
+    const result = {
       models: customModelsOnly ? current.customModels ?? [] : models,
       load,
       customModelsOnly,
       cliConfigDir: current.cliConfigDir ?? '',
     };
+    last = result;
+    // A strict-to-append flip or a cliConfigDir switch during the load may pair
+    // choices from one profile generation with another; retry until the picker
+    // configuration (including the config-dir generation) is stable.
+    if (pickerSnapshot === JSON.stringify([customModelsOnly, current.customModels, current.cliConfigDir ?? ''])) {
+      return result;
+    }
   }
+  // 配置在整个预算内持续变化：返回最后一代，由 showDefaultModelPicker 的外层
+  // 有界收敛与最终代际校验决定是否渲染或提示变更，避免无界重试挂起。
+  return last!;
 }
 
 export function buildDefaultModelPickerCard(

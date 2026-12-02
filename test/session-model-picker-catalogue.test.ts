@@ -6,6 +6,7 @@ const detectModelsMock = vi.fn();
 const staticModelChoicesMock = vi.fn();
 const readTraexModelLoadsMock = vi.fn();
 let sharedProbeCanRun = true;
+let probeThrowKey: string | null = null;
 
 vi.mock('../src/services/traex-model-load.js', () => ({
   readTraexModelLoads: (...args: any[]) => readTraexModelLoadsMock(...args),
@@ -21,16 +22,19 @@ vi.mock('../src/services/model-catalog.js', () => ({
 }));
 
 vi.mock('../src/dashboard/model-catalog-request.js', () => ({
-  modelCatalogProbeContext: (key: string, botConfig?: { cliConfigDir?: string }) => ({
-    cliId: key,
-    runtimeExecutable: undefined,
-    runtimeContext: 'probe-context',
-    probeEnv: {},
-    probeSettingsEnv: {},
-    configDir: botConfig?.cliConfigDir,
-    fingerprint: 'probe-fingerprint',
-    canProbe: sharedProbeCanRun,
-  }),
+  modelCatalogProbeContext: (key: string, botConfig?: { cliConfigDir?: string }) => {
+    if (probeThrowKey && key === probeThrowKey) throw new Error('未知 CLI 选择项');
+    return {
+      cliId: key,
+      runtimeExecutable: undefined,
+      runtimeContext: 'probe-context',
+      probeEnv: {},
+      probeSettingsEnv: {},
+      configDir: botConfig?.cliConfigDir,
+      fingerprint: 'probe-fingerprint',
+      canProbe: sharedProbeCanRun,
+    };
+  },
 }));
 
 const app = 'session-model-catalogue-test';
@@ -38,6 +42,7 @@ let bot: any;
 
 beforeEach(() => {
   sharedProbeCanRun = true;
+  probeThrowKey = null;
   bot = {
     larkAppId: app,
     cliId: 'claude-code',
@@ -391,4 +396,36 @@ describe('resolveConsistentDefaultPickerData 渲染前代际收敛', () => {
     expect(r!.cliConfigDir).toBe('A');
     expect(fetchData).toHaveBeenCalledTimes(1);
   });
+});
+
+it('内层配置持续变化时有界重试并返回最后一代，不无限挂起', async () => {
+  bot.cliId = 'claude-code';
+  bot.cliConfigDir = '/profiles/a';
+  bot.customModels = undefined;
+  bot.model = undefined;
+  let calls = 0;
+  detectModelsMock.mockImplementation(async () => {
+    calls += 1;
+    // 每次 load 探测期间把目录推进到新代际，使内层快照持续不稳定。
+    bot.cliConfigDir = `/profiles/churn-${calls}`;
+    return ['churn-model'];
+  });
+
+  const data = await defaultModelPickerData(app);
+  // 内层预算 4 次；旧的无界 for(;;) 会让本测试超时。
+  expect(calls).toBe(4);
+  expect(data.cliConfigDir).toBe('/profiles/churn-4');
+  // 探测代际与上下文目录不一致时 resolvedPickerModels 丢弃 live，回退静态候选。
+  expect(data.models).toEqual(['static-model']);
+});
+
+it('await 后重判 probe 上下文抛错（未知恢复 CLI）时 fail-soft 回退静态候选', async () => {
+  probeThrowKey = 'removed-cli';
+  bot.cliId = 'removed-cli';
+  bot.customModels = undefined;
+  bot.model = undefined;
+
+  const models = await defaultModelChoices(app);
+  expect(models).toContain('static-model');
+  expect(models).not.toContain('live-model');
 });

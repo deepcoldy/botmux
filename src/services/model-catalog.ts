@@ -238,8 +238,13 @@ async function detectModelCatalogWith(
               executable,
               opts?.resolveExecutable ?? resolveCommand,
             );
-        // configIdentity 已在 operation 建立前计算（见 operationKey），此处复用同一值。
-        const cacheKey = `${opt.key}\0${opts?.runtimeContext ?? ''}\0${envKey}\0${runtimeIdentity}\0${configIdentity}${isolated ? '\0isolated' : ''}`;
+        // 缓存键身份与 adapter 实际读取配置的时机对齐：Claude 复用 operation 前
+        // 同源读取的快照身份；Codex 恢复其原有（探测前一刻）身份计算时机，避免
+        // 早期身份与 adapter 阶段读到的 config.toml 代际错位而把 A 结果缓存到 B 键。
+        const cacheConfigIdentity = isCodexReasoningCliId(opt.cliId)
+          ? codexConfigIdentity(probeEnv ?? process.env)
+          : configIdentity;
+        const cacheKey = `${opt.key}\0${opts?.runtimeContext ?? ''}\0${envKey}\0${runtimeIdentity}\0${cacheConfigIdentity}${isolated ? '\0isolated' : ''}`;
         const cached = cache.get(cacheKey);
         if (cached && now() - cached.at < MODEL_DETECT_TTL_MS) {
           return { models: cached.models, ...(cached.modelCapabilities ? { modelCapabilities: cached.modelCapabilities } : {}) };
