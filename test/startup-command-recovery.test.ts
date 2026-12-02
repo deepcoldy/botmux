@@ -484,6 +484,39 @@ describe('decideStartupCommandHoldAction', () => {
     });
   });
 
+  it('withholds the one-shot Ctrl-U clear after any Web terminal input since the write and warns instead', () => {
+    // A browser/Web-terminal keystroke after the command write means a human
+    // may be editing this composer. Even when the exact command text still
+    // matches and input has settled past the 3s quiet window, recovery must
+    // not send Ctrl-U; it warns once and keeps the queue safely held.
+    expect(decideStartupCommandHoldAction({
+      ...base,
+      nowMs: 40_000,
+      programStatusIdleObserved: true,
+      resubmitAttempts: 2,
+      lastResubmitAtMs: 25_000,
+      webInputChanged: true,
+      sinceLastWebInputMs: 10_000,
+    })).toEqual({
+      action: 'warn-stuck',
+      reason: 'resubmits-exhausted',
+    });
+    // The same exhausted state with no Web terminal input still takes the
+    // single safe Ctrl-U clear (positive control for the guard above).
+    expect(decideStartupCommandHoldAction({
+      ...base,
+      nowMs: 40_000,
+      programStatusIdleObserved: true,
+      resubmitAttempts: 2,
+      lastResubmitAtMs: 25_000,
+      webInputChanged: false,
+      sinceLastWebInputMs: Number.POSITIVE_INFINITY,
+    })).toEqual({
+      action: 'clear-parked',
+      reason: 'resubmits-exhausted',
+    });
+  });
+
   it('distinguishes non-submit Web clear (fast 3s skip) from Web Enter / tmux clear (full 20s dialog-safe grace)', () => {
     // Non-submit Web terminal clear (Backspace / Ctrl-U, NO Enter) -> skips after 3s empty settle.
     expect(decideStartupCommandHoldAction({
