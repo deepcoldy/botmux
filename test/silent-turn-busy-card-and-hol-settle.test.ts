@@ -1579,8 +1579,108 @@ describe('Scenario B: head-of-line dropped turn & analogous drops settle accepte
       await flushMicrotasks();
       expect(expiryWrites()).toEqual([]);
       killWorker(ds4);
+
+      // Negative: a supersession carrying verified precise botmux-send final
+      // delivery evidence must not project no_transcript_start (the turn was
+      // already answered out of the transcript path).
+      const ds5 = setupDs({ streamCardId: CARD, currentTurnId: 'om_final_send_guard', lastScreenStatus: 'working' });
+      (ds5.worker as any).emit('message', { type: 'turn_input_committed', turnId: 'om_final_send_guard' });
+      updateSession.mockClear();
+      (ds5.worker as any).emit('message', {
+        type: 'turn_input_superseded', turnId: 'om_final_send_guard',
+        reason: 'structured_pre_start_expired', rememberTerminal: false, finalSendDelivered: true,
+      });
+      await flushMicrotasks();
+      expect(expiryWrites()).toEqual([]);
+      expect(ds5.session.lastTurn).toBeUndefined();
+      killWorker(ds5);
     } finally {
       getSession.mockReset();
+    }
+  });
+
+  it('worker prune encodes precise botmux-send evidence on the superseded settlement and the daemon skips the interruption', async () => {
+    // Regression for the overlap where an exact-turn final `botmux send` marker
+    // exists before the pre-start lease expires: the worker must carry that
+    // verified evidence on turn_input_superseded and the daemon must not persist
+    // interrupted/no_transcript_start (the notice suppression already trusted
+    // the same evidence, but the new outcome write did not consult it).
+    const turnId = 'om_sent_during_receipt_probe';
+    const getSession = vi.mocked(sessionStore.getSession);
+    const updateSession = vi.mocked(sessionStore.updateSession);
+    getSession.mockReturnValue({ status: 'active' } as any);
+    const ds = setupDs({ streamCardId: CARD, currentTurnId: turnId, lastScreenStatus: 'working' });
+    (ds.worker as any).emit('message', { type: 'turn_input_committed', turnId });
+    updateSession.mockClear();
+
+    const sent: any[] = [];
+    const notifySpy = vi.fn();
+    const expiredTurn = {
+      turnId, dispatchAttempt: undefined, isLocal: false, passedBySuccessor: false,
+    } as any;
+    const scope: Record<string, any> = {
+      holdStructuredStartLeasesWhileCliStarting: vi.fn(),
+      holdStructuredStartLeasesWhileCliHoldsInput: vi.fn(),
+      holdStructuredStartLeaseWhileDriverAwaitsInput: vi.fn(),
+      codexBridgeQueue: new CodexBridgeQueue(),
+      emitReadyCodexTurns: vi.fn(),
+      // The queue-level prune boundary is stubbed to deliver the expired head;
+      // the real worker prune function (with its settlement/notice wiring) runs.
+      pruneExpiredPreStartHeadsAndEmit: (_q: unknown, _e: unknown, _now: unknown, onDropped: (t: any[]) => void) => {
+        onDropped([expiredTurn]);
+        return [expiredTurn];
+      },
+      rpcTurnOwnerKey: (id: { turnId: string; dispatchAttempt?: number }) => `${id.turnId}|${id.dispatchAttempt ?? '-'}`,
+      rpcLifecycleFailClosedOwners: new Map(),
+      clearRpcLifecycleFailClosedOwner: vi.fn(),
+      clearAwaitingRpcActivation: vi.fn(),
+      sameRpcGeneration: vi.fn(),
+      deferredFreshRpcTurn: undefined,
+      codexRpcEngine: undefined,
+      cliSpawnGeneration: 1,
+      cliRestartInProgress: false,
+      emitTurnTerminal: vi.fn(),
+      retireStructuredTurnAttribution: vi.fn(),
+      restartCliProcess: vi.fn(),
+      uncollectedTurnsNeedingNotice,
+      structuredTurnsWithSubmitNotice: new Set<string>(),
+      submitFailureChains: { has: () => false },
+      // The exact-turn botmux-send final marker branch of the evidence selector.
+      submitActivityEvidenceSince: () => 'botmux-send',
+      inputDeliveryEvidence: new InputDeliveryEvidenceTracker(),
+      notifyUncollectedStructuredTurns: notifySpy,
+      uncollectedStructuredTurnNotice: () => 'uncollected',
+      redriveRejectedStructuredReady: vi.fn(),
+      send: (msg: any) => {
+        sent.push(msg);
+        // Chain the real daemon worker handler, exactly as the IPC boundary does.
+        (ds.worker as any).emit('message', msg);
+      },
+      log: vi.fn(),
+    };
+    const prune = loadWorkerFunction<(source: string) => boolean>('pruneExpiredStructuredHeadsAndEmit', scope);
+    try {
+      expect(prune('test')).toBe(true);
+      await flushMicrotasks();
+
+      const superseded = sent.find(m => m.type === 'turn_input_superseded' && m.turnId === turnId);
+      expect(superseded).toMatchObject({
+        type: 'turn_input_superseded',
+        reason: 'structured_pre_start_expired',
+        finalSendDelivered: true,
+        rememberTerminal: false,
+      });
+      // The evidence turn is suppressed from the uncollected-notice list.
+      expect(notifySpy).toHaveBeenCalledWith([]);
+      // The daemon must not persist the wrong interrupted projection.
+      expect(ds.session.lastTurn).toBeUndefined();
+      const writes = vi.mocked(sessionStore.updateSession).mock.calls
+        .map(call => call[0] as { lastTurn?: { errorCode?: string } })
+        .filter(session => session.lastTurn?.errorCode === 'no_transcript_start');
+      expect(writes).toEqual([]);
+    } finally {
+      getSession.mockReset();
+      killWorker(ds);
     }
   });
 });

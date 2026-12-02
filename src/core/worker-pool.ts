@@ -26963,10 +26963,15 @@ function setupWorkerHandlers(
         // A deferred exact receipt check may retire the mark before the
         // lease does. Only an allowlisted, write-attributed diagnostic makes
         // that ordinary submit failure equivalent to the no-start expiry.
+        // A verified precise botmux-send final marker means the turn was
+        // already answered out of the transcript path: skip the projection
+        // (the worker's notice suppression trusts the same evidence) so the
+        // session is not left on needs_you with no later terminal correction.
         if ((msg.reason === 'structured_pre_start_expired'
           || (msg.reason === 'submit_failed_bridge_mark_dropped'
             && preStartDiagnosticDetail(msg.preStartDiagnostic) !== undefined))
           && msg.dispatchAttempt === undefined
+          && msg.finalSendDelivered !== true
           && ownsLifecycleMutation()) {
           recordUnstartedTurnExpiry(ds, { turnId: msg.turnId, diagnostic: msg.preStartDiagnostic });
         }

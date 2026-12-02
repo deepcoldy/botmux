@@ -2974,6 +2974,12 @@ export type WorkerToDaemonBase =
       | 'structured_pre_start_expired';
     preStartDiagnostic?: import('./services/pre-start-diagnostic.js').PreStartDiagnostic;
     rememberTerminal?: boolean;
+    /** Worker verified a precise same-turn `botmux send` final-delivery marker
+     *  (the same evidence the uncollected-notice suppression trusts): the
+     *  missing transcript head does not mean the reply was undelivered. The
+     *  daemon must skip the `no_transcript_start` interruption projection for
+     *  this supersession so an already-answered turn is not stuck on needs_you. */
+    finalSendDelivered?: boolean;
   }
   /** Transfer-only completion fence. Emitted after the old worker has detached
    * its backend observer and disarmed sandbox teardown, immediately before it

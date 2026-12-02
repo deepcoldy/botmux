@@ -23882,6 +23882,27 @@ function retireStructuredTurnAttribution(turns: readonly Pick<CodexPendingTurn, 
   writeCliPidMarker();
 }
 
+/**
+ * Whether an expired structured turn already has a precise final reply
+ * delivered through the standalone `botmux send` path (same session, turn
+ * and attempt, anchored after the write start). The uncollected-notice
+ * suppression trusts this exact evidence: a missing transcript head for such
+ * a turn does not mean the reply was undelivered. The prune settlement encodes
+ * it on `turn_input_superseded` so the daemon's `no_transcript_start`
+ * projection skips the write instead of leaving an answered turn on needs_you
+ * with no later terminal to correct it.
+ */
+function structuredTurnHasFinalSendEvidence(turn: CodexPendingTurn): boolean {
+  return submitActivityEvidenceSince(
+    inputDeliveryEvidence.writeStartedAtMs({
+      turnId: turn.turnId,
+      dispatchAttempt: turn.dispatchAttempt,
+      cliGeneration: cliSpawnGeneration,
+    }) ?? Date.now(),
+    turn,
+  ) === 'botmux-send';
+}
+
 /** Expire confirmed or attribution-only unstarted queue heads at an explicit worker
  *  lifecycle boundary. Pruning can replay a buffered successor user+final and
  *  thereby produce an immediately emittable completion, so query/projection
@@ -23950,11 +23971,13 @@ function pruneExpiredStructuredHeadsAndEmit(source: string): boolean {
           if (typeof send === 'function') {
             const preStartDiagnostic = typeof preStartDiagnosticReaders === 'undefined' ? undefined
               : preStartDiagnosticReaders.get(turn)?.();
+            const finalSendDelivered = structuredTurnHasFinalSendEvidence(turn);
             send({
               type: 'turn_input_superseded',
               turnId: turn.turnId,
               reason: turn.passedBySuccessor ? 'bridge_head_of_line_dropped' : 'structured_pre_start_expired',
               ...(preStartDiagnostic ? { preStartDiagnostic } : {}),
+              ...(finalSendDelivered ? { finalSendDelivered: true } : {}),
               rememberTerminal: false,
             });
           }
@@ -23990,11 +24013,7 @@ function pruneExpiredStructuredHeadsAndEmit(source: string): boolean {
       })
       // A missing transcript head is not an undelivered reply when this exact
       // input already sent one, including during the adapter's receipt wait.
-      || submitActivityEvidenceSince(inputDeliveryEvidence.writeStartedAtMs({
-        turnId: turn.turnId,
-        dispatchAttempt: turn.dispatchAttempt,
-        cliGeneration: cliSpawnGeneration,
-      }) ?? Date.now(), turn) === 'botmux-send',
+      || structuredTurnHasFinalSendEvidence(turn),
   });
   notifyUncollectedStructuredTurns(turnsNeedingNotice);
   // The notice handler already retires its reply card. Only emit a separate
