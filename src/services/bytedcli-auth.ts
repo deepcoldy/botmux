@@ -138,6 +138,24 @@ export function bytedcliLoginFingerprint(
   return JSON.stringify([text(sdk?.site), text(sdk?.authSource), ...account, ...marks]);
 }
 
+/** SDK-backed broker leases bind an account/provider, not token expiry.
+ * Alternate sources expose only the SDK account in status, so retain their
+ * existing expiry-sensitive checks. Personal token caches also stay unchanged. */
+export function bytedcliAccountBindingFingerprint(
+  data: Record<string, unknown>,
+  sdk: Record<string, unknown> | undefined,
+): string | undefined {
+  const text = (v: unknown) => (typeof v === 'string' || typeof v === 'number') ? String(v) : '';
+  const identity = (sdk?.identity ?? null) as Record<string, unknown> | null;
+  const account = [text(identity?.username), text(identity?.email)];
+  if (!account.some(Boolean)) return undefined;
+  const source = text(data.auth_source);
+  const legacy = source && source !== 'bytecloud_auth' ? bytedcliLoginFingerprint(data, sdk) : undefined;
+  if (source && source !== 'bytecloud_auth' && !legacy) return undefined;
+  return JSON.stringify([source, text(data.auth_as), text(sdk?.authType), text(sdk?.site), text(sdk?.authSource), ...account,
+    ...(legacy ? [legacy] : [])]);
+}
+
 /** ISO expiry from the status payload. Only the named expiry fields are read;
  *  JWTs and other credential fields in the same object are ignored. */
 function providerExpiry(
