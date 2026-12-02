@@ -594,6 +594,36 @@ describe('buildQoderModelCapabilities', () => {
     expect(caps).toEqual([{ slug: 'ultimate', serviceTiers: [] }]);
   });
 
+  it('drops a dynamic default effort that is absent from the advertised effort list', () => {
+    // The two maps can be observed from different ACP updates; an inconsistent
+    // currentValue must never be emitted as the model default. When the model
+    // has a verified static default that still fits the effective list, the
+    // static fallback applies.
+    const capsWithStaticFallback = buildQoderModelCapabilities({
+      dynamicModels: [{ modelId: 'gmodel_latest', name: 'GLM-5.4' }],
+      effortByModel: new Map([['gmodel_latest', ['none', 'low', 'high', 'max']]]),
+      defaultEffortByModel: new Map([['gmodel_latest', 'ultracode']]),
+    });
+    expect(capsWithStaticFallback).toEqual([
+      {
+        slug: 'gmodel_latest',
+        serviceTiers: [],
+        reasoningEfforts: ['none', 'low', 'high', 'max'],
+        defaultReasoningEffort: 'high',
+      },
+    ]);
+
+    // A reasoning model without a verified static default emits no default.
+    const capsWithoutStaticDefault = buildQoderModelCapabilities({
+      dynamicModels: [{ modelId: 'smodel', name: 'Sonus' }],
+      effortByModel: new Map([['smodel', ['low', 'high']]]),
+      defaultEffortByModel: new Map([['smodel', 'xhigh']]),
+    });
+    expect(capsWithoutStaticDefault).toEqual([
+      { slug: 'smodel', serviceTiers: [], reasoningEfforts: ['low', 'high'] },
+    ]);
+  });
+
   it('merges custom BYOK providers and configured default model from configDir/settings.json', () => {
     const dir = makeTempDir();
     writeFileSync(
