@@ -220,6 +220,30 @@ describe('sanitizeObserveTerminalTail: secret masking', () => {
     expect(out.length).toBeLessThanOrEqual(OBSERVE_TAIL_MAX_LINE_CHARS);
   });
 
+  it('masks an over-cap env secret containing spaces as one complete value', () => {
+    // R2 P2 regression: the prefix-only regex (`prefix\\S*`) stopped at the
+    // first whitespace and leaked the secret's remainder (`tail-secret`).
+    const secret = `${'a'.repeat(1024)} tail-secret`;
+    const out = sanitizeObserveTerminalTail(`prefix ${secret} suffix`, 5, {
+      env: { API_KEY: secret },
+    }).join('\n');
+    expect(out).not.toContain('tail-secret');
+    expect(out).not.toContain('a'.repeat(128));
+    expect(out).toContain('REDACTED');
+  });
+
+  it('masks an over-cap env secret containing an embedded newline as one value', () => {
+    // The full literal needle must span the value's own line break instead of
+    // masking only the first 1024-char prefix and leaving the second line.
+    const secret = `${'b'.repeat(1024)}\nline2-secret`;
+    const rows = sanitizeObserveTerminalTail(`prefix ${secret} suffix`, 5, {
+      env: { API_KEY: secret },
+    });
+    const out = rows.join('\n');
+    expect(out).not.toContain('line2-secret');
+    expect(out).not.toContain('b'.repeat(128));
+  });
+
   it('masks a token-shape secret the terminal wrapped onto the next row', () => {
     const raw = ['row above', 'token ghp_0123456789abcd', 'efGHJKL99887766zz', 'row below'].join('\n');
     const out = sanitizeObserveTerminalTail(raw, 10).join('\n');

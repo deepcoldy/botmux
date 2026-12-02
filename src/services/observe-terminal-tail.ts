@@ -163,14 +163,18 @@ function escapeRegExp(value: string): string {
 interface EnvNeedles {
   /** Values that fit the needle cap: matched literally. */
   exact: string[];
-  /** Prefixes of values longer than the cap: the regex extends the mask over
-   *  the rest of the token so the truncated tail cannot stay exposed. */
+  /** Full values longer than the cap: matched literally as a whole so internal
+   *  spaces/newlines are covered (the prefix-only regex stopped at the first
+   *  whitespace and leaked the remainder of a long secret). */
+  long: string[];
+  /** Prefixes of values longer than the cap: a backstop for captures that cut
+   *  the secret mid-value; the regex extends over the rest of the token. */
   prefix: string[];
 }
 
 /** Build the bounded list of env-value mask needles. Pure and deterministic. */
 function envNeedles(env: Record<string, string | undefined> | undefined): EnvNeedles {
-  const needles: EnvNeedles = { exact: [], prefix: [] };
+  const needles: EnvNeedles = { exact: [], long: [], prefix: [] };
   if (!env) return needles;
   let count = 0;
   for (const [name, raw] of Object.entries(env)) {
@@ -186,6 +190,7 @@ function envNeedles(env: Record<string, string | undefined> | undefined): EnvNee
     if (!sensitive && !/[A-Za-z]/.test(value)) continue;
     count += 1;
     if (value.length > ENV_NEEDLE_MAX_LEN) {
+      needles.long.push(value);
       needles.prefix.push(value.slice(0, ENV_NEEDLE_MAX_LEN));
     } else {
       needles.exact.push(value);
@@ -193,6 +198,7 @@ function envNeedles(env: Record<string, string | undefined> | undefined): EnvNee
   }
   // Longest first so a compound value never leaves its longer prefix exposed.
   needles.exact.sort((a, b) => b.length - a.length);
+  needles.long.sort((a, b) => b.length - a.length);
   needles.prefix.sort((a, b) => b.length - a.length);
   return needles;
 }
@@ -301,10 +307,16 @@ export function sanitizeObserveTerminalTail(
     for (const needle of needles.exact) {
       clean = clean.replace(new RegExp(escapeRegExp(needle), 'g'), REDACTED);
     }
+    // Complete over-cap values are matched as full literals first: the value
+    // may contain spaces or embedded newlines, and the prefix+`\S*` backstop
+    // below stops at the first whitespace and would leak the remainder.
+    for (const needle of needles.long) {
+      clean = clean.replace(new RegExp(escapeRegExp(needle), 'g'), REDACTED);
+    }
     for (const prefix of needles.prefix) {
-      // Extend over the rest of the whitespace-delimited token: the env value
-      // exceeded ENV_NEEDLE_MAX_LEN, so matching only its prefix would leave
-      // the secret's tail in the output. `\S*` adds no backtracking.
+      // Truncated-capture backstop: extend over the rest of the
+      // whitespace-delimited token. Complete long values were already masked
+      // by the full-literal loop above; `\S*` adds no backtracking.
       clean = clean.replace(new RegExp(`${escapeRegExp(prefix)}\\S*`, 'g'), REDACTED);
     }
     // A hard line break inside an env secret defeats literal needle matching;

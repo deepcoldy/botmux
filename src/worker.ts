@@ -24132,24 +24132,41 @@ function retireStructuredTurnAttribution(turns: readonly Pick<CodexPendingTurn, 
 }
 
 /**
- * Whether an expired structured turn already has a precise final reply
- * delivered through the standalone `botmux send` path (same session, turn
- * and attempt, anchored after the write start). The uncollected-notice
- * suppression trusts this exact evidence: a missing transcript head for such
- * a turn does not mean the reply was undelivered. The prune settlement encodes
- * it on `turn_input_superseded` so the daemon's `no_transcript_start`
- * projection skips the write instead of leaving an answered turn on needs_you
- * with no later terminal to correct it.
+ * Whether an expired/dropped structured turn already has a PRECISE final
+ * answer delivered through the standalone `botmux send` path: an explicit
+ * `responseKind: 'final'` marker for the exact turn/attempt, inside the
+ * write-start window, that covers THIS conversation's chat/topic (target-less
+ * legacy markers keep their historical credit).
+ *
+ * This is intentionally stricter than the activity selector used by the
+ * uncollected-notice suppression (`submitActivityEvidenceSince(...) ===
+ * 'botmux-send'`): that selector only proves submission activity and accepts
+ * progress/auxiliary markers or finals detoured to another chat/topic. Those
+ * do not prove the current task was answered, so they must not suppress the
+ * `no_transcript_start` projection. The prune/drop settlements encode this
+ * strict result on `turn_input_superseded`; the daemon skips the interrupted
+ * write only when it is true.
  */
 function structuredTurnHasFinalSendEvidence(turn: CodexPendingTurn): boolean {
-  return submitActivityEvidenceSince(
-    inputDeliveryEvidence.writeStartedAtMs({
+  const ownThread = {
+    sessionId,
+    chatId: lastInitConfig?.chatId,
+    rootMessageId: lastInitConfig?.rootMessageId,
+  };
+  const sinceMs = inputDeliveryEvidence.writeStartedAtMs({
+    turnId: turn.turnId,
+    dispatchAttempt: turn.dispatchAttempt,
+    cliGeneration: cliSpawnGeneration,
+  }) ?? turn.markTimeMs ?? Date.now();
+  return readSendMarkers().some(marker =>
+    marker.turnId === turn.turnId
+    && marker.dispatchAttempt === turn.dispatchAttempt
+    && isAuthoritativeSubmitSendMarker(marker, {
       turnId: turn.turnId,
       dispatchAttempt: turn.dispatchAttempt,
-      cliGeneration: cliSpawnGeneration,
-    }) ?? Date.now(),
-    turn,
-  ) === 'botmux-send';
+    }, { sessionId, sinceMs })
+    && finalBridgeSendMarkerCoversOwnThread(ownThread, marker),
+  );
 }
 
 /** Expire confirmed or attribution-only unstarted queue heads at an explicit worker
@@ -33158,11 +33175,17 @@ function dropFailedBridgeMark(bridgeTurnId?: string, dispatchAttempt?: number, d
     && (dropped || droppedStructured)
     && !(dropped?.isLocal ?? droppedStructured?.isLocal)
     && typeof send === 'function') {
+    // Same strict final-only/own-thread evidence as the prune expiry path: a
+    // diagnostic-backed submit-failed drop must not re-project an already
+    // answered turn as no_transcript_start when its precise final was delivered.
+    const finalSendDelivered = !!droppedStructured
+      && structuredTurnHasFinalSendEvidence(droppedStructured);
     send({
       type: 'turn_input_superseded',
       turnId: bridgeTurnId,
       reason: 'submit_failed_bridge_mark_dropped',
       ...(preStartDiagnostic ? { preStartDiagnostic } : {}),
+      ...(finalSendDelivered ? { finalSendDelivered: true } : {}),
       rememberTerminal: false,
     });
   }
