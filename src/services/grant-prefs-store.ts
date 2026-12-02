@@ -49,6 +49,8 @@ export interface BotGrantPrefs {
   grantDelegateBots: string[];
   /** 允许只能对话的真人为自己创建定时任务。默认 false。 */
   scheduleCreateByTalkers: boolean;
+  /** 自动批准经过鉴权的新 Saved Workflow 节点 humanGate，默认 false。 */
+  workflowAutoApproveHumanGates: boolean;
 }
 
 /** grantDelegateBots 条目归一化：trim、丢空白项、去重（与 bot-registry 解析同口径）。 */
@@ -78,6 +80,7 @@ export function getBotGrantPrefs(larkAppId: string): BotGrantPrefs {
       trustSameOwnerBots: c.trustSameOwnerBots !== false,
       grantDelegateBots: c.grantDelegateBots ?? [],
       scheduleCreateByTalkers: c.scheduleCreateByTalkers === true,
+      workflowAutoApproveHumanGates: c.workflowAutoApproveHumanGates === true,
     };
   } catch {
     return {
@@ -90,6 +93,7 @@ export function getBotGrantPrefs(larkAppId: string): BotGrantPrefs {
       trustSameOwnerBots: true,
       grantDelegateBots: [],
       scheduleCreateByTalkers: false,
+      workflowAutoApproveHumanGates: false,
     };
   }
 }
@@ -106,6 +110,7 @@ export function getBotGrantPrefs(larkAppId: string): BotGrantPrefs {
  *   • trustSameOwnerBots=true → 删 key（默认开启）；false → 显式写 false
  *   • grantDelegateBots=[] → 删 key（空名单不写盘）；非空 → 归一化（trim/去空白/去重）后写入
  *   • scheduleCreateByTalkers=false → 删 key（缺省即关闭）；true → 显式写 true
+ *   • workflowAutoApproveHumanGates=false → 删 key（缺省即关闭）；true → 显式写 true
  * 返回写后解析出的完整 prefs。
  */
 export async function updateBotGrantPrefs(
@@ -171,6 +176,10 @@ export async function updateBotGrantPrefs(
       if (patch.scheduleCreateByTalkers) entry.scheduleCreateByTalkers = true;
       else delete entry.scheduleCreateByTalkers;
     }
+    if (patch.workflowAutoApproveHumanGates !== undefined) {
+      if (patch.workflowAutoApproveHumanGates) entry.workflowAutoApproveHumanGates = true;
+      else delete entry.workflowAutoApproveHumanGates;
+    }
     return {
       write: true,
       result: {
@@ -187,6 +196,7 @@ export async function updateBotGrantPrefs(
           ? normalizeDelegateBots(entry.grantDelegateBots.filter((x: unknown): x is string => typeof x === 'string'))
           : [],
         scheduleCreateByTalkers: entry.scheduleCreateByTalkers === true,
+        workflowAutoApproveHumanGates: entry.workflowAutoApproveHumanGates === true,
       },
     };
   });
@@ -239,6 +249,9 @@ export async function updateBotGrantPrefs(
     // Read live by the schedule routes and by every fire of a talker task, so
     // turning it off stops those tasks without a restart.
     bot.config.scheduleCreateByTalkers = patch.scheduleCreateByTalkers || undefined;
+  }
+  if (patch.workflowAutoApproveHumanGates !== undefined) {
+    bot.config.workflowAutoApproveHumanGates = patch.workflowAutoApproveHumanGates || undefined;
   }
   logger.info(
     `[grant-prefs:${larkAppId}] restrictGrantCommands=${r.result.restrictGrantCommands} ` +

@@ -9,6 +9,7 @@ import {
   sendFileAttachments,
   sendVideoAttachments,
   shouldSendAsPureVideo,
+  validateSlashSend,
   validateVideoAttachments,
 } from '../src/cli/send-dispatch.js';
 
@@ -824,5 +825,23 @@ describe('sendVideoAttachments (best-effort media messages)', () => {
     expect(dispatch).not.toHaveBeenCalled();
     expect(res.sent).toEqual(['primary:{"file_key":"file:/tmp/b.mp4","image_key":"image:/tmp/b.png","duration":0}']);
     expect(res.failed).toEqual([{ path: '/tmp/a.mp4', coverPath: '/tmp/a.png', error: 'upload failed' }]);
+  });
+});
+
+describe('validateSlashSend', () => {
+  it('accepts bare commands, arguments, and surrounding whitespace', () => {
+    expect(validateSlashSend('/clear')).toEqual({ ok: true, command: '/clear' });
+    expect(validateSlashSend('/model opus')).toEqual({ ok: true, command: '/model opus' });
+    expect(validateSlashSend('  /compact \n')).toEqual({ ok: true, command: '/compact' });
+    expect(validateSlashSend('/clear\n')).toEqual({ ok: true, command: '/clear' });
+  });
+
+  it('rejects empty, non-slash, leading-mention, and multi-line inputs', () => {
+    for (const bad of ['', '   ', '\n\n', '@Bot /clear', '/clear\nextra line', '/clear\r\nextra']) {
+      expect(validateSlashSend(bad), JSON.stringify(bad)).toMatchObject({ ok: false });
+    }
+    const r = validateSlashSend('clear');
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toContain('/');
   });
 });
