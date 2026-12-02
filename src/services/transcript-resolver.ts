@@ -3,6 +3,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
 import type { CliId } from '../adapters/cli/types.js';
 import { botHomePath } from '../adapters/cli/read-isolation.js';
+import { assistantUserHome, isValidAssistantOpenId } from '../core/assistant-mode.js';
 import { createCliAdapterSync } from '../adapters/cli/registry.js';
 import { expandHome } from '../core/working-dir.js';
 import { findCodexRolloutBySessionId, findCodexSessionIdByBotmuxSessionId, rolloutHeaderCheck } from './codex-transcript.js';
@@ -265,7 +266,7 @@ function claudeForkDataDir(cliId: 'seed' | 'relay'): string {
  * (sandbox × adapter capability × wrapper), which could drift from the worker. */
 function botHomeCliDataDir(
   larkAppId: string | undefined,
-  cliDirName: 'claude' | 'codex',
+  cliDirName: 'claude' | 'codex' | 'atomcode',
 ): string | null {
   if (!larkAppId) return null;
   const sessionDataDir = process.env.SESSION_DATA_DIR;
@@ -281,6 +282,54 @@ function botHomeCliDataDir(
   } catch {
     return null; // unsafe app id — never build a path from it
   }
+}
+
+/** Resolve one CLI data root redirected beneath a personal-assistant owner's
+ *  USER_HOME (`<BOT_HOME>/users/<open_id>/<cliDirName>`). Every intermediate
+ *  directory component is lstat-checked without following symlinks. */
+function assistantBotHomeCliDataDir(
+  larkAppId: string | undefined,
+  assistantOwnerOpenId: string | undefined,
+  cliDirName: 'claude' | 'codex' | 'atomcode',
+): string | null {
+  if (!larkAppId || !isValidAssistantOpenId(assistantOwnerOpenId)) return null;
+  const sessionDataDir = process.env.SESSION_DATA_DIR;
+  if (!sessionDataDir) return null;
+  try {
+    const botHome = botHomePath(dirname(sessionDataDir), larkAppId);
+    const usersDir = join(botHome, 'users');
+    const userHome = assistantUserHome(botHome, assistantOwnerOpenId);
+    const cliDataDir = join(userHome, cliDirName);
+    if (
+      !isDirectoryNoFollow(botHome)
+      || !isDirectoryNoFollow(usersDir)
+      || !isDirectoryNoFollow(userHome)
+      || !isDirectoryNoFollow(cliDataDir)
+    ) {
+      return null;
+    }
+    return cliDataDir;
+  } catch {
+    return null;
+  }
+}
+
+function atomcodeIndexInRoot(
+  dataDir: string,
+  nativeId: string,
+  cwd: string | undefined,
+  fresh: boolean | undefined,
+  scope: 'primary' | 'bot-home',
+): string | null {
+  const root = scope === 'bot-home' ? resolve(dataDir) : join(dataDir, 'sessions');
+  const key = `atomcode:${scope}:${dataDir}:${nativeId}:${cwd ?? ''}`;
+  const lookup = () => findAtomcodeSessionIndexPath(dataDir, nativeId, cwd);
+  const validMtime = (candidate: string | null) => noFollowRegularFileMtime(root, candidate);
+  let path = cachedTranscriptPathLookup(key, null, lookup, { retryMiss: fresh, refreshHit: fresh });
+  if (path && validMtime(path) === null) {
+    path = cachedTranscriptPathLookup(key, null, lookup, { refreshHit: true, retryMiss: true });
+  }
+  return validMtime(path) === null ? null : path;
 }
 
 /** The root of the CLI-writable tree `path` runs through, if any: for a
@@ -496,19 +545,49 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
     case 'atomcode': {
       const nativeId = normalizeAtomcodeNativeSessionId(q.cliSessionId);
       if (!nativeId) return null;
-      const dataDir = v(atomcodeDataDir(atomcodeEnvForSession(q.sessionId, q.larkAppId)));
-      const sessionsRoot = join(dataDir, 'sessions');
-      const scratchCwd = svMappings && q.cwd ? v(q.cwd) : q.cwd;
-      const key = `atomcode:${dataDir}:${nativeId}:${scratchCwd ?? ''}`;
-      const lookup = () => findAtomcodeSessionIndexPath(dataDir, nativeId, scratchCwd);
-      // Validate every component below `sessions/` with lstat so a post-cache
-      // symlink swap on `sessions/` or `<bucket>/` refreshes instead of pinning.
-      const validMtime = (candidate: string | null) => noFollowRegularFileMtime(sessionsRoot, candidate);
-      let path = cachedTranscriptPathLookup(key, null, lookup, { retryMiss: q.fresh, refreshHit: q.fresh });
-      if (path && validMtime(path) === null) {
-        path = cachedTranscriptPathLookup(key, null, lookup, { refreshHit: true, retryMiss: true });
+      // Scratch uses the NATIVE AtomCode home inside the COW view (no BOT_HOME
+      // redirect); scanning a host-real BOT_HOME could only surface a stale
+      // index, so skip it.
+      let assistantOwner: string | undefined;
+      if (!svMappings) {
+        let session: ReturnType<typeof getSession>;
+        try { session = getSession(q.sessionId); } catch { session = undefined; }
+        if (session?.assistantOwnerOpenId && (!q.larkAppId || q.larkAppId === session.larkAppId)) {
+          assistantOwner = session.assistantOwnerOpenId;
+        }
       }
-      return validMtime(path) === null ? null : { path: path!, kind: 'atomcode' };
+      // Personal assistant sessions strictly require oncall BOT_HOME/users/<owner>
+      // isolation and can never legally reside in host ~/.atomcode: never probe
+      // host primaryDataDir when assistantOwner is set.
+      let path: string | null;
+      if (assistantOwner) {
+        const ownerDir = assistantBotHomeCliDataDir(q.larkAppId, assistantOwner, 'atomcode');
+        const resolvedOwnerDir = ownerDir ? resolve(ownerDir) : null;
+        path = resolvedOwnerDir
+          ? atomcodeIndexInRoot(resolvedOwnerDir, nativeId, q.cwd, q.fresh, 'bot-home')
+          : null;
+      } else {
+        const primaryDataDir = v(atomcodeDataDir(atomcodeEnvForSession(q.sessionId, q.larkAppId)));
+        const primarySessionsRoot = join(primaryDataDir, 'sessions');
+        const scratchCwd = svMappings && q.cwd ? v(q.cwd) : q.cwd;
+        const primaryPath = atomcodeIndexInRoot(primaryDataDir, nativeId, scratchCwd, q.fresh, 'primary');
+        const botHomeDir = svMappings ? null : botHomeCliDataDir(q.larkAppId, 'atomcode');
+        const resolvedBotHomeDir = botHomeDir ? resolve(botHomeDir) : null;
+        const botHomePathCandidate = resolvedBotHomeDir
+          ? atomcodeIndexInRoot(resolvedBotHomeDir, nativeId, q.cwd, q.fresh, 'bot-home')
+          : null;
+        path = newerFile(
+          primaryPath,
+          botHomePathCandidate,
+          candidate => noFollowRegularFileMtime(primarySessionsRoot, candidate),
+          candidate => resolvedBotHomeDir
+            ? noFollowRegularFileMtime(resolvedBotHomeDir, candidate)
+            : null,
+        );
+      }
+      if (!path) return null;
+      const writableTreeRoot = claudeWritableTreeRoot(path, svMappings, q.larkAppId);
+      return { path, kind: 'atomcode', ...(writableTreeRoot ? { writableTreeRoot } : {}) };
     }
     case 'claude-code': {
       // A session launched on a config profile (`cliConfigDir`, frozen on the

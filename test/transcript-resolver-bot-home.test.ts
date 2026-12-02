@@ -468,11 +468,112 @@ describe('resolveSessionTranscriptPath — sandboxed-bot BOT_HOME fallback', () 
       fresh: true,
     })).toBeNull();
   });
+
+  function writeAtomcodeIndex(atomcodeHome: string, nativeId: string, bucket = 'bucket-a'): string {
+    const dir = join(atomcodeHome, 'sessions', bucket);
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, `${nativeId}.index`);
+    writeFileSync(file, JSON.stringify({ v: 1, id: nativeId, working_dir: cwd }));
+    return file;
+  }
+
+  it('resolves an AtomCode session index under the sandboxed bot BOT_HOME/atomcode with writableTreeRoot', () => {
+    const nativeId = 'atom-iso-1';
+    const expected = writeAtomcodeIndex(join(base, '.botmux', 'bots', APP_ID, 'atomcode'), nativeId);
+
+    expect(resolveSessionTranscriptPath({
+      cliId: 'atomcode',
+      sessionId: 'botmux-atom-1',
+      cliSessionId: `acp-${nativeId}`,
+      cwd,
+      larkAppId: APP_ID,
+      fresh: true,
+    })).toEqual({
+      path: expected,
+      kind: 'atomcode',
+      writableTreeRoot: join(base, '.botmux', 'bots'),
+    });
+  });
+
+  it('picks the newer AtomCode index when a session straddles a sandbox flip', () => {
+    const nativeId = 'atom-iso-flip';
+    const globalPath = writeAtomcodeIndex(join(fake.home, '.atomcode'), nativeId);
+    const botHomePath = writeAtomcodeIndex(join(base, '.botmux', 'bots', APP_ID, 'atomcode'), nativeId);
+    utimesSync(globalPath, new Date('2026-01-01'), new Date('2026-01-01'));
+    utimesSync(botHomePath, new Date('2026-01-02'), new Date('2026-01-02'));
+
+    expect(resolveSessionTranscriptPath({
+      cliId: 'atomcode',
+      sessionId: 'botmux-atom-flip',
+      cliSessionId: `acp-${nativeId}`,
+      cwd,
+      larkAppId: APP_ID,
+      fresh: true,
+    })?.path).toBe(botHomePath);
+  });
+
+  it('does not follow a sandboxed AtomCode sessions symlink outside BOT_HOME', () => {
+    const nativeId = 'atom-iso-sym';
+    const siblingAtomcode = join(base, '.botmux', 'bots', 'cli_sibling_atom', 'atomcode');
+    writeAtomcodeIndex(siblingAtomcode, nativeId);
+    const botAtomcode = join(base, '.botmux', 'bots', APP_ID, 'atomcode');
+    mkdirSync(botAtomcode, { recursive: true });
+    symlinkSync(join(siblingAtomcode, 'sessions'), join(botAtomcode, 'sessions'), 'dir');
+
+    expect(resolveSessionTranscriptPath({
+      cliId: 'atomcode',
+      sessionId: 'botmux-atom-sym',
+      cliSessionId: `acp-${nativeId}`,
+      cwd,
+      larkAppId: APP_ID,
+      fresh: true,
+    })).toBeNull();
+  });
+
+  it('does not follow a sandboxed AtomCode root symlink outside BOT_HOME', () => {
+    const nativeId = 'atom-iso-root-sym';
+    const siblingAtomcode = join(base, '.botmux', 'bots', 'cli_sibling_atom_root', 'atomcode');
+    writeAtomcodeIndex(siblingAtomcode, nativeId);
+    const botHome = join(base, '.botmux', 'bots', APP_ID);
+    mkdirSync(botHome, { recursive: true });
+    symlinkSync(siblingAtomcode, join(botHome, 'atomcode'), 'dir');
+
+    expect(resolveSessionTranscriptPath({
+      cliId: 'atomcode',
+      sessionId: 'botmux-atom-root-sym',
+      cliSessionId: `acp-${nativeId}`,
+      cwd,
+      larkAppId: APP_ID,
+      fresh: true,
+    })).toBeNull();
+  });
+
+  it('invalidates a cached AtomCode BOT_HOME index after sessions/ becomes a symlink', () => {
+    const nativeId = 'atom-iso-cached-sym';
+    const botAtomcode = join(base, '.botmux', 'bots', APP_ID, 'atomcode');
+    writeAtomcodeIndex(botAtomcode, nativeId);
+    const query = {
+      cliId: 'atomcode' as const,
+      sessionId: 'botmux-atom-cached-sym',
+      cliSessionId: `acp-${nativeId}`,
+      cwd,
+      larkAppId: APP_ID,
+      fresh: true,
+    };
+    expect(resolveSessionTranscriptPath(query)).not.toBeNull();
+
+    const siblingAtomcode = join(base, '.botmux', 'bots', 'cli_sibling_atom_cached', 'atomcode');
+    writeAtomcodeIndex(siblingAtomcode, nativeId);
+    rmSync(join(botAtomcode, 'sessions'), { recursive: true });
+    symlinkSync(join(siblingAtomcode, 'sessions'), join(botAtomcode, 'sessions'), 'dir');
+
+    expect(resolveSessionTranscriptPath(query)).toBeNull();
+  });
 });
 
 describe('cliSupportsNativeUsage', () => {
   it('is true only for CLIs with a resolvable transcript (sync with the resolver switch)', () => {
-    for (const id of ['claude-code', 'aiden', 'seed', 'relay', 'codex', 'coco', 'cursor', 'traex', 'pi', 'grok', 'kimi', 'antigravity']) {
+    for (const id of ['claude-code', 'aiden', 'seed', 'relay', 'codex', 'coco', 'cursor', 'traex', 'pi', 'grok', 'kimi', 'antigravity', 'atomcode']) {
       expect(cliSupportsNativeUsage(id)).toBe(true);
     }
     // CLIs the resolver's switch has no case for → no native usage → hide the UI.

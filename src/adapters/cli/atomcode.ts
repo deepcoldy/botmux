@@ -25,6 +25,7 @@ export function createAtomcodeAdapter(pathOverride?: string): CliAdapter {
   return {
     id: 'atomcode',
     resolvedBin: process.execPath,
+    supportsReadIsolation: true,
     get authPaths() {
       return [dataDir];
     },
