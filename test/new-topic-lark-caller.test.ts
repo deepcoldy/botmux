@@ -175,6 +175,9 @@ async function runCase(name: string, options: Record<string, any> = {}) {
     sessionCliId: () => ds.session.cliId, getAvailableBots: async () => [], ensureSessionWhiteboard: noop,
     buildNewTopicCliInput: () => ({ content: 'test prompt' }), plannedOpeningBackendType: () => 'pty', sessionPromptInjection: () => undefined,
     rememberLastCliInput: noop, publishAttentionPatch: noop, markInitialUserTurnPending: noop,
+    // This caller-identity slice has no durable opening marker. Keep the new
+    // producer-side claim neutral while allowing preparation/fork to proceed.
+    claimInitialUserTurn: () => false, releaseInitialUserTurn: noop,
     markRepoCardConsumed: noop, deferRepoCardWithdraw: noop,
     // commitRepoSelection 的被 @ 回执记录（#3039）：本 harness 只验证 worktree 调用者身份，
     // 不校验静默回执；mentions 夹具恒为空，门判 false 即中性语义——把恒 false 换成真实
