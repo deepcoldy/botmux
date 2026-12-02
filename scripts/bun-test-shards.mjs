@@ -6,6 +6,25 @@ import { loadShardTimings, planShards } from './duration-shards.mjs';
 
 export const BUN_SHARD_TIMINGS_PATH = join(dirname(fileURLToPath(import.meta.url)), '..', 'test', 'bun-shard-timings.json');
 
+/** Per-case results do not prove the file's remaining tests have finished. */
+export function createBunPostResultIdleMonitor(now = Date.now) {
+  let lastOutputAt = now();
+  let summarySeen = false;
+  let tail = '\n';
+  return {
+    noteOutput(text) {
+      lastOutputAt = now();
+      if (summarySeen) return;
+      const buffered = tail + text;
+      summarySeen = /\nRan \d+ tests? across \d+ files?\./.test(buffered);
+      tail = buffered.slice(-128);
+    },
+    timedOut(idleMs) {
+      return summarySeen && now() - lastOutputAt >= idleMs;
+    },
+  };
+}
+
 /** Runner flags must never reach `bun test`, whose sharding semantics differ. */
 export function parseBunRunnerArgs(argv) {
   const options = { selfCheck: false, shard: undefined, timingsOutput: undefined, filesFrom: undefined, extraArgs: [] };
