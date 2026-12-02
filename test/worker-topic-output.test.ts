@@ -26,7 +26,8 @@ import { config } from '../src/config.js';
 import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
 import { __testOnly_activeSessions as activeSessions, __testOnly_sessionReply as sessionReply, useOrdinaryOutputDelivery } from '../src/daemon.js';
 import { __testOnly_resetLarkGate } from '../src/im/lark/api-gate.js';
-import { getTurnResultRuntime, setTurnResultRuntime } from '../src/core/turn-result-runtime.js';
+import { createTurnResultRuntime, getTurnResultRuntime, setTurnResultRuntime } from '../src/core/turn-result-runtime.js';
+import { TurnResultStore } from '../src/services/turn-result-store.js';
 import { observeTurnResultTerminal } from '../src/core/turn-result-session.js';
 import { TopicSendError } from '../src/cli/topic-send-guard.js';
 import { TurnReplyCardStore } from '../src/services/turn-reply-card.js';
@@ -34,6 +35,8 @@ import * as sessionStore from '../src/services/session-store.js';
 import { PluginResultArtifactStore } from '../src/core/plugins/mcp/result-artifact-store.js';
 import { ProtectedResultStore } from '../src/services/protected-result-store.js';
 import { parseTrustedResultDelivery } from '../src/core/plugins/mcp/trusted-result-delivery.js';
+import { RecoveryOutcomeStore, recoveryStage } from '../src/services/recovery-outcomes.js';
+import { __testOnly_setRecoveryOutcomeStore } from '../src/core/recovery-outcome.js';
 
 const APP = 'cli_worker_topic_output';
 const oldDataDir = config.session.dataDir;
@@ -75,6 +78,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   setTurnResultRuntime(undefined);
+  __testOnly_setRecoveryOutcomeStore();
   activeSessions.clear(); setActiveSessionsRegistry(originalRegistry);
   config.session.dataDir = oldDataDir;
   rmSync(home, { recursive: true, force: true });
@@ -845,3 +849,100 @@ it.each(['send', 'reply'] as const)('restored durable %s checks exact protected 
     }
   } finally { vi.useRealTimers(); }
 }, 20_000);
+
+describe('explicit reply evidence at the real worker handler', () => {
+  function recoveryHandler(turnId: string) {
+    const store = new RecoveryOutcomeStore(join(home, 'recovery-outcomes'));
+    const record = store.prepare({ appId: APP, sourceSessionId: ds.session.sessionId,
+      failedTurnId: 'om_failed', failedAt: '2026-12-01T00:00:00Z', originalTurnId: 'om_failed',
+      requestId: `request-${turnId}`, turnId, silent: false });
+    store.target(record.id, ds.session.sessionId);
+    ds.session.failedTurnRecovery = { resultId: record.id, recoveryLogicalTurnId: turnId, recoveryAttempt: 0,
+      originalTurnId: 'om_failed', turnId,
+      caller: { requestLarkAppId: APP, requestUserOpenId: 'ou_requester', senderType: 'user' } };
+    __testOnly_setRecoveryOutcomeStore(store);
+    const ref = store.find(APP, ds.session.sessionId, turnId, 1)!;
+    store.terminal(ref, { status: 'completed' });
+    const worker = Object.assign(new EventEmitter(), { pid: process.pid, connected: true,
+      send: vi.fn(), stdout: new EventEmitter(), stderr: new EventEmitter(), killed: false, kill: () => true });
+    ds.worker = worker as never;
+    __testOnly_setupWorkerHandlers(ds, worker, undefined, 1);
+    return { worker, store, record, ref, stage: () => recoveryStage(store.read(record.id)!) };
+  }
+
+  it('does not settle the source recovery for a detoured final, but accepts an own-thread final', () => {
+    const h = recoveryHandler('bmx-recovery-detour');
+    h.worker.emit('message', {
+      type: 'explicit_reply_observed', turnId: 'bmx-recovery-detour', messageId: 'om_detoured',
+      responseKind: 'final', terminalCarrier: 'standard_reply_card', attachmentsExpected: 0,
+      deliveryKind: 'detoured_send', targetChatId: 'oc_other', targetRootMessageId: 'om_other',
+      targetSessionId: ds.session.sessionId,
+      deliveryReceipt: { status: 'delivered', messages: [{ messageId: 'om_detoured', kind: 'primary' }] },
+    });
+    expect(h.stage()).toBe('delivery_pending');
+    expect(h.store.read(h.record.id)?.fullyDelivered).not.toBe(true);
+    h.worker.emit('message', {
+      type: 'explicit_reply_observed', turnId: 'bmx-recovery-detour', messageId: 'om_own',
+      responseKind: 'final', terminalCarrier: 'standard_reply_card', attachmentsExpected: 0,
+      deliveryKind: 'current_session_send', targetChatId: ds.chatId,
+      targetRootMessageId: ds.session.rootMessageId, targetSessionId: ds.session.sessionId,
+      deliveryReceipt: { status: 'delivered', messages: [{ messageId: 'om_own', kind: 'primary' }] },
+    });
+    expect(h.stage()).toBe('delivered');
+  });
+
+  it('fails closed for replay markers without attachment evidence and accepts later partial facts', () => {
+    const h = recoveryHandler('bmx-recovery-replay');
+    h.worker.emit('message', {
+      type: 'explicit_reply_observed', turnId: 'bmx-recovery-replay', messageId: 'om_replayed',
+      responseKind: 'final', terminalCarrier: 'standard_reply_card',
+    });
+    expect(h.stage()).toBe('needs_review');
+    expect(h.store.read(h.record.id)?.fullyDelivered).not.toBe(true);
+    h.worker.emit('message', {
+      type: 'explicit_reply_observed', turnId: 'bmx-recovery-replay', messageId: 'om_replayed',
+      responseKind: 'final', attachmentsExpected: 1,
+      deliveryReceipt: { status: 'partial', messages: [
+        { messageId: 'om_replayed', kind: 'primary' }, { messageId: 'om_file', kind: 'attachment' },
+      ] },
+    });
+    expect(h.stage()).toBe('delivery_pending');
+    expect(h.store.read(h.record.id)?.fullyDelivered).not.toBe(true);
+    expect(h.store.read(h.record.id)).toMatchObject({
+      reply: { status: 'delivered', messageIds: ['om_replayed'] },
+      attachments: { status: 'partial', messageIds: ['om_file'] },
+    });
+    h.worker.emit('message', {
+      type: 'explicit_reply_observed', turnId: 'bmx-recovery-replay', messageId: 'om_replayed',
+      responseKind: 'final', attachmentsExpected: 1,
+      deliveryReceipt: { status: 'delivered', messages: [
+        { messageId: 'om_replayed', kind: 'primary' }, { messageId: 'om_file', kind: 'attachment' },
+      ] },
+    });
+    expect(h.stage()).toBe('delivered');
+  });
+
+  it.each([undefined, 1])('joins explicit delivery and terminal under the same result identity (attempt=%s)', dispatchAttempt => {
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code',
+      turnResults: { enabled: true }, replyCardMode: 'legacy' });
+    const store = new TurnResultStore();
+    setTurnResultRuntime(createTurnResultRuntime({ store, enabled: () => true, eligible: () => true, owns: () => true }));
+    const worker = Object.assign(new EventEmitter(), { pid: process.pid, connected: true,
+      send: vi.fn(), stdout: new EventEmitter(), stderr: new EventEmitter(), killed: false, kill: () => true });
+    ds.worker = worker as never;
+    __testOnly_setupWorkerHandlers(ds, worker, undefined, 1);
+    worker.emit('message', {
+      type: 'explicit_reply_observed', turnId: 'om_turn_old',
+      ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+      messageId: 'om_attempt_reply', responseKind: 'final', attachmentsExpected: 0,
+      deliveryReceipt: { status: 'delivered', messages: [{ messageId: 'om_attempt_reply', kind: 'primary' }] },
+    });
+    observeTurnResultTerminal(ds, { type: 'turn_terminal', sessionId: ds.session.sessionId,
+      turnId: 'om_turn_old', status: 'completed', ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}) }, 1);
+    expect(getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old', dispatchAttempt)).toMatchObject({
+      status: 'ready', result: { execution: { status: 'completed' }, deliveries: [
+        { status: 'delivered', messages: [{ messageId: 'om_attempt_reply', kind: 'primary' }] },
+      ] },
+    });
+  });
+});

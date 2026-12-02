@@ -6,6 +6,8 @@
  * boundary; the notice record lives on the session exactly like production.
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { recoveryCardOutput } from './helpers/recovery-reply-card.js';
+import { noteReplyCardTurnStarted } from '../src/core/reply-card-turn-start.js';
 
 // Module-boundary doubles. Factories only close over these lazily (wrapper
 // arrows), so they work both under vitest's hoisting and the bun leg.
@@ -129,6 +131,38 @@ describe('who may press retry', () => {
     // Card patched in place to "retried by".
     expect(reply.card).toEqual({ type: 'raw', data: { retried: 'ou_asker' } });
     expect(ds.session.ordinaryRecoveryNotices[0].retried).toMatchObject({ byOpenId: 'ou_asker', state: 'accepted', turnId });
+  });
+
+  it('hands both final-card sections to the visible recovery after the user presses Retry', async () => {
+    const ds = session();
+    noteReplyCardTurnStarted(ds, 'om_A');
+    await click(ds, 'ou_asker');
+    const turnId = ds.session.ordinaryRecoveryNotices[0].retried.turnId;
+    expect(await recoveryCardOutput(ds, turnId)).toEqual({ recap: [expect.stringContaining('已完成')], next: 1 });
+    expect(await recoveryCardOutput(ds, 'om_A')).toEqual({ recap: [], next: 0 });
+  });
+
+  it.each(['accepted', 'rejected', 'superseded', 'superseded-by-retry'] as const)('waits for cold retry admission before moving the card (%s)', async outcome => {
+    const ds = session(notice(), false);
+    noteReplyCardTurnStarted(ds, 'om_A');
+    let settle!: (status: 'accepted' | 'rejected') => void;
+    forkWorkerMock.mockImplementationOnce((_ds, _input, _resume, opts) => {
+      settle = opts.onAdmission; opts.onAdmission('deferred'); return true;
+    });
+    await click(ds, 'ou_asker');
+    const turn = ds.session.ordinaryRecoveryNotices[0].retried.turnId;
+    expect((await recoveryCardOutput(ds, turn)).next).toBe(0);
+    if (outcome === 'superseded') ds.currentTurnId = 'om_newer';
+    if (outcome === 'superseded-by-retry') {
+      // Existing retry entries take over the reply card without advancing the
+      // IM cursor or replacing the recovery's activeInteractiveTurn.
+      noteReplyCardTurnStarted(ds, 'retry-newer');
+    }
+    settle(outcome === 'rejected' ? 'rejected' : 'accepted');
+    expect((await recoveryCardOutput(ds, turn)).next).toBe(outcome === 'accepted' ? 1 : 0);
+    if (outcome === 'superseded-by-retry') {
+      expect((await recoveryCardOutput(ds, 'retry-newer')).next).toBe(1);
+    }
   });
 
   it('re-sends the turn of its own card, never a later failure of the session', async () => {
