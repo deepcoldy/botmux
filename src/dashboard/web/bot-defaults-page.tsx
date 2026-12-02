@@ -1650,7 +1650,10 @@ export function BotDefaultsCard(props: {
             <section className="bd-tile" id={botDefaultsSectionDomId('task-routing')}><TaskRoutingSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('substitute')}><SubstituteModeSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('substitute-routes')}>
-              <SubstituteRoutesPanel appId={bot.larkAppId} />
+              {/* 审计详情用所属 Bot 的飞书凭证读消息；apiOnly/core-only Bot 无飞书
+                  传输且 /api/bots 载荷排除它们，渲染面板只会得到 404。格子本身保留
+                  （⌘K 落点契约按 section id 解析），仅门控面板内容。 */}
+              {!bot.apiOnly ? <SubstituteRoutesPanel appId={bot.larkAppId} /> : null}
             </section>
             <section className="bd-tile" id={botDefaultsSectionDomId('command-trigger')}><CommandTriggerSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('cross-bot')}>
