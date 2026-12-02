@@ -14,9 +14,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { DaemonSession } from '../src/core/types.js';
 
-const { sendEphemeralCardMock } = vi.hoisted(() => ({
-  sendEphemeralCardMock: vi.fn(),
-}));
+const sendEphemeralCardMock = vi.fn();
 
 vi.mock('../src/bot-registry.js', () => ({
   getBot: vi.fn(() => ({ resolvedAllowedUsers: [], config: {} })),
@@ -27,7 +25,7 @@ vi.mock('../src/bot-registry.js', () => ({
 vi.mock('../src/im/lark/client.js', () => ({
   updateMessage: vi.fn(),
   deleteMessage: vi.fn(),
-  sendEphemeralCard: sendEphemeralCardMock,
+  sendEphemeralCard: (...a: any[]) => sendEphemeralCardMock(...a),
   sendUserMessage: vi.fn(),
   addReaction: vi.fn(),
   MessageWithdrawnError: class extends Error {},

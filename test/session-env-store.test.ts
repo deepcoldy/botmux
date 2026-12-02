@@ -16,25 +16,27 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
   return { Client: FakeClient };
 });
 
+import * as registry from '../src/bot-registry.js';
+import * as store from '../src/services/bot-config-store.js';
+import * as globalConfig from '../src/global-config.js';
+
 async function freshModules() {
-  vi.resetModules();
-  const registry = await import('../src/bot-registry.js');
-  const store = await import('../src/services/bot-config-store.js');
-  const globalConfig = await import('../src/global-config.js');
+  registry.__testOnly_resetBotRegistry();
   return { registry, store, globalConfig };
 }
 
 let dir: string;
 let configPath: string;
 beforeEach(() => {
+  registry.__testOnly_resetBotRegistry();
   dir = mkdtempSync(join(tmpdir(), 'session-env-store-'));
   configPath = join(dir, 'bots.json');
-  process.env.BOTS_CONFIG = configPath;
-  process.env.BOTMUX_GLOBAL_CONFIG_FILE = join(dir, 'config.json');
+  vi.stubEnv('BOTS_CONFIG', configPath);
+  vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(dir, 'config.json'));
 });
 afterEach(() => {
-  delete process.env.BOTS_CONFIG;
-  delete process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+  registry.__testOnly_resetBotRegistry();
+  vi.unstubAllEnvs();
   rmSync(dir, { recursive: true, force: true });
 });
 
