@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { isBridgeNothingToSendFinal, bridgePostText } from '../src/services/bridge-fallback-gate.js';
 import { mkdtempSync, writeFileSync, appendFileSync, rmSync, statSync, mkdirSync, unlinkSync, readFileSync, truncateSync, existsSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
@@ -179,6 +180,230 @@ describe('drainCursorTranscript', () => {
     const r = drainCursorTranscript(path, 0);
     expect(r.events).toHaveLength(1);
     expect(r.events[0].text).toBe('Hi, received.');
+  });
+
+  it('strips Gemini/Cursor reasoning summaries appended after BOTMUX_NOTHING_TO_SEND so silence still suppresses', () => {
+    const leakedFinals = [
+      [
+        'BOTMUX_NOTHING_TO_SEND',
+        '',
+        '**Delivering Final Adaptation**',
+        '',
+        'My latest progress has successfully delivered the final poster.',
+      ].join('\n'),
+      [
+        'BOTMUX_NOTHING_TO_SEND',
+        '',
+        '**Examining Sent Lark Card**',
+        '',
+        "I'm reviewing the footer of a Sent Lark card.",
+      ].join('\n'),
+      [
+        'BOTMUX_NOTHING_TO_SEND',
+        '',
+        '**Processing Intentual Kills**',
+        '',
+        "I'm reflecting on the recent intentional termination of a background process.",
+      ].join('\n'),
+      [
+        'BOTMUX_NOTHING_TO_SEND',
+        '',
+        '**Discovered Key Insight**',
+        '',
+        "I've unearthed a significant detail in the transcript.",
+      ].join('\r\n'),
+      [
+        'BOTMUX_NO_REPLY',
+        '',
+        '**Final Check**',
+        '',
+        'My latest progress is complete.',
+      ].join('\n'),
+    ];
+    for (const raw of leakedFinals) {
+      writeFileSync(path, line(assistantFinal(raw)));
+      const r = drainCursorTranscript(path, 0);
+      expect(r.events).toHaveLength(1);
+      expect(isBridgeNothingToSendFinal(r.events[0].text)).toBe(true);
+    }
+  });
+
+  it('strips reasoning summary joined across 2 or 3 text blocks after BOTMUX_NOTHING_TO_SEND', () => {
+    const multiBlockCases = [
+      [
+        { type: 'text', text: 'BOTMUX_NOTHING_TO_SEND' },
+        { type: 'text', text: '**Delivering Final Adaptation**\n\nMy latest progress has delivered the summary.' },
+      ],
+      [
+        { type: 'text', text: 'BOTMUX_NOTHING_TO_SEND' },
+        { type: 'text', text: '**Final Check**' },
+        { type: 'text', text: 'My latest progress is complete.' },
+      ],
+    ];
+    for (const content of multiBlockCases) {
+      writeFileSync(path, line({ role: 'assistant', message: { content } }));
+      const r = drainCursorTranscript(path, 0);
+      expect(r.events).toHaveLength(1);
+      expect(r.events[0].text).toBe('BOTMUX_NOTHING_TO_SEND');
+      expect(isBridgeNothingToSendFinal(r.events[0].text)).toBe(true);
+    }
+  });
+
+  it('keeps sentinel-prefixed real delivery/status answers visible in non-adopt and adopt post text', () => {
+    // R2/R3 review findings: a genuine delivery or status report that happens
+    // to use a Title Case bold heading plus first-person outcome / ongoing
+    // prose must not be classified as the Cursor/Gemini reasoning mirror and
+    // silenced. Covers perfect-tense delivery verbs, confirmed/checked
+    // synonyms, and present-continuous execution prose.
+    const texts = [
+      'BOTMUX_NOTHING_TO_SEND\n\n**Deployment Complete**\n\nI\'ve updated the service and verified the release.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Deployment Complete**\n\nI\'ve confirmed the service update and checked the release.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Deployment in Progress**\n\nI\'m updating the service now.',
+      // R4 review (6137329690): generic task-status / next-step / key-finding
+      // headings are ordinary replies and must stay fail-open on rule 1.
+      'BOTMUX_NOTHING_TO_SEND\n\n**Task Summary**\n\nThis task is complete.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Next Steps**\n\nI\'ll check the deployment and report back.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Key Findings**\n\nI\'ve identified the root cause and fixed it.',
+    ];
+    for (const text of texts) {
+      writeFileSync(path, line(assistantFinal(text)));
+      const r = drainCursorTranscript(path, 0);
+      expect(r.events).toHaveLength(1);
+      expect(r.events[0].text).toBe(text);
+      expect(isBridgeNothingToSendFinal(r.events[0].text)).toBe(false);
+      expect(bridgePostText(r.events[0].text, false)).toContain(text.split('\n\n').slice(2).join('\n\n'));
+      expect(bridgePostText(r.events[0].text, true)).toContain(text.split('\n\n').slice(2).join('\n\n'));
+    }
+  });
+
+  it('bypasses sentinel-prefix rule 1 under adoptMode but keeps rule 2 cleanup', () => {
+    // Review correction (review 6138530846): in /adopt the CLI is
+    // botmux-unaware and a leading sentinel is content, so rule 1 must not
+    // delete the post-sentinel block. The same input on the default
+    // (spawned/non-adopt) path still strips to the bare sentinel.
+    const adoptPlan = 'BOTMUX_NOTHING_TO_SEND\n\n**Final Check**\n\nMy plan is to deploy at noon.';
+    writeFileSync(path, line(assistantFinal(adoptPlan)));
+    const adopted = drainCursorTranscript(path, 0, { adoptMode: true });
+    expect(adopted.events).toHaveLength(1);
+    expect(adopted.events[0].text).toBe(adoptPlan);
+    expect(isBridgeNothingToSendFinal(adopted.events[0].text)).toBe(false);
+    expect(bridgePostText(adopted.events[0].text, true)).toContain('My plan is to deploy at noon.');
+
+    const live = drainCursorTranscript(path, 0);
+    expect(live.events[0].text).toBe('BOTMUX_NOTHING_TO_SEND');
+    expect(isBridgeNothingToSendFinal(live.events[0].text)).toBe(true);
+
+    // Rule 2 (reasoning suffix after a real reply) still applies in adopt.
+    const rule2 = '已完成交付。\n\n**Considering user response**\n\nThis paragraph is internal reasoning from the Cursor transcript mirror.';
+    writeFileSync(path, line(assistantFinal(rule2)));
+    const adoptedRule2 = drainCursorTranscript(path, 0, { adoptMode: true });
+    expect(adoptedRule2.events[0].text).toBe('已完成交付。');
+  });
+
+  it('keeps open-ended -ing sections after a real reply (rule 2 stays on the fixed reasoning-heading vocabulary)', () => {
+    // The broad open-ended gerund heading regex is only used on the
+    // sentinel-prefixed path. In a normal reply, headings like
+    // "**Acquiring New Assets**" / "**Verifying Delivery**" are ordinary
+    // answer sections and must be preserved even when the body matches a
+    // first-person narration pattern. The same shapes after a sentinel are
+    // covered by the rule-1 strip tests above.
+    const cases = [
+      [
+        '已完成交付。',
+        '',
+        '**Acquiring New Assets**',
+        '',
+        "I've just received the latest batch of image files.",
+      ].join('\n'),
+      [
+        '已完成交付。',
+        '',
+        '**Acquiring New Assets**',
+        '',
+        'Okay,I should check the transcript offset before replying.',
+      ].join('\n'),
+      [
+        '已完成交付。',
+        '',
+        '**Examining Sent Lark Card**',
+        '',
+        'I’m reviewing the footer of a Sent Lark card.',
+      ].join('\n'),
+      [
+        '已完成交付。',
+        '',
+        '**Verifying Delivery**',
+        '',
+        'Wait, let me verify the footer line.',
+      ].join('\n'),
+      'Here is the rollout plan.\n\n**Updating the Configuration**\n\nI\'ll update the configuration file and restart the service.',
+    ];
+    for (const raw of cases) {
+      writeFileSync(path, line(assistantFinal(raw)));
+      const r = drainCursorTranscript(path, 0);
+      expect(r.events).toHaveLength(1);
+      expect(r.events[0].text).toBe(raw);
+    }
+  });
+
+  it('preserves ordinary prose/docs after sentinel, mixed-language headings, normal first-person prose, and fenced or indented code blocks', () => {
+    const cases = [
+      'BOTMUX_NOTHING_TO_SEND\n\nActually here is the real answer.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Getting Started**\n\nInstall the CLI with bun.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Reading the documentation**\n\nInstall the CLI with bun.',
+      '操作手册：\n\n**Reviewing 配置**\n\n编辑配置后重启。',
+      '操作手册：\n\n**Updating 配置**\n\n编辑配置后重启。',
+      'Here is the guide:\n\n**Getting Started**\n\nI have just used bun for this guide.',
+      'Example:\n\n```md\nHi\n\n**Considering options**\n\nThis paragraph is internal reasoning.\n```\n\nDone.',
+      'Example:\n\n    **Reading input**\n\n    I\'m reviewing this code sample.\n\nDone.',
+      'Transcript example:\n\n**Building a reply**\n\n    I\'m reviewing this code sample.\n\nThis is a literal example, not internal reasoning.',
+      // 作用域边界（变异 M5 钉住）：非 sentinel 前缀的普通回复不得走规则 1 的
+      // 宽标题路径；非 -ing 的纯英文 Title Case 粗体标题即使配内部叙述体也原样保留。
+      'Done.\n\n**Discovered Key Insight**\n\nI\'ve unearthed a detail in the transcript.',
+      '报告已完成：\n\n**Key Findings**\n\nI\'ve identified the root cause and fixed it.',
+      // R2 复审反例（review 6136214081）：sentinel 后接真实交付答复、普通回复中的
+      // 开放式 -ing 交付章节，都必须原样保留，不得从标题起截断或把整轮判静默。
+      'BOTMUX_NOTHING_TO_SEND\n\n**Deployment Complete**\n\nI\'ve updated the service and verified the release.',
+      'Here is the documentation update:\n\n**Writing Documentation**\n\nI\'ve reviewed the draft and updated the installation steps.',
+      'The fix is ready.\n\n**Verifying the Fix**\n\nI\'ve verified the behavior with unit tests and a live session.',
+      // R3 复审反例（review 6136491816）：confirmed/checked 完成时同义词、
+      // 进行时执行句、I'll 计划句同样不得穿过正文门。
+      'BOTMUX_NOTHING_TO_SEND\n\n**Deployment Complete**\n\nI\'ve confirmed the service update and checked the release.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Deployment in Progress**\n\nI\'m updating the service now.',
+      'Here is the rollout plan.\n\n**Updating the Configuration**\n\nI\'ll update the configuration file and restart the service.',
+      // R4 复审反例（review 6137329690）：规则 1 也不得吞掉常见任务状态/计划/
+      // 根因结论答复；标题不在已观察镜像集合时一律 fail-open。
+      'BOTMUX_NOTHING_TO_SEND\n\n**Task Summary**\n\nThis task is complete.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Next Steps**\n\nI\'ll check the deployment and report back.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Key Findings**\n\nI\'ve identified the root cause and fixed it.',
+    ];
+    for (const text of cases) {
+      writeFileSync(path, line(assistantFinal(text)));
+      const r = drainCursorTranscript(path, 0);
+      expect(r.events).toHaveLength(1);
+      expect(r.events[0].text).toBe(text);
+    }
+  });
+
+  it('stays linear-time on adversarial long newline runs and thousands of fenced headings', () => {
+    const manyNewlines = 'BOTMUX_NOTHING_TO_SEND' + '\n'.repeat(32_000) + 'tail';
+    const manyFencedHeadings = [
+      'Header',
+      '',
+      '```md',
+      ...Array.from({ length: 4_000 }, (_, i) => `**Considering item ${i}**\n\nBody ${i}\n`),
+      '```',
+      '',
+      'Done.',
+    ].join('\n');
+    const started = performance.now();
+    for (const text of [manyNewlines, manyFencedHeadings]) {
+      writeFileSync(path, line(assistantFinal(text)));
+      const r = drainCursorTranscript(path, 0);
+      expect(r.events).toHaveLength(1);
+      expect(r.events[0].text).toBe(text);
+    }
+    expect(performance.now() - started).toBeLessThan(1_000);
   });
 
   it('skips assistant lines with no visible text (tool_use only)', () => {
@@ -771,6 +996,35 @@ describe('cursor bridge attribution across footer rewrites (drain + CodexBridgeQ
     const r = drainCursorTranscript(path, base.newOffset);
     q.ingest(r.events);
     expect(emittedFinals(q)).toEqual(['live:新回答']);
+  });
+});
+
+describe('cursorBridgeSpec.drain adopt-mode sentinel contract (review 6138530846)', () => {
+  const adoptCase = 'BOTMUX_NOTHING_TO_SEND\n\n**Final Check**\n\nMy plan is to deploy at noon.';
+
+  function specDrain(text: string, adoptMode: boolean) {
+    writeFileSync(path, line(assistantFinal(text)));
+    // The Cursor spec drain only reads ctx.adoptMode / ctx.backendType /
+    // ctx.state on this path; a minimal context exercises the real adapter
+    // wiring (cursor.ts passes ctx.adoptMode into drainCursorTranscript).
+    return cursorBridgeSpec.drain(path, 0, { adoptMode, backendType: 'pty', state: {} } as any);
+  }
+
+  it('adopt: passes the sentinel-prefixed block through verbatim so the plan body is delivered', () => {
+    const r = specDrain(adoptCase, true);
+    const ev = r.events.find(e => e.kind === 'assistant_final');
+    expect(ev).toBeDefined();
+    expect(ev!.text).toBe(adoptCase);
+    expect(isBridgeNothingToSendFinal(ev!.text)).toBe(false);
+    expect(bridgePostText(ev!.text, true)).toContain('My plan is to deploy at noon.');
+  });
+
+  it('non-adopt: keeps rule-1 stripping to the bare sentinel (silence contract)', () => {
+    const r = specDrain(adoptCase, false);
+    const ev = r.events.find(e => e.kind === 'assistant_final');
+    expect(ev).toBeDefined();
+    expect(ev!.text).toBe('BOTMUX_NOTHING_TO_SEND');
+    expect(isBridgeNothingToSendFinal(ev!.text)).toBe(true);
   });
 });
 

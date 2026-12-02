@@ -25,6 +25,7 @@ import {
   claimDurableLarkActiveSession,
   commitDurableLarkBackgroundClose,
   commitDurableLarkSessionControl,
+  commitDurableLarkRemoteSnapshot,
   durablePrimarySessionProjection,
   listValidDurablePrimarySessions,
   parseDurablePrimarySessionRecord,
@@ -695,6 +696,51 @@ describe('durable primary Session admission', () => {
       value: projected.value,
       updatedAt: 1,
     })).toThrow(/mismatched routing identity/);
+  });
+
+  it('remote snapshots propagate recovered-marker resolution and terminal owner removal', async () => {
+    const { store } = fakeStore();
+    const facade = createDurableSessionFacade({ store, ownerId: 'remote-snapshot' });
+    const caller = { requestUserOpenId: 'ou_user', requestLarkAppId: 'cli_test', senderType: 'user' as const };
+    const failedAt = '2026-10-05T00:02:00.000Z';
+    const canonical = session({
+      cliId: 'remote-runner', backendType: 'remote-runner',
+      remoteBackendState: { version: 1, provider: 'demo', generation: 2, remoteSessionId: 'rs-2' },
+      lastFailedTurn: {
+        turnId: 'om_recovered', failedAt, status: 'ambiguous', userPrompt: 'work', cliInput: 'work',
+        retryCount: 0, recoveredRemoteTurn: true,
+      },
+      activeTurnOwners: [
+        { turnId: 'om_done', caller, recordedAtMs: 1 },
+        { turnId: 'om_running', caller, recordedAtMs: 2 },
+      ],
+    });
+    await admitDurableLarkSession({ facade, message: message('om_root'), session: canonical });
+    const mixedVersion = session({ ...canonical, activeTurnOwners: undefined });
+    await commitDurableLarkRemoteSnapshot({ facade, session: mixedVersion });
+    expect(parseDurablePrimarySessionRecord((await store.readSession('om_root::cli_test'))!)
+      .session.activeTurnOwners?.map(owner => owner.turnId)).toEqual(['om_done', 'om_running']);
+    const resolved = session({
+      ...canonical,
+      lastFailedTurn: {
+        turnId: 'om_recovered', failedAt, status: 'ambiguous', userPrompt: 'work', cliInput: 'work', retryCount: 0,
+      },
+      activeTurnOwners: [{ turnId: 'om_running', caller, recordedAtMs: 2 }],
+    });
+    const committed = await commitDurableLarkRemoteSnapshot({ facade, session: resolved });
+    expect(committed.kind).toBe('committed');
+    let persisted = parseDurablePrimarySessionRecord((await store.readSession('om_root::cli_test'))!);
+    expect(persisted.session.lastFailedTurn?.recoveredRemoteTurn).toBeUndefined();
+    expect(persisted.session.lastFailedTurn?.turnId).toBe('om_recovered');
+    expect(persisted.session.activeTurnOwners?.map(owner => owner.turnId)).toEqual(['om_running']);
+
+    const drained = session({ ...resolved, lastFailedTurn: undefined, activeTurnOwners: [] });
+    await commitDurableLarkRemoteSnapshot({ facade, session: drained });
+    persisted = parseDurablePrimarySessionRecord((await store.readSession('om_root::cli_test'))!);
+    expect(persisted.session.lastFailedTurn).toMatchObject({ turnId: 'om_recovered' });
+    expect(persisted.session.lastFailedTurn?.recoveredRemoteTurn).toBeUndefined();
+    expect(persisted.session.activeTurnOwners).toBeUndefined();
+    await facade.stop();
   });
 
   it('quarantines a malformed legacy row without hiding valid Dashboard rows', () => {
