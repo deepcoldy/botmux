@@ -34,12 +34,12 @@
 // quietly start skipping files (or fail on files that have since been fixed).
 
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
-import { basename, dirname, join, resolve, sep } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { availableParallelism, tmpdir as realTmpdir } from 'node:os';
 import { acquireTestSlot, resolveTestConcurrency } from './test-concurrency.mjs';
 import { reapRegisteredTestProcesses, TMUX_FENCE_ROOTS_BASENAME } from './test-process-reaper.mjs';
-import { bunSuiteHash, createBunPostResultIdleMonitor, parseBunRunnerArgs, selectBunShard, selectBunTargetFiles, writeBunTimingReport } from './bun-test-shards.mjs';
+import { bunSuiteHash, collectBunTestFiles, createBunPostResultIdleMonitor, parseBunRunnerArgs, selectBunShard, selectBunTargetFiles, writeBunTimingReport } from './bun-test-shards.mjs';
 
 let options;
 try {
@@ -68,28 +68,6 @@ function checkpointTimings() {
 checkpointTimings();
 
 const TEST_DIR = 'test';
-
-// Mirror vitest's unit include/exclude exactly: `test/**/*.{test,spec}.ts`,
-// minus `test/e2e-browser/**` and `*.e2e.ts`. A non-recursive `readdirSync`
-// looked right but silently skipped every nested file (measured: 19 files under
-// test/desktop/), and the count line would have looked perfectly healthy — the
-// worst shape of a miss. Recurse so a newly added subdirectory joins this leg
-// automatically instead of quietly sitting out.
-const EXCLUDED_DIRS = new Set(['e2e-browser', 'node_modules', 'helpers', 'fixtures', '__snapshots__']);
-
-function collectTestFiles(dir) {
-  const found = [];
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const full = join(dir, entry.name);
-    if (entry.isDirectory()) {
-      if (EXCLUDED_DIRS.has(entry.name)) continue;
-      found.push(...collectTestFiles(full));
-    } else if (/\.(test|spec)\.ts$/.test(entry.name) && !entry.name.endsWith('.e2e.ts')) {
-      found.push(full);
-    }
-  }
-  return found;
-}
 
 /**
  * A scratch dir plus the env that confines a Bun process to it from BIRTH.
@@ -213,7 +191,7 @@ const FILE_WALL_MS = TEST_TIMEOUT_MS * 4;
 // silent integration test whose explicit timeout exceeds this idle budget.
 const POST_RESULT_IDLE_MS = TEST_TIMEOUT_MS;
 
-const all = collectTestFiles(TEST_DIR).map(file => file.split(sep).join('/')).sort();
+const all = collectBunTestFiles(TEST_DIR);
 
 // Parsed before anything spawns bun: the canary home below depends on it, and a `const`
 // read before its declaration is a TDZ ReferenceError — the same runtime-only failure

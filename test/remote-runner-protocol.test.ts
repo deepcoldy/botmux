@@ -591,8 +591,12 @@ describe('remote runner protocol', () => {
     }))).toBeUndefined();
     for (const request of [
       { tool: 'schedule.list' },
+      { tool: 'schedule.add', schedule: '10m', prompt: 'x', chatId: 'oc_target' },
+      { tool: 'schedule.add', schedule: '10m', prompt: 'x', chatId: 'oc_target', position: 'new-topic' },
+      { tool: 'schedule.add', schedule: '10m', prompt: 'x', position: 'topic', bindSession: true },
       { tool: 'schedule.update', taskId: 'deadbeef', prompt: '新提示' },
       { tool: 'schedule.update', taskId: 'deadbeef', schedule: 'every 4h' },
+      { tool: 'schedule.update', taskId: 'deadbeef', name: 'Renamed', model: null, silent: true },
       { tool: 'schedule.remove', taskId: 'deadbeef' },
       { tool: 'schedule.pause', taskId: 'self' },
       { tool: 'schedule.resume', taskId: 'deadbeef' },
@@ -610,7 +614,10 @@ describe('remote runner protocol', () => {
     }
     for (const request of [
       { tool: 'schedule.list', chatId: 'oc_escape' },
-      { tool: 'schedule.add', schedule: '10m', prompt: 'x', chatId: 'oc_escape' },
+      { tool: 'schedule.add', schedule: '10m', prompt: 'x', chatId: 'oc_target', position: 'topic' },
+      { tool: 'schedule.add', schedule: '10m', prompt: 'x', chatId: 'not-a-chat' },
+      { tool: 'schedule.add', schedule: '10m', prompt: 'x', chatId: 'oc_bad value' },
+      { tool: 'schedule.add', schedule: '10m', prompt: 'x', position: 'topic', bindSession: true, followActive: true },
       { tool: 'schedule.add', schedule: '10m', prompt: 'x', workdir: '/tmp' },
       { tool: 'schedule.add', schedule: '10m', prompt: 'x', position: 'topic', topicTitle: 'bad' },
       { tool: 'schedule.add', schedule: '10m', prompt: 'x', position: 'top-level', followActive: true },
