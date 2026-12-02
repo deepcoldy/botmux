@@ -795,3 +795,64 @@ describe('talker-owned schedule management', () => {
     expect(h.scheduler.removeTask).toHaveBeenCalledOnce();
   });
 });
+
+describe('message trigger updates through the managed route', () => {
+  const triggerBody = (h: ReturnType<typeof harness>) => {
+    h.scope.readJsonBody = async () => ({ sessionId: 's1', originCapability: 'c'.repeat(64),
+      originTurnId: 'om_human', action: 'update', id: 'a1b2c3d4',
+      messageTrigger: { senderIds: ['ou_mail_bot'], maxPerHour: 5 } });
+  };
+
+  it('lets the current human administrator set a trigger', async () => {
+    const h = harness('update');
+    h.record.kind = 'direct';
+    h.record.task.enabled = true;
+    triggerBody(h);
+    expect((await h.run()).status).toBe(200);
+    expect(h.scope.applyManagedScheduleUpdate).toHaveBeenCalledWith('a1b2c3d4', 'cli_target',
+      { messageTrigger: { senderIds: ['ou_mail_bot'], maxPerHour: 5 } });
+  });
+
+  it('lets the creator of a talker task set a trigger on their own task', async () => {
+    const h = talkerOwnerHarness('update');
+    triggerBody(h);
+    expect((await h.run()).status).toBe(200);
+    expect(h.scope.applyManagedScheduleUpdate).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['a non-administrator who did not create the task', (h: ReturnType<typeof harness>) => {
+      h.record.kind = 'direct';
+      h.ds.activeInteractiveTurn.caller.requestUserOpenId = 'ou_bystander';
+    }],
+    ['another talker on someone else\'s talker task', (h: ReturnType<typeof harness>) => {
+      h.record.controlOpenId = 'ou_other'; h.record.task.ownerOpenId = 'ou_other';
+    }],
+    ['a bot turn (the sending bot itself)', (h: ReturnType<typeof harness>) => {
+      h.record.kind = 'direct';
+      h.ds.activeInteractiveTurn.caller.senderType = 'bot';
+    }],
+  ])('refuses %s', async (_label, arrange) => {
+    const h = talkerOwnerHarness('update');
+    h.scope.getDashboardAdminOpenIds = () => ['ou_admin'];
+    arrange(h);
+    triggerBody(h);
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_mutation_current_human_required' } });
+    expect(h.scope.applyManagedScheduleUpdate).not.toHaveBeenCalled();
+  });
+
+  it('refuses a trigger on a delegated task before anything is written', async () => {
+    const h = harness('update');
+    triggerBody(h);
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'delegated_schedule_reauthorization_required' } });
+    expect(h.scope.applyManagedScheduleUpdate).not.toHaveBeenCalled();
+  });
+
+  it('rejects a malformed trigger at the wire boundary', async () => {
+    const h = harness('update');
+    h.record.kind = 'direct';
+    h.scope.readJsonBody = async () => ({ sessionId: 's1', originCapability: 'c'.repeat(64),
+      originTurnId: 'om_human', action: 'update', id: 'a1b2c3d4', messageTrigger: { senderIds: ['any bot'] } });
+    expect(await h.run()).toMatchObject({ status: 400, value: { error: 'invalid_message_trigger_senders' } });
+  });
+});

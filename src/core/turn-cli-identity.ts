@@ -50,7 +50,7 @@ import {
   type BytedCliIdentity,
   type CliIdentity,
 } from './cli-identity.js';
-import { allowsPersonalIdentityForTurn, isUnattendedIdentityTurnId } from './workflow-event-turn.js';
+import { allowsPersonalIdentityForTurn, isUnattendedIdentityTurnId, isWebhookCredentialTurn } from './workflow-event-turn.js';
 import { trackBytedcliIdentityRenewal } from './bytedcli-identity-renewal.js';
 import { writeProvenPlatformLarkIdentity } from './platform-lark-identity-renewal.js';
 import { GRANT_WAIT_CAP_MS } from '../platform/credential-grant-budget.js';
@@ -281,6 +281,15 @@ async function publishToolIdentity(
       return tool === 'bytedcli' && policy.capabilities.has('meego')
         ? await publishMeegoOnly(args, principal, policy)
         : { tool, state: 'off' };
+    }
+    if (tool === 'bytedcli' && turnId && isWebhookCredentialTurn(turnId)) {
+      if (storageModel === 'single') {
+        writeSessionIdentity(sessionDataDir, sessionId, {
+          tool, mode: 'denied', turnId, openId: principal?.openId,
+          message: 'botmux: 使用 Webhook JWT 需要支持按轮凭据隔离的会话。',
+        }, storageModel);
+      }
+      return { tool, state: 'off' };
     }
     if (delegated) return await publishDelegated(tool, args, delegated, policy);
     if (!principal) {

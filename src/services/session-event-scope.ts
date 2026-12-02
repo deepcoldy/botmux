@@ -15,6 +15,8 @@ export interface RuntimeEventBinding {
   proposedRuntime?: RuntimeRef;
   operationId?: string;
   identity?: RuntimeIdentity;
+  configuredExecutable?: RuntimeIdentity['configuredExecutable'];
+  authorizationPending?: boolean;
   continuation?: import('./session-contract.js').RuntimeExecutionContinuation;
 }
 interface Context { binding?: RuntimeEventBinding; execution?: ExecutionRef; operationId?: string }
@@ -147,7 +149,7 @@ export class WorkerSessionEventScope {
     const source = this.submissions.get(key);
     return execution.turnId === turnId && execution.dispatchAttempt === undefined
       && sameExecution(this.executionForTurn(turnId), execution)
-      && !!current && !!binding && binding.physicalId === current.physicalId
+      && !!current && !current.authorizationPending && !!binding && binding.physicalId === current.physicalId
       && !!current.identity?.nativeSessionId && current.identity.nativeSessionId === binding.identity?.nativeSessionId
       && sameRuntime(state?.runtime, binding.runtime) && state?.phase === 'accepted'
       && !!source && source.physicalId !== binding.physicalId;
@@ -171,6 +173,7 @@ export class WorkerSessionEventScope {
     dispatchAttempt?: number,
     admitted?: ExecutionRef,
   ): import('./queued-activation-reconcile.js').SubmissionGateInspection {
+    if (this.current?.authorizationPending) return { canSubmit: false, reason: 'runtime_authorization_pending' };
     if (!turnId) return { canSubmit: true };
     if (admitted && admitted.turnId !== turnId) {
       return { canSubmit: false, reason: 'admitted_mismatch' };

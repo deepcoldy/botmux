@@ -43,6 +43,7 @@
  */
 import { makeFingerprint, normaliseForFingerprint } from './bridge-turn-queue.js';
 import type { CodexBridgeEvent, CodexCotEntry } from './codex-transcript.js';
+import { parseTestMsEnv } from '../utils/timing.js';
 import { createHash } from 'node:crypto';
 
 function exactInputHash(text: string): string {
@@ -84,6 +85,12 @@ export const STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS = 30_000;
  * rollout record may still be appended just after attach. Keep a short revival
  * window that does not participate in stale-restored lifecycle classification. */
 export const STRUCTURED_RESTORED_PASS_REVIVIAL_GRACE_MS = 30_000;
+const structuredSubmitStartGraceMs = (): number =>
+  parseTestMsEnv('BOTMUX_TEST_STRUCTURED_SUBMIT_START_GRACE_MS') ?? STRUCTURED_SUBMIT_START_GRACE_MS;
+const structuredUnconfirmedAttributionGraceMs = (): number =>
+  parseTestMsEnv('BOTMUX_TEST_STRUCTURED_UNCONFIRMED_ATTRIBUTION_GRACE_MS') ?? STRUCTURED_UNCONFIRMED_ATTRIBUTION_GRACE_MS;
+const structuredSubmitVerificationGraceMs = (): number =>
+  parseTestMsEnv('BOTMUX_TEST_STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS') ?? STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS;
 
 export interface CodexTurnStartEvidence {
   /** True only when the corroborated transcript user record matches this turn's
@@ -451,7 +458,7 @@ export class CodexBridgeQueue {
     }
     const nowMs = this.now();
     const conflictObserved = this.recentlyDroppedInputs.some(({ hashes, droppedAtMs }) =>
-      nowMs - droppedAtMs <= CURSOR_BUSY_REFRESH_MAX_MS + STRUCTURED_SUBMIT_START_GRACE_MS
+      nowMs - droppedAtMs <= CURSOR_BUSY_REFRESH_MAX_MS + structuredSubmitStartGraceMs()
       && hashes.some(hash => originalHashes.includes(hash)));
     if (conflictObserved) this.softNewlineObservedDropConflicts.add(input);
   }
@@ -972,13 +979,14 @@ export class CodexBridgeQueue {
       // Only an in-flight submit check or late delivery evidence may still
       // prove it arrived. Setters for positive evidence also revoke the pass,
       // but keep this guard fail-closed against every future evidence field.
+      const verificationGraceMs = structuredSubmitVerificationGraceMs();
       const passed = this.queue.find(turn => turn.passedBySuccessor
         && !turn.started && turn.finalText === undefined
         && !this.mayStillArrive(turn)
         && !(turn.restoredPassedRevivalUntilMs !== undefined
           && nowMs <= turn.restoredPassedRevivalUntilMs)
         && !(turn.submitVerificationStartedAtMs !== undefined
-          && nowMs - turn.submitVerificationStartedAtMs <= STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS));
+          && nowMs - turn.submitVerificationStartedAtMs <= verificationGraceMs));
       if (passed) {
         const removed = this.dropPendingTurn(passed.turnId, passed.dispatchAttempt);
         if (!removed) break;
@@ -1006,15 +1014,15 @@ export class CodexBridgeQueue {
       // local observation time, and once this bounded verification lease
       // expires the old mark becomes eligible again.
       const verificationActive = head.submitVerificationStartedAtMs !== undefined
-        && nowMs - head.submitVerificationStartedAtMs <= STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS;
+        && nowMs - head.submitVerificationStartedAtMs <= verificationGraceMs;
       if (verificationActive) break;
 
       const leaseStartedAtMs = head.submitConfirmedAtMs
         ?? head.unconfirmedAttributionStartedAtMs;
       if (leaseStartedAtMs === undefined) break;
       const leaseGraceMs = head.submitConfirmedAtMs !== undefined
-        ? STRUCTURED_SUBMIT_START_GRACE_MS
-        : STRUCTURED_UNCONFIRMED_ATTRIBUTION_GRACE_MS;
+        ? structuredSubmitStartGraceMs()
+        : structuredUnconfirmedAttributionGraceMs();
       if (nowMs - leaseStartedAtMs <= leaseGraceMs) break;
 
       const removed = this.dropPendingTurn(head.turnId, head.dispatchAttempt);
@@ -1061,7 +1069,7 @@ export class CodexBridgeQueue {
       if (head.rpcActive) continue;
       if (this.isProvisionalTaskStart(head)) continue;
       if (head.submitVerificationStartedAtMs !== undefined
-        && nowMs - head.submitVerificationStartedAtMs <= STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS) {
+        && nowMs - head.submitVerificationStartedAtMs <= structuredSubmitVerificationGraceMs()) {
         continue;
       }
       const capAnchorMs = head.predecessorTerminalAtMs !== undefined
@@ -1330,9 +1338,9 @@ export class CodexBridgeQueue {
       // Its input is not coming: nothing the CLI does can still be this turn.
       if (turn.passedBySuccessor) return false;
       const confirmed = turn.submitConfirmedAtMs !== undefined
-        && nowMs - turn.submitConfirmedAtMs <= STRUCTURED_SUBMIT_START_GRACE_MS;
+        && nowMs - turn.submitConfirmedAtMs <= structuredSubmitStartGraceMs();
       const verifying = turn.submitVerificationStartedAtMs !== undefined
-        && nowMs - turn.submitVerificationStartedAtMs <= STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS;
+        && nowMs - turn.submitVerificationStartedAtMs <= structuredSubmitVerificationGraceMs();
       return confirmed || verifying;
     });
   }
@@ -1356,10 +1364,10 @@ export class CodexBridgeQueue {
       if (candidate.started) return [];
       if (candidate.passedBySuccessor) return [];
       if (candidate.submitConfirmedAtMs !== undefined) {
-        leases.push(STRUCTURED_SUBMIT_START_GRACE_MS - (nowMs - candidate.submitConfirmedAtMs));
+        leases.push(structuredSubmitStartGraceMs() - (nowMs - candidate.submitConfirmedAtMs));
       }
       if (candidate.submitVerificationStartedAtMs !== undefined) {
-        leases.push(STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS - (nowMs - candidate.submitVerificationStartedAtMs));
+        leases.push(structuredSubmitVerificationGraceMs() - (nowMs - candidate.submitVerificationStartedAtMs));
       }
       return leases.filter(remaining => remaining >= 0);
     });
@@ -1859,11 +1867,11 @@ export class CodexBridgeQueue {
 
   /** Pop FIFO any leading turn that is started AND observed a terminal edge.
    *  Empty final text closes a durable turn without producing final_output. */
-  drainEmittable(): CodexPendingTurn[] {
+  drainEmittable(accept?: (turn: CodexPendingTurn) => boolean): CodexPendingTurn[] {
     const out: CodexPendingTurn[] = [];
     while (this.queue.length > 0) {
       const head = this.queue[0];
-      if (!head.started || head.finalText === undefined) break;
+      if (!head.started || head.finalText === undefined || (accept && !accept(head))) break;
       this.queue.shift();
       if (this.collecting === head) this.collecting = null;
       out.push(head);

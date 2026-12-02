@@ -59,7 +59,7 @@ jobs:
         run: |
           set -e
           fallback() {
-            printf 'run_binaries=true\ndocs_only=false\nbun_mode=full\n' >> "$GITHUB_OUTPUT"
+            printf 'run_binaries=true\ndocs_only=false\nbun_mode=full\nvitest_mode=full\n' >> "$GITHUB_OUTPUT"
           }
           # Never let the PR version of the classifier approve its own changes.
           # A pull_request checkout must be GitHub's verified two-parent merge;
@@ -80,7 +80,7 @@ jobs:
             exit 0
           fi
           node "$RUNNER_TEMP/ci-binary-trigger-base.mjs"
-          # A base that predates fast-path flags has no docs_only / bun_mode output.
+          # A base that predates fast-path flags has no docs_only / bun_mode / vitest_mode output.
           # Missing outputs always mean full CI, never an implicit fast-path.
           if ! grep -q '^run_binaries=' "$GITHUB_OUTPUT"; then
             echo 'run_binaries=true' >> "$GITHUB_OUTPUT"
@@ -92,6 +92,10 @@ jobs:
           if ! grep -q '^bun_mode=' "$GITHUB_OUTPUT"; then
             echo 'bun_mode=full' >> "$GITHUB_OUTPUT"
             echo '[ci-gate] base classifier has no bun_mode output; failing safe to full Bun shards'
+          fi
+          if ! grep -q '^vitest_mode=' "$GITHUB_OUTPUT"; then
+            echo 'vitest_mode=full' >> "$GITHUB_OUTPUT"
+            echo '[ci-gate] base classifier has no vitest_mode output; failing safe to full Vitest shards'
           fi
 
       # Even pure documentation PRs must pass the public domain leak check
@@ -155,12 +159,17 @@ jobs:
   # setup/shard). At 3 shards, expected wall is ~33–40 min/shard (slow-runner
   # tail ~45 min), well inside a 55-min cap; 2 shards would hit ~49–60+ min and
   # risk routine timeouts.
-  # 2026-12-01: docs-only PR fast-path. Shards still MUST NOT `needs: build`
-  # (so code PRs never suffer a second runner-queue wait after `build`). Each
-  # shard evaluates `docs_only` in <1s via `fetch-depth: 2` before installing
-  # dependencies: on pure docs PRs, shard 1 runs every registered doc
-  # consistency test while shards 2 and 3 exit immediately; master pushes and
-  # any diff uncertainty always fail open to the full suite.
+  # 2026-12-01: docs-only & targeted Vitest PR fast-paths. Shards still MUST NOT
+  # `needs: build` (so code PRs never suffer a second runner-queue wait after
+  # `build`). Each shard evaluates `docs_only` and `vitest_mode` via
+  # `fetch-depth: 2` before installing dependencies:
+  #   - `docs_only=true`: shard 1 runs every registered doc consistency test
+  #     while shards 2 and 3 exit immediately;
+  #   - `vitest_mode=targeted`: localized PRs run all reverse-dependency affected
+  #     tests + PR-changed unit tests + core canaries in shard 1 while shards 2
+  #     and 3 exit immediately (~5s);
+  #   - `vitest_mode=full` (all master pushes, core/infra changes, high fan-out,
+  #     or any diff/classifier uncertainty): all 3 shards run 100% full suite.
   test:
     name: test (${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
@@ -179,17 +188,18 @@ jobs:
         with:
           node-version: 22
 
-      - name: Check docs-only fast-path
+      - name: Check docs-only and Vitest test scope
         id: pr-gate
         env:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           PR_BASE_REF: ${{ github.base_ref }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          VITEST_TARGET_FILES_OUT: ${{ runner.temp }}/vitest-target-files.txt
         run: |
           set -e
           fallback() {
-            printf 'run_binaries=true\ndocs_only=false\nbun_mode=full\n' >> "$GITHUB_OUTPUT"
+            printf 'run_binaries=true\ndocs_only=false\nbun_mode=full\nvitest_mode=full\n' >> "$GITHUB_OUTPUT"
           }
           # Never let the PR version of the classifier approve its own changes.
           # A pull_request checkout must be GitHub's verified two-parent merge;
@@ -210,7 +220,7 @@ jobs:
             exit 0
           fi
           node "$RUNNER_TEMP/ci-binary-trigger-base.mjs"
-          # A base that predates fast-path flags has no docs_only / bun_mode output.
+          # A base that predates fast-path flags has no docs_only / bun_mode / vitest_mode output.
           # Missing outputs always mean full CI, never an implicit fast-path.
           if ! grep -q '^run_binaries=' "$GITHUB_OUTPUT"; then
             echo 'run_binaries=true' >> "$GITHUB_OUTPUT"
@@ -223,10 +233,18 @@ jobs:
             echo 'bun_mode=full' >> "$GITHUB_OUTPUT"
             echo '[ci-gate] base classifier has no bun_mode output; failing safe to full Bun shards'
           fi
+          if ! grep -q '^vitest_mode=' "$GITHUB_OUTPUT"; then
+            echo 'vitest_mode=full' >> "$GITHUB_OUTPUT"
+            echo '[ci-gate] base classifier has no vitest_mode output; failing safe to full Vitest shards'
+          fi
 
       - name: Docs-only fast-path skip (shard ${{ matrix.shard }}/3)
         if: steps.pr-gate.outputs.docs_only == 'true' && matrix.shard != 1
         run: echo "[docs-only] Skipping full unit suite on shard ${{ matrix.shard }}/3 (doc consistency tests run in shard 1/3)."
+
+      - name: Targeted Vitest fast-path skip (shard ${{ matrix.shard }}/3)
+        if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode == 'targeted' && matrix.shard != 1
+        run: echo "[vitest-targeted] Skipping Vitest shard ${{ matrix.shard }}/3 (reverse-dependency affected tests + core canaries run in shard 1/3)."
 
       # dsh 沙盒、linux-isolation 等集成用例要在 runner 上真跑 bwrap(含 bwrap
       # 里再起 bwrap 的嵌套形态)。各镜像要补的系统设置(放开
@@ -236,25 +254,37 @@ jobs:
       # ::warning:: 注解。整步 best-effort,不阻塞:测试侧有运行时探测 gate,
       # 跑不了会 loud skip。
       - name: Enable bwrap sandbox for integration tests (best-effort)
-        if: steps.pr-gate.outputs.docs_only != 'true'
-        run: bash scripts/ci-enable-bwrap.sh
+        if: steps.pr-gate.outputs.docs_only != 'true' && (steps.pr-gate.outputs.vitest_mode != 'targeted' || matrix.shard == 1)
+        env:
+          VITEST_MODE: ${{ steps.pr-gate.outputs.vitest_mode }}
+        run: |
+          if [ "${VITEST_MODE:-}" = 'targeted' ]; then
+            if [ -f "$RUNNER_TEMP/vitest-target-files.txt" ] && ! grep -Eqi '(\.integration\.test\.ts$|sandbox|bwrap|isolation|containment|fs-policy|protected-provider-loopback|scratch)' "$RUNNER_TEMP/vitest-target-files.txt"; then
+              echo "[vitest-targeted] Skipping bwrap setup (no integration or sandbox tests in target list)."
+              exit 0
+            fi
+          fi
+          bash scripts/ci-enable-bwrap.sh
 
       - uses: ./.github/actions/setup-bun
-        if: steps.pr-gate.outputs.docs_only != 'true' || matrix.shard == 1
+        if: (steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode != 'targeted') || matrix.shard == 1
         with:
           bun-version: 1.4.4
-      - if: steps.pr-gate.outputs.docs_only != 'true' || matrix.shard == 1
+      - if: (steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode != 'targeted') || matrix.shard == 1
         run: node scripts/ci-net-retry.mjs bun install --frozen-lockfile
-      - if: steps.pr-gate.outputs.docs_only != 'true'
+      - if: steps.pr-gate.outputs.docs_only != 'true' && (steps.pr-gate.outputs.vitest_mode != 'targeted' || matrix.shard == 1)
         run: bun run build
       - name: Doc consistency tests (docs-only fast-path)
         if: steps.pr-gate.outputs.docs_only == 'true' && matrix.shard == 1
         run: bun run test test/slash-commands-doc-sync.test.ts test/update-badges.test.ts
+      - name: Unit tests (targeted fast-path)
+        if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode == 'targeted' && matrix.shard == 1
+        run: node scripts/run-vitest-targeted.mjs --files-from "$RUNNER_TEMP/vitest-target-files.txt"
       # No rerun on failure: a shard spends most of its cap in vitest, so a
       # second pass cannot finish anyway, and a flake must surface to be fixed
       # rather than be retried away (#2464).
       - name: Unit tests (shard ${{ matrix.shard }}/3)
-        if: steps.pr-gate.outputs.docs_only != 'true'
+        if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode != 'targeted'
         run: bun run test -- --shard=${{ matrix.shard }}/3
 
   # One stable check name for the ruleset. Matrix names (`test (1/3)` …)
@@ -345,7 +375,7 @@ jobs:
         run: |
           set -e
           fallback() {
-            printf 'run_binaries=true\ndocs_only=false\nbun_mode=full\n' >> "$GITHUB_OUTPUT"
+            printf 'run_binaries=true\ndocs_only=false\nbun_mode=full\nvitest_mode=full\n' >> "$GITHUB_OUTPUT"
           }
           # Never let the PR version of the classifier approve its own changes.
           # A pull_request checkout must be GitHub's verified two-parent merge;
@@ -366,7 +396,7 @@ jobs:
             exit 0
           fi
           node "$RUNNER_TEMP/ci-binary-trigger-base.mjs"
-          # A base that predates fast-path flags has no docs_only / bun_mode output.
+          # A base that predates fast-path flags has no docs_only / bun_mode / vitest_mode output.
           # Missing outputs always mean full CI, never an implicit fast-path.
           if ! grep -q '^run_binaries=' "$GITHUB_OUTPUT"; then
             echo 'run_binaries=true' >> "$GITHUB_OUTPUT"
@@ -379,6 +409,10 @@ jobs:
             echo 'bun_mode=full' >> "$GITHUB_OUTPUT"
             echo '[ci-gate] base classifier has no bun_mode output; failing safe to full Bun shards'
           fi
+          if ! grep -q '^vitest_mode=' "$GITHUB_OUTPUT"; then
+            echo 'vitest_mode=full' >> "$GITHUB_OUTPUT"
+            echo '[ci-gate] base classifier has no vitest_mode output; failing safe to full Vitest shards'
+          fi
 
       - name: Docs-only fast-path skip (shard ${{ matrix.shard }}/2)
         if: steps.pr-gate.outputs.docs_only == 'true' || steps.pr-gate.outputs.bun_mode == 'skip'
@@ -386,7 +420,7 @@ jobs:
 
       - name: Targeted Bun fast-path skip (shard ${{ matrix.shard }}/2)
         if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode == 'targeted' && matrix.shard != 1
-        run: echo "[bun-targeted] Skipping Bun shard ${{ matrix.shard }}/2 (changed tests + Bun runtime canaries run in shard 1/2; Vitest runs 100% full suite)."
+        run: echo "[bun-targeted] Skipping Bun shard ${{ matrix.shard }}/2 (changed tests + Bun runtime canaries run in shard 1/2)."
 
       # Same step as the `test` job above (it moved there with the 3-way unit
       # shard, #1288), repeated because jobs share no filesystem. WITHOUT IT this
@@ -472,7 +506,7 @@ jobs:
         run: |
           set -e
           fallback() {
-            printf 'run_binaries=true\ndocs_only=false\nbun_mode=full\n' >> "$GITHUB_OUTPUT"
+            printf 'run_binaries=true\ndocs_only=false\nbun_mode=full\nvitest_mode=full\n' >> "$GITHUB_OUTPUT"
           }
           # Never let the PR version of the classifier approve its own changes.
           # A pull_request checkout must be GitHub's verified two-parent merge;
@@ -493,7 +527,7 @@ jobs:
             exit 0
           fi
           node "$RUNNER_TEMP/ci-binary-trigger-base.mjs"
-          # A base that predates fast-path flags has no docs_only / bun_mode output.
+          # A base that predates fast-path flags has no docs_only / bun_mode / vitest_mode output.
           # Missing outputs always mean full CI, never an implicit fast-path.
           if ! grep -q '^run_binaries=' "$GITHUB_OUTPUT"; then
             echo 'run_binaries=true' >> "$GITHUB_OUTPUT"
@@ -505,6 +539,10 @@ jobs:
           if ! grep -q '^bun_mode=' "$GITHUB_OUTPUT"; then
             echo 'bun_mode=full' >> "$GITHUB_OUTPUT"
             echo '[ci-gate] base classifier has no bun_mode output; failing safe to full Bun shards'
+          fi
+          if ! grep -q '^vitest_mode=' "$GITHUB_OUTPUT"; then
+            echo 'vitest_mode=full' >> "$GITHUB_OUTPUT"
+            echo '[ci-gate] base classifier has no vitest_mode output; failing safe to full Vitest shards'
           fi
       - name: Fast-path summary (docs-only or targeted Bun)
         if: steps.pr-gate.outputs.docs_only == 'true' || steps.pr-gate.outputs.bun_mode == 'targeted' || steps.pr-gate.outputs.bun_mode == 'skip'

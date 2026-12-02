@@ -420,8 +420,8 @@ describe('RemoteRunnerBackend', () => {
     expect(delivery).toHaveBeenCalledTimes(3);
   });
 
-  it('limits unique outbound messages per turn before invoking the host', async () => {
-    const backend = new RemoteRunnerBackend({ expectedProvider: 'outbound-test' }, 'session-outbound-rate');
+  it('delivers more than ten outbound messages including images in one turn', async () => {
+    const backend = new RemoteRunnerBackend({ expectedProvider: 'outbound-test' }, 'session-outbound-long-turn');
     children.push(backend);
     const ready = once<void>(cb => backend.onReady(cb));
     const delivery = vi.fn(async message => ({
@@ -433,13 +433,23 @@ describe('RemoteRunnerBackend', () => {
     await ready;
 
     const final = once<string>(cb => backend.onTurnFinal(cb));
-    await backend.submitTurn({ turnId: 'turn-rate', content: 'rate' });
-    const results = JSON.parse(await final) as Array<{ result: { outcome: string; code?: string } }>;
-    expect(delivery).toHaveBeenCalledTimes(10);
-    expect(results.filter(item => item.result.outcome === 'delivered')).toHaveLength(10);
-    expect(results).toContainEqual(expect.objectContaining({
-      result: expect.objectContaining({ outcome: 'rejected', code: 'outbound_rate_limited' }),
-    }));
+    await backend.submitTurn({ turnId: 'turn-long', content: 'long-turn' });
+    const results = JSON.parse(await final);
+    expect(delivery).toHaveBeenCalledTimes(15);
+    expect(results).toEqual(Array.from({ length: 15 }, (_, index) => ({
+      operationId: `operation-${index}`,
+      result: { outcome: 'delivered', messageId: `om_operation-${index}` },
+    })));
+    for (let index = 0; index < 15; index++) {
+      expect(delivery).toHaveBeenNthCalledWith(index + 1, expect.objectContaining({
+        turnId: 'turn-long',
+        operationId: `operation-${index}`,
+        content: `payload ${index}`,
+        ...(index >= 10 ? {
+          images: [expect.objectContaining({ name: `proof-${index}.png`, mimeType: 'image/png' })],
+        } : {}),
+      }), {});
+    }
   });
 
   it('projects remote terminal snapshots and forwards input and resize', async () => {
