@@ -258,12 +258,14 @@ describe('qodercli transcript auto-delivery and zero-prompt capability', () => {
     mkdirSync(ambientSkills, { recursive: true });
     writeFileSync(join(ambientSkills, 'SKILL.md'), '# leaked botmux skill\n');
 
-    const isolatedReal = join(root, 'isolated-real');
-    const isolatedLink = join(root, 'isolated-link');
+    const isolatedParentReal = join(root, 'isolated-parent-real');
+    const isolatedParentLink = join(root, 'isolated-parent-link');
+    const isolatedReal = join(isolatedParentReal, 'qoder');
+    const isolatedLink = join(isolatedParentLink, 'qoder');
     const userSkillDir = join(isolatedReal, 'skills', 'my-custom-skill');
     mkdirSync(userSkillDir, { recursive: true });
     writeFileSync(join(userSkillDir, 'SKILL.md'), '# user skill\n');
-    symlinkSync(isolatedReal, isolatedLink);
+    symlinkSync(isolatedParentReal, isolatedParentLink);
 
     const dirtyIsolated = join(root, 'dirty-isolated');
     const dirtyBotmuxSkill = join(dirtyIsolated, 'skills', 'botmux-schedule');
@@ -373,10 +375,12 @@ describe('qodercli transcript auto-delivery and zero-prompt capability', () => {
 
   it('keeps send wording under GOAL_ENV.V3_MARKER even when replyDelivery is transcript, and matches symlinked QODER_CONFIG_DIR in shouldInstallGlobalSkills', () => {
     const root = makeTempDir();
-    const isolatedReal = join(root, 'qoder-real');
-    const isolatedLink = join(root, 'qoder-link');
+    const qoderParentReal = join(root, 'qoder-parent-real');
+    const qoderParentLink = join(root, 'qoder-parent-link');
+    const isolatedReal = join(qoderParentReal, 'qoder');
+    const isolatedLink = join(qoderParentLink, 'qoder');
     mkdirSync(isolatedReal, { recursive: true });
-    symlinkSync(isolatedReal, isolatedLink);
+    symlinkSync(qoderParentReal, qoderParentLink);
 
     const adapter = createQodercliAdapter('/bin/true');
     const transcriptArgs = adapter.buildArgs({
