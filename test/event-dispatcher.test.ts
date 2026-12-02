@@ -2284,6 +2284,89 @@ describe('Lark event dispatcher — durable primary processor', () => {
     runtime.close();
   });
 
+  it('does not let a substitute classifier ignore swallow a message bound to a remote canonical session', async () => {
+    setupBotState({
+      allowedUsers: [USER_OPEN_ID],
+      regularGroupMentionMode: 'always',
+      substituteMode: { enabled: true, targets: [{ openId: 'ou_sub' }] },
+      substituteIntentPlugin: 'intent-fixture',
+    });
+    mockGetChatMode.mockResolvedValue('group');
+    mockClassifySubstituteIntent.mockReset();
+    mockRecordSubstituteRoute.mockClear();
+    mockClassifySubstituteIntent.mockResolvedValueOnce('classifier_ignore');
+
+    const handlers = makeHandlers();
+    handlers.resolveDurableSession = vi.fn(() => undefined);
+    handlers.isSessionOwner = vi.fn(() => false);
+    const remoteCanonical = {
+      sessionId: 'session-owned-elsewhere',
+      chatId: 'chat-primary',
+      rootMessageId: 'chat-primary',
+      scope: 'chat' as const,
+      title: 'Remote group session',
+      status: 'active' as const,
+      createdAt: '2026-12-02T00:00:00.000Z',
+      larkAppId: MY_APP_ID,
+    };
+    const readPrimarySession = vi.fn(async (key: string) => (
+      key === `chat-primary::${MY_APP_ID}` ? remoteCanonical : undefined
+    ));
+    const runtime = createLarkEventDispatcherRuntime(
+      MY_APP_ID, 'secret', handlers, 'feishu', undefined, { readPrimarySession },
+    );
+    const data = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      chatId: 'chat-primary',
+      messageId: 'om_sub_remote_question',
+      content: JSON.stringify({ text: '@_sub 请查报警' }),
+      mentions: [{ key: '@_sub', name: 'Sub Person', id: { open_id: 'ou_sub' } }],
+    });
+
+    // The classifier says ignore, but another replica owns the active chat
+    // session: the message must fall through to assertPrimaryRouteOwner and
+    // hit the cross-replica ownership path instead of returning {kind:'ignored'}.
+    await expect(processPrimary(runtime, data, 'om_sub_remote_question'))
+      .rejects.toThrow(/active canonical Session is owned by another replica/);
+    expect(readPrimarySession).toHaveBeenCalledWith(`chat-primary::${MY_APP_ID}`);
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    runtime.close();
+  });
+
+  it('accepts a substitute classifier ignore in durable mode when no canonical session exists', async () => {
+    setupBotState({
+      allowedUsers: [USER_OPEN_ID],
+      regularGroupMentionMode: 'always',
+      substituteMode: { enabled: true, targets: [{ openId: 'ou_sub' }] },
+      substituteIntentPlugin: 'intent-fixture',
+    });
+    mockGetChatMode.mockResolvedValue('group');
+    mockClassifySubstituteIntent.mockReset();
+    mockRecordSubstituteRoute.mockClear();
+    mockClassifySubstituteIntent.mockResolvedValueOnce('classifier_ignore');
+
+    const handlers = makeHandlers();
+    handlers.isSessionOwner = vi.fn(() => false);
+    const readPrimarySession = vi.fn(async () => undefined);
+    const runtime = createLarkEventDispatcherRuntime(
+      MY_APP_ID, 'secret', handlers, 'feishu', undefined, { readPrimarySession },
+    );
+    const data = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      chatId: 'chat-primary',
+      messageId: 'om_sub_no_canonical',
+      content: JSON.stringify({ text: '@_sub 请查报警' }),
+      mentions: [{ key: '@_sub', name: 'Sub Person', id: { open_id: 'ou_sub' } }],
+    });
+
+    await expect(processPrimary(runtime, data, 'om_sub_no_canonical'))
+      .resolves.toMatchObject({ kind: 'ignored', reason: 'substitute intent did not require a response' });
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    runtime.close();
+  });
+
   it('routes through a newly fenced active canonical takeover before local side effects', async () => {
     setupBotState({ allowedUsers: [USER_OPEN_ID] });
     mockGetChatMode.mockResolvedValue('topic');

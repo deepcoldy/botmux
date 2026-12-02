@@ -1,7 +1,7 @@
 import { Buffer } from 'node:buffer';
 import { loadBotConfigsCached } from '../../../bot-registry.js';
 import { readGlobalConfig } from '../../../global-config.js';
-import { readPluginRegistry } from '../../../services/plugin-registry-store.js';
+import { readPluginRegistrySnapshot } from '../../../services/plugin-registry-store.js';
 import { loopbackFetch } from '../../loopback-fetch.js';
 import { readPluginSubstituteIntentToken } from '../card-actions/auth.js';
 import { readResponseBodyLimited } from '../card-actions/gateway.js';
@@ -41,7 +41,7 @@ function resolveSelectedClassifier(
     const bot = loadBotConfigsCached({ strictRead: true }).find(candidate => candidate.larkAppId === larkAppId);
     if (bot?.substituteIntentPlugin !== pluginId
       || !resolveEffectivePluginIds(bot, readGlobalConfig({ fresh: true })).includes(pluginId)) return undefined;
-    const record = readPluginRegistry().plugins[pluginId];
+    const record = readPluginRegistrySnapshot().plugins[pluginId];
     if (record?.id !== pluginId || !record.contributions?.service || !record.contributions.substituteIntent) {
       return undefined;
     }
@@ -98,6 +98,10 @@ export async function classifySubstituteIntent(
       switch ((value as { action: unknown }).action) {
         case 'ignore': {
           const current = resolveSelectedClassifier(larkAppId, pluginId);
+          // The 2.5s deadline can expire during the response read or this
+          // identity re-resolution. Never accept a stale ignore past the
+          // deadline: report timeout so the caller keeps the original routing.
+          if (requestSignal.aborted) return 'classifier_timeout';
           return current && current.endpoint === endpoint && samePluginLoopbackTarget(current.target, target)
             ? 'classifier_ignore'
             : 'classifier_unavailable';

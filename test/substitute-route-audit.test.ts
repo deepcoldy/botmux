@@ -40,6 +40,14 @@ describe('substitute route audit', () => {
     recordSubstituteRouteReply(dataDir, bot, 'oc_other', 'session-a', 'turn-a', 'om_unrelated');
     recordSubstituteRouteReply(dataDir, bot, chatId, 'session-a', 'turn-b', 'om_unrelated');
     recordSubstituteRouteReply(dataDir, bot, chatId, 'session-b', 'turn-b', 'om_unrelated');
+    // Wrong SESSION but the SAME turn must not bind the answer: this isolates
+    // the session_id guard in the reply UPDATE (the session-b/turn-b probe above
+    // differs on both keys and would stay green even if the session guard were
+    // dropped).
+    recordSubstituteRouteReply(dataDir, bot, chatId, 'session-b', 'turn-a', 'om_wrong_session');
+    expect(getSubstituteRoute(dataDir, bot, 'om_question')).toMatchObject({
+      status: 'opened', sessionId: 'session-a', replyMessageId: null,
+    });
     recordSubstituteRouteReply(dataDir, bot, chatId, 'session-a', 'turn-a', '');
     expect(listSubstituteRoutes(dataDir, bot, { status: 'answered' }).rows).toEqual([]);
     recordSubstituteRouteReply(dataDir, bot, chatId, 'session-a', 'turn-a', 'om_response');

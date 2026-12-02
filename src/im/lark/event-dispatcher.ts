@@ -6460,6 +6460,33 @@ export function createLarkEventDispatcherRuntime(
     );
   };
 
+  /**
+   * Whether a substitute classifier `ignore` must be rejected because a session
+   * already owns the route. The synchronous local probes (`ownsSession` /
+   * `handlers.isSessionOwner`) only see this replica's activeSessions; in
+   * durable-primary / multi-replica deployments the canonical active session can
+   * live on another replica, and `assertPrimaryRouteOwner` (which enforces
+   * that ownership, with retry/takeover/throw) runs only AFTER the
+   * classification block. For non-standalone-thank-you messages we therefore
+   * consult the canonical session store here: a remote active owner makes the
+   * ignore ineligible so the message falls through to the owner assertion
+   * instead of being silently swallowed. Context-free standalone thanks keep
+   * their suppression semantics (they need no session work).
+   */
+  const substituteIgnoreBlockedByCanonicalOwner = async (
+    primary: PrimaryProcessContext | undefined,
+    anchor: string,
+    localOwner: boolean,
+    standaloneThanks: boolean,
+  ): Promise<boolean> => {
+    if (standaloneThanks) return false;
+    if (localOwner) return true;
+    if (!primary || !runtimeOptions.readPrimarySession) return false;
+    const canonicalKey = sessionKey(anchor, larkAppId);
+    const canonical = await runtimeOptions.readPrimarySession(canonicalKey);
+    return Boolean(canonical && canonical.status === 'active');
+  };
+
   const dispatchPrivateConsultation = async (
     data: any,
     binding: OncallPrivateIntake,
@@ -8280,6 +8307,17 @@ export function createLarkEventDispatcherRuntime(
             if (reason !== 'classifier_ignore') auditSubstituteRoute(reason);
             else if (getBot(larkAppId).config.substituteIntentPlugin !== intentPlugin) auditSubstituteRoute('other_route');
             else if (!mayIgnore()) auditSubstituteRoute('existing_session');
+            else if (await substituteIgnoreBlockedByCanonicalOwner(
+              primary,
+              routing.anchor,
+              ownsSession || Boolean(handlers.isSessionOwner?.(routing.anchor, larkAppId)),
+              standaloneThanks,
+            )) {
+              // A local or remote canonical session owns this route: do not
+              // suppress; fall through to normal dispatch and the primary owner
+              // assertion (retry/takeover/hand-off) below.
+              auditSubstituteRoute('existing_session');
+            }
             else {
               auditSubstituteRoute(reason, true);
               return { kind: 'ignored', reason: 'substitute intent did not require a response' };
