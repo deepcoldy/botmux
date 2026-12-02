@@ -1,0 +1,1140 @@
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  promises as fs,
+  readdirSync,
+  readSync,
+  realpathSync,
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import type { ResumableSession } from '../adapters/cli/types.js';
+import { isBotmuxInjectedPrompt } from './resumable-session-discovery.js';
+import { isBotmuxGoalObjective } from '../workflows/v3/contract.js';
+import { stripBotmuxDisplayBlocks } from '../utils/prompt-display-strip.js';
+
+const QODER_SESSION_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+const DEFAULT_DISCOVER_LIMIT = 50;
+const TITLE_MAX = 80;
+/** Bounded full-read ceiling before switching to head + tail slice reads. */
+const MAX_FULL_READ_BYTES = 512 * 1024;
+/** Head and tail window sizes for large JSONL transcripts (with bounded adaptive expansion). */
+const HEAD_SLICE_BYTES = 256 * 1024;
+const TAIL_SLICE_BYTES = 512 * 1024;
+const MAX_ADAPTIVE_HEAD_BYTES = 2 * 1024 * 1024;
+const MAX_ADAPTIVE_TAIL_BYTES = 2 * 1024 * 1024;
+/** Smaller head/tail windows for synchronous cwd verification in resume preflight. */
+const SYNC_CWD_FULL_READ_BYTES = 256 * 1024;
+const SYNC_CWD_HEAD_BYTES = 128 * 1024;
+const SYNC_CWD_TAIL_BYTES = 128 * 1024;
+const MIN_READ_CHUNK_BYTES = 4 * 1024;
+/** Upper bound on project directories visited during synchronous fallback scans. */
+const MAX_SYNC_PROJECT_DIRS_SCAN = 2_000;
+/** Bounded parallel concurrency for async directory/file operations. */
+const DIR_SCAN_CONCURRENCY = 16;
+const FILE_INSPECT_CONCURRENCY = 16;
+
+const OPEN_NOFOLLOW_FLAGS =
+  constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === 'object' && !Array.isArray(value);
+
+function isMissingFsError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
+function isNonRegularOrMissingFsError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  return (
+    code === 'ENOENT'
+    || code === 'ENOTDIR'
+    || code === 'ELOOP'
+    || code === 'EMLINK'
+    || code === 'ENXIO'
+    || code === 'EOPNOTSUPP'
+  );
+}
+
+function resolveHome(env?: NodeJS.ProcessEnv): string {
+  return env?.HOME?.trim() || homedir();
+}
+
+function expandTilde(dirPath: string, env?: NodeJS.ProcessEnv): string {
+  const home = resolveHome(env);
+  if (dirPath === '~') return home;
+  if (dirPath.startsWith('~/')) return join(home, dirPath.slice(2));
+  return dirPath;
+}
+
+function normalizePath(value: string): string {
+  const normalized = process.platform === 'win32' ? value.replace(/\\/g, '/') : value;
+  if (!normalized) return '';
+  const stripped = normalized.replace(/\/+$/, '');
+  return stripped.length > 0 ? stripped : '/';
+}
+
+function isValidProjectDirName(name: string): boolean {
+  return name.length > 0 && name !== '.' && name !== '..' && !/[\\/\0]/.test(name);
+}
+
+function truncateTitle(text: string): string {
+  const norm = text.replace(/[\x00-\x1f\x7f\s]+/g, ' ').trim();
+  if (!norm) return '';
+  // Slice by Unicode code point to avoid splitting surrogate pairs.
+  const chars = Array.from(norm);
+  return chars.length > TITLE_MAX ? `${chars.slice(0, TITLE_MAX - 1).join('')}…` : norm;
+}
+
+function parseJsonRecord(raw: string): Record<string, unknown> | null {
+  const line = raw.trim();
+  if (!line) return null;
+  try {
+    const parsed: unknown = JSON.parse(line);
+    return isRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseTimestampMs(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return Math.round(value);
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const ms = Date.parse(trimmed);
+    if (Number.isFinite(ms) && ms > 0) return Math.round(ms);
+  }
+  return null;
+}
+
+function canonicalDirVariants(dirPath: string, env?: NodeJS.ProcessEnv): Set<string> {
+  const out = new Set<string>();
+  const trimmed = dirPath.trim();
+  if (!trimmed) return out;
+  const resolved = resolve(expandTilde(trimmed, env));
+  out.add(normalizePath(resolved));
+  try {
+    out.add(normalizePath(realpathSync(resolved)));
+  } catch {
+    /* path may not exist on host */
+  }
+  return out;
+}
+
+function workingDirsMatch(
+  recorded: string,
+  requested: string,
+  env?: NodeJS.ProcessEnv,
+): boolean {
+  const a = canonicalDirVariants(recorded, env);
+  const b = canonicalDirVariants(requested, env);
+  if (a.size === 0 || b.size === 0) return false;
+  for (const candidate of a) {
+    if (b.has(candidate)) return true;
+  }
+  return false;
+}
+
+function projectSlugVariants(workingDir: string, env?: NodeJS.ProcessEnv): string[] {
+  const trimmed = workingDir.trim();
+  if (!trimmed) return [];
+  const slugs = new Set<string>();
+  const add = (dir: string): void => {
+    const slug = qoderProjectSlug(dir);
+    if (isValidProjectDirName(slug)) slugs.add(slug);
+  };
+  add(trimmed);
+  const expanded = expandTilde(trimmed, env);
+  add(expanded);
+  const resolved = resolve(expanded);
+  add(resolved);
+  try {
+    add(realpathSync(resolved));
+  } catch {
+    /* path may not exist on host */
+  }
+  return [...slugs];
+}
+
+function resolveEffectiveConfigDir(
+  configDir?: string,
+  env?: NodeJS.ProcessEnv,
+): string {
+  const explicit = configDir?.trim();
+  if (explicit) {
+    return resolve(expandTilde(explicit, env));
+  }
+  return resolveQoderConfigDir(env);
+}
+
+type RealDirKind = 'dir' | 'missing' | 'symlink' | 'not_dir' | 'error';
+
+function isRealDirectorySync(dirPath: string): RealDirKind {
+  try {
+    const st = lstatSync(dirPath);
+    if (st.isSymbolicLink()) return 'symlink';
+    return st.isDirectory() ? 'dir' : 'not_dir';
+  } catch (err) {
+    return isMissingFsError(err) ? 'missing' : 'error';
+  }
+}
+
+async function isRealDirectoryAsync(dirPath: string): Promise<boolean> {
+  try {
+    const st = await fs.lstat(dirPath);
+    return !st.isSymbolicLink() && st.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+type RegularFileProbeSync =
+  | { kind: 'ok'; size: number; mtimeMs: number }
+  | { kind: 'absent_or_invalid' }
+  | { kind: 'inconclusive' };
+
+/** Symlink-safe regular file verification using lstat + O_NOFOLLOW|O_NONBLOCK open + fstat. */
+function probeRegularFileSync(filePath: string): RegularFileProbeSync {
+  const projectDir = dirname(filePath);
+  const projectsRoot = dirname(projectDir);
+  const rootKind = isRealDirectorySync(projectsRoot);
+  const dirKind = isRealDirectorySync(projectDir);
+  if (rootKind === 'error' || dirKind === 'error') return { kind: 'inconclusive' };
+  if (rootKind !== 'dir' || dirKind !== 'dir') return { kind: 'absent_or_invalid' };
+
+  let fd: number | undefined;
+  try {
+    const lst = lstatSync(filePath);
+    if (lst.isSymbolicLink() || !lst.isFile()) return { kind: 'absent_or_invalid' };
+    fd = openSync(filePath, OPEN_NOFOLLOW_FLAGS);
+    const st = fstatSync(fd);
+    if (!st.isFile()) return { kind: 'absent_or_invalid' };
+    return { kind: 'ok', size: st.size, mtimeMs: st.mtimeMs };
+  } catch (err) {
+    if (isNonRegularOrMissingFsError(err)) return { kind: 'absent_or_invalid' };
+    return { kind: 'inconclusive' };
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+// ─── Public Path & Validation Utilities ──────────────────────────────────────
+
+/** Resolve Qoder's config root: `env.QODER_CONFIG_DIR` when non-empty, else `~/.qoder`. */
+export function resolveQoderConfigDir(env: NodeJS.ProcessEnv = process.env): string {
+  const configured = env.QODER_CONFIG_DIR?.trim();
+  if (configured) {
+    return resolve(expandTilde(configured, env));
+  }
+  return join(resolveHome(env), '.qoder');
+}
+
+/** Encode a working directory into Qoder's `<configDir>/projects/<slug>` directory name
+ *  (matching `qodercli 1.1.103`: replaces `/[^a-zA-Z0-9-]/g` with `'-'`). */
+export function qoderProjectSlug(workingDir: string): string {
+  const trimmed = workingDir.trim();
+  if (!trimmed) return '';
+  const stripped = trimmed.replace(/[\\/]+$/, '');
+  const normalized = stripped.length > 0 ? stripped : '/';
+  return normalized.replace(/[^a-zA-Z0-9-]/g, '-');
+}
+
+/** Strict safe session ID check (UUID or `[a-zA-Z0-9_-]{1,128}`).
+ *  Rejects path traversal (`..`, `/`, `\`, NUL) and whitespace. */
+export function isValidQoderSessionId(id: string): boolean {
+  return typeof id === 'string' && QODER_SESSION_ID_RE.test(id);
+}
+
+// ─── Sync Head/Tail JSONL Reading (for Resume Preflight CWD Verification) ────
+
+function readRangeSync(fd: number, position: number, length: number): Buffer {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  let pos = position;
+  const buf = Buffer.allocUnsafe(Math.min(Math.max(length, MIN_READ_CHUNK_BYTES), 64 * 1024));
+  while (total < length) {
+    const toRead = Math.min(buf.length, length - total);
+    const bytesRead = readSync(fd, buf, 0, toRead, pos);
+    if (bytesRead <= 0) break;
+    chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
+    total += bytesRead;
+    pos += bytesRead;
+  }
+  return total > 0 ? Buffer.concat(chunks, total) : Buffer.alloc(0);
+}
+
+function splitHeadSliceLines(buf: Buffer, truncated: boolean): string[] {
+  if (buf.length === 0) return [];
+  if (!truncated) {
+    return buf.toString('utf8').split(/\r?\n/);
+  }
+  const lastNl = buf.lastIndexOf(0x0a);
+  if (lastNl <= 0) return [];
+  return buf.subarray(0, lastNl).toString('utf8').split(/\r?\n/);
+}
+
+function splitTailSliceLines(bufWithLeadingByte: Buffer, hasLeadingByte: boolean): string[] {
+  if (bufWithLeadingByte.length === 0) return [];
+  if (!hasLeadingByte) {
+    return bufWithLeadingByte.toString('utf8').split(/\r?\n/);
+  }
+  // bufWithLeadingByte[0] is the byte immediately preceding the tail window.
+  // If it is '\n', the tail window starts on a complete line boundary.
+  if (bufWithLeadingByte[0] === 0x0a) {
+    return bufWithLeadingByte.subarray(1).toString('utf8').split(/\r?\n/);
+  }
+  const firstNl = bufWithLeadingByte.indexOf(0x0a, 1);
+  if (firstNl === -1 || firstNl + 1 >= bufWithLeadingByte.length) return [];
+  return bufWithLeadingByte.subarray(firstNl + 1).toString('utf8').split(/\r?\n/);
+}
+
+function extractRecordedDirsFromRecord(rec: Record<string, unknown>, out: Set<string>): void {
+  if (rec.isSidechain === true) return;
+  if (rec.type === 'workspace-directories' && Array.isArray(rec.directories)) {
+    for (const entry of rec.directories) {
+      if (typeof entry === 'string' && entry.trim()) {
+        out.add(entry.trim());
+      }
+    }
+  }
+  if (typeof rec.cwd === 'string' && rec.cwd.trim()) {
+    out.add(rec.cwd.trim());
+  }
+}
+
+type SyncJsonlResumeInspection =
+  | { kind: 'match'; size: number; mtimeMs: number }
+  | { kind: 'valid_no_dirs'; size: number; mtimeMs: number }
+  | { kind: 'mismatch'; size: number; mtimeMs: number }
+  | { kind: 'invalid' }
+  | { kind: 'inconclusive' };
+
+function inspectJsonlForResumeSync(
+  filePath: string,
+  workingDir?: string,
+  env?: NodeJS.ProcessEnv,
+): SyncJsonlResumeInspection {
+  const projectDir = dirname(filePath);
+  const projectsRoot = dirname(projectDir);
+  const rootKind = isRealDirectorySync(projectsRoot);
+  const dirKind = isRealDirectorySync(projectDir);
+  if (rootKind === 'error' || dirKind === 'error') return { kind: 'inconclusive' };
+  if (rootKind !== 'dir' || dirKind !== 'dir') return { kind: 'invalid' };
+
+  let fd: number | undefined;
+  try {
+    const lst = lstatSync(filePath);
+    if (lst.isSymbolicLink() || !lst.isFile()) return { kind: 'invalid' };
+
+    fd = openSync(filePath, OPEN_NOFOLLOW_FLAGS);
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size <= 0) return { kind: 'invalid' };
+
+    let validRecordCount = 0;
+    const recordedDirs = new Set<string>();
+    const collectLines = (lines: string[]): void => {
+      for (const raw of lines) {
+        const rec = parseJsonRecord(raw);
+        if (!rec) continue;
+        validRecordCount += 1;
+        extractRecordedDirsFromRecord(rec, recordedDirs);
+      }
+    };
+
+    const truncated = st.size > SYNC_CWD_FULL_READ_BYTES;
+    if (!truncated) {
+      const fullBuf = readRangeSync(fd, 0, SYNC_CWD_FULL_READ_BYTES);
+      collectLines(splitHeadSliceLines(fullBuf, false));
+    } else {
+      const headBuf = readRangeSync(fd, 0, SYNC_CWD_HEAD_BYTES);
+      collectLines(splitHeadSliceLines(headBuf, true));
+      const tailStart = Math.max(0, st.size - SYNC_CWD_TAIL_BYTES);
+      const hasLead = tailStart > 0;
+      const tailBuf = readRangeSync(
+        fd,
+        hasLead ? tailStart - 1 : 0,
+        SYNC_CWD_TAIL_BYTES + (hasLead ? 1 : 0),
+      );
+      collectLines(splitTailSliceLines(tailBuf, hasLead));
+    }
+
+    if (validRecordCount === 0) {
+      // A truncated huge file whose head/tail landed inside oversized lines stays conservative.
+      return truncated ? { kind: 'inconclusive' } : { kind: 'invalid' };
+    }
+
+    if (!workingDir) {
+      return { kind: 'match', size: st.size, mtimeMs: st.mtimeMs };
+    }
+
+    if (recordedDirs.size > 0) {
+      for (const dir of recordedDirs) {
+        if (workingDirsMatch(dir, workingDir, env)) {
+          return { kind: 'match', size: st.size, mtimeMs: st.mtimeMs };
+        }
+      }
+      return { kind: 'mismatch', size: st.size, mtimeMs: st.mtimeMs };
+    }
+
+    return truncated
+      ? { kind: 'inconclusive' }
+      : { kind: 'valid_no_dirs', size: st.size, mtimeMs: st.mtimeMs };
+  } catch (err) {
+    if (isNonRegularOrMissingFsError(err)) return { kind: 'invalid' };
+    return { kind: 'inconclusive' };
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+// ─── Transcript Locator & Resume Preflight ───────────────────────────────────
+
+/** Locate `<configDir>/projects/<projectSlug>/<sessionId>.jsonl` for a Qoder session.
+ *  Checks direct `workingDir` slug + canonical `realpathSync(workingDir)` slug first,
+ *  then falls back to a bounded scan across `<configDir>/projects/*`.
+ *  Symlink-safe: rejects symlinked `projects/`, symlinked project dirs, and symlinked or
+ *  non-regular `.jsonl` targets. */
+export function findQoderSessionJsonlPath(
+  sessionId: string,
+  workingDir?: string,
+  configDir?: string,
+  env?: NodeJS.ProcessEnv,
+): string | null {
+  if (!isValidQoderSessionId(sessionId)) return null;
+
+  const effectiveEnv = env ?? process.env;
+  const effectiveConfigDir = resolveEffectiveConfigDir(configDir, effectiveEnv);
+  const projectsRoot = join(effectiveConfigDir, 'projects');
+  if (isRealDirectorySync(projectsRoot) !== 'dir') return null;
+
+  const filename = `${sessionId}.jsonl`;
+  const requestedCwd = workingDir?.trim() || undefined;
+  const checkedSlugs = new Set<string>();
+  let best: { path: string; cwdMatch: boolean; nonEmpty: boolean; mtimeMs: number } | null = null;
+
+  const considerBest = (
+    path: string,
+    cwdMatch: boolean,
+    nonEmpty: boolean,
+    mtimeMs: number,
+  ): void => {
+    if (
+      !best
+      || (cwdMatch && !best.cwdMatch)
+      || (cwdMatch === best.cwdMatch && (
+        (nonEmpty && !best.nonEmpty)
+        || (nonEmpty === best.nonEmpty && (
+          mtimeMs > best.mtimeMs
+          || (mtimeMs === best.mtimeMs && path < best.path)
+        ))
+      ))
+    ) {
+      best = { path, cwdMatch, nonEmpty, mtimeMs };
+    }
+  };
+
+  if (requestedCwd) {
+    for (const slug of projectSlugVariants(requestedCwd, effectiveEnv)) {
+      checkedSlugs.add(slug);
+      const candidate = join(projectsRoot, slug, filename);
+      const probe = probeRegularFileSync(candidate);
+      if (probe.kind !== 'ok') continue;
+      if (probe.size > 0) {
+        const inspected = inspectJsonlForResumeSync(candidate, requestedCwd, effectiveEnv);
+        const directMatch = inspected.kind === 'match' || inspected.kind === 'valid_no_dirs';
+        considerBest(candidate, directMatch, true, probe.mtimeMs);
+      } else {
+        considerBest(candidate, false, false, probe.mtimeMs);
+      }
+    }
+    if (best !== null && (best as { cwdMatch: boolean; path: string }).cwdMatch) {
+      return (best as { path: string }).path;
+    }
+  }
+
+  let entries;
+  try {
+    entries = readdirSync(projectsRoot, { withFileTypes: true });
+  } catch {
+    return best ? (best as { path: string }).path : null;
+  }
+
+  let scanned = 0;
+
+  for (const entry of entries) {
+    if (scanned >= MAX_SYNC_PROJECT_DIRS_SCAN) break;
+    // Dirent.isDirectory() returns false for symlinks.
+    if (!entry.isDirectory() || !isValidProjectDirName(entry.name)) continue;
+    if (checkedSlugs.has(entry.name)) continue;
+    scanned += 1;
+
+    const candidate = join(projectsRoot, entry.name, filename);
+    const probe = probeRegularFileSync(candidate);
+    if (probe.kind !== 'ok') continue;
+
+    const nonEmpty = probe.size > 0;
+    const cwdMatch = Boolean(
+      requestedCwd
+      && nonEmpty
+      && inspectJsonlForResumeSync(candidate, requestedCwd, effectiveEnv).kind === 'match',
+    );
+    considerBest(candidate, cwdMatch, nonEmpty, probe.mtimeMs);
+  }
+
+  return best ? (best as { path: string }).path : null;
+}
+
+export interface QoderResumeTargetParams {
+  sessionId?: string;
+  cliSessionId?: string;
+  workingDir?: string;
+  configDir?: string;
+  /** Optional alias for `configDir` (mirrors `CliAdapter.checkResumeTargetExists`). */
+  dataDir?: string;
+  scratchMode?: boolean;
+  env?: NodeJS.ProcessEnv;
+}
+
+/** Synchronous, conservative Tier-1 preflight check for Qoder resume targets.
+ *  - `undefined`: scratch mode (COW overlay paths differ from host), missing session ID,
+ *    or inconclusive filesystem/parse error (permission error, symlinked `projects/` root,
+ *    or oversized lines exceeding bounded sync slices).
+ *  - `true`: regular non-empty valid JSONL `<sessionId>.jsonl` exists and (when `workingDir`
+ *    is provided) matches via verified project slug or recorded `workspace-directories`/`user.cwd`.
+ *  - `false`: invalid session ID or provably absent/empty/corrupt/mismatched target. */
+export function qoderResumeTargetExists(params: QoderResumeTargetParams): boolean | undefined {
+  if (params.scratchMode) return undefined;
+
+  const candidateId =
+    params.cliSessionId !== undefined && params.cliSessionId.trim().length > 0
+      ? params.cliSessionId
+      : params.sessionId !== undefined && params.sessionId.trim().length > 0
+        ? params.sessionId
+        : undefined;
+
+  if (candidateId === undefined) {
+    return undefined;
+  }
+  if (!isValidQoderSessionId(candidateId)) {
+    return false;
+  }
+
+  const effectiveEnv = params.env ?? process.env;
+  const effectiveConfigDir = resolveEffectiveConfigDir(
+    params.configDir?.trim() || params.dataDir?.trim(),
+    effectiveEnv,
+  );
+  const projectsRoot = join(effectiveConfigDir, 'projects');
+
+  const rootKind = isRealDirectorySync(projectsRoot);
+  if (rootKind === 'missing' || rootKind === 'not_dir') return false;
+  if (rootKind === 'symlink' || rootKind === 'error') return undefined;
+
+  const filename = `${candidateId}.jsonl`;
+  const requestedCwd = params.workingDir?.trim() || undefined;
+  const checkedSlugs = new Set<string>();
+  let sawInconclusive = false;
+
+  // Direct fast-path via raw + canonical workingDir slugs, still validating JSONL & recorded dirs
+  // so lossy slug collisions (e.g. /tmp/foo_bar vs /tmp/foo/bar) and corrupt files cannot slip through.
+  if (requestedCwd) {
+    for (const slug of projectSlugVariants(requestedCwd, effectiveEnv)) {
+      checkedSlugs.add(slug);
+      const candidate = join(projectsRoot, slug, filename);
+      const inspected = inspectJsonlForResumeSync(candidate, requestedCwd, effectiveEnv);
+      if (inspected.kind === 'match' || inspected.kind === 'valid_no_dirs') {
+        return true;
+      }
+      if (inspected.kind === 'inconclusive') {
+        sawInconclusive = true;
+      }
+    }
+  }
+
+  let entries;
+  try {
+    entries = readdirSync(projectsRoot, { withFileTypes: true });
+  } catch {
+    return undefined;
+  }
+
+  let scanned = 0;
+  let hitScanCap = false;
+
+  for (const entry of entries) {
+    if (scanned >= MAX_SYNC_PROJECT_DIRS_SCAN) {
+      hitScanCap = true;
+      break;
+    }
+    if (!entry.isDirectory() || !isValidProjectDirName(entry.name)) continue;
+    if (checkedSlugs.has(entry.name)) continue;
+    scanned += 1;
+
+    const candidate = join(projectsRoot, entry.name, filename);
+    const inspected = inspectJsonlForResumeSync(candidate, requestedCwd, effectiveEnv);
+    if (inspected.kind === 'match') return true;
+    if (inspected.kind === 'inconclusive') sawInconclusive = true;
+  }
+
+  return sawInconclusive || hitScanCap ? undefined : false;
+}
+
+// ─── `/adopt` Session Discovery ──────────────────────────────────────────────
+
+export interface DiscoverQoderSessionsOptions {
+  configDir?: string;
+  workingDir?: string;
+  targetId?: string;
+  limit?: number;
+  exclude?: ReadonlySet<string>;
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface QoderResumableSession extends ResumableSession {
+  /** Latest model recorded in `runtime-config` or `assistant.message.model`, if any. */
+  model?: string;
+}
+
+interface RawJsonlCandidate {
+  sessionId: string;
+  projectSlug: string;
+  filePath: string;
+  mtimeMs: number;
+  directSlugMatch: boolean;
+}
+
+interface ParsedQoderTranscript {
+  session: QoderResumableSession;
+  directSlugMatch: boolean;
+  filePath: string;
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        const index = nextIndex++;
+        results[index] = await worker(items[index]!);
+      }
+    }),
+  );
+  return results;
+}
+
+async function readRangeAsync(
+  handle: fs.FileHandle,
+  position: number,
+  length: number,
+): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  let pos = position;
+  const buf = Buffer.allocUnsafe(Math.min(Math.max(length, MIN_READ_CHUNK_BYTES), 64 * 1024));
+  while (total < length) {
+    const toRead = Math.min(buf.length, length - total);
+    const { bytesRead } = await handle.read(buf, 0, toRead, pos);
+    if (bytesRead <= 0) break;
+    chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
+    total += bytesRead;
+    pos += bytesRead;
+  }
+  return total > 0 ? Buffer.concat(chunks, total) : Buffer.alloc(0);
+}
+
+function extractUserMessageText(message: unknown): string | null {
+  if (!isRecord(message)) return null;
+  if (message.role !== undefined && message.role !== 'user') return null;
+
+  let text: string | null = null;
+  if (typeof message.content === 'string') {
+    text = message.content;
+  } else if (Array.isArray(message.content)) {
+    const parts: string[] = [];
+    for (const item of message.content) {
+      if (isRecord(item) && item.type === 'text' && typeof item.text === 'string') {
+        const trimmedPart = item.text.trim();
+        if (trimmedPart) parts.push(trimmedPart);
+      }
+    }
+    if (parts.length > 0) text = parts.join('\n');
+  }
+
+  const trimmed = text?.trim();
+  return trimmed || null;
+}
+
+function cleanUserPromptForTitle(raw: string): string | null {
+  if (raw.startsWith('<command-') || raw.startsWith('<local-command')) return null;
+  const cleaned = stripBotmuxDisplayBlocks(raw).trim();
+  return cleaned || null;
+}
+
+async function inspectQoderJsonlCandidate(
+  candidate: RawJsonlCandidate,
+  requestedCwd?: string,
+  env?: NodeJS.ProcessEnv,
+): Promise<ParsedQoderTranscript | null> {
+  const projectDir = dirname(candidate.filePath);
+  const projectsRoot = dirname(projectDir);
+  if (!(await isRealDirectoryAsync(projectsRoot)) || !(await isRealDirectoryAsync(projectDir))) {
+    return null;
+  }
+
+  let handle: fs.FileHandle | undefined;
+  try {
+    handle = await fs.open(candidate.filePath, OPEN_NOFOLLOW_FLAGS);
+    const st = await handle.stat();
+    if (!st.isFile() || st.size <= 0) return null;
+
+    let validRecordCount = 0;
+    let userCwd: string | null = null;
+    let firstWorkspaceDir: string | null = null;
+    const recordedDirs = new Set<string>();
+    let customTitle = '';
+    let aiTitle = '';
+    let firstUserPrompt = '';
+    let botmuxOrigin = false;
+    let model: string | undefined;
+    let maxTimestampMs: number | null = null;
+
+    const processRecord = (rec: Record<string, unknown>): void => {
+      validRecordCount += 1;
+
+      const ts = parseTimestampMs(rec.timestamp);
+      if (ts !== null && (maxTimestampMs === null || ts > maxTimestampMs)) {
+        maxTimestampMs = ts;
+      }
+
+      if (rec.isSidechain === true) return;
+
+      if (rec.type === 'workspace-directories' && Array.isArray(rec.directories)) {
+        for (const dir of rec.directories) {
+          if (typeof dir === 'string' && dir.trim()) {
+            const trimmedDir = dir.trim();
+            recordedDirs.add(trimmedDir);
+            if (!firstWorkspaceDir && isAbsolute(trimmedDir)) {
+              firstWorkspaceDir = trimmedDir;
+            }
+          }
+        }
+      }
+
+      if (typeof rec.cwd === 'string' && rec.cwd.trim()) {
+        const trimmedCwd = rec.cwd.trim();
+        recordedDirs.add(trimmedCwd);
+        if (!userCwd && isAbsolute(trimmedCwd)) {
+          userCwd = trimmedCwd;
+        }
+      }
+
+      if (rec.type === 'runtime-config' && typeof rec.model === 'string' && rec.model.trim()) {
+        model = rec.model.trim();
+      } else if (rec.type === 'assistant' && isRecord(rec.message)) {
+        const msgModel = rec.message.model;
+        if (typeof msgModel === 'string' && msgModel.trim()) {
+          model = msgModel.trim();
+        }
+      }
+
+      if (typeof rec.customTitle === 'string') {
+        const t = truncateTitle(rec.customTitle);
+        if (t) customTitle = t;
+      }
+
+      if (rec.type === 'ai-title') {
+        const rawAiTitle =
+          typeof rec.aiTitle === 'string'
+            ? rec.aiTitle
+            : typeof rec.title === 'string'
+              ? rec.title
+              : '';
+        const t = truncateTitle(rawAiTitle);
+        if (t) aiTitle = t;
+      } else if (rec.type === 'title' && typeof rec.title === 'string') {
+        const t = truncateTitle(rec.title);
+        if (t) aiTitle = t;
+      }
+
+      if (rec.type === 'user' && !firstUserPrompt && !botmuxOrigin) {
+        const rawText = extractUserMessageText(rec.message);
+        if (!rawText) return;
+        if (isBotmuxInjectedPrompt(rawText) || isBotmuxGoalObjective(rawText)) {
+          botmuxOrigin = true;
+          return;
+        }
+        if (rec.isMeta === true) return;
+        const cleaned = cleanUserPromptForTitle(rawText);
+        if (cleaned) {
+          firstUserPrompt = truncateTitle(cleaned);
+        }
+      }
+    };
+
+    const processLines = (lines: string[]): number => {
+      const before = validRecordCount;
+      for (const raw of lines) {
+        const rec = parseJsonRecord(raw);
+        if (rec) processRecord(rec);
+      }
+      return validRecordCount - before;
+    };
+
+    if (st.size <= MAX_FULL_READ_BYTES) {
+      const fullBuf = await readRangeAsync(handle, 0, st.size);
+      processLines(splitHeadSliceLines(fullBuf, false));
+      if (botmuxOrigin) return null;
+    } else {
+      // Bounded head read with adaptive expansion up to MAX_ADAPTIVE_HEAD_BYTES when a huge
+      // initial record (e.g. pasted screenshot or large BotMux prompt) exceeds HEAD_SLICE_BYTES.
+      const extractCompleteHead = (
+        buf: Buffer,
+        reachedEof: boolean,
+      ): { lines: string[]; consumedBytes: number } => {
+        if (buf.length === 0) return { lines: [], consumedBytes: 0 };
+        if (reachedEof) {
+          return { lines: buf.toString('utf8').split(/\r?\n/), consumedBytes: buf.length };
+        }
+        const lastNl = buf.lastIndexOf(0x0a);
+        if (lastNl === -1) return { lines: [], consumedBytes: 0 };
+        return {
+          lines: buf.subarray(0, lastNl).toString('utf8').split(/\r?\n/),
+          consumedBytes: lastNl + 1,
+        };
+      };
+
+      const headBuf = await readRangeAsync(handle, 0, Math.min(st.size, HEAD_SLICE_BYTES));
+      let headReachedEof = headBuf.length >= st.size;
+      const initialHead = extractCompleteHead(headBuf, headReachedEof);
+      let headConsumedBytes = initialHead.consumedBytes;
+      processLines(initialHead.lines);
+      if (botmuxOrigin) return null;
+
+      if (
+        !headReachedEof
+        && (!firstUserPrompt || (!userCwd && !firstWorkspaceDir))
+        && MAX_ADAPTIVE_HEAD_BYTES > headBuf.length
+      ) {
+        const targetHeadBytes = Math.min(st.size, MAX_ADAPTIVE_HEAD_BYTES);
+        const deltaBuf = await readRangeAsync(
+          handle,
+          headBuf.length,
+          targetHeadBytes - headBuf.length,
+        );
+        const combinedRemainder = Buffer.concat([
+          headBuf.subarray(headConsumedBytes),
+          deltaBuf,
+        ]);
+        headReachedEof = headBuf.length + deltaBuf.length >= st.size;
+        const expandedHead = extractCompleteHead(combinedRemainder, headReachedEof);
+        headConsumedBytes += expandedHead.consumedBytes;
+        processLines(expandedHead.lines);
+        if (botmuxOrigin) return null;
+      }
+
+      // Bounded tail read strictly after headConsumedBytes (zero overlap / double-processing),
+      // with adaptive expansion up to MAX_ADAPTIVE_TAIL_BYTES when an oversized trailing line
+      // fills the default tail window.
+      if (!headReachedEof && headConsumedBytes < st.size) {
+        const readTailSlice = async (
+          windowBytes: number,
+        ): Promise<{ lines: string[]; reachedHead: boolean }> => {
+          const tailStart = Math.max(headConsumedBytes, st.size - windowBytes);
+          const reachedHead = tailStart <= headConsumedBytes;
+          // When tailStart === headConsumedBytes, headConsumedBytes is guaranteed to sit at
+          // byte 0 or immediately after a '\n' boundary, so no leading-byte probe is needed.
+          const hasLead = !reachedHead && tailStart > 0;
+          const tailBuf = await readRangeAsync(
+            handle!,
+            hasLead ? tailStart - 1 : tailStart,
+            st.size - tailStart + (hasLead ? 1 : 0),
+          );
+          return { lines: splitTailSliceLines(tailBuf, hasLead), reachedHead };
+        };
+
+        const initialTail = await readTailSlice(TAIL_SLICE_BYTES);
+        const parsedTailCount = processLines(initialTail.lines);
+        if (botmuxOrigin) return null;
+
+        if (
+          parsedTailCount === 0
+          && !initialTail.reachedHead
+          && MAX_ADAPTIVE_TAIL_BYTES > TAIL_SLICE_BYTES
+        ) {
+          const expandedTail = await readTailSlice(MAX_ADAPTIVE_TAIL_BYTES);
+          processLines(expandedTail.lines);
+          if (botmuxOrigin) return null;
+        }
+      }
+    }
+
+    if (validRecordCount === 0) return null;
+
+    const cwd = userCwd ?? firstWorkspaceDir;
+    if (!cwd) return null;
+
+    // Always verify recordedDirs when workingDir is specified: qoderProjectSlug is lossy
+    // (e.g. /tmp/foo_bar and /tmp/foo/bar collide), so directSlugMatch is never proof of cwd match.
+    if (requestedCwd) {
+      let matched = false;
+      for (const dir of recordedDirs) {
+        if (workingDirsMatch(dir, requestedCwd, env)) {
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) return null;
+    }
+
+    const title = customTitle || aiTitle || firstUserPrompt;
+    if (!title) return null;
+
+    const session: QoderResumableSession = {
+      cliSessionId: candidate.sessionId,
+      cwd,
+      title,
+      lastActivityAt: maxTimestampMs ?? Math.round(st.mtimeMs),
+      ...(model ? { model } : {}),
+    };
+
+    return {
+      session,
+      directSlugMatch: candidate.directSlugMatch,
+      filePath: candidate.filePath,
+    };
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
+async function statCandidateFileAsync(
+  projectsRoot: string,
+  projectSlug: string,
+  sessionId: string,
+  directSlugMatch: boolean,
+): Promise<RawJsonlCandidate | null> {
+  const projectDir = join(projectsRoot, projectSlug);
+  if (!(await isRealDirectoryAsync(projectDir))) return null;
+
+  const filePath = join(projectDir, `${sessionId}.jsonl`);
+  try {
+    const st = await fs.lstat(filePath);
+    if (st.isSymbolicLink() || !st.isFile() || st.size <= 0) return null;
+    return {
+      sessionId,
+      projectSlug,
+      filePath,
+      mtimeMs: st.mtimeMs,
+      directSlugMatch,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Discover resumable Qoder sessions on disk (compatible with both interactive `qodercli`
+ *  and `qodercli --acp` JSONL transcripts).
+ *  - Supports a targeted `targetId` fast-path (avoids scanning full project directories).
+ *  - Uses bounded parallel filesystem I/O and head/tail slice reads for large JSONL files.
+ *  - Filters BotMux-origin, empty, corrupt, and symlinked transcripts; deduplicates by
+ *    session ID and sorts by `lastActivityAt` descending. */
+export async function discoverQoderSessions(
+  options: DiscoverQoderSessionsOptions = {},
+): Promise<QoderResumableSession[]> {
+  const rawLimit = options.limit !== undefined ? options.limit : DEFAULT_DISCOVER_LIMIT;
+  if (!Number.isFinite(rawLimit)) return [];
+  const effectiveLimit = Math.floor(rawLimit);
+  if (effectiveLimit <= 0) return [];
+
+  const targetId = options.targetId !== undefined ? options.targetId.trim() : undefined;
+  if (options.targetId !== undefined && (!targetId || !isValidQoderSessionId(targetId))) {
+    return [];
+  }
+  if (targetId && options.exclude?.has(targetId)) {
+    return [];
+  }
+
+  const effectiveEnv = options.env ?? process.env;
+  const effectiveConfigDir = resolveEffectiveConfigDir(options.configDir, effectiveEnv);
+  const projectsRoot = join(effectiveConfigDir, 'projects');
+  if (!(await isRealDirectoryAsync(projectsRoot))) return [];
+
+  const requestedCwd = options.workingDir?.trim() || undefined;
+  const directSlugs = requestedCwd
+    ? new Set(projectSlugVariants(requestedCwd, effectiveEnv))
+    : new Set<string>();
+
+  const candidates: RawJsonlCandidate[] = [];
+
+  if (targetId) {
+    // Probe direct workingDir slug(s) first (works even if projectsRoot is execute-only).
+    if (directSlugs.size > 0) {
+      const directHits = await mapWithConcurrency(
+        [...directSlugs],
+        DIR_SCAN_CONCURRENCY,
+        (slug) => statCandidateFileAsync(projectsRoot, slug, targetId, true),
+      );
+      for (const hit of directHits) {
+        if (hit) candidates.push(hit);
+      }
+    }
+
+    // Also stat only `<dir>/<targetId>.jsonl` across remaining project dirs (zero per-project
+    // readdir) so targetId mode stays consistent with full scan on duplicates, collisions, or
+    // corrupt direct-slug files.
+    let projectDirents;
+    try {
+      projectDirents = await fs.readdir(projectsRoot, { withFileTypes: true });
+    } catch {
+      projectDirents = undefined;
+    }
+    if (projectDirents) {
+      const scanSlugs = projectDirents
+        .filter((d) => d.isDirectory() && isValidProjectDirName(d.name) && !directSlugs.has(d.name))
+        .map((d) => d.name);
+
+      const hits = await mapWithConcurrency(
+        scanSlugs,
+        DIR_SCAN_CONCURRENCY,
+        (slug) => statCandidateFileAsync(projectsRoot, slug, targetId, false),
+      );
+      for (const hit of hits) {
+        if (hit) candidates.push(hit);
+      }
+    }
+  } else {
+    let projectDirents;
+    try {
+      projectDirents = await fs.readdir(projectsRoot, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+
+    const validProjects = projectDirents.filter(
+      (d) => d.isDirectory() && isValidProjectDirName(d.name),
+    );
+
+    const perProject = await mapWithConcurrency(
+      validProjects,
+      DIR_SCAN_CONCURRENCY,
+      async (project): Promise<RawJsonlCandidate[]> => {
+        const projectDir = join(projectsRoot, project.name);
+        let fileDirents;
+        try {
+          fileDirents = await fs.readdir(projectDir, { withFileTypes: true });
+        } catch {
+          return [];
+        }
+
+        const jsonlFiles = fileDirents.filter((f) => {
+          // Dirent.isFile() returns false for symlinks and directories.
+          if (!f.isFile() || !f.name.endsWith('.jsonl')) return false;
+          const sid = f.name.slice(0, -'.jsonl'.length);
+          if (!isValidQoderSessionId(sid)) return false;
+          if (options.exclude?.has(sid)) return false;
+          return true;
+        });
+
+        const isDirect = directSlugs.has(project.name);
+        const statted = await mapWithConcurrency(
+          jsonlFiles,
+          FILE_INSPECT_CONCURRENCY,
+          async (f): Promise<RawJsonlCandidate | null> => {
+            const sid = f.name.slice(0, -'.jsonl'.length);
+            const filePath = join(projectDir, f.name);
+            try {
+              const st = await fs.lstat(filePath);
+              if (st.isSymbolicLink() || !st.isFile() || st.size <= 0) return null;
+              return {
+                sessionId: sid,
+                projectSlug: project.name,
+                filePath,
+                mtimeMs: st.mtimeMs,
+                directSlugMatch: isDirect,
+              };
+            } catch {
+              return null;
+            }
+          },
+        );
+        return statted.filter((c): c is RawJsonlCandidate => c !== null);
+      },
+    );
+
+    for (const group of perProject) {
+      for (const item of group) candidates.push(item);
+    }
+  }
+
+  if (candidates.length === 0) return [];
+
+  // Prioritize direct workingDir slug matches (when filtering) and newest mtime.
+  candidates.sort((a, b) => {
+    if (requestedCwd && a.directSlugMatch !== b.directSlugMatch) {
+      return a.directSlugMatch ? -1 : 1;
+    }
+    return (
+      b.mtimeMs - a.mtimeMs
+      || (a.filePath < b.filePath ? -1 : a.filePath > b.filePath ? 1 : 0)
+    );
+  });
+
+  // Bound the number of files inspected in listing mode to keep discovery fast on large hosts.
+  const inspectBudget = targetId
+    ? candidates.length
+    : Math.min(candidates.length, Math.max(effectiveLimit * 10, 200));
+  const toInspect = candidates.slice(0, inspectBudget);
+
+  const inspected = await mapWithConcurrency(
+    toInspect,
+    FILE_INSPECT_CONCURRENCY,
+    (candidate) => inspectQoderJsonlCandidate(candidate, requestedCwd, effectiveEnv),
+  );
+
+  // Deduplicate by sessionId, keeping the freshest (or direct-slug-matching) entry.
+  const bySessionId = new Map<string, ParsedQoderTranscript>();
+  for (const item of inspected) {
+    if (!item) continue;
+    const prev = bySessionId.get(item.session.cliSessionId);
+    if (!prev) {
+      bySessionId.set(item.session.cliSessionId, item);
+      continue;
+    }
+    const replace =
+      item.session.lastActivityAt > prev.session.lastActivityAt
+      || (item.session.lastActivityAt === prev.session.lastActivityAt && (
+        (item.directSlugMatch && !prev.directSlugMatch)
+        || (item.directSlugMatch === prev.directSlugMatch && item.filePath < prev.filePath)
+      ));
+    if (replace) {
+      bySessionId.set(item.session.cliSessionId, item);
+    }
+  }
+
+  return [...bySessionId.values()]
+    .map((entry) => entry.session)
+    .sort((a, b) =>
+      b.lastActivityAt - a.lastActivityAt
+      || (a.cliSessionId < b.cliSessionId ? -1 : a.cliSessionId > b.cliSessionId ? 1 : 0))
+    .slice(0, effectiveLimit);
+}

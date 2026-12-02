@@ -6058,7 +6058,7 @@ export async function handleCommand(
         // one snapshot; we cache it (by root message id) so the V2 picker's
         // search / page re-renders don't re-shell-out to tmux each click.
         const { collectAdoptCandidates, cacheAdoptCandidates } = await import('../services/adopt-picker.js');
-        const adoptBotEnv = botCliId === 'atomcode'
+        const adoptBotEnv = (botCliId === 'atomcode' || botCliId === 'qodercli')
           ? resolveAtomcodeAdoptEnv(process.env, botCfgForAdopt, ds?.session)
           : undefined;
         const candidates = await collectAdoptCandidates(
@@ -6120,11 +6120,10 @@ export async function handleCommand(
             || (botCliId === 'atomcode' && r.cliSessionId === `acp-${directTarget}`));
           // The listing above is capped at ADOPT_RESUME_LIMIT for the picker/card
           // budget, but an explicit `/adopt <id>` is a precise lookup: a target
-          // older than the first page must still be importable. Re-query the
-          // AtomCode adapter with the exact id; it narrows its scan to that id
-          // (same managed-id exclusion and origin/cwd validation) instead of a
-          // full unbounded scan.
-          if (!resumeTarget && botCliId === 'atomcode') {
+          // older than the first page must still be importable. Re-query adapters
+          // supporting targetId narrowing with the exact id (same managed-id
+          // exclusion and origin/cwd validation) instead of a full unbounded scan.
+          if (!resumeTarget && (botCliId === 'atomcode' || botCliId === 'qodercli')) {
             const precise = await discoverResumableSessionsForBot(
               botCliId,
               botCfgForAdopt?.cliPathOverride,
@@ -6139,7 +6138,7 @@ export async function handleCommand(
             );
             resumeTarget = precise.find(r =>
               r.cliSessionId === directTarget
-              || r.cliSessionId === `acp-${directTarget}`);
+              || (botCliId === 'atomcode' && r.cliSessionId === `acp-${directTarget}`));
           }
           if (resumeTarget) {
             if (ds) await startResumeImportSession(resumeTarget, ds, deps, larkAppId);
