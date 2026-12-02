@@ -230,8 +230,15 @@ describe('headless command waits over daemon HTTP', () => {
 
   it('fails immediately on a malformed response instead of polling until deadline', async () => {
     mode = 'invalid';
-    expect(await invoke('wait')).toMatchObject({ code: 1, result: { ok: false } });
+    const outcome = await invoke('wait');
+    expect(outcome).toMatchObject({ code: 1, result: { ok: false } });
     expect(lookups).toBe(1);
+    // The `!latest.ok` return is a fast-fail on a deterministic shape error;
+    // without it the loop polls until the 1s deadline, which the count
+    // assertion alone cannot distinguish (the deadline path also observes one
+    // request when the sleep lands on the deadline). The elapsed bound is the
+    // discriminating assertion.
+    expect(outcome.elapsed).toBeLessThan(750);
   });
 });
 
