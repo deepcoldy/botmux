@@ -72,13 +72,15 @@ function harness() {
   const worker = {};
   const ds = { worker, workerGeneration: WORKER_GENERATION, session, larkAppId: APP_ID };
   const ownsLifecycleMutation = vi.fn(() => true);
-  const handle = loadWorkerPoolMessageHandlers(['local_process_attestation'], {
+  const nativeStatusRelayProcessRetired = vi.fn(() => false);
+  const handle = loadWorkerPoolMessageHandlers(['local_process_attestation', 'persistent_backend_target'], {
     ds,
     worker,
     workerGeneration: WORKER_GENERATION,
     effectiveCliId: 'claude-code',
     ownsLifecycleMutation,
     nativeStatusRelayWitnessMatchesTarget,
+    nativeStatusRelayProcessRetired,
     sessionStore: store,
     logger: { warn: vi.fn() },
     scheduleActiveRuntimePatch: vi.fn(),
@@ -93,7 +95,7 @@ function harness() {
     cliSpawnGeneration: 1,
     ...fields,
   });
-  return { attest, ds, ownsLifecycleMutation };
+  return { attest, ds, handle, ownsLifecycleMutation, nativeStatusRelayProcessRetired };
 }
 
 describe.skipIf(typeof process.getuid !== 'function')('daemon native program-status relay checkpoint', () => {
@@ -141,6 +143,22 @@ describe.skipIf(typeof process.getuid !== 'function')('daemon native program-sta
   it('rejects checkpoint writes from non-owner processes', () => {
     store.init(APP_ID, { owner: false });
     expect(store.recordNativeStatusRelayWitness(session, WORKER_GENERATION, witness)).toBe(false);
+    expect(store.getSessionFresh(session.sessionId)?.nativeStatusRelayWitness).toBeUndefined();
+  });
+
+  it('preserves the exact route until an authorized Worker replaces the retired relay checkpoint', () => {
+    const { attest, handle, nativeStatusRelayProcessRetired } = harness();
+    attest({ nativeStatusRelayWitness: witness });
+    const oldRoute = session.persistentBackendTarget!;
+    const target = { backendType: 'tmux' as const, sessionName: oldRoute.sessionName, socketName: 'botmux' };
+    handle({ type: 'persistent_backend_target', target });
+    handle({ type: 'persistent_backend_target', target, retiredNativeStatusRelayNonce: witness.relay.launchNonceDigest });
+    expect(store.getSessionFresh(session.sessionId)?.persistentBackendTarget).toEqual(oldRoute);
+    nativeStatusRelayProcessRetired.mockReturnValue(true);
+    handle({ type: 'persistent_backend_target', target, retiredNativeStatusRelayNonce: '0'.repeat(64) });
+    expect(store.getSessionFresh(session.sessionId)?.nativeStatusRelayWitness).toEqual(witness);
+    handle({ type: 'persistent_backend_target', target, retiredNativeStatusRelayNonce: witness.relay.launchNonceDigest });
+    expect(store.getSessionFresh(session.sessionId)?.persistentBackendTarget).toEqual(target);
     expect(store.getSessionFresh(session.sessionId)?.nativeStatusRelayWitness).toBeUndefined();
   });
 

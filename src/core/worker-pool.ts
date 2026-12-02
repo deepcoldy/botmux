@@ -180,7 +180,7 @@ import { coalesceMarginalAdmissionRetry } from './admission-reclaim.js';
 import { reclaimIdleWorkersForAdmissionAfterTurnDrain, unsettledReplyHoldUntil } from './idle-worker-sweeper.js';
 import { createWorkerStderrRing, WORKER_ERROR_MARKER, type WorkerStderrRing } from './worker-stderr-ring.js';
 import * as sessionStore from '../services/session-store.js';
-import { nativeStatusRelayWitnessMatchesTarget } from './native-status-relay-witness.js';
+import { nativeStatusRelayProcessRetired, nativeStatusRelayWitnessMatchesTarget } from './native-status-relay-witness.js';
 import * as asyncTriggerStore from '../services/async-trigger-store.js';
 import { noteProjectAssociationChanged, markProjectImportPending } from './project-session-association-events.js';
 import { recordTurnInputCommit } from '../services/idempotency-store.js';
@@ -27298,6 +27298,22 @@ function setupWorkerHandlers(
         break;
       }
       case 'persistent_backend_target': {
+        const prior = ds.session.nativeStatusRelayWitness;
+        if (msg.retiredNativeStatusRelayNonce !== undefined && prior) {
+          if (!ownsLifecycleMutation() || ds.workerGeneration !== workerGeneration
+            || prior.relay.launchNonceDigest !== msg.retiredNativeStatusRelayNonce || !nativeStatusRelayProcessRetired(prior)
+            || !sessionStore.replaceRetiredNativeStatusRelayTarget(ds.session, workerGeneration, msg.retiredNativeStatusRelayNonce, msg.target)) {
+            logger.warn(`[${t}] Refusing to replace an unretired native tmux relay route`);
+          }
+          break;
+        }
+        if (prior && effectiveCliId === 'claude-code' && ds.session.backendType === 'tmux'
+          && !nativeStatusRelayWitnessMatchesTarget(prior, {
+            larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, target: msg.target,
+          })) {
+          logger.warn(`[${t}] Refusing to move a checkpointed native tmux route without retirement`);
+          break;
+        }
         ds.session.persistentBackendTarget = msg.target;
         sessionStore.updateSession(ds.session);
         break;

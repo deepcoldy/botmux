@@ -900,6 +900,7 @@ import { programStatusRelayLaunch, type ProgramStatusRelayLaunchReceipt } from '
 import { nativeStatusRelayAvailable } from './core/native-program-status-relay.js';
 import {
   captureNativeStatusRelayWitness,
+  nativeStatusRelayProcessRetired,
   nativeStatusRelayWitnessMatchesTarget,
   nativeStatusRelayWitnessStillLive,
   verifyNativeStatusRelayWitness,
@@ -44571,12 +44572,27 @@ async function spawnCliBody(
   // missing agent and close/cold-resume instead of leaking an untracked pane.
   const pinnedNativeRelay = willReattachPersistent && selectedBackend.persistentBackendTarget === nativeRelayOwner.target
     ? verifiedNativeRelayReattach : undefined;
+  let retiredNativeStatusRelayNonce: string | undefined;
   if (pinnedNativeRelay) {
     if (!verifyNativeStatusRelayWitness(pinnedNativeRelay, nativeRelayOwner)) {
       throw new Error('The recorded native tmux pane changed before reattachment');
     }
-  } else if (verifiedNativeRelayReattach && deferredNativeRelayOwnership?.generation === spawnGeneration) {
-    deferredNativeRelayOwnership = undefined;
+  } else if (!willReattachPersistent && effectiveBackendType === 'tmux' && cfg.cliId === 'claude-code') {
+    const prior = cfg.nativeStatusRelayWitness;
+    if (prior && nativeStatusRelayWitnessMatchesTarget(prior, nativeRelayOwner)) {
+      if (TmuxBackend.probeSessionAtSocket(prior.route.sessionName, prior.route.socketPath) !== 'missing'
+        || !nativeStatusRelayProcessRetired(prior)) {
+        throw new Error('Could not confirm retirement of the previous native tmux pane');
+      }
+      retiredNativeStatusRelayNonce = prior.relay.launchNonceDigest;
+      delete cfg.nativeStatusRelayWitness;
+      if (lastInitConfig?.nativeStatusRelayWitness?.relay.launchNonceDigest === retiredNativeStatusRelayNonce) {
+        delete lastInitConfig.nativeStatusRelayWitness;
+      }
+    }
+    if (verifiedNativeRelayReattach && deferredNativeRelayOwnership?.generation === spawnGeneration) {
+      deferredNativeRelayOwnership = undefined;
+    }
   }
   cfg.persistentBackendTarget = selectedBackend.persistentBackendTarget;
   if (lastInitConfig) {
@@ -44585,6 +44601,7 @@ async function spawnCliBody(
   send({
     type: 'persistent_backend_target',
     target: selectedBackend.persistentBackendTarget,
+    ...(retiredNativeStatusRelayNonce ? { retiredNativeStatusRelayNonce } : {}),
   });
 
   // Mandatory credential-only confinement is the OUTERMOST launch wrapper so
@@ -45946,6 +45963,10 @@ async function spawnCliBody(
       if (readProcessStartIdentity(resolved.pid) !== payloadBirth) {
         relayOwnership.payloadPid = undefined;
         return false;
+      }
+      if (witness) {
+        cfg.nativeStatusRelayWitness = witness;
+        if (lastInitConfig?.sessionId === cfg.sessionId) lastInitConfig.nativeStatusRelayWitness = witness;
       }
       (backend as TmuxBackend | PtyBackend | ZellijBackend | ZmxBackend).cliCwd = cfg.workingDir;
       writeStartupPidMarker(resolved.pid);

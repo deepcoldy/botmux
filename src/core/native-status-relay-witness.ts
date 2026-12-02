@@ -146,6 +146,22 @@ export function nativeStatusRelayWitnessStillLive(witness: NativeStatusRelayWitn
     && !isLinuxZombie(witness.route.serverPid) && !isLinuxZombie(witness.relay.pid);
 }
 
+/** A negative read alone cannot retire an observation. Prove that the relay's
+ * incarnation has ended before allowing another launch to supersede it. */
+export function nativeStatusRelayProcessRetired(witness: NativeStatusRelayWitness): boolean {
+  const bootId = readLinuxBootIdentity();
+  if (!bootId) return false;
+  if (bootId !== witness.bootId) return true;
+  const birth = readProcessStartIdentity(witness.relay.pid);
+  if (birth) return birth !== witness.relay.startTicks || isLinuxZombie(witness.relay.pid);
+  try {
+    process.kill(witness.relay.pid, 0);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ESRCH';
+  }
+  return false;
+}
+
 /** Re-prove a persisted route and mapped image before adopting it. */
 export function verifyNativeStatusRelayWitness(
   witness: unknown,

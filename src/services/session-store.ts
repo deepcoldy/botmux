@@ -3135,6 +3135,41 @@ export function recordNativeStatusRelayWitness(
   return true;
 }
 
+/** Change the route and retire its previous proof in one owned row write. */
+export function replaceRetiredNativeStatusRelayTarget(
+  session: Session,
+  workerGeneration: number,
+  launchNonceDigest: string,
+  target: Session['persistentBackendTarget'],
+): boolean {
+  if (!sqliteBootstrapAllowed || !currentAppId || target?.backendType !== 'tmux') return false;
+  loadForWrite();
+  const db = ownStore;
+  const hit = db?.selectRow.get(session.sessionId) as { row: string } | undefined;
+  if (!db || !hit) return false;
+  const durable = JSON.parse(hit.row) as Session;
+  const prior = durable.nativeStatusRelayWitness;
+  if (durable.status !== 'active' || durable.adoptedFrom || durable.workerGeneration !== workerGeneration
+    || durable.backendType !== 'tmux' || durable.cliId !== 'claude-code'
+    || (durable.larkAppId !== undefined && durable.larkAppId !== currentAppId)
+    || !nativeStatusRelayWitnessMatchesTarget(prior, {
+      larkAppId: currentAppId, sessionId: durable.sessionId, target: durable.persistentBackendTarget,
+    }) || prior.relay.launchNonceDigest !== launchNonceDigest || target.sessionName !== prior.route.sessionName) return false;
+
+  delete durable.nativeStatusRelayWitness;
+  durable.persistentBackendTarget = target;
+  const result = db.updateExact.run(sessionStatusText(durable), JSON.stringify(durable), session.sessionId, hit.row);
+  if (Number(result.changes) !== 1) return false;
+  delete session.nativeStatusRelayWitness;
+  session.persistentBackendTarget = structuredClone(target);
+  const cached = sessions.get(session.sessionId);
+  if (cached && cached !== session) {
+    delete cached.nativeStatusRelayWitness;
+    cached.persistentBackendTarget = structuredClone(target);
+  }
+  return true;
+}
+
 /** Exact task authority mutation; ordinary metadata updates cannot write it. */
 export function updateDeploymentContinuation(
   session: Session,

@@ -3016,7 +3016,7 @@ export type WorkerToDaemonBase =
       turnId?: string;
       dispatchAttempt?: number;
     }
-  | { type: 'persistent_backend_target'; target?: PersistentBackendTarget }
+  | { type: 'persistent_backend_target'; target?: PersistentBackendTarget; retiredNativeStatusRelayNonce?: string }
   /** The exact inbound turn is now durably owned by this worker generation's
    * CLI input queue. The daemon persists a root-bound receipt only after this
    * acknowledgement; IPC arrival alone is not acceptance. */
