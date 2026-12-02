@@ -3901,7 +3901,7 @@ export async function handleCommand(
             // 被 @ 回执的来源记录挂在交给 forkWorker 的同一 turnId 上（turn_terminal 带回的就是它）；
             // raw 冷启动的 turnId 不经 forkWorker，而是在 prompt_ready 随 raw_input 下发，这里不记。
             if (!emptyStart && !pendingRawInput && pendingTurnId) {
-              recordTurnExplicitMention(current, pendingTurnId, messageMentionsBot(
+              recordTurnExplicitMention(current, pendingTurnId, current.pendingInlineMention === true || messageMentionsBot(
                 { mentions: current.pendingMentions },
                 current.larkAppId,
                 selfBot.botOpenId,
@@ -3936,6 +3936,7 @@ export async function handleCommand(
             current.pendingGroupJoinContext = undefined;
             current.pendingTrustedCaller = undefined;
             current.pendingAttachments = undefined;
+            current.pendingInlineMention = undefined;
             current.pendingMentions = undefined;
             current.pendingSubstituteTrigger = undefined;
             current.pendingSender = undefined;

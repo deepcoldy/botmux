@@ -101,7 +101,7 @@ import { backendSupportsWebTerminal } from '../adapters/backend/capabilities.js'
 import { normalizeRemoteRunnerBackendState } from '../adapters/backend/remote-runner-protocol.js';
 import { sandboxEnabled } from '../adapters/backend/sandbox.js';
 import { codexRpcEligible } from '../codex-rpc-lifecycle.js';
-import type { AcceptedCommandInput, ChatContext, CliTurnPayload, CodexAppAdditionalContextEntry, CodexAppTurnInput, LarkAttachment, LarkMention, ScheduledTask, Session, SubstituteTrigger } from '../types.js';
+import type { AcceptedCommandInput, ChatContext, CliTurnPayload, CodexAppAdditionalContextEntry, CodexAppTurnInput, LarkAttachment, LarkMention, ScheduledTask, Session, SubstituteTrigger, TrustedCaller } from '../types.js';
 import { reconcileClosedSessionTurns } from '../services/session-turns.js';
 import { trustedCallerForScheduledTask } from './scheduled-turn-provenance.js';
 import { scheduledTaskRunAs } from './schedule-run-as.js';
@@ -320,7 +320,7 @@ async function resumeRestoredPendingRepoSetup(
     );
     rememberLastCliInput(ds, setup.prompt, input, setup.turnId);
     if (setup.turnId) {
-      recordTurnExplicitMention(ds, setup.turnId, messageMentionsBot(
+      recordTurnExplicitMention(ds, setup.turnId, ds.pendingInlineMention === true || messageMentionsBot(
         { mentions: ds.pendingMentions },
         ds.larkAppId,
         bot.botOpenId,
@@ -1536,7 +1536,7 @@ function buildCompactTraexRoutingHints(
   const compact = en
     ? [
         'Lark session: terminal output is invisible; reply with the shell command `botmux send`.',
-        'For multiline text use quoted heredoc/stdin or UTF-8 `--content-file`; never pass literal \\n or JSON-escaped text. Attach with `--images`, `--files`, or `--videos` plus `--video-covers`.',
+        "For multiline text or any body containing backticks/`$` (even single-line), use quoted heredoc (`<<'EOF'`)/stdin or UTF-8 `--content-file` (never put backticks/`$` inside double quotes, never pass literal \\n or JSON-escaped text). Attach with `--images`, `--files`, or `--videos` plus `--video-covers`.",
         "Example:\n```bash\nbotmux send <<'EOF'\nline 1\nline 2\nEOF\n```",
         'Helpers: `botmux history`; `botmux quoted <message_id>` only when the prompt says a message was quoted; `botmux bots list`.',
         'Every `botmux send` must choose exactly one: `--mention <open_id:name>`, `--mention-back`, or `--no-mention`; collaboration with another bot requires `--mention`.',
@@ -1544,7 +1544,7 @@ function buildCompactTraexRoutingHints(
       ]
     : [
         '飞书会话中终端输出用户不可见；回复用 shell 命令 `botmux send`。',
-        '多行正文用 quoted heredoc/stdin 或 UTF-8 `--content-file`，不得传字面量 `\\n` 或 JSON 转义文本；附件用 `--images`/`--files`/`--videos` 及 `--video-covers`。',
+        "多行或含反引号/`$` 的正文（哪怕只有一行）用单引号 heredoc（`<<'EOF'`）/stdin 或 UTF-8 `--content-file`，禁止把反引号/`$` 放进双引号参数，不得传字面量 `\\n` 或 JSON 转义文本；附件用 `--images`/`--files`/`--videos` 及 `--video-covers`。",
         "示例：\n```bash\nbotmux send <<'EOF'\n第一行\n第二行\nEOF\n```",
         '辅助：`botmux history`；仅在 prompt 提示引用时用 `botmux quoted <message_id>`；查群内 bot 用 `botmux bots list`。',
         '每次 `botmux send` 必须三选一：`--mention <open_id:名字>` / `--mention-back` / `--no-mention`；与其他 bot 协作必须 `--mention`。',
@@ -6429,6 +6429,12 @@ export interface OwnerBatchTurnInput {
    * 不发横幅、不看群回复模式，落点就是这个话题——会话里的 botmux send 默认回到这个话题。
    */
   threadRootId?: string;
+  /** self-continue 的精确已认证身份。提供时不得再从 openId 重建 senderType/source。 */
+  trustedCaller?: TrustedCaller;
+  /** self-continue 必须等待当前轮 terminal，禁止 type-ahead / steer / 合并进活动轮。 */
+  queueAfterActiveTurn?: true;
+  /** 受管自续跑只允许进入这个已认证会话；缺失或其他 sessionId 必须 fail closed。 */
+  expectedSessionId?: string;
 }
 
 /**
@@ -6448,6 +6454,8 @@ export async function deliverOwnerBatchTurn(
   refreshCliVersion: RefreshCliVersion,
   runtime?: {
     prepareTurnIdentity?: (session: DaemonSession, turnId: string) => void | Promise<void>;
+    /** 在 session key 锁内同步重验自续跑准入；最终发送前不得引入任何 microtask 间隔。 */
+    assertTurnAdmission?: (session: DaemonSession) => void;
   },
 ): Promise<{ sessionId: string; created: boolean }> {
   const bot = getAllBots().find(b => b.config.larkAppId === input.larkAppId);
@@ -6525,18 +6533,27 @@ export async function deliverOwnerBatchTurn(
   const anchor = threadRootId ?? (opensIndependentTopic ? bannerId! : chatId);
   const sharedRootFor = (id: string | undefined): string | undefined =>
     !threadRootId && !opensIndependentTopic && id && chatMode === 'group' && regularGroupMode === 'shared' ? id : undefined;
-  const trustedCaller: CliTurnPayload['trustedCaller'] = input.ownerOpenId
-    ? { requestUserOpenId: input.ownerOpenId, requestLarkAppId: larkAppId, senderType: 'user' }
-    : undefined;
-  const sender: ResolvedSender | undefined = input.ownerOpenId
-    ? { openId: input.ownerOpenId, type: 'user', ...(input.ownerName ? { name: input.ownerName } : {}) }
-    : undefined;
+  const trustedCaller: CliTurnPayload['trustedCaller'] = input.trustedCaller
+    ? structuredClone(input.trustedCaller)
+    : input.ownerOpenId
+      ? { requestUserOpenId: input.ownerOpenId, requestLarkAppId: larkAppId, senderType: 'user' }
+      : undefined;
+  const senderOpenId = input.trustedCaller?.requestUserOpenId ?? input.ownerOpenId;
+  const sender: ResolvedSender | undefined = senderOpenId && (!input.trustedCaller || input.trustedCaller.senderType === 'user')
+    ? { openId: senderOpenId, type: 'user', ...(input.ownerName ? { name: input.ownerName } : {}) }
+    : senderOpenId && input.trustedCaller?.senderType === 'bot'
+      ? { openId: senderOpenId, type: 'bot', ...(input.ownerName ? { name: input.ownerName } : {}) }
+      : undefined;
 
   refreshCliVersion(bot.config);
   const key = sessionKey(anchor, larkAppId);
   return withActiveSessionKeyLock(activeSessions, key, async () => {
     const existing = activeSessions.get(key);
+    if (input.expectedSessionId && existing?.session.sessionId !== input.expectedSessionId) {
+      throw new Error('self_continue_session_changed');
+    }
     if (existing) {
+      runtime?.assertTurnAdmission?.(existing);
       const reservedState = existing.pendingRepo
         ? 'pending_repo'
         : existing.pendingRepoCommitInFlight
@@ -6560,10 +6577,12 @@ export async function deliverOwnerBatchTurn(
         }
         // 开场检查过了才发横幅（shared 模式用它做这一回合的回复根）。
         const sharedTopicRootId = sharedRootFor(await postBanner());
+        // prepareTurnIdentity / banner 都可能 await；真正构造并注入输入前再次重验。
+        runtime?.assertTurnAdmission?.(existing);
         // 批次就是 owner 刚点的提交：按真人入站同口径刷新人活动钟，并清掉管家的决策举手
         // （否则 Dashboard「需要你」常亮，且空闲自动关闭会一直跳过这个会话）。
         if (!input.silent) {
-          markSessionActivity(existing, Date.now(), { human: !!input.ownerOpenId });
+          markSessionActivity(existing, Date.now(), { human: !!senderOpenId });
           clearAgentAttention(existing);
         }
         ensureSessionWhiteboard(existing);
@@ -6587,11 +6606,22 @@ export async function deliverOwnerBatchTurn(
           trustedCaller,
           ...(input.silent ? { omitReminder: true } : {}),
         });
-        rememberLastCliInput(existing, input.prompt, payload, turnId);
+        // 既有看板/群秘书路径保持原顺序。self-continue 只在明确接受后记录 last-input；
+        // 接受后的持久化收尾失败不得再翻译成允许同键重投的错误。
+        if (!input.expectedSessionId) rememberLastCliInput(existing, input.prompt, payload, turnId);
+        const noteAcceptedSelfContinue = (): void => {
+          if (!input.expectedSessionId) return;
+          try { rememberLastCliInput(existing, input.prompt, payload, turnId); }
+          catch (error) { logger.warn(`[self-continue] accepted turn ${turnId} but failed to persist last-input: ${String(error)}`); }
+        };
         if (input.silent) armSilentScheduledTurn(existing, turnId);
         if (existing.worker && !existing.worker.killed) {
           try {
-            if (sendWorkerInput(existing, payload, turnId, trustedCaller ? { trustedCaller } : {})) {
+            if (sendWorkerInput(existing, payload, turnId, {
+              ...(trustedCaller ? { trustedCaller } : {}),
+              ...(input.queueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
+            })) {
+              noteAcceptedSelfContinue();
               logger.info(`[decision-board] Batch turn ${turnId} injected into steward session ${existing.session.sessionId}`);
               return { sessionId: existing.session.sessionId, created: false };
             }
@@ -6604,11 +6634,17 @@ export async function deliverOwnerBatchTurn(
           throw new Error(`steward session ${existing.session.sessionId} is no longer active`);
         }
         try {
-          forkWorker(existing, payload, { resume: existing.hasHistory, turnId });
+          const accepted = forkWorker(existing, payload, {
+            resume: existing.hasHistory,
+            turnId,
+            ...(input.queueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
+          });
+          if (input.expectedSessionId && !accepted) throw new Error('self_continue_delivery_refused');
         } catch (err) {
           if (input.silent) disarmSilentScheduledTurn(existing, turnId);
           throw err;
         }
+        noteAcceptedSelfContinue();
         logger.info(`[decision-board] Batch turn ${turnId} cold-resumed steward session ${existing.session.sessionId}`);
         return { sessionId: existing.session.sessionId, created: false };
       }
@@ -6625,11 +6661,12 @@ export async function deliverOwnerBatchTurn(
     const now = Date.now();
     session.larkAppId = larkAppId;
     session.scope = runtimeScope;
-    if (input.ownerOpenId) {
-      session.ownerOpenId = input.ownerOpenId;
+    if (senderOpenId || input.trustedCaller?.requestUserUnionId) {
+      if (senderOpenId) session.ownerOpenId = senderOpenId;
+      if (input.trustedCaller?.requestUserUnionId) session.ownerUnionId = input.trustedCaller.requestUserUnionId;
       // 批次按 owner 本人的消息投递，新人活动钟与真人开话题同口径（follow-active 据此落点）。
       // 静默回合不是真人消息，不刷人活动钟。
-      if (!input.silent) stampHumanActivity(session, now);
+      if (!input.silent && sender?.type === 'user') stampHumanActivity(session, now);
     }
     session.lastMessageAt = new Date(now).toISOString();
     sessionStore.updateSession(session);
@@ -7075,6 +7112,7 @@ async function forkOrShowRepoCard(
     ds.pendingGroupJoinContext = undefined;
     ds.pendingTrustedCaller = undefined;
     ds.pendingAttachments = undefined;
+    ds.pendingInlineMention = undefined;
     ds.pendingMentions = undefined;
     ds.pendingSender = undefined;
     ds.pendingFollowUps = undefined;

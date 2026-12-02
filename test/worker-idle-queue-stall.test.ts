@@ -13,6 +13,9 @@ import { programStatusBlockHoldsTypeAhead } from '../src/core/program-status-gat
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { AsyncSerialQueue } from '../src/utils/async-serial-queue.js';
 import { runAdoptQueuedWriteSequence } from '../src/services/adopt-input-sequence.js';
+import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
+import { CodexRunnerFreshnessInputQueue } from '../src/services/codex-runner-freshness.js';
+import { loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 
 function harness(cliId = 'codex') {
   const caller = { requestUserOpenId: 'owner', requestLarkAppId: 'app', senderType: 'user' as const };
@@ -77,6 +80,36 @@ function harness(cliId = 'codex') {
 }
 
 describe('scheduled queue heads do not swallow human input', () => {
+  it('retains raw commands and their bundled follow-up until a full runtime grant redrives the queue', async () => {
+    const h = harness();
+    const scope = new WorkerSessionEventScope({ appId: 'app', sessionId: 'session' }, { workerId: 'worker', generation: 1 });
+    const binding = scope.beginRuntime(); const runtime = { runtimeId: 'runtime', epoch: 1 };
+    let freshness: any;
+    const queue = new CodexRunnerFreshnessInputQueue<any, any>(() => freshness, value => { freshness = value; });
+    Object.assign(h, { workerSessionEventScope: scope, freshnessInputQueue: queue,
+      pendingMessages: queue.normal, pendingRawInputs: queue.raw, currentBotmuxTurnId: undefined,
+      hasPendingInputForFlush: () => queue.normal.length > 0 || queue.raw.length > 0,
+      restoredObserverGrantWait: { decide: () => false }, deliverRawInput: vi.fn() });
+    h.activeTurnAuthority.clear();
+    const assign = loadWorkerMessageHandler('runtime_contract_assigned', h);
+    const raw = loadWorkerMessageHandler('raw_input', h);
+    await assign({ type: 'runtime_contract_assigned', bindingId: binding.bindingId, runtime, mayExecute: true, physicalOnly: true });
+    const first = { type: 'raw_input', content: '/status', turnId: 'first', followUpContent: 'follow-up', followUpTurnId: 'follow-up' };
+    const second = { type: 'raw_input', content: '/help', turnId: 'second' };
+    await raw(first); await raw(second);
+    await h.flushPending();
+    expect(queue.raw).toEqual([first, second]);
+    expect(h.deliverRawInput).not.toHaveBeenCalled();
+    await assign({ type: 'runtime_contract_assigned', bindingId: binding.bindingId, runtime, mayExecute: true });
+    expect(h.deliverRawInput.mock.calls.map((call: any[]) => call[0])).toEqual([first]);
+    expect(queue.raw).toEqual([second]);
+    await h.flushPending();
+    expect(h.deliverRawInput.mock.calls.map((call: any[]) => call[0])).toEqual([first, second]);
+    expect(queue.raw).toEqual([]);
+    await assign({ type: 'runtime_contract_assigned', bindingId: binding.bindingId, runtime, mayExecute: true });
+    expect(h.deliverRawInput).toHaveBeenCalledTimes(2);
+  });
+
   it.each(['codex', 'claude-code'])('admits the controlling human past a blocked %s schedule, retaining authority and schedule', async cli => {
     const h = harness(cli);
     const oldAuthority = h.activeTurnAuthority.snapshot();
@@ -494,6 +527,7 @@ describe('scheduled queue heads do not swallow human input', () => {
       workerSessionEventScope: {
         canSubmit: (tid: string) => tid !== 'om_h1_drop',
         enterTurn: () => {},
+        currentBinding: () => undefined,
       },
       cliAdapter: {
         id: 'claude-code',
