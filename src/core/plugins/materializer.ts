@@ -81,6 +81,9 @@ export function materializePlugin(pluginId: string): PluginMaterializedFile {
   if (record.contributions?.webhooks) {
     materialized.webhooks = record.contributions.webhooks;
   }
+  if (record.contributions?.imUserBridge) {
+    materialized.imUserBridge = record.contributions.imUserBridge;
+  }
   writeMaterialized(materialized);
   return materialized;
 }

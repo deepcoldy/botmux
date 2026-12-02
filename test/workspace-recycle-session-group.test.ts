@@ -159,7 +159,7 @@ it('/resume evicts a live codex-pool command placeholder at the anchor, restores
     body: {
       sessionId: real.sessionId,
       patch: {
-        status: 'active', closedAt: null,
+        status: 'active', closedAt: null, restoreFailed: null,
         queuedActivationPending: null, queuedActivationTailCount: null,
       },
     },
