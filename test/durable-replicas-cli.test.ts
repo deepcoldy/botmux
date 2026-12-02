@@ -6,6 +6,7 @@ import {
   isReplicasTimeoutResult,
   parseDurableReplicasArgs,
   runDurableReplicasCommand,
+  teardownReplicasRuntime,
 } from '../src/cli/durable-replicas.js';
 
 describe('botmux replicas CLI', () => {
@@ -347,6 +348,99 @@ describe('botmux replicas CLI', () => {
     expect(isReplicasTimeoutResult(timeout('replica_control_occupied'))).toBe(false);
     expect(isReplicasTimeoutResult({ exitCode: 0, output: '', data: { ok: true } })).toBe(false);
     expect(isReplicasTimeoutResult({ exitCode: 1, output: '', data: null })).toBe(false);
+  });
+
+  it('tears down the runtime with terminate on timeout results and close otherwise', async () => {
+    const calls: string[] = [];
+    const fakeRuntime = {
+      close: async () => { calls.push('close'); },
+      terminate: () => { calls.push('terminate'); },
+    };
+
+    await teardownReplicasRuntime(
+      fakeRuntime,
+      { exitCode: 1, output: '', data: { ok: false, error: 'drain_timeout' } },
+    );
+    expect(calls).toEqual(['terminate']);
+
+    calls.length = 0;
+    await teardownReplicasRuntime(
+      fakeRuntime,
+      { exitCode: 1, output: '', data: { ok: false, error: 'drain_target_not_registered' } },
+    );
+    expect(calls).toEqual(['terminate']);
+
+    calls.length = 0;
+    await teardownReplicasRuntime(
+      fakeRuntime,
+      { exitCode: 0, output: '', data: { ok: true } },
+    );
+    expect(calls).toEqual(['close']);
+
+    calls.length = 0;
+    await teardownReplicasRuntime(fakeRuntime, undefined);
+    expect(calls).toEqual(['close']);
+
+    const fallbackRuntime = {
+      close: async () => { throw new Error('close failed'); },
+      terminate: () => { calls.push('terminate-fallback'); },
+    };
+    calls.length = 0;
+    await teardownReplicasRuntime(
+      fallbackRuntime,
+      { exitCode: 0, output: '', data: { ok: true } },
+    );
+    expect(calls).toEqual(['terminate-fallback']);
+  });
+
+  it('pins the control-write timeout unknown-outcome fields', async () => {
+    const store = new SqliteDurableCoordinationStore(':memory:');
+    const daemon = createDurableReplicaPoolRegistry({ store, ownerId: 'daemon', ttlMs: 60_000 });
+    await daemon.publishBotNode({
+      replicaId: 'pod-ctrl-slow',
+      larkAppId: 'cli_ctrl',
+      status: 'serving',
+      claimPausedReason: 'none',
+      activeSessions: 1,
+      activeTurns: 0,
+      startedAt: Date.now() - 1_000,
+      appliedControlGeneration: 0,
+    });
+
+    let slowTimer: ReturnType<typeof setTimeout> | undefined;
+    const slowStore = Object.assign(Object.create(Object.getPrototypeOf(store)), store, {
+      acquireSessionLease: async (input: Parameters<typeof store.acquireSessionLease>[0]) => {
+        await new Promise<void>(resolve => {
+          slowTimer = setTimeout(resolve, 2_500);
+          slowTimer.unref?.();
+        });
+        return store.acquireSessionLease(input);
+      },
+    });
+
+    const started = Date.now();
+    const res = await executeDurableReplicasCommand(
+      parseDurableReplicasArgs(['drain', 'pod-ctrl-slow', '--wait', '--timeout', '1', '--poll-ms', '100', '--json']),
+      { store: slowStore },
+    );
+    const elapsedMs = Date.now() - started;
+    if (slowTimer) clearTimeout(slowTimer);
+
+    expect(res.exitCode).toBe(1);
+    const json = JSON.parse(res.output) as {
+      error: string;
+      phase?: string;
+      outcome?: string;
+      verifyWith?: string;
+    };
+    expect(json).toMatchObject({
+      error: 'drain_timeout',
+      phase: 'control_write',
+      outcome: 'unknown',
+      verifyWith: 'botmux replicas list --json',
+    });
+    expect(elapsedMs).toBeLessThan(1_800);
+    await store.close();
   });
 
   it('blocks session-scoped execution and requires primary coordination mode', async () => {

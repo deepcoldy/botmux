@@ -85,8 +85,11 @@ botmux replicas resume <replicaId> [--reason <text>] [--actor <id>] [--json]
 `drain_timeout` 后应先执行 `botmux replicas list --json` 核查目标副本的
 `control` 代次与 `desiredMode`，再决定重试 drain 还是 resume，不要把超时当作
 「没有下发过排空」。超时类结果返回时，CLI 入口会直接 `terminate()` 协调
-provider 子进程（不等 graceful close 的 provider 请求超时），保证进程退出时间
-不超出 `--timeout` 预算；非超时路径仍走 graceful close。
+provider 子进程（不等 graceful close 的 provider 请求超时）。`--timeout`
+约束的是命令的等待阶段：超时清理不再额外等待 graceful provider close；但
+CLI 自身启动、provider 启动与握手发生在 deadline 之外，真实进程总耗时会比
+`--timeout` 多一个固定启动开销（`--timeout 1` 的慢 provider 探针实测约
+1.7–1.8 秒退出）。非超时路径仍走 graceful close。
 
 ## CI/CD 滚动发布示例
 
@@ -110,8 +113,9 @@ botmux replicas resume "$REPLICA_ID" \
 都通过 `raceWithBudget` 施加剩余预算上限——慢的在途 I/O 不会把命令的等待
 拖到 `--timeout` 之外（实测 2.5s 慢快照配合 `--timeout 1` 约 1s 返回）。
 预算竞速不通过 AbortSignal 取消底层 I/O；超时返回后 CLI 硬终止 coordination
-provider（见上「超时不等于变更未发生」），进程随即退出。轮询间隔仍由
-`--poll-ms` 控制，每轮结束按剩余预算 sleep。
+provider（见上「超时不等于变更未发生」），清理不再额外等待 graceful close；
+进程总耗时另含 CLI 启动与 provider 握手开销，不计入 `--timeout` 预算。
+轮询间隔仍由 `--poll-ms` 控制，每轮结束按剩余预算 sleep。
 
 ## Dashboard 面板
 

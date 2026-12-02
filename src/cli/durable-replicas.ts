@@ -462,6 +462,30 @@ export function isReplicasTimeoutResult(result: DurableReplicasExecutionResult):
   return typeof error === 'string' && REPLICAS_TIMEOUT_ERRORS.has(error);
 }
 
+export interface ReplicasRuntimeTeardown {
+  close(): Promise<void>;
+  terminate(): void;
+}
+
+/**
+ * Production teardown seam for the `botmux replicas` entry: called from the
+ * `finally` of runDurableReplicasCommand with the command result. Timeout-class
+ * results may leave raced control-write/snapshot I/O in flight against the
+ * provider, so hard-terminate instead of awaiting a graceful close that could
+ * wait on the provider request timeout outside the --timeout budget. Every other
+ * result closes gracefully, falling back to terminate if close rejects.
+ */
+export async function teardownReplicasRuntime(
+  runtime: ReplicasRuntimeTeardown,
+  result: DurableReplicasExecutionResult | undefined,
+): Promise<void> {
+  if (result && isReplicasTimeoutResult(result)) {
+    runtime.terminate();
+    return;
+  }
+  await runtime.close().catch(() => runtime.terminate());
+}
+
 export async function runDurableReplicasCommand(
   args: readonly string[],
   options?: { isBlockedInSession?: boolean; env?: NodeJS.ProcessEnv },
@@ -483,14 +507,6 @@ export async function runDurableReplicasCommand(
     process.stdout.write(`${result.output}\n`);
     return result.exitCode;
   } finally {
-    if (result && isReplicasTimeoutResult(result)) {
-      // Timeout paths can have detached provider I/O (raced control write or
-      // snapshot). Terminate the provider immediately so process exit stays
-      // within the --timeout budget; graceful close would await the provider
-      // request timeout outside that budget.
-      runtime.terminate();
-    } else {
-      await runtime.close().catch(() => runtime.terminate());
-    }
+    await teardownReplicasRuntime(runtime, result);
   }
 }
