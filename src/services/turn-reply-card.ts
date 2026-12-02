@@ -7,6 +7,7 @@ import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from '../im/lark
 import { omitReplyCardImages } from '../im/lark/md-card.js';
 import { replyWithImageFallback } from '../im/lark/card-image-fallback.js';
 import type { AskResult, PendingAsk } from '../core/ask-types.js';
+import { settledReplyCardProcessAction, type SettledReplyCardProcessAction, type SettledReplyCardProcessMode } from './settled-reply-card-process.js';
 
 export type ReplyCardMode = 'legacy' | 'unified';
 export { supportsUnifiedReplyCardCli } from '../utils/unified-reply-card-cli.js';
@@ -90,6 +91,10 @@ export interface TurnReplyCardRecord extends TurnReplyCardKey {
   /** The turn ended by deliberately sending nothing (worker terminal
    *  outputDisposition `nothing_to_send`), so the card is not a missing answer. */
   silentTurn?: boolean;
+  /** `settledReplyCardProcess` 已处理过这张卡：stripped=执行过程区已去掉，recalled=整张卡已撤回。 */
+  processSettled?: 'stripped' | 'recalled';
+  /** 渲染时不再带「执行过程」区；之后的任何重绘都保持去掉。 */
+  processStripped?: boolean;
   overflowMessageId?: string;
   usage?: import('../im/lark/md-card.js').CardUsageSnapshot;
   /** The CLI's next-input suggestion shown on a completed turn's card. */
@@ -755,6 +760,69 @@ export class TurnReplyCardStore {
         }
         throw error;
       }
+    }, { maxWaitMs: 60_000 });
+  }
+
+  /** 按 `settledReplyCardProcess` 处理一张已结束的卡：strip 重绘成不带执行过程区的版本，
+   * recall 撤回整张卡。资格在锁内重新判定（见 settledReplyCardProcessAction），中途出了
+   * 失败、提问等变化就不动；只重绘、撤回已有的卡，从不新建。撤回失败（超出撤回时限等）
+   * 退化为 strip。返回实际做了什么，没动返回 undefined。 */
+  async settleProcess(key: TurnReplyCardKey, mode: SettledReplyCardProcessMode, io: {
+    beforeEffect(): void | Promise<void>;
+    render(record: TurnReplyCardRecord): string;
+    patch(messageId: string, content: string): Promise<void>;
+    recall(messageId: string): Promise<boolean>;
+    isWithdrawn(error: unknown): boolean;
+    oncall?: boolean;
+  }): Promise<SettledReplyCardProcessAction | undefined> {
+    if (!this.read(key)) return undefined;
+    return withFileLock(this.path(key), async () => {
+      const record = this.read(key);
+      if (!record) return undefined;
+      let action = settledReplyCardProcessAction(record, mode, { oncall: io.oncall });
+      if (!action) return undefined;
+      await io.beforeEffect();
+      const messageId = record.messageId!;
+      const finishLocked = () => {
+        // 这次写入覆盖了此前未确认的重绘：它带的最终答复现在算已送达。
+        if (record.pendingPatch?.final) record.finalDelivered = true;
+        delete record.pendingPatch;
+        delete record.publishPending;
+        delete record.forceRepublish;
+        delete record.recoveryHideFinal;
+        record.updatedAtMs = Date.now();
+        this.write(key, record);
+      };
+      if (action === 'recall') {
+        let recalled = false;
+        try { recalled = await io.recall(messageId); } catch (error) {
+          if (!io.isWithdrawn(error)) throw error;
+          recalled = true;
+        }
+        if (recalled) {
+          record.withdrawn = true;
+          record.processSettled = 'recalled';
+          finishLocked();
+          return 'recall';
+        }
+        action = 'strip';
+      }
+      record.processStripped = true;
+      const card = io.render(record);
+      if (card !== record.lastCard) {
+        try { await io.patch(messageId, card); } catch (error) {
+          if (io.isWithdrawn(error)) {
+            record.withdrawn = true;
+            this.write(key, record);
+            throw new ReplyCardWithdrawnError();
+          }
+          throw error;
+        }
+        record.lastCard = card;
+      }
+      record.processSettled = 'stripped';
+      finishLocked();
+      return 'strip';
     }, { maxWaitMs: 60_000 });
   }
 

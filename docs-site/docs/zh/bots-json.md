@@ -559,6 +559,9 @@ v3.20 起，botmux 自己保存的飞书用户授权按「应用 + 授权人」�
 |------|------|
 | `replyCardMode` | `legacy`（默认）：进度和答复分开发；`unified`：同一轮的进度、工具调用和最终答复都更新在一张卡里。支持未开沙盒的 Claude Code / Codex / Grok / TraeX / Pi / Kimi 普通会话，从下一轮生效 |
 | `replyCardShowTools` | 仅 `unified`：设 `false` 隐藏卡里的工具调用，思考摘要和进度照常显示 |
+| `settledReplyCardProcess` | 仅 `unified`：一轮正常结束后，卡里的「📋 执行过程」区过一段时间自动怎么处理。`keep`（默认）原样保留；`strip` 到点把卡改成不带执行过程区，只留答复和页脚；`recall` 到点撤回整张卡（飞书会留一条「撤回了一条消息」的灰条），**仅当**这一轮的答复已经作为独立消息发出（如 `botmux send --response-kind final`）、或 AI 判断无需回复（`BOTMUX_NOTHING_TO_SEND`，卡上本来就没有答复）时才撤，否则退化为 `strip`。失败、已停止、等待输入、还有待回答的提问、oncall 群里的卡一律不动；进行中的卡不受影响。也可用 `/botconfig set settledReplyCardProcess strip` |
+| `settledReplyCardProcessDelayMs` | 上一项生效前等多久（要整张撤回的卡改用下面的 `settledReplyCardRecallDelayMs`），从轮次结束算起，单位毫秒，默认 `600000`（10 分钟），范围 0 到 7 天。延迟设得很短（几秒以内）时，晚到的下一步提示或答复可能赶上已撤回的卡，建议保持分钟级。守护进程重启后，还没到期的卡按剩余时间补上，已到期不超过 24 小时的立刻处理；到期更久的卡保持原样 |
+| `settledReplyCardRecallDelayMs` | `recall` 要整张撤回的卡（AI 判断无需回复、或答复已作为独立消息发出）单独的延迟，单位毫秒，默认 `10000`（10 秒），范围同上。这类卡留在话题里最容易让人困惑，所以默认比上一项短得多；到点时如果卡里已经有了答复（答复晚到），不会提前收起，改按上一项的延迟处理。撤回走飞书公开的撤回消息接口，会话里会留一行「撤回了一条消息」 |
 | `disableStreamingCard` | `true` 时不发实时终端状态卡。Web 终端照常运行，最终答复照常发送 |
 | `hiddenStreamingCardButtons` | 隐藏实时卡上的按钮，可选 `output`、`terminal`、`writeLink`、`compact`、`stop`、`close`。例如 `["terminal", "writeLink", "close"]`。也可用 `/botconfig set hiddenStreamingCardButtons terminal,close` |
 | `pinStreamingCard` | `true` 时自动置顶当前的实时状态卡，默认关闭。置顶失败不影响其它功能。单个群可以用 `/card pin off` 关掉 |
