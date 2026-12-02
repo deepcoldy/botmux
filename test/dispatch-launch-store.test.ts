@@ -135,7 +135,7 @@ describe('dispatch launch operation store', () => {
 
     const ownerHash = createHash('sha256').update('cli_source').digest('hex');
     const legacyDir = join(dataDir, 'dispatch-launch', 'operations', ownerHash);
-    const topicDir = join(dataDir, 'dispatch-launch', 'topic-start-operations', ownerHash);
+    const topicDir = join(dataDir, 'dispatch-launch', 'operations-v2', ownerHash);
     // A pre-topicStart daemon scans this directory only; it sees the ordinary
     // record and never tries to parse the new payload during rollback.
     expect(readdirSync(legacyDir).filter(name => name.endsWith('.json'))).toEqual([`${ordinary.dispatchId}.json`]);
@@ -150,19 +150,34 @@ describe('dispatch launch operation store', () => {
     }]);
   });
 
-  it('allows a target proof projection but never removes it in a later transition', () => {
+  it('stores target proof only in operations-v2 and never adds or removes it in-place', () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'dispatch-operation-'));
     const store = createDispatchLaunchOperationStore({ dataDir, ownerLarkAppId: 'cli_source' });
-    store.create(operation('preparing'));
+    store.create({ ...operation('preparing'), sourceProofVerified: true });
     const prepared = {
       ...operation('prepared'), sourceProofVerified: true as const, updatedAt: '2026-09-03T10:00:01.000Z',
     };
     store.transition({ dispatchId: DISPATCH_ID, expectedState: 'preparing', next: prepared });
     expect(store.get(DISPATCH_ID)).toMatchObject({ sourceProofVerified: true });
+    const ownerHash = createHash('sha256').update('cli_source').digest('hex');
+    expect(readdirSync(join(dataDir, 'dispatch-launch', 'operations-v2', ownerHash)))
+      .toContain(`${DISPATCH_ID}.json`);
+    expect(readdirSync(join(dataDir, 'dispatch-launch', 'operations', ownerHash)))
+      .not.toContain(`${DISPATCH_ID}.json`);
     expect(() => store.transition({
       dispatchId: DISPATCH_ID, expectedState: 'prepared',
       next: { ...operation('starting'), updatedAt: '2026-09-03T10:00:02.000Z' },
     })).toThrow('transition removed verified source proof');
+
+    const legacyId = `dl_${'d'.repeat(32)}`;
+    store.create({ ...operation('preparing'), dispatchId: legacyId });
+    expect(() => store.transition({
+      dispatchId: legacyId, expectedState: 'preparing',
+      next: {
+        ...operation('prepared'), dispatchId: legacyId,
+        sourceProofVerified: true, updatedAt: '2026-09-03T10:00:02.000Z',
+      },
+    })).toThrow('cannot add source proof to a legacy operation record');
   });
 
   it('rejects owner, identity, illegal transition, stale state, and post-prepare tuple changes', () => {

@@ -245,7 +245,8 @@ describe('dispatch launch target coordinator', () => {
       ok: true, operation: { state: 'delivery_unknown', errorCode: 'DELIVERY_UNKNOWN' },
     });
     expect(sourceStore.get(DISPATCH_ID)).toMatchObject({ state: 'delivery_unknown' });
-    expect(target.operationStore.get(DISPATCH_ID)).toMatchObject({ state: 'delivery_unknown' });
+    expect(sourceStore.get(DISPATCH_ID)?.sourceProofVerified).toBeUndefined();
+    expect(target.operationStore.get(DISPATCH_ID)).toMatchObject({ state: 'delivery_unknown', sourceProofVerified: true });
     expect(target.effects.worker).toHaveBeenCalledTimes(1);
   });
 

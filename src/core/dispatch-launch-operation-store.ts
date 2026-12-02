@@ -32,10 +32,10 @@ function ownerDirectory(dataDir: string, ownerLarkAppId: string, topicStart: boo
   return join(
     dataDir,
     'dispatch-launch',
-    // A pre-topicStart daemon scans only `operations`. Keep the new payload
-    // out of that directory so rollback cannot make one unknown record abort
-    // recovery of every ordinary launch. New daemons scan both directories.
-    topicStart ? 'topic-start-operations' : 'operations',
+    // A pre-extension daemon scans only `operations`. Keep new payload and
+    // proof-bearing records out of that directory so rollback cannot make one
+    // unknown record abort recovery of every ordinary launch. New daemons scan both.
+    topicStart ? 'operations-v2' : 'operations',
     createHash('sha256').update(ownerLarkAppId).digest('hex'),
   );
 }
@@ -207,7 +207,8 @@ export function createDispatchLaunchOperationStore(input: {
           }
           return { created: false, operation: existing.operation };
         }
-        const path = operation.kickoff.payload.topicStart ? paths.topicStart : paths.legacy;
+        const extended = operation.kickoff.payload.topicStart || operation.sourceProofVerified === true;
+        const path = extended ? paths.topicStart : paths.legacy;
         writeOperation(path, operation);
         return { created: true, operation };
       });
@@ -228,6 +229,9 @@ export function createDispatchLaunchOperationStore(input: {
         assertOwner(current);
         if (!sameIdentity(current, next)) {
           throw new DispatchLaunchOperationConflictError('transition changed immutable operation identity', current);
+        }
+        if (stored.path === paths.legacy && next.sourceProofVerified === true) {
+          throw new DispatchLaunchOperationConflictError('cannot add source proof to a legacy operation record', current);
         }
         if (current.sourceProofVerified === true && next.sourceProofVerified !== true) {
           throw new DispatchLaunchOperationConflictError('transition removed verified source proof', current);

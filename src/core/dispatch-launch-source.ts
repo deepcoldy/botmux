@@ -79,9 +79,15 @@ export function createDispatchLaunchSourceCoordinator(deps: DispatchLaunchSource
     validateTargetAuthority(request.targetLarkAppId, !!request.kickoff.payload.topicStart);
     validateSourceCredential(request.source.larkAppId, !!request.kickoff.payload.topicStart);
   };
-  const toSource = (target: DispatchLaunchOperationV1, current: DispatchLaunchOperationV1): DispatchLaunchOperationV1 => ({
-    ...target, owner: 'source', createdAt: current.createdAt, updatedAt: deps.now().toISOString(),
-  });
+  const toSource = (target: DispatchLaunchOperationV1, current: DispatchLaunchOperationV1): DispatchLaunchOperationV1 => {
+    // Proof is target-owned authorization evidence. The source needs its own
+    // credential for later calls, but must not write the new field into the
+    // legacy operation directory that an older source daemon may scan.
+    const { sourceProofVerified: _targetProof, ...targetOperation } = target;
+    return {
+      ...targetOperation, owner: 'source', createdAt: current.createdAt, updatedAt: deps.now().toISOString(),
+    };
+  };
   const validatePeer = (target: DispatchLaunchOperationV1, source: DispatchLaunchOperationV1): void => {
     if (target.owner !== 'target' || target.dispatchId !== source.dispatchId
         || target.sourceLarkAppId !== source.sourceLarkAppId
