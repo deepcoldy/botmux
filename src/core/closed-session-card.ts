@@ -8,6 +8,7 @@ import { buildSessionClosedCard } from '../im/lark/card-builder.js';
 import type { Session } from '../types.js';
 import { sessionAnchorId, storedSessionAnchorId, type DaemonSession } from './types.js';
 import { resumeStartsFresh } from '../services/resume-fresh-policy.js';
+import { remoteContextRetentionSeconds } from './remote-runner-reopen.js';
 import { resolveSessionLaunchModel } from './session-model.js';
 import type { Locale } from '../i18n/index.js';
 import { sessionWorktreeOffer } from './session-worktree-cleanup.js';
@@ -136,5 +137,12 @@ export function buildClosedSessionCard(
       !worktreeCleanupState && sessionWorktreeOffer(session) !== undefined,
       locale,
     ),
+    closedCliId === 'remote-runner'
+      ? {
+          scope: live?.scope ?? session.scope,
+          chatType: live?.chatType ?? session.chatType,
+          retentionSeconds: remoteContextRetentionSeconds(),
+        }
+      : undefined,
   );
 }

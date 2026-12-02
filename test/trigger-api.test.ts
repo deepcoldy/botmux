@@ -792,6 +792,19 @@ describe('dispatchTriggerRequest', () => {
     expect(res.body).toMatchObject({ ok: false, errorCode: 'daemon_upgrade_required' });
   });
 
+  it('reports an unsupported verified webhook route without retrying anonymously', async () => {
+    const proxyToDaemon = vi.fn(async () => Response.json({ error: 'not_found' }, { status: 404 }));
+    const result = await dispatchTriggerRequest(request(), { proxyToDaemon }, undefined, { email: 'person@example.com' });
+    expect(result.status).toBe(503);
+    expect(result.body.errorCode).toBe('daemon_upgrade_required');
+    expect(proxyToDaemon).toHaveBeenCalledTimes(1);
+    expect(proxyToDaemon).toHaveBeenCalledWith('app1', '/api/trigger/webhook-user', expect.anything());
+    proxyToDaemon.mockResolvedValueOnce(Response.json({ errorCode: 'session_not_found' }, { status: 404 }));
+    const missingSession = await dispatchTriggerRequest(request(), { proxyToDaemon }, undefined, { email: 'person@example.com' });
+    expect(missingSession.status).toBe(404);
+    expect(missingSession.body.errorCode).toBe('session_not_found');
+  });
+
   it('does not mistake a current daemon’s session_not_found for an old daemon', async () => {
     const proxyToDaemon = vi.fn(async () => Response.json({ ok: false, errorCode: 'session_not_found' }, { status: 404 }));
     const res = await dispatchTriggerRequest(runAsRequest() as TriggerRequest, { proxyToDaemon });

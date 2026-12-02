@@ -65,7 +65,11 @@ export async function loadDocWatchResults(): Promise<DocWatchBotResult[]> {
   const response = await fetch('/api/bots');
   const body = await readJson(response);
   if (!response.ok) throw new Error(body?.error ?? `HTTP ${response.status}`);
-  const bots: Array<{ larkAppId: string; botName?: string }> = Array.isArray(body?.bots) ? body.bots : [];
+  const bots: Array<{ larkAppId: string; botName?: string }> = body?.bots;
+  if (body?.ok === false || !Array.isArray(bots)
+    || bots.some(bot => typeof bot?.larkAppId !== 'string' || !bot.larkAppId.trim())) {
+    throw new Error('机器人列表响应无效');
+  }
   return Promise.all(bots.map(async bot => ({ ...bot, ...await loadDocWatches(bot.larkAppId) })));
 }
 
@@ -84,7 +88,12 @@ export async function loadDocWatches(larkAppId: string): Promise<{ watches: DocW
     if (!r.ok) {
       return { watches: [], error: body?.error ? `${body.error}` : `HTTP ${r.status}` };
     }
-    return { watches: Array.isArray(body.watches) ? body.watches : [] };
+    const watches: DocWatchRow[] = body?.watches;
+    if (body?.ok === false || !Array.isArray(watches)
+      || watches.some(watch => typeof watch?.fileToken !== 'string' || !watch.fileToken.trim())) {
+      return { watches: [], error: '文档监听列表响应无效' };
+    }
+    return { watches };
   } catch (err) {
     return { watches: [], error: err instanceof Error ? err.message : String(err) };
   }
