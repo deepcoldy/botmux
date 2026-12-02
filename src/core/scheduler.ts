@@ -1843,12 +1843,19 @@ async function tick(): Promise<void> {
     // The timed occurrence below then waits for this run, exactly as it waits
     // for any running run.
     const queuedMessage = task.messageTriggerState?.pending;
-    if (queuedMessage && task.messageTrigger && task.lastStatus !== 'running' && !task.deferredRun
-      && !taskTurnStillOpen(task)) {
-      fireTaskByMessage(task.id, { messageId: queuedMessage.messageId, senderId: queuedMessage.senderId,
-        chatId: queuedMessage.chatId, content: queuedMessage.content, attachments: queuedMessage.attachments,
-        drainPending: true }, task.larkAppId);
-      continue;
+    if (queuedMessage && task.messageTrigger && task.lastStatus !== 'running' && !task.deferredRun) {
+      if (!taskTurnStillOpen(task)) {
+        fireTaskByMessage(task.id, { messageId: queuedMessage.messageId, senderId: queuedMessage.senderId,
+          chatId: queuedMessage.chatId, content: queuedMessage.content, attachments: queuedMessage.attachments,
+          drainPending: true }, task.larkAppId);
+        continue;
+      }
+      // Keep the first due timed occurrence on its existing schedule, but do
+      // not let an unbounded succession of later runs overtake the waiting
+      // message. lastRunAt predates pending.at until one such run has claimed.
+      const pendingAt = Date.parse(queuedMessage.at);
+      const lastRunAt = Date.parse(task.lastRunAt ?? '');
+      if (Number.isFinite(pendingAt) && Number.isFinite(lastRunAt) && lastRunAt >= pendingAt) continue;
     }
     // A parked run is retried on its own clock, independently of enabled /
     // nextRunAt: the occurrence was already consumed and must settle exactly

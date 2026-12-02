@@ -1320,7 +1320,7 @@ import {
   markPassthroughActivity,
   stampHumanActivity,
 } from './core/session-activity.js';
-import { noteTurnStarted, turnStartedAt } from './core/turn-outcome.js';
+import { noteTurnStarted, turnDispatchedAt } from './core/turn-outcome.js';
 import { emitSessionLifecycleHook } from './services/session-lifecycle-hooks.js';
 import { botAutoWorktreeEnabled } from './services/default-worktree.js';
 import { createRepoWorktree, isGitWorkTree } from './services/git-worktree.js';
@@ -40888,7 +40888,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     const now = Date.now();
     for (const ds of activeSessions.values()) {
       if (task.larkAppId && ds.larkAppId !== task.larkAppId) continue;
-      if (scheduledTaskTurnOpen(ds, task.id, now, turnId => turnStartedAt(ds, turnId))) return true;
+      if (scheduledTaskTurnOpen(ds, task.id, now, turnId => turnDispatchedAt(ds, turnId))) return true;
     }
     return false;
   });

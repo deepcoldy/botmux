@@ -13,6 +13,7 @@ import { updateTaskWithOptionalPrecondition } from '../src/core/schedule-precond
 import { admitScheduledInput } from '../src/core/scheduled-input-admission.js';
 import { SCHEDULED_TURN_ACK_GRACE_MS, SCHEDULED_TURN_OPEN_MAX_MS, scheduledTaskTurnOpen } from '../src/core/scheduled-send.js';
 import { parseScheduledTurnId, trustedCallerForScheduledTask } from '../src/core/scheduled-turn-provenance.js';
+import { noteTurnDispatched, noteTurnStarted, turnDispatchedAt } from '../src/core/turn-outcome.js';
 import {
   buildMessageTriggerRunPrompt,
   decideMessageTrigger,
@@ -819,6 +820,96 @@ describe('a burst of trigger messages while the model is still on the previous o
     expect(h.admit(third!.turnId)).toBe('allow');
   });
 
+  it('keeps an activation-tail turn open and preserves its permit until promotion', async () => {
+    addTask();
+    setTrigger();
+    scheduler.setEnabled('a1b2c3d4', false);
+    const fires = captureFires();
+    const ds: any = {
+      worker: { killed: false }, workerGeneration: 3, acceptedInputTurns: new Map(),
+      session: { sessionId: 's1', scheduledRuns: {}, scheduledRunOutstanding: {} },
+    };
+    scheduler.setScheduledTurnOpenProbe(task => scheduledTaskTurnOpen(ds, task.id, Date.now(), id => turnDispatchedAt(ds, id)));
+    vi.useFakeTimers();
+    const settle = async () => { for (let i = 0; i < 5; i++) await vi.advanceTimersByTimeAsync(0); };
+    expect(scheduler.fireTaskByMessage('a1b2c3d4', { messageId: 'om_1', senderId: MAIL_BOT, chatId: CHAT }, APP))
+      .toMatchObject({ outcome: 'fired' });
+    await settle();
+    const firstRunId = fires[0]!.context.runId;
+    const firstTurnId = 'schedule:a1b2c3d4:00000000-0000-4000-8000-000000000001';
+    scheduler.admitManualRunTurn('a1b2c3d4', firstRunId, firstTurnId, APP);
+    ds.session.scheduledRuns[firstTurnId] = { taskId: 'a1b2c3d4', runId: firstRunId, turnId: firstTurnId, trigger: 'message' };
+    ds.session.scheduledRunOutstanding[firstTurnId] = true;
+    ds.session.queuedActivationTail = [{ id: 'tail-1', order: 1, turnId: firstTurnId, userPrompt: 'scheduled prompt', cliInput: { content: 'scheduled prompt' } }];
+    noteTurnDispatched(ds, firstTurnId);
+    fires[0]!.release();
+    await settle();
+    expect(store.getRecord(APP, 'a1b2c3d4')!.task.lastStatus).not.toBe('running');
+
+    await vi.advanceTimersByTimeAsync(SCHEDULED_TURN_ACK_GRACE_MS + 1_000);
+    expect(scheduler.fireTaskByMessage('a1b2c3d4', { messageId: 'om_2', senderId: MAIL_BOT, chatId: CHAT }, APP))
+      .toMatchObject({ outcome: 'queued' });
+
+    // Promotion transfers the exact turn to the worker ledger; queuing a newer
+    // message must not revoke the paused task's permit for this older turn.
+    ds.session.queuedActivationTail = undefined;
+    ds.acceptedInputTurns.set(firstTurnId, { workerGeneration: 3, turnId: firstTurnId, at: Date.now() });
+    expect(admitScheduledInput(ds.session as Session, APP, firstTurnId,
+      (app, id) => scheduler.getRuntimeTask(id, app))).toBe('allow');
+
+    ds.acceptedInputTurns.clear();
+    delete ds.session.scheduledRunOutstanding[firstTurnId];
+    scheduler.startScheduler();
+    await vi.advanceTimersByTimeAsync(31_000);
+    await settle();
+    expect(fires).toHaveLength(2);
+    expect(fires[1]!.context.triggerMessageId).toBe('om_2');
+    const secondRunId = fires[1]!.context.runId;
+    const secondTurnId = 'schedule:a1b2c3d4:00000000-0000-4000-8000-000000000002';
+    scheduler.admitManualRunTurn('a1b2c3d4', secondRunId, secondTurnId, APP);
+    ds.session.scheduledRuns[secondTurnId] = { taskId: 'a1b2c3d4', runId: secondRunId, turnId: secondTurnId, trigger: 'message' };
+    expect(admitScheduledInput(ds.session as Session, APP, secondTurnId,
+      (app, id) => scheduler.getRuntimeTask(id, app))).toBe('allow');
+    fires[1]!.release();
+    await settle();
+    expect(store.getRecord(APP, 'a1b2c3d4')!.task.messageTriggerState?.pending).toBeUndefined();
+  });
+
+  it('starts ACK grace at the actual dispatch after slow preparation', async () => {
+    addTask();
+    setTrigger();
+    scheduler.setEnabled('a1b2c3d4', false);
+    const fires = captureFires();
+    const ds: any = {
+      worker: { killed: false }, workerGeneration: 3, acceptedInputTurns: new Map(),
+      session: { sessionId: 's1', scheduledRuns: {}, scheduledRunOutstanding: {} },
+    };
+    scheduler.setScheduledTurnOpenProbe(task => scheduledTaskTurnOpen(ds, task.id, Date.now(), id => turnDispatchedAt(ds, id)));
+    vi.useFakeTimers();
+    const settle = async () => { for (let i = 0; i < 5; i++) await vi.advanceTimersByTimeAsync(0); };
+    expect(scheduler.fireTaskByMessage('a1b2c3d4', { messageId: 'om_1', senderId: MAIL_BOT, chatId: CHAT }, APP))
+      .toMatchObject({ outcome: 'fired' });
+    await settle();
+    const runId = fires[0]!.context.runId;
+    const turnId = 'schedule:a1b2c3d4:00000000-0000-4000-8000-000000000003';
+    scheduler.admitManualRunTurn('a1b2c3d4', runId, turnId, APP);
+    ds.session.scheduledRuns[turnId] = { taskId: 'a1b2c3d4', runId, turnId, trigger: 'message' };
+    ds.session.scheduledRunOutstanding[turnId] = true;
+    noteTurnStarted(ds, turnId);
+
+    // Identity preparation and durable admission keep the dispatch in flight.
+    await vi.advanceTimersByTimeAsync(31_000);
+    noteTurnDispatched(ds, turnId);
+    fires[0]!.release();
+    await settle();
+    expect(store.getRecord(APP, 'a1b2c3d4')!.task.lastStatus).not.toBe('running');
+    expect(ds.acceptedInputTurns.size).toBe(0);
+    expect(scheduler.fireTaskByMessage('a1b2c3d4', { messageId: 'om_2', senderId: MAIL_BOT, chatId: CHAT }, APP))
+      .toMatchObject({ outcome: 'queued' });
+    expect(admitScheduledInput(ds.session as Session, APP, turnId,
+      (app, id) => scheduler.getRuntimeTask(id, app))).toBe('allow');
+  });
+
   it('keeps the timed occurrence on time while a queued message waits for the open turn', async () => {
     addTask({ schedule: '* * * * *' });
     setTrigger();
@@ -838,6 +929,56 @@ describe('a burst of trigger messages while the model is still on the previous o
     open = false;
     await vi.advanceTimersByTimeAsync(31_000);
     expect(fires.map(f => f.context.trigger)).toContain('message');
+    for (const f of fires) f.release();
+  });
+
+  it('does not let successive timed turns starve the queued message', async () => {
+    addTask({ schedule: '* * * * *' });
+    setTrigger();
+    const fires = captureFires();
+    const accepted = new Map<string, { workerGeneration: number; turnId: string; at: number }>();
+    const ds = {
+      worker: { killed: false }, workerGeneration: 3, acceptedInputTurns: accepted,
+      session: { scheduledRunOutstanding: {} as Record<string, true> },
+    };
+    let seq = 0;
+    const accept = () => {
+      const turnId = `schedule:a1b2c3d4:00000000-0000-4000-8000-${String(++seq).padStart(12, '0')}`;
+      accepted.set(turnId, { workerGeneration: 3, turnId, at: Date.now() });
+      ds.session.scheduledRunOutstanding[turnId] = true;
+    };
+    scheduler.setScheduledTurnOpenProbe(task => scheduledTaskTurnOpen(ds, task.id, Date.now()));
+    vi.useFakeTimers();
+    const startedAt = Date.now();
+    accept();
+    expect(scheduler.fireTaskByMessage('a1b2c3d4', { messageId: 'om_1', senderId: MAIL_BOT, chatId: CHAT }, APP))
+      .toMatchObject({ outcome: 'queued' });
+    scheduler.startScheduler();
+    const dispatched = new Set<number>();
+    for (let step = 0; step < 8; step++) {
+      await vi.advanceTimersByTimeAsync(30_000);
+      for (let i = 0; i < fires.length; i++) {
+        if (dispatched.has(i)) continue;
+        dispatched.add(i);
+        accept();
+        fires[i]!.release();
+      }
+      for (let i = 0; i < 5; i++) await vi.advanceTimersByTimeAsync(0);
+      // Every turn finishes after 90 seconds. Without pending priority, the
+      // next minute's timed turn is accepted first and keeps the probe open.
+      for (const [turnId, entry] of accepted) {
+        if (Date.now() - entry.at >= 90_000) {
+          accepted.delete(turnId);
+          delete ds.session.scheduledRunOutstanding[turnId];
+        }
+      }
+    }
+    const messageIndex = fires.findIndex(f => f.context.trigger === 'message');
+    expect(messageIndex).toBeGreaterThan(0);
+    expect(fires.slice(0, messageIndex).map(f => f.context.trigger)).toEqual(['scheduler']);
+    const messageAt = Date.parse(fires[messageIndex]!.context.startedAt);
+    expect(messageAt - startedAt).toBeLessThanOrEqual(180_000);
+    expect(store.getRecord(APP, 'a1b2c3d4')!.task.messageTriggerState?.pending).toBeUndefined();
     for (const f of fires) f.release();
   });
 
@@ -879,6 +1020,33 @@ describe('whether a task turn is still in the model session', () => {
     expect(scheduledTaskTurnOpen({ ...ds([{ turnId: turn(1), at: now }]), worker: { killed: true } }, TASK, now)).toBe(false);
     expect(scheduledTaskTurnOpen({ ...ds([{ turnId: turn(1), at: now }]), worker: null }, TASK, now)).toBe(false);
     expect(scheduledTaskTurnOpen(ds([{ turnId: turn(1), at: now - SCHEDULED_TURN_OPEN_MAX_MS }]), TASK, now)).toBe(false);
+  });
+
+  it('uses the per-turn cap for outstanding activation head/tail turns', () => {
+    const base = ds([], [turn(1)]);
+    const withTail = {
+      ...base,
+      session: { ...base.session, queuedActivationTail: [{ turnId: turn(1) }] },
+    } as any;
+    const dispatchedAt = (at: number) => (turnId: string) => (turnId === turn(1) ? at : undefined);
+    expect(scheduledTaskTurnOpen(withTail, TASK, now, dispatchedAt(now - SCHEDULED_TURN_ACK_GRACE_MS))).toBe(true);
+    expect(scheduledTaskTurnOpen(withTail, TASK, now, dispatchedAt(now - SCHEDULED_TURN_OPEN_MAX_MS))).toBe(false);
+    expect(scheduledTaskTurnOpen({ ...withTail, session: { ...withTail.session, scheduledRunOutstanding: {} } },
+      TASK, now, dispatchedAt(now))).toBe(false);
+
+    const detachedHead = {
+      ...withTail,
+      worker: null,
+      session: {
+        ...withTail.session,
+        queuedActivationTail: undefined,
+        queuedActivationPending: true,
+        queuedActivationTurnId: turn(1),
+      },
+    };
+    expect(scheduledTaskTurnOpen(detachedHead, TASK, now, dispatchedAt(now - SCHEDULED_TURN_ACK_GRACE_MS))).toBe(true);
+    expect(scheduledTaskTurnOpen(detachedHead, TASK, now, dispatchedAt(now - SCHEDULED_TURN_OPEN_MAX_MS))).toBe(false);
+    expect(scheduledTaskTurnOpen(detachedHead, TASK, now, () => undefined)).toBe(false);
   });
 
   it('bridges the gap between dispatch and the worker queue ACK', () => {

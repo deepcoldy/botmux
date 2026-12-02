@@ -322,7 +322,8 @@ type TurnOpenSession = {
   worker?: { killed?: boolean } | null;
   workerGeneration?: number;
   acceptedInputTurns?: Map<string, { workerGeneration: number; turnId: string; at: number }>;
-  session: Pick<Session, 'scheduledRunOutstanding'>;
+  session: Pick<Session, 'scheduledRunOutstanding' | 'queuedActivationTail'
+    | 'queuedActivationPending' | 'queuedActivationTurnId'>;
 };
 
 /**
@@ -339,19 +340,36 @@ export function scheduledTaskTurnOpen(
   nowMs: number,
   dispatchedAt?: (turnId: string) => number | undefined,
 ): boolean {
-  if (!ds.worker || ds.worker.killed) return false;
-  for (const entry of ds.acceptedInputTurns?.values() ?? []) {
-    if (entry.workerGeneration !== ds.workerGeneration) continue;
-    if (parseScheduledTurnId(entry.turnId) !== taskId) continue;
-    if (nowMs - entry.at < SCHEDULED_TURN_OPEN_MAX_MS) return true;
+  const liveWorker = !!ds.worker && !ds.worker.killed;
+  if (liveWorker) {
+    for (const entry of ds.acceptedInputTurns?.values() ?? []) {
+      if (entry.workerGeneration !== ds.workerGeneration) continue;
+      if (parseScheduledTurnId(entry.turnId) !== taskId) continue;
+      if (nowMs - entry.at < SCHEDULED_TURN_OPEN_MAX_MS) return true;
+    }
   }
   if (!dispatchedAt) return false;
+  // A durable activation head/tail admits input without a worker ACK. It stays
+  // real pending work through worker detach and replacement, so apply the
+  // per-turn cap even while no live worker is installed. A restart has no
+  // in-memory dispatch timestamp and intentionally retains the old behaviour.
+  const hostActivationTurns = new Set(
+    (ds.session.queuedActivationTail ?? []).map(entry => entry.turnId),
+  );
+  if (ds.session.queuedActivationPending && ds.session.queuedActivationTurnId) {
+    hostActivationTurns.add(ds.session.queuedActivationTurnId);
+  }
   for (const turnId of Object.keys(ds.session.scheduledRunOutstanding ?? {})) {
     if (parseScheduledTurnId(turnId) !== taskId) continue;
     // Already accepted (or settled) turns were decided above.
-    if ([...ds.acceptedInputTurns?.values() ?? []].some(entry => entry.turnId === turnId)) continue;
+    if (liveWorker && [...ds.acceptedInputTurns?.values() ?? []].some(entry => entry.turnId === turnId)) continue;
     const at = dispatchedAt(turnId);
-    if (at !== undefined && nowMs - at < SCHEDULED_TURN_ACK_GRACE_MS) return true;
+    const hostActivation = hostActivationTurns.has(turnId);
+    if (!liveWorker && !hostActivation) continue;
+    const openLimit = hostActivation
+      ? SCHEDULED_TURN_OPEN_MAX_MS
+      : SCHEDULED_TURN_ACK_GRACE_MS;
+    if (at !== undefined && nowMs - at < openLimit) return true;
   }
   return false;
 }

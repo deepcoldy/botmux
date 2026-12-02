@@ -103,8 +103,11 @@ import {
   sendWorkerInput,
   hasPendingOrdinaryImInput,
   recordWorkerCliInputBacklog,
+  promoteQueuedActivationTail,
 } from '../src/core/worker-pool.js';
 import { beginFinalOutputDelivery } from '../src/core/final-output-delivery-drain.js';
+import { recordScheduledSessionRun, scheduledTaskTurnOpen } from '../src/core/scheduled-send.js';
+import { noteTurnDispatched, turnDispatchedAt } from '../src/core/turn-outcome.js';
 import type { DaemonSession } from '../src/core/types.js';
 import type { ExecutableIdentity } from '../src/services/cli-install-identity.js';
 import { resolveInstallIdentity } from '../src/services/cli-install-identity.js';
@@ -675,5 +678,36 @@ describe('reviewer PR2 live-send gate', () => {
     expect(sendWorkerInput(ds, 'accepted next input', 'om_next_during_handoff')).toBe(true);
     expect(worker.send).not.toHaveBeenCalled();
     expect(ds.session.queuedActivationTail?.some(entry => entry.turnId === 'om_next_during_handoff' && entry.ownerRuntime === 'new')).toBe(true);
+  });
+
+  it('keeps a scheduled activation-tail turn open beyond worker ACK grace', () => {
+    vi.useFakeTimers();
+    try {
+      const taskId = 'a1b2c3d4';
+      const turnId = 'schedule:a1b2c3d4:00000000-0000-4000-8000-000000000001';
+      const ds = makeDs({ pendingSuspendReason: 'cli_install_changed', pendingSuspendGeneration: 7 });
+      recordScheduledSessionRun(ds.session, { taskId, runId: 'run-review', turnId, trigger: 'message' });
+      expect(sendWorkerInput(ds, 'scheduled prompt', turnId)).toBe(true);
+      noteTurnDispatched(ds, turnId);
+      expect(ds.session.queuedActivationTail?.some(entry => entry.turnId === turnId)).toBe(true);
+      expect(ds.acceptedInputTurns).toBeUndefined();
+      const open = () => scheduledTaskTurnOpen(ds, taskId, Date.now(), id => turnDispatchedAt(ds, id));
+      expect(open()).toBe(true);
+      vi.advanceTimersByTime(31_000);
+      expect(open()).toBe(true);
+
+      // A replacement owns the tail now. Promote without sending to model the
+      // detach window: the exact turn moves to the activation head while no
+      // replacement worker is installed yet.
+      ds.worker = null;
+      ds.workerGeneration = 8;
+      expect(promoteQueuedActivationTail(ds, { send: false })).toBe(true);
+      expect(ds.session.queuedActivationTail).toBeUndefined();
+      expect(ds.session.queuedActivationPending).toBe(true);
+      expect(ds.session.queuedActivationTurnId).toBe(turnId);
+      expect(open()).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
