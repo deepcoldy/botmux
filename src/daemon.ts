@@ -850,6 +850,7 @@ import {
   SCHEDULED_SEND_IN_FLIGHT_LIMIT_MS,
   scheduledSendInFlightRecheckMs,
   scheduledSessionRun,
+  scheduledTaskTurnOpen,
   scheduledTurnsOfCurrentRuns,
   type ScheduledDeliveryStep,
   type ScheduledSendSettlement,
@@ -1319,7 +1320,7 @@ import {
   markPassthroughActivity,
   stampHumanActivity,
 } from './core/session-activity.js';
-import { noteTurnStarted } from './core/turn-outcome.js';
+import { noteTurnStarted, turnStartedAt } from './core/turn-outcome.js';
 import { emitSessionLifecycleHook } from './services/session-lifecycle-hooks.js';
 import { botAutoWorktreeEnabled } from './services/default-worktree.js';
 import { createRepoWorktree, isGitWorkTree } from './services/git-worktree.js';
@@ -40881,6 +40882,16 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     }
   });
   scheduler.setOwnerFilter(cfg.larkAppId, idx === 0);
+  // Message triggers wait while a turn of the task is still in a model session,
+  // not just until its dispatch returned (see setScheduledTurnOpenProbe).
+  scheduler.setScheduledTurnOpenProbe(task => {
+    const now = Date.now();
+    for (const ds of activeSessions.values()) {
+      if (task.larkAppId && ds.larkAppId !== task.larkAppId) continue;
+      if (scheduledTaskTurnOpen(ds, task.id, now, turnId => turnStartedAt(ds, turnId))) return true;
+    }
+    return false;
+  });
   scheduler.setParkedRunCancellationHandler((task, runId) => {
     cancelPreReadyScheduledWorkers(activeSessions.values(), runId, async ds => {
       await closeSessionForBackgroundCleanup(ds.session.sessionId, 'scheduled run cancelled');
