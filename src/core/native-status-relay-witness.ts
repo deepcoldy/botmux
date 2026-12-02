@@ -95,7 +95,8 @@ function sameRelay(left: NativeStatusRelayImageIdentity | undefined, right: Nati
 function readPane(socketPath: string, paneId: string): { route: Omit<Route, 'serverStartTicks'>; pid: number } | undefined {
   if (!tmuxPaneIdPattern.test(paneId)) return undefined;
   try {
-    const out = execFileSync('tmux', ['-S', socketPath, 'display-message', '-p', '-t', paneId, paneFormat], {
+    // Force UTF-8 for the reported path even when the worker inherits LC_ALL=C.
+    const out = execFileSync('tmux', ['-u', '-S', socketPath, 'display-message', '-p', '-t', paneId, paneFormat], {
       encoding: 'utf8', env: tmuxEnv(), stdio: ['ignore', 'pipe', 'ignore'], timeout: 800, maxBuffer: 4096,
     }).replace(/\r?\n$/, '');
     const socketSuffix = `|${socketPath}`;

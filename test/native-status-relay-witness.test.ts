@@ -1,5 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { NativeStatusRelayWitness } from '../src/types.js';
 import { isCurrentNativeStatusRelayImage, readNativeStatusRelayImageIdentity } from '../src/core/native-program-status-relay.js';
 import { readLinuxBootIdentity, readProcessStartIdentity } from '../src/utils/process-identity.js';
@@ -75,7 +78,7 @@ describe('native relay witness', () => {
     vi.mocked(isCurrentNativeStatusRelayImage).mockReturnValue(false);
     expect(verifyNativeStatusRelayWitness(witness, owner)).toBe(true);
     expect(execFileSync).toHaveBeenCalledWith(
-      'tmux', ['-S', witness.route.socketPath, 'display-message', '-p', '-t', '%7', expect.stringMatching(/^[ -~]+$/)], expect.any(Object),
+      'tmux', ['-u', '-S', witness.route.socketPath, 'display-message', '-p', '-t', '%7', expect.stringMatching(/^[ -~]+$/)], expect.any(Object),
     );
     vi.mocked(execFileSync).mockReturnValue(answer({ ...witness, route: { ...witness.route, socketPath: '/tmp/other-socket' } }));
     expect(verifyNativeStatusRelayWitness(witness, owner)).toBe(false);
@@ -84,6 +87,20 @@ describe('native relay witness', () => {
     vi.mocked(execFileSync).mockReturnValue(answer(witness));
     vi.mocked(readNativeStatusRelayImageIdentity).mockReturnValue({ ...relay, inode: '555' });
     expect(verifyNativeStatusRelayWitness(witness, owner)).toBe(false);
+  });
+
+  it('preserves printable separators and Unicode within the socket path', () => {
+    const socketRoot = mkdtempSync(join(tmpdir(), 'relay-é|socket-'));
+    try {
+      const scopedOwner = { ...owner, target: { ...owner.target, socketRoot } };
+      const socketPath = nativeStatusRelayWitnessSocket(scopedOwner.target)!;
+      const witness = durable();
+      witness.route.socketPath = socketPath;
+      vi.mocked(execFileSync).mockReturnValue(answer(witness));
+      expect(verifyNativeStatusRelayWitness(witness, scopedOwner)).toBe(true);
+    } finally {
+      rmSync(socketRoot, { recursive: true });
+    }
   });
 
   it('refuses an unavailable route, reboot, stale birth, wrong owner or extra data', () => {
