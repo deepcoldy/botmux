@@ -153,23 +153,29 @@ setInterval(() => {
       })).join('\n') + '\n');
       const start = [
         { role: 'user', content: [{ type: 'text', text: 'inspect the entry point' }] },
-        { role: 'assistant', stopReason: 'toolUse', content: [
+        // Pi can recover from a provider error in the same turn. Neither that
+        // transient failure nor a model stop carrying a tool call is an answer.
+        { role: 'assistant', stopReason: 'error', errorMessage: 'temporary provider failure', content: [] },
+        { role: 'assistant', stopReason: 'stop', content: [
           { type: 'text', text: 'Reading src/main.ts' },
           { type: 'toolCall', id: 'read-1', name: 'read', arguments: { path: 'src/main.ts' } },
         ] },
       ];
       const finish = [
         { role: 'toolResult', toolCallId: 'read-1', content: [{ type: 'text', text: 'export const ready = true;' }] },
-        { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Entry point inspected.' }] },
+        { role: 'assistant', stopReason: backendType === 'tmux' ? 'length' : 'stop', content: [{ type: 'text', text: 'Entry point inspected.' }] },
       ];
       if (singleBatch) {
         writeFileSync(completeFlag, 'done');
         append(...start, ...finish);
       } else {
+        await waitUntil(() => messages.some(msg => msg.type === 'screen_update' && msg.content.includes('Working...')), logs);
         append(...start);
       }
       await waitUntil(() => messages.some(msg => msg.type === 'thinking_update'), logs);
-      if (!singleBatch) expect(messages.some(msg => msg.type === 'turn_terminal')).toBe(false);
+      if (!singleBatch) {
+        expect(messages.some(msg => msg.type === 'turn_terminal' || msg.type === 'final_output')).toBe(false);
+      }
       const first = messages.find(msg => msg.type === 'thinking_update');
       expect(first?.turnId).toBe('om_pi_turn');
       expect(first?.entries.slice(0, 2)).toMatchObject([
@@ -178,11 +184,19 @@ setInterval(() => {
       ]);
       // Arrive within the throttle window: the final update must be flushed
       // before turn_terminal, otherwise RESULT is lost or a bubble stays open.
-      if (!singleBatch) {
-        writeFileSync(completeFlag, 'done');
-        append(...finish);
-      }
+      // A Pi run can remain busy processing further work after this answer.
+      // Only clear its busy viewport after the answer has reached the daemon.
+      if (!singleBatch) append(...finish);
       await waitUntil(() => messages.some(msg => msg.type === 'turn_terminal'), logs);
+      if (!singleBatch) {
+        expect(messages.filter(msg => msg.type === 'final_output')).toMatchObject([
+          { turnId: 'om_pi_turn', content: 'Entry point inspected.' },
+        ]);
+        expect(messages.some(msg => msg.type === 'prompt_ready')).toBe(false);
+        writeFileSync(completeFlag, 'done');
+        await waitUntil(() => messages.some(msg => msg.type === 'prompt_ready'), logs);
+        expect(messages.filter(msg => msg.type === 'turn_terminal' && msg.turnId === 'om_pi_turn')).toHaveLength(1);
+      }
       const updates = messages.filter(msg => msg.type === 'thinking_update');
       expect(updates.at(-1)?.entries.at(-1)).toEqual({
         kind: 'tool_result', id: 'read-1', result: 'export const ready = true;',

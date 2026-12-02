@@ -1,4 +1,5 @@
 import { isWecomSource, sessionSupports } from './providers/registry.js';
+import { useSessionWaitingNow } from './session-waiting-clock.js';
 import { sessionDisplayTitle, sessionLastActivityAt } from './sessions.js';
 import { ModelPinChip } from './model-pin.js';
 import type React from 'react';
@@ -32,7 +33,7 @@ import {
 } from './ui.js';
 import { deriveSessionBoardColumn, sessionExchangePreview } from './sessions.js';
 import { deriveSessionTaskStatus } from '../../core/session-task-status.js';
-import { sessionTaskCardLine, sessionTaskStatusText, taskTone } from './session-task-view.js';
+import { sessionTaskCardLine, sessionTaskStatusText, sessionTaskTone } from './session-task-view.js';
 import { previewMarkdownHtml } from './preview-markdown.js';
 import { SandboxDriftChip } from './session-sandbox-drift-chip.js';
 import { useT } from './react-hooks.js';
@@ -534,7 +535,10 @@ function KanbanCardBase(props: {
   const chatTitle = chatDisplayTitle(row);
   const repo = repoBasename(row.workingDir);
   const taskStatus = deriveSessionTaskStatus(row);
-  const taskLine = sessionTaskCardLine(taskStatus, Date.now(), row.executionActivity);
+  const waitingNow = useSessionWaitingNow(taskStatus.kind !== 'closed' && row.waiting != null);
+  const taskLine = row.restoreFailed && row.status !== 'closed'
+    ? { tone: 'need', label: t('sessions.restoreFailed'), detail: undefined }
+    : sessionTaskCardLine(taskStatus, waitingNow ?? Date.now(), row.executionActivity, row.waiting);
   // 状态色条：需要你 / 进行中 / 没做完 / 已交付 / 空闲（deriveSessionBoardColumn）；已关闭单独一色。
   const signalKind = deriveSessionBoardColumn(row) ?? 'closed';
   const exchange = sessionExchangePreview(row);
@@ -603,6 +607,7 @@ function KanbanCardBase(props: {
       className={className}
       data-id={row.sessionId}
       data-signal={signalKind}
+      data-restore-failed={row.restoreFailed === true && row.status !== 'closed' ? 'true' : undefined}
       tabIndex={0}
       role="button"
       aria-label={String(title)}
@@ -675,8 +680,8 @@ function KanbanCardBase(props: {
           <span
             className="kanban-card-dot"
             data-status={cssToken(status)}
-            data-task={taskTone(taskStatus)}
-            title={sessionTaskStatusText(row)}
+            data-task={sessionTaskTone(row)}
+            title={sessionTaskStatusText(row, waitingNow)}
           />
         </span>
         {sessionSupports(row, 'terminal') && (row.webPort || row.terminalUrl) && callbacks.onOpenTerminal ? (

@@ -12,6 +12,8 @@ let invalidWriteRefused = false;
 try { parseBytedcliOperationPolicy(config({ 'codebase.mr.close': 'machine' })); }
 catch (error) { invalidWriteRefused = (error as Error).name === 'BytedcliOperationPolicyConfigError'; }
 const unknown = parseBytedcliOperation(['codebase', 'repo', 'delete', 'team/service']);
+const custom = parseBytedcliOperationPolicy({schema:'botmux.bytedcli-operation-policy.v2',cliVersion:BYTEDCLI_AUDITED_RELEASE,
+  catalogVersion:BYTEDCLI_OPERATION_CATALOG_VERSION,rules:{},customCommands:[{path:['codebase','repo','delete'],rule:'machine'}]});
 const debug = parseBytedcliOperation(['api-test','rpc-call','ecom.market.udc_dump','Debug','--idl-source','bam','--idl-version','1.2.3',
   '--idc','lf','--env','prod','--cluster','default','--zone','CN','--body','{"debug_scene":"picko_size","picko_id":"123"}']);
 let badDebugRefused = false;
@@ -23,5 +25,6 @@ console.log(JSON.stringify({
   read: { id: read.id, effect: read.effect, argv: read.argv }, write: { id: write.id, effect: write.effect },
   effectiveRead: resolveBytedcliOperationRule(read.id, global, bot), effectiveWrite: resolveBytedcliOperationRule(write.id, global, bot),
   invalidWriteRefused, unknown: { effect: unknown.effect, execution: unknown.execution, identity: resolveBytedcliOperationRule(unknown.id).identity },
+  effectiveCustom: resolveBytedcliOperationRule(unknown.id, undefined, custom, unknown.argv),
   debug: { id: debug.id, effect: debug.effect, execution: debug.execution }, badDebugRefused,
 }));

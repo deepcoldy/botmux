@@ -1,0 +1,530 @@
+import { readFileSync } from 'node:fs';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import TestRenderer, { act } from 'react-test-renderer';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { FeishuCardRenderer } from '../src/dashboard/web/session-history/FeishuCardRenderer.js';
+import { FeishuHistoryView } from '../src/dashboard/web/session-history/FeishuHistoryView.js';
+import { FeishuQuoteBar } from '../src/dashboard/web/session-history/FeishuQuoteBar.js';
+import { FeishuReactionBar } from '../src/dashboard/web/session-history/FeishuReactionBar.js';
+import { renderFeishuMarkdownHtml } from '../src/dashboard/web/session-history/markdown.js';
+import type { HistoryMessageItem, HistoryState } from '../src/dashboard/web/session-history/types.js';
+import { HistoryModal } from '../src/dashboard/web/sessions-page.js';
+import { store } from '../src/dashboard/web/store.js';
+
+(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+
+let renderer: TestRenderer.ReactTestRenderer | undefined;
+
+afterEach(async () => {
+  if (renderer) await act(async () => renderer!.unmount());
+  renderer = undefined;
+  vi.unstubAllGlobals();
+});
+
+function stubBrowserWindow(): void {
+  vi.stubGlobal('window', {
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+    setTimeout: (fn: () => void, ms?: number) => setTimeout(fn, ms),
+    clearTimeout: (id: ReturnType<typeof setTimeout>) => clearTimeout(id),
+  });
+}
+
+describe('FeishuHistoryView & message renderers', () => {
+  it('renders right-aligned owner bubbles, bot badges, rich post parts, media, quotes, reactions, edited & recalled states', () => {
+    const messages: HistoryMessageItem[] = [
+      {
+        messageId: 'om_1',
+        senderId: 'ou_owner',
+        senderType: 'user',
+        senderName: 'Alex',
+        msgType: 'post',
+        rootId: 'om_1',
+        createTime: 1732950000000,
+        content: '标题\n@CodeBot 查看代码',
+        parts: [
+          { type: 'title', text: '排查标题' },
+          {
+            type: 'paragraph',
+            children: [
+              { type: 'mention', name: 'CodeBot', id: 'ou_bot' },
+              { type: 'text', text: ' 重点', style: ['bold', 'code'] },
+              { type: 'link', text: 'PR 链接', href: 'https://example.com/pr/1' },
+            ],
+          },
+          { type: 'code_block', language: 'ts', code: 'const ok = true;' },
+          { type: 'image', imageKey: 'img_v3_demo' },
+        ],
+        reactions: [{ emojiType: 'THUMBSUP', count: 2 }],
+      },
+      {
+        messageId: 'om_2',
+        senderId: 'ou_peer',
+        senderType: 'user',
+        senderName: 'Sam',
+        msgType: 'file',
+        rootId: 'om_1',
+        parentId: 'om_1',
+        createTime: 1732950030000,
+        parts: [{ type: 'file', fileKey: 'file_v3_log', fileName: 'build.log', fileSize: 4096 }],
+      },
+      {
+        messageId: 'om_3',
+        senderId: 'ou_peer',
+        senderType: 'user',
+        senderName: 'Sam',
+        msgType: 'audio',
+        rootId: 'om_1',
+        createTime: 1732950040000,
+        parts: [{ type: 'audio', fileKey: 'file_v3_aud', durationMs: 9000 }],
+      },
+      {
+        messageId: 'om_4',
+        senderId: 'ou_peer',
+        senderType: 'user',
+        senderName: 'Sam',
+        msgType: 'media',
+        rootId: 'om_1',
+        createTime: 1732950050000,
+        parts: [{ type: 'video', fileKey: 'file_v3_vid', imageKey: 'img_v3_poster', fileName: 'clip.mp4', durationMs: 15000 }],
+      },
+      {
+        messageId: 'om_5',
+        senderId: 'ou_bot',
+        senderType: 'app',
+        senderName: 'CodeBot',
+        senderBotAppId: 'cli_bot',
+        msgType: 'text',
+        rootId: 'om_1',
+        parentId: 'om_2',
+        updated: true,
+        createTime: 1732950400000,
+        content: '已处理完成',
+        parts: [{ type: 'text', text: '已处理完成' }],
+      },
+      {
+        messageId: 'om_6',
+        senderId: 'ou_peer',
+        senderType: 'user',
+        senderName: 'Sam',
+        msgType: 'text',
+        deleted: true,
+        createTime: 1732950450000,
+        content: 'recalled',
+      },
+      // Legacy / WeCom minimal row without parts or messageId
+      {
+        senderType: 'bot',
+        senderName: 'Botmux',
+        content: 'Legacy plain fallback',
+      },
+    ];
+
+    const html = renderToStaticMarkup(React.createElement(FeishuHistoryView, {
+      sessionId: 'sess-ui-1',
+      messages,
+      ownerOpenId: 'ou_owner',
+      scope: 'thread',
+      hasMore: true,
+      onLoadMore: () => {},
+    }));
+
+    expect(html).toContain('fh-msg-self');
+    expect(html).toContain('fh-bubble-self');
+    expect(html).toContain('fh-bot-badge');
+    expect(html).toContain('排查标题');
+    expect(html).toContain('@CodeBot');
+    expect(html).toContain('https://example.com/pr/1');
+    expect(html).toContain('const ok = true;');
+    expect(html).toContain('/api/sessions/sess-ui-1/media/om_1/img_v3_demo?type=image');
+    expect(html).toContain('build.log');
+    expect(html).toContain('4.0 KB');
+    expect(html).toContain('<audio');
+    expect(html).toContain('<video');
+    expect(html).toContain('fh-quote-bar');
+    expect(html).toContain('fh-edited-badge');
+    expect(html).toContain('fh-recalled-row');
+    expect(html).toContain('fh-reaction-pill');
+    expect(html).toContain('👍');
+    expect(html).toContain('fh-load-more-btn');
+    expect(html).toContain('Legacy plain fallback');
+  });
+
+  it('opens image lightbox on thumbnail click and expands merge-forward drawer via API', async () => {
+    stubBrowserWindow();
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.includes('/merge-forward')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          messageId: 'om_mf_1',
+          messages: [
+            {
+              messageId: 'om_sub_1',
+              senderId: 'ou_sub',
+              senderType: 'user',
+              senderName: 'Nested Sender',
+              msgType: 'text',
+              content: 'Inside forwarded thread',
+              parts: [{ type: 'text', text: 'Inside forwarded thread' }],
+            },
+          ],
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response('{}', { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const messages: HistoryMessageItem[] = [
+      {
+        messageId: 'om_img_1',
+        senderId: 'ou_u1',
+        senderType: 'user',
+        senderName: 'User',
+        msgType: 'image',
+        parts: [{ type: 'image', imageKey: 'img_v3_pic' }],
+      },
+      {
+        messageId: 'om_mf_1',
+        senderId: 'ou_u1',
+        senderType: 'user',
+        senderName: 'User',
+        msgType: 'merge_forward',
+        parts: [{ type: 'merge_forward', messageId: 'om_mf_1', title: '讨论汇总' }],
+      },
+    ];
+
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(FeishuHistoryView, {
+        sessionId: 'sess-inter',
+        messages,
+      }));
+    });
+
+    // Click image thumbnail -> lightbox opens
+    const thumbBtn = renderer!.root.findByProps({ className: 'fh-image-thumb' });
+    await act(async () => { thumbBtn.props.onClick(); });
+    expect(renderer!.root.findAllByProps({ className: 'fh-lightbox' })).toHaveLength(1);
+
+    // The download link must not forge a .png extension: the proxy sniffs the
+    // real MIME, and an image key carries no type information.
+    const downloadLink = renderer!.root.findAllByProps({ className: 'fh-lightbox-btn' })[0]!;
+    expect(downloadLink.props.href).toContain('download=1');
+    expect(downloadLink.props.href).toContain('img_v3_pic');
+    expect(downloadLink.props.href).not.toContain('.png');
+
+    // Close lightbox
+    const closeLightbox = renderer!.root.findAllByProps({ className: 'fh-lightbox-btn' }).at(-1)!;
+    await act(async () => { closeLightbox.props.onClick(); });
+    expect(renderer!.root.findAllByProps({ className: 'fh-lightbox' })).toHaveLength(0);
+
+    // Click merge-forward card -> fetches & opens drawer with child message
+    const mfBtn = renderer!.root.findByProps({ className: 'fh-merge-forward-card' });
+    await act(async () => { mfBtn.props.onClick(); });
+    expect(fetchMock).toHaveBeenCalledWith('/api/sessions/sess-inter/history/om_mf_1/merge-forward');
+    const drawerHtml = JSON.stringify(renderer!.toJSON());
+    expect(drawerHtml).toContain('Nested Sender');
+    expect(drawerHtml).toContain('Inside forwarded thread');
+  });
+
+  it('makes merge-forward buttons inside the forwarded drawer clickable for nested forwards', async () => {
+    stubBrowserWindow();
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.endsWith('/history/om_outer/merge-forward')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          messageId: 'om_outer',
+          messages: [{
+            messageId: 'om_child',
+            senderId: 'ou_sub',
+            senderType: 'user',
+            senderName: 'Nested Sender',
+            msgType: 'merge_forward',
+            parts: [{ type: 'merge_forward', messageId: 'om_child', title: '内层转发' }],
+          }],
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url.endsWith('/history/om_child/merge-forward')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          messageId: 'om_child',
+          messages: [{
+            messageId: 'om_grand',
+            senderId: 'ou_sub',
+            senderType: 'user',
+            senderName: 'Nested Sender',
+            msgType: 'text',
+            content: 'grandchild text',
+            parts: [{ type: 'text', text: 'grandchild text' }],
+          }],
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response('{}', { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(FeishuHistoryView, {
+        sessionId: 'sess-nested',
+        messages: [{
+          messageId: 'om_outer',
+          senderId: 'ou_u1',
+          senderType: 'user',
+          senderName: 'User',
+          msgType: 'merge_forward',
+          parts: [{ type: 'merge_forward', messageId: 'om_outer', title: '外层转发' }],
+        }],
+      }));
+    });
+
+    await act(async () => {
+      renderer!.root.findByProps({ className: 'fh-merge-forward-card' }).props.onClick();
+    });
+    expect(fetchMock).toHaveBeenCalledWith('/api/sessions/sess-nested/history/om_outer/merge-forward');
+
+    // The drawer's own merge-forward button (the outer-list one stays mounted, so
+    // take the last rendered card) must issue the nested expansion request.
+    const drawerButtons = renderer!.root.findAllByProps({ className: 'fh-merge-forward-card' });
+    expect(drawerButtons.length).toBeGreaterThanOrEqual(2);
+    await act(async () => { drawerButtons.at(-1)!.props.onClick(); });
+    expect(fetchMock).toHaveBeenCalledWith('/api/sessions/sess-nested/history/om_child/merge-forward');
+    expect(JSON.stringify(renderer!.toJSON())).toContain('grandchild text');
+  });
+
+  it('keeps the parent of an unavailable nested forward and retries only the selected message', async () => {
+    stubBrowserWindow();
+    let available = false;
+    const forward = (messageId: string, title: string): HistoryMessageItem => ({
+      messageId, msgType: 'merge_forward', parts: [{ type: 'merge_forward', messageId, title }],
+    });
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.endsWith('/outer/merge-forward')) return Response.json({ ok: true, messages: [
+        { messageId: 'sibling', content: 'visible parent context' }, forward('inner', 'Inner forward'),
+      ] });
+      return available ? Response.json({ ok: true, messages: [{ content: 'recovered content' }] })
+        : Response.json({ ok: false, error: 'message_not_found' }, { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    await act(async () => { renderer = TestRenderer.create(React.createElement(FeishuHistoryView, {
+      sessionId: 'allowed', messages: [forward('outer', 'Outer forward')],
+    })); });
+    const click = async (className: string) => {
+      const buttons = renderer!.root.findAllByProps({ className });
+      expect(buttons.length).toBeGreaterThan(0);
+      await act(async () => { buttons.at(-1)!.props.onClick(); });
+    };
+    await click('fh-merge-forward-card');
+    await click('fh-merge-forward-card');
+    expect(JSON.stringify(renderer!.toJSON())).not.toContain('message_not_found');
+    await click('fh-drawer-back');
+    expect(JSON.stringify(renderer!.toJSON())).toContain('visible parent context');
+    await click('fh-merge-forward-card');
+    available = true;
+    await click('fh-drawer-retry');
+    expect(JSON.stringify(renderer!.toJSON())).toContain('recovered content');
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      '/api/sessions/allowed/history/outer/merge-forward',
+      ...Array(3).fill('/api/sessions/allowed/history/inner/merge-forward'),
+    ]);
+  });
+
+  it('keeps session-level nested 404 details visible', async () => {
+    stubBrowserWindow();
+    const forward = (messageId: string): HistoryMessageItem => ({
+      messageId, msgType: 'merge_forward', parts: [{ type: 'merge_forward', messageId }],
+    });
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => url.endsWith('/outer/merge-forward')
+      ? Response.json({ ok: true, messages: [forward('inner')] })
+      : Response.json({ ok: false, error: 'unknown_session' }, { status: 404 })));
+    await act(async () => { renderer = TestRenderer.create(React.createElement(FeishuHistoryView, {
+      sessionId: 'removed-session', messages: [forward('outer')],
+    })); });
+    for (let index = 0; index < 2; index++) {
+      await act(async () => { renderer!.root.findAllByProps({ className: 'fh-merge-forward-card' }).at(-1)!.props.onClick(); });
+    }
+    expect(JSON.stringify(renderer!.toJSON())).toContain('unknown_session');
+    expect(renderer!.root.findAllByProps({ className: 'fh-drawer-back' })).toHaveLength(1);
+    expect(renderer!.root.findAllByProps({ className: 'fh-drawer-retry' })).toHaveLength(1);
+  });
+
+  it.each([true, false])('ignores the older expansion in the cache and drawer (switch session=%s)', async switchSession => {
+    stubBrowserWindow();
+    const pending: Array<(response: Response) => void> = [];
+    vi.stubGlobal('fetch', () => new Promise<Response>(resolve => pending.push(resolve)));
+    const props = (sessionId: string) => ({ sessionId, messages: [{ messageId: 'same', msgType: 'merge_forward',
+      parts: [{ type: 'merge_forward' as const, messageId: 'same', title: 'Forward' }] }] });
+    await act(async () => { renderer = TestRenderer.create(React.createElement(FeishuHistoryView, props('first'))); });
+    const click = async (className: string) => {
+      await act(async () => { renderer!.root.findByProps({ className }).props.onClick(); });
+    };
+    await click('fh-merge-forward-card');
+    if (switchSession) {
+      await act(async () => { renderer!.update(React.createElement(FeishuHistoryView, props('second'))); });
+    } else {
+      await click('fh-drawer-close');
+    }
+    await click('fh-merge-forward-card');
+    const resolve = async (index: number, content: string) => {
+      await act(async () => { pending[index]!(Response.json({ ok: true, messages: [{ content }] })); });
+    };
+    await resolve(1, 'current message');
+    await resolve(0, 'obsolete message');
+    await click('fh-drawer-close');
+    await click('fh-merge-forward-card');
+    expect(pending).toHaveLength(2);
+    expect(JSON.stringify(renderer!.toJSON())).toContain('current message');
+    expect(JSON.stringify(renderer!.toJSON())).not.toContain('obsolete message');
+  });
+
+  it('renders Feishu Schema 2.0 card with colored header, table, collapsible panel toggle, and XSS-safe markdown', async () => {
+    const cardHtml = renderFeishuMarkdownHtml(
+      'Hello <script>alert(1)</script> [bad](javascript:alert(1)) [ok](https://example.com) <font color="green">**94%**</font> <at id="ou_1"></at>',
+      { mentions: [{ id: 'ou_1', name: 'Alice' }] },
+    );
+    expect(cardHtml).not.toContain('<script>');
+    expect(cardHtml).not.toContain('href="javascript:');
+    expect(cardHtml).toContain('href="https://example.com"');
+    expect(cardHtml).toContain('fh-font-green');
+    expect(cardHtml).toContain('@Alice');
+
+    // Single-pass inline tokenization prevents placeholder amplification, attribute breakout,
+    // code-block HTML injection, and broken nested <font><text_tag> rendering.
+    const nestedHtml = renderFeishuMarkdownHtml(
+      '<font color="grey"><text_tag color="blue">Beta</text_tag> <at id="ou_1"></at> **bold**</font>',
+      { mentions: [{ id: 'ou_1', name: 'Alice' }] },
+    );
+    expect(nestedHtml).toContain('fh-font-grey');
+    expect(nestedHtml).toContain('fh-tag-blue');
+    expect(nestedHtml).toContain('Beta');
+    expect(nestedHtml).toContain('@Alice');
+    expect(nestedHtml).toContain('<strong>bold</strong>');
+    expect(nestedHtml).not.toContain('FHPLACEHOLDERTOKEN');
+
+    const breakoutHtml = renderFeishuMarkdownHtml(
+      '<text_tag color="red">X</text_tag> [click](https://example.com/?a=FHPLACEHOLDERTOKEN0END)\n```\nFHPLACEHOLDERTOKEN0END\n```',
+    );
+    expect(breakoutHtml).toContain('href="https://example.com/?a=FHPLACEHOLDERTOKEN0END"');
+    expect(breakoutHtml).not.toContain('href="https://example.com/?a=<span');
+
+    const bombInput = Array.from({ length: 12 }, (_, i) =>
+      `<text_tag>FHPLACEHOLDERTOKEN${i + 1}END FHPLACEHOLDERTOKEN${i + 1}END</text_tag>`,
+    ).join(' ');
+    const bombOut = renderFeishuMarkdownHtml(bombInput);
+    expect(bombOut.length).toBeLessThan(bombInput.length * 4);
+
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(FeishuCardRenderer, {
+        sessionId: 'sess-card',
+        messageId: 'om_card_1',
+        card: {
+          schema: '2.0',
+          header: {
+            title: '任务完成',
+            subtitle: '副标题',
+            template: 'green',
+            textTags: [{ text: 'SUCCESS', color: 'green' }],
+          },
+          elements: [
+            { tag: 'markdown', content: '执行摘要 **OK**' },
+            {
+              tag: 'table',
+              columns: [
+                { name: 'k', display_name: '项', data_type: 'text' },
+                { name: 'v', display_name: '值', data_type: 'options' },
+              ],
+              rows: [{ k: '状态', v: [{ text: '通过', color: 'green' }] }],
+            },
+            {
+              tag: 'collapsible_panel',
+              expanded: false,
+              header: { title: { tag: 'plain_text', content: '思考过程' } },
+              elements: [{ tag: 'markdown', content: '隐藏的思考细节' }],
+            },
+            {
+              tag: 'column_set',
+              columns: [
+                {
+                  tag: 'column',
+                  width: 'auto',
+                  elements: [
+                    { tag: 'button', type: 'primary', text: { content: '打开链接' }, url: 'https://example.com/ok' },
+                    { tag: 'button', type: 'danger', text: { content: '恶意链接' }, url: 'javascript:alert(1)' },
+                    { tag: 'select_static', placeholder: { content: '模型' }, options: [{ text: { content: 'Sonnet' }, value: 's' }] },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      }));
+    });
+
+    const initialTree = JSON.stringify(renderer!.toJSON());
+    expect(initialTree).toContain('fh-card-header-green');
+    expect(initialTree).toContain('任务完成');
+    expect(initialTree).toContain('fh-card-table');
+    // Collapsible panel starts collapsed
+    expect(initialTree).not.toContain('隐藏的思考细节');
+    // Safe external button is <a>, javascript: button is read-only <span>
+    const links = renderer!.root.findAllByType('a');
+    expect(links.map(l => l.props.href)).toEqual(['https://example.com/ok']);
+
+    // Expand collapsible panel
+    const toggleBtn = renderer!.root.findByProps({ className: 'fh-card-panel-head' });
+    await act(async () => { toggleBtn.props.onClick(); });
+    expect(JSON.stringify(renderer!.toJSON())).toContain('隐藏的思考细节');
+  });
+
+  it('mounts optional footer slot on HistoryModal without breaking callers that omit it', async () => {
+    stubBrowserWindow();
+    store.replaceSnapshot([
+      { sessionId: 'sess-slot-1', status: 'idle', larkAppId: 'cli_a', cliId: 'claude', title: 'Slot test' },
+    ], null);
+    const state: HistoryState = {
+      sessionId: 'sess-slot-1',
+      loading: false,
+      messages: [{ messageId: 'om_1', senderId: 'ou_1', senderType: 'user', msgType: 'text', content: 'hi' }],
+    };
+
+    const withFooter = renderToStaticMarkup(React.createElement(HistoryModal, {
+      state,
+      onClose: () => {},
+      footer: React.createElement('div', { 'data-slot': 'composer' }, 'Reply input slot'),
+    }));
+    expect(withFooter).toContain('history-modal-footer');
+    expect(withFooter).toContain('Reply input slot');
+
+    const withoutFooter = renderToStaticMarkup(React.createElement(HistoryModal, {
+      state,
+      onClose: () => {},
+    }));
+    expect(withoutFooter).not.toContain('history-modal-footer');
+
+    // Empty initial window with hasMore:true still offers "Load earlier messages"
+    const emptyWithMore = renderToStaticMarkup(React.createElement(HistoryModal, {
+      state: { sessionId: 'sess-slot-1', loading: false, messages: [], hasMore: true, pageToken: 'tok_2' },
+      onClose: () => {},
+      onLoadMore: () => {},
+    }));
+    expect(emptyWithMore).toContain('fh-load-more-btn');
+
+    // QuoteBar & ReactionBar unit checks
+    const quoteHtml = renderToStaticMarkup(React.createElement(FeishuQuoteBar, { parentId: 'om_missing' }));
+    expect(quoteHtml).toContain('fh-quote-bar');
+    expect(renderToStaticMarkup(React.createElement(FeishuReactionBar, { reactions: [] }))).toBe('');
+  });
+
+  // 源码结构护栏(K4)：验证亮/暗两套主题的 --fh-* 颜色 token 成对定义，避免暗色主题漏配回落亮色背景
+  it('defines matching --fh-* theme tokens for both light (:root) and dark (:root[data-theme="dark"]) themes', () => {
+    const css = readFileSync(new URL('../src/dashboard/web/session-history/session-history.css', import.meta.url), 'utf8');
+    const lightBlock = css.match(/:root\s*\{([\s\S]*?)\}/)?.[1] ?? '';
+    const darkBlock = css.match(/:root\[data-theme="dark"\]\s*\{([\s\S]*?)\}/)?.[1] ?? '';
+    const extractTokens = (block: string) =>
+      [...block.matchAll(/(--fh-[a-z0-9-]+)\s*:/g)].map(m => m[1]).sort();
+
+    const lightTokens = extractTokens(lightBlock);
+    const darkTokens = extractTokens(darkBlock);
+    expect(lightTokens.length).toBeGreaterThan(20);
+    expect(darkTokens).toEqual(lightTokens);
+  });
+});

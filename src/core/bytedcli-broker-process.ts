@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { constants, accessSync, lstatSync, realpathSync, statSync } from 'node:fs';
+import { constants, accessSync, existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, delimiter, relative, resolve } from 'node:path';
 import { BYTEDCLI_AUDITED_RELEASE, assertBytedcliAuditedRelease } from './bytedcli-operation-policy.js';
 import type { BytedcliExecErrorCode } from '../cli/bytedcli-exec-protocol.js';
@@ -119,7 +119,9 @@ export async function discoverBytedcliTrustedCli(options: {
   accessSync(runtime, constants.X_OK);
   if (!statSync(runtime).isFile() || !owned(runtime) || !owned(dirname(runtime))) throw new BytedcliBrokerError('executor_unavailable');
   let searchPath: string[];
-  try { searchPath = [...new Set(options.path.split(delimiter).map(dir => realpathSync(dir))
+  // bun run adds ancestor node_modules/.bin entries even when they do not exist.
+  // They are not helper authority; discard them before canonicalizing fixed helpers.
+  try { searchPath = [...new Set(options.path.split(delimiter).filter(dir => isAbsolute(dir) && existsSync(dir)).map(dir => realpathSync(dir))
     .filter(dir => BYTEDCLI_TRUSTED_HELPER_DIRECTORIES.includes(dir)))]; }
   catch { throw new BytedcliBrokerError('executor_unavailable'); }
   const path = [dirname(runtime), ...searchPath].join(delimiter);

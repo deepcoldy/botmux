@@ -1,10 +1,14 @@
 import type { AvailableBytedcliOperationPreset, PluginBytedcliOperationPresetsSnapshot } from '../../core/plugins/bytedcli-operation-presets-protocol.js';
 import { BYTEDCLI_OPERATION_CATALOG, BYTEDCLI_AUDITED_RELEASE, BYTEDCLI_OPERATION_CATALOG_VERSION } from '../../core/bytedcli-operation-catalog.js';
-import { BYTEDCLI_OPERATION_POLICY_SCHEMA, BYTEDCLI_OPERATION_POLICY_STATUS_SCHEMA, parseBytedcliOperationPolicy, resolveBytedcliOperationRule, type BytedcliOperationPolicyStatus } from '../../core/bytedcli-operation-policy-config.js';
+import { BYTEDCLI_OPERATION_POLICY_SCHEMA, BYTEDCLI_OPERATION_POLICY_STATUS_SCHEMA, parseBytedcliOperationPolicy, resolveBytedcliOperationRule, resolveBytedcliCustomCommandRule,
+  type BytedcliCustomCommandRule, type BytedcliOperationPolicyStatus } from '../../core/bytedcli-operation-policy-config.js';
+import { bytedcliCustomCommandMatches } from '../../core/bytedcli-custom-commands.js';
+import {bytedcliDeclaredEffectSummary} from '../../core/bytedcli-command-declaration.js';
 import { bytecloudBrokerEnabled } from '../../core/identity-policy.js';
+import { BytedcliCommandRuleEditor } from './bytedcli-command-rule-editor.js';
 import { BotProfileRequestContext } from './wecom-bot-config.js';
 import { WecomBotDefaultsCard } from './wecom-bot-defaults-card.js';
-import { botCliDisplayOptions, BotAgentSettings, BotProfileLayout, BotRosterRow, BotProfileIdentityFields, BotCliField, BotModelField, BotSettingActions, BotSettingSection } from './bot-profile-ui.js';
+import { botCliDisplayOptions, BotProfileLayout, BotRosterRow, BotProfileIdentityFields, BotCliField, BotModelField, BotSettingActions, BotSettingSection } from './bot-profile-ui.js';
 import {
   botProfileCapabilities,
   botProfileSectionProps,
@@ -46,6 +50,7 @@ import { StreamingCardPinToggle } from './streaming-card-pin-toggle.js';
 import { BlockedUsersEditor } from './blocked-users-editor.js';
 import { QuietPresetSection } from './quiet-preset-section.js';
 import { PromptCacheEditor } from './prompt-cache-editor.js';
+import { normalizeLauncherCommand, supportsLocalLauncher } from '../../core/cli-launcher-command.js';
 import { resolvePromptCachePolicy, type PromptCacheConfig } from '../../services/prompt-cache-policy.js';
 import { ProviderRecoveryEditor } from './provider-recovery-editor.js';
 import type { ProviderRecoveryConfig } from '../../services/provider-recovery-policy.js';
@@ -114,6 +119,8 @@ import { SessionEnvEditor } from './session-env-editor.js';
 import { zeroPromptInjectionUnsupportedReason, type ZeroPromptUnsupportedReason } from '../../core/zero-prompt-support.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { confirm } from './confirm-modal.js';
+import { supportsUnifiedReplyCardCli } from '../../utils/unified-reply-card-cli.js';
+import { CardBehaviorExample } from './card-behavior-example.js';
 import { useT } from './react-hooks.js';
 import { DropdownField, ModelPickerField, type DropdownFieldOption } from './field-controls.js';
 import {
@@ -3517,6 +3524,11 @@ export function BotAgentSection(props: {
   const previousAutoSettings = useRef<TraexAutoModelPreviousSettings>({ ...bot.traexAutoModel?.previousSettings });
   const [cliKey, setCliKey] = useState(initialKey);
   const [cliSelectionTouched, setCliSelectionTouched] = useState(false);
+  const [customLauncherMode, setCustomLauncherMode] = useState(Boolean(bot.localLauncherConfigSupported && bot.wrapperCli && initialKey === selectedAgentCliId(initialKey)));
+  const [launcherCommand, setLauncherCommand] = useState(bot.wrapperCli ?? '');
+  const [launcherTouched, setLauncherTouched] = useState(false);
+  const [launcherError, setLauncherError] = useState<string | null>(null);
+  const launcherInput = useRef<HTMLInputElement>(null);
   const [model, setModel] = useState(autoDraftRef.current.enabled ? 'auto'
     : typeof bot.model === 'string' ? bot.model : '');
   const [autoModelEnabled, setAutoModelEnabled] = useState(autoDraftRef.current.enabled);
@@ -3611,6 +3623,10 @@ export function BotAgentSection(props: {
   useEffect(() => {
     setCliKey(agentSelectionKey(bot, props.sessionFallback));
     setCliSelectionTouched(false);
+    setCustomLauncherMode(Boolean(bot.localLauncherConfigSupported && bot.wrapperCli && agentSelectionKey(bot, props.sessionFallback) === selectedAgentCliId(agentSelectionKey(bot, props.sessionFallback))));
+    setLauncherCommand(bot.wrapperCli ?? '');
+    setLauncherTouched(false);
+    setLauncherError(null);
     const stored = selectedAgentCliId(agentSelectionKey(bot, props.sessionFallback)) === 'traex'
       ? readAutoModelDraft(providerBotKey(bot)) : undefined;
     const draft = autoModelDraftFromConfig(bot.traexAutoModel, {
@@ -3725,12 +3741,17 @@ export function BotAgentSection(props: {
     fetchDshProfiles().then(list => { if (!stale) { setDshProfileList(list); if (!list.includes(dshProfile) && dshProfile !== '') { setDshProfile(''); } } });
     return () => { stale = true; };
   }, [cliKey]);
-  const modelCandidates = mergeModelCandidates(suggestions, detectedModels?.models ?? null);
-  const detectedLiveCount = detectedModels?.source === 'live' ? detectedModels.models.length : 0;
+  const launcherCatalogReady = customLauncherMode && !launcherTouched && detectedModels?.capabilityStatus === 'confirmed';
+  const modelCandidates = customLauncherMode
+    ? launcherCatalogReady ? detectedModels?.models ?? [] : []
+    : mergeModelCandidates(suggestions, detectedModels?.models ?? null);
+  const detectedLiveCount = (!customLauncherMode || launcherCatalogReady) && detectedModels?.source === 'live' ? detectedModels.models.length : 0;
   const modelName = model.trim().toLowerCase();
   const modelCapabilities = detectedModels?.modelCapabilities
     ?.find(item => item.slug.toLowerCase() === modelName);
-  const serviceTierChoices = modelCapabilities
+  const launcherModelConfirmed = launcherCatalogReady && Boolean(modelCapabilities);
+  const launcherReasoningConfirmed = launcherModelConfirmed && liveCodexReasoningEfforts(detectedModels?.reasoningEffortsByModel, model) !== undefined;
+  const serviceTierChoices = modelCapabilities && (!customLauncherMode || launcherModelConfirmed)
     ? modelCapabilities.serviceTiers.filter((tier): tier is 'priority' | 'ultrafast' =>
         tier === 'priority' || tier === 'ultrafast')
     : [];
@@ -3745,6 +3766,9 @@ export function BotAgentSection(props: {
     const previousKey = cliKey;
     setCliKey(nextKey);
     setCliSelectionTouched(true);
+    setLauncherCommand(selectedCliOption(cliState.options, nextKey)?.wrapperCli ?? '');
+    setLauncherTouched(false);
+    setLauncherError(null);
     // A saved profile applies only to native Codex. Leaving Codex with a
     // profile still selected must explicitly clear it on save (the daemon
     // rejects the combination); coming back before saving restores it.
@@ -3802,6 +3826,19 @@ export function BotAgentSection(props: {
     setAgentStatus(null);
     setRuntimeStatus(null);
     setNativePolicyErrors({ model: null, effort: null });
+    if (launcherTouched) {
+      try { normalizeLauncherCommand(launcherCommand); }
+      catch {
+        setLauncherError(tr('botDefaults.launcherInvalid'));
+        launcherInput.current?.focus();
+        return;
+      }
+    }
+    if (customLauncherMode && !launcherCommand.trim()) {
+      setLauncherError(tr('botDefaults.launcherRequired'));
+      launcherInput.current?.focus();
+      return;
+    }
     let cliRuntime: CliRuntimeConfig | null | undefined;
     if (runtimeTouched) cliRuntime = null;
     if (runtimeTouched && cliKey === 'codex' && runtimeDraft.mode === 'custom') {
@@ -3915,6 +3952,7 @@ export function BotAgentSection(props: {
         cliId: cliKey,
         ...(codexProfileTouched ? { codexProfile: codexProfile || null } : {}),
         ...(cliSelectionTouched ? { replaceCliSelection: true } : {}),
+        ...(launcherTouched ? { wrapperCli: launcherCommand.trim() || null } : {}),
         model,
         ...(saveCliId === 'traex' && (autoModelTouched || autoModelEnabled)
           ? { traexAutoModel: autoConfig.config ?? null } : {}),
@@ -3945,7 +3983,9 @@ export function BotAgentSection(props: {
           cliPathOverride: res.body.cliPathOverride === undefined
             ? runtimeTouched ? null : bot.cliPathOverride ?? null
             : res.body.cliPathOverride,
-          wrapperCli: res.body.wrapperCli ?? null,
+          wrapperCli: res.body.wrapperCli === undefined
+            ? launcherTouched ? launcherCommand.trim() || null : bot.wrapperCli ?? null
+            : res.body.wrapperCli,
           cliLaunchMode: res.body.cliLaunchMode ?? null,
           model: res.body.model ?? '',
           traexAutoModel: res.body.traexAutoModel ?? undefined,
@@ -4085,7 +4125,9 @@ export function BotAgentSection(props: {
           ].filter(Boolean).join(' · ')
           : blocked
             ? tr('botDefaults.agentBlockedBySessions', { detail: blocked })
-            : typeof res.body?.message === 'string' && res.body.message
+            : res.body?.error === 'reasoning_capabilities_unconfirmed'
+              ? tr('botDefaults.launcherCapabilitiesUnconfirmed')
+              : typeof res.body?.message === 'string' && res.body.message
               ? res.body.message
               : responseErrorText(res);
         const text = `✗ ${detail}`;
@@ -4194,6 +4236,7 @@ export function BotAgentSection(props: {
       const live = isTraex
         ? capability?.contextVariants?.find(entry => entry.id === modelBackendVariant)?.reasoningEfforts ?? capability?.reasoningEfforts
         : isCodexSelection && !codexProfile ? liveCodexReasoningEfforts(detectedModels?.reasoningEffortsByModel, model) : undefined;
+      if (customLauncherMode) return launcherModelConfirmed ? live?.filter(isCodexReasoningEffort) ?? [] : [];
       const levels = live?.filter(isCodexReasoningEffort)
         ?? reasoningEffortsForCliModel(reasoningCatalogKey(cliKey), model);
       // The bot's saved Codex pair already passed config load. Unless the live
@@ -4209,7 +4252,7 @@ export function BotAgentSection(props: {
         ? CODEX_REASONING_EFFORTS.filter(effort => effort === savedEffort || levels.includes(effort))
         : levels;
     },
-    [bot.model, bot.reasoningEffort, cliKey, codexProfile, codexProfileTouched, detectedModels, initialKey, isCodexSelection, isTraex, model, modelBackendVariant, runtimeTouched],
+    [bot.model, bot.reasoningEffort, cliKey, codexProfile, codexProfileTouched, detectedModels, initialKey, isCodexSelection, isTraex, model, modelBackendVariant, runtimeTouched, customLauncherMode, launcherModelConfirmed],
   );
   const nativeReasoningEffortOptions = useMemo(
     () => nativeModelMode === 'custom'
@@ -4226,8 +4269,9 @@ export function BotAgentSection(props: {
     // The static table is the fallback for "no catalogue", not evidence while
     // the probe is still in flight (it would clear a catalogue-only max/ultra).
     if (isCodexSelection && !modelCatalogSettled) return;
+    if (customLauncherMode && !launcherReasoningConfirmed) return;
     if (reasoningEffort && !reasoningEffortOptions.includes(reasoningEffort)) setReasoningEffort('');
-  }, [reasoningEffort, reasoningEffortOptions, isTraex, isCodexSelection, modelCatalogSettled, detectedModels, model]);
+  }, [reasoningEffort, reasoningEffortOptions, isTraex, isCodexSelection, modelCatalogSettled, detectedModels, model, customLauncherMode, launcherReasoningConfirmed]);
   useEffect(() => {
     if (nativeModelMode !== 'custom') {
       if (nativePolicyErrors.model) setNativePolicyErrors(current => ({ ...current, model: null }));
@@ -4263,7 +4307,7 @@ export function BotAgentSection(props: {
   // Old dashboard payloads can omit agentSelectionKey while still carrying a
   // legacy wrapperCli. Keep the custom-runtime editor hidden until the user
   // explicitly selects bare Codex; structured runtimes and wrappers cannot mix.
-  const isBareCodex = cliKey === 'codex' && (!bot.wrapperCli || cliSelectionTouched);
+  const isBareCodex = cliKey === 'codex' && !customLauncherMode && !launcherCommand.trim();
   const usesAlternativeCodexExecutable = isBareCodex && runtimeDraft.mode !== 'official';
 
   // 与添加机器人弹窗一致：按名称首字母排序，便于在 20+ 个 CLI 里定位。
@@ -4285,11 +4329,88 @@ export function BotAgentSection(props: {
     { value: 'none', label: tr('botDefaults.runtimeProviderNone') },
   ];
 
-  if(props.commonOnly)return <BotAgentSettings cli={{value:cliKey,disabled:agentBusy,options:cliOptions,onChange:updateCli}} model={{value:model,onChange:setModel,options:modelCandidates,disabled:agentBusy||modelDisabledByCli,dataInput:'agentModel',ariaLabel:tr('botDefaults.agentModel'),defaultLabel:tr('botDefaults.modelPickerDefault'),customLabel:tr('botDefaults.modelPickerCustom'),includeDefault:true,menuClassName:'bd-field-menu'}} actions={{action:'save-agent',label:tr('botDefaults.agentSave'),busy:agentBusy,onSave:()=>void saveAgent(),section:true,status:agentStatus,statusAttr:'data-agent-status'}}/>;
+  const launcherCliField = (<BotCliField value={customLauncherMode ? 'custom-local-cli' : cliKey} disabled={agentBusy}
+        options={[...cliOptions, ...(bot.localLauncherConfigSupported ? [{value:'custom-local-cli',label:tr('botDefaults.customLocalCli')}] : [])]}
+        onChange={key => {
+          if (key === 'custom-local-cli') {
+            const currentCommand = launcherCommand;
+            updateCli(supportsLocalLauncher(selectedCliId, bot.antigravityTransport) && !option?.cliLaunchMode ? selectedCliId : 'codex');
+            setCustomLauncherMode(true);
+            setLauncherCommand(currentCommand);
+            setLauncherTouched(true);
+          } else {
+            updateCli(key);
+            setCustomLauncherMode(false);
+          }
+        }}
+        hint={!customLauncherMode && availabilityStatus==='unavailable'&&!usesAlternativeCodexExecutable?<small className="hint-warn">{tr('botDefaults.agentMissingHint',{command:option?.command??cliKey})}</small>:undefined}/>);
+  const launcherControls = (<>{/* The same custom entry is available in compact and full Agent settings. */}
+{customLauncherMode ? (
+        <div className="bd-row">
+          <div className="bd-field">
+            <FieldTitle help={tr('botDefaults.launcherCompatibilityHelp')}>{tr('botDefaults.launcherCompatibility')}</FieldTitle>
+            <DropdownField dataInput="agentLauncherCompatibility" ariaLabel={tr('botDefaults.launcherCompatibility')}
+              value={cliKey} disabled={agentBusy}
+              options={cliOptions.filter(entry => entry.value === selectedAgentCliId(entry.value) && supportsLocalLauncher(entry.value, bot.antigravityTransport))}
+              onChange={key => {
+                const command = launcherCommand;
+                updateCli(key);
+                setLauncherCommand(command);
+                setLauncherTouched(true);
+                setCustomLauncherMode(true);
+              }} />
+          </div>
+        </div>
+      ) : null}
+      {customLauncherMode && bot.localLauncherConfigSupported && supportsLocalLauncher(selectedCliId, bot.antigravityTransport) && !option?.cliLaunchMode ? (
+        <div className="bd-row" data-local-launcher="">
+          <label>
+            <FieldTitle help={tr('botDefaults.launcherHelp')}>{tr('botDefaults.launcherTitle')}</FieldTitle>
+            <input
+              ref={launcherInput}
+              type="text"
+              name="localLauncherCommand"
+              data-input="agentLauncherCommand"
+              value={launcherCommand}
+              disabled={agentBusy}
+              autoComplete="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              placeholder={tr('botDefaults.launcherPlaceholder')}
+              aria-invalid={!!launcherError}
+              onChange={event => {
+                const value = event.currentTarget.value;
+                setLauncherCommand(value);
+                setLauncherTouched(true);
+                setLauncherError(null);
+                if (value.trim() && (runtimeDraft.mode !== 'official' || bot.cliPathOverride)) {
+                  setRuntimeDraft(runtimeDraftFromBot({ cliRuntime: null, cliPathOverride: null }));
+                  setRuntimeTouched(true);
+                }
+              }}
+            />
+          </label>
+          <small className={launcherError ? 'hint-warn' : 'hint'} aria-live="polite">
+            {launcherError ?? tr('botDefaults.launcherNote')}
+          </small>
+          <small data-launcher-capability-status="" role="status" className={launcherModelConfirmed ? 'hint-ok' : 'hint-warn'}>
+            {tr(launcherTouched ? 'botDefaults.launcherCapabilitiesPending' : launcherModelConfirmed ? 'botDefaults.launcherCapabilitiesConfirmed' : 'botDefaults.launcherCapabilitiesUnconfirmed')}
+          </small>
+        </div>
+      ) : null}
+  </>);
+  if (props.commonOnly) return <BotSettingSection title={tr('botDefaults.sectionAgent')}>
+    {launcherCliField}{launcherControls}
+    <BotModelField value={model} onChange={setModel} options={modelCandidates} disabled={agentBusy || modelDisabledByCli}
+      dataInput="agentModel" ariaLabel={tr('botDefaults.agentModel')} defaultLabel={tr('botDefaults.modelPickerDefault')}
+      customLabel={tr('botDefaults.modelPickerCustom')} includeDefault menuClassName="bd-field-menu" />
+    <BotSettingActions action="save-agent" label={tr('botDefaults.agentSave')} busy={agentBusy} onSave={() => void saveAgent()}
+      section status={agentStatus} statusAttr="data-agent-status" />
+  </BotSettingSection>;
   return (
     <BotSettingSection title={tr('botDefaults.sectionAgent')}>
       <AgentManagedLock lock={props.lock} section="exec">
-      <BotCliField value={cliKey} disabled={agentBusy} options={cliOptions} onChange={updateCli} hint={availabilityStatus==='unavailable'&&!usesAlternativeCodexExecutable?<small className="hint-warn">{tr('botDefaults.agentMissingHint',{command:option?.command??cliKey})}</small>:undefined}/>
+      {launcherCliField}{launcherControls}
       {isBareCodex ? (
         <div className="bd-codex-runtime" data-codex-runtime="">
           <div className="bd-runtime-heading">
@@ -4684,6 +4805,9 @@ export function BotAgentSection(props: {
                   value,
                   label: tr(`botDefaults.agentReasoningEffort${value === 'xhigh' ? 'Xhigh' : value[0]!.toUpperCase() + value.slice(1)}`),
                 })),
+                ...(customLauncherMode && reasoningEffort && !reasoningEffortOptions.includes(reasoningEffort) ? [{
+                  value: reasoningEffort, label: `${reasoningEffort} (${tr('botDefaults.launcherSavedUnconfirmed')})`, disabled: true,
+                }] : []),
               ]}
               onChange={next => setReasoningEffort(next as 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra')}
             />
@@ -4704,6 +4828,7 @@ export function BotAgentSection(props: {
                 { value: 'default', label: tr('botDefaults.agentServiceTierDefault') },
                 ...serviceTierValues.map(value => ({
                   value,
+                  disabled: customLauncherMode && !serviceTierChoices.includes(value),
                   label: value === 'priority'
                     ? tr('botDefaults.agentServiceTierPriority')
                     : value === 'ultrafast'
@@ -5513,6 +5638,7 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
   const [info, setInfo] = useState<{
     bytedcliOperationPolicy?: BytedcliOperationPolicyStatus;
     bytedcliOperationPresets?: PluginBytedcliOperationPresetsSnapshot;
+    bytedcliCommandDiscoverySupported?: boolean;
     authorizedCount?: number;
     tokenStoreAdvisory?: string;
     mcpAdvisory?: string;
@@ -5525,9 +5651,6 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
   const [operationFilter, setOperationFilter] = useState<typeof BYTEDCLI_POLICY_FILTERS[number]>('all');
   const operationFilterRefs = useRef<Array<HTMLButtonElement | null>>([]);
   useEffect(() => { setOperationFilter('all'); }, [bot.larkAppId]);
-  const operationRows = BYTEDCLI_OPERATION_CATALOG.filter(row => row.effect === 'read' || row.effect === 'write');
-  const filteredOperations = operationRows.filter(row => operationFilter === 'all'
-    || policy?.bytedcliOperationPolicy?.rules[row.id] === operationFilter);
   function selectOperationFilter(index: number): void {
     const nextIndex = (index + BYTEDCLI_POLICY_FILTERS.length) % BYTEDCLI_POLICY_FILTERS.length;
     setOperationFilter(BYTEDCLI_POLICY_FILTERS[nextIndex]!);
@@ -5556,24 +5679,38 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
     else if (hostPolicy.global?.state === 'default' || hostPolicy.global?.state === 'valid') {
       try {
         globalPolicy = parseBytedcliOperationPolicy({ schema: BYTEDCLI_OPERATION_POLICY_SCHEMA, cliVersion: BYTEDCLI_AUDITED_RELEASE,
-          catalogVersion: BYTEDCLI_OPERATION_CATALOG_VERSION, rules: hostPolicy.global.rules });
+          catalogVersion: BYTEDCLI_OPERATION_CATALOG_VERSION, rules: hostPolicy.global.rules,
+          ...(hostPolicy.global.customCommands !== undefined ? {customCommands: hostPolicy.global.customCommands} : {}) });
         policyState = 'ready';
       } catch { policyState = 'unavailable'; }
     }
   }
-  function saveOperationRule(operationId: string, value: string): void {
-    if (busy || !strict || policyState !== 'ready') return;
+  const customCommands = policy?.bytedcliOperationPolicy?.customCommands ?? [];
+  const customPaths = [...new Map([...globalPolicy?.customCommands ?? [], ...customCommands]
+    .map(row => [row.path.join(' '), row.path])).values()].sort((a, b) => a.join(' ') < b.join(' ') ? -1 : 1);
+  const operationRows = [
+    ...customPaths.map(path => ({kind: 'custom' as const, id: `custom.${path.join('.')}`, path,
+      effect: bytedcliDeclaredEffectSummary([...globalPolicy?.customCommands??[],...customCommands]
+        .filter(row=>bytedcliCustomCommandMatches(row.path,['--site','cn',...path]))), condition: undefined})),
+    ...BYTEDCLI_OPERATION_CATALOG.filter(row => row.effect === 'read' || row.effect === 'write').map(row => ({...row, kind: 'builtin' as const})),
+  ];
+  const botRuleFor = (row: typeof operationRows[number]) => row.kind === 'custom'
+    ? customCommands.find(command => command.path.join(' ') === row.path.join(' '))?.rule
+    : policy?.bytedcliOperationPolicy?.rules[row.id];
+  const filteredOperations = operationRows.filter(row => operationFilter === 'all' || botRuleFor(row) === operationFilter);
+  async function saveOperationRule(operationId: string, value: string): Promise<boolean> {
+    if (busy || !strict || policyState !== 'ready') return false;
     const rules = { ...policy?.bytedcliOperationPolicy?.rules };
     if (value === '') delete rules[operationId];
     else rules[operationId] = value as 'machine' | 'actor' | 'deny';
     try {
-      const parsed = parseBytedcliOperationPolicy({ schema: BYTEDCLI_OPERATION_POLICY_SCHEMA, cliVersion: BYTEDCLI_AUDITED_RELEASE,
+      const parsed = parseBytedcliOperationPolicy({ ...policy?.bytedcliOperationPolicy, schema: BYTEDCLI_OPERATION_POLICY_SCHEMA, cliVersion: BYTEDCLI_AUDITED_RELEASE,
         catalogVersion: BYTEDCLI_OPERATION_CATALOG_VERSION, rules });
-      void save({ ...policyWith({}), enabled, bytedcliOperationPolicy: parsed }, true);
-    } catch { setStatus({ ok: false, text: tr('botDefaults.bytedcliPolicyInvalidRule') }); }
+      return await save({ ...policyWith({}), enabled, bytedcliOperationPolicy: parsed }, true);
+    } catch { setStatus({ ok: false, text: tr('botDefaults.bytedcliPolicyInvalidRule') }); return false; }
   }
 
-  async function save(next: BotDefaultsRow['triggerUserAuth'], commandRules = false): Promise<void> {
+  async function save(next: BotDefaultsRow['triggerUserAuth'], commandRules = false): Promise<boolean> {
     const previous = policy;
     patchBot(bot.larkAppId, { triggerUserAuth: next });
     const saved = await saveBotField({
@@ -5587,6 +5724,20 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
     });
     // A GET triggered by the optimistic patch may have read the pre-save policy.
     if (saved) setPolicyRefresh(value => value + 1);
+    return saved;
+  }
+
+  async function saveCustomCommand(previousPath: readonly string[] | undefined, command: BytedcliCustomCommandRule | undefined): Promise<boolean> {
+    if (busy || !strict || policyState !== 'ready' || hostPolicy?.customCommandsSupported !== true) return false;
+    const customCommands = [...policy?.bytedcliOperationPolicy?.customCommands ?? []]
+      .filter(row => row.path.join(' ') !== previousPath?.join(' '));
+    if (command) customCommands.push(command);
+    try {
+      const parsed = parseBytedcliOperationPolicy({ ...policy?.bytedcliOperationPolicy, schema: BYTEDCLI_OPERATION_POLICY_SCHEMA,
+        cliVersion: BYTEDCLI_AUDITED_RELEASE, catalogVersion: BYTEDCLI_OPERATION_CATALOG_VERSION,
+        rules: policy?.bytedcliOperationPolicy?.rules ?? {}, customCommands });
+      return await save({ ...policyWith({}), enabled, bytedcliOperationPolicy: parsed }, true);
+    } catch { setStatus({ ok: false, text: tr('botDefaults.bytedcliPolicyInvalidRule') }); return false; }
   }
 
   async function applyOperationPreset(preset: AvailableBytedcliOperationPreset): Promise<void> {
@@ -5772,6 +5923,20 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
           {tr(`botDefaults.bytedcliPolicyState.${policyState}`)}
         </p>
         <p className="bd-section-note">{tr('botDefaults.bytedcliPolicyHelp')}</p>
+        <BytedcliCommandRuleEditor key={bot.larkAppId} botPolicy={policy?.bytedcliOperationPolicy} globalPolicy={globalPolicy}
+          disabled={busy || policyState !== 'ready'} supported={hostPolicy?.customCommandsSupported === true}
+          declarationsSupported={hostPolicy?.commandDeclarationsSupported===true}
+          discoverySupported={info?.bytedcliCommandDiscoverySupported === true}
+          onDiscover={async (path, signal) => {
+            const response = await fetch(`/api/bots/${encodeURIComponent(bot.larkAppId)}/bytedcli-command-discovery`, {
+              method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({path}), signal,
+            });
+            const body = await response.json();
+            if (!response.ok || body.ok !== true) throw new Error(body.error ?? 'discovery_unavailable');
+            return body.command;
+          }}
+          errorText={status?.text} onSave={saveCustomCommand}>
+          {customActions => <>
         <div className="segmented" role="tablist" aria-label={tr('botDefaults.bytedcliPolicyOverride')}
           style={{ flexWrap: 'wrap', maxWidth: '100%', marginBottom: '8px' }}>
           {BYTEDCLI_POLICY_FILTERS.map((filter, index) => (
@@ -5787,7 +5952,7 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
                 else if (event.key === 'End') { event.preventDefault(); selectOperationFilter(BYTEDCLI_POLICY_FILTERS.length - 1); }
               }}>
               {tr(`botDefaults.bytedcliPolicyFilter.${filter}`)} ({filter === 'all' ? operationRows.length
-                : operationRows.filter(row => policy?.bytedcliOperationPolicy?.rules[row.id] === filter).length})
+                : operationRows.filter(row => botRuleFor(row) === filter).length})
             </button>
           ))}
         </div>
@@ -5797,22 +5962,57 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
             <thead><tr>{['Command', 'Effect', 'Global', 'Override', 'Effective'].map(column =>
               <th key={column} style={{ padding: '8px' }}>{tr(`botDefaults.bytedcliPolicy${column}`)}</th>)}</tr></thead>
             <tbody>{filteredOperations.map(row => {
-              const effective = policyState === 'ready' ? resolveBytedcliOperationRule(row.id, globalPolicy, policy?.bytedcliOperationPolicy ?? undefined) : undefined;
-              const conditionId = `${policyTableId}-${row.id}-condition`;
-              return <tr key={row.id} style={{ borderTop: '1px solid var(--border)' }}>
+              const custom = row.kind === 'custom', argv = ['--site', 'cn', ...row.path];
+              const effective = policyState === 'ready' ? custom
+                ? resolveBytedcliCustomCommandRule(argv, globalPolicy, policy?.bytedcliOperationPolicy ?? undefined)
+                : resolveBytedcliOperationRule(row.id, globalPolicy, policy?.bytedcliOperationPolicy ?? undefined) : undefined;
+              const globalCustom = custom && globalPolicy ? resolveBytedcliCustomCommandRule(argv, globalPolicy) : undefined;
+              const globalMatches = custom && globalPolicy?.customCommands?.some(command => bytedcliCustomCommandMatches(command.path, argv));
+              const globalRule = custom ? globalMatches && globalCustom ? globalCustom.enabled ? globalCustom.identity : 'deny' : 'inherit'
+                : globalPolicy?.rules[row.id] ?? 'inherit';
+              const conditionId = `${policyTableId}-${row.id}-condition`, rule = botRuleFor(row);
+              const declaration=custom?(customCommands.find(c=>c.path.join(' ')===row.path.join(' '))
+                ??globalPolicy?.customCommands?.find(c=>c.path.join(' ')===row.path.join(' '))):undefined;
+              return <tr key={row.id} style={{ borderTop: '1px solid var(--border)' }}
+                {...(custom ? {'data-action': `bytedcli-custom-row-${row.path.join(' ')}`, 'data-identity': effective?.identity, 'data-enabled': effective?.enabled} : {})}>
                 <td style={{ padding: '8px', width: '48%', whiteSpace: 'normal', overflowWrap: 'anywhere' }}>
-                  <code style={{ display: 'block', whiteSpace: 'normal' }}>{row.id}</code>
-                  <span style={{ display: 'block', marginTop: '4px' }}>{row.path.join(' ')}</span>
-                  {row.condition ? <small id={conditionId} style={{ display: 'block', marginTop: '4px', lineHeight: 1.5 }}>{row.condition}</small> : null}
+                  {custom ? <>
+                    <code>bytedcli {row.path.join(' ')} …</code>
+                    <span className="bd-command-rule-custom-label">{tr('botDefaults.bytedcliRuleCustomLabel')}</span>
+                    {declaration?.parameters?<small data-action={`bytedcli-parameters-${row.id}`} style={{display:'block',marginTop:4}}>
+                      {[...declaration.parameters.flags,...declaration.parameters.positionals].map(p=>`${p.name}${p.required?' *':''} (${p.type})`).join(', ')||tr('botDefaults.bytedcliParameters.noArguments')}
+                    </small>:null}
+                    {typeof declaration?.effect==='object'?<small style={{display:'block',marginTop:4}}>
+                      {declaration.effect.rules.map(r=>`${r.flag}=${r.equals}: ${tr(`botDefaults.bytedcliPolicyEffect.${r.effect}`)}`).join('; ')}
+                      {'; '}{tr('botDefaults.bytedcliParameters.defaultEffect')}: {tr(`botDefaults.bytedcliPolicyEffect.${declaration.effect.default}`)}
+                    </small>:null}
+                    <div className="actions" style={{marginTop: '8px'}}>
+                      <button type="button" disabled={customActions.disabled} data-action={`bytedcli-custom-edit-${row.path.join(' ')}`}
+                        aria-label={`${tr('botDefaults.bytedcliRuleEdit')}: ${row.path.join(' ')}`} onClick={() => customActions.edit(row.path)}>{tr('botDefaults.bytedcliRuleEdit')}</button>
+                      {rule ? <button type="button" disabled={customActions.disabled} data-action={`bytedcli-custom-delete-${row.path.join(' ')}`}
+                        aria-label={`${tr('botDefaults.bytedcliRuleDelete')}: ${row.path.join(' ')}`} onClick={() => customActions.remove(row.path)}>{tr('botDefaults.bytedcliRuleDelete')}</button> : null}
+                    </div>
+                  </> : <>
+                    <code style={{ display: 'block', whiteSpace: 'normal' }}>{row.id}</code>
+                    <span style={{ display: 'block', marginTop: '4px' }}>{row.path.join(' ')}</span>
+                    {row.condition ? <small id={conditionId} style={{ display: 'block', marginTop: '4px', lineHeight: 1.5 }}>{row.condition}</small> : null}
+                  </>}
                 </td>
                 <td data-action={`bytedcli-effect-${row.id}`} data-effect={row.effect}>{tr(`botDefaults.bytedcliPolicyEffect.${row.effect}`)}</td>
-                <td>{policyState === 'ready' ? tr(`botDefaults.bytedcliPolicyRule.${globalPolicy?.rules[row.id] ?? 'inherit'}`) : '—'}</td>
-                <td><select data-action={`bytedcli-policy-${row.id}`} value={policy?.bytedcliOperationPolicy?.rules[row.id] ?? ''}
-                  disabled={busy || policyState !== 'ready'} aria-label={`${tr('botDefaults.bytedcliPolicyOverride')}: ${row.id}`}
+                <td>{policyState === 'ready' ? tr(`botDefaults.bytedcliPolicyRule.${globalRule}`) : '—'}</td>
+                <td><select data-action={`bytedcli-policy-${row.id}`} value={rule ?? ''}
+                  disabled={custom ? customActions.disabled : busy || policyState !== 'ready'} aria-label={`${tr('botDefaults.bytedcliPolicyOverride')}: ${custom ? row.path.join(' ') : row.id}`}
                   aria-describedby={row.condition ? conditionId : undefined}
-                  onChange={event => saveOperationRule(row.id, event.currentTarget.value)}>
+                  onChange={event => {
+                    const value = event.currentTarget.value;
+                    if (custom) void saveCustomCommand(row.path, value ? {
+                      ...customCommands.find(command=>command.path.join(' ')===row.path.join(' '))
+                        ??globalPolicy?.customCommands?.find(command=>command.path.join(' ')===row.path.join(' ')),
+                      path: row.path, rule: value as BytedcliCustomCommandRule['rule']} : undefined);
+                    else void saveOperationRule(row.id, value);
+                  }}>
                   <option value="">{tr('botDefaults.bytedcliPolicyRule.inherit')}</option>
-                  <option value="machine">{tr('botDefaults.bytedcliPolicyRule.machine')}</option>
+                  {row.kind === 'builtin' && row.execution === 'host-git' ? null : <option value="machine">{tr('botDefaults.bytedcliPolicyRule.machine')}</option>}
                   <option value="actor">{tr('botDefaults.bytedcliPolicyRule.actor')}</option>
                   <option value="deny">{tr('botDefaults.bytedcliPolicyRule.deny')}</option>
                 </select></td>
@@ -5828,6 +6028,8 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
             </tbody>
           </table>
         </div>
+          </>}
+        </BytedcliCommandRuleEditor>
         <div className="actions">
           <button type="button" disabled={busy || policyState === 'pending'} onClick={() => setPolicyRefresh(value => value + 1)}>{tr('botDefaults.bytedcliPolicyRefresh')}</button>
           <button type="button" data-action="bytedcli-policy-clear" disabled={busy || policyState !== 'ready'}
@@ -7387,6 +7589,13 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
     <section className="bd-section" aria-busy={busy !== null}>
       <h3 className="bd-section-title">{tr('botDefaults.sectionCard')}</h3>
       <div className="bd-card-settings">
+        {providerOf(bot) === 'lark' && !bot.apiOnly && <CardBehaviorExample
+          cliId={bot.cliId ?? 'claude-code'}
+          unified={replyMode === 'unified' && !botSandboxBlocksReplyCard(bot)
+            && supportsUnifiedReplyCardCli(bot.cliId ?? 'claude-code') && !['riff', 'mojo'].includes(bot.backendType ?? '')}
+          separateStatus={!disableStreaming}
+          reactions={!silentReactions} activity={cotEnabled} nativeCot={nativeCot} tools={showTools} pinStatus={pinStreamingCard}
+        />}
         <section className="bd-card-setting-group" data-card-feedback-group>
           <h4 className="bd-card-setting-heading">{tr('botDefaults.cardFeedbackGroup')}</h4>
           <div className="bd-row bd-card-display">
@@ -8393,8 +8602,6 @@ function SessionModeSection(props: {
   const [chatManagerStatus, setChatManagerStatus] = useState<StatusMessage>(null);
   const [chatManagerSharedTopic, setChatManagerSharedTopic] = useState(props.bot.chatManagerSharedTopic === true);
   const [chatManagerSharedTopicStatus, setChatManagerSharedTopicStatus] = useState<StatusMessage>(null);
-  const [groupSecretary, setGroupSecretary] = useState(props.bot.groupSecretaryEnabled === true);
-  const [groupSecretaryStatus, setGroupSecretaryStatus] = useState<StatusMessage>(null);
 
   useEffect(() => {
     setP2p(normalizeP2pMode(props.bot.p2pMode));
@@ -8413,9 +8620,6 @@ function SessionModeSection(props: {
   useEffect(() => {
     setChatManagerSharedTopic(props.bot.chatManagerSharedTopic === true);
   }, [props.bot.chatManagerSharedTopic]);
-  useEffect(() => {
-    setGroupSecretary(props.bot.groupSecretaryEnabled === true);
-  }, [props.bot.groupSecretaryEnabled]);
 
   async function saveP2p(next: string): Promise<void> {
     const mode = normalizeP2pMode(next);
@@ -8649,19 +8853,6 @@ function SessionModeSection(props: {
         }}
       />
       <div className="bd-mode-group-side" style={{ margin: '0 0 8px' }}><StatusSpan status={chatManagerSharedTopicStatus} attr={{ 'data-chat-manager-shared-topic-status': '' }} /></div>
-
-      <ToggleRow
-        checked={groupSecretary}
-        disabled={busy === 'groupSecretary'}
-        dataAction="toggle-group-secretary"
-        title={tr('botDefaults.groupSecretaryTitle')}
-        help={tr('botDefaults.groupSecretaryHelp')}
-        onChange={checked => {
-          setGroupSecretary(checked);
-          void saveCardMode('groupSecretary', { groupSecretaryEnabled: checked }, setGroupSecretaryStatus);
-        }}
-      />
-      <div className="bd-mode-group-side" style={{ margin: '0 0 8px' }}><StatusSpan status={groupSecretaryStatus} attr={{ 'data-group-secretary-status': '' }} /></div>
 
       <footer className="bd-session-mode-footer">{tr('botDefaults.sessionModeFooter')}</footer>
 

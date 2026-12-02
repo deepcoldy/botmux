@@ -61,7 +61,8 @@ type ScheduleTargetRunResult = {
 type ScheduleRunLogEntry = {
   id: string;
   taskId: string;
-  trigger: 'scheduler' | 'dashboard';
+  trigger: 'scheduler' | 'dashboard' | 'message';
+  triggerMessageId?: string;
   startedAt: string;
   finishedAt: string;
   durationMs: number;
@@ -941,7 +942,9 @@ function ScheduleRunLogDialog(props: {
                         <dt>{tr('schedules.logs.trigger')}</dt>
                         <dd>{selected.trigger === 'dashboard'
                           ? tr('schedules.logs.triggerDashboard')
-                          : tr('schedules.logs.triggerScheduler')}</dd>
+                          : selected.trigger === 'message'
+                            ? `${tr('schedules.logs.triggerMessage')}${selected.triggerMessageId ? ` · ${selected.triggerMessageId}` : ''}`
+                            : tr('schedules.logs.triggerScheduler')}</dd>
                       </div>
                       <div>
                         <dt>{tr('schedules.logs.duration')}</dt>

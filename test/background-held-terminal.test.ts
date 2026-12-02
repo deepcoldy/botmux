@@ -81,6 +81,7 @@ vi.mock('../src/services/frozen-card-store.js', () => ({
 }));
 
 vi.mock('../src/core/session-manager.js', () => ({
+  prepareFollowUpReforkInput: (_ds: unknown, input: unknown) => input,
   ensureSessionWhiteboard: vi.fn(),
   persistStreamCardState: vi.fn(),
 }));
@@ -112,7 +113,8 @@ vi.mock('@larksuiteoapi/node-sdk', () => ({
   LoggerLevel: { info: 2 },
 }));
 
-import { __testOnly_setSuspendBackingVerifier, __testOnly_setupWorkerHandlers, initWorkerPool, killWorker, suspendWorker } from '../src/core/worker-pool.js';
+import { __testOnly_setSuspendBackingVerifier, __testOnly_setupWorkerHandlers, initWorkerPool, killWorker, noteTurnDispatchAttempt, suspendWorker } from '../src/core/worker-pool.js';
+import * as webhookCredentials from '../src/core/webhook-tool-credential.js';
 import { dashboardEventBus } from '../src/core/dashboard-events.js';
 import type { DaemonSession } from '../src/core/types.js';
 import { loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
@@ -694,6 +696,34 @@ describe('CoT message of a turn that ended with background tasks running', () =>
       expect(patches.at(-1)).toContain('"Bash"');
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('revokes Webhook credentials at the current terminal even when background authority is retained', async () => {
+    const { ds, worker } = setup({ cliId: 'claude-code' });
+    const turnId = 'trg_runas_webhook_terminal';
+    noteTurnDispatchAttempt(ds, turnId, 2);
+    ds.managedTurnOrigin = { turnId, dispatchAttempt: 2, capability: 'cap_retry' };
+    const clear = vi.spyOn(webhookCredentials, 'clearWebhookToolCredential');
+    const forget = vi.spyOn(webhookCredentials, 'forgetWebhookGitPreDispatchProcesses');
+    const sendTerminal = (dispatchAttempt: number) => Promise.all(worker.listeners('message').map(listener =>
+      listener.call(worker, {
+        type: 'turn_terminal', sessionId: ds.session.sessionId, turnId, dispatchAttempt,
+        status: 'completed', authorityHeldForBackground: true, backgroundTasks: 1,
+      })));
+    try {
+      await sendTerminal(1);
+      expect(clear).not.toHaveBeenCalled();
+      expect(forget).not.toHaveBeenCalled();
+
+      const settling = sendTerminal(2);
+      expect(clear).toHaveBeenCalledExactlyOnceWith(turnId);
+      expect(forget).toHaveBeenCalledExactlyOnceWith(ds, turnId);
+      expect(ds.managedTurnOrigin?.capability).toBe('cap_retry');
+      await settling;
+    } finally {
+      clear.mockRestore();
+      forget.mockRestore();
     }
   });
 

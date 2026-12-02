@@ -27,6 +27,16 @@ const record = { phase: 'intent', daemonBootId: 'boot', botAppId: 'app', session
   catalogVersion: '2026-11-26.1', effect: 'write', accountFingerprint: 'sha256:person', source: 'local', resources: { repo: 'org/repo', mr: '1' },
   inputDigest: 'sha256:digest', timestamp: new Date().toISOString() };
 describe('private durable broker audit', () => {
+  it('persists Git branch and fixed commit metadata while refusing malformed or unrelated resource fields', async () => {
+    const path = root(); const audit = new BytedcliBrokerAudit(path);
+    const git = { ...record, operationId: 'git.push', resources: { repo: 'ecom/mix', branch: 'topic/test', commit: 'a'.repeat(40) } };
+    await audit.append(git);
+    expect(readCommittedBytedcliAudit(path)[0].resources).toEqual(git.resources);
+    for (const resources of [{ ...git.resources, branch: '../master' }, { ...git.resources, commit: 'HEAD' }, { ...git.resources, secret: 'value' }]) {
+      await expect(audit.append({ ...git, resources })).rejects.toThrow();
+    }
+    await expect(audit.append({ ...record, resources: git.resources })).rejects.toThrow();
+  });
   it('preserves an active other-daemon historical append while acknowledging an independent new intent', async () => {
     const path = root(); const legacy = join(path, 'audit.jsonl');
     const history = Buffer.from(JSON.stringify({ ...record, requestId: 'prior-daemon-intent' }) + '\n');

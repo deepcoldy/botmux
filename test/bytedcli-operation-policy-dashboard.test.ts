@@ -51,6 +51,16 @@ async function panel(initial:any, status:any, presets:any={presets:[],issues:[]}
   const control=(action:string)=>renderer.root.findByProps({'data-action':action});
   return {requests,reads,renderer,control,close:async()=>{await act(async()=>renderer.unmount());}};
 }
+it('keeps host Git pushes personal while allowing an explicit administrator denial',async()=>{
+ const p=await panel(full,summary());try{
+  const push=p.control('bytedcli-policy-git.push');
+  expect(push.findAllByType('option').map(o=>o.props.value)).toEqual(['','actor','deny']);
+  expect(p.control('bytedcli-effective-git.push').props['data-identity']).toBe('actor');
+  await act(async()=>push.props.onChange({currentTarget:{value:'deny'}}));
+  expect(p.requests.at(-1).bytedcliOperationPolicy.rules['git.push']).toBe('deny');
+  expect(p.control('bytedcli-effective-git.push').props['data-enabled']).toBe(false);
+ }finally{await p.close();}
+});
 it('command controls expose true effect and the global floor; writes expose explicit machine exceptions',async()=>{
  const p=await panel(full,summary());try{
   const read=p.control('bytedcli-policy-codebase.mr.list');expect(read.props.value).toBe('machine');
@@ -98,6 +108,154 @@ it('identity tabs filter explicit Bot rules and filtered edits preserve hidden r
   await act(async()=>p.control('bytedcli-policy-filter-all').props.onClick());
   expect(visible()).toHaveLength(total);expect(visible()).toContain('codebase.mr.close');expect(visible()).toContain('codebase.repo.list');
  }finally{await p.close();}
+});
+it('creates an undeclared command even with a fully configured catalog and preserves identity settings', async()=>{
+ const allRules=Object.fromEntries(BYTEDCLI_OPERATION_CATALOG.filter(row=>row.effect==='read'||row.effect==='write').map(row=>[row.id,'actor']));
+ const initial=parseTriggerUserAuthConfig({...full,bytedcliOperationPolicy:config(allRules)})!;
+ const p=await panel(initial,summary(initial));try{
+  await act(async()=>p.control('bytedcli-rule-add').props.onClick());
+  expect(p.control('bytedcli-rule-save').props.disabled).toBe(true);
+  await act(async()=>p.control('bytedcli-rule-command').props.onChange({currentTarget:{value:'bytedcli new-service inspect'}}));
+  expect(p.control('bytedcli-rule-identity').props.value).toBe('actor');
+  await act(async()=>p.control('bytedcli-rule-identity').props.onChange({currentTarget:{value:'machine'}}));
+  expect(p.control('bytedcli-rule-preview').props['data-effect']).toBe('unknown');
+  expect(p.control('bytedcli-rule-preview').props['data-identity']).toBe('machine');
+  await act(async()=>p.control('bytedcli-rule-form').props.onSubmit({preventDefault(){}}));
+  expect(p.requests).toHaveLength(1);
+  expect(parseTriggerUserAuthConfig(p.requests[0])).toEqual({...initial,bytedcliOperationPolicy:{...config(allRules),customCommands:[{path:['new-service','inspect'],rule:'machine',effect:'unknown'}]}});
+  expect(p.renderer.root.findAllByProps({'data-action':'bytedcli-rule-form'})).toHaveLength(0);
+  expect(p.control('bytedcli-custom-row-new-service inspect').props['data-identity']).toBe('machine');
+  expect(p.control('bytedcli-custom-row-new-service inspect').type).toBe('tr');
+  expect(p.control('bytedcli-custom-row-new-service inspect').parent!.type).toBe('tbody');
+ }finally{await p.close();}
+});
+it('edits parameter declarations and conditional effects and preserves them through inline identity changes',async()=>{
+ const command={path:['new-service','inspect'],rule:'machine',parameters:{flags:[{name:'--id',type:'integer',required:true,min:1,max:100}],positionals:[]},effect:'read'};
+ const initial=parseTriggerUserAuthConfig({...full,bytedcliOperationPolicy:{...config({}),customCommands:[command]}})!;
+ const p=await panel(initial,(bot:any)=>summary(bot,{}));try{
+  expect(p.control('bytedcli-effect-custom.new-service.inspect').props['data-effect']).toBe('read');
+  await act(async()=>p.control('bytedcli-policy-custom.new-service.inspect').props.onChange({currentTarget:{value:'actor'}}));
+  expect(p.requests.at(-1).bytedcliOperationPolicy.customCommands).toEqual([{...command,rule:'actor'}]);
+  await act(async()=>p.control('bytedcli-custom-edit-new-service inspect').props.onClick());
+  expect(p.control('bytedcli-parameter-flag-0-name').props.value).toBe('--id');
+  await act(async()=>p.control('bytedcli-parameter-flag-add').props.onClick());
+  await act(async()=>p.control('bytedcli-parameter-flag-1-name').props.onChange({currentTarget:{value:'--check-only'}}));
+  await act(async()=>p.control('bytedcli-parameter-flag-1-type').props.onChange({currentTarget:{value:'boolean'}}));
+  await act(async()=>p.control('bytedcli-rule-effect').props.onChange({currentTarget:{value:'conditional'}}));
+  await act(async()=>p.control('bytedcli-effect-condition-0-flag').props.onChange({currentTarget:{value:'--check-only'}}));
+  await act(async()=>p.control('bytedcli-effect-condition-0-equals').props.onChange({currentTarget:{value:'true'}}));
+  await act(async()=>p.control('bytedcli-rule-form').props.onSubmit({preventDefault(){}}));
+  const saved=p.requests.at(-1).bytedcliOperationPolicy.customCommands[0];
+  expect(saved).toMatchObject({rule:'actor',parameters:{flags:[...command.parameters.flags,{name:'--check-only',type:'boolean'}],positionals:[]},effect:{default:'write',rules:[{flag:'--check-only',equals:'true',effect:'read'}]}});
+  expect(p.control('bytedcli-effect-custom.new-service.inspect').props['data-effect']).toBe('conditional');
+ }finally{await p.close();}
+});
+it('custom and built-in commands share the table, explicit identity filters and row editing',async()=>{
+ const customCommands=[{path:['new-service','inspect'],rule:'machine'},{path:['new-service','lookup'],rule:'actor'}];
+ const initial=parseTriggerUserAuthConfig({...full,bytedcliOperationPolicy:{...config(full.bytedcliOperationPolicy!.rules),customCommands}})!;
+ const global=parseBytedcliOperationPolicy({...config({}),customCommands:[{path:['new-service','inspect'],rule:'actor'},{path:['host-service','get'],rule:'deny'}]});
+ const status=(bot:any)=>projectBytedcliOperationPolicyStatus({revision:'unified',policy:global},bot.bytedcliOperationPolicy,true);
+ const p=await panel(initial,status);
+ const visible=()=>p.renderer.root.findAllByType('select').map(select=>select.props['data-action']).filter(action=>String(action).startsWith('bytedcli-policy-'));
+ const text=(node:any):string=>typeof node==='string'?node:(node.children??[]).map(text).join('');
+ try{
+  const table=p.renderer.root.findAllByType('table');expect(table).toHaveLength(1);
+  expect(table[0]!.findAllByProps({'data-action':'bytedcli-custom-row-new-service inspect'})).toHaveLength(1);
+  expect(p.renderer.root.findAllByProps({'data-action':'bytedcli-custom-list'})).toHaveLength(0);
+  const total=BYTEDCLI_OPERATION_CATALOG.filter(row=>row.effect==='read'||row.effect==='write').length;
+  expect(text(p.control('bytedcli-policy-filter-all'))).toContain(`(${total+3})`);
+  expect(p.control('bytedcli-custom-row-new-service inspect').props['data-identity']).toBe('actor');
+  expect(p.control('bytedcli-custom-row-host-service get').props['data-enabled']).toBe(false);
+  await act(async()=>p.control('bytedcli-policy-filter-machine').props.onClick());
+  expect(visible().sort()).toEqual(['bytedcli-policy-codebase.mr.list','bytedcli-policy-custom.new-service.inspect']);
+  expect(text(p.control('bytedcli-policy-filter-machine'))).toContain('(2)');
+  await act(async()=>p.control('bytedcli-policy-custom.new-service.inspect').props.onChange({currentTarget:{value:'actor'}}));
+  expect(p.requests.at(-1).bytedcliOperationPolicy).toEqual({...initial.bytedcliOperationPolicy,customCommands:customCommands.map(row=>({...row,rule:'actor'}))});
+  expect(visible()).toEqual(['bytedcli-policy-codebase.mr.list']);
+  await act(async()=>p.control('bytedcli-policy-filter-actor').props.onClick());
+  expect(visible().sort()).toEqual(['bytedcli-policy-custom.new-service.inspect','bytedcli-policy-custom.new-service.lookup']);
+  expect(text(p.control('bytedcli-policy-filter-actor'))).toContain('(2)');
+  await act(async()=>p.control('bytedcli-custom-edit-new-service inspect').props.onClick());
+  expect(p.control('bytedcli-rule-command').props.value).toBe('new-service inspect');
+  await act(async()=>p.control('bytedcli-rule-cancel').props.onClick());
+  await act(async()=>p.control('bytedcli-custom-delete-new-service inspect').props.onClick());
+  expect(p.requests.at(-1).bytedcliOperationPolicy.customCommands).toEqual([{path:['new-service','lookup'],rule:'actor'}]);
+  await act(async()=>p.control('bytedcli-policy-filter-all').props.onClick());
+  expect(p.control('bytedcli-custom-row-new-service inspect')).toBeDefined();
+  expect(p.control('bytedcli-policy-custom.new-service.inspect').props.value).toBe('');
+  expect(p.control('bytedcli-custom-row-new-service inspect').props['data-identity']).toBe('actor');
+ }finally{await p.close();}
+});
+it('custom path validation blocks built-ins, control commands and duplicates while cancelling keeps storage unchanged',async()=>{
+ const initial={...full,bytedcliOperationPolicy:{...config(full.bytedcliOperationPolicy!.rules),customCommands:[{path:['new-service','inspect'],rule:'actor'}]}};
+ const p=await panel(initial,summary(initial));try{
+  await act(async()=>p.control('bytedcli-rule-add').props.onClick());
+  for(const value of ['codebase mr list','new-service login','new-service *','new-service inspect']){
+   await act(async()=>p.control('bytedcli-rule-command').props.onChange({currentTarget:{value}}));
+   expect(p.control('bytedcli-rule-save').props.disabled).toBe(true);
+   expect(p.control('bytedcli-rule-validation').props.role).toBe('alert');
+   await act(async()=>p.control('bytedcli-rule-form').props.onSubmit({preventDefault(){}}));
+  }
+  await act(async()=>p.control('bytedcli-rule-command').props.onChange({currentTarget:{value:'new-service future'}}));
+  expect(p.control('bytedcli-rule-save').props.disabled).toBe(false);
+  await act(async()=>p.control('bytedcli-rule-cancel').props.onClick());expect(p.requests).toEqual([]);
+ }finally{await p.close();}
+});
+it('edits custom paths and deletes Bot rules while showing inherited global restrictions',async()=>{
+ const global=parseBytedcliOperationPolicy({...config({}),customCommands:[{path:['new-service'],rule:'actor'}]});
+ const initial={...full,bytedcliOperationPolicy:{...config(full.bytedcliOperationPolicy!.rules),customCommands:[{path:['new-service','inspect'],rule:'machine'}]}};
+ const status=(bot:any)=>projectBytedcliOperationPolicyStatus({revision:'custom',policy:global},bot.bytedcliOperationPolicy,true);
+ const p=await panel(initial,status);try{
+  expect(p.control('bytedcli-custom-row-new-service inspect').props['data-identity']).toBe('actor');
+  await act(async()=>p.control('bytedcli-custom-edit-new-service inspect').props.onClick());
+  expect(p.control('bytedcli-rule-command').props.value).toBe('new-service inspect');
+  // Opening a legacy identity-only row normalizes it to an explicit unknown
+  // floor, so the form already represents a valid change (save is enabled).
+  expect(p.control('bytedcli-rule-save').props.disabled).toBe(false);
+  await act(async()=>p.control('bytedcli-rule-command').props.onChange({currentTarget:{value:'new-service future'}}));
+  await act(async()=>p.control('bytedcli-rule-form').props.onSubmit({preventDefault(){}}));
+  expect(p.requests.at(-1).bytedcliOperationPolicy.customCommands).toEqual([{path:['new-service','future'],rule:'machine',effect:'unknown'}]);
+  expect(p.control('bytedcli-custom-row-new-service future').props['data-identity']).toBe('actor');
+  await act(async()=>p.control('bytedcli-custom-delete-new-service future').props.onClick());
+  expect(p.requests.at(-1).bytedcliOperationPolicy).toEqual(config(full.bytedcliOperationPolicy!.rules));
+  expect(p.control('bytedcli-custom-row-new-service').props['data-identity']).toBe('actor');
+  expect(p.renderer.root.findAllByProps({'data-action':'bytedcli-custom-delete-new-service'})).toHaveLength(0);
+ }finally{await p.close();}
+});
+it('failed custom saves roll back and retain the draft', async()=>{
+ const p=await panel(full,summary(),undefined,true);try{
+  await act(async()=>p.control('bytedcli-rule-add').props.onClick());
+  await act(async()=>p.control('bytedcli-rule-command').props.onChange({currentTarget:{value:'new-service inspect'}}));
+  await act(async()=>p.control('bytedcli-rule-identity').props.onChange({currentTarget:{value:'deny'}}));
+  await act(async()=>p.control('bytedcli-rule-form').props.onSubmit({preventDefault(){}}));
+  expect(p.requests).toHaveLength(1);
+  expect(p.renderer.root.findAllByProps({'data-action':'bytedcli-custom-row-new-service inspect'})).toHaveLength(0);
+  expect(p.control('bytedcli-rule-command').props.value).toBe('new-service inspect');expect(p.control('bytedcli-rule-identity').props.value).toBe('deny');
+  expect(p.control('bytedcli-rule-error').props.role).toBe('alert');expect(p.control('bytedcli-rule-save').props.disabled).toBe(false);
+ }finally{await p.close();}
+});
+it('old hosts block custom creation while still allowing built-in rule editing',async()=>{
+ const status={...summary(),customCommandsSupported:undefined};
+ const p=await panel(full,status);try{
+  expect(p.control('bytedcli-rule-add').props.disabled).toBe(true);
+  await act(async()=>p.control('bytedcli-rule-add').props.onClick());expect(p.renderer.root.findAllByProps({'data-action':'bytedcli-rule-form'})).toHaveLength(0);
+  await act(async()=>p.control('bytedcli-policy-codebase.mr.close').props.onChange({currentTarget:{value:'actor'}}));
+  expect(p.requests).toHaveLength(1);
+ }finally{await p.close();}
+});
+it('built-in edits and identity mode changes retain custom commands; failed deletion rolls back',async()=>{
+ const customCommands=[{path:['new-service','inspect'],rule:'machine'}];
+ const initial={...full,bytedcliOperationPolicy:{...config(full.bytedcliOperationPolicy!.rules),customCommands}};
+ const p=await panel(initial,summary(initial));try{
+  await act(async()=>p.control('bytedcli-policy-codebase.mr.close').props.onChange({currentTarget:{value:'actor'}}));
+  expect(p.requests.at(-1).bytedcliOperationPolicy.customCommands).toEqual(customCommands);
+  await act(async()=>p.control('cli-identity-mode-machine').props.onClick());expect(p.requests.at(-1).bytedcliOperationPolicy.customCommands).toEqual(customCommands);
+  await act(async()=>p.control('cli-identity-mode-mixed').props.onClick());expect(p.control('bytedcli-custom-row-new-service inspect')).toBeDefined();
+ }finally{await p.close();}
+ const failed=await panel(initial,summary(initial),undefined,true);try{
+  await act(async()=>failed.control('bytedcli-custom-delete-new-service inspect').props.onClick());
+  expect(failed.control('bytedcli-custom-row-new-service inspect')).toBeDefined();expect(failed.control('bytedcli-rule-error').props.role).toBe('alert');
+ }finally{await failed.close();}
 });
 it.each([
  {label:'missing policy',initial:undefined,mode:'machine'},
@@ -193,6 +351,9 @@ it('failed mode changes roll back to machine with all saved rules hidden',async(
 it.each([{label:'old daemon',status:undefined},{label:'v1 daemon',status:{...summary(),schema:'botmux.bytedcli-operation-policy-status.v1'}},{label:'unknown catalog',status:{...summary(),catalogVersion:'old'}},{label:'invalid global',status:{...summary(),global:{state:'invalid',revision:'invalid',errorCode:'operation_policy_invalid'}}}])('unavailable or invalid host state blocks rule saves but permits emergency disable ($label)',async ({status})=>{
  const p=await panel(full,status);try{
   const select=p.control('bytedcli-policy-codebase.mr.list');expect(select.props.disabled).toBe(true);
+  expect(p.control('bytedcli-rule-add').props.disabled).toBe(true);
+  await act(async()=>p.control('bytedcli-rule-add').props.onClick());
+  expect(p.renderer.root.findAllByProps({'data-action':'bytedcli-rule-form'})).toHaveLength(0);
   await act(async()=>select.props.onChange({currentTarget:{value:'deny'}}));expect(p.requests).toEqual([]);
   await act(async()=>p.control('bytedcli-policy-clear').props.onClick());expect(p.requests).toEqual([]);
   await act(async()=>p.control('cli-identity-mode-machine').props.onClick());expect(p.requests.at(-1).enabled).toBe(false);
@@ -256,6 +417,26 @@ it('actual old-client updates retain rules; explicit null clears, and invalid po
   const before=readFileSync(botsFile,'utf8');expect((await put({bytedcliOperationPolicy:bad})).status).toBe(400);expect(readFileSync(botsFile,'utf8')).toBe(before);
  }
  expect((await put({bytedcliOperationPolicy:null})).status).toBe(200);expect(stored()).not.toHaveProperty('bytedcliOperationPolicy');expect(stored()).toMatchObject({enabled:false,allowOwnerActor:true,dispatchOnly:full.dispatchOnly});
+});
+it('real HTTP custom create/edit/delete persists atomically and old clients preserve definitions',async()=>{
+ const before=readFileSync(botsFile,'utf8'),cfg=getBot('cli_dashboard_policy').config,previous=cfg.triggerUserAuth;
+ const customCommands=[{path:['new-service','inspect'],rule:'machine'}];
+ const definition={...config({'codebase.mr.list':'actor'}),customCommands};
+ const stored=()=>JSON.parse(readFileSync(botsFile,'utf8'))[0].triggerUserAuth;
+ try{
+  expect((await put({bytedcliOperationPolicy:definition})).status).toBe(200);
+  expect(stored().bytedcliOperationPolicy).toEqual(definition);
+  expect((await get()).bytedcliOperationPolicy).toMatchObject({customCommandsSupported:true,botCustomCommands:customCommands});
+  expect((await put({gitCommitIdentity:false})).status).toBe(200);expect(stored().bytedcliOperationPolicy).toEqual(definition);
+  const persisted=readFileSync(botsFile,'utf8');
+  for(const custom of [[...customCommands,...customCommands],[{path:['auth','login'],rule:'machine'}],[{path:['codebase','mr','list'],rule:'machine'}]]){
+   expect((await put({bytedcliOperationPolicy:{...definition,customCommands:custom}})).status).toBe(400);expect(readFileSync(botsFile,'utf8')).toBe(persisted);
+  }
+  const changed={...definition,customCommands:[{path:['new-service','future'],rule:'deny'}]};
+  expect((await put({bytedcliOperationPolicy:changed})).status).toBe(200);expect(stored().bytedcliOperationPolicy).toEqual(changed);
+  expect((await put({bytedcliOperationPolicy:{...changed,customCommands:[]}})).status).toBe(200);
+  expect(stored().bytedcliOperationPolicy).toEqual(config({'codebase.mr.list':'actor'}));
+ }finally{writeFileSync(botsFile,before);cfg.triggerUserAuth=previous;}
 });
 
 it('writes saved by the real HTTP route keep machine effect and migrate valid legacy rules atomically',async()=>{

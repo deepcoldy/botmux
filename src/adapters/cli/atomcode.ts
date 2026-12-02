@@ -7,6 +7,7 @@ import { writeRunnerInput } from './runner-input.js';
 import { runnerArgv0 } from '../../core/self-spawn.js';
 import { resolveRunnerPath } from './runner-path.js';
 import { atomcodeDataDir, detectAtomcodeModels } from '../../services/atomcode-models.js';
+import { atomcodeResumeTargetExists, discoverAtomcodeSessions } from '../../services/atomcode-sessions.js';
 import type { CliAdapter } from './types.js';
 
 export { atomcodeDataDir } from '../../services/atomcode-models.js';
@@ -16,7 +17,7 @@ export { atomcodeDataDir } from '../../services/atomcode-models.js';
  *  IDs are persisted through the runner control channel and restored via
  *  `session/resume` after idle release or crash/restart. */
 export function createAtomcodeAdapter(pathOverride?: string): CliAdapter {
-  const rawBin = pathOverride ?? 'atomcode';
+  const rawBin = pathOverride?.trim() || 'atomcode';
   let cachedBin: string | undefined;
   let dataDir = atomcodeDataDir();
   const nativeBin = () => (cachedBin ??= resolveCommandReal(rawBin));
@@ -33,6 +34,9 @@ export function createAtomcodeAdapter(pathOverride?: string): CliAdapter {
     allowExtraArgs: false,
     sandboxExtraExecPaths() {
       return [nativeBin()];
+    },
+    versionCommand() {
+      return { bin: nativeBin(), args: ['--version'] };
     },
     buildArgs({
       resume,
@@ -76,6 +80,12 @@ export function createAtomcodeAdapter(pathOverride?: string): CliAdapter {
       return args;
     },
     resumeRequiresCliSessionId: true,
+    checkResumeTargetExists({ cliSessionId, workingDir, dataDir: explicitDataDir, env }) {
+      return atomcodeResumeTargetExists({ cliSessionId, workingDir, dataDir: explicitDataDir, env });
+    },
+    listResumableSessions({ limit, exclude, env, targetId }) {
+      return discoverAtomcodeSessions({ limit, exclude, env, targetId });
+    },
     buildResumeCommand({ cliSessionId }) {
       if (!cliSessionId) return null;
       // ACP wire IDs carry an `acp-` prefix; interactive `atomcode resume` expects the bare native ID.

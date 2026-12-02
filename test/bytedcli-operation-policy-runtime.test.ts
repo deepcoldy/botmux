@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,11 +8,11 @@ import { BytedcliCredentialResolver } from '../src/core/bytedcli-broker-credenti
 import { BytedcliBrokerError } from '../src/core/bytedcli-broker-process.js';
 import { createBytedcliHostOperationPolicyReader } from '../src/core/bytedcli-host-operation-policy.js';
 import { parseBytedcliOperationPolicy } from '../src/core/bytedcli-operation-policy-config.js';
-import { parseBytedcliOperation } from '../src/core/bytedcli-operation-policy.js';
+import { parseBytedcliOperation, applyBytedcliOperationDeclarations } from '../src/core/bytedcli-operation-policy.js';
 import { runBytedcliSafeCommand } from '../src/core/bytedcli-safe-commands.js';
 import { readProcessStartIdentity } from '../src/utils/process-identity.js';
 const cleanups: (() => Promise<void>)[] = [];
-afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(); });
+afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(); vi.useRealTimers(); });
 const empty = { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), exitCode: 0 };
 const config = (rules: Record<string, string> = {}) => ({ schema: 'botmux.bytedcli-operation-policy.v2', cliVersion: '0.199.0', catalogVersion: '2026-11-26.1', rules });
 const read = () => parseBytedcliOperation(['codebase', 'mr', 'list', '--repo', 'org/repo']);
@@ -24,7 +24,8 @@ async function setup() {
  let policy:any = { enabled:true, tools:['bytedcli'], bytecloudExecution:'read-machine-write-actor', credentialSource:'local' };
  let grant=true, official='person@example.test', identityLookups=0, minted:string[]=[];
  let onMint:(() => Promise<void>) | undefined, onRun:(() => Promise<typeof empty>) | undefined;
- const dispatches:string[]=[], audit:any[]=[];
+ let onAudit:((record: any) => Promise<void>) | undefined;
+ const dispatches:string[]=[], audit:any[]=[], invocations:string[][]=[];
  const start = readProcessStartIdentity(process.pid)!;
  const ds:any={session:{sessionId:'runtime',status:'active',backendType:'pty'},larkAppId:'cli_runtime',chatId:'oc_runtime',workerGeneration:1,
   worker:{pid:process.pid,killed:false},localProcessAttestation:{backendType:'pty',workerGeneration:1,cliPid:process.pid,cliProcStart:start},
@@ -36,17 +37,93 @@ async function setup() {
   platform:{bindingKey:()=>undefined,resolve:async()=>{throw new Error('no platform fallback');}},provider:{observe:async({home})=>({authenticated:account(home)==='machine'||grant,loginFingerprint:'fake-login'}),
    mint:async({home})=>{const who=account(home);minted.push(who);await onMint?.();return `e30.${Buffer.from(JSON.stringify({region:'cn',exp:Math.floor(Date.now()/1000)+3600,account:who})).toString('base64url')}.signature`;},
    userinfo:async jwt=>{const who=JSON.parse(Buffer.from(jwt.split('.')[1]!,'base64url').toString()).account;return {username:who==='machine'?'machine':'person',email:who==='machine'?'machine@example.test':official};}}});
- const executor=new BytedcliExecutor({privateRoot,leases,audit:{append:async record=>{audit.push(record);}},trustedCli:async()=>({executable:'/trusted/cli',path:'/usr/bin:/bin',version:'0.199.0',stillCurrent:()=>true}),
-  run:async invocation=>{const jwt=readFileSync(invocation.argv[invocation.argv.indexOf('--bytecloud-user-jwt-file')+1]!,'utf8');const who=JSON.parse(Buffer.from(jwt.split('.')[1]!,'base64url').toString()).account;dispatches.push(who);return onRun?onRun():{...empty,stdout:Buffer.from(who)};}});
+ const executor=new BytedcliExecutor({privateRoot,leases,audit:{append:async record=>{audit.push(record);await onAudit?.(record);}},trustedCli:async()=>({executable:'/usr/bin/true',protectedPaths:['/usr/bin/true'],path:'/usr/bin:/bin',version:'0.199.0',stillCurrent:()=>true}),
+  run:async invocation=>{invocations.push([...invocation.argv]);const jwt=readFileSync(invocation.argv[invocation.argv.indexOf('--bytecloud-user-jwt-file')+1]!,'utf8');const who=JSON.parse(Buffer.from(jwt.split('.')[1]!,'base64url').toString()).account;dispatches.push(who);return onRun?onRun():{...empty,stdout:Buffer.from(who)};}});
  cleanups.push(async()=>{await executor.close();rmSync(root,{recursive:true,force:true});});
  const authority=async(op=read())=>{const result=await resolveBytedcliAuthority(deps,'runtime',{pid:process.pid,procStart:start},op);if(!result.ok)throw new BytedcliBrokerError(result.errorCode);return result.authority;};
- const execute=async(op=read(),requestId='request')=>{try{return await executor.execute({operation:op,requestId,authority:await authority(op)});}catch(error){return {outcome:'rejected',errorCode:(error as BytedcliBrokerError).code,stdoutBase64:''};}};
+ const execute=async(op=read(),requestId='request')=>{try{const auth=await authority(op);return await executor.execute({operation:applyBytedcliOperationDeclarations(op,
+  [...auth.operationPolicy?.globalPolicy?.customCommands??[],...auth.operationPolicy?.botPolicy?.customCommands??[]]),requestId,authority:auth});}catch(error){return {outcome:'rejected',errorCode:(error as BytedcliBrokerError).code,stdoutBase64:''};}};
  const setGlobal=(rules:Record<string,string>,atomic=false)=>{reader();const target=atomic?join(privateRoot,'policy','next'):file;writeFileSync(target,JSON.stringify(config(rules)),{mode:0o600});if(atomic)renameSync(target,file);};
- return {root,privateRoot,file,reader,executor,authority,execute,dispatches,audit,ds,minted,identityLookups:()=>identityLookups,
+ return {root,privateRoot,file,reader,executor,authority,execute,dispatches,invocations,audit,ds,minted,identityLookups:()=>identityLookups,
   setGlobal,setBot:(rules:Record<string,string>)=>policy={...policy,bytedcliOperationPolicy:parseBytedcliOperationPolicy(config(rules))},grant:(value:boolean)=>grant=value,
+  setCustom:(layer:'global'|'bot', customCommands:any[])=>{const raw={...config({}),catalogVersion:'2026-11-27.2',customCommands};if(layer==='bot')policy={...policy,bytedcliOperationPolicy:parseBytedcliOperationPolicy(raw)};
+   else {reader();writeFileSync(file,JSON.stringify(raw),{mode:0o600});}},
+  onAudit:(hook:(record:any)=>Promise<void>)=>onAudit=hook,
   official:(value:string)=>official=value,onMint:(hook:()=>Promise<void>)=>onMint=hook,onRun:(hook:()=>Promise<typeof empty>)=>onRun=hook};
 }
 describe('hot host policy through real authority, credentials and executor', () => {
+ const schema = {path:['new-service','inspect'],rule:'machine',parameters:{flags:[{name:'--id',type:'integer',required:true,min:1,max:100},
+  {name:'--check-only',type:'boolean'}],positionals:[]},effect:{default:'write',rules:[{flag:'--check-only',equals:'true',effect:'read'}]}};
+ it('enforces manual parameters before mint and audits the resolved effect',async()=>{
+  const s=await setup();s.grant(false);s.setCustom('bot',[schema]);
+  expect(await s.execute(parseBytedcliOperation(['new-service','inspect','--id','0']))).toMatchObject({errorCode:'unsupported_operation'});
+  expect(s.minted).toEqual([]);expect(s.dispatches).toEqual([]);
+  const checked=await s.execute(parseBytedcliOperation(['new-service','inspect','--id','3','--check-only']),'checked');
+  expect(checked).toMatchObject({outcome:'completed',operationEffect:'read',effectiveIdentity:{kind:'machine'}});
+  expect(s.audit.map(r=>[r.phase,r.effect])).toEqual([['result','read']]);
+  expect(await s.execute(parseBytedcliOperation(['new-service','inspect','--id','3']),'submitted')).toMatchObject({outcome:'completed',operationEffect:'write'});
+  expect(s.audit.slice(1).map(r=>[r.phase,r.effect])).toEqual([['intent','write'],['result','write']]);
+ });
+ it('executes declared boolean true as a switch and false by omission without stray positionals',async()=>{
+  const s=await setup();s.setCustom('bot',[schema]);
+  for(const value of ['true','false']) {
+   expect(await s.execute(parseBytedcliOperation(['new-service','inspect','--id','3','--check-only='+value]),value)).toMatchObject({outcome:'completed'});
+   const invocation=s.invocations.at(-1)!,argv=invocation.slice(invocation.indexOf('--site'));
+   expect(argv).not.toContain('--check-only='+value);expect(argv.includes('--check-only')).toBe(value==='true');
+   expect(argv).not.toContain(value);
+  }
+ });
+ it('changing a read declaration to write during a credential wait revokes its frozen classification',async()=>{
+  const s=await setup();vi.useFakeTimers();s.setCustom('bot',[{...schema,effect:'read'}]);const entered=deferred();
+  s.onMint(async()=>{entered.release();await new Promise(r=>setTimeout(r,1000));});
+  const pending=s.execute(parseBytedcliOperation(['new-service','inspect','--id','3']));await entered.promise;
+  s.setCustom('bot',[{...schema,effect:'write'}]);await vi.advanceTimersByTimeAsync(1000);
+  expect(await pending).toMatchObject({errorCode:'policy_changed',stdoutBase64:''});expect(s.dispatches).toEqual([]);
+ });
+ const custom = () => parseBytedcliOperation(['new-service','inspect','--id','123']);
+ const customRule = (rule:string,path=['new-service','inspect']) => ({path,rule});
+ it.each(['global','bot'] as const)('custom %s machine command dispatches in isolation without personal auth and keeps unknown audit/replay',async layer=>{
+  const s=await setup();s.grant(false);s.setCustom(layer,[customRule('machine')]);
+  const first=await s.execute(custom(),'custom-id');expect(first).toMatchObject({operationEffect:'unknown',effectiveIdentity:{kind:'machine'},outcome:'completed'});
+  expect(s.dispatches).toEqual(['machine']);expect(s.identityLookups()).toBe(0);
+  expect(s.audit.map(r=>[r.phase,r.effect,r.source])).toEqual([['intent','unknown','machine'],['result','unknown','machine']]);
+  expect(await s.execute(custom(),'custom-id')).toEqual(first);expect(s.dispatches).toHaveLength(1);
+ });
+ it('custom actor and deny floors refuse machine overrides before personal failures or any dispatch',async()=>{
+  const s=await setup();s.setCustom('bot',[customRule('machine')]);s.setCustom('global',[customRule('actor',['new-service'])]);
+  expect(await s.execute(custom())).toMatchObject({outcome:'completed',effectiveIdentity:{kind:'actor'}});expect(s.dispatches).toEqual(['person@example.test']);
+  s.grant(false);expect((await s.execute(custom(),'missing-grant')).errorCode).toBe('actor_auth_required');
+  const lookups=s.identityLookups(),mints=s.minted.length;s.setCustom('global',[customRule('deny',['new-service'])]);
+  expect((await s.execute(custom(),'denied')).errorCode).toBe('operation_disabled');expect(s.identityLookups()).toBe(lookups);expect(s.minted).toHaveLength(mints);expect(s.dispatches).toHaveLength(1);
+ });
+ it('deleting a custom rule during credential wait revokes machine dispatch under a controlled clock',async()=>{
+  const s=await setup();vi.useFakeTimers();s.setCustom('bot',[customRule('machine')]);const entered=deferred();
+  s.onMint(async()=>{entered.release();await new Promise(r=>setTimeout(r,1000));});
+  const pending=s.execute(custom());await entered.promise;s.setCustom('bot',[]);await vi.advanceTimersByTimeAsync(1000);
+  expect(await pending).toMatchObject({outcome:'rejected',errorCode:'policy_changed'});expect(s.dispatches).toEqual([]);
+ });
+ it('custom result persistence failure and later rule deletion never repeat a dispatched unknown write',async()=>{
+  const s=await setup();vi.useFakeTimers();s.setCustom('bot',[customRule('machine')]);
+  s.onAudit(async r=>{if(r.phase==='result')throw new Error('disk-full');});
+  const first=await s.execute(custom(),'fixed-custom');expect(first).toMatchObject({outcome:'write_outcome_unknown',effectiveIdentity:{kind:'machine'},stdoutBase64:''});
+  s.setCustom('bot',[]);await vi.advanceTimersByTimeAsync(2000);
+  expect(await s.execute(custom(),'fixed-custom')).toMatchObject({outcome:'write_outcome_unknown',effectiveIdentity:{kind:'machine'},stdoutBase64:''});
+  expect(s.dispatches).toEqual(['machine']);
+ });
+ it('custom commands share the write queue and a periodic rule edit prevents queued dispatch',async()=>{
+  const s=await setup();vi.useFakeTimers();s.setCustom('bot',[customRule('machine')]);const entered=deferred();
+  s.onRun(async()=>{entered.release();await new Promise(r=>setTimeout(r,1000));return empty;});
+  const first=s.execute(custom(),'long-custom');await entered.promise;const queued=s.execute(custom(),'queued-custom');
+  await vi.advanceTimersByTimeAsync(100);s.setCustom('bot',[customRule('deny')]);await vi.advanceTimersByTimeAsync(1000);
+  expect(await first).toMatchObject({outcome:'write_outcome_unknown',stdoutBase64:''});expect(await queued).toMatchObject({outcome:'rejected',errorCode:'policy_changed'});expect(s.dispatches).toHaveLength(1);
+ });
+ it('root help lists custom rules with global floors and no credential lookup',async()=>{
+  const s=await setup();s.setCustom('bot',[customRule('machine')]);s.setCustom('global',[customRule('actor',['new-service'])]);
+  const op=parseBytedcliOperation(['--help']);const result=await runBytedcliSafeCommand({requestId:'custom-help',operation:op,authority:await s.authority(op)});
+  const data=JSON.parse(Buffer.from(result.stdoutBase64,'base64').toString());
+  expect(data.customCommands).toContainEqual({path:['new-service','inspect'],effect:'unknown',executionIdentity:'actor',enabled:true});
+  expect(s.minted).toEqual([]);expect(s.identityLookups()).toBe(0);
+ });
  it('default reads tolerate request staging without policy churn and touch machine only',async()=>{
   const s=await setup();s.grant(false);const before=s.reader();expect((await s.execute()).outcome).toBe('completed');
   expect(s.dispatches).toEqual(['machine']);expect(s.minted).toEqual(['machine']);expect(s.identityLookups()).toBe(0);expect(s.reader().revision).toBe(before.revision);

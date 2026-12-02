@@ -90,6 +90,43 @@ afterEach(() => {
 });
 
 describe('codex-app recovery fence — terminalized keyed turn is not replayed (PR #818)', () => {
+  it('does not recover an accepted legacy secretary notification as a new Codex App input', () => {
+    const legacyWake = accepted('secretary-notification:legacy-fixture');
+    const normalTurn = accepted('ordinary-queued-turn');
+    const session = ds([legacyWake, normalTurn]);
+
+    retireFence(session);
+
+    expect(session.session.codexAppDispatchLedger!.map(entry => entry.turnId))
+      .toEqual([normalTurn.turnId]);
+    expect(updateSessionMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not recover accepted legacy group-secretary digest / patrol turns (real pre-v2 turn-id shapes)', () => {
+    // 旧群秘书运行时实际生成的形态：`secretary:<appId>:<chatId>:<ts>:<seq>`（摘要回合）与
+    // `secretary:patrol:<appId>:<chatId>:<threadRoot>:<ts>:<seq>`（巡查回合）。
+    const legacyDigest = accepted(`secretary:${APP}:oc_x:1764000000000:1`);
+    const legacyPatrol = accepted(`secretary:patrol:${APP}:oc_x:om_root:1764000000000:2`);
+    const normalTurn = accepted('ordinary-queued-turn');
+    const session = ds([legacyDigest, legacyPatrol, normalTurn]);
+
+    retireFence(session);
+
+    expect(session.session.codexAppDispatchLedger!.map(entry => entry.turnId))
+      .toEqual([normalTurn.turnId]);
+    expect(updateSessionMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a PREPARED legacy group-secretary turn (only accepted legacy entries are retired)', () => {
+    const prep = prepared(`secretary:patrol:${APP}:oc_x:om_root:1764000000000:3`);
+    const session = ds([prep]);
+
+    retireFence(session);
+
+    expect(session.session.codexAppDispatchLedger!.map(entry => entry.turnId)).toEqual([prep.turnId]);
+    expect(updateSessionMock).not.toHaveBeenCalled();
+  });
+
   it('retires an accepted entry whose OWN async terminal is failed(dispatch_unknown), keeps a pending sibling', () => {
     const term = accepted('turn-terminalized');
     const live = accepted('turn-still-pending');

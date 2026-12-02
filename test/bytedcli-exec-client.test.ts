@@ -10,6 +10,60 @@ let server:Server|undefined;const roots:string[]=[];
 afterEach(async()=>{server?.closeAllConnections();await new Promise<void>(resolve=>server?server.close(()=>resolve()):resolve());server=undefined;for(const dir of roots.splice(0))rmSync(dir,{recursive:true,force:true});});
 async function host(handler:Parameters<typeof createServer>[0]){server=createServer(handler as any);await new Promise<void>(r=>server!.listen(0,'127.0.0.1',r));return (server.address() as any).port;}
 describe('sandbox broker client',()=>{
+  it.each([
+    ['codebase', 'repo', 'branch', 'create', '--help'],
+    ['codebase', 'repo', 'branch', 'get', '--help'],
+    ['auth', 'get-codebase-jwt-token'],
+  ])('reports unsupported operations before contacting the broker: %j', async (...argv) => {
+    let calls = 0, stdout = '', stderr = '';
+    const port = await host((_req:any, res:any) => { calls++; res.end(); });
+    const code = await runBytedcliExecClient({ sessionId:'s', port, argv,
+      stdout:b => stdout += b, stderr:b => stderr += b });
+    expect(code).toBe(77);
+    expect(calls).toBe(0);
+    expect(stdout).toBe('');
+    expect(stderr).toContain('unsupported_operation');
+    expect(stderr).not.toContain('broker_request_failed');
+  });
+  it.each(['read','write'] as const)('verifies a host manual %s declaration against the submitted argv',async effect=>{
+    const argv=['new-business','inspect','--id','3','--check-only=false'],op=parseBytedcliOperation(argv);
+    const declarations=[{path:['new-business','inspect'],rule:'machine',parameters:{flags:[{name:'--id',type:'integer',required:true,min:1},
+      {name:'--check-only',type:'boolean'}],positionals:[]},effect}];
+    const port=await host((req:any,res:any)=>{let body='';req.on('data',(b:Buffer)=>body+=b);req.on('end',()=>{
+      const request=JSON.parse(body);res.end(JSON.stringify({schema:'botmux.bytedcli-exec.v1',requestId:request.requestId,operationId:op.id,
+        operationEffect:effect,commandDeclarations:declarations,effectiveIdentity:{kind:'machine'},outcome:'completed',stdoutBase64:'b2s=',stderrBase64:'',exitCode:0}));});});
+    let stdout='';expect(await runBytedcliExecClient({sessionId:'s',port,argv,stdout:b=>stdout+=b,stderr:()=>{}})).toBe(0);expect(stdout).toBe('ok');
+  });
+  it('accepts a declared boolean switch interleaved before the last path word',async()=>{
+    // The switch is known (closed schema) not to consume a value, so the client
+    // must resolve the path despite the option sitting between the path words.
+    const argv=['new-business','--check-only','inspect'],op=parseBytedcliOperation(argv);
+    const declarations=[{path:['new-business','inspect'],rule:'machine',
+      parameters:{flags:[{name:'--check-only',type:'boolean'}],positionals:[]},effect:'read'}];
+    const port=await host((req:any,res:any)=>{let body='';req.on('data',(b:Buffer)=>body+=b);req.on('end',()=>{
+      const request=JSON.parse(body);res.end(JSON.stringify({schema:'botmux.bytedcli-exec.v1',requestId:request.requestId,operationId:op.id,
+        operationEffect:'read',commandDeclarations:declarations,effectiveIdentity:{kind:'machine'},outcome:'completed',stdoutBase64:'b2s=',stderrBase64:'',exitCode:0}));});});
+    let stdout='';
+    await expect(runBytedcliExecClient({sessionId:'s',port,argv,stdout:b=>stdout+=b,stderr:()=>{}})).resolves.toBe(0);
+    expect(stdout).toBe('ok');
+  });
+  it.each(['wrong-path','invalid-args','wrong-effect'])('suppresses output for %s manual classification proof',async mode=>{
+    const argv=['new-business','inspect','--id','3'],op=parseBytedcliOperation(argv);
+    const declarations=[{path:['new-business','inspect'],rule:'machine',
+      parameters:{flags:[{name:'--id',type:'integer',required:true,min:mode==='invalid-args'?4:1}],positionals:[]},effect:mode==='wrong-effect'?'write':'read'}];
+    if(mode==='wrong-path')declarations.push({...declarations[0],path:['other-business']} as typeof declarations[number]);
+    const port=await host((req:any,res:any)=>{let body='';req.on('data',(b:Buffer)=>body+=b);req.on('end',()=>{
+      const request=JSON.parse(body);res.end(JSON.stringify({schema:'botmux.bytedcli-exec.v1',requestId:request.requestId,operationId:op.id,
+        operationEffect:'read',commandDeclarations:declarations,effectiveIdentity:{kind:'machine'},outcome:'completed',stdoutBase64:'b2s=',stderrBase64:'',exitCode:0}));});});
+    let stdout='';expect(await runBytedcliExecClient({sessionId:'s',port,argv,stdout:b=>stdout+=b,stderr:()=>{}})).toBe(75);expect(stdout).toBe('');
+  });
+  it('accepts a host-selected machine identity for an unknown command while binding its ID and effect',async()=>{
+    const argv=['new-business','mutate','--force'],operation=parseBytedcliOperation(argv);let calls=0;
+    const port=await host((req:any,res:any)=>{let body='';req.on('data',(b:Buffer)=>body+=b);req.on('end',()=>{calls++;const request=JSON.parse(body);
+      res.end(JSON.stringify({schema:'botmux.bytedcli-exec.v1',requestId:request.requestId,operationId:operation.id,operationEffect:'unknown',
+        effectiveIdentity:{kind:'machine'},outcome:'completed',stdoutBase64:'b2s=',stderrBase64:'',exitCode:0}));});});
+    let output='';expect(await runBytedcliExecClient({sessionId:'s',port,argv,stdout:b=>output+=b,stderr:()=>{}})).toBe(0);expect(output).toBe('ok');expect(calls).toBe(1);
+  });
   it.each([false,true])('snapshots a MindAI image with its media extension and omits the host path (equals=%s)',async equals=>{
     const dir=mkdtempSync(join(tmpdir(),'bytedcli-mindai-client-'));roots.push(dir);const file=join(dir,'reference.PNG');writeFileSync(file,Buffer.from([0,255,42]));let received:any;
     const port=await host((req:any,res:any)=>{let text='';req.on('data',(b:Buffer)=>text+=b);req.on('end',()=>{received=JSON.parse(text);writeFileSync(file,'later');res.end(JSON.stringify({schema:'botmux.bytedcli-exec.v1',requestId:received.requestId,operationId:'mindai.chart.update',operationEffect:'write',effectiveIdentity:{kind:'machine'},outcome:'completed',stdoutBase64:'',stderrBase64:'',exitCode:0}));});});

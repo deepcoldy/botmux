@@ -27,6 +27,13 @@ describe('built-in botmux-send skill', () => {
     expect(skill!.content).toContain('外层工具协议会自行编码命令字符串');
     expect(skill!.content).toContain('字面量 `\\n\\n` 还原为段落空行');
     expect(skill!.content).toContain('字面量 `\\n` 反解成换行');
+    expect(skill!.content).toContain('正文包含反引号（`code`）');
+    expect(skill!.content).toContain('禁止放进双引号 `botmux send "..."`');
+    expect(skill!.content).toContain('命令替换');
+    expect(skill!.content).toContain('apostrophe');
+    expect(skill!.content).toContain('unmatched quote');
+    expect(skill!.content).toContain("botmux send '分析完成，核心问题是 `service_name` 配置缺失'");
+    expect(skill!.content).not.toContain('（\\`code\\`）');
   });
 
   it('warns that mention-back/no-mention are switches without values', () => {

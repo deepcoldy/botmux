@@ -12,16 +12,39 @@
  *
  * The key is `sha256(dev:ino(realpath(<TRAE_HOME>/skills)))`. The skills root
  * exists before `.system` is created and is NOT deleted when TRAE rebuilds the
- * cache, so the key is stable across marker rebuilds. Registry metadata must
- * never live inside `.system` for the same reason.
+ * cache, so the key is stable across marker rebuilds.
+ *
+ * Registry metadata lives NEXT TO the physical skills dir, never inside it:
+ * TRAE recursively watches `<TRAE_HOME>/skills` (and `plugins`), so a file that
+ * is rewritten on every heartbeat wakes every managed runtime into a full
+ * re-scan of the skills tree (N runtimes × N writes). Putting the metadata in
+ * `<physical TRAE_HOME>/.botmux-traex-runtime` keeps the same shared-domain
+ * property — every occupant of one physical skills dir has the same parent and
+ * the same `domainKey` — while staying outside both watched subtrees.
+ *
+ * Availability assumption (fail closed): the physical skills PARENT must be
+ * writable so the metadata dir can be created. If it is not, this returns
+ * `uncoordinated` and callers must refuse to start.
+ *
+ * Residual limitation: a bind-mount alias (same `dev:ino`, different
+ * `realpath`) is NOT collapsed here. Symlink aliases are (realpath resolves
+ * them), but two bind paths can have different parents and therefore different
+ * metadata roots. We do not claim bind-alias coverage; covering it would need
+ * TRAE to exclude the metadata name from its watcher or a provably shared
+ * external root.
  */
 import { createHash } from 'node:crypto';
 import { accessSync, constants, mkdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { isPrivateDarwinRuntimeDirectory } from '../utils/darwin-runtime-directory.js';
+import { logger } from '../utils/logger.js';
 
+/** Legacy in-skills names. Kept only to locate and clean pre-relocation files. */
 export const TRAEX_RUNTIME_LOCK_NAME = '.botmux-traex-runtime.lock';
 export const TRAEX_RUNTIME_REGISTRY_NAME = '.botmux-traex-runtime.json';
+/** Metadata dir created next to (not inside) the physical skills dir. */
+export const TRAEX_RUNTIME_METADATA_DIR_NAME = '.botmux-traex-runtime';
 export const TRAEX_RUNTIME_LOCK_TIMEOUT_MS = 5_000;
 
 export interface TraexRuntimeDomain {
@@ -29,9 +52,16 @@ export interface TraexRuntimeDomain {
   skillsDir: string;
   /** Stable across `.system` rebuilds and independent of path text. */
   domainKey: string;
-  /** `<skillsDir>/.botmux-traex-runtime.lock` — one real file for one cache. */
+  /** `<dirname(skillsDir)>/.botmux-traex-runtime` — outside the watched trees. */
+  coordinationRoot: string;
+  /** `<coordinationRoot>/<domainKey>.lock` — one real file for one cache. */
   lockPath: string;
+  /** `<coordinationRoot>/<domainKey>.json`. */
   registryPath: string;
+  /** Pre-relocation lock inside skillsDir; cleaned after a successful seed. */
+  legacyLockPath: string;
+  /** Pre-relocation registry inside skillsDir; cleaned after a successful seed. */
+  legacyRegistryPath: string;
 }
 
 export type TraexDomainResolution =
@@ -41,7 +71,7 @@ export type TraexDomainResolution =
       reason:
         | 'trae-home-unavailable'
         | 'skills-dir-unavailable'
-        | 'skills-dir-not-writable'
+        | 'registry-root-unavailable'
         | 'identity-unprovable';
       detail?: string;
     };
@@ -59,10 +89,15 @@ export function traexHomeForDomain(env: NodeJS.ProcessEnv = process.env): string
  * of letting the CLI create it later) is what keeps the domain key stable
  * between "cache not yet created" and "cache created", a round-3 review gap.
  *
- * A non-writable directory is NOT downgraded to a per-bot lock. Two bots would
- * then hold different locks over the same cache and the gate would silently
- * stop working, so this returns `uncoordinated` and the caller must refuse to
- * start (fail closed).
+ * The metadata directory is a SIBLING of the skills directory, derived from
+ * the canonical physical path. Any two occupants that share a physical skills
+ * dir therefore share the same parent and the same `domainKey`, so they land on
+ * the same lock/registry file without depending on `homedir()` or the textual
+ * `TRAE_HOME`.
+ *
+ * Writability is checked on the metadata directory (the thing that must be
+ * written), not on the skills directory: the lock no longer lives inside
+ * skills, so a read-only skills cache does not break coordination.
  */
 export function resolveTraexRuntimeDomain(
   traeHome: string = traexHomeForDomain(),
@@ -74,25 +109,50 @@ export function resolveTraexRuntimeDomain(
     mkdirSync(skillsDir, { recursive: true });
     physical = realpathSync(skillsDir);
   } catch (err) {
+    const detail = errorText(err);
+    logger.warn('[traex-runtime] skills dir unavailable', { traeHome, skillsDir, detail });
     return {
       kind: 'uncoordinated',
       reason: 'skills-dir-unavailable',
-      detail: errorText(err),
+      detail,
     };
   }
   let stat: ReturnType<typeof statSync>;
   try {
     stat = statSync(physical, { bigint: true });
     if (!stat.isDirectory()) {
-      return { kind: 'uncoordinated', reason: 'identity-unprovable', detail: `${physical} is not a directory` };
+      const detail = `${physical} is not a directory`;
+      logger.warn('[traex-runtime] skills identity unprovable', { physical, detail });
+      return { kind: 'uncoordinated', reason: 'identity-unprovable', detail };
     }
   } catch (err) {
-    return { kind: 'uncoordinated', reason: 'identity-unprovable', detail: errorText(err) };
+    const detail = errorText(err);
+    logger.warn('[traex-runtime] skills identity unprovable', { physical, detail });
+    return { kind: 'uncoordinated', reason: 'identity-unprovable', detail };
   }
+  if (process.platform === 'darwin' && !isPrivateDarwinRuntimeDirectory(physical)) {
+    const detail = 'Darwin runtime coordination requires a current-user-owned skills directory without writable sharing or extended ACLs';
+    logger.warn('[traex-runtime] skills identity unprovable', { physical, detail });
+    return {
+      kind: 'uncoordinated', reason: 'identity-unprovable',
+      detail,
+    };
+  }
+  const coordinationRoot = join(dirname(physical), TRAEX_RUNTIME_METADATA_DIR_NAME);
   try {
-    accessSync(physical, constants.W_OK);
+    // 0700 applies only when this call creates the directory; an existing dir
+    // keeps its mode. The registry file itself is written 0600.
+    mkdirSync(coordinationRoot, { recursive: true, mode: 0o700 });
+    accessSync(coordinationRoot, constants.W_OK);
   } catch (err) {
-    return { kind: 'uncoordinated', reason: 'skills-dir-not-writable', detail: errorText(err) };
+    const detail = `${coordinationRoot}: ${errorText(err)}`;
+    logger.warn('[traex-runtime] coordination root unavailable', {
+      physical,
+      coordinationRoot,
+      reason: 'registry-root-unavailable',
+      detail,
+    });
+    return { kind: 'uncoordinated', reason: 'registry-root-unavailable', detail };
   }
   const domainKey = createHash('sha256')
     .update(`${stat.dev}:${stat.ino}`)
@@ -102,8 +162,11 @@ export function resolveTraexRuntimeDomain(
     domain: {
       skillsDir: physical,
       domainKey,
-      lockPath: join(physical, TRAEX_RUNTIME_LOCK_NAME),
-      registryPath: join(physical, TRAEX_RUNTIME_REGISTRY_NAME),
+      coordinationRoot,
+      lockPath: join(coordinationRoot, `${domainKey}.lock`),
+      registryPath: join(coordinationRoot, `${domainKey}.json`),
+      legacyLockPath: join(physical, TRAEX_RUNTIME_LOCK_NAME),
+      legacyRegistryPath: join(physical, TRAEX_RUNTIME_REGISTRY_NAME),
     },
   };
 }
