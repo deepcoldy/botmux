@@ -311,9 +311,11 @@ describe('host-private protected object sidecar', () => {
     expect(hasExplicitOwnerTransferRequest(text)).toBe(false);
   });
 
-  it.each(['don’t transfer ownership', 'don‘t transfer ownership'])('never grants owner transfer from curly-apostrophe prohibition: %s', text => {
-    expect(hasExplicitOwnerTransferRequest(text)).toBe(false);
-  });
+  it.each(['don’t transfer ownership', 'don‘t transfer ownership', '不需要转移所有者给我', '不用转移所有者给我', '无须转移所有者给我'])(
+    'never grants owner transfer from scoped prohibition: %s', text => {
+      expect(hasExplicitOwnerTransferRequest(text)).toBe(false);
+    },
+  );
 
   it('rearms a proven pre-effect begin through the trusted abort arm without retaining object authority', async () => {
     const begin = request();

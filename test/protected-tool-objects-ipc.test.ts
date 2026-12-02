@@ -192,9 +192,11 @@ describe('protected objects over the real signed IPC route', () => {
     await start(); const create = request({ resourceIdentity: 'bot' }); await post(create); await post(ack(create));
     const transfer = request({ resourceIdentity: 'bot', command: 'drive/transfer_owner', object,
       url: `https://open.feishu.cn/open-apis/drive/v1/permissions/${object.id}/members/transfer_owner`, intentHash: 'b'.repeat(64) });
-    mocks.originalMessage.mockResolvedValueOnce({ code: 0, data: { items: [{ message_id: TURN, chat_id: CHAT, msg_type: 'text',
-      sender: { sender_type: 'user', id: 'ou_actor' }, body: { content: JSON.stringify({ text: 'don’t transfer ownership' }) } }] } });
-    expect((await post(transfer)).body).toMatchObject({ allowed: false });
+    for (const text of ['don’t transfer ownership', '不需要转移所有者给我', '不用转移所有者给我', '无须转移所有者给我']) {
+      mocks.originalMessage.mockResolvedValueOnce({ code: 0, data: { items: [{ message_id: TURN, chat_id: CHAT, msg_type: 'text',
+        sender: { sender_type: 'user', id: 'ou_actor' }, body: { content: JSON.stringify({ text }) } }] } });
+      expect((await post(transfer)).body).toMatchObject({ allowed: false });
+    }
     expect((await post(transfer)).body).toMatchObject({ allowed: true });
     expect((await post(ack(transfer))).body).toMatchObject({ allowed: true });
     expect(mocks.originalMessage).toHaveBeenCalled();

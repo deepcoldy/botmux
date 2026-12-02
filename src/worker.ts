@@ -1091,6 +1091,7 @@ import {
   readManagedOriginAuthorityFile,
   RELAY_ORIGIN_CAPABILITY_BASENAME,
   replaceManagedOriginCapabilityFile,
+  revokeManagedOriginCapabilityFile,
   sweepManagedOriginAttestationProofs,
 } from './core/managed-origin-capability.js';
 import { isLinuxIsolationLauncher } from './core/linux-isolation.js';
@@ -10308,12 +10309,11 @@ function publishSandboxRelayCapability(opts: { failClosed?: boolean; contractGra
   return true;
 }
 
-function unlinkManagedOriginCapabilityFiles(): void {
-  // The Linux outbox belongs to this worker generation and can be removed.
-  // The macOS capability belongs to the persistent pane channel. A warm
-  // Node-worker reattach reuses that path, so stale worker teardown must never
-  // unlink the successor worker's freshly published token. Leaving old bytes
-  // is fail-closed against the daemon's exact live origin tuple.
+function unlinkManagedOriginCapabilityFiles(revoked: typeof sandboxRelayCapability): void {
+  // The outbox belongs to this worker generation and can be removed directly.
+  // The host-private file is shared with a persistent pane and a successor may
+  // already have rotated it. Publish and revoke therefore share a file lock;
+  // only the exact retired token/turn may be deleted, never successor bytes.
   const files = [
     sandboxRelayOutbox
       ? join(sandboxRelayOutbox, RELAY_ORIGIN_CAPABILITY_BASENAME)
@@ -10321,6 +10321,13 @@ function unlinkManagedOriginCapabilityFiles(): void {
   ];
   for (const file of new Set(files.filter((p): p is string => !!p))) {
     try { unlinkSync(file); } catch { /* absent or teardown racing */ }
+  }
+  if (revoked && sessionId && readIsolationOriginChannelId) {
+    revokeManagedOriginCapabilityFile(managedOriginCapabilityPath(
+      process.env.SESSION_DATA_DIR ?? config.session.dataDir, sessionId, readIsolationOriginChannelId,
+    ), { sessionId, channelId: readIsolationOriginChannelId, capability: revoked.token,
+      ...(revoked.turnId ? { turnId: revoked.turnId } : {}),
+      ...(revoked.dispatchAttempt !== undefined ? { dispatchAttempt: revoked.dispatchAttempt } : {}) });
   }
 }
 
@@ -10367,7 +10374,7 @@ function completeManagedTurnOriginRevocation(
       ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
     }, explicitOrigin);
   }
-  unlinkManagedOriginCapabilityFiles();
+  unlinkManagedOriginCapabilityFiles(revoked);
 }
 
 /**
@@ -56681,7 +56688,7 @@ function teardownSandboxBestEffort(): void {
     try { sandboxCleanup?.(); } catch { /* */ }
   }
   sandboxCleanup = null;
-  unlinkManagedOriginCapabilityFiles();
+  unlinkManagedOriginCapabilityFiles(sandboxRelayCapability);
   sandboxRelayCapability = null;
   sandboxPolicyCapability = null;
   if (seatbeltProfilePath) { try { unlinkSync(seatbeltProfilePath); } catch { /* */ } seatbeltProfilePath = null; }

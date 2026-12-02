@@ -1,5 +1,5 @@
 import { defaultHttpInstance } from '@larksuiteoapi/node-sdk';
-import { existsSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, unlinkSync } from 'node:fs';
 import { Readable } from 'node:stream';
 import { tsImport } from 'tsx/esm/api';
 
@@ -60,9 +60,12 @@ globalThis.fetch = async (input, init) => {
   const url = new URL(String(input));
   if (url.hostname === 'open.feishu.cn') {
     if (process.env.BOTMUX_TEST_REVOKE_ON_PERMISSION === '1') {
-      writeFileSync(process.env.BOTMUX_TEST_AUTHORITY_FILE, JSON.stringify({ sessionId: 'protected-session',
-        channelId: process.env.BOTMUX_PROTECTED_READ_CHANNEL_ID, capability: 'f'.repeat(64),
-        larkAppId: 'cli_protected_test', turnId: 'om_protected_turn', dispatchAttempt: 1 }), { mode: 0o600 });
+      const specifier = new URL('../helpers/protected-turn-revocation.ts', import.meta.url).href;
+      const { revokeProtectedTurnForTest } = globalThis.Bun
+        ? await import(specifier) : await tsImport(specifier, import.meta.url);
+      revokeProtectedTurnForTest({ dataDir: process.env.SESSION_DATA_DIR,
+        sessionId: 'protected-session', channelId: process.env.BOTMUX_PROTECTED_READ_CHANNEL_ID,
+        token: 'b'.repeat(64), turnId: 'om_protected_turn', dispatchAttempt: 1 });
     }
     if (url.pathname.includes('/im/v1/messages/')) {
       const id = decodeURIComponent(url.pathname.split('/').at(-1));

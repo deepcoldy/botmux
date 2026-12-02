@@ -6,6 +6,7 @@ import {
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { linuxIsolationDetected } from './linux-isolation.js';
+import { withFileLockSync } from '../utils/file-lock.js';
 
 export const RELAY_ORIGIN_CAPABILITY_BASENAME = '.botmux-origin-capability.json';
 export const MANAGED_ORIGIN_ISOLATION_MARKER_BASENAME = '.botmux-read-isolated-v1';
@@ -573,16 +574,38 @@ export function replaceManagedOriginCapabilityFile(filePath: string, body: strin
   if (!parentStat.isDirectory() || parentStat.isSymbolicLink()) {
     throw new Error(`managed origin capability parent is not a real directory: ${parent}`);
   }
-  const temp = `${filePath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-  try {
-    writeFileSync(temp, body, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
-    // rename replaces the destination directory entry itself; unlike opening
-    // filePath, it does not dereference an existing destination symlink.
-    renameSync(temp, filePath);
-  } catch (error) {
-    try { unlinkSync(temp); } catch { /* temp may not have been created */ }
-    throw error;
-  }
+  return withFileLockSync(filePath, () => {
+    const temp = `${filePath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+    try {
+      writeFileSync(temp, body, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+      // rename replaces the destination directory entry itself; unlike opening
+      // filePath, it does not dereference an existing destination symlink.
+      renameSync(temp, filePath);
+    } catch (error) {
+      try { unlinkSync(temp); } catch { /* temp may not have been created */ }
+      throw error;
+    }
+  });
+}
+
+export function revokeManagedOriginCapabilityFile(filePath: string, expected: {
+  sessionId: string; channelId: string; capability: string; turnId?: string; dispatchAttempt?: number;
+}): boolean {
+  return withFileLockSync(filePath, () => {
+    const body = readManagedOriginAuthorityFile(filePath, 8 * 1024);
+    if (!body) return false;
+    let parsed: any;
+    try { parsed = JSON.parse(body); } catch { return false; }
+    const capability = typeof parsed.capability === 'string' ? parsed.capability : parsed.token;
+    if (parsed.sessionId !== expected.sessionId || parsed.channelId !== expected.channelId
+      || capability !== expected.capability || parsed.turnId !== expected.turnId
+      || parsed.dispatchAttempt !== expected.dispatchAttempt) return false;
+    try { unlinkSync(filePath); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true;
+      throw error;
+    }
+    return true;
+  });
 }
 
 /** Prepare a stable capability pathname without ever overwriting a successor

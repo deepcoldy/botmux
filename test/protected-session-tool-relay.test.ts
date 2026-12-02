@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,6 +12,7 @@ import { buildFsPolicy } from '../src/adapters/cli/fs-policy.js';
 import { managedOriginCapabilityPath, RELAY_ORIGIN_CAPABILITY_BASENAME, replaceManagedOriginCapabilityFile } from '../src/core/managed-origin-capability.js';
 import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
 import { rmSandboxScratch } from './helpers/rm-sandbox-scratch.js';
+import { revokeProtectedTurnForTest } from './helpers/protected-turn-revocation.js';
 import type { RemoteRunnerSessionToolRequest } from '../src/adapters/backend/remote-runner-protocol.js';
 
 const APP = 'cli_protected_test';
@@ -174,10 +175,24 @@ describe('protected host relay through the real session-tool CLI', () => {
     }
   });
 
-  it('fails closed when authority is revoked while personal permission is pending', async () => {
-    const result = completed(await run({ tool: 'quoted', messageId: 'om_protected', download: false }, { revoke: true }));
+  it.each(['text', 'file'])('fails closed when production revocation fires during a %s read', async targetType => {
+    const result = completed(await run({ tool: 'quoted', messageId: 'om_protected' }, { revoke: true, targetType }));
     expect(result.exitCode).not.toBe(0);
     expect(`${result.stdout}${result.stderr}`).not.toContain(SECRET);
+    expect(`${result.stdout}${result.stderr}`).not.toContain('SYNTHETIC_PROTECTED_ATTACHMENT');
+  });
+
+  it('does not let an old worker revoke the successor capability file', () => {
+    revokeProtectedTurnForTest({ dataDir, sessionId: SID, channelId: CHANNEL,
+      token: CAPABILITY, turnId: TURN, dispatchAttempt: 1 });
+    expect(existsSync(authorityFile)).toBe(false);
+    const successor = 'f'.repeat(64);
+    replaceManagedOriginCapabilityFile(authorityFile, JSON.stringify({ sessionId: SID, channelId: CHANNEL,
+      capability: successor, larkAppId: APP, turnId: 'om_successor_turn', dispatchAttempt: 1 }));
+    revokeProtectedTurnForTest({ dataDir, sessionId: SID, channelId: CHANNEL,
+      token: CAPABILITY, turnId: TURN, dispatchAttempt: 1 });
+    expect(existsSync(authorityFile)).toBe(true);
+    expect(JSON.parse(readFileSync(authorityFile, 'utf8')).capability).toBe(successor);
   });
 });
 

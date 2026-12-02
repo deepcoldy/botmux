@@ -109,6 +109,6 @@ export function hasExplicitOwnerTransferRequest(text: string): boolean {
     return !fenced && !/^\s*>/.test(line);
   }).join('\n');
   const normalized = direct.replace(/[‘’]/g, "'");
-  if (/(?:不要|无需|禁止|别|不必|不允许).{0,16}(?:转|移交)|\b(?:do\s+not|don't|never)\b.{0,24}\btransfer\b/i.test(normalized)) return false;
+  if (/(?:不要|不需要|不用|无需|无须|禁止|别|不必|不允许).{0,16}(?:转|移交)|\b(?:do\s+not|don't|never)\b.{0,24}\btransfer\b/i.test(normalized)) return false;
   return /(?:转|移交|变更).{0,12}(?:owner|所有者|拥有者)|(?:owner|所有者|拥有者).{0,12}(?:转|移交)|\btransfer\b.{0,24}\bowner(?:ship)?\b/i.test(normalized);
 }
