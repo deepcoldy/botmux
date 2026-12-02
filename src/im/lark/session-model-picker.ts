@@ -404,6 +404,8 @@ export function buildDefaultModelPickerCard(
   reasoning?: { cliId: string; effort?: string },
   load?: ModelPickerLoad,
   customModelsOnly = false,
+  /** 卡片渲染时 Bot 的 cliConfigDir 代际，随 action 值回传以在落盘前比对。 */
+  cliConfigDir?: string,
 ): string {
   const safe = [...models].filter(model => DEFAULT_MODEL_VALUE_PATTERN.test(model));
   if (!customModelsOnly && currentModel && DEFAULT_MODEL_VALUE_PATTERN.test(currentModel) && !safe.includes(currentModel)) safe.unshift(currentModel);
@@ -420,7 +422,8 @@ export function buildDefaultModelPickerCard(
       options: [{ text: { tag: 'plain_text', content: t('card.models.effort_default', undefined, loc) }, value: CONFIG_UNSET },
         ...efforts.map(effort => ({ text: { tag: 'plain_text', content: effort }, value: effort }))],
       value: { action: 'models_default_effort_pick', lark_app_id: appId,
-        selection_key: selectionKey, expected_model: currentModel?.trim() || '', loc },
+        selection_key: selectionKey, expected_model: currentModel?.trim() || '', loc,
+        cli_config_dir: cliConfigDir ?? '' },
     }] },
     ...(efforts.length ? [] : [{ tag: 'div', text: { tag: 'plain_text', content: t('card.models.effort_unavailable', undefined, loc) } }]),
   ] : [];
@@ -432,7 +435,8 @@ export function buildDefaultModelPickerCard(
       ...(initial !== undefined ? { initial_option: initial } : {}),
       placeholder: { tag: 'plain_text', content: currentModel || t('card.models.cli_default', undefined, loc) },
       options: choices.map(c => ({ text: { tag: 'plain_text', content: c.text }, value: c.value })),
-      value: { action: 'models_default_pick', lark_app_id: appId, selection_key: selectionKey, loc },
+      value: { action: 'models_default_pick', lark_app_id: appId, selection_key: selectionKey, loc,
+        cli_config_dir: cliConfigDir ?? '' },
     }] },
     ...modelLoadNote(load, loc),
     ...effortControls,
@@ -469,5 +473,6 @@ export async function showDefaultModelPicker(
     return;
   }
   await reply(rootId, buildDefaultModelPickerCard(appId, models, current.config.model, loc, selectionKey,
-    { cliId: current.config.cliId, effort: current.config.reasoningEffort }, load, customModelsOnly), 'interactive');
+    { cliId: current.config.cliId, effort: current.config.reasoningEffort }, load, customModelsOnly,
+    current.config.cliConfigDir ?? ''), 'interactive');
 }

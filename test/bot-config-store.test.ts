@@ -170,6 +170,27 @@ describe('bot-config store', () => {
     expect(readConfig().model).toBeUndefined();
   });
 
+  it('rejects a default-model card write whose cliConfigDir generation changed under the write lock', async () => {
+    const { store } = await loaded({ model: 'opus', cliConfigDir: '/profiles/b' });
+    const model = store.findConfigField('model')!;
+
+    const stale = await store.applyConfigField('app_default', model, 'a-only-model', {
+      selectionKey: 'claude-code',
+      cliConfigDir: '/profiles/a',
+      requirePickerModelChoice: true,
+    });
+    expect(stale).toMatchObject({ ok: false, reason: 'config_selection_changed' });
+    expect(readConfig().model).toBe('opus');
+
+    const current = await store.applyConfigField('app_default', model, 'b-model', {
+      selectionKey: 'claude-code',
+      cliConfigDir: '/profiles/b',
+      requirePickerModelChoice: true,
+    });
+    expect(current).toMatchObject({ ok: true });
+    expect(readConfig().model).toBe('b-model');
+  });
+
   it('keeps visible /botconfig choices eligible when the backend does not use the custom list', async () => {
     const { store } = await loaded({
       backendType: 'riff', model: 'opus', customModelsOnly: true, customModels: ['gateway/model'],

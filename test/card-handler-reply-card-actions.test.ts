@@ -973,6 +973,19 @@ describe('/models bot defaults at top level', () => {
     expect(result.toast.type).toBe('success');
   });
 
+  it('rejects a default model pick whose cliConfigDir generation changed after the card was rendered', async () => {
+    const bot = adminBot();
+    bot.config.cliConfigDir = '/profiles/b';
+    vi.mocked(applyConfigField).mockClear();
+    const result = await handleCardAction(
+      defaultPick('a-only-model', { cli_config_dir: '/profiles/a' }),
+      depsWith(undefined),
+      LARK_APP_ID,
+    );
+    expect(result.toast.type).toBe('warning');
+    expect(applyConfigField).not.toHaveBeenCalled();
+  });
+
   it.each([false, true])('top-level /models shows bot defaults with an existing flat session: %s', async existing => {
     adminBot();
     const ds = makeDs({ scope: 'chat', sessionOverrides: { model: 'session-model' } });
@@ -1017,7 +1030,7 @@ describe('/models bot defaults at top level', () => {
     });
     const result = await handleCardAction(defaultPick('haiku', { field: 'cli' }), depsWith(ds), LARK_APP_ID);
     expect(applyConfigField).toHaveBeenCalledWith(LARK_APP_ID, modelSpec, 'haiku', {
-      selectionKey: 'claude-code', requireLaunchModelSupport: true, requirePickerModelChoice: true, actorOpenId: OWNER,
+      selectionKey: 'claude-code', requireLaunchModelSupport: true, requirePickerModelChoice: true, actorOpenId: OWNER, cliConfigDir: '',
     });
     expect(bot.config.model).toBe('haiku');
     expect(ds.session.model).toBe('session-model');
@@ -1106,7 +1119,7 @@ describe('/models bot defaults at top level', () => {
       return { ok: true, newText: 'high', effect: 'next-session' } as any;
     });
     const result = await handleCardAction(effortPick(), depsWith(ds), LARK_APP_ID);
-    expect(applyConfigField).toHaveBeenCalledWith(LARK_APP_ID, effortSpec, 'high', { selectionKey: 'claude-code', model: 'opus', requireLaunchModelSupport: true, actorOpenId: OWNER });
+    expect(applyConfigField).toHaveBeenCalledWith(LARK_APP_ID, effortSpec, 'high', { selectionKey: 'claude-code', model: 'opus', requireLaunchModelSupport: true, actorOpenId: OWNER, cliConfigDir: '' });
     expect(ds.session.reasoningEffort).toBe('low');
     const select = result.card.data.elements.filter((e: any) => e.tag === 'action')[1].actions[0];
     expect(select.initial_option).toBe('high');
@@ -1118,7 +1131,7 @@ describe('/models bot defaults at top level', () => {
     vi.mocked(findConfigField).mockReturnValue(effortSpec);
     vi.mocked(applyConfigField).mockImplementation(async () => { bot.config.reasoningEffort = undefined; return { ok: true, newText: 'default' } as any; });
     const result = await handleCardAction(effortPick('__unset__'), depsWith(undefined), LARK_APP_ID);
-    expect(applyConfigField).toHaveBeenCalledWith(LARK_APP_ID, effortSpec, null, { selectionKey: 'claude-code', model: 'opus', requireLaunchModelSupport: true, actorOpenId: OWNER });
+    expect(applyConfigField).toHaveBeenCalledWith(LARK_APP_ID, effortSpec, null, { selectionKey: 'claude-code', model: 'opus', requireLaunchModelSupport: true, actorOpenId: OWNER, cliConfigDir: '' });
     expect(bot.config.model).toBe('opus');
     expect(result.toast.type).toBe('success');
   });
@@ -1196,7 +1209,7 @@ describe('/models bot defaults at top level', () => {
     });
     const result = await handleCardAction(defaultPick('__unset__'), depsWith(undefined), LARK_APP_ID);
     expect(applyConfigField).toHaveBeenCalledWith(LARK_APP_ID, modelSpec, null, {
-      selectionKey: 'claude-code', requireLaunchModelSupport: true, requirePickerModelChoice: true, actorOpenId: OWNER,
+      selectionKey: 'claude-code', requireLaunchModelSupport: true, requirePickerModelChoice: true, actorOpenId: OWNER, cliConfigDir: '',
     });
     expect(result.toast.type).toBe('success');
   });

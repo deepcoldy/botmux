@@ -169,28 +169,6 @@ export function readClaudeModelCatalogFromRoot(root: string): readonly string[] 
   }
 }
 
-/**
- * 读取选中数据根下的 Claude CLI 模型目录。没有可用缓存时返回 null
- * （调用方回退静态候选），绝不抛异常。
- */
-export async function readClaudeModelCatalog(
-  options: {
-    env?: NodeJS.ProcessEnv;
-    configDir?: string;
-    allowImplicitConfigRoot?: boolean;
-  } = {},
-): Promise<readonly string[] | null> {
-  try {
-    for (const root of catalogRoots(options)) {
-      const models = readClaudeModelCatalogFromRoot(root);
-      if (models) return models;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
 // ─── settings.json 读取（modelPicker 与 env）─────────────────────────────────
 
 export interface ClaudeModelPickerConfig {

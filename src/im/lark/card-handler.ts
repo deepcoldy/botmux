@@ -2844,6 +2844,14 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     if (defaultPicker && value.selection_key !== defaultModelSelectionKey(larkAppId)) {
       return { toast: { type: 'warning', content: t('card.models.changed', undefined, loc) } };
     }
+    // 卡片渲染后 cliConfigDir 可能已被切换（卡片候选来自旧配置目录账户边界）；
+    // 卡片值携带渲染时的目录代际，不一致时拒绝落盘并提示重开卡片。
+    if (defaultPicker) {
+      const cardCliConfigDir = typeof (value as any).cli_config_dir === 'string' ? (value as any).cli_config_dir : '';
+      if (cardCliConfigDir !== (cbot.config.cliConfigDir ?? '')) {
+        return { toast: { type: 'warning', content: t('card.models.changed', undefined, loc) } };
+      }
+    }
     if (effortPicker && value.expected_model !== (cbot.config.model?.trim() || '')) {
       return { toast: { type: 'warning', content: t('card.models.changed', undefined, loc) } };
     }
@@ -2863,7 +2871,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         if (defaultModelSelectionKey(larkAppId) !== refreshKey || !botAcceptsLaunchModel(current.config)
           || !current.resolvedAllowedUsers.includes(operatorOpenId)) return {};
         return { card: { type: 'raw' as const, data: JSON.parse(buildDefaultModelPickerCard(larkAppId, models, current.config.model, loc,
-          refreshKey, { cliId: current.config.cliId, effort: current.config.reasoningEffort }, load, customModelsOnly)) } };
+          refreshKey, { cliId: current.config.cliId, effort: current.config.reasoningEffort }, load, customModelsOnly,
+          current.config.cliConfigDir ?? '')) } };
       }
       const d = getConfigCardData(larkAppId, modelChoicesFor(getBot(larkAppId)));
       return d ? { card: { type: 'raw' as const, data: JSON.parse(buildConfigCard(d, loc)) } } : {};
@@ -2981,6 +2990,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           selectionKey: String(value.selection_key),
           requireLaunchModelSupport: true,
           actorOpenId: operatorOpenId,
+          cliConfigDir: String((value as any).cli_config_dir ?? ''),
           ...(effortPicker
             ? { model: typeof value.expected_model === 'string' && value.expected_model ? value.expected_model : null }
             : { requirePickerModelChoice: true }),
@@ -3033,7 +3043,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       }
       return { toast: { type: pickerNote ? 'info' : 'success', content: `✓ ${spec.key} = ${r.newText}${pickerNote}` },
         card: { type: 'raw' as const, data: JSON.parse(buildDefaultModelPickerCard(larkAppId, choices, current.config.model, loc,
-          refreshKey, { cliId: current.config.cliId, effort: current.config.reasoningEffort }, load, customModelsOnly)) } };
+          refreshKey, { cliId: current.config.cliId, effort: current.config.reasoningEffort }, load, customModelsOnly,
+          current.config.cliConfigDir ?? '')) } };
     }
     const fieldNote = await agentManagedNoteSuffix(larkAppId, spec.key, loc);
     return { toast: { type: fieldNote ? 'info' : 'success', content: `✓ ${spec.key} = ${r.newText}${fieldNote}` }, ...(await reRender()) };

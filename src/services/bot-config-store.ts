@@ -488,6 +488,8 @@ export interface ConfigSelectionPrecondition {
   /** Check named picker options against the current opt-in list under the write lock. */
   requirePickerModelChoice?: boolean;
   actorOpenId?: string;
+  /** Card-rendered cliConfigDir generation; mismatch rejects as config_selection_changed. */
+  cliConfigDir?: string;
 }
 
 function supportsConfiguredModelChoices(config: Pick<BotConfig, 'cliId' | 'backendType' | 'wrapperCli'>): boolean {
@@ -651,6 +653,15 @@ async function applyConfigFieldInternal(
         || (Object.hasOwn(precondition, 'model') && (currentModel ?? null) !== precondition.model)
         || (precondition.requireLaunchModelSupport && !botAcceptsLaunchModel({ cliId: currentCliId as BotConfig['cliId'], backendType: entry.backendType }))) {
         return { write: false, result: 'config_selection_changed' };
+      }
+      // 卡片渲染后管理员可能切换了 cliConfigDir（模型候选来自旧账户目录）；
+      // 写锁内比对卡片携带的配置目录代际，不一致则拒绝落盘，避免旧 profile 的
+      // 模型写进新目录对应的 Bot 配置。
+      if (precondition.cliConfigDir !== undefined) {
+        const currentCliConfigDir = typeof entry.cliConfigDir === 'string' ? entry.cliConfigDir : '';
+        if (currentCliConfigDir !== precondition.cliConfigDir) {
+          return { write: false, result: 'config_selection_changed' };
+        }
       }
     }
     const zeroPrompt = spec.configKey === 'promptInjection'

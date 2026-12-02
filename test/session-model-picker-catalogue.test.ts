@@ -305,3 +305,17 @@ it('探测 pending 期间共享 probe 上下文变为禁探（如开启 readIsol
   expect(models).not.toContain('profile-a-model');
   expect(models).toContain('static-model');
 });
+
+it('默认模型卡片的 action 值携带渲染时的 cliConfigDir 代际', () => {
+  const card = JSON.parse(buildDefaultModelPickerCard(
+    app, ['team-plan:62:gpt-6-2-sol'], undefined, 'zh', 'claude-code', undefined, null, false, '/profiles/team-claude',
+  ));
+  const modelSelect = card.elements.flatMap((element: any) => element.actions ?? [])
+    .find((action: any) => action.value?.action === 'models_default_pick');
+  expect(modelSelect.value.cli_config_dir).toBe('/profiles/team-claude');
+
+  const effortSelect = card.elements.flatMap((element: any) => element.actions ?? [])
+    .find((action: any) => action.value?.action === 'models_default_effort_pick');
+  // 无 reasoning 控制时 effort 选择器不渲染；若渲染则同样携带代际。
+  if (effortSelect) expect(effortSelect.value.cli_config_dir).toBe('/profiles/team-claude');
+});

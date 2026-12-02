@@ -17,7 +17,6 @@ import {
   parseClaudeModelCatalog,
   parseClaudeModelPicker,
   parseEndpointModelsJson,
-  readClaudeModelCatalog,
   readClaudeModelCatalogFromRoot,
 } from '../src/adapters/cli/claude-model-catalog.js';
 import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
@@ -140,51 +139,6 @@ describe('readClaudeModelCatalogFromRoot', () => {
   });
 });
 
-describe('readClaudeModelCatalog', () => {
-  it('优先读 CLAUDE_CONFIG_DIR 指向的数据根', async () => {
-    const root = tempRoot();
-    writeCatalog(root, 'published-a.json', catalogDocument([{ id: 'claude-fable-5-2' }]));
-
-    expect(await readClaudeModelCatalog({ env: { CLAUDE_CONFIG_DIR: root } })).toEqual(['claude-fable-5-2']);
-  });
-
-  it('显式 profile 目录没有缓存时不回退 ~/.claude', async () => {
-    // ~/.claude 属于另一个账户；拿它兜底会把那个账户的模型列到当前 bot 上。
-    const homeCatalog = writeCatalog(join(homedir(), '.claude'), 'published-home.json', catalogDocument([{ id: 'home-account-model' }]));
-    try {
-      expect(await readClaudeModelCatalog({ configDir: tempRoot() })).toBeNull();
-    } finally {
-      rmSync(homeCatalog, { force: true });
-    }
-  });
-
-  it('显式传入的 configDir 先于环境变量', async () => {
-    const explicit = tempRoot();
-    const fromEnv = tempRoot();
-    writeCatalog(explicit, 'published-a.json', catalogDocument([{ id: 'claude-opus-5-5' }]));
-    writeCatalog(fromEnv, 'published-b.json', catalogDocument([{ id: 'claude-sonnet-5-5' }]));
-
-    expect(await readClaudeModelCatalog({ configDir: explicit, env: { CLAUDE_CONFIG_DIR: fromEnv } }))
-      .toEqual(['claude-opus-5-5']);
-
-    // 显式 profile 是独占边界：无缓存时也不能落到另一个 env 数据根。
-    expect(await readClaudeModelCatalog({ configDir: tempRoot(), env: { CLAUDE_CONFIG_DIR: fromEnv } }))
-      .toBeNull();
-  });
-
-  it('可禁止隐式宿主根，同时保留显式 profile', async () => {
-    const homeCatalog = writeCatalog(join(homedir(), '.claude'), 'published-no-implicit.json', catalogDocument([{ id: 'host-model' }]));
-    const explicit = tempRoot();
-    writeCatalog(explicit, 'published-a.json', catalogDocument([{ id: 'explicit-model' }]));
-    try {
-      expect(await readClaudeModelCatalog({ env: {}, allowImplicitConfigRoot: false })).toBeNull();
-      expect(await readClaudeModelCatalog({ configDir: explicit, allowImplicitConfigRoot: false }))
-        .toEqual(['explicit-model']);
-    } finally {
-      rmSync(homeCatalog, { force: true });
-    }
-  });
-});
 
 describe('claude-code adapter', () => {
   it('把构造时的 configDir 透传给目录读取，而不是恒读 ~/.claude', async () => {
