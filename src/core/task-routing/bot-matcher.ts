@@ -319,6 +319,8 @@ export async function runBotOneShotMatcher(
     ...wrapperEnv,
     ...oneShotProfileEnv(botConfig),
   };
+  // An unattended routing decision must not update the shared Antigravity binary.
+  if (botConfig.cliId === 'antigravity') env.AGY_CLI_DISABLE_AUTO_UPDATE = 'true';
   const timeoutMs = Math.max(
     TASK_ROUTING_LIMITS.minMatcherTimeoutMs,
     Math.min(TASK_ROUTING_LIMITS.maxMatcherTimeoutMs, options.timeoutMs ?? TASK_ROUTING_LIMITS.defaultMatcherTimeoutMs),

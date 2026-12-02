@@ -56,6 +56,8 @@ export interface TranscriptTreeScope {
   /** 截断前的备份放在这里，而不是 transcript 旁边。给了 writableTreeRoot 时必填：
    *  那棵树里不再创建任何文件，备份只进会话 CLI 写不到的目录。 */
   backupDir?: string;
+  /** Called with the complete backup while its descriptor is held, before the cut. */
+  onBackupWritten?: (backupPath: string) => void;
 }
 
 const CHUNK_BYTES = 1 << 20;
@@ -734,7 +736,10 @@ function rewindOpenTranscript(
   const backupPath = opts.backupDir ? join(opts.backupDir, `${basename(path)}${backupSuffix}`) : `${path}${backupSuffix}`;
   opts.beforeBackup?.();
   const backup = copyBackupFromDescriptor(fd, backupPath, st.size, removedOnly ? offset : 0, removedOnly, opts.backupDir);
-  cutWhileBackupHeld(fd, offset, backup.fd, backupPath, opts.beforeCut);
+  cutWhileBackupHeld(fd, offset, backup.fd, backupPath, () => {
+    opts.onBackupWritten?.(backupPath);
+    opts.beforeCut?.();
+  });
   const removed = backup.removed;
   return {
     backupPath,

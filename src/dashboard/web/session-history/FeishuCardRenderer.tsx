@@ -462,11 +462,13 @@ function CardElementView(props: {
 
   if (tag === 'input') {
     const label = extractText(el.label);
-    const ph = extractText(el.placeholder) || extractText(el.default_value) || '';
+    const plainInput = el.input_type == null || el.input_type === 'text' || el.input_type === 'multiline_text';
+    const value = plainInput && typeof el.default_value === 'string' ? el.default_value : '';
+    const placeholder = extractText(el.placeholder);
     return (
       <div className="fh-card-input" title={t('sessions.history.readOnlyControl')}>
         {label ? <span className="fh-card-input-label">{label}</span> : null}
-        <span className="fh-card-input-box">{ph || '…'}</span>
+        <span className={`fh-card-input-box${value ? ' has-value' : ''}`}>{value || placeholder || '…'}</span>
       </div>
     );
   }

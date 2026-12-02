@@ -2,8 +2,8 @@ import React from 'react';
 import TestRenderer, { act, type ReactTestInstance } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const confirmMock = vi.hoisted(() => vi.fn(async () => true));
-vi.mock('../src/dashboard/web/confirm-modal.js', () => ({ confirm: confirmMock }));
+const confirmMock = vi.fn(async () => true);
+vi.mock('../src/dashboard/web/confirm-modal.js', () => ({ confirm: (...a: any[]) => confirmMock(...a) }));
 
 import { BotOnboardingDialog, openBotOnboarding } from '../src/dashboard/web/bot-onboarding.js';
 import { t } from '../src/dashboard/web/ui.js';
@@ -274,7 +274,12 @@ describe('WeCom creation polling', () => {
     await submitForm();
     const submittedAt = Date.now();
 
-    await act(async () => { await vi.advanceTimersByTimeAsync(200_000); });
+    await act(async () => {
+      while (Date.now() - submittedAt < 200_000) {
+        await vi.advanceTimersToNextTimerAsync();
+        await Promise.resolve();
+      }
+    });
     await flush();
 
     // 轮询失败不冒充平台创建失败：任务视图还在，错误显示出来。
