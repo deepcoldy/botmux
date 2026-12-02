@@ -27,6 +27,36 @@ export function isDefiniteReportPublicationRejection(error: unknown): boolean {
   return isDefiniteRejection(error) && getLarkGatePriorAttemptErrors(error).every(isDefiniteRejection);
 }
 
+/** Error codes tagged on host-side write fences that run BEFORE the Lark
+ * provider call: the isolated-sink revocation fence
+ * (`DISPATCH_ORIGIN_NOT_SENDABLE` in core/dispatch-output-sink.ts) and the
+ * turn-origin replacement fence in `sessionTopicWriteOptions` (daemon.ts).
+ * A tagged fence proves the write never reached the provider. */
+const PRE_PROVIDER_FENCE_CODES: ReadonlySet<string> = new Set([
+  'origin_not_sendable',
+  'dispatch_origin_changed_before_provider',
+]);
+
+function isPreProviderFenceError(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && PRE_PROVIDER_FENCE_CODES.has(code);
+}
+
+/**
+ * Whether a failed write is provably absent from the provider, so an in-flight
+ * pending protocol/journal record may be discarded. Two shapes qualify:
+ *  - an explicit provider rejection, with every earlier gate retry also a
+ *    definite rejection (a prior attempt that may have committed keeps the
+ *    failure ambiguous);
+ *  - a local pre-provider fence rejection, under the same prior-attempt
+ *    composition (the terminal fence itself never called the provider, but a
+ *    retried earlier attempt might have).
+ */
+export function isProvablyUnsentWriteFailure(error: unknown): boolean {
+  const priorAttemptsDefinite = getLarkGatePriorAttemptErrors(error).every(isDefiniteRejection);
+  return priorAttemptsDefinite && (isDefiniteRejection(error) || isPreProviderFenceError(error));
+}
+
 function isDefiniteRejection(error: unknown): boolean {
   const e = error as { name?: string; code?: unknown; response?: { status?: number; data?: { code?: unknown } } } | undefined;
   if (e?.name === 'MessageWithdrawnError') return true;

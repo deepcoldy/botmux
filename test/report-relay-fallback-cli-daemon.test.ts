@@ -252,6 +252,23 @@ describe('botmux report relay fallback, CLI to daemon (#2262)', () => {
     expect(wake.cliWrites).toEqual([]);
   });
 
+  it('credits a human follow-up turn marker when its report is attributed to the original kickoff', async () => {
+    await bindKickoff(2);
+    // A real inbound human message opened follow-up turn F: the daemon's live
+    // origin is F, while signed dispatch attribution still names kickoff K.
+    ds.managedTurnOrigin = { capability: CAP, turnId: 'om_followup', dispatchAttempt: 1 };
+    const args = ['--dispatch-root', ROOT, '--dispatch-kickoff', 'om_kickoff', '--delivery', 'publish', 'Done'];
+    const followup = await runReport(args, true);
+    expect(followup.status, followup.stderr).toBe(0);
+    expect(followup.output).toMatchObject({ success: true, publishedMessageId: 'om_fallback' });
+    expect(mocks.reply).toHaveBeenCalledTimes(1);
+    // The delivery marker must be credited to the executing follow-up turn F;
+    // otherwise the empty-final gate emits a spurious empty_completed notice.
+    expect(hasBridgeReplyMarker({ dataDir: data, sessionId: 'source', messageId: 'om_fallback', turnId: 'om_followup' })).toBe(true);
+    expect(hasBridgeReplyMarker({ dataDir: data, sessionId: 'source', messageId: 'om_fallback', turnId: 'om_kickoff' })).toBe(false);
+    expect(followup.cliWrites).toEqual([]);
+  }, 90_000);
+
   it('treats an auto-inferred root exactly like a named one: marked card in the dispatch topic', async () => {
     writeFileSync(join(data, 'orchestrate-dispatch.json'), '{}');
     await bindKickoff();

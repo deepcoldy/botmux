@@ -5705,7 +5705,12 @@ function sessionTopicWriteOptions(ds: DaemonSession, turnId?: string, verifiedSo
       || ds.managedTurnOrigin?.turnId !== origin?.turnId
       || ds.managedTurnOrigin?.dispatchAttempt !== origin?.dispatchAttempt
       || ds.managedTurnOrigin?.capability !== origin?.capability) {
-      throw new Error('dispatch origin changed before provider effect');
+      // The code marks a local pre-provider fence failure so the dispatch
+      // protocol can discard its unbound pending record (no Lark write happened).
+      throw Object.assign(
+        new Error('dispatch origin changed before provider effect'),
+        { code: 'dispatch_origin_changed_before_provider' },
+      );
     }
   };
   return { beforeWrite: async (): Promise<void> => {

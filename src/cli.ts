@@ -77,6 +77,7 @@ import {
   resolveSessionContext,
   selectAbsorbedTurnsToSettle,
 } from './core/session-marker.js';
+import { isInboundMessageTurnId } from './core/workflow-event-turn.js';
 import { resolveBotmuxDataDir } from './core/data-dir.js';
 import {
   CurrentTurnProvenanceError,
@@ -20054,11 +20055,16 @@ async function cmdReport(rest: string[]): Promise<void> {
     }
     const triggerBody: any = await response.json().catch(() => ({}));
     const recordRelayedReportMarker = (receipt: Parameters<typeof recordSuccessfulReportMarker>[0]): void => {
-      // A wake may authenticate the session, but it did not produce the
-      // historical dispatch result and must keep its own empty-final fallback.
-      const origin = triggerBody?.reportOrigin;
-      if (reportContext?.sessionId === sid && origin && origin.turnId === reportContext.turnId
-        && origin.dispatchAttempt === reportContext.dispatchAttempt) {
+      // The marker suppresses the empty-final fallback for the turn that ran
+      // this report command (reportContext.turnId). The daemon's reportOrigin
+      // attributes the report to the signed kickoff, which can be an earlier
+      // turn after a human follow-up or a resume; equality with that
+      // attribution must not decide marker credit. Real inbound message turns
+      // (om_/join_) always earn the marker for the executing turn; daemon-minted
+      // synthetic wakes (schedule:*, mlrp_turn_*, trg_*, workflow-event:*,
+      // background:*) keep their own empty-final behavior and are not credited.
+      const executingTurnId = reportContext?.turnId;
+      if (reportContext?.sessionId === sid && executingTurnId && isInboundMessageTurnId(executingTurnId)) {
         recordSuccessfulReportMarker(receipt);
       }
     };

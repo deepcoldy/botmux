@@ -1310,4 +1310,16 @@ describe('dispatch delivery hides the completion protocol from the topic', () =>
     const store = JSON.parse(readFileSync(dispatchTurnProtocolStorePath(dataDir), 'utf8'));
     expect(Object.keys(store)).toEqual([]);
   });
+
+  it('leaves no pending record behind when a local pre-provider origin fence stops the post', async () => {
+    const h = harness({ content: inline, visibleContent: visible, completionProtocol: protocol });
+    h.scope.getBot = () => ({ config: {} });
+    h.send.mockRejectedValueOnce(Object.assign(
+      new Error('dispatch origin changed before provider effect'),
+      { code: 'dispatch_origin_changed_before_provider' },
+    ));
+    expect((await h.run()).status).toBe(502);
+    const store = JSON.parse(readFileSync(dispatchTurnProtocolStorePath(dataDir), 'utf8'));
+    expect(Object.keys(store)).toEqual([]);
+  });
 });

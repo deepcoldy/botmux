@@ -27,7 +27,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { updateDispatchRegistry } from './dispatch-registry.js';
 import { buildDispatchCompletionBrief, type DispatchResultDelivery } from './dispatch.js';
-import { isDefiniteReportPublicationRejection } from './report-publication.js';
+import { isProvablyUnsentWriteFailure } from './report-publication.js';
 
 const DOMAIN = 'botmux.dispatch-turn-protocol.v1';
 const identity = (prefix: string) => z.string().regex(new RegExp(`^${prefix}[A-Za-z0-9_-]{1,128}$`));
@@ -119,8 +119,10 @@ function prune(store: Record<string, unknown>, now: number, secret: string): voi
   }
   const keep = new Set(records.filter(p => {
     const head = heads.get(p.rootId);
+    // Unresolved successors (including pre-epoch legacy pendings) at or after
+    // the head order stay as fences; older stale pendings age out with TTL.
     return p.messageId ? !!head && reportOrder(p, head) === 0
-      : p.reportEpoch !== undefined && (!head || reportOrder(p, head) >= 0);
+      : (!head || reportOrder(p, head) >= 0);
   }).map(p => p.messageId ?? `pending:${p.deliveryId}`));
   for (const [key, raw] of Object.entries(store)) {
     const issuedAt = (raw as { payload?: { issuedAt?: unknown } } | null)?.payload?.issuedAt;
@@ -149,7 +151,11 @@ export function readDispatchReportKickoff(input: {
   }
   const bound = records.filter(p => p.messageId).sort((a, b) => reportOrder(b, a));
   const [head, prior] = bound;
-  if (records.some(p => !p.messageId && p.reportEpoch !== undefined && (!head || reportOrder(p, head) >= 0))
+  // Any unresolved pending at or after the current head order is a possible
+  // replacement kickoff whose post never bound — including legacy records
+  // written before reportEpoch existed (missing epoch sorts as 0 and the
+  // issuedAt tie-break keeps a later successor ahead of the old head).
+  if (records.some(p => !p.messageId && (!head || reportOrder(p, head) >= 0))
     || (head && prior && reportOrder(head, prior) === 0)) return { kind: 'unavailable' };
   if (!head) return { kind: 'none' };
   if (head.chatId !== input.chatId || !head.targetAppIds.includes(input.appId)) return { kind: 'unavailable' };
@@ -249,7 +255,11 @@ export async function deliverWithDispatchTurnProtocol(input: {
   try {
     messageId = await input.send();
   } catch (error) {
-    if (isDefiniteReportPublicationRejection(error)) await drop().catch(() => {});
+    // A definite provider rejection or a local pre-provider fence proves the
+    // kickoff was never posted: drop the pending so the previous bound kickoff
+    // stays usable. Commit-unknown failures keep the fence (the message may
+    // already exist) and block attribution until the successor settles.
+    if (isProvablyUnsentWriteFailure(error)) await drop().catch(() => {});
     throw error;
   }
   try {
