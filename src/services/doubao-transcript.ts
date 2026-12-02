@@ -24,14 +24,20 @@
  * last drain (trajectory is always >= assignment in write activity). Per-file
  * byte frontiers live in the drainer state.
  */
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { constants, existsSync, fstatSync, openSync, closeSync, readFileSync, readdirSync, readSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { readJsonlWindow } from './jsonl-cursor.js';
 import { logger } from '../utils/logger.js';
 import type { CodexBridgeEvent, CodexCotEntry } from './codex-transcript.js';
-import { doubaoSessionRoots } from '../adapters/cli/doubao.js';
+import { doubaoSessionRoots, doubaoContentWithCaptureId } from '../adapters/cli/doubao.js';
 import { boundSubjectForTransport, subjectFromArgsString } from './cot-subject.js';
+import { wholeInputHash, type CodexPendingTurn } from './codex-bridge-queue.js';
+import {
+  DOUBAO_EXPORT_MAX_ROW_BYTES,
+  DoubaoQueryHistory,
+  isDoubaoExportSnapshot,
+} from './doubao-export-json.js';
 
 const SESSION_ID_RE = /^\d{10,24}$/;
 const ASSIGNMENT_FILE = 'assignment.md';
@@ -41,6 +47,8 @@ const TRAJECTORY_FILE = 'trajectory.jsonl';
 const SECTION_HEADING_RE = /^## \[([^\]]+)\]\s*需求\s*$/;
 
 export interface DoubaoBridgeDrainState {
+  /** Durable export mode: raw terminal rows may belong to a retired turn. */
+  exportOnly?: true;
   /** Byte frontier in assignment.md (start of the next unparsed byte). */
   assignmentOffset: number;
   /** Byte frontier in trajectory.jsonl. */
@@ -296,20 +304,181 @@ export function doubaoLiveUser(path: string,
   if (!proof || typeof proof.uuid !== 'string' || !/^[a-f0-9]{64}$/.test(proof.hash) || !Number.isFinite(proof.timestampMs)) return;
   const assignment = join(dirname(path), ASSIGNMENT_FILE);
   try {
+    // The proof UUID is the exact heading byte offset. Seek there instead of
+    // rejecting the whole long-lived session at an aggregate-size threshold;
+    // only the claimed latest section needs to be read and validated.
+    const prefix = `${assignment}:`;
+    if (!proof.uuid.startsWith(prefix)) return;
+    const rawOffset = proof.uuid.slice(prefix.length);
+    if (!/^\d+$/.test(rawOffset)) return;
+    const offset = Number(rawOffset);
     const size = statSync(assignment).size;
-    if (size > 4 * 1024 * 1024) return;
-    const window = readJsonlWindow(assignment, 0, size);
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset >= size
+      || size - offset > DOUBAO_EXPORT_MAX_ROW_BYTES) return;
+    const window = readJsonlWindow(assignment, offset, size);
     if (window.pendingTail) return;
-    const sections = parseAssignmentSections(assignment, window.completeText, 0);
+    const sections = parseAssignmentSections(assignment, window.completeText, offset);
     const latest = sections.at(-1);
     // An exact previously attributed native record also covers opening/solo
-    // prompts, which intentionally have no message_location envelope.
-    return latest?.event && !latest.incomplete
+    // prompts, which intentionally have no message_location envelope. Reject
+    // any successor section or malformed/trailing bytes around the target.
+    return sections.length === 1 && latest?.event && !latest.incomplete
       && latest.event.uuid === proof.uuid
       && latest.event.timestampMs === proof.timestampMs
       && createHash('sha256').update(latest.event.text).digest('hex') === proof.hash
       ? { ...latest.event, assignmentOffset: window.newOffset } : undefined;
   } catch { return; }
+}
+
+export interface DoubaoExportFrontier {
+  sessionId: string;
+  assignmentHash: string;
+  queryCount: number;
+  queryHistoryHash: string;
+  targetQueryHash: string;
+  index: number;
+}
+
+/** Export has no message ids. Only a complete, unchanged assignment history
+ * plus the exact attributed section can prove an occurrence (including repeats).
+ * Read the history in bounded chunks and retain only its rolling digest, never
+ * every historical prompt. */
+export function doubaoExportFrontier(path: string, turn: CodexPendingTurn): DoubaoExportFrontier | undefined {
+  // Local turns are synthesized from an admitted assignment user event. Its
+  // UUID is retained in the turn ID, and its full text/time remain on the turn.
+  const localInput = turn.isLocal && turn.turnId.startsWith('codex-local-')
+    && typeof turn.userText === 'string' && turn.transcriptStartTimeMs !== undefined;
+  const proof = turn.nativeUserProof ?? (localInput ? {
+    uuid: turn.turnId.slice('codex-local-'.length),
+    hash: createHash('sha256').update(turn.userText!).digest('hex'),
+    timestampMs: turn.transcriptStartTimeMs!,
+  } : undefined);
+  const inputHash = turn.wholeInputHash ?? (localInput ? wholeInputHash(turn.userText!) : undefined);
+  const sessionId = /[/\\]\.sessions[/\\](\d{10,24})[/\\]agents[/\\]/.exec(path)?.[1];
+  if (!sessionId || !proof || !inputHash) return;
+  const assignment = join(dirname(path), ASSIGNMENT_FILE);
+  let fd: number | undefined;
+  try {
+    fd = openSync(assignment, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+    if (!fstatSync(fd).isFile()) return;
+    const assignmentHash = createHash('sha256');
+    const history = new DoubaoQueryHistory();
+    const utf8 = new TextDecoder('utf-8', { fatal: true });
+    let current: { start: number; headingTs: string; bodyLines: string[]; bodyBytes: number } | undefined;
+    let target: { index: number; text: string; timestampMs: number } | undefined;
+    let invalid = false;
+    let byteCursor = 0;
+    let sawBytes = false;
+    let lastByte = -1;
+
+    const flush = (): void => {
+      if (!current) return;
+      const text = current.bodyLines.join('').replace(/\n+$/, '');
+      const timestampMs = parseHeadingTimestamp(current.headingTs);
+      if (!text.trim()) invalid = true;
+      else {
+        const entry = history.add(text);
+        const uuid = `${assignment}:${current.start}`;
+        if (uuid === proof.uuid) {
+          if (target) invalid = true;
+          target = { index: entry.index, text, timestampMs };
+        }
+      }
+      current = undefined;
+    };
+    const onLine = (bytes: Buffer, lineStart: number): void => {
+      const rawLine = utf8.decode(bytes);
+      const m = SECTION_HEADING_RE.exec(rawLine);
+      if (m) {
+        flush();
+        current = { start: lineStart, headingTs: m[1]!, bodyLines: [], bodyBytes: 0 };
+        return;
+      }
+      if (!current) return;
+      current.bodyBytes += bytes.length + 1;
+      if (current.bodyBytes > DOUBAO_EXPORT_MAX_ROW_BYTES) throw new Error('doubao_assignment_row_too_large');
+      current.bodyLines.push(`${rawLine}\n`);
+    };
+
+    let pending: Buffer[] = [];
+    let pendingBytes = 0;
+    const buf = Buffer.alloc(64 * 1024);
+    for (;;) {
+      const bytesRead = readSync(fd, buf, 0, buf.length, null);
+      if (bytesRead === 0) break;
+      const chunk = buf.subarray(0, bytesRead);
+      sawBytes = true;
+      lastByte = chunk.at(-1)!;
+      assignmentHash.update(chunk);
+      let start = 0;
+      for (;;) {
+        const newline = chunk.indexOf(0x0a, start);
+        if (newline < 0) break;
+        const part = chunk.subarray(start, newline);
+        const line = pending.length === 0 ? part : Buffer.concat([...pending, part], pendingBytes + part.length);
+        onLine(line, byteCursor);
+        byteCursor += line.length + 1;
+        pending = [];
+        pendingBytes = 0;
+        start = newline + 1;
+      }
+      const part = chunk.subarray(start);
+      if (part.length > 0) {
+        pendingBytes += part.length;
+        if (pendingBytes > DOUBAO_EXPORT_MAX_ROW_BYTES) throw new Error('doubao_assignment_row_too_large');
+        pending.push(Buffer.from(part));
+      }
+    }
+    // A non-newline tail may be a torn write, never a complete proof.
+    if (!sawBytes || lastByte !== 0x0a || pendingBytes !== 0) return;
+    if (current?.bodyLines.length === 0) return;
+    if (current) flush();
+    if (invalid || !target || history.count === 0) return;
+    const user = target.text;
+    // The first write appends the adapter's capture block AFTER the queue mark.
+    // Keep raw native proof/query equality; tolerate only an exact round-trip
+    // through that same adapter, never arbitrary suffixes or prefix matching.
+    const capture = /\n\n<botmux_routing>\nbotmux_input_id: ([a-f0-9]{32})\n<\/botmux_routing>$/.exec(user);
+    const markedInput = capture ? user.slice(0, capture.index) : undefined;
+    const matchesMark = wholeInputHash(user) === inputHash
+      || capture && markedInput !== undefined
+      && doubaoContentWithCaptureId(markedInput, capture[1]!) === user
+      && wholeInputHash(markedInput) === inputHash;
+    if (target.timestampMs !== proof.timestampMs
+      || createHash('sha256').update(user).digest('hex') !== proof.hash
+      || !matchesMark) return;
+    return {
+      sessionId,
+      index: target.index,
+      queryCount: history.count,
+      queryHistoryHash: history.digest(),
+      targetQueryHash: wholeInputHash(user),
+      assignmentHash: assignmentHash.digest('hex'),
+    };
+  } catch { return; }
+  finally { if (fd !== undefined) closeSync(fd); }
+}
+
+export function doubaoExportAnswer(frontier: DoubaoExportFrontier, exported: unknown): string | undefined {
+  if (isDoubaoExportSnapshot(exported)) {
+    if (exported.queryCount !== frontier.queryCount
+      || exported.queryHistoryHash !== frontier.queryHistoryHash
+      || exported.targetQueryHash !== frontier.targetQueryHash) return;
+    return exported.targetResponse?.trim() ? exported.targetResponse : undefined;
+  }
+  if (!Array.isArray(exported) || exported.length !== frontier.queryCount) return;
+  const history = new DoubaoQueryHistory();
+  let response: string | undefined;
+  for (const row of exported) {
+    if (!row || typeof row.query !== 'string' || typeof row.response !== 'string') return;
+    const current = history.add(row.query);
+    if (current.index === frontier.index) {
+      if (current.hash !== frontier.targetQueryHash) return;
+      response = row.response;
+    }
+  }
+  if (history.digest() !== frontier.queryHistoryHash) return;
+  return typeof response === 'string' && response.trim() ? response : undefined;
 }
 
 /** One parsed trajectory row: a bridge event, or the whitespace-normalised
@@ -506,7 +675,8 @@ export function drainDoubaoTranscript(
           text = text.slice(end);
           skipTrajectoryTail = false;
         }
-        trajectoryEvents = parseTrajectoryWindow(path, text, start);
+        trajectoryEvents = parseTrajectoryWindow(path, text, start)
+          .filter(row => !prevState.exportOnly || row.event?.kind !== 'assistant_final');
         trajectoryOffset = window.newOffset;
         pendingTail = window.pendingTail;
       }
@@ -711,6 +881,7 @@ export function drainDoubaoTranscript(
     newOffset: Math.max(trajectoryOffset, fromOffset),
     pendingTail,
     state: {
+      ...(prevState.exportOnly ? { exportOnly: true } : {}),
       assignmentOffset,
       trajectoryOffset,
       ...(skipTrajectoryTail ? { skipTrajectoryTail: true } : {}),
