@@ -121,6 +121,7 @@ import { sessionKey } from '../src/core/types.js';
 import type { DaemonSession } from '../src/core/types.js';
 import type { CliId } from '../src/adapters/cli/types.js';
 import { createCliAdapterSync } from '../src/adapters/cli/registry.js';
+import { deleteRoleFile, deleteRoleMeta, writeRoleFile, writeRoleInjectMode } from '../src/core/role-resolver.js';
 import { globalConfigPath, invalidateGlobalConfigCache } from '../src/global-config.js';
 import {
   __testOnly_activeSessions as activeSessions,
@@ -288,12 +289,80 @@ describe('empty-started session — first real business turn must use the new-to
   });
 
   afterEach(() => {
+    deleteRoleFile(APP, CHAT);
+    deleteRoleMeta(APP, CHAT);
     vi.unstubAllEnvs();
     invalidateGlobalConfigCache();
     rmSync(home, { recursive: true, force: true });
   });
 
   // ─── live worker ────────────────────────────────────────────────────────────
+
+  it.each(['codex', 'antigravity', 'claude-code'] as const)(
+    '/cli %s preserves the once-only role and opening context for the first business turn', async cliId => {
+      const anchor = 'om_cli_selection_root';
+      const ds = seedEmptyStarted(anchor, { live: false, pending: false });
+      writeRoleFile(APP, CHAT, 'ROLE_FOR_FIRST_BUSINESS_TURN');
+      writeRoleInjectMode(APP, CHAT, 'once');
+
+      await handleThreadReply(makeEventData('om_select_cli', `/cli ${cliId}`, anchor), makeCtx(anchor, 'om_select_cli'));
+
+      expect(ds.session.cliLaunchSnapshot?.cliId).toBe(cliId);
+      expect(mocks.forkWorker).not.toHaveBeenCalled();
+      expect(mocks.sendWorkerInput).not.toHaveBeenCalled();
+      expect.soft(mocks.updateSession).toHaveBeenCalledWith(expect.objectContaining({
+        initialUserTurnPending: true,
+        cliLaunchSnapshot: expect.objectContaining({ cliId }),
+      }));
+
+      await handleThreadReply(makeEventData('om_cli_first_task', 'Inspect this implementation', anchor), makeCtx(anchor, 'om_cli_first_task'));
+      expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+      const opening = forkInputs()[0]!.content;
+      expect(opening).toContain('ROLE_FOR_FIRST_BUSINESS_TURN');
+      expect(opening).toContain('Inspect this implementation');
+      expect(opening.includes('<botmux_routing>')).toBe(openingExpectations(cliId, 'prompt').inlineRouting);
+      if (openingExpectations(cliId, 'prompt').builtinBlock === 'catalog') {
+        expect(opening).toContain('<botmux_builtin_skills>');
+      }
+      expect(mocks.forkWorker.mock.calls[0]![2]).toMatchObject({ resume: false });
+      expect(ds.session.initialUserTurnPending).toBeUndefined();
+
+      ds.worker = { killed: false, send: vi.fn() };
+      await handleThreadReply(makeEventData('om_cli_followup', 'Explain the result', anchor), makeCtx(anchor, 'om_cli_followup'));
+      expect(liveInputs()).toHaveLength(1);
+      expect(liveInputs()[0]!.content).not.toContain('ROLE_FOR_FIRST_BUSINESS_TURN');
+      expect(liveInputs()[0]!.content).not.toContain('<botmux_routing>');
+    },
+  );
+
+  it('preserves /cli opening across reselection, restore and a rejected first fork', async () => {
+    const anchor = 'om_cli_restore_root';
+    const ds = seedEmptyStarted(anchor, { live: false, pending: false });
+    writeRoleFile(APP, CHAT, 'INITIAL_GROUP_ROLE');
+    writeRoleInjectMode(APP, CHAT, 'once');
+    await handleThreadReply(makeEventData('om_select_old', '/cli codex', anchor), makeCtx(anchor, 'om_select_old'));
+    await handleThreadReply(makeEventData('om_select_new', '/cli antigravity', anchor), makeCtx(anchor, 'om_select_new'));
+
+    const persisted = JSON.parse(JSON.stringify(ds.session));
+    expect(persisted.initialUserTurnPending).toBe(true);
+    expect(persisted.cliLaunchSnapshot.cliId).toBe('antigravity');
+    const restored = { ...ds, session: persisted, worker: null, hasHistory: true };
+    activeSessions.set(sessionKey(anchor, APP), restored);
+    // A role edit before the first task must be resolved at delivery time.
+    writeRoleFile(APP, CHAT, 'UPDATED_GROUP_ROLE');
+    mocks.forkWorker.mockReturnValueOnce(false);
+    await handleThreadReply(makeEventData('om_rejected_task', 'Inspect implementation', anchor), makeCtx(anchor, 'om_rejected_task'));
+    expect(forkInputs()[0]!.content).toContain('UPDATED_GROUP_ROLE');
+    expect(restored.session.initialUserTurnPending).toBe(true);
+    expect(restored.session.lastCliInput).toBeUndefined();
+
+    await handleThreadReply(makeEventData('om_retry_task', 'Retry inspection', anchor), makeCtx(anchor, 'om_retry_task'));
+    expect(forkInputs()).toHaveLength(2);
+    expect(forkInputs()[1]!.content).toContain('UPDATED_GROUP_ROLE');
+    expect(forkInputs()[1]!.content).toContain('<botmux_routing>');
+    expect(mocks.forkWorker.mock.calls[1]![2]).toMatchObject({ resume: false });
+    expect(restored.session.initialUserTurnPending).toBeUndefined();
+  });
 
   it('live worker: first business message opens with new-topic context, second is a plain follow-up', async () => {
     const anchor = 'om_live_root';
