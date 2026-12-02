@@ -1,4 +1,5 @@
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -10,7 +11,7 @@ import {
 } from '../src/services/traex-runtime-gate.js';
 import { acquireTraexRuntimeStart, readTraexRuntimeOccupants } from '../src/services/traex-runtime-registry.js';
 import { readProcessStartIdentity } from '../src/utils/process-identity.js';
-import { materializeTraexSnapshot, traexInstallationFormatKey } from '../src/services/traex-runtime-snapshot.js';
+import { materializeTraexSnapshot, traexInstallationFormatKey, traexSnapshotBytesStillMatch } from '../src/services/traex-runtime-snapshot.js';
 
 const roots: string[] = [];
 const metadata = { version: 'test', auto_update: true, note: 'two  spaces; quote " and backslash \\' };
@@ -189,5 +190,45 @@ describe('traexInstallationFormatKey 证明边界', () => {
     expect(compactKey).toBeTruthy();
     expect(prettyKey).toBe(compactKey);
     expect(changedKey).not.toBe(compactKey);
+  });
+});
+
+describe('traexSnapshotBytesStillMatch 锁内字节复核', () => {
+  it('哈希全部一致才为真；等长改写、内容回退与缺文件都能检出', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'bmx-format-byte-check-'));
+    roots.push(root);
+    const dir = join(root, 'snapshot');
+    mkdirSync(dir);
+    writeFileSync(join(dir, 'traex'), Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 1, 2, 3, 4]));
+    writeFileSync(join(dir, 'traex-code-mode-host'), 'helper-a');
+    writeFileSync(join(dir, 'trae-installation.json'), JSON.stringify(metadata));
+    const hashOf = (name: string) => createHash('sha256').update(readFileSync(join(dir, name))).digest('hex');
+    const expected = {
+      traex: hashOf('traex'),
+      helper: hashOf('traex-code-mode-host'),
+      installation: hashOf('trae-installation.json'),
+    };
+    expect(await traexSnapshotBytesStillMatch(dir, expected)).toBe(true);
+    // Same-length, different bytes: the exact rewrite a coarse timestamp hides.
+    writeFileSync(join(dir, 'traex-code-mode-host'), 'helper-X');
+    expect(await traexSnapshotBytesStillMatch(dir, expected)).toBe(false);
+    writeFileSync(join(dir, 'traex-code-mode-host'), 'helper-a');
+    expect(await traexSnapshotBytesStillMatch(dir, expected)).toBe(true);
+    unlinkSync(join(dir, 'trae-installation.json'));
+    expect(await traexSnapshotBytesStillMatch(dir, expected)).toBe(false);
+  });
+
+  it('缺少可选 helper 但期望存在时为假', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'bmx-format-byte-check-'));
+    roots.push(root);
+    const dir = join(root, 'snapshot');
+    mkdirSync(dir);
+    writeFileSync(join(dir, 'traex'), 'main-bytes');
+    writeFileSync(join(dir, 'trae-installation.json'), '{}');
+    expect(await traexSnapshotBytesStillMatch(dir, {
+      traex: createHash('sha256').update('main-bytes').digest('hex'),
+      helper: createHash('sha256').update('helper-a').digest('hex'),
+      installation: createHash('sha256').update('{}').digest('hex'),
+    })).toBe(false);
   });
 });

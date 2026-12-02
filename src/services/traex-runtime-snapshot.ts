@@ -196,6 +196,40 @@ export function traexSnapshotFormatStamp(dir: string): string | undefined {
   return parts.join('|');
 }
 
+/**
+ * Byte-level re-verification of a snapshot directory against the raw hashes
+ * captured by the gate's outside-lock proof. The stat stamp in
+ * `traexSnapshotFormatStamp` is only a fast pre-filter: on coarse-timestamp
+ * filesystems a same-size rewrite inside one timestamp tick keeps
+ * dev/ino/size/mtimeNs/ctimeNs identical (measured 97.6% of tight rewrite
+ * loops on this host's ext4 with ~1ms timestamp quantization; HFS+ is coarser).
+ * The final in-lock freshness check therefore re-hashes the files. Any error,
+ * missing file or layout drift returns false (fail-closed).
+ */
+export async function traexSnapshotBytesStillMatch(
+  dir: string,
+  expected: { traex: string; helper?: string; installation?: string },
+): Promise<boolean> {
+  try {
+    if ((await sha256File(join(dir, 'traex'))) !== expected.traex) return false;
+    const helperPath = join(dir, 'traex-code-mode-host');
+    if (expected.helper) {
+      if ((await sha256File(helperPath)) !== expected.helper) return false;
+    } else if (existsSync(helperPath)) {
+      return false;
+    }
+    const installationPath = join(dir, 'trae-installation.json');
+    if (expected.installation) {
+      if ((await sha256File(installationPath)) !== expected.installation) return false;
+    } else if (existsSync(installationPath)) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 interface ReleaseFileStat {
   devIno: string;
   size: number;

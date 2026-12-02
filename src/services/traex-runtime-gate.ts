@@ -61,12 +61,19 @@ import {
   readTraexSnapshotProvenance,
   releaseDirForExecutable,
   traexInstallationFormatKey,
+  traexSnapshotBytesStillMatch,
   traexSnapshotFormatStamp,
   type TraexRuntimeContent,
   type TraexReleaseIdentity,
 } from './traex-runtime-snapshot.js';
 
-type SnapshotFormatProof = { rawKey: string; stamp: string; formatKey: string };
+type SnapshotFormatProof = {
+  rawKey: string;
+  stamp: string;
+  formatKey: string;
+  /** Raw byte hashes captured with the proof; the in-lock check re-hashes. */
+  hashes: TraexReleaseIdentity['hashes'];
+};
 
 async function verifiedSnapshotFormat(dir: string, rawKey: string, cache: Map<string, SnapshotFormatProof>): Promise<SnapshotFormatProof | undefined> {
   const stamp = traexSnapshotFormatStamp(dir);
@@ -77,7 +84,12 @@ async function verifiedSnapshotFormat(dir: string, rawKey: string, cache: Map<st
   if (release.comboKey !== rawKey || !release.installation || !release.hashes.installation) return undefined;
   const normalized = traexInstallationFormatKey(release.installation, release.hashes.installation);
   if (!normalized || traexSnapshotFormatStamp(dir) !== stamp) return undefined;
-  const proof = { rawKey, stamp, formatKey: comboKeyFromHashes({ ...release.hashes, installation: normalized }) };
+  const proof: SnapshotFormatProof = {
+    rawKey,
+    stamp,
+    formatKey: comboKeyFromHashes({ ...release.hashes, installation: normalized }),
+    hashes: release.hashes,
+  };
   cache.set(dir, proof);
   return proof;
 }
@@ -100,6 +112,25 @@ async function formattingCompatibleSnapshots(
     if (candidates.length === 0) return [];
     const compatible: NonNullable<TraexStartRequest['formatCompatibleSnapshots']>[number][] = [];
     let requested: SnapshotFormatProof | undefined;
+    // The in-lock predicate is the final freshness word. The stat stamp is only
+    // a fast pre-filter: on coarse-timestamp filesystems a same-size rewrite
+    // inside one tick keeps the whole stamp identical, so a matching stamp must
+    // still be backed by a byte re-hash. Dedupe that rehash per directory across
+    // the proof closures sharing one content-addressed snapshot.
+    const byteChecks = new Map<string, Promise<boolean>>();
+    const proofStillCurrent = (dir: string, proof: SnapshotFormatProof): Promise<boolean> => {
+      if (traexSnapshotFormatStamp(dir) !== proof.stamp) return Promise.resolve(false);
+      // Key by dir AND recorded raw key: a content-addressed dir is shared by
+      // registrations of the same combo; a mismatched row would be corruption
+      // and must not reuse another proof's hash result.
+      const cacheKey = `${dir}\0${proof.rawKey}`;
+      let pending = byteChecks.get(cacheKey);
+      if (!pending) {
+        pending = traexSnapshotBytesStillMatch(dir, proof.hashes);
+        byteChecks.set(cacheKey, pending);
+      }
+      return pending;
+    };
     for (const occupant of candidates) {
       if (!occupant.snapshotDir) continue;
       try {
@@ -109,11 +140,18 @@ async function formattingCompatibleSnapshots(
           (oldManifest.traex.sha256 !== snapshot.manifest.traex.sha256 || oldManifest.helper?.sha256 !== snapshot.manifest.helper?.sha256)) continue;
         requested ??= await verifiedSnapshotFormat(snapshot.dir, snapshot.comboKey, cache);
         if (!requested) return [];
-        const old = await verifiedSnapshotFormat(dir, occupant.comboKey, cache);
-        if (old?.formatKey !== requested.formatKey) continue;
-        const requestedStamp = requested.stamp;
+        const requestedProof = requested;
+        const oldProof = await verifiedSnapshotFormat(dir, occupant.comboKey, cache);
+        if (!oldProof || oldProof.formatKey !== requestedProof.formatKey) continue;
         compatible.push({ occupantId: occupant.occupantId, comboKey: occupant.comboKey, snapshotDir: dir,
-          isCurrent: () => traexSnapshotFormatStamp(snapshot.dir) === requestedStamp && traexSnapshotFormatStamp(dir) === old.stamp });
+          isCurrent: async () => {
+            try {
+              return (await proofStillCurrent(snapshot.dir, requestedProof))
+                && (await proofStillCurrent(dir, oldProof));
+            } catch { /* A failed re-verification keeps the occupant blocking. */
+              return false;
+            }
+          } });
       } catch { /* An unprovable old snapshot keeps blocking. */ }
     }
     return compatible;
