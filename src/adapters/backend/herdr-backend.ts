@@ -1699,9 +1699,11 @@ export class HerdrBackend implements SessionBackend {
 
   /** Bounded, sanitized read of the agent pane's recent text (see
    *  SessionBackend.captureRecentText). One native async `agent read
-   *  --source recent --lines <N> --format text`: the line flag bounds the
-   *  server-side read to the recent window instead of pulling the full
-   *  transcript, and text format skips ANSI the sanitizer would strip anyway.
+   *  --source recent --lines <N+1> --format text`: Herdr counts the empty
+   *  cursor row after a final newline against its native window. Read one
+   *  extra row, then let the sanitizer drop trailing blank rows and enforce
+   *  the caller's original line budget. Text format skips ANSI; the native
+   *  row and byte budgets still bound the read.
    *  Both the legacy JSON envelope and raw-byte contracts are unwrapped by
    *  readHerdrTextCommandAsync. Masking sees process.env plus the session's
    *  own childEnv, so a token injected at spawn cannot come back out. Never
@@ -1714,7 +1716,7 @@ export class HerdrBackend implements SessionBackend {
       herdrSessionArgs(this.sessionName, [
         'agent', 'read', target,
         '--source', 'recent',
-        '--lines', String(count),
+        '--lines', String(count + 1),
         '--format', 'text',
       ]),
       OBSERVE_TAIL_READ_TIMEOUT_MS,

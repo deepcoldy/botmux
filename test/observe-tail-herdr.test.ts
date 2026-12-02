@@ -1,6 +1,6 @@
 /**
  * Focused behavioral tests for HerdrBackend.captureRecentText:
- * one bounded async `herdr agent read --source recent --lines <N>
+ * one bounded async `herdr agent read --source recent --lines <N+1>
  * --format text`, unwrapping both the raw-byte (>=0.7.5) and legacy JSON
  * output contracts, with sanitized text returned and undefined on
  * exited/empty/failed reads — never a rejection.
@@ -65,7 +65,7 @@ describe('HerdrBackend.captureRecentText', () => {
       '--session', 'sess-1',
       'agent', 'read', 'botmux',
       '--source', 'recent',
-      '--lines', '30',
+      '--lines', '31',
       '--format', 'text',
     ]);
     expect(options).toMatchObject({
@@ -103,18 +103,20 @@ describe('HerdrBackend.captureRecentText', () => {
     const args = vi.mocked(execFile).mock.calls[0]![1] as string[];
     expect(args.slice(0, 4)).toEqual(['--session', 'sess-3', 'agent', 'read']);
     expect(args[4]).toBe('pane-42');
-    expect(args).toContain('7');
+    expect(args).toContain('8');
   });
 
-  it('clamps the line count into the server-side read argv', async () => {
+  it('bounds the native window without leaking an extra row into the response', async () => {
     const be = new HerdrBackend('sess-4');
-    stubRead((cb) => cb(null, 'x\n'));
+    const rawRows = Array.from({ length: OBSERVE_TAIL_MAX_LINES + 1 }, (_, index) => `row ${index}`);
+    stubRead((cb) => cb(null, rawRows.join('\n')));
 
-    await be.captureRecentText(OBSERVE_TAIL_MAX_LINES + 500);
+    const out = await be.captureRecentText(OBSERVE_TAIL_MAX_LINES + 500);
 
     const args = vi.mocked(execFile).mock.calls[0]![1] as string[];
     const linesIndex = args.indexOf('--lines');
-    expect(args[linesIndex + 1]).toBe(String(OBSERVE_TAIL_MAX_LINES));
+    expect(args[linesIndex + 1]).toBe(String(OBSERVE_TAIL_MAX_LINES + 1));
+    expect(out).toEqual(rawRows.slice(1));
   });
 
   it('returns undefined without rejecting on native failure', async () => {
