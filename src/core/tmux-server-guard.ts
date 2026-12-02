@@ -282,9 +282,11 @@ export function linuxListeningServerPids(socketPath: string): number[] | null {
   for (const row of parseProcNetUnix(table)) {
     if (row.listening && spellings.has(row.path)) listeningInodes.add(row.inode);
   }
-  const pids = new Set<number>();
   let procEntries: string[];
   try { procEntries = readdirSync('/proc'); } catch { return null; }
+  // A descriptor can only identify an inode selected from this socket table.
+  if (listeningInodes.size === 0) return [];
+  const pids = new Set<number>();
   for (const entry of procEntries) {
     if (!/^\d+$/.test(entry)) continue;
     const pid = Number(entry);
