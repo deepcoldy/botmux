@@ -781,20 +781,28 @@ export class TurnReplyCardStore {
     oncall?: boolean | ((record: TurnReplyCardRecord) => boolean);
     scheduledFor?: SettledReplyCardProcessAction;
     delayMs?: number;
+    /** Re-read live bot settings after lock waiting (for example recall → keep). */
+    resolveSettings?(): { mode: SettledReplyCardProcessMode; delayMs: number };
   }): Promise<SettledReplyCardProcessAction | { deferMs: number; record: TurnReplyCardRecord } | undefined> {
     if (!this.read(key)) return undefined;
     return withFileLock(this.path(key), async () => {
       const record = this.read(key);
       if (!record) return undefined;
+      const settings = io.resolveSettings?.();
       const oncall = typeof io.oncall === 'function' ? io.oncall(record) : io.oncall;
-      let action = settledReplyCardProcessAction(record, mode, { oncall });
+      let action = settledReplyCardProcessAction(record, settings?.mode ?? mode, { oncall });
       if (!action) return undefined;
-      if (io.scheduledFor === 'recall' && action !== 'recall' && io.delayMs !== undefined) {
+      const delayMs = settings?.delayMs ?? io.delayMs;
+      if (io.scheduledFor === 'recall' && action !== 'recall' && delayMs !== undefined) {
         const settledAt = record.completedAtMs ?? record.updatedAtMs ?? record.createdAtMs;
-        const remaining = settledAt + io.delayMs - Date.now();
+        const remaining = settledAt + delayMs - Date.now();
         if (remaining > 0) return { deferMs: remaining, record };
       }
       await io.beforeEffect();
+      // The handoff store has its own lock and may commit while an async transport
+      // gate waits. Recheck after that wait, immediately before any provider effect.
+      const oncallBeforeEffect = typeof io.oncall === 'function' ? io.oncall(record) : io.oncall;
+      if (oncallBeforeEffect) return undefined;
       const messageId = record.messageId!;
       const finishLocked = () => {
         // 这次写入覆盖了此前未确认的重绘：它带的最终答复现在算已送达。

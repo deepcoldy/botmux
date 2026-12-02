@@ -726,21 +726,32 @@ export function __testOnlySettledReplyCardProcessInFlight(): number {
 }
 
 /**
- * 这张卡算不算 oncall 卡（不收起、不撤回）：当前配置把这个群列为 oncall 群，或这一轮已有成功的
- * 人工 Oncall 转交请求（卡上挂着「进入人工 Oncall 群」，与发布路径 oncallEnabled 同一口径）。
- * 读转交记录出错时按 oncall 处理，宁可不动。
+ * 这张卡算不算 oncall 卡（不收起、不撤回）：当前人工来源（含私聊接待）仍有效，
+ * 或这一轮已有成功转交。读持久化状态出错时按 oncall 处理，宁可不动。
  */
 function settledProcessOncall(
   cfg: ReturnType<typeof getBot>['config'], key: TurnReplyCardKey,
   record: import('../services/turn-reply-card.js').TurnReplyCardRecord,
 ): boolean {
-  if (cfg.oncallGroup?.enabled === true && cfg.oncallGroup.chatIds?.includes(record.chatId) === true) return true;
   try {
+    const privateIntake = new OncallPrivateIntakeStore(config.session.dataDir)
+      .find(key.larkAppId, record.chatId, record.rootId);
+    if (oncallSourceEnabled(cfg.oncallGroup, { chatId: record.chatId, privateIntake })) return true;
     return new OncallGroupStore(config.session.dataDir).getRequest({ appId: key.larkAppId, sessionId: key.sessionId,
       chatId: record.chatId, messageId: '', questionId: key.turnId, answer: '' })?.status === 'succeeded';
   } catch {
     return true;
   }
+}
+
+/** Avoid every oncall-store read for keep and other intrinsically ineligible records. */
+function settledReplyCardProcessActionFor(
+  key: TurnReplyCardKey, record: import('../services/turn-reply-card.js').TurnReplyCardRecord,
+  mode: ReturnType<typeof resolveSettledReplyCardProcess>['mode'], cfg: ReturnType<typeof getBot>['config'],
+): SettledReplyCardProcessAction | undefined {
+  const action = settledReplyCardProcessAction(record, mode);
+  if (!action) return undefined;
+  return settledProcessOncall(cfg, key, record) ? undefined : action;
 }
 
 /** 立刻按当前配置处理一张卡（资格在存储锁内判定）；配置为 keep、卡不合格都返回 undefined。 */
@@ -763,7 +774,8 @@ export async function runSettledReplyCardProcess(
   // 不在短延迟点收起，按普通延迟的剩余时间重排。
   const result = await replayVettedBody([record.finalCard], 'interactive', () => store.settleProcess(key, mode, {
     beforeEffect, scheduledFor, delayMs: settings.delayMs,
-    oncall: latest => settledProcessOncall(cfg, key, latest),
+    resolveSettings: () => resolveSettledReplyCardProcess(getBot(key.larkAppId).config),
+    oncall: latest => settledProcessOncall(getBot(key.larkAppId).config, key, latest),
     render: state => prepareLocalAddressContent(buildTurnReplyCard(state, {
       ...replyCardPresentation(cfg, record.chatId),
       locale: localeForBot(key.larkAppId), canStop: false, workingDir: sessionWorkingDir(record.sessionId),
@@ -797,7 +809,7 @@ export function scheduleSettledReplyCardProcess(
   let cfg;
   try { cfg = getBot(key.larkAppId).config; } catch { return; }
   const settings = resolveSettledReplyCardProcess(cfg);
-  const action = settledReplyCardProcessAction(record, settings.mode, { oncall: settledProcessOncall(cfg, key, record) });
+  const action = settledReplyCardProcessActionFor(key, record, settings.mode, cfg);
   if (!action) return;
   const id = new TurnReplyCardStore(config.session.dataDir).id(key);
   if (settledProcessTimers.has(id)) return;
@@ -829,14 +841,14 @@ export async function sweepSettledReplyCardProcess(larkAppId: string): Promise<v
       const key = JSON.parse(readFileSync(join(store.directory, file), 'utf8')) as TurnReplyCardKey;
       if (key.larkAppId !== larkAppId) continue;
       const record = store.read(key);
-      const action = record && settledReplyCardProcessAction(record, settings.mode, { oncall: settledProcessOncall(cfg, key, record) });
+      const action = record && settledReplyCardProcessActionFor(key, record, settings.mode, cfg);
       if (!record || !action) continue;
       const settledAt = record.completedAtMs ?? record.updatedAtMs ?? record.createdAtMs;
       const remaining = settledAt + settledReplyCardProcessDelayFor(action, settings) - now;
       // 只补「到期不超过 24 小时」的卡：延迟设得比 24 小时长时，还没到期的卡照样按剩余时间排上。
       if (-remaining > SETTLED_REPLY_CARD_PROCESS_CATCH_UP_MS) continue;
       if (remaining > 0) scheduleSettledReplyCardProcess(key, record, remaining);
-      else await runSettledReplyCardProcessLogged(key);
+      else await runSettledReplyCardProcessLogged(key, action);
     } catch (error) {
       logger.warn(`[reply-card] settled process sweep: ${error instanceof Error ? error.message : String(error)}`);
     }

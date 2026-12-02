@@ -7,9 +7,10 @@ import { config } from '../src/config.js';
 import { getBot } from '../src/bot-registry.js';
 import {
   __testOnlyClearSettledReplyCardProcessTimers, __testOnlySettledReplyCardProcessInFlight,
-  settleTurnReplyCardTerminal, sweepSettledReplyCardProcess,
+  runSettledReplyCardProcess, scheduleSettledReplyCardProcess, settleTurnReplyCardTerminal, sweepSettledReplyCardProcess,
 } from '../src/core/turn-reply-card.js';
 import { OncallGroupStore } from '../src/services/oncall-group-store.js';
+import { OncallPrivateIntakeStore } from '../src/services/oncall-private-intake.js';
 import { withFileLock } from '../src/utils/file-lock.js';
 import { deleteMessage, updateMessage } from '../src/im/lark/client.js';
 import { TurnReplyCardStore, type TurnReplyCardTransport } from '../src/services/turn-reply-card.js';
@@ -88,6 +89,17 @@ describe('settledReplyCardProcess scheduling and restart catch-up', () => {
     vi.mocked(updateMessage).mockClear();
     await vi.advanceTimersByTimeAsync(48 * 3_600_000);
     expect(updateMessage).not.toHaveBeenCalled(); expect(deleteMessage).not.toHaveBeenCalled();
+  });
+
+  it('does not read Oncall stores on the default keep paths', async () => {
+    setMode(undefined);
+    await store.update(key, { kind: 'terminal', phase: 'completed', completedAtMs: Date.now() }, io);
+    const request = vi.spyOn(OncallGroupStore.prototype, 'getRequest');
+    const intake = vi.spyOn(OncallPrivateIntakeStore.prototype, 'find');
+    scheduleSettledReplyCardProcess(key, store.read(key)!);
+    expect(await runSettledReplyCardProcess(key)).toBeUndefined();
+    await sweepSettledReplyCardProcess(key.larkAppId);
+    expect(request).not.toHaveBeenCalled(); expect(intake).not.toHaveBeenCalled();
   });
 
   it('strip redraws the card without the process panel after the delay', async () => {
@@ -211,6 +223,61 @@ describe('settledReplyCardProcess scheduling and restart catch-up', () => {
     oncall.claim(source); oncall.finish(source, { status: 'succeeded', openChatId: 'oc_human' }, oncall.getRequest(source)!.attemptId);
   };
 
+  it.each(['keep', 'oncall'] as const)('honors %s while the fired recall waits for the store lock', async change => {
+    setMode('recall', DELAY, 5_000);
+    await store.update(key, { kind: 'terminal', phase: 'completed', silent: true, completedAtMs: Date.now() }, io);
+    const file = (store as any).path(key) as string;
+    let settling!: Promise<unknown>;
+    await drain(withFileLock(file, async () => {
+      settling = runSettledReplyCardProcess(key, 'recall');
+      await yieldIO();
+      if (change === 'keep') setMode(undefined);
+      else bot.config.oncallGroup = { enabled: true, chatIds: [input.chatId] };
+    }));
+    expect(await drain(settling)).toBeUndefined();
+    expect(deleteMessage).not.toHaveBeenCalled(); expect(updateMessage).not.toHaveBeenCalled();
+    expect(store.read(key)?.processSettled).toBeUndefined();
+  });
+
+  it('re-checks a handoff that succeeds inside the beforeEffect window', async () => {
+    setMode('recall');
+    await store.update(key, { kind: 'terminal', phase: 'completed', silent: true, completedAtMs: Date.now() }, io);
+    let armed = true;
+    Object.defineProperty(bot.config, 'apiOnly', { configurable: true, get: () => {
+      if (armed) { armed = false; handOffToHuman(); }
+      return false;
+    } });
+    expect(await runSettledReplyCardProcess(key, 'recall')).toBeUndefined();
+    expect(armed).toBe(false);
+    expect(deleteMessage).not.toHaveBeenCalled(); expect(updateMessage).not.toHaveBeenCalled();
+    expect(store.read(key)?.processSettled).toBeUndefined();
+  });
+
+  it('skips an active private Oncall intake without a group handoff request', async () => {
+    setMode('recall');
+    bot.config.oncallGroup = { enabled: true, chatIds: ['oc_group'] };
+    new OncallPrivateIntakeStore(dir).record({
+      appId: key.larkAppId, groupChatId: 'oc_group', groupMessageId: 'om_group',
+      chatId: input.chatId, rootMessageId: input.rootId, ownerOpenId: 'ou_owner', createdAtMs: Date.now(),
+    });
+    await store.update(key, { kind: 'terminal', phase: 'completed', silent: true, completedAtMs: Date.now() }, io);
+    expect(await runSettledReplyCardProcess(key)).toBeUndefined();
+    expect(deleteMessage).not.toHaveBeenCalled(); expect(updateMessage).not.toHaveBeenCalled();
+    expect(store.read(key)?.processSettled).toBeUndefined();
+  });
+
+  it('fails closed when Oncall state is unreadable', async () => {
+    setMode('strip');
+    await store.update(key, { kind: 'final', text: answer,
+      card: buildCanonicalFinalReplyCard({ markdown: answer }), source: 'explicit' }, io);
+    await store.update(key, { kind: 'terminal', phase: 'completed', completedAtMs: Date.now() }, io);
+    vi.spyOn(OncallGroupStore.prototype, 'getRequest').mockImplementation(() => { throw new Error('corrupt oncall state'); });
+    vi.mocked(updateMessage).mockClear();
+    expect(await runSettledReplyCardProcess(key)).toBeUndefined();
+    expect(updateMessage).not.toHaveBeenCalled(); expect(deleteMessage).not.toHaveBeenCalled();
+    expect(store.read(key)?.processSettled).toBeUndefined();
+  });
+
   it('does not recall the card of a turn handed to a human Oncall group', async () => {
     setMode('recall');
     handOffToHuman();
@@ -255,6 +322,27 @@ describe('settledReplyCardProcess scheduling and restart catch-up', () => {
       await store.update(key, { kind: 'terminal', phase: 'completed', silent: true, completedAtMs: NOW - ageMs }, io);
       __testOnlyClearSettledReplyCardProcessTimers();
     };
+    it('defers an overdue recall when a late final lands during catch-up lock waiting', async () => {
+      setMode('recall', DELAY, 5_000); await finishedAgo(6_000);
+      const file = (store as any).path(key) as string;
+      const before = readFileSync(file, 'utf8');
+      await store.update(key, { kind: 'final', text: answer,
+        card: buildCanonicalFinalReplyCard({ markdown: answer }), source: 'explicit' }, io);
+      const after = readFileSync(file, 'utf8');
+      writeFileSync(file, before);
+      vi.mocked(updateMessage).mockClear();
+      let sweeping!: Promise<void>;
+      await drain(withFileLock(file, async () => {
+        sweeping = sweepSettledReplyCardProcess(key.larkAppId);
+        await yieldIO();
+        writeFileSync(file, after);
+      }));
+      await drain(sweeping);
+      expect(store.read(key)?.processSettled).toBeUndefined();
+      expect(updateMessage).not.toHaveBeenCalled(); expect(deleteMessage).not.toHaveBeenCalled();
+      await drain(vi.advanceTimersByTimeAsync(DELAY));
+      expect(store.read(key)?.processSettled).toBe('stripped');
+    });
     it('settles a card whose delay already passed', async () => {
       setMode('recall'); await finishedAgo(DELAY + 5_000);
       await drain(sweepSettledReplyCardProcess(key.larkAppId));

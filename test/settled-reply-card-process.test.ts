@@ -250,6 +250,21 @@ describe('TurnReplyCardStore.settleProcess', () => {
     expect(await store.settleProcess(key, 'recall', { ...settleIo(), scheduledFor: 'recall', delayMs: 0 })).toBe('strip');
   });
 
+  it('uses live settings read under the lock for both mode and ordinary delay', async () => {
+    await finishWithAnswerInCard();
+    vi.mocked(io.patch).mockClear();
+    const result = await store.settleProcess(key, 'strip', { ...settleIo(), scheduledFor: 'recall', delayMs: 1_000,
+      resolveSettings: () => ({ mode: 'recall', delayMs: 120_000 }) });
+    const deferMs = (result as { deferMs?: number }).deferMs;
+    expect(typeof deferMs).toBe('number');
+    expect(deferMs!).toBeGreaterThan(1_000);
+    expect(deferMs!).toBeLessThanOrEqual(120_000);
+    expect(io.patch).not.toHaveBeenCalled(); expect(recall).not.toHaveBeenCalled();
+    expect(await store.settleProcess(key, 'recall', { ...settleIo(), scheduledFor: 'recall',
+      resolveSettings: () => ({ mode: 'keep', delayMs: 120_000 }) })).toBeUndefined();
+    expect(io.patch).not.toHaveBeenCalled(); expect(recall).not.toHaveBeenCalled();
+  });
+
   it('evaluates a function oncall guard against the locked record', async () => {
     await finishWithAnswerInCard();
     const seen: string[] = [];
