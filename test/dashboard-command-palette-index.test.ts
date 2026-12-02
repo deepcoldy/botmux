@@ -795,6 +795,26 @@ describe('⌘K reaches the Bot config page, its categories and each bot', () => 
         }
       });
     }
+
+    it('keeps a directly named main page ahead of same-named settings without hiding the workflow option', () => {
+      vi.stubGlobal('window', { localStorage: { getItem: () => null, setItem: () => {} } });
+      vi.stubGlobal('document', { documentElement: {} });
+      const workflowField = 'setting:bot-defaults-field:grant:botDefaults.workflowAutoApproveHumanGates';
+      try {
+        for (const locale of ['zh', 'en'] as const) {
+          ui.setLocale(locale);
+          const items = allItems();
+          for (const query of ['工作流', 'Workflows', 'workflows']) {
+            expect(order(items, query)[0], `${locale}: ${query}`).toBe('page:workflows');
+          }
+          for (const query of ['工作流', 'workflow']) {
+            expect(order(items, query), `${locale}: ${query} must retain the setting`).toContain(workflowField);
+          }
+        }
+      } finally {
+        ui.setLocale('zh');
+      }
+    });
   });
 
   for (const locale of ['zh', 'en'] as const) {
