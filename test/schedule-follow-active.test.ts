@@ -51,6 +51,10 @@ vi.mock('../src/core/dashboard-rows.js', () => ({
   composeRowFromActive: vi.fn(() => ({})),
   composeRowFromClosed: vi.fn(() => ({})),
   composeRowFromPersistedActive: vi.fn(() => ({})),
+  // session-activity.ts statically imports this alongside the compose helpers;
+  // the Bun leg links the mock factory strictly and fails at module load when
+  // the named export is absent (Vitest tolerates the missing binding).
+  setDashboardRestoreFailure: vi.fn(),
 }));
 vi.mock('../src/core/session-message-preview.js', () => ({ buildSessionMessagePreview: vi.fn(() => undefined) }));
 

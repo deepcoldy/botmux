@@ -17,6 +17,7 @@ import { NEXT_STEP_ELEMENT_ID } from '../im/lark/next-step-card.js';
 import { issueSessionCardClickTurn } from '../services/card-click-turn-secret.js';
 import { logger } from '../utils/logger.js';
 import type { NextStepIo } from './next-step-suggestion.js';
+import { currentReplyCardTurnId } from './reply-card-turn-ownership.js';
 
 /** A row normally lives until the next turn starts. The bound only matters for
  * a row left behind (a daemon restart forgets which card carries it): its
@@ -40,7 +41,7 @@ export const nextStepIo: NextStepIo = {
     const init = ds.initConfig;
     const worker = ds.worker;
     if (!init || !isCodexFamilyCliId(init.cliId) || !worker?.connected
-      || ds.currentTurnId !== turnId || ds.session.status !== 'active'
+      || currentReplyCardTurnId(ds) !== turnId || ds.session.status !== 'active'
       || ds.lastTurnTerminalTurnId !== turnId || ds.lastTurnTerminalStatus !== 'completed'
       || ds.lastTurnTerminalDispatchAttempt !== dispatchAttempt || isTurnOutcomeExcluded(ds, turnId)) return false;
     const answer = turnFinalText(ds, turnId, config.session.dataDir);

@@ -1,3 +1,5 @@
+import { turnResultBinding, observeTurnResultDelivery } from './turn-result-session.js';
+import { recoveryOutcomeView } from './recovery-outcome.js';
 import { freezeBytedcliHostLayout } from './bytedcli-host-layout.js';
 import { MachineLarkCredentialError, resolveMachineLarkUserCredential } from '../services/lark-machine-user-credential.js';
 import { bytecloudExportBlocked } from './bytedcli-strict-session.js';
@@ -92,7 +94,7 @@ import { createServer, type IncomingMessage, type ServerResponse, type Server } 
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { createReadStream, existsSync, readFileSync, statSync, unlinkSync } from 'node:fs';
+import { accessSync, constants as fsConstants, createReadStream, existsSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import { hostDnsServers, networkPolicyWarnings, proxyEnvKeys } from './sandbox-network-policy.js';
 import { join, resolve as resolvePath } from 'node:path';
 import { updateDispatchRegistry } from './dispatch-registry.js';
@@ -131,6 +133,11 @@ import {
   isConfigurableReasoningCliId,
   isCodexReasoningEffort,
 } from '../services/codex-reasoning-effort.js';
+import {
+  formatClearedRemoteRunnerOptions,
+  unsupportedRemoteRunnerModelOptions,
+  type RemoteRunnerModelOptions,
+} from '../services/remote-runner-model-options.js';
 import { isCodexServiceTier, isCodexServiceTierCliId, type CodexServiceTier } from '../services/codex-service-tier.js';
 import { catalogExecutableIdentity, loadCodexServiceTierCatalog, validateCodexServiceTier } from '../services/codex-service-tier-catalog.js';
 import { botOneShotProbeEnv, sessionNetworkPolicyEnvView } from './session-env-resolve.js';
@@ -219,6 +226,7 @@ import {
 } from '../cli/current-actor.js';
 import {
   CURRENT_EXECUTION_ROUTE,
+  CURRENT_EXECUTION_GIT_WEBHOOK_FIELD,
   CURRENT_EXECUTION_CLI_FIELD,
   CURRENT_EXECUTION_ORIGIN_FIELD,
   CURRENT_EXECUTION_SCHEMA,
@@ -232,6 +240,7 @@ import { configuredCliExecutionMode, sessionCliExecutionInfo } from './cli-execu
 import { getDashboardAdminOpenIds } from '../bot-registry.js';
 import {
   attestCurrentExecutionLoopbackPeer,
+  attestPreDispatchGitPeer,
   currentTurnPeerAttestationStable,
   resolveDaemonCurrentActor,
   resolveLoopbackPeerProcesses,
@@ -528,6 +537,10 @@ import {
   type SessionHistoryRouteDeps,
 } from '../dashboard/session-history-structured.js';
 import {
+  handleImUserBridgeStatusRequest,
+  handleSendAsUserRequest,
+} from '../dashboard/im-user-bridge-api.js';
+import {
   validateCodexAppManagedSendOrigin,
 } from '../utils/codex-app-dispatch-ledger.js';
 import { tryWithBotTurnMutation, withBotTurnAdmission, withBotTurnMutation } from './bot-turn-mutation-gate.js';
@@ -714,9 +727,11 @@ import { normalizeBrand } from '../im/lark/lark-hosts.js';
 import { getIdentity, resolveVerifiedUserIdentity } from '../im/lark/identity-cache.js';
 import { isValidLarkScopeSyntax } from '../utils/lark-scope-catalog.js';
 import { unknownLarkUserScopes } from './lark-user-scope-validation.js';
-import { recallProvenIdentityContent, recallProvenIdentitySnapshot, refreshSessionIdentity, renderIdentityEnv, sessionIdentityMaterialPresent } from './cli-identity.js';
+import { missingManagedToolsAdvisory, recallProvenIdentityContent, recallProvenIdentitySnapshot, refreshSessionIdentity, renderIdentityEnv, sessionIdentityMaterialPresent } from './cli-identity.js';
 import { readCliAuthEpoch } from '../services/cli-auth-epoch.js';
-import { allowsPersonalIdentityForTurn, isRunAsTurnId, isUnattendedIdentityTurnId } from './workflow-event-turn.js';
+import { renderWebhookToolCredential, webhookGitPreDispatchProcesses } from './webhook-tool-credential.js';
+import { webhookCredentialProofHeader } from '../platform/webhook-user.js';
+import { allowsPersonalIdentityForTurn, isRunAsTurnId, isUnattendedIdentityTurnId, isWebhookCredentialTurn } from './workflow-event-turn.js';
 import {
   decideOwnerFallback,
   onlyOwnerSpoke,
@@ -1639,7 +1654,7 @@ export function routeHasNarrowUntrustedAuth(method: string, pathname: string): b
   // 该会话的 rotating per-turn
   // capability 并绑定到 URL 里的 sessionId（同 /api/asks 姿势）——capability 只
   // 证明「我是这个会话当前这一轮的 CLI」，选不了别的会话。
-  if (method === 'POST' && /^\/api\/sessions\/[^/]+\/(?:slash|cd|close|preview|chat-rename|chat-manager|rename|project|project-workstream|dispatch-tree|decision-board|decision-board\/upload|task-routing|project-dispatch-policy|continuation|durable-send|turn-delivery|turn-reply|feedback-send-lease|reply-card-ready|feedback-bind|deferred-topic|link-refs\/register|link-refs\/resolve|auth-request|auth-status)$/.test(pathname)) return true;
+  if (method === 'POST' && /^\/api\/sessions\/[^/]+\/(?:slash|cd|close|preview|chat-rename|chat-manager|rename|project|project-workstream|dispatch-tree|decision-board|decision-board\/upload|task-routing|project-dispatch-policy|continuation|self-continue|durable-send|turn-delivery|turn-reply|feedback-send-lease|reply-card-ready|feedback-bind|deferred-topic|link-refs\/register|link-refs\/resolve|auth-request|auth-status)$/.test(pathname)) return true;
   // UserPromptSubmit hook 的 envelope claim：沙箱内 hook 读不到 host secret，
   // 走 body 里的 per-turn capability；handler 内 sessionCliIpcAuth 绑定到 URL 的
   // sessionId + 按 managedTurnOrigin.turnId 权威取（同 /close 姿势）。
@@ -2052,6 +2067,31 @@ ipcRoute('POST', CURRENT_EXECUTION_ROUTE, async (req, res) => {
       cliExecution: ds => sessionCliExecutionInfo(ds, getBot(ds.larkAppId).config,
         getDashboardAdminOpenIds(ds.larkAppId)) },
   );
+  if (Array.isArray(fields) && fields.includes(CURRENT_EXECUTION_GIT_WEBHOOK_FIELD)) {
+    // An independent background job retains its existing credentials even
+    // while the parent session executes a different person's Webhook.
+    const background = resolveRegisteredBackgroundContext({
+      sessionDataDir: config.session.dataDir, sessionId, peer: peer.peer,
+    });
+    if (background) return jsonRes(res, 200, { sessionId, larkAppId: background.larkAppId, gitTurn: 'legacy' });
+    if (!document) {
+      const ds = findActiveBySessionId(sessionId);
+      const turnId = ds?.managedTurnOrigin?.turnId;
+      if (ds && turnId && isWebhookCredentialTurn(turnId)) {
+        const before = webhookGitPreDispatchProcesses(ds, turnId);
+        if (before && attestPreDispatchGitPeer({ sessionId, peer: peer.peer, findSession: () => ds }, before)) {
+          return jsonRes(res, 200, { sessionId, larkAppId: ds.larkAppId, gitTurn: 'legacy' });
+        }
+      }
+      return jsonRes(res, 403, blocked);
+    }
+    const identityTurn = document.identityTurnId ?? document.turnId;
+    const webhook = isWebhookCredentialTurn(document.turnId) || isWebhookCredentialTurn(identityTurn);
+    if (webhook && identityTurn !== document.turnId) return jsonRes(res, 403, blocked);
+    return jsonRes(res, 200, {
+      sessionId, larkAppId: document.larkAppId, gitTurn: webhook ? document.turnId : 'legacy',
+    });
+  }
   return document ? jsonRes(res, 200, document) : jsonRes(res, 403, blocked);
 });
 
@@ -2146,7 +2186,9 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
     ? toolValue as IdentityRouteTool : '';
   const region = record?.region;
   const codebase = record?.codebase;
+  const needsCodebase = record?.needsCodebase === true;
   if (!sessionId || !tool || (record?.as !== undefined && typeof record.as !== 'string')
+    || (record?.needsCodebase !== undefined && (record.needsCodebase !== true || (tool !== 'bytedcli' && tool !== 'bitscli')))
     || (region !== undefined && (tool !== 'bytedcli' || !isBytedcliIdentityRegion(region)))
     || (codebase !== undefined && (tool !== 'bytedcli' || codebase !== true || region !== undefined))) {
     return jsonRes(res, 400, blocked('invalid_request'));
@@ -2238,6 +2280,40 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
         return false;
       }
     };
+    if (tool !== 'lark-cli' && (isWebhookCredentialTurn(document.turnId) || isWebhookCredentialTurn(identityTurnId))) {
+      if (document.turnId !== identityTurnId || requestedAs !== undefined
+        || !capabilityOn(policy, 'bytecloud')) return jsonRes(res, 403, blocked('unattended_turn'));
+      const requiresCodebase = tool === 'codebase' || needsCodebase || codebase === true;
+      const exchangeUrl = policy?.gitTokenExchangeUrl;
+      let verifiedUnionId: string | undefined;
+      const webhookExecutionStillCurrent = (unionId: string): boolean => {
+        if (peer.current?.() === false || !executionStillCurrent() || !callerOpenId) return false;
+        try {
+          const livePolicy = currentPolicy();
+          if (!capabilityOn(livePolicy, 'bytecloud') || (requiresCodebase && livePolicy?.gitTokenExchangeUrl !== exchangeUrl)
+            || !canOperate(ds.larkAppId, ds.chatId, callerOpenId, unionId)) return false;
+          verifiedUnionId = unionId;
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      const env = await renderWebhookToolCredential({
+        tool, turnId: identityTurnId, sessionId, dataDir, appId: liveAppId, openId: callerOpenId,
+        needsCodebase: requiresCodebase,
+        region: region === 'cn' || isBytedcliOverseasRegion(region) ? region : undefined,
+        exchangeUrl,
+        executionStillCurrent: webhookExecutionStillCurrent,
+      });
+      if (strictExport()) return jsonRes(res, 403, blocked('broker_export_disabled'));
+      if (peer.current?.() === false || !executionStillCurrent() || (verifiedUnionId && !webhookExecutionStillCurrent(verifiedUnionId))) {
+        return jsonRes(res, 403, blocked('lineage_unproven'));
+      }
+      return jsonRes(res, 200, {
+        schema: CURRENT_EXECUTION_IDENTITY_SCHEMA, status: 'verified',
+        sessionId, larkAppId: document.larkAppId, tool, identityTurnId, env,
+      });
+    }
     await retryTransientTurnIdentity({
       sessionDataDir: config.session.dataDir, sessionId, turnId: speakerTurnId,
       tool: tool === 'codebase' || tool === 'bitscli' ? 'bytedcli' : tool,
@@ -3007,6 +3083,13 @@ ipcRoute('POST', `/api/sessions/:sessionId/${RELAYED_TURN_DELIVERY_ROUTE}`, asyn
       feedback,
       teamId: ds ? resolveFeedbackTeamId({ dataDir: config.session.dataDir, chatId: ds.chatId }) : undefined,
     });
+    if (result.ok && ds && turnId && ds.managedTurnOrigin === origin) {
+      const binding = turnResultBinding(ds, turnId, origin?.dispatchAttempt, ds.workerGeneration);
+      observeTurnResultDelivery(binding, { status: 'unavailable', reason: 'explicit_reply' }, {
+        channel: 'im', platform: 'lark', status: typeof body.attachmentsExpected === 'number' && body.attachmentsExpected > 0 ? 'partial' : 'delivered',
+        messages: [{ messageId: body.messageId as string, kind: 'primary' }],
+      });
+    }
     return result.ok
       ? jsonRes(res, 200, result)
       : jsonRes(res, result.status, { ok: false, error: result.error });
@@ -3900,6 +3983,7 @@ ipcRoute('GET', '/api/sessions/:sessionId/failure-recovery', (req, res, params) 
     turnId: failure.turnId, failedAt: failure.failedAt, errorCode: failure.errorCode,
     originalTurnId: failure.originalTurnId ?? failure.turnId,
     actorBound: !!failure.trustedCaller, recovery: failure.recovery,
+    ...(failure.recovery ? { outcome: recoveryOutcomeView(failure, row!.larkAppId ?? '', params.sessionId) } : {}),
   } });
 });
 
@@ -4356,7 +4440,7 @@ ipcRoute('POST', '/api/tmux-upgrade/suspend-idle', async (req, res) => {
  *  capability 只证明「我是这个会话当前这一轮的 CLI」——绑定 URL sessionId，
  *  拿到别的 sessionId 也伪造不了它的 capability。会话不存在时对未签名调用方
  *  同样回 origin_unproven，不提供「哪些 sessionId 活跃」的探针。 */
-function sessionCliIpcAuth(
+export function sessionCliIpcAuth(
   req: IncomingMessage,
   ds: DaemonSession | undefined,
   sessionId: string,
@@ -8677,6 +8761,32 @@ ipcRoute('GET', '/api/sessions/:sessionId/media/:messageId/:resourceKey', (req, 
   handleSessionHistoryMediaGet(req, res, params.sessionId, params.messageId, params.resourceKey, sessionHistoryRouteDeps),
 );
 
+const daemonImUserBridgeForbiddenPorts = (req: IncomingMessage): Set<number> => {
+  const ports = new Set<number>();
+  if (typeof req.socket?.localPort === 'number' && req.socket.localPort > 0) ports.add(req.socket.localPort);
+  for (const ds of getActiveSessionsRegistry()?.values() ?? []) {
+    if (typeof ds.workerPort === 'number' && ds.workerPort > 0) ports.add(ds.workerPort);
+  }
+  return ports;
+};
+
+ipcRoute('GET', '/api/im-user-bridge/status', async (req, res) => {
+  const url = new URL(req.url ?? '/', 'http://localhost');
+  await handleImUserBridgeStatusRequest(req, res, url, {
+    findSessionRecord: findOwnedSessionRecord,
+    defaultLarkAppId: () => cachedLarkAppId,
+    forbiddenPorts: () => daemonImUserBridgeForbiddenPorts(req),
+  });
+});
+
+ipcRoute('POST', '/api/sessions/:sessionId/send-as-user', async (req, res, params) => {
+  await handleSendAsUserRequest(req, res, params.sessionId, {
+    findSessionRecord: findOwnedSessionRecord,
+    defaultLarkAppId: () => cachedLarkAppId,
+    forbiddenPorts: () => daemonImUserBridgeForbiddenPorts(req),
+  });
+});
+
 // Authenticated host API; deliberately outside the core-only public allowlist.
 ipcRoute('GET', '/api/sessions/:sessionId/trigger-registration', (req, res, params) => {
   const url = new URL(req.url ?? '/', 'http://localhost');
@@ -9294,6 +9404,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/resume', async (req, res, params) => 
       patch: {
         status: 'active',
         closedAt: null,
+        restoreFailed: null,
         queuedActivationPending: null,
         queuedActivationTailCount: null,
       },
@@ -10659,11 +10770,12 @@ ipcRoute('DELETE', '/api/schedules/:id', requireBoundBot((_req, res, p) => {
   }
 }, NOT_BOUND_BODY.okFalse));
 
-async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpoint: 'ordinary' | 'owner' | 'host' | 'owner-union'): Promise<void> {
+async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpoint: 'ordinary' | 'owner' | 'host' | 'owner-union' | 'webhook-user'): Promise<void> {
   const ownerActorEndpoint = endpoint === 'owner';
   // owner-union carries `actorUnionId`, plus any host field the request also needs.
   const ownerUnionEndpoint = endpoint === 'owner-union';
-  const hostFieldsEndpoint = endpoint === 'host' || ownerUnionEndpoint;
+  const webhookUser = endpoint === 'webhook-user';
+  const hostFieldsEndpoint = endpoint === 'host' || ownerUnionEndpoint || webhookUser;
   if ((ownerActorEndpoint || hostFieldsEndpoint) && !isTrustedHostIpcRequest(req)) {
     return jsonRes(res, 403, { ok: false, errorCode: 'actor_not_allowed' });
   }
@@ -10675,7 +10787,7 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
   } catch {
     return jsonRes(res, 400, { ok: false, errorCode: 'bad_json', error: 'invalid JSON body' });
   }
-  const valid = validateTriggerRequest(body);
+  const valid = validateTriggerRequest(body, webhookUser);
   if (!valid.ok) return jsonRes(res, valid.status, valid.body);
   if (!hostFieldsEndpoint && ownerActorEndpoint !== (valid.request.actor === 'owner')) {
     return jsonRes(res, 403, { ok: false, errorCode: 'actor_not_allowed' });
@@ -10724,6 +10836,9 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
     const result = await triggerSessionTurn(valid.request, {
       larkAppId: cachedLarkAppId, activeSessions,
       externalRequest: isExternallySubmittedTriggerSource(valid.request.source),
+      verifiedUserWebhook: webhookUser,
+      webhookCredentialProof: webhookUser && typeof req.headers[webhookCredentialProofHeader] === 'string'
+        ? req.headers[webhookCredentialProofHeader] : undefined,
       resolveRunAs: (chatId: string, runAs: string) => resolveRunAs(cachedLarkAppId, chatId, runAs),
     });
     const status = result.ok
@@ -10740,6 +10855,8 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
       : result.errorCode === 'bot_not_in_chat' || result.errorCode === 'owner_unresolved' || result.errorCode === 'owner_mismatch'
         || result.errorCode === 'run_as_not_allowed' || result.errorCode === 'run_as_unresolved'
         ? 403
+        : result.errorCode === 'webhook_tool_credential_unavailable'
+          ? 503
         : result.errorCode === 'session_not_found'
           ? 404
         : result.errorCode === 'wait_timeout'
@@ -10758,6 +10875,7 @@ ipcRoute('POST', '/api/trigger', requireBoundBot((req, res) => handleTriggerIpc(
 ipcRoute('POST', '/api/trigger/owner', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'owner'), unboundTriggerResponse));
 ipcRoute('POST', '/api/trigger/host', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'host'), unboundTriggerResponse));
 ipcRoute('POST', '/api/trigger/owner-union', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'owner-union'), unboundTriggerResponse));
+ipcRoute('POST', '/api/trigger/webhook-user', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'webhook-user'), unboundTriggerResponse));
 
 // ─── Exact chat grants (talk-only) ─────────────────────────────────────────
 
@@ -12847,6 +12965,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     trustSameOwnerBots: grantPrefs.trustSameOwnerBots,
     grantDelegateBots: grantPrefs.grantDelegateBots,
     scheduleCreateByTalkers: grantPrefs.scheduleCreateByTalkers,
+    workflowAutoApproveHumanGates: grantPrefs.workflowAutoApproveHumanGates,
     messageQuotaDefaultLimit: grantPrefs.messageQuotaDefaultLimit,
     grantDefaultDurationMs: grantPrefs.grantDefaultDurationMs,
     p2pMode,
@@ -13280,6 +13399,7 @@ ipcRoute('PUT', '/api/bot-grant-prefs', requireBoundBot(async (req, res) => {
     trustSameOwnerBots?: unknown;
     grantDelegateBots?: unknown;
     scheduleCreateByTalkers?: unknown;
+    workflowAutoApproveHumanGates?: unknown;
   };
 
   const patch: {
@@ -13292,6 +13412,7 @@ ipcRoute('PUT', '/api/bot-grant-prefs', requireBoundBot(async (req, res) => {
     trustSameOwnerBots?: boolean;
     grantDelegateBots?: string[];
     scheduleCreateByTalkers?: boolean;
+    workflowAutoApproveHumanGates?: boolean;
   } = {};
   if (typeof body.restrictGrantCommands === 'boolean') patch.restrictGrantCommands = body.restrictGrantCommands;
   if (typeof body.autoGrantRequestCards === 'boolean') patch.autoGrantRequestCards = body.autoGrantRequestCards;
@@ -13299,6 +13420,7 @@ ipcRoute('PUT', '/api/bot-grant-prefs', requireBoundBot(async (req, res) => {
   if (typeof body.grantRequestToOwnerDm === 'boolean') patch.grantRequestToOwnerDm = body.grantRequestToOwnerDm;
   if (typeof body.trustSameOwnerBots === 'boolean') patch.trustSameOwnerBots = body.trustSameOwnerBots;
   if (typeof body.scheduleCreateByTalkers === 'boolean') patch.scheduleCreateByTalkers = body.scheduleCreateByTalkers;
+  if (typeof body.workflowAutoApproveHumanGates === 'boolean') patch.workflowAutoApproveHumanGates = body.workflowAutoApproveHumanGates;
   // null = 清空名单；字符串数组 = 设定名单（store 内 trim/去空白/去重，空名单不写盘）。
   if (body.grantDelegateBots === null) patch.grantDelegateBots = [];
   else if (Array.isArray(body.grantDelegateBots) && body.grantDelegateBots.every((x): x is string => typeof x === 'string')) {
@@ -13839,6 +13961,7 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       nextNativeSubagentRuntimeState?: NativeSubagentRuntimeConfigState;
       nextTraexAutoModel?: BotConfig['traexAutoModel'];
       nextCodexRpcInput?: boolean;
+      remoteCleared?: RemoteRunnerModelOptions;
     }>(larkAppId, async (entry) => {
       const runtimeFieldPresent = Object.prototype.hasOwnProperty.call(body, 'cliRuntime');
       const currentSelectionKey = selectionKeyForBot(entry.cliId, entry.wrapperCli, entry.cliLaunchMode);
@@ -13982,12 +14105,12 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         ? entry.modelBackendVariant
         : undefined;
       const entryUsesBackendVariantCli = isBackendVariantCliId(entry.cliId);
-      const nextModelBackendVariant = supportsModelBackendVariant
+      let nextModelBackendVariant = supportsModelBackendVariant
         ? (modelBackendVariantFieldPresent
           ? modelBackendVariant
           : entryUsesBackendVariantCli ? storedModelBackendVariant : undefined)
         : undefined;
-      const nextReasoningEffort = supportsReasoningEffort
+      let nextReasoningEffort = supportsReasoningEffort
         ? (reasoningEffortFieldPresent ? reasoningEffort ?? undefined : entry.reasoningEffort)
         : undefined;
       let fixedTraexEfforts: string[] | undefined;
@@ -14035,6 +14158,20 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
           : cliModelSupportsReasoningEffort(selected.cliId, candidate, nextReasoningEffort, effortCatalog)))) {
         return { write: false, result: { error: 'reasoning_effort_not_supported_by_model' } };
       }
+      const remoteCleared = selected.cliId === 'remote-runner'
+        ? unsupportedRemoteRunnerModelOptions(model || undefined, {
+            modelBackendVariant: nextModelBackendVariant,
+            reasoningEffort: nextReasoningEffort,
+          })
+        : {};
+      if (remoteCleared.modelBackendVariant && modelBackendVariantFieldPresent) {
+        return { write: false, result: { error: 'model_backend_variant_not_supported_by_model' } };
+      }
+      if (remoteCleared.reasoningEffort && reasoningEffortFieldPresent && reasoningEffort) {
+        return { write: false, result: { error: 'reasoning_effort_not_supported_by_model' } };
+      }
+      if (remoteCleared.modelBackendVariant) nextModelBackendVariant = undefined;
+      if (remoteCleared.reasoningEffort) nextReasoningEffort = undefined;
       const nextServiceTier = supportsServiceTier
         ? (serviceTierFieldPresent ? serviceTier ?? undefined : entry.serviceTier)
         : undefined;
@@ -14081,6 +14218,8 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         if (reasoningEffort) entry.reasoningEffort = reasoningEffort;
         else delete entry.reasoningEffort;
       }
+      if (remoteCleared.modelBackendVariant) delete entry.modelBackendVariant;
+      if (remoteCleared.reasoningEffort) delete entry.reasoningEffort;
       if (!supportsServiceTier) delete entry.serviceTier;
       else if (serviceTierFieldPresent) {
         if (serviceTier) entry.serviceTier = serviceTier;
@@ -14140,7 +14279,7 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         // turn）。手动的 pty/tmux/herdr/zellij override 不受影响（它们不是远端后端）。
         delete entry.backendType;
       }
-      return { write: true, result: { nextReasoningEffort, nextServiceTier, nextModelBackendVariant, nextNativeSubagentRuntimeState, nextTraexAutoModel, nextCodexRpcInput } };
+      return { write: true, result: { nextReasoningEffort, nextServiceTier, nextModelBackendVariant, nextNativeSubagentRuntimeState, nextTraexAutoModel, nextCodexRpcInput, remoteCleared } };
     });
     if (!r.ok) return jsonRes(res, 400, { ok: false, error: r.reason });
     if (r.result.error) {
@@ -14157,7 +14296,9 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         error: r.result.error,
         message: r.result.message ?? (r.result.error === 'reasoning_effort_not_supported_by_model'
           ? `模型 ${model || '（Agent 默认模型）'} 不支持当前思考强度`
-          : r.result.error),
+          : r.result.error === 'model_backend_variant_not_supported_by_model'
+            ? `模型 ${model || '（Agent 默认模型）'} 不支持所选后端档位`
+            : r.result.error),
       });
     }
 
@@ -14227,6 +14368,7 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       model: model || null,
       modelBackendVariant: supportsModelBackendVariant ? bot.config.modelBackendVariant ?? null : null,
       reasoningEffort: supportsReasoningEffort ? bot.config.reasoningEffort ?? null : null,
+      ...(formatClearedRemoteRunnerOptions(r.result.remoteCleared) ? { cleared: r.result.remoteCleared } : {}),
       codexProfile: bot.config.codexProfile ?? null,
       serviceTier: supportsServiceTier ? bot.config.serviceTier ?? null : null,
       nativeSubagentRuntime: bot.config.nativeSubagentRuntime ?? null,
@@ -15126,6 +15268,18 @@ ipcRoute('GET', '/api/bot-trigger-user-auth-status', requireBoundBot(async (req,
     // people's token files unreadable; scratch isolates writes only.
     const protection = tokenStoreProtection(effectiveBotSandboxMode(cfg));
     const mcpAdvisory = credentialBearingMcpAdvisory(scanCredentialBearingMcpServers());
+    const extraPresentTools = new Set<TriggerUserAuthTool>();
+    if (bytecloudBrokerEnabled(policy)) {
+      const cliEntrypoint = readGlobalConfig().bytedcliBroker?.cliEntrypoint;
+      if (cliEntrypoint) {
+        try {
+          accessSync(cliEntrypoint, fsConstants.X_OK);
+          extraPresentTools.add('bytedcli');
+        } catch { /* configured broker entrypoint is not executable */ }
+      }
+    }
+    const effectiveToolPath = typeof cfg.env?.PATH === 'string' && cfg.env.PATH.trim() ? cfg.env.PATH : process.env.PATH;
+    const missingManaged = missingManagedToolsAdvisory(policy, effectiveToolPath, extraPresentTools);
     // Platform-backed source: tell the UI whether this machine is bound so the
     // picker can say what `auto` / `platform` will actually do here.
     const platformUrl = platformCredentialsUrl();
@@ -15158,6 +15312,10 @@ ipcRoute('GET', '/api/bot-trigger-user-auth-status', requireBoundBot(async (req,
       tokenStoreEnforced: protection.enforced,
       ...(protection.advisory ? { tokenStoreAdvisory: protection.advisory } : {}),
       ...(mcpAdvisory ? { mcpAdvisory } : {}),
+      ...(missingManaged.missingTools.length ? {
+        missingManagedTools: missingManaged.missingTools,
+        missingToolsAdvisory: missingManaged.advisory,
+      } : {}),
       ...(user ? { user } : {}),
     });
   } catch (e: any) {
