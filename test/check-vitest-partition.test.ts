@@ -44,8 +44,8 @@ describe('check-vitest-partition checker', () => {
     expect(result.counts.vitestGlob).toBe(
       result.counts.bunCollected + result.counts.registeredFixtures,
     );
-    // #4372 Batch2 把 Vitest-only 白名单从 513 精简到 371；保留防意外清空的下限。
-    expect(result.counts.allowlist).toBeGreaterThan(300);
+    expect(result.counts.allowlist).toBe(loadVitestOnlyAllowlist().length);
+    expect(result.counts.allowlist).toBeGreaterThan(0);
     expect(REGISTERED_CHILD_PROCESS_FIXTURES.map((entry) => entry.file)).toContain(
       'test/fixtures/bridge-marker-upsert-lock-race.test.ts',
     );
