@@ -214,7 +214,6 @@ export function createGrokAdapter(pathOverride?: string): CliAdapter {
       noTransport,
       triggerUserAuth,
       larkToolAppId,
-      hideLocalAddresses,
       promptInjection,
       replyDelivery,
       solo,
@@ -279,7 +278,6 @@ export function createGrokAdapter(pathOverride?: string): CliAdapter {
             asksViaHook: false,
             whiteboardEnabled: whiteboardEnabled(),
           }),
-          hideLocalAddresses,
           // replyDelivery / solo frozen by the daemon for this session, like the
           // claude / pi / omp system prompts: without them a transcript-default
           // grok session would be told to `botmux send` every answer while the

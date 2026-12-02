@@ -2,7 +2,7 @@ import { readFileSync, readlinkSync, statSync, realpathSync, existsSync } from '
 import { dirname, basename, join } from 'node:path';
 import { readProcessStartIdentity } from './session-marker.js';
 import type { BytedcliContainmentReport, BytedcliWorkerContainment } from './bytedcli-broker-containment.js';
-import { assertHostReadOnlyMcpRuntime } from './plugins/mcp/read-only-policy.js';
+import { assertHostRestrictedMcpRuntime } from './plugins/mcp/read-only-policy.js';
 
 const covers = (root: string, path: string) => path === root || path.startsWith(root + '/');
 function canonical(path: string): string {
@@ -74,14 +74,15 @@ export function assertBytedcliLaunchSupported(input: {
   loopbackShared?: boolean; attestedLoopback?: boolean; identityModel?: string; hostMcpEntries?: number; rpc?: boolean; externalAppServer?: string; launchMode?: string;
   hostMcpRuntime?: import('./plugins/mcp/session-runtime.js').SessionMcpRuntimeManifest | null;
   hostReadOnlyMcpTools?: import('./plugins/mcp/read-only-policy.js').HostReadOnlyMcpTools;
+  protectedMcpPolicy?: import('./protected-mcp-capabilities.js').ProtectedMcpWorkerPolicy;
 }): void {
-  if (input.hostMcpRuntime?.entries.length) assertHostReadOnlyMcpRuntime(input.hostMcpRuntime, input.hostReadOnlyMcpTools);
+  if (input.hostMcpRuntime?.entries.length) assertHostRestrictedMcpRuntime(input.hostMcpRuntime, input.hostReadOnlyMcpTools, input.protectedMcpPolicy);
   if (input.platform !== 'linux' || !['pty', 'tmux'].includes(input.backendType)
     || !['claude-code', 'codex'].includes(input.cliId) || input.sandbox !== 'oncall'
     || input.adopt || input.reattach || input.wrapperCli || input.sharedAuthentication || input.rpc || input.externalAppServer || input.launchMode
     || (input.loopbackShared === false && input.attestedLoopback !== true) || input.identityModel && input.identityModel !== 'proven'
     || (input.hostMcpEntries ?? 0) > (input.hostMcpRuntime?.entries.length ?? 0)) {
-    throw new Error('ByteCloud broker requires a cold Linux PTY/Tmux allowlist launch with private model authentication, proven identity and host loopback; host MCP requires an explicit read-only tool allowlist');
+    throw new Error('ByteCloud broker requires a cold Linux PTY/Tmux allowlist launch with private model authentication, proven identity and host loopback; host MCP requires approved reads or configured protected stdio capabilities');
   }
 }
 
