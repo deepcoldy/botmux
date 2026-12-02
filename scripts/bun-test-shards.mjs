@@ -289,6 +289,37 @@ export function partitionBunTestFiles(files, readSource = file => readFileSync(f
   };
 }
 
+/**
+ * Compare the REAL content-deferred set (files the Bun leg cannot execute,
+ * produced by the bun-leg-selectors source scan) with the checked-in
+ * Vitest-only allowlist. The two must be exactly equal: the allowlist is the
+ * contract for the allowlist-only Vitest leg, so every deferred file must be
+ * listed and every listed file must still be deferred.
+ *
+ * This lives in the runner's selection path so the invariant is enforced by
+ * the Bun runner itself — it cannot be bypassed when the guard suite file
+ * `test/vitest-only-allowlist.test.ts` is deleted OR itself becomes deferred
+ * (e.g. a future edit adds a `vi.hoisted` call to the guard).
+ *
+ * @param {readonly string[]} deferredPaths paths the selector flagged deferred
+ * @param {readonly string[]} allowlistPaths contents of test/vitest-only-allowlist.json
+ * @returns {{ extraDeferred: string[], missingDeferred: string[], duplicateAllowlist: string[] }}
+ */
+export function diffDeferredAllowlist(deferredPaths, allowlistPaths) {
+  const deferred = new Set(deferredPaths);
+  const allowlist = Array.isArray(allowlistPaths) ? [...allowlistPaths] : [];
+  const seen = new Set();
+  const duplicateAllowlist = [];
+  for (const path of allowlist) {
+    if (seen.has(path)) duplicateAllowlist.push(path);
+    seen.add(path);
+  }
+  const allowSet = new Set(allowlist);
+  const extraDeferred = [...deferred].filter((file) => !allowSet.has(file)).sort();
+  const missingDeferred = allowlist.filter((file) => !deferred.has(file)).sort();
+  return { extraDeferred, missingDeferred, duplicateAllowlist };
+}
+
 /** Bootstrap with Node estimates until a complete Bun run supplies its own table. */
 export function loadBunShardTimings() {
   return existsSync(BUN_SHARD_TIMINGS_PATH) ? loadShardTimings(BUN_SHARD_TIMINGS_PATH) : loadShardTimings();
