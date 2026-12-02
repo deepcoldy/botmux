@@ -161,6 +161,36 @@ export function botOneShotEnv(base: NodeJS.ProcessEnv, bot: SessionEnvBotInput):
 }
 
 /**
+ * Effective env for AtomCode `/adopt` discovery on a topic. Mirrors the worker's
+ * `resolveSessionEnvForSession` (`skipBotSet` when the session carries a `/cli`
+ * launch snapshot or native instance binding) so `/adopt` scans the exact
+ * `ATOMCODE_HOME` that `forkWorker` will launch against.
+ */
+export function resolveAtomcodeAdoptEnv(
+  base: NodeJS.ProcessEnv,
+  bot: SessionEnvBotInput | undefined,
+  session?: { backendType?: BackendType; cliLaunchSnapshot?: unknown; cliInstanceBinding?: unknown },
+): NodeJS.ProcessEnv | undefined {
+  if (!bot) return undefined;
+  try {
+    const skipBotSet = !!(session?.cliLaunchSnapshot || session?.cliInstanceBinding);
+    if (!skipBotSet) return botOneShotEnv(base, bot);
+    const resolved = resolveSessionEnv({
+      bot,
+      backendType: session?.backendType ?? bot.backendType ?? 'pty',
+      skipBotSet: true,
+      facts: { unwrapped: true },
+    });
+    return {
+      ...buildSessionChildEnv(base, bot.envPolicy, resolved.envUnset),
+      ...botInjectedEnv(resolved.env, bot.envPolicy),
+    };
+  } catch {
+    return base;
+  }
+}
+
+/**
  * The env view of worker spawnCli's network-policy pre-checks: it evaluates
  * `networkProxyError(policy, { ...process.env, ...cfg.env })` inside the
  * WORKER process, whose own environment is the daemon env filtered through

@@ -88,6 +88,23 @@ describe('durable Lark primary runtime', () => {
     expect(runtime.status()).toEqual({ kind: 'stopped' });
   });
 
+  it('passes the initial claim fence to the inbox and resumes it explicitly', async () => {
+    const durableStore = store([]);
+    const runtime = startDurableLarkPrimaryRuntime({
+      store: durableStore,
+      larkAppId: 'cli_test',
+      inboxInitiallyPaused: true,
+      handleCanonical: async () => ({ kind: 'ignored', reason: 'fixture' }),
+      deliverOutbox: async () => ({ kind: 'ambiguous', error: 'fixture' }),
+    });
+    await runtime.ready;
+    expect(durableStore.claimNextInbox).not.toHaveBeenCalled();
+
+    runtime.inbox.resumeClaims();
+    await vi.waitFor(() => expect(durableStore.claimNextInbox).toHaveBeenCalled());
+    await runtime.stop();
+  });
+
   it('validates the shared shutdown budget before stopping any component', async () => {
     const order: string[] = [];
     const runtime = startDurableLarkPrimaryRuntime({
