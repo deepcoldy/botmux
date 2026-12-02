@@ -361,7 +361,7 @@ export function traexRestoredComposerReady(
   // Check the live area above the composer, not stale quoted transcript rows.
   const live = rows.slice(Math.max(0, composer - 3), composer + 1).join('\n');
   return opts.allowBusy === true
-    || !/(?:model|directory):[ \t]*loading\b|Resuming session|esc to interr?upt|Queued for (?:capacity|next turn)|Too many requests right now/i.test(live);
+    || !/(?:model|directory):[ \t]*loading\b|Resuming session|esc to interr?upt|Queued for (?:capacity|next turn)|(?:^[ \t]*(?:[└├│][ \t]*)?Too many (?:current )?requests(?: right now)?\b|Too many (?:current )?requests(?: right now)?\. (?:You're in the queue|Your queue position is))/im.test(live);
 }
 
 // ---------------------------------------------------------------------------
@@ -382,7 +382,9 @@ export function traexRestoredComposerReady(
 const TRAEX_CAPACITY_QUEUE_PATTERN = new RegExp(
   [
     `^[ \\t]*[${TRAEX_SPINNER_FRAMES}⋄✧◇✦❖◈◆][ \\t]+Queued for capacity[ \\t]+\\([^\\r\\n]*esc to interrupt\\)[ \\t]*$`,
-    `^[ \\t]*(?:[└├│][ \\t]*)?Too many requests right now\\. You're in the queue(?: at position[ \\t]+\\d+)?\\.[ \\t]*$`,
+    // TRAE 0.218.0 renames the capacity queue to "Queued · lower priority (… esc to interrupt)".
+    `^[ \\t]*(?:[${TRAEX_SPINNER_FRAMES}⋄✧◇✦❖◈◆][ \\t]+)?Queued[ \\t]*[·•][ \\t]*lower priority[ \\t]+\\([^\\r\\n]*esc to interrupt\\)[ \\t]*$`,
+    `^[ \\t]*(?:[└├│][ \\t]*)?Too many (?:current )?requests(?: right now)?\\. (?:You're in the queue(?: at position[ \\t]+\\d+)?|Your queue position is[ \\t]+\\d+)\\.?[ \\t]*$`,
   ].join('|'),
   'im',
 );

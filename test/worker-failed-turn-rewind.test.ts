@@ -894,6 +894,7 @@ describe('flushPending at a stopped message whose cut must be put back', () => {
     const refused = flushWithHeld({ stopped: false });
     const refusedHeld = refused.scope.failedTurnRewindInFlight;
     refused.scope.workerSessionEventScope = {
+      currentBinding: () => undefined,
       canSubmit: (turnId: string) => turnId !== 'trg_new', enterTurn: () => {},
     };
     await refused.flush().catch(() => {});
