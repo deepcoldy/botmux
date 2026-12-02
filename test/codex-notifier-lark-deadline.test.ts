@@ -1,14 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const mocks = vi.hoisted(() => ({
+const mocks = {
   create: vi.fn(),
   request: vi.fn(),
-}));
+};
 
 vi.mock('../src/bot-registry.js', () => ({
   getBotClient: () => ({
-    request: mocks.request,
-    im: { v1: { message: { create: mocks.create } } },
+    request: (...a: any[]) => mocks.request(...a),
+    im: { v1: { message: { create: (...a: any[]) => mocks.create(...a) } } },
   }),
   getAllBots: () => [],
   getBot: vi.fn(),

@@ -249,7 +249,7 @@ import {
 } from '../adapters/backend/mojo-types.js';
 import { sanitizePerBotEnv } from './per-bot-env.js';
 import { resolveEffectivePluginIds } from './plugins/effective.js';
-import { buildBotWorkerEnv, buildSessionChildEnv, type EnvPolicy } from './env-policy.js';
+import { buildBotWorkerEnv, buildSessionChildEnv, botInjectedEnv, type EnvPolicy } from './env-policy.js';
 import {
   PROTECTED_MCP_SECRET_FD_ENV,
   prepareProtectedMcpWorkerProvisioning,
@@ -633,6 +633,15 @@ function trackLifecycleRetirement(ds: DaemonSession, worker: ChildProcess): void
  */
 export function retiringWorkersForSession(sessionId: string): ChildProcess[] {
   return [...(lifecycleRetiringBySessionId.get(sessionId) ?? [])];
+}
+
+// A ChildProcess 'error' event can be a late IPC send failure. Only let the
+// exit/retirement owner settle it when the error identifies a broken channel.
+function isRetiredWorkerIpcError(ds: DaemonSession, worker: ChildProcess, err: NodeJS.ErrnoException): boolean {
+  const code = err?.code;
+  if (code !== 'EPIPE' && code !== 'ECONNRESET' && code !== 'ERR_IPC_CHANNEL_CLOSED') return false;
+  return ds.worker !== worker || worker.exitCode != null || worker.signalCode != null
+    || transferRetiringWorkers.has(worker) || lifecycleRetiringWorkers.get(ds)?.has(worker) === true;
 }
 
 function clearLifecycleRetirement(ds: DaemonSession, worker: ChildProcess): void {
@@ -11036,6 +11045,36 @@ export function resolveSessionEnvForSession(
 }
 
 /**
+ * Effective environment for daemon-side resume freshness probes
+ * (`resumeSuccessMessage` → `resumeStartsFresh` →
+ * `adapter.checkResumeTargetExists`). It must compose the same layers as the
+ * worker tier-1 probe in worker.ts: the session-composed env that the worker
+ * init receives (`resolveSessionEnvForSession`, including the `/cli`
+ * startup-snapshot skip rule via `sessionSkipsBotEnvSet`) is overlaid through
+ * the child-env boundary and the bot env injection. Adapters whose native
+ * session store moves with a bot-configured home variable (Kimi
+ * `KIMI_CODE_HOME`, OpenCode `XDG_DATA_HOME`, …) would otherwise be probed with
+ * the daemon process env and the receipt could promise a fresh start while the
+ * worker actually resumes the custom-location session.
+ *
+ * Fail safe: if env resolution fails (bot deregistered / malformed config),
+ * return the daemon process env — the historical no-overlay probe shape — so
+ * receipt rendering never breaks the resume response.
+ */
+export function resumeProbeEnvForSession(ds: DaemonSession, botCfg: BotConfig | undefined): NodeJS.ProcessEnv {
+  if (!botCfg) return process.env;
+  try {
+    const resolved = resolveSessionEnvForSession(ds, botCfg);
+    return {
+      ...buildSessionChildEnv(process.env, botCfg.envPolicy, resolved.envUnset),
+      ...botInjectedEnv(resolved.env, botCfg.envPolicy),
+    };
+  } catch {
+    return process.env;
+  }
+}
+
+/**
  * Live-worker /restart 携带的最新会话环境（组合后的 `env` = 设置、`envUnset` =
  * 去掉，见 core/session-env.ts）。worker 收到 restart 时在 respawn 前全量覆盖
  * lastInitConfig 里的这两项 —— 否则 live-worker 重启一直用 fork 时刻的旧快照，
@@ -16195,7 +16234,7 @@ export function closeSession(sessionId: string, opts?: Parameters<typeof closeSe
 
 async function closeSessionBody(
   sessionId: string,
-  opts?: { awaitWorkerExit?: boolean; workspaceRetirement?: Session['workspaceRetirement']; cardVisibility?: 'private' | 'public'; explicitClose?: boolean; userClosed?: boolean; backgroundExecutionCleanup?: boolean; archiveCodex?: boolean; remoteOrphanProof?: true; onArchiveError?: (error: string) => Promise<unknown>; onCodexCleanupRelease?: (ticket: CodexCleanupReleaseTicket) => void },
+  opts?: { awaitWorkerExit?: boolean; workspaceRetirement?: Session['workspaceRetirement']; cardVisibility?: 'private' | 'public'; explicitClose?: boolean; userClosed?: boolean; backgroundExecutionCleanup?: boolean; archiveCodex?: boolean; remoteOrphanProof?: true; onArchiveError?: (error: string) => Promise<unknown>; onCodexCleanupRelease?: (ticket: CodexCleanupReleaseTicket) => void; onClosedCardQueued?: (receipt: Promise<boolean>, replyTargetKey?: string) => void },
 ): Promise<CloseSessionResult> {
   // `awaitWorkerExit` (default true): whether to block on the worker process
   // actually exiting before returning. A busy CLI wedges in node-pty teardown
@@ -16567,6 +16606,15 @@ async function closeSessionBody(
         pendingStreamingCardPatchFence.set(ds, captureStreamingCardPatchFence(ds, ds.streamCardId));
         ds.pendingCardId = ds.streamCardId;
         ds.pendingCardJson = buildClosedSessionCard(ds, localeForBot(ds.larkAppId));
+        // The closed card replaces any waiting screen patch. Settle that
+        // renderer separately so its callback cannot consume the close receipt.
+        pendingStreamingCardPatchSettlement.get(ds)?.(false);
+        pendingStreamingCardPatchSettlement.delete(ds);
+        pendingStreamingCardPatchVisibleStatus.delete(ds);
+        if (opts?.onClosedCardQueued) {
+          const receipt = new Promise<boolean>(resolve => pendingStreamingCardPatchSettlement.set(ds, resolve));
+          opts.onClosedCardQueued(receipt, ds.streamCardReplyTargetKey);
+        }
         if (!ds.cardPatchInFlight) flushCardPatch(ds);
       }
     } catch (error) {
@@ -24183,6 +24231,10 @@ function forkWorkerPrepared(
   // exists, so this daemon-side branch must be the user-visible fallback.
   worker.on('error', (err) => {
     const reason = (err as Error)?.message ?? String(err);
+    if (isRetiredWorkerIpcError(ds, worker, err)) {
+      logger.warn(`[${t}] Late IPC error from retiring worker: ${reason}`);
+      return;
+    }
     logger.error(`[${t}] Worker fork error: ${reason}`);
     if (ds.worker !== worker || ds.workerGeneration !== workerGeneration
       || ds.session.workerGeneration !== workerGeneration || !canForkRegisteredSession(ds)) return;
@@ -37767,6 +37819,10 @@ export function forkAdoptWorker(
   // like the normal-session fork guard.
   worker.on('error', (err) => {
     const reason = (err as Error)?.message ?? String(err);
+    if (isRetiredWorkerIpcError(ds, worker, err)) {
+      logger.warn(`[${t}] Late IPC error from retiring worker: ${reason}`);
+      return;
+    }
     logger.error(`[${t}] Adopt worker fork error: ${reason}`);
     if (ds.worker !== worker || ds.workerGeneration !== workerGeneration
       || ds.session.workerGeneration !== workerGeneration || !canForkRegisteredSession(ds)) return;

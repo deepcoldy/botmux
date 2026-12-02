@@ -14,15 +14,12 @@ import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { loadWorkerPoolClosure, loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
 import type { DaemonSession } from '../src/core/types.js';
 
-const fixtureConfig = vi.hoisted(() => ({ dataDir: '' }));
-vi.mock('../src/config.js', () => ({ config: { session: { get dataDir() { return fixtureConfig.dataDir; } } } }));
-
 const directories: string[] = [];
 const handles: Array<{ close(): void }> = [];
 const identity = { backend: 'tmux', physicalId: '111:start1', nativeSessionId: 'native-1', proof: 'process_start' as const };
 function fixture() {
   const data = mkdtempSync(join(tmpdir(), 'contract-recovery-')); directories.push(data);
-  fixtureConfig.dataDir = data;
+  vi.stubEnv('SESSION_DATA_DIR', data);
   const appId = 'cli_recovery_test'; const ref = { appId, sessionId: 'session-recovery' };
   const store = new SessionContractStore(data, appId); handles.push(store);
   const ds = { larkAppId: appId, chatId: 'oc_test', session: { sessionId: ref.sessionId, larkAppId: appId, status: 'active' }, cliReadyGeneration: 0 } as DaemonSession;
@@ -86,7 +83,7 @@ function workerHostPair(s: ReturnType<typeof fixture>, spawnCliBody: () => Promi
   return { workerScope, previous, worker, legacy, host, metadata, drain, spawn, env };
 }
 afterEach(() => {
-  vi.useRealTimers(); vi.restoreAllMocks();
+  vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllEnvs();
   for (const handle of handles.splice(0)) try { handle.close(); } catch { /* already closed */ }
   for (const data of directories.splice(0)) rmSync(data, { recursive: true, force: true });
 });
