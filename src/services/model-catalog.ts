@@ -191,6 +191,13 @@ async function detectModelCatalogWith(
       : '';
     const executable = opts?.runtimeExecutable ?? rawCliExecutable(opt.cliId);
     const isolated = opts?.isolatedProbeEnv === true;
+    // Discovery preflight 必须先于任何配置文件读取：调用方判定该选择不可探测
+    // （如 read-isolation/oncall/credential-source 重定向的 Claude 数据根、未知
+    // wrapper）时 fail-closed 直接返回，不触碰目标账户的 settings/config。
+    // 该提前返回不建立探测 operation——没有实际探测需要去重。
+    if (opt.key !== 'aiden-x-codex' && opts?.supportsModelDiscovery?.(opt.cliId) === false) {
+      return null;
+    }
     // 配置文件身份在建立早期 operation 去重键前计算一次，缓存键与在途去重共用。
     // 否则探测在途时 settings/config 被修改，后到的请求会命中同一个 pendingOperation，
     // 拿到变更前配置的结果——配置指纹原本只保护完成后的 cache lookup。

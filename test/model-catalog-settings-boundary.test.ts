@@ -1,0 +1,103 @@
+/**
+ * PR #4370 R4 回归：Claude settings 缓存边界的两个调用顺序/代际问题。
+ *
+ * 这两个用例需要拦截 node:fs 的 readFileSync 来观测配置读取次数与在两次
+ * 读取之间替换 settings 代际，因此使用 vi.mock + importOriginal（Bun 测试
+ * 运行器按 bun-leg-selectors 把本文件 deferred 到 Vitest；CI 的 Vitest
+ * 分片运行本文件）。
+ */
+import './helpers/require-fenced-data-dir.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createModelCatalog } from '../src/services/model-catalog.js';
+import { detectClaudeModels } from '../src/adapters/cli/claude-model-catalog.js';
+
+const fsState = vi.hoisted(() => ({
+  realReadFileSync: ((..._args: unknown[]) => undefined) as (...args: any[]) => any,
+}));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  fsState.realReadFileSync = actual.readFileSync as (...args: any[]) => any;
+  return { ...actual, readFileSync: vi.fn(actual.readFileSync) };
+});
+
+import { readFileSync as mockedReadFileSync } from 'node:fs';
+
+function tempRoot(): string {
+  return mkdtempSync(join(tmpdir(), 'botmux-r4-boundary-'));
+}
+
+describe('Claude settings 缓存边界（R4）', () => {
+  afterEach(() => {
+    vi.mocked(mockedReadFileSync).mockImplementation(fsState.realReadFileSync);
+    vi.mocked(mockedReadFileSync).mockClear();
+  });
+
+  it('supportsModelDiscovery 禁探时在任何配置读取前返回 null，不触碰 settings.json', async () => {
+    vi.mocked(mockedReadFileSync).mockClear();
+    const root = tempRoot();
+    writeFileSync(join(root, 'settings.json'), JSON.stringify({
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'should-not-read' }] },
+    }));
+    try {
+      const catalog = createModelCatalog();
+      const models = await catalog.detectModels('claude-code', {
+        probeConfigDir: root,
+        supportsModelDiscovery: () => false,
+        adapterFactory: () => { throw new Error('禁探时不得构造 adapter'); },
+      });
+      expect(models).toBeNull();
+      const settingsReads = vi.mocked(mockedReadFileSync).mock.calls
+        .filter(([path]) => String(path).endsWith('settings.json')).length;
+      expect(settingsReads).toBe(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('一次探测内 picker 与 endpoint env 来自同一 settings 快照，读取间替换配置不混合代际', async () => {
+    vi.mocked(mockedReadFileSync).mockClear();
+    const root = tempRoot();
+    const settingsPath = join(root, 'settings.json');
+    const gen1 = JSON.stringify({
+      modelPicker: { options: [{ model: 'model-a' }] },
+      env: { ANTHROPIC_BASE_URL: 'http://gw-a.example', ANTHROPIC_AUTH_TOKEN: 'tok-a' },
+    });
+    const gen2 = JSON.stringify({
+      modelPicker: { options: [{ model: 'model-b' }] },
+      env: { ANTHROPIC_BASE_URL: 'http://gw-b.example', ANTHROPIC_AUTH_TOKEN: 'tok-b' },
+    });
+    writeFileSync(settingsPath, gen1);
+
+    let settingsReads = 0;
+    vi.mocked(mockedReadFileSync).mockImplementation((((path: unknown, ...rest: unknown[]) => {
+      if (String(path) === settingsPath) {
+        settingsReads += 1;
+        // 旧实现分次读取 settings：第二次（env 块）读取时换成第二代内容，
+        // 模拟两次读取之间配置被替换；单快照实现只读一次，此分支不会触发。
+        if (settingsReads === 2) return gen2;
+      }
+      return fsState.realReadFileSync(path, ...rest);
+    }) as any));
+
+    const fetchImpl = vi.fn(async (url: unknown) => ({
+      ok: true,
+      text: async () => JSON.stringify({
+        data: [{ id: String(url).includes('gw-b') ? 'endpoint-b' : 'endpoint-a' }],
+      }),
+    })) as unknown as typeof fetch;
+
+    try {
+      const models = await detectClaudeModels({ configDir: root, fetchImpl });
+      // 一致的第一代快照：旧 picker(model-a) 必须与第一代网关的 endpoint-a 合并，
+      // 不能拼出旧 picker + 新网关(endpoint-b) 的混合代际。
+      expect(models).toEqual(['model-a', 'endpoint-a']);
+      expect(settingsReads).toBe(1);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});

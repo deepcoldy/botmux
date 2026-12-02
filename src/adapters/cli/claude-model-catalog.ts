@@ -282,16 +282,30 @@ function mergeUniqueModels(...lists: readonly (readonly string[] | null | undefi
 
 // ─── 端点探测（bot 实际指向的 Anthropic 兼容网关）─────────────────────────────
 
+/**
+ * 一次探测内对 `<root>/settings.json` 的不可变快照：picker 配置与 env 块
+ * 必须派生自同一次读取，避免两次读取之间文件被替换而拼出新旧混合的结果。
+ */
+interface ClaudeSettingsSnapshot {
+  readonly picker: ClaudeModelPickerConfig | null;
+  readonly env: Record<string, string>;
+}
+
+function readClaudeSettingsSnapshot(root: string): ClaudeSettingsSnapshot {
+  const parsed = readSettingsJson(root);
+  const env: Record<string, string> = {};
+  const rawEnv = parsed?.env;
+  if (isRecord(rawEnv)) {
+    for (const [key, value] of Object.entries(rawEnv)) {
+      if (typeof value === 'string') env[key] = value;
+    }
+  }
+  return { picker: parseClaudeModelPicker(parsed), env };
+}
+
 /** 读 `<root>/settings.json` 里的 `env` 块（CLI 启动时确实会应用它）。 */
 function readSettingsEnvFile(root: string): Record<string, string> {
-  const parsed = readSettingsJson(root);
-  const env = parsed?.env;
-  if (!isRecord(env)) return {};
-  const out: Record<string, string> = {};
-  for (const [key, value] of Object.entries(env)) {
-    if (typeof value === 'string') out[key] = value;
-  }
-  return out;
+  return readClaudeSettingsSnapshot(root).env;
 }
 
 /**
@@ -487,21 +501,23 @@ export async function detectClaudeModels(
       allowImplicitConfigRoot: options.allowImplicitConfigRoot,
     })[0];
 
+    // 整个探测只读一次 settings.json：picker 与端点 env 都派生自同一不可变
+    // 快照，防止两次读取之间配置被替换而混合两代模型/网关。
+    const snapshot = root ? readClaudeSettingsSnapshot(root) : null;
+
     // bot 自己注入了 base URL，说明它指向的是网关：可选集合只有网关知道，
     // 不能让宿主 settings.json 的 modelPicker 或官方磁盘目录污染网关 bot。
     // base URL 仅来自用户自己的 settings.json 时不设限——那正是「本机 CLI」。
-    const picker = !hasExplicitBaseOverride && root ? readClaudeModelPickerFromRoot(root) : null;
+    const picker = !hasExplicitBaseOverride && snapshot ? snapshot.picker : null;
     if (picker?.replaceBuiltInOptions) return picker.models;
 
-    const viaEndpoint = await detectModelsViaEndpoint(
-      resolveEndpointEnvironment(
-        options.env,
-        options.configDir,
-        options.settingsEnv,
-        options.allowImplicitConfigRoot,
-      ),
-      options.fetchImpl,
-    );
+    // 与 resolveEndpointEnvironment 相同的叠层顺序：继承 env < settings 文件 env < bot overlay。
+    const endpointEnv: NodeJS.ProcessEnv = {
+      ...(options.env ?? {}),
+      ...(snapshot?.env ?? {}),
+      ...(options.settingsEnv ?? {}),
+    };
+    const viaEndpoint = await detectModelsViaEndpoint(endpointEnv, options.fetchImpl);
     if (hasExplicitBaseOverride) return viaEndpoint;
 
     const discovered = viaEndpoint ?? (root ? readClaudeModelCatalogFromRoot(root) : null);
