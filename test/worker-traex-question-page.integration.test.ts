@@ -4,16 +4,34 @@ import { createServer, type Server } from 'node:http';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { join, resolve } from 'node:path';
-import { expect, it } from 'vitest';
-import { spawnNodeTsScript } from './helpers/ts-runner.js';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { killProcessTree } from './helpers/process-tree.js';
 import { privateTmuxEnv } from './helpers/private-tmux-env.js';
+import { useWorkerTestModulesCleanup, workerTestModules } from './helpers/worker-test-modules.js';
 import { preferredManagedTmuxSocket, tmuxSocketArgs } from '../src/adapters/backend/tmux-socket.js';
 import { probeTmuxFunctional } from '../src/setup/ensure-tmux.js';
 import { lookupCliDisplayName } from '../src/adapters/cli/display-names.js';
 import { t } from '../src/i18n/index.js';
 import type { AskResult } from '../src/core/ask-types.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
+
+// Precompile src/ once so all 14 worker spawns skip cold `node --import tsx`
+// transforms on both Vitest and Bun (this harness always spawns Node workers).
+let workerModules: ReturnType<typeof workerTestModules> | undefined;
+useWorkerTestModulesCleanup();
+beforeAll(() => {
+  if (!process.env.BOTMUX_TEST_WORKER_BINARY) workerModules = workerTestModules();
+}, 60_000);
+
+// Run at most 2 scenarios per batch behind a lifecycle hook barrier so bare
+// `bun test` (default --max-concurrency=20) finishes each batch before
+// starting the next batch's per-test timeouts — zero semaphore queueing.
+function concurrentBatch(name: string, register: () => void): void {
+  describe(name, () => {
+    afterAll(() => {});
+    register();
+  });
+}
 
 // Real worker + a fake traecli that draws the question page exactly as a real
 // traecli 0.214.1 did (test/fixtures/traex-question, captured with
@@ -34,44 +52,73 @@ const IDLE_FRAME = [...BANNER, '', ...COMPOSER];
 const workingFrame = (text: string) => [...BANNER, '', `▍ ${text}`, '', '◆ Working… (1s • esc to interrupt)', '', ...COMPOSER];
 
 const tmuxAvailable = probeTmuxFunctional().ok;
-for (const backendType of process.env.BOTMUX_TEST_WORKER_BINARY ? ['tmux'] as const : ['pty', 'tmux'] as const) {
-  it.skipIf(backendType === 'tmux' && !tmuxAvailable)(
-    `TraeX ${backendType}: the question page becomes a card, a message sent meanwhile is held off its notes field, and the card's choice is entered`,
-    () => runCardScenario(backendType),
-    90_000,
-  );
-  it.skipIf(backendType === 'tmux' && !tmuxAvailable)(
-    `TraeX ${backendType} without OSC 7501: the screen alone raises the card and its choice is entered`,
-    () => runScreenOnlyScenario(backendType),
-    90_000,
-  );
-  it.skipIf(backendType === 'tmux' && !tmuxAvailable)(
-    `TraeX ${backendType} without OSC 7501: a quiet question page with text in its notes field does not end the turn`,
-    () => runQuietScenario(backendType),
-    120_000,
-  );
-  it.skipIf(backendType === 'tmux' && !tmuxAvailable)(
-    `TraeX ${backendType}: the submit's late receipt is read before any retry Enter, which would answer the page`,
-    () => runLateReceiptScenario(backendType),
-    90_000,
-  );
-  it.skipIf(backendType === 'tmux' && !tmuxAvailable)(
-    `TraeX ${backendType}: a message queued behind a write still awaiting its receipt is held off a page that came up meanwhile`,
-    () => runDrainLoopScenario(backendType),
-    90_000,
-  );
-  it.skipIf(backendType === 'tmux' && !tmuxAvailable)(
-    `TraeX ${backendType}: a page coming up between a typed-ahead paste and its Enter gets no Enter`,
-    () => runTypeAheadRaceScenario(backendType),
-    90_000,
-  );
-  // tmux: finding the pipe-pane relay reads /proc.
-  it.skipIf(backendType === 'tmux' && (!tmuxAvailable || process.platform !== 'linux'))(
-    `TraeX ${backendType}: a message arriving while the page is drawn but the worker has not read it yet is held off it`,
-    () => runStalledStreamScenario(backendType),
-    90_000,
-  );
-}
+const traexBackends = process.env.BOTMUX_TEST_WORKER_BINARY ? (['tmux'] as const) : (['pty', 'tmux'] as const);
+describe('TraeX question page worker integration', () => {
+  concurrentBatch('batch 1: quiet question page', () => {
+    for (const backendType of traexBackends) {
+      it.skipIf(backendType === 'tmux' && !tmuxAvailable).concurrent(
+        `TraeX ${backendType} without OSC 7501: a quiet question page with text in its notes field does not end the turn`,
+        () => runQuietScenario(backendType),
+        120_000,
+      );
+    }
+  });
+  concurrentBatch('batch 2: question card and held message', () => {
+    for (const backendType of traexBackends) {
+      it.skipIf(backendType === 'tmux' && !tmuxAvailable).concurrent(
+        `TraeX ${backendType}: the question page becomes a card, a message sent meanwhile is held off its notes field, and the card's choice is entered`,
+        () => runCardScenario(backendType),
+        90_000,
+      );
+    }
+  });
+  concurrentBatch('batch 3: screen-only card without OSC 7501', () => {
+    for (const backendType of traexBackends) {
+      it.skipIf(backendType === 'tmux' && !tmuxAvailable).concurrent(
+        `TraeX ${backendType} without OSC 7501: the screen alone raises the card and its choice is entered`,
+        () => runScreenOnlyScenario(backendType),
+        90_000,
+      );
+    }
+  });
+  concurrentBatch('batch 4: late receipt before retry Enter', () => {
+    for (const backendType of traexBackends) {
+      it.skipIf(backendType === 'tmux' && !tmuxAvailable).concurrent(
+        `TraeX ${backendType}: the submit's late receipt is read before any retry Enter, which would answer the page`,
+        () => runLateReceiptScenario(backendType),
+        90_000,
+      );
+    }
+  });
+  concurrentBatch('batch 5: drain loop hold', () => {
+    for (const backendType of traexBackends) {
+      it.skipIf(backendType === 'tmux' && !tmuxAvailable).concurrent(
+        `TraeX ${backendType}: a message queued behind a write still awaiting its receipt is held off a page that came up meanwhile`,
+        () => runDrainLoopScenario(backendType),
+        90_000,
+      );
+    }
+  });
+  concurrentBatch('batch 6: type-ahead paste vs question race', () => {
+    for (const backendType of traexBackends) {
+      it.skipIf(backendType === 'tmux' && !tmuxAvailable).concurrent(
+        `TraeX ${backendType}: a page coming up between a typed-ahead paste and its Enter gets no Enter`,
+        () => runTypeAheadRaceScenario(backendType),
+        90_000,
+      );
+    }
+  });
+  concurrentBatch('batch 7: stalled stream hold', () => {
+    for (const backendType of traexBackends) {
+      // tmux: finding the pipe-pane relay reads /proc.
+      it.skipIf(backendType === 'tmux' && (!tmuxAvailable || process.platform !== 'linux')).concurrent(
+        `TraeX ${backendType}: a message arriving while the page is drawn but the worker has not read it yet is held off it`,
+        () => runStalledStreamScenario(backendType),
+        90_000,
+      );
+    }
+  });
+});
 
 interface Ask { body: { questions: Array<{ prompt: string; multiSelect: boolean; options: Array<{ key: string; label: string; description?: string }> }>; originKind?: string; originTurnId?: string }; closed: boolean; respond: (result: AskResult) => void }
 interface Harness {
@@ -190,8 +237,8 @@ let buffer = '';
 const queued = [];
 process.stdout.write('\\x1b[?2004h');
 draw(IDLE);
-for (const d of [200, 500]) setTimeout(() => { if (mode === 'idle') draw(IDLE); }, d);
-setTimeout(() => process.stdout.write(report('idle')), 800);
+for (const d of [100, 250]) setTimeout(() => { if (mode === 'idle') draw(IDLE); }, d);
+setTimeout(() => process.stdout.write(report('idle')), 350);
 function finish(text) {
   mode = 'working';
   process.stdout.write(report('working'));
@@ -204,7 +251,7 @@ function finish(text) {
     draw(IDLE);
     event('turn-done:' + turn);
     if (queued.length) start(queued.shift());
-  }, 500);
+  }, 150);
 }
 function start(text) {
   turn++;
@@ -213,12 +260,12 @@ function start(text) {
   process.stdout.write(report('working'));
   // TRAE keeps repainting its footer (with "Context N% left") under the
   // activity row while a turn runs.
-  for (const d of [0, 150, 300, 450]) setTimeout(() => { if (mode === 'working') draw(working(text)); }, d);
+  for (const d of [0, 100, 200, 300]) setTimeout(() => { if (mode === 'working') draw(working(text)); }, d);
   if (text === 'first-traex-input' && ${JSON.stringify(!!opts.askOnTypeAhead || !!opts.askOnSignal)}) { event('working:' + text); return; }
   setTimeout(() => {
     if (text !== 'first-traex-input') return finish('reply to ' + text);
     ask();
-  }, ${JSON.stringify(opts.questionAfterMs ?? 700)});
+  }, ${JSON.stringify(opts.questionAfterMs ?? 350)});
 }
 process.on('SIGUSR1', () => { if (mode === 'working' && turn === 1) ask(); });
 function ask() {
@@ -294,7 +341,7 @@ setInterval(() => {}, 1000);
     const options = { cwd: resolve('.'), env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] as any };
     child = process.env.BOTMUX_TEST_WORKER_BINARY
       ? spawn(process.env.BOTMUX_TEST_WORKER_BINARY, ['__worker'], options)
-      : spawnNodeTsScript(resolve('src/worker.ts'), [], options);
+      : (workerModules ??= workerTestModules()).spawn(workerModules.path('worker.ts'), [], options);
     child.on('message', message => messages.push(message as WorkerToDaemon));
     child.stdout?.on('data', chunk => logs.push(chunk.toString()));
     child.stderr?.on('data', chunk => logs.push(chunk.toString()));
@@ -374,7 +421,7 @@ async function runCardScenario(backendType: 'pty' | 'tmux'): Promise<void> {
     expect(h.typed().match(/second-traex-input/g)).toHaveLength(1);
     expect(h.messages.filter(m => m.type === 'user_notify' && m.message === heldNotice)).toHaveLength(1);
     // A turn without a question raises no card.
-    await new Promise(r => setTimeout(r, 1_500));
+    await new Promise(r => setTimeout(r, 900));
     expect(h.asks).toHaveLength(1);
   });
 }
@@ -422,7 +469,7 @@ async function runQuietScenario(backendType: 'pty' | 'tmux'): Promise<void> {
 async function runLateReceiptScenario(backendType: 'pty' | 'tmux'): Promise<void> {
   await withTraexWorker(backendType, { cliVersion: '0.214.1\ninstallation: internal', reports: true, receiptLagMs: 30, questionAfterMs: 300 }, async h => {
     await h.waitFor(() => h.events().includes('question-shown'), 'the fake drew its question page');
-    await new Promise(r => setTimeout(r, 3_000));
+    await new Promise(r => setTimeout(r, 1_800));
     expect(h.events().filter(e => e.startsWith('answer') || e.startsWith('key-on-question')), h.logs.join('')).toEqual([]);
     await h.waitFor(() => h.asks.length > 0, 'question card raised');
     h.asks[0]!.respond({ kind: 'answered', answers: [['2']], by: 'ou_user', comment: null, timedOut: false });
@@ -435,7 +482,7 @@ async function runLateReceiptScenario(backendType: 'pty' | 'tmux'): Promise<void
  *  for its receipt when the page comes up and the next message arrives: that
  *  message rides the same drain. */
 async function runDrainLoopScenario(backendType: 'pty' | 'tmux'): Promise<void> {
-  await withTraexWorker(backendType, { cliVersion: '0.214.1\ninstallation: internal', reports: true, rolloutOpenLagMs: 2_500, questionAfterMs: 300 }, async h => {
+  await withTraexWorker(backendType, { cliVersion: '0.214.1\ninstallation: internal', reports: true, rolloutOpenLagMs: 1_200, questionAfterMs: 300 }, async h => {
     await h.waitFor(() => h.events().includes('question-shown'), 'the fake drew its question page');
     h.send({ type: 'message', content: 'second-traex-input', turnId: 'om_second' });
     // The drain reaches the message once the first write has its receipt,
@@ -472,7 +519,7 @@ async function runTypeAheadRaceScenario(backendType: 'pty' | 'tmux'): Promise<vo
       () => h.messages.some(m => m.type === 'user_notify' && m.message === heldNotice),
       'a message arriving meanwhile is told it is held',
     );
-    await new Promise(r => setTimeout(r, 1_500));
+    await new Promise(r => setTimeout(r, 900));
     expect(h.events().filter(e => e.startsWith('answer') || e.startsWith('key-on-question') || e.startsWith('submitted:second')), h.logs.join('')).toEqual([]);
     await h.waitFor(() => h.asks.length > 0, 'question card raised');
     const releases = () => h.logs.join('').split('releasing queued input').length - 1;
@@ -537,7 +584,7 @@ async function runStalledStreamScenario(backendType: 'pty' | 'tmux'): Promise<vo
     // Let the worker's screen tick catch up with the turn's last repaint (on
     // tmux it captures the pane only after output it has read), so that
     // nothing but the write's own look can show it the page.
-    await new Promise(r => setTimeout(r, 3_000));
+    await new Promise(r => setTimeout(r, 1_800));
     let stalled: number;
     let pane = '';
     if (backendType === 'tmux') {
