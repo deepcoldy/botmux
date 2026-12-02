@@ -11,8 +11,9 @@
  * Confirmation does NOT trust the cache: a live pane may have exited between
  * render and click, so the card-handler re-discovers and re-validates the
  * chosen target before committing (mirrors the legacy adopt_select path). The
- * resume confirm only borrows the snapshot's live session ids, so its re-query
- * hides the same live duplicates the rendered card hid.
+ * resume confirm borrows the snapshot's live session ids for its re-discovery
+ * (an ID-targeted query for AtomCode), so the exclusion set matches the one the
+ * rendered card used.
  */
 import type { DaemonSession } from '../core/types.js';
 import type { AdoptableSession } from '../core/session-discovery.js';
@@ -55,9 +56,10 @@ export interface AdoptCandidates {
   resumable: ResumableSession[];
   /** The resume cap applied, so the card can show a truncation hint. */
   resumeLimit: number;
-  /** Live-pane session ids passed as `extraExclude` to the first resume discovery;
-   *  callers doing a later precise re-query (e.g. `/adopt <id>` beyond the cap)
-   *  must reuse this exact set so a running pane is not re-imported as history. */
+  /** Live-pane session ids used as `extraExclude` for the resume discovery
+   *  inside collection (including the single targeted `/adopt <id>` query), so
+   *  a running pane is not re-imported as history. The adopt-confirm card
+   *  re-discovery borrows the same set from the cached snapshot. */
   liveSessionIds: Set<string>;
 }
 
