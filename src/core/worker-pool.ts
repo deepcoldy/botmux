@@ -28700,7 +28700,12 @@ function setupWorkerHandlers(
             recordUsageForDaemonSession(ds);
             if (ds.lastScreenStatus === 'idle' && (prevStatus === 'working' || prevStatus === 'analyzing')) {
               if (ds.backgroundTaskCount) {
-                ds.turnReactionsDeferredForBackground = true;
+                // Snapshot the ack batch present at this edge; the later zero
+                // drain settles only these entries (see
+                // settleDeferredBackgroundReactions).
+                ds.turnReactionsDeferredForBackground = {
+                  ackMessageIds: (ds.pendingAckReactions ?? []).map(ack => ack.messageId),
+                };
               } else {
                 ds.turnReactionsDeferredForBackground = undefined;
                 void finishTurnReactions(ds);
@@ -28731,17 +28736,13 @@ function setupWorkerHandlers(
             queueMicrotask(cb.enforceLiveSessionCap);
           }
         // Background work can start or finish while the coarse status stays
-        // idle/working. Publish that fact here; when background tasks drain on
-        // an already-idle session, also settle any turn reactions deferred on
-        // the working→idle edge above.
+        // idle/working. Publish that fact here. The deferred reaction batch is
+        // settled by settleDeferredBackgroundReactions on every frame below,
+        // which also covers hold-only frames and limited→idle recovery.
         } else if (
           prevBackgroundTaskCount !== ds.backgroundTaskCount
           || prevActiveTurnSilentSchedule !== nextActiveTurnSilentSchedule
         ) {
-          if (ds.lastScreenStatus === 'idle' && !ds.backgroundTaskCount && ds.turnReactionsDeferredForBackground) {
-            ds.turnReactionsDeferredForBackground = undefined;
-            void finishTurnReactions(ds);
-          }
           if (prevActiveTurnSilentSchedule !== nextActiveTurnSilentSchedule) {
             ds.lastPublishedActiveTurnSilentSchedule = nextActiveTurnSilentSchedule;
           }
@@ -28760,6 +28761,12 @@ function setupWorkerHandlers(
             },
           });
         }
+
+        // Settle the reaction batch deferred at a background-busy idle edge.
+        // Runs after this frame's status/count projection and edge bookkeeping
+        // so the snapshot, the cotHold-only veto and cross-status recovery all
+        // converge here exactly once.
+        settleDeferredBackgroundReactions(ds, msg);
 
         // A hidden run retains its identity after the worker retires its capture
         // turn; retained sessions require an exact host-written run association.
@@ -34713,6 +34720,17 @@ async function finishTurnReactions(
     !terminal || (ack.turnId ?? ack.messageId) === terminal.turnId;
   const list = pending.filter(belongs);
   ds.pendingAckReactions = pending.filter(ack => !belongs(ack));
+  await swapAckReactionBatch(ds, list, terminal);
+}
+
+/** Perform the ✋ removal + done-emoji swap for an already-selected ack batch.
+ *  Shared by the normal idle-edge settlement and the background-deferred
+ *  snapshot settlement. */
+async function swapAckReactionBatch(
+  ds: DaemonSession,
+  list: NonNullable<DaemonSession['pendingAckReactions']>,
+  terminal?: { turnId: string; delivered: boolean; owns: () => boolean },
+): Promise<void> {
   const silent = silentTurnReactions(ds);
   const doneEmoji = doneReactionEmojiFor(ds);
   for (const ack of list) {
@@ -34731,6 +34749,46 @@ async function finishTurnReactions(
       logger.debug(`[reaction] failed to add done reaction to ${ack.messageId}: ${err?.message ?? err}`);
     }
   }
+}
+
+/** Settle the reaction batch deferred at a background-busy working→idle edge.
+ *
+ * The latch carries the exact pending-ack message ids captured at that edge,
+ * so the drain never DONE-s a message admitted during the deferral window
+ * (type-ahead / the next turn accepted while the old background task runs).
+ * The check is evaluated on every screen_update frame after state projection,
+ * not only on the count-change branch:
+ *  - a `cotHoldForBackground: true` frame carries no numeric count because a
+ *    bounded Monitor is still alive; it is not a real zero;
+ *  - a limited→idle recovery is a status-transition frame whose prev status is
+ *    `limited`, so the edge settlement and the same-status count branch both
+ *    miss it; the per-frame check settles it exactly once.
+ * The latch is cleared before the async swap so a repeated frame cannot settle
+ * the same snapshot twice. */
+function settleDeferredBackgroundReactions(
+  ds: DaemonSession,
+  frame: { cotHoldForBackground?: boolean } | undefined,
+): void {
+  const deferred = ds.turnReactionsDeferredForBackground;
+  if (!deferred) return;
+  // Outcome-based reaction CLIs settle via the turn_terminal delivery path;
+  // the screen idle edge's no-arg settlement is a no-op for them.
+  if (usesOutcomeBasedTurnReactions(ds)) {
+    ds.turnReactionsDeferredForBackground = undefined;
+    return;
+  }
+  if (ds.lastScreenStatus !== 'idle'
+    || ds.backgroundTaskCount
+    || frame?.cotHoldForBackground === true) {
+    return;
+  }
+  ds.turnReactionsDeferredForBackground = undefined;
+  const snapshot = new Set(deferred.ackMessageIds);
+  const pending = ds.pendingAckReactions ?? [];
+  const batch = pending.filter(ack => snapshot.has(ack.messageId));
+  if (batch.length === 0) return;
+  ds.pendingAckReactions = pending.filter(ack => !snapshot.has(ack.messageId));
+  void swapAckReactionBatch(ds, batch);
 }
 
 /** Deliver a bridge `final_output` to Lark. The current worker generation pops

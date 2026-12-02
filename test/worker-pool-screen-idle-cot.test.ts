@@ -279,8 +279,9 @@ describe('screen_update working -> idle CoT finalization (real adapter registry)
       dispatchAttempt: 1,
     });
     // The working→idle edge with work still running must not swap the
-    // received ack reaction to the done emoji yet.
-    expect(ds.turnReactionsDeferredForBackground).toBe(true);
+    // received ack reaction to the done emoji yet. The latch snapshots the
+    // exact pending batch captured at this edge.
+    expect(ds.turnReactionsDeferredForBackground).toEqual({ ackMessageIds: ['om_user_ack'] });
     expect(reactionRemoveMock).not.toHaveBeenCalled();
     expect(reactionAddMock).not.toHaveBeenCalled();
     expect(ds.pendingAckReactions).toHaveLength(1);
@@ -309,7 +310,7 @@ describe('screen_update working -> idle CoT finalization (real adapter registry)
       turnId: 'om_turn',
       dispatchAttempt: 1,
     });
-    expect(ds.turnReactionsDeferredForBackground).toBe(true);
+    expect(ds.turnReactionsDeferredForBackground).toEqual({ ackMessageIds: ['om_user_ack'] });
 
     // A new turn starts while the old background work is still tracked: the
     // deferral latch is cleared on entering working; the pending ack survives.
@@ -335,6 +336,75 @@ describe('screen_update working -> idle CoT finalization (real adapter registry)
     await vi.waitFor(() => expect(reactionAddMock).toHaveBeenCalledTimes(1));
     expect(reactionAddMock).toHaveBeenCalledWith('app_test', 'om_user_ack', 'DONE');
     expect(reactionRemoveMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not settle deferred reactions on a cotHoldForBackground-only frame; settles on the later real zero', async () => {
+    const { ds, worker } = setup({ cliId: 'kimi' });
+    ds.pendingAckReactions = [
+      { messageId: 'om_user_ack', reactionId: 'react_received', turnId: 'om_turn' },
+    ];
+    worker.emit('message', {
+      type: 'screen_update', content: 'ready', status: 'idle', backgroundTasks: 1,
+      turnId: 'om_turn', dispatchAttempt: 1,
+    });
+    expect(ds.turnReactionsDeferredForBackground).toEqual({ ackMessageIds: ['om_user_ack'] });
+
+    // Worker payload with no numeric count but cotHoldForBackground:true means a
+    // bounded Monitor is still alive (backgroundWaitPayload shape): not a zero.
+    worker.emit('message', {
+      type: 'screen_update', content: 'ready', status: 'idle', cotHoldForBackground: true,
+      turnId: 'om_turn', dispatchAttempt: 1,
+    });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(reactionAddMock).not.toHaveBeenCalledWith('app_test', 'om_user_ack', 'DONE');
+    expect(ds.turnReactionsDeferredForBackground).toBeTruthy();
+    expect(ds.pendingAckReactions).toHaveLength(1);
+
+    // A later frame carrying neither count nor hold flag is the genuine drain.
+    emitIdle(worker);
+    await vi.waitFor(() => expect(reactionAddMock).toHaveBeenCalledWith('app_test', 'om_user_ack', 'DONE'));
+    expect(reactionRemoveMock).toHaveBeenCalledWith('app_test', 'om_user_ack', 'react_received');
+    expect(ds.pendingAckReactions).toEqual([]);
+    expect(ds.turnReactionsDeferredForBackground).toBeUndefined();
+  });
+
+  it('settles deferred reactions across a limited -> idle recovery exactly once', async () => {
+    const { ds, worker } = setup({ cliId: 'kimi' });
+    ds.pendingAckReactions = [
+      { messageId: 'om_user_ack', reactionId: 'react_received', turnId: 'om_turn' },
+    ];
+    worker.emit('message', {
+      type: 'screen_update', content: 'ready', status: 'idle', backgroundTasks: 1,
+      turnId: 'om_turn', dispatchAttempt: 1,
+    });
+    expect(ds.turnReactionsDeferredForBackground).toBeTruthy();
+
+    // Coarse status flips to limited on a status-transition frame; the
+    // working/analyzing→idle settlement condition does not apply to it.
+    worker.emit('message', {
+      type: 'screen_update', content: 'rate limited', status: 'limited',
+      turnId: 'om_turn', dispatchAttempt: 1,
+    });
+    expect(ds.lastScreenStatus).toBe('limited');
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(reactionAddMock).not.toHaveBeenCalledWith('app_test', 'om_user_ack', 'DONE');
+
+    // Recovery to idle with the background count gone must still settle the
+    // deferred batch exactly once: settlement must not live only in the
+    // no-status-change count branch.
+    worker.emit('message', {
+      type: 'screen_update', content: 'ready', status: 'idle',
+      turnId: 'om_turn', dispatchAttempt: 1,
+    });
+    await vi.waitFor(() => expect(reactionAddMock).toHaveBeenCalledWith('app_test', 'om_user_ack', 'DONE'));
+    expect(reactionRemoveMock).toHaveBeenCalledWith('app_test', 'om_user_ack', 'react_received');
+    expect(ds.pendingAckReactions).toEqual([]);
+    expect(ds.turnReactionsDeferredForBackground).toBeUndefined();
+
+    // A repeated idle frame must not settle the same batch a second time.
+    emitIdle(worker);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(reactionAddMock).toHaveBeenCalledTimes(1);
   });
 
   it.each<[string, SetupOptions]>([

@@ -634,6 +634,43 @@ describe('turn reaction screen_update behavioral gate', () => {
     expect(ds.pendingAckReactions).toEqual([]);
   });
 
+  it('background drain settles only the ack batch snapshot captured at the deferred idle edge', async () => {
+    const worker = makeFakeWorker();
+    const ds = makeDs({
+      worker,
+      workerPort: 9999,
+      lastScreenStatus: 'working',
+    });
+    __testOnly_setupWorkerHandlers(ds, worker);
+
+    // Turn A is accepted (card-off reaction path) before its idle edge.
+    await noteTurnReceived(ds, 'om_a');
+    expect(ds.pendingAckReactions?.map(a => a.messageId)).toEqual(['om_a']);
+
+    // A settles working→idle with a background task still running: the A
+    // reaction swap is deferred and the edge snapshots the A batch.
+    worker.emit('message', { type: 'screen_update', content: 'ready', status: 'idle', backgroundTasks: 1 });
+    await flush();
+    expect(mocks.addReaction).not.toHaveBeenCalledWith(APP, 'om_a', 'DONE');
+    expect(ds.turnReactionsDeferredForBackground).toEqual({ ackMessageIds: ['om_a'] });
+
+    // Turn B is admitted during the deferral window (type-ahead / next
+    // message) but has not started executing or reported working yet.
+    await noteTurnReceived(ds, 'om_b');
+    expect(ds.pendingAckReactions?.map(a => a.messageId).sort()).toEqual(['om_a', 'om_b']);
+
+    // A's background count drains on an idle frame: only the snapshotted A
+    // batch may flip to DONE; B's received reaction must stay pending.
+    worker.emit('message', { type: 'screen_update', content: 'ready', status: 'idle' });
+    await flush();
+    await vi.waitFor(() => expect(mocks.addReaction).toHaveBeenCalledWith(APP, 'om_a', 'DONE'));
+    expect(mocks.removeReaction).toHaveBeenCalledWith(APP, 'om_a', 'rid_om_a');
+    expect(mocks.addReaction).not.toHaveBeenCalledWith(APP, 'om_b', 'DONE');
+    expect(mocks.removeReaction).not.toHaveBeenCalledWith(APP, 'om_b', 'rid_om_b');
+    expect(ds.pendingAckReactions?.map(a => a.messageId)).toEqual(['om_b']);
+    expect(ds.turnReactionsDeferredForBackground).toBeUndefined();
+  });
+
   it.each(['progress', 'diagnostic', 'answer', 'legacy', 'silent'] as const)('structured terminal classifies %s delivery before finishing reactions', async kind => {
     getBot(APP).config.cliId = 'traex';
     const session = sessionStore.createSession('oc_x', 'om_root', 'empty delivery', 'group', 'chat');

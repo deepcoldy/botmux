@@ -463,7 +463,11 @@ const BACKGROUND_TASK_ID_RE = /(?:with\s+)?task\s+id:?\s*([A-Za-z0-9._/-]+)/i;
 const TASK_NOTIFICATION_ID_RE = /\/task-[A-Za-z0-9._-]+$/;
 // Antigravity's NotificationTimeoutSeconds fires a non-terminal progress notice
 // from the same `.../task-<n>` sender while the command is still executing.
-const TASK_STILL_RUNNING_RE = /^Background (?:command|task) is still running\b/i;
+// Match the notice's fixed template ("Background command is still running after
+// 600s: <command>"), not a loose prefix: schedule/timer wakeups reuse the same
+// task sender with ARBITRARY user-defined prompt text, and a prompt that merely
+// starts with "Background task is still running" must still settle the wait.
+const TASK_STILL_RUNNING_RE = /^Background (?:command|task) is still running after\s+\d+\s*(?:s|sec(?:ond)?s?)\b/i;
 const LEGACY_TASK_RESULT_RE = /^[Tt]ask(?:\s+id)?\s*:?[ \t]*"?([A-Za-z0-9._/-]+)"?[ \t]+(?:finished|completed|was cancel(?:l)?ed|failed|timed out)\b/;
 // Unheaded cancellation is necessarily a coarse recovery signal. Restrict the
 // clear-all reset to an explicit user/request/turn cancellation (or a terse
