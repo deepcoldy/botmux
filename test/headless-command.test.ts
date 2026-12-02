@@ -1,9 +1,11 @@
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, type Server } from 'node:http';
+import type { Socket } from 'node:net';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { parseHeadlessArgs } from '../src/cli/headless-command.js';
+import { cmdHeadless, parseHeadlessArgs } from '../src/cli/headless-command.js';
 import {
   createHeadlessRecord,
   headlessChatId,
@@ -95,6 +97,141 @@ describe('headless command parsing', () => {
       wait: false,
       json: true,
     });
+  });
+});
+
+describe('headless command waits over daemon HTTP', () => {
+  let dir: string;
+  let previousDataDir: string | undefined;
+  let server: Server;
+  let record: ReturnType<typeof createHeadlessRecord>;
+  let output: string;
+  const sockets = new Set<Socket>();
+  let mode: 'completed' | 'failed' | 'running' | 'headers' | 'body' | 'later-headers' | 'invalid';
+  let lookups: number;
+  let observedPaths: string[];
+
+  beforeEach(async () => {
+    dir = mkdtempSync(join(tmpdir(), 'botmux-headless-http-'));
+    previousDataDir = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = dir;
+    // unit-setup fences HOME before this module loads; only a synthetic secret
+    // is written. Authentication and the loopback HTTP transport stay real.
+    const authDir = join(homedir(), '.botmux');
+    mkdirSync(authDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(authDir, '.dashboard-secret'), 'headless-test-only-secret', { mode: 0o600 });
+    record = createHeadlessRecord({ sessionId: 'session-http', larkAppId: 'app-http', title: 'HTTP wait' });
+    record.latestTriggerId = 'trigger-http';
+    saveHeadlessSession(record);
+    mode = 'completed';
+    lookups = 0;
+    observedPaths = [];
+    output = '';
+    vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: string | Uint8Array) => {
+      output += String(chunk);
+      return true;
+    }) as typeof process.stdout.write);
+    server = createServer((req, res) => {
+      observedPaths.push(req.url!);
+      if (req.url === '/api/trigger') {
+        req.resume();
+        res.end(JSON.stringify({ ok: true, state: 'running', triggerId: record.latestTriggerId }));
+        return;
+      }
+      lookups++;
+      if (mode === 'headers' || (mode === 'later-headers' && lookups > 1)) return;
+      if (mode === 'body') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.write('{"ok":');
+        return;
+      }
+      if (mode === 'invalid') { res.end('not JSON'); return; }
+      res.end(JSON.stringify({
+        ok: true,
+        state: mode === 'later-headers' ? 'running' : mode,
+        triggerId: record.latestTriggerId,
+        ...(mode === 'completed' ? { output: { content: 'done' } } : {}),
+      }));
+    });
+    server.on('connection', socket => {
+      sockets.add(socket);
+      socket.on('close', () => sockets.delete(socket));
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('expected TCP listener');
+    mkdirSync(join(dir, 'dashboard-daemons'));
+    writeFileSync(join(dir, 'dashboard-daemons', 'test.json'), JSON.stringify({
+      larkAppId: record.larkAppId, ipcPort: address.port, lastHeartbeat: Date.now(),
+    }));
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    sockets.clear();
+    if (previousDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+    else process.env.SESSION_DATA_DIR = previousDataDir;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  async function invoke(command: 'run' | 'wait', timeout = '1') {
+    const args = command === 'run'
+      ? ['run', '--session', record.id, '--prompt', 'hello', '--wait']
+      : ['wait', record.id];
+    const started = performance.now();
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const code = await Promise.race([
+        cmdHeadless([...args, '--timeout', timeout, '--json']),
+        new Promise<never>((_, reject) => {
+          watchdog = setTimeout(() => reject(new Error('command exceeded test watchdog')), 3000);
+        }),
+      ]);
+      const body = JSON.parse(output.trim());
+      return { code, body, result: command === 'run' ? body.result : body, elapsed: performance.now() - started };
+    } finally {
+      clearTimeout(watchdog);
+    }
+  }
+
+  it.each(['run', 'wait'] as const)('%s returns completed output and failure exit status', async command => {
+    expect(await invoke(command)).toMatchObject({ code: 0, result: { state: 'completed', output: { content: 'done' } } });
+    output = '';
+    mode = 'failed';
+    expect(await invoke(command)).toMatchObject({ code: 1, result: { state: 'failed' } });
+  });
+
+  it.each(['run', 'wait'] as const)('%s returns nonzero on deadline without claiming the turn was cancelled', async command => {
+    mode = 'running';
+    const result = await invoke(command);
+    expect(result).toMatchObject({ code: 1, body: { ok: false }, result: { state: 'running', timedOut: true } });
+    expect(result.elapsed).toBeLessThan(2500);
+    expect(observedPaths.every(path => path === '/api/trigger' || path.includes('/trigger-result'))).toBe(true);
+  });
+
+  it.each(['headers', 'body'] as const)('bounds a stalled HTTP %s and releases its connection', async stalled => {
+    mode = stalled;
+    const result = await invoke('wait');
+    expect(result).toMatchObject({ code: 1, body: { ok: false }, result: { timedOut: true } });
+    expect(result.result.state).toBeUndefined();
+    expect(result.elapsed).toBeLessThan(2500);
+    await vi.waitFor(() => expect(sockets.size).toBe(0), { timeout: 500 });
+  });
+
+  it('keeps the last observed running state if a later request stalls', async () => {
+    mode = 'later-headers';
+    const result = await invoke('wait', '2');
+    expect(lookups).toBe(2);
+    expect(result).toMatchObject({ code: 1, result: { state: 'running', timedOut: true } });
+    await vi.waitFor(() => expect(sockets.size).toBe(0), { timeout: 500 });
+  });
+
+  it('fails immediately on a malformed response instead of polling until deadline', async () => {
+    mode = 'invalid';
+    expect(await invoke('wait')).toMatchObject({ code: 1, result: { ok: false } });
+    expect(lookups).toBe(1);
   });
 });
 

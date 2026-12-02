@@ -84,7 +84,7 @@ Every command supports `--json`, which prints JSON that is easy to parse with `j
 | `--trigger-id` | `wait` / `result` | A specific turn; defaults to the latest one |
 | `--json` | all | Print JSON |
 
-> `--timeout` only controls how long the command waits. When it runs out, the command exits normally while the AI **keeps working**; fetch the result later with `session wait` or `session result`. With `--json`, a timed-out result includes `"timedOut": true` and the state is still `running`.
+> `--timeout` only controls how long the command waits, and it is one overall deadline: every result query (headers and body) and the pauses between queries count against it, so a stuck request still ends on time. When it runs out, the command exits with **code 1** while the AI **keeps working**; fetch the result later with `session wait` or `session result` instead of submitting again. With `--json`, a timed-out result has `ok: false` and `"timedOut": true`; the last observed state may be `running`, or absent if no response ever arrived. For `run`/`send --wait`, the wait starts once the submission has succeeded.
 
 Result states (`state`):
 
@@ -142,7 +142,17 @@ Use it directly when you need finer control.
 | `--title` | session title | Title of the new topic |
 | `--replay latest\|none` | `latest` | Whether to post the latest reply (or the turn given by `--trigger-id`) into the group |
 
-`session start` is equivalent to `headless run --wait --json`, with the output reshaped into a shorter JSON (`sessionId`, `triggerId`, `state`, `output`; the full raw response is in `raw`).
+`session start` is equivalent to `headless run --wait --json`, with the output reshaped into a shorter JSON (`sessionId`, `triggerId`, `state`, `output`; the full raw response is in `raw`). A timeout prints the same shape and exits with code 1.
+
+Exit codes (`wait`, `run/send --wait`, `result`):
+
+| Case | Exit code |
+|---|---|
+| Reached `completed` | 0 |
+| `failed`, `not_found`, a failed request or a wait timeout | 1 |
+| Invalid arguments | 2 |
+
+`result` queries once and exits 0 even when it reads `running`; automation should check that `state` is the terminal state it needs, not treat a successful submission or query as a finished task.
 
 ## `session invoke`: model-only structured calls
 
