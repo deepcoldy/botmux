@@ -60,7 +60,7 @@ import { parseHistoryReadOptions, parseQuotedReadOptions, readHistoryMessages, H
 import { ProtectedResultStore } from './services/protected-result-store.js';
 import { withMessageReadContext } from './im/lark/message-read-context.js';
 import { readQuotedMessages } from './cli/quoted-read.js';
-import { join, dirname, basename, resolve } from 'node:path';
+import { join, dirname, basename, resolve, isAbsolute } from 'node:path';
 import { homedir, userInfo } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
@@ -115,6 +115,7 @@ import { tmuxEnv, clientTmuxVersionForEnv, tmuxVersionAtLeast } from './setup/en
 import { tmuxSocketArgs } from './adapters/backend/tmux-socket.js';
 import { RELAY_SESSION_TOOLS_MARKER, sandboxEnabled } from './adapters/backend/sandbox.js';
 import {
+  BotsJsonStaleSnapshotError,
   mutateBotsJsonAtomic,
   trackBotsJsonSnapshot,
   writeBotsJsonAtomic as writeBotsAtomic,
@@ -807,6 +808,32 @@ function normalizeBotsForWrite(bots: any[]): any[] {
 // the same name without passing BOTS_JSON_FILE explicitly each time.
 function writeBotsJsonAtomic(bots: any[], snapshotSource: readonly any[] | null): void {
   writeBotsAtomic(BOTS_JSON_FILE, normalizeBotsForWrite(bots), snapshotSource);
+}
+
+/** Only an independent addition can rebase onto a newer fleet. A cloned bot,
+ * migrated .env, or owner resolved through a source bot needs its original snapshot. */
+function appendScriptedSetupBot(
+  bot: Record<string, any>, existing: any[], snapshot: any[], requiresSnapshot: boolean,
+): number {
+  try {
+    const next = [...existing, bot].map(entry => normalizeBotConfig(entry));
+    assertUniqueBotProcessNames(next, PM2_NAME);
+    writeBotsAtomic(BOTS_JSON_FILE, next, snapshot);
+    return existing.length;
+  } catch (error) {
+    if (requiresSnapshot || !(error instanceof BotsJsonStaleSnapshotError)) throw error;
+    return mutateBotsJsonAtomic(BOTS_JSON_FILE, (latest, { revision }) => {
+      if (revision === null) throw error;
+      const validation = validateBotConfigEntries(latest);
+      if (!validation.ok) throw new Error(validation.message);
+      if (latest.some(entry => entry?.larkAppId === bot.larkAppId)) {
+        throw new Error(`AppID ${bot.larkAppId} 已存在，修改请用 botmux setup edit ${bot.larkAppId}。`);
+      }
+      const next = [...latest, normalizeBotConfig(bot)];
+      assertUniqueBotProcessNames(next, PM2_NAME);
+      return { bots: next, result: latest.length };
+    });
+  }
 }
 
 /**
@@ -2487,6 +2514,7 @@ export async function cmdSetupScripted(
     // 单机器人 .env 老配置：与 TUI「添加新机器人」一致，先迁移进 bots.json 再追加。
     let existing = bots;
     let migratedEnv = false;
+    let usedSourceBotForOwner = false;
     let createdAppId: string | undefined;
     let createdWithAddons = false;
     let createdAppName: string | undefined;
@@ -2528,6 +2556,7 @@ export async function cmdSetupScripted(
           targetAppId: cmd.createApp ? undefined : cmd.flags.appId?.trim(),
         },
         async (sourceAppId, sourceOwnerOpenId) => {
+          usedSourceBotForOwner = true;
           const sourceBot = existing.find(bot => bot?.larkAppId === sourceAppId);
           if (!sourceBot?.larkAppSecret) return undefined;
           // A deliberate account/platform switch may create under another
@@ -2802,6 +2831,7 @@ export async function cmdSetupScripted(
       return;
     }
 
+    let index: number;
     try {
       if (typeof extraScopes.persist === 'string') bot.extraScopesFile = extraScopes.persist;
       if (createdApprovalDeferredScopes?.length) {
@@ -2809,7 +2839,7 @@ export async function cmdSetupScripted(
         const initialDeferredBuckets = deferredScopesToBuckets(createdApprovalDeferredScopes);
         if (initialDeferredBuckets) bot.approvalDeferredScopes = initialDeferredBuckets;
       }
-      writeBotsJsonAtomic([...existing, bot], bots);
+      index = appendScriptedSetupBot(bot, existing, bots, !!cloneSource || migratedEnv || usedSourceBotForOwner);
     } catch (err) {
       const continueCommand = createdAppId
         ? setupAddContinuationCommand(createdAppId, botBrand(bot), undefined, extraScopesFile)
@@ -2864,7 +2894,6 @@ export async function cmdSetupScripted(
 
     if (openPlatform.status !== 'skipped' && openPlatform.result.approvalDeferredPersistWarning) {
       const continueCommand = setupOpenPlatformRetryCommand(bot.larkAppId, openPlatform)!;
-      const index = existing.length;
       failSetupScripted(
         cmd.json,
         `机器人配置已写入，但审批暂缓记录未能写入 bots.json（${openPlatform.result.approvalDeferredPersistWarning}），未自动上线；请重试 ${continueCommand}，不会重复创建应用。`,
@@ -2885,7 +2914,6 @@ export async function cmdSetupScripted(
       return;
     }
 
-    const index = existing.length;
     if (blocksSetupBotStart(openPlatform)) {
       const continueCommand = setupOpenPlatformRetryCommand(bot.larkAppId, openPlatform)!;
       failSetupScripted(
@@ -2921,7 +2949,7 @@ export async function cmdSetupScripted(
         action: 'add',
         bot: botJsonView(bot, index),
         appId: bot.larkAppId,
-        ...(cmd.createApp && botBrand(bot) === 'feishu' && !cmd.compatibilityMode ? { appName: resolveSetupAppName(cmd.flags.appName, index) } : {}),
+        ...(cmd.createApp && botBrand(bot) === 'feishu' && !cmd.compatibilityMode && createdAppName ? { appName: createdAppName } : {}),
         botsFile: BOTS_JSON_FILE,
         envMigrated: migratedEnv || undefined,
         openPlatform: setupOpenPlatformOutcomeJson(openPlatform),
@@ -3608,6 +3636,11 @@ async function startConfiguredFleet(
   let skippedForIntentionalStop = false;
   let startedSupervisor = false;
   let startedEmptyOnboarding = false;
+  // Probe login-shell PATH BEFORE taking the fleet mutation lock so non-interactive
+  // starts (e.g. `ssh host 'botmux start'`) see the same user tool dirs as an
+  // interactive shell or autostart unit without stalling concurrent lock waiters.
+  const { resolveFleetLoginShellPath } = await import('./core/fleet-runtime.js');
+  const startLoginShellPath = resolveFleetLoginShellPath();
 
   await withFileLock(PM2_FLEET_MUTATION_LOCK_TARGET, async () => {
     await withFileLock(BOTS_JSON_FILE, async () => {
@@ -3647,13 +3680,14 @@ async function startConfiguredFleet(
       const result = startFleetViaSupervisor(emptyOnboarding
         ? {
             defaultDashboardHost: '127.0.0.1',
+            loginShellPath: startLoginShellPath ?? null,
             // Inside a managed session, explicitly refresh from persisted .env
             // with NO inherited read-failure fallback so an absent ~/.botmux/.env
             // falls back to 127.0.0.1 instead of inheriting a foreign session's
             // BOTMUX_DASHBOARD_HOST=0.0.0.0. Desktop already strips BOTMUX_SESSION_ID.
             ...(sessionRefresh ? { refreshPersistedEnv: true } : {}),
           }
-        : {});
+        : { loginShellPath: startLoginShellPath ?? null });
       startedEmptyOnboarding = emptyOnboarding;
       if (result.action === 'already-running') {
         if (process.env.BOTMUX_COMPANION_SECRET_FILE || process.env.BOTMUX_COMPANION_BOT_APP_ID) {
@@ -3705,10 +3739,8 @@ async function startConfiguredFleet(
         // The boot hook's PATH must reflect the user's LOGIN shell, not the
         // environment of whoever happens to run this command — a CLI session's
         // PATH is narrower than the user's shell and would strip tool dirs
-        // from the unit. Resolved here (not in autostart.ts) so the boot-hook
-        // path stays a pure function of its inputs. Skip the (multi-shell,
-        // synchronous) probe when no boot hook exists: refresh would no-op.
-        loginShellPath: autostartHookFileExists() ? resolveLoginShellPath() : undefined,
+        // from the unit. Reuse the login-shell PATH already probed before lock.
+        loginShellPath: autostartHookFileExists() ? startLoginShellPath : undefined,
       })) {
     console.log(`   autostart 主 unit 已同步到当前启动路径`);
   }
@@ -4011,12 +4043,13 @@ async function cmdRestart(): Promise<void> {
   }
   ensureConfigDir();
   clearWatchdogStopped(CONFIG_DIR);
-  // Resolved BEFORE taking the fleet mutation lock. `resolveLoginShellPath`
-  // spawns up to eight shells with a 5s timeout each, and the lock is acquired
-  // with a 5s max wait — probing inside it could make a concurrent `stop` /
-  // `start-bot` time out and fail. The value is a login shell's PATH, so
-  // reading it a moment earlier is harmless.
-  const restartAutostartLoginPath = autostartHookFileExists() ? resolveLoginShellPath() : undefined;
+  // Resolved BEFORE taking the fleet mutation lock so probing never stalls a
+  // concurrent `stop` / `start-bot` waiting on the 5s lock. Always probed (not
+  // only when autostart is enabled) so non-interactive `ssh <host> 'botmux
+  // restart'` gives the fresh supervisor/daemons the same user tool PATH as an
+  // interactive shell and autostart unit.
+  const { resolveFleetLoginShellPath } = await import('./core/fleet-runtime.js');
+  const restartLoginShellPath = resolveFleetLoginShellPath();
   let restartedEmptyOnboarding = false;
   await withFileLock(PM2_FLEET_MUTATION_LOCK_TARGET, async () => {
     // Report recovery guidance before any live-fleet mutation. The locked
@@ -4091,6 +4124,7 @@ async function cmdRestart(): Promise<void> {
           timeoutMs: FLEET_DAEMON_EXIT_WAIT_MS,
           refreshPersistedEnv,
           readFailureFallback: effectiveReadFailureFallback,
+          loginShellPath: restartLoginShellPath ?? null,
           ...(emptyOnboarding ? { defaultDashboardHost: '127.0.0.1' } : {}),
         });
         if (r.stop.action === 'timeout') {
@@ -4135,7 +4169,7 @@ async function cmdRestart(): Promise<void> {
       // Same reason as the start path: the unit's PATH must come from the
       // user's login shell, not from this process's (possibly narrowed) PATH.
       // Probed above, outside this lock.
-      loginShellPath: restartAutostartLoginPath,
+      loginShellPath: autostartHookFileExists() ? restartLoginShellPath : undefined,
     })) {
       console.log(`autostart 主 unit 已同步到当前启动路径`);
     }
@@ -5194,6 +5228,8 @@ async function printDashboardHintWithRetry(opts?: { budgetMs?: number }): Promis
  */
 async function startFirstUseDashboard(): Promise<void> {
   ensureConfigDir();
+  const { resolveFleetLoginShellPath } = await import('./core/fleet-runtime.js');
+  const loginShellPath = resolveFleetLoginShellPath();
   await withFileLock(PM2_FLEET_MUTATION_LOCK_TARGET, async () => {
     await withFileLock(BOTS_JSON_FILE, async () => {
       if (hasConfig()) return;
@@ -5201,7 +5237,7 @@ async function startFirstUseDashboard(): Promise<void> {
       await migrateLegacyWecomGateways({ onlyWithoutLiveSupervisor: true });
       const { startFleetViaSupervisor } = await import('./core/fleet-runtime.js');
       // No bot yet: same loopback default as the zero-bot `start --allow-empty`.
-      startFleetViaSupervisor({ defaultDashboardHost: '127.0.0.1' });
+      startFleetViaSupervisor({ defaultDashboardHost: '127.0.0.1', loginShellPath: loginShellPath ?? null });
     }, { maxWaitMs: 5_000 });
   }, { maxWaitMs: 5_000 });
 }
@@ -6907,7 +6943,13 @@ async function cmdList(): Promise<void> {
   const active = [...sessions.values()].filter(s => s.status === 'active'
     && (!selfOwner || (s as any).assistantOwnerOpenId === selfOwner));
   if (process.argv.includes('--json')) {
+    // An in-session reader only gets the migration status of its own bot.
+    const callerAppId = (selfSid && sessions.get(selfSid)?.larkAppId) || process.env.BOTMUX_LARK_APP_ID;
+    const partial = hasUnmigratedStores() && (selfSid || isSessionScopedCliProcess() || isolatedCliProcess()
+      ? !!callerAppId && lastUnmigratedAppIds.includes(callerAppId)
+      : true);
     console.log(JSON.stringify({
+      ...(partial ? { partial: true, reason: 'unmigrated_store' } : {}),
       sessions: active.map(session => ({
         ...session,
         ...(session.dispatchLaunchSpec ? {
@@ -6918,6 +6960,7 @@ async function cmdList(): Promise<void> {
         } : {}),
       })),
     }));
+    if (partial && active.length === 0) process.exitCode = 1;
     return;
   }
   // One immutable control-plane snapshot per invocation. In particular, ZMX's
@@ -9187,11 +9230,12 @@ async function cmdResume(): Promise<void> {
   let body: any = {};
   try { body = await res.json(); } catch { /* */ }
   if (res.ok && body?.ok) {
-    console.log(`${body.recoveryPending ? '🔄 远程恢复已启动' : '✅ 会话已恢复'}: ${session.sessionId.substring(0, 12)}  ${session.title}`);
+    const message = typeof body.resumeMessage === 'string' && body.resumeMessage.trim()
+      ? body.resumeMessage
+      : body.recoveryPending ? '🔄 远程恢复已启动，就绪后即可继续。' : '✅ 会话路由已重新激活，下一条消息可继续使用此话题。';
+    console.log(`${session.sessionId.substring(0, 12)}  ${session.title}`);
     if (body.workingDir) console.log(`   工作目录: ${body.workingDir}`);
-    console.log(body.recoveryPending
-      ? '   正在创建新的远端运行环境并恢复原会话；新任务会在就绪后执行。已在原话题留通知。'
-      : '   下一条消息会以 --resume 拉起 CLI；已在原话题留通知。');
+    console.log(message);
     return;
   }
   const errCode = body?.error ?? `HTTP ${res.status}`;
@@ -9464,8 +9508,8 @@ botmux v${getVersion()} — IM ↔ AI 编程 CLI 桥接
   delete <id>      关闭指定会话（支持 ID 前缀匹配）
   delete all       关闭所有活跃会话
   delete stopped   清理所有进程已退出的僵尸会话
-  resume <id>      恢复一个已关闭的会话（支持 ID 前缀匹配）— 远程后端立即启动恢复，
-                   本地后端在下条消息时以 --resume 重新拉起 CLI 进程
+  resume <id>      重新激活已关闭的话题（支持 ID 前缀匹配）— 远程恢复立即启动，
+                   本地 CLI 在下条消息时启动；回执说明能否续接原上下文，或需新起会话
   suspend <id|all>     挂起活跃会话：杀 CLI/pane 但会话保持 active，下条消息冷启动续上下文
        --bot <appId>   挂起该 bot 的全部活跃会话
        --isolated      挂起所有读隔离 bot（凭证轮换后用；下次冷启动自动同步最新凭证）
@@ -11810,6 +11854,8 @@ import {
 import { resolveFeedbackPolicyForDelivery, resolveFeedbackTeamId } from './services/feedback-policy-resolver.js';
 import { normalizeFeedbackPolicy } from './services/feedback-policy.js';
 import { materializeFeedbackPolicyForDelivery } from './services/feedback-reviewer-delivery.js';
+import { oncallPrivateIntakeEnabled } from './services/oncall-group-policy.js';
+import { OncallPrivateIntakeStore } from './services/oncall-private-intake.js';
 import { attachOncallGroupButton, recordOncallGroupDelivery, prepareNativeOncallCard } from './im/lark/oncall-group.js';
 import { OncallGroupStore } from './services/oncall-group-store.js';
 import { attachWorkflowSidebarEntry, workflowNodeSessionEntry } from './im/lark/workflow-sidebar-entry.js';
@@ -13681,6 +13727,15 @@ async function cmdSend(
     }
   }
   if (!s.larkAppId) { console.error(`session ${sid} 缺少 larkAppId`); process.exit(1); }
+  const privateIntakes = new OncallPrivateIntakeStore(resolveDataDir());
+  const privateOncallIntake = s.chatType === 'p2p' ? privateIntakes.find(s.larkAppId, s.chatId, s.rootMessageId) : undefined;
+  const privateOrigin = originSession?.chatType === 'p2p' && originSession.larkAppId
+    ? privateIntakes.find(originSession.larkAppId, originSession.chatId, originSession.rootMessageId) : undefined;
+  if ((privateOrigin && originSession?.sessionId !== s.sessionId)
+    || (privateOncallIntake && (sendInto || overrideChatId || explicitQuote || sendTopLevel))) {
+    console.error('仅私聊处理的 Oncall 咨询只能在对应的私聊话题里回复。');
+    process.exit(2);
+  }
   const silentListenerSources = [originSession, s].filter(source => source && isSilentMessageListenerSession(source));
   if (silentListenerSources.length > 0) {
     // Check the actual reply destination; --quote/--into derive their chat
@@ -15326,6 +15381,12 @@ async function cmdSend(
   try { for (const cfg of loadBotConfigs()) registerBot(cfg); } catch { /* */ }
   if (envPinnedRiffBot) { try { registerBot(envPinnedRiffBot); } catch { /* */ } }
 
+  if ([originSession, s].some(session => session?.larkAppId && session.chatType !== 'p2p'
+    && oncallPrivateIntakeEnabled(getBot(session.larkAppId).config.oncallGroup, session.chatId))) {
+    console.error('此群已设为仅私聊处理，请通过群消息重新发起私聊咨询。');
+    process.exit(2);
+  }
+
   const { getMessageDetail: getTopicMessageDetail } = await import('./im/lark/client.js');
   const lookupTopic: TopicMessageLookup = (app, id) =>
     getTopicMessageDetail(app, id, { userCardContent: false, timeoutMs: 10000 });
@@ -15990,11 +16051,11 @@ async function cmdSend(
   // Oncall is session-scoped even when the CLI's turn lease has retired.
   // Reuse a proven existing turn for card indexing without changing send authority.
   const oncallTurnId = currentTurnId ?? new OncallGroupStore(resolveDataDir()).latest(appId, sid)?.questionId;
-  const nativeOncallLink = effectiveResponseKind === 'final' && !asVoice && !sendTopLevel && !overrideChatId && !sendInto && !vcMeetingManagedSendOrigin
+  const nativeOncallLink = !privateOncallIntake && effectiveResponseKind === 'final' && !asVoice && !sendTopLevel && !overrideChatId && !sendInto && !vcMeetingManagedSendOrigin
     ? await prepareNativeOncallCard(appId, s.chatId, oncallTurnId ?? '', sid) : undefined;
   const withOncallGroup = (card: string): string => {
     if (effectiveResponseKind !== 'final' || asVoice || sendTopLevel || overrideChatId || sendInto || vcMeetingManagedSendOrigin) return card;
-    const attached = attachOncallGroupButton(card, oncallGroupPolicy, s.chatId, s.chatType, oncallTurnId ? { appId, sessionId: sid, questionId: oncallTurnId, phase: 'final', nativeLink: nativeOncallLink } : undefined);
+    const attached = attachOncallGroupButton(card, oncallGroupPolicy, s.chatId, s.chatType, oncallTurnId ? { appId, sessionId: sid, questionId: oncallTurnId, phase: 'final', nativeLink: nativeOncallLink, privateIntake: privateOncallIntake } : undefined);
     if (attached !== card) oncallGroupCard = JSON.parse(attached);
     return attached;
   };
@@ -17239,7 +17300,7 @@ async function cmdSend(
               canStop: replyCardPresentation(getBot(appId).config, targetChatId).canStop && getBot(appId).config.codexRpcInput !== true,
               preserveStoredAskFooter: true,
             }), oncallGroupPolicy, s.chatId, s.chatType, { appId, sessionId: sid, questionId: record.turnId,
-              phase: record.finalCard ? 'final' : 'first', nativeLink: nativeOncallLink }),
+              phase: record.finalCard ? 'final' : 'first', nativeLink: nativeOncallLink, privateIntake: privateOncallIntake }),
             sendOverflow: async (fullText, uuid) => {
               const path = join(replyStore.directory, `${replyStore.id(replyKey)}-reply.md`);
               writeFileSync(path, fullText, { mode: 0o600 });
@@ -17365,7 +17426,7 @@ async function cmdSend(
     if (oncallGroupCard && messageId) {
       recordOncallGroupDelivery(resolveDataDir(), { appId, chatId: targetChatId, messageId, sessionId: sid, rootId: s.scope === 'chat' ? s.chatId : s.rootMessageId,
         questionId: oncallTurnId ?? messageId,
-        answer: text, card: oncallGroupCard, nativeLink: nativeOncallLink, dispatchAttempt: originDispatchAttempt });
+        answer: privateOncallIntake ? '' : text, card: oncallGroupCard, nativeLink: nativeOncallLink, privateIntake: privateOncallIntake, dispatchAttempt: originDispatchAttempt });
     }
 
     // Turn-completion bookkeeping is INDEPENDENT of the feedback card. A
@@ -18599,13 +18660,15 @@ async function cmdDispatch(rest: string[]): Promise<void> {
         [--brief "简报" | --brief-file <path|->] [--repo <工作目录>] [--standby]
   往已有话题追加（激活待命 bot / 追加协调）:
     botmux dispatch --into <话题根消息id> --bot-app <larkAppId[:角色]> (--brief ... | --brief-file ...)
+  同机目标 Bot 首次在已有话题接任务（需要目标启用 dispatchLaunchPolicy 和 /repo 权限）:
+    botmux dispatch --into <话题根消息id> --bot-app <app_id> --start-in <绝对目录> --brief "任务"
   在已有话题、指定目录里换一个全新会话（关掉该话题正在跑的会话，不派简报）:
     botmux dispatch --into <话题根消息id> --bot <open_id> --repo <工作目录> --standby
 
 说明:
   新开话题: 发一条顶层「子项目」种子消息，在它线程里把 bot @ 进来各起独立会话。
   --repo:   先用 /repo 给每个子 bot 定好工作目录——spawn 时不弹「选仓库」卡、不用手点。
-  --model / --reasoning-effort: 为唯一 --bot-app 的新话题冻结启动规格；与 --into 冲突。
+  --model / --reasoning-effort: 为唯一 --bot-app 冻结启动规格；新话题使用；与 --into 同用仅限 --start-in 首轮启动，不传 --model 时取目标 Bot 配置的默认模型。
   --standby: 配合 --repo——只把 bot 拉起来定好目录待命（不派简报），之后用 --into 派具体任务。
   --into:   不建种子，直接回到已有话题线程 @ bot 追加一条。
   --session-mode resume|fresh（仅配合 --into）: 该话题里目标 bot 的会话已关闭时怎么接：
@@ -18639,7 +18702,10 @@ async function cmdDispatch(rest: string[]): Promise<void> {
                         本次派发不附带来源 Bot 配置的默认 schedule 创建权限
   --repo <path>         预设子 bot 工作目录（绝对路径，需在子 bot 所在机器上存在）；
                         与 --into 同用时只有配合 --standby 才生效，否则仍被忽略
-  --model <catalog-id>  目标 Codex 实时目录中的模型；仅新话题、单 Worker
+  --start-in <绝对目录>  与 --into <话题根消息id> 和唯一 --bot-app 同用：在该已有话题里为目标
+                        Bot 启动首轮任务；目录必须是绝对路径、真实存在且在目标 Bot 配置的目录
+                        范围内，目标须启用 dispatchLaunchPolicy 并授权来源 Bot 的 /repo 权限
+  --model <catalog-id>  目标 Codex 实时目录中的模型；单 Worker（新话题，或 --into --start-in 首轮启动）
   --reasoning-effort <level>  low|medium|high|xhigh|max|ultra（按模型校验）
   --standby             仅 --repo 待命，不派简报
   --into <root_id>      回到已有话题线程追加（与 --title/种子互斥）
@@ -18724,6 +18790,16 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     brief = readFileSync(briefFile, 'utf-8');
   }
 
+  const topicStart = dispatchArgs.startIn === undefined ? undefined
+    : { workingDir: dispatchArgs.startIn, rootMessageId: intoRoot ?? '' };
+  if (topicStart && (!/^om_[A-Za-z0-9_-]{1,128}$/.test(topicStart.rootMessageId)
+      || !isAbsolute(topicStart.workingDir) || botAppSpecs.length !== 1 || botSpecs.length
+      || repo || standby || steer || dispatchArgs.sessionMode || dispatchArgs.resultDelivery
+      || delegateScheduleCreate || suppressScheduleCreate || dispatchArgs.taskId || dispatchArgs.taskUrl || dispatchArgs.kind)) {
+    console.error('--start-in 需要绝对路径、--into 话题根消息和唯一 --bot-app，仅支持启动首轮任务。');
+    process.exit(2);
+  }
+
   // ── Flag validation ──
   if (botSpecs.length === 0 && botAppSpecs.length === 0) {
     console.error('至少要用 --bot-app（推荐）或 --bot 指派一个 bot。用法见 botmux dispatch --help');
@@ -18741,7 +18817,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     console.error('--standby 与 --steer 不能同用（待命模式没有简报可调整当前 turn）。');
     process.exit(1);
   }
-  if (hasLaunchOverride && intoRoot) {
+  if (hasLaunchOverride && intoRoot && !topicStart) {
     console.error('--model/--reasoning-effort 只允许新话题，不能与 --into 同用。');
     process.exit(1);
   }
@@ -19161,7 +19237,15 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     console.error(`dispatch 构建失败: ${err.message}`);
     process.exit(1);
   }
-  if (requestedLaunch && effectiveRuntime && !repo) {
+  if (topicStart && !requestedLaunch) {
+    const targetModel = botConfigs.find(cfg => cfg.larkAppId === parsedBotApps[0]!.appId)?.model;
+    if (!targetModel) {
+      console.error('--start-in 需要目标配置默认模型或显式 --model。');
+      process.exit(2);
+    }
+    requestedLaunch = { model: targetModel };
+  }
+  if (requestedLaunch && (topicStart || (effectiveRuntime && !repo))) {
     const target = parsedBotApps[0]!;
     const targetDaemon = findDaemon(target.appId);
     if (!targetDaemon) {
@@ -19170,10 +19254,11 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     }
     const origin = findAncestorSessionContext();
     const sourceTurnId = origin?.turnId;
-    if (!sourceTurnId) {
+    if (!sourceTurnId || (topicStart && origin?.sessionId !== sid)) {
       console.error('launch spec 需要当前受管 turn 身份；请从本轮 Bot 会话内调用。');
       process.exit(1);
     }
+    if (topicStart) await assertDispatchOriginLive();
     const dispatchId = createDispatchLaunchId();
     const request: DispatchLaunchPrepareRequestV1 = {
       schemaVersion: 1,
@@ -19183,15 +19268,18 @@ async function cmdDispatch(rest: string[]): Promise<void> {
       targetLarkAppId: target.appId,
       chatId: targetChatId,
       kickoff: canonicalizeDispatchLaunchKickoff({
-        title: title.trim(), brief,
+        ...(topicStart ? { topicStart } : {}),
+        title: title.trim() || '话题任务', brief,
         ...(target.role ? { role: target.role } : {}),
         sourceDisplay: appId, targetLarkAppId: target.appId,
       }),
       requestedOverride: requestedLaunch,
       expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
     };
+    const sourceAppCredential = botConfigs.find(cfg => cfg.larkAppId === appId)?.larkAppSecret;
     const coordinator = createDispatchLaunchSourceCoordinator({
       sourceLarkAppId: appId,
+      ...(sourceAppCredential ? { sourceCredential: { larkAppId: appId, secret: sourceAppCredential } } : {}),
       store: createDispatchLaunchOperationStore({ dataDir: resolveDataDir(), ownerLarkAppId: appId }),
       targetDaemon,
       now: () => new Date(),
@@ -19214,6 +19302,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     }
     let started: Awaited<ReturnType<typeof coordinator.start>>;
     try {
+      if (topicStart) await assertDispatchOriginLive();
       started = await coordinator.start(dispatchId);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -19230,15 +19319,16 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     // do not compute `!standby` / `standby ? ...` here.
     console.log(JSON.stringify({
       success: operation.state === 'awaiting_proof',
-      taskSent: true,
-      mode: 'dispatch',
+      taskSent: operation.state === 'awaiting_proof',
+      mode: topicStart ? 'topic-start' : 'dispatch',
       sourceSessionId: sid,
       targetAppIds: [target.appId],
       threadRootId: 'rootMessageId' in operation ? operation.rootMessageId : null,
-      seedMessageId: 'rootMessageId' in operation ? operation.rootMessageId : null,
+      seedMessageId: !topicStart && 'rootMessageId' in operation ? operation.rootMessageId : null,
       threadId: null,
       chatId: targetChatId,
-      repo: repo ?? null,
+      repo: topicStart?.workingDir ?? repo ?? null,
+      ...('errorCode' in operation ? { errorCode: operation.errorCode } : {}),
       ...dispatchLaunchInspection(operation),
     }));
     if (operation.state !== 'awaiting_proof') process.exitCode = 1;

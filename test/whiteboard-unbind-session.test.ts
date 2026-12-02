@@ -4,12 +4,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { seedPersistedSessionRows, readPersistedSessionRows, seedOccupancyLease } from './helpers/session-store-disk.js';
 
-const ipc = vi.hoisted(() => ({
+const ipc = {
   daemon: null as { larkAppId: string; ipcPort: number } | null,
   status: 200,
   throws: false,
   fetches: [] as Array<{ port: number; path: string; body: unknown }>,
-}));
+};
 
 let tempDir: string;
 

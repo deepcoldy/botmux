@@ -1,4 +1,9 @@
 import { describe, it, expect, vi } from 'vitest';
+import * as larkClient from '../src/im/lark/client.js';
+import { persistV3StartIntent } from '../src/workflows/v3/start-intent.js';
+import { workflowGateApproval } from '../src/workflows/v3/human-gate-policy.js';
+import { resolveWaitOnce } from '../src/workflows/v3/gate-wait-store.js';
+import { computeSavedWorkflowGateDigest } from '../src/workflows/v3/library-schema.js';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -89,13 +94,14 @@ function seedSavedDefinitionRun(
   base: string,
   runId: string,
   opts: {
-    binding?: typeof BINDING;
+    binding?: typeof BINDING & { ownerOpenId?: string; sessionId?: string };
+    dag?: unknown;
     resolvedContext?: Record<string, string>;
   } = {},
 ): string {
   const runDir = join(base, runId);
   mkdirSync(runDir, { recursive: true });
-  writeFileSync(join(runDir, 'dag.json'), `${JSON.stringify(gateDag(runId))}\n`);
+  writeFileSync(join(runDir, 'dag.json'), `${JSON.stringify(opts.dag ?? gateDag(runId))}\n`);
   writeFileSync(join(runDir, 'spec.json'), `${JSON.stringify({
     schemaVersion: 1,
     runId,
@@ -1543,5 +1549,160 @@ describe('driveV3Run — workflow.concurrency 配置接到 daemon 入口', () =>
 
   it('deps.maxParallel 仍然优先于配置的 global', async () => {
     expect(await peak(() => ({ global: 8, perBot: 8, perCli: 8 }), 2)).toBe(2);
+  });
+});
+
+describe('scheduled Saved Workflow automatic human gates', () => {
+  const binding = { ...BINDING, ownerOpenId: 'ou_schedule_owner', sessionId: 'schedule-session' };
+  const origin = {
+    kind: 'scheduled' as const, taskId: '1234abcd', turnId: 'schedule:1234abcd:12345678-1234-1234-1234-123456789abc',
+    ownerOpenId: binding.ownerOpenId, larkAppId: binding.larkAppId,
+    chatId: binding.chatId, sessionId: binding.sessionId,
+  };
+  const enabledBot = { larkAppId: BINDING.larkAppId, larkAppSecret: 's', cliId: 'claude-code' as const, workflowAutoApproveHumanGates: true };
+  const approval = workflowGateApproval(enabledBot, origin, binding)!;
+  const events = (dir: string) => readJournal(join(dir, 'journal.ndjson'));
+
+  it.each([undefined, false])('flag %s preserves the pending wait, card and absence of worker execution', async flag => {
+    const base = freshBase();
+    try {
+      const dir = seedSavedDefinitionRun(base, 'scheduled-off', { binding });
+      persistV3StartIntent('scheduled-off', dir, approval);
+      const shared = stubDeps(base, {
+        loadBots: () => [{ ...enabledBot, workflowAutoApproveHumanGates: flag }],
+        isWorkflowGateActorAllowed: () => true,
+      });
+      expect((await driveV3Run('scheduled-off', shared.deps)).reason).toBe('awaitingGate');
+      expect(shared.postGateCard).toHaveBeenCalledTimes(1);
+      expect(shared.runNodeCalls()).toBe(0);
+      expect(events(dir).filter(event => event.type === 'gateResolved')).toEqual([]);
+      expect(readWait(dir, 'deploy#001-gate')?.status).toBe('pending');
+    } finally { rmSync(base, { recursive: true, force: true }); }
+  });
+
+  it('approves as the schedule owner, sends the frozen message once, and preserves the template gate digest', async () => {
+    const base = freshBase();
+    const send = vi.spyOn(larkClient, 'sendMessage').mockResolvedValue('om_scheduled_result');
+    try {
+      const dir = seedSavedDefinitionRun(base, 'scheduled-send', { binding, dag: hostGateDag('scheduled-send'), resolvedContext: { larkAppId: binding.larkAppId, chatId: binding.chatId } });
+      const artifactNames = ['dag.json', 'definition.snapshot.json', 'run.json'];
+      const before = artifactNames.map(name => readFileSync(join(dir, name), 'utf8'));
+      const digest = computeSavedWorkflowGateDigest(JSON.parse(before[0]!));
+      persistV3StartIntent('scheduled-send', dir, approval);
+      const shared = stubDeps(base, { loadBots: () => [enabledBot], isWorkflowGateActorAllowed: () => true });
+      const result = await driveV3Run('scheduled-send', shared.deps);
+      expect(result, JSON.stringify(events(dir))).toMatchObject({ reason: 'terminal', runStatus: 'succeeded' });
+      expect(shared.postGateCard).not.toHaveBeenCalled();
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(send.mock.calls[0]!.slice(0, 3)).toEqual([binding.larkAppId, binding.chatId, 'trusted payload']);
+      const decisions = events(dir).filter(event => event.type === 'gateResolved');
+      expect(decisions).toHaveLength(1);
+      expect(decisions[0]).toMatchObject({
+        nodeId: 'send', resolution: 'approved', by: origin.ownerOpenId,
+        automaticApproval: approval,
+        hostApproval: { inputHash: expect.any(String), approvalDigest: expect.any(String) },
+      });
+      expect(artifactNames.map(name => readFileSync(join(dir, name), 'utf8'))).toEqual(before);
+      expect(computeSavedWorkflowGateDigest(JSON.parse(readFileSync(join(dir, 'dag.json'), 'utf8')))).toBe(digest);
+      await driveV3Run('scheduled-send', shared.deps);
+      expect(send).toHaveBeenCalledTimes(1);
+    } finally { send.mockRestore(); rmSync(base, { recursive: true, force: true }); }
+  });
+
+  it.each([undefined, false, true])('chat start with flag %s sends only when opted in, as its authenticated initiator', async flag => {
+    const base = freshBase();
+    const send = vi.spyOn(larkClient, 'sendMessage').mockResolvedValue('om_chat_result');
+    try {
+      const dir = seedSavedDefinitionRun(base, 'chat-send', { binding, dag: hostGateDag('chat-send'), resolvedContext: { larkAppId: binding.larkAppId, chatId: binding.chatId } });
+      const chatOrigin = { kind: 'chat' as const, turnId: 'om_chat_request', ownerOpenId: binding.ownerOpenId,
+        larkAppId: binding.larkAppId, chatId: binding.chatId, sessionId: binding.sessionId };
+      const bot = { ...enabledBot, workflowAutoApproveHumanGates: flag };
+      const chatApproval = workflowGateApproval(bot, chatOrigin, binding);
+      persistV3StartIntent('chat-send', dir, chatApproval);
+      const shared = stubDeps(base, { loadBots: () => [bot], isWorkflowGateActorAllowed: () => true });
+      expect((await driveV3Run('chat-send', shared.deps)).reason).toBe(flag ? 'terminal' : 'awaitingGate');
+      expect(send).toHaveBeenCalledTimes(flag ? 1 : 0);
+      expect(shared.postGateCard).toHaveBeenCalledTimes(flag ? 0 : 1);
+      if (flag) {
+        expect(events(dir).filter(event => event.type === 'gateResolved')).toMatchObject([
+          { by: binding.ownerOpenId, nodeId: 'send', automaticApproval: { ...chatOrigin, policy: 'workflowAutoApproveHumanGates' } },
+        ]);
+        await driveV3Run('chat-send', shared.deps);
+        expect(send).toHaveBeenCalledTimes(1);
+      } else {
+        expect(events(dir).find(event => event.type === 'runStarted')).not.toHaveProperty('workflowGateApproval');
+      }
+    } finally { send.mockRestore(); rmSync(base, { recursive: true, force: true }); }
+  });
+
+  it('an existing non-opted-in start cannot be opted in by a later scheduled start', async () => {
+    const base = freshBase();
+    try {
+      const dir = seedSavedDefinitionRun(base, 'human-run', { binding });
+      persistV3StartIntent('human-run', dir);
+      const originalJournal = readFileSync(join(dir, 'journal.ndjson'), 'utf8');
+      persistV3StartIntent('human-run', dir, approval);
+      expect(readFileSync(join(dir, 'journal.ndjson'), 'utf8')).toBe(originalJournal);
+      const shared = stubDeps(base, { loadBots: () => [enabledBot], isWorkflowGateActorAllowed: () => true });
+      expect((await driveV3Run('human-run', shared.deps)).reason).toBe('awaitingGate');
+      expect(shared.postGateCard).toHaveBeenCalledTimes(1);
+      expect(shared.runNodeCalls()).toBe(0);
+    } finally { rmSync(base, { recursive: true, force: true }); }
+  });
+
+  it.each(['revoked-owner', 'different-approver', 'owner-mismatch', 'missing-host-authority'])('%s retains manual approval', async scenario => {
+    const base = freshBase();
+    try {
+      const dag = gateDag('restricted');
+      if (scenario === 'different-approver') Object.assign(dag.nodes[0]!.humanGate, { approvers: ['ou_other'] });
+      const dir = seedSavedDefinitionRun(base, 'restricted', { binding, dag });
+      persistV3StartIntent('restricted', dir, scenario === 'owner-mismatch' ? { ...approval, ownerOpenId: 'ou_other' } : approval);
+      const shared = stubDeps(base, {
+        loadBots: () => [enabledBot],
+        ...(scenario === 'missing-host-authority' ? {} : { isWorkflowGateActorAllowed: () => scenario !== 'revoked-owner' }),
+      });
+      expect((await driveV3Run('restricted', shared.deps)).reason).toBe('awaitingGate');
+      expect(shared.postGateCard).toHaveBeenCalledTimes(1);
+      expect(shared.runNodeCalls()).toBe(0);
+    } finally { rmSync(base, { recursive: true, force: true }); }
+  });
+
+  it('disabling the flag while a worker runs leaves the following gate pending', async () => {
+    const base = freshBase();
+    try {
+      let enabled = true;
+      const dag = gateDag('disable-during-work');
+      dag.nodes.unshift({ id: 'prepare', type: 'goal', goal: 'prepare', depends: [], inputs: [] } as any);
+      dag.nodes[1]!.depends = [{ from: 'prepare' }] as any;
+      const dir = seedSavedDefinitionRun(base, dag.runId, { binding, dag });
+      persistV3StartIntent(dag.runId, dir, approval);
+      const shared = stubDeps(base, {
+        loadBots: () => [{ ...enabledBot, workflowAutoApproveHumanGates: enabled }],
+        isWorkflowGateActorAllowed: () => true,
+        makeRunNode: () => async req => { enabled = false; return { status: 'ok', manifestPath: join(req.outputDir, 'manifest.json') }; },
+      });
+      expect((await driveV3Run(dag.runId, shared.deps)).reason).toBe('awaitingGate');
+      expect(events(dir).filter(event => event.type === 'gateResolved')).toEqual([]);
+      expect(shared.postGateCard).toHaveBeenCalledTimes(1);
+    } finally { rmSync(base, { recursive: true, force: true }); }
+  });
+
+  it('recovers a persisted automatic decision whose journal append failed, without losing its audit', async () => {
+    const base = freshBase();
+    try {
+      const dir = seedSavedDefinitionRun(base, 'half-written', { binding });
+      persistV3StartIntent('half-written', dir, approval);
+      const shared = stubDeps(base);
+      await driveV3Run('half-written', shared.deps);
+      resolveWaitOnce(dir, 'deploy#001-gate', 'approved', origin.ownerOpenId, 'approve', approval);
+      expect(events(dir).filter(event => event.type === 'gateResolved')).toEqual([]);
+      const recovery = reconcileV3PendingGates(base);
+      expect(recovery.find(run => run.runId === 'half-written')).toMatchObject({ resume: true, repost: [] });
+      expect(await driveV3Run('half-written', shared.deps)).toMatchObject({ runStatus: 'succeeded' });
+      expect(events(dir).filter(event => event.type === 'gateResolved')).toMatchObject([
+        { automaticApproval: approval, by: origin.ownerOpenId, nodeId: 'deploy' },
+      ]);
+      expect(shared.runNodeCalls()).toBe(1);
+    } finally { rmSync(base, { recursive: true, force: true }); }
   });
 });

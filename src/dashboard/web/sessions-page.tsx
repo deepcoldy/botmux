@@ -94,8 +94,12 @@ import {
   findMentionTrigger,
   insertBotMention,
   insertImageMarkers,
-  removeAndReindexImageMarkers,
+  mapRangeThroughEdit,
+  recoverTextEdit,
+  removeOwnedImageMarkers,
   type MentionTrigger,
+  type TextEdit,
+  type TextRange,
 } from './create-session-composer.js';
 import { store } from './store.js';
 import {
@@ -131,6 +135,7 @@ type SessionRow = Record<string, any> & { sessionId: string; status: string };
 type FiltersState = SessionRowFilters;
 
 type ChatFilterOption = { value: string; label: string };
+type SessionLinkState = { id: string; state: 'loading' | 'unavailable' | 'failed' };
 
 function initialFilters(q: string, showUnknownChats: boolean): FiltersState {
   return { q, status: '', adopt: '', bot: '', chat: '', cli: '', showUnknownChats };
@@ -382,14 +387,17 @@ type CreateSessionState = {
 
 type CreateSessionImage = {
   id: string;
-  ordinal: number;
   marker: string;
+  /** Range of this image's generated marker occurrence inside draft.content. */
+  markerRange: TextRange;
+  /** Separator spaces inserted for this marker, rather than pre-existing text. */
+  ownedSeparators: TextRange[];
   name: string;
   mimeType: string;
   size: number;
-  dataBase64: string;
-  previewUrl: string;
+  data: { dataBase64: string; previewUrl: string } | null;
 };
+type CreateSessionDraft = { content: string; images: CreateSessionImage[] };
 
 const CREATE_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 const CREATE_IMAGE_MAX_COUNT = 8;
@@ -403,6 +411,63 @@ function imageFileDataUrl(file: File): Promise<string> {
     reader.onerror = () => reject(reader.error ?? new Error('image_read_failed'));
     reader.readAsDataURL(file);
   });
+}
+
+function createSessionImageMarker(ordinal: number): string {
+  return `[${t('sessions.create.imageMarker', { n: String(ordinal) })}]`;
+}
+
+function mapCreateSessionImagesThroughEdit(
+  images: readonly CreateSessionImage[],
+  edit: TextEdit,
+): CreateSessionImage[] {
+  return images.map(image => ({
+    ...image,
+    markerRange: mapRangeThroughEdit(image.markerRange, edit),
+    ownedSeparators: image.ownedSeparators.map(range => mapRangeThroughEdit(range, edit)),
+  }));
+}
+
+function mapCreateSessionImagesThroughChange(
+  images: readonly CreateSessionImage[],
+  oldText: string,
+  newText: string,
+  caret?: number,
+): CreateSessionImage[] {
+  return mapCreateSessionImagesThroughEdit(images, recoverTextEdit(oldText, newText, caret));
+}
+
+function removeCreateSessionImage(
+  draft: CreateSessionDraft,
+  id: string,
+): { draft: CreateSessionDraft; mapOffset: (offset: number) => number } {
+  const removed = draft.images.find(image => image.id === id);
+  if (!removed) return { draft, mapOffset: offset => offset };
+  const remaining = draft.images.filter(image => image.id !== id);
+  const reconciled = removeOwnedImageMarkers({
+    text: draft.content,
+    removedRange: removed.markerRange,
+    removedMarker: removed.marker,
+    removedSeparators: removed.ownedSeparators,
+    remaining: remaining.map(image => ({
+      marker: image.marker,
+      range: image.markerRange,
+      separators: image.ownedSeparators,
+    })),
+    markerForIndex: index => createSessionImageMarker(index + 1),
+  });
+  return {
+    draft: {
+      content: reconciled.text,
+      images: remaining.map((image, index) => ({
+        ...image,
+        marker: reconciled.markers[index]!.marker,
+        markerRange: reconciled.markers[index]!.range,
+        ownedSeparators: reconciled.markers[index]!.separators,
+      })),
+    },
+    mapOffset: reconciled.mapOffset,
+  };
 }
 
 type IdleCleanupCounts = { idle: number; dormant: number };
@@ -1782,6 +1847,10 @@ function CreateSessionDialog(props: {
   onSuccess: (body: any) => void;
 }): React.JSX.Element | null {
   const state = props.state;
+  // The same portal hosts each opening. A previous write can complete after
+  // dismissal, including while another draft is being submitted.
+  const opening = useRef(0);
+  useLayoutEffect(() => () => { opening.current++; }, [state]);
   useEffect(() => {
     const dialog = props.dialog;
     return () => {
@@ -1813,8 +1882,15 @@ function CreateSessionDialog(props: {
     };
   }, [props]);
 
-  const [content, setContent] = useState('');
-  const [images, setImages] = useState<CreateSessionImage[]>([]);
+  const [draft, setDraft] = useState<CreateSessionDraft>({ content: '', images: [] });
+  const draftRef = useRef(draft);
+  const nextAttachmentId = useRef(0);
+  const { content, images } = draft;
+  const pendingImages = images.some(image => image.data === null);
+  const updateDraft = useCallback((next: CreateSessionDraft): void => {
+    draftRef.current = next;
+    setDraft(next);
+  }, []);
   const [selectedBots, setSelectedBots] = useState<Set<string>>(new Set());
   const [mode, setMode] = useState<'lead' | 'all'>('lead');
   const [lead, setLead] = useState('');
@@ -1833,12 +1909,35 @@ function CreateSessionDialog(props: {
   const [mentionTrigger, setMentionTrigger] = useState<MentionTrigger | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
   const contentRef = useRef<HTMLTextAreaElement>(null);
-  const nextImageOrdinalRef = useRef(1);
+  // Async marker removal maps the caret through the text delta; restore it
+  // after React commits the new controlled value (a rAF can run before commit
+  // for promise-callback updates and then be overwritten by the value reset).
+  const pendingCaretRef = useRef<{ start: number; end: number; content: string } | null>(null);
+  // A native cut/paste move preserves attachment identity explicitly; stale
+  // ranges never fall back to adopting marker-like user text by label.
+  const markerMoveRef = useRef<{ id: string; marker: string } | null>(null);
+
+  useLayoutEffect(() => {
+    const pending = pendingCaretRef.current;
+    if (!pending) return;
+    pendingCaretRef.current = null;
+    const textarea = contentRef.current;
+    if (textarea && textarea.value === pending.content) {
+      textarea.setSelectionRange(pending.start, pending.end);
+    }
+  }, [draft]);
+
+  useLayoutEffect(() => {
+    markerMoveRef.current = null;
+    updateDraft({ content: '', images: [] });
+    return () => {
+      markerMoveRef.current = null;
+      draftRef.current = { content: '', images: [] };
+    };
+  }, [state, updateDraft]);
 
   useEffect(() => {
     if (!state) return;
-    setContent('');
-    setImages([]);
     setSelectedBots(new Set());
     setMode('lead');
     setLead('');
@@ -1851,7 +1950,6 @@ function CreateSessionDialog(props: {
     feed.reset();
     setMentionTrigger(null);
     setMentionIndex(0);
-    nextImageOrdinalRef.current = 1;
   }, [state]);
 
   if (!state) return null;
@@ -1896,8 +1994,19 @@ function CreateSessionDialog(props: {
 
   const chooseMentionBot = (bot: PickerBot): void => {
     if (!mentionTrigger) return;
-    const inserted = insertBotMention(content, mentionTrigger, bot.botName);
-    setContent(inserted.text);
+    const previous = draftRef.current;
+    const inserted = insertBotMention(previous.content, mentionTrigger, bot.botName);
+    const mappedImages = mapCreateSessionImagesThroughChange(previous.images, previous.content, inserted.text);
+    const separator = inserted.caret > 0 ? { start: inserted.caret - 1, end: inserted.caret } : null;
+    const images = mappedImages.map(image => {
+      const ownsMentionSeparator = separator
+        && image.markerRange.start === inserted.caret
+        && inserted.text.slice(separator.start, separator.end) === ' '
+        && inserted.text.slice(image.markerRange.start, image.markerRange.end) === image.marker;
+      if (!ownsMentionSeparator) return image;
+      return { ...image, ownedSeparators: [...image.ownedSeparators, separator] };
+    });
+    updateDraft({ content: inserted.text, images });
     setMentionTrigger(null);
     setMentionIndex(0);
     setSelectedBots(prev => new Set(prev).add(bot.larkAppId));
@@ -1929,12 +2038,65 @@ function CreateSessionDialog(props: {
     }
   };
 
-  const handleContentPaste = async (event: ReactClipboardEvent<HTMLTextAreaElement>): Promise<void> => {
-    const pasted = [...event.clipboardData.files].filter(file => file.type.startsWith('image/'));
-    if (pasted.length === 0) return;
+  const handleContentCut = (event: ReactClipboardEvent<HTMLTextAreaElement>): void => {
+    markerMoveRef.current = null;
+    const textarea = event.currentTarget;
+    const { selectionStart: start, selectionEnd: end } = textarea;
+    const previous = draftRef.current;
+    const moved = previous.images.find(image => image.markerRange.start === start
+      && image.markerRange.end === end
+      && previous.content.slice(start, end) === image.marker);
+    if (!moved) return;
+    try {
+      event.clipboardData.setData('text/plain', moved.marker);
+    } catch {
+      return;
+    }
     event.preventDefault();
-    const pasteStart = event.currentTarget.selectionStart ?? content.length;
-    const pasteEnd = event.currentTarget.selectionEnd ?? pasteStart;
+    const next = previous.content.slice(0, start) + previous.content.slice(end);
+    const images = mapCreateSessionImagesThroughEdit(previous.images, { start, end, replacement: '' })
+      .map(image => image.id === moved.id ? { ...image, ownedSeparators: [] } : image);
+    markerMoveRef.current = { id: moved.id, marker: moved.marker };
+    pendingCaretRef.current = { start, end: start, content: next };
+    updateDraft({ content: next, images });
+    setMentionTrigger(null);
+  };
+
+  const handleContentPaste = (event: ReactClipboardEvent<HTMLTextAreaElement>): void => {
+    const pasted = [...event.clipboardData.files].filter(file => file.type.toLowerCase().startsWith('image/'));
+    const move = markerMoveRef.current;
+    if (pasted.length === 0) {
+      const pastedText = event.clipboardData.getData('text/plain');
+      const textarea = event.currentTarget;
+      const previous = draftRef.current;
+      const moved = move && pastedText === move.marker
+        ? previous.images.find(image => image.id === move.id && image.marker === move.marker)
+        : undefined;
+      if (move && moved) {
+        event.preventDefault();
+        markerMoveRef.current = null;
+        const start = textarea.selectionStart;
+        const end = textarea.selectionEnd;
+        const next = previous.content.slice(0, start) + move.marker + previous.content.slice(end);
+        const images = mapCreateSessionImagesThroughEdit(previous.images, { start, end, replacement: move.marker })
+          .map(image => image.id === moved.id ? {
+            ...image,
+            markerRange: { start, end: start + move.marker.length },
+            ownedSeparators: [],
+          } : image);
+        pendingCaretRef.current = { start: start + move.marker.length, end: start + move.marker.length, content: next };
+        updateDraft({ content: next, images });
+        setMentionTrigger(null);
+        return;
+      }
+      markerMoveRef.current = null;
+      return;
+    }
+    markerMoveRef.current = null;
+    event.preventDefault();
+    if (submitting) return;
+    const textarea = event.currentTarget;
+    const { content, images } = draftRef.current;
     const supported = pasted.filter(file => CREATE_IMAGE_TYPES.has(file.type.toLowerCase()));
     if (supported.length !== pasted.length) {
       toast(t('sessions.create.imageUnsupported'), { kind: 'warning' });
@@ -1954,46 +2116,80 @@ function CreateSessionDialog(props: {
       toast(t('sessions.create.imageTotalLimit'), { kind: 'warning' });
       return;
     }
-    try {
-      const firstOrdinal = nextImageOrdinalRef.current;
-      const added = await Promise.all(supported.map(async (file, index): Promise<CreateSessionImage> => {
-        const previewUrl = await imageFileDataUrl(file);
+    const markerLabels = supported.map((_file, index) => createSessionImageMarker(images.length + index + 1));
+    // Reserve the positions before reading any files. A completion may fill a
+    // reservation, but cannot replace newer text or reinsert a removed image.
+    const inserted = insertImageMarkers(
+      content,
+      textarea.selectionStart,
+      textarea.selectionEnd,
+      markerLabels,
+    );
+    const queued: CreateSessionImage[] = supported.map((file, index) => {
+      const ordinal = images.length + index + 1;
+      return {
+        id: String(++nextAttachmentId.current),
+        marker: markerLabels[index]!,
+        markerRange: inserted.markerRanges[index]!.range,
+        ownedSeparators: inserted.markerRanges[index]!.separators,
+        name: file.name || `pasted-image-${ordinal}`,
+        mimeType: file.type.toLowerCase(),
+        size: file.size,
+        data: null,
+      };
+    });
+    const shiftedImages = mapCreateSessionImagesThroughEdit(images, inserted.edit);
+    updateDraft({ content: inserted.text, images: [...shiftedImages, ...queued] });
+    setMentionTrigger(null);
+    requestAnimationFrame(() => {
+      if (textarea === contentRef.current && textarea === document.activeElement && textarea.value === inserted.text) {
+        textarea.setSelectionRange(inserted.caret, inserted.caret);
+      }
+    });
+    for (const [index, file] of supported.entries()) {
+      const { id } = queued[index]!;
+      void imageFileDataUrl(file).then(previewUrl => {
         const comma = previewUrl.indexOf(',');
         if (comma < 0) throw new Error('bad_image_data');
-        const ordinal = firstOrdinal + index;
-        return {
-          id: `${Date.now()}-${index}-${Math.random().toString(36).slice(2)}`,
-          ordinal,
-          marker: `[${t('sessions.create.imageMarker', { n: String(ordinal) })}]`,
-          name: file.name || `pasted-image-${images.length + index + 1}`,
-          mimeType: file.type.toLowerCase(),
-          size: file.size,
-          dataBase64: previewUrl.slice(comma + 1),
-          previewUrl,
-        };
-      }));
-      nextImageOrdinalRef.current += added.length;
-      const inserted = insertImageMarkers(content, pasteStart, pasteEnd, added.map(image => image.marker));
-      setContent(inserted.text);
-      setImages(prev => [...prev, ...added]);
-      setMentionTrigger(null);
-      requestAnimationFrame(() => {
-        const textarea = contentRef.current;
-        if (!textarea) return;
-        textarea.focus();
-        textarea.setSelectionRange(inserted.caret, inserted.caret);
+        const current = draftRef.current;
+        if (!current.images.some(image => image.id === id)) return;
+        const data = { dataBase64: previewUrl.slice(comma + 1), previewUrl };
+        updateDraft({ ...current, images: current.images.map(image => image.id === id ? { ...image, data } : image) });
+      }).catch(() => {
+        const textareaEl = contentRef.current;
+        const selection = textareaEl && document.activeElement === textareaEl
+          ? { start: textareaEl.selectionStart, end: textareaEl.selectionEnd }
+          : null;
+        const current = draftRef.current;
+        const removal = removeCreateSessionImage(current, id);
+        if (removal.draft === current) return;
+        updateDraft(removal.draft);
+        if (selection) {
+          pendingCaretRef.current = {
+            start: removal.mapOffset(selection.start),
+            end: removal.mapOffset(selection.end),
+            content: removal.draft.content,
+          };
+        }
+        setMentionTrigger(previous => previous
+          ? { ...previous, start: removal.mapOffset(previous.start), end: removal.mapOffset(previous.end) }
+          : previous);
+        toast(t('sessions.create.imageReadFailed'), { kind: 'error' });
       });
-    } catch {
-      toast(t('sessions.create.imageReadFailed'), { kind: 'error' });
     }
   };
   const submit = async (event: FormEvent) => {
     event.preventDefault();
+    const { content, images } = draftRef.current;
+    if (submitting || images.some(image => image.data === null)) return;
     const text = content.trim();
     if (!text) { toast(t('sessions.create.errContent'), { kind: 'warning' }); return; }
     if (checkedIds.length === 0) { toast(t('sessions.create.errNoBot'), { kind: 'warning' }); return; }
     const leadLarkAppId = lead || checkedIds[0] || '';
     if (mode === 'lead' && (!leadLarkAppId || !checkedIds.includes(leadLarkAppId))) { toast(t('sessions.create.errLead'), { kind: 'warning' }); return; }
+    const submittedOpening = opening.current;
+    const submittedTitle = name.trim() || text.split(/\r?\n/, 1)[0].slice(0, 48);
+    const feedback = (message: string) => submittedOpening === opening.current ? message : `${submittedTitle} · ${message}`;
     setSubmitting(true);
     setKeptSuccess(null);
     try {
@@ -2011,30 +2207,34 @@ function CreateSessionDialog(props: {
           feedGroupId: feed.selectedId || undefined,
           newFeedGroupName: feed.newName.trim() || undefined,
           feedGroupAppId: (feed.selectedId || feed.newName.trim()) ? feed.appId : undefined,
-          images: images.map(image => ({
+          images: images.flatMap(image => image.data ? [{
             name: image.name,
             mimeType: image.mimeType,
-            dataBase64: image.dataBase64,
-          })),
+            dataBase64: image.data.dataBase64,
+          }] : []),
         }),
       });
       const body = await r.json().catch(() => null);
       if (r.ok && body?.ok) {
+        if (submittedOpening !== opening.current) {
+          const failed = Array.isArray(body.failed) ? body.failed.length : 0;
+          const detail = failed ? ' · ' + t('sessions.create.partialFail', { n: String(failed) }) : '';
+          toast(feedback(t('sessions.create.doneTitle') + detail), { kind: failed ? 'warning' : 'success' });
+          return;
+        }
         if (keepOpen) {
           // 连续创建：不切成功页、不关弹窗，保留机器人勾选等配置，清空内容/群名继续下一条
           setKeptSuccess(body);
-          setContent('');
-          setImages([]);
-          nextImageOrdinalRef.current = 1;
+          updateDraft({ content: '', images: [] });
           setName('');
         } else {
           props.onSuccess(body);
         }
-      } else if (r.status !== 401) toast(`${t('sessions.create.failed')}: ${body?.error ?? r.status}`, { kind: 'error' });
+      } else if (r.status !== 401) toast(feedback(`${t('sessions.create.failed')}: ${body?.error ?? r.status}`), { kind: 'error' });
     } catch (e) {
-      toast(`${t('sessions.create.failed')}: ${e}`, { kind: 'error' });
+      toast(feedback(`${t('sessions.create.failed')}: ${e}`), { kind: 'error' });
     } finally {
-      setSubmitting(false);
+      if (opening.current === submittedOpening) setSubmitting(false);
     }
   };
 
@@ -2052,17 +2252,26 @@ function CreateSessionDialog(props: {
               placeholder={t('sessions.create.contentPlaceholder')}
               aria-describedby="cs-content-help"
               required
+              disabled={submitting}
               value={content}
               onChange={event => {
                 const textarea = event.currentTarget;
                 const next = textarea.value;
-                setContent(next);
+                markerMoveRef.current = null;
+                const previous = draftRef.current;
+                const caret = textarea.selectionStart === textarea.selectionEnd ? textarea.selectionStart : undefined;
+                updateDraft({
+                  content: next,
+                  images: mapCreateSessionImagesThroughChange(previous.images, previous.content, next, caret),
+                });
                 setMentionTrigger(findMentionTrigger(next, textarea.selectionStart ?? next.length));
                 setMentionIndex(0);
               }}
               onClick={event => setMentionTrigger(findMentionTrigger(content, event.currentTarget.selectionStart ?? content.length))}
               onKeyDown={handleContentKeyDown}
-              onPaste={event => { void handleContentPaste(event); }}
+              onCut={handleContentCut}
+              onCopy={() => { markerMoveRef.current = null; }}
+              onPaste={handleContentPaste}
               onBlur={() => setTimeout(() => setMentionTrigger(null), 0)}
             />
             {mentionTrigger ? (
@@ -2089,7 +2298,7 @@ function CreateSessionDialog(props: {
             <div className="cs-image-list" aria-label={t('sessions.create.pastedImages')}>
               {images.map(image => (
                 <figure key={image.id} className="cs-image-item">
-                  <img src={image.previewUrl} alt={image.name} />
+                  {image.data ? <img src={image.data.previewUrl} alt={image.name} /> : <span role="status">{t('common.loading')}</span>}
                   <figcaption title={`${image.marker} ${image.name}`}>
                     <strong>{image.marker}</strong>
                     <span>{image.name}</span>
@@ -2099,21 +2308,10 @@ function CreateSessionDialog(props: {
                     className="cs-image-remove"
                     aria-label={t('sessions.create.removeImage', { name: `${image.marker} ${image.name}` })}
                     title={t('sessions.create.removeImage', { name: `${image.marker} ${image.name}` })}
+                    disabled={submitting}
                     onClick={() => {
-                      const remaining = images.filter(item => item.id !== image.id);
-                      const reconciled = removeAndReindexImageMarkers(
-                        content,
-                        image.marker,
-                        remaining.map(item => item.marker),
-                        index => `[${t('sessions.create.imageMarker', { n: String(index + 1) })}]`,
-                      );
-                      setContent(reconciled.text);
-                      setImages(remaining.map((item, index) => ({
-                        ...item,
-                        ordinal: index + 1,
-                        marker: reconciled.markers[index]!,
-                      })));
-                      nextImageOrdinalRef.current = remaining.length + 1;
+                      const removal = removeCreateSessionImage(draftRef.current, image.id);
+                      updateDraft(removal.draft);
                     }}
                   >
                     <svg aria-hidden="true" viewBox="0 0 24 24">
@@ -2235,7 +2433,7 @@ function CreateSessionDialog(props: {
             <span>{t('sessions.create.keepOpen')}</span>
           </label>
           <button type="button" id="cs-cancel" onClick={props.onClose}>{t('sessions.create.cancel')}</button>
-          <button type="submit" className="cs-submit" disabled={submitting || bots.length === 0}>{submitting ? t('sessions.create.submitting') : t('sessions.create.submit')}</button>
+          <button type="submit" className="cs-submit" disabled={submitting || pendingImages || bots.length === 0}>{submitting ? t('sessions.create.submitting') : t('sessions.create.submit')}</button>
         </div>
       </form>
     </article>
@@ -2306,11 +2504,8 @@ export function SessionsPage(): React.JSX.Element {
   // `#/sessions?session=<id>`（⌘K 全局搜索等跨页入口）直接打开该会话的详情抽屉；
   // 会话还没进 store 时抽屉先不出，快照到了 rowsById 命中后自然弹出。
   const [drawerSessionId, setDrawerSessionId] = useState<string | null>(() => hashQueryParam('session'));
-  useEffect(() => {
-    if (bootstrapped && drawerSessionId) {
-      void store.ensureSession(drawerSessionId).catch(() => toast(t('sessions.historyLoadError')));
-    }
-  }, [bootstrapped, drawerSessionId, sessionSnapshotVersion]);
+  const [sessionLink, setSessionLink] = useState<SessionLinkState | null>(null);
+  const [sessionLinkAttempt, setSessionLinkAttempt] = useState(0);
 
   /** Load another history page without changing the active-session snapshot. */
   const loadMoreHistory = async (): Promise<void> => {
@@ -2420,6 +2615,32 @@ export function SessionsPage(): React.JSX.Element {
   }, [filters, sortDir, sortKey]);
 
   const rowsById = useMemo(() => new Map(storeRows.map(row => [row.sessionId, row])), [storeRows, revision]);
+  const drawerRow = drawerSessionId ? rowsById.get(drawerSessionId) ?? null : null;
+  const drawerResolved = drawerRow !== null;
+  useEffect(() => {
+    if (!drawerSessionId || drawerResolved) {
+      setSessionLink(null);
+      return;
+    }
+    setSessionLink({ id: drawerSessionId, state: 'loading' });
+    if (!bootstrapped) return;
+
+    let active = true;
+    void store.ensureSession(drawerSessionId).then(() => {
+      if (active && !store.sessions.has(drawerSessionId)) {
+        setSessionLink({ id: drawerSessionId, state: 'unavailable' });
+      }
+    }, () => {
+      if (active && !store.sessions.has(drawerSessionId)) {
+        setSessionLink({ id: drawerSessionId, state: 'failed' });
+      }
+    });
+    return () => { active = false; };
+  }, [bootstrapped, drawerResolved, drawerSessionId, sessionLinkAttempt, sessionSnapshotVersion]);
+  const closeDetails = useCallback(() => {
+    setDrawerSessionId(null);
+    clearHashQueryParam('session');
+  }, []);
   // 下面这几个派生集合原来都是裸表达式，每次渲染（含每条 SSE session.update）都要
   // 在数千行上重跑一遍 filter/every/some。全部收进 useMemo：只有真正的输入变了才重算。
   // 全选只作用于表格当前已渲染的行：没展开的行用户看不到，不能被一键批量关掉。
@@ -2995,7 +3216,6 @@ export function SessionsPage(): React.JSX.Element {
 
   const wecomSelected = onlyWecom || filters.adopt === 'wecom' || providerOfBotKey(filters.bot) === 'wecom';
   const monitorAvailable = !wecomSelected || rows.some(row => sessionSupports(row, 'monitorRoom'));
-  const drawerRow = drawerSessionId ? rowsById.get(drawerSessionId) ?? null : null;
   const closeCreateSession = useCallback(() => {
     createRequestRef.current += 1;
     setCreateLoading(false);
@@ -3064,6 +3284,18 @@ export function SessionsPage(): React.JSX.Element {
       </div>
 
       <DocCommentFailures />
+
+      {sessionLink && sessionLink.id === drawerSessionId && !drawerResolved ? (
+        <div className="sessions-link-feedback">
+          <span role="status">{t(`sessions.link.${sessionLink.state}`)}</span>{' '}
+          {sessionLink.state !== 'loading' ? (
+            <button type="button" onClick={() => setSessionLinkAttempt(attempt => attempt + 1)}>
+              {t('sessions.link.retry')}
+            </button>
+          ) : null}
+          <button type="button" onClick={closeDetails}>{t('sessions.link.dismiss')}</button>
+        </div>
+      ) : null}
 
       <div className="session-runtime-stats" aria-live="polite">
         <span><b>{runtimeCounts.logical}</b>{t('sessions.runtime.logical')}</span>
@@ -3182,10 +3414,7 @@ export function SessionsPage(): React.JSX.Element {
 
       <SessionDetailsDrawer
         row={drawerRow}
-        onClose={() => {
-          setDrawerSessionId(null);
-          clearHashQueryParam('session');
-        }}
+        onClose={closeDetails}
         locateSession={locateSession}
         openHistory={openHistoryModal}
         resumeSession={resumeSession}

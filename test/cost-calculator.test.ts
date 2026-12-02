@@ -136,6 +136,7 @@ import { findAidenLatestCheckpointByBotmuxSessionId, findAidenLatestCheckpointBy
 import { findCodexRolloutBySessionId, findCodexSessionIdByBotmuxSessionId } from '../src/services/codex-transcript.js';
 import { findTraexRolloutBySessionId, findTraexSessionIdByBotmuxSessionId } from '../src/services/traex-transcript.js';
 import { findPiTranscriptBySessionId } from '../src/services/pi-transcript.js';
+import { DEFAULT_USD_CNY, type ResolvedModelPricing } from '../src/services/model-pricing.js';
 import {
   getSessionJsonlPath,
   getSessionCost,
@@ -1660,5 +1661,107 @@ describe('usage recovery checkpoints', () => {
     } finally {
       vi.mocked(statSync).mockImplementation(defaultStat);
     }
+  });
+});
+
+describe('getSessionUsageSnapshot costCny pricing', () => {
+  const pricing: ResolvedModelPricing = { usdCny: DEFAULT_USD_CNY };
+  const setupJsonl = (content: string): void => {
+    vi.mocked(existsSync).mockReturnValue(true);
+    vi.mocked(readFileSync).mockReturnValue(content);
+  };
+
+  it('fills costCny on the cumulative Claude totals when pricing is supplied and the model is priced', () => {
+    setupJsonl([
+      assistantLine({ input: 100, output: 50, cacheRead: 10, cacheCreate: 5 }),
+      assistantLine({ input: 200, output: 80, cacheRead: 20, cacheCreate: 0 }),
+    ].join('\n'));
+
+    const snap = getSessionUsageSnapshot({
+      cliId: 'claude-code',
+      sessionId: 's1',
+      cwd: '/tmp',
+      fresh: true,
+      pricing,
+    });
+
+    expect(snap.tokens).toMatchObject({ inputTokens: 300, outputTokens: 130 });
+    expect(snap.costCny).toBeCloseTo(0.0207198, 6);
+  });
+
+  it('omits costCny when no pricing is supplied', () => {
+    setupJsonl(assistantLine({ input: 100, output: 50, cacheRead: 10, cacheCreate: 5 }));
+
+    const snap = getSessionUsageSnapshot({
+      cliId: 'claude-code',
+      sessionId: 's1',
+      cwd: '/tmp',
+      fresh: true,
+    });
+
+    expect(snap.tokens).not.toBeNull();
+    expect(snap.costCny).toBeUndefined();
+  });
+
+  it('omits costCny when the model is unpriced (fail-closed, no guess)', () => {
+    setupJsonl(assistantLine({ input: 100, output: 50, model: 'grok-3' }));
+
+    const snap = getSessionUsageSnapshot({
+      cliId: 'claude-code',
+      sessionId: 's1',
+      cwd: '/tmp',
+      fresh: true,
+      pricing,
+    });
+
+    expect(snap.tokens).toMatchObject({ model: 'grok-3' });
+    expect(snap.costCny).toBeUndefined();
+  });
+
+  it('omits costCny when the transcript has no usage', () => {
+    setupJsonl(userLine('hi'));
+
+    const snap = getSessionUsageSnapshot({
+      cliId: 'claude-code',
+      sessionId: 's1',
+      cwd: '/tmp',
+      fresh: true,
+      pricing,
+    });
+
+    expect(snap.tokens).toBeNull();
+    expect(snap.costCny).toBeUndefined();
+  });
+
+  it('prices the cumulative Codex token_count snapshot under the resolved model', () => {
+    vi.mocked(findCodexSessionIdByBotmuxSessionId).mockReturnValue('codex-sid');
+    vi.mocked(findCodexRolloutBySessionId).mockReturnValue('/home/testuser/.codex/sessions/rollout-codex-sid.jsonl');
+    setupJsonl([
+      JSON.stringify({ type: 'turn_context', payload: { model: 'gpt-5.1-codex' } }),
+      JSON.stringify({
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          info: {
+            total_token_usage: { input_tokens: 100, cached_input_tokens: 40, output_tokens: 20 },
+          },
+        },
+      }),
+    ].join('\n'));
+
+    const snap = getSessionUsageSnapshot({
+      cliId: 'codex',
+      sessionId: 'botmux-sid',
+      fresh: true,
+      pricing,
+    });
+
+    expect(snap.tokens).toMatchObject({
+      inputTokens: 60,
+      outputTokens: 20,
+      cacheReadTokens: 40,
+      model: 'gpt-5.1-codex',
+    });
+    expect(snap.costCny).toBeCloseTo(0.003168, 6);
   });
 });

@@ -3,11 +3,17 @@ import { randomUUID } from 'node:crypto';
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
-import { spawnNodeTsScript, tsRunnerPrefix } from './helpers/ts-runner.js';
+import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { tsRunnerPrefix } from './helpers/ts-runner.js';
+import { useWorkerTestModulesCleanup, workerTestModules } from './helpers/worker-test-modules.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 import { extractAntigravityErrorComposerKey } from '../src/adapters/cli/antigravity.js';
 import { detectCliUsageLimit } from '../src/utils/cli-usage-limit.js';
+
+beforeAll(() => {
+  workerTestModules();
+}, 120_000);
+useWorkerTestModulesCleanup();
 
 const children = new Set<ChildProcess>();
 const cliPidFiles = new Set<string>();
@@ -190,11 +196,12 @@ process.stdin.on('data', chunk => {
         fs.appendFileSync(fullTranscript, JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE',
           content: '<USER_REQUEST>\\n' + marker + '\\n</USER_REQUEST>\\n<ADDITIONAL_METADATA>\\nnow\\n</ADDITIONAL_METADATA>' }) + '\\n');
       }, marker === 'FOLLOWUP_UNIQUE_MARKER' ? ${opts.followupTranscriptLagMs ?? opts.transcriptLagMs ?? 0} : ${opts.transcriptLagMs ?? 0});
-    }, marker === 'FOLLOWUP_UNIQUE_MARKER' && ${opts.followupDelayMs ?? -1} >= 0 ? ${opts.followupDelayMs ?? -1} : delayed ? 9_000 : 0);
+    }, marker === 'FOLLOWUP_UNIQUE_MARKER' && ${opts.followupDelayMs ?? -1} >= 0 ? ${opts.followupDelayMs ?? -1} : delayed ? 2_900 : 0);
     if (foregroundTool) continue; // Keep the same composer on screen while the tool runs.
-    // Force several idle edges before the delayed receipt appears. Re-enqueueing
-    // the activation on a false submit result used to paste the whole input again.
-    for (const ms of [1_000, 4_000, 7_000]) {
+    // Force several real quiescence idle edges (>500ms apart, past 600ms spinner
+    // guard) before the delayed receipt lands at 2.9s. Re-enqueueing the
+    // activation on a false submit result used to paste the whole input again.
+    for (const ms of [200, 1_100, 2_000]) {
       setTimeout(() => process.stdout.write('\\x1b[2J\\x1b[H' + ready + '\\n'), ms);
     }
   }
@@ -204,7 +211,8 @@ setInterval(() => {}, 1_000);
   chmodSync(fakeCli, 0o755);
   const messages: WorkerToDaemon[] = [];
   const logs: string[] = [];
-  const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
+  const modules = workerTestModules();
+  const child = modules.spawn(modules.path('worker.ts'), [], {
     cwd: resolve('.'),
     env: {
       ...process.env,
@@ -213,6 +221,11 @@ setInterval(() => {}, 1_000);
       SESSION_DATA_DIR: dataDir,
       BOTMUX_SESSION_ID: sessionId,
       BOTMUX_TIME_SCALE: '0.05',
+      BOTMUX_TEST_SUBMIT_DEFERRED_RECHECK_MS: '3500',
+      BOTMUX_TEST_IDLE_QUIESCENCE_MS: '500',
+      BOTMUX_TEST_IDLE_SPINNER_GUARD_MS: '600',
+      BOTMUX_TEST_IDLE_PROBE_INTERVAL_MS: '800',
+      BOTMUX_TEST_SCREEN_UPDATE_INTERVAL_MS: '500',
       LARK_APP_ID: 'app_test',
       LARK_APP_SECRET: 'secret',
     },
@@ -287,8 +300,9 @@ describe('worker delayed activation and interrupted Antigravity delivery', () =>
     worker.child.send({ type: 'message', content: 'FOLLOWUP_UNIQUE_MARKER', turnId: 'om_tool' } satisfies DaemonToWorker);
     const frames = () => worker.messages.slice(start);
     await waitFor(() => frames().some(m => m.type === 'turn_input_committed' && m.turnId === 'om_tool'), worker.logs, 15_000);
-    // Hold the fake CLI at the type-ahead composer through two 3.5s probe intervals.
-    await new Promise(resolve => setTimeout(resolve, 7_500));
+    // Hold the fake CLI at the type-ahead composer past the 600ms spinner guard
+    // and two 800ms probe intervals.
+    await new Promise(resolve => setTimeout(resolve, 2_500));
     expect(frames().some(m => m.type === 'prompt_ready')).toBe(false);
 
     appendFileSync(worker.transcript, JSON.stringify({ type: 'PLANNER_RESPONSE', content: 'Finished.' }) + '\n');
@@ -314,8 +328,8 @@ describe('worker delayed activation and interrupted Antigravity delivery', () =>
   }, 60_000);
 
   it('acknowledges native consumption of a follow-up whose receipt only the deferred recheck sees', async () => {
-    // History lands before the 20s recheck; agy feeds the input only after it.
-    const worker = startWorker('prompt', 'antigravity', { ownTranscript: true, followupDelayMs: 600, followupTranscriptLagMs: 22_000 });
+    // History lands before the 3.5s recheck; agy feeds the input only after it.
+    const worker = startWorker('prompt', 'antigravity', { ownTranscript: true, followupDelayMs: 600, followupTranscriptLagMs: 4_500 });
     await waitFor(() => consumedReceipts(worker.messages).some(m => m.type === 'native_input_consumed' && m.turnId === 'om_initial'),
       worker.logs, 30_000);
     await waitFor(() => worker.messages.some(m => m.type === 'prompt_ready'), worker.logs, 20_000);
@@ -341,7 +355,7 @@ describe('worker delayed activation and interrupted Antigravity delivery', () =>
     const worker = startWorker('prompt', 'antigravity');
     await waitFor(() => worker.messages.some(m => m.type === 'queued_activation_submitted'), worker.logs, 30_000);
     // Outlast the in-band transcript poll.
-    await new Promise(resolve => setTimeout(resolve, 2_000));
+    await new Promise(resolve => setTimeout(resolve, 1_000));
     expect(consumedReceipts(worker.messages)).toEqual([]);
   }, 45_000);
 
@@ -356,8 +370,8 @@ describe('worker delayed activation and interrupted Antigravity delivery', () =>
   }, 60_000);
 
   it('keeps watching when the activation observer settles on history before USER_INPUT', async () => {
-    const worker = startWorker('delayed', 'antigravity', { ownTranscript: true, transcriptLagMs: 22_000 });
-    // The 20s activation observer sees history, but agy feeds the input at ~31s.
+    const worker = startWorker('delayed', 'antigravity', { ownTranscript: true, transcriptLagMs: 3_500 });
+    // The 3.5s activation observer sees history from 2.9s, while agy feeds USER_INPUT at ~6.4s.
     await waitFor(() => worker.messages.some(m => m.type === 'queued_activation_submitted'), worker.logs, 40_000);
     expect(consumedReceipts(worker.messages)).toEqual([]);
     await waitFor(() => consumedReceipts(worker.messages).length > 0, worker.logs, 20_000);
@@ -370,7 +384,7 @@ describe('worker delayed activation and interrupted Antigravity delivery', () =>
   it.each(['antigravity', 'traex'] as const)('%s writes a slow activation once and acknowledges its deferred receipt', async cliId => {
     const worker = startWorker('delayed', cliId);
     await waitFor(() => worker.input().includes('ACTIVATION_UNIQUE_MARKER'), worker.logs, 30_000);
-    await new Promise(resolve => setTimeout(resolve, 10_000));
+    await new Promise(resolve => setTimeout(resolve, 3_100));
     expect(worker.input().match(/ACTIVATION_UNIQUE_MARKER/g)).toHaveLength(1);
     await waitFor(() => worker.messages.some(m => m.type === 'queued_activation_submitted'), worker.logs, 20_000);
     expect(worker.messages.filter(m => m.type === 'queued_activation_submitted')).toEqual([{
