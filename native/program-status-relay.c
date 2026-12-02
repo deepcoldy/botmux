@@ -428,7 +428,10 @@ int main(int argc, char **argv) {
             {master_events ? master : -1, master_events, 0},
         };
         int ms = -1;
-        int64_t deadlines[] = { held_until, child_exited ? drain_until : kill_at, child_exited ? 0 : abort_at };
+        // Keep an expired hold for scan() to force forwarding when the pane
+        // next has room, but only a future hold can wake poll().
+        int64_t probe_deadline = !pane_gone && held_until > now ? held_until : 0;
+        int64_t deadlines[] = { probe_deadline, child_exited ? drain_until : kill_at, child_exited ? 0 : abort_at };
         for (size_t i = 0; i < sizeof deadlines / sizeof deadlines[0]; ++i) {
             if (!deadlines[i]) continue;
             int64_t remaining = deadlines[i] - now;
