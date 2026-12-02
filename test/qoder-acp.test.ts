@@ -64,6 +64,7 @@ let nextServerReqId = 1000;
 const sessions = new Map();
 const pendingReverse = new Map();
 const activePrompts = new Map();
+let releaseDeferredControl;
 
 function buildConfigOptions(sess) {
   const spec = MODELS[sess.model] ?? MODELS['qoder-pro'];
@@ -177,7 +178,12 @@ rl.on('line', (line) => {
 
   if (method === 'session/resume') {
     const sess = ensureSession(params.sessionId, params.cwd);
-    send({ id, result: buildSessionEnvelope(sess) });
+    const completeResume = () => send({ id, result: buildSessionEnvelope(sess) });
+    if (scenario === 'defer-resume') {
+      releaseDeferredControl = completeResume;
+      return;
+    }
+    completeResume();
     return;
   }
 
@@ -198,19 +204,31 @@ rl.on('line', (line) => {
   }
 
   if (method === 'session/fork') {
-    const base = sessions.get(params.sessionId);
-    if (!base) {
-      send({ id, error: { code: -32602, message: 'session not found' } });
+    const completeFork = () => {
+      const base = sessions.get(params.sessionId);
+      if (!base) {
+        send({ id, error: { code: -32602, message: 'session not found' } });
+        return;
+      }
+      const forkedId = 'qoder-fork-' + (nextSessionNum++);
+      const forked = { ...base, id: forkedId, cwd: params.cwd ?? base.cwd };
+      sessions.set(forkedId, forked);
+      send({ id, result: buildSessionEnvelope(forked) });
+    };
+    if (scenario === 'defer-fork') {
+      releaseDeferredControl = completeFork;
       return;
     }
-    const forkedId = 'qoder-fork-' + (nextSessionNum++);
-    const forked = { ...base, id: forkedId, cwd: params.cwd ?? base.cwd };
-    sessions.set(forkedId, forked);
-    send({ id, result: buildSessionEnvelope(forked) });
+    completeFork();
     return;
   }
 
   if (method === 'session/list') {
+    if (releaseDeferredControl) {
+      const completeFork = releaseDeferredControl;
+      releaseDeferredControl = undefined;
+      completeFork();
+    }
     const list = [...sessions.values()]
       .filter(s => !s.deleted && (!params.cwd || s.cwd === params.cwd))
       .map(s => ({ sessionId: s.id, cwd: s.cwd, title: 'Session ' + s.id }));
@@ -921,6 +939,237 @@ describe('QoderAcpSession protocol & lifecycle', () => {
       expect(multiRes.content).toBe('final reply');
     } finally {
       await session.close(true);
+    }
+  });
+
+  it('holds the busy gate until an in-flight session mutation has fully settled', async () => {
+    const f = createFixture({ QODER_TEST_SCENARIO: 'defer-fork' });
+    const session = new QoderAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      idleTimeoutMs: 60_000,
+    });
+
+    try {
+      await session.open();
+      const forkOutcome = session.fork({ switchToFork: true }).then(
+        result => ({ result, error: undefined as string | undefined }),
+        error => ({ result: undefined, error: error instanceof Error ? error.message : String(error) }),
+      );
+      await waitFor(() => f.readLog().some(e => e.message?.method === 'session/fork'));
+
+      const attempts: Array<[string, string]> = [];
+      const operations: Array<[string, () => Promise<unknown>]> = [
+        ['runTurn', () => session.runTurn({ content: 'during-fork' })],
+        ['setMode', () => session.setMode('yolo')],
+        ['resumeSession', () => session.resumeSession('another-session')],
+      ];
+      for (const [name, operation] of operations) {
+        try {
+          await operation();
+          attempts.push([name, 'resolved']);
+        } catch (error) {
+          attempts.push([name, error instanceof Error ? error.message : String(error)]);
+        }
+      }
+
+      // A read-only list request releases the fixture's deliberately held fork response.
+      await session.listSessions();
+      const outcome = await forkOutcome;
+      expect(attempts).toEqual(operations.map(([name]) => [name, 'qoder_acp_busy']));
+      expect(outcome.error).toBeUndefined();
+      expect(outcome.result?.sessionId).toBe('qoder-fork-2');
+      expect(session.sessionId).toBe('qoder-fork-2');
+
+      const afterFork = await session.runTurn({ content: 'after-fork' });
+      expect(afterFork.sessionId).toBe('qoder-fork-2');
+      expect(afterFork.content).toContain('echo:after-fork');
+    } finally {
+      await session.close(false);
+    }
+  });
+
+  it('holds the same busy gate for an in-flight resume before allowing another operation', async () => {
+    const f = createFixture({ QODER_TEST_SCENARIO: 'defer-resume' });
+    const session = new QoderAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      idleTimeoutMs: 60_000,
+    });
+
+    try {
+      await session.open();
+      const resumeOutcome = session.resumeSession('deferred-target').then(
+        result => ({ result, error: undefined as string | undefined }),
+        error => ({ result: undefined, error: error instanceof Error ? error.message : String(error) }),
+      );
+      await waitFor(() => f.readLog().some(e => e.message?.method === 'session/resume'));
+
+      const attempts: Array<[string, string]> = [];
+      const operations: Array<[string, () => Promise<unknown>]> = [
+        ['runTurn', () => session.runTurn({ content: 'during-resume' })],
+        ['setModel', () => session.setModel('qoder-fast')],
+        ['fork', () => session.fork({ switchToFork: true })],
+      ];
+      for (const [name, operation] of operations) {
+        try {
+          await operation();
+          attempts.push([name, 'resolved']);
+        } catch (error) {
+          attempts.push([name, error instanceof Error ? error.message : String(error)]);
+        }
+      }
+
+      await session.listSessions();
+      const outcome = await resumeOutcome;
+      expect(attempts).toEqual(operations.map(([name]) => [name, 'qoder_acp_busy']));
+      expect(outcome.error).toBeUndefined();
+      expect(outcome.result?.sessionId).toBe('deferred-target');
+      expect(session.sessionId).toBe('deferred-target');
+
+      const afterResume = await session.runTurn({ content: 'after-resume' });
+      expect(afterResume.sessionId).toBe('deferred-target');
+      expect(afterResume.content).toContain('echo:after-resume');
+    } finally {
+      await session.close(false);
+    }
+  });
+
+  it('tears down an aborted session mutation so its late response cannot corrupt the next turn', async () => {
+    const f = createFixture({ QODER_TEST_SCENARIO: 'defer-fork' });
+    const session = new QoderAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      idleTimeoutMs: 60_000,
+    });
+    let notifyInputStarted!: () => void;
+    const inputStarted = new Promise<void>(resolve => { notifyInputStarted = resolve; });
+    let releaseInput!: () => void;
+    const inputGate = new Promise<void>(resolve => { releaseInput = resolve; });
+
+    try {
+      await session.open();
+      const controller = new AbortController();
+      const forkOutcome = session.fork({ switchToFork: true }, controller.signal).then(
+        result => ({ result, error: undefined as string | undefined }),
+        error => ({ result: undefined, error: error instanceof Error ? error.message : String(error) }),
+      );
+      await waitFor(() => f.readLog().some(e => e.message?.method === 'session/fork'));
+      controller.abort();
+      const aborted = await forkOutcome;
+      expect(aborted.error).toBe('qoder_acp_aborted');
+
+      const turnOutcome = session.runTurn({
+        content: 'ask-permission',
+        onUserInput: async () => {
+          notifyInputStarted();
+          await inputGate;
+          return { outcome: { outcome: 'selected', optionId: 'proceed_once' } };
+        },
+      }).then(
+        result => ({ result, error: undefined as string | undefined }),
+        error => ({ result: undefined, error: error instanceof Error ? error.message : String(error) }),
+      );
+      await inputStarted;
+
+      // If the aborted fork is still alive, this releases its response into the new turn.
+      await session.listSessions();
+      releaseInput();
+      const outcome = await turnOutcome;
+      expect(outcome.error).toBeUndefined();
+      expect(outcome.result).toMatchObject({ sessionId: 'qoder-sess-1', stopReason: 'end_turn' });
+      expect(session.sessionId).toBe('qoder-sess-1');
+      expect(f.readLog().filter(e => e.type === 'spawn')).toHaveLength(2);
+    } finally {
+      releaseInput();
+      await session.close(false);
+    }
+  });
+
+  it('rejects session mutations during an active turn without disturbing the turn or its connection', async () => {
+    const f = createFixture();
+    const session = new QoderAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      idleTimeoutMs: 60_000,
+    });
+    let notifyInputStarted!: () => void;
+    const inputStarted = new Promise<void>(resolve => { notifyInputStarted = resolve; });
+    let releaseInput!: () => void;
+    const inputGate = new Promise<void>(resolve => { releaseInput = resolve; });
+
+    try {
+      const turnOutcome = session.runTurn({
+        content: 'ask-permission',
+        onUserInput: async () => {
+          notifyInputStarted();
+          await inputGate;
+          return { outcome: { outcome: 'selected', optionId: 'proceed_once' } };
+        },
+      }).then(
+        result => ({ result, error: undefined as string | undefined }),
+        error => ({ result: undefined, error: error instanceof Error ? error.message : String(error) }),
+      );
+      await inputStarted;
+
+      const attempts: Array<[string, string]> = [];
+      const operations: Array<[string, () => Promise<unknown>]> = [
+        ['setMode', () => session.setMode('yolo')],
+        ['setModel', () => session.setModel('qoder-fast')],
+        ['setConfigOption', () => session.setConfigOption('reasoning_effort', 'high')],
+        ['closeSession', () => session.closeSession()],
+        ['deleteSession', () => session.deleteSession('another-session')],
+        ['fork', () => session.fork({ switchToFork: true })],
+        ['forkWithoutSwitch', () => session.fork()],
+        ['resumeSession', () => session.resumeSession('another-session')],
+        ['loadSession', () => session.loadSession('another-session')],
+        ['runTurn', () => session.runTurn({ content: 'concurrent-turn' })],
+      ];
+      for (const [name, operation] of operations) {
+        try {
+          await operation();
+          attempts.push([name, 'resolved']);
+        } catch (error) {
+          attempts.push([name, error instanceof Error ? error.message : String(error)]);
+        }
+      }
+
+      releaseInput();
+      const outcome = await turnOutcome;
+      expect(outcome.error).toBeUndefined();
+      expect(attempts).toEqual(operations.map(([name]) => [name, 'qoder_acp_busy']));
+      expect(outcome.result).toMatchObject({
+        sessionId: 'qoder-sess-1',
+        stopReason: 'end_turn',
+        content: 'perm:{"outcome":{"outcome":"selected","optionId":"proceed_once"}}',
+      });
+      expect(session.sessionId).toBe('qoder-sess-1');
+      expect(session.getState()).toMatchObject({
+        currentModeId: 'default',
+        currentModelId: 'qoder-pro',
+        currentReasoningEffort: 'medium',
+      });
+
+      const entries = f.readLog();
+      expect(entries.filter(e => e.type === 'spawn')).toHaveLength(1);
+      const mutationMethods = new Set([
+        'session/set_mode',
+        'session/set_model',
+        'session/set_config_option',
+        'session/close',
+        'session/delete',
+        'session/fork',
+        'session/resume',
+        'session/load',
+      ]);
+      expect(entries.filter(e => mutationMethods.has(e.message?.method))).toEqual([]);
+    } finally {
+      releaseInput();
+      await session.close(false);
     }
   });
 
