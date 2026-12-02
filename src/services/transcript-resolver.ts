@@ -20,7 +20,11 @@ import { findKimiWireBySessionId, findKimiWireForBotmuxSession, kimiSessionIndex
 import { isKimiSessionId } from '../adapters/cli/kimi-session.js';
 import { minimaxDataDirForBot } from './minimax-paths.js';
 import { atomcodeDataDir } from './atomcode-models.js';
-import { findAtomcodeSessionIndexPath, normalizeAtomcodeNativeSessionId } from './atomcode-usage.js';
+import {
+  __resetAtomcodeUsageCacheForTest,
+  findAtomcodeSessionIndexPath,
+  normalizeAtomcodeNativeSessionId,
+} from './atomcode-usage.js';
 import { getBot } from '../bot-registry.js';
 import { botOneShotEnv, resolveSessionEnv } from '../core/session-env-resolve.js';
 import { botInjectedEnv, buildSessionChildEnv } from '../core/env-policy.js';
@@ -130,6 +134,7 @@ const CODEX_PATH_HIT_TTL_MS = 5_000;
 
 export function __resetTranscriptResolverCacheForTest(): void {
   sessionPathCache.clear();
+  __resetAtomcodeUsageCacheForTest();
 }
 
 /** Memoize a transcript-path lookup. `hitTtlMs === null` means a found path
@@ -505,10 +510,12 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
       // symlink swap on `sessions/` or `<bucket>/` refreshes instead of pinning.
       const validMtime = (candidate: string | null) => noFollowRegularFileMtime(sessionsRoot, candidate);
       let path = cachedTranscriptPathLookup(key, null, lookup, { retryMiss: q.fresh, refreshHit: q.fresh });
-      if (path && validMtime(path) === null) {
+      let mtime = validMtime(path);
+      if (path && mtime === null) {
         path = cachedTranscriptPathLookup(key, null, lookup, { refreshHit: true, retryMiss: true });
+        mtime = validMtime(path);
       }
-      return validMtime(path) === null ? null : { path: path!, kind: 'atomcode' };
+      return mtime === null ? null : { path: path!, kind: 'atomcode' };
     }
     case 'claude-code': {
       // A session launched on a config profile (`cliConfigDir`, frozen on the

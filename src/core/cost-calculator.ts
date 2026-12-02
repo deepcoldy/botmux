@@ -28,7 +28,7 @@ import { readAntigravityTokenUsage } from '../services/antigravity-usage.js';
 import { readZcodeUsage } from '../services/zcode-usage.js';
 import { readZcodeSessionMarker, zcodeSessionDbPath } from '../services/zcode-session.js';
 import { readMinimaxUsage } from '../services/minimax-usage.js';
-import { readAtomcodeUsage } from '../services/atomcode-usage.js';
+import { readAtomcodeUsageWithMtime } from '../services/atomcode-usage.js';
 import { readCursorUsage } from '../services/cursor-usage.js';
 import { readKimiModelContextWindow } from '../services/kimi-transcript.js';
 import { cursorConfigDirForBot } from '../services/cursor-paths.js';
@@ -1757,11 +1757,13 @@ function observeContext(q: SessionTokenUsageQuery, read: UsageReadResult): Sessi
 function readAtomcodeSessionUsage(q: SessionTokenUsageQuery): {
   snapshot: SessionUsageSnapshot;
   transcriptPath?: string;
+  measuredAtMs?: number;
 } {
   const resolved = resolveSessionTranscriptPath(q);
-  const snapshot = resolved && q.cliSessionId
-    ? readAtomcodeUsage(resolved.path, q.cliSessionId, q.fresh)
+  const result = resolved && q.cliSessionId
+    ? readAtomcodeUsageWithMtime(resolved.path, q.cliSessionId, q.fresh)
     : null;
+  const snapshot = result?.snapshot ?? null;
   const costCny = snapshot?.tokens ? estimateCostCny(snapshot.tokens, q.pricing) : null;
   return {
     snapshot: {
@@ -1769,6 +1771,9 @@ function readAtomcodeSessionUsage(q: SessionTokenUsageQuery): {
       ...(costCny !== null && Number.isFinite(costCny) ? { costCny } : {}),
     },
     ...(resolved ? { transcriptPath: resolved.path } : {}),
+    ...(result?.mtimeMs !== null && result?.mtimeMs !== undefined && Number.isFinite(result.mtimeMs) && result.mtimeMs > 0
+      ? { measuredAtMs: result.mtimeMs }
+      : {}),
   };
 }
 
@@ -1797,17 +1802,12 @@ export function getSessionUsageWithContext(q: SessionTokenUsageQuery): {
   contextObservation?: SessionContextObservation;
 } {
   if (q.cliId === 'atomcode') {
-    const { snapshot, transcriptPath } = readAtomcodeSessionUsage(q);
+    const { snapshot, measuredAtMs } = readAtomcodeSessionUsage(q);
     let contextObservation: SessionContextObservation | undefined;
-    if (transcriptPath && snapshot.context && snapshot.context.usedTokens > 0) {
-      try {
-        const measuredAtMs = statSync(transcriptPath).mtimeMs;
-        if (Number.isFinite(measuredAtMs) && measuredAtMs > 0) {
-          contextObservation = {
-            measuredAtMs: Math.round(measuredAtMs), compactions: null, source: 'atomcode-index',
-          };
-        }
-      } catch { /* The file may have rotated after the read; omit unproven context. */ }
+    if (measuredAtMs !== undefined && snapshot.context && snapshot.context.usedTokens > 0) {
+      contextObservation = {
+        measuredAtMs: Math.round(measuredAtMs), compactions: null, source: 'atomcode-index',
+      };
     }
     return { snapshot, ...(contextObservation ? { contextObservation } : {}) };
   }

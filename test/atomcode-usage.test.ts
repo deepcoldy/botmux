@@ -877,4 +877,187 @@ describe('AtomCode native session usage and context accounting', () => {
     expect(readAtomcodeUsage(v2Path, WIRE_ID, true)).toBeNull();
     expect(getSessionUsageSnapshot(query()).tokens?.in).toBe(500);
   });
+
+  it('skips re-parsing unchanged .index files on fresh reads outside the racy-stat window and skips directory rescans', () => {
+    // Seed 20 project buckets so a rescan would be obvious.
+    for (let i = 0; i < 20; i++) {
+      mkdirSync(join(root, 'sessions', `proj-bucket-${String(i).padStart(2, '0')}`), { recursive: true });
+    }
+    const indexPath = writeIndex({
+      v: 1,
+      id: NATIVE_ID,
+      working_dir: '/tmp/atomcode-proj',
+      turn_stats: [
+        { turn_id: 1, used_tokens: 400, ctx_window: 10000, model_usage: [{ provider_id: 'p', model_id: 'm1', tokens: { input: 400, output: 20, cached_input: 0 } }] },
+      ],
+    }, { bucket: 'proj-bucket-07' });
+    // Backdate mtime outside the 50ms racy window; ctime is still recent until we advance fake clock.
+    const oldTime = new Date(Date.now() - 10_000);
+    utimesSync(indexPath, oldTime, oldTime);
+    utimesSync(join(root, 'sessions'), oldTime, oldTime);
+
+    vi.useFakeTimers();
+    try {
+      // Advance Date.now() 5s ahead of real ctime so both file and sessions dir are non-racy.
+      vi.advanceTimersByTime(5_000);
+
+      const parseSpy = vi.spyOn(JSON, 'parse');
+      const indexParseCount = () => parseSpy.mock.calls.filter(
+        ([arg]) => typeof arg === 'string' && arg.includes(NATIVE_ID),
+      ).length;
+      // Cold call #1: scans sessions/ once, parses .index once.
+      expect(getSessionUsageSnapshot(query()).tokens?.in).toBe(400);
+      expect(indexParseCount()).toBe(1);
+
+      // Next 5 fresh:true calls on the unchanged file must trigger ZERO .index JSON.parse calls!
+      for (let i = 0; i < 5; i++) {
+        const res = getSessionUsageWithContext(query());
+        expect(res.snapshot.tokens?.in).toBe(400);
+        expect(res.contextObservation?.measuredAtMs).toBe(Math.round(statSync(indexPath).mtimeMs));
+      }
+      expect(indexParseCount()).toBe(1);
+      parseSpy.mockRestore();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('skips JSON.parse during same-ms turn-end bursts via racy-stat digest while still catching same-size in-place overwrites', () => {
+    const writeTokens = (input: number) => writeIndex({
+      v: 1,
+      id: NATIVE_ID,
+      working_dir: '/tmp/atomcode-proj',
+      turn_stats: [
+        { turn_id: 1, used_tokens: input, ctx_window: 10000, model_usage: [{ provider_id: 'p', model_id: 'm1', tokens: { input, output: 10, cached_input: 0 } }] },
+      ],
+    });
+    writeTokens(10);
+
+    const parseSpy = vi.spyOn(JSON, 'parse');
+    const indexParseCount = () => parseSpy.mock.calls.filter(
+      ([arg]) => typeof arg === 'string' && arg.includes(NATIVE_ID),
+    ).length;
+    // Call 1 (inside 50ms racy window): parses once and records SHA-256 digest.
+    expect(getSessionTokenUsage(query(), true)?.inputTokens).toBe(10);
+    expect(indexParseCount()).toBe(1);
+
+    // Calls 2-4 back-to-back within the same millisecond: digest matches → ZERO extra JSON.parse!
+    expect(getSessionUsageSnapshot(query()).tokens?.inputTokens).toBe(10);
+    expect(getSessionUsageWithContext(query()).snapshot.tokens?.inputTokens).toBe(10);
+    expect(getSessionTokenUsage(query(), true)?.inputTokens).toBe(10);
+    expect(indexParseCount()).toBe(1);
+
+    // Same-millisecond, same-byte-size in-place overwrite (10 → 20): digest differs → immediately re-parsed!
+    writeTokens(20);
+    expect(getSessionUsageSnapshot(query()).tokens?.inputTokens).toBe(20);
+    expect(indexParseCount()).toBe(2);
+    parseSpy.mockRestore();
+  });
+
+  it('parses each duplicate bucket at most once instead of 2M+1 times and reuses cache for subsequent fresh reads', () => {
+    const a = writeIndex({
+      v: 1,
+      id: NATIVE_ID,
+      working_dir: '/tmp/atomcode-proj',
+      turn_stats: [
+        { turn_id: 1, used_tokens: 100, ctx_window: 10000, model_usage: [{ provider_id: 'p', model_id: 'm1', tokens: { input: 100, output: 10, cached_input: 0 } }] },
+      ],
+    }, { bucket: 'aaaaaaaaaaaaaaaa' });
+    const b = writeIndex({
+      v: 1,
+      id: NATIVE_ID,
+      working_dir: '/tmp/atomcode-proj',
+      turn_stats: [
+        { turn_id: 1, used_tokens: 300, ctx_window: 10000, model_usage: [{ provider_id: 'p', model_id: 'm2', tokens: { input: 300, output: 30, cached_input: 0 } }] },
+      ],
+    }, { bucket: 'bbbbbbbbbbbbbbbb' });
+    const oldTime = new Date(Date.now() - 10_000);
+    utimesSync(a, oldTime, oldTime);
+    utimesSync(b, oldTime, oldTime);
+    utimesSync(join(root, 'sessions'), oldTime, oldTime);
+
+    vi.useFakeTimers();
+    try {
+      vi.advanceTimersByTime(5_000);
+      const parseSpy = vi.spyOn(JSON, 'parse');
+      const indexParseCount = () => parseSpy.mock.calls.filter(
+        ([arg]) => typeof arg === 'string' && arg.includes(NATIVE_ID),
+      ).length;
+      // Cold query with 2 duplicate buckets: previously 5 parses (2M+1), now at most 2 (1 per candidate)!
+      expect(getSessionUsageSnapshot(query()).tokens?.in).toBe(300);
+      expect(indexParseCount()).toBe(2);
+
+      // Warm fresh:true queries with unchanged duplicates: 0 additional parses!
+      expect(getSessionUsageSnapshot(query()).tokens?.in).toBe(300);
+      expect(getSessionUsageWithContext(query()).snapshot.tokens?.in).toBe(300);
+      expect(indexParseCount()).toBe(2);
+      parseSpy.mockRestore();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('detects a duplicate written into an already-existing sibling bucket on fresh reads', () => {
+    const bucketA = join(root, 'sessions', 'existing-bucket-a');
+    const bucketB = join(root, 'sessions', 'existing-bucket-b');
+    mkdirSync(bucketA, { recursive: true });
+    mkdirSync(bucketB, { recursive: true });
+    const oldTime = new Date(Date.now() - 10_000);
+    utimesSync(join(root, 'sessions'), oldTime, oldTime);
+
+    const pathA = writeIndex({
+      v: 1,
+      id: NATIVE_ID,
+      working_dir: '/tmp/atomcode-proj',
+      turn_stats: [
+        { turn_id: 1, used_tokens: 100, ctx_window: 10000, model_usage: [{ provider_id: 'p', model_id: 'm1', tokens: { input: 100, output: 10, cached_input: 0 } }] },
+      ],
+    }, { bucket: 'existing-bucket-a' });
+    utimesSync(pathA, oldTime, oldTime);
+
+    vi.useFakeTimers();
+    try {
+      vi.advanceTimersByTime(5_000);
+      expect(getSessionUsageSnapshot(query()).tokens?.in).toBe(100);
+      expect(getSessionUsageSnapshot(query()).tokens?.in).toBe(100);
+
+      // Write a higher-water duplicate into already-existing bucketB (sessions/ dir stamp unchanged!).
+      const pathB = writeIndex({
+        v: 1,
+        id: NATIVE_ID,
+        working_dir: '/tmp/atomcode-proj',
+        turn_stats: [
+          { turn_id: 1, used_tokens: 500, ctx_window: 10000, model_usage: [{ provider_id: 'p', model_id: 'm2', tokens: { input: 500, output: 50, cached_input: 0 } }] },
+        ],
+      }, { bucket: 'existing-bucket-b' });
+      expect(findAtomcodeSessionIndexPath(root, WIRE_ID, '/tmp/atomcode-proj')).toBe(pathB);
+      expect(getSessionUsageSnapshot(query()).tokens?.in).toBe(500);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('stays racy-safe when Date.now() lags behind filesystem ctime (clock skew / past fake time)', () => {
+    const writeTokens = (input: number) => writeIndex({
+      v: 1,
+      id: NATIVE_ID,
+      working_dir: '/tmp/atomcode-proj',
+      turn_stats: [
+        { turn_id: 1, used_tokens: input, ctx_window: 10000, model_usage: [{ provider_id: 'p', model_id: 'm1', tokens: { input, output: 10, cached_input: 0 } }] },
+      ],
+    });
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2020-01-01T00:00:00Z'));
+      const indexPath = writeTokens(100);
+      expect(readAtomcodeUsage(indexPath, WIRE_ID, true)?.tokens?.inputTokens).toBe(100);
+
+      // Same-size in-place overwrite while Date.now() is years behind real kernel ctime:
+      // must NOT silently trust stale stat stamp.
+      writeTokens(200);
+      expect(readAtomcodeUsage(indexPath, WIRE_ID, true)?.tokens?.inputTokens).toBe(200);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

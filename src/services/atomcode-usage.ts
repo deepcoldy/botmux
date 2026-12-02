@@ -1,4 +1,15 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync, realpathSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  readSync,
+  realpathSync,
+  type BigIntStats,
+} from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { SessionContextUsage, SessionTokenUsage, SessionUsageSnapshot } from '../core/cost-calculator.js';
 import type { ModelTokenUsage } from './model-token-usage.js';
@@ -11,13 +22,84 @@ const MAX_ATOMCODE_INDEX_BYTES = 4 * 1024 * 1024;
 const MAX_ATOMCODE_TURN_STATS = 100_000;
 const CACHE_TTL_MS = 1_000;
 const CACHE_MAX_ENTRIES = 128;
+const SESSIONS_DIR_CACHE_MAX_ENTRIES = 64;
+/** Classic Git racy-stat guard window: when a file's mtime/ctime is within this
+ *  window of the observation time, coarse filesystem timestamp quanta (1–4 ms on
+ *  Linux jiffies; widened to 1,050 ms when sub-second ns are zero on 1s-quantum
+ *  filesystems like HFS+/ext3/FAT) can mask a same-size in-place overwrite.
+ *  Entries read inside this window store a SHA-256 digest of the raw bytes so
+ *  back-to-back calls skip `JSON.parse` on unchanged bytes while still catching
+ *  same-quantum, same-size mutations immediately. */
+const RACY_STAT_WINDOW_MS = 50;
+const COARSE_FS_RACY_STAT_WINDOW_MS = 1_050;
 const NATIVE_SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
-const usageCache = new Map<string, { at: number; snapshot: SessionUsageSnapshot | null }>();
+interface FileStamp {
+  dev: bigint;
+  ino: bigint;
+  size: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+}
+
+interface DirStamp {
+  dev: bigint;
+  ino: bigint;
+  nlink: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+}
+
+interface AtomcodeCachedUsage {
+  at: number;
+  snapshot: SessionUsageSnapshot | null;
+  mtimeMs: number | null;
+  workingDir: string;
+  validMeta: boolean;
+  stamp: FileStamp | null;
+  racy: boolean;
+  racyDigest?: Buffer;
+}
+
+interface SessionsDirCacheEntry {
+  stamp: DirStamp;
+  racy: boolean;
+  buckets: string[];
+}
+
+const usageCache = new Map<string, AtomcodeCachedUsage>();
+const sessionsDirCache = new Map<string, SessionsDirCacheEntry>();
+
+/** Reset all AtomCode usage/directory caches (intended for tests). */
+export function __resetAtomcodeUsageCacheForTest(): void {
+  usageCache.clear();
+  sessionsDirCache.clear();
+}
 
 const emptySnapshot = (): SessionUsageSnapshot => ({ context: null, tokens: null, turnTokens: null });
-const cloneSnapshot = (snapshot: SessionUsageSnapshot | null): SessionUsageSnapshot | null =>
-  snapshot ? structuredClone(snapshot) : null;
+
+/** Fast deep-clone preserving full caller mutation isolation without the
+ *  serialization overhead of `structuredClone`. */
+function cloneSnapshot(snapshot: SessionUsageSnapshot | null): SessionUsageSnapshot | null {
+  if (!snapshot) return null;
+  const context = snapshot.context ? { ...snapshot.context } : null;
+  const turnTokens = snapshot.turnTokens ? { ...snapshot.turnTokens } : null;
+  const tokens = snapshot.tokens
+    ? {
+        ...snapshot.tokens,
+        ...(snapshot.tokens.models
+          ? { models: snapshot.tokens.models.map(m => ({ ...m })) }
+          : {}),
+      }
+    : null;
+  return {
+    context,
+    tokens,
+    turnTokens,
+    ...(snapshot.costCny !== undefined ? { costCny: snapshot.costCny } : {}),
+  };
+}
+
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
 const isNonNegativeInt = (value: unknown): value is number =>
@@ -45,6 +127,66 @@ export function normalizeAtomcodeNativeSessionId(raw: string | undefined): strin
   return NATIVE_SESSION_ID_RE.test(nativeId) ? nativeId : null;
 }
 
+function fileStampFromBigIntStats(stat: BigIntStats): FileStamp {
+  return {
+    dev: stat.dev,
+    ino: stat.ino,
+    size: stat.size,
+    mtimeNs: stat.mtimeNs,
+    ctimeNs: stat.ctimeNs,
+  };
+}
+
+function fileStampsEqual(a: FileStamp | null, b: FileStamp): boolean {
+  return a !== null
+    && a.dev === b.dev
+    && a.ino === b.ino
+    && a.size === b.size
+    && a.mtimeNs === b.mtimeNs
+    && a.ctimeNs === b.ctimeNs;
+}
+
+function dirStampFromBigIntStats(stat: BigIntStats): DirStamp {
+  return {
+    dev: stat.dev,
+    ino: stat.ino,
+    nlink: stat.nlink,
+    mtimeNs: stat.mtimeNs,
+    ctimeNs: stat.ctimeNs,
+  };
+}
+
+function dirStampsEqual(a: DirStamp, b: DirStamp): boolean {
+  return a.dev === b.dev
+    && a.ino === b.ino
+    && a.nlink === b.nlink
+    && a.mtimeNs === b.mtimeNs
+    && a.ctimeNs === b.ctimeNs;
+}
+
+function isRacyTimestamp(nowMs: number, stat: BigIntStats): boolean {
+  const mtimeMs = Number(stat.mtimeNs) / 1e6;
+  const ctimeMs = Number(stat.ctimeNs) / 1e6;
+  // 1s-granularity filesystems (HFS+, ext3, FAT) report zero sub-second ns;
+  // widen the racy guard window to 1,050 ms there.
+  const coarseSecondFs = (stat.mtimeNs % 1_000_000_000n === 0n)
+    && (stat.ctimeNs % 1_000_000_000n === 0n);
+  const windowMs = coarseSecondFs ? COARSE_FS_RACY_STAT_WINDOW_MS : RACY_STAT_WINDOW_MS;
+  // Never use Math.abs on ctimeMs: userspace cannot forge a future ctime on
+  // POSIX, so ctimeMs > nowMs (backward NTP step, NFS skew, or past fake clock)
+  // produces a negative delta and safely stays racy rather than serving stale data.
+  return Math.abs(nowMs - mtimeMs) < windowMs
+    || (nowMs - ctimeMs) < windowMs;
+}
+
+function lstatBigIntOrNull(path: string): BigIntStats | null {
+  try {
+    return lstatSync(path, { bigint: true });
+  } catch {
+    return null;
+  }
+}
+
 function isRealDirectory(path: string): boolean {
   try {
     return lstatSync(path).isDirectory();
@@ -53,10 +195,56 @@ function isRealDirectory(path: string): boolean {
   }
 }
 
-/** Open and read a regular file strictly bounded to `maxBytes` without following
- *  a leaf symlink (closing TOCTOU swaps) or reading past the byte ceiling under
- *  concurrent writes. */
-function readRegularFileBounded(path: string, maxBytes: number): string | null {
+function setBoundedMap<K, V>(map: Map<K, V>, maxEntries: number, key: K, value: V): void {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= maxEntries) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
+interface BoundedFileRead {
+  buf: Buffer;
+  stamp: FileStamp;
+  mtimeMs: number;
+  racy: boolean;
+}
+
+function finalizeBoundedRead(
+  fd: number,
+  preStat: BigIntStats,
+  expectedBytes: number,
+  buf: Buffer,
+  nowMs: number,
+  maxBytes: number,
+): BoundedFileRead | null {
+  if (buf.length !== expectedBytes) {
+    // File grew or shrank concurrently between fstatSync and readSync:
+    // re-stat the fd so mtimeMs and stamp match the post-read state and keep
+    // racy=true so the next call verifies content instead of trusting a mid-write stat.
+    const postStat = fstatSync(fd, { bigint: true });
+    if (!postStat.isFile() || postStat.size <= 0n || postStat.size > BigInt(maxBytes)) return null;
+    return {
+      buf,
+      stamp: fileStampFromBigIntStats(postStat),
+      mtimeMs: Number(postStat.mtimeNs) / 1e6,
+      racy: true,
+    };
+  }
+  return {
+    buf,
+    stamp: fileStampFromBigIntStats(preStat),
+    mtimeMs: Number(preStat.mtimeNs) / 1e6,
+    racy: isRacyTimestamp(nowMs, preStat),
+  };
+}
+
+/** Open and read a regular file into a single bounded buffer without following
+ *  a leaf symlink (closing TOCTOU swaps) or reading past `maxBytes` under
+ *  concurrent writes. Also validates `sessions/` and `<bucket>/` parents. */
+function readRegularFileBounded(path: string, maxBytes: number, nowMs: number): BoundedFileRead | null {
   let fd: number | undefined;
   try {
     // Reject symlinked bucket/sessions parents under ATOMCODE_HOME while still
@@ -71,21 +259,44 @@ function readRegularFileBounded(path: string, maxBytes: number): string | null {
       path,
       constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
     );
-    const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.size <= 0 || stat.size > maxBytes) return null;
+    const stat = fstatSync(fd, { bigint: true });
+    if (!stat.isFile() || stat.size <= 0n || stat.size > BigInt(maxBytes)) return null;
 
-    const chunks: Buffer[] = [];
+    // Single allocation sized to file + 1 sentinel byte (capped at maxBytes + 1)
+    // to detect concurrent growth past maxBytes without intermediate chunk copies.
+    const expectedBytes = Number(stat.size);
+    const bufSize = Math.min(expectedBytes + 1, maxBytes + 1);
+    const buf = Buffer.allocUnsafe(bufSize);
     let total = 0;
-    const chunkSize = Math.min(stat.size, 64 * 1024);
-    const buf = Buffer.allocUnsafe(chunkSize);
     while (true) {
-      const read = readSync(fd, buf, 0, buf.length, null);
+      const toRead = buf.length - total;
+      if (toRead === 0) {
+        if (total >= maxBytes) {
+          // Probe 1 extra byte to fail closed if file grew past maxBytes.
+          const extra = Buffer.allocUnsafe(1);
+          const more = readSync(fd, extra, 0, 1, null);
+          if (more > 0) return null;
+          break;
+        }
+        // File grew since fstatSync but is still below maxBytes: grow once up to maxBytes + 1.
+        const grown = Buffer.allocUnsafe(maxBytes + 1);
+        buf.copy(grown, 0, 0, total);
+        let grownTotal = total;
+        while (grownTotal < grown.length) {
+          const read = readSync(fd, grown, grownTotal, grown.length - grownTotal, null);
+          if (read <= 0) break;
+          grownTotal += read;
+        }
+        if (grownTotal <= 0 || grownTotal > maxBytes) return null;
+        return finalizeBoundedRead(fd, stat, expectedBytes, grown.subarray(0, grownTotal), nowMs, maxBytes);
+      }
+      const read = readSync(fd, buf, total, toRead, null);
       if (read <= 0) break;
       total += read;
       if (total > maxBytes) return null;
-      chunks.push(Buffer.from(buf.subarray(0, read)));
     }
-    return total > 0 ? Buffer.concat(chunks, total).toString('utf8') : null;
+    if (total <= 0) return null;
+    return finalizeBoundedRead(fd, stat, expectedBytes, buf.subarray(0, total), nowMs, maxBytes);
   } catch {
     return null;
   } finally {
@@ -93,6 +304,10 @@ function readRegularFileBounded(path: string, maxBytes: number): string | null {
       try { closeSync(fd); } catch { /* already closed */ }
     }
   }
+}
+
+function sha256Digest(buf: Buffer): Buffer {
+  return createHash('sha256').update(buf).digest();
 }
 
 function parseJsonObject(raw: string | null): Record<string, unknown> | null {
@@ -148,6 +363,90 @@ function preferAtomcodeDuplicate(
     || (candidate.mtimeMs === best.mtimeMs && candidate.path < best.path);
 }
 
+/** List real (non-symlink) bucket directories under `sessionsRoot`, reusing a
+ *  directory-stamp cache when `sessionsRoot` (`dev/ino/nlink/mtimeNs/ctimeNs`)
+ *  has not changed. On POSIX, adding or removing any bucket subdirectory
+ *  atomically mutates `nlink`. */
+function listSessionBucketsCached(
+  sessionsRoot: string,
+  sessionsStat: BigIntStats,
+  nowMs: number,
+): string[] | null {
+  const stamp = dirStampFromBigIntStats(sessionsStat);
+  const cached = sessionsDirCache.get(sessionsRoot);
+  if (cached && dirStampsEqual(cached.stamp, stamp) && !cached.racy) {
+    setBoundedMap(sessionsDirCache, SESSIONS_DIR_CACHE_MAX_ENTRIES, sessionsRoot, cached);
+    return cached.buckets;
+  }
+
+  let entries;
+  try {
+    entries = readdirSync(sessionsRoot, { withFileTypes: true });
+  } catch {
+    sessionsDirCache.delete(sessionsRoot);
+    return null;
+  }
+
+  const buckets: string[] = [];
+  for (const entry of entries) {
+    // Dirent.isDirectory() returns false for symlinks, blocking bucket escapes.
+    // Skip AtomCode's reserved `harness` journal directory inside `sessions/`.
+    if (!entry.isDirectory()) continue;
+    if (entry.name === '.' || entry.name === '..' || entry.name === 'harness' || /[\\/\0]/.test(entry.name)) {
+      continue;
+    }
+    buckets.push(entry.name);
+  }
+  setBoundedMap(sessionsDirCache, SESSIONS_DIR_CACHE_MAX_ENTRIES, sessionsRoot, {
+    stamp,
+    racy: isRacyTimestamp(nowMs, sessionsStat),
+    buckets,
+  });
+  return buckets;
+}
+
+function buildTargetCwdSet(cwd: string | undefined): Set<string> {
+  const targetCwds = new Set<string>();
+  if (cwd?.trim()) {
+    targetCwds.add(normalizePath(cwd.trim()));
+    try { targetCwds.add(normalizePath(realpathSync(cwd.trim()))); } catch { /* unresolvable cwd */ }
+  }
+  return targetCwds;
+}
+
+function workingDirMatchesTargets(workingDir: string, targetCwds: Set<string>): boolean {
+  if (!workingDir || targetCwds.size === 0) return false;
+  if (targetCwds.has(workingDir)) return true;
+  try {
+    return targetCwds.has(normalizePath(realpathSync(workingDir)));
+  } catch {
+    return false;
+  }
+}
+
+function disambiguateCandidates(
+  candidates: Array<{ path: string; mtimeMs: number }>,
+  nativeId: string,
+  targetCwds: Set<string>,
+): string | null {
+  let best: AtomcodeDuplicateCandidate | null = null;
+  for (const candidate of candidates) {
+    // Single cached/stat-stamped read provides validMeta, workingDir, and usage
+    // tokens in one pass — eliminating the previous 2M+1 re-read amplification.
+    const entry = readAtomcodeIndexEntry(candidate.path, nativeId, true);
+    if (!entry || !entry.validMeta) continue;
+    const cwdMatch = workingDirMatchesTargets(entry.workingDir, targetCwds);
+    const next: AtomcodeDuplicateCandidate = {
+      path: candidate.path,
+      cwdMatch,
+      mtimeMs: entry.mtimeMs ?? candidate.mtimeMs,
+      usage: atomcodeUsageVector(entry.snapshot?.tokens),
+    };
+    if (!best || preferAtomcodeDuplicate(next, best)) best = next;
+  }
+  return best?.path ?? null;
+}
+
 /** Locate the exact `<ATOMCODE_HOME>/sessions/<bucket>/<nativeId>.index` file
  *  for an AtomCode session without reimplementing Rust's `DefaultHasher` bucket
  *  hash or following symlinks inside `sessions/`. Never substitutes another
@@ -160,63 +459,32 @@ export function findAtomcodeSessionIndexPath(
   const nativeId = normalizeAtomcodeNativeSessionId(cliSessionId);
   if (!nativeId || !dataDir) return null;
   const sessionsRoot = join(dataDir, 'sessions');
-  if (!isRealDirectory(sessionsRoot)) return null;
+  const sessionsStat = lstatBigIntOrNull(sessionsRoot);
+  if (!sessionsStat || !sessionsStat.isDirectory()) return null;
 
-  let entries;
-  try {
-    entries = readdirSync(sessionsRoot, { withFileTypes: true });
-  } catch {
-    return null;
-  }
+  const nowMs = Date.now();
+  const buckets = listSessionBucketsCached(sessionsRoot, sessionsStat, nowMs);
+  if (!buckets) return null;
 
   const filename = `${nativeId}.index`;
   const candidates: Array<{ path: string; mtimeMs: number }> = [];
-  for (const entry of entries) {
-    // Dirent.isDirectory() returns false for symlinks, blocking bucket escapes.
-    // Skip AtomCode's reserved `harness` journal directory inside `sessions/`.
-    if (!entry.isDirectory()) continue;
-    if (entry.name === '.' || entry.name === '..' || entry.name === 'harness' || /[\\/\0]/.test(entry.name)) continue;
-    const candidate = join(sessionsRoot, entry.name, filename);
-    try {
-      const stat = lstatSync(candidate);
-      if (stat.isFile() && stat.size > 0 && stat.size <= MAX_ATOMCODE_INDEX_BYTES) {
-        candidates.push({ path: candidate, mtimeMs: stat.mtimeMs });
-      }
-    } catch { /* absent in this project bucket */ }
+  for (const bucketName of buckets) {
+    const bucketDir = join(sessionsRoot, bucketName);
+    const candidate = join(bucketDir, filename);
+    const st = lstatBigIntOrNull(candidate);
+    if (!st || !st.isFile() || st.size <= 0n || st.size > BigInt(MAX_ATOMCODE_INDEX_BYTES)) {
+      continue;
+    }
+    // Re-check bucket dir is still non-symlink when using a cached bucket list.
+    if (!isRealDirectory(bucketDir)) continue;
+    candidates.push({ path: candidate, mtimeMs: Number(st.mtimeNs) / 1e6 });
   }
 
   if (candidates.length === 0) return null;
   if (candidates.length === 1) return candidates[0]!.path;
 
-  // Disambiguate rare duplicate bucket copies by exact JSON id + working_dir,
-  // then monotonic cumulative high-water and newest mtime.
-  const targetCwds = new Set<string>();
-  if (cwd?.trim()) {
-    targetCwds.add(normalizePath(cwd.trim()));
-    try { targetCwds.add(normalizePath(realpathSync(cwd.trim()))); } catch { /* unresolvable cwd */ }
-  }
-
-  let best: AtomcodeDuplicateCandidate | null = null;
-  for (const candidate of candidates) {
-    const parsed = parseJsonObject(readRegularFileBounded(candidate.path, MAX_ATOMCODE_INDEX_BYTES));
-    if (!parsed || parsed.id !== nativeId) continue;
-    if (parsed.v !== undefined && (!isNonNegativeInt(parsed.v) || parsed.v > MAX_ATOMCODE_META_VERSION)) continue;
-    const wd = typeof parsed.working_dir === 'string' && parsed.working_dir.trim()
-      ? normalizePath(parsed.working_dir.trim())
-      : '';
-    let cwdMatch = wd !== '' && targetCwds.has(wd);
-    if (!cwdMatch && wd !== '') {
-      try { cwdMatch = targetCwds.has(normalizePath(realpathSync(wd))); } catch { /* unresolvable working_dir */ }
-    }
-    const next: AtomcodeDuplicateCandidate = {
-      path: candidate.path,
-      cwdMatch,
-      mtimeMs: candidate.mtimeMs,
-      usage: atomcodeUsageVector(readAtomcodeUsage(candidate.path, nativeId, true)?.tokens),
-    };
-    if (!best || preferAtomcodeDuplicate(next, best)) best = next;
-  }
-  return best?.path ?? null;
+  const targetCwds = buildTargetCwdSet(cwd);
+  return disambiguateCandidates(candidates, nativeId, targetCwds);
 }
 
 interface TokenAccumulator {
@@ -308,137 +576,283 @@ function foldModelUsageList(
   return { ok: true, hadNonZero };
 }
 
-/** Read one frozen native AtomCode usage snapshot from `<nativeId>.index`.
- *  Matches AtomCode's own `aggregate_session_cost` by summing both `turn_stats`
- *  and `detached_model_usage` (preserving monotonic cumulative totals across
- *  compaction/rewind) while keeping latest-turn `turnTokens` and live `context`
- *  (`used_tokens` / `ctx_window`) strictly separate from cumulative totals. */
+function parseAtomcodeIndexSnapshot(
+  rawText: string,
+  nativeId: string,
+): { snapshot: SessionUsageSnapshot | null; workingDir: string; validMeta: boolean } {
+  const parsed = parseJsonObject(rawText);
+  if (!parsed || parsed.id !== nativeId) {
+    return { snapshot: null, workingDir: '', validMeta: false };
+  }
+  if (parsed.v !== undefined && (!isNonNegativeInt(parsed.v) || parsed.v > MAX_ATOMCODE_META_VERSION)) {
+    return { snapshot: null, workingDir: '', validMeta: false };
+  }
+  const workingDir = typeof parsed.working_dir === 'string' && parsed.working_dir.trim()
+    ? normalizePath(parsed.working_dir.trim())
+    : '';
+
+  const rawTurns = parsed.turn_stats;
+  const rawDetached = parsed.detached_model_usage;
+  if (rawTurns !== undefined && (!Array.isArray(rawTurns) || rawTurns.length > MAX_ATOMCODE_TURN_STATS)) {
+    return { snapshot: null, workingDir, validMeta: true };
+  }
+  if (rawDetached !== undefined && (!Array.isArray(rawDetached) || rawDetached.length > MAX_ATOMCODE_TURN_STATS)) {
+    return { snapshot: null, workingDir, validMeta: true };
+  }
+
+  const turnStats = rawTurns ?? [];
+  const snapshot = emptySnapshot();
+
+  // 1. Cumulative tokens (live turns + archived/detached usage) + latest-turn delta.
+  const acc: TokenAccumulator = {
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    latestModel: '',
+    byModel: new Map(),
+  };
+  let tokensInvalid = false;
+  let attributedTurns = 0;
+  let lastTurnDelta: { in: number; out: number } | null = null;
+
+  // Fold detached usage first so `latestModel` is overwritten by newer live turns.
+  if (!foldModelUsageList(rawDetached, acc).ok) {
+    tokensInvalid = true;
+  }
+
+  for (let i = 0; i < turnStats.length && !tokensInvalid; i++) {
+    const turn = turnStats[i];
+    if (!isRecord(turn)) {
+      tokensInvalid = true;
+      break;
+    }
+    const isLast = i === turnStats.length - 1;
+    const turnTotals = isLast ? { input: 0, output: 0, cached: 0 } : undefined;
+    const folded = foldModelUsageList(turn.model_usage, acc, turnTotals);
+    if (!folded.ok) {
+      tokensInvalid = true;
+      break;
+    }
+    if (folded.hadNonZero) attributedTurns += 1;
+    if (isLast && turnTotals) {
+      const turnIn = addSafe(turnTotals.input, turnTotals.cached);
+      if (turnIn === null) {
+        tokensInvalid = true;
+        break;
+      }
+      if (turnIn > 0 || turnTotals.output > 0) {
+        lastTurnDelta = { in: turnIn, out: turnTotals.output };
+      }
+    }
+  }
+
+  if (!tokensInvalid) {
+    const totalIn = addSafe(acc.inputTokens, acc.cacheReadTokens);
+    if (totalIn !== null && (totalIn > 0 || acc.outputTokens > 0)) {
+      const models = acc.byModel.size > 0 && acc.byModel.size <= 256
+        ? [...acc.byModel.values()].sort((a, b) => a.model.localeCompare(b.model))
+        : undefined;
+      const tokens: SessionTokenUsage = {
+        inputTokens: acc.inputTokens,
+        outputTokens: acc.outputTokens,
+        cacheReadTokens: acc.cacheReadTokens,
+        cacheCreateTokens: 0,
+        in: totalIn,
+        out: acc.outputTokens,
+        model: acc.latestModel,
+        turns: attributedTurns > 0 ? attributedTurns : 1,
+        ...(models ? { models } : {}),
+      };
+      snapshot.tokens = tokens;
+      snapshot.turnTokens = lastTurnDelta;
+    }
+  }
+
+  // 2. Live context occupancy from the latest turn that recorded provider occupancy.
+  // Skip turns with used_tokens === 0 (e.g. cancelled before first provider reply)
+  // without fabricating context from cumulative totals.
+  for (let i = turnStats.length - 1; i >= 0; i--) {
+    const turn = turnStats[i];
+    if (!isRecord(turn)) break;
+    const used = turn.used_tokens;
+    const win = turn.ctx_window;
+    if (used === undefined || used === 0) continue;
+    if (!isNonNegativeInt(used)) break;
+    if (win !== undefined && !isNonNegativeInt(win)) break;
+    const context: SessionContextUsage = { usedTokens: used };
+    if (win !== undefined && win > 0) {
+      context.windowTokens = win;
+      context.percentUsed = Math.round(Math.max(0, Math.min(1, used / win)) * 100);
+    }
+    snapshot.context = context;
+    break;
+  }
+
+  return { snapshot, workingDir, validMeta: true };
+}
+
+/** Internal shared reader powering both `readAtomcodeUsage*` and duplicate-bucket
+ *  disambiguation in `findAtomcodeSessionIndexPath`. Uses:
+ *   1. Short 1s TTL fast path for `fresh === false` (zero syscalls, resilient
+ *      against backward clock jumps).
+ *   2. Parent no-follow + leaf `lstat` stamp check (`dev/ino/size/mtimeNs/ctimeNs`)
+ *      for BOTH `fresh === true` and TTL-expired `fresh === false` — unchanged
+ *      files outside the racy-stat window return immediately with ZERO file
+ *      reads and ZERO `JSON.parse`.
+ *   3. Within the racy-stat window, compares SHA-256 of bounded bytes so
+ *      same-quantum/same-size overwrites are caught immediately while unchanged
+ *      turn-end bursts skip `JSON.parse` and turn-folding completely. */
+function readAtomcodeIndexEntry(
+  indexPath: string,
+  nativeId: string,
+  fresh: boolean,
+): AtomcodeCachedUsage | null {
+  const key = `${indexPath}\0${nativeId}`;
+  const now = Date.now();
+  const previous = usageCache.get(key);
+
+  if (!fresh && previous && now >= previous.at && now - previous.at < CACHE_TTL_MS) {
+    setBoundedMap(usageCache, CACHE_MAX_ENTRIES, key, previous);
+    return previous;
+  }
+
+  // Validate parents and stat leaf without following symlinks before opening.
+  const bucketDir = dirname(indexPath);
+  const sessionsDir = dirname(bucketDir);
+  if (!isRealDirectory(sessionsDir) || !isRealDirectory(bucketDir)) {
+    setBoundedMap(usageCache, CACHE_MAX_ENTRIES, key, {
+      at: now,
+      snapshot: null,
+      mtimeMs: null,
+      workingDir: '',
+      validMeta: false,
+      stamp: null,
+      racy: false,
+    });
+    return null;
+  }
+
+  const leafStat = lstatBigIntOrNull(indexPath);
+  if (!leafStat || !leafStat.isFile() || leafStat.size <= 0n || leafStat.size > BigInt(MAX_ATOMCODE_INDEX_BYTES)) {
+    setBoundedMap(usageCache, CACHE_MAX_ENTRIES, key, {
+      at: now,
+      snapshot: null,
+      mtimeMs: null,
+      workingDir: '',
+      validMeta: false,
+      stamp: null,
+      racy: false,
+    });
+    return null;
+  }
+
+  const leafStamp = fileStampFromBigIntStats(leafStat);
+  if (previous && fileStampsEqual(previous.stamp, leafStamp)) {
+    if (!previous.racy) {
+      previous.at = now;
+      setBoundedMap(usageCache, CACHE_MAX_ENTRIES, key, previous);
+      return previous;
+    }
+    // Inside racy-stat window: read bounded bytes once and verify content digest.
+    const read = readRegularFileBounded(indexPath, MAX_ATOMCODE_INDEX_BYTES, now);
+    if (!read) {
+      setBoundedMap(usageCache, CACHE_MAX_ENTRIES, key, {
+        at: now,
+        snapshot: null,
+        mtimeMs: null,
+        workingDir: '',
+        validMeta: false,
+        stamp: null,
+        racy: false,
+      });
+      return null;
+    }
+    const digest = sha256Digest(read.buf);
+    if (
+      fileStampsEqual(previous.stamp, read.stamp)
+      && previous.racyDigest !== undefined
+      && previous.racyDigest.equals(digest)
+    ) {
+      previous.at = now;
+      previous.mtimeMs = read.mtimeMs;
+      previous.racy = read.racy;
+      if (!read.racy) previous.racyDigest = undefined;
+      setBoundedMap(usageCache, CACHE_MAX_ENTRIES, key, previous);
+      return previous;
+    }
+    const parsed = parseAtomcodeIndexSnapshot(read.buf.toString('utf8'), nativeId);
+    const entry: AtomcodeCachedUsage = {
+      at: now,
+      snapshot: parsed.snapshot,
+      mtimeMs: read.mtimeMs,
+      workingDir: parsed.workingDir,
+      validMeta: parsed.validMeta,
+      stamp: read.stamp,
+      racy: read.racy,
+      ...(read.racy ? { racyDigest: digest } : {}),
+    };
+    setBoundedMap(usageCache, CACHE_MAX_ENTRIES, key, entry);
+    return entry;
+  }
+
+  const read = readRegularFileBounded(indexPath, MAX_ATOMCODE_INDEX_BYTES, now);
+  if (!read) {
+    setBoundedMap(usageCache, CACHE_MAX_ENTRIES, key, {
+      at: now,
+      snapshot: null,
+      mtimeMs: null,
+      workingDir: '',
+      validMeta: false,
+      stamp: null,
+      racy: false,
+    });
+    return null;
+  }
+  const parsed = parseAtomcodeIndexSnapshot(read.buf.toString('utf8'), nativeId);
+  const entry: AtomcodeCachedUsage = {
+    at: now,
+    snapshot: parsed.snapshot,
+    mtimeMs: read.mtimeMs,
+    workingDir: parsed.workingDir,
+    validMeta: parsed.validMeta,
+    stamp: read.stamp,
+    racy: read.racy,
+    ...(read.racy ? { racyDigest: sha256Digest(read.buf) } : {}),
+  };
+  setBoundedMap(usageCache, CACHE_MAX_ENTRIES, key, entry);
+  return entry;
+}
+
+/** Read one frozen native AtomCode usage snapshot + its fd-verified `mtimeMs`
+ *  from `<nativeId>.index`. Matches AtomCode's own `aggregate_session_cost` by
+ *  summing both `turn_stats` and `detached_model_usage` (preserving monotonic
+ *  cumulative totals across compaction/rewind) while keeping latest-turn
+ *  `turnTokens` and live `context` (`used_tokens` / `ctx_window`) strictly
+ *  separate from cumulative totals. */
+export function readAtomcodeUsageWithMtime(
+  indexPath: string,
+  cliSessionId: string | undefined,
+  fresh = false,
+): { snapshot: SessionUsageSnapshot | null; mtimeMs: number | null } {
+  const nativeId = normalizeAtomcodeNativeSessionId(cliSessionId);
+  if (!indexPath || !nativeId) return { snapshot: null, mtimeMs: null };
+  try {
+    const entry = readAtomcodeIndexEntry(indexPath, nativeId, fresh);
+    if (!entry || !entry.snapshot) return { snapshot: null, mtimeMs: null };
+    return {
+      snapshot: cloneSnapshot(entry.snapshot),
+      mtimeMs: entry.mtimeMs,
+    };
+  } catch {
+    return { snapshot: null, mtimeMs: null };
+  }
+}
+
+/** Read one frozen native AtomCode usage snapshot from `<nativeId>.index`. */
 export function readAtomcodeUsage(
   indexPath: string,
   cliSessionId: string | undefined,
   fresh = false,
 ): SessionUsageSnapshot | null {
-  const nativeId = normalizeAtomcodeNativeSessionId(cliSessionId);
-  if (!indexPath || !nativeId) return null;
-
-  const key = `${indexPath}\0${nativeId}`;
-  const previous = usageCache.get(key);
-  if (!fresh && previous && Date.now() - previous.at < CACHE_TTL_MS) {
-    return cloneSnapshot(previous.snapshot);
-  }
-
-  let snapshot: SessionUsageSnapshot | null = null;
-  try {
-    const parsed = parseJsonObject(readRegularFileBounded(indexPath, MAX_ATOMCODE_INDEX_BYTES));
-    if (!parsed || parsed.id !== nativeId) return null;
-    if (parsed.v !== undefined && (!isNonNegativeInt(parsed.v) || parsed.v > MAX_ATOMCODE_META_VERSION)) {
-      return null;
-    }
-
-    const rawTurns = parsed.turn_stats;
-    const rawDetached = parsed.detached_model_usage;
-    if (rawTurns !== undefined && (!Array.isArray(rawTurns) || rawTurns.length > MAX_ATOMCODE_TURN_STATS)) {
-      return null;
-    }
-    if (rawDetached !== undefined && (!Array.isArray(rawDetached) || rawDetached.length > MAX_ATOMCODE_TURN_STATS)) {
-      return null;
-    }
-
-    const turnStats = rawTurns ?? [];
-    snapshot = emptySnapshot();
-
-    // 1. Cumulative tokens (live turns + archived/detached usage) + latest-turn delta.
-    const acc: TokenAccumulator = {
-      inputTokens: 0,
-      outputTokens: 0,
-      cacheReadTokens: 0,
-      latestModel: '',
-      byModel: new Map(),
-    };
-    let tokensInvalid = false;
-    let attributedTurns = 0;
-    let lastTurnDelta: { in: number; out: number } | null = null;
-
-    // Fold detached usage first so `latestModel` is overwritten by newer live turns.
-    if (!foldModelUsageList(rawDetached, acc).ok) {
-      tokensInvalid = true;
-    }
-
-    for (let i = 0; i < turnStats.length && !tokensInvalid; i++) {
-      const turn = turnStats[i];
-      if (!isRecord(turn)) {
-        tokensInvalid = true;
-        break;
-      }
-      const isLast = i === turnStats.length - 1;
-      const turnTotals = isLast ? { input: 0, output: 0, cached: 0 } : undefined;
-      const folded = foldModelUsageList(turn.model_usage, acc, turnTotals);
-      if (!folded.ok) {
-        tokensInvalid = true;
-        break;
-      }
-      if (folded.hadNonZero) attributedTurns += 1;
-      if (isLast && turnTotals) {
-        const turnIn = addSafe(turnTotals.input, turnTotals.cached);
-        if (turnIn === null) {
-          tokensInvalid = true;
-          break;
-        }
-        if (turnIn > 0 || turnTotals.output > 0) {
-          lastTurnDelta = { in: turnIn, out: turnTotals.output };
-        }
-      }
-    }
-
-    if (!tokensInvalid) {
-      const totalIn = addSafe(acc.inputTokens, acc.cacheReadTokens);
-      if (totalIn !== null && (totalIn > 0 || acc.outputTokens > 0)) {
-        const models = acc.byModel.size > 0 && acc.byModel.size <= 256
-          ? [...acc.byModel.values()].sort((a, b) => a.model.localeCompare(b.model))
-          : undefined;
-        const tokens: SessionTokenUsage = {
-          inputTokens: acc.inputTokens,
-          outputTokens: acc.outputTokens,
-          cacheReadTokens: acc.cacheReadTokens,
-          cacheCreateTokens: 0,
-          in: totalIn,
-          out: acc.outputTokens,
-          model: acc.latestModel,
-          turns: attributedTurns > 0 ? attributedTurns : 1,
-          ...(models ? { models } : {}),
-        };
-        snapshot.tokens = tokens;
-        snapshot.turnTokens = lastTurnDelta;
-      }
-    }
-
-    // 2. Live context occupancy from the latest turn that recorded provider occupancy.
-    // Skip turns with used_tokens === 0 (e.g. cancelled before first provider reply)
-    // without fabricating context from cumulative totals.
-    for (let i = turnStats.length - 1; i >= 0; i--) {
-      const turn = turnStats[i];
-      if (!isRecord(turn)) break;
-      const used = turn.used_tokens;
-      const win = turn.ctx_window;
-      if (used === undefined || used === 0) continue;
-      if (!isNonNegativeInt(used)) break;
-      if (win !== undefined && !isNonNegativeInt(win)) break;
-      const context: SessionContextUsage = { usedTokens: used };
-      if (win !== undefined && win > 0) {
-        context.windowTokens = win;
-        context.percentUsed = Math.round(Math.max(0, Math.min(1, used / win)) * 100);
-      }
-      snapshot.context = context;
-      break;
-    }
-
-    return cloneSnapshot(snapshot);
-  } catch {
-    return null;
-  } finally {
-    if (usageCache.size >= CACHE_MAX_ENTRIES && !usageCache.has(key)) {
-      usageCache.delete(usageCache.keys().next().value!);
-    }
-    usageCache.set(key, { at: Date.now(), snapshot: cloneSnapshot(snapshot) });
-  }
+  return readAtomcodeUsageWithMtime(indexPath, cliSessionId, fresh).snapshot;
 }
