@@ -135,6 +135,17 @@ export const BUN_ISOLATED_FILES = new Set([
   // v2 plugin + v1 CLI turn-idle version skew spawns real plugin/CLI
   // processes with lifecycle/afterEach ordering disturbed by batch siblings.
   'test/turn-idle-version-skew.test.ts',
+  // Redirect whitelist recovery budget/timing test shares process-global
+  // timer/state with batch siblings (R6 run 46811323529 shard 1 batch-only).
+  'test/setup-redirect-recovery.test.ts',
+  // Media relay/outbox serialization spawns relay/media processes and stages
+  // bytes via shared outbox state; the --images/--files assertion fails only
+  // in the shared batch (R6 shard 1).
+  'test/sandbox-relay-media.test.ts',
+  // Riff host boundary tests drive the real card-patch CLI / host send path
+  // and a host-tools IPC endpoint (ECONNREFUSED / session-count drift under
+  // batch co-process interference; R6 shard 2).
+  'test/riff-host-tools.test.ts',
 ]);
 
 const GLOBAL_ROOTS = new Set([
