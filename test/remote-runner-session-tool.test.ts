@@ -44,9 +44,20 @@ describe('remote runner session tool host bridge', () => {
       expect(result.outcome).toBe('completed');
       if (result.outcome !== 'completed') throw new Error('Expected a successful attachment transfer');
       expect(result.exitCode).toBe(0);
-      expect(Buffer.from(result.attachments![0]!.dataBase64, 'base64').length).toBe(size);
+      const att = result.attachments![0]!;
+      expect('dataBase64' in att && Buffer.from(att.dataBase64, 'base64').length).toBe(size);
     } else {
-      expect(result).toMatchObject({ outcome: 'rejected', code: 'session_tool_attachment_rejected' });
+      expect(result.outcome).toBe('completed');
+      if (result.outcome !== 'completed') throw new Error('Expected quoted text to survive oversized attachment');
+      expect(result.attachments).toBeUndefined();
+      const parsed = JSON.parse(result.stdout);
+      expect(parsed.attachments[0]).toMatchObject({
+        name: 'image.png',
+        unavailable: 'exceeds_remote_transfer_limit',
+        sizeBytes: size,
+        transferLimitBytes: MAX_REMOTE_RUNNER_SESSION_TOOL_ATTACHMENT_BYTES,
+      });
+      expect(parsed.attachments[0].path).toBeUndefined();
     }
   });
 
