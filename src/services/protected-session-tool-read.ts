@@ -39,6 +39,7 @@ export function protectedSessionToolRelayOptions(cfg: {
   const protectedRead = cfg.protectedResults === true ? readAuthority : undefined;
   return cfg.sandboxWithholdBotSecret === true || cfg.protectedResults === true ? {
     sessionToolChatId: cfg.chatId,
+    sessionToolProtectedResults: cfg.protectedResults === true,
     ...(protectedRead ? { sessionToolReadAuthority: protectedRead } : {}),
   } : {};
 }

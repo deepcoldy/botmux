@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -155,6 +155,20 @@ async function createEndToEndHarness(opts: {
     },
     managedOriginCapabilityPath: (dataDir: string, sid: string, ch: string) =>
       join(dataDir, 'origin-caps', `${sid}-${ch}.json`),
+    managedOriginScopedCapabilityPath: (dataDir: string, sid: string, ch: string, capability: string) =>
+      join(dataDir, 'origin-caps', `${sid}-${ch}-${capability}.json`),
+    revokeManagedOriginScopedCapabilityFile: (file: string) => {
+      try { unlinkSync(file); } catch { /* already absent */ }
+      return true;
+    },
+    revokeManagedOriginCapabilityFile: (file: string, expected: { capability: string; turnId?: string; dispatchAttempt?: number }) => {
+      try {
+        const current = JSON.parse(readFileSync(file, 'utf8'));
+        if ((current.capability ?? current.token) === expected.capability
+          && current.turnId === expected.turnId && current.dispatchAttempt === expected.dispatchAttempt) unlinkSync(file);
+      } catch { /* already absent or malformed */ }
+      return true;
+    },
     sameTrustedPrincipal,
     sameWorker,
     sameRuntime,
@@ -336,6 +350,20 @@ async function createEndToEndHarness(opts: {
     parseDaemonIpcPort: () => ipc.port,
     managedOriginCapabilityPath: (dataDir: string, sid: string, ch: string) =>
       join(dataDir, 'origin-caps', `${sid}-${ch}.json`),
+    managedOriginScopedCapabilityPath: (dataDir: string, sid: string, ch: string, capability: string) =>
+      join(dataDir, 'origin-caps', `${sid}-${ch}-${capability}.json`),
+    revokeManagedOriginScopedCapabilityFile: (file: string) => {
+      try { unlinkSync(file); } catch { /* already absent */ }
+      return true;
+    },
+    revokeManagedOriginCapabilityFile: (file: string, expected: { capability: string; turnId?: string; dispatchAttempt?: number }) => {
+      try {
+        const current = JSON.parse(readFileSync(file, 'utf8'));
+        if ((current.capability ?? current.token) === expected.capability
+          && current.turnId === expected.turnId && current.dispatchAttempt === expected.dispatchAttempt) unlinkSync(file);
+      } catch { /* already absent or malformed */ }
+      return true;
+    },
     replaceManagedOriginCapabilityFile: (file: string, content: string) => {
       mkdirSync(join(file, '..'), { recursive: true });
       writeFileSync(file, content, 'utf8');

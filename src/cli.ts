@@ -11403,7 +11403,17 @@ async function relaySessionToolIfSecretWithheld(tool: 'history' | 'quoted', rest
   // Only a watcher that serves session tools advertises it (credential-only
   // relays and bots without the flag never do).
   if (!existsSync(join(relayDir, RELAY_SESSION_TOOLS_MARKER))) return;
-  // Marker presence selects the host reader even when this pane can read its
+  let protectedResultsMarker = false;
+  try { protectedResultsMarker = readFileSync(join(relayDir, RELAY_SESSION_TOOLS_MARKER), 'utf8').trim() === 'protected-results'; }
+  catch { /* An unreadable marker cannot grant anything; retain the direct redacted fallback. */ }
+  if (!protectedResultsMarker) {
+    const appId = process.env.BOTMUX_LARK_APP_ID?.trim();
+    const sd = process.env.SESSION_DATA_DIR?.trim();
+    if (appId && sd) {
+      try { if (readSendCredJsonWithRetry(sendCredFilePath(sd, appId))) return; } catch { /* withheld → relay */ }
+    }
+  }
+  // A protected-results marker selects the host reader even when this pane can read its
   // bot credential. protectedResults keeps a read-only index as a fail-closed
   // direct fallback, but explicit human grants exist only in the host reader.
   const { buildRelaySessionToolRequest, materializeRelayedAttachments } = await import('./cli/relay-session-tool.js');

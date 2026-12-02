@@ -2359,6 +2359,9 @@ export function startOutboxWatcher(
     /** Serve `session-tool` requests (history / quoted) for this session's
      *  chat. Absent → such requests are rejected. Requires `authorize`. */
     sessionToolChatId?: string;
+    /** Marker selects host-only exact read grants. Content is not an authority:
+     * a pane can rewrite it, but protected direct fallback remains redacted. */
+    sessionToolProtectedResults?: boolean;
     /** Rebuild exact human read authority only after the outbox origin passed
      * the worker's live-turn check. Undefined keeps every protected read masked. */
     sessionToolReadAuthority?: (origin: { capability: string; turnId: string; dispatchAttempt?: number }) =>
@@ -2404,7 +2407,8 @@ export function startOutboxWatcher(
 
   if (opts.sessionToolChatId) {
     try {
-      atomicWriteFileSync(join(outbox, RELAY_SESSION_TOOLS_MARKER), '1\n', { mode: 0o600, followTargetSymlink: false });
+      atomicWriteFileSync(join(outbox, RELAY_SESSION_TOOLS_MARKER),
+        opts.sessionToolProtectedResults ? 'protected-results\n' : '1\n', { mode: 0o600, followTargetSymlink: false });
     } catch { /* the sandbox then keeps its direct path and fails visibly */ }
   }
 
