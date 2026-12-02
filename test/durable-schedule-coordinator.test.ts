@@ -62,6 +62,25 @@ describe('durable schedule coordinator', () => {
     });
     expect(scheduleOccurrenceKey({ task: deadlineTask, deadlineDue: true }))
       .toBe(`deadline:${Math.floor(Date.parse('2026-12-02T18:00:00.000Z') / 1_000)}`);
+    const deadlineRetryTask = makeTask({
+      untilDone: { status: 'open', deadline: '2026-12-02T18:00:00.000Z', finalFailures: 1 },
+    });
+    expect(scheduleOccurrenceKey({ task: deadlineRetryTask, deadlineDue: true }))
+      .toBe(`deadline:${Math.floor(Date.parse('2026-12-02T18:00:00.000Z') / 1_000)}:retry:1`);
+
+    // Interval tasks map to a deterministic anchor-grid slot independent of sub-period phase skew.
+    const intervalA = makeTask({
+      parsed: { kind: 'interval', minutes: 5 },
+      createdAt: '2026-12-02T12:00:00.000Z',
+      nextRunAt: '2026-12-02T12:05:05.000Z',
+    });
+    const intervalB = makeTask({
+      parsed: { kind: 'interval', minutes: 5 },
+      createdAt: '2026-12-02T12:00:00.000Z',
+      nextRunAt: '2026-12-02T12:05:35.000Z',
+    });
+    expect(scheduleOccurrenceKey({ task: intervalA, deadlineDue: false })).toBe('interval:5:1');
+    expect(scheduleOccurrenceKey({ task: intervalB, deadlineDue: false })).toBe('interval:5:1');
   });
 
   it('deduplicates concurrent multi-replica claims and yields while draining', async () => {
@@ -297,5 +316,210 @@ describe('durable schedule coordinator', () => {
       config.session.dataDir = prevDataDir;
       if (prevScope) scheduleStore.setScheduleScope(prevScope);
     }
+  });
+
+  it('keeps interval replicas phase-locked across multi-period ms boundaries and bootstrap 30s skew', async () => {
+    const createdMs = Date.parse('2026-12-02T12:00:00.000Z');
+    let coordNow = createdMs + 5 * 60_000 + 1_020; // T1 crosses second boundary relative to T0 (.995)
+    const store = new SqliteDurableCoordinationStore(':memory:', { now: () => coordNow });
+    const coordA = createDurableScheduleCoordinator({
+      store,
+      replicaId: 'pod-a',
+      ownerId: 'sched-a',
+      now: () => coordNow,
+    });
+    const coordB = createDurableScheduleCoordinator({
+      store,
+      replicaId: 'pod-b',
+      ownerId: 'sched-b',
+      now: () => coordNow,
+    });
+
+    // Bootstrap skew: Replica A at +0.995s, Replica B 30s out of phase at +30.500s.
+    let taskA = makeTask({
+      id: 'task-interval-5m',
+      parsed: { kind: 'interval', minutes: 5 },
+      createdAt: new Date(createdMs).toISOString(),
+      nextRunAt: new Date(createdMs + 5 * 60_000 + 995).toISOString(),
+    });
+    let taskB = makeTask({
+      id: 'task-interval-5m',
+      parsed: { kind: 'interval', minutes: 5 },
+      createdAt: new Date(createdMs).toISOString(),
+      nextRunAt: new Date(createdMs + 5 * 60_000 + 30_500).toISOString(),
+    });
+
+    for (let cycle = 1; cycle <= 5; cycle += 1) {
+      // Winner A starts at T0 with .995ms; coordinator clock T1 is +25ms later (crosses second boundary).
+      const startedAtA = taskA.nextRunAt!;
+      coordNow = Date.parse(startedAtA) + 25;
+      const plannedNextA = scheduler.computeNextRun(taskA.parsed, startedAtA)!;
+      const claimA = await coordA.claimOccurrence({
+        task: taskA,
+        larkAppId: 'cli_sched_a',
+        deadlineDue: false,
+        nextRunAt: taskA.nextRunAt,
+        plannedNextRunAt: plannedNextA,
+        runId: `run-a-${cycle}`,
+      });
+      expect(claimA.kind).toBe('claimed');
+      taskA = { ...taskA, lastRunAt: startedAtA, nextRunAt: plannedNextA };
+
+      // Replica B evaluates the same logical cycle (even 30s later on cycle 1) and must hit already_claimed
+      // and adopt plannedNextRunAt byte-for-byte.
+      coordNow = Math.max(coordNow, Date.parse(taskB.nextRunAt!) + 10);
+      const claimB = await coordB.claimOccurrence({
+        task: taskB,
+        larkAppId: 'cli_sched_a',
+        deadlineDue: false,
+        nextRunAt: taskB.nextRunAt,
+        plannedNextRunAt: scheduler.computeNextRun(taskB.parsed, taskB.nextRunAt!)!,
+        runId: `run-b-${cycle}`,
+      });
+      expect(claimB.kind).toBe('already_claimed');
+      if (claimB.kind === 'already_claimed') {
+        expect(claimB.record.plannedNextRunAt).toBe(plannedNextA);
+        taskB = {
+          ...taskB,
+          lastRunAt: new Date(claimB.record.claimedAt).toISOString(),
+          nextRunAt: claimB.record.plannedNextRunAt,
+        };
+      }
+      expect(taskB.nextRunAt).toBe(taskA.nextRunAt);
+    }
+
+    await store.close();
+  });
+
+  it('converges losing replica on untilDone deadline claim instead of becoming a zombie emitter', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-sched-untildone-'));
+    tempDirs.push(dir);
+    const prevDataDir = config.session.dataDir;
+    const prevScope = scheduleStore.getScheduleScope();
+    config.session.dataDir = join(dir, 'data');
+    scheduleStore.setScheduleScope('cli_sched_ud');
+    scheduler.setOwnerFilter('cli_sched_ud', true);
+
+    try {
+      const nowMs = Date.now();
+      const deadlineIso = new Date(nowMs - 5_000).toISOString();
+      const createdIso = new Date(nowMs - 10 * 60_000).toISOString();
+      const task: ScheduledTask = {
+        id: 'task-until-done-deadline',
+        name: 'Watch PR until merged',
+        prompt: 'check PR status',
+        schedule: '1m',
+        parsed: { kind: 'interval', minutes: 1 },
+        chatId: 'oc_chat_ud',
+        chatType: 'group',
+        larkAppId: 'cli_sched_ud',
+        enabled: true,
+        createdAt: createdIso,
+        nextRunAt: new Date(nowMs - 2_000).toISOString(),
+        untilDone: {
+          status: 'open',
+          attempts: 3,
+          deadline: deadlineIso,
+        },
+      };
+      scheduleStore.importTasks('cli_sched_ud', [[task.id, task]]);
+
+      const coordStore = new SqliteDurableCoordinationStore(':memory:');
+      const executed: string[] = [];
+      scheduler.setExecuteCallback(async fired => {
+        executed.push(fired.id);
+      });
+
+      // Winner replica claims the closing deadline occurrence first.
+      const winnerCoord = createDurableScheduleCoordinator({
+        store: coordStore,
+        replicaId: 'pod-winner',
+        ownerId: 'daemon-winner',
+      });
+      const winnerClaim = await winnerCoord.claimOccurrence({
+        task,
+        larkAppId: 'cli_sched_ud',
+        deadlineDue: true,
+        nextRunAt: task.nextRunAt,
+        runId: 'winner-closing-run',
+      });
+      expect(winnerClaim.kind).toBe('claimed');
+
+      // Losing replica runs scheduler tick at/after deadline: sees already_claimed and MUST close
+      // its local untilDone task cleanly without latching winner's finalRunId or scheduling regular runs.
+      const loserCoord = createDurableScheduleCoordinator({
+        store: coordStore,
+        replicaId: 'pod-loser',
+        ownerId: 'daemon-loser',
+      });
+      scheduler.setDurableScheduleGate(loserCoord.gate);
+      await scheduler.runSchedulerTickNow();
+
+      expect(executed).toEqual([]);
+      const loserTask = scheduleStore.getTask(task.id, 'cli_sched_ud');
+      expect(loserTask).toMatchObject({
+        enabled: false,
+        disabledReason: 'once_completed',
+        untilDone: { status: 'expired' },
+      });
+      expect(loserTask?.nextRunAt).toBeUndefined();
+      expect(loserTask?.untilDone?.finalRunId).toBeUndefined();
+
+      // Subsequent ticks on the losing replica must NEVER dispatch zombie regular runs.
+      for (let i = 0; i < 4; i += 1) {
+        await scheduler.runSchedulerTickNow();
+      }
+      expect(executed).toEqual([]);
+
+      await coordStore.close();
+    } finally {
+      config.session.dataDir = prevDataDir;
+      if (prevScope) scheduleStore.setScheduleScope(prevScope);
+    }
+  });
+
+  it('opportunistically prunes expired claims after gcIntervalMs when deleteAuxiliaryState is available', async () => {
+    let now = 10_000;
+    const store = new SqliteDurableCoordinationStore(':memory:', { now: () => now });
+    const deletedKeys: string[] = [];
+    const storeWithDelete = Object.assign(Object.create(Object.getPrototypeOf(store)), store, {
+      deleteAuxiliaryState: async (arg: { lease: { sessionKey: string }; expectedRevision: number }) => {
+        deletedKeys.push(arg.lease.sessionKey);
+        return { kind: 'deleted' };
+      },
+    });
+    const coord = createDurableScheduleCoordinator({
+      store: storeWithDelete,
+      replicaId: 'pod-gc',
+      ownerId: 'sched-gc',
+      now: () => now,
+      retentionMs: 5_000,
+      gcIntervalMs: 10_000,
+    });
+    await coord.claimOccurrence({
+      task: makeTask({ id: 'task-gc-old', nextRunAt: '2026-12-02T08:00:00.000Z' }),
+      larkAppId: 'cli_sched_a',
+      deadlineDue: false,
+      nextRunAt: '2026-12-02T08:00:00.000Z',
+      runId: 'run-gc-1',
+    });
+    expect(deletedKeys).toEqual([]);
+
+    // Advance past both retentionMs and gcIntervalMs: the next claimOccurrence triggers background GC.
+    now = 25_000;
+    await coord.claimOccurrence({
+      task: makeTask({ id: 'task-gc-new', nextRunAt: '2026-12-02T09:00:00.000Z' }),
+      larkAppId: 'cli_sched_a',
+      deadlineDue: false,
+      nextRunAt: '2026-12-02T09:00:00.000Z',
+      runId: 'run-gc-2',
+    });
+    const deadline = Date.now() + 2_000;
+    while (deletedKeys.length === 0 && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    expect(deletedKeys).toHaveLength(1);
+    expect(deletedKeys[0]).toContain('task-gc-old');
+    await store.close();
   });
 });

@@ -7,7 +7,9 @@ import type { ScheduledTask } from '../types.js';
 
 export const DURABLE_SCHEDULE_FIRE_VERSION = 1 as const;
 export const DURABLE_SCHEDULE_FIRE_PREFIX = 'auxiliary::schedule-fire::' as const;
+export const DURABLE_SCHEDULE_FIRE_GC_LEASE_KEY = 'auxiliary::schedule-fire::gc-lease' as const;
 export const DURABLE_SCHEDULE_FIRE_RETENTION_DEFAULT_MS = 7 * 24 * 60 * 60 * 1_000;
+export const DURABLE_SCHEDULE_FIRE_GC_INTERVAL_DEFAULT_MS = 60 * 60 * 1_000;
 export const DURABLE_SCHEDULE_FIRE_LEASE_MS = 15_000;
 
 const SAFE_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$/;
@@ -22,6 +24,8 @@ export interface DurableScheduleFireRecord {
   runId: string;
   claimedAt: number;
   expiresAt: number;
+  /** Exact ISO nextRunAt computed and persisted by the winning replica so losing replicas align byte-for-byte. */
+  plannedNextRunAt?: string;
 }
 
 export type DurableScheduleClaimResult =
@@ -36,6 +40,7 @@ export interface DurableScheduleGate {
     larkAppId: string;
     deadlineDue: boolean;
     nextRunAt?: string;
+    plannedNextRunAt?: string;
     runId: string;
   }): Promise<DurableScheduleClaimResult>;
 }
@@ -56,31 +61,58 @@ function nonNegativeInt(value: unknown, name: string): number {
   return value;
 }
 
-function toEpochSeconds(iso: string | undefined): number | undefined {
+function toEpochMs(iso: string | undefined): number | undefined {
   if (!iso) return undefined;
   const ms = Date.parse(iso);
   if (!Number.isFinite(ms) || ms < 0) return undefined;
-  return Math.floor(ms / 1_000);
+  return ms;
+}
+
+function toEpochSeconds(iso: string | undefined): number | undefined {
+  const ms = toEpochMs(iso);
+  return ms !== undefined ? Math.floor(ms / 1_000) : undefined;
+}
+
+function optionalIsoTimestamp(value: unknown, name: string): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'string') throw new Error(`${name} must be an ISO timestamp string`);
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 64 || toEpochMs(trimmed) === undefined) {
+    throw new Error(`${name} must be a valid non-negative ISO timestamp`);
+  }
+  return trimmed;
 }
 
 /**
  * Derive a deterministic occurrence key shared by every replica evaluating the
- * same scheduled task occurrence, independent of local tick millisecond jitter.
+ * same scheduled task occurrence, independent of local tick millisecond jitter
+ * or interval phase drift.
  */
 export function scheduleOccurrenceKey(input: {
-  task: Pick<ScheduledTask, 'parsed' | 'nextRunAt' | 'untilDone'>;
+  task: Pick<ScheduledTask, 'parsed' | 'nextRunAt' | 'untilDone'> & { createdAt?: string };
   deadlineDue: boolean;
   nextRunAt?: string;
   now?: number;
 }): string {
   if (input.deadlineDue) {
     const deadlineSec = toEpochSeconds(input.task.untilDone?.deadline);
-    return deadlineSec !== undefined ? `deadline:${deadlineSec}` : 'deadline:final';
+    const base = deadlineSec !== undefined ? `deadline:${deadlineSec}` : 'deadline:final';
+    const retryCount = input.task.untilDone?.finalFailures ?? 0;
+    return retryCount > 0 ? `${base}:retry:${retryCount}` : base;
   }
   const effectiveNext = input.nextRunAt ?? input.task.nextRunAt;
   if (input.task.parsed.kind === 'once') {
     const onceSec = toEpochSeconds(effectiveNext ?? input.task.parsed.runAt);
     return onceSec !== undefined ? `once:${onceSec}` : 'once:single';
+  }
+  if (input.task.parsed.kind === 'interval' && input.task.parsed.minutes && input.task.parsed.minutes >= 1) {
+    const periodMs = input.task.parsed.minutes * 60_000;
+    const refMs = toEpochMs(effectiveNext) ?? (input.now ?? Date.now());
+    const anchorMs = toEpochMs(input.task.createdAt);
+    const slot = anchorMs !== undefined && refMs >= anchorMs
+      ? Math.floor((refMs - anchorMs) / periodMs)
+      : Math.floor(refMs / periodMs);
+    return `interval:${input.task.parsed.minutes}:${slot}`;
   }
   const dueSec = toEpochSeconds(effectiveNext);
   if (dueSec !== undefined) return `due:${dueSec}`;
@@ -115,6 +147,7 @@ export function parseDurableScheduleFireRecord(
   const runId = safeSegment(raw.runId, 'runId');
   const claimedAt = nonNegativeInt(raw.claimedAt, 'claimedAt');
   const expiresAt = nonNegativeInt(raw.expiresAt, 'expiresAt');
+  const plannedNextRunAt = optionalIsoTimestamp(raw.plannedNextRunAt, 'plannedNextRunAt');
   if (expected?.larkAppId && larkAppId !== expected.larkAppId) {
     throw new Error('schedule fire larkAppId mismatch');
   }
@@ -134,11 +167,13 @@ export function parseDurableScheduleFireRecord(
     runId,
     claimedAt,
     expiresAt,
+    ...(plannedNextRunAt !== undefined ? { plannedNextRunAt } : {}),
   };
 }
 
 export interface PruneExpiredScheduleClaimsResult {
   supported: boolean;
+  skippedReason?: 'occupied';
   scanned: number;
   deleted: number;
   skippedConflict: number;
@@ -151,6 +186,7 @@ export function createDurableScheduleCoordinator(input: {
   ownerId: string;
   now?: () => number;
   retentionMs?: number;
+  gcIntervalMs?: number;
   leaseDurationMs?: number;
   shouldYield?: () => { yield: boolean; reason?: string } | boolean;
   onWarn?(message: string): void;
@@ -163,7 +199,33 @@ export function createDurableScheduleCoordinator(input: {
   if (!Number.isSafeInteger(retentionMs) || retentionMs < 1_000) {
     throw new Error('retentionMs must be an integer >= 1000');
   }
+  const gcIntervalMs = input.gcIntervalMs ?? DURABLE_SCHEDULE_FIRE_GC_INTERVAL_DEFAULT_MS;
+  if (!Number.isSafeInteger(gcIntervalMs) || gcIntervalMs < 1_000) {
+    throw new Error('gcIntervalMs must be an integer >= 1000');
+  }
   const leaseDurationMs = input.leaseDurationMs ?? DURABLE_SCHEDULE_FIRE_LEASE_MS;
+  let lastGcAttemptAt = now();
+  let gcInFlight: Promise<PruneExpiredScheduleClaimsResult> | undefined;
+
+  function maybeTriggerBackgroundPrune(): void {
+    const hasDelete = typeof (input.store as DurableCoordinationStore & {
+      deleteAuxiliaryState?: unknown;
+    }).deleteAuxiliaryState === 'function';
+    if (!hasDelete || !input.store.listAuxiliaryStates || gcInFlight) return;
+    const currentNow = now();
+    if (currentNow - lastGcAttemptAt < gcIntervalMs) return;
+    lastGcAttemptAt = currentNow;
+    const task = pruneExpiredClaims().catch(error => {
+      input.onWarn?.(
+        `pruneExpiredClaims(${replicaId}) failed: `
+        + `${error instanceof Error ? error.message : String(error)}`,
+      );
+      return { supported: true, scanned: 0, deleted: 0, skippedConflict: 0, skippedOccupied: 0 };
+    }).finally(() => {
+      if (gcInFlight === task) gcInFlight = undefined;
+    });
+    gcInFlight = task;
+  }
 
   function checkYield(): { yield: boolean; reason: string } {
     if (!input.shouldYield) return { yield: false, reason: 'none' };
@@ -210,6 +272,7 @@ export function createDurableScheduleCoordinator(input: {
                 taskId,
                 occurrenceKey,
               });
+              maybeTriggerBackgroundPrune();
               return { kind: 'already_claimed', record: parsed };
             } catch (error) {
               input.onWarn?.(
@@ -230,6 +293,9 @@ export function createDurableScheduleCoordinator(input: {
             runId: claimInput.runId,
             claimedAt: ts,
             expiresAt: ts + retentionMs,
+            ...(claimInput.plannedNextRunAt !== undefined
+              ? { plannedNextRunAt: claimInput.plannedNextRunAt }
+              : {}),
           });
           const written = await input.store.writeAuxiliaryState({
             lease: acquired.lease,
@@ -237,6 +303,7 @@ export function createDurableScheduleCoordinator(input: {
             value: record as unknown as DurableJson,
           });
           if (written.kind === 'written') {
+            maybeTriggerBackgroundPrune();
             return { kind: 'claimed', record };
           }
           if (written.kind === 'conflict' && written.current) {
@@ -246,6 +313,7 @@ export function createDurableScheduleCoordinator(input: {
                 taskId,
                 occurrenceKey,
               });
+              maybeTriggerBackgroundPrune();
               return { kind: 'already_claimed', record: parsed };
             } catch {
               return { kind: 'unavailable', reason: 'claim_conflict' };
@@ -282,64 +350,88 @@ export function createDurableScheduleCoordinator(input: {
     const maxDeletesPerPass = options?.maxDeletesPerPass ?? 64;
     const pageLimit = options?.pageLimit ?? 256;
     const maxPages = options?.maxPages ?? 64;
-    const ts = now();
-    const eligible: Array<{ stateKey: string; revision: number }> = [];
-    let scanned = 0;
-    let afterStateKey: string | undefined;
 
-    for (let page = 0; page < maxPages; page += 1) {
-      const res = await input.store.listAuxiliaryStates({
-        prefix: DURABLE_SCHEDULE_FIRE_PREFIX,
-        ...(afterStateKey ? { afterStateKey } : {}),
-        limit: pageLimit,
-      });
-      for (const rec of res.records as DurableAuxiliaryStateRecord[]) {
-        if (!rec.stateKey.startsWith(DURABLE_SCHEDULE_FIRE_PREFIX)) continue;
-        scanned += 1;
+    const gcLease = await input.store.acquireSessionLease({
+      sessionKey: DURABLE_SCHEDULE_FIRE_GC_LEASE_KEY,
+      ownerId,
+      leaseDurationMs: Math.max(leaseDurationMs, 30_000),
+    });
+    if (gcLease.kind !== 'acquired') {
+      return {
+        supported: true,
+        skippedReason: 'occupied',
+        scanned: 0,
+        deleted: 0,
+        skippedConflict: 0,
+        skippedOccupied: 0,
+      };
+    }
+
+    try {
+      let scanned = 0;
+      let deleted = 0;
+      let skippedConflict = 0;
+      let skippedOccupied = 0;
+      let attempted = 0;
+      let afterStateKey: string | undefined;
+
+      const isRecordExpired = (rec: DurableAuxiliaryStateRecord, checkNow: number): boolean => {
         try {
           const parsed = parseDurableScheduleFireRecord(rec.value);
-          if (parsed.expiresAt <= ts) {
-            eligible.push({ stateKey: rec.stateKey, revision: rec.revision });
-          }
+          return parsed.expiresAt <= checkNow;
         } catch {
-          if (rec.updatedAt + retentionMs <= ts) {
-            eligible.push({ stateKey: rec.stateKey, revision: rec.revision });
+          return rec.updatedAt + retentionMs <= checkNow;
+        }
+      };
+
+      for (let page = 0; page < maxPages && attempted < maxDeletesPerPass; page += 1) {
+        const res = await input.store.listAuxiliaryStates({
+          prefix: DURABLE_SCHEDULE_FIRE_PREFIX,
+          ...(afterStateKey ? { afterStateKey } : {}),
+          limit: pageLimit,
+        });
+        const ts = now();
+        for (const rec of res.records as DurableAuxiliaryStateRecord[]) {
+          if (!rec.stateKey.startsWith(DURABLE_SCHEDULE_FIRE_PREFIX)) continue;
+          if (rec.stateKey === DURABLE_SCHEDULE_FIRE_GC_LEASE_KEY) continue;
+          scanned += 1;
+          if (!isRecordExpired(rec, ts)) continue;
+          if (attempted >= maxDeletesPerPass) break;
+          attempted += 1;
+          const keyLease = await input.store.acquireSessionLease({
+            sessionKey: rec.stateKey,
+            ownerId,
+            leaseDurationMs,
+          });
+          if (keyLease.kind !== 'acquired') {
+            skippedOccupied += 1;
+            continue;
+          }
+          try {
+            const latest = await input.store.readAuxiliaryState(rec.stateKey);
+            if (!latest) continue;
+            if (latest.revision !== rec.revision || !isRecordExpired(latest, now())) {
+              skippedConflict += 1;
+              continue;
+            }
+            const delRes = await deleteAuxiliaryState.call(input.store, {
+              lease: keyLease.lease,
+              expectedRevision: latest.revision,
+            });
+            if (delRes.kind === 'deleted') deleted += 1;
+            else if (delRes.kind === 'conflict' || delRes.kind === 'stale_lease') skippedConflict += 1;
+          } finally {
+            await input.store.releaseSessionLease(keyLease.lease).catch(() => undefined);
           }
         }
+        if (!res.nextStateKey) break;
+        if (afterStateKey !== undefined && res.nextStateKey <= afterStateKey) break;
+        afterStateKey = res.nextStateKey;
       }
-      if (!res.nextStateKey) break;
-      if (afterStateKey !== undefined && res.nextStateKey <= afterStateKey) break;
-      afterStateKey = res.nextStateKey;
+      return { supported: true, scanned, deleted, skippedConflict, skippedOccupied };
+    } finally {
+      await input.store.releaseSessionLease(gcLease.lease).catch(() => undefined);
     }
-
-    let deleted = 0;
-    let skippedConflict = 0;
-    let skippedOccupied = 0;
-    let attempted = 0;
-    for (const target of eligible) {
-      if (attempted >= maxDeletesPerPass) break;
-      attempted += 1;
-      const keyLease = await input.store.acquireSessionLease({
-        sessionKey: target.stateKey,
-        ownerId,
-        leaseDurationMs,
-      });
-      if (keyLease.kind !== 'acquired') {
-        skippedOccupied += 1;
-        continue;
-      }
-      try {
-        const res = await deleteAuxiliaryState.call(input.store, {
-          lease: keyLease.lease,
-          expectedRevision: target.revision,
-        });
-        if (res.kind === 'deleted') deleted += 1;
-        else if (res.kind === 'conflict' || res.kind === 'stale_lease') skippedConflict += 1;
-      } finally {
-        await input.store.releaseSessionLease(keyLease.lease).catch(() => undefined);
-      }
-    }
-    return { supported: true, scanned, deleted, skippedConflict, skippedOccupied };
   }
 
   return {

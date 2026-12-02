@@ -1943,6 +1943,7 @@ async function tick(): Promise<void> {
     }
 
     const executionContext = createExecutionContext('scheduler');
+    const newNext = computeNextRun(task.parsed, executionContext.startedAt);
     if (durableScheduleGate && !task.manualRunRequested) {
       if (task.lastStatus === 'running') continue;
       const gateAppId = task.larkAppId ?? ownerAppId ?? scheduleStore.getScheduleScope();
@@ -1952,6 +1953,7 @@ async function tick(): Promise<void> {
         larkAppId: gateAppId,
         deadlineDue,
         nextRunAt: effectiveNextRunAt,
+        ...(newNext ? { plannedNextRunAt: newNext } : {}),
         runId: executionContext.runId,
       });
       if (claimRes.kind === 'yielded') {
@@ -1964,15 +1966,29 @@ async function tick(): Promise<void> {
       }
       if (claimRes.kind === 'already_claimed') {
         const winnerIso = new Date(claimRes.record.claimedAt).toISOString();
-        const alignedNext = computeNextRun(task.parsed, winnerIso);
+        const alignedNext = claimRes.record.plannedNextRunAt ?? computeNextRun(task.parsed, winnerIso) ?? undefined;
         mutateRuntimeTask(task.id, current => {
           if (current.lastStatus === 'running' || current.manualRunRequested) return;
-          const updated: ScheduledTask = {
+          if (deadlineDue && current.untilDone?.status === 'open') {
+            // Another replica claimed the closing deadline run. Never latch the
+            // remote winner's runId into local finalRunId (local settlement only
+            // resolves runs executed by this replica) and never schedule regular
+            // cadence runs past the deadline.
+            const { finalRunId: _final, finalRetryAt: _retry, ...rest } = current.untilDone;
+            return {
+              ...current,
+              enabled: false,
+              disabledReason: 'once_completed',
+              lastRunAt: winnerIso,
+              nextRunAt: undefined,
+              untilDone: { ...rest, status: 'expired', expiredAt: winnerIso },
+            };
+          }
+          return {
             ...current,
             lastRunAt: winnerIso,
-            nextRunAt: alignedNext ?? undefined,
+            nextRunAt: alignedNext,
           };
-          return deadlineDue ? markUntilDoneFinalRun(updated, claimRes.record.runId) : updated;
         });
         logger.debug(
           `[scheduler] Task "${task.name}" (${task.id}) already claimed by replica ${claimRes.record.ownerReplicaId}`,
@@ -1985,7 +2001,6 @@ async function tick(): Promise<void> {
     // scheduler tick (or a daemon restart) cannot dispatch the same run while
     // its asynchronous model turn is still in flight. A precondition skip
     // explicitly restores a one-shot retry time in recordDispatchOutcome().
-    const newNext = computeNextRun(task.parsed, executionContext.startedAt);
     const legacyClaim = !authorityStore ? scheduleStore.claimRun(task.id, {
       lastRunAt: executionContext.startedAt,
       nextRunAt: newNext ?? undefined,

@@ -12,12 +12,13 @@
 ## 键空间与精确一次语义
 
 - **Key**：`auxiliary::schedule-fire::<larkAppId>::<taskId>::<occurrenceKey>`
-- **确定性 `occurrenceKey`**（不依赖各副本的本地 tick 墙钟毫秒）：
-  - `untilDone` 截止收尾轮：`deadline:<epochSec>`（基于 `untilDone.deadline`）
+- **确定性 `occurrenceKey`**（不依赖各副本的本地 tick 墙钟毫秒或既有相位偏差）：
+  - `untilDone` 截止收尾轮：`deadline:<epochSec>`（重试轮次按 `finalFailures` 派生 `deadline:<epochSec>:retry:<n>`）
   - 一次性任务（`once`）：`once:<epochSec>`（基于 `nextRunAt` 或 `parsed.runAt`）
-  - 周期/Cron 任务（`cron` / `interval`）：`due:<epochSec>`（基于 `nextRunAt` 归整到秒级整数）
+  - 固定间隔任务（`interval`）：`interval:<minutes>:<slot>`（基于 `createdAt` 锚点按周期 `minutes * 60_000` 归整的确定性网格槽位，天然容忍启动期既有相位差与跨秒边界抖动）
+  - Cron 任务（`cron`）：`due:<epochSec>`（基于 `nextRunAt` 归整到秒级整数）
 - **记录信封（`botmux.schedule-fire` v1）**：
-  - `version: 1`、`type: 'botmux.schedule-fire'`、`larkAppId`、`taskId`、`occurrenceKey`、`ownerReplicaId`、`runId`、`claimedAt`、`expiresAt`。
+  - `version: 1`、`type: 'botmux.schedule-fire'`、`larkAppId`、`taskId`、`occurrenceKey`、`ownerReplicaId`、`runId`、`claimedAt`、`expiresAt`、`plannedNextRunAt?`（赢家实际落库的下一周期 ISO 精确字符串）。
 
 ## 触发判定与状态机
 
@@ -26,10 +27,12 @@
 1. **副本池让渡（`yielded`）**：若 `shouldYield()` 返回 `true`（本副本处于 `operator_drain`、`capacity_full`、`load_skew`、启动对账未完成或 `shuttingDown`），本次 tick 不认领、不推进本地 `nextRunAt`，让健康同行接管。
 2. **原子抢占（`claimOccurrence`）**：
    - 持 key 短租约读取记录：
-     - 已存在有效记录 → 返回 `{ kind: 'already_claimed', record }`：本副本**不执行**，并将本地 `lastRunAt` / `nextRunAt` 对齐推进到赢家 `claimedAt` 之后的下一周期（`once` 任务自然收敛为不再触发，`interval` 任务保持相位对齐）。
-     - 不存在记录 → 以 `expectedRevision: null` 严格首写 CAS 写入本副本记录：
+     - 已存在有效记录 → 返回 `{ kind: 'already_claimed', record }`：本副本**不执行**：
+       - 普通周期/一次性任务：直接逐字节采用赢家记录中的 `plannedNextRunAt`（旧记录缺省时回退 `computeNextRun`），保证赢家与落选副本毫秒级完全同相，不因 `T0`/`T1` 跨秒而发生 key 分裂；
+       - `untilDone` 截止收尾轮（`deadlineDue`）：绝不把远端赢家的 `runId` 写入本地 `finalRunId`（避免本地结算永不命中导致僵尸常规轮），直接将本地 `untilDone` 收敛为 `expired` 并停用自动周期（`enabled: false, disabledReason: 'once_completed', nextRunAt: undefined`）。
+     - 不存在记录 → 以 `expectedRevision: null` 严格首写 CAS 写入本副本记录（含 `plannedNextRunAt`）：
        - `written` → 返回 `{ kind: 'claimed' }`，仅赢家进入本地 `claimRun` 与执行分发；
        - `conflict` → 读回赢家记录按 `already_claimed` 处理；
        - `occupied` / `stale_lease` / 存储异常 → **fail-closed** 返回 `unavailable`，不执行也不推进 `nextRunAt`，下一 tick 重试。
 3. **人工强制触发（`manualRunRequested`）**：保留在收到请求的宿主本地执行语义，不与自动周期键冲突。
-4. **过期记录清理**：记录自带 `expiresAt`（默认 7 天保留期）；协调存储支持可选 `deleteAuxiliaryState` 时可通过 `pruneExpiredClaims` 按租约 + revision CAS 安全清理。
+4. **低频过期记录清理**：记录自带 `expiresAt`（默认 7 天保留期）；当协调存储提供可选 `deleteAuxiliaryState`（与 #4316 衔接）时，`claimOccurrence` 按 `gcIntervalMs`（默认 1 小时）机会式触发一次由 `auxiliary::schedule-fire::gc-lease` 串行保护的后台 `pruneExpiredClaims`，边扫描边按租约 + 重读 revision CAS 安全回收过期 claim。
