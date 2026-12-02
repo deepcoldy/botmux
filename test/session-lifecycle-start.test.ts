@@ -11286,16 +11286,17 @@ describe('worker startup failure delivery', () => {
   });
 
   it.each(['managed', 'adopt'] as const)('lets the %s worker finish an acknowledged transfer after a real late IPC write', async mode => {
-    const { spawn } = await import('node:child_process');
     // Use an actual IPC channel: send() on the disconnected ChildProcess emits
-    // a next-tick error, separately from the child's subsequent exit.
-    const child = spawn(process.execPath, ['-e', `
+    // a next-tick error, separately from the child's subsequent exit. The
+    // snippet is self-contained (no repo imports); spawnTsEval picks the
+    // runtime eval form and passes cwd/stdio (including the 'ipc' slot) through.
+    const child = spawnTsEval(`
       process.on('message', msg => {
         if (msg.type !== 'detach_for_transfer') return;
         process.send({ type: 'transfer_detached', requestId: msg.requestId }, () => process.disconnect());
       });
       setInterval(() => {}, 60000);
-    `], { cwd: REPO, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+    `, { cwd: REPO, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
     const exited = new Promise<void>(resolve => child.once('exit', () => resolve()));
     const onOwnerDiagnostic = vi.fn();
     const sessionReply = vi.fn(async () => 'om_reply');
