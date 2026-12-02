@@ -1,8 +1,12 @@
-import { readdirSync, readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { collectBunTestFiles } from '../scripts/bun-test-shards.mjs';
+import {
+  checkPartitionCompleteness,
+  collectVitestUnitTestFiles,
+} from '../scripts/check-vitest-partition.mjs';
 import {
   BUN_FULL_TRIGGER_RULES,
   BUN_RUNTIME_CANARY_TESTS,
@@ -20,24 +24,6 @@ import {
 const ALLOWLIST_URL = new URL('./vitest-only-allowlist.json', import.meta.url);
 const GUARD_URL = new URL('./vitest-only-allowlist.test.ts', import.meta.url);
 const ROOT = resolve(import.meta.dirname, '..');
-
-/**
- * Mirror vitest.config.ts `unit` project include/exclude (`test/**\/*.{test,spec}.ts`
- * minus `test/e2e-browser/**`, `**\/*.e2e.ts`, `node_modules/**`).
- */
-function collectVitestUnitProjectFiles(dir = 'test'): string[] {
-  const found: string[] = [];
-  for (const entry of readdirSync(join(ROOT, dir), { withFileTypes: true })) {
-    const rel = `${dir}/${entry.name}`;
-    if (entry.isDirectory()) {
-      if (rel === 'test/e2e-browser' || entry.name === 'node_modules') continue;
-      found.push(...collectVitestUnitProjectFiles(rel));
-    } else if (/\.(?:test|spec)\.ts$/.test(entry.name) && !entry.name.endsWith('.e2e.ts')) {
-      found.push(rel);
-    }
-  }
-  return found.sort();
-}
 
 describe('checked-in Vitest-only allowlist', () => {
   it('exactly matches the files selected by the real Bun deferral logic', () => {
@@ -75,15 +61,18 @@ describe('checked-in Vitest-only allowlist', () => {
     const planned = planShards(vitestAllowlist, { files: {} }, 1)[0]!.files;
     expect(new Set(planned)).toEqual(allowSet);
 
-    // 4. Vitest unit-project glob agrees with collectBunTestFiles() for every non-fixture directory.
-    //    Files under test/fixtures/ (e.g. child-process probes gated by skipIf) are helper fixtures
-    //    driven by top-level tests inside bunRunnable, never standalone unit suites.
-    const vitestUnitGlob = collectVitestUnitProjectFiles();
-    const allUnitSet = new Set(allUnitTests);
-    const vitestOnlyNonFixture = vitestUnitGlob.filter(
-      file => !allUnitSet.has(file) && !file.startsWith('test/fixtures/') && !file.startsWith('test/helpers/') && !file.startsWith('test/__snapshots__/'),
-    );
-    expect(vitestOnlyNonFixture).toEqual([]);
+    // 4. The FULL Vitest unit glob — including files under test/helpers,
+    //    test/fixtures and test/__snapshots__, which collectBunTestFiles()
+    //    excludes by directory name — must be reconciled by the production
+    //    partition checker: every glob file is in the Bun collector, the
+    //    allowlist, or the explicit registered child-process fixture registry.
+    //    The same checker runs as an independent required `build` CI step, so
+    //    deleting this guard suite cannot silently reopen the coverage gap.
+    const vitestUnitGlob = collectVitestUnitTestFiles(ROOT);
+    expect(vitestUnitGlob).toContain('test/fixtures/bridge-marker-upsert-lock-race.test.ts');
+    const partitionCheck = checkPartitionCompleteness({ root: ROOT });
+    expect(partitionCheck.violations).toEqual([]);
+    expect(partitionCheck.ok).toBe(true);
 
     // 5. Anti-escape CI wiring:
     //    - This allowlist guard runs as a canary on EVERY targeted Bun PR so a newly added

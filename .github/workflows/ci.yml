@@ -135,6 +135,14 @@ jobs:
           fi
           emit "$run_binaries" "$docs_only" "$bun_mode" "$vitest_mode" "$vitest_partition"
 
+      # Independent partition completeness gate (R2 review fix): runs the
+      # dependency-free checker as its own required build step so deleting the
+      # vitest-only allowlist guard suite or adding a standalone *.test.ts under
+      # test/helpers|fixtures|__snapshots__ cannot silently open a coverage gap
+      # between the Bun and allowlist-only Vitest legs.
+      - name: Verify Vitest/Bun partition completeness
+        run: node scripts/check-vitest-partition.mjs
+
       # Even pure documentation PRs must pass the public domain leak check
       # (audit-public-domains.mjs scans README*.md, docs/, and docs-site/ using
       # Node built-ins only, requiring no dependency install).

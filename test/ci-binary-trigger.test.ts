@@ -1301,6 +1301,13 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
     expect(ci.jobs['bun-test-shards'].strategy?.matrix?.shard).toEqual([1, 2]);
     expect(ci.jobs['bun-test-shards']['timeout-minutes']).toBeGreaterThanOrEqual(55);
   });
+
+  it('runs the standalone partition completeness checker as a required build step (R2 coverage gate)', () => {
+    const buildSteps = (ci.jobs.build as { steps?: Array<{ name?: string; run?: string }> }).steps ?? [];
+    const checkerStep = buildSteps.find((step) => step.run?.includes('scripts/check-vitest-partition.mjs'));
+    expect(checkerStep, 'the build job must run scripts/check-vitest-partition.mjs').toBeTruthy();
+    expect(existsSync(join(ROOT, 'scripts/check-vitest-partition.mjs'))).toBe(true);
+  });
 });
 
 describe('vitest targeted fast-path classification and reverse dependency graph', () => {
