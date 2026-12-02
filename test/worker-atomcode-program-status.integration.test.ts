@@ -361,4 +361,124 @@ rl.on('line', async (line) => {
       rmSync(root, { recursive: true, force: true });
     }
   }, 60_000);
+
+  it('does not publish ready from a stale idle when the same burst immediately reports working', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-atomcode-osc7501-race-'));
+    const dataDir = join(root, 'data');
+    const home = join(root, 'home');
+    const atomcodeHome = join(root, 'atomcode-home');
+    const workDir = join(root, 'work');
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(home, { recursive: true });
+    mkdirSync(atomcodeHome, { recursive: true });
+    mkdirSync(workDir, { recursive: true });
+
+    const fakeBin = join(root, 'atomcode-bin');
+    writeFileSync(fakeBin, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+
+    // Fault runner: boot idle for the initial ready; on the test turn it emits
+    // idle THEN working (plus the running line) in a single stdout write — the
+    // R3 shared-path race where the flush-awaiting old idle must not publish
+    // prompt_ready over the newer working hold.
+    const raceRunner = join(root, 'fault-race-runner.mjs');
+    writeFileSync(
+      raceRunner,
+      `import { createInterface } from 'node:readline';
+const BEL = '\\x07';
+const ESC = '\\x1b';
+const osc7501 = (state) => ESC + ']7501;state=' + state + ':app=atomcode' + BEL;
+process.stdout.write('AtomCode runner ready (race).\\n');
+process.stdout.write('›\\n');
+process.stdout.write(osc7501('idle'));
+const rl = createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const prefix = '::botmux-atomcode:';
+  if (!line.startsWith(prefix)) return;
+  let payload;
+  try { payload = JSON.parse(Buffer.from(line.slice(prefix.length), 'base64').toString('utf8')); } catch { return; }
+  if (!payload || payload.type !== 'message') return;
+  process.stdout.write(osc7501('idle') + osc7501('working') + '[AtomCode] running…\\n');
+});
+`,
+    );
+
+    const sessionId = 'atomcode-osc7501-race';
+    let logs = '';
+    let worker: ReturnType<typeof spawnNodeTsScript> | undefined;
+    let promptReadyCount = 0;
+    let unexpected: string | null = null;
+    try {
+      worker = spawnNodeTsScript(resolve('src/worker.ts'), [], {
+        cwd: resolve('.'),
+        env: {
+          ...process.env,
+          NODE_ENV: 'test',
+          SESSION_DATA_DIR: dataDir,
+          BOTMUX_SESSION_ID: sessionId,
+          HOME: home,
+          USERPROFILE: home,
+          BOTMUX_HOME: join(home, '.botmux'),
+          ATOMCODE_HOME: atomcodeHome,
+          BOTMUX_NO_CLAIM: '1',
+          BOTMUX_TEST_ATOMCODE_RUNNER_PATH: raceRunner,
+        },
+        stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+      });
+      worker.stdout?.on('data', chunk => { logs += chunk.toString(); });
+      worker.stderr?.on('data', chunk => { logs += chunk.toString(); });
+
+      worker.on('message', (msg: any) => {
+        if (!msg || typeof msg !== 'object') return;
+        if (msg.type === 'error') {
+          unexpected = `worker error: ${msg.message}`;
+          return;
+        }
+        if (msg.type === 'prompt_ready') {
+          promptReadyCount += 1;
+          if (promptReadyCount === 1) {
+            // Boot ready: admit the race turn.
+            worker!.send({ type: 'message', content: 'race-1', turnId: 'turn-race-1', dispatchAttempt: 1 });
+          } else {
+            unexpected = `stale idle published prompt_ready #${promptReadyCount} after the idle→working burst`;
+          }
+          return;
+        }
+        if (msg.type === 'screen_update' && msg.status === 'idle' && msg.turnId === 'turn-race-1') {
+          unexpected = 'stale idle published screen_update:idle for turn-race-1 over the new working hold';
+        }
+      });
+      worker.on('error', err => { unexpected = `worker spawn error: ${err.message}`; });
+
+      worker.send({
+        type: 'init',
+        sessionId,
+        chatId: 'oc_test',
+        rootMessageId: 'om_root',
+        workingDir: workDir,
+        cliId: 'atomcode',
+        cliPathOverride: fakeBin,
+        backendType: 'pty',
+        prompt: '',
+        larkAppId: 'app_test',
+        larkAppSecret: 'test',
+        env: { ATOMCODE_HOME: atomcodeHome },
+      });
+
+      // Positive evidence the race burst was processed and the new guard aborted
+      // the stale continuation: the skip log carries heldBusy=true, i.e. the
+      // newer working had already re-armed the detector when the flush await
+      // resumed. (The busy-transition INFO log is gated on isPromptReady, which
+      // the submit path may already have revoked, so it is not a reliable signal.)
+      await waitFor(() => logs.includes('idle edge superseded after renderer flush'), 12_000);
+      // Settle window for any late spurious ready/screen message.
+      await new Promise(r => setTimeout(r, 1_500));
+
+      expect(unexpected).toBeNull();
+      expect(promptReadyCount).toBe(1);
+      expect(logs).toContain('heldBusy=true');
+    } finally {
+      if (worker) await killProcessTree(worker);
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 45_000);
 });

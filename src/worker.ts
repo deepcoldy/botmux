@@ -46605,6 +46605,23 @@ async function spawnCliBody(
         } catch (err: any) {
           log(`program-status idle renderer flush failed: ${err?.message ?? err}`);
         }
+        // The await yields to onPtyData's synchronous part loop: a later status
+        // in the same PTY burst (e.g. OSC 7501 idle immediately followed by
+        // working) is observed before this continuation resumes, and the busy
+        // transition has already revoked readiness. The stale idle edge must not
+        // register its settle and publish prompt_ready over the new working hold
+        // (R3 review 6147094174). Re-validate backend/generation and the
+        // detector's current idle cycle here; cancellation of a registered
+        // settle only covers busy that arrives after ptyIdleSettle.request().
+        if (
+          backend !== observedBackend
+          || !idleDetector
+          || idleDetector.programStatusHeldBusy()
+          || !idleDetector.isIdleNow()
+        ) {
+          log(`program-status idle edge superseded after renderer flush (backendChanged=${backend !== observedBackend}, heldBusy=${idleDetector?.programStatusHeldBusy() === true}, idleNow=${idleDetector?.isIdleNow() === true}); skipping ready`);
+          return;
+        }
       }
       ptyIdleSettle.request(() => {
         if (backend !== observedBackend) return;
