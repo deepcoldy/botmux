@@ -5,9 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRuntimeService, type BundledRuntimeCandidate } from '../../src/desktop/main/runtime-service.js';
 import { ensureBotmuxShim, inspectBotmuxShim, pathProvidesBotmux } from '../../src/desktop/host/cli-shim.js';
 import { classifyFleetOwnership, interpreterFromCommand, resolveFleetOwner } from '../../src/desktop/host/fleet-owner.js';
-import { bundledRuntimeForHost, dispatchHostLine, FRAME_PREFIX, launchPolicy, runtimeSelfUpdateAllowed, settleRestartMarker, shouldWritePathEntry } from '../../src/desktop/host/desktop-host.js';
+import { applyRuntimeUpdateWithRollback, bundledRuntimeForHost, dispatchHostLine, FRAME_PREFIX, launchPolicy, runtimeSelfUpdateAllowed, settleRestartMarker, shouldWritePathEntry } from '../../src/desktop/host/desktop-host.js';
 import { computeFleetAlignment } from '../../src/desktop/host/alignment.js';
-import { decideUpdateAction, isRestartPending, isShellUpdateAvailable, updatePolicyFromConfig } from '../../src/desktop/host/update-policy.js';
+import { decideUpdateAction, isRestartPending, isShellUpdateAvailable, shellAssetName, updatePolicyFromConfig } from '../../src/desktop/host/update-policy.js';
 import { appRuntimeBinaryPath, classifyBinaryInstall } from '../../src/core/binary-install-shape.js';
 import type { DesktopRuntimeState } from '../../src/desktop/shared/types.js';
 
@@ -337,11 +337,137 @@ describe('app update policy coexists with the CLI auto-update', () => {
     expect(isRestartPending({ fleetOwnedByApp: false, fleetRunning: true, supervisorStartedAt: started, runtimeMtimeMs: later })).toBe(false);
   });
 
-  it('offers a new Botmux.app only when that release actually ships the arm64 app', () => {
+  it('offers a new Botmux.app only when that release actually ships the matching arch DMG', () => {
     expect(isShellUpdateAvailable('3.56.0', '3.57.0', true)).toBe(true);
     expect(isShellUpdateAvailable('3.56.0', '3.57.0', false)).toBe(false);
     expect(isShellUpdateAvailable('3.57.0', '3.57.0', true)).toBe(false);
     expect(isShellUpdateAvailable(undefined, '3.57.0', true)).toBe(false);
+  });
+
+  it('maps shellAssetName to the current CPU architecture (arm64 vs x64)', () => {
+    expect(shellAssetName('3.60.0', 'arm64')).toBe('Botmux-3.60.0-mac-arm64.dmg');
+    expect(shellAssetName('3.60.0', 'x64')).toBe('Botmux-3.60.0-mac-x64.dmg');
+    expect(shellAssetName('3.60.0', 'ia32')).toBeNull();
+    expect(shellAssetName('3.60.0', 'riscv64')).toBeNull();
+  });
+});
+
+describe('applyRuntimeUpdateWithRollback', () => {
+  const identity = { dev: 1, ino: 42, size: 1_100_000, mtimeMs: 1_700_000_000_000 };
+  const replacedResult = {
+    asset: 'botmux-darwin-arm64',
+    target: '/Users/u/.botmux/app-runtime/botmux',
+    bytes: 1_100_000,
+    source: 'github-release' as const,
+    backupPath: '/Users/u/.botmux/app-runtime/botmux.prev',
+    installedIdentity: identity,
+  };
+
+  it('returns ok + shouldExit when swap and fleet restart succeed', async () => {
+    const rollbackBinary = vi.fn();
+    const restartBundled = vi.fn().mockResolvedValue({ code: 0, stdout: '', stderr: '' });
+    const outcome = await applyRuntimeUpdateWithRollback({
+      currentVersion: '3.59.0',
+      targetVersion: '3.60.0',
+      runtimePath: replacedResult.target,
+      shouldRestartFleet: true,
+      withLock: async fn => await fn(),
+      replaceBinary: vi.fn().mockResolvedValue(replacedResult),
+      rollbackBinary,
+      restartBundled,
+      log: () => {},
+    });
+    expect(outcome).toMatchObject({ ok: true, shouldExit: true });
+    expect(restartBundled).toHaveBeenCalledTimes(1);
+    expect(rollbackBinary).not.toHaveBeenCalled();
+  });
+
+  it('rolls back .prev and restores the previous fleet when restart fails after swap', async () => {
+    const rollbackBinary = vi.fn().mockReturnValue({ rolledBack: true, backupPath: replacedResult.backupPath });
+    const restartBundled = vi.fn()
+      .mockResolvedValueOnce({ code: 1, stdout: '', stderr: 'supervisor failed to start' })
+      .mockResolvedValueOnce({ code: 0, stdout: '', stderr: '' });
+    const outcome = await applyRuntimeUpdateWithRollback({
+      currentVersion: '3.59.0',
+      targetVersion: '3.60.0',
+      runtimePath: replacedResult.target,
+      shouldRestartFleet: true,
+      withLock: async fn => await fn(),
+      replaceBinary: vi.fn().mockResolvedValue(replacedResult),
+      rollbackBinary,
+      restartBundled,
+      log: () => {},
+    });
+    expect(outcome).toMatchObject({ ok: false, rolledBack: true, shouldExit: false });
+    expect(outcome.message).toContain('自动回滚');
+    expect(outcome.message).toContain('supervisor failed to start');
+    expect(rollbackBinary).toHaveBeenCalledWith(replacedResult.target, {
+      backupPath: replacedResult.backupPath,
+      expectedCurrentIdentity: identity,
+    });
+    expect(restartBundled).toHaveBeenCalledTimes(2);
+  });
+
+  it('rolls back when restartBundled throws', async () => {
+    const rollbackBinary = vi.fn().mockReturnValue({ rolledBack: true, backupPath: replacedResult.backupPath });
+    const restartBundled = vi.fn()
+      .mockRejectedValueOnce(new Error('spawn EACCES'))
+      .mockResolvedValueOnce({ code: 0, stdout: '', stderr: '' });
+    const outcome = await applyRuntimeUpdateWithRollback({
+      currentVersion: '3.59.0',
+      targetVersion: '3.60.0',
+      runtimePath: replacedResult.target,
+      shouldRestartFleet: true,
+      withLock: async fn => await fn(),
+      replaceBinary: vi.fn().mockResolvedValue(replacedResult),
+      rollbackBinary,
+      restartBundled,
+      log: () => {},
+    });
+    expect(outcome).toMatchObject({ ok: false, rolledBack: true, shouldExit: false });
+    expect(rollbackBinary).toHaveBeenCalledOnce();
+  });
+
+  it('does not overwrite a concurrent update when rollback reports target-changed', async () => {
+    const rollbackBinary = vi.fn().mockReturnValue({
+      rolledBack: false,
+      reason: 'target-changed',
+      backupPath: replacedResult.backupPath,
+    });
+    const restartBundled = vi.fn().mockResolvedValue({ code: 1, stdout: '', stderr: 'boom' });
+    const outcome = await applyRuntimeUpdateWithRollback({
+      currentVersion: '3.59.0',
+      targetVersion: '3.60.0',
+      runtimePath: replacedResult.target,
+      shouldRestartFleet: true,
+      withLock: async fn => await fn(),
+      replaceBinary: vi.fn().mockResolvedValue(replacedResult),
+      rollbackBinary,
+      restartBundled,
+      log: () => {},
+    });
+    expect(outcome).toMatchObject({ ok: false, rolledBack: false, shouldExit: false });
+    expect(outcome.message).toContain('并发更新');
+    expect(restartBundled).toHaveBeenCalledTimes(1);
+  });
+
+  it('skips fleet restart when shouldRestartFleet is false', async () => {
+    const restartBundled = vi.fn();
+    const rollbackBinary = vi.fn();
+    const outcome = await applyRuntimeUpdateWithRollback({
+      currentVersion: '3.59.0',
+      targetVersion: '3.60.0',
+      runtimePath: replacedResult.target,
+      shouldRestartFleet: false,
+      withLock: async fn => await fn(),
+      replaceBinary: vi.fn().mockResolvedValue(replacedResult),
+      rollbackBinary,
+      restartBundled,
+      log: () => {},
+    });
+    expect(outcome).toMatchObject({ ok: true, shouldExit: true });
+    expect(restartBundled).not.toHaveBeenCalled();
+    expect(rollbackBinary).not.toHaveBeenCalled();
   });
 });
 
