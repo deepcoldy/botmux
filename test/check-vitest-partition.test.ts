@@ -44,7 +44,11 @@ describe('check-vitest-partition checker', () => {
     expect(result.counts.vitestGlob).toBe(
       result.counts.bunCollected + result.counts.registeredFixtures,
     );
-    expect(result.counts.allowlist).toBeGreaterThan(500);
+    // Sanity floor for the Vitest-only slice. #4372 Batch 2 shrank the
+    // allowlist from 500+ to 371 entries (deduped scaffolding moved to the Bun
+    // universe); keep the floor below the current size so an accidental collapse
+    // still fails the guard while deliberate shrink batches update this value.
+    expect(result.counts.allowlist).toBeGreaterThan(300);
     expect(REGISTERED_CHILD_PROCESS_FIXTURES.map((entry) => entry.file)).toContain(
       'test/fixtures/bridge-marker-upsert-lock-race.test.ts',
     );
