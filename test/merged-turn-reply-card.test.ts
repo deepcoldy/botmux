@@ -808,6 +808,7 @@ describe('daemon unified reply-card, next-step, recap, and outcome coordination 
       sessionCliId: () => 'claude-code',
       isCodexFamilyCliId: () => false,
       codexCapacityRecoveryCli: () => false,
+      isCodexRecoverableErrorCode: () => false,
       privateReplyEnabled: () => false,
       absorbedMembersOfHost,
       recordTurnAbsorption,
