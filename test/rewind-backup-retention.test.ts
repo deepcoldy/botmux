@@ -475,6 +475,25 @@ describe('pruneRewindBackupsBeside (after a cut)', () => {
     expect(readFileSync(join(dataDir, 'rewind-backup-places', marker!), 'utf8')).toBe(resolve(projectDir));
   });
 
+  it.each(['full', 'removed'] as const)('retains the %s backup directory when the cut fails after the backup is written', async kind => {
+    const dataDir = tempDir();
+    const transcript = join(tempDir(), TRANSCRIPT);
+    const original = turns(3);
+    writeFileSync(transcript, original);
+    const [last] = scanClaudeTranscriptCheckpoints(transcript, 10);
+    const now = Date.now();
+    const backup = transcript + rewindBackupSuffix(now, kind);
+    expect(() => rewindClaudeTranscript(transcript, last!.offset, now, {
+      backup: kind,
+      onBackupWritten: path => registerRewindBackup(path, dataDir),
+      beforeCut: () => { throw new Error('stop before truncate'); },
+    })).toThrow('stop before truncate');
+    expect(readFileSync(transcript, 'utf8')).toBe(original);
+    expect(readFileSync(backup)).toEqual(Buffer.from(original).subarray(kind === 'full' ? 0 : last!.offset));
+    expect(await sweepRewindBackups(dataDir, { now: now + 31 * DAY })).toEqual([backup]);
+    expect(readFileSync(transcript, 'utf8')).toBe(original);
+  });
+
   it('leaves the backup it settles alone, however old it looks', async () => {
     const projectDir = tempDir();
     const transcript = join(projectDir, TRANSCRIPT);

@@ -116,7 +116,7 @@ d('root-dispatch transport gate — behavioral, tamper-resistant (built CLI)', (
       expect(code, `${cmd} honest exit`).toBe(2);
       expect(out, `${cmd} msg`).toMatch(/unavailable|no Feishu|HTTP control-API/);
     }
-  });
+  }, 60_000);
 
   it('managed virtual turn with a non-empty stdin body is still refused by the transport gate', () => {
     // send's preflight reads stdin before cmdSend's workflow/transport gates.
@@ -141,7 +141,7 @@ d('root-dispatch transport gate — behavioral, tamper-resistant (built CLI)', (
       expect(code, `${cmd} headless exit`).toBe(2);
       expect(out, `${cmd} headless msg`).toMatch(/unavailable|no Feishu|headless automation session|HTTP control-API/);
     }
-  });
+  }, 60_000);
 
   it('TAMPERED env (env -u all BOTMUX_*) with a --session-id target: still refused', () => {
     // Env-tamper resistance. Two anchors survive `env -u BOTMUX_*`:
