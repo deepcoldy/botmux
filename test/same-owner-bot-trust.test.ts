@@ -17,7 +17,7 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
 
 import { getBot, registerBot, loadBotConfigs } from '../src/bot-registry.js';
 import {
-  canOperate, canTalk, canRunAuthenticatedLocalBotDaemonCommand, evaluateBotTalk, evaluateTalk, isTrustedSameOwnerSiblingBot, isVerifiedLocalSiblingBot,
+  canOperate, canTalk, canRunAuthenticatedLocalBotDaemonCommand, evaluateAuthenticatedLocalBotTalk, evaluateBotTalk, evaluateTalk, isTrustedSameOwnerSiblingBot, isVerifiedLocalSiblingBot,
   learnSameOwnerSiblingCrossRef, trustsSameOwnerSiblingApp,
 } from '../src/im/lark/event-dispatcher.js';
 import { ensureBotChatGrantMatrix } from '../src/cli/exact-chat-grant-client.js';
@@ -105,6 +105,12 @@ describe('same-owner sibling bot can operate', () => {
       larkAppId: RECV, chatId: 'oc_1', senderOpenId: SIB_OPEN,
       senderAppId: SIB, cmd: '/repo', chatType: 'group',
     })).toBe(true);
+
+    writeFileSync(join(dir, `bot-openids-${RECV}.json`), '{}');
+    expect(evaluateBotTalk(RECV, 'oc_1', SIB_OPEN)).toEqual({ allowed: false, reason: 'none' });
+    expect(evaluateAuthenticatedLocalBotTalk({
+      larkAppId: RECV, chatId: 'oc_1', senderOpenId: SIB_OPEN, senderAppId: SIB,
+    })).toEqual({ allowed: true, reason: 'sameOwnerBot' });
   });
 
   it('a bot whose display name matches a sibling but whose identity is another app is not trusted', () => {

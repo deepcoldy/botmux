@@ -97,6 +97,37 @@ describe('dispatch launch source coordinator', () => {
     expect(store.get(dispatchId)).toMatchObject({ state: 'failed', errorCode: 'BAD_REQUEST' });
   });
 
+  it.each(['prepare', 'start'] as const)('keeps %s recoverable when the target returns an uncertain INTERNAL_ERROR', async mode => {
+    const store = createDispatchLaunchOperationStore({
+      dataDir: mkdtempSync(join(tmpdir(), 'dispatch-source-')), ownerLarkAppId: 'cli_source',
+    });
+    const coordinator = createDispatchLaunchSourceCoordinator({
+      sourceLarkAppId: 'cli_source', store,
+      targetDaemon: { larkAppId: 'cli_target', ipcPort: 9000, bootInstanceId: 'A'.repeat(43), dispatchLaunchIpcProtocol: 'v1' },
+      now: () => new Date('2026-09-03T10:00:00.000Z'),
+      request: async input => {
+        if (mode === 'start' && input.action === 'prepare') {
+          const source = store.get(dispatchId)!;
+          return { ok: true, status: 200, bodyRaw: JSON.stringify({
+            ok: true,
+            operation: {
+              ...source, owner: 'target', state: 'prepared',
+              effectiveOverride: { model: 'gpt', reasoningEffort: 'high' }, launchIdentity: identity,
+            },
+          }) };
+        }
+        return { ok: false, status: 500, bodyRaw: JSON.stringify({ ok: false, errorCode: 'INTERNAL_ERROR' }) };
+      },
+    });
+    if (mode === 'prepare') {
+      expect(await coordinator.prepare(prepareRequest)).toMatchObject({ ok: false, errorCode: 'INTERNAL_ERROR' });
+    } else {
+      expect((await coordinator.prepare(prepareRequest)).ok).toBe(true);
+      expect(await coordinator.start(dispatchId)).toMatchObject({ ok: false, errorCode: 'INTERNAL_ERROR' });
+    }
+    expect(store.get(dispatchId)?.state).toBe(mode === 'prepare' ? 'preparing' : 'starting');
+  });
+
   it('refuses topic start before transport when the target does not advertise the capability', async () => {
     const store = createDispatchLaunchOperationStore({
       dataDir: mkdtempSync(join(tmpdir(), 'dispatch-source-')), ownerLarkAppId: 'cli_source',
@@ -115,6 +146,18 @@ describe('dispatch launch source coordinator', () => {
       }),
     };
     await expect(coordinator.prepare(topicRequest)).rejects.toThrow('does not advertise topic-start IPC v1');
+    expect(request).not.toHaveBeenCalled();
+    expect(store.get(dispatchId)).toBeUndefined();
+
+    const capableCoordinator = createDispatchLaunchSourceCoordinator({
+      sourceLarkAppId: 'cli_source', store,
+      targetDaemon: {
+        larkAppId: 'cli_target', ipcPort: 9000, bootInstanceId: 'A'.repeat(43),
+        dispatchLaunchIpcProtocol: 'v1', dispatchLaunchTopicStartProtocol: 'v1',
+      },
+      now: () => new Date('2026-09-03T10:00:00.000Z'), request,
+    });
+    await expect(capableCoordinator.prepare(topicRequest)).rejects.toThrow('requires the source app credential');
     expect(request).not.toHaveBeenCalled();
     expect(store.get(dispatchId)).toBeUndefined();
   });

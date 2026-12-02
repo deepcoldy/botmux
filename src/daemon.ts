@@ -845,6 +845,7 @@ import { createDispatchLaunchTargetCoordinator, type DispatchLaunchTargetCoordin
 import { parseDispatchLaunchIpcBody, type DispatchLaunchIpcMutation } from './core/dispatch-launch-ipc-body.js';
 import {
   createDispatchLaunchIpcNonceStore,
+  dispatchLaunchIpcSourceAccepted,
   DISPATCH_LAUNCH_IPC_HEADERS,
   DISPATCH_LAUNCH_IPC_ROUTE_PREFIX,
   loadDispatchLaunchIpcSecret,
@@ -1211,7 +1212,7 @@ function startAdminUnionsPublisher(larkAppId: string): void {
   void publisher.publish();
 }
 let vcMeetingTerminalReconciler: VcMeetingTerminalReconciler | undefined;
-import { isBotMentioned, getGroupStats, fetchBotProfileFromLark, setSelfMentionNameObserver, createLarkEventDispatcherRuntime, startLarkEventDispatcher, markForwardFollowupsSessionsReady, writeBotInfoFile, canOperate, canOperateBotSender, canRunDaemonCommand, canRunAuthenticatedLocalBotDaemonCommand, humanCanRunDaemonCommand, evaluateTalk, evaluateBotTalk, evaluateAskAnswerTalk, askCustomReplyCandidate, grantCommandRestriction, isKnownPeerBot, resolveSiblingBotNameByUnionId, checkRequiredScopes, ensureVcMeetingEventsSubscribed, ensureMessageUpdatedEventSubscribed, ensureMessageRecalledEventSubscribed, ensureChatDisbandedEventSubscribed, type RoutingContext, type TalkEvaluation, type DocCommentContext, type EventHandlers, type LarkEventDispatcherRuntime } from './im/lark/event-dispatcher.js';
+import { isBotMentioned, getGroupStats, fetchBotProfileFromLark, setSelfMentionNameObserver, createLarkEventDispatcherRuntime, startLarkEventDispatcher, markForwardFollowupsSessionsReady, writeBotInfoFile, canOperate, canOperateBotSender, canRunDaemonCommand, canRunAuthenticatedLocalBotDaemonCommand, humanCanRunDaemonCommand, evaluateTalk, evaluateBotTalk, evaluateAuthenticatedLocalBotTalk, evaluateAskAnswerTalk, askCustomReplyCandidate, grantCommandRestriction, isKnownPeerBot, resolveSiblingBotNameByUnionId, checkRequiredScopes, ensureVcMeetingEventsSubscribed, ensureMessageUpdatedEventSubscribed, ensureMessageRecalledEventSubscribed, ensureChatDisbandedEventSubscribed, type RoutingContext, type TalkEvaluation, type DocCommentContext, type EventHandlers, type LarkEventDispatcherRuntime } from './im/lark/event-dispatcher.js';
 import { commitDocCommentPollCursor, docCommentThreadAnchor, getDocSubscription, isDocNativeWatchSubscription, isPollingDocTriggerMode, listAllDocSubscriptions, normalizeDocNativeWatchSubscription, putDocSubscription, recordDocWatchActivity, removeDocSubscription, settleDocCommentWsDelivery, type DocSubscription } from './services/doc-subs-store.js';
 import { BOT_REPLY_SENTINEL, subscribeDocFile, unsubscribeDocFile, addCommentReactionChecked, removeCommentReaction, hasBotSentinel, isBotAuthoredReply, listDocComments, polledReplyTriggerAllowed, type DocCommentReactionIdentity } from './im/lark/doc-comment.js';
 import { classifyLarkError } from './im/lark/error-classify.js';
@@ -9454,6 +9455,14 @@ async function dispatchLaunchIpcRoute(
     secret,
     target: { larkAppId: selfV3LarkAppId, bootInstanceId: selfV3BootInstanceId },
     nonceStore: dispatchLaunchIpcNonces,
+    resolveSourceCredential: sourceLarkAppId => {
+      try {
+        const source = loadBotConfigsCached().find(cfg => cfg.larkAppId === sourceLarkAppId && cfg.apiOnly !== true);
+        return source?.larkAppSecret || undefined;
+      } catch {
+        return undefined;
+      }
+    },
   });
   if (!verified.ok) {
     logger.warn(`[dispatch-launch-ipc] rejected ${action ?? 'query'}: ${verified.reason}`);
@@ -9465,13 +9474,29 @@ async function dispatchLaunchIpcRoute(
     return reply(400, { ok: false, errorCode: 'BAD_REQUEST' });
   }
   try {
+    const sourceAccepted = (claimedSourceLarkAppId: string, topicStart: boolean) =>
+      dispatchLaunchIpcSourceAccepted({
+        authenticatedSourceLarkAppId: verified.sourceLarkAppId,
+        claimedSourceLarkAppId, topicStart,
+      });
+    const sourceRefusal = () => reply(403, {
+      ok: false, errorCode: 'UNAUTHORIZED_SOURCE', message: 'source app proof is missing or does not match the operation',
+    });
     if (!action) {
       const operation = dispatchLaunchTargetCoordinator.query(params.dispatchId);
+      if (operation && !sourceAccepted(operation.sourceLarkAppId, !!operation.kickoff.payload.topicStart)) return sourceRefusal();
       return operation ? reply(200, { ok: true, operation }) : reply(404, { ok: false, errorCode: 'OPERATION_NOT_FOUND' });
     }
     const parsed = parseDispatchLaunchIpcBody(action, verified.bodyRaw);
     if (!parsed.ok || parsed.body.value.dispatchId !== params.dispatchId) {
       return reply(400, { ok: false, errorCode: 'BAD_REQUEST' });
+    }
+    if (action === 'prepare') {
+      const body = parsed.body.value as import('./core/dispatch-launch-contract.js').DispatchLaunchPrepareRequestV1;
+      if (!sourceAccepted(body.source.larkAppId, !!body.kickoff.payload.topicStart)) return sourceRefusal();
+    } else {
+      const operation = dispatchLaunchTargetCoordinator.query(params.dispatchId);
+      if (operation && !sourceAccepted(operation.sourceLarkAppId, !!operation.kickoff.payload.topicStart)) return sourceRefusal();
     }
     const result = action === 'prepare'
       ? await dispatchLaunchTargetCoordinator.prepare(parsed.body.value as import('./core/dispatch-launch-contract.js').DispatchLaunchPrepareRequestV1)
@@ -37742,8 +37767,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       // callerUnionId is source testimony about the human behind the dispatch,
       // never the source bot's Lark-stamped union_id. Passing it into
       // evaluateBotTalk would incorrectly activate the team-bot trust leg.
-      authorizeTalk: (chatId, sourceOpenId) =>
-        evaluateBotTalk(cfg.larkAppId, chatId, sourceOpenId),
+      authorizeTalk: (chatId, sourceOpenId, sourceLarkAppId) =>
+        evaluateAuthenticatedLocalBotTalk({ larkAppId: cfg.larkAppId, chatId, senderOpenId: sourceOpenId, senderAppId: sourceLarkAppId }),
       consumeQuotaOnce: ({ receiptId, quotaKey, grantChatId, sourceOpenId }) =>
         consumeDispatchLaunchQuotaOnce({
           larkAppId: cfg.larkAppId, receiptId, quotaKey, sourceOpenId,

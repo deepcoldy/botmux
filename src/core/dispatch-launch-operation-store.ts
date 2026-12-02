@@ -103,6 +103,7 @@ export interface DispatchLaunchOperationStore {
   }): DispatchLaunchOperationV1;
   listRecoverable(): DispatchLaunchOperationV1[];
   listAwaitingProof(): Array<Extract<DispatchLaunchOperationV1, { state: 'awaiting_proof' }>>;
+  listRecoveryConflicts(): Array<{ dispatchId: string; error: DispatchLaunchOperationConflictError }>;
 }
 
 type StoredOperation = { path: string; operation: DispatchLaunchOperationV1 };
@@ -143,9 +144,11 @@ export function createDispatchLaunchOperationStore(input: {
   };
   const listMatching = (
     predicate: (operation: DispatchLaunchOperationV1) => boolean,
+    conflicts?: Array<{ dispatchId: string; error: DispatchLaunchOperationConflictError }>,
   ): DispatchLaunchOperationV1[] => {
     const operations: DispatchLaunchOperationV1[] = [];
     const seen = new Set<string>();
+    const conflictIds = new Set<string>();
     for (const topicStart of [false, true]) {
       const directory = ownerDirectory(input.dataDir, input.ownerLarkAppId, topicStart);
       if (!existsSync(directory)) continue;
@@ -155,10 +158,23 @@ export function createDispatchLaunchOperationStore(input: {
         if (!operation) continue;
         assertOwner(operation);
         if (seen.has(operation.dispatchId)) {
-          throw new DispatchLaunchOperationConflictError(
-            'dispatch id exists in both ordinary and topic-start operation stores', operation,
-          );
+          if (!conflictIds.has(operation.dispatchId)) {
+            conflictIds.add(operation.dispatchId);
+            // The conflicting id is unusable, but it must not hold every other
+            // durable operation hostage during startup recovery.
+            for (let index = operations.length - 1; index >= 0; index -= 1) {
+              if (operations[index]!.dispatchId === operation.dispatchId) operations.splice(index, 1);
+            }
+            conflicts?.push({
+              dispatchId: operation.dispatchId,
+              error: new DispatchLaunchOperationConflictError(
+                'dispatch id exists in both ordinary and topic-start operation stores', operation,
+              ),
+            });
+          }
+          continue;
         }
+        if (conflictIds.has(operation.dispatchId)) continue;
         seen.add(operation.dispatchId);
         if (predicate(operation)) operations.push(operation);
       }
@@ -234,6 +250,11 @@ export function createDispatchLaunchOperationStore(input: {
     },
     listAwaitingProof() {
       return listMatching(operation => operation.state === 'awaiting_proof') as Array<Extract<DispatchLaunchOperationV1, { state: 'awaiting_proof' }>>;
+    },
+    listRecoveryConflicts() {
+      const conflicts: Array<{ dispatchId: string; error: DispatchLaunchOperationConflictError }> = [];
+      listMatching(() => false, conflicts);
+      return conflicts;
     },
   };
 }

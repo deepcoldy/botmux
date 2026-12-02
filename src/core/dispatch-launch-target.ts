@@ -38,7 +38,7 @@ export interface DispatchLaunchTargetDependencies {
   capacityAvailable(): boolean;
   resolveSourceOpenId(chatId: string, sourceLarkAppId: string): Promise<string>;
   /** Authorize the target-app-scoped source bot identity only. */
-  authorizeTalk(chatId: string, sourceOpenId: string): {
+  authorizeTalk(chatId: string, sourceOpenId: string, sourceLarkAppId: string): {
     allowed: boolean;
     reason: string;
     quotaKey?: string;
@@ -209,7 +209,7 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
     let sourceOpenId: string;
     try { sourceOpenId = await deps.resolveSourceOpenId(request.chatId, request.source.larkAppId); }
     catch { failOperation(created, 'TARGET_NOT_IN_CHAT'); return fail('TARGET_NOT_IN_CHAT', 'source identity cannot be bound in target chat'); }
-    const talk = deps.authorizeTalk(request.chatId, sourceOpenId);
+    const talk = deps.authorizeTalk(request.chatId, sourceOpenId, request.source.larkAppId);
     if (!talk.allowed) { failOperation(created, 'UNAUTHORIZED_SOURCE'); return fail('UNAUTHORIZED_SOURCE', 'source bot is not allowed to talk to target'); }
 
     const topic = request.kickoff.payload.topicStart
@@ -382,6 +382,9 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
   };
 
   const recover = async (): Promise<void> => {
+    for (const conflict of deps.operationStore.listRecoveryConflicts()) {
+      deps.onRecoveryError?.(conflict.dispatchId, conflict.error);
+    }
     for (const operation of deps.operationStore.listRecoverable()) {
       try {
         if (operation.state === 'created' || operation.state === 'preparing') {

@@ -211,6 +211,7 @@ describe('dispatch launch target coordinator', () => {
     });
     const source = createDispatchLaunchSourceCoordinator({
       sourceLarkAppId: 'cli_source', store: sourceStore,
+      sourceCredential: { larkAppId: 'cli_source', secret: 'source-app-secret' },
       targetDaemon: {
         larkAppId: 'cli_target', ipcPort: 9000, bootInstanceId: 'A'.repeat(43),
         dispatchLaunchIpcProtocol: 'v1', dispatchLaunchTopicStartProtocol: 'v1',
@@ -235,6 +236,49 @@ describe('dispatch launch target coordinator', () => {
     expect(target.effects.worker).toHaveBeenCalledTimes(1);
   });
 
+  it('reconciles an ordinary launch after a target 500 instead of freezing a false source failure', async () => {
+    const target = setup();
+    const transition = target.operationStore.transition.bind(target.operationStore);
+    let crash = true;
+    vi.spyOn(target.operationStore, 'transition').mockImplementation(input => {
+      if (crash && input.next.state === 'awaiting_proof') {
+        crash = false;
+        throw new Error('awaiting checkpoint write failed');
+      }
+      return transition(input);
+    });
+    const sourceStore = createDispatchLaunchOperationStore({
+      dataDir: mkdtempSync(join(tmpdir(), 'dispatch-source-')), ownerLarkAppId: 'cli_source',
+    });
+    const source = createDispatchLaunchSourceCoordinator({
+      sourceLarkAppId: 'cli_source', store: sourceStore,
+      targetDaemon: { larkAppId: 'cli_target', ipcPort: 9000, bootInstanceId: 'A'.repeat(43), dispatchLaunchIpcProtocol: 'v1' },
+      now: () => new Date('2026-09-03T10:00:00.000Z'),
+      request: async input => {
+        try {
+          const result = input.action === 'prepare'
+            ? await target.coordinator.prepare(input.body as DispatchLaunchPrepareRequestV1)
+            : await target.coordinator.start(input.body as Parameters<typeof target.coordinator.start>[0]);
+          return { ok: true, status: 200, bodyRaw: JSON.stringify(result) };
+        } catch {
+          return { ok: false, status: 500, bodyRaw: JSON.stringify({ ok: false, errorCode: 'INTERNAL_ERROR' }) };
+        }
+      },
+    });
+    const req = request();
+    expect((await source.prepare(req)).ok).toBe(true);
+    expect(await source.start(DISPATCH_ID)).toMatchObject({ ok: false, errorCode: 'INTERNAL_ERROR' });
+    expect(sourceStore.get(DISPATCH_ID)?.state).toBe('starting');
+    expect(target.operationStore.get(DISPATCH_ID)).toMatchObject({ state: 'starting', workerGeneration: 1 });
+
+    await target.coordinator.recover();
+    expect(target.operationStore.get(DISPATCH_ID)?.state).toBe('awaiting_proof');
+    expect(sourceStore.get(DISPATCH_ID)?.state).toBe('starting');
+    expect(await source.start(DISPATCH_ID)).toMatchObject({ ok: true, operation: { state: 'awaiting_proof' } });
+    expect(sourceStore.get(DISPATCH_ID)?.state).toBe('awaiting_proof');
+    expect(target.effects.worker).toHaveBeenCalledTimes(1);
+  });
+
   it('fails closed before admission when target policy denies the source', async () => {
     const { coordinator, admissionStore, operationStore } = setup();
     const denied = request();
@@ -249,8 +293,8 @@ describe('dispatch launch target coordinator', () => {
     const withCaller = request();
     withCaller.source.callerUnionId = 'on_human';
     expect(await coordinator.prepare(withCaller)).toMatchObject({ ok: true, operation: { state: 'prepared' } });
-    expect(effects.authorizeTalk).toHaveBeenCalledWith('oc_chat', 'ou_source');
-    expect(effects.authorizeTalk.mock.calls[0]).toHaveLength(2);
+    expect(effects.authorizeTalk).toHaveBeenCalledWith('oc_chat', 'ou_source', 'cli_source');
+    expect(effects.authorizeTalk.mock.calls[0]).toHaveLength(3);
   });
 
   it('expires a prepared operation without running side effects', async () => {

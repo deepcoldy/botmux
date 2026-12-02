@@ -143,7 +143,11 @@ describe('dispatch launch operation store', () => {
 
     writeFileSync(join(legacyDir, `${topic.dispatchId}.json`), `${JSON.stringify(topic)}\n`);
     expect(() => store.get(topic.dispatchId)).toThrow(DispatchLaunchOperationConflictError);
-    expect(() => store.listRecoverable()).toThrow(DispatchLaunchOperationConflictError);
+    expect(store.listRecoverable()).toEqual([ordinary]);
+    expect(store.listRecoveryConflicts()).toEqual([{
+      dispatchId: topic.dispatchId,
+      error: expect.any(DispatchLaunchOperationConflictError),
+    }]);
   });
 
   it('rejects owner, identity, illegal transition, stale state, and post-prepare tuple changes', () => {

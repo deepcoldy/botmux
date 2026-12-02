@@ -9,6 +9,7 @@ import {
 } from './dispatch-launch-contract.js';
 import type { DispatchLaunchOperationStore } from './dispatch-launch-operation-store.js';
 import { requestDispatchLaunchIpc, type DispatchLaunchIpcResponse } from './dispatch-launch-ipc-client.js';
+import type { DispatchLaunchIpcSourceCredential } from './dispatch-launch-ipc-auth.js';
 import type { OnlineDaemonInfo } from '../utils/daemon-discovery.js';
 
 export interface DispatchLaunchSourceDependencies {
@@ -16,6 +17,7 @@ export interface DispatchLaunchSourceDependencies {
   store: DispatchLaunchOperationStore;
   targetDaemon: Pick<OnlineDaemonInfo, 'larkAppId' | 'ipcPort' | 'bootInstanceId' | 'dispatchLaunchIpcProtocol' | 'dispatchLaunchTopicStartProtocol'>;
   now(): Date;
+  sourceCredential?: DispatchLaunchIpcSourceCredential;
   request?(input: Parameters<typeof requestDispatchLaunchIpc>[0]): Promise<DispatchLaunchIpcResponse>;
 }
 
@@ -59,6 +61,12 @@ export function createDispatchLaunchSourceCoordinator(deps: DispatchLaunchSource
     if (request.kickoff.payload.topicStart && deps.targetDaemon.dispatchLaunchTopicStartProtocol !== 'v1') {
       throw new Error('dispatch launch target does not advertise topic-start IPC v1');
     }
+    if (deps.sourceCredential && deps.sourceCredential.larkAppId !== deps.sourceLarkAppId) {
+      throw new Error('dispatch launch source credential identity mismatch');
+    }
+    if (request.kickoff.payload.topicStart && !deps.sourceCredential?.secret) {
+      throw new Error('topic-start launch requires the source app credential');
+    }
   };
   const toSource = (target: DispatchLaunchOperationV1, current: DispatchLaunchOperationV1): DispatchLaunchOperationV1 => ({
     ...target, owner: 'source', createdAt: current.createdAt, updatedAt: deps.now().toISOString(),
@@ -91,7 +99,10 @@ export function createDispatchLaunchSourceCoordinator(deps: DispatchLaunchSource
     if (source.targetLarkAppId !== deps.targetDaemon.larkAppId) {
       throw new Error('dispatch launch target descriptor mismatch');
     }
-    const result = decodeResponse(await invoke({ daemon: deps.targetDaemon, dispatchId }));
+    const result = decodeResponse(await invoke({
+      daemon: deps.targetDaemon, dispatchId,
+      ...(deps.sourceCredential ? { sourceCredential: deps.sourceCredential } : {}),
+    }));
     if (result.ok) validatePeer(result.operation, source);
     return result;
   };
@@ -103,12 +114,20 @@ export function createDispatchLaunchSourceCoordinator(deps: DispatchLaunchSource
       next: { ...operation, state: 'preparing', updatedAt: deps.now().toISOString() },
     });
     if (operation.state !== 'preparing') return { ok: true as const, operation };
-    const result = decodeResponse(await invoke({ daemon: deps.targetDaemon, dispatchId: request.dispatchId, action: 'prepare', body: request }));
+    const result = decodeResponse(await invoke({
+      daemon: deps.targetDaemon, dispatchId: request.dispatchId, action: 'prepare', body: request,
+      ...(deps.sourceCredential ? { sourceCredential: deps.sourceCredential } : {}),
+    }));
     if (!result.ok) {
-      deps.store.transition({
-        dispatchId: operation.dispatchId, expectedState: 'preparing',
-        next: { ...operation, state: 'failed', errorCode: result.errorCode, updatedAt: deps.now().toISOString() },
-      });
+      // A target-side 500 is an uncertain observation: the target may have
+      // committed some or all launch effects. Keep the source recoverable so
+      // a later prepare/query can reconcile instead of freezing a false failure.
+      if (result.errorCode !== 'INTERNAL_ERROR') {
+        deps.store.transition({
+          dispatchId: operation.dispatchId, expectedState: 'preparing',
+          next: { ...operation, state: 'failed', errorCode: result.errorCode, updatedAt: deps.now().toISOString() },
+        });
+      }
       return result;
     }
     validatePeer(result.operation, operation);
@@ -141,12 +160,18 @@ export function createDispatchLaunchSourceCoordinator(deps: DispatchLaunchSource
         kickoffDigest: startable.kickoff.digest, policyDigest: startable.launchIdentity.policyDigest,
         launchIdentityDigest: dispatchLaunchIdentityDigest(startable.launchIdentity),
       },
+      ...(deps.sourceCredential ? { sourceCredential: deps.sourceCredential } : {}),
     }));
     if (!result.ok) {
-      deps.store.transition({
-        dispatchId, expectedState: 'starting',
-        next: { ...operation, state: 'failed', errorCode: result.errorCode, updatedAt: deps.now().toISOString() },
-      });
+      // The target may have forked before its response failed. Do not turn an
+      // uncertain 500 into a permanent source failure; a retry observes the
+      // target's durable checkpoints and converges both sides.
+      if (result.errorCode !== 'INTERNAL_ERROR') {
+        deps.store.transition({
+          dispatchId, expectedState: 'starting',
+          next: { ...operation, state: 'failed', errorCode: result.errorCode, updatedAt: deps.now().toISOString() },
+        });
+      }
       return result;
     }
     validatePeer(result.operation, operation);

@@ -3353,6 +3353,30 @@ export function canRunDaemonCommand(
  * testimony, and must resolve back to that exact configured sibling app.
  * This is the IPC counterpart of Lark's event-stamped bot union identity.
  */
+export function resolveAuthenticatedLocalBotSenderUnionId(input: {
+  larkAppId: string;
+  senderAppId: string;
+}): string | undefined {
+  const recordedUnionId = getBotUnionId(config.session.dataDir, input.senderAppId);
+  const sibling = resolveLocalSiblingBotByUnionId(
+    config.session.dataDir, input.larkAppId, recordedUnionId,
+  );
+  return sibling?.larkAppId === input.senderAppId ? recordedUnionId : undefined;
+}
+
+/** Bot-talk authorization with the same target-owned IPC identity as /repo. */
+export function evaluateAuthenticatedLocalBotTalk(input: {
+  larkAppId: string;
+  chatId: string;
+  senderOpenId: string;
+  senderAppId: string;
+}): TalkEvaluation {
+  return evaluateBotTalk(
+    input.larkAppId, input.chatId, input.senderOpenId,
+    resolveAuthenticatedLocalBotSenderUnionId(input), input.senderAppId,
+  );
+}
+
 export function canRunAuthenticatedLocalBotDaemonCommand(input: {
   larkAppId: string;
   chatId: string;
@@ -3361,11 +3385,7 @@ export function canRunAuthenticatedLocalBotDaemonCommand(input: {
   cmd: string;
   chatType?: 'p2p' | 'group';
 }): boolean {
-  const recordedUnionId = getBotUnionId(config.session.dataDir, input.senderAppId);
-  const sibling = resolveLocalSiblingBotByUnionId(
-    config.session.dataDir, input.larkAppId, recordedUnionId,
-  );
-  const senderUnionId = sibling?.larkAppId === input.senderAppId ? recordedUnionId : undefined;
+  const senderUnionId = resolveAuthenticatedLocalBotSenderUnionId(input);
   return canRunDaemonCommand(
     input.larkAppId, input.chatId, input.senderOpenId, senderUnionId, input.cmd,
     undefined, input.chatType, true, senderUnionId !== undefined, input.senderAppId,
