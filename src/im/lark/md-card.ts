@@ -458,6 +458,8 @@ export interface CardUsageSnapshot {
   /** bots.json `cardFooterExtension` 命令给出的自定义段（已收成短单行纯文本），
    *  渲染时转义并接在用量段末尾。缺省 ⇒ 与未配置时逐字节相同。 */
   extensionSegments?: string[];
+  /** Cumulative provider credit consumption (e.g. Qoder hosted subscription models). */
+  credits?: number;
 }
 
 export interface ReplyCardFooter {
@@ -825,23 +827,34 @@ export function cardUsageFooterSegment(
       + (overThreshold ? ` · ${t('card.context.compact_hint', undefined, locale)}` : ''),
     );
   } else if (usage.context && isNonNegativeFinite(usage.context.usedTokens)) {
-    const used = compactTokenCount(usage.context.usedTokens);
     const window = usage.context.windowTokens;
-    const windowSuffix = isNonNegativeFinite(window) && window > 0
-      ? `/${compactTokenCount(window)}`
-      : '';
+    const hasWindow = isNonNegativeFinite(window) && window > 0;
     const pct = contextPercentUsed(usage);
-    const percentSuffix = pct !== undefined ? ` (${pct}%)` : '';
-    const suffix = `${windowSuffix}${percentSuffix}`;
     // 「建议压缩」提示（streaming 卡片）。曾经它是**独立一行** `📊 上下文 N%`，
     // 与本 footer 同源（都读 percentUsed）⟹ 同一个百分比在一张卡上出现两次，
     // 且那一行还比这里少了绝对值。现在只在这一行的上下文段尾追加提示，不再多占一行。
     // 无百分比（Claude Code 的 transcript 没有上下文窗口字段）时天然不触发。
     const overThreshold = contextOverCompactThreshold(usage, opts?.compactHintThreshold);
-    parts.push(
-      `${t('card.usage.context', undefined, locale)} ${used}${suffix}`
-      + (overThreshold ? ` · ${t('card.context.compact_hint', undefined, locale)}` : ''),
-    );
+    if (usage.context.usedTokens === 0 && !hasWindow && pct !== undefined) {
+      // Ratio-only context measurement (e.g. Qoder hosted models that report
+      // context_usage_ratio without exposing token counts): render `ctx 11%`
+      // instead of a misleading `上下文 0 (11%)`.
+      parts.push(
+        `${t('card.usage.ctx', undefined, locale)} ${pct}%`
+        + (overThreshold ? ` · ${t('card.context.compact_hint', undefined, locale)}` : ''),
+      );
+    } else {
+      const used = compactTokenCount(usage.context.usedTokens);
+      const windowSuffix = hasWindow
+        ? `/${compactTokenCount(window)}`
+        : '';
+      const percentSuffix = pct !== undefined ? ` (${pct}%)` : '';
+      const suffix = `${windowSuffix}${percentSuffix}`;
+      parts.push(
+        `${t('card.usage.context', undefined, locale)} ${used}${suffix}`
+        + (overThreshold ? ` · ${t('card.context.compact_hint', undefined, locale)}` : ''),
+      );
+    }
   }
   // 账号级配额（statusline 独有）：5h / 7d 滚动窗口用量，footer 与 streaming 都渲染——
   // 它比 Token 累计更值得占 footer 的位置（用户关心的是「还能跑多久」）。
@@ -851,6 +864,12 @@ export function cardUsageFooterSegment(
     if (fiveHour !== undefined) parts.push(`${t('card.usage.quota_5h', undefined, locale)} ${fiveHour}%`);
     const sevenDay = quotaPercent(quota.sevenDayPercent);
     if (sevenDay !== undefined) parts.push(`${t('card.usage.quota_7d', undefined, locale)} ${sevenDay}%`);
+  }
+  if (isNonNegativeFinite(usage.credits) && usage.credits > 0) {
+    const formattedCredits = usage.credits.toFixed(2);
+    if (Number(formattedCredits) > 0) {
+      parts.push(`${formattedCredits} credits`);
+    }
   }
   // 自定义扩展段（cardFooterExtension）：footer 与 streaming 都渲染，排在账号配额之后。
   for (const segment of usage.extensionSegments ?? []) {
@@ -1421,6 +1440,11 @@ export interface ExtractedReplyCardHeading {
   heading?: string;
 }
 
+function stripCodexCitationMarkers(input: string): string {
+  // Feishu displays Codex's private citation markers as literal text.
+  return input.replace(/\uE200cite(?:\uE202turn\d+[a-z]+\d+)+\uE201/g, '');
+}
+
 function inlineTokenPlainText(token: Token | undefined): string {
   if (!token) return '';
   if (!Array.isArray(token.children)) return token.content.trim();
@@ -1443,7 +1467,7 @@ function inlineTokenPlainText(token: Token | undefined): string {
  */
 export function extractFirstReplyCardHeading(input: string): ExtractedReplyCardHeading {
   if (!input) return { markdown: input };
-  const parseInput = unescapeFenceLines(input);
+  const parseInput = unescapeFenceLines(stripCodexCitationMarkers(input));
   const tokens = md.parse(parseInput, {});
   for (let index = 0; index < tokens.length; index++) {
     const token = tokens[index];
@@ -1488,6 +1512,7 @@ export function buildCardBodyElements(
   diagnostics?: CardRenderDiagnostic[],
 ): any[] {
   if (!input) return [];
+  input = stripCodexCitationMarkers(input);
   // Recover model-escaped fences first so markdown-it can classify their
   // contents as code before local-link normalization inspects link tokens.
   input = prepareCardMarkdown(input, cwd, localHomeLinkMode);

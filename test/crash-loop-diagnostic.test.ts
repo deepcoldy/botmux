@@ -12,6 +12,12 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { EventEmitter } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { readJsonLines } from './helpers/read-json-lines.js';
+import { spawnNodeTsScript } from './helpers/ts-runner.js';
+import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 
 // ─── Mocks (mirror worker-ready-display-mode.test.ts harness) ────────────────
 
@@ -204,6 +210,103 @@ describe("crash-loop diagnostic terminal (daemon 'claude_exit' handler)", () => 
       { sourceSessionId: 'sid-riff-no-restart' },
     );
   });
+
+  it('automatically retries DSH after initialize times out and delivers the queued first turn once', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-dsh-startup-retry-'));
+    const sdkLog = join(root, 'sdk.jsonl');
+    const sid = 'dsh-first-startup-retry';
+    const turnId = 'om_dsh_first_startup_retry';
+    const prompt = '<user_message>queued first request</user_message>';
+    const bridge = makeFakeWorker();
+    const ds = makeDs(sid, bridge);
+    ds.session.cliId = 'dsh';
+    ds.session.backendType = 'pty';
+    ds.suppressRecoveryCard = true;
+    __testOnly_setupWorkerHandlers(ds, bridge);
+
+    const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
+      cwd: resolve('.'),
+      env: {
+        ...process.env,
+        HOME: root,
+        DSH_HOME: join(root, '.dsh'),
+        NODE_ENV: 'test',
+        NODE_OPTIONS: [process.env.NODE_OPTIONS, '--import=tsx'].filter(Boolean).join(' '),
+        BOTMUX_TEST_DSH_RUNNER_PATH: resolve('test/fixtures/dsh-initialize-timeout-runner.ts'),
+        BOTMUX_WORKER_HTTP_HOST: '127.0.0.1',
+        SESSION_DATA_DIR: root,
+        BOTMUX_SESSION_ID: sid,
+        LARK_APP_ID: 'app_test',
+        LARK_APP_SECRET: 'secret',
+        FAKE_DSH_SCENARIO: 'initialize-timeout-once',
+        FAKE_DSH_LOG: sdkLog,
+        FAKE_DSH_STORE: join(root, 'fake-native-store'),
+      },
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    });
+    const diagnostics: string[] = [];
+    child.stdout?.on('data', data => diagnostics.push(String(data)));
+    child.stderr?.on('data', data => diagnostics.push(String(data)));
+    bridge.send.mockImplementation((message: DaemonToWorker) => child.send(message));
+    const events: WorkerToDaemon[] = [];
+    child.on('message', (raw: unknown) => {
+      const event = raw as WorkerToDaemon;
+      events.push(event);
+      // Only lifecycle IPC crosses this bridge. Feishu UI/final delivery is
+      // outside this integration; the Worker and restart policy are real.
+      if (event.type === 'claude_exit' || event.type === 'restart_result') bridge.emit('message', event);
+    });
+    try {
+      child.send({
+        type: 'init', sessionId: sid, chatId: ds.chatId, rootMessageId: ds.session.rootMessageId!,
+        workingDir: resolve('.'), cliId: 'dsh', cliPathOverride: resolve('test/fixtures/fake-dsh-server.mjs'),
+        backendType: 'pty', prompt, turnId, larkAppId: 'app_test', larkAppSecret: 'secret',
+      } satisfies DaemonToWorker);
+      await vi.waitFor(() => {
+        expect(events.find(event => event.type === 'claude_exit'), diagnostics.join('')).toMatchObject({
+          code: 1, startupFailure: true,
+        });
+        const restart = bridge.send.mock.calls.find(([message]: [DaemonToWorker]) => message.type === 'restart')?.[0];
+        expect(restart?.reason).toBe('cli_crash');
+        expect(typeof restart?.attemptId).toBe('string');
+        expect(events.find(event => event.type === 'restart_result'), diagnostics.join('')).toMatchObject({
+          status: 'succeeded', attemptId: restart.attemptId,
+        });
+        expect(events.filter(event => event.type === 'final_output')
+          .map(event => ({ turnId: event.turnId, content: event.content })))
+          .toEqual([{ turnId, content: '你好，我是 dsh。' }]);
+        const finalIndex = events.findIndex(event => event.type === 'final_output');
+        expect(events.slice(finalIndex + 1).some(event => event.type === 'prompt_ready')).toBe(true);
+      }, { timeout: 20_000 });
+
+      const requests = readJsonLines(sdkLog);
+      expect(requests.flatMap((row) => {
+        if (row.initialize) return ['initialize'];
+        if (row.rpcTimedOut) return [`timeout:${row.rpcTimedOut}`];
+        if (row.resume) return ['resume'];
+        if (row.prompt) return ['prompt'];
+        return [];
+      })).toEqual(['initialize', 'timeout:initialize', 'initialize', 'resume', 'prompt']);
+      expect(requests.filter(row => row.resume)).toEqual([{ resume: { sessionId: `session-${sid}` } }]);
+      const sentPrompt = requests.find(row => row.prompt)?.prompt;
+      expect(sentPrompt.sessionId).toBe(`session-${sid}`);
+      expect(sentPrompt.contentBlocks).toHaveLength(1);
+      expect(sentPrompt.contentBlocks[0].type).toBe('text');
+      expect(sentPrompt.contentBlocks[0].text).toContain(prompt);
+      expect(bridge.send.mock.calls.filter(([message]: [DaemonToWorker]) => message.type === 'restart')).toHaveLength(1);
+      expect(ds.workerReady).toBe(true);
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        const stopped = new Promise<void>(done => child.once('exit', () => done()));
+        const kill = setTimeout(() => child.kill('SIGKILL'), 3_000);
+        if (child.connected) child.send({ type: 'close' } satisfies DaemonToWorker);
+        else child.kill('SIGTERM');
+        await stopped;
+        clearTimeout(kill);
+      }
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
 
   it('does not duplicate recovery guidance while an explicit Riff close owns the exit', async () => {
     const worker = makeFakeWorker();

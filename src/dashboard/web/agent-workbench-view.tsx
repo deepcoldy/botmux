@@ -49,6 +49,7 @@ import {
 import { createWorkbenchApi, type WorkbenchApi } from './agent-workbench-api.js';
 import type { WorkbenchCapabilities } from './agent-workbench-capabilities.js';
 import { WorkbenchSessionList } from './agent-workbench-session-list.js';
+import { WorkbenchLinkedSessionNotice, type WorkbenchLinkedSession } from './agent-workbench-linked-session.js';
 import {
   TerminalPane,
   WebPane,
@@ -83,6 +84,7 @@ export interface AgentWorkbenchViewProps {
    *  所以单独一个字段，不塞进能力集。 */
   manageAuthed?: boolean;
   initialSessionId?: string | null;
+  linkedSession?: WorkbenchLinkedSession | null;
   locale?: string;
   now?: number;
   viewportWidth?: number;
@@ -497,11 +499,14 @@ export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.El
     ? () => updateLayout({ railCollapsed: !layout.railCollapsed })
     : undefined;
   const railCollapsed = Boolean(railToggle) && forcedRailCollapsed;
+  const linkStatus = props.linkedSession && props.linkedSession.id === selectedSessionId && props.linkedSession.phase !== 'found'
+    ? props.linkedSession : null;
 
   const sessionList = (
     <WorkbenchSessionList
       sessions={props.sessions}
       selectedSessionId={selectedSessionId}
+      linkedSessionId={props.linkedSession?.id}
       collapsed={railCollapsed}
       locale={props.locale}
       now={now}
@@ -612,7 +617,7 @@ export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.El
   return (
     <main
       ref={rootRef}
-      className="agent-workbench-page"
+      className={`agent-workbench-page${linkStatus ? ' has-link-status' : ''}`}
       data-surface="appCenter"
       // 终端容器自己带 wb-term-reader / wb-term-classic；根上再挂一份，是给它的祖先
       // （面板外留白、移动端下钻容器）留的选择器钩子，省掉一层 :has()。
@@ -622,6 +627,7 @@ export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.El
       style={rootStyle}
       onKeyDown={rootKeyDown}
     >
+      {linkStatus ? <div className="wb-linked-session-status"><WorkbenchLinkedSessionNotice link={linkStatus} /></div> : null}
       {responsive.mode === 'mobile' ? (
         // Drill-down, not tabs. When this page is pinned into Feishu's own
         // mobile tab bar, a second in-page bar would stack two navigations and

@@ -110,3 +110,16 @@ describe('parseModelList（纯函数）', () => {
     expect(parseModelList(stdout)).toEqual(['ok/model']);
   });
 });
+
+describe('OpenCode-family resume capability wiring (#3087)', () => {
+  it('marks MiMoCode as finding its own session via the shared DB resume lookup', () => {
+    // Regression: the mimocode factory omitted resumeFindsOwnSession while
+    // opencode/opencode2/kimi set it. Without the bit resumeStartsFresh skips
+    // the DB probe and projects "restored" even when the worker's probe demotes
+    // the resume to a fresh launch; the DB three-state coverage for mimocode
+    // lives in test/resume-fresh-policy.test.ts.
+    expect(createMiMoCodeAdapter(MIMO_BIN).resumeFindsOwnSession).toBe(true);
+    // Positive control: the shared factory surfaces the runtime bit.
+    expect(createOpenCodeAdapter(OPENCODE_BIN).resumeFindsOwnSession).toBe(true);
+  });
+});

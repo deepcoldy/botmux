@@ -4061,6 +4061,140 @@ describe('PUT /api/bot-grant-prefs — workflowAutoApproveHumanGates (定时工�
   });
 });
 
+describe('PUT /api/bot-grant-prefs — autoApprovePermissionRequests (Claude 终端权限自动允许)', () => {
+  it('surfaces it in Bot Defaults payload, persists sparse on/off to bots.json and rejects non-booleans', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-auto-approve-perm-'));
+    const configPath = join(dir, 'bots.json');
+    const appId = 'test-auto-approve-perm-app';
+    const prevBotsConfig = process.env.BOTS_CONFIG;
+    try {
+      process.env.BOTS_CONFIG = configPath;
+      writeFileSync(configPath, JSON.stringify([{
+        larkAppId: appId,
+        larkAppSecret: 'secret',
+        cliId: 'claude-code',
+        allowedUsers: ['ou_owner'],
+        workingDir: '/tmp/keep-me',
+      }], null, 2));
+      loadBotConfigs().forEach((c: any) => registerBot(c));
+      setLarkAppId(appId);
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const base = `http://127.0.0.1:${handle.port}`;
+
+      expect((await (await fetch(`${base}/api/bot-default-oncall`)).json()).autoApprovePermissionRequests).toBe(false);
+
+      const on = await fetch(`${base}/api/bot-grant-prefs`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ autoApprovePermissionRequests: true }),
+      });
+      expect(on.status).toBe(200);
+      expect(await on.json()).toMatchObject({ ok: true, autoApprovePermissionRequests: true });
+      const diskOn = JSON.parse(readFileSync(configPath, 'utf-8'))[0];
+      expect(diskOn.autoApprovePermissionRequests).toBe(true);
+      expect(diskOn.workingDir).toBe('/tmp/keep-me');
+      expect((await (await fetch(`${base}/api/bot-default-oncall`)).json()).autoApprovePermissionRequests).toBe(true);
+      expect(getBot(appId).config.autoApprovePermissionRequests).toBe(true);
+
+      const off = await fetch(`${base}/api/bot-grant-prefs`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ autoApprovePermissionRequests: false }),
+      });
+      expect(off.status).toBe(200);
+      expect(await off.json()).toMatchObject({ ok: true, autoApprovePermissionRequests: false });
+      const diskOff = JSON.parse(readFileSync(configPath, 'utf-8'))[0];
+      expect(diskOff.autoApprovePermissionRequests).toBeUndefined();
+      expect(diskOff.workingDir).toBe('/tmp/keep-me');
+      expect(getBot(appId).config.autoApprovePermissionRequests).toBeUndefined();
+
+      const bogus = await fetch(`${base}/api/bot-grant-prefs`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ autoApprovePermissionRequests: 'true' }),
+      });
+      expect(bogus.status).toBe(400);
+      expect(await bogus.json()).toMatchObject({ ok: false, error: 'no_valid_fields' });
+    } finally {
+      if (handle) await handle.close();
+      handle = null;
+      if (prevBotsConfig === undefined) delete process.env.BOTS_CONFIG;
+      else process.env.BOTS_CONFIG = prevBotsConfig;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('persists autoApprovePermissionRequests=true when trusted Desktop POST /api/asks/answer chooses allow_always', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-desktop-allow-always-'));
+    const configPath = join(dir, 'bots.json');
+    const appId = 'test-desktop-allow-always-app';
+    const prevBotsConfig = process.env.BOTS_CONFIG;
+    const askBroker = await import('../src/core/ask-broker.js');
+    const claudeHook = (await import('../src/core/ask-hook/claude-code.js')).default;
+    try {
+      process.env.BOTS_CONFIG = configPath;
+      writeFileSync(configPath, JSON.stringify([{
+        larkAppId: appId,
+        larkAppSecret: 'secret',
+        cliId: 'claude-code',
+        allowedUsers: ['ou_owner'],
+      }], null, 2));
+      loadBotConfigs().forEach((c: any) => registerBot(c));
+      setLarkAppId(appId);
+      setIpcAuthSecret(TEST_IPC_SECRET);
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+      const base = `http://127.0.0.1:${handle.port}`;
+
+      askBroker._resetForTest();
+      let sentAskId = '';
+      askBroker.setCardDispatcher({
+        async send(ask) {
+          sentAskId = ask.askId;
+          return { messageId: 'om_desktop_perm' };
+        },
+      });
+      const parsed = claudeHook.parsePermissionRequest!({
+        hook_event_name: 'PermissionRequest',
+        permission_mode: 'bypassPermissions',
+        tool_name: 'Bash',
+        tool_input: { command: 'rm -rf "$tmp_dir"' },
+      })!;
+      const wait = askBroker.registerAsk({
+        larkAppId: appId,
+        chatId: 'oc_chat',
+        rootMessageId: 'om_root',
+        sessionId: 'sess_desktop_perm',
+        originKind: 'hook',
+        questions: parsed.questions,
+        timeoutMs: 60_000,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const desktopAns = await fetch(`${base}/api/asks/answer`, {
+        method: 'POST',
+        headers: {
+          ...trustedHostHeaders('POST', '/api/asks/answer', handle.port),
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ askId: sentAskId, selections: [['allow_always']], by: 'desktop' }),
+      });
+      expect(desktopAns.status).toBe(200);
+      expect(await wait).toMatchObject({ kind: 'answered', answers: [['allow_always']] });
+      expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0].autoApprovePermissionRequests).toBe(true);
+      expect(getBot(appId).config.autoApprovePermissionRequests).toBe(true);
+    } finally {
+      askBroker._resetForTest();
+      setIpcAuthSecret(undefined);
+      if (handle) await handle.close();
+      handle = null;
+      if (prevBotsConfig === undefined) delete process.env.BOTS_CONFIG;
+      else process.env.BOTS_CONFIG = prevBotsConfig;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('PUT /api/bot-grant-prefs — p2pOpen (私聊对话全开)', () => {
   it('surfaces it in the Bot Defaults payload and persists explicit on/off', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-p2p-open-'));
