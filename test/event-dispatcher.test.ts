@@ -31,6 +31,11 @@ const { SUBST_TEST_TMP_PREFIX, useRealSubstituteStore } = vi.hoisted(() => ({
   useRealSubstituteStore: { value: false },
 }));
 
+const classifyPreflight = vi.hoisted(() => vi.fn());
+vi.mock('../src/services/message-listener-preflight.js', () => ({
+  classifyListenerMessage: classifyPreflight,
+}));
+
 const { mockClassifySubstituteIntent, mockRecordSubstituteRoute } = vi.hoisted(() => ({
   mockClassifySubstituteIntent: vi.fn(),
   mockRecordSubstituteRoute: vi.fn(),
@@ -5154,6 +5159,111 @@ describe('message listener polling backfill', () => {
       },
     });
     handlers = makeHandlers();
+  });
+
+  function preflightHistory(messageId: string) {
+    const bot = mockGetBot();
+    bot.config.messageListeners.chat_listener.messagePolicy.includeMsgTypes = ['post'];
+    bot.config.messageListeners.chat_listener.preflight = { enabled: true, prompt: '只受理报告故障的截图' };
+    const card = makeHistoryMessage({
+      senderAppId: OTHER_BOT_APP_ID,
+      senderType: 'app',
+      messageType: 'post',
+      messageId,
+      chatId: 'chat_listener',
+      content: JSON.stringify({ title: '', content: [[{ tag: 'img', image_key: 'img_screen' }]] }),
+      createTime: String(Date.now()),
+    });
+    mockListChatMessagesUntil.mockResolvedValue([card]);
+    classifyPreflight.mockReset();
+  }
+
+  it.each(['allow', 'deny', 'timeout', 'unavailable'])('applies preflight %s before any handler or repeated delivery', async decision => {
+    preflightHistory(`msg-preflight-${decision}`);
+    classifyPreflight.mockResolvedValue({ decision, elapsedMs: 15 });
+    await __pollMessageListenersOnceForTest(MY_APP_ID, handlers);
+    await __pollMessageListenersOnceForTest(MY_APP_ID, handlers);
+    expect(classifyPreflight).toHaveBeenCalledOnce();
+    expect(classifyPreflight.mock.calls[0]?.[2]).toMatchObject({
+      messageType: 'post',
+      rawContent: expect.stringContaining('img_screen'),
+    });
+    if (decision === 'allow') {
+      expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+      expect(handlers.handleNewTopic.mock.calls[0]?.[1]).toMatchObject({
+        scope: 'thread', anchor: `msg-preflight-${decision}`,
+      });
+    } else {
+      expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+      expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    }
+  });
+
+  it('does not admit an old allow after an operator disables screening while it runs', async () => {
+    preflightHistory('msg-preflight-changed');
+    let complete!: (value: { decision: string }) => void;
+    classifyPreflight.mockReturnValue(new Promise(resolve => { complete = resolve; }));
+    const poll = __pollMessageListenersOnceForTest(MY_APP_ID, handlers);
+    await vi.waitFor(() => expect(classifyPreflight).toHaveBeenCalledOnce());
+    const cfg = mockGetBot().config;
+    const old = cfg.messageListeners.chat_listener;
+    cfg.groupMessageListenerOverrides = { chat_listener: { mode: 'custom', listener: {
+      ...old, preflight: { ...old.preflight, enabled: false },
+    } } };
+    complete({ decision: 'allow' });
+    await poll;
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+  });
+
+  it('retries a history candidate when a cancelled poll returns a late allow', async () => {
+    preflightHistory('msg-preflight-cancelled-poll');
+    const controller = new AbortController();
+    let complete!: (value: { decision: string }) => void;
+    classifyPreflight.mockReturnValueOnce(new Promise(resolve => { complete = resolve; }));
+    const poll = __pollMessageListenersOnceForTest(MY_APP_ID, handlers, Date.now(), controller.signal);
+    await vi.waitFor(() => expect(classifyPreflight).toHaveBeenCalledOnce());
+    controller.abort();
+    complete({ decision: 'allow' });
+    await poll;
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+
+    classifyPreflight.mockResolvedValueOnce({ decision: 'allow' });
+    await __pollMessageListenersOnceForTest(MY_APP_ID, handlers);
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+  });
+
+  it('dispatches a direct mention in the same chat while its automatic candidate is waiting', async () => {
+    preflightHistory('msg-preflight-slow');
+    const bot = mockGetBot();
+    bot.config.messageListeners.chat_listener.replyPolicy.mode = 'chat';
+    bot.config.regularGroupReplyMode = 'chat';
+    mockGetChatMode.mockResolvedValue('group');
+    mockGetCachedChatMode.mockReturnValue('group');
+    let complete!: (value: { decision: string }) => void;
+    classifyPreflight.mockReturnValueOnce(new Promise(resolve => { complete = resolve; }));
+    startLarkEventDispatcher(MY_APP_ID, 'secret', handlers);
+    markForwardFollowupsSessionsReady(MY_APP_ID);
+    const poll = __pollMessageListenersOnceForTest(MY_APP_ID, handlers);
+    try {
+      await vi.waitFor(() => expect(classifyPreflight).toHaveBeenCalledOnce());
+      const directMention = makeUserMessageEvent({
+        senderOpenId: USER_OPEN_ID,
+        chatId: 'chat_listener',
+        messageId: 'msg-preflight-manual',
+        content: JSON.stringify({ text: '@_bot_a help' }),
+        mentions: [{ key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } }],
+      });
+      await capturedHandlers['im.message.receive_v1'](directMention);
+      await vi.waitFor(() => expect(handlers.handleNewTopic).toHaveBeenCalledOnce());
+      expect(handlers.handleNewTopic.mock.calls[0]?.[1]).toMatchObject({
+        messageId: 'msg-preflight-manual', anchor: 'chat_listener',
+      });
+      expect(classifyPreflight).toHaveBeenCalledOnce();
+    } finally {
+      complete({ decision: 'deny' });
+      await poll;
+    }
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
   });
 
   it('assistant mode: a card polled while the group had two people stays consumed after it drops to one', async () => {

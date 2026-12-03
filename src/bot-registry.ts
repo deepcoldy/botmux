@@ -81,6 +81,7 @@ import { normalizeCredentialsSourceDir } from './services/cli-credential-source.
 import { resolveBotmuxConfigDir, resolveBotsConfigFile, type BotsConfigProvenance } from './core/config-dir.js';
 import { normalizeSubstituteMode } from './services/substitute-mode-normalize.js';
 import { normalizeListenerContentPolicy, type ListenerContentPolicy } from './services/message-listener-content-policy.js';
+import { normalizeListenerPreflight } from './services/message-listener-preflight-config.js';
 import { normalizeCommandTriggers } from './services/command-trigger-normalize.js';
 import { isValidPluginId, normalizePluginIdList } from './core/plugins/ids.js';
 import {
@@ -331,6 +332,7 @@ export interface MessageListenerConfig {
    * `{"messageListeners":{"oc_xxx":{"enabled":true,"prompt":"...","contentPolicy":{"includeKeywords":["ask"],"includeMentionedOpenIds":["ou_example"],"matchMode":"all"}}}}`
    */
   contentPolicy?: ListenerContentPolicy;
+  preflight?: import('./services/message-listener-preflight-config.js').ListenerPreflightConfig;
   replyPolicy?: {
     /** `thread` replies under the triggering message; `chat` posts at group top level. */
     mode?: import('./services/message-listener-reply-policy.js').MessageListenerReplyMode;
@@ -1233,6 +1235,7 @@ function normalizeMessageListenerConfig(raw: unknown, botIndex: number, chatId: 
     ? entry.contentPolicy as Record<string, unknown>
     : undefined;
   const contentPolicy = normalizeListenerContentPolicy(contentRaw);
+  const preflight = chatId === 'global' ? undefined : normalizeListenerPreflight(entry.preflight);
 
   return {
     enabled,
@@ -1244,6 +1247,7 @@ function normalizeMessageListenerConfig(raw: unknown, botIndex: number, chatId: 
     ...(Object.keys(senderPolicy).length > 0 ? { senderPolicy } : {}),
     ...(Object.keys(messagePolicy).length > 0 ? { messagePolicy } : {}),
     ...(contentPolicy ? { contentPolicy } : {}),
+    ...(preflight ? { preflight } : {}),
     replyPolicy: {
       mode: normalizeMessageListenerReplyMode(entry.replyPolicy && typeof entry.replyPolicy === 'object'
         ? (entry.replyPolicy as Record<string, unknown>).mode : undefined),

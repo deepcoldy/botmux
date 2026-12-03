@@ -34,11 +34,12 @@ class CodexAppRequestTimeoutError extends Error {
   }
 }
 
-interface PendingTitleTurn {
+interface PendingStructuredTurn {
   threadId: string;
   turnId?: string;
   text: string;
   completed: boolean;
+  rejectTools?: boolean;
   promise: Promise<string>;
   resolve: (text: string) => void;
   reject: (err: Error) => void;
@@ -53,7 +54,7 @@ const TITLE_OUTPUT_SCHEMA = {
   additionalProperties: false,
 } as const;
 
-const TITLE_DISABLED_FEATURES = {
+export const TITLE_DISABLED_FEATURES = {
   apps: false,
   browser_use: false,
   browser_use_external: false,
@@ -174,7 +175,7 @@ export interface CodexAppThreadMetadata {
   updatedAt?: number;
 }
 
-class CodexAppServerProbe {
+export class CodexAppServerProbe {
   private child: ChildProcessWithoutNullStreams;
   private readonly rpc = new JsonRpcStdioCore({
     mapRpcError: (method, error) => new CodexAppServerRequestError(method, error.code, error.message, error),
@@ -187,7 +188,9 @@ class CodexAppServerProbe {
   private abortHandler: (() => void) | undefined;
   private useProcessGroup: boolean;
   private unregisterForceClose: (() => void) | undefined;
-  private titleTurn: PendingTitleTurn | undefined;
+  private readonly structuredTurns = new Map<string, PendingStructuredTurn>();
+
+  get isClosed(): boolean { return this.closed; }
 
   constructor(
     codexBin: string,
@@ -252,7 +255,13 @@ class CodexAppServerProbe {
 
   /** 启动只生成标题的结构化 turn，并等待最终 agentMessage。 */
   async generateStructuredText(threadId: string, prompt: string, outputSchema: JsonObject): Promise<string> {
-    if (this.titleTurn) throw new Error('Codex app-server already has an active title turn');
+    return this.generateStructuredTurn(threadId, [{ type: 'text', text: prompt, text_elements: [] }], outputSchema, 'low');
+  }
+
+  async generateStructuredTurn(
+    threadId: string, input: JsonObject[], outputSchema: JsonObject, effort: string, rejectTools = false,
+  ): Promise<string> {
+    if (this.structuredTurns.has(threadId)) throw new Error('Codex thread already has an active structured turn');
 
     let resolveTurn!: (text: string) => void;
     let rejectTurn!: (err: Error) => void;
@@ -260,23 +269,26 @@ class CodexAppServerProbe {
       resolveTurn = resolve;
       rejectTurn = reject;
     });
-    const titleTurn: PendingTitleTurn = {
+    const titleTurn: PendingStructuredTurn = {
       threadId,
       text: '',
       completed: false,
+      rejectTools,
       promise,
       resolve: resolveTurn,
       reject: rejectTurn,
     };
     // turn/start 的响应和通知可能同批到达，必须先注册再发请求。
-    this.titleTurn = titleTurn;
+    this.structuredTurns.set(threadId, titleTurn);
+    // A notification may reject before the turn/start acknowledgement.
+    void promise.catch(() => {});
     try {
       const result = await this.request('turn/start', {
         threadId,
-        input: [{ type: 'text', text: prompt, text_elements: [] }],
+        input,
         approvalPolicy: 'never',
         sandboxPolicy: { type: 'readOnly', networkAccess: false },
-        effort: 'low',
+        effort,
         environments: [],
         runtimeWorkspaceRoots: [],
         outputSchema,
@@ -285,30 +297,34 @@ class CodexAppServerProbe {
       if (responseTurnId && !titleTurn.turnId) titleTurn.turnId = responseTurnId;
       return await promise;
     } catch (err) {
-      if (this.titleTurn === titleTurn) this.titleTurn = undefined;
+      if (!rejectTools) this.structuredTurns.delete(threadId);
       throw err;
     }
   }
 
   /** 无论 turn 是否正常结束，都尽力解除订阅并中断仍在运行的临时 turn。 */
-  async cleanupTitleThread(threadId: string, timeoutMs = 1000): Promise<void> {
-    const titleTurn = this.titleTurn;
-    if (titleTurn && !titleTurn.completed && titleTurn.turnId) {
-      try {
-        await this.withTimeout(this.request('turn/interrupt', {
-          threadId,
-          turnId: titleTurn.turnId,
-        }), timeoutMs, 'turn/interrupt');
-      } catch { /* 临时标题失败不能影响主会话 */ }
-    }
+  async cleanupStructuredThread(threadId: string, timeoutMs = 1000, strict = false): Promise<void> {
+    const titleTurn = this.structuredTurns.get(threadId);
     try {
-      await this.withTimeout(this.request('thread/unsubscribe', { threadId }), timeoutMs, 'thread/unsubscribe');
-    } catch { /* 旧版 app-server 可能不支持 unsubscribe */ }
-    if (this.titleTurn === titleTurn) {
-      this.titleTurn = undefined;
-      if (titleTurn && !titleTurn.completed) {
-        titleTurn.reject(new Error('Codex app-server title turn cancelled'));
+      if (titleTurn && !titleTurn.completed && titleTurn.turnId) {
+        try {
+          await this.withTimeout(this.request('turn/interrupt', {
+            threadId,
+            turnId: titleTurn.turnId,
+          }), timeoutMs, 'turn/interrupt');
+        } catch (error) {
+          if (strict) throw error;
+        }
+      } else if (strict && titleTurn && !titleTurn.completed) {
+        // No acknowledged turn ID means the host could start a late turn.
+        throw new Error('Cannot safely cancel an unacknowledged Codex turn');
       }
+      await this.withTimeout(this.request('thread/unsubscribe', { threadId }), timeoutMs, 'thread/unsubscribe');
+    } catch (error) {
+      if (strict) throw error;
+    } finally {
+      this.structuredTurns.delete(threadId);
+      if (titleTurn && !titleTurn.completed) titleTurn.reject(new Error('Codex app-server structured turn cancelled'));
     }
   }
 
@@ -441,8 +457,8 @@ class CodexAppServerProbe {
 
   private failAll(err: Error): void {
     this.rpc.failAll(err);
-    if (this.titleTurn && !this.titleTurn.completed) this.titleTurn.reject(err);
-    this.titleTurn = undefined;
+    for (const turn of this.structuredTurns.values()) if (!turn.completed) turn.reject(err);
+    this.structuredTurns.clear();
   }
 
   private respondToServerRequest(id: number, method: string): void {
@@ -457,10 +473,10 @@ class CodexAppServerProbe {
   }
 
   private handleNotification(method: string, params: unknown): void {
-    const titleTurn = this.titleTurn;
-    if (!titleTurn || !params || typeof params !== 'object') return;
+    if (!params || typeof params !== 'object') return;
     const event = params as JsonObject;
-    if (event.threadId !== titleTurn.threadId) return;
+    const titleTurn = this.structuredTurns.get(event.threadId);
+    if (!titleTurn) return;
 
     const eventTurnId = typeof event.turnId === 'string'
       ? event.turnId
@@ -469,9 +485,18 @@ class CodexAppServerProbe {
         : undefined;
     if (titleTurn.turnId && eventTurnId && eventTurnId !== titleTurn.turnId) return;
     if (!titleTurn.turnId && eventTurnId) titleTurn.turnId = eventTurnId;
+    if (titleTurn.rejectTools && (method === 'item/started' || method === 'item/completed')
+      && !['userMessage', 'agentMessage', 'reasoning'].includes(event.item?.type)) {
+      titleTurn.reject(new Error('Unexpected item in a Codex classifier turn'));
+      return;
+    }
 
     if (method === 'item/agentMessage/delta' && typeof event.delta === 'string') {
       titleTurn.text += event.delta;
+      if (titleTurn.rejectTools && titleTurn.text.length > 1_024) {
+        titleTurn.text = '';
+        titleTurn.reject(new Error('Oversized Codex classifier output'));
+      }
       return;
     }
     if (method === 'item/completed' && event.item?.type === 'agentMessage') {
@@ -479,14 +504,14 @@ class CodexAppServerProbe {
       return;
     }
     if (method === 'turn/failed') {
-      this.titleTurn = undefined;
+      titleTurn.completed = true;
       titleTurn.reject(new Error(`Codex app-server title turn failed: ${JSON.stringify(event.error ?? event.turn ?? {})}`));
       return;
     }
     if (method === 'turn/completed') {
       const status = typeof event.turn?.status === 'string' ? event.turn.status : undefined;
-      if (status === 'failed' || status === 'interrupted') {
-        this.titleTurn = undefined;
+      if (status === 'failed' || status === 'interrupted' || (titleTurn.rejectTools && status !== 'completed')) {
+        titleTurn.completed = true;
         titleTurn.reject(new Error(`Codex app-server title turn failed: ${JSON.stringify(event.turn)}`));
         return;
       }
@@ -601,7 +626,7 @@ function withAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
  * 计费。源 config.toml 存在却读不安全/解析失败时 fail closed（返回失败原因，调用方
  * 放弃本次标题），宁可不改名也不走错 provider。
  */
-function isolatedCodexTitleEnv(
+export function isolatedCodexTitleEnv(
   sourceEnv: NodeJS.ProcessEnv | undefined,
   scratchDir: string,
 ): { env: NodeJS.ProcessEnv } | { failed: TitleConfigFailure } {
@@ -742,7 +767,7 @@ async function generateIsolatedCodexText(
     return undefined;
   } finally {
     if (threadId && client) {
-      try { await client.cleanupTitleThread(threadId); } catch { /* 临时标题失败不能影响主会话 */ }
+      try { await client.cleanupStructuredThread(threadId); } catch { /* 临时标题失败不能影响主会话 */ }
     }
     client?.close();
     if (scratchDir) {

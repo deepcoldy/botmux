@@ -114,6 +114,7 @@ function mockApi(options: {
       { openId: 'ou_alice', name: 'Alice', memberType: 'user' },
       { openId: 'ou_bob', name: 'Bob', memberType: 'user' },
     ] });
+    if (url.endsWith('/preflight-preview')) return response({ ok: true, requestedLimit: 1, matches: [{ messageId: 'om_test' }], preflight: { decision: 'deny', elapsedMs: 37 } });
     if (url.endsWith('/run-preview')) return response({ ok: true, requestedLimit: 5, matches: [], results: [] });
     throw new Error(`unexpected ${method} ${url}`);
   }) as any;
@@ -163,6 +164,32 @@ describe('message-listener page', () => {
     expect(puts(requests, GLOBAL_URL).at(-1)?.body.replyPolicy?.mode).toBe('none');
     await act(async () => placement().props.onChange({ currentTarget: { value: 'thread' } }));
     expect(panel(root, 'global').findAll(node => node.type === 'input' && node.props.value === 'saved title')).toHaveLength(1);
+    await act(async () => renderer.unmount());
+  });
+
+  it('tests an unsaved group screening prompt without saving or starting a run', async () => {
+    const requests = mockApi();
+    const renderer = await renderPage();
+    const root = renderer.root;
+    expect(editorOf(root, 'global').props.onPreflightPreview).toBeUndefined();
+    await click(groupItem(root, 'Custom group'));
+    const group = editorOf(root, 'group');
+    expect(group.props.listener.preflight).toBeUndefined();
+    act(() => group.props.onPatch({ preflight: { enabled: true, prompt: 'Only actionable bug reports.' } }));
+    await act(async () => { editorOf(root, 'group').props.onPreflightPreview(); });
+    await settle();
+    expect(requests.filter(request => request.method !== 'GET')).toEqual([{
+      url: `/api/message-listeners/${BOT}/${CUSTOM}/preflight-preview`,
+      method: 'POST',
+      body: expect.objectContaining({
+        limit: 1,
+        listener: expect.objectContaining({ preflight: { enabled: true, prompt: 'Only actionable bug reports.' } }),
+      }),
+    }]);
+    expect(editorOf(root, 'group').props.previewStatus.response.preflight).toEqual({ decision: 'deny', elapsedMs: 37 });
+    await click(groupSave(root));
+    expect(puts(requests, `/api/group-message-listeners/${BOT}/${CUSTOM}`).at(-1)?.body.listener.preflight)
+      .toEqual({ enabled: true, prompt: 'Only actionable bug reports.' });
     await act(async () => renderer.unmount());
   });
 
