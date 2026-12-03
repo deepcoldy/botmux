@@ -2617,6 +2617,65 @@ describe('contract gateway and real worker boundaries', () => {
   });
 });
 
+describe('codex_app_btw contract rejection receipts', () => {
+  // A stale-runtime rejection happens inside dispatchDaemonMessage BEFORE the
+  // codex_app_btw handler establishes its pending/timeout. The unified reject
+  // branch must still emit a codex_app_btw_result so the Feishu user gets a
+  // receipt instead of a silent no-response. Mirrors the two binding shapes:
+  // the old runtime binding is still in the scope, or it has been retired.
+  function btwRejectHarness(mode: 'old-binding-present' | 'old-binding-absent') {
+    const ref = { appId: 'app', sessionId: 'session' };
+    const worker = { workerId: 'worker', generation: 1 };
+    const scope = new WorkerSessionEventScope(ref, worker);
+    const oldRuntime = { runtimeId: 'runtime-old', epoch: 1 };
+    const newRuntime = { runtimeId: 'runtime-new', epoch: 2 };
+    if (mode === 'old-binding-present') {
+      const oldBinding = scope.beginRuntime(undefined, 'same-process');
+      scope.assign(oldBinding.bindingId, oldRuntime);
+      const next = scope.beginRuntime(undefined, 'same-process');
+      scope.assign(next.bindingId, newRuntime);
+    } else {
+      const next = scope.beginRuntime(undefined, 'same-process');
+      scope.assign(next.bindingId, newRuntime);
+    }
+    const sent: any[] = [];
+    const state: any = {
+      workerSessionEventScope: scope,
+      admitSessionCommand,
+      log: vi.fn(),
+      send: (message: any) => { sent.push(message); },
+      handleContractDaemonMessage: vi.fn(),
+      restoreFocusForDaemonMessage: () => {},
+    };
+    state.sendCodexAppBtwResult = loadWorkerFunction('sendCodexAppBtwResult', state);
+    state.dispatchDaemonMessage = loadWorkerFunction<(msg: any) => void>('dispatchDaemonMessage', state);
+    const message = {
+      type: 'codex_app_btw',
+      question: 'What is the label?',
+      messageId: 'om_btw_contract_reject',
+      nativeSessionId: 'native1',
+      sessionCommand: { version: 2 as const, runtime: oldRuntime },
+    };
+    return { state, sent, message };
+  }
+
+  it.each(['old-binding-present', 'old-binding-absent'] as const)(
+    'emits an unavailable btw receipt when the contract fence rejects a stale target (%s)',
+    mode => {
+      const h = btwRejectHarness(mode);
+      h.state.dispatchDaemonMessage(h.message);
+      expect(h.state.handleContractDaemonMessage).not.toHaveBeenCalled();
+      expect(h.sent).toEqual([{
+        type: 'codex_app_btw_result',
+        messageId: 'om_btw_contract_reject',
+        nativeSessionId: 'native1',
+        question: 'What is the label?',
+        reason: 'unavailable',
+      }]);
+    },
+  );
+});
+
 describe('session_ready across a worker-local rebind', () => {
   const cleanups: Array<() => void> = [];
   afterEach(() => { for (const cleanup of cleanups.splice(0)) cleanup(); });

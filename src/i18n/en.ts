@@ -2835,6 +2835,7 @@ export const messages: Record<string, string> = {
   'card.absorbed_reply_thinking': '💭 Thinking summary on your follow-up (the main task continues)',
   'card.mid_turn_progress': '⏳ Progress so far (the task continues)',
   'card.btw_answer_truncated': '_(Answer truncated; see the web terminal for the full text.)_',
+  'card.codex_app_btw_truncated': '_(Side answer truncated for length.)_',
   'card.btw_answer_from_screen': '_(Read from the terminal screen; a long answer may be incomplete.)_',
   'card.local_turn_resumed': '🖥️ Local terminal turn resumed (model was mid-output during the daemon restart)',
   'card.local_turn': '🖥️ Local terminal turn (typed directly in the adopted pane, synced to Lark)',

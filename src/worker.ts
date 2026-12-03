@@ -57679,9 +57679,13 @@ function dispatchDaemonMessage(raw: unknown, handle: unknown): unknown {
         if (msg.type === 'atomcode_effort') send({ type: 'atomcode_effort_result', requestId: msg.requestId, status: 'unavailable' });
         if (msg.type === 'atomcode_config') send({ type: 'atomcode_config_result', requestId: msg.requestId, status: 'unavailable' });
         if (msg.type === 'restart' && msg.attemptId) send({ type: 'restart_result', attemptId: msg.attemptId, status: 'failed', category: 'spawn_failed', untouched: true });
+        // codex_app_btw is rejected here, before handleContractDaemonMessage
+        // creates its pending/timeout, so the feature's own failure path never
+        // runs. Emit the receipt here or the Feishu command stays unanswered.
+        if (msg.type === 'codex_app_btw') sendCodexAppBtwResult(msg, { reason: 'unavailable' });
       };
       if (target) workerSessionEventScope.run(target, reject, msg.sessionCommand?.execution, msg.sessionCommand?.operationId);
-      else if (msg.type === 'cancel_queued_turn') reject();
+      else if (msg.type === 'cancel_queued_turn' || msg.type === 'codex_app_btw') reject();
       return;
     }
   }

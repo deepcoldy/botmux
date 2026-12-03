@@ -35133,7 +35133,10 @@ function setupWorkerHandlers(
           : msg.answer;
         if (msg.type === 'btw_answer' && msg.source === 'screen') btwAnswer += `\n\n${tr('card.btw_answer_from_screen', undefined, loc)}`;
         if (codexSide && 'answer' in codexSide && codexSide.truncated) {
-          btwAnswer += `\n\n${tr('card.btw_answer_truncated', undefined, loc)}`;
+          // The Codex side answer lives in an ephemeral fork thread that is
+          // not shown in the main session's web terminal, so do not point the
+          // user at a terminal that does not contain the full text.
+          btwAnswer += `\n\n${tr('card.codex_app_btw_truncated', undefined, loc)}`;
         }
         const recipientOpenId = codexSide ? undefined : daemonCardFooterRecipientOpenId(ds, effectiveCliId);
         const cardJson = buildBtwReplyCard({

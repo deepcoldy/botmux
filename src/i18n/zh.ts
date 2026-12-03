@@ -2839,6 +2839,7 @@ export const messages: Record<string, string> = {
   'card.absorbed_reply_thinking': '💭 对追问的思考摘要（主任务仍在继续）',
   'card.mid_turn_progress': '⏳ 中途进展（任务仍在继续）',
   'card.btw_answer_truncated': '_（回答过长，已截断，完整内容见 Web 终端）_',
+  'card.codex_app_btw_truncated': '_（旁问回答过长，已按长度截断）_',
   'card.btw_answer_from_screen': '_（从终端屏幕读取，较长的回答可能不完整）_',
   'card.local_turn_resumed': '🖥️ 终端本地对话续传（daemon 重启时模型正在输出）',
   'card.local_turn': '🖥️ 终端本地对话（在 adopted pane 中直接输入，已同步至飞书）',
