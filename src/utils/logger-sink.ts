@@ -31,9 +31,21 @@ import { isStdioSinkWriteError } from './stdio-epipe-guard.js';
  *    a broken stderr cannot recurse into itself. If fd 2 is itself the broken
  *    sink (e.g. stderr → /dev/full), the write throws and is swallowed.
  *
- * Errors OUTSIDE the stdio-sink family are re-thrown (from the error listener
- * or from `write`) so the pre-existing escalation path and the daemon fatal
- * guard's exit(1) policy for genuine unexpected failures are preserved.
+ * The 'error' listener is attached lazily on the first sink write and only
+ * contains the stdio-sink family; it never throws from inside the listener, so
+ * it cannot abort another listener's handling of the same event or turn a host
+ * handler's handled error into an uncaughtException (this module is also
+ * bundled into the portable workflow-core package). Escalation for errors
+ * outside the family stays with the process backstops:
+ * `installStdioEpipeGuard`'s re-throwing listener plus the daemon fatal guard
+ * in botmux entries, and the stream's default escalation in one-shot CLI
+ * processes. A synchronous throw from `stream.write` outside the family is
+ * still re-thrown to the caller.
+ *
+ * Lazy attachment also ensures a sink that never writes (the CLI stdout sink
+ * after `setSilent(true)` routes logger output to stderr) installs no
+ * process-wide listener that could swallow the CLI's own JSON result-write
+ * failure and turn a failed output into a successful exit code.
  */
 
 /** Minimal writable-stream shape the safe sink needs (Node streams and test fakes both satisfy it). */
@@ -118,18 +130,31 @@ export function createSafeLogSink(
     notifyFailure(err.code ?? 'UNKNOWN');
   }
 
-  stream.on('error', (err: NodeJS.ErrnoException) => {
-    if (isStdioSinkWriteError(err)) {
-      contain(err);
-      return;
-    }
-    // Preserve the pre-fix contract for unexpected stream errors: re-throw so
-    // the error escalates to uncaughtException and the fatal guard applies.
-    throw err;
-  });
+  // The listener is attached on the first actual write rather than at
+  // construction: constructing the module-level sinks in logger.ts (or
+  // importing the bundled workflow-core runtime into a host) must not install
+  // a process-stdio 'error' listener before the sink has written anything.
+  let errorListenerAttached = false;
+  function ensureErrorListener(): void {
+    if (errorListenerAttached) return;
+    errorListenerAttached = true;
+    stream.on('error', (err: NodeJS.ErrnoException) => {
+      if (isStdioSinkWriteError(err)) {
+        contain(err);
+        return;
+      }
+      // Cooperative for non-family errors: never throw inside this listener.
+      // Throwing here would abort EventEmitter iteration over the remaining
+      // listeners (a host's own handler, or installStdioEpipeGuard's
+      // re-throwing guard) and surface the error as uncaughtException even
+      // when another listener handles it. Escalation is owned by those
+      // backstops and by the stream's default no-listener behavior.
+    });
+  }
 
   return {
     write(chunk: string): void {
+      ensureErrorListener();
       const at = now();
       if (retryAt !== 0 && at < retryAt) {
         dropped += 1;

@@ -44,9 +44,18 @@ describe('createSafeLogSink normal writes', () => {
     expect(sink.failureCount()).toBe(0);
   });
 
-  it('attaches exactly one error listener to the stream', () => {
+  it('attaches its error listener lazily on the first write and exactly once', () => {
     const stream = new FakeLogStream();
-    createSafeLogSink(stream, { writeEmergency: () => {} });
+    const sink = createSafeLogSink(stream, { writeEmergency: () => {} });
+    // Construction (module-level logger sinks, or importing the bundled
+    // workflow-core runtime into a host) must not install a stream listener
+    // before the sink has written anything.
+    expect(stream.listenerCount('error')).toBe(0);
+
+    sink.write('first\n');
+    expect(stream.listenerCount('error')).toBe(1);
+
+    sink.write('second\n');
     expect(stream.listenerCount('error')).toBe(1);
   });
 });
@@ -115,20 +124,26 @@ describe('createSafeLogSink async stream errors (issue #4491)', () => {
       writeEmergency: () => {},
     });
 
+    // The lazy listener is attached by the first sink write; in production
+    // error events only arrive after a write anyway.
+    sink.write('prime');
+    expect(stream.writeCalls).toBe(1);
+
     stream.emit('error', withCode('EIO')); // arm 100ms
     clk.advance(101);
     sink.write('probe-1'); // admitted; fake stream accepts, but...
+    expect(stream.writeCalls).toBe(2);
     // The probe's failure arrives as another async error after the write.
     stream.emit('error', withCode('EIO')); // re-arm: ladder doubles to 200ms
 
     clk.advance(150); // still inside the 200ms window
     sink.write('dropped');
-    expect(stream.writeCalls).toBe(1); // only the probe write reached the stream
+    expect(stream.writeCalls).toBe(2); // prime + probe-1 reached the stream
     expect(sink.droppedCount()).toBe(1);
 
     clk.advance(60); // past 200ms
     sink.write('probe-2');
-    expect(stream.writeCalls).toBe(2);
+    expect(stream.writeCalls).toBe(3);
   });
 
   it('throttles repeated emergency notices for a burst of errors', () => {
@@ -142,6 +157,7 @@ describe('createSafeLogSink async stream errors (issue #4491)', () => {
       writeEmergency: msg => notices.push(msg),
     });
 
+    sink.write('prime'); // attaches the lazy error listener
     stream.emit('error', withCode('ENOSPC'));
     stream.emit('error', withCode('ENOSPC'));
     stream.emit('error', withCode('ENOSPC'));
@@ -163,6 +179,7 @@ describe('createSafeLogSink async stream errors (issue #4491)', () => {
       },
     });
 
+    sink.write('prime'); // attaches the lazy error listener
     expect(() => stream.emit('error', withCode('ENOSPC'))).not.toThrow();
     expect(sink.failureCount()).toBe(1);
     // The sink remains usable for drop accounting.
@@ -202,11 +219,29 @@ describe('createSafeLogSink synchronous write failures', () => {
 });
 
 describe('createSafeLogSink non-sink async errors', () => {
-  it('re-throws unexpected error codes so the fatal guard policy is preserved', () => {
+  it('stays cooperative for unrelated codes and never breaks a host handler', () => {
     const stream = new FakeLogStream();
-    createSafeLogSink(stream, { writeEmergency: () => {} });
+    const hostCodes: string[] = [];
+    // A host/library owner may already handle the stream's error events
+    // (e.g. the bundled workflow-core runtime embedded in another process).
+    stream.on('error', err => hostCodes.push((err as NodeJS.ErrnoException).code ?? ''));
+    const sink = createSafeLogSink(stream, { writeEmergency: () => {} });
+    sink.write('prime'); // attaches the sink listener after the host handler
 
-    expect(() => stream.emit('error', withCode('ENOENT'))).toThrow('write ENOENT');
-    expect(() => stream.emit('error', withCode('EINVAL'))).toThrow('write EINVAL');
+    // The sink listener must not throw inside EventEmitter dispatch: doing so
+    // would abort iteration past the host handler and become uncaughtException.
+    expect(() => stream.emit('error', withCode('ENOENT'))).not.toThrow();
+    expect(() => stream.emit('error', withCode('EAGAIN'))).not.toThrow();
+    expect(hostCodes).toEqual(['ENOENT', 'EAGAIN']);
+    expect(sink.failureCount()).toBe(0); // unrelated codes are not contained failures
+  });
+
+  it('does not throw from its listener when it is the only error listener', () => {
+    const stream = new FakeLogStream();
+    const sink = createSafeLogSink(stream, { writeEmergency: () => {} });
+    sink.write('prime');
+    // Escalation for non-family errors is owned by installStdioEpipeGuard /
+    // process backstops, not by a throw inside this sink listener.
+    expect(() => stream.emit('error', withCode('ENOENT'))).not.toThrow();
   });
 });
