@@ -41,6 +41,7 @@ import {
   type V3PendingGate,
 } from './runtime.js';
 import { createEphemeralPool } from './ephemeral-pool.js';
+import { createV3ActiveWorkerPermits } from './active-worker-permits.js';
 import { readAndValidateManifest, ManifestValidationError } from './manifest.js';
 import {
   readGrillState,
@@ -859,6 +860,7 @@ export interface V3DaemonRunDeps {
   isWorkflowGateActorAllowed?: (approval: V3WorkflowGateApproval) => boolean;
   /** Build the ephemeral pool's runNode — injectable for tests. Default = real pool. */
   makeRunNode?: (resolveLarkAppSecret: (larkAppId: string) => string | undefined) => V3RuntimeDeps['runNode'];
+  activeWorkerPermits?: V3RuntimeDeps['activeWorkerPermits'];
   /** Manifest validator — injectable for tests. Default = real readAndValidateManifest wrapper. */
   validateManifest?: ValidateManifest;
   /** Post (or re-post) a humanGate approval card for a pending gate to the bound topic. */
@@ -983,9 +985,47 @@ export async function driveV3Run(runId: string, deps: V3DaemonRunDeps): Promise<
     ? context.envelope.nodeExecutor
     : undefined;
 
+  function tryAutomaticGateApproval(gate: V3PendingGate): 'advanced' | 'unchanged' | 'unavailable' {
+    if (deps.cancelSignal?.aborted) return 'unavailable';
+    // Recheck live policy for each gate. Legacy/non-opted-in runs have no stamp.
+    const approval = automaticApprovalForRun(runDir, deps);
+    if (!approval) return 'unavailable';
+    const selected = gate.approveOptions.find(option => gate.options.includes(option));
+    if (!selected) return 'unchanged';
+    const decision = resolveV3GateClick(baseDir, runId, {
+      waitId: gate.waitId, selected, by: approval.ownerOpenId, automaticApproval: approval,
+    });
+    return decision.kind === 'resolved' || decision.kind === 'voided' ? 'advanced' : 'unchanged';
+  }
+
+  const queuedGatePosts = new Map<string, { delivery: Promise<void>; retryAt: number }>();
+  function announceGatesWhileQueued(gates: readonly V3PendingGate[]): void {
+    if (!binding) return;
+    for (const gate of gates) {
+      const previous = queuedGatePosts.get(gate.waitId);
+      if (previous && Date.now() < previous.retryAt) continue;
+      // Keep transport and approval reads out of the capacity wait. A slow
+      // post cannot hold a Worker slot or block the next eligible run.
+      const delivery = Promise.resolve().then(async () => {
+        if (deps.cancelSignal?.aborted || tryAutomaticGateApproval(gate) === 'advanced') return;
+        const wait = readWait(runDir, gate.waitId);
+        if (wait && wait.status !== 'pending') return;
+        await deps.postGateCard(binding, gate, runId);
+      });
+      const post = { delivery, retryAt: Number.POSITIVE_INFINITY };
+      queuedGatePosts.set(gate.waitId, post);
+      void delivery.catch(() => { post.retryAt = Date.now() + 1_000; });
+    }
+  }
+
   // suspend mode → no resolveGate (runtime writes the wait + returns awaitingGate).
   const runtimeDeps: V3RuntimeDeps = {
     runNode,
+    ...(nodeExecutor !== 'bot' && deps.activeWorkerPermits
+      ? {
+        activeWorkerPermits: deps.activeWorkerPermits,
+        ...(binding ? { onGatesWhileWaitingForWorker: announceGatesWhileQueued } : {}),
+      } : {}),
     validateManifest,
     resolveBotSnapshot,
     hostExecutors: createDefaultHostExecutorRegistry(imWriteOptions, replyWriteOptions),
@@ -1018,16 +1058,9 @@ export async function driveV3Run(runId: string, deps: V3DaemonRunDeps): Promise<
     if (outcome.reason !== 'awaitingGate' && outcome.reason !== 'awaitingExternal') break;
     let advanced = false;
     for (const gate of outcome.pendingWaits) {
-      // Read after the async drive and for each gate: disabling the flag while
-      // a worker runs affects its next approval. Legacy/non-opted-in runs have no stamp.
-      const approval = automaticApprovalForRun(runDir, deps);
-      if (!approval || deps.cancelSignal?.aborted) break;
-      const selected = gate.approveOptions.find(option => gate.options.includes(option));
-      if (!selected) continue;
-      const decision = resolveV3GateClick(baseDir, runId, {
-        waitId: gate.waitId, selected, by: approval.ownerOpenId, automaticApproval: approval,
-      });
-      if (decision.kind === 'resolved' || decision.kind === 'voided') advanced = true;
+      const approval = tryAutomaticGateApproval(gate);
+      if (approval === 'unavailable') break;
+      if (approval === 'advanced') advanced = true;
     }
     if (!advanced) break;
   }
@@ -1048,6 +1081,13 @@ export async function driveV3Run(runId: string, deps: V3DaemonRunDeps): Promise<
       );
     }
     for (const gate of outcome.pendingWaits) {
+      const queuedPost = queuedGatePosts.get(gate.waitId);
+      if (queuedPost && queuedPost.retryAt === Number.POSITIVE_INFINITY) {
+        try {
+          await queuedPost.delivery;
+          continue;
+        } catch { /* The queued delivery failed; retry at the normal gate boundary. */ }
+      }
       await deps.postGateCard(binding!, gate, runId);
     }
   } else if (outcome.runStatus === 'blocked' && outcome.blockedNodeId && binding) {
@@ -1690,6 +1730,12 @@ export interface V3GateRunnerDeps {
  */
 export function createV3GateRunner(deps: V3GateRunnerDeps) {
   const baseDir = deps.baseDir ?? defaultBaseDir();
+  // Capacity is local to this daemon's ephemeral Worker processes. A CLI or
+  // tool that survives its Worker is outside the cap.
+  const activeWorkerLimit = Number(process.env.BOTMUX_EXPERIMENT_V3_ACTIVE_WORKERS);
+  const activeWorkerPermits = Number.isSafeInteger(activeWorkerLimit) && activeWorkerLimit > 0
+    ? createV3ActiveWorkerPermits(activeWorkerLimit)
+    : undefined;
   const inFlight = new Set<string>();
   const rerunRequested = new Set<string>();
   const activeControllers = new Map<string, AbortController>();
@@ -1810,6 +1856,7 @@ export function createV3GateRunner(deps: V3GateRunnerDeps) {
                     loadBots: deps.loadBots,
                     isWorkflowGateActorAllowed: deps.isWorkflowGateActorAllowed,
                     makeRunNode: deps.makeRunNode,
+                    activeWorkerPermits,
                     validateManifest: deps.validateManifest,
                     maxParallel: deps.maxParallel,
                     cancelSignal: controller.signal,

@@ -18,9 +18,10 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, statSync, type BigIntStats } from 'node:fs';
 import { join, dirname, relative, isAbsolute, resolve, sep } from 'node:path';
 import { computeInputHash } from '../../utils/canonical-input-hash.js';
+import type { V3ActiveWorkerPermitQueue, V3ActiveWorkerPermits } from './active-worker-permits.js';
 
 import {
   DEFAULT_NODE_TIMEOUT_SEC,
@@ -368,6 +369,12 @@ export { latestAttemptIdFor, nextAttemptIdFor } from './attempt-numbering.js';
 export interface V3RuntimeDeps {
   /** Spawn an ephemeral worker for one goal node (codex's pool). */
   runNode: RunNode;
+  /** Optional process-local cap on ephemeral Worker processes. The executor
+   * reports outer child close or confirmed no-spawn via onWorkerProcessClosed. */
+  activeWorkerPermits?: V3ActiveWorkerPermits;
+  /** Surface approval waits while this run is idle behind another run's Workers.
+   * The host schedules delivery without blocking the permit queue. */
+  onGatesWhileWaitingForWorker?: (gates: readonly V3PendingGate[]) => void;
   /** Validate a node's manifest after the worker exits (codex's manifest.ts). */
   validateManifest: ValidateManifest;
   /** Freeze a node's bot spawn config at run start.  Given `node.bot` (may be
@@ -583,10 +590,21 @@ export function v3AcceptanceProbeUnknownSince(runDir: string, attemptId: string)
  * events (daemon restart), the loop picks up from the materialized state
  * instead of re-running completed nodes.
  */
-export async function runWorkflow(
+export function runWorkflow(
   authorizedDag: V3Dag,
   deps: V3RuntimeDeps,
   opts: V3RuntimeOptions,
+): Promise<V3RunOutcome> {
+  const permits = deps.activeWorkerPermits?.openRun();
+  const outcome = runWorkflowWithPermits(authorizedDag, deps, opts, permits);
+  return permits ? outcome.finally(() => permits.leaveQueue()) : outcome;
+}
+
+async function runWorkflowWithPermits(
+  authorizedDag: V3Dag,
+  deps: V3RuntimeDeps,
+  opts: V3RuntimeOptions,
+  permits?: V3ActiveWorkerPermitQueue,
 ): Promise<V3RunOutcome> {
   // `dag` is the EFFECTIVE flow: the authorized DAG plus every revision the
   // journal applied (design §13.3). It is re-derived each tick, so closures
@@ -903,7 +921,10 @@ export async function runWorkflow(
     const events = readJournal(journalPath);
     refreshEffectiveDag(events);
     refreshCheckpointHolds(events);
-    if (reconcileRevisionFollowUps(events)) continue;
+    if (reconcileRevisionFollowUps(events)) {
+      permits?.leaveQueue();
+      continue;
+    }
     const snap = materialize(events);
     writeState(statePath, snap);
 
@@ -925,6 +946,7 @@ export async function runWorkflow(
     // publication. It must never fall through the worker drain→pending recovery rail.
     const openHostEffects = openV3HostEffects(events);
     if (openHostEffects.length > 0) {
+      permits?.leaveQueue();
       const settled = await reconcileOpenHostEffects(openHostEffects);
       detachClosedHostInvocations();
       if (!settled) await new Promise((resolve) => setTimeout(resolve, 1_000));
@@ -934,6 +956,7 @@ export async function runWorkflow(
     if (settleExternalLeftovers(events)) continue;
 
     if (snap.runStatus === 'cancelling' && snap.cancelRequestId) {
+      permits?.leaveQueue();
       // Stop active workers first. Pending/gated nodes can be neutral-cancelled
       // immediately; running nodes become cancelled only after their runNode
       // Promise resolves (the real pool now fences cancellation on worker exit).
@@ -1005,6 +1028,7 @@ export async function runWorkflow(
     // The recovery path also cleans histories written by an older runtime that
     // reported terminal/blocked before a peer worker had actually closed.
     if (trueTerminal || snap.runStatus === 'blocked') {
+      permits?.leaveQueue();
       const open = openV3WorkerAttempts(events);
       if (open.length > 0) {
         dropAllBlockingGatePromises();
@@ -1037,6 +1061,7 @@ export async function runWorkflow(
     dropObsoleteBlockingGatePromises(snap);
     const obsolete = obsoleteOpenAttempts(events, snap);
     if (obsolete.length > 0) {
+      permits?.leaveQueue();
       const drained = await quiesceAttempts(obsolete, 'obsoleteAttempt');
       if (!drained) await new Promise((resolve) => setTimeout(resolve, 250));
       continue;
@@ -1051,6 +1076,7 @@ export async function runWorkflow(
       return controllerAttemptIds.get(key) !== attempt.attemptId;
     });
     if (orphaned.length > 0) {
+      permits?.leaveQueue();
       const drained = await quiesceAttempts(orphaned, 'orphanRecovery');
       if (!drained) await new Promise((resolve) => setTimeout(resolve, 250));
       continue;
@@ -1078,6 +1104,7 @@ export async function runWorkflow(
         a.kind === 'completeRunBlocked',
     );
     if (terminal) {
+      permits?.leaveQueue();
       // A pending proposal may still re-run or extend finished work: the run
       // does not declare success until the initiator decides (design §13.5).
       if (terminal.kind === 'completeRunSucceeded' && pendingRevision !== undefined) {
@@ -1171,6 +1198,7 @@ export async function runWorkflow(
 
     let startedThisTick = 0;
     let heldThisTick = heldControls;
+    let waitingForWorkerPermit = false;
     for (const a of actions) {
       if (occupancy() >= globalCap) break;
       if (
@@ -1205,8 +1233,20 @@ export async function runWorkflow(
           const botKey = botSnap.larkAppId;
           if ((botInFlight.get(botKey) ?? 0) >= perBotCap) continue;
           if ((cliInFlight.get(botSnap.cliId) ?? 0) >= perCliCap(botSnap.cliId)) continue;
-          if (startWork(node, botSnap, botKey, events, a.loop, a.omitted, a.instanceId)) {
-            startedThisTick++;
+          const releasePermit = permits?.tryAcquire();
+          if (permits && !releasePermit) {
+            waitingForWorkerPermit = true;
+            continue;
+          }
+          let resourceStarted = false;
+          try {
+            const dispatch = startWork(node, botSnap, botKey, events, a.loop, a.omitted, a.instanceId, releasePermit);
+            resourceStarted = dispatch === 'started';
+            if (dispatch !== 'skipped') startedThisTick++;
+          } finally {
+            // startWork is synchronous until a worker job has been installed.
+            // A lost dispatch claim or setup failure can never own a child.
+            if (!resourceStarted) releasePermit?.();
           }
         }
       } else if (a.kind === 'dispatchGate') {
@@ -1225,8 +1265,21 @@ export async function runWorkflow(
     }
     if (cancelledThisTick) continue;
 
+    if (!waitingForWorkerPermit) permits?.leaveQueue();
+    const canAcquireWorker = permits && waitingForWorkerPermit ? () => permits.canAcquire() : undefined;
     if (inFlight.size === 0) {
       if (startedThisTick === 0) {
+        if (canAcquireWorker) {
+          // Attempts waiting on another run's resources have no journal
+          // dispatch, attempt directory, or execution deadline yet.
+          const pendingGates = gateMode === 'suspend' && deps.onGatesWhileWaitingForWorker
+            ? pendingGateWaits(snap.nodes, events)
+            : [];
+          await waitForInFlightOrDurableCancellation(canAcquireWorker, pendingGates.length > 0
+            ? { pendingGates, observedEvents: events.length }
+            : undefined);
+          continue;
+        }
         const pendingWaits = gateMode === 'suspend' ? pendingGateWaits(snap.nodes) : [];
         // Like a suspend gate, an external attempt waits on disk: return
         // instead of holding a Promise. Its settle (submission, deadline,
@@ -1264,7 +1317,7 @@ export async function runWorkflow(
     // Wait for a unit to settle OR for another daemon/process to append the
     // durable cancellation boundary. AbortSignal is the fast path, but the
     // journal poll is what makes cancellation delivery survive daemon handoff.
-    if (inFlight.size > 0) await waitForInFlightOrDurableCancellation();
+    if (inFlight.size > 0) await waitForInFlightOrDurableCancellation(canAcquireWorker);
   }
 
   // Every external binding is closed at a run boundary (the terminal sweep
@@ -1410,9 +1463,12 @@ export async function runWorkflow(
    * without this, Promise.race(inFlight) could sleep until a 30-minute node
    * timeout even though cancellation was already fsynced.
    */
-  async function waitForInFlightOrDurableCancellation(): Promise<void> {
+  async function waitForInFlightOrDurableCancellation(
+    canAcquireWorker?: () => boolean,
+    queuedGates?: { pendingGates: readonly V3PendingGate[]; observedEvents: number },
+  ): Promise<void> {
     const active = [...inFlight.values()];
-    if (active.length === 0) return;
+    if (active.length === 0 && !canAcquireWorker) return;
     // A flow revision (or a proposal decision) appended while workers run
     // must be acted on now — e.g. stop a worker whose instance it superseded
     // — not when an unrelated worker happens to settle. Runs that never
@@ -1421,6 +1477,8 @@ export async function runWorkflow(
     await new Promise<void>((resolve, reject) => {
       let done = false;
       let timer: NodeJS.Timeout | undefined;
+      let lastReplayStat: BigIntStats | undefined;
+      let skippedReplays = 0;
       const signal = opts.cancelSignal;
       const finish = (): void => {
         if (done) return;
@@ -1433,15 +1491,40 @@ export async function runWorkflow(
       const poll = (): void => {
         if (done) return;
         try {
-          const latest = readJournal(journalPath);
-          if (
-            signal?.aborted ||
-            materialize(latest).runStatus === 'cancelling' ||
-            revisionSignature(latest) !== revisionSignatureAtStart
-          ) {
+          if (signal?.aborted || canAcquireWorker?.()) {
             finish();
             return;
           }
+          // Worker-cap waiters often have long, quiescent journals. Stat before
+          // replay so an append racing the read cannot bless a stale snapshot
+          // with later metadata. Keep periodically replaying for filesystems
+          // with coarse metadata and use the old read path on stat failure.
+          let currentStat: BigIntStats | undefined;
+          if (canAcquireWorker) {
+            try { currentStat = statSync(journalPath, { bigint: true }); }
+            catch { /* readJournal below keeps its missing/error semantics */ }
+          }
+          if (
+            skippedReplays < 7 && currentStat && lastReplayStat &&
+            currentStat.dev === lastReplayStat.dev && currentStat.ino === lastReplayStat.ino &&
+            currentStat.size === lastReplayStat.size && currentStat.mtimeNs === lastReplayStat.mtimeNs &&
+            currentStat.ctimeNs === lastReplayStat.ctimeNs
+          ) {
+            skippedReplays++;
+          } else {
+            const latest = readJournal(journalPath);
+            if (
+              (queuedGates && latest.length !== queuedGates.observedEvents) ||
+              materialize(latest).runStatus === 'cancelling' ||
+              revisionSignature(latest) !== revisionSignatureAtStart
+            ) {
+              finish();
+              return;
+            }
+            lastReplayStat = currentStat;
+            skippedReplays = 0;
+          }
+          if (queuedGates) deps.onGatesWhileWaitingForWorker?.(queuedGates.pendingGates);
           timer = setTimeout(poll, 250);
         } catch (err) {
           if (done) return;
@@ -3240,7 +3323,8 @@ export async function runWorkflow(
     loopRef?: V3LoopRef,
     omitted?: GoalInputs['omitted'],
     instanceId?: string,
-  ): boolean {
+    releasePermit?: () => void,
+  ): 'skipped' | 'handled' | 'started' {
     // The dispatch key namespaces the attempt dir + journal events.  For a
     // plain node it's the runtime instance (`A#001`); for a loop body it's the
     // expanded node.id (`loopId.i001.code`); legacy/no-instance falls back to
@@ -3303,7 +3387,7 @@ export async function runWorkflow(
       attemptId,
       loop: loopRef,
       ...(dagRevision > 1 ? { revision: dagRevision } : {}),
-    })) return false;
+    })) return 'skipped';
 
     const leaseBinding: AttemptLeaseBinding = {
       attemptDir,
@@ -3331,7 +3415,7 @@ export async function runWorkflow(
           leaseAcquisition,
           'pre_aborted',
         );
-        return true;
+        return 'handled';
       }
     } catch (err) {
       if (leaseAcquisition) {
@@ -3354,7 +3438,7 @@ export async function runWorkflow(
         errorCode: 'WORKER_FENCE_ARM_FAILED',
         message: err instanceof Error ? err.message : String(err),
       });
-      return true;
+      return 'handled';
     }
     botInFlight.set(botKey, (botInFlight.get(botKey) ?? 0) + 1);
     cliInFlight.set(botSnap.cliId, (cliInFlight.get(botSnap.cliId) ?? 0) + 1);
@@ -3372,7 +3456,7 @@ export async function runWorkflow(
         errorClass: 'workerError', message: `node "${node.id}" is not a goal node`,
       });
       releaseSlots(botKey, botSnap.cliId);
-      return true;
+      return 'handled';
     }
 
     const controller = new AbortController();
@@ -3400,6 +3484,9 @@ export async function runWorkflow(
       env,
       ...(opts.chatBinding ? { chatBinding: opts.chatBinding } : {}),
       workerFence: leaseAcquisition.hostToken as RunNodeRequest['workerFence'],
+      // The permit follows the outer Worker lifetime. The journal and attempt
+      // lease below independently retain ownership of incomplete outcomes.
+      ...(releasePermit ? { onWorkerProcessClosed: releasePermit } : {}),
       timeoutMs: (node.timeoutSec ?? DEFAULT_NODE_TIMEOUT_SEC) * 1000,
       cancelSignal: controller.signal,
       // Worker terminal is ready mid-run → stamp nodeSessionReady so the
@@ -3661,7 +3748,7 @@ export async function runWorkflow(
         releaseSlots(botKey, botSnap.cliId);
       });
     inFlight.set(dispatchKey, p);
-    return true;
+    return 'started';
   }
 
   /** A worker requested a cross-node revisit to ancestor `toNodeId`: journal the
@@ -4019,9 +4106,11 @@ export async function runWorkflow(
     return true;
   }
 
-  function pendingGateWaits(state: Map<string, { status: string; effectiveInstanceId?: string }>): V3PendingGate[] {
+  function pendingGateWaits(
+    state: Map<string, { status: string; effectiveInstanceId?: string }>,
+    events = readJournal(journalPath),
+  ): V3PendingGate[] {
     const waits: V3PendingGate[] = [];
-    const events = readJournal(journalPath);
     for (const node of dag.nodes) {
       if (state.get(node.id)?.status !== 'gateWaiting') continue;
       const prompt = node.humanGate?.prompt;

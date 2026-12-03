@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import type { ChildProcess } from 'node:child_process';
 import { PassThrough } from 'node:stream';
 import { BoundedLogFile } from '../src/utils/bounded-log-file.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
@@ -114,6 +115,71 @@ describe('v3 ephemeral pool reclaims the attempt\'s skill snapshot on worker exi
     worker.emitExit(0);
     await expect(running).resolves.toMatchObject({ status: 'ok' });
     expect(files.gone()).toBe(true);
+  });
+
+  it('reports process-local resource closure after outer close, including spawn-free rejection', async () => {
+    const worker = new ScriptedWorker();
+    const onWorkerProcessClosed = vi.fn();
+    const running = pool(worker).runNode({ ...request(), onWorkerProcessClosed });
+    await worker.waitForInit();
+    worker.emitMessage({ type: 'claude_exit', code: 1, signal: null });
+    await waitFor(() => worker.kills.includes('SIGTERM'));
+    worker.emit('exit', 1);
+    expect(onWorkerProcessClosed).not.toHaveBeenCalled();
+    worker.emit('close', 1);
+    await expect(running).resolves.toMatchObject({ status: 'fail' });
+    expect(onWorkerProcessClosed).toHaveBeenCalledTimes(1);
+
+    const cancelSignal = AbortSignal.abort('before fork');
+    const noSpawnReceipt = vi.fn();
+    const cancelledRequest = { ...request(), attemptDir: join(dir, 'cancelled'), cancelSignal };
+    await expect(pool(worker).runNode({ ...cancelledRequest, onWorkerProcessClosed: noSpawnReceipt }))
+      .resolves.toMatchObject({ status: 'cancelled' });
+    expect(noSpawnReceipt).toHaveBeenCalledTimes(1);
+  });
+
+  it('reaps the spawned Worker before rejecting a pre-init contract-store error', async () => {
+    const { spawn } = await vi.importActual<typeof import('node:child_process')>('node:child_process');
+    const blockedDataDir = join(dir, 'not-a-directory');
+    writeFileSync(blockedDataDir, 'fixture');
+    const req = request();
+    req.env.SESSION_DATA_DIR = blockedDataDir;
+    req.botSnapshot.workingDir = dir;
+    const onWorkerProcessClosed = vi.fn();
+    const outerClose = Promise.withResolvers<void>();
+    let child: ChildProcess | undefined;
+    let closed = false;
+    const runner = createEphemeralPool({
+      factory: {
+        spawn: () => {
+          // Wait for the pool's signal escalation, like a Worker that cannot
+          // process a close message before init. Use real IPC/close events.
+          child = spawn(process.execPath, ['-e', 'process.on("message", () => {}); setInterval(() => {}, 1000)'], {
+            cwd: dir,
+            stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+          });
+          child.once('close', () => {
+            closed = true;
+            outerClose.resolve();
+          });
+          return child as unknown as WorkerHandle;
+        },
+      },
+      resolveLarkAppSecret: () => 'secret',
+      cancelGraceMs: 200,
+    });
+    try {
+      await expect(runner.runNode({ ...req, onWorkerProcessClosed })).rejects.toMatchObject({ code: 'ENOTDIR' });
+      expect(child?.pid).toBeTypeOf('number');
+      expect(closed).toBe(true);
+      expect(onWorkerProcessClosed).toHaveBeenCalledTimes(1);
+      expect(readV3AttemptWorkerFence(req.attemptDir, req)?.phase).toBe('closed');
+    } finally {
+      if (child && !closed) {
+        child.kill('SIGKILL');
+        await outerClose.promise;
+      }
+    }
   });
 
   it('fail: removed on worker exit', async () => {
