@@ -1,7 +1,8 @@
 /** Deterministic ACP peer for transport, cancellation and native-session isolation tests. */
 import { createInterface } from 'node:readline';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { createRequire } from 'node:module';
 
 function observeMcpConfig() {
   if (!process.env.AGY_TEST_MCP_CONFIG) return {};
@@ -48,8 +49,20 @@ createInterface({ input: process.stdin }).on('line', line => {
       const index = argv.indexOf('--app-data-dir');
       const directory = join(process.env.HOME, '.gemini', index < 0 ? 'antigravity-cli' : argv[index + 1], 'conversations');
       mkdirSync(directory, { recursive: true });
-      writeFileSync(join(directory, `${sessionId}.db`), 'saved native session');
+      if (mode?.startsWith('new-')) {
+        const require = createRequire(import.meta.url);
+        const db = typeof Bun !== 'undefined'
+          ? new (require('bun:sqlite').Database)(join(directory, `${sessionId}.db`))
+          : new (require('node:sqlite').DatabaseSync)(join(directory, `${sessionId}.db`));
+        if (mode !== 'new-empty-before-response') db.exec("CREATE TABLE steps (text TEXT); INSERT INTO steps VALUES ('saved before response')");
+        db.close();
+        if (process.env.AGY_TEST_PERSISTED_RECEIPT) {
+          writeFileSync(process.env.AGY_TEST_PERSISTED_RECEIPT + '.tmp', 'ready');
+          renameSync(process.env.AGY_TEST_PERSISTED_RECEIPT + '.tmp', process.env.AGY_TEST_PERSISTED_RECEIPT);
+        }
+      } else writeFileSync(join(directory, `${sessionId}.db`), 'saved native session');
     }
+    if (mode === 'new-before-response' || mode === 'new-empty-before-response') return;
     send({ id: request.id, result: { sessionId, ...configs } });
   }
   else if (request.method === 'session/load') {

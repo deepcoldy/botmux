@@ -4,8 +4,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { execFileSync, spawn } from 'node:child_process';
 import { runAntigravityAcp, type AntigravityAcpOptions } from '../src/services/antigravity-acp.js';
-import { antigravityAcpStateDir } from '../src/services/antigravity-acp-state.js';
+import { antigravityAcpStateDir, withAntigravityAcpState } from '../src/services/antigravity-acp-state.js';
+import { readProcessStartIdentity } from '../src/utils/process-identity.js';
 import { spawnTsEvalWithRepoImports, tsRunnerPrefix } from './helpers/ts-runner.js';
 
 const roots: string[] = [];
@@ -65,6 +67,64 @@ createInterface({ input: process.stdin }).on('line', line => {
 }
 
 describe.skipIf(!['linux', 'darwin'].includes(process.platform))('Antigravity topic native-process lease', () => {
+  it.each([false, true])('reclaims a zombie leader only after all live group members are gone (descendant=%s)', async descendant => {
+    const f = fixture(); const receipt = join(f.root, 'zombie.json');
+    // Python deliberately does not wait(): Node's child watcher would reap the
+    // zombie automatically and miss the state being tested.
+    const parent = spawn('python3', ['-u', '-c', `import json, os, time
+pid = os.fork()
+if pid == 0:
+    os.setpgid(0, 0)
+    child = os.fork() if ${descendant ? 'True' : 'False'} else 0
+    if ${descendant ? 'True' : 'False'} and child == 0:
+        time.sleep(60)
+        os._exit(0)
+    with open(${JSON.stringify(receipt + '.tmp')}, 'w') as f:
+        json.dump({'pid': os.getpid(), 'child': child}, f)
+    os.replace(${JSON.stringify(receipt + '.tmp')}, ${JSON.stringify(receipt)})
+    os._exit(0)
+time.sleep(60)
+`], { stdio: ['ignore', 'ignore', 'pipe'] });
+    let group: number | undefined;
+    const abort = new AbortController();
+    try {
+      await until(() => existsSync(receipt), 'zombie PID receipt');
+      const saved = JSON.parse(readFileSync(receipt, 'utf8')) as { pid: number; child: number };
+      group = saved.pid;
+      const zombie = () => {
+        try { return execFileSync('/bin/ps', ['-o', 'stat=', '-p', String(saved.pid)], { encoding: 'utf8' }).trim().startsWith('Z'); }
+        catch { return false; }
+      };
+      await until(zombie, 'unreaped zombie leader');
+      const marker = join(antigravityAcpStateDir('same-topic', f.root), 'native-owner.json');
+      writeFileSync(marker, JSON.stringify({ pid: saved.pid, start: readProcessStartIdentity(saved.pid) }));
+      let ran = false;
+      const run = () => withAntigravityAcpState({ sessionId: 'same-topic', nativeSessionId: 'native-crash', home: f.root, signal: abort.signal },
+        async () => { ran = true; });
+      if (descendant) {
+        const waiting = run().catch(error => error);
+        await new Promise(resolveWait => setTimeout(resolveWait, 100));
+        expect(ran).toBe(false);
+        abort.abort(); expect(await waiting).toBeInstanceOf(Error);
+        process.kill(-saved.pid, 'SIGKILL');
+        await until(() => !isRunning(saved.child), 'last live group member exit');
+      }
+      const finalAbort = new AbortController();
+      const deadline = setTimeout(() => finalAbort.abort(), 1_500);
+      try {
+        await withAntigravityAcpState({ sessionId: 'same-topic', nativeSessionId: 'native-crash', home: f.root, signal: finalAbort.signal },
+          async () => { ran = true; });
+        expect(ran).toBe(true);
+        expect(zombie()).toBe(true);
+      } finally { clearTimeout(deadline); }
+    } finally {
+      abort.abort();
+      if (group) { try { process.kill(-group, 'SIGKILL'); } catch { /* already exited */ } }
+      const closed = new Promise<void>(done => parent.once('close', () => done()));
+      parent.kill('SIGKILL'); await closed;
+    }
+  });
+
   it('waits for a killed runner’s SIGTERM-ignoring native to stop before a replacement restores the topic', async () => {
     const f = fixture();
     const { env: _env, onSession: _onSession, ...serializable } = f.options;

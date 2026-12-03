@@ -47,7 +47,9 @@ export async function runAntigravityAcp(opts: AntigravityAcpOptions, signal: Abo
   const topicId = opts.env.BOTMUX_SESSION_ID;
   if (topicId) {
     return withAntigravityAcpState({ sessionId: topicId, nativeSessionId: opts.nativeSessionId, home: opts.env.HOME, signal },
-      (name, beforeStart) => runAntigravityAcpProcess(opts, signal, name, beforeStart));
+      (name, beforeStart, session) => runAntigravityAcpProcess({ ...opts, nativeSessionId: session.nativeSessionId,
+        onSession: id => { session.onSession(id); opts.onSession(id); },
+      }, signal, name, beforeStart));
   }
   return runAntigravityAcpProcess(opts, signal);
 }

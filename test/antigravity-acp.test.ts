@@ -251,4 +251,25 @@ describe('Antigravity ACP opt-in', () => {
     expect(runnerFinalOutcome('antigravity', undefined).status).toBe('completed');
     expect(runnerFinalOutcome('mira', 'execution_failed').status).toBe('completed');
   });
+
+  it.each(['terminal', 'acp'] as const)('keeps %s history authoritative across cold restarts and rejects a mode switch without rewriting its marker', transport => {
+    const { root } = fixture();
+    const opts = { dataDir: root, sessionId: 'cold-topic', reattach: false, transport };
+    verifyAntigravityTransport(opts);
+    const marker = join(root, 'antigravity-transport', 'cold-topic.txt');
+    const previous = readFileSync(marker, 'utf8');
+    expect(() => verifyAntigravityTransport({ ...opts, nativeSessionId: 'native-a' })).not.toThrow();
+    expect(() => verifyAntigravityTransport({ ...opts, transport: transport === 'acp' ? 'terminal' : 'acp', nativeSessionId: 'native-a' })).toThrow();
+    // The host can lose an ID during session/new; that must not bypass the pin.
+    expect(() => verifyAntigravityTransport({ ...opts, transport: transport === 'acp' ? 'terminal' : 'acp' })).toThrow();
+    expect(readFileSync(marker, 'utf8')).toBe(previous);
+    expect(() => verifyAntigravityTransport({ ...opts, sessionId: 'new-topic', transport: transport === 'acp' ? 'terminal' : 'acp' })).not.toThrow();
+  });
+
+  it('treats a saved legacy conversation without a transport marker as terminal on a cold start', () => {
+    const { root } = fixture();
+    const opts = { dataDir: root, sessionId: 'legacy-topic', reattach: false, nativeSessionId: 'legacy-native' };
+    expect(() => verifyAntigravityTransport({ ...opts, transport: 'acp' })).toThrow();
+    expect(() => verifyAntigravityTransport({ ...opts, transport: 'terminal' })).not.toThrow();
+  });
 });
