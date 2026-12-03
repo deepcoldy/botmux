@@ -28,7 +28,7 @@ import { groupTaskForwardIds, groupTaskPlaceholder, groupTaskPrompt, groupTaskPr
  * Command handler — processes /slash commands from users.
  * Extracted from daemon.ts for modularity.
  */
-import { sessionPromptInjection, supportsZeroPromptInjectionForBot, type PromptInjection } from './prompt-injection.js';
+import { sessionPromptInjection, supportsZeroPromptInjectionForBot, assertCodexAppAdoptPromptInjection, type PromptInjection } from './prompt-injection.js';
 import { plannedOpeningBackendType } from './opening-backend.js';
 import { prepareHookEnvelopeForReplay } from './prompt-hook-replay.js';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
@@ -8413,6 +8413,10 @@ export async function startCodexAppThreadSession(
   const loc: Locale = localeForBot(ds.larkAppId ?? larkAppId);
   const botCfg = getBot(ds.larkAppId).config;
   const existingAppServerEndpoint = botCfg.existingAppServer?.endpoint;
+  // The existing App Server path uses the official Codex CLI; the Codex App
+  // adapter cannot honor zero injection. Reject before changing the target,
+  // including notifier adoption whose sessionReply is intentionally swallowed.
+  assertCodexAppAdoptPromptInjection(sessionPromptInjection(ds), botCfg);
   const title = codexAppThreadTitle(thread);
   if (isSessionTransferring(ds)) {
     await replyTransferInProgress((content) => sessionReply(sessionAnchorId(ds), content), loc);

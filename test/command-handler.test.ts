@@ -10027,7 +10027,24 @@ describe('handleCommand', () => {
       expect(replyContent).toContain('Fix botmux');
     });
 
-    it('attaches a Codex App bot to an existing App Server thread without changing its default runtime', async () => {
+    it('rejects a zero-injection session before switching to the unsupported Codex App adapter', async () => {
+      mockCodexAppBot();
+      const ds = makeDaemonSession({
+        larkAppId: CODEX_APP_ID,
+        session: makeSession({ cliId: 'codex', promptInjection: 'none' }),
+      });
+      const deps = makeDeps(ds);
+      const before = structuredClone(ds.session);
+      await expect(startCodexAppThreadSession({
+        threadId: 'unsupported-app-thread', name: 'external', preview: '', cwd: '/repo/external',
+      }, ds, deps, CODEX_APP_ID)).rejects.toThrow(/zero prompt injection/);
+      expect(ds.session).toEqual(before);
+      expect(sessionStore.updateSession).not.toHaveBeenCalled();
+      expect(forkWorker).not.toHaveBeenCalled();
+      expect(deps.sessionReply).not.toHaveBeenCalled();
+    });
+
+    it.each(['default', 'none'] as const)('attaches a %s session to an existing App Server thread without changing its default runtime', async mode => {
       vi.mocked(getBot).mockImplementation(((id: string = 'app-1') => {
         if (id === CODEX_APP_ID) {
           return {
@@ -10062,6 +10079,7 @@ describe('handleCommand', () => {
         larkAppId: CODEX_APP_ID,
         session: makeSession({
           cliId: 'codex-app' as any,
+          promptInjection: mode,
           // A temporary topic shell might have frozen an old launcher; the
           // remote attach must clear it before the new fork.
           wrapperCli: 'old-wrapper codex',
@@ -10075,6 +10093,7 @@ describe('handleCommand', () => {
 
       expect(discoverAdoptableSessions).not.toHaveBeenCalled();
       expect(ds.session.cliId).toBe('codex');
+      expect(ds.session.promptInjection).toBe(mode);
       expect(ds.session.cliSessionId).toBe('019e-remote-thread');
       expect(ds.session.existingAppServerEndpoint)
         .toBe('unix:///home/testuser/.codex/app-server-control/app-server-control.sock');

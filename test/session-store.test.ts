@@ -19,6 +19,7 @@ import { tmpdir } from 'os';
 import { readCodexModelLaunchReceipt, recordCodexModelLaunch, refreshCodexModelSelection, spawnWithCodexModelLaunch } from '../src/services/codex-model-selection.js';
 import { resolveSessionLaunchModel } from '../src/core/session-model.js';
 import { inheritSessionLaunchConfiguration } from '../src/core/session-launch-inheritance.js';
+import { buildFollowUpCliInput } from '../src/core/session-manager.js';
 
 // ─── Mocks ────────────────────────────────────────────────────────────────
 
@@ -4566,11 +4567,44 @@ describe('session prompt injection snapshot', () => {
     expect(next.promptInjection).toBe('default');
     expect(createSession('oc_snapshot', 'om_fork', 'fork', 'group', 'thread', { inherit: original }).promptInjection).toBe('none');
     bot.promptInjection = 'none';
-    expect(createSession('oc_snapshot', 'om_adopt', 'adopt', 'group', 'thread', { source: 'external' }).promptInjection).toBe('default');
+    expect(createSession('oc_snapshot', 'om_adopt', 'adopt', 'group', 'thread', { source: 'external' }).promptInjection).toBe('none');
     init(appId);
     expect(getSession(original.sessionId)?.promptInjection).toBe('none');
     expect(getSession(next.sessionId)?.promptInjection).toBe('default');
   });
+
+  it.each(['codex', 'claude-code', 'traex'] as const)(
+    '%s: external sessions freeze bot policy across reload, input building and forks', cliId => {
+      const appId = `cli_external_prompt_${cliId}`;
+      const bot = { larkAppId: appId, cliId, promptInjection: 'none' as 'none' | 'default' | undefined };
+      registerCodexInstanceBot(bot as any);
+      init(appId);
+      const adopted = createSession('oc_external', 'om_none', 'adopt', 'group', 'thread', { source: 'external' });
+      expect(adopted.promptInjection).toBe('none');
+
+      bot.promptInjection = 'default';
+      registerCodexInstanceBot(bot as any);
+      const defaultSession = createSession('oc_external', 'om_default', 'adopt', 'group', 'thread', { source: 'external' });
+      bot.promptInjection = undefined;
+      registerCodexInstanceBot(bot as any);
+      const unconfigured = createSession('oc_external', 'om_unconfigured', 'adopt', 'group', 'thread', { source: 'external' });
+      init(appId);
+      const restored = getSession(adopted.sessionId)!;
+      expect(restored).toMatchObject({ creationSource: 'external', promptInjection: 'none' });
+      expect(getSession(defaultSession.sessionId)?.promptInjection).toBe('default');
+      expect(getSession(unconfigured.sessionId)?.promptInjection).toBe('default');
+
+      const task = '检查 <botmux_reminder> 字样，保留用户原文';
+      expect(buildFollowUpCliInput(task, restored.sessionId, {
+        larkAppId: appId, cliId, promptInjection: restored.promptInjection,
+      }).content).toBe(task);
+      expect(createSession('oc_external', 'om_fork', 'fork', 'group', 'thread', { inherit: restored }).promptInjection).toBe('none');
+      // A historical external session has no frozen value to inherit.
+      const historical = { ...restored };
+      delete historical.promptInjection;
+      expect(createSession('oc_external', 'om_old_fork', 'fork', 'group', 'thread', { inherit: historical }).promptInjection).toBe('default');
+    },
+  );
 });
 
 describe('session service tier snapshot', () => {

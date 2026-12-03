@@ -1,4 +1,4 @@
-import { getBot } from '../bot-registry.js';
+import { getBot, type BotConfig } from '../bot-registry.js';
 import { config } from '../config.js';
 import { resolvePairedBackendId } from './remote-cli-ids.js';
 import type { LarkAttachment } from '../types.js';
@@ -32,6 +32,14 @@ export function supportsZeroPromptInjectionForBot(
     ...cfg,
     backendType: resolvePairedBackendId(cliId, cfg.backendType, config.daemon.backendType),
   });
+}
+
+/** Check the actual App-thread transport before any takeover writes. */
+export function assertCodexAppAdoptPromptInjection(mode: PromptInjection, cfg: BotConfig): void {
+  if (mode === 'none'
+    && !supportsZeroPromptInjectionForBot(cfg.existingAppServer?.endpoint ? 'codex' : 'codex-app', cfg)) {
+    throw new Error('Adopt rejected: zero prompt injection requires a CLI with automatic final reply capture');
+  }
 }
 
 export function zeroPromptInjectionForBot(larkAppId?: string, cliId?: string, frozen?: PromptInjection): boolean {
