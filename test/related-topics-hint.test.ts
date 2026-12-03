@@ -102,6 +102,22 @@ describe('related topic hint assembly', () => {
     expect(fitRelatedTopicsHintToBudget(block, 20)).toBe('');
   });
 
+  it('trims the lowest-ranked trailing topics one at a time and keeps the catalog partial', () => {
+    const block = buildRelatedTopicsHint('proj-a', Array.from({ length: 5 }, (_, i) => summary(`om_${i}`, `s_${i}`)));
+    const lastTopicLine = block.split('\n').find(line => line.includes('om_4'))!;
+    // Budget exactly one removed topic line plus its separator: only om_4 must go.
+    const budget = block.length - lastTopicLine.length - 1;
+    const shrunk = fitRelatedTopicsHintToBudget(block, budget);
+    expect(shrunk).not.toBe('');
+    expect(shrunk.length).toBeLessThanOrEqual(budget);
+    expect((shrunk.match(/<topic /g) ?? []).length).toBe(4);
+    expect(shrunk).toContain('om_0');
+    expect(shrunk).toContain('om_3');
+    expect(shrunk).not.toContain('om_4');
+    expect(shrunk).toContain('<related_topics');
+    expect(shrunk).toContain('</related_topics>');
+  });
+
   it('omits last_active_at for missing, zero, negative and non-finite timestamps', () => {
     const topics = [0, -1, Number.NaN, Number.POSITIVE_INFINITY].map((lastActiveAt, index) => ({
       ...summary(`om_invalid_${index}`, `s_invalid_${index}`), lastActiveAt,
@@ -162,6 +178,16 @@ describe('related topic hint assembly', () => {
     expect(list).not.toHaveBeenCalled();
     expect(relatedTopicsHintForSession({ session: { sessionId: 'off', sessionTag: tagState(['proj-a'], 1) } as Session },
       { enabled: false, anchor: 'om_self', visibleSessionIds: new Set(['visible']), list })).toBeUndefined();
+    expect(list).not.toHaveBeenCalled();
+  });
+
+  it('fail-closes assistant mode without an owner before calling the lookup', () => {
+    const list = vi.fn(() => [summary('om_visible', 'visible')]);
+    const ds = { session: { sessionId: 's', sessionTag: tagState(['proj-a'], 1) } as Session };
+    expect(relatedTopicsHintForSession(ds, {
+      enabled: true, assistantMode: true, anchor: 'om_self',
+      visibleSessionIds: new Set(['visible']), list,
+    })).toBeUndefined();
     expect(list).not.toHaveBeenCalled();
   });
 });
@@ -278,6 +304,30 @@ describe('related topic prompt integration', () => {
         .filter(key => key.startsWith('botmux_related_topics'))).toEqual([]);
       expect(read, item.sessionId).not.toHaveBeenCalled();
       expect(list, item.sessionId).not.toHaveBeenCalled();
+    }
+  });
+
+  it('stays off at the production wiring unless both switches are explicitly true', () => {
+    const read = vi.spyOn(topicSources, 'readTopicSessions');
+    const list = vi.spyOn(topicQuery, 'listRelatedTopicsByTag');
+    const base = { rootMessageId: 'om_self', chatId: 'oc_chat', scope: 'thread', larkAppId: 'app_gate' };
+    const cases: Array<{ name: string; sessionTagConfig: Record<string, unknown> }> = [
+      { name: 'hint flag omitted', sessionTagConfig: { enabled: true, optionsCommand: 'options', submitCommand: 'submit' } },
+      { name: 'master switch off', sessionTagConfig: { enabled: false, optionsCommand: 'options', submitCommand: 'submit', relatedTopicsHint: true } },
+      { name: 'hint explicitly false', sessionTagConfig: { enabled: true, optionsCommand: 'options', submitCommand: 'submit', relatedTopicsHint: false } },
+    ];
+
+    for (const item of cases) {
+      getBotMock.mockReturnValue({ config: { larkAppId: 'app_gate', cliId: 'codex-app', sessionTag: item.sessionTagConfig } });
+      const session = { ...base, sessionId: `gate_${item.name}`, sessionTag: tagState(['proj-a'], 1) } as Session;
+      const ds = { session, larkAppId: 'app_gate', chatId: 'oc_chat', scope: 'thread' as const,
+        lastInjectedRelatedTopicsTagSeq: undefined as number | undefined };
+      activeRegistryMock.mockReturnValue(new Map([[session.sessionId, ds]]));
+      const result = buildFollowUpCliInput('work', session.sessionId, { cliId: 'codex-app', larkAppId: 'app_gate' });
+      expect(Object.keys(result.codexAppInput?.additionalContext ?? {})
+        .filter(key => key.startsWith('botmux_related_topics'), item.name)).toEqual([]);
+      expect(read, item.name).not.toHaveBeenCalled();
+      expect(list, item.name).not.toHaveBeenCalled();
     }
   });
 
