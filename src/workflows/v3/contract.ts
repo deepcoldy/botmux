@@ -298,6 +298,9 @@ export interface RunNodeRequest {
   /** Durable pre-fork ownership record. The pool must activate this exact
    * fence before it sends init, and may resolve only after outer `close`. */
   workerFence?: V3ArmedAttemptWorkerFence;
+  /** Process-local admission receipt for outer ChildProcess close or a
+   * confirmed pre-spawn exit. Detached CLI/tools are outside this budget. */
+  onWorkerProcessClosed?: () => void;
   timeoutMs: number;
   cancelSignal?: AbortSignal;
   /** Called as soon as the worker web terminal is ready, before the node

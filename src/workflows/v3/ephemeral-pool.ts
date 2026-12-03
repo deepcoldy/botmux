@@ -189,24 +189,34 @@ export function createEphemeralPool(deps: EphemeralPoolDeps): { runNode: RunNode
   const manifestPollMs = deps.manifestPollMs ?? 1000;
   const manifestSettleMs = deps.manifestSettleMs ?? 1000;
   return {
-    runNode: (req) => runNodeImpl(req, {
-      ...deps,
-      factory,
-      workerPath,
-      quiesceMs,
-      cancelGraceMs,
-      manifestPollMs,
-      manifestSettleMs,
-    }),
+    runNode: (req) => {
+      const onWorkerProcessClosed = req.onWorkerProcessClosed;
+      const resource = onWorkerProcessClosed ? { spawned: false, onWorkerProcessClosed } : undefined;
+      const result = runNodeImpl(req, {
+        ...deps,
+        factory,
+        workerPath,
+        quiesceMs,
+        cancelGraceMs,
+        manifestPollMs,
+        manifestSettleMs,
+      }, resource);
+      return resource ? result.finally(() => {
+        if (!resource.spawned) resource.onWorkerProcessClosed();
+      }) : result;
+    },
   };
 }
 
 type RunNodeInternalDeps = Required<Pick<EphemeralPoolDeps, 'factory' | 'workerPath' | 'quiesceMs' | 'cancelGraceMs' | 'manifestPollMs' | 'manifestSettleMs'>> &
   Pick<EphemeralPoolDeps, 'resolveLarkAppSecret' | 'resolveBot'>;
 
+type WorkerProcessObserver = { spawned: boolean; onWorkerProcessClosed(): void };
+
 async function runNodeImpl(
   req: RunNodeRequest,
   deps: RunNodeInternalDeps,
+  resource?: WorkerProcessObserver,
 ): Promise<RunNodeResult> {
   const logLimit = new AbortController();
   const openLog = (path: string, name: string) => new BoundedLogFile(path, {
@@ -215,7 +225,7 @@ async function runNodeImpl(
   const stdout = openLog(stdoutPath(req), 'stdout.log');
   const stderr = logFileKey(stdout.path) === logFileKey(stderrPath(req)) ? stdout : openLog(stderrPath(req), 'stderr.log');
   try {
-    const result = await runNodeWithLogs(req, deps, stdout, stderr, logLimit);
+    const result = await runNodeWithLogs(req, deps, stdout, stderr, logLimit, resource);
     // Pipe data and the final receipt can arrive after success is claimed but before close.
     if (logLimit.signal.aborted && result.status !== 'cancelled') {
       const error = { code: 'WORKFLOW_LOG_LIMIT', message: String(logLimit.signal.reason) };
@@ -233,6 +243,7 @@ async function runNodeWithLogs(
   stdout: BoundedLogFile,
   stderr: BoundedLogFile,
   logLimit: AbortController,
+  resource?: WorkerProcessObserver,
 ): Promise<RunNodeResult> {
   if (req.attemptLease && req.attemptLease.attemptId !== req.attemptId) {
     throw new Error(
@@ -358,24 +369,24 @@ async function runNodeWithLogs(
     closeV3ArmedFenceWithoutSpawn(req.attemptDir, armedFence, 'spawn_threw');
     throw err;
   }
+  if (resource) resource.spawned = true;
 
   // Register a close waiter before activation so even a child that fails in
-  // its first tick cannot escape the bind-failure drain path below.
+  // its first tick cannot escape the setup-failure drain below.
   let outerCloseSeen = false;
-  let resolveOuterClose: (() => void) | undefined;
   let deferredWorkerError: Error | undefined;
   let forwardWorkerError: ((error: Error) => void) | undefined;
   const outerClose = new Promise<void>((resolve) => {
-    resolveOuterClose = resolve;
     worker.on('close', () => {
       outerCloseSeen = true;
       // The attempt's synthetic session has no persistent row, so
       // sessionStore.closeSession() never runs for it: reclaim its skill
-      // manifest + runtime-skills snapshot here, once the worker process
-      // (and with it the CLI that read them) has actually exited — on every
-      // outcome (ok / fail / timeout / cancelled / bind failure).
+      // manifest + runtime-skills snapshot here, once the outer worker has
+      // exited, on every outcome (ok / fail / timeout / cancelled / bind failure).
+      // This event does not attest that detached native/tool processes exited.
       try { removeSessionSkillRuntime(sessionId, workerDataDir); } catch { /* best effort */ }
       resolve();
+      resource?.onWorkerProcessClosed();
     });
   });
   // A fork that fails asynchronously emits `error` before/alongside `close`
@@ -388,6 +399,9 @@ async function runNodeWithLogs(
     if (forwardWorkerError) forwardWorkerError(err);
     else deferredWorkerError ??= err;
   });
+  let contractStore: SessionContractStore | undefined;
+  let retirePartialContract: (() => void) | undefined;
+  let setup: ReturnType<typeof prepareWorker>;
   try {
     bindV3AttemptWorkerFence({
       worker,
@@ -397,21 +411,33 @@ async function runNodeWithLogs(
         stderr.writeLine(`[v3] worker fence close failed: ${err instanceof Error ? err.message : String(err)}`);
       },
     });
-  } catch (bindError) {
-    // Fork succeeded, so never reject until the outer process resource fence
-    // closes. Otherwise runtime could settle the node while an unfenced worker
-    // continues executing. Escalate close → TERM → KILL and then preserve a
-    // closed tombstone (or remove the still-armed record after proven close).
-    try { worker.send({ type: 'close' }); } catch { /* child may not have IPC */ }
-    const term = setTimeout(() => {
-      try { worker.kill('SIGTERM'); } catch { /* already gone */ }
-    }, 250);
-    const kill = setTimeout(() => {
-      try { worker.kill('SIGKILL'); } catch { /* already gone */ }
-    }, 250 + deps.cancelGraceMs);
-    if (!outerCloseSeen) await outerClose;
-    clearTimeout(term);
-    clearTimeout(kill);
+    setup = prepareWorker();
+  } catch (error) {
+    await drainFailedSetup();
+    try { retirePartialContract?.(); } catch { /* preserve the setup error */ }
+    try { contractStore?.close(); } catch { /* preserve the setup error */ }
+    throw error;
+  }
+  const { controller, bootstrap, execution, scopedInit, goalBinding } = setup;
+
+  async function drainFailedSetup(): Promise<void> {
+    // A fork can succeed before the worker fence or session contract is ready.
+    // Wait for this exact outer process to close before the run settles.
+    if (!outerCloseSeen) {
+      try { worker.send({ type: 'close' }); } catch { /* child may not have IPC */ }
+      const term = setTimeout(() => {
+        try { worker.kill('SIGTERM'); } catch { /* already gone */ }
+      }, 250);
+      const kill = setTimeout(() => {
+        try { worker.kill('SIGKILL'); } catch { /* already gone */ }
+      }, 250 + deps.cancelGraceMs);
+      try {
+        await outerClose;
+      } finally {
+        clearTimeout(term);
+        clearTimeout(kill);
+      }
+    }
     try {
       const current = readV3AttemptWorkerFence(req.attemptDir, {
         runId: req.runId,
@@ -420,90 +446,89 @@ async function runNodeWithLogs(
       if (current?.phase === 'active') closeV3AttemptWorkerFence(req.attemptDir, current);
       else if (current?.phase === 'armed') removeV3AttemptWorkerFence(req.attemptDir, current);
     } catch { /* recovery will fail closed on a malformed/stale fence */ }
-    throw bindError;
-  } finally {
-    // Keep a strong reference until listeners are installed; this assignment
-    // also documents that close can race activation without being lost.
-    void resolveOuterClose;
   }
 
-  worker.stdout?.on('data', (chunk: Buffer | string) => stdout.write(chunk));
-  worker.stderr?.on('data', (chunk: Buffer | string) => stderr.write(chunk));
+  function prepareWorker() {
+    worker.stdout?.on('data', (chunk: Buffer | string) => stdout.write(chunk));
+    worker.stderr?.on('data', (chunk: Buffer | string) => stderr.write(chunk));
 
-  // Real chat binding (when the run was born in chat) over synthetic ids: the
-  // worker forwards chatId/chatType/rootMessageId/ownerOpenId into the CLI
-  // child's BOTMUX_* env, which custom CLI wrappers consume for per-user
-  // permission isolation (BOTMUX_OWNER_OPEN_ID is daemon-authenticated at run
-  // birth — a CLI child cannot forge it).  Standalone/dev runs keep synthetic
-  // values and get no owner env at all.
-  for (const key of protectedEnvKeys) {
-    if (workerSessionEnv.env) delete workerSessionEnv.env[key];
+    // Real chat binding (when the run was born in chat) over synthetic ids: the
+    // worker forwards chatId/chatType/rootMessageId/ownerOpenId into the CLI
+    // child's BOTMUX_* env, which custom CLI wrappers consume for per-user
+    // permission isolation (BOTMUX_OWNER_OPEN_ID is daemon-authenticated at run
+    // birth — a CLI child cannot forge it).  Standalone/dev runs keep synthetic
+    // values and get no owner env at all.
+    for (const key of protectedEnvKeys) {
+      if (workerSessionEnv.env) delete workerSessionEnv.env[key];
+    }
+    const init = {
+      type: 'init' as const,
+      sessionId,
+      chatId: req.chatBinding?.chatId ?? `v3-chat-${req.runId}`,
+      ...(req.chatBinding?.chatType ? { chatType: req.chatBinding.chatType } : {}),
+      rootMessageId: req.chatBinding?.rootMessageId ?? `v3-root-${req.attemptId}`,
+      ...(req.chatBinding?.ownerOpenId ? { ownerOpenId: req.chatBinding.ownerOpenId } : {}),
+      workingDir: cwd,
+      cliId: req.botSnapshot.cliId,
+      cliInstanceBinding: req.botSnapshot.cliInstanceBinding,
+      cliRuntime: req.botSnapshot.cliRuntime,
+      cliPathOverride: req.botSnapshot.cliPathOverride,
+      credentialsSourceDir: req.botSnapshot.credentialsSourceDir,
+      cliConfigDir: req.botSnapshot.cliConfigDir,
+      wrapperCli: req.botSnapshot.wrapperCli,
+      model: req.botSnapshot.model,
+      reasoningEffort: req.botSnapshot.reasoningEffort,
+      modelBackendVariant: req.botSnapshot.modelBackendVariant,
+      envPolicy: req.botSnapshot.envPolicy,
+      ...workerSessionEnv,
+      // Workflow nodes receive no write capability or secret channel, but must
+      // still deny every machine-configured secret file in their sandbox.
+      protectedMcpPolicy: {
+        capabilities: [],
+        protectedHomePaths: protectedMcpIsolationPolicy([], global.protectedMcpCapabilities).protectedHomePaths,
+        redactEnv: protectedEnvKeys,
+      },
+      // Workflow workers require CLI bypass permissions by product contract.
+      // Restricted bots are rejected before a BotSnapshot is created.
+      disableCliBypass: false,
+      // The mcode runner caps each ACP turn at buildArgs' turnTimeoutMs
+      // (runner default 10min when unset). Goal nodes own a much larger wall
+      // budget (up to MAX_NODE_TIMEOUT_SEC), so hand the runner a deadline
+      // OUTSIDE this node's own hard deadline: the pool's SIGTERM at
+      // req.timeoutMs stays the authority for runaway nodes, while a healthy
+      // long node is never cut off by the runner first. Only the minimax (and
+      // dsh, not v3-admitted) adapters read this field, so the override stays
+      // scoped instead of changing every adapter's spawn.
+      ...(req.botSnapshot.cliId === 'minimax' || req.botSnapshot.cliId === 'atomcode'
+        ? { turnTimeoutMs: req.timeoutMs + WORKFLOW_INNER_TURN_GRACE_MS }
+        : {}),
+      ...workflowSandboxInitFields(req.botSnapshot),
+      // Local terminal backend only: tmux when the daemon runs tmux, otherwise
+      // PTY (see v3WorkerBackendType for why it is never the daemon backend as-is).
+      backendType: v3WorkerBackendType(),
+      prompt: '',
+      resume: false,
+      larkAppId: req.botSnapshot.larkAppId,
+      larkAppSecret: secret,
+      botName: req.node.bot,
+      locale: 'zh' as const,
+    };
+    contractStore = sessionContractsEnabled() ? new SessionContractStore(workerDataDir, req.botSnapshot.larkAppId) : undefined;
+    const contractSession = { larkAppId: req.botSnapshot.larkAppId, session: { sessionId, status: 'active' }, cliReadyGeneration: 0 } as DaemonSession;
+    const controller = contractStore ? new SessionController(contractSession, contractStore) : undefined;
+    const generation = (controller?.store.read(controller.ref)?.worker?.generation ?? 0) + 1;
+    const bootstrap = controller?.bindWorker(generation);
+    if (controller && bootstrap) retirePartialContract = () => controller.workerLost(bootstrap.worker);
+    const execution = controller?.admitInput(req.attemptId, undefined, req.attemptId);
+    // The empty init starts the CLI before the goal is dispatched. Attaching the
+    // queued execution here would tag prompt_ready with an as-yet unbound turn.
+    // Its execution scope belongs on raw_input in sendGoalIfReady().
+    const scopedInit = bootstrap ? { ...init, sessionContract: bootstrap } : init;
+    const goalBinding = req.botSnapshot.cliInstanceBinding?.source === 'goal'
+      ? req.botSnapshot.cliInstanceBinding
+      : undefined;
+    return { controller, bootstrap, execution, scopedInit, goalBinding };
   }
-  const init = {
-    type: 'init' as const,
-    sessionId,
-    chatId: req.chatBinding?.chatId ?? `v3-chat-${req.runId}`,
-    ...(req.chatBinding?.chatType ? { chatType: req.chatBinding.chatType } : {}),
-    rootMessageId: req.chatBinding?.rootMessageId ?? `v3-root-${req.attemptId}`,
-    ...(req.chatBinding?.ownerOpenId ? { ownerOpenId: req.chatBinding.ownerOpenId } : {}),
-    workingDir: cwd,
-    cliId: req.botSnapshot.cliId,
-    cliInstanceBinding: req.botSnapshot.cliInstanceBinding,
-    cliRuntime: req.botSnapshot.cliRuntime,
-    cliPathOverride: req.botSnapshot.cliPathOverride,
-    credentialsSourceDir: req.botSnapshot.credentialsSourceDir,
-    cliConfigDir: req.botSnapshot.cliConfigDir,
-    wrapperCli: req.botSnapshot.wrapperCli,
-    model: req.botSnapshot.model,
-    reasoningEffort: req.botSnapshot.reasoningEffort,
-    modelBackendVariant: req.botSnapshot.modelBackendVariant,
-    envPolicy: req.botSnapshot.envPolicy,
-    ...workerSessionEnv,
-    // Workflow nodes receive no write capability or secret channel, but must
-    // still deny every machine-configured secret file in their sandbox.
-    protectedMcpPolicy: {
-      capabilities: [],
-      protectedHomePaths: protectedMcpIsolationPolicy([], global.protectedMcpCapabilities).protectedHomePaths,
-      redactEnv: protectedEnvKeys,
-    },
-    // Workflow workers require CLI bypass permissions by product contract.
-    // Restricted bots are rejected before a BotSnapshot is created.
-    disableCliBypass: false,
-    // The mcode runner caps each ACP turn at buildArgs' turnTimeoutMs
-    // (runner default 10min when unset). Goal nodes own a much larger wall
-    // budget (up to MAX_NODE_TIMEOUT_SEC), so hand the runner a deadline
-    // OUTSIDE this node's own hard deadline: the pool's SIGTERM at
-    // req.timeoutMs stays the authority for runaway nodes, while a healthy
-    // long node is never cut off by the runner first. Only the minimax (and
-    // dsh, not v3-admitted) adapters read this field, so the override stays
-    // scoped instead of changing every adapter's spawn.
-    ...(req.botSnapshot.cliId === 'minimax' || req.botSnapshot.cliId === 'atomcode'
-      ? { turnTimeoutMs: req.timeoutMs + WORKFLOW_INNER_TURN_GRACE_MS }
-      : {}),
-    ...workflowSandboxInitFields(req.botSnapshot),
-    // Local terminal backend only: tmux when the daemon runs tmux, otherwise
-    // PTY (see v3WorkerBackendType for why it is never the daemon backend as-is).
-    backendType: v3WorkerBackendType(),
-    prompt: '',
-    resume: false,
-    larkAppId: req.botSnapshot.larkAppId,
-    larkAppSecret: secret,
-    botName: req.node.bot,
-    locale: 'zh' as const,
-  };
-  const contractStore = sessionContractsEnabled() ? new SessionContractStore(workerDataDir, req.botSnapshot.larkAppId) : undefined;
-  const contractSession = { larkAppId: req.botSnapshot.larkAppId, session: { sessionId, status: 'active' }, cliReadyGeneration: 0 } as DaemonSession;
-  const controller = contractStore ? new SessionController(contractSession, contractStore) : undefined;
-  const generation = (controller?.store.read(controller.ref)?.worker?.generation ?? 0) + 1;
-  const bootstrap = controller?.bindWorker(generation);
-  const execution = controller?.admitInput(req.attemptId, undefined, req.attemptId);
-  // The empty init starts the CLI before the goal is dispatched. Attaching the
-  // queued execution here would tag prompt_ready with an as-yet unbound turn.
-  // Its execution scope belongs on raw_input in sendGoalIfReady().
-  const scopedInit = bootstrap ? { ...init, sessionContract: bootstrap } : init;
-  const goalBinding = req.botSnapshot.cliInstanceBinding?.source === 'goal'
-    ? req.botSnapshot.cliInstanceBinding
-    : undefined;
 
   return new Promise<RunNodeResult>((resolve) => {
     let settled = false;

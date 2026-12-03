@@ -23,7 +23,7 @@ import {
 import { birthRun, writeGrillState, readGrillState } from '../src/workflows/v3/grill-state.js';
 import { resolveWait, readWait, waitPath, writePendingWait } from '../src/workflows/v3/human-gate.js';
 import { appendEvent, readJournal } from '../src/workflows/v3/journal.js';
-import type { RunNode } from '../src/workflows/v3/contract.js';
+import type { RunNode, RunNodeRequest } from '../src/workflows/v3/contract.js';
 import {
   armV3AttemptWorkerFence,
   closeV3ArmedFenceWithoutSpawn,
@@ -1169,6 +1169,103 @@ describe('reconcileV3PendingGates — 重启恢复 + 原子窗口（codex #2/#3�
 });
 
 describe('createV3GateRunner — in-flight 锁 + coldAttach 顺序', () => {
+  it.each(['close-first', 'outcome-first'] as const)(
+    'keeps independent runs queued until Worker close and cancels a queued run before dispatch (%s)', async (order) => {
+      vi.stubEnv('BOTMUX_EXPERIMENT_V3_ACTIVE_WORKERS', '1');
+      const base = freshBase();
+      const runs = ['first-run', 'cancel-in-queue', 'next-run'];
+      const result = Promise.withResolvers<void>();
+      const validate = Promise.withResolvers<void>();
+      const validating = Promise.withResolvers<void>();
+      const requests = new Map<string, RunNodeRequest>();
+      const runnerErrors: unknown[] = [];
+      const seeded = new Map(runs.map(runId => {
+        const dir = seedApprovedRun(base, runId, { binding: BINDING });
+        writeFileSync(join(dir, 'dag.json'), JSON.stringify({
+          runId, nodes: [{ id: 'deploy', type: 'goal', goal: 'deploy', timeoutSec: 1 }],
+        }));
+        return [runId, dir];
+      }));
+      const journal = (runId: string) => readJournal(join(seeded.get(runId)!, 'journal.ndjson'));
+      const runner = createV3GateRunner({
+        baseDir: base,
+        loadBots: () => [{ larkAppId: 'cli_test', larkAppSecret: 's', cliId: 'claude-code' }],
+        makeRunNode: () => async (req) => {
+          requests.set(req.runId, req);
+          if (req.runId === 'first-run') {
+            await result.promise;
+            if (order === 'close-first') req.onWorkerProcessClosed?.();
+          } else {
+            req.onWorkerProcessClosed?.();
+          }
+          return { status: 'ok', manifestPath: join(req.runDir, 'manifest.json') };
+        },
+        validateManifest: async (manifestPath) => {
+          if (manifestPath === join(seeded.get('first-run')!, 'manifest.json')) {
+            validating.resolve();
+            await validate.promise;
+          }
+          return { ok: true, manifest: { schemaVersion: 1, status: 'ok', summary: '', files: [] } };
+        },
+        postCard: async () => {},
+        onError: (_id, error) => { runnerErrors.push(error); },
+      });
+      const drives = [runner.drive('first-run')];
+      try {
+        await vi.waitFor(() => expect(requests.has('first-run')).toBe(true));
+        drives.push(runner.drive('cancel-in-queue'), runner.drive('next-run'));
+        await vi.waitFor(() => {
+          for (const runId of runs.slice(1)) {
+            expect(journal(runId).map(event => event.type)).toEqual(['runStarted']);
+            expect(existsSync(join(seeded.get(runId)!, 'deploy#001'))).toBe(false);
+          }
+        });
+        expect(requestV3RunCancel(base, 'cancel-in-queue', { by: 'ou_user' }).kind).toBe('requested');
+        await drives[1];
+        expect(journal('cancel-in-queue').map(event => event.type)).toContain('runCancelled');
+        expect(requests.has('cancel-in-queue')).toBe(false);
+        expect(requests.has('next-run')).toBe(false);
+
+        // Progress of another run follows the exact Worker close. The first
+        // run's manifest validation and durable outcome remain independent.
+        result.resolve();
+        await validating.promise;
+        expect(journal('first-run').map(event => event.type)).not.toContain('nodeSucceeded');
+        if (order === 'close-first') {
+          await vi.waitFor(() => expect(requests.has('next-run')).toBe(true));
+          expect(journal('first-run').map(event => event.type)).not.toContain('nodeSucceeded');
+        } else {
+          expect(journal('next-run').map(event => event.type)).toEqual(['runStarted']);
+        }
+        validate.resolve();
+        if (order === 'outcome-first') {
+          // A result can settle before an uncertain worker resource closes.
+          // Only the late exact receipt may unblock the next queued run.
+          await drives[0];
+          expect(journal('first-run').map(event => event.type)).toContain('nodeSucceeded');
+          expect(journal('next-run').map(event => event.type)).toEqual(['runStarted']);
+          requests.get('first-run')?.onWorkerProcessClosed?.();
+        }
+        await Promise.all(drives);
+
+        expect(runnerErrors).toEqual([]);
+        expect([...requests.keys()]).toEqual(['first-run', 'next-run']);
+        for (const runId of ['first-run', 'next-run']) {
+          const types = journal(runId).map(event => event.type);
+          expect(types.filter(type => type === 'nodeDispatched')).toHaveLength(1);
+          expect(types).toContain('runSucceeded');
+        }
+      } finally {
+        result.resolve();
+        validate.resolve();
+        if (order === 'outcome-first') requests.get('first-run')?.onWorkerProcessClosed?.();
+        await Promise.allSettled(drives);
+        vi.unstubAllEnvs();
+        rmSync(base, { recursive: true, force: true });
+      }
+    },
+  );
+
   it('two runners share a drive lease: durable cancel reaches the worker owner and commits once', async () => {
     const base = freshBase();
     try {
