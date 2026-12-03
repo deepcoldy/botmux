@@ -91,7 +91,9 @@
 | 字段 | 说明 |
 |------|------|
 | `larkAppId` | 飞书应用的 App ID |
-| `larkAppSecret` | 飞书应用的 App Secret |
+| `larkAppSecret` | 飞书应用的 App Secret；如果配置了 `clientAssertion`，可以省略 |
+
+也可以使用 TSP / clientAssertion 替代 App Secret。详见 [Lark 机器人使用 TSP / clientAssertion 接入](/lark-tsp-client-assertion)。
 
 可选的 `brand` 说明这个应用属于哪个平台：`feishu`（默认，中国版飞书）或 `lark`（国际版 Lark）。接口地址、授权链接都按它来。`botmux setup` 会自动识别并写入；一个 bot 绑定一个租户，要换平台就重新配一个 bot。
 
