@@ -12,7 +12,6 @@ import {
 } from '../src/services/feedback-maintenance.js';
 import { SkillFeedbackStore, getSkillFeedbackStore, __testOnly_closeSkillFeedbackStores } from '../src/services/skill-feedback-store.js';
 import { openDatabaseSync } from '../src/services/sqlite-compat.js';
-import { logger } from '../src/utils/logger.js';
 import { normalizeFeedbackPolicy } from '../src/services/feedback-policy.js';
 import { enqueueTurnTerminal, getTurnTerminalPersistenceHealth, __testOnly_reopenTurnTerminalAdmission } from '../src/services/turn-completion-events.js';
 
@@ -83,7 +82,7 @@ describe('feedback maintenance participant with runtime health', () => {
       tick = callback as () => void;
       return { unref() {} } as unknown as ReturnType<typeof setInterval>;
     });
-    const reportError = vi.spyOn(logger, 'error').mockImplementation(() => {});
+    const reportError = vi.spyOn(console, 'error').mockImplementation(() => {});
     let attempts = 0;
     const stop = startFeedbackMaintenanceParticipant(directory, () => {
       attempts++;
@@ -284,7 +283,7 @@ describe('feedback maintenance participant report failures', () => {
       tick = callback as () => void;
       return { unref() {} } as unknown as ReturnType<typeof setInterval>;
     });
-    const errors = vi.spyOn(logger, 'error').mockImplementation(() => {});
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
     const rejections: unknown[] = [];
     const onRejection = (reason: unknown) => { rejections.push(reason); };
     process.on('unhandledRejection', onRejection);
@@ -297,7 +296,7 @@ describe('feedback maintenance participant report failures', () => {
     await vi.waitFor(() => expect(errors).toHaveBeenCalledTimes(1));
     for (let i = 0; i < 3; i++) { tick(); await settle(); }
     expect(errors).toHaveBeenCalledTimes(1);
-    expect(String(errors.mock.calls[0][0])).toContain('feedback-maintenance');
+    expect(String(errors.mock.calls[0][0])).toContain('Feedback maintenance participant report unavailable');
 
     await rm(reports, { force: true });
     tick();

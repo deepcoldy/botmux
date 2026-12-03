@@ -4,7 +4,6 @@ import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { atomicWriteFileSync, isAtomicWriteTempName } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
-import { logger } from '../utils/logger.js';
 import { readDurableProcessIdentity } from '../utils/process-identity.js';
 import { openDatabaseSync, type DatabaseSyncLike } from './sqlite-compat.js';
 import { readFeedbackStorageConfig } from './feedback-storage-config.js';
@@ -190,14 +189,18 @@ export function startFeedbackMaintenanceParticipant(
     } finally { running = false; }
     reportFailureLogged = false;
   };
-  // The fallback report above writes to the same place, so a full disk or an
-  // unavailable process identity makes it throw too. Log once per failure
-  // streak instead of raising an unhandled rejection every interval.
   const runTick = () => {
-    tick().catch((error: unknown) => {
+    // Keep console.error on this path instead of utils/logger: this failure
+    // fires while the report storage is broken, and the log sink may be broken
+    // too (e.g. stderr on a full filesystem). A direct process.stderr write then
+    // raises an async stream error; the daemon stdio guard re-throws non-pipe
+    // codes and the fatal guard exits. The runtime console path contains that
+    // sink failure and the poll survives.
+    // The fallback report can fail on the same filesystem as the primary one.
+    void tick().catch((error: unknown) => {
       if (reportFailureLogged) return;
       reportFailureLogged = true;
-      logger.error(`[feedback-maintenance] participant report unavailable: ${error instanceof Error ? error.message : String(error)}`);
+      console.error(`[${new Date().toISOString()}] [ERROR] Feedback maintenance participant report unavailable:`, error);
     });
   };
   const timer = setInterval(runTick, 500);
