@@ -4554,6 +4554,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       } else {
         const result = await resumeSession(targetSessionId, activeSessions);
         if (result.ok) {
+          const botCfgResume = getBot(result.ds.larkAppId).config;
           const cliName = sessionCliDisplayName(result.ds);
           // Distinguish "route reactivated" from "CLI history restored": when
           // the adapter can only resume a precise cliSessionId and none was
@@ -4561,13 +4562,13 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           // of claiming history is back.
           const resumeMsg = resumeSuccessMessage(
             result, cliName, localeForBot(result.ds.larkAppId), dshRuntimeForSession(result.ds),
-            resumeProbeEnvForSession(result.ds, getBot(result.ds.larkAppId)?.config),
+            resumeProbeEnvForSession(result.ds, botCfgResume),
             getSessionWorkingDir(result.ds),
+            botCfgResume.suppressResumeSuccessNotice,
           );
           // Restore the ORIGINAL live streaming card (🖥️ header + usage line +
           // 显示输出/终端/操作链接/关闭会话) as a WITHDRAW-then-REPOST when live
-          // cards are enabled. Card-off bots only withdraw the stale closed card
-          // and send the "✅ 会话已恢复…" text follow-up.
+          // cards are enabled. Card-off bots withdraw the stale closed card.
           // Ordering is load-bearing for two reasons:
           //   1) ACK the callback FIRST (bare `return` → empty ACK), THEN
           //      post/delete in the background — deleting the just-clicked card
@@ -4576,7 +4577,6 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           //   2) POST the fresh card BEFORE deleting the old one, so the thread
           //      never briefly shows zero cards (same invariant as park→recall).
           // Skip in private-card mode (clicked card may be an ephemeral snapshot).
-          const botCfgResume = getBot(result.ds.larkAppId).config;
           if (cardMessageId && value?.visibility !== 'private' && !botCfgResume.privateCard) {
             const staleCardId = cardMessageId;
             const resumedDs = result.ds;
@@ -4588,14 +4588,17 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
                   (cardJson, uuid) => sessionReply(rootId, cardJson, 'interactive', undefined, uuid ? { uuid } : undefined),
                 );
                 if (reconciled.status !== 'committed') return;
-                // Also send the "✅ 会话已恢复…" text follow-up (the original
-                // resume behavior) telling the user to send a message to continue.
-                await deliverEphemeralOrReply(resumedDs, operatorOpenId, resumeMsg, 'text', () => sessionReply(rootId, resumeMsg));
+                if (resumeMsg) {
+                  await deliverEphemeralOrReply(resumedDs, operatorOpenId, resumeMsg, 'text', () => sessionReply(rootId, resumeMsg));
+                }
+                // 日志措辞要反映是否真的发了文本回执：仅普通恢复且开关开启时 resumeMsg
+                // 为 undefined（静默）；默认回执、新会话提醒、远端进度仍会发文本。
+                const receiptSuffix = resumeMsg ? ' + text' : '';
                 logger.info(
                   `[${targetSessionId.substring(0, 8)}] Resumed via card button `
                   + (reconciled.reposted
-                    ? '(withdraw + repost streaming card + text)'
-                    : '(withdraw card + text; streaming card disabled)'),
+                    ? `(withdraw + repost streaming card${receiptSuffix})`
+                    : `(withdraw card; streaming card disabled${receiptSuffix})`),
                 );
               } catch (err) {
                 logger.warn(`[${targetSessionId.substring(0, 8)}] resume card repost failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -4609,7 +4612,9 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
             // this handler.
             return; // fast empty ACK; card work happens in background
           }
-          await deliverEphemeralOrReply(result.ds, operatorOpenId, resumeMsg, 'text', () => sessionReply(rootId, resumeMsg));
+          if (resumeMsg) {
+            await deliverEphemeralOrReply(result.ds, operatorOpenId, resumeMsg, 'text', () => sessionReply(rootId, resumeMsg));
+          }
           logger.info(`[${targetSessionId.substring(0, 8)}] Resumed via card button`);
         } else if (result.error === 'not_found') {
           await sessionReply(rootId, t('card.action.resume_not_found', { short: targetSessionId.substring(0, 8) }, locDsResume));
@@ -6061,7 +6066,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         return { toast: { type: 'warning', content: t('daemon.cmd_needs_active_cli', { cmd: '/model' }, loc) } };
       }
       if (cliHasNoRawPassthroughSurface(sessionCliId(ds), { dshRuntime: getBot(ds.larkAppId).config.dshRuntime })
-        || !deps.deliverPassthroughCommand) {
+        || (sessionCliId(ds) !== 'codex' && !deps.deliverPassthroughCommand)) {
         return { toast: { type: 'warning', content: t('card.reply_actions.model_unsupported', undefined, loc) } };
       }
       if (!sessionAcceptsDirectCommand(ds)) {
@@ -6119,9 +6124,25 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const view = resolveSessionModelPinView(ds, getBot(ds.larkAppId).config);
       if (view?.shadowedBy) return { toast: { type: 'warning', content: modelPinText(view) + '；本次未透传或重启 CLI。' } };
       const selectedEffort = ds.session.modelPin?.effort;
+      if (cliId === 'codex') {
+        // A model pin is applied by the managed restart. Sending /model as well
+        // races its text/Enter write against teardown, and a deferred replay can
+        // become an ordinary prompt in an RPC viewer. Use one control path only.
+        const restart = requestSessionRestart(ds, { source: 'card', notify: async status => {
+          if (status === 'failed' || status === 'timed_out') await deps.sessionReply(sessionAnchorId(ds), '话题固定已保存，但模型切换未完成；请在会话空闲后重新选择模型。', 'text', ds.larkAppId);
+        } }, { applyModelPinNow: true });
+        if (!restart || restart.startFailure) {
+          return { toast: { type: 'warning', content: '已固定到本话题；CLI 应用失败，请空闲后重新选择模型。' } };
+        }
+        logger.info(`[${tag(ds)}] reply-card menu: model pin ${slug} applying via managed restart`);
+        return { toast: { type: 'success', content: `已固定到本话题：${slug}${selectedEffort ? ` · ${selectedEffort}` : '（未固定推理强度）'}，正在重启 CLI 应用` } };
+      }
+      if (!deps.deliverPassthroughCommand) {
+        return { toast: { type: 'warning', content: t('card.reply_actions.model_unsupported', undefined, loc) } };
+      }
       let delivered = false;
       try {
-        const accepted = deps.deliverPassthroughCommand(ds, `/model ${slug}${selectedEffort && cliId === 'codex' ? ` --reasoning=${selectedEffort}` : ''}`, {
+        const accepted = deps.deliverPassthroughCommand(ds, `/model ${slug}`, {
           anchor: sessionAnchorId(ds),
           senderOpenId: operatorOpenId,
           senderIsBot: false,

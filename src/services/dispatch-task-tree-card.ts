@@ -13,9 +13,10 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { updateDispatchRegistry, type DispatchRegistry } from '../core/dispatch-registry.js';
 import {
-  buildDispatchTaskTree, renderDispatchTaskTreeCard, renderDispatchTaskTreeText,
-  type TaskTree, type TaskTreeSessionRow,
+  buildDispatchTaskTree, dispatchTaskTreeDigest, renderDispatchTaskTreeCard, renderDispatchTaskTreeText,
+  TASK_TREE_CARD_STALE_MS, type TaskTree, type TaskTreeSessionRow,
 } from '../core/dispatch-task-tree.js';
+import { deriveSessionTaskStatus } from '../core/session-task-status.js';
 import type { Brand } from '../im/lark/lark-hosts.js';
 import { MessageUpdateExpiredError, MessageWithdrawnError } from '../im/lark/client.js';
 import { TopicSendError } from '../cli/topic-send-guard.js';
@@ -30,6 +31,27 @@ interface CardRecord {
   requirement?: TaskTreeRequirement;
   threadIds?: Record<string, string>;
   updatedAt?: string;
+  lastDigest?: string;
+  /** Last time a card was actually POSTed/PATCHed successfully. The liveness
+   *  verify and stale-transition clocks read this, NOT `updatedAt`, which is
+   *  also bumped by record-only writes (e.g. an equal-value requirement object
+   *  rebuilt by the IPC layer on every CLI refresh). */
+  lastRenderedAt?: string;
+  /** Last successful replacement of a card known to be gone. Persisted so a
+   *  daemon restart cannot bypass the per-orchestrator repost cooldown. */
+  lastRepostAt?: string;
+}
+
+/** Requirement is a flat {id?, url?} value rebuilt as a fresh object on every
+ *  IPC/CLI call; identity comparison would treat equal values as a change and
+ *  trigger a record write (and an `updatedAt` bump) on every refresh. */
+function sameTaskTreeRequirement(
+  a: TaskTreeRequirement | undefined,
+  b: TaskTreeRequirement | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (a.id ?? '') === (b.id ?? '') && (a.url ?? '') === (b.url ?? '');
 }
 
 export interface TaskTreeOrchestrator {
@@ -90,6 +112,11 @@ function readJsonObject(path: string, tolerateErrors = false): Record<string, un
 
 /** A topic whose thread id could not be resolved is retried after this long. */
 export const THREAD_ID_RETRY_MS = 10 * 60_000;
+/** Repeated discovery of a withdrawn/expired card must not flood the topic. */
+export const TASK_TREE_CARD_REPOST_COOLDOWN_MS = 10 * 60_000;
+/** An unchanged PATCH doubles as a bounded liveness check. Without it, digest
+ *  suppression could never discover that a terminal card had been withdrawn. */
+export const TASK_TREE_CARD_VERIFY_MS = 10 * 60_000;
 
 /** The card can no longer be patched: withdrawn (a 'stop'-policy bot reports
  *  that as TOPIC_SEND_BLOCKED), or too old for Feishu to edit. Post a fresh one. */
@@ -101,16 +128,20 @@ export function isTaskTreeCardGone(error: unknown): boolean {
 interface LoadedTaskTree {
   tree: TaskTree;
   text: string;
+  digest: string;
   record: CardRecord;
   requirement?: TaskTreeRequirement;
+  requirementChanged: boolean;
   threadIds: Record<string, string>;
   threadsChanged: boolean;
+  nowMs: number;
 }
 
 export function createDispatchTaskTreeCards(deps: DispatchTaskTreeCardDeps) {
   const resolveDataDir = () => (typeof deps.dataDir === 'function' ? deps.dataDir() : deps.dataDir);
   const chains = new Map<string, Promise<unknown>>();
   const threadMisses = new Map<string, number>();
+  const lastRepostAt = new Map<string, number>();
 
   const writeRecord = (sessionId: string, patch: Partial<CardRecord>) =>
     updateDispatchRegistry(join(resolveDataDir(), DISPATCH_TASK_TREE_CARDS_FILE), (store: DispatchRegistry) => {
@@ -132,6 +163,9 @@ export function createDispatchTaskTreeCards(deps: DispatchTaskTreeCardDeps) {
     const record = (readJsonObject(cardsPath, tolerateCardStoreErrors)[orch.sessionId] ?? {}) as CardRecord;
     const requirement = opts.requirement && (opts.requirement.id || opts.requirement.url)
       ? opts.requirement : record.requirement;
+    // Value comparison: the IPC/CLI layer rebuilds the requirement object on
+    // every call, so identity comparison would flag equal values as a change.
+    const requirementChanged = !sameTaskTreeRequirement(requirement, record.requirement);
     const registry = readJsonObject(registryPath) as DispatchRegistry;
     const threadIds = { ...(record.threadIds ?? {}) };
     let threadsChanged = false;
@@ -162,14 +196,19 @@ export function createDispatchTaskTreeCards(deps: DispatchTaskTreeCardDeps) {
       registry, orchSessionId: orch.sessionId, title: orch.title,
       ...(requirement ? { requirement } : {}),
       sessions: deps.listSessions(orchRoots), localAppIds: deps.localAppIds(), threadIds,
+      deriveStatus: deriveSessionTaskStatus,
+      now: nowMs,
     });
     return {
       tree,
       text: renderDispatchTaskTreeText(tree),
+      digest: dispatchTaskTreeDigest(tree),
       record,
       ...(requirement ? { requirement } : {}),
+      requirementChanged,
       threadIds,
       threadsChanged,
+      nowMs,
     };
   }
 
@@ -178,31 +217,63 @@ export function createDispatchTaskTreeCards(deps: DispatchTaskTreeCardDeps) {
     /** Post a card when none exists yet. Off for a report that arrives with no card. */
     allowPost?: boolean;
   }): Promise<TaskTreeRefreshResult> {
-    const { tree, text, record, requirement, threadIds, threadsChanged } = await loadTree(orch, opts);
+    const { tree, text, digest, record, requirement, requirementChanged, threadIds, threadsChanged, nowMs } = await loadTree(orch, opts);
     const cardJson = JSON.stringify(renderDispatchTaskTreeCard(tree, {
-      brand: deps.brand(orch.larkAppId), ...(deps.now ? { now: deps.now() } : {}),
+      brand: deps.brand(orch.larkAppId), now: new Date(nowMs),
     }));
     let messageId = record.larkAppId === orch.larkAppId ? record.messageId : undefined;
+    const hadCard = Boolean(messageId);
+    // Render clock: only a successful POST/PATCH advances `lastRenderedAt`.
+    // Fall back to `updatedAt` for records written before this field existed.
+    const lastRenderedMs = Date.parse(record.lastRenderedAt ?? record.updatedAt ?? '');
+    // Time-derived stale text needs one update at the transition, even when the
+    // tree itself is unchanged. The last successful render tells us it was not
+    // stale then; subsequent identical refreshes remain digest-suppressed.
+    const staleTransition = Number.isFinite(lastRenderedMs) && tree.nodes.some(node => {
+      if (node.state === 'done' || node.state === 'closed') return false;
+      const updatedMs = Date.parse(node.updatedAt ?? '');
+      return Number.isFinite(updatedMs) && nowMs - updatedMs > TASK_TREE_CARD_STALE_MS
+        && lastRenderedMs - updatedMs <= TASK_TREE_CARD_STALE_MS;
+    });
+    const verificationDue = !Number.isFinite(lastRenderedMs)
+      || nowMs - lastRenderedMs >= TASK_TREE_CARD_VERIFY_MS;
+    let cardGone = false;
+    let updated = false;
     let posted = false;
-    if (messageId) {
+    if (messageId && (threadsChanged || digest !== record.lastDigest || staleTransition || verificationDue)) {
       try {
         await deps.update(orch.larkAppId, messageId, cardJson);
+        updated = true;
       } catch (error) {
         if (!deps.isMessageGone(error)) throw error;
-        deps.log(`[task-tree:${orch.sessionId.slice(0, 8)}] card ${messageId} is gone; posting a new one`);
+        deps.log(`[task-tree:${orch.sessionId.slice(0, 8)}] card ${messageId} is gone; replacement is attempted unless the repost cooldown is active`);
         messageId = undefined;
+        cardGone = true;
       }
     }
-    if (!messageId && tree.nodes.length > 0 && (opts.allowPost ?? true)) {
+    const persistedRepostMs = Date.parse(record.lastRepostAt ?? '');
+    const previousRepostAt = Math.max(
+      lastRepostAt.get(orch.sessionId) ?? 0,
+      Number.isFinite(persistedRepostMs) ? persistedRepostMs : 0,
+    );
+    const repostCoolingDown = hadCard && cardGone && previousRepostAt > 0
+      && nowMs - previousRepostAt < TASK_TREE_CARD_REPOST_COOLDOWN_MS;
+    // allowPost:false suppresses only the first card. Once a known card is gone,
+    // refusing to replace it would leave every report-driven refresh stuck forever.
+    if (!messageId && tree.nodes.length > 0 && ((opts.allowPost ?? true) || cardGone) && !repostCoolingDown) {
       messageId = await deps.post(orch, cardJson);
       posted = true;
+      if (cardGone) lastRepostAt.set(orch.sessionId, nowMs);
     }
-    if (posted || threadsChanged || requirement !== record.requirement) {
+    if (posted || updated || threadsChanged || requirementChanged) {
+      const renderedAt = new Date(nowMs).toISOString();
       const patch = {
         ...(messageId ? { messageId, larkAppId: orch.larkAppId } : {}),
         ...(requirement ? { requirement } : {}),
+        ...((posted || updated) && messageId ? { lastDigest: digest, lastRenderedAt: renderedAt } : {}),
+        ...(posted && cardGone ? { lastRepostAt: renderedAt } : {}),
         threadIds,
-        updatedAt: (deps.now?.() ?? new Date()).toISOString(),
+        updatedAt: renderedAt,
       };
       // Losing a just-posted card id means the next refresh posts another card.
       await writeRecord(orch.sessionId, patch).catch(async (error) => {

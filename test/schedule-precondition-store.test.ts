@@ -21,7 +21,9 @@ import {
   ensureSchedulePreconditionRoot,
   getSchedulePreconditionSummary,
   rebindSchedulePrecondition,
+  rebindSchedulePreconditionForRuntimeRoot,
   removeSchedulePrecondition,
+  repairAuthoritativeTaskRootPreconditionBinding,
   resolveSchedulePrecondition,
   schedulePreconditionPath,
   schedulePreconditionRoot,
@@ -416,5 +418,219 @@ describe('schedule precondition protected store', () => {
       () => validateSchedulePreconditionSource({ kind: 'file', path: '~/guard.sh' }),
       'invalid_input',
     );
+  });
+
+  describe('runtime rootMessageId rebinding and authoritative repair', () => {
+    function stageAndActivateWith(overrides: Partial<ScheduledTask>, script = 'echo 1\n', enabled = true): ScheduledTask {
+      const staged = stageSchedulePrecondition(
+        APP_ID,
+        TASK_ID,
+        { enabled, source: { kind: 'inline', script } },
+        options(),
+      );
+      const configured = task(staged.preconditionRef, overrides);
+      activateSchedulePrecondition(configured, APP_ID, options());
+      return configured;
+    }
+
+    it('rebinds a rootless task-position precondition once on first materialization and rejects a second redirect', () => {
+      const before = stageAndActivateWith({ executionPosition: 'task', scope: 'thread' }, 'printf 1\n', true);
+      const materialized = { ...before, rootMessageId: 'om_first_topic' };
+
+      // Before rebind, raw resolution fails closed.
+      expectCode(
+        () => resolveSchedulePrecondition(materialized, APP_ID, options()),
+        'canonical_input_mismatch',
+      );
+
+      rebindSchedulePreconditionForRuntimeRoot(before, materialized, APP_ID, options());
+      expect(resolveSchedulePrecondition(materialized, APP_ID, options())).toEqual({
+        kind: 'configured',
+        enabled: true,
+        source: { kind: 'inline', script: 'printf 1\n' },
+      });
+
+      // Once materialized, a second runtime root redirect must be rejected fail-closed.
+      const redirected = { ...materialized, rootMessageId: 'om_hijacked_topic' };
+      expectCode(
+        () => rebindSchedulePreconditionForRuntimeRoot(materialized, redirected, APP_ID, options()),
+        'canonical_input_mismatch',
+      );
+      expectCode(
+        () => resolveSchedulePrecondition(redirected, APP_ID, options()),
+        'canonical_input_mismatch',
+      );
+    });
+
+    it('preserves disabled state when rebinding a task-position precondition on first materialization', () => {
+      const before = stageAndActivateWith({ executionPosition: 'task', scope: 'thread' }, 'printf 1\n', false);
+      const materialized = { ...before, rootMessageId: 'om_disabled_topic' };
+
+      rebindSchedulePreconditionForRuntimeRoot(before, materialized, APP_ID, options());
+      expect(resolveSchedulePrecondition(materialized, APP_ID, options())).toEqual({
+        kind: 'configured',
+        enabled: false,
+        source: { kind: 'inline', script: 'printf 1\n' },
+      });
+    });
+
+    it('allows followActive topic tasks to rebind rootMessageId across runtime moves', () => {
+      const initial = stageAndActivateWith({
+        executionPosition: 'topic',
+        scope: 'thread',
+        followActive: true,
+        rootMessageId: 'om_topic_1',
+      });
+      const moved1 = { ...initial, rootMessageId: 'om_topic_2' };
+      const moved2 = { ...moved1, rootMessageId: 'om_topic_3' };
+
+      rebindSchedulePreconditionForRuntimeRoot(initial, moved1, APP_ID, options());
+      expect(resolveSchedulePrecondition(moved1, APP_ID, options())).toMatchObject({ kind: 'configured', enabled: true });
+
+      rebindSchedulePreconditionForRuntimeRoot(moved1, moved2, APP_ID, options());
+      expect(resolveSchedulePrecondition(moved2, APP_ID, options())).toMatchObject({ kind: 'configured', enabled: true });
+    });
+
+    it('rejects runtime root rebinding for pinned topic, top-level, and new-topic positions', () => {
+      for (const overrides of [
+        { executionPosition: 'topic' as const, scope: 'thread' as const, rootMessageId: 'om_pinned' },
+        { executionPosition: 'top-level' as const, scope: 'chat' as const },
+        { executionPosition: 'new-topic' as const, scope: 'chat' as const },
+      ]) {
+        rmSync(schedulePreconditionRoot(dataDir), { recursive: true, force: true });
+        const before = stageAndActivateWith(overrides);
+        const attempted = { ...before, rootMessageId: 'om_tampered' };
+        expectCode(
+          () => rebindSchedulePreconditionForRuntimeRoot(before, attempted, APP_ID, options()),
+          'canonical_input_mismatch',
+        );
+        expect(resolveSchedulePrecondition(before, APP_ID, options())).toMatchObject({ kind: 'configured' });
+      }
+    });
+
+    it('never launders a tampered before-state or non-root field changes during runtime root rebind', () => {
+      const original = stageAndActivateWith({ executionPosition: 'task', scope: 'thread' });
+
+      // Tampered before-state cannot be blessed by rebinding rootMessageId.
+      const tamperedBefore = { ...original, prompt: 'tampered before' };
+      expectCode(
+        () => rebindSchedulePreconditionForRuntimeRoot(
+          tamperedBefore,
+          { ...tamperedBefore, rootMessageId: 'om_topic_1' },
+          APP_ID,
+          options(),
+        ),
+        'canonical_input_mismatch',
+      );
+
+      // Simultaneous non-root change in `after` (prompt, chatId, workingDir, ownerOpenId) is rejected.
+      for (const extra of [
+        { prompt: 'evil prompt' },
+        { chatId: 'oc_other_chat' },
+        { workingDir: '/tmp/other' },
+        { ownerOpenId: 'ou_attacker' },
+        { executionPosition: 'topic' as const },
+      ]) {
+        expectCode(
+          () => rebindSchedulePreconditionForRuntimeRoot(
+            original,
+            { ...original, rootMessageId: 'om_topic_1', ...extra },
+            APP_ID,
+            options(),
+          ),
+          'canonical_input_mismatch',
+        );
+      }
+
+      // Blank rootMessageId is rejected.
+      expectCode(
+        () => rebindSchedulePreconditionForRuntimeRoot(
+          original,
+          { ...original, rootMessageId: '   ' },
+          APP_ID,
+          options(),
+        ),
+        'canonical_input_mismatch',
+      );
+
+      // Stripped preconditionRef still fails closed when the sidecar exists on disk.
+      const stripped = { ...original, preconditionRef: undefined };
+      expectCode(
+        () => rebindSchedulePreconditionForRuntimeRoot(
+          stripped,
+          { ...stripped, rootMessageId: 'om_topic_1' },
+          APP_ID,
+          options(),
+        ),
+        'precondition_ref_mismatch',
+      );
+    });
+
+    it('repairs an authoritative pre-fix task-position sidecar once and leaves tampered tasks fail-closed', () => {
+      const original = stageAndActivateWith({ executionPosition: 'task', scope: 'thread' }, 'printf 1\n', false);
+      const materialized = { ...original, rootMessageId: 'om_legacy_first_fire' };
+
+      // Tampered non-root field must NEVER be repaired.
+      expect(repairAuthoritativeTaskRootPreconditionBinding(
+        { ...materialized, prompt: 'tampered prompt' },
+        APP_ID,
+        options(),
+      )).toBe(false);
+      expect(repairAuthoritativeTaskRootPreconditionBinding(
+        { ...materialized, chatId: 'oc_tampered' },
+        APP_ID,
+        options(),
+      )).toBe(false);
+
+      // Exact pre-materialization hash repairs once and preserves disabled state.
+      expect(repairAuthoritativeTaskRootPreconditionBinding(materialized, APP_ID, options())).toBe(true);
+      expect(repairAuthoritativeTaskRootPreconditionBinding(materialized, APP_ID, options())).toBe(false);
+      expect(resolveSchedulePrecondition(materialized, APP_ID, options())).toEqual({
+        kind: 'configured',
+        enabled: false,
+        source: { kind: 'inline', script: 'printf 1\n' },
+      });
+
+      // Once bound to om_legacy_first_fire, redirecting to another topic is NOT repairable.
+      const hijacked = { ...materialized, rootMessageId: 'om_hijacked' };
+      expect(repairAuthoritativeTaskRootPreconditionBinding(hijacked, APP_ID, options())).toBe(false);
+      expectCode(
+        () => resolveSchedulePrecondition(hijacked, APP_ID, options()),
+        'canonical_input_mismatch',
+      );
+    });
+
+    it('repairs an authoritative followActive sidecar stuck on creatorRootMessageId but rejects non-followActive topics', () => {
+      const followTask = stageAndActivateWith({
+        executionPosition: 'topic',
+        scope: 'thread',
+        followActive: true,
+        creatorRootMessageId: 'om_creator',
+        rootMessageId: 'om_creator',
+      });
+      const moved = { ...followTask, rootMessageId: 'om_active_human' };
+
+      expect(repairAuthoritativeTaskRootPreconditionBinding(
+        { ...moved, prompt: 'tampered' },
+        APP_ID,
+        options(),
+      )).toBe(false);
+      expect(repairAuthoritativeTaskRootPreconditionBinding(moved, APP_ID, options())).toBe(true);
+      expect(resolveSchedulePrecondition(moved, APP_ID, options())).toMatchObject({ kind: 'configured', enabled: true });
+
+      // Non-followActive topic task is never repaired when rootMessageId changes.
+      rmSync(schedulePreconditionRoot(dataDir), { recursive: true, force: true });
+      const pinned = stageAndActivateWith({
+        executionPosition: 'topic',
+        scope: 'thread',
+        creatorRootMessageId: 'om_pinned',
+        rootMessageId: 'om_pinned',
+      });
+      expect(repairAuthoritativeTaskRootPreconditionBinding(
+        { ...pinned, rootMessageId: 'om_other' },
+        APP_ID,
+        options(),
+      )).toBe(false);
+    });
   });
 });
