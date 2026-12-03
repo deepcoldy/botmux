@@ -26,8 +26,9 @@ type ColdStartFork = {
   afterMarginalRetry: boolean;
 };
 
+type UnresolvedReason = 'native-replaced' | 'native-not-direct' | 'native-birth-unverified';
+
 type ColdStartObservation = {
-  stage: 'forked' | 'prompt-ready' | 'worker-exit';
   sessionId: string;
   turnHash: string;
   dispatchAttempt: number;
@@ -43,12 +44,18 @@ type ColdStartObservation = {
   memoryAdmissionEnabled: boolean;
   memoryProbeWarnings: number;
   afterMarginalRetry: boolean;
-  forkToPromptReadyMs?: number;
-  cliSpawnGeneration?: number;
-  attestedPid?: number;
-  attestedStart?: string;
-  readinessEvidence?: ColdStartPromptReady['evidence'];
-};
+} & (
+  | { stage: 'forked' | 'worker-exit' }
+  | { stage: 'unresolved'; reason: UnresolvedReason }
+  | {
+      stage: 'prompt-ready';
+      forkToPromptReadyMs: number;
+      cliSpawnGeneration: number;
+      attestedPid: number;
+      attestedStart: string;
+      readinessEvidence: ColdStartPromptReady['evidence'];
+    }
+);
 
 const elapsed = (start: number, end: number): number => Math.round((end - start) * 100) / 100;
 
@@ -79,7 +86,7 @@ export function observeClaudeColdStart(
     memoryProbeWarnings: decision.pressure.warnings.length,
     afterMarginalRetry: fork.afterMarginalRetry,
   };
-  let attestation: ProcessAttestation | undefined;
+  let attestation: { pid: number; start: string } | undefined;
   let ready: { value: ColdStartPromptReady; at: number } | undefined;
   let finished = false;
   const emit = (observation: ColdStartObservation): void => {
@@ -87,15 +94,24 @@ export function observeClaudeColdStart(
   };
   const owns = (candidate: ColdStartFork['worker'], generation: number): boolean =>
     !finished && worker === candidate && workerGeneration === generation && worker.pid === workerPid;
-  const publishReady = (): void => {
-    if (!ready || !attestation || attestation.cliPid === undefined || !attestation.cliProcStart) return;
-    const { cliPid, cliProcStart } = attestation;
+  const unresolved = (reason: UnresolvedReason): void => {
     finished = true;
+    emit({ ...record, stage: 'unresolved', reason });
+  };
+  const publishReady = (): void => {
+    if (!ready || !attestation) return;
+    const { pid, start } = attestation;
+    finished = true;
+    let currentBirth: string | undefined;
     try {
-      if (readProcessBirth(cliPid) !== cliProcStart) return;
-    } catch { return; }
+      currentBirth = readProcessBirth(pid);
+    } catch { /* A failed lookup supplies no birth evidence. */ }
+    if (currentBirth !== start) {
+      unresolved('native-birth-unverified');
+      return;
+    }
     emit({ ...record, stage: 'prompt-ready', forkToPromptReadyMs: elapsed(forkedAt, ready.at),
-      cliSpawnGeneration: ready.value.cliSpawnGeneration, attestedPid: cliPid, attestedStart: cliProcStart,
+      cliSpawnGeneration: ready.value.cliSpawnGeneration, attestedPid: pid, attestedStart: start,
       readinessEvidence: ready.value.evidence });
   };
   emit({ ...record, stage: 'forked' });
@@ -103,13 +119,21 @@ export function observeClaudeColdStart(
     pending: () => !finished,
     process(candidate: ColdStartFork['worker'], generation: number, value: ProcessAttestation): void {
       if (!owns(candidate, generation)) return;
-      if (value.backendType !== 'tmux' || value.statuslineReattach || (value.cliSpawnGeneration ?? 0) > 1) {
-        finished = true;
+      if (value.backendType !== 'tmux' || value.statuslineReattach) {
+        unresolved('native-not-direct');
+        return;
+      }
+      if ((value.cliSpawnGeneration ?? 0) > 1) {
+        unresolved('native-replaced');
         return;
       }
       if (value.cliSpawnGeneration !== 1 || value.cliPid === undefined || !Number.isSafeInteger(value.cliPid)
         || value.cliPid <= 1 || !value.cliProcStart || !/^\d{1,20}$/.test(value.cliProcStart)) return;
-      attestation = value;
+      if (attestation && (attestation.pid !== value.cliPid || attestation.start !== value.cliProcStart)) {
+        unresolved('native-replaced');
+        return;
+      }
+      attestation = { pid: value.cliPid, start: value.cliProcStart };
       publishReady();
     },
     prompt(candidate: ColdStartFork['worker'], generation: number, value: ColdStartPromptReady): void {

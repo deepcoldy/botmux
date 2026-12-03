@@ -57,7 +57,7 @@ describe('local Claude cold-start timing', () => {
     expect(JSON.stringify(log.mock.calls)).not.toContain(turnId);
   });
 
-  it('ignores other workers, other worker generations and an in-worker replacement', () => {
+  it('ignores stale Worker evidence and records one unresolved in-worker replacement', () => {
     const { log, proc, trace } = setup();
     trace.process(worker, workerGeneration, processAttestation);
     trace.prompt({ pid: worker.pid }, workerGeneration, ready);
@@ -69,16 +69,41 @@ describe('local Claude cold-start timing', () => {
     trace.process(worker, workerGeneration, { ...processAttestation, cliSpawnGeneration: 2 });
     trace.prompt(worker, workerGeneration, ready);
     trace.process(worker, workerGeneration, processAttestation);
-    expect(log).toHaveBeenCalledOnce();
+    trace.exit(worker, workerGeneration);
+    expect(log).toHaveBeenCalledTimes(2);
+    expect(log).toHaveBeenLastCalledWith(expect.objectContaining({ stage: 'unresolved', reason: 'native-replaced' }));
     expect(proc).not.toHaveBeenCalled();
   });
 
-  it('does not report readiness after PID reuse and checks birth only once', () => {
+  it.each([
+    [{ backendType: 'pty' }, 'native-not-direct'],
+    [{ statuslineReattach: true }, 'native-not-direct'],
+    [{ cliPid: 3456 }, 'native-replaced'],
+    [{ cliProcStart: '12345' }, 'native-replaced'],
+  ] as const)('records one unresolved outcome when the current attestation changes (%j)', (change, reason) => {
+    const { log, proc, trace } = setup();
+    trace.process(worker, workerGeneration, processAttestation);
+    trace.process(worker, workerGeneration, { ...processAttestation, ...change });
+    trace.process(worker, workerGeneration, { ...processAttestation, ...change });
+    trace.prompt(worker, workerGeneration, ready);
+    trace.exit(worker, workerGeneration);
+    expect(log).toHaveBeenCalledTimes(2);
+    expect(log).toHaveBeenLastCalledWith(expect.objectContaining({ stage: 'unresolved', reason }));
+    expect(proc).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('records one unresolved outcome after birth mismatch or failed lookup (%s)', throws => {
     const { log, proc, trace } = setup('12345');
+    if (throws) proc.mockImplementationOnce(() => { throw new Error('private lookup detail'); });
     trace.process(worker, workerGeneration, processAttestation);
     trace.prompt(worker, workerGeneration, ready);
     trace.process(worker, workerGeneration, processAttestation);
-    expect(log).toHaveBeenCalledOnce();
+    trace.prompt(worker, workerGeneration, ready);
+    trace.exit(worker, workerGeneration);
+    expect(log).toHaveBeenCalledTimes(2);
+    expect(log).toHaveBeenLastCalledWith(expect.objectContaining({ stage: 'unresolved', reason: 'native-birth-unverified' }));
+    expect(log.mock.lastCall?.[0]).not.toHaveProperty('attestedStart');
+    expect(JSON.stringify(log.mock.calls)).not.toContain('private lookup detail');
     expect(proc).toHaveBeenCalledExactlyOnceWith(processAttestation.cliPid);
     expect(trace.pending()).toBe(false);
   });
