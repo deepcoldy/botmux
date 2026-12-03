@@ -4272,12 +4272,14 @@ describe('BridgeTurnQueue open-turn evidence, interrupts, and Scenario 3 unobser
 
   it.each([
     'append order', 'ancestor order', 'unscoped replay', 'unrelated final', 'unrelated duration',
+    'textless current duration', 'older identical user', 'same-tick identical user', 'missing user timestamp',
     'different native session', 'plugin user', 'different path', 'different generation', 'different inode',
-    'cursor reset', 'expired window',
+    'cursor reset', 'expired window', 'proof on deadline-crossing poll',
   ] as const)('attributes a managed HTTP final only with exact native proof in %s', scenario => {
     const rawReads: string[] = [];
     const finalOwners: string[] = [];
     const durationOwners: string[] = [];
+    const authorityEvents: string[] = [];
     const q = new BridgeTurnQueue(undefined, undefined, undefined, events => {
       rawReads.push(...events.map(event => event.uuid!));
     });
@@ -4297,7 +4299,7 @@ describe('BridgeTurnQueue open-turn evidence, interrupts, and Scenario 3 unobser
       rawOrder.push(...events.map(event => event.uuid!));
       const start = switchSource && scenario === 'cursor reset' ? 0 : offset;
       offset = start + events.length * 128;
-      q.ingest(
+      const attributed = q.ingest(
         events,
         switchSource && scenario === 'different path' ? `/other/${sessionId}.jsonl` : path,
         (event, turn) => { if (event.uuid === 'final') finalOwners.push(turn.turnId); },
@@ -4310,11 +4312,15 @@ describe('BridgeTurnQueue open-turn evidence, interrupts, and Scenario 3 unobser
           start, end: offset,
         } : undefined,
       );
+      authorityEvents.push(...attributed.map(event => event.uuid!));
       ready.push(...q.drainEmittable({ explicitTerminalOnly: true }));
     };
 
+    const staleTime = ['older identical user', 'same-tick identical user', 'missing user timestamp'].includes(scenario);
     const start = mkUser('user', prompt, {
-      sessionId, timestamp: at(0), ...(scenario === 'plugin user' ? { origin: { kind: 'plugin' } } : {}),
+      sessionId, ...(scenario === 'plugin user' ? { origin: { kind: 'plugin' } } : {}),
+      timestamp: scenario === 'missing user timestamp' ? undefined
+        : scenario === 'older identical user' ? at(-5_000) : scenario === 'same-tick identical user' ? at(0) : at(10),
     });
     const firstAttachment = attachment('first-attachment', scenario === 'unrelated final' ? 'final' : 'user', -1);
     const lastAttachment = attachment('last-attachment', 'first-attachment', 1490);
@@ -4322,7 +4328,9 @@ describe('BridgeTurnQueue open-turn evidence, interrupts, and Scenario 3 unobser
     const final = mkAssistant('final', 'last-attachment', [{ type: 'text', text: 'Exact reply.' }], 'end_turn', {
       sessionId, timestamp: at(1700),
     });
-    const afterFinal = attachment('after-final', scenario === 'unrelated duration' ? 'user' : 'final', 1780);
+    const durationParent = scenario === 'textless current duration' ? 'user'
+      : scenario === 'unrelated duration' ? 'unrelated-root' : 'final';
+    const afterFinal = attachment('after-final', durationParent, 1780);
     const duration = { ...mkDuration('duration', 'after-final'), sessionId, timestamp: at(1790) };
     q.mark(turnId, makeFingerprint(prompt), startedAt, normaliseForFingerprint(prompt));
     if (scenario === 'ancestor order') {
@@ -4332,21 +4340,28 @@ describe('BridgeTurnQueue open-turn evidence, interrupts, and Scenario 3 unobser
     } else {
       // Preserve producer append order, including a duration before a missing ancestor.
       poll([final]);
-      poll([start, afterFinal, duration, firstAttachment], true);
-      if (scenario === 'append order') {
+      const middle = [start, afterFinal, duration, firstAttachment];
+      if (scenario === 'unrelated duration') middle.push({ type: 'other', uuid: 'unrelated-root', sessionId });
+      poll(middle, true);
+      if (scenario === 'append order' || scenario === 'proof on deadline-crossing poll') {
         expect(ready).toEqual([]);
         expect(finalOwners).toEqual([]);
         expect(durationOwners).toEqual([]);
       }
-      if (scenario === 'expired window') {
+      if (scenario === 'expired window' || scenario === 'proof on deadline-crossing poll') {
         const clock = vi.spyOn(Date, 'now').mockReturnValue(startedAt + 3_000);
-        try { poll([]); } finally { clock.mockRestore(); }
+        try {
+          if (scenario === 'expired window') poll([]);
+          else poll([lastAttachment]);
+        } finally {
+          clock.mockRestore();
+        }
       }
-      poll([lastAttachment], true);
+      if (scenario !== 'proof on deadline-crossing poll') poll([lastAttachment], true);
     }
 
     expect(rawReads).toEqual(rawOrder);
-    if (scenario === 'append order' || scenario === 'ancestor order') {
+    if (['append order', 'ancestor order', 'proof on deadline-crossing poll'].includes(scenario)) {
       expect(ready.map(turn => ({
         turnId: turn.turnId, local: turn.isLocal === true, exact: turn.exactContentMatch === true,
         assistants: turn.assistantUuids, terminal: turn.terminalObserved,
@@ -4355,10 +4370,34 @@ describe('BridgeTurnQueue open-turn evidence, interrupts, and Scenario 3 unobser
       expect(durationOwners).toEqual([turnId]);
     } else if (['different path', 'different generation', 'different inode', 'cursor reset'].includes(scenario)) {
       expect(finalOwners).toEqual([]);
+    } else if (scenario === 'textless current duration') {
+      expect(finalOwners).toEqual(['local-headless-final']);
+      expect(durationOwners).toEqual([turnId]);
+      expect(authorityEvents).toContain('duration');
+      expect(authorityEvents).not.toContain('final');
+      expect(ready.find(turn => turn.turnId === turnId)).toMatchObject({
+        exactContentMatch: true, assistantUuids: [], terminalObserved: true,
+      });
     } else {
       expect(finalOwners).toEqual(['local-headless-final']);
       expect(ready.find(turn => turn.turnId === turnId)?.assistantUuids ?? []).toEqual([]);
-      if (scenario !== 'unscoped replay') expect(durationOwners).not.toContain(turnId);
+      if (scenario !== 'unscoped replay') {
+        expect(durationOwners).not.toContain(turnId);
+        expect(authorityEvents).not.toContain('final');
+        expect(authorityEvents).not.toContain('duration');
+      }
+      if (staleTime) {
+        expect(q.peek().find(turn => turn.turnId === turnId)?.started).toBe(false);
+        const currentUser = mkUser('current-user', prompt, { sessionId, timestamp: at(1900) });
+        const currentFinal = mkAssistant('current-final', 'current-user', [{ type: 'text', text: 'Current reply.' }], 'end_turn', {
+          sessionId, timestamp: at(2000),
+        });
+        const currentDuration = { ...mkDuration('current-duration', 'current-final'), sessionId, timestamp: at(2100) };
+        poll([currentUser, currentFinal, currentDuration]);
+        expect(ready.find(turn => turn.turnId === turnId)).toMatchObject({
+          exactContentMatch: true, assistantUuids: ['current-final'], terminalObserved: true,
+        });
+      }
     }
   });
 

@@ -737,10 +737,42 @@ interface ManagedHttpAppendWindow {
   path: string;
   read: ManagedHttpClaudeTranscriptRead;
   mark: BridgePendingTurn;
+  startAfterMs: number;
   final: TranscriptEvent;
   deadlineMs: number;
   nextOffset: number;
   events: TranscriptEvent[];
+}
+
+interface ManagedHttpAppendFallback {
+  mark: BridgePendingTurn;
+  orphanFinal: TranscriptEvent;
+  nativeSessionId: string;
+  startAfterMs: number;
+  byUuid?: ReadonlyMap<string, TranscriptEvent>;
+}
+
+function isCurrentManagedHttpUser(
+  event: TranscriptEvent,
+  { nativeSessionId, startAfterMs }: Pick<ManagedHttpAppendFallback, 'nativeSessionId' | 'startAfterMs'>,
+): boolean {
+  const timestamp = eventTimeMs(event);
+  // The live mark is minted inside the backend's before-write hook. Require
+  // a strictly later native user time so a buffered identical prior prompt
+  // (including one in the same clock tick) cannot claim the new HTTP turn.
+  return event.sessionId === nativeSessionId && timestamp !== undefined && timestamp > startAfterMs
+    && (!event.origin || event.origin.kind === 'human') && isMeaningfulUserEvent(event)
+    && !isScheduledTurnStartEvent(event);
+}
+
+function indexManagedHttpEvents(events: readonly TranscriptEvent[]): Map<string, TranscriptEvent> | undefined {
+  const byUuid = new Map<string, TranscriptEvent>();
+  for (const event of events) {
+    if (!event.uuid) continue;
+    if (byUuid.has(event.uuid)) return undefined;
+    byUuid.set(event.uuid, event);
+  }
+  return byUuid;
 }
 
 function isManagedHttpTurnBoundary(event: TranscriptEvent): boolean {
@@ -783,22 +815,17 @@ function managedHttpAttachmentChain(
 /** Repair just the proved native chain. Preserve the positions of all other
  * records. undefined means wait for another read, or expiry of the window. */
 function orderManagedHttpAppend(
-  { events, final, read }: ManagedHttpAppendWindow,
+  { events, final, read, startAfterMs }: ManagedHttpAppendWindow,
+  byUuid: ReadonlyMap<string, TranscriptEvent>,
   matchesUser: (event: TranscriptEvent) => boolean,
   seen: ReadonlySet<string>,
 ): TranscriptEvent[] | undefined {
-  const byUuid = new Map<string, TranscriptEvent>();
   let user: TranscriptEvent | undefined;
   let duration: TranscriptEvent | undefined;
   for (const event of events) {
-    if (event.uuid) {
-      if (byUuid.has(event.uuid)) return events;
-      byUuid.set(event.uuid, event);
-    }
     if (event === final || !isManagedHttpTurnBoundary(event)) continue;
     if (!event.uuid || seen.has(event.uuid) || event.sessionId !== read.nativeSessionId) return events;
-    if (!user && isMeaningfulUserEvent(event) && !isScheduledTurnStartEvent(event)
-      && (!event.origin || event.origin.kind === 'human') && matchesUser(event)) {
+    if (!user && isCurrentManagedHttpUser(event, { nativeSessionId: read.nativeSessionId, startAfterMs }) && matchesUser(event)) {
       user = event;
     } else if (!duration && isClaudeTurnDurationEvent(event)) {
       duration = event;
@@ -1453,7 +1480,7 @@ export class BridgeTurnQueue {
     events: TranscriptEvent[],
     path: string,
     read: ManagedHttpClaudeTranscriptRead,
-  ): { events: TranscriptEvent[]; unprovedFor?: BridgePendingTurn } {
+  ): { events: TranscriptEvent[]; fallback?: ManagedHttpAppendFallback } {
     let window = this.managedHttpAppendWindow;
     if (window && (window.path !== path
       || window.read.generation !== read.generation
@@ -1465,30 +1492,41 @@ export class BridgeTurnQueue {
     if (!window && !events.length) return { events };
     const pending = this.queue.filter(turn => !turn.started);
     const mark = pending.length === 1 ? pending[0] : undefined;
-    const canOrder = mark?.turnId.startsWith('trg_') && mark.contentFingerprint && mark.contentNormalized
+    const startAfterMs = mark?.markTimeMs;
+    const canOrder = mark?.turnId.startsWith('trg_') && !mark.restoredFromJournal
+      && startAfterMs !== undefined && Number.isFinite(startAfterMs) && mark.contentFingerprint && mark.contentNormalized
       && !this.collecting && !this.pendingBackgroundWake && !this.recentUnobservedTurn && !this.cliQueue.length;
 
-    if (!window && canOrder && mark
+    if (!window && canOrder && mark && startAfterMs !== undefined
       && events.length <= MANAGED_HTTP_APPEND_MAX_EVENTS && read.end - read.start <= MANAGED_HTTP_APPEND_MAX_BYTES) {
       const final = events.find(isManagedHttpTurnBoundary);
       if (final?.uuid && final.parentUuid && final.sessionId === read.nativeSessionId
         && !this.seen.has(final.uuid) && hasTranscriptRole(final, 'assistant')
         && !isSyntheticAssistantRecord(final) && final.isApiErrorMessage !== true
         && final.message?.stop_reason === 'end_turn' && assistantHasVisibleText(final.message.content)) {
-        window = { path, read, mark, final, events: [], nextOffset: read.start, deadlineMs: Date.now() + PROVISIONAL_EXIT_WATCH_MS };
+        window = {
+          path, read, mark, startAfterMs, final, events: [], nextOffset: read.start,
+          deadlineMs: Date.now() + PROVISIONAL_EXIT_WATCH_MS,
+        };
         this.managedHttpAppendWindow = window;
       }
     }
     if (!window) return { events };
 
-    // Expiry, capacity, or a changed turn owner returns the staged reads to
-    // their original consumer in producer order under the same stream scope.
-    if (canOrder && window.mark === mark && Date.now() < window.deadlineMs
-      && window.events.length + events.length <= MANAGED_HTTP_APPEND_MAX_EVENTS
-      && read.end - window.read.start <= MANAGED_HTTP_APPEND_MAX_BYTES) {
-      window.events.push(...events);
+    const withinBounds = window.events.length + events.length <= MANAGED_HTTP_APPEND_MAX_EVENTS
+      && read.end - window.read.start <= MANAGED_HTTP_APPEND_MAX_BYTES;
+    const canWait = Date.now() < window.deadlineMs;
+    const sameMark = canOrder && window.mark === mark;
+    if (sameMark && withinBounds && canWait && !events.length) {
       window.nextOffset = read.end;
-      const ordered = orderManagedHttpAppend(window, event => {
+      return { events: [] };
+    }
+    if (withinBounds) window.events.push(...events);
+    const byUuid = withinBounds ? indexManagedHttpEvents(window.events) : undefined;
+    if (sameMark && byUuid) {
+      window.nextOffset = read.end;
+      // Evaluate new bounded evidence even on a poll crossing the deadline.
+      const ordered = orderManagedHttpAppend(window, byUuid, event => {
         const evaluations = evaluateMarksAgainstTranscript(
           this.attributionMatchTurns(pending),
           normaliseTranscriptFingerprintCandidates(extractTurnStartText(event)),
@@ -1497,12 +1535,21 @@ export class BridgeTurnQueue {
         return head.match.legacyExactContentMatch && head.match.fingerprintMatch
           && residueAttributionConflictTurns(evaluations, head).length === 0;
       }, this.seen);
-      if (!ordered) return { events: [] };
-      this.managedHttpAppendWindow = undefined;
-      return { events: ordered, ...(ordered === window.events ? { unprovedFor: window.mark } : {}) };
+      if (!ordered && canWait) return { events: [] };
+      if (ordered && ordered !== window.events) {
+        this.managedHttpAppendWindow = undefined;
+        return { events: ordered };
+      }
     }
+
     this.managedHttpAppendWindow = undefined;
-    return { events: window.events.concat(events), unprovedFor: window.mark };
+    return {
+      events: withinBounds ? window.events : window.events.concat(events),
+      fallback: {
+        mark: window.mark, orphanFinal: window.final, nativeSessionId: window.read.nativeSessionId,
+        startAfterMs: window.startAfterMs, byUuid,
+      },
+    };
   }
 
   /** Process newly-appended events. Idempotent on uuid: events with seen
@@ -1538,14 +1585,14 @@ export class BridgeTurnQueue {
     managedHttpRead?: ManagedHttpClaudeTranscriptRead,
   ): TranscriptEvent[] {
     if (sourceJsonlPath && events.length > 0) this.onEventsRead?.(events, sourceJsonlPath);
-    let unprovedFor: BridgePendingTurn | undefined;
+    let fallback: ManagedHttpAppendFallback | undefined;
     if (sourceJsonlPath && managedHttpRead) {
-      ({ events, unprovedFor } = this.orderManagedHttpRead(events, sourceJsonlPath, managedHttpRead));
+      ({ events, fallback } = this.orderManagedHttpRead(events, sourceJsonlPath, managedHttpRead));
     } else if (this.managedHttpAppendWindow?.path === sourceJsonlPath) {
       this.managedHttpAppendWindow = undefined;
     }
     let batchMadeUuidProgress = false;
-    let unattributedDurations: Set<TranscriptEvent> | undefined;
+    const authorityExcluded = fallback ? new Set([fallback.orphanFinal]) : undefined;
     for (const ev of events) {
       if (ev.type === 'queue-operation') {
         this.observeCliQueueOperation(ev);
@@ -1588,14 +1635,16 @@ export class BridgeTurnQueue {
       if (!uuid || this.seen.has(uuid)) continue;
       this.seen.add(uuid);
       batchMadeUuidProgress = true;
-      // An exact user alone does not make a duration staged with an unproved
-      // orphan final its terminal boundary. Keep the raw observation and the
-      // writer's marker capability, but leave the managed turn open.
-      if (unprovedFor && this.collecting === unprovedFor && !unprovedFor.assistantUuids.length
-        && isClaudeTurnDurationEvent(ev)) {
-        this.durationMarkerSeen = true;
-        (unattributedDurations ??= new Set()).add(ev);
-        continue;
+      if (fallback && isClaudeTurnDurationEvent(ev)) {
+        const closesMark = this.collecting === fallback.mark;
+        const durationBelongsToMark = closesMark && this.isManagedHttpFallbackDuration(ev, fallback);
+        if (!durationBelongsToMark) {
+          authorityExcluded?.add(ev);
+          if (closesMark) {
+            this.durationMarkerSeen = true;
+            continue;
+          }
+        }
       }
       if ((ev as any).isSidechain === true) {
         if (this.collecting && !this.collecting.terminalObserved && !this.collecting.closedByDurationMarker) {
@@ -1734,7 +1783,9 @@ export class BridgeTurnQueue {
           continue;
         }
         this.clearPendingBackgroundWake(pendingWakeObserver);
-        this.handleTurnStart(uuid, ev, sourceJsonlPath);
+        const excludedMark = fallback && !isCurrentManagedHttpUser(ev, fallback) ? fallback.mark : undefined;
+        if (excludedMark) authorityExcluded?.add(ev);
+        this.handleTurnStart(uuid, ev, sourceJsonlPath, excludedMark);
       } else if (ev.type === 'attachment' && ev.attachment?.type === 'queued_command') {
         this.noteAbsorbedBackgroundNotice(ev);
         this.settleBackgroundTasksFromEvent(ev, false);
@@ -2187,7 +2238,22 @@ export class BridgeTurnQueue {
         }
       }
     }
-    return unattributedDurations ? events.filter(event => !unattributedDurations!.has(event)) : events;
+    return authorityExcluded ? events.filter(event => !authorityExcluded.has(event)) : events;
+  }
+
+  private isManagedHttpFallbackDuration(ev: TranscriptEvent, fallback: ManagedHttpAppendFallback): boolean {
+    const { mark, byUuid, nativeSessionId, orphanFinal } = fallback;
+    if (ev.sessionId !== nativeSessionId) return false;
+    if (mark.assistantUuids.length > 0) {
+      // Keep the ordinary visible-reply path, unless ancestry demonstrably
+      // puts this duration on the orphan final that this release kept local.
+      return !byUuid || !Array.isArray(managedHttpAttachmentChain(ev, orphanFinal, nativeSessionId, byUuid));
+    }
+    if (!mark.exactContentMatch || !byUuid) return false;
+    const startUuid = this.liveStates.get(mark)?.startUuid;
+    const user = startUuid ? byUuid.get(startUuid) : undefined;
+    return !!user && isCurrentManagedHttpUser(user, fallback)
+      && Array.isArray(managedHttpAttachmentChain(ev, user, nativeSessionId, byUuid));
   }
 
   /** Pair CronCreate tool_result acks with their earlier tool_use calls and
@@ -2740,7 +2806,12 @@ export class BridgeTurnQueue {
    *       suppression decision flips to the wrong turn (real reply
    *       suppressed, fallback shown — exactly what the type-ahead-disable
    *       in commit b2d9791 was protecting against). */
-  private handleTurnStart(uuid: string, ev: TranscriptEvent, sourceJsonlPath?: string): void {
+  private handleTurnStart(
+    uuid: string,
+    ev: TranscriptEvent,
+    sourceJsonlPath?: string,
+    excludedMark?: BridgePendingTurn,
+  ): void {
     this.pendingBackgroundWake = undefined;
     this.recentUnobservedTurn = null;
     // A following real user/queued-command event is itself a transcript-order
@@ -2782,7 +2853,7 @@ export class BridgeTurnQueue {
     let consumedNext = false;
     let fullContentMatch = false;
     let exactContentMatch = false;
-    if (next) {
+    if (next && next !== excludedMark) {
       if (next.contentFingerprint) {
         // The mark keeps its legacy identity. Transcript text additionally
         // gets a residue-tolerant candidate, but only the legacy candidate
