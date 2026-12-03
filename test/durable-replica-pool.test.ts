@@ -1,0 +1,458 @@
+import { describe, expect, it } from 'vitest';
+import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
+import {
+  aggregateReplicaCluster,
+  createDurableReplicaPoolRegistry,
+  durableReplicaBotNodeKey,
+  durableReplicaControlKey,
+  durableReplicaHostNodeKey,
+  durableReplicaPoolEnvConfig,
+  evaluateReplicaClaimGate,
+  normalizeReplicaId,
+  parseDurableReplicaControlState,
+  parseDurableReplicaNodeState,
+  selectTargetReplica,
+} from '../src/services/durable-replica-pool.js';
+
+describe('durable replica pool', () => {
+  it('parses provider-neutral env configuration with validation', () => {
+    const defaults = durableReplicaPoolEnvConfig({ MY_POD_NAME: 'pod-alpha' });
+    expect(defaults).toMatchObject({
+      enabled: true,
+      replicaId: 'pod-alpha',
+      heartbeatMs: 10_000,
+      ttlMs: 35_000,
+    });
+    expect(defaults.maxSessions).toBeUndefined();
+    expect(defaults.loadSkewThreshold).toBeUndefined();
+
+    const custom = durableReplicaPoolEnvConfig({
+      BOTMUX_REPLICA_ID: 'worker-01',
+      BOTMUX_REPLICA_POOL_ENABLED: '0',
+      BOTMUX_REPLICA_HEARTBEAT_MS: '5000',
+      BOTMUX_REPLICA_TTL_MS: '20000',
+      BOTMUX_REPLICA_MAX_SESSIONS: '12',
+      BOTMUX_REPLICA_LOAD_SKEW_THRESHOLD: '2',
+    });
+    expect(custom).toEqual({
+      enabled: false,
+      replicaId: 'worker-01',
+      heartbeatMs: 5_000,
+      ttlMs: 20_000,
+      maxSessions: 12,
+      loadSkewThreshold: 2,
+    });
+
+    expect(() => durableReplicaPoolEnvConfig({
+      BOTMUX_REPLICA_HEARTBEAT_MS: '10000',
+      BOTMUX_REPLICA_TTL_MS: '10000',
+    })).toThrow(/greater than/);
+    expect(() => normalizeReplicaId('bad::id')).toThrow();
+    expect(() => normalizeReplicaId('bad\nid')).toThrow();
+  });
+
+  it('separates reported node state from operator control state without write races', async () => {
+    let now = 1_000;
+    const store = new SqliteDurableCoordinationStore(':memory:', { now: () => now });
+    const daemonA = createDurableReplicaPoolRegistry({
+      store,
+      ownerId: 'daemon-a',
+      now: () => now,
+      ttlMs: 20_000,
+    });
+    const dashboard = createDurableReplicaPoolRegistry({
+      store,
+      ownerId: 'dashboard-op',
+      now: () => now,
+      ttlMs: 20_000,
+    });
+
+    await expect(daemonA.publishBotNode({
+      replicaId: 'pod-a',
+      larkAppId: 'cli_a',
+      status: 'serving',
+      claimPausedReason: 'none',
+      activeSessions: 3,
+      activeTurns: 1,
+      maxSessions: 10,
+      versionTag: '3.60.0',
+      startedAt: 500,
+      appliedControlGeneration: 0,
+    })).resolves.toMatchObject({ kind: 'published' });
+
+    // Operator issues drain while pod-a keeps publishing heartbeats.
+    const drained = await dashboard.setControlMode({
+      replicaId: 'pod-a',
+      mode: 'draining',
+      reason: 'rolling upgrade',
+      requestedBy: 'ou_admin',
+    });
+    expect(drained).toMatchObject({
+      kind: 'applied',
+      control: { replicaId: 'pod-a', mode: 'draining', generation: 1, reason: 'rolling upgrade' },
+    });
+
+    // Stale heartbeat (generation 0) never overwrites the operator control record.
+    now = 2_000;
+    await daemonA.publishBotNode({
+      replicaId: 'pod-a',
+      larkAppId: 'cli_a',
+      status: 'serving',
+      claimPausedReason: 'none',
+      activeSessions: 3,
+      activeTurns: 1,
+      maxSessions: 10,
+      startedAt: 500,
+      appliedControlGeneration: 0,
+    });
+    const beforeConfirm = await dashboard.listClusterSnapshot();
+    expect(beforeConfirm.replicas).toHaveLength(1);
+    expect(beforeConfirm.replicas[0]).toMatchObject({
+      replicaId: 'pod-a',
+      desiredMode: 'draining',
+      controlGeneration: 1,
+      effectiveStatus: 'draining',
+      drainConfirmed: false,
+      drained: false,
+    });
+
+    // Once pod-a reconciles generation 1 and drains in-flight work, drained becomes true.
+    now = 3_000;
+    await daemonA.publishBotNode({
+      replicaId: 'pod-a',
+      larkAppId: 'cli_a',
+      status: 'draining',
+      claimPausedReason: 'operator_drain',
+      activeSessions: 0,
+      activeTurns: 0,
+      maxSessions: 10,
+      startedAt: 500,
+      appliedControlGeneration: 1,
+    });
+    const afterDrain = await dashboard.listClusterSnapshot();
+    expect(afterDrain.replicas[0]).toMatchObject({
+      replicaId: 'pod-a',
+      effectiveStatus: 'draining',
+      drainConfirmed: true,
+      drained: true,
+      claimPausedReasons: ['operator_drain'],
+    });
+    expect(afterDrain.summary).toMatchObject({
+      total: 1,
+      online: 1,
+      serving: 0,
+      draining: 1,
+      drained: 1,
+      offline: 0,
+    });
+
+    // Resume advances generation monotonically.
+    const resumed = await dashboard.setControlMode({
+      replicaId: 'pod-a',
+      mode: 'serving',
+      requestedBy: 'ou_admin',
+    });
+    expect(resumed).toMatchObject({
+      kind: 'applied',
+      control: { mode: 'serving', generation: 2 },
+    });
+    await store.close();
+  });
+
+  it('aggregates multiple bots plus host metrics per replica and expires dead nodes', async () => {
+    let now = 10_000;
+    const store = new SqliteDurableCoordinationStore(':memory:', { now: () => now });
+    const reg = createDurableReplicaPoolRegistry({
+      store,
+      ownerId: 'owner-1',
+      now: () => now,
+      ttlMs: 15_000,
+    });
+
+    await reg.publishBotNode({
+      replicaId: 'pod-1',
+      larkAppId: 'cli_a',
+      status: 'serving',
+      claimPausedReason: 'none',
+      activeSessions: 4,
+      activeTurns: 2,
+      maxSessions: 10,
+      startedAt: 1_000,
+      appliedControlGeneration: 0,
+    });
+    await reg.publishBotNode({
+      replicaId: 'pod-1',
+      larkAppId: 'cli_b',
+      status: 'serving',
+      claimPausedReason: 'none',
+      activeSessions: 1,
+      activeTurns: 0,
+      maxSessions: 10,
+      startedAt: 1_000,
+      appliedControlGeneration: 0,
+    });
+    await reg.publishHostNode({
+      replicaId: 'pod-1',
+      status: 'serving',
+      cpuPercent: 42.5,
+      memoryUsedBytes: 2_000_000_000,
+      memoryLimitBytes: 8_000_000_000,
+      versionTag: '3.60.0',
+      startedAt: 900,
+      appliedControlGeneration: 0,
+    });
+
+    await reg.publishBotNode({
+      replicaId: 'pod-2',
+      larkAppId: 'cli_a',
+      status: 'serving',
+      claimPausedReason: 'none',
+      activeSessions: 1,
+      activeTurns: 0,
+      maxSessions: 10,
+      startedAt: 1_000,
+      appliedControlGeneration: 0,
+    });
+
+    const cluster = await reg.listClusterSnapshot();
+    expect(cluster.summary).toMatchObject({
+      total: 2,
+      online: 2,
+      serving: 2,
+      offline: 0,
+      totalActiveSessions: 6,
+      totalActiveTurns: 2,
+      totalMaxSessions: 30,
+    });
+    // pod-2 has 1/10 utilization vs pod-1's 5/20 -> pod-2 is recommended.
+    // Per-bot capacities add up; they are not a minimum across bot daemons.
+    expect(cluster.recommendedTarget).toBe('pod-2');
+
+    const pod1 = cluster.replicas.find(r => r.replicaId === 'pod-1')!;
+    expect(pod1.bots).toHaveLength(2);
+    expect(pod1.cpuPercent).toBe(42.5);
+    expect(pod1.versionTag).toBe('3.60.0');
+
+    // Expire pod-2 only by advancing time and refreshing pod-1.
+    now = 30_000;
+    await reg.publishBotNode({
+      replicaId: 'pod-1',
+      larkAppId: 'cli_a',
+      status: 'serving',
+      claimPausedReason: 'none',
+      activeSessions: 4,
+      activeTurns: 2,
+      maxSessions: 10,
+      startedAt: 1_000,
+      appliedControlGeneration: 0,
+    });
+    const afterExpiry = await reg.listClusterSnapshot();
+    expect(afterExpiry.summary).toMatchObject({ total: 2, online: 1, offline: 1 });
+    expect(afterExpiry.recommendedTarget).toBe('pod-1');
+    await store.close();
+  });
+
+  it('quarantines corrupt or mismatched-key auxiliary records without breaking cluster listing', async () => {
+    const now = 5_000;
+    const store = new SqliteDurableCoordinationStore(':memory:', { now: () => now });
+    const reg = createDurableReplicaPoolRegistry({ store, ownerId: 'op', now: () => now });
+
+    await reg.publishBotNode({
+      replicaId: 'pod-good',
+      larkAppId: 'cli_good',
+      status: 'serving',
+      claimPausedReason: 'none',
+      activeSessions: 1,
+      activeTurns: 0,
+      startedAt: 1_000,
+      appliedControlGeneration: 0,
+    });
+
+    // Inject a corrupt record and a key-mismatched record directly under the prefix.
+    const badKey = durableReplicaBotNodeKey('pod-bad', 'cli_bad');
+    const lease1 = await store.acquireSessionLease({ sessionKey: badKey, ownerId: 'test', leaseDurationMs: 5_000 });
+    if (lease1.kind !== 'acquired') throw new Error('expected lease');
+    await store.writeAuxiliaryState({
+      lease: lease1.lease,
+      expectedRevision: null,
+      value: { version: 99, bogus: true },
+    });
+    await store.releaseSessionLease(lease1.lease);
+
+    const spoofKey = durableReplicaControlKey('pod-spoof');
+    const lease2 = await store.acquireSessionLease({ sessionKey: spoofKey, ownerId: 'test', leaseDurationMs: 5_000 });
+    if (lease2.kind !== 'acquired') throw new Error('expected lease');
+    await store.writeAuxiliaryState({
+      lease: lease2.lease,
+      expectedRevision: null,
+      value: {
+        version: 1,
+        type: 'botmux.replica-pool.control',
+        replicaId: 'pod-other', // does not match key
+        mode: 'draining',
+        generation: 1,
+        requestedAt: now,
+      },
+    });
+    await store.releaseSessionLease(lease2.lease);
+
+    const quarantined: string[] = [];
+    const snapshot = await reg.listClusterSnapshot({
+      onQuarantine: key => quarantined.push(key),
+    });
+    expect(snapshot.quarantinedCount).toBe(2);
+    expect(quarantined.sort()).toEqual([badKey, spoofKey].sort());
+    expect(snapshot.replicas.map(r => r.replicaId)).toEqual(['pod-good']);
+    await store.close();
+  });
+
+  it('selects least-loaded serving replica and never livelocks under load_skew', () => {
+    const now = 10_000;
+    const base = {
+      version: 1 as const,
+      type: 'botmux.replica-pool.node' as const,
+      component: 'bot' as const,
+      larkAppId: 'cli_app',
+      status: 'serving' as const,
+      claimPausedReason: 'none' as const,
+      startedAt: 1_000,
+      heartbeatAt: now,
+      expiresAt: now + 20_000,
+      appliedControlGeneration: 0,
+    };
+
+    const cluster = aggregateReplicaCluster({
+      now,
+      controls: [],
+      nodes: [
+        { ...base, replicaId: 'pod-a', activeSessions: 6, activeTurns: 2, maxSessions: 10 },
+        { ...base, replicaId: 'pod-b', activeSessions: 2, activeTurns: 1, maxSessions: 10 },
+        { ...base, replicaId: 'pod-c', activeSessions: 10, activeTurns: 3, maxSessions: 10 },
+      ],
+    });
+
+    expect(selectTargetReplica(cluster.replicas, { larkAppId: 'cli_app' })?.replicaId).toBe('pod-b');
+
+    // pod-a is 4 sessions hotter than pod-b -> yields under skewThreshold=2.
+    expect(evaluateReplicaClaimGate({
+      selfReplicaId: 'pod-a',
+      larkAppId: 'cli_app',
+      localActiveSessions: 6,
+      maxSessions: 10,
+      loadSkewThreshold: 2,
+      cluster,
+    })).toMatchObject({ pauseClaims: true, reason: 'load_skew' });
+
+    // pod-b is the lightest replica -> never yields!
+    expect(evaluateReplicaClaimGate({
+      selfReplicaId: 'pod-b',
+      larkAppId: 'cli_app',
+      localActiveSessions: 2,
+      maxSessions: 10,
+      loadSkewThreshold: 2,
+      cluster,
+    })).toMatchObject({ pauseClaims: false, reason: 'none' });
+
+    // pod-c is at capacity ceiling -> pauses with capacity_full.
+    expect(evaluateReplicaClaimGate({
+      selfReplicaId: 'pod-c',
+      larkAppId: 'cli_app',
+      localActiveSessions: 10,
+      maxSessions: 10,
+      loadSkewThreshold: 2,
+      cluster,
+    })).toMatchObject({ pauseClaims: true, reason: 'capacity_full' });
+
+    // Equal load across all peers -> nobody yields (deadlock-free).
+    const balanced = aggregateReplicaCluster({
+      now,
+      controls: [],
+      nodes: [
+        { ...base, replicaId: 'pod-a', activeSessions: 4, activeTurns: 1, maxSessions: 10 },
+        { ...base, replicaId: 'pod-b', activeSessions: 4, activeTurns: 1, maxSessions: 10 },
+      ],
+    });
+    expect(evaluateReplicaClaimGate({
+      selfReplicaId: 'pod-a',
+      larkAppId: 'cli_app',
+      localActiveSessions: 4,
+      maxSessions: 10,
+      loadSkewThreshold: 1,
+      cluster: balanced,
+    })).toMatchObject({ pauseClaims: false, reason: 'none' });
+
+    // A different app at capacity must not hide a lighter matching bot.
+    const multiBot = aggregateReplicaCluster({
+      now,
+      controls: [],
+      nodes: [
+        { ...base, replicaId: 'pod-hot', activeSessions: 5, activeTurns: 0, maxSessions: 10 },
+        { ...base, replicaId: 'pod-light', activeSessions: 1, activeTurns: 0, maxSessions: 10 },
+        {
+          ...base,
+          replicaId: 'pod-light',
+          larkAppId: 'cli_other',
+          activeSessions: 10,
+          activeTurns: 0,
+          maxSessions: 10,
+          claimPausedReason: 'capacity_full' as const,
+        },
+      ],
+    });
+    expect(multiBot.replicas.find(r => r.replicaId === 'pod-light')).toMatchObject({
+      activeSessions: 11,
+      maxSessions: 20,
+      utilizationRatio: 0.55,
+    });
+    expect(evaluateReplicaClaimGate({
+      selfReplicaId: 'pod-hot',
+      larkAppId: 'cli_app',
+      localActiveSessions: 5,
+      maxSessions: 10,
+      loadSkewThreshold: 2,
+      cluster: multiBot,
+    })).toMatchObject({ pauseClaims: true, reason: 'load_skew' });
+    expect(selectTargetReplica(multiBot.replicas, { larkAppId: 'cli_app' })?.replicaId).toBe('pod-light');
+    expect(selectTargetReplica(multiBot.replicas, { larkAppId: 'cli_other' })).toBeUndefined();
+
+    // Never compare a capped ratio directly with an uncapped raw count.
+    const mixedCaps = aggregateReplicaCluster({
+      now,
+      controls: [],
+      nodes: [
+        { ...base, replicaId: 'pod-capped', activeSessions: 99, activeTurns: 0, maxSessions: 100 },
+        { ...base, replicaId: 'pod-uncapped', activeSessions: 1, activeTurns: 0 },
+      ],
+    });
+    expect(selectTargetReplica(mixedCaps.replicas, { larkAppId: 'cli_app' })?.replicaId)
+      .toBe('pod-uncapped');
+  });
+
+  it('rejects malformed envelopes on strict parsing', () => {
+    expect(() => parseDurableReplicaNodeState(null)).toThrow();
+    expect(() => parseDurableReplicaNodeState({
+      version: 1,
+      type: 'botmux.replica-pool.node',
+      replicaId: 'pod-a',
+      component: 'host',
+      larkAppId: 'cli_forbidden_on_host',
+      status: 'serving',
+      claimPausedReason: 'none',
+      activeSessions: 0,
+      activeTurns: 0,
+      startedAt: 1,
+      heartbeatAt: 1,
+      expiresAt: 2,
+      appliedControlGeneration: 0,
+    })).toThrow(/host/);
+    expect(() => parseDurableReplicaControlState({
+      version: 1,
+      type: 'botmux.replica-pool.control',
+      replicaId: 'pod-a',
+      mode: 'draining',
+      generation: 0,
+      requestedAt: 1,
+    })).toThrow(/generation/);
+    expect(durableReplicaHostNodeKey('pod-a')).toBe('auxiliary::replica-pool::node::pod-a::host');
+  });
+});

@@ -1068,7 +1068,7 @@ describe('traex runtime registry', () => {
   it('releases a starting orphan after the grace only when the snapshot scan is definitely empty', async () => {
     const domain = domainFor(traeHome());
     const deadPid = 2_000_000_000;
-    const snapshotDir = tempDir('botmux-traex-orphan-');
+    const snapshotDir = release('orphan');
     await acquireTraexRuntimeStart(domain, {
       occupantId: 'orphan', comboKey: 'content-old', snapshotDir,
       workerPid: deadPid, daemonPid: deadPid, now: Date.now() - 11 * 60_000,
@@ -1083,7 +1083,7 @@ describe('traex runtime registry', () => {
   it('keeps a starting orphan inside the grace even when nothing runs from it', async () => {
     const domain = domainFor(traeHome());
     const deadPid = 2_000_000_000;
-    const snapshotDir = tempDir('botmux-traex-orphan-');
+    const snapshotDir = release('orphan');
     await acquireTraexRuntimeStart(domain, {
       occupantId: 'orphan', comboKey: 'content-old', snapshotDir,
       workerPid: deadPid, daemonPid: deadPid, now: Date.now() - 60_000,
@@ -1097,7 +1097,7 @@ describe('traex runtime registry', () => {
   it('releases an occupancy-only orphan after its longer grace and keeps a live adopted CLI', async () => {
     const orphanDomain = domainFor(traeHome());
     const deadPid = 2_000_000_000;
-    const orphanRelease = tempDir('botmux-traex-occ-');
+    const orphanRelease = release('occupancy-orphan');
     await acquireTraexRuntimeStart(orphanDomain, {
       occupantId: 'occ-orphan', comboKey: '', force: true, occupancyOnly: true, traexPath: orphanRelease,
       workerPid: deadPid, daemonPid: deadPid, now: Date.now() - 31 * 60_000,
@@ -1124,7 +1124,7 @@ describe('traex runtime registry', () => {
   it('releases an opaque new-exec orphan after the release-dir grace and keeps it inside it', async () => {
     const expiredDomain = domainFor(traeHome());
     const deadPid = 2_000_000_000;
-    const expiredRelease = tempDir('botmux-traex-opaque-');
+    const expiredRelease = release('expired-opaque');
     // Low-level unknown new exec: no snapshot and no content key. Production
     // wrapper/forge launches no longer register such records, but the bounded
     // registry cleanup remains defensive for any record written this way.
@@ -1464,7 +1464,7 @@ describe('runtime registry lifecycle regressions', () => {
   it('keeps no-PID starting and recovers legacy draining within the orphan grace', async () => {
     const home = traeHome();
     const domain = testDomain(home);
-    const snapshotDir = tempDir('botmux-traex-empty-');
+    const snapshotDir = release('empty-writer-inventory');
     await acquireTraexRuntimeStart(domain, {
       occupantId: 'starting', comboKey: 'content-old', snapshotDir,
       workerPid: 2_000_000_000, daemonPid: 2_000_000_000, now: Date.now() - 11 * 60_000,
@@ -1475,7 +1475,7 @@ describe('runtime registry lifecycle regressions', () => {
 
     const legacyHome = traeHome();
     const legacyDomain = testDomain(legacyHome);
-    const legacyRelease = tempDir('botmux-traex-legacy-release-');
+    const legacyRelease = release('legacy-draining');
     await acquireTraexRuntimeStart(legacyDomain, {
       occupantId: 'legacy-draining', comboKey: '', force: true, occupancyOnly: true,
       traexPath: legacyRelease, workerPid: 2_000_000_000, daemonPid: 2_000_000_000,

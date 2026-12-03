@@ -5,7 +5,8 @@ import { dirname, extname, basename, join, sep } from 'node:path';
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
 import { Readable } from 'node:stream';
-import { Client } from '@larksuiteoapi/node-sdk';
+import type { Client } from '@larksuiteoapi/node-sdk';
+import { larkSdk } from './lark-sdk.js';
 import { getBotClient, getBotUploadClient, getAllBots, getBot, formatLarkError, LarkTransportDisabledError } from '../../bot-registry.js';
 import { loadBotConfigs, LARK_REQUEST_TIMEOUT_MS } from '../../bot-registry.js';
 import { config } from '../../config.js';
@@ -124,6 +125,7 @@ function getAllBotClients(opts: { refresh?: boolean } = {}) {
       normalizeBrand(cfg.brand as any),
     ]));
     if (!allBotClients || allBotClientsFingerprint !== fingerprint) {
+      const { Client } = larkSdk();
       allBotClients = cfgs.map((cfg) => ({
         appId: cfg.larkAppId,
         cliId: cfg.cliId,
@@ -623,19 +625,33 @@ export async function forwardMessage(
   chatId: string,
   uuid?: string,
 ): Promise<string> {
+  return (await forwardMessageReceipt(larkAppId, messageId, { type: 'chat_id', id: chatId }, uuid)).messageId;
+}
+
+export async function forwardMessageReceipt(
+  larkAppId: string, messageId: string, receiver: { type: 'open_id' | 'chat_id'; id: string }, uuid?: string,
+  options?: LarkRequestOptions & Pick<OutboundMessageOptions, 'beforeWrite'>,
+): Promise<{
+  messageId: string;
+  chatId?: string;
+  messageType?: string;
+  content?: string;
+  mentions?: Array<{ key: string; name: string; id: string; id_type: string }>;
+}> {
   assertLarkTransport(larkAppId, 'forwardMessage');
   const wireUuid = dedupeUuid(uuid);
   return executeWithLarkGate(larkAppId, 'forwardMessage', async () => {
     await assertMessageWriteAllowed(larkAppId, messageId);
+    await options?.beforeWrite?.();
     const c = getBotClient(larkAppId);
     let res: any;
     try {
-      res = await (c as any).im.v1.message.forward({
-        path: { message_id: messageId },
-        // NOTE: forward takes `uuid` in params (not data) — unlike create/reply.
-        params: { receive_id_type: 'chat_id', uuid: wireUuid },
-        data: { receive_id: chatId },
-      });
+      const params = { receive_id_type: receiver.type, uuid: wireUuid };
+      const data = { receive_id: receiver.id };
+      res = options
+        ? await c.request({ method: 'POST', url: `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/forward`,
+          params, data, ...larkRequestDeadline(options) })
+        : await c.im.v1.message.forward({ path: { message_id: messageId }, params, data });
     } catch (err: any) {
       if (getLarkErrorCode(err) === LARK_CODE_MESSAGE_WITHDRAWN) {
         throw withdrawnWriteError(larkAppId, messageId);
@@ -650,9 +666,10 @@ export async function forwardMessage(
 
     const forwardedId = res.data?.message_id;
     if (!forwardedId) throw new Error('No message_id in forward response');
-    logger.info(`Forwarded message ${messageId} to chat ${chatId} as ${forwardedId}`);
-    return forwardedId;
-  });
+    logger.info(`Forwarded message ${messageId} to ${receiver.type} as ${forwardedId}`);
+    return { messageId: forwardedId, chatId: res.data.chat_id, messageType: res.data.msg_type,
+      content: res.data.body?.content, mentions: res.data.mentions };
+  }, options?.signal ? { signal: options.signal } : undefined);
 }
 
 export async function addReaction(larkAppId: string, messageId: string, emojiType: string): Promise<string> {
@@ -848,16 +865,19 @@ export async function getUserProfileStrict(
   larkAppId: string,
   userId: string,
   idType: 'open_id' | 'union_id' = 'open_id',
+  requestOptions?: LarkRequestOptions,
+  options: { useCache?: boolean } = {},
 ): Promise<UserProfileLookup> {
+  const useCache = options.useCache !== false;
   const key = `${larkAppId}:${idType}:${userId}`;
-  const hit = userProfileCache.get(key);
+  const hit = useCache ? userProfileCache.get(key) : undefined;
   if (hit !== undefined) return typeof hit === 'string' ? { status: hit } : { status: 'ok', profile: hit };
   let out: UserProfileLookup;
   try {
     const c = getBotClient(larkAppId);
     const res = await larkGet(c, `/open-apis/contact/v3/users/${encodeURIComponent(userId)}`, {
       user_id_type: idType,
-    });
+    }, requestOptions);
     const u = res?.code === 0 ? res?.data?.user : null;
     if (u?.name) {
       out = { status: 'ok', profile: { name: String(u.name), avatarUrl: u.avatar?.avatar_72 ?? u.avatar?.avatar_240 ?? undefined } };
@@ -878,7 +898,7 @@ export async function getUserProfileStrict(
       out = { status: 'error' };
     }
   }
-  if (out.status !== 'error') {
+  if (useCache && out.status !== 'error') {
     if (userProfileCache.size >= USER_PROFILE_CACHE_MAX) userProfileCache.clear();
     userProfileCache.set(key, out.status === 'ok' ? out.profile : out.status);
   }
@@ -893,8 +913,9 @@ export async function getUserProfile(
   larkAppId: string,
   userId: string,
   idType: 'open_id' | 'union_id' = 'open_id',
+  requestOptions?: LarkRequestOptions,
 ): Promise<{ name: string; avatarUrl?: string } | null> {
-  const r = await getUserProfileStrict(larkAppId, userId, idType);
+  const r = await getUserProfileStrict(larkAppId, userId, idType, requestOptions);
   return r.status === 'ok' ? r.profile : null;
 }
 
@@ -936,6 +957,18 @@ export async function sendUserMessage(
   requestOptions?: LarkRequestOptions,
   options?: Pick<OutboundMessageOptions, 'beforeWrite'>,
 ): Promise<string> {
+  return (await sendUserMessageReceipt(larkAppId, openId, content, msgType, uuid, requestOptions, options)).messageId;
+}
+
+export async function sendUserMessageReceipt(
+  larkAppId: string,
+  openId: string,
+  content: string,
+  msgType = 'text',
+  uuid?: string,
+  requestOptions?: LarkRequestOptions,
+  options?: Pick<OutboundMessageOptions, 'beforeWrite'>,
+): Promise<{ messageId: string; chatId?: string }> {
   assertLarkTransport(larkAppId, 'sendUserMessage');
   content = prepareLocalAddressContent(content, msgType, linkFieldContext(larkAppId));
   const wireUuid = dedupeUuid(uuid);
@@ -984,7 +1017,7 @@ export async function sendUserMessage(
       const messageId = res.data?.message_id;
       if (!messageId) throw new Error('No message_id in response');
       logger.info(`Sent DM ${messageId} to user ${openId}`);
-      return messageId;
+      return { messageId, chatId: res.data?.chat_id };
     },
     requestOptions?.signal ? { signal: requestOptions.signal } : undefined,
   );
@@ -2101,18 +2134,20 @@ export async function getMessageThreadId(
  * token authorized for this bot), which is what the paths without a per-turn
  * sender still rely on.
  */
-export async function downloadMessageResource(larkAppId: string, messageId: string, fileKey: string, type: 'image' | 'file' | 'video', savePath: string, senderOpenId?: string, options?: { allowUserTokenFallback?: boolean; fallbackMessageIds?: readonly string[]; withinRoot?: string; maxBytes?: number }): Promise<void> {
+export async function downloadMessageResource(larkAppId: string, messageId: string, fileKey: string, type: 'image' | 'file' | 'video', savePath: string, senderOpenId?: string, options?: { allowUserTokenFallback?: boolean; fallbackMessageIds?: readonly string[]; withinRoot?: string; maxBytes?: number; signal?: AbortSignal; quiet?: boolean }): Promise<void> {
   // apiOnly hard-gate BEFORE the app→user token fallback. Without this, the
   // App Token attempt (getBotClient) throws LarkTransportDisabledError, gets
   // caught below as a "failed app download", and silently falls through to the
   // raw user-token fetch — bypassing the boundary. A core-only bot has no
   // Feishu resource to download; refuse up front.
   assertLarkTransport(larkAppId, 'downloadMessageResource');
+  options?.signal?.throwIfAborted();
   const protection = new ProtectedResultStore(config.session.dataDir);
   if (protection.hasProtection()) {
-    const chatId = await lookupMessageChatId(larkAppId, messageId);
+    const chatId = await lookupMessageChatId(larkAppId, messageId, { signal: options?.signal });
     protection.assertResourceReadable(messageId, fileKey, chatId ?? undefined);
   }
+  options?.signal?.throwIfAborted();
   // Feishu downloads video bodies through the file endpoint.
   const apiType = type === 'video' ? 'file' : type;
   const dir = dirname(savePath);
@@ -2145,16 +2180,18 @@ export async function downloadMessageResource(larkAppId: string, messageId: stri
   for (const [index, candidateId] of messageIds.entries()) {
     resourceMessageId = candidateId;
     try {
-      await downloadWithAppToken(larkAppId, resourceMessageId, fileKey, apiType, savePath, guard, options?.maxBytes);
-      logger.info(`Downloaded ${type} ${fileKey} → ${savePath}`);
+      await downloadWithAppToken(larkAppId, resourceMessageId, fileKey, apiType, savePath, guard, options?.maxBytes, options?.signal);
+      if (!options?.quiet) logger.info(`Downloaded ${type} ${fileKey} → ${savePath}`);
       return;
     } catch (appErr: any) {
       // A caller-imposed local limit is not a provider permission failure. Never
       // retry it with another message id or borrow a historical user's token.
+      options?.signal?.throwIfAborted();
       if (appErr instanceof ResourceTooLargeError) throw appErr;
       // SDK errors can contain a one-shot JSON stream. Decode it once for both
       // ownership and size classification.
       const errorCode = await getResourceErrorCode(appErr);
+      options?.signal?.throwIfAborted();
       if (errorCode === 234003) {
         if (index + 1 < messageIds.length) continue;
         // "File not in msg." is not evidence that a personal token is missing.
@@ -2172,8 +2209,9 @@ export async function downloadMessageResource(larkAppId: string, messageId: stri
           headers: { Range: `bytes=${start}-${end}` },
           responseType: 'stream',
           timeout: 30_000,
+          signal: options?.signal,
         }), savePath, guard, { maxBytes: options?.maxBytes });
-        logger.info(`Downloaded ${type} ${fileKey} → ${savePath} (via App Token Range)`);
+        if (!options?.quiet) logger.info(`Downloaded ${type} ${fileKey} → ${savePath} (via App Token Range)`);
         return;
       }
       // Passive history is only entitled to the observing app's visibility.
@@ -2270,7 +2308,7 @@ export function assertDownloadDirUnchanged(dir: string, guard: DownloadDirGuard 
   if (guard.root) assertWithinRoot(realpathSync(dir), guard.root, dir);
 }
 
-async function downloadWithAppToken(larkAppId: string, messageId: string, fileKey: string, type: 'image' | 'file', savePath: string, guard?: DownloadDirGuard, maxBytes?: number): Promise<void> {
+async function downloadWithAppToken(larkAppId: string, messageId: string, fileKey: string, type: 'image' | 'file', savePath: string, guard?: DownloadDirGuard, maxBytes?: number, signal?: AbortSignal): Promise<void> {
   const c = getBotClient(larkAppId);
   // Route through client.request() (empty-GET-body guard) instead of the
   // generated messageResource.get, which sends `{}` as a GET body and trips
@@ -2281,8 +2319,9 @@ async function downloadWithAppToken(larkAppId: string, messageId: string, fileKe
     url: `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/resources/${encodeURIComponent(fileKey)}`,
     params: { type },
     responseType: 'stream',
+    signal,
   });
-  await writeResourceToDisk(res, savePath, guard, maxBytes);
+  await writeResourceToDisk(res, savePath, guard, maxBytes, signal);
 }
 
 function resourceDownloadHttpError(message: string, status: number, body: string): Error {
@@ -2391,9 +2430,10 @@ async function writeViaRename(savePath: string, write: (fd: number) => Promise<v
   }
 }
 
-async function writeResourceToDisk(res: any, savePath: string, guard?: DownloadDirGuard, maxBytes?: number): Promise<void> {
+async function writeResourceToDisk(res: any, savePath: string, guard?: DownloadDirGuard, maxBytes?: number, signal?: AbortSignal): Promise<void> {
   await writeViaRename(savePath, async (fd) => {
     if (res instanceof Buffer) {
+      signal?.throwIfAborted();
       if (maxBytes !== undefined && res.length > maxBytes) {
         throw new ResourceTooLargeError(maxBytes, res.length);
       }
@@ -2420,9 +2460,15 @@ async function writeResourceToDisk(res: any, savePath: string, guard?: DownloadD
     // Do not hand `fd` to a WriteStream: pipeline() destroys it on error and
     // closes the descriptor despite autoClose:false, which would double-close
     // (and potentially close a recycled fd belonging to another operation).
+    const cancel = () => {
+      try { stream.destroy?.(); } catch { /* The caller's signal already records cancellation. */ }
+    };
+    signal?.addEventListener('abort', cancel, { once: true });
     let position = 0;
     try {
+      signal?.throwIfAborted();
       for await (const chunk of iterable) {
+        signal?.throwIfAborted();
         const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array | string);
         if (maxBytes !== undefined && position + buffer.length > maxBytes) {
           throw new ResourceTooLargeError(maxBytes, position + buffer.length);
@@ -2430,6 +2476,7 @@ async function writeResourceToDisk(res: any, savePath: string, guard?: DownloadD
         await fdWriteAll(fd, buffer, position);
         position += buffer.length;
       }
+      signal?.throwIfAborted();
     } catch (error) {
       // Abrupt for-await tears down the wrap ADAPTER, but Readable.wrap() never
       // propagates that back to a pipe-only SOURCE (verified on Node/Bun): the
@@ -2453,6 +2500,8 @@ async function writeResourceToDisk(res: any, savePath: string, guard?: DownloadD
         logger.debug('resource download: source destroy after failure was ignored');
       }
       throw error;
+    } finally {
+      signal?.removeEventListener('abort', cancel);
     }
   }, guard);
 }

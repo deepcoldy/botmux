@@ -18,7 +18,7 @@ export type ObserveCommandFetchOptions = ObserveFetchQuery & ObserveFetchDepende
 export function fetchObserveSnapshot(
   options: ObserveCommandFetchOptions = {},
 ): Promise<ObserveSnapshot> {
-  const { larkAppId, includeRaw, includeTask, activeWithinMs, ...dependencies } = options;
+  const { larkAppId, includeRaw, includeTask, activeWithinMs, tailLines: _sessionOnly, ...dependencies } = options;
   return fetchObserveSnapshotImplementation({ larkAppId, includeRaw, includeTask, activeWithinMs }, dependencies);
 }
 
@@ -26,6 +26,6 @@ export function fetchObserveSession(
   sessionId: string,
   options: ObserveCommandFetchOptions = {},
 ): Promise<ObserveSession> {
-  const { larkAppId, includeRaw, includeTask, activeWithinMs: _listOnly, ...dependencies } = options;
-  return fetchObserveSessionImplementation(sessionId, { larkAppId, includeRaw, includeTask }, dependencies);
+  const { larkAppId, includeRaw, includeTask, activeWithinMs: _listOnly, tailLines, ...dependencies } = options;
+  return fetchObserveSessionImplementation(sessionId, { larkAppId, includeRaw, includeTask, tailLines }, dependencies);
 }

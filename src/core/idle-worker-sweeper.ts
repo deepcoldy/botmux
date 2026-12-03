@@ -7,16 +7,19 @@ import {
   isSessionTransferring,
   latestUnsettledAcceptedInput,
   suspendWorker,
+  suspendWorkerAsync,
 } from './worker-pool.js';
 import { oldestFinalOutputDeliveryStartedAt } from './final-output-delivery-drain.js';
 import {
   getSessionPersistentBackendType,
   isSuspendableBackendType,
   persistentBackendTargetForSession,
+  persistentBackendTargetKey,
 } from './persistent-backend.js';
 import { tryWithBotTurnMutation } from './bot-turn-mutation-gate.js';
 import { hasProtectedSessionMutationOwnership } from './session-mutation-guard.js';
 import { logger } from '../utils/logger.js';
+import { hasDurableIngressWaiting } from './durable-ingress-wait.js';
 
 /**
  * Default per-bot live-session cap applied when a bot has no explicit
@@ -28,12 +31,10 @@ import { logger } from '../utils/logger.js';
  */
 export const DEFAULT_MAX_LIVE_WORKERS = 30;
 export const IDLE_WORKER_SWEEP_MUTATION_ACQUIRE_TIMEOUT_MS = 1_000;
-/**
- * Upper bound on idle workers suspended to rescue one marginal (within-10%)
- * worker-admission fork. Reclaiming more risks churning sessions without a
- * measurable payoff — the rescued fork itself adds one live worker back.
- */
+/** Maximum confirmed idle suspends in one bot's marginal admission reclaim. */
 export const ADMISSION_RECLAIM_MAX_SUSPEND = 4;
+/** Bound the extra durable confirmation wait ahead of the existing retry delay. */
+const ADMISSION_RECLAIM_EFFECT_TIMEOUT_MS = 250;
 export const ADMISSION_RECLAIM_REASON = 'admission_memory';
 export const IDLE_TTL_REASON = 'idle_ttl';
 /**
@@ -91,6 +92,16 @@ export interface ReclaimIdleWorkersOptions {
    */
   excludeSessionId?: string;
   mutationAcquireTimeoutMs?: number;
+}
+
+interface AsyncReclaimIdleWorkersOptions extends ReclaimIdleWorkersOptions {
+  /** Live exclusion set for all sessions waiting on a shared reclaim. */
+  excludedSessionIds?: ReadonlySet<string>;
+  /** The scoped wrapper always replaces this with the mutation gate's bot. */
+  larkAppId?: string;
+  /** Stop if the reclaim episode no longer has any valid waiters. */
+  shouldAbort?: () => boolean;
+  mutationEffectTimeoutMs?: number;
 }
 
 export interface IdleWorkerSweepResult {
@@ -232,6 +243,76 @@ export function hasUnsettledIdleSuspendState(ds: DaemonSession): boolean {
     || ds.pendingSuspendGeneration !== undefined
     || ds.remoteCloseState !== undefined
     || ds.remoteShutdownState !== undefined;
+}
+
+/**
+ * Rolling release in durable primary handoff mode: a remote session nobody has
+ * talked to for `idleMs` should not be handed to the successor, which would
+ * relaunch its worker and runner only for them to sit idle. Activity is the
+ * persisted `session.lastMessageAt` only: the in-memory `ds.lastMessageAt`
+ * restarts at every restore or takeover, so a worker relaunched by the
+ * previous release would look fresh. The runner still refuses to detach a busy
+ * session, so this only has to be conservative about Host-side state.
+ */
+export function isIdleForReleaseDetach(ds: DaemonSession, nowMs: number, idleMs: number): boolean {
+  if (idleMs <= 0 || hasUnsettledIdleSuspendState(ds)) return false;
+  if (ds.activeInteractiveTurn || ds.preparingInteractiveTurn) return false;
+  if (hasDurableIngressWaiting(ds, nowMs)) return false;
+  const lastActivity = Date.parse(ds.session.lastMessageAt ?? '');
+  return Number.isFinite(lastActivity) && nowMs - lastActivity >= idleMs;
+}
+
+/** Durable primary idle TTL for remote sessions. A bot's `idleSuspendMinutes`
+ * wins; otherwise this env, 0 disables. 60 minutes stays clear of a runner's
+ * shorter idle pause so retirement does not land in the middle of one. */
+export const REMOTE_IDLE_TTL_ENV = 'BOTMUX_REMOTE_IDLE_TTL_MINUTES';
+export const DEFAULT_REMOTE_IDLE_TTL_MINUTES = 60;
+/** Each retirement is one detach round trip with the runner under the bot-wide
+ * turn gate; a backlog drains a few per sweep instead of stalling admissions. */
+export const REMOTE_IDLE_RETIRE_MAX_PER_SWEEP = 4;
+/** An idle session's runner has nothing to drain; a longer wait would only
+ * hold the turn gate on a session that is not idle after all. */
+export const REMOTE_IDLE_RETIRE_DRAIN_TIMEOUT_MS = 5_000;
+export const REMOTE_IDLE_RETIRE_REFUSED_BACKOFF_MS = 10 * 60_000;
+
+export function parseRemoteIdleTtlMs(value: string | undefined): number {
+  if (value === undefined) return DEFAULT_REMOTE_IDLE_TTL_MINUTES * 60_000;
+  if (!/^(0|[1-9]\d*)$/.test(value) || Number(value) > 7 * 24 * 60) {
+    throw new Error(`${REMOTE_IDLE_TTL_ENV} must be an integer between 0 and 10080`);
+  }
+  return Number(value) * 60_000;
+}
+
+export const REMOTE_IDLE_TTL_MS = parseRemoteIdleTtlMs(process.env[REMOTE_IDLE_TTL_ENV]);
+
+export function remoteIdleTtlMs(idleSuspendMinutes: number | undefined): number {
+  return typeof idleSuspendMinutes === 'number' && idleSuspendMinutes > 0
+    ? idleSuspendMinutes * 60_000
+    : REMOTE_IDLE_TTL_MS;
+}
+
+/**
+ * Live remote-runner workers whose session nobody has talked to for `idleMs`,
+ * least recently used first. Same activity clock as the release-time detach
+ * (persisted `lastMessageAt`), and a worker must have finished starting so
+ * retiring it mid-start never races its own reattach.
+ */
+export function selectIdleRemoteRetirementCandidates(
+  activeSessions: Map<string, DaemonSession>,
+  nowMs: number,
+  idleMs: number,
+  limit: number = REMOTE_IDLE_RETIRE_MAX_PER_SWEEP,
+): DaemonSession[] {
+  if (idleMs <= 0 || limit <= 0) return [];
+  return uniqueLiveWorkers(activeSessions)
+    .filter(ds => ds.session.status === 'active')
+    .filter(ds => (ds.initConfig?.backendType ?? ds.session.backendType) === 'remote-runner')
+    .filter(ds => !ds.adoptedFrom && !ds.session.adoptedFrom)
+    .filter(ds => ds.workerReady === true)
+    .filter(ds => (ds.scheduledRunTurnIds?.size ?? 0) === 0 && !ds.principalLaneRunningTurn)
+    .filter(ds => isIdleForReleaseDetach(ds, nowMs, idleMs))
+    .sort((a, b) => Date.parse(a.session.lastMessageAt!) - Date.parse(b.session.lastMessageAt!))
+    .slice(0, limit);
 }
 
 function expectedReleasedProcessTypes(ds: DaemonSession, backendType: string): string[] {
@@ -732,29 +813,82 @@ export function reclaimIdleWorkersForAdmission(
   return suspended;
 }
 
+function isInAdmissionReclaimScope(ds: DaemonSession, opts: AsyncReclaimIdleWorkersOptions): boolean {
+  return (opts.larkAppId === undefined || ds.larkAppId === opts.larkAppId)
+    && ds.session.sessionId !== opts.excludeSessionId
+    && !opts.excludedSessionIds?.has(ds.session.sessionId);
+}
+
+function admissionReclaimBackendKey(ds: DaemonSession): string | undefined {
+  try {
+    const backend = persistentBackendTargetForSession(ds);
+    if (!backend) return undefined;
+    const key = persistentBackendTargetKey(backend);
+    // The tmux batch key appends only present arguments; distinguish
+    // root-only from name-only targets before a destructive operation.
+    return backend.backendType === 'tmux' && backend.socketRoot !== undefined ? `tmux-root:${key}` : key;
+  } catch (error) {
+    logger.warn(`[idle-worker-sweeper] admission target unreadable session=${ds.session.sessionId}: ${String(error)}`);
+    return undefined;
+  }
+}
+
 /** Async automatic admission reclaim with per-candidate revalidation/isolation. */
 export async function reclaimIdleWorkersForAdmissionAsync(
   activeSessions: Map<string, DaemonSession>,
-  opts: ReclaimIdleWorkersOptions = {},
+  opts: AsyncReclaimIdleWorkersOptions = {},
   yieldBetweenCandidates: () => Promise<void> = yieldToEventLoop,
 ): Promise<IdleWorkerSweepResult[]> {
   const maxSuspend = opts.maxSuspend ?? ADMISSION_RECLAIM_MAX_SUSPEND;
-  if (maxSuspend <= 0) return [];
-  const candidates = suspendableIdleCandidates(activeSessions);
+  const effectTimeoutMs = opts.mutationEffectTimeoutMs ?? ADMISSION_RECLAIM_EFFECT_TIMEOUT_MS;
+  if (maxSuspend <= 0 || effectTimeoutMs <= 0 || opts.shouldAbort?.()) return [];
+  const candidates = suspendableIdleCandidates(activeSessions).flatMap(ds => {
+    if (!isInAdmissionReclaimScope(ds, opts)) return [];
+    const backendKey = admissionReclaimBackendKey(ds);
+    return backendKey === undefined ? [] : [{
+      ds, worker: ds.worker, generation: ds.workerGeneration, sessionId: ds.session.sessionId, backendKey,
+    }];
+  });
+  if (candidates.length === 0) return [];
   const suspended: IdleWorkerSweepResult[] = [];
-  for (const candidate of candidates) {
-    if (suspended.length >= maxSuspend) break;
-    await yieldBetweenCandidates();
-    if (!isCurrentSuspendableIdleCandidate(activeSessions, candidate)) continue;
-    if (opts.excludeSessionId !== undefined
-      && candidate.session.sessionId === opts.excludeSessionId) continue;
-    if (!suspendAutomaticCandidate(candidate, ADMISSION_RECLAIM_REASON, 'admission')) continue;
-    suspended.push({
-      sessionId: candidate.session.sessionId,
-      reason: ADMISSION_RECLAIM_REASON,
-    });
+  let open = true;
+  const deadline = performance.now() + effectTimeoutMs;
+  const hasTime = () => open && performance.now() < deadline;
+  let timer!: ReturnType<typeof setTimeout>;
+  const timedOut = new Promise<false>(resolve => {
+    timer = setTimeout(() => {
+      open = false;
+      resolve(false);
+    }, effectTimeoutMs);
+    timer.unref?.();
+  });
+  try {
+    for (const { ds, worker, generation, sessionId, backendKey } of candidates) {
+      if (suspended.length >= maxSuspend || !hasTime() || opts.shouldAbort?.()) break;
+      await yieldBetweenCandidates();
+      if (!hasTime() || opts.shouldAbort?.()) break;
+      // The primary controller can await its durable intent before applying it.
+      // Its effect must stay within this bot's lease and the bounded rescue.
+      const stillOwned = () => hasTime() && !opts.shouldAbort?.() && isInAdmissionReclaimScope(ds, opts)
+        && ds.session.sessionId === sessionId && ds.worker === worker && ds.workerGeneration === generation
+        && admissionReclaimBackendKey(ds) === backendKey
+        && isCurrentSuspendableIdleCandidate(activeSessions, ds) && hasTime();
+      try {
+        if (!await Promise.race([suspendWorkerAsync(ds, ADMISSION_RECLAIM_REASON, stillOwned), timedOut])) continue;
+      } catch (error) {
+        logger.error(
+          `[idle-worker-sweeper] candidate failed session=${sessionId} policy=admission reason=${ADMISSION_RECLAIM_REASON}: `
+          + `${error instanceof Error ? error.message : String(error)}`,
+        );
+        continue;
+      }
+      suspended.push({ sessionId, reason: ADMISSION_RECLAIM_REASON });
+    }
+    return suspended;
+  } finally {
+    open = false;
+    clearTimeout(timer);
   }
-  return suspended;
 }
 
 /**
@@ -818,11 +952,11 @@ export function sweepIdleWorkersAfterTurnDrain(
 export function reclaimIdleWorkersForAdmissionAfterTurnDrain(
   larkAppId: string,
   activeSessions: Map<string, DaemonSession>,
-  opts: ReclaimIdleWorkersOptions = {},
+  opts: AsyncReclaimIdleWorkersOptions = {},
 ): Promise<IdleWorkerSweepResult[]> {
   return tryWithBotTurnMutation(
     larkAppId,
     opts.mutationAcquireTimeoutMs ?? IDLE_WORKER_SWEEP_MUTATION_ACQUIRE_TIMEOUT_MS,
-    () => reclaimIdleWorkersForAdmissionAsync(activeSessions, opts),
+    () => reclaimIdleWorkersForAdmissionAsync(activeSessions, { ...opts, larkAppId }),
   ).then(result => result.acquired ? result.value : []);
 }

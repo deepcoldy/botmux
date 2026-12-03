@@ -583,3 +583,76 @@ describe('platform tunnel data bridge — graceful shutdown shape', () => {
     expect(stdout, `child stderr:\n${String(r.stderr ?? '')}`).toContain(`DELIVERED:${total}/${total} closed=true`);
   }, 90_000);
 });
+
+describe('platform tunnel data bridge — JSON text base64 encoding', () => {
+  it('transfers arbitrary binary payloads strictly over JSON text frames with application-level p/a drain ack', async () => {
+    const { isPlatformTunnelTextFramesPeer } = await import('../src/platform/tunnel-peers.js');
+    const size = 140 * 1024 + 19;
+    const payload = Buffer.alloc(size);
+    for (let i = 0; i < size; i++) payload[i] = (i * 31 + 7) & 0xff;
+
+    let peerFlagSeen = false;
+    let dashConnectedResolve!: () => void;
+    const dashConnected = new Promise<void>((r) => { dashConnectedResolve = r; });
+    const dash = createServer((s) => {
+      dashConnectedResolve();
+      s.on('error', () => { /* teardown */ });
+      const reqChunks: Buffer[] = [];
+      s.on('data', (chunk) => {
+        peerFlagSeen = isPlatformTunnelTextFramesPeer(s);
+        reqChunks.push(chunk);
+        if (Buffer.concat(reqChunks).includes('PING_REQ')) {
+          s.end(payload);
+        }
+      });
+    });
+    servers.push(dash);
+    await new Promise<void>((r) => dash.listen(0, '127.0.0.1', () => r()));
+
+    let sawBinaryFrame = false;
+    let sawProbe = false;
+    let dataFrames = 0;
+    const receivedChunks: Buffer[] = [];
+    let closedResolve!: () => void;
+    const closed = new Promise<void>((r) => { closedResolve = r; });
+
+    // autoPong: false proves drain uses JSON {"p":N} -> {"a":N}, never RFC 6455 ping/pong.
+    const platform = new WebSocketServer({ port: 0, perMessageDeflate: false, autoPong: false });
+    servers.push(platform);
+    await new Promise<void>((r) => platform.on('listening', () => r()));
+    platform.on('connection', (s) => {
+      sockets.push(s);
+      s.on('message', (raw: RawData, isBinary: boolean) => {
+        if (isBinary) sawBinaryFrame = true;
+        const msg = JSON.parse(toBuffer(raw).toString('utf8')) as { d?: string; p?: number };
+        if (typeof msg.d === 'string') {
+          const decoded = Buffer.from(msg.d, 'base64');
+          expect(decoded.length).toBeLessThanOrEqual(48 * 1024);
+          receivedChunks.push(decoded);
+          dataFrames++;
+        }
+        if (typeof msg.p === 'number') {
+          sawProbe = true;
+          s.send(JSON.stringify({ a: msg.p }), { binary: false });
+        }
+      });
+      s.on('close', () => closedResolve());
+      void dashConnected.then(() => {
+        s.send(JSON.stringify({ d: Buffer.from('PING_REQ').toString('base64') }), { binary: false });
+      });
+    });
+
+    const winner = clientTo((platform.address() as { port: number }).port);
+    await new Promise<void>((r, rej) => { winner.once('open', () => r()); winner.once('error', rej); });
+    bridgeDataChannel(winner, (dash.address() as { port: number }).port, { encoding: 'base64' });
+
+    await closed;
+    const got = Buffer.concat(receivedChunks);
+    expect(sawBinaryFrame).toBe(false);
+    expect(sawProbe).toBe(true);
+    expect(dataFrames).toBeGreaterThanOrEqual(3);
+    expect(peerFlagSeen).toBe(true);
+    expect(got.length).toBe(size);
+    expect(got.equals(payload)).toBe(true);
+  }, 20_000);
+});

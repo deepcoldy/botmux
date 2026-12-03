@@ -4,6 +4,7 @@ import { closeSync, mkdtempSync, openSync, readdirSync, readSync, rmSync, statSy
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
+import type { DebugModelCapabilities } from './model-catalog-json.js';
 import { resolveCommand } from './registry.js';
 import { BOTMUX_SHELL_HINTS } from './shared-hints.js';
 import { wrapBracketedPaste } from './tui-input.js';
@@ -21,13 +22,14 @@ import {
   DOUBAO_BUSY_FOOTER,
   DOUBAO_QUEUE_LINE,
   doubaoComposerState,
+  doubaoComposerMatchesPaste,
   doubaoScreenHoldsSubmittedInput,
   doubaoScreenShowsNoPendingInput,
 } from './doubao-screen.js';
 
 export { DOUBAO_BUSY_FOOTER };
 
-import { delay } from '../../utils/timing.js';
+import { delay, parseTestMsEnv } from '../../utils/timing.js';
 import { DOUBAO_REASONING_EFFORTS } from '../../services/codex-reasoning-effort.js';
 
 /** Doubao session ids are decimal snowflakes (`38450922917357570`). `--resume`
@@ -277,6 +279,7 @@ export const DOUBAO_SUBMIT_RECEIPT_BUDGET_MS = 10_000;
 /** The composer is read no earlier than this after Enter: Doubao clears it
  *  synchronously on accept, but the pane needs a repaint to show that. */
 const DOUBAO_COMPOSER_SETTLE_MS = 1_000;
+const DOUBAO_PASTE_READY_BUDGET_MS = 8_000;
 
 const DOUBAO_PASTE_NOT_DELIVERED = 'The terminal did not confirm the paste and the Doubao input box is still empty; Enter was not sent. Retry the message.';
 
@@ -321,12 +324,13 @@ export async function awaitDoubaoSubmitReceipt(
     const result = receipt();
     return result && typeof result === 'object' && result.submitted ? result : undefined;
   };
+  const composerSettleMs = parseTestMsEnv('BOTMUX_TEST_DOUBAO_COMPOSER_SETTLE_MS') ?? DOUBAO_COMPOSER_SETTLE_MS;
   let lastLook = Number.NEGATIVE_INFINITY;
   for (;;) {
     const hit = confirmed();
     if (hit) return hit;
     if (now() >= deadline) break;
-    if (now() - enterAt >= DOUBAO_COMPOSER_SETTLE_MS && now() - lastLook >= DOUBAO_COMPOSER_SETTLE_MS) {
+    if (now() - enterAt >= composerSettleMs && now() - lastLook >= composerSettleMs) {
       lastLook = now();
       const screen = await captureDoubaoScreen(pty);
       if (screen && doubaoComposerState(screen) === 'empty'
@@ -439,6 +443,37 @@ export function parseDoubaoModelListJson(stdout: string): string[] | null {
     values.push(candidate);
   }
   return values.length > 0 ? values : null;
+}
+
+/** Preserve names separately from the ID-only launch contract. Conflicting
+ * labels for one ID remain unlabeled rather than guessing its identity. */
+export function parseDoubaoModelCapabilitiesJson(stdout: string): DebugModelCapabilities[] | null {
+  const values = parseDoubaoModelListJson(stdout);
+  if (!values) return null;
+  const entries = JSON.parse(stdout).result.models as unknown[];
+  // Rejected name-only rows still carry ambiguity evidence. Do not migrate
+  // display names from an incomplete ID catalog; exact launch values remain.
+  const nameAliasesComplete = entries.every(entry => {
+    if (!entry || typeof entry !== 'object') return true;
+    const { id, name } = entry as { id?: unknown; name?: unknown };
+    return typeof name !== 'string' || !name.trim() || typeof id === 'string' && !!id.trim();
+  });
+  const namesByValue = new Map<string, Set<string>>();
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object') continue;
+    const { id, name } = entry as { id?: unknown; name?: unknown };
+    if (typeof name !== 'string' || !name.trim()) continue;
+    const value = typeof id === 'string' && id.trim() ? id.trim() : name.trim();
+    const names = namesByValue.get(value) ?? new Set<string>();
+    names.add(name.trim());
+    namesByValue.set(value, names);
+  }
+  return values.map(slug => {
+    const names = [...(namesByValue.get(slug) ?? [])];
+    return { slug, serviceTiers: [],
+      ...(!nameAliasesComplete ? { nameAliasesComplete: false } : {}),
+      ...(names.length === 1 ? { displayName: names[0]! } : names.length > 1 ? { aliases: names } : {}) };
+  });
 }
 
 function execDoubaoProbe(
@@ -640,7 +675,7 @@ export function createDoubaoAdapter(pathOverride?: string, deps: {
       return doubaoSessionExists(cliSessionId);
     },
 
-    async writeInput(pty: PtyHandle, content: string) {
+    async writeInput(pty: PtyHandle, content: string, context) {
       const current = launch;
       const launchCapture = current.capture;
       const submittedContent = launchCapture
@@ -686,28 +721,72 @@ export function createDoubaoAdapter(pathOverride?: string, deps: {
       // content (large pastes collapse to `[Pasted text #n +N lines]` and are
       // expanded verbatim on submit); only the following Enter submits.
       // Per-line send-keys would turn each embedded newline into Enter.
-      if (pty.pasteText && pty.sendSpecialKeys) {
-        if (pty.pasteText(submittedContent) === false) {
-          // Never follow an unconfirmed paste with Enter. An empty composer
-          // proves nothing landed; anything else may be a partial draft.
-          const screen = await captureDoubaoScreen(pty);
-          return screen && doubaoComposerState(screen) === 'empty'
-            ? { submitted: false, failureReason: DOUBAO_PASTE_NOT_DELIVERED }
-            : { submitted: false, recheck: receipt };
+      const initialScreen = await captureDoubaoScreen(pty);
+      if (current !== launch || context?.submitGuard?.current() === false) return { submitted: false, recheck: receipt };
+      context?.submitGuard?.beforeWrite?.();
+      if (!initialScreen || doubaoComposerState(initialScreen) !== 'empty') {
+        return { submitted: false, failureReason: 'Doubao input box is not confirmed empty; no paste or Enter was sent.' };
+      }
+      // Doubao's native key parser inserts printable text synchronously; LF is
+      // Ctrl+J (newline) and Ctrl+S submits even after a trailing backslash.
+      // One literal write avoids both the clipboard probe and a delayed Enter
+      // taking over a human's replacement draft. Control-bearing text must not
+      // be interpreted as terminal keys; retain the safe paste path for it.
+      const literalContent = submittedContent.replace(/\r\n?/g, '\n');
+      if (!/[\x00-\x09\x0b-\x1f\x7f-\x9f]/.test(literalContent)) {
+        const input = `${literalContent}\x13`;
+        const sent = pty.sendUnbracketedText ? pty.sendUnbracketedText(input)
+          : pty.sendText ? pty.sendText(input) : pty.write(input);
+        if (sent === false) return { submitted: false, recheck: receipt };
+        return awaitDoubaoSubmitReceipt(pty, receipt, {
+          budgetMs: launchCapture ? DOUBAO_SUBMIT_CAPTURE_BUDGET_MS : DOUBAO_SUBMIT_RECEIPT_BUDGET_MS,
+          ...deps.submitClock,
+        });
+      }
+      const paste = pty.pasteText && pty.sendSpecialKeys
+        ? () => pty.pasteText!(submittedContent)
+        : () => pty.write(wrapBracketedPaste(submittedContent));
+      if (paste() === false) {
+        // Never follow an unconfirmed paste with Enter. An empty composer
+        // proves nothing landed; anything else may be a partial draft.
+        const screen = await captureDoubaoScreen(pty);
+        return screen && doubaoComposerState(screen) === 'empty'
+          ? { submitted: false, failureReason: DOUBAO_PASTE_NOT_DELIVERED }
+          : { submitted: false, recheck: receipt };
+      }
+      // 2.37 probes clipboard images asynchronously even for text. Enter while
+      // pendingPaste is true is dropped. Its draft render is the readiness
+      // receipt; wait for it rather than retrying Enter after an ambiguous send.
+      const pasteNow = deps.submitClock?.now ?? Date.now;
+      const pasteSleep = deps.submitClock?.sleep ?? delay;
+      const pasteDeadline = pasteNow() + DOUBAO_PASTE_READY_BUDGET_MS;
+      for (;;) {
+        const hit = receipt();
+        if (hit && typeof hit === 'object' && hit.submitted) return hit;
+        if (current !== launch || context?.submitGuard?.current() === false) return { submitted: false, recheck: receipt };
+        const screen = await captureDoubaoScreen(pty);
+        if (current !== launch || context?.submitGuard?.current() === false) return { submitted: false, recheck: receipt };
+        if (screen && doubaoComposerMatchesPaste(screen, submittedContent)) {
+          const accepted = receipt();
+          if (accepted && typeof accepted === 'object' && accepted.submitted) return accepted;
+          const sent = pty.pasteText && pty.sendSpecialKeys ? pty.sendSpecialKeys('Enter') : pty.write('\r');
+          if (sent === false) return { submitted: false, recheck: receipt };
+          break;
         }
-        await delay(300);
-        if (pty.sendSpecialKeys('Enter') === false) return { submitted: false, recheck: receipt };
-      } else {
-        if (pty.write(wrapBracketedPaste(submittedContent)) === false) return { submitted: false, recheck: receipt };
-        await delay(1000);
-        if (pty.write('\r') === false) return { submitted: false, recheck: receipt };
+        if ((screen && doubaoComposerState(screen) === 'draft') || pasteNow() >= pasteDeadline) {
+          return { submitted: false, recheck: receipt };
+        }
+        await pasteSleep(DOUBAO_SUBMIT_CAPTURE_INTERVAL_MS);
       }
       // assignment.md is appended once doubao sends the turn (later on a cold
       // service start, see DOUBAO_SUBMIT_CAPTURE_BUDGET_MS). A capture miss
       // stays armed for the next input instead of costing the session its
       // resume id; a miss is "unverified" unless the draft is visibly stuck.
+      const budgetMs = launchCapture
+        ? DOUBAO_SUBMIT_CAPTURE_BUDGET_MS
+        : (parseTestMsEnv('BOTMUX_TEST_DOUBAO_SUBMIT_RECEIPT_BUDGET_MS') ?? DOUBAO_SUBMIT_RECEIPT_BUDGET_MS);
       return awaitDoubaoSubmitReceipt(pty, receipt, {
-        budgetMs: launchCapture ? DOUBAO_SUBMIT_CAPTURE_BUDGET_MS : DOUBAO_SUBMIT_RECEIPT_BUDGET_MS,
+        budgetMs,
         ...deps.submitClock,
       });
     },
@@ -736,6 +815,12 @@ export function createDoubaoAdapter(pathOverride?: string, deps: {
     modelChoices: CLI_MODEL_CHOICES['doubao'],
 
     async detectModels(options) {
+      return (await detectModelCapabilities(options))?.map(entry => entry.slug) ?? null;
+    },
+    detectModelCapabilities,
+  };
+
+  async function detectModelCapabilities(options?: { env?: NodeJS.ProcessEnv }): Promise<DebugModelCapabilities[] | null> {
       // Doubao CLI 2.37.1+ adds read-only `doubao model list --json`
       // (`result.models[].id` / `.name`) and localizes its invalid `--model`
       // diagnostic into Chinese, so the legacy English error probe resolves
@@ -766,13 +851,13 @@ export function createDoubaoAdapter(pathOverride?: string, deps: {
         if (isDoubaoVersionAtLeast(version, DOUBAO_MODEL_LIST_MIN_VERSION)) {
           const listRes = await execDoubaoProbe(bin, ['model', 'list', '--json'], env, probeTimeout, 1024 * 1024);
           if (listRes.err) return null;
-          return parseDoubaoModelListJson(listRes.stdout);
+          return parseDoubaoModelCapabilitiesJson(listRes.stdout);
         }
         const probeRes = await execDoubaoProbe(bin, ['--model', '__botmux_model_probe__', '-p', 'probe'], env, probeTimeout);
-        return parseDoubaoAvailableModels(`${probeRes.stdout}\n${probeRes.stderr}`);
+        return parseDoubaoAvailableModels(`${probeRes.stdout}\n${probeRes.stderr}`)
+          ?.map(slug => ({ slug, serviceTiers: [] })) ?? null;
       } catch {
         return null;
       }
-    },
-  };
+  }
 }

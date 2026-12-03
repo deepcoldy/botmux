@@ -14,16 +14,17 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
   return { Client: FakeClient };
 });
 
+import * as registry from '../src/bot-registry.js';
+import * as store from '../src/services/grant-store.js';
+import * as grantStateStore from '../src/services/grant-state-store.js';
+
 let configPath: string;
 let dataDir: string;
 let backend: 'bots-json' | 'sqlite';
-let grantStateStore: typeof import('../src/services/grant-state-store.js');
 
 async function freshModules() {
-  vi.resetModules();
-  const registry = await import('../src/bot-registry.js');
-  const store = await import('../src/services/grant-store.js');
-  grantStateStore = await import('../src/services/grant-state-store.js');
+  grantStateStore.__resetGrantStateForTest();
+  registry.__testOnly_resetBotRegistry();
   registry.loadBotConfigs().forEach(c => registry.registerBot(c));
   if (backend === 'sqlite') await grantStateStore.initGrantStateForDaemon({ larkAppId: 'a1', dataDir });
   return { registry, store };
@@ -44,13 +45,20 @@ function readGrants(): any {
 }
 
 beforeEach(() => {
+  grantStateStore.__resetGrantStateForTest();
+  registry.__testOnly_resetBotRegistry();
   const dir = mkdtempSync(join(tmpdir(), 'botmux-grant-store-'));
   configPath = join(dir, 'bots.json');
   dataDir = dir;
-  process.env.BOTS_CONFIG = configPath;
-  process.env.SESSION_DATA_DIR = dir; // isolate allowedUsers sidecar (revokeGrant writes it) + grants.sqlite
+  vi.stubEnv('BOTS_CONFIG', configPath);
+  vi.stubEnv('SESSION_DATA_DIR', dir); // isolate allowedUsers sidecar (revokeGrant writes it) + grants.sqlite
 });
-afterEach(() => { delete process.env.BOTS_CONFIG; delete process.env.SESSION_DATA_DIR; vi.restoreAllMocks(); });
+afterEach(() => {
+  grantStateStore.__resetGrantStateForTest();
+  registry.__testOnly_resetBotRegistry();
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+});
 
 describe.each(['bots-json', 'sqlite'] as const)('grant-store [%s]', (kind) => {
   beforeEach(() => { backend = kind; });
@@ -71,6 +79,50 @@ describe.each(['bots-json', 'sqlite'] as const)('grant-store [%s]', (kind) => {
     expect(readGrants().globalGrants).toEqual(['ou_existing_global']);
     // idempotent
     expect(await store.addChatGrant('a1', 'oc_1', 'ou_guest')).toEqual({ ok: true, created: false });
+  });
+
+  it('reads an expired exact chat grant as inactive without removing the manageable grant', async () => {
+    const now = Date.now();
+    writeConfig({
+      chatGrants: {
+        oc_1: ['ou_expired', 'ou_boundary', 'ou_future', 'ou_permanent'],
+        oc_other: ['ou_expired'],
+      },
+      globalGrants: ['ou_expired'],
+      quotaState: { 'chat:oc_1:ou_expired': { limit: 3, used: 1 } },
+      grantExpiryState: {
+        'chat:oc_1:ou_expired': { expiresAt: now - 1 },
+        'chat:oc_1:ou_boundary': { expiresAt: now },
+        'chat:oc_1:ou_future': { expiresAt: now + 60_000 },
+        'global:ou_permanent': { expiresAt: now - 1 },
+      },
+    });
+    const { store } = await freshModules();
+    const { applyExactChatGrantRequest } = await import('../src/services/exact-chat-grant.js');
+    const stored = readGrants();
+    const read = (chatId: string, subjectOpenIds: string[]) => applyExactChatGrantRequest({
+      operation: 'readback', receiverLarkAppId: 'a1', chatId, subjectOpenIds,
+    });
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    const result = await read('oc_1', ['ou_expired', 'ou_boundary', 'ou_future', 'ou_permanent', 'ou_absent']);
+    clock.mockRestore();
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error(result.error);
+    expect(result.subjects.map(row => [row.subjectOpenId, row.chatGrantActive, row.grantsTalk])).toEqual([
+      ['ou_expired', false, false], ['ou_boundary', false, false],
+      ['ou_future', true, true], ['ou_permanent', true, true], ['ou_absent', false, false],
+    ]);
+    expect(result.grantsTalk).toBe(false);
+    expect(result.subjects.every(row => !row.changed && !row.grantsOperate)).toBe(true);
+    expect(await read('oc_other', ['ou_expired'])).toMatchObject({ grantsTalk: true });
+    expect(await read('oc_1', ['ou_expired'])).toMatchObject({ grantsTalk: false });
+    expect(readGrants()).toEqual(stored);
+    expect(await store.addChatGrant('a1', 'oc_1', 'ou_boundary', undefined, now + 60_000)).toMatchObject({ ok: true });
+    expect(await read('oc_1', ['ou_boundary'])).toMatchObject({ grantsTalk: true });
+    expect(await applyExactChatGrantRequest({
+      operation: 'revoke', receiverLarkAppId: 'a1', chatId: 'oc_1', subjectOpenIds: ['ou_expired'],
+    })).toMatchObject({ ok: true, subjects: [{ changed: true }] });
+    expect(readGrants().chatGrants.oc_other).toEqual(['ou_expired']);
   });
 
   it('revokeGrant refuses to empty resolvedAllowedUsers (would_open_bot)', async () => {

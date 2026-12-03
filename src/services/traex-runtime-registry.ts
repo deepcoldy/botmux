@@ -97,6 +97,12 @@ interface TraexRuntimeRegistryFile {
 export interface TraexStartRequest {
   occupantId: string;
   comboKey: string;
+  /** Snapshot rows independently verified by the gate as differing ONLY in
+   * installation JSON whitespace. Transient admission proof, not persisted
+   * identity; never supplied by an unverified process/IPC observation.
+   * `isCurrent` is evaluated inside the registry lock and may re-hash bytes
+   * (stat stamps alone cannot detect a same-size rewrite on coarse clocks). */
+  formatCompatibleSnapshots?: readonly { occupantId: string; comboKey: string; snapshotDir: string; isCurrent: () => boolean | Promise<boolean> }[];
   installSignature?: string;
   /** Private snapshot directory this runtime execs from, when one is used.
    *  Recorded at `starting` so a daemon crash before `markRunning` can still be
@@ -629,16 +635,44 @@ function pruneDead(
   return { occupants: kept, pruned };
 }
 
-function blockersFor(occupants: readonly TraexRuntimeOccupant[], requestedComboKey: string): TraexRuntimeBlocker[] {
-  return occupants
-    .filter((occupant) => !contentCompatible(occupant.comboKey, requestedComboKey))
-    .map((occupant) => ({
+async function blockersFor(
+  occupants: readonly TraexRuntimeOccupant[],
+  requestedComboKey: string,
+  formatCompatibleSnapshots: NonNullable<TraexStartRequest['formatCompatibleSnapshots']> = [],
+): Promise<TraexRuntimeBlocker[]> {
+  const blockers: TraexRuntimeBlocker[] = [];
+  for (const occupant of occupants) {
+    if (contentCompatible(occupant.comboKey, requestedComboKey)) continue;
+    let formatExempt = false;
+    if (requestedComboKey.length > 0 && occupant.comboKey.length > 0) {
+      for (const proof of formatCompatibleSnapshots) {
+        if (proof.occupantId !== occupant.occupantId
+          || proof.comboKey !== occupant.comboKey
+          || proof.snapshotDir !== occupant.snapshotDir) continue;
+        // Evaluated inside the registry critical section; the gate's check
+        // re-hashes bytes so a coarse-timestamp stamp collision cannot exempt
+        // a rewritten snapshot. A rejecting check fails closed.
+        try {
+          if (await proof.isCurrent()) {
+            formatExempt = true;
+            break;
+          }
+        } catch {
+          formatExempt = false;
+          break;
+        }
+      }
+    }
+    if (formatExempt) continue;
+    blockers.push({
       occupantId: occupant.occupantId,
       comboKey: occupant.comboKey,
       phase: occupant.phase,
       fixedPath: occupant.fixedPath === true,
       ...(occupant.cliPid !== undefined ? { pid: occupant.cliPid } : {}),
-    }));
+    });
+  }
+  return blockers;
 }
 
 /**
@@ -731,7 +765,9 @@ export async function acquireTraexRuntimeStart(
         // `force` registers occupancy without asserting content compatibility.
         // Used only for runtimes this worker did not start (adopt/reattach/...),
         // which must still make an incompatible start wait.
-        const blockers = request.force === true ? [] : blockersFor(remaining, effectiveComboKey);
+        const blockers = request.force === true
+          ? []
+          : await blockersFor(remaining, effectiveComboKey, request.formatCompatibleSnapshots);
         if (blockers.length > 0) {
           try {
             writeLegacyMirror(domain, remaining, seed.legacyOccupantIds);
