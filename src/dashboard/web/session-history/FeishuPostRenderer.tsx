@@ -1,7 +1,7 @@
 import type React from 'react';
 import { useState } from 'react';
 import { copyText } from '../clipboard.js';
-import { t } from '../ui.js';
+import { t, ui } from '../ui.js';
 import { renderFeishuMarkdownHtml } from './markdown.js';
 import {
   FeishuAudioPlayer,
@@ -63,6 +63,15 @@ export interface FeishuPostRendererProps {
   mentions?: readonly HistoryMention[];
   onOpenLightbox?: (img: LightboxImage) => void;
   onOpenMergeForward?: (messageId: string, title?: string) => void;
+}
+
+function agendaTime(label: string, ms?: number): React.JSX.Element | null {
+  if (ms === undefined) return null;
+  const date = new Date(ms);
+  const text = date.toLocaleString(ui.locale, {
+    year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', timeZoneName: 'short',
+  });
+  return <div>{label} <time dateTime={date.toISOString()}>{text}</time></div>;
 }
 
 function renderPart(
@@ -216,6 +225,18 @@ function renderPart(
         <div key={key} className="fh-share-chip">
           <span className="fh-share-kind">{t('sessions.history.shareUser')}</span>
           <span className="fh-share-name">{part.name || part.userId || t('sessions.history.shareUser')}</span>
+        </div>
+      );
+    case 'calendar':
+    case 'task':
+      return (
+        <div key={key} className="fh-agenda">
+          <div className="fh-share-kind">{part.type === 'calendar' ? t('sessions.history.calendar') : t('sessions.history.task')}</div>
+          {part.summary && <strong>{part.summary}</strong>}
+          {part.type === 'calendar' ? <>
+            {agendaTime(t('sessions.history.eventStart'), part.startMs)}
+            {agendaTime(t('sessions.history.eventEnd'), part.endMs)}
+          </> : agendaTime(t('sessions.history.taskDue'), part.dueMs)}
         </div>
       );
     case 'system':
