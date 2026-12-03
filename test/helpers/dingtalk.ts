@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
@@ -19,7 +19,9 @@ export function dingtalkMessage(overrides: Record<string, unknown> = {}): Record
   };
 }
 export function dingtalkTemp() {
-  const directory = mkdtempSync(join(tmpdir(), 'dingtalk-test-'));
+  // Test fences may shorten TMPDIR through a user-owned symlink. Production
+  // private configuration correctly rejects such ancestors; use the real path.
+  const directory = realpathSync(mkdtempSync(join(tmpdir(), 'dingtalk-test-')));
   return { directory, file: join(directory, 'state.json'), cleanup: () => rmSync(directory, { recursive: true, force: true }) };
 }
 export function deferred<T>() {

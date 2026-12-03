@@ -72,7 +72,7 @@ import { lookupTurnResultRequest } from './turn-result-routes.js';
 import { normalizeCalendarBinding, normalizeCalendarDayType, listWorkCalendars, previewTaskCalendar } from '../services/work-calendar.js';
 import { resolveWorkspace } from './workspace-metadata.js';
 // src/core/dashboard-ipc-server.ts
-import { canOperate, canTalk } from '../im/lark/event-dispatcher.js';
+import { canOperate, canTalk, shouldSilenceSubstituteHistoryMessage } from '../im/lark/event-dispatcher.js';
 import { resolveRunAs } from './run-as.js';
 import {
   DASHBOARD_SCHEDULE_CREATOR_HEADER,
@@ -372,7 +372,7 @@ import {
   updateTaskWithOptionalPrecondition,
   type SchedulePreconditionMutation,
 } from './schedule-precondition-config.js';
-import { listActiveSessions, findActiveBySessionId, currentCaptureIdentity, closeSession, closeSessionForBackgroundCleanup, getActiveSessionsRegistry, transferSession, deliverWriteLinkCardToOwners, forkWorker, suspendWorker, suspendWorkerAsync, killWorker, requestSessionRestart, isSessionRestartInFlight, getDaemonSessionUsageSnapshot, getDaemonReplyCardUsageSnapshot, getDaemonReplyCardRenderSnapshot, sessionSupportsWebTerminal, sendWorkerSessionInput, interruptExactWorkerTurn, isSessionTransferring, mojoCloseResidualForRow, getDaemonBootId, CARD_POSTING_SENTINEL, ensureReadonlyTaskContinuationAttached, isSessionEffortChangeInFlight, scheduleActiveRuntimePatch, updateHandoffLiveCard, isSessionLifecycleInFlight, hasPendingOrdinaryImDelivery, manualSuspendWaits, queueManualSuspend, identityStorageModelForDaemonSession, identityDecisionConflict, identityModelRefusalReason, dshRuntimeForSession, resumeProbeEnvForSession } from './worker-pool.js';
+import { listActiveSessions, findActiveBySessionId, currentCaptureIdentity, closeSession, closeSessionForBackgroundCleanup, getActiveSessionsRegistry, transferSession, deliverWriteLinkCardToOwners, forkWorker, suspendWorker, suspendWorkerAsync, killWorker, requestSessionRestart, isSessionRestartInFlight, getDaemonSessionUsageSnapshot, getDaemonReplyCardUsageSnapshot, getDaemonReplyCardRenderSnapshot, sessionSupportsWebTerminal, sendWorkerSessionInput, interruptExactWorkerTurn, isSessionTransferring, mojoCloseResidualForRow, getDaemonBootId, CARD_POSTING_SENTINEL, ensureReadonlyTaskContinuationAttached, isSessionEffortChangeInFlight, scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, updateHandoffLiveCard, isSessionLifecycleInFlight, hasPendingOrdinaryImDelivery, manualSuspendWaits, queueManualSuspend, identityStorageModelForDaemonSession, identityDecisionConflict, identityModelRefusalReason, dshRuntimeForSession, resumeProbeEnvForSession } from './worker-pool.js';
 import { sameMergedTurnGroup } from './turn-absorption-state.js';
 import {
   awaitReadonlyTaskContinuationUser,
@@ -510,7 +510,7 @@ import {
   type DocSubscription,
 } from '../services/doc-subs-store.js';
 import { fetchDocTitle, resolveDocFile, unsubscribeDocFile } from '../im/lark/doc-comment.js';
-import { isValidRoleChatId, resolveRole, resolveRoleFile, writeRoleFile, deleteRoleFile, readRoleInjectMode, writeRoleInjectMode, deleteRoleMeta, readRoleDispatchCompletionEnabled, writeRoleDispatchCompletionEnabled, readRoleReplyPrivately, writeRoleReplyPrivately, readRolePrivateReplyNotice, writeRolePrivateReplyNotice, type RoleInjectMode } from './role-resolver.js';
+import { isValidRoleChatId, isRoleCompositionMode, resolveRole, resolveRoleFile, readRoleFileStrict, writeRoleFile, writeRoleComposition, RoleContentRequiredError, deleteRoleFile, readRoleInjectMode, writeRoleInjectMode, deleteRoleMeta, readRoleDispatchCompletionEnabled, writeRoleDispatchCompletionEnabled, readRoleReplyPrivately, writeRoleReplyPrivately, readRolePrivateReplyNotice, writeRolePrivateReplyNotice, type RoleInjectMode } from './role-resolver.js';
 import {
   deleteRoleProfileEntry,
   deleteRoleProfileIfEmpty,
@@ -533,6 +533,7 @@ import {
   type HeadlessSessionRecord,
 } from '../services/headless-session-store.js';
 import { resolveCliSelection, selectionKeyForBot } from '../setup/cli-selection.js';
+import { authorizeClaudeModelWrite } from '../services/claude-replace-policy.js';
 import { type CliAvailabilityProbe } from '../setup/cli-availability.js';
 import { agentSaveProbePlan, probeAgentSaveAvailability, resolveAgentSaveSelection, AgentSaveProbeError } from '../dashboard/agent-save-probe.js';
 import { resolveBotCodexRpcInput } from '../services/codex-rpc-input-policy.js';
@@ -771,7 +772,6 @@ import {
 } from './detached-scheduled-identity.js';
 import { noteSenderUnionId } from './platform-credential-source.js';
 import { larkToolBindingPath, readLarkToolBinding } from './lark-tool-binding.js';
-import { ProtectedResultStore } from '../services/protected-result-store.js';
 import { sessionAuthRequests } from './session-auth-requests.js';
 import { chooseTurnSpeaker, governedSpeakers } from './turn-speakers.js';
 import { resolveUserToken } from '../utils/user-token.js';
@@ -5605,24 +5605,6 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   let bot: ReturnType<typeof getBot>['config'];
   try { bot = getBot(targetLarkAppId!).config; }
   catch { return jsonRes(res, 403, { ok: false, error: 'lark_tool_session_unavailable' }); }
-  // Re-evaluate after credential resolution too: operator edits and protected
-  // deliveries may land while a grant/token request is awaiting a provider.
-  const protectedCredentialRefusal = (): string | undefined => {
-    try {
-      const live = getBot(targetLarkAppId!).config;
-      return live.protectedResults === true || ds?.session.protectedResults === true
-        || detachedScheduled?.session.protectedResults === true
-        || new ProtectedResultStore(config.session.dataDir).sessionHasProtection(live.larkAppId, params.sessionId)
-        ? 'protected_result_credential_export_denied' : undefined;
-    } catch { return 'protected_result_policy_unavailable'; }
-  };
-  const refuseProtectedCredential = (): boolean => {
-    const error = protectedCredentialRefusal();
-    if (!error) return false;
-    jsonRes(res, error === 'protected_result_policy_unavailable' ? 503 : 403, { ok: false, error });
-    return true;
-  };
-  if (refuseProtectedCredential()) return;
   if (body.policyOnly === true) return jsonRes(res, 200, { ok: true, policyOnly: true });
   // Per-person auth is on but lark-user is not among its capabilities: the machine's own lark-cli login serves `--as user`.
   if (body.mode === 'user' && larkUserNative(bot.triggerUserAuth)) {
@@ -5678,11 +5660,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
           || !boundLarkToolRequest(req, params.sessionId, targetLarkAppId, live)) {
           return jsonRes(res, 409, { ok: false, error: 'lark_tool_machine_policy_changed' });
         }
-        if (liveBackground?.session.protectedResults === true || liveBackground?.ds?.session.protectedResults === true) {
-          return jsonRes(res, 403, { ok: false, error: 'protected_result_credential_export_denied' });
-        }
       } catch { return jsonRes(res, 409, { ok: false, error: 'lark_tool_machine_policy_changed' }); }
-      if (refuseProtectedCredential()) return;
       return jsonRes(res, 200, { ok: true, ...identity, mode: 'user', issuer: 'machine', credentialType: 'user_access_token' });
     }
     return jsonRes(res, 200, { ok: true, appId: bot.larkAppId, mode: 'user', native: true });
@@ -5735,7 +5713,6 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     if (!stillValidSession || !boundLarkToolRequest(req, params.sessionId, bot.larkAppId)) {
       return jsonRes(res, 403, { ok: false, error: 'lark_tool_session_unavailable' });
     }
-    if (refuseProtectedCredential()) return;
     return jsonRes(res, 200, {
       ok: true, appId: bot.larkAppId, mode: 'bot', credentialType: 'tenant_access_token', credential: token,
     });
@@ -6017,7 +5994,6 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   if (!resolved.ok) return jsonRes(res, 403, { ok: false, error: delegated
     ? `The original user's authorization for ${bot.larkAppId} is missing. Run botmux auth request --scope "<required scopes>" --json and send the link to that human, then retry with --as user. Do not ask the dispatch bot to authorize.`
     : `Application ${bot.larkAppId} needs this user's authorization. Run ${asPrefix}botmux auth request --scope "<required scopes>" --json${asPrefix ? ` and ${asPrefix}botmux auth wait` : ', or send /login in this conversation'}, then retry with --as user.` });
-  if (refuseProtectedCredential()) return;
   auditOwnerFallback('granted');
   return jsonRes(res, 200, {
     ok: true, appId: resolved.appId, mode: 'user', credentialType: 'user_access_token', credential: resolved.credential,
@@ -7185,12 +7161,27 @@ ipcRoute('POST', '/api/sessions/:sessionId/dispatch-tree', async (req, res, para
   if (!ds) return jsonRes(res, 404, { ok: false, error: 'session_not_active' });
   if (ds.larkAppId !== cachedLarkAppId) return jsonRes(res, 403, { ok: false, error: 'session_bot_mismatch' });
   if (sessionTransportDisabled(ds)) return jsonRes(res, 409, { ok: false, error: 'no_feishu_transport' });
+  // `botmux dispatch tree --json` and `--root` opt into the structured tree.
+  // Existing callers omit it and see byte-identical responses.
+  const includeTree = body?.includeTree === true;
+  const requirement = taskTreeRequirement(body);
   // Default-off feature gate (3.2(c)): when off, behave exactly as the
   // pre-card build — no entry label write, no card record file, no post/patch.
+  // A JSON view is a read: it may build the same tree without any card write.
   if (!isDispatchTaskTreeCardEnabled()) {
-    return jsonRes(res, 200, { ok: true, enabled: false, hint: DISPATCH_TASK_TREE_DISABLED_HINT, text: '', messageId: null, posted: false, nodes: 0 });
+    if (!includeTree) {
+      return jsonRes(res, 200, { ok: true, enabled: false, hint: DISPATCH_TASK_TREE_DISABLED_HINT, text: '', messageId: null, posted: false, nodes: 0 });
+    }
+    try {
+      const result = await dispatchTaskTreeCards.read(taskTreeOrchestrator(ds), requirement ? { requirement } : {});
+      return jsonRes(res, 200, {
+        ok: true, enabled: false, hint: DISPATCH_TASK_TREE_DISABLED_HINT,
+        text: result.text, messageId: null, posted: false, nodes: result.tree.nodes.length, tree: result.tree,
+      });
+    } catch (error) {
+      return jsonRes(res, 502, { ok: false, error: ipcErrorText(error) });
+    }
   }
-  const requirement = taskTreeRequirement(body);
   try {
     const dispatchRoot = typeof body?.dispatchRoot === 'string' ? body.dispatchRoot : '';
     if (dispatchRoot && (body?.kind === 'review' || body?.kind === 'task')) {
@@ -7201,7 +7192,11 @@ ipcRoute('POST', '/api/sessions/:sessionId/dispatch-tree', async (req, res, para
       });
     }
     const result = await dispatchTaskTreeCards.refresh(taskTreeOrchestrator(ds), requirement ? { requirement } : {});
-    return jsonRes(res, 200, { ok: true, enabled: true, text: result.text, messageId: result.messageId ?? null, posted: result.posted, nodes: result.tree.nodes.length });
+    return jsonRes(res, 200, {
+      ok: true, enabled: true, text: result.text, messageId: result.messageId ?? null,
+      posted: result.posted, nodes: result.tree.nodes.length,
+      ...(includeTree ? { tree: result.tree } : {}),
+    });
   } catch (error) {
     return jsonRes(res, 502, { ok: false, error: ipcErrorText(error) });
   }
@@ -9522,6 +9517,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/rename', async (req, res, params) => 
   const source = normalizeSessionTitleSource(body.source, 'dashboard');
   const updated = updateSessionTitle(session, title, source);
   if (!updated.ok) return jsonRes(res, 400, { ok: false, error: updated.error });
+  if (active) scheduleStreamingCardTitlePatch(active);
   const localSourceMetadata = isCoreOnlyProcess() && typeof req.headers[EXPECTED_CORE_BOOT_HEADER] === 'string';
   const agentSync = active && !localSourceMetadata
     ? requestAgentSessionRename(active, updated.title)
@@ -9725,9 +9721,10 @@ ipcRoute('POST', '/api/sessions/:sessionId/resume', async (req, res, params) => 
   // fresh CLI, so say so instead of claiming the old history is back.
   const notice = resumeSuccessMessage(
     result, cliName, loc, dshRuntimeForSession(ds), resumeProbeEnvForSession(ds, botCfg), getSessionWorkingDir(ds),
+    botCfg?.suppressResumeSuccessNotice,
   );
   const postResumeNotice = async (): Promise<void> => {
-    if (!ds.larkAppId) return;
+    if (!notice || !ds.larkAppId) return;
     if (!sessionTransportDisabled(ds)) {
       if (ds.scope === 'chat' && ds.chatId) {
         await getChatMode(ds.larkAppId, ds.chatId, { forceRefresh: true })
@@ -11898,14 +11895,13 @@ ipcRoute('DELETE', '/api/oncall/:chatId', requireBoundBot(async (_req, res, p) =
 // ─── Role management (dashboard) ───────────────────────────────────────────
 // POST   /api/roles/batch   body: {chatIds: string[]} → role snapshots
 // GET    /api/roles/:chatId  → role, injection, and dispatch-completion settings
-// PUT    /api/roles/:chatId  body: {content?, injectMode?, dispatchCompletionEnabled?}
+// PUT    /api/roles/:chatId  body: {content?, compositionMode?, injectMode?, dispatchCompletionEnabled?}
 // DELETE /api/roles/:chatId  → remove role file and metadata
 
 const MAX_ROLE_BATCH_CHAT_IDS = 1_000;
 
-function dashboardRolePayload(larkAppId: string, chatId: string): Record<string, unknown> {
-  const content = resolveRoleFile(larkAppId, chatId);
-  const effective = resolveRole(larkAppId, chatId);
+function dashboardRolePayload(larkAppId: string, chatId: string, content = resolveRoleFile(larkAppId, chatId)): Record<string, unknown> {
+  const effective = resolveRole(larkAppId, chatId, content);
   return {
     chatId,
     content,
@@ -11915,6 +11911,8 @@ function dashboardRolePayload(larkAppId: string, chatId: string): Record<string,
     dispatchCompletionEnabled: readRoleDispatchCompletionEnabled(larkAppId, chatId),
     replyPrivately: readRoleReplyPrivately(larkAppId, chatId),
     privateReplyNotice: readRolePrivateReplyNotice(larkAppId, chatId),
+    compositionMode: effective.compositionMode,
+    effectiveTruncated: effective.effectiveTruncated,
     effectiveContent: effective.content,
     effectiveSource: effective.source,
     effectiveByteLength: effective.content ? Buffer.byteLength(effective.content, 'utf-8') : 0,
@@ -11938,12 +11936,14 @@ ipcRoute('POST', '/api/roles/batch', requireBoundBot(async (req, res) => {
 
 ipcRoute('GET', '/api/roles/:chatId', requireBoundBot(async (_req, res, p) => {
   if (!isValidRoleChatId(p.chatId)) return jsonRes(res, 400, { ok: false, error: 'invalid_chat_id' });
-  jsonRes(res, 200, dashboardRolePayload(cachedLarkAppId, p.chatId));
+  const role = readRoleFileStrict(cachedLarkAppId, p.chatId);
+  if (role.kind === 'read-error') return jsonRes(res, 500, { ok: false, error: 'role_read_failed' });
+  jsonRes(res, 200, dashboardRolePayload(cachedLarkAppId, p.chatId, role.kind === 'readable' ? role.content : null));
 }));
 
 ipcRoute('PUT', '/api/roles/:chatId', requireBoundBot(async (req, res, p) => {
   if (!isValidRoleChatId(p.chatId)) return jsonRes(res, 400, { ok: false, error: 'invalid_chat_id' });
-  const body = await readJsonBodyOrBadJson<{ content?: unknown; injectMode?: unknown; dispatchCompletionEnabled?: unknown; replyPrivately?: unknown; privateReplyNotice?: unknown }>(req, res);
+  const body = await readJsonBodyOrBadJson<{ content?: unknown; compositionMode?: unknown; injectMode?: unknown; dispatchCompletionEnabled?: unknown; replyPrivately?: unknown; privateReplyNotice?: unknown }>(req, res);
   if (body === BAD_JSON) return;
   // injectMode is a per-chat setting that can be updated on its own (no content)
   // — e.g. toggling "inject once" for a chat whose effective role is the team
@@ -11960,17 +11960,26 @@ ipcRoute('PUT', '/api/roles/:chatId', requireBoundBot(async (req, res, p) => {
     && (typeof body.privateReplyNotice !== 'string' || body.privateReplyNotice.length > 500)) {
     return jsonRes(res, 400, { ok: false, error: 'invalid_private_reply_notice' });
   }
+  const { compositionMode } = body;
+  if (compositionMode !== undefined && !isRoleCompositionMode(compositionMode)) {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_composition_mode' });
+  }
   const hasContentField = typeof body.content === 'string';
+  if (compositionMode !== undefined && body.content !== undefined && !hasContentField) {
+    return jsonRes(res, 400, { ok: false, error: 'content_required' });
+  }
   const content = hasContentField ? (body.content as string).trim() : '';
-  if (!hasContentField && injectMode === undefined && dispatchCompletionEnabled === undefined
+  if (compositionMode === undefined && !hasContentField && injectMode === undefined && dispatchCompletionEnabled === undefined
     && body.replyPrivately === undefined && body.privateReplyNotice === undefined) {
     return jsonRes(res, 400, { ok: false, error: 'role_setting_required' });
   }
   if (hasContentField && !content) return jsonRes(res, 400, { ok: false, error: 'content_required' });
   try {
+    // 显式切换先校验并提交角色，设置各自从最新侧车读取。
+    if (compositionMode !== undefined) writeRoleComposition(cachedLarkAppId, p.chatId, compositionMode, hasContentField ? content : undefined);
     if (typeof body.replyPrivately === 'boolean') writeRoleReplyPrivately(cachedLarkAppId, p.chatId, body.replyPrivately);
     if (typeof body.privateReplyNotice === 'string') writeRolePrivateReplyNotice(cachedLarkAppId, p.chatId, body.privateReplyNotice);
-    if (hasContentField) writeRoleFile(cachedLarkAppId, p.chatId, content);
+    if (compositionMode === undefined && hasContentField) writeRoleFile(cachedLarkAppId, p.chatId, content);
     if (injectMode !== undefined) writeRoleInjectMode(cachedLarkAppId, p.chatId, injectMode);
     if (dispatchCompletionEnabled !== undefined) writeRoleDispatchCompletionEnabled(cachedLarkAppId, p.chatId, dispatchCompletionEnabled);
     // `changed` reflects whether the role FILE (→ hasRole in the groups matrix)
@@ -11979,7 +11988,7 @@ ipcRoute('PUT', '/api/roles/:chatId', requireBoundBot(async (req, res, p) => {
     // this to avoid needlessly busting its 30s groups-matrix snapshot.
     jsonRes(res, 200, { ok: true, changed: hasContentField });
   } catch (e) {
-    jsonRes(res, 500, { ok: false, error: String(e) });
+    jsonRes(res, e instanceof RoleContentRequiredError ? 400 : 500, { ok: false, error: String(e instanceof RoleContentRequiredError ? e.message : e) });
   }
 }));
 
@@ -12111,6 +12120,7 @@ async function collectMessageListenerPreviewMatches(
     if (options.newestFirst && (dashboardMessageCreateTimeMs(message) ?? Infinity) < cutoff) continue;
     const messageId = String(message?.message_id ?? '');
     if (!messageId) continue;
+    if (await shouldSilenceSubstituteHistoryMessage(larkAppId, chatId, message)) continue;
     const sender = dashboardHistoryMessageSender(message);
     const resolved = resolveListenerSenderIdentity(sender, appIdToOpenId);
     const match = await evaluateMessageListenerWithDocumentTitles({
@@ -12617,7 +12627,7 @@ ipcRoute('GET', '/api/command-triggers/conflicts', requireBoundBot(async (req, r
 ipcRoute('GET', '/api/groups/:chatId/members-display', requireBoundBot(async (_req, res, p) => {
   if (!isValidRoleChatId(p.chatId)) return jsonRes(res, 400, { ok: false, error: 'invalid_chat_id' });
   try {
-    const members = await listChatMemberDisplays(cachedLarkAppId, p.chatId);
+    const members = await listChatMemberDisplays(cachedLarkAppId, p.chatId, config.chatBotDiscovery.listBotsApiTimeoutMs);
     // The list is this bot's viewpoint and includes the bot itself. Flag that
     // row so pickers can keep it out of "grant to" choices: exact chat grants
     // reject the receiver as its own subject (receiver_cannot_be_subject).
@@ -12707,7 +12717,10 @@ ipcRoute('POST', '/api/role-profiles/:profileId/apply', requireBoundBot(async (r
   if (larkAppId !== cachedLarkAppId) return jsonRes(res, 403, { ok: false, error: 'wrong_daemon' });
   const content = readRoleProfileEntry(config.session.dataDir, p.profileId, cachedLarkAppId);
   if (content === null) return jsonRes(res, 200, { ok: false, error: 'missing_entry', changed: false });
-  const existing = resolveRoleFile(cachedLarkAppId, chatId);
+  const target = content ? readRoleFileStrict(cachedLarkAppId, chatId) : null;
+  if (target?.kind === 'read-error') return jsonRes(res, 500, { ok: false, error: 'role_read_failed' });
+  // 空条目沿用旧的清除行为，非空快照才需要解析当前正文。
+  const existing = target ? target.kind === 'readable' : resolveRoleFile(cachedLarkAppId, chatId) !== null;
   const preview = body.preview === true;
   const force = body.force === true;
   if (preview) {
@@ -12715,8 +12728,8 @@ ipcRoute('POST', '/api/role-profiles/:profileId/apply', requireBoundBot(async (r
       ok: true,
       preview: true,
       changed: false,
-      wouldOverwrite: existing !== null,
-      wouldRefuse: existing !== null && !force,
+      wouldOverwrite: existing,
+      wouldRefuse: existing && !force,
       content,
       byteLength: Buffer.byteLength(content, 'utf-8'),
     });
@@ -12726,7 +12739,11 @@ ipcRoute('POST', '/api/role-profiles/:profileId/apply', requireBoundBot(async (r
     const existed = deleteRoleFile(cachedLarkAppId, chatId);
     return jsonRes(res, 200, { ok: true, changed: existed, byteLength: 0, deleted: existed });
   }
-  writeRoleFile(cachedLarkAppId, chatId, content);
+  try {
+    writeRoleComposition(cachedLarkAppId, chatId, 'replace', content);
+  } catch (e) {
+    return jsonRes(res, 500, { ok: false, error: String(e) });
+  }
   jsonRes(res, 200, { ok: true, changed: true, byteLength: Buffer.byteLength(content, 'utf-8') });
 }));
 
@@ -13246,8 +13263,10 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     replyCardMode: cardPrefs.replyCardMode,
     hiddenStreamingCardButtons: cardPrefs.hiddenStreamingCardButtons,
     streamingCardFoldedLayout: cardPrefs.streamingCardFoldedLayout,
+    streamingCardAutoTitle: cardPrefs.streamingCardAutoTitle,
     pinStreamingCard: cardPrefs.pinStreamingCard,
     silentTurnReactions: cardPrefs.silentTurnReactions,
+    suppressResumeSuccessNotice: cardPrefs.suppressResumeSuccessNotice,
     codexAppCleanInput: cardPrefs.codexAppCleanInput,
     codexBrowser: cardPrefs.codexBrowser,
     codexBrowserAutoApproveOrigins: cardPrefs.codexBrowserAutoApproveOrigins,
@@ -13478,7 +13497,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     usageDisplay?: unknown;
     showUsageQuota?: unknown;
     replyCardMode?: unknown;
-    disableStreamingCard?: unknown; streamingCardFoldedLayout?: unknown; hiddenStreamingCardButtons?: unknown; pinStreamingCard?: unknown; silentTurnReactions?: unknown; codexAppCleanInput?: unknown; codexBrowser?: unknown; codexBrowserAutoApproveOrigins?: unknown; writableTerminalLinkInCard?: unknown; goalStatusCard?: unknown; followUpReply?: unknown; foldBackgroundUpdates?: unknown; privateCard?: unknown; replyCardActions?: unknown; replyCardNextStep?: unknown; replyCardRecap?: unknown; cotEnabled?: unknown; thinkingCard?: unknown;
+    disableStreamingCard?: unknown; streamingCardFoldedLayout?: unknown; streamingCardAutoTitle?: unknown; hiddenStreamingCardButtons?: unknown; pinStreamingCard?: unknown; silentTurnReactions?: unknown; suppressResumeSuccessNotice?: unknown; codexAppCleanInput?: unknown; codexBrowser?: unknown; codexBrowserAutoApproveOrigins?: unknown; writableTerminalLinkInCard?: unknown; goalStatusCard?: unknown; followUpReply?: unknown; foldBackgroundUpdates?: unknown; privateCard?: unknown; replyCardActions?: unknown; replyCardNextStep?: unknown; replyCardRecap?: unknown; cotEnabled?: unknown; thinkingCard?: unknown;
     botToBotSameDir?: unknown;
     autoStartOnGroupJoin?: unknown; autoStartOnGroupJoinPrompt?: unknown; autoStartOnGroupJoinSeed?: unknown; autoStartOnGroupJoinSeedDefault?: unknown; autoStartOnNewTopic?: unknown; autoStartExcludedChats?: unknown; autoInviteOwnerOnGroupAdd?: unknown;
     groupJoinCommandEnabled?: unknown; groupJoinCommand?: unknown;
@@ -13500,7 +13519,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     usageDisplay?: UsageDisplayMode;
     showUsageQuota?: boolean;
     replyCardMode?: import('../services/turn-reply-card.js').ReplyCardMode;
-    disableStreamingCard?: boolean; streamingCardFoldedLayout?: boolean; hiddenStreamingCardButtons?: StreamingCardButtonId[]; pinStreamingCard?: boolean; silentTurnReactions?: boolean; codexAppCleanInput?: boolean; codexBrowser?: boolean; codexBrowserAutoApproveOrigins?: boolean; writableTerminalLinkInCard?: boolean; goalStatusCard?: boolean; followUpReply?: boolean; foldBackgroundUpdates?: boolean; privateCard?: boolean; replyCardActions?: boolean; replyCardNextStep?: boolean; replyCardRecap?: boolean; cotEnabled?: boolean;
+    disableStreamingCard?: boolean; streamingCardFoldedLayout?: boolean; streamingCardAutoTitle?: boolean; hiddenStreamingCardButtons?: StreamingCardButtonId[]; pinStreamingCard?: boolean; silentTurnReactions?: boolean; suppressResumeSuccessNotice?: boolean; codexAppCleanInput?: boolean; codexBrowser?: boolean; codexBrowserAutoApproveOrigins?: boolean; writableTerminalLinkInCard?: boolean; goalStatusCard?: boolean; followUpReply?: boolean; foldBackgroundUpdates?: boolean; privateCard?: boolean; replyCardActions?: boolean; replyCardNextStep?: boolean; replyCardRecap?: boolean; cotEnabled?: boolean;
     botToBotSameDir?: boolean;
     autoStartOnGroupJoin?: boolean; autoStartOnGroupJoinPrompt?: string; autoStartOnGroupJoinSeed?: string; autoStartOnNewTopic?: boolean; autoStartExcludedChats?: string[]; autoInviteOwnerOnGroupAdd?: boolean;
     groupJoinCommandEnabled?: boolean; groupJoinCommand?: string;
@@ -13539,6 +13558,12 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     }
     patch.streamingCardFoldedLayout = body.streamingCardFoldedLayout;
   }
+  if (body.streamingCardAutoTitle !== undefined) {
+    if (typeof body.streamingCardAutoTitle !== 'boolean') {
+      return jsonRes(res, 400, { ok: false, error: 'invalid_streaming_card_auto_title' });
+    }
+    patch.streamingCardAutoTitle = body.streamingCardAutoTitle;
+  }
   if (Array.isArray(body.hiddenStreamingCardButtons)
       && body.hiddenStreamingCardButtons.every(isStreamingCardButtonId)) {
     patch.hiddenStreamingCardButtons = normalizeHiddenStreamingCardButtons(body.hiddenStreamingCardButtons) ?? [];
@@ -13546,6 +13571,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
   if (typeof body.pinStreamingCard === 'boolean') patch.pinStreamingCard = body.pinStreamingCard;
   if (typeof body.botToBotSameDir === 'boolean') patch.botToBotSameDir = body.botToBotSameDir;
   if (typeof body.silentTurnReactions === 'boolean') patch.silentTurnReactions = body.silentTurnReactions;
+  if (typeof body.suppressResumeSuccessNotice === 'boolean') patch.suppressResumeSuccessNotice = body.suppressResumeSuccessNotice;
   if (typeof body.codexAppCleanInput === 'boolean') patch.codexAppCleanInput = body.codexAppCleanInput;
   if (typeof body.codexBrowser === 'boolean') {
     if (body.codexBrowser) {
@@ -13680,10 +13706,27 @@ ipcRoute('PUT', '/api/bot-substitute-mode', requireBoundBot(async (req, res) => 
   const excludedChats = Array.isArray(rec.excludedChats)
     ? [...new Set(rec.excludedChats.map(String).map(s => s.trim()).filter(Boolean))]
     : [];
+  const senderInputs = rec.ignoredSenderOpenIds ?? [];
+  if (!Array.isArray(senderInputs) || senderInputs.some(id => typeof id !== 'string' || !id.trim())) {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_ignored_senders' });
+  }
+  let ignoredSenderOpenIds: string[] = [];
+  if (senderInputs.length) {
+    const inputs = [...new Set<string>(senderInputs.map(id => id.trim()))];
+    const aliases = inputs.filter(id => !id.startsWith('ou_'));
+    const resolved = aliases.length ? (await resolveAllowedUsersWithMap(cachedLarkAppId, aliases)).map : new Map<string, string>();
+    const missing = aliases.filter(id => !resolved.has(id));
+    if (missing.length) {
+      return jsonRes(res, 400, { ok: false, error: 'unresolved_ignored_senders', resolution: missing.map(input => ({ input, ok: false })) });
+    }
+    ignoredSenderOpenIds = inputs.map(id => resolved.get(id) ?? id);
+  }
   const r = await substituteModeStore.updateBotSubstituteMode(cachedLarkAppId, {
     enabled: rec.enabled === true,
     targets,
     keywords: rec.keywords,
+    ignoreMentionsBetweenTargets: rec.ignoreMentionsBetweenTargets,
+    ignoredSenderOpenIds,
     disclosure: rec.disclosure === 'none' ? 'none' : 'prefix',
     replyMode: rec.replyMode === 'quote' ? 'quote' : 'thread',
     disableControlCard: rec.disableControlCard === true,
@@ -14553,7 +14596,30 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         delete entry.cliRuntime;
         delete entry.cliPathOverride;
       }
-      if (model) entry.model = model;
+      if (model) {
+        // R22/R23：Dashboard Agent 配置直写 entry.model 不经 applyConfigField，
+        // 这里在 RMW callback 内按新 CLI 形态过统一 Claude 写入策略
+        // （customModelsOnly 名单或 settings replace 名单）。
+        // R30：cliConfigDir 在本回调下方（约 14498）才写入 entry，但同一请求
+        // 切换配置根 + 模型时，授权必须按「最终目标 entry」的配置根——保留/
+        // 更新/清除语义与下方落盘完全一致；否则按旧根授权会放过切到严格
+        // replace 根的名单外模型（新根 B 拒绝却按旧根 A 放行并落盘 B+opus），
+        // 或误拒切到 append/清除根的合法模型（Kimi R28/R29 review 6164195656）。
+        // cliId/wrapperCli/cliLaunchMode 已在上方先行写入 entry，policyKey 取
+        // entry 的新形态；仅 cliConfigDir 用目标值构造策略视图。
+        const targetCliConfigDir = !supportsCliConfigDir
+          ? undefined
+          : cliConfigDirFieldPresent
+            ? nextCliConfigDir
+            : entry.cliConfigDir;
+        const policyEntry = { ...entry, cliConfigDir: targetCliConfigDir } as BotConfig;
+        const policyKey = selectionKeyForBot(policyEntry.cliId, policyEntry.wrapperCli, policyEntry.cliLaunchMode);
+        const decision = authorizeClaudeModelWrite(policyEntry, policyKey, model);
+        if (!decision.allowed) {
+          return { write: false, result: { error: decision.reason } };
+        }
+        entry.model = model;
+      }
       else delete entry.model;
       if (nextTraexAutoModel) entry.traexAutoModel = nextTraexAutoModel;
       else delete entry.traexAutoModel;

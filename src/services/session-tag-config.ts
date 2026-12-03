@@ -100,6 +100,10 @@ export interface SessionTagState {
   /** The stored message can no longer be edited (14-day window or withdrawal).
    * `/tag resend` rotates the nonce and posts a replacement card. */
   cardExpired?: boolean;
+  /** The provider accepted this seq but the final card refresh failed
+   * transiently. The next spawn/restore repaints the existing card; submit is
+   * never replayed. Cleared once a refresh succeeds. */
+  cardSyncPending?: boolean;
   sentAt: string;
 }
 
