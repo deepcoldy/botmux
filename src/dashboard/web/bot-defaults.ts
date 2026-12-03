@@ -91,7 +91,8 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.autoModelTitle', 'botDefaults.autoModelPreflightLoadCheck',
       'botDefaults.autoModelOverloadThreshold', 'botDefaults.autoModelPreflightTimeout',
       'botDefaults.autoModelReselectPerTurn',
-      'botDefaults.agentCli', 'botDefaults.runtimeDisplayName', 'botDefaults.runtimeLegacyPath',
+      'botDefaults.agentCli', 'botDefaults.launcherCompatibility', 'botDefaults.launcherTitle',
+      'botDefaults.runtimeDisplayName', 'botDefaults.runtimeLegacyPath',
       'botDefaults.runtimeUpdateProvider', 'botDefaults.nativeSubagentModel', 'botDefaults.nativeSubagentCustomModel',
       'botDefaults.nativeSubagentReasoningEffort', 'botDefaults.nativeSubagentCustomReasoningEffort',
       'botDefaults.riffBaseUrl', 'botDefaults.riffSystemPrompt', 'botDefaults.riffSetupCommands',
@@ -128,7 +129,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     titleKey: 'botDefaults.sectionSessionMode',
     fieldKeys: [
       'botDefaults.groupP2p', 'botDefaults.groupRegular', 'botDefaults.groupMention', 'botDefaults.sgTag',
-      'botDefaults.docSubscribeMode', 'botDefaults.chatManagerTitle', 'botDefaults.chatManagerSharedTopicTitle', 'botDefaults.groupSecretaryTitle', 'botDefaults.sgTagAuthPasteLabel',
+      'botDefaults.docSubscribeMode', 'botDefaults.chatManagerTitle', 'botDefaults.chatManagerSharedTopicTitle', 'botDefaults.sgTagAuthPasteLabel',
       'botDefaults.sgTagName', 'botDefaults.sgClosedTagName',
     ],
   },
@@ -158,8 +159,13 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.substituteEnabled', 'botDefaults.substituteTargets', 'botDefaults.substituteChats',
       'botDefaults.substituteExcludedChats', 'botDefaults.substituteReplyMode', 'botDefaults.substituteDisclosure',
       'botDefaults.substituteControlCard', 'botDefaults.substituteTopicGroups', 'botDefaults.substituteTopicActive',
-      'botDefaults.substituteKeywords',
+      'botDefaults.substituteKeywords', 'botDefaults.substituteTopicSessions', 'botDefaults.substituteIntentPlugin',
     ],
+  },
+  {
+    id: 'substitute-routes',
+    tab: 'sessions',
+    titleKey: 'substituteRoutes.title',
   },
   {
     id: 'command-trigger',
@@ -212,7 +218,8 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     tab: 'security',
     titleKey: 'botDefaults.sectionGrant',
     fieldKeys: [
-      'botDefaults.p2pOpen', 'botDefaults.scheduleCreateByTalkers', 'botDefaults.restrictGrant', 'botDefaults.autoGrantCard',
+      'botDefaults.p2pOpen', 'botDefaults.scheduleCreateByTalkers', 'botDefaults.workflowAutoApproveHumanGates',
+      'botDefaults.autoApprovePermissionRequests', 'botDefaults.restrictGrant', 'botDefaults.autoGrantCard',
       'botDefaults.grantRequestToOwnerDm', 'botDefaults.trustSameOwnerBots', 'botDefaults.grantDelegateBots',
       'botDefaults.grantDurationDefault', 'botDefaults.quotaDefault',
     ],
@@ -425,6 +432,7 @@ export type CliOption = {
   available?: boolean;
   availabilityStatus?: import('../../setup/cli-availability.js').CliAvailabilityStatus;
   command?: string;
+  wrapperCli?: string;
   /** Launch commands and short aliases from the CLI registry, used only for search. */
   searchTerms?: readonly string[];
   availabilityReason?: string;
@@ -507,6 +515,8 @@ export type BotDefaultsRow = {
   /** Legacy path-only executable override, returned only by private Bot Defaults APIs. */
   cliPathOverride?: string | null;
   wrapperCli?: string | null;
+  localLauncherConfigSupported?: boolean;
+  antigravityTransport?: 'terminal' | 'acp';
   cliLaunchMode?: 'forge-traex' | null;
   model?: string;
   traexAutoModel?: TraexAutoModelConfig;
@@ -710,6 +720,10 @@ export type BotDefaultsRow = {
   regularGroupReplyMode?: string;
   regularGroupMentionMode?: string;
   substituteMode?: BotSubstituteMode | null;
+  /** 替身意图判定插件 id；null/缺省 = 不接判定插件，沿用现有替身路由。 */
+  substituteIntentPlugin?: string | null;
+  /** 普通群替身问题是否按消息开独立话题会话；缺省/false = 共享群会话。 */
+  substituteTopicSessions?: boolean;
   feedback?: FeedbackPolicyLayer | null;
   oncallGroup?: import('../../services/oncall-group-policy.js').OncallGroupPolicy | null;
   /** 管家（决策看板）配置；null / 缺省 = 未开启。 */
@@ -760,12 +774,13 @@ export type BotDefaultsRow = {
   autoStartOnNewTopic?: boolean;
   chatManagerEnabled?: boolean;
   chatManagerSharedTopic?: boolean;
-  groupSecretaryEnabled?: boolean;
   autoStartExcludedChats?: string[];
   autoGrantRequestCards?: boolean;
   restrictGrantCommands?: boolean;
   p2pOpen?: boolean;
   scheduleCreateByTalkers?: boolean;
+  workflowAutoApproveHumanGates?: boolean;
+  autoApprovePermissionRequests?: boolean;
   grantRequestToOwnerDm?: boolean;
   trustSameOwnerBots?: boolean;
   grantDelegateBots?: string[];
@@ -844,7 +859,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
       || bot.groupJoinCommandEnabled || text(bot.groupJoinCommand)],
     ['role', text(bot.teamRole)],
     ['session-mode', (bot.p2pMode != null && bot.p2pMode !== 'chat') || bot.chatManagerEnabled
-      || bot.chatManagerSharedTopic || bot.groupSecretaryEnabled || bot.docSubscribeDefaultMode === 'all'
+      || bot.chatManagerSharedTopic || bot.docSubscribeDefaultMode === 'all'
       || (bot.regularGroupReplyMode != null && bot.regularGroupReplyMode !== 'chat-topic')
       || (bot.regularGroupMentionMode != null && bot.regularGroupMentionMode !== 'always')],
     ['steward', fields(bot.steward)],
@@ -868,7 +883,8 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
     ['trigger-user-auth', bot.triggerUserAuth?.enabled],
     ['lark-tool-binding', bot.larkToolBinding === false || bot.larkUserOwnerFallback === false],
     ['approval-compat', bot.autoAvoidApproval === false],
-    ['grant', bot.p2pOpen || bot.scheduleCreateByTalkers || bot.restrictGrantCommands || bot.autoGrantRequestCards === false
+    ['grant', bot.p2pOpen || bot.scheduleCreateByTalkers || bot.workflowAutoApproveHumanGates
+      || bot.autoApprovePermissionRequests || bot.restrictGrantCommands || bot.autoGrantRequestCards === false
       || bot.grantRequestToOwnerDm || bot.trustSameOwnerBots === false || bot.grantDelegateBots?.length
       || bot.grantDefaultDurationMs != null || bot.messageQuotaDefaultLimit != null],
     ['blocked-users', bot.blockedUsersConfigured !== false],
@@ -994,6 +1010,7 @@ export async function fetchDetectedModels(
   source: 'live' | 'static';
   modelCapabilities?: ModelCapabilities[];
   reasoningEffortsByModel?: Record<string, string[]>;
+  capabilityStatus?: 'confirmed' | 'unconfirmed';
 } | null> {
   try {
     const query = new URLSearchParams({ key });
@@ -1034,6 +1051,7 @@ export async function fetchDetectedModels(
     return {
       models,
       source,
+      ...(body.capabilityStatus === 'confirmed' || body.capabilityStatus === 'unconfirmed' ? { capabilityStatus: body.capabilityStatus } : {}),
       ...(modelCapabilities ? { modelCapabilities } : {}),
       ...(reasoningEffortsByModel ? { reasoningEffortsByModel } : {}),
     };

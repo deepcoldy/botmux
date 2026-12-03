@@ -33,6 +33,9 @@ import { MIN_POLL_REQUEST_BUDGET_MS } from './core/codex-poll-budget.js';
 import {
   CODEX_OUTPUT_LIMIT_ERROR_CODE,
   CODEX_CAPACITY_ERROR_CODE,
+  CODEX_CONNECTION_ERROR_CODE,
+  CODEX_UPSTREAM_ERROR_CODE,
+  codexTaskFailureCode,
   isCodexCapacityError,
   isExactCodexOutputLimitError,
 } from './services/codex-transcript.js';
@@ -47,6 +50,15 @@ type LogFn = (msg: string) => void;
 function rpcTurnErrorCode(error: unknown, fallback = 'rpc_turn_failed'): string {
   if (isCodexCapacityError(error)) return CODEX_CAPACITY_ERROR_CODE;
   if (isExactCodexOutputLimitError(error)) return CODEX_OUTPUT_LIMIT_ERROR_CODE;
+  // Promote gateway-5xx / dropped-connection errors to the shared stable
+  // taxonomy even when the native RPC record carries a generic code (e.g.
+  // code=stream_error) that would otherwise shadow the transient message.
+  // Only the two transient codes are promoted; every other error keeps the
+  // historical code/message fallback below (auth, rate limit, unknown, …).
+  const classified = codexTaskFailureCode(error);
+  if (classified === CODEX_UPSTREAM_ERROR_CODE || classified === CODEX_CONNECTION_ERROR_CODE) {
+    return classified;
+  }
   if (error && typeof error === 'object') {
     const record = error as Record<string, unknown>;
     const code = String(record.code ?? '').trim();

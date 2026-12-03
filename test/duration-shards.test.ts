@@ -1,7 +1,17 @@
-import { describe, expect, it } from 'vitest';
-import { readdirSync } from 'node:fs';
+import { afterEach, describe, expect, it } from 'vitest';
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { loadShardTimings, planShards, selectShard } from '../scripts/duration-shards.mjs';
+import {
+  VITEST_ONLY_ALLOWLIST_ENV,
+  filterSpecsToAllowlist,
+  isVitestAllowlistOnlyMode,
+  loadShardTimings,
+  loadVitestOnlyAllowlist,
+  planShards,
+  selectShard,
+  sortSpecsByRecordedDuration,
+} from '../scripts/duration-shards.mjs';
 import { mergeShardTimings, parseShardLogs } from '../scripts/update-shard-timings.mjs';
 import vitestConfig from '../vitest.config.ts';
 
@@ -69,13 +79,22 @@ describe('duration-balanced unit shards', () => {
   });
 
   it('is what vitest itself uses to pick the files of `--shard=i/N`', async () => {
-    const Sequencer = vitestConfig.test!.sequence!.sequencer! as unknown as new (ctx: unknown) => {
-      shard(specs: unknown[]): Promise<unknown[]>;
-    };
-    const specs = files.map(file => spec(file));
-    for (const index of [1, 2, 3, 4]) {
-      const ctx = { config: { root: ROOT, shard: { index, count: 4 } } };
-      expect(await new Sequencer(ctx).shard(specs)).toEqual(selectShard(specs, ctx.config));
+    const previousAllowlistEnv = process.env[VITEST_ONLY_ALLOWLIST_ENV];
+    delete process.env[VITEST_ONLY_ALLOWLIST_ENV];
+    try {
+      const Sequencer = vitestConfig.test!.sequence!.sequencer! as unknown as new (ctx: unknown) => {
+        shard(specs: unknown[]): Promise<unknown[]>;
+      };
+      const specs = files.map(file => spec(file));
+      for (const count of [3, 4]) {
+        for (let index = 1; index <= count; index += 1) {
+          const ctx = { config: { root: ROOT, shard: { index, count } } };
+          expect(await new Sequencer(ctx).shard(specs)).toEqual(selectShard(specs, ctx.config));
+        }
+      }
+    } finally {
+      if (previousAllowlistEnv === undefined) delete process.env[VITEST_ONLY_ALLOWLIST_ENV];
+      else process.env[VITEST_ONLY_ALLOWLIST_ENV] = previousAllowlistEnv;
     }
   });
 
@@ -160,6 +179,93 @@ describe('duration-balanced unit shards', () => {
     for (const index of [0, 5]) {
       expect(() => selectShard([spec('test/a.test.ts')], { root: ROOT, shard: { index, count: 4 } }, { files: {} })).toThrow();
     }
+  });
+});
+
+describe('Vitest allowlist-only CI sharding and duration ordering', () => {
+  const files = unitTestFiles();
+  const table = loadShardTimings();
+  const allowlist = loadVitestOnlyAllowlist();
+  const tempDirs: string[] = [];
+  afterEach(() => {
+    delete process.env[VITEST_ONLY_ALLOWLIST_ENV];
+    for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('defaults to full-suite sharding when BOTMUX_VITEST_ALLOWLIST_ONLY is unset and filters strictly when set', async () => {
+    expect(isVitestAllowlistOnlyMode({})).toBe(false);
+    expect(isVitestAllowlistOnlyMode({ [VITEST_ONLY_ALLOWLIST_ENV]: '0' })).toBe(false);
+    expect(isVitestAllowlistOnlyMode({ [VITEST_ONLY_ALLOWLIST_ENV]: '1' })).toBe(true);
+    expect(isVitestAllowlistOnlyMode({ [VITEST_ONLY_ALLOWLIST_ENV]: 'true' })).toBe(true);
+
+    const Sequencer = vitestConfig.test!.sequence!.sequencer! as unknown as new (ctx: unknown) => {
+      shard(specs: unknown[]): Promise<Array<{ moduleId: string }>>;
+    };
+    const specs = files.map(file => spec(file));
+
+    // Unset: local `vitest --shard=1/1` keeps the full unit suite (zero breakchange).
+    delete process.env[VITEST_ONLY_ALLOWLIST_ENV];
+    const fullPicked = await new Sequencer({ config: { root: ROOT, shard: { index: 1, count: 1 } } }).shard(specs);
+    expect(fullPicked).toHaveLength(files.length);
+
+    // Enabled: CI allowlist-only mode runs ONLY the checked-in allowlist across 1, 2, or 3 shards.
+    process.env[VITEST_ONLY_ALLOWLIST_ENV] = '1';
+    for (const count of [1, 2, 3]) {
+      const slices = [];
+      for (let index = 1; index <= count; index += 1) {
+        const ctx = { config: { root: ROOT, shard: { index, count } } };
+        const picked = await new Sequencer(ctx).shard(specs);
+        slices.push(picked.map(s => s.moduleId));
+      }
+      expectExactCover(slices, allowlist);
+    }
+  });
+
+  it('fails closed when the allowlist file is missing, empty, malformed, or omits a collected spec', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'duration-allowlist-'));
+    tempDirs.push(dir);
+    expect(() => loadVitestOnlyAllowlist(join(dir, 'missing.json'))).toThrow(/failed to read/);
+
+    for (const [name, content] of [
+      ['empty.json', '[]'],
+      ['not-array.json', '{}'],
+      ['bad-json.json', '{'],
+      ['dup.json', '["test/a.test.ts","test/a.test.ts"]'],
+      ['bad-path.json', '["test/foo.e2e.ts"]'],
+      ['traversal.json', '["../escape.test.ts"]'],
+    ] as const) {
+      const p = join(dir, name);
+      writeFileSync(p, content, 'utf8');
+      expect(() => loadVitestOnlyAllowlist(p), name).toThrow();
+    }
+
+    expect(() => filterSpecsToAllowlist([spec('test/a.test.ts')], ROOT, ['test/a.test.ts', 'test/missing.test.ts'])).toThrow(/missing from collected Vitest specs/);
+  });
+
+  it('sorts sharded specs heaviest-first by recorded duration while preserving project order', () => {
+    const ordered = sortSpecsByRecordedDuration(
+      [
+        spec('test/fast.test.ts', 'unit'),
+        spec('test/slow.test.ts', 'unit'),
+        spec('test/mid.test.ts', 'unit'),
+        spec('test/e2e-item.e2e.ts', 'e2e'),
+      ],
+      ROOT,
+      {
+        perFileOverhead: 0.5,
+        files: { 'test/fast.test.ts': 0.1, 'test/mid.test.ts': 10, 'test/slow.test.ts': 250 },
+      },
+    );
+    expect(ordered.map(s => s.moduleId)).toEqual([
+      join(ROOT, 'test/e2e-item.e2e.ts'),
+      join(ROOT, 'test/slow.test.ts'),
+      join(ROOT, 'test/mid.test.ts'),
+      join(ROOT, 'test/fast.test.ts'),
+    ]);
+
+    const allowSpecs = allowlist.map(file => spec(file));
+    const sortedAllow = sortSpecsByRecordedDuration(allowSpecs, ROOT, table);
+    expect(sortedAllow[0]!.moduleId).toBe(join(ROOT, 'test/retired-runtime-worker-exit.integration.test.ts'));
   });
 });
 

@@ -1,0 +1,359 @@
+import './helpers/require-fenced-data-dir.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as realSetTimeout } from 'node:timers/promises';
+import React from 'react';
+import TestRenderer, { act } from 'react-test-renderer';
+import { BotAgentSection } from '../src/dashboard/web/bot-defaults-page.js';
+import type { BotDefaultsRow } from '../src/dashboard/web/bot-defaults.js';
+import { loadCodexServiceTierCatalog, clearCodexServiceTierCatalogCache } from '../src/services/codex-service-tier-catalog.js';
+import { buildModelChoicesResponse } from '../src/services/model-catalog.js';
+import { modelCatalogProbeContext } from '../src/dashboard/model-catalog-request.js';
+import { createDashboardExecutableResolver } from '../src/dashboard/cli-executable-resolver.js';
+import { resolveCodexLaunchReasoningEffort } from '../src/services/codex-reasoning-effort.js';
+import * as registry from '../src/bot-registry.js';
+import { setLarkAppId, startIpcServer, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
+import { rmwBotEntry } from '../src/services/config-store.js';
+import type { BotConfig } from '../src/bot-registry.js';
+import { readProcessStartIdentity } from '../src/utils/process-identity.js';
+
+const catalog = (slug: string, efforts?: string[]) => JSON.stringify({ models: [{
+  slug, visibility: 'list', service_tiers: [{ id: 'priority' }],
+  ...(efforts ? { supported_reasoning_levels: efforts.map(effort => ({ effort })) } : {}),
+}] });
+function appeared(path: string) {
+  if (existsSync(path)) return Promise.resolve();
+  return new Promise<void>(resolve => {
+    const observer = watch(join(path, '..'), () => {
+      if (existsSync(path)) { observer.close(); resolve(); }
+    });
+    if (existsSync(path)) { observer.close(); resolve(); }
+  });
+}
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+describe('saved launcher capability adversarial probes', () => {
+  let dir: string, server: IpcServerHandle | undefined;
+  const appId = 'launcher-capabilities-adversarial';
+  function executable(name: string, body: string) {
+    const path = join(dir, name);
+    writeFileSync(path, '#!/bin/sh\n' + body);
+    chmodSync(path, 0o755);
+    return path;
+  }
+  function echoCatalog(name = 'custom launcher') {
+    return executable(name, 'printf \'<%s>\\n\' "$@" >> "$TRACE_FILE"\nprintf \'%s\\n\' "$PROVIDER_SCOPE" "$CJADK_INTERACTIVE" > "$TRACE_ENV"\nprintf \'%s\\n\' "$PROBE_BODY"\n');
+  }
+  function env(body = catalog('custom-model', ['low', 'high'])): NodeJS.ProcessEnv {
+    return { HOME: dir, PATH: '/usr/bin:/bin', PROVIDER_SCOPE: 'bot-account', PROBE_BODY: body,
+      TRACE_FILE: join(dir, 'trace'), TRACE_ENV: join(dir, 'trace-env') };
+  }
+  async function choices(key: string, bot: BotConfig) {
+    const context = modelCatalogProbeContext(key, bot, process.env);
+    return buildModelChoicesResponse(key, {
+      requireRuntimeCatalog: context.requireRuntimeCatalog,
+      ...(context.wrapperCli && context.canProbe ? { capabilitiesDetector: () => loadCodexServiceTierCatalog({
+        cliBin: context.runtimeExecutable!, env: context.probeEnv, wrapperCli: context.wrapperCli, model: context.model,
+      }) } : {}),
+      runtimeContext: context.runtimeContext, runtimeExecutable: context.runtimeExecutable,
+      probeEnv: context.probeEnv, probeSettingsEnv: context.probeSettingsEnv,
+      resolveExecutable: createDashboardExecutableResolver(context.probeEnv ?? process.env),
+      supportsModelDiscovery: () => context.canProbe,
+    });
+  }
+  async function setup(entry: Record<string, unknown>) {
+    const path = join(dir, 'bots.json');
+    vi.stubEnv('BOTS_CONFIG', path);
+    writeFileSync(path, JSON.stringify([{ larkAppId: appId, larkAppSecret: 'test', cliId: 'codex', ...entry }]));
+    registry.loadBotConfigs().forEach(bot => registry.registerBot(bot));
+    setLarkAppId(appId);
+    server = await startIpcServer({ host: '127.0.0.1', port: 0 });
+  }
+  const save = (body: object) => fetch(`http://127.0.0.1:${server!.port}/api/bot-agent`, {
+    method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'capability-adversarial-'));
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(dir, 'global.json'));
+    clearCodexServiceTierCatalogCache();
+    registry.__testOnly_resetBotRegistry();
+  });
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    if (server) await server.close();
+    server = undefined;
+    setLarkAppId('');
+    registry.__testOnly_resetBotRegistry();
+    clearCodexServiceTierCatalogCache();
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('uses literal saved argv and the bot environment, leaving the native decoy and shell expressions untouched', async () => {
+    const launcher = echoCatalog();
+    const native = executable('native-decoy', 'touch "$HOME/native-ran"\nprintf \'%s\\n\' "$PROBE_BODY"\n');
+    const environment = env();
+    const before = { ...environment };
+    const marker = join(dir, 'must-not-run');
+    const command = `"${launcher}" --account "work profile" '$PROVIDER_SCOPE' '$(touch ${marker})'`;
+    const result = await loadCodexServiceTierCatalog({ cliBin: native, wrapperCli: command, model: 'custom-model', env: environment });
+    expect(result?.map(model => model.slug)).toEqual(['custom-model']);
+    expect(readFileSync(join(dir, 'trace'), 'utf8').trim().split('\n')).toEqual([
+      '<--account>', '<work profile>', '<$PROVIDER_SCOPE>', `<$(touch ${marker})>`, '<--model>', '<custom-model>', '<debug>', '<models>',
+    ]);
+    expect(readFileSync(join(dir, 'trace-env'), 'utf8').split('\n')[0]).toBe('bot-account');
+    expect(environment).toEqual(before);
+    expect(existsSync(marker)).toBe(false);
+    expect(existsSync(join(dir, 'native-ran'))).toBe(false);
+  });
+
+  it('applies the real noninteractive wrapper env without mutating the supplied environment', async () => {
+    const launcher = echoCatalog('cjadk');
+    const environment = env();
+    const result = await loadCodexServiceTierCatalog({ cliBin: '/unrelated', wrapperCli: `"${launcher}" codex --account work`, env: environment });
+    expect(result?.[0]?.slug).toBe('custom-model');
+    expect(readFileSync(join(dir, 'trace-env'), 'utf8').split('\n')[1]).toBe('0');
+    expect(environment).not.toHaveProperty('CJADK_INTERACTIVE');
+  });
+
+  it.each([
+    ['plain banner', '[launcher] selected work account\n' + catalog('banner-model', ['high'])],
+    ['malformed', '[launcher] selected work account\n{"models":'],
+    ['wrong schema', '{"models":"not an array"}'],
+  ])('handles %s output from the actual saved executable', async (kind, output) => {
+    const launcher = echoCatalog();
+    const result = await loadCodexServiceTierCatalog({ cliBin: launcher, wrapperCli: `"${launcher}"`, env: env(output) });
+    if (kind === 'plain banner') expect(result?.[0]?.slug).toBe('banner-model');
+    else expect(result).toBeNull();
+  });
+
+  it('separates cached launcher args, selected model and environment while reusing an identical probe', async () => {
+    const launcher = echoCatalog();
+    const input = { cliBin: launcher, wrapperCli: `"${launcher}" --account work`, model: 'custom-model', env: env() };
+    const first = await loadCodexServiceTierCatalog(input);
+    expect(await loadCodexServiceTierCatalog(input)).toBe(first);
+    await loadCodexServiceTierCatalog({ ...input, wrapperCli: `"${launcher}" --account personal` });
+    await loadCodexServiceTierCatalog({ ...input, model: 'other-model' });
+    await loadCodexServiceTierCatalog({ ...input, env: { ...input.env, PROVIDER_SCOPE: 'other-account' } });
+    expect(readFileSync(join(dir, 'trace'), 'utf8').split('<debug>').length - 1).toBe(4);
+  });
+
+  it('does not borrow the saved custom command or account when a different registered launch is requested', async () => {
+    const launcher = echoCatalog();
+    const bot = { larkAppId: appId, cliId: 'codex', wrapperCli: `"${launcher}"`, env: env() } as BotConfig;
+    await choices('cjadk-x-codex', bot);
+    expect(existsSync(join(dir, 'trace'))).toBe(false);
+  });
+
+  it('fences an in-flight capability save against a human launcher environment change', async () => {
+    const started = join(dir, 'started'), release = join(dir, 'release');
+    const launcher = executable('waiting launcher', 'touch "$PROBE_STARTED"\nwhile [ ! -f "$PROBE_RELEASE" ]; do /bin/sleep 0.01; done\nprintf \'%s\\n\' "$PROBE_BODY"\n');
+    await setup({ wrapperCli: `"${launcher}"`, model: 'custom-model', env: { ...env(), PROBE_STARTED: started, PROBE_RELEASE: release } });
+    const startedPromise = appeared(started);
+    const pending = save({ cliId: 'codex', model: 'custom-model', reasoningEffort: 'high' });
+    await startedPromise;
+    await rmwBotEntry(appId, entry => { entry.env.PROVIDER_SCOPE = 'human-account'; return { write: true, result: null }; });
+    writeFileSync(release, 'go');
+    const response = await pending;
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ error: 'agent_probe_changed' });
+    expect(registry.loadBotConfigs()[0]?.reasoningEffort).toBeUndefined();
+  });
+
+  it('keeps an unknown catalogue unconfirmed and never supplies native static models', async () => {
+    const launcher = echoCatalog();
+    const bot = { larkAppId: appId, cliId: 'codex', wrapperCli: `"${launcher}"`, model: 'custom-model', env: env('malformed JSON') } as BotConfig;
+    expect(await choices('codex', bot)).toMatchObject({ models: [], capabilityStatus: 'unconfirmed' });
+  });
+
+  it('does not let an older in-flight environment probe overwrite the replacement environment catalogue', async () => {
+    const started = join(dir, 'started'), release = join(dir, 'release');
+    const launcher = executable('changing account', 'if [ "$PROVIDER_SCOPE" = old ]; then touch "$PROBE_STARTED"; while [ ! -f "$PROBE_RELEASE" ]; do /bin/sleep 0.01; done; fi\nprintf \'%s\\n\' "$PROBE_BODY"\n');
+    const bot = { larkAppId: appId, cliId: 'codex', wrapperCli: `"${launcher}"`, env: { ...env(catalog('old-model', ['high'])), PROVIDER_SCOPE: 'old', PROBE_STARTED: started, PROBE_RELEASE: release } } as BotConfig;
+    const startedPromise = appeared(started);
+    const older = choices('codex', bot);
+    await startedPromise;
+    const replacement = { ...bot, env: { ...bot.env, PROVIDER_SCOPE: 'new', PROBE_BODY: catalog('new-model', ['low']) } };
+    expect((await choices('codex', replacement)).models).toEqual(['new-model']);
+    writeFileSync(release, 'go');
+    expect((await older).models).toEqual(['old-model']);
+    expect((await choices('codex', replacement)).models).toEqual(['new-model']);
+  });
+
+  it('rejects a save whose known provider config changes while capability discovery waits', async () => {
+    const home = join(dir, '.codex'); mkdirSync(home);
+    const configPath = join(home, 'config.toml');
+    writeFileSync(configPath, 'model_provider = "old"\n');
+    const started = join(dir, 'started'), release = join(dir, 'release');
+    const launcher = executable('changing provider', 'provider=$(/bin/cat "$HOME/.codex/config.toml")\ncase "$provider" in *old*) body="$PROBE_OLD_BODY";; *) body="$PROBE_NEW_BODY";; esac\ntouch "$PROBE_STARTED"\nwhile [ ! -f "$PROBE_RELEASE" ]; do /bin/sleep 0.01; done\nprintf \'%s\\n\' "$body"\n');
+    await setup({ wrapperCli: `"${launcher}"`, model: 'custom-model', env: { ...env(), PROBE_STARTED: started, PROBE_RELEASE: release,
+      PROBE_OLD_BODY: catalog('custom-model', ['high']), PROBE_NEW_BODY: catalog('custom-model', ['low']) } });
+    const startedPromise = appeared(started);
+    const pending = save({ cliId: 'codex', model: 'custom-model', reasoningEffort: 'high' });
+    await startedPromise;
+    writeFileSync(configPath, 'model_provider = "replacement-account"\n');
+    writeFileSync(release, 'go');
+    const response = await pending;
+    const bot = registry.getBot(appId).config;
+    const next = await resolveCodexLaunchReasoningEffort({ cliId: bot.cliId, model: bot.model, effort: 'high', requireCatalog: true,
+      loadCatalog: () => loadCodexServiceTierCatalog({ cliBin: launcher, wrapperCli: bot.wrapperCli, model: bot.model, env: bot.env }),
+    });
+    expect({ status: response.status, storedEffort: registry.loadBotConfigs()[0]?.reasoningEffort, nextEffort: next.effort })
+      .toEqual({ status: 409, storedEffort: undefined, nextEffort: undefined });
+  });
+
+  it('retains the saved effort with a warning while an unknown catalogue suppresses it only for launch', async () => {
+    const launcher = echoCatalog();
+    await setup({ wrapperCli: `"${launcher}"`, model: 'custom-model', reasoningEffort: 'high', env: env('malformed JSON') });
+    const response = await save({ cliId: 'codex', model: 'custom-model', reasoningEffort: 'high' });
+    expect(response.status).toBe(200);
+    expect((await response.json()).availabilityWarning).toEqual(expect.any(String));
+    expect(registry.loadBotConfigs()[0]?.reasoningEffort).toBe('high');
+    const bot = registry.getBot(appId).config;
+    const decision = await resolveCodexLaunchReasoningEffort({ cliId: 'codex', model: bot.model, effort: bot.reasoningEffort,
+      requireCatalog: true, loadCatalog: () => loadCodexServiceTierCatalog({ cliBin: launcher, wrapperCli: bot.wrapperCli, model: bot.model, env: bot.env }),
+    });
+    expect(decision).toMatchObject({ dropped: { effort: 'high', unconfirmed: true } });
+    expect(decision.effort).toBeUndefined();
+  });
+
+  it('uses the configured gateway model in the same wrapper prefix as launch', async () => {
+    const launcher = echoCatalog('ttadk');
+    const model = 'selected-gateway-model';
+    await loadCodexServiceTierCatalog({ cliBin: launcher, wrapperCli: `"${launcher}" codex --account work`, model, env: env() });
+    const args = readFileSync(join(dir, 'trace'), 'utf8').trim().split('\n').map(token => token.slice(1, -1));
+    expect(args[args.indexOf('-m') + 1]).toBe(model);
+  });
+
+  it.each([
+    { readIsolation: true },
+    { codexAuthSync: 'isolated' },
+    { cliRuntime: { id: 'custom', executable: '/bin/echo' }, cliPathOverride: '/bin/echo' },
+  ])('rejects an incompatible saved launch before running its requested launcher: %j', async extra => {
+    const launcher = echoCatalog();
+    await setup({ ...extra, env: env() });
+    const response = await save({ cliId: 'codex', wrapperCli: `"${launcher}"`, model: 'custom-model', reasoningEffort: 'high' });
+    expect({ status: response.status, invoked: existsSync(join(dir, 'trace')) }).toEqual({ status: 400, invoked: false });
+    expect(registry.loadBotConfigs()[0]?.wrapperCli).toBeUndefined();
+  });
+
+  it('does not erase a saved effort when the launcher reports models without reasoning metadata', async () => {
+    const launcher = echoCatalog();
+    await setup({ wrapperCli: `"${launcher}"`, model: 'custom-model', reasoningEffort: 'high', env: env(catalog('custom-model')) });
+    const bot = { ...registry.getBot(appId).config, localLauncherConfigSupported: true, agentSelectionKey: 'codex' } as BotDefaultsRow;
+    const body = await choices('codex', registry.getBot(appId).config);
+    expect(body.capabilityStatus).toBe('confirmed');
+    const models = deferred<unknown>(), saved = deferred<void>();
+    const originalFetch = globalThis.fetch;
+    let requestedEffort: unknown, renderer: TestRenderer.ReactTestRenderer | undefined;
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (String(url).includes('/api/cli-options/models')) return models.promise;
+      if (String(url).includes('/api/cli-options/availability')) return { ok: true, status: 200, json: async () => ({ status: 'available' }) };
+      if (String(url).endsWith('/agent')) {
+        requestedEffort = JSON.parse(String(init?.body)).reasoningEffort;
+        const response = await originalFetch(`http://127.0.0.1:${server!.port}/api/bot-agent`, init);
+        saved.resolve();
+        return response;
+      }
+      throw new Error(`unexpected fixture request: ${url}`);
+    });
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(React.createElement(BotAgentSection, { bot, sessionFallback: 'codex',
+          cliState: { options: [{ id: 'codex', label: 'Codex', modelChoices: [] }], ttadkModelDefault: '', ttadkModelSuggestions: [] }, patchBot: () => {},
+        }));
+        await Promise.resolve(); await Promise.resolve();
+      });
+      expect(renderer!.root.findByProps({ dataInput: 'agentReasoningEffort' }).props.value).toBe('high');
+      await act(async () => {
+        models.resolve({ ok: true, status: 200, json: async () => body });
+        await Promise.resolve(); await Promise.resolve();
+      });
+      const draftEffort = renderer!.root.findByProps({ dataInput: 'agentReasoningEffort' }).props.value;
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-action': 'save-agent' }).props.onClick();
+        await saved.promise; await Promise.resolve(); await Promise.resolve();
+      });
+      expect({ draftEffort, requestedEffort, storedEffort: registry.loadBotConfigs()[0]?.reasoningEffort })
+        .toEqual({ draftEffort: 'high', requestedEffort: 'high', storedEffort: 'high' });
+    } finally {
+      if (renderer) act(() => renderer!.unmount());
+    }
+  });
+
+  it('bounds a TERM-resistant launcher and cleans its child process at the probe deadline', async () => {
+    const parentPid = join(dir, 'parent-pid'), childPid = join(dir, 'child-pid');
+    const launcher = executable('stubborn launcher', 'trap \'\' TERM\nprintf \'%s\' "$$" > "$PARENT_PID.tmp" && mv "$PARENT_PID.tmp" "$PARENT_PID"\n/bin/sleep 60 &\nprintf \'%s\' "$!" > "$CHILD_PID.tmp" && mv "$CHILD_PID.tmp" "$CHILD_PID"\nwait\n');
+    let settled = false;
+    const startedPromise = appeared(childPid);
+    const pending = loadCodexServiceTierCatalog({ cliBin: launcher, wrapperCli: `"${launcher}"`, env: { ...env(), PARENT_PID: parentPid, CHILD_PID: childPid } })
+      .then(result => { settled = true; return result; });
+    let parent = 0, child = 0;
+    const births = new Map<number, string>();
+    const alive = (pid: number) => !!births.get(pid) && readProcessStartIdentity(pid) === births.get(pid);
+    const cleanup = () => {
+      for (const pid of [child, parent]) {
+        if (!alive(pid)) continue;
+        try { process.kill(pid, 'SIGKILL'); } catch { /* fixture already exited */ }
+      }
+    };
+    try {
+      await startedPromise;
+      parent = Number(readFileSync(parentPid, 'utf8')); child = Number(readFileSync(childPid, 'utf8'));
+      expect(parent).toBeGreaterThan(1); expect(child).toBeGreaterThan(1);
+      for (const pid of [parent, child]) {
+        const birth = readProcessStartIdentity(pid);
+        expect(birth).toEqual(expect.any(String));
+        births.set(pid, birth!);
+      }
+      await realSetTimeout(8_500);
+      const state = { settled, parentAlive: alive(parent), childAlive: alive(child) };
+      cleanup();
+      await pending;
+      expect(state).toEqual({ settled: true, parentAlive: false, childAlive: false });
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('keeps a non-Codex saved reasoning effort on a custom launcher (the unconfirmed gate is Codex-only)', async () => {
+    // Regression for review #4033 P2-2: the reasoning_capabilities_unconfirmed
+    // gate must not fire for claude-code (or any non-Codex configurable-reasoning
+    // CLI), whose static effort table still vouches for the saved level.
+    const launcher = executable('claude-w', 'exit 0\n');
+    const command = `"${launcher}"`;
+    await setup({ cliId: 'claude-code', reasoningEffort: 'high' });
+    const response = await save({
+      cliId: 'claude-code', replaceCliSelection: true, wrapperCli: command,
+      model: '', reasoningEffort: 'high',
+    });
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body).toMatchObject({ ok: true, cliId: 'claude-code', wrapperCli: command, reasoningEffort: 'high' });
+    const stored = registry.loadBotConfigs()[0]!;
+    expect(stored.cliId).toBe('claude-code');
+    expect(stored.wrapperCli).toBe(command);
+    expect(stored.reasoningEffort).toBe('high');
+  });
+
+  it('still rejects a changed Codex effort when the launcher catalogue cannot confirm it', async () => {
+    const launcher = executable('bad-catalog', 'printf \'%s\\n\' "not-a-catalog-json"\n');
+    await setup({ cliId: 'codex' });
+    const response = await save({
+      cliId: 'codex', replaceCliSelection: true, wrapperCli: `"${launcher}"`,
+      model: 'custom-model', reasoningEffort: 'high',
+    });
+    expect(response.status).toBe(400);
+    const body = await response.json();
+    expect(body).toMatchObject({ error: 'reasoning_capabilities_unconfirmed' });
+    expect(registry.loadBotConfigs()[0]?.reasoningEffort).toBeUndefined();
+  });
+});

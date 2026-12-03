@@ -1,18 +1,31 @@
 import { createHash } from 'node:crypto';
 import { normalizeRemoteRunnerBackendState } from '../adapters/backend/remote-runner-protocol.js';
 import type { DaemonSession } from '../core/types.js';
-import { sessionKey } from '../core/types.js';
+import { larkTransportEnabled, sessionAnchorId, sessionKey } from '../core/types.js';
 import type { Session } from '../types.js';
 import type { DurableCoordinationStore, DurableJson } from './durable-coordination.js';
-import { durableLarkOutboxMessage } from './durable-lark-outbox.js';
-import { durableLarkSessionControlPartition } from './durable-lark-session-control.js';
-import type { DurableSessionControlDispatchOptions } from './durable-session-control-dispatch.js';
-import { DurableSessionControlOwnerHandoffError } from './durable-session-control-errors.js';
+import {
+  durableLarkOutboxMessage,
+  type DurableLarkOutboxFallbackTarget,
+} from './durable-lark-outbox.js';
+import {
+  durableInteractiveSessionControlPartition,
+  durableLarkSessionControlPartition,
+} from './durable-lark-session-control.js';
+import type {
+  DurableSessionControlDispatchOptions,
+  DurableSessionControlReconcileResult,
+} from './durable-session-control-dispatch.js';
+import {
+  DurableActiveTakeoverUnsupportedError,
+  DurableSessionControlOwnerHandoffError,
+} from './durable-session-control-errors.js';
 import type { DurableSessionFacade } from './durable-session-facade.js';
 import {
   canonicalPrimarySession,
   commitDurableLarkSessionControl,
 } from './durable-session-primary.js';
+import { logger } from '../utils/logger.js';
 
 interface CloseResult {
   ok: boolean;
@@ -37,6 +50,21 @@ const TERMINAL_RESUME_REFUSALS = new Set([
   'not_closed',
   'resume_cancelled',
 ]);
+
+/**
+ * A control can briefly precede its canonical Session: the stream card goes
+ * out while admission is still committing. A canonical Session still missing
+ * this long after the control was written was never admitted or has been
+ * removed, so the control can never apply; retrying it forever only floods the
+ * log and holds its FIFO partition.
+ */
+const CANONICAL_SESSION_ADMISSION_HORIZON_MS = 5 * 60_000;
+
+/**
+ * A display toggle that keeps failing to reach its target mode is not worth
+ * retrying forever: settle it as an explicit no-op once it exceeds its budget.
+ */
+const PRESENTATION_CONTROL_MAX_ATTEMPTS = 8;
 
 export interface DurableLarkSessionControlRuntimeOptions {
   larkAppId: string;
@@ -129,6 +157,25 @@ function abortableWait(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+function resolveControlOutboxFallbackTarget(
+  controlRootId: string,
+  session: Session,
+): DurableLarkOutboxFallbackTarget | undefined {
+  if (!larkTransportEnabled({ chatId: session.chatId })) return undefined;
+  if (controlRootId.startsWith('om_')) {
+    return { kind: 'reply', messageId: controlRootId, replyInThread: true };
+  }
+  if (controlRootId.startsWith('oc_')) {
+    return session.chatId.startsWith('oc_')
+      ? { kind: 'send', chatId: session.chatId }
+      : undefined;
+  }
+  if (session.rootMessageId?.startsWith('om_')) {
+    return { kind: 'reply', messageId: session.rootMessageId, replyInThread: true };
+  }
+  return undefined;
+}
+
 /** Daemon-facing lifecycle adapter; keeps the daemon itself as thin wiring. */
 export function createDurableLarkSessionControlRuntime(
   options: DurableLarkSessionControlRuntimeOptions,
@@ -155,19 +202,51 @@ export function createDurableLarkSessionControlRuntime(
   );
 
   const ownedPartitionKeys = (): string[] => {
-    const sessionIds = new Set<string>();
+    const partitions = new Set<string>();
     for (const ds of options.listActiveSessions()) {
-      if (ds.larkAppId === options.larkAppId && ds.session.status === 'active') {
-        sessionIds.add(ds.session.sessionId);
+      const canonicalKey = sessionKey(sessionAnchorId(ds), options.larkAppId);
+      if (ds.larkAppId === options.larkAppId
+          && ds.session.status === 'active'
+          && options.facade().ownsLease(canonicalKey)) {
+        partitions.add(durableInteractiveSessionControlPartition(
+          options.larkAppId,
+          ds.session.sessionId,
+        ));
+        partitions.add(durableLarkSessionControlPartition(
+          options.larkAppId,
+          ds.session.sessionId,
+        ));
       }
     }
     for (const session of options.listPersistedSessions()) {
       if (session.larkAppId === options.larkAppId && session.status === 'closed') {
-        sessionIds.add(session.sessionId);
+        partitions.add(durableInteractiveSessionControlPartition(
+          options.larkAppId,
+          session.sessionId,
+        ));
       }
     }
-    return [...sessionIds].map(sessionId =>
-      durableLarkSessionControlPartition(options.larkAppId, sessionId));
+    return [...partitions];
+  };
+
+  /**
+   * A first turn's card reaches the canonical record only with the turn's first
+   * durable output, so while the opening turn is still starting the record may
+   * have no streamCardId yet. Match by topic + Session id in that window (still
+   * checking any live local card id), and enforce strict card match once the
+   * record names a card.
+   */
+  const closeCardMatches = (session: Session, sessionId: string, cardMessageId: string): string | undefined => {
+    if (session.streamCardId) {
+      return session.streamCardId === cardMessageId ? undefined : 'card is not the canonical current card';
+    }
+    if (!cardMessageId.startsWith('om_')) return 'card id is not a message id';
+    const local = options.findActiveSession(sessionId);
+    if (local && local.larkAppId === options.larkAppId && local.session.status === 'active'
+        && local.streamCardId?.startsWith('om_') && local.streamCardId !== cardMessageId) {
+      return 'card is not the live current card';
+    }
+    return undefined;
   };
 
   const authorizeBeforeAck = async (raw: unknown): Promise<boolean> => {
@@ -181,6 +260,13 @@ export function createDurableLarkSessionControlRuntime(
     const rootId = value?.root_id;
     const operatorOpenId = operator?.open_id;
     const cardMessageId = context?.open_message_id ?? data?.open_message_id;
+    const refuse = (reason: string): false => {
+      logger.warn(
+        `[card-action] durable control refused: app=${options.larkAppId} action=${String(actionType)} `
+        + `session=${typeof sessionId === 'string' ? sessionId : '-'} reason=${reason}`,
+      );
+      return false;
+    };
     if ((actionType !== 'close' && actionType !== 'resume' && actionType !== 'toggle_display')
         || typeof sessionId !== 'string'
         || typeof rootId !== 'string'
@@ -190,15 +276,36 @@ export function createDurableLarkSessionControlRuntime(
         || value?.visibility === 'private') return false;
     const session = canonicalPrimarySession(
       await options.store.readSession(sessionKey(rootId, options.larkAppId)));
-    if (!session || session.larkAppId !== options.larkAppId
-        || session.sessionId !== sessionId
-        || session.streamCardId !== cardMessageId
-        || (actionType === 'close' && session.status !== 'active')
-        || (actionType === 'resume' && session.status !== 'closed')
-        || (actionType === 'toggle_display'
-          && (session.status !== 'active'
-            || (value?.target_display_mode !== 'hidden'
-              && value?.target_display_mode !== 'screenshot')))) return false;
+    if (!session) {
+      if (actionType !== 'toggle_display'
+          || (value?.target_display_mode !== 'hidden'
+            && value?.target_display_mode !== 'screenshot')) return refuse('canonical Session is missing');
+      const local = options.findActiveSession(sessionId);
+      if (!local
+          || local.larkAppId !== options.larkAppId
+          || local.session.status !== 'active'
+          || sessionAnchorId(local) !== rootId
+          || local.streamCardId !== cardMessageId) return refuse('no live local target for this card');
+      return options.canOperate(local.session.chatId, operatorOpenId);
+    }
+    if (session.larkAppId !== options.larkAppId) {
+      return refuse('canonical Session belongs to another application');
+    }
+    if (session.sessionId !== sessionId) return refuse('canonical Session was replaced');
+    if (actionType === 'close' && session.status !== 'active') return refuse('canonical Session is not active');
+    if (actionType === 'resume' && session.status !== 'closed') return refuse('canonical Session is not closed');
+    if (actionType === 'toggle_display'
+        && (session.status !== 'active'
+          || (value?.target_display_mode !== 'hidden'
+            && value?.target_display_mode !== 'screenshot'))) {
+      return refuse('display target is not applicable');
+    }
+    if (actionType === 'close') {
+      const mismatch = closeCardMatches(session, sessionId, cardMessageId);
+      if (mismatch) return refuse(mismatch);
+    } else if (actionType === 'resume' && session.streamCardId !== cardMessageId) {
+      return refuse('card is not the canonical current card');
+    }
     // toggle_display is a SENSITIVE_CARD_ACTIONS member: the same canOperate
     // gate the card handler applies, moved before ACK so a click it would drop
     // never enters the durable lane (#2062 F2, defence in depth).
@@ -229,7 +336,9 @@ export function createDurableLarkSessionControlRuntime(
     if (!session
         || session.larkAppId !== options.larkAppId
         || session.sessionId !== sessionId
-        || session.streamCardId !== cardMessageId
+        || (actionType === 'close'
+          ? closeCardMatches(session, sessionId, cardMessageId) !== undefined
+          : session.streamCardId !== cardMessageId)
         || (actionType === 'close' && session.status !== 'active')
         || (actionType === 'resume' && session.status !== 'closed')
         || !options.canOperate(session.chatId, operatorOpenId)) return undefined;
@@ -251,22 +360,82 @@ export function createDurableLarkSessionControlRuntime(
     }
     const canonicalKey = sessionKey(control.rootId, options.larkAppId);
     const canonicalSession = canonicalPrimarySession(await options.store.readSession(canonicalKey));
-    if (!canonicalSession
-        || canonicalSession.larkAppId !== options.larkAppId
-        || canonicalSession.sessionId !== control.sessionId) {
-      throw new Error('durable lifecycle control canonical Session is unavailable');
+    if (!canonicalSession || canonicalSession.larkAppId !== options.larkAppId) {
+      if (now() - context.claim.event.createdAt < CANONICAL_SESSION_ADMISSION_HORIZON_MS) {
+        throw new Error('durable lifecycle control canonical Session is unavailable');
+      }
+      const reason = 'canonical Session does not exist';
+      return {
+        kind: 'ignored',
+        reason,
+        settleExistingOperation: {
+          result: {
+            version: 1,
+            type: 'botmux.lark.session-control-result',
+            action: control.action,
+            status: 'missing',
+            applied: false,
+            ignored: true,
+            reason,
+          } as unknown as DurableJson,
+          evidence: {
+            source: 'canonical-session',
+            action: control.action,
+            status: 'missing',
+            reason,
+          } as unknown as DurableJson,
+        },
+      };
+    }
+    const terminalIgnore = (reason: string) => ({
+      kind: 'ignored' as const,
+      reason,
+      settleExistingOperation: {
+        result: {
+          version: 1,
+          type: 'botmux.lark.session-control-result',
+          action: control.action,
+          status: canonicalSession.status,
+          applied: false,
+          ignored: true,
+          reason,
+        } as unknown as DurableJson,
+        evidence: {
+          source: 'canonical-session',
+          action: control.action,
+          status: canonicalSession.status,
+          reason,
+        } as unknown as DurableJson,
+      },
+    });
+    // A closed Session may be replaced by a new logical Session at the same
+    // conversation root. Controls for the retired session can never become
+    // applicable again; settle them terminally so they cannot head-of-line
+    // block newer controls.
+    if (canonicalSession.sessionId !== control.sessionId) {
+      return terminalIgnore('canonical Session was replaced');
     }
     if (control.action === 'resume' && canonicalSession.status !== 'closed') {
-      return { kind: 'ignored', reason: 'canonical Session is no longer closed' };
+      return terminalIgnore('canonical Session is no longer closed');
+    }
+    if ((control.action === 'handoff' || control.action === 'terminalize_orphan')
+        && canonicalSession.status !== 'active') {
+      return terminalIgnore('canonical Session is no longer active');
     }
     if (control.action === 'close' && canonicalSession.status !== 'active'
         && canonicalSession.status !== 'closed') {
       return { kind: 'ignored', reason: 'canonical Session cannot be closed' };
     }
     if (control.action === 'toggle_display' && canonicalSession.status !== 'active') {
-      return { kind: 'ignored', reason: 'canonical Session is not active' };
+      // Settle any already-created control operation so the inbox row and
+      // control ledger cannot diverge after the Session closes.
+      return terminalIgnore('canonical Session is not active');
     }
-    if (source === 'lark-card' && canonicalSession.streamCardId !== control.cardMessageId) {
+    if (source === 'lark-card'
+        && control.action !== 'toggle_display'
+        && (control.action === 'close'
+          ? closeCardMatches(canonicalSession, control.sessionId, control.cardMessageId) !== undefined
+          : canonicalSession.streamCardId !== control.cardMessageId)) {
       return {
         kind: 'ignored',
         reason: `${control.action} card no longer owns the canonical Session lifecycle`,
@@ -279,6 +448,15 @@ export function createDurableLarkSessionControlRuntime(
         && !options.canOperate(canonicalSession.chatId, control.operatorOpenId)) {
       return { kind: 'ignored', reason: 'operator is not allowed to control this Session' };
     }
+    if (control.action === 'handoff'
+        && options.facade().ownerId === control.retiringOwnerId) {
+      throw new DurableSessionControlOwnerHandoffError(
+        'retiring Session owner cannot consume its own handoff request',
+      );
+    }
+    if (control.action === 'handoff' || control.action === 'terminalize_orphan') {
+      return terminalIgnore(`${control.action} requires remote-runner lifecycle support`);
+    }
     if (control.action !== 'toggle_display'
         && (canonicalSession.title?.startsWith('Adopt:') || canonicalSession.adoptedFrom)) {
       return { kind: 'ignored', reason: 'adopted Sessions do not support durable lifecycle control' };
@@ -287,7 +465,16 @@ export function createDurableLarkSessionControlRuntime(
     let live = options.findActiveSession(control.sessionId);
     let persisted = options.getPersistedSession(control.sessionId);
     if (control.action === 'toggle_display' && !live) {
-      throw new Error('active presentation target is owned by another replica');
+      if (context.claim.attempts <= 2) {
+        throw new DurableSessionControlOwnerHandoffError(
+          'active presentation target is owned by another replica',
+        );
+      }
+      return terminalIgnore('stale presentation control no longer has a local active target');
+    }
+    if (control.action === 'toggle_display'
+        && context.claim.attempts > PRESENTATION_CONTROL_MAX_ATTEMPTS) {
+      return terminalIgnore('presentation control did not converge within its retry budget');
     }
     if (control.action === 'close' && canonicalSession.status === 'active') {
       if (!live) {
@@ -308,18 +495,33 @@ export function createDurableLarkSessionControlRuntime(
         // While the old owner is still live this remains retryable; once its
         // lease expires, any replica can materialize and apply the control.
         if (persisted?.status !== 'closed') {
-          const takeover = await options.takeOverActiveSession?.(canonicalKey, canonicalSession);
-          if (takeover && 'kind' in takeover && takeover.kind === 'retry') {
-            throw new DurableSessionControlOwnerHandoffError(takeover.reason);
+          let takeover: Awaited<ReturnType<NonNullable<typeof options.takeOverActiveSession>>>;
+          try {
+            takeover = await options.takeOverActiveSession?.(canonicalKey, canonicalSession);
+          } catch (error) {
+            if (!(error instanceof DurableActiveTakeoverUnsupportedError)) throw error;
+            // The lease was free, yet no replica can ever reattach this Session;
+            // settle the close directly so it never retries forever.
+            persisted = options.materializeClosedSession({
+              ...structuredClone(canonicalSession),
+              status: 'closed',
+              closedAt: new Date(now()).toISOString(),
+            });
           }
-          live = options.findActiveSession(control.sessionId);
-          persisted = options.getPersistedSession(control.sessionId);
-          if (!live || live.session.sessionId !== canonicalSession.sessionId) {
-            throw new Error('active control target could not be taken over by this replica');
+          if (persisted?.status !== 'closed') {
+            if (takeover && 'kind' in takeover && takeover.kind === 'retry') {
+              throw new DurableSessionControlOwnerHandoffError(takeover.reason);
+            }
+            live = options.findActiveSession(control.sessionId);
+            persisted = options.getPersistedSession(control.sessionId);
+            if (!live || live.session.sessionId !== canonicalSession.sessionId) {
+              throw new Error('active control target could not be taken over by this replica');
+            }
           }
         }
       }
-      if (source === 'lark-card' && live && live.streamCardId !== control.cardMessageId) {
+      if (source === 'lark-card' && live && live.streamCardId !== control.cardMessageId
+          && (canonicalSession.streamCardId || live.streamCardId?.startsWith('om_'))) {
         return { kind: 'ignored', reason: 'close card no longer owns the active Session lifecycle' };
       }
     }
@@ -342,8 +544,11 @@ export function createDurableLarkSessionControlRuntime(
       rootId: control.rootId,
       operatorOpenId: control.operatorOpenId,
       cardMessageId: control.cardMessageId,
+      ...(control.action === 'toggle_display'
+        ? { targetDisplayMode: record(value)?.target_display_mode }
+        : {}),
     } as unknown as DurableJson;
-    const effectiveCardMessageId = source === 'lark-card'
+    const effectiveCardMessageId = (source === 'lark-card' && control.action !== 'toggle_display')
       ? control.cardMessageId
       : canonicalSession.streamCardId;
     const closeCard = control.action === 'close'
@@ -614,7 +819,7 @@ export function createDurableLarkSessionControlRuntime(
             error: `resume result requires reconciliation: ${resumed.error}`,
           };
         },
-        reconcile: async signal => {
+        reconcile: async (signal): Promise<DurableSessionControlReconcileResult> => {
           if (control.action === 'toggle_display') {
             const reconciled = observed();
             return reconciled
@@ -622,7 +827,7 @@ export function createDurableLarkSessionControlRuntime(
               : {
                   kind: 'not_applied',
                   error: 'presentation target mode is not installed',
-                  evidence: { source: 'active-session', status: 'active' } as DurableJson,
+                  evidence: { source: 'active-session', status: 'active' },
                 };
           }
           if (control.action === 'close') {
@@ -696,13 +901,15 @@ export function createDurableLarkSessionControlRuntime(
             }
           }
           const digest = createHash('sha256').update(control.operationId, 'utf8').digest('hex');
+          const fallbackTarget = resolveControlOutboxFallbackTarget(control.rootId, current);
           const enqueue = async (message: ReturnType<typeof durableLarkOutboxMessage>, label: string) => {
             const enqueued = await options.store.enqueueOutbox({ lease: committed.lease, message });
             if (enqueued.kind === 'conflict' || enqueued.kind === 'stale_lease') {
               throw new Error(`durable control ${label} output failed: ${enqueued.kind}`);
             }
           };
-          if (typeof parsed.cardJson === 'string' && parsed.cardJson
+          if (larkTransportEnabled({ chatId: current.chatId })
+              && typeof parsed.cardJson === 'string' && parsed.cardJson
               && typeof effectiveCardMessageId === 'string'
               && effectiveCardMessageId.startsWith('om_')) {
             await enqueue(durableLarkOutboxMessage({
@@ -717,14 +924,12 @@ export function createDurableLarkSessionControlRuntime(
               visibleAt: now(),
             }), 'card');
           }
-          if (typeof parsed.noticeText === 'string' && parsed.noticeText) {
+          if (typeof parsed.noticeText === 'string' && parsed.noticeText && fallbackTarget) {
             await enqueue(durableLarkOutboxMessage({
               messageId: `control_notice_${digest}`,
               sessionKey: canonicalKey,
               larkAppId: options.larkAppId,
-              target: control.rootId.startsWith('om_')
-                ? { kind: 'reply', messageId: control.rootId, replyInThread: true }
-                : { kind: 'send', chatId: current.chatId },
+              target: fallbackTarget,
               content: parsed.noticeText,
               msgType: 'text',
               providerUuid: `bcn_${digest.slice(0, 40)}`,
@@ -740,5 +945,10 @@ export function createDurableLarkSessionControlRuntime(
     };
   };
 
-  return { ownedPartitionKeys, authorizeBeforeAck, pendingCardBeforeAck, resolve };
+  return {
+    ownedPartitionKeys,
+    authorizeBeforeAck,
+    pendingCardBeforeAck,
+    resolve,
+  };
 }

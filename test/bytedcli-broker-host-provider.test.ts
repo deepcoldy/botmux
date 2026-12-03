@@ -76,6 +76,14 @@ describe('production host credential assembly through fake SDK only', () => {
       .rejects.toMatchObject({ code: 'actor_auth_required' });
     expect(s.calls).toEqual([]);
   });
+  it.each([{state:'unavailable',detail:'temporary outage'},{state:'unbound'},
+    {state:'granted',identity:{tool:'lark-cli'}}])('does not classify platform failure %j as a missing personal login',async result=>{
+    const s=setup();platform.binding='binding';platform.result=result;
+    const resolver=await createBytedcliHostCredentialResolver(s.options);
+    await expect(resolver.actor({...s.request,botAppId:'app',sessionId:'session',actor:{...s.request.actor,source:'auto'}}))
+      .rejects.toMatchObject({code:'executor_unavailable'});
+    expect(s.calls).toEqual([]);
+  });
 });
 
 it('personal status projection uses the trusted minimal-env host runner without exposing provider bodies',async()=>{
