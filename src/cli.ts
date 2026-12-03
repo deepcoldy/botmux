@@ -18734,21 +18734,35 @@ async function cmdDispatchTree(rest: string[]): Promise<void> {
     }));
     return;
   }
-  // Default-off: the daemon (the only side that can read the host config in a
-  // sandbox) tells the CLI what to say; exit 0 so orchestration scripts that
-  // call this for a refresh do not treat "feature off" as a failure.
-  if (result.enabled === false) {
-    console.log(result.hint ?? '任务树卡片当前未开启。');
-    return;
-  }
+  // `--root` is an explicit read-only projection. The daemon returns the tree
+  // whenever includeTree is requested, including with the card switch off (the
+  // read-only path builds the same tree without posting or writing), so the
+  // filter and its not-found exit apply in both switch states and the help
+  // text's "text and --json both support --root" promise holds.
   if (root) {
     if (!result.tree) dispatchTreeFail(false, 1, 'tree_unavailable', '当前 daemon 未返回任务树，无法按 --root 过滤。');
     const filtered = filterDispatchTaskTree(result.tree, root);
     if (filtered.nodes.length === 0) dispatchTreeFail(false, 1, 'dispatch_root_not_found', `没有找到派发根 ${root}。`);
     console.log(renderDispatchTaskTreeText(filtered));
-  } else {
-    console.log(result.text ?? '');
+    if (result.enabled === false) {
+      // The filtered view is read-only; keep the enablement hint as a trailing
+      // note instead of replacing the requested subtree with it.
+      console.log('');
+      console.log(result.hint ?? '任务树卡片当前未开启。');
+    } else {
+      console.log(result.messageId ? `\n卡片: ${result.messageId}` : '\n还没有派发记录，没有发卡片。');
+    }
+    return;
   }
+  // Without `--root` this stays the card-refresh command: when the switch is
+  // off the daemon (the only side that can read the host config in a sandbox)
+  // tells the CLI what to say; exit 0 so orchestration scripts that call this
+  // for a refresh do not treat "feature off" as a failure.
+  if (result.enabled === false) {
+    console.log(result.hint ?? '任务树卡片当前未开启。');
+    return;
+  }
+  console.log(result.text ?? '');
   console.log(result.messageId ? `\n卡片: ${result.messageId}` : '\n还没有派发记录，没有发卡片。');
 }
 

@@ -117,7 +117,7 @@ These commands are mostly run by the bots themselves; you rarely type them. For 
 | `botmux dispatch ... --kind review` | Mark the child topic as a review in the task tree (default is task) |
 | `botmux dispatch ... --task-id <id> --task-url <https link>` | Show a requirement ID / link in the task-tree card header |
 | `botmux dispatch ... --model <model> --reasoning-effort <level>` | Pick the model and reasoning effort for a new child topic (single bot, new topic only, and the target bot's CLI must support choosing a model) |
-| `botmux dispatch tree [--root <dispatch root message ID>] [--json]` | Refresh the task-tree card manually and print a text version; `--json` prints the structured tree (nodes, per-state summary, requirement); `--root` shows one child task; if the feature is off, the text version just tells you where to enable it while `--json` still reads the tree |
+| `botmux dispatch tree [--root <dispatch root message ID>] [--json]` | Refresh the task-tree card manually and print a text version; `--json` prints the structured tree (nodes, per-state summary, requirement); `--root` shows one child task in both text and JSON modes — with the card switch off the text mode still filters read-only and appends the enablement hint, and a missing dispatch root exits non-zero; without `--root`, the plain text command only shows where to enable the feature when it is off, while `--json` always reads the tree |
 | `botmux report --status <status> "<progress>"` | A child bot reports progress to the main bot; status is one of `pending` `in_progress` `blocked` `completed` `failed` |
 
 Run `botmux dispatch --help` for all options.

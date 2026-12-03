@@ -117,7 +117,7 @@ review 类子话题会带「［审查］」标记。卡片头部还可以显示�
 | `botmux dispatch ... --kind review` | 在任务树里把这个子话题标成「审查」（默认是任务） |
 | `botmux dispatch ... --task-id <需求ID> --task-url <https 链接>` | 把需求 ID / 链接显示在任务树卡片头部 |
 | `botmux dispatch ... --model <模型> --reasoning-effort <强度>` | 为新子话题指定模型和推理强度（只支持单个 bot 的新话题，且目标 bot 的 CLI 要支持指定模型） |
-| `botmux dispatch tree [--root <派发根消息ID>] [--json]` | 手动刷新任务树卡片，并打印文字版；`--json` 输出结构化任务树（节点、状态汇总、需求）；`--root` 只看一个子任务；功能没开时文字版只提示开关位置，`--json` 仍可只读查看任务树 |
+| `botmux dispatch tree [--root <派发根消息ID>] [--json]` | 手动刷新任务树卡片，并打印文字版；`--json` 输出结构化任务树（节点、状态汇总、需求）；`--root` 只看一个子任务，文字版与 `--json` 都适用——卡片开关关闭时文字版也只读过滤并在末尾附开启提示，派发根不存在时非 0 退出；不带 `--root` 的纯文字命令在功能没开时只提示开关位置，`--json` 任何时候都可只读查看任务树 |
 | `botmux report --status <状态> "<进展>"` | 子 bot 把进展发回主 bot；状态可选 `pending` `in_progress` `blocked` `completed` `failed` |
 
 完整参数用 `botmux dispatch --help` 查看。

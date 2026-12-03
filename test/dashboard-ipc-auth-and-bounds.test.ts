@@ -345,7 +345,7 @@ describe('dispatch-tree IPC aperture', () => {
     expect(body.detail).toContain('daemon');
   }, 60_000);
 
-  it('the CLI text mode filters with --root when enabled and keeps the default-off hint when disabled', async () => {
+  it('the CLI text mode filters with --root in both switch states and keeps the hint as a trailing note when disabled', async () => {
     const env = prepareCliFixture();
     writeFileSync(join(tempDir, 'orchestrate-dispatch.json'), JSON.stringify({
       om_child_a: { orchSessionId: SESSION_ID, targetChatId: 'oc_x', targetAppIds: [APP_ID], title: '子任务 A', status: 'accepted', createdAt: '2026-11-03T01:00:00.000Z' },
@@ -356,10 +356,25 @@ describe('dispatch-tree IPC aperture', () => {
     }));
     const updateSpy = vi.spyOn(larkClient, 'updateMessage').mockResolvedValue(undefined);
 
+    // Card switch off (default): text --root is still a read-only filtered view;
+    // the enablement hint follows the filtered tree instead of replacing it.
     const disabled = await runCli(['dispatch', 'tree', '--root', 'om_child_b', '--session-id', SESSION_ID], env);
     expect(disabled.status, disabled.stderr).toBe(0);
     expect(disabled.stderr).toBe('');
+    expect(disabled.stdout).toContain('om_child_b');
+    expect(disabled.stdout).toContain('子任务 B');
+    expect(disabled.stdout).toContain('共 1 项');
     expect(disabled.stdout).toContain('任务树卡片');
+    expect(disabled.stdout).not.toContain('om_child_a');
+    expect(disabled.stdout).not.toContain('子任务 A');
+    expect(updateSpy).not.toHaveBeenCalled();
+
+    // A missing root is a plain-text failure with exit 1 even when the switch
+    // is off (the hint must not swallow the explicit filter request).
+    const disabledMissing = await runCli(['dispatch', 'tree', '--root', 'om_missing', '--session-id', SESSION_ID], env);
+    expect(disabledMissing.status).toBe(1);
+    expect(disabledMissing.stdout).toBe('');
+    expect(disabledMissing.stderr).toContain('om_missing');
     expect(updateSpy).not.toHaveBeenCalled();
 
     process.env.BOTMUX_DISPATCH_TASK_TREE_CARD_ENABLED = 'true';
