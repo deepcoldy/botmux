@@ -13,9 +13,6 @@
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { readFileSync, mkdirSync, existsSync, unlinkSync } from 'node:fs';
-import { atomicWriteFileSync } from '../utils/atomic-write.js';
-import { join, dirname } from 'node:path';
 import { config } from '../config.js';
 import { formatUrlHost } from '../core/dashboard-url.js';
 import { jsonRes } from './http.js';
@@ -34,7 +31,7 @@ import { removeTeamFederation, removeDeployment } from '../services/federation-s
 import { loadBotConfigs, getBot, type BotConfig } from '../bot-registry.js';
 import { ensureDashboardLarkClient } from './lark-client.js';
 import { setBotCapability, clearBotCapability } from '../services/bot-profile-store.js';
-import { readTeamRoleInjectMode, readTeamRoleInjectModeStrict, writeTeamRoleInjectMode, type RoleInjectMode } from '../core/role-resolver.js';
+import { MAX_ROLE_BYTES, TeamRoleReadError, readTeamRoleInjectMode, readTeamRoleForDisplay, updateTeamRole, withTeamRoleLock } from '../core/role-resolver.js';
 import { setBotOwner } from '../services/bot-owner-store.js';
 import { setDeploymentOwner } from '../services/deployment-identity.js';
 import { createPairing, getPairingStatus, consumePairing } from '../services/pairing-store.js';
@@ -180,25 +177,7 @@ export async function resolveOwnerCandidatesFromAllowedUsers(d: OwnerResolveDeps
   return [...byUnion.values()];
 }
 
-// Keep in sync with MAX_ROLE_BYTES in core/role-resolver.ts.
-const MAX_ROLE_BYTES = 32 * 1024;
-/** Team-level role file at {dataDir}/team-roles/{larkAppId}.md (matches role-resolver). */
-function teamRolePath(dataDir: string, larkAppId: string): string {
-  return join(dataDir, 'team-roles', `${larkAppId}.md`);
-}
-function writeTeamRole(dataDir: string, larkAppId: string, content: string): string {
-  const fp = teamRolePath(dataDir, larkAppId);
-  mkdirSync(dirname(fp), { recursive: true });
-  let out = content.trim();
-  const buf = Buffer.from(out, 'utf-8');
-  if (buf.length > MAX_ROLE_BYTES) {
-    let end = MAX_ROLE_BYTES;
-    while (end > 0 && (buf[end] & 0xc0) === 0x80) end--; // don't split a codepoint
-    out = buf.subarray(0, end).toString('utf-8');
-  }
-  atomicWriteFileSync(fp, out);
-  return out;
-}
+
 
 async function readBody(req: IncomingMessage, maxBytes = 64 * 1024): Promise<any> {
   const chunks: Buffer[] = [];
@@ -430,12 +409,12 @@ export async function handleFederationSpokeApi(
     const localIds = new Set(buildTeamRoster(dataDir, undefined, undefined, live).bots.map(b => b.larkAppId));
     if (!localIds.has(larkAppId)) { jsonRes(res, 404, { ok: false, error: 'not_a_local_bot' }); return true; }
     if (field === 'role' && method === 'GET') {
-      const fp = teamRolePath(dataDir, larkAppId);
-      jsonRes(res, 200, {
-        ok: true,
-        role: existsSync(fp) ? readFileSync(fp, 'utf-8') : '',
-        injectMode: readTeamRoleInjectMode(larkAppId),
-      });
+      try {
+        const value = withTeamRoleLock(larkAppId, () => readTeamRoleForDisplay(larkAppId, dataDir), dataDir);
+        jsonRes(res, 200, { ok: true, ...value });
+      } catch {
+        jsonRes(res, 500, { ok: false, error: 'role_read_failed' });
+      }
       return true;
     }
     if (method === 'PUT') {
@@ -444,44 +423,34 @@ export async function handleFederationSpokeApi(
       // byte as six characters. Keep the persisted role's own limit unchanged.
       const bodyLimit = field === 'role' ? 2 * MAX_ROLE_BYTES * 6 + 1024 : undefined;
       try { body = await readBody(req, bodyLimit); } catch { jsonRes(res, 400, { ok: false, error: 'bad_json' }); return true; }
-      let storedRole: string | undefined;
       if (field === 'capability') {
         const cap = String(body?.capability ?? '').trim();
         if (cap) setBotCapability(dataDir, larkAppId, cap); else clearBotCapability(dataDir, larkAppId);
       } else {
-        // Compare after reading the request, with no await before the write.
-        // Legacy callers omit both expectations and retain their existing API.
-        if (body?.expectedRole !== undefined || body?.expectedInjectMode !== undefined) {
-          const fp = teamRolePath(dataDir, larkAppId);
-          let current: string;
-          let currentInjectMode: RoleInjectMode;
-          try {
-            current = existsSync(fp) ? readFileSync(fp, 'utf-8') : '';
-            currentInjectMode = readTeamRoleInjectModeStrict(larkAppId);
-          } catch {
-            jsonRes(res, 500, { ok: false, error: 'role_read_failed' });
-            return true;
-          }
-          if (body.expectedRole !== current || body.expectedInjectMode !== currentInjectMode) {
+        const conditional = body?.expectedRole !== undefined || body?.expectedInjectMode !== undefined;
+        const mode = body?.injectMode;
+        const expectedMode = body?.expectedInjectMode;
+        if (conditional && (typeof body.expectedRole !== 'string' || (expectedMode !== 'once' && expectedMode !== 'every'))) {
+          jsonRes(res, 409, { ok: false, error: 'role_changed' });
+          return true;
+        }
+        try {
+          const value = updateTeamRole(larkAppId, {
+            role: String(body?.role ?? ''), ...(mode === 'once' || mode === 'every' ? { injectMode: mode } : {}),
+          }, conditional ? { role: body.expectedRole, injectMode: expectedMode } : undefined, dataDir);
+          if (!value) {
             jsonRes(res, 409, { ok: false, error: 'role_changed' });
             return true;
           }
-        }
-        const role = String(body?.role ?? '').trim();
-        storedRole = '';
-        if (role) storedRole = writeTeamRole(dataDir, larkAppId, role);
-        else { try { unlinkSync(teamRolePath(dataDir, larkAppId)); } catch { /* already gone */ } }
-        // Bot-level default injection mode travels with the team role. Only
-        // persist when the caller sends it (older clients omit the field).
-        if (body?.injectMode === 'once' || body?.injectMode === 'every') {
-          writeTeamRoleInjectMode(larkAppId, body.injectMode as RoleInjectMode);
+          jsonRes(res, 200, { ok: true, role: value.role, injectMode: value.injectMode });
+          return true;
+        } catch (error) {
+          if (!(error instanceof TeamRoleReadError)) throw error;
+          jsonRes(res, 500, { ok: false, error: 'role_read_failed' });
+          return true;
         }
       }
-      jsonRes(res, 200, {
-        ok: true,
-        ...(storedRole !== undefined ? { role: storedRole } : {}),
-        injectMode: readTeamRoleInjectMode(larkAppId),
-      });
+      jsonRes(res, 200, { ok: true, injectMode: readTeamRoleInjectMode(larkAppId, dataDir) });
       return true;
     }
     jsonRes(res, 405, { ok: false, error: 'method_not_allowed' });
