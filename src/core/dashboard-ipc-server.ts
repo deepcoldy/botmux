@@ -25,7 +25,7 @@ import { readDurableProcessIdentity } from '../utils/process-identity.js';
 import { isFeedGroupSelection, setChatFeedGroup } from '../services/chat-feed-groups.js';
 import { readOncallDeploymentEnv } from '../services/oncall-deployment-config.js';
 import { loadOncallPresetOptions } from '../services/oncall-preset-options.js';
-import { loadOncallGroupTarget, readOncallGroupSettings, saveOncallGroupTarget } from '../services/oncall-group-client.js';
+import { loadOncallGroupTarget, normalizeOncallGroupTarget, readOncallDeploymentConnection, readOncallGroupSettings, saveOncallGroupTarget } from '../services/oncall-group-client.js';
 import { readOncallBusinessName, readOncallChoices } from '../services/oncall-platform.js';
 import { ModelPinBusyError, modelPinClearError } from './model-pin.js';
 import { botModelPins, clearModelPins } from './model-pin-store.js';
@@ -15048,7 +15048,21 @@ async function oncallTargetPresentation() {
   const deployment = readOncallDeploymentEnv();
   const settings = readOncallGroupSettings(config.session.dataDir, cachedLarkAppId);
   const secret = deployment.ONCALL_SERVICE_SECRET?.trim() ?? '';
-  const state = { ...settings, credentialActive: Boolean(secret) };
+  const state: Record<string, unknown> = { ...settings, credentialActive: Boolean(secret) };
+  const routes = (() => { try { return getBot(cachedLarkAppId).config.oncallGroup?.routes ?? []; } catch { return []; } })();
+  if (settings.connectionReady && secret && routes.length) {
+    const conn = readOncallDeploymentConnection(config.session.dataDir, cachedLarkAppId, deployment);
+    const tenantIds = [...new Set(routes.map(route => route.target.tenantId).filter(id => Number.isSafeInteger(id) && id > 0))];
+    const entries = await Promise.all(tenantIds.map(async tenantId => {
+      try {
+        const tenantName = await readOncallBusinessName(normalizeOncallGroupTarget({ ...conn, tenantId }), secret);
+        return [String(tenantId), { tenantName, connectionOk: true }] as const;
+      } catch (error) {
+        return [String(tenantId), { connectionOk: false, connectionError: error instanceof Error ? error.message : '连接校验失败' }] as const;
+      }
+    }));
+    state.routeTargets = Object.fromEntries(entries);
+  }
   if (!settings.target || !settings.connectionReady || !secret) return state;
   try {
     const tenantName = await readOncallBusinessName(loadOncallGroupTarget(config.session.dataDir, cachedLarkAppId, deployment), secret);
@@ -15081,11 +15095,26 @@ ipcRoute('POST', '/api/bot-oncall-target/choices', requireBoundBot(async (req, r
   } catch (error) { jsonRes(res, 400, { ok: false, error: error instanceof Error ? error.message : '区域和分类读取失败' }); }
 }));
 
-ipcRoute('POST', '/api/bot-oncall-target/check', requireBoundBot(async (_req, res) => {
+ipcRoute('POST', '/api/bot-oncall-target/check', requireBoundBot(async (req, res) => {
+  const body = await readJsonBodyOrBadJson<{ tenantId?: unknown }>(req, res);
+  if (body === BAD_JSON) return;
   try {
     const deployment = readOncallDeploymentEnv();
-    const choices = await readOncallChoices(loadOncallGroupTarget(config.session.dataDir, cachedLarkAppId, deployment), deployment.ONCALL_SERVICE_SECRET?.trim() ?? '', '');
-    jsonRes(res, 200, { ok: true, regions: Object.keys(choices.regions), checkedAtMs: Date.now(), createPermissionVerified: false });
+    const secret = deployment.ONCALL_SERVICE_SECRET?.trim() ?? '';
+    let target;
+    if (body?.tenantId !== undefined) {
+      if (!Number.isSafeInteger(body.tenantId) || Number(body.tenantId) <= 0) {
+        return jsonRes(res, 400, { ok: false, error: '请选择有效业务线' });
+      }
+      target = normalizeOncallGroupTarget({ ...readOncallDeploymentConnection(config.session.dataDir, cachedLarkAppId, deployment), tenantId: Number(body.tenantId) });
+    } else {
+      target = loadOncallGroupTarget(config.session.dataDir, cachedLarkAppId, deployment);
+    }
+    const [choices, tenantName] = await Promise.all([
+      readOncallChoices(target, secret, ''),
+      readOncallBusinessName(target, secret).catch(() => ''),
+    ]);
+    jsonRes(res, 200, { ok: true, regions: Object.keys(choices.regions), ...(tenantName ? { tenantName } : {}), checkedAtMs: Date.now(), createPermissionVerified: false });
   } catch (error) { jsonRes(res, 400, { ok: false, error: error instanceof Error ? error.message : '连接校验失败' }); }
 }));
 

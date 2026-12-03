@@ -114,7 +114,7 @@ import { resolveRegularGroupMode, resolveGroupMentionMode, isSoloGroupMentionByp
 import { buildSummaryCommandPrompt, type SummaryChatKind, type SummaryCommandMatch, type SummaryCommandRuntimeContext } from './summary-command.js';
 import { DEFAULT_SUMMARY_PROMPT, summaryRangeFromBotConfig } from '../../services/summary-range-store.js';
 import { isSubstituteEnabledForChat } from '../../services/substitute-chat-toggle-store.js';
-import { oncallPrivateIntakeEnabled } from '../../services/oncall-group-policy.js';
+import { hasOncallGroupChat, oncallPrivateIntakeEnabled } from '../../services/oncall-group-policy.js';
 import { OncallPrivateIntakeStore, privateIntakeDeliveryId, type OncallPrivateIntake } from '../../services/oncall-private-intake.js';
 import { OncallGroupStore } from '../../services/oncall-group-store.js';
 import { evaluatePrivateOncallAccess } from '../../services/oncall-private-access.js';
@@ -4754,7 +4754,7 @@ async function dispatchHumanMessageViaHandlers(
         payload.ctx.durablePrimaryDispatch?.signal.throwIfAborted();
         payload.beforeDispatch?.();
         const intake = payload.ctx.oncallPrivateIntake;
-        if (!getBot(appId).config.oncallGroup?.chatIds.includes(intake.groupChatId)) return;
+        if (!hasOncallGroupChat(getBot(appId).config.oncallGroup, intake.groupChatId)) return;
         new OncallPrivateIntakeStore(config.session.dataDir).recordReply(intake, payload.ctx.messageId);
       }
       return ownsSession()
@@ -6901,7 +6901,7 @@ export function createLarkEventDispatcherRuntime(
           primary?.context.signal.throwIfAborted();
           const confirmed = findPrivateOncallReply(larkAppId, message);
           if (confirmed && primary && intakeStore.isStarting(confirmed)
-            && getBot(larkAppId).config.oncallGroup?.chatIds.includes(confirmed.groupChatId)) {
+            && hasOncallGroupChat(getBot(larkAppId).config.oncallGroup, confirmed.groupChatId)) {
             return { kind: 'retry', reason: 'private Oncall is starting the consultation' };
           }
           if (confirmed === undefined) {

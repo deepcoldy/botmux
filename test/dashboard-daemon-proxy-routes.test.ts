@@ -30,7 +30,7 @@ const EXPECTED: ReadonlyArray<readonly [ProxyMethod, string, string, string]> = 
   ['GET', '/api/bots/cli_a/oncall-target', '/api/bot-oncall-target', 'none'],
   ['PUT', '/api/bots/cli_a/oncall-target', '/api/bot-oncall-target', 'json'],
   ['POST', '/api/bots/cli_a/oncall-target/choices', '/api/bot-oncall-target/choices', 'json'],
-  ['POST', '/api/bots/cli_a/oncall-target/check', '/api/bot-oncall-target/check', 'none'],
+  ['POST', '/api/bots/cli_a/oncall-target/check', '/api/bot-oncall-target/check', 'json'],
   ['PUT', '/api/bots/cli_a/steward', '/api/bot-steward', 'json'],
   ['PUT', '/api/bots/cli_a/task-routing', '/api/bot-task-routing', 'json'],
   ['PUT', '/api/bots/cli_a/owner-group-follow', '/api/bot-owner-group-follow', 'json'],

@@ -138,7 +138,7 @@ describe('native submission completion', () => {
     expect(mocks.merge).toHaveBeenCalledExactlyOnceWith(appId, ['om_q1', 'om_a1', 'om_q2', 'om_a2', 'om_file'], 'oc_destination', expect.any(String));
   });
 
-  it.each(['current', 'stale', 'wrong flow', 'wrong chat', 'two orders', 'missing marker', 'navigation referrer'])('verifies the submitting topic and destination for a reused order (%s)', async channel => {
+  it.each(['current', 'stale', 'redirected', 'wrong flow', 'wrong chat', 'two orders', 'missing marker'])('verifies the submitting topic and destination for a reused order (%s)', async channel => {
     vi.stubEnv('BOTMUX_PUBLIC_URL', 'https://dashboard.example.test');
     const first = await open();
     const secondSource = { ...source, sessionId: 'session-b', rootId: 'om_bq', questionId: 'om_bq', messageId: 'om_ba' };
@@ -155,7 +155,7 @@ describe('native submission completion', () => {
       source_type: new URL((channel === 'current' ? second : first).nativeSubmission!.attempts[0]!.sourceLocation).searchParams.get('bizFrom'),
     });
     const attempt = second.nativeSubmission!.attempts[0]!;
-    if (channel !== 'navigation referrer') rows[0].source_location = attempt.hostedSourceLocation;
+    if (channel !== 'redirected') rows[0].source_location = attempt.hostedSourceLocation;
     if (channel === 'missing marker') rows[0].source_location = new URL(attempt.sourceLocation).origin;
     if (channel === 'two orders') rows.push({ ...rows[0], id: 5678, chat_id: '98765' });
     expect(await new OncallFormStore(dir).recordSidebarReceipt(appId, second.id, attempt.sidebarLink!.token,
@@ -169,7 +169,7 @@ describe('native submission completion', () => {
     vi.setSystemTime(started + 110_000);
     await reconcileAndDeliver();
     expect(groups.getRequest(source)).toBeUndefined();
-    if (!['current', 'stale'].includes(channel)) {
+    if (!['current', 'stale', 'redirected'].includes(channel)) {
       expect(groups.getRequest(secondSource)).toBeUndefined();
       expect(mocks.merge).not.toHaveBeenCalled();
       return;
@@ -179,8 +179,84 @@ describe('native submission completion', () => {
     expect(mocks.merge).toHaveBeenCalledExactlyOnceWith(appId, ['om_bq', 'om_ba'], 'oc_destination', expect.any(String));
   });
 
-  it.each(['homepage', 'missing', 'malformed', 'conflicting markers', 'conflicting URL channel'])(
-    'never forwards either topic when a reused ticket has a stale channel (%s)', async scenario => {
+  it.each(['direct', 'hosted-redirect'])('reconciles the submitting topic when a reused platform draft retains an earlier topic channel (%s)', async mode => {
+    if (mode === 'hosted-redirect') vi.stubEnv('BOTMUX_PUBLIC_URL', 'https://dashboard.example.test');
+    const a = await open();
+    const groups = new OncallGroupStore(dir);
+    const other = { ...source, sessionId: 'session-b', rootId: 'om_bq', questionId: 'om_bq', messageId: 'om_ba' };
+    groups.registerTurn(appId, other.sessionId, other.questionId);
+    groups.recordSource({ ...other, cardJson: JSON.stringify({ schema: '2.0', body: { elements: [] } }) });
+    vi.setSystemTime(started + 12_000);
+    const b = await open(other);
+    expect(a.id).not.toBe(b.id);
+    submitted(b);
+    const staleChannel = new URL(a.nativeSubmission!.attempts[0]!.sourceLocation).searchParams.get('bizFrom');
+    expect(staleChannel).toMatch(/^botmux_[a-f0-9]{24}$/);
+    const created = new Date(started + 5_000).toISOString();
+    const launched = new Date(started + 20_000).toISOString();
+    Object.assign(rows[0], {
+      source_type: staleChannel,
+      create_time: created,
+      update_time: launched,
+      create_chat_time: launched,
+      oncall_start_time: launched,
+    });
+    mocks.thread.mockResolvedValue({ verifiedThread: true, messages: [
+      { message_id: 'om_bq', create_time: String(started + 10_000) },
+      { message_id: 'om_ba', create_time: String(started + 11_000) },
+    ] });
+    vi.setSystemTime(started + 25_000);
+    await reconcileAndDeliver();
+    vi.setSystemTime(started + 45_000);
+    await reconcileAndDeliver();
+    expect(groups.getRequest(source)).toBeUndefined();
+    expect(groups.getRequest(other)).toMatchObject({ status: 'succeeded', flowId: '1234', openChatId: 'oc_destination' });
+    expect(mocks.update.mock.calls.some(([, id, card]) => id === other.messageId && card.includes('进入人工 Oncall 群'))).toBe(true);
+    expect(mocks.update.mock.calls.some(([, id]) => id === source.messageId)).toBe(false);
+    expect(mocks.merge).toHaveBeenCalledExactlyOnceWith(appId, ['om_bq', 'om_ba'], 'oc_destination', expect.any(String));
+  });
+
+  it('reconciles a same-topic category switch when the reused platform draft retains the first category channel', async () => {
+    const secondCategory = { ...category, id: 35, name: 'custom-2', workflow_id: 11 };
+    const respond = fetcher.getMockImplementation()!;
+    fetcher.mockImplementation(async (url, init) => {
+      if (url.includes('/workflow/11')) return json({ tenant_id: 12, type_id: 35, config: '[{"base":{"key":"field2","type":"input"}}]' });
+      if (!url.includes('/workflow/') && !url.includes('/tools/') && !url.includes('/oncall_flow/list') && !url.includes('/chat_id_to_open_chat_id')) {
+        return json({ region: { cn: [category, secondCategory] } });
+      }
+      return respond(url, init);
+    });
+    const d = await open();
+    const firstAttempt = d.nativeSubmission!.attempts[0]!;
+    const staleChannel = new URL(firstAttempt.sourceLocation).searchParams.get('bizFrom');
+    vi.setSystemTime(started + 5_000);
+    const switched = await handleOncallFormAction({
+      operator: { open_id: 'ou_actor' },
+      context: { open_chat_id: source.chatId, open_message_id: d.messageId },
+      action: { option: '35', value: { action: 'oncall_group_form_category', draftId: d.id, version: d.version } },
+    } as any, appId);
+    expect(switched.toast.type).toBe('info');
+    const updated = await current(d);
+    const secondAttempt = updated.nativeSubmission!.attempts.at(-1)!;
+    expect(secondAttempt.typeId).toBe(35);
+    rows = [{
+      id: 1234, tenant_id: 12, originator_user: 'actor', oncall_question_type_id: 35, region: 'cn',
+      stage: 'launch_oncall', chat_id: '1234567890123',
+      source_location: secondAttempt.sourceLocation,
+      source_type: staleChannel,
+      create_time: new Date(started + 2_000).toISOString(),
+      update_time: new Date(started + 10_000).toISOString(),
+      create_chat_time: new Date(started + 10_000).toISOString(),
+      oncall_start_time: new Date(started + 10_000).toISOString(),
+    }];
+    vi.setSystemTime(started + 15_000);
+    await reconcileAndDeliver();
+    expect(new OncallGroupStore(dir).getRequest(source)).toMatchObject({ status: 'succeeded', flowId: '1234', openChatId: 'oc_destination' });
+    expect(mocks.merge).toHaveBeenCalledOnce();
+  });
+
+  it.each(['homepage', 'missing', 'malformed', 'conflicting URL channel'])(
+    'never forwards either topic when a reused ticket lacks a self-consistent marked URL (%s)', async scenario => {
       const a = await open();
       const groups = new OncallGroupStore(dir);
       const other = { ...source, sessionId: 'session-b', rootId: 'om_bq', questionId: 'om_bq', messageId: 'om_ba' };
@@ -222,6 +298,26 @@ describe('native submission completion', () => {
     expect(new OncallGroupStore(dir).getRequest(source)).toBeUndefined();
     expect(mocks.update).not.toHaveBeenCalled();
     expect(mocks.merge).not.toHaveBeenCalled();
+  });
+
+  it('does not claim an origin-stripped ticket from its channel alone (pure-origin fallback withdrawn)', async () => {
+    // The origin-only auto-claim was withdrawn after independent review: its
+    // uniqueness precondition could not cover cross-app competing drafts or the
+    // generic answer-card native entries (which carry no bm_form and live outside
+    // the form-draft store). A matching channel tag plus a fresh create_time is
+    // therefore insufficient; a source URL without the form marker stays unbound
+    // and the card is retained for manual handling.
+    const d = await open();
+    submitted(d);
+    const attempt = d.nativeSubmission.attempts[0]!;
+    rows[0].source_type = new URL(attempt.sourceLocation).searchParams.get('bizFrom');
+    rows[0].source_location = 'https://oncall.example.test/';
+    rows[0].create_time = new Date(started + 1000).toISOString();
+    await reconcileAndDeliver();
+    expect(new OncallGroupStore(dir).getRequest(source)).toBeUndefined();
+    expect(mocks.update).not.toHaveBeenCalled();
+    expect(mocks.merge).not.toHaveBeenCalled();
+    expect((await current(d)).nativeSubmission?.completed).toBeFalsy();
   });
 
   it('leaves the source untouched when the ticket carries a conflicting form identity', async () => {
@@ -290,25 +386,36 @@ describe('native submission completion', () => {
   });
   it('adopts an earlier native submission after a replacement Botmux attempt fails', async () => {
     mocks.bot.config.oncallGroup.customFormMode = 'botmux';
+    const nativeCategory = { ...category, id: 35, name: 'native-only', workflow_id: 11 };
     const initialFetch = fetcher.getMockImplementation()!;
-    fetcher.mockImplementation((url: string, init?: RequestInit) => url.includes('/workflow/')
-      ? json({ tenant_id: 12, type_id: 34, config: JSON.stringify([{ base: { key: 'field', label: '字段', type: 'input' } }]) })
-      : initialFetch(url, init));
+    fetcher.mockImplementation((url: string, init?: RequestInit) => {
+      if (url.includes('/multi_region_type_with_user')) return json({ region: { cn: [category, nativeCategory] } });
+      if (url.endsWith('/workflow/10')) {
+        return json({ tenant_id: 12, type_id: 34, config: JSON.stringify([{ base: { key: 'field', label: '字段', type: 'input' } }]) });
+      }
+      if (url.endsWith('/workflow/11')) {
+        return json({ tenant_id: 12, type_id: 35, config: JSON.stringify([{ base: { key: 'attachment', label: '截图', type: 'imageUpload' } }]) });
+      }
+      return initialFetch(url, init);
+    });
     const opened = await handleOncallGroupAction({ operator: { open_id: 'ou_actor' }, context: { open_chat_id: source.chatId, open_message_id: source.messageId },
       action: { value: { action: 'oncall_group_create' } } } as any, appId);
     expect(opened.toast.type).toBe('info');
     const active = () => new OncallFormStore(dir).open({ appId, ownerOpenId: 'ou_actor', source,
-      choices: { regions: { cn: [category] } }, region: 'cn', typeId: 34, priority: 'P2', description: 'question' });
+      choices: { regions: { cn: [category, nativeCategory] } }, region: 'cn', typeId: 34, priority: 'P2', description: 'question' });
     const callback = (action: string, draft: any, option?: string): any => ({ operator: { open_id: 'ou_actor' },
       context: { open_chat_id: source.chatId, open_message_id: draft.messageId },
       action: { value: { action, draftId: draft.id, version: draft.version }, ...(option ? { option } : {}) } });
     let d = active();
-    for (const priority of ['P0', 'P2']) {
-      const changed = await handleOncallFormAction(callback('oncall_group_form_priority', d, priority), appId);
+    for (const typeId of ['35', '34']) {
+      const changed = await handleOncallFormAction(callback('oncall_group_form_category', d, typeId), appId);
       expect(changed.toast.type).toBe('info');
       await changed.afterAck?.();
       d = active();
-      if (priority === 'P0') submitted(d);
+      if (typeId === '35') {
+        submitted(d);
+        rows[0].oncall_question_type_id = 35;
+      }
     }
     expect(d.botmuxFields).toHaveLength(1);
     expect(d.nativeSubmission.attempts).toHaveLength(1);
@@ -323,11 +430,14 @@ describe('native submission completion', () => {
     const accepted = await handleOncallFormAction(submission, appId);
     expect(accepted.toast.type).toBe('info');
     const settled = accepted.afterAck().catch((error: unknown) => error);
-    await vi.waitFor(() => { expect(mocks.withdraw).toHaveBeenCalledOnce(); });
+    await vi.waitFor(() => {
+      expect(mocks.update.mock.calls.some(([, messageId, raw]) => messageId === d.messageId && raw.includes('正在发起人工 Oncall…'))).toBe(true);
+    });
+    expect(mocks.withdraw).not.toHaveBeenCalled();
     finishCreate(new Response('{}', { status: 400 }));
     await settled;
     expect(new OncallGroupStore(dir).getRequest(source)?.status).toBe('failed');
-    expect((await current(d)).closed).toBe(true);
+    expect((await current(d)).closed).not.toBe(true);
 
     await reconcileAndDeliver();
     expect(new OncallGroupStore(dir).getRequest(source)).toMatchObject({
