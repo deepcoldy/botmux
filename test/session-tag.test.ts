@@ -20,6 +20,7 @@ vi.mock('../src/services/session-store.js', () => ({
 
 import {
   normalizeSessionTagConfig,
+  sessionTagSyncStatus,
   SESSION_TAG_CHILD_ACTION,
   SESSION_TAG_CLEAR_VALUE,
   SESSION_TAG_PICK_ACTION,
@@ -1502,8 +1503,13 @@ describe('R6 session quarantine gates post-degradation clicks on group exit', ()
     return { promise, resolve };
   }
 
-  function setup(waitGroupGone: (pgid: number) => Promise<boolean>) {
-    const session = baseSession({ sessionTag: stateFor() });
+  function currentLine(card: string): string {
+    const md = JSON.parse(card).body.elements.filter((e: any) => e.tag === 'markdown');
+    return md.at(-1).content as string;
+  }
+
+  function setup(waitGroupGone: (pgid: number) => Promise<boolean>, sessionId = 'sess-1234567890') {
+    const session = baseSession({ sessionId, sessionTag: stateFor() });
     const first = deferred<{ ok: boolean; timedOut?: boolean; processGroupStillAlive?: boolean; processGroupId?: number }>();
     const secondRun = vi.fn(async () => ({ ok: true }));
     const run = vi.fn((_command: string, payload: { seq?: number }) =>
@@ -1570,5 +1576,57 @@ describe('R6 session quarantine gates post-degradation clicks on group exit', ()
     expect(ctx.secondRun).not.toHaveBeenCalled();
     expect(ctx.session.sessionTag).toMatchObject({ seq: 3, failedSeq: 3 });
     expect(ctx.session.sessionTag!.submittedSeq).toBeUndefined();
+  });
+
+  it('drains a click that lands while the quarantined wait is pending, settling the newest seq failed', async () => {
+    let releaseWait!: (gone: boolean) => void;
+    let waitCalls = 0;
+    const waitGroupGone = vi.fn(async (_pgid: number) => {
+      waitCalls += 1;
+      if (waitCalls === 1) return new Promise<boolean>(r => { releaseWait = r; });
+      return false;
+    });
+    const ctx = setup(waitGroupGone, 'sess-r6-drain');
+
+    ctx.click('recA'); // seq=1 在途
+    await vi.waitFor(() => expect(ctx.run).toHaveBeenCalledOnce());
+    ctx.first.resolve({ ok: false, timedOut: true, processGroupStillAlive: true, processGroupId: 4242 });
+    await tick();
+    // R5 降级结算完成、lane 拆除；quarantine 建立。
+    expect(ctx.run).toHaveBeenCalledOnce();
+    expect(ctx.session.sessionTag).toMatchObject({ seq: 1, failedSeq: 1 });
+    expect(ctx.session.sessionTag!.submittedSeq).toBeUndefined();
+
+    ctx.click('recB'); // seq=2：新 lane 进入 deferred waitGroupGone
+    await tick();
+    expect(ctx.session.sessionTag!.seq).toBe(2);
+    expect(ctx.waitGroupGone).toHaveBeenCalledWith(4242);
+    expect(ctx.secondRun).not.toHaveBeenCalled();
+
+    ctx.click('recA'); // seq=3：等待期间进入 lane.pending
+    await tick();
+    expect(ctx.session.sessionTag!.seq).toBe(3);
+
+    releaseWait(false);
+    await tick();
+
+    // 等待超时后不得启动 seq=2/seq=3；最新选择直接 failed 而非停在 pending。
+    expect(ctx.run).toHaveBeenCalledOnce();
+    expect(ctx.secondRun).not.toHaveBeenCalled();
+    expect(ctx.session.sessionTag).toMatchObject({ seq: 3, failedSeq: 3 });
+    expect(ctx.session.sessionTag!.submittedSeq).not.toBe(3);
+    expect(sessionTagSyncStatus(ctx.session.sessionTag!)).toBe('failed');
+    const cardPatches = ctx.patchCard.mock.calls
+      .filter(call => call[1] === 'om_card')
+      .map(call => String(call[2]));
+    expect(currentLine(cardPatches.at(-1))).toContain('同步失败');
+
+    // quarantine 保留：下一次点击仍先等待旧组退出证据。
+    ctx.click('recB'); // seq=4
+    await tick();
+    expect(ctx.waitGroupGone).toHaveBeenCalledTimes(2);
+    expect(ctx.waitGroupGone).toHaveBeenLastCalledWith(4242);
+    expect(ctx.secondRun).not.toHaveBeenCalled();
+    expect(ctx.session.sessionTag!.failedSeq).toBe(4);
   });
 });
