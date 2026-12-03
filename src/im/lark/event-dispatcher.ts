@@ -93,7 +93,10 @@ import {
 } from '../../services/grant-store.js';
 import { ForwardFollowupBuffer, type ForwardFollowupSeed } from './forward-followup-buffer.js';
 import { listForwardFollowups, putForwardFollowup, removeForwardFollowup } from './forward-followup-store.js';
-import { claimMessageOnce, hasClaimedMessage, _resetCacheForTest as _resetSeenMessagesForTest } from '../../services/seen-message-store.js';
+import {
+  claimMessageOnce, hasClaimedMessage, hasListenerPreflightRejection, hasPendingListenerPreflight,
+  markListenerPreflightPending, markListenerPreflightRejected, _resetCacheForTest as _resetSeenMessagesForTest,
+} from '../../services/seen-message-store.js';
 import {
   acquireReverifySlot,
   contentHasMentionPlaceholder,
@@ -117,7 +120,8 @@ import { OncallGroupStore } from '../../services/oncall-group-store.js';
 import { evaluatePrivateOncallAccess } from '../../services/oncall-private-access.js';
 import { classifyStreamingCardPostError } from '../../core/streaming-card-post-slot.js';
 import { isP2pForceTopicRoot, recordP2pForceTopicRoot } from '../../services/p2p-force-topic-store.js';
-import { extractListenerMessageText, evaluateMessageListenerWithDocumentTitles, resolveListenerSenderIdentity, buildListenerBotAppIdToOpenId, collectListenerBotAppIds, type MessageListenerMatch } from '../../services/message-listener.js';
+import { classifyListenerMessage } from '../../services/message-listener-preflight.js';
+import { extractListenerMessageText, findMessageListenerForChat, listenerMessageRawContent, listenerPreflightRevision, evaluateMessageListenerWithDocumentTitles, resolveListenerSenderIdentity, buildListenerBotAppIdToOpenId, collectListenerBotAppIds, type MessageListenerMatch } from '../../services/message-listener.js';
 import {
   parseVcMeetingPushEvent,
   VC_BOT_MEETING_ACTIVITY_EVENT,
@@ -3897,6 +3901,7 @@ interface PendingForwardTopicPayload {
   ctx: RoutingContext;
   ownsSession: boolean;
   beforeDispatch?: () => void;
+  ensurePrimaryOwner?: () => Promise<'none' | 'owned' | 'retry'>;
   /** Seed auto-started by `autoStartOnNewTopic` (no @). Held under every
    *  mention mode so a root-linked clarification ("forward + comment") that
    *  arrives a moment later pairs with it instead of being dropped as an
@@ -4632,11 +4637,18 @@ function isMessageTriggerClaimed(larkAppId: string, messageId: string): boolean 
     || pendingMessageTriggers.has(messageTriggerKey(larkAppId, messageId));
 }
 
+function canRecoverListenerPreflightFromHistory(larkAppId: string, messageId: string): boolean {
+  return !isMessageTriggerClaimed(larkAppId, messageId)
+    && !hasListenerPreflightRejection(larkAppId, messageId)
+    && (!hasClaimedMessage(larkAppId, messageId) || hasPendingListenerPreflight(larkAppId, messageId));
+}
+
 async function dispatchHumanMessageViaHandlers(
   larkAppId: string,
   handlers: EventHandlers,
   payload: PendingForwardTopicPayload,
   capMs?: number,
+  listenerBackfill?: { signal?: AbortSignal },
 ): Promise<void> {
   const appId = payload.ctx.larkAppId ?? larkAppId;
   // This helper is also a dispatch seam for flows that may run without a registered
@@ -4652,23 +4664,92 @@ async function dispatchHumanMessageViaHandlers(
     return;
   }
   const key = messageId && !primaryIntake ? messageTriggerKey(appId, messageId) : undefined;
-  if (key) pendingMessageTriggers.add(key);
+  const { chatId, messageListener } = payload.ctx;
+  const preflight = messageListener?.preflight;
+  if (preflight && hasListenerPreflightRejection(appId, messageId)) return;
+  let claimed = false;
+  const claim = () => {
+    if (key) pendingMessageTriggers.add(key);
+    claimed = true;
+  };
+  if (!preflight) claim();
   let completed = false;
   try {
+    const signal = payload.ctx.durablePrimaryDispatch?.signal ?? listenerBackfill?.signal;
+    let stillCurrent: (() => boolean) | undefined;
+    if (preflight && messageListener) {
+      const currentBot = () => {
+        try { return getBot(appId); } catch { return undefined; }
+      };
+      const bot = currentBot();
+      const listener = bot && findMessageListenerForChat(bot, chatId);
+      if (!bot || !listener?.preflight?.enabled || listenerPreflightRevision(listener) !== preflight.revision || signal?.aborted) return;
+      // Screening runs outside the canonical anchor queue. A group-wide chat
+      // session must be able to receive direct @mentions while a listener
+      // candidate is still being classified.
+      const safe = redactProtectedLarkEvent(payload.data, config.session.dataDir);
+      if (safe.__protectedResultRedacted) return;
+      const policyCurrent = () => {
+        const latest = currentBot();
+        const current = latest && findMessageListenerForChat(latest, chatId);
+        return current === listener && listenerPreflightRevision(current) === preflight.revision
+          && !oncallPrivateIntakeEnabled(latest?.config.oncallGroup, chatId);
+      };
+      // A receive event is already durably seen. Record that it reached
+      // screening so history can distinguish an interrupted evaluation from a
+      // WS delivery that was filtered out earlier in routing.
+      if (!listenerBackfill && hasClaimedMessage(appId, messageId)) {
+        markListenerPreflightPending(appId, messageId);
+      }
+      const verdict = await classifyListenerMessage(bot, chatId, {
+        messageId,
+        messageType: messageListener.msgType,
+        rawContent: listenerMessageRawContent(safe.message),
+        config: preflight.config,
+        revision: preflight.revision,
+      }, { signal, policyCurrent });
+      stillCurrent = () => !signal?.aborted && policyCurrent()
+        && !redactProtectedLarkEvent(payload.data, config.session.dataDir).__protectedResultRedacted;
+      if (!stillCurrent() || (listenerBackfill && !canRecoverListenerPreflightFromHistory(appId, messageId))) return;
+      if (verdict.decision !== 'allow') {
+        if (verdict.decision === 'deny') markListenerPreflightRejected(appId, messageId);
+        return;
+      }
+    }
+
+    // Only reserve a screened message when its canonical dispatch is ready
+    // to run. While an allowed candidate waits for the anchor, a direct @
+    // can still take precedence or the admin can invalidate the old rule.
+    const claimScreenedDispatch = () => {
+      if (!stillCurrent) return true;
+      if (!stillCurrent()) return false;
+      const alreadyHandled = listenerBackfill
+        ? !canRecoverListenerPreflightFromHistory(appId, messageId)
+        : isMessageTriggerClaimed(appId, messageId) || hasListenerPreflightRejection(appId, messageId);
+      if (alreadyHandled) return false;
+      claim();
+      return true;
+    };
     if (payload.ctx.crossChatThreadFollowUp) {
       const targetAnchor = payload.ctx.runtimeRoutingAnchor ?? payload.ctx.anchor;
-      await serializeByAnchor(targetAnchor, () => handlers.handleThreadReply(payload.data, payload.ctx), capMs);
+      await serializeByAnchor(targetAnchor, async () => {
+        if (!claimScreenedDispatch()) return;
+        await handlers.handleThreadReply(payload.data, payload.ctx);
+        completed = true;
+      }, capMs);
+      return;
+    }
+    const primaryOwner = payload.ensurePrimaryOwner ? await payload.ensurePrimaryOwner() : undefined;
+    if (primaryOwner === 'retry' || (stillCurrent && !stillCurrent())) return;
+    const ownsSession = () => primaryOwner === 'owned' || (handlers.isSessionOwner?.(payload.ctx.anchor, larkAppId) ?? payload.ownsSession);
+    if (!preflight && !payload.ctx.oncallPrivateIntake && handlers.handlePrincipalLaneMessage
+        && await handlers.handlePrincipalLaneMessage(payload.data, payload.ctx, ownsSession())) {
       completed = true;
       return;
     }
-    const ownsSession = handlers.isSessionOwner?.(payload.ctx.anchor, larkAppId)
-      ?? payload.ownsSession;
-    if (!payload.ctx.oncallPrivateIntake && handlers.handlePrincipalLaneMessage
-        && await handlers.handlePrincipalLaneMessage(payload.data, payload.ctx, ownsSession)) {
-      completed = true;
-      return;
-    }
+    let stale = false;
     await serializeByAnchor(payload.ctx.anchor, async () => {
+      if (!claimScreenedDispatch()) { stale = true; return; }
       if (payload.ctx.oncallPrivateIntake) {
         payload.ctx.durablePrimaryDispatch?.signal.throwIfAborted();
         payload.beforeDispatch?.();
@@ -4676,12 +4757,11 @@ async function dispatchHumanMessageViaHandlers(
         if (!getBot(appId).config.oncallGroup?.chatIds.includes(intake.groupChatId)) return;
         new OncallPrivateIntakeStore(config.session.dataDir).recordReply(intake, payload.ctx.messageId);
       }
-      const ownsSession = handlers.isSessionOwner?.(payload.ctx.anchor, larkAppId) ?? payload.ownsSession;
-      return ownsSession
+      return ownsSession()
         ? handlers.handleThreadReply(payload.data, payload.ctx)
         : handlers.handleNewTopic(payload.data, payload.ctx);
     }, capMs);
-    completed = true;
+    completed = !stale;
   } finally {
     // A pre-admission failure can be retried by a later edit. Once admitted,
     // even a subsequent presentation error must not allow the task to run again.
@@ -4692,12 +4772,13 @@ async function dispatchHumanMessageViaHandlers(
       retryPending: !!payload.ctx.ingressAdmission?.retryReason,
     })) {
       markMessageTriggered(appId, messageId);
+      if (listenerBackfill) claimMessageOnce(appId, messageId);
       const seedMessageId = payload.ctx.forwardSeedData?.message?.message_id;
       if (typeof seedMessageId === 'string' && seedMessageId && seedMessageId !== messageId) {
         markMessageTriggered(appId, seedMessageId);
       }
     }
-    if (key) pendingMessageTriggers.delete(key);
+    if (key && claimed) pendingMessageTriggers.delete(key);
   }
 }
 
@@ -4710,10 +4791,13 @@ async function dispatchPolledMessageListenerMatch(input: {
   match: MessageListenerMatch;
   chatId: string;
   messageId: string;
+  signal?: AbortSignal;
 }): Promise<void> {
-  // 只读预检避免合法重复消息每拍重新查成员。真正的 claim 在准入后：明确非法的丢弃是终态，
-  // 但 lookup_failed 只是本轮 fail closed，绝不能消费消息、挡住 Lark 恢复后的重试。
-  if (hasClaimedMessage(input.larkAppId, input.messageId)) {
+  const alreadyHandled = input.match.preflight
+    ? !canRecoverListenerPreflightFromHistory(input.larkAppId, input.messageId)
+    : hasClaimedMessage(input.larkAppId, input.messageId)
+      || hasListenerPreflightRejection(input.larkAppId, input.messageId);
+  if (alreadyHandled) {
     logger.debug(`[message-listener:${input.larkAppId}] polled duplicate ignored msg=${input.messageId.substring(0, 12)}`);
     return;
   }
@@ -4728,12 +4812,14 @@ async function dispatchPolledMessageListenerMatch(input: {
         logger.info(`[assistant-mode:${input.larkAppId}] owner ${admission.ownerOpenId.slice(0, 12)}… absent before polled routing in ${input.chatId.substring(0, 12)}; treating as left`);
         await input.handlers.handleChatMemberUserDeleted?.(input.chatId, [admission.ownerOpenId], input.larkAppId);
       }
-      claimMessageOnce(input.larkAppId, input.messageId);
+      if (input.match.preflight) markListenerPreflightRejected(input.larkAppId, input.messageId);
+      else claimMessageOnce(input.larkAppId, input.messageId);
       logger.debug(`[message-listener:${input.larkAppId}] polled message ignored permanently: ${admission.reason}`);
       return;
     }
   }
-  if (!claimMessageOnce(input.larkAppId, input.messageId)) {
+  if (input.signal?.aborted) return;
+  if (!input.match.preflight && !claimMessageOnce(input.larkAppId, input.messageId)) {
     logger.debug(`[message-listener:${input.larkAppId}] polled duplicate ignored msg=${input.messageId.substring(0, 12)}`);
     return;
   }
@@ -4748,7 +4834,7 @@ async function dispatchPolledMessageListenerMatch(input: {
     messageId: input.messageId,
     chatType: 'group',
     larkAppId: input.larkAppId,
-  }));
+  }), undefined, input.match.preflight ? { signal: input.signal } : undefined);
 }
 
 /**
@@ -4896,6 +4982,7 @@ async function pollMessageListenersOnce(
         match,
         chatId,
         messageId,
+        signal,
       }).catch(err => logger.error(`Error handling polled message listener event: ${err}`));
     }
   }
@@ -6290,6 +6377,7 @@ export interface LarkEventDispatcherRuntimeOptions {
 interface PrimaryProcessContext {
   message: DurableLarkMessageClaim;
   context: DurableLarkCanonicalHandlerContext;
+  dispatchScreenedListener?: () => Promise<DurableLarkCanonicalHandlerResult>;
 }
 
 /** Build routing once. In primary mode every replica connects WS; the
@@ -6482,6 +6570,24 @@ export function createLarkEventDispatcherRuntime(
     if (runtimeOptions.readPrimarySession) {
       ctx.readPrimarySession = runtimeOptions.readPrimarySession;
     }
+  };
+
+  const dispatchPrimaryMessage = async (
+    payload: PendingForwardTopicPayload,
+    primary: PrimaryProcessContext,
+  ): Promise<DurableLarkCanonicalHandlerResult | void> => {
+    preparePrimaryRoutingContext(payload.ctx, primary);
+    const dispatch = async () => {
+      await dispatchHumanMessage(payload);
+      return primaryResult(payload.ctx, primary);
+    };
+    if (payload.ctx.messageListener?.preflight) {
+      // Let other independently claimed topic rows use the chat's local
+      // routing queue while the owning Inbox handler awaits this dispatch.
+      primary.dispatchScreenedListener = dispatch;
+      return;
+    }
+    return dispatch();
   };
 
   const assertPrimaryRouteOwner = async (
@@ -6942,12 +7048,14 @@ export function createLarkEventDispatcherRuntime(
             larkAppId,
           });
           if (primary) {
-            preparePrimaryRoutingContext(listenerPayload.ctx, primary);
-            await dispatchHumanMessage(listenerPayload);
-            return primaryResult(listenerPayload.ctx, primary);
+            if (botMessageListener.preflight) {
+              listenerPayload.ensurePrimaryOwner = () => assertPrimaryRouteOwner(listenerPayload.ctx, primary);
+            }
+            return await dispatchPrimaryMessage(listenerPayload, primary);
           }
-          await dispatchHumanMessage(listenerPayload)
+          const dispatch = dispatchHumanMessage(listenerPayload)
             .catch(err => logger.error(`Error handling bot message listener event: ${err}`));
+          if (!botMessageListener.preflight) await dispatch;
           return;
         }
         const explicitlyMentionedThisBot = isBotMentioned(larkAppId, message, undefined);
@@ -8436,7 +8544,7 @@ export function createLarkEventDispatcherRuntime(
         if (before?.anchorOverride) ctx.anchor = before.anchorOverride;
         ownsSession = handlers.isSessionOwner?.(ctx.anchor, larkAppId) ?? ownsSession;
       }
-      const primaryOwner = await assertPrimaryRouteOwner(ctx, primary);
+      const primaryOwner = messageListener?.preflight ? 'none' : await assertPrimaryRouteOwner(ctx, primary);
       if (primaryOwner === 'retry') return primaryResult(ctx, primary!);
       ownsSession = primaryOwner === 'owned' || ownsSession;
       // Record explicit DM /t intent before this message releases the raw
@@ -8448,7 +8556,7 @@ export function createLarkEventDispatcherRuntime(
         recordP2pForceTopicRoot(larkAppId, messageId, chatId);
       }
       const groupMentionMode = resolveGroupMentionMode(larkAppId, chatId);
-      const shouldDelayTopicSeed = config.daemon.forwardFollowupWaitMs > 0
+      const shouldDelayTopicSeed = !messageListener?.preflight && config.daemon.forwardFollowupWaitMs > 0
         // Durable primary routing cannot hold seeds yet (it throws below), so an
         // auto-start seed there keeps starting at once, as before (#3784).
         && (usesForwardFollowupDelay(groupMentionMode) || (autoTopicSeed && !primary))
@@ -8483,6 +8591,9 @@ export function createLarkEventDispatcherRuntime(
         data,
         ctx,
         ownsSession,
+        ...(primary && messageListener?.preflight ? {
+          ensurePrimaryOwner: () => assertPrimaryRouteOwner(ctx, primary),
+        } : {}),
         ...(autoTopicSeed ? { autoTopicSeed: true } : {}),
         ...(shouldDelayChatForwardSeed ? { forwardKind: 'chat-forward' as const } : {}),
       } satisfies PendingForwardTopicPayload;
@@ -8613,11 +8724,7 @@ export function createLarkEventDispatcherRuntime(
       // release the raw lane so independent topics in the same chat can run
       // concurrently. Same-anchor handlers remain strictly serialized by
       // dispatchHumanMessage's canonical queue.
-      if (primary) {
-        preparePrimaryRoutingContext(ctx, primary);
-        await dispatchHumanMessage(payload);
-        return primaryResult(ctx, primary);
-      }
+      if (primary) return await dispatchPrimaryMessage(payload, primary);
       // Join the per-anchor tail even after sessionsRestored flips true: the
       // restored flush may still be running, and this message may have crossed
       // its own async gates while readiness was published.
@@ -9801,7 +9908,7 @@ export function createLarkEventDispatcherRuntime(
       if (message.eventType === 'lark.im.message.receive_v1') {
         message = { ...message, data: normalizeInboundTextEvent(redactProtectedLarkEvent(message.data as any, config.session.dataDir)) };
       }
-      const primary = { message, context };
+      const primary: PrimaryProcessContext = { message, context };
       const result = await serializeByAnchor(
         message.partitionKey,
         async () => {
@@ -9871,6 +9978,9 @@ export function createLarkEventDispatcherRuntime(
         },
         0,
       );
+      // The durable claim stays live until the screened dispatch settles.
+      // A keyless row is still a durable whole-chat ordering barrier.
+      if (primary.dispatchScreenedListener) return await primary.dispatchScreenedListener();
       return result ?? { kind: 'ignored', reason: 'message was filtered before canonical admission' };
     },
   };
