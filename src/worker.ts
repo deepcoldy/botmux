@@ -7554,6 +7554,18 @@ async function runStartupCommands(): Promise<boolean> {
           await sendFatalWorkerErrorAndExit(e);
           return false;
         }
+        // The composer wait widens the window in which a Web Terminal keystroke can
+        // mark the input wire dirty. The pre-write fence then rejects BEFORE any
+        // byte reached the PTY (submissionStarted=false, reason
+        // web_terminal_input_wire_dirty): this is transient, not a failed command.
+        // Advancing the cursor here would permanently skip the first startup command
+        // (the queue re-drives runStartupCommands after the wire clears). Hold the
+        // cursor at 0 and return false like the other stale/held conditions.
+        if (e?.submissionStarted === false
+          && e?.recoveryFailureReason === 'web_terminal_input_wire_dirty') {
+          log(`Startup command held (${cmd}): web terminal input wire dirty before write; will retry`);
+          return false;
+        }
         log(`Startup command failed (${cmd}): ${e?.message ?? e}`);
         startupCommandCursor++;
         continue;

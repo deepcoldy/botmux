@@ -187,6 +187,58 @@ describe('OpenCode first input during startup', () => {
     expect(scope.startupCommandCursor).toBe(0);
   });
 
+  it('holds the first startup command when the web terminal wire is dirty before the write, then retries once after it clears', async () => {
+    // Shape of SubmissionWriteError thrown by the pre-write dirty-wire fence
+    // (worker.ts sendRawCommandLineWithRecoveryFence): nothing reached the PTY.
+    const dirtyWireError = Object.assign(
+      new Error('Web terminal wire is dirty before command write'),
+      { name: 'SubmissionWriteError', submissionStarted: false, recoveryFailureReason: 'web_terminal_input_wire_dirty' },
+    );
+    const write = vi.fn();
+    write.mockRejectedValueOnce(dirtyWireError);
+    const scope: Record<string, unknown> = {
+      lastInitConfig: { startupCommands: ['/models'] },
+      backend: {}, effectiveBackendType: 'tmux',
+      isRemoteBackendType: () => false,
+      startupCommandsInProgress: false, startupCommandAckHold: null,
+      startupCommandCursor: 0, cliSpawnGeneration: 1, cliRestartInProgress: false, closeRequested: false,
+      cliAdapter: { waitForStartupCommandInput: vi.fn(async () => {}), commandExecutionProbe: () => undefined },
+      adapterInputHandle: (be: object) => be,
+      sendRawCommandLineWithRecoveryFence: write,
+      classifyRawDispatchFailure: () => 'transient',
+      log: vi.fn(),
+      // Confirmation-path collaborators for the successful re-drive phase.
+      ptyOutputGeneration: { snapshot: () => 0 },
+      startupCommandExecuted: () => true,
+      newStartupCommandConfirmationState: () => ({}),
+      answerStartupCommandConfirmation: () => false,
+      holdForStartupCommandAck: vi.fn(),
+      awaitPtyQuiescence: async () => {},
+      revokePromptReadiness: () => {},
+      idleDetector: { reset: () => {} },
+      delay: async () => {},
+      STARTUP_COMMAND_ACK_TIMEOUT_MS: 1000,
+      STARTUP_CMD_ACK_POLL_MS: 10,
+      STARTUP_CMD_QUIET_MS: 1,
+      STARTUP_CMD_CAP_MS: 1,
+    };
+    const run = loadWorkerFunction<() => Promise<boolean>>('runStartupCommands', scope);
+
+    // Phase 1: the pre-write fence rejects with the transient dirty-wire refusal.
+    // The sequence must be held (return false, cursor unchanged, no skip).
+    await expect(run()).resolves.toBe(false);
+    expect(scope.startupCommandCursor).toBe(0);
+    expect(write).toHaveBeenCalledTimes(1);
+
+    // Phase 2: once the wire clears, flushPending re-drives the same spawn and the
+    // held first command is written exactly once more and confirmed.
+    write.mockResolvedValue(undefined);
+    await expect(run()).resolves.toBe(true);
+    expect(scope.startupCommandCursor).toBe(1);
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(write).toHaveBeenLastCalledWith(expect.anything(), '/models');
+  });
+
   it('still types after a bounded wait when the input box never shows up', async () => {
     const adapter = createOpenCodeAdapter('/bin/opencode');
     const opencode = fakeOpenCode();
