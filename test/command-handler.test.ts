@@ -456,6 +456,7 @@ vi.mock('../src/utils/logger.js', () => ({
 
 vi.mock('../src/core/worker-pool.js', () => ({
   resetSessionCodexModelSelection: vi.fn(() => true),
+  scheduleStreamingCardTitlePatch: vi.fn(() => false),
   killWorker: vi.fn(),
   teardownAuthoritativePersistentBackingBeforeClose: vi.fn(),
   suspendWorker: vi.fn(() => false),
