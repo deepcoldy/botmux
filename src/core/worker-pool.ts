@@ -385,6 +385,7 @@ import { pruneSavedTraexModelPool, traexCatalogConfigKey } from '../services/tra
 import { fixedTraexUnavailableModelNotice } from '../services/traex-model-unavailable-notice.js';
 import type { TraexAutoModelConfig } from '../services/traex-auto-model.js';
 import { withCardRuntimeIdentity } from './card-runtime-identity.js';
+import { withModelDisplayName } from '../services/model-display-name.js';
 import { applyClaudeEffortObservation } from './claude-effort-observation.js';
 import { applyNativeReasoningObservation } from './native-reasoning-observation.js';
 import { terminalEffortPreferenceKey } from '../services/terminal-effort-choice.js';
@@ -998,6 +999,11 @@ function readDaemonSessionUsageSnapshot(
   }
 }
 
+function withDaemonModelDisplayName(ds: DaemonSession, snapshot: CardUsageSnapshot): CardUsageSnapshot {
+  try { return withModelDisplayName(snapshot, getBot(ds.larkAppId).config.modelDisplayNames); }
+  catch { return withModelDisplayName(snapshot); }
+}
+
 /** Reply-card usage is shown only in footer mode. Runtime identity is always
  * retained, including in the frozen snapshot used by final-output retries. */
 export function getDaemonReplyCardUsageSnapshot(
@@ -1006,9 +1012,9 @@ export function getDaemonReplyCardUsageSnapshot(
 ): CardUsageSnapshot {
   let showUsage = false;
   try { showUsage = resolveUsageDisplay(ds.larkAppId) === 'footer'; } catch { /* default: streaming */ }
-  return withCardRuntimeIdentity(ds, showUsage
+  return withDaemonModelDisplayName(ds, withCardRuntimeIdentity(ds, showUsage
     ? getDaemonSessionUsageSnapshot(ds, effectiveCliId)
-    : { context: null, tokens: null }, effectiveCliId);
+    : { context: null, tokens: null }, effectiveCliId));
 }
 
 /** Presentation and timing have their own IPC/snapshot contract, separate from /usage. */
@@ -1042,7 +1048,7 @@ export function getDaemonReplyCardRenderSnapshot(
       usage.reasoningEffortSource = options.replyReasoningEffort ? 'last-execution' : undefined;
     }
   }
-  return { usage, footerPreferences: normalizeReplyFooter(cfg),
+  return { usage: withDaemonModelDisplayName(ds, usage), footerPreferences: normalizeReplyFooter(cfg),
     ...(consoleUrl ? { consoleUrl } : {}), ...(timing ? { timing } : {}) };
 }
 
@@ -1071,7 +1077,7 @@ export function getDaemonStreamingCardUsageSnapshot(
   const idleAutoCompact = idleAutoCompactCardState(ds);
   const kimiCacheExpiryAutoCompact = kimiCacheExpiryAutoCompactCardState(ds);
   return {
-    ...withCardRuntimeIdentity(ds, snapshot, effectiveCliId),
+    ...withDaemonModelDisplayName(ds, withCardRuntimeIdentity(ds, snapshot, effectiveCliId)),
     ...(modelFallback ? { modelFallback } : {}),
     modelPin: sessionModelPinView(ds),
     ...(reasoningControl ? { reasoningControl } : {}),
@@ -1339,6 +1345,14 @@ import { acceptSessionGroupTitle } from '../services/session-group-title.js';
 import { isDeepStrictEqual } from 'node:util';
 import { failedTurnCaller } from './failed-turn-caller.js';
 import { readAntigravityConversationTitle, findAttestedAntigravityConversationId } from '../services/antigravity-discovery.js';
+import {
+  applyCliAutoTitleToSession,
+  cliSupportsLiveAutoTitlePolling,
+  createCliAutoTitlePoller,
+  currentCliAutoTitle,
+  readLiveCliAutoTitle,
+  resolveStreamingCardTitle,
+} from './cli-auto-title.js';
 import { antigravityTurnFailedWithoutOutput, resolveAntigravityTranscriptPath } from '../services/antigravity-transcript.js';
 import type { AntigravityQuotaRecoveryCursor } from '../services/antigravity-quota-state.js';
 import { freezePrincipalLaneTurnBinding, readPrincipalLaneTurnBinding } from './principal-lane-turn.js';
@@ -2845,6 +2859,35 @@ export function writableTerminalLinkFor(ds: DaemonSession): string | undefined {
   return buildTerminalUrl(ds, { write: true });
 }
 
+function streamingCardTitleFor(ds: DaemonSession, botCfg: BotConfig, fallback?: string): string {
+  let autoTitle = botCfg.streamingCardAutoTitle === true;
+  try { autoTitle = getBot(ds.larkAppId).config.streamingCardAutoTitle === true; } catch { /* fallback */ }
+  return resolveStreamingCardTitle(
+    ds.session,
+    ds.currentTurnTitle,
+    fallback ?? sessionCliDisplayName(ds, botCfg),
+    { autoTitle },
+  );
+}
+
+/** PATCH the live card when the session's auto-summarized or manual title changes.
+ *  Normal updates are no-ops while the bot switch is off. A successful config
+ *  transition uses force so switching OFF also repaints immediately to the
+ *  legacy current-turn title. */
+export function scheduleStreamingCardTitlePatch(
+  ds: DaemonSession,
+  options?: { force?: boolean },
+): boolean {
+  if (options?.force !== true) {
+    try {
+      if (getBot(ds.larkAppId).config.streamingCardAutoTitle !== true) return false;
+    } catch {
+      return false;
+    }
+  }
+  return scheduleActiveRuntimePatch(ds);
+}
+
 function scheduleLocalCliOpenReadinessPatch(ds: DaemonSession): void {
   if (!isLocalCliOpenEnabled() || streamingCardDisabled(ds) || ds.suppressRecoveryCard) {
     ds.pendingLocalCliButtonRefresh = undefined;
@@ -2865,7 +2908,7 @@ function scheduleLocalCliOpenReadinessPatch(ds: DaemonSession): void {
     ds.session.sessionId,
     sessionAnchorId(ds),
     liveReadableTerminalUrlFor(ds),
-    ds.currentTurnTitle || ds.session.title || sessionCliDisplayName(ds, botCfg),
+    streamingCardTitleFor(ds, botCfg),
     ds.lastScreenContent ?? '',
     status,
     effectiveCliId,
@@ -2926,7 +2969,7 @@ export function scheduleActiveRuntimePatch(ds: DaemonSession): boolean {
     ds.session.sessionId,
     sessionAnchorId(ds),
     liveReadableTerminalUrlFor(ds),
-    ds.currentTurnTitle || ds.session.title || sessionCliDisplayName(ds, botCfg),
+    streamingCardTitleFor(ds, botCfg),
     ds.lastScreenContent ?? '',
     status,
     effectiveCliId,
@@ -3438,7 +3481,7 @@ function scheduleCodexServiceTierPatch(ds: DaemonSession): void {
     ds.session.sessionId,
     sessionAnchorId(ds),
     liveReadableTerminalUrlFor(ds),
-    ds.currentTurnTitle || ds.session.title || getCliDisplayName(effectiveCliId),
+    streamingCardTitleFor(ds, botCfg, getCliDisplayName(effectiveCliId)),
     ds.lastScreenContent ?? '',
     status,
     effectiveCliId,
@@ -3548,7 +3591,7 @@ export function refreshStreamingCardUsage(ds: DaemonSession, options?: { stateCh
     // URL would render a fake `:undefined`/backend-less link. Mirror every other
     // card path — empty string when there is no real terminal.
     liveReadableTerminalUrlFor(ds),
-    ds.currentTurnTitle || ds.session.title || sessionCliDisplayName(ds, botCfg),
+    streamingCardTitleFor(ds, botCfg),
     ds.lastScreenContent ?? '',
     ds.lastScreenStatus ?? 'working',
     effectiveCliId,
@@ -3647,7 +3690,7 @@ export function scheduleRiffAccessUrlPatch(ds: DaemonSession): void {
     ds.session.sessionId,
     sessionAnchorId(ds),
     liveReadableTerminalUrlFor(ds),
-    ds.currentTurnTitle || ds.session.title || sessionCliDisplayName(ds, botCfg),
+    streamingCardTitleFor(ds, botCfg),
     ds.lastScreenContent ?? '',
     status,
     effectiveCliId,
@@ -3685,7 +3728,7 @@ function scheduleRemoteCardRefresh(ds: DaemonSession): void {
     ds.session.sessionId,
     sessionAnchorId(ds),
     liveReadableTerminalUrlFor(ds),
-    ds.currentTurnTitle || ds.session.title || sessionCliDisplayName(ds, botCfg),
+    streamingCardTitleFor(ds, botCfg),
     ds.lastScreenContent ?? '',
     status,
     effectiveCliId,
@@ -6045,7 +6088,7 @@ function scheduleUsageLimitCardPatch(ds: DaemonSession): void {
   const bot = getBot(ds.larkAppId);
   const effectiveCliId = sessionCliId(ds, bot.config);
   const readUrl = liveReadableTerminalUrlFor(ds);
-  const turnTitle = ds.currentTurnTitle || ds.session.title || sessionCliDisplayName(ds, bot.config);
+  const turnTitle = streamingCardTitleFor(ds, bot.config);
   const cardJson = buildStreamingCard(
     ds.session.sessionId,
     sessionAnchorId(ds),
@@ -8923,7 +8966,7 @@ function reconcilePostedStartingCard(
     ds.session.sessionId,
     sessionAnchorId(ds),
     liveReadableTerminalUrlFor(ds),
-    ds.currentTurnTitle || ds.session.title || sessionCliDisplayName(ds, botCfg),
+    streamingCardTitleFor(ds, botCfg),
     ds.lastScreenContent ?? '',
     status,
     effectiveCliId,
@@ -9472,7 +9515,7 @@ async function postTurnStartingStatusCard(
     ds.session.sessionId,
     displayAnchorAtPost,
     liveReadableTerminalUrlFor(ds),
-    ds.currentTurnTitle || ds.session.title || sessionCliDisplayName(ds, botCfg),
+    streamingCardTitleFor(ds, botCfg),
     '',
     status,
     effectiveCliId,
@@ -9649,7 +9692,7 @@ export async function postFreshStreamingCard(
   const botCfg = getBot(ds.larkAppId).config;
   const effectiveCliId = sessionCliId(ds, botCfg);
   const readUrl = liveReadableTerminalUrlFor(ds);
-  const title = ds.currentTurnTitle || ds.session.title || sessionCliDisplayName(ds, botCfg);
+  const title = streamingCardTitleFor(ds, botCfg);
   const status = ds.lastScreenStatus === undefined && trackedVisibleCardStatus(ds) === undefined
     && !startingCardHealthStalledStatus(ds) && !ds.usageLimit
     ? 'idle'
@@ -9943,7 +9986,7 @@ export async function postPrivateSnapshotCard(
   const botCfg = getBot(ds.larkAppId).config;
   const effectiveCliId = sessionCliId(ds, botCfg);
   const readUrl = readableTerminalUrlFor(ds);
-  const title = ds.currentTurnTitle || ds.session.title || sessionCliDisplayName(ds, botCfg);
+  const title = streamingCardTitleFor(ds, botCfg);
   const status = ds.lastScreenStatus ?? 'idle';
   const cardJson = buildPrivateSnapshotCard(
     readUrl, title, status, effectiveCliId, ds.currentImageKey, ds.lastScreenContent ?? '',
@@ -16404,7 +16447,7 @@ export function buildStreamingCardJson(ds: DaemonSession, status?: StreamStatus)
     ds.session.sessionId,
     sessionAnchorId(ds),
     liveReadableTerminalUrlFor(ds),
-    ds.currentTurnTitle || ds.session.title || sessionCliDisplayName(ds, botCfg),
+    streamingCardTitleFor(ds, botCfg),
     ds.lastScreenContent ?? '',
     status ?? effectiveCardRenderStatus(ds),
     effectiveCliId,
@@ -19899,7 +19942,7 @@ export async function transferSession(
       sourceCardFreeze = {
         cardId: ds.streamCardId,
         cardJson: buildRelayedFrozenCard(
-          ds.currentTurnTitle || ds.session.title || '',
+          streamingCardTitleFor(ds, getBot(ds.larkAppId).config, ''),
           cliId,
           ds.currentImageKey,
           localeForBot(ds.larkAppId),
@@ -25817,6 +25860,50 @@ function setupWorkerHandlers(
       publishActivationStatePatch: publishQueuedActivationStatePatch,
     });
   };
+  const recordCliAutoTitle = (rawTitle: string): boolean => {
+    if (ds.worker !== worker || ds.workerGeneration !== workerGeneration) return false;
+    const previous = ds.session.cliAutoTitle;
+    const previousNativeSessionId = ds.session.cliTitleNativeSessionId;
+    const result = applyCliAutoTitleToSession(ds.session, rawTitle);
+    if (!result.changed || !result.title) return false;
+    try {
+      sessionStore.updateSession(ds.session);
+    } catch (error) {
+      ds.session.cliAutoTitle = previous;
+      ds.session.cliTitleNativeSessionId = previousNativeSessionId;
+      logger.warn(`[${t}] CLI auto-title persistence failed: ${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    }
+    scheduleStreamingCardTitlePatch(ds);
+    return true;
+  };
+  const cliAutoTitlePoller = createCliAutoTitlePoller({
+    isEligible: () => {
+      if (!ownsLifecycleMutation() || isRemoteBackendSession(ds) || hasManualSessionTitle(ds.session)) return false;
+      try {
+        const liveBotCfg = getBot(ds.larkAppId).config;
+        return liveBotCfg.streamingCardAutoTitle === true
+          && cliSupportsLiveAutoTitlePolling(sessionCliId(ds, liveBotCfg));
+      } catch {
+        return false;
+      }
+    },
+    getCurrentTitle: () => currentCliAutoTitle(ds.session),
+    readTitle: () => {
+      const liveBotCfg = getBot(ds.larkAppId).config;
+      return readLiveCliAutoTitle({
+        cliId: sessionCliId(ds, liveBotCfg),
+        sessionId: ds.session.sessionId,
+        cliSessionId: ds.session.cliSessionId,
+        cwd: ds.workingDir ?? ds.session.workingDir ?? ds.session.adoptedFrom?.cwd ?? ds.adoptedFrom?.cwd,
+        larkAppId: ds.larkAppId,
+      });
+    },
+    onTitleChanged: (title) => {
+      recordCliAutoTitle(title);
+    },
+  });
+  ds.cliAutoTitleControl = cliAutoTitlePoller;
   const applyNativeTitle = (title: string): boolean => {
     if (ds.worker !== worker || hasManualSessionTitle(ds.session)) return false;
     const committed = commitAcceptedInputTitle(ds, {
@@ -25827,6 +25914,7 @@ function setupWorkerHandlers(
     if (committed && ds.scope === 'chat' && ds.chatType === 'group') {
       acceptSessionGroupTitle(ds.larkAppId, ds.session, title);
     }
+    recordCliAutoTitle(title);
     return committed;
   };
   let antigravityTitleLookup: string | undefined;
@@ -28849,7 +28937,7 @@ function setupWorkerHandlers(
             && activeSessionsRegistry?.get(restoredRuntimeKey) === ds;
           let ownsRestoredWrite = (): boolean => false;
           try {
-            const initTitle = ds.currentTurnTitle || ds.session.title || sessionCliDisplayName(ds, botCfg);
+            const initTitle = streamingCardTitleFor(ds, botCfg);
             // Reuse persisted nonce so existing card buttons (toggle/etc) keep working.
             if (!ds.streamCardNonce) ds.streamCardNonce = randomBytes(4).toString('hex');
             ownsRestoredWrite = captureStreamingCardPatchFence(
@@ -29073,7 +29161,7 @@ function setupWorkerHandlers(
             && !isSessionTransferring(ds)
             && remoteRetirementAdmissionPhase(ds) === null
             && retainsLarkStreamingCardTransport(ds);
-          const initTitle = ds.currentTurnTitle || ds.session.title || sessionCliDisplayName(ds, botCfg);
+          const initTitle = streamingCardTitleFor(ds, botCfg);
           // See PATCH-branch comment above re: lastScreenStatus preference.
           // For relay (kill+fork with surviving tmux/CLI), this avoids the
           // jarring "启动中" right after the M1 "已接力" announcement.
@@ -29447,6 +29535,7 @@ function setupWorkerHandlers(
           settlePromptReadyAcceptedInputTurn(ds, msg.settledTurn, workerGeneration, msg.displacedTurns);
         }
         syncAntigravityGroupTitle();
+        cliAutoTitlePoller.trigger();
         // Readiness over IPC is not a rendered screen frame. Keep the starting
         // watchdog armed so a capture outage cannot be hidden by prompt_ready.
         // The ONLY set point for the in-memory readiness flag (design
@@ -29825,39 +29914,57 @@ function setupWorkerHandlers(
         if (ds.session.pendingForkSession && msg.cliSessionId === ds.session.cliSessionId) break;
         const wasLocalCliOpenReady = isLocalCliOpenReady(ds, { cliId: effectiveCliId });
         const previousNativeId = ds.session.cliSessionId;
-        if (previousNativeId && previousNativeId !== msg.cliSessionId && !ds.session.pendingForkSession) {
+        const nativeEpisodeChanged = !!previousNativeId && previousNativeId !== msg.cliSessionId;
+        // Invalidate card promotion without rewriting the canonical session
+        // title used by Dashboard/group naming/relay. Keeping the old native id
+        // also lets a later /resume back to that conversation reuse its title.
+        if (nativeEpisodeChanged && ds.session.cliTitleNativeSessionId === undefined
+          && (ds.session.cliAutoTitle || ds.session.titleSource === 'cli')) {
+          ds.session.cliTitleNativeSessionId = previousNativeId;
+        }
+        if (nativeEpisodeChanged && !ds.session.pendingForkSession) {
           ds.session.projectRouteRevision = (ds.session.projectRouteRevision ?? 1) + 1;
           // Native /clear or /resume is a new execution episode, not another
           // import into this project. It invalidates stale attachment proofs.
           ds.session.projectImportPending = false;
         }
         ds.session.cliSessionId = msg.cliSessionId;
-        ds.session.codexCleanupTarget = ['codex', 'codex-app'].includes(effectiveCliId)
-          && !isSharedAdoptSession(ds) && msg.codexCleanupTarget?.threadId === msg.cliSessionId
-          ? msg.codexCleanupTarget : undefined;
-        // One-shot native fork completed: the child now has its OWN CLI-native
-        // id (Claude/Codex minted it during --fork-session / codex fork). Clear
-        // the pending-fork marker so any later refork resumes THIS transcript
-        // instead of re-forking the parent's again.
-        if (ds.session.pendingForkSession) {
-          ds.session.pendingForkSession = undefined;
-          if (ds.initConfig) ds.initConfig.forkSession = false;
-        }
-        if (ds.adoptedFrom) ds.adoptedFrom.sessionId = msg.cliSessionId;
-        if (ds.session.adoptedFrom) ds.session.adoptedFrom.sessionId = msg.cliSessionId;
-        sessionStore.updateSession(ds.session);
-        if (previousNativeId && previousNativeId !== msg.cliSessionId) {
-          noteProjectAssociationChanged(ds.session);
-        }
-        // Usage ledger: publish ownership the moment the CLI-native session id
-        // is known, so consumers exclude this session from native parsers
-        // before its first positive-delta record exists.
-        recordOwnershipForDaemonSession(ds);
-        syncAntigravityGroupTitle();
-        if (!managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)
-          && !wasLocalCliOpenReady
-          && isLocalCliOpenReady(ds, { cliId: effectiveCliId })) {
-          scheduleLocalCliOpenReadinessPatch(ds);
+        try {
+          ds.session.codexCleanupTarget = ['codex', 'codex-app'].includes(effectiveCliId)
+            && !isSharedAdoptSession(ds) && msg.codexCleanupTarget?.threadId === msg.cliSessionId
+            ? msg.codexCleanupTarget : undefined;
+          // One-shot native fork completed: the child now has its OWN CLI-native
+          // id (Claude/Codex minted it during --fork-session / codex fork). Clear
+          // the pending-fork marker so any later refork resumes THIS transcript
+          // instead of re-forking the parent's again.
+          if (ds.session.pendingForkSession) {
+            ds.session.pendingForkSession = undefined;
+            if (ds.initConfig) ds.initConfig.forkSession = false;
+          }
+          if (ds.adoptedFrom) ds.adoptedFrom.sessionId = msg.cliSessionId;
+          if (ds.session.adoptedFrom) ds.session.adoptedFrom.sessionId = msg.cliSessionId;
+          sessionStore.updateSession(ds.session);
+          // Hide the previous episode's automatic/CLI-canonical title before the
+          // asynchronous read for the new conversation completes.
+          if (nativeEpisodeChanged) scheduleStreamingCardTitlePatch(ds);
+          if (previousNativeId && previousNativeId !== msg.cliSessionId) {
+            noteProjectAssociationChanged(ds.session);
+          }
+          // Usage ledger: publish ownership the moment the CLI-native session id
+          // is known, so consumers exclude this session from native parsers
+          // before its first positive-delta record exists.
+          recordOwnershipForDaemonSession(ds);
+          syncAntigravityGroupTitle();
+          if (!managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)
+            && !wasLocalCliOpenReady
+            && isLocalCliOpenReady(ds, { cliId: effectiveCliId })) {
+            scheduleLocalCliOpenReadinessPatch(ds);
+          }
+        } finally {
+          // Persistence or repaint failures must not leave the outgoing native
+          // episode's in-flight read authorized to commit under the NEW id.
+          // trigger() advances the generation even when eligibility is false.
+          cliAutoTitlePoller.trigger();
         }
         break;
       }
@@ -30773,7 +30880,7 @@ function setupWorkerHandlers(
         cancelPostTerminalStatusSettle(ds);
 
         const readUrl = liveReadableTerminalUrlFor(ds);
-        const turnTitle = ds.currentTurnTitle || ds.session.title || sessionCliDisplayName(ds, botCfg);
+        const turnTitle = streamingCardTitleFor(ds, botCfg);
         const mode: DisplayMode = ds.displayMode ?? 'hidden';
 
         if (ds.streamCardPending || !ds.streamCardId) {
@@ -31024,6 +31131,7 @@ function setupWorkerHandlers(
           // execution stayed busy, so the first live busy frame must render.
           const startingExitRetry = cardNeedsStartingExitRetry(ds, msg.turnId, ds.lastScreenStatus, workerGeneration);
           syncUsageRefreshTimer(ds);
+          if (statusChanged && ds.lastScreenStatus === 'idle') cliAutoTitlePoller.trigger();
           if (!statusChanged && !limitChanged && prevBackgroundTaskCount === ds.backgroundTaskCount
             && prevActivity === activity && !forcePostTerminalBusyRepaint && !startingCardRecovered && !startingExitRetry) break;
           const cardJson = buildStreamingCard(
@@ -31335,7 +31443,7 @@ function setupWorkerHandlers(
         }
         if (!ds.streamCardId || ds.streamCardId === CARD_POSTING_SENTINEL || isStreamingCardParkedOrPending(ds) || !workerHasInitialized(ds)) break;
         const readUrl = liveReadableTerminalUrlFor(ds);
-        const turnTitle = ds.currentTurnTitle || ds.session.title || sessionCliDisplayName(ds, botCfg);
+        const turnTitle = streamingCardTitleFor(ds, botCfg);
         const cardJson = buildStreamingCard(
           ds.session.sessionId,
           sessionAnchorId(ds),
@@ -31913,7 +32021,7 @@ function setupWorkerHandlers(
           // Freeze the streaming card
           if (!suppressExitUi && ds.streamCardId && workerHasInitialized(ds)) {
             const readUrl = '';
-            const turnTitle = ds.currentTurnTitle || ds.session.title || sessionCliDisplayName(ds, botCfg);
+            const turnTitle = streamingCardTitleFor(ds, botCfg);
             const frozenCard = buildStreamingCard(
               ds.session.sessionId, sessionAnchorId(ds), readUrl, turnTitle,
               ds.lastScreenContent ?? '', 'idle', effectiveCliId,
@@ -32127,7 +32235,7 @@ function setupWorkerHandlers(
           // the card keeps snapshot/manage controls and omits terminal links.
           if (!suppressExitUi && ds.streamCardId && workerHasInitialized(ds)) {
             const readUrl = keepDiagnosticWorker ? liveReadableTerminalUrlFor(ds) : '';
-            const turnTitle = ds.currentTurnTitle || ds.session.title || sessionCliDisplayName(ds, botCfg);
+            const turnTitle = streamingCardTitleFor(ds, botCfg);
             const frozenCard = buildStreamingCard(
               ds.session.sessionId, sessionAnchorId(ds), readUrl, turnTitle,
               ds.lastScreenContent ?? '', 'idle', effectiveCliId,
@@ -33121,6 +33229,7 @@ function setupWorkerHandlers(
           break;
         }
         if (effectiveCliId === 'codex') terminateProgressDelivery(ds, msg.turnId, msg.dispatchAttempt);
+        cliAutoTitlePoller.trigger();
         const isPrivateReplySession = privateReplyEnabled(ds.session);
         const turnHasCrossChatOrigin = (turnId: string): boolean =>
           !!(ds.session.turnReplyContexts?.[turnId]?.crossChatOrigin
@@ -35225,6 +35334,7 @@ function setupWorkerHandlers(
         try {
           if (!journal || msg.handoff.version !== 2 || msg.handoff.token !== ds.initConfig?.finalOutputHandoff?.token || msg.sessionId !== ds.session.sessionId) throw new Error('output_handoff_not_authorized');
           if (effectiveCliId === 'codex') terminateProgressDelivery(ds, msg.turnId, msg.dispatchAttempt);
+          cliAutoTitlePoller.trigger();
           const snapshot = outputSnapshot(ds.larkAppId, msg);
           if (snapshot.id !== msg.handoff.id || snapshot.fingerprint !== msg.handoff.fingerprint) throw new Error('output_handoff_conflict');
           const existing = journal.read(snapshot.id);
@@ -36087,6 +36197,8 @@ function setupWorkerHandlers(
   });
 
   worker.on('exit', (code, signal) => {
+    cliAutoTitlePoller.dispose();
+    if (ds.cliAutoTitleControl === cliAutoTitlePoller) ds.cliAutoTitleControl = undefined;
     const currentWorker = ds.worker === worker;
     if (currentWorker) ds.codexAppInterruptTarget = undefined;
     if (sessionController && contractWorker) { try { sessionController.workerLost(contractWorker); } catch (error) { logger.warn(`[${t}] Worker loss contract not persisted: ${String(error)}`); } }

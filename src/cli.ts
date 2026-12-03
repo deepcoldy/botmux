@@ -86,6 +86,7 @@ import {
 } from './core/current-turn-provenance.js';
 import { ENTRY_SUBCOMMANDS, entryForSubcommand, resolveEntrySpawn } from './core/self-spawn.js';
 import { hasParsableWecomConfig } from './im/wecom/config/fleet-config-presence.js';
+import { hasParsableDingtalkConfig } from './im/dingtalk/config/fleet-config-presence.js';
 import { isWecomFleetMemberName } from './im/wecom/config/fleet-member-name.js';
 import { hasLegacyDashboardJobs } from './cli/wecom/legacy-dashboard-jobs.js';
 import { isHttpVirtualSession, type TurnTerminalCarrierKind } from './core/types.js';
@@ -170,7 +171,7 @@ import {
   type SetupCommand,
 } from './setup/setup-args.js';
 import { buildLocalBotRecord, findInvalidFleetCredentials, isLocalBotId, reallocateLocalBotId } from './setup/local-bot.js';
-import { offersWecomSetupSource, type SetupSourceEntry } from './setup/platform-entry.js';
+import { offersWecomSetupSource, offersDingtalkSetupSource, type SetupSourceEntry } from './setup/platform-entry.js';
 import type { WecomSetupMode } from './cli/wecom/setup-wizard.js';
 import {
   detectUnusableOwnerEntries,
@@ -769,11 +770,11 @@ async function cmdServe(args: string[]): Promise<void> {
 }
 
 /** A host counts as configured with bots.json, ~/.botmux/.env, or a registered
- *  WeCom configuration that parses (a WeCom-only host has neither file). The
- *  WeCom probe runs only when both files are absent, so a Feishu host's answer
- *  is unchanged. */
-function hasConfig(): boolean {
-  return existsSync(BOTS_JSON_FILE) || existsSync(ENV_FILE) || hasParsableWecomConfig();
+ *  native-platform configuration that parses (native-only hosts have neither
+ *  file). The probes short-circuit after the original Feishu files. Exported
+ *  for the configured-host regression seam; production uses the same gate. */
+export function hasConfig(): boolean {
+  return existsSync(BOTS_JSON_FILE) || existsSync(ENV_FILE) || hasParsableWecomConfig() || hasParsableDingtalkConfig();
 }
 
 function ask(rl: ReturnType<typeof createInterface>, question: string): Promise<string> {
@@ -1388,9 +1389,19 @@ const WECOM_SOURCE_MODES: ReadonlyArray<WecomSetupMode> = ['qr', 'manual'];
  * (`promptBotConfig` → SETUP_APP_JUST_CREATED → finishOpenPlatformSetup) 只是原样透传，
  * 所以「哪条来源算刚创建」必须在这一层锁住。生产代码没有别的调用方。
  */
+export interface CredentialSourceOptions {
+  isFirstStep?: boolean;
+  autoAvoidApproval?: boolean;
+  offerWecom?: boolean;
+  offerDingtalk?: boolean;
+  /** Explicit UI seams; production always observes the real terminal. */
+  terminalContext?: { stdinIsTTY: boolean | undefined; stdoutIsTTY: boolean | undefined };
+  chooseSource?: (items: readonly { label: string; separator?: boolean }[]) => Promise<number | null>;
+}
+
 export async function obtainCredentials(
   rl: ReturnType<typeof createInterface>,
-  options: { isFirstStep?: boolean; autoAvoidApproval?: boolean; offerWecom?: boolean } = {},
+  options: CredentialSourceOptions = {},
 ): Promise<
   | {
       ok: true;
@@ -1416,11 +1427,13 @@ export async function obtainCredentials(
   | { ok: false; reason: 'cancelled' }
   /** 只在 offerWecom 时出现：用户选了企业微信分区里的一种接入方式。 */
   | { ok: false; reason: 'wecom'; mode: WecomSetupMode }
+  | { ok: false; reason: 'dingtalk' }
 > {
-  const interactive = process.stdin.isTTY && process.stdout.isTTY;
+  const terminal = options.terminalContext ?? { stdinIsTTY: process.stdin.isTTY, stdoutIsTTY: process.stdout.isTTY };
+  const interactive = Boolean(terminal.stdinIsTTY && terminal.stdoutIsTTY);
   console.log(`\n${t('setup.credentials.header')}\n`);
   for (;;) {
-    const method = await pickChoice(rl, () => ({
+    const sourceMenu = () => ({
       title: t('setup.credentials.source_title'),
       items: [
         { label: t('setup.credentials.one_scan'), hint: t('setup.credentials.one_scan_hint') },
@@ -1434,13 +1447,20 @@ export async function obtainCredentials(
               { label: t('setup.platform.source_wecom_manual'), hint: t('setup.platform.source_wecom_manual_hint') },
             ]
           : []),
+        ...(options.offerDingtalk && interactive ? [
+          { label: t('setup.platform.source_dingtalk_section'), separator: true },
+          { label: t('setup.platform.source_dingtalk_manual'), hint: t('setup.platform.source_dingtalk_manual_hint') },
+        ] : []),
       ],
       defaultIndex: 0,
       footer: t('setup.menu.footer_cancel'),
-    }), { allowLangToggle: options.isFirstStep });
+    });
+    const method = options.chooseSource ? await options.chooseSource(sourceMenu().items)
+      : await pickChoice(rl, sourceMenu, { allowLangToggle: options.isFirstStep });
     if (method === null) return { ok: false, reason: 'cancelled' };
     const wecomMode = options.offerWecom ? WECOM_SOURCE_MODES[method - WECOM_SOURCE_FIRST_INDEX] : undefined;
     if (wecomMode) return { ok: false, reason: 'wecom', mode: wecomMode };
+    if (options.offerDingtalk && interactive && method === (options.offerWecom ? 8 : 5)) return { ok: false, reason: 'dingtalk' };
 
     if (method === 0) {
       const suggestedName = resolveSetupAppName(undefined, loadBotsJson().length);
@@ -1647,6 +1667,11 @@ async function promptRequiredOwner(rl: ReturnType<typeof createInterface>): Prom
  */
 const WECOM_SETUP_HANDOFF = Symbol('wecom-setup-handoff');
 interface WecomSetupHandoff { readonly [WECOM_SETUP_HANDOFF]: WecomSetupMode }
+const DINGTALK_SETUP_HANDOFF = Symbol('dingtalk-setup-handoff');
+interface DingtalkSetupHandoff { readonly [DINGTALK_SETUP_HANDOFF]: true }
+function isDingtalkSetupHandoff(value: unknown): value is DingtalkSetupHandoff {
+  return typeof value === 'object' && value !== null && DINGTALK_SETUP_HANDOFF in value;
+}
 
 function wecomSetupHandoff(mode: WecomSetupMode): WecomSetupHandoff {
   return { [WECOM_SETUP_HANDOFF]: mode };
@@ -1664,10 +1689,11 @@ function isWecomSetupHandoff(value: unknown): value is WecomSetupHandoff {
  */
 async function promptBotConfig(
   rl: ReturnType<typeof createInterface>,
-  options: { isFirstStep?: boolean; autoAvoidApproval?: boolean; offerWecom?: boolean } = {},
-): Promise<Record<string, any> | null | WecomSetupHandoff> {
+  options: CredentialSourceOptions = {},
+): Promise<Record<string, any> | null | WecomSetupHandoff | DingtalkSetupHandoff> {
   const creds = await obtainCredentials(rl, options);
-  if (!creds.ok) return creds.reason === 'wecom' ? wecomSetupHandoff(creds.mode) : null;
+  if (!creds.ok) return creds.reason === 'wecom' ? wecomSetupHandoff(creds.mode)
+    : creds.reason === 'dingtalk' ? { [DINGTALK_SETUP_HANDOFF]: true } : null;
   const localBot = creds.local === true;
 
   // 凭证立刻验证. 通不过不写 bots.json. 本地机器人没有飞书凭证，不走这条。
@@ -2100,13 +2126,13 @@ function parseDotEnvToBotConfig(): Record<string, any> {
  */
 async function writeSingleBotConfig(
   botsSnapshot: readonly any[],
-  options: { isFirstStep?: boolean; autoAvoidApproval?: boolean; offerWecom?: boolean } = {},
-): Promise<boolean | WecomSetupHandoff> {
+  options: CredentialSourceOptions = {},
+): Promise<boolean | WecomSetupHandoff | DingtalkSetupHandoff> {
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   const bot = await promptBotConfig(rl, options);
   rl.close();
 
-  if (isWecomSetupHandoff(bot)) return bot;
+  if (isWecomSetupHandoff(bot) || isDingtalkSetupHandoff(bot)) return bot;
   if (!bot) return false;
 
   writeBotsJsonAtomic([bot], botsSnapshot);
@@ -3185,6 +3211,9 @@ export interface SetupWizardOptions {
    * 默认是真实的企微向导；生产不传，测试用它替掉真实向导。
    */
   handOffToWecom?: (mode: WecomSetupMode) => Promise<number>;
+  handOffToDingtalk?: () => Promise<number>;
+  terminalContext?: CredentialSourceOptions['terminalContext'];
+  chooseSource?: CredentialSourceOptions['chooseSource'];
 }
 
 /** export 只为单测取值缝（企微交接与各入口的写盘边界）；生产只有 `case 'setup'` 调用。 */
@@ -3197,8 +3226,25 @@ export async function cmdSetup(options: SetupWizardOptions = {}): Promise<void> 
   const hasBots = existsSync(BOTS_JSON_FILE);
   const hasEnv = existsSync(ENV_FILE);
   // 「飞书应用来源」末尾的企业微信分区：每个入口按自己的语义问 offersWecomSetupSource。
-  const context = { stdinIsTTY: process.stdin.isTTY, stdoutIsTTY: process.stdout.isTTY };
+  const context = options.terminalContext ?? { stdinIsTTY: process.stdin.isTTY, stdoutIsTTY: process.stdout.isTTY };
   const offerWecom = (entry: SetupSourceEntry) => offersWecomSetupSource(entry, context);
+  const offerDingtalk = (entry: SetupSourceEntry) => offersDingtalkSetupSource(entry, context);
+  const sourceOptions = (entry: SetupSourceEntry): CredentialSourceOptions => ({
+    offerWecom: offerWecom(entry), offerDingtalk: offerDingtalk(entry),
+    terminalContext: context, chooseSource: options.chooseSource,
+  });
+  const handOffToDingtalk = async (): Promise<void> => {
+    const controller = new AbortController();
+    const stop = () => controller.abort();
+    process.on('SIGINT', stop); process.on('SIGTERM', stop);
+    try {
+      const run = options.handOffToDingtalk
+        ?? (() => import('./cli/dingtalk/setup.js').then(module => module.runDingtalkSetup({signal: controller.signal})));
+      process.exitCode = await run();
+    } finally {
+      process.removeListener('SIGINT', stop); process.removeListener('SIGTERM', stop);
+    }
+  };
   // 调用点已关掉飞书向导的 readline；界面语言（--lang 或向导里按 L 切换过的）是进程内
   // 当前 locale，企微向导直接沿用。退出码取企微向导的返回值。
   const handOffToWecom = async (handoff: WecomSetupHandoff): Promise<void> => {
@@ -3242,8 +3288,9 @@ export async function cmdSetup(options: SetupWizardOptions = {}): Promise<void> 
 
       if (action === 3) {
         console.log(`\n── ${t('setup.menu.reconfigure')} ──\n`);
-        const newBot = await promptBotConfig(rl, { offerWecom: offerWecom('reconfigure') });
+        const newBot = await promptBotConfig(rl, { ...sourceOptions('reconfigure') });
         rl.close();
+        if (isDingtalkSetupHandoff(newBot)) return handOffToDingtalk();
         if (isWecomSetupHandoff(newBot)) return handOffToWecom(newBot);
         if (!newBot) {
           console.log(`\n${t('setup.common.aborted_keep_config')}`);
@@ -3368,8 +3415,9 @@ export async function cmdSetup(options: SetupWizardOptions = {}): Promise<void> 
       }
 
       console.log(`\n── ${t('setup.menu.add_bot')} ──\n`);
-      let newBot = await promptBotConfig(rl, { offerWecom: offerWecom('add-bot') });
+      let newBot = await promptBotConfig(rl, { ...sourceOptions('add-bot') });
       rl.close();
+      if (isDingtalkSetupHandoff(newBot)) return handOffToDingtalk();
       if (isWecomSetupHandoff(newBot)) return handOffToWecom(newBot);
       if (!newBot) {
         console.log(`\n${t('setup.common.aborted_bots_json_untouched')}`);
@@ -3411,7 +3459,8 @@ export async function cmdSetup(options: SetupWizardOptions = {}): Promise<void> 
 
     if (action === 1) {
       rl.close();
-      const ok = await writeSingleBotConfig(initialBots, { isFirstStep: false, offerWecom: offerWecom('env-overwrite') });
+      const ok = await writeSingleBotConfig(initialBots, { isFirstStep: false, ...sourceOptions('env-overwrite') });
+      if (isDingtalkSetupHandoff(ok)) return handOffToDingtalk();
       if (isWecomSetupHandoff(ok)) return handOffToWecom(ok);
       if (ok) {
         renameSync(ENV_FILE, ENV_FILE + '.bak');
@@ -3425,14 +3474,16 @@ export async function cmdSetup(options: SetupWizardOptions = {}): Promise<void> 
     if (!existingBot.larkAppId || !existingBot.larkAppSecret) {
       console.log('\n⚠️  当前 .env 缺少 LARK_APP_ID 或 LARK_APP_SECRET，请先完成基础配置');
       rl.close();
-      const filled = await writeSingleBotConfig(initialBots, { isFirstStep: false, offerWecom: offerWecom('env-missing-credentials') });
+      const filled = await writeSingleBotConfig(initialBots, { isFirstStep: false, ...sourceOptions('env-missing-credentials') });
+      if (isDingtalkSetupHandoff(filled)) return handOffToDingtalk();
       if (isWecomSetupHandoff(filled)) return handOffToWecom(filled);
       return;
     }
     console.log(`\n当前机器人: ${existingBot.larkAppId} (${existingBot.cliId ?? 'claude-code'})`);
     console.log(`\n── ${t('setup.menu.add_bot')} ──\n`);
-    let newBot = await promptBotConfig(rl, { offerWecom: offerWecom('env-add-bot') });
+    let newBot = await promptBotConfig(rl, { ...sourceOptions('env-add-bot') });
     rl.close();
+    if (isDingtalkSetupHandoff(newBot)) return handOffToDingtalk();
     if (isWecomSetupHandoff(newBot)) return handOffToWecom(newBot);
     if (!newBot) {
       console.log(`\n${t('setup.common.aborted_env_untouched')}`);
@@ -3455,8 +3506,9 @@ export async function cmdSetup(options: SetupWizardOptions = {}): Promise<void> 
 
   } else {
     // --- Fresh install ---
-    const written = await writeSingleBotConfig(initialBots, { isFirstStep: true, offerWecom: offerWecom('first-run') });
-    if (isWecomSetupHandoff(written)) await handOffToWecom(written);
+    const written = await writeSingleBotConfig(initialBots, { isFirstStep: true, ...sourceOptions('first-run') });
+    if (isDingtalkSetupHandoff(written)) await handOffToDingtalk();
+    else if (isWecomSetupHandoff(written)) await handOffToWecom(written);
   }
 }
 
@@ -8590,6 +8642,19 @@ async function readCardUsageSnapshotForSend(
   }
 }
 
+/** The `botmux send` process renders reply cards without the daemon's wrapped
+ *  snapshot on the offline/old-daemon fallback. Bind the same per-Bot display
+ *  map from this process's bots.json; when the config is unreadable (a sandboxed
+ *  pane where bots.json is intentionally hidden), keep any binding already on
+ *  the snapshot or fall back to the raw model ID. */
+function applySendModelDisplayNames(larkAppId: string, snapshot: CardUsageSnapshot): CardUsageSnapshot {
+  try {
+    return withModelDisplayName(snapshot, getBot(larkAppId).config.modelDisplayNames);
+  } catch {
+    return withModelDisplayName(snapshot);
+  }
+}
+
 /** A render snapshot owns display policy and timing independently from usage. */
 async function readReplyCardRenderSnapshotForSend(
   session: SessionData, larkAppId: string, turnId?: string, dispatchAttempt?: number,
@@ -8606,12 +8671,19 @@ async function readReplyCardRenderSnapshotForSend(
       if (response.ok) {
         const body = await response.json() as { snapshot?: unknown };
         const snapshot = normalizeReplyCardRenderSnapshot(body.snapshot);
-        if (snapshot) return snapshot;
+        if (snapshot) {
+          // A new daemon's usage already carries the bound display name; the
+          // helper re-binds idempotently. An older daemon answers this route
+          // with a raw model snapshot, so apply this CLI process's bots.json
+          // map on the success path too (the offline fallback does the same).
+          return { ...snapshot, usage: applySendModelDisplayNames(larkAppId, snapshot.usage) };
+        }
       }
     }
   } catch { /* old/offline/isolated: retain local policy, omit unknown timing */ }
   const consoleUrl = buildReplyConsoleUrl();
-  return { usage: await readCardUsageSnapshotForSend(session, larkAppId), footerPreferences: resolveReplyFooterPreferences(larkAppId),
+  const usage = applySendModelDisplayNames(larkAppId, await readCardUsageSnapshotForSend(session, larkAppId));
+  return { usage, footerPreferences: resolveReplyFooterPreferences(larkAppId),
     ...(consoleUrl ? { consoleUrl } : {}) };
 }
 
@@ -11899,6 +11971,7 @@ import type { ReplyCardPresentation, ReplyCardRenderSnapshot } from './services/
 import { normalizeReplyCardRenderSnapshot } from './cli/reply-card-render-normalize.js';
 import { parseReplyFooterEnv, resolveReplyFooterPolicy } from './services/reply-footer.js';
 import { resolvePricingConfig, type ResolvedModelPricing } from './services/model-pricing.js';
+import { withModelDisplayName } from './services/model-display-name.js';
 import { config } from './config.js';
 import { loadCompanionSecret } from './dashboard/companion-api.js';
 import { applyCompanionStartupOptions } from './cli/companion-startup-options.js';
@@ -24478,6 +24551,24 @@ switch (command) {
   case 'start':   await runFleetMutationCommand('start', cmdStart); break;
   case '__watchdog': await cmdWatchdog(); break;
   case 'serve':   await cmdServe(process.argv.slice(3)); break;
+  case 'dingtalk': {
+    const args = process.argv.slice(3);
+    const run = async () => {
+      const controller = new AbortController();
+      const stop = () => controller.abort();
+      process.on('SIGINT', stop); process.on('SIGTERM', stop);
+      try {
+        const { runDingtalkCli } = await import('./cli/dingtalk/command.js');
+        process.exitCode = await runDingtalkCli(args, { signal: controller.signal });
+      } finally {
+        process.removeListener('SIGINT', stop); process.removeListener('SIGTERM', stop);
+      }
+    };
+    // The platform parser distinguishes read-only status/logs from mutations,
+    // including reordered options; hidden host PIDs must remain "unknown".
+    await run();
+    break;
+  }
   case 'wecom': {
     if (WECOM_LIFECYCLE_SUBCOMMANDS.has(process.argv[3] ?? '')) {
       await cmdWecomLifecycle(process.argv.slice(3));
