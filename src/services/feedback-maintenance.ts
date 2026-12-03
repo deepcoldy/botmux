@@ -190,6 +190,12 @@ export function startFeedbackMaintenanceParticipant(
     reportFailureLogged = false;
   };
   const runTick = () => {
+    // Keep console.error on this path instead of utils/logger: this failure
+    // fires while the report storage is broken, and the log sink may be broken
+    // too (e.g. stderr on a full filesystem). A direct process.stderr write then
+    // raises an async stream error; the daemon stdio guard re-throws non-pipe
+    // codes and the fatal guard exits. The runtime console path contains that
+    // sink failure and the poll survives.
     // The fallback report can fail on the same filesystem as the primary one.
     void tick().catch((error: unknown) => {
       if (reportFailureLogged) return;

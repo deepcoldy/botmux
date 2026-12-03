@@ -386,8 +386,11 @@ function dedupeUuid(uuid?: string): string {
 function protectedFinalReceipt(larkAppId: string, hookContext?: Record<string, unknown>): string | undefined {
   if (hookContext?.protectedFinal !== true || typeof hookContext.sessionId !== 'string'
     || typeof hookContext.turnId !== 'string') return undefined;
-  return new ProtectedResultStore(config.session.dataDir)
-    .completedFinal(larkAppId, hookContext.sessionId, hookContext.turnId)?.[0];
+  const store = new ProtectedResultStore(config.session.dataDir);
+  if (store.hasUncertainFinal(larkAppId, hookContext.sessionId, hookContext.turnId)) {
+    throw new Error('protected_final_delivery_uncertain');
+  }
+  return store.completedFinal(larkAppId, hookContext.sessionId, hookContext.turnId)?.[0];
 }
 
 export async function sendMessage(
@@ -2512,7 +2515,7 @@ const EXT_TO_FILE_TYPE: Record<string, string> = {
   '.ppt': 'ppt', '.pptx': 'ppt',
 };
 
-export async function uploadImage(larkAppId: string, imagePath: string | Buffer): Promise<string> {
+export async function uploadImage(larkAppId: string, imagePath: string | Buffer, opts?: { sensitive?: boolean }): Promise<string> {
   assertLarkTransport(larkAppId, 'uploadImage');
   return executeWithLarkGate(larkAppId, 'uploadImage', async () => {
     const c = getBotUploadClient(larkAppId);
@@ -2522,8 +2525,10 @@ export async function uploadImage(larkAppId: string, imagePath: string | Buffer)
       data: { image_type: 'message', image: buf },
     });
     const imageKey = res?.image_key;
-    if (!imageKey) throw new Error(`Failed to upload image: no image_key in response (${JSON.stringify(res)})`);
-    logger.info(`Uploaded image ${Buffer.isBuffer(imagePath) ? '(buffer)' : imagePath} → ${imageKey}`);
+    if (!imageKey) throw new Error(opts?.sensitive
+      ? 'Protected result image upload failed'
+      : `Failed to upload image: no image_key in response (${JSON.stringify(res)})`);
+    if (!opts?.sensitive) logger.info(`Uploaded image ${Buffer.isBuffer(imagePath) ? '(buffer)' : imagePath} → ${imageKey}`);
     return imageKey;
   });
 }
