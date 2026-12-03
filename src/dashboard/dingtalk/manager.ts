@@ -186,14 +186,22 @@ export class DingtalkDashboardManager {
     this.operations.set(id,op);this.failures.delete(id);
     const hooks:DingtalkLifecycleHooks={
       onSpawn:pid=>{
-        if(this.operations.get(id)===op)attachDingtalkOperationLeaseChild(leaseFile,leaseId,pid,root,processes);
+        if(this.operations.get(id)!==op)return;
+        let bound=false;
+        try {bound=attachDingtalkOperationLeaseChild(leaseFile,leaseId,pid,root,processes,this.now());}
+        catch {bound=false;}
+        if(!bound){
+          op.state='unconfirmed';op.timedOutAt??=this.now();
+        }
       },
       onUnconfirmed:()=>{
         if(this.operations.get(id)===op){
           op.state='unconfirmed';op.timedOutAt??=this.now();
-          updateDingtalkOperationLease(leaseFile,leaseId,current=>({
-            ...current,state:'unconfirmed',timedOutAt:op.timedOutAt,
-          }),root);
+          try {
+            updateDingtalkOperationLease(leaseFile,leaseId,current=>({
+              ...current,state:'unconfirmed',timedOutAt:op.timedOutAt,
+            }),root);
+          } catch { /* keep in-memory slot and existing lease intact */ }
         }
       },
     };

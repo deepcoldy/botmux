@@ -1,7 +1,7 @@
 import { join } from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { deriveDingtalkConnectionState, type DingtalkConnectionFacts } from '../src/dashboard/dingtalk/connection-state.js';
 import { DingtalkDashboardManager } from '../src/dashboard/dingtalk/manager.js';
@@ -11,10 +11,10 @@ import { setDingtalkDesiredState } from '../src/im/dingtalk/config/fleet-desired
 import { dingtalkFleetMemberName } from '../src/im/dingtalk/contract/fleet-member.js';
 import { dingtalkRestartSettingsFingerprint } from '../src/im/dingtalk/contract/runtime-config.js';
 import { writeDingtalkRuntime, type DingtalkRuntimeRecord } from '../src/im/dingtalk/config/runtime.js';
-import { dingtalkOperationLeasePath, readDingtalkOperationLease } from '../src/im/dingtalk/config/operation-lease.js';
-import type { FleetProcessIdentityRuntime } from '../src/core/fleet-process-identity.js';
+import { dingtalkOperationLeasePath, observeDingtalkOperationLease, readDingtalkOperationLease } from '../src/im/dingtalk/config/operation-lease.js';
+import { fleetProcessIdentityRuntime, type FleetProcessIdentityRuntime } from '../src/core/fleet-process-identity.js';
 import type { FleetState, FleetProcState } from '../src/core/fleet-supervisor-policy.js';
-import type { DingtalkLifecycleHooks, DingtalkLifecycleOutcome } from '../src/dashboard/dingtalk/lifecycle-cli.js';
+import { runDingtalkLifecycleCli, type DingtalkLifecycleHooks, type DingtalkLifecycleOutcome } from '../src/dashboard/dingtalk/lifecycle-cli.js';
 import { dingtalkRuntimeFixture } from './helpers/dingtalk-runtime-config.js';
 import { deferred, flushDingtalk } from './helpers/dingtalk.js';
 
@@ -302,6 +302,111 @@ describe('DingTalk Dashboard manager with real private state',()=>{
       expect('lastFailure' in secondAccepted).toBe(false);
     }finally{
       lifetime.resolve({ok:true,message:'cleanup'});
+      f.cleanup();
+    }
+  });
+  it('fails closed when child birth identity is unreadable or lease write fails during onSpawn/onUnconfirmed',async()=>{
+    const f=await dingtalkRuntimeFixture(),configId=dingtalkConfigId(f.file);
+    const leaseFile=dingtalkOperationLeasePath(f.botRoot);
+    const child1=spawn(process.execPath,['-e','console.log("ready");process.on("SIGTERM",()=>process.exit(0));setInterval(()=>{},1000)'],{
+      stdio:['ignore','pipe','ignore'],
+    });
+    let child2:ChildProcess|undefined;
+    try{
+      await new Promise<void>((done,fail)=>{
+        child1.stdout!.once('data',()=>done());
+        child1.once('exit',()=>fail(new Error('child1 exited early')));
+      });
+      // 1. Identity read failure for spawned child must NOT degrade to stale after owner dies.
+      const blindChildRuntime:FleetProcessIdentityRuntime={
+        readIdentity:pid=>pid===child1.pid?undefined:fleetProcessIdentityRuntime.readIdentity(pid),
+        readCommandLine:pid=>fleetProcessIdentityRuntime.readCommandLine(pid),
+        readPidNamespace:pid=>fleetProcessIdentityRuntime.readPidNamespace(pid),
+        pidExists:pid=>fleetProcessIdentityRuntime.pidExists(pid),
+      };
+      const lifetime1=deferred<DingtalkLifecycleOutcome>();
+      let calls=0;
+      const mgr1=new DingtalkDashboardManager({root:f.root,sandbox:()=>host,fleet:()=>null,runtime:blindChildRuntime,
+        runLifecycle:(_action,_id,hooks)=>{calls++;hooks.onSpawn?.(child1.pid!);return lifetime1.promise;}});
+      expect(mgr1.begin('start',configId).operation?.state).toBe('unconfirmed');
+      expect(mgr1.connection(configId)).toMatchObject({operation:{state:'unconfirmed'},canStart:false});
+      const lease1=readDingtalkOperationLease(leaseFile,f.root)!;
+      expect(lease1.child).toEqual({pid:child1.pid,unverifiable:true});
+      // Simulate owner Dashboard death while child1 is still alive.
+      writeFileSync(leaseFile,JSON.stringify({...lease1,owner:{pid:999_999,processStart:'dead-owner'}}),{mode:0o600});
+      expect(observeDingtalkOperationLease(leaseFile,f.root,blindChildRuntime).status).toBe('unverifiable');
+      const mgrAfterDeath=new DingtalkDashboardManager({root:f.root,sandbox:()=>host,fleet:()=>null,runtime:blindChildRuntime,
+        runLifecycle:async()=>{calls++;return {ok:true,message:'should-not-run'};}});
+      expect(mgrAfterDeath.connection(configId)).toMatchObject({operation:{state:'unconfirmed'},canStart:false});
+      expect(()=>mgrAfterDeath.begin('start',configId)).toThrow('dingtalk_operation_in_progress');
+      expect(calls).toBe(1);
+      lifetime1.resolve({ok:true,message:'cleanup'});
+      await flushDingtalk();
+      // Remove simulated dead-owner unverifiable lease before testing real spawn write failure.
+      writeFileSync(leaseFile,JSON.stringify({
+        ...lease1,owner:{pid:999_999,processStart:'dead-owner'},
+        child:{pid:child1.pid!,processStart:fleetProcessIdentityRuntime.readIdentity(child1.pid!)!},
+      }),{mode:0o600});
+      child1.kill('SIGKILL');
+      await once(child1,'exit');
+      expect(observeDingtalkOperationLease(leaseFile,f.root).status).toBe('stale');
+
+      // 2. Lease write failure during real runDingtalkLifecycleCli onSpawn & onUnconfirmed
+      // must keep observing the live child, preserve the lease, and block a second manager.
+      let secondCalls=0;
+      let fireTimeout:(()=>void)|undefined;
+      const mgr2=new DingtalkDashboardManager({
+        root:f.root,sandbox:()=>host,fleet:()=>null,
+        runLifecycle:(action,id,hooks,root)=>runDingtalkLifecycleCli(action,id,hooks,{
+          root,
+          observeTimeout:(_ms,fire)=>{fireTimeout=fire;return ()=>{};},
+          spawn:()=>{
+            child2=spawn(process.execPath,['-e','process.on("SIGTERM",()=>{process.stdout.write(JSON.stringify({ok:true,message:"done"})+"\\n");process.exit(0);});setInterval(()=>{},1000)'],{
+              stdio:['ignore','pipe','pipe'],
+            });
+            // Make botRoot read-only right before lifecycle-cli invokes hooks.onSpawn(child.pid).
+            chmodSync(f.botRoot,0o500);
+            return child2;
+          },
+        }),
+      });
+      const accepted=mgr2.begin('start',configId);
+      chmodSync(f.botRoot,0o700);
+      expect(accepted.operation?.state).toBe('unconfirmed');
+      await flushDingtalk();
+      expect(existsSync(leaseFile)).toBe(true);
+      expect(mgr2.connection(configId)).toMatchObject({operation:{state:'unconfirmed'},canStart:false});
+
+      // onUnconfirmed write failure must also not throw or release the operation.
+      chmodSync(f.botRoot,0o500);
+      expect(()=>fireTimeout?.()).not.toThrow();
+      chmodSync(f.botRoot,0o700);
+      expect(existsSync(leaseFile)).toBe(true);
+
+      const other=new DingtalkDashboardManager({root:f.root,sandbox:()=>host,fleet:()=>null,
+        runLifecycle:async()=>{secondCalls++;return {ok:true,message:'should-not-run'};}});
+      expect(()=>other.begin('start',configId)).toThrow('dingtalk_operation_in_progress');
+      expect(secondCalls).toBe(0);
+
+      // Even if owner dies before child was ever persisted on disk, fail closed (unverifiable, not stale).
+      const lease2=readDingtalkOperationLease(leaseFile,f.root)!;
+      expect(lease2.child).toBeUndefined();
+      writeFileSync(leaseFile,JSON.stringify({...lease2,owner:{pid:999_999,processStart:'dead-owner'}}),{mode:0o600});
+      expect(observeDingtalkOperationLease(leaseFile,f.root).status).toBe('unverifiable');
+      expect(()=>other.begin('start',configId)).toThrow('dingtalk_operation_in_progress');
+      expect(secondCalls).toBe(0);
+
+      // Restore lease2 owner so real child2 exit settles cleanly and releases the lease.
+      writeFileSync(leaseFile,JSON.stringify(lease2),{mode:0o600});
+      child2!.kill('SIGTERM');
+      await once(child2!,'exit');
+      await flushDingtalk();
+      expect(existsSync(leaseFile)).toBe(false);
+      expect(mgr2.connection(configId)?.operation).toBeUndefined();
+    }finally{
+      try{chmodSync(f.botRoot,0o700);}catch{}
+      if(child1.exitCode===null&&child1.signalCode===null){child1.kill('SIGKILL');await once(child1,'exit');}
+      if(child2&&child2.exitCode===null&&child2.signalCode===null){child2.kill('SIGKILL');await once(child2,'exit');}
       f.cleanup();
     }
   });

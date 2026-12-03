@@ -54,14 +54,14 @@ export function runDingtalkLifecycleCli(
         stdio:['ignore','pipe','pipe'],cwd:globalInstallUpdateCwd(),
         env:{...redactChildEnv(deps.env??process.env),BOTMUX_DINGTALK_ROOT:deps.root},
       });
-      if(typeof child.pid==='number' && child.pid>1)hooks.onSpawn?.(child.pid);
     } catch {
       finish({ok:false,reason:'cli_unavailable',message:'无法启动生命周期命令。'});return;
     }
+    const markUnconfirmed=()=>{if(!settled)try{hooks.onUnconfirmed();}catch{/* observation errors must not settle a live child */}};
     const observe=deps.observeTimeout??((ms:number,fire:()=>void)=>{
       const timer=setTimeout(fire,ms);timer.unref?.();return ()=>clearTimeout(timer);
     });
-    cancelTimeout=observe(deps.timeoutMs??dingtalkLifecycleObservationBudget(action),()=>{if(!settled)hooks.onUnconfirmed();});
+    cancelTimeout=observe(deps.timeoutMs??dingtalkLifecycleObservationBudget(action),markUnconfirmed);
     child.stdout?.on('data',(chunk:Buffer|string)=>{
       const text=typeof chunk==='string'?chunk:decoder.write(chunk);
       // Raw CLI output is never echoed to HTTP. Keep only a bounded result tail.
@@ -69,16 +69,21 @@ export function runDingtalkLifecycleCli(
       stdout=bytes.subarray(Math.max(0,bytes.length-64*1024)).toString('utf8');
     });
     child.stderr?.on('data',()=>{ /* Drain, but never retain or forward raw errors/credentials. */ });
-    const pipeFailed=()=>{if(!settled)hooks.onUnconfirmed();};
-    child.stdout?.on('error',pipeFailed);
-    child.stderr?.on('error',pipeFailed);
+    child.stdout?.on('error',markUnconfirmed);
+    child.stderr?.on('error',markUnconfirmed);
     child.once('error',()=>{
       if(child.pid===undefined)finish({ok:false,reason:'cli_unavailable',message:'无法启动生命周期命令。'});
-      else if(!settled)hooks.onUnconfirmed();
+      else markUnconfirmed();
     });
     child.once('close',code=>{
       stdout+=decoder.end();
       finish(parseDingtalkLifecycleOutput(stdout,code));
     });
+    // Notify lease binding only after lifecycle handlers are wired; a lease
+    // persistence fault must never masquerade as spawn failure or drop observation.
+    if(typeof child.pid==='number' && child.pid>1){
+      try {hooks.onSpawn?.(child.pid);}
+      catch {markUnconfirmed();}
+    }
   });
 }

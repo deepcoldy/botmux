@@ -78,4 +78,20 @@ describe('DingTalk lifecycle CLI lifetime observation',()=>{
     }
     expect(parseDingtalkLifecycleOutput('{"ok":true,"message":"done"}',0).ok).toBe(true);
   });
+  it('keeps observing a spawned child when onSpawn or onUnconfirmed throws instead of settling as cli_unavailable',async()=>{
+    const child=new Child();let settled=false,unconfirmed=0;
+    const result=runDingtalkLifecycleCli('start','a'.repeat(64),{
+      onSpawn:()=>{throw new Error('lease write failed');},
+      onUnconfirmed:()=>{unconfirmed++;throw new Error('unconfirmed write failed');},
+    },{
+      root:'/private-test-root',spawn:()=>child as unknown as ChildProcess,observeTimeout:()=>()=>{},
+    });
+    void result.then(()=>{settled=true;});
+    await flushDingtalk();
+    expect(unconfirmed).toBe(1);
+    expect(settled).toBe(false);
+    expect(child.signals).toEqual([]);
+    child.stdout.write('{"ok":true,"message":"done"}\n');child.emit('close',0);
+    expect((await result).ok).toBe(true);
+  });
 });

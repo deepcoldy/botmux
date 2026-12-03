@@ -14,6 +14,10 @@ export interface DingtalkOperationProcessIdentity {
   pidNamespace?: string;
 }
 
+export type DingtalkOperationChildIdentity =
+  | DingtalkOperationProcessIdentity
+  | { pid: number; unverifiable: true };
+
 export interface DingtalkOperationLeaseRecord {
   version: 1;
   leaseId: string;
@@ -23,7 +27,7 @@ export interface DingtalkOperationLeaseRecord {
   state: 'running' | 'unconfirmed';
   timedOutAt?: number;
   owner: DingtalkOperationProcessIdentity;
-  child?: DingtalkOperationProcessIdentity;
+  child?: DingtalkOperationChildIdentity;
 }
 
 export type DingtalkOperationLeaseObservation =
@@ -46,6 +50,13 @@ function validIdentity(value: unknown): value is DingtalkOperationProcessIdentit
     && (candidate.pidNamespace === undefined || (typeof candidate.pidNamespace === 'string' && candidate.pidNamespace.length > 0));
 }
 
+function validChildIdentity(value: unknown): value is DingtalkOperationChildIdentity {
+  if (validIdentity(value)) return true;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const candidate = value as Record<string, unknown>;
+  return Number.isInteger(candidate.pid) && (candidate.pid as number) > 1 && candidate.unverifiable === true;
+}
+
 function parseLease(text: string): DingtalkOperationLeaseRecord {
   const value = JSON.parse(text) as Record<string, unknown>;
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error();
@@ -57,7 +68,7 @@ function parseLease(text: string): DingtalkOperationLeaseRecord {
     || (value.state !== 'running' && value.state !== 'unconfirmed')
     || (value.timedOutAt !== undefined && (typeof value.timedOutAt !== 'number' || !Number.isFinite(value.timedOutAt)))
     || !validIdentity(value.owner)
-    || (value.child !== undefined && !validIdentity(value.child))) {
+    || (value.child !== undefined && !validChildIdentity(value.child))) {
     throw new Error();
   }
   return value as unknown as DingtalkOperationLeaseRecord;
@@ -109,7 +120,9 @@ export function observeDingtalkOperationLease(
   }
   if (!record) return { status: 'absent' };
   const ownerStatus = inspectIdentity(record.owner, runtime);
-  const childStatus = record.child ? inspectIdentity(record.child, runtime) : undefined;
+  const childStatus = record.child
+    ? ('unverifiable' in record.child ? 'unverifiable' : inspectIdentity(record.child, runtime))
+    : undefined;
   if (childStatus === 'exact') {
     const state = ownerStatus === 'exact' ? record.state : 'unconfirmed';
     const timedOutAt = state === 'unconfirmed' ? (record.timedOutAt ?? record.startedAt) : record.timedOutAt;
@@ -136,7 +149,7 @@ export function observeDingtalkOperationLease(
       },
     };
   }
-  if (ownerStatus === 'unverifiable' || childStatus === 'unverifiable') {
+  if (ownerStatus === 'unverifiable' || childStatus === 'unverifiable' || !record.child) {
     return { status: 'unverifiable', record };
   }
   return { status: 'stale', record };
@@ -229,10 +242,19 @@ export function attachDingtalkOperationLeaseChild(
   childPid: number,
   root?: string,
   runtime: FleetProcessIdentityRuntime = fleetProcessIdentityRuntime,
+  now = Date.now(),
 ): boolean {
   const child = readProcessIdentity(childPid, runtime);
-  if (!child) return false;
-  return updateDingtalkOperationLease(file, leaseId, current => ({ ...current, child }), root);
+  if (child) {
+    return updateDingtalkOperationLease(file, leaseId, current => ({ ...current, child }), root);
+  }
+  updateDingtalkOperationLease(file, leaseId, current => ({
+    ...current,
+    state: 'unconfirmed',
+    timedOutAt: current.timedOutAt ?? now,
+    child: { pid: childPid, unverifiable: true },
+  }), root);
+  return false;
 }
 
 export function releaseDingtalkOperationLease(file: string, leaseId: string, root?: string): boolean {
