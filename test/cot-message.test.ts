@@ -825,6 +825,58 @@ describe('finalizeCotMessage', () => {
     expect(finalizeCotMessage(ds, 'om_turn1', 'completed')).toBe(false);
   });
 
+  it.each(['completed', 'failed', 'cancelled'] as const)(
+    'does not create an uncloseable bubble when thinking_update arrives after %s finalizeCotMessage in legacy mode',
+    async status => {
+      const ds = makeDs();
+      expect(finalizeCotMessage(ds, 'om_turn1', status, 1)).toBe(false);
+      expect(handleCotThinkingUpdate(ds, { ...upd([think('late after idle')], 'om_turn1'), dispatchAttempt: 1 })).toBe(false);
+      await flush();
+      expect(request).not.toHaveBeenCalled();
+
+      // A retry attempt (dispatchAttempt 2) of the same turn still creates and finishes normally.
+      expect(handleCotThinkingUpdate(ds, { ...upd([think('retry attempt')], 'om_turn1'), dispatchAttempt: 2 })).toBe(true);
+      await flush();
+      expect(request.mock.calls.filter(([req]) => req.method === 'POST')).toHaveLength(1);
+      expect(finalizeCotMessage(ds, 'om_turn1', 'completed', 2)).toBe(true);
+      await flush();
+      expect(pushedEvents().at(-1)!.type).toBe('RUN_FINISHED');
+    },
+  );
+
+  it('does not supersede a newer active turn when a late thinking_update arrives for an already-finalized older turn', async () => {
+    const ds = makeDs();
+    expect(finalizeCotMessage(ds, 'om_turn1', 'completed')).toBe(false);
+    expect(handleCotThinkingUpdate(ds, upd([think('turn 2 active')], 'om_turn2'))).toBe(true);
+    await flush();
+    request.mockClear();
+
+    expect(handleCotThinkingUpdate(ds, upd([think('stale turn 1')], 'om_turn1'))).toBe(false);
+    await flush();
+    expect(request).not.toHaveBeenCalled();
+
+    expect(finalizeCotMessage(ds, 'om_turn2', 'completed')).toBe(true);
+    await flush();
+    expect(pushedEvents().at(-1)!.type).toBe('RUN_FINISHED');
+  });
+
+  it('preserves unified mode late bubble creation after a previous turn settled', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, replyCardNativeCot: true } } as any);
+    const ds = makeDs();
+    expect(handleCotThinkingUpdate(ds, upd([think('turn 1')], 'om_turn1'), 'unified')).toBe(true);
+    await flush();
+    expect(finalizeCotMessage(ds, 'om_turn1', 'completed')).toBe(true);
+    await flush();
+    request.mockClear();
+
+    // Turn 2 finishes before emitting thinking, then unified reply prepares its bubble.
+    expect(finalizeCotMessage(ds, 'om_turn2', 'completed')).toBe(false);
+    expect(handleCotThinkingUpdate(ds, upd([think('turn 2')], 'om_turn2'), 'unified')).toBe(true);
+    await flush();
+    expect(request.mock.calls.filter(([req]) => req.method === 'POST')).toHaveLength(1);
+    expect(pushedEvents().at(-1)!.type).toBe('RUN_FINISHED');
+  });
+
   it('falls back to explicit complete when the terminal batch fails', async () => {
     const ds = makeDs();
     handleCotThinkingUpdate(ds, upd([think('step 1')]));

@@ -1173,6 +1173,9 @@ export function handleCotThinkingUpdate(
   const key = turnKeyOf(msg);
   let state = states.get(ds);
   if (state?.turnKey !== key && (retiredKeys.get(ds)?.includes(key) || recentStates.get(ds)?.has(key))) return true;
+  // A turn that already finalized before ever emitting thinking must not spawn
+  // an uncloseable zombie bubble in legacy mode, nor supersede a live newer turn.
+  if (state?.turnKey !== key && earlyTerminals.get(ds)?.has(key) && (mode === 'legacy' || (state && !state.settled && !state.finishStatus))) return false;
   if (canResumeCotMessage(ds) && ds.currentTurnId && ds.currentTurnId !== msg.turnId) return false;
   if (!state || state.pausedForRestore || (state.disabled && !state.cotId)) {
     resumeCotMessage(ds);
@@ -1272,6 +1275,7 @@ export function handleCotThinkingSuperseded(
 ): boolean {
   if (msg.sessionId !== ds.session.sessionId) return false;
   const key = turnKeyOf(msg);
+  retireKey(ds, key);
   if (ds.lastThinkingUpdate && turnKeyOf(ds.lastThinkingUpdate) === key) {
     ds.lastThinkingUpdate = undefined;
   }
