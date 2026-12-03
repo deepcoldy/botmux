@@ -516,7 +516,7 @@ import {
   readRoleProfileEntry,
   writeRoleProfileEntry,
 } from '../services/role-profile-store.js';
-import { triggerSessionTurn } from './trigger-session.js';
+import { settleFreshAsyncMemoryRejection, triggerSessionTurn } from './trigger-session.js';
 import { validateTriggerRequest, type TriggerResponse } from '../services/trigger-types.js';
 import {
   listHeadlessSessions,
@@ -8145,6 +8145,13 @@ function buildAsyncTriggerLookupResponse(
     };
   }
 
+  const exactTriggerId = triggerId || ds?.latestAsyncTriggerId;
+  if (ds && ds.larkAppId === cachedLarkAppId && exactTriggerId
+    && ds.asyncTriggerResults?.get(exactTriggerId)?.hostMemoryRejectedAt !== undefined) {
+    const admission = settleFreshAsyncMemoryRejection(ds, exactTriggerId);
+    if (admission) return admission;
+  }
+
   // HTTP steer-group restart insurance (options.steer; codex-app turn/steer): a
   // superseded member parked behind its successor carries a durable
   // `steerParkedBy` chain. Normally the live daemon fans the group's real final
@@ -8883,9 +8890,9 @@ ipcRoute('GET', '/api/sessions/:sessionId/trigger-result', (req, res, params) =>
   const triggerId = url.searchParams.get('triggerId') ?? undefined;
   const result = buildAsyncTriggerLookupResponse(params.sessionId, triggerId);
   // Four-state semantics: the query itself succeeds (HTTP 200) for every
-  // resolved state including not_found — task state lives in `result.state`,
-  // not the HTTP status. Only a malformed lookup (ok:false) maps to non-200.
-  jsonRes(res, result.ok ? 200 : 400, result);
+  // resolved state including not_found. A rejected admission whose terminal
+  // write is temporarily unavailable has no resolved state to publish.
+  jsonRes(res, result.ok ? 200 : result.errorCode === 'trigger_failed' ? 500 : 400, result);
 });
 
 /**
