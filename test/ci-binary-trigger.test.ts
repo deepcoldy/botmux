@@ -1248,6 +1248,7 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
     // Bun-sensitive, allowlist, or binary-triggering PR -> full
     for (const sensitive of [
       'scripts/run-bun-tests.mjs',
+      'scripts/bun-test-batch.mjs',
       'test/bun-test-shim.ts',
       'test/bun-foo.test.ts',
       'test/vitest-only-allowlist.json',
