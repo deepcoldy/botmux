@@ -396,10 +396,14 @@ describe('DingTalk Dashboard manager with real private state',()=>{
       expect(()=>other.begin('start',configId)).toThrow('dingtalk_operation_in_progress');
       expect(secondCalls).toBe(0);
 
-      // Restore lease2 owner so real child2 exit settles cleanly and releases the lease.
+      // Restore lease2 owner so real child2 close settles cleanly and releases the lease.
+      // The lifecycle bridge settles (and the manager releases the lease) on the child's
+      // 'close' event, which fires after stdio drains and later than 'exit'; wait for
+      // 'close' registered before signalling to avoid a racing release assertion.
       writeFileSync(leaseFile,JSON.stringify(lease2),{mode:0o600});
+      const child2Closed = once(child2!,'close');
       child2!.kill('SIGTERM');
-      await once(child2!,'exit');
+      await child2Closed;
       await flushDingtalk();
       expect(existsSync(leaseFile)).toBe(false);
       expect(mgr2.connection(configId)?.operation).toBeUndefined();
