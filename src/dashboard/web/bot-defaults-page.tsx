@@ -4218,7 +4218,12 @@ export function BotAgentSection(props: {
     },
     [bot.model, bot.reasoningEffort, cliKey, codexProfile, codexProfileTouched, detectedModels, initialKey, isCodexSelection, isTraex, model, modelBackendVariant, runtimeTouched],
   );
-  const effectiveReasoningEffort = !modelName && reasoningEffort && !reasoningEffortOptions.includes(reasoningEffort)
+  // Preserve only the untouched saved default-model pair. A changed effort
+  // draft may have come from a pinned-model round trip and still need clearing.
+  const preserveSavedDefaultEffort = !modelName && (bot.model ?? '').trim() === ''
+    && reasoningEffort === (bot.reasoningEffort ?? '');
+  const effectiveReasoningEffort = !modelName && !preserveSavedDefaultEffort
+    && reasoningEffort && !reasoningEffortOptions.includes(reasoningEffort)
     ? '' : reasoningEffort;
   const nativeReasoningEffortOptions = useMemo(
     () => nativeModelMode === 'custom'
