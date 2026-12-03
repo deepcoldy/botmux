@@ -303,9 +303,9 @@ describe('createSafeLogSink non-family error listener topology (review R1.4 P2)'
   });
 
   it('cooperates with a host .once registered BEFORE the sink (once self-removal race)', () => {
-    // R1.4 P2: the once wrapper removes itself before the sink runs, so a
-    // live listenerCount() inside the sink undercounts; the attach-time
-    // sibling snapshot must keep the sink cooperative after the host handled.
+    // R1.4/R1.5 P2: the once wrapper removes itself before an appended sink
+    // runs, so a live count read late undercounts it. The sink is prepended
+    // and runs first, when the dispatch-start listener set is still stable.
     expect(probe('once-before')).toEqual({ threw: false, handled: 1 });
   });
 

@@ -133,35 +133,31 @@ export function createSafeLogSink(
   // importing the bundled workflow-core runtime into a host) must not install
   // a process-stdio 'error' listener before the sink has written anything.
   let errorListenerAttached = false;
-  // Number of 'error' listeners already on the stream when THIS sink attaches
-  // (before adding its own). Captured once, because a sibling `once` wrapper
-  // removes itself during dispatch before a later sink listener runs, so a
-  // live listenerCount() inside the handler would undercount that sibling.
-  let siblingListenersAtAttach = 0;
   function ensureErrorListener(): void {
     if (errorListenerAttached) return;
     errorListenerAttached = true;
-    siblingListenersAtAttach = stream.listenerCount('error');
-    stream.on('error', (err: NodeJS.ErrnoException) => {
+    // Prepend so this sink's handler runs FIRST in dispatch, while the
+    // listener registry is still stable: earlier `once` wrappers have not
+    // self-removed and pipe internals have not mutated the listener set. A
+    // live listenerCount() read at this point is therefore the true
+    // dispatch-start sibling count. An appended (`.on`) sink running last
+    // would undercount a consumed `once` or a self-removing pipe backstop
+    // (review R1.5 P2, real Node stdio probe).
+    stream.prependListener('error', (err: NodeJS.ErrnoException) => {
       if (isStdioSinkWriteError(err)) {
         contain(err);
         return;
       }
       // Non-family errors preserve the stream's default escalation unless a
-      // sibling listener owns the event. Two signals together cover every
-      // registration topology (`.on`/`.once`, either order, stdio guard):
-      //  - siblingListenersAtAttach > 0: a host/guard listener existed before
-      //    this sink attached (including a `once` that may self-remove);
-      //  - live listenerCount > 1: a sibling registered after attachment is
-      //    still present at dispatch start.
-      // Only when this sink is the sole listener in both views do we re-throw,
-      // restoring Node's zero-listener uncaught escalation (RC=1) for
-      // one-shot CLI processes without the stdio guard.
-      if (siblingListenersAtAttach === 0 && stream.listenerCount('error') <= 1) {
+      // sibling listener owns the event. Since the sink runs first,
+      // listenerCount is the dispatch-start count: <= 1 means this sink is
+      // the sole listener -> re-throw to restore Node's uncaught escalation
+      // (RC=1) in one-shot CLI processes without the stdio guard; >= 2 means
+      // a host handler / stdio guard / pipe backstop is present -> stay
+      // cooperative and let it handle or re-throw.
+      if (stream.listenerCount('error') <= 1) {
         throw err;
       }
-      // Otherwise stay cooperative: the sibling (host handler or stdio guard)
-      // handles or re-throws; do not abort EventEmitter iteration past it.
     });
   }
 

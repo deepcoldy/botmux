@@ -47,6 +47,21 @@ const FATAL_UNCAUGHT_CHILD = `
   setTimeout(() => { throw new Error('issue-4491 control: real business uncaught'); }, 50);
 `;
 
+// Real-stdio topology for the R1.4/R1.5 review P2: activate the stderr sink
+// (lazy listener) with NO stdio guard and NO host handler, then emit a
+// non-family error on process.stderr while stderr is a pipe (the spawnSync
+// capture topology). The sink is the sole error listener and must re-throw so
+// the process exits 1 instead of swallowing the error and continuing.
+const SOLE_NONFAMILY_STDERR_CHILD = `
+  import { logger } from './src/utils/logger.js';
+
+  logger.warn('issue-4491 probe: activate the stderr SafeLogSink');
+
+  process.stderr.emit('error', Object.assign(new Error('EAGAIN sole-listener probe'), { code: 'EAGAIN' }));
+
+  setTimeout(() => { process.exit(0); }, 500);
+`;
+
 describe('logger stdio sink write-failure containment (issue #4491)', () => {
   it.skipIf(process.platform !== 'linux')(
     'survives ENOSPC when stdout/stderr are redirected to /dev/full and exits 0',
@@ -89,5 +104,18 @@ describe('logger stdio sink write-failure containment (issue #4491)', () => {
     expect(result.status).toBe(1);
     expect(result.stderr).toContain('[FATAL] uncaughtException in daemon');
     expect(result.stderr).toContain('issue-4491 control: real business uncaught');
+  });
+
+  it('keeps RC=1 for a non-family stderr error when the sink is the sole listener on a piped stdio', () => {
+    // Covers the real-stdio pipe topology that the fake-stream matrix cannot:
+    // no stdio guard / host handler, sink lazily attached to process.stderr.
+    const result = spawnSyncTsEvalWithRepoImports(SOLE_NONFAMILY_STDERR_CHILD, {
+      encoding: 'utf8',
+      timeout: 15_000,
+    });
+
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('EAGAIN');
   });
 });
