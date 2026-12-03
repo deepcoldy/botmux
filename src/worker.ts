@@ -919,6 +919,7 @@ import {
   captureNativeStatusRelayWitness,
   nativeStatusRelayProcessRetired,
   nativeStatusRelayWitnessMatchesTarget,
+  nativeStatusRelayWitnessSocket,
   nativeStatusRelayWitnessStillLive,
   verifyNativeStatusRelayWitness,
 } from './core/native-status-relay-witness.js';
@@ -40475,9 +40476,19 @@ async function spawnCliBody(
         deferredNativeRelayOwnership = { generation: spawnGeneration, panePid: savedRelay.relay.pid };
       } else if (savedRelaySocket) {
         // Only absence on the recorded socket permits a new launch. Looking
-        // for this name on other servers could select an unrelated pane.
-        if (TmuxBackend.probeSessionAtSocket(tmuxSessionName, savedRelaySocket) !== 'missing'
-          || TmuxBackend.probeSessionForLaunch(tmuxSessionName, preferredTmuxSocket) !== 'missing') {
+        // for this name on other servers could select an unrelated pane. The
+        // exact probe retries one inconclusive answer while the old socket is
+        // shutting down, and never treats a live session as safe to replace.
+        const preferredSocketPath = nativeStatusRelayWitnessSocket({
+          backendType: 'tmux', sessionName: tmuxSessionName, socketName: preferredTmuxSocket,
+          socketRoot: resolveTmuxSocketRoot(process.env, cfg.workingDir),
+        });
+        const probe = (socketPath: string) => TmuxBackend.probeSessionWithRetry(tmuxSessionName, {
+          attempts: 2,
+          probe: name => TmuxBackend.probeSessionAtSocket(name, socketPath),
+        });
+        if (!preferredSocketPath || probe(savedRelaySocket) !== 'missing'
+          || (preferredSocketPath !== savedRelaySocket && probe(preferredSocketPath) !== 'missing')) {
           throw new Error('Could not revalidate the recorded native tmux pane; leaving the session in place');
         }
       }

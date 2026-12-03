@@ -203,37 +203,61 @@ export function isExecTimeoutError(err: unknown): boolean {
  * evidence: an unlinked live socket still owns its pathname in /proc/net/unix.
  * Liveness/restore probes keep their conservative `unknown` classification.
  */
-function coldLinuxTmuxEvidence(err: unknown): 'absent' | 'appeared' | null {
+function coldLinuxTmuxEvidence(err: unknown, exactSocketPath?: string): 'absent' | 'appeared' | null {
   if (process.platform !== 'linux' || isExecTimeoutError(err)) return null;
   const failure = err as { status?: number; signal?: string | null; stderr?: Buffer | string } | null;
   if (failure?.status !== 1 || failure.signal) return null;
   const match = /^error connecting to (\/[^\r\n]+) \(No such file or directory\)$/.exec(String(failure.stderr ?? '').trim());
   if (!match) return null;
   const socketPath = match[1];
+  if (exactSocketPath !== undefined && socketPath !== exactSocketPath) return null;
   const pathIsMissing = (): boolean | null => {
     try { lstatSync(socketPath); return false; }
     catch (error) { return (error as NodeJS.ErrnoException)?.code === 'ENOENT' ? true : null; }
   };
   const initiallyMissing = pathIsMissing();
   if (initiallyMissing !== true) return initiallyMissing === false ? 'appeared' : null;
+  const bound = linuxTmuxSocketBound(socketPath);
+  if (bound === null) return null;
+  // A concurrent creator may have bound the path after the first lstat.
+  // Re-probe that server normally; its appearance is not permission to use it.
+  const stillMissing = pathIsMissing();
+  if (stillMissing === false) return 'appeared';
+  return stillMissing === true && !bound ? 'absent' : null;
+}
+
+function linuxTmuxSocketBound(socketPath: string): boolean | null {
   try {
     const lines = readFileSync('/proc/net/unix', 'utf8').split('\n');
     if (!/^Num\s+RefCount\s+Protocol\s+Flags\s+Type\s+St\s+Inode\s+Path\s*$/.test(lines.shift() ?? '')) return null;
     let bound = false;
     for (const line of lines) {
       if (!line) continue;
-      // Preserve the entire pathname, including spaces. Any malformed census
-      // leaves the server state unknown instead of granting a fresh launch.
+      // Preserve spaces in the socket path. Malformed rows are inconclusive.
       const row = /^[\da-f]+:\s+[\da-f]+\s+[\da-f]+\s+[\da-f]+\s+[\da-f]+\s+[\da-f]+\s+\d+(?:\s+(.*))?$/i.exec(line);
       if (!row) return null;
       if (row[1] === socketPath) bound = true;
     }
-    // A concurrent creator may have bound the path after the first lstat.
-    // Re-probe that server normally; its appearance is not permission to use it.
-    const stillMissing = pathIsMissing();
-    if (stillMissing === false) return 'appeared';
-    return stillMissing === true && !bound ? 'absent' : null;
+    return bound;
   } catch { return null; }
+}
+
+function exactLinuxTmuxSocketUnbound(socketPath: string): boolean {
+  if (process.platform !== 'linux') return false;
+  const socketIdentity = (): string | null | undefined => {
+    try {
+      const entry = lstatSync(socketPath, { bigint: true });
+      return entry.isSocket() ? `${entry.dev}:${entry.ino}` : undefined;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException)?.code === 'ENOENT' ? null : undefined;
+    }
+  };
+  const before = socketIdentity();
+  // tmux prints "no server running" for ECONNREFUSED. A daemon that just
+  // suspended its last pane can leave a stale socket inode, while an unlinked
+  // or stalled live server still has a kernel binding. Trust the census only
+  // while the same socket entry (or its absence) holds on both sides of it.
+  return before !== undefined && linuxTmuxSocketBound(socketPath) === false && socketIdentity() === before;
 }
 
 /**
@@ -426,10 +450,13 @@ export class TmuxBackend {
           // evidence there: independent of socketMissingIsMissing, which skips it.
           // (A missing census, a still-bound unlinked path, or 'appeared' = a
           // server bound the path after this answer: all stay unknown.)
-          if ((socketName !== undefined || coldEvidenceOnDefaultServer) && coldLinuxTmuxEvidence(e) === 'absent') return 'missing';
+          if ((socketName !== undefined || coldEvidenceOnDefaultServer) && coldLinuxTmuxEvidence(e, socketPath) === 'absent') return 'missing';
         }
         if (isTmuxServerLevelErrorText(stderrText)) return 'unknown';
-        if (socketPath !== undefined && !/^can't find session:/i.test(stderrText)) return 'unknown';
+        if (socketPath !== undefined && !/^can't find session:/i.test(stderrText)) {
+          return e.status === 1 && stderrText === `no server running on ${socketPath}` && exactLinuxTmuxSocketUnbound(socketPath)
+            ? 'missing' : 'unknown';
+        }
         return 'missing';
       }
       return 'unknown';
