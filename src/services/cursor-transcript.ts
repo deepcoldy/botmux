@@ -398,19 +398,29 @@ function stripCursorReasoningLeak(text: string, adoptMode = false): string {
 
 const CURSOR_USER_QUERY_OPEN = '<user_query>';
 const CURSOR_USER_QUERY_CLOSE = '</user_query>';
+/** Cursor Agent prepends a localized `<timestamp>…</timestamp>` line to the
+ * user message text inside transcript records (observed on 2026.08–2026.09
+ * builds: 123/125 sampled user rows carry it before the `<user_query>`
+ * envelope). It is Cursor metadata, not the submitted prompt; strip it so the
+ * envelope unwrap and whole-input fingerprint/proof matching see the prompt. */
+const CURSOR_TIMESTAMP_PREFIX_RE = /^<timestamp>[\s\S]*?<\/timestamp>\s*/;
 
 /** Unwrap cursor-agent's outer `<user_query>\n...\n</user_query>` envelope on
- *  user transcript records, preserving any literal inner tags via lastIndexOf. */
+ *  user transcript records, preserving any literal inner tags via lastIndexOf.
+ *  A leading `<timestamp>…</timestamp>` prefix is removed first. */
 export function unwrapCursorUserInput(content: string): string {
-  if (!content.startsWith(CURSOR_USER_QUERY_OPEN)) return content;
+  let text = content;
+  const timestampPrefix = CURSOR_TIMESTAMP_PREFIX_RE.exec(text);
+  if (timestampPrefix) text = text.slice(timestampPrefix[0].length);
+  if (!text.startsWith(CURSOR_USER_QUERY_OPEN)) return content;
   const afterOpen = CURSOR_USER_QUERY_OPEN.length;
-  const innerStart = content.charCodeAt(afterOpen) === 10 /* \n */ ? afterOpen + 1 : afterOpen;
-  const closeAt = content.lastIndexOf(CURSOR_USER_QUERY_CLOSE);
+  const innerStart = text.charCodeAt(afterOpen) === 10 /* \n */ ? afterOpen + 1 : afterOpen;
+  const closeAt = text.lastIndexOf(CURSOR_USER_QUERY_CLOSE);
   if (closeAt < innerStart) return content;
-  const trailing = content.slice(closeAt + CURSOR_USER_QUERY_CLOSE.length).trim();
+  const trailing = text.slice(closeAt + CURSOR_USER_QUERY_CLOSE.length).trim();
   if (trailing.length > 0) return content;
-  const innerEnd = closeAt > innerStart && content.charCodeAt(closeAt - 1) === 10 ? closeAt - 1 : closeAt;
-  return content.slice(innerStart, innerEnd);
+  const innerEnd = closeAt > innerStart && text.charCodeAt(closeAt - 1) === 10 ? closeAt - 1 : closeAt;
+  return text.slice(innerStart, innerEnd);
 }
 
 function eventFromLine(path: string, lineStart: number, obj: any, timestampMs: number, adoptMode = false): CodexBridgeEvent | undefined {
