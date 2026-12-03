@@ -199,7 +199,8 @@ export function isExecTimeoutError(err: unknown): boolean {
 }
 
 interface TmuxProbeFailure {
-  reason: 'timeout' | 'socket-missing' | 'connection-refused' | 'server-exited' | 'server-lost' | 'connection-error' | 'client-error';
+  reason: 'timeout' | 'socket-missing' | 'socket-root-unresolved' | 'connection-refused'
+    | 'server-exited' | 'server-lost' | 'connection-error' | 'client-error';
   errno?: string;
   status?: number;
   signal?: string;
@@ -387,11 +388,18 @@ export class TmuxBackend {
   }): { probe: SessionProbe; serverAbsentOnColdMachine: () => boolean } {
     const env = tmuxEnv();
     const { socketName, socketRoot, onUnknown } = options;
-    let root = socketRoot ?? resolveTmuxSocketRoot(env);
-    if (socketRoot !== undefined) {
-      // If an explicitly recorded root disappeared, keep that pathname.
-      // tmux's implicit root lookup would otherwise fall back to /tmp.
-      try { root = realpathSync(socketRoot); } catch { /* retain recorded root */ }
+    const started = performance.now();
+    let root: string;
+    try {
+      root = socketRoot === undefined ? resolveTmuxSocketRoot(env) : realpathSync(socketRoot);
+    } catch (error) {
+      // Launch and spawn may have selected tmux's /tmp fallback. Once the
+      // recorded root cannot be resolved, neither that fallback nor ENOENT
+      // on the recorded path proves that the selected pane is gone.
+      const failure = tmuxProbeFailure(error, Math.round(performance.now() - started));
+      try { onUnknown({ ...failure, reason: 'socket-root-unresolved', attempt: 1 }); }
+      catch { /* A diagnostic failure cannot change the probe verdict. */ }
+      return { probe: 'unknown', serverAbsentOnColdMachine: () => false };
     }
     const uid = typeof process.getuid === 'function' ? process.getuid() : -1;
     const socket = { path: tmuxSocketPathIn(root, uid, socketName), env };

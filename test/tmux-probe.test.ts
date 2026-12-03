@@ -31,7 +31,14 @@ vi.mock('node:child_process', () => {
 });
 
 import { execSync, execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { realpathSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { persistentReattachBias, selectSessionBackend } from '../src/adapters/backend/session-backend-selector.js';
 import { TmuxBackend } from '../src/adapters/backend/tmux-backend.js';
+import { resolveTmuxSocketRoot, TMUX_DEFAULT_SOCKET_ROOT, tmuxSocketPathIn } from '../src/adapters/backend/tmux-socket-root.js';
+import { evaluatePersistentPaneMigration, executePersistentPaneMigration, resolveReadIsolationPaneProbe } from '../src/adapters/cli/read-isolation.js';
 
 const mockedExecSync = vi.mocked(execSync);
 const mockedExecFileSync = vi.mocked(execFileSync);
@@ -143,8 +150,8 @@ describe('TmuxBackend.probeSession', () => {
 describe('TmuxBackend.probeSessionForReadIsolation', () => {
   const socketName = 'fenced-bot';
   const uid = typeof process.getuid === 'function' ? process.getuid() : -1;
-  const socketRoot = '/frozen-tmux-root-that-is-not-present';
-  const socketPath = `${socketRoot}/tmux-${uid}/${socketName}`;
+  const socketRoot = realpathSync(tmpdir());
+  const socketPath = tmuxSocketPathIn(socketRoot, uid, socketName);
   const hasSession = ['-S', socketPath, 'has-session', '-t', NAME];
 
   it.each(['exists', 'missing'] as const)('does not retry an authoritative %s', answer => {
@@ -210,6 +217,75 @@ describe('TmuxBackend.probeSessionForReadIsolation', () => {
       ['tmux', hasSession],
       ['tmux', ['-S', socketPath, 'list-sessions']],
     ]);
+  });
+
+  it.each([true, false])('refuses an unresolved root even with a live pane on the fallback server (visible to ps: %s)', visibleToPs => {
+    const sessionId = 'deadbeef-0000-4000-8000-000000000001';
+    const missingRoot = join(socketRoot, `botmux-missing-${randomUUID()}`);
+    const recordedPath = tmuxSocketPathIn(missingRoot, uid, socketName);
+    mockedExecFileSync.mockImplementation((command, args, options) => {
+      if (command === 'ps') return `${uid} ${visibleToPs ? 'tmux: server' : 'bash'}\n`;
+      const argv = args as string[];
+      if (command === 'tmux' && argv[0] === '-L' && argv[1] === socketName) {
+        expect(resolveTmuxSocketRoot(options?.env)).toBe(TMUX_DEFAULT_SOCKET_ROOT);
+        if (argv[2] === 'has-session') return Buffer.alloc(0);
+        if (argv[2] === 'display-message') return '0';
+      }
+      if (command === 'tmux' && argv[0] === '-S' && argv[1] === recordedPath) {
+        throw err({ status: 1, stderr: `error connecting to ${recordedPath} (No such file or directory)` });
+      }
+      throw new Error(`Unexpected probe: ${command} ${argv.join(' ')}`);
+    });
+
+    vi.stubEnv('TMUX_TMPDIR', missingRoot);
+    try {
+      const launchProbe = TmuxBackend.probeSessionWithRetry(NAME, { socketName });
+      const selected = selectSessionBackend({
+        backendType: 'tmux', sessionId, tmuxSocketName: socketName, tmuxSocketRoot: missingRoot,
+        hasExistingSession: persistentReattachBias(launchProbe),
+      });
+      const target = selected.persistentBackendTarget;
+      expect(launchProbe).toBe('exists');
+      expect(selected.isReattach).toBe(true);
+      if (target?.backendType !== 'tmux') throw new Error('Expected selected tmux target');
+
+      const onUnknown = vi.fn();
+      const strict = TmuxBackend.probeSessionForReadIsolation(target.sessionName, {
+        socketName: target.socketName, socketRoot: target.socketRoot, onUnknown,
+      });
+      const { probe } = resolveReadIsolationPaneProbe(strict.probe, 'tmux', strict.serverAbsentOnColdMachine);
+      const migration = evaluatePersistentPaneMigration({
+        appliedIsolationCapabilities: ['file'],
+        isolationCapableBackend: true,
+        noTransport: true,
+        isolationMarkerPresent: true,
+        policyOffTombstonePresent: false,
+        policyOffTombstoneValid: false,
+        paneProbe: probe,
+        pendingProvenancePresent: false,
+        isolationMarkerReattachSafe: false,
+      });
+      const effects = {
+        killStalePane: vi.fn(),
+        confirmPaneGone: vi.fn(),
+        clearProvenanceVerified: vi.fn(),
+        reselectBackend: vi.fn(),
+        refuseInconclusiveProbe: () => { throw new Error('inconclusive pane probe'); },
+      };
+      expect(() => executePersistentPaneMigration(migration, effects)).toThrow('inconclusive pane probe');
+      expect(effects.clearProvenanceVerified).not.toHaveBeenCalled();
+      expect(effects.killStalePane).not.toHaveBeenCalled();
+      expect(effects.reselectBackend).not.toHaveBeenCalled();
+      expect(onUnknown).toHaveBeenCalledExactlyOnceWith({
+        attempt: 1, reason: 'socket-root-unresolved', errno: 'ENOENT', elapsedMs: expect.any(Number),
+      });
+      expect(mockedExecFileSync.mock.calls.map(([command, argv]) => [command, (argv as string[])[0]])).toEqual([
+        ['tmux', '-L'],
+        ['tmux', '-L'],
+      ]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });
 
