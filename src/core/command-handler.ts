@@ -102,7 +102,7 @@ import {
   resumeSession,
 } from './session-manager.js';
 import { markInitialUserTurnPending } from './initial-user-turn.js';
-import { clearSessionTag, resendSessionTagCard, sessionTagSnapshot } from '../services/session-tag.js';
+import { clearSessionTagViaSubmit, resendSessionTagCard, sessionTagSnapshot } from '../services/session-tag.js';
 import { discoverSlashCommandsForAdapter, listMcpServerNames, supportsFilesystemCommandDiscovery } from './command-discovery.js';
 import { validateWorkingDir } from './working-dir.js';
 import { resolveRepoSelection } from './repo-selection.js';
@@ -2410,10 +2410,11 @@ export async function handleCommand(
           await sessionReply(rootId, t('cmd.tag.operator_only', undefined, loc)); break;
         }
         if (action === 'clear') {
-          const result = clearSessionTag(ds.session);
+          const result = await clearSessionTagViaSubmit(ds.session, ds.larkAppId);
           const messageKey = result === 'cleared' ? 'cmd.tag.cleared'
             : result === 'busy' ? 'cmd.tag.clear_busy'
-            : 'cmd.tag.clear_already';
+            : result === 'missing' ? 'cmd.tag.clear_already'
+            : 'cmd.tag.clear_failed';
           await sessionReply(rootId, t(messageKey, undefined, loc));
           break;
         }

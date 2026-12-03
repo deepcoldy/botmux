@@ -29,6 +29,7 @@ import {
 import {
   handleSessionTagCardAction,
   clearSessionTag,
+  clearSessionTagViaSubmit,
   offerSessionTagOnSpawn,
   resendSessionTagCard,
   resubmitPendingSessionTag,
@@ -1550,5 +1551,92 @@ describe('persistence failure keeps in-memory state consistent with the durable 
     });
     expect(reply).not.toHaveBeenCalled();
     expect(ds.session.sessionTag).toBeUndefined();
+  });
+});
+
+describe('command /tag clear via durable submit lane (stack P2 fixes)', () => {
+  const cfg = { optionsCommand: 'opts-cmd', submitCommand: 'submit-cmd', timeoutMs: 1000 };
+  const tick = async () => { for (let i = 0; i < 10; i++) await new Promise(r => setTimeout(r, 0)); };
+
+  it('delivers an empty-path submit and removes the local tag only after success', async () => {
+    const session = baseSession({
+      sessionTag: stateFor({ seq: 2, submittedSeq: 1, selection: { path: ['proj-a'], toggles: {} }, workingDir: '/snap' }),
+    });
+    const run = vi.fn(async () => ({ ok: true }));
+    const patchCard = vi.fn(async () => {});
+    const sleep = vi.fn(async () => {});
+    const result = await clearSessionTagViaSubmit(session, 'app_1', {
+      getConfig: () => cfg,
+      submitEnv: { run, patchCard, sleep },
+    });
+    expect(result).toBe('cleared');
+    expect(run).toHaveBeenCalledTimes(1);
+    const payload = run.mock.calls[0]![1] as Record<string, unknown>;
+    expect(payload.event).toBe('submit');
+    expect(payload.selection).toEqual({ path: [], toggles: {} });
+    expect(payload.seq).toBe(3);
+    expect(payload.working_dir).toBe('/snap');
+    // Local projection removed only after the Provider accepted the empty path.
+    expect(session.sessionTag).toBeUndefined();
+  });
+
+  it('keeps the empty tombstone and reports failed when the clear submit does not deliver', async () => {
+    const session = baseSession({ sessionTag: stateFor({ seq: 1, selection: { path: ['proj-a'], toggles: {} } }) });
+    const run = vi.fn(async () => ({ ok: false, error: 'boom' }));
+    const patchCard = vi.fn(async () => {});
+    const sleep = vi.fn(async () => {});
+    const result = await clearSessionTagViaSubmit(session, 'app_1', {
+      getConfig: () => cfg,
+      submitEnv: { run, patchCard, sleep },
+    });
+    expect(result).toBe('failed');
+    expect(session.sessionTag).toBeDefined();
+    expect(session.sessionTag!.selection.path).toEqual([]);
+    expect(session.sessionTag!.seq).toBe(2);
+    expect(session.sessionTag!.failedSeq).toBe(2);
+    expect(session.sessionTag!.submittedSeq).toBeUndefined();
+    // Bounded retries with the mocked backoff.
+    expect(run).toHaveBeenCalledTimes(SESSION_TAG_SUBMIT_ATTEMPTS);
+  });
+
+  it('returns missing without a tag and falls back to local delete without config', async () => {
+    const empty = baseSession();
+    expect(await clearSessionTagViaSubmit(empty, 'app_1', { getConfig: () => cfg })).toBe('missing');
+    const tagged = baseSession({ sessionTag: stateFor() });
+    expect(await clearSessionTagViaSubmit(tagged, 'app_1', { getConfig: () => undefined })).toBe('cleared');
+    expect(tagged.sessionTag).toBeUndefined();
+  });
+
+  it('snapshots the spawn-resolved working dir and uses it for the submit payload', async () => {
+    // P2-2: options uses the resolver result; the persisted snapshot must be the
+    // submit payload source even when the raw session.workingDir is unset.
+    const session = baseSession({ workingDir: '' });
+    const reply = vi.fn(async () => 'om_card');
+    const optionsRun = vi.fn(async () => ({ ok: true, stdout: JSON.stringify(PROVIDER) }));
+    await offerSessionTagOnSpawn(
+      { session, scope: 'thread', chatId: 'oc_chat', larkAppId: 'app_1' } as SessionTagSpawnTarget,
+      { resume: false, workingDir: () => '/resolved/ladder', sessionReply: reply },
+      { getConfig: () => ({ optionsCommand: 'o', submitCommand: 's' }), run: optionsRun, persist: vi.fn() },
+    );
+    expect(session.sessionTag?.workingDir).toBe('/resolved/ladder');
+
+    const submitRun = vi.fn(async () => ({ ok: true }));
+    const patchCard = vi.fn(async () => {});
+    const d = {
+      activeSessions: new Map([['k', { session }]]),
+      canOperate: () => true,
+      getConfig: () => ({ optionsCommand: 'o', submitCommand: 'submit-cmd' }),
+      persist: vi.fn(),
+      run: submitRun,
+      submitEnv: { sleep: async () => {}, patchCard },
+    };
+    handleSessionTagCardAction({
+      value: { session_id: session.sessionId, nonce: session.sessionTag!.nonce, action: SESSION_TAG_PICK_ACTION },
+      option: 'recA', operatorOpenId: 'ou_owner', larkAppId: 'app_1', cardMessageId: 'om_card',
+    }, d as never);
+    await tick();
+    const submitPayload = submitRun.mock.calls.at(-1)![1] as Record<string, unknown>;
+    expect(submitPayload.event).toBe('submit');
+    expect(submitPayload.working_dir).toBe('/resolved/ladder');
   });
 });

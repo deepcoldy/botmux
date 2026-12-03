@@ -16,11 +16,14 @@ const sessionTagCommandMocks = vi.hoisted(() => ({
   snapshot: vi.fn(),
   resend: vi.fn(),
   clear: vi.fn(),
+  clearViaSubmit: vi.fn(async () => 'cleared' as const),
 }));
+
 vi.mock('../src/services/session-tag.js', () => ({
   sessionTagSnapshot: sessionTagCommandMocks.snapshot,
   resendSessionTagCard: sessionTagCommandMocks.resend,
   clearSessionTag: sessionTagCommandMocks.clear,
+  clearSessionTagViaSubmit: sessionTagCommandMocks.clearViaSubmit,
 }));
 
 vi.mock('../src/services/feed-group-tagger.js', () => ({
@@ -1042,6 +1045,7 @@ describe('/tag', () => {
     sessionTagCommandMocks.snapshot.mockReset();
     sessionTagCommandMocks.resend.mockReset();
     sessionTagCommandMocks.clear.mockReset();
+    sessionTagCommandMocks.clearViaSubmit.mockReset();
     vi.mocked(canOperate).mockReset();
     vi.mocked(canOperate).mockReturnValue(true);
   });
@@ -1076,12 +1080,21 @@ describe('/tag', () => {
   it('clears the current tag and rejects unknown arguments', async () => {
     const ds = makeDaemonSession();
     const deps = makeDeps(ds);
-    sessionTagCommandMocks.clear.mockReturnValue('cleared');
+    sessionTagCommandMocks.clearViaSubmit.mockResolvedValue('cleared');
     await handleCommand('/tag', ROOT_ID, makeLarkMessage('/tag clear'), deps, LARK_APP_ID);
-    expect(sessionTagCommandMocks.clear).toHaveBeenCalledWith(ds.session);
+    expect(sessionTagCommandMocks.clearViaSubmit).toHaveBeenCalledWith(ds.session, LARK_APP_ID);
+    expect(vi.mocked(deps.sessionReply).mock.calls.at(-1)![1]).toContain('已清空');
     await handleCommand('/tag', ROOT_ID, makeLarkMessage('/tag unknown'), deps, LARK_APP_ID);
     expect(sessionTagCommandMocks.snapshot).not.toHaveBeenCalled();
     expect(vi.mocked(deps.sessionReply).mock.calls.at(-1)![1]).toContain('/tag [status|resend|clear]');
+  });
+
+  it('reports clear failure when the durable empty-path submit did not deliver', async () => {
+    const ds = makeDaemonSession();
+    const deps = makeDeps(ds);
+    sessionTagCommandMocks.clearViaSubmit.mockResolvedValue('failed');
+    await handleCommand('/tag', ROOT_ID, makeLarkMessage('/tag clear'), deps, LARK_APP_ID);
+    expect(vi.mocked(deps.sessionReply).mock.calls.at(-1)![1]).toContain('未能送达');
   });
 
   it('allows the owner but rejects strangers before clear or resend mutations', async () => {
@@ -1091,12 +1104,12 @@ describe('/tag', () => {
     await handleCommand('/tag', ROOT_ID, makeLarkMessage('/tag clear', { senderId: 'ou_stranger' }), deps, LARK_APP_ID);
     await handleCommand('/tag', ROOT_ID, makeLarkMessage('/tag resend', { senderId: 'ou_stranger' }), deps, LARK_APP_ID);
     await handleCommand('/tag', ROOT_ID, makeLarkMessage('/tag clear', { senderId: undefined }), deps, LARK_APP_ID);
-    expect(sessionTagCommandMocks.clear).not.toHaveBeenCalled();
+    expect(sessionTagCommandMocks.clearViaSubmit).not.toHaveBeenCalled();
     expect(sessionTagCommandMocks.resend).not.toHaveBeenCalled();
 
-    sessionTagCommandMocks.clear.mockReturnValue('cleared');
+    sessionTagCommandMocks.clearViaSubmit.mockResolvedValue('cleared');
     await handleCommand('/tag', ROOT_ID, makeLarkMessage('/tag clear', { senderId: 'ou_owner' }), deps, LARK_APP_ID);
-    expect(sessionTagCommandMocks.clear).toHaveBeenCalledWith(ds.session);
+    expect(sessionTagCommandMocks.clearViaSubmit).toHaveBeenCalledWith(ds.session, LARK_APP_ID);
   });
 
   it('does not create a scratch session for a tag command', async () => {

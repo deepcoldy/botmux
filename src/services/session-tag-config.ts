@@ -100,6 +100,11 @@ export interface SessionTagState {
   /** The stored message can no longer be edited (14-day window or withdrawal).
    * `/tag resend` rotates the nonce and posts a replacement card. */
   cardExpired?: boolean;
+  /** Resolved session working directory captured when the card/options payload
+   *  was built, so options and submit payloads share one working_dir source even
+   *  for sessions whose raw `workingDir` is unset (the resolver falls back to the
+   *  bot/default directory ladder). Optional for states created before this. */
+  workingDir?: string;
   sentAt: string;
 }
 
