@@ -1,4 +1,4 @@
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -10,6 +10,7 @@ import { createCodexAdapter } from '../src/adapters/cli/codex.js';
 import { codexNativeComposerState } from '../src/services/codex-terminal-session.js';
 import { armPreStartDiagnostic, preStartDiagnosticDetail } from '../src/services/pre-start-diagnostic.js';
 import { parseTmuxVersion, tmuxVersionAtLeast } from '../src/setup/ensure-tmux.js';
+import * as processIdentity from '../src/utils/process-identity.js';
 import { tsRunnerPrefix } from './helpers/ts-runner.js';
 
 const tmuxVersion = (() => {
@@ -82,7 +83,7 @@ process.stdin.on('data', data => appendFileSync(process.argv[2], data));
   expect(backend.submitBracketedPaste('')).toBe(false);
 });
 
-it.skipIf(!supportsExactPane).each(['unchanged', 'respawned', 'moved', 'hook-respawned'])('routes managed Claude submit only to its original pane (%s)', async route => {
+it.skipIf(!supportsExactPane).each(['unchanged', 'respawned', 'moved', 'hook-respawned', 'capture unavailable'])('routes managed Claude submit only to its original pane (%s)', async route => {
   root = mkdtempSync(join(tmpdir(), 'claude-pane-frame-'));
   socket = `claude-pane-frame-${process.pid}-${Date.now()}`;
   const oldBytes = join(root, 'original');
@@ -102,10 +103,20 @@ writeFileSync(process.argv[2], '');
     expect(predicate()).toBe(true);
   };
   try {
-    backend.spawn(process.execPath, [script, oldBytes], {
-      cwd: root, rows: 24, cols: 80, env: { PATH: process.env.PATH!, HOME: root }, strictEnv: true,
-      captureClaudeFramedDraftPane: true,
-    });
+    const capture = route === 'capture unavailable'
+      ? vi.spyOn(processIdentity, 'readProcessStartIdentity').mockReturnValue(undefined)
+      : undefined;
+    let captureAttempted = false;
+    try {
+      backend.spawn(process.execPath, [script, oldBytes], {
+        cwd: root, rows: 24, cols: 80, env: { PATH: process.env.PATH!, HOME: root }, strictEnv: true,
+        captureClaudeFramedDraftPane: true,
+      });
+    } finally {
+      captureAttempted = !!capture?.mock.calls.length;
+      capture?.mockRestore();
+    }
+    if (capture) expect(captureAttempted).toBe(true);
     waitFor(() => existsSync(oldBytes));
     const draftWriter = backend.claudeFramedDraftWriter();
     expect(draftWriter).toBeDefined();
@@ -116,6 +127,10 @@ writeFileSync(process.argv[2], '');
     if (route === 'hook-respawned') {
       const spawn = [process.execPath, script, newBytes].map(value => JSON.stringify(value)).join(' ');
       tmux('set-hook', '-t', 'fixture', 'after-send-keys', `respawn-pane -k -t ${pane} ${spawn}`);
+    } else if (route === 'capture unavailable') {
+      tmux('respawn-pane', '-k', '-t', pane, process.execPath, script, newBytes);
+      waitFor(() => existsSync(newBytes));
+      expect(paneIdentity()).not.toBe(oldIdentity);
     }
     const result = await createClaudeCodeAdapter().writeInput(backend, input, {
       claudeTmuxFramedDraft: {
@@ -123,6 +138,10 @@ writeFileSync(process.argv[2], '');
         submit: keys => draftWriter!.submit(keys),
         paste: text => {
           const issued = draftWriter!.paste(text);
+          if (route === 'capture unavailable') {
+            expect(issued).toBe(false);
+            return false;
+          }
           if (route === 'hook-respawned') {
             expect(issued).toBe(false);
             waitFor(() => existsSync(newBytes));
@@ -148,8 +167,9 @@ writeFileSync(process.argv[2], '');
     });
     if (route !== 'unchanged') {
       await delay(100);
-      if (route !== 'hook-respawned') expect(readFileSync(oldBytes)).toEqual(frame);
-      if (route === 'respawned' || route === 'hook-respawned') expect(readFileSync(newBytes)).toEqual(Buffer.alloc(0));
+      if (route === 'capture unavailable') expect(readFileSync(oldBytes)).toEqual(Buffer.alloc(0));
+      else if (route !== 'hook-respawned') expect(readFileSync(oldBytes)).toEqual(frame);
+      if (existsSync(newBytes)) expect(readFileSync(newBytes)).toEqual(Buffer.alloc(0));
       expect(result?.submitted).toBe(false);
       expect(result?.suppressDeferredComposerResubmit).toBe(true);
     } else {
@@ -157,6 +177,7 @@ writeFileSync(process.argv[2], '');
       expect(readFileSync(oldBytes)).toEqual(Buffer.concat([frame, Buffer.from('\r')]));
       expect(result?.submitted).not.toBe(false);
     }
+    expect(tmux('list-buffers')).toBe('');
   } finally {
     backend.destroySession();
   }

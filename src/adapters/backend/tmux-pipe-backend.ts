@@ -1120,6 +1120,7 @@ export class TmuxPipeBackend implements SessionBackend {
    *  that session — never a same-named one another generation created. The
    *  server pid matters: session ids restart at `$0` with every new server. */
   private createdSession: { id: string; identity: string } | null = null;
+  private claudeDraftPaneRequired = false;
   private claudeDraftPane: ClaudeDraftPane | undefined;
   /** The file this spawn's pane sources (see pane-launch.ts). Its shell deletes
    *  it on read; kept so a pane we kill before that can take it along. */
@@ -1521,7 +1522,11 @@ export class TmuxPipeBackend implements SessionBackend {
   /** Explicit framing for the fenced managed Claude draft experiment. */
   claudeFramedDraftWriter(): { paste(text: string): boolean; submit(keys: readonly string[]): boolean } | undefined {
     const pane = this.claudeDraftPane;
-    if (!pane) return undefined;
+    if (!pane) {
+      // An eligible opening whose capture failed must not be delivered by name.
+      // A known unsupported server can still use the legacy prewrite path.
+      return this.claudeDraftPaneRequired ? { paste: () => false, submit: () => false } : undefined;
+    }
     return {
       paste: text => this.pasteClaudeFramedDraft(pane, text),
       submit: keys => this.runClaudeDraftPane(pane, [['send-keys', '-t', pane.paneId, ...keys]]),
@@ -1551,17 +1556,20 @@ export class TmuxPipeBackend implements SessionBackend {
       `#{==:#{pane_id},${pane.paneId}}`, `#{==:#{pane_pid},${pane.panePid}}`, '#{==:#{pane_dead},0}',
     ].reduceRight((next, check) => `#{&&:${check},${next}}`);
     const render = (queue: string[][]) => queue.map(command => command.map(tmuxQuote).join(' ')).join(' ; ');
-    const guard = (queue: string[][]): string[] => ['if-shell', '-F', '-t', pane.paneId, condition, render(queue)];
+    const guard = (queue: string[][], refused?: string): string[] => [
+      'if-shell', '-F', '-t', pane.paneId, condition, render(queue), ...(refused ? [refused] : []),
+    ];
     const writes = [
       ['if-shell', '-F', '-t', pane.paneId, '#{pane_in_mode}', `send-keys -t ${pane.paneId} -X cancel`],
       ...commands,
     ];
-    if (draft) writes.unshift(['load-buffer', '-b', draft.bufferName, '-']);
     // Stdin loading yields the command queue, and after-command hooks can
     // replace a pane between writes. Each guarded branch admits only one
     // mutation and then rechecks before the next one or the final receipt.
-    const queue = writes.reduceRight((next, command) => guard([command, next]),
-      guard([['display-message', '-p', CLAUDE_DRAFT_PANE_ACCEPTED]]));
+    const refused = draft ? `delete-buffer -b ${draft.bufferName}` : undefined;
+    const heldQueue = writes.reduceRight((next, command) => guard([command, next], refused),
+      guard([['display-message', '-p', CLAUDE_DRAFT_PANE_ACCEPTED]], refused));
+    const queue = draft ? guard([['load-buffer', '-b', draft.bufferName, '-'], heldQueue]) : heldQueue;
     const route = ['-S', pane.socketPath, '-N'];
     this.noteLifecycleActivity('input');
     try {
@@ -2647,6 +2655,7 @@ export class TmuxPipeBackend implements SessionBackend {
     const tmuxVersion = serverTmuxVersion(this.tmuxArgs, resolveTmuxVersionAtSessionBoundary());
     const newSessionAcceptsE = tmuxVersionAtLeast(tmuxVersion, 3, 2);
     const captureClaudeDraftPane = opts.captureClaudeFramedDraftPane && newSessionAcceptsE;
+    this.claudeDraftPaneRequired = opts.captureClaudeFramedDraftPane === true && (newSessionAcceptsE || tmuxVersion === null);
     this.claudeDraftPane = undefined;
     const remainOnExit = remainOnExitMode(tmuxVersion);
     this.legacyRetention = remainOnExit === 'on';
