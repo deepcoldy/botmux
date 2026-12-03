@@ -6,7 +6,7 @@ import { BOTMUX_SHELL_HINTS } from './shared-hints.js';
 import { writeRunnerInput } from './runner-input.js';
 import { runnerArgv0 } from '../../core/self-spawn.js';
 import { resolveRunnerPath } from './runner-path.js';
-import { atomcodeDataDir, detectAtomcodeModels } from '../../services/atomcode-models.js';
+import { atomcodeDataDir, detectAtomcodeModelCapabilities, detectAtomcodeModels } from '../../services/atomcode-models.js';
 import { atomcodeResumeTargetExists, discoverAtomcodeSessions } from '../../services/atomcode-sessions.js';
 import type { CliAdapter } from './types.js';
 
@@ -129,6 +129,9 @@ export function createAtomcodeAdapter(pathOverride?: string): CliAdapter {
     systemHints: BOTMUX_SHELL_HINTS,
     altScreen: false,
     modelChoices: CLI_MODEL_CHOICES.atomcode,
+    detectModelCapabilities(options) {
+      return detectAtomcodeModelCapabilities(options);
+    },
     detectModels(options) {
       return detectAtomcodeModels(options);
     },

@@ -110,6 +110,8 @@ export interface WriteInputContext {
    * Returning false vetoes the paste when the worker's generation became stale. */
   beforeSubmit?: () => boolean | void;
   onInputPrepared?: (content: string) => void;
+  /** Transport acknowledged both paste and submit key; not a native receipt. */
+  onPasteAcknowledged?: () => void;
   /** Durable replay identity. Runner adapters may forward this with turnId so
    * late output from an older attempt cannot settle its successor. */
   dispatchAttempt?: number;
