@@ -241,7 +241,7 @@ import {
   type ClaudeOpenTurnObservation,
   type ClaudeOpenTurnEvaluateAction,
 } from './services/claude-open-turn-watchdog.js';
-import { attributableBridgeReplyMarkers, attributableSupersededFinalMarkers, bridgeGateInputForTurn, bridgePostText, composeFailedBridgeFallbackContent, finalBridgeSendMarkerCoversOwnThread, hasTrailingBridgeSentinelLine, isBridgeNothingToSendFinal, isFinalBridgeSendMarker, resolveAntigravityFoldedHostDeliveredFinalMarkers, shouldDeferAntigravitySupersededHostEmit, shouldSuppressBridgeEmit, shouldSuppressStructuredFallback, structuredFallbackKind, stripTrailingBridgeSentinelLine, type BridgeSendMarker } from './services/bridge-fallback-gate.js';
+import { attributableBridgeReplyMarkers, attributableSupersededFinalMarkers, bridgeGateInputForTurn, bridgePostText, composeFailedBridgeFallbackContent, finalBridgeSendMarkerCoversOwnThread, hasDeliveredFinalBridgeMarker, hasTrailingBridgeSentinelLine, isBridgeNothingToSendFinal, isFinalBridgeSendMarker, resolveAntigravityFoldedHostDeliveredFinalMarkers, shouldDeferAntigravitySupersededHostEmit, shouldSuppressBridgeEmit, shouldSuppressStructuredFallback, structuredFallbackKind, stripTrailingBridgeSentinelLine, type BridgeSendMarker } from './services/bridge-fallback-gate.js';
 import { resolveAbsorbedTurnCoverage, type AbsorbedTurnCoverage } from './core/turn-absorption.js';
 import { buildSubmitMessagePreview } from './services/submit-notification.js';
 import {
@@ -19906,6 +19906,12 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     if (!universalOutputHandoff && !turn.isLocal && !handoffTurnIds.has(turn.turnId)) journalBridgeTurnClear(turn.turnId, turn.dispatchAttempt);
   }
   const adoptMode = lastInitConfig?.adoptMode === true;
+  const chatId = lastInitConfig?.chatId;
+  const managedClaudeHttpOutput = !adoptMode
+    && lastInitConfig?.cliId === 'claude-code'
+    && lastInitConfig.apiOnly === true
+    && (chatId?.startsWith('http_async_') === true || chatId?.startsWith('http_wait_') === true)
+    && replyDeliveryMode() === 'transcript';
   // Send markers (`botmux send` landed in own thread) + the queue's first
   // still-unready turn. The latter caps the LAST ready turn's window —
   // without it, a model that's still mid-tool-use for turn N+1 could leak
@@ -20034,9 +20040,24 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       isScheduled: turn.isScheduled,
       forwardLocalFinal: zeroPromptTerminalSync(),
     };
-    const explicitReplyMarkers = attributableExplicitReplyMarkersForTurnWindow(
+    const windowMarkers = attributableExplicitReplyMarkersForTurnWindow(
       sendDedupTurnId, carrierGateInput, nextBoundaryMs, markers, adoptMode,
     );
+    const requiresHttpResult = managedClaudeHttpOutput && !turn.isLocal && !turn.isScheduled;
+    // An incomplete or wrong-attempt receipt cannot answer a managed HTTP
+    // caller or suppress the actual transcript answer.
+    const explicitReplyMarkers = requiresHttpResult ? windowMarkers.filter(marker => {
+      if (marker.sessionId !== sessionId || marker.dispatchAttempt !== turn.dispatchAttempt) return false;
+      if (!isFinalBridgeSendMarker(marker)) return true;
+      const deliveryStatus = marker.deliveryReceipt?.status ?? (marker.attachmentsExpected === 0 ? 'delivered' : 'unknown');
+      return deliveryStatus === 'delivered'
+        && marker.deliveryKind === 'current_session_send'
+        && (!marker.targetSessionId || marker.targetSessionId === sessionId)
+        && hasDeliveredFinalBridgeMarker({
+          ...carrierGateInput, sessionId, chatId, rootMessageId: lastInitConfig?.rootMessageId,
+          turnId: sendDedupTurnId, dispatchAttempt: turn.dispatchAttempt,
+        }, [marker]);
+    }) : windowMarkers;
     const explicitFinalMarker = [...explicitReplyMarkers].reverse().find(isFinalBridgeSendMarker);
     if (explicitFinalMarker) {
       observedOutputTurns.add(turn);
@@ -20151,7 +20172,8 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       finalText: assistantText,
       forwardLocalFinal: zeroPromptTerminalSync(),
     }, lastInitConfig?.chatId, lastInitConfig?.rootMessageId);
-    if (shouldSuppressBridgeEmit(gateInput, nextBoundaryMs, markers, adoptMode, replyDeliveryMode())) {
+    const outputMarkers = requiresHttpResult ? explicitReplyMarkers.filter(isFinalBridgeSendMarker) : markers;
+    if (shouldSuppressBridgeEmit(gateInput, nextBoundaryMs, outputMarkers, adoptMode, replyDeliveryMode())) {
       // Completed turn whose output went out via `botmux send` (or deliberate
       // silence) — see the codex bridge's twin for why this must arm here.
       // Hardcoded 'answered' rather than bridgeTurnOutcome(turn): this queue has
@@ -20639,22 +20661,25 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     //    here would let the daemon leave pending HTTP async/wait callers
     //    hanging `running` forever while the session auto-restarts into an idle
     //    REPL. The label lets the daemon settle fail-closed instead.
-    //    Gate on terminalObserved (NOT on an undefined terminalOutcome) so a
-    //    marker-less older JSONL variant closed by the next user record keeps
-    //    the label absent; turns that emitted final_output / observed an
-    //    explicit final send, or synthesised local turns, also keep it absent.
-    const outputDisposition = nothingToSendTurns.has(turn)
-      ? 'nothing_to_send'
-      : !turn.isLocal
-        && !turn.terminalObserved
-        && finalMarkerTurns.has(turn)
-        && !emittedFinalOutputTurns.has(turn)
-        ? 'explicit_final_delivered'
-        : !turn.isLocal
-          && !turn.terminalObserved
-          && !observedOutputTurns.has(turn)
-          ? 'boundary_unobserved'
-          : undefined;
+    // Managed API-only HTTP turns have no later delivery channel. Even a
+    // native duration/terminal record can close a turn without yielding its
+    // answer. Report missing output on that turn so the caller can stop polling.
+    let outputDisposition: 'nothing_to_send' | 'explicit_final_delivered' | 'boundary_unobserved' | undefined;
+    if (nothingToSendTurns.has(turn)) {
+      outputDisposition = 'nothing_to_send';
+    } else if (!turn.isLocal) {
+      if (managedClaudeHttpOutput && !turn.isScheduled) {
+        if (!emittedFinalOutputTurns.has(turn) && !handoffOfferedTurns.has(turn)) {
+          outputDisposition = finalMarkerTurns.has(turn) ? 'explicit_final_delivered' : 'boundary_unobserved';
+        }
+      } else if (!turn.terminalObserved) {
+        if (finalMarkerTurns.has(turn) && !emittedFinalOutputTurns.has(turn)) {
+          outputDisposition = 'explicit_final_delivered';
+        } else if (!observedOutputTurns.has(turn)) {
+          outputDisposition = 'boundary_unobserved';
+        }
+      }
+    }
     // If a local wake turn streamed leading CoT to its launching anchor before
     // flipping to deliverable (mid-turn toggle off, absorbed terminal notice, or
     // unrouting), flush that anchor CoT before `emitTurnTerminal` releases the

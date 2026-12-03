@@ -67,6 +67,10 @@ function harness(opts: {
   adoptMode?: boolean; folds?: string[]; followUpReply?: boolean; replyDelivery?: 'send' | 'transcript';
   /** Lark turn the host prompt binds to; null leaves it unmarked (a terminal-typed turn). */
   host?: string | null;
+  hostDispatchAttempt?: number;
+  apiOnly?: boolean;
+  chatId?: string;
+  replyMarkers?: gateModule.BridgeSendMarker[];
   /** Final outputs go through the worker's final-output handoff. */
   handoff?: boolean;
   /** Whether the daemon confirms each non-progress reply's actual delivery. */
@@ -91,9 +95,10 @@ function harness(opts: {
     rememberTurnLinkRefMode: (turnId: string) => {
       if (turnId === failLinkRefFor) { failLinkRefFor = undefined; throw new Error('journal write failed'); }
     },
-    readSendMarkers: () => [],
+    readSendMarkers: () => opts.replyMarkers ?? [],
     lastInitConfig: {
-      cliId: 'claude-code', chatId: 'oc_chat', rootMessageId: 'om_root', adoptMode: opts.adoptMode ?? true,
+      cliId: 'claude-code', chatId: opts.chatId ?? 'oc_chat', rootMessageId: 'om_root', adoptMode: opts.adoptMode ?? true,
+      apiOnly: opts.apiOnly,
       ...(opts.followUpReply ?? true ? { followUpReply: true } : {}),
     },
     log: () => {},
@@ -147,6 +152,7 @@ function harness(opts: {
     deferredAbsorbedReplyFinals: new Map(),
     ABSORBED_REPLY_DELIVERY_WAIT_MS: 100,
   };
+  if (opts.apiOnly) scope.notifyExplicitRepliesObserved = loadWorkerFunction('notifyExplicitRepliesObserved', scope);
   scope.attributableExplicitReplyMarkersForTurnWindow = loadWorkerFunction('attributableExplicitReplyMarkersForTurnWindow', scope);
   scope.followUpReplyEnabled = loadWorkerFunction('followUpReplyEnabled', scope);
   scope.foldReplyEnabled = loadWorkerFunction('foldReplyEnabled', scope);
@@ -176,7 +182,8 @@ function harness(opts: {
   /** The polling read pops turns at a screen-idle edge too, without waiting for terminal records. */
   const emitAtIdle = () => emitReadyTurns({});
   const host = opts.host === undefined ? 'om_A' : opts.host;
-  if (host) queue.mark(host, queueModule.makeFingerprint(PROMPT_A), clock - 500, queueModule.normaliseForFingerprint(PROMPT_A));
+  if (host) queue.mark(host, queueModule.makeFingerprint(PROMPT_A), clock - 500,
+    queueModule.normaliseForFingerprint(PROMPT_A), opts.hostDispatchAttempt);
   for (const [i, prompt] of (opts.folds ?? [PROMPT_B]).entries()) {
     queue.mark(`om_${String.fromCharCode(66 + i)}`, queueModule.makeFingerprint(prompt), clock - 400 + i, queueModule.normaliseForFingerprint(prompt));
   }
@@ -222,6 +229,83 @@ function harness(opts: {
     setFollowUpReply, markBackgroundWake, acknowledgeReplies, failNextReplySend, failEmitAt,
   };
 }
+
+describe('worker: Claude transcript HTTP terminal without a captured answer', () => {
+  const host = 'trg_fixture';
+  const managed = { adoptMode: false, folds: [], host, apiOnly: true, chatId: 'http_async_fixture' };
+  const finalMarker = (): gateModule.BridgeSendMarker => ({
+    turnId: host, sessionId: 'session-under-test', sentAtMs: clock + 40,
+    responseKind: 'final', messageId: 'answer-message', attachmentsExpected: 0,
+    deliveryKind: 'current_session_send', targetChatId: managed.chatId, targetRootMessageId: 'om_root',
+  });
+
+  it('terminalizes a bodyless completed API-only turn without inventing a reply', () => {
+    const h = harness(managed);
+    h.live([user('start', PROMPT_A), duration('end')]);
+    h.emit();
+    expect(h.terminals).toEqual([{ turnId: host, status: 'completed', disposition: 'boundary_unobserved' }]);
+    expect(h.finals()).toEqual([]);
+  });
+
+  it('keeps a confirmed explicit final and a captured answer deliverable', () => {
+    const marked = harness({ ...managed, replyMarkers: [finalMarker()] });
+    marked.live([user('start', PROMPT_A), duration('end')]);
+    marked.emit();
+    expect(marked.terminals).toEqual([{ turnId: host, status: 'completed', disposition: 'explicit_final_delivered' }]);
+    expect(marked.finals()).toEqual([]);
+
+    const captured = harness(managed);
+    captured.live([user('start', PROMPT_A), text('answer', 'captured answer', 'end_turn'), duration('end')]);
+    captured.emit();
+    expect(captured.terminals).toEqual([{ turnId: host, status: 'completed' }]);
+    expect(captured.finals()).toEqual([[host, 'captured answer']]);
+  });
+
+  const unconfirmedFinals: Array<[string, Partial<gateModule.BridgeSendMarker>]> = [
+    ['a detoured final', { deliveryKind: 'detoured_send', targetChatId: 'oc_elsewhere' }],
+    ['an auxiliary card', { replyCardResponseKind: 'auxiliary' }],
+    ['no message ID', { messageId: undefined }],
+    ['an incomplete attachment delivery', { attachmentsExpected: 1, deliveryReceipt: { status: 'partial', messages: [] } }],
+    ['no attachment evidence', { attachmentsExpected: undefined }],
+  ];
+  it.each(unconfirmedFinals)('requires confirmed own-thread delivery instead of accepting %s', (_name, overrides) => {
+    const h = harness({ ...managed, replyMarkers: [{ ...finalMarker(), ...overrides }] });
+    h.live([user('start', PROMPT_A), duration('end')]);
+    h.emit();
+    expect(h.terminals).toEqual([{ turnId: host, status: 'completed', disposition: 'boundary_unobserved' }]);
+    expect(h.sent.filter(msg => msg.type === 'explicit_reply_observed')).toEqual([]);
+  });
+
+  it('does not republish a previous attempt receipt for the current attempt', () => {
+    const h = harness({ ...managed, hostDispatchAttempt: 2, replyMarkers: [{ ...finalMarker(), dispatchAttempt: 1 }] });
+    h.live([user('start', PROMPT_A), duration('end')]);
+    h.emit();
+    expect(h.terminals).toEqual([{ turnId: host, status: 'completed', disposition: 'boundary_unobserved' }]);
+    expect(h.sent.filter(msg => msg.type === 'explicit_reply_observed')).toEqual([]);
+  });
+
+  it('does not suppress a captured answer matching an incomplete send', () => {
+    const answer = 'captured answer';
+    const h = harness({ ...managed, replyMarkers: [{
+      ...finalMarker(), attachmentsExpected: 1, previewText: answer, contentLength: answer.length,
+    }] });
+    h.live([user('start', PROMPT_A), text('answer', answer, 'end_turn'), duration('end')]);
+    h.emit();
+    expect(h.finals()).toEqual([[host, answer]]);
+    expect(h.terminals).toEqual([{ turnId: host, status: 'completed' }]);
+  });
+
+  it.each([
+    { chatId: 'oc_chat', apiOnly: true },
+    { chatId: 'http_async_fixture', apiOnly: false },
+    { chatId: 'headless_fixture', apiOnly: true },
+  ])('preserves existing bodyless reporting for $chatId with apiOnly=$apiOnly', overrides => {
+    const h = harness({ ...managed, ...overrides });
+    h.live([user('start', PROMPT_A), duration('end')]);
+    h.emit();
+    expect(h.terminals).toEqual([{ turnId: host, status: 'completed' }]);
+  });
+});
 
 describe('worker: replies to folded Lark messages (adopt)', () => {
   it('answers a folded message live, once, and never again when the host turn ends', () => {
