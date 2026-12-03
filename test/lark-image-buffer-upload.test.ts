@@ -42,3 +42,9 @@ it('uploads the full in-memory Markdown answer with its filename and stream type
   expect(file).toHaveProperty('path', expect.stringMatching(/reply\.md$/));
   expect(mocks.sent[0]!.equals(Buffer.from(answer))).toBe(true);
 });
+
+it('uses a fixed failure message for sensitive image uploads', async () => {
+  mocks.create.mockResolvedValueOnce({ providerDiagnostic: 'SYNTHETIC_PRIVATE_CANARY' } as any);
+  await expect(uploadImage('app', Buffer.from('private-image'), { sensitive: true }))
+    .rejects.toMatchObject({ message: 'Protected result image upload failed' });
+});

@@ -35,16 +35,18 @@ export function resumeSuccessMessage(
   dshRuntime?: 'official' | 'tui',
   probeEnv?: NodeJS.ProcessEnv,
   probeWorkingDir?: string,
-): string {
+  suppressSuccessNotice = false,
+): string | undefined {
   if (result.recoveryPending) {
     return t('card.action.resume_started_remote', { cliName }, locale);
   }
-  return resumeStartsFresh({
+  if (resumeStartsFresh({
     ...result.ds.session,
     dshRuntime,
     ...(probeEnv ? { env: probeEnv } : {}),
     workingDir: probeWorkingDir ?? result.ds.session.workingDir,
-  })
-    ? t('card.action.resume_success_fresh', { cliName }, locale)
-    : t('card.action.resume_success', { cliName }, locale);
+  })) {
+    return t('card.action.resume_success_fresh', { cliName }, locale);
+  }
+  if (!suppressSuccessNotice) return t('card.action.resume_success', { cliName }, locale);
 }

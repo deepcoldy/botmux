@@ -57,6 +57,9 @@ const followExclude = { field: 'name', op: 'contains', pattern: '[已关单]' };
 const followConfig = { enabled: true, includeRules: [followInclude], excludeRules: [followExclude] };
 const CASES: readonly Case[] = [
   ['/api/bot-owner-group-follow', '{"ownerGroupFollow":{"enabled":true,"excludeChatIds":["oc_skip"]}}', 200, { ok: true, ownerGroupFollow: { enabled: true, excludeChatIds: ['oc_skip'] } }, { ownerGroupFollow: { enabled: true, excludeChatIds: ['oc_skip'] } }],
+  ['/api/bot-owner-group-follow', '{"ownerGroupFollow":{"maxOncallChatMembers":25}}', 200, { ok: true, ownerGroupFollow: { maxOncallChatMembers: 25 } }, { ownerGroupFollow: { maxOncallChatMembers: 25 } }],
+  ...[0, -1, 3.5, '25', null, 9007199254740992].map((maxOncallChatMembers): Case =>
+    ['/api/bot-owner-group-follow', JSON.stringify({ ownerGroupFollow: { maxOncallChatMembers } }), 400, { ok: false, error: 'invalid_json' }]),
   ['/api/bot-owner-group-follow', JSON.stringify({ ownerGroupFollow: { ...followConfig, includeRules: [followInclude, { ...followInclude, caseSensitive: false }] } }), 200, { ok: true, ownerGroupFollow: followConfig }, { ownerGroupFollow: followConfig }],
   ['/api/bot-owner-group-follow', JSON.stringify({ ownerGroupFollow: { excludeRules: [{ field: 'any', op: 'regex', pattern: '(a|aa)+' }] } }), 400, { ok: false, error: 'invalid_json' }],
   ['/api/bot-owner-group-follow', '{"ownerGroupFollow":{"enabled":false}}', 200, { ok: true, ownerGroupFollow: null }, { ownerGroupFollow: undefined }],
@@ -371,6 +374,31 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     expect(getBot(APP_ID).config.bareRenamePassthrough).toBeUndefined();
     expect(await shown()).toBe(false);
     expect(persistedBot()).not.toHaveProperty('bareRenamePassthrough');
+  });
+
+  it('/api/bot-card-prefs suppressResumeSuccessNotice round-trips through PUT, disk and the defaults GET', async () => {
+    // 复审 R2 阻断：写路径与 store 投影都有该字段，但在线 GET /api/bot-default-oncall
+    // 的响应对象漏投影，Dashboard 刷新后开关显示回关闭。这里钉住真实 PUT → 落盘 → GET 读回。
+    const shown = async (): Promise<unknown> => {
+      const res = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`);
+      expect(res.status).toBe(200);
+      return (await res.json()).suppressResumeSuccessNotice;
+    };
+    expect(await shown()).toBe(false);
+
+    const on = await put('/api/bot-card-prefs', '{"suppressResumeSuccessNotice":true}');
+    expect(on.status).toBe(200);
+    expect(await on.json()).toMatchObject({ ok: true, suppressResumeSuccessNotice: true });
+    expect(persistedBot().suppressResumeSuccessNotice).toBe(true);
+    expect(getBot(APP_ID).config.suppressResumeSuccessNotice).toBe(true);
+    expect(await shown()).toBe(true);
+
+    const off = await put('/api/bot-card-prefs', '{"suppressResumeSuccessNotice":false}');
+    expect(off.status).toBe(200);
+    expect(await off.json()).toMatchObject({ ok: true, suppressResumeSuccessNotice: false });
+    expect(persistedBot()).not.toHaveProperty('suppressResumeSuccessNotice');
+    expect(getBot(APP_ID).config.suppressResumeSuccessNotice).toBeUndefined();
+    expect(await shown()).toBe(false);
   });
 
   it('/api/bot-env merges and removes keys, then clears an empty merge result', async () => {
