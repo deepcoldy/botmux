@@ -110,4 +110,66 @@ describe('Zellij TraeX adopt discovery', () => {
     tree.set(301, { comm: 'traex' });
     expect(discoverAdoptableZellijSessions('traex')).toMatchObject([{ cliPid: 300 }]);
   });
+
+  it('refuses a same-named shell launcher when the loaded image is unreadable but argv proves the wrapper', () => {
+    // Review R2 blocker (review 6180263135): exe inspection fails for the
+    // launcher, but its cmdline starts with the interpreter. The verified
+    // native child must be selected; the launcher must not be discoverable or
+    // validatable as the adopt target.
+    tree.set(250, {
+      comm: 'traex',
+      argv: ['/bin/sh', '/opt/wrappers/traex'],
+      children: [300],
+    });
+    tree.set(300, { comm: 'traex', argv: ['/opt/traex/current/traex'], exeName: 'traex' });
+    tree.delete(301);
+    expect(discoverAdoptableZellijSessions('traex')).toMatchObject([
+      { cliPid: 300, cwd: '/work/300', sessionId: 'sid-300', zellijPaneId: 'terminal_1' },
+    ]);
+    expect(discoverAdoptableZellijSessions()).toMatchObject([{ cliPid: 300, cliId: 'traex' }]);
+    expect(validateZellijAdoptTarget('user-session', 'terminal_1', 300, 'traex')).toBe(true);
+    expect(validateZellijAdoptTarget('user-session', 'terminal_1', 250, 'traex')).toBe(false);
+  });
+
+  it('prefers a verified-native descendant over an unverified same-comm ancestor without wrapper argv', () => {
+    // Residual chain ambiguity: the top same-comm node has neither a readable
+    // image nor interpreter argv (unknown tier), while its child is a verified
+    // native TRAE. The verified child is the root; the unknown ancestor is
+    // folded as a launcher by the final ancestor collapse.
+    tree.set(250, { comm: 'traex', children: [300] });
+    tree.set(300, { comm: 'traex', exeName: 'traex' });
+    tree.delete(301);
+    expect(discoverAdoptableZellijSessions('traex')).toMatchObject([{ cliPid: 300 }]);
+    expect(validateZellijAdoptTarget('user-session', 'terminal_1', 300, 'traex')).toBe(true);
+    expect(validateZellijAdoptTarget('user-session', 'terminal_1', 250, 'traex')).toBe(false);
+  });
+
+  it('folds an argv-proven interpreter launcher onto the deeper candidate when images are unreadable', () => {
+    // Both loaded images are unreadable; the top node's argv proves an
+    // interpreter wrapper. It must not be promoted to root; the deeper
+    // comm-TRAE chain keeps its shallowest candidate (root over subagent).
+    tree.set(250, {
+      comm: 'traex',
+      argv: ['/bin/sh', '/opt/wrappers/traex'],
+      children: [300],
+    });
+    tree.set(300, { comm: 'traex', children: [301] });
+    tree.set(301, { comm: 'traex' });
+    expect(discoverAdoptableZellijSessions('traex')).toMatchObject([{ cliPid: 300 }]);
+    expect(validateZellijAdoptTarget('user-session', 'terminal_1', 300, 'traex')).toBe(true);
+    expect(validateZellijAdoptTarget('user-session', 'terminal_1', 250, 'traex')).toBe(false);
+  });
+
+  it('recognises the interpreter through an /usr/bin/env argv prefix', () => {
+    // `#!/usr/bin/env bash` wrapper: cmdline is ['/usr/bin/env', 'bash', script].
+    tree.set(250, {
+      comm: 'traex',
+      argv: ['/usr/bin/env', 'bash', '/opt/wrappers/traex'],
+      children: [300],
+    });
+    tree.set(300, { comm: 'traex', exeName: 'traex' });
+    tree.delete(301);
+    expect(discoverAdoptableZellijSessions('traex')).toMatchObject([{ cliPid: 300 }]);
+    expect(validateZellijAdoptTarget('user-session', 'terminal_1', 250, 'traex')).toBe(false);
+  });
 });

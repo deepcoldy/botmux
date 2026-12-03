@@ -14,6 +14,7 @@
  * better no-adopt than adopting the wrong pane (Codex's guidance).
  */
 import { realpathSync } from 'node:fs';
+import { basename } from 'node:path';
 import type { CliId } from '../adapters/cli/types.js';
 import {
   readComm, readCwd, getChildPids, cliIdFromCommArgv, readCmdline,
@@ -56,24 +57,49 @@ function canonPath(p: string | undefined): string | undefined {
   return out.length > 1 && out.endsWith('/') ? out.slice(0, -1) : out;
 }
 
-/**
- * Whether a process whose comm is `traex` is the REAL native TRAE executable,
- * not a same-named launcher. A shell/interpreter wrapper script whose file is
- * named `traex` reports comm `traex` on Linux (the shebang process is named
- * after the script basename — reproduced on kernel 5.15 with a `#!/bin/sh`
- * launcher), while `/proc/<pid>/exe` points at the interpreter
- * (`dash`/`bash`/`node`); the native TRAE binary's loaded image basename is
- * `traex`. Comm/ancestry alone cannot tell "launcher → native root" apart
- * from "native root → nested subagent" when all three share comm `traex`, so
- * the loaded image is the deterministic signal. When the loaded image cannot
- * be read (process exited mid-scan, inspection denied, platform fallback
- * unavailable), keep the comm-based trust — the same fail-keep rule as
- * `resolveTraeAliasComm` — so proc-less environments do not lose the
- * root-vs-subagent fix.
- */
-function isNativeTraexRoot(pid: number): boolean {
+/** Shell/runtime interpreter basenames that identify a process running a
+ *  script. A wrapper script whose FILE is named `traex` makes the shebang
+ *  process report comm `traex` on Linux (the kernel names it after the script
+ *  basename — reproduced on kernel 5.15 with a `#!/bin/sh` launcher), while
+ *  its leading argv slot is the interpreter (`/bin/sh`, `/usr/bin/dash`,
+ *  `node`, …). Versioned names such as `python3.11` match the regex below. */
+const INTERPRETER_LAUNCHER_NAMES = new Set([
+  'sh', 'bash', 'dash', 'ash', 'ksh', 'mksh', 'zsh', 'fish', 'tcsh', 'csh',
+  'node', 'nodejs', 'node.exe', 'bun', 'deno', 'python', 'python2', 'python3',
+  'ruby', 'npx', 'tsx',
+]);
+const VERSIONED_INTERPRETER_RE = /^(?:node|nodejs|bun|deno|python|python2|python3|ruby|sh|bash|dash|ash|ksh|mksh|zsh|fish|tcsh|csh)(?:[-_.]?v?\d+(?:\.\d+)*)?(?:\.exe)?$/;
+
+/** True when the leading argv slots prove this comm-`traex` process is an
+ *  interpreter running a same-named wrapper script (e.g.
+ *  `['/bin/sh', '/opt/wrappers/traex']` or `['/usr/bin/env', 'bash', 'traex']`).
+ *  Only the interpreter position is inspected — never later program arguments. */
+function argvProvesInterpreterWrapper(argv: string[]): boolean {
+  if (argv.length === 0) return false;
+  const leading = [basename(argv[0] ?? '')];
+  if (leading[0] === 'env') {
+    // /usr/bin/env bash script  -> interpreter at argv[1]
+    // /usr/bin/env -S bash script -> interpreter at argv[2]
+    const interpreterIndex = argv[1] === '-S' ? 2 : 1;
+    leading.push(basename(argv[interpreterIndex] ?? ''));
+  }
+  return leading.some(name => name !== ''
+    && (INTERPRETER_LAUNCHER_NAMES.has(name) || VERSIONED_INTERPRETER_RE.test(name)));
+}
+
+/** Identity tier for a comm-`traex` candidate, loaded image first and argv
+ *  evidence second. `native` = the loaded TRAE binary is verified; `wrapper`
+ *  = the loaded image is another executable (interpreter) or argv proves an
+ *  interpreter wrapper despite the image being unreadable; `unknown` = neither
+ *  signal is available (degraded inspection), where the caller keeps the
+ *  comm-based shallow-root trust. */
+type TraeRootIdentity = 'native' | 'wrapper' | 'unknown';
+
+function classifyTraeRoot(pid: number, argv: string[]): TraeRootIdentity {
   const exeName = readLoadedExecutableBasename(pid);
-  return exeName === undefined || exeName === 'traex' || exeName === '.traex';
+  if (exeName === 'traex' || exeName === '.traex') return 'native';
+  if (exeName !== undefined) return 'wrapper';
+  return argvProvesInterpreterWrapper(argv) ? 'wrapper' : 'unknown';
 }
 
 /** BFS the process tree under rootPid collecting every known CLI process with
@@ -90,7 +116,11 @@ function findAllClisUnder(
   filterExecutable?: string,
 ): Array<{ pid: number; cliId: CliId; cwd?: string }> {
   const found: Array<{ pid: number; cliId: CliId; cwd?: string }> = [];
-  const nativeTraeRoots = new Set<number>();
+  // Pids treated as TRAE root candidates for subagent pruning: verified-native
+  // roots plus unverified comm-trusted nodes (degraded inspection). Wrapper
+  // evidence (non-TRAE loaded image or interpreter argv) excludes a pid.
+  const traeRootPids = new Set<number>();
+  const verifiedNativeTrae = new Set<number>();
   const unresolvedTraeTitles: number[] = [];
   const parentOf = new Map<number, number>();
   let current = [rootPid];
@@ -98,10 +128,24 @@ function findAllClisUnder(
     const next: number[] = [];
     for (const pid of current) {
       const comm = readComm(pid);
-      const cliId = cliIdFromCommArgv(comm, readCmdline(pid), filterCliId, filterExecutable);
+      const argv = readCmdline(pid);
+      const cliId = cliIdFromCommArgv(comm, argv, filterCliId, filterExecutable);
       if (cliId) found.push({ pid, cliId, cwd: canonPath(readCwd(pid)) });
-      if (cliId === 'traex' && (comm === 'traex' || comm === '.traex') && isNativeTraexRoot(pid)) {
-        nativeTraeRoots.add(pid);
+      if (cliId === 'traex' && (comm === 'traex' || comm === '.traex')) {
+        const identity = classifyTraeRoot(pid, argv);
+        if (identity === 'native') {
+          verifiedNativeTrae.add(pid);
+          traeRootPids.add(pid);
+        } else if (identity === 'unknown') {
+          // No image/argv evidence contradicting the comm: keep the shallowest
+          // comm-TRAE as the root so proc-denied environments still get the
+          // root-vs-subagent fix; the chain-aware filter prefers a verified
+          // native descendant when one exists below an unknown node.
+          traeRootPids.add(pid);
+        }
+        // identity === 'wrapper': a same-named script/interpreter launcher —
+        // not a root candidate; the final same-cliId collapse folds it onto
+        // the real native process below.
       }
       // readComm resolves this CoCo/TRAE alias using the loaded executable when possible.
       if (comm === 'traecli' || comm === '.traecli') unresolvedTraeTitles.push(pid);
@@ -116,13 +160,34 @@ function findAllClisUnder(
     while (p !== undefined && parentOf.has(p)) { p = parentOf.get(p); if (p === anc) return true; }
     return false;
   };
-  // A native TRAE process owns the pane; its nested TRAE instances are
-  // subagents. An unresolved alias proves neither its shim nor its children
-  // are the interactive TRAE root. Keep other CLI families independent.
-  const roots = found.filter(m => m.cliId !== 'traex' || (
-    !found.some(n => nativeTraeRoots.has(n.pid) && isAncestor(n.pid, m.pid))
-    && !unresolvedTraeTitles.some(pid => isAncestor(pid, m.pid) || (!nativeTraeRoots.has(m.pid) && isAncestor(m.pid, pid)))
-  ));
+  // A TRAE root owns the pane; its nested TRAE instances are subagents.
+  // Pruning is identity-aware: a VERIFIED-native candidate is only a subagent
+  // of a VERIFIED-native ancestor (a real root with nested agents); an
+  // unverified same-comm node above a verified CLI is a same-named launcher
+  // chain and is left for the final ancestor collapse. An unverified candidate
+  // is pruned by any root-candidate ancestor (the degraded comm-trust chain).
+  const hasRootCandidateAncestor = (m: { pid: number }): boolean =>
+    found.some(n => n.pid !== m.pid && traeRootPids.has(n.pid) && isAncestor(n.pid, m.pid));
+  const hasVerifiedNativeAncestor = (m: { pid: number }): boolean =>
+    found.some(n => n.pid !== m.pid && verifiedNativeTrae.has(n.pid) && isAncestor(n.pid, m.pid));
+  // An unresolved traecli title is ambiguous between CoCo and TRAE; a TRAE
+  // candidate on that chain is refused (fail closed), except a root candidate
+  // whose own identity is sure and which merely has an unresolved title as a
+  // descendant (the verified-native-parent case).
+  const onUnresolvedAliasChain = (m: { pid: number }): boolean =>
+    unresolvedTraeTitles.some(pid =>
+      isAncestor(pid, m.pid)
+      || (!traeRootPids.has(m.pid) && isAncestor(m.pid, pid)));
+  const roots = found.filter(m => {
+    if (m.cliId !== 'traex') return true;
+    if (verifiedNativeTrae.has(m.pid)) {
+      if (hasVerifiedNativeAncestor(m)) return false;
+    } else if (hasRootCandidateAncestor(m)) {
+      return false;
+    }
+    if (onUnresolvedAliasChain(m)) return false;
+    return true;
+  });
   return roots.filter(m => !roots.some(n => n.cliId === m.cliId && isAncestor(m.pid, n.pid)));
 }
 
