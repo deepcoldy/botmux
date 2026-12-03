@@ -161,6 +161,13 @@ export const BUN_ISOLATED_FILES = new Set([
   // and a host-tools IPC endpoint (ECONNREFUSED / session-count drift under
   // batch co-process interference; R6 shard 2).
   'test/riff-host-tools.test.ts',
+  // Nested receiver lifecycle + archive/afterAll proof must run in its own
+  // process. CI run 47057778506 shard 2 failed in a shared batch, then passed
+  // alone; increasing nested spawn timeouts would not remove that interference.
+  'test/execution-capacity-birth-fixture-hygiene.test.ts',
+  // Real native lease drivers keep module/store state and owned process groups;
+  // durable-wait setup timed out only in the same shared batch, isolated retries pass.
+  'test/guard-adequacy-224a.test.ts',
 ]);
 
 const GLOBAL_ROOTS = new Set([
