@@ -32,6 +32,8 @@ import { join } from 'node:path';
 import { ScheduleAuthorityStore } from '../src/services/schedule-authority-store.js';
 import { setScheduleAuthorityStore } from '../src/core/scheduler.js';
 import { isSilentScheduledTurn } from '../src/core/silent-schedule-turns.js';
+import { scheduledTaskTurnOpen } from '../src/core/scheduled-send.js';
+import { turnDispatchedAt } from '../src/core/turn-outcome.js';
 
 // ── in-memory session store ──────────────────────────────────────────────
 const store = new Map<string, Session>();
@@ -208,6 +210,7 @@ vi.mock('../src/bot-registry.js', () => ({
 vi.mock('../src/core/dashboard-events.js', () => ({ dashboardEventBus: { publish: vi.fn() } }));
 vi.mock('../src/core/dashboard-rows.js', () => ({
   composeRowFromActive: vi.fn((ds: DaemonSession) => ({ sessionId: ds.session.sessionId })),
+  setDashboardRestoreFailure: vi.fn(),
 }));
 vi.mock('../src/core/role-resolver.js', () => ({
   resolveRole: vi.fn(() => ({ content: null, source: undefined })),
@@ -1286,6 +1289,53 @@ describe('executeScheduledTask — live-session injection', () => {
     expect(content).toContain('<botmux_silent_schedule');
   });
 
+  it.each(['live', 'cold', 'fresh'] as const)('starts ACK grace at actual %s dispatch after slow identity preparation', async mode => {
+    vi.useFakeTimers();
+    try {
+      const active = new Map<string, DaemonSession>();
+      let existing: DaemonSession | undefined;
+      if (mode !== 'fresh') {
+        existing = liveSession('idle');
+        if (mode === 'cold') {
+          existing.worker = null;
+          existing.workerPort = null;
+          existing.workerToken = null;
+          existing.session.suspendedColdResume = true;
+          forkWorkerMock.mockImplementationOnce(() => true);
+        }
+        active.set(sessionKey(ROOT, APP), existing);
+      } else {
+        forkWorkerMock.mockImplementationOnce(() => true);
+      }
+      const turnId = 'schedule:task0001:00000000-0000-4000-8000-000000000009';
+      const startedAt = Date.now();
+      const outcome = await executeScheduledTask(
+        baseTask({ rootMessageId: ROOT, scope: 'thread', silent: true }),
+        active,
+        refreshCliVersion,
+        undefined,
+        {
+          runId: 'run-slow-dispatch',
+          turnId,
+          prepareTurnIdentity: async () => { await vi.advanceTimersByTimeAsync(31_000); },
+        },
+      );
+      expect(outcome).toBe('dispatched');
+      if (mode === 'live') expect(sendWorkerInputMock).toHaveBeenCalledOnce();
+      else expect(forkWorkerMock).toHaveBeenCalledOnce();
+      const ds = existing ?? [...active.values()][0]!;
+      expect(turnDispatchedAt(ds, turnId)).toBe(startedAt + 31_000);
+      ds.worker = { killed: false } as any;
+      ds.workerGeneration = 1;
+      const open = () => scheduledTaskTurnOpen(ds, 'task0001', Date.now(), id => turnDispatchedAt(ds, id));
+      expect(open()).toBe(true);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(open()).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('live injection carries the creator identity in OPTS (sendWorkerInput never reads the payload)', async () => {
     // sendWorkerInput reads trustedCaller from its 4th argument only; forkWorker
     // reads payload ?? opts. Putting the identity on the payload type-checks and
@@ -2171,6 +2221,16 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { precheckTraexRuntime as realRuntimePrecheck, computeTraexInstallSignature } from '../src/services/traex-runtime-gate.js';
 import { resolveTraexRuntimeDomain } from '../src/services/traex-runtime-domain.js';
 import { acquireTraexRuntimeStart } from '../src/services/traex-runtime-registry.js';
+
+/** Make the shared-domain registry unreadable at its relocated path. The old
+ *  in-skills file is no longer read, so fixtures must target the coordination
+ *  root (which resolve creates). */
+function writeBrokenTraexRegistry(traeHome: string): void {
+  mkdirSync(join(traeHome, 'skills'), { recursive: true });
+  const resolved = resolveTraexRuntimeDomain(traeHome);
+  if (resolved.kind !== 'ready') throw new Error(`domain not ready: ${resolved.reason}`);
+  writeFileSync(resolved.domain.registryPath, '{broken');
+}
 describe('independent PR2 round2 unknown schedule gate', () => {
   it('keeps a run waiting when the actual registry cannot be read', async () => {
     const isolated = mkdtempSync(join(tmpdir(), 'pr2-schedule-unknown-'));
@@ -2178,7 +2238,7 @@ describe('independent PR2 round2 unknown schedule gate', () => {
     const release = join(isolated, 'release');
     mkdirSync(join(home, 'skills'), { recursive: true });
     mkdirSync(release);
-    writeFileSync(join(home, 'skills', '.botmux-traex-runtime.json'), '{broken');
+    writeBrokenTraexRegistry(home);
     writeFileSync(join(release, 'traex'), 'fake-executable');
     const priorHome = process.env.TRAE_HOME;
     const priorId = BOT.config.cliId;
@@ -2228,7 +2288,7 @@ describe('independent PR2 r3 per-bot schedule domain', () => {
     const release = join(isolated, 'release');
     mkdirSync(join(targetHome, 'skills'), { recursive: true });
     mkdirSync(release);
-    writeFileSync(join(targetHome, 'skills', '.botmux-traex-runtime.json'), '{broken');
+    writeBrokenTraexRegistry(targetHome);
     writeFileSync(join(release, 'traex'), 'fake-executable');
     const priorHome = process.env.TRAE_HOME;
     const prior = { cliId:BOT.config.cliId, cliPathOverride:BOT.config.cliPathOverride, env:(BOT.config as any).env };
@@ -2272,7 +2332,7 @@ describe('independent PR2 r7 actual session runtime classification', () => {
     const release = join(isolated, 'release');
     mkdirSync(join(targetHome, 'skills'), { recursive: true });
     mkdirSync(release);
-    writeFileSync(join(targetHome, 'skills', '.botmux-traex-runtime.json'), '{broken');
+    writeBrokenTraexRegistry(targetHome);
     writeFileSync(join(release, 'traex'), 'fake-executable');
     const prior = { cliId:BOT.config.cliId, cliPathOverride:BOT.config.cliPathOverride, env:(BOT.config as any).env };
     try {
@@ -2335,7 +2395,7 @@ describe('retained TRAE scheduling uses the actual session launch', () => {
     const selectedPath = join(isolated, 'selected');
     const botPath = join(isolated, 'new-default');
     mkdirSync(join(home, 'skills'), { recursive: true });
-    writeFileSync(join(home, 'skills', '.botmux-traex-runtime.json'), '{broken');
+    writeBrokenTraexRegistry(home);
     writeFileSync(selectedPath, script ? '#!/bin/sh\nexec ./cli "$@"\n' : 'native');
     writeFileSync(botPath, script ? 'native' : '#!/bin/sh\n');
     const prior = { cliId: BOT.config.cliId, cliPathOverride: BOT.config.cliPathOverride, env: (BOT.config as any).env };
@@ -2423,7 +2483,7 @@ describe('retained TRAE scheduling uses the actual session launch', () => {
     mkdirSync(join(home, 'skills'), { recursive: true });
     mkdirSync(releaseA, { recursive: true });
     mkdirSync(releaseB, { recursive: true });
-    writeFileSync(join(home, 'skills', '.botmux-traex-runtime.json'), '{broken');
+    writeBrokenTraexRegistry(home);
     writeFileSync(join(releaseA, 'traex'), 'release-a');
     writeFileSync(join(releaseB, 'traex'), 'release-b');
     const prior = { cliId: BOT.config.cliId, cliPathOverride: BOT.config.cliPathOverride, env: (BOT.config as any).env };
@@ -2453,7 +2513,7 @@ describe('retained TRAE scheduling uses the actual session launch', () => {
     const release = join(isolated, 'release');
     mkdirSync(join(home, 'skills'), { recursive: true });
     mkdirSync(release, { recursive: true });
-    writeFileSync(join(home, 'skills', '.botmux-traex-runtime.json'), '{broken');
+    writeBrokenTraexRegistry(home);
     writeFileSync(join(release, 'traex'), 'release-a');
     const prior = { cliId: BOT.config.cliId, cliPathOverride: BOT.config.cliPathOverride, env: (BOT.config as any).env };
     try {
@@ -2492,7 +2552,7 @@ describe('retained TRAE scheduling uses the actual session launch', () => {
     const release = join(isolated, 'release');
     mkdirSync(join(home, 'skills'), { recursive: true });
     mkdirSync(release, { recursive: true });
-    writeFileSync(join(home, 'skills', '.botmux-traex-runtime.json'), '{broken');
+    writeBrokenTraexRegistry(home);
     writeFileSync(join(release, 'traex'), 'release-a');
     const prior = { cliId: BOT.config.cliId, cliPathOverride: BOT.config.cliPathOverride, env: (BOT.config as any).env };
     try {

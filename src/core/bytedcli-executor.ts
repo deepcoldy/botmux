@@ -1,6 +1,7 @@
 import { matchSkillApi } from './bytedcli-skill-api.js';
 import type { BytedcliHostApiRunner } from './bytedcli-skill-api-transport.js';
 import type { BytedcliTrustedPythonRuntime } from './bytedcli-python-runtime.js';
+import type { GitPushHostRunner, GitPushHostResult } from './git-push-host.js';
 import { constants, closeSync, mkdtempSync, mkdirSync, openSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { BYTEDCLI_EXEC_SCHEMA, BYTEDCLI_EXEC_LIMITS, BYTEDCLI_EXEC_ERROR_CODES, decodeBytedcliBase64,
@@ -20,12 +21,15 @@ import {normalizeBytedcliDeclaredBooleanFlags,bytedcliCommandFlagArity,type Byte
 
 /** Constructed only by host peer/admission/turn/delegation resolution. */
 export interface BytedcliFrozenAuthority {
+  readonly gitHost?: string;
   readonly daemonBootId: string; readonly botAppId: string; readonly sessionId: string;
   readonly turnId: string; readonly identityTurnId?: string; readonly workerGeneration: number;
   readonly dispatchAttempt: number; readonly policyFingerprint: string;
   readonly executionIdentity?: 'machine' | 'actor';
   readonly operationPolicy?: BytedcliFrozenOperationPolicy;
   readonly actor?: BytedcliVerifiedActor; readonly recheck: BytedcliAuthorityRecheck;
+  /** Host-verified attended human only; business delegation never grants login control. */
+  readonly personalAuthOpenId?: string;
   /** Frozen host state check without starting delegated provider work. Used
    * only for refusals that expose no business data or execution authority. */
   readonly current?: () => BytedcliExecErrorCode | undefined;
@@ -44,6 +48,7 @@ export interface BytedcliExecutorDependencies {
   /** Crash barrier for the private root. Tests inject a no-op to keep the
    *  broker state-machine assertions free of filesystem durability cost. */
   readonly sync?: (fd: number) => void;
+  readonly hostGit?: GitPushHostRunner;
 }
 export function redactBytedcliOutput(buffer: Buffer, activeSecrets: readonly string[]): Buffer {
   let text = buffer.toString('utf8');
@@ -169,6 +174,7 @@ export class BytedcliExecutor {
     const started = Date.now();
     let request = raw;
     try {
+      if (raw.operation.execution === 'host-git' && executionIdentityOf(raw) !== 'actor') throw new BytedcliBrokerError('actor_required');
       if (isBytedcliWriteLike(raw.operation.effect) && executionIdentityOf(raw) === 'machine' && !provesExplicitMachineWrite(raw)) {
         throw new BytedcliBrokerError('actor_required');
       }
@@ -389,6 +395,8 @@ export class BytedcliExecutor {
       const pythonRuntime = request.operation.requiredRuntime === 'python3' ? this.deps.pythonRuntime : undefined;
       if (request.operation.requiredRuntime === 'python3' && (!pythonRuntime || !pythonRuntime.stillCurrent())) throw new BytedcliBrokerError('executor_unavailable');
       const api = request.operation.execution === 'host-api' ? matchSkillApi(request.operation.argv, request.operation.stagedInputs.length ? {files:request.operation.stagedInputs.filter(i=>i.id!=='stdin').map(i=>({id:i.id,dataBase64:i.dataBase64})), ...(request.operation.stagedInputs.find(i=>i.id==='stdin') ? {stdinBase64:request.operation.stagedInputs.find(i=>i.id==='stdin')!.dataBase64} : {})} : undefined)?.descriptor : undefined;
+      const git = request.operation.execution === 'host-git';
+      if (git && !this.deps.hostGit) throw new BytedcliBrokerError('executor_unavailable');
       if (request.operation.execution === 'host-api' && (!api || !this.deps.hostApi)) throw new BytedcliBrokerError('executor_unavailable');
       const kind = executionIdentityOf(request);
       if (api?.realm === 'gdpr') {
@@ -421,7 +429,7 @@ export class BytedcliExecutor {
         argv[input.argvIndex] = stage(`input-${index}${extension}`, bytes);
       }
       if (entry.manual) argv=normalizeBytedcliDeclaredBooleanFlags(argv,entry.commandDeclarations??[]);
-      if (!api) { const jwtPath = stage('request.jwt', Buffer.from(lease.jwt)); argv.unshift('--bytecloud-user-jwt-file', jwtPath); }
+      if (!api && !git) { const jwtPath = stage('request.jwt', Buffer.from(lease.jwt)); argv.unshift('--bytecloud-user-jwt-file', jwtPath); }
       const authority = request.authority;
       auditBase = { daemonBootId: authority.daemonBootId, botAppId: authority.botAppId, sessionId: authority.sessionId,
         turnId: authority.turnId, workerGeneration: authority.workerGeneration, dispatchAttempt: authority.dispatchAttempt,
@@ -442,7 +450,12 @@ export class BytedcliExecutor {
         this.outputBytes += bytes; heldOutput += bytes; return true;
       };
       let childWork;
-      if (api) {
+      if (git) {
+        childWork = this.deps.hostGit!({ requestRoot: root, home, cwd, operation: request.operation, argv, cli: trustedCli!, lease, gitHost: request.authority.gitHost,
+          signal: controller.signal, timeoutMs: Math.max(1, request.operation.timeoutMs - (Date.now() - started)),
+          outputLimitBytes: request.operation.outputLimitBytes, onDispatch, reserveOutput,
+          recheck: async () => { await this.check(active); } });
+      } else if (api) {
         childWork = this.deps.hostApi!({ requestRoot: root, home, cwd, descriptor: api, lease, signal: controller.signal,
           outputLimitBytes: request.operation.outputLimitBytes, onDispatch, reserveOutput });
       } else {
@@ -456,7 +469,8 @@ export class BytedcliExecutor {
         childWork = (this.deps.run ?? runBoundedBytedcliChild)(prepared);
       }
       const result = await bounded(childWork);
-      if (isBytedcliWriteLike(request.operation.effect) && result.exitCode !== 0) throw new BytedcliBrokerError('upstream_failed');
+      if (isBytedcliWriteLike(request.operation.effect) && result.exitCode !== 0
+        && !(git && (result as GitPushHostResult).writeRejected)) throw new BytedcliBrokerError('upstream_failed');
       if (result.stdout.length + result.stderr.length > request.operation.outputLimitBytes) throw new BytedcliBrokerError('output_limit');
       if (heldOutput === 0) { // injected runners still obey the global budget
         heldOutput = result.stdout.length + result.stderr.length;

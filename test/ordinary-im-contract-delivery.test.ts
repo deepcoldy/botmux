@@ -10,12 +10,11 @@ import { loadWorkerPoolFunction, loadWorkerPoolClosure } from './helpers/worker-
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
 
-const fixtureConfig = vi.hoisted(() => ({ dataDir: '' }));
-vi.mock('../src/config.js', () => ({ config: { session: { get dataDir() { return fixtureConfig.dataDir; } } } }));
 const stores: SessionContractStore[] = [];
 const directories: string[] = [];
 afterEach(() => {
   vi.useRealTimers();
+  vi.unstubAllEnvs();
   for (const store of stores.splice(0)) store.close();
   for (const path of directories.splice(0)) rmSync(path, { recursive: true, force: true });
 });
@@ -23,7 +22,7 @@ afterEach(() => {
 function fixture() {
   vi.useFakeTimers();
   const data = mkdtempSync(join(tmpdir(), 'ordinary-im-contract-'));
-  directories.push(data); fixtureConfig.dataDir = data;
+  directories.push(data); vi.stubEnv('SESSION_DATA_DIR', data);
   const ref = { appId: 'cli_receipt_test', sessionId: 'receipt-session' };
   const ds = { larkAppId: ref.appId, chatId: 'oc_test', scope: 'chat', workerGeneration: 1,
     session: { sessionId: ref.sessionId, larkAppId: ref.appId, status: 'active', workerGeneration: 1 },

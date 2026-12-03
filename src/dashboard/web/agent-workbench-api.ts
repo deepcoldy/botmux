@@ -305,11 +305,12 @@ export function createWorkbenchApi(fetchImpl: typeof fetch = fetch): WorkbenchAp
       await jsonRequest(fetchImpl, previewPath(sessionId, 'lock'), { method: 'POST', signal }),
     ),
     async locateSession(sessionId, signal) {
-      await jsonRequest(
+      const receipt = await jsonRequest<{ ok?: unknown }>(
         fetchImpl,
         `/api/sessions/${encodeURIComponent(sessionId)}/locate`,
         { method: 'POST', signal },
       );
+      if (receipt.ok !== true) throw new WorkbenchApiError(502, '定位消息的送达未确认');
     },
     async getTerminalViewLink(sessionId, signal) {
       try {

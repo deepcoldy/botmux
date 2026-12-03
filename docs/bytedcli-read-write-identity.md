@@ -66,6 +66,12 @@
 
 全局和 Bot 的每个匹配参数声明共同校验；显式 unknown > write > read，旧的仅身份规则不改变分类。使用完整叶子命令路径登记参数：祖先路径的封闭 schema 不会自动容许新增子命令。合法策略对象最多 32 KiB UTF-8，超限保存原子拒绝。宿主状态含 `commandDeclarationsSupported:true` 才开放参数和分类编辑。实际调用在权限查询前、执行器派发前重新校验，broker 返回该调用冻结的声明，客户端独立复核 ID、参数和 effect；响应丢失时仍按本地 unknown 保守处理，不自动重试。
 
+`byteconf conf get` 支持登记命令自身的 `--version` 配置版本参数。通过“读取命令参数”导入后，将它保留为可选的带值参数，再选择机器身份和固定读分类；已有规则需补上该参数，保存不会自动扩大原来的参数集合。调用使用 `bytedcli --json byteconf conf get --id 123 --version 7` 或 `--version=7`，版本参数必须放在完整命令路径之后。缺值、重复参数、路径之前或路径中间的 `--version` 均拒绝；根命令 `bytedcli --version` 仍只返回 CLI 安全版本信息。其他自定义命令不能借此声明全局 version 开关，`byteconf conf list` 的身份仍由它自己的规则决定。旧 Botmux 不支持该声明，切回旧版本前需从规则中移除局部 `--version`。
+
+![ByteConf 配置版本参数登记为机器身份读取，使用本地假数据](assets/bytedcli-read-write-identity/byteconf-version-1280.png)
+
+[手机登记表单](assets/bytedcli-read-write-identity/byteconf-version-390.png)
+
 例如，表单登记 `new-service inspect`，添加必填整数 `--id`（1–100）和布尔开关 `--check-only`，选择按参数分类：默认写，`--check-only=true` 时读。对应持久声明如下，可完全通过 Dashboard 编辑，无需手改 JSON：
 
 ```json
@@ -144,6 +150,18 @@ Bot 使用同一种版本化对象，例如：
 宿主每次读取严格验证固定文件，不使用上次有效配置兜底。建议管理员在同一私有目录先完整写入 `0600` 临时文件，再原子替换目标；半写、非法内容、错误权限或不稳定文件都拒绝本次严格调用。修复为有效对象或移除文件后，新请求重新解析并恢复；删除文件恢复审核默认，但不能恢复旧请求的授权。Bot 或全局修订在排队、取票、派发及返回时重新核验；变化返回 `policy_changed`，已派发写入返回 `write_outcome_unknown` 并抑制旧输出。
 
 同一执行轮的已派发写入，以及手动声明的已派发读取 request ID 不因策略修改、修复、删除或缓存清理再次执行，也不重新取票。修改读写声明不会使同一请求再次执行；历史写入结果未知不会被后来的 read 声明降级。新的显式执行轮或 worker 代次遵循原退休合同，才能作为新的执行处理。客户端没有自动重试；结果未知时保留 request ID 和审计，先核对上游结果，再由真人决定是否发起新操作。
+
+## 混合模式 Git 推送
+
+混合模式现在支持 `git push`、`git push -u origin 分支` 和 `git push -u origin HEAD:目标分支`。使用会话 PATH 中的 Git wrapper，不需要切换身份模式。`gitCommitIdentity` 仍单独控制本地 author/committer；远端推送始终需要本轮已核验真人的授权。目录里的 `git.push` 允许继承、actor、deny，不能配置机器身份例外。
+
+先设置本 Bot 的 `triggerUserAuth.gitHost`（例如 `code.example.com`）；本地 remote 的 HTTPS/SCP/SSH 域名必须与它一致。未配置或不匹配时，在推送前拒绝。该域名由 daemon 从 Bot 配置冻结，不接受客户端上传的宿主地址；排队或推送期间配置变化会使旧授权失效。
+
+客户端固定仓库、源提交 SHA 和目标分支，再将相对该远端 tracking refs 的增量 bundle 送给宿主。宿主在新的空裸仓库中校验前置提交和 bundle，并用该人的 Codebase 授权推送。工作区路径、Git 配置、hooks、远端 credential helper 和可执行程序均不进入宿主。ByteCloud/Codebase JWT 只存在于宿主的隔离请求中，不通过 SSH、askpass 或认证导出交给 Agent。
+
+目前限配置域名上的普通分支、单 ref、SHA-1 仓库和 2 MiB 增量提交包；force、delete、mirror、tags、任意 URL、Git 全局 `-c` 配置覆盖和自定义 push refspec 均拒绝。目标存在且非快进时返回明确失败；已经开始推送后无法确认远端结果时，返回 `write_outcome_unknown`，客户端退出码为 75，先检查目标分支再决定是否发起新的推送。确认成功后才更新本地 tracking ref；`-u` 的本地更新失败会说明远端已成功，不能据此再次推送。
+
+这个适配器只接管普通 Git push。原生凭据导出、独立 Codebase/Bits 命令以及 MR create 的 `--push` 等工作流仍受原边界限制。macOS、remote、adopt 和其他不满足严格会话前提的组合没有因此获得新的凭据路径。
 
 ## 支持条件
 

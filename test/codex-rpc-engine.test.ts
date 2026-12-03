@@ -6,6 +6,8 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CodexRpcEngine } from '../src/codex-rpc-engine.js';
 import { isLinuxZombie } from '../src/utils/process-identity.js';
+import { OrdinaryTurnRecoveryCoordinator } from '../src/services/ordinary-turn-recovery.js';
+import { CODEX_CONNECTION_ERROR_CODE, CODEX_UPSTREAM_ERROR_CODE } from '../src/services/codex-transcript.js';
 
 const isAlive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
@@ -41,6 +43,38 @@ const owner = (turnId: string, dispatchAttempt?: number) => ({
   turnId,
   ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
 });
+
+// Feed a real RPC engine terminal code into the same recovery coordinator the
+// daemon attaches for Codex sessions (transient ladder). The scheduling callback
+// is captured and fired deterministically, so no real/fake timers are needed.
+function assertRpcTerminalDrivesContinuation(errorCode: string) {
+  const scheduled: Array<{ delayMs: number; run: () => void }> = [];
+  const enqueue = vi.fn(() => true);
+  const coordinator = new OrdinaryTurnRecoveryCoordinator({
+    schedule: (delayMs, run) => { scheduled.push({ delayMs, run }); return run; },
+    cancel: vi.fn(),
+    persist: vi.fn(),
+    enqueue,
+    warn: vi.fn(),
+    now: () => 1_000,
+    randomId: () => 'rpc-recovery-one',
+    recoverableErrorCodes: [CODEX_UPSTREAM_ERROR_CODE, CODEX_CONNECTION_ERROR_CODE],
+    backoffMs: [15_000, 30_000, 60_000, 120_000, 240_000],
+    continuationsEnabled: () => true,
+  });
+  const next = coordinator.onTerminal({
+    logicalTurnId: 'om_rpc', currentTurnId: 'om_rpc', continuationsStarted: 0, status: 'running',
+  }, { turnId: 'om_rpc', status: 'failed', errorCode });
+  expect(next.status).toBe('backoff');
+  expect(scheduled).toHaveLength(1);
+  expect(scheduled[0].delayMs).toBe(15_000);
+  scheduled[0].run();
+  expect(enqueue).toHaveBeenCalledTimes(1);
+  expect(enqueue.mock.calls[0][0]).toMatchObject({
+    logicalTurnId: 'om_rpc', continuation: 1, turnId: 'bmx-recovery-rpc-recovery-one',
+  });
+  return enqueue;
+}
 
 describe('CodexRpcEngine — happy-path lifecycle against a fake app-server', () => {
   it('publishes the real app-server PID to the runtime lease hook', async () => {
@@ -1331,5 +1365,65 @@ describe('CodexRpcEngine — failure/recovery paths', () => {
     await new Promise(resolve => setTimeout(resolve, 1500));
     expect(order).toEqual(['terminal:active-dead:engine-dead', 'dead']);
     engine.stop();
+  }, 20_000);
+});
+
+describe('CodexRpcEngine — transient failure taxonomy reaches recovery', () => {
+  it.each([
+    ['503 with a generic stream_error code', 'stream_error',
+      'unexpected status 503 Service Unavailable: Service temporarily unavailable', CODEX_UPSTREAM_ERROR_CODE],
+    ['ECONNRESET with a generic stream_error code', 'stream_error',
+      'ECONNRESET: connection reset by peer', CODEX_CONNECTION_ERROR_CODE],
+  ])('promotes native %s to the stable recovery code and drives a continuation',
+    async (_label, nativeCode, message, expectedCode) => {
+      const terminals: any[] = [];
+      const engine = makeEngine({
+        sessionId: `rpc-transient-${expectedCode.slice(-6)}`,
+        env: {
+          ...process.env,
+          FAKE_TURN_STATUS: 'failed',
+          FAKE_TURN_ERROR_CODE: nativeCode,
+          FAKE_TURN_ERROR_MESSAGE: message,
+        },
+        onTurnTerminal: terminal => terminals.push(terminal),
+      });
+      try {
+        await engine.start();
+        await engine.startThread();
+        await engine.sendTurn('continue after a gateway transient failure', owner(`turn-rpc-${expectedCode.slice(-6)}`, 8));
+        await vi.waitFor(() => expect(terminals).toHaveLength(1));
+        // The generic native code must not shadow the transient message.
+        expect(terminals[0]).toEqual(expect.objectContaining({ status: 'failed', errorCode: expectedCode }));
+        // The real RPC terminal code must be claimable by the recovery coordinator.
+        const enqueue = assertRpcTerminalDrivesContinuation(terminals[0].errorCode);
+        expect(enqueue).toHaveBeenCalledTimes(1);
+      } finally {
+        engine.stop();
+      }
+    }, 20_000);
+
+  it('keeps the native code/message fallback for non-transient RPC errors', async () => {
+    const terminals: any[] = [];
+    const engine = makeEngine({
+      sessionId: 'rpc-auth-fallback',
+      env: {
+        ...process.env,
+        FAKE_TURN_STATUS: 'failed',
+        FAKE_TURN_ERROR_CODE: 'unauthorized',
+        FAKE_TURN_ERROR_MESSAGE: '401 Unauthorized: invalid api key',
+      },
+      onTurnTerminal: terminal => terminals.push(terminal),
+    });
+    try {
+      await engine.start();
+      await engine.startThread();
+      await engine.sendTurn('continue', owner('turn-rpc-auth', 9));
+      await vi.waitFor(() => expect(terminals).toHaveLength(1));
+      // Auth/rate/invalid/unknown errors keep the historical raw-code fallback
+      // instead of being rewritten into the recovery taxonomy.
+      expect(terminals[0]).toEqual(expect.objectContaining({ status: 'failed', errorCode: 'unauthorized' }));
+    } finally {
+      engine.stop();
+    }
   }, 20_000);
 });

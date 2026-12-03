@@ -30,7 +30,7 @@ it('compiled actual catalog, configuration and parser execute after every source
   for (const rel of ['core/bytedcli-operation-catalog.ts', 'core/bytedcli-operation-catalog.json',
     'core/bytedcli-skill-api.ts', 'core/bytedcli-skill-api-services.ts',
     'core/bytedcli-business-command-catalog.ts', 'core/bytedcli-fallback-operation.ts', 'core/bytedcli-custom-commands.ts', 'core/bytedcli-command-declaration.ts', 'core/bytedcli-command-path.ts',
-    'core/bytedcli-operation-policy-config.ts', 'core/bytedcli-operation-policy.ts', 'cli/bytedcli-exec-protocol.ts']) {
+    'core/bytedcli-operation-policy-config.ts', 'core/bytedcli-operation-policy.ts', 'core/git-push-operation.ts', 'cli/bytedcli-exec-protocol.ts']) {
     const target = join(root, 'src', rel); mkdirSync(resolve(target, '..'), { recursive: true }); cpSync(resolve('src', rel), target);
   }
   const entry = join(root, 'test', 'fixtures', 'bytedcli-catalog-compiled', 'entry.ts');

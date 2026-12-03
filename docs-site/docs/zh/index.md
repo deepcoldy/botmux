@@ -34,7 +34,7 @@ botmux start
 
 ➡️ 第一次安装请看[快速上手](/quickstart)；先确认 CLI、tmux 等准备项见[前置要求](/prerequisites)。
 
-> Mac 也可以安装已签名、公证的 [Botmux Desktop](/desktop)。当前版本首次使用仍需先完成一次命令行初始化；已有配置可直接打开 App。
+> Mac 也可以直接安装已签名、公证的原生 Swift [Botmux Desktop](/desktop)（支持 Apple Silicon `arm64` 与 Intel `x64`，macOS 13.0+）：双击即可在本地完成扫码配置，无需先在终端初始化，并支持运行时自动更新与 `~/.botmux/bin/botmux` CLI shim。
 
 ## 日常能怎么用
 

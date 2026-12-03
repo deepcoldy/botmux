@@ -40,7 +40,7 @@ export type ConvoState = {
   total: number;
   hasMore: boolean;
   nextOffset: number;
-  loading: boolean;
+  status: 'idle' | 'loading' | 'ready' | 'retry-first' | 'retry-more';
   q: string;
   role: string;
   tag: string;
@@ -118,7 +118,7 @@ export const CONVO_TAGS: Array<{ key: string; label: string }> = [
 export const BAD_RESULTS = new Set<string>(['tool_error', 'test_failed', 'typecheck_failed', 'lint_failed', 'command_failed', 'timeout', 'no_output']);
 
 export function newConvoState(): ConvoState {
-  return { messages: [], total: 0, hasMore: false, nextOffset: 0, loading: false, q: '', role: 'all', tag: 'all', openOps: new Set<string>() };
+  return { messages: [], total: 0, hasMore: false, nextOffset: 0, status: 'idle', q: '', role: 'all', tag: 'all', openOps: new Set<string>() };
 }
 
 export function fmtInt(n: number): string {
@@ -550,12 +550,18 @@ export async function fetchInsightConversation(sessionId: string, opts: { offset
   const d = await r.json().catch(() => ({}));
   if (!r.ok || d?.ok === false) throw new Error(String(d?.error ?? r.status));
   const c = d?.conversation;
-  return {
-    messages: c?.messages ?? [],
-    total: c?.total ?? 0,
-    hasMore: !!c?.hasMore,
-    nextOffset: c?.nextOffset ?? opts.offset + (c?.messages?.length ?? 0),
-  };
+  if (!Array.isArray(c?.messages) || !c.messages.every((message: InsightConversationMessage | null) =>
+    typeof message?.id === 'string' && typeof message.role === 'string')
+    || !Number.isSafeInteger(c.total) || c.total < 0 || typeof c.hasMore !== 'boolean'
+    || (c.status !== undefined && c.status !== 'ok')) {
+    throw new Error('insight_conversation_unavailable');
+  }
+  const nextOffset = c.nextOffset ?? opts.offset + c.messages.length;
+  if (!Number.isSafeInteger(nextOffset) || nextOffset < 0
+    || (c.hasMore && (nextOffset <= opts.offset || c.messages.length === 0))) {
+    throw new Error('insight_conversation_unavailable');
+  }
+  return { messages: c.messages, total: c.total, hasMore: c.hasMore, nextOffset };
 }
 
 export async function fetchTurnPrompt(sessionId: string, turnIndex: number): Promise<TurnPromptPreview> {

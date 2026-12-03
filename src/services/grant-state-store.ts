@@ -440,3 +440,11 @@ export async function initGrantStateForDaemon(input: {
     throw error;
   }
 }
+
+/** Test isolation hook: close any open SQLite grant store and revert backend to bots-json. */
+export function __resetGrantStateForTest(): void {
+  if (backend.kind === 'sqlite') {
+    try { backend.store.close(); } catch { /* best effort */ }
+  }
+  backend = { kind: 'bots-json' };
+}

@@ -15,6 +15,15 @@ export interface ResumeFreshSession {
   sessionId?: string;
   workingDir?: string;
   dshRuntime?: 'official' | 'tui';
+  /**
+   * The effective environment the next CLI spawn (and the worker's tier-1
+   * resume probe) runs with — the session-composed bot env overlay. Adapters
+   * whose native session store moves with an env var (Kimi `KIMI_CODE_HOME`,
+   * OpenCode `XDG_DATA_HOME`, …) must probe with it; otherwise the daemon-side
+   * receipt looks in the daemon process's default home and can report a fresh
+   * start while the worker resumes the custom-location session.
+   */
+  env?: NodeJS.ProcessEnv;
 }
 
 /**
@@ -41,8 +50,14 @@ export function resumeStartsFresh(session: ResumeFreshSession): boolean {
     }
     // The adapter finds its own session (Kimi): the same probe the
     // worker runs before resuming decides, so the copy matches the launch.
+    // Forward the composed effective env so a bot-configured session-home
+    // relocation (e.g. KIMI_CODE_HOME) is visible to the daemon-side receipt.
     if (adapter.resumeFindsOwnSession === true && session.sessionId) {
-      return adapter.checkResumeTargetExists?.({ sessionId: session.sessionId, workingDir: session.workingDir }) === false;
+      return adapter.checkResumeTargetExists?.({
+        sessionId: session.sessionId,
+        workingDir: session.workingDir,
+        env: session.env,
+      }) === false;
     }
     return false;
   } catch {

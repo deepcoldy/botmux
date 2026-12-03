@@ -31,10 +31,10 @@ import {
   classifyBwrapNamespaceFailure,
   diagnoseSandboxNamespaceFailure,
   resolveBwrap,
-  sandboxNamespaceNotice,
   setuidRootBwrap,
   systemBwrapPath,
 } from '../src/core/system-bwrap.js';
+import { sandboxNamespaceNotice } from '../src/core/system-bwrap-notice.js';
 import { rmSandboxScratch } from './helpers/rm-sandbox-scratch.js';
 import { resolveStoredSandboxPaths } from '../src/services/sandbox-path-guard.js';
 

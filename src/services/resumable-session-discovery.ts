@@ -141,6 +141,10 @@ const BOTMUX_INJECTION_PATTERNS: readonly RegExp[] = [
   /<sender\s+type="(?:user|bot)"\s+open_id="ou_[0-9a-z]{16,}"/i,
   // botmux bot-handoff / quoted-message markers (e.g. antigravity `display`).
   /\[来自[^\]]*?@mention\]|\[用户引用了消息\s*用\s*botmux\s+quoted/,
+  // Cross-chat follow-up header in bare (`transcript + solo`) turns carries no
+  // `<user_message>` wrapper, only `<message_location ... />` immediately
+  // followed by `<cross_chat_reply_hint ...>...</cross_chat_reply_hint>`.
+  /^<message_location\b[^>]*\/>\s*<cross_chat_reply_hint\b[^>]*>[\s\S]*?<\/cross_chat_reply_hint>/,
   // Legacy "用户发送了：---…---" envelope PAIRED with the injected "Session ID:
   // <uuid>" — the combination (not either alone, not anchored at ^) is what's
   // unfakeable, so an optional "你已连接到飞书话题，" preamble doesn't defeat it.
@@ -152,9 +156,13 @@ const BOTMUX_INJECTION_PATTERNS: readonly RegExp[] = [
  *  the prompt opens with, so a new block needs one entry here rather than a new
  *  ordering permutation in BOTMUX_INJECTION_PATTERNS. */
 const BOTMUX_LEADING_BLOCK_TAGS: readonly string[] = [
-  'botmux_routing', 'botmux_builtin_skills', 'identity', 'session_id', 'role',
+  'botmux_routing', 'botmux_builtin_skills', 'botmux_credentials', 'identity', 'session_id', 'role',
   'summary_memory', 'botmux_reminder', 'botmux_formatting', 'whiteboard', 'botmux_group_join', 'chat_context_policy', 'chat_context',
+  'cross_chat_reply_hint',
 ];
+
+/** Self-closing leading tags botmux may emit right before `<user_message>`. */
+const BOTMUX_LEADING_SELF_CLOSING_TAGS: readonly string[] = ['message_location'];
 
 /** True when `text` is an UNBROKEN CHAIN of botmux leading blocks followed by a
  *  complete `<user_message>…</user_message>` envelope — only blocks and
@@ -242,10 +250,21 @@ function startsWithBotmuxLeadingBlock(text: string): boolean {
     let nameEnd = -1;
     for (let j = i + 1; j < text.length; j++) {
       const ch = text[j]!;
-      if (ch === '>' || ch === ' ' || ch === '\n' || ch === '\t' || ch === '\r') { nameEnd = j; break; }
+      if (ch === '>' || ch === '/' || ch === ' ' || ch === '\n' || ch === '\t' || ch === '\r') { nameEnd = j; break; }
     }
     if (nameEnd < i + 2) return false;
     const tag = text.slice(i + 1, nameEnd);
+    if (BOTMUX_LEADING_SELF_CLOSING_TAGS.includes(tag)) {
+      const gt = text.indexOf('>', nameEnd);
+      if (gt === -1 || text[gt - 1] !== '/') return false;
+      const nextLt = text.indexOf('<', nameEnd);
+      if (nextLt !== -1 && nextLt < gt) return false;
+      const nl = text.indexOf('\n', nameEnd);
+      if (nl !== -1 && nl < gt) return false;
+      i = gt + 1;
+      sawBlock = true;
+      continue;
+    }
     if (!BOTMUX_LEADING_BLOCK_TAGS.includes(tag)) return false;
     // An unclosed block is not a structural block — bail rather than scan on.
     const close = text.indexOf(`</${tag}>`, nameEnd);

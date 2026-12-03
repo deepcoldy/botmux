@@ -470,6 +470,14 @@ describe('traexCapacityQueueVisible', () => {
     expect(traexCapacityQueueVisible(
       "\nToo many requests right now. You're in the queue.\n",
     )).toBe(true);
+    expect(traexCapacityQueueVisible(
+      "Queued · lower priority (8m 29s · ⏎ 720K tokens · esc to interrupt)\n"
+      + "  └ Too many current requests. Your queue position is 321.",
+    )).toBe(true);
+    expect(traexCapacityQueuePosition(
+      "Queued · lower priority (8m 29s · ⏎ 720K tokens · esc to interrupt)\n"
+      + "  └ Too many current requests. Your queue position is 321.",
+    )).toBe(321);
   });
 
   it('does not treat ordinary work or next-turn parking as capacity pressure', () => {
@@ -477,6 +485,9 @@ describe('traexCapacityQueueVisible', () => {
     expect(traexCapacityQueueVisible('\n◆ Working… (12s • esc to interrupt)\n')).toBe(false);
     expect(traexCapacityQueueVisible('The UI may say Queued for capacity sometimes.')).toBe(false);
     expect(traexCapacityQueueVisible('A user wrote: You\'re in the queue at position 12.')).toBe(false);
+    expect(traexCapacityQueueVisible('A user wrote: Too many current requests. Your queue position is 12.')).toBe(false);
+    expect(traexCapacityQueueVisible('\nQueued for next turn (12s · esc to interrupt)\n')).toBe(false);
+    expect(traexCapacityQueueVisible('\nQueued · lower priority\n')).toBe(false);
     expect(traexCapacityQueueVisible('Queued for capacity')).toBe(false);
     expect(traexCapacityQueueVisible('◆ Queued for capacity (51s • esc to interrupt)\n' + '\n'.repeat(13) + '❯ Ready')).toBe(false);
   });

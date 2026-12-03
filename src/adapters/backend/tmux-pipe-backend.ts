@@ -56,6 +56,12 @@ import { pipePaneShellCommand } from './tmux-pipe-relay.js';
 import { createTmuxBootGate } from './tmux-anti-fork.js';
 import { parseCapturedScreenRows } from '../../utils/captured-screen-rows.js';
 import type { ScreenRow } from '../../utils/terminal-cells.js';
+import {
+  clampObserveTailLines,
+  OBSERVE_TAIL_MAX_BUFFER_BYTES,
+  OBSERVE_TAIL_READ_TIMEOUT_MS,
+  sanitizeObserveTerminalTail,
+} from '../../services/observe-terminal-tail.js';
 
 function shellescape(s: string): string {
   // Single-quote-escape, replacing internal ' with '\''
@@ -1476,6 +1482,10 @@ export class TmuxPipeBackend implements SessionBackend {
     return this.pasteBuffer(text, false);
   }
 
+  sendUnbracketedText(text: string): boolean {
+    return this.pasteBuffer(text, false, true);
+  }
+
   /** The framed paste is one tmux command batch; Enter follows as a second,
    * back-to-back tmux call. Send ESC markers as literal keys: newer servers
    * sanitize ESC inside buffers.
@@ -1505,7 +1515,7 @@ export class TmuxPipeBackend implements SessionBackend {
     });
   }
 
-  private pasteBuffer(text: string, submit: boolean): boolean {
+  private pasteBuffer(text: string, submit: boolean, unbracketed = false): boolean {
     if (this.exited || !this.preparePaneForWrite()) return false;
     const bufferName = `botmux-${randomBytes(8).toString('hex')}`;
     return this.guardedSend('paste-buffer', () => {
@@ -1543,7 +1553,7 @@ export class TmuxPipeBackend implements SessionBackend {
         // stay outside the guard and need no nested quoting.
         const guardedPaste = ['if-shell', '-F', '-t', this.paneTarget, '#{pane_dead}',
           `display-message -p ${PASTE_REFUSED_DEAD_PANE}`,
-          ['paste-buffer', '-b', bufferName, '-t', this.paneTarget, '-d', submit ? '-r' : '-p'].map(tmuxQuote).join(' ')];
+          ['paste-buffer', '-b', bufferName, '-t', this.paneTarget, '-d', submit || unbracketed ? '-r' : '-p'].map(tmuxQuote).join(' ')];
         const commands = submit
           ? ['send-keys', '-t', this.paneTarget, '-l', '--', '\x1b[200~', ';',
             ...guardedPaste, ';', 'send-keys', '-t', this.paneTarget, '-l', '--', '\x1b[201~']
@@ -2918,6 +2928,69 @@ export class TmuxPipeBackend implements SessionBackend {
           reject(error);
         } else resolve(this.exited ? '' : stdout);
       });
+    });
+  }
+
+  /** One native observation of the owned, detached pane. The prefix and grid
+   * are read in one tmux command queue; neither a pipe-renderer replay nor an
+   * attached/adopted pane is sufficient to attribute an error to a write. */
+  capturePreStartDiagnosticFrame(): { viewport: string; cursor: { x: number; y: number }; pane: string } | undefined {
+    if (this.exited || !this.ownsSession || this._isReattach) return undefined;
+    try {
+      const raw = execFileSync('tmux', [
+        ...this.tmuxArgs, 'display-message', '-p', '-t', this.paneTarget,
+        '#{session_attached}:#{window_active_clients}:#{window_linked_sessions}:#{pane_in_mode}:#{pid}:#{pane_id}:#{pane_pid}:#{pane_width}:#{pane_height}:#{session_last_attached}:#{cursor_x}:#{cursor_y}',
+        ';', 'capture-pane', '-p', '-t', this.paneTarget,
+      ], { encoding: 'utf8', timeout: 300, maxBuffer: 256 * 1024, stdio: ['ignore', 'pipe', 'ignore'], env: tmuxEnv() });
+      const split = raw.indexOf('\n');
+      if (split < 0) return undefined;
+      const frame = /^0:0:1:0:(\d+:%\d+:\d+:\d+:\d+:\d*):(\d+):(\d+)$/.exec(raw.slice(0, split));
+      if (!frame) return undefined;
+      return { pane: frame[1]!, cursor: { x: Number(frame[2]), y: Number(frame[3]) }, viewport: raw.slice(split + 1) };
+    } catch {
+      // Child errors can contain the captured grid. Do not log them.
+      return undefined;
+    }
+  }
+
+  /** Bounded, sanitized read of the pane's recent scrollback (see
+   *  SessionBackend.captureRecentText). One `capture-pane -p -S -<N>`: the
+   *  negative start line asks tmux for only the last N rows of history plus
+   *  the visible pane, never the full scrollback. Plain text (no `-e`) since
+   *  the sanitizer strips control sequences anyway. Never rejects. */
+  captureRecentText(lines: number, env: NodeJS.ProcessEnv = process.env): Promise<string[] | undefined> {
+    if (this.exited) return Promise.resolve(undefined);
+    const count = clampObserveTailLines(lines);
+    return new Promise((resolve) => {
+      execFile(
+        'tmux',
+        [...this.tmuxArgs, 'capture-pane', '-p', '-t', this.paneTarget, '-S', `-${count}`],
+        {
+          encoding: 'utf8',
+          timeout: OBSERVE_TAIL_READ_TIMEOUT_MS,
+          killSignal: 'SIGKILL',
+          maxBuffer: OBSERVE_TAIL_MAX_BUFFER_BYTES,
+          env: tmuxEnv(),
+        },
+        (error, stdout) => {
+          if (error) {
+            // Native errors can contain terminal output; never log them.
+            resolve(undefined);
+            return;
+          }
+          if (this.exited) {
+            resolve(undefined);
+            return;
+          }
+          const raw = String(stdout ?? '');
+          if (raw.length === 0) {
+            resolve(undefined);
+            return;
+          }
+          const rows = sanitizeObserveTerminalTail(raw, count, { env });
+          resolve(rows.length > 0 ? rows : undefined);
+        },
+      );
     });
   }
 

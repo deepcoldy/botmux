@@ -476,6 +476,16 @@ describe('forkSession — frozen launch posture inheritance', () => {
     expect(child.model).toBeUndefined();
   });
 
+  it('carries temporary capacity ownership to the child without aliasing the parent', async () => {
+    const src = makeSourceDs({}, { spawnModelOverride: 'gpt-5.6-terra',
+      codexCapacityOverride: { model: 'gpt-5.6-terra', previousSpawnModelOverride: 'trigger-model' } });
+    registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
+    expect((await callFork(src)).ok).toBe(true);
+    const [childDs] = forkWorkerSpy.mock.calls[0] as [DaemonSession];
+    expect(childDs.codexCapacityOverride).toEqual(src.codexCapacityOverride);
+    expect(childDs.codexCapacityOverride).not.toBe(src.codexCapacityOverride);
+  });
+
   // ── The larkAppId gap codex caught: the persisted child row must carry the
   //    bot identity so a restart before the child's first spawn doesn't
   //    misattribute it to getAllBots()[0]. ──

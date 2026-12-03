@@ -2,6 +2,13 @@ import { realpathSync } from 'node:fs';
 import { isAbsolute, relative, sep } from 'node:path';
 import { config } from '../config.js';
 import { resolveAssistantSpawn } from './assistant-spawn.js';
+import { bindWebhookToolCredential, clearWebhookToolCredential, rememberWebhookGitPreDispatchProcesses } from './webhook-tool-credential.js';
+import { bytecloudBrokerEnabled } from './identity-policy.js';
+import { bytedcliSessionWasStrict } from './bytedcli-broker-containment.js';
+import { bytecloudExportBlocked } from './bytedcli-strict-session.js';
+import { capabilityOn } from '../services/trigger-user-auth.js';
+import { webhookCredentialTurnId } from './workflow-event-turn.js';
+import { dispatchDidRun } from '../services/webhook-idempotency.js';
 import { outputDeliveryJournal } from '../services/output-delivery-journal.js';
 import { armTriggerStreamingCard, discardTriggerStreamingCard } from './trigger-streaming-card.js';
 import { messageListenerTaskAnchor } from './message-listener-silence.js';
@@ -11,6 +18,7 @@ import { plannedOpeningBackendType } from './opening-backend.js';
 import { withLarkTurnIdempotency } from './lark-turn-idempotency.js';
 import * as sessionStore from '../services/session-store.js';
 import * as asyncTriggerStore from '../services/async-trigger-store.js';
+import { HOST_MEMORY_ADMISSION_REJECTED, resolveAsyncTriggerState } from '../services/async-trigger-state.js';
 import * as idempotencyStore from '../services/idempotency-store.js';
 import * as groupsStore from '../services/groups-store.js';
 import * as oncallStore from '../services/oncall-store.js';
@@ -63,6 +71,9 @@ export interface TriggerSessionDeps {
    *  from outside (core/turn-origin isExternallySubmittedTriggerSource).
    *  Internal relays calling triggerSessionTurn directly never set it. */
   externalRequest?: boolean;
+  /** Set by the signed webhook's dedicated host IPC route. */
+  verifiedUserWebhook?: boolean;
+  webhookCredentialProof?: string;
   /** Admission of a request's `runAs` person for a chat. Supplied by the trusted
    *  host IPC route only; a request carrying `runAs` is refused without it. */
   resolveRunAs?: (chatId: string, runAs: string) => Promise<RunAsResolution>;
@@ -439,6 +450,7 @@ type IdempotencyHitDecision =
   | { kind: 'reuse'; chatId: string; message: string }
   | { kind: 'terminal'; chatId: string; message: string }
   | { kind: 'takeover' };
+type FreshIdempotencyHitDecision = IdempotencyHitDecision | { kind: 'admission'; response: TriggerResponse };
 
 /** Decide what a same-payload idempotency-key HIT means (at-most-once). The
  *  TERMINAL outcome is owned by async-trigger-store (completed / failed), not by
@@ -449,8 +461,24 @@ export function resolveIdempotencyHit(
   hit: idempotencyStore.IdempotencyRecord,
   ownerBootId: string,
   activeSessions: Map<string, DaemonSession>,
-): IdempotencyHitDecision {
+): IdempotencyHitDecision;
+export function resolveIdempotencyHit(
+  hit: idempotencyStore.IdempotencyRecord,
+  ownerBootId: string,
+  activeSessions: Map<string, DaemonSession>,
+  freshAdmission: true,
+): FreshIdempotencyHitDecision;
+export function resolveIdempotencyHit(
+  hit: idempotencyStore.IdempotencyRecord,
+  ownerBootId: string,
+  activeSessions: Map<string, DaemonSession>,
+  freshAdmission = false,
+): FreshIdempotencyHitDecision {
   const live = activeBySessionId(activeSessions, hit.sessionId);
+  if (freshAdmission && live?.larkAppId === hit.ownerLarkAppId) {
+    const rejection = settleFreshAsyncMemoryRejection(live, hit.triggerId);
+    if (rejection) return { kind: 'admission', response: rejection };
+  }
   // "In flight" for reuse decisions means a genuinely EXECUTING worker, not mere
   // registry presence. A worker that died with no final_output sets ds.worker=null
   // but leaves the DaemonSession in activeSessions (worker-pool.ts exit handler),
@@ -488,12 +516,23 @@ export function resolveIdempotencyHit(
     return { kind: 'reuse', chatId, message: 'idempotency key already completed; reuse the session (poll trigger-result)' };
   }
   if (ownedOutcome === 'failed') {
+    if (freshAdmission && asyncRec?.result.terminalErrorCode === HOST_MEMORY_ADMISSION_REJECTED) {
+      const ownedLive = live?.larkAppId === hit.ownerLarkAppId ? live : undefined;
+      return { kind: 'admission', response: resolveAsyncTriggerState({ sessionId: hit.sessionId,
+        chatId: ownedLive?.chatId ?? sessionStore.getOwnedSession(hit.sessionId)?.chatId, liveActive: !!ownedLive,
+        persisted: asyncRec, requestedTriggerId: hit.triggerId }) };
+    }
     return { kind: 'terminal', chatId, message: 'previous dispatch outcome is unknown (ambiguous crash); not re-run (at-most-once)' };
   }
   if (ownedOutcome === 'interrupted') {
     return { kind: 'terminal', chatId, message: 'previous dispatch was interrupted; not re-run under the same idempotency key' };
   }
   if (hit.state === 'attempting') {
+    const pending = freshAdmission && live?.larkAppId === hit.ownerLarkAppId && live.session.status === 'active'
+      ? live.asyncTriggerResults?.get(hit.triggerId) : undefined;
+    if (pending?.status === 'pending' && pending.awaitingWorkerAdmission) {
+      return { kind: 'reuse', chatId, message: 'waiting for worker admission' };
+    }
     // Ground truth for "genuinely in flight" is a LIVE WORKER, not registry
     // presence or ownerBootId. A dispatched turn holds a non-killed worker from
     // fork (synchronous, no await between register and fork) until the worker
@@ -635,6 +674,10 @@ export async function reconcileIdempotencyLeasesOnBoot(
       // boot reconcile must not quarantine/close it after a daemon restart.
       if (outcome === 'completed' || outcome === 'interrupted') continue;
       if (outcome === 'failed') {
+        // A refused launch settles this turn only. A different turn may have
+        // subsequently used the virtual session, so do not retire it at boot.
+        if (asyncRec?.result.reason === 'turn_terminal'
+          && asyncRec.result.terminalErrorCode === HOST_MEMORY_ADMISSION_REJECTED) continue;
         // Already durable-failed, but a PREVIOUS boot may have crashed after
         // writing failed and before closing → always re-quarantine and re-attempt
         // close, so restore never re-attaches a session the caller already saw failed.
@@ -908,6 +951,36 @@ function buildAsyncQueuedResponse(
   };
 }
 
+/** Retry a proved pre-spawn rejection after a failed store write. Polling can
+ * retry persistence, but cannot acknowledge a terminal that is only in memory. */
+export function settleFreshAsyncMemoryRejection(ds: DaemonSession, triggerId: string): TriggerResponse | undefined {
+  const pending = ds.asyncTriggerResults?.get(triggerId);
+  if (ds.session.status !== 'active' || pending?.status !== 'pending' || pending.hostMemoryRejectedAt === undefined) return;
+  const sessionId = ds.session.sessionId;
+  try {
+    asyncTriggerStore.recordTerminalFailureStrict(sessionId, triggerId, pending.hostMemoryRejectedAt,
+      ds.larkAppId, HOST_MEMORY_ADMISSION_REJECTED);
+    const persisted = asyncTriggerStore.lookup(sessionId, triggerId);
+    if (!persisted || persisted.ownerLarkAppId !== ds.larkAppId || persisted.result.status === 'pending') {
+      throw new Error('durable terminal outcome unavailable');
+    }
+    ds.asyncTriggerResults?.delete(triggerId);
+    ds.idempotentAsyncTurns?.delete(triggerId);
+    disarmTriggerFinalSuppression(ds, triggerId);
+    return resolveAsyncTriggerState({ sessionId, chatId: ds.chatId, liveActive: true, persisted, requestedTriggerId: triggerId });
+  } catch (error) {
+    logger.warn(`[${sessionId.slice(0, 8)}] Could not persist async worker admission rejection: ${String(error)}`);
+    return { ok: false, triggerId, errorCode: 'trigger_failed',
+      error: 'Worker admission was rejected and its terminal outcome could not be persisted',
+      target: { kind: 'turn', sessionId, chatId: ds.chatId } };
+  }
+}
+
+function freshAdmissionPostResponse(response: TriggerResponse, idempotencyKey?: string, idempotent = false): TriggerResponse {
+  return { ...response, ok: response.state === 'failed' ? false : response.ok,
+    ...(idempotencyKey ? { idempotencyKey, idempotent } : {}) };
+}
+
 async function validateRootMessageTarget(
   larkAppId: string,
   chatId: string | undefined,
@@ -1014,11 +1087,30 @@ async function triggerSessionTurnAdmitted(
   deps: TriggerSessionDeps,
   internal?: TriggerSessionInternalOptions,
 ): Promise<TriggerResponse> {
+  const proof = deps.webhookCredentialProof;
+  if (!proof || !deps.verifiedUserWebhook || !req.runAs || !capabilityOn(getBot(deps.larkAppId).config.triggerUserAuth, 'bytecloud')) {
+    return dispatchSessionTurn(req, deps, internal);
+  }
+  const id = webhookCredentialTurnId(randomUUID());
+  try {
+    const result = await dispatchSessionTurn(req, deps, internal, { id, proof });
+    if (result.triggerId !== id || !dispatchDidRun(result)) clearWebhookToolCredential(id);
+    return result;
+  } catch (err) {
+    clearWebhookToolCredential(id);
+    throw err;
+  }
+}
+
+async function dispatchSessionTurn(
+  req: TriggerRequest, deps: TriggerSessionDeps, internal?: TriggerSessionInternalOptions,
+  webhookCredential?: { id: string; proof: string },
+): Promise<TriggerResponse> {
   const stableTurnId = internal?.stableTurnId?.trim();
   const ownerActor = req.actor === 'owner';
   const runAs = req.runAs;
-  const personActor = ownerActor || runAs !== undefined;
-  const triggerId = stableTurnId || `trg_${ownerActor ? 'owner_' : runAs !== undefined ? 'runas_' : ''}${randomUUID()}`;
+  const hostInstructionOnly = ownerActor || (runAs !== undefined && !deps.verifiedUserWebhook);
+  const triggerId = webhookCredential?.id ?? (stableTurnId || `trg_${ownerActor ? 'owner_' : runAs !== undefined ? 'runas_' : ''}${randomUUID()}`);
   rememberTriggerTurn(triggerId, req.source.type);
   if (deps.externalRequest === true) rememberExternalTriggerTurn(triggerId);
   // HTTP opt-in for codex-app native in-flight steer (turn/steer). The flag is
@@ -1182,19 +1274,22 @@ async function triggerSessionTurnAdmitted(
   }
 
   const dryRun = !!req.options?.dryRun;
-  const promptForSession = (target?: DaemonSession) => personActor ? req.instruction! : zeroPromptInjectionForBot(larkAppId, undefined,
-    target ? sessionPromptInjection(target) : undefined)
-    ? buildZeroInjectionTriggerPrompt(req)
-    : buildUntrustedEventPrompt(req, triggerId);
+  const promptForSession = (target?: DaemonSession) => {
+    if (hostInstructionOnly) return req.instruction!;
+    if (!deps.verifiedUserWebhook && zeroPromptInjectionForBot(larkAppId, undefined, target && sessionPromptInjection(target))) {
+      return buildZeroInjectionTriggerPrompt(req);
+    }
+    return buildUntrustedEventPrompt(req, triggerId);
+  };
   const prompt = promptForSession();
   const topicMessage = buildExternalEventTopicMessage(req, larkAppId);
   const hasExplicitTopicMessage = typeof req.presentation?.topicMessage === 'string'
     && req.presentation.topicMessage.trim().length > 0;
-  const codexAppText = personActor ? prompt : buildExternalEventVisibleText(req, larkAppId);
+  const codexAppText = hostInstructionOnly ? prompt : buildExternalEventVisibleText(req, larkAppId);
   const {
     application: codexAppApplicationContext,
     message: codexAppMessageContext,
-  } = personActor ? { application: '', message: '' } : buildExternalEventCodexAppContexts(req, triggerId);
+  } = hostInstructionOnly ? { application: '', message: '' } : buildExternalEventCodexAppContexts(req, triggerId);
   const promptPreview = prompt.length > 4000 ? prompt.slice(0, 4000) + '\n...[truncated]' : prompt;
 
   // ── Idempotency (fresh async virtual only — validator guarantees the shape) ──
@@ -1264,7 +1359,8 @@ async function triggerSessionTurnAdmitted(
           idempotencyKey,
         };
       }
-      const decision = resolveIdempotencyHit(hit, ownerBootId, deps.activeSessions);
+      const decision = resolveIdempotencyHit(hit, ownerBootId, deps.activeSessions, true);
+      if (decision.kind === 'admission') return freshAdmissionPostResponse(decision.response, idempotencyKey, true);
       if (decision.kind === 'reuse') {
         return {
           ...buildAsyncQueuedResponse(hit.triggerId, hit.sessionId, decision.chatId, decision.message),
@@ -1499,6 +1595,7 @@ async function triggerSessionTurnAdmitted(
     return { ok: false, errorCode: 'bot_not_in_chat', error: `bot ${larkAppId} is not in chat ${chatId}` };
   }
   let runAsPerson: ResolvedSender | undefined;
+  let runAsUnionId: string | undefined;
   if (runAs !== undefined) {
     if (httpVirtual || !deps.resolveRunAs) {
       return { ok: false, errorCode: 'bad_request', error: 'runAs requires a real chat target and a trusted host caller' };
@@ -1511,6 +1608,7 @@ async function triggerSessionTurnAdmitted(
           ? { ok: false, errorCode: 'run_as_unresolved', error: 'runAs person could not be resolved to a user of this bot' }
           : { ok: false, errorCode: 'run_as_not_allowed', error: 'runAs person is not allowed to operate this bot in the target chat' };
     }
+    runAsUnionId = admitted.unionId;
     runAsPerson = await resolveSender(larkAppId, admitted.openId, 'user').catch(() => undefined)
       ?? { openId: admitted.openId, type: 'user' as const };
   }
@@ -1567,6 +1665,22 @@ async function triggerSessionTurnAdmitted(
     };
   }
 
+  const webhookPolicyError = (target?: DaemonSession): TriggerResponse | undefined => {
+    if (!webhookCredential) return;
+    if (bytecloudBrokerEnabled(getBot(larkAppId).config.triggerUserAuth)
+      || (target && (bytedcliSessionWasStrict(target) || bytecloudExportBlocked(config.session.dataDir, target.session.sessionId)))) {
+      return { ok: false, triggerId, errorCode: 'webhook_tool_credential_unavailable',
+        error: 'Webhook tool credentials require trigger-user execution for this session' };
+    }
+  };
+  const policyError = webhookPolicyError(ds);
+  if (policyError) return policyError;
+  if (webhookCredential && (!runAsPerson?.openId || !runAsUnionId
+    || !await bindWebhookToolCredential(webhookCredential.proof, larkAppId, runAsPerson.openId, runAsUnionId, triggerId))) {
+    return { ok: false, triggerId, errorCode: 'webhook_tool_credential_unavailable',
+      error: 'Webhook caller credential unavailable; submit a new request with a valid JWT' };
+  }
+
   const deliverToExisting = async (target: DaemonSession): Promise<TriggerResponse> => {
     if (runAs !== undefined && (target.session.assistantOwnerOpenId || getBot(larkAppId).config.assistantMode === true)) {
       return { ok: false, errorCode: 'bad_request', error: 'assistant mode: runAs is not supported; the session belongs to the chat owner' };
@@ -1578,6 +1692,8 @@ async function triggerSessionTurnAdmitted(
       : runAsPerson;
     if (ownerOpenId && getStrictOwnerOpenId(larkAppId) !== owner?.openId) return ownerUnresolved();
     const checkExistingRunnable = (): TriggerResponse | undefined => {
+      const policyError = webhookPolicyError(target);
+      if (policyError) return policyError;
       // Ownership guard (PR #597): the target must still be the live, registered
       // occupant before we dispatch. Validate by object identity at its canonical
       // key AND — because a session can legitimately be reached via a non-canonical
@@ -1656,7 +1772,7 @@ async function triggerSessionTurnAdmitted(
       if (!owner) stageTriggerReadModel(target, req, triggerId, undefined, sharedTopicRootId);
       content = buildExistingSessionContent(
         target, prompt, larkAppId, chatId, codexAppText, codexAppApplicationContext,
-        owner ? renderInboundMessageLocation({ rootMessageId: ownerRoot }) : codexAppMessageContext, triggerId, owner, ownerRoot,
+        owner && hostInstructionOnly ? renderInboundMessageLocation({ rootMessageId: ownerRoot }) : codexAppMessageContext, triggerId, owner, ownerRoot,
       );
     } catch (err) {
       withdrawSharedTopicSeed();
@@ -1691,6 +1807,9 @@ async function triggerSessionTurnAdmitted(
     };
     const prepareExistingDispatch = (willFork: boolean): number | undefined => {
       snapshotSharedReplyState();
+      if (!willFork && webhookCredential && getBot(larkAppId).config.triggerUserAuth?.gitHost) {
+        rememberWebhookGitPreDispatchProcesses(target, triggerId);
+      }
       if (owner) {
         beginReplyTargetTurn(target, ownerRoot, triggerId, undefined, {
           senderOpenId: owner.openId,
@@ -2635,7 +2754,8 @@ async function triggerSessionTurnAdmitted(
     const reuseExistingWinner = async (winner: idempotencyStore.IdempotencyRecord): Promise<TriggerResponse> => {
       withdrawSharedTopicSeed();
       await closeSessionForBackgroundCleanup(session.sessionId, 'trigger-session cleanup');
-      const decision = resolveIdempotencyHit(winner, ownerBootId, deps.activeSessions);
+      const decision = resolveIdempotencyHit(winner, ownerBootId, deps.activeSessions, true);
+      if (decision.kind === 'admission') return freshAdmissionPostResponse(decision.response, idempotencyKey, true);
       const winnerChatId = (decision.kind !== 'takeover' && decision.chatId) ? decision.chatId : chatId;
       if (decision.kind === 'terminal') {
         return {
@@ -2825,8 +2945,31 @@ async function triggerSessionTurnAdmitted(
       const forkArg = (dispatchAttempt === undefined && !atMostOnce)
         ? triggerId
         : { turnId: triggerId, ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}), ...(atMostOnce ? { atMostOnce: true } : {}) };
-      forkWorker(newDs, promptInput, forkArg);
+      let admissionResponse: TriggerResponse | undefined;
+      forkWorker(newDs, promptInput, forkArg, httpVirtual ? {
+        onAdmission(admission) {
+          const pending = newDs.asyncTriggerResults?.get(triggerId);
+          if (pending?.status !== 'pending') return;
+          if (admission === 'deferred') pending.awaitingWorkerAdmission = true;
+          else delete pending.awaitingWorkerAdmission;
+        },
+        onHostMemoryAdmissionRejected(turnId) {
+          // The rejection is authoritative for THIS exact pre-spawn fork
+          // (worker-pool only invokes it on a rejection outcome, before this
+          // fork spawns). A live session worker may belong to a LATER sibling
+          // turn that reused the virtual session during the marginal reclaim
+          // window; it must not swallow this trigger's turn-scoped terminal.
+          if (turnId !== triggerId
+            || newDs.session.status !== 'active'
+            || activeBySessionId(deps.activeSessions, session.sessionId) !== newDs) return;
+          const pending = newDs.asyncTriggerResults?.get(triggerId);
+          if (pending?.status !== 'pending') return;
+          pending.hostMemoryRejectedAt ??= Date.now();
+          admissionResponse = settleFreshAsyncMemoryRejection(newDs, triggerId);
+        },
+      } : undefined);
       releaseInitialReservation();
+      if (admissionResponse) return freshAdmissionPostResponse(admissionResponse, idempotencyKey);
     } catch (err) {
       // The ONLY thing that lets us honestly report a terminal `failed` is a
       // DURABLE failed record (that is what trigger-result reads). If the strict
