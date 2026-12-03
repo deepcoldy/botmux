@@ -1038,6 +1038,9 @@ export class TmuxPipeBackend implements SessionBackend {
   private lifecycleTimerDueAt = 0;
   /** Adopt mode: the 1s pid check, kept off the (possibly idle) tmux cadence. */
   private pidWatchTimer: NodeJS.Timeout | null = null;
+  /** Cancels an active capturePaneDeathAsync retry sleep when the watcher stops
+   *  or newer live evidence invalidates the old death chain. */
+  private pendingDeathCaptureWake: (() => void) | null = null;
   /** Bumped by every watcher start/stop. A probe is asynchronous, so its answer
    *  can land after kill()/teardown or after a restart of the watcher; an
    *  answer from an older epoch must not act. */
@@ -1838,8 +1841,19 @@ export class TmuxPipeBackend implements SessionBackend {
       return r.ok ? r.stdout.trim() : '';
     };
     const sleep = (ms: number) => new Promise<void>((resolve) => {
-      if (this.lifecycleEvidenceStale(epoch, evidenceGeneration)) resolve();
-      else setTimeout(resolve, ms);
+      if (this.lifecycleEvidenceStale(epoch, evidenceGeneration)) {
+        resolve();
+        return;
+      }
+      let timer: NodeJS.Timeout | undefined;
+      const wake = () => {
+        if (timer !== undefined) clearTimeout(timer);
+        if (this.pendingDeathCaptureWake === wake) this.pendingDeathCaptureWake = null;
+        resolve();
+      };
+      this.pendingDeathCaptureWake?.();
+      this.pendingDeathCaptureWake = wake;
+      timer = setTimeout(wake, ms);
     });
     const verdict = await resolvePaneDeathAsync(deathLine, readLine, sleep, undefined, readUnreapedPaneExit);
     // A newer synchronous exists both cleared the old death latch and advanced
@@ -2111,9 +2125,12 @@ export class TmuxPipeBackend implements SessionBackend {
     this.probeSetbackStreak = 0;
     this.lastProbeState = 'exists';
     this.serverUnreachableSince = null;
+    this.pendingDeathCaptureWake?.();
+    this.pendingDeathCaptureWake = null;
   }
 
   private armLifecycleTimer(delayMs: number): void {
+    if (this.exited) return;
     if (this.lifecycleTimer) clearTimeout(this.lifecycleTimer);
     const epoch = this.lifecycleEpoch;
     this.lifecycleTimerDueAt = Date.now() + delayMs;
@@ -2491,6 +2508,8 @@ export class TmuxPipeBackend implements SessionBackend {
       clearInterval(this.pidWatchTimer);
       this.pidWatchTimer = null;
     }
+    this.pendingDeathCaptureWake?.();
+    this.pendingDeathCaptureWake = null;
   }
 
   /**

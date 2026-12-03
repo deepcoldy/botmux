@@ -17,7 +17,7 @@ import {
   withoutReportedTasks,
 } from '../src/services/restart-interruption.js';
 import { applyRespawnConfigPatch, respawnConfigPatchFromMessage } from '../src/core/respawn-config-patch.js';
-import { applyWorkerLaunchModel } from '../src/core/worker-launch-model.js';
+import { applyWorkerLaunchModel, takeCodexModelPinApply } from '../src/core/worker-launch-model.js';
 import { classifyMergedRestart, restartLaunchSettings } from '../src/core/restart-followup-policy.js';
 import { atomicWriteFileSync } from '../src/utils/atomic-write.js';
 import { withFileLockSync } from '../src/utils/file-lock.js';
@@ -291,6 +291,51 @@ describe('statusline generation across folded restarts', () => {
     expect(scope.pendingLaunchConvergence).toMatchObject({ attemptId: 'attempt-converge' });
     expect(scope.pendingStatuslineLaunchGen).toBe('gen-converge');
     expect(scope.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'local_process_attestation' }));
+  });
+
+  describe('Codex pin application across folded restarts', () => {
+    const pin = { model: 'gpt-a', reasoningEffort: 'high' as const, setAt: 'pin-generation-1' };
+
+    beforeEach(() => {
+      scope.lastInitConfig = { cliId: 'codex', model: pin.model, reasoningEffort: pin.reasoningEffort, backendType: 'pty' };
+      scope.restartWindowLaunch = restartLaunchSettings(scope.lastInitConfig);
+    });
+
+    it('converges a new pin generation even when model and effort match the in-flight launch', async () => {
+      await loadWorkerMessageHandler('restart', scope)({
+        type: 'restart', attemptId: 'attempt-pin', model: pin.model,
+        reasoningEffort: pin.reasoningEffort, codexModelPinApply: pin,
+      });
+      expect(scope.restartCliProcess).not.toHaveBeenCalled();
+      expect(scope.activeRestartAttemptId).toBeUndefined();
+      expect(scope.pendingLaunchConvergence).toMatchObject({
+        attemptId: 'attempt-pin', requested: { codexModelPinApply: pin },
+      });
+      expect(scope.lastInitConfig.codexModelPinApply).toEqual(pin);
+    });
+
+    it('adopts an already-consumed pin generation without leaving a duplicate intent behind', async () => {
+      scope.lastInitConfig.codexModelPinApply = pin;
+      const consumed = takeCodexModelPinApply(scope.lastInitConfig);
+      scope.restartWindowLaunch = restartLaunchSettings({ ...scope.lastInitConfig, codexModelPinApply: consumed });
+      await loadWorkerMessageHandler('restart', scope)({
+        type: 'restart', attemptId: 'attempt-duplicate', model: pin.model,
+        reasoningEffort: pin.reasoningEffort, codexModelPinApply: pin,
+      });
+      expect(scope.activeRestartAttemptId).toBe('attempt-duplicate');
+      expect(scope.pendingLaunchConvergence).toBeUndefined();
+      expect(scope.lastInitConfig.codexModelPinApply).toBeUndefined();
+    });
+
+    it('keeps an adopted pin intent when the replacement has not captured its launch snapshot yet', async () => {
+      scope.restartWindowLaunch = undefined;
+      await loadWorkerMessageHandler('restart', scope)({
+        type: 'restart', attemptId: 'attempt-before-snapshot', model: pin.model,
+        reasoningEffort: pin.reasoningEffort, codexModelPinApply: pin,
+      });
+      expect(scope.activeRestartAttemptId).toBe('attempt-before-snapshot');
+      expect(scope.lastInitConfig.codexModelPinApply).toEqual(pin);
+    });
   });
 });
 

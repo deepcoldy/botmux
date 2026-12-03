@@ -3,7 +3,7 @@ import type {
   RoleProfileEntryLike,
 } from './role-profile-match.js';
 import { effectiveRoleKey, loadEffectiveRoleMap } from './role-batch.js';
-import { readJson } from './dashboard-api.js';
+import { readJson, requestJson } from './dashboard-api.js';
 import type { GroupDefaultModels } from '../../core/group-default-models.js';
 import type { ListenerContentPolicy } from '../../services/message-listener-content-policy.js';
 
@@ -70,13 +70,15 @@ export interface MessageListenerData {
     scope?: 'top_level';
   };
   /**
-   * Optional daemon-side keyword pre-filter. Absent or all-empty = match every
+   * Optional daemon-side keyword pre-filter. No inclusion/exclusion terms = match every
    * message. Keywords are case-insensitive substrings. matchMode 'any'
    * (default) needs one keyword to hit; 'all' needs every keyword to hit.
+   * Any excludeKeywords hit rejects the message regardless of matchMode.
    * V1 is keyword-only: regexes are not evaluated on the daemon main loop
    * (catastrophic-backtracking DoS risk).
    */
   contentPolicy?: ListenerContentPolicy;
+  preflight?: import('../../services/message-listener-preflight-config.js').ListenerPreflightConfig;
   replyPolicy?: { mode?: import('../../services/message-listener-reply-policy.js').MessageListenerReplyMode; sessionMode?: 'per_message' };
 }
 
@@ -119,6 +121,7 @@ export interface MessageListenerPreviewResponse {
   ok: boolean;
   requestedLimit: number;
   matches: MessageListenerPreviewItem[];
+  preflight?: import('../../services/message-listener-preflight-config.js').ListenerPreflightVerdict;
   runId?: string;
   results?: MessageListenerRunPreviewResult[];
   error?: string;
@@ -382,8 +385,9 @@ export async function previewMessageListener(
   chatId: string,
   listener: MessageListenerData,
   limit: number,
+  preflight = false,
 ): Promise<MessageListenerPreviewResponse> {
-  const r = await fetch(`/api/message-listeners/${encodeURIComponent(larkAppId)}/${encodeURIComponent(chatId)}/preview`, {
+  const r = await fetch(`/api/message-listeners/${encodeURIComponent(larkAppId)}/${encodeURIComponent(chatId)}/${preflight ? 'preflight-preview' : 'preview'}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ listener, limit: normalizeListenerPreviewLimit(limit) }),
@@ -393,6 +397,7 @@ export async function previewMessageListener(
     ok: r.ok && body.ok !== false,
     requestedLimit: body.requestedLimit ?? normalizeListenerPreviewLimit(limit),
     matches: body.matches ?? [],
+    ...(preflight ? { preflight: body.preflight } : {}),
     error: body.error,
   };
 }
@@ -435,9 +440,9 @@ export async function loadMessageListenerRunPreviewStatus(
 }
 
 export async function loadGroupMemberDisplays(larkAppId: string, chatId: string): Promise<GroupMemberDisplay[]> {
-  const r = await fetch(`/api/groups/${encodeURIComponent(larkAppId)}/${encodeURIComponent(chatId)}/members-display`);
-  const data = await readJson(r);
-  return data.members ?? [];
+  const data = await requestJson(`/api/groups/${encodeURIComponent(larkAppId)}/${encodeURIComponent(chatId)}/members-display`);
+  if (!Array.isArray(data?.members)) throw new Error('invalid_member_roster');
+  return data.members;
 }
 
 export async function loadProfileEntry(profileId: string, larkAppId: string): Promise<RoleProfileEntryData> {

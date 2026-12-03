@@ -105,6 +105,7 @@ export function buildListenerSavePayload(
       scope: 'top_level',
     },
     ...(contentPolicy ? { contentPolicy } : {}),
+    ...(listener.preflight ? { preflight: { enabled: listener.preflight.enabled, prompt: listener.preflight.prompt.trim() } } : {}),
     replyPolicy: { mode: normalizeMessageListenerReplyMode(listener.replyPolicy?.mode), sessionMode: 'per_message' },
   };
 }
@@ -145,6 +146,9 @@ function added(before: readonly string[], after: readonly string[]): boolean {
 function keywordFilterWidened(before: ContentPolicy | undefined, after: ContentPolicy | undefined): boolean {
   if (after?.includeMentionedOpenIds?.length === 0) return false;
   if (before?.includeMentionedOpenIds?.length === 0) return true;
+  // Removing or replacing a hard exclusion may admit previously blocked text.
+  const exclusions = (policy: ContentPolicy | undefined) => (policy?.excludeKeywords ?? []).map(value => value.toLowerCase());
+  if (added(exclusions(after), exclusions(before))) return true;
   if (!before) return false;
   if (!after) return true;
   if (!before.resolveDocumentTitles && after.resolveDocumentTitles) return true;
@@ -154,6 +158,9 @@ function keywordFilterWidened(before: ContentPolicy | undefined, after: ContentP
   ];
   const b = terms(before);
   const a = terms(after);
+  // An exclusion-only policy has no positive requirements.
+  if (b.length === 0) return false;
+  if (a.length === 0) return true;
   const bAll = before.matchMode === 'all';
   const aAll = after.matchMode === 'all';
   if (bAll && !aAll) return true;

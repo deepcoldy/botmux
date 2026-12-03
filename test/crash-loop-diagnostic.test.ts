@@ -19,6 +19,19 @@ import { readJsonLines } from './helpers/read-json-lines.js';
 import { spawnNodeTsScript } from './helpers/ts-runner.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 
+// The DSH initialize-timeout retry case drives a real worker.ts subprocess plus
+// two DSH runner processes; the first initialize RPC is shortened to 3s by
+// test/fixtures/dsh-initialize-timeout-runner.ts, but process boot and the
+// restart chain still contend with the rest of the Bun full shard. Under
+// self-hosted-pool oversubscription the old 20s assertion window saturated at
+// ~20.1s on two different runners (issue #4423: the same prompt_ready timeout
+// recurred in PRs #4400/#4418/#4424, always with 1555/1556 files green).
+// waitFor resolves as soon as the chain settles, so the larger cap only bounds
+// slow CI; the per-case timeout is raised above it so the window is not killed
+// first under either the Bun runner (--timeout=180s) or a direct vitest run.
+const DSH_RETRY_CHAIN_WAIT_MS = 60_000;
+const DSH_RETRY_CASE_TIMEOUT_MS = 90_000;
+
 // ─── Mocks (mirror worker-ready-display-mode.test.ts harness) ────────────────
 
 vi.mock('../src/im/lark/client.js', () => {
@@ -277,7 +290,7 @@ describe("crash-loop diagnostic terminal (daemon 'claude_exit' handler)", () => 
           .toEqual([{ turnId, content: '你好，我是 dsh。' }]);
         const finalIndex = events.findIndex(event => event.type === 'final_output');
         expect(events.slice(finalIndex + 1).some(event => event.type === 'prompt_ready')).toBe(true);
-      }, { timeout: 20_000 });
+      }, { timeout: DSH_RETRY_CHAIN_WAIT_MS });
 
       const requests = readJsonLines(sdkLog);
       expect(requests.flatMap((row) => {
@@ -306,7 +319,7 @@ describe("crash-loop diagnostic terminal (daemon 'claude_exit' handler)", () => 
       }
       rmSync(root, { recursive: true, force: true });
     }
-  }, 30_000);
+  }, DSH_RETRY_CASE_TIMEOUT_MS);
 
   it('does not duplicate recovery guidance while an explicit Riff close owns the exit', async () => {
     const worker = makeFakeWorker();
@@ -359,6 +372,7 @@ describe("crash-loop diagnostic terminal (daemon 'claude_exit' handler)", () => 
     expect(worker.send).toHaveBeenCalledWith({
       type: 'restart', attemptId: expect.any(String), reason: 'cli_crash',
       env: null, envUnset: null, envFingerprint: expect.any(String), model: null, larkToolBinding: true,
+      codexModelPinApply: null,
       replyDelivery: 'send',
       triggerUserAuth: null,
       codexRpcInput: false, traexAutoModel: null, startupCommands: null, launchShell: null,

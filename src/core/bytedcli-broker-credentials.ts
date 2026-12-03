@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { constants, existsSync, mkdtempSync, openSync, writeFileSync, closeSync, mkdirSync, rmSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
-import { bytedcliHomeFor, bytedcliLoginFingerprint, parseEnvelope, serializedCredentialWork } from '../services/bytedcli-auth.js';
+import { bytedcliHomeFor, bytedcliAccountBindingFingerprint, parseEnvelope, serializedCredentialWork } from '../services/bytedcli-auth.js';
 import { cliAuthEpochAllows, readCliAuthEpoch } from '../services/cli-auth-epoch.js';
 import { jwtClaims } from '../utils/bytecloud-jwt-claims.js';
 import { ensureBytedcliPrivateDirectory } from './bytedcli-broker-audit.js';
@@ -213,7 +213,7 @@ export async function createBytedcliHostCredentialResolver(options: BytedcliHost
       if (envelope?.status !== 'success' || typeof data?.authenticated !== 'boolean' || data.auth_as === 'app' || auth?.authType === 'app') {
         throw new BytedcliBrokerError('executor_unavailable');
       }
-      return { authenticated: data.authenticated, loginFingerprint: bytedcliLoginFingerprint(data, auth) };
+      return { authenticated: data.authenticated, loginFingerprint: bytedcliAccountBindingFingerprint(data, auth) };
     },
     mint: async ({ home, profile, signal }) => (await sdk(['auth', 'get-bytecloud-jwt-token'], signal, home, profile)).trim() || undefined,
     userinfo: async (jwt, signal) => {

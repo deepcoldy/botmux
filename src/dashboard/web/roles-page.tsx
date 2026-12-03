@@ -90,8 +90,8 @@ type ApplyStatus =
   | { kind: 'results'; preview: boolean; results: RoleProfileApplyResult[] };
 export type ListenerPreviewStatus =
   | { kind: 'idle' }
-  | { kind: 'loading'; mode: 'preview' | 'run' }
-  | { kind: 'result'; response: MessageListenerPreviewResponse; mode: 'preview' | 'run'; retryStatus?: () => void }
+  | { kind: 'loading'; mode: 'preview' | 'run' | 'preflight' }
+  | { kind: 'result'; response: MessageListenerPreviewResponse; mode: 'preview' | 'run' | 'preflight'; retryStatus?: () => void }
   | { kind: 'error'; text: string };
 
 const DEFAULT_LISTENER: MessageListenerData = {
@@ -138,9 +138,11 @@ export function cloneListener(listener: MessageListenerData | null | undefined):
       scope: 'top_level',
     },
     replyPolicy: { mode: normalizeMessageListenerReplyMode(listener?.replyPolicy?.mode), sessionMode: 'per_message' },
+    ...(listener?.preflight ? { preflight: { ...listener.preflight } } : {}),
     ...(listener?.contentPolicy ? {
       contentPolicy: {
         ...(listener.contentPolicy.includeKeywords ? { includeKeywords: [...listener.contentPolicy.includeKeywords] } : {}),
+        ...(listener.contentPolicy.excludeKeywords ? { excludeKeywords: [...listener.contentPolicy.excludeKeywords] } : {}),
         ...(listener.contentPolicy.includeMentionedOpenIds ? { includeMentionedOpenIds: [...listener.contentPolicy.includeMentionedOpenIds] } : {}),
         ...(listener.contentPolicy.matchMode ? { matchMode: listener.contentPolicy.matchMode } : {}),
         ...(listener.contentPolicy.resolveDocumentTitles === true ? { resolveDocumentTitles: true } : {}),
@@ -1206,6 +1208,7 @@ export function MessageListenerEditor(props: {
   onSetSenderMode(mode: 'include_only' | 'all_except_excluded'): void;
   onPreview(): void;
   onRunPreview(): void;
+  onPreflightPreview?(): void;
   onPreviewLimitChange(limit: number): void;
 }) {
   const { listener, tr } = props;
@@ -1218,6 +1221,8 @@ export function MessageListenerEditor(props: {
   // equals what we just patched upward, so the inequality check never resets.
   const [keywordsText, setKeywordsText] = useState(() => (listener.contentPolicy?.includeKeywords ?? []).join('\n'));
   const policyKeywords = listener.contentPolicy?.includeKeywords ?? [];
+  const [excludeKeywordsText, setExcludeKeywordsText] = useState(() => (listener.contentPolicy?.excludeKeywords ?? []).join('\n'));
+  const policyExcludeKeywords = listener.contentPolicy?.excludeKeywords ?? [];
   const identityKeywords = listener.contentPolicy?.includeMentionedOpenIds ?? [];
   useEffect(() => {
     if (!sameStringList(parseListenerKeywords(keywordsText), policyKeywords)) {
@@ -1226,6 +1231,13 @@ export function MessageListenerEditor(props: {
     // Sync is keyed on the persisted list identity only.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [policyKeywords]);
+  useEffect(() => {
+    if (!sameStringList(parseListenerKeywords(excludeKeywordsText), policyExcludeKeywords)) {
+      setExcludeKeywordsText(policyExcludeKeywords.join('\n'));
+    }
+    // Sync is keyed on the persisted list identity only.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [policyExcludeKeywords]);
   const senderTypes = new Set(listener.senderPolicy?.includeSenderTypes ?? []);
   const msgTypes = new Set(listener.messagePolicy?.includeMsgTypes ?? []);
   const senderMode: 'include_only' | 'all_except_excluded' =
@@ -1436,12 +1448,27 @@ export function MessageListenerEditor(props: {
           <textarea
             rows={2}
             value={keywordsText}
+            aria-label={tr('roles.listenerKeywords')}
             placeholder={tr('roles.listenerKeywordsPlaceholder')}
             onChange={ev => {
               setKeywordsText(ev.currentTarget.value);
               props.onContentPolicyPatch({ includeKeywords: parseListenerKeywords(ev.currentTarget.value) });
             }}
           />
+        </label>
+        <label className="roles-listener-field">
+          <span className="roles-field-label">{tr('roles.listenerExcludeKeywords')}</span>
+          <textarea
+            rows={2}
+            value={excludeKeywordsText}
+            aria-label={tr('roles.listenerExcludeKeywords')}
+            placeholder={tr('roles.listenerExcludeKeywordsPlaceholder')}
+            onChange={ev => {
+              setExcludeKeywordsText(ev.currentTarget.value);
+              props.onContentPolicyPatch({ excludeKeywords: parseListenerKeywords(ev.currentTarget.value) });
+            }}
+          />
+          <small className="roles-listener-scope-help">{tr('roles.listenerExcludeKeywordsHelp')}</small>
         </label>
         <label className="roles-listener-field">
           <span className="roles-field-label">{tr('roles.listenerIdentityKeywords')}</span>
@@ -1514,6 +1541,31 @@ export function MessageListenerEditor(props: {
         </div>
         <small className="roles-listener-scope-help">{tr('roles.listenerContentPolicyHelp')}</small>
       </div>
+      {props.onPreflightPreview && (
+        <div className="roles-listener-preview-panel">
+          <div className="roles-profile-section-title">{tr('listeners.preflightTitle')}</div>
+          <label className="roles-listener-sender-type">
+            <input
+              type="checkbox"
+              checked={listener.preflight?.enabled === true}
+              onChange={ev => props.onPatch({ preflight: { enabled: ev.currentTarget.checked, prompt: listener.preflight?.prompt ?? '' } })}
+            />
+            {tr('listeners.preflightEnabled')}
+          </label>
+          <small className="roles-listener-scope-help">{tr('listeners.preflightHelp')}</small>
+          {listener.preflight?.enabled && (
+            <label className="roles-listener-field">
+              <span className="roles-field-label">{tr('listeners.preflightPrompt')}</span>
+              <textarea
+                placeholder={tr('listeners.preflightPlaceholder')}
+                rows={5}
+                value={listener.preflight.prompt}
+                onChange={ev => props.onPatch({ preflight: { enabled: true, prompt: ev.currentTarget.value } })}
+              />
+            </label>
+          )}
+        </div>
+      )}
       <label className="roles-listener-field">
         <span className="roles-field-label">{tr('roles.listenerPrompt')}</span>
         <textarea
@@ -1555,6 +1607,11 @@ export function MessageListenerEditor(props: {
             >
               {props.previewStatus.kind === 'loading' && props.previewStatus.mode === 'preview' ? '...' : tr('roles.listenerPreviewButton')}
             </button>
+            {props.onPreflightPreview && listener.preflight?.enabled && (
+              <button type="button" onClick={props.onPreflightPreview} disabled={props.previewStatus.kind === 'loading'}>
+                {props.previewStatus.kind === 'loading' && props.previewStatus.mode === 'preflight' ? '...' : tr('listeners.preflightPreview')}
+              </button>
+            )}
             <button
               type="button"
               className="primary"
@@ -1709,6 +1766,14 @@ function ListenerPreviewResult(props: { status: ListenerPreviewStatus; tr: Trans
   if (status.kind === 'idle') return <div className="roles-listener-preview-empty">{tr('roles.listenerPreviewEmpty')}</div>;
   if (status.kind === 'loading') return <LoadingState label={tr('common.loading')} />;
   if (status.kind === 'error') return <div className="roles-listener-preview-error">{status.text}</div>;
+  if (status.mode === 'preflight') {
+    const verdict = status.response.preflight;
+    return <div className="roles-listener-preview-summary" role="status">
+      {verdict
+        ? tr('listeners.preflightResult', { decision: tr(`listeners.preflightDecision.${verdict.decision}`), ms: verdict.elapsedMs })
+        : tr('roles.listenerPreviewNoMatches')}
+    </div>;
+  }
   const matches = status.response.matches ?? [];
   const results = status.response.results ?? [];
   const stateCounts = results.reduce((acc, result) => {

@@ -71,6 +71,9 @@ import { readGrokRuntimeObservation } from '../../src/services/grok-runtime-obse
 import { ClaudeEffortObserver } from '../../src/services/claude-effort-observer.js';
 import { TerminalEffortChoiceTracker } from '../../src/services/terminal-effort-choice.js';
 import { shouldSkipAtomcodeScratchResumeProbe } from '../../src/services/atomcode-sessions.js';
+import { isModelRemovalAbort, modelRemovalReceiptKey, shouldInterruptRemovedModel } from '../../src/core/model-removal-interrupt.js';
+import { takeCodexModelPinApply } from '../../src/core/worker-launch-model.js';
+import { CODEX_MODEL_UNAVAILABLE_ERROR_CODE } from '../../src/services/codex-transcript.js';
 import { attributableSupersededFinalMarkers, finalBridgeSendMarkerCoversOwnThread, isBridgeNothingToSendFinal, isFinalBridgeSendMarker, stripTrailingBridgeSentinelLine } from '../../src/services/bridge-fallback-gate.js';
 import { resolveAbsorbedTurnCoverage } from '../../src/core/turn-absorption.js';
 import { compatibleAuthorityPrincipal } from '../../src/core/active-turn-authority.js';
@@ -274,6 +277,7 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   // The recovery's own tests inject its real controller. Older isolated
   // function fixtures have no backend lifecycle and must not start one.
   if (key === 'requestMissingBackendRecovery') return (scope.requestMissingBackendRecovery ??= () => {});
+  if (key === 'takeCodexModelPinApply') return takeCodexModelPinApply;
   if (key === 'missingBackendRecovery') return (scope.missingBackendRecovery ??= { dispose() {} });
   if (key === 'automaticScheduledInputTask') return automaticScheduledInputTask;
   if (key === 'scheduledRecoveryInputTask') return scheduledRecoveryInputTask;
@@ -624,6 +628,22 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     // function's free variable must resolve to the real pure implementation
     // (returns false for non-atomcode cli ids such as the TraeX gate tests).
     if (key === 'shouldSkipAtomcodeScratchResumeProbe') return shouldSkipAtomcodeScratchResumeProbe;
+    // #3952 added model-removal evidence calls inside emitReadyCodexTurns /
+    // handleExactTurnInterrupt; extracted-function harnesses resolve the real
+    // pure policy instead of falling back to an undefined global.
+    if (key === 'isModelRemovalAbort') return isModelRemovalAbort;
+    if (key === 'shouldInterruptRemovedModel') return shouldInterruptRemovedModel;
+    if (key === 'modelRemovalReceiptKey') return modelRemovalReceiptKey;
+    if (key === 'CODEX_MODEL_UNAVAILABLE_ERROR_CODE') return CODEX_MODEL_UNAVAILABLE_ERROR_CODE;
+    // The per-turn receipt Map is worker-module state; an extracted function
+    // gets one stable map per harness scope (tests may seed it beforehand).
+    if (key === 'modelRemovalReceipts') {
+      const scopeRecord = scope as Record<string, unknown>;
+      if (!(scopeRecord.modelRemovalReceipts instanceof Map)) {
+        scopeRecord.modelRemovalReceipts = new Map();
+      }
+      return scopeRecord.modelRemovalReceipts;
+    }
     if (key === 'TurnSendLedger') return TurnSendLedger;
     if (key === 'frozenImReplyTurn') {
       if (!dependencies.has(key)) dependencies.set(key, loadWorkerFunction(key, scope));
