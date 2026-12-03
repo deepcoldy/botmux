@@ -25,6 +25,8 @@ import {
 } from '../services/claude-transcript.js';
 import { __resetCodexCompactionCountForTest, readCodexCompactionCount } from '../services/codex-compaction-count.js';
 import { readAntigravityTokenUsage } from '../services/antigravity-usage.js';
+import { antigravitySessionStateDir } from '../services/antigravity-acp-state.js';
+import { persistedScratchMappings, scratchViewPath } from '../services/scratch-host-view.js';
 import { readZcodeUsage } from '../services/zcode-usage.js';
 import { readZcodeSessionMarker, zcodeSessionDbPath } from '../services/zcode-session.js';
 import { readMinimaxUsage } from '../services/minimax-usage.js';
@@ -1551,7 +1553,11 @@ function readSessionUsage(q: SessionTokenUsageQuery): UsageReadResult | null {
   }
   if (q.cliId === 'antigravity') {
     if (!q.cliSessionId) return null;
-    return readAntigravityTokenUsage(q.cliSessionId) as UsageReadResult | null;
+    const mappings = persistedScratchMappings(config.session.dataDir, q.sessionId);
+    const view = (path: string) => scratchViewPath(mappings, path);
+    return readAntigravityTokenUsage(q.cliSessionId, {
+      conversationsDir: view(join(antigravitySessionStateDir(q.sessionId, undefined, view), 'conversations')),
+    }) as UsageReadResult | null;
   }
   const resolved = resolveSessionTranscriptPath(q);
   if (!resolved || !existsSync(resolved.path)) return null;

@@ -1253,6 +1253,7 @@ export const messages: Record<string, string> = {
   'card.config.p2p.chat': '💬 chat（连续单聊会话，默认）',
   'card.config.p2p.group': '👥 group（每条 DM 自动建专属会话群）',
   'config.label.disableStreamingCard': '关闭实时卡片',
+  'config.label.streamingCardAutoTitle': '实时卡片使用自动总结标题',
   'config.label.pinStreamingCard': '置顶实时卡片',
   'config.label.usageDisplay': '用量显示位置',
   'config.label.showUsageQuota': '显示账号额度（5h / 7d）',

@@ -1256,6 +1256,7 @@ export const messages: Record<string, string> = {
   'card.config.p2p.chat': '💬 chat (continuous session, default)',
   'card.config.p2p.group': '👥 group (a dedicated session group per DM)',
   'config.label.disableStreamingCard': 'Disable live card',
+  'config.label.streamingCardAutoTitle': 'Use auto-summarized live card title',
   'config.label.pinStreamingCard': 'Pin live card',
   'config.label.usageDisplay': 'Usage display',
   'config.label.showUsageQuota': 'Show account quota (5h / 7d)',
