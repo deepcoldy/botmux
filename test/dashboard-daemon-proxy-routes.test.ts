@@ -90,6 +90,7 @@ const EXPECTED: ReadonlyArray<readonly [ProxyMethod, string, string, string]> = 
   ['PUT', '/api/bots/cli_a/blocked-users', '/api/blocked-users', 'raw'],
   ['POST', '/api/bots/cli_a/grants/chat', '/api/grants/chat', 'raw'],
   ['PUT', '/api/bots/cli_a/chat-group-grant', '/api/chat-group-grant', 'raw'],
+  ['PUT', '/api/bots/cli_a/execution-concurrency', '/api/bot-execution-concurrency', 'raw'],
 ];
 
 /** 把 path 正则里的捕获组换成示例值，得到能命中它的 pathname。 */

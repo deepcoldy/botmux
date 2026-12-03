@@ -210,7 +210,22 @@ type RunNodeInternalDeps = Required<Pick<EphemeralPoolDeps, 'factory' | 'workerP
   Pick<EphemeralPoolDeps, 'resolveLarkAppSecret' | 'resolveBot' | 'executionCapacity'>;
 
 async function runNodeWithCapacity(req: RunNodeRequest, deps: RunNodeInternalDeps): Promise<RunNodeResult> {
-  if (!req.executionCapacityGrant && !v3ExecutionCapacityEnabled(req.botSnapshot.larkAppId)) return runNodeImpl(req, deps);
+  if (!req.executionCapacityGrant) {
+    // The capacity routing probe reads the global policy. An unreadable global
+    // config (e.g. the default ~/.botmux path is a regular file or an
+    // unsearchable directory) must not replace the node bot's own strict config
+    // resolution error contract: runNodeImpl resolves the live bot config and
+    // fails before spawn with the bot-id/unreadable rejection pinned by
+    // workflow-v3-ephemeral-pool. Capacity is default-off here; a probe failure
+    // routes to the legacy path, whose own strict read still gates the spawn.
+    let capacityEnabled = false;
+    try {
+      capacityEnabled = v3ExecutionCapacityEnabled(req.botSnapshot.larkAppId);
+    } catch {
+      capacityEnabled = false;
+    }
+    if (!capacityEnabled) return runNodeImpl(req, deps);
+  }
   // This pool cannot publish a workflow verdict: final_output/outer close does
   // not validate the manifest or durably quarantine an UNKNOWN input. Refuse
   // direct enabled calls BEFORE creating a subject, quota token or worker.
