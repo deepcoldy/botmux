@@ -60,7 +60,9 @@ function restoredReplacement(shape: Shape) {
   const hostEnv: any = { sessionController: controller, contractWorker: worker, ds, sameWorker, isCodexAppCliId,
     logger: { warn: vi.fn(), debug: vi.fn() }, t: 'release', handleLegacyWorkerMessage: vi.fn(),
     managedAuxUiSuppressed: () => true, ownsWorkerSession: () => true, isSessionTransferring: () => false,
-    finalizeCotMessage: vi.fn(), cb: {}, reportUndeliveredFinal: vi.fn() };
+    finalizeCotMessage: vi.fn(), cb: {}, reportUndeliveredFinal: vi.fn(),
+    settleHistoricalTurnDisplay: vi.fn(async () => {}),
+    settleCurrentTurnDisplay: vi.fn(async () => ({})) };
   const wait = new RestoredObserverGrantWait();
   const workerEnv: any = { workerSessionEventScope: scope, restoredObserverGrantWait: wait, flushPending: vi.fn() };
   const stamp = loadWorkerFunction<any>('sessionEventMetadata', workerEnv);

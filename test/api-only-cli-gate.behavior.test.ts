@@ -146,7 +146,9 @@ d('root-dispatch transport gate — behavioral, tamper-resistant (built CLI)', (
       expect(code, `${cmd} headless exit`).toBe(2);
       expect(out, `${cmd} headless msg`).toMatch(/unavailable|no Feishu|headless automation session|HTTP control-API/);
     }
-  }, 60_000);
+    // Same 14-subprocess cumulative budget as the honest-env loop above
+    // (union of this branch's 120s ceiling and #4375's 60s pool fix).
+  }, 120_000);
 
   it('TAMPERED env (env -u all BOTMUX_*) with a --session-id target: still refused', () => {
     // Env-tamper resistance. Two anchors survive `env -u BOTMUX_*`:

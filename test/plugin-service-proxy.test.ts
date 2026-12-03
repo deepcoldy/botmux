@@ -165,6 +165,7 @@ describe('Dashboard authenticated plugin service proxy (/api/plugins/:id/service
       demo: makePlugin('demo', true, {
         cardActions: { schemaVersion: 1, endpoint: '/cb/cards', actions: ['demo.ok'] },
         commands: { schemaVersion: 1, endpoint: '/cb/commands', commands: [{ name: '/demo-cmd' }] },
+        substituteIntent: { schemaVersion: 1, endpoint: '/cb/classify' },
       }),
     };
 
@@ -227,7 +228,7 @@ describe('Dashboard authenticated plugin service proxy (/api/plugins/:id/service
     expect(recorded).toHaveLength(0);
   });
 
-  it('blocks confused-deputy calls to reserved internal host-callback endpoints (/botmux/*, cardActions, commands) with 403', async () => {
+  it('blocks calls to internal host callback endpoints with 403', async () => {
     const { frontPort, csrfToken, recorded } = await startFixture();
 
     for (const blockedPath of [
@@ -238,6 +239,7 @@ describe('Dashboard authenticated plugin service proxy (/api/plugins/:id/service
       '/api/plugins/demo/service/CB/CARDS/',
       '/api/plugins/demo/service/cb/cards/sub',
       '/api/plugins/demo/service/cb/%63ommands',
+      '/api/plugins/demo/service/CB/%63lassify',
     ]) {
       const res = await sendHttp(frontPort, {
         method: 'POST',

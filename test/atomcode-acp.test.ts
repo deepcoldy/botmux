@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -1212,5 +1212,131 @@ describe('AtomcodeAcpSession persistent lifecycle', () => {
     });
     await lateCloseSession.runTurn({ content: 'close-check', onUserInput: async () => ({}) }, new AbortController().signal);
     expect(lateCloseRuntimes).toEqual([{ model: 'demo-default' }]);
+  });
+
+  it('hot-switches effort and model live on a warm connection, persists across idle-release resume, rolls back failed pairs, and queues busy effort', async () => {
+    const f = createFixture();
+    const runtimes: unknown[] = [];
+    const efforts: unknown[] = [];
+    const session = new AtomcodeAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      model: 'demo-default',
+      effort: 'high',
+      permission: 'full',
+      idleTimeoutMs: 60_000,
+      onRuntime: r => runtimes.push(r),
+      onReasoningEffort: e => efforts.push(e),
+    });
+    try {
+      // Cold idle invalid effort rejected cleanly before Turn 1.
+      expect(await session.updateRuntimeConfig({ effort: 'low' }))
+        .toEqual({ status: 'invalid', choices: ['high', 'max'] });
+
+      // Turn 1 opens warm connection with demo-default + high.
+      await session.runTurn({ content: 'turn-1', onUserInput: async () => ({}) }, new AbortController().signal);
+      const pidAfterTurn1 = f.readLog().find((entry: any) => entry.pid)?.pid;
+      expect(runtimes.at(-1)).toEqual({ model: 'demo-default', reasoningEffort: 'high' });
+
+      // Warm idle effort switch -> applies immediately via session/set_config_option without spawning a new process.
+      expect(await session.updateRuntimeConfig({ effort: 'max' }))
+        .toEqual({ status: 'future_only', reason: 'cli_next_turn' });
+      expect(runtimes.at(-1)).toEqual({ model: 'demo-default', reasoningEffort: 'max' });
+      expect(efforts.at(-1)).toBe('max');
+
+      // Warm idle invalid effort leaves warm connection healthy.
+      expect(await session.updateRuntimeConfig({ effort: 'xhigh' }))
+        .toEqual({ status: 'invalid', choices: ['high', 'max'] });
+
+      // Warm idle paired model + invalid effort rolls back model to demo-default.
+      expect(await session.updateRuntimeConfig({ model: 'codingplan/glm-5', effort: 'low' }))
+        .toEqual({ status: 'invalid', choices: ['high', 'max'] });
+      expect(runtimes.at(-1)).toEqual({ model: 'demo-default', reasoningEffort: 'max' });
+
+      // Warm idle model + effort switch succeeds live.
+      expect(await session.updateRuntimeConfig({ model: 'codingplan/glm-5', effort: 'high' }))
+        .toEqual({ status: 'applied' });
+      expect(runtimes.at(-1)).toEqual({ model: 'codingplan/glm-5', reasoningEffort: 'high' });
+
+      // Turn 2 reuses the exact same warm ACP child (no respawn!).
+      await session.runTurn({ content: 'turn-2', onUserInput: async () => ({}) }, new AbortController().signal);
+      const spawnPids = [...new Set(f.readLog().filter((entry: any) => entry.pid).map((entry: any) => entry.pid))];
+      expect(spawnPids).toEqual([pidAfterTurn1]);
+
+      // Busy turn: effort update queues for next turn without interrupting; model switch returns unavailable.
+      const releasePath = join(f.root, 'release-busy');
+      const busyTurn = session.runTurn({
+        content: `wait-file:${releasePath}`,
+        onUserInput: async () => ({}),
+      }, new AbortController().signal);
+      await new Promise(r => setTimeout(r, 80));
+      expect(await session.updateRuntimeConfig({ model: 'demo-default' })).toEqual({ status: 'unavailable' });
+      expect(await session.updateRuntimeConfig({ effort: 'max' }))
+        .toEqual({ status: 'future_only', reason: 'cli_next_turn' });
+      writeFileSync(releasePath, 'go\n');
+      await busyTurn;
+
+      // Turn 4 applies the queued 'max' before session/prompt on the same warm child.
+      await session.runTurn({ content: 'turn-4', onUserInput: async () => ({}) }, new AbortController().signal);
+      expect(runtimes.at(-1)).toEqual({ model: 'codingplan/glm-5', reasoningEffort: 'max' });
+    } finally {
+      await session.close(true);
+    }
+
+    // Idle release + resume: a fresh session with idleTimeoutMs=0 verifies hot-switched desiredModel/desiredEffort survive reconnect.
+    const f2 = createFixture();
+    const s2Runtimes: unknown[] = [];
+    const s2 = new AtomcodeAcpSession({
+      executable: f2.bin,
+      cwd: f2.root,
+      env: { ...f2.env, ATOMCODE_HOME: join(f2.root, 'home') },
+      model: 'demo-default',
+      effort: 'high',
+      permission: 'full',
+      idleTimeoutMs: 0,
+      onRuntime: r => s2Runtimes.push(r),
+    });
+    try {
+      mkdirSync(join(f2.root, 'home'), { recursive: true });
+      writeFileSync(join(f2.root, 'home', 'config.toml'), '[models."codingplan/glm-5"]\nmodel = "glm-5"\n[models.demo-default]\nmodel = "demo"\n');
+      await s2.runTurn({ content: 's2-t1', onUserInput: async () => ({}) }, new AbortController().signal);
+      expect(s2Runtimes.at(-1)).toEqual({ model: 'demo-default', reasoningEffort: 'high' });
+
+      // After idleTimeoutMs=0 closed the ACP child, cold update validates config.toml & persists to next open().
+      expect(await s2.updateRuntimeConfig({ model: 'codingplan/glm-5', effort: 'max' }))
+        .toEqual({ status: 'future_only', reason: 'cli_next_turn' });
+      await s2.runTurn({ content: 's2-t2', onUserInput: async () => ({}) }, new AbortController().signal);
+      expect(s2Runtimes.at(-1)).toEqual({ model: 'codingplan/glm-5', reasoningEffort: 'max' });
+    } finally {
+      await s2.close(true);
+    }
+
+    // Category-fallback option IDs (custom_model_id / custom_effort_id) are sent on the wire instead of literals.
+    const cat = createFixture({ ATOMCODE_ACP_SCENARIO: 'category-fallback' });
+    const catRuntimes: unknown[] = [];
+    const catSession = new AtomcodeAcpSession({
+      executable: cat.bin,
+      cwd: cat.root,
+      env: cat.env,
+      model: 'codingplan/glm-5',
+      effort: 'high',
+      permission: 'full',
+      idleTimeoutMs: 60_000,
+      onRuntime: r => catRuntimes.push(r),
+    });
+    try {
+      await catSession.runTurn({ content: 'cat-t1', onUserInput: async () => ({}) }, new AbortController().signal);
+      expect(await catSession.updateRuntimeConfig({ effort: 'max' }))
+        .toEqual({ status: 'future_only', reason: 'cli_next_turn' });
+      const setCalls = cat.readLog()
+        .map((entry: any) => entry.message)
+        .filter((msg: any) => msg?.method === 'session/set_config_option');
+      expect(setCalls.some((msg: any) => msg.params?.configId === 'custom_model_id' && msg.params?.value === 'codingplan/glm-5')).toBe(true);
+      expect(setCalls.some((msg: any) => msg.params?.configId === 'custom_effort_id' && msg.params?.value === 'max')).toBe(true);
+      expect(catRuntimes.at(-1)).toEqual({ model: 'codingplan/glm-5', reasoningEffort: 'max' });
+    } finally {
+      await catSession.close(true);
+    }
   });
 });

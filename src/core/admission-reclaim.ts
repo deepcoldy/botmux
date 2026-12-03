@@ -30,49 +30,77 @@ export type MarginalAdmissionRetryOutcome =
   | { result: 'allowed'; decision: WorkerAdmissionDecision; reclaimed: number }
   | { result: 'still_blocked'; decision: WorkerAdmissionDecision; reclaimed: number };
 
+interface MarginalAdmissionReclaimScope {
+  /** Live view. New waiters can join while the mutation gate or a victim yields. */
+  excludedSessionIds: ReadonlySet<string>;
+  hasCurrentWaiter: () => boolean;
+}
+
+interface MarginalAdmissionWaiter {
+  sessionId: string;
+  isCurrent: () => boolean;
+}
+
 export interface MarginalAdmissionRetryDeps {
   /** Re-read host/cgroup pressure and re-evaluate admission after the wait. */
   readAdmission: () => WorkerAdmissionDecision;
   /** Suspend eligible idle workers (already gated by the caller). */
-  reclaim: () => Promise<IdleWorkerSweepResult[]> | IdleWorkerSweepResult[];
+  reclaim: (scope: MarginalAdmissionReclaimScope) => Promise<IdleWorkerSweepResult[]> | IdleWorkerSweepResult[];
   /** Injectable sleep for tests; production uses the unref'd, BOTMUX_TIME_SCALE-aware wait. */
   sleep?: (ms: number) => Promise<void>;
   /** Defaults to {@link MARGINAL_ADMISSION_RETRY_DELAY_MS}. */
   delayMs?: number;
 }
 
-/**
- * Reclaim → sleep → re-check, exactly once. Returns the fresh decision plus how
- * many idle sessions were suspended, so the caller can either proceed with the
- * fork or reject with a message that names the reclamation attempt.
- */
-export async function runMarginalAdmissionRetry(
-  deps: MarginalAdmissionRetryDeps,
-): Promise<MarginalAdmissionRetryOutcome> {
-  const suspended = await deps.reclaim();
-  await (deps.sleep ?? unrefDelay)(deps.delayMs ?? MARGINAL_ADMISSION_RETRY_DELAY_MS);
-  const decision = deps.readAdmission();
-  return decision.allowed
-    ? { result: 'allowed', decision, reclaimed: suspended.length }
-    : { result: 'still_blocked', decision, reclaimed: suspended.length };
+interface MarginalAdmissionEpisode {
+  addWaiter: (waiter: MarginalAdmissionWaiter) => void;
+  finished: Promise<number>;
 }
 
 /**
- * Coalesce concurrent marginal rejections for the same key: two forks racing
- * into the marginal band for the same session share ONE reclaim + wait +
- * re-check instead of each suspending workers and racing their re-forks. Each
- * caller still receives the outcome and re-enters its own fork afterwards.
+ * One reclaim and page-return wait per bot under a concurrent marginal burst.
+ * Only that resource recovery is shared. Each waiter checks admission anew and
+ * retains responsibility for its own input and runtime lifetime.
  */
-export function coalesceMarginalAdmissionRetry<K extends object>(
-  pending: WeakMap<K, Promise<MarginalAdmissionRetryOutcome>>,
-  key: K,
-  deps: MarginalAdmissionRetryDeps,
-): Promise<MarginalAdmissionRetryOutcome> {
-  const existing = pending.get(key);
-  if (existing) return existing;
-  const promise = runMarginalAdmissionRetry(deps).finally(() => {
-    if (pending.get(key) === promise) pending.delete(key);
-  });
-  pending.set(key, promise);
-  return promise;
+export class MarginalAdmissionRescue {
+  private readonly pending = new Map<string, MarginalAdmissionEpisode>();
+
+  retry(
+    appId: string,
+    waiter: MarginalAdmissionWaiter,
+    deps: MarginalAdmissionRetryDeps,
+  ): Promise<MarginalAdmissionRetryOutcome> {
+    const episode = this.pending.get(appId) ?? this.startEpisode(appId, deps);
+    episode.addWaiter(waiter);
+    return episode.finished.then(reclaimed => {
+      const decision = deps.readAdmission();
+      return decision.allowed
+        ? { result: 'allowed', decision, reclaimed }
+        : { result: 'still_blocked', decision, reclaimed };
+    });
+  }
+
+  private startEpisode(appId: string, deps: MarginalAdmissionRetryDeps): MarginalAdmissionEpisode {
+    const excludedSessionIds = new Set<string>();
+    const waiters: MarginalAdmissionWaiter[] = [];
+    let open = true;
+    const hasCurrentWaiter = () => open && waiters.some(waiter => waiter.isCurrent());
+    const episode: MarginalAdmissionEpisode = {
+      addWaiter(waiter) {
+        excludedSessionIds.add(waiter.sessionId);
+        waiters.push(waiter);
+      },
+      // Register this episode and its first waiter before starting a pass.
+      finished: Promise.resolve().then(async () => {
+        const suspended = hasCurrentWaiter() ? await deps.reclaim({ excludedSessionIds, hasCurrentWaiter }) : [];
+        await (deps.sleep ?? unrefDelay)(deps.delayMs ?? MARGINAL_ADMISSION_RETRY_DELAY_MS);
+        return suspended.length;
+      }).finally(() => {
+        open = false;
+        if (this.pending.get(appId) === episode) this.pending.delete(appId);
+      }),
+    };
+    this.pending.set(appId, episode);
+    return episode;
+  }
 }
