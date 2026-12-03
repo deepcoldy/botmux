@@ -19,6 +19,24 @@ export function dingtalkErrorText(code: string, tr: (key: string) => string): st
   return text === key ? tr('dingtalk.error.dingtalk_request_failed') : text;
 }
 
+/** Lifecycle failure reasons are a closed wire enum (DingtalkLifecycleReason
+ *  plus CLI parse/spawn fallbacks); translate the stable code instead of
+ *  rendering the backend's fixed Chinese sentence in every locale. */
+export function dingtalkFailureText(reason: string | undefined, tr: (key: string) => string): string {
+  const key = `dingtalk.failure.${reason ?? 'unknown'}`;
+  const text = tr(key);
+  return text === key ? tr('dingtalk.failure.unknown') : text;
+}
+
+/** Whitelisted runtime failure codes from the gateway record; unknown codes
+ *  stay visible as diagnostics rather than being silently dropped. */
+export function dingtalkRuntimeReasonText(reason: string | undefined, tr: (key: string) => string): string {
+  if (!reason) return '';
+  const key = `dingtalk.runtimeReason.${reason}`;
+  const text = tr(key);
+  return text === key ? reason : text;
+}
+
 /** Build a strict writable projection, never spread the read DTO back into PATCH. */
 export function dingtalkConfigPatch(config: DingtalkConfigViewDto, users: string): DingtalkConfigPatchDto {
   return {
@@ -154,8 +172,8 @@ export function DingtalkBotDefaultsCard({ connection, client = dingtalkStore }: 
           {row.operation ? <p role="status" data-dingtalk-operation={row.operation.state}>
             {tr(`dingtalk.action.${row.operation.action}`)} · {tr(`dingtalk.operation.${row.operation.state}`)}
           </p> : null}
-          {row.lastFailure ? <p role="alert">{tr('dingtalk.lastFailure')}: {row.lastFailure.message || row.lastFailure.reason}</p> : null}
-          {row.lastRuntimeReason ? <p>{tr('dingtalk.runtimeReason')}: {row.lastRuntimeReason}</p> : null}
+          {row.lastFailure ? <p role="alert">{tr('dingtalk.lastFailure')}: {dingtalkFailureText(row.lastFailure.reason, tr)}</p> : null}
+          {row.lastRuntimeReason ? <p>{tr('dingtalk.runtimeReason')}: {dingtalkRuntimeReasonText(row.lastRuntimeReason, tr)}</p> : null}
           {row.message ? <p>{row.message}</p> : null}
           {access.error ? <p role="alert">{dingtalkErrorText(access.error, tr)}</p> : null}
           <div className="actions">

@@ -7,7 +7,7 @@ import type {
 } from '../src/im/dingtalk/contract/dashboard-dto.js';
 import type { DingtalkApi } from '../src/dashboard/web/dingtalk-api.js';
 import { createDingtalkStore, dingtalkStore } from '../src/dashboard/web/dingtalk-store.js';
-import { DingtalkBotDefaultsCard, dingtalkConfigPatch, dingtalkErrorText } from '../src/dashboard/web/dingtalk-bot-defaults-card.js';
+import { DingtalkBotDefaultsCard, dingtalkConfigPatch, dingtalkErrorText, dingtalkFailureText, dingtalkRuntimeReasonText } from '../src/dashboard/web/dingtalk-bot-defaults-card.js';
 import { useDingtalkConnections } from '../src/dashboard/web/dingtalk-connections-section.js';
 import { DashboardRequestError } from '../src/dashboard/web/dashboard-api.js';
 import { BotDefaultsCard, BotDefaultsPage } from '../src/dashboard/web/bot-defaults-page.js';
@@ -334,5 +334,50 @@ describe('DingTalk overview and page integration', () => {
         expect(text).toMatch(locale === 'zh' ? /不要.*重试|勿.*重试/ : /do not retry/i);
       }
     }
+  });
+
+  it('localizes every lifecycle failure reason and runtime code in both locales', () => {
+    const failureReasons = ['not_found', 'unmanaged_instance', 'fleet_down', 'stop_unconfirmed',
+      'start_unconfirmed', 'unconfirmed', 'cli_failed', 'cli_output_invalid', 'cli_unavailable'];
+    const runtimeReasons = ['configuration_or_state_unavailable', 'runtime_failed', 'drain_unconfirmed',
+      'core_stop_unconfirmed'];
+    for (const locale of ['zh', 'en'] as const) {
+      const tr = createDashboardTranslator(locale);
+      for (const reason of failureReasons) {
+        const text = dingtalkFailureText(reason, tr);
+        expect(text).toBe(tr(`dingtalk.failure.${reason}`));
+        expect(text).not.toContain('dingtalk.failure.');
+      }
+      expect(dingtalkFailureText('future_reason_code', tr)).toBe(tr('dingtalk.failure.unknown'));
+      for (const reason of runtimeReasons) {
+        expect(dingtalkRuntimeReasonText(reason, tr)).toBe(tr(`dingtalk.runtimeReason.${reason}`));
+      }
+      expect(dingtalkRuntimeReasonText('some_future_runtime_code', tr)).toBe('some_future_runtime_code');
+      if (locale === 'en') {
+        for (const reason of failureReasons) {
+          expect(/[一-鿿]/.test(dingtalkFailureText(reason, tr))).toBe(false);
+        }
+        expect(/[一-鿿]/.test(dingtalkRuntimeReasonText('runtime_failed', tr))).toBe(false);
+      } else {
+        expect(dingtalkFailureText('fleet_down', tr)).toContain('Fleet');
+      }
+    }
+  });
+
+  it('renders the translated failure reason instead of the backend fixed Chinese message', async () => {
+    const backendMessage = '生命周期操作未确认，请检查宿主日志。';
+    const connection: DingtalkConnectionDto = {
+      ...row,
+      lastFailure: { action: 'restart', reason: 'fleet_down', message: backendMessage, at: 1 },
+      lastRuntimeReason: 'configuration_or_state_unavailable',
+    };
+    const { page } = await mountCard(
+      transport({ list: async () => ({ connections: [connection] }) }), connection,
+    );
+    const tr = createDashboardTranslator('zh');
+    const alertTree = JSON.stringify(page.root.findAllByProps({ role: 'alert' }).map(node => node.children));
+    expect(alertTree).toContain(tr('dingtalk.failure.fleet_down'));
+    expect(alertTree).not.toContain(backendMessage);
+    expect(JSON.stringify(page.toJSON())).toContain(tr('dingtalk.runtimeReason.configuration_or_state_unavailable'));
   });
 });
