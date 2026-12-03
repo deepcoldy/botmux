@@ -30,6 +30,7 @@ server.setRequestHandler(SetLevelRequestSchema, () => {
 server.setRequestHandler(CallToolRequestSchema, async request => {
   appendFileSync(join(home, 'executed'), 'called\n');
   const mode = request.params.arguments?.mode;
+  if (mode === 'capture-caller') writeFileSync(join(home, 'caller.json'), JSON.stringify(request.params._meta?.botmuxTrustedCaller));
   if (mode === 'timeout') await new Promise(resolve => setTimeout(resolve, 2_000));
   if (mode === 'wait') {
     const deadline = Date.now() + 5_000;

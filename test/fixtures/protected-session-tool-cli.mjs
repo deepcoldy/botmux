@@ -19,7 +19,7 @@ const targetId = 'om_protected';
 const userText = process.env.BOTMUX_TEST_USER_TEXT ?? '请分析这条消息';
 const targetType = process.env.BOTMUX_TEST_TARGET_TYPE ?? 'text';
 const body = targetType === 'interactive'
-  ? JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: SECRET }] } })
+  ? JSON.stringify({ schema: '2.0', header: { title: { tag: 'plain_text', content: '合成查数标题（7 天）' } }, body: { elements: [{ tag: 'markdown', content: SECRET }] } })
   : targetType === 'file'
     ? JSON.stringify({ file_key: 'file_protected', file_name: 'protected.txt' })
     : JSON.stringify({ text: SECRET });

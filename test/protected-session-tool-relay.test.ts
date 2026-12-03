@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { once } from 'node:events';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -55,7 +55,7 @@ beforeEach(() => {
     ownerOpenId: 'ou_requester', protectedResults: true } });
   const store = new ProtectedResultStore(dataDir);
   for (const [deliveryId, messageId] of [['delivery_target', 'om_protected'], ['delivery_other', 'om_other']] as const) {
-    const context: ProtectedResultContext = { appId: APP, pluginId: 'data-mcp', sessionId: SID,
+    const context: ProtectedResultContext = { appId: APP, pluginId: 'report-plugin', sessionId: SID,
       turnId: TURN, ownerUnionId: 'on_requester', chatId: CHAT };
     store.begin(context, deliveryId, 'a'.repeat(64));
     store.update(context, deliveryId, { message: { messageId, kind: 'primary' }, resource: 'file_protected' });
@@ -145,6 +145,23 @@ async function runInsideRealBwrap(args: string[], options: { targetType?: string
 }
 
 describe('protected host relay through the real session-tool CLI', () => {
+  it('projects a Data MCP result header through the real quoted CLI even with an analysis grant', async () => {
+    rmSync(join(dataDir, 'protected-results-v1'), { recursive: true, force: true });
+    const store = new ProtectedResultStore(dataDir);
+    const context: ProtectedResultContext = { appId: APP, pluginId: 'data-mcp', sessionId: SID,
+      turnId: TURN, ownerUnionId: 'on_author_a', chatId: CHAT };
+    store.begin(context, 'title_delivery', 'a'.repeat(64));
+    store.update(context, 'title_delivery', { message: { messageId: 'om_protected', kind: 'primary' }, resource: 'file_protected' });
+    store.update(context, 'title_delivery', { status: 'delivered' });
+    const result = completed(await run({ tool: 'quoted', messageId: 'om_protected', raw: true, download: true }, { targetType: 'interactive' }));
+    expect(result.exitCode, result.stderr).toBe(0);
+    expect(result.stdout).toContain('合成查数标题（7 天）');
+    expect(result.stdout).not.toContain(SECRET);
+    expect(result.stdout).not.toContain('cardJson');
+    expect(`${result.stdout}${result.stderr}`).not.toContain('/resources/file_protected');
+    expect(result.attachments).toBeUndefined();
+  });
+
   it('releases only the explicitly quoted original while another protected result stays masked', async () => {
     const exact = completed(await run({ tool: 'quoted', messageId: 'om_protected', download: false }));
     expect(exact.exitCode, exact.stderr).toBe(0);

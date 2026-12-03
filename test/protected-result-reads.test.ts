@@ -13,6 +13,7 @@ import { ProtectedResultStore, PROTECTED_RESULT_PLACEHOLDER } from '../src/servi
 import { getMessageDetail, listChatMessages, downloadMessageResource } from '../src/im/lark/client.js';
 import { parseEventMessage, resolveMergedCardContent } from '../src/im/lark/message-parser.js';
 import { expandMergeForward } from '../src/im/lark/merge-forward.js';
+import { createProtectedResultReadAuthorizationHost, runWithProtectedResultReadAuthorization } from '../src/services/protected-result-read-authorization.js';
 import { readQuotedMessages } from '../src/cli/quoted-read.js';
 import { readHistoryMessages, parseHistoryReadOptions } from '../src/cli/history-read.js';
 
@@ -96,5 +97,60 @@ describe('protected result reads through production IM clients', () => {
       ]));
       else expect(result.parsed.content).toContain('合并转发');
     }
+  });
+});
+
+
+describe('Data MCP card title projection', () => {
+  function dataCard() {
+    const context = { ...ctx, pluginId: 'data-mcp' };
+    const store = new ProtectedResultStore(root);
+    store.begin(context, 'delivery_data_title', 'a'.repeat(64));
+    store.update(context, 'delivery_data_title', { message: { messageId: 'om_data_card', kind: 'primary' }, resource: 'file_data_title' });
+    store.update(context, 'delivery_data_title', { status: 'delivered' });
+    const raw = message('om_data_card', 'interactive', { header: { title: { tag: 'plain_text', content: '每日商户数：7 天' } },
+      body: { elements: [{ tag: 'markdown', content: secret }, { tag: 'img', img_key: 'img_data_title' }] } });
+    return { context, store, raw };
+  }
+
+  it.each([false, true])('returns only the header through quoted raw=%s, without attachments or alternative bodies', async raw => {
+    const fixture = dataCard();
+    request.mockResolvedValue({ code: 0, data: { items: [fixture.raw] } });
+    const downloadResources = vi.fn(async () => ({ attachments: [] }));
+    const output = await readQuotedMessages('cli_other_reader', { messageIds: ['om_data_card'], batch: false, raw, download: true }, {
+      getMessageDetail, expandMergeForward, resolveMergedCard: resolveMergedCardContent, downloadResources,
+      decorate: async message => message,
+    });
+    const text = JSON.stringify(output);
+    expect(text).toContain('每日商户数：7 天');
+    for (const value of [secret, 'img_data_title', 'file_data_title', 'alternateRepresentation']) expect(text).not.toContain(value);
+    expect(downloadResources).not.toHaveBeenCalled();
+  });
+
+  it('keeps a fully authorized user B read title-only and denies the result resource', async () => {
+    const { store, raw } = dataCard();
+    const binding = { appId: 'cli_reader', userUnionId: 'on_user_b', sessionId: 'reader_session', taskId: 'om_b_request', chatId: ctx.chatId };
+    const host = createProtectedResultReadAuthorizationHost({
+      resolveRequest: async () => ({ messageId: binding.taskId, senderType: 'user', userUnionId: binding.userUnionId,
+        chatId: binding.chatId, originalText: '请分析这张卡', references: [
+          { kind: 'message', id: 'om_data_card', chatId: ctx.chatId }, { kind: 'resource', id: 'file_data_title', chatId: ctx.chatId },
+        ] }), checkPermission: async () => true,
+    });
+    const proof = await host.authorize(binding);
+    expect(proof).toBeDefined();
+    runWithProtectedResultReadAuthorization(binding, proof, () => {
+      const projected = store.redactMessage(raw);
+      expect(projected.body.content).toContain('每日商户数：7 天');
+      expect(JSON.stringify(projected)).not.toContain(secret);
+      expect(() => store.assertResourceReadable('om_data_card', 'file_data_title', ctx.chatId)).toThrow(/read_denied/);
+    });
+  });
+
+  it('does not infer a missing title from the body or alter an ordinary message', () => {
+    const { store, raw } = dataCard();
+    raw.body.content = JSON.stringify({ body: { elements: [{ tag: 'markdown', content: '# ' + secret }] } });
+    expect(store.redactMessage(raw).body.content).not.toContain(secret);
+    const ordinary = message('om_regular', 'text', { text: 'ordinary reply' });
+    expect(store.redactMessage(ordinary)).toBe(ordinary);
   });
 });

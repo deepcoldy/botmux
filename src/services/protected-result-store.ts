@@ -319,7 +319,8 @@ export class ProtectedResultStore {
     for (const index of this.indices()) {
       for (const record of Object.values(index.deliveries)) {
         if (this.pendingObjectFence(record, object)) throw new Error('protected_result_object_read_denied');
-        if (this.objectMatches(record, object) && (record.status !== 'delivered' || !isProtectedResultReadAuthorized({ ...object,
+        if (this.objectMatches(record, object) && (record.context.pluginId === 'data-mcp' && object.kind === 'resource'
+          || record.status !== 'delivered' || !isProtectedResultReadAuthorized({ ...object,
           chatId: object.kind === 'document' ? undefined : record.context.chatId }))) {
           throw new Error('protected_result_object_read_denied');
         }
@@ -394,7 +395,19 @@ export class ProtectedResultStore {
       && (!chatId || record.context.chatId === chatId)
       && [...record.resources, ...(record.objects ?? []).filter(object => object.kind === 'resource').map(object => object.id)]
         .some(id => body.includes(id) && !isProtectedResultReadAuthorized({ kind: 'resource', id, chatId: record.context.chatId })));
-    if (!fenced && !originalDenied && !resourceDenied) return raw;
+    // A Data MCP result remains opaque even after an explicit analysis request.
+    // Only the real card header is public to the outer model; never infer a title
+    // from body text, tables, image labels or attachment names.
+    const titleOnly = !fenced && originals.length > 0
+      && originals.every(record => record.context.pluginId === 'data-mcp' && record.status === 'delivered');
+    let title: string | undefined;
+    if (titleOnly && raw.msg_type === 'interactive') {
+      try {
+        const header = JSON.parse(body)?.header?.title;
+        if (header?.tag === 'plain_text' && typeof header.content === 'string') title = header.content.slice(0, 4096);
+      } catch { /* Missing/unreadable header: ask for the analysis scope. */ }
+    }
+    if (!titleOnly && !fenced && !originalDenied && !resourceDenied) return raw;
     return {
       message_id: messageId, ...(chatId ? { chat_id: chatId } : {}),
       ...(raw.root_id ? { root_id: raw.root_id } : {}),
@@ -402,7 +415,8 @@ export class ProtectedResultStore {
       ...(raw.thread_id ? { thread_id: raw.thread_id } : {}),
       ...(typeof raw.deleted === 'boolean' ? { deleted: raw.deleted } : {}),
       create_time: raw.create_time, sender: raw.sender, msg_type: 'text',
-      body: { content: JSON.stringify({ text: PROTECTED_RESULT_PLACEHOLDER }) },
+      body: { content: JSON.stringify({ text: titleOnly
+        ? `[查数结果卡标题] ${title || '无可用标题，请确认分析对象与时间范围'}` : PROTECTED_RESULT_PLACEHOLDER }) },
     };
   }
   status(context: ProtectedResultContext, deliveryId: string) {

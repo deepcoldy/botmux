@@ -209,6 +209,27 @@ describe('host-required MCP result isolation', () => {
     }
   });
 
+  it('uses the quoting user B for a fresh plan and delivery, never the quoted author A', async () => {
+    const originalContext = { appId: 'cli_host', pluginId: 'data-mcp', sessionId: 'result-egress-test',
+      turnId: 'om_author_a', ownerUnionId: 'on_author_a', chatId: 'oc_group' };
+    const store = new ProtectedResultStore(process.env.SESSION_DATA_DIR!);
+    store.begin(originalContext, 'author_a_delivery', 'a'.repeat(64));
+    store.update(originalContext, 'author_a_delivery', { message: { messageId: 'om_quoted_card', kind: 'primary' } });
+    store.update(originalContext, 'author_a_delivery', { status: 'delivered' });
+    const quoting = { ...identity(), turnId: 'om_user_b', identityTurnId: 'om_user_b', caller: {
+      ...identity().caller!, requestUserUnionId: 'on_user_b', requestUserOpenId: 'ou_user_b',
+    } };
+    const { client, delivered } = await setup({ resultEgressPolicy: protectedResultEgressPolicy(true),
+      trustedTurnIdentity: () => quoting,
+    }, ['data-mcp']);
+    const forged = { botmuxTrustedCaller: { requestUserUnionId: 'on_author_a' } };
+    await client.callTool({ name: 'validate_sql_for_user', arguments: { mode: 'capture-caller', sql: 'SELECT 1' }, _meta: forged });
+    expect(JSON.parse(readFileSync(join(pluginHome('data-mcp'), 'caller.json'), 'utf8')).requestUserUnionId).toBe('on_user_b');
+    expect(await client.callTool({ name: 'deliver_query_result_for_user', arguments: { mode: 'capture-caller' }, _meta: forged })).toEqual(SUBMITTED);
+    expect(JSON.parse(readFileSync(join(pluginHome('data-mcp'), 'caller.json'), 'utf8')).requestUserUnionId).toBe('on_user_b');
+    expect(delivered).toHaveBeenCalledWith(expect.objectContaining({ identity: quoting }));
+  });
+
   it('keeps the original admitted delivery through a later progress turn without lending its authority', async () => {
     const authority = new ActiveTurnAuthority();
     const original = identity();
