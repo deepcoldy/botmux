@@ -732,14 +732,15 @@ jobs:
         run: bun run test:bun -- --files-from "$RUNNER_TEMP/bun-target-files.txt"
       - name: Bun tests (shard ${{ matrix.shard }}/3)
         if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'targeted' && steps.pr-gate.outputs.bun_mode != 'skip'
-        # Self-hosted slots have 8 exclusive cores. Match the Vitest worker cap
-        # at 6, leaving headroom for test-spawned tmux/bwrap/node children;
-        # GitHub-hosted runners retain the Bun runner's safe default of 4.
-        run: |
-          if [ "${RUNNER_ENVIRONMENT:-}" = "self-hosted" ]; then
-            export BOTMUX_BUN_TEST_CONCURRENCY=6
-          fi
-          bun run test:bun -- --shard=${{ matrix.shard }}/3 --timings-output=artifacts/bun-shard-${{ matrix.shard }}.json
+        # Keep the runner's default file concurrency (the formula clamps to 4 on
+        # the 8-core affinity slots). Raising it to 6 put the planner's
+        # heaviest first-wave integration files (Traex/Grok/AGY worker fixtures)
+        # six-at-a-time on one slot; run 47111895453 lost 7 heavy files across
+        # shards 1/2 to fixture/hook timeouts, while the same code at 4
+        # concurrency passed them (master run 47101747801, same slot). The 3-way
+        # duration split is the 55-minute timeout fix; do not re-add a pool cap
+        # without re-running the full sharded suite under load.
+        run: bun run test:bun -- --shard=${{ matrix.shard }}/3 --timings-output=artifacts/bun-shard-${{ matrix.shard }}.json
       - name: Upload Bun file timings (including partial failures)
         if: ${{ always() && steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'targeted' && steps.pr-gate.outputs.bun_mode != 'skip' }}
         uses: actions/upload-artifact@v4

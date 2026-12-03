@@ -747,7 +747,7 @@ describe.skipIf(process.platform !== 'linux')('ci.yml Vitest shard worker cap on
   });
 });
 
-describe.skipIf(process.platform !== 'linux')('ci.yml Bun shard concurrency on self-hosted runners', () => {
+describe.skipIf(process.platform !== 'linux')('ci.yml Bun shard step keeps the runner default concurrency', () => {
   interface CiStep {
     name?: string;
     run?: string;
@@ -759,9 +759,15 @@ describe.skipIf(process.platform !== 'linux')('ci.yml Bun shard concurrency on s
   const shardCount = Array.isArray(bunJob.strategy?.matrix?.shard) ? bunJob.strategy.matrix.shard.length : 0;
   const shardStep = bunJob.steps?.find(step => step.name?.startsWith('Bun tests (shard'));
 
-  it('exports BOTMUX_BUN_TEST_CONCURRENCY=6 only on the self-hosted pool', () => {
+  it('does not override BOTMUX_BUN_TEST_CONCURRENCY for any runner environment', () => {
     expect(shardStep?.run).toBeTruthy();
     expect(shardCount).toBe(3);
+    // The step must stay a single bun invocation. Re-adding a conditional
+    // export of BOTMUX_BUN_TEST_CONCURRENCY=6 recreates the first-wave
+    // contention that lost heavy Traex/Grok/AGY integration files in run
+    // 47111895453 (7 files across shards 1/2); the runner default (4 on the
+    // 8-core affinity slots) is the proven setting.
+    expect(shardStep!.run).not.toContain('BOTMUX_BUN_TEST_CONCURRENCY');
     const sandbox = makeTempDir('botmux-ci-bun-concurrency-');
     const fakeBin = join(sandbox, 'bin');
     mkdirSync(fakeBin);
@@ -804,16 +810,12 @@ describe.skipIf(process.platform !== 'linux')('ci.yml Bun shard concurrency on s
     };
 
     const expectedArgs = `run test:bun -- --shard=1/${shardCount} --timings-output=artifacts/bun-shard-1.json`;
-    const self = runProbe('self-hosted', 'self');
-    expect(self.args).toBe(expectedArgs);
-    expect(self.concurrency).toBe('6');
-
-    const hosted = runProbe('github-hosted', 'hosted');
-    expect(hosted.args).toBe(expectedArgs);
-    expect(hosted.concurrency).toBe('<unset>');
-
-    const unset = runProbe(undefined, 'unset');
-    expect(unset.args).toBe(expectedArgs);
-    expect(unset.concurrency).toBe('<unset>');
+    for (const [label, runnerEnv] of [['self', 'self-hosted'], ['hosted', 'github-hosted'], ['unset', undefined]] as const) {
+      const probed = runProbe(runnerEnv, label);
+      expect(probed.args).toBe(expectedArgs);
+      // No workflow-level override: the runner's own concurrency formula
+      // decides (default 4 on the self-hosted 8-core affinity slots).
+      expect(probed.concurrency).toBe('<unset>');
+    }
   });
 });
