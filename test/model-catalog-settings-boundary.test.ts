@@ -11,7 +11,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { buildModelChoicesResponse, createModelCatalog } from '../src/services/model-catalog.js';
+import { buildModelChoicesResponse, createModelCatalog, detectModelCatalog } from '../src/services/model-catalog.js';
 import { CLAUDE_STATIC_FALLBACK_MARKER, detectClaudeModels, readClaudeReplaceCatalogue, readClaudeSettingsSnapshot } from '../src/adapters/cli/claude-model-catalog.js';
 import { authorizeClaudeModelWrite, freshClaudeStrictModels } from '../src/services/claude-replace-policy.js';
 import { modelCatalogProbeContext } from '../src/dashboard/model-catalog-request.js';
@@ -325,38 +325,116 @@ describe('R24 authorizeClaudeModelWrite 原生 Claude 形态门控', () => {
   });
 });
 
-describe('R26 会话冻结形态与 Bot 不匹配时写侧探测根对齐宿主默认根', () => {
-  it('undefined botConfig 的真实 probe 上下文解析宿主根，freshClaudeStrictModels 读同一份 settings', () => {
+describe('R26/R27 无 Bot 冻结会话探测的配置根环境贯穿', () => {
+  function scrubRelayEnv() {
+    const saved = {
+      home: process.env.HOME,
+      claudeConfigDir: process.env.CLAUDE_CONFIG_DIR,
+      base: process.env.ANTHROPIC_BASE_URL,
+      token: process.env.ANTHROPIC_AUTH_TOKEN,
+      sandbox: process.env.BOTMUX_SANDBOX,
+    };
+    delete process.env.ANTHROPIC_BASE_URL;
+    delete process.env.ANTHROPIC_AUTH_TOKEN;
+    delete process.env.BOTMUX_SANDBOX;
+    return saved;
+  }
+  function restoreRelayEnv(saved: ReturnType<typeof scrubRelayEnv>) {
+    if (saved.home === undefined) delete process.env.HOME;
+    else process.env.HOME = saved.home;
+    if (saved.claudeConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = saved.claudeConfigDir;
+    if (saved.base !== undefined) process.env.ANTHROPIC_BASE_URL = saved.base;
+    else delete process.env.ANTHROPIC_BASE_URL;
+    if (saved.token !== undefined) process.env.ANTHROPIC_AUTH_TOKEN = saved.token;
+    else delete process.env.ANTHROPIC_AUTH_TOKEN;
+    if (saved.sandbox !== undefined) process.env.BOTMUX_SANDBOX = saved.sandbox;
+    else delete process.env.BOTMUX_SANDBOX;
+  }
+
+  it('undefined botConfig 的 probe 在无 CLAUDE_CONFIG_DIR 时读受控 HOME 下的宿主 settings（fence 稳健）', () => {
+    // Kimi R26 review 6163696342 阻断 2：本用例原先只改 HOME，fenced-run
+    // 环境里继承的 CLAUDE_CONFIG_DIR 会按 catalogRoots 优先级劫持根解析。
+    // 这里显式清掉 CCDIR 并把干净 env 贯穿 probe/policy。
     const hostHome = mkdtempSync(join(tmpdir(), 'pr4370-r26-policy-home-'));
     mkdirSync(join(hostHome, '.claude'), { recursive: true });
     writeFileSync(join(hostHome, '.claude', 'settings.json'), JSON.stringify({
       modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'host-only' }] },
     }));
-    const savedHome = process.env.HOME;
-    const savedBase = process.env.ANTHROPIC_BASE_URL;
-    const savedToken = process.env.ANTHROPIC_AUTH_TOKEN;
-    const savedSandbox = process.env.BOTMUX_SANDBOX;
+    const saved = scrubRelayEnv();
     process.env.HOME = hostHome;
-    delete process.env.ANTHROPIC_BASE_URL;
-    delete process.env.ANTHROPIC_AUTH_TOKEN;
-    delete process.env.BOTMUX_SANDBOX;
+    delete process.env.CLAUDE_CONFIG_DIR;
     try {
       const cleanEnv = { PATH: process.env.PATH, HOME: hostHome, TMPDIR: process.env.TMPDIR };
-      // 卡片读侧在 matchesBot=false 时正是以 undefined botConfig 调 probe。
       const probe = modelCatalogProbeContext('claude-code', undefined, cleanEnv);
       expect(probe.canProbe).toBe(true);
       expect(probe.configDir).toBeUndefined();
       expect(freshClaudeStrictModels(undefined, 'claude-code', cleanEnv)).toEqual(['host-only']);
     } finally {
-      if (savedHome === undefined) delete process.env.HOME;
-      else process.env.HOME = savedHome;
-      if (savedBase !== undefined) process.env.ANTHROPIC_BASE_URL = savedBase;
-      else delete process.env.ANTHROPIC_BASE_URL;
-      if (savedToken !== undefined) process.env.ANTHROPIC_AUTH_TOKEN = savedToken;
-      else delete process.env.ANTHROPIC_AUTH_TOKEN;
-      if (savedSandbox !== undefined) process.env.BOTMUX_SANDBOX = savedSandbox;
-      else delete process.env.BOTMUX_SANDBOX;
+      restoreRelayEnv(saved);
       rmSync(hostHome, { recursive: true, force: true });
+    }
+  });
+
+  it('R27: 显式 CLAUDE_CONFIG_DIR 下同一个 baseEnv 贯穿读侧快照/探测器与写侧授权，replace 不被当 append', async () => {
+    // Kimi R26 review 6163696342 阻断 1：无 Bot probe 曾返回 probeEnv=undefined，
+    // 读侧 catalogRoots 回退 ~/.claude（append 名单 host-append + 静态内置），
+    // 写侧 helper 默认 process.env 读到显式 env 根的 replace 名单 env-only，
+    // 导致卡片把 replace 渲染成 append、卡片里的 opus 被写前守卫拒绝。
+    const envRoot = mkdtempSync(join(tmpdir(), 'pr4370-r27-env-root-'));
+    const homeRoot = mkdtempSync(join(tmpdir(), 'pr4370-r27-home-root-'));
+    writeFileSync(join(envRoot, 'settings.json'), JSON.stringify({
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'env-only' }] },
+    }));
+    mkdirSync(join(homeRoot, '.claude'), { recursive: true });
+    // 回退根（旧代码读侧会落到这里）只有 append 语义的同名形态名单。
+    writeFileSync(join(homeRoot, '.claude', 'settings.json'), JSON.stringify({
+      modelPicker: { options: [{ model: 'host-append' }] },
+    }));
+    const saved = scrubRelayEnv();
+    process.env.HOME = homeRoot;
+    // 注意：不设置 process.env.CLAUDE_CONFIG_DIR——断言必须经传入的 baseEnv
+    // 贯穿生效，而不是靠写侧 helper 的 process.env 默认值。
+    const baseEnv: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH,
+      HOME: homeRoot,
+      TMPDIR: process.env.TMPDIR,
+      CLAUDE_CONFIG_DIR: envRoot,
+    };
+    try {
+      const probe = modelCatalogProbeContext('claude-code', undefined, baseEnv);
+      expect(probe.canProbe).toBe(true);
+      expect(probe.configDir).toBeUndefined();
+      // 守卫：无 Bot 宿主探测必须把同一 baseEnv 作为 probeEnv 带出（M50 变异点）。
+      expect(probe.probeEnv).toBe(baseEnv);
+      expect(probe.probeSettingsEnv).toBe(baseEnv);
+
+      // 写侧：freshClaudeStrictModels 经 probe 的 env 读显式根 → env-only。
+      expect(freshClaudeStrictModels(undefined, 'claude-code', baseEnv)).toEqual(['env-only']);
+
+      // 读侧探测器：拿到同一 probeEnv 后 replace 短路，只返回声明名单，
+      // 不合并回退根的 append 项或静态内置表（opus 不得出现）。
+      const readModels = await detectClaudeModels({
+        env: probe.probeEnv,
+        settingsEnv: probe.probeSettingsEnv,
+        configDir: probe.configDir,
+      });
+      expect(readModels).toEqual(['env-only']);
+
+      // 服务层 replace 标志与 models 同源（session picker 的严格分支依据）：
+      // 把 probe 字段喂给真实 catalog 服务，应得到 claudePickerReplace=true。
+      const catalog = await detectModelCatalog('claude-code', {
+        probeEnv: probe.probeEnv,
+        probeSettingsEnv: probe.probeSettingsEnv,
+        probeConfigDir: probe.configDir,
+        runtimeExecutable: process.execPath,
+      });
+      expect(catalog?.claudePickerReplace).toBe(true);
+      expect(catalog?.models).toEqual(['env-only']);
+    } finally {
+      restoreRelayEnv(saved);
+      rmSync(envRoot, { recursive: true, force: true });
+      rmSync(homeRoot, { recursive: true, force: true });
     }
   });
 });

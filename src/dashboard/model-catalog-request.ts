@@ -99,11 +99,17 @@ export function modelCatalogProbeContext(
     runtimeContext: runtimeApplies
       ? `${botConfig.larkAppId}:${cliId}:${runtimeExecutable ?? 'default'}${configDir ? `:${configDir}` : ''}`
       : undefined,
-    probeEnv: probe?.env,
-    probeSettingsEnv: probe?.settingsEnv,
+    probeEnv: probe?.env ?? (botConfig === undefined ? baseEnv : undefined),
+    probeSettingsEnv: probe?.settingsEnv ?? (botConfig === undefined ? baseEnv : undefined),
     fingerprint: probe?.fingerprint,
     configDir,
     // Without a Bot we probe the host default CLI (the pre-bot behaviour).
+    // R27：宿主默认探测必须把调用方 baseEnv 原样作为 probeEnv 带出——读侧
+    // 服务层 settings 快照/替换标志、adapter 探测、网关 override 判断与写侧
+    // readClaudeReplaceCatalogue 共用同一环境；此前这里返回 undefined，
+    // 读侧 catalogRoots 回退 homedir()/.claude 而写侧 helper 默认
+    // process.env，显式 CLAUDE_CONFIG_DIR 下读写两个根、replace 被当成
+    // append（Kimi R26 review 6163696342 阻断 1）。
     // With a Bot, only an exactly matching launch shape may be probed: an
     // unknown wrapper must not borrow the host's native catalogue. A native
     // Claude data root redirected by the worker is not visible to this probe.
