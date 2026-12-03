@@ -543,10 +543,10 @@ jobs:
   # If a future environmental flake shows up, fix the cause (or gate the offending
   # test to a blocking sub-job); do not quietly flip this back to advisory.
   #
-  # Keep ONE process PER FILE: batching leaks module mocks across files.
-  # Two independent duration-balanced shards keep per-PR concurrency low while
-  # holding each shard at ~35–41 min (timeout-minutes: 55) with refreshed
-  # test/bun-shard-timings.json so heaviest files launch first on separate shards.
+  # Keep ONE process PER FILE for stateful tests: batching leaks module mocks
+  # across files. Three independent duration-balanced shards keep per-PR
+  # concurrency bounded while leaving ample headroom under timeout-minutes: 55.
+  # test/bun-shard-timings.json keeps heaviest files first on separate shards.
   # Dual-pool runner routing (shared by `build`, `test`, `test-ok`,
   # `bun-test-shards`, and `bun-test`; packaging jobs `bun-binary*` stay on
   # GitHub-hosted runners):
@@ -560,13 +560,13 @@ jobs:
   # Every untrusted trigger, external fork `pull_request`, or disabled kill-switch
   # fails closed to `ubuntu-latest`.
   bun-test-shards:
-    name: bun-test (${{ matrix.shard }}/2)
+    name: bun-test (${{ matrix.shard }}/3)
     runs-on: ${{ fromJSON(vars.SELF_HOSTED_TEST_RUNNERS == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/master') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor == 'deepcoldy') || (github.event_name == 'issue_comment' && inputs.use_self_hosted == true)) && '["self-hosted","Linux","X64","botmux-ci"]' || '"ubuntu-latest"') }}
     timeout-minutes: 55
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3]
 
     steps:
       - uses: actions/checkout@v6
@@ -682,13 +682,13 @@ jobs:
           fi
           emit "$run_binaries" "$docs_only" "$bun_mode" "$vitest_mode" "$vitest_partition"
 
-      - name: Docs-only fast-path skip (shard ${{ matrix.shard }}/2)
+      - name: Docs-only fast-path skip (shard ${{ matrix.shard }}/3)
         if: steps.pr-gate.outputs.docs_only == 'true' || steps.pr-gate.outputs.bun_mode == 'skip'
-        run: echo "[docs-only] Skipping Bun shard ${{ matrix.shard }}/2 (doc consistency tests run in test 1/1)."
+        run: echo "[docs-only] Skipping Bun shard ${{ matrix.shard }}/3 (doc consistency tests run in test 1/1)."
 
-      - name: Targeted Bun fast-path skip (shard ${{ matrix.shard }}/2)
+      - name: Targeted Bun fast-path skip (shard ${{ matrix.shard }}/3)
         if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode == 'targeted' && matrix.shard != 1
-        run: echo "[bun-targeted] Skipping Bun shard ${{ matrix.shard }}/2 (affected non-allowlist tests + runtime canaries run in shard 1/2)."
+        run: echo "[bun-targeted] Skipping Bun shard ${{ matrix.shard }}/3 (affected non-allowlist tests + runtime canaries run in shard 1/3)."
 
       # Same step as the `test` job above (it moved there with the 3-way unit
       # shard, #1288), repeated because jobs share no filesystem. WITHOUT IT this
@@ -730,9 +730,16 @@ jobs:
       - name: Bun targeted tests (changed tests + runtime canaries)
         if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode == 'targeted' && matrix.shard == 1
         run: bun run test:bun -- --files-from "$RUNNER_TEMP/bun-target-files.txt"
-      - name: Bun tests (shard ${{ matrix.shard }}/2)
+      - name: Bun tests (shard ${{ matrix.shard }}/3)
         if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'targeted' && steps.pr-gate.outputs.bun_mode != 'skip'
-        run: bun run test:bun -- --shard=${{ matrix.shard }}/2 --timings-output=artifacts/bun-shard-${{ matrix.shard }}.json
+        # Self-hosted slots have 8 exclusive cores. Match the Vitest worker cap
+        # at 6, leaving headroom for test-spawned tmux/bwrap/node children;
+        # GitHub-hosted runners retain the Bun runner's safe default of 4.
+        run: |
+          if [ "${RUNNER_ENVIRONMENT:-}" = "self-hosted" ]; then
+            export BOTMUX_BUN_TEST_CONCURRENCY=6
+          fi
+          bun run test:bun -- --shard=${{ matrix.shard }}/3 --timings-output=artifacts/bun-shard-${{ matrix.shard }}.json
       - name: Upload Bun file timings (including partial failures)
         if: ${{ always() && steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'targeted' && steps.pr-gate.outputs.bun_mode != 'skip' }}
         uses: actions/upload-artifact@v4
@@ -879,7 +886,7 @@ jobs:
           merge-multiple: true
       - name: Verify complete coverage and merge Bun timings
         if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'targeted' && steps.pr-gate.outputs.bun_mode != 'skip'
-        run: node scripts/merge-bun-test-timings.mjs artifacts/bun-shards --shards=2 --output=artifacts/bun-shard-timings.json
+        run: node scripts/merge-bun-test-timings.mjs artifacts/bun-shards --shards=3 --output=artifacts/bun-shard-timings.json
       - uses: actions/upload-artifact@v4
         if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'targeted' && steps.pr-gate.outputs.bun_mode != 'skip'
         with:
