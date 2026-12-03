@@ -31,7 +31,10 @@ import {
   encodeCodexAppSignedControlMarker,
   parseCodexAppControlWireRecord,
   takeCodexAppControlLocatorEndpoint,
+  type CodexAppControlPtyPark,
+  type CodexAppPtyParkStatus,
 } from './utils/codex-app-control.js';
+import { pidNotProvablyGone } from './utils/process-alive.js';
 import { CODEX_APP_NO_PROGRESS_TIMEOUT_MS } from './utils/codex-app-turn-liveness.js';
 import { JsonRpcStdioCore } from './utils/jsonrpc-stdio.js';
 import { createRunnerTerminal } from './runner-common.js';
@@ -75,6 +78,7 @@ interface Args {
   controlLocatorPath?: string;
   threadId?: string;
   strictResume?: boolean;
+  fencedPtyPark?: boolean;
   botName?: string;
   groupJoinPrompt?: string;
   groupJoinTitleDigest?: string;
@@ -297,6 +301,7 @@ function parseArgs(argv: string[]): Args {
     else if (key === '--cwd' && val !== undefined) { out.cwd = val; i++; }
     else if (key === '--thread-id' && val !== undefined) { out.threadId = val; i++; }
     else if (key === '--strict-resume') out.strictResume = true;
+    else if (key === '--fenced-pty-park') out.fencedPtyPark = true;
     else if (key === '--bot-name' && val !== undefined) { out.botName = val; i++; }
     else if (key === '--group-join-prompt' && val !== undefined) { out.groupJoinPrompt = val; i++; }
     else if (key === '--group-join-title-digest' && val !== undefined) { out.groupJoinTitleDigest = val; i++; }
@@ -551,6 +556,37 @@ class AppServerClient {
     try { this.child.kill(); } catch { /* already gone */ }
   }
 
+  /** This experiment only supports the exact standalone stdio child. A
+   * launcher cannot reap its grandchild on this runner's behalf. */
+  ownsDirectEngineForPark(pid: number, birth: string): boolean {
+    const engine = this.executionIdentity;
+    return this.child.pid === pid && engine?.pid === pid && engine.procStart === birth && !this.hasExited;
+  }
+
+  async stopDirectEngineForPark(pid: number, birth: string): Promise<boolean> {
+    if (!this.ownsDirectEngineForPark(pid, birth)) return false;
+    const waitForExit = (signal: NodeJS.Signals, timeoutMs: number): Promise<boolean> => {
+      if (this.hasExited) return Promise.resolve(true);
+      if (readProcessStartIdentity(pid) !== birth) return Promise.resolve(false);
+      return new Promise<boolean>(resolve => {
+        const finish = (exited: boolean) => {
+          clearTimeout(timer);
+          this.child.off('exit', exitedChild);
+          resolve(exited);
+        };
+        const exitedChild = () => finish(true);
+        const timer = setTimeout(() => finish(false), timeoutMs);
+        this.child.once('exit', exitedChild);
+        try { if (!this.child.kill(signal)) finish(this.hasExited); }
+        catch { finish(this.hasExited); }
+      });
+    };
+    this.lifetime.abort();
+    const exited = await waitForExit('SIGTERM', 3_500) || await waitForExit('SIGKILL', 750);
+    const after = readProcessStartIdentity(pid);
+    return exited && this.hasExited && (after ? after !== birth : !pidNotProvablyGone(pid));
+  }
+
   private write(msg: JsonObject): void {
     if (this.fatalError) throw this.fatalError;
     this.child.stdin.write(JSON.stringify(msg) + '\n');
@@ -711,8 +747,12 @@ function connectControlSocket(): void {
       } else if (action.type === 'ack' && controlAccepted) {
         if (action.seq > controlAckedSeq) controlAckedSeq = action.seq;
         while (controlQueue[0] && controlQueue[0].seq <= controlAckedSeq) controlQueue.shift();
+        if (ptyParkClaim?.completionSeq !== undefined && action.seq >= ptyParkClaim.completionSeq
+          && ptyParkClaim.socket === socket) process.exit(0);
       } else if (action.type === 'interrupt' && controlSupportsTurnInterrupt) {
         void interruptTurn(action.requestId, action.turnEpoch);
+      } else if (action.type === 'pty_park' && args.fencedPtyPark) {
+        void parkIdleAppServer(action, socket);
       } else {
         socket.destroy(new Error('out-of-order Codex App control response'));
         return;
@@ -862,6 +902,55 @@ let codexVersionChecked = false;
 let codexVersion: CodexVersion | undefined;
 let cleanVersionWarningShown = false;
 let runnerIdleSettleTimer: NodeJS.Timeout | undefined;
+let ptyParkClaim: { socket: Socket; stopping: boolean; lateWork: boolean; completionSeq?: number } | undefined;
+
+async function parkIdleAppServer(request: CodexAppControlPtyPark, socket: Socket): Promise<void> {
+  const original = client;
+  const current = () => !!original && original === client && controlSocket === socket && !socket.destroyed && controlAccepted
+    && threadId === request.threadId && original.ownsDirectEngineForPark(request.enginePid, request.engineProcStart);
+  const idle = () => runnerReady && threadReady && !generationFenced && !processing && !steerAdmitting
+    && !activeTurn && !nativeActiveTurnId && !queue.length && !inputBuffer
+    && !userInputRequests.size && !asyncUserInputRequests.size && !controlQueue.length
+    && !runnerIdleSettleTimer && !browserBroker && !pendingThreadTitle?.writing;
+  const reply = (status: CodexAppPtyParkStatus) => emitMarker('pty_park_result', {
+    requestId: request.requestId, threadId: request.threadId, enginePid: request.enginePid,
+    engineProcStart: request.engineProcStart, status,
+  });
+  if (process.platform !== 'linux' || ptyParkClaim || !current() || !idle()) {
+    reply('refused');
+    return;
+  }
+  const claim = { socket, stopping: false, lateWork: false, completionSeq: undefined as number | undefined };
+  ptyParkClaim = claim;
+  // Keep any later PTY bytes queued at the stream, instead of discarding or
+  // admitting them while the native server's authoritative status is read.
+  process.stdin.pause();
+  try {
+    const { thread } = await original.request('thread/read', { threadId, includeTurns: false }, { timeoutMs: 750 });
+    if (!current() || !idle() || thread?.id !== threadId || thread.status?.type !== 'idle') {
+      reply('refused');
+      return;
+    }
+    claim.stopping = true;
+    generationFenced = true;
+    runnerReady = false;
+    titleWritesStopped = true;
+    if (!await original.stopDirectEngineForPark(request.enginePid, request.engineProcStart) || claim.lateWork
+      || controlSocket !== socket || socket.destroyed || !controlAccepted) {
+      reply('unverified');
+      return;
+    }
+    claim.completionSeq = controlSeq + 1;
+    reply('stopped');
+  } catch {
+    reply(claim.stopping ? 'unverified' : 'refused');
+  } finally {
+    if (!claim.stopping) {
+      ptyParkClaim = undefined;
+      process.stdin.resume();
+    }
+  }
+}
 
 /** Per-turn token accumulators keyed by codex native turn id. Fed by
  *  thread/tokenUsage/updated notifications; drained (and deleted) when the
@@ -1195,6 +1284,10 @@ function handleNativeUserInput(msg: JsonObject): void {
 }
 
 function handleServerRequest(msg: JsonObject): boolean {
+  if (ptyParkClaim?.stopping) {
+    ptyParkClaim.lateWork = true;
+    return true;
+  }
   const method = msg.method;
   if (method === 'item/commandExecution/requestApproval') {
     client.respond(msg.id, { decision: 'acceptForSession' });
@@ -1441,6 +1534,11 @@ async function reconcileCompletedTurn(
 function handleNotification(msg: JsonObject, replayedAfterResponse = false): void {
   const params = msg.params ?? {};
   if (params.threadId !== threadId) return;
+  if (ptyParkClaim?.stopping && (msg.method === 'turn/started' || msg.method === 'turn/completed' || msg.method === 'item/started'
+    || (msg.method === 'thread/status/changed' && params.status?.type === 'active'))) {
+    ptyParkClaim.lateWork = true;
+    return;
+  }
   if (msg.method === 'thread/settings/updated') {
     if (typeof params.threadSettings?.model === 'string') currentModel = params.threadSettings.model;
     return;

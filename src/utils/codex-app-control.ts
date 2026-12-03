@@ -2645,6 +2645,20 @@ export interface CodexAppControlInterrupt {
   turnEpoch: number;
 }
 
+export interface CodexAppControlPtyPark {
+  version: typeof CONTROL_WIRE_VERSION;
+  type: 'pty_park';
+  sessionId: string;
+  generation: string;
+  challenge: string;
+  requestId: string;
+  threadId: string;
+  enginePid: number;
+  engineProcStart: string;
+}
+
+export type CodexAppPtyParkStatus = 'refused' | 'unverified' | 'stopped';
+
 export interface CodexAppSignedControlMarker {
   version: typeof CONTROL_WIRE_VERSION;
   type: 'marker';
@@ -2663,10 +2677,15 @@ export type CodexAppControlWireRecord =
   | CodexAppControlAccepted
   | CodexAppControlAck
   | CodexAppControlInterrupt
+  | CodexAppControlPtyPark
   | CodexAppSignedControlMarker;
 
 export function encodeCodexAppControlInterrupt(input: Omit<CodexAppControlInterrupt, 'version' | 'type'>): string {
   return JSON.stringify({ version: CONTROL_WIRE_VERSION, type: 'interrupt', ...input });
+}
+
+export function encodeCodexAppControlPtyPark(input: Omit<CodexAppControlPtyPark, 'version' | 'type'>): string {
+  return JSON.stringify({ version: CONTROL_WIRE_VERSION, type: 'pty_park', ...input });
 }
 
 export function encodeCodexAppControlChallenge(sessionId: string, challenge: string): string {
@@ -2801,6 +2820,13 @@ export function parseCodexAppControlWireRecord(line: string): CodexAppControlWir
         && Number.isSafeInteger(value.turnEpoch) && Number(value.turnEpoch) > 0) {
       return value as unknown as CodexAppControlInterrupt;
     }
+    if (value.type === 'pty_park' && isValidGeneration(value.generation) && isValidChallenge(value.challenge)
+        && typeof value.requestId === 'string' && /^[\da-f-]{36}$/.test(value.requestId)
+        && typeof value.threadId === 'string' && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/.test(value.threadId)
+        && Number.isSafeInteger(value.enginePid) && Number(value.enginePid) > 1
+        && typeof value.engineProcStart === 'string' && /^\d{1,64}$/.test(value.engineProcStart)) {
+      return value as unknown as CodexAppControlPtyPark;
+    }
     if (value.type === 'marker' && isValidGeneration(value.generation)
         && isValidChallenge(value.challenge)
         && Number.isSafeInteger(value.seq) && Number(value.seq) > 0
@@ -2820,6 +2846,7 @@ export type CodexAppControlRunnerHandshakeAction =
   | { type: 'accepted'; challenge: string; turnInterrupt?: true }
   | { type: 'ack'; seq: number }
   | { type: 'interrupt'; requestId: string; turnEpoch: number }
+  | CodexAppControlPtyPark
   | { type: 'reject' };
 
 /**
@@ -2868,6 +2895,8 @@ export class CodexAppControlRunnerHandshake {
         && record.generation === this.expectedGeneration && record.challenge === this.challengeValue) {
       return { type: 'interrupt', requestId: record.requestId, turnEpoch: record.turnEpoch };
     }
+    if (this.phase === 'active' && record.type === 'pty_park'
+        && record.generation === this.expectedGeneration && record.challenge === this.challengeValue) return record;
     return { type: 'reject' };
   }
 

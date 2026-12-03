@@ -21,6 +21,7 @@ import {
 import { applyNativeGatewayCoreProfile } from './native-gateway-core-profile.js';
 import { nativeGatewayCoreCredential } from './native-gateway-credential.js';
 import { isCoreOnlyProcess, isNativeGatewayCoreProcess } from './runtime-mode.js';
+import { parkOwnedLocalCodexPty } from './worker-pool.js';
 import {projectCoreOnlyReminderState} from './core-only-reminder-state.js';
 import { getTerminalAdvertisedPort } from './terminal-url.js';
 import { readDurableProcessIdentity } from '../utils/process-identity.js';
@@ -4383,6 +4384,23 @@ ipcRoute('POST', '/api/sessions/:sessionId/wake', async (req, res, params) => {
   if (!mutation.acquired && !res.destroyed) {
     jsonRes(res, 409, { ok: false, error: 'wake_mutation_timeout' });
   }
+});
+
+/** Host-only, opt-in lab treatment of one exact completed keyed opening. */
+ipcRoute('POST', '/api/maintenance/codex-pty-park/:sessionId', async (req, res, params) => {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  if (!cachedLarkAppId || coordinationModeIsPrimary()) return jsonRes(res, 404, { ok: false, error: 'disabled' });
+  let body: { triggerId?: unknown; idempotencyKey?: unknown };
+  try { body = await readJsonBody(req, 4096); }
+  catch { return jsonRes(res, 400, { ok: false, error: 'bad_json' }); }
+  const id = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
+  if (!new RegExp(`^${id}$`).test(params.sessionId)
+    || typeof body?.triggerId !== 'string' || !new RegExp(`^trg_${id}$`).test(body.triggerId)
+    || typeof body?.idempotencyKey !== 'string' || !body.idempotencyKey.trim() || body.idempotencyKey.length > 256) {
+    return jsonRes(res, 400, { ok: false, error: 'bad_park_identity' });
+  }
+  const result = await parkOwnedLocalCodexPty(cachedLarkAppId, params.sessionId, body.triggerId, body.idempotencyKey.trim());
+  return jsonRes(res, result.ok ? 200 : result.error === 'disabled' ? 404 : 409, result);
 });
 
 /** Manually suspend one active session: kill the worker + CLI/pane, session

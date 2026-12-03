@@ -27,6 +27,9 @@ import { readTraexEffortComposer, validateTraexTopicEffortRestart, type TraexTop
 import { deploymentContinuationTemplate } from './services/deployment-continuation.js';
 import { probeCodexProfileCapability, validateCodexProfile, type CodexProfileCapability } from './services/codex-profiles.js';
 import { captureCodexNativeProcesses, waitForCodexNativeRelease } from './core/codex-native-release.js';
+import {
+  captureCodexPtyBookmark, codexPtyBookmarkMatches, completeCodexPtyPark, type CodexPtyParkRequest, type CodexPtyParkResult,
+} from './core/codex-pty-parking.js';
 import { freezeCodexCleanupLaunch } from './core/codex-cleanup-launch.js';
 import { FROZEN_NETWORK_POLICY_HINT, hostDnsServers, mergeProtectedHttpEgressNetworkPolicy, networkPolicySupportError, protectedHttpEgressCliSupportError } from './core/sandbox-network-policy.js';
 import { networkProxyLaunchError } from './core/sandbox-network-proxy.js';
@@ -1207,6 +1210,7 @@ import {
   encodeCodexAppControlAccepted,
   encodeCodexAppControlChallenge,
   encodeCodexAppControlInterrupt,
+  encodeCodexAppControlPtyPark,
   ensureCodexAppControlDirectory,
   generateCodexAppControlEpoch,
   generateCodexAppControlChallenge,
@@ -1224,6 +1228,7 @@ import {
   writeCodexAppControlState,
   type CodexAppControlState,
   type CodexAppControlIdentity,
+  type CodexAppPtyParkStatus,
   type CodexAppPosixOwnerLease,
 } from './utils/codex-app-control.js';
 
@@ -5122,6 +5127,77 @@ function codexUpgradeBlocked(): string | undefined {
   // while a terminal client is attached, including during a pending handshake.
   if (wsClients.size || clientPtys.size) return 'a Web Terminal is attached';
   return codexUpgradeInspectionBlock;
+}
+
+function qualifiedCodexPtyPark(cfg: Extract<DaemonToWorker, { type: 'init' }> | null | undefined): boolean {
+  return process.platform === 'linux' && process.env.BOTMUX_FENCED_RUN === '1'
+    && cfg?.codexPtyParkAllowed === true && cfg.apiOnly === true && cfg.backendType === 'pty'
+    && cfg.cliId === 'codex-app' && !cfg.adoptMode && !cfg.forkSession && !cfg.workflowNodeSession
+    && !cfg.existingAppServerEndpoint && !cfg.wrapperCli && !cfg.cliLaunchMode
+    && !cfg.readIsolation && (!cfg.sandbox || cfg.sandbox === 'off') && !cfg.startupCommands?.length;
+}
+
+function prepareCodexPtyPark(request: CodexPtyParkRequest) {
+  const cfg = lastInitConfig;
+  const victim = backend;
+  const engine = codexAppEngineIdentity;
+  const launch = codexCleanupLaunchTarget;
+  if (!cfg || !qualifiedCodexPtyPark(cfg) || !(victim instanceof PtyBackend)
+    || !engine || !launch || cfg.cliSessionId !== request.nativeSessionId || engine.pid !== request.enginePid
+    || closeRequested || effectiveBackendType !== 'pty' || lastResolvedSandboxMode !== 'off' || codexRpcEngine
+    || request.cliSpawnGeneration !== cliSpawnGeneration || !codexAppControlProven || !codexAppSignedStateObserved
+    || !codexAppInputReady || codexAppControlFatal || codexAppPendingDaemonAcks.size || codexUpgradeBlocked()
+    || currentBotmuxTurnId !== request.turnId || currentBotmuxDispatchAttempt !== request.dispatchAttempt
+    || emittedTurnTerminals.statusOf(cfg.sessionId, request.turnId, request.dispatchAttempt) !== 'completed') return;
+  const rootPid = victim.getChildPid();
+  if (!rootPid || readProcessStartIdentity(engine.pid) !== request.engineProcStart) return;
+  try {
+    // The authenticated stdio runner already identified its exact thread
+    // and owned engine. Its frozen launch home scopes this native bookmark.
+    const rollout = findCodexRolloutBySessionId(request.nativeSessionId, { codexHome: launch.codexHome, noFollow: true });
+    const bookmark = rollout && captureCodexPtyBookmark(request.nativeSessionId, rollout);
+    if (!bookmark) return;
+    const processes = captureCodexNativeProcesses([rootPid]);
+    if (!processes.some(process => process.pid === engine.pid && process.started === request.engineProcStart)
+      || readProcessStartIdentity(engine.pid) !== request.engineProcStart
+      || !codexPtyBookmarkMatches(bookmark, rollout)) return;
+    return { bookmark, processes };
+  } catch {
+    return;
+  }
+}
+
+function quiesceOwnedCodexApp(request: CodexPtyParkRequest): Promise<CodexAppPtyParkStatus> {
+  const socket = codexAppControlActiveSocket;
+  const connection = socket && codexAppControlConnections.get(socket);
+  const target = backend;
+  if (codexAppPtyParkRequest || !socket || socket.destroyed || !connection?.authenticated
+    || !connection.identity || !target || !lastInitConfig || closeRequested) return Promise.resolve('refused');
+  const sessionId = lastInitConfig.sessionId;
+  const generation = connection.identity.generation;
+  return new Promise(resolve => {
+    const finish = (status: CodexAppPtyParkStatus) => {
+      clearTimeout(timer);
+      socket.off('close', unknown);
+      if (codexAppPtyParkRequest?.finish !== finish) return;
+      codexAppPtyParkRequest = undefined;
+      // The runner may already have fenced input by the time the socket goes
+      // away. Only an authenticated pre-effect refusal permits old admission.
+      if (status !== 'refused') closeRequested = true;
+      resolve(status);
+    };
+    const unknown = () => finish('unverified');
+    const timer = setTimeout(unknown, 5_500);
+    timer.unref();
+    codexAppPtyParkRequest = { request, socket, generation, target, finish };
+    socket.once('close', unknown);
+    try {
+      socket.write(`${encodeCodexAppControlPtyPark({
+        sessionId, generation, challenge: connection.challenge, requestId: request.requestId,
+        threadId: request.nativeSessionId, enginePid: request.enginePid, engineProcStart: request.engineProcStart,
+      })}\n`, error => { if (error) unknown(); });
+    } catch { unknown(); }
+  });
 }
 
 async function inspectCodexUpgradeRuntime(): Promise<CodexProcess[]> {
@@ -12409,6 +12485,13 @@ let codexAppPosixOwnerLeasePromise: Promise<void> | undefined;
 let codexAppControlActiveSocket: Socket | undefined;
 let codexAppInterruptTarget: Extract<WorkerToDaemon, { type: 'codex_app_interrupt_target' }>['target'];
 const codexAppInterruptRequests = new Map<string, { socket: Socket; timer: NodeJS.Timeout }>();
+let codexAppPtyParkRequest: {
+  request: CodexPtyParkRequest;
+  socket: Socket;
+  generation: string;
+  target: SessionBackend;
+  finish: (status: CodexAppPtyParkStatus) => void;
+} | undefined;
 const atomcodeControlRequests = new Map<string, {
   kind: 'effort' | 'config';
   model?: string;
@@ -30974,6 +31057,28 @@ async function handleTrustedCodexAppMarker(
     }
     return true;
   }
+  if (kind === 'pty_park_result' && control?.socket && lastInitConfig?.codexPtyParkAllowed) {
+    const pending = codexAppPtyParkRequest;
+    if (!pending || pending.socket !== control.socket || codexAppControlActiveSocket !== control.socket
+      || pending.generation !== control.generation || pending.target !== backend
+      || pending.request.cliSpawnGeneration !== cliSpawnGeneration) return false;
+    const { requestId, threadId, enginePid, engineProcStart, status } = payload;
+    if (requestId !== pending.request.requestId || threadId !== pending.request.nativeSessionId
+      || enginePid !== pending.request.enginePid || engineProcStart !== pending.request.engineProcStart
+      || (status !== 'refused' && status !== 'unverified' && status !== 'stopped')) return false;
+    if (status === 'stopped') {
+      const started = readProcessStartIdentity(pending.request.enginePid);
+      if (started === pending.request.engineProcStart || (!started && pidNotProvablyGone(pending.request.enginePid))) {
+        pending.finish('unverified');
+        return false;
+      }
+      // The runner exits only after this marker's ACK. Treat that exact
+      // backend exit as planned so it cannot request generic crash recovery.
+      intentionalRestartBackend = pending.target;
+    }
+    pending.finish(status);
+    return true;
+  }
   if (kind === 'runtime' && acpRuntimeCliId) {
     if (typeof payload.threadId !== 'string' || !lastInitConfig?.cliSessionId || payload.threadId !== lastInitConfig.cliSessionId
       || (payload.model !== undefined && (typeof payload.model !== 'string' || payload.model.length > 256))
@@ -43007,6 +43112,11 @@ async function spawnCliBody(
   }
   const fallBackToFresh =
     effectiveResume && !willReattachPersistent && (tier1ProbeFalse || tier2ForceFresh || missingExactResumeId);
+  const parkedCodex = cfg.codexPtyResumeBookmark;
+  if (parkedCodex && (!qualifiedCodexPtyPark(cfg) || effectiveBackendType !== 'pty' || sandboxRequested || willReattachPersistent
+    || fallBackToFresh || !effectiveResume || effectiveCliSessionId !== parkedCodex.nativeSessionId)) {
+    throw new Error('Parked Codex PTY requires an exact native resume target');
+  }
   // An exact resume is asked for when the conversation itself is the point of
   // the restart: TraeX's capacity switch, and Claude Code transcript repairs
   // (the image purge, cutting a turn that failed without output) that rewrote
@@ -43491,7 +43601,7 @@ async function spawnCliBody(
     reattach: willReattachPersistent,
     workingDir: buildArgsWorkingDir,
     resumeSessionId: effectiveCliSessionId,
-    quietResume: codexAutoUpgrade?.stage === 'restoring',
+    quietResume: codexAutoUpgrade?.stage === 'restoring' || !!parkedCodex,
     env: perBotInjectEnv,
     envUnset: cfg.envUnset,
     extraArgs: cliExtraArgs,
@@ -43579,6 +43689,9 @@ async function spawnCliBody(
       ? nativeSubagentRuntimeHookCommand()
       : undefined,
   });
+  if (qualifiedCodexPtyPark(cfg) && effectiveBackendType === 'pty' && !sandboxRequested) {
+    args.push('--fenced-pty-park');
+  }
   if (agyTransport) verifyAntigravityTransport({
     dataDir: config.session.dataDir, sessionId: cfg.sessionId,
     transport: agyTransport, reattach: willReattachPersistent,
@@ -44044,6 +44157,12 @@ async function spawnCliBody(
     childEnv.CODEX_HOME = cfg.codexProfileHome;
   }
   if (cfg.cliInstanceBinding && cfg.cliInstanceBinding.source !== 'legacy') childEnv.BOTMUX_CODEX_INSTANCE_BINDING = codexInstanceIdentity(cfg.cliInstanceBinding, cfg.cliRuntime);
+  if (parkedCodex) {
+    const home = perBotInjectEnv.CODEX_HOME ?? childEnv.CODEX_HOME
+      ?? join(perBotInjectEnv.HOME ?? childEnv.HOME ?? homedir(), '.codex');
+    const path = findCodexRolloutBySessionId(parkedCodex.nativeSessionId, { codexHome: home, noFollow: true });
+    if (!codexPtyBookmarkMatches(parkedCodex, path)) throw new Error('Parked Codex rollout no longer matches its bookmark');
+  }
   // Sandboxed Codex cannot discover a trust store inside Seatbelt (see
   // utils/darwin-ca-bundle for why, and for why realpath matters). `codex-app`
   // needs this too: its outer child is a Node runner that spawns the same Codex
@@ -57700,6 +57819,26 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
     }
 
     case 'suspend': {
+      const request = msg.codexPtyPark;
+      const park = request ? prepareCodexPtyPark(request) : undefined;
+      if (request && !park) {
+        await sendAndFlush({ type: 'codex_pty_park_result', sessionId, requestId: request.requestId,
+          result: { kind: 'refused' } });
+        break;
+      }
+      let parked: Extract<CodexPtyParkResult, { kind: 'stopped' }> | undefined;
+      if (request && park) {
+        const status = await quiesceOwnedCodexApp(request);
+        log(`Fenced Codex App PTY runner quiesce: ${status}`);
+        const result: CodexPtyParkResult = status === 'stopped'
+          ? await completeCodexPtyPark(park.bookmark, true, () => waitForCodexNativeRelease(park.processes, 1_500))
+          : status === 'refused' ? { kind: 'refused' } : { kind: 'unverified' };
+        if (result.kind !== 'stopped') {
+          await sendAndFlush({ type: 'codex_pty_park_result', sessionId, requestId: request.requestId, result });
+          break;
+        }
+        parked = result;
+      }
       if (effectiveBackendType === 'riff') {
         log('Refused unsafe Riff suspend; explicit close requires prepare/commit');
         break;
@@ -57728,7 +57867,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       // that rebuilds context from the on-disk transcript (same path the daemon
       // uses to recover sessions after a reboot kills the tmux server).
       revokeManagedTurnOriginForRestart();
-      const processesStopped = await stopOwnedProcessesForTraexSettlement();
+      const processesStopped = parked?.kind === 'stopped' || await stopOwnedProcessesForTraexSettlement();
       stopOwnedSessionScope('suspend');
       backend = null;
       if (typeof traexStartupWebRecheck !== 'undefined' && traexStartupWebRecheck) { clearTimeout(traexStartupWebRecheck); traexStartupWebRecheck = undefined; }
@@ -57748,6 +57887,10 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       sandboxCleanup = null;           // drop the ref WITHOUT calling it (keep the tree)
       sandboxTeardownDone = true;      // make the process.on('exit') hook a no-op
       if (processesStopped) await settleTraexLeasesForShutdown();
+      if (request && parked) {
+        await sendAndFlush({ type: 'codex_pty_park_result', sessionId, requestId: request.requestId,
+          result: parked });
+      }
       cleanup();
       process.exit(0);
     }

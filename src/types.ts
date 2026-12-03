@@ -1387,6 +1387,8 @@ export interface Session {
    * skips redundant liveness probes. Cleared once a live worker is re-established.
    */
   suspendedColdResume?: boolean;
+  /** Default-off local Codex App parking claim. Pending/uncertain keeps turn admission fenced. */
+  codexPtyPark?: import('./core/codex-pty-parking.js').CodexPtyParkState;
   /** CLI used to spawn this session, frozen at creation so bot-level CLI edits only affect new sessions. */
   cliId?: import('./adapters/cli/types.js').CliId;
   /** Frozen at creation; absent on historical/adopted sessions means default. */
@@ -2643,7 +2645,7 @@ type DaemonToWorkerBase =
    * backends and Riff keep their owned CLI/task alive for the replacement
   * worker to reattach; PTY keeps its historical cold-resume behavior. */
   | { type: 'detach_for_transfer'; requestId: string }
-  | { type: 'suspend' }
+  | { type: 'suspend'; codexPtyPark?: import('./core/codex-pty-parking.js').CodexPtyParkRequest }
   /** The CLI's UserPromptSubmit hook ran; the fingerprint and prefix of the
    *  prompt it submitted, as the hook reported them. */
   | { type: 'prompt_submitted'; fingerprint?: string; prefix?: string; nativeWake?: { requestId: string; taskIds: string[]; turnId?: string; dispatchAttempt?: number } }
@@ -2800,6 +2802,8 @@ type DaemonToWorkerTransport = DaemonToWorkerBase extends infer Message
         /** Daemon persists and ACKs structured missing-final notices. Without
          * this bit workers retain legacy single-send/no-silent-display behavior. */
         structuredNoticeAck?: true;
+        codexPtyParkAllowed?: true;
+        codexPtyResumeBookmark?: import('./core/codex-pty-parking.js').CodexPtyResumeBookmark;
       }
     : Message
   : never;
@@ -3242,6 +3246,8 @@ export type WorkerToDaemonBase =
    * read bridge send markers or emit transcript fallback for this session. */
   | ({ type: 'codex_cleanup_released'; released: boolean } & import('./services/codex-cleanup-release.js').CodexCleanupRelease)
   | { type: 'session_close_ready'; sessionId: string }
+  | { type: 'codex_pty_park_result'; sessionId: string; requestId: string;
+      result: import('./core/codex-pty-parking.js').CodexPtyParkResult }
   | {
       type: 'task_continuation_rpc_status';
       sessionId: string;

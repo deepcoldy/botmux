@@ -38,6 +38,9 @@ import { stageSessionTurnInbound } from '../services/session-turns.js';
 import { markSessionActivity } from './session-activity.js';
 import { excludedTurnActivityAt } from './turn-outcome.js';
 import {
+  beginParkedCodexPtyFollowup,
+  canResumeParkedCodexPty,
+  rollbackUndispatchedCodexPtyFollowup,
   closeSessionForBackgroundCleanup,
   forkWorker,
   getCurrentCliVersion,
@@ -1714,6 +1717,10 @@ async function dispatchSessionTurn(
         };
       }
       const live = !!target.worker && !target.worker.killed;
+      if (target.session.codexPtyPark && (!turnLeaseKey || req.target.sessionId !== target.session.sessionId
+        || !req.options?.asyncReturnSessionId || !canResumeParkedCodexPty(target))) {
+        return { ok: false, triggerId, errorCode: 'session_not_runnable', error: 'Codex App parked resume unavailable' };
+      }
       if (owner && hasQueuedActivationAdmissionGate(target)) {
         return { ok: false, triggerId, errorCode: 'session_not_runnable', error: 'wait for the session activation to complete before sending as a named person' };
       }
@@ -2213,12 +2220,28 @@ async function dispatchSessionTurn(
         beginAsyncTrigger(target, triggerId);
         const dispatchAttempt = prepareExistingDispatch(true);
         armFinalOutputSuppression(target, dispatchAttempt);
-        forkWorker(target, withSteer(content), {
+        const codexPtyParkRequestId = beginParkedCodexPtyFollowup(target, triggerId);
+        const settleRefusedParkedFork = () => {
+          if (codexPtyParkRequestId) {
+            rollbackUndispatchedCodexPtyFollowup(target, codexPtyParkRequestId, triggerId,
+              () => terminalizeTurnLeaseOnPostBarrierFault(target, triggerId, turnLeaseKey, turnLease) !== null);
+          }
+        };
+        const forked = forkWorker(target, withSteer(content), {
           resume: target.hasHistory,
           turnId: triggerId,
           ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
           ...(atMostOnce ? { atMostOnce: true } : {}),
-        });
+        }, codexPtyParkRequestId ? {
+          codexPtyParkRequestId,
+          onAdmission: admission => {
+            if (admission === 'rejected') settleRefusedParkedFork();
+          },
+        } : undefined);
+        if (codexPtyParkRequestId && !forked) {
+          settleRefusedParkedFork();
+          throw new Error('Codex App parked resume refused before fork');
+        }
         recordHeadlessTurn(target);
       } catch (err) {
         abortSharedTopicDispatch();
