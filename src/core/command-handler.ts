@@ -152,7 +152,11 @@ import { IDLE_AUTO_COMPACT_MIN_CONTEXT_TOKENS, applyIdleAutoCompactSetting, idle
 import { buildSafeInsightReport } from '../services/insight/report.js';
 import type { SafeInsightReport } from '../services/insight/types.js';
 import { invalidWorkingDirs } from '../utils/working-dir.js';
-import { writeRoleFile, deleteRoleFile, resolveRole, resolveRoleFile, resolveTeamRoleFile, writeTeamRoleFile, deleteTeamRoleFile, MAX_ROLE_BYTES } from './role-resolver.js';
+import {
+  writeRoleFile, deleteRoleFile, resolveRole, resolveRoleFile, resolveTeamRoleFile, writeTeamRoleFile,
+  deleteTeamRoleFile, readRoleFileStrict, writeRoleComposition, isRoleCompositionMode, RoleContentRequiredError,
+  MAX_ROLE_BYTES,
+} from './role-resolver.js';
 import { getBotCapability, setBotCapability, clearBotCapability } from '../services/bot-profile-store.js';
 import {
   deleteRoleProfileEntry,
@@ -740,6 +744,32 @@ async function handleRoleCommand(
   const loc = localeForBot(larkAppId);
   const dataDir = config.session.dataDir;
 
+  function writeFailure(): string {
+    const raw = readRoleFileStrict(larkAppId, chatId);
+    const { compositionMode } = resolveRole(larkAppId, chatId, raw.kind === 'readable' ? raw.content : null);
+    if (raw.kind === 'read-error' || compositionMode === null) return t('role.write_unconfirmed', undefined, loc);
+    return t('role.write_failed_state', {
+      mode: compositionMode,
+      bytes: raw.kind === 'readable' ? Buffer.byteLength(raw.content, 'utf-8') : 0,
+    }, loc);
+  }
+
+  function replyAfterWrite(reply: string): Promise<string> {
+    const { effectiveTruncated } = resolveRole(larkAppId, chatId);
+    const truncation = effectiveTruncated ? '\n' + t('role.effective_truncated', undefined, loc) : '';
+    return sessionReply(rootId, reply + truncation);
+  }
+
+  // writeRoleFile/writeRoleComposition truncate the chat body to MAX_ROLE_BYTES
+  // at write time; the post-write resolveRole only reports *combined* overflow,
+  // so an oversized single body in replace mode (or append without team budget
+  // pressure) would otherwise save silently. Detect the input size here.
+  function bodyTruncationNotice(content: string | undefined): string {
+    if (content === undefined) return '';
+    const bytes = Buffer.byteLength(content.trim(), 'utf-8');
+    return bytes > MAX_ROLE_BYTES ? '\n' + t('role.content_truncated', { max: MAX_ROLE_BYTES }, loc) : '';
+  }
+
   // /role profile [...] — reusable suites of per-bot chat roles. Profiles are
   // not a runtime role layer; applying one materializes this bot's entry into
   // the current chat role.
@@ -851,7 +881,13 @@ async function handleRoleCommand(
         await sessionReply(rootId, t('role.profile.apply_missing', { profile: profileId }, loc));
         return;
       }
-      const existing = resolveRoleFile(larkAppId, chatId);
+      const target = content ? readRoleFileStrict(larkAppId, chatId) : null;
+      if (target?.kind === 'read-error') {
+        await sessionReply(rootId, t('role.read_failed', undefined, loc));
+        return;
+      }
+      // 空条目沿用旧的清除行为，非空快照才需要解析当前正文。
+      const existing = target ? target.kind === 'readable' : resolveRoleFile(larkAppId, chatId) !== null;
       const bytes = Buffer.byteLength(content, 'utf-8');
       if (preview) {
         const overwriteLine = existing && !force
@@ -874,7 +910,12 @@ async function handleRoleCommand(
         }
         return;
       }
-      writeRoleFile(larkAppId, chatId, content);
+      try {
+        writeRoleComposition(larkAppId, chatId, 'replace', content);
+      } catch {
+        await sessionReply(rootId, writeFailure());
+        return;
+      }
       if (!quiet) {
         await sessionReply(rootId, t('role.profile.applied', { profile: profileId, bytes, max: MAX_ROLE_PROFILE_ENTRY_BYTES }, loc));
       }
@@ -931,16 +972,49 @@ async function handleRoleCommand(
     return;
   }
 
-  // /role → show the EFFECTIVE role + where it comes from (chat override > team > none)
+  // /role 显示实际注入的正文与来源。
   if (!trimmed) {
-    const { content, source } = resolveRole(larkAppId, chatId);
+    const { content, source, compositionMode, effectiveTruncated } = resolveRole(larkAppId, chatId);
     if (content) {
       const len = Buffer.byteLength(content, 'utf-8');
-      const srcLabel = source === 'chat' ? t('role.src_chat', undefined, loc) : t('role.src_team', undefined, loc);
-      await sessionReply(rootId, `${t('role.current', undefined, loc)} ${srcLabel}\n\`\`\`markdown\n${content}\n\`\`\`\n${t('role.byte_count', { bytes: len, max: MAX_ROLE_BYTES }, loc)}`);
+      const sourceKey = source === 'chat'
+        ? (compositionMode === 'append' ? 'role.src_append' : 'role.src_chat')
+        : 'role.src_team';
+      const srcLabel = t(sourceKey, undefined, loc);
+      const truncation = effectiveTruncated ? '\n' + t('role.effective_truncated', undefined, loc) : '';
+      await sessionReply(rootId, `${t('role.current', undefined, loc)} ${srcLabel}\n\`\`\`markdown\n${content}\n\`\`\`\n${t('role.byte_count', { bytes: len, max: MAX_ROLE_BYTES }, loc)}${truncation}`);
     } else {
       await sessionReply(rootId, t('role.empty', undefined, loc));
     }
+    return;
+  }
+
+  if (trimmed === 'raw') {
+    const raw = readRoleFileStrict(larkAppId, chatId);
+    const reply = raw.kind === 'readable'
+      ? [t('role.raw', undefined, loc), '```markdown', raw.content, '```',
+        t('role.byte_count', { bytes: Buffer.byteLength(raw.content, 'utf-8'), max: MAX_ROLE_BYTES }, loc)].join('\n')
+      : t(raw.kind === 'read-error' ? 'role.read_failed' : 'role.raw_empty', undefined, loc);
+    await sessionReply(rootId, reply);
+    return;
+  }
+
+  const modeMatch = trimmed.match(/^set-mode(?:\s+(\S+)(?:\s+([\s\S]+))?)?$/);
+  if (modeMatch) {
+    const [, mode, content] = modeMatch;
+    if (!isRoleCompositionMode(mode)) {
+      await sessionReply(rootId, t('role.mode_usage', undefined, loc));
+      return;
+    }
+    try {
+      writeRoleComposition(larkAppId, chatId, mode, content);
+    } catch (err) {
+      await sessionReply(rootId, err instanceof RoleContentRequiredError
+        ? t('role.mode_needs_content', undefined, loc)
+        : writeFailure());
+      return;
+    }
+    await replyAfterWrite(t('role.mode_saved', { mode }, loc) + bodyTruncationNotice(content));
     return;
   }
 
@@ -954,7 +1028,7 @@ async function handleRoleCommand(
     }
     writeRoleFile(larkAppId, chatId, content);
     const len = Buffer.byteLength(content, 'utf-8');
-    await sessionReply(rootId, t('role.saved_via_cmd', { bytes: len, max: MAX_ROLE_BYTES }, loc));
+    await replyAfterWrite(t('role.saved_via_cmd', { bytes: len, max: MAX_ROLE_BYTES }, loc) + bodyTruncationNotice(content));
     return;
   }
 
@@ -3047,7 +3121,13 @@ export async function handleCommand(
           try {
             const offers = await offerWorktreeCleanup(appId, result.workingDirs);
             await sendUserMessage(appId, message.senderId,
-              buildDismissReceiptCard({ offers, invokerOpenId: message.senderId, ordinaryGroup: result.ordinaryGroup, loc }), 'interactive');
+              buildDismissReceiptCard({
+                offers,
+                closedSessionCount: result.closedSessionCount,
+                invokerOpenId: message.senderId,
+                ordinaryGroup: result.ordinaryGroup,
+                loc,
+              }), 'interactive');
           } catch (err) { logger.warn(`[dismiss] private receipt failed: ${err}`); }
         } else if (result.status === 'confirm') {
           await sessionReply(rootId, buildDismissConfirmCard({
@@ -7669,7 +7749,7 @@ export async function handleCommand(
 
         // Front guards (fork needs a clean, real, idle source — same as relay).
         // These MUST run before creating either a topic root or a new group.
-        if (isSharedAdoptSession(ds)) {
+        if (isSharedAdoptSession(ds) && !ds.session.existingAppServerEndpoint) {
           await sessionReply(rootId, t('cmd.fork.adopt_not_forkable', undefined, loc));
           break;
         }
@@ -7754,6 +7834,8 @@ export async function handleCommand(
               : result.error === 'not_started_yet' ? 'cmd.fork.not_started_yet'
               : result.error === 'source_changed' ? 'cmd.fork.source_changed'
               : result.error === 'source_check_failed' ? 'cmd.fork.source_check_failed'
+              : result.error === 'fork_source_unavailable' ? 'cmd.fork.fork_source_unavailable'
+              : result.error === 'fork_source_turn_in_progress' ? 'cmd.fork.server_turn_in_progress'
               : undefined;
             if (errKey === 'cmd.fork.unsupported_backend') {
               const cliName = getCliDisplayName((ds.session.cliId ?? getBot(forkAppId).config.cliId ?? 'claude-code') as CliId);
@@ -7907,6 +7989,8 @@ export async function handleCommand(
             : forkResult.error === 'not_started_yet' ? 'cmd.fork.not_started_yet'
             : forkResult.error === 'source_changed' ? 'cmd.fork.source_changed'
             : forkResult.error === 'source_check_failed' ? 'cmd.fork.source_check_failed'
+            : forkResult.error === 'fork_source_unavailable' ? 'cmd.fork.fork_source_unavailable'
+            : forkResult.error === 'fork_source_turn_in_progress' ? 'cmd.fork.server_turn_in_progress'
             : undefined;
           if (errKey === 'cmd.fork.unsupported_backend') {
             const cliName = getCliDisplayName((ds.session.cliId ?? getBot(forkAppId).config.cliId ?? 'claude-code') as CliId);
