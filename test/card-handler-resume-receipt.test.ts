@@ -476,6 +476,11 @@ describe('card-handler resume receipt', () => {
   it.each([false, true])('restores an opted-in session without text (cards disabled: %s)', async disableStreamingCard => {
     configureBot({ suppressResumeSuccessNotice: true, disableStreamingCard });
     const { handler, workerPool, resumeSession: mockedResume } = await fresh();
+    // fresh() resets the module registry, so grab the same logger instance the
+    // freshly imported card-handler uses; its terminal resume log marks the
+    // fire-and-forget card-repost + receipt chain as settled.
+    const { logger: testLogger } = await import('../src/utils/logger.js');
+    const infoSpy = vi.spyOn(testLogger, 'info').mockImplementation(() => undefined);
     const ds = makeDs('copilot', 'native-session-id');
     mockedResume.mockResolvedValue({ ok: true, ds });
     const sessionReply = vi.fn(async () => 'om_reply');
@@ -484,6 +489,9 @@ describe('card-handler resume receipt', () => {
 
     await handler.handleCardAction(resumeAction(), deps, APP_ID);
     await vi.waitFor(() => expect(deleteMessageMock).toHaveBeenCalledWith(APP_ID, 'om_card'));
+    await vi.waitFor(() => expect(
+      infoSpy.mock.calls.some(call => String(call[0] ?? '').includes('Resumed via card button')),
+    ).toBe(true));
 
     expect(repostedCardCount(sessionReply)).toBe(disableStreamingCard ? 0 : 1);
     expect(textReceipt(sessionReply)).toBe('');

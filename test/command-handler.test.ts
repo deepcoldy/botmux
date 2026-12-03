@@ -9618,6 +9618,40 @@ describe('handleCommand', () => {
       expect(reply).not.toContain('tmux pane');
     });
 
+    it('/adopt <id> suppresses the ordinary resume receipt when the bot opted in', async () => {
+      const previousGetBot = vi.mocked(getBot).getMockImplementation()!;
+      vi.mocked(getBot).mockImplementation(((id?: string) => {
+        const bot = defaultGetBot(id ?? LARK_APP_ID);
+        return { ...bot, config: { ...bot.config, suppressResumeSuccessNotice: true } } as any;
+      }) as any);
+      onTestFinished(() => { vi.mocked(getBot).mockImplementation(previousGetBot); });
+      const scratch = makeDaemonSession({
+        hasHistory: false,
+        session: makeSession({ sessionId: 'scratch-session', cliId: undefined }),
+      });
+      const closed = makeSession({
+        sessionId: 'adopt-quiet-id',
+        status: 'closed',
+        cliId: 'claude-code',
+        cliSessionId: 'adopt-quiet-native-id',
+      });
+      const restored = makeDaemonSession({ session: { ...closed, status: 'active' } });
+      vi.mocked(sessionStore.getOwnedSession).mockReturnValueOnce(closed);
+      vi.mocked(resumeSession).mockResolvedValueOnce({ ok: true, ds: restored });
+      const deps = makeDeps(scratch);
+
+      await handleCommand(
+        '/adopt',
+        ROOT_ID,
+        makeLarkMessage('/adopt adopt-quiet-id'),
+        deps,
+        LARK_APP_ID,
+      );
+
+      expect(resumeSession).toHaveBeenCalledWith(closed.sessionId, deps.activeSessions);
+      expect(deps.sessionReply).not.toHaveBeenCalled();
+    });
+
     it('resolves a closed Botmux session by its CLI-native id without duplicating ownership', async () => {
       const scratch = makeDaemonSession({
         hasHistory: false,

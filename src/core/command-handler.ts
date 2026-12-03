@@ -6156,7 +6156,7 @@ export async function handleCommand(
             }
 
             const result = await resumeSession(managedTarget.sessionId, activeSessions);
-            const notice = resumeResultMessage(result, loc);
+            const notice = resumeResultMessage(result, loc, true);
             if (notice) await sessionReply(rootId, notice);
             break;
           }

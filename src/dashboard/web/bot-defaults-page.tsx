@@ -782,6 +782,7 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any): BotDefau
     streamingCardFoldedLayout: resolveStreamingCardFoldedLayout(body),
     pinStreamingCard: body.pinStreamingCard,
     silentTurnReactions: body.silentTurnReactions,
+    suppressResumeSuccessNotice: body.suppressResumeSuccessNotice,
     codexAppCleanInput: body.codexAppCleanInput,
     codexBrowser: body.codexBrowser,
     codexBrowserAutoApproveOrigins: body.codexBrowserAutoApproveOrigins,
@@ -7549,6 +7550,7 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
   const [foldedLayout, setFoldedLayout] = useState(resolveStreamingCardFoldedLayout(bot));
   const [pinStreamingCard, setPinStreamingCard] = useState(bot.pinStreamingCard === true);
   const [silentReactions, setSilentReactions] = useState(bot.silentTurnReactions === true);
+  const [quietResumeNotice, setQuietResumeNotice] = useState(bot.suppressResumeSuccessNotice === true);
   const [writableLink, setWritableLink] = useState(bot.writableTerminalLinkInCard === true);
   const [goalStatusCard, setGoalStatusCard] = useState(bot.goalStatusCard === true);
   const [followUpReply, setFollowUpReply] = useState(bot.followUpReply === true);
@@ -7572,6 +7574,7 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
     setFoldedLayout(resolveStreamingCardFoldedLayout(bot));
     setPinStreamingCard(bot.pinStreamingCard === true);
     setSilentReactions(bot.silentTurnReactions === true);
+    setQuietResumeNotice(bot.suppressResumeSuccessNotice === true);
     setWritableLink(bot.writableTerminalLinkInCard === true);
     setGoalStatusCard(bot.goalStatusCard === true);
     setFollowUpReply(bot.followUpReply === true);
@@ -7583,7 +7586,7 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
     setCotEnabled(bot.cotEnabled !== false);
     setShowTools(bot.replyCardShowTools !== false);
     setNativeCot(bot.replyCardNativeCot === true);
-  }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.pinStreamingCard, bot.privateCard, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.cotEnabled, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.silentTurnReactions, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
+  }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.pinStreamingCard, bot.privateCard, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.cotEnabled, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
 
   async function savePatch(patch: CardPrefPatch, key: string, rollback?: () => void): Promise<void> {
     await saveBotField({
@@ -7690,6 +7693,20 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
             />
             <p role="status" data-card-pref-moot className="bd-card-mode-note">{tr('botDefaults.manualCardHint')}</p>
           </div>
+          <ToggleRow
+            checked={quietResumeNotice}
+            disabled={busy !== null}
+            supported={supports('suppressResumeSuccessNotice')}
+            dataAction="toggle-quiet-resume-notice"
+            title={tr('botDefaults.suppressResumeSuccessNotice')}
+            description={tr('botDefaults.suppressResumeSuccessNoticeDescription')}
+            help={tr('botDefaults.suppressResumeSuccessNoticeHelp')}
+            onChange={checked => {
+              const previous = quietResumeNotice;
+              setQuietResumeNotice(checked);
+              void savePatch({ suppressResumeSuccessNotice: checked }, 'quiet-resume-notice', () => setQuietResumeNotice(previous));
+            }}
+          />
           <ToggleRow
             checked={goalStatusCard}
             disabled={busy !== null}

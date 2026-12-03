@@ -247,6 +247,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     streamingCardFoldedLayout: resolveStreamingCardFoldedLayout(j ?? {}),
     pinStreamingCard: j?.pinStreamingCard === true,
     silentTurnReactions: j?.silentTurnReactions === true,
+    suppressResumeSuccessNotice: j?.suppressResumeSuccessNotice === true,
     codexAppCleanInput: j?.codexAppCleanInput === true,
     codexBrowser: j?.codexBrowser === true
       || (typeof j?.codexBrowser === 'object' && j.codexBrowser?.enabled === true),
