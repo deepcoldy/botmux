@@ -43,7 +43,8 @@ it('preserves dotted Duty names and business identifiers while masking real JWTs
   }
 });
 
-async function execute(native: boolean, payload: unknown, identity = 'machine', status = 200, revoked = false, name = 'demo-duty') {
+async function execute(native: boolean, payload: unknown, identity = 'machine', status = 200, revoked = false, name = 'demo-duty',
+  accountUsername: string | null | undefined = undefined) {
   const seen: any[] = [], audits: any[] = [];
   let dispatched = false;
   const server = createServer((req, res) => { seen.push({ path: req.url, headers: req.headers }); res.writeHead(status); res.end(JSON.stringify(payload)); });
@@ -55,7 +56,9 @@ async function execute(native: boolean, payload: unknown, identity = 'machine', 
   };
   const root = mkdtempSync(join(tmpdir(), 'duty-api-')); roots.push(root);
   const lease = (kind: string): any => ({ jwt: `${kind}-lease-secret`, kind, region: 'cn', source: kind === 'machine' ? 'machine' : 'local',
-    accountUsername: `${kind}.user`, accountFingerprint: `sha256:${kind}`, expiresAt: Date.now() + 60_000,
+    ...(accountUsername === undefined ? { accountUsername: `${kind}.user` }
+      : accountUsername === null ? {} : { accountUsername }),
+    accountFingerprint: `sha256:${kind}`, expiresAt: Date.now() + 60_000,
     stillCurrent: async () => revoked && dispatched ? 'authorization_revoked' : undefined });
   const host = createBytedcliHostApiRunner({}, () => true, transport);
   const executor = new BytedcliExecutor({ privateRoot: root, trustedCli: async () => { throw new Error('native dependency installation forbidden'); },
@@ -122,6 +125,12 @@ it('discards the response when the lease is revoked after dispatch', async () =>
   const s = await execute(true, detail(), 'actor', 200, true);
   expect(s.result.outcome).toBe('rejected');
   expect(s.output).not.toContain('user.a');
+});
+it.each([null, '', 'bad user', 'a\r\nX-Inject: 1', 'a:b'])('rejects Duty dispatch when the verified action username is missing or malformed: %#', async username => {
+  const s = await execute(true, detail(), 'machine', 200, false, 'demo-duty', username);
+  expect(s.result).toMatchObject({ outcome: 'rejected', errorCode: 'actor_identity_unverified' });
+  // The identity guard runs before any HTTP request is built or sent.
+  expect(s.seen).toEqual([]);
 });
 it('keeps native Duty policy and canonical reparse while rejecting overrides and extra input', () => {
   const operation = parse(args(true));
