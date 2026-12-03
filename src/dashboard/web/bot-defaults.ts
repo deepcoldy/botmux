@@ -164,7 +164,8 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.substituteEnabled', 'botDefaults.substituteTargets', 'botDefaults.substituteChats',
       'botDefaults.substituteExcludedChats', 'botDefaults.substituteReplyMode', 'botDefaults.substituteDisclosure',
       'botDefaults.substituteControlCard', 'botDefaults.substituteTopicGroups', 'botDefaults.substituteTopicActive',
-      'botDefaults.substituteKeywords', 'botDefaults.substituteTopicSessions', 'botDefaults.substituteIntentPlugin',
+      'botDefaults.substituteKeywords', 'botDefaults.substituteIgnoreMutual', 'botDefaults.substituteIgnoredSenders',
+      'botDefaults.substituteTopicSessions', 'botDefaults.substituteIntentPlugin',
     ],
   },
   {
@@ -490,6 +491,8 @@ export type BotSubstituteTarget = {
 };
 
 export type BotSubstituteMode = {
+  ignoreMentionsBetweenTargets?: boolean;
+  ignoredSenderOpenIds?: string[];
   enabled: boolean;
   targets: BotSubstituteTarget[];
   keywords?: string[];
