@@ -376,6 +376,32 @@ describe('botmux send per-turn final idempotency', () => {
     } finally { rmSync(f.root, { recursive: true, force: true }); }
   }, 60_000);
 
+  it('does not pre-read a one-shot FIFO for a promoted empty-body pure-file send', () => {
+    const f = createFixture();
+    const fifo = join(f.root, 'promoted-pipe.md');
+    try { execFileSync('mkfifo', [fifo], { stdio: 'ignore' }); }
+    catch { rmSync(f.root, { recursive: true, force: true }); return; } // mkfifo unavailable — skip
+    writeFileSync(join(f.dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify({
+      sessionId: f.sessionId, turnId: f.turnId, steerPromotedTurn: true,
+    }));
+    // The one-shot writer's single write is the only bytes the FIFO carries.
+    // A content hash that opens the FIFO before upload consumes those bytes;
+    // the upload's second open then blocks with no writer until the spawn
+    // timeout (result.status === null). Non-regular files must keep the stat
+    // identity and the zero-pre-read path.
+    const writer = spawn('sh', ['-c', `printf promoted-fifo-bytes > '${fifo}'`], { stdio: 'ignore' });
+    try {
+      const start = Date.now();
+      const r = f.run('auxiliary', '', ['--files', fifo]);
+      expect(r.result.status, String(r.result.stderr)).toBe(0);
+      expect(r.requests.length).toBeGreaterThan(0);
+      expect(Date.now() - start).toBeLessThan(10_000);
+    } finally {
+      writer.kill('SIGKILL');
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  }, 45_000);
+
   it.each([
     ['file', (f: { root: string }, attempt: number, bytes: string) => ['--files', restage(f, attempt, 'report.md', bytes)]],
     ['video', (f: { root: string }, attempt: number, bytes: string) => [

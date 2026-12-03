@@ -14604,7 +14604,17 @@ async function cmdSend(
   // durable final-answer fingerprint needs the bytes. The bounded streaming
   // pass avoids materializing either a full UTF-8 string or a second Buffer.
   if (fileOnlyPrimaryRequested) {
-    const needsTurnFingerprint = !!currentTurnId && effectiveResponseKind === 'final';
+    // `--files` is read exactly once, by the upload, and a one-shot FIFO is a
+    // supported shape (see the regular-file gate below, which deliberately
+    // excludes files). Hashing a non-regular file here would consume the
+    // one-shot writer's bytes; the upload's second open would then block with
+    // no writer. Only regular files get the `file-only:sha256:` content
+    // marker; non-regular files keep the stat identity in attachmentIdentity
+    // and take the zero-pre-read path when there are no expected links.
+    const fileOnlyRegular = statSync(files[0]).isFile();
+    const needsTurnFingerprint = !!currentTurnId
+      && effectiveResponseKind === 'final'
+      && fileOnlyRegular;
     if (expectedLinks.length > 0 || needsTurnFingerprint) {
       const inspection = await inspectFileOnlyAttachment(
         files[0],
