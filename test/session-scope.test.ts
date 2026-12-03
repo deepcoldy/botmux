@@ -66,6 +66,68 @@ describe('owned session systemd scope', () => {
     })).toBe(99);
   });
 
+  it('resolves only a single live direct payload when the kernel omits task children', () => {
+    const wrapped = wrapCommandInSessionScope('probe', 'cli', [], undefined,
+      { cleanupSupported: true, memoryControllerSupported: false }, {}, undefined, SHARED);
+    const commandLine = wrapped.args.join('\0') + '\0';
+    const files = new Map([
+      ['/proc/99/cmdline', commandLine],
+      ['/proc/123/stat', '123 (codex worker) S 99 123'],
+      ['/proc/124/stat', '124 (exited helper) Z 99 124'],
+      ['/proc/125/stat', '125 (grandchild) S 123 125'],
+    ]);
+    const resolve = () => sessionScopePayloadPid(99, {
+      platform: 'linux',
+      readProcEntries: () => ['99', '123', '124', '125', '126', 'self'],
+      readFile: path => {
+        const contents = files.get(path);
+        if (contents === undefined) throw Object.assign(new Error(path), { code: 'ENOENT' });
+        return contents;
+      },
+    });
+    expect(resolve()).toBe(123);
+    files.set('/proc/126/stat', '126 (another direct child) S 99 126');
+    expect(resolve()).toBe(99);
+    files.delete('/proc/126/stat');
+    files.set('/proc/99/cmdline', '/bin/sh\0-i\0');
+    expect(resolve()).toBe(99);
+  });
+
+  it('fails closed when a fallback candidate stat fails with a non-ENOENT error', () => {
+    const wrapped = wrapCommandInSessionScope('probe', 'cli', [], undefined,
+      { cleanupSupported: true, memoryControllerSupported: false }, {}, undefined, SHARED);
+    const commandLine = wrapped.args.join('\0') + '\0';
+    const files = new Map([
+      ['/proc/99/cmdline', commandLine],
+      ['/proc/123/stat', '123 (codex worker) S 99 123'],
+    ]);
+    // Error code thrown for /proc/126/stat; null means the file is absent (ENOENT).
+    let stat126Code: string | null = 'EACCES';
+    const resolve = () => sessionScopePayloadPid(99, {
+      platform: 'linux',
+      readProcEntries: () => ['99', '123', '126', 'self'],
+      readFile: path => {
+        if (path === '/proc/126/stat' && stat126Code !== null) {
+          throw Object.assign(new Error(`${path} read denied`), { code: stat126Code });
+        }
+        const contents = files.get(path);
+        if (contents === undefined) throw Object.assign(new Error(path), { code: 'ENOENT' });
+        return contents;
+      },
+    });
+    // One readable direct child (123) plus a candidate whose stat is denied:
+    // parentage of every candidate cannot be established, so retain the
+    // supervisor pid and keep the input guard.
+    expect(resolve()).toBe(99);
+    // Positive control: ENOENT means the candidate exited between the /proc
+    // listing and the stat read; it is skipped and unique child 123 is adopted.
+    stat126Code = 'ENOENT';
+    expect(resolve()).toBe(123);
+    // Any other non-ENOENT read error (EIO, …) likewise fails closed.
+    stat126Code = 'EIO';
+    expect(resolve()).toBe(99);
+  });
+
   /** Runs a wrapped payload through the real supervisor and a fake systemd-run
    *  that, like `systemd-run --scope`, execs the payload in place (a tmux server
    *  may migrate the original pane PID after that exec). */

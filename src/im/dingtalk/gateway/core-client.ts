@@ -23,6 +23,7 @@ export class DingtalkHttpCore implements DingtalkCore {
     url: string;
     bootId: string;
     credential: string;
+    signal?: AbortSignal;
     request?: typeof fetchDaemonIpc;
   }) {
     const url = new URL(options.url);
@@ -38,7 +39,8 @@ export class DingtalkHttpCore implements DingtalkCore {
     try {
       response = await (this.options.request ?? fetchDaemonIpc)(this.port, path, {
         method: body === undefined ? 'GET' : 'POST',
-        redirect: 'error', signal: AbortSignal.timeout(15_000),
+        redirect: 'error', signal: this.options.signal
+          ? AbortSignal.any([this.options.signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000),
         headers: { 'content-type': 'application/json', [EXPECTED_CORE_BOOT_HEADER]: this.options.bootId },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       }, this.options.credential);
