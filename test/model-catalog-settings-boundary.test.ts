@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildModelChoicesResponse, createModelCatalog } from '../src/services/model-catalog.js';
 import { CLAUDE_STATIC_FALLBACK_MARKER, detectClaudeModels, readClaudeReplaceCatalogue, readClaudeSettingsSnapshot } from '../src/adapters/cli/claude-model-catalog.js';
+import { authorizeClaudeModelWrite } from '../src/services/claude-replace-policy.js';
 
 const fsState = vi.hoisted(() => ({
   realReadFileSync: ((..._args: unknown[]) => undefined) as (...args: any[]) => any,
@@ -259,5 +260,47 @@ describe('Claude settings 缓存边界（R4）', () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe('R23 authorizeClaudeModelWrite 统一写入授权', () => {
+  const savedEnv = {
+    base: process.env.ANTHROPIC_BASE_URL, token: process.env.ANTHROPIC_AUTH_TOKEN, sandbox: process.env.BOTMUX_SANDBOX,
+  };
+  afterEach(() => {
+    if (savedEnv.base !== undefined) process.env.ANTHROPIC_BASE_URL = savedEnv.base; else delete process.env.ANTHROPIC_BASE_URL;
+    if (savedEnv.token !== undefined) process.env.ANTHROPIC_AUTH_TOKEN = savedEnv.token; else delete process.env.ANTHROPIC_AUTH_TOKEN;
+    if (savedEnv.sandbox !== undefined) process.env.BOTMUX_SANDBOX = savedEnv.sandbox; else delete process.env.BOTMUX_SANDBOX;
+  });
+
+  it('customModelsOnly 时只放行 Bot custom 名单，空 model 放行', () => {
+    const bot = { cliId: 'claude-code' as const, customModelsOnly: true, customModels: ['team-model'] };
+    expect(authorizeClaudeModelWrite(bot, 'claude-code', 'team-model')).toEqual({ allowed: true });
+    expect(authorizeClaudeModelWrite(bot, 'claude-code', '')).toEqual({ allowed: true });
+    expect(authorizeClaudeModelWrite(bot, 'claude-code', undefined)).toEqual({ allowed: true });
+    expect(authorizeClaudeModelWrite(bot, 'claude-code', 'opus')).toEqual({ allowed: false, reason: 'model_not_in_custom_picker' });
+    // settings replace 名单即使存在也不叠加（helper 不应被调用影响结果）。
+    expect(authorizeClaudeModelWrite({ ...bot, cliConfigDir: '/nonexistent-profile' }, 'claude-code', 'settings-model'))
+      .toEqual({ allowed: false, reason: 'model_not_in_custom_picker' });
+  });
+
+  it('非 customOnly 时按当前 settings replace 名单授权', () => {
+    const root = mkdtempSync(join(tmpdir(), 'pr4370-r23-policy-'));
+    writeFileSync(join(root, 'settings.json'), JSON.stringify({
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'custom-model' }] },
+    }));
+    delete process.env.ANTHROPIC_BASE_URL; delete process.env.ANTHROPIC_AUTH_TOKEN; delete process.env.BOTMUX_SANDBOX;
+    try {
+      const bot = { cliId: 'claude-code' as const, cliConfigDir: root };
+      expect(authorizeClaudeModelWrite(bot, 'claude-code', 'custom-model')).toEqual({ allowed: true });
+      expect(authorizeClaudeModelWrite(bot, 'claude-code', 'opus')).toEqual({ allowed: false, reason: 'config_selection_changed' });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('非 Claude Bot 无约束放行', () => {
+    const bot = { cliId: 'codex' as const };
+    expect(authorizeClaudeModelWrite(bot, 'codex', 'gpt-5')).toEqual({ allowed: true });
   });
 });
