@@ -23,8 +23,15 @@ import { expandHome, validateWorkingDir } from './working-dir.js';
 import { config } from '../config.js';
 import { assistantMultiUserGroupsOff, assistantSoloGroupAdmission, resolveAssistantSpawn } from './assistant-spawn.js';
 import * as sessionStore from '../services/session-store.js';
+import type { TakeoverFailureBudget } from './takeover-failure-budget.js';
 import { groupContextEpoch, groupContextForPrompt } from '../services/group-context-prompt.js';
-import { getRuntimeTask, scheduledWorkingDirSwapReason, updateRuntimeTaskState } from './scheduler.js';
+import {
+  bindRuntimeTaskRootMessageId,
+  completeRuntimeTaskRootSession,
+  getRuntimeTask,
+  getRuntimeTaskRootAwaitingSession,
+  scheduledWorkingDirSwapReason,
+} from './scheduler.js';
 import * as messageQueue from '../services/message-queue.js';
 import { downloadMessageResource, listChatBotMembers, UserTokenMissingError } from '../im/lark/client.js';
 import { logger } from '../utils/logger.js';
@@ -121,7 +128,7 @@ import {
 import type { DaemonSession, GroupJoinContext } from './types.js';
 import { stagePendingRepoSetup, persistPendingRepoCardMessageId, restorePendingRepoRuntime, restoreQueuedActivationRawInput } from './pending-repo-journal.js';
 import { announceSessionRow, clearAgentAttention, markSessionActivity, stampHumanActivity, announcePendingRepoSession } from './session-activity.js';
-import { noteTurnStarted } from './turn-outcome.js';
+import { noteTurnDispatched, noteTurnStarted } from './turn-outcome.js';
 import { applyFollowActive, followActiveOpenedFreshTopic, recordFollowActiveFreshTopic } from './schedule-follow-active.js';
 import { resolveScheduleModelOverride } from './schedule-model-override.js';
 import { scanMultipleProjects } from '../services/project-scanner.js';
@@ -4105,11 +4112,19 @@ export async function restoreActiveSessions(
       // registers at the real om_ key (sessionAnchorId reads the cleared
       // marker + thread scope) instead of the stable virtual slot.
       if (binding.routingAnchor.startsWith('schedule-task:')) {
-        updateRuntimeTaskState(
-          session.deferredScheduleRun.taskId,
-          { rootMessageId: binding.rootMessageId },
-          larkAppId,
-        );
+        try {
+          bindRuntimeTaskRootMessageId(
+            session.deferredScheduleRun.taskId,
+            binding.rootMessageId,
+            larkAppId,
+            'task-materialize',
+          );
+        } catch (err) {
+          logger.error(
+            `[${session.sessionId.substring(0, 8)}] Failed to bind materialized task root for `
+            + `${session.deferredScheduleRun.taskId}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
         session.scope = 'thread';
         ds.scope = 'thread';
         session.deferredScheduleRun = undefined;
@@ -4654,6 +4669,12 @@ export async function ensureTerminalWorkerPort(ds: DaemonSession): Promise<numbe
   return ds.workerPort ?? undefined;
 }
 
+export interface DurableActiveSessionTakeoverOptions {
+  remoteResumeMode?: 'reattach' | 'close-control' | 'orphan-reconcile';
+  /** Ordinary message/handoff takeovers only; orphan proofs stay unbudgeted. */
+  failureBudget?: { budget: TakeoverFailureBudget; sessionKey: string };
+}
+
 export type DurableActiveSessionTakeoverResult =
   | { ok: true; ds: DaemonSession }
   | {
@@ -4668,14 +4689,20 @@ export type DurableActiveSessionTakeoverResult =
       activeSessionId?: string;
     };
 
-function activeCanonicalTakeoverUnsupportedReason(session: Session): string | undefined {
+function activeCanonicalTakeoverUnsupportedReason(
+  session: Session,
+  options?: DurableActiveSessionTakeoverOptions,
+): string | undefined {
   if (session.status !== 'active') return 'canonical Session is not active';
   if (!session.larkAppId) return 'canonical Session has no Lark application identity';
   if (session.backendType !== 'remote-runner' && session.cliId !== 'remote-runner') {
     return 'canonical Session does not use the Remote Runner backend';
   }
   const remote = normalizeRemoteRunnerBackendState(session.remoteBackendState);
-  if (!remote?.remoteSessionId) {
+  const allowProviderOnlyReattach = options?.remoteResumeMode === 'reattach'
+    && (session.remoteBackendState == null
+      || (remote?.generation === 0 && !remote.remoteSessionId && !remote.agentThreadId));
+  if (!remote?.remoteSessionId && !allowProviderOnlyReattach) {
     return 'canonical Session has no resumable Remote Runner state';
   }
   let requiredCapabilities: readonly string[] | undefined;
@@ -4684,8 +4711,13 @@ function activeCanonicalTakeoverUnsupportedReason(session: Session): string | un
   } catch {
     return 'canonical Session application is not configured on this replica';
   }
-  if (!requiredCapabilities?.includes('turn_recovery')) {
+  if (options?.remoteResumeMode !== 'orphan-reconcile'
+      && !requiredCapabilities?.includes('turn_recovery')) {
     return 'Remote Runner turn_recovery is not required on this replica';
+  }
+  if (options?.remoteResumeMode === 'orphan-reconcile'
+      && !requiredCapabilities?.includes('orphan_reconciliation')) {
+    return 'Remote Runner orphan_reconciliation is not required on this replica';
   }
   if (session.title?.startsWith('Adopt:') || session.adoptedFrom) {
     return 'adopted Sessions do not support active takeover';
@@ -4710,8 +4742,9 @@ function activeCanonicalTakeoverUnsupportedReason(session: Session): string | un
 export async function takeOverDurableActiveRemoteSession(
   canonical: Session,
   activeSessions: Map<string, DaemonSession>,
+  options?: DurableActiveSessionTakeoverOptions,
 ): Promise<DurableActiveSessionTakeoverResult> {
-  const unsupported = activeCanonicalTakeoverUnsupportedReason(canonical);
+  const unsupported = activeCanonicalTakeoverUnsupportedReason(canonical, options);
   if (unsupported) return { ok: false, error: 'unsupported_session', detail: unsupported };
   const expectedAppId = canonical.larkAppId!;
   const expectedSessionId = canonical.sessionId;
@@ -4841,7 +4874,13 @@ export async function takeOverDurableActiveRemoteSession(
     let admission: 'accepted' | 'deferred' | 'rejected' | undefined;
     let started = false;
     try {
-      started = forkWorker(ds, '', { resume: true, remoteResumeMode: 'reattach' }, {
+      const resumeMode = options?.remoteResumeMode ?? 'reattach';
+      started = forkWorker(ds, '', { resume: true }, {
+        remoteResumeMode: resumeMode,
+        ...(options?.failureBudget ? {
+          onPreReadyExit: () => options.failureBudget!.budget.recordFailure(options.failureBudget!.sessionKey),
+          onWorkerReady: () => options.failureBudget!.budget.recordSuccess(options.failureBudget!.sessionKey),
+        } : {}),
         deferDuringDeviceIsolation: false,
         onAdmission: value => { admission = value; },
       });
@@ -4852,6 +4891,7 @@ export async function takeOverDurableActiveRemoteSession(
       );
     }
     if (!started || admission !== 'accepted' || !ds.worker || ds.worker.killed) {
+      options?.failureBudget?.budget.recordFailure(options.failureBudget.sessionKey);
       if (activeSessions.get(key) === ds) activeSessions.delete(key);
       persisted.restoreQuarantinedAt = new Date().toISOString();
       try { sessionStore.updateSession(persisted); } catch { /* retry remains fail-closed */ }
@@ -5451,13 +5491,20 @@ export async function executeScheduledTask(
   // Runs before position/scope resolution so the rest of the fire path sees
   // an ordinary retained-topic / new-topic task.
   const taskBeforeFollowActive = task;
-  const persistLanding = (id: string, rootMessageId: string, appId?: string) => {
-    if (!updateRuntimeTaskState(id, { rootMessageId }, appId)) {
+  const persistLanding = (id: string, rootMessageId: string, appId?: string, options?: { awaitSession?: boolean }) => {
+    if (!bindRuntimeTaskRootMessageId(id, rootMessageId, appId ?? larkAppId, 'follow-active', options)) {
       throw new Error(`schedule task ${id} no longer exists`);
     }
   };
-  task = applyFollowActive(task, { persist: persistLanding });
+  const awaitingFollowActiveRoot = getRuntimeTaskRootAwaitingSession(task.id, larkAppId);
+  task = awaitingFollowActiveRoot
+    // A fresh seed may already be public while no session owns it yet. Pin the
+    // durable after-root instead of interpreting "nothing open" as permission
+    // to publish another fresh topic.
+    ? { ...task, rootMessageId: awaitingFollowActiveRoot, executionPosition: 'topic', scope: 'thread' }
+    : applyFollowActive(task, { persist: persistLanding, persistRequired: true });
   const followActiveFreshTopic = followActiveOpenedFreshTopic(taskBeforeFollowActive, task);
+  const followActiveSessionPending = followActiveFreshTopic || awaitingFollowActiveRoot !== undefined;
 
   const larkClient = await import('../im/lark/client.js');
   const { getChatMode, sendMessage, replyMessage } = larkClient;
@@ -5741,7 +5788,7 @@ export async function executeScheduledTask(
       // next fire stays here (step 3) instead of opening one more topic. A
       // silent fresh topic has no real root yet (deferred until the first
       // `botmux send`), so it is not recorded and the next fire re-resolves.
-      if (followActiveFreshTopic) recordFollowActiveFreshTopic(taskBeforeFollowActive, anchor, persistLanding);
+      if (followActiveFreshTopic) recordFollowActiveFreshTopic(taskBeforeFollowActive, anchor, persistLanding, { persistRequired: true });
     }
   } else if (executionPosition === 'task') {
     // Dedicated per-task topic, first fire: the task has no materialized root
@@ -5797,10 +5844,11 @@ export async function executeScheduledTask(
           const topicSeed = topicTitle
             || t('scheduler.task_started', { name: task.name }, localeForBot(larkAppId));
           const seed = await sendMessage(larkAppId, task.chatId, topicSeed);
-          // Write the root straight into the task row (store call, not the
-          // scheduler wrapper/event bus): every later fire resolves to this
-          // exact thread and resumes the session created below.
-          updateRuntimeTaskState(task.id, { rootMessageId: seed }, larkAppId);
+          // The published seed and its before/after transition intent commit
+          // together. If sidecar binding fails, the root and intent remain
+          // pending: this fire stops, and the next fire replays recovery before
+          // routing instead of posting another visible seed.
+          bindRuntimeTaskRootMessageId(task.id, seed, larkAppId, 'task-materialize');
           return { anchor: seed, rootMessageId: seed, isContinuation: false };
         },
       );
@@ -5952,6 +6000,16 @@ export async function executeScheduledTask(
   }
 
   const key = sessionKey(anchor, larkAppId);
+  const settleFollowActiveSession = (): void => {
+    if (!followActiveSessionPending) return;
+    try {
+      completeRuntimeTaskRootSession(taskBeforeFollowActive.id, anchor, larkAppId);
+    } catch (error) {
+      // The turn already reached its worker. Keep the awaiting intent for the
+      // next fire rather than converting this into a second dispatch failure.
+      logger.warn(`[scheduler] Could not clear follow-active session intent for ${taskBeforeFollowActive.id}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
   return withActiveSessionKeyLock(activeSessions, key, async () => {
     // Reuse the canonical owner only when it is an actual conversation.  A
     // worker:null entry is also used for deliberately non-runnable states:
@@ -6104,6 +6162,8 @@ export async function executeScheduledTask(
               scheduledTurnId,
               scheduledTrustedCaller ? { trustedCaller: scheduledTrustedCaller } : {},
             )) {
+              noteTurnDispatched(existing, scheduledTurnId);
+              settleFollowActiveSession();
               logger.info(`[scheduler] Task "${task.name}" injected into live session ${existing.session.sessionId}${silent ? ' (silent)' : ''}`);
               return 'dispatched';
             }
@@ -6120,12 +6180,15 @@ export async function executeScheduledTask(
             if (silent) disarmRefusedSilentScheduledTurn(existing, scheduledTurnId);
             return 'deferred';
           }
-          forkWorker(existing, input, { resume: existing.hasHistory, turnId: scheduledTurnId });
+          if (forkWorker(existing, input, { resume: existing.hasHistory, turnId: scheduledTurnId })) {
+            noteTurnDispatched(existing, scheduledTurnId);
+          }
         } catch (err) {
           if (silent) disarmSilentScheduledTurn(existing, scheduledTurnId);
           throw err;
         }
         logger.info(`[scheduler] Task "${task.name}" cold-resumed session ${existing.session.sessionId}${silent ? ' (silent)' : ''}`);
+        settleFollowActiveSession();
         return 'dispatched';
       }
 
@@ -6274,7 +6337,7 @@ export async function executeScheduledTask(
         await closeSession(session.sessionId);
         return 'deferred';
       }
-      forkWorker(ds, prompt, scheduledTurnId);
+      if (forkWorker(ds, prompt, scheduledTurnId)) noteTurnDispatched(ds, scheduledTurnId);
     } catch (err) {
       if (silent) disarmSilentScheduledTurn(ds, scheduledTurnId);
       await releaseStartRefusedForMissingDir(ds, err);
@@ -6284,6 +6347,7 @@ export async function executeScheduledTask(
     ds.pendingPrompt = undefined;
 
     logger.info(`[scheduler] Task "${task.name}" (${task.id}) spawned (session: ${session.sessionId}, scope: ${runtimeScope}, anchor: ${anchor}, continuation: ${isContinuation}${silent ? ', silent' : ''})`);
+    settleFollowActiveSession();
     return 'dispatched';
   });
 }

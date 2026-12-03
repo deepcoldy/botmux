@@ -131,7 +131,7 @@ export function sandboxWithholdsBotSecret(
 ): boolean {
   // Personal-assistant mode always withholds the secret: an owner's sandbox
   // must not be able to mint the bot's tenant token and read other owners' chats.
-  if (botCfg.sandboxWithholdBotSecret !== true && botCfg.assistantMode !== true && botCfg.protectedResults !== true) return false;
+  if (botCfg.sandboxWithholdBotSecret !== true && botCfg.assistantMode !== true) return false;
   try {
     return resolveSandboxMode({ configSandbox: botCfg.sandbox, readIsolation: botCfg.readIsolation, envValue }) === 'oncall';
   } catch { return false; }

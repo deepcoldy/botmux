@@ -248,7 +248,7 @@ const CONSUMERS: Record<string, Rule> = {
     why: 'Assistant-mode owner left / mode enabled: stops workers that cannot be suspended; '
       + 'no UI is waiting, the wrapper logs refusal and residual.',
   },
-  'daemon.ts::handleThreadReplyAdmitted::closeSession': {
+  'daemon.ts::handleThreadReplyAdmittedInner::closeSession': {
     category: 'user_surface',
     why: '`@session fresh` (dispatch --into --session-mode fresh) on a live topic session: a refusal '
       + 'keeps the session and replies error + remote taskId in the topic; a residual is replied with '
@@ -322,6 +322,15 @@ const CONSUMERS: Record<string, Rule> = {
   'daemon.ts::retireVcMeetingCodexAppDispatchAfterBackingMissing::closeCliMismatchedSessionsForBot': {
     category: 'background',
     why: 'VC retire path resweep; the sweep counts residual and failed.',
+  },
+  'daemon.ts::terminalizeOrphanSession::closeSession': {
+    category: 'background',
+    why: 'Orphan-reconciliation terminalization runs only after the provider '
+      + 'authoritatively proves the remote lineage is gone (missing-remote proof), so '
+      + 'there is no residual remote session; closeSession failures return {ok:false} and '
+      + 'the remote control resolver settles the control as not_applied for retry while '
+      + 'the proof owner is abandoned/retried. The user-facing orphaned card is emitted '
+      + 'by the resolver through the control outbox, not by this close call itself.',
   },
 };
 

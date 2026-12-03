@@ -172,6 +172,8 @@ export interface ObserveSession {
   /** Present only when requested (`--include-task`) and the daemon answered
    *  with a known runtime status. */
   task?: ObserveTask;
+  /** Opt-in only; never included in the raw session row or a bulk listing. */
+  terminalTail?: { status: 'ok'; lines: string[] } | { status: 'unavailable' };
   rawStatus?: string;
   raw?: unknown;
 }

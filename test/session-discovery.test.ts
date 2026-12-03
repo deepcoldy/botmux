@@ -82,6 +82,8 @@ import {
   bareShellLaunchGuidance,
   settleLaunchComm,
   readCmdline,
+  isCursorProcess,
+  findLaunchedCliPid,
 } from '../src/core/session-discovery.js';
 import type { CliId } from '../src/adapters/cli/types.js';
 
@@ -94,6 +96,43 @@ describe('exact argv inspection', () => {
     // Existing executable-discovery callers keep their legacy fallback.
     expect(readCmdline(123)).toEqual(['codex', '--profile', 'team', 'debug']);
     expect(execFileSync).toHaveBeenCalled();
+  });
+});
+
+describe('isCursorProcess() and rooted Cursor leaf discovery', () => {
+  it('recognizes the standard cursor-agent binary when comm is MainThread or node', () => {
+    // Live Cursor 2026.11 Linux shape: the agent's main thread reports comm
+    // MainThread while argv[0] is the versioned cursor-agent executable.
+    expect(isCursorProcess('MainThread', [
+      '/home/u/.local/share/cursor-agent/versions/2026.11.19-f005e9d/cursor-agent',
+      '--use-system-ca', 'index.js',
+    ])).toBe(true);
+    // Shebang/launcher shape: the node interpreter is argv[0], the script is
+    // the constrained launcher-script slot.
+    expect(isCursorProcess('node', ['node', '/tmp/bmx/cursor-agent', '--version'])).toBe(true);
+    expect(isCursorProcess('cursor-agent', ['/opt/cursor-agent'])).toBe(true);
+    // Agent Local aliases stay recognized.
+    expect(isCursorProcess('MainThread', ['/opt/cursor-agent-local', '--authless'])).toBe(true);
+  });
+
+  it('does not classify a Cursor name appearing only in a later program argument', () => {
+    expect(isCursorProcess('MainThread', ['node', '/srv/unrelated.js', '/opt/cursor-agent-local'])).toBe(false);
+    expect(isCursorProcess('node', ['node', '/srv/unrelated.js', '/opt/cursor-agent'])).toBe(false);
+    expect(isCursorProcess(undefined, ['/opt/cursor-agent'])).toBe(false);
+  });
+
+  it('resolves the Cursor leaf below a session-scope wrapper through argv identity', () => {
+    const procs: Record<number, { comm: string; cmdline: string[]; children: number[] }> = {
+      100: { comm: 'sh', cmdline: ['/bin/sh', '-c', '"$@"; status=$?; exit "$status"', 'botmux-session-scope'], children: [101] },
+      101: { comm: 'MainThread', cmdline: ['/home/u/.local/share/cursor-agent/versions/2026.11.19-f005e9d/cursor-agent'], children: [] },
+    };
+    const found = findLaunchedCliPid(100, 'cursor', 6, {
+      childrenOf: p => procs[p]?.children ?? [],
+      commOf: p => procs[p]?.comm,
+      cmdlineOf: p => procs[p]?.cmdline ?? [],
+      isZombie: () => false,
+    });
+    expect(found).toBe(101);
   });
 });
 

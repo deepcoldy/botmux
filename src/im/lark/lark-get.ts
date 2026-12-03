@@ -5,6 +5,24 @@
  */
 export type LarkRequestParams = Record<string, string | number | boolean | undefined>;
 
+export class LarkCallTimeoutError extends Error {
+  constructor(label: string, readonly timeoutMs: number) {
+    super(`${label} timed out after ${timeoutMs}ms`);
+    this.name = 'LarkCallTimeoutError';
+  }
+}
+
+export function withLarkCallTimeout<T>(p: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return p;
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new LarkCallTimeoutError(label, timeoutMs)), timeoutMs);
+  });
+  return Promise.race([p, timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
 export interface LarkRequestOptions {
   /** Axios 层的真实请求超时；不设置时保持 SDK 原有行为。 */
   timeoutMs?: number;

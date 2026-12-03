@@ -4,6 +4,9 @@
 // 只读 daemon 已有的事实（运行态、举手、TUI 选择框、待选仓库、本轮结果、TODO），
 // 不引入任何人工维护的字段。零依赖，dashboard 前端和 daemon 都直接引用。
 
+// Pure helpers shared by the dashboard and daemon (no Node dependencies).
+import { NO_TRANSCRIPT_START_ERROR_CODE, normalizePreStartDiagnosticDetail } from '../services/pre-start-diagnostic.js';
+
 /** 一轮结束时 daemon 记下的结果。 */
 export type TurnOutcome = 'delivered' | 'interrupted' | 'no_output';
 
@@ -18,6 +21,8 @@ export interface SessionLastTurn {
   summary?: string;
   /** 中断时的错误码（仅 interrupted）。 */
   errorCode?: string;
+  /** Allowlisted provider diagnosis for an unstarted turn, never terminal text. */
+  detail?: string;
   /** 这个时刻及之前的会话活动是维护性输入（自动压缩），不算新一轮，结果仍代表现状。 */
   heldThrough?: number;
 }
@@ -79,6 +84,8 @@ export function normalizeLastTurn(raw: unknown): SessionLastTurn | undefined {
   if (!turnId || at === undefined || typeof r.outcome !== 'string' || !OUTCOMES.has(r.outcome)) return undefined;
   const summary = text(r.summary);
   const errorCode = text(r.errorCode);
+  const detail = r.outcome === 'interrupted' && errorCode === NO_TRANSCRIPT_START_ERROR_CODE
+    ? normalizePreStartDiagnosticDetail(r.detail) : undefined;
   const heldThrough = finiteMs(r.heldThrough);
   const startedAt = finiteMs(r.startedAt);
   return {
@@ -88,6 +95,7 @@ export function normalizeLastTurn(raw: unknown): SessionLastTurn | undefined {
     ...(startedAt !== undefined && startedAt <= at ? { startedAt } : {}),
     ...(summary ? { summary: summary.slice(0, TURN_SUMMARY_MAX_CHARS) } : {}),
     ...(errorCode ? { errorCode } : {}),
+    ...(detail ? { detail } : {}),
     ...(heldThrough !== undefined && heldThrough > at ? { heldThrough } : {}),
   };
 }
@@ -160,7 +168,9 @@ export function deriveSessionTaskStatus(input: FactsInput, now: number = Date.no
   if (status === 'limited') return needsYou('limited');
   if (status === 'stalled') return needsYou('stalled');
   const turn = currentLastTurn(facts);
-  if (status === 'interrupted' && turn?.outcome !== 'delivered') return needsYou('interrupted', attention?.reason ?? turn?.errorCode, attention?.at);
+  if (status === 'interrupted' && turn?.outcome !== 'delivered') {
+    return needsYou('interrupted', attention?.reason ?? turn?.detail ?? turn?.errorCode, attention?.at);
+  }
   // daemon 自己举的手（失败卡、最终回复投递失败、续跑失败、审核拦截等）都是这一轮没走完。
   if (attention) return needsYou('interrupted', attention.reason, attention.at);
   if (busy) {
@@ -169,7 +179,7 @@ export function deriveSessionTaskStatus(input: FactsInput, now: number = Date.no
   }
   // 休眠多日的旧中断没人接手也不会再动，留在「需要你」里只会越积越多。
   const staleDormant = status === 'dormant' && turn !== undefined && now - turn.at >= RECENT_TURN_WINDOW_MS;
-  if (turn?.outcome === 'interrupted' && !staleDormant) return needsYou('interrupted', turn.errorCode, turn.at);
+  if (turn?.outcome === 'interrupted' && !staleDormant) return needsYou('interrupted', turn.detail ?? turn.errorCode, turn.at);
   if (turn?.outcome === 'delivered') {
     return turn.summary ? { kind: 'delivered', at: turn.at, summary: turn.summary } : { kind: 'delivered', at: turn.at };
   }
