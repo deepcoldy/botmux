@@ -108,6 +108,18 @@ describe('Bot settings summaries', () => {
       sessionTag: { enabled: true, optionsCommand: 'opts', submitCommand: 'submit', timeoutMs: 5000 },
     } as BotDefaultsRow;
     expect(botModifiedSectionIds(enabled).has('session-tag')).toBe(true);
+
+    // Unconfigured row (no sessionTag block) is never modified.
+    const unconfigured = { larkAppId: 'tag-none' } as BotDefaultsRow;
+    expect(botModifiedSectionIds(unconfigured).has('session-tag')).toBe(false);
+
+    // A saved command draft (commands present, switch off, default timeout) is a
+    // real customization because the command paths differ from the empty default.
+    const commandDraft = {
+      larkAppId: 'tag-draft',
+      sessionTag: { enabled: false, optionsCommand: 'sh /opt/opts.sh', submitCommand: '', timeoutMs: 5000 },
+    } as BotDefaultsRow;
+    expect(botModifiedSectionIds(commandDraft).has('session-tag')).toBe(true);
   });
 
   it('recognizes explicit standard, topic stop, and a preserved oncall directory as customized', () => {

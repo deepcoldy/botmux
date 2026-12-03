@@ -293,9 +293,10 @@ const submitLanes = new Map<string, SubmitLane>();
  * group that survived SIGKILL+cap. After the degraded lane is torn down, a
  * later click creates a fresh lane; its run waits here until the group is
  * observed gone, so the new provider write cannot race the still-writing old
- * group. The entry is removed once the group exits; a daemon restart clears the
- * map (the detached group has normally been reaped by then, and payload seq
- * dedupe is the backstop).
+ * group. This is best-effort isolation for manual re-clicks within a single
+ * daemon lifetime: a daemon restart clears the map, so it is not a cross-restart
+ * guarantee (payload seq dedupe is the backstop). The entry is removed once the
+ * group exits.
  */
 const groupQuarantine = new Map<string, number>();
 
@@ -314,6 +315,24 @@ function enqueueSubmit(job: SubmitJob): void {
   void drainSubmitLane(fresh);
 }
 
+/**
+ * A submit's process group survived SIGKILL, so this lane must not start any
+ * later provider run. Settle the newest selection as failed (never delivered),
+ * draining clicks that land while persisting, then let the caller tear the lane
+ * down. The session quarantine entry is intentionally left in place.
+ */
+async function failDrainQuarantinedLane(lane: SubmitLane, job: SubmitJob, sessionId: string): Promise<void> {
+  for (;;) {
+    const queued = lane.pending;
+    lane.pending = undefined;
+    const settleJob = { ...(queued ?? job), env: queued?.env ?? job.env };
+    const latestSeq = settleJob.env.resolve(sessionId)?.sessionTag?.seq ?? queued?.seq ?? job.seq;
+    await settleSubmit({ ...settleJob, seq: latestSeq }, 'failed');
+    settleJob.onSettled?.('failed');
+    if (!lane.pending) return;
+  }
+}
+
 async function drainSubmitLane(lane: SubmitLane): Promise<void> {
   const sessionId = lane.running.sessionId;
   const tag = `[session-tag:${sessionId.slice(0, 8)}]`;
@@ -330,10 +349,11 @@ async function drainSubmitLane(lane: SubmitLane): Promise<void> {
           groupQuarantine.delete(sessionId);
         } else {
           // The group is still unkillable after the bounded wait: do not race
-          // it. Settle this job failed and tear the lane down; the quarantine
-          // entry stays so the next click retries the exit wait.
-          logger.warn(`${tag} quarantined group ${quarantinedPgid} still alive; failing submit #${job.seq} without starting`);
-          await settleSubmit(job, 'failed');
+          // it. Fail-drain the newest selection (including clicks that landed
+          // during the wait) and tear the lane down; the quarantine entry stays
+          // so the next click retries the exit wait.
+          logger.warn(`${tag} quarantined group ${quarantinedPgid} still alive; failing queued selection without starting`);
+          await failDrainQuarantinedLane(lane, job, sessionId);
           break;
         }
       }
@@ -378,23 +398,10 @@ async function drainSubmitLane(lane: SubmitLane): Promise<void> {
         }
       }
       if (groupStillAlive) {
-        // The old process group may still be writing, so this lane must not start
-        // any queued job. Settle the newest selection as failed/needs-recovery
-        // (never mark it delivered). Detach each pending BEFORE awaiting its
-        // settlement: a click arriving during the (possibly slow) card PATCH lands
-        // in a fresh lane.pending that the next iteration drains instead of being
-        // dropped by a post-await clear (P2 review 6172044257).
-        for (;;) {
-          const queued = lane.pending;
-          lane.pending = undefined;
-          const settleJob = queued ?? job;
-          const env = settleJob.env;
-          const latestSeq = env.resolve(sessionId)?.sessionTag?.seq ?? queued?.seq ?? job.seq;
-          const outcome: 'failed' = 'failed';
-          await settleSubmit({ ...settleJob, env, seq: latestSeq }, outcome);
-          settleJob.onSettled?.(outcome);
-          if (!lane.pending) break;
-        }
+        // The old group may still be writing, so this lane must not start any
+        // queued job. Fail-drain the newest selection instead (never mark it
+        // delivered) and stop this lane.
+        await failDrainQuarantinedLane(lane, job, sessionId);
         break;
       }
       // 被更新的改动取代时不算失败：接着跑的那条会给出结论。
@@ -808,6 +815,8 @@ export async function clearSessionTagViaSubmit(
   overrides: {
     getConfig?: (larkAppId: string) => SessionTagConfig | undefined;
     submitEnv?: Partial<SessionTagSubmitEnv>;
+    /** Persistence seam for the clear-seq write (tests inject a failure). */
+    persist?: (session: Session) => void;
   } = {},
 ): Promise<SessionTagClearViaSubmitResult> {
   if (submitLanes.has(session.sessionId) || inFlight.has(session.sessionId)) return 'busy';
@@ -824,7 +833,7 @@ export async function clearSessionTagViaSubmit(
   };
   session.sessionTag = updated;
   try {
-    persistSessionTagAtomically(session);
+    (overrides.persist ?? persistSessionTagAtomically)(session);
   } catch (err) {
     // Durable row did not accept the clear seq: roll the live object back so the
     // command layer can report failure and no untracked clear is submitted.
