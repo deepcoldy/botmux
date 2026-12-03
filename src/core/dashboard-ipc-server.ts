@@ -3299,7 +3299,7 @@ function liveModelRemovalTarget(ds: DaemonSession): ModelRemovalTarget | undefin
       || ds.initConfig?.codexRpcInput || ds.initConfig?.workflowNodeSession
       || isRemoteBackendSession(ds) || isSessionTransferring(ds) || isSessionRestartInFlight(ds)
       || session.codexModelSelection?.override || session.groupDefaultModels?.codex
-      || session.spawnModelOverride || ds.spawnModelOverride
+      || ds.spawnModelOverride
       || (ds.initConfig?.cliId ?? session.cliId) !== 'codex'
       || !ds.worker || ds.worker.killed || ds.statuslineActiveModelStale || ds.activeModelFromSeed
       || !ds.activeModel || !ds.statuslineLaunchGen) return;
