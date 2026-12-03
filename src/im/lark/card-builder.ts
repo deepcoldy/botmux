@@ -1222,11 +1222,9 @@ function streamStatusLabel(status: StreamStatus, usageLimit: CliUsageLimitState 
  *  footnote, one step below the 12px usage line. */
 const MODEL_FALLBACK_NOTICE_TEXT_SIZE = 'x-small';
 
-export type StreamingCardUsageSnapshot = CardUsageSnapshot & { showModelInfo?: boolean };
-
 function pushStreamBody(
   elements: any[],
-  opts: { status: StreamStatus; usageLimit?: CliUsageLimitState; displayMode: DisplayMode; imageKey?: string; cliName: string; locale?: Locale; usage?: StreamingCardUsageSnapshot; screenshotUnavailable?: boolean; activity?: boolean | StreamCardLabel },
+  opts: { status: StreamStatus; usageLimit?: CliUsageLimitState; displayMode: DisplayMode; imageKey?: string; cliName: string; locale?: Locale; usage?: CardUsageSnapshot; screenshotUnavailable?: boolean; activity?: boolean | StreamCardLabel },
 ): void {
   const { status, usageLimit, displayMode, imageKey, cliName, locale, usage, screenshotUnavailable } = opts;
   const activity = opts.activity;
@@ -1279,7 +1277,7 @@ function pushStreamBody(
   const usageSeg = usage
     ? cardUsageFooterSegment(usage, locale, 'streaming', { compactHintThreshold: contextCompactThreshold() })
     : null;
-  const runtimeSeg = usage && usage.showModelInfo !== false ? cardUsageRuntimeSegment(usage, locale) : null;
+  const runtimeSeg = usage ? cardUsageRuntimeSegment(usage, locale) : null;
   if (usageSeg || runtimeSeg) {
     // Usage metrics + runtime identity render as ONE single-line text run in a
     // single markdown element, joined by ` · ` — not a two-column split. This
@@ -1336,7 +1334,7 @@ export function buildStreamingCard(
   usageLimit?: CliUsageLimitState,
   writableTerminalUrl?: string,
   localCliReady = false,
-  usage?: StreamingCardUsageSnapshot,
+  usage?: CardUsageSnapshot,
   runtimeDisplayName?: string,
   serviceTierBadge?: string,
   /** 卡头替代标签；布尔 `true` 兼容旧调用（= 'silent'）。见 {@link StreamCardLabel}。 */

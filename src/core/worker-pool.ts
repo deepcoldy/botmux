@@ -374,7 +374,7 @@ import {
   settleRemoteFinalRedeliveryAck,
   noteRemoteFinalRedeliveryPersisted,
 } from './remote-final-redelivery-ack.js';
-import { normalizeReplyFooter, resolveReplyFooterPolicy } from '../services/reply-footer.js';
+import { normalizeReplyFooter } from '../services/reply-footer.js';
 import { measureReplyTiming, type ReplyCardRenderSnapshot } from '../services/reply-card-render.js';
 import { buildDashboardUrl, buildReplyConsoleUrl } from './dashboard-url.js';
 import { pruneSavedTraexModelPool, traexCatalogConfigKey } from '../services/traex-model-pool-prune.js';
@@ -1003,11 +1003,9 @@ export function getDaemonStreamingCardUsageSnapshot(
   ds: DaemonSession,
   effectiveCliId?: CliId,
   opts?: { fresh?: boolean },
-): import('../im/lark/card-builder.js').StreamingCardUsageSnapshot {
+): CardUsageSnapshot {
   let showUsage = true;
-  let showModelInfo = true;
   try { showUsage = resolveUsageDisplay(ds.larkAppId) === 'streaming'; } catch { /* default: streaming */ }
-  try { showModelInfo = resolveReplyFooterPolicy(getBot(ds.larkAppId).config).model; } catch { /* default: visible */ }
   const snapshot = showUsage
     ? getDaemonSessionUsageSnapshot(ds, effectiveCliId, { fresh: opts?.fresh ?? false })
     : { context: null, tokens: null };
@@ -1018,7 +1016,6 @@ export function getDaemonStreamingCardUsageSnapshot(
   const kimiCacheExpiryAutoCompact = kimiCacheExpiryAutoCompactCardState(ds);
   return {
     ...withCardRuntimeIdentity(ds, snapshot, effectiveCliId),
-    ...(!showModelInfo ? { showModelInfo } : {}),
     ...(modelFallback ? { modelFallback } : {}),
     modelPin: sessionModelPinView(ds),
     ...(reasoningControl ? { reasoningControl } : {}),
