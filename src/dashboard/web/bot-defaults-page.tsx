@@ -4445,7 +4445,8 @@ export function BotAgentSection(props: {
     {launcherCliField}{launcherControls}
     <BotModelField value={model} onChange={setModel} options={modelCandidates} modelLabels={modelLabels} disabled={agentBusy || modelDisabledByCli}
       dataInput="agentModel" ariaLabel={tr('botDefaults.agentModel')} defaultLabel={tr('botDefaults.modelPickerDefault')}
-      customLabel={tr('botDefaults.modelPickerCustom')} includeDefault menuClassName="bd-field-menu" />
+      customLabel={tr('botDefaults.modelPickerCustom')} includeDefault menuClassName="bd-field-menu"
+      strictCatalogue={detectedModels?.claudePickerReplace === true} />
     <BotSettingActions action="save-agent" label={tr('botDefaults.agentSave')} busy={agentBusy} onSave={() => void saveAgent()}
       section status={agentStatus} statusAttr="data-agent-status" />
   </BotSettingSection>;
@@ -4588,6 +4589,7 @@ export function BotAgentSection(props: {
               detectedLabel={detectedLiveCount > 0
                 ? tr('botDefaults.modelPickerDetected', { count: detectedLiveCount })
                 : undefined}
+              strictCatalogue={detectedModels?.claudePickerReplace === true}
             />
       )}
       {props.supportsModelPins!==false?<BotModelPinSummary appId={providerBotKey(bot)} model={bot.model}/>:null}
@@ -4927,6 +4929,7 @@ export function BotAgentSection(props: {
                   defaultLabel={tr('botDefaults.modelPickerDefault')}
                   customLabel={tr('botDefaults.modelPickerCustom')}
                   menuClassName="bd-field-menu"
+                  strictCatalogue={detectedModels?.claudePickerReplace === true}
                 />
                 {nativePolicyErrors.model ? (
                   <small className="hint-warn" data-native-subagent-error="">{nativePolicyErrors.model}</small>

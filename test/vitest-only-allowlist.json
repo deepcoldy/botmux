@@ -194,6 +194,7 @@
   "test/migrate-to-chat-endpoint.test.ts",
   "test/minimax-usage.test.ts",
   "test/missing-start-dir-picker.test.ts",
+  "test/model-catalog-settings-boundary.test.ts",
   "test/model-fallback-daemon-state.test.ts",
   "test/model-pin-capacity-adversarial.test.ts",
   "test/model-pin-store.test.ts",

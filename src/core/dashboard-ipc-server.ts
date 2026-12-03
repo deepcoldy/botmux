@@ -531,6 +531,7 @@ import {
   type HeadlessSessionRecord,
 } from '../services/headless-session-store.js';
 import { resolveCliSelection, selectionKeyForBot } from '../setup/cli-selection.js';
+import { authorizeClaudeModelWrite } from '../services/claude-replace-policy.js';
 import { type CliAvailabilityProbe } from '../setup/cli-availability.js';
 import { agentSaveProbePlan, probeAgentSaveAvailability, resolveAgentSaveSelection, AgentSaveProbeError } from '../dashboard/agent-save-probe.js';
 import { resolveBotCodexRpcInput } from '../services/codex-rpc-input-policy.js';
@@ -14520,7 +14521,30 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         delete entry.cliRuntime;
         delete entry.cliPathOverride;
       }
-      if (model) entry.model = model;
+      if (model) {
+        // R22/R23：Dashboard Agent 配置直写 entry.model 不经 applyConfigField，
+        // 这里在 RMW callback 内按新 CLI 形态过统一 Claude 写入策略
+        // （customModelsOnly 名单或 settings replace 名单）。
+        // R30：cliConfigDir 在本回调下方（约 14498）才写入 entry，但同一请求
+        // 切换配置根 + 模型时，授权必须按「最终目标 entry」的配置根——保留/
+        // 更新/清除语义与下方落盘完全一致；否则按旧根授权会放过切到严格
+        // replace 根的名单外模型（新根 B 拒绝却按旧根 A 放行并落盘 B+opus），
+        // 或误拒切到 append/清除根的合法模型（Kimi R28/R29 review 6164195656）。
+        // cliId/wrapperCli/cliLaunchMode 已在上方先行写入 entry，policyKey 取
+        // entry 的新形态；仅 cliConfigDir 用目标值构造策略视图。
+        const targetCliConfigDir = !supportsCliConfigDir
+          ? undefined
+          : cliConfigDirFieldPresent
+            ? nextCliConfigDir
+            : entry.cliConfigDir;
+        const policyEntry = { ...entry, cliConfigDir: targetCliConfigDir } as BotConfig;
+        const policyKey = selectionKeyForBot(policyEntry.cliId, policyEntry.wrapperCli, policyEntry.cliLaunchMode);
+        const decision = authorizeClaudeModelWrite(policyEntry, policyKey, model);
+        if (!decision.allowed) {
+          return { write: false, result: { error: decision.reason } };
+        }
+        entry.model = model;
+      }
       else delete entry.model;
       if (nextTraexAutoModel) entry.traexAutoModel = nextTraexAutoModel;
       else delete entry.traexAutoModel;
