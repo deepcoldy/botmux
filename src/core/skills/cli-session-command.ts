@@ -278,14 +278,17 @@ const PATH_SUBPATH_COLLAPSE_RE = new RegExp(`<path>(?:[\\\\/]${PATH_TOKEN_CHAR}+
 /** Strict (space-free) path component: no whitespace, separators, quotes,
  *  brackets, or sentence punctuation. */
 const PATH_STRICT_SEG = `[^\\s\\\\/"'\`()<>\\[\\],;]+`;
-/** Word atom inside a space-bearing component. The extra `:` exclusion keeps
- *  a spaced component from absorbing a following `D:\` drive prefix or prose
- *  that contains a colon. */
-const PATH_SPACED_WORD = `[^\\s\\\\/"'\`()<>\\[\\],;:]+`;
+/** Word atom inside a space-bearing component. Separators, quotes, brackets and
+ *  sentence punctuation ('.', ':', ';') are excluded so a spaced component stops
+ *  at the path boundary or the trailing sentence period (`at /path/My Skills.`)
+ *  instead of absorbing following prose; the ':' exclusion also keeps it from
+ *  swallowing a following `D:\` drive prefix. */
+const PATH_SPACED_WORD = `[^\\s\\\\/"'\`()<>\\[\\],;.:]+`;
 /** A path component that contains spaces (e.g. `Application Support`).
  *  Separators are horizontal whitespace only, so a component never crosses a
- *  newline into the next diagnostic line. */
-const PATH_SPACED_SEG = `${PATH_SPACED_WORD}(?:[ \\t]+${PATH_SPACED_WORD})+`;
+ *  newline into the next diagnostic line; the word count is capped so a greedy
+ *  tail cannot swallow an unbounded run of guidance words. */
+const PATH_SPACED_SEG = `${PATH_SPACED_WORD}(?:[ \\t]+${PATH_SPACED_WORD}){1,6}`;
 /** One path component that is either strict or space-bearing. */
 const PATH_COMP = `(?:${PATH_STRICT_SEG}|${PATH_SPACED_SEG})`;
 
@@ -302,7 +305,7 @@ const DIAG_PATH_CONTEXT = `(^|[^A-Za-z0-9._/\\\\~-])((?:at|from|for)\\s|:\\s)`;
 const SPACED_FINAL_POSIX_PATH_RE = new RegExp(
   `${DIAG_PATH_CONTEXT}(`
     + `\\/${PATH_SPACED_SEG}(?:\\/${PATH_STRICT_SEG})*`
-    + `|\\/${PATH_STRICT_SEG}(?:\\/${PATH_STRICT_SEG})*\\/${PATH_SPACED_SEG}(?:\\/${PATH_STRICT_SEG})*`
+    + `|\\/${PATH_STRICT_SEG}(?:\\/${PATH_COMP})*\\/${PATH_SPACED_SEG}(?:\\/${PATH_STRICT_SEG})*`
     + `)${PATH_SPACED_FINAL_BOUNDARY}`,
   'g',
 );
@@ -313,7 +316,7 @@ const SPACED_FINAL_POSIX_PATH_RE = new RegExp(
 const SPACED_FINAL_WINDOWS_PATH_RE = new RegExp(
   `${DIAG_PATH_CONTEXT}([A-Za-z]:[\\\\/]`
     + `(?:${PATH_SPACED_SEG}(?:[\\\\/]${PATH_STRICT_SEG})*`
-    + `|${PATH_STRICT_SEG}(?:[\\\\/]${PATH_STRICT_SEG})*[\\\\/]${PATH_SPACED_SEG}(?:[\\\\/]${PATH_STRICT_SEG})*)`
+    + `|${PATH_STRICT_SEG}(?:[\\\\/]${PATH_COMP})*[\\\\/]${PATH_SPACED_SEG}(?:[\\\\/]${PATH_STRICT_SEG})*)`
     + `)${PATH_SPACED_FINAL_BOUNDARY}`,
   'g',
 );
@@ -416,16 +419,21 @@ function redactNonUrlSegment(segment: string, knownPaths: readonly string[]): st
   for (const { quote, re } of QUOTED_PATH_RES) {
     out = out.replace(re, (_match, prefix: string) => `${prefix}${quote}<path>${quote}`);
   }
-  out = out.replace(SPACED_POSIX_PATH_RE, (match, prefix: string, token: string, offset: number) =>
-    replacePosixPathToken(out, match, prefix, token, offset));
-  out = out.replace(SPACED_WINDOWS_PATH_RE, (_match, prefix: string, token: string) =>
-    `${prefix}${replaceTokenPreservingPunctuation(token)}`);
+  // Context-anchored final-spaced rules run FIRST: a path with several
+  // space-bearing components (e.g. `/data00/work trees/my project/Acme Plans`)
+  // must be claimed whole here; the unanchored intermediate rules below could
+  // otherwise grab a strict word inside the final spaced component and leave
+  // its tail (`Plans`) behind.
   out = out.replace(SPACED_FINAL_POSIX_PATH_RE, (_match, prefix: string, context: string, token: string) =>
     `${prefix}${context}${replaceTokenPreservingPunctuation(token)}`);
   out = out.replace(SPACED_FINAL_WINDOWS_PATH_RE, (_match, prefix: string, context: string, token: string) =>
     `${prefix}${context}${replaceTokenPreservingPunctuation(token)}`);
   out = out.replace(SPACED_FINAL_FILE_URI_RE, (_match, prefix: string, context: string, token: string) =>
     `${prefix}${context}${replaceTokenPreservingPunctuation(token)}`);
+  out = out.replace(SPACED_POSIX_PATH_RE, (match, prefix: string, token: string, offset: number) =>
+    replacePosixPathToken(out, match, prefix, token, offset));
+  out = out.replace(SPACED_WINDOWS_PATH_RE, (_match, prefix: string, token: string) =>
+    `${prefix}${replaceTokenPreservingPunctuation(token)}`);
   out = out.replace(SCP_GIT_URL_RE, (_match, prefix: string, token: string) =>
     `${prefix}${replaceTokenPreservingPunctuation(token)}`);
   out = out.replace(FILE_URI_RE, (_match, prefix: string, token: string) =>

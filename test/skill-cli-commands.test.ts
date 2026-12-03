@@ -545,6 +545,53 @@ describe('botmux skill list --json', () => {
     }
   });
 
+  it('keeps redaction complete when several components contain spaces and preserves guidance', () => {
+    // R4 hardening on top of the author's R3 fix: a path with spaces in MORE
+    // than one component (`/data00/work trees/my project/Acme Plans`) must be
+    // claimed whole by the context-anchored final rule before the unanchored
+    // intermediate rule can grab a strict inner word and leave the final tail
+    // (`Plans`); and the user-source guidance containing a `package/source`
+    // slash must survive the greedy spaced-component matching.
+    const multiSpacePath = '/data00/work trees/my project/Acme Plans';
+    const multiSpaceMessage = formatUnavailableSkillDiagnostic({
+      name: 'proj-skill',
+      sourceType: 'project',
+      reason: 'missing_root',
+      detail: 'ENOENT',
+      sourcePath: multiSpacePath,
+    } as never);
+    const userGuidancePath = '/Users/Alice/Library/Application Support';
+    const userMessage = formatUnavailableSkillDiagnostic({
+      name: 'user-skill',
+      sourceType: 'user',
+      reason: 'missing_root',
+      detail: 'ENOENT',
+      sourcePath: userGuidancePath,
+    } as never);
+    seedManifest({
+      prioritySkills: [],
+      diagnostics: [
+        { level: 'warn', code: 'skill_source_missing', skillName: 'proj', message: multiSpaceMessage },
+        { level: 'warn', code: 'skill_source_missing', skillName: 'user', message: userMessage },
+      ],
+    });
+    const res = runSkillSessionCommand(['list', '--json'], ENV);
+    expect(res.code).toBe(0);
+    expect(res.stderr).toBe('');
+    const parsed = parseListJson(res.stdout);
+    const [projOut, userOut] = parsed.diagnostics.map((d) => d.message);
+    expect(projOut).toContain('at <path>.');
+    expect(projOut).not.toContain('Plans');
+    expect(projOut).not.toContain('Acme');
+    expect(projOut).not.toContain('work trees');
+    expect(projOut).toContain('Restore the project Skill directory');
+    expect(userOut).toContain('at <path>.');
+    expect(userOut).not.toContain('Support');
+    expect(userOut).toContain('Repair or reinstall the package/source directory that provides "user-skill"');
+    expect(userOut).toContain('then restart the session.');
+    expect(res.stdout).not.toContain('Acme Plans');
+  });
+
   it('includes plugin skills resolved through the real plugin resolution and snapshot pipeline', () => {
     const fakeHome = mkdtempSync(join(tmpdir(), 'botmux-skill-plugin-home-'));
     try {
