@@ -75,15 +75,22 @@ type SnapshotFormatProof = {
   hashes: TraexReleaseIdentity['hashes'];
 };
 
-async function verifiedSnapshotFormat(dir: string, rawKey: string, cache: Map<string, SnapshotFormatProof>): Promise<SnapshotFormatProof | undefined> {
-  const stamp = traexSnapshotFormatStamp(dir);
+async function verifiedSnapshotFormat(
+  dir: string,
+  rawKey: string,
+  cache: Map<string, SnapshotFormatProof>,
+  readStamp?: (dir: string) => string | undefined,
+): Promise<SnapshotFormatProof | undefined> {
+  const stampOf = (target: string): string | undefined =>
+    readStamp ? readStamp(target) : traexSnapshotFormatStamp(target);
+  const stamp = stampOf(dir);
   if (!stamp) return undefined;
   const cached = cache.get(dir);
   if (cached?.stamp === stamp && cached.rawKey === rawKey) return cached;
   const release = await captureTraexReleaseIdentity(dir, undefined, { skipCache: true });
   if (release.comboKey !== rawKey || !release.installation || !release.hashes.installation) return undefined;
   const normalized = traexInstallationFormatKey(release.installation, release.hashes.installation);
-  if (!normalized || traexSnapshotFormatStamp(dir) !== stamp) return undefined;
+  if (!normalized || stampOf(dir) !== stamp) return undefined;
   const proof: SnapshotFormatProof = {
     rawKey,
     stamp,
@@ -95,15 +102,28 @@ async function verifiedSnapshotFormat(dir: string, rawKey: string, cache: Map<st
 }
 
 /**
- * Verify byte identities before treating two raw snapshot keys as compatible.
- * Do large-file hashing OUTSIDE the registry flock. The critical section still
- * compares the exact keys of every current occupant, including legacy rows.
- * Never infer a running runtime's content from a mutable install path.
+ * Build the transient format-compatibility proofs for every current occupant
+ * whose raw combo key differs from the requested one.
+ *
+ * Two byte checks happen at different points:
+ *   1. `verifiedSnapshotFormat` hashes the snapshot files OUTSIDE the registry
+ *      flock (including the large main binary) and proves the directory still
+ *      matches the recorded raw key plus the whitespace-normalized install key.
+ *   2. The returned `isCurrent` predicate runs INSIDE the registry critical
+ *      section: the stat stamp is a fast pre-filter, and a matching stamp is
+ *      still backed by a fresh byte re-hash (`traexSnapshotBytesStillMatch`),
+ *      because coarse-timestamp filesystems can preserve the whole stamp across
+ *      a same-size rewrite. Each occupant's predicate re-checks at its own
+ *      decision instant; results are never reused across occupants.
+ * The critical section still compares the exact keys of every current occupant,
+ * including legacy rows. Never infer a running runtime's content from a mutable
+ * install path.
  */
 async function formattingCompatibleSnapshots(
   domain: TraexRuntimeDomain,
   snapshot: TraexRuntimeContent,
   cache: Map<string, SnapshotFormatProof>,
+  readStamp?: (dir: string) => string | undefined,
 ): Promise<NonNullable<TraexStartRequest['formatCompatibleSnapshots']>> {
   if (!snapshot.snapshot || !snapshot.manifest?.installation) return [];
   try {
@@ -112,11 +132,6 @@ async function formattingCompatibleSnapshots(
     if (candidates.length === 0) return [];
     const compatible: NonNullable<TraexStartRequest['formatCompatibleSnapshots']>[number][] = [];
     let requested: SnapshotFormatProof | undefined;
-    // The in-lock predicate is the final freshness word. The stat stamp is only
-    // a fast pre-filter: on coarse-timestamp filesystems a same-size rewrite
-    // inside one tick keeps the whole stamp identical, so a matching stamp must
-    // still be backed by a byte re-hash. Dedupe that rehash per directory across
-    // the proof closures sharing one content-addressed snapshot.
     // Each occupant's final check must re-read bytes at its own decision
     // instant. A byte-check result computed for an earlier occupant must not
     // be reused for a later one: the shared requested snapshot can be rewritten
@@ -124,8 +139,10 @@ async function formattingCompatibleSnapshots(
     // file writes), and a coarse clock can keep the stamp unchanged. The stat
     // stamp is only a cheap pre-filter; a matching stamp still forces a fresh
     // byte re-hash.
+    const currentStamp = (dir: string): string | undefined =>
+      readStamp ? readStamp(dir) : traexSnapshotFormatStamp(dir);
     const proofStillCurrent = async (dir: string, proof: SnapshotFormatProof): Promise<boolean> => {
-      if (traexSnapshotFormatStamp(dir) !== proof.stamp) return false;
+      if (currentStamp(dir) !== proof.stamp) return false;
       return traexSnapshotBytesStillMatch(dir, proof.hashes);
     };
     for (const occupant of candidates) {
@@ -135,10 +152,10 @@ async function formattingCompatibleSnapshots(
         const oldManifest = readTraexSnapshotProvenance(dir)?.manifest;
         if (oldManifest?.comboKey === occupant.comboKey && oldManifest.traex &&
           (oldManifest.traex.sha256 !== snapshot.manifest.traex.sha256 || oldManifest.helper?.sha256 !== snapshot.manifest.helper?.sha256)) continue;
-        requested ??= await verifiedSnapshotFormat(snapshot.dir, snapshot.comboKey, cache);
+        requested ??= await verifiedSnapshotFormat(snapshot.dir, snapshot.comboKey, cache, readStamp);
         if (!requested) return [];
         const requestedProof = requested;
-        const oldProof = await verifiedSnapshotFormat(dir, occupant.comboKey, cache);
+        const oldProof = await verifiedSnapshotFormat(dir, occupant.comboKey, cache, readStamp);
         if (!oldProof || oldProof.formatKey !== requestedProof.formatKey) continue;
         compatible.push({ occupantId: occupant.occupantId, comboKey: occupant.comboKey, snapshotDir: dir,
           isCurrent: async () => {
@@ -231,6 +248,11 @@ export interface TraexRuntimeGateInput {
   /** Test seam forwarded to materializeTraexSnapshot for deterministic source
    *  mutation between capture and copy. Production callers omit it. */
   __testOnly_onCaptured?: (identity: TraexReleaseIdentity, attempt: number) => Promise<void> | void;
+  /** Test seam: override the stat-stamp reader used by the format-compatibility
+   *  freshness proof (proof capture and the in-lock predicate). Tests use it to
+   *  simulate a coarse-timestamp filesystem where a same-size rewrite keeps the
+   *  whole stamp identical. Production callers omit it. */
+  __testOnlyStampReader?: (dir: string) => string | undefined;
   /** `false` materialises a frozen copy WITHOUT taking the cross-process
    *  domain lease. Used only for session-private caches (scratch COW), where
    *  this runtime cannot contend with another bot's process. */
@@ -601,7 +623,9 @@ export async function acquireTraexRuntimeLease(
     }
     const changedSnapshot = opaqueEntryError(snapshot.traexPath);
     if (changedSnapshot) return changedSnapshot;
-    const formatCompatibleSnapshots = await formattingCompatibleSnapshots(domain, snapshot, formatCache);
+    const formatCompatibleSnapshots = await formattingCompatibleSnapshots(
+      domain, snapshot, formatCache, input.__testOnlyStampReader,
+    );
     const abortedAfterProof = input.abort?.();
     if (abortedAfterProof) return { kind: 'aborted', reason: abortedAfterProof };
     const decision = await acquireTraexRuntimeStart(domain, {
