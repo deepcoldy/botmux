@@ -1667,7 +1667,16 @@ async function restoreSessionsAndScheduleStartupRecovery(opts: {
       if (ds.larkAppId !== opts.larkAppId || !ds.session.crossPrincipalInterruptions?.length) continue;
       void driveCrossPrincipalInterruptions(ds);
     }
-    resubmitPendingSessionTagsAfterRestore(activeSessions, opts.larkAppId);
+    resubmitPendingSessionTagsAfterRestore(activeSessions, opts.larkAppId, {
+      // Keep the resubmit payload on the same live directory the options
+      // command saw, including bot-default / $HOME fallbacks.
+      workingDir: session => {
+        for (const ds of activeSessions.values()) {
+          if (ds.session.sessionId === session.sessionId) return getSessionWorkingDir(ds);
+        }
+        return session.workingDir ?? '';
+      },
+    });
   });
   return quarantineNotices;
 }

@@ -35,7 +35,6 @@ import {
   type SessionTagOption,
   type SessionTagOptions,
   type SessionTagSelection,
-  type SessionTagReadSnapshot,
   type SessionTagState,
   type SessionTagToggle,
 } from './session-tag-config.js';
@@ -355,6 +354,36 @@ function isTerminalCardUpdateError(err: unknown): boolean {
     || code === 230031 || code === '230031' || code === 230011 || code === '230011';
 }
 
+/** Bounded retry for transient card PATCH failures. Terminal card errors are
+ * rethrown so the caller can mark the card expired instead of retrying it. */
+const CARD_PATCH_ATTEMPTS = 3;
+const CARD_PATCH_BACKOFF_MS = [500, 1_500] as const;
+
+async function patchCardWithRetry(
+  env: Pick<SessionTagSubmitEnv, 'patchCard' | 'sleep'>,
+  larkAppId: string,
+  messageId: string,
+  cardJson: string,
+  tag: string,
+): Promise<boolean> {
+  for (let attempt = 1; attempt <= CARD_PATCH_ATTEMPTS; attempt++) {
+    try {
+      await env.patchCard(larkAppId, messageId, cardJson);
+      return true;
+    } catch (err) {
+      if (isTerminalCardUpdateError(err)) throw err;
+      const message = err instanceof Error ? err.message : String(err);
+      if (attempt >= CARD_PATCH_ATTEMPTS) {
+        logger.warn(`${tag} card refresh failed after ${CARD_PATCH_ATTEMPTS} attempts: ${message}`);
+        return false;
+      }
+      logger.warn(`${tag} card refresh attempt ${attempt} failed: ${message}; retrying`);
+      await env.sleep(CARD_PATCH_BACKOFF_MS[Math.min(attempt - 1, CARD_PATCH_BACKOFF_MS.length - 1)]);
+    }
+  }
+  return false;
+}
+
 /** A late PATCH failure may only mark the exact card generation it targeted. */
 function markCardExpired(
   sessionId: string,
@@ -366,10 +395,51 @@ function markCardExpired(
     const session = env.resolve(sessionId);
     const state = session?.sessionTag;
     if (!session || !state || state.nonce !== nonce || state.messageId !== messageId) return;
-    session.sessionTag = { ...state, cardExpired: true };
+    const next: SessionTagState = { ...state, cardExpired: true };
+    delete next.cardSyncPending;
+    session.sessionTag = next;
     env.persist(session);
   } catch (err) {
     logger.warn(`[session-tag:${sessionId.slice(0, 8)}] failed to record expired card: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/** Remember that the provider accepted the change but the visible card still
+ * needs a repaint. Only the exact generation/seq that failed is marked. */
+function markCardSyncPending(
+  sessionId: string,
+  nonce: string,
+  messageId: string,
+  seq: number,
+  env: Pick<SessionTagSubmitEnv, 'resolve' | 'persist'>,
+): void {
+  try {
+    const session = env.resolve(sessionId);
+    const state = session?.sessionTag;
+    if (!session || !state || state.nonce !== nonce || state.messageId !== messageId || state.seq !== seq) return;
+    session.sessionTag = { ...state, cardSyncPending: true };
+    env.persist(session);
+  } catch (err) {
+    logger.warn(`[session-tag:${sessionId.slice(0, 8)}] failed to record pending card refresh: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function clearCardSyncPending(
+  sessionId: string,
+  nonce: string,
+  messageId: string,
+  env: Pick<SessionTagSubmitEnv, 'resolve' | 'persist'>,
+): void {
+  try {
+    const session = env.resolve(sessionId);
+    const state = session?.sessionTag;
+    if (!session || !state || !state.cardSyncPending || state.nonce !== nonce || state.messageId !== messageId) return;
+    const next: SessionTagState = { ...state };
+    delete next.cardSyncPending;
+    session.sessionTag = next;
+    env.persist(session);
+  } catch (err) {
+    logger.warn(`[session-tag:${sessionId.slice(0, 8)}] failed to clear pending card refresh: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 
@@ -381,11 +451,9 @@ async function settleSubmit(job: SubmitJob, outcome: 'ok' | 'failed' | 'supersed
   const session = job.env.resolve(job.sessionId);
   const state = session?.sessionTag;
   if (!session || !state || state.seq < job.seq) return;
-  const cardGenerationChanged = state.nonce !== job.nonce;
-  // A resend rotates only the visible card. A successful provider response still
-  // proves delivery of this seq, so record it; never mark an old failure onto a
-  // replacement card and never PATCH its old message id.
-  if (cardGenerationChanged && outcome !== 'ok') return;
+  // A newer selection already exists: an older success is still delivery proof,
+  // but an older failure must not be stamped onto the current state.
+  if (state.seq > job.seq && outcome !== 'ok') return;
   const next: SessionTagState = { ...state };
   if (outcome === 'ok') {
     next.submittedSeq = Math.max(state.submittedSeq ?? 0, job.seq);
@@ -400,12 +468,22 @@ async function settleSubmit(job: SubmitJob, outcome: 'ok' | 'failed' | 'supersed
   } catch (err) {
     logger.warn(`${tag} persist after submit failed: ${err instanceof Error ? err.message : String(err)}`);
   }
-  // 走到这里若 cardGenerationChanged 为真，outcome 必为 'ok'（失败的代际切换已在上面
-  // 提前返回）。next.messageId 是从最新活会话解析出的「当前代」卡片 id（resend 已轮换到
-  // 新卡），不是 job 发起时的旧 id；成功结算后必须刷新当前卡，否则新卡徽章会停在「同步中」。
+  // next.messageId 是从最新活会话解析出的「当前代」卡片 id（resend 已轮换到新卡），
+  // 不是 job 发起时的旧 id。同 seq 的成功与失败都必须结算到当前卡：resend 只换可见
+  // 卡片，不改变 seq，因此这次失败正是当前选择唯一未送达的结论，不能因 nonce 变化丢弃。
   if (next.seq !== job.seq || !next.messageId || !session.larkAppId) return;
   try {
-    await job.env.patchCard(session.larkAppId, next.messageId, cardFor(session, next, localeForBot(session.larkAppId)));
+    const patched = await patchCardWithRetry(
+      job.env, session.larkAppId, next.messageId,
+      cardFor(session, next, localeForBot(session.larkAppId)), tag,
+    );
+    if (patched) {
+      clearCardSyncPending(job.sessionId, next.nonce, next.messageId, job.env);
+    } else {
+      // Provider accepted the change; keep the card repaint for the next
+      // spawn/restore instead of replaying the submit.
+      markCardSyncPending(job.sessionId, next.nonce, next.messageId, job.seq, job.env);
+    }
   } catch (err) {
     if (isTerminalCardUpdateError(err)) markCardExpired(job.sessionId, next.nonce, next.messageId, job.env);
     logger.warn(`${tag} card refresh after submit failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -414,7 +492,7 @@ async function settleSubmit(job: SubmitJob, outcome: 'ok' | 'failed' | 'supersed
 
 function submitJobFor(
   session: Session, state: SessionTagState, cfg: SessionTagConfig, env: SessionTagSubmitEnv,
-  priority: SubmitJob['priority'],
+  priority: SubmitJob['priority'], workingDir: string,
 ): SubmitJob {
   return {
     priority,
@@ -422,7 +500,7 @@ function submitJobFor(
     nonce: state.nonce,
     seq: state.seq,
     command: cfg.submitCommand,
-    payload: buildSessionTagPayload('submit', session, session.workingDir ?? '', {
+    payload: buildSessionTagPayload('submit', session, workingDir, {
       selection: state.selection,
       seq: state.seq,
     }),
@@ -442,11 +520,13 @@ export function resubmitPendingSessionTag(
     /** 提交结束时找活会话（activeSessions / ds.session 现取）；找不到再查库。别钉住传进来的
      *  这个对象：ds.session 可能已被换成新对象（principal-lane hydrate 等），钉住会整行回写旧行。 */
     findLive?: (sessionId: string) => Session | undefined;
+    /** 与 options 共用的实时目录解析器（含 ~ 展开、bot 默认值及合法 $HOME 回退）。 */
+    workingDir?: (session: Session) => string;
   } = {},
 ): boolean {
   const state = session.sessionTag;
-  if (!state || state.seq <= (state.submittedSeq ?? 0)) return false;
-  const { getConfig, findLive, ...envOverrides } = overrides;
+  if (!state) return false;
+  const { getConfig, findLive, workingDir, ...envOverrides } = overrides;
   const cfg = (getConfig ?? configFor)(session.larkAppId ?? '');
   if (!cfg) return false;
   const env: SessionTagSubmitEnv = {
@@ -454,9 +534,36 @@ export function resubmitPendingSessionTag(
     resolve: id => findLive?.(id) ?? sessionStore.getSession(id),
     ...envOverrides,
   };
+  if (state.seq <= (state.submittedSeq ?? 0)) {
+    // The provider already accepted this seq; only the visible card is stale.
+    // Repaint it without replaying the submit.
+    if (state.cardSyncPending) void refreshPendingCard(session, env);
+    return false;
+  }
+  const resolvedWorkingDir = (workingDir ?? (s => s.workingDir ?? ''))(session);
   logger.info(`[session-tag:${session.sessionId.slice(0, 8)}] resubmitting #${state.seq} (last delivered #${state.submittedSeq ?? 0})`);
-  enqueueSubmit(submitJobFor(session, state, cfg, env, 'backlog'));
+  enqueueSubmit(submitJobFor(session, state, cfg, env, 'backlog', resolvedWorkingDir));
   return true;
+}
+
+/** Idempotent repaint of a card whose provider write succeeded but whose final
+ * PATCH failed transiently. Never runs submitCommand. */
+async function refreshPendingCard(session: Session, env: SessionTagSubmitEnv): Promise<void> {
+  const state = session.sessionTag;
+  if (!state?.cardSyncPending || !state.messageId || !session.larkAppId) return;
+  const { nonce, messageId } = state;
+  const tag = `[session-tag:${session.sessionId.slice(0, 8)}]`;
+  try {
+    const patched = await patchCardWithRetry(
+      env, session.larkAppId, messageId, cardFor(session, state, localeForBot(session.larkAppId)), tag,
+    );
+    if (!patched) return; // keep the flag for the next spawn/restore
+  } catch (err) {
+    if (isTerminalCardUpdateError(err)) markCardExpired(session.sessionId, nonce, messageId, env);
+    logger.warn(`${tag} pending card refresh failed: ${err instanceof Error ? err.message : String(err)}`);
+    return;
+  }
+  clearCardSyncPending(session.sessionId, nonce, messageId, env);
 }
 
 // ─── 触发：新会话首次 spawn ─────────────────────────────────────────────────
@@ -484,7 +591,10 @@ const defaultSpawnDeps: SessionTagSpawnDeps = {
 const inFlight = new Set<string>();
 
 function sessionGone(ds: SessionTagSpawnTarget, session: Session): boolean {
-  return ds.session !== session || session.status === 'closed';
+  // Object identity is not enough: principal-lane ingress hydrates the same
+  // logical sessionId into a fresh object. Only a different sessionId or a
+  // closed lifecycle means the logical session is gone.
+  return ds.session.sessionId !== session.sessionId || ds.session.status === 'closed';
 }
 
 /**
@@ -504,9 +614,13 @@ export async function offerSessionTagOnSpawn(
   overrides: Partial<SessionTagSpawnDeps> = {},
 ): Promise<void> {
   const deps = { ...defaultSpawnDeps, ...overrides };
-  const session = ds.session;
+  let session = ds.session;
   const sessionId = session.sessionId;
   const tag = `[session-tag:${sessionId.slice(0, 8)}]`;
+  // Only the caller that actually acquired the guard may release it: an early
+  // return (existing card, resume, another spawn already in flight) must not
+  // delete a guard owned by the spawn that is still loading options.
+  let ownsInFlight = false;
   try {
     const cfg = deps.getConfig(ds.larkAppId);
     if (!cfg) return;
@@ -518,6 +632,8 @@ export async function offerSessionTagOnSpawn(
         persist: deps.persist,
         // 提交结束时现取 ds.session：它可能已被换成新对象。
         findLive: id => (ds.session.sessionId === id ? ds.session : undefined),
+        // 与 options 共用同一个实时目录解析器，而不是回落到原始 session.workingDir。
+        workingDir: () => opts.workingDir(),
         ...deps.submitEnv,
       });
       return;
@@ -541,6 +657,7 @@ export async function offerSessionTagOnSpawn(
     if (!session.ownerOpenId) return;
     if (inFlight.has(sessionId)) return;
     inFlight.add(sessionId);
+    ownsInFlight = true;
 
     const payload = buildSessionTagPayload('options', session, opts.workingDir());
     const result = await deps.run(cfg.optionsCommand, payload, {
@@ -561,6 +678,10 @@ export async function offerSessionTagOnSpawn(
       logger.warn(`${tag} session replaced or closed while options were loading; no card`);
       return;
     }
+    // Same logical session may have been re-read into a fresh object while the
+    // options command ran (principal-lane hydrate). Write the draft to the
+    // latest row, not the object captured at spawn time.
+    session = ds.session;
 
     const toggles: Record<string, boolean> = {};
     for (const toggle of options.toggles) toggles[toggle.key] = toggle.default === true;
@@ -638,7 +759,7 @@ export async function offerSessionTagOnSpawn(
   } catch (err) {
     logger.warn(`${tag} failed: ${err instanceof Error ? err.message : String(err)}`);
   } finally {
-    inFlight.delete(sessionId);
+    if (ownsInFlight) inFlight.delete(sessionId);
   }
 }
 
@@ -662,33 +783,7 @@ export function resubmitPendingSessionTagsAfterRestore(
   }
 }
 
-// ─── 查询、重发与清空（/tag 和只读 IPC） ────────────────────────────────────
-
-export function sessionTagSnapshot(session: Session): SessionTagReadSnapshot | null {
-  const state = session.sessionTag;
-  if (!state) return null;
-  return {
-    selection: { path: [...state.selection.path], toggles: { ...state.selection.toggles } },
-    seq: state.seq,
-    submittedSeq: state.submittedSeq ?? 0,
-    sync: sessionTagSyncStatus(state),
-    cardExpired: state.cardExpired === true,
-    sentAt: state.sentAt,
-  };
-}
-
-export type SessionTagClearResult = 'cleared' | 'missing' | 'busy';
-
-export function clearSessionTag(
-  session: Session,
-  persist: (session: Session) => void = persistSessionTagAtomically,
-): SessionTagClearResult {
-  if (submitLanes.has(session.sessionId) || inFlight.has(session.sessionId)) return 'busy';
-  if (!session.sessionTag) return 'missing';
-  delete session.sessionTag;
-  persist(session);
-  return 'cleared';
-}
+// ─── 重发卡片（/tag resend） ────────────────────────────────────────────────
 
 export async function resendSessionTagCard(
   ds: SessionTagSpawnTarget,
@@ -716,6 +811,9 @@ export async function resendSessionTagCard(
       cardExpired: false,
       sentAt: new Date().toISOString(),
     };
+    // The replacement card renders the current state, so any pending repaint
+    // from the old message id is no longer needed.
+    delete draft.cardSyncPending;
     session.sessionTag = draft;
     deps.persist(session);
 
@@ -783,6 +881,8 @@ export interface SessionTagActionDeps {
   getConfig?: (larkAppId: string) => SessionTagConfig | undefined;
   persist?: (session: Session) => void;
   run?: RunCommand;
+  /** 与 options 共用的实时目录解析器（含 ~ 展开、bot 默认值及合法 $HOME 回退）。 */
+  workingDir?: (session: Session) => string;
   /** 提交通道的其余依赖（卡片刷新、退避等待）；测试用。 */
   submitEnv?: Partial<SessionTagSubmitEnv>;
 }
@@ -881,6 +981,9 @@ export function handleSessionTagCardAction(input: SessionTagActionInput, deps: S
   }
   if (next) {
     const updated: SessionTagState = { ...state, selection: next, seq: state.seq + 1 };
+    // The callback response repaints the card for this new seq; an older
+    // transient-refresh marker no longer applies.
+    delete updated.cardSyncPending;
     const persist = deps.persist ?? persistSessionTagAtomically;
     const cfg = (deps.getConfig ?? configFor)(session.larkAppId ?? larkAppId);
     if (!cfg) {
@@ -899,13 +1002,14 @@ export function handleSessionTagCardAction(input: SessionTagActionInput, deps: S
       return { toast: { type: 'error', content: t('card.session_tag.toast_persist_failed', undefined, locale) } };
     }
     if (cfg) {
+      const workingDir = (deps.workingDir ?? (s => s.workingDir ?? ''))(session);
       enqueueSubmit(submitJobFor(session, updated, cfg, {
         ...defaultSubmitEnv,
         resolve: id => findSession(deps, id),
         persist,
         ...(deps.run ? { run: deps.run } : {}),
         ...deps.submitEnv,
-      }, 'click'));
+      }, 'click', workingDir));
     }
   }
 

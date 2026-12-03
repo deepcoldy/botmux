@@ -2393,7 +2393,19 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
   if (typeof value?.action === 'string' && SESSION_TAG_ACTIONS.has(value.action)) {
     return handleSessionTagCardAction(
       { value, option: action?.option, operatorOpenId, operatorUnionId: data?.operator?.union_id, larkAppId, cardMessageId },
-      { activeSessions, canOperate },
+      {
+        activeSessions,
+        canOperate,
+        // submit must see the same live directory as the options command
+        // (ds.workingDir first, then bot default / $HOME fallback), never the
+        // raw persisted session.workingDir.
+        workingDir: session => {
+          for (const ds of activeSessions.values()) {
+            if (ds.session.sessionId === session.sessionId) return getSessionWorkingDir(ds);
+          }
+          return getSessionWorkingDir({ workingDir: session.workingDir, larkAppId: session.larkAppId } as DaemonSession);
+        },
+      },
     );
   }
 
