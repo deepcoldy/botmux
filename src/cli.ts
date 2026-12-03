@@ -9587,6 +9587,8 @@ botmux v${getVersion()} — IM ↔ AI 编程 CLI 桥接
               通过 daemon 实时 IPC 输出 canonical worker/session JSON；失败保持 unknown，不回退缓存
               --include-task 附任务状态；--active / --since 只列没关闭且在跑或窗口内有消息的会话
               --session <id> --tail-lines <N> 附脱敏的只读终端尾屏
+  tag get [--json]
+              只读查询当前会话的归属标签；经 daemon 实时 IPC，不使用旧缓存兜底
   owner-board boards|list|show|decide --bot <appId> …
               本机外部客户端读管家的决策看板、提交决定（JSON，宿主机 host HMAC；见 botmux owner-board --help）
   interaction-context --bot <appId> --session <id> [--actor <openId>]
@@ -9685,7 +9687,9 @@ ${SEND_HELP_BODY}
   quoted <message_id> [<id> ...] [--raw] [--no-download]
                                        按消息 id 定向读取（最多 20 条）；默认下载附件，--no-download 只取文本和资源信息；
                                        --raw 附原始内容（卡片 → cardJson，其它 → rawContent）
-  topic search <词...> [--limit N] [--hits N] [--since 时间] [--until 时间] [--bot name|appId] [--format json|text]
+  topic search [<词...>] [--tag path] [--exact-tag] [--exclude-anchor anchor]
+          [--limit N] [--hits N] [--since 时间] [--until 时间] [--bot name|appId] [--format json|text]
+                                       按正文或归属标签检索；--tag 默认按层级前缀匹配，可不带关键词
   topic show <anchor|messageId> [--limit N] [--format json|text]
   topic status                       查看话题索引状态
   topic reindex [--rebuild]           同步或重建话题索引
@@ -9756,7 +9760,7 @@ ${SEND_HELP_BODY}
 预设分享（导出某 bot 的可分享配置给同事，绝不含密钥）:
   preset export <bot> [--from-chat <chatId>] [--out <file>] [--yes]
                                        导出 cliId/model/角色/能力标签 + 接入指引；
-                                       默认 team 级角色，--from-chat 取某群角色内容；
+                                       默认 team 级角色，--from-chat 导出已配置群角色的生效快照（追加模式包含默认角色）；
                                        缺省写 ./<name或appid>.botmux-preset.json，--out - 走 stdout
 
 botmux skills 注入方式（仅影响 codex/opencode 等只支持全局 skills 目录的 CLI）:
@@ -23137,7 +23141,7 @@ async function cmdPreset(sub: string, rest: string[]): Promise<void> {
  * agent-preset.ts:buildPreset for the allow-list guarantee.
  *
  * Role source: team-level by default; `--from-chat <chatId>` exports that
- * group's role content instead (the chatId itself is dropped). Both role and
+ * group's effective role when it has chat-specific text (the chatId is dropped). Both role and
  * capability resolve under the effective data dir: this fn sets
  * `SESSION_DATA_DIR ??= resolveDataDir()` (SESSION_DATA_DIR → ~/.botmux
  * breadcrumb → default), and reads it via config.session.dataDir's lazy getter —
@@ -23211,19 +23215,20 @@ async function cmdPresetExport(rest: string[]): Promise<void> {
   // is honored — correct for both agent sessions AND bare-shell runs (no longer
   // the frozen packaged default).
   const dataDir = config.session.dataDir;
-  const { resolveTeamRoleFile, resolveRoleFile } = await import('./core/role-resolver.js');
+  const { resolveTeamRoleFile, resolveRole } = await import('./core/role-resolver.js');
   const { getBotCapability } = await import('./services/bot-profile-store.js');
 
   let teamRole: string | null;
   if (fromChat) {
-    teamRole = resolveRoleFile(appId, fromChat);
+    const role = resolveRole(appId, fromChat);
+    teamRole = role.source === 'chat' ? role.content : null;
     if (teamRole === null) {
       console.error(`⚠️  群 ${fromChat} 下没有为该 bot 配置角色；导出将不含 teamRole（仍含 cliId/model/capability）。`);
     }
   } else {
     teamRole = resolveTeamRoleFile(appId);
     if (teamRole === null) {
-      console.error('⚠️  该 bot 没有 team 级角色；导出将不含 teamRole。可加 `--from-chat <chatId>` 导出某群的角色内容。');
+      console.error('⚠️  该 bot 没有 team 级角色；导出将不含 teamRole。可加 `--from-chat <chatId>` 导出已配置群角色的生效正文。');
     }
   }
 
@@ -25196,6 +25201,11 @@ switch (command) {
     }
     const { cmdSession } = await import('./cli/session-command.js');
     process.exitCode = await cmdSession(process.argv.slice(3));
+    break;
+  }
+  case 'tag': {
+    const { runTagCommand } = await import('./cli/tag-command.js');
+    process.exitCode = await runTagCommand(process.argv.slice(3));
     break;
   }
   case 'observe': {

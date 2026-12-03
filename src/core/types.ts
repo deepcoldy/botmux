@@ -147,6 +147,31 @@ export interface DaemonSession {
    *  cannot tell the two apart.
    *  See docs/design/2026-09-11-command-router.md §5 / §6. */
   cliReadyGeneration?: number;
+  /** The raw passthrough (`raw_input`) the worker accepted last. Such a
+   *  command leaves no accepted-input record and the screen still shows the
+   *  previous idle frame, so the daemon tracks it here until it has settled
+   *  (see rawInputSettled): a terminal naming its turn or its bundled
+   *  follow-up ends it (a refused or failed write ends with a terminal and no
+   *  new prompt); otherwise it needs a `prompt_ready` received after the
+   *  worker reported writing it (`turn_execution_started`), because a ready
+   *  received between the send and the write can still be the previous
+   *  turn's. Also set (`holding`) while a raw input held for the CLI's
+   *  prompt is on its way to the worker; that one is cleared by its owner.
+   *  Read by liveSessionAtTurnBoundary before the daemon types anything of
+   *  its own. In-memory only. */
+  rawInputFence?: {
+    /** `cliReadyGeneration` when the input was handed to the worker. */
+    readyGeneration: number;
+    turnId?: string;
+    /** The bundled follow-up's turn; a failed write is reported under it. */
+    followUpTurnId?: string;
+    /** When the input was handed to the worker (start-report grace). */
+    sentAtMs?: number;
+    /** `cliReadyGeneration` when the worker first reported writing it. */
+    startedAtGeneration?: number;
+    /** A held start-up input on its way to the worker; its owner clears it. */
+    holding?: true;
+  };
   /** In-turn controls the live Remote Runner provider negotiated, as reported
    * by that worker's `active_turn_controls`. Bound to the worker object so a
    * respawned worker never inherits the previous generation's answer. */
