@@ -13022,6 +13022,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     resolvedAllowedUsers: (() => { try { return [...getBot(cachedLarkAppId).resolvedAllowedUsers]; } catch { return []; } })(),
     ownerGroupFollow: (() => { try { return getBot(cachedLarkAppId).config.ownerGroupFollow ?? null; } catch { return null; } })(),
     noProgressNotify: (() => { try { return getBot(cachedLarkAppId).config.noProgressNotify ?? null; } catch { return null; } })(),
+    executionConcurrency: (() => { try { return getBot(cachedLarkAppId).config.executionConcurrency ?? null; } catch { return null; } })(),
     promptCache: (() => { try { return getBot(cachedLarkAppId).config.promptCache ?? null; } catch { return null; } })(),
     providerRecovery: (() => { try { return getBot(cachedLarkAppId).config.providerRecovery ?? null; } catch { return null; } })(),
     docSubscribeDefaultMode: cardPrefs.docSubscribeDefaultMode,
@@ -14910,6 +14911,19 @@ botConfigPutRoute<{ providerRecovery?: unknown }>('/api/bot-provider-recovery', 
     return parsed.ok ? fieldOk(parsed.value) : fieldInvalid(parsed.reason);
   },
   respond: value => ({ ok: true, providerRecovery: value ?? null }),
+});
+
+// Per-bot execution admission overrides. null/缺省/空对象 → 删除本 bot 层并继承
+// config.json；共享 normalizer 拒绝非法阈值，写盘后由容量 tick/准入实时读取。
+botConfigPutRoute<{ executionConcurrency?: unknown }>('/api/bot-execution-concurrency', 'executionConcurrency', {
+  notBound: NOT_BOUND_BODY.okFalse,
+  normalize: (body, spec) => {
+    if (body.executionConcurrency === null || body.executionConcurrency === undefined) return fieldOk(null);
+    const parsed = coerceConfigValue(spec, JSON.stringify(body.executionConcurrency));
+    if (!parsed.ok && parsed.reason === 'empty') return fieldOk(null);
+    return parsed.ok ? fieldOk(parsed.value) : fieldInvalid(parsed.reason);
+  },
+  respond: value => ({ ok: true, executionConcurrency: value ?? null }),
 });
 
 botConfigPutRoute<{ feedback?: unknown }>('/api/bot-feedback', 'feedback', {

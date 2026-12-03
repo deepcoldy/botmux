@@ -29,7 +29,7 @@ import { sessionWorkerProcessRuntime, inspectRecordedSessionWorker, readWorkerPr
 import { resolveExecutionConcurrencyPolicy } from '../src/core/execution-capacity-policy.js';
 import { spawnSyncTsScript, spawnNodeTsScript } from './helpers/ts-runner.js';
 
-const APP = 'r2_restore_two_connections';
+const APP = 'recovery_restore_two_connections';
 const childScript = fileURLToPath(new URL('./helpers/execution-capacity-race-child.ts', import.meta.url));
 const policy = resolveExecutionConcurrencyPolicy({ enabled: true, totalPerBot: 1, defaultPerInitiator: 1, maxWaitMs: 60000 });
 const owned: ChildProcess[] = [];
@@ -37,8 +37,8 @@ function state() { return store.readExecutionCapacityState(APP)!; }
 function record(s: Session) { return state().records[s.sessionId]; }
 function held() { return Object.values(state().records).filter(r => r.token !== undefined); }
 function row(n: number): Session {
-  const s = store.createSession(`oc_r2_${n}`, `om_r2_root_${n}`, `r2-${n}`, 'group', 'thread');
-  s.larkAppId = APP; s.creatorOpenId = 'ou_r2_original'; store.updateSession(s);
+  const s = store.createSession(`oc_recovery_${n}`, `om_recovery_root_${n}`, `recovery-${n}`, 'group', 'thread');
+  s.larkAppId = APP; s.creatorOpenId = 'ou_recovery_original'; store.updateSession(s);
   s.creatorBirth = store.freezeLegacySessionCreatorBirth(s.sessionId);
   return s;
 }
@@ -76,9 +76,9 @@ function otherConnection(f: ReturnType<typeof fixture>, mode: 'spawn' | 'attempt
     cwd: process.cwd(), env: { ...process.env, SESSION_DATA_DIR: dataDir }, encoding: 'utf8', timeout: 10000,
   });
   expect(child.error, String(child.stderr)).toBeUndefined(); expect(child.status, String(child.stderr)).toBe(0);
-  const line = String(child.stdout).split('\n').find(s => s.startsWith('R2_STORE_COMMITTED '));
+  const line = String(child.stdout).split('\n').find(s => s.startsWith('CAPACITY_STORE_COMMITTED '));
   expect(line, String(child.stdout)).toBeDefined();
-  const ack = JSON.parse(line!.slice('R2_STORE_COMMITTED '.length));
+  const ack = JSON.parse(line!.slice('CAPACITY_STORE_COMMITTED '.length));
   const file = realpathSync(join(store.sessionStoreSqliteDir(APP, dataDir), 'sessions.db'));
   const stat = statSync(file);
   expect(ack.pid).not.toBe(process.pid); expect(ack.file).toBe(file);
@@ -87,14 +87,14 @@ function otherConnection(f: ReturnType<typeof fixture>, mode: 'spawn' | 'attempt
   // R's original connection now sees O's committed write, without reinitializing
   // R's singleton, sleeping, retries or a hook inside BEGIN IMMEDIATE.
   expect(record(f.s)).toEqual(ack.after);
-  console.log('R2_CHILD_ACK', JSON.stringify({ ...ack, durationMs: performance.now() - started, status: child.status }));
+  console.log('RECOVERY_CHILD_ACK', JSON.stringify({ ...ack, durationMs: performance.now() - started, status: child.status }));
   return ack.after as ExecutionCapacityRecord;
 }
 function restore() { pool.reconcileExecutionCapacityBeforeRestore(store.listSessions()); }
 function assertRetained(f: ReturnType<typeof fixture>, advanced: ExecutionCapacityRecord, id: string) {
   const after = record(f.s);
   const next = dequeue();
-  console.log('R2_RESULT', JSON.stringify({ id, before: f.before, advanced, after, next: next ?? null,
+  console.log('RECOVERY_RESULT', JSON.stringify({ id, before: f.before, advanced, after, next: next ?? null,
     heldAfter: held().length, waiter: record(f.waiter), nativeSpawns: ports.spawn.mock.calls.length }));
   expect.soft(after.token, `${id}: stale absence must retain exact T`).toBe(f.token);
   expect.soft(after.inFlight, `${id}: no replay/archive of advanced head`).toEqual(advanced.inFlight);
@@ -115,18 +115,18 @@ async function liveChild() {
   owned.push(c);
   const alive = await new Promise<{ pid: number; procStart: string }>((resolve, reject) => {
     c.once('error', reject); c.once('exit', (code, signal) => reject(new Error(`owned child exited before ACK: ${code}/${signal}`)));
-    c.on('message', (message: any) => { if (message.type === 'r2-owned-alive') resolve(message); });
+    c.on('message', (message: any) => { if (message.type === 'capacity-owned-alive') resolve(message); });
   });
   expect(alive.pid).toBe(c.pid); expect(alive.procStart).toBe(readWorkerProcessStart(c.pid));
   expect(alive.procStart).toBeTruthy(); return { c, ...alive };
 }
 async function joinChild(c: ChildProcess) {
   if (c.exitCode === null && c.signalCode === null) await new Promise<void>(resolve => { c.once('exit', () => resolve()); c.kill('SIGTERM'); });
-  console.log('R2_OWNED_CHILD_JOINED', JSON.stringify({ pid: c.pid, spawnfile: c.spawnfile, spawnargs: c.spawnargs, exitCode: c.exitCode, signalCode: c.signalCode }));
+  console.log('RECOVERY_OWNED_CHILD_JOINED', JSON.stringify({ pid: c.pid, spawnfile: c.spawnfile, spawnargs: c.spawnargs, exitCode: c.exitCode, signalCode: c.signalCode }));
 }
 function backing(s: Session) {
   s.backendType = 'tmux';
-  s.persistentBackendTarget = { backendType: 'tmux', sessionName: `botmux-${s.sessionId}`, socketName: 'r2-fixture-only' };
+  s.persistentBackendTarget = { backendType: 'tmux', sessionName: `botmux-${s.sessionId}`, socketName: 'recovery-fixture-only' };
   store.updateSession(s); return s.persistentBackendTarget;
 }
 function dispatch(f: ReturnType<typeof fixture>, worker: { pid: number; procStart: string }, submitted = false) {
@@ -138,12 +138,12 @@ function dispatch(f: ReturnType<typeof fixture>, worker: { pid: number; procStar
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] }); vi.setSystemTime(1000);
   mkdirSync(process.env.SESSION_DATA_DIR!, { recursive: true });
-  dataDir = mkdtempSync(join(process.env.SESSION_DATA_DIR!, 'r2-race-'));
+  dataDir = mkdtempSync(join(process.env.SESSION_DATA_DIR!, 'recovery-race-'));
   ports.spawn.mockReset(); ports.spawn.mockImplementation(() => { throw new Error('unexpected native spawn'); });
   ports.probe.mockReset(); ports.probe.mockReturnValue('unknown');
   registerBot({ larkAppId: APP, larkAppSecret: '', apiOnly: true, cliId: 'codex', executionConcurrency: { enabled: true, totalPerBot: 1, defaultPerInitiator: 1 } });
   store.init(APP); pool.setActiveSessionsRegistry(new Map());
-  pool.initWorkerPool({ larkAppId: APP, sessionReply: async () => 'om_r2_fixture', getSessionWorkingDir: () => dataDir, getActiveCount: () => 0, closeSession: () => {} });
+  pool.initWorkerPool({ larkAppId: APP, sessionReply: async () => 'om_recovery_fixture', getSessionWorkingDir: () => dataDir, getActiveCount: () => 0, closeSession: () => {} });
 });
 afterEach(async () => {
   // Optional solely to let the identical unarmed controls run on a carrier-free
@@ -151,13 +151,13 @@ afterEach(async () => {
   pool.__testOnly_setExecutionCapacityRestoreSnapshotHook?.(undefined);
   await Promise.all(owned.splice(0).map(joinChild)); vi.restoreAllMocks();
   pool.setActiveSessionsRegistry(undefined);
-  pool.initWorkerPool({ sessionReply: async () => 'om_r2_fixture', getSessionWorkingDir: () => dataDir, getActiveCount: () => 0, closeSession: () => {} });
+  pool.initWorkerPool({ sessionReply: async () => 'om_recovery_fixture', getSessionWorkingDir: () => dataDir, getActiveCount: () => 0, closeSession: () => {} });
   vi.useRealTimers(); rmSync(dataDir, { recursive: true, force: true });
 });
 
-describe('R2 native restore stale-proof cross-connection ordering', () => {
+describe('RECOVERY native restore stale-proof cross-connection ordering', () => {
   for (const generation of [undefined, 7]) for (const mode of ['spawn', 'attempted', 'submitted'] as const) {
-    const id = `R2-snapshot-${mode}-g${generation ?? 'undefined'}`;
+    const id = `snapshot-${mode}-g${generation ?? 'undefined'}`;
     it(`${id}: O commits same-token advancement after R snapshot/proof, before R reconciliation`, () => {
       const f = fixture(generation); const order: string[] = []; let advanced: ExecutionCapacityRecord | undefined;
       pool.__testOnly_setExecutionCapacityRestoreSnapshotHook(snapshot => {
@@ -173,23 +173,23 @@ describe('R2 native restore stale-proof cross-connection ordering', () => {
       });
       restore(); order.push('R:reconciled');
       expect(order).toEqual(['R:snapshot-absent', 'O:committed', 'R:reconciled']);
-      console.log('R2_ORDER', JSON.stringify({ id, order, readerPid: process.pid }));
+      console.log('RECOVERY_ORDER', JSON.stringify({ id, order, readerPid: process.pid }));
       expect(advanced).toBeDefined(); assertRetained(f, advanced!, id);
     });
   }
   for (const generation of [undefined, 7]) {
-    it(`R2-teardown-g${generation ?? 'undefined'}: stale optional generation must not cancel another connection's same-token dispatch`, () => {
+    it(`teardown-g${generation ?? 'undefined'}: stale optional generation must not cancel another connection's same-token dispatch`, () => {
       const f = fixture(generation), snapshot = record(f.s);
       const advanced = otherConnection(f, 'submitted');
       const released = capacity.releaseExecutionCapacityAfterTeardown(APP, f.s.sessionId, snapshot.workerGeneration, snapshot.token);
       expect.soft(released, 'old tuple is not an authoritative stop receipt for the advanced input').toBe(false);
-      assertRetained(f, advanced, `R2-teardown-g${generation ?? 'undefined'}`);
+      assertRetained(f, advanced, `teardown-g${generation ?? 'undefined'}`);
     });
   }
 });
 
-describe('R2 positive controls (also executed with carrier absent)', () => {
-  it('R2-control-unarmed-true-absent: original head requeues exactly once before tail, identity intact', () => {
+describe('RECOVERY positive controls (also executed with carrier absent)', () => {
+  it('control-unarmed-true-absent: original head requeues exactly once before tail, identity intact', () => {
     let calls = 0;
     pool.__testOnly_setExecutionCapacityRestoreSnapshotHook?.(() => { calls++; throw new Error('disarmed callback ran'); });
     pool.__testOnly_setExecutionCapacityRestoreSnapshotHook?.(undefined);
@@ -203,15 +203,15 @@ describe('R2 positive controls (also executed with carrier absent)', () => {
     expect(next.token).not.toBe(f.token); expect(dequeue()).toBeUndefined();
     expect(record(f.s).pending).toEqual(f.before.pending); expect(record(f.waiter).token).toBeUndefined();
     expect(held()).toHaveLength(1); expect(ports.spawn).not.toHaveBeenCalled();
-    console.log('R2_UNARMED_SEMANTICS', JSON.stringify({ callbackCalls: calls, head: next.request, tail: record(f.s).pending,
+    console.log('RECOVERY_UNARMED_SEMANTICS', JSON.stringify({ callbackCalls: calls, head: next.request, tail: record(f.s).pending,
       history: record(f.s).history, waiterToken: record(f.waiter).token ?? null, held: held().length, tokenRotated: next.token !== f.token, sessionCount: store.listSessions().length }));
   });
-  it('R2-control-real-present: exact birth of fixture-owned Node process retains T and blocks waiter', async () => {
+  it('control-real-present: exact birth of fixture-owned Node process retains T and blocks waiter', async () => {
     const f = fixture(); const child = await liveChild(); dispatch(f, child); const advanced = record(f.s);
     restore(); expect(child.c.exitCode).toBeNull(); expect(child.c.connected).toBe(true);
-    expect(ports.probe).not.toHaveBeenCalled(); assertRetained(f, advanced, 'R2-control-real-present');
+    expect(ports.probe).not.toHaveBeenCalled(); assertRetained(f, advanced, 'control-real-present');
   });
-  it('R2-control-EPERM-birth-UNKNOWN: unreadable birth with existing PID and unknown backing retains T', () => {
+  it('control-EPERM-birth-UNKNOWN: unreadable birth with existing PID and unknown backing retains T', () => {
     const f = fixture(); backing(f.s); const pid = 987654321;
     dispatch(f, { pid, procStart: 'fixture-recorded-birth' });
     vi.spyOn(sessionWorkerProcessRuntime, 'readIdentity').mockImplementation(() => undefined);
@@ -222,22 +222,22 @@ describe('R2 positive controls (also executed with carrier absent)', () => {
     expect(inspectRecordedSessionWorker({ sessionId: f.s.sessionId, pid, pidProcStart: 'fixture-recorded-birth' }).status).toBe('unverifiable');
     expect(kill).toHaveBeenCalledWith(pid, 0);
     const advanced = record(f.s); restore(); expect(ports.probe).toHaveBeenCalledWith(f.s.persistentBackendTarget);
-    assertRetained(f, advanced, 'R2-control-EPERM-birth-UNKNOWN');
+    assertRetained(f, advanced, 'control-EPERM-birth-UNKNOWN');
   });
-  it('R2-control-unbound-intent: spawn intent already committed without bound process remains UNKNOWN', () => {
+  it('control-unbound-intent: spawn intent already committed without bound process remains UNKNOWN', () => {
     const f = fixture(); backing(f.s); ports.probe.mockReturnValue('missing');
     const advanced = otherConnection(f, 'spawn'); restore();
-    expect(ports.probe).not.toHaveBeenCalled(); assertRetained(f, advanced, 'R2-control-unbound-intent');
+    expect(ports.probe).not.toHaveBeenCalled(); assertRetained(f, advanced, 'control-unbound-intent');
   });
   for (const probe of ['exists', 'unknown'] as const) {
-    it(`R2-control-gone-backing-${probe}: gone owned Node does not imply absent persistent target`, async () => {
+    it(`control-gone-backing-${probe}: gone owned Node does not imply absent persistent target`, async () => {
       const f = fixture(), child = await liveChild(); const target = backing(f.s); dispatch(f, child); await joinChild(child.c);
       const advanced = record(f.s); ports.probe.mockReturnValue(probe); restore();
-      expect(ports.probe).toHaveBeenCalledWith(target); assertRetained(f, advanced, `R2-control-gone-backing-${probe}`);
+      expect(ports.probe).toHaveBeenCalledWith(target); assertRetained(f, advanced, `control-gone-backing-${probe}`);
     });
   }
   for (const submitted of [false, true]) {
-    it(`R2-control-gone-missing-${submitted ? 'submitted' : 'attempted'}: real exit plus missing backing quarantines without replay and admits one waiter`, async () => {
+    it(`control-gone-missing-${submitted ? 'submitted' : 'attempted'}: real exit plus missing backing quarantines without replay and admits one waiter`, async () => {
       const f = fixture(), child = await liveChild(); const target = backing(f.s); dispatch(f, child, submitted);
       const advanced = record(f.s); await joinChild(child.c);
       expect(readWorkerProcessStart(child.pid)).toBeUndefined(); ports.probe.mockReturnValue('missing');
@@ -248,7 +248,7 @@ describe('R2 positive controls (also executed with carrier absent)', () => {
       expect(dequeue()).toBeUndefined(); expect(held()).toHaveLength(1); expect(ports.spawn).not.toHaveBeenCalled();
     });
   }
-  it('R2-control-same-boot-refinement: real gone worker plus UNKNOWN then fresh missing backing releases once', async () => {
+  it('control-same-boot-refinement: real gone worker plus UNKNOWN then fresh missing backing releases once', async () => {
     const f = fixture(), child = await liveChild(); backing(f.s); dispatch(f, child); await joinChild(child.c);
     const advanced = record(f.s); restore(); expect(record(f.s).token).toBe(f.token);
     const recoveryBoot = record(f.s).bootId;
@@ -259,7 +259,7 @@ describe('R2 positive controls (also executed with carrier absent)', () => {
   });
 });
 
-it('R2-control-carrier-metadata-only: frozen primitives and callback return cannot change absent proof', () => {
+it('control-carrier-metadata-only: frozen primitives and callback return cannot change absent proof', () => {
   const f = fixture(); let calls = 0;
   pool.__testOnly_setExecutionCapacityRestoreSnapshotHook(snapshot => {
     if (snapshot.sessionId !== f.s.sessionId) return;

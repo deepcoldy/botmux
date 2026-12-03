@@ -45,6 +45,7 @@ import { expandHomePath } from '../utils/working-dir.js';
 import { canonicalScheduleBotGrant, isScheduleBotGrant, overlappingScheduleBotGrants } from '../core/schedule-bot-grant.js';
 import { normalizePromptCacheConfig, type PromptCacheConfig } from '../services/prompt-cache-policy.js';
 import { normalizeProviderRecoveryConfig, type ProviderRecoveryConfig } from '../services/provider-recovery-policy.js';
+import { normalizeExecutionConcurrencyConfig, type ExecutionConcurrencyConfig } from '../core/execution-capacity-policy.js';
 import { isLocalDevInstall } from '../utils/install-info.js';
 import { isAutoUpdateSupportedInstall } from '../utils/global-install.js';
 import { isValidTimeZone } from '../utils/timezone.js';
@@ -144,6 +145,8 @@ export interface ResolvedDashboardSettingsView {
    *  `ephemeral`) and whether their handoffs carry the initiator's identity
    *  (default off). */
   workflow: { enabled: boolean; nodeExecutor?: 'ephemeral' | 'bot'; handoffIdentity?: boolean };
+  /** Machine-wide execution admission defaults; null = not configured (off). */
+  executionConcurrency: ExecutionConcurrencyConfig | null;
   /** Machine-wide Claude Code prompt-cache default (TTL + idle keep-alive);
    *  null = not configured (off). Bots override it field by field. */
   promptCache: PromptCacheConfig | null;
@@ -363,6 +366,7 @@ export type ApplySettingsWriteError =
   | 'invalid_workflow_enabled'
   | 'invalid_workflow_nodeExecutor'
   | 'invalid_workflow_handoffIdentity'
+  | 'invalid_executionConcurrency'
   | 'invalid_promptCache'
   | 'invalid_providerRecovery'
   | 'invalid_sessionCleanup'
@@ -959,6 +963,16 @@ export async function applySettingsWrite(
       return { ok: false, error: 'invalid_providerRecovery' };
     }
     deps.mergeGlobalConfig({ providerRecovery: next ?? null });
+    touched = true;
+  }
+
+  if ('executionConcurrency' in obj) {
+    // The form replaces the complete visible global layer; null clears it.
+    let next: ExecutionConcurrencyConfig | undefined;
+    try { next = normalizeExecutionConcurrencyConfig(obj.executionConcurrency); } catch {
+      return { ok: false, error: 'invalid_executionConcurrency' };
+    }
+    deps.mergeGlobalConfig({ executionConcurrency: next ?? null });
     touched = true;
   }
 

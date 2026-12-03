@@ -62,52 +62,59 @@ export async function runWorkflow(
     if (node.type === 'goal') selectors.add(node.bot);
     if (isLoopNode(node)) for (const body of node.body.nodes) selectors.add(body.bot ?? node.bot);
   }
-  if (!executionCapacity && selectors.size) {
-    const { botmuxExecutionCapacityPort, createBotmuxExecutionCapacityPort, routeExecutionCapacityPorts, v3ExecutionCapacityEnabled } = await import('./botmux-execution-capacity.js');
-    const { executionCapacityOwnedBotId, readExecutionCapacityState } = await import('../../services/session-store.js');
+  if (!executionCapacity) {
     // Policy changes govern new admission, not old release/finalize obligations.
-    // Inspect actual enrolled, durably closed worker attempts in this run only.
+    // Discover durable duties even when the current DAG has no bot selectors.
     const runDir = resolve(options.baseDir, dag.runId);
     const events = readJournal(join(runDir, 'journal.ndjson'));
     const open = new Set(openV3WorkerAttempts(events).map(attempt => attempt.attemptId));
     const recoveryReceivers = new Set<string>(unexecutedCapacityPreparations(runDir, dag.runId, events).map(p => p.subject.receiverBot));
+    const closedRecovery: Array<{ prepared: import('./runtime-host-contract.js').ExecutionCapacityPreparation }> = [];
     for (const event of events) {
       if (event.type !== 'nodeDispatched' || event.nodeExecutor === 'bot' || open.has(event.attemptId)) continue;
       const attemptDir = resolve(runDir, event.attemptId), rel = relative(runDir, attemptDir);
       if (!rel || isAbsolute(rel) || rel.startsWith('..')) throw new Error('capacity recovery attempt path escapes run');
       const binding = { runId: dag.runId, attemptId: event.attemptId, attemptDir };
       const prepared = readExecutionCapacityPreparation(binding);
-      if (!prepared || readExecutionCapacitySettlement(binding)?.status === 'finalized') continue;
-      const app = prepared.subject.receiverBot;
-      if (executionCapacityOwnedBotId() === app && !readExecutionCapacityState(app)?.records[prepared.subject.subjectId]?.token
-        && !readExecutionCapacitySettlement(binding)) continue;
-      recoveryReceivers.add(app);
+      if (prepared && readExecutionCapacitySettlement(binding)?.status !== 'finalized') closedRecovery.push({ prepared });
     }
-    for (const selector of selectors) {
-      const snapshot = options.frozenBotSnapshots
-        ? options.frozenBotSnapshots.get(selector ?? '') : deps.resolveBotSnapshot(selector);
-      if (!snapshot) throw new Error('authorized capacity executor snapshot is missing');
-      const app = snapshot.larkAppId;
-      if (v3ExecutionCapacityEnabled(app)) targets.set(app, botmuxExecutionCapacityPort(app)!);
-      else if (recoveryReceivers.has(app)) {
-        if (executionCapacityOwnedBotId() === app) targets.set(app, createBotmuxExecutionCapacityPort(app, { leaseProvider: deps.attemptLeaseProvider }));
-        else {
-          const { config } = await import('../../config.js');
-          const { findOnlineDaemon } = await import('../../utils/daemon-discovery.js');
-          const { createRemoteExecutionCapacityPort } = await import('./execution-capacity-ipc.js');
-          const daemon = findOnlineDaemon(app, config.session.dataDir);
-          if (!daemon) throw new Error('capacity recovery receiving daemon is unavailable');
-          targets.set(app, createRemoteExecutionCapacityPort({ daemon, rediscover: () => findOnlineDaemon(app, config.session.dataDir) }));
-        }
+    if (selectors.size || recoveryReceivers.size || closedRecovery.length) {
+      const { botmuxExecutionCapacityPort, createBotmuxExecutionCapacityPort, routeExecutionCapacityPorts, v3ExecutionCapacityEnabled } = await import('./botmux-execution-capacity.js');
+      const { executionCapacityOwnedBotId, readExecutionCapacityState } = await import('../../services/session-store.js');
+      for (const { prepared } of closedRecovery) {
+        const app = prepared.subject.receiverBot;
+        if (executionCapacityOwnedBotId() === app && !readExecutionCapacityState(app)?.records[prepared.subject.subjectId]?.token
+          && !readExecutionCapacitySettlement({ runId: dag.runId, attemptId: prepared.subject.attemptId!, attemptDir: prepared.subject.attemptDir! })) continue;
+        recoveryReceivers.add(app);
       }
+      const current = new Set<string>();
+      for (const selector of selectors) {
+        const snapshot = options.frozenBotSnapshots
+          ? options.frozenBotSnapshots.get(selector ?? '') : deps.resolveBotSnapshot(selector);
+        if (!snapshot) throw new Error('authorized capacity executor snapshot is missing');
+        current.add(snapshot.larkAppId);
+      }
+      for (const app of new Set([...current, ...recoveryReceivers])) {
+        const locallyEnabled = v3ExecutionCapacityEnabled(app);
+        const local = executionCapacityOwnedBotId() === app;
+        const port = local && !locallyEnabled
+          ? recoveryReceivers.has(app) ? createBotmuxExecutionCapacityPort(app, { leaseProvider: deps.attemptLeaseProvider }) : undefined
+          : botmuxExecutionCapacityPort(app);
+        if (!port) {
+          if (recoveryReceivers.has(app) || (current.has(app) && locallyEnabled)) {
+            throw new Error('execution capacity receiving daemon is unavailable');
+          }
+          continue; // No advertised modern authority: preserve legacy default-off.
+        }
+        // A remote adapter's local config is only a compatibility hint. The
+        // signed receiver response decides admission; transport/auth/schema
+        // uncertainty fails closed before the shared runtime can spawn.
+        const receiverEnabled = port.resolveReceiver ? await port.resolveReceiver(app) : port.enabled(app);
+        if (current.has(app) && locallyEnabled && !receiverEnabled) throw new Error('execution capacity receiver policy disabled');
+        if (receiverEnabled || recoveryReceivers.has(app)) targets.set(app, port);
+      }
+      executionCapacity = targets.size ? routeExecutionCapacityPorts(targets) : undefined;
     }
-    executionCapacity = targets.size ? routeExecutionCapacityPorts(targets) : undefined;
-  }
-  if (executionCapacity?.validateReceiver) for (const app of targets.keys()) {
-    // Disabled adapters are settlement-only; signed recovery still authenticates
-    // the receiver. The admission-readiness endpoint correctly refuses new work.
-    const { v3ExecutionCapacityEnabled } = await import('./botmux-execution-capacity.js');
-    if (v3ExecutionCapacityEnabled(app)) await executionCapacity.validateReceiver(app);
   }
   return runSharedWorkflow(dag, {
     ...deps,

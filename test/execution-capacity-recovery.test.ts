@@ -21,6 +21,7 @@ import {
   settleExecutionCapacityTurn, observeExecutionCapacityScreen, observeExecutionCapacityInput,
   cancelWaitingExecutionCapacity, failExecutionCapacityStart, reconcileExecutionCapacity,
   releaseExecutionCapacityAfterTeardown, executionCapacityRecoveryReceipt, beginExecutionCapacityRecovery,
+  refreshExecutionCapacityCloseReceipt,
   bindExecutionCapacityWorker, type ExecutionCapacityRecoveryReceipt, type CapacityRequest,
 } from '../src/services/execution-capacity.js';
 const APP = 'capacity_recovery_lineage';
@@ -38,13 +39,13 @@ function fixtureRecoveryReceipt(s: Session, bootId: string, backendKey = `compon
   const snapshot = executionCapacityRecoveryReceipt(record, store.getOwnedSession(s.sessionId), record.recoveryFence?.backendKey ?? backendKey);
   const receipt = beginExecutionCapacityRecovery(APP, s.sessionId, snapshot, bootId);
   if (!receipt || receipt.staleSnapshot) throw new Error('component fixture could not fence its exact original snapshot');
-  console.log('R2_LEGACY_FIXTURE_FENCED', JSON.stringify({ scope: 'component-only', snapshot, receipt }));
+  console.log('RECOVERY_LEGACY_FIXTURE_FENCED', JSON.stringify({ scope: 'component-only', snapshot, receipt }));
   return Object.freeze(receipt);
 }
 function fixtureBackingAbsent(receipt: ExecutionCapacityRecoveryReceipt) {
   // This named fixture supplies backing_absent only for the already-fenced tuple.
   // Never read/borrow a newer epoch after this simulated external observation.
-  console.log('R2_LEGACY_FIXTURE_PROBE', JSON.stringify({ scope: 'component-only; no actual external absence claim', kind: 'backing_absent', receipt }));
+  console.log('RECOVERY_LEGACY_FIXTURE_PROBE', JSON.stringify({ scope: 'component-only; no actual external absence claim', kind: 'backing_absent', receipt }));
   return { receipt, kind: 'backing_absent' as const };
 }
 const policy = (extra = {}) => resolveExecutionConcurrencyPolicy({ enabled: true, defaultPerInitiator: 1, totalPerBot: 1, maxWaitMs: 10000, ...extra });
@@ -157,7 +158,7 @@ describe('capacity recovery original-session input controls', () => {
     expect(state().records[s.sessionId]).toMatchObject({phase:'reconciliation_required',inFlight:[{id:'ambiguous',state:status,payload:{content:'ambiguous'}}]});
     expect(store.getOwnedSession(s.sessionId)).toMatchObject(identity);expect(store.listSessions()).toHaveLength(1);
   });
-  it.each(['attempted', 'submitted'] as const)('R2 component control - naked absent cannot release %s input', status => {
+  it.each(['attempted', 'submitted'] as const)('naked absent cannot release %s input', status => {
     const s = row(1), a = started(s, 'uncertain', policy(), input('uncertain'), true);
     if (status === 'submitted') observeExecutionCapacityInput(APP, s.sessionId, 'uncertain', 1);
     const before = structuredClone(state().records[s.sessionId]);
@@ -171,7 +172,7 @@ describe('capacity recovery original-session input controls', () => {
   });
   it.each(['token', 'ownerEpoch', 'revision', 'workerGeneration', 'workerPid', 'workerProcStart',
     'spawnAttempted', 'backendKey', 'sessionBackendKey', 'digest'] as const)(
-    'R2 component control - altered exact receipt %s is rejected and the unchanged proof remains usable', field => {
+    'altered exact receipt %s is rejected and the unchanged proof remains usable', field => {
       const s = row(1); started(s, 'uncertain', policy(), input('uncertain'), true);
       const original = executionCapacityRecoveryReceipt(state().records[s.sessionId], store.getOwnedSession(s.sessionId));
       const receipt = fixtureRecoveryReceipt(s, 'probe-boot');
@@ -193,7 +194,7 @@ describe('capacity recovery original-session input controls', () => {
       expect(held()).toHaveLength(0); expect(dequeue()).toBeUndefined();
       expect(state().records[s.sessionId].inFlight[0].payload.content).toBe('uncertain');
     });
-  it('R2 component control - unbound new spawn intent remains UNKNOWN despite a fixture old-backing absence', () => {
+  it('unbound new spawn intent remains UNKNOWN despite a fixture old-backing absence', () => {
     const s = row(1), a = admit(s, 'prepared');
     if (a.kind !== 'dispatch') throw new Error('fixture');
     fixtureBindBacking(s, a.token, a.ownerEpoch);
@@ -211,7 +212,7 @@ describe('capacity recovery original-session input controls', () => {
     expect(state().records[s.sessionId]).toEqual(before);
     expect(state().records[s.sessionId].inFlight[0]).toMatchObject({ id: 'prepared', state: 'prepared' });
   });
-  it('R2 component control - a delayed proof cannot borrow a second recovery fence on the same token', () => {
+  it('a delayed proof cannot borrow a second recovery fence on the same token', () => {
     const s = row(1), a = started(s, 'uncertain', policy(), input('uncertain'), true);
     const oldReceipt = fixtureRecoveryReceipt(s, 'probe-old');
     const newReceipt = fixtureRecoveryReceipt(s, 'probe-new');
@@ -223,5 +224,28 @@ describe('capacity recovery original-session input controls', () => {
     expect(held()).toHaveLength(1); expect(dequeue()).toBeUndefined();
     reconcileExecutionCapacity(APP, s.sessionId, 'absent', 'probe-new', a.token, fixtureBackingAbsent(newReceipt));
     expect(held()).toHaveLength(0); expect(dequeue()).toBeUndefined();
+  });
+  it('does not cancel a tokenless record whose attempted input still requires reconciliation', () => {
+    const s = row(1), a = started(s, 'ambiguous-cancel', policy(), input('ambiguous-cancel'), true);
+    const receipt = fixtureRecoveryReceipt(s, 'probe-boot');
+    reconcileExecutionCapacity(APP, s.sessionId, 'absent', 'probe-boot', a.token, fixtureBackingAbsent(receipt));
+    const before = structuredClone(state().records[s.sessionId]);
+    expect(before.token).toBeUndefined(); expect(before.phase).toBe('reconciliation_required');
+    expect(before.inFlight[0].state).toBe('attempted');
+    expect(cancelWaitingExecutionCapacity(APP, s.sessionId)).toBe(false);
+    expect(state().records[s.sessionId]).toEqual(before);
+  });
+  it('close re-stamps terminal progress only while the owner and worker identity stay unchanged', () => {
+    const s = row(1), a = started(s, 'terminal-before-close', policy(), input('terminal-before-close'), true);
+    const original = executionCapacityRecoveryReceipt(state().records[s.sessionId], store.getOwnedSession(s.sessionId));
+    settleExecutionCapacityTurn(APP, s.sessionId, 'terminal-before-close', 1);
+    const current = state().records[s.sessionId];
+    expect(current.revision).toBeGreaterThan(original.revision);
+    const refreshed = refreshExecutionCapacityCloseReceipt(current, store.getOwnedSession(s.sessionId), original)!;
+    expect(refreshed.revision).toBe(current.revision);
+    expect(refreshed.digest).not.toBe(original.digest);
+    expect(refreshExecutionCapacityCloseReceipt(current, store.getOwnedSession(s.sessionId),
+      { ...original, ownerEpoch: 'different-owner' })).toBeUndefined();
+    expect(releaseExecutionCapacityAfterTeardown(APP, s.sessionId, original.workerGeneration, original.token, refreshed)).toBe(true);
   });
 });

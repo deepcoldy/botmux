@@ -41,7 +41,7 @@ import { sessionWorkerProcessRuntime, readWorkerProcessStart } from '../src/core
 import { resolveExecutionConcurrencyPolicy } from '../src/core/execution-capacity-policy.js';
 import { spawnSyncTsScript, spawnNodeTsScript } from './helpers/ts-runner.js';
 
-const APP = 'r2_exact_postfence_native';
+const APP = 'recovery_exact_postfence_native';
 const childScript = fileURLToPath(new URL('./helpers/execution-capacity-postfence-child.ts', import.meta.url));
 const policy = resolveExecutionConcurrencyPolicy({ enabled: true, totalPerBot: 1, defaultPerInitiator: 1, maxWaitMs: 600000 });
 const sessions = new Map<string, DaemonSession>();
@@ -62,15 +62,15 @@ function request(id: string): CapacityRequest {
 }
 function make(label: string): DaemonSession {
   const n = ++nextRow;
-  const s = store.createSession(`oc_r2_post_${n}`, `om_r2_post_root_${n}`, label, 'group', 'thread');
-  s.larkAppId = APP; s.creatorOpenId = 'ou_r2_original'; store.updateSession(s);
+  const s = store.createSession(`oc_recovery_post_${n}`, `om_recovery_post_root_${n}`, label, 'group', 'thread');
+  s.larkAppId = APP; s.creatorOpenId = 'ou_recovery_original'; store.updateSession(s);
   s.creatorBirth = store.freezeLegacySessionCreatorBirth(s.sessionId);
   const ds = { session: s, larkAppId: APP, chatId: s.chatId, chatType: 'group', scope: 'thread', worker: null,
     workerPort: null, workerToken: null, hasHistory: false, lastScreenStatus: 'idle', spawnedAt: Date.now(), lastMessageAt: Date.now() } as DaemonSession;
   sessions.set(activeSessionKey(ds), ds); return ds;
 }
 function admit(ds: DaemonSession, id: string) {
-  return capacity.admitExecutionCapacity({ botId: APP, sessionId: ds.session.sessionId, request: request(id), policy, bootId: 'r2-old-owner' });
+  return capacity.admitExecutionCapacity({ botId: APP, sessionId: ds.session.sessionId, request: request(id), policy, bootId: 'recovery-old-owner' });
 }
 function fixture(generation: number | undefined = 7) {
   const a = make('original'), b = make('waiter-first'), c = make('waiter-second');
@@ -84,7 +84,7 @@ function fixture(generation: number | undefined = 7) {
 type Fixture = ReturnType<typeof fixture>;
 function backing(ds: DaemonSession) {
   ds.session.backendType = 'tmux';
-  ds.session.persistentBackendTarget = { backendType: 'tmux', sessionName: `botmux-${ds.session.sessionId}`, socketName: 'r2-owned-only' };
+  ds.session.persistentBackendTarget = { backendType: 'tmux', sessionName: `botmux-${ds.session.sessionId}`, socketName: 'recovery-owned-only' };
   store.updateSession(ds.session); return ds.session.persistentBackendTarget;
 }
 function targetKey(s: Session) {
@@ -106,15 +106,15 @@ function other(ds: DaemonSession, operation: Record<string, unknown>) {
     cwd: process.cwd(), env: { ...process.env, SESSION_DATA_DIR: dataDir }, encoding: 'utf8', timeout: 15000,
   });
   expect(child.error, String(child.stderr)).toBeUndefined(); expect(child.status, String(child.stderr)).toBe(0);
-  const line = String(child.stdout).split('\n').find(s => s.startsWith('R2_POSTFENCE_COMMITTED '));
+  const line = String(child.stdout).split('\n').find(s => s.startsWith('CAPACITY_POSTFENCE_COMMITTED '));
   expect(line, String(child.stdout)).toBeDefined();
-  const ack = JSON.parse(line!.slice('R2_POSTFENCE_COMMITTED '.length));
+  const ack = JSON.parse(line!.slice('CAPACITY_POSTFENCE_COMMITTED '.length));
   const file = realpathSync(join(store.sessionStoreSqliteDir(APP, dataDir), 'sessions.db')), stat = statSync(file);
   expect(ack.pid).not.toBe(process.pid); expect(ack.file).toBe(file); expect([ack.dev, ack.ino]).toEqual([stat.dev, stat.ino]);
   expect(ack.before.token).toBe(token);
   // Fresh reads on BOTH original connections observe the actual child commit.
   expect(record(ds)).toEqual(ack.after); expect(committed().state.records[ds.session.sessionId]).toEqual(ack.after);
-  console.log('R2_POSTFENCE_CHILD_ACK', JSON.stringify(ack)); return ack;
+  console.log('RECOVERY_POSTFENCE_CHILD_ACK', JSON.stringify(ack)); return ack;
 }
 function fence(ds: DaemonSession) {
   const snapshot = receipt(ds), ack = other(ds, { mode: 'fence', receipt: snapshot, bootId: pool.getDaemonBootId() });
@@ -139,14 +139,14 @@ async function liveProcess() {
   processes.push(c);
   const identity = await new Promise<{ pid: number; procStart: string }>((resolve, reject) => {
     c.once('error', reject); c.once('exit', (code, signal) => reject(new Error(`owned child exited before identity ${code}/${signal}`)));
-    c.on('message', (m: any) => { if (m.type === 'r2-postfence-alive') resolve(m); });
+    c.on('message', (m: any) => { if (m.type === 'capacity-postfence-alive') resolve(m); });
   });
   expect(identity.pid).toBe(c.pid); expect(identity.procStart).toBe(readWorkerProcessStart(c.pid)); expect(identity.procStart).toBeTruthy();
   return { c, ...identity };
 }
 async function joinProcess(c: ChildProcess) {
   if (c.exitCode === null && c.signalCode === null) await new Promise<void>(resolve => { c.once('exit', () => resolve()); c.kill('SIGTERM'); });
-  console.log('R2_POSTFENCE_OWNED_JOINED', JSON.stringify({ pid: c.pid, exitCode: c.exitCode, signalCode: c.signalCode, exec: c.spawnfile }));
+  console.log('RECOVERY_POSTFENCE_OWNED_JOINED', JSON.stringify({ pid: c.pid, exitCode: c.exitCode, signalCode: c.signalCode, exec: c.spawnfile }));
 }
 async function boundFixture(stage: 'prepared' | 'attempted' | 'submitted' = 'attempted', gone = true) {
   const f = fixture(), child = await liveProcess(); backing(f.a);
@@ -164,7 +164,7 @@ interface FakeWorker extends ChildProcess {
 function fakeWorker(): FakeWorker {
   const w = Object.assign(new EventEmitter(), { pid: 900000000 + workers.length, connected: true, killed: false, exitCode: null,
     signalCode: null, stdout: new EventEmitter(), stderr: new EventEmitter(), messages: [], executions: new Map(),
-    bindingId: `r2-native-binding-${workers.length}`, sequence: 0, kill: vi.fn(() => true) }) as unknown as FakeWorker;
+    bindingId: `recovery-native-binding-${workers.length}`, sequence: 0, kill: vi.fn(() => true) }) as unknown as FakeWorker;
   w.send = vi.fn((message: any, ...args: any[]) => {
     w.messages.push(structuredClone(message));
     if (message.type === 'init') { w.initial = message; w.bootstrap = message.sessionContract; }
@@ -191,7 +191,7 @@ async function ready(ds: DaemonSession) {
   expect(w.messages.find(m => m.type === 'runtime_contract_reserved')?.mayStart).toBe(true);
   scoped(w, { type: 'runtime_binding', bindingId: w.bindingId, identity: { backend: 'pty', physicalId: w.bindingId, proof: 'opaque' } }, true); await microtasks();
   expect(w.messages.find(m => m.type === 'runtime_contract_assigned')?.mayExecute).toBe(true);
-  scoped(w, { type: 'ready', port: 1234, token: 'r2-owned-worker', cliId: 'codex', cliVersion: 'fixture' }, true);
+  scoped(w, { type: 'ready', port: 1234, token: 'recovery-owned-worker', cliId: 'codex', cliVersion: 'fixture' }, true);
   scoped(w, { type: 'prompt_ready' }); await microtasks(); expect(ds.workerReady).toBe(true); return w;
 }
 async function startTurn(ds: DaemonSession, turnId: string, alreadyReady = false) {
@@ -213,11 +213,11 @@ function fault(sql: string) {
 beforeEach(() => {
   vi.useFakeTimers(); vi.setSystemTime(1000000); nextRow = 0;
   configBefore = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
-  mkdirSync(process.env.SESSION_DATA_DIR!, { recursive: true }); dataDir = mkdtempSync(join(process.env.SESSION_DATA_DIR!, 'r2-postfence-'));
+  mkdirSync(process.env.SESSION_DATA_DIR!, { recursive: true }); dataDir = mkdtempSync(join(process.env.SESSION_DATA_DIR!, 'recovery-postfence-'));
   const configPath = join(dataDir, 'supported-private-fixture-config.json');
   writeFileSync(configPath, JSON.stringify({ worker: { memoryAdmissionEnabled: false } }));
   process.env.BOTMUX_GLOBAL_CONFIG_FILE = configPath; invalidateGlobalConfigCache();
-  output = process.env.R2_POSTFENCE_EVIDENCE;
+  output = process.env.POSTFENCE_EVIDENCE;
   sessions.clear(); workers.splice(0); processes.splice(0); external.standalone.value = true;
   external.spawn.mockReset().mockImplementation(fakeWorker); external.probe.mockReset().mockReturnValue('unknown');
   vi.mocked(logger.error).mockClear(); vi.mocked(logger.warn).mockClear();
@@ -228,7 +228,7 @@ beforeEach(() => {
   registerBot({ larkAppId: APP, larkAppSecret: '', apiOnly: true, cliId: 'codex',
     executionConcurrency: { enabled: true, totalPerBot: 1, defaultPerInitiator: 1, maxWaitMs: 600000 } });
   store.init(APP); pool.setActiveSessionsRegistry(sessions);
-  pool.initWorkerPool({ larkAppId: APP, sessionReply: async () => 'om_r2_private_no_transport', getSessionWorkingDir: () => dataDir,
+  pool.initWorkerPool({ larkAppId: APP, sessionReply: async () => 'om_recovery_private_no_transport', getSessionWorkingDir: () => dataDir,
     getActiveCount: () => [...sessions.values()].filter(ds => ds.worker).length, closeSession: () => {} });
 });
 afterEach(async context => {
@@ -245,21 +245,21 @@ afterEach(async context => {
   for (const c of processes.splice(0)) await joinProcess(c);
   for (const w of workers) if (w.exitCode === null) { Object.assign(w, { killed: true }); exited(w); }
   await microtasks(); pool.setActiveSessionsRegistry(undefined);
-  pool.initWorkerPool({ sessionReply: async () => 'om_r2_private', getSessionWorkingDir: () => dataDir, getActiveCount: () => 0, closeSession: () => {} });
+  pool.initWorkerPool({ sessionReply: async () => 'om_recovery_private', getSessionWorkingDir: () => dataDir, getActiveCount: () => 0, closeSession: () => {} });
   observer?.close(); observer = undefined; faults.splice(0).forEach(db => db.close()); meter.closeRemaining();
   vi.restoreAllMocks();
   if (configBefore === undefined) delete process.env.BOTMUX_GLOBAL_CONFIG_FILE; else process.env.BOTMUX_GLOBAL_CONFIG_FILE = configBefore;
   invalidateGlobalConfigCache(); vi.useRealTimers(); rmSync(dataDir, { recursive: true, force: true });
 });
 
-describe('R2 post-fence exact authority on two real stores', () => {
+describe('RECOVERY post-fence exact authority on two real stores', () => {
   const fields = [
     ['token', undefined], ['ownerEpoch', undefined], ['revision', undefined],
     ['generation', 8], ['generation', undefined], ['pid', 900000099], ['pid', undefined],
     ['procStart', 'new-native-birth'], ['procStart', undefined],
     ['backendKey', undefined], ['sessionBackend', undefined],
   ] as const;
-  for (const [field, value] of fields) it(`R2-exact-stale-${field}-${value ?? 'undefined'}: advancement during a post-commit absent probe never releases or wakes`, async () => {
+  for (const [field, value] of fields) it(`exact-stale-${field}-${value ?? 'undefined'}: advancement during a post-commit absent probe never releases or wakes`, async () => {
     const f = await boundFixture(); let advanced: ExecutionCapacityRecord | undefined; let observations = 0;
     external.probe.mockImplementation(() => {
       observations++;
@@ -271,9 +271,9 @@ describe('R2 post-fence exact authority on two real stores', () => {
       return 'missing';
     });
     restore(); expect(observations).toBe(1); expect(advanced).toBeDefined(); retained(f, advanced!);
-    console.log('R2_POSTFENCE_STALE_RESULT', JSON.stringify({ field, value, expected: advanced, actual: record(f.a), spawns: external.spawn.mock.calls.length }));
+    console.log('RECOVERY_POSTFENCE_STALE_RESULT', JSON.stringify({ field, value, expected: advanced, actual: record(f.a), spawns: external.spawn.mock.calls.length }));
   });
-  it('R2-exact-generation-undefined-to-defined: absence stamped at undefined generation cannot release a later generation', () => {
+  it('exact-generation-undefined-to-defined: absence stamped at undefined generation cannot release a later generation', () => {
     const f = fixture();
     store.mutateExecutionCapacity(APP, journal => { journal.records[f.a.session.sessionId].workerGeneration = undefined; });
     const guard = fence(f.a); expect(guard.stamp.workerGeneration).toBeUndefined();
@@ -281,11 +281,11 @@ describe('R2 post-fence exact authority on two real stores', () => {
     capacity.reconcileExecutionCapacity(APP, f.a.session.sessionId, 'absent', pool.getDaemonBootId(), guard.stamp.token, { receipt: guard.stamp, kind: 'never_spawned' });
     retained(f, advanced);
   });
-  for (const field of ['token', 'ownerEpoch'] as const) it(`R2-begin-stale-${field}: changed authority refuses the new fence without touching the competing state`, () => {
+  for (const field of ['token', 'ownerEpoch'] as const) it(`begin-stale-${field}: changed authority refuses the new fence without touching the competing state`, () => {
     const f = fixture(), old = receipt(f.a), advanced = other(f.a, { mode: 'advance', field }).after;
     expect(capacity.beginExecutionCapacityRecovery(APP, f.a.session.sessionId, old, pool.getDaemonBootId())).toBeUndefined(); retained(f, advanced);
   });
-  it('R2-begin-stale-revision: same token/epoch but a stale revision fences fresh metadata, first UNKNOWN retains all inputs', () => {
+  it('begin-stale-revision: same token/epoch but a stale revision fences fresh metadata, first UNKNOWN retains all inputs', () => {
     const f = fixture(), old = receipt(f.a);
     const advanced = other(f.a, { mode: 'advance', field: 'spawnIntent' }).after;
     const stamp = capacity.beginExecutionCapacityRecovery(APP, f.a.session.sessionId, old, pool.getDaemonBootId())!;
@@ -295,7 +295,7 @@ describe('R2 post-fence exact authority on two real stores', () => {
     retained(f, after);
   });
   for (const op of ['spawn', 'bind', 'dispatch', 'native', 'terminal', 'idle', 'fail', 'teardown'] as const) {
-    it(`R2-old-owner-${op}: original frozen receipt is refused after another store commits the fence`, async () => {
+    it(`old-owner-${op}: original frozen receipt is refused after another store commits the fence`, async () => {
       const f = await boundFixture('submitted'); const guard = fence(f.a);
       const ack = other(f.a, { mode: 'old-operation', operation: op, receipt: guard.old, generation: 7, pid: f.child.pid,
         procStart: f.child.procStart, requestId: 'head', turnId: 'turn-head' });
@@ -304,7 +304,7 @@ describe('R2 post-fence exact authority on two real stores', () => {
       expect(ack.after).toEqual(guard.after); retained(f, guard.after);
     });
   }
-  it('R2-real-successor-token: a reservation from the real dequeuer rejects every old recovery/teardown receipt without extra wake', () => {
+  it('real-successor-token: a reservation from the real dequeuer rejects every old recovery/teardown receipt without extra wake', () => {
     const f = fixture(), old = fence(f.a);
     capacity.reconcileExecutionCapacity(APP, f.a.session.sessionId, 'absent', pool.getDaemonBootId(), old.stamp.token, { receipt: old.stamp, kind: 'never_spawned' });
     const selected = capacity.dequeueExecutionCapacity({ botId: APP, policy, bootId: pool.getDaemonBootId(), now: Date.now(),
@@ -315,7 +315,7 @@ describe('R2 post-fence exact authority on two real stores', () => {
     expect(capacity.releaseExecutionCapacityAfterTeardown(APP, f.a.session.sessionId, successor.workerGeneration, old.stamp.token, old.stamp)).toBe(false);
     expect(record(f.a)).toEqual(successor); retained(f, successor);
   });
-  for (const generation of [7, undefined]) it(`R2-stamp-teardown-exact-control-g${generation ?? 'undefined'}: correct no-spawn stamp cancels once and wakes one real waiter`, async () => {
+  for (const generation of [7, undefined]) it(`stamp-teardown-exact-control-g${generation ?? 'undefined'}: correct no-spawn stamp cancels once and wakes one real waiter`, async () => {
     const f = fixture();
     store.mutateExecutionCapacity(APP, journal => { journal.records[f.a.session.sessionId].workerGeneration = generation; });
     const guard = fence(f.a);
@@ -327,7 +327,7 @@ describe('R2 post-fence exact authority on two real stores', () => {
     await ready(f.b); expect(held()).toHaveLength(1);
   });
   for (const op of ['reconcile', 'teardown'] as const) for (const field of ['token', 'ownerEpoch', 'revision', 'workerGeneration', 'workerPid', 'workerProcStart', 'backendKey', 'sessionBackendKey', 'digest'] as const) {
-    it(`R2-stamp-${op}-${field}: changing just one exact authority field cannot release the unchanged token`, () => {
+    it(`stamp-${op}-${field}: changing just one exact authority field cannot release the unchanged token`, () => {
       const f = fixture(), guard = fence(f.a);
       const value = field === 'revision' ? guard.stamp.revision + 1 : field === 'workerGeneration' || field === 'workerPid' ? 999 : 'mismatching-proof-only-field';
       const stale = Object.freeze({ ...guard.stamp, [field]: value });
@@ -341,7 +341,7 @@ describe('R2 post-fence exact authority on two real stores', () => {
 function adopt(ds: DaemonSession) {
   // Keep registerBot's no-network client, but exercise actual adopt eligibility.
   getBot(APP).config.apiOnly = false;
-  ds.adoptedFrom = { source: 'tmux', cliId: 'codex', tmuxTarget: 'r2-owned:0', cwd: dataDir, sessionId: 'r2-native-adopt-fixture' } as any;
+  ds.adoptedFrom = { source: 'tmux', cliId: 'codex', tmuxTarget: 'recovery-owned:0', cwd: dataDir, sessionId: 'recovery-native-adopt-fixture' } as any;
   ds.session.adoptedFrom = ds.adoptedFrom; store.updateSession(ds.session);
 }
 function launch(ds: DaemonSession, kind: 'fork' | 'adopt', callbacks: {
@@ -361,9 +361,9 @@ function blockedBy(a: DaemonSession, b: DaemonSession, c: DaemonSession, token: 
   expect.soft(b.worker).toBeNull(); expect.soft(c.worker).toBeNull(); expect.soft(external.spawn).toHaveBeenCalledTimes(expectedSpawns);
 }
 
-describe('R2 native worker runtime after the durable fence', () => {
+describe('RECOVERY native worker runtime after the durable fence', () => {
   for (const kind of ['fork', 'adopt'] as const) for (const delivery of ['bootstrap-ready', 'bootstrap-timeout'] as const) {
-    for (const armed of [false, true]) it(`R2-native-${kind}-${delivery}-${armed ? 'fenced' : 'unarmed-control'}: delayed init never borrows the recovery owner`, async () => {
+    for (const armed of [false, true]) it(`native-${kind}-${delivery}-${armed ? 'fenced' : 'unarmed-control'}: delayed init never borrows the recovery owner`, async () => {
       const a = make(`delayed-${kind}`); expect(launch(a, kind)).toBe(kind === 'fork' ? true : 'accepted');
       const w = a.worker as FakeWorker, { b, c } = waiters();
       expect(w.messages.filter(m => m.type === 'init')).toHaveLength(0); expect(record(a).spawnAttempted).toBe(true);
@@ -381,7 +381,7 @@ describe('R2 native worker runtime after the durable fence', () => {
     });
   }
   for (const kind of ['fork', 'adopt'] as const) for (const armed of [false, true]) {
-    it(`R2-native-${kind}-dispatch-callback-${armed ? 'fenced' : 'unarmed-control'}: commit between dispatch journal and native init crossing`, async () => {
+    it(`native-${kind}-dispatch-callback-${armed ? 'fenced' : 'unarmed-control'}: commit between dispatch journal and native init crossing`, async () => {
       const a = make(`callback-${kind}`); let calls = 0, guard: ReturnType<typeof fence> | undefined;
       const order: string[] = [];
       expect(launch(a, kind, { onIpcDispatchAttempted: () => {
@@ -392,14 +392,14 @@ describe('R2 native worker runtime after the durable fence', () => {
       const w = a.worker as FakeWorker, { b, c } = waiters(), token = record(a).token!;
       w.emit('message', { type: 'worker_ipc_ready' }); await microtasks(); order.push('bootstrap-dispatch-returned');
       const inits = w.messages.filter(m => m.type === 'init');
-      console.log('R2_NATIVE_POST_DISPATCH_CALLBACK', JSON.stringify({ kind, armed, order, calls, inits: inits.map(m => ({ type: m.type, turnId: m.turnId, prompt: m.prompt })), record: record(a) }));
+      console.log('RECOVERY_NATIVE_POST_DISPATCH_CALLBACK', JSON.stringify({ kind, armed, order, calls, inits: inits.map(m => ({ type: m.type, turnId: m.turnId, prompt: m.prompt })), record: record(a) }));
       expect(calls).toBe(1); expect.soft(inits, 'an already committed fence forbids the old native init crossing').toHaveLength(armed ? 0 : 1);
       if (guard) expect.soft(record(a)).toEqual(guard.after);
       blockedBy(a, b, c, token);
     });
   }
   for (const kind of ['fork', 'adopt'] as const) for (const armed of [false, true]) {
-    it(`R2-native-${kind}-generation-callback-${armed ? 'fenced' : 'unarmed-control'}: old fork and retry cannot start after a committed fence`, () => {
+    it(`native-${kind}-generation-callback-${armed ? 'fenced' : 'unarmed-control'}: old fork and retry cannot start after a committed fence`, () => {
       const a = make(`before-spawn-${kind}`); let calls = 0, guard: ReturnType<typeof fence> | undefined;
       const run = () => launch(a, kind, { onWorkerGenerationReserved: () => { calls++; if (armed) guard = fence(a); } });
       if (armed) expect(run).toThrow(/reservation lost before spawn/); else expect(run()).toBe(kind === 'fork' ? true : 'accepted');
@@ -412,7 +412,7 @@ describe('R2 native worker runtime after the durable fence', () => {
       }
     });
   }
-  it('R2-native-unbound-intent-before-port-return: old PID is cleared; recovery UNKNOWN cannot free the slot before physical binding', () => {
+  it('native-unbound-intent-before-port-return: old PID is cleared; recovery UNKNOWN cannot free the slot before physical binding', () => {
     const a = make('unbound-port'); let guard: ReturnType<typeof fence> | undefined; let entries = 0;
     external.probe.mockReturnValue('missing');
     external.spawn.mockImplementation(() => {
@@ -428,7 +428,7 @@ describe('R2 native worker runtime after the durable fence', () => {
     expect(workers.flatMap(w => w.messages).filter(m => m.type === 'init' || m.type === 'message')).toEqual([]);
     const { b, c } = waiters(); blockedBy(a, b, c, guard!.after.token!, 1);
   });
-  it('R2-native-live-input-before-IPC: original admission receipt refuses a fence committed while process birth is read', async () => {
+  it('native-live-input-before-IPC: original admission receipt refuses a fence committed while process birth is read', async () => {
     const a = make('live-input'); expect(launch(a, 'fork')).toBe(true);
     const w = await startTurn(a, 'native-head'), { b, c } = waiters();
     expect(record(a).inFlight[0].state).toBe('submitted'); const count = w.messages.filter(m => m.type === 'message').length;
@@ -440,7 +440,7 @@ describe('R2 native worker runtime after the durable fence', () => {
     expect(hits).toBe(1); expect(guard).toBeDefined(); expect(record(a)).toEqual(guard!.after);
     expect(w.messages.filter(m => m.type === 'message')).toHaveLength(count); blockedBy(a, b, c, guard!.after.token!);
   });
-  it('R2-native-delayed-message-bootstrap: queued old input callback refuses the fence without any late native message', async () => {
+  it('native-delayed-message-bootstrap: queued old input callback refuses the fence without any late native message', async () => {
     const a = make('delayed-message'); expect(launch(a, 'fork')).toBe(true);
     const w = a.worker as FakeWorker, { b, c } = waiters();
     expect(pool.sendWorkerSessionInput(a, { type: 'message', turnId: 'native-head', content: 'native original opening' } as any)).toBe(true);
@@ -449,7 +449,7 @@ describe('R2 native worker runtime after the durable fence', () => {
     blockedBy(a, b, c, guard.after.token!);
   });
   for (const event of ['native', 'terminal', 'idle', 'exit', 'error'] as const) {
-    it(`R2-native-old-${event}-callback: current native contract cannot authorize old capacity release after the fence`, async () => {
+    it(`native-old-${event}-callback: current native contract cannot authorize old capacity release after the fence`, async () => {
       const a = make(`late-${event}`); expect(launch(a, 'fork')).toBe(true);
       const w = await startTurn(a, 'native-head'), { b, c } = waiters();
       expect(record(a).inFlight[0].state).toBe('submitted'); const guard = fence(a);
@@ -457,15 +457,15 @@ describe('R2 native worker runtime after the durable fence', () => {
       if (event === 'terminal') scoped(w, { type: 'turn_terminal', sessionId: a.session.sessionId, turnId: 'native-head', status: 'completed' });
       if (event === 'idle') scoped(w, { type: 'screen_update', turnId: 'native-head', content: 'idle', status: 'idle', backgroundTasks: 0 });
       if (event === 'exit') exited(w);
-      if (event === 'error') w.emit('error', new Error('r2-old-worker-fork-error'));
+      if (event === 'error') w.emit('error', new Error('recovery-old-worker-fork-error'));
       await microtasks(); expect.soft(record(a)).toEqual(guard.after); blockedBy(a, b, c, guard.after.token!);
       expect(w.messages.filter(m => m.type === 'message')).toHaveLength(0);
     });
   }
 });
 
-describe('R2 real recovery disposition and native FIFO controls', () => {
-  it('R2-native-never-spawned-FIFO-once: exact prepared head requeues once and crosses native IPC before its original tail', async () => {
+describe('RECOVERY real recovery disposition and native FIFO controls', () => {
+  it('native-never-spawned-FIFO-once: exact prepared head requeues once and crosses native IPC before its original tail', async () => {
     const f = fixture(), identity = { sessionId: f.a.session.sessionId, rootMessageId: f.a.session.rootMessageId,
       larkAppId: APP, creatorOpenId: f.a.session.creatorOpenId, creatorBirth: f.a.session.creatorBirth };
     let unarmedCalls = 0; pool.__testOnly_setExecutionCapacityRestoreSnapshotHook(() => { unarmedCalls++; });
@@ -487,7 +487,7 @@ describe('R2 real recovery disposition and native FIFO controls', () => {
     expect(record(f.a).history.map(r => r.id)).toEqual(['head', 'tail']); expect(new Set(record(f.a).history.map(r => r.id)).size).toBe(2);
     expect(committed().rows[f.a.session.sessionId]).toMatchObject(identity);
   });
-  for (const stage of ['attempted', 'submitted'] as const) it(`R2-native-absent-${stage}-quarantine: genuine owned exit plus missing backing never replays, wakes one real waiter`, async () => {
+  for (const stage of ['attempted', 'submitted'] as const) it(`native-absent-${stage}-quarantine: genuine owned exit plus missing backing never replays, wakes one real waiter`, async () => {
     const f = await boundFixture(stage); external.probe.mockReturnValue('missing'); restore(); restore();
     expect(record(f.a)).toMatchObject({ phase: 'reconciliation_required', reason: 'submission_outcome_unknown' });
     expect(record(f.a).token).toBeUndefined(); expect(record(f.a).inFlight).toEqual(f.before.inFlight); expect(record(f.a).pending).toEqual(f.before.pending);
@@ -499,7 +499,7 @@ describe('R2 real recovery disposition and native FIFO controls', () => {
     expect(workers.flatMap(w => w.messages).filter(m => m.turnId === 'turn-head' || m.turnId === 'turn-tail')).toEqual([]);
     expect(held()).toHaveLength(1);
   });
-  it('R2-native-unbound-intent-old-PID-absence: markSpawn clears stale PID/start and UNKNOWN holds despite a missing target', () => {
+  it('native-unbound-intent-old-PID-absence: markSpawn clears stale PID/start and UNKNOWN holds despite a missing target', () => {
     const f = fixture(); backing(f.a);
     store.mutateExecutionCapacity(APP, journal => { journal.records[f.a.session.sessionId].workerPid = 900000999; journal.records[f.a.session.sessionId].workerProcStart = 'old-native-birth'; });
     capacity.markExecutionCapacitySpawn(APP, f.a.session.sessionId, f.grant.token, 7, f.grant.ownerEpoch);
@@ -511,15 +511,15 @@ describe('R2 real recovery disposition and native FIFO controls', () => {
     capacity.reconcileExecutionCapacity(APP, f.a.session.sessionId, 'absent', pool.getDaemonBootId(), stamp.token, { receipt: stamp, kind: 'backing_absent' });
     retained(f, current);
   });
-  it('R2-native-live-exact-birth-holds: live fixture-owned Node and missing target cannot free a single reservation', async () => {
+  it('native-live-exact-birth-holds: live fixture-owned Node and missing target cannot free a single reservation', async () => {
     const f = await boundFixture('attempted', false); external.probe.mockReturnValue('missing'); restore();
     expect(f.child.c.exitCode).toBeNull(); expect(external.probe).not.toHaveBeenCalled(); retained(f, record(f.a));
   });
-  for (const probe of ['exists', 'unknown'] as const) it(`R2-native-gone-backing-${probe}-holds: actual Node exit alone never proves persistent work absent`, async () => {
+  for (const probe of ['exists', 'unknown'] as const) it(`native-gone-backing-${probe}-holds: actual Node exit alone never proves persistent work absent`, async () => {
     const f = await boundFixture(); external.probe.mockReturnValue(probe); restore(); expect(external.probe).toHaveBeenCalledTimes(1);
     retained(f, record(f.a));
   });
-  it('R2-native-EPERM-existing-PID-holds: unreadable birth plus missing target is still UNKNOWN', () => {
+  it('native-EPERM-existing-PID-holds: unreadable birth plus missing target is still UNKNOWN', () => {
     const f = fixture(), pid = 900000999; backing(f.a);
     capacity.markExecutionCapacitySpawn(APP, f.a.session.sessionId, f.grant.token, 7, f.grant.ownerEpoch);
     capacity.bindExecutionCapacityWorker(APP, f.a.session.sessionId, f.grant.token, 7, { pid, procStart: 'unreadable-native-birth' }, f.grant.ownerEpoch);
@@ -532,7 +532,7 @@ describe('R2 real recovery disposition and native FIFO controls', () => {
     external.probe.mockReturnValue('missing'); restore(); expect(kill).toHaveBeenCalledWith(pid, 0);
     expect(record(f.a).reason).toBe('backing_process_unreconciled'); retained(f, record(f.a));
   });
-  it('R2-native-same-boot-UNKNOWN-fresh-absent: fresh proof refines once and only one real waiter starts', async () => {
+  it('native-same-boot-UNKNOWN-fresh-absent: fresh proof refines once and only one real waiter starts', async () => {
     const f = await boundFixture(); external.probe.mockReturnValue('unknown'); restore();
     expect(record(f.a).token).toBe(f.grant.token); const boot = record(f.a).bootId;
     external.probe.mockReturnValue('missing'); restore(); restore();
@@ -543,28 +543,28 @@ describe('R2 real recovery disposition and native FIFO controls', () => {
   });
 });
 
-const FENCE_FAULT = `CREATE TRIGGER r2_fence_fault BEFORE UPDATE ON executing_session_capacity
+const FENCE_FAULT = `CREATE TRIGGER recovery_fence_fault BEFORE UPDATE ON executing_session_capacity
   WHEN EXISTS (SELECT 1 FROM json_each(OLD.value, '$.records') o JOIN json_each(NEW.value, '$.records') n ON n.key=o.key
     WHERE json_extract(o.value, '$.recoveryFence') IS NULL AND json_extract(n.value, '$.recoveryFence') IS NOT NULL)
-  BEGIN SELECT RAISE(ABORT, 'r2-native-fence-abort'); END`;
-const RELEASE_FAULT = `CREATE TRIGGER r2_release_fault BEFORE UPDATE ON executing_session_capacity
+  BEGIN SELECT RAISE(ABORT, 'recovery-native-fence-abort'); END`;
+const RELEASE_FAULT = `CREATE TRIGGER recovery_release_fault BEFORE UPDATE ON executing_session_capacity
   WHEN EXISTS (SELECT 1 FROM json_each(OLD.value, '$.records') o JOIN json_each(NEW.value, '$.records') n ON n.key=o.key
     WHERE json_extract(o.value, '$.token') IS NOT NULL AND json_extract(n.value, '$.token') IS NULL)
-  BEGIN SELECT RAISE(ABORT, 'r2-native-release-abort'); END`;
-describe('R2 native SQL recovery commit and rollback boundaries', () => {
-  it('R2-SQL-fence-abort: exact native SQL fault rolls back fence and projection and permits no external probe', async () => {
+  BEGIN SELECT RAISE(ABORT, 'recovery-native-release-abort'); END`;
+describe('RECOVERY native SQL recovery commit and rollback boundaries', () => {
+  it('SQL-fence-abort: exact native SQL fault rolls back fence and projection and permits no external probe', async () => {
     const f = await boundFixture(), before = committed(), db = fault(FENCE_FAULT);
     const birth = vi.spyOn(sessionWorkerProcessRuntime, 'readIdentity');
-    meter.begin('native-fence-abort', 'control'); expect(restore).toThrow(/r2-native-fence-abort/); const frame = meter.end();
-    expect(frame.trace.some(e => String(e.error).includes('r2-native-fence-abort'))).toBe(true);
+    meter.begin('native-fence-abort', 'control'); expect(restore).toThrow(/recovery-native-fence-abort/); const frame = meter.end();
+    expect(frame.trace.some(e => String(e.error).includes('recovery-native-fence-abort'))).toBe(true);
     expect(frame.counts.failed).toBeGreaterThan(0); expect(frame.counts.rollbacks).toBe(1); expect(frame.counts.commits).toBe(0);
     expect(birth).not.toHaveBeenCalled(); birth.mockRestore();
     expect(external.probe).not.toHaveBeenCalled(); expect(committed()).toEqual(before); expect(record(f.a)).toEqual(f.before);
-    db.exec('DROP TRIGGER r2_fence_fault'); external.probe.mockReturnValue('missing'); restore();
+    db.exec('DROP TRIGGER recovery_fence_fault'); external.probe.mockReturnValue('missing'); restore();
     expect(external.probe).toHaveBeenCalledTimes(1); expect(record(f.a).token).toBeUndefined();
     pool.resumeExecutionCapacityQueue(); pool.drainExecutionCapacityQueue(); expect(external.spawn).toHaveBeenCalledTimes(1);
   });
-  it('R2-SQL-probe-after-commit: independent process and native read-only observer see the fence before first birth/backing probe', async () => {
+  it('SQL-probe-after-commit: independent process and native read-only observer see the fence before first birth/backing probe', async () => {
     const f = await boundFixture(); let calls = 0, probeFence: ExecutionCapacityRecord | undefined;
     const originalReadIdentity = sessionWorkerProcessRuntime.readIdentity;
     const birth = vi.spyOn(sessionWorkerProcessRuntime, 'readIdentity').mockImplementation(pid => {
@@ -585,17 +585,17 @@ describe('R2 native SQL recovery commit and rollback boundaries', () => {
     expect(calls).toBe(1); expect(frame.counts.commits).toBe(2); expect(frame.counts.rollbacks).toBe(0);
     expect(probeFence).toBeDefined(); expect(record(f.a).token).toBeUndefined(); expect(record(f.a).inFlight).toEqual(f.before.inFlight);
   });
-  it('R2-SQL-release-abort-fresh-retry: fence stays committed, release/projection rolls back, stale stamp cannot free it; fresh retry wakes exactly once', async () => {
+  it('SQL-release-abort-fresh-retry: fence stays committed, release/projection rolls back, stale stamp cannot free it; fresh retry wakes exactly once', async () => {
     const f = await boundFixture(), db = fault(RELEASE_FAULT); let probeFence: ExecutionCapacityRecord | undefined;
     external.probe.mockImplementation(() => { probeFence = record(f.a); expect(committed().state.records[f.a.session.sessionId]).toEqual(probeFence); expect(meter.activeTransactions()).toBe(0); return 'missing'; });
-    meter.begin('native-release-abort', 'control'); expect(restore).toThrow(/r2-native-release-abort/); const frame = meter.end();
-    expect(frame.trace.some(e => String(e.error).includes('r2-native-release-abort'))).toBe(true);
+    meter.begin('native-release-abort', 'control'); expect(restore).toThrow(/recovery-native-release-abort/); const frame = meter.end();
+    expect(frame.trace.some(e => String(e.error).includes('recovery-native-release-abort'))).toBe(true);
     expect(frame.counts.failed).toBeGreaterThan(0); expect(frame.counts.commits).toBe(1); expect(frame.counts.rollbacks).toBe(1);
     expect(probeFence).toBeDefined(); expect(record(f.a)).toEqual(probeFence); expect(record(f.a).token).toBe(f.grant.token);
     expect(committed().rows[f.a.session.sessionId].executionCapacity.token).toBe(f.grant.token);
     pool.resumeExecutionCapacityQueue(); pool.drainExecutionCapacityQueue(); expect(external.spawn).not.toHaveBeenCalled();
     const stale = capacity.executionCapacityRecoveryReceipt(f.before, f.a.session, targetKey(f.a.session));
-    db.exec('DROP TRIGGER r2_release_fault');
+    db.exec('DROP TRIGGER recovery_release_fault');
     capacity.reconcileExecutionCapacity(APP, f.a.session.sessionId, 'absent', pool.getDaemonBootId(), f.grant.token, { receipt: stale, kind: 'backing_absent' });
     expect(record(f.a)).toEqual(probeFence); expect(external.spawn).not.toHaveBeenCalled();
     restore(); expect(record(f.a).token).toBeUndefined(); pool.drainExecutionCapacityQueue(); await microtasks();

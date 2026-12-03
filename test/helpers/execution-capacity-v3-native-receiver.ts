@@ -6,8 +6,8 @@ import { createHash } from 'node:crypto';
 import { basename, join } from 'node:path';
 import type { AttemptLeaseAcquisition, AttemptLeaseBinding, AttemptLeaseProvider } from '../../src/workflows/v3/runtime-host-contract.js';
 
-const fileFor = (binding: AttemptLeaseBinding) => join(binding.attemptDir, 'round2-external-lease.json');
-export const ROUND2_RECEIVER_BOOT_ID = createHash('sha256').update('round2-owned-receiver-boot').digest('base64url');
+const fileFor = (binding: AttemptLeaseBinding) => join(binding.attemptDir, 'native-capacity-external-lease.json');
+export const NATIVE_RECEIVER_BOOT_ID = createHash('sha256').update('native-capacity-owned-receiver-boot').digest('base64url');
 const sameBinding = (a: AttemptLeaseBinding, b: AttemptLeaseBinding) =>
   a.runId === b.runId && a.attemptId === b.attemptId && a.attemptDir === b.attemptDir;
 function lookup(binding: AttemptLeaseBinding): ReturnType<NonNullable<AttemptLeaseProvider['lookup']>> {
@@ -21,17 +21,17 @@ function lookup(binding: AttemptLeaseBinding): ReturnType<NonNullable<AttemptLea
 }
 /** External backend/lease IO fixture only. Capacity is never counted here: both
  * receiver processes use their unmodified SessionStore and capacity adapter. */
-export function round2ExternalLeaseProvider(onAcquire: (binding: AttemptLeaseBinding) => void = () => {}): AttemptLeaseProvider {
+export function nativeExternalLeaseProvider(onAcquire: (binding: AttemptLeaseBinding) => void = () => {}): AttemptLeaseProvider {
   return {
     acquire(binding) {
       onAcquire(binding);
       if (existsSync(fileFor(binding))) throw new Error('fixture external lease duplicate acquisition');
-      const acquisition: AttemptLeaseAcquisition = { auditKind: 'attemptLease', hostToken: { fixture: 'round2-backend', ...binding } };
+      const acquisition: AttemptLeaseAcquisition = { auditKind: 'attemptLease', hostToken: { fixture: 'native-capacity-backend', ...binding } };
       mkdirSync(binding.attemptDir, { recursive: true });
       writeFileSync(fileFor(binding), JSON.stringify({ binding, acquisition, closed: false })); return acquisition;
     },
     lookup,
-    closeBeforeExecution(binding, _acquisition) { closeRound2ExternalLease(binding); },
+    closeBeforeExecution(binding, _acquisition) { closeNativeExternalLease(binding); },
     drainExternallyOwned(binding) {
       if (!existsSync(fileFor(binding))) return { status: 'closed', finalizeAfterProof() {} };
       const row = JSON.parse(readFileSync(fileFor(binding), 'utf8'));
@@ -41,7 +41,7 @@ export function round2ExternalLeaseProvider(onAcquire: (binding: AttemptLeaseBin
     cleanupSettled() {}, // retain exact synthetic external IO receipt for evidence
   };
 }
-export function closeRound2ExternalLease(binding: AttemptLeaseBinding): void {
+export function closeNativeExternalLease(binding: AttemptLeaseBinding): void {
   const path = fileFor(binding);
   if (!existsSync(path)) throw new Error('cannot close absent fixture backend');
   const row = JSON.parse(readFileSync(path, 'utf8'));
@@ -51,7 +51,7 @@ export function closeRound2ExternalLease(binding: AttemptLeaseBinding): void {
 /** Mock only the external network transport. Each Response contains exact raw
  * status/headers/body emitted by the real receiving capacity IPC handler in a
  * fresh native process; no synthesized quota/API result or socket is used. */
-export function round2ReceiverFetch(child: ChildProcess): typeof fetch {
+export function nativeReceiverFetch(child: ChildProcess): typeof fetch {
   let sequence = 0;
   const pending = new Map<number, { resolve(response: Response): void; reject(error: Error): void; cleanup(): void }>();
   child.on('message', message => {
@@ -89,14 +89,14 @@ async function receiverServer() {
   const { config } = await import('../../src/config.js');
   const { createExecutionCapacityIpcHandler } = await import('../../src/workflows/v3/execution-capacity-ipc.js');
   registerBot({ larkAppId: app, larkAppSecret: '', apiOnly: true, cliId: 'codex',
-    executionConcurrency: { enabled: process.env.R2_CAPACITY_DISABLED !== '1', totalPerBot: 1, defaultPerInitiator: 1, maxWaitMs: 600000 } });
+    executionConcurrency: { enabled: process.env.CAPACITY_DISABLED !== '1', totalPerBot: 1, defaultPerInitiator: 1, maxWaitMs: 600000 } });
   store.init(app);
-  const leaseProvider = process.env.R2_REAL_WORKER_LEASE === '1'
+  const leaseProvider = process.env.REAL_WORKER_LEASE === '1'
     ? (await import('../../src/workflows/v3/botmux-attempt-lease.js')).createBotmuxAttemptLeaseProvider()
-    : round2ExternalLeaseProvider();
-  const bootInstanceId = process.env.R2_RESTORE_BOOT === '1' ? createHash('sha256').update(`round2-owned-restored-boot:${process.pid}`).digest('base64url') : ROUND2_RECEIVER_BOOT_ID;
+    : nativeExternalLeaseProvider();
+  const bootInstanceId = process.env.RESTORE_BOOT === '1' ? createHash('sha256').update(`native-capacity-owned-restored-boot:${process.pid}`).digest('base64url') : NATIVE_RECEIVER_BOOT_ID;
   const handler = createExecutionCapacityIpcHandler({ receiverBot: app, bootInstanceId,
-    baseDir: runBase, secret: () => 'round2-synthetic-ipc-secret', leaseProvider });
+    baseDir: runBase, secret: () => 'native-capacity-synthetic-ipc-secret', leaseProvider });
   const transportPort = 12345; // transport descriptor only: no bind/listen/network
   process.send?.({ kind: 'ready', app, port: transportPort, bootInstanceId, runtime: process.version, dataDir: config.session.dataDir,
     sqliteDir: store.sessionStoreSqliteDir(app), processId: process.pid });
@@ -134,7 +134,7 @@ if (process.argv[2] === '--receiver-server') {
   void receiverServer().catch(error => { console.error(error); process.exit(1); });
 }
 
-// Read-only native QA carrier; returns actual current receiver-owned SQLite
+// Read-only native test carrier; returns actual current receiver-owned SQLite
 // query output and process identity through the already-owned test IPC channel.
 process.on('message', async (wire: any) => {
   if (wire?.kind !== 'independent-capacity-query') return;

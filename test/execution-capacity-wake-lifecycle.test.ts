@@ -36,7 +36,7 @@ import { initWorkerPool, forkWorker, resumeExecutionCapacityQueue, setActiveSess
 import { createBotmuxExecutionCapacityPort } from '../src/workflows/v3/botmux-execution-capacity.js';
 import { prepareExecutionCapacityRequest } from '../src/workflows/v3/execution-capacity-preparation.js';
 
-const APP = 'round2_v3_cost';
+const APP = 'v3_wake_lifecycle';
 const originalOpen = sqlite.openDatabaseSyncOrThrow;
 const originalParse = JSON.parse;
 const sessions = new Map<string, DaemonSession>();
@@ -49,7 +49,7 @@ let observer: sqlite.DatabaseSyncLike | undefined;
 let saved = false;
 const hash = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 function snapshot(label: string, evidence: unknown) {
-  const out = process.env.R2_V3_EVIDENCE;
+  const out = process.env.V3_CAPACITY_EVIDENCE;
   if (!out) return;
   const dir = join(out, label); mkdirSync(dir, { recursive: true });
   const db = join(store.sessionStoreSqliteDir(APP, dataDir), 'sessions.db');
@@ -68,8 +68,8 @@ function snapshot(label: string, evidence: unknown) {
   saved = true;
 }
 function make(label: string): DaemonSession {
-  const row = store.createSession(`oc_r2_cost_${label}`, `om_r2_cost_${label}`, label, 'group', 'thread');
-  row.larkAppId = APP; row.creatorOpenId = 'ou_r2_cost'; store.updateSession(row);
+  const row = store.createSession(`oc_v3_cost_${label}`, `om_v3_cost_${label}`, label, 'group', 'thread');
+  row.larkAppId = APP; row.creatorOpenId = 'ou_v3_cost'; store.updateSession(row);
   const ds = { session: row, larkAppId: APP, chatId: row.chatId, chatType: 'group', scope: 'thread',
     worker: null, workerPort: null, workerToken: null, hasHistory: false, lastScreenStatus: 'idle',
     spawnedAt: Date.now(), lastMessageAt: Date.now() } as DaemonSession;
@@ -84,7 +84,7 @@ function fakeWorker(): ChildProcess {
 }
 beforeEach(() => {
   vi.useFakeTimers(); vi.setSystemTime(1000000);
-  dataDir = mkdtempSync(join(tmpdir(), 'r2-v3-cost-')); configEnv = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+  dataDir = mkdtempSync(join(tmpdir(), 'v3-wake-lifecycle-')); configEnv = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
   const global = join(dataDir, 'global.json'); writeFileSync(global, JSON.stringify({ worker: { memoryAdmissionEnabled: false } }));
   process.env.BOTMUX_GLOBAL_CONFIG_FILE = global; invalidateGlobalConfigCache();
   controllers = []; waiting = []; sessions.clear(); workers.splice(0); saved = false;
@@ -93,12 +93,12 @@ beforeEach(() => {
     const db = originalOpen(...args); return basename(args[0]) === 'sessions.db' ? meter.wrap(db) : db;
   });
   external.spawn.mockReset().mockImplementation(fakeWorker);
-  external.reply.mockReset().mockImplementation((request: any) => Promise.resolve({ code: 0, data: { message_id: `om_r2_${request.data.uuid}` } }));
+  external.reply.mockReset().mockImplementation((request: any) => Promise.resolve({ code: 0, data: { message_id: `om_v3_${request.data.uuid}` } }));
   registerBot({ larkAppId: APP, larkAppSecret: '', apiOnly: false, cliId: 'codex',
     executionConcurrency: { enabled: true, totalPerBot: 1, defaultPerInitiator: 1, maxWaitMs: 600000 } });
   store.init(APP); setActiveSessionsRegistry(sessions);
   initWorkerPool({ larkAppId: APP, getSessionWorkingDir: () => dataDir, getActiveCount: () => workers.length,
-    closeSession: () => {}, sessionReply: async () => 'om_r2_notice' });
+    closeSession: () => {}, sessionReply: async () => 'om_v3_notice' });
   resumeExecutionCapacityQueue();
 });
 afterEach(async () => {
@@ -119,7 +119,7 @@ async function mixedFixture(N: number) {
   // Historical *real ordinary rows*, plus one real ordinary startup and two
   // ordinary capacity waiters. The historical rows are retained, never pruned.
   for (let i = 0; i < 32; i++) {
-    const row = store.createSession(`oc_r2_ended_${i}`, `om_r2_ended_${i}`, `ended-${i}`, 'group');
+    const row = store.createSession(`oc_v3_ended_${i}`, `om_v3_ended_${i}`, `ended-${i}`, 'group');
     row.status = 'closed'; store.updateSession(row);
   }
   const hold = make('hold'); expect(forkWorker(hold, 'ordinary held input', 'ordinary-hold')).toBe(true);
@@ -130,7 +130,7 @@ async function mixedFixture(N: number) {
   expect(record(hold.session.sessionId).token).toBeTruthy(); expect(external.spawn).toHaveBeenCalledTimes(1);
   const port = createBotmuxExecutionCapacityPort(APP);
   const prepared = Array.from({ length: N }, (_, i) => prepareExecutionCapacityRequest({ receiverBot: APP,
-    runId: 'r2-mixed-cost', attemptId: `wait${i}#001/attempts/001`, attemptDir: join(dataDir, 'r2-mixed-cost', `wait${i}#001/attempts/001`),
+    runId: 'v3-mixed-cost', attemptId: `wait${i}#001/attempts/001`, attemptDir: join(dataDir, 'v3-mixed-cost', `wait${i}#001/attempts/001`),
     input: `v3 original input ${i}`, snapshot: { originalOrdinal: i } }));
   for (const p of prepared) {
     const c = new AbortController(); controllers.push(c);
@@ -149,7 +149,7 @@ async function mixedFixture(N: number) {
   const before = originalParse((observer.prepare('SELECT value FROM executing_session_capacity WHERE id=1').get() as any).value);
   return { prepared, ordinaryRows, before, hold, port };
 }
-describe('independent round2 shared wake and subject lifecycle', () => {
+describe('shared wake and subject lifecycle', () => {
   it('IC-COST-COALESCE: repeated same-turn wake requests commit one shared native housekeeping snapshot', async () => {
     await mixedFixture(8);
     meter.begin('independent-coalesced-wake');

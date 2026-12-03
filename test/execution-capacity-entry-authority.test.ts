@@ -37,7 +37,7 @@ import { readWorkerProcessStart } from '../src/core/session-worker-identity.js';
 import { resetDeviceIsolationActivationForTest } from '../src/core/device-isolation-activation.js';
 import { spawnNodeTsScript } from './helpers/ts-runner.js';
 
-const APP = 'round2_ordinary_real_sql';
+const APP = 'ordinary_ordinary_real_sql';
 const childScript = fileURLToPath(new URL('./helpers/execution-capacity-postfence-child.ts', import.meta.url));
 const sessions = new Map<string, DaemonSession>();
 const workers: ExternalWorker[] = [], physical: ChildProcess[] = [];
@@ -55,9 +55,9 @@ function committed(ds: DaemonSession) {
 }
 function make(label: string, history = false): DaemonSession {
   const n = ++nextRow;
-  const row = store.createSession(`oc_round2_${n}`, `om_round2_root_${n}`, label, 'group', 'thread');
-  row.larkAppId = APP; row.creatorOpenId = 'ou_round2_immutable_creator';
-  row.ownerOpenId = 'ou_round2_distinct_owner'; store.updateSession(row);
+  const row = store.createSession(`oc_ordinary_${n}`, `om_ordinary_root_${n}`, label, 'group', 'thread');
+  row.larkAppId = APP; row.creatorOpenId = 'ou_ordinary_immutable_creator';
+  row.ownerOpenId = 'ou_ordinary_distinct_owner'; store.updateSession(row);
   const ds = { session: row, larkAppId: APP, chatId: row.chatId, chatType: 'group', scope: 'thread', worker: null,
     workerPort: null, workerToken: null, hasHistory: history, lastScreenStatus: 'idle',
     spawnedAt: Date.now(), lastMessageAt: Date.now() } as DaemonSession;
@@ -69,7 +69,7 @@ interface ExternalWorker extends ChildProcess {
 }
 function decorate(w: ChildProcess, physicalPort = false): ExternalWorker {
   const nativeSend = w.send.bind(w);
-  const port = Object.assign(w, { messages: [] as any[], bindingId: `round2-native-${workers.length}`,
+  const port = Object.assign(w, { messages: [] as any[], bindingId: `ordinary-native-${workers.length}`,
     sequence: 0, executions: new Map<string, any>() }) as ExternalWorker;
   port.send = vi.fn((message: any, ...args: any[]) => {
     port.messages.push(structuredClone(message));
@@ -93,7 +93,7 @@ async function liveWorker(): Promise<ExternalWorker> {
   physical.push(c);
   const birth = await new Promise<{ pid: number; procStart: string }>((resolve, reject) => {
     c.once('error', reject); c.once('exit', (code, signal) => reject(new Error(`owned child exited before birth ${code}/${signal}`)));
-    c.on('message', (m: any) => { if (m.type === 'r2-postfence-alive') resolve(m); });
+    c.on('message', (m: any) => { if (m.type === 'capacity-postfence-alive') resolve(m); });
   });
   expect(birth.pid).toBe(c.pid); expect(birth.procStart).toBe(readWorkerProcessStart(c.pid));
   expect(birth.procStart).toBeTruthy(); note('physical-worker-born', { ...birth, exitCode: c.exitCode, signalCode: c.signalCode });
@@ -104,7 +104,7 @@ async function joinOwned(c: ChildProcess) {
     c.once('exit', () => resolve()); c.kill('SIGTERM');
   });
   const joined = { pid: c.pid, exitCode: c.exitCode, signalCode: c.signalCode, birthAfter: readWorkerProcessStart(c.pid) };
-  note('physical-worker-joined', joined); console.log('ROUND2_OWNED_CHILD_JOINED', JSON.stringify(joined));
+  note('physical-worker-joined', joined); console.log('ORDINARY_OWNED_CHILD_JOINED', JSON.stringify(joined));
 }
 function scoped(w: ExternalWorker, message: Record<string, unknown>, workerOnly = false) {
   if (!w.bootstrap) throw new Error('fixture requires real controller v2 bootstrap');
@@ -124,7 +124,7 @@ async function ready(ds: DaemonSession, release: 'ready' | 'timeout' = 'ready') 
   expect(w.messages.find(m => m.type === 'runtime_contract_reserved')?.mayStart).toBe(true);
   scoped(w, { type: 'runtime_binding', bindingId: w.bindingId, identity: { backend: 'pty', physicalId: w.bindingId, proof: 'opaque' } }, true);
   await microtasks(); expect(w.messages.find(m => m.type === 'runtime_contract_assigned')?.mayExecute).toBe(true);
-  scoped(w, { type: 'ready', port: 1234, token: 'round2-owned-port', cliId: 'codex', cliVersion: 'external-fixture' }, true);
+  scoped(w, { type: 'ready', port: 1234, token: 'ordinary-owned-port', cliId: 'codex', cliVersion: 'external-fixture' }, true);
   scoped(w, { type: 'prompt_ready' }); await microtasks(); expect(ds.workerReady).toBe(true); return w;
 }
 async function start(ds: DaemonSession, turnId: string | undefined, alreadyReady = false) {
@@ -160,7 +160,7 @@ function queuedAfter(a: DaemonSession, label = 'waiter') {
 
 beforeEach(() => {
   vi.useFakeTimers(); vi.setSystemTime(1000000); resetDeviceIsolationActivationForTest();
-  mkdirSync(process.env.SESSION_DATA_DIR!, { recursive: true }); dataDir = mkdtempSync(join(process.env.SESSION_DATA_DIR!, 'round2-ordinary-'));
+  mkdirSync(process.env.SESSION_DATA_DIR!, { recursive: true }); dataDir = mkdtempSync(join(process.env.SESSION_DATA_DIR!, 'ordinary-ordinary-'));
   configBefore = process.env.BOTMUX_GLOBAL_CONFIG_FILE; process.env.BOTMUX_GLOBAL_CONFIG_FILE = join(dataDir, 'private-global.json');
   writeConfig(false); sessions.clear(); workers.splice(0); physical.splice(0); evidence.splice(0); nextRow = 0;
   external.spawn.mockReset().mockImplementation(fakeWorker); external.probe.mockReset().mockReturnValue('unknown');
@@ -171,12 +171,12 @@ beforeEach(() => {
   pool.initWorkerPool({ larkAppId: APP, getSessionWorkingDir: () => dataDir,
     getActiveCount: () => [...sessions.values()].filter(ds => ds.worker).length,
     onMemoryAdmissionBlocked: (ds, decision) => note('actual-worker-admission-decision', { sessionId: ds.session.sessionId, decision }),
-    closeSession: () => {}, sessionReply: async () => 'om_round2_no_transport' });
+    closeSession: () => {}, sessionReply: async () => 'om_ordinary_no_transport' });
   pool.resumeExecutionCapacityQueue();
 });
 afterEach(async context => {
   try {
-    const out = process.env.ROUND2_ORDINARY_EVIDENCE;
+    const out = process.env.ORDINARY_CAPACITY_EVIDENCE;
     if (out) {
       const directory = join(out, 'fixtures', sha(context.task.name).slice(0, 16)); mkdirSync(directory, { recursive: true });
       writeFileSync(join(directory, 'body-end.json'), JSON.stringify({ name: context.task.name, runtime: process.version,
@@ -200,7 +200,7 @@ afterEach(async context => {
   }
 });
 
-describe('independent round2 canonical launch and callback authority', () => {
+describe('canonical launch and callback authority', () => {
   for (const part of ['turn', 'attempt'] as const) it(`IC-ENTRY-CANONICAL-${part}: durable request overrides a stale nested resume carrier`, async () => {
     const a = make('holding'), b = make('nested-carrier', true);
     expect(pool.forkWorker(a, 'holding input', { resume: false, turnId: 'hold-turn' })).toBe(true); await start(a, 'hold-turn');

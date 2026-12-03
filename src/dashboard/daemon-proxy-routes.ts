@@ -244,6 +244,8 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   putBotConfig('max-live-workers'),
   // no-progress-notify：`{ noProgressNotify: { enabled?, cliEnabled?, timeoutMs? } | null }`（null = App 开启/90s、CLI 关闭）。
   putBotConfig('no-progress-notify'),
+  // execution-concurrency：执行准入的全局继承/本 Bot 覆盖；由 owning daemon 校验并热更新。
+  putBotConfig('execution-concurrency'),
   // prompt-cache：`{ promptCache: { ttl?, keepalive? } | null }`（null = 删除本 bot 覆盖、回落全局）。
   putBotConfig('prompt-cache'),
   // provider-recovery：`{ providerRecovery: { enabled?, maxWaitMinutes? } | null }`（null = 删除本 bot 覆盖、回落全局）。

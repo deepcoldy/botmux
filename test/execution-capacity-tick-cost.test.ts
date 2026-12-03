@@ -48,9 +48,9 @@ import { readExecutionCapacitySettlement } from '../src/workflows/v3/execution-c
 import { probeV3AttemptWorkerFence } from '../src/workflows/v3/worker-fence.js';
 import { spawnTsScript } from './helpers/ts-runner.js';
 
-const APP = 'r4_native_tick_cost';
-const OUT = process.env.R4_TICK_EVIDENCE ?? mkdtempSync(join(tmpdir(), 'r4-tick-evidence-'));
-const STAGE = process.env.R4_TICK_STAGE;
+const APP = 'tick_cost_native_tick_cost';
+const OUT = process.env.TICK_COST_EVIDENCE ?? mkdtempSync(join(tmpdir(), 'tick_cost-tick-evidence-'));
+const STAGE = process.env.TICK_COST_STAGE;
 mkdirSync(OUT, { recursive: true });
 const sessions = new Map<string, DaemonSession>();
 const children: FakeWorker[] = [];
@@ -76,7 +76,7 @@ function save(label: string, value: Record<string, unknown>) {
   const path = join(OUT, `${label}.json`);
   writeFileSync(path, JSON.stringify({ label, fixtureReady: true, runtime: process.version,
     execPath: process.execPath, fakeClockNow: Date.now(), ...value }, null, 2));
-  console.log('R4_NATIVE_SQL_RECEIPT', JSON.stringify({ label, path }));
+  console.log('TICK_COST_NATIVE_SQL_RECEIPT', JSON.stringify({ label, path }));
 }
 function committed() {
   const hit = observer?.prepare('SELECT value FROM executing_session_capacity WHERE id = 1').get() as { value: string } | undefined;
@@ -97,8 +97,8 @@ function runtime(row: Session): DaemonSession {
   sessions.set(activeSessionKey(ds), ds); return ds;
 }
 function make(label: string): DaemonSession {
-  const row = store.createSession(`oc_r4_${label}`, `om_r4_${label}`, label, 'group', 'thread');
-  row.larkAppId = APP; row.creatorOpenId = 'ou_r4_origin'; store.updateSession(row); return runtime(row);
+  const row = store.createSession(`oc_tick_cost_${label}`, `om_tick_cost_${label}`, label, 'group', 'thread');
+  row.larkAppId = APP; row.creatorOpenId = 'ou_tick_cost_origin'; store.updateSession(row); return runtime(row);
 }
 interface FakeWorker extends ChildProcess {
   messages: any[]; bootstrap?: SessionContractBootstrap; initial?: any;
@@ -107,7 +107,7 @@ interface FakeWorker extends ChildProcess {
 function fakeWorker(): FakeWorker {
   const w = Object.assign(new EventEmitter(), { pid: 99999999, connected: true, killed: false,
     exitCode: null, signalCode: null, stdout: new EventEmitter(), stderr: new EventEmitter(),
-    messages: [] as any[], bindingId: `r4-external-binding-${children.length}`, sequence: 0,
+    messages: [] as any[], bindingId: `tick_cost-external-binding-${children.length}`, sequence: 0,
     kill: vi.fn(() => true) }) as unknown as FakeWorker;
   w.send = vi.fn((message: any, ...args: any[]) => {
     w.messages.push(structuredClone(message));
@@ -137,7 +137,7 @@ async function ready(ds: DaemonSession) {
   scoped(w, { type: 'runtime_binding', bindingId: w.bindingId,
     identity: { backend: 'pty', physicalId: w.bindingId, proof: 'opaque' } }, true); await microtasks();
   expect(w.messages.find(m => m.type === 'runtime_contract_assigned')?.mayExecute).toBe(true);
-  scoped(w, { type: 'ready', port: 1234, token: 'r4-external-worker', cliId: 'codex', cliVersion: 'fixture' }, true);
+  scoped(w, { type: 'ready', port: 1234, token: 'tick_cost-external-worker', cliId: 'codex', cliVersion: 'fixture' }, true);
   scoped(w, { type: 'prompt_ready' }); await microtasks();
   expect(ds.workerReady).toBe(true); return w;
 }
@@ -159,7 +159,7 @@ function exited(w: FakeWorker) { Object.assign(w, { exitCode: 0, connected: fals
 async function history(H: number) {
   const ended: DaemonSession[] = [];
   for (let i = 0; i < H; i++) {
-    const ds = make(`history-${i}`), id = `r4-history-turn-${i}`;
+    const ds = make(`history-${i}`), id = `tick_cost-history-turn-${i}`;
     expect(forkWorker(ds, `historical-input-${i}`, id)).toBe(true);
     const w = await startTurn(ds, id); await terminal(w, ds, id); await idle(w, id);
     expect(record(ds)).toMatchObject({ phase: 'idle', pending: [], inFlight: [], backgroundTasks: 0 });
@@ -243,10 +243,10 @@ function noChangeBudget(frames: TickFrame[], retainedOwners = 0) {
     expect.soft(total[key], `unchanged tick ${key} must be zero`).toBe(0);
   return total;
 }
-const NOTICE_TRIGGER = `CREATE TRIGGER r4_notice_claim_fault BEFORE UPDATE ON executing_session_capacity
+const NOTICE_TRIGGER = `CREATE TRIGGER tick_cost_notice_claim_fault BEFORE UPDATE ON executing_session_capacity
   WHEN EXISTS (SELECT 1 FROM json_each(OLD.value, '$.records') o JOIN json_each(NEW.value, '$.records') n ON n.key=o.key
     WHERE json_extract(o.value, '$.queueNotice.state')='pending' AND json_extract(n.value, '$.queueNotice.state')='unknown')
-  BEGIN SELECT RAISE(ABORT, 'r4-notice-intent-abort'); END`;
+  BEGIN SELECT RAISE(ABORT, 'tick_cost-notice-intent-abort'); END`;
 function noticeFault() { const db = originalOpen(join(store.sessionStoreSqliteDir(APP, dataDir), 'sessions.db')); db.exec(NOTICE_TRIGGER); return db; }
 async function blocked(P = 8) {
   const hold = make('held'); expect(forkWorker(hold, 'held-startup-input', 'held-startup')).toBe(true);
@@ -260,7 +260,7 @@ async function blocked(P = 8) {
 }
 function initialize(directory?: string) {
   observer?.close(); observer = undefined; meter?.closeRemaining();
-  dataDir = directory ?? mkdtempSync(join(tmpdir(), 'r4-native-tick-'));
+  dataDir = directory ?? mkdtempSync(join(tmpdir(), 'tick_cost-native-tick-'));
   __testOnly_resetLarkGate(); // existing per-fixture transport reset, never a timer/capacity override
   sessions.clear(); children.splice(0); external.spawned.mockReset(); external.spawned.mockImplementation(fakeWorker);
   external.reply.mockReset().mockImplementation((request: any) => {
@@ -270,13 +270,13 @@ function initialize(directory?: string) {
     // Only a real durable queue notice gets the intentional ACK-lost outcome.
     // Non-notice native UI requests complete normally and cannot poison setup.
     return metadata.noticeUUIDs.includes(request.data.uuid)
-      ? Promise.reject(new Error('r4-external-provider-ACK-lost'))
-      : Promise.resolve({ code: 0, data: { message_id: `om_r4_aux_${request.data.uuid}` } });
+      ? Promise.reject(new Error('tick_cost-external-provider-ACK-lost'))
+      : Promise.resolve({ code: 0, data: { message_id: `om_tick_cost_aux_${request.data.uuid}` } });
   });
   external.create.mockReset().mockRejectedValue(new Error('unexpected external create'));
   // Genuine supported fixture policy, not a mocked memory decision or a default
   // change. Keep host telemetry from choosing whether this cost fixture starts.
-  const configPath = join(dataDir, 'r4-fixture-global.json');
+  const configPath = join(dataDir, 'tick_cost-fixture-global.json');
   writeFileSync(configPath, JSON.stringify({ worker: { memoryAdmissionEnabled: false } }));
   process.env.BOTMUX_GLOBAL_CONFIG_FILE = configPath; invalidateGlobalConfigCache();
   configure(); store.init(APP); attachPool(); resumeExecutionCapacityQueue();
@@ -307,7 +307,7 @@ beforeEach(() => {
     if (projection && ['payload', 'pending', 'inFlight', 'history', 'attachments'].some(key => Object.hasOwn(projection, key))) projectionViolations.push(event.body.sessionId);
     meter.event('capacityEvents', { sessionId: event.body.sessionId, projection: structuredClone(projection) });
   });
-  initialize(STAGE ? process.env.R4_TICK_STAGE_DATA_DIR : undefined);
+  initialize(STAGE ? process.env.TICK_COST_STAGE_DATA_DIR : undefined);
 });
 afterEach(async () => {
   meter.current = undefined; releaseAcks.forEach(ack => ack()); releaseAcks = [];
@@ -323,12 +323,12 @@ afterEach(async () => {
   expect(projectionViolations, 'capacity dashboard events must contain metadata only').toEqual([]);
 });
 
-if (!STAGE) describe('R4 real-SQL periodic tick-cost', () => {
-  for (const H of [0, 32, 128]) it(`R4-EMPTY-H${H}: 10 no-op ticks prune ended owners, zero writes/events/sends and hard constant transaction/scan cost`, async () => {
+if (!STAGE) describe('TICK_COST real-SQL periodic tick-cost', () => {
+  for (const H of [0, 32, 128]) it(`EMPTY-H${H}: 10 no-op ticks prune ended owners, zero writes/events/sends and hard constant transaction/scan cost`, async () => {
     const ended = await history(H); await vi.advanceTimersByTimeAsync(1000); // unmeasured ring/bootstrap warm-up
     const before = sha(state()), beforeRequests = ended.map(ds => sha(record(ds).history));
     const frames = await ticks(10, `empty-H${H}`); const after = sha(state());
-    save(`R4-EMPTY-H${H}`, { H, frames, total: sumSqlCosts(frames), readBudget: tickReadBudget(0), before, after,
+    save(`EMPTY-H${H}`, { H, frames, total: sumSqlCosts(frames), readBudget: tickReadBudget(0), before, after,
       owners: __testOnly_executionCapacityRuntimeMetadata(), historyInputHashes: beforeRequests });
     noChangeBudget(frames);
     expect.soft(__testOnly_executionCapacityRuntimeMetadata().owners, 'ended responsibility must leave the runtime owner index').toHaveLength(0);
@@ -336,13 +336,13 @@ if (!STAGE) describe('R4 real-SQL periodic tick-cost', () => {
     expect(ended.map(ds => sha(record(ds).history))).toEqual(beforeRequests);
   }, 180000);
 
-  for (const H of [0, 32, 128]) it(`R4-BLOCKED-H${H}: fixed 1 hold plus 8 waiters does not multiply 10-tick SQL cost; valid increase still wakes exact FIFO`, async () => {
+  for (const H of [0, 32, 128]) it(`BLOCKED-H${H}: fixed 1 hold plus 8 waiters does not multiply 10-tick SQL cost; valid increase still wakes exact FIFO`, async () => {
     await history(H); const { hold, token, waiters } = await blocked();
     expect(waiters.every(ds => record(ds).queueNotice?.state === 'unknown')).toBe(true);
     await vi.advanceTimersByTimeAsync(1000); // allow one real warm-up, never disable the timer
     const before = sha(state()), inputs = waiters.map(ds => sha(record(ds).pending));
     const frames = await ticks(10, `blocked-H${H}`);
-    save(`R4-BLOCKED-H${H}`, { H, P: 8, token, frames, total: sumSqlCosts(frames), readBudget: tickReadBudget(1 + waiters.length), before, after: sha(state()),
+    save(`BLOCKED-H${H}`, { H, P: 8, token, frames, total: sumSqlCosts(frames), readBudget: tickReadBudget(1 + waiters.length), before, after: sha(state()),
       owners: __testOnly_executionCapacityRuntimeMetadata(), pendingInputHashes: inputs });
     noChangeBudget(frames, 1 + waiters.length);
     expect.soft(__testOnly_executionCapacityRuntimeMetadata().owners, 'only hold/wait/retry responsibilities remain, not H history owners').toHaveLength(9);
@@ -352,28 +352,28 @@ if (!STAGE) describe('R4 real-SQL periodic tick-cost', () => {
     getBot(APP).config.executionConcurrency = { enabled: true, totalPerBot: 2, defaultPerInitiator: 2, maxWaitMs: 600000 };
     meter.begin(`blocked-H${H}-real-dispatch-after-policy-increase`, 'native-barrier');
     await vi.advanceTimersByTimeAsync(1000); const dispatch = meter.end();
-    save(`R4-BLOCKED-H${H}-WAKE`, { dispatch, spawnedBefore: spawnCount, spawnedAfter: external.spawned.mock.calls.length });
+    save(`BLOCKED-H${H}-WAKE`, { dispatch, spawnedBefore: spawnCount, spawnedAfter: external.spawned.mock.calls.length });
     expect(external.spawned).toHaveBeenCalledTimes(spawnCount + 1);
     expect(waiters[0].worker).not.toBeNull(); expect(waiters.slice(1).every(ds => !ds.worker)).toBe(true);
     expect(record(waiters[0]).inFlight[0].payload.content).toBe('waiting-input-0'); expect(record(hold).token).toBe(token);
   }, 180000);
 
-  it('R4-NOTICE-BATCH: H128 and 8 pending intents use one UPSERT/housekeeping txn; commit all UNKNOWN before send8, then 10 ticks never resend', async () => {
+  it('NOTICE-BATCH: H128 and 8 pending intents use one UPSERT/housekeeping txn; commit all UNKNOWN before send8, then 10 ticks never resend', async () => {
     await history(128);
     const fault = noticeFault(); let waiters: DaemonSession[], hold: DaemonSession;
-    try { ({ waiters, hold } = await blocked()); } finally { fault.exec('DROP TRIGGER r4_notice_claim_fault'); fault.close(); }
+    try { ({ waiters, hold } = await blocked()); } finally { fault.exec('DROP TRIGGER tick_cost_notice_claim_fault'); fault.close(); }
     expect(waiters!.every(ds => record(ds).queueNotice?.state === 'pending')).toBe(true);
     const ids = waiters!.map(ds => ds.session.sessionId);
     const acks = releaseAcks;
     external.reply.mockClear(); // only observations, after native setup transport drained
     external.reply.mockImplementation((request: any) => {
       meter.event('imSends', { msgType: request.data.msg_type, uuid: request.data.uuid, transactionDepth: meter.activeTransactions(), ...committed() });
-      return new Promise(resolve => acks.push(() => resolve({ code: 0, data: { message_id: `om_r4_notice_${request.data.uuid}` } })));
+      return new Promise(resolve => acks.push(() => resolve({ code: 0, data: { message_id: `om_tick_cost_notice_${request.data.uuid}` } })));
     });
     const claimStart = noticeClaimSpy.mock.calls.length;
     meter.begin('notice-batch-tick'); await vi.advanceTimersByTimeAsync(1000); const first = endTick(claimStart);
     const repeated = await ticks(10, 'notice-unknown-repeat');
-    save('R4-NOTICE-BATCH', { H: 128, P: 8, ids, first, repeated, repeatedTotal: sumSqlCosts(repeated),
+    save('NOTICE-BATCH', { H: 128, P: 8, ids, first, repeated, repeatedTotal: sumSqlCosts(repeated),
       readBudget: tickReadBudget(1 + waiters!.length), owners: __testOnly_executionCapacityRuntimeMetadata() });
     assertTickReads(first, 1 + waiters!.length);
     expect.soft(first.noticeClaims.map(call => call.sessionId).sort(), '8 pending intents invoke exactly their 8 real inner claims, no history/hold decisions').toEqual([...ids].sort());
@@ -409,37 +409,37 @@ if (!STAGE) describe('R4 real-SQL periodic tick-cost', () => {
     meter.begin('notice-ACK-native-barriers', 'native-barrier'); acks.forEach(ack => ack()); await microtasks(); const ackFrame = meter.end();
     expect(waiters!.every(ds => record(ds).queueNotice?.state === 'sent')).toBe(true);
     expect(new Set(waiters!.map(ds => record(ds).queueNotice!.uuid)).size).toBe(8);
-    save('R4-NOTICE-ACK-CONTROL', { ackFrame, notices: waiters!.map(ds => record(ds).queueNotice) });
+    save('NOTICE-ACK-CONTROL', { ackFrame, notices: waiters!.map(ds => record(ds).queueNotice) });
   }, 180000);
 
-  it('R4-CONTROL notice SQL abort rolls back every intent and sends nothing; exact pending UUIDs survive and recover once', async () => {
+  it('CONTROL notice SQL abort rolls back every intent and sends nothing; exact pending UUIDs survive and recover once', async () => {
     const fault = noticeFault();
     try {
       const { hold, token, waiters } = await blocked(); const notices = waiters.map(ds => structuredClone(record(ds).queueNotice));
       expect(notices.every(notice => notice?.state === 'pending')).toBe(true);
       meter.begin('notice-SQL-failed-native-intent', 'native-barrier'); await vi.advanceTimersByTimeAsync(1000); const failed = meter.end();
-      expect(failed.counts.failed).toBeGreaterThan(0); expect(failed.trace.some(e => String(e.error).includes('r4-notice-intent-abort'))).toBe(true);
+      expect(failed.counts.failed).toBeGreaterThan(0); expect(failed.trace.some(e => String(e.error).includes('tick_cost-notice-intent-abort'))).toBe(true);
       expect(failed.counts.rollbacks).toBeGreaterThan(0); expect(failed.counts.imSends).toBe(0);
       expect(record(hold).token).toBe(token); expect(waiters.map(ds => record(ds).queueNotice)).toEqual(notices);
-      fault.exec('DROP TRIGGER r4_notice_claim_fault');
+      fault.exec('DROP TRIGGER tick_cost_notice_claim_fault');
       await vi.advanceTimersByTimeAsync(1000); const calls = external.reply.mock.calls.length;
       expect(calls).toBe(8); expect(waiters.map(ds => record(ds).queueNotice?.uuid)).toEqual(notices.map(notice => notice?.uuid));
       expect(waiters.every(ds => record(ds).queueNotice?.state === 'unknown')).toBe(true);
       await vi.advanceTimersByTimeAsync(10000); expect(external.reply).toHaveBeenCalledTimes(calls);
-      save('R4-CONTROL-NOTICE-ABORT', { failed, token, noticeUUIDs: notices.map(notice => notice?.uuid), sendsAfterRecovery: calls });
-    } finally { try { fault.exec('DROP TRIGGER IF EXISTS r4_notice_claim_fault'); } finally { fault.close(); } }
+      save('CONTROL-NOTICE-ABORT', { failed, token, noticeUUIDs: notices.map(notice => notice?.uuid), sendsAfterRecovery: calls });
+    } finally { try { fault.exec('DROP TRIGGER IF EXISTS tick_cost_notice_claim_fault'); } finally { fault.close(); } }
   });
 
-  it('R4-CONTROL registry removal cannot prune SQL-failed ordered terminal/idle retry; exact old token settles and wakes only one waiter', async () => {
+  it('CONTROL registry removal cannot prune SQL-failed ordered terminal/idle retry; exact old token settles and wakes only one waiter', async () => {
     const a = make('retry-old'), b = make('retry-first'), c = make('retry-second');
-    forkWorker(a, 'r4-retry-original', 'retry-original'); const w = await startTurn(a, 'retry-original');
-    forkWorker(b, 'r4-retry-first', 'retry-first'); forkWorker(c, 'r4-retry-second', 'retry-second'); await microtasks();
+    forkWorker(a, 'tick_cost-retry-original', 'retry-original'); const w = await startTurn(a, 'retry-original');
+    forkWorker(b, 'tick_cost-retry-first', 'retry-first'); forkWorker(c, 'tick_cost-retry-second', 'retry-second'); await microtasks();
     const token = record(a).token!, before = structuredClone(record(a));
     const fault = originalOpen(join(store.sessionStoreSqliteDir(APP, dataDir), 'sessions.db'));
-    fault.exec("CREATE TRIGGER r4_terminal_fault BEFORE UPDATE ON executing_session_capacity BEGIN SELECT RAISE(ABORT, 'r4-terminal-journal-failure'); END");
+    fault.exec("CREATE TRIGGER tick_cost_terminal_fault BEFORE UPDATE ON executing_session_capacity BEGIN SELECT RAISE(ABORT, 'tick_cost-terminal-journal-failure'); END");
     try {
       meter.begin('terminal-failed-native-barrier', 'native-barrier'); await terminal(w, a, 'retry-original'); await idle(w, 'retry-original'); const failed = meter.end();
-      expect(failed.trace.some(e => String(e.error).includes('r4-terminal-journal-failure'))).toBe(true);
+      expect(failed.trace.some(e => String(e.error).includes('tick_cost-terminal-journal-failure'))).toBe(true);
       expect(record(a)).toEqual(before);
       const responsibility = __testOnly_executionCapacityRuntimeMetadata().observations.find(owner => owner.sessionId === a.session.sessionId)!;
       expect(responsibility.tokens.length).toBeGreaterThanOrEqual(2); expect(responsibility.tokens.every(t => t === token)).toBe(true);
@@ -447,19 +447,19 @@ if (!STAGE) describe('R4 real-SQL periodic tick-cost', () => {
       await vi.advanceTimersByTimeAsync(1000);
       expect(record(a).token).toBe(token); expect(b.worker).toBeNull(); expect(c.worker).toBeNull();
       expect(__testOnly_executionCapacityRuntimeMetadata().observations.find(owner => owner.sessionId === a.session.sessionId)?.tokens).toEqual(responsibility.tokens);
-      fault.exec('DROP TRIGGER r4_terminal_fault');
+      fault.exec('DROP TRIGGER tick_cost_terminal_fault');
       meter.begin('ordered-retry-and-real-successor-IPC', 'native-barrier'); await vi.advanceTimersByTimeAsync(1000); const recovered = meter.end();
       expect(record(a).token).toBeUndefined(); expect(record(a).history).toHaveLength(1);
-      expect(record(a).history[0].payload.content).toBe('r4-retry-original');
+      expect(record(a).history[0].payload.content).toBe('tick_cost-retry-original');
       expect(b.worker).not.toBeNull(); expect(c.worker).toBeNull(); expect(external.spawned).toHaveBeenCalledTimes(2);
       expect(__testOnly_executionCapacityRuntimeMetadata().observations).toHaveLength(0);
       const nextToken = record(b).token; await terminal(w, a, 'retry-original'); await idle(w, 'retry-original');
-      expect(record(b).token).toBe(nextToken); expect(record(c).pending[0].payload.content).toBe('r4-retry-second');
-      save('R4-CONTROL-ORDERED-RETRY', { failed, recovered, token, responsibility, nextToken, history: record(a).history });
-    } finally { fault.exec('DROP TRIGGER IF EXISTS r4_terminal_fault'); fault.close(); }
+      expect(record(b).token).toBe(nextToken); expect(record(c).pending[0].payload.content).toBe('tick_cost-retry-second');
+      save('CONTROL-ORDERED-RETRY', { failed, recovered, token, responsibility, nextToken, history: record(a).history });
+    } finally { fault.exec('DROP TRIGGER IF EXISTS tick_cost_terminal_fault'); fault.close(); }
   });
 
-  it('R4-CONTROL late old callback cannot delete the same-session successor owner or release its token', async () => {
+  it('CONTROL late old callback cannot delete the same-session successor owner or release its token', async () => {
     const old = make('same-session'), id = 'same-session-old'; forkWorker(old, 'old-input', id);
     const w = await startTurn(old, id); await terminal(w, old, id); await idle(w, id); exited(w); await microtasks();
     const successor = runtime(store.getOwnedSession(old.session.sessionId)!);
@@ -471,10 +471,10 @@ if (!STAGE) describe('R4 real-SQL periodic tick-cost', () => {
     const owners = __testOnly_executionCapacityRuntimeMetadata().owners.filter(owner => owner.sessionId === old.session.sessionId);
     expect(owners).toHaveLength(1); expect(owners[0]).toMatchObject({ token: newToken, registered: true });
     expect(waiter.worker).toBeNull();
-    save('R4-CONTROL-LATE-SUCCESSOR', { newToken, owners, successorInputHash: sha(record(successor).inFlight), history: record(successor).history });
+    save('CONTROL-LATE-SUCCESSOR', { newToken, owners, successorInputHash: sha(record(successor).inFlight), history: record(successor).history });
   });
 
-  it('R4-CONTROL read-only carrier unarmed/read snapshots have identical native cost and behavior and cannot mutate owner metadata', async () => {
+  it('CONTROL read-only carrier unarmed/read snapshots have identical native cost and behavior and cannot mutate owner metadata', async () => {
     async function scenario(inspect: boolean) {
       await blocked(1); await vi.advanceTimersByTimeAsync(1000);
       meter.begin(`carrier-${inspect}`, 'control');
@@ -492,7 +492,7 @@ if (!STAGE) describe('R4 real-SQL periodic tick-cost', () => {
     for (const w of children) if (w.exitCode === null) { Object.assign(w, { killed: true }); exited(w); }
     await microtasks(); const oldDir = dataDir; initialize(); rmSync(oldDir, { recursive: true, force: true });
     const inspected = await scenario(true); expect(inspected).toEqual(unarmed);
-    save('R4-CONTROL-CARRIER-UNARMED', { unarmed, inspected, hotPathCarrierCalls: 0 });
+    save('CONTROL-CARRIER-UNARMED', { unarmed, inspected, hotPathCarrierCalls: 0 });
   });
 });
 
@@ -502,24 +502,24 @@ if (!STAGE) describe('R4 real-SQL periodic tick-cost', () => {
 // native workflow journal or a claimed real CLI execution.
 let rebootResult: Promise<{ seed: any; recovered: any }> | undefined;
 async function runReboot() {
-  const root = mkdtempSync(join(tmpdir(), 'r4-reboot-data-')), out = join(OUT, 'reboot'); mkdirSync(out, { recursive: true });
+  const root = mkdtempSync(join(tmpdir(), 'tick_cost-reboot-data-')), out = join(OUT, 'reboot'); mkdirSync(out, { recursive: true });
   async function child(stage: 'seed' | 'recover') {
     const report = join(out, `${stage}-native-tests.json`);
     const proc = spawnTsScript(join(process.cwd(), 'node_modules/vitest/vitest.mjs'), ['run', '--project', 'unit',
       'test/execution-capacity-tick-cost.test.ts', '--maxWorkers=1', '--reporter=json', `--outputFile=${report}`],
-      { cwd: process.cwd(), env: { ...process.env, R4_TICK_STAGE: stage, R4_TICK_STAGE_DATA_DIR: root, R4_TICK_EVIDENCE: out }, stdio: ['ignore', 'pipe', 'pipe'] });
+      { cwd: process.cwd(), env: { ...process.env, TICK_COST_STAGE: stage, TICK_COST_STAGE_DATA_DIR: root, TICK_COST_EVIDENCE: out }, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '', stderr = ''; proc.stdout?.on('data', value => stdout += value); proc.stderr?.on('data', value => stderr += value);
     const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => { proc.once('error', reject); proc.once('close', (code, signal) => resolve({ code, signal })); });
     writeFileSync(join(out, `${stage}-process.json`), JSON.stringify({ ...exit, pid: proc.pid, spawnargs: proc.spawnargs, stdout, stderr }, null, 2));
     expect(exit.signal).toBeNull(); expect(exit.code, stderr).toBe(0);
     const native = JSON.parse(readFileSync(report, 'utf8')); expect(native.numPassedTests).toBe(1); expect(native.numFailedTests).toBe(0);
-    return JSON.parse(readFileSync(join(out, `R4-REBOOT-${stage}.json`), 'utf8'));
+    return JSON.parse(readFileSync(join(out, `REBOOT-${stage}.json`), 'utf8'));
   }
   try { const seed = await child('seed'), recovered = await child('recover'); return { seed, recovered }; }
   finally { rmSync(root, { recursive: true, force: true }); }
 }
-if (!STAGE) describe('R4 durable reboot qualification', () => {
-  it('R4-CONTROL fresh process retains UNKNOWN exact input, two waiters, and the SQL-released pending-finalize tail without replay', async () => {
+if (!STAGE) describe('TICK_COST durable reboot qualification', () => {
+  it('CONTROL fresh process retains UNKNOWN exact input, two waiters, and the SQL-released pending-finalize tail without replay', async () => {
     rebootResult ??= runReboot(); const { seed, recovered } = await rebootResult;
     expect(seed.pid).not.toBe(recovered.pid); expect(recovered.beforeFinalize.status).toBe('pending');
     expect(recovered.afterFinalize.status).toBe('finalized'); expect(recovered.finalized).toBe(1);
@@ -529,21 +529,21 @@ if (!STAGE) describe('R4 durable reboot qualification', () => {
     expect(recovered.spawned).toBe(0); expect(recovered.providerSends).toBe(0);
     expect(recovered.tailAfter.history).toEqual(seed.tailBefore.history);
     noChangeBudget(recovered.frames, 3); // UNKNOWN owner plus the two preserved waiters, not H32
-    save('R4-CONTROL-REBOOT', { seed, recovered });
+    save('CONTROL-REBOOT', { seed, recovered });
   }, 180000);
-  it('R4-REBOOT-INDEX: fresh owner rebuilds only UNKNOWN plus 2 waiter responsibilities, not 32 ended historical projections', async () => {
+  it('REBOOT-INDEX: fresh owner rebuilds only UNKNOWN plus 2 waiter responsibilities, not 32 ended historical projections', async () => {
     rebootResult ??= runReboot(); const { seed, recovered } = await rebootResult;
     expect.soft(recovered.indexBeforeFinalize.owners).toHaveLength(3);
     expect.soft(recovered.indexAfterTicks.owners.map((o: any) => o.sessionId).filter((id: string) => seed.historyIds.includes(id)),
       'durable history is not runtime readiness/retry responsibility').toEqual([]);
     expect(recovered.historyHashes).toEqual(seed.historyHashes);
-    save('R4-REBOOT-INDEX', { H: 32, expectedOwners: 3, before: recovered.indexBeforeFinalize, after: recovered.indexAfterTicks });
+    save('REBOOT-INDEX', { H: 32, expectedOwners: 3, before: recovered.indexBeforeFinalize, after: recovered.indexAfterTicks });
   }, 180000);
 });
-if (STAGE === 'seed') describe('R4 child stage', () => {
+if (STAGE === 'seed') describe('TICK_COST child stage', () => {
   it('seed', async () => {
     const ended = await history(32);
-    const prepared = prepareExecutionCapacityRequest({ receiverBot: APP, runId: 'r4-finalize-tail', attemptId: 'work/attempts/001',
+    const prepared = prepareExecutionCapacityRequest({ receiverBot: APP, runId: 'tick_cost-finalize-tail', attemptId: 'work/attempts/001',
       attemptDir: join(dataDir, 'tail-attempt'), input: 'original-finalize-input', snapshot: { portableComponentControl: true } });
     const provider = createBotmuxAttemptLeaseProvider(), port = createBotmuxExecutionCapacityPort(APP, { leaseProvider: provider });
     const grant = await port.reserve(prepared); port.createIntent(grant);
@@ -551,19 +551,19 @@ if (STAGE === 'seed') describe('R4 child stage', () => {
     const acquired = await provider.acquire(binding); port.bind(grant, acquired); port.beforeDispatch(grant, 'spawn');
     provider.closeBeforeExecution(binding, acquired, 'spawn_threw');
     expect(probeV3AttemptWorkerFence(binding.attemptDir, binding)).toMatchObject({ status: 'dead', reason: 'no_worker_spawned' });
-    const proof = sha('r4-portable-durable-terminal-proof');
-    expect(port.complete(grant, proof, () => { throw new Error('r4-external-finalize-cut'); })).toBe(false);
+    const proof = sha('tick_cost-portable-durable-terminal-proof');
+    expect(port.complete(grant, proof, () => { throw new Error('tick_cost-external-finalize-cut'); })).toBe(false);
     expect(state().records[grant.subjectId].token).toBeUndefined();
     expect(readExecutionCapacitySettlement(binding)?.status).toBe('pending');
     const { hold, waiters } = await blocked(2); await startTurn(hold, 'held-startup'); await microtasks();
-    save('R4-REBOOT-seed', { pid: process.pid, historyIds: ended.map(ds => ds.session.sessionId), historyHashes: ended.map(ds => sha(record(ds).history)),
+    save('REBOOT-seed', { pid: process.pid, historyIds: ended.map(ds => ds.session.sessionId), historyHashes: ended.map(ds => sha(record(ds).history)),
       unknownId: hold.session.sessionId, unknownBefore: record(hold), waiterIds: waiters.map(ds => ds.session.sessionId),
       waitersBefore: waiters.map(ds => record(ds)), tailGrant: grant, tailBinding: binding, tailProof: proof, tailBefore: state().records[grant.subjectId] });
   }, 180000);
 });
-if (STAGE === 'recover') describe('R4 child stage', () => {
+if (STAGE === 'recover') describe('TICK_COST child stage', () => {
   it('recover', async () => {
-    const seed = JSON.parse(readFileSync(join(OUT, 'R4-REBOOT-seed.json'), 'utf8'));
+    const seed = JSON.parse(readFileSync(join(OUT, 'REBOOT-seed.json'), 'utf8'));
     for (const row of store.listSessions()) runtime(row);
     const rows = store.listSessions(); reconcileExecutionCapacityBeforeRestore(rows); resumeExecutionCapacityQueue(); await microtasks();
     const indexBeforeFinalize = __testOnly_executionCapacityRuntimeMetadata();
@@ -578,7 +578,7 @@ if (STAGE === 'recover') describe('R4 child stage', () => {
     expect(unknownAfter.token).toBe(seed.unknownBefore.token); expect(unknownAfter.inFlight).toEqual(seed.unknownBefore.inFlight);
     expect(unknownAfter.phase).toBe('reconciliation_required'); expect(waitersAfter.map((r: any) => r.pending)).toEqual(seed.waitersBefore.map((r: any) => r.pending));
     expect(finalized).toBe(1); expect(external.spawned).not.toHaveBeenCalled(); expect(external.reply).not.toHaveBeenCalled();
-    save('R4-REBOOT-recover', { pid: process.pid, finalizeFrame, frames, total: sumSqlCosts(frames), readBudget: tickReadBudget(3), indexBeforeFinalize, indexAfterTicks: __testOnly_executionCapacityRuntimeMetadata(),
+    save('REBOOT-recover', { pid: process.pid, finalizeFrame, frames, total: sumSqlCosts(frames), readBudget: tickReadBudget(3), indexBeforeFinalize, indexAfterTicks: __testOnly_executionCapacityRuntimeMetadata(),
       beforeFinalize, afterFinalize: readExecutionCapacitySettlement(seed.tailBinding), finalized, unknownAfter, waitersAfter,
       tailAfter: state().records[seed.tailGrant.subjectId], historyHashes: seed.historyIds.map((id: string) => sha(state().records[id].history)),
       spawned: external.spawned.mock.calls.length, providerSends: external.reply.mock.calls.length });

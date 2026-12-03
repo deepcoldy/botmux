@@ -7,10 +7,10 @@ import { fenceHomeRootedEnv } from './fence-home-env.js';
 import { isInsideDir } from './require-fenced-data-dir.js';
 import { scrubSessionTurnMarkerEnv } from '../../src/utils/child-env.js';
 
-export function r5ChildHome(label: string): { root: string; env: NodeJS.ProcessEnv } {
+export function configChildHome(label: string): { root: string; env: NodeJS.ProcessEnv } {
   const fence = process.env.__TEST_DATA_DIR_FENCE;
-  if (!fence || !isInsideDir(process.env.HOME, fence)) throw new Error('R5 requires HOME and DATA fences before fixtures');
-  const root = mkdtempSync(join(fence, `r5-${label}-`));
+  if (!fence || !isInsideDir(process.env.HOME, fence)) throw new Error('CONFIG requires HOME and DATA fences before fixtures');
+  const root = mkdtempSync(join(fence, `config-${label}-`));
   const home = join(root, 'home');
   mkdirSync(home);
   const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, USERPROFILE: home };
@@ -30,8 +30,8 @@ export function r5ChildHome(label: string): { root: string; env: NodeJS.ProcessE
   return { root, env };
 }
 
-export function runR5Child(helper: 'reader' | 'startup', args: string[], env: NodeJS.ProcessEnv, label: string) {
-  const script = fileURLToPath(new URL(`./execution-capacity-r5-${helper}-child.ts`, import.meta.url));
+export function runConfigChild(helper: 'reader' | 'startup', args: string[], env: NodeJS.ProcessEnv, label: string) {
+  const script = fileURLToPath(new URL(`./execution-capacity-config-${helper}-child.ts`, import.meta.url));
   const options = { cwd: process.cwd(), env, encoding: 'utf8' as const, timeout: 25_000, maxBuffer: 8 * 1024 * 1024 };
   // The startup observation loader is a real Node-22 module.registerHooks port.
   // Select Node with the existing runtime helper even when the parent is Bun;
@@ -41,7 +41,7 @@ export function runR5Child(helper: 'reader' | 'startup', args: string[], env: No
     : spawnSyncTsScript(script, args, options);
   const receipt = { status: cp.status, signal: cp.signal, error: cp.error?.message,
     stdout: String(cp.stdout ?? ''), stderr: String(cp.stderr ?? '') };
-  const archive = process.env.BOTMUX_R5_EVIDENCE_DIR;
+  const archive = process.env.BOTMUX_CONFIG_EVIDENCE_DIR;
   if (archive) {
     const dir = resolve(archive);
     // The caller chooses an owned evidence namespace. No real-home paths.

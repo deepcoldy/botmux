@@ -966,6 +966,26 @@ describe('bot-config store', () => {
     expect(readConfig().noProgressNotify).toBeUndefined();
   });
 
+  it('stores a per-bot executionConcurrency override, cold-loads it and rejects invalid limits', async () => {
+    const { store, registry } = await loaded();
+    const spec = store.findConfigField('executionConcurrency')!;
+    expect(spec).toMatchObject({ kind: 'json', effect: 'immediate', clearable: true });
+    const value = { enabled: true, defaultPerInitiator: 2, totalPerBot: 3,
+      perInitiator: { ou_capacity: 1, ou_unlimited: 'unlimited' as const }, maxQueuedSessions: 10 };
+    const parsed = store.coerceConfigValue(spec, JSON.stringify(value));
+    expect(parsed).toEqual({ ok: true, value });
+    if (!parsed.ok) throw new Error(parsed.reason);
+    expect(await store.applyConfigField('app_default', spec, parsed.value)).toMatchObject({ ok: true });
+    expect(registry.getBot('app_default').config.executionConcurrency).toEqual(value);
+    expect(readConfig().executionConcurrency).toEqual(value);
+    const cold = await freshModules();
+    cold.registry.loadBotConfigs().forEach((config: any) => cold.registry.registerBot(config));
+    expect(cold.registry.getBot('app_default').config.executionConcurrency).toEqual(value);
+    expect(store.coerceConfigValue(spec, JSON.stringify({ enabled: true, totalPerBot: -1 })).ok).toBe(false);
+    expect(await store.applyConfigField('app_default', spec, null)).toMatchObject({ ok: true });
+    expect(readConfig().executionConcurrency).toBeUndefined();
+  });
+
   it('stores a per-bot providerRecovery override, survives a reload, rejects bad values and unsets', async () => {
     const { store, registry } = await loaded();
     const spec = store.findConfigField('providerRecovery')!;

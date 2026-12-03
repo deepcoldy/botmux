@@ -7,7 +7,7 @@ import { WorkerSessionEventScope } from '../../src/services/session-event-scope.
 if (process.env.BOTMUX_FENCED_RUN !== '1' || process.env.BOTMUX_NO_CLAIM !== '1') throw new Error('startup worker requires owned repository fence');
 const attemptDir = process.env.BOTMUX_GOAL_ATTEMPT_DIR;
 if (!attemptDir) throw new Error('actual attempt binding missing from worker environment');
-const trace = join(attemptDir, 'round2-native-worker.ndjson');
+const trace = join(attemptDir, 'native-capacity-native-worker.ndjson');
 const record = (event: Record<string, unknown>) => appendFileSync(trace, JSON.stringify({ pid: process.pid, at: Date.now(), ...event }) + '\n');
 let scope: WorkerSessionEventScope | undefined, init: any, announced = false;
 function send(event: any) {

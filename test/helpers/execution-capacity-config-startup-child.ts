@@ -7,26 +7,26 @@ import { registerHooks, syncBuiltinESMExports } from 'node:module';
 import * as net from 'node:net';
 import * as childProcess from 'node:child_process';
 import ts from 'typescript';
-import { R5_BAD, r5Json } from './execution-capacity-r5-cases.js';
+import { CONFIG_BAD, configJson } from './execution-capacity-config-cases.js';
 
 type Event = Record<string, string | number | boolean | null>;
 const events: Event[] = [];
 const monitors: Array<{ file: string; functions: string[]; upstreamSHA256: string; instrumentedSHA256: string }> = [];
 const mode = process.argv[3] || 'armed';
 const entry = process.argv[2];
-const PORT = Symbol.for('botmux.test.r5.startup.native.port');
+const PORT = Symbol.for('botmux.test.config.startup.native.port');
 const hash = (source: string) => createHash('sha256').update(source).digest('hex');
 const observe = (kind: string, extra: Event = {}) => { events.push({ kind, pid: process.pid, ...extra }); };
 observe('bootstrap', { entry, mode });
 process.on('exit', code => {
-  console.log('R5_STARTUP_NATIVE ' + r5Json({ pid: process.pid, entry, mode, code, events, monitors }));
+  console.log('CONFIG_STARTUP_NATIVE ' + configJson({ pid: process.pid, entry, mode, code, events, monitors }));
 });
 
 // Nonshipping observers at the EXISTING real capability/init/restore/spawn
 // declarations. They do not replace global config, policy or startup logic.
 // SQLite preflight is the carrier-free/unarmed safe stop; unsafe paths are
-// tripwires before any worker/service effect. Missing declarations are SETUP,
-// never capacity RED. The transformed native inputs are retained if requested.
+// tripwires before any worker/service effect. Missing declarations are setup
+// failures, not capacity assertion failures. The transformed native inputs are retained if requested.
 const targets: Array<{ suffix: string; functions: Record<string, string> }> = [
   { suffix: '/src/services/session-store.ts', functions: { assertSqliteSupported: 'sqlite-preflight' } },
   { suffix: '/src/core/worker-pool.ts', functions: { initWorkerPool: 'worker-init' } },
@@ -36,10 +36,10 @@ const targets: Array<{ suffix: string; functions: Record<string, string> }> = [
 (globalThis as unknown as Record<symbol, (kind: string) => void>)[PORT] = kind => {
   observe(kind);
   if (kind === 'sqlite-preflight') {
-    console.log('R5_SQLITE_PREFLIGHT_PORT_REACHED');
+    console.log('CONFIG_SQLITE_PREFLIGHT_PORT_REACHED');
     process.exit(0);
   }
-  throw new Error(`R5_UNEXPECTED_${kind.toUpperCase()}`);
+  throw new Error(`CONFIG_UNEXPECTED_${kind.toUpperCase()}`);
 };
 registerHooks({
   load(url, context, nextLoad) {
@@ -55,19 +55,19 @@ registerHooks({
       if (ts.isFunctionDeclaration(node) && node.name && node.body && Object.hasOwn(wanted, node.name.text)) {
         names.push(node.name.text);
         positions.push({ at: node.body.getStart(parsed) + 1,
-          insert: `\n;globalThis[Symbol.for('botmux.test.r5.startup.native.port')]?.(${JSON.stringify(wanted[node.name.text])});\n` });
+          insert: `\n;globalThis[Symbol.for('botmux.test.config.startup.native.port')]?.(${JSON.stringify(wanted[node.name.text])});\n` });
       }
       ts.forEachChild(node, scan);
     }
     scan(parsed);
     if (Object.keys(wanted).some(name => names.filter(found => found === name).length !== 1)) {
-      throw new Error(`R5_MONITOR_SETUP: missing or duplicate existing declaration in ${target.suffix}`);
+      throw new Error(`CONFIG_MONITOR_SETUP: missing or duplicate existing declaration in ${target.suffix}`);
     }
     let instrumented = source;
     for (const change of positions.sort((a, b) => b.at - a.at)) instrumented = instrumented.slice(0, change.at) + change.insert + instrumented.slice(change.at);
     const metadata = { file: fileURLToPath(url), functions: names, upstreamSHA256: hash(source), instrumentedSHA256: hash(instrumented) };
     monitors.push(metadata);
-    const dir = process.env.BOTMUX_R5_MONITOR_DIR;
+    const dir = process.env.BOTMUX_CONFIG_MONITOR_DIR;
     if (dir) {
       mkdirSync(dir, { recursive: true });
       const name = target.suffix.split('/').pop()!;
@@ -81,15 +81,15 @@ registerHooks({
 // A test never authorizes an outbound connection, OS process or listener. These
 // are independent fail-closed safety ports, not substitute startup outputs.
 (net.Socket.prototype as unknown as { connect: (...args: unknown[]) => unknown }).connect = function () {
-  observe('unexpected-network'); throw new Error('R5_UNEXPECTED_NETWORK');
+  observe('unexpected-network'); throw new Error('CONFIG_UNEXPECTED_NETWORK');
 };
 (net.Server.prototype as unknown as { listen: (...args: unknown[]) => unknown }).listen = function () {
-  observe('unexpected-listen'); throw new Error('R5_UNEXPECTED_LISTEN');
+  observe('unexpected-listen'); throw new Error('CONFIG_UNEXPECTED_LISTEN');
 };
 const cjsChild = (await import('node:module')).createRequire(import.meta.url)('node:child_process') as typeof childProcess;
 for (const name of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork'] as const) {
   (cjsChild as unknown as Record<string, unknown>)[name] = () => {
-    observe('unexpected-subprocess', { method: name }); throw new Error('R5_UNEXPECTED_SUBPROCESS');
+    observe('unexpected-subprocess', { method: name }); throw new Error('CONFIG_UNEXPECTED_SUBPROCESS');
   };
 }
 syncBuiltinESMExports();
@@ -105,17 +105,17 @@ try {
     warmReadStartedAt = Date.now();
     const warm = readGlobalConfig();
     observe('warmed-valid', { totalPerBot: Number(warm.executionConcurrency?.totalPerBot) });
-    writeFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE!, JSON.stringify({ executionConcurrency: R5_BAD }));
+    writeFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE!, JSON.stringify({ executionConcurrency: CONFIG_BAD }));
     observe('candidate-replaced-invalid');
   }
   if (mode === 'armed') {
     const { __testOnly_setExecutionCapacityStartupObserver } = await import('../../src/core/execution-capacity-startup-observer.js');
     __testOnly_setExecutionCapacityStartupObserver(metadata => {
       if (Object.values(metadata).some(value => value !== null && !['string', 'number', 'boolean'].includes(typeof value))) {
-        throw new Error('R5_MONITOR_SETUP: carrier must emit only primitive metadata');
+        throw new Error('CONFIG_MONITOR_SETUP: carrier must emit only primitive metadata');
       }
       observe('valid-startup-seam', metadata);
-      console.log('R5_CONTROLLED_VALID_STARTUP_SEAM');
+      console.log('CONFIG_CONTROLLED_VALID_STARTUP_SEAM');
       process.exit(0);
     });
   }
@@ -125,8 +125,8 @@ try {
     const { startDaemon } = await import('../../src/daemon.js');
     if (entry === 'direct-preloaded-warm') observe('cache-window-before-call', { elapsedMs: Date.now() - warmReadStartedAt! });
     await startDaemon(0);
-  } else throw new Error('R5_MONITOR_SETUP: unknown real startup entry');
+  } else throw new Error('CONFIG_MONITOR_SETUP: unknown real startup entry');
 } catch (error) {
-  console.error(`[r5-direct-fatal] ${error instanceof Error ? error.message : error}`);
+  console.error(`[config-direct-fatal] ${error instanceof Error ? error.message : error}`);
   process.exitCode = 1;
 }

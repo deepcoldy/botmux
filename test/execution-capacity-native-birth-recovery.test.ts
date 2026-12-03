@@ -6,12 +6,12 @@ import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
 import { spawnTsScript } from './helpers/ts-runner.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
-const APP = 'review_birth_restart';
+const APP = 'native_birth_restart';
 const roots: string[] = []; const children = new Set<ChildProcess>();
 const childExits = new Map<ChildProcess, Promise<unknown>>();
-function root() { const d = mkdtempSync(join(tmpdir(), 'review-birth-restart-')); roots.push(d); return d; }
+function root() { const d = mkdtempSync(join(tmpdir(), 'native-birth-restart-')); roots.push(d); return d; }
 function launch(phase: string, data: string) {
-  const child = spawnTsScript(join(process.cwd(), 'test/helpers/review-birth-process.ts'), [phase, data], {
+  const child = spawnTsScript(join(process.cwd(), 'test/helpers/execution-capacity-native-birth-child.ts'), [phase, data], {
     cwd: process.cwd(), env: { ...process.env, SESSION_DATA_DIR: data }, stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
   });
   children.add(child); let stdout = ''; let stderr = '';

@@ -103,7 +103,7 @@ afterEach(async context => {
       expect(readProcessStartIdentity(child.pid!)).toBe(childBirth);
       await new Promise<void>(resolve => { child!.once('exit', () => resolve()); child!.kill('SIGTERM'); });
     }
-    const evidence = process.env.FIX_B_M2_EVIDENCE;
+    const evidence = process.env.PREFIX_RECOVERY_EVIDENCE;
     if (evidence && observation) {
       mkdirSync(evidence, { recursive: true });
       const name = createHash('sha256').update(context.task.name).digest('hex').slice(0, 16);
@@ -117,7 +117,7 @@ afterEach(async context => {
   }
 });
 
-describe('FIX-M2 prerequisite: native planned-prefix restoration before any production seal', () => {
+describe('native planned-prefix restoration before launch sealing', () => {
   it.each(cases)('restores $stage with real $lease present fence without changing the exact grant', async ({ stage, lease }) => {
     const h = await prefix(stage, lease);
     const before = rowFor(h.grant.subjectId);
@@ -135,7 +135,7 @@ describe('FIX-M2 prerequisite: native planned-prefix restoration before any prod
       exactGrantAndInputRetained: true, actualRestoredLeaseReturned: true, proposedSealWouldHit: false };
   }, 15000);
 
-  it.each(cases)('records component-only $stage plus reconciliation_required with $lease present before asking Owner about seal compatibility', async ({ stage, lease }) => {
+  it.each(cases)('records component-only $stage plus reconciliation_required with $lease present before launch sealing', async ({ stage, lease }) => {
     const h = await prefix(stage, lease);
     // Use the actual durable transition API, never raw SQL or a fabricated restoredLease.
     // This demonstrates a reachable component prefix, not an unobserved production crash ingress.

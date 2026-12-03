@@ -13,9 +13,9 @@ import type { Session } from '../../src/types.js';
 import type { CapacityRequest, CapacityQueueNotice } from '../../src/services/execution-capacity.js';
 import type { ExecutionCapacityGrant, ExecutionCapacitySubject, AttemptLeaseProvider } from '../../src/workflows/v3/runtime-host-contract.js';
 
-assert.equal(process.env.BOTMUX_FENCED_RUN, '1', 'M1 child requires repository fenced-run');
-assert.equal(process.env.BOTMUX_NO_CLAIM, '1', 'M1 child requires no-claim');
-assert(isInsideDir(process.env.HOME, process.env.__TEST_DATA_DIR_FENCE), 'M1 child HOME must be inside the active fence');
+assert.equal(process.env.BOTMUX_FENCED_RUN, '1', 'RETENTION child requires repository fenced-run');
+assert.equal(process.env.BOTMUX_NO_CLAIM, '1', 'RETENTION child requires no-claim');
+assert(isInsideDir(process.env.HOME, process.env.__TEST_DATA_DIR_FENCE), 'RETENTION child HOME must be inside the active fence');
 assert(isInsideDir(process.env.SESSION_DATA_DIR, process.env.__TEST_DATA_DIR_FENCE));
 assert(isInsideDir(process.env.TMPDIR, process.env.__TEST_DATA_DIR_FENCE));
 
@@ -28,8 +28,8 @@ const { config } = await import('../../src/config.js');
 const { prepareExecutionCapacityRequest, readExecutionCapacityPreparation } = await import('../../src/workflows/v3/execution-capacity-preparation.js');
 const { readWorkerProcessStart } = await import('../../src/core/session-worker-identity.js');
 
-const APP = 'm1_private_retention_receiver';
-const BOOT = 'm1-owned-component-boot';
+const APP = 'retention_private_retention_receiver';
+const BOOT = 'retention-owned-component-boot';
 const ROUNDS = 300;
 const WINDOW = 128;
 const GEN = 77;
@@ -46,8 +46,8 @@ const state = () => store.readExecutionCapacityState(APP)!;
 const record = (id: string) => state().records[id];
 const held = () => Object.values(state().records).filter(row => row.token !== undefined).length;
 const idsOf = (inputs: CapacityRequest[]) => inputs.map(input => input.id);
-function row(label: string, creator = 'ou_m1_target'): Session {
-  const value = store.createSession(`oc_m1_${label}`, `om_m1_${label}`, label, 'group', 'thread');
+function row(label: string, creator = 'ou_retention_target'): Session {
+  const value = store.createSession(`oc_retention_${label}`, `om_retention_${label}`, label, 'group', 'thread');
   value.larkAppId = APP;
   value.creatorOpenId = creator;
   store.updateSession(value);
@@ -56,8 +56,8 @@ function row(label: string, creator = 'ou_m1_target'): Session {
 function input(id: string, attempt?: number): CapacityRequest {
   return {
     id, kind: 'input', turnId: `turn:${id}`, dispatchAttempt: attempt, state: 'prepared', admittedAt: 1000,
-    payload: { content: `original:${id}`, codexAppInput: { text: `attachment:${id}`, localImages: [{ path: `/fixture/m1/${id}.png` }] } },
-    replyContext: { target: { mode: 'thread', rootMessageId: `om_reply_${id}` }, requesterOpenId: 'ou_m1_actor' },
+    payload: { content: `original:${id}`, codexAppInput: { text: `attachment:${id}`, localImages: [{ path: `/fixture/retention/${id}.png` }] } },
+    replyContext: { target: { mode: 'thread', rootMessageId: `om_reply_${id}` }, requesterOpenId: 'ou_retention_actor' },
     inputOptions: { atMostOnce: true, durablePrimaryInbox: true },
   };
 }
@@ -97,7 +97,7 @@ function sameAfterNoop(sessionId: string, act: () => unknown) {
 function snapshotQueries() { return cap.queryExecutionCapacity(APP, 5000); }
 
 function guards() {
-  const unknown = row('original_unknown', 'ou_m1_guard_unknown');
+  const unknown = row('original_unknown', 'ou_retention_guard_unknown');
   const unknownBody = input('ORIGINAL_UNKNOWN', 9);
   const grant = dispatch(unknown.sessionId, unknownBody);
   cross(unknown.sessionId, grant.token, unknownBody);
@@ -113,7 +113,7 @@ function guards() {
   }
   cap.reconcileExecutionCapacity(APP, unknown.sessionId, 'unknown', BOOT, grant.token);
   assert.equal(cap.observeExecutionCapacityScreen(APP, unknown.sessionId, GEN, 'idle', 2), false);
-  const background = row('original_background', 'ou_m1_guard_background');
+  const background = row('original_background', 'ou_retention_guard_background');
   const backgroundBody = input('ORIGINAL_MAIN_DONE_BACKGROUND_UNCONFIRMED', 17);
   const backgroundGrant = dispatch(background.sessionId, backgroundBody);
   cross(background.sessionId, backgroundGrant.token, backgroundBody);
@@ -167,10 +167,10 @@ function realSql() {
   } finally { db.close(); }
 }
 function genuineSubject(label: string) {
-  const binding = { runId: `m1-component-${label}`, attemptId: 'work#001/attempts/001',
-    attemptDir: join(config.session.dataDir, 'runs', `m1-component-${label}`, 'work#001', 'attempts', '001') };
+  const binding = { runId: `retention-component-${label}`, attemptId: 'work#001/attempts/001',
+    attemptDir: join(config.session.dataDir, 'runs', `retention-component-${label}`, 'work#001', 'attempts', '001') };
   const prepared = prepareExecutionCapacityRequest({ receiverBot: APP, ...binding,
-    input: `original component input ${label}`, snapshot: { componentFixture: label, attachmentRef: '/fixture/m1/original.png' } });
+    input: `original component input ${label}`, snapshot: { componentFixture: label, attachmentRef: '/fixture/retention/original.png' } });
   assert.deepEqual(readExecutionCapacityPreparation(binding), prepared);
   assert.equal(store.getOwnedSession(prepared.subject.subjectId), undefined);
   return { binding, prepared, subject: prepared.subject };
@@ -187,7 +187,7 @@ function historyBurst(route: string) {
   const target = v3 ? undefined : row(`history_${route}`);
   const sessionId = v3?.subject.subjectId ?? target!.sessionId;
   const p = policy(route === 'reject' || route === 'cancel' ? 2 : 3);
-  const expectedIds = Array.from({ length: ROUNDS }, (_, index) => `M1_${route}_${index}`);
+  const expectedIds = Array.from({ length: ROUNDS }, (_, index) => `RETENTION_${route}_${index}`);
   let lastToken: string | undefined;
   for (const [index, id] of expectedIds.entries()) {
     const body = { ...input(id), ...(v3 ? { kind: 'v3_attempt' as const, snapshot: { burstIndex: index, durablePreparationSubject: sessionId } } : {}) };
@@ -214,7 +214,7 @@ function historyBurst(route: string) {
       } else if (route === 'teardown') {
         cross(sessionId, grant.token, body, index + 1);
         if (lastToken) sameAfterNoop(sessionId, () => assert.equal(cap.releaseExecutionCapacityAfterTeardown(APP, sessionId, index + 1, lastToken), false));
-        // R2 now requires the exact receipt for this component-level stop.
+        // The exact receipt is required for this component-level stop.
         // This does not claim the fixture stopped its own native process.
         const stopReceipt = cap.executionCapacityRecoveryReceipt(record(sessionId), store.getOwnedSession(sessionId));
         assert.equal(cap.releaseExecutionCapacityAfterTeardown(APP, sessionId, index + 1, grant.token, stopReceipt), true);
@@ -332,13 +332,13 @@ function noticeBurst(kind: 'sent' | 'suppressed', retained?: 'unknown' | 'pendin
   }
   const uuids: string[] = [];
   for (let i = 0; i < ROUNDS; i++) {
-    const body = input(`M1_${kind}_NOTICE_${i}`);
+    const body = input(`RETENTION_${kind}_NOTICE_${i}`);
     assert.equal(admit(target.sessionId, body, p).kind, 'waiting');
     const notice = cap.claimExecutionCapacityQueueNotice(APP, target.sessionId);
     assert(notice);
     uuids.push(notice.uuid);
     sameAfterNoop(target.sessionId, () => assert.equal(cap.claimExecutionCapacityQueueNotice(APP, target.sessionId), undefined));
-    cap.finishExecutionCapacityQueueNotice(APP, target.sessionId, notice.uuid, kind === 'sent' ? `om_m1_sent_${i}` : '');
+    cap.finishExecutionCapacityQueueNotice(APP, target.sessionId, notice.uuid, kind === 'sent' ? `om_retention_sent_${i}` : '');
     assert.equal(record(target.sessionId).queueNotice?.state, kind);
     sameAfterNoop(target.sessionId, () => cap.finishExecutionCapacityQueueNotice(APP, target.sessionId, notice.uuid, 'om_duplicate_must_not_replace'));
     cap.cancelWaitingExecutionCapacity(APP, target.sessionId);
@@ -359,8 +359,8 @@ function noticeBurst(kind: 'sent' | 'suppressed', retained?: 'unknown' | 'pendin
     // Evidence-only: capture actual post-300-round production state BEFORE a
     // preservation assertion can fail. This does not supply/mutate any receipt;
     // an independent read-only SQLite connection must first match the live store.
-    if (process.env.M1_RETENTION_EVIDENCE_DIR) {
-      console.log('M1_RETENTION_POST_300 ' + JSON.stringify({ selection: process.argv[2],
+    if (process.env.RETENTION_EVIDENCE_DIR) {
+      console.log('RETENTION_POST_300 ' + JSON.stringify({ selection: process.argv[2],
         stage: 'post-300-real-api-rounds', roundsExecuted: uuids.length,
         distinctResolvedUUIDs: new Set(uuids).size, window: WINDOW,
         originalNotice: original, target: beforeAck,
@@ -409,7 +409,7 @@ function emptyBurst() {
   const target = row('empty_ordinary');
   const expectedIds: string[] = [];
   for (let i = 0; i < ROUNDS; i++) {
-    const body = { ...input(`M1_empty_${i}`), payload: { content: '' } };
+    const body = { ...input(`RETENTION_empty_${i}`), payload: { content: '' } };
     const grant = dispatch(target.sessionId, body);
     cross(target.sessionId, grant.token, body);
     assert.equal(cap.observeExecutionCapacityScreen(APP, target.sessionId, GEN, 'idle', 0), true);
@@ -438,7 +438,7 @@ function mixedOrdinaryBurst() {
   const queryBefore = snapshotQueries();
   const expectedIds: string[] = [];
   for (let i = 0; i < ROUNDS; i++) {
-    const body = input(`M1_same_record_complete_${i}`);
+    const body = input(`RETENTION_same_record_complete_${i}`);
     assert.equal(dispatch(target.sessionId, body).token, initial.token);
     cap.markExecutionCapacityDispatch(APP, target.sessionId, initial.token, body.id, GEN, workerIdentity);
     assert.equal(cap.settleExecutionCapacityTurn(APP, target.sessionId, body.turnId, GEN), true);
@@ -538,7 +538,7 @@ async function v3UnsettledControl(mode: 'unknown' | 'finalize-pending') {
   let drainStatus: 'unknown' | 'closed' = mode === 'unknown' ? 'unknown' : 'closed';
   let failFinalize = mode === 'finalize-pending';
   let finalizeAttempts = 0, providerFinalized = 0, callerFinalized = 0;
-  const acquisition = { auditKind: 'attemptLease' as const, hostToken: { fixture: 'm1-external-lease', ...genuine.binding } };
+  const acquisition = { auditKind: 'attemptLease' as const, hostToken: { fixture: 'retention-external-lease', ...genuine.binding } };
   const provider: AttemptLeaseProvider = {
     acquire: () => acquisition, lookup: () => ({ status: 'present', acquisition }), closeBeforeExecution() {}, cleanupSettled() {},
     drainExternallyOwned: () => drainStatus === 'unknown' ? { status: 'unknown' } : { status: 'closed', finalizeAfterProof() {
@@ -613,8 +613,8 @@ try {
   else if (selection === 'v3-unknown' || selection === 'v3-finalize-pending') result = await v3UnsettledControl(selection === 'v3-unknown' ? 'unknown' : 'finalize-pending');
   else if (['reject', 'cancel', 'startfail', 'teardown', 'v3-complete', 'v3-fail', 'ordinary', 'screen', 'guard-only'].includes(selection)) {
     result = historyBurst(selection === 'guard-only' ? 'cancel' : selection);
-  } else throw new Error(`unknown M1 fixture selection ${selection}`);
-  console.log('M1_RETENTION_RESULT ' + JSON.stringify({ selection, pid: process.pid, execPath: process.execPath,
+  } else throw new Error(`unknown RETENTION fixture selection ${selection}`);
+  console.log('RETENTION_RESULT ' + JSON.stringify({ selection, pid: process.pid, execPath: process.execPath,
     runtimeVersion: typeof (globalThis as any).Bun === 'undefined' ? process.version : (globalThis as any).Bun.version,
     home: process.env.HOME, dataDir: process.env.SESSION_DATA_DIR, result }));
 } finally {

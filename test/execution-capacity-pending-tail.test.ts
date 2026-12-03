@@ -19,7 +19,7 @@ import {
   type CapacityRequest,
 } from '../src/services/execution-capacity.js';
 
-const APP = 'capacity_review_tail';
+const APP = 'capacity_pending_tail';
 const policy = resolveExecutionConcurrencyPolicy(undefined, { enabled: true, defaultPerInitiator: 1, totalPerBot: 1 });
 const request = (id: string, kind: CapacityRequest['kind']): CapacityRequest => ({
   id, kind, turnId: id, payload: { content: id }, state: 'prepared', admittedAt: Date.now(),
@@ -29,7 +29,7 @@ function session(index: number) {
   row.larkAppId = APP; row.creatorOpenId = 'ou_tail_creator'; store.updateSession(row); return row;
 }
 beforeEach(() => {
-  dataDir = mkdtempSync(join(tmpdir(), 'capacity-review-tail-'));
+  dataDir = mkdtempSync(join(tmpdir(), 'capacity-pending-tail-'));
   registerBot({ larkAppId: APP, larkAppSecret: '', apiOnly: true, cliId: 'codex',
     executionConcurrency: { enabled: true, defaultPerInitiator: 1, totalPerBot: 1 } });
   store.init(APP);
@@ -40,11 +40,11 @@ it('keeps the original execution receipt through a durably accepted pending tail
   const row = session(1);
   const head = request('head-native-turn', 'fork');
   const tail = request('tail-native-turn', 'input');
-  const first = admitExecutionCapacity({ botId: APP, sessionId: row.sessionId, request: head, policy, bootId: 'review-tail-boot' });
+  const first = admitExecutionCapacity({ botId: APP, sessionId: row.sessionId, request: head, policy, bootId: 'pending-tail-boot' });
   expect(first.kind).toBe('dispatch');
   if (first.kind !== 'dispatch') throw new Error('head not admitted');
   const token = first.token;
-  expect(admitExecutionCapacity({ botId: APP, sessionId: row.sessionId, request: tail, policy, bootId: 'review-tail-boot' })).toEqual({ kind: 'waiting' });
+  expect(admitExecutionCapacity({ botId: APP, sessionId: row.sessionId, request: tail, policy, bootId: 'pending-tail-boot' })).toEqual({ kind: 'waiting' });
   markExecutionCapacitySpawn(APP, row.sessionId, token, 1, first.ownerEpoch);
   markExecutionCapacityDispatch(APP, row.sessionId, token, head.id, 1, { ownerEpoch: first.ownerEpoch });
   observeExecutionCapacityInput(APP, row.sessionId, head.turnId, 1, undefined, first.ownerEpoch);
@@ -57,9 +57,9 @@ it('keeps the original execution receipt through a durably accepted pending tail
   expect(observeExecutionCapacityScreen(APP, row.sessionId, 1, 'idle', 0, { ownerEpoch: first.ownerEpoch })).toBe(false);
   expect(store.readExecutionCapacityState(APP)!.records[row.sessionId].token).toBe(token);
   const peer = session(2);
-  expect(admitExecutionCapacity({ botId: APP, sessionId: peer.sessionId, request: request('peer', 'fork'), policy, bootId: 'review-tail-boot' })).toEqual({ kind: 'waiting' });
+  expect(admitExecutionCapacity({ botId: APP, sessionId: peer.sessionId, request: request('peer', 'fork'), policy, bootId: 'pending-tail-boot' })).toEqual({ kind: 'waiting' });
   const nowDisabled = resolveExecutionConcurrencyPolicy(undefined, { enabled: true, defaultPerInitiator: 0, totalPerBot: 0 });
-  const selected = dequeueExecutionCapacity({ botId: APP, policy: nowDisabled, bootId: 'review-tail-boot', now: Date.now(),
+  const selected = dequeueExecutionCapacity({ botId: APP, policy: nowDisabled, bootId: 'pending-tail-boot', now: Date.now(),
     registered: () => true, allowed: () => true, canSendFollowup: id => id === row.sessionId });
   expect(selected).toMatchObject({ sessionId: row.sessionId, token, ownerEpoch: first.ownerEpoch, request: tail });
   if (!selected) throw new Error('accepted tail lost its original receipt');

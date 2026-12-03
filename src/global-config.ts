@@ -1107,11 +1107,14 @@ let warnedOnce = false;
  *  preserve unknown keys round-trip — see `mergeGlobalConfig`. */
 function readRawConfig(strict = false): Record<string, unknown> {
   const path = globalConfigPath();
-  if (!existsSync(path)) return {};
   try {
     const parsed = JSON.parse(readFileSync(path, 'utf-8'));
     return parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : {};
   } catch (err: any) {
+    // Only an actual ENOENT denotes a missing first-run config. existsSync can
+    // also be false when an existing path cannot be traversed; strict callers
+    // must not mistake that EACCES/EPERM failure for an empty document.
+    if (err?.code === 'ENOENT') return {};
     if (strict) throw Object.assign(new Error(`[botmux] Failed to read ${path}: ${err?.message ?? err}`, { cause: err }), { code: err?.code });
     // Under the file sandbox config.json is intentionally NOT exposed (it can
     // hold voice TTS credentials); EPERM/EACCES here is EXPECTED, not a parse
@@ -1125,23 +1128,36 @@ function readRawConfig(strict = false): Record<string, unknown> {
   }
 }
 
+type DisplayGlobalConfig = Pick<GlobalConfig, 'lang' | 'dashboard' | 'multiTopic' | 'repoPickerMode' | 'worktreeRoot'>;
+let displayReadCache: { path: string; value: DisplayGlobalConfig; at: number } | null = null;
+
 /** Per-call display/convenience projection only. Never use for admission,
  * startup, actions or config writes; those retain the R5 strict reader below.
- * This path cannot publish capacity or seed any strict last-valid/TTL cache. */
-export function readGlobalConfigBestEffort(): Pick<GlobalConfig, 'lang' | 'dashboard' | 'multiTopic' | 'repoPickerMode' | 'worktreeRoot'> {
+ * Its independent short TTL also bounds reads/warnings for a malformed file;
+ * it cannot publish capacity or seed/replace either strict cache. */
+export function readGlobalConfigBestEffort(): DisplayGlobalConfig {
+  let path: string | undefined;
   try {
+    path = globalConfigPath();
+    if (displayReadCache?.path === path && Date.now() - displayReadCache.at < READ_CACHE_TTL_MS) {
+      return structuredClone(displayReadCache.value);
+    }
     const raw = readRawConfig(true);
-    const out: Pick<GlobalConfig, 'lang' | 'dashboard' | 'multiTopic' | 'repoPickerMode' | 'worktreeRoot'> = {};
+    const out: DisplayGlobalConfig = {};
     if (isLocale(raw.lang)) out.lang = raw.lang;
     const dashboard = readDashboard(raw.dashboard); if (dashboard) out.dashboard = dashboard;
     const multiTopic = readMultiTopic(raw.multiTopic); if (multiTopic) out.multiTopic = multiTopic;
     const repoPickerMode = readRepoPickerMode(raw.repoPickerMode); if (repoPickerMode) out.repoPickerMode = repoPickerMode;
     const worktreeRoot = normalizeWorktreeRoot(raw.worktreeRoot); if (worktreeRoot) out.worktreeRoot = worktreeRoot;
+    displayReadCache = { path, value: structuredClone(out), at: Date.now() };
     return out;
   } catch (error) {
     const failure = error as { cause?: unknown; code?: unknown };
     const kind = failure.cause instanceof SyntaxError ? 'invalid JSON' : String(failure.code ?? 'read error');
     console.warn(`[botmux] Convenience config read failed (${kind}); UI locale unavailable, using defaults for this call.`);
+    // Cache the local failure projection too, otherwise a corrupt hot config
+    // causes synchronous disk IO and the same warning on every rendered card.
+    if (path !== undefined) displayReadCache = { path, value: {}, at: Date.now() };
     return {};
   }
 }
@@ -1326,7 +1342,6 @@ export function readGlobalConfig(opts: { fresh?: boolean; strict?: boolean } = {
     }
     throw error;
   }
-  lastConfiguredProtectedMcpEnvKeys = protectedMcpConfiguredEnvKeys(raw.protectedMcpCapabilities);
   let out: GlobalConfig;
   try {
     out = normalizeGlobalConfig(raw);
@@ -1342,6 +1357,9 @@ export function readGlobalConfig(opts: { fresh?: boolean; strict?: boolean } = {
     }
     throw error;
   }
+  // Commit this side channel with the accepted candidate, never with a raw
+  // revision whose capacity (or any later projection field) was rejected.
+  lastConfiguredProtectedMcpEnvKeys = protectedMcpConfiguredEnvKeys(raw.protectedMcpCapabilities);
   lastValidGlobalConfig.set(path, structuredClone(out));
   readCache = { path, value: out, at: Date.now() };
   return out;
@@ -1354,6 +1372,7 @@ export function readGlobalConfig(opts: { fresh?: boolean; strict?: boolean } = {
  *  dashboard URL reflects the new value without waiting out the TTL. */
 export function invalidateGlobalConfigCache(): void {
   readCache = null;
+  displayReadCache = null;
   vcMeetingAgentLiveCache = null;
   terminalEffortLiveCache = null;
   taskRoutingLiveCache = null;
@@ -1674,6 +1693,7 @@ export function mergeGlobalConfig(patch: Partial<Record<keyof GlobalConfig, Glob
   // Same-process read-after-write must see the new value immediately
   // (e.g. dashboard PUT /api/settings responds with the resolved config).
   readCache = null;
+  displayReadCache = null;
   vcMeetingAgentLiveCache = null;
   terminalEffortLiveCache = null;
   taskRoutingLiveCache = null;

@@ -16,7 +16,7 @@ const args = JSON.parse(process.argv[2]);
 if (args.mode === 'hold') {
   if (!process.send) throw new Error('owned hold requires IPC');
   process.on('message', () => {});
-  process.send({ type: 'r2-postfence-alive', pid: process.pid, procStart: readWorkerProcessStart(process.pid) });
+  process.send({ type: 'capacity-postfence-alive', pid: process.pid, procStart: readWorkerProcessStart(process.pid) });
 } else {
   store.init(args.botId);
   const file = realpathSync(join(store.sessionStoreSqliteDir(args.botId, config.session.dataDir), 'sessions.db'));
@@ -29,7 +29,7 @@ if (args.mode === 'hold') {
   } else if (args.mode === 'advance') {
     if (args.field === 'sessionBackend') {
       const row = store.getOwnedSession(args.sessionId)!;
-      row.persistentBackendTarget = { ...row.persistentBackendTarget!, socketName: 'r2-new-backend-socket' } as any;
+      row.persistentBackendTarget = { ...row.persistentBackendTarget!, socketName: 'recovery-new-backend-socket' } as any;
       store.updateSession(row);
     } else {
       // Change one semantic field only. The production central writer also
@@ -50,7 +50,7 @@ if (args.mode === 'hold') {
           case 'generation': record.workerGeneration = args.value; break;
           case 'pid': record.workerPid = args.value; break;
           case 'procStart': record.workerProcStart = args.value; break;
-          case 'backendKey': record.recoveryFence = { ...record.recoveryFence!, backendKey: 'r2-new-external-target' }; break;
+          case 'backendKey': record.recoveryFence = { ...record.recoveryFence!, backendKey: 'recovery-new-external-target' }; break;
           case 'spawnIntent': record.spawnAttempted = true; break;
           default: throw new Error('unknown one-field production-store advance');
         }
@@ -75,7 +75,7 @@ if (args.mode === 'hold') {
   // The acknowledgement comes from a fresh read after the actual API returned.
   const after = read(), row = store.getOwnedSession(args.sessionId);
   const stat = statSync(file);
-  console.log('R2_POSTFENCE_COMMITTED ' + JSON.stringify({ pid: process.pid, execPath: process.execPath,
+  console.log('CAPACITY_POSTFENCE_COMMITTED ' + JSON.stringify({ pid: process.pid, execPath: process.execPath,
     node: process.version, file, dev: stat.dev, ino: stat.ino, mode: args.mode, field: args.field,
     operation: args.operation, before, after, row, result: result ?? null, error: error ?? null }));
 }

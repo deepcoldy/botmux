@@ -20,7 +20,7 @@ import { makeManualCliRunEnvelope, artifactRef, publishRunEnvelopeOnce } from '.
 import { serializeFrozenBotSnapshots } from '../src/workflows/v3/bot-resolve.js';
 import { createBotmuxExecutionCapacityPort } from '../src/workflows/v3/botmux-execution-capacity.js';
 import type { AttemptLeaseProvider, ExecutionCapacityPreparation } from '../src/workflows/v3/runtime-host-contract.js';
-const APP = 'capacity_review_schema'; const SOURCE = 'capacity_review_source'; const SECRET = 'owned-schema-fixture';
+const APP = 'capacity_preparation_schema'; const SOURCE = 'capacity_preparation_source'; const SECRET = 'owned-schema-fixture';
 let baseDir: string; let boot: string; let server: IpcServerHandle | undefined; let db: DatabaseSyncLike;
 const acquire = vi.fn(() => ({ auditKind: 'attemptLease' as const, hostToken: { schema: 'original-external-provider' } }));
 const provider: AttemptLeaseProvider = { acquire, lookup: () => ({ status: 'absent' }), closeBeforeExecution() {},
@@ -53,7 +53,7 @@ async function signed(operation: string, body: unknown) {
   return { status: response.status, body: JSON.parse(raw) };
 }
 beforeEach(() => {
-  dataDir = mkdtempSync(join(tmpdir(), 'capacity-review-schema-')); baseDir = join(dataDir, 'runs'); boot = generateWorkflowDaemonBootInstanceId();
+  dataDir = mkdtempSync(join(tmpdir(), 'capacity-preparation-schema-')); baseDir = join(dataDir, 'runs'); boot = generateWorkflowDaemonBootInstanceId();
   registerBot({ larkAppId: APP, larkAppSecret: '', apiOnly: true, cliId: 'claude-code', executionConcurrency: { enabled: true, totalPerBot: 2, defaultPerInitiator: 2 } });
   store.init(APP); ordinary();
   db = openDatabaseSyncOrThrow(join(dataDir, 'session-stores', APP, 'sessions.db'), { readOnly: true });

@@ -53,6 +53,8 @@ import { PromptCacheEditor } from './prompt-cache-editor.js';
 import { normalizeLauncherCommand, supportsLocalLauncher } from '../../core/cli-launcher-command.js';
 import { resolvePromptCachePolicy, type PromptCacheConfig } from '../../services/prompt-cache-policy.js';
 import { ProviderRecoveryEditor } from './provider-recovery-editor.js';
+import { ExecutionConcurrencyEditor } from './execution-concurrency-editor.js';
+import type { ExecutionConcurrencyConfig } from '../../core/execution-capacity-policy.js';
 import type { ProviderRecoveryConfig } from '../../services/provider-recovery-policy.js';
 import {
   capabilitiesOf,
@@ -74,6 +76,7 @@ import {
   fetchCardBrandLabelEnabled,
   fetchGlobalPromptCache,
   fetchGlobalProviderRecovery,
+  fetchGlobalExecutionConcurrency,
   fetchDetectedModels,
   liveCodexReasoningEfforts,
   fetchDshProfiles,
@@ -1653,6 +1656,7 @@ export function BotDefaultsCard(props: {
               <CrossBotSection bot={bot} putCardPref={putCardPref} />
             </section>
             <section className="bd-tile" id={botDefaultsSectionDomId('session-cap')}><SessionCapSection bot={bot} patchBot={patchBot} /></section>
+            <section className="bd-tile" id={botDefaultsSectionDomId('execution-concurrency')}><ExecutionConcurrencySection bot={bot} patchBot={patchBot} /></section>
             {/* 原生归档只作用于自有本地 Codex 会话（ownedLocalCodex）；其它 CLI 只在留有显式覆盖时显示，以便清除。 */}
             {codexArchiveSectionVisible(bot) ? (
               <section className="bd-tile" id={botDefaultsSectionDomId('codex-archive')}><CodexArchiveSection bot={bot} patchBot={patchBot} /></section>
@@ -10863,6 +10867,43 @@ function PromptCacheSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) 
         onSave={save}
       />
       <StatusSpan status={status} attr={{ 'data-prompt-cache-status': '' }} />
+    </section>
+  );
+}
+
+function ExecutionConcurrencySection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
+  const tr = useT();
+  const [globalValue, setGlobalValue] = useState<ExecutionConcurrencyConfig | null>(null);
+  const [status, setStatus] = useState<StatusMessage>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    void fetchGlobalExecutionConcurrency().then(value => { if (alive) setGlobalValue(value); });
+    return () => { alive = false; };
+  }, []);
+
+  async function save(value: ExecutionConcurrencyConfig | null): Promise<void> {
+    await saveBotField({
+      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(providerBotKey(props.bot))}/execution-concurrency`, { executionConcurrency: value }),
+      setStatus,
+      setBusy,
+      saved: tr('botDefaults.cardPrefSaved'),
+      onSaved: body => {
+        const next = body.executionConcurrency && typeof body.executionConcurrency === 'object'
+          ? body.executionConcurrency as ExecutionConcurrencyConfig : null;
+        props.patchBot(providerBotKey(props.bot), { executionConcurrency: next });
+      },
+    });
+  }
+
+  return (
+    <section className="bd-section">
+      <h3 className="bd-section-title">{tr('botDefaults.sectionExecutionConcurrency')}</h3>
+      <small className="bd-section-note">{tr('botDefaults.executionConcurrencyNote')}</small>
+      <ExecutionConcurrencyEditor scope="bot" value={props.bot.executionConcurrency ?? null}
+        globalValue={globalValue} disabled={busy} onSave={save} />
+      <StatusSpan status={status} attr={{ 'data-execution-concurrency-status': '' }} />
     </section>
   );
 }

@@ -35,8 +35,8 @@ import {
   __testOnly_executionCapacityRuntimeMetadata,
 } from '../src/core/worker-pool.js';
 
-const APP = 'r3_independent_native_wire';
-const OUT = process.env.R3_R4_EVIDENCE;
+const APP = 'native_caller_wire';
+const OUT = process.env.NATIVE_CALLER_EVIDENCE;
 const sessions = new Map<string, DaemonSession>();
 interface ExternalWorker extends ChildProcess { messages: any[]; bootstrap?: SessionContractBootstrap }
 const children: ExternalWorker[] = [];
@@ -69,15 +69,15 @@ function fakeWorker(): ExternalWorker {
   return w;
 }
 function make(label: string, adopt: boolean): DaemonSession {
-  const row = store.createSession(`oc_r3_${label}`, `om_r3_${label}`, label, 'group', 'thread');
-  row.larkAppId = APP; row.creatorOpenId = 'ou_r3_immutable_creator';
-  row.ownerOpenId = 'ou_r3_distinct_owner'; row.lastCallerOpenId = 'ou_r3_unrelated_last_caller';
+  const row = store.createSession(`oc_native-caller_${label}`, `om_native-caller_${label}`, label, 'group', 'thread');
+  row.larkAppId = APP; row.creatorOpenId = 'ou_native-caller_immutable_creator';
+  row.ownerOpenId = 'ou_native-caller_distinct_owner'; row.lastCallerOpenId = 'ou_native-caller_unrelated_last_caller';
   const ds = { session: row, larkAppId: APP, chatId: row.chatId, chatType: 'group', scope: 'thread',
     worker: null, workerPort: null, workerToken: null, hasHistory: adopt,
     lastScreenStatus: 'idle', spawnedAt: Date.now(), lastMessageAt: Date.now() } as DaemonSession;
   if (adopt) {
-    ds.adoptedFrom = { source: 'tmux', cliId: 'codex', tmuxTarget: `r3-private:${label}`,
-      cwd: dataDir, sessionId: `native-r3-${label}` } as any;
+    ds.adoptedFrom = { source: 'tmux', cliId: 'codex', tmuxTarget: `native-caller-private:${label}`,
+      cwd: dataDir, sessionId: `native-native-caller-${label}` } as any;
     row.adoptedFrom = ds.adoptedFrom;
   }
   store.updateSession(row); sessions.set(activeSessionKey(ds), ds); return ds;
@@ -86,15 +86,15 @@ function attachPool() {
   setActiveSessionsRegistry(sessions);
   initWorkerPool({ larkAppId: APP, getSessionWorkingDir: () => dataDir,
     getActiveCount: () => [...sessions.values()].filter(ds => ds.worker).length,
-    closeSession: () => {}, sessionReply: async () => 'om_r3_queue_notice' });
+    closeSession: () => {}, sessionReply: async () => 'om_native-caller_queue_notice' });
 }
 beforeEach(() => {
   vi.useFakeTimers(); vi.setSystemTime(1000000);
-  dataDir = mkdtempSync(join(tmpdir(), 'r3-native-wire-'));
+  dataDir = mkdtempSync(join(tmpdir(), 'native-caller-wire-'));
   sessions.clear(); children.splice(0); __testOnly_resetLarkGate();
   external.spawned.mockReset().mockImplementation(fakeWorker);
   external.reply.mockReset().mockImplementation((request: any) => Promise.resolve({ code: 0,
-    data: { message_id: `om_r3_aux_${request.data.uuid}` } }));
+    data: { message_id: `om_native-caller_aux_${request.data.uuid}` } }));
   external.create.mockReset().mockRejectedValue(new Error('unexpected external create'));
   originalConfigEnv = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
   const path = join(dataDir, 'fixture-global.json');
@@ -123,9 +123,9 @@ async function scenario(kind: 'fork' | 'adopt', mode: 'allowed' | 'revoked' | 'r
   const canonicalOnly = mode.startsWith('canonical-');
   const revoked = mode === 'revoked' || mode === 'revoked-legacy' || mode === 'canonical-revoked';
   const adopt = kind === 'adopt', owner = make(`owner-${kind}-${mode}`, adopt), waiting = make(`waiting-${kind}-${mode}`, adopt);
-  const caller = { requestLarkAppId: APP, requestUserOpenId: 'ou_r3_revocable_action_caller', senderType: 'user' as const };
-  const turnId = `r3-${kind}-${mode}`;
-  const input = `exact-r3-${kind}-${mode}-input`;
+  const caller = { requestLarkAppId: APP, requestUserOpenId: 'ou_native-caller_revocable_action_caller', senderType: 'user' as const };
+  const turnId = `native-caller-${kind}-${mode}`;
+  const input = `exact-native-caller-${kind}-${mode}-input`;
   expect(caller.requestUserOpenId).not.toBe(waiting.session.creatorOpenId);
   if (adopt) {
     expect(forkAdoptWorker(owner, { prompt: '', turnId: `${turnId}-holding` })).toBe('accepted');
@@ -171,7 +171,7 @@ async function scenario(kind: 'fork' | 'adopt', mode: 'allowed' | 'revoked' | 'r
   const worker = waiting.worker as ExternalWorker | null;
   if (worker) { worker.emit('message', { type: 'worker_ipc_ready' }); await microtasks(); }
   const init = worker?.messages.find(message => message.type === 'init');
-  const label = `R3-${canonicalOnly ? 'CANONICAL' : 'WIRE'}-${kind.toUpperCase()}-${mode}`;
+  const label = `NATIVE-CALLER-${canonicalOnly ? 'CANONICAL' : 'WIRE'}-${kind.toUpperCase()}-${mode}`;
   save(label, { kind, mode, revoked, canonicalOnly, caller, creator: waiting.session.creatorOpenId,
     owner: waiting.session.ownerOpenId, lastCaller: waiting.session.lastCallerOpenId,
     queued, queuedInputHash: digest(queued.pending), after, spawned: external.spawned.mock.calls.length,
@@ -195,11 +195,11 @@ async function scenario(kind: 'fork' | 'adopt', mode: 'allowed' | 'revoked' | 'r
   }
 }
 
-describe('independent R3 real SQL and native init boundary', () => {
+describe('native caller permission at the real SQL and native init boundary', () => {
   for (const kind of ['fork', 'adopt'] as const) {
     for (const mode of ['allowed', 'revoked', 'revoked-legacy'] as const)
-      it(`R3-WIRE-${kind.toUpperCase()}-${mode}: caller permission remains distinct from immutable creator`, () => scenario(kind, mode));
+      it(`NATIVE-CALLER-WIRE-${kind.toUpperCase()}-${mode}: caller permission remains distinct from immutable creator`, () => scenario(kind, mode));
     for (const mode of ['canonical-allowed', 'canonical-revoked'] as const)
-      it(`R3-CANONICAL-${kind.toUpperCase()}-${mode}: reopened canonical-only caller survives launch-map loss through native init`, () => scenario(kind, mode));
+      it(`NATIVE-CALLER-CANONICAL-${kind.toUpperCase()}-${mode}: reopened canonical-only caller survives launch-map loss through native init`, () => scenario(kind, mode));
   }
 });

@@ -5,12 +5,12 @@ import { tmpdir } from 'node:os';
 import { describe, it, expect } from 'vitest';
 import { spawnTsScript } from './helpers/ts-runner.js';
 
-const OUT = process.env.P4_SETTLEMENT_EVIDENCE ?? mkdtempSync(join(tmpdir(), 'p4-settlement-evidence-'));
-function fixture(name: string) { const dataDir = mkdtempSync(join(tmpdir(), `p4-${name}-`)); const out = join(OUT, name); mkdirSync(out, { recursive: true }); return { dataDir, out, trace: join(dataDir, 'native.ndjson') }; }
+const OUT = process.env.CAPACITY_SETTLEMENT_EVIDENCE ?? mkdtempSync(join(tmpdir(), 'capacity-settlement-evidence-'));
+function fixture(name: string) { const dataDir = mkdtempSync(join(tmpdir(), `settlement-${name}-`)); const out = join(OUT, name); mkdirSync(out, { recursive: true }); return { dataDir, out, trace: join(dataDir, 'native.ndjson') }; }
 async function stage(f: ReturnType<typeof fixture>, name: string, extra: object = {}) {
   const output = join(f.out, `${name}.json`), spec = join(f.out, `${name}-spec.json`);
   writeFileSync(spec, JSON.stringify({ stage: name, trace: f.trace, output, ...extra }));
-  const child = spawnTsScript(join(process.cwd(), 'test/p4-settlement-stage.ts'), [spec], { cwd: process.cwd(), env: { ...process.env, SESSION_DATA_DIR: f.dataDir }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawnTsScript(join(process.cwd(), 'test/execution-capacity-settlement-stage.ts'), [spec], { cwd: process.cwd(), env: { ...process.env, SESSION_DATA_DIR: f.dataDir }, stdio: ['ignore', 'pipe', 'pipe'] });
   let stdout = '', stderr = '';
   child.stdout?.on('data', data => { stdout += data.toString(); }); child.stderr?.on('data', data => { stderr += data.toString(); });
   const result = await new Promise<{ pid?: number; code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => { child.once('error', reject); child.once('close', (code, signal) => resolve({ pid: child.pid, code, signal })); });
@@ -21,12 +21,12 @@ async function stage(f: ReturnType<typeof fixture>, name: string, extra: object 
   for (const worker of value.children ?? value.faulted?.children ?? []) { expect(worker.exitCode).toBe(0); expect(worker.signalCode).toBeNull(); }
   return value;
 }
-function oldRow(value: any) { return Object.values(value.state.records).find((row: any) => row.subject?.runId === 'p4-original') as any; }
+function oldRow(value: any) { return Object.values(value.state.records).find((row: any) => row.subject?.runId === 'settlement-original') as any; }
 function pending(value: any) {
   const row = oldRow(value);
-  expect(value.intent, 'retry responsibility must be fsynced, not only an in-memory timer or wider rescan').toMatchObject({ version: 1, status: 'pending', binding: value.binding ?? { runId: 'p4-original', attemptId: 'work#001/attempts/001' }, grant: { receiverBot: 'p4_durable_settlement', subjectId: row.sessionId, requestId: row.inFlight[0]?.id ?? row.history[0]?.id, ownerEpoch: row.ownerEpoch }, leaseIdentity: row.leaseIdentity });
+  expect(value.intent, 'retry responsibility must be fsynced, not only an in-memory timer or wider rescan').toMatchObject({ version: 1, status: 'pending', binding: value.binding ?? { runId: 'settlement-original', attemptId: 'work#001/attempts/001' }, grant: { receiverBot: 'durable_settlement', subjectId: row.sessionId, requestId: row.inFlight[0]?.id ?? row.history[0]?.id, ownerEpoch: row.ownerEpoch }, leaseIdentity: row.leaseIdentity });
   expect(value.originalGrant, 'the original token must be independently observed before native init, not inferred from a released row').toMatchObject({
-    receiverBot: 'p4_durable_settlement', subjectId: row.sessionId, token: expect.any(String), ownerEpoch: row.ownerEpoch,
+    receiverBot: 'durable_settlement', subjectId: row.sessionId, token: expect.any(String), ownerEpoch: row.ownerEpoch,
   });
   expect(value.intent.grant).toEqual(value.originalGrant);
   expect(value.intent.terminalProof).toMatch(/^[a-f0-9]{64}$/);
@@ -35,10 +35,10 @@ function recovered(value: any) {
   expect(value.originalCalls).toBe(0); expect(value.held).toBe(0);
   expect(value.intent).toMatchObject({ status: 'finalized' });
   expect(oldRow(value).history).toHaveLength(1); expect(oldRow(value).terminalProof).toBe(value.intent.terminalProof);
-  expect(value.native.filter((event: any) => event.type === 'native_input' && event.attemptDir.includes('/p4-original/'))).toHaveLength(1);
+  expect(value.native.filter((event: any) => event.type === 'native_input' && event.attemptDir.includes('/settlement-original/'))).toHaveLength(1);
 }
 
-describe('P4 durable settlement responsibility across process owner exit', () => {
+describe('durable settlement responsibility across process owner exit', () => {
   for (const verdict of ['success', 'failed', 'blocked', 'cancelled']) it(`persists exact pending responsibility before failed SQLite release; durable ${verdict}`, async () => {
     const f = fixture(`verdict-${verdict}`); const seed = await stage(f, 'seed-sql', { verdict });
     expect(seed.outcome.runStatus).toBe(verdict === 'success' ? 'succeeded' : verdict);

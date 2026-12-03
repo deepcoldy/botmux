@@ -37,9 +37,9 @@ process.on('message', (message: any) => {
     }
     const outputDir = process.env.BOTMUX_GOAL_OUTPUT_DIR!;
     const content = JSON.stringify({ done: true }); writeFileSync(join(outputDir, 'result.json'), content);
-    const verdict = process.env.P4_VERDICT;
+    const verdict = process.env.SETTLEMENT_VERDICT;
     const manifest = verdict === 'failed' || verdict === 'blocked'
-      ? { schemaVersion: 1, status: 'fail', summary: 'private terminal failure', files: [], error: { code: 'P4_NATIVE_FAILURE', message: 'external worker failure', retryable: verdict === 'blocked' } }
+      ? { schemaVersion: 1, status: 'fail', summary: 'private terminal failure', files: [], error: { code: 'SETTLEMENT_NATIVE_FAILURE', message: 'external worker failure', retryable: verdict === 'blocked' } }
       : { schemaVersion: 1, status: 'ok', summary: 'private external worker result', files: [{ name: 'result', path: 'result.json', kind: 'json', bytes: Buffer.byteLength(content), sha256: createHash('sha256').update(content).digest('hex'), mime: 'application/json' }] };
     writeFileSync(process.env.BOTMUX_GOAL_MANIFEST_PATH!, JSON.stringify(manifest));
     // No native ACK: the independent native receipt remains UNKNOWN at sender.

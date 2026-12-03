@@ -1,4 +1,4 @@
-// Bounded process stages derived from the original prefix-runtime-stage probe.
+// Bounded process stages for durable settlement and prefix recovery.
 // Real facade, SQLite, journal, pool and worker-fence provider throughout.
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
@@ -22,12 +22,12 @@ import { spawnTsScript } from './helpers/ts-runner.js';
 
 type Spec = { stage: string; trace: string; output: string; verdict?: string; policy?: 'off' | 'zero'; prefix?: 'pending' | 'release' | 'finalize'; late?: boolean; corrupt?: 'token' | 'owner' | 'digest' | 'binding' };
 const spec = JSON.parse(fs.readFileSync(process.argv[2], 'utf8')) as Spec;
-const APP = 'p4_durable_settlement';
+const APP = 'durable_settlement';
 const register = (policy: 'off' | 'zero' | 'on' | undefined = spec.stage.startsWith('seed') ? undefined : spec.policy) => registerBot({ larkAppId: APP, larkAppSecret: '', apiOnly: true, cliId: 'claude-code', executionConcurrency: { enabled: policy !== 'off', totalPerBot: policy === 'zero' ? 0 : 1, defaultPerInitiator: 10 } });
 register(); store.init(APP);
 const baseDir = join(config.session.dataDir, 'runs'); fs.mkdirSync(baseDir, { recursive: true });
 const snapshot = () => ({ larkAppId: APP, cliId: 'claude-code' as const, workingDir: config.session.dataDir });
-const dag = validateDag({ runId: 'p4-original', nodes: [{ id: 'work', type: 'goal', goal: 'exact original native input' }] });
+const dag = validateDag({ runId: 'settlement-original', nodes: [{ id: 'work', type: 'goal', goal: 'exact original native input' }] });
 const binding = { runId: dag.runId, attemptId: 'work#001/attempts/001', attemptDir: join(baseDir, dag.runId, 'work#001/attempts/001') };
 const journal = join(baseDir, dag.runId, 'journal.ndjson');
 const settlementPath = join(binding.attemptDir, 'execution-capacity-settlement.json');
@@ -37,12 +37,12 @@ const intent = () => fs.existsSync(settlementPath) ? JSON.parse(fs.readFileSync(
 const rows = () => Object.values(store.readExecutionCapacityState(APP)?.records ?? {});
 const heldOriginal = () => rows().filter(row => row.subject?.runId === dag.runId && row.token).length;
 const fence = () => { try { return probeV3AttemptWorkerFence(binding.attemptDir, binding); } catch (error) { return { status: 'unknown', reason: String(error) }; } };
-const grantObservationPath = join(config.session.dataDir, 'p4-original-grant-observed.json');
+const grantObservationPath = join(config.session.dataDir, 'settlement-original-grant-observed.json');
 const originalGrant = () => fs.existsSync(grantObservationPath) ? JSON.parse(fs.readFileSync(grantObservationPath, 'utf8')) : null;
 const facts = () => ({ originalGrant: originalGrant(), state: store.readExecutionCapacityState(APP), journal: readJournal(journal), fence: fence(), intent: intent(), native: native(), children: children.map(child => ({ pid: child.pid, exitCode: child.exitCode, signalCode: child.signalCode, connected: child.connected, spawnargs: child.spawnargs })) });
 const save = (value: object) => fs.writeFileSync(spec.output, JSON.stringify({ stage: spec.stage, pid: process.pid, binding, settlementPath, ...value }, null, 2));
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-async function until(check: () => boolean, ms = 6000) { const start = Date.now(); while (!check()) { if (Date.now() - start > ms) throw new Error('bounded P4 observation timeout'); await sleep(20); } }
+async function until(check: () => boolean, ms = 6000) { const start = Date.now(); while (!check()) { if (Date.now() - start > ms) throw new Error('bounded SETTLEMENT observation timeout'); await sleep(20); } }
 const provider = createBotmuxAttemptLeaseProvider();
 const observedProvider: AttemptLeaseProvider = { ...provider, drainExternallyOwned(exact) {
   const result = provider.drainExternallyOwned(exact);
@@ -55,7 +55,7 @@ const observedProvider: AttemptLeaseProvider = { ...provider, drainExternallyOwn
 } };
 function pool(hold = false) {
   return createEphemeralPool({ quiesceMs: 1, manifestPollMs: 10, manifestSettleMs: 1, resolveLarkAppSecret: () => 'private', factory: { spawn(options) {
-    const child = spawnTsScript(join(process.cwd(), 'test/p4-settlement-worker.ts'), [], { cwd: process.cwd(), env: { ...options.env, PROBE_NATIVE_TRACE_PATH: spec.trace, P4_VERDICT: spec.verdict ?? 'success', ...(hold ? { PROBE_CRASH_ON_ATTEMPT: 'work#001' } : {}) }, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+    const child = spawnTsScript(join(process.cwd(), 'test/execution-capacity-settlement-worker.ts'), [], { cwd: process.cwd(), env: { ...options.env, PROBE_NATIVE_TRACE_PATH: spec.trace, SETTLEMENT_VERDICT: spec.verdict ?? 'success', ...(hold ? { PROBE_CRASH_ON_ATTEMPT: 'work#001' } : {}) }, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
     children.push(child); child.stdout?.on('data', () => {}); child.stderr?.on('data', data => process.stderr.write(data));
     return { send: (message: unknown) => {
       if ((message as { type?: string }).type === 'init' && !fs.existsSync(grantObservationPath)) {
@@ -69,8 +69,8 @@ function pool(hold = false) {
   } } });
 }
 const validate = async (path: string, dir: string) => ({ ok: true, manifest: await readAndValidateManifest(path, dir) });
-const sqlFault = () => { const db = new DatabaseSync(join(store.sessionStoreSqliteDir(APP), 'sessions.db')); db.exec("CREATE TRIGGER p4_release_fault BEFORE UPDATE ON executing_session_capacity BEGIN SELECT RAISE(ABORT,'p4-release-fault'); END"); return db; };
-const dropFault = (db?: DatabaseSync) => { db?.exec('DROP TRIGGER p4_release_fault'); db?.close(); };
+const sqlFault = () => { const db = new DatabaseSync(join(store.sessionStoreSqliteDir(APP), 'sessions.db')); db.exec("CREATE TRIGGER settlement_release_fault BEFORE UPDATE ON executing_session_capacity BEGIN SELECT RAISE(ABORT,'settlement-release-fault'); END"); return db; };
+const dropFault = (db?: DatabaseSync) => { db?.exec('DROP TRIGGER settlement_release_fault'); db?.close(); };
 const safety = setTimeout(() => { for (const child of children) if (child.connected) child.send({ type: 'close' }); setTimeout(() => { save({ safetyExpired: true, ...facts() }); process.exit(1); }, 300); }, 15000);
 
 if (spec.stage.startsWith('seed')) {
@@ -126,14 +126,14 @@ if (spec.stage === 'recover-corrupt') {
 }
 if (spec.stage === 'recover' || spec.stage === 'recover-fault') {
   const before = facts(); let blocker: DatabaseSync | undefined;
-  const next = validateDag({ runId: 'p4-successor', nodes: [{ id: 'work', type: 'goal', goal: 'queued independent successor' }] });
+  const next = validateDag({ runId: 'settlement-successor', nodes: [{ id: 'work', type: 'goal', goal: 'queued independent successor' }] });
   const abort = new AbortController(); let nextRun: ReturnType<typeof runWorkflow> | undefined, secondRun: ReturnType<typeof runWorkflow> | undefined;
   let queuedBefore: ReturnType<typeof facts> | undefined;
   if (spec.late) {
     const nativePool = pool(true);
     nextRun = runWorkflow(next, { runNode: nativePool.runNode, resolveBotSnapshot: snapshot, validateManifest: validate }, { baseDir, cancelSignal: abort.signal });
     await until(() => rows().some(row => row.subject?.runId === next.runId && row.phase === 'waiting_for_capacity'));
-    const second = validateDag({ runId: 'p4-successor-two', nodes: [{ id: 'next', type: 'goal', goal: 'second FIFO waiter' }] }), secondPool = pool();
+    const second = validateDag({ runId: 'settlement-successor-two', nodes: [{ id: 'next', type: 'goal', goal: 'second FIFO waiter' }] }), secondPool = pool();
     secondRun = runWorkflow(second, { runNode: secondPool.runNode, resolveBotSnapshot: snapshot, validateManifest: validate }, { baseDir });
     await until(() => rows().filter(row => row.phase === 'waiting_for_capacity').length === 2);
     queuedBefore = facts();
@@ -164,9 +164,9 @@ if (spec.stage === 'recover' || spec.stage === 'recover-fault') {
     late = { queuedBefore, successorToken: successor.token, tokenAfterLate: rows().find(row => row.subject?.runId === next.runId)?.token, heldAfterLate: rows().filter(row => row.token).length, waitingAfterLate: rows().filter(row => row.phase === 'waiting_for_capacity').length, originalHistory: rows().find(row => row.subject?.runId === dag.runId)?.history.length, finalized };
     abort.abort('private successor cleanup'); await nextRun; await secondRun;
   } else {
-    const next = validateDag({ runId: 'p4-successor', nodes: [{ id: 'next', type: 'goal', goal: 'one independent waiter' }] });
+    const next = validateDag({ runId: 'settlement-successor', nodes: [{ id: 'next', type: 'goal', goal: 'one independent waiter' }] });
     const nativePool = pool(); await runWorkflow(next, { runNode: nativePool.runNode, resolveBotSnapshot: snapshot, validateManifest: validate }, { baseDir });
   }
   clearTimeout(safety); save({ before, outcome, originalCalls, held: heldOriginal(), late, ...facts() }); process.exit(0);
 }
-throw new Error('unknown P4 process stage');
+throw new Error('unknown SETTLEMENT process stage');

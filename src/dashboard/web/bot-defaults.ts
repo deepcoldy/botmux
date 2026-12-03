@@ -173,6 +173,11 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
   },
   { id: 'cross-bot', tab: 'sessions', titleKey: 'botDefaults.sectionCrossBot', fieldKeys: ['botDefaults.botToBotSameDir'] },
   { id: 'session-cap', tab: 'sessions', titleKey: 'botDefaults.sectionSessionCap', fieldKeys: ['botDefaults.maxLiveWorkers', 'botDefaults.idleSuspendMinutes'] },
+  { id: 'execution-concurrency', tab: 'sessions', titleKey: 'botDefaults.sectionExecutionConcurrency', fieldKeys: [
+    'executionConcurrency.enabled', 'executionConcurrency.defaultPerInitiator', 'executionConcurrency.totalPerBot',
+    'executionConcurrency.perInitiator', 'executionConcurrency.maxQueuedSessions', 'executionConcurrency.maxWaitMs',
+    'executionConcurrency.maxInputsPerSession', 'executionConcurrency.maxInputBytes', 'executionConcurrency.exemptScheduledPerCreator',
+  ] },
   // codex / codex-app（或留有显式覆盖的 Bot）才渲染，见 codexArchiveSectionVisible；覆盖全局 sessionCleanup.archiveCodex。
   { id: 'codex-archive', tab: 'sessions', titleKey: 'botDefaults.sectionCodexArchive', fieldKeys: ['botDefaults.archiveCodexLabel'] },
   { id: 'prompt-cache', tab: 'sessions', titleKey: 'botDefaults.sectionPromptCache', fieldKeys: [
@@ -722,6 +727,8 @@ export type BotDefaultsRow = {
   taskRouting?: import('../../core/task-routing/model.js').BotTaskRoutingConfig | null;
   /** Codex App 无进展提醒（#1162）。null = 默认（开启，90s）。 */
   noProgressNotify?: import('../../services/no-progress-notify-policy.js').NoProgressNotifyPolicy | null;
+  /** Per-bot execution admission override; null/absent = inherit the global layer. */
+  executionConcurrency?: import('../../core/execution-capacity-policy.js').ExecutionConcurrencyConfig | null;
   /** Per-bot prompt-cache override; null/absent = inherit the global default. */
   promptCache?: import('../../services/prompt-cache-policy.js').PromptCacheConfig | null;
   /** Per-bot automatic continuation after provider failures; null/absent = inherit. */
@@ -857,6 +864,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
     ['command-trigger', bot.commandTriggersConfigured !== false],
     ['cross-bot', bot.botToBotSameDir === false],
     ['session-cap', bot.maxLiveWorkers != null || bot.idleSuspendMinutes != null],
+    ['execution-concurrency', fields(bot.executionConcurrency)],
     ['codex-archive', bot.archiveCodex != null],
     ['prompt-cache', fields(bot.promptCache)],
     ['provider-recovery', fields(bot.providerRecovery)],
@@ -1225,6 +1233,20 @@ export async function fetchGlobalProviderRecovery(): Promise<{
     };
   } catch {
     return { providerRecovery: null, promptCache: null };
+  }
+}
+
+/** Machine-wide execution admission defaults used to preview a Bot override.
+ * Unreadable/redacted settings fail to null; the daemon remains the write authority. */
+export async function fetchGlobalExecutionConcurrency(): Promise<import('../../core/execution-capacity-policy.js').ExecutionConcurrencyConfig | null> {
+  try {
+    const response = await fetch('/api/settings');
+    if (!response.ok) return null;
+    const body = await response.json().catch(() => ({}));
+    const { normalizeExecutionConcurrencyConfig } = await import('../../core/execution-capacity-policy.js');
+    return normalizeExecutionConcurrencyConfig(body?.settings?.executionConcurrency) ?? null;
+  } catch {
+    return null;
   }
 }
 

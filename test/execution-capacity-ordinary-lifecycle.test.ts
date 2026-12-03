@@ -40,7 +40,7 @@ import { checkWorkerAdmission, tierWorkerAdmission, type WorkerAdmissionDecision
 import { acquireDeviceIsolationFreeze, releaseDeviceIsolationFreeze, resetDeviceIsolationActivationForTest } from '../src/core/device-isolation-activation.js';
 import { spawnNodeTsScript } from './helpers/ts-runner.js';
 
-const APP = 'round2_ordinary_real_sql';
+const APP = 'ordinary_ordinary_real_sql';
 const childScript = fileURLToPath(new URL('./helpers/execution-capacity-postfence-child.ts', import.meta.url));
 const policy = resolveExecutionConcurrencyPolicy({ enabled: true, totalPerBot: 1, defaultPerInitiator: 1, maxWaitMs: 600000 });
 const sessions = new Map<string, DaemonSession>();
@@ -60,9 +60,9 @@ function committed(ds: DaemonSession) {
 }
 function make(label: string, history = false): DaemonSession {
   const n = ++nextRow;
-  const row = store.createSession(`oc_round2_${n}`, `om_round2_root_${n}`, label, 'group', 'thread');
-  row.larkAppId = APP; row.creatorOpenId = 'ou_round2_immutable_creator';
-  row.ownerOpenId = 'ou_round2_distinct_owner'; store.updateSession(row);
+  const row = store.createSession(`oc_ordinary_${n}`, `om_ordinary_root_${n}`, label, 'group', 'thread');
+  row.larkAppId = APP; row.creatorOpenId = 'ou_ordinary_immutable_creator';
+  row.ownerOpenId = 'ou_ordinary_distinct_owner'; store.updateSession(row);
   const ds = { session: row, larkAppId: APP, chatId: row.chatId, chatType: 'group', scope: 'thread', worker: null,
     workerPort: null, workerToken: null, hasHistory: history, lastScreenStatus: 'idle',
     spawnedAt: Date.now(), lastMessageAt: Date.now() } as DaemonSession;
@@ -74,7 +74,7 @@ interface ExternalWorker extends ChildProcess {
 }
 function decorate(w: ChildProcess, physicalPort = false): ExternalWorker {
   const nativeSend = w.send.bind(w);
-  const port = Object.assign(w, { messages: [] as any[], bindingId: `round2-native-${workers.length}`,
+  const port = Object.assign(w, { messages: [] as any[], bindingId: `ordinary-native-${workers.length}`,
     sequence: 0, executions: new Map<string, any>() }) as ExternalWorker;
   port.send = vi.fn((message: any, ...args: any[]) => {
     port.messages.push(structuredClone(message));
@@ -98,7 +98,7 @@ async function liveWorker(): Promise<ExternalWorker> {
   physical.push(c);
   const birth = await new Promise<{ pid: number; procStart: string }>((resolve, reject) => {
     c.once('error', reject); c.once('exit', (code, signal) => reject(new Error(`owned child exited before birth ${code}/${signal}`)));
-    c.on('message', (m: any) => { if (m.type === 'r2-postfence-alive') resolve(m); });
+    c.on('message', (m: any) => { if (m.type === 'capacity-postfence-alive') resolve(m); });
   });
   expect(birth.pid).toBe(c.pid); expect(birth.procStart).toBe(readWorkerProcessStart(c.pid));
   expect(birth.procStart).toBeTruthy(); note('physical-worker-born', { ...birth, exitCode: c.exitCode, signalCode: c.signalCode });
@@ -109,7 +109,7 @@ async function joinOwned(c: ChildProcess) {
     c.once('exit', () => resolve()); c.kill('SIGTERM');
   });
   const joined = { pid: c.pid, exitCode: c.exitCode, signalCode: c.signalCode, birthAfter: readWorkerProcessStart(c.pid) };
-  note('physical-worker-joined', joined); console.log('ROUND2_OWNED_CHILD_JOINED', JSON.stringify(joined));
+  note('physical-worker-joined', joined); console.log('ORDINARY_OWNED_CHILD_JOINED', JSON.stringify(joined));
 }
 function scoped(w: ExternalWorker, message: Record<string, unknown>, workerOnly = false) {
   if (!w.bootstrap) throw new Error('fixture requires real controller v2 bootstrap');
@@ -129,7 +129,7 @@ async function ready(ds: DaemonSession, release: 'ready' | 'timeout' = 'ready') 
   expect(w.messages.find(m => m.type === 'runtime_contract_reserved')?.mayStart).toBe(true);
   scoped(w, { type: 'runtime_binding', bindingId: w.bindingId, identity: { backend: 'pty', physicalId: w.bindingId, proof: 'opaque' } }, true);
   await microtasks(); expect(w.messages.find(m => m.type === 'runtime_contract_assigned')?.mayExecute).toBe(true);
-  scoped(w, { type: 'ready', port: 1234, token: 'round2-owned-port', cliId: 'codex', cliVersion: 'external-fixture' }, true);
+  scoped(w, { type: 'ready', port: 1234, token: 'ordinary-owned-port', cliId: 'codex', cliVersion: 'external-fixture' }, true);
   scoped(w, { type: 'prompt_ready' }); await microtasks(); expect(ds.workerReady).toBe(true); return w;
 }
 async function start(ds: DaemonSession, turnId: string | undefined, alreadyReady = false) {
@@ -165,7 +165,7 @@ function queuedAfter(a: DaemonSession, label = 'waiter') {
 
 beforeEach(() => {
   vi.useFakeTimers(); vi.setSystemTime(1000000); resetDeviceIsolationActivationForTest();
-  mkdirSync(process.env.SESSION_DATA_DIR!, { recursive: true }); dataDir = mkdtempSync(join(process.env.SESSION_DATA_DIR!, 'round2-ordinary-'));
+  mkdirSync(process.env.SESSION_DATA_DIR!, { recursive: true }); dataDir = mkdtempSync(join(process.env.SESSION_DATA_DIR!, 'ordinary-ordinary-'));
   configBefore = process.env.BOTMUX_GLOBAL_CONFIG_FILE; process.env.BOTMUX_GLOBAL_CONFIG_FILE = join(dataDir, 'private-global.json');
   writeConfig(false); sessions.clear(); workers.splice(0); physical.splice(0); evidence.splice(0); nextRow = 0;
   external.spawn.mockReset().mockImplementation(fakeWorker); external.probe.mockReset().mockReturnValue('unknown');
@@ -176,12 +176,12 @@ beforeEach(() => {
   pool.initWorkerPool({ larkAppId: APP, getSessionWorkingDir: () => dataDir,
     getActiveCount: () => [...sessions.values()].filter(ds => ds.worker).length,
     onMemoryAdmissionBlocked: (ds, decision) => note('actual-worker-admission-decision', { sessionId: ds.session.sessionId, decision }),
-    closeSession: () => {}, sessionReply: async () => 'om_round2_no_transport' });
+    closeSession: () => {}, sessionReply: async () => 'om_ordinary_no_transport' });
   pool.resumeExecutionCapacityQueue();
 });
 afterEach(async context => {
   try {
-    const out = process.env.ROUND2_ORDINARY_EVIDENCE;
+    const out = process.env.ORDINARY_CAPACITY_EVIDENCE;
     if (out) {
       const directory = join(out, 'fixtures', sha(context.task.name).slice(0, 16)); mkdirSync(directory, { recursive: true });
       writeFileSync(join(directory, 'body-end.json'), JSON.stringify({ name: context.task.name, runtime: process.version,
@@ -205,9 +205,9 @@ afterEach(async context => {
   }
 });
 
-describe('round2 ordinary capacity: real SQLite and native controller', () => {
+describe('ordinary capacity: real SQLite and native controller', () => {
   for (const delivery of ['ready', 'timeout'] as const) for (const armed of [false, true]) {
-    it(`R2-1 spawned prepared failure ${delivery} ${armed ? 'must retain' : 'unarmed control'}`, async () => {
+    it(`spawned prepared failure ${delivery} ${armed ? 'must retain' : 'unarmed control'}`, async () => {
       const a = make('physical-original'), w = await liveWorker(); external.spawn.mockImplementationOnce(() => w);
       expect(pool.forkWorker(a, 'exact original prepared opening', { resume: false, turnId: 'original-prepared' })).toBe(true);
       const b = queuedAfter(a), before = committed(a), token = before.token;
@@ -235,7 +235,7 @@ describe('round2 ordinary capacity: real SQLite and native controller', () => {
       }
     });
   }
-  for (const generation of [undefined, 7]) it(`R2-1 never-attempted failure releases g${generation ?? 'undefined'}`, () => {
+  for (const generation of [undefined, 7]) it(`never-attempted failure releases g${generation ?? 'undefined'}`, () => {
     const a = make('never-attempted');
     const input: CapacityRequest = { id: 'never', kind: 'fork', payload: { content: 'exact never-started input' }, turnId: 'never', state: 'prepared', admittedAt: Date.now() };
     const grant = capacity.admitExecutionCapacity({ botId: APP, sessionId: a.session.sessionId, request: input, policy, bootId: pool.getDaemonBootId() });
@@ -247,7 +247,7 @@ describe('round2 ordinary capacity: real SQLite and native controller', () => {
     expect(record(a).token).toBeUndefined(); expect(record(a).history[0]).toMatchObject({ ...input, outcome: 'not_started' });
     expect(b.worker).not.toBeNull(); expect(external.spawn).toHaveBeenCalledTimes(1);
   });
-  for (const stage of ['attempted', 'submitted'] as const) it(`R2-1 ${stage} failure retains exact token and blocks waiter`, async () => {
+  for (const stage of ['attempted', 'submitted'] as const) it(`${stage} failure retains exact token and blocks waiter`, async () => {
     const a = make(stage); expect(pool.forkWorker(a, 'exact attempted input', { resume: false, turnId: 'known-input' })).toBe(true);
     const w = await ready(a); if (stage === 'submitted') await start(a, 'known-input', true);
     expect(record(a).inFlight[0].state).toBe(stage); const b = queuedAfter(a), before = committed(a);
@@ -257,22 +257,22 @@ describe('round2 ordinary capacity: real SQLite and native controller', () => {
     expect(record(a).inFlight).toEqual(before.inFlight); expect(record(a).history).toEqual(before.history); expect(b.worker).toBeNull();
     expect(external.spawn).toHaveBeenCalledTimes(1);
   });
-  it('R2-1 stale owner and stale stop proof refuse release while real born worker stays alive', async () => {
+  it('stale owner and stale stop proof refuse release while real born worker stays alive', async () => {
     const a = make('stale-proof'), w = await liveWorker(); external.spawn.mockImplementationOnce(() => w);
     expect(pool.forkWorker(a, 'exact stale-proof input', { resume: false, turnId: 'stale-proof' })).toBe(true);
     const b = queuedAfter(a), old = capacity.executionCapacityRecoveryReceipt(record(a), store.getOwnedSession(a.session.sessionId));
-    const fresh = capacity.beginExecutionCapacityRecovery(APP, a.session.sessionId, old, 'round2-new-owner')!;
+    const fresh = capacity.beginExecutionCapacityRecovery(APP, a.session.sessionId, old, 'ordinary-new-owner')!;
     const fenced = committed(a); expect(fresh.ownerEpoch).not.toBe(old.ownerEpoch);
     capacity.failExecutionCapacityStart(APP, a.session.sessionId, old.token, 'late old owner failure', old.ownerEpoch);
     expect(capacity.releaseExecutionCapacityAfterTeardown(APP, a.session.sessionId, old.workerGeneration, old.token, old)).toBe(false);
-    capacity.reconcileExecutionCapacity(APP, a.session.sessionId, 'absent', 'round2-new-owner', old.token, { receipt: old, kind: 'backing_absent' });
+    capacity.reconcileExecutionCapacity(APP, a.session.sessionId, 'absent', 'ordinary-new-owner', old.token, { receipt: old, kind: 'backing_absent' });
     pool.drainExecutionCapacityQueue(); note('stale-proof-control', { old, fresh, fenced, after: committed(a), aliveBirth: readWorkerProcessStart(w.pid) });
     expect(committed(a)).toEqual(fenced); expect(b.worker).toBeNull(); expect(external.spawn).toHaveBeenCalledTimes(1);
     expect(w.exitCode).toBeNull(); expect(readWorkerProcessStart(w.pid)).toBe(old.workerProcStart);
   });
-  it('R2-1 original physical exit plus exact backing absence releases once, not an accounting reset', async () => {
+  it('original physical exit plus exact backing absence releases once, not an accounting reset', async () => {
     const a = make('real-stop'), w = await liveWorker(); external.spawn.mockImplementationOnce(() => w);
-    a.session.backendType = 'tmux'; a.session.persistentBackendTarget = { backendType: 'tmux', sessionName: 'round2-original', socketName: 'round2-owned-only' };
+    a.session.backendType = 'tmux'; a.session.persistentBackendTarget = { backendType: 'tmux', sessionName: 'ordinary-original', socketName: 'ordinary-owned-only' };
     store.updateSession(a.session);
     expect(pool.forkWorker(a, 'exact pre-init input', { resume: false, turnId: 'exact-stop' })).toBe(true);
     const b = queuedAfter(a), before = committed(a);
@@ -293,7 +293,7 @@ describe('round2 ordinary capacity: real SQLite and native controller', () => {
     expect(external.spawn).toHaveBeenCalledTimes(2); expect(b.worker).not.toBeNull(); expect(held()).toHaveLength(1);
     expect(capacity.releaseExecutionCapacityAfterTeardown(APP, a.session.sessionId, old.workerGeneration, old.token, old)).toBe(false);
   });
-  for (const resume of [false, true]) it(`R2-2 queued boolean resume=${resume} retains generated durable turn through native terminal`, async () => {
+  for (const resume of [false, true]) it(`queued boolean resume=${resume} retains generated durable turn through native terminal`, async () => {
     const a = make('holding'), b = make('callerless', resume);
     expect(pool.forkWorker(a, 'holding input', { resume: false, turnId: 'hold-turn' })).toBe(true); await start(a, 'hold-turn');
     // Deliberately omit caller turnId. The durable admission must mint it once.
@@ -313,7 +313,7 @@ describe('round2 ordinary capacity: real SQLite and native controller', () => {
     expect.soft(record(b).history.map(r => r.turnId)).toEqual([input.turnId]);
     expect(w.initial.prompt).toBe(input.payload.content); expect(w.initial.resume).toBe(resume);
   });
-  for (const resume of [false, true]) it(`R2-2 ordinary object resume=${resume} keeps explicit durable turn and dispatch attempt`, async () => {
+  for (const resume of [false, true]) it(`ordinary object resume=${resume} keeps explicit durable turn and dispatch attempt`, async () => {
     const a = make('holding'), b = make('explicit', resume);
     expect(pool.forkWorker(a, 'holding input', { resume: false, turnId: 'hold-turn' })).toBe(true); await start(a, 'hold-turn');
     expect(pool.forkWorker(b, 'exact explicit queued input', { resume, turnId: 'explicit-turn', dispatchAttempt: 7 })).toBe(true);
@@ -327,7 +327,7 @@ describe('round2 ordinary capacity: real SQLite and native controller', () => {
     note('object-turn-control', { queued, init: w.initial, after: committed(b) });
     expect(record(b).token).toBeUndefined(); expect(record(b).history[0]).toMatchObject({ turnId: 'explicit-turn', dispatchAttempt: 7, state: 'terminal' });
   });
-  for (const resume of [false, true]) it(`R2-2 immediate callerless boolean resume=${resume} mints one settleable native turn`, async () => {
+  for (const resume of [false, true]) it(`immediate callerless boolean resume=${resume} mints one settleable native turn`, async () => {
     const a = make('immediate-callerless', resume);
     expect(pool.forkWorker(a, 'exact immediate callerless input', resume)).toBe(true);
     const admitted = committed(a), input = admitted.inFlight[0]; expect(input.turnId).toMatch(/^capacity-turn-/);
@@ -338,13 +338,17 @@ describe('round2 ordinary capacity: real SQLite and native controller', () => {
     expect(record(a).token).toBeUndefined(); expect(record(a).history[0].turnId).toBe(input.turnId);
     expect(external.spawn).toHaveBeenCalledTimes(1);
   });
+  // The current quarantine guard treats a promotion flag with no retained tail
+  // as cleanly drained. Arm a genuine tail-only owner for the false branch;
+  // changing fork/capacity ordering to satisfy an empty-tail fixture would weaken
+  // the master invariant rather than test it.
   for (const mode of ['false', 'callback'] as const) for (const queued of [false, true]) {
-    it(`R2-3 ${mode} rejection ${queued ? 'after queued must release' : 'immediate ordinary control'}`, async () => {
+    it(`${mode} rejection ${queued ? 'after queued must release' : 'immediate ordinary control'}`, async () => {
       let a: DaemonSession | undefined;
       if (queued) { a = make('holding'); expect(pool.forkWorker(a, 'holding input', { resume: false, turnId: 'hold-turn' })).toBe(true); await start(a, 'hold-turn'); }
       const b = make(`rejected-${mode}`), notices: string[] = [], decisions: WorkerAdmissionDecision[] = [];
       let c: DaemonSession | undefined;
-      if (!queued) { if (mode === 'false') b.quarantinedActivationTailPromotion = true; else writeConfig(true); }
+      if (!queued) { if (mode === 'false') { b.quarantinedActivationTailPromotion = true; b.session.queuedActivationTail = [{ id:'old-quarantined-tail', order:1, userPrompt:'old head', cliInput:{content:'old head'}, turnId:'old-tail' }]; store.updateSession(b.session); } else writeConfig(true); }
       const opts = { onAdmission: (admission: pool.WorkerForkAdmission) => { notices.push(admission); note('admission-callback', { admission, record: state().records[b.session.sessionId] }); },
         onAdmissionBlocked: () => { decisions.push(checkWorkerAdmission(readGlobalConfig().worker)); } };
       const accepted = pool.forkWorker(b, 'exact rejected queued input', { resume: false, turnId: 'reject-turn' }, opts);
@@ -352,7 +356,7 @@ describe('round2 ordinary capacity: real SQLite and native controller', () => {
         expect(accepted).toBe(true); expect(notices).toEqual(['deferred']); expect(committed(b).phase).toBe('waiting_for_capacity'); expect(b.worker).toBeNull();
         c = queuedAfter(a!, 'next-after-rejection');
         note('rejection-armed-only-after-queued', { before: committed(b), successorBefore: committed(c), mode });
-        if (mode === 'false') b.quarantinedActivationTailPromotion = true;
+        if (mode === 'false') { b.quarantinedActivationTailPromotion = true; b.session.queuedActivationTail = [{ id:'old-quarantined-tail', order:1, userPrompt:'old head', cliInput:{content:'old head'}, turnId:'old-tail' }]; store.updateSession(b.session); }
         else { writeConfig(true); const decision = checkWorkerAdmission(readGlobalConfig().worker); expect(decision.allowed).toBe(false); expect(tierWorkerAdmission(decision)).toBe('hard'); note('real-memory-refusal', { decision }); }
         // The native terminal already drains the old head. Do not attempt
         // the successor a second time while the injected hard refusal is armed.
@@ -367,14 +371,14 @@ describe('round2 ordinary capacity: real SQLite and native controller', () => {
       expect.soft(after.history[0]).toMatchObject({ turnId: 'reject-turn', payload: { content: 'exact rejected queued input' }, outcome: 'not_started' });
       expect.soft(after.inFlight).toEqual([]);
       if (queued) {
-        b.quarantinedActivationTailPromotion = false; writeConfig(false);
+        b.quarantinedActivationTailPromotion = false; b.session.queuedActivationTail = undefined; store.updateSession(b.session); writeConfig(false);
         pool.drainExecutionCapacityQueue(); await microtasks();
         note('rejection-successor', { rejected: committed(b), successor: committed(c!), spawns: external.spawn.mock.calls.length });
         expect.soft(c!.worker, 'the next FIFO waiter must not be blocked by a rejected no-spawn receipt').not.toBeNull();
       }
     });
   }
-  it('R2-3 queued attempted-start callback fault retains owned receipt and blocks successor', async () => {
+  it('queued attempted-start callback fault retains owned receipt and blocks successor', async () => {
     const a = make('holding'), b = make('attempted-queue'), notices: string[] = []; let faults = 0;
     expect(pool.forkWorker(a, 'holding input', { resume: false, turnId: 'hold-turn' })).toBe(true); await start(a, 'hold-turn');
     expect(pool.forkWorker(b, 'exact attempted queued input', { resume: false, turnId: 'attempted-queue-turn' }, {
@@ -385,7 +389,7 @@ describe('round2 ordinary capacity: real SQLite and native controller', () => {
         w.emit('message', { type: 'worker_ipc_ready' });
         expect(record(b).inFlight[0].state).toBe('attempted'); expect(w.initial.sessionContract.version).toBe(2);
         faults++; note('queued-attempted-fault-hit', { beforeFault: committed(b), init: w.initial });
-        throw new Error('round2-owned-callback-fault-after-native-init');
+        throw new Error('ordinary-owned-callback-fault-after-native-init');
       },
     })).toBe(true);
     const queued = committed(b); expect(queued.phase).toBe('waiting_for_capacity'); const c = queuedAfter(a, 'after-attempted');
@@ -395,14 +399,14 @@ describe('round2 ordinary capacity: real SQLite and native controller', () => {
     expect(after).toMatchObject({ phase: 'reconciliation_required', spawnAttempted: true });
     expect(after.token).toBeDefined(); expect(after.inFlight[0]).toMatchObject({ turnId: 'attempted-queue-turn', state: 'attempted' });
     expect(after.history).toEqual([]); expect(c.worker).toBeNull(); expect(external.spawn).toHaveBeenCalledTimes(2);
-    expect(vi.mocked(logger.error).mock.calls.some(call => String(call).includes('round2-owned-callback-fault-after-native-init'))).toBe(true);
+    expect(vi.mocked(logger.error).mock.calls.some(call => String(call).includes('ordinary-owned-callback-fault-after-native-init'))).toBe(true);
   });
-  it('R2-3 queued defer is not rejection: exact reservation stays held until existing replay starts and settles', async () => {
+  it('queued defer is not rejection: exact reservation stays held until existing replay starts and settles', async () => {
     const a = make('holding'), b = make('deferred'), notices: string[] = [];
     expect(pool.forkWorker(a, 'holding input', { resume: false, turnId: 'hold-turn' })).toBe(true); await start(a, 'hold-turn');
     expect(pool.forkWorker(b, 'exact deferred input', { resume: false, turnId: 'deferred-turn' }, { onAdmission: value => notices.push(value) })).toBe(true);
     expect(notices).toEqual(['deferred']); expect(committed(b).phase).toBe('waiting_for_capacity');
-    const lease = acquireDeviceIsolationFreeze({ nonce: 'round2-private', inventoryGeneration: 'test-only-no-device-write' });
+    const lease = acquireDeviceIsolationFreeze({ nonce: 'ordinary-private', inventoryGeneration: 'test-only-no-device-write' });
     if (!lease.ok) throw new Error('fixture in-memory freeze must acquire');
     await terminal(a, 'hold-turn'); pool.drainExecutionCapacityQueue(); await microtasks();
     const deferred = committed(b); note('queued-defer-held-control', { deferred, notices });

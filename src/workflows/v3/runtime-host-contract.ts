@@ -96,6 +96,9 @@ export interface ExecutionCapacityPort {
   enabled(receiverBot: string): boolean;
   reserve(prepared: ExecutionCapacityPreparation, signal?: AbortSignal): Promise<ExecutionCapacityGrant>;
   recoverClosed?(binding: AttemptLeaseBinding, durableTerminalProof: string, finalize: () => void): boolean;
+  /** Resolve the receiver's own current admission policy. Unknown/unauthenticated
+   * authority rejects; `false` is an authenticated default-off result. */
+  resolveReceiver?(receiverBot: string): Promise<boolean>;
   validateReceiver?(receiverBot: string): Promise<void>;
   createIntent(grant: ExecutionCapacityGrant): void | Promise<void>;
   bind(grant: ExecutionCapacityGrant, acquisition: AttemptLeaseAcquisition): void | Promise<void>;

@@ -6,7 +6,7 @@ import {
   settleExecutionCapacityTurn, observeExecutionCapacityScreen, reconcileExecutionCapacity,
   releaseExecutionCapacityAfterTeardown, seedExistingExecutionCapacity, cancelWaitingExecutionCapacity,
   claimExecutionCapacityQueueNotice, finishExecutionCapacityQueueNotice, executionCapacityTrustedCaller, type CapacityRequest,
-  executionCapacityRecoveryReceipt, beginExecutionCapacityRecovery, bindExecutionCapacityWorker, assertExecutionCapacityDispatch, type ExecutionCapacityRecoveryReceipt,
+  executionCapacityRecoveryReceipt, refreshExecutionCapacityCloseReceipt, beginExecutionCapacityRecovery, bindExecutionCapacityWorker, assertExecutionCapacityDispatch, type ExecutionCapacityRecoveryReceipt,
 } from '../services/execution-capacity.js';
 import { linkRecoveryOutcomeContinuation, observeRecoveryStarted } from './recovery-outcome.js';
 import { finalBridgeSendMarkerCoversOwnThread, type BridgeSendMarker } from '../services/bridge-fallback-gate.js';
@@ -16259,7 +16259,10 @@ async function recoverCapacityWithClose(sessionId: string, opts: NonNullable<Par
   capacityAdministrativeStops.set(token, attempt);
   const fail = (error: `capacity_${string}`): CloseSessionResult => {
     const capacityRecovery=snapshot();
-    logger.warn(`[capacity] Administrative stop failed session=${sessionId} error=${error} occupied=${JSON.stringify(capacityRecovery.occupied)}`);
+    // The API still returns the exact token for an authorized retry; logs keep
+    // only non-secret occupancy metadata and the session ID for correlation.
+    const occupiedForLog=capacityRecovery.occupied.map(entry=>({sessionId:entry.sessionId,initiator:entry.initiator,occupiedMs:entry.occupiedMs}));
+    logger.warn(`[capacity] Administrative stop failed session=${sessionId} error=${error} occupied=${JSON.stringify(occupiedForLog)}`);
     return {ok:false, alreadyClosed:false, error, retryable:true, capacityRecovery};
   };
   const work = async (): Promise<CloseSessionResult> => {
@@ -16729,10 +16732,14 @@ async function closeSessionBody(
       const spawnBoundOrJoined = !closeCapacity.receipt.spawnAttempted || closeCapacity.receipt.workerPid !== undefined
         || (!!closingWorker && closeWorkerGeneration === closeCapacity.generation);
       if (backingAbsent && noWorker && spawnBoundOrJoined) {
+        const current = sessionStore.readExecutionCapacityState(capacityAppId)?.records[sessionId];
+        const stopReceipt = current?.token ? refreshExecutionCapacityCloseReceipt(
+          current, sessionStore.getOwnedSession(sessionId), closeCapacity.receipt) : undefined;
+        if (!stopReceipt) return;
         const administrative = capacityAdministrativeStops.get(closeCapacity.token);
-        if (administrative) { administrative.confirmed = true; administrative.stopReceipt = closeCapacity.receipt; return; }
+        if (administrative) { administrative.confirmed = true; administrative.stopReceipt = stopReceipt; return; }
         const release = () => releaseExecutionCapacityAfterTeardown(capacityAppId, sessionId,
-          closeCapacity.generation, closeCapacity.token, closeCapacity.receipt);
+          closeCapacity.generation, closeCapacity.token, stopReceipt);
         if (ds) observeCapacity(ds, release);
         else if (release()) queueMicrotask(drainExecutionCapacityQueue);
       }
@@ -21134,7 +21141,7 @@ function notifyExecutionCapacityQueue(ds: DaemonSession, claimed?: ReturnType<ty
   // The existing native adapter preserves msgType=text, reply destination and
   // silent/private transport rules. Intent is committed before crossing it.
   void callbacks.sessionReply(sessionAnchorId(ds),
-    `Queued for execution (position ${notice.position}). Your input is saved; it will start when capacity is available.`,
+    tr('worker.execution_capacity_queued', { position: notice.position }, localeForBot(ds.larkAppId)),
     'text', ds.larkAppId, notice.turnId, { uuid: notice.uuid, replyContext: notice.replyContext,
       replyTarget: notice.replyContext?.target }).then(messageId => {
         finishExecutionCapacityQueueNotice(ds.larkAppId, ds.session.sessionId, notice.uuid, messageId);

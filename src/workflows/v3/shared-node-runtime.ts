@@ -699,6 +699,20 @@ export async function runWorkflow(
     return snap;
   };
 
+  // A directly injected remote adapter needs the same receiver-authoritative
+  // negotiation as the Botmux facade. Resolve only actual goal selectors; old
+  // recovery-only snapshots must not become new-admission authorities.
+  if (deps.executionCapacity?.resolveReceiver) {
+    const receivers = new Set<string>();
+    for (const node of dag.nodes) {
+      if (isGoalNode(node)) receivers.add(botSnapshotFor(node.bot).larkAppId);
+      if (isLoopNode(node)) for (const body of node.body.nodes) {
+        receivers.add(botSnapshotFor(body.bot ?? node.bot).larkAppId);
+      }
+    }
+    for (const receiver of receivers) await deps.executionCapacity.resolveReceiver(receiver);
+  }
+
   /**
    * Fold the journal's flow revisions into the effective DAG. Without any
    * revision this is a no-op (the authorized DAG, no extra IO). A digest or
@@ -1605,8 +1619,9 @@ export async function runWorkflow(
       if ([...pendingCapacity.values()].some(p => prepared.subject.attemptId === p.attemptId)) continue;
       // A retained external lease remains a durable reconciliation obligation,
       // not permission to fake a worker close or prevent cancellation reporting.
-      try { await deps.executionCapacity.recoverUnexecuted(prepared); }
-      catch (error) { settled = false; console.warn('[capacity] durable rollback retry pending', String(error)); }
+      try {
+        if (!await deps.executionCapacity.recoverUnexecuted(prepared)) settled = false;
+      } catch (error) { settled = false; console.warn('[capacity] durable rollback retry pending', String(error)); }
     }
     return settled;
   }

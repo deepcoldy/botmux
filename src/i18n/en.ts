@@ -1991,6 +1991,7 @@ export const messages: Record<string, string> = {
   'worker.restart_interrupted.notice': '⚠️ This session was just restarted ({cliName} exited mid-way) and work in progress was interrupted: {details}. {cliName} has been asked to check and continue.',
   'worker.restart_interrupted.notice_no_note': '⚠️ This session was just restarted ({cliName} exited mid-way) and work in progress was interrupted: {details}. To pick it up, ask it in this thread to continue that work.',
   'worker.restart_interrupted.notice_turn': 'the previous turn had not finished',
+  'worker.execution_capacity_queued': 'Queued for execution (position {position}). Your input is saved and will start when capacity is available.',
   'worker.inflight_requeued': '{count} message(s) {cliName} had not finished when it was cut off were submitted to it again.',
   'worker.restart_interrupted.notice_tasks': 'background tasks stopped: {count} ({tasks})',
   'worker.restart_interrupted.notice_separator': '; ',

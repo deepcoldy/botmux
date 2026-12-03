@@ -110,7 +110,7 @@ afterEach(async context => {
       await new Promise<void>(resolve => { child.once('exit', () => resolve()); child.kill('SIGTERM'); });
     }
     await new Promise<void>(resolve => server.close(() => resolve()));
-    const output = process.env.FIX_B_M2_SEAL_EVIDENCE;
+    const output = process.env.PREFIX_SEAL_EVIDENCE;
     if (output) {
       mkdirSync(output, { recursive: true });
       writeFileSync(join(output, createHash('sha256').update(context.task.name).digest('hex').slice(0, 16) + '.json'),
@@ -123,7 +123,7 @@ afterEach(async context => {
   }
 });
 
-describe('FIX-M2 prefix-scoped reconciliation launch seal on real local and signed IPC paths', () => {
+describe('prefix-scoped reconciliation launch seal on real local and signed IPC paths', () => {
   it.each(legal)('preserves no-execution-prefix $stage/$lease restoration and its complete spawn/init/input chain', async ({ stage, lease }) => {
     for (const route of ['local', 'ipc'] as const) {
       const h = await prefix('legal-' + route, stage, lease);

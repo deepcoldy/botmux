@@ -20,24 +20,24 @@ import { readAndValidateManifest } from '../src/workflows/v3/manifest.js';
 import { makeManualCliRunEnvelope, artifactRef, publishRunEnvelopeOnce } from '../src/workflows/v3/run-envelope.js';
 import { serializeFrozenBotSnapshots } from '../src/workflows/v3/bot-resolve.js';
 import { spawnTsScript } from './helpers/ts-runner.js';
-const APP = 'p4_receiver_finalize', SECRET = 'private-p4-loopback-only-secret';
+const APP = 'settlement_receiver_finalize', SECRET = 'private-settlement-loopback-only-secret';
 
-describe('P4 receiver exact release/finalize acknowledgement', () => {
+describe('receiver exact release/finalize acknowledgement', () => {
   it('fresh authenticated receiver recovery cannot ACK an SQL-released receipt before durable finalization', async () => {
-    dataDir = mkdtempSync(join(tmpdir(), 'p4-receiver-finalize-'));
+    dataDir = mkdtempSync(join(tmpdir(), 'settlement-receiver-finalize-'));
     registerBot({ larkAppId: APP, larkAppSecret: '', apiOnly: true, cliId: 'claude-code', executionConcurrency: { enabled: true, totalPerBot: 1, defaultPerInitiator: 10 } }); store.init(APP);
-    const dag = validateDag({ runId: 'p4-receiver-old', nodes: [{ id: 'work', type: 'goal', goal: 'one native original input' }] });
+    const dag = validateDag({ runId: 'settlement-receiver-old', nodes: [{ id: 'work', type: 'goal', goal: 'one native original input' }] });
     const baseDir = join(dataDir, 'runs'), runDir = join(baseDir, dag.runId), trace = join(dataDir, 'native.ndjson'); mkdirSync(runDir, { recursive: true });
     const snapshots = new Map([['', { larkAppId: APP, cliId: 'claude-code' as const, workingDir: dataDir }]]);
     writeFileSync(join(runDir, 'dag.json'), JSON.stringify(dag)); writeFileSync(join(runDir, 'bots.snapshot.json'), JSON.stringify(serializeFrozenBotSnapshots(snapshots)));
-    publishRunEnvelopeOnce(runDir, makeManualCliRunEnvelope({ runId: dag.runId, createdAt: new Date().toISOString(), authorizedAt: new Date().toISOString(), chatBinding: { larkAppId: APP, chatId: 'private-p4-chat' }, artifacts: { dag: artifactRef(runDir, 'dag.json'), botSnapshots: artifactRef(runDir, 'bots.snapshot.json') } }));
+    publishRunEnvelopeOnce(runDir, makeManualCliRunEnvelope({ runId: dag.runId, createdAt: new Date().toISOString(), authorizedAt: new Date().toISOString(), chatBinding: { larkAppId: APP, chatId: 'private-settlement-chat' }, artifacts: { dag: artifactRef(runDir, 'dag.json'), botSnapshots: artifactRef(runDir, 'bots.snapshot.json') } }));
     const provider = createBotmuxAttemptLeaseProvider(), capacity = createBotmuxExecutionCapacityPort(APP, { leaseProvider: provider });
     // External finalization acknowledgement fails after the real SQL release.
     // Any old timer retry continues to fail; it cannot hide a receiver ACK bug.
     const failingCapacity = { ...capacity, complete: (grant: Parameters<typeof capacity.complete>[0], proof: string) => capacity.complete(grant, proof, () => { throw new Error('private finalize acknowledgement lost'); }) };
     const children: any[] = [];
     const pool = createEphemeralPool({ executionCapacity: failingCapacity, resolveLarkAppSecret: () => 'private', quiesceMs: 1, manifestPollMs: 10, manifestSettleMs: 1, factory: { spawn(options) {
-      const child = spawnTsScript(join(process.cwd(), 'test/p4-settlement-worker.ts'), [], { cwd: process.cwd(), env: { ...options.env, PROBE_NATIVE_TRACE_PATH: trace }, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] }); children.push(child); child.stdout?.on('data', () => {}); child.stderr?.on('data', () => {});
+      const child = spawnTsScript(join(process.cwd(), 'test/execution-capacity-settlement-worker.ts'), [], { cwd: process.cwd(), env: { ...options.env, PROBE_NATIVE_TRACE_PATH: trace }, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] }); children.push(child); child.stdout?.on('data', () => {}); child.stderr?.on('data', () => {});
       return { send: (message: unknown) => child.send(message as never), on: (event: string, callback: (...args: any[]) => void) => child.on(event, callback), kill: (signal?: NodeJS.Signals) => child.kill(signal), get pid() { return child.pid; }, stdout: child.stdout, stderr: child.stderr } as any;
     } } });
     const outcome = await runWorkflow(dag, { executionCapacity: failingCapacity, attemptLeaseProvider: provider, runNode: pool.runNode, resolveBotSnapshot: () => snapshots.get('')!, validateManifest: async (path, dir) => ({ ok: true, manifest: await readAndValidateManifest(path, dir) }) }, { baseDir, authorizedArtifacts: true, frozenBotSnapshots: snapshots });
@@ -59,7 +59,7 @@ describe('P4 receiver exact release/finalize acknowledgement', () => {
       await vi.waitFor(() => expect(finalized).toBe(1), { timeout: 5000 });
       const after = JSON.parse(readFileSync(path, 'utf8'));
       const evidence = { dataDir, before, after, finalized, row: store.readExecutionCapacityState(APP)!.records[before.grant.subjectId], children: children.map(child => ({ pid: child.pid, exitCode: child.exitCode, signalCode: child.signalCode })), native: readFileSync(trace, 'utf8') };
-      writeFileSync(join(process.env.P4_SETTLEMENT_EVIDENCE ?? dataDir, 'receiver-finalization.json'), JSON.stringify(evidence, null, 2));
+      writeFileSync(join(process.env.CAPACITY_SETTLEMENT_EVIDENCE ?? dataDir, 'receiver-finalization.json'), JSON.stringify(evidence, null, 2));
       expect(after.status, 'authenticated ACK must acknowledge durable release AND finalization, not only missing token').toBe('finalized');
       expect(after.grant).toEqual(before.grant); expect(evidence.row.history).toHaveLength(1);
       expect(evidence.native.trim().split('\n').map(line => JSON.parse(line)).filter(event => event.type === 'native_input')).toHaveLength(1);

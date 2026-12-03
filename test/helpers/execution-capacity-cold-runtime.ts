@@ -44,8 +44,8 @@ process.on('message', (m: any) => { if (m?.kind === 'owned-exit') process.exit(0
 const recovery = reconcileV3PendingGates(spec.baseDir, spec.app);
 const outcome = await runWorkflow(loaded.dag, { ...(capacity ? { executionCapacity: capacity } : {}), attemptLeaseProvider: provider,
   resolveBotSnapshot: selector => snapshots.get(selector ?? '')!,
-  runNode: async () => { calls++; throw new Error('R4 forbidden cancelled input replay'); },
-  validateManifest: async () => { throw new Error('R4 forbidden manifest'); },
+  runNode: async () => { calls++; throw new Error('COLD forbidden cancelled input replay'); },
+  validateManifest: async () => { throw new Error('COLD forbidden manifest'); },
 }, { baseDir: spec.baseDir, authorizedArtifacts: true, frozenBotSnapshots: snapshots, chatBinding: loaded.envelope.chatBinding });
 writeFileSync(spec.output, JSON.stringify({ outcome, calls, recovery, ledger: store.readExecutionCapacityState(spec.app), journal: readJournal(journal), dataDir: config.session.dataDir }, null, 2));
 process.exit(0);

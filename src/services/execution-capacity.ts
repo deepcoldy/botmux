@@ -227,8 +227,10 @@ export function admitExecutionCapacity(args: {
     if (record && record.initiator !== initiator) return { kind: 'rejected', reason: 'creator_identity_changed' };
     if (record && !record.token) record.scheduled = scheduled;
     const previous = record && [...record.pending, ...record.inFlight, ...record.history].find(request => request.id === args.request.id);
-    if (previous && (previous.outcome !== 'not_started' || held(record!))) return { kind: 'duplicate' };
+    // Request identity is immutable in every state. Check content before the
+    // held/queued duplicate fast path so edited input is never silently dropped.
     if (previous && JSON.stringify(previous.payload) !== JSON.stringify(args.request.payload)) return { kind: 'rejected', reason: 'input_id_conflict' };
+    if (previous && (previous.outcome !== 'not_started' || held(record!))) return { kind: 'duplicate' };
     const input: CapacityRequest = previous ? { ...structuredClone(previous), state: 'prepared', outcome: undefined,
       generation: undefined, admittedAt: args.request.admittedAt } : structuredClone(args.request);
     input.trustedCaller = structuredClone(executionCapacityTrustedCaller(input));
@@ -488,7 +490,7 @@ export function observeExecutionCapacityScreen(botId: string, sessionId: string,
 export function cancelWaitingExecutionCapacity(botId: string, sessionId: string): boolean {
   return mutateExecutionCapacity(botId, (state, rows) => {
     const record = state.records[sessionId];
-    if (!record || held(record)) return false;
+    if (!record || held(record) || record.phase === 'reconciliation_required' || record.inFlight.length) return false;
     appendExecutionCapacityHistory(record, record.pending.map(input => ({ ...input, state: 'terminal' as const, outcome: 'cancelled' as const })));
     record.pending = [];
     record.phase = 'cancelled';
@@ -516,12 +518,28 @@ export function executionCapacityRecoveryReceipt(record: ExecutionCapacityRecord
     backendKey, sessionBackendKey: capacityBackendKey(row),
     digest: createHash('sha256').update(JSON.stringify({ record: { ...record, revision: record.revision ?? 0 }, backendKey })).digest('hex') });
 }
-function recoveryReceiptMatches(record: ExecutionCapacityRecord, receipt: ExecutionCapacityRecoveryReceipt, row?: Session): boolean {
-  const current = executionCapacityRecoveryReceipt(record, row, record.recoveryFence?.backendKey ?? receipt.backendKey);
-  return current.backendKey === receipt.backendKey && current.token === receipt.token && current.ownerEpoch === receipt.ownerEpoch && current.revision === receipt.revision
+function recoveryExecutionIdentityMatches(current: ExecutionCapacityRecoveryReceipt, receipt: ExecutionCapacityRecoveryReceipt): boolean {
+  return current.backendKey === receipt.backendKey && current.token === receipt.token && current.ownerEpoch === receipt.ownerEpoch
     && current.workerGeneration === receipt.workerGeneration && current.workerPid === receipt.workerPid
     && current.workerProcStart === receipt.workerProcStart && current.spawnAttempted === receipt.spawnAttempted
-    && current.sessionBackendKey === receipt.sessionBackendKey && current.digest === receipt.digest;
+    && current.sessionBackendKey === receipt.sessionBackendKey;
+}
+function recoveryReceiptMatches(record: ExecutionCapacityRecord, receipt: ExecutionCapacityRecoveryReceipt, row?: Session): boolean {
+  const current = executionCapacityRecoveryReceipt(record, row, record.recoveryFence?.backendKey ?? receipt.backendKey);
+  return recoveryExecutionIdentityMatches(current, receipt) && current.revision === receipt.revision && current.digest === receipt.digest;
+}
+/**
+ * Remote close can await provider cancellation while the still-current worker
+ * settles a terminal. That legitimate write advances revision/digest without
+ * changing the execution being closed. Re-stamp only after the close path has
+ * proved teardown, and only when every immutable execution identity field still
+ * matches. Generic recovery/replay continues to require the exact old digest.
+ */
+export function refreshExecutionCapacityCloseReceipt(record: ExecutionCapacityRecord, row: Session | undefined,
+  receipt: ExecutionCapacityRecoveryReceipt): ExecutionCapacityRecoveryReceipt | undefined {
+  const current = executionCapacityRecoveryReceipt(record, row, record.recoveryFence?.backendKey ?? receipt.backendKey);
+  return recoveryExecutionIdentityMatches(current, receipt)
+    ? executionCapacityRecoveryReceipt(record, row, receipt.backendKey) : undefined;
 }
 /** Commit the old-owner fence before any external liveness/backing probe. */
 export function beginExecutionCapacityRecovery(botId: string, sessionId: string, snapshot: ExecutionCapacityRecoveryReceipt,

@@ -6,7 +6,7 @@ import { basename, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawnTsScript } from './helpers/ts-runner.js';
-import { closeRound2ExternalLease, round2ExternalLeaseProvider, round2ReceiverFetch } from './helpers/round2-v3-native-receiver.js';
+import { closeNativeExternalLease, nativeExternalLeaseProvider, nativeReceiverFetch } from './helpers/execution-capacity-v3-native-receiver.js';
 import { GOAL_COMMAND, GOAL_COMMAND_OBJECTIVE, type BotSnapshot, type RunNodeRequest, type RunNodeResult } from '../src/workflows/v3/contract.js';
 import type { ExecutionCapacityPort, ExecutionCapacityPreparation, AttemptLeaseBinding } from '../src/workflows/v3/runtime-host-contract.js';
 let dataDir: string;
@@ -33,7 +33,7 @@ import { serializeFrozenBotSnapshots } from '../src/workflows/v3/bot-resolve.js'
 import { readAndValidateManifest } from '../src/workflows/v3/manifest.js';
 import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from '../src/services/sqlite-compat.js';
 
-const A = 'round2_dag_A', B = 'round2_dag_B';
+const A = 'v3_dag_A', B = 'v3_dag_B';
 let oldConfig: string | undefined;
 let child: ChildProcess | undefined;
 let childOutput: { stdout: string; stderr: string };
@@ -69,7 +69,7 @@ function aPrepared(): ExecutionCapacityPreparation | undefined {
 }
 function aRow() { const p = aPrepared(); return p ? sqlState(observerA!)?.records[p.subject.subjectId] : undefined; }
 function evidenceDir(label: string) {
-  const out = process.env.R2_V3_EVIDENCE;
+  const out = process.env.V3_CAPACITY_EVIDENCE;
   return out ? join(out, label) : undefined;
 }
 function capture(label: string, extra: Record<string, unknown> = {}) {
@@ -95,8 +95,8 @@ async function setupReceiver(disabled: boolean, nativeLease = false, expectedRes
   const receiverData = join(dataDir, 'receiver-B'); mkdirSync(receiverData, { recursive: true });
   const out = evidenceDir(`${runId}${expectedRestore ? '-restored' : ''}-receiver-B`) ?? join(dataDir, 'receiver-evidence');
   childOutput = { stdout: '', stderr: '' };
-  child = spawnTsScript(join(process.cwd(), 'test/helpers/round2-v3-native-receiver.ts'), ['--receiver-server', B, dataDir, out],
-    { cwd: process.cwd(), env: { ...process.env, SESSION_DATA_DIR: receiverData, R2_CAPACITY_DISABLED: disabled ? '1' : '0', R2_REAL_WORKER_LEASE: nativeLease ? '1' : '0', R2_RESTORE_BOOT: expectedRestore ? '1' : '0' },
+  child = spawnTsScript(join(process.cwd(), 'test/helpers/execution-capacity-v3-native-receiver.ts'), ['--receiver-server', B, dataDir, out],
+    { cwd: process.cwd(), env: { ...process.env, SESSION_DATA_DIR: receiverData, CAPACITY_DISABLED: disabled ? '1' : '0', REAL_WORKER_LEASE: nativeLease ? '1' : '0', RESTORE_BOOT: expectedRestore ? '1' : '0' },
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
   child.stdout!.on('data', b => childOutput.stdout += String(b)); child.stderr!.on('data', b => childOutput.stderr += String(b));
   childExit = new Promise((resolve, reject) => { child!.once('error', reject); child!.once('close', (code, signal) => resolve({ code, signal })); });
@@ -111,12 +111,12 @@ async function setupReceiver(disabled: boolean, nativeLease = false, expectedRes
   if (expectedRestore) expect(sqlState(observerB)!.records[expectedRestore.subjectId]).toMatchObject({ token: expectedRestore.token, ownerEpoch: expectedRestore.ownerEpoch, launchStage: 'create_intent', spawnAttempted: false });
   else expect(sqlState(observerB)).toBeUndefined(); // native receiving B has no held quota
   const remote = createRemoteExecutionCapacityPort({ daemon: { larkAppId: B, ipcPort: receiver.port,
-    bootInstanceId: receiver.bootInstanceId, executionCapacityIpcProtocol: 'v1' }, secret: 'round2-synthetic-ipc-secret', fetchImpl: round2ReceiverFetch(child!) });
+    bootInstanceId: receiver.bootInstanceId, executionCapacityIpcProtocol: 'v1' }, secret: 'native-capacity-synthetic-ipc-secret', fetchImpl: nativeReceiverFetch(child!) });
   if (!disabled) await remote.validateReceiver!(B); // real signing/native handler; only port network is mocked
   return remote;
 }
 beforeEach(() => {
-  vi.useRealTimers(); dataDir = mkdtempSync(join(tmpdir(), 'r2-v3-dag-')); oldConfig = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+  vi.useRealTimers(); dataDir = mkdtempSync(join(tmpdir(), 'v3-startup-races-')); oldConfig = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
   const global = join(dataDir, 'global.json'); writeFileSync(global, JSON.stringify({ worker: { memoryAdmissionEnabled: false } }));
   process.env.BOTMUX_GLOBAL_CONFIG_FILE = global; invalidateGlobalConfigCache();
   acquired = []; nativeStarts = []; timeline = []; executions = []; ordinary = undefined; running = undefined; child = undefined;
@@ -160,7 +160,7 @@ async function fixture(id: string, nodeIds: Array<'A' | 'B'>, opts: { hold?: boo
   for (const app of [A, B]) registerBot({ larkAppId: app, larkAppSecret: '', apiOnly: true, cliId: 'codex',
     executionConcurrency: { enabled: !disabled, totalPerBot: 1, defaultPerInitiator: 1, maxWaitMs: 600000 } });
   store.init(A);
-  const external = round2ExternalLeaseProvider(binding => { acquired.push(structuredClone(binding)); timeline.push(`lease:${binding.attemptId}`); });
+  const external = nativeExternalLeaseProvider(binding => { acquired.push(structuredClone(binding)); timeline.push(`lease:${binding.attemptId}`); });
   const realLease = opts.nativeWorker ? createBotmuxAttemptLeaseProvider() : undefined;
   const provider = realLease ? { ...realLease, acquire(binding: AttemptLeaseBinding) {
     acquired.push(structuredClone(binding)); timeline.push(`lease:${binding.attemptId}`); return realLease.acquire(binding);
@@ -170,8 +170,8 @@ async function fixture(id: string, nodeIds: Array<'A' | 'B'>, opts: { hold?: boo
   if (opts.hold !== false) {
     // Real ordinary-session startup admission, with no external start attempt.
     // Its teardown is therefore natively qualified absence, not .killed proof.
-    const row = store.createSession('oc_r2_ordinary', 'om_r2_ordinary', 'ordinary reservation', 'group');
-    const held = admitExecutionCapacity({ botId: A, sessionId: row.sessionId, bootId: 'round2-ordinary-no-external-start',
+    const row = store.createSession('oc_v3_ordinary', 'om_v3_ordinary', 'ordinary reservation', 'group');
+    const held = admitExecutionCapacity({ botId: A, sessionId: row.sessionId, bootId: 'v3-ordinary-no-external-start',
       policy: resolveExecutionConcurrencyPolicy({ enabled: true, totalPerBot: 1, defaultPerInitiator: 1 }),
       request: { id: 'ordinary-original', kind: 'fork', payload: { content: 'ordinary original input' }, turnId: 'ordinary-original', state: 'prepared', admittedAt: Date.now() } });
     if (held.kind !== 'dispatch') throw new Error('fixture ordinary startup reservation not admitted');
@@ -201,7 +201,7 @@ async function fixture(id: string, nodeIds: Array<'A' | 'B'>, opts: { hold?: boo
   const snapshots = new Map<string, BotSnapshot>([[ 'A', { larkAppId: opts.swapReceivers ? B : A, cliId: 'codex', workingDir: dataDir } ], [ 'B', { larkAppId: opts.sameReceiver || opts.swapReceivers ? A : B, cliId: 'codex', workingDir: dataDir } ]]);
   writeFileSync(join(runDir, 'dag.json'), JSON.stringify(dag));
   writeFileSync(join(runDir, 'bots.snapshot.json'), JSON.stringify(serializeFrozenBotSnapshots(snapshots)));
-  const chatBinding = { larkAppId: A, chatId: 'oc_r2_run', ownerOpenId: 'ou_r2_owner' };
+  const chatBinding = { larkAppId: A, chatId: 'oc_v3_run', ownerOpenId: 'ou_v3_owner' };
   publishRunEnvelopeOnce(runDir, makeManualCliRunEnvelope({ runId: id, createdAt: new Date().toISOString(), authorizedAt: new Date().toISOString(),
     chatBinding, artifacts: { dag: artifactRef(runDir, 'dag.json'), botSnapshots: artifactRef(runDir, 'bots.snapshot.json') } }));
   expect(loadAuthorizedV3Run(runDir).dag.runId).toBe(id);
@@ -227,7 +227,7 @@ async function fixture(id: string, nodeIds: Array<'A' | 'B'>, opts: { hold?: boo
       let done = false;
       const finish = (status: RunNodeResult['status'] = 'ok') => {
         if (done) return; done = true;
-        closeRound2ExternalLease({ runId: request.runId, attemptId: request.attemptId, attemptDir: request.attemptDir });
+        closeNativeExternalLease({ runId: request.runId, attemptId: request.attemptId, attemptDir: request.attemptDir });
         resolve({ status, manifestPath: request.env.BOTMUX_GOAL_MANIFEST_PATH });
       };
       executions.push({ request, finish }); request.cancelSignal?.addEventListener('abort', () => finish('cancelled'), { once: true });
@@ -271,15 +271,15 @@ function waitRow(nodeId: string) {
 }
 function cut(kind: 'cancel' | 'revision' | 'proposal') {
   if (kind === 'cancel') {
-    appendEventDurable(join(runDir, 'journal.ndjson'), { type: 'runCancelRequested', cancelRequestId: 'independent-cut', by: 'ou_r2_controller' });
+    appendEventDurable(join(runDir, 'journal.ndjson'), { type: 'runCancelRequested', cancelRequestId: 'independent-cut', by: 'ou_v3_controller' });
     return { kind: 'cancel' };
   }
   return applyV3RunEdit({ baseDir: dataDir, runId, baseRevision: 1,
     patch: kind === 'revision' ? [{ op: 'reassign', nodeId: 'A', bot: 'B' }] : [{ op: 'updateNode', nodeId: 'A', set: { goal: 'independent proposed replacement' } }],
-    caller: { openId: kind === 'revision' ? 'ou_r2_owner' : 'ou_r2_other', origin: 'human' },
+    caller: { openId: kind === 'revision' ? 'ou_v3_owner' : 'ou_v3_other', origin: 'human' },
     resolveNewBotSnapshot: () => { throw new Error('both authorized snapshots already exist'); } });
 }
-describe('independent round2 live grant/control concurrency', () => {
+describe('live grant/control concurrency', () => {
   it('IC-V3-GLOBAL-AFTER-GRANT: a delivered capacity grant waits behind the now-full workflow global cap', async () => {
     await fixture('ic-global-after-grant', ['A', 'B'], { globalCap: 1 }); const p = await durableAWait();
     await ready(() => nativeStarts.includes('B'), 'native free B'); releaseOrdinary();
@@ -420,9 +420,9 @@ function captureStartup(label: string, prepared: ExecutionCapacityPreparation, e
     if (!stable) throw new Error(`new fixture collector could not obtain a stable main/WAL pair for ${app}`);
   }
   const binding = { runId: prepared.subject.runId!, attemptId: prepared.subject.attemptId!, attemptDir: prepared.subject.attemptDir! };
-  const backendPath = join(binding.attemptDir, 'round2-external-lease.json'), settlementPath = join(binding.attemptDir, 'execution-capacity-settlement.json');
+  const backendPath = join(binding.attemptDir, 'native-capacity-external-lease.json'), settlementPath = join(binding.attemptDir, 'execution-capacity-settlement.json');
   const journalPath = join(runDir, 'journal.ndjson'); copyFileSync(journalPath, join(dir, 'journal.ndjson'));
-  for (const path of [join(binding.attemptDir, 'execution-capacity-request.json'), backendPath, settlementPath, join(binding.attemptDir, '.worker-fence.json'), join(binding.attemptDir, 'round2-native-worker.ndjson')]) {
+  for (const path of [join(binding.attemptDir, 'execution-capacity-request.json'), backendPath, settlementPath, join(binding.attemptDir, '.worker-fence.json'), join(binding.attemptDir, 'v3-native-worker.ndjson')]) {
     if (existsSync(path)) copyFileSync(path, join(dir, basename(path)));
   }
   writeFileSync(join(dir, 'observed.json'), JSON.stringify({ label, runtime: process.version, receiverRuntime: receiver.runtime,
@@ -474,7 +474,7 @@ describe('post-await exact native startup authority', () => {
         expect(oldRow()).toMatchObject({ token: grant.token, ownerEpoch: grant.ownerEpoch, launchStage: 'bound', spawnAttempted: false });
         expect(oldRow().leaseIdentity).toBeDefined(); expect(acquired).toEqual([binding]);
         expect(provider.lookup!(binding)).toEqual({ status: 'present', acquisition });
-        expect(JSON.parse(readFileSync(join(binding.attemptDir, 'round2-external-lease.json'), 'utf8')).closed).toBe(false);
+        expect(JSON.parse(readFileSync(join(binding.attemptDir, 'native-capacity-external-lease.json'), 'utf8')).closed).toBe(false);
         expect(events().filter(e => e.type === 'nodeDispatched' && e.attemptId === binding.attemptId)).toHaveLength(1);
         expect(runNode).not.toHaveBeenCalled(); expect(nativeStarts).toEqual([]);
         const decision = startupCut(kind);
@@ -515,7 +515,7 @@ let dispatchDelivery: ((grant: CapacityGrant, phase: 'spawn' | 'init' | 'input')
 let nativeChildren: Array<{ child: ChildProcess; request: RunNodeRequest; sent: any[]; stdout: string; stderr: string; birth?: string; end?: { code: number | null; signal: NodeJS.Signals | null }; exit: Promise<{ code: number | null; signal: NodeJS.Signals | null }> }>;
 beforeEach(() => { dispatchDelivery = undefined; nativeChildren = []; });
 function realPoolRunNode(request: RunNodeRequest): Promise<RunNodeResult> {
-  const pool = createEphemeralPool({ executionCapacity: capacity, workerPath: join(process.cwd(), 'test/helpers/round2-v3-startup-worker.ts'),
+  const pool = createEphemeralPool({ executionCapacity: capacity, workerPath: join(process.cwd(), 'test/helpers/execution-capacity-v3-startup-worker.ts'),
     quiesceMs: 1, cancelGraceMs: 1000, manifestPollMs: 10, manifestSettleMs: 10,
     resolveLarkAppSecret: () => 'owned-synthetic-worker-secret', resolveBot: app => getBot(app).config,
     factory: { spawn(opts) {
@@ -537,7 +537,7 @@ function realPoolRunNode(request: RunNodeRequest): Promise<RunNodeResult> {
 }
 function nativeChildProjection() {
   return nativeChildren.map(w => {
-    const path = join(w.request.attemptDir, 'round2-native-worker.ndjson');
+    const path = join(w.request.attemptDir, 'v3-native-worker.ndjson');
     return { pid: w.child.pid, birth: w.birth, spawnargs: w.child.spawnargs, attemptId: w.request.attemptId,
       attemptDir: w.request.attemptDir, sent: w.sent, end: w.end, stdout: w.stdout, stderr: w.stderr,
       trace: existsSync(path) ? readFileSync(path, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : [] };
@@ -552,8 +552,8 @@ async function drainStartupFixtureChildren() {
   const dir = evidenceDir(captureLabel || runId); if (!dir) return;
   mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, 'native-workers-after-join.json'), JSON.stringify(nativeChildProjection(), null, 2));
   for (const row of nativeChildren) {
-    const path = join(row.request.attemptDir, 'round2-native-worker.ndjson');
-    if (existsSync(path)) copyFileSync(path, join(dir, `${row.child.pid}-round2-native-worker.ndjson`));
+    const path = join(row.request.attemptDir, 'v3-native-worker.ndjson');
+    if (existsSync(path)) copyFileSync(path, join(dir, `${row.child.pid}-v3-native-worker.ndjson`));
   }
 }
 function originalPreparation(grant: CapacityGrant): ExecutionCapacityPreparation {
@@ -679,7 +679,7 @@ function loopStartupCut(kind: 'control' | 'cancel' | 'signal' | 'remove' | 'prop
     patch: kind === 'remove' ? [{ op: 'removeNode', nodeId: 'fix' }, { op: 'setDepends', nodeId: 'after', depends: [] }]
       : kind === 'proposal' ? [{ op: 'updateNode', nodeId: 'fix', set: { maxIterations: 1 } }]
       : [{ op: 'reassign', nodeId: 'fix', bot: 'B' }],
-    caller: { openId: kind === 'proposal' ? 'ou_r2_other' : 'ou_r2_owner', origin: 'human' },
+    caller: { openId: kind === 'proposal' ? 'ou_v3_other' : 'ou_v3_owner', origin: 'human' },
     resolveNewBotSnapshot: () => { throw new Error('both original frozen receiver snapshots exist'); } });
   expect(decision).toMatchObject({ kind: kind === 'remove' ? 'applied' : kind === 'proposal' ? 'proposed' : 'invalid' });
   if (kind === 'reassign-refused') expect(hash(readFileSync(join(runDir, 'journal.ndjson')))).toBe(journalHash);
@@ -814,11 +814,11 @@ describe('restored original lease after fresh native receiver acknowledgement', 
           await finishSuccess();
         } else {
           expect(runNode.mock.calls.filter(([r]) => r.attemptId === binding!.attemptId)).toEqual([]);
-          expect(existsSync(join(binding.attemptDir, 'round2-external-lease.json')),
+          expect(existsSync(join(binding.attemptDir, 'native-capacity-external-lease.json')),
             'no-dispatch original lease tombstone must not be finalized').toBe(true);
-          expect(JSON.parse(readFileSync(join(binding.attemptDir, 'round2-external-lease.json'), 'utf8')).closed,
+          expect(JSON.parse(readFileSync(join(binding.attemptDir, 'native-capacity-external-lease.json'), 'utf8')).closed,
             'original present lease must use exact close/settlement, not silent failUnexecuted absence refusal').toBe(true);
-          // RL4-token-retention: no native journal open/close exists here.
+          // exact-token-retention: no native journal open/close exists here.
           // Original token clearing expectations are archived with the raw FAIL.
           const retained = sqlState(observerB!)!.records[prepared.subject.subjectId];
           expect(retained.token).toBe(original.token);
@@ -833,7 +833,7 @@ describe('restored original lease after fresh native receiver acknowledgement', 
       } finally {
         release?.();
         // Test-only external ownership cleanup; never counted as product proof.
-        if (binding && existsSync(join(binding.attemptDir, 'round2-external-lease.json'))) closeRound2ExternalLease(binding);
+        if (binding && existsSync(join(binding.attemptDir, 'native-capacity-external-lease.json'))) closeNativeExternalLease(binding);
       }
     });
   }
@@ -861,7 +861,7 @@ describe('restored no-dispatch original lease fail-closed conservation', () => {
         captureStartup(`PA-V3-RESTORE-NOOPEN-${kind}`, prepared,
           { original, acquisition, decision, observed: await observedRuntime(), cleanupCalls: cleanup.mock.calls });
         const row = sqlState(observerB!)!.records[prepared.subject.subjectId];
-        const leaseFile = join(binding.attemptDir, 'round2-external-lease.json');
+        const leaseFile = join(binding.attemptDir, 'native-capacity-external-lease.json');
         expect(existsSync(leaseFile), 'unqualified no-open settlement cannot finalize the original tombstone').toBe(true);
         expect(JSON.parse(readFileSync(leaseFile, 'utf8'))).toMatchObject({ binding, acquisition, closed: true });
         expect(row).toMatchObject({ token: original.token, ownerEpoch: original.ownerEpoch,
@@ -879,17 +879,17 @@ describe('restored no-dispatch original lease fail-closed conservation', () => {
           'nodeAttemptDrained', 'nodeSucceeded', 'nodeFailed'].includes(e.type))).toEqual([]);
       } finally {
         release?.();
-        if (binding && existsSync(join(binding.attemptDir, 'round2-external-lease.json'))) closeRound2ExternalLease(binding);
+        if (binding && existsSync(join(binding.attemptDir, 'native-capacity-external-lease.json'))) closeNativeExternalLease(binding);
       }
     });
   }
 });
 
 describe('finalizer observation positive external-port control', () => {
-  it('RL4 finalizer detector delegates exactly one qualified external finalize call', () => {
+  it('external-port finalizer detector delegates exactly one qualified external finalize call', () => {
     const binding = { runId: 'detector-only', attemptId: 'probe#001/attempts/001',
       attemptDir: join(dataDir, 'detector-only', 'probe#001/attempts/001') };
-    const provider = round2ExternalLeaseProvider();
+    const provider = nativeExternalLeaseProvider();
     const acquisition = provider.acquire(binding);
     provider.closeBeforeExecution(binding, acquisition, 'pre_aborted');
     const calls = observeOriginalLeaseFinalizers(provider);
@@ -928,7 +928,7 @@ describe('durable journal-only cut during physical startup ACK delivery', () => 
   }
 });
 
-// Independent 0ef900 visibility probe: source-bound read-only native receiver
+// Read-only native receiver visibility probe: source-bound receiver output
 // observation. Never creates another ledger, fake Session or settlement proof.
 async function independentReceiverQuery() {
   const id = `independent-query-${Date.now()}`;
@@ -946,18 +946,18 @@ async function independentReceiverQuery() {
   });
 }
 
-describe('R4 real scheduler withdrawal retry ownership', () => {
-  it('M4-WITHDRAW-RETRY: cancelled post-create fault retains duty then converges without lease or fake dispatch', async () => {
+describe('scheduler withdrawal retry ownership', () => {
+  it('WITHDRAW-RETRY: cancelled post-create fault retains duty then converges without lease or fake dispatch', async () => {
     let release!: () => void, hit = false, grant!: CapacityGrant;
     const barrier = new Promise<void>(resolve => { release = resolve; });
     createDelivery = async g => { if (hit) return; hit = true; grant = g; await barrier; };
     let writer: DatabaseSyncLike | undefined;
     try {
-      await fixture('r4-withdraw-retry', ['A'], { hold: false, swapReceivers: true });
+      await fixture('withdraw-retry', ['A'], { hold: false, swapReceivers: true });
       await ready(() => hit, 'real committed create ACK');
       const prepared = aPrepared()!, before = hash(readFileSync(join(prepared.subject.attemptDir!, 'execution-capacity-request.json')));
       writer = openDatabaseSyncOrThrow(join(receiver.sqliteDir, 'sessions.db'));
-      writer.exec(`CREATE TRIGGER r4_withdraw_fault BEFORE UPDATE ON executing_session_capacity WHEN instr(OLD.value, '${grant.token}') > 0 AND instr(NEW.value, '${grant.token}') = 0 BEGIN SELECT RAISE(ABORT, 'R4_WITHDRAW_RELEASE_FAULT'); END`);
+      writer.exec(`CREATE TRIGGER withdraw_fault BEFORE UPDATE ON executing_session_capacity WHEN instr(OLD.value, '${grant.token}') > 0 AND instr(NEW.value, '${grant.token}') = 0 BEGIN SELECT RAISE(ABORT, 'WITHDRAW_RELEASE_FAULT'); END`);
       cut('cancel'); release();
       await ready(() => events().some(e => e.type === 'nodeCapacityAdmissionWithdrawn'), 'scheduling-only withdrawal audit');
       const duty = join(prepared.subject.attemptDir!, `execution-capacity-rollback-${hash(grant.token)}.json`);
@@ -965,49 +965,49 @@ describe('R4 real scheduler withdrawal retry ownership', () => {
       expect(JSON.parse(readFileSync(duty, 'utf8'))).toMatchObject({ status: 'pending', grant });
       expect(sqlState(observerB!)!.records[grant.subjectId].token).toBe(grant.token);
       expect(acquired).toEqual([]); expect(nativeStarts).toEqual([]);
-      writer.exec('DROP TRIGGER r4_withdraw_fault'); writer.close(); writer = undefined;
+      writer.exec('DROP TRIGGER withdraw_fault'); writer.close(); writer = undefined;
       await ready(() => !sqlState(observerB!)!.records[grant.subjectId].token, 'same-owner durable rollback retry');
       expect(await running).toMatchObject({ reason: 'terminal', runStatus: 'cancelled' });
       expect(events().filter(e => ['nodeDispatched', 'nodeWorkerFenceArmed', 'nodeAttemptDrained'].includes(e.type))).toEqual([]);
       expect(sqlState(observerB!)!.records[grant.subjectId].history).toMatchObject([{ id: grant.requestId, outcome: 'not_started' }]);
       expect(hash(readFileSync(join(prepared.subject.attemptDir!, 'execution-capacity-request.json')))).toBe(before);
-      captureStartup('M4-WITHDRAW-RETRY', prepared, { grant });
-    } finally { if (writer) { writer.exec('DROP TRIGGER IF EXISTS r4_withdraw_fault'); writer.close(); } release?.(); }
+      captureStartup('WITHDRAW-RETRY', prepared, { grant });
+    } finally { if (writer) { writer.exec('DROP TRIGGER IF EXISTS withdraw_fault'); writer.close(); } release?.(); }
   });
 });
 
-// Independent m1 scheduling progress: hold delivery of a real committed ACK,
+// Per-node scheduling progress: hold delivery of a real committed ACK,
 // without replacing capacity, the journal, or the scheduler's decision logic.
-describe('R4 m1 per-node remote acknowledgement progress', () => {
-  for (const phase of ['create', 'bind'] as const) it(`m1-ASYNC-${phase}: an independent ready node starts while remote ${phase} ACK is withheld`, async () => {
+describe('per-node remote acknowledgement progress', () => {
+  for (const phase of ['create', 'bind'] as const) it(`ASYNC-${phase}: an independent ready node starts while remote ${phase} ACK is withheld`, async () => {
     let release!: () => void, hit = false;
     const barrier = new Promise<void>(resolve => { release = resolve; });
     const hold = async (g: CapacityGrant) => { if (g.receiverBot !== B || hit) return; hit = true; await barrier; };
     if (phase === 'create') createDelivery = hold; else bindDelivery = hold;
     try {
-      await fixture(`r4-m1-${phase}`, ['A', 'B'], { hold: false, swapReceivers: true, gateB: true });
+      await fixture(`remote-ack-${phase}`, ['A', 'B'], { hold: false, swapReceivers: true, gateB: true });
       await ready(() => hit, `real ${phase} acknowledgement barrier`);
       const gate = events().find(e => e.type === 'gateDispatched' && e.nodeId === 'B') as Extract<ReturnType<typeof events>[number], { type: 'gateDispatched' }>;
       expect(gate).toBeDefined();
-      appendEventDurable(join(runDir, 'journal.ndjson'), { type: 'gateResolved', nodeId: 'B', instanceId: gate.instanceId, waitId: gate.waitId, resolution: 'approved', by: 'ou_r2_owner' });
+      appendEventDurable(join(runDir, 'journal.ndjson'), { type: 'gateResolved', nodeId: 'B', instanceId: gate.instanceId, waitId: gate.waitId, resolution: 'approved', by: 'ou_v3_owner' });
       await sleep(400);
-      captureStartup(`m1-ASYNC-${phase}-held`, aPrepared()!, { phase, hit, nativeWorkers: nativeChildProjection() });
+      captureStartup(`ASYNC-${phase}-held`, aPrepared()!, { phase, hit, nativeWorkers: nativeChildProjection() });
       expect(nativeStarts, 'independent ready B must not wait behind A remote IPC').toContain('B');
       expect(nativeStarts).not.toContain('A');
       release(); await ready(() => nativeStarts.includes('A'), 'A after original ACK delivery'); await finishSuccess();
     } finally { release?.(); }
   });
-  it('m1-ASYNC-control: ordinary independent nodes dispatch once without an ACK barrier', async () => {
-    await fixture('r4-m1-control', ['A', 'B'], { hold: false, swapReceivers: true });
+  it('ASYNC-control: ordinary independent nodes dispatch once without an ACK barrier', async () => {
+    await fixture('remote-ack-control', ['A', 'B'], { hold: false, swapReceivers: true });
     await ready(() => nativeStarts.length === 2, 'both ordinary native ingress controls');
     expect([...nativeStarts].sort()).toEqual(['A', 'B']); await finishSuccess();
   });
 });
 
 // F01 receiver classification is exact and durable; no accounting or execution action.
-describe('F01 durable reconciliation mark contract', () => {
+describe('durable reconciliation mark contract', () => {
   for (const check of ['exact-idempotent', 'wrong-identity'] as const) {
-    it(`F01-RECONCILIATION-${check}: original receipt classification cannot release or mutate another generation`, async () => {
+    it(`RECONCILIATION-${check}: original receipt classification cannot release or mutate another generation`, async () => {
       let release!: () => void, hit = false, original!: CapacityGrant, acquisition!: LeaseAcquisition;
       let prepared!: ExecutionCapacityPreparation;
       const barrier = new Promise<void>(resolve => { release = resolve; });
@@ -1040,21 +1040,21 @@ describe('F01 durable reconciliation mark contract', () => {
         expect(persisted.snapshot.find((row: any) => row.subject.subjectId === original.subjectId)).toMatchObject({
           token: original.token, phase: 'reconciliation_required', heldReason: reason });
         startupCut('cancel'); release(); await sleep(300);
-        captureStartup(`F01-RECONCILIATION-${check}`, prepared, { original, acquisition, once, after: raw().value, finalizeCalls: finalized });
+        captureStartup(`RECONCILIATION-${check}`, prepared, { original, acquisition, once, after: raw().value, finalizeCalls: finalized });
         expect(sqlState(observerB!)!.records[original.subjectId]).toMatchObject({ token: original.token, ownerEpoch: original.ownerEpoch,
           inFlight: [{ id: prepared.requestId, state: 'prepared' }] });
         expect(runNode.mock.calls.filter(([r]) => r.attemptId === binding!.attemptId)).toEqual([]);
         expect(finalized.filter(b => b.attemptId === binding!.attemptId)).toEqual([]);
         expect(events().filter(e => 'attemptId' in e && e.attemptId === binding!.attemptId &&
           ['nodeDispatched','nodeWorkerFenceArmed','nodeAttemptDrained','nodeSucceeded','nodeFailed'].includes(e.type))).toEqual([]);
-      } finally { release?.(); if (binding) closeRound2ExternalLease(binding); }
+      } finally { release?.(); if (binding) closeNativeExternalLease(binding); }
     }, 20000);
   }
 });
 
-describe('independent 0ef900 restored prefix visibility during periodic wake', () => {
+describe('restored prefix visibility during periodic wake', () => {
   for (const kind of ['cancel', 'proposal'] as const) {
-    it(`IC0EF-RL4-QUERY-${kind}: physically closed no-dispatch original must be observable as reconciliation rather than an active startup`, async () => {
+    it(`RESTORE-QUERY-${kind}: physically closed no-dispatch original must be observable as reconciliation rather than an active startup`, async () => {
       let release!: () => void, hit = false, original!: CapacityGrant;
       let prepared!: ExecutionCapacityPreparation, acquisition!: LeaseAcquisition;
       const barrier = new Promise<void>(resolve => { release = resolve; });
@@ -1077,7 +1077,7 @@ describe('independent 0ef900 restored prefix visibility during periodic wake', (
         }
         const nativeQuery = await independentReceiverQuery();
         const queried = nativeQuery.snapshot.find((row: any) => row.subject.subjectId === original.subjectId);
-        captureStartup(`IC0EF-RL4-QUERY-${kind}`, prepared, { original, acquisition, decision, nativeQuery,
+        captureStartup(`RESTORE-QUERY-${kind}`, prepared, { original, acquisition, decision, nativeQuery,
           observed: await observedRuntime(), inputHash, afterHash: hash(readFileSync(file)), finalizeCalls: finalized });
         expect(nativeQuery.pid).toBe(receiver.processId);
         expect(nativeQuery.pid).not.toBe(process.pid);
@@ -1086,20 +1086,20 @@ describe('independent 0ef900 restored prefix visibility during periodic wake', (
         expect(row.inFlight).toMatchObject([{ id: prepared.requestId, state: 'prepared' }]);
         expect(hash(readFileSync(file))).toBe(inputHash);
         expect(provider.lookup!(binding)).toEqual({ status: 'present', acquisition });
-        expect(JSON.parse(readFileSync(join(binding.attemptDir, 'round2-external-lease.json'), 'utf8')).closed).toBe(true);
+        expect(JSON.parse(readFileSync(join(binding.attemptDir, 'native-capacity-external-lease.json'), 'utf8')).closed).toBe(true);
         expect(acquired.filter(b => b.attemptId === binding!.attemptId)).toHaveLength(1);
         expect(runNode.mock.calls.filter(([r]) => r.attemptId === binding!.attemptId)).toEqual([]);
         expect(finalized.filter(b => b.attemptId === binding!.attemptId)).toEqual([]);
         expect(row.terminalProof).toBeUndefined();
         expect(events().filter(e => 'attemptId' in e && e.attemptId === binding!.attemptId &&
           ['nodeDispatched','nodeWorkerFenceArmed','nodeAttemptDrained','nodeSucceeded','nodeFailed'].includes(e.type))).toEqual([]);
-        // Design §104 and named RL4-token-retention require reconciliation.
+        // Design §104 and named exact-token-retention require reconciliation.
         // Querying the real receiver prevents a fake local dashboard projection.
         expect(queried, 'closed unqualified restored lease is reconciliation, not still-starting work')
           .toMatchObject({ token: original.token, phase: 'reconciliation_required' });
       } finally {
         release?.();
-        if (binding && existsSync(join(binding.attemptDir, 'round2-external-lease.json'))) closeRound2ExternalLease(binding);
+        if (binding && existsSync(join(binding.attemptDir, 'native-capacity-external-lease.json'))) closeNativeExternalLease(binding);
       }
     }, 20000);
   }

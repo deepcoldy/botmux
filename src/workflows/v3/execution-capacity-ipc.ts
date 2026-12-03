@@ -122,8 +122,8 @@ export function createExecutionCapacityIpcHandler(authority: CapacityIpcAuthorit
       const operation = req.url?.slice(`${EXECUTION_CAPACITY_IPC_PREFIX}/`.length);
       const body = JSON.parse(verified.bodyRaw) as Record<string, unknown>;
       if (operation === 'check') {
-        if (body.receiverBot !== authority.receiverBot || !v3ExecutionCapacityEnabled(authority.receiverBot)) return reply(503, { ok: false, error: 'capacity receiver configuration unavailable' });
-        return reply(200, { ok: true, receiverBot: authority.receiverBot });
+        if (body.receiverBot !== authority.receiverBot) return reply(503, { ok: false, error: 'capacity receiver configuration unavailable' });
+        return reply(200, { ok: true, receiverBot: authority.receiverBot, enabled: v3ExecutionCapacityEnabled(authority.receiverBot) });
       }
       if (operation === 'birth') {
         if (body.sourceBot !== authority.receiverBot || typeof body.runId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(body.runId)) throw new Error('run birth receiver/source mismatch');
@@ -268,6 +268,17 @@ export function createRemoteExecutionCapacityPort(input: {
     return origins.get(grant.subjectId)!;
   };
   let settlementTarget = target;
+  let receiverEnabled: boolean | undefined;
+  async function resolveReceiver(receiver: string): Promise<boolean> {
+    if (receiver !== target.larkAppId) throw new Error('capacity receiver mismatch');
+    const response = await call('check', { receiverBot: receiver });
+    const enabled: unknown = response.body.enabled;
+    if (response.status !== 200 || response.body.receiverBot !== receiver || typeof enabled !== 'boolean') {
+      throw new Error('capacity receiver policy response is unavailable');
+    }
+    receiverEnabled = enabled;
+    return enabled;
+  }
   async function reconcile(operation: 'complete' | 'recover' | 'fail' | 'rollback', body: unknown) {
     try { return await call(operation, body, settlementTarget); }
     catch (error) {
@@ -306,8 +317,13 @@ export function createRemoteExecutionCapacityPort(input: {
     const next = previous.then(() => authorized(grant, operation)); pending.set(grant.token, next); void next.catch(() => {});
   };
   return {
-    enabled: receiver => receiver === target.larkAppId && v3ExecutionCapacityEnabled(receiver),
-    async validateReceiver(receiver) { await call('check', { receiverBot: receiver }); },
+    // Before the first authenticated check, fail closed rather than treating a
+    // sender-local disabled/stale value as receiver authority.
+    enabled: receiver => receiver === target.larkAppId && (receiverEnabled ?? true),
+    resolveReceiver,
+    async validateReceiver(receiver) {
+      if (!await resolveReceiver(receiver)) throw new Error('capacity receiver policy disabled');
+    },
     async reserve(prepared, signal) {
       if (prepared.subject.receiverBot !== target.larkAppId) throw new Error('capacity receiver mismatch');
       const sourceBot = (prepared.snapshot.chatBinding as { larkAppId?: string } | undefined)?.larkAppId ?? target.larkAppId;

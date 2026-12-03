@@ -49,7 +49,7 @@ if(spec.stage==='recover'){
  const observationStarted=Date.now();const observationBudgetMs=4000;
  while(!queuedSettled&&Date.now()-observationStarted<observationBudgetMs)await new Promise(r=>setTimeout(r,20));
  const queuedSettledBeforeAbort=queuedSettled;const finiteBeforeAbort=facts();
- if(!queuedSettled)abort.abort('finite P01 native release observation expired');
+ if(!queuedSettled)abort.abort('finite native release observation expired');
  const queuedOutcome=await waiting;writeFileSync(spec.output,JSON.stringify({stage:spec.stage,outcome,originalCalls,recoveryEntry,before,afterTicks,heldAfterRecovery,queuedSettledBeforeManual:settledBeforeManual,manual:{repaired,finalized,proof},finiteObservation:{observationBudgetMs,elapsedMs:Date.now()-observationStarted,queuedSettledBeforeAbort,cleanupAbortIssued:!queuedSettledBeforeAbort,beforeAbort:finiteBeforeAbort},rawErrors,queuedOutcome,final:facts()},null,2));process.exit(0);
 }
 throw new Error('unknown private stage');

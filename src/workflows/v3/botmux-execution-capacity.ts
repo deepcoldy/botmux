@@ -20,6 +20,11 @@ import { createBotmuxAttemptLeaseProvider } from './botmux-attempt-lease.js';
 import type { ExecutionCapacityPort, ExecutionCapacityGrant, AttemptLeaseBinding, AttemptLeaseProvider } from './runtime-host-contract.js';
 
 const installed = new Map<string, ExecutionCapacityPort>();
+interface CapacityObservationRetryQueue {
+  pending: Map<string, Array<() => void>>;
+  timer?: NodeJS.Timeout;
+}
+const observationRetryQueues = new Map<string, CapacityObservationRetryQueue>();
 function policy(receiverBot: string) {
   let local;
   try { local = getBot(receiverBot).config.executionConcurrency; } catch { local = undefined; }
@@ -33,11 +38,18 @@ export function botmuxExecutionCapacityPort(receiverBot?: string): ExecutionCapa
     if (readGlobalConfig().executionConcurrency?.enabled) throw new Error('execution capacity policy requires an installed receiving Bot adapter');
     return undefined;
   }
-  if (!policy(app).enabled) return undefined;
   const root = config.session.dataDir;
   const local = executionCapacityOwnedBotId() === app;
+  const locallyEnabled = policy(app).enabled;
+  if (local && !locallyEnabled) return undefined;
   const daemon = local ? undefined : findOnlineDaemon(app, root);
-  if (!local && !daemon) throw new Error('execution capacity receiving daemon is unavailable');
+  // Discovering a modern remote adapter does not enable capacity. The facade
+  // authenticates its receiver policy before routing new work. An absent/legacy
+  // receiver with a locally disabled policy retains the historical direct path.
+  if (!local && (!daemon || (daemon.executionCapacityIpcProtocol !== 'v1' && !locallyEnabled))) {
+    if (locallyEnabled) throw new Error('execution capacity receiving daemon is unavailable');
+    return undefined;
+  }
   const key = JSON.stringify([app, root, local ? 'local' : [daemon!.ipcPort, daemon!.bootInstanceId, daemon!.executionCapacityIpcProtocol]]);
   let port = installed.get(key);
   if (!port) {
@@ -55,6 +67,10 @@ export function routeExecutionCapacityPorts(targets: ReadonlyMap<string, Executi
     enabled: app => targets.get(app)?.enabled(app) ?? false,
     reserve: (prepared, signal) => target(prepared.subject.receiverBot).reserve(prepared, signal),
     validateReceiver: async app => { const port = target(app); if (port.validateReceiver) await port.validateReceiver(app); },
+    resolveReceiver: async app => {
+      const port = target(app);
+      return port.resolveReceiver ? port.resolveReceiver(app) : port.enabled(app);
+    },
     createIntent: grant => target(grant.receiverBot).createIntent(grant),
     bind: (grant, acquisition) => target(grant.receiverBot).bind(grant, acquisition),
     beforeDispatch: (grant, phase) => target(grant.receiverBot).beforeDispatch(grant, phase),
@@ -99,24 +115,46 @@ export function createBotmuxExecutionCapacityPort(receiverBot: string, options: 
   if (executionCapacityOwnedBotId() !== receiverBot) throw new Error('capacity adapter installation requires the receiving owned Bot store');
   const root = config.session.dataDir;
   const leaseProvider = options.leaseProvider ?? createBotmuxAttemptLeaseProvider();
-  const pending = new Map<string, Array<() => void>>();
+  // All short-lived adapters for one owned store share the same retry queue.
+  // Allocate timing only on a real failed observation and dispose it at idle.
+  const queueKey = JSON.stringify([receiverBot, root]);
+  let retryQueue = observationRetryQueues.get(queueKey);
+  if (!retryQueue) {
+    retryQueue = { pending: new Map() };
+    observationRetryQueues.set(queueKey, retryQueue);
+  }
+  const retries = retryQueue;
+  const pending = retries.pending;
+  const stopRetryTimer = () => {
+    if (!retries.timer) return;
+    clearInterval(retries.timer);
+    retries.timer = undefined;
+  };
+  const ensureRetryTimer = () => {
+    if (retries.timer || !pending.size) return;
+    retries.timer = setInterval(() => {
+      if (executionCapacityOwnedBotId() !== receiverBot || config.session.dataDir !== root) {
+        stopRetryTimer();
+        return;
+      }
+      for (const [token, entries] of pending) {
+        try { while (entries.length) { entries[0](); entries.shift(); } pending.delete(token); }
+        catch { /* exact stop/terminal proof retains retry responsibility */ }
+      }
+      if (!pending.size) stopRetryTimer();
+    }, 1000);
+    retries.timer.unref();
+  };
   const assertAuthority = () => {
     if (executionCapacityOwnedBotId() !== receiverBot || config.session.dataDir !== root) throw new Error('receiving capacity authority changed');
   };
   const recordFor = (id: string) => { assertAuthority(); return readExecutionCapacityState(receiverBot)?.records[id]; };
   const observe = (grant: ExecutionCapacityGrant, operation: () => void): boolean => {
     const entries = pending.get(grant.token);
-    if (entries) { entries.push(operation); return false; }
+    if (entries) { entries.push(operation); ensureRetryTimer(); return false; }
     try { assertAuthority(); operation(); return true; }
-    catch (error) { pending.set(grant.token, [operation]); logger.warn(`[capacity] durable subject observation pending: ${String(error)}`); return false; }
+    catch (error) { pending.set(grant.token, [operation]); ensureRetryTimer(); logger.warn(`[capacity] durable subject observation pending: ${String(error)}`); return false; }
   };
-  const timer = setInterval(() => {
-    if (executionCapacityOwnedBotId() !== receiverBot || config.session.dataDir !== root) return;
-    for (const [token, entries] of pending) {
-      try { while (entries.length) { entries[0](); entries.shift(); } pending.delete(token); }
-      catch { /* exact stop/terminal proof retains retry responsibility */ }
-    }
-  }, 1000); timer.unref();
   const settlementFor = (grant: ExecutionCapacityGrant, proof: string): ExecutionCapacitySettlement | undefined => {
     const row = recordFor(grant.subjectId);
     if (grant.receiverBot !== receiverBot || !row || row.subject?.kind !== 'v3_attempt' || row.subject.receiverBot !== receiverBot || row.ownerEpoch !== grant.ownerEpoch
@@ -310,6 +348,9 @@ export function createBotmuxExecutionCapacityPort(receiverBot: string, options: 
       const row = recordFor(prepared.subject.subjectId);
       if (!row) return true; // reserve never committed; no grant is invented
       if (!row.token) {
+        // Token absence is not no-start proof when an old/uncertain input is
+        // still in flight. Leave reconciliation intact for an exact retry.
+        if (row.phase === 'reconciliation_required' || row.inFlight.length) return false;
         cancelWaitingExecutionCapacity(receiverBot, prepared.subject.subjectId);
         return true;
       }

@@ -107,7 +107,7 @@ afterEach(async context => {
     if (child && child.exitCode === null && child.signalCode === null) {
       await new Promise<void>(resolve => { child!.once('exit', () => resolve()); child!.kill('SIGTERM'); });
     }
-    const out = process.env.ROUND2_ORDINARY_EVIDENCE;
+    const out = process.env.ORDINARY_CAPACITY_EVIDENCE;
     if (out) {
       const directory = join(out, createHash('sha256').update(context.task.name).digest('hex').slice(0, 16));
       mkdirSync(directory, { recursive: true });

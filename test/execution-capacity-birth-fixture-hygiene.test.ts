@@ -59,7 +59,7 @@ export default { ...original, test: { ...original.test, projects } };\n`);
       '--reporter=json', `--outputFile=${output}`];
     const started = Date.now();
     const observed = spawnSync('bun', args, { cwd, env, timeout: 45000, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
-    const proof = process.env.ROUND2_ORDINARY_EVIDENCE;
+    const proof = process.env.ORDINARY_CAPACITY_EVIDENCE;
     if (proof) {
       const directory = join(proof, 'hygiene-nested', options.failFinish ? 'failure' : options.archive ? 'archive' : 'default');
       mkdirSync(directory, { recursive: true });

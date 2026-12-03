@@ -1452,6 +1452,8 @@ interface ResolvedDashboardSettings {
    *  `handoffIdentity` whether those runs hand their initiator's identity to
    *  the node bots. */
   workflow: { enabled: boolean; nodeExecutor: 'ephemeral' | 'bot'; handoffIdentity: boolean };
+  /** Machine-wide execution admission defaults; null = not configured (off). */
+  executionConcurrency: import('./core/execution-capacity-policy.js').ExecutionConcurrencyConfig | null;
   /** Machine-wide Claude Code prompt-cache default; null = not configured. */
   promptCache: import('./services/prompt-cache-policy.js').PromptCacheConfig | null;
   /** Machine-wide automatic continuation after provider failures; null = not configured (off). */
@@ -2193,6 +2195,7 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
       olderThanHours: resolveCleanupHours(global.sessionCleanup),
       intervalMinutes: resolveCleanupIntervalMs(global.sessionCleanup) / 60_000,
     },
+    executionConcurrency: global.executionConcurrency ?? null,
     promptCache: global.promptCache ?? null,
     providerRecovery: global.providerRecovery ?? null,
     multiTopic: {

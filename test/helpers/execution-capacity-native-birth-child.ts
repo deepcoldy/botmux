@@ -15,7 +15,7 @@ import { createBotmuxExecutionCapacityPort } from '../../src/workflows/v3/botmux
 
 const [phase, root] = process.argv.slice(2);
 if (config.session.dataDir !== root) throw new Error('birth process escaped its declared data fence');
-const APP = 'review_birth_restart';
+const APP = 'native_birth_restart';
 const bot = { larkAppId: APP, larkAppSecret: '', apiOnly: true, cliId: 'claude-code' as const, workingDir: root,
   executionConcurrency: { enabled: true, totalPerBot: 1, defaultPerInitiator: 3 } };
 registerBot(bot); store.init(APP);

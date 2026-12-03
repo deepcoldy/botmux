@@ -30,6 +30,7 @@ vi.mock('../src/core/session-controller.js', async original => ({
 import { registerBot, getBot } from '../src/bot-registry.js';
 import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
 import * as store from '../src/services/session-store.js';
+import { logger } from '../src/utils/logger.js';
 import { TmuxBackend } from '../src/adapters/backend/tmux-backend.js';
 import { forkWorker, sendWorkerInput, initWorkerPool, setActiveSessionsRegistry, closeSession,
   drainExecutionCapacityQueue, reconcileExecutionCapacityBeforeRestore, resumeExecutionCapacityQueue, suspendWorker, __testOnly_setSuspendBackingVerifier } from '../src/core/worker-pool.js';
@@ -108,6 +109,7 @@ describe('administrator exact-token stop recovery', () => {
     exited(w,0); await vi.advanceTimersByTimeAsync(0);
     const result = await pending;
     expect(result.ok).toBe(false); expect(result.error).toContain('admin-release-write-fault');
+    expect(vi.mocked(logger.warn).mock.calls.flat().join(' ')).not.toContain(token);
     expect(record(a).token).toBe(token); expect(b.worker).toBeNull();
     native.exec('DROP TRIGGER reject_admin_release');
     await vi.advanceTimersByTimeAsync(1000);
@@ -156,6 +158,45 @@ describe('administrator exact-token stop recovery', () => {
     expect(record(a).token).toBeUndefined(); expect(b.worker).not.toBeNull();
     const calls=spawned.mock.calls.length; const again=await recover(a,token);
     expect(again.capacityRecovery?.released).toBe(false); expect(spawned).toHaveBeenCalledTimes(calls);
+  });
+  it('releases the captured execution after terminal journaling advances its revision during remote close', async () => {
+    const {a,b,w,token} = await active();
+    a.session.backendType='riff'; a.session.riffParentTaskId='task-capacity-close';
+    a.initConfig={...a.initConfig!,backendType:'riff',backendConfig:{baseUrl:'https://riff.invalid',jwt:'fixture'}};
+    store.updateSession(a.session);
+    const pending=closeSession(a.session.sessionId,{awaitWorkerExit:false});
+    const capturedRevision=record(a).revision;
+    const closeRequest=vi.mocked(w.send).mock.calls.map(call=>call[0] as any)
+      .find(message=>message.type==='close'&&message.requestId);
+    expect(closeRequest).toBeDefined();
+    expect(a.worker).toBe(w);
+    expect(record(a).inFlight).toHaveLength(1);
+    terminal(w,a,'first');
+    expect(record(a).revision).toBeGreaterThan(capturedRevision!);
+    expect(record(a).token).toBe(token);
+    w.emit('message',{type:'close_result',requestId:closeRequest.requestId,ok:true,taskId:'task-capacity-close'});
+    await vi.advanceTimersByTimeAsync(0);
+    exited(w,0); await vi.advanceTimersByTimeAsync(0);
+    const result=await pending;
+    expect(result.ok).toBe(true);
+    expect(record(a).token).toBeUndefined(); expect(b.worker).not.toBeNull();
+  });
+  it('does not re-stamp a close receipt after its owner epoch changes during remote close', async () => {
+    const {a,b,w,token} = await active();
+    a.session.backendType='riff'; a.session.riffParentTaskId='task-capacity-close';
+    a.initConfig={...a.initConfig!,backendType:'riff',backendConfig:{baseUrl:'https://riff.invalid',jwt:'fixture'}};
+    store.updateSession(a.session);
+    const pending=closeSession(a.session.sessionId,{awaitWorkerExit:false});
+    const closeRequest=vi.mocked(w.send).mock.calls.map(call=>call[0] as any)
+      .find(message=>message.type==='close'&&message.requestId);
+    terminal(w,a,'first');
+    store.mutateExecutionCapacity(APP,state=>{state.records[a.session.sessionId].ownerEpoch='replacement-owner';});
+    w.emit('message',{type:'close_result',requestId:closeRequest.requestId,ok:true,taskId:'task-capacity-close'});
+    await vi.advanceTimersByTimeAsync(0);
+    exited(w,0); await vi.advanceTimersByTimeAsync(0);
+    expect((await pending).ok).toBe(true);
+    expect(record(a).token).toBe(token); expect(record(a).ownerEpoch).toBe('replacement-owner');
+    expect(b.worker).toBeNull();
   });
   it('late exit after timeout cannot release or wake a waiter', async () => {
     const {a,b,w,token}=await active(); const pending=recover(a);

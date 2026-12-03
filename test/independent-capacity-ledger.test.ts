@@ -39,12 +39,12 @@ function fixtureRecoveryReceipt(s: Session, bootId: string) {
   const snapshot = executionCapacityRecoveryReceipt(record, store.getOwnedSession(s.sessionId), record.recoveryFence?.backendKey ?? `component-fixture:${APP}:${s.sessionId}`);
   const receipt = beginExecutionCapacityRecovery(APP, s.sessionId, snapshot, bootId);
   if (!receipt || receipt.staleSnapshot) throw new Error('component fixture could not fence its exact original snapshot');
-  console.log('R2_LEGACY_FIXTURE_FENCED', JSON.stringify({ scope: 'component-only', snapshot, receipt }));
+  console.log('RECOVERY_LEGACY_FIXTURE_FENCED', JSON.stringify({ scope: 'component-only', snapshot, receipt }));
   return Object.freeze(receipt);
 }
 function fixtureBackingAbsent(receipt: ExecutionCapacityRecoveryReceipt) {
   // No current-store/epoch read after the simulated backing observation.
-  console.log('R2_LEGACY_FIXTURE_PROBE', JSON.stringify({ scope: 'component-only; no actual external absence claim', kind: 'backing_absent', receipt }));
+  console.log('RECOVERY_LEGACY_FIXTURE_PROBE', JSON.stringify({ scope: 'component-only; no actual external absence claim', kind: 'backing_absent', receipt }));
   return { receipt, kind: 'backing_absent' as const };
 }
 // Supply the new proof argument without changing any original expect() byte.
@@ -232,7 +232,7 @@ describe('independent native durable adversarial probes', () => {
     expect(held()).toHaveLength(0);
     expect(state().records[s.sessionId].history.map(i => i.outcome)).toEqual(['cancelled', 'cancelled']);
   });
-  it('R2 component control - unregistered teardown cannot release attempted execution; a new pre-probe proof can', () => {
+  it('unregistered teardown cannot release attempted execution; a new pre-probe proof can', () => {
     const s = row(1), a = started(s, 'uncertain', policy(), input('uncertain'), true);
     expect(releaseExecutionCapacityAfterTeardown(APP, s.sessionId, 1, a.token)).toBe(false);
     expect(held()[0].token).toBe(a.token);
@@ -244,7 +244,7 @@ describe('independent native durable adversarial probes', () => {
     expect(releaseExecutionCapacityAfterTeardown(APP, s.sessionId, 1, a.token)).toBe(false);
     expect(held()).toHaveLength(0); expect(dequeue()).toBeUndefined();
   });
-  it('R2 component control - a registered teardown proof is rejected after an intervening durable mutation', () => {
+  it('a registered teardown proof is rejected after an intervening durable mutation', () => {
     const s = row(1), a = started(s, 'uncertain', policy(), input('uncertain'), true);
     fixtureAuthorizeTeardown(s, 1, a.token);
     const key = fixtureTeardownKey(APP, s.sessionId, 1, a.token);

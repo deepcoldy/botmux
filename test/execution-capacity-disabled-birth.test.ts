@@ -18,7 +18,7 @@ import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import { invalidateGlobalConfigCache } from '../src/global-config.js';
 import { initWorkerPool, setActiveSessionsRegistry, forkWorker } from '../src/core/worker-pool.js';
 import { spawnDashboardSession } from '../src/core/session-manager.js';
-const APP = 'capacity_review_off';
+const APP = 'capacity_disabled_off';
 const active = new Map<string, DaemonSession>();
 const bot = (enabled?: boolean) => ({ larkAppId: APP, larkAppSecret: '', apiOnly: true, cliId: 'codex' as const,
   ...(enabled !== undefined ? { executionConcurrency: { enabled, totalPerBot: 1, defaultPerInitiator: 1 } } : {}) });
@@ -32,7 +32,7 @@ function authorityTables() {
   finally { db.close(); }
 }
 beforeEach(() => {
-  dataDir = mkdtempSync(join(tmpdir(), 'capacity-review-off-')); process.env.BOTMUX_GLOBAL_CONFIG_FILE = join(dataDir, 'global.json');
+  dataDir = mkdtempSync(join(tmpdir(), 'capacity-disabled-off-')); process.env.BOTMUX_GLOBAL_CONFIG_FILE = join(dataDir, 'global.json');
   configure(); store.init(APP); active.clear(); setActiveSessionsRegistry(undefined);
   initWorkerPool({ sessionReply: async () => 'om_no_external_reply', getSessionWorkingDir: () => dataDir, getActiveCount: () => active.size, closeSession: () => {} });
   spawnWorkerMock.mockClear(); spawnWorkerMock.mockImplementation(() => Object.assign(new EventEmitter(), { pid: 99999999, killed: false, connected: true,

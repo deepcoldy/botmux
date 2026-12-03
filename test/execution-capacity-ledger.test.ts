@@ -216,6 +216,36 @@ describe('durable execution-capacity component', () => {
     expect(admit(row, 'same', p).kind).toBe('duplicate');
     expect(state().records[row.sessionId].pending).toHaveLength(1);
   });
+  it('rejects changed payloads for a reused request ID before every duplicate or retry path', () => {
+    const p = policy({ totalPerBot: 1, defaultPerInitiator: 1 });
+    const executing = session(0), waiting = session(1), retryable = session(2);
+    dispatch(executing, 'shared-id', p);
+    expect(admit(executing, 'shared-id', p).kind).toBe('duplicate');
+    expect(admit(executing, 'shared-id', p, request('shared-id', 'edited while executing')))
+      .toEqual({ kind: 'rejected', reason: 'input_id_conflict' });
+    expect(state().records[executing.sessionId].inFlight[0].payload.content).toBe('shared-id');
+
+    expect(admit(waiting, 'shared-id', p).kind).toBe('waiting');
+    expect(admit(waiting, 'shared-id', p, request('shared-id', 'edited while queued')))
+      .toEqual({ kind: 'rejected', reason: 'input_id_conflict' });
+    expect(state().records[waiting.sessionId].pending).toHaveLength(1);
+
+    const first = admit(retryable, 'shared-id', p, request('shared-id', 'original retryable'));
+    expect(first.kind).toBe('waiting');
+    // Give the retryable row its own pre-spawn reservation, then fail before any
+    // spawn/IPC prefix so the original request enters the not_started history.
+    finish(executing, 'shared-id');
+    const selected = dequeue(p);
+    expect(selected?.sessionId).toBe(waiting.sessionId);
+    markExecutionCapacityDispatch(APP, waiting.sessionId, selected!.token, selected!.request.id, 1);
+    finish(waiting, 'shared-id');
+    const retryGrant = dequeue(p);
+    expect(retryGrant?.sessionId).toBe(retryable.sessionId);
+    failExecutionCapacityStart(APP, retryable.sessionId, retryGrant!.token, 'fixture_not_started', retryGrant!.ownerEpoch);
+    expect(admit(retryable, 'shared-id', p, request('shared-id', 'edited before retry')))
+      .toEqual({ kind: 'rejected', reason: 'input_id_conflict' });
+    expect(admit(retryable, 'shared-id', p, request('shared-id', 'original retryable')).kind).toBe('dispatch');
+  });
   it('cancels a waiter without replaying its old input on a later new task', () => {
     const p = policy({ totalPerBot: 1 });
     const first = session(0), row = session(1);
@@ -290,8 +320,8 @@ describe('durable execution-capacity component', () => {
   it('releases backing-absence capacity but fences ambiguous delivered input', () => {
     const row = session(0);
     dispatch(row, 'possibly-delivered');
-    // R2/approved review correction: authoritative absence carries the exact
-    // fenced receipt. The original release/quarantine assertions stay intact.
+    // Authoritative absence carries the exact fenced receipt; ambiguous input
+    // remains quarantined while the reservation is released.
     const snapshot = executionCapacityRecoveryReceipt(state().records[row.sessionId], store.getOwnedSession(row.sessionId));
     const receipt = beginExecutionCapacityRecovery(APP, row.sessionId, snapshot, 'boot-2')!;
     reconcileExecutionCapacity(APP, row.sessionId, 'absent', 'boot-2', receipt.token, { receipt, kind: 'backing_absent' });
@@ -385,7 +415,7 @@ describe('execution-concurrency real configuration carrier', () => {
     expect(() => normalizeExecutionConcurrencyConfig({ enabled: true, defaultPerInitiator: -1 })).toThrow();
     process.env.BOTMUX_GLOBAL_CONFIG_FILE = join(dataDir, 'bad.json');
     writeFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE, JSON.stringify({ executionConcurrency: { enabled: true, totalPerBot: 'typo' } }));
-    // Approved R5 semantic migration: first invalid must throw; a later bad
+    // The first invalid read must throw; a later bad
     // revision must retain the most recently valid global snapshot.
     expect(() => readGlobalConfig()).toThrow(/executionConcurrency\.totalPerBot/);
     writeFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE, JSON.stringify({ executionConcurrency: { enabled: true, defaultPerInitiator: 2, totalPerBot: 5 } }));

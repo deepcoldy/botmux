@@ -7,7 +7,7 @@ import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { BotSnapshot, RunNodeRequest, RunNodeResult } from '../../src/workflows/v3/contract.js';
 import type { ExecutionCapacityGrant, ExecutionCapacityPort, AttemptLeaseBinding } from '../../src/workflows/v3/runtime-host-contract.js';
-import { closeRound2ExternalLease, round2ExternalLeaseProvider, round2ReceiverFetch, ROUND2_RECEIVER_BOOT_ID } from './round2-v3-native-receiver.js';
+import { closeNativeExternalLease, nativeExternalLeaseProvider, nativeReceiverFetch, NATIVE_RECEIVER_BOOT_ID } from './execution-capacity-v3-native-receiver.js';
 import { spawnNodeTsScript } from './ts-runner.js';
 
 async function main() {
@@ -57,7 +57,7 @@ async function main() {
     executionConcurrency: { enabled: true, totalPerBot: 1, defaultPerInitiator: 1, maxWaitMs: 600000 } });
   setActiveSessionsRegistry(undefined); initWorkerPool({ getSessionWorkingDir: () => dataDir, getActiveCount: () => 0, closeSession: () => {}, sessionReply: async () => 'fixture-no-network' });
   store.init(A);
-  const provider = round2ExternalLeaseProvider(binding => { acquired.push(structuredClone(binding)); });
+  const provider = nativeExternalLeaseProvider(binding => { acquired.push(structuredClone(binding)); });
   const local = createBotmuxExecutionCapacityPort(A, { leaseProvider: provider });
   const row = store.createSession('oc_guard224a_holder', 'om_guard224a_holder', 'ordinary no-spawn holder', 'group');
   const held = admitExecutionCapacity({ botId: A, sessionId: row.sessionId, bootId: getDaemonBootId(),
@@ -67,7 +67,7 @@ async function main() {
   let receiverChild: ChildProcess | undefined;
   try {
     const receiverData = join(dataDir, 'receiver-B'); mkdirSync(receiverData, { recursive: true });
-    receiverChild = spawnNodeTsScript(join(process.cwd(), 'test/helpers/round2-v3-native-receiver.ts'), ['--receiver-server', B, dataDir, join(evidence, 'receiver-B')],
+    receiverChild = spawnNodeTsScript(join(process.cwd(), 'test/helpers/execution-capacity-v3-native-receiver.ts'), ['--receiver-server', B, dataDir, join(evidence, 'receiver-B')],
       { cwd: process.cwd(), env: { ...process.env, SESSION_DATA_DIR: receiverData }, stdio: ['ignore','pipe','pipe','ipc'] });
     receiverChild.stdout!.on('data', b => appendFileSync(join(evidence, 'receiver.stdout.raw'), b));
     receiverChild.stderr!.on('data', b => appendFileSync(join(evidence, 'receiver.stderr.raw'), b));
@@ -80,12 +80,12 @@ async function main() {
       receiverChild!.once('exit', (code,signal) => { clearTimeout(timer); reject(new Error(`native receiver premature exit ${code}/${signal}`)); });
     });
     emit('receiver-ready', { receiver, spawnargs: receiverChild.spawnargs });
-    const transport = round2ReceiverFetch(receiverChild);
+    const transport = nativeReceiverFetch(receiverChild);
     const fetchImpl = (async (...args: Parameters<typeof fetch>) => {
       appendFileSync(join(evidence, 'signed-ipc-requests.ndjson'), JSON.stringify({ url: String(args[0]), method: args[1]?.method, headers: Object.fromEntries(new Headers(args[1]?.headers)), body: args[1]?.body })+'\n');
       return await transport(...args);
     }) as typeof fetch;
-    const remote = createRemoteExecutionCapacityPort({ daemon: { larkAppId: B, ipcPort: receiver.port, bootInstanceId: ROUND2_RECEIVER_BOOT_ID, executionCapacityIpcProtocol: 'v1' }, secret: 'round2-synthetic-ipc-secret', fetchImpl });
+    const remote = createRemoteExecutionCapacityPort({ daemon: { larkAppId: B, ipcPort: receiver.port, bootInstanceId: NATIVE_RECEIVER_BOOT_ID, executionCapacityIpcProtocol: 'v1' }, secret: 'native-capacity-synthetic-ipc-secret', fetchImpl });
     await remote.validateReceiver!(B);
     const routed = routeExecutionCapacityPorts(new Map([[A,local],[B,remote]]));
     let deliveryRelease!: () => void; const delivery = new Promise<void>(r => { deliveryRelease = r; });
@@ -124,7 +124,7 @@ async function main() {
       writeFileSync(request.env.BOTMUX_GOAL_MANIFEST_PATH,JSON.stringify({schemaVersion:1,status:failedPeer?'fail':'ok',summary:'external worker fixture result',files:[{name:'out',path:'out.md',kind:'markdown',bytes:Buffer.byteLength(content),sha256:createHash('sha256').update(content).digest('hex'),mime:'text/markdown'}],
         ...(failedPeer?{error:{code:scenario==='peer-blocked'?'GUARD224A_PEER_BLOCKED':'GUARD224A_PEER_FAILED',message:'synthetic external worker failure',retryable:scenario==='peer-blocked'}}:{})}));
       if (request.node.id==='B') await remoteCompletion;
-      closeRound2ExternalLease({runId:request.runId,attemptId:request.attemptId,attemptDir:request.attemptDir});
+      closeNativeExternalLease({runId:request.runId,attemptId:request.attemptId,attemptDir:request.attemptDir});
       return {status:'ok',manifestPath:request.env.BOTMUX_GOAL_MANIFEST_PATH};
     };
     const running = runWorkflow(dag,{executionCapacity:capacity,attemptLeaseProvider:provider,runNode,resolveBotSnapshot:s=>snapshots.get(s!)!,

@@ -6,7 +6,7 @@ import { basename, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawnTsScript } from './helpers/ts-runner.js';
-import { closeRound2ExternalLease, round2ExternalLeaseProvider, round2ReceiverFetch, ROUND2_RECEIVER_BOOT_ID } from './helpers/round2-v3-native-receiver.js';
+import { closeNativeExternalLease, nativeExternalLeaseProvider, nativeReceiverFetch, NATIVE_RECEIVER_BOOT_ID } from './helpers/execution-capacity-v3-native-receiver.js';
 import type { BotSnapshot, RunNodeRequest, RunNodeResult } from '../src/workflows/v3/contract.js';
 import type { ExecutionCapacityPort, ExecutionCapacityPreparation, AttemptLeaseBinding } from '../src/workflows/v3/runtime-host-contract.js';
 let dataDir: string;
@@ -31,7 +31,7 @@ import { serializeFrozenBotSnapshots } from '../src/workflows/v3/bot-resolve.js'
 import { readAndValidateManifest } from '../src/workflows/v3/manifest.js';
 import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from '../src/services/sqlite-compat.js';
 
-const A = 'round2_dag_A', B = 'round2_dag_B';
+const A = 'native-capacity_dag_A', B = 'native-capacity_dag_B';
 let oldConfig: string | undefined;
 let child: ChildProcess | undefined;
 let childOutput: { stdout: string; stderr: string };
@@ -66,7 +66,7 @@ function aPrepared(): ExecutionCapacityPreparation | undefined {
   return readExecutionCapacityPreparation({ runId, attemptId: 'A#001/attempts/001', attemptDir: join(runDir, 'A#001/attempts/001') });
 }
 function evidenceDir(label: string) {
-  const out = process.env.R2_V3_EVIDENCE;
+  const out = process.env.V3_CAPACITY_EVIDENCE;
   return out ? join(out, label) : undefined;
 }
 function capture(label: string, extra: Record<string, unknown> = {}) {
@@ -92,8 +92,8 @@ async function setupReceiver(disabled: boolean) {
   const receiverData = join(dataDir, 'receiver-B'); mkdirSync(receiverData, { recursive: true });
   const out = evidenceDir(`${runId}-receiver-B`) ?? join(dataDir, 'receiver-evidence');
   childOutput = { stdout: '', stderr: '' };
-  child = spawnTsScript(join(process.cwd(), 'test/helpers/round2-v3-native-receiver.ts'), ['--receiver-server', B, dataDir, out],
-    { cwd: process.cwd(), env: { ...process.env, SESSION_DATA_DIR: receiverData, R2_CAPACITY_DISABLED: disabled ? '1' : '0' },
+  child = spawnTsScript(join(process.cwd(), 'test/helpers/execution-capacity-v3-native-receiver.ts'), ['--receiver-server', B, dataDir, out],
+    { cwd: process.cwd(), env: { ...process.env, SESSION_DATA_DIR: receiverData, CAPACITY_DISABLED: disabled ? '1' : '0' },
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
   child.stdout!.on('data', b => childOutput.stdout += String(b)); child.stderr!.on('data', b => childOutput.stderr += String(b));
   childExit = new Promise((resolve, reject) => { child!.once('error', reject); child!.once('close', (code, signal) => resolve({ code, signal })); });
@@ -107,12 +107,12 @@ async function setupReceiver(disabled: boolean) {
   expect(observerB.prepare('SELECT session_id FROM sessions').all()).toHaveLength(0);
   expect(sqlState(observerB)).toBeUndefined(); // native receiving B has no held quota
   const remote = createRemoteExecutionCapacityPort({ daemon: { larkAppId: B, ipcPort: receiver.port,
-    bootInstanceId: ROUND2_RECEIVER_BOOT_ID, executionCapacityIpcProtocol: 'v1' }, secret: 'round2-synthetic-ipc-secret', fetchImpl: round2ReceiverFetch(child!) });
+    bootInstanceId: NATIVE_RECEIVER_BOOT_ID, executionCapacityIpcProtocol: 'v1' }, secret: 'native-capacity-synthetic-ipc-secret', fetchImpl: nativeReceiverFetch(child!) });
   if (!disabled) await remote.validateReceiver!(B); // real signing/native handler; only port network is mocked
   return remote;
 }
 beforeEach(() => {
-  vi.useRealTimers(); dataDir = mkdtempSync(join(tmpdir(), 'r2-v3-dag-')); oldConfig = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+  vi.useRealTimers(); dataDir = mkdtempSync(join(tmpdir(), 'capacity-v3-dag-')); oldConfig = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
   const global = join(dataDir, 'global.json'); writeFileSync(global, JSON.stringify({ worker: { memoryAdmissionEnabled: false } }));
   process.env.BOTMUX_GLOBAL_CONFIG_FILE = global; invalidateGlobalConfigCache();
   acquired = []; nativeStarts = []; timeline = []; executions = []; ordinary = undefined; running = undefined; child = undefined;
@@ -155,14 +155,14 @@ async function fixture(id: string, nodeIds: Array<'A' | 'B'>, opts: { hold?: boo
   for (const app of [A, B]) registerBot({ larkAppId: app, larkAppSecret: '', apiOnly: true, cliId: 'codex',
     executionConcurrency: { enabled: !disabled, totalPerBot: 1, defaultPerInitiator: 1, maxWaitMs: 600000 } });
   store.init(A);
-  const provider = round2ExternalLeaseProvider(binding => { acquired.push(structuredClone(binding)); timeline.push(`lease:${binding.attemptId}`); });
+  const provider = nativeExternalLeaseProvider(binding => { acquired.push(structuredClone(binding)); timeline.push(`lease:${binding.attemptId}`); });
   const local = createBotmuxExecutionCapacityPort(A, { leaseProvider: provider });
   observerA = openDatabaseSyncOrThrow(join(store.sessionStoreSqliteDir(A, dataDir), 'sessions.db'), { readOnly: true });
   if (opts.hold !== false) {
     // Real ordinary-session startup admission, with no external start attempt.
     // Its teardown is therefore natively qualified absence, not .killed proof.
-    const row = store.createSession('oc_r2_ordinary', 'om_r2_ordinary', 'ordinary reservation', 'group');
-    const held = admitExecutionCapacity({ botId: A, sessionId: row.sessionId, bootId: 'round2-ordinary-no-external-start',
+    const row = store.createSession('oc_capacity_ordinary', 'om_capacity_ordinary', 'ordinary reservation', 'group');
+    const held = admitExecutionCapacity({ botId: A, sessionId: row.sessionId, bootId: 'native-capacity-ordinary-no-external-start',
       policy: resolveExecutionConcurrencyPolicy({ enabled: true, totalPerBot: 1, defaultPerInitiator: 1 }),
       request: { id: 'ordinary-original', kind: 'fork', payload: { content: 'ordinary original input' }, turnId: 'ordinary-original', state: 'prepared', admittedAt: Date.now() } });
     if (held.kind !== 'dispatch') throw new Error('fixture ordinary startup reservation not admitted');
@@ -179,13 +179,13 @@ async function fixture(id: string, nodeIds: Array<'A' | 'B'>, opts: { hold?: boo
   const snapshots = new Map<string, BotSnapshot>([[ 'A', { larkAppId: opts.swapReceivers ? B : A, cliId: 'codex', workingDir: dataDir } ], [ 'B', { larkAppId: opts.sameReceiver || opts.swapReceivers ? A : B, cliId: 'codex', workingDir: dataDir } ]]);
   writeFileSync(join(runDir, 'dag.json'), JSON.stringify(dag));
   writeFileSync(join(runDir, 'bots.snapshot.json'), JSON.stringify(serializeFrozenBotSnapshots(snapshots)));
-  const chatBinding = { larkAppId: A, chatId: 'oc_r2_run', ownerOpenId: 'ou_r2_owner' };
+  const chatBinding = { larkAppId: A, chatId: 'oc_capacity_run', ownerOpenId: 'ou_capacity_owner' };
   publishRunEnvelopeOnce(runDir, makeManualCliRunEnvelope({ runId: id, createdAt: new Date().toISOString(), authorizedAt: new Date().toISOString(),
     chatBinding, artifacts: { dag: artifactRef(runDir, 'dag.json'), botSnapshots: artifactRef(runDir, 'bots.snapshot.json') } }));
   expect(loadAuthorizedV3Run(runDir).dag.runId).toBe(id);
   const runNode = vi.fn(async (request: RunNodeRequest): Promise<RunNodeResult> => {
     if (request.cancelSignal?.aborted) {
-      closeRound2ExternalLease({ runId: request.runId, attemptId: request.attemptId, attemptDir: request.attemptDir });
+      closeNativeExternalLease({ runId: request.runId, attemptId: request.attemptId, attemptDir: request.attemptDir });
       return { status: 'cancelled', manifestPath: request.env.BOTMUX_GOAL_MANIFEST_PATH };
     }
     timeline.push(`run:${request.attemptId}`);
@@ -204,7 +204,7 @@ async function fixture(id: string, nodeIds: Array<'A' | 'B'>, opts: { hold?: boo
       let done = false;
       const finish = (status: RunNodeResult['status'] = 'ok') => {
         if (done) return; done = true;
-        closeRound2ExternalLease({ runId: request.runId, attemptId: request.attemptId, attemptDir: request.attemptDir });
+        closeNativeExternalLease({ runId: request.runId, attemptId: request.attemptId, attemptDir: request.attemptDir });
         resolve({ status, manifestPath: request.env.BOTMUX_GOAL_MANIFEST_PATH });
       };
       executions.push({ request, finish }); request.cancelSignal?.addEventListener('abort', () => finish('cancelled'), { once: true });

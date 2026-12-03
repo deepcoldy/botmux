@@ -6,7 +6,7 @@ import { basename, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawnTsScript } from './helpers/ts-runner.js';
-import { closeRound2ExternalLease, round2ExternalLeaseProvider, round2ReceiverFetch, ROUND2_RECEIVER_BOOT_ID } from './helpers/round2-v3-native-receiver.js';
+import { closeNativeExternalLease, nativeExternalLeaseProvider, nativeReceiverFetch, NATIVE_RECEIVER_BOOT_ID } from './helpers/execution-capacity-v3-native-receiver.js';
 import type { BotSnapshot, RunNodeRequest, RunNodeResult } from '../src/workflows/v3/contract.js';
 import type { ExecutionCapacityPort, ExecutionCapacityPreparation, AttemptLeaseBinding } from '../src/workflows/v3/runtime-host-contract.js';
 let dataDir: string;
@@ -34,7 +34,7 @@ import { serializeFrozenBotSnapshots } from '../src/workflows/v3/bot-resolve.js'
 import { readAndValidateManifest } from '../src/workflows/v3/manifest.js';
 import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from '../src/services/sqlite-compat.js';
 
-const A = 'round2_dag_A', B = 'round2_dag_B';
+const A = 'v3_dag_A', B = 'v3_dag_B';
 let oldConfig: string | undefined;
 let child: ChildProcess | undefined;
 let childOutput: { stdout: string; stderr: string };
@@ -70,7 +70,7 @@ function aPrepared(): ExecutionCapacityPreparation | undefined {
 }
 function aRow() { const p = aPrepared(); return p ? sqlState(observerA!)?.records[p.subject.subjectId] : undefined; }
 function evidenceDir(label: string) {
-  const out = process.env.R2_V3_EVIDENCE;
+  const out = process.env.V3_CAPACITY_EVIDENCE;
   return out ? join(out, label) : undefined;
 }
 function capture(label: string, extra: Record<string, unknown> = {}) {
@@ -96,8 +96,8 @@ async function setupReceiver(disabled: boolean) {
   const receiverData = join(dataDir, 'receiver-B'); mkdirSync(receiverData, { recursive: true });
   const out = evidenceDir(`${runId}-receiver-B`) ?? join(dataDir, 'receiver-evidence');
   childOutput = { stdout: '', stderr: '' };
-  child = spawnTsScript(join(process.cwd(), 'test/helpers/round2-v3-native-receiver.ts'), ['--receiver-server', B, dataDir, out],
-    { cwd: process.cwd(), env: { ...process.env, SESSION_DATA_DIR: receiverData, R2_CAPACITY_DISABLED: disabled ? '1' : '0' },
+  child = spawnTsScript(join(process.cwd(), 'test/helpers/execution-capacity-v3-native-receiver.ts'), ['--receiver-server', B, dataDir, out],
+    { cwd: process.cwd(), env: { ...process.env, SESSION_DATA_DIR: receiverData, CAPACITY_DISABLED: disabled ? '1' : '0' },
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
   child.stdout!.on('data', b => childOutput.stdout += String(b)); child.stderr!.on('data', b => childOutput.stderr += String(b));
   childExit = new Promise((resolve, reject) => { child!.once('error', reject); child!.once('close', (code, signal) => resolve({ code, signal })); });
@@ -111,12 +111,12 @@ async function setupReceiver(disabled: boolean) {
   expect(observerB.prepare('SELECT session_id FROM sessions').all()).toHaveLength(0);
   expect(sqlState(observerB)).toBeUndefined(); // native receiving B has no held quota
   const remote = createRemoteExecutionCapacityPort({ daemon: { larkAppId: B, ipcPort: receiver.port,
-    bootInstanceId: ROUND2_RECEIVER_BOOT_ID, executionCapacityIpcProtocol: 'v1' }, secret: 'round2-synthetic-ipc-secret', fetchImpl: round2ReceiverFetch(child!) });
+    bootInstanceId: NATIVE_RECEIVER_BOOT_ID, executionCapacityIpcProtocol: 'v1' }, secret: 'native-capacity-synthetic-ipc-secret', fetchImpl: nativeReceiverFetch(child!) });
   if (!disabled) await remote.validateReceiver!(B); // real signing/native handler; only port network is mocked
   return remote;
 }
 beforeEach(() => {
-  vi.useRealTimers(); dataDir = mkdtempSync(join(tmpdir(), 'r2-v3-dag-')); oldConfig = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+  vi.useRealTimers(); dataDir = mkdtempSync(join(tmpdir(), 'v3-dag-')); oldConfig = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
   const global = join(dataDir, 'global.json'); writeFileSync(global, JSON.stringify({ worker: { memoryAdmissionEnabled: false } }));
   process.env.BOTMUX_GLOBAL_CONFIG_FILE = global; invalidateGlobalConfigCache();
   acquired = []; nativeStarts = []; timeline = []; executions = []; ordinary = undefined; running = undefined; child = undefined;
@@ -159,14 +159,14 @@ async function fixture(id: string, nodeIds: Array<'A' | 'B'>, opts: { hold?: boo
   for (const app of [A, B]) registerBot({ larkAppId: app, larkAppSecret: '', apiOnly: true, cliId: 'codex',
     executionConcurrency: { enabled: !disabled, totalPerBot: 1, defaultPerInitiator: 1, maxWaitMs: 600000 } });
   store.init(A);
-  const provider = round2ExternalLeaseProvider(binding => { acquired.push(structuredClone(binding)); timeline.push(`lease:${binding.attemptId}`); });
+  const provider = nativeExternalLeaseProvider(binding => { acquired.push(structuredClone(binding)); timeline.push(`lease:${binding.attemptId}`); });
   const local = createBotmuxExecutionCapacityPort(A, { leaseProvider: provider });
   observerA = openDatabaseSyncOrThrow(join(store.sessionStoreSqliteDir(A, dataDir), 'sessions.db'), { readOnly: true });
   if (opts.hold !== false) {
     // Real ordinary-session startup admission, with no external start attempt.
     // Its teardown is therefore natively qualified absence, not .killed proof.
-    const row = store.createSession('oc_r2_ordinary', 'om_r2_ordinary', 'ordinary reservation', 'group');
-    const held = admitExecutionCapacity({ botId: A, sessionId: row.sessionId, bootId: 'round2-ordinary-no-external-start',
+    const row = store.createSession('oc_v3_ordinary', 'om_v3_ordinary', 'ordinary reservation', 'group');
+    const held = admitExecutionCapacity({ botId: A, sessionId: row.sessionId, bootId: 'v3-ordinary-no-external-start',
       policy: resolveExecutionConcurrencyPolicy({ enabled: true, totalPerBot: 1, defaultPerInitiator: 1 }),
       request: { id: 'ordinary-original', kind: 'fork', payload: { content: 'ordinary original input' }, turnId: 'ordinary-original', state: 'prepared', admittedAt: Date.now() } });
     if (held.kind !== 'dispatch') throw new Error('fixture ordinary startup reservation not admitted');
@@ -177,7 +177,7 @@ async function fixture(id: string, nodeIds: Array<'A' | 'B'>, opts: { hold?: boo
   const snapshots = new Map<string, BotSnapshot>([[ 'A', { larkAppId: A, cliId: 'codex', workingDir: dataDir } ], [ 'B', { larkAppId: B, cliId: 'codex', workingDir: dataDir } ]]);
   writeFileSync(join(runDir, 'dag.json'), JSON.stringify(dag));
   writeFileSync(join(runDir, 'bots.snapshot.json'), JSON.stringify(serializeFrozenBotSnapshots(snapshots)));
-  const chatBinding = { larkAppId: A, chatId: 'oc_r2_run', ownerOpenId: 'ou_r2_owner' };
+  const chatBinding = { larkAppId: A, chatId: 'oc_v3_run', ownerOpenId: 'ou_v3_owner' };
   publishRunEnvelopeOnce(runDir, makeManualCliRunEnvelope({ runId: id, createdAt: new Date().toISOString(), authorizedAt: new Date().toISOString(),
     chatBinding, artifacts: { dag: artifactRef(runDir, 'dag.json'), botSnapshots: artifactRef(runDir, 'bots.snapshot.json') } }));
   expect(loadAuthorizedV3Run(runDir).dag.runId).toBe(id);
@@ -198,7 +198,7 @@ async function fixture(id: string, nodeIds: Array<'A' | 'B'>, opts: { hold?: boo
       let done = false;
       const finish = (status: RunNodeResult['status'] = 'ok') => {
         if (done) return; done = true;
-        closeRound2ExternalLease({ runId: request.runId, attemptId: request.attemptId, attemptDir: request.attemptDir });
+        closeNativeExternalLease({ runId: request.runId, attemptId: request.attemptId, attemptDir: request.attemptDir });
         resolve({ status, manifestPath: request.env.BOTMUX_GOAL_MANIFEST_PATH });
       };
       executions.push({ request, finish }); request.cancelSignal?.addEventListener('abort', () => finish('cancelled'), { once: true });
@@ -233,44 +233,44 @@ async function finishSuccess() {
   expect(await running).toMatchObject({ reason: 'terminal', runStatus: 'succeeded' });
   await ready(() => Object.values(sqlState(observerB!)?.records ?? {}).every((r: any) => !r.token), 'B exact remote settlement');
 }
-describe('round2 v3 pending admission through native DAG/journal and two receiver SQLite authorities', () => {
-  it('R2-V3-DAG-FREE-CONTROL: the same receiving B is enabled, free and dispatches through signed IPC', async () => {
-    await fixture('r2-free-B', ['B']);
+describe('v3 pending admission through native DAG/journal and two receiver SQLite authorities', () => {
+  it('V3-DAG-FREE-CONTROL: the same receiving B is enabled, free and dispatches through signed IPC', async () => {
+    await fixture('v3-free-B', ['B']);
     await ready(() => nativeStarts.includes('B'), 'ordinary enabled free B dispatch');
     expect(nativeStarts).toEqual(['B']); expect(acquired.map(b => b.attemptId)).toEqual(['B#001/attempts/001']);
     expect(events().filter(e => e.type === 'nodeDispatched' && e.nodeId === 'B')).toHaveLength(1);
-    await finishSuccess(); capture('R2-DAG-FREE-CONTROL');
+    await finishSuccess(); capture('V3-DAG-FREE-CONTROL');
   });
-  it('R2-V3-DAG-A-FULL-B-FREE: one durable capacity wait cannot block an independent free B in the SAME workflow', async () => {
-    await fixture('r2-same-dag', ['A', 'B']); await durableAWait();
-    await sleep(500); capture('R2-DAG-A-FULL-B-FREE', { boundedObservationMs: 500 });
+  it('V3-DAG-A-FULL-B-FREE: one durable capacity wait cannot block an independent free B in the SAME workflow', async () => {
+    await fixture('v3-same-dag', ['A', 'B']); await durableAWait();
+    await sleep(500); capture('V3-DAG-A-FULL-B-FREE', { boundedObservationMs: 500 });
     expect(nativeStarts, 'real ready B must dispatch while A has zero attempt lease/worker').toEqual(['B']);
     expect(acquired.filter(b => b.attemptId.startsWith('A#'))).toEqual([]);
     expect(acquired.filter(b => b.attemptId.startsWith('B#'))).toHaveLength(1);
   });
-  it('R2-V3-DAG-JOURNAL-CANCEL: a durable journal cut must cancel pending admission without releasing the unrelated ordinary holder', async () => {
-    await fixture('r2-journal-cancel', ['A', 'B']); await durableAWait();
+  it('V3-DAG-JOURNAL-CANCEL: a durable journal cut must cancel pending admission without releasing the unrelated ordinary holder', async () => {
+    await fixture('v3-journal-cancel', ['A', 'B']); await durableAWait();
     const holder = { ...ordinary! };
-    appendEventDurable(join(runDir, 'journal.ndjson'), { type: 'runCancelRequested', cancelRequestId: 'r2-durable-cancel', by: 'ou_r2_controller' });
-    await sleep(500); capture('R2-DAG-JOURNAL-CANCEL', { boundedObservationMs: 500 });
+    appendEventDurable(join(runDir, 'journal.ndjson'), { type: 'runCancelRequested', cancelRequestId: 'v3-durable-cancel', by: 'ou_v3_controller' });
+    await sleep(500); capture('V3-DAG-JOURNAL-CANCEL', { boundedObservationMs: 500 });
     expect(materialize(events()).runStatus, 'scheduler must consume journal controls while capacity reserve is unresolved').toBe('cancelled');
     expect(aRow().phase).toBe('cancelled'); expect(aRow().token).toBeUndefined();
     expect(sqlState(observerA!)!.records[holder.id].token).toBe(holder.token);
     expect(acquired.filter(b => b.attemptId.startsWith('A#'))).toEqual([]);
   });
-  it('R2-V3-DAG-JOURNAL-GATE: a durable gate resolution progresses free B while A remains queued', async () => {
-    await fixture('r2-gate-while-A-waits', ['A', 'B'], { gateB: true });
+  it('V3-DAG-JOURNAL-GATE: a durable gate resolution progresses free B while A remains queued', async () => {
+    await fixture('v3-gate-while-A-waits', ['A', 'B'], { gateB: true });
     await durableAWait();
     await ready(() => events().some(event => event.type === 'gateDispatched' && event.nodeId === 'B'), 'B gate journal');
     const gate = events().find(event => event.type === 'gateDispatched' && event.nodeId === 'B') as Extract<ReturnType<typeof events>[number], { type: 'gateDispatched' }>;
     appendEventDurable(join(runDir, 'journal.ndjson'), { type: 'gateResolved', nodeId: 'B', instanceId: gate.instanceId,
-      waitId: gate.waitId, resolution: 'approved', by: 'ou_r2_owner' });
-    await sleep(500); capture('R2-DAG-JOURNAL-GATE');
+      waitId: gate.waitId, resolution: 'approved', by: 'ou_v3_owner' });
+    await sleep(500); capture('V3-DAG-JOURNAL-GATE');
     expect(nativeStarts, 'ordinary journal controls must wake the scheduler, not only cancellation/revision').toEqual(['B']);
     expect(aRow().phase).toBe('waiting_for_capacity'); expect(acquired.filter(binding => binding.attemptId.startsWith('A#'))).toEqual([]);
   });
-  it('R2-V3-DAG-GRANT-CONTROL: A resumes the exact durable run/node/attempt/input and acquires only one lease', async () => {
-    const { runNode } = await fixture('r2-exact-grant', ['A']); const p = await durableAWait();
+  it('V3-DAG-GRANT-CONTROL: A resumes the exact durable run/node/attempt/input and acquires only one lease', async () => {
+    const { runNode } = await fixture('v3-exact-grant', ['A']); const p = await durableAWait();
     releaseOrdinary(); await ready(() => nativeStarts.includes('A'), 'A exact driver grant delivery');
     const request = runNode.mock.calls[0][0];
     expect(request).toMatchObject({ runId, attemptId: p.subject.attemptId, node: { id: 'A' }, attemptDir: p.subject.attemptDir,
@@ -278,62 +278,62 @@ describe('round2 v3 pending admission through native DAG/journal and two receive
     expect(acquired).toHaveLength(1); expect(nativeStarts).toEqual(['A']);
     expect(aRow().inFlight[0]).toMatchObject({ id: p.requestId, payload: { content: p.input } });
     expect(events().filter(e => e.type === 'nodeDispatched' && e.nodeId === 'A')).toHaveLength(1);
-    await finishSuccess(); capture('R2-DAG-EXACT-GRANT-CONTROL');
+    await finishSuccess(); capture('V3-DAG-EXACT-GRANT-CONTROL');
     expect(aRow().history[0].id).toBe(p.requestId); expect(aRow().token).toBeUndefined();
   });
-  it('R2-V3-DAG-LATE-GRANT-CANCEL: a cancellation winning before grant converges without lease/native start or duplicate dispatch', async () => {
-    await fixture('r2-late-grant-cancel', ['A']); const p = await durableAWait();
-    appendEventDurable(join(runDir, 'journal.ndjson'), { type: 'runCancelRequested', cancelRequestId: 'r2-late-cut', by: 'ou_r2_controller' });
+  it('V3-DAG-LATE-GRANT-CANCEL: a cancellation winning before grant converges without lease/native start or duplicate dispatch', async () => {
+    await fixture('v3-late-grant-cancel', ['A']); const p = await durableAWait();
+    appendEventDurable(join(runDir, 'journal.ndjson'), { type: 'runCancelRequested', cancelRequestId: 'v3-late-cut', by: 'ou_v3_controller' });
     releaseOrdinary();
     const observedOutcome = await running!.then(outcome => ({ outcome }), error => ({ error: String(error) }));
-    capture('R2-DAG-LATE-GRANT-CANCEL', { observedOutcome });
+    capture('V3-DAG-LATE-GRANT-CANCEL', { observedOutcome });
     expect(acquired).toEqual([]); expect(nativeStarts).toEqual([]); expect(events().filter(e => e.type === 'nodeDispatched')).toEqual([]);
     expect(sqlState(observerA!)!.records[p.subject.subjectId].token).toBeUndefined();
     expect(observedOutcome, 'a grant must re-tick current cancellation, not throw the stale no-progress guard').toMatchObject({ outcome: { reason: 'terminal', runStatus: 'cancelled' } });
   });
-  it('R2-V3-DAG-SIGNAL-CANCEL-CONTROL: cancellation signal withdraws the real waiting driver with no lease or worker', async () => {
-    await fixture('r2-signal-cancel', ['A']); const p = await durableAWait();
-    control.abort('r2 explicit cancellation');
+  it('V3-DAG-SIGNAL-CANCEL-CONTROL: cancellation signal withdraws the real waiting driver with no lease or worker', async () => {
+    await fixture('v3-signal-cancel', ['A']); const p = await durableAWait();
+    control.abort('v3 explicit cancellation');
     expect(await running).toMatchObject({ reason: 'terminal', runStatus: 'cancelled' });
-    capture('R2-DAG-SIGNAL-CANCEL-CONTROL');
+    capture('V3-DAG-SIGNAL-CANCEL-CONTROL');
     expect(aRow()).toMatchObject({ phase: 'cancelled', pending: [], inFlight: [] });
     expect(executionCapacitySubjectDriver(p.subject.subjectId)).toBeUndefined(); expect(acquired).toEqual([]); expect(nativeStarts).toEqual([]);
   });
-  it('R2-V3-DAG-REASSIGN-WAIT: a real accepted revision obsoletes waiting A and dispatches the node on free receiver B', async () => {
-    const { runNode } = await fixture('r2-reassign-wait', ['A']); const p = await durableAWait();
+  it('V3-DAG-REASSIGN-WAIT: a real accepted revision obsoletes waiting A and dispatches the node on free receiver B', async () => {
+    const { runNode } = await fixture('v3-reassign-wait', ['A']); const p = await durableAWait();
     const revision = applyV3RunEdit({ baseDir: dataDir, runId, baseRevision: 1,
-      patch: [{ op: 'reassign', nodeId: 'A', bot: 'B' }], caller: { openId: 'ou_r2_owner', origin: 'human' },
+      patch: [{ op: 'reassign', nodeId: 'A', bot: 'B' }], caller: { openId: 'ou_v3_owner', origin: 'human' },
       resolveNewBotSnapshot: () => { throw new Error('both receivers already have authorized frozen snapshots'); } });
     expect(revision, 'ordinary authenticated run editor must apply the revision, not a fabricated event').toMatchObject({ kind: 'applied', revision: 2 });
     await sleep(500);
     const requests = runNode.mock.calls.map(([r]) => ({ nodeId: r.node.id, receiverBot: r.botSnapshot.larkAppId, attemptId: r.attemptId }));
-    capture('R2-DAG-REASSIGN-WAIT', { revision, requests, boundedObservationMs: 500 });
+    capture('V3-DAG-REASSIGN-WAIT', { revision, requests, boundedObservationMs: 500 });
     expect(requests, 'the obsolete A admission cannot hold the current node on free B').toEqual([
       expect.objectContaining({ nodeId: 'A', receiverBot: B }),
     ]);
     expect(acquired.filter(b => b.attemptId === p.subject.attemptId)).toEqual([]);
     expect(aRow().phase).toBe('cancelled'); expect(executionCapacitySubjectDriver(p.subject.subjectId)).toBeUndefined();
   });
-  it('R2-V3-DAG-PROPOSAL-LATE-GRANT: a real pending revision revokes old dispatch authority before a late grant/lease', async () => {
-    await fixture('r2-proposal-late-grant', ['A']); const p = await durableAWait();
+  it('V3-DAG-PROPOSAL-LATE-GRANT: a real pending revision revokes old dispatch authority before a late grant/lease', async () => {
+    await fixture('v3-proposal-late-grant', ['A']); const p = await durableAWait();
     const proposal = applyV3RunEdit({ baseDir: dataDir, runId, baseRevision: 1,
-      patch: [{ op: 'updateNode', nodeId: 'A', set: { goal: 'proposed replacement goal' } }], caller: { openId: 'ou_r2_other', origin: 'human' },
+      patch: [{ op: 'updateNode', nodeId: 'A', set: { goal: 'proposed replacement goal' } }], caller: { openId: 'ou_v3_other', origin: 'human' },
       resolveNewBotSnapshot: () => { throw new Error('proposal does not add a receiver'); } });
     expect(proposal).toMatchObject({ kind: 'proposed', revision: 2 });
     releaseOrdinary();
     const observedOutcome = await running!.then(outcome => ({ outcome }), error => ({ error: String(error) }));
-    capture('R2-DAG-PROPOSAL-LATE-GRANT', { proposal, observedOutcome });
+    capture('V3-DAG-PROPOSAL-LATE-GRANT', { proposal, observedOutcome });
     expect(acquired).toEqual([]); expect(nativeStarts).toEqual([]);
     expect(sqlState(observerA!)!.records[p.subject.subjectId].token).toBeUndefined();
     expect(observedOutcome, 'revocation must suspend at the pending proposal, not throw the stale no-progress guard')
       .toMatchObject({ outcome: { reason: 'awaitingGate', pendingRevision: 2 } });
   });
-  it('R2-V3-DAG-DISABLED-CONTROL: mixed ordinary/v3 disabled policy retains legacy synchronous two-lease dispatch ordering', async () => {
-    await fixture('r2-disabled-mixed', ['A', 'B'], { disabled: true });
+  it('V3-DAG-DISABLED-CONTROL: mixed ordinary/v3 disabled policy retains legacy synchronous two-lease dispatch ordering', async () => {
+    await fixture('v3-disabled-mixed', ['A', 'B'], { disabled: true });
     await ready(() => nativeStarts.length === 2, 'legacy disabled mixed dispatch');
     expect(timeline).toEqual(['lease:A#001/attempts/001', 'lease:B#001/attempts/001', 'run:A#001/attempts/001', 'run:B#001/attempts/001']);
     expect(nativeStarts).toEqual(['A', 'B']); expect(aPrepared()).toBeUndefined();
     expect(Object.values(sqlState(observerA!)!.records).filter((r: any) => r.subject?.kind === 'v3_attempt')).toEqual([]);
-    expect(sqlState(observerB!)).toBeUndefined(); await finishSuccess(); capture('R2-DAG-DISABLED-CONTROL');
+    expect(sqlState(observerB!)).toBeUndefined(); await finishSuccess(); capture('V3-DAG-DISABLED-CONTROL');
   });
 });
