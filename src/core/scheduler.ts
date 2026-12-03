@@ -619,6 +619,32 @@ export function setScheduleFailureAlert(cb: ScheduleFailureAlert | null): void {
   failureAlert = cb;
 }
 
+/**
+ * Whether a turn of this task is still inside a model session (accepted by a
+ * live worker, not yet at its terminal). A run is settled here once its
+ * dispatch returns, which for a live session is about two seconds after the
+ * prompt was handed to the worker queue — the model may not have started it.
+ * Message triggers ask this as well, so a burst waits in the task's single
+ * queue slot instead of stacking prompts in the session (a paused task's
+ * run-once permit follows the newest run, so an older stacked prompt would be
+ * refused at its write and never reach the model).
+ */
+export type ScheduledTurnOpenProbe = (task: ScheduledTask) => boolean;
+let turnOpenProbe: ScheduledTurnOpenProbe | null = null;
+export function setScheduledTurnOpenProbe(cb: ScheduledTurnOpenProbe | null): void {
+  turnOpenProbe = cb;
+}
+
+function taskTurnStillOpen(task: ScheduledTask): boolean {
+  if (!turnOpenProbe) return false;
+  try {
+    return turnOpenProbe(task);
+  } catch (err) {
+    logger.warn(`[scheduler] Turn-open check failed for ${task.id}: ${err instanceof Error ? err.message : String(err)}`);
+    return false;
+  }
+}
+
 export type ParkedRunCancellationHandler = (task: ScheduledTask, runId: string) => void;
 let parkedRunCancellationHandler: ParkedRunCancellationHandler | null = null;
 export function setParkedRunCancellationHandler(cb: ParkedRunCancellationHandler | null): void {
@@ -2199,15 +2225,24 @@ async function tick(): Promise<void> {
 
   for (const task of tasks) {
     if (!taskBelongsToThisDaemon(task)) continue;
-    // A message that arrived while a run was in flight fires once that run's
-    // dispatch has settled (see fireTaskByMessage). The timed occurrence below
-    // then waits for this run, exactly as it waits for any running run.
+    // A message that arrived while a run was in flight fires once that run has
+    // settled and its turn has left the model session (see fireTaskByMessage).
+    // The timed occurrence below then waits for this run, exactly as it waits
+    // for any running run.
     const queuedMessage = task.messageTriggerState?.pending;
     if (queuedMessage && task.messageTrigger && task.lastStatus !== 'running' && !task.deferredRun) {
-      fireTaskByMessage(task.id, { messageId: queuedMessage.messageId, senderId: queuedMessage.senderId,
-        chatId: queuedMessage.chatId, content: queuedMessage.content, attachments: queuedMessage.attachments,
-        drainPending: true }, task.larkAppId);
-      continue;
+      if (!taskTurnStillOpen(task)) {
+        fireTaskByMessage(task.id, { messageId: queuedMessage.messageId, senderId: queuedMessage.senderId,
+          chatId: queuedMessage.chatId, content: queuedMessage.content, attachments: queuedMessage.attachments,
+          drainPending: true }, task.larkAppId);
+        continue;
+      }
+      // Keep the first due timed occurrence on its existing schedule, but do
+      // not let an unbounded succession of later runs overtake the waiting
+      // message. lastRunAt predates pending.at until one such run has claimed.
+      const pendingAt = Date.parse(queuedMessage.at);
+      const lastRunAt = Date.parse(task.lastRunAt ?? '');
+      if (Number.isFinite(pendingAt) && Number.isFinite(lastRunAt) && lastRunAt >= pendingAt) continue;
     }
     // A parked run is retried on its own clock, independently of enabled /
     // nextRunAt: the occurrence was already consumed and must settle exactly
@@ -3308,8 +3343,10 @@ export function setMessageTrigger(
  * core/schedule-message-trigger.ts). Same claim as runNow — a paused task runs
  * once under a host-issued manual authorization and stays paused — with three
  * differences: the hourly limit / dedupe / one-slot queue are decided in the
- * same authority write as the claim; a run already in flight queues the
- * message instead of failing; and `nextRunAt` is left alone, so a message never
+ * same authority write as the claim; a run already in flight — including one
+ * whose dispatch settled while its turn is still queued or running in the
+ * model session (setScheduledTurnOpenProbe) — queues the message instead of
+ * failing; and `nextRunAt` is left alone, so a message never
  * moves the task's timed occurrence. Tasks whose settlement would consume or
  * re-plan the timed lifecycle (one-shot, finite repeat, until-done) cannot
  * carry a trigger and are refused here too (messageTriggerLifecycleConflict).
@@ -3340,6 +3377,8 @@ export function fireTaskByMessage(
   let decision: ReturnType<typeof decideMessageTrigger> | undefined;
   let ineligible: string | undefined;
   const effectiveAppId = authorityAppId(appId) ?? task.larkAppId ?? appId ?? '';
+  // Read outside the write: it looks at live sessions, not at the task row.
+  const turnOpen = taskTurnStillOpen(task);
   const claimed = mutateRuntimeTask(id, current => {
     if (!current.messageTrigger) return undefined;
     let state = current.messageTriggerState;
@@ -3361,7 +3400,7 @@ export function fireTaskByMessage(
     );
     if (ineligible) return input.drainPending ? { ...current, messageTriggerState: state } : undefined;
     const closingRetryAt = current.untilDone?.status === 'open' ? current.untilDone.finalRetryAt : undefined;
-    const running = current.lastStatus === 'running' || !!current.deferredRun
+    const running = current.lastStatus === 'running' || !!current.deferredRun || turnOpen
       || (!!closingRetryAt && Date.now() < Date.parse(closingRetryAt));
     // A queued message stays queued while the task is still busy.
     if (input.drainPending && running) return undefined;

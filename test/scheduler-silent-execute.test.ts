@@ -32,6 +32,8 @@ import { join } from 'node:path';
 import { ScheduleAuthorityStore } from '../src/services/schedule-authority-store.js';
 import { setScheduleAuthorityStore } from '../src/core/scheduler.js';
 import { isSilentScheduledTurn } from '../src/core/silent-schedule-turns.js';
+import { scheduledTaskTurnOpen } from '../src/core/scheduled-send.js';
+import { turnDispatchedAt } from '../src/core/turn-outcome.js';
 
 // ── in-memory session store ──────────────────────────────────────────────
 const store = new Map<string, Session>();
@@ -1287,6 +1289,53 @@ describe('executeScheduledTask — live-session injection', () => {
     const injected = sendWorkerInputMock.mock.calls[0][1];
     const content = typeof injected === 'string' ? injected : injected.content;
     expect(content).toContain('<botmux_silent_schedule');
+  });
+
+  it.each(['live', 'cold', 'fresh'] as const)('starts ACK grace at actual %s dispatch after slow identity preparation', async mode => {
+    vi.useFakeTimers();
+    try {
+      const active = new Map<string, DaemonSession>();
+      let existing: DaemonSession | undefined;
+      if (mode !== 'fresh') {
+        existing = liveSession('idle');
+        if (mode === 'cold') {
+          existing.worker = null;
+          existing.workerPort = null;
+          existing.workerToken = null;
+          existing.session.suspendedColdResume = true;
+          forkWorkerMock.mockImplementationOnce(() => true);
+        }
+        active.set(sessionKey(ROOT, APP), existing);
+      } else {
+        forkWorkerMock.mockImplementationOnce(() => true);
+      }
+      const turnId = 'schedule:task0001:00000000-0000-4000-8000-000000000009';
+      const startedAt = Date.now();
+      const outcome = await executeScheduledTask(
+        baseTask({ rootMessageId: ROOT, scope: 'thread', silent: true }),
+        active,
+        refreshCliVersion,
+        undefined,
+        {
+          runId: 'run-slow-dispatch',
+          turnId,
+          prepareTurnIdentity: async () => { await vi.advanceTimersByTimeAsync(31_000); },
+        },
+      );
+      expect(outcome).toBe('dispatched');
+      if (mode === 'live') expect(sendWorkerInputMock).toHaveBeenCalledOnce();
+      else expect(forkWorkerMock).toHaveBeenCalledOnce();
+      const ds = existing ?? [...active.values()][0]!;
+      expect(turnDispatchedAt(ds, turnId)).toBe(startedAt + 31_000);
+      ds.worker = { killed: false } as any;
+      ds.workerGeneration = 1;
+      const open = () => scheduledTaskTurnOpen(ds, 'task0001', Date.now(), id => turnDispatchedAt(ds, id));
+      expect(open()).toBe(true);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(open()).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('live injection carries the creator identity in OPTS (sendWorkerInput never reads the payload)', async () => {
