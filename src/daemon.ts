@@ -30910,7 +30910,7 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
       // permission gates inside their handlers) this branch MUST stay after
       // the canOperate gate above — their handlers do not repeat that gate.
       if (slashDecision.sessionPolicy === 'existing_only') {
-        await handleCommand(cmd, anchor, { ...parsed, content: commandContent }, invocationDeps, larkAppId);
+        await handleCommand(cmd, anchor, { ...parsed, content: commandContent, chatId, chatType }, invocationDeps, larkAppId);
         return true;
       }
       // `/tw` + 预建型命令：worktree 在后台异步建，命令执行时会话还没有落地目录——

@@ -312,6 +312,7 @@ import { sandboxNamespaceNotice } from './system-bwrap-notice.js';
 import { claudeJsonlPathForSession } from '../adapters/cli/claude-code.js';
 import { findUniqueClaudeSessionByCwd } from './session-discovery.js';
 import {
+  buildBtwReplyCard,
   buildCanonicalFinalReplyCard,
   buildContextualReplyCard,
   type CardUsageSnapshot,
@@ -18533,6 +18534,21 @@ function assistantTransferInputDeliveryAllowed(
     message.type === 'antigravity_btw' ? message.messageId : 'turnId' in message ? message.turnId : undefined, { context });
 }
 
+/** A side question belongs to the live runner and its original Feishu message.
+ * It must never enter the business input or transfer queues. */
+export function sendCodexAppBtw(
+  ds: DaemonSession,
+  input: Extract<DaemonToWorker, { type: 'codex_app_btw' }>,
+): boolean {
+  const worker = ds.worker;
+  if (!worker || worker.killed || worker.connected === false || ds.session.status !== 'active'
+      || isSessionTransferring(ds) || isSessionRestartInFlight(ds)
+      || (controllerForSession(ds)?.allowsInput() === false)
+      || !assistantLiveInputAdmission(ds, input.messageId, { context: '/btw', notifyRejection: false })) return false;
+  worker.send(input);
+  return true;
+}
+
 /** Route user/automation input through the transfer fence. Messages accepted
  * during detach are replayed byte-for-byte to the replacement generation. */
 export function sendWorkerSessionInput(
@@ -35083,26 +35099,29 @@ function setupWorkerHandlers(
       }
 
       case 'antigravity_btw_result':
+      case 'codex_app_btw_result':
       case 'btw_answer': {
-        // Claude captures its overlay. Antigravity reads a native side
-        // transcript and replies at the exact command message.
-        const side = msg.type === 'antigravity_btw_result' ? msg : undefined;
+        // Native side answers reply at the exact command message.
+        const codexSide = msg.type === 'codex_app_btw_result' ? msg : undefined;
+        const side = msg.type === 'btw_answer' ? undefined : msg;
         const turnId = msg.type === 'btw_answer' ? msg.turnId : msg.messageId;
         if (managedAuxUiSuppressed(turnId)) break;
-        if (side && (effectiveCliId !== 'antigravity' || !ownsLifecycleMutation()
-          || privateReplyEnabled(ds.session) || !side.messageId.startsWith('om_'))) break;
+        const ownsSideReply = () => ownsLifecycleMutation() && !privateReplyEnabled(ds.session)
+          && (!codexSide || (!ds.session.principalLane && !isSessionRestartInFlight(ds) && ds.session.cliSessionId === codexSide.nativeSessionId));
+        if (side && (effectiveCliId !== (codexSide ? 'codex-app' : 'antigravity')
+          || !ownsSideReply() || !side.messageId.startsWith('om_'))) break;
         const loc = localeForBot(ds.larkAppId);
         const sideReplyOptions: Omit<WorkerSessionReplyOptions, 'sourceSessionId'> | undefined = side ? {
           replyTarget: { mode: 'thread', rootMessageId: side.messageId },
           uuid: createHash('sha256')
-            .update(`agy-btw:${ds.larkAppId}:${side.messageId}:${'reason' in side ? side.reason : 'answer'}`)
+            .update(`${codexSide ? 'codex-app-btw' : 'agy-btw'}:${ds.larkAppId}:${side.messageId}:${'reason' in side ? side.reason : 'answer'}`)
             .digest('hex').slice(0, 40),
           beforeWrite: () => {
-            if (!ownsLifecycleMutation() || privateReplyEnabled(ds.session)) throw new Error('Antigravity side reply lost its source session');
+            if (!ownsSideReply()) throw new Error('/btw reply lost its source session');
           },
         } : undefined;
         if ('reason' in msg) {
-          scopedReply(tr(`daemon.antigravity_btw_${msg.reason}`, undefined, loc), 'text', turnId, sideReplyOptions)
+          scopedReply(tr(codexSide ? `daemon.codex_app_btw_${msg.reason}` : `daemon.antigravity_btw_${msg.reason}`, undefined, loc), 'text', turnId, sideReplyOptions)
             .catch((err: unknown) => logger.error(`[${t}] Failed to deliver /btw status: ${String(err)}`));
           break;
         }
@@ -35113,17 +35132,15 @@ function setupWorkerHandlers(
           ? `${truncateUtf16WellFormed(msg.answer, BTW_ANSWER_MAX_CHARS)}\n\n${tr('card.btw_answer_truncated', undefined, loc)}`
           : msg.answer;
         if (msg.type === 'btw_answer' && msg.source === 'screen') btwAnswer += `\n\n${tr('card.btw_answer_from_screen', undefined, loc)}`;
-        const recipientOpenId = daemonCardFooterRecipientOpenId(ds, effectiveCliId);
-        const cardJson = buildContextualReplyCard({
-          title: tr('card.btw_answer', undefined, loc),
-          // The complete question is already visible as the topic root.
-          userText: side && msg.question.length > 2_000
-            ? `${truncateUtf16WellFormed(msg.question, 2_000)}…`
-            : msg.question,
-          assistantText: repairReplyMarkdown(btwAnswer),
-          assistantLabel: sessionCliDisplayName(ds, botCfg),
+        if (codexSide && 'answer' in codexSide && codexSide.truncated) {
+          btwAnswer += `\n\n${tr('card.btw_answer_truncated', undefined, loc)}`;
+        }
+        const recipientOpenId = codexSide ? undefined : daemonCardFooterRecipientOpenId(ds, effectiveCliId);
+        const cardJson = buildBtwReplyCard({
+          question: msg.question,
+          answer: repairReplyMarkdown(btwAnswer),
           recipientOpenId,
-          brand: renderBrandTemplate(resolveBrandLabel(ds.larkAppId), ds.workingDir),
+          brand: codexSide ? '' : renderBrandTemplate(resolveBrandLabel(ds.larkAppId), ds.workingDir),
           locale: loc,
           workingDir: ds.workingDir,
           localHomeLinkMode: daemonCardLocalHomeLinkMode(ds),

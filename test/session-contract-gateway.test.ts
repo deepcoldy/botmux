@@ -644,6 +644,21 @@ describe('contract gateway and real worker boundaries', () => {
     const forged = { ...report, sessionContract: { ...report.sessionContract, producer: { workerId: 'retired-worker', generation: 0 } } };
     expect(s.controller.ingest(forged, s.worker)).toMatchObject({ kind: 'reject' });
   });
+  it('admits a side answer from the live worker without creating a main-turn execution', () => {
+    const s = fixture();
+    const workerScope = new WorkerSessionEventScope(s.ref, s.worker);
+    const binding = workerScope.beginRuntime();
+    workerScope.assign(binding.bindingId, s.runtime);
+    const metadata = loadWorkerFunction<(message: any) => any>('sessionEventMetadata', { workerSessionEventScope: workerScope });
+    const result = workerScope.run(binding, () => metadata({
+      type: 'codex_app_btw_result', messageId: 'om_side', nativeSessionId: 'native1', question: 'Context?', answer: 'Side answer',
+    }));
+    expect(s.controller.ingest(result, s.worker)).toMatchObject({ kind: 'worker' });
+    expect(s.store.executions(s.ref)).toHaveLength(0);
+
+    const replacement = s.controller.bindWorker(2).worker;
+    expect(s.controller.ingest(result, replacement)).toMatchObject({ kind: 'reject' });
+  });
   it.each(['init', 'replacement', 'in-process', 'argv'] as const)('admits durable notices through the current worker channel (%s)', scenario => {
     const s = fixture();
     const execution = s.controller.admitInput('om_turn');

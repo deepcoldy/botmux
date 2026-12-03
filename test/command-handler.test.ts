@@ -485,6 +485,7 @@ vi.mock('../src/core/worker-pool.js', () => ({
   interruptCodexAppTurn: vi.fn(async () => 'delivered'),
   updateCodexCliEffort: vi.fn(async () => ({ status: 'future_only', reason: 'cli_next_turn' })),
   sendWorkerSessionInput: vi.fn(() => true),
+  sendCodexAppBtw: vi.fn(() => true),
   // /close routes the「会话已关闭」card through this: ephemeral (visible-to-you)
   // when the chat supports it, else the visible reply fallback. The stub just
   // invokes the fallback so the existing card-shape assertions (on sessionReply)
@@ -10518,6 +10519,50 @@ describe('handleCommand', () => {
 
       expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('Command /close error'));
     });
+  });
+
+  it('dispatches a Codex App side question to the live worker with its own Feishu message id', async () => {
+    const { sendCodexAppBtw } = await import('../src/core/worker-pool.js');
+    const ds = makeDaemonSession({ session: makeSession({ cliId: 'codex-app', cliSessionId: 'native-parent' }) });
+    const deps = makeDeps(ds);
+    const question = '<ref> 是什么？\n/compact 也是问题的一部分。';
+    const message = makeLarkMessage('/btw ' + question, { chatId: CHAT_ID, messageId: 'om_side_command' });
+    await handleCommand('/btw', ROOT_ID, message, deps, LARK_APP_ID);
+    expect(sendCodexAppBtw).toHaveBeenCalledExactlyOnceWith(ds, {
+      type: 'codex_app_btw', question, messageId: message.messageId, nativeSessionId: 'native-parent',
+    });
+    expect(deps.sessionReply).not.toHaveBeenCalled();
+
+    const withoutSession = makeDeps();
+    await handleCommand('/btw', ROOT_ID, message, withoutSession, LARK_APP_ID);
+    expect(withoutSession.activeSessions.size).toBe(0);
+    expect(withoutSession.sessionReply).toHaveBeenCalledWith(ROOT_ID, expect.any(String), 'text', LARK_APP_ID,
+      message.messageId, { replyTarget: { mode: 'thread', rootMessageId: message.messageId } });
+    expect(sendCodexAppBtw).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a /btw post that includes an embedded image', async () => {
+    const { sendCodexAppBtw } = await import('../src/core/worker-pool.js');
+    const { parseApiMessage } = await import('../src/im/lark/message-parser.js');
+    const ds = makeDaemonSession({ session: makeSession({ cliId: 'codex-app', cliSessionId: 'native-parent' }) });
+    const deps = makeDeps(ds);
+    const message = parseApiMessage({
+      message_id: 'om_side_post',
+      msg_type: 'post',
+      sender: { id: 'ou_operator', sender_type: 'user' },
+      body: {
+        content: JSON.stringify({ en_us: { title: '', content: [[
+          { tag: 'text', text: '/btw What is in this screenshot?' },
+          { tag: 'img', image_key: 'img_example' },
+        ]] } }),
+      },
+    });
+
+    await handleCommand('/btw', ROOT_ID, { ...message, chatId: CHAT_ID }, deps, LARK_APP_ID);
+
+    expect(sendCodexAppBtw).not.toHaveBeenCalled();
+    expect(deps.sessionReply).toHaveBeenCalledWith(ROOT_ID, expect.any(String), 'text', LARK_APP_ID,
+      message.messageId, { replyTarget: { mode: 'thread', rootMessageId: message.messageId } });
   });
 
   // ─── /group ───────────────────────────────────────────────────────────────

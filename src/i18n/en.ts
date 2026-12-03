@@ -1459,6 +1459,7 @@ export const messages: Record<string, string> = {
   'help.rename': '/rename <title> - Rename this Botmux session and sync the running Codex/Claude session name; with bareRenamePassthrough on, a bare /rename in a Claude Code session lets Claude name it',
   'help.tabs': '/tabs - List and manage tabs in the current Lark chat',
   'help.status': '/status     - Show current session status (incl. terminal URL)',
+  'help.codex_app_btw': '/btw <question> — Use the current conversation context to ask a side question and get the answer under your message.',
   'help.modelpin': '/modelpin <model> [effort] | --follow-bot — Pin or unpin this topic model (applies on next CLI launch)',
   'help.models': '/models     - At top level select defaults; in a topic select the session model; /models inherit restores Codex model inheritance',
   'cmd.models.inherit_saved': 'This session will follow its default model on the next restart.',
@@ -2324,6 +2325,10 @@ export const messages: Record<string, string> = {
   'daemon.topic_header_effort_unsupported_model': 'Model {model} does not support reasoning effort {effort}',
   'daemon.topic_header_effort_pin_unsupported_cli': 'This CLI ({cli}) restores the in-session thinking level on resume, so `/model` and `/effort` cannot be pinned together; pin the model alone, or use `/effort` by itself for the new-topic default',
   'daemon.fast_unsupported_backend': "⚠️ /fast can't toggle Codex's tier on this session's backend. Use a local Codex terminal that accepts typed commands to switch tiers. Remote tasks and RPC input do not support this command.",
+  'daemon.codex_app_btw_usage': 'Send /btw followed by a short text question.',
+  'daemon.codex_app_btw_unavailable': '/btw needs a running local Codex App session in this chat.',
+  'daemon.codex_app_btw_busy': 'A side question is already running. Please try again when it finishes.',
+  'daemon.codex_app_btw_unconfirmed': 'The side question did not return a complete answer. You can send /btw again.',
   'daemon.antigravity_btw_usage': 'Usage: /btw <question>. The question can contain up to 4,000 characters.',
   'daemon.antigravity_btw_unavailable': '/btw requires an active Antigravity conversation in this chat with a local interactive terminal.',
   'daemon.antigravity_btw_busy': 'The terminal is receiving input, showing a menu, or handling another side question. Send /btw again when it is ready.',
@@ -2825,7 +2830,7 @@ export const messages: Record<string, string> = {
 
   // Adopt preamble card title
   'card.adopt_last_round': '📜 Last exchange before /adopt',
-  'card.btw_answer': '💬 /btw side answer',
+  'card.btw_answer': 'BTW',
   'card.absorbed_reply': '💬 Reply to your follow-up (the main task continues)',
   'card.absorbed_reply_thinking': '💭 Thinking summary on your follow-up (the main task continues)',
   'card.mid_turn_progress': '⏳ Progress so far (the task continues)',

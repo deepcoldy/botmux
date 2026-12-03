@@ -179,6 +179,12 @@ const INTENTIONAL: Array<(input: SlashRouteInput, legacy: any, next: any) => boo
     && legacy.kind === 'forward' && legacy.reason === 'discussion'
     && (next.kind === 'cascade' || next.kind === 'cascade_unsupported')
     && next.items.length >= 2 && next.items[0]!.kind === 'passthrough',
+  // Codex App /btw becomes a native side question in an existing session.
+  (input, legacy, next) => input.cliId === 'codex-app'
+    && (legacy.kind === 'forward' && ['unknown_slash', 'discussion'].includes(legacy.reason)
+      || legacy.kind === 'passthrough' && legacy.cmd === '/btw')
+    && next.kind === 'daemon' && next.cmd === '/btw'
+    && next.content === input.text.trim() && next.sessionPolicy === 'existing_only',
   // #3741: Antigravity /btw is one literal side question, including later
   // slash-shaped lines and angle brackets; never split it into the main turn.
   (input, legacy, next) => input.cliId === 'antigravity'

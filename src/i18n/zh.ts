@@ -1456,6 +1456,7 @@ export const messages: Record<string, string> = {
   'help.rename': '/rename <标题> - 重命名当前 Botmux 会话，并同步运行中的 Codex/Claude 原生会话名；开启 bareRenamePassthrough 后，Claude Code 会话发不带标题的 /rename 由 Claude 自动起名',
   'help.tabs': '/tabs - 查看与管理当前飞书群的标签页',
   'help.status': '/status     - 查看当前会话状态（含终端链接）',
+  'help.codex_app_btw': '/btw <问题> — 复用当前会话上下文提一个旁问，回答会发在这条消息下。',
   'help.modelpin': '/modelpin <model> [effort] | --follow-bot — 固定话题模型 / 解除固定（下次启动生效）',
   'help.models': '/models     - 顶层选择默认模型和思考强度；话题内选择当前会话模型；/models inherit 恢复 Codex 跟随默认',
   'cmd.models.inherit_saved': '已恢复跟随会话默认模型，下次重启生效。',
@@ -2328,6 +2329,10 @@ export const messages: Record<string, string> = {
   'daemon.topic_header_effort_unsupported_model': '模型 {model} 不支持推理档位 {effort}',
   'daemon.topic_header_effort_pin_unsupported_cli': '当前 CLI（{cli}）恢复会话时会沿用会话内的思考档位，`/model` 与 `/effort` 不能一起固定；请只固定模型，或单独用 `/effort` 设置新话题的默认档位',
   'daemon.fast_unsupported_backend': '⚠️ 这个会话的后端下 /fast 切不了 Codex 档位。只有通过本地 Codex 终端输入命令时才支持切换；远端任务和 RPC 输入都不支持。',
+  'daemon.codex_app_btw_usage': '请在 /btw 后加一条简短的纯文本问题。',
+  'daemon.codex_app_btw_unavailable': '/btw 需要当前聊天中已有正在运行的本机 Codex App 会话。',
+  'daemon.codex_app_btw_busy': '已有一个旁问在运行，请等它结束后重试。',
+  'daemon.codex_app_btw_unconfirmed': '这次旁问未返回完整回答，可以重发 /btw。',
   'daemon.antigravity_btw_usage': '用法：/btw <问题>，问题最多 4000 个字符。',
   'daemon.antigravity_btw_unavailable': '/btw 需要当前聊天中已启动、使用本机交互终端的 Antigravity 会话。',
   'daemon.antigravity_btw_busy': '终端正在接收输入、显示选择界面或处理另一条旁问。请稍后重发 /btw。',
@@ -2829,7 +2834,7 @@ export const messages: Record<string, string> = {
 
   // Adopt preamble card title
   'card.adopt_last_round': '📜 /adopt 前最后一轮',
-  'card.btw_answer': '💬 /btw 旁路回答',
+  'card.btw_answer': 'by the way',
   'card.absorbed_reply': '💬 对追问的回复（主任务仍在继续）',
   'card.absorbed_reply_thinking': '💭 对追问的思考摘要（主任务仍在继续）',
   'card.mid_turn_progress': '⏳ 中途进展（任务仍在继续）',
