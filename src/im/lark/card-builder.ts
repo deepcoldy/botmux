@@ -769,6 +769,8 @@ export function buildSlashListCard(
     adapterDefaults?: string[];
     delegatedCommands?: string[];
     custom: string[];
+    disabled?: string[];
+    excluded?: string[];
     discovered: { name: string; description?: string }[];
     workingDir: string;
     mcpServers: string[];
@@ -776,7 +778,18 @@ export function buildSlashListCard(
   },
   locale?: Locale,
 ): string {
-  const { cliName, builtin, adapterDefaults = [], custom, discovered, workingDir, mcpServers, discoverySupported = true } = params;
+  const {
+    cliName,
+    builtin,
+    adapterDefaults = [],
+    custom,
+    disabled = [],
+    excluded = [],
+    discovered,
+    workingDir,
+    mcpServers,
+    discoverySupported = true,
+  } = params;
   const asCode = (cmds: string[]) => cmds.map((c) => `\`${c}\``).join('  ');
   const elements: any[] = [];
   if (params.delegatedCommands?.length) {
@@ -812,6 +825,22 @@ export function buildSlashListCard(
     }`,
   });
   elements.push({ tag: 'hr' });
+
+  if (excluded.length > 0) {
+    elements.push({
+      tag: 'markdown',
+      content: `**${t('slashlist.part_excluded', undefined, locale)}**\n${asCode(excluded)}`,
+    });
+    elements.push({ tag: 'hr' });
+  }
+
+  if (disabled.length > 0) {
+    elements.push({
+      tag: 'markdown',
+      content: `**${t('slashlist.part_disabled', undefined, locale)}**\n${asCode(disabled)}`,
+    });
+    elements.push({ tag: 'hr' });
+  }
 
   // ④ 自动发现（命令 / skill / 插件）
   const markdownCliName = escapeMd(cliName);

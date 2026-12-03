@@ -104,6 +104,33 @@ import {
  *  the screen + transcript path unchanged. */
 export const ANTIGRAVITY_PROGRAM_STATUS_MIN_VERSION = '1.5.10';
 
+/** Global passthrough commands that unconditionally open an interactive TUI
+ *  modal in Antigravity (`esc Close`, never returning output to IM) and steal
+ *  keyboard focus until `Esc` is pressed — wedging all subsequent IM messages
+ *  behind `submit_unconfirmed`. Verified on agy 1.5.22:
+ *    - `/usage`   → UsageModel ("Models & Quota")
+ *    - `/context` → ContextModel
+ *    - `/mcp`     → MCPModel
+ *    - `/diff`    → DiffModel */
+export const ANTIGRAVITY_EXCLUDED_PASSTHROUGH_COMMANDS: readonly string[] = [
+  '/usage',
+  '/context',
+  '/mcp',
+  '/diff',
+];
+
+/** Antigravity passthrough commands that open an interactive selector modal
+ *  when invoked bare (no arguments), while executing inline and returning to
+ *  the composer when given arguments. Verified on agy 1.5.22:
+ *    - `/model`  (bare → SelectorModel; `/model <name>` → inline switch)
+ *    - `/effort` (bare → EffortSelectorModel; `/effort <level>` → inline set)
+ *    - `/plugin` (bare → PluginsModel; `/plugin <subcmd>` → inline output) */
+export const ANTIGRAVITY_ARG_REQUIRED_PASSTHROUGH_COMMANDS: readonly string[] = [
+  '/model',
+  '/effort',
+  '/plugin',
+];
+
 const HISTORY_PATH = join(homedir(), '.gemini', 'antigravity-cli', 'history.jsonl');
 
 
@@ -1275,5 +1302,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
     // to its native question bridge.
     asksViaHook: false,
     altScreen: true,
+    excludedPassthroughCommands: ANTIGRAVITY_EXCLUDED_PASSTHROUGH_COMMANDS,
+    passthroughCommandsRequiringArgs: ANTIGRAVITY_ARG_REQUIRED_PASSTHROUGH_COMMANDS,
   };
 }

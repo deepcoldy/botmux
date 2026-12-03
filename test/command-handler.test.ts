@@ -792,7 +792,7 @@ vi.mock('../src/im/lark/cot-message.js', () => ({
 
 // ─── Imports (after mocks) ──────────────────────────────────────────────────
 
-import { DAEMON_COMMANDS, SESSIONLESS_DAEMON_COMMANDS, EXISTING_SESSION_ONLY_DAEMON_COMMANDS, PASSTHROUGH_COMMANDS, cliHasNoRawPassthroughSurface, resolvePassthroughCommands, resolveAdapterDefaultPassthroughCommands, cancelQueuedForks, drainQueuedForks, isPendingForkTopic, handleCommand, handleCardCommand, handleCotCommand, handleTermLinkCommand, parseSlashCommandInvocation, startAdoptSession, startResumeImportSession, startCodexAppThreadSession, startForkSubtopicSession, discoverResumableSessionsForBot } from '../src/core/command-handler.js';
+import { DAEMON_COMMANDS, SESSIONLESS_DAEMON_COMMANDS, EXISTING_SESSION_ONLY_DAEMON_COMMANDS, PASSTHROUGH_COMMANDS, cliHasNoRawPassthroughSurface, resolvePassthroughCommands, resolveAdapterDefaultPassthroughCommands, resolveAdapterExcludedPassthroughCommands, resolveAdapterArgRequiredPassthroughCommands, classifyBlockedPassthroughCommand, classifyPassthroughRequiresArgs, formatBlockedPassthroughReply, cancelQueuedForks, drainQueuedForks, isPendingForkTopic, handleCommand, handleCardCommand, handleCotCommand, handleTermLinkCommand, parseSlashCommandInvocation, startAdoptSession, startResumeImportSession, startCodexAppThreadSession, startForkSubtopicSession, discoverResumableSessionsForBot } from '../src/core/command-handler.js';
 import { setCardMode } from '../src/services/card-mode-store.js';
 import { setChatStreamingCardPin } from '../src/services/pin-streaming-card-mode-store.js';
 import { setCotMode } from '../src/services/cot-mode-store.js';
@@ -2289,6 +2289,154 @@ describe('PASSTHROUGH_COMMANDS set', () => {
     expect(PASSTHROUGH_COMMANDS.has('/title')).toBe(false);
     expect(DAEMON_COMMANDS.has('/title')).toBe(false);
     expect(resolvePassthroughCommands('app-2').has('/title')).toBe(false);
+  });
+
+  it('excludes Antigravity unconditional modal commands while keeping other CLIs unchanged', () => {
+    const excluded = resolveAdapterExcludedPassthroughCommands('app-1', 'antigravity');
+    expect(excluded).toEqual(expect.arrayContaining(['/usage', '/context', '/mcp', '/diff']));
+
+    const agyEffective = resolvePassthroughCommands('app-1', 'antigravity');
+    const agyDefaults = resolvePassthroughCommands('app-1', 'antigravity', false);
+    for (const cmd of ['/usage', '/context', '/mcp', '/diff']) {
+      expect(agyEffective.has(cmd)).toBe(false);
+      expect(agyDefaults.has(cmd)).toBe(false);
+      expect(classifyBlockedPassthroughCommand(cmd, 'app-1', 'antigravity')).toEqual({
+        kind: 'excluded_by_adapter',
+        cmd,
+        cliId: 'antigravity',
+      });
+    }
+    // Safe/parameterizable Antigravity commands remain in the effective set.
+    for (const cmd of ['/clear', '/new', '/btw', '/model', '/effort', '/plugin']) {
+      expect(agyEffective.has(cmd)).toBe(true);
+    }
+
+    // Bare selector-modal commands are blocked; parameterized calls stay allowed.
+    expect(resolveAdapterArgRequiredPassthroughCommands('app-1', 'antigravity'))
+      .toEqual(expect.arrayContaining(['/model', '/effort', '/plugin']));
+    for (const cmd of ['/model', '/effort', '/plugin']) {
+      expect(classifyPassthroughRequiresArgs(cmd, cmd, 'app-1', 'antigravity')).toEqual({
+        kind: 'requires_args',
+        cmd,
+        cliId: 'antigravity',
+      });
+      expect(classifyPassthroughRequiresArgs(cmd, `${cmd}   `, 'app-1', 'antigravity')).toEqual({
+        kind: 'requires_args',
+        cmd,
+        cliId: 'antigravity',
+      });
+    }
+    expect(classifyPassthroughRequiresArgs('/model', '/model gemini-3.1-pro', 'app-1', 'antigravity')).toBeUndefined();
+    expect(classifyPassthroughRequiresArgs('/effort', '/effort high', 'app-1', 'antigravity')).toBeUndefined();
+    expect(classifyPassthroughRequiresArgs('/plugin', '/plugin list', 'app-1', 'antigravity')).toBeUndefined();
+
+    // Zero breaking change for other interactive CLIs.
+    for (const otherCli of ['claude-code', 'codex', 'seed', 'relay', 'pi', 'traex', 'zcode']) {
+      const resolved = resolvePassthroughCommands('app-1', otherCli);
+      for (const cmd of ['/usage', '/context', '/mcp', '/diff', '/model', '/effort', '/plugin']) {
+        expect(resolved.has(cmd), `${otherCli} should keep ${cmd}`).toBe(true);
+      }
+      expect(classifyBlockedPassthroughCommand('/usage', 'app-1', otherCli)).toBeUndefined();
+      expect(classifyPassthroughRequiresArgs('/model', '/model', 'app-1', otherCli)).toBeUndefined();
+    }
+  });
+
+  it('applies bot-level disabledPassthroughCommands with deny-wins precedence over defaults and custom', () => {
+    const previous = vi.mocked(getBot).getMockImplementation()!;
+    const bot = defaultGetBot('app-1');
+    try {
+      bot.config.customPassthroughCommands = ['/export', '/usage', '/status'];
+      bot.config.disabledPassthroughCommands = ['/usage', '/goal', '/export', '/status'];
+      vi.mocked(getBot).mockReturnValue(bot);
+
+      const effective = resolvePassthroughCommands('app-1');
+      // Disabled overrides builtin (/usage), adapter default (/goal), and custom (/export).
+      expect(effective.has('/usage')).toBe(false);
+      expect(effective.has('/goal')).toBe(false);
+      expect(effective.has('/export')).toBe(false);
+      // Unmentioned defaults remain intact.
+      expect(effective.has('/compact')).toBe(true);
+      expect(effective.has('/clear')).toBe(true);
+      // includeCustom=false still reports CLI defaults for Dashboard display.
+      const defaultsOnly = resolvePassthroughCommands('app-1', undefined, false);
+      expect(defaultsOnly.has('/usage')).toBe(true);
+      expect(defaultsOnly.has('/goal')).toBe(true);
+      expect(defaultsOnly.has('/export')).toBe(false);
+
+      expect(classifyBlockedPassthroughCommand('/usage', 'app-1')).toEqual({
+        kind: 'disabled_by_bot',
+        cmd: '/usage',
+        cliId: 'claude-code',
+      });
+      // Daemon commands cannot be disabled via disabledPassthroughCommands.
+      expect(classifyBlockedPassthroughCommand('/status', 'app-1')).toBeUndefined();
+      expect(formatBlockedPassthroughReply({ kind: 'disabled_by_bot', cmd: '/usage', cliId: 'claude-code' }, 'zh'))
+        .toContain('/usage');
+      expect(formatBlockedPassthroughReply({ kind: 'excluded_by_adapter', cmd: '/usage', cliId: 'antigravity' }, 'en'))
+        .toContain('/term');
+      expect(formatBlockedPassthroughReply({ kind: 'requires_args', cmd: '/model', cliId: 'antigravity' }, 'zh'))
+        .toContain('/model <模型名>');
+    } finally {
+      vi.mocked(getBot).mockImplementation(previous);
+    }
+  });
+
+  it('lets customPassthroughCommands re-allow an adapter-excluded command unless also disabled', () => {
+    const previous = vi.mocked(getBot).getMockImplementation()!;
+    const bot = defaultGetBot('app-1');
+    try {
+      bot.config.cliId = 'antigravity';
+      bot.config.customPassthroughCommands = ['/usage'];
+      bot.config.disabledPassthroughCommands = undefined;
+      vi.mocked(getBot).mockReturnValue(bot);
+
+      expect(resolvePassthroughCommands('app-1').has('/usage')).toBe(true);
+      expect(classifyBlockedPassthroughCommand('/usage', 'app-1')).toBeUndefined();
+
+      // Adding the same command to disabledPassthroughCommands wins (deny-wins).
+      bot.config.disabledPassthroughCommands = ['/usage'];
+      expect(resolvePassthroughCommands('app-1').has('/usage')).toBe(false);
+      expect(classifyBlockedPassthroughCommand('/usage', 'app-1')).toEqual({
+        kind: 'disabled_by_bot',
+        cmd: '/usage',
+        cliId: 'antigravity',
+      });
+    } finally {
+      vi.mocked(getBot).mockImplementation(previous);
+    }
+  });
+
+  it('keeps /list-slash-command aligned with adapter exclusions and bot disabled commands', async () => {
+    const previous = vi.mocked(getBot).getMockImplementation()!;
+    const bot = defaultGetBot('app-1');
+    try {
+      bot.config.cliId = 'antigravity';
+      bot.config.customPassthroughCommands = ['/export', '/diff'];
+      bot.config.disabledPassthroughCommands = ['/compact', '/diff'];
+      vi.mocked(getBot).mockReturnValue(bot);
+
+      const ds = makeDaemonSession({ session: makeSession({ cliId: 'antigravity' }) });
+      const deps = makeDeps(ds);
+      await handleCommand('/list-slash-command', ROOT_ID, makeLarkMessage('/list-slash-command'), deps, LARK_APP_ID);
+
+      const cardJson = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
+      const params = JSON.parse(cardJson) as {
+        builtin: string[];
+        custom: string[];
+        excluded: string[];
+        disabled: string[];
+      };
+      expect(params.builtin).not.toContain('/usage');
+      expect(params.builtin).not.toContain('/compact');
+      expect(params.builtin).toContain('/clear');
+      expect(params.custom).toContain('/export');
+      expect(params.custom).not.toContain('/diff');
+      expect(params.excluded).toEqual(expect.arrayContaining(['/usage', '/context', '/mcp']));
+      expect(params.excluded).not.toContain('/diff');
+      expect(params.disabled).toEqual(['/compact', '/diff']);
+    } finally {
+      vi.mocked(getBot).mockImplementation(previous);
+    }
   });
 });
 

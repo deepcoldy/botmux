@@ -12922,14 +12922,18 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     const sc = getBot(cachedLarkAppId).config.startupCommands;
     if (Array.isArray(sc) && sc.length) startupCommands = sc.join('\n');
   } catch { /* none */ }
-  // customPassthroughCommands / canTalkDaemonCommands → space-joined for the
+  // customPassthroughCommands / disabledPassthroughCommands / canTalkDaemonCommands → space-joined for the
   // dashboard slash-command editors. Empty string = not configured (回默认).
   let customPassthroughCommands = '';
+  let disabledPassthroughCommands = '';
   let canTalkDaemonCommands = '';
   try {
     const cfg = getBot(cachedLarkAppId).config;
     if (Array.isArray(cfg.customPassthroughCommands) && cfg.customPassthroughCommands.length) {
       customPassthroughCommands = cfg.customPassthroughCommands.join(' ');
+    }
+    if (Array.isArray(cfg.disabledPassthroughCommands) && cfg.disabledPassthroughCommands.length) {
+      disabledPassthroughCommands = cfg.disabledPassthroughCommands.join(' ');
     }
     if (Array.isArray(cfg.canTalkDaemonCommands) && cfg.canTalkDaemonCommands.length) {
       canTalkDaemonCommands = cfg.canTalkDaemonCommands.join(' ');
@@ -13212,6 +13216,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     startupCommands,
     defaultPassthroughCommands: [...resolvePassthroughCommands(cachedLarkAppId, undefined, false)],
     customPassthroughCommands,
+    disabledPassthroughCommands,
     canTalkDaemonCommands,
     bareRenamePassthrough: getBot(cachedLarkAppId).config.bareRenamePassthrough === true,
     launchShell: getBot(cachedLarkAppId).config.launchShell ?? '',
@@ -14890,6 +14895,14 @@ botConfigPutRoute<{ startupCommands?: unknown }>('/api/bot-startup-commands', 's
 botConfigPutRoute<{ customPassthroughCommands?: unknown }>('/api/bot-custom-passthrough', 'customPassthroughCommands', {
   normalize: (body, spec) => optionalTextField(spec, body.customPassthroughCommands),
   respond: value => ({ ok: true, customPassthroughCommands: ((value as string[] | null) ?? []).join(' ') }),
+});
+
+// Per-bot 禁用透传 slash 命令 disabledPassthroughCommands。Body `{ disabledPassthroughCommands: string }`
+// （原始文本，逗号/换行或“空格+/”分隔，名字内空格归一为连字符；空白＝清除→恢复默认）。
+// 与 customPassthroughCommands 共用同一套 SLASH_COMMAND_SHAPE 归一化规则；同名时禁用优先。
+botConfigPutRoute<{ disabledPassthroughCommands?: unknown }>('/api/bot-disabled-passthrough', 'disabledPassthroughCommands', {
+  normalize: (body, spec) => optionalTextField(spec, body.disabledPassthroughCommands),
+  respond: value => ({ ok: true, disabledPassthroughCommands: ((value as string[] | null) ?? []).join(' ') }),
 });
 
 // Per-bot daemon 命令降权名单 canTalkDaemonCommands。Body

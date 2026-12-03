@@ -769,7 +769,7 @@ import {
   type ResolveSubtopicHandoffDeps,
 } from './services/subtopic-mentionless-handoff.js';
 import { loadFrozenCards, saveFrozenCards } from './services/frozen-card-store.js';
-import { resolvePassthroughCommands, resolveAdapterDefaultPassthroughCommands, cancelQueuedForks, drainQueuedForks, isPendingForkTopic, handleCommand, handleCardCommand, handleCotCommand, handleTermLinkCommand } from './core/command-handler.js';
+import { resolvePassthroughCommands, resolveAdapterDefaultPassthroughCommands, resolveBotDisabledPassthroughCommands, classifyBlockedPassthroughCommand, classifyPassthroughRequiresArgs, formatBlockedPassthroughReply, cancelQueuedForks, drainQueuedForks, isPendingForkTopic, handleCommand, handleCardCommand, handleCotCommand, handleTermLinkCommand } from './core/command-handler.js';
 import { classifySlash, isCommandDecision, type CascadeItem, type SlashRouteDecision } from './core/command-router.js';
 import { collabGateAdmissionDecision, buildCollabRoutingEvent } from './core/collab-gate-admission.js';
 import { commandSpec } from './core/command-schema.js';
@@ -28110,7 +28110,29 @@ async function publishMissingStartDirPicker(ds: DaemonSession, missingDir: strin
 }
 
 function coldStartPassthroughCommands(larkAppId: string): ReadonlySet<string> {
-  return new Set(resolveAdapterDefaultPassthroughCommands(larkAppId));
+  const disabled = resolveBotDisabledPassthroughCommands(larkAppId);
+  return new Set(resolveAdapterDefaultPassthroughCommands(larkAppId).filter(c => !disabled.has(c)));
+}
+
+function blockedPassthroughCommandReply(
+  cmd: string,
+  botCfg: BotConfig,
+  ds?: DaemonSession,
+): string | undefined {
+  const cliId = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId ?? botCfg.cliId;
+  const blocked = classifyBlockedPassthroughCommand(cmd, botCfg.larkAppId, cliId);
+  return blocked ? formatBlockedPassthroughReply(blocked, localeForBot(botCfg.larkAppId)) : undefined;
+}
+
+function passthroughRequiresArgsReply(
+  cmd: string,
+  content: string,
+  botCfg: BotConfig,
+  ds?: DaemonSession,
+): string | undefined {
+  const cliId = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId ?? botCfg.cliId;
+  const blocked = classifyPassthroughRequiresArgs(cmd, content, botCfg.larkAppId, cliId);
+  return blocked ? formatBlockedPassthroughReply(blocked, localeForBot(botCfg.larkAppId)) : undefined;
 }
 
 /** `/fast` is a passthrough keystroke to Codex's native tier toggle — it only
@@ -28353,6 +28375,15 @@ function deliverPassthroughToExistingSession(
   },
 ): boolean {
   const turnId = turn.turnId ?? turn.messageId;
+  const passthroughBotCfg = getBot(larkAppId).config;
+  const blockedDeliveryReply =
+    blockedPassthroughCommandReply(cmd, passthroughBotCfg, ds)
+    ?? passthroughRequiresArgsReply(cmd, commandContent, passthroughBotCfg, ds);
+  if (blockedDeliveryReply) {
+    void sessionReply(anchor, blockedDeliveryReply, 'text', larkAppId, turnId)
+      .catch(error => logger.warn(`[${tag(ds)}] Blocked passthrough notice failed: ${String(error)}`));
+    return false;
+  }
   // Capture this before maintenance changes the reply target or clears the prior turn's evidence.
   const maintenanceInheritsListenerCompletion = turn.requireSafeComposer === true
     && ds.messageListenerCompletedTurnId !== undefined
@@ -30711,6 +30742,7 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
   // 与命令是否注册无关）：受限成员的 CLI 自定义斜杠命令不能绕过这道闸进 CLI。
   if (slashDecision.kind === 'forward' && slashDecision.reason === 'unknown_slash') {
     const replyText = grantRestrictedSlashCommandText(larkAppId, chatId, senderOpenId, slashDecision.cmd)
+      ?? blockedPassthroughCommandReply(slashDecision.cmd, botCfg)
       ?? unsupportedForwardedFastReply(slashDecision.cmd, botCfg);
     if (replyText) {
       await commandDepsForInvocation({ scope, chatId, anchor, messageId: parsed.messageId, replyRootId, senderIsBot: isForeignBotSender })
@@ -30827,6 +30859,11 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
       const newTopicBot = getBot(larkAppId).config;
       if (isRemoteRunnerSessionCli({ cliId: newTopicBot.cliId, backendType: newTopicBot.backendType })) {
         await invocationDeps.sessionReply(anchor, tr(remoteRunnerPassthroughReplyKey(cmd), { cmd }, localeForBot(larkAppId)), 'text', larkAppId);
+        return true;
+      }
+      const argRequiredReply = passthroughRequiresArgsReply(cmd, commandContent, newTopicBot);
+      if (argRequiredReply) {
+        await invocationDeps.sessionReply(anchor, argRequiredReply, 'text', larkAppId);
         return true;
       }
       if (slashDecision.delivery === 'cold_start') {
@@ -35144,6 +35181,15 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
       await cascadeDeps.sessionReply(anchor, tr('daemon.fast_unsupported_backend', undefined, localeForBot(larkAppId)), 'text', larkAppId);
       return true;
     }
+    const cascadeBotCfg = getBot(larkAppId).config;
+    for (const item of slashDecision.items) {
+      if (item.kind !== 'passthrough') continue;
+      const argRequiredReply = passthroughRequiresArgsReply(item.cmd, item.content, cascadeBotCfg, cascadeDs);
+      if (argRequiredReply) {
+        await cascadeDeps.sessionReply(anchor, argRequiredReply, 'text', larkAppId);
+        return true;
+      }
+    }
     // 消息已被 detached 的定序器接管：之后的失败由它自己在话题里提示，不再诱导重发。
     markIngressAdmitted(ctx);
     cascadeDs.cascadeInFlight = true;
@@ -35185,8 +35231,10 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
   }
   // grant 限制闸对认不出的 `/xxx` 同样要查（与新话题入口、改造前一致）。
   if (slashDecision && slashDecision.kind === 'forward' && slashDecision.reason === 'unknown_slash') {
+    const threadBotCfg = getBot(larkAppId).config;
     const replyText = grantRestrictedSlashCommandText(larkAppId, existingDs?.chatId ?? chatId, senderOpenId, slashDecision.cmd)
-      ?? unsupportedForwardedFastReply(slashDecision.cmd, getBot(larkAppId).config, existingDs);
+      ?? blockedPassthroughCommandReply(slashDecision.cmd, threadBotCfg, existingDs)
+      ?? unsupportedForwardedFastReply(slashDecision.cmd, threadBotCfg, existingDs);
     if (replyText) {
       await commandDepsForInvocation({ scope, chatId: routingChatId, anchor, messageId: parsed.messageId, replyRootId, senderIsBot: isForeignBotSender })
         .sessionReply(anchor, replyText, 'text', larkAppId);
@@ -35337,6 +35385,11 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
         backendType: existingDs?.initConfig?.backendType ?? existingDs?.session.backendType,
       })) {
         await invocationDeps.sessionReply(anchor, tr(remoteRunnerPassthroughReplyKey(cmd), { cmd }, localeForBot(larkAppId)), 'text', larkAppId);
+        return true;
+      }
+      const argRequiredReply = passthroughRequiresArgsReply(cmd, commandContent, getBot(larkAppId).config, existingDs);
+      if (argRequiredReply) {
+        await invocationDeps.sessionReply(anchor, argRequiredReply, 'text', larkAppId);
         return true;
       }
       if (slashDecision.delivery === 'cold_start' && chatId) {

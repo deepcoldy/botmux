@@ -1359,6 +1359,23 @@ export interface CliAdapter {
    *  adapters. */
   readonly defaultPassthroughCommands?: readonly string[];
 
+  /** Global passthrough commands excluded by default for this adapter because
+   *  they unconditionally open a blocking interactive TUI modal (requiring `Esc`
+   *  to close and never returning output to IM). Excluded commands are removed
+   *  from the effective default passthrough set and intercepted with a friendly
+   *  IM notice instead of reaching the CLI. A bot may still explicitly re-allow
+   *  an entry via `customPassthroughCommands` unless it is also listed in
+   *  `disabledPassthroughCommands`. */
+  readonly excludedPassthroughCommands?: readonly string[];
+
+  /** Passthrough commands that open a blocking interactive TUI modal when sent
+   *  WITHOUT arguments, while executing safely inline when given arguments (e.g.
+   *  Antigravity's `/model`, `/effort`, `/plugin`). They stay in the effective
+   *  passthrough set so parameterized invocations keep working, while bare
+   *  invocations are intercepted with a friendly IM notice before reaching the
+   *  CLI. */
+  readonly passthroughCommandsRequiringArgs?: readonly string[];
+
   /** Build the CLI-native command that renames the current interactive session.
    *  The title has already been normalized to one control-character-free line
    *  by the daemon. Undefined means this adapter has no proven native rename

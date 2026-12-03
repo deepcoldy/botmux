@@ -15250,14 +15250,32 @@ describe('POST /api/sessions/:sessionId/reply-card-ready', () => {
 describe('Dashboard default CLI passthrough configuration', () => {
   it('reads native defaults separately from custom command names', async () => {
     const appId = 'app_passthrough_defaults';
-    registerBot({ larkAppId: appId, larkAppSecret: 'fixture', cliId: 'traex', customPassthroughCommands: ['/export'] });
+    registerBot({ larkAppId: appId, larkAppSecret: 'fixture', cliId: 'traex', customPassthroughCommands: ['/export'], disabledPassthroughCommands: ['/diff'] });
     setLarkAppId(appId);
     handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
     const response = await fetch(`http://127.0.0.1:${handle.port}/api/bot-default-oncall`);
     expect(response.status).toBe(200);
     const body = await response.json() as any;
     expect(body.defaultPassthroughCommands).toContain('/goal');
+    expect(body.defaultPassthroughCommands).toContain('/diff');
     expect(body.defaultPassthroughCommands).not.toContain('/export');
     expect(body.customPassthroughCommands).toBe('/export');
+    expect(body.disabledPassthroughCommands).toBe('/diff');
+  });
+
+  it('omits Antigravity interactive modal commands from defaultPassthroughCommands', async () => {
+    const appId = 'app_agy_passthrough_defaults';
+    registerBot({ larkAppId: appId, larkAppSecret: 'fixture', cliId: 'antigravity' });
+    setLarkAppId(appId);
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+    const response = await fetch(`http://127.0.0.1:${handle.port}/api/bot-default-oncall`);
+    expect(response.status).toBe(200);
+    const body = await response.json() as any;
+    expect(body.defaultPassthroughCommands).toContain('/clear');
+    expect(body.defaultPassthroughCommands).toContain('/model');
+    for (const modalCmd of ['/usage', '/context', '/mcp', '/diff']) {
+      expect(body.defaultPassthroughCommands).not.toContain(modalCmd);
+    }
+    expect(body.disabledPassthroughCommands).toBe('');
   });
 });

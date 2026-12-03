@@ -811,6 +811,27 @@ describe('buildSlashListCard', () => {
     expect(table.header_style.lines).toBeGreaterThanOrEqual(2);
     expect(table.rows).toEqual([{ cmd: '`review`', desc: 'review the current diff' }]);
   });
+
+  it('renders excluded and disabled passthrough sections only when non-empty', () => {
+    const card = parse(buildSlashListCard({
+      cliName: 'Antigravity',
+      builtin: ['/clear'],
+      custom: ['/export'],
+      excluded: ['/usage', '/mcp'],
+      disabled: ['/compact'],
+      discovered: [],
+      workingDir: '/workspace',
+      mcpServers: [],
+      discoverySupported: false,
+    }, 'en'));
+    const md = card.body.elements
+      .filter((element: any) => element.tag === 'markdown')
+      .map((element: any) => element.content)
+      .join('\n');
+    expect(md).toContain('`/usage`  `/mcp`');
+    expect(md).toContain('`/compact`');
+    expect(md).toContain('disabledPassthroughCommands');
+  });
 });
 
 describe('buildConfigCard', () => {

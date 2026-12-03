@@ -154,6 +154,7 @@ export function botProfileSectionProps(caps: BotProfileCapabilities) {
     },
     slashCommands: {
       supportsNative: botProfileFieldSupported(caps, 'slash-commands', 'botDefaults.nativeSlashTitle'),
+      supportsDisabledPassthrough: botProfileFieldSupported(caps, 'slash-commands', 'botDefaults.disabledPassthrough'),
       supportsTalkOnly: botProfileFieldSupported(caps, 'slash-commands', 'botDefaults.canTalkDaemon'),
       supportsBareRename: botProfileFieldSupported(caps, 'slash-commands', 'botDefaults.bareRenamePassthrough'),
     },

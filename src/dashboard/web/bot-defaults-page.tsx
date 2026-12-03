@@ -11343,7 +11343,7 @@ export function NativeSlashCommandRegistration(props: { bot: BotDefaultsRow }) {
   );
 }
 
-export function SlashCommandPermissionsSection(props: { supportsNative?:boolean;supportsTalkOnly?:boolean;supportsBareRename?:boolean; bot: BotDefaultsRow; patchBot: PatchBot }) {
+export function SlashCommandPermissionsSection(props: { supportsNative?:boolean;supportsDisabledPassthrough?:boolean;supportsTalkOnly?:boolean;supportsBareRename?:boolean; bot: BotDefaultsRow; patchBot: PatchBot }) {
   const sendJson=useContext(BotProfileRequestContext);
   const tr = useT();
   const [passthrough, setPassthrough] = useState(typeof props.bot.customPassthroughCommands === 'string' ? props.bot.customPassthroughCommands : '');
@@ -11351,6 +11351,12 @@ export function SlashCommandPermissionsSection(props: { supportsNative?:boolean;
   const [commandError, setCommandError] = useState('');
   const commandHelpId = useId();
   const commandTags = parseCustomPassthroughInput(passthrough);
+  const [disabledPassthrough, setDisabledPassthrough] = useState(typeof props.bot.disabledPassthroughCommands === 'string' ? props.bot.disabledPassthroughCommands : '');
+  const [disabledDraft, setDisabledDraft] = useState('');
+  const [disabledError, setDisabledError] = useState('');
+  const disabledHelpId = useId();
+  const disabledTags = parseCustomPassthroughInput(disabledPassthrough);
+  const disabledTagSet = new Set(disabledTags);
   const [canTalk, setCanTalk] = useState(typeof props.bot.canTalkDaemonCommands === 'string' ? props.bot.canTalkDaemonCommands : '');
   const [bareRename, setBareRename] = useState(props.bot.bareRenamePassthrough === true);
   const [status, setStatus] = useState<StatusMessage>(null);
@@ -11361,26 +11367,46 @@ export function SlashCommandPermissionsSection(props: { supportsNative?:boolean;
     setCommandDraft('');
     setCommandError('');
   }, [props.bot.customPassthroughCommands]);
-  // 分开两个 effect：只让「被保存的那个字段」的 prop 变化重置对应输入框，否则保存
+  useEffect(() => {
+    setDisabledPassthrough(typeof props.bot.disabledPassthroughCommands === 'string' ? props.bot.disabledPassthroughCommands : '');
+    setDisabledDraft('');
+    setDisabledError('');
+  }, [props.bot.disabledPassthroughCommands]);
+  // 分开各 effect：只让「被保存的那个字段」的 prop 变化重置对应输入框，否则保存
   // 一个字段触发 patchBot 重渲染会连带把另一个字段的未保存草稿一并清空。
   useEffect(() => {
     setCanTalk(typeof props.bot.canTalkDaemonCommands === 'string' ? props.bot.canTalkDaemonCommands : '');
   }, [props.bot.canTalkDaemonCommands]);
   useEffect(() => setBareRename(props.bot.bareRenamePassthrough === true), [props.bot.bareRenamePassthrough]);
 
-  function commitCommandDraft(text = commandDraft): string | null {
-    if (!text.trim()) return passthrough;
+  function commitTagDraft(
+    text: string,
+    currentRaw: string,
+    currentTags: string[],
+    setValue: (next: string) => void,
+    setDraft: (next: string) => void,
+    setError: (next: string) => void,
+  ): string | null {
+    if (!text.trim()) return currentRaw;
     const entries = text.trim().split(/[,;\r\n]+|\s+(?=\/)/).map(entry => entry.trim()).filter(Boolean);
     const normalized = entries.map(entry => normalizePassthroughCommand(entry.startsWith('/') ? entry : `/${entry}`));
     if (!entries.length || normalized.some(command => !command)) {
-      setCommandError(tr('botDefaults.commandTagInvalid'));
+      setError(tr('botDefaults.commandTagInvalid'));
       return null;
     }
-    const next = [...new Set([...commandTags, ...normalized as string[]])].join(' ');
-    setPassthrough(next);
-    setCommandDraft('');
-    setCommandError('');
+    const next = [...new Set([...currentTags, ...normalized as string[]])].join(' ');
+    setValue(next);
+    setDraft('');
+    setError('');
     return next;
+  }
+
+  function commitCommandDraft(text = commandDraft): string | null {
+    return commitTagDraft(text, passthrough, commandTags, setPassthrough, setCommandDraft, setCommandError);
+  }
+
+  function commitDisabledDraft(text = disabledDraft): string | null {
+    return commitTagDraft(text, disabledPassthrough, disabledTags, setDisabledPassthrough, setDisabledDraft, setDisabledError);
   }
 
   async function savePassthrough(): Promise<void> {
@@ -11395,6 +11421,22 @@ export function SlashCommandPermissionsSection(props: { supportsNative?:boolean;
         const next = typeof body.customPassthroughCommands === 'string' ? body.customPassthroughCommands : '';
         setPassthrough(next);
         props.patchBot(props.bot.larkAppId, { customPassthroughCommands: next });
+      },
+    });
+  }
+
+  async function saveDisabledPassthrough(): Promise<void> {
+    const commands = commitDisabledDraft();
+    if (commands === null) return;
+    await saveBotField({
+      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(props.bot.larkAppId)}/disabled-passthrough`, { disabledPassthroughCommands: commands }),
+      setStatus,
+      setBusy: on => setBusy(on ? 'disabled-passthrough' : null),
+      saved: tr('botDefaults.cardPrefSaved'),
+      onSaved: body => {
+        const next = typeof body.disabledPassthroughCommands === 'string' ? body.disabledPassthroughCommands : '';
+        setDisabledPassthrough(next);
+        props.patchBot(props.bot.larkAppId, { disabledPassthroughCommands: next });
       },
     });
   }
@@ -11440,7 +11482,13 @@ export function SlashCommandPermissionsSection(props: { supportsNative?:boolean;
           <div data-default-passthrough-commands="">
             <p>{tr('botDefaults.defaultPassthrough')}</p>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 12 }}>
-              {props.bot.defaultPassthroughCommands.map(command => <code key={command}>{command}</code>)}
+              {props.bot.defaultPassthroughCommands.map(command => (
+                <code
+                  key={command}
+                  data-disabled-default={disabledTagSet.has(command) ? 'true' : undefined}
+                  style={disabledTagSet.has(command) ? { textDecoration: 'line-through', opacity: 0.55 } : undefined}
+                >{command}</code>
+              ))}
             </div>
           </div>
         ) : null}
@@ -11486,6 +11534,50 @@ export function SlashCommandPermissionsSection(props: { supportsNative?:boolean;
           <button type="button" className="primary" data-action="save-custom-passthrough" disabled={busy === 'passthrough'} onClick={() => void savePassthrough()}>{tr('botDefaults.customPassthroughSave')}</button>
         </div>
       </div>
+      {props.supportsDisabledPassthrough!==false?<div className="bd-subsection">
+        <h4 className="bd-subsection-title"><FieldTitle help={tr('botDefaults.disabledPassthroughHelp')}>{tr('botDefaults.disabledPassthrough')}</FieldTitle></h4>
+        <p>{tr('botDefaults.disabledPassthroughInputHelp')}</p>
+        <div className={`bd-command-tags${busy === 'disabled-passthrough' ? ' is-disabled' : ''}`}>
+          {disabledTags.map(command => (
+            <span className="bd-command-tag" key={command} data-disabled-command-tag={command}>
+              <code>{command}</code>
+              <button type="button" disabled={busy === 'disabled-passthrough'} data-remove-disabled-command={command}
+                aria-label={tr('botDefaults.commandTagRemove', { command })}
+                onClick={() => setDisabledPassthrough(disabledTags.filter(value => value !== command).join(' '))}>×</button>
+            </span>
+          ))}
+          <input data-input="disabledPassthroughCommands" type="text" value={disabledDraft}
+            aria-label={tr('botDefaults.disabledPassthrough')} aria-describedby={disabledHelpId} aria-invalid={!!disabledError}
+            placeholder={tr('botDefaults.disabledPassthroughPlaceholder')} disabled={busy === 'disabled-passthrough'}
+            onChange={event => { setDisabledDraft(event.currentTarget.value); setDisabledError(''); }}
+            onBlur={() => { if (busy !== 'disabled-passthrough') commitDisabledDraft(); }}
+            onKeyDown={event => {
+              if (event.nativeEvent.isComposing) return;
+              if (event.key === 'Enter' || event.key === ',' || event.key === ';') {
+                event.preventDefault(); commitDisabledDraft();
+              } else if (event.key === 'Tab' && disabledDraft.trim()) {
+                commitDisabledDraft();
+              } else if (event.key === 'Backspace' && !disabledDraft && disabledTags.length) {
+                event.preventDefault(); setDisabledPassthrough(disabledTags.slice(0, -1).join(' '));
+              }
+            }}
+            onPaste={event => {
+              const text = event.clipboardData.getData('text');
+              if (/[,;\r\n]|\s+\//.test(text)) {
+                event.preventDefault();
+                const start = event.currentTarget.selectionStart ?? disabledDraft.length;
+                const end = event.currentTarget.selectionEnd ?? start;
+                const next = disabledDraft.slice(0, start) + text + disabledDraft.slice(end);
+                if (commitDisabledDraft(next) === null) setDisabledDraft(next);
+              }
+            }} />
+        </div>
+        <p className="bd-section-note" id={disabledHelpId}>{tr('botDefaults.commandTagHelp')}</p>
+        {disabledError ? <p role="alert" className="bd-command-error">{disabledError}</p> : null}
+        <div className="actions">
+          <button type="button" className="primary" data-action="save-disabled-passthrough" disabled={busy === 'disabled-passthrough'} onClick={() => void saveDisabledPassthrough()}>{tr('botDefaults.disabledPassthroughSave')}</button>
+        </div>
+      </div>:null}
       {props.supportsTalkOnly!==false?<div className="bd-subsection">
         <h4 className="bd-subsection-title"><FieldTitle help={tr('botDefaults.canTalkDaemonHelp')}>{tr('botDefaults.canTalkDaemon')}</FieldTitle></h4>
         <textarea
