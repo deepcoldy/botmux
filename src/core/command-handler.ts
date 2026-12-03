@@ -91,7 +91,7 @@ import { updateReplyCardNativeThinking, replyCardModeFor, updateTurnReplyCard } 
 import { supportsUnifiedReplyCardCli } from '../services/turn-reply-card.js';
 import { publicReplyCardActivity, publicReplyCardTools } from '../im/lark/turn-reply-card.js';
 import { scheduleTimeZone } from '../utils/timezone.js';
-import { scheduleActiveRuntimePatch, sessionSupportsIdleAutoCompact, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, adoptSandboxBlocked, getCurrentCliVersion, postFreshStreamingCard, postPrivateSnapshotCard, resolvePrivateCardAudience, deliverEphemeralOrReply, deliverWritableTerminalCardTo, closeSession as closeWorkerPoolSession, withActiveSessionKeyLock, isResumeRecoveryPlaceholder, forkClosedSession, requestSessionRestart, isSessionTransferring, updateCodexAppEffort, updateCodexCliEffort, interruptCodexAppTurn, sendCodexAppBtw, sendWorkerInput, sendWorkerSessionInput, type WorkerSessionReplyOptions, resumeProbeEnvForSession, updateAtomcodeEffort, updateAtomcodeRuntimeConfig } from './worker-pool.js';
+import { scheduleActiveRuntimePatch, sessionSupportsIdleAutoCompact, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, adoptSandboxBlocked, getCurrentCliVersion, postFreshStreamingCard, postPrivateSnapshotCard, resolvePrivateCardAudience, deliverEphemeralOrReply, deliverWritableTerminalCardTo, closeSession as closeWorkerPoolSession, withActiveSessionKeyLock, isResumeRecoveryPlaceholder, forkClosedSession, requestSessionRestart, isSessionTransferring, updateCodexAppEffort, updateCodexCliEffort, interruptCodexAppTurn, getCodexAppBtwWorker, sendCodexAppBtw, sendWorkerInput, sendWorkerSessionInput, type WorkerSessionReplyOptions, resumeProbeEnvForSession, updateAtomcodeEffort, updateAtomcodeRuntimeConfig } from './worker-pool.js';
 import {
   expandHome,
   getSessionWorkingDir,
@@ -148,7 +148,7 @@ import { clearChatReplyMode, resolveRegularGroupMode, setChatReplyMode } from '.
 import { setChatStreamingCardPin } from '../services/pin-streaming-card-mode-store.js';
 import { setCotMode } from '../services/cot-mode-store.js';
 import { handleCotThinkingUpdate } from '../im/lark/cot-message.js';
-import { canOperate, canOperateBotSender, isKnownPeerBot, isPlatformTeamBotTrustedForReceiver } from '../im/lark/event-dispatcher.js';
+import { canOperate, canOperateBotSender, canTalk, isKnownPeerBot, isPlatformTeamBotTrustedForReceiver } from '../im/lark/event-dispatcher.js';
 import { IDLE_AUTO_COMPACT_MIN_CONTEXT_TOKENS, applyIdleAutoCompactSetting, idleAutoCompactMinutes, isIdleAutoCompactEnabled, parseIdleAutoCompactCommand } from './idle-auto-compact.js';
 import { buildSafeInsightReport } from '../services/insight/report.js';
 import type { SafeInsightReport } from '../services/insight/types.js';
@@ -702,9 +702,8 @@ export interface CommandHandlerDeps {
   /** Immutable Lark placement captured by the daemon for this slash-command
    * invocation. Unlike session state, it remains valid after close/replace. */
   invocationReplyTarget?: FrozenSessionReplyTarget;
-  /** `/g <task>`: authorize, resolve the complete task behind that authorization,
-   *  run prompt.submit with its text + attachment metadata, then charge quota
-   *  before the group is created. False = refused (the gate already replied). */
+  /** Authorize a slash command's model input, resolve its prompt behind that
+   *  authorization, then apply prompt.submit and message quota before delivery. */
   admitTaskPrompt?: (input: {
     larkAppId: string;
     message: LarkMessage;
@@ -2555,16 +2554,28 @@ export async function handleCommand(
         const cliId = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId;
         if (!ds || !nativeSessionId || cliId !== 'codex-app' || !exactMessage
           || message.senderType !== 'user' || !message.senderId || message.chatId !== ds.chatId
+          || isKnownPeerBot(config.session.dataDir, ds.larkAppId, message.senderId)
           || ds.adoptedFrom || ds.initConfig?.adoptMode || isRemoteBackendSession(ds)
-          || ds.session.principalLane || privateReplyEnabled(ds.session) || isSilentMessageListenerSession(ds.session)) {
+          || ds.session.principalLane || privateReplyEnabled(ds.session) || isSilentMessageListenerSession(ds.session)
+          || !canTalk(ds.larkAppId, ds.chatId, message.senderId, undefined, message.senderUnionId, ds.chatType)) {
           await reply(t('daemon.codex_app_btw_unavailable', undefined, loc));
           break;
         }
-        if (!canOperateForCommandMessage(ds.larkAppId, ds.chatId, message)) {
-          await reply(t('daemon.cmd_allowed_users_only', { cmd }, loc));
+        const worker = getCodexAppBtwWorker(ds, message.messageId);
+        if (!worker || !deps.admitTaskPrompt) {
+          await reply(t('daemon.codex_app_btw_unavailable', undefined, loc));
           break;
         }
-        if (!sendCodexAppBtw(ds, { type: 'codex_app_btw', question, messageId: message.messageId, nativeSessionId })) {
+        const workerGeneration = ds.session.workerGeneration;
+        if (!await deps.admitTaskPrompt({
+          larkAppId: ds.larkAppId,
+          message: { ...message, chatType: ds.chatType },
+          anchor: message.messageId,
+          content: question,
+        })) break;
+        if (activeSessions.get(sessionKey(rootId, ds.larkAppId)) !== ds || ds.worker !== worker
+          || ds.session.workerGeneration !== workerGeneration || ds.session.cliSessionId !== nativeSessionId
+          || !sendCodexAppBtw(ds, { type: 'codex_app_btw', question, messageId: message.messageId, nativeSessionId })) {
           await reply(t('daemon.codex_app_btw_unavailable', undefined, loc));
         }
         break;

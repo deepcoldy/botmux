@@ -18534,17 +18534,23 @@ function assistantTransferInputDeliveryAllowed(
     message.type === 'antigravity_btw' ? message.messageId : 'turnId' in message ? message.turnId : undefined, { context });
 }
 
+export function getCodexAppBtwWorker(ds: DaemonSession, messageId: string): DaemonSession['worker'] {
+  const worker = ds.worker;
+  if (!worker || worker.killed || worker.connected === false || ds.session.status !== 'active'
+      || isSessionTransferring(ds) || isSessionRestartInFlight(ds)
+      || (controllerForSession(ds)?.allowsInput() === false)
+      || !assistantLiveInputAdmission(ds, messageId, { context: '/btw', notifyRejection: false })) return null;
+  return worker;
+}
+
 /** A side question belongs to the live runner and its original Feishu message.
  * It must never enter the business input or transfer queues. */
 export function sendCodexAppBtw(
   ds: DaemonSession,
   input: Extract<DaemonToWorker, { type: 'codex_app_btw' }>,
 ): boolean {
-  const worker = ds.worker;
-  if (!worker || worker.killed || worker.connected === false || ds.session.status !== 'active'
-      || isSessionTransferring(ds) || isSessionRestartInFlight(ds)
-      || (controllerForSession(ds)?.allowsInput() === false)
-      || !assistantLiveInputAdmission(ds, input.messageId, { context: '/btw', notifyRejection: false })) return false;
+  const worker = getCodexAppBtwWorker(ds, input.messageId);
+  if (!worker) return false;
   worker.send(input);
   return true;
 }

@@ -485,6 +485,7 @@ vi.mock('../src/core/worker-pool.js', () => ({
   interruptCodexAppTurn: vi.fn(async () => 'delivered'),
   updateCodexCliEffort: vi.fn(async () => ({ status: 'future_only', reason: 'cli_next_turn' })),
   sendWorkerSessionInput: vi.fn(() => true),
+  getCodexAppBtwWorker: vi.fn((ds: DaemonSession) => ds.worker),
   sendCodexAppBtw: vi.fn(() => true),
   // /close routes the「会话已关闭」card through this: ephemeral (visible-to-you)
   // when the chat supports it, else the visible reply fallback. The stub just
@@ -748,6 +749,7 @@ vi.mock('../src/services/oncall-store.js', () => ({
 vi.mock('../src/im/lark/event-dispatcher.js', () => ({
   canOperate: vi.fn(() => true),
   canOperateBotSender: vi.fn((...args: any[]) => canOperate(...args)),
+  canTalk: vi.fn(() => true),
   // cross-ref bot 兜底腿默认 false（人类）；个别用例翻成 true 模拟「事件没盖
   // app/bot、但 open_id 已在 peer 互导表里」的 bot。
   isKnownPeerBot: vi.fn(() => false),
@@ -818,7 +820,7 @@ import { dashboardEventBus, type DashboardEvent } from '../src/core/dashboard-ev
 import { publishClosedSessionPatch } from '../src/core/session-activity.js';
 import { getOwnerOpenId } from '../src/bot-registry.js';
 import { detectUnusableOwnerEntries } from '../src/setup/owner-identity.js';
-import { canOperate, canOperateBotSender, isKnownPeerBot, isPlatformTeamBotTrustedForReceiver } from '../src/im/lark/event-dispatcher.js';
+import { canOperate, canOperateBotSender, canTalk, isKnownPeerBot, isPlatformTeamBotTrustedForReceiver } from '../src/im/lark/event-dispatcher.js';
 import { deleteWorktreeCleanupJob, getWorktreeCleanupJob, putWorktreeCleanupJob } from '../src/services/worktree-cleanup-store.js';
 import { getBotUnionId } from '../src/services/bot-union-ids-store.js';
 import { isTeamBot } from '../src/services/team-bots-store.js';
@@ -10523,14 +10525,21 @@ describe('handleCommand', () => {
 
   it('dispatches a Codex App side question to the live worker with its own Feishu message id', async () => {
     const { sendCodexAppBtw } = await import('../src/core/worker-pool.js');
-    const ds = makeDaemonSession({ session: makeSession({ cliId: 'codex-app', cliSessionId: 'native-parent' }) });
-    const deps = makeDeps(ds);
+    const ds = makeLegacyLarkSession({ session: makeSession({ cliId: 'codex-app', cliSessionId: 'native-parent' }) });
+    const admitTaskPrompt = vi.fn(async () => true);
+    const deps = { ...makeDeps(ds), admitTaskPrompt };
     const question = '<ref> 是什么？\n/compact 也是问题的一部分。';
     const message = makeLarkMessage('/btw ' + question, { chatId: CHAT_ID, messageId: 'om_side_command' });
     await handleCommand('/btw', ROOT_ID, message, deps, LARK_APP_ID);
     expect(sendCodexAppBtw).toHaveBeenCalledExactlyOnceWith(ds, {
       type: 'codex_app_btw', question, messageId: message.messageId, nativeSessionId: 'native-parent',
     });
+    expect(canTalk).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID, message.senderId, undefined, message.senderUnionId, ds.chatType);
+    expect(canOperate).not.toHaveBeenCalled();
+    expect(admitTaskPrompt).toHaveBeenCalledExactlyOnceWith({
+      larkAppId: LARK_APP_ID, message: { ...message, chatType: ds.chatType }, anchor: message.messageId, content: question,
+    });
+    expect(admitTaskPrompt.mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(sendCodexAppBtw).mock.invocationCallOrder[0]!);
     expect(deps.sessionReply).not.toHaveBeenCalled();
 
     const withoutSession = makeDeps();
@@ -10539,6 +10548,46 @@ describe('handleCommand', () => {
     expect(withoutSession.sessionReply).toHaveBeenCalledWith(ROOT_ID, expect.any(String), 'text', LARK_APP_ID,
       message.messageId, { replyTarget: { mode: 'thread', rootMessageId: message.messageId } });
     expect(sendCodexAppBtw).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps /btw behind talk access in its source chat', async () => {
+    const { sendCodexAppBtw } = await import('../src/core/worker-pool.js');
+    const ds = makeLegacyLarkSession({ session: makeSession({ cliId: 'codex-app', cliSessionId: 'native-parent' }) });
+    const admitTaskPrompt = vi.fn(async () => true);
+    const deps = { ...makeDeps(ds), admitTaskPrompt };
+    const message = makeLarkMessage('/btw Where is the report?', { chatId: CHAT_ID, messageId: 'om_side_command' });
+
+    vi.mocked(canTalk).mockReturnValueOnce(false);
+    await handleCommand('/btw', ROOT_ID, message, deps, LARK_APP_ID);
+    await handleCommand('/btw', ROOT_ID, { ...message, chatId: 'oc_other' }, deps, LARK_APP_ID);
+    await handleCommand('/btw', ROOT_ID, { ...message, senderType: 'app' }, deps, LARK_APP_ID);
+    vi.mocked(isKnownPeerBot).mockReturnValueOnce(true);
+    await handleCommand('/btw', ROOT_ID, { ...message, senderId: 'ou_peer_bot' }, deps, LARK_APP_ID);
+
+    expect(sendCodexAppBtw).not.toHaveBeenCalled();
+    expect(admitTaskPrompt).not.toHaveBeenCalled();
+    expect(canTalk).toHaveBeenCalledTimes(1);
+    expect(deps.sessionReply).toHaveBeenCalledTimes(4);
+  });
+
+  it('does not send /btw when ordinary prompt admission refuses it or its worker changes during admission', async () => {
+    const { sendCodexAppBtw } = await import('../src/core/worker-pool.js');
+    const ds = makeLegacyLarkSession({ session: makeSession({ cliId: 'codex-app', cliSessionId: 'native-parent' }) });
+    const message = makeLarkMessage('/btw Where is the report?', { chatId: CHAT_ID, messageId: 'om_side_command' });
+    const admitTaskPrompt = vi.fn(async () => false);
+    const deps = { ...makeDeps(ds), admitTaskPrompt };
+
+    await handleCommand('/btw', ROOT_ID, message, deps, LARK_APP_ID);
+    expect(admitTaskPrompt).toHaveBeenCalledTimes(1);
+    expect(deps.sessionReply).not.toHaveBeenCalled();
+
+    admitTaskPrompt.mockImplementationOnce(async () => {
+      ds.worker = makeLegacyLarkSession().worker;
+      return true;
+    });
+    await handleCommand('/btw', ROOT_ID, { ...message, messageId: 'om_side_during_restart' }, deps, LARK_APP_ID);
+    expect(sendCodexAppBtw).not.toHaveBeenCalled();
+    expect(deps.sessionReply).toHaveBeenCalledTimes(1);
   });
 
   it('rejects a /btw post that includes an embedded image', async () => {
