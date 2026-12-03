@@ -133,6 +133,31 @@ describe('independent native CoT adversarial lifecycle', () => {
     expect(markers()).toEqual([]);
   });
 
+  it.each(['accepted', 'rejected'] as const)('closes a retired publisher when the pending append is %s', async result => {
+    let owned = true;
+    let appendStarted = false;
+    const append = deferred<void>();
+    intercept = req => {
+      if (req.method !== 'PUT' || !req.data.events.some((e: any) => e.event_type === 'REASONING_MESSAGE_CONTENT')) return;
+      appendStarted = true;
+      return append.promise.then(() => {
+        if (result === 'rejected') throw new Error('append unavailable');
+        return deliver(req);
+      });
+    };
+    handleCotThinkingUpdate(ds, {
+      type: 'thinking_update', turnId: 'om_turn', entries: [{ kind: 'thinking', text: 'pending' }],
+    }, 'unified', () => owned);
+    await until(() => appendStarted);
+
+    finalizeCotMessage(ds, 'om_turn', 'completed');
+    owned = false;
+    append.resolve();
+    await until(() => markers().length === 0);
+    expect(entities.get('cot1')?.status).toBe('error');
+    expect(request.mock.calls.filter(([req]) => req.url.includes('/complete/'))).toHaveLength(1);
+  });
+
   it('does not resurrect a pending native bubble when cancellation wins the starting-card wait', async () => {
     let release!: () => void;
     trackStartingCardPublication(ds, new Promise<void>(resolve => { release = resolve; }));
