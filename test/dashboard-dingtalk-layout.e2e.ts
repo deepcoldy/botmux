@@ -92,8 +92,10 @@ describe('DingTalk Dashboard real browser component acceptance',()=>{
       await h.page.locator('[data-dingtalk-save]').click();
       await expect.poll(()=>h.patches.length).toBe(1);
       expect(h.patches[0]).toMatchObject({ hideLocalAddresses: false });
+      await protection.check();
+      expect(await protection.isChecked()).toBe(true);
       await h.page.getByRole('button', {name: createDashboardTranslator('zh')('dingtalk.reloadConfig')}).click();
-      expect(await protection.isChecked()).toBe(false);
+      await expect.poll(()=>protection.isChecked()).toBe(false);
       await expect.poll(()=>h.page.locator('[data-dingtalk-restart]').getAttribute('data-dingtalk-restart')).toBe('required');
       expect(await h.page.locator('input[name="clientSecret"]').count()).toBe(0);
       const paint=await h.page.locator('[data-dingtalk-save]').evaluate(element=>{
