@@ -693,6 +693,12 @@ describe('summarizeGroupProfileMatches — group role/profile status', () => {
     )).toEqual([]);
   });
 
+  it('does not match even identical effective text from an appended group role', () => {
+    const roles = new Map([['botA', { content: 'role A', source: 'chat', compositionMode: 'append' as const }]]);
+    expect(hasExplicitChatRole(roles)).toBe(true);
+    expect(summarizeGroupProfileMatches([{ larkAppId: 'botA', inChat: true }], profiles, entries, roles)).toEqual([]);
+  });
+
   it('returns no match when no profile entry content equals current group roles', () => {
     const matches = summarizeGroupProfileMatches(
       [{ larkAppId: 'botA', inChat: true }],

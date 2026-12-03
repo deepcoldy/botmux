@@ -217,6 +217,7 @@ import { setDisplayNameRefresher, findConfigField, applyConfigField, setAssistan
 import { registerPinStreamingCardChangeHandler } from './services/pin-streaming-card-change.js';
 import { broadcastFollowUpReplyToWorkers, registerFollowUpReplyChangeHandler } from './services/follow-up-reply-change.js';
 import { broadcastFoldBackgroundUpdatesToWorkers, registerFoldBackgroundUpdatesChangeHandler } from './services/fold-background-updates-change.js';
+import { broadcastStreamingCardAutoTitleChange, registerStreamingCardAutoTitleChangeHandler } from './services/streaming-card-auto-title-change.js';
 import { getSkillFeedbackStore } from './services/skill-feedback-store.js';
 import { CardStreamStore } from './services/card-stream-store.js';
 import { CardRuntimeStatusBridge } from './services/card-runtime-status-bridge.js';
@@ -229,6 +230,7 @@ import { renameBotOnOpenPlatform, changeBotAvatarOnOpenPlatform, readBotDescript
 import { createSerializedBotRenamer, persistRenamedBotName } from './services/bot-name-sync.js';
 import { migrateSandboxConfigAtStartup } from './services/sandbox-migration.js';
 import * as sessionStore from './services/session-store.js';
+import { resubmitPendingSessionTagsAfterRestore } from './services/session-tag.js';
 import { coordinationModeIsPrimary, initializeDurableCoordinationRuntime, type DurableCoordinationMode } from './services/durable-coordination-runtime.js';
 import { effortTaskFingerprint } from './services/codex-effort-task-state.js';
 import { closeLinkRefRuntime, initializeLinkRefRuntime } from './services/link-ref-runtime.js';
@@ -639,6 +641,7 @@ import {
   retiringWorkersForSession,
   reapOrphanWorkers,
   scheduleCardPatch,
+  scheduleStreamingCardTitlePatch,
   setCurrentCliVersion,
   getCurrentCliVersion,
   CARD_POSTING_SENTINEL,
@@ -696,6 +699,7 @@ import {
   resetUsageLimitForNewTurn,
   scheduleUsageLimitPersistenceRetry,
   resolveSessionEnvForSession,
+  rawInputFenceFor,
 } from './core/worker-pool.js';
 import { notePromptCacheKeepaliveTurnStarted, runPromptCacheKeepaliveSweep, statuslineContextTokens } from './core/prompt-cache-keepalive.js';
 import { invalidateIdleAutoCompactRetryForTurn, isLocalCliCommand, noteIdleAutoCompactTurnStarted, runIdleAutoCompactSweep, type IdleAutoCompactNotice, type IdleAutoCompactRefusalReason } from './core/idle-auto-compact.js';
@@ -771,6 +775,7 @@ import {
 } from './services/subtopic-mentionless-handoff.js';
 import { loadFrozenCards, saveFrozenCards } from './services/frozen-card-store.js';
 import { resolvePassthroughCommands, resolveAdapterDefaultPassthroughCommands, cancelQueuedForks, drainQueuedForks, isPendingForkTopic, handleCommand, handleCardCommand, handleCotCommand, handleTermLinkCommand } from './core/command-handler.js';
+import { cardCommandQueueEdges } from './core/card-command-queue.js';
 import { classifySlash, isCommandDecision, type CascadeItem, type SlashRouteDecision } from './core/command-router.js';
 import { collabGateAdmissionDecision, buildCollabRoutingEvent } from './core/collab-gate-admission.js';
 import { commandSpec } from './core/command-schema.js';
@@ -918,6 +923,7 @@ import { prepareCollabKickoff, startCollabKickoff, cancelCollabKickoff, readColl
 import { collabPayloadHash } from './services/collab-group-config.js';
 import { beginReplyTargetTurn, buildTurnParticipantsFrom, chatSessionAnsweredRootAtTopLevel, fallbackTurnId, frozenReplyContextForTurn, isHumanInboundTurnId, isSubstituteTurn, pickTurnReplyTarget, registryTurnMayAuthenticateHuman, resolveInboundReplyTarget, resolveSessionReplyTarget, syncReplyTargetState } from './core/reply-target.js';
 import { sameTrustedPrincipal } from './core/active-turn-authority.js';
+import { resolveStreamingCardTitle } from './core/cli-auto-title.js';
 import { isSerialGroupInput, trustedSessionController } from './core/trusted-session-controller.js';
 import {
   cancelCrossPrincipalInterruptionsForFeatureDisable,
@@ -1674,6 +1680,16 @@ async function restoreSessionsAndScheduleStartupRecovery(opts: {
       if (ds.larkAppId !== opts.larkAppId || !ds.session.crossPrincipalInterruptions?.length) continue;
       void driveCrossPrincipalInterruptions(ds);
     }
+    resubmitPendingSessionTagsAfterRestore(activeSessions, opts.larkAppId, {
+      // Keep the resubmit payload on the same live directory the options
+      // command saw, including bot-default / $HOME fallbacks.
+      workingDir: session => {
+        for (const ds of activeSessions.values()) {
+          if (ds.session.sessionId === session.sessionId) return getSessionWorkingDir(ds);
+        }
+        return session.workingDir ?? '';
+      },
+    });
   });
   return quarantineNotices;
 }
@@ -7807,7 +7823,12 @@ function beginNewTurn(ds: DaemonSession, title: string, turnId: string, opts: { 
     const dsBotCfg = getBot(ds.larkAppId).config;
     const effectiveCliId = ds.session.cliId ?? dsBotCfg.cliId;
     const runtimeDisplayName = sessionConfiguredRuntimeDisplayName(ds.session, dsBotCfg.cliRuntime);
-    const prevTitle = ds.currentTurnTitle || ds.session.title || runtimeDisplayName || getCliDisplayName(effectiveCliId);
+    const prevTitle = resolveStreamingCardTitle(
+      ds.session,
+      ds.currentTurnTitle,
+      runtimeDisplayName || getCliDisplayName(effectiveCliId),
+      { autoTitle: dsBotCfg.streamingCardAutoTitle === true },
+    );
     const prevMode = ds.displayMode ?? 'hidden';
     const previousCodexTierBadge = codexServiceTierBadge(effectiveCliId, ds.codexServiceTier);
     const previousIdleLabel = idleCardLabel(ds);
@@ -28574,6 +28595,9 @@ function deliverPassthroughToExistingSession(
       restoreBinding();
       return false;
     }
+    // Settled by this turn's own terminal, or by a prompt_ready received after
+    // the worker reported writing it (see rawInputSettled).
+    ds.rawInputFence = rawInputFenceFor(ds, turnId);
     // Maintenance may carry an already-valid close forward, never create one after failure.
     if (ds.session.messageListenerAutoClose && (!turn.requireSafeComposer || maintenanceInheritsListenerCompletion)) {
       ds.messageListenerPassthrough = { turnId, previousInputTurnId: ds.lastCliInputTurnId, workerGeneration: ds.workerGeneration };
@@ -32442,6 +32466,21 @@ function resumeQueuedForks(ds: DaemonSession): void {
     () => runDetachedBotTurnAdmission(ds.larkAppId, run)))
     .catch(err => logger.warn(`[${tag(ds)}] queued /fork failed: ${String(err)}`));
 }
+
+/** A status-card command button clicked while the session was not free waits
+ * for this session's next settled turn boundary; same lock and admission as a
+ * queued /fork. */
+const cardCommandQueue = cardCommandQueueEdges({
+  serialize: (ds, run) => withActiveSessionKeyLock(activeSessions,
+    threadDeliveryKey(ds.larkAppId, ds.scope ?? ds.session.scope ?? 'thread', ds.runtimeRoutingAnchor ?? sessionAnchorId(ds)),
+    () => runDetachedBotTurnAdmission(ds.larkAppId, run)),
+  canOperate: (ds, entry) => canOperate(ds.larkAppId, ds.chatId, entry.operatorOpenId, entry.operatorUnionId),
+  deliver: (ds, command, opts) => cardDeps.deliverPassthroughCommand!(ds, command, opts),
+  reply: (ds, rootId, text) => sessionReply(rootId, text, 'text', ds.larkAppId),
+  log: (ds, line) => logger.info(`[${tag(ds)}] ${line}`),
+});
+export const __testOnly_cardCommandQueue = cardCommandQueue;
+export const __testOnly_threadDeliveryKey = threadDeliveryKey;
 
 async function handleThreadReply(
   data: any,
@@ -38085,6 +38124,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     enforceLiveSessionCap: () => enforceLiveSessionCap('session_change'),
     onScreenStatus(ds, context) {
       if (context.status === 'idle' || context.status === 'limited') resumeQueuedForks(ds);
+      void cardCommandQueue.screenStatus(ds, context.status);
       observeAutoCompact(ds, context.status);
       // A main-bot wake waits for its main session to be idle; the end of a
       // wake turn there also ends a checkpoint's review (bot-executed runs only).
@@ -38284,6 +38324,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         ds.activeInteractiveTurn = undefined;
       }
       resumeQueuedForks(ds);
+      void cardCommandQueue.turnTerminal(ds);
       // Principal lanes are parallel across runtime keys but own a durable,
       // full-turn FIFO inside each key. Release/advance only on this exact
       // terminal edge; a stale terminal cannot dequeue a newer head.
@@ -38477,6 +38518,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       await bytedcliRetireSession?.(session.sessionId, context.workerGeneration);
     },
     onSessionRetired(ds) {
+      cardCommandQueue.sessionRetired(ds);
       void cancelQueuedForks(ds, 'source_changed').catch(error =>
         logger.warn(`[${tag(ds)}] queued /fork cancellation failed: ${String(error)}`));
     },
@@ -38519,6 +38561,13 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       larkAppId,
       enabled,
       (ds, value) => sendFoldBackgroundUpdatesSetting(ds, value),
+    );
+  });
+  registerStreamingCardAutoTitleChangeHandler(larkAppId => {
+    broadcastStreamingCardAutoTitleChange(
+      activeSessions.values(),
+      larkAppId,
+      ds => scheduleStreamingCardTitlePatch(ds, { force: true }),
     );
   });
 

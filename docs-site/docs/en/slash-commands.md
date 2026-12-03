@@ -286,8 +286,11 @@ Basic authorization requires the app to enable `im:message:readonly`, `im:resour
 
 | Command | Description |
 |------|------|
-| `/role` | View the currently effective Role (this-group override > default role > none) |
-| `/role set <Markdown>` | Set **this group's** Role (overrides the default role) |
+| `/role` | View the effective role |
+| `/role raw` | View the raw group role |
+| `/role set <Markdown>` | Update group role text and keep its mode |
+| `/role set-mode append [Markdown]` | Append to the default role. Include Markdown to also update the text |
+| `/role set-mode replace [Markdown]` | Replace the default role. Include Markdown to also update the text |
 | `/role delete` | Delete this group's Role |
 | `/role team set <Markdown>` | Set the **default role** (the cross-group default persona; the command name keeps `team`, = dashboard "Bot Config → Default Role") |
 | `/role team delete` | Delete the default role |

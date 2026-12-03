@@ -197,7 +197,10 @@ import { expandHomePath, invalidWorkingDirs } from './utils/working-dir.js';
 import { firstPositional, unknownFlags } from './cli/arg-utils.js';
 import { defaultStatFile, parseSendInvocation, validateClientSendInvocation, type ClientSendPlan } from './cli/send-invocation.js';
 import { parseDispatchArgs } from './cli/dispatch-args.js';
-import { safeRequirementUrl } from './core/dispatch-task-tree.js';
+import { renderDispatchTaskTreeText, safeRequirementUrl, type TaskTree } from './core/dispatch-task-tree.js';
+import {
+  buildDispatchTaskTreeJsonView, filterDispatchTaskTree, isDispatchTaskTree,
+} from './core/dispatch-task-tree-json.js';
 import { createCliAdapterSync } from './adapters/cli/registry.js';
 import { createDispatchModelDetector } from './cli/dispatch-model-probe.js';
 import { isCodexReasoningEffort, type CodexReasoningEffort } from './services/codex-reasoning-effort.js';
@@ -8642,6 +8645,19 @@ async function readCardUsageSnapshotForSend(
   }
 }
 
+/** The `botmux send` process renders reply cards without the daemon's wrapped
+ *  snapshot on the offline/old-daemon fallback. Bind the same per-Bot display
+ *  map from this process's bots.json; when the config is unreadable (a sandboxed
+ *  pane where bots.json is intentionally hidden), keep any binding already on
+ *  the snapshot or fall back to the raw model ID. */
+function applySendModelDisplayNames(larkAppId: string, snapshot: CardUsageSnapshot): CardUsageSnapshot {
+  try {
+    return withModelDisplayName(snapshot, getBot(larkAppId).config.modelDisplayNames);
+  } catch {
+    return withModelDisplayName(snapshot);
+  }
+}
+
 /** A render snapshot owns display policy and timing independently from usage. */
 async function readReplyCardRenderSnapshotForSend(
   session: SessionData, larkAppId: string, turnId?: string, dispatchAttempt?: number,
@@ -8658,12 +8674,19 @@ async function readReplyCardRenderSnapshotForSend(
       if (response.ok) {
         const body = await response.json() as { snapshot?: unknown };
         const snapshot = normalizeReplyCardRenderSnapshot(body.snapshot);
-        if (snapshot) return snapshot;
+        if (snapshot) {
+          // A new daemon's usage already carries the bound display name; the
+          // helper re-binds idempotently. An older daemon answers this route
+          // with a raw model snapshot, so apply this CLI process's bots.json
+          // map on the success path too (the offline fallback does the same).
+          return { ...snapshot, usage: applySendModelDisplayNames(larkAppId, snapshot.usage) };
+        }
       }
     }
   } catch { /* old/offline/isolated: retain local policy, omit unknown timing */ }
   const consoleUrl = buildReplyConsoleUrl();
-  return { usage: await readCardUsageSnapshotForSend(session, larkAppId), footerPreferences: resolveReplyFooterPreferences(larkAppId),
+  const usage = applySendModelDisplayNames(larkAppId, await readCardUsageSnapshotForSend(session, larkAppId));
+  return { usage, footerPreferences: resolveReplyFooterPreferences(larkAppId),
     ...(consoleUrl ? { consoleUrl } : {}) };
 }
 
@@ -9733,7 +9756,7 @@ ${SEND_HELP_BODY}
 预设分享（导出某 bot 的可分享配置给同事，绝不含密钥）:
   preset export <bot> [--from-chat <chatId>] [--out <file>] [--yes]
                                        导出 cliId/model/角色/能力标签 + 接入指引；
-                                       默认 team 级角色，--from-chat 取某群角色内容；
+                                       默认 team 级角色，--from-chat 导出已配置群角色的生效快照（追加模式包含默认角色）；
                                        缺省写 ./<name或appid>.botmux-preset.json，--out - 走 stdout
 
 botmux skills 注入方式（仅影响 codex/opencode 等只支持全局 skills 目录的 CLI）:
@@ -11951,6 +11974,7 @@ import type { ReplyCardPresentation, ReplyCardRenderSnapshot } from './services/
 import { normalizeReplyCardRenderSnapshot } from './cli/reply-card-render-normalize.js';
 import { parseReplyFooterEnv, resolveReplyFooterPolicy } from './services/reply-footer.js';
 import { resolvePricingConfig, type ResolvedModelPricing } from './services/model-pricing.js';
+import { withModelDisplayName } from './services/model-display-name.js';
 import { config } from './config.js';
 import { loadCompanionSecret } from './dashboard/companion-api.js';
 import { applyCompanionStartupOptions } from './cli/companion-startup-options.js';
@@ -12591,21 +12615,15 @@ function managedOriginConflictMessage(
     `from the session's own CLI without overriding BOTMUX_SESSION_ID.`;
 }
 
-/** Refuse a Feishu-touching CLI command for a no-transport turn with a clear,
- *  actionable message (not a deep client error), then exit. `op` names the
- *  command for the message. Returns true if it refused+exited is imminent — but
- *  it calls process.exit(2), so callers just `if (assertTurnTransportOrExit(...)) return;`
- *  for type-flow clarity; execution never continues past the exit. */
-function assertTurnTransportOrExit(op: string): void {
+function turnTransportRefusalDetail(op: string): string | undefined {
   // Judge with the SAME managed-origin verdict the root-dispatch gate applies to
   // every Lark-facing command. Judging by the env alone permanently refused
   // `send` (and every sibling verb) in a session that was spawned headless and
   // later bound to a real chat — see resolveManagedOriginTransport.
   const verdict = resolveManagedOriginTransport();
-  if (!verdict.noTransport) return;
+  if (!verdict.noTransport) return undefined;
   if (verdict.sessionConflict) {
-    console.error(managedOriginConflictMessage(op, verdict.sessionConflict));
-    process.exit(2);
+    return managedOriginConflictMessage(op, verdict.sessionConflict);
   }
   const chatId = verdict.chatId ?? '';
   const headless = chatId.startsWith('headless_');
@@ -12617,11 +12635,22 @@ function assertTurnTransportOrExit(op: string): void {
   const channel = headless
     ? 'headless session result channel'
     : 'HTTP control API (input via trigger, output via trigger-result)';
-  console.error(
+  return (
     `botmux ${op} is unavailable: ${why}.\n` +
     `Feishu read/write is not possible here — the turn communicates only over the\n` +
-    `${channel}. Produce your normal answer.`,
+    `${channel}. Produce your normal answer.`
   );
+}
+
+/** Refuse a Feishu-touching CLI command for a no-transport turn with a clear,
+ *  actionable message (not a deep client error), then exit. `op` names the
+ *  command for the message. Returns true if it refused+exited is imminent — but
+ *  it calls process.exit(2), so callers just `if (assertTurnTransportOrExit(...)) return;`
+ *  for type-flow clarity; execution never continues past the exit. */
+function assertTurnTransportOrExit(op: string): void {
+  const detail = turnTransportRefusalDetail(op);
+  if (!detail) return;
+  console.error(detail);
   process.exit(2);
 }
 
@@ -18606,8 +18635,13 @@ async function trySyncDispatchTaskTree(input: {
   kind?: 'task' | 'review';
   taskId?: string;
   taskUrl?: string;
+  /** `botmux dispatch tree --json` and `--root` ask the daemon to include the raw tree. */
+  includeTree?: boolean;
   originClaim?: ManagedOriginCapabilityClaim | null;
-}): Promise<{ ok: boolean; enabled?: boolean; hint?: string; text?: string; messageId?: string | null; error?: string }> {
+}): Promise<{
+  ok: boolean; enabled?: boolean; hint?: string; text?: string;
+  messageId?: string | null; posted?: boolean; nodes?: number; tree?: TaskTree; error?: string;
+}> {
   try {
     const response = await postCurrentSessionDaemonRoute({
       path: `/api/sessions/${encodeURIComponent(input.sessionId)}/dispatch-tree`,
@@ -18618,12 +18652,14 @@ async function trySyncDispatchTaskTree(input: {
         ...(input.kind ? { kind: input.kind } : {}),
         ...(input.taskId ? { taskId: input.taskId } : {}),
         ...(input.taskUrl ? { taskUrl: input.taskUrl } : {}),
+        ...(input.includeTree ? { includeTree: true } : {}),
       },
       ...(input.originClaim !== undefined ? { originClaim: input.originClaim } : {}),
     });
     const body = await response.json().catch(() => ({})) as {
       ok?: boolean; enabled?: boolean; hint?: string;
       error?: string; text?: string; messageId?: string | null;
+      posted?: boolean; nodes?: number; tree?: unknown;
     };
     if (response.ok && body.ok) {
       return {
@@ -18632,6 +18668,9 @@ async function trySyncDispatchTaskTree(input: {
         ...(body.hint ? { hint: body.hint } : {}),
         ...(body.text !== undefined ? { text: body.text } : {}),
         messageId: body.messageId ?? null,
+        ...(typeof body.posted === 'boolean' ? { posted: body.posted } : {}),
+        ...(typeof body.nodes === 'number' ? { nodes: body.nodes } : {}),
+        ...(isDispatchTaskTree(body.tree) ? { tree: body.tree } : {}),
       };
     }
     return { ok: false, error: body.error ?? `HTTP ${response.status}` };
@@ -18650,48 +18689,98 @@ async function syncDispatchTaskTreeAfterDispatch(input: Parameters<typeof trySyn
   if (!result.ok) console.error(`⚠️  子任务已派发，但任务树卡片更新失败: ${result.error}`);
 }
 
+function dispatchTreeWantsJson(rest: readonly string[]): boolean {
+  return rest.some(token => token === '--json' || token.startsWith('--json='));
+}
+
+function isDispatchTreeJsonInvocation(cmd: string | undefined, rest: readonly string[]): boolean {
+  return cmd === 'dispatch' && rest[0] === 'tree' && dispatchTreeWantsJson(rest.slice(1));
+}
+
+/** Exit a `dispatch tree` invocation with either the human line or the
+ *  structured error contract scripts parse. */
+function dispatchTreeFail(wantsJson: boolean, exitCode: number, errorCode: string, detail: string): never {
+  if (wantsJson) console.error(JSON.stringify({ success: false, errorCode, detail }));
+  else console.error(detail);
+  process.exit(exitCode);
+}
+
 async function cmdDispatchTree(rest: string[]): Promise<void> {
   if (rest.includes('--help') || rest.includes('-h')) {
-    console.log(`botmux dispatch tree — 刷新当前编排会话的任务树卡片，并打印文字版
+    console.log(`botmux dispatch tree — 刷新当前编排会话的任务树卡片，并打印文字版或结构化 JSON
 
 用法:
   botmux dispatch tree [--task-id <需求id>] [--task-url <需求链接>] [--session-id <id>]
+                       [--root <派发根消息id>] [--json]
 
 说明:
   任务树卡片默认关闭，先在 Dashboard「全局设置 → 多话题编排 → 任务树卡片」开启。
   开启后首次 dispatch 卡片会自动发到本会话所在话题，子话题接手、回报、完成、失败时原地更新；
-  这个命令只用于手动刷新。--task-id / --task-url 会记到卡片头部（之后的刷新沿用）。`);
+  这个命令只用于手动刷新。--task-id / --task-url 会记到卡片头部（之后的刷新沿用）。
+  --root 只看一个子任务（派发根消息 id，om_...）；文字版和 --json 都适用。
+  --json 输出结构化任务树：sessionId / title / requirement / summary / nodes / card。
+         卡片开关开启时仍会照常刷新卡片；开关关闭时只读取任务树，不发卡片、不写卡片记录。
+         输出不包含宿主机配置或凭据。`);
     return;
   }
+  const wantsJson = dispatchTreeWantsJson(rest);
   const flags = new Map<string, string>();
+  const valueFlags = new Set(['--task-id', '--task-url', '--session-id', '--root']);
   for (let i = 0; i < rest.length; i += 1) {
     const token = rest[i]!;
     const eq = token.indexOf('=');
     const flag = eq >= 0 ? token.slice(0, eq) : token;
-    if (!['--task-id', '--task-url', '--session-id'].includes(flag)) {
-      console.error(`未知参数: ${token}。用法见 botmux dispatch tree --help`);
-      process.exit(2);
+    if (flag === '--json') {
+      if (eq >= 0) dispatchTreeFail(wantsJson, 2, 'invalid_flag_value', '--json 不接受值。');
+      flags.set(flag, '');
+      continue;
     }
-    const value = eq >= 0 ? token.slice(eq + 1) : rest[++i];
-    if (value === undefined) { console.error(`${flag} 需要一个值`); process.exit(2); }
+    if (!valueFlags.has(flag)) {
+      dispatchTreeFail(wantsJson, 2, 'unknown_option', `未知参数: ${token}。用法见 botmux dispatch tree --help`);
+    }
+    const inlineValue = eq >= 0;
+    const value = inlineValue ? token.slice(eq + 1) : rest[++i];
+    // Only the separated form can mistake the next flag for a value. An
+    // inline `--task-id=--release-1` is unambiguous and must keep its value.
+    if (value === undefined || value === '' || (!inlineValue && value.startsWith('--'))) {
+      dispatchTreeFail(wantsJson, 2, 'missing_value', `${flag} 需要一个值。`);
+    }
     flags.set(flag, value);
   }
   const taskUrl = flags.get('--task-url');
   if (taskUrl !== undefined && !safeRequirementUrl(taskUrl)) {
-    console.error('--task-url 需要 https:// 链接。');
-    process.exit(2);
+    dispatchTreeFail(wantsJson, 2, 'invalid_task_url', '--task-url 需要 https:// 链接。');
   }
-  assertTurnTransportOrExit('dispatch');
+  const root = flags.get('--root');
+  if (root !== undefined && !/^om_[A-Za-z0-9_-]{1,128}$/.test(root)) {
+    dispatchTreeFail(wantsJson, 2, 'invalid_dispatch_root', '--root 必须是话题根消息 ID（om_...）。');
+  }
+  if (wantsJson) {
+    const transportRefusal = turnTransportRefusalDetail('dispatch');
+    if (transportRefusal) dispatchTreeFail(true, 2, 'no_feishu_transport', transportRefusal);
+  } else {
+    assertTurnTransportOrExit('dispatch');
+  }
   process.env.SESSION_DATA_DIR ??= resolveDataDir();
   const sid = flags.get('--session-id') ?? resolveSessionContext(resolveDataDir(), process.env.BOTMUX_SESSION_ID)?.sessionId;
   if (!sid) {
-    console.error('无法推断 session-id。请在 Lark 话题内的 CLI 会话中运行，或传 --session-id <id>。');
-    process.exit(1);
+    dispatchTreeFail(wantsJson, 1, 'session_unresolved', '无法推断 session-id。请在 Lark 话题内的 CLI 会话中运行，或传 --session-id <id>。');
   }
   const originClaim = freezeDispatchOriginClaim(sid);
-  const s = await requireSessionById(sid);
-  if (!s.larkAppId) { console.error(`session ${sid} 缺少 larkAppId`); process.exit(1); }
+  // Session resolution may throw (e.g. a SQLite store exists but the runtime
+  // has no engine). `--json` must still keep the one-JSON-object stderr
+  // contract; text mode keeps the original error and stack.
+  const resolved = await resolveSessionById(sid, { dataDir: resolveDataDir() }).catch((error: unknown) => {
+    if (!wantsJson) throw error;
+    dispatchTreeFail(true, 1, 'session_resolution_failed', error instanceof Error ? error.message : String(error));
+  });
+  if (!resolved.ok) dispatchTreeFail(wantsJson, 1, 'session_not_found', resolved.message);
+  const s = resolved.session as unknown as SessionData;
+  if (!s.larkAppId) dispatchTreeFail(wantsJson, 1, 'session_missing_lark_app_id', `session ${sid} 缺少 larkAppId`);
   if (isSilentMessageListenerSession(s)) {
+    if (wantsJson) {
+      dispatchTreeFail(true, 1, 'silent_message_listener', '来源群已设置静默执行，不能在来源群更新任务树卡片。');
+    }
     throw new Error('silent_message_listener: 来源群已设置静默执行，不能在来源群更新任务树卡片。');
   }
   const result = await trySyncDispatchTaskTree({
@@ -18700,14 +18789,72 @@ async function cmdDispatchTree(rest: string[]): Promise<void> {
     larkAppId: s.larkAppId,
     ...(flags.get('--task-id') ? { taskId: flags.get('--task-id') } : {}),
     ...(taskUrl ? { taskUrl: taskUrl.trim() } : {}),
+    ...(wantsJson || root ? { includeTree: true } : {}),
   });
   if (!result.ok) {
-    console.error(`任务树刷新失败: ${result.error}`);
-    process.exit(1);
+    const error = result.error ?? 'dispatch_tree_failed';
+    const errorCode = /^[a-z][a-z0-9_]*$/.test(error) ? error : 'dispatch_tree_failed';
+    dispatchTreeFail(wantsJson, 1, errorCode, `任务树刷新失败: ${error}`);
   }
-  // Default-off: the daemon (the only side that can read the host config in a
-  // sandbox) tells the CLI what to say; exit 0 so orchestration scripts that
-  // call this for a refresh do not treat "feature off" as a failure.
+  if (wantsJson) {
+    if (!result.tree) {
+      // An older daemon ignores includeTree: report the degraded view instead
+      // of inventing nodes, and never fail a feature-off refresh.
+      if (root) dispatchTreeFail(true, 1, 'tree_unavailable', '当前 daemon 未返回任务树，无法按 --root 过滤。');
+      console.log(JSON.stringify({
+        success: true,
+        sessionId: sid,
+        enabled: result.enabled !== false,
+        ...(result.hint ? { hint: result.hint } : {}),
+        ...(result.text ? { text: result.text } : {}),
+        nodes: [],
+        nodeCount: result.nodes ?? 0,
+        partial: true,
+        reason: 'tree_unavailable',
+      }));
+      return;
+    }
+    const tree = root ? filterDispatchTaskTree(result.tree, root) : result.tree;
+    if (root && tree.nodes.length === 0) {
+      dispatchTreeFail(true, 1, 'dispatch_root_not_found', `没有找到派发根 ${root}。`);
+    }
+    const view = buildDispatchTaskTreeJsonView(tree);
+    console.log(JSON.stringify({
+      success: true,
+      ...view,
+      card: {
+        enabled: result.enabled !== false,
+        ...(result.enabled === false && result.hint ? { hint: result.hint } : {}),
+        posted: result.posted === true,
+        messageId: result.messageId ?? null,
+      },
+    }));
+    return;
+  }
+  // `--root` is an explicit read-only projection. The daemon returns the tree
+  // whenever includeTree is requested, including with the card switch off (the
+  // read-only path builds the same tree without posting or writing), so the
+  // filter and its not-found exit apply in both switch states and the help
+  // text's "text and --json both support --root" promise holds.
+  if (root) {
+    if (!result.tree) dispatchTreeFail(false, 1, 'tree_unavailable', '当前 daemon 未返回任务树，无法按 --root 过滤。');
+    const filtered = filterDispatchTaskTree(result.tree, root);
+    if (filtered.nodes.length === 0) dispatchTreeFail(false, 1, 'dispatch_root_not_found', `没有找到派发根 ${root}。`);
+    console.log(renderDispatchTaskTreeText(filtered));
+    if (result.enabled === false) {
+      // The filtered view is read-only; keep the enablement hint as a trailing
+      // note instead of replacing the requested subtree with it.
+      console.log('');
+      console.log(result.hint ?? '任务树卡片当前未开启。');
+    } else {
+      console.log(result.messageId ? `\n卡片: ${result.messageId}` : '\n还没有派发记录，没有发卡片。');
+    }
+    return;
+  }
+  // Without `--root` this stays the card-refresh command: when the switch is
+  // off the daemon (the only side that can read the host config in a sandbox)
+  // tells the CLI what to say; exit 0 so orchestration scripts that call this
+  // for a refresh do not treat "feature off" as a failure.
   if (result.enabled === false) {
     console.log(result.hint ?? '任务树卡片当前未开启。');
     return;
@@ -22990,7 +23137,7 @@ async function cmdPreset(sub: string, rest: string[]): Promise<void> {
  * agent-preset.ts:buildPreset for the allow-list guarantee.
  *
  * Role source: team-level by default; `--from-chat <chatId>` exports that
- * group's role content instead (the chatId itself is dropped). Both role and
+ * group's effective role when it has chat-specific text (the chatId is dropped). Both role and
  * capability resolve under the effective data dir: this fn sets
  * `SESSION_DATA_DIR ??= resolveDataDir()` (SESSION_DATA_DIR → ~/.botmux
  * breadcrumb → default), and reads it via config.session.dataDir's lazy getter —
@@ -23064,19 +23211,20 @@ async function cmdPresetExport(rest: string[]): Promise<void> {
   // is honored — correct for both agent sessions AND bare-shell runs (no longer
   // the frozen packaged default).
   const dataDir = config.session.dataDir;
-  const { resolveTeamRoleFile, resolveRoleFile } = await import('./core/role-resolver.js');
+  const { resolveTeamRoleFile, resolveRole } = await import('./core/role-resolver.js');
   const { getBotCapability } = await import('./services/bot-profile-store.js');
 
   let teamRole: string | null;
   if (fromChat) {
-    teamRole = resolveRoleFile(appId, fromChat);
+    const role = resolveRole(appId, fromChat);
+    teamRole = role.source === 'chat' ? role.content : null;
     if (teamRole === null) {
       console.error(`⚠️  群 ${fromChat} 下没有为该 bot 配置角色；导出将不含 teamRole（仍含 cliId/model/capability）。`);
     }
   } else {
     teamRole = resolveTeamRoleFile(appId);
     if (teamRole === null) {
-      console.error('⚠️  该 bot 没有 team 级角色；导出将不含 teamRole。可加 `--from-chat <chatId>` 导出某群的角色内容。');
+      console.error('⚠️  该 bot 没有 team 级角色；导出将不含 teamRole。可加 `--from-chat <chatId>` 导出已配置群角色的生效正文。');
     }
   }
 
@@ -23181,7 +23329,12 @@ if (process.env.BOTMUX_SESSION_ID && !command?.startsWith('__')
     const riffStdin = makeRiffStdinReader(cachedStdin, readStdin);
     if (await maybeRunRiffHostTool(process.argv.slice(2), riffStdin)) process.exit(process.exitCode ?? 0);
   } catch (error) {
-    console.error(`botmux Riff host: ${error instanceof Error ? error.message : String(error)}`);
+    const message = error instanceof Error ? error.message : String(error);
+    if (isDispatchTreeJsonInvocation(command, process.argv.slice(3))) {
+      const errorCode = /^(riff_host_[a-z0-9_]+)/.exec(message)?.[1] ?? 'riff_host_unavailable';
+      dispatchTreeFail(true, 1, errorCode, `botmux Riff host: ${message}`);
+    }
+    console.error(`botmux Riff host: ${message}`);
     process.exit(1);
   }
 }
@@ -23537,10 +23690,13 @@ if (process.env.BOTMUX_WORKFLOW === '1') {
         : rootDenied
           ? 'This root command is not in the workflow read-only allowlist; chat-facing effects belong in a hostExecutor activity.'
           : 'Chat-facing or schedule-mutating effects belong in a hostExecutor activity, not a subagent.';
-    console.error(
+    const refusal =
       `botmux ${command}${sub ? ` ${sub}` : ''} refused inside workflow ` +
-      `subagent (run=${runId} node=${nodeId}).  ${guidance}`,
-    );
+      `subagent (run=${runId} node=${nodeId}).  ${guidance}`;
+    if (isDispatchTreeJsonInvocation(command, process.argv.slice(3))) {
+      dispatchTreeFail(true, 2, 'workflow_denied', refusal);
+    }
+    console.error(refusal);
     process.exit(2);
   }
 }
@@ -24361,12 +24517,16 @@ const managedOriginVerdict = LARK_FACING_COMMANDS.has(command)
   ? resolveManagedOriginTransport()
   : undefined;
 if (managedOriginVerdict?.noTransport) {
-  console.error(managedOriginVerdict.sessionConflict
+  const detail = managedOriginVerdict.sessionConflict
     ? managedOriginConflictMessage(command, managedOriginVerdict.sessionConflict)
     : `botmux ${command} is unavailable: this managed turn has no Feishu transport ` +
       `(core-only apiOnly bot, HTTP control-API session, or headless automation session).\n` +
       `Feishu read/write is not possible for this turn. Produce your normal answer\n` +
-      `through the current session result channel.`);
+      `through the current session result channel.`;
+  if (isDispatchTreeJsonInvocation(command, process.argv.slice(3))) {
+    dispatchTreeFail(true, 2, 'no_feishu_transport', detail);
+  }
+  console.error(detail);
   process.exit(2);
 }
 

@@ -306,6 +306,8 @@ export const SENSITIVE_CARD_ACTIONS: ReadonlyMap<string, SensitiveCardActionMeta
   ['wf_cancel', NO_META],
   ['stop_turn', NO_META],
   ['compact_session', NO_META],
+  // bots.json 配置的命令按钮：往会话 CLI 里敲一条固定斜杠命令，与压缩同级，过 canOperate。
+  ['run_card_command', NO_META],
   // 闲置自动压缩开关（core/idle-auto-compact.ts）：改的是会话持久设置，同样过 canOperate。
   ['toggle_idle_compact', { denyToastKey: 'card.idle_compact.no_permission' }],
   // 缓存过期自动压缩开关（core/kimi-cache-expiry.ts）：同样是会话持久设置，过 canOperate。
