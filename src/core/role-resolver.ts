@@ -429,11 +429,6 @@ export function readTeamRoleInjectMode(larkAppId: string, dataDir = config.sessi
   }
 }
 
-/** Persist the bot-level default injection mode. 'every' removes the sidecar. */
-export function writeTeamRoleInjectMode(larkAppId: string, mode: RoleInjectMode): void {
-  updateTeamRole(larkAppId, { injectMode: mode });
-}
-
 /**
  * Read the injection mode for a (bot, chat). A chat that set its own mode via
  * 角色管理 wins; otherwise we fall back to the

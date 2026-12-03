@@ -2,6 +2,7 @@ import { scrubSecrets } from '../insight/scrub.js';
 import { buildSafeInsightConversation } from '../insight/report.js';
 import { evaluateOwnerGroupFollowFilter, type OwnerGroupFollowConfig } from '../owner-group-follow-policy.js';
 import { listOwnerFollowChatItems } from '../owner-group-follow-runtime.js';
+import type { ProtectedResultStore } from '../protected-result-store.js';
 import type { Session } from '../../types.js';
 import { sha256, type EvidenceRef, type ImprovementCoverage } from './store.js';
 
@@ -47,9 +48,42 @@ function sessionConversation(session: Session, from: number, to: number) {
   { limit: 100, activityWindow: { from, to, contextTurns: 2 } });
 }
 
+export async function* improvementChatCandidates(
+  groups: string[], expansion: OwnerGroupFollowConfig | undefined, read: ReadLark, signal: AbortSignal,
+  onExpansionFailure: () => void, onTruncation?: () => void,
+): AsyncGenerator<[chatId: string, source: 'oncall' | 'expansion']> {
+  const seen = new Set(groups.filter(id => groupId.test(id)));
+  const limit = 24;
+  let remaining = limit;
+  for (const chatId of seen) {
+    if (remaining === 0) { onTruncation?.(); return; }
+    remaining--;
+    yield [chatId, 'oncall'];
+  }
+  if (!expansion?.includeRules?.length) return;
+  // A readiness probe can stop without enumerating expansion once the cap is met.
+  if (!remaining && !onTruncation) return;
+  try {
+    const items = await listOwnerFollowChatItems(cursor => {
+      signal.throwIfAborted();
+      return read('chats', new URLSearchParams({ page_size: '100', ...(cursor ? { page_token: cursor } : {}) }));
+    });
+    for (const chat of items) {
+      if (seen.has(chat.chatId) || !evaluateOwnerGroupFollowFilter(expansion, chat).matched) continue;
+      if (remaining === 0) { onTruncation?.(); return; }
+      remaining--;
+      yield [chat.chatId, 'expansion'];
+    }
+  } catch {
+    signal.throwIfAborted();
+    onExpansionFailure();
+  }
+}
+
 export async function collectImprovementEvidence(input: {
   appId: string; owner: string; from: number; to: number; groups: string[]; sessions: Session[];
   expansion?: OwnerGroupFollowConfig; read: ReadLark; signal: AbortSignal;
+  protection: Pick<ProtectedResultStore, 'redactMessage' | 'sessionHasProtection'>;
   conversation?: typeof sessionConversation;
 }): Promise<{ evidence: Evidence[]; coverage: ImprovementCoverage }> {
   const coverage: ImprovementCoverage = { chatsRead: 0, chatsSkipped: [], sessionsRead: 0, sessionsSkipped: 0, truncated: false };
@@ -64,19 +98,11 @@ export async function collectImprovementEvidence(input: {
     seen.add(identity);
     evidence.push({ ...ref, id: sha256(identity).slice(0, 24), text, ...(context ? { context } : {}) });
   }
-  const oncall = new Set(input.groups.filter(id => groupId.test(id)));
-  const chats = new Map([...oncall].map(id => [id, 'oncall' as EvidenceRef['source']]));
-  if (input.expansion?.includeRules?.length) {
-    try {
-      const items = await listOwnerFollowChatItems(cursor => input.read('chats',
-        new URLSearchParams({ page_size: '100', ...(cursor ? { page_token: cursor } : {}) })));
-      for (const chat of items) {
-        if (!chats.has(chat.chatId) && evaluateOwnerGroupFollowFilter(input.expansion, chat).matched) chats.set(chat.chatId, 'expansion');
-      }
-    } catch {
-      input.signal.throwIfAborted();
-      coverage.chatsSkipped.push({ chatId: '', reason: 'expansion_list_unavailable' });
-    }
+  const chats = new Map<string, EvidenceRef['source']>();
+  for await (const [chatId, source] of improvementChatCandidates(input.groups, input.expansion, input.read, input.signal,
+    () => coverage.chatsSkipped.push({ chatId: '', reason: 'expansion_list_unavailable' }),
+    () => { coverage.truncated = true; })) {
+    chats.set(chatId, source);
   }
   // Reserve evidence budget for local turns even when a chat is very busy.
   const sessions = input.sessions.filter(s => isSessionInScope(s, input.appId, input.owner))
@@ -84,6 +110,10 @@ export async function collectImprovementEvidence(input: {
   if (sessions.length > 150) coverage.truncated = true;
   for (const session of sessions.slice(0, 150)) {
     input.signal.throwIfAborted();
+    // A local transcript can contain the same result as a protected delivery.
+    try {
+      if (session.protectedResults === true || input.protection.sessionHasProtection(input.appId, session.sessionId)) { coverage.sessionsSkipped++; continue; }
+    } catch { coverage.sessionsSkipped++; continue; }
     const result = (input.conversation ?? sessionConversation)(session, input.from, input.to);
     if (result.status !== 'ok') { coverage.sessionsSkipped++; continue; }
     if (!result.messages.some(message => (message.turnAtMs ?? 0) >= input.from)) continue;
@@ -127,8 +157,9 @@ export async function collectImprovementEvidence(input: {
       const response = await input.read('messages', params);
       if (response.code !== 0 || !Array.isArray(response.data?.items)) throw new Error('history_unavailable');
       let passedWindow = false;
-      for (const item of response.data.items) {
-        if (item.chat_id !== chatId || !messageId.test(item.message_id ?? '')) continue;
+      for (const raw of response.data.items) {
+        const item = input.protection.redactMessage(raw, chatId);
+        if (!item || (item.chat_id != null && item.chat_id !== chatId) || !messageId.test(item.message_id ?? '')) continue;
         const at = Number(item.create_time);
         if (!Number.isSafeInteger(at)) continue;
         if (at < input.from) { passedWindow = true; continue; }
@@ -144,8 +175,7 @@ export async function collectImprovementEvidence(input: {
     coverage.truncated = true;
     return [...threads];
   }
-  if (chats.size > 24) coverage.truncated = true;
-  for (const [chatId, source] of [...chats].slice(0, 24)) {
+  for (const [chatId, source] of chats) {
     input.signal.throwIfAborted();
     try {
       const threads = new Set(await scan(chatId, source));
@@ -155,7 +185,8 @@ export async function collectImprovementEvidence(input: {
         try {
           const detail = await input.read('message', new URLSearchParams({ message_id: root }));
           const item = detail?.code === 0 && Array.isArray(detail.data?.items)
-            ? detail.data.items.find((entry: any) => entry.message_id === root && entry.chat_id === chatId) : undefined;
+            ? detail.data.items.map((raw: unknown) => input.protection.redactMessage(raw, chatId))
+              .find((entry: any) => entry?.message_id === root && (entry.chat_id == null || entry.chat_id === chatId)) : undefined;
           if (item && threadId.test(item.thread_id ?? '')) threads.add(item.thread_id);
           else if (!item) throw new Error('thread_root_unavailable');
         } catch {

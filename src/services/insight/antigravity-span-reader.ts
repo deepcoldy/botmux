@@ -158,6 +158,10 @@ export function parseAntigravityInsight(path: string, opts: InsightReaderOptions
       continue;
     }
 
+    if (currentTurn >= 0 && ms !== undefined && (entry?.source === 'MODEL' || entry?.type === 'PLANNER_RESPONSE')) {
+      turnActivityMs[currentTurn] = Math.max(turnActivityMs[currentTurn] ?? ms, ms);
+    }
+
     if (entry?.type === 'PLANNER_RESPONSE' && Array.isArray(entry.tool_calls)) {
       for (const call of entry.tool_calls) {
         const tool = toolLabel(call?.name);

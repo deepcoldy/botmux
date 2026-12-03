@@ -79,7 +79,7 @@ function fixture() {
     },
   });
   const runtime = create();
-  const store = new ImprovementStore(dataDir, appId);
+  const store = new ImprovementStore(dataDir, appId, () => now);
   return { dataDir, runtime, store, create, bot, config, refreshed, pairOwners,
     setTime: (value: number) => { now = value; }, setOwner: (value: string) => { currentOwner = value; },
     pairingNonce: () => pairingNonce, setReady: (value: boolean) => { ready = value; }, blockAnalyzer: () => deferredAnalysis = heldOperation(),

@@ -1,9 +1,13 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { describe, expect, it, vi } from 'vitest';
 import { analyzeImprovement, httpAnalyzer, validateImprovementOutput } from '../src/services/oncall-improvement/analyzer.js';
 import { collectImprovementEvidence, type Evidence, type ReadLark } from '../src/services/oncall-improvement/collector.js';
+import { readImprovementTargets } from '../src/services/oncall-improvement/apply.js';
+import { normalizeOncallSelfImprovementConfig } from '../src/services/oncall-improvement/policy.js';
+import { sha256 } from '../src/services/oncall-improvement/store.js';
+import { ProtectedResultStore, PROTECTED_RESULT_PLACEHOLDER } from '../src/services/protected-result-store.js';
 import { buildSafeInsightConversation } from '../src/services/insight/report.js';
 import type { Session } from '../src/types.js';
 
@@ -44,12 +48,59 @@ describe('Oncall evidence collection', () => {
     }));
     const result = await collectImprovementEvidence({ appId: 'cli_test', owner: 'ou_owner', from: day, to: day + 3000,
       groups: ['oc_main'], expansion: { includeRules: [{ field: 'name', op: 'contains', pattern: 'oncall' }] },
-      sessions, conversation, read, signal });
+      sessions, conversation, read, signal,
+      protection: { redactMessage: raw => raw, sessionHasProtection: () => false } });
     expect(conversation.mock.calls.map(([session]) => session.sessionId)).toEqual(['allowed']);
     expect(result.evidence.map(item => item.text)).toEqual(['Earlier context', 'Owner asks to record reproduction', 'Trace stopped', '[redacted] Follow-up context']);
     expect(result.evidence[0]?.context).toBe(true);
     expect(new Set(result.evidence.map(item => item.id)).size).toBe(result.evidence.length);
     expect(result.coverage.chatsSkipped).toEqual([{ chatId: 'oc_extra', reason: 'history_unavailable' }]);
+  });
+
+  it.each(['delivered', 'pending', 'unknown'] as const)('keeps %s protected results out of analyzer input', async status => {
+    const dir = mkdtempSync(join(tmpdir(), 'oncall-provenance-'));
+    try {
+      const protection = new ProtectedResultStore(dir);
+      const redact = vi.spyOn(protection, 'redactMessage');
+      const context = { appId: 'cli_fixture', chatId: 'oc_fixture', turnId: 'om_root', rootMessageId: 'om_root',
+        pluginId: 'fixture', sessionId: 'protected-session', ownerUnionId: 'on_owner_fixture' };
+      const delivery = 'fixture-delivery';
+      protection.begin(context, delivery, sha256('fixture'));
+      if (status === 'delivered') {
+        protection.update(context, delivery, { status, message: { messageId: 'om_protected', kind: 'primary' } });
+      } else if (status === 'unknown') protection.update(context, delivery, { status });
+      const protectedBody = 'A restricted query returned synthetic customer records.';
+      const item = (id: string, text: string) => ({
+        message_id: id, create_time: String(at), msg_type: 'text', body: { content: JSON.stringify({ text }) },
+      });
+      const page = (items: unknown[]) => ({ code: 0, data: { items, has_more: false } });
+      const read = vi.fn<ReadLark>(async (resource, params) => {
+        if (resource === 'message') return page([{ ...item('om_root', protectedBody), thread_id: 'omt_fixture' }]);
+        if (params.get('container_id_type') === 'thread') return page([item('om_unrecorded_reply', status === 'delivered' ? 'Public follow-up' : protectedBody)]);
+        if (status === 'delivered') return page([{ ...item('om_protected', protectedBody), chat_id: context.chatId }]);
+        return page([item('om_unrecorded_chat', protectedBody)]);
+      });
+      const session = { larkAppId: context.appId, sessionId: context.sessionId, chatId: context.chatId,
+        chatType: 'group', rootMessageId: 'om_root', createdAt: new Date(day - 1000).toISOString() } as Session;
+      const conversation = vi.fn(() => { throw new Error('protected transcript opened'); });
+      const { evidence: collected } = await collectImprovementEvidence({ appId: context.appId, owner: 'ou_owner',
+        from: day, to: at + 1000, groups: [context.chatId], sessions: [session], conversation, read, protection, signal });
+      expect(conversation).not.toHaveBeenCalled();
+      expect(redact).toHaveBeenCalledWith(expect.objectContaining({ message_id: 'om_root' }), context.chatId);
+      expect(collected.map(entry => entry.text)).toEqual([
+        PROTECTED_RESULT_PLACEHOLDER, status === 'delivered' ? 'Public follow-up' : PROTECTED_RESULT_PLACEHOLDER,
+      ]);
+      const analyzer = vi.fn(async (_system: string, payload: string) => {
+        expect(payload).not.toContain(protectedBody);
+        const projected = JSON.parse(payload).evidence;
+        expect(projected.map((entry: Evidence) => entry.text)).toEqual(collected.map(entry => entry.text));
+        return '{"edits":[]}';
+      });
+      await analyzeImprovement({ analyze: analyzer }, [target], collected, signal);
+      expect(analyzer).toHaveBeenCalledTimes(1);
+      expect(read.mock.calls.map(([resource, params]) => [resource, params.get('container_id_type')])).toEqual(
+        [['messages', 'chat'], ['message', null], ['messages', 'thread']]);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
   it('selects activity from the old session journal by turn timestamp', () => {
@@ -143,6 +194,46 @@ describe('Oncall analyzer boundary', () => {
     expect(() => validateImprovementOutput(makeSettings(after), [before], evidence)).toThrow('unsafe_analyzer_edit');
     const safe = before.content.replace('Record the symptom.', 'Record the result.');
     expect(validateImprovementOutput(makeSettings(safe), [before], evidence)[0]?.content).toBe(safe.trim());
+  });
+
+  it('batches three policy-accepted 64 KiB Skills with a role and full evidence into bounded model requests', async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'oncall-targets-')));
+    try {
+      const paths = ['first', 'second', 'third'].map(name => {
+        const folder = join(dir, '.agents', 'skills', name);
+        mkdirSync(folder, { recursive: true });
+        const path = join(folder, 'SKILL.md');
+        const header = `---\nname: ${name}\n---\n`;
+        writeFileSync(path, header + 'x'.repeat(64 * 1024 - Buffer.byteLength(header)));
+        return path;
+      });
+      const cfg = normalizeOncallSelfImprovementConfig({ enabled: true, time: '09:00', timezone: 'UTC', teamRole: true, skillPaths: paths })!;
+      const targets = readImprovementTargets('cli_fixture', dir, cfg.teamRole, cfg.skillPaths);
+      const observations = Array.from({ length: 46 }, (_, i) => ({
+        ...evidence[0]!, id: `obs-${i}`, text: 'Record context. '.repeat(69),
+      }));
+      const received: string[] = [];
+      const analyze = vi.fn(async (_system: string, payload: string) => {
+        expect(Buffer.byteLength(payload)).toBeLessThanOrEqual(160_000);
+        const view = JSON.parse(payload) as { targets: typeof targets; evidence: Evidence[] };
+        received.push(...view.targets.map(item => item.id));
+        return JSON.stringify({ edits: view.targets.map(item => ({
+          targetId: item.id, content: item.kind === 'role' ? 'Record reproduction steps.' : item.content.slice(0, -1) + 'y',
+          rationale: 'Capture repeatable context.', evidenceIds: [view.evidence[0]!.id, view.evidence[0]!.id],
+        })) });
+      });
+      const edits = await analyzeImprovement({ analyze }, targets, observations, signal);
+      expect(analyze.mock.calls.length).toBeGreaterThan(1);
+      expect(received).toEqual(targets.map(item => item.id));
+      expect(edits.map(edit => edit.targetId)).toEqual(received);
+      expect(edits.every(edit => edit.diff.includes('+++') && edit.evidenceIds.length === 1)).toBe(true);
+
+      await expect(analyzeImprovement({ async analyze(_system, payload) {
+        const batch = JSON.parse(payload);
+        const outside = targets.find(item => !batch.targets.some((entry: { id: string }) => entry.id === item.id))!;
+        return makeSettings('Revised.', { targetId: outside.id, evidenceIds: [batch.evidence[0].id] });
+      } }, targets, observations, signal)).rejects.toThrow('invalid_analyzer_edit');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
   it('sends only model HTTP authorization and rejects tool call responses', async () => {

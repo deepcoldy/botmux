@@ -55,6 +55,41 @@ it('uses the platform issuer and marks a read denial as a scope requirement', as
   const result = await checkOncallImprovementCredential(bot, owner, ['oc_fixture'], settings, signal, 10, { local, resolve, fetch });
   expect(result.readiness).toMatchObject({ source: 'platform', state: 'user_authorization_required' });
   expect(result.readiness.missingScopes).toContain('im:chat:read');
-  expect(String(fetch.mock.lastCall?.[0])).toMatch(/\/im\/v1\/chats\?/);
+  expect(fetch.mock.calls.some(([url]) => /\/im\/v1\/chats\?/.test(String(url)))).toBe(true);
   expect(result.read).toBeUndefined();
+});
+
+it('reaches a readable Oncall chat after three history denials and skips duplicate candidates', async () => {
+  const groups = ['oc_denied1', 'oc_denied2', 'oc_denied3', 'oc_readable'];
+  const local = async () => ({ accessToken: 'fixture', scopes: readyScopes });
+  const resolve = async (): Promise<BoundLarkUserCredential> => ({ ok: true, appId, credential: 'fixture' });
+  const fetch = vi.fn(async (url: string | URL | Request) => {
+    const chat = new URL(String(url)).searchParams.get('container_id');
+    return Response.json(chat === groups[3] ? { code: 0, data: { items: [] } } : { code: 230002 });
+  });
+  const result = await checkOncallImprovementCredential(bot, owner, [groups[0]!, ...groups], cfg, signal, 10, { local, resolve, fetch });
+  expect(result.readiness.state).toBe('ready');
+  expect(fetch.mock.calls.map(([url]) => new URL(String(url)).searchParams.get('container_id'))).toEqual(groups);
+});
+
+it('matches and probes owner expansion chats on later listing pages', async () => {
+  const settings = normalizeOncallSelfImprovementConfig({ ...cfg, expansion: { kind: 'rules', rules: {
+    includeRules: [{ field: 'name', op: 'contains', pattern: 'Duty' }],
+  } } })!;
+  const local = async () => ({ accessToken: 'fixture', scopes: requiredScopes(settings) });
+  const resolve = async (): Promise<BoundLarkUserCredential> => ({ ok: true, appId, credential: 'fixture' });
+  const fetch = vi.fn(async (requested: string | URL | Request) => {
+    const url = new URL(String(requested));
+    const container = url.searchParams.get('container_id');
+    if (container) return Response.json(container === 'oc_later' ? { code: 0, data: { items: [] } } : { code: 230002 });
+    return Response.json({ code: 0, data: url.searchParams.get('page_token') === 'more'
+      ? { items: [{ chat_id: 'oc_later', name: 'Second duty chat' }], has_more: false }
+      : { items: [{ chat_id: 'oc_first', name: 'First duty chat' }], has_more: true, page_token: 'more' } });
+  });
+  const result = await checkOncallImprovementCredential(bot, owner, [], settings, signal, 10, { local, resolve, fetch });
+  expect(result.readiness.state).toBe('ready');
+  expect(fetch.mock.calls.map(([url]) => {
+    const query = new URL(String(url)).searchParams;
+    return query.get('container_id') ?? query.get('page_token');
+  })).toEqual([null, 'more', 'oc_first', 'oc_later']);
 });

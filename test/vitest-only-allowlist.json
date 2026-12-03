@@ -264,7 +264,6 @@
   "test/review-lark-watchdog-lifecycle.test.ts",
   "test/revoke-trigger-user-auth.test.ts",
   "test/riff-explicit-close.test.ts",
-  "test/role-cas-adversarial.test.ts",
   "test/role-resolver.test.ts",
   "test/schedule-hidden-run-undelivered-report.test.ts",
   "test/schedule-missing-workdir-recovery.test.ts",

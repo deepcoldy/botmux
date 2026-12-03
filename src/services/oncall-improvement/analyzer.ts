@@ -144,21 +144,62 @@ export function validateImprovementOutput(raw: string, targets: ImprovementTarge
   return edits;
 }
 
-export async function analyzeImprovement(
-  provider: AnalyzerProvider, targets: ImprovementTarget[], evidence: Evidence[], signal: AbortSignal,
-): Promise<ImprovementEdit[]> {
-  if (!evidence.some(item => !item.context)) return [];
-  const view = targets.map(target => {
+const inputLimit = 160_000;
+const envelopeBytes = Buffer.byteLength('{"targets":[],"evidence":[]}');
+// Leave enough space for at least one of the collector's bounded evidence entries.
+const evidenceReserve = 8000;
+
+export function prepareImprovementTargets(targets: ImprovementTarget[]) {
+  const seen = new Set<string>();
+  return targets.map(target => {
     const content = target.content.slice(skillBom(target).length);
     const normalized = safetyText(content);
     if (scrubSecrets(normalized) !== normalized || scrubSecrets(content) !== content) throw new Error('sensitive_target_content');
-    return { id: target.id, kind: target.kind, content, mode: target.mode };
+    if (seen.has(target.id)) throw new Error('duplicate_analyzer_target');
+    seen.add(target.id);
+    const json = JSON.stringify({ id: target.id, kind: target.kind, content, mode: target.mode });
+    const bytes = Buffer.byteLength(json);
+    if (bytes + envelopeBytes + evidenceReserve > inputLimit) throw new Error('analyzer_input_too_large');
+    return { target, json, bytes };
   });
-  const payload = JSON.stringify({
-    targets: view, evidence: evidence.map(({ id, source, text, context }) => ({ id, source, text, context })),
-  });
-  if (Buffer.byteLength(payload) > 160_000) throw new Error('analyzer_input_too_large');
-  return validateImprovementOutput(await provider.analyze(systemPrompt, payload, signal), targets, evidence);
+}
+
+export async function analyzeImprovement(
+  provider: AnalyzerProvider, targets: ImprovementTarget[], evidence: Evidence[], signal: AbortSignal,
+): Promise<ImprovementEdit[]> {
+  const indexed = evidence.map(item => {
+    const { id, source, text, context } = item;
+    const json = JSON.stringify({ id, source, text, context });
+    return { item, json, bytes: Buffer.byteLength(json) };
+  }).sort((a, b) => Number(!!a.item.context) - Number(!!b.item.context));
+  const anchor = indexed.find(entry => !entry.item.context && entry.bytes <= evidenceReserve);
+  if (!anchor) return [];
+  const view = prepareImprovementTargets(targets);
+  const edits: ImprovementEdit[] = [];
+  let offset = 0;
+  while (offset < view.length) {
+    const batch = [];
+    let bytes = envelopeBytes + anchor.bytes;
+    while (offset < view.length) {
+      const entry = view[offset]!;
+      const size = entry.bytes + Number(batch.length > 0);
+      if (bytes + size > inputLimit) break;
+      bytes += size;
+      batch.push(entry);
+      offset++;
+    }
+    const selected = indexed.filter(entry => {
+      if (entry === anchor) return true;
+      if (bytes + entry.bytes + 1 > inputLimit) return false;
+      bytes += entry.bytes + 1;
+      return true;
+    });
+    const payload = `{"targets":[${batch.map(entry => entry.json).join(',')}],"evidence":[${selected.map(entry => entry.json).join(',')}]}`;
+    signal.throwIfAborted();
+    const raw = await provider.analyze(systemPrompt, payload, signal);
+    edits.push(...validateImprovementOutput(raw, batch.map(entry => entry.target), selected.map(entry => entry.item)));
+  }
+  return edits;
 }
 
 async function readLimited(response: Response): Promise<string> {

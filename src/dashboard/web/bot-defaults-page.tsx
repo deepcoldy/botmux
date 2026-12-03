@@ -5067,6 +5067,7 @@ interface ImprovementView {
   candidates: Array<{ name: string; path: string }>;
   run: { state: string; error?: string; coverage?: ImprovementCoverage } | null;
   nextCursor?: string;
+  cursorExpired?: boolean;
   proposals: Array<{
     id: string; version: string; createdAt: number; state: ImprovementProposal['state'];
     coverage: ImprovementCoverage; evidence: EvidenceRef[]; hasSnapshot: boolean; error?: string;
@@ -5132,8 +5133,11 @@ function OncallImprovementSection({ bot, patchBot, active }: { bot: BotDefaultsR
       try {
         const result = await sendJson<ImprovementView>('GET', before ? `${url}?before=${encodeURIComponent(before)}` : url, undefined, { 'x-botmux-oncall-browser': browser });
         if (!current) return;
-        if (result.ok && Array.isArray(result.body?.candidates) && Array.isArray(result.body?.proposals)) { setView(result.body); setOwnerRequired(false); }
-        else setOwnerRequired(result.status === 403);
+        if (result.ok && Array.isArray(result.body?.candidates) && Array.isArray(result.body?.proposals)) {
+          setView(result.body);
+          setOwnerRequired(false);
+          if (before && result.body.cursorExpired) setPages([]);
+        } else setOwnerRequired(result.status === 403);
       } catch { /* A stopped daemon can still display the saved configuration. */ }
     };
     void refresh();
@@ -5146,6 +5150,10 @@ function OncallImprovementSection({ bot, patchBot, active }: { bot: BotDefaultsR
     try {
       const saved = command === 'save';
       const result = await sendJson(saved ? 'PUT' : 'POST', saved ? url : `${url}/${command}`, body, headers);
+      if (command === 'rollback' && Array.isArray(result.body?.proposals)) {
+        setView(result.body);
+        setPages([]);
+      }
       if (!result.ok) {
         if (result.status === 403) setOwnerRequired(true);
         setNotice(tr('botDefaults.oncallImproveActionFailed', { reason: String(result.body?.error ?? result.status) }));

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { getBot, getStrictOwnerOpenId, listOncallChats, type BotConfig } from '../../bot-registry.js';
+import { config } from '../../config.js';
 import { buildPlatformDashboardLoginUrl } from '../../core/dashboard-url.js';
 import { boundLarkPlatformPolicy, platformIncrementalAuthorizeUrl, resolveBoundLarkUserCredential } from '../../core/lark-tool-platform-credential.js';
 import { askPlatformToAuthorize } from '../../core/platform-authorization-request.js';
@@ -16,10 +17,10 @@ import { withFileLock, FileLockTimeoutError } from '../../utils/file-lock.js';
 import { logger } from '../../utils/logger.js';
 import { rmwBotEntry } from '../config-store.js';
 import { listSessionsStrict } from '../session-store.js';
-import { evaluateOwnerGroupFollowFilter } from '../owner-group-follow-policy.js';
-import { analyzeImprovement, analyzerFor } from './analyzer.js';
+import { ProtectedResultStore } from '../protected-result-store.js';
+import { analyzeImprovement, analyzerFor, prepareImprovementTargets } from './analyzer.js';
 import { applyImprovement, improvementSkillCandidates, readImprovementTargets, recoverImprovement, rollbackImprovement } from './apply.js';
-import { collectImprovementEvidence, type ReadLark } from './collector.js';
+import { collectImprovementEvidence, improvementChatCandidates, type ReadLark } from './collector.js';
 import { improvementWindow, normalizeOncallSelfImprovementConfig, requiredScopes, type OncallSelfImprovementConfig } from './policy.js';
 import { ImprovementStore, sha256, type ImprovementProposal } from './store.js';
 
@@ -95,24 +96,23 @@ export async function checkOncallImprovementCredential(bot: BotConfig, owner: st
   }
   const rules = expansionFor(settings, bot);
   if (settings.expansion && !rules?.includeRules?.length) return checked('expansion_include_required');
-  const probeGroups = groups.slice(0, 3);
-  if (settings.expansion) {
-    const result = await read('chats', new URLSearchParams({ page_size: '10' }));
-    if (result?.code !== 0 || !Array.isArray(result?.data?.items)) return denial(result) ?? checked('temporarily_unavailable');
-    for (const item of result.data.items) {
-      if (item?.chat_type !== 'p2p' && /^oc_[\w-]+$/.test(item?.chat_id ?? '')
-        && evaluateOwnerGroupFollowFilter(rules, { chatId: item.chat_id, name: item.name, description: item.description }).matched) {
-        probeGroups.push(item.chat_id);
-      }
+  let authFailure: CredentialCheck | undefined;
+  let transient = false;
+  const probe: ReadLark = async (resource, params) => {
+    const result = await read(resource, params);
+    authFailure ??= denial(result);
+    return result;
+  };
+  for await (const [id] of improvementChatCandidates(groups, rules, probe, signal, () => { transient = true; })) {
+    try {
+      const result = await probe('messages', new URLSearchParams({ container_id_type: 'chat', container_id: id, page_size: '1' }));
+      if (result?.code === 0 && Array.isArray(result?.data?.items)) return checked('ready');
+    } catch {
+      signal.throwIfAborted();
+      transient = true;
     }
   }
-  let authFailure: CredentialCheck | undefined;
-  for (const id of [...new Set(probeGroups)].slice(0, 5)) {
-    const result = await read('messages', new URLSearchParams({ container_id_type: 'chat', container_id: id, page_size: '1' }));
-    if (result?.code === 0 && Array.isArray(result?.data?.items)) return checked('ready');
-    authFailure ??= denial(result);
-  }
-  return authFailure ?? checked('group_history_unavailable');
+  return authFailure ?? checked(transient ? 'temporarily_unavailable' : 'group_history_unavailable');
 }
 
 type RuntimeDeps = {
@@ -129,8 +129,16 @@ function stableFailure(error: unknown): string {
   return /^[a-z][a-z0-9_]{0,64}$/.test(message) ? message : 'run_failed';
 }
 
+function recoverInterrupted(options: Parameters<typeof recoverImprovement>[0]): boolean {
+  const active = options.store.read().proposals.filter(p => p.state === 'applying' || p.state === 'rolling_back');
+  if (!active.length) return true;
+  for (const proposal of active) recoverImprovement(options, proposal.id);
+  return !options.store.read().proposals.some(p => p.state === 'applying' || p.state === 'rolling_back');
+}
+
 export function createOncallImprovementRuntime(appId: string, dataDir: string, deps: RuntimeDeps) {
-  const store = new ImprovementStore(dataDir, appId);
+  const store = new ImprovementStore(dataDir, appId, deps.now);
+  const protection = new ProtectedResultStore(dataDir);
   let readiness: ImprovementReadiness | undefined;
   let readinessEpoch: number | undefined;
   let checking: { epoch: number; result: Promise<CredentialCheck> } | undefined;
@@ -170,7 +178,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
   const candidates = () => improvementSkillCandidates(deps.bot().defaultOncall?.workingDir);
   const applyOptions = {
     appId, dataDir, store,
-    current: (proposal: ImprovementProposal) => valid(proposal.epoch, proposal.owner),
+    current: (proposal: Pick<ImprovementProposal, 'epoch' | 'owner'>) => valid(proposal.epoch, proposal.owner),
     allowedSkills: () => new Set(candidates().map(c => c.path)
       .filter(path => deps.bot().oncallSelfImprovement?.skillPaths.includes(path))),
   };
@@ -216,9 +224,10 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
 
   async function refreshCard(id: string): Promise<void> {
     try {
-      const proposal = store.read().proposals.find(p => p.id === id);
+      if (closed || !eligible(deps.bot())) return;
+      const proposal = store.readProposal(id);
       if (!proposal || !proposal.notification.messageId || deps.owner() !== proposal.owner || proposal.state === 'pending') return;
-      await deps.refreshCard?.(proposal, () => !closed && deps.owner() === proposal.owner);
+      await deps.refreshCard?.(proposal, () => !closed && eligible(deps.bot()) && deps.owner() === proposal.owner);
     } catch { /* Decisions and batch outcomes are persisted independently of the DM. */ }
   }
 
@@ -249,8 +258,10 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       if (!launch) return;
       const stillCurrent = () => valid(candidate.epoch, candidate.owner)
         && store.read().proposals.some(p => p.id === candidate.id && p.state === 'pending');
+      const proposal = store.readProposal(candidate.id);
+      if (!proposal) return;
       let messageId: string;
-      try { messageId = await deps.notify(candidate, stillCurrent); } catch { return; }
+      try { messageId = await deps.notify(proposal, stillCurrent); } catch { return; }
       const decidedDuringSend = store.transaction(state => {
         const p = state.proposals.find(item => item.id === candidate.id);
         if (!p || p.notification.attemptedAt !== now) return { value: false, changed: false };
@@ -264,8 +275,8 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
   type Start = { status: string; id?: string };
   async function launch(key?: string, actor?: string): Promise<Start> {
     if (closed) return { status: 'paused' };
-    const replay = key && store.read().manual.find(run => run.key === key);
-    if (replay) return { status: 'duplicate', id: replay.id };
+    const replay = key && store.manualRun(key);
+    if (replay) return { status: 'duplicate', id: replay };
     if (running) return { status: 'busy' };
     running = true;
     let respond!: (result: Start) => void;
@@ -274,6 +285,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     try {
       mkdirSync(dirname(store.path), { recursive: true, mode: 0o700 });
       void withFileLock(store.path + '.run', async () => {
+        if (!eligible(deps.bot()) || !recoverInterrupted(applyOptions)) { respond({ status: 'paused' }); return; }
         const initial = reconcile();
         controller = cancel;
         if (!initial.owner || (actor && initial.owner !== actor) || !initial.available || !initial.config?.enabled) { respond({ status: 'paused' }); return; }
@@ -291,7 +303,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
           || dueAt <= (initial.state.scheduleSince ?? 0) || initial.state.daily[window.date] !== undefined)) {
           respond({ status: 'not_due' }); return;
         }
-        const signal = AbortSignal.any([cancel.signal, AbortSignal.timeout(150_000)]);
+        const signal = AbortSignal.any([cancel.signal, AbortSignal.timeout(150_000 + 90_000 * initial.config.skillPaths.length)]);
         const check = await permission(initial, signal);
         if (!check.read) { respond({ status: check.readiness.state }); return; }
         const current = reconcile();
@@ -313,9 +325,14 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
           if (targets.length !== settings.skillPaths.length + Number(settings.teamRole)) throw new Error('skill_not_allowed');
           const { evidence, coverage } = await deps.collect({ appId, owner, from: window.startAt,
             to: deps.now(), groups: deps.groups(), sessions: deps.sessions(), expansion: expansionFor(settings, current.bot),
-            read: check.read, signal });
+            read: check.read, protection, signal });
           if (!valid(epoch, owner)) throw new Error('authority_changed');
-          const edits = await analyzeImprovement(analyzer, targets, evidence, signal);
+          const edits = await analyzeImprovement({
+            analyze: (system, payload, analysisSignal) => {
+              if (!valid(epoch, owner)) throw new Error('authority_changed');
+              return analyzer.analyze(system, payload, analysisSignal);
+            },
+          }, targets, evidence, signal);
           signal.throwIfAborted();
           store.transaction(state => {
             if (state.run?.id !== runId || state.run.state !== 'running' || !valid(epoch, owner)) {
@@ -325,7 +342,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
             state.run.coverage = coverage;
             if (edits.length) {
               const ids = new Set(edits.flatMap(edit => edit.evidenceIds));
-              state.proposals.push({ id: runId, version: sha256(JSON.stringify(edits)), nonce: randomUUID(),
+              store.addProposal(state, { id: runId, version: sha256(JSON.stringify(edits)), nonce: randomUUID(),
                 epoch, owner, createdAt: deps.now(), state: 'pending', edits, coverage,
                 evidence: evidence.filter(e => ids.has(e.id)).map(({ text: _text, context: _context, ...ref }) => ref),
                 notification: { state: 'pending' } });
@@ -363,7 +380,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       }
       if (proposal.state !== 'pending') return { value: proposal.state, changed: false };
       if (!valid(proposal.epoch, proposal.owner)) return { value: 'superseded', changed: false };
-      if (input.selected && (!input.selected.length || !input.selected.every(id => proposal.edits.some(e => e.targetId === id)))) {
+      if (input.selected && (!input.selected.length || !input.selected.every(id => proposal.targetIds.includes(id)))) {
         return { value: 'invalid_targets', changed: false };
       }
       if (input.selected) proposal.selected = [...new Set(input.selected)];
@@ -373,9 +390,9 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
   }
 
   function processApplies(): void {
+    if (!recoverInterrupted(applyOptions) || !eligible(deps.bot())) return;
     for (const proposal of store.read().proposals) {
       if (proposal.state === 'approved') applyImprovement(applyOptions, proposal.id);
-      if (proposal.state === 'applying' || proposal.state === 'rolling_back') recoverImprovement(applyOptions, proposal.id);
     }
   }
 
@@ -383,15 +400,17 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     const ctx = reconcile();
     const owned = ctx.state.proposals.filter(p => p.owner === owner).reverse();
     const offset = before ? owned.findIndex(p => p.id === before) + 1 : 0;
-    const visible = owned.slice(offset, offset + 6);
+    const page = owned.slice(offset, offset + 6);
+    const visible = page.flatMap(entry => store.loadProposal(entry) ?? []);
     return {
       config: ctx.config ?? null, available: ctx.available, readiness: readiness ?? null,
       nextAt: ctx.config?.enabled && ctx.available ? improvementWindow(ctx.config, deps.now()).nextAt : null,
       candidates: candidates(), run: ctx.state.run ?? null,
-      nextCursor: owned.length > offset + visible.length ? visible.at(-1)?.id : undefined,
+      cursorExpired: !!before && offset === 0,
+      nextCursor: owned.length > offset + page.length ? page.at(-1)?.id : undefined,
       proposals: visible.map(p => ({
         id: p.id, version: p.version, createdAt: p.createdAt, state: p.state, coverage: p.coverage, evidence: p.evidence,
-        notification: p.notification.state, error: p.error, hasSnapshot: !!p.snapshots, selected: p.selected,
+        notification: p.notification.state, error: p.error, hasSnapshot: !!p.snapshots?.length, selected: p.selected,
         snapshot: p.snapshots?.map(s => ({ kind: s.file.kind, path: s.file.kind === 'skill' ? s.file.path : undefined,
           existed: s.before !== null, expectedNewSha256: s.expectedNewSha256 })),
         edits: p.edits.map(e => ({ targetId: e.targetId, kind: e.target.kind, path: e.target.kind === 'skill' ? e.target.path : undefined,
@@ -472,10 +491,12 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       return deps.owner() === owner && rollbackImprovement(applyOptions, id, owner, version);
     },
     async tick() {
-      if (closed) return;
+      if (closed || !recoverInterrupted(applyOptions) || !eligible(deps.bot())) return;
       const ctx = reconcile();
       if (!ctx.config && !ctx.state.proposals.length) return;
-      processApplies();
+      for (const proposal of ctx.state.proposals) {
+        if (proposal.state === 'approved') applyImprovement(applyOptions, proposal.id);
+      }
       void deliver().catch(() => {});
       if (ctx.available && ctx.owner && ctx.config?.enabled) {
         const due = improvementWindow(ctx.config, deps.now());
@@ -494,7 +515,20 @@ const runtimes = new Map<string, ReturnType<typeof createOncallImprovementRuntim
 export function getOncallImprovementRuntime(appId: string) { return runtimes.get(appId); }
 
 export function startOncallImprovement(appId: string, dataDir: string) {
-  if (!eligible(getBot(appId).config)) return undefined;
+  if (!eligible(getBot(appId).config)) {
+    const options = { appId, dataDir, store: new ImprovementStore(dataDir, appId),
+      current: () => false, allowedSkills: () => new Set<string>() };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const recover = () => {
+      timer = undefined;
+      try { if (recoverInterrupted(options)) return; }
+      catch { /* Local store/lock errors are retried without starting the runtime. */ }
+      timer = setTimeout(recover, 5000);
+      timer.unref?.();
+    };
+    recover();
+    return { stop() { clearTimeout(timer); } };
+  }
   const card = (proposal: ImprovementProposal) => {
     const path = `/#/bot-defaults?bot=${encodeURIComponent(appId)}&section=oncall-self-improve`;
     const url = buildPlatformDashboardLoginUrl(path);
@@ -543,6 +577,9 @@ export async function saveOncallImprovementConfig(appId: string, owner: string, 
   if (value?.skillPaths.length) {
     const allowed = new Set(improvementSkillCandidates(bot.config.defaultOncall?.workingDir).map(c => c.path));
     if (!value.skillPaths.every(path => allowed.has(path))) throw new Error('skill_not_allowed');
+  }
+  if (value?.enabled) {
+    prepareImprovementTargets(readImprovementTargets(appId, config.session.dataDir, value.teamRole, value.skillPaths));
   }
   const result = await rmwBotEntry(appId, entry => {
     if (getStrictOwnerOpenId(appId) !== owner) throw new Error('owner_required');

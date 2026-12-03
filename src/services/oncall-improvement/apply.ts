@@ -141,7 +141,7 @@ function snapshot(file: FileSnapshot['file'], before: FileSnapshot['before'], af
 
 type ApplyOptions = {
   store: ImprovementStore; appId: string; dataDir: string;
-  current: (proposal: ImprovementProposal) => boolean;
+  current: (proposal: Pick<ImprovementProposal, 'epoch' | 'owner'>) => boolean;
   allowedSkills: () => Set<string>;
   afterWrite?: (index: number) => void;
 };
@@ -172,9 +172,18 @@ function restore(options: ApplyOptions, snapshots: FileSnapshot[]): boolean {
       };
       if (item.file.kind === 'skill') withSkillFile(path, restoreFile);
       else restoreFile(path);
-    } catch { conflict = true; }
+    } catch (error) {
+      if (!isChangedTarget(error)) throw error;
+      conflict = true;
+    }
   }
   return !conflict;
+}
+
+function isChangedTarget(error: unknown): boolean {
+  const failure = error as NodeJS.ErrnoException | undefined;
+  return ['ENOENT', 'ENOTDIR', 'ELOOP'].includes(failure?.code ?? '')
+    || ['invalid_skill_path', 'invalid_target_file'].includes(failure?.message ?? '');
 }
 
 function finish(options: ApplyOptions, id: string, from: ImprovementProposal['state'], to: ImprovementProposal['state'], error?: string): void {
@@ -188,7 +197,7 @@ function finish(options: ApplyOptions, id: string, from: ImprovementProposal['st
 }
 
 export function applyImprovement(options: ApplyOptions, id: string): void {
-  const found = options.store.read().proposals.find(p => p.id === id);
+  const found = options.store.readProposal(id);
   if (found?.state !== 'approved') return;
   const edits = found.edits.filter(edit => found.selected?.includes(edit.targetId) ?? true);
   const hasRole = edits.some(edit => edit.target.kind === 'role');
@@ -223,7 +232,7 @@ export function applyImprovement(options: ApplyOptions, id: string): void {
               ? encoded(JSON.stringify({ inject: 'once' }), meta?.mode ?? 0o600) : null));
           }
         }
-        fresh.snapshots = batch;
+        options.store.saveSnapshots(fresh, batch);
         fresh.state = 'applying';
         return { value: batch };
       });
@@ -251,7 +260,7 @@ export function applyImprovement(options: ApplyOptions, id: string): void {
 }
 
 export function recoverImprovement(options: ApplyOptions, id: string): void {
-  const found = options.store.read().proposals.find(p => p.id === id);
+  const found = options.store.readProposal(id);
   if (!found?.snapshots || (found.state !== 'applying' && found.state !== 'rolling_back')) return;
   const snapshots = found.snapshots;
   const skillPaths = snapshots.flatMap(s => s.file.kind === 'skill' ? [s.file.path] : []);
@@ -259,7 +268,12 @@ export function recoverImprovement(options: ApplyOptions, id: string): void {
     // Invalid paths must not prevent compensation of the remaining valid files.
     let invalid = false;
     const validPaths = skillPaths.filter(path => {
-      try { assertSkillPath(path); return true; } catch { invalid = true; return false; }
+      try { assertSkillPath(path); return true; }
+      catch (error) {
+        if (!isChangedTarget(error)) throw error;
+        invalid = true;
+        return false;
+      }
     });
     withTargets(options, snapshots.some(s => s.file.kind !== 'skill'), validPaths, () => {
       const fresh = options.store.read().proposals.find(p => p.id === id);
@@ -279,9 +293,9 @@ export function recoverImprovement(options: ApplyOptions, id: string): void {
 export function rollbackImprovement(options: ApplyOptions, id: string, owner: string, version: string): boolean {
   const claimed = options.store.transaction(state => {
     const p = state.proposals.find(proposal => proposal.id === id);
-    if (!p || p.owner !== owner || p.version !== version || !p.snapshots) return { value: false, changed: false };
+    if (!p || p.owner !== owner || p.version !== version || !p.hasSnapshot) return { value: false, changed: false };
     if (p.state === 'rolled_back' || p.state === 'rolling_back') return { value: true, changed: false };
-    if (p.state !== 'applied') return { value: false, changed: false };
+    if (p.state !== 'applied' || !options.store.loadProposal(p)?.snapshots?.length) return { value: false, changed: false };
     p.state = 'rolling_back';
     return { value: true };
   });
