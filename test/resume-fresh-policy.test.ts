@@ -21,7 +21,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { resumeStartsFresh } from '../src/services/resume-fresh-policy.js';
 import { findKimiSessionForBotmuxSession } from '../src/adapters/cli/kimi-session.js';
@@ -30,6 +30,7 @@ import { openDatabaseSyncNow } from '../src/services/sqlite-compat.js';
 import { findTraexSessionIdByBotmuxSessionId } from '../src/services/traex-transcript.js';
 import { resumeSuccessMessage } from '../src/core/resume-result-message.js';
 import { opencodeDbPath } from '../src/services/opencode-paths.js';
+import { mimocodeDbPath } from '../src/services/mimocode-paths.js';
 import { buildClosedSessionCard } from '../src/core/closed-session-card.js';
 import { getCliDisplayName } from '../src/im/lark/card-builder.js';
 import { getBot } from '../src/bot-registry.js';
@@ -301,19 +302,22 @@ describe('resumeStartsFresh', () => {
   });
 
   it.each([
-    { cliId: 'opencode', table: 'part' },
-    { cliId: 'opencode2', table: 'session_message' },
-  ])('$cliId finds its own session: fresh exactly when the same probe the worker runs finds none', ({ cliId, table }) => {
+    { cliId: 'opencode', table: 'part', dbPath: opencodeDbPath },
+    { cliId: 'opencode2', table: 'session_message', dbPath: opencodeDbPath },
+    // mimocode 与 opencode 共用 createOpenCodeLikeAdapter 的 v1 查询，
+    // 但库路径是自己的 mimocode.db（#3087）。
+    { cliId: 'mimocode', table: 'part', dbPath: mimocodeDbPath },
+  ])('$cliId finds its own session: fresh exactly when the same probe the worker runs finds none', ({ cliId, table, dbPath }) => {
     const root = mkdtempSync(join(tmpdir(), 'resume-fresh-'));
     const prev = { XDG_DATA_HOME: process.env.XDG_DATA_HOME };
     try {
       process.env.XDG_DATA_HOME = root;
       const sid = '4c0a8f9e-1b2d-4e3f-8a5b-6c7d8e9f0a1b';
-      // No OpenCode DB at all: the probe cannot tell, keep the restored copy.
+      // No CLI DB at all: the probe cannot tell, keep the restored copy.
       expect(resumeStartsFresh({ cliId, sessionId: sid })).toBe(false);
-      // OpenCode has a DB but no session carrying this botmux id: the worker starts fresh.
-      mkdirSync(join(root, 'opencode'), { recursive: true });
-      const db = new DatabaseSync(opencodeDbPath());
+      // The CLI has a DB but no session carrying this botmux id: the worker starts fresh.
+      mkdirSync(dirname(dbPath()), { recursive: true });
+      const db = new DatabaseSync(dbPath());
       db.exec(`
         CREATE TABLE session (id TEXT PRIMARY KEY);
         CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
@@ -354,8 +358,13 @@ describe('resumeStartsFresh', () => {
     expect(resumeStartsFresh({ cliId: 'hermes' })).toBe(false);
   });
 
-  it('adapters that ignore resume entirely (mimocode) are not flagged', () => {
+  it('own-session adapters without a botmux sessionId cannot run the probe → fail safe to the restored copy', () => {
+    // #3087 后 mimocode 已声明 resumeFindsOwnSession（命中会话时
+    // buildResumeCommand 返回 `mimo -s <ses_…>`，并非 ignore resume）；
+    // 但探针必须有 botmux sessionId 才能反查，缺字段时谓词保持 false，
+    // 不误报「新起干净会话」。
     expect(resumeStartsFresh({ cliId: 'mimocode' })).toBe(false);
+    expect(resumeStartsFresh({ cliId: 'opencode' })).toBe(false);
   });
 
   it('missing cliId / unknown cliId → false (fail safe, no false "history lost" claim)', () => {

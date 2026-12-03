@@ -1080,22 +1080,44 @@ export function resolveMentions(text: string, mentions?: Array<any>): string {
   );
   const consumed = new Set<any>();
 
-  let result = text;
-
-  // 1. Replace explicit @_user_N or other structured mention keys present in text
-  for (const m of mentionList) {
-    if (typeof m.key === 'string' && m.key.startsWith('@') && result.includes(m.key)) {
-      result = result.replaceAll(m.key, `@${m.name.trim()}`);
-      consumed.add(m);
+  const byKey = new Map<string, typeof mentionList[number]>();
+  for (const mention of mentionList) {
+    if (typeof mention.key === 'string' && mention.key.startsWith('@') && !byKey.has(mention.key)) {
+      byKey.set(mention.key, mention);
     }
   }
+  // Feishu numbers are one token: a missing @_user_10 must never match @_user_1.
+  // Other structured keys are literal and may contain regexp punctuation.
+  const customKeys = [...byKey.keys()].filter(key => !/^@_user_\d+$/.test(key));
+  const keys = customKeys.length
+    ? new RegExp(['@_user_\\d+', ...customKeys.sort((a, b) => b.length - a.length).map(escapeRegExp)].join('|'), 'g')
+    : /@_user_\d+/g;
+  const renderKeys = (raw: string) => {
+    const spans: string[] = [];
+    let cursor = 0;
+    for (const match of raw.matchAll(keys)) {
+      const key = match[0];
+      const member = byKey.get(key);
+      spans.push(raw.slice(cursor, match.index));
+      cursor = match.index + key.length;
+      if (member) spans.push(`@${member.name.trim()}`);
+      else if (raw[match.index - 1] === ' ' && raw[cursor] === ' ') cursor++;
+    }
+    return spans.join('') + raw.slice(cursor);
+  };
 
-  // 2. Resolve <at ...> tags (Lark card markdown / rich text inline mentions)
-  // Use negative lookahead to prevent swallowed nested tags across malformed inputs
+  // Resolve <at ...> tags (Lark card markdown / rich text inline mentions)
+  // Use negative lookahead to prevent swallowed nested tags across malformed inputs.
   const AT_TAG_RE = /<at\b([^>]*?)(?:\/>|>((?:(?!<at\b)[\s\S])*?)<\/at>)/gis;
-
-  if (AT_TAG_RE.test(result)) {
+  let result: string;
+  if (AT_TAG_RE.test(text)) {
     AT_TAG_RE.lastIndex = 0;
+    // Only explicit keys actually present in the source claim entries before
+    // cross-app tags fall back to the remaining structured mentions.
+    for (const [key] of text.matchAll(keys)) {
+      const member = byKey.get(key);
+      if (member) consumed.add(member);
+    }
 
     interface TagMatch {
       fullMatch: string;
@@ -1110,7 +1132,7 @@ export function resolveMentions(text: string, mentions?: Array<any>): string {
     const tagMatches: TagMatch[] = [];
 
     let match: RegExpExecArray | null;
-    while ((match = AT_TAG_RE.exec(result)) !== null) {
+    while ((match = AT_TAG_RE.exec(text)) !== null) {
       const fullMatch = match[0];
       const start = match.index;
       const end = start + fullMatch.length;
@@ -1118,12 +1140,12 @@ export function resolveMentions(text: string, mentions?: Array<any>): string {
       const body = match[2];
 
       const idMatch = attrs.match(/\b(?:id|user_id)=["']?([^"'\s>]+)["']?/i);
-      const id = idMatch ? idMatch[1] : '';
+      const id = idMatch ? renderKeys(idMatch[1]) : '';
 
       const nameMatch = attrs.match(/\bname=["']([^"']+)["']?/i);
-      const nameAttr = nameMatch ? nameMatch[1].trim() : '';
+      const nameAttr = nameMatch ? renderKeys(nameMatch[1]).trim() : '';
 
-      const innerText = (body ?? '').trim();
+      const innerText = renderKeys(body ?? '').trim();
 
       tagMatches.push({ fullMatch, start, end, id, nameAttr, innerText });
     }
@@ -1205,38 +1227,24 @@ export function resolveMentions(text: string, mentions?: Array<any>): string {
       }
     }
 
-    // Pass 3: Apply replacements from right to left
-    for (let i = tagMatches.length - 1; i >= 0; i--) {
-      const item = tagMatches[i];
-      let repl: string;
-      if (item.resolved !== undefined) {
-        repl = item.resolved;
-      } else if (mentions !== undefined) {
-        repl = '';
-      } else {
-        repl = item.fullMatch;
-      }
-
-      let start = item.start;
-      let end = item.end;
-      // If stripping tag between spaces, collapse the redundant double space locally
-      // without touching code block indentation or multi-space formatting elsewhere
-      if (repl === '' && start > 0 && end < result.length && result[start - 1] === ' ' && result[end] === ' ') {
-        end++;
-      }
-      result = result.slice(0, start) + repl + result.slice(end);
+    // Render original text spans once. Display names inserted by either kind
+    // of mention must not be interpreted as keys or markup in a later pass.
+    const chunks: string[] = [];
+    let cursor = 0;
+    const renderText = (raw: string) => renderKeys(mentions === undefined ? raw : raw.replace(/<\/at>/gi, ''));
+    for (const tag of tagMatches) {
+      chunks.push(renderText(text.slice(cursor, tag.start)));
+      const replacement = tag.resolved ?? (mentions === undefined ? renderKeys(tag.fullMatch) : '');
+      chunks.push(replacement);
+      cursor = tag.end;
+      if (!replacement && text[tag.start - 1] === ' ' && text[cursor] === ' ') cursor++;
     }
-
-    // Clean up any orphaned </at> tags left behind by malformed markup when resolving mentions
-    if (mentions !== undefined && /<\/at>/i.test(result)) {
-      result = result.replace(/<\/at>/gi, '');
-    }
+    chunks.push(renderText(text.slice(cursor)));
+    result = chunks.join('');
+  } else {
+    result = renderKeys(text);
   }
 
-  // 3. Strip any unresolvable @_user_\d+ placeholders and normalize spacing around them
-  if (/@_user_\d+/.test(result)) {
-    result = result.replace(/@_user_\d+/g, '').replace(/[^\S\r\n]{2,}/g, ' ');
-  }
 
   return result.trim();
 }

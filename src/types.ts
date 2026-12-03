@@ -304,6 +304,8 @@ export interface ReplyTargetEntry {
  *  (failed/ambiguous only); not cleared by new turn injection — only replaced
  *  by a newer failed turn. */
 export interface FailedTurnRecord {
+  /** Host-frozen credential domain and launch revision; never supplied by a recovery client. */
+  authentication?: { domain: string; revision: number };
   turnId: string;
   userPrompt: string;
   cliInput: string;
@@ -2571,6 +2573,8 @@ type DaemonToWorkerBase =
   | { type: 'codex_cli_effort'; requestId: string; effort: string; deadline: number }
   | { type: 'codex_cli_effort_cancel'; requestId: string }
   | { type: 'codex_app_effort'; requestId: string; effort: string }
+  | { type: 'atomcode_effort'; requestId: string; effort: string }
+  | { type: 'atomcode_config'; requestId: string; model?: string; effort?: string }
   | { type: 'codex_app_interrupt'; requestId: string; generation: string; turnEpoch: number }
   | { type: 'worker_ipc_probe' }
   | { type: 'observe_terminal_tail'; requestId: string; sessionId: string; lines: number }
@@ -2955,6 +2959,8 @@ export type WorkerToDaemonBase =
   | { type: 'cancel_deployment_continuation'; requestId: string }
   | { type: 'protected_mcp_secret_channel_request'; requestId: string; capabilityId: string }
   | ({ type: 'codex_app_effort_result'; requestId: string } & CodexAppEffortResult)
+  | ({ type: 'atomcode_effort_result'; requestId: string } & CodexAppEffortResult)
+  | ({ type: 'atomcode_config_result'; requestId: string } & CodexAppEffortResult)
   | { type: 'codex_app_interrupt_target'; target?: { generation: string; turnEpoch: number; replyTurnId: string; dispatchAttempt?: number } }
   | { type: 'codex_app_interrupt_result'; requestId: string; status: 'delivered' | 'stale_turn' | 'delivery_failed' }
   | ({ type: 'codex_cli_effort_result'; requestId: string } & CodexAppEffortResult)

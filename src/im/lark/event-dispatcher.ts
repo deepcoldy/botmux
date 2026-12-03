@@ -35,6 +35,8 @@ import { observeSecretaryV2OwnerMessage, tryHandleSecretaryV2Command } from '../
 import { stripBotMentions, stripLeadingMentions, mentionOpenId, mentionAppId, extractMentionIdentities, extractResources, messageMentionsBot, resolveNonsupportMessage, daemonCommandLanePreview, unwrapParagraphWrappedText, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, type MentionIdentity } from './message-parser.js';
 import { reportMentionDrop, type MentionDropReason } from './mention-drop-telemetry.js';
 import { matchesSubstituteKeywords } from '../../services/substitute-keywords.js';
+import { classifySubstituteIntent } from '../../core/plugins/substitute-intent/gateway.js';
+import { recordSubstituteRoute, type SubstituteRouteReason } from '../../services/substitute-route-audit.js';
 import { emitHookEvent, runGroupJoinCommand } from '../../services/hook-runner.js';
 import { isTraeLoginCallbackEvent } from '../../services/trae-login-message.js';
 import { commandPrecedesMentions, isCommandTargetOnly } from './mention-targets.js';
@@ -644,7 +646,7 @@ async function tryAutoFixScopes(
   bot: BotState,
   brand: Brand,
   names: string[],
-  granted?: { tenant: string[]; user: string[] },
+  options: { granted?: { tenant: string[]; user: string[] }; startupSelfCheckBlocked?: true },
 ): Promise<boolean> {
   const owner = getOwnerOpenId(larkAppId);
   const active = activeScopeRepairs.get(larkAppId);
@@ -652,6 +654,7 @@ async function tryAutoFixScopes(
   active?.cancel.abort();
   if (!owner) return false;
   const requested = registrationScopeBuckets(filterScopeManifest(readDefaultScopeManifest(), names));
+  const { granted } = options;
   const rawMissing = granted ? diffScopeBuckets(requested, granted) : requested;
   const deferredBuckets = bot.config.approvalDeferredScopes;
   const missing = deferredBuckets
@@ -705,10 +708,13 @@ async function tryAutoFixScopes(
     const readback = await readRegistrationScopes({
       appId: larkAppId, appSecret: currentBot.config.larkAppSecret, brand,
     }, missing);
+    const nextCheck = options.startupSelfCheckBlocked
+      ? '此 Bot 下次启动时会重新核验跨 Bot @ 所需权限。如需提前复核，可在维护时运行 `botmux restart`，该命令会重启本机整组 Bot。'
+      : '';
     const detail = !readback
       ? '飞书已返回确认结果，当前无法回读授权状态，请到开放平台检查。'
       : scopeBucketCount(readback.missing) === 0
-        ? `已回读确认 ${readback.grantedCount} 项缺失权限全部补齐。`
+        ? `已回读确认 ${readback.grantedCount} 项缺失权限全部补齐。${nextCheck}`
         : `授权回读仍缺失：${describeMissingScopes(readback.missing)}。请在开放平台检查租户可授权范围。`;
     if (isCurrentOwner()) {
       await dmAdmin(larkAppId, owner, detail, 'scope repair readback', assertCurrentOwner);
@@ -841,7 +847,7 @@ async function checkRequiredScopesOnce(larkAppId: string, isCurrent: () => boole
         if (fixed.kind !== 'failed' || !isCurrent()) return;
       }
       // 自查被拒时无法证明其他权限缺失，先只申请用于自查的权限。
-      if (await tryAutoFixScopes(larkAppId, bot, brand, [SELF_MANAGE_SCOPE]) || !isCurrent()) return;
+      if (await tryAutoFixScopes(larkAppId, bot, brand, [SELF_MANAGE_SCOPE], { startupSelfCheckBlocked: true }) || !isCurrent()) return;
       const selfManageAuthUrl = buildScopeDeepLink(bot.config.larkAppId, SELF_MANAGE_SCOPE, brand);
       const targetAuthUrl = buildScopeDeepLink(bot.config.larkAppId, REQUIRED_BOT_AT_SCOPE, brand);
       logger.warn(
@@ -1041,7 +1047,7 @@ async function checkRequiredScopesOnce(larkAppId: string, isCurrent: () => boole
       }
       if (!underReview) {
         const confirmed = await tryAutoFixScopes(larkAppId, bot, brand,
-          [...missingCritical, ...missingOptional].map(scope => scope.name), grantedScopeBuckets);
+          [...missingCritical, ...missingOptional].map(scope => scope.name), { granted: grantedScopeBuckets });
         if (confirmed || !isCurrent()) return;
       }
     }
@@ -6504,6 +6510,33 @@ export function createLarkEventDispatcherRuntime(
     );
   };
 
+  /**
+   * Whether a substitute classifier `ignore` must be rejected because a session
+   * already owns the route. The synchronous local probes (`ownsSession` /
+   * `handlers.isSessionOwner`) only see this replica's activeSessions; in
+   * durable-primary / multi-replica deployments the canonical active session can
+   * live on another replica, and `assertPrimaryRouteOwner` (which enforces
+   * that ownership, with retry/takeover/throw) runs only AFTER the
+   * classification block. For non-standalone-thank-you messages we therefore
+   * consult the canonical session store here: a remote active owner makes the
+   * ignore ineligible so the message falls through to the owner assertion
+   * instead of being silently swallowed. Context-free standalone thanks keep
+   * their suppression semantics (they need no session work).
+   */
+  const substituteIgnoreBlockedByCanonicalOwner = async (
+    primary: PrimaryProcessContext | undefined,
+    anchor: string,
+    localOwner: boolean,
+    standaloneThanks: boolean,
+  ): Promise<boolean> => {
+    if (standaloneThanks) return false;
+    if (localOwner) return true;
+    if (!primary || !runtimeOptions.readPrimarySession) return false;
+    const canonicalKey = sessionKey(anchor, larkAppId);
+    const canonical = await runtimeOptions.readPrimarySession(canonicalKey);
+    return Boolean(canonical && canonical.status === 'active');
+  };
+
   const dispatchPrivateConsultation = async (
     data: any,
     binding: OncallPrivateIntake,
@@ -6561,6 +6594,7 @@ export function createLarkEventDispatcherRuntime(
     data: any,
     seedRoutingGate?: { ready: Promise<void>; complete: () => void },
     primary?: PrimaryProcessContext,
+    source?: 'edit',
   ): Promise<DurableLarkCanonicalHandlerResult | void> {
     let pairedForwardSeed: ForwardFollowupSeed<PendingForwardTopicPayload> | undefined;
     let pairedForwardSeedDispatched = false;
@@ -7508,6 +7542,13 @@ export function createLarkEventDispatcherRuntime(
       // substitute target (the overwhelming majority on the hot path).
       const substituteCfg = getBot(larkAppId).config.substituteMode;
       const substituteMention = chatType === 'group' ? resolveSubstituteMention(substituteCfg, message) : undefined;
+      const configuredIntentPlugin = getBot(larkAppId).config.substituteIntentPlugin;
+      const intentPlugin = substituteMention && configuredIntentPlugin;
+      const auditSubstituteRoute = (reason: SubstituteRouteReason, ignored = false) => {
+        if (!intentPlugin || !isAllowed || sender?.sender_type !== 'user') return;
+        logger.info(`[substitute-intent:${larkAppId}] ${ignored ? 'ignored' : 'passed'} reason=${reason} msg=${messageId.substring(0, 12)}`);
+        recordSubstituteRoute(config.session.dataDir, larkAppId, { messageId, chatId, reason, ignored });
+      };
       let substituteChatMode: 'group' | 'topic' | undefined;
       // chats 白名单在 getChatMode 之前（纯内存判断走在 API roundtrip 前），
       // 对普通群与话题群统一生效：白名单是「替身可触发的群」清单，与群形态无关。
@@ -7531,6 +7572,7 @@ export function createLarkEventDispatcherRuntime(
           && !explicitlyMentionedThisBot
           && isSubstituteExcludedChat(substituteCfg, chatId)
           && substituteMention) {
+        auditSubstituteRoute('excluded_chat', true);
         logger.info(
           `[substitute:${larkAppId}] excluded chat — dropping @target message ` +
           `msg=${messageId.substring(0, 12)} chat=${chatId.substring(0, 12)}`,
@@ -7551,6 +7593,7 @@ export function createLarkEventDispatcherRuntime(
           && isSubstituteAllowedChat(substituteCfg, chatId)
           && !isSubstituteEnabledForChat(larkAppId, chatId)
           && substituteMention) {
+        auditSubstituteRoute('chat_disabled', true);
         logger.info(
           `[substitute:${larkAppId}] per-chat off — dropping @target message ` +
           `msg=${messageId.substring(0, 12)} chat=${chatId.substring(0, 12)}`,
@@ -7579,6 +7622,7 @@ export function createLarkEventDispatcherRuntime(
       const mentionlessSlash = substituteStripped.startsWith('/');
       if (substituteMention && !explicitlyMentionedThisBot && !mentionlessSlash
           && !matchesSubstituteKeywords(substituteCfg?.keywords, message)) {
+        auditSubstituteRoute('keyword_miss', true);
         // A keyword miss is a hand-off to the person, including owned topics,
         // mentionMode=never and solo groups. Do not fall through to auto-reply.
         logger.debug(`[substitute:${larkAppId}] keyword miss — dropping @target message msg=${messageId.substring(0, 12)}`);
@@ -7598,6 +7642,7 @@ export function createLarkEventDispatcherRuntime(
         // 只清掉 metadata 不够，1v1 群/mentionMode=never 仍会把消息喂给 bot。
         substituteTrigger = undefined;
         if (!explicitlyMentionedThisBot) {
+          auditSubstituteRoute('topic_disabled', true);
           logger.debug(
             `[substitute:${larkAppId}] active-topic trigger disabled; backing off ` +
             `msg=${messageId.substring(0, 12)} thread=${String(routing.anchor).substring(0, 12)}`,
@@ -7608,16 +7653,19 @@ export function createLarkEventDispatcherRuntime(
           return;
         }
       }
+      const isolateSubstituteTopics = substituteChatMode === 'group'
+        && getBot(larkAppId).config.substituteTopicSessions === true;
+      // A direct bot request keeps the regular-group policy even if the user
+      // also mentions a configured substitute target in the same message.
+      if (isolateSubstituteTopics && explicitlyMentionedThisBot) substituteTrigger = undefined;
+      const substituteTopicSession = isolateSubstituteTopics && !messageListener && !!substituteTrigger;
       if (substituteTrigger) {
         if (substituteChatMode === 'group') {
-          routing.scope = 'chat';
-          routing.anchor = chatId;
-          routingSource = 'regular-group-chat';
-          // Top-level substitute messages need their own reply anchor so that
-          // concurrent triggers from different users in the same chat-scope
-          // session don't collapse or thread under the wrong message. Existing
-          // real threads keep their root_id.
-          replyRootId = (message.root_id && message.thread_id) ? message.root_id : messageId;
+          const topicRoot = (message.root_id && message.thread_id) ? message.root_id : messageId;
+          routing.scope = substituteTopicSession ? 'thread' : 'chat';
+          routing.anchor = substituteTopicSession ? topicRoot : chatId;
+          routingSource = substituteTopicSession ? 'regular-group-thread' : 'regular-group-chat';
+          replyRootId = substituteTopicSession ? undefined : topicRoot;
         }
         // 话题群：保持 decideRouting 的 thread-scope/话题锚点不动——替身回合
         // 直接搭该话题自己的会话（无会话则由 handleNewTopic 新开），与普通群
@@ -7630,7 +7678,7 @@ export function createLarkEventDispatcherRuntime(
         const configuredTargetForLog = JSON.stringify(configuredTargetId.slice(0, 128));
         logger.info(
           `[substitute:${larkAppId}] mention target=${configuredTargetForLog} ` +
-          `msg=${messageId.substring(0, 12)} chat=${chatId.substring(0, 12)} → ${substituteChatMode === 'group' ? 'chat-scope' : `topic thread=${String(routing.anchor).substring(0, 12)}`}`,
+          `msg=${messageId.substring(0, 12)} chat=${chatId.substring(0, 12)} → ${routing.scope === 'chat' ? 'chat-scope' : `topic thread=${String(routing.anchor).substring(0, 12)}`}`,
         );
       }
 
@@ -7726,7 +7774,7 @@ export function createLarkEventDispatcherRuntime(
       // that @mentions another specific member (person/bot) is a redirect to
       // someone else → back off, don't fold it in (mentionsOtherInChat).
       // 'never' stays unconditional by design.
-      if (!explicitlyMentionedThisBot
+      if (!substituteTopicSession && !explicitlyMentionedThisBot
           && !yieldToImportedTopicHandler
           && !importedTopicCoordinatorFolded
           && mentionModeForAlias !== 'always'
@@ -7760,7 +7808,7 @@ export function createLarkEventDispatcherRuntime(
       // Runs BEFORE /t override so a `@bot /t …` in a now-flat 普通群 still
       // gets the explicit topic seed it asked for.
       if (
-        !messageListener &&
+        !messageListener && !substituteTopicSession &&
         routing.scope === 'thread' &&
         routing.anchor === messageId &&
         !message.thread_id &&
@@ -7825,7 +7873,7 @@ export function createLarkEventDispatcherRuntime(
           + `root=${crossChatFollowUp.followedRootMessageId.substring(0, 12)} → `
           + `sourceChat=${crossChatFollowUp.sourceChatId.substring(0, 12)} session=${crossChatFollowUp.sourceSessionId.substring(0, 8)}`,
         );
-      } else if (!importedTopicCoordinatorFolded && !yieldToImportedTopicHandler) {
+      } else if (!substituteTopicSession && !importedTopicCoordinatorFolded && !yieldToImportedTopicHandler) {
         const foldedReplyRootId = await maybeFoldMentionedRegularGroupThreadToChat({
           larkAppId, chatId, chatType, message, routing, forceTopicApplied, mentionedThisBot: explicitlyMentionedThisBot, ownsThreadSession: ownsThreadSessionBeforeFold,
           answeredRootAtTopLevel: root => handlers.chatSessionAnsweredRootAtTopLevel?.(root, chatId, larkAppId) ?? false,
@@ -8272,6 +8320,69 @@ export function createLarkEventDispatcherRuntime(
         return;
       }
 
+      // Existing conversations can use short acknowledgements as instructions.
+      // Only a standalone thank-you is safe to classify there without context.
+      if (intentPlugin && isAllowed && sender?.sender_type === 'user') {
+        if (explicitlyMentionedThisBot) auditSubstituteRoute('direct_mention');
+        else if (!substituteTrigger || isControlCommand || summaryCommandTriggered || commandTrigger || messageListener || pairedForwardSeed) {
+          auditSubstituteRoute('other_route');
+        } else if (inboundMessageType !== 'text') auditSubstituteRoute('non_text');
+        else if (message.root_id || message.parent_id || message.upper_message_id) auditSubstituteRoute('quoted_message');
+        else {
+          const standaloneThanks = /^(?:(?:收到|已收到)[，,]\s*)?(?:谢谢(?:你|啦|了)?|多谢|感谢(?:你|啦)?|辛苦(?:你|啦|了)?|thanks|thank you)[。.!！\s]*$/iu.test(substituteStripped);
+          const mayIgnore = () => standaloneThanks || (!ownsSession && !handlers.isSessionOwner?.(routing.anchor, larkAppId));
+          if (!mayIgnore()) auditSubstituteRoute('existing_session');
+          else {
+            const senderCanStillTalk = () => canTalk(larkAppId, chatId, senderOpenId, undefined, humanSenderUnionId, chatType);
+            const currentSubstituteTrigger = () => {
+              const current = getBot(larkAppId).config.substituteMode;
+              if (!current?.enabled || !isSubstituteAllowedChat(current, chatId)
+                  || !isSubstituteEnabledForChat(larkAppId, chatId)
+                  || (substituteChatMode === 'topic' && (current.topicGroups === false
+                    || (current.topicActiveSessionTrigger === false
+                      && (ownsSession || handlers.isSessionOwner?.(routing.anchor, larkAppId)))))) return undefined;
+              return resolveSubstituteTrigger(larkAppId, message, current);
+            };
+            const substituteWasDisabled = () => {
+              auditSubstituteRoute('chat_disabled', true);
+              return { kind: 'ignored' as const, reason: 'substitute routing changed while classifying' };
+            };
+            if (!senderCanStillTalk()) return { kind: 'ignored', reason: 'sender lost talk access before classification' };
+            if (!currentSubstituteTrigger()) return substituteWasDisabled();
+            const reason = await classifySubstituteIntent(larkAppId, intentPlugin, substituteStripped, primary?.context.signal);
+            if (!senderCanStillTalk()) return { kind: 'ignored', reason: 'sender lost talk access during classification' };
+            const currentTrigger = currentSubstituteTrigger();
+            if (!currentTrigger) return substituteWasDisabled();
+            substituteTrigger = currentTrigger;
+            if (reason !== 'classifier_ignore') auditSubstituteRoute(reason);
+            else if (getBot(larkAppId).config.substituteIntentPlugin !== intentPlugin) auditSubstituteRoute('other_route');
+            else if (!mayIgnore()) auditSubstituteRoute('existing_session');
+            else if (await substituteIgnoreBlockedByCanonicalOwner(
+              primary,
+              routing.anchor,
+              ownsSession || Boolean(handlers.isSessionOwner?.(routing.anchor, larkAppId)),
+              standaloneThanks,
+            )) {
+              // A local or remote canonical session owns this route: do not
+              // suppress; fall through to normal dispatch and the primary owner
+              // assertion (retry/takeover/hand-off) below.
+              auditSubstituteRoute('existing_session');
+            }
+            else {
+              auditSubstituteRoute(reason, true);
+              return { kind: 'ignored', reason: 'substitute intent did not require a response' };
+            }
+          }
+        }
+      } else if (source === 'edit' && configuredIntentPlugin && explicitlyMentionedThisBot
+          && isAllowed && sender?.sender_type === 'user' && chatType === 'group') {
+        // An edit can replace the substitute mention with a direct bot mention.
+        // Reconcile its previous decision without starting a new audit row.
+        recordSubstituteRoute(config.session.dataDir, larkAppId, {
+          messageId, chatId, reason: 'direct_mention', ignored: false, existingOnly: true,
+        });
+      }
+
       const promptOverride = summaryCommandTriggered && summaryCommandMatch
         ? await buildSummaryCommandPrompt({ larkAppId, chatId, message, match: summaryCommandMatch })
         : undefined;
@@ -8705,7 +8816,7 @@ export function createLarkEventDispatcherRuntime(
         if (unionId) data.sender.sender_id.union_id = unionId;
       }
       // 复用完整消息处理链路：权限/@ 闸、mention 策略、路由、会话派发全部与新消息一致。
-      return await processMessageEvent(data, undefined, primary);
+      return await processMessageEvent(data, undefined, primary, 'edit');
     } catch (err) {
       logger.error(`Error handling message updated event: ${err}`);
       if (primary) throw err;

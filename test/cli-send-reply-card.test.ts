@@ -374,7 +374,9 @@ describe('real CLI send into a running reply card', () => {
     const runtime = cliId === 'cursor'
       ? { model: 'claude-opus-5-5-high-fast' }
       : { model: 'selected-model', reasoningEffort: 'high' };
-    const content = [ ...(layout ? ['# 依赖检查完成', ''] : []), '实际进程：```plain_text', '123 update', '└ 456 download', '```', '', '配置： ```JSON', '{\"workingDir\":\"/workspace\"}', '```', '', '执行： ```bash', 'echo ready', '```', '', '**请选择：**', '1. 保持下载', '2. 清理残留'].join('\n');
+    const citation = '\uE200cite\uE202turn0search1\uE201';
+    const title = layout ? [`# 依赖检查完成${citation}`, ''] : [];
+    const content = [...title, '实际进程：```plain_text', '123 update', '└ 456 download', '```', '', '配置： ```JSON', '{\"workingDir\":\"/workspace\"}', '```', '', '执行： ```bash', 'echo ready', '```', '', '**请选择：**', '1. 保持下载', '2. 清理残留'].join('\n');
     try {
       writeFileSync(join(root, 'bots.json'), JSON.stringify([{
         larkAppId: key.larkAppId, larkAppSecret: 'test-secret', cliId: configuredCliId, replyCardMode: mode, ...(footerOff ? { replyFooterEnabled: false } : {}),
