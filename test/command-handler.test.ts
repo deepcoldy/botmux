@@ -105,12 +105,15 @@ vi.mock('../src/global-config.js', () => ({
 }));
 
 // Mock role/profile stores so /role routing tests assert on calls (no real FS).
-vi.mock('../src/core/role-resolver.js', () => ({
+vi.mock('../src/core/role-resolver.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../src/core/role-resolver.js')>(),
   MAX_ROLE_BYTES: 32 * 1024,
   writeRoleFile: vi.fn(),
   deleteRoleFile: vi.fn(() => true),
   resolveRoleFile: vi.fn(() => null),
-  resolveRole: vi.fn(() => ({ content: null, source: 'none' })),
+  resolveRole: vi.fn(() => ({ content: null, source: 'none', compositionMode: 'replace', effectiveTruncated: false })),
+  readRoleFileStrict: vi.fn(() => ({ kind: 'missing' })),
+  writeRoleComposition: vi.fn(),
   resolveTeamRoleFile: vi.fn(() => null),
   writeTeamRoleFile: vi.fn(),
   deleteTeamRoleFile: vi.fn(() => true),
@@ -798,7 +801,7 @@ import { setCardMode } from '../src/services/card-mode-store.js';
 import { setChatStreamingCardPin } from '../src/services/pin-streaming-card-mode-store.js';
 import { setCotMode } from '../src/services/cot-mode-store.js';
 import { handleCotThinkingUpdate } from '../src/im/lark/cot-message.js';
-import { writeRoleFile, deleteRoleFile, writeTeamRoleFile, deleteTeamRoleFile, resolveRole, resolveRoleFile } from '../src/core/role-resolver.js';
+import { writeRoleFile, deleteRoleFile, writeTeamRoleFile, deleteTeamRoleFile, resolveRole, resolveRoleFile, readRoleFileStrict, writeRoleComposition, MAX_ROLE_BYTES } from '../src/core/role-resolver.js';
 import { setBotCapability, clearBotCapability } from '../src/services/bot-profile-store.js';
 import {
   listRoleProfiles,
@@ -12546,6 +12549,84 @@ describe('/role subcommand routing', () => {
     expect(reply).toContain('TEAMROLE_MARKER');
   });
 
+  it('routes raw, mode-only and combined role commands while keeping set as a literal edit', async () => {
+    vi.mocked(readRoleFileStrict).mockReturnValue({ kind: 'readable', content: 'GROUP_ONLY' });
+    const deps = makeDeps(makeDaemonSession());
+    for (const msg of [
+      '/role raw', '/role set-mode append', '/role set-mode replace first\nsecond',
+      '/role set-mode invalid', '/role set --mode append as text',
+    ]) {
+      await handleCommand('/role', ROOT_ID, makeLarkMessage(msg), deps, LARK_APP_ID);
+    }
+    expect(deps.sessionReply).toHaveBeenNthCalledWith(1, ROOT_ID, expect.stringContaining('GROUP_ONLY'), undefined, LARK_APP_ID);
+    expect(writeRoleComposition).toHaveBeenCalledTimes(2);
+    expect(writeRoleComposition).toHaveBeenNthCalledWith(1, LARK_APP_ID, CHAT_ID, 'append', undefined);
+    expect(writeRoleComposition).toHaveBeenNthCalledWith(2, LARK_APP_ID, CHAT_ID, 'replace', 'first\nsecond');
+    expect(writeRoleFile).toHaveBeenCalledTimes(1);
+    expect(writeRoleFile).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID, '--mode append as text');
+  });
+
+  it.each([
+    ['/role set group text', true],
+    ['/role set group text', false],
+    ['/role set-mode append', true],
+    ['/role set-mode replace', false],
+    ['/role set-mode append group text', true],
+    ['/role set-mode append group text', false],
+  ] as const)('reports effective role truncation after a successful "%s" (truncated=%s)', async (command, effectiveTruncated) => {
+    const modeOnlyOrCombined = command.startsWith('/role set-mode ');
+    const write = modeOnlyOrCombined ? writeRoleComposition : writeRoleFile;
+    vi.mocked(resolveRole).mockImplementationOnce(() => {
+      expect(write).toHaveBeenCalledTimes(1);
+      return {
+        content: 'effective role', source: 'chat',
+        compositionMode: command === '/role set-mode replace' ? 'replace' : 'append',
+        effectiveTruncated,
+      };
+    });
+
+    const deps = makeDeps(makeDaemonSession());
+    await handleCommand('/role', ROOT_ID, makeLarkMessage(command), deps, LARK_APP_ID);
+    expect(resolveRole).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID);
+    expect(deps.sessionReply).toHaveBeenCalledTimes(1);
+    const [, reply] = vi.mocked(deps.sessionReply).mock.calls[0];
+    expect(reply.includes(t('role.effective_truncated', undefined, 'zh'))).toBe(effectiveTruncated);
+  });
+
+  it.each([
+    ['/role set', (big: string) => `/role set ${big}`],
+    ['/role set-mode replace', (big: string) => `/role set-mode replace ${big}`],
+  ] as const)('warns about the chat-body cap for oversized %s even when combined truncation is not reported', async (_label, buildCommand) => {
+    // 20,000 CJK chars = 60,000 UTF-8 bytes > the 32 KiB cap; the write path
+    // truncates the body, but resolveRole only flags combined overflow.
+    const big = '字'.repeat(20_000);
+    vi.mocked(resolveRole).mockImplementationOnce(() => ({
+      content: 'effective role', source: 'chat', compositionMode: 'replace', effectiveTruncated: false,
+    }));
+    const deps = makeDeps(makeDaemonSession());
+    await handleCommand('/role', ROOT_ID, makeLarkMessage(buildCommand(big)), deps, LARK_APP_ID);
+    expect(deps.sessionReply).toHaveBeenCalledTimes(1);
+    const [, reply] = vi.mocked(deps.sessionReply).mock.calls[0];
+    expect(reply).toContain(t('role.content_truncated', { max: MAX_ROLE_BYTES }, 'zh'));
+    expect(reply).not.toContain(t('role.effective_truncated', undefined, 'zh'));
+  });
+
+  it('does not add the body-cap notice for an in-limit /role set', async () => {
+    const deps = makeDeps(makeDaemonSession());
+    await handleCommand('/role', ROOT_ID, makeLarkMessage('/role set 短正文'), deps, LARK_APP_ID);
+    expect(deps.sessionReply).toHaveBeenCalledTimes(1);
+    const [, reply] = vi.mocked(deps.sessionReply).mock.calls[0];
+    expect(reply).not.toContain(t('role.content_truncated', { max: MAX_ROLE_BYTES }, 'zh'));
+  });
+
+  it('does not apply a non-empty profile when the target role cannot be read, even with force', async () => {
+    vi.mocked(readRoleProfileEntry).mockReturnValue('PROFILE_ROLE');
+    vi.mocked(readRoleFileStrict).mockReturnValue({ kind: 'read-error', error: 'EISDIR' });
+    const deps = makeDeps(makeDaemonSession());
+    await handleCommand('/role', ROOT_ID, makeLarkMessage('/role profile apply p --force'), deps, LARK_APP_ID);
+    expect(writeRoleComposition).not.toHaveBeenCalled();
+  });
+
   it('routes "/role profile list" through role-profile-store and marks this bot status', async () => {
     vi.mocked(listRoleProfiles).mockReturnValue([{ profileId: 'collab-main', entryCount: 2, updatedAt: null }]);
     vi.mocked(readRoleProfileEntry).mockReturnValue('profile role');
@@ -12559,39 +12640,39 @@ describe('/role subcommand routing', () => {
   });
 
   it('routes "/role profile save <profile>" from the effective role', async () => {
-    vi.mocked(resolveRole).mockReturnValue({ content: 'EFFECTIVE_ROLE', source: 'chat' });
+    vi.mocked(resolveRole).mockReturnValue({ content: 'EFFECTIVE_ROLE', source: 'chat', compositionMode: 'append', effectiveTruncated: false });
     const deps = makeDeps(makeDaemonSession());
     await handleCommand('/role', ROOT_ID, makeLarkMessage('/role profile save collab-main'), deps, LARK_APP_ID);
     expect(resolveRole).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID);
     expect(writeRoleProfileEntry).toHaveBeenCalledWith('/fake/data', 'collab-main', LARK_APP_ID, 'EFFECTIVE_ROLE');
   });
 
-  it('routes "/role profile apply <profile>" to write this chat role when empty', async () => {
+  it('routes "/role profile apply <profile>" to write this chat role in replace mode when empty', async () => {
     vi.mocked(readRoleProfileEntry).mockReturnValue('PROFILE_ROLE');
-    vi.mocked(resolveRoleFile).mockReturnValue(null);
+    vi.mocked(readRoleFileStrict).mockReturnValue({ kind: 'missing' });
     const deps = makeDeps(makeDaemonSession());
     await handleCommand('/role', ROOT_ID, makeLarkMessage('/role profile apply collab-main'), deps, LARK_APP_ID);
     expect(readRoleProfileEntry).toHaveBeenCalledWith('/fake/data', 'collab-main', LARK_APP_ID);
-    expect(resolveRoleFile).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID);
-    expect(writeRoleFile).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID, 'PROFILE_ROLE');
+    expect(readRoleFileStrict).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID);
+    expect(writeRoleComposition).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID, 'replace', 'PROFILE_ROLE');
   });
 
   it('refuses "/role profile apply <profile>" when chat role exists without --force', async () => {
     vi.mocked(readRoleProfileEntry).mockReturnValue('PROFILE_ROLE');
-    vi.mocked(resolveRoleFile).mockReturnValue('EXISTING_CHAT_ROLE');
+    vi.mocked(readRoleFileStrict).mockReturnValue({ kind: 'readable', content: 'EXISTING_CHAT_ROLE' });
     const deps = makeDeps(makeDaemonSession());
     await handleCommand('/role', ROOT_ID, makeLarkMessage('/role profile apply collab-main'), deps, LARK_APP_ID);
-    expect(writeRoleFile).not.toHaveBeenCalled();
+    expect(writeRoleComposition).not.toHaveBeenCalled();
     const reply = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
     expect(reply).toContain('--force');
   });
 
   it('allows "/role profile apply <profile> --force" to overwrite chat role', async () => {
     vi.mocked(readRoleProfileEntry).mockReturnValue('PROFILE_ROLE');
-    vi.mocked(resolveRoleFile).mockReturnValue('EXISTING_CHAT_ROLE');
+    vi.mocked(readRoleFileStrict).mockReturnValue({ kind: 'readable', content: 'EXISTING_CHAT_ROLE' });
     const deps = makeDeps(makeDaemonSession());
     await handleCommand('/role', ROOT_ID, makeLarkMessage('/role profile apply collab-main --force'), deps, LARK_APP_ID);
-    expect(writeRoleFile).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID, 'PROFILE_ROLE');
+    expect(writeRoleComposition).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID, 'replace', 'PROFILE_ROLE');
   });
 
   it('treats an empty role profile entry as clearing this chat role when forced', async () => {

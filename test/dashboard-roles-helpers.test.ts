@@ -17,6 +17,7 @@ import {
   previewMessageListener,
   runMessageListenerPreview,
   saveInjectMode,
+  saveRole,
   type GroupInfo,
 } from '../src/dashboard/web/roles.js';
 
@@ -112,6 +113,20 @@ describe('roles helpers', () => {
       force: true,
       preview: false,
     });
+  });
+
+  it('distinguishes role write receipts from HTTP success and accepts metadata-only saves', async () => {
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ ok: true, changed: false }))
+      .mockResolvedValueOnce(Response.json({ ok: false }))
+      .mockResolvedValueOnce(Response.json({ ok: true, changed: true }));
+    vi.stubGlobal('fetch', fetchMock);
+    const onlyMode = { compositionMode: 'append' } as const;
+    const full = { content: 'role', injectMode: 'once', dispatchCompletionEnabled: true } as const;
+    await expect(saveRole('cli_a', 'oc_chat_a', onlyMode)).resolves.toBe(true);
+    await expect(saveRole('cli_a', 'oc_chat_a', onlyMode)).resolves.toBe(false);
+    await expect(saveRole('cli_a', 'oc_chat_a', full)).resolves.toBe(true);
+    expect(fetchMock.mock.calls.map(([, request]) => JSON.parse(String(request?.body)))).toEqual([onlyMode, onlyMode, full]);
   });
 
   it('uses listener preview and run endpoints with a capped count', async () => {

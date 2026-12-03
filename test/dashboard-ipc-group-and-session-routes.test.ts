@@ -22,7 +22,7 @@ import * as pool from '../src/core/worker-pool.js';
 import * as recovery from '../src/core/failed-turn-recovery.js';
 import { handleCardCommand } from '../src/core/command-handler.js';
 import { dashboardEventBus } from '../src/core/dashboard-events.js';
-import { readRolePrivateReplyNotice, readRoleReplyPrivately } from '../src/core/role-resolver.js';
+import { readRolePrivateReplyNotice, readRoleReplyPrivately, writeTeamRoleFile } from '../src/core/role-resolver.js';
 import { captureWorkspace } from '../src/core/workspace-recycle-path.js';
 import { WORKSPACE_RECYCLE_PROTOCOL, workspaceTarget } from '../src/core/workspace-recycle-model.js';
 import type { RecycleRequest } from '../src/core/workspace-recycle-journal.js';
@@ -364,6 +364,42 @@ describe('group private-reply settings API', () => {
       expect(readRoleReplyPrivately('cli_private_settings', 'oc_validation')).toBe(true);
       expect(readRolePrivateReplyNotice('cli_private_settings', 'oc_validation')).toBe('saved');
     }
+  });
+
+  it('validates explicit composition before writes and keeps old partial PUTs', async () => {
+    const chat = 'oc_composition';
+    writeTeamRoleFile('cli_private_settings', 'team');
+    for (const patch of [
+      { compositionMode: 'unknown', content: 'invalid' },
+      { compositionMode: 'append' },
+      { compositionMode: 'append', content: null },
+    ]) {
+      expect((await save(chat, { ...patch, replyPrivately: true })).status).toBe(400);
+    }
+    expect(await read(chat)).toMatchObject({ hasRole: false, replyPrivately: false, compositionMode: 'replace' });
+    expect((await save(chat, {
+      content: 'editor', compositionMode: 'append', injectMode: 'once',
+      replyPrivately: true, privateReplyNotice: 'notice', dispatchCompletionEnabled: true,
+    })).status).toBe(200);
+    expect(await read(chat)).toMatchObject({
+      content: 'editor', effectiveContent: 'team\n\neditor', compositionMode: 'append',
+      replyPrivately: true, privateReplyNotice: 'notice', injectMode: 'once', dispatchCompletionEnabled: true,
+    });
+    expect(await (await save(chat, { compositionMode: 'replace' })).json()).toEqual({ ok: true, changed: false });
+    expect(await read(chat)).toMatchObject({ content: 'editor', effectiveContent: 'editor', compositionMode: 'replace', replyPrivately: true });
+    expect(await (await save(chat, { content: null, injectMode: 'every' })).json()).toEqual({ ok: true, changed: false });
+    expect(await read(chat)).toMatchObject({ content: 'editor', injectMode: 'every', compositionMode: 'replace' });
+  });
+
+  it('reports a read error in individual role details and keeps batch reads tolerant', async () => {
+    const chat = 'oc_role_read_error';
+    mkdirSync(join(config.session.dataDir, 'roles', 'cli_private_settings', chat + '.md'), { recursive: true });
+    expect((await fetch(base + '/api/roles/' + chat)).status).toBe(500);
+    const response = await fetch(base + '/api/roles/batch', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ chatIds: [chat] }),
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ roles: [{ chatId: chat, hasRole: false }] });
   });
 });
 
