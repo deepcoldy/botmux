@@ -310,4 +310,103 @@ describe('createCliAutoTitlePoller', () => {
     await flushMicrotasks();
     expect(onChanged).not.toHaveBeenCalled();
   });
+
+  it('ignores an in-flight read from a cycle superseded by a later trigger', async () => {
+    const scheduled: Array<{ id: number; fn: () => void; ms: number }> = [];
+    let nextId = 1;
+    const observed: string[] = [];
+    let currentTitle: string | undefined;
+    type Deferred = { promise: Promise<string | undefined>; resolve: (value: string | undefined) => void };
+    const deferreds: Deferred[] = [];
+    const readTitle = vi.fn(() => {
+      let resolve!: (value: string | undefined) => void;
+      const promise = new Promise<string | undefined>((r) => { resolve = r; });
+      deferreds.push({ promise, resolve });
+      return promise;
+    });
+
+    const poller = createCliAutoTitlePoller({
+      isEligible: () => true,
+      getCurrentTitle: () => currentTitle,
+      readTitle,
+      onTitleChanged: (title) => {
+        currentTitle = title;
+        observed.push(title);
+      },
+      retryDelaysMs: [100, 200],
+      setTimer: (fn, ms) => {
+        const entry = { id: nextId++, fn, ms };
+        scheduled.push(entry);
+        return entry as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimer: () => {},
+    });
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+    };
+
+    // Cycle 1: immediate read is still pending when cycle 2 starts.
+    poller.trigger();
+    await flushMicrotasks();
+    expect(readTitle).toHaveBeenCalledTimes(1);
+    expect(deferreds).toHaveLength(1);
+
+    poller.trigger();
+    await flushMicrotasks();
+    expect(readTitle).toHaveBeenCalledTimes(2);
+    expect(deferreds).toHaveLength(2);
+
+    // The superseded cycle resolves first with a different title: stale callback must be dropped.
+    deferreds[0].resolve('旧周期迟到标题');
+    await flushMicrotasks();
+    expect(observed).toEqual([]);
+
+    // The current cycle's title is accepted.
+    deferreds[1].resolve('新周期标题');
+    await flushMicrotasks();
+    expect(observed).toEqual(['新周期标题']);
+    expect(scheduled).toHaveLength(0);
+
+    poller.dispose();
+  });
+
+  it('stops scheduling retries once the bounded backoff is exhausted', async () => {
+    const scheduled: Array<{ id: number; fn: () => void; ms: number | undefined }> = [];
+    let nextId = 1;
+    const onChanged = vi.fn();
+    const poller = createCliAutoTitlePoller({
+      isEligible: () => true,
+      getCurrentTitle: () => undefined,
+      readTitle: async () => undefined,
+      onTitleChanged: onChanged,
+      retryDelaysMs: [10, 20],
+      setTimer: (fn, ms) => {
+        const entry = { id: nextId++, fn, ms };
+        scheduled.push(entry);
+        return entry as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimer: () => {},
+    });
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+    };
+
+    poller.trigger();
+    await flushMicrotasks();
+    expect(scheduled).toHaveLength(1);
+    expect(scheduled[0].ms).toBe(10);
+
+    scheduled[0].fn();
+    await flushMicrotasks();
+    expect(scheduled).toHaveLength(2);
+    expect(scheduled[1].ms).toBe(20);
+
+    scheduled[1].fn();
+    await flushMicrotasks();
+    // Both retries exhausted: no third timer and no title callback.
+    expect(scheduled).toHaveLength(2);
+    expect(onChanged).not.toHaveBeenCalled();
+
+    poller.dispose();
+  });
 });
