@@ -431,6 +431,39 @@ describe('triggerSessionTurn rootMessageId target', () => {
     expect(ds.session.replyTargets).toBeUndefined();
   });
 
+  it.each(['pi', 'traex', 'grok'] as const)('queues a dashboard correction in %s and keeps the directive outside the prompt', async (cliId) => {
+    const owner = 'ou_fixture_owner';
+    registerBot(parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: APP, larkAppSecret: 'fixture', cliId, workingDir: '/tmp',
+      allowedUsers: [owner], ownerOpenId: owner,
+    }]))[0]!);
+    mockGetBot.mockReturnValue(undefined);
+    vi.mocked(resolveSender).mockResolvedValueOnce({ openId: owner, type: 'user' });
+    const send = vi.fn();
+    const ds = existingDs({ worker: { send } as any });
+    ds.session.cliId = cliId;
+    const request = ownerRequest();
+    request.source = { type: 'ui', connectorId: 'duty-sessions' };
+    request.instruction = '@steer\nUse the new reproduction steps.';
+    request.presentation = { topicMessage: null, thinking: 'hidden' };
+    request.options = { waitForFinalOutput: true, timeoutMs: 1500 };
+    const turnId = 'trg_duty_history_fixture';
+    const result = triggerSessionTurn(request, {
+      larkAppId: APP, activeSessions: new Map([[sessionKey(ROOT, APP), ds]]),
+    }, { stableTurnId: turnId, operatorCorrection: true, persistInputHistory: false });
+
+    await vi.waitFor(() => expect(send).toHaveBeenCalledOnce(), { timeout: 1000 });
+    ds.pendingWaitPromises!.get(turnId)!.resolve('private answer');
+    await expect(result).resolves.toMatchObject({ ok: true, output: { content: 'private answer' } });
+    const payload = send.mock.calls[0]![0] as PendingCliInput;
+    expect(payload).toMatchObject({ turnId, queueAfterActiveTurn: true });
+    expect(payload.codexAppSteerable).toBeUndefined();
+    expect(payload.content).toContain('Use the operator’s correction below to continue the same task.');
+    expect(payload.content).toContain('Use the new reproduction steps.');
+    expect(payload.content).not.toContain('@steer');
+    expect(mockReplyMessage).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['claude-code', 'thread', true],
     ['codex', 'chat', false],

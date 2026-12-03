@@ -141,6 +141,8 @@ type SessionRow = Record<string, any> & {
   cliId?: string;
   chatType?: string;
   chatId?: string;
+  backendType?: string;
+  privateGuidanceAllowed?: boolean;
 };
 
 type FiltersState = SessionRowFilters;

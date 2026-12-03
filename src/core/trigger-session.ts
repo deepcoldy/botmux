@@ -1,3 +1,4 @@
+import { parseBotSteerDirective } from './bot-steer-directive.js';
 import { isHistoryInput } from '../utils/duty-steering.js';
 import { isDutyTurn, privateHistoryDeliveryContext } from '../utils/duty-turn.js';
 import { realpathSync } from 'node:fs';
@@ -88,6 +89,7 @@ export interface TriggerSessionInternalOptions {
   /** Text entered by the authenticated operator, delivered as native user input. */
   operatorMessage?: string;
   operatorAttachments?: LarkAttachment[];
+  operatorCorrection?: true;
   /** Reject a host-only event before reserving its at-most-once turn lease. */
   validateBeforeClaim?: () => void;
   /** Final synchronous host-side policy fence for internal metadata events.
@@ -1281,11 +1283,19 @@ async function dispatchSessionTurn(
   }
 
   const dryRun = !!req.options?.dryRun;
-  const privateHistoryContext = ownerActor && isDutyTurn(triggerId)
-    ? '<botmux_http_response_mode>' + privateHistoryDeliveryContext(triggerId) + '</botmux_http_response_mode>'
+  const privateHistory = ownerActor && isDutyTurn(triggerId);
+  // Only the authenticated dashboard marks a private turn as a queued
+  // correction. The directive is for Botmux and never part of the prompt.
+  const operatorCorrection = privateHistory && req.instruction && internal?.operatorCorrection === true
+    ? parseBotSteerDirective(req.instruction) : undefined;
+  const operatorInstruction = operatorCorrection?.requested ? operatorCorrection.content : req.instruction;
+  const correctionContext = operatorCorrection?.requested
+    ? '\nUse the operator’s correction below to continue the same task. Apply it to the work already done.' : '';
+  const privateHistoryContext = privateHistory
+    ? '<botmux_http_response_mode>' + privateHistoryDeliveryContext(triggerId) + correctionContext + '</botmux_http_response_mode>'
     : '';
   const promptForSession = (target?: DaemonSession) => {
-    if (privateHistoryContext) return privateHistoryContext + '\n\n' + req.instruction;
+    if (privateHistoryContext) return privateHistoryContext + '\n\n' + operatorInstruction;
     if (hostInstructionOnly) return req.instruction!;
     if (!deps.verifiedUserWebhook && zeroPromptInjectionForBot(larkAppId, undefined, target && sessionPromptInjection(target))) {
       return buildZeroInjectionTriggerPrompt(req);
@@ -1296,7 +1306,7 @@ async function dispatchSessionTurn(
   const topicMessage = buildExternalEventTopicMessage(req, larkAppId);
   const hasExplicitTopicMessage = typeof req.presentation?.topicMessage === 'string'
     && req.presentation.topicMessage.trim().length > 0;
-  const codexAppText = internal?.operatorMessage ?? (privateHistoryContext ? req.instruction! : hostInstructionOnly ? prompt : buildExternalEventVisibleText(req, larkAppId));
+  const codexAppText = internal?.operatorMessage ?? (privateHistoryContext ? operatorInstruction! : hostInstructionOnly ? prompt : buildExternalEventVisibleText(req, larkAppId));
   const {
     application: codexAppApplicationContext,
     message: codexAppMessageContext,

@@ -1,6 +1,35 @@
-export function supportsPrivateGuidance(session: { cliId?: string; chatType?: string; chatId?: string }): boolean {
+import { resolveSandboxMode } from '../adapters/cli/sandbox-mode.js';
+import type { Session } from '../types.js';
+import { isRemoteBackendId } from '../core/remote-cli-ids.js';
+import { supportsTranscriptReplyDeliveryForBot, type ZeroPromptSandboxValue } from '../core/zero-prompt-support.js';
+
+const guidanceTranscriptCliIds: ReadonlySet<string> = new Set(['claude-code', 'codex', 'pi', 'traex', 'grok']);
+
+export function supportsPrivateGuidance(session: {
+  cliId?: string;
+  chatType?: string;
+  chatId?: string;
+  backendType?: string;
+  sandbox?: ZeroPromptSandboxValue;
+  privateGuidanceAllowed?: boolean;
+}): boolean {
+  if (session.privateGuidanceAllowed !== undefined) return session.privateGuidanceAllowed;
   return session.chatType !== 'p2p' && session.chatId?.startsWith('oc_') === true
-    && (session.cliId === 'codex-app' || session.cliId === 'codex' || session.cliId === 'claude-code');
+    && !(session.backendType && isRemoteBackendId(session.backendType))
+    && (session.cliId === 'codex-app'
+      || (!!session.cliId && guidanceTranscriptCliIds.has(session.cliId) && supportsTranscriptReplyDeliveryForBot(session.cliId, session)));
+}
+
+export function supportsSessionPrivateGuidance(session: Session, bot: { sandbox?: unknown; readIsolation?: boolean }): boolean {
+  if (!session.larkAppId || session.adoptedFrom || session.messageListenerRun || session.vcMeetingReceiver
+    || session.workflowNode || session.principalLane) return false;
+  const sandbox = resolveSandboxMode({
+    configSandbox: session.sandbox ?? bot.sandbox,
+    readIsolation: session.sandbox === undefined ? bot.readIsolation : undefined,
+    envValue: process.env.BOTMUX_SANDBOX,
+  });
+  const { cliId, chatType, chatId, backendType } = session;
+  return supportsPrivateGuidance({ cliId, chatType, chatId, backendType, sandbox });
 }
 
 export const dutyHistoryTurnPrefix = 'trg_duty_history_';

@@ -6,7 +6,9 @@ import { dirname } from 'node:path';
 import { getBot, getBotBrand } from '../bot-registry.js';
 import { stripBotmuxEnvelopeBlocks } from '../utils/prompt-display-strip.js';
 import { config } from '../config.js';
+import { withBotSteerDirective } from '../core/bot-steer-directive.js';
 import { isNativeTopicId } from '../core/native-topic-id.js';
+import { botInjectedEnv } from '../core/env-policy.js';
 import { botOneShotEnv } from '../core/session-env-resolve.js';
 import { privateReplyEnabled } from '../core/private-reply.js';
 import { resolveSessionReplyTarget } from '../core/reply-target.js';
@@ -21,17 +23,22 @@ import { computeCodexAppSteerable } from '../utils/codex-app-steerable.js';
 import { readPrivateGuidanceMessages } from './codex-app-threads.js';
 import { drainTranscript, extractAssistantText, extractTurnStartText, isMeaningfulUserEvent, pickAssistantTextEvents } from './claude-transcript.js';
 import { codexSessionsRootFromRolloutPath, drainCodexRollout } from './codex-transcript.js';
-import { dutyHistoryTurnPrefix, dutyPublishTurnPrefix, dutyTurnTimeoutMs, supportsPrivateGuidance } from '../utils/duty-turn.js';
+import { dutyHistoryTurnPrefix, dutyPublishTurnPrefix, dutyTurnTimeoutMs, supportsSessionPrivateGuidance } from '../utils/duty-turn.js';
+import { drainGrokUpdates } from './grok-transcript.js';
+import { drainPiTranscript, resetPiPendingTurnState } from './pi-transcript.js';
+import { resolveTraexChildHome } from './traex-paths.js';
+import { readTraexRolloutEvents } from './traex-transcript.js';
 import { privateGuidance, type GuidanceMessage } from './private-guidance.js';
 import { hostRequiresCredentialIsolation } from './session-group-title.js';
 import { updateSession } from './session-store.js';
 import { resolveSessionTranscriptPath } from './transcript-resolver.js';
 
 export async function handlePrivateGuidance(session: Session, body: unknown, operatorUnionId?: string) {
-  if (!session.larkAppId || !supportsPrivateGuidance(session)) {
-    throw new Error('请选择飞书群里的 Codex App、Codex CLI 或 Claude Code 会话');
-  }
   const app = session.larkAppId;
+  const bot = app ? getBot(app).config : undefined;
+  if (!app || !bot || !supportsSessionPrivateGuidance(session, bot)) {
+    throw new Error('此飞书群会话无法在后台接收本轮答复。');
+  }
   if (operatorUnionId) {
     const operators = await Promise.all(resolveDashboardAdminOpenIds(app).map(id => resolveUserUnionId(app, id)));
     if (!operators.some(operator => operator.unionId === operatorUnionId)) throw new Error('仅本机器人的值班人员可以纠偏');
@@ -47,7 +54,7 @@ export async function handlePrivateGuidance(session: Session, body: unknown, ope
   const native = session.cliId === 'codex-app';
   const ds = findActiveBySessionId(session.sessionId);
   if (request?.op === 'guide') {
-    if (!native || !ds || typeof request.target !== 'string' || getBot(app).config.groupSerialInput?.[session.chatId]
+    if (!native || !ds || typeof request.target !== 'string' || bot.groupSerialInput?.[session.chatId]
       || await guideCodexAppQueue(ds, request.target) !== 'delivered') {
       throw new Error('轮次或队列已更新，请刷新后再引导。');
     }
@@ -72,7 +79,7 @@ export async function handlePrivateGuidance(session: Session, body: unknown, ope
   if (target) {
     const ledger = ds?.session.codexAppDispatchLedger ?? [];
     const root = ledger.find(entry => entry.turnId === target.replyTurnId);
-    const guide = getBot(app).config.groupSerialInput?.[session.chatId] ? undefined : guidanceQueueSnapshot(target, ledger);
+    const guide = bot.groupSerialInput?.[session.chatId] ? undefined : guidanceQueueSnapshot(target, ledger);
     view.active = { question: root?.codexAppInput?.text || session.title || '当前会话',
       ...guide };
   } else if (!native && ds?.lastScreenStatus && ['starting', 'working', 'analyzing', 'stalled'].includes(ds.lastScreenStatus)) {
@@ -112,20 +119,23 @@ async function dispatchOperatorInput(session: Session, text: string, mode: 'draf
     messageListener: !!ds.session.messageListenerRun, vcMeetingReceiver: !!ds.session.vcMeetingReceiver,
     vcMeetingImTurnOrigin: false, crossChatFollowUp: false,
   });
+  const instruction = history ? text : ['值班人员在后台纠正当前任务。请直接按补充继续排查，保留纠正后的上下文。',
+    '此次交流只在后台展示。返回 JSON 对象，answer 是给值班人员的答复，draft 是供其确认的用户答复。公开草稿只写可以告诉提问人的内容。',
+    ...(native ? [] : [text]),
+  ].join('\n');
   let replyTarget: FrozenSessionReplyTarget | undefined;
   const result = await triggerSessionTurn({
     source: { type: 'ui', connectorId: 'duty-sessions', requestId: id },
     target: { kind: 'turn', botId: ds.larkAppId, sessionId: session.sessionId },
     envelope: { format: 'text', sourceName: '值班人员', trusted: false, ...(history ? {} : { rawText: text }) },
     ...(history || !native ? { actor: 'owner' as const } : {}),
-    instruction: history ? text : ['值班人员在后台纠正当前任务。请直接按补充继续排查，保留纠正后的上下文。',
-      '此次交流只在后台展示。返回 JSON 对象，answer 是给值班人员的答复，draft 是供其确认的用户答复。公开草稿只写可以告诉提问人的内容。',
-      ...(native ? [] : [text]),
-    ].join('\n'),
+    instruction: native ? instruction : withBotSteerDirective(instruction),
     presentation: { topicMessage: null, thinking: 'hidden' },
     options: { steer: !history && steer, waitForFinalOutput: true, timeoutMs: dutyTurnTimeoutMs },
   }, { larkAppId: ds.larkAppId, activeSessions }, {
-    operatorAttachments: attachments, stableTurnId: id, operatorMessage: history ? undefined : text, persistInputHistory: false,
+    operatorAttachments: attachments, stableTurnId: id,
+    operatorMessage: history ? undefined : text, operatorCorrection: native ? undefined : true,
+    persistInputHistory: false,
     validateBeforeDispatch: () => {
       if (history) replyTarget = resolveSessionReplyTarget(ds, id);
       if (!ds.session.dutyPrivateTranscript) {
@@ -153,21 +163,21 @@ export async function correctOriginalSession(session: Session, text: string) {
 async function readGuidanceConversation(session: Session): Promise<GuidanceMessage[]> {
   if (session.cliId === 'codex-app') return readPrivateGuidanceMessages(guidanceThread(session));
 
+  const init = session.cliId === 'traex' ? findActiveBySessionId(session.sessionId)?.initConfig : undefined;
+  const traeHome = init && resolveTraexChildHome({
+    baseEnv: process.env, envPolicy: init.envPolicy, envUnset: init.envUnset,
+    perBotEnv: botInjectedEnv(init.env, init.envPolicy, init.protectedMcpPolicy),
+  });
   const transcript = resolveSessionTranscriptPath({
     cliId: session.cliId, sessionId: session.sessionId, cliSessionId: session.cliSessionId,
-    cwd: session.workingDir, larkAppId: session.larkAppId, fresh: true,
+    cwd: session.workingDir, larkAppId: session.larkAppId, fresh: true, traeHome,
   });
   if (!transcript) return [];
 
   const { path } = transcript;
   const offset = Math.max(0, statSync(path).size - 512 * 1024);
   const messages: GuidanceMessage[] = [];
-  if (transcript.kind === 'codex') {
-    for (const event of drainCodexRollout(path, offset).events) {
-      if (event.kind === 'user') messages.push({ role: 'user', text: event.text ?? '' });
-      if (event.kind === 'assistant_final') messages.push({ role: 'assistant', text: event.text ?? '' });
-    }
-  } else if (transcript.kind === 'claude') {
+  if (transcript.kind === 'claude') {
     const { events } = drainTranscript(path, offset);
     const assistant = new Set(pickAssistantTextEvents(events));
     for (const event of events) {
@@ -176,10 +186,28 @@ async function readGuidanceConversation(session: Session): Promise<GuidanceMessa
         messages.push({ role: 'user', text: extractTurnStartText(event) });
       }
     }
+  } else {
+    const events = transcript.kind === 'codex' ? drainCodexRollout(path, offset).events
+      : transcript.kind === 'traex' ? readTraexRolloutEvents(path, offset)
+      : transcript.kind === 'grok' ? drainGrokUpdates(path, offset).events
+      : transcript.kind === 'pi' ? readPiGuidanceEvents(path, offset) : [];
+    for (const event of events) {
+      if (event.kind === 'user') messages.push({ role: 'user', text: event.text ?? '' });
+      if (event.kind === 'assistant_final') messages.push({ role: 'assistant', text: event.text ?? '' });
+    }
   }
   return messages.map(({ role, text }) => ({
     role, text: (role === 'user' ? stripBotmuxEnvelopeBlocks(text) : text).trim().slice(0, 4000),
   })).filter(message => message.text).slice(-12);
+}
+
+function readPiGuidanceEvents(path: string, offset: number) {
+  resetPiPendingTurnState(path);
+  try {
+    return drainPiTranscript(path, offset).events;
+  } finally {
+    resetPiPendingTurnState(path);
+  }
 }
 
 function guidanceThread(session: Session) {

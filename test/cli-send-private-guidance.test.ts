@@ -11,7 +11,7 @@ const fixture = fileURLToPath(new URL('./fixtures/send-reply-card-capture.ts', i
 const appId = 'cli_test';
 const sessionId = 'private_guidance';
 
-it.each(['claude-code', 'codex', 'codex-app'] as const)('permits only an authorized auxiliary send to the frozen %s origin', (cliId) => {
+it.each(['claude-code', 'codex', 'codex-app', 'pi', 'traex', 'grok'] as const)('permits only an authorized auxiliary send to the frozen %s origin', (cliId) => {
   const root = mkdtempSync(join(tmpdir(), 'botmux-guidance-send-'));
   try {
     const dataDir = join(root, 'data');

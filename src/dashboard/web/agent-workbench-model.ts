@@ -49,6 +49,8 @@ export interface WorkbenchSessionRow {
   lastMessageAt?: number;
   closedAt?: number;
   chatId?: string;
+  backendType?: string;
+  privateGuidanceAllowed?: boolean;
   chatType?: 'group' | 'p2p';
   chatDisplayName?: string;
   scope?: 'thread' | 'chat';

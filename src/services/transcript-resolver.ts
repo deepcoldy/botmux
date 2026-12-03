@@ -14,7 +14,7 @@ import { cocoEventsPathForSession } from './coco-transcript.js';
 import { findCursorTranscriptByChatId } from './cursor-transcript.js';
 import { resolveAntigravityTranscriptPath } from './antigravity-transcript.js';
 import { findTraexRolloutBySessionId, findTraexSessionIdByBotmuxSessionId } from './traex-transcript.js';
-import { findPiTranscriptBySessionId } from './pi-transcript.js';
+import { findPiTranscriptBySessionId, piPreviousTranscriptDir } from './pi-transcript.js';
 import { findGrokUpdatesBySessionId } from './grok-transcript.js';
 import { findKimiWireBySessionId, findKimiWireForBotmuxSession, kimiSessionIndexStamp } from './kimi-transcript.js';
 import { isKimiSessionId } from '../adapters/cli/kimi-session.js';
@@ -65,6 +65,8 @@ export interface TranscriptPathQuery {
   sessionId: string;
   cliSessionId?: string;
   cwd?: string;
+  /** Host-side TraeX profile for the selected worker, when it differs from the daemon. */
+  traeHome?: string;
   /** Owning bot's Lark app id. Enables the BOT_HOME fallback for sandboxed
    *  (CLI-data-redirected) bots whose transcripts live under
    *  `<botmuxHome>/bots/<appId>/claude` instead of the global data dir. */
@@ -588,12 +590,13 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
       return path ? { path, kind: 'cursor' } : null;
     }
     case 'traex': {
-      const path = cachedTranscriptPathLookup(`traex:${q.sessionId}:${q.cliSessionId ?? ''}`, null, () => {
+      const path = cachedTranscriptPathLookup(`traex:${q.sessionId}:${q.cliSessionId ?? ''}:${q.traeHome ?? ''}`, null, () => {
         const mappedSid = q.cliSessionId
           ? undefined
           : findTraexSessionIdByBotmuxSessionId(q.sessionId);
         const traexSid = q.cliSessionId || mappedSid || q.sessionId;
-        return foundWrap(findTraexRolloutBySessionId(traexSid), v);
+        const rollout = findTraexRolloutBySessionId(traexSid, q.traeHome && v(q.traeHome));
+        return q.traeHome ? rollout ?? null : foundWrap(rollout, v);
       }, { retryMiss: q.fresh, refreshHit: q.fresh });
       return path ? { path, kind: 'traex' } : null;
     }
@@ -633,7 +636,9 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
       return path ? { path, kind: 'kimi' } : null;
     }
     case 'pi': {
-      const path = cachedTranscriptPathLookup(`pi:${sid}:${q.cwd ?? ''}`, null, () => foundWrap(findPiTranscriptBySessionId(sid, q.cwd), v), { retryMiss: q.fresh });
+      const nativeDir = piPreviousTranscriptDir(config.session.dataDir, q.sessionId);
+      const path = cachedTranscriptPathLookup(`pi:${sid}:${q.cwd ?? ''}:${nativeDir ?? ''}`, null,
+        () => foundWrap(findPiTranscriptBySessionId(sid, q.cwd, undefined, nativeDir), v), { retryMiss: q.fresh });
       return path ? { path, kind: 'pi' } : null;
     }
     case 'antigravity': {

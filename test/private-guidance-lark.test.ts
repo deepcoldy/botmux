@@ -104,7 +104,7 @@ it('uses the runner queue snapshot for the arrow without creating another assist
 });
 
 
-it.each(['claude-code', 'codex'] as const)('keeps %s guidance on the original session without live steer', async cliId => {
+it.each(['claude-code', 'codex', 'pi', 'traex', 'grok'] as const)('queues the private @steer correction for %s on its original session', async cliId => {
   const session = { sessionId: randomUUID(), larkAppId: 'app', cliId, chatType: 'group',
     chatId: 'oc_group', scope: 'chat', cliSessionId: randomUUID() } as Session;
   live.set(session.sessionId, {
@@ -127,8 +127,23 @@ it.each(['claude-code', 'codex'] as const)('keeps %s guidance on the original se
   const [request, , internal] = dispatch.mock.lastCall!;
   expect(request).toMatchObject({
     actor: 'owner', target: { sessionId: session.sessionId },
+    instruction: '@steer\nsend the release note',
     presentation: { topicMessage: null, thinking: 'hidden' },
     options: { steer: false, waitForFinalOutput: true },
   });
+  expect(internal.operatorCorrection).toBe(true);
   expect(hasDutyPublishPermission(internal.stableTurnId)).toBe(true);
+});
+
+
+it.each([
+  { cliId: 'pi', sandbox: 'scratch' },
+  { cliId: 'grok', sandbox: 'scratch' },
+  { cliId: 'traex', backendType: 'remote-runner' },
+])('rejects a session where the private answer channel is unavailable (%o)', async (mode) => {
+  const session = { sessionId: randomUUID(), larkAppId: 'app', chatType: 'group',
+    chatId: 'oc_group', ...mode } as Session;
+  const calls = dispatch.mock.calls.length;
+  await expect(handlePrivateGuidance(session, { op: 'open' })).rejects.toThrow('后台接收本轮答复');
+  expect(dispatch.mock.calls).toHaveLength(calls);
 });
