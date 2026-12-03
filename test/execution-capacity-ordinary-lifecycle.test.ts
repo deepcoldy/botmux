@@ -27,6 +27,15 @@ vi.mock('../src/core/persistent-backend.js', async original => ({
   ...await original<typeof import('../src/core/persistent-backend.js')>(),
   probePersistentBackendTarget: (...args: unknown[]) => external.probe(...args),
 }));
+// Keep the real config read + admission evaluation, but make its host probe
+// deterministic: CI may hide MemAvailable/cgroup data, which otherwise turns the
+// callback-refusal case into a host-dependent fail-open.
+vi.mock('../src/core/worker-budget.js', async original => {
+  const actual = await original<typeof import('../src/core/worker-budget.js')>();
+  return { ...actual, checkWorkerAdmission: (config: Parameters<typeof actual.checkWorkerAdmission>[0]) =>
+    actual.checkWorkerAdmission(config, { totalMemoryBytes: 1024,
+      readFile: (path: string) => path.endsWith('/meminfo') ? 'MemAvailable: 1 kB\n' : 'full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n' }) };
+});
 import { registerBot } from '../src/bot-registry.js';
 import { readGlobalConfig, invalidateGlobalConfigCache } from '../src/global-config.js';
 import { logger } from '../src/utils/logger.js';
