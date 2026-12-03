@@ -31,9 +31,26 @@ interface CardRecord {
   threadIds?: Record<string, string>;
   updatedAt?: string;
   lastDigest?: string;
+  /** Last time a card was actually POSTed/PATCHed successfully. The liveness
+   *  verify and stale-transition clocks read this, NOT `updatedAt`, which is
+   *  also bumped by record-only writes (e.g. an equal-value requirement object
+   *  rebuilt by the IPC layer on every CLI refresh). */
+  lastRenderedAt?: string;
   /** Last successful replacement of a card known to be gone. Persisted so a
    *  daemon restart cannot bypass the per-orchestrator repost cooldown. */
   lastRepostAt?: string;
+}
+
+/** Requirement is a flat {id?, url?} value rebuilt as a fresh object on every
+ *  IPC/CLI call; identity comparison would treat equal values as a change and
+ *  trigger a record write (and an `updatedAt` bump) on every refresh. */
+function sameTaskTreeRequirement(
+  a: TaskTreeRequirement | undefined,
+  b: TaskTreeRequirement | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (a.id ?? '') === (b.id ?? '') && (a.url ?? '') === (b.url ?? '');
 }
 
 export interface TaskTreeOrchestrator {
@@ -118,6 +135,9 @@ export function createDispatchTaskTreeCards(deps: DispatchTaskTreeCardDeps) {
     const record = (readJsonObject(cardsPath)[orch.sessionId] ?? {}) as CardRecord;
     const requirement = opts.requirement && (opts.requirement.id || opts.requirement.url)
       ? opts.requirement : record.requirement;
+    // Value comparison: the IPC/CLI layer rebuilds the requirement object on
+    // every call, so identity comparison would flag equal values as a change.
+    const requirementChanged = !sameTaskTreeRequirement(requirement, record.requirement);
     const registry = readJsonObject(registryPath) as DispatchRegistry;
     const threadIds = { ...(record.threadIds ?? {}) };
     let threadsChanged = false;
@@ -157,7 +177,9 @@ export function createDispatchTaskTreeCards(deps: DispatchTaskTreeCardDeps) {
     }));
     let messageId = record.larkAppId === orch.larkAppId ? record.messageId : undefined;
     const hadCard = Boolean(messageId);
-    const lastRenderedMs = Date.parse(record.updatedAt ?? '');
+    // Render clock: only a successful POST/PATCH advances `lastRenderedAt`.
+    // Fall back to `updatedAt` for records written before this field existed.
+    const lastRenderedMs = Date.parse(record.lastRenderedAt ?? record.updatedAt ?? '');
     // Time-derived stale text needs one update at the transition, even when the
     // tree itself is unchanged. The last successful render tells us it was not
     // stale then; subsequent identical refreshes remain digest-suppressed.
@@ -197,14 +219,15 @@ export function createDispatchTaskTreeCards(deps: DispatchTaskTreeCardDeps) {
       posted = true;
       if (cardGone) lastRepostAt.set(orch.sessionId, nowMs);
     }
-    if (posted || updated || threadsChanged || requirement !== record.requirement) {
+    if (posted || updated || threadsChanged || requirementChanged) {
+      const renderedAt = new Date(nowMs).toISOString();
       const patch = {
         ...(messageId ? { messageId, larkAppId: orch.larkAppId } : {}),
         ...(requirement ? { requirement } : {}),
-        ...((posted || updated) && messageId ? { lastDigest: digest } : {}),
-        ...(posted && cardGone ? { lastRepostAt: new Date(nowMs).toISOString() } : {}),
+        ...((posted || updated) && messageId ? { lastDigest: digest, lastRenderedAt: renderedAt } : {}),
+        ...(posted && cardGone ? { lastRepostAt: renderedAt } : {}),
         threadIds,
-        updatedAt: new Date(nowMs).toISOString(),
+        updatedAt: renderedAt,
       };
       // Losing a just-posted card id means the next refresh posts another card.
       await writeRecord(orch.sessionId, patch).catch(async (error) => {

@@ -131,6 +131,42 @@ describe('task-tree card service', () => {
     expect(s.posts).toEqual(['om_card_1', 'om_card_2', 'om_card_3']);
   });
 
+  it('does not let equal-value requirement objects reset the bounded verify clock', async () => {
+    // Review P2 regression: the IPC/CLI layer rebuilds the requirement object
+    // on every `botmux dispatch tree --task-id/--task-url` call. An identity
+    // comparison treated equal values as a change, bumped the record render
+    // clock on a refresh that rendered nothing, and postponed the 10-minute
+    // liveness PATCH forever — a withdrawn card was never rediscovered.
+    const s = setup();
+    const cards = createDispatchTaskTreeCards(s.deps);
+    const requirement = () => ({ id: 'R-1', url: 'https://example.com/r' }); // fresh identity, equal values
+    await cards.refresh(ORCH, { requirement: requirement() });
+    expect(s.posts).toEqual(['om_card_1']);
+    s.markGone('om_card_1');
+
+    // One equal-requirement refresh per minute; tree content/digest stays fixed.
+    for (let minute = 1; minute <= 9; minute += 1) {
+      s.advance(60_000);
+      await cards.refresh(ORCH, { requirement: requirement() });
+    }
+    // Before the 10-minute render clock elapses, no verify PATCH or repost.
+    expect(s.posts).toEqual(['om_card_1']);
+    expect(s.updates).toEqual([]);
+
+    // At t0+10m the bounded verify (measured from the last REAL render) fires,
+    // hits the gone card, and reposts exactly once.
+    s.advance(60_000);
+    await cards.refresh(ORCH, { requirement: requirement() });
+    expect(s.posts).toEqual(['om_card_1', 'om_card_2']);
+
+    // Further equal refreshes must not reset the new render clock or repost again.
+    for (let minute = 11; minute <= 12; minute += 1) {
+      s.advance(60_000);
+      await cards.refresh(ORCH, { requirement: requirement() });
+    }
+    expect(s.posts).toEqual(['om_card_1', 'om_card_2']);
+  });
+
   it('persists the content digest across service instances and patches only changed content', async () => {
     const s = setup();
     await createDispatchTaskTreeCards(s.deps).refresh(ORCH);
