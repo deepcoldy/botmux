@@ -105,6 +105,54 @@ describe('Oncall card field mapping', () => {
     const fields = botmuxOncallFields([{ ...choice(), validations: [] }])!;
     expect(JSON.parse(serializeBotmuxOncallForm(fields))).toEqual({ category: { name: 'category', type: 'radio' } });
   });
+  it('maps static helper.tooltip and helper.help onto the card without falling back to native sidebar', () => {
+    const workflow = [
+      {
+        ...text('biz_id1', 'input'),
+        base: { ...text('biz_id1', 'input').base, label: '流程节点名称' },
+        custom: { valueTrigger: 'onChange' },
+        helper: {
+          tooltip: { sourceType: 'value', value: '请提供任务节点完整名称，*示例*：<路径>' },
+          help: { sourceType: 'value', value: '' },
+        },
+      },
+      {
+        ...choice('select'),
+        helper: {
+          tooltip: { sourceType: 'value', value: '按实际业务线选择' },
+          help: { sourceType: 'value', value: '按实际业务线选择' },
+        },
+      },
+      {
+        ...text('nullable_default', 'input'),
+        base: { ...text('nullable_default', 'input').base, defaultValue: { sourceType: 'value', value: null } },
+        helper: { tooltip: { sourceType: 'value', value: '提示1' }, help: { sourceType: 'value', value: '提示2' } },
+      },
+    ];
+    let reason: string | undefined;
+    const fields = botmuxOncallFields(workflow, detail => { reason = detail; });
+    expect(reason).toBeUndefined();
+    expect(fields).toBeDefined();
+    expect(fields![0].help).toBe('请提供任务节点完整名称，*示例*：<路径>');
+    expect(fields![1].help).toBe('按实际业务线选择');
+    expect(fields![2].help).toBe('提示1\n提示2');
+    const card = JSON.parse(buildOncallFormCard(draft(workflow)));
+    const form = card.body.elements.find((item: any) => item.tag === 'form');
+    const helpNotes = form.elements.filter((item: any) => item.tag === 'markdown' && item.text_size === 'notation');
+    expect(helpNotes).toHaveLength(3);
+    expect(helpNotes[0].content).toContain('&lt;路径&gt;');
+    expect(helpNotes[0].content).toContain('\\*示例\\*');
+    expect(helpNotes[1].content).toContain('按实际业务线选择');
+    expect(JSON.parse(serializeBotmuxOncallForm(fields!, {
+      oncall_field_0: '节点A',
+      oncall_field_1: oncallOptionValue(0),
+      oncall_field_2: '',
+    }))).toEqual({
+      biz_id1: { value: '节点A', name: 'biz_id1', type: 'input' },
+      category: { value: 'accounting', name: 'category', type: 'select' },
+      nullable_default: { value: '', name: 'nullable_default', type: 'input' },
+    });
+  });
   it.each([
     { ...text(), base: { ...text().base, type: 'imageUpload' } },
     { ...text(), validations: [{ type: 'regexp', value: '^A' }] },
@@ -114,6 +162,10 @@ describe('Oncall card field mapping', () => {
     { ...choice(), custom: { ...choice().custom, customOptions: [{ value: 'a', displayName: 'A', existCondition: 'other == 1' }] } },
     { ...choice(), custom: { ...choice().custom, customOptions: [{ value: 'a', displayName: 'A' }, { value: 'a', displayName: 'B' }] } },
     { ...text(), base: { ...text().base, required: false }, validations: [{ type: 'required' }] },
+    { ...text(), helper: { tooltip: { sourceType: 'expression', value: 'ctx.tip' } } },
+    { ...text(), helper: { help: { sourceType: 'value', value: '<a href="https://example.test">说明</a>' } } },
+    { ...text(), helper: { tooltip: { sourceType: 'value', value: '长'.repeat(501) } } },
+    { ...text(), helper: { extra: 'unsupported' } },
   ])('keeps the complete form native rather than dropping unsupported behavior: %j', field => {
     let reason: string | undefined;
     expect(botmuxOncallFields([text('supported'), field], detail => { reason = detail; })).toBeUndefined();

@@ -497,6 +497,7 @@ function recordNativeSubmissionAttempt(draft: OncallFormDraft, href: string, att
   if (duplicate?.sidebarLink) {
     // Old private drafts may carry the empty placeholder in the stored link.
     // Keep the issued capability when refreshing the prefill for this selection.
+    draft.nativeLinkIssued = true;
     duplicate.sidebarLink.href = href;
     return href;
   }
@@ -506,6 +507,7 @@ function recordNativeSubmissionAttempt(draft: OncallFormDraft, href: string, att
   const issued = { ...(duplicate ?? attempt), sidebarLink: { token, href, ...(hosted ? { hostedHref } : {}) },
     ...(hosted ? { hostedSourceLocation: oncallSidebarSource(new URL(attempt.sourceLocation)) } : {}) };
   // Persist the original selection and its capability before exposing the card.
+  draft.nativeLinkIssued = true;
   draft.nativeSubmission = { ...draft.nativeSubmission,
     attempts: duplicate ? attempts.map(item => item === duplicate ? issued : item) : [...attempts, issued] };
   return href;
@@ -737,6 +739,7 @@ export async function handleOncallFormAction(data: CardActionData, appId: string
         const request = store.getRequest(source);
         if (request && request.status !== 'failed') return { toast: { type: 'info', content: '建群请求已提交，请从原回答卡查看结果，勿重复创建' } };
         draft.closed = true;
+        draft.closedAtMs ??= Date.now();
         delete draft.nativeSubmission;
         persist();
         if (draft.visibility !== 'thread') await closeOncallForm(draft, 'cancelled');
@@ -875,6 +878,7 @@ export async function handleOncallFormAction(data: CardActionData, appId: string
           try {
             await creation;
             current.closed = true;
+            current.closedAtMs ??= Date.now();
             save();
             await refreshOncallSessionCard(source).catch(() => {});
             await forwardOncallConversation(source);
@@ -914,6 +918,7 @@ export async function handleOncallFormAction(data: CardActionData, appId: string
             }
             // A rejection while recall is in flight must permit reopening a new draft.
             current.closed = true;
+            current.closedAtMs ??= Date.now();
             save();
             const messageId = current.messageId;
             const withdrawal = (async () => {
@@ -1269,6 +1274,7 @@ async function closeRecoveredOncallForm(source: OncallGroupSource, owns: () => b
     if (draft.source.chatId !== source.chatId || draft.source.sessionId !== source.sessionId
       || draft.source.questionId !== current.questionId || draft.source.messageId !== current.sourceMessageId) throw new Error('恢复请求与分类表单不匹配');
     draft.closed = true;
+    draft.closedAtMs ??= Date.now();
     persist();
     await writeOncallFormDraft(draft, persist, owns);
   }, { allowClosed: true, allowExpired: true });
@@ -1335,7 +1341,12 @@ export async function reconcileNativeOncallSubmissions(appId: string, owns: () =
             retryAt = lookupStartedAt + ONCALL_RECOVERY_TICK_MS;
           }
           const secret = readOncallDeploymentEnv().ONCALL_SERVICE_SECRET?.trim() ?? '';
-          const candidates = await readNativeOncallResultCandidates(target, secret, eligibleAttempts, fetch, {
+          const earliestPreparedAtMs = Math.min(...eligibleAttempts.map(item => item.preparedAtMs));
+          const allowOriginOnlyChannelMatch = !forms.hasCompetingNativeDraft(
+            appId, draft.id, draft.targetFingerprint, eligibleAttempts[0]!.username, earliestPreparedAtMs,
+          );
+          const queryAttempts = eligibleAttempts.map(item => ({ ...item, allowOriginOnlyChannelMatch }));
+          const candidates = await readNativeOncallResultCandidates(target, secret, queryAttempts, fetch, {
             checkpoint: submission.scan,
             save: checkpoint => {
               assertCurrent(completionAttempt);
@@ -1367,6 +1378,7 @@ export async function reconcileNativeOncallSubmissions(appId: string, owns: () =
         // Adoption is atomic. If PATCH/withdraw fails, the next pass retires the
         // form from the existing request; it never creates or reclaims a ticket.
         draft.closed = true;
+        draft.closedAtMs ??= Date.now();
         delete submission.scan;
         persist();
         assertCurrent(completionAttempt);

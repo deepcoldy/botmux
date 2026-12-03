@@ -3,12 +3,15 @@ export interface OncallCardField {
   label: string;
   required: boolean;
   requiredMessage?: string;
+  /** Static guidance from Oncall's helper.tooltip / helper.help. */
+  help?: string;
   /** Missing on persisted single-line fields from older versions. */
   type?: 'input' | 'textArea' | 'radio' | 'select';
   options?: { value: string | number | boolean; label: string }[];
 }
 
 export const ONCALL_FIELD_LIMIT = 1000;
+const ONCALL_HELP_LIMIT = 500;
 
 function object(value: unknown, keys: string[]): Record<string, unknown> | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return;
@@ -43,7 +46,7 @@ export function botmuxOncallFields(workflow: unknown[] | undefined, onUnsupporte
       return fail(`使用了分类卡暂不支持的${names[String(type)] ?? '字段类型'}`);
     }
     if ([base.disabled, base.ignoreReadonly].some(value => value !== undefined && literal(value) !== false)
-      || (base.defaultValue !== undefined && ![undefined, ''].includes(literal(base.defaultValue) as undefined | string))) {
+      || (base.defaultValue !== undefined && ![undefined, null, ''].includes(literal(base.defaultValue) as undefined | null | string))) {
       return fail('含只读或预填配置');
     }
     const choice = type === 'radio' || type === 'select';
@@ -57,7 +60,22 @@ export function botmuxOncallFields(workflow: unknown[] | undefined, onUnsupporte
     if (field?.shown !== undefined && (!shown || (shown.exist !== undefined && literal(shown.exist) !== true)
       || (shown.untouchable !== undefined && literal(shown.untouchable) !== false))) return fail('含条件显隐');
     const helper = object(field?.helper, ['tooltip', 'help']);
-    if (field?.helper !== undefined && (!helper || Object.values(helper).some(value => literal(value) !== ''))) return fail('含附加帮助配置');
+    let help: string | undefined;
+    if (field?.helper !== undefined) {
+      if (!helper) return fail('含附加帮助配置');
+      const notes: string[] = [];
+      for (const raw of [helper.tooltip, helper.help]) {
+        if (raw === undefined) continue;
+        const value = literal(raw);
+        if (value === undefined || value === null || value === '') continue;
+        if (typeof value !== 'string') return fail('含动态帮助配置');
+        const text = value.trim();
+        if (!text) continue;
+        if ([...text].length > ONCALL_HELP_LIMIT || /<\/?[a-z][^>]*>/i.test(text)) return fail('含附加帮助配置');
+        if (!notes.includes(text)) notes.push(text);
+      }
+      if (notes.length) help = notes.join('\n');
+    }
     const validate = object(field?.validate, ['required']);
     if (field?.validate !== undefined && !validate) return fail('含未支持的校验规则');
     const required = [base.required, validate?.required].filter(value => value !== undefined).map(literal);
@@ -100,6 +118,7 @@ export function botmuxOncallFields(workflow: unknown[] | undefined, onUnsupporte
     keys.add(base.key);
     fields.push({ key: base.key, label: base.label, required: required.includes(true),
       ...(requiredMessage ? { requiredMessage } : {}),
+      ...(help ? { help } : {}),
       ...(type !== 'input' ? { type: type as OncallCardField['type'] } : {}), ...(options ? { options } : {}) });
   }
   return fields;

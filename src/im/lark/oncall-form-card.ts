@@ -41,19 +41,28 @@ export function buildOncallFormCard(draft: OncallFormDraft): string {
   const submission = fields.length ? [
     { tag: 'markdown', content: privateIntake ? '建群后按交接设置处理本次私聊。切换分类会清空未提交内容。' : '更改上方选项后，需要重新填写附加信息。', text_size: 'notation' },
     { tag: 'form', name: `botmux_oncall_custom_form_${draft.version}`, elements: [
-      ...fields.flatMap((field, index): Record<string, unknown>[] => field.type === 'radio' || field.type === 'select'
-        ? [
-          { tag: 'markdown', content: escapeLarkMd(field.label) + (field.required ? " <font color='red'>*</font>" : '') },
-          { tag: 'select_static', name: oncallFieldName(index), required: field.required, width: 'fill',
-            placeholder: plainText(field.requiredMessage ?? '请选择'), options: field.options!.map((option, optionIndex) => ({
-              text: plainText(option.label), value: oncallOptionValue(optionIndex),
-            })) },
-        ] : [{
-          tag: 'input', name: oncallFieldName(index), required: field.required, label: plainText(field.label), label_position: 'top',
-          max_length: ONCALL_FIELD_LIMIT,
-          ...(field.requiredMessage ? { placeholder: plainText(field.requiredMessage) } : {}),
-          ...(field.type === 'textArea' ? { input_type: 'multiline_text', rows: 3, auto_resize: true, max_rows: 8 } : {}),
-        }]),
+      ...fields.flatMap((field, index): Record<string, unknown>[] => {
+        const help = field.help
+          ? [{ tag: 'markdown', content: `<font color='grey'>${escapeLarkMd(field.help)}</font>`, text_size: 'notation' }]
+          : [];
+        return field.type === 'radio' || field.type === 'select'
+          ? [
+            { tag: 'markdown', content: escapeLarkMd(field.label) + (field.required ? " <font color='red'>*</font>" : '') },
+            ...help,
+            { tag: 'select_static', name: oncallFieldName(index), required: field.required, width: 'fill',
+              placeholder: plainText(field.requiredMessage ?? '请选择'), options: field.options!.map((option, optionIndex) => ({
+                text: plainText(option.label), value: oncallOptionValue(optionIndex),
+              })) },
+          ] : [
+            {
+              tag: 'input', name: oncallFieldName(index), required: field.required, label: plainText(field.label), label_position: 'top',
+              max_length: ONCALL_FIELD_LIMIT,
+              ...(field.requiredMessage ? { placeholder: plainText(field.requiredMessage) } : {}),
+              ...(field.type === 'textArea' ? { input_type: 'multiline_text', rows: 3, auto_resize: true, max_rows: 8 } : {}),
+            },
+            ...help,
+          ];
+      }),
       // Cancel has its own callback so only confirmation triggers native form validation.
       actionRow({ tag: 'button', name: 'botmux_oncall_submit', type: 'primary', text: confirmText,
         form_action_type: 'submit', behaviors: [{ type: 'callback', value: value('oncall_group_form_botmux_submit') }] },
