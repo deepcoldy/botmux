@@ -14,7 +14,7 @@ import type { ProviderId } from './providers/types.js';
 import { REPLY_FOOTER_KEYS } from '../../services/reply-footer.js';
 import { DEFAULT_LONG_TASK_REMINDER } from '../../services/long-task-reminder-policy.js';
 import { DEFAULT_SESSION_OWNER_REMINDER } from '../../core/session-owner-reminder-config.js';
-import { SESSION_TAG_DEFAULT_TIMEOUT_MS } from '../../services/session-tag-config.js';
+import { SESSION_TAG_DEFAULT_TIMEOUT_MS } from '../../services/session-tag-constants.js';
 
 /** Bot 配置页的分类 tab。放在这个轻量模块里：⌘K 索引（入口包）要按它生成条目，页面本身很重。 */
 export type BotDefaultsTab = 'common' | 'sessions' | 'security' | 'cards' | 'advanced';

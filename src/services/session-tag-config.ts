@@ -6,6 +6,11 @@
  * import 图会绕出循环。协议说明见 docs-site 的 bots-json 页 `sessionTag` 一节。
  */
 import { logger } from '../utils/logger.js';
+import { SESSION_TAG_MAX_TIMEOUT_MS } from './session-tag-constants.js';
+
+// 纯常量放在无 logger 依赖的 session-tag-constants.ts，供 Dashboard 浏览器包
+// 直接导入；这里重新导出，服务端既有 `from './session-tag-config.js'` 路径不变。
+export * from './session-tag-constants.js';
 
 export interface SessionTagConfig {
   /** Explicit opt-in. Missing or false keeps the feature completely off. */
@@ -17,16 +22,6 @@ export interface SessionTagConfig {
   /** 两条命令各自的超时；缺省 5000ms。 */
   timeoutMs?: number;
 }
-
-/** 一级下拉里「不选 / 清空」那一项的值；provider 的选项值不得与它相同（解析时已滤掉）。 */
-export const SESSION_TAG_CLEAR_VALUE = '__session_tag_clear__';
-export const SESSION_TAG_PICK_ACTION = 'session_tag_pick';
-export const SESSION_TAG_CHILD_ACTION = 'session_tag_child';
-export const SESSION_TAG_TOGGLE_ACTION = 'session_tag_toggle';
-
-export const SESSION_TAG_DEFAULT_TIMEOUT_MS = 5_000;
-/** 超时上限：options 命令卡在会话开头，等太久卡片就失去意义。 */
-export const SESSION_TAG_MAX_TIMEOUT_MS = 60_000;
 
 /** 两条命令都是非空字符串才启用；否则整块忽略并告警（不阻断 bot 启动）。 */
 export function normalizeSessionTagConfig(raw: unknown, botLabel = ''): SessionTagConfig | undefined {
