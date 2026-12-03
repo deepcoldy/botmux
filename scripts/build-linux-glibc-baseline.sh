@@ -11,10 +11,16 @@ set -eu
 target="${1:-}"
 out="${2:-}"
 version="${3:-}"
-[ -n "$target" ] && [ -n "$out" ] && [ -n "$version" ] || {
-  echo "usage: $0 bun-linux-{x64|arm64} <output> <version>" >&2
+usage() {
+  echo "usage: $0 bun-linux-{x64|arm64} <output> <version> [--experimental-code-splitting]" >&2
   exit 2
 }
+[ -n "$target" ] && [ -n "$out" ] && [ -n "$version" ] || usage
+case "$#:${4:-}" in
+  3:) code_splitting=0 ;;
+  4:--experimental-code-splitting) code_splitting=1 ;;
+  *) usage ;;
+esac
 
 case "$target" in
   bun-linux-x64)
@@ -52,6 +58,7 @@ docker run --rm \
   -v "$out_dir:/out" \
   -e BUILD_TARGET="$target" \
   -e BUILD_VERSION="$version" \
+  -e CODE_SPLITTING="$code_splitting" \
   -e OUTPUT_NAME="$out_name" \
   -e NODE_ARCH="$node_arch" \
   -e EXPECTED_UNAME="$expected_uname" \
@@ -120,7 +127,11 @@ docker run --rm \
     echo "node-pty glibc floor OK: highest required symbol is $highest"
 
     mkdir -p dist-bin
-    bun scripts/build-bun-binary.mjs --target "$BUILD_TARGET" --out "dist-bin/$OUTPUT_NAME"
+    set -- --target "$BUILD_TARGET" --out "dist-bin/$OUTPUT_NAME"
+    if [ "$CODE_SPLITTING" = 1 ]; then
+      set -- "$@" --experimental-code-splitting
+    fi
+    bun scripts/build-bun-binary.mjs "$@"
     node scripts/smoke-bun-binary.mjs "dist-bin/$OUTPUT_NAME"
     cp "dist-bin/$OUTPUT_NAME" "/out/$OUTPUT_NAME"
     chown "$HOST_UID:$HOST_GID" "/out/$OUTPUT_NAME" 2>/dev/null || true
