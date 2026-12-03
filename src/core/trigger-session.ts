@@ -622,71 +622,69 @@ export async function reconcileIdempotencyLeasesOnBoot(
     }
     asyncTriggerStore.recordFailedStrict(rec.sessionId, rec.triggerId, now, ownerLarkAppId, 'dispatch_unknown');
   };
-  // Turn leases that prove another turn used (or may still use) the session and
-  // therefore keep a failed FRESH session out of quarantine at boot. An
-  // OLD-BOOT `reserved` turn lease is the exception: the sweep below treats it
-  // as provably pre-dispatch (the reserved→attempting barrier was never
-  // crossed) and CAS-removes it in the same pass. Counting it here would spare
-  // a failed session that no live turn owns (review finding on #4415).
-  // Current-boot leases are skipped by the loop but still protect (this boot
-  // may be dispatching them); `attempting`/any other state proves a dispatch
-  // barrier was crossed and stays conservative.
-  const turnLeaseProtectsSession = (record: idempotencyStore.IdempotencyRecord): boolean => {
-    if (record.ownerLarkAppId !== ownerLarkAppId || record.kind !== 'turn') return false;
-    if (record.state === 'reserved' && record.ownerBootId !== currentBootId) return false;
-    return true;
+  // Phase 1 — settle TURN leases BEFORE any fresh-session quarantine decision.
+  // Turn leases govern a follow-up turn on a SHARED, long-lived session (reconcile
+  // fences only the exact turn and never closes the session itself, codex #818
+  // P1-3). A turn lease on the same session can change the protection answer for a
+  // failed FRESH lease; deciding fresh cleanup from a snapshot taken before the
+  // turn CAS-settlement made the result depend on directory enumeration order:
+  // a snapshot-`reserved` turn that reclassified to `attempting` at CAS time
+  // could let the fresh A be quarantined/closed before B's barrier-crossing was
+  // durably recorded (R2 review race). Every turn lease is fenced first:
+  // durable-terminal outcomes become visible to the store check in phase 2,
+  // provably pre-dispatch `reserved` leases are CAS-removed, and unresolved
+  // CAS/IO cases conservatively keep the session protected.
+  const protectedTurnSessions = new Set<string>();
+  const settleTurnLease = ({ file, record }: { file: string; record: idempotencyStore.IdempotencyRecord }): void => {
+    if (record.ownerLarkAppId !== ownerLarkAppId) return;
+    if (record.ownerBootId === currentBootId) {
+      // This boot's own in-flight turn (reconcile normally runs before bind).
+      protectedTurnSessions.add(record.sessionId);
+      return;
+    }
+    try {
+      const asyncRec = asyncTriggerStore.lookup(record.sessionId, record.triggerId);
+      const outcome = (asyncRec && asyncRec.ownerLarkAppId === ownerLarkAppId) ? asyncRec.result.status : undefined;
+      if (outcome === 'completed' || outcome === 'failed' || outcome === 'interrupted') return; // already durable-terminal
+      if (record.state === 'attempting') {
+        terminalizeAttempting(record); // durable dispatch_unknown; throws on real I/O failure
+        return;
+      }
+      // reserved: provably never dispatched → fenced remove (only if still this
+      // exact snapshot). changed-under-us / EIO → aggregated fail-closed below.
+      const rm = idempotencyStore.compareAndRemoveByPath(file, record);
+      if (rm.kind === 'changed' && rm.current.state === 'attempting' && rm.current.ownerBootId !== currentBootId) {
+        // A previous-boot crossed the commit-unknown barrier for this same turn
+        // → terminalize by the current record so phase 2's store check sees it.
+        terminalizeAttempting(rm.current);
+        return;
+      }
+      if (rm.kind === 'changed') {
+        // CAS did not prove the reserved lease was removed (state/identity moved
+        // under us): do not treat the shared session as unprotected.
+        protectedTurnSessions.add(record.sessionId);
+      }
+    } catch (err) {
+      const e = err as Error;
+      logger.error(`[idempotency] reconcile could not converge TURN lease for ${record.sessionId}/${record.triggerId}: ${e.message}`);
+      if (!hardFailure) hardFailure = e;
+      protectedTurnSessions.add(record.sessionId);
+    }
   };
-  const sessionsWithTurnLeases = new Set(
-    leases
-      .map(entry => entry.record)
-      .filter(turnLeaseProtectsSession)
-      .map(record => record.sessionId),
-  );
+  for (const entry of leases) {
+    if (entry.record.kind === 'turn') settleTurnLease(entry);
+  }
   const sessionUsedByAnotherOwnedTurn = (sessionId: string, freshTriggerId: string): boolean =>
-    sessionsWithTurnLeases.has(sessionId)
+    protectedTurnSessions.has(sessionId)
     || asyncTriggerStore.hasOtherOwnedTrigger(sessionId, freshTriggerId, ownerLarkAppId);
+
+  // Phase 2 — reconcile FRESH (non-turn) leases with all turn outcomes settled.
   for (const { file, record } of leases) {
     // Defensive re-check (listAllForOwner already filtered) + skip current boot's
-    // own in-flight leases.
+    // own in-flight leases; turn leases were handled in phase 1.
     if (record.ownerLarkAppId !== ownerLarkAppId) continue;
     if (record.ownerBootId === currentBootId) continue;
-    // TURN leases govern a follow-up turn on a SHARED, long-lived session — NOT a
-    // throwaway fresh-session. The fresh-session reconcile below quarantines +
-    // closeSession(record.sessionId) to stop restore reviving an orphaned session;
-    // doing that to a turn lease would destroy a healthy shared session that other
-    // (completed or future) turns depend on (codex #818 P1-3). So reconcile a turn
-    // lease by fencing ONLY the exact turn: terminalize an attempting lease into
-    // the async store (so the caller polls `failed` at-most-once) or CAS-remove a
-    // provably-pre-dispatch reserved lease — and NEVER touch the session. A
-    // genuine I/O failure still throws → fail-closed (aggregated below).
-    if (record.kind === 'turn') {
-      try {
-        const asyncRec = asyncTriggerStore.lookup(record.sessionId, record.triggerId);
-        const outcome = (asyncRec && asyncRec.ownerLarkAppId === ownerLarkAppId) ? asyncRec.result.status : undefined;
-        if (outcome === 'completed' || outcome === 'failed' || outcome === 'interrupted') continue; // already durable-terminal
-        if (record.state === 'attempting') {
-          terminalizeAttempting(record); // durable dispatch_unknown; throws on real I/O failure
-          continue;
-        }
-        // reserved: provably never dispatched → fenced remove (only if still this
-        // exact snapshot). changed-under-us / EIO throws → fail-closed. We do NOT
-        // reclassify a different-identity winner here: turn leases never close a
-        // session, and the winner (if any) is a live/attempting turn the
-        // worker-exit convergence + retry path already handle at-most-once.
-        const rm = idempotencyStore.compareAndRemoveByPath(file, record);
-        if (rm.kind === 'changed' && rm.current.state === 'attempting' && rm.current.ownerBootId !== currentBootId) {
-          // A previous-boot crossed the commit-unknown barrier for this same turn
-          // → terminalize by the current record so the caller polls `failed`.
-          terminalizeAttempting(rm.current);
-        }
-        continue;
-      } catch (err) {
-        const e = err as Error;
-        logger.error(`[idempotency] reconcile could not converge TURN lease for ${record.sessionId}/${record.triggerId}: ${e.message}`);
-        if (!hardFailure) hardFailure = e;
-        continue;
-      }
-    }
+    if (record.kind === 'turn') continue;
     try {
       // Trust async terminal evidence ONLY when it was written by THIS owner. A
       // foreign completed/failed on the same sessionId/triggerId must NOT let us

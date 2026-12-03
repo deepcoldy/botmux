@@ -508,6 +508,63 @@ it('boot reconcile quarantines a failed fresh session when the only sibling turn
   expect(await poll(sessionId, triggerA)).toMatchObject({ status: 200, body: { state: 'failed', errorCode: 'no_output' } });
 });
 
+it('boot reconcile settles a reserved turn lease that CAS-reclassifies to attempting before quarantining the failed fresh session', async () => {
+  vi.stubEnv('BOTMUX_TIME_SCALE', '0.15');
+  const { registry, post, poll } = await startFixture();
+  const spawn = vi.fn(() => { throw new Error('fresh launch failure for cas-race case'); });
+  workerPool.__testOnly_setWorkerSpawner(spawn);
+  vi.spyOn(workerBudget, 'checkWorkerAdmission')
+    .mockReturnValueOnce(memoryAvailable(3900))
+    .mockReturnValue(memoryAvailable(8192));
+  const opening = await post('boot-cas-race-fresh-key');
+  const { sessionId } = opening.body.target;
+  const triggerA = opening.body.triggerId;
+  await vi.waitFor(async () => {
+    expect(await poll(sessionId, triggerA)).toMatchObject({ status: 200, body: { state: 'failed', errorCode: 'no_output' } });
+  }, { timeout: 3500 });
+
+  // Turn B's enumeration snapshot is an old-boot `reserved` lease; inject the
+  // concurrent reserved→attempting advance at the CAS seam (the sweep's
+  // compareAndRemoveByPath sees the fence advanced). Reconcile must settle turn
+  // leases BEFORE the fresh quarantine decision so B's crossed barrier keeps
+  // the shared session protected regardless of directory enumeration order.
+  const reservedKey = `${sessionId}\u0000boot-cas-race-sibling-key`;
+  const triggerB = 'trg_cas_race_sibling_b';
+  idempotencyStore.claim({
+    ownerLarkAppId: app,
+    sessionId,
+    triggerId: triggerB,
+    requestHash: 'cas-race-hash',
+    ownerBootId: 'old-boot-cas',
+    key: reservedKey,
+    now: Date.now() - 10_000,
+    kind: 'turn',
+  });
+  const originalCas = idempotencyStore.compareAndRemoveByPath;
+  const casSpy = vi.spyOn(idempotencyStore, 'compareAndRemoveByPath');
+  casSpy.mockImplementation((fp: string, rec: idempotencyStore.IdempotencyRecord) => {
+    if (rec.triggerId === triggerB && rec.kind === 'turn') {
+      return {
+        kind: 'changed' as const,
+        sameIdentity: true,
+        current: { ...rec, state: 'attempting' as const, revision: rec.revision + 1, updatedAt: Date.now() },
+      };
+    }
+    return originalCas(fp, rec);
+  });
+
+  registry.clear();
+  const quarantined = await reconcileIdempotencyLeasesOnBoot(app, 'new-boot');
+
+  // B's CAS reclassification is terminalized durably...
+  expect(asyncTriggerStore.lookup(sessionId, triggerB)?.result).toMatchObject({
+    status: 'failed', errorCode: 'no_output', reason: 'dispatch_unknown',
+  });
+  // ...and the shared session is NOT quarantined: B crossed the dispatch barrier.
+  expect(quarantined.has(sessionId)).toBe(false);
+  casSpy.mockRestore();
+});
+
 it('converges a dormant real-chat async follow-up during marginal defer and re-entry launch failure', async () => {
   vi.stubEnv('BOTMUX_TIME_SCALE', '0.15');
   const { registry, post, poll } = await startFixture('claude-code', false);
