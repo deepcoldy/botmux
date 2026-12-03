@@ -31,6 +31,7 @@ import { __testOnly_sessionAgentConfig } from '../src/core/worker-pool.js';
 import { modelPinView, validateModelPin, type ModelPin } from '../src/core/model-pin.js';
 import { resolveSessionLaunchEffort } from '../src/core/session-model.js';
 import { resolveDispatchLaunchSpec } from '../src/core/dispatch-launch-spec.js';
+import { CLAUDE_STATIC_FALLBACK_MARKER } from '../src/adapters/cli/claude-model-catalog.js';
 import { resolveDispatchLaunchOverride } from '../src/core/dispatch-launch-contract.js';
 import { isRemoteBackendType } from '../src/core/persistent-backend.js';
 import { setLarkAppId, startIpcServer, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
@@ -177,6 +178,19 @@ describe('paths without a catalogue keep what the table cannot refute', () => {
     expect(override({ model: FUTURE })).toMatchObject({ ok: true, effective: { model: FUTURE, reasoningEffort: 'max' } });
     expect(override({ model: 'gpt-5.5' })).toMatchObject({ ok: false, errorCode: 'INVALID_MODEL_EFFORT_COMBINATION' });
     expect(override({ reasoningEffort: 'ultra' })).toMatchObject({ ok: false, errorCode: 'INVALID_MODEL_EFFORT_COMBINATION' });
+  });
+  it('dispatch 不把带静态回退标记的目录当作权威 live catalog（R22）', async () => {
+    const target = { cliId: 'claude-code' as const, model: 'opus' };
+    const fallback = ['custom-model', 'opus'] as string[];
+    Object.defineProperty(fallback, CLAUDE_STATIC_FALLBACK_MARKER, { value: true, enumerable: false });
+    const detectModels = async () => fallback;
+    // 即使 effectiveModel 在回退列表里，带标记也必须拒绝。
+    await expect(resolveDispatchLaunchSpec({ requested: { model: 'opus' }, target, detectModels }))
+      .resolves.toMatchObject({ ok: false });
+    // 无标记的普通目录行为不变（包含即放行）。
+    const live = ['custom-model', 'opus'];
+    await expect(resolveDispatchLaunchSpec({ requested: { model: 'opus' }, target, detectModels: async () => live }))
+      .resolves.toMatchObject({ ok: true });
   });
 });
 

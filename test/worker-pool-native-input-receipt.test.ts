@@ -10,9 +10,7 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { emitHookEventMock } = vi.hoisted(() => ({
-  emitHookEventMock: vi.fn(),
-}));
+const emitHookEventMock = vi.fn();
 
 vi.mock('../src/services/hook-runner.js', () => ({
   emitHookEvent: (...args: unknown[]) => emitHookEventMock(...args),

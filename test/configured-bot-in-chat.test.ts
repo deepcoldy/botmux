@@ -1,28 +1,29 @@
 import { afterEach, expect, it, vi } from 'vitest';
 
 // daemon 是一 bot 一进程：注册表里只有自己，别的本机 bot 只存在于 bots.json。
-const hoisted = vi.hoisted(() => {
-  const state = { inChat: {} as Record<string, boolean>, probes: [] as string[], hang: false,
-    configs: [{ larkAppId: 'cli_self', larkAppSecret: 's1', cliId: 'codex' },
-      { larkAppId: 'cli_peer', larkAppSecret: 's2', cliId: 'codex' },
-      { larkAppId: 'cli_core', larkAppSecret: '', cliId: 'codex', apiOnly: true }] as Array<Record<string, unknown>> };
-  class MockClient {
-    appId: string;
-    constructor(opts: { appId: string }) { this.appId = opts.appId; }
-    async request({ url, timeout }: { url: string; timeout?: number }) {
-      if (!url.includes('/members/is_in_chat')) throw new Error(`unexpected url ${url}`);
-      state.probes.push(this.appId);
-      // Like axios: a request that never answers fails at its own deadline.
-      if (state.hang) return new Promise((_, reject) => { if (timeout) setTimeout(() => reject(new Error('timeout')), timeout); });
-      return { code: 0, data: { is_in_chat: state.inChat[this.appId] ?? false } };
-    }
+const state = {
+  inChat: {} as Record<string, boolean>,
+  probes: [] as string[],
+  hang: false,
+  configs: [
+    { larkAppId: 'cli_self', larkAppSecret: 's1', cliId: 'codex' },
+    { larkAppId: 'cli_peer', larkAppSecret: 's2', cliId: 'codex' },
+    { larkAppId: 'cli_core', larkAppSecret: '', cliId: 'codex', apiOnly: true },
+  ] as Array<Record<string, unknown>>,
+};
+class MockClient {
+  appId: string;
+  constructor(opts: { appId: string }) { this.appId = opts.appId; }
+  async request({ url, timeout }: { url: string; timeout?: number }) {
+    if (!url.includes('/members/is_in_chat')) throw new Error(`unexpected url ${url}`);
+    state.probes.push(this.appId);
+    if (state.hang) return new Promise((_, reject) => { if (timeout) setTimeout(() => reject(new Error('timeout')), timeout); });
+    return { code: 0, data: { is_in_chat: state.inChat[this.appId] ?? false } };
   }
-  return { state, MockClient };
-});
-const { state, MockClient } = hoisted;
+}
 vi.mock('../src/config.js', () => ({ config: { session: { dataDir: '/nonexistent' }, chatBotDiscovery: { listBotsApiTimeoutMs: 20 } } }));
 vi.mock('../src/utils/logger.js', () => ({ logger: { info: vi.fn(), debug: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
-vi.mock('../src/utils/user-token.js', () => ({ resolveUserToken: vi.fn() }));
+vi.mock('../src/utils/user-token.js', () => ({ resolveUserToken: vi.fn(), resolveUserTokenWithScopes: vi.fn() }));
 vi.mock('../src/bot-registry.js', () => ({
   loadBotConfigs: vi.fn(() => state.configs),
   getAllBots: vi.fn(() => [{ config: { larkAppId: 'cli_self' } }]),
@@ -32,8 +33,18 @@ vi.mock('../src/bot-registry.js', () => ({
   }),
   formatLarkError: vi.fn(() => ''),
   LARK_REQUEST_TIMEOUT_MS: 20,
+  LarkTransportDisabledError: class LarkTransportDisabledError extends Error {},
+  getBotUploadClient: vi.fn(),
+  getBot: vi.fn(),
 }));
-vi.mock('@larksuiteoapi/node-sdk', () => ({ LoggerLevel: { error: 4 }, Client: MockClient }));
+vi.mock('@larksuiteoapi/node-sdk', () => ({
+  LoggerLevel: { error: 4 },
+  Client: class {
+    private inner: MockClient;
+    constructor(opts: { appId: string }) { this.inner = new MockClient(opts); }
+    request(req: { url: string; timeout?: number }) { return this.inner.request(req); }
+  },
+}));
 
 afterEach(async () => {
   state.inChat = {}; state.probes = []; state.hang = false;

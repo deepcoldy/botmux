@@ -32,11 +32,13 @@ export interface DispatchLaunchTargetDependencies {
   now(): Date;
   resolveIdentity(): DispatchLaunchIdentityV1;
   resolveWorkingDir(chatId: string): Promise<string | undefined> | string | undefined;
+  resolveTopicStart?(operation: DispatchLaunchOperationV1, sourceOpenId: string):
+    Promise<{ ok: true; workingDir: string } | DispatchLaunchFailure>;
   resolveChatType(chatId: string): Promise<'group' | 'p2p' | undefined>;
   capacityAvailable(): boolean;
   resolveSourceOpenId(chatId: string, sourceLarkAppId: string): Promise<string>;
   /** Authorize the target-app-scoped source bot identity only. */
-  authorizeTalk(chatId: string, sourceOpenId: string): {
+  authorizeTalk(chatId: string, sourceOpenId: string, sourceLarkAppId: string, sourceProofVerified: boolean): {
     allowed: boolean;
     reason: string;
     quotaKey?: string;
@@ -68,6 +70,11 @@ export interface DispatchLaunchTargetDependencies {
   cancelSession?(dispatchId: string, sessionId?: string): Promise<void>;
 }
 
+export interface DispatchLaunchPrepareAuthority {
+  /** True only after the target verifies the per-source-app IPC proof. */
+  sourceProofVerified?: boolean;
+}
+
 export type DispatchLaunchTargetResult =
   | { ok: true; operation: DispatchLaunchOperationV1 }
   | DispatchLaunchFailure;
@@ -94,6 +101,21 @@ function sameJson(left: unknown, right: unknown): boolean {
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
+// These reasons are independently computable by the legacy union-less talk
+// gate. Any union-derived or future unknown reason requires a persisted proof.
+const UNPROVEN_LEGACY_TALK_REASONS = new Set([
+  'allowedUser', 'oncall', 'peer', 'teamMember', 'allowedChatGroup', 'open',
+  'chatGrant', 'globalGrant', 'meetingInviter', 'p2pOpen',
+]);
+
+function admissionSourceProofCompatible(
+  operation: DispatchLaunchOperationV1,
+  admission: { talkReason?: string },
+): boolean {
+  return operation.sourceProofVerified === true
+    || UNPROVEN_LEGACY_TALK_REASONS.has(admission.talkReason ?? '');
+}
+
 /** Target-authoritative prepare/start state machine. External effects are injected for tests. */
 export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTargetDependencies) {
   const failOperation = (
@@ -113,7 +135,10 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
     return failed;
   };
 
-  const prepare = async (request: DispatchLaunchPrepareRequestV1): Promise<DispatchLaunchTargetResult> => {
+  const prepare = async (
+    request: DispatchLaunchPrepareRequestV1,
+    authority: DispatchLaunchPrepareAuthority = {},
+  ): Promise<DispatchLaunchTargetResult> => {
     if (request.targetLarkAppId !== deps.target.larkAppId) return fail('BAD_REQUEST', 'target app id mismatch');
 
     const existing = deps.operationStore.get(request.dispatchId);
@@ -135,6 +160,7 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
       sourceSessionId: request.source.sessionId,
       sourceTurnId: request.source.turnId,
       ...(request.source.callerUnionId ? { callerUnionId: request.source.callerUnionId } : {}),
+      ...(authority.sourceProofVerified === true ? { sourceProofVerified: true as const } : {}),
       targetLarkAppId: request.targetLarkAppId,
       chatId: request.chatId,
       kickoff: request.kickoff,
@@ -147,6 +173,10 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
     const created = deps.operationStore.create(initial).operation;
     if (created.state === 'prepared' || created.state === 'starting' || created.state === 'awaiting_proof' || terminal(created)) {
       return { ok: true, operation: created };
+    }
+    if (created.kickoff.payload.topicStart && created.sourceProofVerified !== true) {
+      failOperation(created, 'UNAUTHORIZED_SOURCE');
+      return fail('UNAUTHORIZED_SOURCE', 'topic start requires verified source app proof');
     }
 
     const resolved = resolveDispatchLaunchOverride({
@@ -187,6 +217,10 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
           failOperation(created, 'OPERATION_CONFLICT');
           return fail('OPERATION_CONFLICT', 'admission receipt does not match the prepared launch authority');
         }
+        if (!admissionSourceProofCompatible(created, receipt)) {
+          failOperation(created, 'UNAUTHORIZED_SOURCE');
+          return fail('UNAUTHORIZED_SOURCE', 'admission requires verified source app proof');
+        }
         const prepared = deps.operationStore.transition({
           dispatchId: request.dispatchId, expectedState: 'preparing',
           next: { ...created, state: 'prepared', effectiveOverride: resolved.effective, launchIdentity: identity, updatedAt: deps.now().toISOString() },
@@ -201,16 +235,23 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
       failOperation(created, 'CAPACITY_UNAVAILABLE');
       return fail('CAPACITY_UNAVAILABLE', 'target has no launch capacity');
     }
-    const workingDir = await deps.resolveWorkingDir(request.chatId);
-    if (!workingDir) { failOperation(created, 'WORKDIR_REQUIRED'); return fail('WORKDIR_REQUIRED', 'target has no concrete working directory'); }
     const chatType = await deps.resolveChatType(request.chatId);
     if (!chatType) { failOperation(created, 'TARGET_CHAT_UNSUPPORTED'); return fail('TARGET_CHAT_UNSUPPORTED', 'target chat type cannot be confirmed'); }
 
     let sourceOpenId: string;
     try { sourceOpenId = await deps.resolveSourceOpenId(request.chatId, request.source.larkAppId); }
     catch { failOperation(created, 'TARGET_NOT_IN_CHAT'); return fail('TARGET_NOT_IN_CHAT', 'source identity cannot be bound in target chat'); }
-    const talk = deps.authorizeTalk(request.chatId, sourceOpenId);
+    const talk = deps.authorizeTalk(
+      request.chatId, sourceOpenId, request.source.larkAppId, created.sourceProofVerified === true,
+    );
     if (!talk.allowed) { failOperation(created, 'UNAUTHORIZED_SOURCE'); return fail('UNAUTHORIZED_SOURCE', 'source bot is not allowed to talk to target'); }
+
+    const topic = request.kickoff.payload.topicStart
+      ? await deps.resolveTopicStart?.(created, sourceOpenId) ?? fail('PROTOCOL_UNSUPPORTED', 'target does not support topic starts')
+      : undefined;
+    if (topic && !topic.ok) { failOperation(created, topic.errorCode); return topic; }
+    const workingDir = topic ? topic.workingDir : await deps.resolveWorkingDir(request.chatId);
+    if (!workingDir) { failOperation(created, 'WORKDIR_REQUIRED'); return fail('WORKDIR_REQUIRED', 'target has no concrete working directory'); }
 
     deps.admissionStore.authorize({
       schemaVersion: DISPATCH_LAUNCH_ADMISSION_SCHEMA_VERSION, dispatchId: request.dispatchId, state: 'authorized',
@@ -237,14 +278,35 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
     if (!operation) return fail('OPERATION_NOT_FOUND', 'operation does not exist');
     if (terminal(operation) || operation.state === 'awaiting_proof') return { ok: true, operation };
     if (operation.state !== 'prepared' && operation.state !== 'starting') return fail('OPERATION_CONFLICT', `operation is ${operation.state}`);
-    if (expired(operation, deps.now())) {
-      operation = failOperation(operation, 'OPERATION_EXPIRED');
-      return { ok: true, operation };
-    }
     if (request.kickoffDigest !== operation.kickoff.digest
         || request.policyDigest !== operation.launchIdentity.policyDigest
         || request.launchIdentityDigest !== dispatchLaunchIdentityDigest(operation.launchIdentity)) {
       return fail('OPERATION_CONFLICT', 'start request does not match prepared operation');
+    }
+    // A durable worker checkpoint is evidence about an external effect, not a
+    // fresh authorization request. Settle it before expiry, live identity, or
+    // topic/directory revalidation can rewrite that history. Without a worker
+    // generation the first topic kickoff may have been accepted, so its exact
+    // delivery state is unknowable and it must never be injected again.
+    if (operation.state === 'starting' && operation.kickoffTurnId
+        && (operation.kickoff.payload.topicStart || operation.workerGeneration)) {
+      if (!operation.workerGeneration) {
+        operation = failOperation(operation, 'DELIVERY_UNKNOWN');
+        return { ok: true, operation };
+      }
+      operation = deps.operationStore.transition({
+        dispatchId: operation.dispatchId, expectedState: 'starting',
+        next: { ...operation, state: 'awaiting_proof', updatedAt: deps.now().toISOString() } as DispatchLaunchOperationV1,
+      });
+      return { ok: true, operation };
+    }
+    if (operation.kickoff.payload.topicStart && operation.sourceProofVerified !== true) {
+      operation = failOperation(operation, 'UNAUTHORIZED_SOURCE');
+      return { ok: true, operation };
+    }
+    if (expired(operation, deps.now())) {
+      operation = failOperation(operation, 'OPERATION_EXPIRED');
+      return { ok: true, operation };
     }
     let currentIdentity: DispatchLaunchIdentityV1;
     try { currentIdentity = deps.resolveIdentity(); } catch { return fail('LAUNCH_IDENTITY_CHANGED', 'target launch identity is unavailable'); }
@@ -263,6 +325,18 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
     if (!admission || admission.state === 'released' || !admission.sourceOpenId) {
       operation = failOperation(starting, 'UNAUTHORIZED_SOURCE');
       return { ok: true, operation };
+    }
+    if (!admissionSourceProofCompatible(starting, admission)) {
+      operation = failOperation(starting, 'UNAUTHORIZED_SOURCE');
+      return { ok: true, operation };
+    }
+    if (starting.kickoff.payload.topicStart) {
+      const checked = await deps.resolveTopicStart?.(starting, admission.sourceOpenId);
+      if (!checked?.ok || checked.workingDir !== admission.workingDir) {
+        const refusal = checked && !checked.ok ? checked : fail('WORKDIR_REQUIRED', 'target directory changed');
+        failOperation(starting, refusal.errorCode);
+        return refusal;
+      }
     }
     if (admission.state === 'authorized') {
       if (admission.quotaKey) {
@@ -284,7 +358,7 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
         operation = failOperation(starting, 'DELIVERY_UNKNOWN');
         return { ok: true, operation };
       }
-      const rootMessageId = await deps.ensureRoot({ operation: starting, providerUuid: stableId('dl', starting.dispatchId) });
+      const rootMessageId = starting.kickoff.payload.topicStart?.rootMessageId ?? await deps.ensureRoot({ operation: starting, providerUuid: stableId('dl', starting.dispatchId) });
       starting = deps.operationStore.transition({
         dispatchId: starting.dispatchId, expectedState: 'starting',
         next: { ...starting, rootMessageId, updatedAt: deps.now().toISOString() },
@@ -299,6 +373,18 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
       }) as StartingOperation;
     }
     if (!starting.kickoffTurnId || !starting.workerGeneration) {
+      // The provider may have accepted the first turn just before the daemon
+      // stopped. Once attempted, a topic kickoff must never be injected again.
+      if (starting.kickoff.payload.topicStart) {
+        if (starting.kickoffTurnId) {
+          operation = failOperation(starting, 'DELIVERY_UNKNOWN');
+          return { ok: true, operation };
+        }
+        starting = deps.operationStore.transition({
+          dispatchId: starting.dispatchId, expectedState: 'starting',
+          next: { ...starting, kickoffTurnId: starting.sourceTurnId, updatedAt: deps.now().toISOString() },
+        }) as StartingOperation;
+      }
       const worker = await deps.ensureWorker({
         operation: starting, rootMessageId, sessionId: starting.targetSessionId!, sourceOpenId: admission.sourceOpenId,
       });
@@ -339,12 +425,11 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
   };
 
   const recover = async (): Promise<void> => {
+    for (const conflict of deps.operationStore.listRecoveryConflicts()) {
+      deps.onRecoveryError?.(conflict.dispatchId, conflict.error);
+    }
     for (const operation of deps.operationStore.listRecoverable()) {
       try {
-        if (expired(operation, deps.now())) {
-          failOperation(operation, 'OPERATION_EXPIRED');
-          continue;
-        }
         if (operation.state === 'created' || operation.state === 'preparing') {
           const result = await prepare({
             schemaVersion: 1,

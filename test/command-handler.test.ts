@@ -105,12 +105,15 @@ vi.mock('../src/global-config.js', () => ({
 }));
 
 // Mock role/profile stores so /role routing tests assert on calls (no real FS).
-vi.mock('../src/core/role-resolver.js', () => ({
+vi.mock('../src/core/role-resolver.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../src/core/role-resolver.js')>(),
   MAX_ROLE_BYTES: 32 * 1024,
   writeRoleFile: vi.fn(),
   deleteRoleFile: vi.fn(() => true),
   resolveRoleFile: vi.fn(() => null),
-  resolveRole: vi.fn(() => ({ content: null, source: 'none' })),
+  resolveRole: vi.fn(() => ({ content: null, source: 'none', compositionMode: 'replace', effectiveTruncated: false })),
+  readRoleFileStrict: vi.fn(() => ({ kind: 'missing' })),
+  writeRoleComposition: vi.fn(),
   resolveTeamRoleFile: vi.fn(() => null),
   writeTeamRoleFile: vi.fn(),
   deleteTeamRoleFile: vi.fn(() => true),
@@ -456,6 +459,7 @@ vi.mock('../src/utils/logger.js', () => ({
 
 vi.mock('../src/core/worker-pool.js', () => ({
   resetSessionCodexModelSelection: vi.fn(() => true),
+  scheduleStreamingCardTitlePatch: vi.fn(() => false),
   killWorker: vi.fn(),
   teardownAuthoritativePersistentBackingBeforeClose: vi.fn(),
   suspendWorker: vi.fn(() => false),
@@ -473,6 +477,15 @@ vi.mock('../src/core/worker-pool.js', () => ({
   }),
   isSessionTransferring: vi.fn(() => false),
   updateCodexAppEffort: vi.fn(async () => ({ status: 'applied' })),
+  updateAtomcodeEffort: vi.fn(async () => ({ status: 'future_only', reason: 'cli_next_turn' })),
+  updateAtomcodeRuntimeConfig: vi.fn(async () => ({ status: 'applied' })),
+  writeSessionModelPin: vi.fn((ds: any, pin: any) => {
+    const prev = ds.session.modelPin;
+    if (!pin && !prev) return false;
+    ds.session.modelPin = pin;
+    return true;
+  }),
+  sessionAcceptsDirectCommand: vi.fn((ds: any) => !!ds?.workerReady && !!ds?.cliReady && ds?.lastScreenStatus === 'idle'),
   interruptCodexAppTurn: vi.fn(async () => 'delivered'),
   updateCodexCliEffort: vi.fn(async () => ({ status: 'future_only', reason: 'cli_next_turn' })),
   sendWorkerSessionInput: vi.fn(() => true),
@@ -515,6 +528,11 @@ vi.mock('../src/core/worker-pool.js', () => ({
   // factory mock must export it or the call is `undefined` at runtime and the
   // resume reply dies inside handleCommand's catch. Default = headless.
   dshRuntimeForSession: vi.fn((): 'official' | 'tui' | undefined => undefined),
+  // The R2 env-consistency fix routes the receipt freshness probe through the
+  // session-composed env helper. These /adopt unit fixtures have no bot env
+  // overlay, so the stub returns undefined → resumeSuccessMessage keeps the
+  // pre-fix no-probe-env behaviour the wording assertions expect.
+  resumeProbeEnvForSession: vi.fn((): NodeJS.ProcessEnv | undefined => undefined),
 }));
 
 vi.mock('../src/utils/daemon-discovery.js', () => ({
@@ -613,10 +631,22 @@ vi.mock('../src/services/revoke-trigger-user-auth.js', () => ({
   revokeTriggerUserAuth: vi.fn(async () => ({
     ok: true,
     openId: 'ou_sender',
-    removed: { larkCli: false, bytedcli: false, userToken: false },
+    removed: { larkCli: false, bytedcli: false, meego: false, userToken: false },
     remoteLogout: { larkCli: 'skipped', bytedcli: 'skipped' },
     identitiesDropped: 0,
   })),
+  revokeAllTriggerUserAuth: vi.fn(async () => ({
+    ok: true,
+    openId: 'ou_sender',
+    removed: { larkCli: false, bytedcli: false, meego: true, userToken: false },
+    remoteLogout: { larkCli: 'skipped', bytedcli: 'skipped' },
+    identitiesDropped: 0,
+  })),
+}));
+
+vi.mock('../src/core/platform-credential-source.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/core/platform-credential-source.js')>(),
+  platformUnionIdFor: vi.fn(async () => null),
 }));
 
 vi.mock('../src/utils/user-token.js', () => ({
@@ -771,7 +801,7 @@ import { setCardMode } from '../src/services/card-mode-store.js';
 import { setChatStreamingCardPin } from '../src/services/pin-streaming-card-mode-store.js';
 import { setCotMode } from '../src/services/cot-mode-store.js';
 import { handleCotThinkingUpdate } from '../src/im/lark/cot-message.js';
-import { writeRoleFile, deleteRoleFile, writeTeamRoleFile, deleteTeamRoleFile, resolveRole, resolveRoleFile } from '../src/core/role-resolver.js';
+import { writeRoleFile, deleteRoleFile, writeTeamRoleFile, deleteTeamRoleFile, resolveRole, resolveRoleFile, readRoleFileStrict, writeRoleComposition, MAX_ROLE_BYTES } from '../src/core/role-resolver.js';
 import { setBotCapability, clearBotCapability } from '../src/services/bot-profile-store.js';
 import {
   listRoleProfiles,
@@ -786,7 +816,7 @@ import { withBotTurnMutation } from '../src/core/bot-turn-mutation-gate.js';
 import { setProjectAssociationConsumer } from '../src/core/project-session-association-events.js';
 import type { DaemonSession } from '../src/core/types.js';
 import type { LarkMessage, Session } from '../src/types.js';
-import { type CloseSessionResult, closeSession, closeSession as closeWorkerPoolSession, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, forkSession, isForkCapableSession, getCurrentCliVersion, deliverEphemeralOrReply, deliverWritableTerminalCardTo, requestSessionRestart, updateCodexAppEffort, updateCodexCliEffort, sendWorkerSessionInput, withActiveSessionKeyLock, postFreshStreamingCard, reconcileBotStreamingCardPins, dshRuntimeForSession } from '../src/core/worker-pool.js';
+import { type CloseSessionResult, closeSession, closeSession as closeWorkerPoolSession, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, forkSession, isForkCapableSession, getCurrentCliVersion, deliverEphemeralOrReply, deliverWritableTerminalCardTo, requestSessionRestart, writeSessionModelPin, updateAtomcodeEffort, updateAtomcodeRuntimeConfig, updateCodexAppEffort, updateCodexCliEffort, sendWorkerSessionInput, withActiveSessionKeyLock, postFreshStreamingCard, reconcileBotStreamingCardPins, dshRuntimeForSession } from '../src/core/worker-pool.js';
 import { dashboardEventBus, type DashboardEvent } from '../src/core/dashboard-events.js';
 import { publishClosedSessionPatch } from '../src/core/session-activity.js';
 import { getOwnerOpenId } from '../src/bot-registry.js';
@@ -841,7 +871,8 @@ import { createRepoWorktree, pushWorktreeBranch, isLinkedWorktree, mainWorktreeF
 import { discoverAdoptableSessions, validateAdoptTarget } from '../src/core/session-discovery.js';
 import { listCodexAppThreads } from '../src/services/codex-app-threads.js';
 import { discoverSlashCommandsForAdapter } from '../src/core/command-discovery.js';
-import { revokeTriggerUserAuth } from '../src/services/revoke-trigger-user-auth.js';
+import { revokeAllTriggerUserAuth, revokeTriggerUserAuth } from '../src/services/revoke-trigger-user-auth.js';
+import { platformUnionIdFor } from '../src/core/platform-credential-source.js';
 
 // ─── Fixtures ───────────────────────────────────────────────────────────────
 
@@ -2546,6 +2577,38 @@ describe('handleCommand', () => {
     });
   });
 
+  it.each([
+    { outcome: 'restored' as const, reply: undefined },
+    { outcome: 'fresh' as const, reply: 'card.action.resume_success_fresh' as const },
+    { outcome: 'failed' as const, reply: 'card.action.resume_start_failed' as const },
+  ])('/resume with quiet notices preserves $outcome behavior', async ({ outcome, reply }) => {
+    vi.mocked(getBot).mockImplementation((id: string) => {
+      const bot = defaultGetBot(id);
+      return { ...bot, config: { ...bot.config, suppressResumeSuccessNotice: true } } as any;
+    });
+    const closed = makeSession({
+      status: 'closed',
+      cliId: 'copilot',
+      cliSessionId: outcome === 'fresh' ? undefined : 'cli-session-id',
+    });
+    vi.mocked(sessionStore.getOwnedSession).mockReturnValueOnce(closed);
+    vi.mocked(resumeSession).mockResolvedValueOnce(outcome === 'failed'
+      ? { ok: false, error: 'resume_start_failed' }
+      : { ok: true, ds: makeDaemonSession({ session: { ...closed, status: 'active' } }) });
+    const deps = makeDeps();
+
+    await handleCommand('/resume', ROOT_ID, makeLarkMessage(`/resume ${closed.sessionId}`), deps, LARK_APP_ID);
+
+    expect(resumeSession).toHaveBeenCalledWith(closed.sessionId, deps.activeSessions);
+    if (reply) {
+      expect(deps.sessionReply).toHaveBeenCalledWith(
+        ROOT_ID, t(reply, { cliName: 'copilot' }, 'zh'), undefined, LARK_APP_ID, 'msg_001',
+      );
+    } else {
+      expect(deps.sessionReply).not.toHaveBeenCalled();
+    }
+  });
+
   describe('/fork sub-topic', () => {
     it.each(['available', 'withdrawn', 'source changed', 'source replaced'] as const)(
       'queues a dedicated-group /fork until idle with original command %s', async condition => {
@@ -2594,6 +2657,29 @@ describe('handleCommand', () => {
         }
       },
     );
+
+    it('maps a shared source read failure to the localized fork-source notice', async () => {
+      const { ds, deps } = await queueDedicatedForkForTest('om_fork_src_unavailable');
+      vi.mocked(forkSession).mockResolvedValueOnce({ ok: false, error: 'fork_source_unavailable' } as any);
+      ds.lastScreenStatus = 'idle';
+      await drainQueuedForks(ds);
+      const texts = vi.mocked(deps.sessionReply).mock.calls.map(call => String(call[1] ?? ''));
+      expect(texts).toContain(t('cmd.fork.fork_source_unavailable', undefined, 'zh'));
+      // The raw internal error code must never be rendered to the user.
+      expect(texts.some(text => text.includes('fork_source_unavailable'))).toBe(false);
+    });
+
+    it('shows retry guidance and does not requeue a server-only inProgress fork', async () => {
+      const { ds, deps, msg } = await queueDedicatedForkForTest('om_fork_server_busy');
+      vi.mocked(forkSession).mockResolvedValueOnce({ ok: false, error: 'fork_source_turn_in_progress' } as any);
+      ds.lastScreenStatus = 'idle';
+      await drainQueuedForks(ds);
+      const texts = vi.mocked(deps.sessionReply).mock.calls.map(call => String(call[1] ?? ''));
+      expect(texts).toContain(t('cmd.fork.server_turn_in_progress', undefined, 'zh'));
+      expect(texts.some(text => text.includes('fork_source_turn_in_progress'))).toBe(false);
+      // The distinct server-busy code must not re-enter the local-idle queue.
+      expect(isPendingForkTopic(ds, msg.messageId)).toBe(false);
+    });
 
     async function queueDedicatedForkForTest(messageId = 'om_queued_fixture') {
       vi.mocked(isSessionGroup).mockReturnValue(true);
@@ -3643,6 +3729,37 @@ describe('handleCommand', () => {
       expect(ds.session.forkChildSessionIds).toEqual(['child-pinned']);
     });
 
+    it('renders the localized fork-source notice when the shared source read fails in the --create path', async () => {
+      useBotDefault('chat');
+      vi.mocked(forkSession).mockResolvedValueOnce({ ok: false, error: 'fork_source_unavailable' } as any);
+      const ds = makeDaemonSession({
+        scope: 'chat',
+        lastScreenStatus: 'idle',
+        session: makeSession({ ownerOpenId: 'ou_sender', scope: 'chat' }),
+      });
+      const deps = makeDeps(ds);
+      await handleCommand('/fork', ROOT_ID, makeLarkMessage('/fork --create 分身群'), deps, LARK_APP_ID);
+      const texts = vi.mocked(deps.sessionReply).mock.calls.map(call => String(call[1] ?? ''));
+      expect(texts).toContain(t('cmd.fork.fork_source_unavailable', undefined, 'zh'));
+      expect(texts.some(text => text.includes('fork_source_unavailable'))).toBe(false);
+    });
+
+    it('renders retry guidance for a server-only inProgress fork in the --create path without queueing', async () => {
+      useBotDefault('chat');
+      vi.mocked(forkSession).mockResolvedValueOnce({ ok: false, error: 'fork_source_turn_in_progress' } as any);
+      const ds = makeDaemonSession({
+        scope: 'chat',
+        lastScreenStatus: 'idle',
+        session: makeSession({ ownerOpenId: 'ou_sender', scope: 'chat' }),
+      });
+      const deps = makeDeps(ds);
+      await handleCommand('/fork', ROOT_ID, makeLarkMessage('/fork --create 服务器忙'), deps, LARK_APP_ID);
+      const texts = vi.mocked(deps.sessionReply).mock.calls.map(call => String(call[1] ?? ''));
+      expect(texts).toContain(t('cmd.fork.server_turn_in_progress', undefined, 'zh'));
+      expect(texts.some(text => text.includes('fork_source_turn_in_progress'))).toBe(false);
+      expect(isPendingForkTopic(ds, ROOT_ID)).toBe(false);
+    });
+
     it.each(['chat', 'chat-topic', 'shared'] as const)('Bot 默认 %s：顶层本来就落在 chatId，不写群级覆盖', async (mode) => {
       useBotDefault(mode);
 
@@ -4372,6 +4489,51 @@ describe('handleCommand', () => {
   });
 
   describe('/close', () => {
+    it.each([
+      ['same thread, old card frozen', 'thread', ROOT_ID, true, 'text'],
+      ['same thread, old card withdrawn', 'thread', ROOT_ID, false, 'interactive'],
+      ['the old card lives in another thread', 'thread', 'om_other', true, 'interactive'],
+      ['old card predates routing keys', 'thread', undefined, true, 'interactive'],
+      ['continuous group session', 'chat', ROOT_ID, true, 'interactive'],
+    ] as const)('confirms at the command location: %s', async (_case, scope, oldRoot, delivered, type) => {
+      const ds = makeDaemonSession({ scope, streamCardId: 'om_old',
+        streamCardReplyTargetKey: oldRoot ? `thread:${oldRoot}` : undefined });
+      const deps = makeDeps(ds);
+      vi.mocked(closeSession).mockImplementationOnce(async (_id, options) => {
+        options?.onClosedCardQueued?.(Promise.resolve(delivered), ds.streamCardReplyTargetKey);
+        return { ok: true, outcome: 'closed', alreadyClosed: false, known: true };
+      });
+      await handleCommand('/close', ROOT_ID, makeLarkMessage('/close'), deps, LARK_APP_ID);
+      if (type === 'text') {
+        expect(deps.sessionReply).toHaveBeenCalledWith(ROOT_ID, '🛑 会话已关闭', 'text', LARK_APP_ID, 'msg_001');
+        expect(deliverEphemeralOrReply).not.toHaveBeenCalled();
+      } else {
+        expect(deliverEphemeralOrReply).toHaveBeenCalledOnce();
+      }
+    });
+
+    it('keeps resume available at the command if the old card is still unconfirmed at the deadline', async () => {
+      vi.useFakeTimers();
+      try {
+        const ds = makeDaemonSession({ scope: 'thread', streamCardId: 'om_old', streamCardReplyTargetKey: `thread:${ROOT_ID}` });
+        const deps = makeDeps(ds);
+        let confirm!: (success: boolean) => void;
+        vi.mocked(closeSession).mockImplementationOnce(async (_id, options) => {
+          options?.onClosedCardQueued?.(new Promise(resolve => { confirm = resolve; }), ds.streamCardReplyTargetKey);
+          return { ok: true, outcome: 'closed', alreadyClosed: false, known: true };
+        });
+        const closing = handleCommand('/close', ROOT_ID, makeLarkMessage('/close'), deps, LARK_APP_ID);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(deps.sessionReply).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1_500);
+        await closing;
+        expect(deliverEphemeralOrReply).toHaveBeenCalledOnce();
+        confirm(true);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(deps.sessionReply).toHaveBeenCalledTimes(1);
+      } finally { vi.useRealTimers(); }
+    });
+
     it.each(['/close', '/close wt', '/close wt --yes --state=unsafe'])('%s fails closed in durable primary before local close or worktree cleanup', async content => {
       process.env.BOTMUX_COORDINATION_MODE = 'primary';
       try {
@@ -8406,6 +8568,8 @@ describe('handleCommand', () => {
   describe('/logout', () => {
     beforeEach(() => {
       vi.mocked(revokeTriggerUserAuth).mockClear();
+      vi.mocked(revokeAllTriggerUserAuth).mockClear();
+      vi.mocked(platformUnionIdFor).mockClear();
     });
 
     it('revokes only the sender, even when the text names someone else', async () => {
@@ -8420,6 +8584,40 @@ describe('handleCommand', () => {
       const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
       expect(replyContent.length).toBeGreaterThan(0);
       expect(replyContent).not.toContain('ou_other');
+    });
+
+    it('/logout all uses the cross-bot revocation and resolves sibling brands from bots.json', async () => {
+      vi.mocked(loadBotConfigs).mockReturnValueOnce([
+        { larkAppId: 'app-1', brand: 'feishu' },
+        { larkAppId: 'app-2', brand: 'lark' },
+      ] as any);
+      const deps = makeDeps();
+      await handleCommand('/logout', ROOT_ID, makeLarkMessage('/logout all'), deps, LARK_APP_ID);
+      expect(revokeAllTriggerUserAuth).toHaveBeenCalledTimes(1);
+      expect(revokeTriggerUserAuth).not.toHaveBeenCalled();
+      const args = vi.mocked(revokeAllTriggerUserAuth).mock.calls[0]![0] as {
+        openId: string; appId: string; brand: string; brandOf: (appId: string) => string | undefined;
+      };
+      expect(args).toMatchObject({ openId: 'ou_sender', appId: 'app-1', brand: 'feishu' });
+      expect(args.brandOf('app-2')).toBe('lark');
+      expect(args.brandOf('app-missing')).toBeUndefined();
+      const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
+      expect(replyContent).toContain(t('cmd.logout.ok_all', undefined, 'zh'));
+    });
+
+    it('/logout all reports the real partial scope when the sender union stays unresolved', async () => {
+      vi.mocked(revokeAllTriggerUserAuth)
+        .mockResolvedValueOnce({ ok: false, error: 'person_unresolved' })
+        .mockResolvedValueOnce({ ok: false, error: 'person_unresolved' });
+      const deps = makeDeps();
+      await handleCommand('/logout', ROOT_ID, makeLarkMessage('/logout all'), deps, LARK_APP_ID);
+
+      expect(platformUnionIdFor).toHaveBeenCalledExactlyOnceWith('app-1', 'ou_sender');
+      expect(revokeAllTriggerUserAuth).toHaveBeenCalledTimes(2);
+      expect(revokeTriggerUserAuth).toHaveBeenCalledTimes(1);
+      const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
+      expect(replyContent).toContain(t('cmd.logout.ok_partial_all', undefined, 'zh'));
+      expect(replyContent).not.toContain(t('cmd.logout.ok_all', undefined, 'zh'));
     });
 
     it('does not revoke when the sender id is unusable', async () => {
@@ -8541,7 +8739,7 @@ describe('handleCommand', () => {
           const { requestMeegoLogin } = await import('../src/services/meego-auth.js');
           const deps = makeDeps(makeDaemonSession({ chatType: 'group' }));
           await handleCommand('/login', ROOT_ID, makeLarkMessage('/login meego'), deps, LARK_APP_ID);
-          expect(requestMeegoLogin).toHaveBeenCalledExactlyOnceWith('ou_sender', undefined);
+          expect(requestMeegoLogin).toHaveBeenCalledExactlyOnceWith('ou_sender', undefined, LARK_APP_ID);
           const [, openId, dmText] = vi.mocked(sendUserMessage).mock.calls[0]!;
           expect(openId).toBe('ou_sender');
           expect(dmText).toContain('https://meego.example/device?code=M1');
@@ -8556,7 +8754,7 @@ describe('handleCommand', () => {
             vi.mocked(sendEphemeralCard).mockRejectedValueOnce(new Error('18053'));
             const deps = makeDeps(makeDaemonSession({ chatType: 'group' }));
             await handleCommand('/login', ROOT_ID, makeLarkMessage(text), deps, LARK_APP_ID);
-            expect(requestMeegoLogin).toHaveBeenCalledExactlyOnceWith('ou_sender', 'dcar');
+            expect(requestMeegoLogin).toHaveBeenCalledExactlyOnceWith('ou_sender', 'dcar', LARK_APP_ID);
             expect(replies(deps)).toEqual([t('auth_link.dm_failed', { command: '/login meego dcar' }, 'zh')]);
           });
 
@@ -9478,6 +9676,40 @@ describe('handleCommand', () => {
       expect(reply).not.toContain('tmux pane');
     });
 
+    it('/adopt <id> suppresses the ordinary resume receipt when the bot opted in', async () => {
+      const previousGetBot = vi.mocked(getBot).getMockImplementation()!;
+      vi.mocked(getBot).mockImplementation(((id?: string) => {
+        const bot = defaultGetBot(id ?? LARK_APP_ID);
+        return { ...bot, config: { ...bot.config, suppressResumeSuccessNotice: true } } as any;
+      }) as any);
+      onTestFinished(() => { vi.mocked(getBot).mockImplementation(previousGetBot); });
+      const scratch = makeDaemonSession({
+        hasHistory: false,
+        session: makeSession({ sessionId: 'scratch-session', cliId: undefined }),
+      });
+      const closed = makeSession({
+        sessionId: 'adopt-quiet-id',
+        status: 'closed',
+        cliId: 'claude-code',
+        cliSessionId: 'adopt-quiet-native-id',
+      });
+      const restored = makeDaemonSession({ session: { ...closed, status: 'active' } });
+      vi.mocked(sessionStore.getOwnedSession).mockReturnValueOnce(closed);
+      vi.mocked(resumeSession).mockResolvedValueOnce({ ok: true, ds: restored });
+      const deps = makeDeps(scratch);
+
+      await handleCommand(
+        '/adopt',
+        ROOT_ID,
+        makeLarkMessage('/adopt adopt-quiet-id'),
+        deps,
+        LARK_APP_ID,
+      );
+
+      expect(resumeSession).toHaveBeenCalledWith(closed.sessionId, deps.activeSessions);
+      expect(deps.sessionReply).not.toHaveBeenCalled();
+    });
+
     it('resolves a closed Botmux session by its CLI-native id without duplicating ownership', async () => {
       const scratch = makeDaemonSession({
         hasHistory: false,
@@ -10131,7 +10363,7 @@ describe('handleCommand', () => {
         }
       });
 
-      it('/adopt <bare atomcode id> reaches a session beyond the 20-entry display cap via an ID-precise re-query', async () => {
+      it('/adopt <bare atomcode id> reaches a session beyond the 20-entry display cap via a single ID-targeted query', async () => {
         const prevGetBot = vi.mocked(getBot).getMockImplementation();
         vi.mocked(getBot).mockReturnValue({
           config: { larkAppId: LARK_APP_ID, larkAppSecret: 'sec', cliId: 'atomcode', env: { ATOMCODE_HOME: '/tmp/custom-atomcode-bot-home' } },
@@ -10168,13 +10400,11 @@ describe('handleCommand', () => {
 
           expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
           expect(ds.session.cliSessionId).toBe('acp-old-native');
-          // The capped collection stays the first call without targetId...
+          // Direct `/adopt <id>` on AtomCode narrows straight to targetId in one call
+          // without paying an upfront full-store capped scan.
+          expect(list).toHaveBeenCalledTimes(1);
           expect(list.mock.calls[0]![0].limit).toBe(20);
-          expect(list.mock.calls[0]![0].targetId).toBeUndefined();
-          // ...and the direct miss triggers one ID-precise re-query carrying the bare id.
-          const precise = list.mock.calls.find(call => call[0].targetId === 'old-native');
-          expect(precise).toBeTruthy();
-          expect(precise?.[0].limit).toBe(20);
+          expect(list.mock.calls[0]![0].targetId).toBe('old-native');
         } finally {
           resumeStore.list = undefined;
           if (prevGetBot) vi.mocked(getBot).mockImplementation(prevGetBot);
@@ -10182,7 +10412,7 @@ describe('handleCommand', () => {
         }
       });
 
-      it('/adopt <bare atomcode id> keeps the live-pane exclusion on the precise re-query (no second import of a running pane)', async () => {
+      it('/adopt <bare atomcode id> keeps the live-pane exclusion on the targeted query (no second import of a running pane)', async () => {
         const prevGetBot = vi.mocked(getBot).getMockImplementation();
         vi.mocked(getBot).mockReturnValue({
           config: { larkAppId: LARK_APP_ID, larkAppSecret: 'sec', cliId: 'atomcode', env: { ATOMCODE_HOME: '/tmp/custom-atomcode-bot-home' } },
@@ -10235,7 +10465,8 @@ describe('handleCommand', () => {
           expect(ds.session.cliSessionId).toBeUndefined();
           const precise = list.mock.calls.find(call => call[0].targetId === liveNative);
           expect(precise).toBeTruthy();
-          // Both the first collection and the precise re-query carry the live id.
+          // The single targeted collection call carries both the target id and
+          // the same live-pane exclusion set the rendered picker used.
           expect(list.mock.calls[0]![0].exclude?.has(liveNative)).toBe(true);
           expect(precise?.[0].exclude?.has(liveNative)).toBe(true);
         } finally {
@@ -10245,7 +10476,7 @@ describe('handleCommand', () => {
         }
       });
 
-      it('/adopt <atomcode id> still runs the precise re-query when the capped first collection is empty', async () => {
+      it('/adopt <atomcode id> runs the ID-targeted query directly when a capped listing would be empty', async () => {
         const prevGetBot = vi.mocked(getBot).getMockImplementation();
         vi.mocked(getBot).mockReturnValue({
           config: { larkAppId: LARK_APP_ID, larkAppSecret: 'sec', cliId: 'atomcode', env: { ATOMCODE_HOME: '/tmp/custom-atomcode-bot-home' } },
@@ -10254,8 +10485,8 @@ describe('handleCommand', () => {
           botOpenId: 'ou_bot',
         } as any);
         try {
-          // The bounded listing returns nothing (newer candidates starve the scan
-          // caps); only the ID-precise query can see the valid older session.
+          // A non-targeted bounded listing returns nothing (newer candidates
+          // starve the scan caps); the single ID-targeted query sees the older session.
           const list = vi.fn(async (opts: { limit: number; targetId?: string }) =>
             opts.targetId ? [history('acp-old-target', 1)] : []);
           resumeStore.list = list as any;
@@ -12318,6 +12549,84 @@ describe('/role subcommand routing', () => {
     expect(reply).toContain('TEAMROLE_MARKER');
   });
 
+  it('routes raw, mode-only and combined role commands while keeping set as a literal edit', async () => {
+    vi.mocked(readRoleFileStrict).mockReturnValue({ kind: 'readable', content: 'GROUP_ONLY' });
+    const deps = makeDeps(makeDaemonSession());
+    for (const msg of [
+      '/role raw', '/role set-mode append', '/role set-mode replace first\nsecond',
+      '/role set-mode invalid', '/role set --mode append as text',
+    ]) {
+      await handleCommand('/role', ROOT_ID, makeLarkMessage(msg), deps, LARK_APP_ID);
+    }
+    expect(deps.sessionReply).toHaveBeenNthCalledWith(1, ROOT_ID, expect.stringContaining('GROUP_ONLY'), undefined, LARK_APP_ID);
+    expect(writeRoleComposition).toHaveBeenCalledTimes(2);
+    expect(writeRoleComposition).toHaveBeenNthCalledWith(1, LARK_APP_ID, CHAT_ID, 'append', undefined);
+    expect(writeRoleComposition).toHaveBeenNthCalledWith(2, LARK_APP_ID, CHAT_ID, 'replace', 'first\nsecond');
+    expect(writeRoleFile).toHaveBeenCalledTimes(1);
+    expect(writeRoleFile).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID, '--mode append as text');
+  });
+
+  it.each([
+    ['/role set group text', true],
+    ['/role set group text', false],
+    ['/role set-mode append', true],
+    ['/role set-mode replace', false],
+    ['/role set-mode append group text', true],
+    ['/role set-mode append group text', false],
+  ] as const)('reports effective role truncation after a successful "%s" (truncated=%s)', async (command, effectiveTruncated) => {
+    const modeOnlyOrCombined = command.startsWith('/role set-mode ');
+    const write = modeOnlyOrCombined ? writeRoleComposition : writeRoleFile;
+    vi.mocked(resolveRole).mockImplementationOnce(() => {
+      expect(write).toHaveBeenCalledTimes(1);
+      return {
+        content: 'effective role', source: 'chat',
+        compositionMode: command === '/role set-mode replace' ? 'replace' : 'append',
+        effectiveTruncated,
+      };
+    });
+
+    const deps = makeDeps(makeDaemonSession());
+    await handleCommand('/role', ROOT_ID, makeLarkMessage(command), deps, LARK_APP_ID);
+    expect(resolveRole).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID);
+    expect(deps.sessionReply).toHaveBeenCalledTimes(1);
+    const [, reply] = vi.mocked(deps.sessionReply).mock.calls[0];
+    expect(reply.includes(t('role.effective_truncated', undefined, 'zh'))).toBe(effectiveTruncated);
+  });
+
+  it.each([
+    ['/role set', (big: string) => `/role set ${big}`],
+    ['/role set-mode replace', (big: string) => `/role set-mode replace ${big}`],
+  ] as const)('warns about the chat-body cap for oversized %s even when combined truncation is not reported', async (_label, buildCommand) => {
+    // 20,000 CJK chars = 60,000 UTF-8 bytes > the 32 KiB cap; the write path
+    // truncates the body, but resolveRole only flags combined overflow.
+    const big = '字'.repeat(20_000);
+    vi.mocked(resolveRole).mockImplementationOnce(() => ({
+      content: 'effective role', source: 'chat', compositionMode: 'replace', effectiveTruncated: false,
+    }));
+    const deps = makeDeps(makeDaemonSession());
+    await handleCommand('/role', ROOT_ID, makeLarkMessage(buildCommand(big)), deps, LARK_APP_ID);
+    expect(deps.sessionReply).toHaveBeenCalledTimes(1);
+    const [, reply] = vi.mocked(deps.sessionReply).mock.calls[0];
+    expect(reply).toContain(t('role.content_truncated', { max: MAX_ROLE_BYTES }, 'zh'));
+    expect(reply).not.toContain(t('role.effective_truncated', undefined, 'zh'));
+  });
+
+  it('does not add the body-cap notice for an in-limit /role set', async () => {
+    const deps = makeDeps(makeDaemonSession());
+    await handleCommand('/role', ROOT_ID, makeLarkMessage('/role set 短正文'), deps, LARK_APP_ID);
+    expect(deps.sessionReply).toHaveBeenCalledTimes(1);
+    const [, reply] = vi.mocked(deps.sessionReply).mock.calls[0];
+    expect(reply).not.toContain(t('role.content_truncated', { max: MAX_ROLE_BYTES }, 'zh'));
+  });
+
+  it('does not apply a non-empty profile when the target role cannot be read, even with force', async () => {
+    vi.mocked(readRoleProfileEntry).mockReturnValue('PROFILE_ROLE');
+    vi.mocked(readRoleFileStrict).mockReturnValue({ kind: 'read-error', error: 'EISDIR' });
+    const deps = makeDeps(makeDaemonSession());
+    await handleCommand('/role', ROOT_ID, makeLarkMessage('/role profile apply p --force'), deps, LARK_APP_ID);
+    expect(writeRoleComposition).not.toHaveBeenCalled();
+  });
+
   it('routes "/role profile list" through role-profile-store and marks this bot status', async () => {
     vi.mocked(listRoleProfiles).mockReturnValue([{ profileId: 'collab-main', entryCount: 2, updatedAt: null }]);
     vi.mocked(readRoleProfileEntry).mockReturnValue('profile role');
@@ -12331,39 +12640,39 @@ describe('/role subcommand routing', () => {
   });
 
   it('routes "/role profile save <profile>" from the effective role', async () => {
-    vi.mocked(resolveRole).mockReturnValue({ content: 'EFFECTIVE_ROLE', source: 'chat' });
+    vi.mocked(resolveRole).mockReturnValue({ content: 'EFFECTIVE_ROLE', source: 'chat', compositionMode: 'append', effectiveTruncated: false });
     const deps = makeDeps(makeDaemonSession());
     await handleCommand('/role', ROOT_ID, makeLarkMessage('/role profile save collab-main'), deps, LARK_APP_ID);
     expect(resolveRole).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID);
     expect(writeRoleProfileEntry).toHaveBeenCalledWith('/fake/data', 'collab-main', LARK_APP_ID, 'EFFECTIVE_ROLE');
   });
 
-  it('routes "/role profile apply <profile>" to write this chat role when empty', async () => {
+  it('routes "/role profile apply <profile>" to write this chat role in replace mode when empty', async () => {
     vi.mocked(readRoleProfileEntry).mockReturnValue('PROFILE_ROLE');
-    vi.mocked(resolveRoleFile).mockReturnValue(null);
+    vi.mocked(readRoleFileStrict).mockReturnValue({ kind: 'missing' });
     const deps = makeDeps(makeDaemonSession());
     await handleCommand('/role', ROOT_ID, makeLarkMessage('/role profile apply collab-main'), deps, LARK_APP_ID);
     expect(readRoleProfileEntry).toHaveBeenCalledWith('/fake/data', 'collab-main', LARK_APP_ID);
-    expect(resolveRoleFile).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID);
-    expect(writeRoleFile).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID, 'PROFILE_ROLE');
+    expect(readRoleFileStrict).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID);
+    expect(writeRoleComposition).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID, 'replace', 'PROFILE_ROLE');
   });
 
   it('refuses "/role profile apply <profile>" when chat role exists without --force', async () => {
     vi.mocked(readRoleProfileEntry).mockReturnValue('PROFILE_ROLE');
-    vi.mocked(resolveRoleFile).mockReturnValue('EXISTING_CHAT_ROLE');
+    vi.mocked(readRoleFileStrict).mockReturnValue({ kind: 'readable', content: 'EXISTING_CHAT_ROLE' });
     const deps = makeDeps(makeDaemonSession());
     await handleCommand('/role', ROOT_ID, makeLarkMessage('/role profile apply collab-main'), deps, LARK_APP_ID);
-    expect(writeRoleFile).not.toHaveBeenCalled();
+    expect(writeRoleComposition).not.toHaveBeenCalled();
     const reply = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
     expect(reply).toContain('--force');
   });
 
   it('allows "/role profile apply <profile> --force" to overwrite chat role', async () => {
     vi.mocked(readRoleProfileEntry).mockReturnValue('PROFILE_ROLE');
-    vi.mocked(resolveRoleFile).mockReturnValue('EXISTING_CHAT_ROLE');
+    vi.mocked(readRoleFileStrict).mockReturnValue({ kind: 'readable', content: 'EXISTING_CHAT_ROLE' });
     const deps = makeDeps(makeDaemonSession());
     await handleCommand('/role', ROOT_ID, makeLarkMessage('/role profile apply collab-main --force'), deps, LARK_APP_ID);
-    expect(writeRoleFile).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID, 'PROFILE_ROLE');
+    expect(writeRoleComposition).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID, 'replace', 'PROFILE_ROLE');
   });
 
   it('treats an empty role profile entry as clearing this chat role when forced', async () => {
@@ -12929,6 +13238,130 @@ describe('Codex App /effort command', () => {
     await handleCommand('/effort', ROOT_ID, makeLarkMessage(text), deps, LARK_APP_ID);
     expect(updateCodexAppEffort).not.toHaveBeenCalled();
     expect(deps.sessionReply).toHaveBeenCalledWith(ROOT_ID, t('cmd.effort.usage'), undefined, LARK_APP_ID, 'msg_001');
+  });
+
+  it('routes /effort to updateAtomcodeEffort for atomcode sessions without restarting CLI', async () => {
+    const ds = makeDaemonSession({ session: makeSession({ cliId: 'atomcode' }), lastScreenStatus: 'idle' });
+    const deps = makeDeps(ds);
+    vi.mocked(updateAtomcodeEffort).mockResolvedValueOnce({ status: 'future_only', reason: 'cli_next_turn' });
+    await handleCommand('/effort', ROOT_ID, makeLarkMessage('/effort max'), deps, LARK_APP_ID);
+    expect(updateAtomcodeEffort).toHaveBeenCalledWith(ds, 'max', undefined, expect.any(Function), { source: 'command', setBy: 'ou_sender' });
+    expect(updateCodexAppEffort).not.toHaveBeenCalled();
+    expect(deps.sessionReply).toHaveBeenCalledWith(ROOT_ID,
+      t('cmd.effort.cli_next_turn', { effort: 'max', choices: '' }), undefined, LARK_APP_ID, 'msg_001');
+    expect(requestSessionRestart).not.toHaveBeenCalled();
+
+    vi.mocked(updateAtomcodeEffort).mockResolvedValueOnce({ status: 'invalid', choices: ['high', 'max'] });
+    await handleCommand('/effort', ROOT_ID, makeLarkMessage('/effort low'), deps, LARK_APP_ID);
+    expect(deps.sessionReply).toHaveBeenCalledWith(ROOT_ID,
+      t('cmd.effort.invalid', { effort: 'low', choices: 'high, max' }), undefined, LARK_APP_ID, 'msg_001');
+
+    vi.mocked(updateAtomcodeEffort).mockResolvedValueOnce({ status: 'unavailable' });
+    await handleCommand('/effort', ROOT_ID, makeLarkMessage('/effort high'), deps, LARK_APP_ID);
+    expect(deps.sessionReply).toHaveBeenCalledWith(ROOT_ID,
+      t('cmd.effort.atomcode_unavailable', { effort: 'high', choices: '' }), undefined, LARK_APP_ID, 'msg_001');
+
+    await handleCommand('/effort', ROOT_ID, makeLarkMessage('/effort'), deps, LARK_APP_ID);
+    expect(deps.sessionReply).toHaveBeenCalledWith(ROOT_ID,
+      t('cmd.effort.atomcode_usage'), undefined, LARK_APP_ID, 'msg_001');
+
+    // Pre-Turn-1 cliSessionId binding (undefined -> acp-turn1) must keep canApply() returning true.
+    ds.session.cliSessionId = undefined;
+    let canApplyResult: boolean | undefined;
+    vi.mocked(updateAtomcodeEffort).mockImplementationOnce(async (target, _effort, _timeout, canApply) => {
+      target.session.cliSessionId = 'acp-turn1';
+      canApplyResult = canApply?.();
+      return { status: 'future_only', reason: 'cli_next_turn' };
+    });
+    await handleCommand('/effort', ROOT_ID, makeLarkMessage('/effort max'), deps, LARK_APP_ID);
+    expect(canApplyResult).toBe(true);
+  });
+
+  it('hot-switches AtomCode /modelpin live, rolls back on invalid, and falls back to restart on unavailable', async () => {
+    vi.mocked(getBot).mockImplementation(((id?: string) => ({
+      ...defaultGetBot(id),
+      config: { ...defaultGetBot(id).config, cliId: 'atomcode' as const },
+    })) as any);
+    const worker = { killed: false, send: vi.fn() } as any;
+    const ds = makeDaemonSession({
+      worker,
+      workerReady: true,
+      cliReady: true,
+      lastScreenStatus: 'idle',
+      session: makeSession({
+        cliId: 'atomcode',
+        backendType: 'pty',
+        cliLaunchSnapshot: { cliId: 'atomcode', model: 'AtomGit-qwen3.8-27b', reasoningEffort: 'high' } as any,
+      }),
+    });
+    const deps = makeDeps(ds);
+
+    // 1. Live hot-switch applied -> no restart
+    vi.mocked(updateAtomcodeRuntimeConfig).mockResolvedValueOnce({ status: 'applied' });
+    await handleCommand('/modelpin', ROOT_ID, makeLarkMessage('/modelpin AtomGit-glm5.3-flash high'), deps, LARK_APP_ID);
+    expect(updateAtomcodeRuntimeConfig).toHaveBeenCalledWith(ds);
+    expect(requestSessionRestart).not.toHaveBeenCalled();
+    expect(ds.session.modelPin).toMatchObject({ model: 'AtomGit-glm5.3-flash', effort: 'high' });
+    expect(String(vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1])).toContain('已实时热切换生效（无需重启 CLI）');
+
+    // 2. Invalid -> restores previous modelPin
+    vi.mocked(updateAtomcodeRuntimeConfig).mockResolvedValueOnce({ status: 'invalid', choices: ['AtomGit-qwen3.8-27b', 'AtomGit-glm5.3-flash'] });
+    await handleCommand('/modelpin', ROOT_ID, makeLarkMessage('/modelpin nonexistent-model max'), deps, LARK_APP_ID);
+    expect(requestSessionRestart).not.toHaveBeenCalled();
+    expect(ds.session.modelPin).toMatchObject({ model: 'AtomGit-glm5.3-flash', effort: 'high' });
+    expect(String(vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1])).toContain('已恢复原话题模型设置');
+
+    // 3. Invalid after concurrent pin overwrite -> does NOT clobber newer pin
+    const concurrentPin = { model: 'AtomGit-qwen3.8-27b', effort: 'max' as const, source: 'command' as const, setBy: 'ou_other', setAt: new Date().toISOString() };
+    vi.mocked(updateAtomcodeRuntimeConfig).mockImplementationOnce(async (target) => {
+      target.session.modelPin = concurrentPin;
+      return { status: 'invalid', choices: ['AtomGit-qwen3.8-27b'] };
+    });
+    await handleCommand('/modelpin', ROOT_ID, makeLarkMessage('/modelpin stale-bad-model max'), deps, LARK_APP_ID);
+    expect(ds.session.modelPin).toBe(concurrentPin);
+
+    // 4. Unavailable -> falls back to requestSessionRestart
+    vi.mocked(updateAtomcodeRuntimeConfig).mockResolvedValueOnce({ status: 'unavailable' });
+    await handleCommand('/modelpin', ROOT_ID, makeLarkMessage('/modelpin AtomGit-qwen3.8-27b max'), deps, LARK_APP_ID);
+    expect(requestSessionRestart).toHaveBeenCalledTimes(1);
+  });
+
+  it('AtomCode /modelpin invalid: rollback write failure is reported honestly and the rejected pin stays', async () => {
+    // 复审 P2（PR #4273）：首次 pin 写入成功、ACP 判 invalid 后回滚写库抛错时，
+    // 不得回复「已恢复原话题模型设置」；必须告知回滚失败、被拒配置仍保存。
+    vi.mocked(getBot).mockImplementation(((id?: string) => ({
+      ...defaultGetBot(id),
+      config: { ...defaultGetBot(id).config, cliId: 'atomcode' as const },
+    })) as any);
+    const worker = { killed: false, send: vi.fn() } as any;
+    const ds = makeDaemonSession({
+      worker,
+      workerReady: true,
+      cliReady: true,
+      lastScreenStatus: 'idle',
+      session: makeSession({
+        cliId: 'atomcode',
+        backendType: 'pty',
+        cliLaunchSnapshot: { cliId: 'atomcode', model: 'AtomGit-qwen3.8-27b', reasoningEffort: 'high' } as any,
+      }),
+    });
+    const deps = makeDeps(ds);
+    // 第一次 writeSessionModelPin（写入被拒新 pin）成功；第二次（回滚到 beforePin）存储失败。
+    vi.mocked(writeSessionModelPin)
+      .mockImplementationOnce((target: any, pin: any) => { target.session.modelPin = pin; return true; })
+      .mockImplementationOnce(() => { throw new Error('SQLITE_READONLY'); });
+    vi.mocked(updateAtomcodeRuntimeConfig).mockResolvedValueOnce({
+      status: 'invalid', choices: ['AtomGit-qwen3.8-27b', 'AtomGit-glm5.3-flash'],
+    });
+
+    await handleCommand('/modelpin', ROOT_ID, makeLarkMessage('/modelpin rejected-model max'), deps, LARK_APP_ID);
+
+    // 回滚失败后内存中仍是本次被拒的 pin（真实实现的写失败补偿同样回到被拒 pin）。
+    expect(ds.session.modelPin).toMatchObject({ model: 'rejected-model', effort: 'max' });
+    const reply = String(vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1]);
+    expect(reply).toContain('回滚失败');
+    expect(reply).not.toContain('已恢复原话题模型设置');
+    expect(requestSessionRestart).not.toHaveBeenCalled();
   });
 
   it('rejects unauthorized callers and missing sessions', async () => {

@@ -85,7 +85,7 @@ export class SessionEventGateway {
       // zero-prompt session a local final without that record is not delivered.
       const unboundCurrent = sameWorker(state.worker, channel) && sameRuntime(state.activeRuntime, runtime)
         && (['turn_execution_started', 'native_input_consumed', 'turn_terminal', 'final_output'].includes(type)
-          || (execution.phase === 'queued' && ['managed_turn_origin', 'managed_turn_origin_revoked', 'codex_app_dispatch_transition', 'capture_identity', 'terminal_turn_started'].includes(type)));
+          || (execution.phase === 'queued' && ['managed_turn_origin', 'managed_turn_origin_revoked', 'codex_app_dispatch_transition', 'capture_identity', 'terminal_turn_started', 'user_notify'].includes(type)));
       const sourceRuntime = execution.runtime ? this.store.runtime(this.session, execution.runtime.runtimeId) : undefined;
       const sameContinuedExecutionRuntime = !!execution.runtime && sameWorker(state.worker, channel)
         && (this.store.runtimeContinues(this.session, execution.runtime, runtime, channel)

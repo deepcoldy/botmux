@@ -171,6 +171,23 @@ describe('botmux preset export — CLI boundary', () => {
     expect(out.stderr).toMatch(/没有 team 级角色|没有.*角色/);
   });
 
+  it('exports append as an effective snapshot and does not create a snapshot for a default-only group', () => {
+    const dir = join(dataDir, 'roles', APP_WITH_ROLE);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'oc_append.md'), 'group supplement');
+    writeFileSync(join(dir, 'oc_append.meta.json'), JSON.stringify({ compositionMode: 'append' }));
+    writeFileSync(join(dir, 'oc_replace.md'), 'replacement');
+    for (const [chatId, effective] of [
+      ['oc_append', '# 后端\nINTERNAL_NOTE_xyz\n\ngroup supplement'],
+      ['oc_replace', 'replacement'],
+      ['oc_inherit', undefined],
+    ] as const) {
+      const out = runCli(['preset', 'export', APP_WITH_ROLE, '--from-chat', chatId, '--out', '-', '--yes']);
+      expect(out.status).toBe(0);
+      expect(JSON.parse(out.stdout).teamRole).toBe(effective);
+    }
+  });
+
   it('value-less --from-chat errors instead of silently exporting team role', () => {
     const out = runCli(['preset', 'export', APP_WITH_ROLE, '--from-chat', '--yes']);
     expect(out.status).toBe(1);

@@ -117,6 +117,10 @@ export interface DaemonSession {
    * separate from workerPort because backends without a Web Terminal still
    * emit screen/idle/screenshot updates and support native local attach. */
   workerReady?: boolean;
+  /** Current worker generation's auto-title polling control. In-memory only;
+   *  config changes trigger (or invalidate) it without restarting the worker.
+   *  The exit handler clears it only when it still owns this exact handle. */
+  cliAutoTitleControl?: { trigger(): void; dispose(): void };
   /** True while the CURRENT CLI generation's prompt is known idle/ready.
    *  Set by the worker's `prompt_ready` IPC; cleared on spawn / restart /
    *  `claude_exit` / worker retirement, and when a MiniMax compact card request
@@ -714,6 +718,17 @@ export interface DaemonSession {
   /** A completed turn whose CoT message is left open while background tasks
    *  run; closing it renders 「任务已完成」. See finalizeOrHoldCotMessage. */
   cotHeldForBackground?: { turnId: string; dispatchAttempt?: number };
+  /** Working→idle deferred the ✋→✅ reaction swap because background tasks
+   *  were still running at that edge. The exact ack batch and its worker
+   *  turn/attempt/generation are captured together: old-turn frames cannot
+   *  evict or widen the snapshot, and a replacement generation cannot settle
+   *  it. Cleared on a proven newer working turn, CLI loss, or snapshot drain. */
+  turnReactionsDeferredForBackground?: {
+    ackMessageIds: string[];
+    turnId?: string;
+    dispatchAttempt?: number;
+    workerGeneration: number;
+  };
   /** answerRequired turns need two independent settlement facts. A map avoids
    * a newer terminal evicting an older turn whose durable reply is still due. */
   requiredReplyCotHolds?: Map<string, {
@@ -1213,6 +1228,13 @@ export interface DaemonSession {
   pendingWaitPromises?: Map<string, { resolve: (text: string) => void; reject?: (err: Error) => void; createdAt?: number }>;
   /** Bounded HTTP terminal tombstones: late outputs cannot fall through to IM. */
   settledHttpTerminalTurns?: Set<string>;
+  /** Codex recovery (runtime only): failure codes the current logical turn's
+   *  recovery owns, fixed from the switches on at its admission. A failure
+   *  reaches the daemon as two IPCs in either order; a switch flipped between
+   *  them must not make one IPC see the failure as owned and the other not
+   *  (no card, or two). Switch changes apply to ownership from the next turn;
+   *  turning one off still stops continuing the current failure. */
+  codexRecoveryOwnedCodes?: Set<string>;
   /** Async webhook trigger state keyed by triggerId. `sessionId` polling reads
    *  `latestAsyncTriggerId`; callers that need exact-match semantics can also
    *  pass the triggerId returned by the initial async activation response. */
@@ -1224,6 +1246,10 @@ export interface DaemonSession {
     content?: string;
     errorCode?: 'trigger_failed';
     terminalErrorCode?: string;
+    /** Fresh virtual HTTP admission has deferred, and no worker owns the input yet. */
+    awaitingWorkerAdmission?: true;
+    /** A pre-spawn host-memory rejection awaiting its durable terminal write. */
+    hostMemoryRejectedAt?: number;
     /** In memory only (never in the durable async store): the provider's raw
      *  error text and the screen tail the worker's failed terminal carried,
      *  masked and clipped (services/turn-failure-diagnostics). */

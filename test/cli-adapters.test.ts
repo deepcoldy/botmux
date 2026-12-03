@@ -1489,6 +1489,15 @@ describe('dsh buildArgs (runner model)', () => {
   const adapter = createDshAdapter('/opt/dsh/bin/dsh');
   const originalBridgeFlag = process.env.BOTMUX_DSH_ASK_BRIDGE;
 
+  it('forwards exact resume identity and keeps fresh launches distinct', () => {
+    const resumed = adapter.buildArgs({ sessionId: 'topic-a', resume: true, resumeSessionId: 'session-native-a' });
+    expect(resumed).toContain('--resume');
+    expect(resumed[resumed.indexOf('--resume-session-id') + 1]).toBe('session-native-a');
+    const fresh = adapter.buildArgs({ sessionId: 'topic-b', resume: false, resumeSessionId: 'stale-id' });
+    expect(fresh).not.toContain('--resume');
+    expect(fresh).not.toContain('stale-id');
+  });
+
   beforeEach(() => {
     process.env.BOTMUX_DSH_ASK_BRIDGE = '0';
   });
@@ -2193,10 +2202,10 @@ describe('cursor buildArgs', () => {
 
   it('delivers the opening prompt through argv and enables post-ready type-ahead', () => {
     expect(adapter.passesInitialPromptViaArgs).toBe(true);
-    // The positional prompt historically counted toward the inline launch
-    // budget; 8192 matches OpenCode and is retained so short turns stay on
-    // argv while longer ones defer until readyPattern.
-    expect(adapter.maxInitialPromptArgBytes).toBe(8192);
+    // Lark-sized opening prompts (10–19 KB) stay on argv; the budget itself
+    // is covered in initial-prompt-arg-limit.test.ts. Longer ones defer until
+    // readyPattern.
+    expect(adapter.maxInitialPromptArgBytes).toBeGreaterThan(19_000);
     expect(adapter.readyPattern?.test('  → Plan, search, build anything')).toBe(true);
     expect(adapter.deferFirstPromptTimeoutUntilReady).toBe(true);
     expect(adapter.supportsTypeAhead).toBe(true);
