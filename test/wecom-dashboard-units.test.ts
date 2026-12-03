@@ -276,6 +276,10 @@ describe('WeCom gateway control, config discovery, and native command triggers',
     await bridge.tick();
     expect(trigger.mock.calls[1][0].envelope.rawText).toBe('New template\n\nadditional input');
     expect(trigger.mock.calls[1][0].target.sessionId).toBe('session');
+    // WeCom delivers group messages with the bot mention in the text.
+    await receive('mention', '@native-bot /solve with a mention');
+    await bridge.tick();
+    expect(trigger.mock.calls[2][0].envelope.rawText).toBe('New template\n\nwith a mention');
 
     await patch({ botConfig: { customPassthroughCommands: ['/native-command'] }, commandTriggers: null });
     for (const cmd of ['/stop', '/model', '/native-command', '/bad command']) {

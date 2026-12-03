@@ -509,3 +509,134 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     expect(await defaultsRes.json()).toMatchObject({ envelopeInjection: 'auto' });
   });
 });
+
+describe('R30 PUT /api/bot-agent 同请求切换 cliConfigDir 与 model 时按最终目标根授权', () => {
+  const APP = 'pr4370_r30_ipc';
+  const RELAY_KEYS = ['ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY', 'BOTMUX_SANDBOX'] as const;
+  let dir: string;
+  let rootA: string;
+  let rootB: string;
+  let emptyHome: string;
+  let configPath: string;
+  let handle: IpcServerHandle | null = null;
+  let prevBotsConfig: string | undefined;
+  let prevGlobalConfig: string | undefined;
+  let savedEnv: Record<string, string | undefined> = {};
+
+  const putAgent = (body: Record<string, unknown>) => fetch(`http://127.0.0.1:${handle!.port}/api/bot-agent`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    // /api/bot-agent 要求 body.cliId（Dashboard 始终随完整 Agent 表单提交）。
+    body: JSON.stringify({ cliId: 'claude-code', ...body }),
+  });
+  const diskBot = () => JSON.parse(readFileSync(configPath, 'utf8'))[0] as Record<string, unknown>;
+  const writeSettings = (root: string, settings: unknown) =>
+    writeFileSync(join(root, 'settings.json'), JSON.stringify(settings));
+
+  beforeEach(async () => {
+    dir = mkdtempSync(join(tmpdir(), 'pr4370-r30-dir-'));
+    rootA = mkdtempSync(join(tmpdir(), 'pr4370-r30-a-'));
+    rootB = mkdtempSync(join(tmpdir(), 'pr4370-r30-b-'));
+    emptyHome = mkdtempSync(join(tmpdir(), 'pr4370-r30-home-'));
+    configPath = join(dir, 'bots.json');
+    savedEnv = {};
+    for (const key of RELAY_KEYS) {
+      savedEnv[key] = process.env[key];
+      delete process.env[key];
+    }
+    prevBotsConfig = process.env.BOTS_CONFIG;
+    process.env.BOTS_CONFIG = configPath;
+    prevGlobalConfig = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+    process.env.BOTMUX_GLOBAL_CONFIG_FILE = join(dir, 'global-config.json');
+    writeFileSync(configPath, JSON.stringify([
+      { larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code', cliConfigDir: rootA },
+    ]), null, 2);
+    __testOnly_resetBotRegistry();
+    loadBotConfigs().forEach((c: any) => registerBot(c));
+    setLarkAppId(APP);
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+  });
+
+  afterEach(async () => {
+    if (handle) await handle.close();
+    handle = null;
+    setLarkAppId('');
+    __testOnly_resetBotRegistry();
+    for (const key of RELAY_KEYS) {
+      if (savedEnv[key] === undefined) delete process.env[key];
+      else process.env[key] = savedEnv[key];
+    }
+    if (prevBotsConfig === undefined) delete process.env.BOTS_CONFIG;
+    else process.env.BOTS_CONFIG = prevBotsConfig;
+    if (prevGlobalConfig === undefined) delete process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+    else process.env.BOTMUX_GLOBAL_CONFIG_FILE = prevGlobalConfig;
+    for (const d of [dir, rootA, rootB, emptyHome]) rmSync(d, { recursive: true, force: true });
+  });
+
+  it('场景1：旧根 A 无 replace、新根 B=replace[b-only]，同请求写 opus+cliConfigDir=B 按目标根拒绝且不落盘', async () => {
+    // Kimi R28/R29 review 6164195656 双向复现之一：旧代码在 cliConfigDir
+    // 落盘前按旧根 A 授权 → 200，最终磁盘 B+opus（名单外模型持久化）。
+    writeSettings(rootA, {});
+    writeSettings(rootB, {
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'b-only' }] },
+    });
+    const res = await putAgent({ model: 'opus', cliConfigDir: rootB });
+    expect(res.status).toBe(400);
+    const body = await res.json();
+    expect(body).toMatchObject({ ok: false, error: 'config_selection_changed' });
+    const disk = diskBot();
+    expect(disk.cliConfigDir).toBe(rootA);
+    expect(disk.model).toBeUndefined();
+  });
+
+  it('场景2：旧根 A=replace[a-only]、新根 B=append，同请求写 opus+cliConfigDir=B 按目标根放行并落盘', async () => {
+    // 双向复现之二：旧代码按旧根 A 误拒合法的 B+opus（400 config_selection_changed）。
+    writeSettings(rootA, {
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'a-only' }] },
+    });
+    writeSettings(rootB, {
+      modelPicker: { options: [{ model: 'b-append' }] },
+    });
+    const res = await putAgent({ model: 'opus', cliConfigDir: rootB });
+    expect(res.status).toBe(200);
+    await expect(res.json()).resolves.toMatchObject({ ok: true });
+    const disk = diskBot();
+    expect(disk.cliConfigDir).toBe(rootB);
+    expect(disk.model).toBe('opus');
+  });
+
+  it('保留语义：请求不含 cliConfigDir 时沿用当前根并按该根授权（名单外拒、名单内放）', async () => {
+    writeSettings(rootA, {
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'a-only' }] },
+    });
+    const denied = await putAgent({ model: 'opus' });
+    expect(denied.status).toBe(400);
+    const deniedBody = await denied.json();
+    expect(deniedBody).toMatchObject({ error: 'config_selection_changed' });
+    expect(diskBot().cliConfigDir).toBe(rootA);
+
+    const allowed = await putAgent({ model: 'a-only' });
+    expect(allowed.status).toBe(200);
+    const disk = diskBot();
+    expect(disk.cliConfigDir).toBe(rootA);
+    expect(disk.model).toBe('a-only');
+  });
+
+  it('清除语义：cliConfigDir=null 时目标根为空，不被旧 replace 根误拒且字段落盘清除', async () => {
+    const savedHome = process.env.HOME;
+    process.env.HOME = emptyHome;
+    writeSettings(rootA, {
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'a-only' }] },
+    });
+    try {
+      const res = await putAgent({ model: 'opus', cliConfigDir: null });
+      expect(res.status).toBe(200);
+      const disk = diskBot();
+      expect(disk.cliConfigDir).toBeUndefined();
+      expect(disk.model).toBe('opus');
+    } finally {
+      if (savedHome === undefined) delete process.env.HOME;
+      else process.env.HOME = savedHome;
+    }
+  });
+});
