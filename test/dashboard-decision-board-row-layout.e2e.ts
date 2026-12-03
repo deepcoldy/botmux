@@ -161,14 +161,20 @@ describe('decision board: a long free-text stage never squeezes the title', () =
     });
   }
 
-  it('detail timeline distinguishes delivery receipts from steward progress in the sidebar', async () => {
+  it('detail timeline renders receipt and note as distinct event kinds in the sidebar', async () => {
     await open(350, `?seq=${SHORT_SEQ}`, '.dboard-history .dboard-event:first-child');
     const history = page.locator('.dboard-history');
     const events = history.locator('.dboard-event');
     expect(await events.count()).toBe(2);
-    const [receipt, note] = await events.locator('.dboard-event-kind').allTextContents();
-    expect(receipt?.trim()).toBe('上报回执');
-    expect(note?.trim()).toBe('备注');
+    const kindSpans = events.locator('.dboard-event-kind');
+    // 语义类型钉在 data-event-kind（持久化/线协议枚举）；不钉当前翻译措辞，
+    // 等价文案调整不应误红（仓库测试约束：不钉文案）。
+    expect(await kindSpans.evaluateAll(nodes => nodes.map(n => n.getAttribute('data-event-kind'))))
+      .toEqual(['receipt', 'note']);
+    const labels = await kindSpans.allTextContents();
+    expect(labels[0]?.trim().length).toBeGreaterThan(0);
+    expect(labels[1]?.trim().length).toBeGreaterThan(0);
+    expect(labels[0]?.trim()).not.toBe(labels[1]?.trim());
     const screenshot = process.env.BOTMUX_TEST_BOARD_RECEIPT_SCREENSHOT;
     if (screenshot) await history.screenshot({ path: screenshot });
   });
