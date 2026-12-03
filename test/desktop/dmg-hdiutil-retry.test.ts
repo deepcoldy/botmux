@@ -13,12 +13,14 @@ interface Harness {
   calls: string[][];
   sleeps: number[];
   cleanups: number[];
+  logs: string[];
 }
 
 function setup(scripted: HdiResult[]): Harness {
   const calls: string[][] = [];
   const sleeps: number[] = [];
   const cleanups: number[] = [];
+  const logs: string[] = [];
   const runHdiutilCreate = (args: string[]): HdiResult => {
     calls.push(args);
     // Reuse the last scripted result once the scripted sequence is exhausted.
@@ -31,9 +33,9 @@ function setup(scripted: HdiResult[]): Harness {
       runHdiutilCreate,
       sleep: (ms) => sleeps.push(ms),
       cleanupBetweenRetries: () => cleanups.push(1),
-      log: () => {},
+      log: (message) => logs.push(message),
     });
-  return { run, calls, sleeps, cleanups };
+  return { run, calls, sleeps, cleanups, logs };
 }
 
 const busyResult = (arch: 'arm64' | 'x64' = 'x64'): HdiResult => ({
@@ -90,6 +92,12 @@ describe('createDmgWithRetry', () => {
     expect(h.calls).toHaveLength(2);
     expect(h.sleeps).toEqual([DMG_CREATE_RETRY_DELAY_MS[0]]);
     expect(h.cleanups).toHaveLength(1);
+    // The retry must announce itself with the signature, attempt budget and delay
+    // so the production logger wiring keeps the retry observable in CI logs.
+    expect(h.logs).toHaveLength(1);
+    expect(h.logs[0]).toMatch(/Resource busy/);
+    expect(h.logs[0]).toMatch(/attempt 1\/3/);
+    expect(h.logs[0]).toContain(String(DMG_CREATE_RETRY_DELAY_MS[0]));
   });
 
   it('exhausts all attempts on persistent Resource busy and throws with the busy cause', () => {
@@ -99,6 +107,10 @@ describe('createDmgWithRetry', () => {
     expect(h.sleeps).toEqual(DMG_CREATE_RETRY_DELAY_MS);
     // Cleanup runs before each retry, i.e. after attempts 1..max-1.
     expect(h.cleanups).toHaveLength(DMG_CREATE_MAX_ATTEMPTS - 1);
+    // One announcement per retry (after attempts 1..max-1), each naming its attempt.
+    expect(h.logs).toHaveLength(DMG_CREATE_MAX_ATTEMPTS - 1);
+    expect(h.logs[0]).toMatch(/attempt 1\/3/);
+    expect(h.logs[1]).toMatch(/attempt 2\/3/);
   });
 
   it('does not retry non-busy hdiutil errors and does not sleep or clean up', () => {

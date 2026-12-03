@@ -341,6 +341,9 @@ function main() {
           rmSync(dmgPath, { force: true });
         },
         sleep: (ms) => spawnSync('sleep', [String(Math.max(1, Math.round(ms / 1000)))], { stdio: 'ignore' }),
+        // Surface each retry in the CI log so the bounded retry is observable
+        // when the transient contention actually fires on a macOS runner.
+        log: (message) => console.log(message),
       });
     } catch (error) {
       rmSync(dmgStaging, { recursive: true, force: true });
