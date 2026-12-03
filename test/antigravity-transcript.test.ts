@@ -734,6 +734,49 @@ describe('hasAntigravityTranscriptPendingTasks & multi-task/daemon tracking', ()
     expect(hasAntigravityTranscriptPendingTasks(path)).toBe(false);
   });
 
+  it('keeps background command pending across NotificationTimeoutSeconds still-running reminders until final completion', () => {
+    const t1 = `${convId}/task-701`;
+    writeFileSync(path, [
+      line(userRecord('跑远程 UT')),
+      line(plannerStep({ step: 1, toolCalls: [{ name: 'run_command', args: { CommandLine: '"bash run_test.sh"', NotificationTimeoutSeconds: 600 } }] })),
+      line(taskRunning(2, t1, 'bash run_test.sh')),
+      line(plannerStep({ step: 3, content: '已启动远程 UT，等待执行完成。' })),
+    ].join(''));
+    expect(hasAntigravityTranscriptPendingTasks(path)).toBe(true);
+
+    // 600s NotificationTimeoutSeconds fires a non-terminal progress notice from the same task sender.
+    appendFileSync(path, line(taskDoneMsg(4, t1, 'Background command is still running after 600s: bash run_test.sh')));
+    expect(hasAntigravityTranscriptPendingTasks(path)).toBe(true);
+    const afterNotice = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
+    expect(afterNotice.state.hasPendingTask).toBe(true);
+    expect(afterNotice.state.pendingTaskIds).toEqual([t1]);
+    expect(afterNotice.state.provisionalFinal).toBeUndefined();
+    expect(afterNotice.events.filter(e => e.kind === 'assistant_final')).toEqual([]);
+
+    // Planner wakes up, checks progress with a foreground command, and writes an interim status note.
+    appendFileSync(path, [
+      line(plannerStep({ step: 5, toolCalls: [{ name: 'run_command', args: { CommandLine: '"tail -n 20 ut.log"' } }] })),
+      line({ step_index: 6, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'Command exited with code 0.\ncompiling...' }),
+      line(plannerStep({ step: 7, content: '远程 UT 正在编译运行，继续等待完成。' })),
+    ].join(''));
+    expect(hasAntigravityTranscriptPendingTasks(path)).toBe(true);
+    const afterInterimCheck = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
+    expect(afterInterimCheck.state.hasPendingTask).toBe(true);
+    expect(afterInterimCheck.state.pendingTaskIds).toEqual([t1]);
+    expect(afterInterimCheck.events.filter(e => e.kind === 'assistant_final')).toEqual([]);
+
+    // Real terminal notification finally clears the wait and allows flushing the final answer.
+    appendFileSync(path, [
+      line(taskDoneMsg(8, t1, `Task id "${t1}" finished with result:\nCommand exited with code 0.`)),
+      line(plannerStep({ step: 9, content: '远程 UT 全部通过。' })),
+    ].join(''));
+    expect(hasAntigravityTranscriptPendingTasks(path)).toBe(false);
+    const afterFinish = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
+    expect(afterFinish.state.hasPendingTask).toBeUndefined();
+    expect(afterFinish.state.pendingTaskIds).toBeUndefined();
+    expect(afterFinish.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual(['远程 UT 全部通过。']);
+  });
+
   it('tracks multiple concurrent background tasks independently until all finish', () => {
     const t1 = `${convId}/task-10`;
     const t2 = `${convId}/task-11`;
@@ -2418,6 +2461,32 @@ describe('Antigravity preempted one-shot schedule timer settlement', () => {
     expect(scan.hasUnclosedTailActivity).toBe(false);
     expect(scan.flushedTrailingFinal).toBeDefined();
     expect(scan.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual([finalReply]);
+    expect(antigravityRestartTurnOpen(scan, BEFORE_MS)).toBe(false);
+  });
+
+  it('settles a proven schedule timer even when its prompt exactly matches the still-running template', () => {
+    const timerId = `${convId}/task-196`;
+    const prompt = 'Background command is still running after 600s: check the fleet';
+    const records = [
+      userRec(182, '设置定时检查', 0),
+      plannerRec(195, {
+        toolCalls: [scheduleCall({ DurationSeconds: 20, Prompt: prompt, TimerCondition: 'never' })],
+      }, 5),
+      bgRunningRec(196, timerId, `Timer: 20s, Prompt: ${prompt}`, 6),
+      plannerRec(197, { content: '等待定时检查...' }, 7),
+      sysMsgRec(198, timerId, prompt, { offsetSec: 12 }),
+      plannerRec(199, { content: '定时检查已完成。' }, 13),
+    ];
+
+    const settled = drainIncrementally(path, records, { flushAtEnd: true });
+    expect(settled.state.pendingTaskIds).toBeUndefined();
+    expect(hasAntigravityPendingTasks(settled.state)).toBe(false);
+    expect(settled.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual(['定时检查已完成。']);
+
+    const scan = drainAntigravityTranscriptForRestartScan(path, 0, BEFORE_MS);
+    expect(scan.hasUnclosedTailActivity).toBe(false);
+    expect(scan.flushedTrailingFinal).toBeDefined();
+    expect(scan.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual(['定时检查已完成。']);
     expect(antigravityRestartTurnOpen(scan, BEFORE_MS)).toBe(false);
   });
 

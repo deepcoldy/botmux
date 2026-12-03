@@ -51,6 +51,7 @@ import {
 } from './preferences.js';
 import { OPEN_CREATE_SESSION_EVENT, consumePendingCreateSession } from './create-session-entry.js';
 import { clearHashQueryParam, hashQueryParam } from './dashboard-routes.js';
+import { useClosedHistorySearch } from './closed-history-search.js';
 import {
   CLI_FILTER_OPTIONS,
   ICON,
@@ -2503,6 +2504,9 @@ export function SessionsPage(): React.JSX.Element {
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
   const [hiddenColumns, setHiddenColumns] = useState<Set<string>>(() => new Set(readStoredHiddenTableColumns(windowStorage())));
   const [viewMode, setViewMode] = useState<SessionsViewMode>(() => readStoredSessionsViewMode(windowStorage()));
+  const mayShowClosed = filters.status === 'closed' || filters.status === SESSION_STATUS_ANY
+    || (viewMode === 'kanban' && filters.status === '');
+  useClosedHistorySearch(bootstrapped && closedCursor !== null && mayShowClosed ? filters.q : '', undefined, null);
   const [tableLimit, setTableLimit] = useState(TABLE_PAGE_SIZE);
   const viewStageInitialRef = useRef(true);
   const viewStageRef = useRef<HTMLDivElement | null>(null);
@@ -3371,7 +3375,7 @@ export function SessionsPage(): React.JSX.Element {
       />
       {bootstrapped && closedCursor !== null ? (
         <div className="sessions-history-pagination" role="status">
-          <span>{t('sessions.historyPartial', { count: closedTotal })}</span>{' '}
+          <span>{t(mayShowClosed && filters.q.trim() ? 'sessions.historySearchPartial' : 'sessions.historyPartial', { count: closedTotal })}</span>{' '}
           <button type="button" disabled={historyLoading} onClick={() => void loadMoreHistory()}>
             {t(historyLoading ? 'sessions.historyLoading' : 'sessions.historyLoadMore')}
           </button>
