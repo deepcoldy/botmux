@@ -324,10 +324,29 @@ function main() {
     try {
       run(root, 'ditto', [appDir, join(dmgStaging, 'Botmux.app')]);
       symlinkSync('/Applications', join(dmgStaging, 'Applications'));
-      run(root, 'hdiutil', ['create', '-volname', 'Botmux', '-srcfolder', dmgStaging, '-ov', '-format', 'UDZO', dmgPath]);
-    } finally {
+      createDmgWithRetry({
+        dmgPath,
+        stagingDir: dmgStaging,
+        runHdiutilCreate: (args) => {
+          const result = spawnSync('hdiutil', args, { cwd: root, encoding: 'utf-8' });
+          // Forward hdiutil's own progress/error output so it stays in the CI log.
+          if (result.stdout) process.stdout.write(result.stdout);
+          if (result.stderr) process.stderr.write(result.stderr);
+          return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '', error: result.error };
+        },
+        cleanupBetweenRetries: () => {
+          // Scope to the volume name and target DMG this job owns; never detach
+          // arbitrary images or touch mounts unrelated to this build.
+          spawnSync('hdiutil', ['detach', '/Volumes/Botmux', '-force'], { stdio: 'ignore' });
+          rmSync(dmgPath, { force: true });
+        },
+        sleep: (ms) => spawnSync('sleep', [String(Math.max(1, Math.round(ms / 1000)))], { stdio: 'ignore' }),
+      });
+    } catch (error) {
       rmSync(dmgStaging, { recursive: true, force: true });
+      fail(error?.message ?? String(error));
     }
+    rmSync(dmgStaging, { recursive: true, force: true });
     console.log(`✓ ${dmgPath} (${mb(statSync(dmgPath).size)})`);
   }
 
@@ -423,6 +442,83 @@ function du(path) {
 
 function mb(bytes) {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+// Shared macOS runners occasionally fail `hdiutil create` with
+// "hdiutil: create failed - Resource busy" while a previous image/mount is still
+// being released or Spotlight scans the staging directory. The contention is
+// transient; retry only that exact signature and let every other error fail at
+// once. See issue #4506 (arm64 and x64 DMG builds both hit it in CI).
+export const DMG_CREATE_MAX_ATTEMPTS = 3;
+export const DMG_CREATE_RETRY_DELAY_MS = [2_000, 5_000];
+
+export function isTransientHdiutilBusy(output) {
+  return /resource busy/i.test(String(output ?? ''));
+}
+
+/**
+ * Create a DMG with bounded retries for transient hdiutil contention.
+ * Side-effecting pieces are injected so the policy is unit-tested without
+ * macOS or real processes.
+ *
+ * @param {object} options
+ * @param {string} options.dmgPath Destination DMG path (owned by this job).
+ * @param {string} options.stagingDir Folder passed to `hdiutil create -srcfolder`.
+ * @param {string} [options.volumeName] hdiutil volume name (default "Botmux").
+ * @param {number} [options.maxAttempts] Total attempts (default 3).
+ * @param {number[]} [options.retryDelayMs] Delay before each retry (ms).
+ * @param {(args: string[]) => {status: number|null, stdout?: string, stderr?: string}} options.runHdiutilCreate
+ * @param {() => void} [options.cleanupBetweenRetries] Scoped cleanup of this job's
+ *  stale mount/target DMG only.
+ * @param {(ms: number) => void} [options.sleep]
+ * @param {(message: string) => void} [options.log]
+ * @returns {{ ok: true, attempts: number }}
+ * @throws {Error} On a non-retryable failure or persistent Resource busy.
+ */
+export function createDmgWithRetry(options) {
+  const {
+    dmgPath,
+    stagingDir,
+    volumeName = 'Botmux',
+    maxAttempts = DMG_CREATE_MAX_ATTEMPTS,
+    retryDelayMs = DMG_CREATE_RETRY_DELAY_MS,
+    runHdiutilCreate,
+    cleanupBetweenRetries,
+    sleep,
+    log = () => {},
+  } = options;
+  const args = [
+    'create', '-volname', volumeName, '-srcfolder', stagingDir,
+    '-ov', '-format', 'UDZO', dmgPath,
+  ];
+  let lastOutput = '';
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const result = runHdiutilCreate(args) ?? {};
+    const output = [result.stdout, result.stderr].filter(Boolean).join('\n');
+    if (result.status === 0) {
+      return { ok: true, attempts: attempt };
+    }
+    lastOutput = output || `hdiutil exited with status ${result.status ?? 'unknown'}`;
+    const busy = isTransientHdiutilBusy(lastOutput);
+    if (!busy || attempt === maxAttempts) {
+      const reason = busy
+        ? `transient hdiutil "Resource busy" persisted after ${attempt} attempt(s)`
+        : 'hdiutil create failed with a non-retryable error';
+      const error = new Error(`${reason}: ${lastOutput.trim().slice(-800)}`);
+      error.transientBusy = busy;
+      error.attempts = attempt;
+      throw error;
+    }
+    const delayMs = retryDelayMs[Math.min(attempt - 1, retryDelayMs.length - 1)] ?? 0;
+    log(`⚠ hdiutil DMG create hit transient "Resource busy" (attempt ${attempt}/${maxAttempts}); cleaning up and retrying after ${delayMs}ms`);
+    try {
+      cleanupBetweenRetries?.();
+    } catch (cleanupError) {
+      log(`⚠ DMG retry cleanup failed (continuing): ${cleanupError?.message ?? cleanupError}`);
+    }
+    sleep?.(delayMs);
+  }
+  throw new Error('createDmgWithRetry: unreachable');
 }
 
 function run(root, cmd, argv, opts = {}) {
