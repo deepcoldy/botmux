@@ -1,7 +1,9 @@
-import { existsSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { describe, expect, it } from 'vitest';
 import { runDingtalkSetup } from '../src/cli/dingtalk/setup.js';
+import { createDingtalkPrompter } from '../src/cli/dingtalk/prompter.js';
 import { offersDingtalkSetupSource, type SetupSourceEntry } from '../src/setup/platform-entry.js';
 import { dingtalkConfigPath } from '../src/im/dingtalk/config/discovery.js';
 import { commitDingtalkConfiguration, readDingtalkConfiguration } from '../src/im/dingtalk/config/store.js';
@@ -127,6 +129,53 @@ describe('DingTalk setup without Feishu mutation', () => {
     try {
       expect((await Promise.all([setup('client-one'),setup('client-two')])).sort()).toEqual([0,1]);
       expect(['client-one','client-two'].filter(id=>existsSync(dingtalkConfigPath(id,root)))).toHaveLength(1);
+    } finally {temp.cleanup();}
+  });
+  it('rejects a regular file as workingDirectory before pairing or creating storage', async () => {
+    const temp=dingtalkTemp(),root=join(temp.directory,'platform');
+    const notes=join(temp.directory,'notes.txt');
+    writeFileSync(notes,'not a directory');
+    let calls=0;
+    const answers=['client-file','fake','Test','codex',notes,'pty','','19130','yes'];
+    try {
+      expect(await runDingtalkSetup({interactive:true,root,
+        prompter:{ask:async()=>answers.shift()!,write:()=>{}},
+        challenge:async()=>{calls++;throw new Error();},
+      })).toBe(1);
+      expect(calls).toBe(0);
+      expect(existsSync(root)).toBe(false);
+    } finally {temp.cleanup();}
+  });
+  it('settles a pending prompt immediately when aborted by signal and closes prompter cleanly', async () => {
+    const temp=dingtalkTemp(),root=join(temp.directory,'platform');
+    const controller=new AbortController();
+    let calls=0;
+    try {
+      const running=runDingtalkSetup({
+        interactive:true,root,signal:controller.signal,
+        prompter:{ask:()=>new Promise<string|null>(()=>{}),write:()=>{}},
+        challenge:async()=>{calls++;throw new Error();},
+      });
+      setTimeout(()=>controller.abort(),10);
+      const outcome=await Promise.race([
+        running,
+        new Promise<'timed-out'>(done=>setTimeout(()=>done('timed-out'),500)),
+      ]);
+      expect(outcome).toBe(0);
+      expect(calls).toBe(0);
+      expect(existsSync(root)).toBe(false);
+
+      const input=new PassThrough(),output=new PassThrough();
+      const prompterController=new AbortController();
+      const pendingAsk=createDingtalkPrompter(input as unknown as NodeJS.ReadStream,output as unknown as NodeJS.WriteStream)
+        .ask('Client ID',{signal:prompterController.signal});
+      setTimeout(()=>prompterController.abort(),10);
+      const promptOutcome=await Promise.race([
+        pendingAsk,
+        new Promise<'timed-out'>(done=>setTimeout(()=>done('timed-out'),500)),
+      ]);
+      expect(promptOutcome).toBeNull();
+      input.end();output.end();
     } finally {temp.cleanup();}
   });
 });

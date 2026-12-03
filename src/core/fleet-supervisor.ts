@@ -714,28 +714,50 @@ export class FleetSupervisor {
     if (this.stopping) return refuse('supervisor_stopping', 'the supervisor is shutting down');
     if (!this.opts.resolveGroup) return refuse('unknown_member', 'no member group is configured');
 
+    const known = this.knownSpecs.get(cmd.name);
+    const heldGroup = known?.group !== undefined && FLEET_MEMBER_GROUPS.includes(known.group)
+      ? known.group
+      : undefined;
+    const groupsToResolve: readonly FleetMemberGroup[] = heldGroup ? [heldGroup] : FLEET_MEMBER_GROUPS;
+
     let resolved: FleetBotSpec | undefined;
     let indeterminate = false;
     let intent: FleetMemberIntent | undefined;
     let shuttingDownPid: number | undefined;
-    for (const group of FLEET_MEMBER_GROUPS) {
+    let resolveError: string | undefined;
+    for (const group of groupsToResolve) {
       let resolution: FleetGroupResolution;
       try {
         resolution = this.opts.resolveGroup(group);
       } catch (err) {
-        return refuse('resolve_failed', err instanceof Error ? err.message : String(err));
+        resolveError ??= err instanceof Error ? err.message : String(err);
+        continue;
       }
-      intent ??= resolution.intents?.get(cmd.name);
-      shuttingDownPid ??= resolution.shuttingDown?.get(cmd.name);
+      const groupIntent = resolution.intents?.get(cmd.name);
+      const groupShuttingDown = resolution.shuttingDown?.get(cmd.name);
       const spec = resolution.members.find(m => m.name === cmd.name && m.group === group && m.external);
       if (spec) {
         resolved = spec;
+        intent = groupIntent;
+        shuttingDownPid = groupShuttingDown;
         break;
       }
       if (resolution.indeterminate.includes(cmd.name)) {
         indeterminate = true;
+        intent = groupIntent;
+        shuttingDownPid = groupShuttingDown;
         break;
       }
+      if (groupIntent !== undefined || groupShuttingDown !== undefined) {
+        intent ??= groupIntent;
+        shuttingDownPid ??= groupShuttingDown;
+      }
+    }
+    if (heldGroup && resolveError !== undefined) {
+      return refuse('resolve_failed', resolveError);
+    }
+    if (!heldGroup && !resolved && !indeterminate && intent === undefined && shuttingDownPid === undefined && resolveError !== undefined) {
+      return refuse('resolve_failed', resolveError);
     }
     // The intent, when it was recorded at or after this command was enqueued.
     const enqueuedAt = Date.parse(cmd.at);
@@ -769,8 +791,7 @@ export class FleetSupervisor {
       return done('started');
     }
 
-    const known = this.knownSpecs.get(cmd.name);
-    const heldMember = known?.group !== undefined && FLEET_MEMBER_GROUPS.includes(known.group);
+    const heldMember = heldGroup !== undefined;
     if (!resolved && !indeterminate && !heldMember) {
       return refuse('unknown_member', 'not a member of any group');
     }

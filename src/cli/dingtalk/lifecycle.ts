@@ -66,7 +66,7 @@ export async function runDingtalkLifecycle(input: {
   };
   try {
     if (input.op === 'restart' && connection.desired === 'running') {
-      const stopped = await submit('stop-member', true);
+      const stopped = await submit('stop-member', false);
       if (!await wait(stopped)) return { ok: false, member, message: '重启的停止阶段未确认；期望状态仍为运行。' };
       if (!await wait(await submit('start-member', false))) return { ok: false, member, message: '重启的启动阶段未确认。' };
     } else {

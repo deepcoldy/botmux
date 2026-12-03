@@ -51,7 +51,8 @@ export function resolveDingtalkFleetMembers(options: {
     });
     try {
       const record = readDingtalkRuntime(join(dirname(connection.file), 'runtime.json'), root);
-      if (record?.configId === connection.configId && record.phase === 'stopping'
+      if (record?.configId === connection.configId
+        && (record.phase === 'stopping' || record.phase === 'stopped' || record.phase === 'failed')
         && inspectDingtalkRuntime(record).status === 'exact') shuttingDown.set(connection.memberName, record.pid);
     } catch { notes.push(`${connection.memberName}: runtime state unavailable`); }
   }

@@ -1,5 +1,5 @@
 import { dirname, join, resolve, relative, isAbsolute } from 'node:path';
-import { realpathSync } from 'node:fs';
+import { realpathSync, statSync } from 'node:fs';
 import { fleetProcessIdentityRuntime } from '../../../core/fleet-process-identity.js';
 import { canonicalDingtalkPath, dingtalkConfigId, dingtalkConfigPath, dingtalkRoot, ensureDingtalkPrivateDirectory } from '../config/discovery.js';
 import { readDingtalkConfiguration } from '../config/store.js';
@@ -60,7 +60,9 @@ export async function runDingtalkGateway(file: string, options: DingtalkGatewayC
   });
   const frozen = settingsKey(config);
   const current = () => {
-    const next = readDingtalkConfiguration(file, root).config;
+    let next: typeof config;
+    try { next = readDingtalkConfiguration(file, root).config; }
+    catch { throw new DingtalkHaltedError(); }
     if (settingsKey(next) !== frozen) throw new DingtalkHaltedError();
     return next;
   };
@@ -114,7 +116,8 @@ export async function runDingtalkGateway(file: string, options: DingtalkGatewayC
         try {
           const actual = relative(realpathSync(botRoot), realpathSync(config.managedCore.stateDir));
           if (!actual || actual.startsWith('..') || isAbsolute(actual)) throw new Error();
-          realpathSync(config.managedCore.workingDirectory);
+          const workingDirectory = realpathSync(config.managedCore.workingDirectory);
+          if (!statSync(workingDirectory).isDirectory()) throw new Error();
           readDingtalkSecret(config, env); // Refuse missing private credentials before spawn.
         } catch { throw new DingtalkHaltedError(); }
         core = await (options.startCore ?? startDingtalkManagedCore)(configAtStart, {
@@ -132,7 +135,10 @@ export async function runDingtalkGateway(file: string, options: DingtalkGatewayC
             url: `http://127.0.0.1:${config.managedCore.port}`, bootId: proof.bootId,
             credential: core.credential, signal: io.signal,
           }),
-          secret: () => readDingtalkSecret(configAtStart, env),
+          secret: () => {
+            try { return readDingtalkSecret(configAtStart, env); }
+            catch { throw new DingtalkHaltedError(); }
+          },
           signal: io.signal,
           // Management is a separately journaled bridge capability.
           management: { configFile: resolve(file), workingRoot: config.managedCore.workingDirectory, storageRoot: root },

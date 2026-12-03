@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
-import { realpathSync } from 'node:fs';
+import { realpathSync, statSync } from 'node:fs';
 import { ALL_CLI_IDS } from '../../adapters/cli/registry.js';
 import { dingtalkConfigPath, dingtalkRoot, ensureDingtalkPrivateDirectory, readDingtalkPrivateText } from '../../im/dingtalk/config/discovery.js';
 import { commitDingtalkConfiguration } from '../../im/dingtalk/config/store.js';
@@ -40,7 +40,15 @@ export async function runDingtalkSetup(options: {
   try {
     const ask = async (label: string, settings?: Parameters<DingtalkPrompter['ask']>[1]) => {
       if (options.signal?.aborted) throw new Error('cancelled');
-      const answer = await p.ask(label, settings);
+      const prompt = p.ask(label, { ...settings, signal: options.signal });
+      const answer = await (options.signal ? new Promise<string | null>((resolvePrompt, rejectPrompt) => {
+        const onAbort = () => resolvePrompt(null);
+        options.signal!.addEventListener('abort', onAbort, { once: true });
+        prompt.then(
+          value => { options.signal!.removeEventListener('abort', onAbort); resolvePrompt(value); },
+          error => { options.signal!.removeEventListener('abort', onAbort); rejectPrompt(error); },
+        );
+      }) : prompt);
       if (answer === null || options.signal?.aborted) throw new Error('cancelled');
       return answer;
     };
@@ -54,6 +62,7 @@ export async function runDingtalkSetup(options: {
     const cli = (await ask(`CLI (${ALL_CLI_IDS.join(', ')})`, { defaultValue: 'codex' })).trim();
     if (!(ALL_CLI_IDS as readonly string[]).includes(cli)) throw new Error('invalid');
     const workingDirectory = realpathSync(resolve(await ask('项目目录', { defaultValue: process.cwd() })));
+    if (!statSync(workingDirectory).isDirectory()) throw new Error('invalid');
     const backend = (await ask('会话后端 pty/tmux', { defaultValue: 'pty' })).trim();
     if (backend !== 'pty' && backend !== 'tmux') throw new Error('invalid');
     const model = (await ask('模型（留空使用 CLI 默认）')).trim();

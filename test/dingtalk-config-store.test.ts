@@ -251,6 +251,17 @@ describe('DingTalk private configuration transactions', () => {
     expect(readdirSync(target)).toEqual([]);
   });
 
+  it('rejects reading and updating a valid configuration whose permissions were widened beyond 0600', async () => {
+    await commitDingtalkConfiguration({ file, expectedRaw: undefined, value: value(), secret: 'secret' });
+    const valid = readDingtalkConfiguration(file);
+    expect(valid.config.clientId).toBe('client-test');
+    chmodSync(file, 0o644);
+    expect(() => readDingtalkConfiguration(file)).toThrow(/^dingtalk_configuration_unavailable$/);
+    await expect(commitDingtalkConfiguration({
+      file, expectedRaw: valid.raw, value: { ...valid.config, displayName: 'Updated' },
+    })).rejects.toThrow(/^dingtalk_configuration_write_failed$/);
+  });
+
   it('rejects malformed or oversized reads without echoing their contents', () => {
     for (const text of ['private-secret-not-json', JSON.stringify({ clientSecret: 'private-secret' }), 'x'.repeat(1024 * 1024 + 1)]) {
       writeFileSync(file, text, { mode: 0o600 });

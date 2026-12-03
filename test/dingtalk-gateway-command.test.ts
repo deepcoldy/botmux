@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { mkdirSync, symlinkSync } from 'node:fs';
+import { chmodSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { runDingtalkGateway, type DingtalkGatewayCommandOptions } from '../src/im/dingtalk/gateway/command.js';
 import { proveDingtalkCore } from '../src/im/dingtalk/gateway/core-proof.js';
 import { DINGTALK_GATEWAY_KILL_TIMEOUT_MS } from '../src/im/dingtalk/config/gateway-budgets.js';
@@ -8,6 +8,7 @@ import { dingtalkRuntimeFixture } from './helpers/dingtalk-runtime-config.js';
 import { deferred, flushDingtalk } from './helpers/dingtalk.js';
 import { DingtalkHaltedError, DingtalkRequestRejectedError } from '../src/im/dingtalk/protocol/types.js';
 import { readDingtalkRuntime } from '../src/im/dingtalk/config/runtime.js';
+import { commitDingtalkConfiguration, readDingtalkConfiguration } from '../src/im/dingtalk/config/store.js';
 import { join, relative } from 'node:path';
 import { dingtalkConfigId } from '../src/im/dingtalk/config/discovery.js';
 
@@ -134,5 +135,53 @@ describe('DingTalk gateway lifecycle and proof', () => {
       expect(code).toBe(0);expect(starts).toBe(1);
       expect(readDingtalkRuntime(join(f.botRoot,'runtime.json'))?.configId).toBe(dingtalkConfigId(aliasFile));
     } finally {controller.abort();life.resolve();f.cleanup();}
+  });
+  it.each(['public-mode','corrupt-json'])('parks with exit 78 when configuration becomes unreadable mid-run: %s', async kind => {
+    const f=await dingtalkRuntimeFixture(),life=deferred<void>();
+    try {
+      const code=await runDingtalkGateway(f.file,{
+        env:{...process.env,BOTMUX_DINGTALK_ROOT:f.root,DINGTALK_TEST_SECRET:'fake'},
+        pollMs:5,
+        startCore:async()=>({pid:4321,credential:'x'.repeat(43),stop:async()=>{}}),
+        proveCore:async()=>({bootId:'boot',binding:'binding'}),
+        createGateway:()=>({
+          bridge:{tick:async()=>{}},
+          stream:{start:()=>{
+            if(kind==='public-mode') chmodSync(f.file,0o644);
+            else writeFileSync(f.file,'{broken',{mode:0o600});
+            return life.promise;
+          }},
+          stop:async()=>{life.resolve();},
+        }),
+      });
+      expect(code).toBe(78);
+      expect(readDingtalkRuntime(join(f.botRoot,'runtime.json'))).toMatchObject({
+        phase:'failed',reason:'configuration_or_state_unavailable',
+      });
+    } finally {life.resolve();f.cleanup();}
+  });
+  it('refuses a regular file as workingDirectory before spawning managed core and parks with exit 78', async () => {
+    const f=await dingtalkRuntimeFixture();
+    const notes=join(f.directory,'notes.txt');
+    writeFileSync(notes,'not a directory');
+    let spawns=0;
+    try {
+      const snapshot=readDingtalkConfiguration(f.file,f.root);
+      await commitDingtalkConfiguration({
+        file:f.file,root:f.root,expectedRaw:snapshot.raw,
+        value:{...snapshot.config,managedCore:{...snapshot.config.managedCore,workingDirectory:notes}},
+      });
+      const code=await runDingtalkGateway(f.file,{
+        env:{...process.env,BOTMUX_DINGTALK_ROOT:f.root,DINGTALK_TEST_SECRET:'fake'},
+        startCore:async()=>{spawns++;return {pid:4321,credential:'x'.repeat(43),stop:async()=>{}};},
+        proveCore:async()=>({bootId:'boot',binding:'binding'}),
+        createGateway:()=>{throw new Error('must not run');},
+      });
+      expect(code).toBe(78);
+      expect(spawns).toBe(0);
+      expect(readDingtalkRuntime(join(f.botRoot,'runtime.json'))).toMatchObject({
+        phase:'failed',reason:'configuration_or_state_unavailable',
+      });
+    } finally {f.cleanup();}
   });
 });

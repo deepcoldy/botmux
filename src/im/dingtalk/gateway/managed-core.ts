@@ -249,6 +249,7 @@ export async function startDingtalkManagedCore(
   let exited = child.exitCode !== null || child.signalCode !== null;
   let stopping = false;
   let ready = false;
+  let forgetError: Error | undefined;
   let stopPromise: Promise<void> | undefined;
   let exitedResolve!: () => void;
   const exit = new Promise<void>(done => {
@@ -288,13 +289,17 @@ export async function startDingtalkManagedCore(
       return;
     }
     exited = true;
-    exitedResolve();
     lines?.close();
     if (generation && corePid) {
-      forgetDingtalkCoreGeneration(generation.file, corePid);
+      try {
+        forgetDingtalkCoreGeneration(generation.file, corePid);
+      } catch (error) {
+        forgetError = error instanceof Error ? error : new Error(String(error));
+      }
     }
+    exitedResolve();
     if (!ready) {
-      readyReject(new Error('钉钉 core 在就绪前退出'));
+      readyReject(forgetError ?? new Error('钉钉 core 在就绪前退出'));
     } else if (!stopping) {
       options.onExit?.(code);
     }
@@ -320,6 +325,9 @@ export async function startDingtalkManagedCore(
     options.signal?.removeEventListener('abort', abort);
     stopPromise = (async () => {
       if (exited) {
+        if (forgetError) {
+          throw forgetError;
+        }
         return;
       }
       child.kill('SIGTERM');
@@ -332,11 +340,17 @@ export async function startDingtalkManagedCore(
         });
       });
       if (await wait(graceMs)) {
+        if (forgetError) {
+          throw forgetError;
+        }
         return;
       }
       child.kill('SIGKILL');
       if (!await wait(killWaitMs)) {
         throw new Error('钉钉 core 子进程未能退出');
+      }
+      if (forgetError) {
+        throw forgetError;
       }
     })();
     return stopPromise;

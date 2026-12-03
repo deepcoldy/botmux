@@ -140,7 +140,7 @@ export function recordDingtalkCoreGeneration(input: {
 /** Drop the record once its core has exited. Leaves a newer generation's record alone. */
 export function forgetDingtalkCoreGeneration(file: string, corePid: number): void {
   const record = readDingtalkCoreGeneration(file);
-  if (record && record.core.pid !== corePid) {
+  if (!record || record.core.pid !== corePid) {
     return;
   }
   try {

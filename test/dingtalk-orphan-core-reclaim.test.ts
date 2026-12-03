@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { ChildProcess, SpawnOptions } from 'node:child_process';
@@ -422,5 +422,76 @@ describe('DingTalk managed core: reclaiming a previous generation', () => {
 
     expect(alive(orphan)).toBe(true);
     expect(spawned).toBe(false);
+  });
+
+  it('handles a corrupt generation record on unexpected core exit without uncaughtException, preserving the file', async () => {
+    const { config, file, configId } = await setup();
+    const observed: { child?: ChildProcess } = {};
+    let exitCode: number | null | undefined;
+    let exited!: () => void;
+    const exitNotified = new Promise<void>(done => { exited = done; });
+    const uncaught: Error[] = [];
+    const onUncaught = (err: Error) => { uncaught.push(err); };
+    process.on('uncaughtException', onUncaught);
+    try {
+      const handle = await startDingtalkManagedCore(config, {
+        spawn: readyCore(observed),
+        generation: { file, configId },
+        onExit: code => { exitCode = code; exited(); },
+        shutdownTimeoutMs: 1000,
+      });
+      handles.push(handle);
+      writeFileSync(file, '{broken');
+      observed.child!.kill('SIGTERM');
+      await exitNotified;
+      expect(uncaught).toEqual([]);
+      expect(exitCode).toBeNull();
+      expect(readFileSync(file, 'utf8')).toBe('{broken');
+      await expect(handle.stop()).rejects.toBeInstanceOf(DingtalkCoreReclaimError);
+    } finally {
+      process.removeListener('uncaughtException', onUncaught);
+    }
+  });
+
+  it('surfaces corrupt generation record through controlled stop failure and leaves a newer generation untouched', async () => {
+    const { config, file, configId } = await setup();
+    const observed: { child?: ChildProcess } = {};
+    const uncaught: Error[] = [];
+    const onUncaught = (err: Error) => { uncaught.push(err); };
+    process.on('uncaughtException', onUncaught);
+    try {
+      const handle = await startDingtalkManagedCore(config, {
+        spawn: readyCore(observed),
+        generation: { file, configId },
+        shutdownTimeoutMs: 1000,
+      });
+      handles.push(handle);
+      writeFileSync(file, '{broken');
+      await expect(handle.stop()).rejects.toBeInstanceOf(DingtalkCoreReclaimError);
+      expect(uncaught).toEqual([]);
+      expect(readFileSync(file, 'utf8')).toBe('{broken');
+
+      // Newer generation record (different core PID) must not be deleted when an older core stops.
+      rmSync(file, { force: true });
+      const secondObserved: { child?: ChildProcess } = {};
+      const second = await startDingtalkManagedCore(config, {
+        spawn: readyCore(secondObserved),
+        generation: { file, configId },
+        shutdownTimeoutMs: 1000,
+      });
+      handles.push(second);
+      const newerPid = secondObserved.child!.pid! + 100_000;
+      writeRecord(file, {
+        configId,
+        gateway: birthOf(process.pid),
+        core: { pid: newerPid, processStart: 'newer-generation-birth' },
+        port: config.managedCore.port,
+        stateDir: config.managedCore.stateDir,
+      });
+      await second.stop();
+      expect(readDingtalkCoreGeneration(file)?.core.pid).toBe(newerPid);
+    } finally {
+      process.removeListener('uncaughtException', onUncaught);
+    }
   });
 });
