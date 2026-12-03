@@ -699,6 +699,7 @@ import {
   resetUsageLimitForNewTurn,
   scheduleUsageLimitPersistenceRetry,
   resolveSessionEnvForSession,
+  rawInputFenceFor,
 } from './core/worker-pool.js';
 import { notePromptCacheKeepaliveTurnStarted, runPromptCacheKeepaliveSweep, statuslineContextTokens } from './core/prompt-cache-keepalive.js';
 import { invalidateIdleAutoCompactRetryForTurn, isLocalCliCommand, noteIdleAutoCompactTurnStarted, runIdleAutoCompactSweep, type IdleAutoCompactNotice, type IdleAutoCompactRefusalReason } from './core/idle-auto-compact.js';
@@ -774,6 +775,7 @@ import {
 } from './services/subtopic-mentionless-handoff.js';
 import { loadFrozenCards, saveFrozenCards } from './services/frozen-card-store.js';
 import { resolvePassthroughCommands, resolveAdapterDefaultPassthroughCommands, cancelQueuedForks, drainQueuedForks, isPendingForkTopic, handleCommand, handleCardCommand, handleCotCommand, handleTermLinkCommand } from './core/command-handler.js';
+import { cardCommandQueueEdges } from './core/card-command-queue.js';
 import { classifySlash, isCommandDecision, type CascadeItem, type SlashRouteDecision } from './core/command-router.js';
 import { collabGateAdmissionDecision, buildCollabRoutingEvent } from './core/collab-gate-admission.js';
 import { commandSpec } from './core/command-schema.js';
@@ -1679,13 +1681,14 @@ async function restoreSessionsAndScheduleStartupRecovery(opts: {
       void driveCrossPrincipalInterruptions(ds);
     }
     resubmitPendingSessionTagsAfterRestore(activeSessions, opts.larkAppId, {
-      // Keep the resubmit payload on the same live directory the options
-      // command saw, including bot-default / $HOME fallbacks.
-      workingDir: session => {
+      // Old tag states may lack the workingDir snapshot and have an unset raw
+      // workingDir; resolve the same effective directory layering as the options
+      // payload so restore/backlog submit and options share one working_dir.
+      workingDir: (session) => {
         for (const ds of activeSessions.values()) {
           if (ds.session.sessionId === session.sessionId) return getSessionWorkingDir(ds);
         }
-        return session.workingDir ?? '';
+        return getSessionWorkingDir({ larkAppId: opts.larkAppId } as DaemonSession);
       },
     });
   });
@@ -28593,6 +28596,9 @@ function deliverPassthroughToExistingSession(
       restoreBinding();
       return false;
     }
+    // Settled by this turn's own terminal, or by a prompt_ready received after
+    // the worker reported writing it (see rawInputSettled).
+    ds.rawInputFence = rawInputFenceFor(ds, turnId);
     // Maintenance may carry an already-valid close forward, never create one after failure.
     if (ds.session.messageListenerAutoClose && (!turn.requireSafeComposer || maintenanceInheritsListenerCompletion)) {
       ds.messageListenerPassthrough = { turnId, previousInputTurnId: ds.lastCliInputTurnId, workerGeneration: ds.workerGeneration };
@@ -32461,6 +32467,21 @@ function resumeQueuedForks(ds: DaemonSession): void {
     () => runDetachedBotTurnAdmission(ds.larkAppId, run)))
     .catch(err => logger.warn(`[${tag(ds)}] queued /fork failed: ${String(err)}`));
 }
+
+/** A status-card command button clicked while the session was not free waits
+ * for this session's next settled turn boundary; same lock and admission as a
+ * queued /fork. */
+const cardCommandQueue = cardCommandQueueEdges({
+  serialize: (ds, run) => withActiveSessionKeyLock(activeSessions,
+    threadDeliveryKey(ds.larkAppId, ds.scope ?? ds.session.scope ?? 'thread', ds.runtimeRoutingAnchor ?? sessionAnchorId(ds)),
+    () => runDetachedBotTurnAdmission(ds.larkAppId, run)),
+  canOperate: (ds, entry) => canOperate(ds.larkAppId, ds.chatId, entry.operatorOpenId, entry.operatorUnionId),
+  deliver: (ds, command, opts) => cardDeps.deliverPassthroughCommand!(ds, command, opts),
+  reply: (ds, rootId, text) => sessionReply(rootId, text, 'text', ds.larkAppId),
+  log: (ds, line) => logger.info(`[${tag(ds)}] ${line}`),
+});
+export const __testOnly_cardCommandQueue = cardCommandQueue;
+export const __testOnly_threadDeliveryKey = threadDeliveryKey;
 
 async function handleThreadReply(
   data: any,
@@ -38104,6 +38125,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     enforceLiveSessionCap: () => enforceLiveSessionCap('session_change'),
     onScreenStatus(ds, context) {
       if (context.status === 'idle' || context.status === 'limited') resumeQueuedForks(ds);
+      void cardCommandQueue.screenStatus(ds, context.status);
       observeAutoCompact(ds, context.status);
       // A main-bot wake waits for its main session to be idle; the end of a
       // wake turn there also ends a checkpoint's review (bot-executed runs only).
@@ -38303,6 +38325,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         ds.activeInteractiveTurn = undefined;
       }
       resumeQueuedForks(ds);
+      void cardCommandQueue.turnTerminal(ds);
       // Principal lanes are parallel across runtime keys but own a durable,
       // full-turn FIFO inside each key. Release/advance only on this exact
       // terminal edge; a stale terminal cannot dequeue a newer head.
@@ -38496,6 +38519,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       await bytedcliRetireSession?.(session.sessionId, context.workerGeneration);
     },
     onSessionRetired(ds) {
+      cardCommandQueue.sessionRetired(ds);
       void cancelQueuedForks(ds, 'source_changed').catch(error =>
         logger.warn(`[${tag(ds)}] queued /fork cancellation failed: ${String(error)}`));
     },

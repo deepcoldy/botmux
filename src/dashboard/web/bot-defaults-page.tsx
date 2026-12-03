@@ -785,6 +785,8 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any): BotDefau
     replyCardMode: body.replyCardMode,
     hiddenStreamingCardButtons: body.hiddenStreamingCardButtons,
     streamingCardFoldedLayout: resolveStreamingCardFoldedLayout(body),
+    claudeEffortApplyNow: body.claudeEffortApplyNow,
+    claudeAdvisorButton: body.claudeAdvisorButton,
     streamingCardAutoTitle: body.streamingCardAutoTitle,
     pinStreamingCard: body.pinStreamingCard,
     silentTurnReactions: body.silentTurnReactions,
@@ -1721,6 +1723,7 @@ export function BotDefaultsCard(props: {
           <BdTabGrid filter={filterForTab('cards')}>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('card-behavior')}><CardBehaviorSection {...sectionProps.cardBehavior} bot={bot} putCardPref={putCardPref} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('long-task-reminder')}><LongTaskReminderSection bot={bot} patchBot={patchBot} /></section>
+            <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('session-tag')}><SessionTagSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('feedback')}><FeedbackSettingsSection {...sectionProps.feedback} bot={bot} patchBot={patchBot} active={props.activeTab === 'cards'} /></section>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('oncall')}><OncallSettingsSection bot={bot} patchBot={patchBot} active={props.activeTab === 'cards'} /></section>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('reply-style')}><ReplyStyleSection bot={bot} patchBot={patchBot} /></section>
@@ -2725,6 +2728,57 @@ export function LongTaskReminderSection(props: { bot: BotDefaultsRow; patchBot: 
       <div className="actions">
         <button type="button" className="primary" data-action="save-long-task-reminder" disabled={busy} onClick={() => void save()}>{tr('botDefaults.longTaskReminderSave')}</button>
         <StatusSpan status={status} attr={{ 'data-long-task-reminder-status': '' }} />
+      </div>
+    </section>
+  );
+}
+
+/** Explicit opt-in attribution card. Command paths never enter group config. */
+export function SessionTagSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
+  const tr = useT();
+  const initial = props.bot.sessionTag ?? { enabled: false, optionsCommand: '', submitCommand: '', timeoutMs: 5000 };
+  const [enabled, setEnabled] = useState(initial.enabled === true);
+  const [optionsCommand, setOptionsCommand] = useState(initial.optionsCommand);
+  const [submitCommand, setSubmitCommand] = useState(initial.submitCommand);
+  const [timeoutMs, setTimeoutMs] = useState(String(initial.timeoutMs ?? 5000));
+  const [status, setStatus] = useState<StatusMessage>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    const next = props.bot.sessionTag ?? { enabled: false, optionsCommand: '', submitCommand: '', timeoutMs: 5000 };
+    setEnabled(next.enabled === true);
+    setOptionsCommand(next.optionsCommand);
+    setSubmitCommand(next.submitCommand);
+    setTimeoutMs(String(next.timeoutMs ?? 5000));
+  }, [props.bot.larkAppId, props.bot.sessionTag]);
+
+  async function save(): Promise<void> {
+    const timeout = Number(timeoutMs);
+    if ((enabled && (!optionsCommand.trim() || !submitCommand.trim()))
+      || !Number.isInteger(timeout) || timeout <= 0 || timeout > 60000) {
+      setStatus({ text: `✗ ${tr('botDefaults.sessionTagInvalid')}` });
+      return;
+    }
+    const payload = { enabled, optionsCommand: optionsCommand.trim(), submitCommand: submitCommand.trim(), timeoutMs: timeout };
+    await saveBotField({
+      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(props.bot.larkAppId)}/session-tag`, payload),
+      setStatus,
+      setBusy,
+      saved: tr('botDefaults.cardPrefSaved'),
+      onSaved: body => props.patchBot(props.bot.larkAppId, { sessionTag: body.sessionTag ?? payload }),
+    });
+  }
+
+  return (
+    <section className="bd-section bd-session-tag">
+      <h3 className="bd-section-title"><FieldTitle help={tr('botDefaults.sessionTagHelp')}>{tr('botDefaults.sessionTagTitle')}</FieldTitle></h3>
+      <ToggleRow checked={enabled} disabled={busy} dataAction="toggle-session-tag" title={tr('botDefaults.sessionTagEnabled')} help={tr('botDefaults.sessionTagHelp')} onChange={setEnabled} />
+      <div className="bd-row"><label><span>{tr('botDefaults.sessionTagOptionsCommand')}</span><input type="text" data-input="sessionTagOptionsCommand" value={optionsCommand} disabled={busy} onChange={event => setOptionsCommand(event.currentTarget.value)} /></label></div>
+      <div className="bd-row"><label><span>{tr('botDefaults.sessionTagSubmitCommand')}</span><input type="text" data-input="sessionTagSubmitCommand" value={submitCommand} disabled={busy} onChange={event => setSubmitCommand(event.currentTarget.value)} /></label></div>
+      <div className="bd-row"><label><span>{tr('botDefaults.sessionTagTimeout')}</span><input type="number" min={1} max={60000} step={1} data-input="sessionTagTimeout" value={timeoutMs} disabled={busy} onChange={event => setTimeoutMs(event.currentTarget.value)} /></label></div>
+      <div className="actions">
+        <button type="button" className="primary" data-action="save-session-tag" disabled={busy} onClick={() => void save()}>{tr('botDefaults.sessionTagSave')}</button>
+        <StatusSpan status={status} attr={{ 'data-session-tag-status': '' }} />
       </div>
     </section>
   );
@@ -4173,7 +4227,7 @@ export function BotAgentSection(props: {
               ? tr('botDefaults.launcherCapabilitiesUnconfirmed')
               : typeof res.body?.message === 'string' && res.body.message
               ? res.body.message
-              : responseErrorText(res);
+              : configErrorText(res, tr);
         const text = `✗ ${detail}`;
         setAgentStatus({ text });
         if (cliKey === 'codex' && runtimeDraft.mode === 'custom') setRuntimeStatus({ text });
@@ -6864,10 +6918,7 @@ export function SandboxSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
       setStatus,
       setBusy,
       saved: tr('botDefaults.sandboxSaved'),
-      // On this route only scratch can trip the zero-injection invariant.
-      errorText: res => res.body?.error === 'zero_prompt_unsupported'
-        ? tr('botDefaults.promptInjectionUnsupportedScratch')
-        : configErrorText(res, tr),
+      errorText: res => configErrorText(res, tr),
       onSaved: body => patchBot(providerBotKey(bot), {
         sandbox: body.sandbox === true,
         sandboxMode: (body.mode ?? next) as 'off' | 'oncall' | 'scratch',
@@ -7873,6 +7924,8 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
   const [replyMode, setReplyMode] = useState(bot.replyCardMode ?? 'legacy');
   const [hiddenButtons, setHiddenButtons] = useState<StreamingCardButtonId[]>(bot.hiddenStreamingCardButtons ?? []);
   const [foldedLayout, setFoldedLayout] = useState(resolveStreamingCardFoldedLayout(bot));
+  const [effortApplyNow, setEffortApplyNow] = useState(bot.claudeEffortApplyNow === true);
+  const [advisorButton, setAdvisorButton] = useState(bot.claudeAdvisorButton === true);
   const [autoTitle, setAutoTitle] = useState(bot.streamingCardAutoTitle === true);
   const [pinStreamingCard, setPinStreamingCard] = useState(bot.pinStreamingCard === true);
   const [silentReactions, setSilentReactions] = useState(bot.silentTurnReactions === true);
@@ -7898,6 +7951,8 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
     setReplyMode(bot.replyCardMode ?? 'legacy');
     setHiddenButtons(bot.hiddenStreamingCardButtons ?? []);
     setFoldedLayout(resolveStreamingCardFoldedLayout(bot));
+    setEffortApplyNow(bot.claudeEffortApplyNow === true);
+    setAdvisorButton(bot.claudeAdvisorButton === true);
     setAutoTitle(bot.streamingCardAutoTitle === true);
     setPinStreamingCard(bot.pinStreamingCard === true);
     setSilentReactions(bot.silentTurnReactions === true);
@@ -7913,7 +7968,7 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
     setCotEnabled(bot.cotEnabled !== false);
     setShowTools(bot.replyCardShowTools !== false);
     setNativeCot(bot.replyCardNativeCot === true);
-  }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.streamingCardAutoTitle, bot.pinStreamingCard, bot.privateCard, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.cotEnabled, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
+  }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.streamingCardAutoTitle, bot.claudeEffortApplyNow, bot.claudeAdvisorButton, bot.pinStreamingCard, bot.privateCard, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.cotEnabled, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
 
   async function savePatch(patch: CardPrefPatch, key: string, rollback?: () => void): Promise<void> {
     await saveBotField({
@@ -8146,6 +8201,34 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
               void savePatch({ streamingCardFoldedLayout: checked }, 'folded-layout', () => setFoldedLayout(previous));
             }}
           />
+          {(bot.cliId ?? 'claude-code') === 'claude-code' && (
+            <ToggleRow
+              checked={effortApplyNow}
+              disabled={busy !== null}
+              supported={!props.supportedFields} dataAction="toggle-claude-effort-apply-now"
+              title={tr('botDefaults.claudeEffortApplyNow')}
+              help={tr('botDefaults.claudeEffortApplyNowHelp')}
+              onChange={checked => {
+                const previous = effortApplyNow;
+                setEffortApplyNow(checked);
+                void savePatch({ claudeEffortApplyNow: checked }, 'effort-apply-now', () => setEffortApplyNow(previous));
+              }}
+            />
+          )}
+          {(bot.cliId ?? 'claude-code') === 'claude-code' && (
+            <ToggleRow
+              checked={advisorButton}
+              disabled={busy !== null}
+              supported={!props.supportedFields} dataAction="toggle-claude-advisor-button"
+              title={tr('botDefaults.claudeAdvisorButton')}
+              help={tr('botDefaults.claudeAdvisorButtonHelp')}
+              onChange={checked => {
+                const previous = advisorButton;
+                setAdvisorButton(checked);
+                void savePatch({ claudeAdvisorButton: checked }, 'advisor-button', () => setAdvisorButton(previous));
+              }}
+            />
+          )}
           <ToggleRow
             checked={autoTitle}
             disabled={busy !== null}
