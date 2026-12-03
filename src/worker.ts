@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { isModelRemovalAbort, modelRemovalReceiptKey, shouldInterruptRemovedModel, type ModelRemovalInterruptReceipt } from './core/model-removal-interrupt.js';
 import { bytedcliLoopbackServices } from './core/bytedcli-protected-loopback.js';
 import { assertBytedcliLaunchSupported, createBytedcliContainmentReport } from './core/bytedcli-linux-containment.js';
 import { approvedReadOnlyTools, assertHostRestrictedMcpRuntime, isCurrentReadOnlyMcpExecution } from './core/plugins/mcp/read-only-policy.js';
@@ -241,7 +242,7 @@ import {
   type ClaudeOpenTurnObservation,
   type ClaudeOpenTurnEvaluateAction,
 } from './services/claude-open-turn-watchdog.js';
-import { attributableBridgeReplyMarkers, attributableSupersededFinalMarkers, bridgeGateInputForTurn, bridgePostText, composeFailedBridgeFallbackContent, finalBridgeSendMarkerCoversOwnThread, hasTrailingBridgeSentinelLine, isBridgeNothingToSendFinal, isFinalBridgeSendMarker, resolveAntigravityFoldedHostDeliveredFinalMarkers, shouldDeferAntigravitySupersededHostEmit, shouldSuppressBridgeEmit, shouldSuppressStructuredFallback, structuredFallbackKind, stripTrailingBridgeSentinelLine, type BridgeSendMarker } from './services/bridge-fallback-gate.js';
+import { attributableBridgeReplyMarkers, attributableSupersededFinalMarkers, bridgeGateInputForTurn, bridgePostText, composeFailedBridgeFallbackContent, finalBridgeSendMarkerCoversOwnThread, hasDeliveredFinalBridgeMarker, hasTrailingBridgeSentinelLine, isBridgeNothingToSendFinal, isFinalBridgeSendMarker, resolveAntigravityFoldedHostDeliveredFinalMarkers, shouldDeferAntigravitySupersededHostEmit, shouldSuppressBridgeEmit, shouldSuppressStructuredFallback, structuredFallbackKind, stripTrailingBridgeSentinelLine, type BridgeSendMarker } from './services/bridge-fallback-gate.js';
 import { resolveAbsorbedTurnCoverage, type AbsorbedTurnCoverage } from './core/turn-absorption.js';
 import { buildSubmitMessagePreview } from './services/submit-notification.js';
 import {
@@ -538,7 +539,7 @@ import {
   setCodexAppThreadName,
 } from './services/codex-app-threads.js';
 import { buildBotmuxLarkNativeSessionTitle } from './core/session-title.js';
-import { CODEX_CAPACITY_ERROR_CODE, CODEX_AUTH_ERROR_CODE, CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE, CODEX_CONNECTION_ERROR_CODE, CODEX_INVALID_REQUEST_ERROR_CODE, CODEX_UPSTREAM_ERROR_CODE, drainCodexRollout, findCodexRolloutBySessionId, findCodexRolloutByPid, findCodexRolloutSetByPid, readCodexLiveSessionId, codexHistorySidIsOwned, splitCodexEventsByCutoff, extractLastCodexTurn, codexGenerationSessionIdFromRolloutPath, isCodexRateLimitEvent, codexSessionsRootFromRolloutPath, scanCodexThreadSettings, readLatestCodexRuntime, codexRolloutHasAsyncQuestionReply, findPendingCodexAsyncQuestion, selectNewCodexAsyncQuestions, type CodexAsyncQuestionRecord, type CodexBridgeEvent, type CodexDrainResult } from './services/codex-transcript.js';
+import { CODEX_CAPACITY_ERROR_CODE, CODEX_AUTH_ERROR_CODE, CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE, CODEX_CONNECTION_ERROR_CODE, CODEX_INVALID_REQUEST_ERROR_CODE, CODEX_MODEL_UNAVAILABLE_ERROR_CODE, CODEX_UPSTREAM_ERROR_CODE, drainCodexRollout, findCodexRolloutBySessionId, findCodexRolloutByPid, findCodexRolloutSetByPid, readCodexLiveSessionId, codexHistorySidIsOwned, splitCodexEventsByCutoff, extractLastCodexTurn, codexGenerationSessionIdFromRolloutPath, isCodexRateLimitEvent, codexSessionsRootFromRolloutPath, scanCodexThreadSettings, readLatestCodexRuntime, codexRolloutHasAsyncQuestionReply, findPendingCodexAsyncQuestion, selectNewCodexAsyncQuestions, type CodexAsyncQuestionRecord, type CodexBridgeEvent, type CodexDrainResult } from './services/codex-transcript.js';
 import { parseCodexAsyncQuestions } from './services/codex-async-user-input.js';
 import { codexConsumedRolloutEvents, codexEventsWithStableIds } from './services/codex-rollout-replay.js';
 import { PI_CREDENTIAL_ERROR_CODE, adoptPiTranscriptIntoBotmuxDir, piAnswerCanPublishWhileBusy, piPersistentTranscriptDir, piPreviousTranscriptDir, piProfileTranscriptDir, piSessionUsesBotmuxDir } from './services/pi-transcript.js';
@@ -654,7 +655,7 @@ import {
   decideAntigravityTickerAction,
   shouldAcceptAntigravityDiscoveredSessionId,
 } from './services/antigravity-bridge-decision.js';
-import { shouldObserveCursorChatId, shouldPersistObservedCursorChatId } from './services/cursor-resume-policy.js';
+import { cursorChatIdObserveDelayMs, shouldObserveCursorChatId, shouldPersistObservedCursorChatId } from './services/cursor-resume-policy.js';
 import { extractKiroSessionIdFromOutput } from './services/kiro-session.js';
 import { baselineJsonlCursor, scanJsonlFromOffset, type JsonlCursor } from './services/jsonl-cursor.js';
 import { fileURLToPath } from 'node:url';
@@ -970,7 +971,7 @@ import { turnFailureDiagnostics } from './services/turn-failure-diagnostics.js';
 import { parseObserveTailLines } from './services/observe-terminal-tail.js';
 import { processStuckWarningTuiKeys, shouldRearmStuckDetector } from './utils/stuck-key-guard.js';
 import { sendTuiKeySequence, submitTuiTextInput } from './utils/tui-input-delivery.js';
-import { snapshotToPng, snapshotToText, shouldCaptureScreen, isScreenSelfDriven } from './utils/transient-snapshot.js';
+import { snapshotToPng, snapshotToText, shouldCaptureScreen, isScreenSelfDriven, type TransientSnapshot } from './utils/transient-snapshot.js';
 import { chooseWebTerminalSeed } from './utils/web-terminal-seed.js';
 import {
   mergeHerdrWebSnapshot,
@@ -16115,6 +16116,9 @@ function emptyCompletedBridgeFallbackContent(): string {
 }
 
 function failedBridgeFailureText(errorCode?: string, summary?: string): string {
+  if (errorCode === CODEX_MODEL_UNAVAILABLE_ERROR_CODE) {
+    return t('worker.empty_final_failed_model_unavailable');
+  }
   const reason = summary || t('worker.failed_reason_unavailable');
   const key = errorCode === TRAEX_TOOL_IMAGE_UPLOAD_ERROR_CODE
     ? 'worker.empty_final_failed_tool_image_upload'
@@ -19906,6 +19910,12 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     if (!universalOutputHandoff && !turn.isLocal && !handoffTurnIds.has(turn.turnId)) journalBridgeTurnClear(turn.turnId, turn.dispatchAttempt);
   }
   const adoptMode = lastInitConfig?.adoptMode === true;
+  const chatId = lastInitConfig?.chatId;
+  const managedClaudeHttpOutput = !adoptMode
+    && lastInitConfig?.cliId === 'claude-code'
+    && lastInitConfig.apiOnly === true
+    && (chatId?.startsWith('http_async_') === true || chatId?.startsWith('http_wait_') === true)
+    && replyDeliveryMode() === 'transcript';
   // Send markers (`botmux send` landed in own thread) + the queue's first
   // still-unready turn. The latter caps the LAST ready turn's window —
   // without it, a model that's still mid-tool-use for turn N+1 could leak
@@ -20034,22 +20044,62 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       isScheduled: turn.isScheduled,
       forwardLocalFinal: zeroPromptTerminalSync(),
     };
-    const explicitReplyMarkers = attributableExplicitReplyMarkersForTurnWindow(
+    const windowMarkers = attributableExplicitReplyMarkersForTurnWindow(
       sendDedupTurnId, carrierGateInput, nextBoundaryMs, markers, adoptMode,
     );
+    const requiresHttpResult = managedClaudeHttpOutput && !turn.isLocal && !turn.isScheduled;
+    const path = turn.sourceJsonlPath ?? bridgeJsonlPath;
+    const httpMembers = requiresHttpResult && path && turn.turnId.startsWith('trg_') && turn.dispatchAttempt === undefined
+      ? turn.absorbedTurns?.filter(member =>
+        !member.isLocal && !member.isScheduled && member.turnId.startsWith('trg_')
+        && member.dispatchAttempt === undefined && member.absorbedIntoTurnId === turn.turnId
+        && member.absorbedIntoDispatchAttempt === turn.dispatchAttempt
+        && member.sourceJsonlPath === path && member.absorbedAtUuid)
+      : undefined;
+    // An incomplete or wrong-attempt receipt cannot answer a managed HTTP
+    // caller or suppress the actual transcript answer.
+    const explicitReplyMarkers = requiresHttpResult ? windowMarkers.filter(marker => {
+      if (marker.sessionId !== sessionId || marker.dispatchAttempt !== turn.dispatchAttempt) return false;
+      if (!isFinalBridgeSendMarker(marker)) return true;
+      const deliveryStatus = marker.deliveryReceipt?.status ?? (marker.attachmentsExpected === 0 ? 'delivered' : 'unknown');
+      return deliveryStatus === 'delivered'
+        && marker.deliveryKind === 'current_session_send'
+        && (!marker.targetSessionId || marker.targetSessionId === sessionId)
+        && hasDeliveredFinalBridgeMarker({
+          ...carrierGateInput, sessionId, chatId, rootMessageId: lastInitConfig?.rootMessageId,
+          turnId: sendDedupTurnId, dispatchAttempt: turn.dispatchAttempt,
+        }, [marker]);
+    }) : windowMarkers;
     const explicitFinalMarker = [...explicitReplyMarkers].reverse().find(isFinalBridgeSendMarker);
     if (explicitFinalMarker) {
       observedOutputTurns.add(turn);
       finalMarkerTurns.add(turn);
       explicitFinalMarkerByTurn.set(turn, explicitFinalMarker);
+      for (const member of httpMembers ?? []) {
+        if (member.markTimeMs !== undefined && explicitFinalMarker.sentAtMs > member.markTimeMs) {
+          member.absorbedHttpFinal ??= { kind: 'explicit' };
+        }
+      }
     }
     notifyExplicitRepliesObserved(
       sendDedupTurnId,
       explicitReplyMarkers,
       turn.dispatchAttempt,
     );
+    const shared = turn.absorbedHttpFinal;
+    if (requiresHttpResult && !explicitFinalMarker && turn.assistantUuids.length === 0
+      && shared?.kind === 'transcript') {
+      // The assistant UUID belongs to the host, but each caller has its own sink.
+      send({
+        type: 'final_output', content: shared.content,
+        lastUuid: `${shared.lastUuid}#http-fanout:${turn.turnId}`, turnId: turn.turnId,
+        httpOnly: true,
+      });
+      emittedFinalOutputTurns.add(turn);
+      observedOutputTurns.add(turn);
+      continue;
+    }
 
-    const path = turn.sourceJsonlPath ?? bridgeJsonlPath;
     if (!path) continue;
     let drained = cache.get(path);
     if (!drained) {
@@ -20151,7 +20201,8 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       finalText: assistantText,
       forwardLocalFinal: zeroPromptTerminalSync(),
     }, lastInitConfig?.chatId, lastInitConfig?.rootMessageId);
-    if (shouldSuppressBridgeEmit(gateInput, nextBoundaryMs, markers, adoptMode, replyDeliveryMode())) {
+    const outputMarkers = requiresHttpResult ? explicitReplyMarkers.filter(isFinalBridgeSendMarker) : markers;
+    if (shouldSuppressBridgeEmit(gateInput, nextBoundaryMs, outputMarkers, adoptMode, replyDeliveryMode())) {
       // Completed turn whose output went out via `botmux send` (or deliberate
       // silence) — see the codex bridge's twin for why this must arm here.
       // Hardcoded 'answered' rather than bridgeTurnOutcome(turn): this queue has
@@ -20166,6 +20217,27 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       // sentinel (no prose, no send), never "already sent" / local-typed.
       if (!adoptMode && isBridgeNothingToSendFinal(assistantText)) {
         nothingToSendTurns.add(turn);
+        // Propagate the host's legitimate silence to folded HTTP members whose
+        // fold record precedes the sentinel (same ordering proof as the
+        // shared-answer fanout). Without this the members fall through to
+        // boundary_unobserved and the merged execution settles contradictorily
+        // (host completed-empty vs members failed/rejected).
+        if (httpMembers?.length) {
+          let sentinelIndex = -1;
+          for (let eventIndex = drained.events.length - 1; eventIndex >= 0; eventIndex--) {
+            const event = drained.events[eventIndex]!;
+            if (event.uuid && set.has(event.uuid) && joinAssistantText([event]).trim()) {
+              sentinelIndex = eventIndex;
+              break;
+            }
+          }
+          for (const member of httpMembers) {
+            const foldIndex = drained.events.findIndex(event => event.uuid === member.absorbedAtUuid);
+            if (foldIndex >= 0 && sentinelIndex >= 0 && foldIndex < sentinelIndex) {
+              member.absorbedHttpFinal ??= { kind: 'nothing_to_send' };
+            }
+          }
+        }
       } else {
         observedOutputTurns.add(turn);
       }
@@ -20237,6 +20309,24 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     // keeps one identity whether it is emitted live or after a restore.
     const deliveredText = postText;
     const restoredTurn = turn.restoredFromJournal ? restoredTurnLabel(turn) : undefined;
+    const { events: hostEvents } = drained;
+    const noteSharedHttpFinal = (content: string, finalUuid: string): void => {
+      if (!httpMembers?.length) return;
+      // Require visible host text after the real fold, rather than a late
+      // thinking-only row following an earlier answer.
+      let answerIndex = hostEvents.length - 1;
+      for (; answerIndex >= 0; answerIndex--) {
+        const event = hostEvents[answerIndex]!;
+        if (event.uuid && set.has(event.uuid) && joinAssistantText([event]).trim()) break;
+      }
+      if (answerIndex < 0) return;
+      for (const member of httpMembers) {
+        const foldIndex = hostEvents.findIndex(event => event.uuid === member.absorbedAtUuid);
+        if (foldIndex >= 0 && foldIndex < answerIndex) {
+          member.absorbedHttpFinal = { kind: 'transcript', content, lastUuid: finalUuid };
+        }
+      }
+    };
     usageLimitTracker.noteTurnCompleted('answered');
     const handoffOutput = { sessionId: sessionId!, content: deliveredText, lastUuid: lastUuid!, turnId: turn.turnId };
     if (workerFinalOutputHandoff && handoffTurnIds.has(turn.turnId) && !turn.isLocal && turn.dispatchAttempt === undefined
@@ -20251,6 +20341,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
         break;
       }
       noteFinalCarried(true);
+      noteSharedHttpFinal(deliveredText, lastUuid);
       handoffOfferedTurns.add(turn);
       continue;
     }
@@ -20283,6 +20374,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       ...(restoredTurn ? { restoredTurn } : {}),
     });
     noteFinalCarried(true);
+    noteSharedHttpFinal(deliveredText, lastUuid);
   }
   } catch (error) {
     bridgeQueue.restoreDrained(ready.slice(emitIndex));
@@ -20639,22 +20731,30 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     //    here would let the daemon leave pending HTTP async/wait callers
     //    hanging `running` forever while the session auto-restarts into an idle
     //    REPL. The label lets the daemon settle fail-closed instead.
-    //    Gate on terminalObserved (NOT on an undefined terminalOutcome) so a
-    //    marker-less older JSONL variant closed by the next user record keeps
-    //    the label absent; turns that emitted final_output / observed an
-    //    explicit final send, or synthesised local turns, also keep it absent.
-    const outputDisposition = nothingToSendTurns.has(turn)
-      ? 'nothing_to_send'
-      : !turn.isLocal
-        && !turn.terminalObserved
-        && finalMarkerTurns.has(turn)
-        && !emittedFinalOutputTurns.has(turn)
-        ? 'explicit_final_delivered'
-        : !turn.isLocal
-          && !turn.terminalObserved
-          && !observedOutputTurns.has(turn)
-          ? 'boundary_unobserved'
-          : undefined;
+    // Managed API-only HTTP turns have no later delivery channel. Even a
+    // native duration/terminal record can close a turn without yielding its
+    // answer. Report missing output on that turn so the caller can stop polling.
+    let outputDisposition: 'nothing_to_send' | 'explicit_final_delivered' | 'boundary_unobserved' | undefined;
+    if (nothingToSendTurns.has(turn)) {
+      outputDisposition = 'nothing_to_send';
+    } else if (!turn.isLocal) {
+      if (managedClaudeHttpOutput && !turn.isScheduled) {
+        if (!emittedFinalOutputTurns.has(turn) && !handoffOfferedTurns.has(turn)) {
+          const absorbedHttpFinalKind = turn.absorbedHttpFinal?.kind;
+          outputDisposition = finalMarkerTurns.has(turn) || absorbedHttpFinalKind === 'explicit'
+            ? 'explicit_final_delivered'
+            : absorbedHttpFinalKind === 'nothing_to_send'
+              ? 'nothing_to_send'
+              : 'boundary_unobserved';
+        }
+      } else if (!turn.terminalObserved) {
+        if (finalMarkerTurns.has(turn) && !emittedFinalOutputTurns.has(turn)) {
+          outputDisposition = 'explicit_final_delivered';
+        } else if (!observedOutputTurns.has(turn)) {
+          outputDisposition = 'boundary_unobserved';
+        }
+      }
+    }
     // If a local wake turn streamed leading CoT to its launching anchor before
     // flipping to deliverable (mid-turn toggle off, absorbed terminal notice, or
     // unrouting), flush that anchor CoT before `emitTurnTerminal` releases the
@@ -21334,6 +21434,46 @@ function structuredBridgeIngestPath(
   return drainCocoEvents(path, offset);
 }
 
+/** Cursor's late-attach step of the bridge ticker. The transcript usually
+ *  exists at adopt time (the session is already running), so
+ *  cursorBridgeAttach in setup wins; this covers the race where pid→chatId
+ *  resolved but the JSONL hadn't been created yet. Resolution order: chatId
+ *  (cliSessionId) → path; then the observed cursor pid → store.db fd →
+ *  chatId → path. Adopt uses the adopt pid + birthtime-aware attach;
+ *  botmux-spawned uses the live backend pid (wrapper-resolved) and a
+ *  fresh/resume attach so the argv-baked first turn stays attributable. (Both
+ *  branches are footer-aware since #2009 — codexBridgeAttach selects
+ *  baselineCursorTranscript for cursor in every baseline mode.) */
+function cursorBridgeLateAttach(): void {
+  if (codexBridgeRolloutPath) return;
+  let path: string | undefined = codexBridgePendingSessionId
+    ? findCursorTranscriptByChatId(codexBridgePendingSessionId)
+    : undefined;
+  let liveChatId: string | undefined;
+  if (!path) {
+    const pid = lastInitConfig?.adoptMode
+      ? codexAdoptPendingPid
+      : currentCursorObservedPid();
+    const found = pid ? findCursorTranscriptByPid(pid) : undefined;
+    path = found?.path;
+    liveChatId = found?.chatId;
+  }
+  if (!path) return;
+  codexBridgePendingSessionId = undefined;
+  codexAdoptPendingPid = undefined;
+  if (lastInitConfig?.adoptMode) {
+    cursorBridgeAttach(path, cursorLateAttachMode(path));
+    return;
+  }
+  // The spawn observer normally persists the chat id and starts the CoT
+  // reader; cover the race where the ticker's pid probe binds the transcript
+  // first. Without the persist here a session whose observer lost that race
+  // kept no chat id, and its closed card could not resume it.
+  if (liveChatId) recordObservedCursorChatId(liveChatId, 'via bridge pid probe');
+  ensureCursorCotReader(path.split('/').slice(-2, -1)[0]);
+  codexBridgeAttach(path, structuredSpawnAttachMode());
+}
+
 function codexBridgeStartTimer(): void {
   if (codexBridgeTimer) return;
   log(`Structured bridge poller armed (cliId=${lastInitConfig?.cliId ?? 'unknown'})`);
@@ -21387,39 +21527,7 @@ function codexBridgeStartTimer(): void {
         return;
       }
       if (structuredBridgeIs('cursor')) {
-        // Late-attach: the transcript usually exists at adopt time (the
-        // session is already running), so cursorBridgeAttach in setup wins.
-        // This covers the rare race where pid→chatId resolved but the JSONL
-        // hadn't been created yet. Resolution order: chatId (cliSessionId) →
-        // path; then the observed cursor pid → store.db fd → chatId → path.
-        // Adopt uses the adopt pid + birthtime-aware attach; botmux-spawned
-        // uses the live backend pid (wrapper-resolved) and a fresh/resume
-        // attach so the argv-baked first turn stays attributable. (Both
-        // branches are footer-aware since #2009 — codexBridgeAttach selects
-        // baselineCursorTranscript for cursor in every baseline mode.)
-        if (!codexBridgeRolloutPath) {
-          let path: string | undefined = codexBridgePendingSessionId
-            ? findCursorTranscriptByChatId(codexBridgePendingSessionId)
-            : undefined;
-          if (!path) {
-            const pid = lastInitConfig?.adoptMode
-              ? codexAdoptPendingPid
-              : currentCursorObservedPid();
-            if (pid) path = findCursorTranscriptByPid(pid)?.path;
-          }
-          if (path) {
-            codexBridgePendingSessionId = undefined;
-            codexAdoptPendingPid = undefined;
-            if (lastInitConfig?.adoptMode) {
-              cursorBridgeAttach(path, cursorLateAttachMode(path));
-            } else {
-              // The spawn observer normally starts the CoT reader; cover the
-              // race where the ticker's pid probe binds the transcript first.
-              ensureCursorCotReader(path.split('/').slice(-2, -1)[0]);
-              codexBridgeAttach(path, structuredSpawnAttachMode());
-            }
-          }
-        }
+        cursorBridgeLateAttach();
         // Cursor's mirror can flush THIS turn's user line as late as the end
         // of the first assistant step (a tool-less reply flushes the whole
         // turn at once, at the end). While the CLI is visibly busy the queued
@@ -25043,13 +25151,18 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       : {};
     const sourceHermesSessionId = structuredBridgeIs('hermes') ? turn.sourceSessionId : undefined;
     const nextBoundaryMs = (i + 1 < ready.length ? ready[i + 1].markTimeMs : nextPendingMarkTimeMs);
+    // A confirmed native abort still has uncertain effects; change only the
+    // reply text, never the native terminal's ambiguity or replay eligibility.
+    const removalReceiptKey = modelRemovalReceiptKey(turn.turnId, turn.dispatchAttempt, cliSpawnGeneration);
+    const removalAbort = isModelRemovalAbort(modelRemovalReceipts.get(removalReceiptKey), turn, cliSpawnGeneration);
+    const noticeCode = removalAbort ? CODEX_MODEL_UNAVAILABLE_ERROR_CODE : turn.terminalErrorCode;
     const gateInput = bridgeGateInputForTurn(sessionId, turn, {
       markTimeMs: turn.markTimeMs,
       isLocal: turn.isLocal,
       forwardLocalFinal: zeroPromptTerminalSync(),
       finalText: turn.finalText,
-      terminalStatus: turn.terminalStatus,
-      terminalErrorCode: turn.terminalErrorCode,
+      terminalStatus: removalAbort ? 'failed' : turn.terminalStatus,
+      terminalErrorCode: noticeCode,
     }, lastInitConfig?.chatId, lastInitConfig?.rootMessageId);
     // The rate-limit skip is narrowed to CLIs with a dedicated structured
     // rate-limit chain (Codex): TRAE 429 has no such chain, so skipping the
@@ -25083,7 +25196,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     }
     const content = fallbackKind === 'failed'
       ? composeFailedBridgeFallbackContent(
-          failedBridgeFailureText(turn.terminalErrorCode, turn.terminalErrorSummary),
+          failedBridgeFailureText(noticeCode, turn.terminalErrorSummary),
           gateInput,
           nextBoundaryMs,
           markers,
@@ -25238,8 +25351,8 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       // silently in bot-to-bot sessions.
       ...(fallbackKind === 'failed' ? {
         turnFailed: true,
-        turnFailureCode: turn.terminalErrorCode || 'worker_turn_failed',
-        turnFailureNotice: failedBridgeFailureText(turn.terminalErrorCode, turn.terminalErrorSummary),
+        turnFailureCode: noticeCode || 'worker_turn_failed',
+        turnFailureNotice: failedBridgeFailureText(noticeCode, turn.terminalErrorSummary),
       } : {}),
       ...(fallbackKind === 'empty_completed' ? { emptyCompletedNotice: true } : {}),
     });
@@ -25315,6 +25428,10 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
         outputDisposition,
       );
     }
+    // The emit-time notice override already consumed this exact attempt's
+    // receipt; delete only the identity-matching entry so a delayed terminal
+    // for an older attempt cannot remove a newer attempt's receipt.
+    modelRemovalReceipts.delete(modelRemovalReceiptKey(turn.turnId, turn.dispatchAttempt, cliSpawnGeneration));
   }
   retireStructuredTurnAttribution(ready.flatMap(turn => [...(turn.supersededTurns ?? []), turn]));
 }
@@ -28382,8 +28499,25 @@ function handleQueuedTurnCancel(requestId: string, turnId: string): void {
 /** Deliver Ctrl+C only when the daemon's requested turn is still the worker's
  *  active turn. This is deliberately separate from card `term_action`: a stale
  *  HTTP request must never interrupt a newer turn that reused this CLI process. */
-async function handleExactTurnInterrupt(requestId: string, turnId: string): Promise<void> {
-  if (activeTranscriptImagePurge?.turnId === turnId
+/**
+ * Correlation receipts for catalog-driven model-removal interrupts, keyed by
+ * the full exact-attempt identity (`spawnGeneration:turnId:dispatchAttempt`).
+ * A turnId-only slot was overwritten when a second removal targeted a
+ * successor turn before the first turn's terminal was emitted (silently
+ * dropping the first notice), and a turnId-only dedup/delete let a reused
+ * turn id across dispatch attempts swallow a new attempt's keypress or let
+ * an old terminal delete a newer attempt's receipt. Entries are consumed when
+ * the matching turn's terminal is emitted. `writeConfirmed` marks a keypress
+ * actually delivered: unconfirmed entries support the bounded retry but can
+ * never drive the notice override (see isModelRemovalAbort).
+ */
+const modelRemovalReceipts = new Map<string, ModelRemovalInterruptReceipt>();
+
+async function handleExactTurnInterrupt(
+  requestId: string, turnId: string,
+  removal?: Extract<DaemonToWorker, { type: 'interrupt_turn' }>['modelRemoval'],
+): Promise<void> {
+  if (!removal && activeTranscriptImagePurge?.turnId === turnId
     && (!workerSessionEventScope || hasCurrentSessionRuntime()) && activeTranscriptImagePurge.cancel()) {
     send({ type: 'turn_interrupt_result', requestId, turnId, delivered: true });
     return;
@@ -28391,7 +28525,16 @@ async function handleExactTurnInterrupt(requestId: string, turnId: string): Prom
   const expectedExecution = workerSessionEventScope?.capture()?.execution;
   const isCurrentExact = () => turnId === currentBotmuxTurnId
     && (!expectedExecution || expectedExecution.dispatchAttempt === currentBotmuxDispatchAttempt)
-    && (!workerSessionEventScope || hasCurrentSessionRuntime());
+    && (!workerSessionEventScope || hasCurrentSessionRuntime())
+    && (!removal || shouldInterruptRemovedModel({ turnId, ...removal },
+      !publishedActiveRuntimeSeeded && publishedActiveRuntime.model
+        && statuslineLaunchGenAtSpawn?.generation === cliSpawnGeneration
+        && !lastInitConfig?.adoptMode && !lastInitConfig?.existingAppServerEndpoint
+        && lastInitConfig?.cliId === 'codex'
+        && !activeTranscriptImagePurge
+        && !turnTerminalEmitted(turnId, currentBotmuxDispatchAttempt)
+        ? { turnId, model: publishedActiveRuntime.model, launchGeneration: statuslineLaunchGenAtSpawn.token }
+        : undefined, removal.observation, Date.now()));
   if (!isCurrentExact()) {
     send({ type: 'turn_interrupt_result', requestId, turnId, delivered: false, reason: 'stale_turn' });
     return;
@@ -28432,6 +28575,7 @@ async function handleExactTurnInterrupt(requestId: string, turnId: string): Prom
   // Adapters whose CLI treats Ctrl+C as "exit" and Escape as "interrupt",
   // instead of the usual opposite. See CliAdapter.interruptKey.
   const interruptKey: CriticalInterruptKey = cliAdapter?.interruptKey === 'esc' ? 'esc' : 'ctrlc';
+  let duplicateRemoval = false;
   let delivered = false;
   try {
     delivered = await runAfterAmbiguousSubmissionWrites(targetBackend, async () => {
@@ -28442,6 +28586,33 @@ async function handleExactTurnInterrupt(requestId: string, turnId: string): Prom
       }
       return sendCriticalControlKey(interruptKey, () => {
         if (backend !== targetBackend || !isCurrentExact()) return true;
+        if (removal) {
+          const receiptKey = modelRemovalReceiptKey(turnId, currentBotmuxDispatchAttempt, cliSpawnGeneration);
+          const existing = modelRemovalReceipts.get(receiptKey);
+          if (existing && existing.writeConfirmed === true) {
+            // This exact (turn, dispatch attempt, spawn generation) delivery
+            // was already confirmed: never inject a second keypress that
+            // could quit an already idle CLI. A new dispatch attempt has a
+            // different key and is delivered independently.
+            duplicateRemoval = true;
+            return true;
+          }
+          // Record before the transport write so a lost ACK / duplicate
+          // client request cannot double-send after a successful write. An
+          // unconfirmed entry means the previous write failed and the
+          // critical-key retry / client retry is allowed to write again.
+          const receipt: ModelRemovalInterruptReceipt = existing
+            ?? { turnId, dispatchAttempt: currentBotmuxDispatchAttempt, generation: cliSpawnGeneration };
+          receipt.turnId = turnId;
+          receipt.dispatchAttempt = currentBotmuxDispatchAttempt;
+          receipt.generation = cliSpawnGeneration;
+          receipt.writeConfirmed = false;
+          modelRemovalReceipts.set(receiptKey, receipt);
+          cliInterruptGeneration++;
+          const writeResult = sendTermActionOnce(targetBackend, interruptKey);
+          receipt.writeConfirmed = writeResult !== false;
+          return writeResult;
+        }
         return sendTermActionOnce(targetBackend, interruptKey);
       });
     });
@@ -28452,6 +28623,7 @@ async function handleExactTurnInterrupt(requestId: string, turnId: string): Prom
     send({ type: 'turn_interrupt_result', requestId, turnId, delivered: false, reason: 'stale_turn' });
     return;
   }
+  if (duplicateRemoval) delivered = false;
   if (traexQuotaPending?.failedTurn) settleStoppedTraexRecovery(turnId);
   if (delivered) {
     if (typeof revokeDeferredClaudePtyAuthority === 'function') revokeDeferredClaudePtyAuthority();
@@ -33682,6 +33854,39 @@ function observeZcodeCliSessionId(): void {
   expiry.unref();
 }
 
+/** The spawn whose Cursor process names this session's chat: set when that
+ *  spawn arms its chat id observer. */
+let cursorChatSpawn: { generation: number; backend: SessionBackend } | undefined;
+
+/** The chat this spawn generation's Cursor process was seen holding, by the
+ *  spawn observer or by the bridge ticker's late attach, whichever came first. */
+let cursorObservedChat: { generation: number; chatId: string } | undefined;
+
+/** Record a chat id read off this spawn's live Cursor process (its open
+ *  store.db) and persist it unless the resume policy keeps the existing
+ *  target. Once per spawn generation and chat. Returns false when nothing was
+ *  persisted. */
+function recordObservedCursorChatId(chatId: string, source: string): boolean {
+  // An owned restart bumps the generation before it tears the old pane down,
+  // and the bridge ticker keeps probing that pane meanwhile: a chat the
+  // outgoing process opens then is not recorded against the next spawn.
+  if (cursorChatSpawn?.generation !== cliSpawnGeneration || cursorChatSpawn.backend !== backend) return false;
+  const persist = shouldPersistObservedCursorChatId({
+    effectiveResume: lastSpawnEffectiveResume,
+    effectiveCliSessionId: lastSpawnEffectiveCliSessionId,
+    observedChatId: chatId,
+  });
+  if (cursorObservedChat?.generation === cliSpawnGeneration && cursorObservedChat.chatId === chatId) return persist;
+  cursorObservedChat = { generation: cliSpawnGeneration, chatId };
+  if (!persist) {
+    log(`Observed Cursor chatId ${source} but kept existing resume target ${lastSpawnEffectiveCliSessionId}`);
+    return false;
+  }
+  persistCliSessionId(chatId);
+  log(`Observed Cursor chatId ${source}: ${chatId}`);
+  return true;
+}
+
 function observeCursorCliSessionId(pid: number, label = 'spawn'): void {
   if (!Number.isInteger(pid) || pid <= 0) return;
   if (!shouldObserveCursorChatId({
@@ -33694,8 +33899,11 @@ function observeCursorCliSessionId(pid: number, label = 'spawn'): void {
   // cliPid that launch-layer resolution rewires to Cursor itself mid-poll.
   const backendAtSpawn = backend;
   const generationAtSpawn = cliSpawnGeneration;
-  let attempts = 0;
-  const maxAttempts = 60; // Cursor may open store.db only after its startup render settles.
+  if (backendAtSpawn) cursorChatSpawn = { generation: generationAtSpawn, backend: backendAtSpawn };
+  // No attempt cap: Cursor opens store.db only once the opening prompt is
+  // submitted (30 s+ after spawn when it is typed). The loop ends when the
+  // chat is found, or this spawn is superseded / closed (backend changes).
+  let emptyProbes = 0;
   const tick = () => {
     if (!backend || !shouldObserveCursorChatId({
       cliId: lastInitConfig?.cliId,
@@ -33703,6 +33911,8 @@ function observeCursorCliSessionId(pid: number, label = 'spawn'): void {
       effectiveCliSessionId: lastSpawnEffectiveCliSessionId,
     })) return;
     if (backend !== backendAtSpawn || cliSpawnGeneration !== generationAtSpawn) return;
+    // The bridge ticker's late attach already resolved this spawn's chat.
+    if (cursorObservedChat?.generation === generationAtSpawn) return;
 
     // `pid` can be a launch layer (session-scope sh, status relay) that stays
     // Cursor's parent, and Cursor's comm (`MainThread`/`node`) is no Cursor
@@ -33712,16 +33922,7 @@ function observeCursorCliSessionId(pid: number, label = 'spawn'): void {
     const realPid = currentCursorObservedPid() ?? pid;
     const chatId = findCursorChatIdByPid(realPid);
     if (chatId) {
-      if (!shouldPersistObservedCursorChatId({
-        effectiveResume: lastSpawnEffectiveResume,
-        effectiveCliSessionId: lastSpawnEffectiveCliSessionId,
-        observedChatId: chatId,
-      })) {
-        log(`Observed Cursor chatId via pid ${realPid}${realPid === pid ? '' : ` (launcher ${pid})`} (${label}) but kept existing resume target ${lastSpawnEffectiveCliSessionId}`);
-        return;
-      }
-      persistCliSessionId(chatId);
-      log(`Observed Cursor chatId via pid ${realPid}${realPid === pid ? '' : ` (launcher ${pid})`} (${label}): ${chatId}`);
+      if (!recordObservedCursorChatId(chatId, `via pid ${realPid}${realPid === pid ? '' : ` (launcher ${pid})`} (${label})`)) return;
       // The chat's store exists now: start the session-long thinking reader,
       // covering the argv-baked first turn (which never enters flushPending).
       ensureCursorCotReader(chatId);
@@ -33733,10 +33934,9 @@ function observeCursorCliSessionId(pid: number, label = 'spawn'): void {
       if (codexBridgeFallbackActive()) codexBridgeNotifyCliSessionId(chatId);
       return;
     }
-    attempts++;
-    if (attempts < maxAttempts) setTimeout(tick, 500);
+    setTimeout(tick, cursorChatIdObserveDelayMs(emptyProbes++)).unref?.();
   };
-  setTimeout(tick, 250);
+  setTimeout(tick, 250).unref?.();
 }
 
 function observeAntigravityCliSessionId(pid: number, label = 'spawn'): void {
@@ -38195,7 +38395,7 @@ function startScreenUpdates(): void {
   let lastSentActivityRequestAt: number | undefined;
   let lastSentModelRequestSessionId: string | undefined;
   let lastSentAwaySummaryPending = false;
-  let lastTextSnapshotHash = '';
+  let lastPipeFrame: TransientSnapshot | null = null;
   let lastContent = '';
   const permissionNotice = new ClaudePermissionNoticeTracker();
   let permissionCapture: { backend: typeof backend; key: string; expiresAt: number } | undefined;
@@ -38324,7 +38524,7 @@ function startScreenUpdates(): void {
           refreshed = true;
           const capturedPtyActivity = ptyActivity;
           const capturedGridRevision = gridRevision;
-          let textSnapshotHash = lastTextSnapshotHash;
+          let pipeFrame = lastPipeFrame;
           let analyzerSnapshot = lastAnalyzerSnapshot;
           let replaceAnalyzerSnapshot = false;
           let observeSuggestion: (() => void) | undefined;
@@ -38332,7 +38532,11 @@ function startScreenUpdates(): void {
           // from tmux every tick. This eliminates the accumulated-buffer drift
           // that produced duplicated/staircase text in 'text' display mode.
           const suggestionReader = cliAdapter?.promptSuggestion;
-          const pipeText = await snapshotToText(capacityBackend, renderCols, renderRows, { filter: true, ...(suggestionReader ? { cells: true } : {}) });
+          const pipeText = await snapshotToText(capacityBackend, renderCols, renderRows, {
+            filter: true,
+            ...(suggestionReader ? { cells: true } : {}),
+            includeUnfiltered: true,
+          });
           if (!ownsSample()) return null;
           if (pipeText) {
             content = pipeText.content;
@@ -38340,21 +38544,13 @@ function startScreenUpdates(): void {
               const cells = pipeText.cells;
               observeSuggestion = () => promptSuggestions.observe(suggestionReader(cells), screenTurn);
             }
-            // Geometry is part of the frame: the same ANSI re-wrapped on a
-            // resized pane renders different text.
-            const hash = `${pipeText.cols}x${pipeText.rows}:${pipeText.ansi}`;
-            changed = hash !== lastTextSnapshotHash;
-            textSnapshotHash = hash;
-            // Refresh the unfiltered cache that ScreenAnalyzer reads from. Same
-            // tmux call would otherwise need to fire twice per tick.
-            if (changed) {
-              const rawSnap = await snapshotToText(capacityBackend, renderCols, renderRows, { filter: false });
-              if (!ownsSample()) return null;
-              if (rawSnap) {
-                analyzerSnapshot = rawSnap.content;
-                replaceAnalyzerSnapshot = true;
-              }
-            }
+            pipeFrame = { cols: pipeText.cols, rows: pipeText.rows, ansi: pipeText.ansi };
+            // Compare against the frame already committed when this async
+            // capture finishes. A newer sample can return to earlier bytes.
+            changed = !lastPipeFrame || pipeFrame.cols !== lastPipeFrame.cols
+              || pipeFrame.rows !== lastPipeFrame.rows || pipeFrame.ansi !== lastPipeFrame.ansi;
+            analyzerSnapshot = pipeText.unfilteredContent ?? '';
+            replaceAnalyzerSnapshot = true;
             nativeScreen = analyzerSnapshot;
             footerScreen = pipeText.ansi;
           } else if (renderer) {
@@ -38376,7 +38572,7 @@ function startScreenUpdates(): void {
           commitCapture = () => {
             lastSnapshotPtyActivity = capturedPtyActivity;
             lastSnapshotGridRevision = capturedGridRevision;
-            lastTextSnapshotHash = textSnapshotHash;
+            lastPipeFrame = pipeFrame;
             if (replaceAnalyzerSnapshot) lastAnalyzerSnapshot = analyzerSnapshot;
             lastContent = content;
             observeSuggestion?.();
@@ -56874,9 +57070,11 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
     }
 
     case 'interrupt_turn': {
-      cliInterruptGeneration++;
-      if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
-      await handleExactTurnInterrupt(msg.requestId, msg.turnId);
+      if (!msg.modelRemoval) {
+        cliInterruptGeneration++;
+        if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
+      }
+      await handleExactTurnInterrupt(msg.requestId, msg.turnId, msg.modelRemoval);
       break;
     }
 

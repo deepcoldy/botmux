@@ -658,6 +658,19 @@ describe('parseBotConfigsFromText — brand', () => {
     expect(invalid.globalMessageListener?.contentPolicy).toEqual({ includeKeywords: ['ask'], includeMentionedOpenIds: [], matchMode: 'all' });
   });
 
+  it('retains exclusion-only filters across global, custom and legacy config reloads', () => {
+    const listener = { enabled: true, prompt: 'triage', contentPolicy: { excludeKeywords: [' 测试 ', '测试', 'RECOVERED'] } };
+    const [cfg] = mod.parseBotConfigsFromText(JSON.stringify([makeCfg({
+      globalMessageListener: listener,
+      groupMessageListenerOverrides: { oc_custom: { mode: 'custom', listener } },
+      messageListeners: { oc_legacy: listener },
+    })]));
+    const contentPolicy = { excludeKeywords: ['测试', 'RECOVERED'] };
+    expect(cfg.globalMessageListener?.contentPolicy).toEqual(contentPolicy);
+    expect(cfg.groupMessageListenerOverrides?.oc_custom).toMatchObject({ mode: 'custom', listener: { contentPolicy } });
+    expect(cfg.messageListeners?.oc_legacy.contentPolicy).toEqual(contentPolicy);
+  });
+
   it('normalizes per-chat messageListeners without enabling them by default', () => {
     const [cfg] = mod.parseBotConfigsFromText(JSON.stringify([
       {

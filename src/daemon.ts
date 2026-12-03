@@ -160,6 +160,7 @@ import { settleTurnReplyCards, sweepInterruptedReplyCards } from './core/turn-re
 import { resolveBrowserTargets, detectRunningBrowsers } from './core/browser-restart.js';
 import { countHostOverload } from './im/lark/card-handler.js';
 import { startOncallHandoffRecovery } from './im/lark/oncall-group.js';
+import { startOncallImprovement } from './services/oncall-improvement/runtime.js';
 import { startOwnerGroupFollow } from './services/owner-group-follow-runtime.js';
 import { startMaintenance, stopMaintenance, globalInstallUpdateLockTarget } from './core/maintenance.js';
 import { createBotmuxUpdateNotifier, buildBotmuxUpdateNoticeCard } from './core/botmux-update-notify.js';
@@ -980,6 +981,7 @@ import {
   refreshListenerCardTextFromResolved,
   refreshListenerForwardTextFromParsed,
 } from './services/message-listener.js';
+import { closeListenerPreflightPools } from './services/message-listener-preflight.js';
 import { renderCommandTriggerPrompt } from './services/command-trigger.js';
 import { runSandboxOrphanSweep } from './core/sandbox-orphan-sweep.js';
 import { TmuxBackend } from './adapters/backend/tmux-backend.js';
@@ -4322,7 +4324,7 @@ async function promoteMaterializedTaskPositionSession(
       // Guards passed — commit the durable/session state first, then move the
       // live registration. reconcileDeferredTopicBinding already set
       // rootMessageId + aliases on the session.
-      scheduler.updateRuntimeTaskState(run.taskId, { rootMessageId }, larkAppId);
+      scheduler.bindRuntimeTaskRootMessageId(run.taskId, rootMessageId, larkAppId, 'task-materialize');
       ds.session.deferredScheduleRun = undefined;
       ds.session.scope = 'thread';
       ds.scope = 'thread';
@@ -37236,10 +37238,14 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   migrateSharedSchedulesAtStartup(botConfigs.map(b => b.larkAppId), botConfigs[0]?.larkAppId ?? cfg.larkAppId);
   try {
     scheduleAuthorityStore ??= ScheduleAuthorityStore.open(config.session.dataDir);
+    const authorityAlreadyInitialized = scheduleAuthorityStore.isInitialized(cfg.larkAppId);
     scheduleAuthorityStore.initializeApp(cfg.larkAppId, scheduleStore.listTasks());
-    const authoritativeTasks = scheduleAuthorityStore.listTasks(cfg.larkAppId);
-    scheduleStore.replaceAuthoritativeProjection(authoritativeTasks, cfg.larkAppId);
     scheduler.setScheduleAuthorityStore(scheduleAuthorityStore);
+    const authoritativeTasks = scheduleAuthorityStore.listTasks(cfg.larkAppId);
+    if (authorityAlreadyInitialized) {
+      scheduler.repairAuthoritativePreconditionBindings(cfg.larkAppId, authoritativeTasks);
+    }
+    scheduleStore.replaceAuthoritativeProjection(authoritativeTasks, cfg.larkAppId);
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     logger.error(
@@ -38056,7 +38062,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       // never produce a feedback delivery, so skip them outright; everyone else
       // enqueues (a hosted-team may have enabled feedback with no bot-level
       // config, so we must not gate on bot config alone).
-      if (!getBot(ds.larkAppId).config.apiOnly) {
+      if (context.deliveryStatus !== 'pending' && !getBot(ds.larkAppId).config.apiOnly) {
         void enqueueTurnTerminal({
           dataDir: config.session.dataDir,
           botAppId: ds.larkAppId,
@@ -38064,7 +38070,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           terminal: {
             turnId: terminal.turnId,
             dispatchAttempt: terminal.dispatchAttempt,
-            status: terminal.status,
+            status: context.deliveryStatus ?? terminal.status,
             // Carry the worker's real completion instant and native execution
             // span. Without these the store can only stamp its own write time
             // and leave duration NULL, which is what made recorded "completion
@@ -40156,6 +40162,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   // 文档订阅恢复 + 评论轮询：都是主动调飞书文档 API 的路径。apiOnly（core-only）
   // bot 从不连飞书，且其合成身份不会有真实文档订阅——整块跳过，否则非 pristine
   // dataDir 上的遗留订阅会让「无飞书连接」的 bot 每 5 秒主动打飞书。
+  const oncallImprovement = startOncallImprovement(cfg.larkAppId, config.session.dataDir);
   const ownerGroupFollower = cfg.apiOnly ? undefined : startOwnerGroupFollow(cfg.larkAppId, config.session.dataDir);
   let docCommentPollTimer: ReturnType<typeof setInterval> | undefined;
   const stopOncallHandoffRecovery = cfg.apiOnly ? undefined : startOncallHandoffRecovery(cfg.larkAppId);
@@ -41838,6 +41845,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     stopCliRuntimeUpdateMonitor();
     v3ProgressCardManager.close();
     clearInterval(maintenanceHeartbeat);
+    oncallImprovement?.stop();
     ownerGroupFollower?.stop();
     clearInterval(docCommentPollTimer);
     stopOncallHandoffRecovery?.();
@@ -42117,6 +42125,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     }
   };
 
+  process.once('exit', () => closeListenerPreflightPools(true));
   process.on('SIGTERM', () => { shutdown().catch(err => { logger.error(`shutdown failed: ${err?.message ?? err}`); process.exit(1); }); });
   process.on('SIGINT', () => { shutdown().catch(err => { logger.error(`shutdown failed: ${err?.message ?? err}`); process.exit(1); }); });
   // SIGTERM/SIGINT handlers and the supervisor-shutdown IPC handler must be
@@ -42155,6 +42164,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     clearInterval(grantExpirySweepTimer);
     clearInterval(bytedcliRenewalTimer);
     stopAllMeegoPollers();
+    oncallImprovement?.stop();
     ownerGroupFollower?.stop();
     clearInterval(docCommentPollTimer);
     stopOncallHandoffRecovery?.();

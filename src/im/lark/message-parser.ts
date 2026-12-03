@@ -265,6 +265,8 @@ export function extractMentionIdentities(message: {
         if (!Array.isArray(paragraph)) continue;
         for (const node of paragraph) {
           if (node?.tag !== 'at') continue;
+          // REST rich posts may point at a mentions[] key instead of repeating its user ID.
+          if (node.user_id && out.some(mention => mention.key === node.user_id)) continue;
           // In post/rich-text content Lark carries the mentionee's OPEN_ID in the
           // at-node's `user_id` field (cf. isBotMentioned, which compares
           // node.user_id against botOpenId), NOT a tenant user_id. Map it to

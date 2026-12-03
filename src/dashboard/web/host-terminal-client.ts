@@ -47,6 +47,12 @@ const DEFAULT_FONT_SIZE = 13;
 const MAX_WEBGL_VIEWS = 4;
 const ACK_IDLE_MS = 40;
 const RESIZE_SEND_MS = 60;
+/**
+ * 关闭确认的最长等待：close 是本机/隧道内的控制 POST，正常毫秒级返回。超过这个时间
+ * 仍没有 ok 确认、也没有 WS exit，就按「未确认」处理——释放关闭锁、保留标签、让用户
+ * 重试（服务端空闲回收兜底），避免悬挂请求把标签永久锁在 closing。
+ */
+const CLOSE_CONFIRM_TIMEOUT_MS = 10_000;
 /** 权限提示可能被长期搁置；超时只提供手动兜底，原 Promise 的迟到结果仍会被观察。 */
 const CLIPBOARD_WRITE_TIMEOUT_MS = 4_000;
 
@@ -917,6 +923,12 @@ export class HostTerminalView {
 
 type Listener = () => void;
 
+/** 一个在途关闭：promise 在标签移除或确认失败后 settle；reportExit 由视图 WS exit 通知触发。 */
+interface ClosingEntry {
+  promise: Promise<void>;
+  reportExit: () => void;
+}
+
 export class HostTerminalWorkspace {
   views: HostTerminalView[] = [];
   activeUid: string | null = null;
@@ -924,8 +936,13 @@ export class HostTerminalWorkspace {
   private host: HTMLElement | null = null;
   private listeners = new Set<Listener>();
   private webglOrder: HostTerminalView[] = [];
+  private closing = new Map<HostTerminalView, ClosingEntry>();
   private synced = false;
+  private pendingInventories = new Set<Set<string>>();
   private visibilityBound = false;
+
+  /** 关闭确认超时；默认 10s，测试可注入短超时用真实定时器快速验证。 */
+  constructor(private readonly closeConfirmTimeoutMs: number = CLOSE_CONFIRM_TIMEOUT_MS) {}
 
   subscribe(fn: Listener): () => void {
     this.listeners.add(fn);
@@ -955,16 +972,21 @@ export class HostTerminalWorkspace {
   /** 页面首次挂载：把服务端已有的终端（别的标签页/刷新前开的）都接回来。 */
   async syncFromServer(): Promise<void> {
     this.synced = true;
+    // A list taken before a local tab was removed can still contain its old terminal.
+    const retired = new Set<string>();
+    this.pendingInventories.add(retired);
     let terminals: HostTerminalInfo[] = [];
     try {
       terminals = (await api<{ terminals: HostTerminalInfo[] }>(HOST_TERMINAL_API)).terminals;
     } catch {
       this.synced = false;
       return;
+    } finally {
+      this.pendingInventories.delete(retired);
     }
     const known = new Set(this.views.map(v => v.id).filter(Boolean));
     for (const info of terminals.sort((a, b) => a.createdAt - b.createdAt)) {
-      if (known.has(info.id)) continue;
+      if (known.has(info.id) || retired.has(info.id)) continue;
       const view = this.createView(info.target);
       view.bind(info);
       if (!this.activeUid) this.activeUid = view.uid;
@@ -980,7 +1002,10 @@ export class HostTerminalWorkspace {
   /** 打开目标：tmux/herdr 已有标签就切过去，否则新建。 */
   async open(target: HostTerminalTarget, reopenIndex?: number): Promise<void> {
     if (target.kind !== 'shell') {
-      const existing = this.views.find(v => v.key === hostTerminalTargetKey(target) && v.status !== 'exited' && v.status !== 'failed');
+      // 正在关闭的旧标签不能当作可复用目标：它的移除还在等关闭确认，复用会吞掉这次
+      // 打开——旧标签随后被移除、新终端却没创建（关闭在途时重选同一 tmux/herdr 目标）。
+      const existing = this.views.find(v => v.key === hostTerminalTargetKey(target)
+        && v.status !== 'exited' && v.status !== 'failed' && !this.closing.has(v));
       if (existing) { this.activate(existing.uid); return; }
     }
     const view = this.createView(target, reopenIndex);
@@ -996,7 +1021,7 @@ export class HostTerminalWorkspace {
       });
       // 创建请求在途时标签已被关掉：服务端刚起的终端也一并关掉，别留到空闲回收。
       if (!this.views.includes(view)) {
-        void this.closeRemote(terminal.id);
+        void this.closeRemote(terminal.id).catch(() => { /* Closed before the server assigned an ID. */ });
         return;
       }
       // 创建请求在途时选择器触发的同步可能已经把这个终端接回来了：留那一个，丢掉占位。
@@ -1027,19 +1052,66 @@ export class HostTerminalWorkspace {
     await this.open(view.target, index);
   }
 
-  async close(view: HostTerminalView): Promise<void> {
-    const id = view.id;
-    this.removeView(view);
-    if (id && view.status !== 'exited') await this.closeRemote(id);
+  isClosing(view: HostTerminalView): boolean {
+    return this.closing.has(view);
   }
 
-  private async closeRemote(id: string): Promise<void> {
-    try {
-      await api(`${HOST_TERMINAL_API}/${encodeURIComponent(id)}/close`, {
-        method: 'POST',
-        headers: controlCsrfHeaders(),
+  async close(view: HostTerminalView): Promise<void> {
+    const pending = this.closing.get(view);
+    if (pending) return pending.promise;
+    if (!this.views.includes(view)) return;
+    const id = view.id;
+    if (!id || view.status === 'exited') {
+      this.removeView(view);
+      return;
+    }
+
+    // 三个关闭确认信号竞速：HTTP 明确 ok:true；WS exit 帧（进程已结束，独立于 HTTP）；
+    // 有限超时。任一确认到达就移除标签；HTTP 失败且视图仍活着、或超时，则抛错交给 UI
+    // 提示并保留标签，closing 锁在 finally 释放，用户可以重试。
+    let reportExit = (): void => {};
+    const exitConfirmed = new Promise<void>(resolve => { reportExit = resolve; });
+    const abort = new AbortController();
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+    const closeTimeout = new Promise<never>((_resolve, reject) => {
+      timeoutTimer = setTimeout(() => {
+        abort.abort();
+        reject(new Error('terminal_close_confirmation_timeout'));
+      }, this.closeConfirmTimeoutMs);
+    });
+
+    const request = Promise.race([
+      this.closeRemote(id, abort.signal).then(() => undefined),
+      exitConfirmed,
+      closeTimeout,
+    ])
+      .then(() => this.removeView(view))
+      .catch((error: unknown) => {
+        // 兜底：HTTP 拒绝与 exit 通知同批到达、竞速先后不确定时，以视图当前状态为准。
+        if (view.status === 'exited') {
+          this.removeView(view);
+          return;
+        }
+        throw error;
+      })
+      .finally(() => {
+        if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
+        this.closing.delete(view);
+        this.emit();
       });
-    } catch { /* 服务端会按空闲回收 */ }
+
+    this.closing.set(view, { promise: request, reportExit });
+    this.emit();
+    return request;
+  }
+
+  private async closeRemote(id: string, signal?: AbortSignal): Promise<void> {
+    const result = await api<{ ok?: boolean }>(`${HOST_TERMINAL_API}/${encodeURIComponent(id)}/close`, {
+      method: 'POST',
+      headers: controlCsrfHeaders(),
+      signal,
+    });
+    if (result.ok !== true) throw new Error('unconfirmed_terminal_close');
   }
 
   activate(uid: string): void {
@@ -1057,16 +1129,29 @@ export class HostTerminalWorkspace {
   }
 
   private createView(target: HostTerminalTarget, index = this.views.length): HostTerminalView {
-    const view = new HostTerminalView(target, this.emit, v => this.activate(v.uid));
+    // #4191：视图状态回调经 notifyViewChange 接线，WS exit 可独立确认在途关闭；
+    // #4210：index 支持重开时把新标签插回原位置（缺省追加到末尾，等价旧 push）。
+    const view = new HostTerminalView(target, () => this.notifyViewChange(view), v => this.activate(v.uid));
     this.views.splice(index, 0, view);
     if (this.host) view.attach(this.host);
     view.setFontSize(this.fontSize);
     return view;
   }
 
+  /**
+   * HostTerminalView 的状态变化回调（连接状态、hello、exit 帧等）。先照旧通知 React
+   * 重绘；若视图在关闭在途期间进入 exited，WS exit 本身就是独立的关闭确认，立即放行
+   * 关闭竞速，不必等待可能悬挂的 HTTP 回执。
+   */
+  notifyViewChange(view: HostTerminalView): void {
+    this.emit();
+    if (view.status === 'exited') this.closing.get(view)?.reportExit();
+  }
+
   private removeView(view: HostTerminalView): void {
     const index = this.views.indexOf(view);
     if (index < 0) return;
+    if (view.id) for (const retired of this.pendingInventories) retired.add(view.id);
     const wasActive = view.uid === this.activeUid;
     this.views.splice(index, 1);
     this.webglOrder = this.webglOrder.filter(v => v !== view);
