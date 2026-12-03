@@ -1708,3 +1708,74 @@ describe('fifth-round review regressions', () => {
     expect(currentLine(healthyPatch.mock.calls.at(-1)![2])).toContain('已同步');
   });
 });
+
+describe('fifth-round review regressions (R3 provider boundaries)', () => {
+  it('R3-3: rejects prototype-special toggle keys so card snapshot stays consistent', () => {
+    const doc = JSON.stringify({
+      options: [{ value: 'a', text: 'Alpha' }],
+      toggles: [
+        { key: '__proto__', text: 'Poison', default: true },
+        { key: 'constructor', text: 'Ctor', default: false },
+        { key: 'team', text: 'Team', default: true },
+      ],
+    });
+    const parsed = parseSessionTagOptions(doc);
+    expect(parsed).not.toBeNull();
+    expect(parsed!.toggles.map(t => t.key)).toEqual(['team']);
+
+    const selection = { path: ['a'], toggles: { team: true } };
+    const card = buildSessionTagCard({
+      sessionId: 'sess-proto', nonce: 'n1', options: parsed!, selection, sync: 'ok',
+    }, 'zh');
+    expect(card).not.toContain('Poison');
+    expect(card).not.toContain('Ctor');
+    expect(card).toContain('Team');
+    expect(parsed!.toggles.some(t => t.key === '__proto__' || t.key === 'constructor')).toBe(false);
+  });
+
+  it('R3-4: a legal max-shape options document larger than the old 64k cap is accepted regardless of stdout chunks', async () => {
+    const options: any[] = [];
+    for (let i = 0; i < 60; i++) {
+      const children = [];
+      for (let j = 0; j < 7; j++) {
+        children.push({
+          value: (`c${i}_${j}_` + 'v'.repeat(64)).slice(0, 64),
+          text: (`子项${i}-${j}-` + '文'.repeat(60)).slice(0, 60),
+        });
+      }
+      options.push({
+        value: (`o${i}_` + 'v'.repeat(64)).slice(0, 64),
+        text: (`一级${i}-` + '文'.repeat(60)).slice(0, 60),
+        ...(i === 0 ? { recommended: true } : {}),
+        children,
+      });
+    }
+    const doc = JSON.stringify({ title: '大文档', note: 'n'.repeat(200), options, toggles: [] });
+    expect(doc.length).toBeGreaterThan(64_000); // would have been truncated by the old cap
+
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-tag-chunk-'));
+    try {
+      const part1 = join(dir, 'part1.json');
+      const part2 = join(dir, 'part2.json');
+      const splitAt = 65_000;
+      writeFileSync(part1, doc.slice(0, splitAt));
+      writeFileSync(part2, doc.slice(splitAt));
+      const script = join(dir, 'chunked.sh');
+      // Two separate stdout writes (with a delay) force pipe chunk boundaries;
+      // the raised bounded capture must still buffer the whole document.
+      writeFileSync(script, `cat '${part1}'; sleep 0.05; cat '${part2}'\n`);
+      const ds = { session: baseSession({ sessionId: 'sess-chunk' }), scope: 'thread', chatId: 'oc_chat', larkAppId: 'app_1' } as SessionTagSpawnTarget;
+      const reply = vi.fn(async () => 'om_chunk_card');
+      await offerSessionTagOnSpawn(ds, { resume: false, workingDir: () => '/repo', sessionReply: reply }, {
+        getConfig: () => ({ optionsCommand: `sh ${script}`, submitCommand: 'true' }),
+        persist: vi.fn(),
+      });
+      expect(reply).toHaveBeenCalledTimes(1);
+      const sentCard = String(reply.mock.calls[0]![1]);
+      expect(sentCard).toContain('select_static');
+      expect(sentCard).toContain('⭐');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+});

@@ -122,6 +122,12 @@ type RunHookCommandOptions = {
    *  same command back to back use it so a timed-out run cannot still be writing
    *  while the next one starts. Default: resolve at the timeout. */
   settleAfterExit?: boolean;
+  /** Max characters of stdout buffered for a captureStdout caller. Defaults to
+   *  STDOUT_CAPTURE_LIMIT (small sync verdicts). Callers whose stdout is a
+   *  bounded-but-large protocol document (e.g. session-tag options JSON covering
+   *  the declared option maxima) pass a larger explicit bound so a legal
+   *  document is not truncated depending on pipe chunk boundaries. */
+  stdoutLimit?: number;
 };
 
 /** SIGTERM → SIGKILL grace for a timed-out hook's process group. */
@@ -505,7 +511,7 @@ async function runHookCommand(
     // there the last error is what matters.)
     child.stdout?.setEncoding('utf8');
     child.stdout?.on('data', chunk => {
-      if (stdout.length < STDOUT_CAPTURE_LIMIT) stdout += String(chunk);
+      if (stdout.length < (options.stdoutLimit ?? STDOUT_CAPTURE_LIMIT)) stdout += String(chunk);
     });
 
     child.on('error', (err) => {
@@ -695,13 +701,14 @@ export function runGroupJoinCommand(
 export function runJsonStdinCommand(
   command: string,
   payload: Record<string, unknown> & { event: string },
-  options: { timeoutMs?: number; captureStdout?: boolean; fireAndForget?: boolean; settleAfterExit?: boolean } = {},
+  options: { timeoutMs?: number; captureStdout?: boolean; fireAndForget?: boolean; settleAfterExit?: boolean; stdoutLimit?: number } = {},
 ): Promise<HookRunResult> {
   const hook = { event: payload.event, command, timeoutMs: options.timeoutMs } as unknown as HookConfig;
   return runHookCommand(hook, payload as unknown as HookPayload, {
     captureStdout: options.captureStdout,
     fireAndForget: options.fireAndForget,
     settleAfterExit: options.settleAfterExit,
+    stdoutLimit: options.stdoutLimit,
   });
 }
 

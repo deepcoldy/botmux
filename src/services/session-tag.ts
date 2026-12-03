@@ -54,6 +54,15 @@ export const SESSION_TAG_LIMITS = {
   noteChars: 200,
 } as const;
 
+/**
+ * optionsCommand 的 stdout 捕获上限（字符）。parser 声明的协议形状取满时
+ * （60 个一级项 + 400 个子项，text/value 取满长度）合法 JSON 约 68K 字符；
+ * 通用 hook 默认 64K 捕获会让同一合法文档因 pipe 分块边界被截断而不发卡。
+ * 这里给覆盖声明上限的有界值（200K，单次新会话 spawn 一条 options 命令），
+ * 既保证分块无关，又不无限缓冲 provider 输出。
+ */
+export const SESSION_TAG_OPTIONS_STDOUT_LIMIT = 200_000;
+
 export const SESSION_TAG_ACTIONS: ReadonlySet<string> = new Set([
   SESSION_TAG_PICK_ACTION,
   SESSION_TAG_CHILD_ACTION,
@@ -78,6 +87,15 @@ function cleanValue(v: unknown): string | undefined {
   if (typeof v !== 'string' || !v.trim() || v.length > SESSION_TAG_LIMITS.valueChars) return undefined;
   if (v === SESSION_TAG_CLEAR_VALUE) return undefined;
   return v;
+}
+
+/**
+ * Provider 输出不可信：toggle key 会被用作 `Record<string, boolean>` 的键，
+ * `__proto__` / `prototype` / `constructor` 这类 prototype-special key 经成员
+ * 赋值不会建立 own property，会破坏选择状态与卡片一致性，直接拒绝该开关。
+ */
+function isUnsafeRecordKey(key: string): boolean {
+  return key === '__proto__' || key === 'prototype' || key === 'constructor';
 }
 
 function parseChoice(raw: unknown, keepIndent = false): SessionTagChoice | undefined {
@@ -138,7 +156,7 @@ export function parseSessionTagOptions(stdout: string | undefined): SessionTagOp
       const tr = item as Record<string, unknown>;
       const key = cleanValue(tr.key);
       const label = clipText(tr.text, SESSION_TAG_LIMITS.textChars);
-      if (!key || !label || seenKeys.has(key)) continue;
+      if (!key || !label || seenKeys.has(key) || isUnsafeRecordKey(key)) continue;
       seenKeys.add(key);
       toggles.push({ key, text: label, ...(tr.default === true ? { default: true } : {}) });
     }
@@ -716,6 +734,7 @@ export async function offerSessionTagOnSpawn(
     const result = await deps.run(cfg.optionsCommand, payload, {
       timeoutMs: cfg.timeoutMs ?? SESSION_TAG_DEFAULT_TIMEOUT_MS,
       captureStdout: true,
+      stdoutLimit: SESSION_TAG_OPTIONS_STDOUT_LIMIT,
     });
     if (!result.ok) {
       logger.warn(`${tag} optionsCommand failed, no card: ${result.error ?? `code=${result.code}`}`);
