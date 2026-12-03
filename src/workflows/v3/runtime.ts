@@ -110,7 +110,8 @@ export async function runWorkflow(
         // signed receiver response decides admission; transport/auth/schema
         // uncertainty fails closed before the shared runtime can spawn.
         const receiverEnabled = port.resolveReceiver ? await port.resolveReceiver(app) : port.enabled(app);
-        if (current.has(app) && locallyEnabled && !receiverEnabled) throw new Error('execution capacity receiver policy disabled');
+        // An authenticated receiver saying disabled is authoritative: this route
+        // stays legacy. Only unavailable/unknown receiver policy fails closed.
         if (receiverEnabled || recoveryReceivers.has(app)) targets.set(app, port);
       }
       executionCapacity = targets.size ? routeExecutionCapacityPorts(targets) : undefined;

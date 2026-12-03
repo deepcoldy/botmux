@@ -242,6 +242,28 @@ describe('receiver-owned policy and recovery installation', () => {
     expect((await receiverState())?.records ?? {}).toEqual({});
   });
 
+  it('follows an authenticated receiver-disabled response even when the sender-local policy is enabled', async () => {
+    configureReceiverLocally(true);
+    await startReceiver(false);
+    const runId = 'remote-policy-receiver-disabled';
+    const dag = goalDag(runId);
+    const snapshots = goalSnapshots();
+    const runDir = authorize(runId, dag, snapshots);
+    const requests: RunNodeRequest[] = [];
+    const outcome = await runWorkflow(dag, {
+      resolveBotSnapshot: selector => snapshots.get(selector ?? '')!,
+      attemptLeaseProvider: nativeExternalLeaseProvider(), validateManifest,
+      runNode: async request => { requests.push(request); return successfulRunNode(undefined)(request); },
+    }, { baseDir, authorizedArtifacts: true, frozenBotSnapshots: snapshots,
+      chatBinding: { larkAppId: SOURCE, chatId: 'oc_receiver_policy' } });
+
+    expect(outcome).toMatchObject({ reason: 'terminal', runStatus: 'succeeded' });
+    expect(requests).toHaveLength(1);
+    expect(requests[0].executionCapacityGrant).toBeUndefined();
+    expect(existsSync(join(runDir, 'work#001/attempts/001/execution-capacity-request.json'))).toBe(false);
+    expect((await receiverState())?.records ?? {}).toEqual({});
+  });
+
   it.each([true, false])('negotiates a directly injected receiver before dispatch (receiver enabled=%s)', async receiverEnabled => {
     await startReceiver(receiverEnabled);
     const runId = `direct-receiver-${receiverEnabled}`;
