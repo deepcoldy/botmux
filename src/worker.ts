@@ -19686,6 +19686,18 @@ function stopBridgeWatcher(): void {
     // wait. Synchronously choose its no-loss fallback before clearPending();
     // the release-held pass below still covers a final awaiting its marker.
     for (const host of [...deferredAbsorbedReplyFinals.keys()]) timeOutDeferredAbsorbedReplyFinal(host);
+    // A live managed-HTTP append window may still hold records suppressed from
+    // the attribution loop (its bytes are already past the cursor). Release
+    // them under this generation's transcript path before the held-terminal
+    // emit and the clearPending() slate below, so the final is not lost.
+    const heldManagedHttpEvents = bridgeQueue.drainManagedHttpAppendWindow();
+    if (heldManagedHttpEvents.length > 0) {
+      try {
+        bridgeQueue.ingest(heldManagedHttpEvents, bridgeJsonlPath);
+      } catch (err: any) {
+        log(`Managed-HTTP append window flush on watcher stop failed: ${err.message}`);
+      }
+    }
     try { emitReadyTurns({ explicitTerminalOnly: true, releaseHeldTerminals: true }); } catch (err: any) {
       log(`Bridge held-terminal release failed: ${err.message}`);
     }

@@ -4385,9 +4385,26 @@ describe('BridgeTurnQueue open-turn evidence, interrupts, and Scenario 3 unobser
       expect(finalOwners).toEqual(['local-headless-final']);
       expect(ready.find(turn => turn.turnId === turnId)?.assistantUuids ?? []).toEqual([]);
       if (scenario !== 'unscoped replay') {
-        expect(durationOwners).not.toContain(turnId);
+        // The orphan final is excluded from the worker authority/turn-end return.
         expect(authorityEvents).not.toContain('final');
-        expect(authorityEvents).not.toContain('duration');
+        if (['unrelated final', 'different native session', 'expired window'].includes(scenario)) {
+          // The duration's native chain positively reaches the orphan final kept
+          // as a local headless turn: it stays suppressed from the HTTP mark
+          // and from the authority return.
+          expect(durationOwners).not.toContain(turnId);
+          expect(authorityEvents).not.toContain('duration');
+        } else if (['older identical user', 'same-tick identical user', 'missing user timestamp', 'plugin user'].includes(scenario)) {
+          // The non-current user is excluded from the HTTP mark and synthesises
+          // a local turn; the consumed duration closes that local turn through
+          // the ordinary path instead of being swallowed and stranding it.
+          expect(durationOwners).toEqual(['local-user']);
+          expect(authorityEvents).toContain('duration');
+        } else {
+          // 'unrelated duration': ancestry cannot reach the orphan; fail-open
+          // ordinary close of the active HTTP mark (base-equivalent).
+          expect(durationOwners).toEqual([turnId]);
+          expect(authorityEvents).toContain('duration');
+        }
       }
       if (staleTime) {
         expect(q.peek().find(turn => turn.turnId === turnId)?.started).toBe(false);
@@ -4503,6 +4520,128 @@ describe('BridgeTurnQueue open-turn evidence, interrupts, and Scenario 3 unobser
     const returned = q.ingest(batch, path, undefined, undefined, undefined, scope);
     expect(returned).toHaveLength(129);
     expect(returned.some(event => event.uuid === 'big-final')).toBe(true);
+  });
+
+  // R2 regressions for review #6172086646 (CHANGES_REQUESTED at 8c791a1):
+  // window teardown must release held evidence with correct provenance and
+  // must not swallow legitimate current-turn duration markers.
+  describe('managed-HTTP window teardown release (review 6172086646)', () => {
+    const S = '8a67fd00-3528-41d6-a316-2bf960c489ad';
+    const pathA = `/t/${S}.jsonl`;
+    const pathB = `/t/other-${S}.jsonl`;
+    const prompt = 'Run the exact HTTP append-order check.';
+    const startedAt = Date.now();
+    const at = (offset: number) => new Date(startedAt + offset).toISOString();
+    const scopeOf = (start: number, end: number, over: Record<string, unknown> = {}) =>
+      ({ nativeSessionId: S, generation: 1, fileIdentity: '3:5', start, end, ...over });
+    const finalEvent = (uuid: string, parent: string): TranscriptEvent => ({
+      type: 'assistant', uuid, parentUuid: parent, sessionId: S, timestamp: at(1700),
+      message: { role: 'assistant', model: 'x', stop_reason: 'end_turn', content: [{ type: 'text', text: 'Exact reply.' }] },
+    });
+    const userEvent = (uuid: string, text: string, parentUuid: string | null = null): TranscriptEvent => ({
+      type: 'user', uuid, parentUuid, sessionId: S, timestamp: at(10),
+      message: { role: 'user', content: [{ type: 'text', text }] },
+    });
+    const durationEvent = (uuid: string, parent: string): TranscriptEvent => ({
+      type: 'system', subtype: 'turn_duration', uuid, parentUuid: parent, sessionId: S, timestamp: at(1790),
+    });
+
+    it('releases a cross-scope stale window under its original path so body recovery keeps the final', () => {
+      const q = new BridgeTurnQueue();
+      const turnId = 'trg_r2_b1';
+      q.mark(turnId, makeFingerprint(prompt), startedAt, normaliseForFingerprint(prompt));
+      const owners: string[] = [];
+      q.ingest([finalEvent('r2-final', 'r2-att')], pathA,
+        (ev, turn) => { if (ev.uuid === 'r2-final') owners.push(turn.turnId); },
+        undefined, undefined, scopeOf(0, 128));
+      // Identity discontinuity on a different path: the old window must be
+      // released under path A, not stamped with path B. The observer is passed
+      // on this call and forwarded to the recursive window release.
+      q.ingest([userEvent('r2-user-b', prompt)], pathB,
+        (ev, turn) => { if (ev.uuid === 'r2-final') owners.push(turn.turnId); },
+        undefined, undefined,
+        scopeOf(128, 256, { fileIdentity: '3:9' }));
+      const headless = q.peek().find(turn => turn.turnId === 'local-headless-r2-final');
+      expect(owners).toEqual(['local-headless-r2-final']);
+      expect(headless?.sourceJsonlPath).toBe(pathA);
+    });
+
+    it('does not swallow the duration of a truncation-bound current turn', () => {
+      const envelope = '<user_message> <botmux_task trusted="true"> Please run the migration and report results </botmux_task> </user_message>';
+      const tail = 'Please run the migration and report results </botmux_task> </user_message>';
+      const q = new BridgeTurnQueue();
+      const turnId = 'trg_r2_b2a';
+      q.mark(turnId, makeFingerprint(envelope), startedAt, normaliseForFingerprint(envelope));
+      const durationOwners: string[] = [];
+      q.ingest([finalEvent('r2-final', 'r2-att')], pathA, undefined, undefined, undefined, scopeOf(0, 128));
+      // The recorded user line is the provable truncation tail (binds via
+      // truncationMatch with exactContentMatch=false); its duration must close
+      // the HTTP mark through the ordinary path.
+      q.ingest([userEvent('r2-user', tail), durationEvent('r2-dur', 'r2-user')], pathA,
+        undefined, (ev, turn) => { if (ev.uuid === 'r2-dur') durationOwners.push(turn.turnId); },
+        undefined, scopeOf(128, 384));
+      expect(durationOwners).toEqual([turnId]);
+      const trg = q.peek().find(turn => turn.turnId === turnId);
+      expect(trg?.started).toBe(true);
+      expect(trg?.exactContentMatch).toBe(false);
+      expect(trg?.closedByDurationMarker).toBe(true);
+    });
+
+    it('closes the current mark duration when the overflow release has no uuid index', () => {
+      const q = new BridgeTurnQueue();
+      const turnId = 'trg_r2_b2b';
+      q.mark(turnId, makeFingerprint(prompt), startedAt, normaliseForFingerprint(prompt));
+      const durationOwners: string[] = [];
+      q.ingest([finalEvent('r2-final', 'r2-att')], pathA, undefined, undefined, undefined, scopeOf(0, 128));
+      const noise: TranscriptEvent[] = Array.from({ length: 130 }, (_, i) => ({
+        type: 'progress', uuid: `r2-noise-${i}`, sessionId: S, timestamp: at(i),
+      }));
+      q.ingest([...noise, userEvent('r2-user', prompt), durationEvent('r2-dur', 'r2-user')], pathA,
+        undefined, (ev, turn) => { if (ev.uuid === 'r2-dur') durationOwners.push(turn.turnId); },
+        undefined, scopeOf(128, 200_000));
+      expect(durationOwners).toEqual([turnId]);
+      expect(q.peek().find(turn => turn.turnId === turnId)?.closedByDurationMarker).toBe(true);
+    });
+
+    it('accepts an assistant backbone ancestor in the duration chain and settles the turn', () => {
+      const q = new BridgeTurnQueue();
+      const turnId = 'trg_r2_b2c';
+      q.mark(turnId, makeFingerprint(prompt), startedAt, normaliseForFingerprint(prompt));
+      const durationOwners: string[] = [];
+      q.ingest([finalEvent('r2-final', 'r2-att')], pathA, undefined, undefined, undefined, scopeOf(0, 128));
+      const thinking: TranscriptEvent = {
+        type: 'assistant', uuid: 'r2-think', parentUuid: 'r2-user', sessionId: S, timestamp: at(1600),
+        message: { role: 'assistant', model: 'x', stop_reason: 'end_turn', content: [{ type: 'thinking', thinking: 'hmm' }] },
+      };
+      q.ingest([userEvent('r2-user', prompt), thinking, durationEvent('r2-dur', 'r2-think')], pathA,
+        undefined, (ev, turn) => { if (ev.uuid === 'r2-dur') durationOwners.push(turn.turnId); },
+        undefined, scopeOf(128, 512));
+      expect(durationOwners).toEqual([turnId]);
+      const ready = q.drainEmittable({ explicitTerminalOnly: true });
+      expect(ready.some(turn => turn.turnId === turnId)).toBe(true);
+    });
+
+    it('drains the buffered window for teardown and releases its final through ingest', () => {
+      const q = new BridgeTurnQueue();
+      const turnId = 'trg_r2_b3';
+      q.mark(turnId, makeFingerprint(prompt), startedAt, normaliseForFingerprint(prompt));
+      const owners: string[] = [];
+      q.ingest([finalEvent('r2-final', 'r2-att')], pathA,
+        (ev, turn) => { if (ev.uuid === 'r2-final') owners.push(turn.turnId); },
+        undefined, undefined, scopeOf(0, 128));
+      const held = q.drainManagedHttpAppendWindow();
+      expect(held.map(ev => ev.uuid)).toEqual(['r2-final']);
+      expect(q.drainManagedHttpAppendWindow()).toEqual([]);
+      q.ingest(held, pathA,
+        (ev, turn) => { if (ev.uuid === 'r2-final') owners.push(turn.turnId); },
+        undefined);
+      q.ingest([durationEvent('r2-dur', 'r2-final')], pathA);
+      const ready = q.drainEmittable({ explicitTerminalOnly: true });
+      const headless = ready.find(turn => turn.turnId === 'local-headless-r2-final');
+      expect(owners).toEqual(['local-headless-r2-final']);
+      expect(headless?.assistantUuids).toEqual(['r2-final']);
+      expect(headless?.closedByDurationMarker).toBe(true);
+    });
   });
 
   it('tracks api-request, unmatched tool_use (including <synthetic>), tool_result, attachment, progress, and sidechain activity', () => {

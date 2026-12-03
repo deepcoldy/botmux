@@ -812,6 +812,21 @@ function managedHttpAttachmentChain(
   return 'unrelated';
 }
 
+/** Whether a live window's read scope no longer matches the scope it was
+ *  armed with (path / native session / file identity / worker generation /
+ *  contiguous byte offset). */
+function managedHttpWindowScopeChanged(
+  window: ManagedHttpAppendWindow,
+  path: string,
+  read: ManagedHttpClaudeTranscriptRead,
+): boolean {
+  return window.path !== path
+    || window.read.generation !== read.generation
+    || window.read.nativeSessionId !== read.nativeSessionId
+    || window.read.fileIdentity !== read.fileIdentity
+    || window.nextOffset !== read.start;
+}
+
 /** Repair just the proved native chain. Preserve the positions of all other
  * records. undefined means wait for another read, or expiry of the window. */
 function orderManagedHttpAppend(
@@ -1482,24 +1497,12 @@ export class BridgeTurnQueue {
     read: ManagedHttpClaudeTranscriptRead,
   ): { events: TranscriptEvent[]; fallback?: ManagedHttpAppendFallback } {
     let window = this.managedHttpAppendWindow;
-    // Events held by a window whose read identity just became inconsistent
-    // belong to the old scope. Release them through ordinary attribution as a
-    // fail-open prefix instead of dropping them (their bytes are already past
-    // the committed cursor); the new scope is never repaired across the boundary.
-    let staleHeldEvents: TranscriptEvent[] = [];
-    if (window && (window.path !== path
-      || window.read.generation !== read.generation
-      || window.read.nativeSessionId !== read.nativeSessionId
-      || window.read.fileIdentity !== read.fileIdentity
-      || window.nextOffset !== read.start)) {
-      staleHeldEvents = window.events;
-      this.managedHttpAppendWindow = undefined;
-      window = undefined;
+    if (window && managedHttpWindowScopeChanged(window, path, read)) {
+      // The ingest preamble releases the old scope's held events under their
+      // own provenance before reaching here; this is a defensive reset.
+      this.managedHttpAppendWindow = window = undefined;
     }
-    if (!window) {
-      if (staleHeldEvents.length > 0) return { events: [...staleHeldEvents, ...events] };
-      if (!events.length) return { events };
-    }
+    if (!window && !events.length) return { events };
     const pending = this.queue.filter(turn => !turn.started);
     const mark = pending.length === 1 ? pending[0] : undefined;
     const startAfterMs = mark?.markTimeMs;
@@ -1593,20 +1596,39 @@ export class BridgeTurnQueue {
      *  text-less Monitor wakes closed by `system/turn_duration`). */
     pendingWakeObserver?: PendingWakeCotObserver,
     managedHttpRead?: ManagedHttpClaudeTranscriptRead,
+    internal?: { skipRawObserver?: boolean },
   ): TranscriptEvent[] {
-    if (sourceJsonlPath && events.length > 0) this.onEventsRead?.(events, sourceJsonlPath);
+    if (!internal?.skipRawObserver && sourceJsonlPath && events.length > 0) {
+      this.onEventsRead?.(events, sourceJsonlPath);
+    }
+    // Every teardown of a live managed-HTTP window must release its buffered
+    // records through the attribution loop exactly once, under the path they
+    // were read from (so turn source provenance and later transcript body
+    // recovery stay correct), instead of dropping them past the cursor. The
+    // release re-enters ingest with the raw-observer callback suppressed.
+    let flushedEvents: TranscriptEvent[] = [];
+    const releaseWindow = (heldPath: string): void => {
+      const held = this.managedHttpAppendWindow?.events ?? [];
+      this.managedHttpAppendWindow = undefined;
+      if (held.length === 0) return;
+      flushedEvents = flushedEvents.concat(
+        this.ingest(held, heldPath, onAssistantAttributed, onTurnDurationAttributed,
+          pendingWakeObserver, undefined, { skipRawObserver: true }),
+      );
+    };
+    if (sourceJsonlPath && managedHttpRead) {
+      const existingWindow = this.managedHttpAppendWindow;
+      if (existingWindow && managedHttpWindowScopeChanged(existingWindow, sourceJsonlPath, managedHttpRead)) {
+        releaseWindow(existingWindow.path);
+      }
+    } else if (this.managedHttpAppendWindow && this.managedHttpAppendWindow.path === sourceJsonlPath) {
+      // Scope-less same-path ingest (rotation flush / switch-live scan /
+      // skip drain): release the held window under its own path first.
+      releaseWindow(sourceJsonlPath);
+    }
     let fallback: ManagedHttpAppendFallback | undefined;
     if (sourceJsonlPath && managedHttpRead) {
       ({ events, fallback } = this.orderManagedHttpRead(events, sourceJsonlPath, managedHttpRead));
-    } else if (this.managedHttpAppendWindow && this.managedHttpAppendWindow.path === sourceJsonlPath) {
-      // Another ingest caller on the same path (rotation flush, switch-live
-      // scan, or a scope-less skip drain) closed the repair window. Its held
-      // records were suppressed from the loop and never marked seen; flush
-      // them ahead of this batch so they pass through ordinary attribution
-      // (the pre-repair fail-open order) instead of being silently lost.
-      const heldEvents = this.managedHttpAppendWindow.events;
-      this.managedHttpAppendWindow = undefined;
-      if (heldEvents.length > 0) events = [...heldEvents, ...events];
     }
     let batchMadeUuidProgress = false;
     const authorityExcluded = fallback ? new Set([fallback.orphanFinal]) : undefined;
@@ -1652,16 +1674,20 @@ export class BridgeTurnQueue {
       if (!uuid || this.seen.has(uuid)) continue;
       this.seen.add(uuid);
       batchMadeUuidProgress = true;
-      if (fallback && isClaudeTurnDurationEvent(ev)) {
-        const closesMark = this.collecting === fallback.mark;
-        const durationBelongsToMark = closesMark && this.isManagedHttpFallbackDuration(ev, fallback);
-        if (!durationBelongsToMark) {
-          authorityExcluded?.add(ev);
-          if (closesMark) {
-            this.durationMarkerSeen = true;
-            continue;
-          }
-        }
+      if (fallback && isClaudeTurnDurationEvent(ev)
+        && this.collecting === fallback.mark
+        && this.isFallbackDurationProvenToOrphan(ev, fallback)) {
+        // Positive native ancestry ties this marker to the orphan final that
+        // the fallback release attributed to a local headless turn. Keep it
+        // from closing the HTTP mark and consume the marker so the wait does
+        // not outlive the record. Every other duration (unprovable ancestry,
+        // truncation bind, missing index, assistant backbone ancestor) falls
+        // through to the ordinary close path — fail-open, matching the
+        // non-window behavior instead of permanently swallowing a consumed
+        // marker and stranding the turn awaiting it.
+        authorityExcluded?.add(ev);
+        this.durationMarkerSeen = true;
+        continue;
       }
       if ((ev as any).isSidechain === true) {
         if (this.collecting && !this.collecting.terminalObserved && !this.collecting.closedByDurationMarker) {
@@ -2255,22 +2281,31 @@ export class BridgeTurnQueue {
         }
       }
     }
-    return authorityExcluded ? events.filter(event => !authorityExcluded.has(event)) : events;
+    const returnedEvents = authorityExcluded
+      ? events.filter(event => !authorityExcluded.has(event))
+      : events;
+    return flushedEvents.length > 0 ? [...flushedEvents, ...returnedEvents] : returnedEvents;
   }
 
-  private isManagedHttpFallbackDuration(ev: TranscriptEvent, fallback: ManagedHttpAppendFallback): boolean {
-    const { mark, byUuid, nativeSessionId, orphanFinal } = fallback;
-    if (ev.sessionId !== nativeSessionId) return false;
-    if (mark.assistantUuids.length > 0) {
-      // Keep the ordinary visible-reply path, unless ancestry demonstrably
-      // puts this duration on the orphan final that this release kept local.
-      return !byUuid || !Array.isArray(managedHttpAttachmentChain(ev, orphanFinal, nativeSessionId, byUuid));
-    }
-    if (!mark.exactContentMatch || !byUuid) return false;
-    const startUuid = this.liveStates.get(mark)?.startUuid;
-    const user = startUuid ? byUuid.get(startUuid) : undefined;
-    return !!user && isCurrentManagedHttpUser(user, fallback)
-      && Array.isArray(managedHttpAttachmentChain(ev, user, nativeSessionId, byUuid));
+  /** True only when native parent ancestry positively ties this duration to
+   *  the orphan final that the fallback release kept as a local headless
+   *  turn. Absent/unprovable chains return false so the ordinary duration
+   *  close path settles the active turn (fail-open). */
+  private isFallbackDurationProvenToOrphan(ev: TranscriptEvent, fallback: ManagedHttpAppendFallback): boolean {
+    const { byUuid, nativeSessionId, orphanFinal } = fallback;
+    if (!byUuid || ev.sessionId !== nativeSessionId) return false;
+    return Array.isArray(managedHttpAttachmentChain(ev, orphanFinal, nativeSessionId, byUuid));
+  }
+
+  /** Take and clear any buffered managed-HTTP append window for teardown.
+   *  The caller feeds the returned events back through {@link ingest} under
+   *  the generation's transcript path before clearing the queue, so held
+   *  records are released through ordinary attribution instead of lost. */
+  drainManagedHttpAppendWindow(): TranscriptEvent[] {
+    const window = this.managedHttpAppendWindow;
+    if (!window) return [];
+    this.managedHttpAppendWindow = undefined;
+    return window.events;
   }
 
   /** Pair CronCreate tool_result acks with their earlier tool_use calls and
