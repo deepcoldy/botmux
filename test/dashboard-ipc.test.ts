@@ -13538,12 +13538,16 @@ describe('role profile IPC routes', () => {
   // field by field and silently omitted contentPolicy, so preview ran with "no
   // content filter" and reported EVERY message as a match — a false positive
   // that contradicts what the saved listener actually does at runtime.
-  it('applies the submitted contentPolicy keyword filter in preview', async () => {
+  it.each([
+    { contentPolicy: { includeKeywords: ['告警'] }, rejectedText: '今天天气不错', cliId: 'codex' },
+    { contentPolicy: { includeKeywords: ['告警'], excludeKeywords: ['测试'] }, rejectedText: '测试 CPU 告警 500', cliId: 'codex' },
+    { contentPolicy: { excludeKeywords: ['测试'] }, rejectedText: '测试 CPU 告警 500', cliId: 'claude-code' },
+  ])('applies the submitted contentPolicy keyword filter in preview: $contentPolicy', async ({ contentPolicy, rejectedText, cliId }) => {
     setLarkAppId('cli_listener');
     registerBot({
       larkAppId: 'cli_listener',
       larkAppSecret: 'secret',
-      cliId: 'codex',
+      cliId,
     });
     const now = Date.now();
     const historySpy = vi.spyOn(larkClient, 'listChatMessagesUntil').mockResolvedValue([
@@ -13551,7 +13555,7 @@ describe('role profile IPC routes', () => {
         message_id: 'om_no_keyword',
         create_time: String(now - 10_000),
         msg_type: 'text',
-        body: { content: JSON.stringify({ text: '今天天气不错' }) },
+        body: { content: JSON.stringify({ text: rejectedText }) },
         sender: { id: 'ou_allowed', sender_type: 'user', sender_name: '张三' },
       },
       {
@@ -13575,7 +13579,7 @@ describe('role profile IPC routes', () => {
             prompt: '分析告警',
             senderPolicy: { mode: 'all_except_excluded' },
             messagePolicy: { includeMsgTypes: ['text'], scope: 'top_level' },
-            contentPolicy: { includeKeywords: ['告警'] },
+            contentPolicy,
           },
         }),
       });
@@ -13950,7 +13954,10 @@ describe('role profile IPC routes', () => {
   // Regression: run-preview spawns REAL turns off the matches, so dropping
   // contentPolicy did not merely misreport — it forked sessions (and burned
   // model calls) for messages the saved listener would never wake on.
-  it('does not fork a run-preview session for a message the contentPolicy filters out', async () => {
+  it.each([
+    { includeKeywords: ['告警'] },
+    { excludeKeywords: ['中午'] },
+  ])('does not fork a run-preview session for a message the contentPolicy filters out: %j', async contentPolicy => {
     setLarkAppId('cli_listener_run');
     registerBot({
       larkAppId: 'cli_listener_run',
@@ -13987,7 +13994,7 @@ describe('role profile IPC routes', () => {
             prompt: '分析告警',
             senderPolicy: { mode: 'all_except_excluded' },
             messagePolicy: { includeMsgTypes: ['text'], scope: 'top_level' },
-            contentPolicy: { includeKeywords: ['告警'] },
+            contentPolicy,
           },
         }),
       });
