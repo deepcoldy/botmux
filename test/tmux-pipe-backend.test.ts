@@ -18,7 +18,6 @@ import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from 'vites
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { setImmediate as realSetImmediate, setTimeout as realSetTimeout, clearTimeout as realClearTimeout } from 'node:timers';
 
 // Factories use a synchronous `require`, never `await vi.importActual(...)`: bun's `vi`
 // shim has no `importActual`, and a fill that resolved without loading the module would
@@ -158,7 +157,31 @@ function getExecFileCalls() {
 
 // tmux is mocked, so no pane shell ever reads (and deletes) a launch file.
 const paneLaunchRoot = mkdtempSync(join(tmpdir(), 'bmx-pipe-launch-'));
-afterAll(() => rmSync(paneLaunchRoot, { recursive: true, force: true }));
+
+// Track every backend that calls spawn() in this file so teardown is guaranteed
+// across every suite. An un-killed backend leaves a real-clock lifecycle
+// setTimeout armed (and stays in liveFifoReaders), which can fire during a
+// later fake-timer test, record probes into that test's TmuxWorld, and re-arm
+// onto its fake clock (#4441, #3895).
+const activeBackends = new Set<TmuxPipeBackend>();
+const rawTmuxPipeSpawn = TmuxPipeBackend.prototype.spawn;
+TmuxPipeBackend.prototype.spawn = function trackedSpawn(this: TmuxPipeBackend, ...args) {
+  activeBackends.add(this);
+  return rawTmuxPipeSpawn.apply(this, args);
+};
+
+function teardownActiveBackends(): void {
+  for (const backend of activeBackends) {
+    try { backend.kill(); } catch { /* best-effort teardown */ }
+  }
+  activeBackends.clear();
+}
+
+afterAll(() => {
+  teardownActiveBackends();
+  TmuxPipeBackend.prototype.spawn = rawTmuxPipeSpawn;
+  rmSync(paneLaunchRoot, { recursive: true, force: true });
+});
 
 function spawnOpts() {
   return {
@@ -215,6 +238,8 @@ beforeEach(() => {
   mockedOpenSync.mockReset().mockReturnValue(7);
   mockedCloseSync.mockReset();
   mockedWriteSync.mockReset();
+  vi.mocked(createReadStream).mockClear();
+  mockedLeadingArgs.mockReset().mockReturnValue([]);
   mockedExecSync.mockReturnValue(Buffer.from('') as any);
   mockedSpawnSync.mockReturnValue(bufferSpawnResult({ status: 0 }));
   // Default emulation is a modern tmux (dev/CI box): `tmux -V` answers 3.3a,
@@ -226,6 +251,11 @@ beforeEach(() => {
     return Buffer.from('') as any;
   }) as typeof execFileSync);
   resetTmuxVersionCacheForTests();
+});
+
+afterEach(() => {
+  teardownActiveBackends();
+  expect(__testOnly_liveFifoReaderCount()).toBe(0);
 });
 
 describe('TmuxPipeBackend.spawn', () => {
@@ -1348,17 +1378,20 @@ describe('capture failure observability', () => {
   it('rate-limits identical errors but logs again after the interval', () => {
     vi.useFakeTimers();
     const errSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
-    mockedExecSync.mockImplementation(() => { throw captureError('no server running on /tmp/tmux-0/private-test'); });
-    const be = new TmuxPipeBackend('0:2.0', { socketName: 'private-test' });
+    try {
+      mockedExecSync.mockImplementation(() => { throw captureError('no server running on /tmp/tmux-0/private-test'); });
+      const be = new TmuxPipeBackend('0:2.0', { socketName: 'private-test' });
 
-    be.captureViewport();
-    be.captureViewport();
-    expect(errSpy).toHaveBeenCalledTimes(1);
-    vi.advanceTimersByTime(31_000);
-    be.captureViewport();
-    expect(errSpy).toHaveBeenCalledTimes(2);
-    errSpy.mockRestore();
-    vi.useRealTimers();
+      be.captureViewport();
+      be.captureViewport();
+      expect(errSpy).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(31_000);
+      be.captureViewport();
+      expect(errSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      errSpy.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   it('classifies async capture errors while preserving rejection', async () => {
@@ -1742,32 +1775,36 @@ describe('TmuxPipeBackend lifecycle watcher', () => {
     vi.useFakeTimers();
   });
   afterEach(() => {
-    vi.useRealTimers();
-    errSpy.mockRestore();
+    // Kill every watcher BEFORE restoring real timers so fake timers are
+    // cleared on the matching clock and no late microtask can re-arm onto real
+    // timers for the next test (#4441, #3895).
+    teardownActiveBackends();
+    try {
+      if (vi.isFakeTimers()) expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+      errSpy.mockRestore();
+    }
   });
 
   const logged = (text: string) => errSpy.mock.calls.some((call: unknown[]) => String(call[0]).includes(text));
 
-  /** Step the fake clock while draining the real Promise chain. A chain that
-   * schedules its next fake timer during the drain can never be released by
-   * realSetImmediate alone; the real wall clock only bounds the whole wait. */
-  async function untilSettled(check: () => boolean, message: string): Promise<void> {
-    let timer: NodeJS.Timeout | undefined;
-    const timeout = new Promise<never>((_, reject) => {
-      timer = realSetTimeout(() => reject(new Error(message)), 10_000);
-      timer.unref?.();
-    });
-    try {
-      await Promise.race([
-        (async () => {
-          while (!check()) {
-            await vi.advanceTimersByTimeAsync(100);
-            await new Promise<void>(r => realSetImmediate(r));
-          }
-        })(),
-        timeout,
-      ]);
-    } finally { if (timer) realClearTimeout(timer); }
+  /** Drain pending async probe microtasks / bounded fake-timer hops purely on
+   *  the fake clock. Never race a real wall-clock timeout against fake-clock
+   *  work: on a saturated CI runner real timers fire prematurely (#3895), and
+   *  an uncancelled polling loop after timeout leaks into subsequent tests. */
+  async function drainFakeClockUntil(
+    check: () => boolean,
+    message: string,
+    maxFakeMs = 2_000,
+    stepMs = 100,
+  ): Promise<void> {
+    if (check()) return;
+    await vi.advanceTimersByTimeAsync(0);
+    for (let elapsed = 0; elapsed < maxFakeMs && !check(); elapsed += stepMs) {
+      await vi.advanceTimersByTimeAsync(stepMs);
+    }
+    if (!check()) throw new Error(message);
   }
 
   function watch(world: TmuxWorld, target = TARGET, opts: { ownsSession?: boolean; cliPid?: number } = { ownsSession: true }) {
@@ -1876,7 +1913,7 @@ describe('TmuxPipeBackend lifecycle watcher', () => {
     await vi.advanceTimersByTimeAsync(INITIAL + 3_000 + 100);
     expect(exits).toEqual([]);
     await vi.advanceTimersByTimeAsync(9_000 + 1_000);
-    await untilSettled(() => exits.length === 1, 'dead pane did not settle after the debounce');
+    await drainFakeClockUntil(() => exits.length === 1, 'dead pane did not settle after the debounce');
     expect(exits).toEqual([[77, null]]);
     expect(syncProbes(world)).toBe(0);
   });
@@ -1888,7 +1925,7 @@ describe('TmuxPipeBackend lifecycle watcher', () => {
     world.pane = { dead: '77' };
 
     await vi.advanceTimersByTimeAsync(LIFECYCLE_IDLE_PROBE_MAX_MS + DEBOUNCE);
-    await untilSettled(() => exits.length === 1, 'idle dead pane did not settle after the debounce');
+    await drainFakeClockUntil(() => exits.length === 1, 'idle dead pane did not settle after the debounce');
     expect(exits).toEqual([[77, null]]);
     expect(syncProbes(world)).toBe(0);
   });
@@ -1900,7 +1937,7 @@ describe('TmuxPipeBackend lifecycle watcher', () => {
     await vi.advanceTimersByTimeAsync(INITIAL + 3_000 + 100);
     expect(exits).toEqual([]);
     await vi.advanceTimersByTimeAsync(9_000 + 1_000);
-    await untilSettled(() => exits.length === 1, 'vanished pane did not settle after the debounce');
+    await drainFakeClockUntil(() => exits.length === 1, 'vanished pane did not settle after the debounce');
     expect(exits).toEqual([[1, null]]);
     expect(syncProbes(world)).toBe(0);
   });
@@ -1917,7 +1954,7 @@ describe('TmuxPipeBackend lifecycle watcher', () => {
     };
     const { exits } = watch(world);
     await vi.advanceTimersByTimeAsync(INITIAL + 30_000);
-    await untilSettled(() => logged('recovered on final check'), 'final lenient probe did not settle');
+    await drainFakeClockUntil(() => logged('recovered on final check'), 'final lenient probe did not settle');
     expect(exits).toEqual([]);
     expect(logged('recovered on final check')).toBe(true);
     expect(syncProbes(world)).toBe(0);
@@ -2063,6 +2100,7 @@ describe('TmuxPipeBackend lifecycle watcher', () => {
       expect(exits).toEqual([[3, null]]);
       expect(syncProbes(world)).toBe(0);
     } finally {
+      teardownActiveBackends();
       vi.useRealTimers();
       parent.stdin!.end();
       await once(parent, 'close');
@@ -2372,15 +2410,90 @@ describe('TmuxPipeBackend lifecycle watcher', () => {
   it('kill() during the status capture of a corpse stops asking tmux at once', async () => {
     // Signal death: tmux never publishes a status and the kernel has none for
     // this pid, so the capture re-reads for its whole bounded budget.
+    const timersBefore = vi.getTimerCount();
     const world = createTmuxWorld({ pane: { dead: '' } });
     const { be } = watch(world);
     await vi.advanceTimersByTimeAsync(INITIAL + 120);
     expect(world.asyncCalls.filter(a => String(a.at(-1)).startsWith('#{pane_dead}')).length).toBeGreaterThan(0);
     be.kill();
+    // stopLifecycleWatcher must cancel the in-flight capturePaneDeathAsync
+    // sleep timer immediately rather than leaving a dangling timer behind.
+    expect(vi.getTimerCount()).toBe(timersBefore);
     resetCalls(world);
     await vi.advanceTimersByTimeAsync(5_000);
     expect(world.asyncCalls).toEqual([]);
     expect(world.syncCalls).toEqual([]);
+  });
+
+  it('a newer live write cancels an in-flight corpse status capture sleep immediately', async () => {
+    const timersBefore = vi.getTimerCount();
+    const world = createTmuxWorld({ pane: { dead: '' } });
+    const { be, exits } = watch(world);
+    world.holdAsync = true;
+    await vi.advanceTimersByTimeAsync(INITIAL);
+    for (const deliver of world.held.splice(0)) deliver(); // main probe: dead without status -> enters 50ms sleep
+    await vi.advanceTimersByTimeAsync(0);
+    expect(vi.getTimerCount()).toBe(timersBefore + 1); // only the 50ms death-capture sleep is armed
+
+    world.pane = 'alive';
+    world.holdAsync = false;
+    resetCalls(world);
+    expect(be.sendText('newer-live-proof')).toBe(true);
+    // Settling the invalidated capture needs zero fake time: the sleep was woken
+    // and cancelled immediately, no obsolete #{pane_dead} re-read runs, and only
+    // the single healthy lifecycle timer is armed.
+    await vi.advanceTimersByTimeAsync(0);
+    expect(world.asyncCalls.filter(a => String(a.at(-1)).startsWith('#{pane_dead}'))).toEqual([]);
+    expect(vi.getTimerCount()).toBe(timersBefore + 1);
+    expect(exits).toEqual([]);
+  });
+
+  it('a torn-down real-clock backend never injects probes into a later fake-clock world (#4441, #3895)', async () => {
+    // Reproduces the exact pre-fix hazard: an earlier test spawns a backend on
+    // real timers (like `bmx-fish-pipe` in managed session tests), then a later
+    // suite switches to fake timers and binds the shared mocked execFile to its
+    // own TmuxWorld. Shorten the real initial delay to 10ms so any uncancelled
+    // real timer would actually fire during the fake-timer phase below.
+    vi.useRealTimers();
+    const realSetTimeout = globalThis.setTimeout;
+    const shortTimerSpy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: any, ms?: number, ...rest: any[]) =>
+      realSetTimeout(fn, typeof ms === 'number' && ms >= 1_000 ? 10 : ms, ...rest)) as typeof setTimeout);
+    let prior: TmuxPipeBackend;
+    try {
+      prior = new TmuxPipeBackend('bmx-fish-pipe', { ownsSession: true });
+      prior.spawn('', [], spawnOpts());
+    } finally {
+      shortTimerSpy.mockRestore();
+    }
+    prior.kill();
+    expect(__testOnly_liveFifoReaderCount()).toBe(0);
+
+    vi.useFakeTimers();
+    const world = createTmuxWorld();
+    let misses = 3;
+    world.override = (args, via) => {
+      if (via === 'async' && isLivenessRead(args) && misses > 0) {
+        misses -= 1;
+        return '::::111\n';
+      }
+      return undefined;
+    };
+    const { exits } = watch(world);
+    // Let >10ms of real wall clock pass so an uncancelled real timer would fire
+    // right into this fake-timer TmuxWorld (exactly as under CI load).
+    await new Promise<void>(resolve => realSetTimeout(resolve, 30));
+    await vi.advanceTimersByTimeAsync(INITIAL + 30_000);
+    await drainFakeClockUntil(() => logged('recovered on final check'), 'final lenient probe did not settle');
+    expect(exits).toEqual([]);
+    expect(world.asyncCalls.some(args => args.includes('bmx-fish-pipe'))).toBe(false);
+
+    world.override = undefined;
+    await vi.advanceTimersByTimeAsync(TO_IDLE);
+    resetCalls(world);
+    const SPAN = 10 * LIFECYCLE_IDLE_PROBE_MAX_MS;
+    await vi.advanceTimersByTimeAsync(SPAN);
+    expect(asyncProbes(world)).toBeLessThanOrEqual(Math.ceil(SPAN / IDLE) + 1);
+    expect(world.asyncCalls.some(args => args.includes('bmx-fish-pipe'))).toBe(false);
   });
 
   it('writes during a missing streak do not squeeze the 3s/9s debounce (a 9s misread never tears down a live pane)', async () => {
@@ -2614,6 +2727,7 @@ describe('TmuxPipeBackend send failure handling', () => {
       expect(be.sendText('hi')).toBe(false);
       expect(exits).toEqual([[1, null]]);
     } finally {
+      teardownActiveBackends();
       errSpy.mockRestore();
       vi.useRealTimers();
     }
