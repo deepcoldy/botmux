@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { atomicWriteFileSync, isAtomicWriteTempName } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
+import { logger } from '../utils/logger.js';
 import { readDurableProcessIdentity } from '../utils/process-identity.js';
 import { openDatabaseSync, type DatabaseSyncLike } from './sqlite-compat.js';
 import { readFeedbackStorageConfig } from './feedback-storage-config.js';
@@ -156,6 +157,7 @@ export function startFeedbackMaintenanceParticipant(
 ): () => void {
   let running = false;
   let stoppedOutbox = false;
+  let reportFailureLogged = false;
   const tick = async () => {
     if (running) return;
     running = true;
@@ -186,10 +188,21 @@ export function startFeedbackMaintenanceParticipant(
     } catch {
       writeFeedbackParticipant(dataDir, { generation: -1, ready: false, blockers: ['participant_check_failed'] });
     } finally { running = false; }
+    reportFailureLogged = false;
   };
-  const timer = setInterval(() => { void tick(); }, 500);
+  // The fallback report above writes to the same place, so a full disk or an
+  // unavailable process identity makes it throw too. Log once per failure
+  // streak instead of raising an unhandled rejection every interval.
+  const runTick = () => {
+    tick().catch((error: unknown) => {
+      if (reportFailureLogged) return;
+      reportFailureLogged = true;
+      logger.error(`[feedback-maintenance] participant report unavailable: ${error instanceof Error ? error.message : String(error)}`);
+    });
+  };
+  const timer = setInterval(runTick, 500);
   timer.unref();
-  void tick();
+  runTick();
   return () => clearInterval(timer);
 }
 

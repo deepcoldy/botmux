@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,6 +12,7 @@ import {
 } from '../src/services/feedback-maintenance.js';
 import { SkillFeedbackStore, getSkillFeedbackStore, __testOnly_closeSkillFeedbackStores } from '../src/services/skill-feedback-store.js';
 import { openDatabaseSync } from '../src/services/sqlite-compat.js';
+import { logger } from '../src/utils/logger.js';
 import { normalizeFeedbackPolicy } from '../src/services/feedback-policy.js';
 import { enqueueTurnTerminal, getTurnTerminalPersistenceHealth, __testOnly_reopenTurnTerminalAdmission } from '../src/services/turn-completion-events.js';
 
@@ -225,5 +227,48 @@ describe('feedback maintenance participant with runtime health', () => {
     }
     await f.checkpoint(true);
     expect(f.outboxRunning()).toBe(false);
+  });
+});
+
+describe('feedback maintenance participant report failures', () => {
+  // A full disk or an unavailable process identity makes the normal report and
+  // its fallback report both throw. The periodic tick must not turn that into a
+  // daemon-wide unhandled rejection every 500 ms.
+  it('logs once per failure streak instead of rejecting, and recovers', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'feedback-participant-failure-'));
+    cleanups.push(() => rm(directory, { recursive: true, force: true }));
+    const reports = join(directory, 'feedback-participants');
+    await writeFile(reports, 'not a directory');
+    let tick!: () => void;
+    vi.spyOn(globalThis, 'setInterval').mockImplementation((callback) => {
+      tick = callback as () => void;
+      return { unref() {} } as unknown as ReturnType<typeof setInterval>;
+    });
+    const errors = vi.spyOn(logger, 'error').mockImplementation(() => {});
+    const rejections: unknown[] = [];
+    const onRejection = (reason: unknown) => { rejections.push(reason); };
+    process.on('unhandledRejection', onRejection);
+    const stop = startFeedbackMaintenanceParticipant(
+      directory, () => ({ busy: false, failed: 0, pending: 0 }), async () => {}, async () => {},
+    );
+    cleanups.push(async () => { stop(); process.off('unhandledRejection', onRejection); });
+    const settle = () => new Promise(resolve => setTimeout(resolve, 50));
+
+    await vi.waitFor(() => expect(errors).toHaveBeenCalledTimes(1));
+    for (let i = 0; i < 3; i++) { tick(); await settle(); }
+    expect(errors).toHaveBeenCalledTimes(1);
+    expect(String(errors.mock.calls[0][0])).toContain('feedback-maintenance');
+
+    await rm(reports, { force: true });
+    tick();
+    await vi.waitFor(() => expect(existsSync(join(reports, `${process.pid}.json`))).toBe(true));
+    await settle();
+
+    await rm(reports, { recursive: true, force: true });
+    await writeFile(reports, 'not a directory');
+    tick();
+    await vi.waitFor(() => expect(errors).toHaveBeenCalledTimes(2));
+    await settle();
+    expect(rejections).toEqual([]);
   });
 });
