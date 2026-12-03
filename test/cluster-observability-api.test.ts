@@ -358,6 +358,13 @@ describe('cluster observability and readiness HTTP API', () => {
       expect(sessionListCalls).toBe(1);
       ac.abort();
       await fetchPromise;
+      // The disconnect wiring must cancel the scan promptly while page 1's gate is still held;
+      // with the wiring removed the 5s deadline would only unblock this near the test timeout.
+      const handlerPrompt = await Promise.race([
+        handlerDone.then(() => 'done' as const),
+        new Promise<'timeout'>(resolve => setTimeout(() => resolve('timeout'), 2_000)),
+      ]);
+      expect(handlerPrompt).toBe('done');
       await handlerDone;
       releaseFirstPage();
       await new Promise(r => setTimeout(r, 20));
@@ -393,8 +400,85 @@ describe('cluster observability and readiness HTTP API', () => {
       expect(rTimeout.read().json).toMatchObject({ ok: false, error: 'cluster_observability_unavailable' });
       expect(elapsed).toBeLessThan(800);
     } finally {
+      // Always release the page-1 gate so a failed timing assertion cannot leave the gated scan hanging.
+      releaseFirstPage();
       await new Promise<void>(resolve => server.close(() => resolve()));
       await store.close();
     }
+  });
+
+  it('projects failed replicas as null in both JSON exits and skips scans for already-closed requests', async () => {
+    const store = new SqliteDurableCoordinationStore(':memory:');
+    // Auxiliary listing fails (replicas + schedules sections degrade); canonical sessions still read.
+    const auxBroken = Object.assign(Object.create(Object.getPrototypeOf(store)), store, {
+      listAuxiliaryStates: async () => { throw new Error('aux_down'); },
+    });
+    const deps = {
+      coordinationMode: 'primary' as const,
+      localReplicaId: 'pod-json',
+      store: auxBroken,
+      localFallback: { localReplicaId: 'pod-json', startedAt: 1_000, listLocalBots: () => [] },
+      isAuthorized: () => true,
+      now: () => 100_000,
+    };
+
+    // JSON metrics exit: failed replicas summary/resources are null, never zero objects.
+    const rMetrics = makeRes();
+    const metricsReq = makeReq('GET', '/api/cluster/metrics?format=json');
+    await handleClusterObservabilityApi(metricsReq.req, rMetrics.res, metricsReq.url, { ...deps, jsonRes: rMetrics.jsonRes });
+    expect(rMetrics.read().status).toBe(200);
+    expect(rMetrics.read().json).toMatchObject({ ok: true, scope: { kind: 'cluster' } });
+    expect(rMetrics.read().json.summary).toBeNull();
+    expect(rMetrics.read().json.resources).toBeNull();
+    expect(rMetrics.read().json.degradedSections.map((d: { section: string }) => d.section).sort())
+      .toEqual(['replicas', 'schedules']);
+
+    // Overview exit spreads the same null projection.
+    const rOverview = makeRes();
+    const overviewReq = makeReq('GET', '/api/cluster/overview');
+    await handleClusterObservabilityApi(overviewReq.req, rOverview.res, overviewReq.url, { ...deps, jsonRes: rOverview.jsonRes });
+    expect(rOverview.read().status).toBe(200);
+    expect(rOverview.read().json.replicas).toBeNull();
+    expect(rOverview.read().json.resources).toBeNull();
+
+    // Request already disconnected before the handler attaches: no store scan and no response.
+    let sessionCalls = 0;
+    let auxCalls = 0;
+    const countingStore = Object.assign(Object.create(Object.getPrototypeOf(store)), store, {
+      listSessions: async () => { sessionCalls += 1; return { records: [] }; },
+      listAuxiliaryStates: async () => { auxCalls += 1; return { records: [] }; },
+    });
+    const closedReq = {
+      method: 'GET',
+      url: '/api/cluster/overview',
+      headers: {},
+      aborted: true,
+      on() { return closedReq; },
+      off() { return closedReq; },
+      removeListener() { return closedReq; },
+    } as unknown as IncomingMessage;
+    const closedRes = {
+      setHeader() {},
+      on() { return closedRes; },
+      off() { return closedRes; },
+      removeListener() { return closedRes; },
+      destroyed: true,
+      writableEnded: false,
+      writeHead() { return closedRes; },
+      end() { return closedRes; },
+    } as unknown as ServerResponse;
+    let jsonCalls = 0;
+    const handled = await handleClusterObservabilityApi(
+      closedReq,
+      closedRes,
+      new URL('/api/cluster/overview', 'http://127.0.0.1'),
+      { ...deps, store: countingStore, jsonRes: () => { jsonCalls += 1; } },
+    );
+    expect(handled).toBe(true);
+    expect(jsonCalls).toBe(0);
+    expect(sessionCalls).toBe(0);
+    expect(auxCalls).toBe(0);
+
+    await store.close();
   });
 });

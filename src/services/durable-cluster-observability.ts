@@ -151,8 +151,10 @@ export interface ClusterObservabilityOverview {
   coordinationMode: ClusterCoordinationMode;
   localReplicaId: string;
   scope: ClusterObservabilityScope;
-  replicas: DurableReplicaClusterSnapshot;
-  resources: ClusterAggregateResources;
+  /** Null when the replicas section failed: JSON consumers must not read synthesized zeros as an empty cluster. */
+  replicas: DurableReplicaClusterSnapshot | null;
+  /** Null together with `replicas` when the replicas section failed. */
+  resources: ClusterAggregateResources | null;
   sessions: ClusterDurableSessionsSummary;
   schedules: ClusterScheduleClaimsSummary;
   degradedSections: ClusterDegradedSection[];
@@ -1240,7 +1242,7 @@ export async function collectClusterOverview(input: {
       ),
     ]);
 
-    let replicas: DurableReplicaClusterSnapshot;
+    let replicas: DurableReplicaClusterSnapshot | null;
     if (replicasRes.ok) {
       replicas = replicasRes.value;
     } else {
@@ -1249,7 +1251,9 @@ export async function collectClusterOverview(input: {
         error: sanitizeSectionError(replicasRes.error, 'replica_pool_unavailable'),
         reason: 'failed',
       });
-      replicas = aggregateReplicaCluster({ nodes: [], controls: [], now: ts, quarantinedCount: 0 });
+      // Do not synthesize an empty-cluster snapshot: the JSON/Prometheus exits
+      // project the failed section as null / omit its series instead of zeros.
+      replicas = null;
     }
 
     let sessions: ClusterDurableSessionsSummary;
@@ -1301,13 +1305,14 @@ export async function collectClusterOverview(input: {
       };
     }
 
+    const resources = replicas ? aggregateClusterResources(replicas.replicas) : null;
     return {
       observedAt: ts,
       coordinationMode: input.coordinationMode,
       localReplicaId: input.localReplicaId,
       scope,
       replicas,
-      resources: aggregateClusterResources(replicas.replicas),
+      resources,
       sessions,
       schedules,
       degradedSections,
@@ -1394,7 +1399,7 @@ export function formatClusterMetricsPrometheus(
   ]);
 
   const quarantinedSamples: Array<{ labels: Record<string, string>; value: number }> = [];
-  if (!replicasDegraded) {
+  if (!replicasDegraded && overview.replicas) {
     quarantinedSamples.push({ labels: { source: 'replicas' }, value: overview.replicas.quarantinedCount });
   }
   if (!degradedBySection.has('sessions') && overview.sessions.supported) {
@@ -1405,8 +1410,9 @@ export function formatClusterMetricsPrometheus(
   }
   pushMetric('botmux_cluster_quarantined_records', 'Malformed coordination records quarantined during read.', 'gauge', quarantinedSamples);
 
-  if (!replicasDegraded) {
-    const s = overview.replicas.summary;
+  if (!replicasDegraded && overview.replicas) {
+    const replicasSnapshot = overview.replicas;
+    const s = replicasSnapshot.summary;
     pushMetric('botmux_cluster_replicas', 'Replica counts by lifecycle state.', 'gauge', [
       { labels: { state: 'total' }, value: s.total },
       { labels: { state: 'online' }, value: s.online },
@@ -1428,7 +1434,7 @@ export function formatClusterMetricsPrometheus(
       ]);
     }
 
-    const reps = overview.replicas.replicas.slice(0, maxSeries);
+    const reps = replicasSnapshot.replicas.slice(0, maxSeries);
     pushMetric('botmux_replica_up', 'Whether a replica is currently online (1) or offline (0).', 'gauge',
       reps.map(r => ({ labels: { replica_id: r.replicaId }, value: r.liveness === 'online' ? 1 : 0 })));
     pushMetric('botmux_replica_draining', 'Whether a replica is currently draining (1) or not (0).', 'gauge',

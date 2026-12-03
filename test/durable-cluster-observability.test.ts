@@ -880,6 +880,9 @@ describe('durable cluster observability and readiness probe', () => {
       now: () => now,
     });
     expect(degradedOverview.degradedSections.map(d => d.section).sort()).toEqual(['replicas', 'schedules']);
+    // JSON contract: a failed replicas section is projected as null, never as a synthesized zero cluster.
+    expect(degradedOverview.replicas).toBeNull();
+    expect(degradedOverview.resources).toBeNull();
     const degradedProm = formatClusterMetricsPrometheus(degradedOverview);
     expect(degradedProm).toContain('botmux_cluster_section_degraded{section="replicas"} 1');
     expect(degradedProm).toContain('botmux_cluster_section_degraded{section="schedules"} 1');

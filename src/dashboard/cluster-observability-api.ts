@@ -73,6 +73,10 @@ function attachClientDisconnectAbort(
   };
   if (typeof req.on === 'function') req.on('aborted', abort);
   if (typeof res.on === 'function') res.on('close', onResClose);
+  // The request may already be gone before this handler attaches (the Dashboard
+  // router awaits before reaching us, and a closed connection emits no future
+  // event to a new listener). Seed the aborted state so no scan runs for it.
+  if (req.aborted || res.destroyed) abort();
   return {
     signal: controller.signal,
     detach: () => {
@@ -164,6 +168,9 @@ export async function handleClusterObservabilityApi(
   const disconnect = attachClientDisconnectAbort(req, res);
 
   try {
+    // Already disconnected before attachment: never touch the coordination store.
+    if (disconnect.signal.aborted) return true;
+
     if (url.pathname === '/api/cluster/schedule-claims') {
       const rawTaskId = url.searchParams.get('taskId');
       let taskId: string | undefined;
@@ -320,7 +327,7 @@ export async function handleClusterObservabilityApi(
         coordinationMode: overview.coordinationMode,
         localReplicaId: overview.localReplicaId,
         scope: overview.scope,
-        summary: overview.replicas.summary,
+        summary: overview.replicas ? overview.replicas.summary : null,
         resources: overview.resources,
         sessions: overview.sessions,
         schedules: {
