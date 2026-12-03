@@ -12973,7 +12973,7 @@ describe('GET /api/groups/:chatId/members-display', () => {
       handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
       const res = await fetch(`http://127.0.0.1:${handle.port}/api/groups/oc_members_self/members-display`);
       expect(res.status).toBe(200);
-      expect(spy).toHaveBeenCalledWith('cli_members_self', 'oc_members_self');
+      expect(spy).toHaveBeenCalledWith('cli_members_self', 'oc_members_self', config.chatBotDiscovery.listBotsApiTimeoutMs);
       expect((await res.json()).members).toEqual([
         { openId: 'ou_person', name: 'Person', memberType: 'unknown' },
         { openId: 'ou_self_bot', name: 'Self Bot', memberType: 'bot', self: true },
