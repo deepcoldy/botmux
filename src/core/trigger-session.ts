@@ -2220,7 +2220,9 @@ async function dispatchSessionTurn(
         beginAsyncTrigger(target, triggerId);
         const dispatchAttempt = prepareExistingDispatch(true);
         armFinalOutputSuppression(target, dispatchAttempt);
-        const codexPtyParkRequestId = beginParkedCodexPtyFollowup(target, triggerId);
+        const codexPtyParkRequestId = target.session.codexPtyPark
+          ? beginParkedCodexPtyFollowup(target, triggerId)
+          : undefined;
         const settleRefusedParkedFork = () => {
           if (codexPtyParkRequestId) {
             rollbackUndispatchedCodexPtyFollowup(target, codexPtyParkRequestId, triggerId,
