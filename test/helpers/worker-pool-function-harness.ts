@@ -65,6 +65,11 @@ const WORKER_POOL_WEAK_CONTAINERS: Record<string, () => WeakMap<object, any> | W
   // lifecycle closures such as clearWorkerRuntimeProvenance reach these.
   activeReadyFallbackPosts: () => new WeakMap(),
   dedupReconcileRetryTimers: () => new WeakMap(),
+  // PR #4408 capacity observation seam: observeCapacity reads the owner-receipt
+  // WeakMap before its token early-return; sliced IPC clauses in master card
+  // tests have no capacity token, so a fresh empty map makes the real closure
+  // resolve and no-op instead of throwing ReferenceError.
+  executionCapacityOwnerReceipts: () => new WeakMap<object, any>(),
 };
 
 function resolvePoolDependency(scope: Record<string, any>, key: string | symbol): unknown {
@@ -124,6 +129,8 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'acceptQueuedRecoveryReplyCardHandoff') return acceptQueuedRecoveryReplyCardHandoff;
   if (key === 'pendingOrdinaryImDeliveries') return scope.pendingOrdinaryImDeliveries ??= new Map();
   if (key === 'workerCommittedTurnIds') return scope.workerCommittedTurnIds ??= new WeakMap();
+  // PR #4408 capacity observation queue (module-scope Map in worker-pool.ts).
+  if (key === 'executionCapacityObservations') return scope.executionCapacityObservations ??= new Map();
   if (key === 'collectSessionTurnGarbage') return () => {};
   if (typeof key === 'string' && ['canForkRegisteredSession', 'ownsCodexAppFinalDelivery', 'completeWorkerOrdinaryImDelivery',
     'clearOrdinaryImDelivery', 'recordWorkerCommittedTurn', 'speculateStatuslineLaunchGen',
@@ -132,7 +139,8 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
     'requiredReplyCotHoldKey', 'settleRequiredReplyBackground', 'settleRequiredReplyCotMessage',
     'failRequiredReplyCotHolds', 'clearWorkerRuntimeProvenance', 'clearDedupReconcileRetryTimer',
     'hasInstallChangeMutationOwnership', 'hasInstallChangeSuspendGuard',
-    'scheduledRunForWorker', 'scheduledRunsForWorker', 'scheduledRunTriggerForWorker', 'settleScheduledRunBinding'].includes(key)) {
+    'scheduledRunForWorker', 'scheduledRunsForWorker', 'scheduledRunTriggerForWorker', 'settleScheduledRunBinding',
+    'observeCapacity', 'flushCapacityObservations'].includes(key)) {
     return scope[key] ??= loadWorkerPoolFunction(key, scope);
   }
   return (globalThis as any)[key];

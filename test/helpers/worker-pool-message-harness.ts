@@ -27,6 +27,13 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // worker-pool function; extracted IPC clauses run under a plain `with(scope)`
   // and cannot see module-scope declarations, so wire the real implementation.
   if (!('clearRemoteTurnTiming' in scope)) scope.clearRemoteTurnTiming = loadWorkerPoolFunction('clearRemoteTurnTiming', scope);
+  // PR #4408's native_input_consumed / prompt_submitted_input / screen-frame
+  // clauses report input identity through observeCapacity. The sliced branch
+  // runs under a plain `with(scope)` and cannot see the module-scope function;
+  // the function harness resolver supplies its WeakMap/Map containers and
+  // flushCapacityObservations. Fixture sessions without a capacity token hit
+  // observeCapacity's immediate no-op return.
+  if (!('observeCapacity' in scope)) scope.observeCapacity = loadWorkerPoolFunction('observeCapacity', scope);
   const pool = ts.createSourceFile('worker-pool.ts', readFileSync(new URL('../../src/core/worker-pool.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true);
   const clauses: string[] = [];
   function visit(node: ts.Node) {
