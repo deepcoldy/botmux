@@ -93,6 +93,7 @@ import { validateCliLaunchModeConfig } from '../core/cli-launch-mode.js';
 import { defaultReplyDeliveryFor, supportsTranscriptReplyDeliveryForBot } from '../core/reply-delivery.js';
 import { supportsZeroPromptInjection } from '../core/prompt-injection.js';
 import { normalizeBotActorOwnerBindings } from '../core/bot-actor-owner-binding.js';
+import { bumpPermissionAutoApproveEpoch } from './permission-auto-approve-store.js';
 
 /**
  * 生效时机：
@@ -203,6 +204,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'chatManagerSharedTopic', configKey: 'chatManagerSharedTopic', kind: 'boolean', effect: 'immediate', clearable: false, hint: '群负责人免 @ 接的顶层消息也开话题 on|off（默认 off）：仅在共享回复模式（/reply-mode shared）的普通群生效，回复挂到那条消息下面、和 @ 本 bot 一样，仍是群级同一个会话；需同时开 chatManagerEnabled' },
   { key: 'worktreeMultiPicker', configKey: 'worktreeMultiPicker', kind: 'boolean', effect: 'immediate', clearable: false, hint: 'repo 卡片 worktree 选择器默认多仓库模式 on|off（卡片「切换多仓库选择器」按钮同款）' },
   { key: 'disableCliBypass', configKey: 'disableCliBypass', kind: 'boolean', effect: 'next-session', clearable: false, hint: '不加 CLI 审批/sandbox 绕过参数 on|off' },
+  { key: 'autoApprovePermissionRequests', configKey: 'autoApprovePermissionRequests', kind: 'boolean', effect: 'immediate', clearable: false, hint: '自动允许 Claude 终端权限确认 on|off（默认 off）：仅在 bypassPermissions 模式下生效，开启后跳过飞书确认卡直接放行；即时生效，无需重启' },
   { key: 'codexAppCleanInput', configKey: 'codexAppCleanInput', kind: 'boolean', effect: 'immediate', clearable: false, hint: '实验性：Codex App 用户气泡只保留真实输入，Botmux 元数据走隐藏上下文；默认 off，从下一次 turn 派发生效，不改已有历史' },
   { key: 'codexCapacityRecovery', configKey: 'codexCapacityRecovery', kind: 'boolean', effect: 'immediate', clearable: true, hint: 'Codex 模型容量不足时自动续跑 on|off（默认 off）：仅明确 server_overloaded；每个任务最多注入两条续跑输入，可能留在原生上下文；非普通限流重试' },
   { key: 'codexTransientRecovery', configKey: 'codexTransientRecovery', kind: 'boolean', effect: 'immediate', clearable: true, hint: 'Codex 网关/上游 5xx（如 503）或连接中断时自动续跑 on|off（默认 off）：15/30/60/120/240 秒后最多 5 次；每个任务最多注入五条续跑输入，可能留在原生上下文；鉴权、限流、额度错误不续跑' },
@@ -823,6 +825,14 @@ async function applyConfigFieldInternal(
       return { write: false, result: 'layer_too_large' };
     }
     return { write: true, result: null };
+  }, {
+    onCommitted: () => {
+      if (spec.configKey === 'autoApprovePermissionRequests') {
+        // A losing card/Desktop rollback may only precede this explicit write,
+        // never overwrite it. Advance the shared epoch before releasing the lock.
+        bumpPermissionAutoApproveEpoch(larkAppId);
+      }
+    },
   });
   if (!r.ok) return { ok: false, reason: r.reason };
   if (r.result) return { ok: false, reason: r.result };

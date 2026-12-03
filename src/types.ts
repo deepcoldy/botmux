@@ -2052,6 +2052,12 @@ export interface WorkflowHumanGatePolicy {
   workflowAutoApproveHumanGates?: boolean;
 }
 
+/** Bot-level opt-in for auto-approving Claude Code terminal PermissionRequest prompts. */
+export interface PermissionRequestApprovalPolicy {
+  /** Absent/false preserves Lark confirmation cards. Only takes effect in bypassPermissions mode. */
+  autoApprovePermissionRequests?: boolean;
+}
+
 /** `schedule update --on-message-from`: fire the task when one of the listed
  *  bots @-mentions this bot in `chatId`, instead of opening an ordinary turn
  *  for that bot message. The fire runs as the task's run-as identity (its
