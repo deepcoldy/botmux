@@ -4369,7 +4369,10 @@ describe('BridgeTurnQueue open-turn evidence, interrupts, and Scenario 3 unobser
       expect(finalOwners).toEqual([turnId]);
       expect(durationOwners).toEqual([turnId]);
     } else if (['different path', 'different generation', 'different inode', 'cursor reset'].includes(scenario)) {
-      expect(finalOwners).toEqual([]);
+      // The read identity changed: the held inverted final is released through
+      // ordinary fail-open attribution to a local headless turn — never to the
+      // HTTP mark — and must not be dropped.
+      expect(finalOwners).toEqual(['local-headless-final']);
     } else if (scenario === 'textless current duration') {
       expect(finalOwners).toEqual(['local-headless-final']);
       expect(durationOwners).toEqual([turnId]);
@@ -4399,6 +4402,107 @@ describe('BridgeTurnQueue open-turn evidence, interrupts, and Scenario 3 unobser
         });
       }
     }
+  });
+
+  it('flushes a held managed-HTTP window when a scope-less ingest touches the same path', () => {
+    // Overlap guard: while the repair window holds the inverted final
+    // (suppressed from the loop, not yet seen), another same-path ingest
+    // without a read scope (rotation flush / switch-live scan / scope-less
+    // skip drain) must flush the held records through ordinary attribution
+    // instead of dropping them past the committed cursor.
+    const sessionId = '8a67fd00-3528-41d6-a316-2bf960c489ad';
+    const path = `/t/${sessionId}.jsonl`;
+    const prompt = 'Run the scope-less flush check.';
+    const startedAt = Date.now();
+    const at = (offset: number) => new Date(startedAt + offset).toISOString();
+    const orphanFinal: TranscriptEvent = {
+      type: 'assistant', uuid: 'orphan-final', parentUuid: 'last-attachment', sessionId,
+      timestamp: at(1700),
+      message: {
+        role: 'assistant', model: 'claude-opus-4-8', stop_reason: 'end_turn',
+        content: [{ type: 'text', text: 'Exact reply.' }],
+      },
+    };
+    const q = new BridgeTurnQueue();
+    const turnId = 'trg_scope_flush';
+    q.mark(turnId, makeFingerprint(prompt), startedAt, normaliseForFingerprint(prompt));
+    const scope = { nativeSessionId: sessionId, generation: 1, fileIdentity: '3:5', start: 0, end: 128 };
+
+    const suppressed = q.ingest([orphanFinal], path, undefined, undefined, undefined, scope);
+    expect(suppressed.map(event => event.uuid)).toEqual([]);
+
+    // The scope-less call closes the window; its flush must feed the held
+    // final through ordinary attribution (observer sees the local headless
+    // ownership), not drop it.
+    const attributedTo: string[] = [];
+    q.ingest([], path, (event, turn) => {
+      if (event.uuid === 'orphan-final') attributedTo.push(turn.turnId);
+    });
+    expect(attributedTo).toEqual(['local-headless-orphan-final']);
+
+    // The native duration marker then closes the flushed headless turn and
+    // the explicit-terminal drain releases it with the reply attached.
+    const orphanDuration: TranscriptEvent = {
+      type: 'system', subtype: 'turn_duration', uuid: 'orphan-duration',
+      parentUuid: 'orphan-final', sessionId, timestamp: at(1800),
+    };
+    q.ingest([orphanDuration], path);
+    const ready = q.drainEmittable({ explicitTerminalOnly: true });
+    const headless = ready.find(turn => turn.turnId === 'local-headless-orphan-final');
+    expect(headless).toMatchObject({
+      isLocal: true, assistantUuids: ['orphan-final'], terminalObserved: true,
+      closedByDurationMarker: true,
+    });
+  });
+
+  it('does not arm the managed-HTTP window on a visible assistant block without end_turn', () => {
+    const sessionId = '8a67fd00-3528-41d6-a316-2bf960c489ad';
+    const path = `/t/${sessionId}.jsonl`;
+    const prompt = 'Run the non-terminal arming check.';
+    const startedAt = Date.now();
+    const streaming: TranscriptEvent = {
+      type: 'assistant', uuid: 'stream-block', parentUuid: 'user', sessionId,
+      timestamp: new Date(startedAt + 100).toISOString(),
+      message: {
+        role: 'assistant', model: 'claude-opus-4-8', stop_reason: null,
+        content: [{ type: 'text', text: 'partial visible text' }],
+      },
+    };
+    const q = new BridgeTurnQueue();
+    q.mark('trg_nonterminal', makeFingerprint(prompt), startedAt, normaliseForFingerprint(prompt));
+    const scope = { nativeSessionId: sessionId, generation: 1, fileIdentity: '3:5', start: 0, end: 200 };
+    // The end_turn arming predicate must keep this batch on the ordinary path
+    // (a non-terminal block is not the window's proven final anchor).
+    const returned = q.ingest([streaming], path, undefined, undefined, undefined, scope);
+    expect(returned.map(event => event.uuid)).toEqual(['stream-block']);
+  });
+
+  it('does not arm the managed-HTTP window past the event-count bound', () => {
+    const sessionId = '8a67fd00-3528-41d6-a316-2bf960c489ad';
+    const path = `/t/${sessionId}.jsonl`;
+    const prompt = 'Run the event-count bound check.';
+    const startedAt = Date.now();
+    const finalEvent: TranscriptEvent = {
+      type: 'assistant', uuid: 'big-final', parentUuid: 'last-attachment', sessionId,
+      timestamp: new Date(startedAt + 1700).toISOString(),
+      message: {
+        role: 'assistant', model: 'claude-opus-4-8', stop_reason: 'end_turn',
+        content: [{ type: 'text', text: 'Exact reply.' }],
+      },
+    };
+    // 128 non-boundary progress records plus the qualifying final = 129,
+    // one over MANAGED_HTTP_APPEND_MAX_EVENTS (128).
+    const noise: TranscriptEvent[] = Array.from({ length: 128 }, (_, i) => ({
+      type: 'progress', uuid: `progress-${i}`, sessionId,
+      timestamp: new Date(startedAt + i).toISOString(),
+    }));
+    const batch = [finalEvent, ...noise];
+    const q = new BridgeTurnQueue();
+    q.mark('trg_bounds', makeFingerprint(prompt), startedAt, normaliseForFingerprint(prompt));
+    const scope = { nativeSessionId: sessionId, generation: 1, fileIdentity: '3:5', start: 0, end: 100_000 };
+    const returned = q.ingest(batch, path, undefined, undefined, undefined, scope);
+    expect(returned).toHaveLength(129);
+    expect(returned.some(event => event.uuid === 'big-final')).toBe(true);
   });
 
   it('tracks api-request, unmatched tool_use (including <synthetic>), tool_result, attachment, progress, and sidechain activity', () => {

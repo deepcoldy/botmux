@@ -1482,14 +1482,24 @@ export class BridgeTurnQueue {
     read: ManagedHttpClaudeTranscriptRead,
   ): { events: TranscriptEvent[]; fallback?: ManagedHttpAppendFallback } {
     let window = this.managedHttpAppendWindow;
+    // Events held by a window whose read identity just became inconsistent
+    // belong to the old scope. Release them through ordinary attribution as a
+    // fail-open prefix instead of dropping them (their bytes are already past
+    // the committed cursor); the new scope is never repaired across the boundary.
+    let staleHeldEvents: TranscriptEvent[] = [];
     if (window && (window.path !== path
       || window.read.generation !== read.generation
       || window.read.nativeSessionId !== read.nativeSessionId
       || window.read.fileIdentity !== read.fileIdentity
       || window.nextOffset !== read.start)) {
-      this.managedHttpAppendWindow = window = undefined;
+      staleHeldEvents = window.events;
+      this.managedHttpAppendWindow = undefined;
+      window = undefined;
     }
-    if (!window && !events.length) return { events };
+    if (!window) {
+      if (staleHeldEvents.length > 0) return { events: [...staleHeldEvents, ...events] };
+      if (!events.length) return { events };
+    }
     const pending = this.queue.filter(turn => !turn.started);
     const mark = pending.length === 1 ? pending[0] : undefined;
     const startAfterMs = mark?.markTimeMs;
@@ -1588,8 +1598,15 @@ export class BridgeTurnQueue {
     let fallback: ManagedHttpAppendFallback | undefined;
     if (sourceJsonlPath && managedHttpRead) {
       ({ events, fallback } = this.orderManagedHttpRead(events, sourceJsonlPath, managedHttpRead));
-    } else if (this.managedHttpAppendWindow?.path === sourceJsonlPath) {
+    } else if (this.managedHttpAppendWindow && this.managedHttpAppendWindow.path === sourceJsonlPath) {
+      // Another ingest caller on the same path (rotation flush, switch-live
+      // scan, or a scope-less skip drain) closed the repair window. Its held
+      // records were suppressed from the loop and never marked seen; flush
+      // them ahead of this batch so they pass through ordinary attribution
+      // (the pre-repair fail-open order) instead of being silently lost.
+      const heldEvents = this.managedHttpAppendWindow.events;
       this.managedHttpAppendWindow = undefined;
+      if (heldEvents.length > 0) events = [...heldEvents, ...events];
     }
     let batchMadeUuidProgress = false;
     const authorityExcluded = fallback ? new Set([fallback.orphanFinal]) : undefined;
