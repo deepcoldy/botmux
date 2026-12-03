@@ -47,6 +47,7 @@ import {
   encodeCodexAppControlAck,
   encodeCodexAppControlAuth,
   encodeCodexAppControlChallenge,
+  encodeCodexAppControlPtyPark,
   encodeCodexAppSignedControlMarker,
   generateCodexAppControlChallenge,
   generateCodexAppControlEpoch,
@@ -71,6 +72,28 @@ import {
 } from '../src/utils/codex-app-control.js';
 
 const tempDirs: string[] = [];
+
+it('accepts a park command only on the authenticated session, generation and challenge', () => {
+  const sessionId = 'park-session';
+  const generation = generateCodexAppControlEpoch();
+  const endpoint = generateCodexAppControlEpoch();
+  const challenge = generateCodexAppControlChallenge();
+  const runner = new CodexAppControlRunnerHandshake(sessionId, generation, endpoint);
+  const request = { sessionId, generation, challenge, requestId: '18920104-c2f5-489e-ab1d-a6c7d2a0a94b',
+    threadId: '05da8256-c3c5-4a98-a7d2-a4c8f58fccd9', enginePid: 123, engineProcStart: '456' };
+  const record = parseCodexAppControlWireRecord(encodeCodexAppControlPtyPark(request));
+  expect(runner.handle(record, 0)).toEqual({ type: 'reject' });
+  expect(runner.handle(parseCodexAppControlWireRecord(encodeCodexAppControlChallenge(sessionId, challenge)), 0).type)
+    .toBe('authenticate');
+  expect(runner.handle(parseCodexAppControlWireRecord(
+    encodeCodexAppControlAccepted(sessionId, generation, challenge, endpoint)), 0).type).toBe('accepted');
+  expect(runner.handle(record, 0)).toMatchObject({ type: 'pty_park', ...request });
+  for (const alternate of [{ sessionId: 'other' }, { challenge: generateCodexAppControlChallenge() },
+    { generation: generateCodexAppControlEpoch() }, { enginePid: 1 }, { engineProcStart: 'bad' }]) {
+    expect(runner.handle(parseCodexAppControlWireRecord(
+      encodeCodexAppControlPtyPark({ ...request, ...alternate })), 0)).toEqual({ type: 'reject' });
+  }
+});
 
 function tempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-control-'));

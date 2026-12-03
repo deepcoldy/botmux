@@ -3,6 +3,13 @@ import { rememberCredentialRevision } from './credential-recovery.js';
 import { linkRecoveryOutcomeContinuation, observeRecoveryStarted } from './recovery-outcome.js';
 import { finalBridgeSendMarkerCoversOwnThread, type BridgeSendMarker } from '../services/bridge-fallback-gate.js';
 import { canonicalPathNearest } from './cli-identity.js';
+import {
+  CODEX_PTY_PARK_IDLE_MS, codexPtyBookmarkMatches, codexPtyParkAdmitsFork, fencedCodexPtyParkingEnabled, requestCodexPtyPark,
+  type CodexPtyParkState,
+} from './codex-pty-parking.js';
+import { isCoreOnlyProcess, isNativeGatewayCoreProcess } from './runtime-mode.js';
+import { readProcessStartIdentity as parkProcessStart } from '../utils/process-identity.js';
+import { pidNotProvablyGone } from '../utils/process-alive.js';
 import { freezeBytedcliHostLayout } from './bytedcli-host-layout.js';
 import { bytecloudExportBlocked, persistBytedcliStrictSession, bytedcliStrictMarkerRoot } from './bytedcli-strict-session.js';
 import { markBytedcliStrictSession, acceptBytedcliWorkerContainment } from './bytedcli-broker-containment.js';
@@ -186,12 +193,12 @@ import { RETIRED_RUNTIME_SUCCESSOR_COOLDOWN_MS, WORKER_EXIT_RUNTIME_RETIRED } fr
 import { hasUnsentInputs, unsentInputJournalFile } from '../services/unsent-input-journal.js';
 import { checkWorkerAdmission, tierWorkerAdmission, type WorkerAdmissionDecision } from './worker-budget.js';
 import { MarginalAdmissionRescue } from './admission-reclaim.js';
-import { reclaimIdleWorkersForAdmissionAfterTurnDrain, unsettledReplyHoldUntil } from './idle-worker-sweeper.js';
+import { hasUnsettledIdleSuspendState, reclaimIdleWorkersForAdmissionAfterTurnDrain, unsettledReplyHoldUntil } from './idle-worker-sweeper.js';
 import { createWorkerStderrRing, WORKER_ERROR_MARKER, type WorkerStderrRing } from './worker-stderr-ring.js';
 import * as sessionStore from '../services/session-store.js';
 import * as asyncTriggerStore from '../services/async-trigger-store.js';
 import { noteProjectAssociationChanged, markProjectImportPending } from './project-session-association-events.js';
-import { recordTurnInputCommit } from '../services/idempotency-store.js';
+import { lookup as lookupIdempotencyLease, recordTurnInputCommit } from '../services/idempotency-store.js';
 import { CODEX_CAPACITY_ERROR_CODE, drainCodexRollout, findCodexRolloutBySessionId } from '../services/codex-transcript.js';
 import {
   markMessageListenerRunPreviewFailed,
@@ -398,7 +405,7 @@ import {
   managedHerdrAgentName,
 } from '../adapters/backend/session-backend-selector.js';
 import { isRemoteBackendSession, isRemoteBackendType, isSuspendableBackendType, getSessionPersistentBackendType, persistentBackendTargetForSession, killPersistentBackendTarget, probePersistentBackendTarget, probePersistentBackendTargetAfterKill, probePersistentBackendTargets, resolvePairedSpawnBackendType, resolvePersistentBackendTarget, persistentBackendTargetKey } from './persistent-backend.js';
-import { withBotTurnMutation } from './bot-turn-mutation-gate.js';
+import { tryWithBotTurnMutation, withBotTurnMutation } from './bot-turn-mutation-gate.js';
 import { recordQuarantinedLauncherEnvKeys } from './mojo-launcher-env-quarantine.js';
 import { freezeMojoIdentityForSession } from './mojo-session-identity.js';
 import { getBot, getAllBots, getBotBrand, getOwnerOpenId, loadBotConfigs, resolveBrandLabel, getLoadedConfigPath, getLoadedConfigProvenance, resolveUsageDisplay, resolveShowUsageQuota } from '../bot-registry.js';
@@ -13655,6 +13662,159 @@ export function waitForWorkerExit(worker: ChildProcess, timeoutMs: number): Prom
   });
 }
 
+function codexPtyParkingEnabled(): boolean {
+  return fencedCodexPtyParkingEnabled(process.platform, process.env) && isCoreOnlyProcess() && !isNativeGatewayCoreProcess();
+}
+
+function commitCodexPtyPark(
+  ds: DaemonSession,
+  expected: CodexPtyParkState | undefined,
+  next: CodexPtyParkState | undefined,
+  nativeSessionId = ds.session.cliSessionId,
+  workerGeneration = ds.session.workerGeneration,
+): void {
+  const sid = ds.session.sessionId;
+  const { rows } = sessionStore.mutateOwnedSessionsAtomically([sid], fresh => {
+    const row = fresh.get(sid)!;
+    if (row.status !== 'active' || row.larkAppId !== ds.larkAppId || row.cliId !== 'codex-app'
+      || row.backendType !== 'pty' || row.cliSessionId !== nativeSessionId || row.workerGeneration !== workerGeneration
+      || JSON.stringify(row.codexPtyPark) !== JSON.stringify(expected)) throw new Error('Codex PTY park authority changed');
+    row.codexPtyPark = next;
+    if (next?.phase === 'parked') row.suspendedColdResume = true;
+  }, { nonblocking: true });
+  const row = rows.get(sid)!;
+  ds.session.codexPtyPark = row.codexPtyPark;
+  ds.session.suspendedColdResume = row.suspendedColdResume;
+}
+
+export type CodexPtyParkOutcome =
+  | { ok: true; state: 'parked'; sessionId: string; triggerId: string; nativeSessionId: string; retiredWorkerGeneration: number }
+  | { ok: false; error: 'disabled' | 'not_eligible' | 'worker_refused' | 'unverified' };
+
+export async function parkOwnedLocalCodexPty(
+  larkAppId: string,
+  sessionId: string,
+  triggerId: string,
+  idempotencyKey: string,
+): Promise<CodexPtyParkOutcome> {
+  if (!codexPtyParkingEnabled()) return { ok: false, error: 'disabled' };
+  const notEligible = { ok: false, error: 'not_eligible' } as const;
+  const unverified = { ok: false, error: 'unverified' } as const;
+  const gated = await tryWithBotTurnMutation(larkAppId, 1_000, async (): Promise<CodexPtyParkOutcome> => {
+    const ds = findActiveBySessionId(sessionId);
+    if (!ds || ds.larkAppId !== larkAppId || ds.session.status !== 'active') return notEligible;
+    const parkedOutcome = (state: Extract<CodexPtyParkState, { phase: 'parked' }>): CodexPtyParkOutcome => ({
+      ok: true, state: 'parked', sessionId, triggerId, nativeSessionId: state.bookmark.nativeSessionId,
+      retiredWorkerGeneration: state.workerGeneration,
+    });
+    try {
+      const lease = lookupIdempotencyLease(larkAppId, idempotencyKey);
+      const terminal = asyncTriggerStore.lookupStrict(sessionId, triggerId);
+      if (!lease || lease.state !== 'attempting' || lease.ownerLarkAppId !== larkAppId
+        || lease.triggerId !== triggerId || lease.sessionId !== sessionId || terminal?.ownerLarkAppId !== larkAppId
+        || terminal.result.status !== 'completed' || !terminal.result.content?.trim()) return notEligible;
+    } catch { return notEligible; }
+    const state = ds.session.codexPtyPark;
+    if (state) {
+      return state.phase === 'parked' && state.triggerId === triggerId && !ds.worker
+        && codexPtyBookmarkMatches(state.bookmark, state.bookmark.rolloutPath) ? parkedOutcome(state) : unverified;
+    }
+    const worker = ds.worker;
+    const generation = ds.workerGeneration;
+    const init = ds.initConfig;
+    const nativeSessionId = ds.session.cliSessionId;
+    const att = ds.localProcessAttestation;
+    if (!worker || worker.killed || !worker.connected || !worker.pid || generation === undefined
+      || !init?.codexPtyParkAllowed || init.cliId !== 'codex-app' || init.backendType !== 'pty'
+      || init.apiOnly !== true || init.turnId !== triggerId || ds.latestAsyncTriggerId !== triggerId
+      || !ds.chatId.startsWith('http_async_') || ds.adoptedFrom || ds.session.adoptedFrom || ds.session.locked
+      || !nativeSessionId || ds.session.codexCleanupTarget?.threadId !== nativeSessionId
+      || !att?.enginePid || !att.engineProcStart || att.cliSpawnGeneration === undefined
+      || att.workerGeneration !== generation || parkProcessStart(att.enginePid) !== att.engineProcStart
+      || ds.workerReady !== true || ds.cliReady !== true || ds.lastScreenStatus !== 'idle'
+      || !ds.idleSinceAt || Date.now() < ds.idleSinceAt + CODEX_PTY_PARK_IDLE_MS
+      || ds.activeInteractiveTurn || ds.preparingInteractiveTurn || isSessionLifecycleInFlight(ds)
+      || hasUnsettledIdleSuspendState(ds) || hasUnsettledCodexAppDispatch(ds.session.codexAppDispatchLedger)
+      || ds.idempotentAsyncTurns?.size || ds.pendingWaitPromises?.size
+      || [...(ds.asyncTriggerResults?.values() ?? [])].some(result => result.status === 'pending')
+      || [...(getActiveSessionsRegistry()?.values() ?? [])].some(other =>
+        other !== ds && other.larkAppId === larkAppId && other.session.status === 'active' && other.session.codexPtyPark)) {
+      return notEligible;
+    }
+    const workerStart = parkProcessStart(worker.pid);
+    if (!workerStart) return notEligible;
+    const pending = { phase: 'pending', requestId: randomUUID(), triggerId, workerGeneration: generation } as const;
+    try { commitCodexPtyPark(ds, undefined, pending, nativeSessionId, generation); }
+    catch { return notEligible; }
+    trackLifecycleRetirement(ds, worker);
+    const receipt = await requestCodexPtyPark(worker, sessionId, {
+      requestId: pending.requestId, turnId: triggerId, dispatchAttempt: init.dispatchAttempt, nativeSessionId,
+      enginePid: att.enginePid, engineProcStart: att.engineProcStart, cliSpawnGeneration: att.cliSpawnGeneration,
+    });
+    const sameSession = () => findActiveBySessionId(sessionId) === ds && ds.session.status === 'active'
+      && ds.session.codexPtyPark?.phase === 'pending' && ds.session.codexPtyPark.requestId === pending.requestId
+      && ds.session.cliSessionId === nativeSessionId;
+    if (receipt.kind === 'refused' && sameSession() && ds.worker === worker && ds.workerGeneration === generation
+      && !worker.killed && parkProcessStart(worker.pid) === workerStart) {
+      clearLifecycleRetirement(ds, worker);
+      try { commitCodexPtyPark(ds, pending, undefined, nativeSessionId, generation); }
+      catch { return unverified; }
+      return { ok: false, error: 'worker_refused' };
+    }
+    if (receipt.kind !== 'stopped' || receipt.bookmark?.nativeSessionId !== nativeSessionId
+      || !await waitForWorkerExit(worker, 2_000) || worker.exitCode !== 0 || !sameSession()
+      || ds.worker || ds.workerGeneration !== generation + 1) return unverified;
+    const engineStart = parkProcessStart(att.enginePid);
+    if (engineStart === att.engineProcStart || (!engineStart && pidNotProvablyGone(att.enginePid))
+      || !codexPtyBookmarkMatches(receipt.bookmark, receipt.bookmark.rolloutPath)) return unverified;
+    const parked = { ...pending, phase: 'parked', bookmark: receipt.bookmark } as const;
+    try { commitCodexPtyPark(ds, pending, parked, nativeSessionId, generation + 1); }
+    catch { return unverified; }
+    ds.hasHistory = true;
+    logger.info(`[${tag(ds)}] Fenced Codex App PTY parked (worker generation ${generation})`);
+    return parkedOutcome(parked);
+  });
+  return gated.acquired ? gated.value : notEligible;
+}
+
+export function canResumeParkedCodexPty(ds: DaemonSession): boolean {
+  const state = ds.session.codexPtyPark;
+  return codexPtyParkingEnabled() && ds.session.status === 'active' && !ds.worker && state?.phase === 'parked'
+    && ds.session.cliSessionId === state.bookmark.nativeSessionId
+    && codexPtyBookmarkMatches(state.bookmark, state.bookmark.rolloutPath);
+}
+
+export function beginParkedCodexPtyFollowup(ds: DaemonSession, triggerId: string): string | undefined {
+  const state = ds.session.codexPtyPark;
+  if (!state) return;
+  if (state.phase !== 'parked' || !canResumeParkedCodexPty(ds)) throw new Error('Codex PTY park claim unavailable');
+  commitCodexPtyPark(ds, state, { ...state, phase: 'resuming', resumeTriggerId: triggerId });
+  return state.requestId;
+}
+
+export function rollbackUndispatchedCodexPtyFollowup(
+  ds: DaemonSession,
+  requestId: string,
+  triggerId: string,
+  settleExactKey: () => boolean,
+): void {
+  const state = ds.session.codexPtyPark;
+  if (state?.phase !== 'resuming' || state.requestId !== requestId || state.resumeTriggerId !== triggerId
+    || findActiveBySessionId(ds.session.sessionId) !== ds || ds.worker
+    || ds.workerGeneration !== state.workerGeneration + 1) return;
+  if (!settleExactKey()) return;
+  const { resumeTriggerId: _, ...released } = state;
+  try { commitCodexPtyPark(ds, state, { ...released, phase: 'parked' }, state.bookmark.nativeSessionId); }
+  catch { logger.warn(`[${tag(ds)}] Fenced Codex App PTY resume refused; park claim remains`); }
+}
+
+function admitsCodexPtyParkedFork(ds: DaemonSession, resume: ForkResumeOrTurnId, opts: ForkWorkerOptions): boolean {
+  const state = ds.session.codexPtyPark;
+  const exactTurn = typeof resume === 'object' && resume.resume && resume.atMostOnce
+    ? resume.turnId : undefined;
+  return codexPtyParkAdmitsFork(state, codexPtyParkingEnabled(), opts.codexPtyParkRequestId, exactTurn);
+}
+
 function riffConfigForSession(ds: DaemonSession | undefined, session: Session): RiffBackendConfig | undefined {
   const larkAppId = ds?.larkAppId ?? session.larkAppId;
   try { return larkAppId ? getBot(larkAppId).config.riff : undefined; } catch { return undefined; /* bot removed */ }
@@ -23036,6 +23196,8 @@ export interface WorkerAdmissionBlockedNotice {
   turnId?: string;
 }
 export type ForkWorkerOptions = {
+  /** One exact keyed resume admitted by the fenced Codex App park experiment. */
+  codexPtyParkRequestId?: string;
   /** Background recovery must never post host diagnostics into old conversations. */
   memoryNoticeAudience?: 'owner-only';
   deploymentContinuation?: import('../services/deployment-continuation.js').DeploymentContinuation;
@@ -23490,6 +23652,10 @@ export function forkWorker(
   resumeOrTurnId: ForkResumeOrTurnId = false,
   opts: ForkWorkerOptions = {},
 ): boolean {
+  if (!admitsCodexPtyParkedFork(ds, resumeOrTurnId, opts)) {
+    opts.onAdmission?.('rejected');
+    return false;
+  }
   if (feedbackMaintenanceActive(config.session.dataDir)) {
     opts.onAdmission?.('rejected');
     return false;
@@ -23878,6 +24044,10 @@ function forkWorkerPrepared(
   protectedHttpEgressPolicy?: ProtectedHttpEgressWorkerPolicy,
   preparedBot?: ReturnType<typeof getBot>,
 ): boolean {
+  if (!admitsCodexPtyParkedFork(ds, resumeOrTurnId, opts)) {
+    opts.onAdmission?.('rejected');
+    return false;
+  }
   if (feedbackMaintenanceActive(config.session.dataDir)) {
     opts.onAdmission?.('rejected');
     return false;
@@ -25545,6 +25715,14 @@ function forkWorkerPrepared(
   }
   const settledTurnTerminals = completedRecoveryTurnTerminals(ds.session.ordinaryTurnRecovery, initMsg.turnId);
   if (settledTurnTerminals) initMsg.settledTurnTerminals = settledTurnTerminals;
+  if (codexPtyParkingEnabled() && ds.chatId.startsWith('http_async_') && initMsg.apiOnly === true && initMsg.cliId === 'codex-app'
+    && initMsg.backendType === 'pty' && !initMsg.adoptMode && !opts.reattachLiveBackend) {
+    initMsg.codexPtyParkAllowed = true;
+  }
+  const parkedResume = ds.session.codexPtyPark;
+  if (parkedResume?.phase === 'resuming' && opts.codexPtyParkRequestId === parkedResume.requestId) {
+    initMsg.codexPtyResumeBookmark = parkedResume.bookmark;
+  }
   const runtimeController = controllerForSession(ds, true);
   if (runtimeController) {
     initMsg.restartAttemptId = runtimeController.prepareWorkerStart(initMsg.restartAttemptId);
@@ -38037,6 +38215,15 @@ function deliverFinalOutput(
     // a concurrent sibling keyed turn on the same shared session is untouched
     // (codex #818 P1-1).
     ds.idempotentAsyncTurns?.delete(msg.turnId);
+    const parkedResume = ds.session.codexPtyPark;
+    if (parkedResume?.phase === 'resuming' && parkedResume.resumeTriggerId === msg.turnId
+      && ds.initConfig?.codexPtyResumeBookmark?.nativeSessionId === parkedResume.bookmark.nativeSessionId
+      && ds.session.cliSessionId === parkedResume.bookmark.nativeSessionId) {
+      try {
+        commitCodexPtyPark(ds, parkedResume, undefined);
+        logger.info(`[${t}] Fenced Codex App PTY resumed original thread and settled ${msg.turnId.slice(0, 12)}`);
+      } catch { logger.warn(`[${t}] Fenced Codex App PTY resume settled; park claim remains`); }
+    }
     ds.lastBridgeEmittedUuid = finalOutputDedupeKey(ds, msg);
     logger.info(`[${t}] Captured final_output for Async HTTP request (turn ${msg.turnId.substring(0, 8)})`);
     confirmLinkRefDraft();
