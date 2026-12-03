@@ -57,6 +57,15 @@ describe('claude-code —— hook 注入策略（adopt 兼容 + SessionStart 真
     expect(parsed.hooks?.PreToolUse).toBeUndefined();
   });
 
+  it('loads the native wake Mod for a verified Claude build, including args prepared for a persistent reattach fallback', () => {
+    const launch = { sessionId: 's', resume: false, promptInjection: 'none' as const };
+    const modDir = join(adapter.pluginDir!, 'native-wake');
+    const args = adapter.buildArgs({ ...launch, cliVersion: '2.1.333 (Claude Code)' });
+    expect(args[args.indexOf('--plugin-dir') + 1]).toBe(modDir);
+    expect(adapter.buildArgs({ ...launch, cliVersion: '2.1.331 (Claude Code)' })).not.toContain(modDir);
+    expect(adapter.buildArgs({ ...launch, cliVersion: '2.1.332', reattach: true })).toContain(modDir);
+  });
+
   it('--settings 仍保留 bypassPermissions 与 skipDangerousModePermissionPrompt', () => {
     const args = adapter.buildArgs({ sessionId: 's', resume: false });
     const parsed = settingsOf(args);
