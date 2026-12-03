@@ -3241,6 +3241,39 @@ describe('bot-config store', () => {
     expect(readConfig().idleSpinSuspend).toBeUndefined();
     expect(readConfig().maxLiveWorkers).toBe(12);
   });
+  it('R22: CLI 切回 Claude 时保留的旧 model 也要过当前 replace 名单', async () => {
+    const profileDir = mkdtempSync(join(tmpdir(), 'botmux-r22-cli-switch-'));
+    writeFileSync(join(profileDir, 'settings.json'), JSON.stringify({
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'custom-model' }] },
+    }));
+    const saved = {
+      base: process.env.ANTHROPIC_BASE_URL, token: process.env.ANTHROPIC_AUTH_TOKEN, sandbox: process.env.BOTMUX_SANDBOX,
+    };
+    delete process.env.ANTHROPIC_BASE_URL;
+    delete process.env.ANTHROPIC_AUTH_TOKEN;
+    delete process.env.BOTMUX_SANDBOX;
+    try {
+      // 起始 Codex bot 保留旧 opus，Claude profile 指向 replace 仅含 custom-model。
+      const { store } = await loaded({ cliId: 'codex', model: 'opus', cliConfigDir: profileDir });
+      const rejected = await store.applyConfigField('app_default', store.findConfigField('cli')!, 'claude-code');
+      expect(rejected).toMatchObject({ ok: false, reason: 'config_selection_changed' });
+      const diskAfterReject = readConfig();
+      expect(diskAfterReject.cliId).toBe('codex');
+      expect(diskAfterReject.model).toBe('opus');
+
+      // 保留的 model 在名单内时切换成功。
+      const { store: store2 } = await loaded({ cliId: 'codex', model: 'custom-model', cliConfigDir: profileDir });
+      const ok = await store2.applyConfigField('app_default', store2.findConfigField('cli')!, 'claude-code');
+      expect(ok).toMatchObject({ ok: true });
+      expect(readConfig().cliId).toBe('claude-code');
+      expect(readConfig().model).toBe('custom-model');
+    } finally {
+      if (saved.base !== undefined) process.env.ANTHROPIC_BASE_URL = saved.base; else delete process.env.ANTHROPIC_BASE_URL;
+      if (saved.token !== undefined) process.env.ANTHROPIC_AUTH_TOKEN = saved.token; else delete process.env.ANTHROPIC_AUTH_TOKEN;
+      if (saved.sandbox !== undefined) process.env.BOTMUX_SANDBOX = saved.sandbox; else delete process.env.BOTMUX_SANDBOX;
+      rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('codexProfile cross-field gate across generic write surfaces (#2037)', () => {

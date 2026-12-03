@@ -135,3 +135,31 @@ it('R21: 群默认写入在 Bot customModelsOnly 独占时不被 settings replac
     rmSync(profileDir, { recursive: true, force: true });
   }
 });
+
+it('R22: 群默认写入在 customModelsOnly 下按 Bot custom 名单校验，名单外值拒绝', async () => {
+  const profileDir = mkdtempSync(join(tmpdir(), 'botmux-group-custom-only2-'));
+  writeFileSync(join(profileDir, 'settings.json'), JSON.stringify({
+    modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'settings-model' }] },
+  }));
+  const customConfig = join(dir, 'bots-custom-only2.json');
+  writeFileSync(customConfig, JSON.stringify([
+    { larkAppId: 'app-b', larkAppSecret: 'test-secret', cliId: 'claude-code', cliConfigDir: profileDir, customModelsOnly: true, customModels: ['team-model'] },
+  ]));
+  vi.stubEnv('BOTS_CONFIG', customConfig);
+  registry.__testOnly_resetBotRegistry();
+  registry.loadBotConfigs().forEach(cfg => registry.registerBot(cfg));
+  const saved = { base: process.env.ANTHROPIC_BASE_URL, token: process.env.ANTHROPIC_AUTH_TOKEN, sandbox: process.env.BOTMUX_SANDBOX };
+  delete process.env.ANTHROPIC_BASE_URL; delete process.env.ANTHROPIC_AUTH_TOKEN; delete process.env.BOTMUX_SANDBOX;
+  try {
+    await expect(setGroupDefaultModels('app-b', 'oc_g', { 'claude-code': { model: 'opus' } }))
+      .resolves.toEqual({ ok: false, reason: 'model_not_in_custom_picker' });
+    expect(readFileSync(customConfig, 'utf8')).not.toContain('oc_g');
+    await expect(setGroupDefaultModels('app-b', 'oc_g', { 'claude-code': { model: 'team-model' } }))
+      .resolves.toMatchObject({ ok: true });
+  } finally {
+    if (saved.base !== undefined) process.env.ANTHROPIC_BASE_URL = saved.base; else delete process.env.ANTHROPIC_BASE_URL;
+    if (saved.token !== undefined) process.env.ANTHROPIC_AUTH_TOKEN = saved.token; else delete process.env.ANTHROPIC_AUTH_TOKEN;
+    if (saved.sandbox !== undefined) process.env.BOTMUX_SANDBOX = saved.sandbox; else delete process.env.BOTMUX_SANDBOX;
+    rmSync(profileDir, { recursive: true, force: true });
+  }
+});

@@ -757,18 +757,32 @@ async function applyConfigFieldInternal(
     // override 由 helper 禁用 picker。任何异常 fail-open 到既有校验链。
     // R19：Bot 级 customModelsOnly 是更高优先级的独占轴（上方 custom-only
     // 校验已按 entry.customModels 把关），此时不再叠加 settings replace 名单。
-    if (spec.configKey === 'model' && nextModel
-      && currentCliId === 'claude-code'
+    // R22：CLI 切换（spec.kind==='cli'）会保留旧 model，也要按切换后的目标
+    // CLI 形态复核，堵住 Codex→Claude 时旧 opus 在 replace 名单外被保留。
+    const modelPolicyWrite = spec.configKey === 'model' || spec.kind === 'cli';
+    const targetCliId = spec.kind === 'cli' ? nextCliId : currentCliId;
+    const targetWrapper = spec.kind === 'cli' && cliSelection
+      ? (cliSelection.wrapperCli ?? (typeof entry.wrapperCli === 'string' ? entry.wrapperCli : undefined))
+      : (typeof entry.wrapperCli === 'string' ? entry.wrapperCli : undefined);
+    const targetLaunchMode = spec.kind === 'cli' && cliSelection
+      ? (cliSelection.cliLaunchMode ?? entry.cliLaunchMode)
+      : entry.cliLaunchMode;
+    if (modelPolicyWrite && nextModel
+      && targetCliId === 'claude-code'
       && entry.customModelsOnly !== true
-      && !(typeof entry.wrapperCli === 'string' && entry.wrapperCli.trim())) {
+      && !(typeof targetWrapper === 'string' && targetWrapper.trim())) {
       try {
         const freshKey = selectionKeyForBot(
-          currentCliId as BotConfig['cliId'],
-          typeof entry.wrapperCli === 'string' ? entry.wrapperCli : undefined,
-          entry.cliLaunchMode as BotConfig['cliLaunchMode'],
+          targetCliId as BotConfig['cliId'],
+          targetWrapper,
+          targetLaunchMode as BotConfig['cliLaunchMode'],
         );
+        // CLI 切换时 entry 仍是旧形态，用合并后的目标形态视图做 probe 匹配。
+        const targetEntry = spec.kind === 'cli'
+          ? { ...(entry as BotConfig), cliId: targetCliId as BotConfig['cliId'], wrapperCli: targetWrapper, cliLaunchMode: targetLaunchMode }
+          : (entry as BotConfig);
         // 共享 helper 内部完成 probe 上下文/canProbe/显式网关/快照读取边界。
-        const freshStrict = freshClaudeStrictModels(entry as BotConfig, freshKey, process.env);
+        const freshStrict = freshClaudeStrictModels(targetEntry, freshKey, process.env);
         if (freshStrict && !freshStrict.includes(nextModel)) {
           return { write: false, result: 'config_selection_changed' };
         }

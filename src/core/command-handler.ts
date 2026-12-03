@@ -7,7 +7,7 @@ import { noteReplyCardTurnStarted } from './reply-card-turn-start.js';
 import { resolveSessionModelPinView } from './session-model.js';
 import { sessionContractPrimary } from './session-contract-primary.js';
 import { forkManualTurn } from './manual-turn-dispatch.js';
-import { showDefaultModelPicker, showSessionModelPicker } from '../im/lark/session-model-picker.js';
+import { showDefaultModelPicker, showSessionModelPicker, readSessionStrictModels } from '../im/lark/session-model-picker.js';
 import { supportsCodexModelSelection } from '../services/codex-model-selection.js';
 import { inspectAntigravityAccounts } from '../services/antigravity-accounts.js';
 import { cancelAntigravityRotationReplay, formatAntigravityStatusLine } from './antigravity-rotation.js';
@@ -2391,6 +2391,15 @@ export async function handleCommand(
         // Do not interrupt a business turn just to change its next launch.
         try {
           const beforeView = resolveSessionModelPinView(ds, getBot(ds.larkAppId).config);
+          // R22：直接 /modelpin 命令与卡片路径同源，落 pin 前过会话新鲜
+          // replace 名单（Codex/非 Claude/customOnly/不可探测上下文返回 null）。
+          if (args[0] !== '--follow-bot') {
+            const freshStrict = readSessionStrictModels(ds);
+            if (freshStrict && !freshStrict.includes(args[0]!)) {
+              await sessionReply(rootId, `模型 ${args[0]} 不在当前 Claude settings modelPicker 允许名单内；请调整设置或改用名单内模型。`);
+              break;
+            }
+          }
           // A pinned Codex level is judged against the live catalogue of the
           // runtime this session launches (its frozen CLI/runtime/profile).
           const reasoningCatalog = args[0] !== '--follow-bot' && args[1]

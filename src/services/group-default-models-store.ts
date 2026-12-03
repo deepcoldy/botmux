@@ -1,33 +1,49 @@
 import { cliModelSupportsReasoningEffort } from './codex-reasoning-effort.js';
 import { groupModelSettings } from '../core/group-default-models.js';
 import { AsyncSerialQueue } from '../utils/async-serial-queue.js';
-import { getBot } from '../bot-registry.js';
+import { getBot, type BotConfig } from '../bot-registry.js';
 import { normalizeGroupDefaultModels, parseGroupDefaultModels } from '../core/group-default-models.js';
+import { normalizeCustomModels } from '../core/model-value-pattern.js';
 import { rmwBotEntry } from './config-store.js';
-import { isModelAllowedByClaudeReplace } from './claude-replace-policy.js';
+import { freshClaudeStrictModels } from './claude-replace-policy.js';
 
 const configWrites = new AsyncSerialQueue();
+
+type GroupModelPolicyRejection = 'model_not_in_custom_picker' | 'config_selection_changed';
 
 export async function setGroupDefaultModels(appId: string, chatId: string, raw: unknown) {
   if (!/^oc_[a-zA-Z0-9_-]+$/.test(chatId)) throw new Error('invalid_chat_id');
   const models = parseGroupDefaultModels(raw);
   return configWrites.run(async () => {
     const bot = getBot(appId);
+    // 推理强度的纯函数预检保留在锁外（不依赖 fresh entry）；模型名单校验
+    // 必须在 RMW 回调内对 fresh entry 做（R22），避免等锁期间 settings/
+    // customOnly 翻转后用旧判定落盘。
     for (const [cli, value] of Object.entries(models)) {
       const setting = groupModelSettings(value);
       const effectiveModel = setting.model ?? (cli === bot.config.cliId ? bot.config.model : undefined);
       if (setting.reasoningEffort && !cliModelSupportsReasoningEffort(cli, effectiveModel, setting.reasoningEffort)) {
         return { ok: false as const, reason: 'unsupported_reasoning_effort' };
       }
-      // R20：群默认模型直写同样过 Claude settings replace 权威名单（该路径
-      // 直接 rmwBotEntry，不经 applyConfigField 的锁内复核）；边界与
-      // bots.json 写入同源（probe 上下文/canProbe/显式网关/customOnly 不涉及）。
-      if (cli === 'claude-code' && setting.model
-        && !isModelAllowedByClaudeReplace(bot.config, cli, setting.model)) {
-        return { ok: false as const, reason: 'config_selection_changed' };
-      }
     }
-    const result = await rmwBotEntry(appId, entry => {
+    const result = await rmwBotEntry<ReturnType<typeof normalizeGroupDefaultModels> | GroupModelPolicyRejection>(appId, entry => {
+      // R22：锁内最终模型策略校验（fresh entry）。
+      for (const [cli, value] of Object.entries(models)) {
+        const setting = groupModelSettings(value);
+        if (cli !== 'claude-code' || !setting.model) continue;
+        if (entry.customModelsOnly === true) {
+          // Bot 级 custom-only 独占轴：群默认模型也必须在 Bot customModels 内。
+          if (!normalizeCustomModels(entry.customModels)?.includes(setting.model)) {
+            return { write: false, result: 'model_not_in_custom_picker' as const };
+          }
+        } else {
+          // settings replace 权威名单（probe/canProbe/显式网关边界同源）。
+          const strict = freshClaudeStrictModels(entry as BotConfig, cli, process.env);
+          if (strict && !strict.includes(setting.model)) {
+            return { write: false, result: 'config_selection_changed' as const };
+          }
+        }
+      }
       const groups = normalizeGroupDefaultModels(entry.groupDefaultModels);
       if (Object.keys(models).length) groups[chatId] = models;
       else delete groups[chatId];
@@ -36,7 +52,12 @@ export async function setGroupDefaultModels(appId: string, chatId: string, raw: 
       // The queue keeps memory publication in the same order as disk writes.
       return { write: true, result: groups };
     });
-    if (result.ok) bot.config.groupDefaultModels = result.result;
-    return result.ok ? { ok: true as const, models } : result;
+    if (!result.ok) return result;
+    // write:false 的策略拒绝经 rmwBotEntry 包成 { ok:true, result:<哨兵> }。
+    if (result.result === 'model_not_in_custom_picker' || result.result === 'config_selection_changed') {
+      return { ok: false as const, reason: result.result };
+    }
+    bot.config.groupDefaultModels = result.result;
+    return { ok: true as const, models };
   });
 }
