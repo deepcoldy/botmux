@@ -10,8 +10,8 @@ on:
 # Security boundaries:
 #   - Triggered on `issue_comment`, so GitHub ALWAYS loads this workflow and
 #     the called `./.github/workflows/ci.yml` from the default branch `master`.
-#   - Neither `prepare`, `gate`, nor `report-status` ever checks out PR code or
-#     runs on self-hosted runners (Zero-Write-Token Self-Hosted Invariant).
+#   - Neither `gate` nor `report-status` ever checks out PR code or runs on
+#     self-hosted runners (Zero-Write-Token Self-Hosted Invariant).
 #   - The called `ci.yml` workflow receives strictly `permissions: contents: read`
 #     so untrusted PR code can never write Commit Statuses or post PR comments.
 permissions:
@@ -20,8 +20,8 @@ permissions:
   statuses: write
 
 jobs:
-  prepare:
-    name: Prepare Dispatch
+  gate:
+    name: Dispatch Gate
     # Block arbitrary public commenters before allocating a hosted runner. The
     # trusted policy script still performs the exact maintainer allowlist check.
     if: >-
@@ -30,46 +30,9 @@ jobs:
       (github.event.comment.author_association == 'OWNER' ||
        github.event.comment.author_association == 'MEMBER' ||
        github.event.comment.author_association == 'COLLABORATOR')
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    outputs:
-      proceed: ${{ steps.prepare.outputs.proceed }}
-      concurrency_key: ${{ steps.prepare.outputs.concurrency_key }}
-
-    steps:
-      - name: Checkout trusted dispatch policy script from default branch
-        uses: actions/checkout@v6
-        with:
-          fetch-depth: 1
-          sparse-checkout: |
-            scripts/ci-review-dispatch-policy.mjs
-          sparse-checkout-cone-mode: false
-
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 22
-
-      - name: Derive requested-SHA lifecycle key without API side effects
-        id: prepare
-        env:
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          GITHUB_EVENT_PATH: ${{ github.event_path }}
-          GITHUB_RUN_ID: ${{ github.run_id }}
-          CI_DISPATCH_MAINTAINERS: ${{ vars.CI_DISPATCH_MAINTAINERS }}
-        run: node scripts/ci-review-dispatch-policy.mjs prepare
-
-  gate:
-    name: Dispatch Gate
-    needs: prepare
-    if: always() && needs.prepare.outputs.proceed == 'true'
-    # Gate and reporter share this requested-SHA lifecycle lock. An approved
-    # gate's head_sha is exactly this key, so no freshness check/write sequence
-    # can overlap another dispatch for the same commit, even across PRs.
-    concurrency:
-      group: ci-dispatch-lifecycle-${{ needs.prepare.outputs.concurrency_key }}
-      cancel-in-progress: false
+    # Deliberately no cross-run concurrency group: Actions permits only one
+    # pending job per group and can silently cancel a newer gate. Generation
+    # checks plus post-write reconciliation provide lossless ordering instead.
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -134,11 +97,8 @@ jobs:
     name: Report Commit Statuses
     needs: [gate, ci]
     if: always() && needs.gate.outputs.approved == 'true'
-    # This is the same per-SHA lifecycle lock as the gate (approved head_sha ==
-    # prepare.requestedSha), covering both freshness checks and all writes.
-    concurrency:
-      group: ci-dispatch-lifecycle-${{ needs.gate.outputs.head_sha }}
-      cancel-in-progress: false
+    # No cross-run group here either: every reporter reaches finalization, and
+    # the generation reconciler repairs any older last write.
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

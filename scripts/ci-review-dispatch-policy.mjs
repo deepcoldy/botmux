@@ -168,6 +168,38 @@ export function isDispatchSuperseded({ dispatchGeneration, statuses }) {
 }
 
 /**
+ * Select repair posts that move the newest record of the highest generation to
+ * the front of each status context. This is the last-writer-wins remedy for
+ * concurrent runs: even if an older writer finishes last, it reposts the newer
+ * generation instead of leaving its own stale result visible.
+ */
+export function computeGenerationRepairPayloads(statuses) {
+  if (!Array.isArray(statuses)) return [];
+  const repairs = [];
+  for (const context of [...CORE_STATUS_CONTEXTS, ...OPTIONAL_BINARY_STATUS_CONTEXTS]) {
+    const history = statuses.filter((status) => status?.context === context);
+    if (history.length === 0) continue;
+    let highestGeneration = null;
+    for (const status of history) {
+      const generation = generationFromStatus(status);
+      if (generation && (!highestGeneration || compareDispatchGenerations(generation, highestGeneration) > 0)) {
+        highestGeneration = generation;
+      }
+    }
+    if (!highestGeneration || generationFromStatus(history[0]) === highestGeneration) continue;
+    const winner = history.find((status) => generationFromStatus(status) === highestGeneration);
+    if (!winner) continue;
+    repairs.push({
+      context,
+      state: winner.state,
+      target_url: winner.target_url,
+      description: winner.description ?? '',
+    });
+  }
+  return repairs;
+}
+
+/**
  * Parse a comma/whitespace-separated list of GitHub logins into deduplicated,
  * sorted, lowercase logins. Rejects wildcards or malformed tokens.
  *
@@ -1045,38 +1077,41 @@ async function fetchCommitStatuses({ fetchImpl, sleepImpl, apiBase, token, repos
   return { ok: false, statuses: null, error: 'Commit Statuses history exceeds 1000 entries; freshness is inconclusive' };
 }
 
+async function reconcileCommitStatusGenerations({ fetchImpl, sleepImpl, apiBase, token, repository, headSha }) {
+  let repaired = 0;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    const current = await fetchCommitStatuses({ fetchImpl, sleepImpl, apiBase, token, repository, headSha });
+    if (!current.ok) return { ok: false, repaired, error: current.error };
+    const repairs = computeGenerationRepairPayloads(current.statuses);
+    if (repairs.length === 0) return { ok: true, repaired, error: null };
+    const errors = [];
+    for (const payload of repairs) {
+      const res = await githubRequest({
+        fetchImpl,
+        sleepImpl,
+        apiBase,
+        token,
+        method: 'POST',
+        path: `/repos/${repository}/statuses/${headSha}`,
+        body: {
+          state: payload.state,
+          context: payload.context,
+          target_url: payload.target_url,
+          description: payload.description,
+        },
+      });
+      if (!res.ok) errors.push(`${payload.context}: ${res.error}`);
+    }
+    repaired += repairs.length;
+    if (errors.length > 0) return { ok: false, repaired, error: errors.join('; ') };
+  }
+  return { ok: false, repaired, error: 'Commit Status generations did not converge after 3 reconciliation passes' };
+}
+
 function defaultWriteOutput(outputPath, entries) {
   if (!outputPath) return;
   const lines = Object.entries(entries).map(([k, v]) => `${k}=${String(v ?? '').replace(/[\r\n]/g, '')}`);
   appendFileSync(outputPath, `${lines.join('\n')}\n`, 'utf8');
-}
-
-/**
- * Side-effect-free preflight used only to derive the lifecycle concurrency key.
- * The full gate repeats authorization and performs the exact PR-head binding.
- */
-export function runDispatchPrepare({
-  env = process.env,
-  eventPayload,
-  writeOutput = (entries) => defaultWriteOutput(env.GITHUB_OUTPUT, entries),
-} = {}) {
-  const repository = String(env.GITHUB_REPOSITORY ?? '').trim();
-  const runId = String(env.GITHUB_RUN_ID ?? '').trim();
-  const pre = evaluatePreApiGate({
-    isPullRequest: Boolean(eventPayload?.issue?.pull_request),
-    commentBody: typeof eventPayload?.comment?.body === 'string' ? eventPayload.comment.body : '',
-    commentAuthor: typeof eventPayload?.comment?.user?.login === 'string' ? eventPayload.comment.user.login : '',
-    repository,
-    maintainersRaw: env.CI_DISPATCH_MAINTAINERS ?? '',
-  });
-  // Maintainer syntax errors still enter the full gate to receive a rejection
-  // comment. Invalid commands have no SHA, so their lock key is run-unique.
-  const proceed = pre.proceed || pre.shouldComment;
-  const concurrencyKey = pre.command.kind === 'valid'
-    ? pre.command.requestedSha
-    : `invalid-${runId || 'unknown'}`;
-  writeOutput({ proceed: proceed ? 'true' : 'false', concurrency_key: concurrencyKey });
-  return { proceed, concurrencyKey, reason: pre.reason };
 }
 
 export async function runDispatchGate({
@@ -1233,9 +1268,18 @@ export async function runDispatchGate({
       detail: currentStatuses.error,
     };
   } else if (isDispatchSuperseded({ dispatchGeneration, statuses: currentStatuses.statuses })) {
+    const reconciliation = await reconcileCommitStatusGenerations({
+      fetchImpl,
+      sleepImpl,
+      apiBase,
+      token,
+      repository,
+      headSha: decision.headSha,
+    });
     freshnessRejection = {
       reason: 'superseded-dispatch',
-      detail: `a newer dispatch already owns statuses for ${decision.headSha}`,
+      detail: `a newer dispatch already owns statuses for ${decision.headSha}`
+        + (reconciliation.ok ? '' : `; reconciliation failed: ${reconciliation.error}`),
     };
   }
   if (freshnessRejection) {
@@ -1314,6 +1358,19 @@ export async function runDispatchGate({
       pendingStatusErrors.push(error);
       log(`[ci-dispatch] Warning: failed to write pending commit status for ${error}`);
     }
+  }
+
+  const pendingReconciliation = await reconcileCommitStatusGenerations({
+    fetchImpl,
+    sleepImpl,
+    apiBase,
+    token,
+    repository,
+    headSha: decision.headSha,
+  });
+  if (!pendingReconciliation.ok) {
+    pendingStatusErrors.push(`reconciliation: ${pendingReconciliation.error}`);
+    log(`[ci-dispatch] Warning: pending status reconciliation failed: ${pendingReconciliation.error}`);
   }
 
   // Post concise receipt comment on the PR.
@@ -1427,9 +1484,9 @@ export async function runReportStatuses({
     dispatchGeneration,
   });
 
-  // This runs after the Jobs query, immediately before the first write, while
-  // the per-SHA lifecycle lock shared with every gate is held. A newer marker
-  // anywhere in the fetched history makes this reporter a no-op.
+  // Check immediately before the first write. If another generation raced past
+  // us, reconciliation also repairs any legacy/unmarked latest entry before the
+  // stale reporter exits. The post-write pass below handles the inverse race.
   const currentStatuses = await fetchCommitStatuses({
     fetchImpl,
     sleepImpl,
@@ -1442,6 +1499,17 @@ export async function runReportStatuses({
     throw new Error(`Failed to verify dispatch freshness before final status write: ${currentStatuses.error}`);
   }
   if (isDispatchSuperseded({ dispatchGeneration, statuses: currentStatuses.statuses })) {
+    const reconciliation = await reconcileCommitStatusGenerations({
+      fetchImpl,
+      sleepImpl,
+      apiBase,
+      token,
+      repository,
+      headSha,
+    });
+    if (!reconciliation.ok) {
+      throw new Error(`Failed to reconcile newer generation before stale reporter exit: ${reconciliation.error}`);
+    }
     log(`[ci-dispatch] Skipping stale final status write for generation ${dispatchGeneration} on ${headSha}`);
     return [];
   }
@@ -1470,6 +1538,16 @@ export async function runReportStatuses({
     }
     log(`[ci-dispatch] Reported status ${payload.context}=${payload.state} on ${headSha}`);
   }
+
+  const reconciliation = await reconcileCommitStatusGenerations({
+    fetchImpl,
+    sleepImpl,
+    apiBase,
+    token,
+    repository,
+    headSha,
+  });
+  if (!reconciliation.ok) writeErrors.push(`reconciliation: ${reconciliation.error}`);
   if (writeErrors.length > 0) {
     throw new Error(`Failed to write final commit statuses: ${writeErrors.join('; ')}`);
   }
@@ -1478,15 +1556,6 @@ export async function runReportStatuses({
 
 async function main() {
   const mode = process.argv[2] ?? '';
-  if (mode === 'prepare') {
-    const eventPath = process.env.GITHUB_EVENT_PATH;
-    if (!eventPath) {
-      throw new Error('GITHUB_EVENT_PATH is required in prepare mode');
-    }
-    const eventPayload = JSON.parse(readFileSync(eventPath, 'utf8'));
-    runDispatchPrepare({ env: process.env, eventPayload });
-    return;
-  }
   if (mode === 'gate') {
     const eventPath = process.env.GITHUB_EVENT_PATH;
     if (!eventPath) {
@@ -1500,7 +1569,7 @@ async function main() {
     await runReportStatuses({ env: process.env });
     return;
   }
-  throw new Error(`Unknown mode "${mode}" (expected "prepare", "gate", or "report-status")`);
+  throw new Error(`Unknown mode "${mode}" (expected "gate" or "report-status")`);
 }
 
 const invokedDirectly = process.argv[1]
