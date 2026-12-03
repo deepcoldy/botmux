@@ -74,6 +74,23 @@ describe.skipIf(!hasTmux)('tmux exact-pane queue guard', () => {
     expect(read(pane, '#{pane_input_off}')).toBe('0');
   });
 
+  it('reads the recorded scrollback and refuses output from its replacement process', async () => {
+    const showMarker = ['--', '/bin/sh', '-c', 'printf "%s\\n" "$1"; exec sleep 60', 'capture'];
+    const pane = tmux('-f', '/dev/null', 'new-session', '-d', '-P', '-F', '#{pane_id}',
+      '-s', 'fixture', ...showMarker, 'recorded pane');
+    await vi.waitFor(() => expect(tmux('capture-pane', '-p', '-t', pane)).toContain('recorded pane'));
+    const witness = witnessFor(pane);
+    const backend = new TmuxPipeBackend('fixture', {
+      ownsSession: true, isReattach: true, nativeStatusRelayWitness: witness,
+    });
+    expect(await backend.captureRecentText(5)).toEqual(['recorded pane']);
+
+    tmux('respawn-pane', '-k', '-t', pane, ...showMarker, 'replacement pane');
+    await vi.waitFor(() => expect(tmux('capture-pane', '-p', '-t', pane)).toContain('replacement pane'));
+    expect(witnessFor(pane).relay.pid).not.toBe(witness.relay.pid);
+    expect(await backend.captureRecentText(5)).toBeUndefined();
+  });
+
   it('refuses the same process after its pane moves to a different tmux session', () => {
     const pane = startSession('fixture');
     const witness = witnessFor(pane);

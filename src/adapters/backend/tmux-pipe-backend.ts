@@ -1200,10 +1200,10 @@ export class TmuxPipeBackend implements SessionBackend {
     return output;
   }
 
-  private async runPinnedAsync(command: readonly string[], maxBuffer: number): Promise<string> {
+  private async runPinnedAsync(command: readonly string[], maxBuffer: number, timeout = 1000): Promise<string> {
     const args = this.pinnedArgs([command]);
     const output = await new Promise<string>((resolve, reject) => {
-      execFile('tmux', args, { encoding: 'utf8', timeout: 1000, killSignal: 'SIGKILL', maxBuffer, env: tmuxEnv() },
+      execFile('tmux', args, { encoding: 'utf8', timeout, killSignal: 'SIGKILL', maxBuffer, env: tmuxEnv() },
         (error, stdout) => error ? reject(error) : resolve(stdout));
     });
     this.requirePinnedBirth();
@@ -3208,40 +3208,29 @@ export class TmuxPipeBackend implements SessionBackend {
    *  negative start line asks tmux for only the last N rows of history plus
    *  the visible pane, never the full scrollback. Plain text (no `-e`) since
    *  the sanitizer strips control sequences anyway. Never rejects. */
-  captureRecentText(lines: number, env: NodeJS.ProcessEnv = process.env): Promise<string[] | undefined> {
-    if (this.exited) return Promise.resolve(undefined);
+  async captureRecentText(lines: number, env: NodeJS.ProcessEnv = process.env): Promise<string[] | undefined> {
+    if (this.exited) return undefined;
     const count = clampObserveTailLines(lines);
-    return new Promise((resolve) => {
-      execFile(
-        'tmux',
-        [...this.tmuxArgs, 'capture-pane', '-p', '-t', this.paneTarget, '-S', `-${count}`],
-        {
-          encoding: 'utf8',
-          timeout: OBSERVE_TAIL_READ_TIMEOUT_MS,
-          killSignal: 'SIGKILL',
-          maxBuffer: OBSERVE_TAIL_MAX_BUFFER_BYTES,
-          env: tmuxEnv(),
-        },
-        (error, stdout) => {
-          if (error) {
-            // Native errors can contain terminal output; never log them.
-            resolve(undefined);
-            return;
-          }
-          if (this.exited) {
-            resolve(undefined);
-            return;
-          }
-          const raw = String(stdout ?? '');
-          if (raw.length === 0) {
-            resolve(undefined);
-            return;
-          }
-          const rows = sanitizeObserveTerminalTail(raw, count, { env });
-          resolve(rows.length > 0 ? rows : undefined);
-        },
-      );
-    });
+    const command = ['capture-pane', '-p', '-t', this.paneTarget, '-S', `-${count}`];
+    try {
+      const raw = this.nativeStatusRelayWitness
+        ? await this.runPinnedAsync(command, OBSERVE_TAIL_MAX_BUFFER_BYTES, OBSERVE_TAIL_READ_TIMEOUT_MS)
+        : await new Promise<string>((resolve, reject) => {
+          execFile('tmux', [...this.tmuxArgs, ...command], {
+            encoding: 'utf8',
+            timeout: OBSERVE_TAIL_READ_TIMEOUT_MS,
+            killSignal: 'SIGKILL',
+            maxBuffer: OBSERVE_TAIL_MAX_BUFFER_BYTES,
+            env: tmuxEnv(),
+          }, (error, stdout) => error ? reject(error) : resolve(stdout));
+        });
+      if (this.exited || !raw) return undefined;
+      const rows = sanitizeObserveTerminalTail(raw, count, { env });
+      return rows.length > 0 ? rows : undefined;
+    } catch {
+      // Native errors can contain terminal output; never log them.
+      return undefined;
+    }
   }
 
   captureInputState(): {
