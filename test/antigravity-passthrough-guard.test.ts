@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { cliSupportsCompactAction } from '../src/core/passthrough-commands.js';
 import { __testOnly_resetBotRegistry, getBot, registerBot } from '../src/bot-registry.js';
 import { __testOnly_deliverPassthroughToExistingSession as deliverPassthrough } from '../src/daemon.js';
 import {
@@ -376,15 +377,63 @@ describe('Antigravity passthrough modal guard & bot-level disable', () => {
     expect(classifyBlockedLeadingInvocation('/model\nbody', APP_ID, 'antigravity', 'acp')).toBeUndefined();
   });
 
-  it('never intercepts CLIs with no raw passthrough surface such as riff or codex-app', () => {
-    setupBot({
-      cliId: 'antigravity',
-      disabledPassthroughCommands: ['/usage', '/compact'],
-    });
+  it.each(['minimax', 'atomcode'] as const)(
+    'honors bot disabled /compact before the no-raw early return for %s compact-card delivery',
+    async (cliId) => {
+      // Premise (R5 blocker): these no-raw CLIs still expose the narrow
+      // /compact card action through the shared delivery seam.
+      expect(cliSupportsCompactAction(cliId)).toBe(true);
+      const { replySpy } = setupBot({ cliId, disabledPassthroughCommands: ['/compact'] });
+
+      // Classifier ordering: explicit bot blacklist wins before the no-raw
+      // early return (which only suppresses adapter modal rules).
+      expect(classifyBlockedPassthroughCommand('/compact', APP_ID, cliId)).toEqual({
+        kind: 'disabled_by_bot',
+        cmd: '/compact',
+        cliId,
+      });
+      // Adapter-specific modal exclusions stay suppressed for no-raw CLIs.
+      expect(classifyBlockedPassthroughCommand('/usage', APP_ID, cliId)).toBeUndefined();
+
+      // Real delivery seam — the exact function the compact card dep wraps
+      // (daemon.ts deliverPassthroughCommand → deliverPassthroughToExistingSession).
+      const ds = liveSession(cliId);
+      const accepted = deliverPassthrough(ds, '/compact', '/compact', 'om_root', APP_ID, {
+        messageId: `om_${cliId}_compact_disabled`,
+        replyRootId: 'om_root',
+        senderOpenId: 'ou_owner',
+        senderIsBot: false,
+        substitute: false,
+      });
+      expect(accepted).toBe(false);
+      expect(ds.worker!.send).not.toHaveBeenCalled();
+      await vi.waitFor(() => expect(replySpy).toHaveBeenCalledTimes(1));
+      const sentContent = String((replySpy.mock.calls[0] as any[])[0]?.data?.content ?? '');
+      expect(sentContent).toContain('disabledPassthroughCommands');
+    },
+  );
+
+  it('suppresses adapter modal rules for CLIs with no raw passthrough surface such as riff or codex-app', () => {
+    setupBot({ cliId: 'antigravity' });
     for (const cliId of ['codex-app', 'riff', 'mira', 'mir', 'dsh', 'ebsd', 'minimax', 'atomcode']) {
       expect(resolvePassthroughCommands(APP_ID, cliId).size).toBe(0);
+      // With no bot blacklist configured, adapter-specific exclusion / bare-arg
+      // rules stay suppressed on framed/structured runners.
       expect(classifyBlockedPassthroughCommand('/usage', APP_ID, cliId)).toBeUndefined();
       expect(classifyPassthroughRequiresArgs('/model', '/model', APP_ID, cliId)).toBeUndefined();
+    }
+  });
+
+  it('enforces an explicit bot blacklist on no-raw CLIs before the no-raw early return', () => {
+    setupBot({ cliId: 'antigravity', disabledPassthroughCommands: ['/usage'] });
+    // R5 ordering fix: the explicit deny wins for every CLI reaching the seam,
+    // including runner-only CLIs and the compact-capable MiniMax/AtomCode.
+    for (const cliId of ['codex-app', 'riff', 'mira', 'mir', 'dsh', 'ebsd', 'minimax', 'atomcode']) {
+      expect(classifyBlockedPassthroughCommand('/usage', APP_ID, cliId)).toMatchObject({
+        kind: 'disabled_by_bot',
+        cmd: '/usage',
+        cliId,
+      });
     }
   });
 });

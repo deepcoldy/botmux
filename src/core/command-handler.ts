@@ -509,12 +509,19 @@ export function classifyBlockedPassthroughCommand(
   transport?: 'terminal' | 'acp',
 ): Extract<PassthroughBlockDecision, { kind: 'disabled_by_bot' | 'excluded_by_adapter' }> | undefined {
   const effectiveCliId = resolveEffectiveCliId(larkAppId, cliIdOverride);
-  if (cliHasNoRawPassthroughSurface(effectiveCliId)) return undefined;
   const normalized = normalizeCommandToken(cmd);
   if (!normalized) return undefined;
+  // Explicit bot blacklist is deny-wins on EVERY CLI that can reach the
+  // delivery seam — including MiniMax/AtomCode, which are in the no-raw set
+  // but support the narrow /compact card action through this seam
+  // (cliSupportsCompactAction). The no-raw early return below only suppresses
+  // the adapter-specific modal exclusions / bare-args rules, which are
+  // meaningless for framed/structured runners; it must not exempt an explicit
+  // bot disable.
   if (resolveBotDisabledPassthroughCommands(larkAppId).has(normalized)) {
     return { kind: 'disabled_by_bot', cmd: normalized, cliId: effectiveCliId };
   }
+  if (cliHasNoRawPassthroughSurface(effectiveCliId)) return undefined;
   if (
     effectiveCliId
     && resolveAdapterExcludedPassthroughCommands(larkAppId, effectiveCliId, transport).includes(normalized)
