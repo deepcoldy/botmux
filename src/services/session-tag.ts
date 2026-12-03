@@ -381,11 +381,12 @@ async function settleSubmit(job: SubmitJob, outcome: 'ok' | 'failed' | 'supersed
   const session = job.env.resolve(job.sessionId);
   const state = session?.sessionTag;
   if (!session || !state || state.seq < job.seq) return;
-  const cardGenerationChanged = state.nonce !== job.nonce;
-  // A resend rotates only the visible card. A successful provider response still
-  // proves delivery of this seq, so record it; never mark an old failure onto a
-  // replacement card and never PATCH its old message id.
-  if (cardGenerationChanged && outcome !== 'ok') return;
+  // nonce rotates only when /tag resend posts a replacement card for the SAME
+  // seq and selection. The settlement below always patches the CURRENT message
+  // id and renders the CURRENT nonce, so a job enqueued under the old card may
+  // still update the replacement card's sync line. What must suppress the patch
+  // is a newer change (state.seq > job.seq): that job's own lane settlement
+  // renders the latest card.
   const next: SessionTagState = { ...state };
   if (outcome === 'ok') {
     next.submittedSeq = Math.max(state.submittedSeq ?? 0, job.seq);
@@ -400,7 +401,7 @@ async function settleSubmit(job: SubmitJob, outcome: 'ok' | 'failed' | 'supersed
   } catch (err) {
     logger.warn(`${tag} persist after submit failed: ${err instanceof Error ? err.message : String(err)}`);
   }
-  if (cardGenerationChanged || next.seq !== job.seq || !next.messageId || !session.larkAppId) return;
+  if (next.seq !== job.seq || !next.messageId || !session.larkAppId) return;
   try {
     await job.env.patchCard(session.larkAppId, next.messageId, cardFor(session, next, localeForBot(session.larkAppId)));
   } catch (err) {

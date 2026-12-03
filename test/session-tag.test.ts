@@ -1239,6 +1239,63 @@ describe('sessionTag adversarial timing regressions', () => {
     expect(session.sessionTag).toMatchObject({ seq: 1, submittedSeq: 1, messageId: 'om_new' });
   });
 
+  // R1 回归：resend 轮换 nonce 时旧代际提交仍在途；它结算成功后必须把「已同步」
+  // 刷到替换卡（当前 messageId），否则新卡会永久停在「同步中」。
+  it('patches the replacement card to the terminal sync state when the old-generation submit settles after resend', async () => {
+    const session = baseSession({ sessionTag: stateFor() });
+    const pending = deferred<{ ok: boolean }>();
+    const run = vi.fn(() => pending.promise);
+    const patchCard = vi.fn(async () => {});
+    const persist = vi.fn();
+    click(session, 'recA', { run, persist, submitEnv: { sleep: async () => {}, patchCard } });
+    await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
+    const oldNonce = session.sessionTag!.nonce;
+
+    const ds = { session, scope: 'thread' as const, chatId: 'oc_chat', larkAppId: 'app_1' } as SessionTagSpawnTarget;
+    const resent = await resendSessionTagCard(ds, { sessionReply: async () => 'om_new' }, {
+      persist, submitEnv: { patchCard },
+    });
+    expect(resent.ok).toBe(true);
+    expect(session.sessionTag!.nonce).not.toBe(oldNonce);
+
+    pending.resolve({ ok: true });
+    await tick();
+
+    const newCardPatches = patchCard.mock.calls
+      .filter(call => call[1] === 'om_new')
+      .map(call => String(call[2]));
+    expect(newCardPatches.length).toBeGreaterThanOrEqual(2);
+    expect(newCardPatches.at(-1)).toContain('已同步');
+    expect(session.sessionTag).toMatchObject({ seq: 1, submittedSeq: 1, messageId: 'om_new' });
+  });
+
+  it('records a failed old-generation submit onto the replacement card after resend', async () => {
+    const session = baseSession({ sessionTag: stateFor() });
+    const run = vi.fn(async () => ({ ok: false, error: 'exit 1' }));
+    const patchCard = vi.fn(async () => {});
+    const persist = vi.fn();
+    click(session, 'recA', {
+      run, persist,
+      submitEnv: { sleep: async () => {}, patchCard },
+    });
+    await tick();
+    // 第一次点击的提交重试用尽（3 次），此时还没有 resend。
+    expect(run).toHaveBeenCalledTimes(SESSION_TAG_SUBMIT_ATTEMPTS);
+    expect(session.sessionTag).toMatchObject({ seq: 1, failedSeq: 1 });
+
+    // 用户在失败后 /tag resend：轮换卡片，seq 与选择不变。
+    const ds = { session, scope: 'thread' as const, chatId: 'oc_chat', larkAppId: 'app_1' } as SessionTagSpawnTarget;
+    const patchBefore = patchCard.mock.calls.length;
+    const resent = await resendSessionTagCard(ds, { sessionReply: async () => 'om_new2' }, {
+      persist, submitEnv: { patchCard },
+    });
+    expect(resent.ok).toBe(true);
+    // resend 自身的收尾补丁渲染当前 failed 状态（同步失败）。
+    const resendPatch = String(patchCard.mock.calls.at(-1)![2]);
+    expect(resendPatch).toContain('同步失败');
+    expect(patchCard.mock.calls.length).toBeGreaterThan(patchBefore);
+  });
+
   it('does not call the provider when the durable selection write fails', () => {
     const session = baseSession({ sessionTag: stateFor() });
     const previous = session.sessionTag;
