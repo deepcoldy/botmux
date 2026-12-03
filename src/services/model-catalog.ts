@@ -22,12 +22,13 @@ import {
 } from '../setup/cli-selection.js';
 import { createCliAdapterSync, rawCliExecutable, resolveCommand } from '../adapters/cli/registry.js';
 import { CLI_MODEL_CHOICES } from '../adapters/cli/model-choices.js';
-import type { DebugModelCapabilities } from '../adapters/cli/model-catalog-json.js';
+import { parseDebugModelCapabilitiesJson, type DebugModelCapabilities } from '../adapters/cli/model-catalog-json.js';
 import type { CliAdapter, CliId, CliModelDetectionOptions } from '../adapters/cli/types.js';
 import { detectAidenCodexModels } from './aiden-model-catalog.js';
+import { atomcodeConfigIdentity } from './atomcode-models.js';
 import { codexConfigIdentity } from './codex-service-tier-catalog.js';
 import { createHash } from 'node:crypto';
-import { realpathSync, statSync } from 'node:fs';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
 import {
   catalogReasoningEffortsForModel,
   isCodexReasoningCliId,
@@ -71,6 +72,8 @@ export interface DetectModelsOptions {
   readonly isolatedProbeEnv?: boolean;
   /** Trusted executable selected from the target Bot's persisted native runtime. */
   readonly runtimeExecutable?: string;
+  /** Return static or deployment-provided metadata without invoking a host CLI. */
+  readonly skipRuntimeProbe?: boolean;
   /** Command resolver injection for deterministic cache-identity tests. */
   readonly resolveExecutable?: (command: string) => string | Promise<string>;
 }
@@ -186,7 +189,15 @@ async function detectModelCatalogWith(
       : '';
     const executable = opts?.runtimeExecutable ?? rawCliExecutable(opt.cliId);
     const isolated = opts?.isolatedProbeEnv === true;
-    const operationKey = `operation:${opt.key}\0${opts?.runtimeContext ?? ''}\0${envKey}\0${opt.key === 'aiden-x-codex' ? 'aiden' : executable ?? ''}${isolated ? '\0isolated' : ''}`;
+    const readConfigIdentity = (): string => (
+      isCodexReasoningCliId(opt.cliId)
+        ? codexConfigIdentity(probeEnv ?? process.env)
+        : opt.cliId === 'atomcode'
+          ? atomcodeConfigIdentity(probeEnv ?? process.env)
+          : ''
+    );
+    const configIdentity = readConfigIdentity();
+    const operationKey = `operation:${opt.key}\0${opts?.runtimeContext ?? ''}\0${envKey}\0${opt.key === 'aiden-x-codex' ? 'aiden' : executable ?? ''}\0${configIdentity}${isolated ? '\0isolated' : ''}`;
     const pendingOperation = inFlight.get(operationKey);
     if (pendingOperation) return pendingOperation;
 
@@ -210,8 +221,6 @@ async function detectModelCatalogWith(
               executable,
               opts?.resolveExecutable ?? resolveCommand,
             );
-        // Codex reads its catalogue under CODEX_HOME/config.toml; key on it too.
-        const configIdentity = isCodexReasoningCliId(opt.cliId) ? codexConfigIdentity(probeEnv ?? process.env) : '';
         const cacheKey = `${opt.key}\0${opts?.runtimeContext ?? ''}\0${envKey}\0${runtimeIdentity}\0${configIdentity}${isolated ? '\0isolated' : ''}`;
         const cached = cache.get(cacheKey);
         if (cached && now() - cached.at < MODEL_DETECT_TTL_MS) {
@@ -255,7 +264,11 @@ async function detectModelCatalogWith(
                 ? { modelCapabilities: capabilities }
                 : {}),
             };
-            cache.set(cacheKey, { at: now(), ...detected });
+            // Only cache when config.toml did not rotate mid-probe, preventing
+            // a newer read from being stored under an older configIdentity key.
+            if (!configIdentity || readConfigIdentity() === configIdentity) {
+              cache.set(cacheKey, { at: now(), ...detected });
+            }
             return detected;
           } catch {
             return null;
@@ -351,7 +364,34 @@ export interface ModelChoicesResponse {
   readonly detectedAt: number;
   readonly modelCapabilities?: readonly DebugModelCapabilities[];
   readonly reasoningEffortsByModel?: Readonly<Record<string, readonly string[]>>;
+  /** Per-model backend variants and supported reasoning efforts from a Remote Runner catalog. */
+  readonly backendVariantsByModel?: Readonly<Record<string, {
+    readonly standard?: readonly string[];
+    readonly max?: readonly string[];
+  }>>;
+  /** Whether model capabilities came from a confirmed runtime launcher probe (#4033). */
   readonly capabilityStatus?: 'confirmed' | 'unconfirmed';
+}
+
+/**
+ * Deployment-provided model catalog for Remote Runner bots. Because the remote
+ * CLI runs outside this host, deployments may mount a JSON catalog matching the
+ * `debug models` schema and point this env variable at it. Missing or malformed
+ * files fail soft to null.
+ */
+export const REMOTE_RUNNER_MODEL_CATALOG_ENV = 'BOTMUX_REMOTE_RUNNER_MODEL_CATALOG';
+
+export function readRemoteRunnerModelCatalog(
+  env: NodeJS.ProcessEnv = process.env,
+): readonly DebugModelCapabilities[] | null {
+  const path = env[REMOTE_RUNNER_MODEL_CATALOG_ENV]?.trim();
+  if (!path) return null;
+  try {
+    const capabilities = parseDebugModelCapabilitiesJson(readFileSync(path, 'utf8'));
+    return capabilities.length > 0 ? capabilities : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function buildModelChoicesResponse(
@@ -359,10 +399,16 @@ export async function buildModelChoicesResponse(
   opts?: DetectModelsOptions,
 ): Promise<ModelChoicesResponse> {
   const now = opts?.now ?? (() => Date.now());
+  // #4033: a custom local launcher's runtime catalogue must not be substituted
+  // by native static guesses. PR #4050's Remote Runner catalog branch below
+  // takes precedence for remote-runner selections.
   const staticChoices = opts?.requireRuntimeCatalog ? [] : staticModelChoices(key);
-  const live = await detectModelCatalogWith(key, opts, singletonCache, singletonInFlight);
-  const { models, source } = mergeModelChoices(staticChoices, live?.models ?? null);
   const selectedCliId = lookupCliSelection(key)?.cliId;
+  const remoteCatalog = selectedCliId === 'remote-runner' ? readRemoteRunnerModelCatalog() : null;
+  const live = remoteCatalog
+    ? { models: remoteCatalog.map(entry => entry.slug), modelCapabilities: remoteCatalog }
+    : opts?.skipRuntimeProbe ? null : await detectModelCatalogWith(key, opts, singletonCache, singletonInFlight);
+  const { models, source } = mergeModelChoices(staticChoices, live?.models ?? null);
   const reasoningEffortsByModel = Object.fromEntries(
     (live?.modelCapabilities ?? [])
       .map(entry => {
@@ -375,6 +421,10 @@ export async function buildModelChoicesResponse(
         }
         const detected = (entry.reasoningEfforts ?? []).filter(isCodexReasoningEffort);
         const enforced = reasoningEffortsForCliModel(selectedCliId, entry.slug);
+        if (remoteCatalog) {
+          const allowed = detected.filter(effort => enforced.includes(effort));
+          return allowed.length > 0 ? [entry.slug, allowed] as const : null;
+        }
         return detected.length > 0
           && detected.length === enforced.length
           && detected.every((effort, index) => effort === enforced[index])
@@ -385,13 +435,30 @@ export async function buildModelChoicesResponse(
   );
   const browserCapabilities = live?.modelCapabilities?.map(entry => ({
     slug: entry.slug,
+    ...(entry.displayName ? { displayName: entry.displayName } : {}),
+    ...(entry.aliases?.length ? { aliases: entry.aliases } : {}),
+    ...(entry.nameAliasesComplete === false ? { nameAliasesComplete: false } : {}),
     serviceTiers: entry.serviceTiers,
     ...(selectedCliId === 'traex' ? {
       ...(entry.reasoningEfforts ? { reasoningEfforts: entry.reasoningEfforts } : {}),
       ...(entry.contextWindow ? { contextWindow: entry.contextWindow } : {}),
       ...(entry.contextVariants ? { contextVariants: entry.contextVariants } : {}),
+    } : selectedCliId === 'atomcode' ? {
+      ...(entry.reasoningEfforts ? { reasoningEfforts: entry.reasoningEfforts } : {}),
+      ...(entry.contextWindow ? { contextWindow: entry.contextWindow } : {}),
     } : {}),
   }));
+  const backendVariantsByModel = remoteCatalog
+    ? Object.fromEntries(remoteCatalog.flatMap(entry => {
+      if (!entry.backendVariants) return [];
+      const allowed = reasoningEffortsForCliModel(selectedCliId, entry.slug);
+      const efforts = (levels: readonly string[]) => levels.filter(level => (allowed as readonly string[]).includes(level));
+      return [[entry.slug, {
+        ...(entry.backendVariants.standard ? { standard: efforts(entry.backendVariants.standard.reasoningEfforts) } : {}),
+        ...(entry.backendVariants.max ? { max: efforts(entry.backendVariants.max.reasoningEfforts) } : {}),
+      }]];
+    }))
+    : {};
   return {
     models,
     source,
@@ -399,5 +466,6 @@ export async function buildModelChoicesResponse(
     ...(opts?.requireRuntimeCatalog ? { capabilityStatus: live?.modelCapabilities?.length ? 'confirmed' as const : 'unconfirmed' as const } : {}),
     ...(browserCapabilities && browserCapabilities.length > 0 ? { modelCapabilities: browserCapabilities } : {}),
     ...(Object.keys(reasoningEffortsByModel).length > 0 ? { reasoningEffortsByModel } : {}),
+    ...(Object.keys(backendVariantsByModel).length > 0 ? { backendVariantsByModel } : {}),
   };
 }

@@ -1,3 +1,6 @@
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { resolveBytedcliAuthority, type BytedcliAuthorityDependencies } from '../src/core/bytedcli-broker-authority.js';
 import { parseBytedcliOperation } from '../src/core/bytedcli-operation-policy.js';
@@ -24,6 +27,30 @@ const read=parseBytedcliOperation(['codebase','repo','list']);
 const write=parseBytedcliOperation(['codebase','mr','create','--repo','ns/repo','--head','feature','--base','master','--title','demo']);
 const resolve=(f:ReturnType<typeof setup>,op=read)=>resolveBytedcliAuthority(f.deps,'s-authority',{pid:process.pid,procStart:readProcessStartIdentity(process.pid)!},op);
 describe('frozen peer business authority',()=>{
+  it('refuses machine reads and stored actor writes for a request-scoped webhook before any credential lookup', async () => {
+    const f = setup();
+    const procRoot = mkdtempSync(join(tmpdir(), 'broker-webhook-proc-'));
+    try {
+      const pid = process.pid;
+      const procStart = '100';
+      mkdirSync(join(procRoot, String(pid)));
+      const stat = ['S', '1', ...Array(17).fill('0'), procStart].join(' ');
+      writeFileSync(join(procRoot, String(pid), 'stat'), `${pid} (cli) ${stat}\n`);
+      f.ds.localProcessAttestation.cliProcStart = procStart;
+      f.ds.managedTurnOrigin.preexistingProcessIdentities = [`${pid}:${procStart}`];
+      const authorize = (op: typeof read) => resolveBytedcliAuthority({ ...f.deps, procRoot }, 's-authority', { pid, procStart }, op);
+      expect((await authorize(read)).ok).toBe(true);
+      for (const key of ['turnId', 'identityTurnId']) {
+        const original = f.ds.managedTurnOrigin[key];
+        f.ds.managedTurnOrigin[key] = 'trg_runas_webhook_first';
+        for (const op of [read, write]) {
+          expect(await authorize(op)).toMatchObject({ ok: false, errorCode: 'permission_denied' });
+        }
+        f.ds.managedTurnOrigin[key] = original;
+      }
+      expect(f.identities()).toBe(0);
+    } finally { rmSync(procRoot, { recursive: true, force: true }); }
+  });
   it('freezes the administrator Git host and fences missing or changed host configuration', async () => {
     const f=setup(), push=parseBytedcliOperation(['botmux-git','push','--repo','ecom/mix','--branch','topic/test','--commit','a'.repeat(40)]);
     expect(await resolve(f,push)).toMatchObject({ok:false,errorCode:'git_host_required'});

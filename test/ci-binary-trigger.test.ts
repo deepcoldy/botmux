@@ -9,15 +9,26 @@ import {
   BUN_FULL_TRIGGER_RULES,
   BUN_RUNTIME_CANARY_TESTS,
   DOCS_CONSISTENCY_TESTS,
+  VITEST_CORE_CANARY_TESTS,
+  VITEST_FULL_TRIGGER_RULES,
+  VITEST_MAX_TARGETED_CHANGED_FILES,
+  VITEST_MAX_TARGETED_TESTS,
+  buildReverseDependencyGraph,
   classifyBunTestMode,
   classifyChangedFiles,
   classifyDocsOnlyFiles,
+  classifyVitestTestMode,
   decideCiGates,
+  extractModuleDependencies,
   isDocsOnlyPath,
   isUnitTestFilePath,
+  isVitestTargetedAllowedPath,
   matchBinaryTriggerPath,
   matchBunFullTriggerPath,
+  matchVitestFullTriggerPath,
+  resolveAffectedUnitTests,
   resolvePullRequestChangedFiles,
+  stripJsComments,
 } from '../scripts/ci-binary-trigger.mjs';
 import { evaluateExpression, format, isTruthy } from './helpers/github-expression.js';
 import { spawnSyncTsScript } from './helpers/ts-runner.js';
@@ -163,6 +174,9 @@ describe('ci-binary-trigger path classification', () => {
     ['scripts/ci-net-retry.mjs', 'packaging-and-smoke-scripts'],
     ['scripts/ci-binary-trigger.mjs', 'packaging-and-smoke-scripts'],
     ['scripts/sign-macos-cli-binaries.sh', 'packaging-and-smoke-scripts'],
+    ['scripts/release-native-macos-desktop.sh', 'packaging-and-smoke-scripts'],
+    ['scripts/prepare-macos-desktop-binaries.sh', 'packaging-and-smoke-scripts'],
+    ['src/desktop/native/Sources/main.swift', 'packaging-and-smoke-scripts'],
     ['scripts/install-path-entry.mjs', 'packaging-and-smoke-scripts'],
     ['src/standalone-entry.ts', 'standalone-entrypoints'],
     ['src/worker-ipc-preload.ts', 'standalone-entrypoints'],
@@ -170,6 +184,8 @@ describe('ci-binary-trigger path classification', () => {
     ['src/index-supervisor.ts', 'standalone-entrypoints'],
     ['src/index-plugin-supervisor.ts', 'standalone-entrypoints'],
     ['src/services/statusline-command.ts', 'standalone-entrypoints'],
+    ['src/services/session-ready-command.ts', 'standalone-entrypoints'],
+    ['src/core/session-scoped-signal.ts', 'standalone-entrypoints'],
     ['src/core/legacy-pm2-reaper.ts', 'standalone-runtime-and-musl'],
     ['src/core/self-spawn.ts', 'standalone-runtime-and-musl'],
     ['src/core/fleet-supervisor.ts', 'standalone-runtime-and-musl'],
@@ -391,8 +407,15 @@ describe('ci-binary-trigger event and git diff resolution', () => {
     expect(seen).toEqual([]);
   });
 
-  it('writes run_binaries, docs_only, bun_mode, and targeted file list when invoked as a CLI script', () => {
+  it('writes run_binaries, docs_only, bun_mode, vitest_mode, vitest_partition, and partitioned target lists when invoked as a CLI script', () => {
+    // Core PR touching src/worker.ts: Vitest falls back to full allowlist, which MUST
+    // promote bun_mode=full so all 2,900+ non-allowlist tests run with zero gap.
     const repo = setupSyntheticPrRepo({
+      baseFiles: {
+        'src/worker.ts': 'export const v = 1;\n',
+        'test/vitest-only-allowlist.json': '["test/legacy-allowlist.test.ts"]\n',
+        'test/legacy-allowlist.test.ts': 'export {};\n',
+      },
       prCommits: [
         (w) => writeRel(w, 'src/worker.ts', 'export const v = 3;\n'),
         (w) => writeRel(w, 'test/worker-demo.test.ts', 'export {};\n'),
@@ -418,11 +441,98 @@ describe('ci-binary-trigger event and git diff resolution', () => {
       },
     });
     expect(prRun.status, prRun.stderr).toBe(0);
-    expect(readFileSync(prOutput, 'utf8')).toBe('run_binaries=false\ndocs_only=false\nbun_mode=targeted\n');
-    const writtenTargets = readFileSync(prTargets, 'utf8').trim().split('\n');
-    expect(writtenTargets).toContain('test/worker-demo.test.ts');
+    expect(readFileSync(prOutput, 'utf8')).toBe(
+      'run_binaries=false\ndocs_only=false\nbun_mode=full\nvitest_mode=full\nvitest_partition=allowlist\n',
+    );
+    expect(existsSync(prTargets)).toBe(false);
+
+    // Localized PR touching a dashboard component whose dependents span BOTH allowlist and Bun:
+    // Vitest receives ONLY the affected allowlist file; Bun receives the non-allowlist affected
+    // test + runtime canaries (disjoint partition, zero overlap).
+    const localizedRepo = setupSyntheticPrRepo({
+      baseFiles: {
+        'src/dashboard/web/widget.tsx': 'export const Widget = () => "v1";\n',
+        'test/widget-direct.test.ts': "import { Widget } from '../src/dashboard/web/widget.js';\nvoid Widget;\n",
+        'test/widget-allowlist.test.ts': "import { Widget } from '../src/dashboard/web/widget.js';\nvoid Widget;\n",
+        'test/unrelated.test.ts': 'export const ok = true;\n',
+        'test/vitest-only-allowlist.json': '["test/widget-allowlist.test.ts"]\n',
+      },
+      prCommits: [
+        (w) => writeRel(w, 'src/dashboard/web/widget.tsx', 'export const Widget = () => "v2";\n'),
+      ],
+    });
+    const localizedRunner = checkoutDepth(localizedRepo.root, localizedRepo.remote, 'refs/pull/42/merge', 2);
+    symlinkSync(join(ROOT, 'node_modules'), join(localizedRunner, 'node_modules'), 'dir');
+    const localizedOutput = join(localizedRepo.root, 'github-output-local.txt');
+    const localizedVitestTargets = join(localizedRepo.root, 'vitest-targets.txt');
+    const localizedBunTargets = join(localizedRepo.root, 'bun-targets.txt');
+    const localizedRun = spawnSyncTsScript(SCRIPT, [], {
+      cwd: localizedRunner,
+      encoding: 'utf8',
+      env: {
+        ...GIT_ENV,
+        GITHUB_EVENT_NAME: 'pull_request',
+        PR_BASE_REF: 'master',
+        PR_BASE_SHA: localizedRepo.baseSha,
+        PR_HEAD_SHA: localizedRepo.headSha,
+        GITHUB_OUTPUT: localizedOutput,
+        VITEST_TARGET_FILES_OUT: localizedVitestTargets,
+        BUN_TARGET_FILES_OUT: localizedBunTargets,
+      },
+    });
+    expect(localizedRun.status, localizedRun.stderr).toBe(0);
+    expect(readFileSync(localizedOutput, 'utf8')).toBe(
+      'run_binaries=false\ndocs_only=false\nbun_mode=targeted\nvitest_mode=targeted\nvitest_partition=allowlist\n',
+    );
+    expect(readFileSync(localizedVitestTargets, 'utf8').trim().split('\n')).toEqual(['test/widget-allowlist.test.ts']);
+    const writtenBunTargets = readFileSync(localizedBunTargets, 'utf8').trim().split('\n');
+    expect(writtenBunTargets).toContain('test/widget-direct.test.ts');
+    expect(writtenBunTargets).not.toContain('test/widget-allowlist.test.ts');
     for (const canary of BUN_RUNTIME_CANARY_TESTS) {
-      expect(writtenTargets).toContain(canary);
+      expect(writtenBunTargets).toContain(canary);
+    }
+
+    // Localized PR where 0 allowlist files are affected: Vitest fast-passes via targeted-empty
+    // (does not write VITEST_TARGET_FILES_OUT) while Bun runs all affected tests + canaries.
+    const bunOnlyRepo = setupSyntheticPrRepo({
+      baseFiles: {
+        'src/dashboard/web/leaf.tsx': 'export const Leaf = () => "v1";\n',
+        'test/leaf-bun.test.ts': "import { Leaf } from '../src/dashboard/web/leaf.js';\nvoid Leaf;\n",
+        'test/other-allowlist.test.ts': 'export const other = true;\n',
+        'test/vitest-only-allowlist.json': '["test/other-allowlist.test.ts"]\n',
+      },
+      prCommits: [
+        (w) => writeRel(w, 'src/dashboard/web/leaf.tsx', 'export const Leaf = () => "v2";\n'),
+      ],
+    });
+    const bunOnlyRunner = checkoutDepth(bunOnlyRepo.root, bunOnlyRepo.remote, 'refs/pull/42/merge', 2);
+    symlinkSync(join(ROOT, 'node_modules'), join(bunOnlyRunner, 'node_modules'), 'dir');
+    const bunOnlyOutput = join(bunOnlyRepo.root, 'github-output-bunonly.txt');
+    const bunOnlyVitestTargets = join(bunOnlyRepo.root, 'vitest-targets-bunonly.txt');
+    const bunOnlyBunTargets = join(bunOnlyRepo.root, 'bun-targets-bunonly.txt');
+    const bunOnlyRun = spawnSyncTsScript(SCRIPT, [], {
+      cwd: bunOnlyRunner,
+      encoding: 'utf8',
+      env: {
+        ...GIT_ENV,
+        GITHUB_EVENT_NAME: 'pull_request',
+        PR_BASE_REF: 'master',
+        PR_BASE_SHA: bunOnlyRepo.baseSha,
+        PR_HEAD_SHA: bunOnlyRepo.headSha,
+        GITHUB_OUTPUT: bunOnlyOutput,
+        VITEST_TARGET_FILES_OUT: bunOnlyVitestTargets,
+        BUN_TARGET_FILES_OUT: bunOnlyBunTargets,
+      },
+    });
+    expect(bunOnlyRun.status, bunOnlyRun.stderr).toBe(0);
+    expect(readFileSync(bunOnlyOutput, 'utf8')).toBe(
+      'run_binaries=false\ndocs_only=false\nbun_mode=targeted\nvitest_mode=targeted-empty\nvitest_partition=allowlist\n',
+    );
+    expect(existsSync(bunOnlyVitestTargets)).toBe(false);
+    const bunOnlyWritten = readFileSync(bunOnlyBunTargets, 'utf8').trim().split('\n');
+    expect(bunOnlyWritten).toContain('test/leaf-bun.test.ts');
+    for (const canary of BUN_RUNTIME_CANARY_TESTS) {
+      expect(bunOnlyWritten).toContain(canary);
     }
 
     const docsRepo = setupSyntheticPrRepo({
@@ -447,7 +557,9 @@ describe('ci-binary-trigger event and git diff resolution', () => {
       },
     });
     expect(docsRun.status, docsRun.stderr).toBe(0);
-    expect(readFileSync(docsOutput, 'utf8')).toBe('run_binaries=false\ndocs_only=true\nbun_mode=skip\n');
+    expect(readFileSync(docsOutput, 'utf8')).toBe(
+      'run_binaries=false\ndocs_only=true\nbun_mode=skip\nvitest_mode=skip\nvitest_partition=allowlist\n',
+    );
 
     const pushOutput = join(repo.root, 'github-output-push.txt');
     const pushRun = spawnSyncTsScript(SCRIPT, [], {
@@ -460,7 +572,9 @@ describe('ci-binary-trigger event and git diff resolution', () => {
       },
     });
     expect(pushRun.status, pushRun.stderr).toBe(0);
-    expect(readFileSync(pushOutput, 'utf8')).toBe('run_binaries=true\ndocs_only=false\nbun_mode=full\n');
+    expect(readFileSync(pushOutput, 'utf8')).toBe(
+      'run_binaries=true\ndocs_only=false\nbun_mode=full\nvitest_mode=full\nvitest_partition=allowlist\n',
+    );
   });
 });
 
@@ -708,13 +822,14 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
     expect(trustedGateRun).toContain("'HEAD^2^{commit}'");
     expect(trustedGateRun).toContain("'HEAD^3^{commit}'");
     expect(trustedGateRun).toContain('node "$RUNNER_TEMP/ci-binary-trigger-base.mjs"');
-    expect(trustedGateRun).toContain("printf 'run_binaries=true\\ndocs_only=false\\nbun_mode=full\\n'");
-    expect(trustedGateRun).toContain("echo 'docs_only=false'");
-    expect(trustedGateRun).toContain("echo 'bun_mode=full'");
+    expect(trustedGateRun).toContain('emit true false full full allowlist');
+    expect(trustedGateRun).toContain('vitest_partition=allowlist');
+    expect(trustedGateRun).toContain('bun_mode=full');
+    expect(trustedGateRun).toContain('vitest_mode=full');
     expect(trustedGateRun).not.toContain('node scripts/ci-binary-trigger.mjs');
   });
 
-  it('executes the base classifier instead of the PR classifier and fails closed on an unverified merge', () => {
+  it('executes the base classifier instead of the PR classifier, upgrades pre-partition bases, and fails closed on unverified merges', () => {
     const classifier = (label: string, output: string) => [
       "import { appendFileSync } from 'node:fs';",
       `appendFileSync(process.env.GITHUB_OUTPUT, ${JSON.stringify(output)});`,
@@ -722,7 +837,7 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
       '',
     ].join('\n');
     const oldBase = classifier('BASE_WITHOUT_DOCS_OUTPUT', 'run_binaries=false\n');
-    const untrustedHead = classifier('PR_UNTRUSTED_CLASSIFIER', 'run_binaries=false\ndocs_only=true\nbun_mode=skip\n');
+    const untrustedHead = classifier('PR_UNTRUSTED_CLASSIFIER', 'run_binaries=false\ndocs_only=true\nbun_mode=skip\nvitest_mode=targeted\nvitest_partition=allowlist\n');
     const repo = setupSyntheticPrRepo({
       baseFiles: { 'scripts/ci-binary-trigger.mjs': oldBase },
       prCommits: [(work) => {
@@ -747,8 +862,41 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
     });
     expect(stdout).toContain('BASE_WITHOUT_DOCS_OUTPUT');
     expect(stdout).not.toContain('PR_UNTRUSTED_CLASSIFIER');
-    // The base predates docs_only / bun_mode: absence must become explicit full-CI values.
-    expect(readFileSync(output, 'utf8')).toBe('run_binaries=false\ndocs_only=false\nbun_mode=full\n');
+    // The base predates docs_only / bun_mode / vitest_mode / vitest_partition: absence becomes full-CI values.
+    expect(readFileSync(output, 'utf8')).toBe(
+      'run_binaries=false\ndocs_only=false\nbun_mode=full\nvitest_mode=full\nvitest_partition=allowlist\n',
+    );
+
+    // A pre-partition base emitting bun_mode=targeted + vitest_mode=full (or targeted) WITHOUT
+    // vitest_partition=allowlist MUST fail safe to full on BOTH legs so non-allowlist tests are never skipped.
+    const prePartitionBase = classifier(
+      'BASE_PRE_PARTITION',
+      'run_binaries=false\ndocs_only=false\nbun_mode=targeted\nvitest_mode=targeted\n',
+    );
+    const prePartitionRepo = setupSyntheticPrRepo({
+      baseFiles: { 'scripts/ci-binary-trigger.mjs': prePartitionBase },
+      prCommits: [(work) => writeRel(work, 'src/dashboard/web/a.tsx', 'export const a = 1;\n')],
+    });
+    const prePartitionRunner = checkoutDepth(prePartitionRepo.root, prePartitionRepo.remote, 'refs/pull/42/merge', 2);
+    const prePartitionOutput = join(prePartitionRepo.root, 'pre-partition-output.txt');
+    const prePartitionOut = execFileSync('bash', ['-euc', trustedGateRun], {
+      cwd: prePartitionRunner,
+      encoding: 'utf8',
+      env: {
+        ...GIT_ENV,
+        GITHUB_EVENT_NAME: 'pull_request',
+        PR_BASE_REF: 'master',
+        PR_BASE_SHA: prePartitionRepo.baseSha,
+        PR_HEAD_SHA: prePartitionRepo.headSha,
+        GITHUB_OUTPUT: prePartitionOutput,
+        RUNNER_TEMP: makeTempDir('ci-pre-partition-runner-temp-'),
+      },
+    });
+    expect(prePartitionOut).toContain('BASE_PRE_PARTITION');
+    expect(prePartitionOut).toContain('predates vitest_partition=allowlist');
+    expect(readFileSync(prePartitionOutput, 'utf8')).toBe(
+      'run_binaries=false\ndocs_only=false\nbun_mode=full\nvitest_mode=full\nvitest_partition=allowlist\n',
+    );
 
     const fallbackOutput = join(repo.root, 'unverified-gate-output.txt');
     execFileSync('bash', ['-euc', trustedGateRun], {
@@ -764,19 +912,21 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
         RUNNER_TEMP: makeTempDir('ci-unverified-gate-runner-temp-'),
       },
     });
-    expect(readFileSync(fallbackOutput, 'utf8')).toBe('run_binaries=true\ndocs_only=false\nbun_mode=full\n');
+    expect(readFileSync(fallbackOutput, 'utf8')).toBe(
+      'run_binaries=true\ndocs_only=false\nbun_mode=full\nvitest_mode=full\nvitest_partition=allowlist\n',
+    );
   });
 
-  it('allows a trusted base classifier to enable the docs-only fast-path without consulting the PR version', () => {
+  it('allows a trusted base classifier to enable docs-only and split targeted-empty fast-paths without consulting the PR version', () => {
     const trustedBase = [
       "import { appendFileSync } from 'node:fs';",
-      "appendFileSync(process.env.GITHUB_OUTPUT, 'run_binaries=false\\ndocs_only=true\\nbun_mode=skip\\n');",
+      "appendFileSync(process.env.GITHUB_OUTPUT, 'run_binaries=false\\ndocs_only=true\\nbun_mode=skip\\nvitest_mode=skip\\n');",
       "console.log('BASE_WITH_DOCS_OUTPUT');",
       '',
     ].join('\n');
     const untrustedHead = [
       "import { appendFileSync } from 'node:fs';",
-      "appendFileSync(process.env.GITHUB_OUTPUT, 'run_binaries=true\\ndocs_only=false\\nbun_mode=full\\n');",
+      "appendFileSync(process.env.GITHUB_OUTPUT, 'run_binaries=true\\ndocs_only=false\\nbun_mode=full\\nvitest_mode=full\\n');",
       "console.log('PR_UNTRUSTED_CLASSIFIER');",
       '',
     ].join('\n');
@@ -801,7 +951,69 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
     });
     expect(stdout).toContain('BASE_WITH_DOCS_OUTPUT');
     expect(stdout).not.toContain('PR_UNTRUSTED_CLASSIFIER');
-    expect(readFileSync(output, 'utf8')).toBe('run_binaries=false\ndocs_only=true\nbun_mode=skip\n');
+    expect(readFileSync(output, 'utf8')).toBe(
+      'run_binaries=false\ndocs_only=true\nbun_mode=skip\nvitest_mode=skip\nvitest_partition=allowlist\n',
+    );
+
+    const trustedSplitBase = [
+      "import { appendFileSync } from 'node:fs';",
+      "appendFileSync(process.env.GITHUB_OUTPUT, 'run_binaries=false\\ndocs_only=false\\nbun_mode=targeted\\nvitest_mode=targeted-empty\\nvitest_partition=allowlist\\n');",
+      "console.log('BASE_SPLIT_TARGETED_EMPTY');",
+      '',
+    ].join('\n');
+    const splitRepo = setupSyntheticPrRepo({
+      baseFiles: { 'scripts/ci-binary-trigger.mjs': trustedSplitBase },
+      prCommits: [(work) => writeRel(work, 'src/dashboard/web/b.tsx', 'export const b = 1;\n')],
+    });
+    const splitRunner = checkoutDepth(splitRepo.root, splitRepo.remote, 'refs/pull/42/merge', 2);
+    const splitOutput = join(splitRepo.root, 'trusted-split-output.txt');
+    const splitStdout = execFileSync('bash', ['-euc', trustedGateRun], {
+      cwd: splitRunner,
+      encoding: 'utf8',
+      env: {
+        ...GIT_ENV,
+        GITHUB_EVENT_NAME: 'pull_request',
+        PR_BASE_REF: 'master',
+        PR_BASE_SHA: splitRepo.baseSha,
+        PR_HEAD_SHA: splitRepo.headSha,
+        GITHUB_OUTPUT: splitOutput,
+        RUNNER_TEMP: makeTempDir('ci-trusted-split-runner-temp-'),
+      },
+    });
+    expect(splitStdout).toContain('BASE_SPLIT_TARGETED_EMPTY');
+    expect(readFileSync(splitOutput, 'utf8')).toBe(
+      'run_binaries=false\ndocs_only=false\nbun_mode=targeted\nvitest_mode=targeted-empty\nvitest_partition=allowlist\n',
+    );
+
+    // Belt-and-suspenders: even with vitest_partition=allowlist, an invalid non-docs skip
+    // or mismatched vitest_mode=full + bun_mode=targeted must promote BOTH legs to full.
+    const inconsistentBase = [
+      "import { appendFileSync } from 'node:fs';",
+      "appendFileSync(process.env.GITHUB_OUTPUT, 'run_binaries=false\\ndocs_only=false\\nbun_mode=targeted\\nvitest_mode=full\\nvitest_partition=allowlist\\n');",
+      '',
+    ].join('\n');
+    const inconsistentRepo = setupSyntheticPrRepo({
+      baseFiles: { 'scripts/ci-binary-trigger.mjs': inconsistentBase },
+      prCommits: [(work) => writeRel(work, 'src/dashboard/web/c.tsx', 'export const c = 1;\n')],
+    });
+    const inconsistentRunner = checkoutDepth(inconsistentRepo.root, inconsistentRepo.remote, 'refs/pull/42/merge', 2);
+    const inconsistentOutput = join(inconsistentRepo.root, 'inconsistent-output.txt');
+    execFileSync('bash', ['-euc', trustedGateRun], {
+      cwd: inconsistentRunner,
+      encoding: 'utf8',
+      env: {
+        ...GIT_ENV,
+        GITHUB_EVENT_NAME: 'pull_request',
+        PR_BASE_REF: 'master',
+        PR_BASE_SHA: inconsistentRepo.baseSha,
+        PR_HEAD_SHA: inconsistentRepo.headSha,
+        GITHUB_OUTPUT: inconsistentOutput,
+        RUNNER_TEMP: makeTempDir('ci-inconsistent-runner-temp-'),
+      },
+    });
+    expect(readFileSync(inconsistentOutput, 'utf8')).toBe(
+      'run_binaries=false\ndocs_only=false\nbun_mode=full\nvitest_mode=full\nvitest_partition=allowlist\n',
+    );
   });
 
   it('computes run_binaries and docs_only inside build using fetch-depth: 2 and audits domains on docs-only PRs', () => {
@@ -846,46 +1058,101 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
     expect(testCheckout?.with?.['fetch-depth']).toBe(2);
     const testGate = testSteps.find((s) => s.run?.includes('scripts/ci-binary-trigger.mjs'));
     expect(testGate?.id).toBeTruthy();
+    expect(testGate?.env?.VITEST_TARGET_FILES_OUT).toBe('${{ runner.temp }}/vitest-target-files.txt');
 
+    const docsSkipStep = testSteps.find((s) => s.name?.includes('Docs-only fast-path skip'));
+    const targetedSkipStep = testSteps.find((s) => s.name?.includes('Targeted Vitest fast-path skip'));
+    const targetedEmptyStep = testSteps.find((s) => s.name?.includes('Targeted Vitest fast-pass'));
+    const bwrapStep = testSteps.find((s) => s.run?.includes('scripts/ci-enable-bwrap.sh'));
     const setupBun = testSteps.find((s) => s.uses === './.github/actions/setup-bun');
     const bunInstall = testSteps.find((s) => s.run?.includes('bun install --frozen-lockfile'));
     const buildStep = testSteps.find((s) => s.run?.trim() === 'bun run build');
     const docTests = testSteps.find((s) => s.name?.includes('Doc consistency tests'));
+    const targetedTests = testSteps.find((s) => s.run?.includes('scripts/run-vitest-targeted.mjs'));
     const unitShard = testSteps.find((s) => s.run?.includes('--shard='));
+    expect(targetedSkipStep?.run).toContain('[vitest-targeted]');
+    expect(targetedEmptyStep?.run).toContain('0 allowlist files affected');
+    expect(targetedTests?.run).toContain('--files-from "$RUNNER_TEMP/vitest-target-files.txt"');
+    expect(unitShard?.env?.BOTMUX_VITEST_ALLOWLIST_ONLY).toBe('1');
     expect(docTests?.run).toBeTruthy();
     for (const docTest of DOCS_CONSISTENCY_TESTS) {
       expect(docTests!.run).toContain(docTest);
     }
 
-    const testCtx = (docsOnly: string, shard: number) => ({
-      steps: { [testGate!.id!]: { outputs: { docs_only: docsOnly } } },
+    const testCtx = (docsOnly: string, vitestMode: string, shard: number) => ({
+      steps: { [testGate!.id!]: { outputs: { docs_only: docsOnly, vitest_mode: vitestMode } } },
       matrix: { shard },
     });
-    // Shard 1 on docs-only PR: installs deps and runs all doc consistency tests, skips build & full shard.
-    expect(stepRuns(setupBun, testCtx('true', 1))).toBe(true);
-    expect(stepRuns(bunInstall, testCtx('true', 1))).toBe(true);
-    expect(stepRuns(buildStep, testCtx('true', 1))).toBe(false);
-    expect(stepRuns(docTests, testCtx('true', 1))).toBe(true);
-    expect(stepRuns(unitShard, testCtx('true', 1))).toBe(false);
+    // Shard 1 on docs-only PR: installs deps and runs all doc consistency tests, skips build, bwrap & unit shards.
+    expect(stepRuns(docsSkipStep, testCtx('true', 'skip', 1))).toBe(false);
+    expect(stepRuns(targetedSkipStep, testCtx('true', 'skip', 1))).toBe(false);
+    expect(stepRuns(targetedEmptyStep, testCtx('true', 'skip', 1))).toBe(false);
+    expect(stepRuns(bwrapStep, testCtx('true', 'skip', 1))).toBe(false);
+    expect(stepRuns(setupBun, testCtx('true', 'skip', 1))).toBe(true);
+    expect(stepRuns(bunInstall, testCtx('true', 'skip', 1))).toBe(true);
+    expect(stepRuns(buildStep, testCtx('true', 'skip', 1))).toBe(false);
+    expect(stepRuns(docTests, testCtx('true', 'skip', 1))).toBe(true);
+    expect(stepRuns(targetedTests, testCtx('true', 'skip', 1))).toBe(false);
+    expect(stepRuns(unitShard, testCtx('true', 'skip', 1))).toBe(false);
 
-    // Shards 2 & 3 on docs-only PR: skip bun setup/install/build/tests completely.
-    for (const shard of [2, 3]) {
-      expect(stepRuns(setupBun, testCtx('true', shard))).toBe(false);
-      expect(stepRuns(bunInstall, testCtx('true', shard))).toBe(false);
-      expect(stepRuns(buildStep, testCtx('true', shard))).toBe(false);
-      expect(stepRuns(docTests, testCtx('true', shard))).toBe(false);
-      expect(stepRuns(unitShard, testCtx('true', shard))).toBe(false);
-    }
+    // Extra shard on docs-only PR (should matrix ever scale >1): skips bun setup/install/build/tests.
+    expect(stepRuns(docsSkipStep, testCtx('true', 'skip', 2))).toBe(true);
+    expect(stepRuns(targetedSkipStep, testCtx('true', 'skip', 2))).toBe(false);
+    expect(stepRuns(targetedEmptyStep, testCtx('true', 'skip', 2))).toBe(false);
+    expect(stepRuns(bwrapStep, testCtx('true', 'skip', 2))).toBe(false);
+    expect(stepRuns(setupBun, testCtx('true', 'skip', 2))).toBe(false);
+    expect(stepRuns(bunInstall, testCtx('true', 'skip', 2))).toBe(false);
+    expect(stepRuns(buildStep, testCtx('true', 'skip', 2))).toBe(false);
+    expect(stepRuns(docTests, testCtx('true', 'skip', 2))).toBe(false);
+    expect(stepRuns(targetedTests, testCtx('true', 'skip', 2))).toBe(false);
+    expect(stepRuns(unitShard, testCtx('true', 'skip', 2))).toBe(false);
 
-    // Normal PR / master push / fail-open empty output: all 3 shards run full suite.
-    for (const nonDocs of ['false', '']) {
-      for (const shard of [1, 2, 3]) {
-        expect(stepRuns(setupBun, testCtx(nonDocs, shard))).toBe(true);
-        expect(stepRuns(bunInstall, testCtx(nonDocs, shard))).toBe(true);
-        expect(stepRuns(buildStep, testCtx(nonDocs, shard))).toBe(true);
-        expect(stepRuns(docTests, testCtx(nonDocs, shard))).toBe(false);
-        expect(stepRuns(unitShard, testCtx(nonDocs, shard))).toBe(true);
-      }
+    // Targeted Vitest PR (non-empty allowlist intersection): shard 1 runs targeted allowlist tests; shard 2 fast-exits.
+    expect(stepRuns(docsSkipStep, testCtx('false', 'targeted', 1))).toBe(false);
+    expect(stepRuns(targetedSkipStep, testCtx('false', 'targeted', 1))).toBe(false);
+    expect(stepRuns(targetedEmptyStep, testCtx('false', 'targeted', 1))).toBe(false);
+    expect(stepRuns(bwrapStep, testCtx('false', 'targeted', 1))).toBe(true);
+    expect(stepRuns(setupBun, testCtx('false', 'targeted', 1))).toBe(true);
+    expect(stepRuns(bunInstall, testCtx('false', 'targeted', 1))).toBe(true);
+    expect(stepRuns(buildStep, testCtx('false', 'targeted', 1))).toBe(true);
+    expect(stepRuns(docTests, testCtx('false', 'targeted', 1))).toBe(false);
+    expect(stepRuns(targetedTests, testCtx('false', 'targeted', 1))).toBe(true);
+    expect(stepRuns(unitShard, testCtx('false', 'targeted', 1))).toBe(false);
+    expect(stepRuns(docsSkipStep, testCtx('false', 'targeted', 2))).toBe(false);
+    expect(stepRuns(targetedSkipStep, testCtx('false', 'targeted', 2))).toBe(true);
+    expect(stepRuns(targetedEmptyStep, testCtx('false', 'targeted', 2))).toBe(false);
+    expect(stepRuns(bwrapStep, testCtx('false', 'targeted', 2))).toBe(false);
+    expect(stepRuns(setupBun, testCtx('false', 'targeted', 2))).toBe(false);
+    expect(stepRuns(bunInstall, testCtx('false', 'targeted', 2))).toBe(false);
+    expect(stepRuns(buildStep, testCtx('false', 'targeted', 2))).toBe(false);
+    expect(stepRuns(docTests, testCtx('false', 'targeted', 2))).toBe(false);
+    expect(stepRuns(targetedTests, testCtx('false', 'targeted', 2))).toBe(false);
+    expect(stepRuns(unitShard, testCtx('false', 'targeted', 2))).toBe(false);
+
+    // Targeted Vitest fast-pass (0 allowlist files affected): skips bwrap/bun/install/build/tests completely.
+    expect(stepRuns(docsSkipStep, testCtx('false', 'targeted-empty', 1))).toBe(false);
+    expect(stepRuns(targetedSkipStep, testCtx('false', 'targeted-empty', 1))).toBe(false);
+    expect(stepRuns(targetedEmptyStep, testCtx('false', 'targeted-empty', 1))).toBe(true);
+    expect(stepRuns(bwrapStep, testCtx('false', 'targeted-empty', 1))).toBe(false);
+    expect(stepRuns(setupBun, testCtx('false', 'targeted-empty', 1))).toBe(false);
+    expect(stepRuns(bunInstall, testCtx('false', 'targeted-empty', 1))).toBe(false);
+    expect(stepRuns(buildStep, testCtx('false', 'targeted-empty', 1))).toBe(false);
+    expect(stepRuns(docTests, testCtx('false', 'targeted-empty', 1))).toBe(false);
+    expect(stepRuns(targetedTests, testCtx('false', 'targeted-empty', 1))).toBe(false);
+    expect(stepRuns(unitShard, testCtx('false', 'targeted-empty', 1))).toBe(false);
+
+    // Full mode (master push / core PR / missing output / invalid skip without docs_only): runs allowlist shard.
+    for (const [docsOnly, vitestMode] of [['false', 'full'], ['false', ''], ['', ''], ['false', 'skip']] as const) {
+      expect(stepRuns(docsSkipStep, testCtx(docsOnly, vitestMode, 1))).toBe(false);
+      expect(stepRuns(targetedSkipStep, testCtx(docsOnly, vitestMode, 1))).toBe(false);
+      expect(stepRuns(targetedEmptyStep, testCtx(docsOnly, vitestMode, 1))).toBe(false);
+      expect(stepRuns(bwrapStep, testCtx(docsOnly, vitestMode, 1))).toBe(true);
+      expect(stepRuns(setupBun, testCtx(docsOnly, vitestMode, 1))).toBe(true);
+      expect(stepRuns(bunInstall, testCtx(docsOnly, vitestMode, 1))).toBe(true);
+      expect(stepRuns(buildStep, testCtx(docsOnly, vitestMode, 1))).toBe(true);
+      expect(stepRuns(docTests, testCtx(docsOnly, vitestMode, 1))).toBe(false);
+      expect(stepRuns(targetedTests, testCtx(docsOnly, vitestMode, 1))).toBe(false);
+      expect(stepRuns(unitShard, testCtx(docsOnly, vitestMode, 1))).toBe(true);
     }
 
     // Bun shards + aggregator
@@ -980,11 +1247,13 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
     expect(routine.bunTargetFiles).toContain('test/worker-routing.test.ts');
     for (const c of BUN_RUNTIME_CANARY_TESTS) expect(routine.bunTargetFiles).toContain(c);
 
-    // Bun-sensitive or binary-triggering PR -> full
+    // Bun-sensitive, allowlist, or binary-triggering PR -> full
     for (const sensitive of [
       'scripts/run-bun-tests.mjs',
+      'scripts/bun-test-batch.mjs',
       'test/bun-test-shim.ts',
       'test/bun-foo.test.ts',
+      'test/vitest-only-allowlist.json',
       'src/adapters/backend/sandbox.ts',
       'src/core/sandbox-network-policy.ts',
       'src/utils/atomic-write.ts',
@@ -1029,13 +1298,420 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
     },
   );
 
-  it('keeps Ruleset required check names (`build`, `test`) and `bun-test` intact with reduced shard counts', () => {
+  it('keeps Ruleset required check names (`build`, `test`) and `bun-test` intact with single allowlist Vitest shard', () => {
     expect(ci.jobs.build.name ?? 'build').toBe('build');
     expect(ci.jobs['test-ok']?.name).toBe('test');
     expect(ci.jobs['bun-test']?.name ?? 'bun-test').toBe('bun-test');
-    expect(ci.jobs.test.strategy?.matrix?.shard).toEqual([1, 2, 3]);
-    expect(ci.jobs.test['timeout-minutes']).toBeGreaterThanOrEqual(55);
+    expect(ci.jobs.test.strategy?.matrix?.shard).toEqual([1]);
+    expect(ci.jobs.test['timeout-minutes']).toBeGreaterThanOrEqual(30);
     expect(ci.jobs['bun-test-shards'].strategy?.matrix?.shard).toEqual([1, 2]);
     expect(ci.jobs['bun-test-shards']['timeout-minutes']).toBeGreaterThanOrEqual(55);
+  });
+
+  it('runs the standalone partition completeness checker as a required build step (R2 coverage gate)', () => {
+    const buildSteps = (ci.jobs.build as { steps?: Array<{ name?: string; run?: string }> }).steps ?? [];
+    const checkerStep = buildSteps.find((step) => step.run?.includes('scripts/check-vitest-partition.mjs'));
+    expect(checkerStep, 'the build job must run scripts/check-vitest-partition.mjs').toBeTruthy();
+    expect(existsSync(join(ROOT, 'scripts/check-vitest-partition.mjs'))).toBe(true);
+  });
+});
+
+describe('vitest targeted fast-path classification and reverse dependency graph', () => {
+  it('keeps every VITEST_FULL_TRIGGER_RULES exact path and VITEST_CORE_CANARY_TESTS pointing to real files', () => {
+    const exactPaths = VITEST_FULL_TRIGGER_RULES.flatMap((rule) => rule.exact);
+    expect(exactPaths.filter((rel) => !existsSync(join(ROOT, rel)))).toEqual([]);
+    expect(VITEST_CORE_CANARY_TESTS.length).toBeGreaterThanOrEqual(5);
+    expect(VITEST_CORE_CANARY_TESTS.filter((rel) => !existsSync(join(ROOT, rel)))).toEqual([]);
+  });
+
+  it('forces vitest_mode=full for infra, core, backend, binary/bun triggers, unknown dirs, and >20 changed files', () => {
+    for (const fullTrigger of [
+      'package.json',
+      'bun.lock',
+      'vitest.config.ts',
+      'vitest.non-linux-probe.config.ts',
+      'tsconfig.json',
+      'tsconfig.typecheck.json',
+      'scripts/ci-binary-trigger.mjs',
+      'scripts/run-vitest-targeted.mjs',
+      '.github/workflows/ci.yml',
+      'test/setup.ts',
+      'test/unit-setup.ts',
+      'test/unit-global-setup.ts',
+      'test/tmux-fence-setup.ts',
+      'test/helpers/ts-runner.ts',
+      'test/fixtures/send-reply-card-capture.ts',
+      'test/shard-timings.json',
+      'test/vitest-only-allowlist.json',
+      'src/types.ts',
+      'src/types/css.d.ts',
+      'src/config.ts',
+      'src/config/foo.ts',
+      'src/utils/logger.ts',
+      'src/core/worker-pool.ts',
+      'src/adapters/backend/pty-backend.ts',
+      'src/adapters/backend/sandbox.ts',
+      'src/index-daemon.ts',
+      'src/standalone-entry.ts',
+      'src/worker.ts',
+      'src/daemon.ts',
+      'src/im/lark/client.ts',
+    ]) {
+      expect(matchVitestFullTriggerPath(fullTrigger), fullTrigger).toBeTruthy();
+      const res = classifyVitestTestMode([fullTrigger], { cwd: ROOT });
+      expect(res.vitestMode, fullTrigger).toBe('full');
+      expect(res.vitestFallbackReason, fullTrigger).toBe('full-trigger-rule');
+    }
+
+    // Unit tests named test/setup-*.test.ts are regular unit tests, NOT vitest setup infra.
+    expect(matchVitestFullTriggerPath('test/setup-args.test.ts')).toBeNull();
+    expect(isVitestTargetedAllowedPath('test/setup-args.test.ts')).toBe(true);
+
+    // Paths outside the strict local allowlist fail closed to full.
+    for (const disallowed of [
+      'src/i18n/zh.ts',
+      'src/workflows/v3/dag.ts',
+      'src/codex-app-runner.ts',
+      'src/dashboard/web/brand-logo.png',
+      'test/dashboard-card-examples.e2e.ts',
+      'test/e2e-browser/feishu-conversation.e2e.ts',
+      'packages/workflow-core/src/index.ts',
+      '../escape.ts',
+    ]) {
+      expect(isVitestTargetedAllowedPath(disallowed), disallowed).toBe(false);
+      const res = classifyVitestTestMode([disallowed], { cwd: ROOT });
+      expect(res.vitestMode, disallowed).toBe('full');
+    }
+
+    // More than VITEST_MAX_TARGETED_CHANGED_FILES changed files -> fail closed to full.
+    const tmp = makeTempDir('vitest-many-files-');
+    const manyTests = Array.from({ length: VITEST_MAX_TARGETED_CHANGED_FILES + 1 }, (_, i) => {
+      const rel = `test/case-${i}.test.ts`;
+      writeRel(tmp, rel, 'export {};\n');
+      return rel;
+    });
+    const tooMany = classifyVitestTestMode(manyTests, { cwd: tmp, canaries: [] });
+    expect(tooMany.vitestMode).toBe('full');
+    expect(tooMany.vitestFallbackReason).toBe('too-many-changed-files');
+
+    // Empty diff -> full; docsOnly -> skip; master push -> full.
+    expect(classifyVitestTestMode([], { cwd: tmp, canaries: [] }).vitestMode).toBe('full');
+    expect(classifyVitestTestMode(['README.md'], { cwd: tmp, docsOnly: true }).vitestMode).toBe('skip');
+    expect(decideCiGates({ eventName: 'push' }).vitestMode).toBe('full');
+  });
+
+  it('strips comments safely across regex literals with quotes and nested templates', () => {
+    const sample = [
+      "const q = text.replace(/'/g, '');",
+      '/* block comment with import "./fake-block.js" */',
+      '// line comment with vi.mock("../src/dashboard/fake-line.js")',
+      'const tpl = `hello ${a + /* inner */ b} // still inside template`;',
+      "import type { OnlyType } from '../src/dashboard/type-only.js';",
+      "import { type AlsoType } from '../src/dashboard/also-type.js';",
+      "type Inline = import('../src/dashboard/inline-type.js').Shape;",
+      "type Of = typeof import('../src/dashboard/typeof-type.js');",
+      "import { real } from '../src/dashboard/real-import.js';",
+      "vi.mock('../src/dashboard/mocked.js', () => ({}));",
+      "const dyn = await import('../src/dashboard/dynamic.js');",
+    ].join('\n');
+    const cleaned = stripJsComments(sample);
+    expect(cleaned).not.toContain('fake-block');
+    expect(cleaned).not.toContain('fake-line');
+    expect(cleaned).toContain('// still inside template');
+
+    const deps = extractModuleDependencies(sample, { isTest: true });
+    expect(deps.runtimeRelativeSpecs).toEqual([
+      '../src/dashboard/real-import.js',
+      '../src/dashboard/mocked.js',
+      '../src/dashboard/dynamic.js',
+    ]);
+  });
+
+  it('traces direct, transitive, barrel-index, helper, dynamic import(), vi.mock(), new URL(), and template-dir dependents without changing any test file', () => {
+    const root = makeTempDir('vitest-rev-graph-');
+    writeRel(root, 'src/dashboard/web/widget.tsx', 'export const Widget = () => 1;\n');
+    writeRel(root, 'src/dashboard/web/barrel/index.ts', "export * from '../widget.js';\n");
+    writeRel(root, 'src/dashboard/web/consumer.tsx', "import { Widget } from './barrel';\nexport const Consumer = () => Widget();\n");
+    writeRel(root, 'src/dashboard/web/type-user.ts', "import type { Widget } from './widget.js';\nexport type W = typeof Widget;\n");
+    writeRel(root, 'test/helpers/widget-harness.ts', "import { Consumer } from '../../src/dashboard/web/consumer.js';\nexport const runWidget = () => Consumer();\n");
+
+    writeRel(root, 'test/widget-direct.test.ts', "import { Widget } from '../src/dashboard/web/widget.js';\nvoid Widget;\n");
+    writeRel(root, 'test/widget-transitive.test.ts', "import { Consumer } from '../src/dashboard/web/consumer.js';\nvoid Consumer;\n");
+    writeRel(root, 'test/widget-via-helper.test.ts', "import { runWidget } from './helpers/widget-harness.js';\nvoid runWidget;\n");
+    writeRel(root, 'test/widget-dynamic.test.ts', "const load = () => import('../src/dashboard/web/widget.js');\nvoid load;\n");
+    writeRel(root, 'test/widget-mock.test.ts', "const re = /'/g;\nvi.mock('../src/dashboard/web/widget.js', () => ({ Widget: () => 2 }));\nvoid re;\n");
+    writeRel(root, 'test/widget-do-mock.test.ts', "const mod = await vi.importActual<typeof import('../src/dashboard/web/widget.js')>('../src/dashboard/web/widget.js');\nvoid mod;\n");
+    writeRel(root, 'test/widget-url.test.ts', "const p = new URL('../src/dashboard/web/widget.tsx', import.meta.url);\nvoid p;\n");
+    writeRel(root, 'test/widget-dir-template.test.ts', 'const read = (f: string) => new URL(`../src/dashboard/web/${f}`, import.meta.url);\nvoid read;\n');
+    writeRel(root, 'test/widget-spawn-const.test.ts', "const RUNNER = resolve('src/dashboard/web/consumer.tsx');\nspawnTsScript(RUNNER, []);\n");
+    writeRel(root, 'test/widget-text-read-only.test.ts', "const txt = readFileSync(resolve('src/dashboard/web/consumer.tsx'), 'utf8');\nvoid txt;\n");
+    writeRel(root, 'test/widget-type-only.test.ts', "import type { W } from '../src/dashboard/web/type-user.js';\nexport type T = W;\n");
+    writeRel(root, 'test/unrelated.test.ts', 'export const x = 1;\n');
+    writeRel(root, 'test/widget.e2e.ts', "import { Widget } from '../src/dashboard/web/widget.js';\nvoid Widget;\n");
+    writeRel(root, 'test/e2e-browser/widget.test.ts', "import { Widget } from '../../src/dashboard/web/widget.js';\nvoid Widget;\n");
+    writeRel(root, 'test/test-hygiene.test.ts', 'export const canary = true;\n');
+    writeRel(
+      root,
+      'test/vitest-only-allowlist.json',
+      JSON.stringify(['test/widget-do-mock.test.ts', 'test/widget-mock.test.ts']) + '\n',
+    );
+
+    const result = classifyVitestTestMode(['src/dashboard/web/widget.tsx'], {
+      cwd: root,
+      canaries: ['test/test-hygiene.test.ts'],
+    });
+    expect(result.vitestMode).toBe('targeted');
+    expect(result.vitestAffectedTests).toEqual([
+      'test/widget-dir-template.test.ts',
+      'test/widget-direct.test.ts',
+      'test/widget-do-mock.test.ts',
+      'test/widget-dynamic.test.ts',
+      'test/widget-mock.test.ts',
+      'test/widget-spawn-const.test.ts',
+      'test/widget-transitive.test.ts',
+      'test/widget-url.test.ts',
+      'test/widget-via-helper.test.ts',
+    ]);
+    // Vitest receives ONLY the allowlisted subset; Bun receives all remaining affected tests + core canaries.
+    expect(result.vitestTargetFiles).toEqual([
+      'test/widget-do-mock.test.ts',
+      'test/widget-mock.test.ts',
+    ]);
+    expect(result.bunPartitionTests).toEqual([
+      'test/test-hygiene.test.ts',
+      'test/widget-dir-template.test.ts',
+      'test/widget-direct.test.ts',
+      'test/widget-dynamic.test.ts',
+      'test/widget-spawn-const.test.ts',
+      'test/widget-transitive.test.ts',
+      'test/widget-url.test.ts',
+      'test/widget-via-helper.test.ts',
+    ]);
+    const combined = [...result.vitestTargetFiles, ...result.bunPartitionTests];
+    expect(combined).not.toContain('test/unrelated.test.ts');
+    expect(combined).not.toContain('test/widget-text-read-only.test.ts');
+    expect(combined).not.toContain('test/widget.e2e.ts');
+    expect(combined).not.toContain('test/e2e-browser/widget.test.ts');
+    expect(combined).not.toContain('test/widget-type-only.test.ts');
+
+    // When 0 affected tests are in the allowlist, Vitest fast-passes via targeted-empty
+    // while Bun still receives every affected test + canary.
+    const bunOnlyResult = classifyVitestTestMode(['src/dashboard/web/widget.tsx'], {
+      cwd: root,
+      canaries: ['test/test-hygiene.test.ts'],
+      vitestAllowlist: ['test/unrelated.test.ts'],
+    });
+    expect(bunOnlyResult.vitestMode).toBe('targeted-empty');
+    expect(bunOnlyResult.vitestTargetFiles).toEqual([]);
+    expect(bunOnlyResult.bunPartitionTests).toHaveLength(10);
+  });
+
+  it('links non-import entry references (runRepoSnippet/resolve literals) as runtime edges so upstream changes reach boundary tests', () => {
+    // R2 回归（PR #4266 review 6136660082）：真实红链
+    // src/im/wecom/protocol/identity-challenge.ts -> src/cli/wecom/identify.ts
+    // -> test/wecom-identify-entry.test.ts（经 runRepoSnippet 子进程执行，
+    // 入口路径是 resolve('src/cli/wecom/identify.ts') 字面量，不是 import）。
+    // 旧实现把这类非 readFile 字面量放进 directAssetReaders，而该表只对改动
+    // 根文件播种、不参与 BFS 传递，导致上游依赖改动时漏掉唯一守边界的测试。
+    const root = makeTempDir('vitest-entry-edge-');
+    writeRel(root, 'src/im/wecom/protocol/identity-challenge.ts', 'export const runIdentityChallenge = () => 1;\n');
+    writeRel(root, 'src/cli/wecom/identify.ts', [
+      "import { runIdentityChallenge } from '../../im/wecom/protocol/identity-challenge.js';",
+      'export const runWecomIdentifyCommand = () => runIdentityChallenge();',
+      '',
+    ].join('\n'));
+    // 非 import 的子进程/片段入口引用：分类器只做文本扫描，夹具内容无需可编译。
+    writeRel(root, 'test/wecom-identify-entry.test.ts', [
+      "import { runRepoSnippet } from './helpers/resolved-modules.js';",
+      "const entry = resolve('src/cli/wecom/identify.ts');",
+      'await runRepoSnippet("import(" + JSON.stringify(entry) + ")", home);',
+      '',
+    ].join('\n'));
+    // 纯 readFileSync 文本读取入口源码的测试：保持 direct-only，传递链上不纳入。
+    writeRel(root, 'test/entry-source-text.test.ts', [
+      "import { readFileSync } from 'node:fs';",
+      "const source = readFileSync('src/cli/wecom/identify.ts', 'utf8');",
+      'void source;',
+      '',
+    ].join('\n'));
+    writeRel(root, 'test/vitest-only-allowlist.json', '["test/wecom-identify-entry.test.ts"]\n');
+
+    const graph = buildReverseDependencyGraph(root);
+    expect(graph.revRuntime.get('src/cli/wecom/identify.ts')?.has('test/wecom-identify-entry.test.ts')).toBe(true);
+    expect(graph.directAssetReaders.get('src/cli/wecom/identify.ts')?.has('test/entry-source-text.test.ts')).toBe(true);
+
+    const result = classifyVitestTestMode(['src/im/wecom/protocol/identity-challenge.ts'], {
+      cwd: root,
+      canaries: [],
+      graph,
+    });
+    expect(result.vitestMode).toBe('targeted');
+    expect(result.vitestTargetFiles).toContain('test/wecom-identify-entry.test.ts');
+    expect(result.vitestTargetFiles).not.toContain('test/entry-source-text.test.ts');
+
+    // When the boundary test is Bun-compatible (not in allowlist), it routes cleanly to Bun.
+    const bunRoute = classifyVitestTestMode(['src/im/wecom/protocol/identity-challenge.ts'], {
+      cwd: root,
+      canaries: [],
+      graph,
+      vitestAllowlist: [],
+    });
+    expect(bunRoute.vitestMode).toBe('targeted-empty');
+    expect(bunRoute.bunPartitionTests).toContain('test/wecom-identify-entry.test.ts');
+    expect(bunRoute.bunPartitionTests).not.toContain('test/entry-source-text.test.ts');
+  });
+
+  it('keeps `as typeof import` casts in tests as runtime hints for computed dist entries', () => {
+    // R3 回归（PR #4266 review 6137676665）：test/companion-cli-dist.test.ts
+    // 用 pathToFileURL(join(DIST, 'cli', '<x>.js')) 加载编译产物——分段计算
+    // 路径没有完整 src/dist 字面量边——再用 `as typeof import('../src/<x>.js')`
+    // 取源码类型。旧实现把 typeof import 一律当纯类型丢弃，改源码时漏掉编译态
+    // 测试（变异后 companion-cli-dist 3 failed）。纯类型声明仍须排除。
+    const root = makeTempDir('vitest-dist-cast-edge-');
+    writeRel(root, 'src/cli/companion-startup-options.ts', 'export function applyCompanionStartupOptions() { return 1; }\n');
+    writeRel(root, 'test/companion-cli-dist.test.ts', [
+      "import { pathToFileURL } from 'node:url';",
+      "import { join } from 'node:path';",
+      "const DIST = join(process.cwd(), 'dist');",
+      'async function compiledOptions() {',
+      "  return await import(pathToFileURL(join(DIST, 'cli', 'companion-startup-options.js')).href)",
+      "    as typeof import('../src/cli/companion-startup-options.js');",
+      '}',
+      '',
+    ].join('\n'));
+    writeRel(root, 'test/companion-types-only.test.ts', [
+      "type Options = typeof import('../src/cli/companion-startup-options.js');",
+      'export type { Options };',
+      '',
+    ].join('\n'));
+    writeRel(root, 'test/vitest-only-allowlist.json', '[]\n');
+
+    const castDeps = extractModuleDependencies(
+      readFileSync(join(root, 'test/companion-cli-dist.test.ts'), 'utf8'),
+      { isTest: true },
+    );
+    expect(castDeps.runtimeRelativeSpecs).toContain('../src/cli/companion-startup-options.js');
+    const typeOnlyDeps = extractModuleDependencies(
+      readFileSync(join(root, 'test/companion-types-only.test.ts'), 'utf8'),
+      { isTest: true },
+    );
+    expect(typeOnlyDeps.runtimeRelativeSpecs).not.toContain('../src/cli/companion-startup-options.js');
+
+    const graph = buildReverseDependencyGraph(root);
+    expect(graph.revRuntime.get('src/cli/companion-startup-options.ts')?.has('test/companion-cli-dist.test.ts')).toBe(true);
+    expect(graph.revRuntime.get('src/cli/companion-startup-options.ts')?.has('test/companion-types-only.test.ts')).toBeFalsy();
+
+    const result = classifyVitestTestMode(['src/cli/companion-startup-options.ts'], {
+      cwd: root,
+      canaries: [],
+      graph,
+    });
+    expect(result.vitestMode).toBe('targeted-empty');
+    expect(result.bunPartitionTests).toContain('test/companion-cli-dist.test.ts');
+    expect(result.bunPartitionTests).not.toContain('test/companion-types-only.test.ts');
+  });
+
+  it('auto-falls back to full on high fan-out (>120 tests), deleted src/allowlist test, untraceable src, or unreadable allowlist', () => {
+    const root = makeTempDir('vitest-fanout-');
+    writeRel(root, 'src/dashboard/shared-hub.ts', 'export const hub = 1;\n');
+    writeRel(root, 'src/dashboard/orphan.ts', 'export const orphan = 1;\n');
+    for (let i = 0; i < VITEST_MAX_TARGETED_TESTS + 5; i += 1) {
+      writeRel(root, `test/hub-consumer-${i}.test.ts`, "import { hub } from '../src/dashboard/shared-hub.js';\nvoid hub;\n");
+    }
+
+    // Missing allowlist fails closed to full.
+    const missingAllow = classifyVitestTestMode(['src/dashboard/shared-hub.ts'], { cwd: root, canaries: [] });
+    expect(missingAllow.vitestMode).toBe('full');
+    expect(missingAllow.vitestFallbackReason).toBe('allowlist-unreadable');
+
+    // Malformed allowlist fails closed to full.
+    writeRel(root, 'test/vitest-only-allowlist.json', '{ invalid json');
+    const badAllow = classifyVitestTestMode(['src/dashboard/shared-hub.ts'], { cwd: root, canaries: [] });
+    expect(badAllow.vitestMode).toBe('full');
+    expect(badAllow.vitestFallbackReason).toBe('allowlist-unreadable');
+
+    writeRel(root, 'test/vitest-only-allowlist.json', '["test/deleted-allowlist.test.ts"]\n');
+    const deletedAllow = classifyVitestTestMode(['test/deleted-allowlist.test.ts'], { cwd: root, canaries: [] });
+    expect(deletedAllow.vitestMode).toBe('full');
+    expect(deletedAllow.vitestFallbackReason).toBe('deleted-allowlist-test');
+
+    writeRel(root, 'test/vitest-only-allowlist.json', '[]\n');
+    const graph = buildReverseDependencyGraph(root);
+    const fanout = classifyVitestTestMode(['src/dashboard/shared-hub.ts'], { cwd: root, canaries: [], graph });
+    expect(fanout.vitestMode).toBe('full');
+    expect(fanout.vitestFallbackReason).toBe('high-fan-out');
+    expect(fanout.vitestReason).toContain('high fan-out');
+    expect(fanout.vitestAffectedTests.length).toBe(VITEST_MAX_TARGETED_TESTS + 5);
+
+    const untraceable = classifyVitestTestMode(['src/dashboard/orphan.ts'], { cwd: root, canaries: [], graph });
+    expect(untraceable.vitestMode).toBe('full');
+    expect(untraceable.vitestFallbackReason).toBe('untraceable-src');
+
+    const deletedSrc = classifyVitestTestMode(['src/dashboard/deleted-module.ts'], { cwd: root, canaries: [], graph });
+    expect(deletedSrc.vitestMode).toBe('full');
+    expect(deletedSrc.vitestFallbackReason).toBe('missing-or-deleted-src');
+  });
+
+  it('resolves real repository reverse dependencies with disjoint Bun/Vitest allowlist partitioning', () => {
+    const allowlistSet = new Set<string>(
+      JSON.parse(readFileSync(join(ROOT, 'test/vitest-only-allowlist.json'), 'utf8')) as string[],
+    );
+    const graph = buildReverseDependencyGraph(ROOT);
+    const dashRes = classifyVitestTestMode(['src/dashboard/web/bot-defaults-page.tsx'], { cwd: ROOT, graph });
+    expect(dashRes.vitestMode).toBe('targeted');
+    expect(dashRes.vitestTargetFiles.length).toBeGreaterThan(0);
+    // Every Vitest target MUST be in test/vitest-only-allowlist.json; zero Bun-compatible tests duplicated.
+    expect(dashRes.vitestTargetFiles.every((file) => allowlistSet.has(file))).toBe(true);
+    // Every non-allowlist affected test and every core canary MUST land in bunPartitionTests.
+    expect(dashRes.bunPartitionTests.every((file) => !allowlistSet.has(file))).toBe(true);
+    expect(dashRes.bunPartitionTests).toContain('test/dashboard-bot-defaults-cliid.test.ts');
+    expect(dashRes.bunPartitionTests).toContain('test/dashboard-command-palette-index.test.ts');
+    for (const canary of VITEST_CORE_CANARY_TESTS) {
+      expect(dashRes.bunPartitionTests).toContain(canary);
+    }
+    // Disjoint partition check: Vitest ∩ Bun = ∅, Vitest ∪ Bun covers 100% of affected tests.
+    const vitestSet = new Set(dashRes.vitestTargetFiles);
+    expect(dashRes.bunPartitionTests.filter((file) => vitestSet.has(file))).toEqual([]);
+    const union = new Set([...dashRes.vitestTargetFiles, ...dashRes.bunPartitionTests]);
+    for (const affected of dashRes.vitestAffectedTests) {
+      expect(union.has(affected), affected).toBe(true);
+    }
+
+    const hubRes = classifyVitestTestMode(['src/services/session-store.ts'], { cwd: ROOT, graph });
+    expect(hubRes.vitestMode).toBe('full');
+    expect(hubRes.vitestFallbackReason).toBe('high-fan-out');
+    expect(hubRes.vitestAffectedTests.length).toBeGreaterThan(VITEST_MAX_TARGETED_TESTS);
+
+    const trace = resolveAffectedUnitTests(['src/dashboard/web/style.css'], { cwd: ROOT, graph });
+    expect(trace.untraceableSrcFiles).toEqual([]);
+    expect(trace.affectedTests).toContain('test/agent-workbench-style.test.ts');
+    expect(trace.affectedTests).toContain('test/dashboard-dropdown-menu.test.ts');
+
+    // R2 回归（review 6136660082）：真实仓库里非 import 的入口引用必须是运行时
+    // 边；上游依赖改动时，入口边界测试要么在两腿目标清单之一里，要么回退 full。
+    expect(graph.revRuntime.get('src/cli/wecom/identify.ts')?.has('test/wecom-identify-entry.test.ts')).toBe(true);
+    const wecomRes = classifyVitestTestMode(['src/im/wecom/protocol/identity-challenge.ts'], { cwd: ROOT, graph });
+    expect(
+      wecomRes.vitestMode === 'full'
+      || wecomRes.vitestTargetFiles.includes('test/wecom-identify-entry.test.ts')
+      || wecomRes.bunPartitionTests.includes('test/wecom-identify-entry.test.ts'),
+    ).toBe(true);
+    expect(graph.revRuntime.get('src/cli.ts')?.has('test/local-bot-create.test.ts')).toBe(true);
+    const argCliRes = classifyVitestTestMode(['src/cli/arg-utils.ts'], { cwd: ROOT, graph });
+    expect(
+      argCliRes.vitestMode === 'full'
+      || argCliRes.vitestTargetFiles.includes('test/local-bot-create.test.ts')
+      || argCliRes.bunPartitionTests.includes('test/local-bot-create.test.ts'),
+    ).toBe(true);
+
+    // R3 回归（review 6137676665）：computed dist 入口 + `as typeof import`
+    // 类型提示的编译态测试必须与源码改动建边；场景要么在分区清单里要么回退 full。
+    expect(graph.revRuntime.get('src/cli/companion-startup-options.ts')?.has('test/companion-cli-dist.test.ts')).toBe(true);
+    const companionDistRes = classifyVitestTestMode(['src/cli/companion-startup-options.ts'], { cwd: ROOT, graph });
+    expect(
+      companionDistRes.vitestMode === 'full'
+      || companionDistRes.vitestTargetFiles.includes('test/companion-cli-dist.test.ts')
+      || companionDistRes.bunPartitionTests.includes('test/companion-cli-dist.test.ts'),
+    ).toBe(true);
   });
 });

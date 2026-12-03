@@ -242,6 +242,7 @@ type SessionPhase =
 | Codex App 会话内 `/effort <档位>` | 无 raw 透传面，作为普通模型输入 | schema 按 `cliId: codex-app` 登记为只用于已有会话的 daemon 命令，通过原生设置接口更新；其它 CLI 仍透传 | 调整后续轮次推理强度；更新当前轮需显式启用实验特性 `step_model_switching`（默认关闭）；不创建模型轮次，CLI 专属命令不进入全局 daemon 集合 | #1817 |
 | Codex CLI 会话内 `/effort <档位>` | 原样透传，CLI 不识别 `/effort` | schema 匹配 `codex`，操作原生 `/model` 菜单；按新增的原生设置记录确认后保存会话设置 | 仅后续轮次生效；不创建或中断模型轮次，其它 CLI 继续透传 | 本次变更 |
 | Codex CLI/App `/effort <档位> [任务]` | 同行任务被当成档位拒绝，多行任务当讨论文字 | 有效档位后剩余文字为字面任务，支持同行/多行；原生强度确认后走接纳输入流程 | 不创建新会话；失败或会话变代时不投递任务并显示原任务；其它 CLI 解析行为保留 | #2370 后续 |
+| AtomCode 会话内 `/effort <high\|max> [任务]` | schema 的 `/effort` cliId 门控只有 codex-app/codex，atomcode 下不命中 cliCommand，按透传集或未知命令转发；oracle 差分无 atomcode 轴 | schema 把 `atomcode` 加入 `/effort` 的 cliId，路由为 existingOnly daemon 命令；经 ACP `session/set_config_option` 温连接热切、busy 排队、冷态重放，非法档位返回可选 `[high, max]`；飞书原生命令面板 `buildAppSlashCommandCatalog` 按 cliId 选用 AtomCode 专用文案；oracle 差分新增 atomcode 轴并由 INTENTIONAL 登记本变化 | AtomCode ACP 会话需要不重启 CLI、不丢上下文地切换推理强度；AtomCode 仅支持 high/max 两档 | #4273 |
 | 头部 `/repo wt <目标> [分支]` | 拒（`repo_worktree_unsupported`） | 可用 | 直接动因 | PR-1 |
 | `/repo wt` 用法串与帮助行不一致（zh/en） | 两条互相矛盾 | 由 schema 生成一条 | 自相矛盾的东西修好必然改掉一条 | PR-2 |
 | thread 路径 `/card` `/cot` 的前置特判 | 与新话题路径不一致（§3 第 9 层） | 两条路径同一张矩阵 | 收敛；行为上 `/card`/`/cot` 在 thread 里本就不需要会话 | PR-2 |
