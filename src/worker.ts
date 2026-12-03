@@ -12241,6 +12241,24 @@ let codexAppPosixOwnerLeasePromise: Promise<void> | undefined;
 let codexAppControlActiveSocket: Socket | undefined;
 let codexAppInterruptTarget: Extract<WorkerToDaemon, { type: 'codex_app_interrupt_target' }>['target'];
 const codexAppInterruptRequests = new Map<string, { socket: Socket; timer: NodeJS.Timeout }>();
+const atomcodeControlRequests = new Map<string, {
+  kind: 'effort' | 'config';
+  model?: string;
+  effort?: string;
+  timer: NodeJS.Timeout;
+}>();
+
+function failPendingAtomcodeControlRequests(status: 'unavailable' | 'error' = 'unavailable'): void {
+  for (const [requestId, request] of atomcodeControlRequests) {
+    clearTimeout(request.timer);
+    atomcodeControlRequests.delete(requestId);
+    send({
+      type: request.kind === 'effort' ? 'atomcode_effort_result' : 'atomcode_config_result',
+      requestId,
+      status,
+    });
+  }
+}
 
 function clearCodexAppInterruptTarget(): void {
   if (!codexAppInterruptTarget) return;
@@ -12325,6 +12343,7 @@ function stopCodexAppControlChannel(
   clearCodexAppInterruptTarget();
   for (const request of codexAppInterruptRequests.values()) clearTimeout(request.timer);
   codexAppInterruptRequests.clear();
+  failPendingAtomcodeControlRequests('unavailable');
   codexAppRunnerProcessIdentity = undefined;
   clearCodexAppEngineIdentity();
   // Attribution belongs to exactly one worker/control generation.  A fresh or
@@ -30592,6 +30611,35 @@ async function handleTrustedCodexAppMarker(
     });
     return true;
   }
+  if ((kind === 'effort_result' || kind === 'config_result') && lastInitConfig?.cliId === 'atomcode') {
+    if (typeof payload.requestId !== 'string') return false;
+    const expectedKind = kind === 'effort_result' ? 'effort' : 'config';
+    const pending = atomcodeControlRequests.get(payload.requestId);
+    if (!pending || pending.kind !== expectedKind) return false;
+    if (!['applied', 'future_only', 'invalid', 'unavailable', 'error'].includes(String(payload.status))
+      || (payload.reason !== undefined
+        && (payload.status !== 'future_only' || payload.reason !== 'cli_next_turn'))
+      || (payload.choices !== undefined && (!Array.isArray(payload.choices)
+        || payload.choices.length > 256
+        || !payload.choices.every(choice => typeof choice === 'string')))) return false;
+    clearTimeout(pending.timer);
+    atomcodeControlRequests.delete(payload.requestId);
+    if (payload.status === 'applied' || payload.status === 'future_only') {
+      if (pending.model) lastInitConfig.model = pending.model;
+      if (pending.effort && isCodexReasoningEffort(pending.effort)) {
+        lastInitConfig.reasoningEffort = pending.effort;
+      }
+    }
+    const resultFields = {
+      requestId: payload.requestId,
+      status: payload.status as import('./types.js').CodexAppEffortResult['status'],
+      ...(payload.choices ? { choices: payload.choices as string[] } : {}),
+      ...(payload.reason ? { reason: payload.reason as import('./types.js').CodexAppEffortResult['reason'] } : {}),
+    };
+    if (expectedKind === 'effort') send({ type: 'atomcode_effort_result', ...resultFields });
+    else send({ type: 'atomcode_config_result', ...resultFields });
+    return true;
+  }
   if (kind === 'effort_result' && isCodexAppCliId(lastInitConfig?.cliId)) {
     if (typeof payload.requestId !== 'string'
       || !['applied', 'future_only', 'invalid', 'unavailable', 'error'].includes(String(payload.status))
@@ -48726,6 +48774,7 @@ async function restartCliProcess(
   // until killCli/spawnCli would leave a window where an old timer can mutate
   // the next durable attempt while destroySession is still awaiting.
   cliSpawnGeneration += 1;
+  failPendingAtomcodeControlRequests('unavailable');
   // Authorization is always generation-scoped: an unrelated later restart drops it.
   authorizedQueuedActivationReplays.clear();
   if (opts.allowUnconfirmedActivationReplay) authorizeUnconfirmedQueuedActivationReplay();
@@ -55736,6 +55785,51 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       break;
     }
 
+    case 'atomcode_effort':
+    case 'atomcode_config': {
+      const kind = msg.type === 'atomcode_effort' ? 'effort' : 'config';
+      const resultType = kind === 'effort' ? 'atomcode_effort_result' : 'atomcode_config_result';
+      const model = msg.type === 'atomcode_config' && typeof msg.model === 'string' && msg.model.trim()
+        ? msg.model.trim()
+        : undefined;
+      const effort = typeof msg.effort === 'string' && msg.effort.trim()
+        ? msg.effort.trim()
+        : undefined;
+      if (lastInitConfig?.cliId !== 'atomcode' || !backend
+        || isFlushing || commandLineWritesPending > 0 || cliRestartInProgress
+        || lastInitConfig.adoptMode || atomcodeControlRequests.size >= 32
+        || atomcodeControlRequests.has(msg.requestId)
+        || (kind === 'effort' && !effort)
+        || (kind === 'config' && !model && !effort)) {
+        send({ type: resultType, requestId: msg.requestId, status: 'unavailable' });
+        break;
+      }
+      const payload = kind === 'effort'
+        ? { type: 'effort', requestId: msg.requestId, effort }
+        : { type: 'config', requestId: msg.requestId, ...(model ? { model } : {}), ...(effort ? { effort } : {}) };
+      const frame = Buffer.from(JSON.stringify(payload)).toString('base64');
+      const timer = setTimeout(() => {
+        if (atomcodeControlRequests.delete(msg.requestId)) {
+          send({ type: resultType, requestId: msg.requestId, status: 'error' });
+        }
+      }, 15_000);
+      timer.unref?.();
+      atomcodeControlRequests.set(msg.requestId, { kind, model, effort, timer });
+      try {
+        // SessionBackend.write returns `void | boolean` (e.g. ZmxBackend returns undefined on success).
+        if (backend.write(`::botmux-atomcode:${frame}\n`) === false) {
+          clearTimeout(timer);
+          atomcodeControlRequests.delete(msg.requestId);
+          send({ type: resultType, requestId: msg.requestId, status: 'error' });
+        }
+      } catch {
+        clearTimeout(timer);
+        atomcodeControlRequests.delete(msg.requestId);
+        send({ type: resultType, requestId: msg.requestId, status: 'error' });
+      }
+      break;
+    }
+
     case 'terminal_effort_writeback_ack': {
       if (terminalEffortPendingChoice?.nonce === msg.nonce) {
         terminalEffortSavedNonce = msg.nonce;
@@ -57283,6 +57377,8 @@ function dispatchDaemonMessage(raw: unknown, handle: unknown): unknown {
         if (msg.type === 'cancel_queued_turn') send({ type: 'queued_turn_cancel_result', requestId: msg.requestId, turnId: msg.turnId, status: 'restart_required' });
         if (msg.type === 'interrupt_turn') send({ type: 'turn_interrupt_result', requestId: msg.requestId, turnId: msg.turnId, delivered: false, reason: 'stale_turn' });
         if (msg.type === 'codex_app_interrupt') send({ type: 'codex_app_interrupt_result', requestId: msg.requestId, status: 'stale_turn' });
+        if (msg.type === 'atomcode_effort') send({ type: 'atomcode_effort_result', requestId: msg.requestId, status: 'unavailable' });
+        if (msg.type === 'atomcode_config') send({ type: 'atomcode_config_result', requestId: msg.requestId, status: 'unavailable' });
         if (msg.type === 'restart' && msg.attemptId) send({ type: 'restart_result', attemptId: msg.attemptId, status: 'failed', category: 'spawn_failed', untouched: true });
       };
       if (target) workerSessionEventScope.run(target, reject, msg.sessionCommand?.execution, msg.sessionCommand?.operationId);
