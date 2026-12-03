@@ -236,14 +236,14 @@ describe('role injection mode', () => {
       readRoleInjectMode,
       readTeamRoleInjectMode,
       writeRoleDispatchCompletionEnabled,
-      writeTeamRoleInjectMode,
+      updateTeamRole,
       writeRoleInjectMode,
     } = await fresh();
     // bot-level default itself defaults to 'every' (legacy).
     expect(readTeamRoleInjectMode('appB')).toBe('every');
     expect(readRoleInjectMode('appB', 'oc_x')).toBe('every');
     // Opt the whole bot into 'once' → any chat without its own sidecar inherits it.
-    writeTeamRoleInjectMode('appB', 'once');
+    updateTeamRole('appB', { injectMode: 'once' });
     expect(readTeamRoleInjectMode('appB')).toBe('once');
     expect(readRoleInjectMode('appB', 'oc_x')).toBe('once');
     expect(readRoleInjectMode('appB', 'oc_y')).toBe('once');
@@ -254,7 +254,7 @@ describe('role injection mode', () => {
     expect(readRoleInjectMode('appB', 'oc_x')).toBe('every');
     expect(readRoleDispatchCompletionEnabled('appB', 'oc_x')).toBe(true);
     // Clearing the bot default returns unset chats to 'every'.
-    writeTeamRoleInjectMode('appB', 'every');       // removes the meta sidecar
+    updateTeamRole('appB', { injectMode: 'every' });       // removes the meta sidecar
     expect(readRoleInjectMode('appB', 'oc_y')).toBe('every');
   });
 

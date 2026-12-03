@@ -160,6 +160,7 @@ import { settleTurnReplyCards, sweepInterruptedReplyCards } from './core/turn-re
 import { resolveBrowserTargets, detectRunningBrowsers } from './core/browser-restart.js';
 import { countHostOverload } from './im/lark/card-handler.js';
 import { startOncallHandoffRecovery } from './im/lark/oncall-group.js';
+import { startOncallImprovement } from './services/oncall-improvement/runtime.js';
 import { startOwnerGroupFollow } from './services/owner-group-follow-runtime.js';
 import { startMaintenance, stopMaintenance, globalInstallUpdateLockTarget } from './core/maintenance.js';
 import { createBotmuxUpdateNotifier, buildBotmuxUpdateNoticeCard } from './core/botmux-update-notify.js';
@@ -785,7 +786,10 @@ import { SLASH_COMMAND_SHAPE } from './core/passthrough-commands.js';
 import { AutoCompactCoordinator, autoCompactBlockers, isAutoCompactEligible, reconcileAutoCompactAwaySummaryDeferral, supportsNativeAutoCompactRuntime, type AutoCompactEligibilitySnapshot } from './core/auto-compact.js';
 import type { CommandHandlerDeps } from './core/command-handler.js';
 import { findInheritablePeer } from './core/inherit-peer.js';
-import { isCallbackUrl, handleCallbackUrl } from './utils/user-token.js';
+import { isCallbackUrl, handleCallbackUrl, resolveUserToken } from './utils/user-token.js';
+import { resolveBoundLarkUserCredential } from './core/lark-tool-platform-credential.js';
+import { protectedLarkRequestReferences, withProtectedLarkReadContext } from './core/protected-lark-read-context.js';
+import { hasExplicitProtectedResultReadIntent, runWithProtectedResultReadAuthorization } from './services/protected-result-read-authorization.js';
 import { consumeDispatchLaunchQuotaOnce, consumeQuota, consumeCollabAdmissionOnce, getCollabAdmissionReceipt, removeChatGrant, removeGlobalGrant, sweepExpiredGrants } from './services/grant-store.js';
 import { initGrantStateForDaemon } from './services/grant-state-store.js';
 import { abortCharge, commitCharge, beginCharge } from './services/quota-dedup.js';
@@ -1287,7 +1291,7 @@ import { ListenerCircuitBreaker } from './services/listener-circuit-breaker.js';
 import { pruneBotAttachments } from './core/attachment-prune.js';
 import { learnFromMentions, getIdentity, resolveSender, resolveVerifiedUserIdentity, flushIdentityCacheSync, type ResolvedSender } from './im/lark/identity-cache.js';
 import { normalizeActorEmail } from './cli/current-actor.js';
-import { normalizeBrand } from './im/lark/lark-hosts.js';
+import { normalizeBrand, larkHosts } from './im/lark/lark-hosts.js';
 import { buildDocCommentTurnInput, buildDocWatchWarmupTurnInput } from './core/doc-comment-prompt.js';
 import { advanceDocCommentCursor, docCommentRepliesAfterCursor, latestDocCommentPollCursor } from './core/doc-comment-poller.js';
 import { renderBufferedSenderBlock } from './core/session-manager.js';
@@ -1355,6 +1359,10 @@ import { runCompletionProposalContinuation } from './core/completion-proposal-co
 import { renderCompletionProposalCard } from './im/lark/completion-proposal-card.js';
 import { askResponseBody, handleCliResolvedRequest, parseAskBody, registerAskForResponse, verifiedAskMention } from './core/ask-api.js';
 import { captureProtectedToolAuthority, confirmProtectedToolRequest, type ProtectedToolConfirmationRequest } from './services/protected-tool-confirmation.js';
+import { handleProtectedToolObjects, hasExplicitOwnerTransferRequest, type ProtectedToolObjectsRequest } from './services/protected-tool-objects.js';
+import { ensureProtectedObjectReader } from './services/protected-object-reader.js';
+import { deliverProtectedObjectLink } from './services/protected-object-link.js';
+import { ProtectedResultStore } from './services/protected-result-store.js';
 import { PROTECTED_TOOL_CHALLENGE_HEADER, PROTECTED_TOOL_RESPONSE_HEADER, validProtectedToolChallenge, signProtectedToolResponse } from './services/protected-tool-confirmation-auth.js';
 import { CODEX_ASYNC_RESTORE_ASK_ORIGIN, deliverCodexAsyncAnswer, codexAsyncAnswerNeedsRawInput, codexAsyncAskOriginEligible, codexAsyncAnswerSteerTarget, codexAsyncAnswerSteerable } from './services/codex-async-user-input.js';
 import { resolveDocumentAskDelivery } from './core/doc-comment-ask.js';
@@ -3757,6 +3765,7 @@ async function ensureVcMeetingReceiverSession(
     session.sandboxNetworkPolicy = bot.config.sandboxNetworkPolicy ? structuredClone(bot.config.sandboxNetworkPolicy) : undefined;
     session.sandboxWithholdBotSecret = sandboxWithholdsBotSecret(bot.config) ? true : undefined;
     session.protectedResults = bot.config.protectedResults === true ? true : undefined;
+    session.protectedResultTools = bot.config.protectedResultTools ? structuredClone(bot.config.protectedResultTools) : undefined;
     session.backendType = isolation.backendType;
     sessionStore.updateSession(session);
 
@@ -4323,7 +4332,7 @@ async function promoteMaterializedTaskPositionSession(
       // Guards passed — commit the durable/session state first, then move the
       // live registration. reconcileDeferredTopicBinding already set
       // rootMessageId + aliases on the session.
-      scheduler.updateRuntimeTaskState(run.taskId, { rootMessageId }, larkAppId);
+      scheduler.bindRuntimeTaskRootMessageId(run.taskId, rootMessageId, larkAppId, 'task-materialize');
       ds.session.deferredScheduleRun = undefined;
       ds.session.scope = 'thread';
       ds.scope = 'thread';
@@ -11796,6 +11805,9 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
 
 // Host-private helper only. No untrusted-origin aperture and no CLI-supplied
 // principal, destination, approval fact or OAuth credential fallback.
+export function __testOnly_setProtectedToolRouteBootInstance(value?: string): void {
+  selfV3BootInstanceId = value;
+}
 ipcRoute('POST', '/api/protected-tool-confirmation', async (req, res) => {
   if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
   let body: ProtectedToolConfirmationRequest;
@@ -11816,7 +11828,99 @@ ipcRoute('POST', '/api/protected-tool-confirmation', async (req, res) => {
   }
   const { caller, isCurrent } = authority;
   try {
-    const result = await confirmProtectedToolRequest(body, { caller, isCurrent,
+    const objectRequest = body as ProtectedToolObjectsRequest;
+    const result = body.action === 'objects.begin' || body.action === 'objects.ack' || body.action === 'objects.abort'
+      ? await handleProtectedToolObjects(objectRequest, { caller, isCurrent, chatId: ds.chatId,
+        rootMessageId: ds.session.scope === 'thread' ? ds.session.rootMessageId ?? undefined : undefined,
+        origin: new URL(larkHosts(normalizeBrand(getBot(ds.larkAppId).config.brand)).openApi).origin,
+        store: new ProtectedResultStore(config.session.dataDir),
+        deliverLink: async object => deliverProtectedObjectLink({ object, isCurrent,
+          context: { appId: caller.appId, sessionId: caller.sessionId, turnId: caller.turnId, ownerUnionId: caller.unionId,
+            pluginId: 'private-lark-objects', chatId: ds.chatId,
+            ...(ds.session.scope === 'thread' && ds.session.rootMessageId ? { rootMessageId: ds.session.rootMessageId } : {}) },
+          store: new ProtectedResultStore(config.session.dataDir),
+          resolveUrl: async () => {
+            if (!isCurrent()) return undefined;
+            const type = object.kind === 'base' ? 'bitable' : 'docx';
+            const data: { request_docs: Array<{ doc_token: string; doc_type: 'bitable' | 'docx' }>; with_url: boolean } = {
+              request_docs: [{ doc_token: object.id, doc_type: type }], with_url: true,
+            };
+            let response: any;
+            if (objectRequest.resourceIdentity === 'user') {
+              const bot = getBot(ds.larkAppId).config;
+              const credential = await resolveBoundLarkUserCredential({ bot, openId: caller.openId, unionId: caller.unionId,
+                sessionId: caller.sessionId, turnId: caller.turnId, delegated: false,
+                botAppToken: openId => resolveUserToken(bot.larkAppId, bot.larkAppSecret, normalizeBrand(bot.brand), openId) });
+              if (!credential.ok || !isCurrent()) return undefined;
+              const { withUserAccessToken } = await import('@larksuiteoapi/node-sdk');
+              if (!isCurrent()) return undefined;
+              response = await getBotClient(caller.appId).request({ method: 'POST',
+                url: '/open-apis/drive/v1/metas/batch_query', data }, withUserAccessToken(credential.credential));
+            } else {
+              response = await getBotClient(caller.appId).drive.meta.batchQuery({ data });
+            }
+            if (!isCurrent() || response.code !== 0) return undefined;
+            const matches = response.data?.metas?.filter((meta: any) => meta.doc_token === object.id && meta.doc_type === type);
+            return matches?.length === 1 ? matches[0].url : undefined;
+          },
+          send: (card, type, uuid) => replyMessage(caller.appId, caller.turnId, card, type, ds.session.scope === 'thread', uuid,
+            undefined, { beforeWrite: async () => { if (!isCurrent()) throw new Error('protected_result_stale_object_link'); } }),
+        }),
+        ensureCreatorReadable: async object => ensureProtectedObjectReader({ object, caller, isCurrent, getClient: getBotClient,
+          canView: async () => {
+            if (!isCurrent()) return false;
+            const bot = getBot(ds.larkAppId).config;
+            const credential = await resolveBoundLarkUserCredential({ bot, openId: caller.openId, unionId: caller.unionId,
+              sessionId: caller.sessionId, turnId: caller.turnId, delegated: false,
+              botAppToken: openId => resolveUserToken(bot.larkAppId, bot.larkAppSecret, normalizeBrand(bot.brand), openId) });
+            if (!credential.ok || !isCurrent()) return false;
+            const type = object.kind === 'base' ? 'bitable' : 'docx';
+            const response = await fetch(`${larkHosts(normalizeBrand(bot.brand)).openApi}/open-apis/drive/v1/permissions/${encodeURIComponent(object.id)}/members/auth?type=${type}&action=view`, {
+              headers: { authorization: `Bearer ${credential.credential}` }, redirect: 'error', signal: AbortSignal.timeout(10_000),
+            });
+            if (!response.ok || !isCurrent() || Number(response.headers.get('content-length') ?? '0') > 16 * 1024) return false;
+            const result = await response.json();
+            return isCurrent() && result?.code === 0 && result?.data?.auth_result === true;
+          },
+        }),
+        authorizeOwnerTransfer: async () => {
+          if (!isCurrent()) return false;
+          const response = await getBotClient(caller.appId).im.message.get({ path: { message_id: caller.turnId } });
+          const message = response.data?.items?.find(item => item.message_id === caller.turnId);
+          if (!isCurrent() || response.code !== 0 || !message || message.msg_type !== 'text'
+            || message.sender?.sender_type !== 'user' || message.sender.id !== caller.openId || message.chat_id !== ds.chatId) return false;
+          try { return hasExplicitOwnerTransferRequest(JSON.parse(message.body?.content ?? '{}').text); }
+          catch { return false; }
+        },
+        canEdit: async object => {
+          const bot = getBot(ds.larkAppId).config;
+          if (!isCurrent()) return false;
+          const credential = await resolveBoundLarkUserCredential({ bot, openId: caller.openId, unionId: caller.unionId,
+            sessionId: caller.sessionId, turnId: caller.turnId, delegated: false,
+            botAppToken: openId => resolveUserToken(bot.larkAppId, bot.larkAppSecret, normalizeBrand(bot.brand), openId) });
+          if (!credential.ok || !isCurrent()) return false;
+          const type = object.kind === 'base' ? 'bitable' : 'docx';
+          const response = await fetch(`${larkHosts(normalizeBrand(bot.brand)).openApi}/open-apis/drive/v1/permissions/${encodeURIComponent(object.id)}/members/auth?type=${type}&action=edit`, {
+            headers: { authorization: `Bearer ${credential.credential}` }, redirect: 'error', signal: AbortSignal.timeout(10_000),
+          });
+          if (!response.ok || !isCurrent()) return false;
+          const reader = response.body?.getReader();
+          if (!reader) return false;
+          const chunks: Uint8Array[] = [];
+          let bytes = 0;
+          try {
+            while (true) {
+              const part = await reader.read();
+              if (part.done) break;
+              bytes += part.value.byteLength;
+              if (bytes > 16 * 1024 || !isCurrent()) return false;
+              chunks.push(part.value);
+            }
+            const value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            return isCurrent() && value?.code === 0 && value?.data?.auth_result === true;
+          } finally { await reader.cancel().catch(() => {}); }
+        },
+      }) : await confirmProtectedToolRequest(body, { caller, isCurrent,
       ask: (questions, answererOpenId, timeoutMs) => registerAskForResponse({
         larkAppId: caller.appId, sessionId: caller.sessionId, chatId: ds.chatId,
         rootMessageId: ds.session.scope === 'chat' ? null : (ds.session.rootMessageId ?? null),
@@ -23818,6 +23922,8 @@ export const __vcMeetingAgentTest = {
       rootMessageId: ds.session.rootMessageId,
       scope: ds.scope,
       sandbox: ds.session.sandbox,
+      protectedResults: ds.session.protectedResults,
+      protectedResultTools: ds.session.protectedResultTools ? structuredClone(ds.session.protectedResultTools) : undefined,
       backendType: ds.session.backendType,
       vcMeetingReceiver: ds.session.vcMeetingReceiver
         ? structuredClone(ds.session.vcMeetingReceiver)
@@ -27155,7 +27261,7 @@ async function buildIndependentPublicContext(ds: DaemonSession): Promise<string>
   }
 }
 
-function cloneIndependentLaunchPosture(source: Session, child: Session): void {
+export function cloneIndependentLaunchPosture(source: Session, child: Session): void {
   child.cliId = source.cliId;
   child.backendType = source.backendType;
   child.sandbox = source.sandbox;
@@ -27166,6 +27272,7 @@ function cloneIndependentLaunchPosture(source: Session, child: Session): void {
   child.sandboxNetworkPolicy = source.sandboxNetworkPolicy ? structuredClone(source.sandboxNetworkPolicy) : undefined;
   child.sandboxWithholdBotSecret = source.sandboxWithholdBotSecret;
   child.protectedResults = source.protectedResults;
+  child.protectedResultTools = source.protectedResultTools ? structuredClone(source.protectedResultTools) : undefined;
   // 个人助理模式：独立任务仍在同一 chat，归同一个主人（cwd 取自源会话，已是主人的 work/）。
   if (source.assistantOwnerOpenId) child.assistantOwnerOpenId = source.assistantOwnerOpenId;
   child.reasoningEffort = source.reasoningEffort;
@@ -29423,7 +29530,130 @@ async function resolveForwardSeedForTurn(
   };
 }
 
+export async function runProtectedHumanInboundRead<T>(data: any, ctx: RoutingContext, work: () => Promise<T>): Promise<T> {
+  const message = data?.message;
+  const sender = data?.sender;
+  const ungranted = () => runWithProtectedResultReadAuthorization({ appId: ctx.larkAppId, userUnionId: '',
+    sessionId: '', taskId: ctx.messageId, chatId: ctx.chatId }, undefined, work);
+  const key = sessionKey(ctx.runtimeRoutingAnchor ?? ctx.anchor, ctx.larkAppId);
+  const ds = activeSessions.get(key);
+  const bot = getBot(ctx.larkAppId).config;
+  const staged = !ds && bot.protectedResults === true && bot.larkToolBinding !== false
+    && (bot.sandbox === true || bot.sandbox === 'oncall');
+  if ((!ds && !staged) || ds && (ds.session.protectedResults !== true || ds.session.status !== 'active' || ds.chatId !== ctx.chatId)
+    || sender?.sender_type !== 'user' || !/^ou_[A-Za-z0-9_-]{1,200}$/.test(sender?.sender_id?.open_id ?? '')
+    || message?.message_type !== 'text' || message?.message_id !== ctx.messageId
+    || message?.chat_id !== ctx.chatId
+    || ctx.substituteTrigger || ctx.messageListener || ctx.forwardSeedData) return ungranted();
+  let text: unknown;
+  try { text = JSON.parse(message.content).text; } catch { return ungranted(); }
+  if (typeof text !== 'string' || text.length > 64_000 || !hasExplicitProtectedResultReadIntent(text)) return ungranted();
+  const original = Object.freeze({ messageId: message.message_id, senderOpenId: sender.sender_id.open_id,
+    senderType: 'user', chatId: message.chat_id, content: text,
+    ...(message.parent_id ? { parentId: message.parent_id } : {}) });
+  if (!protectedLarkRequestReferences(original).length) return ungranted();
+  const generation = ds?.workerGeneration;
+  const order = ds?.turnOrderSeq;
+  const previousTurn = ds?.currentTurnId;
+  const sourceSender = sender.sender_id.open_id;
+  const sourceUnion = sender.sender_id.union_id;
+  const sourceContent = message.content;
+  const sourceParent = message.parent_id;
+  const sessionId = ds?.session.sessionId ?? `ingress-${ctx.messageId}`;
+  let stagedRevoked = false;
+  const current = () => {
+    if (staged) {
+      const valid = !stagedRevoked && !activeSessions.has(key) && getBot(ctx.larkAppId).config === bot
+    && bot.protectedResults === true && bot.larkToolBinding !== false && (bot.sandbox === true || bot.sandbox === 'oncall')
+    && data.message === message && data.sender === sender && message.message_id === original.messageId
+    && message.chat_id === original.chatId && message.message_type === 'text'
+    && message.content === sourceContent && message.parent_id === sourceParent
+    && ctx.messageId === original.messageId && ctx.chatId === original.chatId && ctx.larkAppId === bot.larkAppId
+    && sender.sender_type === 'user' && sender.sender_id.open_id === sourceSender && sender.sender_id.union_id === sourceUnion
+    && !ctx.substituteTrigger && !ctx.messageListener && !ctx.forwardSeedData;
+      if (!valid) stagedRevoked = true;
+      return valid;
+    }
+    return !!ds && activeSessions.get(key) === ds && ds.session.status === 'active'
+    && ds.session.protectedResults === true && ds.workerGeneration === generation
+    && ds.turnOrderSeq === order && ds.chatId === original.chatId
+    && (ds.currentTurnId === previousTurn || ds.currentTurnId === original.messageId);
+  };
+  noteInboundSenderUnionId(ctx.larkAppId, data);
+  let userUnionId: string | null;
+  try {
+    userUnionId = /^on_[A-Za-z0-9_-]{1,200}$/.test(sender.sender_id.union_id ?? '')
+      ? sender.sender_id.union_id : await resolveUnionIdFromOpenId(ctx.larkAppId, original.senderOpenId);
+  } catch { return ungranted(); }
+  if (!userUnionId || !current()) return ungranted();
+  let credential: Awaited<ReturnType<typeof resolveBoundLarkUserCredential>> | undefined;
+  const api = async (path: string): Promise<any> => {
+    if (!current()) throw new Error('protected_result_stale_read_authority');
+    credential ??= await resolveBoundLarkUserCredential({ bot, openId: original.senderOpenId,
+      unionId: userUnionId, sessionId, turnId: original.messageId, delegated: false,
+      botAppToken: openId => resolveUserToken(bot.larkAppId, bot.larkAppSecret, normalizeBrand(bot.brand), openId),
+    });
+    if (!credential.ok || !current()) throw new Error('protected_result_user_permission_unavailable');
+    const response = await fetch(`${larkHosts(normalizeBrand(bot.brand)).openApi}/open-apis/${path}`, {
+      headers: { authorization: `Bearer ${credential.credential}` }, redirect: 'error', signal: AbortSignal.timeout(10_000),
+    });
+    if (!response.ok || !current() || Number(response.headers.get('content-length') ?? '0') > 1024 * 1024) {
+      throw new Error('protected_result_user_permission_unavailable');
+    }
+    const result = await response.json() as { code?: number; data?: any };
+    if (result.code !== 0 || !current()) throw new Error('protected_result_user_permission_unavailable');
+    return result.data;
+  };
+  const canonicalReadTypes = new Map<string, 'docx' | 'bitable'>();
+  return withProtectedLarkReadContext({
+    binding: { appId: ctx.larkAppId, userUnionId, sessionId,
+      taskId: original.messageId, chatId: original.chatId }, callerOpenId: original.senderOpenId,
+    resolveOriginal: async () => current() ? original : undefined, isCurrent: current,
+    canonicalizeObject: async (object, request) => {
+      if (object.kind !== 'document') return { ...object };
+      const kinds = new Set([...request.content.matchAll(/https:\/\/[A-Za-z0-9.-]+\/(docx|wiki|base)\/([A-Za-z0-9_-]{1,200})(?=[/?#\s"<>]|$)/g)]
+        .filter(match => match[2] === object.id).map(match => match[1]));
+      if (kinds.size !== 1) return undefined;
+      if (!kinds.has('wiki')) {
+        canonicalReadTypes.set(object.id, kinds.has('base') ? 'bitable' : 'docx');
+        return { ...object };
+      }
+      const data = await api(`wiki/v2/spaces/get_node?token=${encodeURIComponent(object.id)}`);
+      if (!current() || !['docx', 'bitable'].includes(data?.node?.obj_type)
+        || typeof data.node.obj_token !== 'string' || !/^[A-Za-z0-9_-]{1,200}$/.test(data.node.obj_token)) return undefined;
+      canonicalReadTypes.set(data.node.obj_token, data.node.obj_type);
+      return { kind: 'document', id: data.node.obj_token };
+    },
+    checkPermission: async object => {
+      try {
+        if (object.kind === 'message') {
+          const result = await api(`im/v1/messages/${encodeURIComponent(object.id)}`);
+          return current() && result?.items?.some((item: any) => item.message_id === object.id
+            && item.chat_id === object.chatId && !item.deleted) === true;
+        }
+        if (object.kind === 'document') {
+          const type = canonicalReadTypes.get(object.id);
+          if (type === 'bitable') {
+            const result = await api(`drive/v1/permissions/${encodeURIComponent(object.id)}/members/auth?type=bitable&action=view`);
+            return current() && result?.auth_result === true;
+          }
+          if (type !== 'docx') return false;
+          const result = await api(`docx/v1/documents/${encodeURIComponent(object.id)}`);
+          return current() && result?.document?.document_id === object.id;
+        }
+        return false;
+      } catch { return false; }
+    },
+    audit: entry => logger.info(`[protected-result-read] ${JSON.stringify({ ...entry, grantedAt: Date.now() })}`),
+    work,
+  });
+}
+
 async function handleNewTopicAdmitted(data: any, ctx: RoutingContext): Promise<void> {
+  return runProtectedHumanInboundRead(data, ctx, () => handleNewTopicAdmittedInner(data, ctx));
+}
+
+async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Promise<void> {
   if (feedbackMaintenanceActive(config.session.dataDir)) throw new Error('feedback_storage_maintenance');
   if (handlePendingForkTopicInput(data, ctx)) return;
   // Before any turn identity is published: the platform credential path keys on
@@ -32243,6 +32473,17 @@ async function handleThreadReply(
 
 
 async function handleThreadReplyAdmitted(
+  data: any,
+  ctx: RoutingContext,
+  prepared?: PreparedThreadReply,
+  replay?: { parsed: LarkMessage; resources: MessageResource[] },
+  effortSessionIsCurrent?: () => boolean,
+): Promise<void> {
+  return runProtectedHumanInboundRead(data, ctx,
+    () => handleThreadReplyAdmittedInner(data, ctx, prepared, replay, effortSessionIsCurrent));
+}
+
+async function handleThreadReplyAdmittedInner(
   data: any,
   ctx: RoutingContext,
   prepared?: PreparedThreadReply,
@@ -37237,10 +37478,14 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   migrateSharedSchedulesAtStartup(botConfigs.map(b => b.larkAppId), botConfigs[0]?.larkAppId ?? cfg.larkAppId);
   try {
     scheduleAuthorityStore ??= ScheduleAuthorityStore.open(config.session.dataDir);
+    const authorityAlreadyInitialized = scheduleAuthorityStore.isInitialized(cfg.larkAppId);
     scheduleAuthorityStore.initializeApp(cfg.larkAppId, scheduleStore.listTasks());
-    const authoritativeTasks = scheduleAuthorityStore.listTasks(cfg.larkAppId);
-    scheduleStore.replaceAuthoritativeProjection(authoritativeTasks, cfg.larkAppId);
     scheduler.setScheduleAuthorityStore(scheduleAuthorityStore);
+    const authoritativeTasks = scheduleAuthorityStore.listTasks(cfg.larkAppId);
+    if (authorityAlreadyInitialized) {
+      scheduler.repairAuthoritativePreconditionBindings(cfg.larkAppId, authoritativeTasks);
+    }
+    scheduleStore.replaceAuthoritativeProjection(authoritativeTasks, cfg.larkAppId);
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     logger.error(
@@ -39865,6 +40110,13 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     const deliverDurablePrimaryMessage = async (
       request: DurableSessionSendRequest, replyFileDigest?: string,
     ): Promise<DurableSessionSendResult> => {
+      const assertProtectedFinalCertain = () => {
+        if (request.hookContext?.protectedFinal === true && new ProtectedResultStore(config.session.dataDir)
+          .hasUncertainFinal(request.daemonSession.larkAppId, request.daemonSession.session.sessionId, request.turnId)) {
+          throw new Error('protected_final_delivery_uncertain');
+        }
+      };
+      assertProtectedFinalCertain();
       const runtime = durablePrimaryRuntimeByApp.get(request.daemonSession.larkAppId);
       if (!runtime) throw new Error('durable primary output runtime is unavailable');
       const canonicalKey = sessionKey(
@@ -39895,6 +40147,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         providerUuid: request.providerUuid,
         hookContext: request.hookContext,
       });
+      assertProtectedFinalCertain();
       const output = await enqueueDurableLarkFinalOutput({
         daemonSession: request.daemonSession,
         facade: runtime.session,
@@ -40157,6 +40410,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   // 文档订阅恢复 + 评论轮询：都是主动调飞书文档 API 的路径。apiOnly（core-only）
   // bot 从不连飞书，且其合成身份不会有真实文档订阅——整块跳过，否则非 pristine
   // dataDir 上的遗留订阅会让「无飞书连接」的 bot 每 5 秒主动打飞书。
+  const oncallImprovement = startOncallImprovement(cfg.larkAppId, config.session.dataDir);
   const ownerGroupFollower = cfg.apiOnly ? undefined : startOwnerGroupFollow(cfg.larkAppId, config.session.dataDir);
   let docCommentPollTimer: ReturnType<typeof setInterval> | undefined;
   const stopOncallHandoffRecovery = cfg.apiOnly ? undefined : startOncallHandoffRecovery(cfg.larkAppId);
@@ -41839,6 +42093,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     stopCliRuntimeUpdateMonitor();
     v3ProgressCardManager.close();
     clearInterval(maintenanceHeartbeat);
+    oncallImprovement?.stop();
     ownerGroupFollower?.stop();
     clearInterval(docCommentPollTimer);
     stopOncallHandoffRecovery?.();
@@ -42157,6 +42412,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     clearInterval(grantExpirySweepTimer);
     clearInterval(bytedcliRenewalTimer);
     stopAllMeegoPollers();
+    oncallImprovement?.stop();
     ownerGroupFollower?.stop();
     clearInterval(docCommentPollTimer);
     stopOncallHandoffRecovery?.();

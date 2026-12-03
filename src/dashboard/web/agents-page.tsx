@@ -1076,11 +1076,11 @@ export function ExecFields(props: {
 }) {
   const tr = useT();
   const { draft, cliState } = props;
-  const [detected, setDetected] = useState<{ key: string; models: string[]; live: number } | null>(null);
+  const [detected, setDetected] = useState<{ key: string; models: string[]; live: number; replace: boolean } | null>(null);
   useEffect(() => {
     let stale = false;
     void fetchDetectedModels(draft.cliId).then(result => {
-      if (!stale) setDetected({ key: draft.cliId, models: result?.models ?? [], live: result?.source === 'live' ? result.models.length : 0 });
+      if (!stale) setDetected({ key: draft.cliId, models: result?.models ?? [], live: result?.source === 'live' ? result.models.length : 0, replace: result?.claudePickerReplace === true });
     });
     return () => { stale = true; };
   }, [draft.cliId]);
@@ -1142,6 +1142,7 @@ export function ExecFields(props: {
             menuClassName="bd-field-menu"
             detectedCount={detected?.live || undefined}
             detectedLabel={detected?.live ? tr('botDefaults.modelPickerDetected', { count: detected.live }) : undefined}
+            strictCatalogue={detected?.replace === true}
             onChange={model => {
               const allowed = reasoningEffortsForCliModel(cliId, model || undefined);
               props.onChange({ model, reasoningEffort: allowed.includes(draft.reasoningEffort as never) ? draft.reasoningEffort : '' });
