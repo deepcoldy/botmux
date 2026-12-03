@@ -117,7 +117,8 @@ describe('dashboard resume notice reaches Feishu wrapped once', () => {
   /** Create+close a session, POST /resume, and return the single text write. */
   async function resumeOnce(
     lang: 'en' | 'zh',
-    opts: { root: string; cliId: string; backendType?: string },
+    opts: { root: string; cliId: string; backendType?: string; suppressResumeSuccessNotice?: boolean },
+    expectNotice = true,
   ): Promise<{ api: string; data: any; path: any; status: number; body: any }> {
     const dataDir = mkdtempSync(join(tmpdir(), 'text-notice-resume-'));
     const prevDataDir = config.session.dataDir;
@@ -131,7 +132,10 @@ describe('dashboard resume notice reaches Feishu wrapped once', () => {
       : undefined;
     try {
       __testOnly_resetBotRegistry();
-      registerBot({ larkAppId: APP_ID, larkAppSecret: 'secret', cliId: opts.cliId, lang });
+      registerBot({
+        larkAppId: APP_ID, larkAppSecret: 'secret', cliId: opts.cliId, lang,
+        suppressResumeSuccessNotice: opts.suppressResumeSuccessNotice,
+      });
       config.session.dataDir = dataDir;
       setLarkAppId(APP_ID);
       sessionStore.init(APP_ID);
@@ -151,7 +155,8 @@ describe('dashboard resume notice reaches Feishu wrapped once', () => {
       const body = await res.json();
       expect(res.status).toBe(200);
 
-      await vi.waitFor(() => expect(textWrites()).toHaveLength(1));
+      expect(sessionStore.getSession(session.sessionId)?.status).toBe('active');
+      await vi.waitFor(() => expect(textWrites()).toHaveLength(expectNotice ? 1 : 0));
       const [w] = textWrites();
       return { ...w, status: res.status, body };
     } finally {
@@ -165,6 +170,14 @@ describe('dashboard resume notice reaches Feishu wrapped once', () => {
   }
 
   // The route also serves the Dashboard session row's resume button.
+  it('reactivates an opted-in session without posting a Feishu text notice', async () => {
+    const restored = await resumeOnce('zh', {
+      root: 'om_quiet_resume', cliId: 'codex', suppressResumeSuccessNotice: true,
+    }, false);
+    expect(restored.body).toMatchObject({ ok: true, recoveryPending: false });
+    expect(restored.body).not.toHaveProperty('resumeMessage');
+  });
+
   it.each(LOCALES)('ordinary resume ($lang) resolves the bot locale, keeps the CLI name and names no caller', async ({ lang, hasCjk }) => {
     const fragment = lang === 'en' ? 'Session resumed' : '会话已恢复';
     const otherFragment = lang === 'en' ? '会话已恢复' : 'Session resumed';
@@ -192,7 +205,9 @@ describe('dashboard resume notice reaches Feishu wrapped once', () => {
   it.each(LOCALES)('fresh-only resume ($lang) warns the next message starts a fresh session', async ({ lang, hasCjk }) => {
     // cursor can only resume a precise cliSessionId and none was persisted.
     const fragment = lang === 'en' ? 'fresh session' : '新起干净会话';
-    const w = await resumeOnce(lang, { root: 'om_fresh_resume_root', cliId: 'cursor' });
+    const w = await resumeOnce(lang, {
+      root: 'om_fresh_resume_root', cliId: 'cursor', suppressResumeSuccessNotice: true,
+    });
     expect(w.body).toMatchObject({ recoveryPending: false });
     const notice = expectSingleWrap(w.data.content, '✅');
     expect(notice).toContain(fragment);

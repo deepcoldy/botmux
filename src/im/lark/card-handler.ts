@@ -4554,6 +4554,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       } else {
         const result = await resumeSession(targetSessionId, activeSessions);
         if (result.ok) {
+          const botCfgResume = getBot(result.ds.larkAppId).config;
           const cliName = sessionCliDisplayName(result.ds);
           // Distinguish "route reactivated" from "CLI history restored": when
           // the adapter can only resume a precise cliSessionId and none was
@@ -4561,13 +4562,13 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           // of claiming history is back.
           const resumeMsg = resumeSuccessMessage(
             result, cliName, localeForBot(result.ds.larkAppId), dshRuntimeForSession(result.ds),
-            resumeProbeEnvForSession(result.ds, getBot(result.ds.larkAppId)?.config),
+            resumeProbeEnvForSession(result.ds, botCfgResume),
             getSessionWorkingDir(result.ds),
+            botCfgResume.suppressResumeSuccessNotice,
           );
           // Restore the ORIGINAL live streaming card (🖥️ header + usage line +
           // 显示输出/终端/操作链接/关闭会话) as a WITHDRAW-then-REPOST when live
-          // cards are enabled. Card-off bots only withdraw the stale closed card
-          // and send the "✅ 会话已恢复…" text follow-up.
+          // cards are enabled. Card-off bots withdraw the stale closed card.
           // Ordering is load-bearing for two reasons:
           //   1) ACK the callback FIRST (bare `return` → empty ACK), THEN
           //      post/delete in the background — deleting the just-clicked card
@@ -4576,7 +4577,6 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           //   2) POST the fresh card BEFORE deleting the old one, so the thread
           //      never briefly shows zero cards (same invariant as park→recall).
           // Skip in private-card mode (clicked card may be an ephemeral snapshot).
-          const botCfgResume = getBot(result.ds.larkAppId).config;
           if (cardMessageId && value?.visibility !== 'private' && !botCfgResume.privateCard) {
             const staleCardId = cardMessageId;
             const resumedDs = result.ds;
@@ -4588,14 +4588,17 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
                   (cardJson, uuid) => sessionReply(rootId, cardJson, 'interactive', undefined, uuid ? { uuid } : undefined),
                 );
                 if (reconciled.status !== 'committed') return;
-                // Also send the "✅ 会话已恢复…" text follow-up (the original
-                // resume behavior) telling the user to send a message to continue.
-                await deliverEphemeralOrReply(resumedDs, operatorOpenId, resumeMsg, 'text', () => sessionReply(rootId, resumeMsg));
+                if (resumeMsg) {
+                  await deliverEphemeralOrReply(resumedDs, operatorOpenId, resumeMsg, 'text', () => sessionReply(rootId, resumeMsg));
+                }
+                // 日志措辞要反映是否真的发了文本回执：仅普通恢复且开关开启时 resumeMsg
+                // 为 undefined（静默）；默认回执、新会话提醒、远端进度仍会发文本。
+                const receiptSuffix = resumeMsg ? ' + text' : '';
                 logger.info(
                   `[${targetSessionId.substring(0, 8)}] Resumed via card button `
                   + (reconciled.reposted
-                    ? '(withdraw + repost streaming card + text)'
-                    : '(withdraw card + text; streaming card disabled)'),
+                    ? `(withdraw + repost streaming card${receiptSuffix})`
+                    : `(withdraw card; streaming card disabled${receiptSuffix})`),
                 );
               } catch (err) {
                 logger.warn(`[${targetSessionId.substring(0, 8)}] resume card repost failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -4609,7 +4612,9 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
             // this handler.
             return; // fast empty ACK; card work happens in background
           }
-          await deliverEphemeralOrReply(result.ds, operatorOpenId, resumeMsg, 'text', () => sessionReply(rootId, resumeMsg));
+          if (resumeMsg) {
+            await deliverEphemeralOrReply(result.ds, operatorOpenId, resumeMsg, 'text', () => sessionReply(rootId, resumeMsg));
+          }
           logger.info(`[${targetSessionId.substring(0, 8)}] Resumed via card button`);
         } else if (result.error === 'not_found') {
           await sessionReply(rootId, t('card.action.resume_not_found', { short: targetSessionId.substring(0, 8) }, locDsResume));

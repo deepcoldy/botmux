@@ -372,6 +372,31 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     expect(persistedBot()).not.toHaveProperty('bareRenamePassthrough');
   });
 
+  it('/api/bot-card-prefs suppressResumeSuccessNotice round-trips through PUT, disk and the defaults GET', async () => {
+    // 复审 R2 阻断：写路径与 store 投影都有该字段，但在线 GET /api/bot-default-oncall
+    // 的响应对象漏投影，Dashboard 刷新后开关显示回关闭。这里钉住真实 PUT → 落盘 → GET 读回。
+    const shown = async (): Promise<unknown> => {
+      const res = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`);
+      expect(res.status).toBe(200);
+      return (await res.json()).suppressResumeSuccessNotice;
+    };
+    expect(await shown()).toBe(false);
+
+    const on = await put('/api/bot-card-prefs', '{"suppressResumeSuccessNotice":true}');
+    expect(on.status).toBe(200);
+    expect(await on.json()).toMatchObject({ ok: true, suppressResumeSuccessNotice: true });
+    expect(persistedBot().suppressResumeSuccessNotice).toBe(true);
+    expect(getBot(APP_ID).config.suppressResumeSuccessNotice).toBe(true);
+    expect(await shown()).toBe(true);
+
+    const off = await put('/api/bot-card-prefs', '{"suppressResumeSuccessNotice":false}');
+    expect(off.status).toBe(200);
+    expect(await off.json()).toMatchObject({ ok: true, suppressResumeSuccessNotice: false });
+    expect(persistedBot()).not.toHaveProperty('suppressResumeSuccessNotice');
+    expect(getBot(APP_ID).config.suppressResumeSuccessNotice).toBeUndefined();
+    expect(await shown()).toBe(false);
+  });
+
   it('/api/bot-env merges and removes keys, then clears an empty merge result', async () => {
     const seed = await put('/api/bot-env', JSON.stringify({
       env: JSON.stringify({ KEEP: 'old', DROP: 'delete', UNTOUCHED: 'same' }),
