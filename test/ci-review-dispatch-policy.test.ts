@@ -1063,9 +1063,12 @@ describe('Commit Status finalization freshness and partial failures', () => {
   });
 
   function createRefLockBackend() {
-    const commits = new Map<string, string>();
+    const commits = new Map<string, { message: string; parents: string[] }>();
     let lock: { commitSha: string } | null = null;
     let nextCommit = 0;
+    let createRefCalls = 0;
+    let ambiguousCreate = false;
+    let patchBarrier: { arrivals: number; promise: Promise<void>; release: () => void } | null = null;
     const reply = (status: number, data: unknown) => ({
       ok: status >= 200 && status < 300,
       status,
@@ -1084,29 +1087,61 @@ describe('Commit Status finalization freshness and partial failures', () => {
           lock = null;
           return reply(204, '');
         }
+        if (method === 'PATCH' && url.includes(`/git/refs/ci-dispatch-locks/${HEAD_SHA}`)) {
+          if (patchBarrier) {
+            const barrier = patchBarrier;
+            barrier.arrivals += 1;
+            if (barrier.arrivals === 2) barrier.release();
+            await barrier.promise;
+          }
+          const body = JSON.parse(init!.body!) as { sha: string; force: boolean };
+          const parents = commits.get(body.sha)?.parents ?? [];
+          if (!lock || body.force || !parents.includes(lock.commitSha)) {
+            return reply(422, { message: 'Reference is not a fast-forward' });
+          }
+          lock = { commitSha: body.sha };
+          return reply(200, { object: { sha: body.sha } });
+        }
         if (method === 'POST' && url.endsWith('/git/refs')) {
+          createRefCalls += 1;
           const body = JSON.parse(init!.body!) as { sha: string };
           if (lock) return reply(422, { message: 'Reference already exists' });
           lock = { commitSha: body.sha };
+          if (ambiguousCreate) {
+            ambiguousCreate = false;
+            return reply(500, { message: 'response lost after ref creation' });
+          }
           return reply(201, { object: { sha: body.sha } });
         }
         if (method === 'POST' && url.endsWith('/git/commits')) {
-          const body = JSON.parse(init!.body!) as { message: string };
+          const body = JSON.parse(init!.body!) as { message: string; parents: string[] };
           const sha = (++nextCommit).toString(16).padStart(40, '0');
-          commits.set(sha, body.message);
+          commits.set(sha, { message: body.message, parents: body.parents });
           return reply(201, { sha });
         }
         if (method === 'GET' && url.includes('/git/commits/')) {
           const sha = url.slice(url.lastIndexOf('/') + 1);
           if (sha === HEAD_SHA) return reply(200, { tree: { sha: BASE_SHA } });
-          const message = commits.get(sha);
-          return message ? reply(200, { message }) : reply(404, { message: 'Not Found' });
+          const commit = commits.get(sha);
+          return commit ? reply(200, { message: commit.message }) : reply(404, { message: 'Not Found' });
         }
         return fallback(url, init);
       };
     return {
       wrap,
-      ownerGeneration: () => lock ? JSON.parse(commits.get(lock.commitSha)!).dispatchGeneration : null,
+      ownerGeneration: () => lock ? JSON.parse(commits.get(lock.commitSha)!.message).dispatchGeneration : null,
+      ownerAcquisitionId: () => lock ? JSON.parse(commits.get(lock.commitSha)!.message).acquisitionId : null,
+      createRefCalls: () => createRefCalls,
+      loseFirstCreateResponse: () => { ambiguousCreate = true; },
+      blockPatchesUntilTwo: () => {
+        let release!: () => void;
+        const promise = new Promise<void>((resolve) => { release = resolve; });
+        patchBarrier = {
+          arrivals: 0,
+          promise,
+          release: () => { patchBarrier = null; release(); },
+        };
+      },
     };
   }
 
@@ -1235,6 +1270,86 @@ describe('Commit Status finalization freshness and partial failures', () => {
         });
       },
     });
+    expect(backend.ownerGeneration()).toBeNull();
+  });
+
+  it('allows only one critical section when two waiters steal the same expired lock', async () => {
+    const backend = createRefLockBackend();
+    const fetchImpl = backend.wrap(async () => { throw new Error('unexpected non-lock API call'); });
+    let now = 0;
+    let active = 0;
+    let maxActive = 0;
+    const entered: string[] = [];
+    const acquire = (dispatchGeneration: string, acquisitionId: string) => withCommitStatusLock({
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleepImpl: async () => {},
+      token: 'test-token',
+      repository: REPO,
+      headSha: HEAD_SHA,
+      dispatchGeneration,
+      acquisitionId,
+      nowImpl: () => now,
+      retryDelayMs: 0,
+      maxAttempts: 1,
+      run: async () => {
+        entered.push(dispatchGeneration);
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        await Promise.resolve();
+        active -= 1;
+      },
+    });
+
+    await withCommitStatusLock({
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleepImpl: async () => {},
+      token: 'test-token',
+      repository: REPO,
+      headSha: HEAD_SHA,
+      dispatchGeneration: '50.1',
+      acquisitionId: 'expired-owner',
+      nowImpl: () => now,
+      retryDelayMs: 0,
+      maxAttempts: 1,
+      run: async () => {
+        now = 16 * 60 * 1000;
+        backend.blockPatchesUntilTwo();
+        const results = await Promise.allSettled([
+          acquire('100.1', 'stealer-100'),
+          acquire('200.1', 'stealer-200'),
+        ]);
+        expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+        expect(results.filter((result) => result.status === 'rejected')).toHaveLength(1);
+      },
+    });
+    expect(maxActive).toBe(1);
+    expect(entered).toHaveLength(1);
+    expect(backend.ownerGeneration()).toBeNull();
+  });
+
+  it('recognizes its own acquisition after an ambiguous create-ref response', async () => {
+    const backend = createRefLockBackend();
+    backend.loseFirstCreateResponse();
+    const fetchImpl = backend.wrap(async () => { throw new Error('unexpected non-lock API call'); });
+    let entered = false;
+    await withCommitStatusLock({
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleepImpl: async () => {},
+      token: 'test-token',
+      repository: REPO,
+      headSha: HEAD_SHA,
+      dispatchGeneration: '100.1',
+      acquisitionId: 'ambiguous-acquisition',
+      nowImpl: () => 0,
+      retryDelayMs: 0,
+      maxAttempts: 1,
+      run: async () => {
+        entered = true;
+        expect(backend.ownerAcquisitionId()).toBe('ambiguous-acquisition');
+      },
+    });
+    expect(entered).toBe(true);
+    expect(backend.createRefCalls()).toBe(2);
     expect(backend.ownerGeneration()).toBeNull();
   });
 

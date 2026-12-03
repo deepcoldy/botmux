@@ -29,6 +29,7 @@
  */
 
 import { appendFileSync, readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -1082,12 +1083,22 @@ async function readStatusLock({ fetchImpl, sleepImpl, apiBase, token, repository
     return { ok: false, lock: null, error: 'Status-lock commit has invalid metadata' };
   }
   const createdAtMs = Date.parse(metadata?.createdAt ?? '');
-  if (!Number.isFinite(createdAtMs) || !parseDispatchGeneration(metadata?.dispatchGeneration)) {
-    return { ok: false, lock: null, error: 'Status-lock commit is missing generation/timestamp metadata' };
+  if (
+    !Number.isFinite(createdAtMs)
+    || !parseDispatchGeneration(metadata?.dispatchGeneration)
+    || typeof metadata?.acquisitionId !== 'string'
+    || metadata.acquisitionId.length === 0
+  ) {
+    return { ok: false, lock: null, error: 'Status-lock commit is missing generation/timestamp/acquisition metadata' };
   }
   return {
     ok: true,
-    lock: { commitSha, createdAtMs, dispatchGeneration: metadata.dispatchGeneration },
+    lock: {
+      commitSha,
+      createdAtMs,
+      dispatchGeneration: metadata.dispatchGeneration,
+      acquisitionId: metadata.acquisitionId,
+    },
     error: null,
   };
 }
@@ -1100,6 +1111,7 @@ async function acquireCommitStatusLock({
   repository,
   headSha,
   dispatchGeneration,
+  acquisitionId = randomUUID(),
   nowImpl = () => Date.now(),
   retryDelayMs = 5000,
   maxAttempts = 40,
@@ -1108,30 +1120,11 @@ async function acquireCommitStatusLock({
   if (!parseDispatchGeneration(dispatchGeneration)) {
     throw new Error(`Invalid status-lock generation: ${dispatchGeneration}`);
   }
-  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    const existing = await readStatusLock({ fetchImpl, sleepImpl, apiBase, token, repository, headSha });
-    if (!existing.ok) throw new Error(`Failed to read status lock: ${existing.error}`);
-    if (existing.lock) {
-      const ageMs = nowImpl() - existing.lock.createdAtMs;
-      if (ageMs < STATUS_LOCK_LEASE_MS) {
-        if (attempt < maxAttempts) await sleepImpl(retryDelayMs);
-        continue;
-      }
-      // The lease exceeds the job's hard timeout, so an active owner can never
-      // be stolen. Only a crashed/killed owner can reach this branch.
-      const stolen = await githubRequest({
-        fetchImpl,
-        sleepImpl,
-        apiBase,
-        token,
-        method: 'DELETE',
-        path: `/repos/${repository}/git/refs/${ref}`,
-      });
-      if (!stolen.ok && stolen.status !== 404) {
-        throw new Error(`Failed to steal expired status lock: ${stolen.error}`);
-      }
-    }
 
+  const ownedLock = (existing) => existing.ok && existing.lock?.acquisitionId === acquisitionId
+    ? { commitSha: existing.lock.commitSha, headSha, ref }
+    : null;
+  const createLockCommit = async (parentSha) => {
     const headCommit = await githubRequest({
       fetchImpl,
       sleepImpl,
@@ -1152,30 +1145,65 @@ async function acquireCommitStatusLock({
       method: 'POST',
       path: `/repos/${repository}/git/commits`,
       body: {
-        message: JSON.stringify({ dispatchGeneration, createdAt }),
+        message: JSON.stringify({ dispatchGeneration, createdAt, acquisitionId }),
         tree: treeSha,
-        parents: [headSha],
+        parents: [parentSha],
         committer: { name: 'botmux-ci', email: 'botmux-ci@users.noreply.github.com', date: createdAt },
       },
     });
     if (!lockCommit.ok || !isValidSha40(lockCommit.data?.sha)) {
       throw new Error(`Failed to create status-lock commit: ${lockCommit.error ?? 'invalid commit'}`);
     }
-    const commitSha = lockCommit.data.sha.toLowerCase();
-    const createRef = await githubRequest({
-      fetchImpl,
-      sleepImpl,
-      apiBase,
-      token,
-      method: 'POST',
-      path: `/repos/${repository}/git/refs`,
-      body: { ref: `refs/${ref}`, sha: commitSha },
-    });
-    if (createRef.ok) return { commitSha, headSha, ref };
-    // Ref creation is the atomic compare-and-create. Losing this race is normal;
-    // re-read the winner instead of treating it as an API outage.
-    if (createRef.status !== 409 && createRef.status !== 422) {
-      throw new Error(`Failed to create status-lock ref: ${createRef.error}`);
+    return lockCommit.data.sha.toLowerCase();
+  };
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const existing = await readStatusLock({ fetchImpl, sleepImpl, apiBase, token, repository, headSha });
+    if (!existing.ok) throw new Error(`Failed to read status lock: ${existing.error}`);
+    const alreadyOwned = ownedLock(existing);
+    if (alreadyOwned) return alreadyOwned;
+
+    const expired = existing.lock !== null && nowImpl() - existing.lock.createdAtMs >= STATUS_LOCK_LEASE_MS;
+    if (existing.lock && !expired) {
+      if (attempt < maxAttempts) await sleepImpl(retryDelayMs);
+      continue;
+    }
+
+    // First acquisition uses compare-and-create. Expired acquisition instead
+    // creates a successor of the exact observed lock commit and fast-forwards
+    // the ref; a competing successor makes this PATCH non-FF and fails closed.
+    const parentSha = expired ? existing.lock.commitSha : headSha;
+    const commitSha = await createLockCommit(parentSha);
+    const mutation = expired
+      ? await githubRequest({
+          fetchImpl,
+          sleepImpl,
+          apiBase,
+          token,
+          method: 'PATCH',
+          path: `/repos/${repository}/git/refs/${ref}`,
+          body: { sha: commitSha, force: false },
+        })
+      : await githubRequest({
+          fetchImpl,
+          sleepImpl,
+          apiBase,
+          token,
+          method: 'POST',
+          path: `/repos/${repository}/git/refs`,
+          body: { ref: `refs/${ref}`, sha: commitSha },
+        });
+    if (mutation.ok) return { commitSha, headSha, ref };
+
+    // A successful create/PATCH can be followed by an ambiguous transport or
+    // retry response. Re-read and recognize our nonce before treating it as a
+    // contender or an outage, so we never wait against our own lock.
+    const current = await readStatusLock({ fetchImpl, sleepImpl, apiBase, token, repository, headSha });
+    if (!current.ok) throw new Error(`Failed to re-read status lock after mutation: ${current.error}`);
+    const acquiredDuringMutation = ownedLock(current);
+    if (acquiredDuringMutation) return acquiredDuringMutation;
+    if (mutation.status !== 409 && mutation.status !== 422) {
+      throw new Error(`Failed to ${expired ? 'fast-forward expired' : 'create'} status-lock ref: ${mutation.error}`);
     }
     if (attempt < maxAttempts) await sleepImpl(retryDelayMs);
   }
@@ -1213,6 +1241,7 @@ export async function withCommitStatusLock({
   repository,
   headSha,
   dispatchGeneration,
+  acquisitionId,
   nowImpl,
   retryDelayMs,
   maxAttempts,
@@ -1227,6 +1256,7 @@ export async function withCommitStatusLock({
     repository,
     headSha,
     dispatchGeneration,
+    ...(acquisitionId ? { acquisitionId } : {}),
     ...(nowImpl ? { nowImpl } : {}),
     ...(retryDelayMs === undefined ? {} : { retryDelayMs }),
     ...(maxAttempts === undefined ? {} : { maxAttempts }),
@@ -1267,6 +1297,7 @@ export async function runDispatchGate(options = {}) {
     fetchImpl = globalThis.fetch,
     sleepImpl = (ms) => new Promise((r) => setTimeout(r, ms)),
     withLockImpl = withCommitStatusLock,
+    acquisitionId,
     nowImpl,
     retryDelayMs,
     maxAttempts,
@@ -1292,6 +1323,7 @@ export async function runDispatchGate(options = {}) {
     repository,
     headSha: pre.command.requestedSha,
     dispatchGeneration,
+    ...(acquisitionId ? { acquisitionId } : {}),
     ...(nowImpl ? { nowImpl } : {}),
     ...(retryDelayMs === undefined ? {} : { retryDelayMs }),
     ...(maxAttempts === undefined ? {} : { maxAttempts }),
@@ -1592,6 +1624,7 @@ export async function runReportStatuses(options = {}) {
     fetchImpl = globalThis.fetch,
     sleepImpl = (ms) => new Promise((r) => setTimeout(r, ms)),
     withLockImpl = withCommitStatusLock,
+    acquisitionId,
     nowImpl,
     retryDelayMs,
     maxAttempts,
@@ -1614,6 +1647,7 @@ export async function runReportStatuses(options = {}) {
     repository,
     headSha,
     dispatchGeneration,
+    ...(acquisitionId ? { acquisitionId } : {}),
     ...(nowImpl ? { nowImpl } : {}),
     ...(retryDelayMs === undefined ? {} : { retryDelayMs }),
     ...(maxAttempts === undefined ? {} : { maxAttempts }),
