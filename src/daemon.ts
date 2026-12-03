@@ -790,6 +790,10 @@ import { consumeDispatchLaunchQuotaOnce, consumeQuota, consumeCollabAdmissionOnc
 import { initGrantStateForDaemon } from './services/grant-state-store.js';
 import { abortCharge, commitCharge, beginCharge } from './services/quota-dedup.js';
 import {
+  recoverCodexAppBtwQuotaReservations,
+  reserveCodexAppBtwQuota,
+} from './services/codex-app-btw-quota.js';
+import {
   getSessionWorkingDir,
   getProjectScanDirs,
   getProjectScanDirsForBot,
@@ -6328,6 +6332,8 @@ export async function enforceMessageQuotaForCliInput(
     crossChatFollowedRootMessageId?: string;
     skipCharge?: boolean;
     alreadyAuthorizedAndCharged?: boolean;
+    /** Deferred /btw accounting: reserve now, then settle/release from the actual outcome. */
+    codexAppBtwQuota?: true;
     /** 本轮要喂给 CLI 的用户文本，交给 prompt.submit 同步校验闸做内容级判断。
      *  不传 = 调用方没有可判定的正文（纯控制路径），闸仍会跑但 content 为空。 */
     promptContent?: string;
@@ -6582,13 +6588,13 @@ export async function enforceMessageQuotaForCliInput(
 
   if (!ev.quotaKey) return true;
   if (!senderOpenId) return false;
-  // 去重三态：'done' = 同条已成功扣费 → 放行（不重复扣）；'pending' = 同条扣费 in-flight 未定论
-  // → fail-closed drop（绝不在定论前放行第二投）；'fresh' = 首次见 → 继续扣费。
-  const charge = beginCharge(larkAppId, messageId);
+  // /btw 的重投由 durable reservation receipt 决定，内存 done 不能绕过它；
+  // 普通输入仍沿用既有 beginCharge 三态去重。
+  const charge = opts?.codexAppBtwQuota ? 'fresh' : beginCharge(larkAppId, messageId);
   if (charge === 'done') return true;
   if (charge === 'pending') return false;
 
-  let quota;
+  let quota: Awaited<ReturnType<typeof consumeQuota>> & { duplicate?: boolean; revoked?: boolean };
   try {
     // `def`（拟回落的懒初始化上限）在**当前生产路径下恒为 undefined**：只有 chatGrant / globalGrant
     // 腿会挂 quotaKey，而 oncall 腿恒不挂（见 event-dispatcher.oncallTalk），所以带 reason==='oncall'
@@ -6600,13 +6606,19 @@ export async function enforceMessageQuotaForCliInput(
     const def = ev.reason === 'oncall' && !ev.explicitGrantOverride
       ? getBot(larkAppId).config.messageQuota?.defaultLimit
       : undefined;
-    quota = await consumeQuota(larkAppId, ev.quotaKey, def, ev.expiredGrantCleanup);
+    quota = opts?.codexAppBtwQuota
+      ? await reserveCodexAppBtwQuota({
+        larkAppId, messageId, quotaKey: ev.quotaKey, sourceOpenId: senderOpenId,
+        reason: ev.reason,
+      })
+      : await consumeQuota(larkAppId, ev.quotaKey, def, ev.expiredGrantCleanup);
   } catch (err) {
     logger.warn(`[quota:${larkAppId}] consume failed; dropping message ${messageId.substring(0, 12)}: ${err}`);
     abortCharge(larkAppId, messageId);
     return false;
   }
 
+  if (quota.duplicate || quota.revoked) return false;
   if (quota.allow) clearQuotaExhaustedNotice(larkAppId, ev.quotaKey);
   // 无额度记录（无限授权）：放行；标 done 去重后续重投。
   if (!quota.tracked) {
@@ -8056,7 +8068,7 @@ const commandDeps: CommandHandlerDeps = {
   // `/g <task>` hands its text to a new CLI session: same talk check,
   // prompt.submit gate and quota charge as a normal message, before the
   // group exists (a refusal must leave no external side effect).
-  admitTaskPrompt: ({ larkAppId, message, anchor, content, resolvePrompt }) => {
+  admitTaskPrompt: ({ larkAppId, message, anchor, content, resolvePrompt, deferredQuota }) => {
     const larkStampedBotSender = message.senderType === 'app' || message.senderType === 'bot';
     const botSender = groupTaskSenderIsBot(
       message,
@@ -8077,6 +8089,7 @@ const commandDeps: CommandHandlerDeps = {
         senderAppId: larkStampedBotSender ? message.senderAppId : undefined,
         promptContent: content,
         resolvePrompt,
+        ...(deferredQuota === 'codex-app-btw' ? { codexAppBtwQuota: true as const } : {}),
       },
     );
   },
@@ -37064,6 +37077,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   // core-only 的 bot 是内存合成的 apiOnly 身份，不在 fleet bots.json 里，也没有飞书授权。
   if (!isCoreOnlyProcess()) {
     await initGrantStateForDaemon({ larkAppId: cfg.larkAppId, dataDir: config.session.dataDir });
+    await recoverCodexAppBtwQuotaReservations({ larkAppId: cfg.larkAppId });
   }
   // Host-executed schedule conditions are authority material. Create and
   // validate their 0700 root before any restored worker can receive a sandbox
@@ -40498,6 +40512,15 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   const grantExpirySweepTimer = setInterval(runGrantExpirySweep, 60 * 60_000);
   grantExpirySweepTimer.unref?.();
   runGrantExpirySweep();
+
+  // Bound /btw reservation lifetime even when a worker disappears without a
+  // result while this daemon stays alive. Expiry is conservatively charged as
+  // unknown; explicit busy/unavailable results are released by the worker-result path.
+  const btwQuotaRecoveryTimer = setInterval(() => {
+    void recoverCodexAppBtwQuotaReservations({ larkAppId: cfg.larkAppId })
+      .catch(error => logger.warn(`[quota:${cfg.larkAppId}] /btw reservation sweep failed: ${String(error)}`));
+  }, 30_000);
+  btwQuotaRecoveryTimer.unref?.();
 
   // Session scratch and Gateway socket dirs outlive a daemon crash, SIGKILL or
   // a close that bypasses the worker pool (#1748/#1937). Reconcile them against

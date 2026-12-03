@@ -309,6 +309,7 @@ import { isKimiCacheExpiryAutoCompactEnabled, supportsKimiCacheExpiryAutoCompact
 import { stuckCardFallbackText, stuckCardInitiatorOpenId, stuckCardPostErrorMeansUnsent, stuckKeyResultText } from './stuck-warning-card.js';
 
 import { sandboxNamespaceNotice } from './system-bwrap-notice.js';
+import { settleCodexAppBtwQuota } from '../services/codex-app-btw-quota.js';
 import { claudeJsonlPathForSession } from '../adapters/cli/claude-code.js';
 import { findUniqueClaudeSessionByCwd } from './session-discovery.js';
 import {
@@ -35109,6 +35110,13 @@ function setupWorkerHandlers(
       case 'btw_answer': {
         // Native side answers reply at the exact command message.
         const codexSide = msg.type === 'codex_app_btw_result' ? msg : undefined;
+        if (codexSide) {
+          const outcome = 'reason' in codexSide && (codexSide.reason === 'busy' || codexSide.reason === 'unavailable')
+            ? 'released' : 'answered';
+          // Accounting is independent of whether presentation is later suppressed.
+          void settleCodexAppBtwQuota(ds.larkAppId, codexSide.messageId, outcome)
+            .catch((error: unknown) => logger.error(`[${t}] Failed to settle /btw quota: ${String(error)}`));
+        }
         const side = msg.type === 'btw_answer' ? undefined : msg;
         const turnId = msg.type === 'btw_answer' ? msg.turnId : msg.messageId;
         if (managedAuxUiSuppressed(turnId)) break;

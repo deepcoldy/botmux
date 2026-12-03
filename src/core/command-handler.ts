@@ -3,6 +3,7 @@ import { sessionDelegatedSlashCommands } from './remote-runner-slash.js';
 import { advancePendingStreamingCardTurn } from './streaming-card-post-slot.js';
 import { isSilentMessageListenerSession } from './message-listener-silence.js';
 import { validCodexAppSideQuestion } from '../services/codex-app-side-question.js';
+import { markCodexAppBtwQuotaDispatched, settleCodexAppBtwQuota } from '../services/codex-app-btw-quota.js';
 import { privateReplyEnabled } from './private-reply.js';
 import { replyTargetKey } from './reply-target.js';
 import { noteReplyCardTurnStarted } from './reply-card-turn-start.js';
@@ -709,6 +710,8 @@ export interface CommandHandlerDeps {
     message: LarkMessage;
     anchor: string;
     content: string;
+    /** /btw uses a durable reservation and settles it from the actual delivery outcome. */
+    deferredQuota?: 'codex-app-btw';
     resolvePrompt?: () => Promise<{
       promptContent: string;
       promptAttachments: GroupTaskPromptAttachment[];
@@ -2572,10 +2575,22 @@ export async function handleCommand(
           message: { ...message, chatType: ds.chatType },
           anchor: message.messageId,
           content: question,
+          deferredQuota: 'codex-app-btw',
         })) break;
-        if (activeSessions.get(sessionKey(rootId, ds.larkAppId)) !== ds || ds.worker !== worker
-          || ds.session.workerGeneration !== workerGeneration || ds.session.cliSessionId !== nativeSessionId
-          || !sendCodexAppBtw(ds, { type: 'codex_app_btw', question, messageId: message.messageId, nativeSessionId })) {
+        let delivered = false;
+        try {
+          const current = activeSessions.get(sessionKey(rootId, ds.larkAppId)) === ds
+            && ds.worker === worker && ds.session.workerGeneration === workerGeneration
+            && ds.session.cliSessionId === nativeSessionId;
+          if (current && await markCodexAppBtwQuotaDispatched(ds.larkAppId, message.messageId)) {
+            delivered = sendCodexAppBtw(ds, { type: 'codex_app_btw', question, messageId: message.messageId, nativeSessionId });
+          }
+        } catch (error) {
+          logger.warn(`[${logTag}] /btw dispatch failed before worker acceptance: ${String(error)}`);
+        }
+        if (!delivered) {
+          try { await settleCodexAppBtwQuota(ds.larkAppId, message.messageId, 'released'); }
+          catch (error) { logger.error(`[${logTag}] /btw quota release failed: ${String(error)}`); }
           await reply(t('daemon.codex_app_btw_unavailable', undefined, loc));
         }
         break;

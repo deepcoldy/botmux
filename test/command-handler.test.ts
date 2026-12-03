@@ -10538,6 +10538,7 @@ describe('handleCommand', () => {
     expect(canOperate).not.toHaveBeenCalled();
     expect(admitTaskPrompt).toHaveBeenCalledExactlyOnceWith({
       larkAppId: LARK_APP_ID, message: { ...message, chatType: ds.chatType }, anchor: message.messageId, content: question,
+      deferredQuota: 'codex-app-btw',
     });
     expect(admitTaskPrompt.mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(sendCodexAppBtw).mock.invocationCallOrder[0]!);
     expect(deps.sessionReply).not.toHaveBeenCalled();

@@ -34,6 +34,8 @@ import { FinalOutputHandoffHost, FinalOutputRejectedError } from '../src/service
 import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
 
 const topicDetailMock = vi.fn(async () => ({ items: [{ message_id: 'om_root', deleted: true }] }));
+const settleCodexAppBtwQuotaMock = vi.hoisted(() => vi.fn(async () => true));
+vi.mock('../src/services/codex-app-btw-quota.js', () => ({ settleCodexAppBtwQuota: settleCodexAppBtwQuotaMock }));
 const updateMessageMock = vi.fn(async () => {});
 const uploadReplyFile = vi.fn(async (_appId: string, _file: { name: string; bytes: Buffer }) => 'file_reply');
 const uploadImageMock = vi.fn(async (_appId: string, _image: string | Buffer) => 'img_v3_uploaded_preview');
@@ -2295,6 +2297,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(content.length).toBeGreaterThan(0);
     expect(options.replyTarget).toEqual({ mode: 'thread', rootMessageId: messageId });
     expect(options.uuid).toMatch(/^[A-Za-z0-9_-]{1,50}$/);
+    expect(settleCodexAppBtwQuotaMock).toHaveBeenCalledWith(ds.larkAppId, messageId, 'released');
 
     // A same-shape message carrying model content from the old native session
     // is a stale answer and the strict native correlation still drops it.
@@ -2303,6 +2306,16 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       question: 'What is the label?', answer: 'Stale old-session answer',
     });
     expect(sessionReply).toHaveBeenCalledTimes(1);
+    // Accounting runs even though this stale model-bearing card is suppressed.
+    expect(settleCodexAppBtwQuotaMock).toHaveBeenCalledWith(ds.larkAppId, messageId, 'answered');
+
+    const unconfirmedMessageId = 'om_1123456789abcdef0123456789abcdef';
+    ds.worker!.emit('message', {
+      type: 'codex_app_btw_result', messageId: unconfirmedMessageId, nativeSessionId: 'native-new',
+      question: 'What is the label?', reason: 'unconfirmed',
+    });
+    expect(sessionReply).toHaveBeenCalledTimes(2);
+    expect(settleCodexAppBtwQuotaMock).toHaveBeenCalledWith(ds.larkAppId, unconfirmedMessageId, 'answered');
   });
 
   it('routes sequential Codex App settlements through each ledger-frozen shared-chat root', async () => {
