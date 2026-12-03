@@ -62,6 +62,8 @@ function fixture() {
     cb: { onTurnTerminal: vi.fn() },
     ownsWorkerSession: () => ds.worker === worker,
     isSessionTransferring: () => false, managedAuxUiSuppressed: () => true, finalizeCotMessage: vi.fn(),
+    settleHistoricalTurnDisplay: vi.fn(async () => {}),
+    settleCurrentTurnDisplay: vi.fn(async () => ({})),
     handleLegacyWorkerMessage: async (message: any) => {
       if (message.type === 'turn_input_received') env.acknowledgeOrdinaryImDeliveryReceipt(ds, message.turnId, 1);
       if (message.type === 'turn_input_committed') env.completeOrdinaryImDelivery(ds, message.turnId, 1);
