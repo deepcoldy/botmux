@@ -41,6 +41,7 @@ import {
   snapshotTurnStreamingCardPostSlot,
 } from '../../core/streaming-card-post-slot.js';
 import { resolveHiddenStreamingCardButtons, resolveStreamingCardCommandButtons, resolveStreamingCardFoldedLayout } from './streaming-card-buttons.js';
+import { resolveStreamingCardTitle } from '../../core/cli-auto-title.js';
 import { writeSessionModelPin, recordTurnExplicitMention } from '../../core/worker-pool.js';
 import { failedTurnRewindInFlight } from '../../core/failed-turn-rewind.js';
 import { messageMentionsBot } from './message-parser.js';
@@ -4781,11 +4782,17 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       let cardJson: string | undefined;
       if (ds.streamCardId && ds.streamCardId !== CARD_POSTING_SENTINEL && workerHasInitialized(ds)) {
         const readUrl = liveReadableTerminalUrlFor(ds);
+        const cardTitle = resolveStreamingCardTitle(
+          ds.session,
+          ds.currentTurnTitle,
+          getCliDisplayName(sessionCliId(ds)),
+          { autoTitle: getBot(ds.larkAppId).config.streamingCardAutoTitle === true },
+        );
         cardJson = buildStreamingCard(
           ds.session.sessionId,
           sessionAnchorId(ds),
           readUrl,
-          ds.currentTurnTitle,
+          cardTitle,
           '',
           'working',
           sessionCliId(ds),
@@ -5548,7 +5555,12 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       ): { cardJson: string; unavailable: boolean } => {
         const effectiveCliId = sessionCliId(ds);
         const readUrl = liveReadableTerminalUrlFor(ds);
-        const turnTitle = ds.currentTurnTitle || ds.session.title || getCliDisplayName(effectiveCliId);
+        const turnTitle = resolveStreamingCardTitle(
+          ds.session,
+          ds.currentTurnTitle,
+          getCliDisplayName(effectiveCliId),
+          { autoTitle: getBot(ds.larkAppId).config.streamingCardAutoTitle === true },
+        );
         // Only a frame whose capturing turn may be shown here (silent /
         // managed / substitute sources are filtered out).
         const imageKey = displayableStreamingCardImageKey(ds);
@@ -5790,7 +5802,12 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (ds.streamCardId && ds.streamCardId !== CARD_POSTING_SENTINEL && workerHasInitialized(ds)) {
         const effectiveCliId = sessionCliId(ds);
         const readUrl = liveReadableTerminalUrlFor(ds);
-        const turnTitle = ds.currentTurnTitle || ds.session.title || getCliDisplayName(effectiveCliId);
+        const turnTitle = resolveStreamingCardTitle(
+          ds.session,
+          ds.currentTurnTitle,
+          getCliDisplayName(effectiveCliId),
+          { autoTitle: getBot(ds.larkAppId).config.streamingCardAutoTitle === true },
+        );
         // workerHasInitialized() also passes for a restored session that kept
         // its Web Terminal port, so the status cannot assume a running CLI.
         const status = cachedStreamingCardStatus(ds);
@@ -5892,7 +5909,12 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (ds.streamCardId && ds.streamCardId !== CARD_POSTING_SENTINEL && workerHasInitialized(ds)) {
         const effectiveCliId = sessionCliId(ds);
         const readUrl = liveReadableTerminalUrlFor(ds);
-        const turnTitle = ds.currentTurnTitle || ds.session.title || getCliDisplayName(effectiveCliId);
+        const turnTitle = resolveStreamingCardTitle(
+          ds.session,
+          ds.currentTurnTitle,
+          getCliDisplayName(effectiveCliId),
+          { autoTitle: getBot(ds.larkAppId).config.streamingCardAutoTitle === true },
+        );
         const cardJson = buildStreamingCard(
           ds.session.sessionId,
           sessionAnchorId(ds),
@@ -6157,7 +6179,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         return { toast: { type: 'warning', content: t('daemon.cmd_needs_active_cli', { cmd: '/model' }, loc) } };
       }
       if (cliHasNoRawPassthroughSurface(sessionCliId(ds), { dshRuntime: getBot(ds.larkAppId).config.dshRuntime })
-        || !deps.deliverPassthroughCommand) {
+        || (sessionCliId(ds) !== 'codex' && !deps.deliverPassthroughCommand)) {
         return { toast: { type: 'warning', content: t('card.reply_actions.model_unsupported', undefined, loc) } };
       }
       if (!sessionAcceptsDirectCommand(ds)) {
@@ -6215,9 +6237,25 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const view = resolveSessionModelPinView(ds, getBot(ds.larkAppId).config);
       if (view?.shadowedBy) return { toast: { type: 'warning', content: modelPinText(view) + '；本次未透传或重启 CLI。' } };
       const selectedEffort = ds.session.modelPin?.effort;
+      if (cliId === 'codex') {
+        // A model pin is applied by the managed restart. Sending /model as well
+        // races its text/Enter write against teardown, and a deferred replay can
+        // become an ordinary prompt in an RPC viewer. Use one control path only.
+        const restart = requestSessionRestart(ds, { source: 'card', notify: async status => {
+          if (status === 'failed' || status === 'timed_out') await deps.sessionReply(sessionAnchorId(ds), '话题固定已保存，但模型切换未完成；请在会话空闲后重新选择模型。', 'text', ds.larkAppId);
+        } }, { applyModelPinNow: true });
+        if (!restart || restart.startFailure) {
+          return { toast: { type: 'warning', content: '已固定到本话题；CLI 应用失败，请空闲后重新选择模型。' } };
+        }
+        logger.info(`[${tag(ds)}] reply-card menu: model pin ${slug} applying via managed restart`);
+        return { toast: { type: 'success', content: `已固定到本话题：${slug}${selectedEffort ? ` · ${selectedEffort}` : '（未固定推理强度）'}，正在重启 CLI 应用` } };
+      }
+      if (!deps.deliverPassthroughCommand) {
+        return { toast: { type: 'warning', content: t('card.reply_actions.model_unsupported', undefined, loc) } };
+      }
       let delivered = false;
       try {
-        const accepted = deps.deliverPassthroughCommand(ds, `/model ${slug}${selectedEffort && cliId === 'codex' ? ` --reasoning=${selectedEffort}` : ''}`, {
+        const accepted = deps.deliverPassthroughCommand(ds, `/model ${slug}`, {
           anchor: sessionAnchorId(ds),
           senderOpenId: operatorOpenId,
           senderIsBot: false,
@@ -6268,7 +6306,12 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (ds.streamCardId && ds.streamCardId !== CARD_POSTING_SENTINEL && workerHasInitialized(ds)) {
         const effectiveCliId = sessionCliId(ds);
         const readUrl = liveReadableTerminalUrlFor(ds);
-        const turnTitle = ds.currentTurnTitle || ds.session.title || getCliDisplayName(effectiveCliId);
+        const turnTitle = resolveStreamingCardTitle(
+          ds.session,
+          ds.currentTurnTitle,
+          getCliDisplayName(effectiveCliId),
+          { autoTitle: getBot(ds.larkAppId).config.streamingCardAutoTitle === true },
+        );
         // workerHasInitialized() also passes for a restored session that kept
         // its Web Terminal port, so the status cannot assume a running CLI.
         const status = cachedStreamingCardStatus(ds);

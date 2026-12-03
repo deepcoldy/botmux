@@ -117,6 +117,10 @@ export interface DaemonSession {
    * separate from workerPort because backends without a Web Terminal still
    * emit screen/idle/screenshot updates and support native local attach. */
   workerReady?: boolean;
+  /** Current worker generation's auto-title polling control. In-memory only;
+   *  config changes trigger (or invalidate) it without restarting the worker.
+   *  The exit handler clears it only when it still owns this exact handle. */
+  cliAutoTitleControl?: { trigger(): void; dispose(): void };
   /** True while the CURRENT CLI generation's prompt is known idle/ready.
    *  Set by the worker's `prompt_ready` IPC; cleared on spawn / restart /
    *  `claude_exit` / worker retirement, and when a MiniMax compact card request

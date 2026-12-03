@@ -253,6 +253,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     streamingCardFoldedLayout: resolveStreamingCardFoldedLayout(j ?? {}),
     claudeEffortApplyNow: j?.claudeEffortApplyNow === true,
     claudeAdvisorButton: j?.claudeAdvisorButton === true,
+    streamingCardAutoTitle: j?.streamingCardAutoTitle === true,
     pinStreamingCard: j?.pinStreamingCard === true,
     silentTurnReactions: j?.silentTurnReactions === true,
     suppressResumeSuccessNotice: j?.suppressResumeSuccessNotice === true,
@@ -408,6 +409,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
   autoAvoidApproval: boolean | undefined;
   autoApprovePermissionRequests: boolean | undefined;
   streamingCardFoldedLayout: boolean | undefined;
+  streamingCardAutoTitle: boolean | undefined;
   foldBackgroundUpdates: boolean | undefined;
   suppressResumeSuccessNotice: boolean | undefined;
   askOptionLayout: any;
@@ -430,6 +432,8 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
       ? rawEntry.autoApprovePermissionRequests : undefined,
     streamingCardFoldedLayout: typeof rawEntry?.streamingCardFoldedLayout === 'boolean'
       ? rawEntry.streamingCardFoldedLayout : undefined,
+    streamingCardAutoTitle: typeof rawEntry?.streamingCardAutoTitle === 'boolean'
+      ? rawEntry.streamingCardAutoTitle : undefined,
     foldBackgroundUpdates: typeof rawEntry?.foldBackgroundUpdates === 'boolean'
       ? rawEntry.foldBackgroundUpdates : undefined,
     // 静默恢复回执是默认关的 opt-in 布尔：离线稀疏聚合必须原样带回，否则已保存的 true

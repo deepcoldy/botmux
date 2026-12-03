@@ -422,6 +422,9 @@ export interface CardUsageSnapshot {
   } | null;
   /** Observed runtime model, or the configured launch model when unavailable. */
   model?: string;
+  /** Optional presentation label, bound to its exact runtime ID below. */
+  modelDisplayName?: string;
+  modelDisplayNameModel?: string;
   /** Observed reasoning effort. Non-Claude CLIs may fall back to session configuration. */
   reasoningEffort?: string;
   /** Native settings can change before the running turn adopts them. */
@@ -939,6 +942,26 @@ export function cardUsageFooterSegment(
   return parts.length > 0 ? parts.join(' · ') : null;
 }
 
+/** Format the effort token for the runtime identity segment and apply the
+ *  provenance wording (`selected` vs `last-execution`) shared by the mapped and
+ *  unmapped model-label branches. The mapped `Name (Effort)` form capitalizes
+ *  the token (xhigh → XHigh); the raw branch keeps the executor's casing. */
+function runtimeEffortLabel(
+  reasoningEffort: string | undefined,
+  source: CardUsageSnapshot['reasoningEffortSource'],
+  locale: Locale | undefined,
+  capitalize: boolean,
+): string {
+  const compact = compactRuntimeLabel(reasoningEffort, 10);
+  if (!compact) return '';
+  const effort = capitalize
+    ? (compact === 'xhigh' ? 'XHigh' : compact.charAt(0).toUpperCase() + compact.slice(1))
+    : compact;
+  if (source === 'selected') return t('card.usage.effort_selected', { effort }, locale);
+  if (source === 'last-execution') return t('card.usage.effort_last_execution', { effort }, locale);
+  return effort;
+}
+
 /** Runtime identity shared by status and reply cards, independent of metrics.
  * Missing model/effort is never guessed. Keep the selected model ID intact
  * within the label budget: CLIs such as Cursor encode effort in that ID. */
@@ -950,18 +973,22 @@ export function cardUsageRuntimeSegment(
   // \u2192 `es1_orange_o48`) so the card shows the bare model name, not the relay's
   // internal namespace. A value with no slash (e.g. `gpt-5.6-sol`) is untouched.
   // Keep the tail compact so the continuous usage paragraph wraps predictably.
-  const model = compactRuntimeLabel(stripModelProviderPrefix(usage.model), 64);
+  const mappedName = usage.model && usage.modelDisplayNameModel === usage.model
+    ? compactRuntimeLabel(usage.modelDisplayName, 64) : null;
+  const model = mappedName || compactRuntimeLabel(stripModelProviderPrefix(usage.model), 64);
   if (!model) return null;
+  if (mappedName) {
+    // Explicit labels own variant naming; the raw variant remains in the snapshot.
+    // The effort-source qualifier is preserved exactly as on the raw-ID path.
+    const label = runtimeEffortLabel(usage.reasoningEffort, usage.reasoningEffortSource, locale, true);
+    return `**${model}**${label ? ` (${label})` : ''}`;
+  }
   const variant = usage.modelBackendVariant === 'standard'
     ? 'Standard'
     : usage.modelBackendVariant === 'max'
       ? 'Max'
       : '';
-  const reasoningEffort = compactRuntimeLabel(usage.reasoningEffort, 10);
-  const effortLabel = reasoningEffort && usage.reasoningEffortSource === 'selected'
-    ? t('card.usage.effort_selected', { effort: reasoningEffort }, locale)
-    : reasoningEffort && usage.reasoningEffortSource === 'last-execution'
-      ? t('card.usage.effort_last_execution', { effort: reasoningEffort }, locale) : reasoningEffort;
+  const effortLabel = runtimeEffortLabel(usage.reasoningEffort, usage.reasoningEffortSource, locale, false);
   const tail = [variant, effortLabel].filter(Boolean);
   return `**${model}**${tail.length > 0 ? `\u00a0${tail.join(' · ')}` : ''}`;
 }
@@ -2031,6 +2058,8 @@ export function buildMarkdownCard(
  * must keep using their existing builders and never call this helper. */
 export function buildCanonicalFinalReplyCard(opts: {
   markdown: string;
+  /** Uploaded images use the same placement/append rules as `send --images`. */
+  imageKeys?: string[];
   feedback?: { policy: FeedbackPolicy };
   completionProposal?: CompletionProposalRecord;
   recipientOpenId?: string;
@@ -2045,9 +2074,11 @@ export function buildCanonicalFinalReplyCard(opts: {
   /** Per-bot opt-in reply-card action menu binding. */
   cardActions?: ReplyCardActionBinding;
 }): string {
-  const elements = opts.markdown
-    ? buildCardBodyElements(opts.markdown, opts.workingDir, opts.localHomeLinkMode ?? 'filesystem')
-    : [];
+  const elements = opts.imageKeys?.length
+    ? buildImageCardElements(opts.markdown, opts.imageKeys, opts.workingDir, opts.localHomeLinkMode ?? 'filesystem')
+    : opts.markdown
+      ? buildCardBodyElements(opts.markdown, opts.workingDir, opts.localHomeLinkMode ?? 'filesystem')
+      : [];
   const footerElements = buildReplyCardFooterElements({
     brand: opts.brand,
     recipientOpenIds: opts.recipientOpenId ? [opts.recipientOpenId] : [],

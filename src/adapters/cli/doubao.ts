@@ -729,14 +729,23 @@ export function createDoubaoAdapter(pathOverride?: string, deps: {
       }
       // Doubao's native key parser inserts printable text synchronously; LF is
       // Ctrl+J (newline) and Ctrl+S submits even after a trailing backslash.
-      // One literal write avoids both the clipboard probe and a delayed Enter
-      // taking over a human's replacement draft. Control-bearing text must not
-      // be interpreted as terminal keys; retain the safe paste path for it.
+      // tmux must paste the text and send Ctrl+S as a separate named key: tmux
+      // 3.8 escapes control bytes in paste buffers to printable caret notation.
+      // Other backends retain the single literal write, avoiding both a delayed
+      // Enter and a clipboard probe. Control-bearing text must not be interpreted
+      // as terminal keys; retain the safe paste path for it.
       const literalContent = submittedContent.replace(/\r\n?/g, '\n');
       if (!/[\x00-\x09\x0b-\x1f\x7f-\x9f]/.test(literalContent)) {
-        const input = `${literalContent}\x13`;
-        const sent = pty.sendUnbracketedText ? pty.sendUnbracketedText(input)
-          : pty.sendText ? pty.sendText(input) : pty.write(input);
+        let sent: void | boolean;
+        if (pty.submitUnbracketedText) {
+          sent = pty.submitUnbracketedText(literalContent, 'C-s');
+        } else if (pty.sendUnbracketedText && pty.sendSpecialKeys) {
+          sent = literalContent.length === 0 || pty.sendUnbracketedText(literalContent);
+          if (sent !== false) sent = pty.sendSpecialKeys('C-s');
+        } else {
+          const input = `${literalContent}\x13`;
+          sent = pty.sendText ? pty.sendText(input) : pty.write(input);
+        }
         if (sent === false) return { submitted: false, recheck: receipt };
         return awaitDoubaoSubmitReceipt(pty, receipt, {
           budgetMs: launchCapture ? DOUBAO_SUBMIT_CAPTURE_BUDGET_MS : DOUBAO_SUBMIT_RECEIPT_BUDGET_MS,
