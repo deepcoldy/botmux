@@ -46,6 +46,22 @@ describe('dashboard bot payload helpers', () => {
     expect(payload.larkToolBinding).toBe(false);
     expect(raw).toEqual(before);
   });
+  it('preserves saved suppressResumeSuccessNotice in offline sparse recovery', () => {
+    // 复审 R2 阻断：sparseOverridesFromRawBotConfig 的显式字段表漏了该键，
+    // daemon 离线/稀疏聚合行把已保存的静默开关显示成默认关闭。
+    const overrides = sparseOverridesFromRawBotConfig({ suppressResumeSuccessNotice: true });
+    expect(overrides.suppressResumeSuccessNotice).toBe(true);
+    const row = botDefaultsPayload({ larkAppId: 'app' }, overrides);
+    expect(row.suppressResumeSuccessNotice).toBe(true);
+
+    const explicitOff = sparseOverridesFromRawBotConfig({ suppressResumeSuccessNotice: false });
+    expect(explicitOff.suppressResumeSuccessNotice).toBe(false);
+    expect(botDefaultsPayload({ larkAppId: 'app' }, explicitOff).suppressResumeSuccessNotice).toBe(false);
+
+    expect(sparseOverridesFromRawBotConfig({}).suppressResumeSuccessNotice).toBeUndefined();
+    expect(botDefaultsPayload({ larkAppId: 'app' }, {}).suppressResumeSuccessNotice).toBe(false);
+  });
+
   it('exposes folded layout as default-on and preserves explicit classic layout', () => {
     expect(botDefaultsPayload({ larkAppId: 'app' }, {}).streamingCardFoldedLayout).toBe(true);
     expect(botDefaultsPayload({ larkAppId: 'app' }, { streamingCardFoldedLayout: false }).streamingCardFoldedLayout).toBe(false);

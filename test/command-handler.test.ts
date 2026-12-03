@@ -2573,6 +2573,38 @@ describe('handleCommand', () => {
     });
   });
 
+  it.each([
+    { outcome: 'restored' as const, reply: undefined },
+    { outcome: 'fresh' as const, reply: 'card.action.resume_success_fresh' as const },
+    { outcome: 'failed' as const, reply: 'card.action.resume_start_failed' as const },
+  ])('/resume with quiet notices preserves $outcome behavior', async ({ outcome, reply }) => {
+    vi.mocked(getBot).mockImplementation((id: string) => {
+      const bot = defaultGetBot(id);
+      return { ...bot, config: { ...bot.config, suppressResumeSuccessNotice: true } } as any;
+    });
+    const closed = makeSession({
+      status: 'closed',
+      cliId: 'copilot',
+      cliSessionId: outcome === 'fresh' ? undefined : 'cli-session-id',
+    });
+    vi.mocked(sessionStore.getOwnedSession).mockReturnValueOnce(closed);
+    vi.mocked(resumeSession).mockResolvedValueOnce(outcome === 'failed'
+      ? { ok: false, error: 'resume_start_failed' }
+      : { ok: true, ds: makeDaemonSession({ session: { ...closed, status: 'active' } }) });
+    const deps = makeDeps();
+
+    await handleCommand('/resume', ROOT_ID, makeLarkMessage(`/resume ${closed.sessionId}`), deps, LARK_APP_ID);
+
+    expect(resumeSession).toHaveBeenCalledWith(closed.sessionId, deps.activeSessions);
+    if (reply) {
+      expect(deps.sessionReply).toHaveBeenCalledWith(
+        ROOT_ID, t(reply, { cliName: 'copilot' }, 'zh'), undefined, LARK_APP_ID, 'msg_001',
+      );
+    } else {
+      expect(deps.sessionReply).not.toHaveBeenCalled();
+    }
+  });
+
   describe('/fork sub-topic', () => {
     it.each(['available', 'withdrawn', 'source changed', 'source replaced'] as const)(
       'queues a dedicated-group /fork until idle with original command %s', async condition => {
@@ -9584,6 +9616,40 @@ describe('handleCommand', () => {
       const reply = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
       expect(reply).toContain('会话已恢复');
       expect(reply).not.toContain('tmux pane');
+    });
+
+    it('/adopt <id> suppresses the ordinary resume receipt when the bot opted in', async () => {
+      const previousGetBot = vi.mocked(getBot).getMockImplementation()!;
+      vi.mocked(getBot).mockImplementation(((id?: string) => {
+        const bot = defaultGetBot(id ?? LARK_APP_ID);
+        return { ...bot, config: { ...bot.config, suppressResumeSuccessNotice: true } } as any;
+      }) as any);
+      onTestFinished(() => { vi.mocked(getBot).mockImplementation(previousGetBot); });
+      const scratch = makeDaemonSession({
+        hasHistory: false,
+        session: makeSession({ sessionId: 'scratch-session', cliId: undefined }),
+      });
+      const closed = makeSession({
+        sessionId: 'adopt-quiet-id',
+        status: 'closed',
+        cliId: 'claude-code',
+        cliSessionId: 'adopt-quiet-native-id',
+      });
+      const restored = makeDaemonSession({ session: { ...closed, status: 'active' } });
+      vi.mocked(sessionStore.getOwnedSession).mockReturnValueOnce(closed);
+      vi.mocked(resumeSession).mockResolvedValueOnce({ ok: true, ds: restored });
+      const deps = makeDeps(scratch);
+
+      await handleCommand(
+        '/adopt',
+        ROOT_ID,
+        makeLarkMessage('/adopt adopt-quiet-id'),
+        deps,
+        LARK_APP_ID,
+      );
+
+      expect(resumeSession).toHaveBeenCalledWith(closed.sessionId, deps.activeSessions);
+      expect(deps.sessionReply).not.toHaveBeenCalled();
     });
 
     it('resolves a closed Botmux session by its CLI-native id without duplicating ownership', async () => {

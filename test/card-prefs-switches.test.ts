@@ -315,3 +315,48 @@ describe('showUsageQuota card preference', () => {
     expect(f.read()[0]).not.toHaveProperty('showUsageQuota');
   });
 });
+
+describe('suppressResumeSuccessNotice quiet resume receipt switch', () => {
+  const fixture = () => createBotsFixture('quiet-resume-prefs-', [
+    { larkAppId: 'cli_quiet_resume_one', larkAppSecret: 'test', cliId: 'claude-code' },
+    { larkAppId: 'cli_quiet_resume_two', larkAppSecret: 'test', cliId: 'claude-code', suppressResumeSuccessNotice: true },
+  ]);
+
+  it('defaults off, reads the raw config, and round-trips through card-prefs and the payload', async () => {
+    const f = fixture();
+    expect(getBotCardPrefs('cli_quiet_resume_one').suppressResumeSuccessNotice).toBe(false);
+    expect(getBotCardPrefs('cli_quiet_resume_two').suppressResumeSuccessNotice).toBe(true);
+    expect(botDefaultsPayload({ larkAppId: 'cli_quiet_resume_one' } as any, f.read()[0]).suppressResumeSuccessNotice).toBe(false);
+    expect(botDefaultsPayload({ larkAppId: 'cli_quiet_resume_two' } as any, f.read()[1]).suppressResumeSuccessNotice).toBe(true);
+
+    const on = await updateBotCardPrefs('cli_quiet_resume_one', { suppressResumeSuccessNotice: true });
+    expect(on.ok).toBe(true);
+    if (on.ok) expect(on.prefs.suppressResumeSuccessNotice).toBe(true);
+    expect(f.read()[0].suppressResumeSuccessNotice).toBe(true);
+    expect(getBot('cli_quiet_resume_one').config.suppressResumeSuccessNotice).toBe(true);
+    expect(getBotCardPrefs('cli_quiet_resume_one').suppressResumeSuccessNotice).toBe(true);
+    expect(botDefaultsPayload({ larkAppId: 'cli_quiet_resume_one' } as any, f.read()[0]).suppressResumeSuccessNotice).toBe(true);
+
+    const off = await updateBotCardPrefs('cli_quiet_resume_one', { suppressResumeSuccessNotice: false });
+    expect(off.ok).toBe(true);
+    expect(f.read()[0]).not.toHaveProperty('suppressResumeSuccessNotice');
+    expect(getBot('cli_quiet_resume_one').config.suppressResumeSuccessNotice).toBeUndefined();
+    expect(getBotCardPrefs('cli_quiet_resume_one').suppressResumeSuccessNotice).toBe(false);
+  });
+
+  it('agrees with the /config field spec on and off', async () => {
+    const f = fixture();
+    const field = findConfigField('suppressResumeSuccessNotice')!;
+    expect(field).toBeTruthy();
+    expect(field.kind).toBe('boolean');
+    expect(field.effect).toBe('immediate');
+
+    expect((await applyConfigField('cli_quiet_resume_one', field, true)).ok).toBe(true);
+    expect(getBotCardPrefs('cli_quiet_resume_one').suppressResumeSuccessNotice).toBe(true);
+    expect(f.read()[0].suppressResumeSuccessNotice).toBe(true);
+
+    expect((await applyConfigField('cli_quiet_resume_one', field, false)).ok).toBe(true);
+    expect(getBotCardPrefs('cli_quiet_resume_one').suppressResumeSuccessNotice).toBe(false);
+    expect(f.read()[0]).not.toHaveProperty('suppressResumeSuccessNotice');
+  });
+});

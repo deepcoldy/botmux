@@ -458,25 +458,29 @@ describe('contract gateway and real worker boundaries', () => {
     expect(readBridgeTurnJournal(journalPath)).toEqual([]);
   });
 
-  it.each([true, false])('does not let a retired %s-filter capture poison the next runtime screen cache', async delayedFilter => {
+  it('does not let a retired coalesced screen capture poison the next runtime screen cache', async () => {
     vi.useFakeTimers();
     const s = fixture();
     const scope = new WorkerSessionEventScope(s.ref, s.worker);
     const first = scope.beginRuntime(); scope.assign(first.bindingId, s.runtime);
     const messages: any[] = [];
-    const captures: Array<{ backend: unknown; filter: boolean; resolve: (value: any) => void }> = [];
+    const captures: Array<{ backend: unknown; options: any; resolve: (value: any) => void }> = [];
     let status = 'working';
+    const oldBackend = { id: 'old' };
     const env: any = {
       workerSessionEventScope: scope, renderCols: 160, renderRows: 40,
       TerminalRenderer: class { rawSnapshot() { return ''; } }, PromptSuggestionPublisher, promptSuggestionReportTurn,
       turnTerminalEmitted: () => false,
-      awaitingFirstPrompt: false, backend: { id: 'old' }, cliSpawnGeneration: 1, cliAdapter: {},
+      awaitingFirstPrompt: false, backend: oldBackend, cliSpawnGeneration: 1, cliAdapter: {},
       lastInitConfig: { cliId: 'grok' }, SCREEN_UPDATE_INTERVAL_MS: 100,
       observedPaneGridRevision: 0, lastPtyActivityAtMs: 1, lastAnalyzerSnapshot: '',
       shouldCaptureScreen: ({ ptyActivity, lastCapturedPtyActivity }: any) => ptyActivity !== lastCapturedPtyActivity,
       isScreenSelfDriven: () => false,
+      // The screen tick coalesces the card filter and the analyzer's unfiltered
+      // view into ONE capture (includeUnfiltered). The queue records the call
+      // shape so the single-frame contract is pinned at the real worker boundary.
       snapshotToText: (backend: unknown, _cols: number, _rows: number, options: any) =>
-        new Promise(resolve => captures.push({ backend, filter: options.filter, resolve })),
+        new Promise(resolve => captures.push({ backend, options, resolve })),
       hasCurrentSessionRuntime: () => scope.isCurrentContext(), projectedRuntimeScreenStatus: () => status,
       observeTraexAutoModelCapacity() {},
       classifyUsageLimitWithNativeEvidence: (_text: string, value: string) => ({ status: value }),
@@ -487,31 +491,51 @@ describe('contract gateway and real worker boundaries', () => {
     env.snapshotWithLatestRuntimeStatus = loadWorkerFunction('snapshotWithLatestRuntimeStatus', env);
     const metadata = loadWorkerFunction<(message: any) => any>('sessionEventMetadata', env);
     loadWorkerFunction<() => void>('startScreenUpdates', env)();
-    const finish = async (capture: (typeof captures)[number], text: string) => {
-      capture.resolve({ content: text, cols: 160, rows: 40, ansi: text });
+    const finish = async (capture: (typeof captures)[number], value: any) => {
+      capture.resolve(value);
       await vi.advanceTimersByTimeAsync(0);
     };
+    const newFrame = { content: 'NEW', unfilteredContent: 'RAW-NEW', cols: 160, rows: 40, ansi: 'NEW' };
+    const retiredFrame = { content: 'OLD-CARD', unfilteredContent: 'OLD-ANALYZER', cols: 160, rows: 40, ansi: 'OLD' };
+
+    // First tick on the old runtime: exactly one coalesced capture, still pending.
     await vi.advanceTimersByTimeAsync(100);
-    if (!delayedFilter) await finish(captures.shift()!, 'OLD');
-    const delayed = captures.shift()!;
-    expect(delayed.filter).toBe(delayedFilter);
+    expect(captures).toHaveLength(1);
+    const retired = captures.shift()!;
+    expect(retired.backend).toBe(oldBackend);
+    expect(retired.options).toMatchObject({ filter: true, includeUnfiltered: true });
+    expect(retired.options.cells).toBeUndefined();
+
+    // The runtime is replaced while the old capture is still in flight.
     const nextBinding = scope.beginRuntime();
     const next = s.controller.reserveBinding(nextBinding.bindingId, s.worker);
     s.controller.bindRuntime(nextBinding.bindingId, s.worker,
       { backend: 'pty', physicalId: 'next-process', proof: 'process_start' });
     scope.assign(nextBinding.bindingId, next);
     env.backend = { id: 'new' }; env.cliSpawnGeneration++; env.lastPtyActivityAtMs++;
+
+    // The new runtime's tick issues its own single capture; the card content and
+    // the analyzer cache both come from that same resolved frame.
     await vi.advanceTimersByTimeAsync(100);
-    const filtered = captures.shift()!;
-    expect(filtered.backend).toBe(env.backend);
-    await finish(filtered, 'NEW');
-    const raw = captures.shift()!;
-    expect(raw.backend).toBe(env.backend);
-    await finish(raw, 'RAW-NEW');
-    expect(messages).toHaveLength(1);
-    await finish(delayed, 'OLD-RETIRED-CONTENT');
+    expect(captures).toHaveLength(1);
+    const current = captures.shift()!;
+    expect(current.backend).toBe(env.backend);
+    expect(current.options).toMatchObject({ filter: true, includeUnfiltered: true });
+    await finish(current, newFrame);
     expect(captures).toHaveLength(0);
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toMatchObject({ content: 'NEW', status: 'working' });
     expect(env.lastAnalyzerSnapshot).toBe('RAW-NEW');
+
+    // The retired old-runtime capture resolves late. The ownership fence drops
+    // it before commit: no extra capture, no message, no cache overwrite.
+    await finish(retired, retiredFrame);
+    expect(captures).toHaveLength(0);
+    expect(messages).toHaveLength(1);
+    expect(env.lastAnalyzerSnapshot).toBe('RAW-NEW');
+
+    // A status-only tick on the new runtime reuses the committed card content
+    // and reports under the new contract scope.
     status = 'idle';
     await vi.advanceTimersByTimeAsync(100);
     expect(messages).toHaveLength(2);

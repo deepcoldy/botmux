@@ -27,6 +27,24 @@ const INPUT_ECHO_RE = /^[❯>]\s+\S/;
 /** Empty or whitespace-only */
 const BLANK_RE = /^\s*$/;
 
+function joinViewportLines(lines: string[], filter: boolean): string {
+  let start = 0;
+  let end = lines.length;
+  if (filter) {
+    while (start < end && BLANK_RE.test(lines[start])) start++;
+  }
+  while (end > start && BLANK_RE.test(lines[end - 1])) end--;
+  return (start === 0 && end === lines.length ? lines : lines.slice(start, end)).join('\n');
+}
+
+/** Apply the card's prompt filtering to an already decoded viewport. */
+export function filterViewportText(unfiltered: string): string {
+  return joinViewportLines(
+    unfiltered.split('\n').filter(line => !BARE_PROMPT_RE.test(line) && !INPUT_ECHO_RE.test(line)),
+    true,
+  );
+}
+
 /** Hard upper bound — protects snapshot/PNG memory if a pane is reported as
  *  unreasonably wide. Below this, the actual read width is the xterm's real
  *  cols (PTY_COLS=160 for spawned sessions, source pane width for adopt
@@ -63,12 +81,7 @@ export function readViewportText(
     lines.push(s);
   }
 
-  if (opts.filter) {
-    while (lines.length > 0 && BLANK_RE.test(lines[0])) lines.shift();
-  }
-  while (lines.length > 0 && BLANK_RE.test(lines[lines.length - 1])) lines.pop();
-
-  return lines.join('\n');
+  return joinViewportLines(lines, opts.filter);
 }
 
 export class TerminalRenderer {
