@@ -38,15 +38,16 @@ describe('owner group follow', () => {
     const token = vi.fn(async (owner: string, _signal: AbortSignal): Promise<string | null> => `token:${owner}`);
     const listChats = vi.fn(async (_token: string, _signal: AbortSignal) => [...chats]);
     const listBotChats = vi.fn(async (_signal: AbortSignal) => [...botChats]);
+    const getChatUserCount = vi.fn(async (_chatId: string, _token: string, _signal: AbortSignal) => 10);
     const invite = vi.fn(async (chatId: string, _token: string, _signal: AbortSignal) => { botChats.push(chatId); });
     const notify = vi.fn(async (_owner: string, _chat?: string, _issue?: OwnerGroupFollowIssue) => {});
-    const deps = { appId: 'cli_follow', dataDir: dir, context: () => context, token, listChats, listBotChats, invite,
+    const deps = { appId: 'cli_follow', dataDir: dir, context: () => context, token, listChats, listBotChats, getChatUserCount, invite,
       notify: (owner: string, chat: string | undefined, issue: OwnerGroupFollowIssue | undefined, _current: () => boolean) =>
         issue ? notify(owner, chat, issue) : notify(owner, chat), log: vi.fn() };
     const follower = createOwnerGroupFollower(deps); followers.push(follower);
     const store = new OwnerGroupFollowStore(dir, deps.appId);
     return {
-      follower, store, deps, token, listChats, listBotChats, invite, notify,
+      follower, store, deps, token, listChats, listBotChats, getChatUserCount, invite, notify,
       context: () => context,
       setContext(value: OwnerGroupFollowContext, notifyChange = false) { context = value; if (notifyChange) notifyOwnerGroupFollowChanged(deps.appId); },
       chats(value: (string | OwnerFollowChatItem)[]) { chats = value; }, bots(value: string[]) { botChats = value; },
@@ -155,6 +156,121 @@ describe('owner group follow', () => {
     await h.scan();
     expect(h.listChats).toHaveBeenLastCalledWith('scan-token', expect.any(AbortSignal));
     expect(h.invite).toHaveBeenCalledWith('oc_new', 'rotated-token', expect.any(AbortSignal));
+  });
+  it('checks membership when default Oncall is enabled while waiting for a fresh token', async () => {
+    const h = harness();
+    await h.scan();
+    h.chats(['oc_old', 'oc_new']);
+    const requested = deferred<void>();
+    const token = deferred<string>();
+    h.token.mockResolvedValueOnce('listing-token').mockImplementationOnce(() => {
+      requested.resolve();
+      return token.promise;
+    });
+    h.getChatUserCount.mockResolvedValue(51);
+    const scan = h.scan();
+    await requested.promise;
+    h.setContext({ ...h.context(), defaultOncallEnabled: true });
+    token.resolve('fresh-token');
+    await scan;
+    expect(h.getChatUserCount).toHaveBeenCalledWith('oc_new', 'fresh-token', expect.any(AbortSignal));
+    expect(h.invite).not.toHaveBeenCalled();
+  });
+  it.each([null, 'rotated-token'])('resolves the owner credential after the group detail request (%s)', async replacement => {
+    const h = harness();
+    h.setContext({ ...h.context(), defaultOncallEnabled: true });
+    await h.scan();
+    h.chats(['oc_old', 'oc_new']);
+    const requested = deferred<void>();
+    const count = deferred<number>();
+    h.getChatUserCount.mockImplementationOnce(() => {
+      requested.resolve();
+      return count.promise;
+    });
+    const scan = h.scan();
+    await requested.promise;
+    h.token.mockResolvedValue(replacement);
+    count.resolve(10);
+    await scan;
+    if (replacement) {
+      expect(h.invite).toHaveBeenCalledExactlyOnceWith('oc_new', replacement, expect.any(AbortSignal));
+    } else {
+      expect(h.invite).not.toHaveBeenCalled();
+      expect(h.store.read()?.entries.oc_new).toEqual({ status: 'pending', attempts: 0 });
+      expect(h.notify).toHaveBeenCalledExactlyOnceWith('ou_owner', undefined);
+    }
+  });
+  it.each(['oncall-off', 'follow-off', 'lower-limit', 'removal'] as const)
+  ('honors %s while the group detail request is in flight', async change => {
+    const h = harness();
+    h.setContext({ ...h.context(), defaultOncallEnabled: true });
+    await h.scan();
+    h.chats(['oc_old', 'oc_new']);
+    const requested = deferred<void>();
+    const count = deferred<number>();
+    h.getChatUserCount.mockImplementationOnce(() => {
+      requested.resolve();
+      return count.promise;
+    });
+    const scan = h.scan();
+    await requested.promise;
+    if (change === 'oncall-off') h.setContext({ ...h.context(), defaultOncallEnabled: false });
+    if (change === 'follow-off') h.setContext({ ...h.context(), config: { enabled: false } }, true);
+    if (change === 'lower-limit') h.setContext({ ...h.context(), config: { enabled: true, maxOncallChatMembers: 9 } });
+    if (change === 'removal') h.store.removed('oc_new');
+    count.resolve(change === 'oncall-off' || change === 'removal' ? 51 : 10);
+    await scan;
+    expect(h.invite).toHaveBeenCalledTimes(change === 'oncall-off' ? 1 : 0);
+    if (change === 'removal') expect(h.store.read()?.entries.oc_new?.status).toBe('removed');
+  });
+  it.each(['oncall-off', 'follow-off-on', 'lower-limit', 'excluded'] as const)
+  ('honors %s while the final credential request is in flight', async change => {
+    const h = harness();
+    h.setContext({ ...h.context(), defaultOncallEnabled: true });
+    await h.scan();
+    h.chats(['oc_old', 'oc_new']);
+    const requested = deferred<void>();
+    const token = deferred<string>();
+    h.token.mockResolvedValueOnce('listing-token').mockResolvedValueOnce('detail-token').mockImplementationOnce(() => {
+      requested.resolve();
+      return token.promise;
+    });
+    h.getChatUserCount.mockResolvedValue(change === 'oncall-off' ? 51 : 10);
+    const scan = h.scan();
+    await Promise.race([requested.promise, scan]);
+    expect(h.getChatUserCount).toHaveBeenCalledExactlyOnceWith('oc_new', 'detail-token', expect.any(AbortSignal));
+    if (change === 'oncall-off') h.setContext({ ...h.context(), defaultOncallEnabled: false });
+    if (change === 'follow-off-on') {
+      h.setContext({ ...h.context(), config: { enabled: false } }, true);
+      h.setContext({ ...h.context(), config: { enabled: true } }, true);
+    }
+    if (change === 'lower-limit') h.setContext({ ...h.context(), config: { enabled: true, maxOncallChatMembers: 9 } });
+    if (change === 'excluded') h.setContext({ ...h.context(), config: { enabled: true, excludeChatIds: ['oc_new'] } });
+    token.resolve('write-token');
+    await scan;
+    if (change === 'oncall-off') {
+      expect(h.invite).toHaveBeenCalledExactlyOnceWith('oc_new', 'write-token', expect.any(AbortSignal));
+    } else {
+      expect(h.invite).not.toHaveBeenCalled();
+    }
+  });
+  it('checks a fresh count for each due invitation retry after the existing backoff', async () => {
+    const h = harness();
+    h.setContext({ ...h.context(), defaultOncallEnabled: true });
+    await h.scan();
+    h.chats(['oc_old', 'oc_new']);
+    h.invite.mockRejectedValue(new OwnerGroupFollowError(true));
+    await h.scan();
+    await h.scan();
+    expect(h.invite).toHaveBeenCalledTimes(2);
+    await h.scan();
+    expect(h.getChatUserCount).toHaveBeenCalledTimes(2);
+    h.getChatUserCount.mockResolvedValue(51);
+    await h.scan();
+    expect(h.getChatUserCount).toHaveBeenCalledTimes(3);
+    expect(h.invite).toHaveBeenCalledTimes(2);
+    await h.scan();
+    expect(h.deps.log).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/oc_new.*51.*50/));
   });
   it('requires a successful bot membership snapshot before inviting', async () => {
     const h = harness(); await h.scan(); h.chats(['oc_old', 'oc_new']);
