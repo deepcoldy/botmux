@@ -35,6 +35,7 @@ import {
   structuredMentionRefs,
   unwrapUserDslContent,
 } from '../im/lark/message-parser.js';
+import { extractFeishuCardMarkdownImageKeys } from '../im/lark/card-markdown-image-references.js';
 import { fetchMergeForwardItems } from '../im/lark/merge-forward.js';
 import { ResourceTooLargeError } from '../im/lark/resource-range-download.js';
 import { stripTrailingGroupContextCardPurposeMarker } from '../im/lark/group-context-card.js';
@@ -77,11 +78,17 @@ export interface HistoryCardHeader {
   textTags?: Array<{ text: string; color?: string }>;
 }
 
+export interface HistoryLocalizedCardText {
+  title?: string;
+  blocks: Array<{ kind: 'plain' | 'markdown'; text: string }>;
+}
+
 export interface HistoryCardData {
   schema: '2.0' | '1.0' | 'simplified';
   header?: HistoryCardHeader;
   elements: Record<string, unknown>[];
   source?: 'cache' | 'live' | 'merged';
+  localizedText?: { default: HistoryLocalizedCardText; en?: HistoryLocalizedCardText };
   fallbackText?: string;
 }
 
@@ -628,7 +635,18 @@ export function parsePostParts(rawContent: string, mentions: readonly HistoryMen
     return rawContent ? parseInlineTextParts(rawContent, mentions) : [];
   }
   if (!isPlainObject(parsed)) return [];
-  const { title, content } = resolvePostBody(parsed);
+  const legacy = resolvePostBody(parsed);
+  const { title } = legacy;
+  // Feishu GET flattens Markdown tables and lists into legacy text paragraphs.
+  // Keep the typed projection for mentions, links and media with download keys.
+  const rich = parsed.content_v2;
+  const textOnly = mentions.length === 0 && legacy.content.length > 0 && legacy.content.every(row =>
+    Array.isArray(row) && row.every(node => isPlainObject(node) && node.tag === 'text'
+      && (node.style === undefined || (Array.isArray(node.style) && node.style.length === 0))));
+  const originalMarkdown = Array.isArray(parsed.content) && textOnly && Array.isArray(rich) && rich.length > 0
+    && rich.every(row => Array.isArray(row) && row.length === 1 && isPlainObject(row[0])
+      && row[0].tag === 'md' && typeof row[0].text === 'string' && row[0].text.trim());
+  const content = originalMarkdown ? rich : legacy.content;
   const parts: HistoryMessagePart[] = [];
   if (typeof title === 'string' && title.trim()) {
     parts.push({ type: 'title', text: title.trim() });
@@ -821,6 +839,88 @@ function extractCardHeader(card: Record<string, unknown>): HistoryCardHeader | u
   };
 }
 
+// Schema 1.0 global translations replace the body with a locale-keyed list.
+// Keep at most the two readable summaries the Dashboard can display.
+const CARD_LOCALES = ['en_us', 'zh_cn', 'zh_hk', 'zh_tw', 'ja_jp', 'id_id', 'vi_vn', 'th_th',
+  'pt_br', 'es_es', 'ko_kr', 'de_de', 'fr_fr', 'it_it', 'ru_ru', 'ms_my'];
+
+// Code points with the Unicode Default_Ignorable property: zero-width
+// spaces/joiners/marks, bidi controls and isolates (U+202E, U+2066-U+2069),
+// soft hyphen (U+00AD), standalone variation selectors (U+FE0F), BOM and
+// other format characters. A translation body made only of these has no
+// visible glyph and must count as unreadable, matching the blank output the
+// Markdown renderer produces after stripping zero-width characters. The
+// property covers the full set instead of a hand-maintained range list.
+const INVISIBLE_CARD_CHARS_RE = /\p{Default_Ignorable_Code_Point}/gu;
+
+function hasVisibleCardText(text: string): boolean {
+  return text.replace(INVISIBLE_CARD_CHARS_RE, '').trim().length > 0;
+}
+
+// Extract a localized block's text while preserving the original outer
+// whitespace: a leading run of four spaces is the Markdown indented-code-block
+// marker; trimming the whole body strips it and changes the rendered
+// semantics. Internal botmux markers are still removed.
+// Returns undefined when the field has no visible content, including a body
+// that only contains zero-width characters.
+function extractLocalizedBlockText(field: unknown): string | undefined {
+  let raw: string | undefined;
+  if (typeof field === 'string') {
+    raw = field;
+  } else if (isPlainObject(field) && typeof field.content === 'string') {
+    raw = field.content;
+  }
+  if (raw === undefined) return undefined;
+  const cleaned = stripBotmuxInternalMarkersFromString(raw);
+  return hasVisibleCardText(cleaned) ? cleaned : undefined;
+}
+
+function visibleLocaleBlocks(elements: unknown): HistoryLocalizedCardText['blocks'] {
+  const blocks: HistoryLocalizedCardText['blocks'] = [];
+  if (!Array.isArray(elements)) return blocks;
+  function add(node: unknown): void {
+    if (!isPlainObject(node) || (node.tag !== 'plain_text' && node.tag !== 'markdown' && node.tag !== 'lark_md')) return;
+    const text = extractLocalizedBlockText(node);
+    if (text) blocks.push({ kind: node.tag === 'plain_text' ? 'plain' : 'markdown', text });
+  }
+  for (const element of elements) {
+    if (!isPlainObject(element)) continue;
+    if (element.tag === 'div') {
+      add(element.text);
+      if (Array.isArray(element.fields)) {
+        for (const field of element.fields) if (isPlainObject(field)) add(field.text);
+      }
+    } else if (element.tag === 'action' && Array.isArray(element.actions)) {
+      for (const action of element.actions) if (isPlainObject(action) && action.tag === 'button') add(action.text);
+    } else {
+      add(element);
+    }
+  }
+  return blocks;
+}
+
+function localizedCardText(card: Record<string, unknown>): HistoryCardData['localizedText'] {
+  if ((card.schema != null && card.schema !== '1.0') || !isPlainObject(card.i18n_elements)) return undefined;
+  const bodies = card.i18n_elements;
+  const header = isPlainObject(card.header) ? card.header : undefined;
+  const title = isPlainObject(header?.title) ? header.title : undefined;
+  const titles = isPlainObject(title?.i18n) ? title.i18n : undefined;
+  const cache = new Map<string, HistoryLocalizedCardText | undefined>();
+  function read(locale: string): HistoryLocalizedCardText | undefined {
+    if (!cache.has(locale)) {
+      const blocks = visibleLocaleBlocks(bodies[locale]);
+      const label = extractCardTextField(titles?.[locale]) ?? extractCardTextField(title);
+      cache.set(locale, blocks.length ? { blocks, ...(label ? { title: label } : {}) } : undefined);
+    }
+    return cache.get(locale);
+  }
+  const fallback = CARD_LOCALES.find(locale => read(locale));
+  if (!fallback) return undefined;
+  const en = read('en_us') ?? read(fallback)!;
+  const zh = read('zh_cn') ?? read('zh_hk') ?? read('zh_tw') ?? en;
+  return { default: zh, ...(en !== zh ? { en } : {}) };
+}
+
 export function normalizeCardData(
   rawCard: Record<string, unknown>,
   source: 'cache' | 'live' | 'merged',
@@ -849,6 +949,13 @@ export function normalizeCardData(
       source,
       ...(fallbackText ? { fallbackText } : {}),
     };
+  }
+
+  if (!Array.isArray(rawCard.elements) || rawCard.elements.length === 0) {
+    const localizedText = localizedCardText(rawCard);
+    if (localizedText) {
+      return { schema: '1.0', ...(header ? { header } : {}), elements: [], source, localizedText };
+    }
   }
 
   if (Array.isArray(rawCard.elements)) {
@@ -1530,6 +1637,8 @@ function collectPartResourceKeys(parts: readonly HistoryMessagePart[] | undefine
   for (const part of parts) {
     if (part.type === 'paragraph') {
       keys.push(...collectPartResourceKeys(part.children));
+    } else if (part.type === 'markdown') {
+      keys.push(...extractFeishuCardMarkdownImageKeys(part.text));
     } else if (part.type === 'image') {
       keys.push(part.imageKey);
     } else if (part.type === 'file' || part.type === 'audio' || part.type === 'sticker') {

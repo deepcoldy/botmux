@@ -159,8 +159,13 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.substituteEnabled', 'botDefaults.substituteTargets', 'botDefaults.substituteChats',
       'botDefaults.substituteExcludedChats', 'botDefaults.substituteReplyMode', 'botDefaults.substituteDisclosure',
       'botDefaults.substituteControlCard', 'botDefaults.substituteTopicGroups', 'botDefaults.substituteTopicActive',
-      'botDefaults.substituteKeywords',
+      'botDefaults.substituteKeywords', 'botDefaults.substituteTopicSessions', 'botDefaults.substituteIntentPlugin',
     ],
+  },
+  {
+    id: 'substitute-routes',
+    tab: 'sessions',
+    titleKey: 'substituteRoutes.title',
   },
   {
     id: 'command-trigger',
@@ -213,7 +218,8 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     tab: 'security',
     titleKey: 'botDefaults.sectionGrant',
     fieldKeys: [
-      'botDefaults.p2pOpen', 'botDefaults.scheduleCreateByTalkers', 'botDefaults.restrictGrant', 'botDefaults.autoGrantCard',
+      'botDefaults.p2pOpen', 'botDefaults.scheduleCreateByTalkers', 'botDefaults.workflowAutoApproveHumanGates',
+      'botDefaults.autoApprovePermissionRequests', 'botDefaults.restrictGrant', 'botDefaults.autoGrantCard',
       'botDefaults.grantRequestToOwnerDm', 'botDefaults.trustSameOwnerBots', 'botDefaults.grantDelegateBots',
       'botDefaults.grantDurationDefault', 'botDefaults.quotaDefault',
     ],
@@ -714,6 +720,10 @@ export type BotDefaultsRow = {
   regularGroupReplyMode?: string;
   regularGroupMentionMode?: string;
   substituteMode?: BotSubstituteMode | null;
+  /** 替身意图判定插件 id；null/缺省 = 不接判定插件，沿用现有替身路由。 */
+  substituteIntentPlugin?: string | null;
+  /** 普通群替身问题是否按消息开独立话题会话；缺省/false = 共享群会话。 */
+  substituteTopicSessions?: boolean;
   feedback?: FeedbackPolicyLayer | null;
   oncallGroup?: import('../../services/oncall-group-policy.js').OncallGroupPolicy | null;
   /** 管家（决策看板）配置；null / 缺省 = 未开启。 */
@@ -769,6 +779,8 @@ export type BotDefaultsRow = {
   restrictGrantCommands?: boolean;
   p2pOpen?: boolean;
   scheduleCreateByTalkers?: boolean;
+  workflowAutoApproveHumanGates?: boolean;
+  autoApprovePermissionRequests?: boolean;
   grantRequestToOwnerDm?: boolean;
   trustSameOwnerBots?: boolean;
   grantDelegateBots?: string[];
@@ -871,7 +883,8 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
     ['trigger-user-auth', bot.triggerUserAuth?.enabled],
     ['lark-tool-binding', bot.larkToolBinding === false || bot.larkUserOwnerFallback === false],
     ['approval-compat', bot.autoAvoidApproval === false],
-    ['grant', bot.p2pOpen || bot.scheduleCreateByTalkers || bot.restrictGrantCommands || bot.autoGrantRequestCards === false
+    ['grant', bot.p2pOpen || bot.scheduleCreateByTalkers || bot.workflowAutoApproveHumanGates
+      || bot.autoApprovePermissionRequests || bot.restrictGrantCommands || bot.autoGrantRequestCards === false
       || bot.grantRequestToOwnerDm || bot.trustSameOwnerBots === false || bot.grantDelegateBots?.length
       || bot.grantDefaultDurationMs != null || bot.messageQuotaDefaultLimit != null],
     ['blocked-users', bot.blockedUsersConfigured !== false],

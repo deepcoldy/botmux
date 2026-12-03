@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { parseSessionCommandForTest } from '../src/cli/session-command.js';
+import { parseSessionCommandForTest, sessionStartOutcome } from '../src/cli/session-command.js';
 
 describe('session command parsing', () => {
   it('parses the headless MVP start command', () => {
@@ -105,5 +105,34 @@ describe('session command parsing', () => {
       headlessSubcommand: 'list',
       json: true,
     });
+  });
+});
+
+describe('session start hand-off from headless run --wait', () => {
+  const submitted = {
+    created: { headlessId: 'hl_1', sessionId: 'sess_1' },
+    trigger: { triggerId: 'trg_1' },
+  };
+
+  it('keeps the compact shape and exit 1 when the wait times out', () => {
+    const outcome = sessionStartOutcome({ status: 1, stdout: JSON.stringify({
+      ...submitted, ok: false, result: { ok: false, triggerId: 'trg_1', state: 'running', timedOut: true },
+    }) });
+    expect(outcome).toMatchObject({ kind: 'compact', code: 1, output: {
+      ok: false, sessionId: 'hl_1', triggerId: 'trg_1', state: 'running', result: { timedOut: true },
+    } });
+  });
+
+  it('passes a non-zero exit without a wait result through unchanged', () => {
+    expect(sessionStartOutcome({ status: 1, stdout: JSON.stringify({ ok: false, error: 'no daemon' }) }))
+      .toEqual({ kind: 'passthrough', code: 1 });
+    expect(sessionStartOutcome({ status: 2, stdout: 'usage: …' })).toEqual({ kind: 'passthrough', code: 2 });
+  });
+
+  it('keeps exit 0 for a completed turn and rejects unparseable success output', () => {
+    expect(sessionStartOutcome({ status: 0, stdout: JSON.stringify({
+      ...submitted, ok: true, result: { ok: true, state: 'completed', output: { content: 'done' } },
+    }) })).toMatchObject({ kind: 'compact', code: 0, output: { ok: true, state: 'completed' } });
+    expect(sessionStartOutcome({ status: 0, stdout: 'not json' })).toMatchObject({ kind: 'invalid' });
   });
 });

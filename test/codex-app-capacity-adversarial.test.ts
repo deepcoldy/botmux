@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { generateKeyPairSync } from 'node:crypto';
 import * as recovery from '../src/services/ordinary-turn-recovery.js';
 import { CODEX_CAPACITY_ERROR_CODE } from '../src/services/codex-transcript.js';
-import { codexCapacityRecoveryCli } from '../src/services/codex-app-failure.js';
+import { codexCapacityRecoveryCli, codexRecoveryEnabled } from '../src/services/codex-app-failure.js';
 import { runnerFinalOutcome, codexAppSettlementOutcome, appRunnerSilenceDisposition } from '../src/services/runner-final-outcome.js';
 import { isNativeGatewayCoreProcess } from '../src/core/runtime-mode.js';
 import { isCodexAppCliId } from '../src/adapters/cli/types.js';
@@ -62,7 +62,7 @@ describe('capacity recovery adversarial interleavings', () => {
     h.botCfg.codexCapacityRecovery = false;
     h.persist.mockImplementation(() => { throw new Error('disk unavailable'); });
     const dispose = loadWorkerPoolFunction<any>('disposeIneligibleOrdinaryTurnRecovery', {
-      codexCapacityRecoveryCli, sessionCliId: () => 'codex-app',
+      codexCapacityRecoveryCli, codexRecoveryEnabled, sessionCliId: () => 'codex-app',
       ordinaryTurnRecoveryEligible: () => true, ordinaryTurnRecoveryStillOwnsSession: () => true,
       cancelOrdinaryRecoveryForUserInput: recovery.cancelOrdinaryTurnRecoveryForUserInput,
       disposeOrdinaryTurnRecovery: recovery.disposeOrdinaryTurnRecovery,
