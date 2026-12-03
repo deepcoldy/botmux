@@ -255,6 +255,8 @@ export interface SpawnOpts {
   cols: number;
   rows: number;
   env: Record<string, string>;
+  /** Record the initial pane for the fenced Claude draft experiment only. */
+  captureClaudeFramedDraftPane?: boolean;
   /**
    * Per-bot env (bots.json `env`) to inject into the CLI process ONLY. Kept
    * separate from `env` on purpose: the persistent backends (tmux/zellij/zmx) must

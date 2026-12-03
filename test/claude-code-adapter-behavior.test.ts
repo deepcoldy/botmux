@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { claudeCommandRecordMarker, createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
-import type { PtyHandle } from '../src/adapters/cli/types.js';
+import type { PtyHandle, WriteInputContext } from '../src/adapters/cli/types.js';
 
 const tempDirs: string[] = [];
 afterEach(() => {
@@ -64,9 +64,11 @@ describe('Claude submission transport acceptance', () => {
     writeFileSync(file, '');
     return { write: vi.fn(), sendText: vi.fn(), sendSpecialKeys: vi.fn(), claudeJsonlPath: file };
   }
-  async function submit(pty: PtyHandle, content = '<user_message>\n中文第一行\nsecond line\n</user_message>') {
+  async function submit(
+    pty: PtyHandle, content = '<user_message>\n中文第一行\nsecond line\n</user_message>', context?: WriteInputContext,
+  ) {
     vi.useFakeTimers();
-    const pending = createClaudeCodeAdapter().writeInput(pty, content);
+    const pending = createClaudeCodeAdapter().writeInput(pty, content, context);
     await vi.runAllTimersAsync();
     return pending;
   }
@@ -85,6 +87,78 @@ describe('Claude submission transport acceptance', () => {
     expect(pty.sendText).not.toHaveBeenCalled();
     expect(pty.sendSpecialKeys).toHaveBeenCalledExactlyOnceWith('Enter');
   });
+
+  it('issues one scoped frame and submit key, then accepts a delayed transcript passively', async () => {
+    const pty = handle();
+    const content = ['中文;', 'cafe\u0301\tline with a backslash \\', 'emoji 🙂'].join('\n');
+    const events: string[] = [];
+    const paste = vi.fn(() => { events.push('draft'); return true; });
+    pty.sendSpecialKeys = vi.fn(() => {
+      events.push('submit');
+      setTimeout(() => {
+        appendFileSync(pty.claudeJsonlPath!, JSON.stringify({
+          type: 'queue-operation', operation: 'enqueue', content, timestamp: new Date().toISOString(),
+        }) + '\n');
+      }, 1300);
+      return true;
+    });
+    vi.stubEnv('CLAUDE_CODE_SUBMIT_KEY', 'meta+enter');
+    try {
+      const result = await submit(pty, content, { claudeTmuxFramedDraft: {
+        paste, current: () => true, submit: keys => pty.sendSpecialKeys!(...keys) !== false,
+      } });
+      expect(result?.submitted).not.toBe(false);
+      expect(paste).toHaveBeenCalledExactlyOnceWith(content);
+      expect(pty.sendText).not.toHaveBeenCalled();
+      expect(pty.sendSpecialKeys).toHaveBeenCalledExactlyOnceWith('M-Enter');
+      expect(events).toEqual(['draft', 'submit']);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('keeps controls out of framed drafts before attempting transport', async () => {
+    const pty = handle();
+    const content = 'literal\x1b[201~term';
+    const paste = vi.fn(() => true);
+    pty.sendSpecialKeys = vi.fn(() => {
+      appendFileSync(pty.claudeJsonlPath!, JSON.stringify({
+        type: 'queue-operation', operation: 'enqueue', content, timestamp: new Date().toISOString(),
+      }) + '\n');
+      return true;
+    });
+    const submitFramed = vi.fn(() => false);
+    const result = await submit(pty, content, { claudeTmuxFramedDraft: { paste, current: () => true, submit: submitFramed } });
+    expect(paste).not.toHaveBeenCalled();
+    expect(submitFramed).not.toHaveBeenCalled();
+    expect(pty.sendText).toHaveBeenCalledExactlyOnceWith(content);
+    expect(result?.suppressDeferredComposerResubmit).toBeUndefined();
+  });
+
+  it.each(['ambiguous frame', 'stale before frame', 'stale after frame'] as const)(
+    'retains late receipts without a second delivery after %s', async reason => {
+      const pty = handle();
+      const content = 'exact scoped draft 中文';
+      let current = reason !== 'stale before frame';
+      const paste = vi.fn(() => {
+        if (reason === 'stale after frame') current = false;
+        return reason !== 'ambiguous frame';
+      });
+      const submitFramed = vi.fn(() => false);
+      const result = await submit(pty, content, { claudeTmuxFramedDraft: { paste, current: () => current, submit: submitFramed } });
+      expect(result?.submitted).toBe(false);
+      expect(result?.suppressDeferredComposerResubmit).toBe(true);
+      expect(paste).toHaveBeenCalledTimes(reason === 'stale before frame' ? 0 : 1);
+      expect(pty.sendText).not.toHaveBeenCalled();
+      expect(pty.sendSpecialKeys).not.toHaveBeenCalled();
+      expect(submitFramed).not.toHaveBeenCalled();
+      appendFileSync(pty.claudeJsonlPath!, JSON.stringify({
+        type: 'queue-operation', operation: 'enqueue', content, timestamp: new Date().toISOString(),
+      }) + '\n');
+      expect(result?.recheck?.()).toBe(true);
+      expect(pty.sendSpecialKeys).not.toHaveBeenCalled();
+    },
+  );
 
   it.each(['paste', 'text', 'newline', 'submit', 'raw'] as const)('stops additional input after ambiguous %s failure', async stage => {
     const pty = handle();

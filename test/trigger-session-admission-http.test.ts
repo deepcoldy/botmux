@@ -81,6 +81,37 @@ function fakeWorker() {
   return child as unknown as ChildProcess;
 }
 
+it.each(['enabled', 'flag-off', 'unkeyed', 'wrong-generation'] as const)(
+  'negotiates a framed draft only for the exact keyed opening (%s)', async mode => {
+    const { registry, post } = await startFixture();
+    botRegistry.getBot(app).config.backendType = 'tmux';
+    vi.spyOn(workerBudget, 'checkWorkerAdmission').mockReturnValue(memoryAvailable(8192));
+    const child = fakeWorker();
+    workerPool.__testOnly_setWorkerSpawner(() => {
+      if (mode === 'wrong-generation') {
+        const session = [...registry.values()][0];
+        const opening = [...session.idempotentAsyncTurns!.values()][0];
+        opening.workerGeneration++;
+      }
+      return child;
+    });
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { ...platform, value: 'linux' });
+    vi.stubEnv('BOTMUX_FENCED_RUN', '1');
+    vi.stubEnv('BOTMUX_EXPERIMENT_CLAUDE_TMUX_FRAMED_DRAFT', mode === 'flag-off' ? '0' : '1');
+    try {
+      const { status, body } = await post(mode === 'unkeyed' ? undefined : 'framed-draft-opening');
+      expect(status).toBe(200);
+      expect(body.action).toBe('queued');
+      const init = workerPool.findActiveBySessionId(body.target.sessionId)?.initConfig;
+      expect(init).toMatchObject({ type: 'init', turnId: body.triggerId, backendType: 'tmux', apiOnly: true });
+      expect(init?.claudeTmuxFramedDraft).toBe(mode === 'enabled' ? true : undefined);
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+    }
+  },
+);
+
 it.each([
   { cliId: 'claude-code', tier: 'hard', keyed: true, available: 1024, expectedReads: 1, storageFails: false },
   { cliId: 'claude-code', tier: 'hard', keyed: false, available: 1024, expectedReads: 1, storageFails: false },

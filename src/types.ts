@@ -2786,6 +2786,8 @@ type DaemonToWorkerTransport = DaemonToWorkerBase extends infer Message
         /** Experimental, off by default: only an explicit true lets the worker
          *  suppress a failure notice after an exact acknowledged final. */
         suppressDeliveredFinalFailureNotice?: boolean;
+        /** The daemon's opt-in for this fenced managed Claude opening. */
+        claudeTmuxFramedDraft?: true;
         /** Explicit, off-by-default ordinary bridge handoff negotiation. */
         sessionContract?: import('./services/session-contract.js').SessionContractBootstrap;
         settledTurnTerminals?: Array<{ turnId: string; status: 'completed' }>;
