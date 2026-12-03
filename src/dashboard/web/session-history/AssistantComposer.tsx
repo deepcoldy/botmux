@@ -111,6 +111,7 @@ export function usePrivateHistory(sessionId: string | undefined) {
     const attachments = t.attachments ?? t.images;
     add(attachments?.length ? 'duty-image-' + t.id : t.id + '-input', t.input, t.askedAt, false, attachments);
     if (t.state === 'failed') add(t.id + '-status', '本次未收到助手回复', t.askedAt, true);
+    else if (t.state === 'running') add(t.id + '-status', '助手仍在处理，答复会自动回写', t.askedAt, true);
     else if (t.state === 'guided') add(t.id + '-status', '已合并处理', t.answeredAt ?? t.askedAt, true);
     else if (t.answer && t.answeredAt) add(t.id, t.answer, t.answeredAt, true);
   }

@@ -244,7 +244,7 @@ describe('native hard input-focus blocks across real delivery paths', () => {
     h.scope.sessionRenameInFlight = () => true;
     h.scope.sessionInputBlocksDeliveryNow = vi.fn(() => { throw new Error('must not be called during rename hold'); });
     Object.assign(h.scope, {
-      activeTurnAuthority: { snapshot: () => undefined },
+      activeTurnAuthority: { snapshot: () => undefined, identity: () => ({}) },
       inputForcesSerialTurn,
       runAdoptMessageForCapturedGeneration: vi.fn(),
     });
@@ -259,7 +259,7 @@ describe('native hard input-focus blocks across real delivery paths', () => {
     h.scope.lastInitConfig.adoptMode = true;
     const writeDirect = vi.fn();
     Object.assign(h.scope, {
-      activeTurnAuthority: { snapshot: () => undefined },
+      activeTurnAuthority: { snapshot: () => undefined, identity: () => ({}) },
       inputForcesSerialTurn,
       runAdoptMessageForCapturedGeneration: writeDirect,
     });

@@ -123,6 +123,11 @@ export interface TriggerSessionInternalOptions {
    *  accepting it — after `beforeDispatch` ran, so its caller can undo what
    *  it prepared for a turn that provably never reached the worker. */
   onDispatchRefused?: () => void;
+  /** A private duty caller stops waiting at its response budget, but the worker
+   *  turn remains authoritative. These trusted in-process sinks persist the
+   *  eventual outcome without reopening IM delivery. */
+  onLateFinalOutput?: (text: string) => void;
+  onLateFailure?: (error: Error) => void;
 }
 
 function triggerTitle(req: TriggerRequest): string {
@@ -887,32 +892,73 @@ function waitForSessionFinalOutput(
   timeoutMs: number,
   buildCompletedResponse: (text: string) => TriggerResponse,
   dispatchTurn: () => void,
+  onLateFinalOutput?: (text: string) => void,
+  onLateFailure?: (error: Error) => void,
 ): Promise<TriggerResponse> {
   ds.pendingWaitPromises ??= new Map();
   return new Promise<TriggerResponse>((resolve) => {
-    const timer = setTimeout(() => {
-      ds.pendingWaitPromises?.delete(triggerId);
-      resolve({ ok: false, triggerId, errorCode: 'wait_timeout', error: `wait timeout after ${timeoutMs}ms` });
-    }, timeoutMs);
-    ds.pendingWaitPromises!.set(triggerId, {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let settled = false;
+    const drop = () => {
+      if (ds.pendingWaitPromises?.get(triggerId) === waiter) ds.pendingWaitPromises.delete(triggerId);
+    };
+    const waiter: NonNullable<DaemonSession['pendingWaitPromises']> extends Map<string, infer W> ? W : never = {
       createdAt: Date.now(),
+      started: false,
       resolve: (text: string) => {
-        clearTimeout(timer);
-        ds.pendingWaitPromises?.delete(triggerId);
+        settled = true;
+        if (timer) clearTimeout(timer);
+        drop();
         resolve(buildCompletedResponse(text));
       },
       reject: (err: Error) => {
-        clearTimeout(timer);
-        ds.pendingWaitPromises?.delete(triggerId);
+        settled = true;
+        if (timer) clearTimeout(timer);
+        drop();
         resolve({ ok: false, triggerId, errorCode: 'trigger_failed', error: err.message });
       },
-    });
+    };
+    const onTimeout = () => {
+      if (settled) return;
+      if (onLateFinalOutput || onLateFailure) {
+        // Keep the exact duty-turn sink alive after the synchronous caller has
+        // gone. A final/failure must persist before the worker IPC is acked;
+        // throwing leaves this expired waiter available for a replay.
+        waiter.expired = true;
+        waiter.resolve = (text: string) => {
+          onLateFinalOutput?.(text);
+          settled = true;
+          drop();
+        };
+        waiter.reject = (error: Error) => {
+          onLateFailure?.(error);
+          settled = true;
+          drop();
+        };
+      } else {
+        settled = true;
+        drop();
+      }
+      resolve({ ok: false, triggerId, errorCode: 'wait_timeout', error: `wait timeout after ${timeoutMs}ms` });
+    };
+    waiter.start = () => {
+      if (settled || waiter.started) return;
+      waiter.started = true;
+      waiter.createdAt = Date.now();
+      timer = setTimeout(onTimeout, timeoutMs);
+    };
+    ds.pendingWaitPromises!.set(triggerId, waiter);
     try {
       if (process.env.BOTMUX_FINAL_OUTPUT_HANDOFF === '1') outputDeliveryJournal(config.session.dataDir, ds.larkAppId).rememberSink(ds.session.sessionId, triggerId, { kind: 'http', mode: 'wait' });
+      // Private duty turns can sit behind a long ordinary turn. Only their
+      // worker-start signal consumes the response budget; other HTTP waits keep
+      // the legacy admission-based timing unchanged.
+      if (!isDutyTurn(triggerId) || (!onLateFinalOutput && !onLateFailure)) waiter.start();
       dispatchTurn();
     } catch (err) {
-      clearTimeout(timer);
-      ds.pendingWaitPromises?.delete(triggerId);
+      settled = true;
+      if (timer) clearTimeout(timer);
+      drop();
       resolve({
         ok: false,
         triggerId,
@@ -2037,6 +2083,8 @@ async function dispatchSessionTurn(
               throw err;
             }
           },
+          internal?.onLateFinalOutput,
+          internal?.onLateFailure,
         );
       }
 
@@ -2205,6 +2253,8 @@ async function dispatchSessionTurn(
             throw err;
           }
         },
+        internal?.onLateFinalOutput,
+        internal?.onLateFailure,
       );
     }
 
@@ -2856,6 +2906,8 @@ async function dispatchSessionTurn(
           throw err;
         }
       },
+      internal?.onLateFinalOutput,
+      internal?.onLateFailure,
     );
     if (waitDispatchThrew && (sharedTopicRootId || rollbackNewSharedReplyState)) {
       await abortUnstartedNewSharedSession();

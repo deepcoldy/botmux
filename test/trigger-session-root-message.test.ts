@@ -478,6 +478,51 @@ describe('triggerSessionTurn rootMessageId target', () => {
     expect(mockReplyMessage).not.toHaveBeenCalled();
   });
 
+  it('starts a duty response budget at worker start and preserves a late-final sink after timeout', async () => {
+    vi.useFakeTimers();
+    try {
+      const owner = 'ou_fixture_owner';
+      registerBot(parseBotConfigsFromText(JSON.stringify([{
+        larkAppId: APP, larkAppSecret: 'fixture', cliId: 'codex', workingDir: '/tmp',
+        allowedUsers: [owner], ownerOpenId: owner,
+      }]))[0]!);
+      mockGetBot.mockReturnValue(undefined);
+      vi.mocked(resolveSender).mockResolvedValueOnce({ openId: owner, type: 'user' });
+      const send = vi.fn();
+      const ds = existingDs({ worker: { send } as any });
+      const request = ownerRequest();
+      request.source = { type: 'ui', connectorId: 'duty-sessions' };
+      request.instruction = 'long queued private task';
+      request.presentation = { topicMessage: null, thinking: 'hidden' };
+      request.options = { waitForFinalOutput: true, timeoutMs: 1500 };
+      const turnId = 'trg_duty_history_queued_budget';
+      const onLateFinalOutput = vi.fn();
+      const result = triggerSessionTurn(request, {
+        larkAppId: APP, activeSessions: new Map([[sessionKey(ROOT, APP), ds]]),
+      }, { stableTurnId: turnId, operatorCorrection: true, persistInputHistory: false, onLateFinalOutput });
+      await vi.waitFor(() => expect(ds.pendingWaitPromises?.get(turnId)).toBeDefined());
+      const waiter = ds.pendingWaitPromises!.get(turnId)!;
+      let settled = false;
+      void result.then(() => { settled = true; });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(settled).toBe(false);
+      expect(waiter.started).toBe(false);
+
+      waiter.start!();
+      await vi.advanceTimersByTimeAsync(1499);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(result).resolves.toMatchObject({ ok: false, errorCode: 'wait_timeout' });
+      expect(ds.pendingWaitPromises!.get(turnId)).toBe(waiter);
+      expect(waiter).toMatchObject({ started: true, expired: true });
+      expect(onLateFinalOutput).not.toHaveBeenCalled();
+
+      waiter.resolve('late answer');
+      expect(onLateFinalOutput).toHaveBeenCalledWith('late answer');
+      expect(ds.pendingWaitPromises!.has(turnId)).toBe(false);
+    } finally { vi.useRealTimers(); }
+  });
+
   it.each([
     ['claude-code', 'thread', true],
     ['codex', 'chat', false],

@@ -32,6 +32,7 @@ import { finalOutputSnapshot } from '../src/services/final-output-handoff.js';
 import { FinalOutputHandoffStore } from '../src/services/final-output-handoff-store.js';
 import { FinalOutputHandoffHost, FinalOutputRejectedError } from '../src/services/final-output-handoff-host.js';
 import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
+import { privateGuidance, type GuidanceIo } from '../src/services/private-guidance.js';
 
 const topicDetailMock = vi.fn(async () => ({ items: [{ message_id: 'om_root', deleted: true }] }));
 const updateMessageMock = vi.fn(async () => {});
@@ -358,6 +359,34 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     clearMessageListenerRunPreviewStore();
     linkRefRuntime.current = undefined;
     vi.useRealTimers();
+  });
+
+  it('persists a late duty final through the real no-waiter final_output branch after restart', async () => {
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.session.larkAppId = 'app_test';
+    ds.session.sessionId = 'sid-duty-restart';
+    const io: GuidanceIo = {
+      context: async () => ({ question: 'question' }), conversation: async () => [],
+      generate: async () => ({ answer: '', draft: '', waiting: true }), publish: vi.fn(),
+    };
+    const call = (input: object) => privateGuidance(config.session.dataDir, ds.session, input, io);
+    const opened = await call({ op: 'open' });
+    await call({ op: 'append', revision: opened.revision, text: 'long task' });
+    const running = await call({ op: 'open' });
+    const turn = running.turns[0]!;
+    expect(turn.state).toBe('running');
+    ds.pendingWaitPromises = undefined; // daemon restart drops the expired waiter
+    const sessionReply = vi.fn(async () => 'om_should_not_send');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const complete = vi.fn();
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    deliver(ds, { ...finalOutputMsg(), turnId: turn.dispatchTurnId!, content: 'late after restart' }, 'tag', 0, complete);
+    expect(complete).toHaveBeenCalledExactlyOnceWith(true);
+    expect(sessionReply).not.toHaveBeenCalled();
+    expect((await call({ op: 'open' })).turns[0]).toMatchObject({
+      answer: 'late after restart', answeredAt: expect.any(Number),
+    });
   });
 
   it.each([3_000_000, 8_000_000])('delivers a %i-byte MiniMax final as one Markdown file after a transient send failure', async size => {

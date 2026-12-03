@@ -1,4 +1,5 @@
 import { hasDutyPublishPermission, isDutyTurn } from '../../src/utils/duty-turn.js';
+import { ActiveTurnAuthority } from '../../src/core/active-turn-authority.js';
 import { PurgeContinuationLease } from '../../src/services/image-purge-recovery.js';
 import { parseTestMsEnv } from '../../src/utils/timing.js';
 import { captureTraexPromptCheckpoint, inspectTraexFailedPrompt, withTraexFailedPrompt } from '../../src/services/traex-prompt-checkpoint.js';
@@ -471,6 +472,7 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
   const dependencies = new Map<string, unknown>();
   const resolve = (key: string | symbol): unknown => {
     if (key in scope) return scope[key as string];
+    if (key === 'activeTurnAuthority') return scope.activeTurnAuthority ??= new ActiveTurnAuthority();
     if (key === 'ClaudePermissionNoticeTracker') return ClaudePermissionNoticeTracker;
     if (key === 'captureClaudePermissionNoticeScreen') {
       if (!dependencies.has(key)) dependencies.set(key, loadWorkerFunction(key, scope));
@@ -706,6 +708,7 @@ export function loadWorkerMessageHandler(name: string, scope: Record<string, unk
     has: (_target, key) => key !== Symbol.unscopables,
     get: (target, key) => {
       if (key in target) return target[key as string];
+      if (key === 'activeTurnAuthority') return target.activeTurnAuthority ??= new ActiveTurnAuthority();
       // Same lazy module-state defaults as loadWorkerFunction so extracted IPC
       // cases (e.g. prompt_submitted reading the keep-alive map) resolve even
       // when the harness scope does not stub them.
@@ -715,6 +718,8 @@ export function loadWorkerMessageHandler(name: string, scope: Record<string, unk
       if (key === 'recoverSessionRenameAfterPersistentReattach') return () => false;
     if (key === 'recoverUnconfirmedSessionRename') return () => false;
     if (key === 'traexQuestionDeliveryOwnsInput') return () => false;
+      if (key === 'isDutyTurn') return isDutyTurn;
+      if (key === 'privateTurnBlocksSuccessor') return loadWorkerFunction('privateTurnBlocksSuccessor', scope);
       if (key === 'updateSessionTurnNativeAnchor') return () => {};
       if (key === 'revokePromptReadiness') return loadWorkerFunction('revokePromptReadiness', scope);
       if (key === 'replayDeferredSessionReady') return loadWorkerFunction('replayDeferredSessionReady', scope);

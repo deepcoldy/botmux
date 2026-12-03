@@ -28,7 +28,7 @@ import { drainGrokUpdates } from './grok-transcript.js';
 import { drainPiTranscript, resetPiPendingTurnState } from './pi-transcript.js';
 import { resolveTraexChildHome } from './traex-paths.js';
 import { readTraexRolloutEvents } from './traex-transcript.js';
-import { privateGuidance, type GuidanceMessage } from './private-guidance.js';
+import { privateGuidance, parseGuidanceDraftContent, recordGuidanceReplyTarget, recordLateGuidanceFailure, recordLateGuidanceFinal, type GuidanceMessage } from './private-guidance.js';
 import { hostRequiresCredentialIsolation } from './session-group-title.js';
 import { updateSession } from './session-store.js';
 import { resolveSessionTranscriptPath } from './transcript-resolver.js';
@@ -72,12 +72,16 @@ export async function handlePrivateGuidance(
   }
   const view = await privateGuidance(config.session.dataDir, session, body, {
     context: () => openingQuestion(session, deps.getMessageDetail),
-    generate: async (text, images, allowPublish) => {
-      if (request?.op !== 'append') return correctOriginalSession(session, text, deps);
+    generate: async (text, images, allowPublish, dispatchTurnId) => {
+      if (request?.op !== 'append') return correctOriginalSession(session, text, deps, dispatchTurnId);
       const attachments = materializeDashboardImages(app, images ?? [], session.assistantOwnerOpenId);
       // A queued turn can outlive its dashboard waiter. The attachment sweep owns the worker copy.
-      const result = await dispatchOperatorInput(session, text, 'history', deps, attachments, allowPublish);
-      if (!result.ok || !result.output?.content?.trim()) throw new Error(result.error || '原会话未返回答复');
+      const result = await dispatchOperatorInput(session, text, 'history', deps, attachments, allowPublish, dispatchTurnId);
+      if (!result.ok) {
+        if (result.errorCode === 'wait_timeout') return { answer: '', draft: '', waiting: true, target: result.replyTarget };
+        throw new Error(result.error || '原会话未返回答复');
+      }
+      if (!result.output?.content?.trim()) throw new Error('原会话未返回答复');
       if (result.output.content === guidanceReceipt(result.triggerId!)) return { answer: '', draft: '', guided: true };
       return { answer: result.output.content.trim(), draft: '', target: result.replyTarget };
     },
@@ -115,7 +119,7 @@ async function openingQuestion(session: Session, readMessage: typeof getMessageD
 
 async function dispatchOperatorInput(
   session: Session, text: string, mode: 'draft' | 'history', deps: GuidanceDependencies,
-  attachments?: LarkAttachment[], allowPublish?: true,
+  attachments?: LarkAttachment[], allowPublish?: true, stableTurnId?: string,
 ) {
   const ds = deps.findActiveBySessionId(session.sessionId);
   const activeSessions = deps.getActiveSessionsRegistry();
@@ -124,7 +128,7 @@ async function dispatchOperatorInput(
   }
   const history = mode === 'history';
   const prefix = history ? (allowPublish ? dutyPublishTurnPrefix : dutyHistoryTurnPrefix) : 'trg_duty_';
-  const id = prefix + (allowPublish ? `${Date.now() + dutyTurnTimeoutMs}_` : '') + randomUUID();
+  const id = stableTurnId ?? prefix + (allowPublish ? `${Date.now() + dutyTurnTimeoutMs}_` : '') + randomUUID();
   const hasNativeSteering = privateGuidanceCliId(ds.session) === 'codex-app';
   const native = hasNativeSteering && !deps.getBotConfig(ds.larkAppId).groupSerialInput?.[ds.session.chatId];
   const steer = native && computeCodexAppSteerable({
@@ -150,8 +154,23 @@ async function dispatchOperatorInput(
     operatorAttachments: attachments, stableTurnId: id,
     operatorMessage: history ? undefined : text, operatorCorrection: native ? undefined : true,
     persistInputHistory: false,
+    onLateFinalOutput: content => {
+      if (!recordLateGuidanceFinal(config.session.dataDir, session, id, content)) {
+        throw new Error('后台指导记录已不可用，迟到答复未回写');
+      }
+    },
+    onLateFailure: () => {
+      if (!recordLateGuidanceFailure(config.session.dataDir, session, id)) {
+        throw new Error('后台指导记录已不可用，迟到失败未回写');
+      }
+    },
     validateBeforeDispatch: () => {
-      if (history) replyTarget = resolveSessionReplyTarget(ds, id);
+      if (history) {
+        replyTarget = resolveSessionReplyTarget(ds, id);
+        if (!recordGuidanceReplyTarget(config.session.dataDir, session, id, replyTarget)) {
+          throw new Error('后台指导记录已不可用，未派发');
+        }
+      }
       if (!ds.session.dutyPrivateTranscript) {
         ds.session.dutyPrivateTranscript = true;
         updateSession(ds.session);
@@ -161,17 +180,14 @@ async function dispatchOperatorInput(
   return { ...result, replyTarget };
 }
 
-export async function correctOriginalSession(session: Session, text: string, deps: GuidanceDependencies = guidanceDependencies) {
-  const result = await dispatchOperatorInput(session, text, 'draft', deps);
-  if (!result.ok || !result.output?.content) throw new Error(result.error || '原会话未返回答复');
-  const raw = result.output.content.trim();
-  try {
-    const parsed = JSON.parse(raw.replace(/^\x60\x60\x60(?:json)?\s*|\s*\x60\x60\x60$/g, ''));
-    if (typeof parsed.answer === 'string' && typeof parsed.draft === 'string') {
-      return { answer: parsed.answer.trim(), draft: parsed.draft.trim() };
-    }
-  } catch { /* Unstructured replies stay private until a draft is available. */ }
-  return { answer: raw, draft: '' };
+export async function correctOriginalSession(session: Session, text: string, deps: GuidanceDependencies = guidanceDependencies, stableTurnId?: string) {
+  const result = await dispatchOperatorInput(session, text, 'draft', deps, undefined, undefined, stableTurnId);
+  if (!result.ok) {
+    if (result.errorCode === 'wait_timeout') return { answer: '', draft: '', waiting: true as const, target: result.replyTarget };
+    throw new Error(result.error || '原会话未返回答复');
+  }
+  if (!result.output?.content) throw new Error('原会话未返回答复');
+  return parseGuidanceDraftContent(result.output.content);
 }
 
 async function readGuidanceConversation(session: Session, deps: GuidanceDependencies): Promise<GuidanceMessage[]> {

@@ -40,13 +40,28 @@ export const dutyHistoryTurnPrefix = 'trg_duty_history_';
 export const dutyPublishTurnPrefix = dutyHistoryTurnPrefix + 'publish_';
 export const dutyTurnTimeoutMs = 300_000;
 
+/** Persist the dashboard record ↔ worker turn binding before dispatch. New IDs
+ * carry no wall-clock expiry: the exact live-turn capability is the authority,
+ * not how long the input waited in a queue. */
+export function guidanceDispatchTurnId(guidanceTurnId: string, history: boolean, allowPublish?: true): string {
+  const prefix = history ? (allowPublish ? dutyPublishTurnPrefix : dutyHistoryTurnPrefix) : 'trg_duty_';
+  return prefix + guidanceTurnId;
+}
+
 export function isDutyPublishTurn(turnId?: string): boolean {
   return turnId?.startsWith(dutyPublishTurnPrefix) === true;
 }
 
 export function hasDutyPublishPermission(turnId?: string, now = Date.now()): boolean {
   if (!turnId || !isDutyPublishTurn(turnId)) return false;
-  const expiresAt = Number(turnId.slice(dutyPublishTurnPrefix.length).split('_', 1)[0]);
+  const suffix = turnId.slice(dutyPublishTurnPrefix.length);
+  if (!suffix) return false;
+  const legacyExpiry = suffix.split('_', 1)[0];
+  // Upgrade compatibility: IDs minted before the queue-wait fix keep their
+  // original boundary. New deterministic UUID IDs have no timestamp and remain
+  // fenced by the worker's exact live-turn capability and origin ledger.
+  if (!/^\d+$/.test(legacyExpiry)) return true;
+  const expiresAt = Number(legacyExpiry);
   return Number.isSafeInteger(expiresAt) && now < expiresAt;
 }
 
@@ -60,12 +75,18 @@ export function isDutyOwnerTurn(turnId?: string): boolean {
   return turnId?.startsWith('trg_owner_duty_') === true;
 }
 
-export function dutyTurnInProgress(ds: { pendingWaitPromises?: Map<string, unknown> }, turnId?: string): boolean {
+export function dutyTurnInProgress(
+  ds: { currentTurnId?: string; pendingWaitPromises?: ReadonlyMap<string, { started?: boolean; expired?: boolean }> },
+  turnId?: string,
+): boolean {
   if (isDutyTurn(turnId) || isDutyOwnerTurn(turnId)) return true;
-  for (const id of ds.pendingWaitPromises?.keys() ?? []) {
-    if (isDutyTurn(id)) return true;
+  // An explicit ordinary turn is never hidden by a different queued/running
+  // duty turn. Session-wide suppression applies only to no-ID runtime repaints.
+  if (turnId) return false;
+  for (const [id, waiter] of ds.pendingWaitPromises ?? []) {
+    if (isDutyTurn(id) && waiter.started) return true;
   }
-  return false;
+  return isDutyTurn(ds.currentTurnId) || isDutyOwnerTurn(ds.currentTurnId);
 }
 
 /**
@@ -78,11 +99,10 @@ export function dutyTurnInProgress(ds: { pendingWaitPromises?: Map<string, unkno
  * terminal-screenshot sources and send-attestation separately.
  */
 export function dutyStreamingCardSuppressed(
-  ds: { currentTurnId?: string; pendingWaitPromises?: Map<string, unknown> },
+  ds: { currentTurnId?: string; pendingWaitPromises?: ReadonlyMap<string, { started?: boolean; expired?: boolean }> },
   turnId?: string,
 ): boolean {
-  if (dutyTurnInProgress(ds, turnId)) return true;
-  return isDutyTurn(ds.currentTurnId) || isDutyOwnerTurn(ds.currentTurnId);
+  return dutyTurnInProgress(ds, turnId);
 }
 
 export function privateHistoryDeliveryContext(turnId?: string): string {

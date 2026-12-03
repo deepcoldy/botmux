@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { hasDutyPublishPermission, isDutyTurn } from './utils/duty-turn.js';
+import { dutyPublicationTextHash, dutyPublicationUuid } from './services/duty-publication.js';
 import { scheduleCreatePlacement, scheduleSupportLines } from './core/schedule-followup.js';
 import { replyDeliveryFromEnv, sendCompletionHintKey } from './services/send-completion-hint.js';
 import {
@@ -7514,7 +7515,7 @@ async function noteTurnFinalOutsideReplyCard(
 async function postSessionCliIpc(
   ipcPort: number,
   sessionId: string,
-  route: 'slash' | 'cd' | 'close' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'continuation' | 'self-continue' | 'durable-send' | 'turn-delivery' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
+  route: 'slash' | 'cd' | 'close' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'continuation' | 'self-continue' | 'durable-send' | 'turn-delivery' | 'duty-publication' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
   payload: Record<string, unknown>,
   signal?: AbortSignal,
   opts?: { originClaim?: RelayedTurnReplyClientClaim | null; relayHeaders?: Record<string, string> },
@@ -14419,10 +14420,32 @@ async function cmdSend(
       : (sendPlan.stdinContent ?? normalizePositionalSendContent(sendPlan.invocation.positionals.join(' ')))).trim();
     if (!text) throw new Error('botmux send: 请输入代发正文。');
     const target = frozenTurnReplyTarget;
-    // Retry an identical send with the same provider UUID, independently of
-    // the final answer that must still settle into the dashboard.
-    const uuid = 'duty_' + createHash('sha256')
-      .update(JSON.stringify([appId, sid, originTurnId, target, text])).digest('hex').slice(0, 32);
+    // Agent and manual publication share one provider key and one durable
+    // write-ahead attempt. A retry of either channel is safe even after a lost
+    // receipt, and never crosses Feishu's one-hour dedup boundary blind.
+    const uuid = dutyPublicationUuid(appId, sid, originTurnId!, target, text);
+    const dutyPublicationIpc = async (payload: Record<string, unknown>) => {
+      let discoveredPort: number | undefined;
+      try { discoveredPort = findDaemon(appId)?.ipcPort; } catch { /* sandboxed process: use the inherited fallback */ }
+      const ipcPort = resolveDaemonIpcPort(discoveredPort ?? isolatedAttestationContext?.ipcPortFallback, process.env.BOTMUX_DAEMON_IPC_PORT);
+      if (!ipcPort) throw new Error('daemon IPC unavailable');
+      const response = await postSessionCliIpc(ipcPort, sid, 'duty-publication', {
+        expectedTurnId: originTurnId, uuid, ...payload,
+      });
+      const detail = await response.json().catch(() => undefined) as { error?: string; published?: string } | undefined;
+      if (!response.ok) throw new Error(detail?.error ?? `HTTP ${response.status}`);
+      return detail ?? {};
+    };
+    let begin: { published?: string };
+    try {
+      begin = await dutyPublicationIpc({ op: 'begin', textHash: dutyPublicationTextHash(text) });
+    } catch (error) {
+      throw new Error(`botmux send: 代发写前记录失败，未发送：${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (begin.published) {
+      console.log(JSON.stringify({ success: true, messageId: begin.published, guidanceReceiptRecorded: true, reused: true }));
+      return;
+    }
     const options = {
       suppressHook: true,
       beforeWrite: async () => {
@@ -14445,7 +14468,17 @@ async function cmdSend(
     const messageId = target.mode === 'plain'
       ? await sendMessage(appId, target.chatId, text, 'text', uuid, undefined, options)
       : await replyMessage(appId, target.rootMessageId, text, 'text', target.mode === 'thread', uuid, undefined, options);
-    console.log(JSON.stringify({ success: true, messageId }));
+    let guidanceReceiptRecorded = false;
+    try {
+      await dutyPublicationIpc({ op: 'complete', messageId });
+      guidanceReceiptRecorded = true;
+    } catch (error) {
+      // The provider effect already happened. Never turn this into a generic
+      // send failure that invites a blind retry; make the unbound receipt
+      // explicit to both the agent and the operator instead.
+      console.error(`botmux send: 消息已发送，但代发回执尚未回绑，请勿手动重发：${error instanceof Error ? error.message : String(error)}`);
+    }
+    console.log(JSON.stringify({ success: true, messageId, guidanceReceiptRecorded }));
     return;
   }
 

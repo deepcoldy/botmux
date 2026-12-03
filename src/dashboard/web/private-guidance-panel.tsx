@@ -55,7 +55,7 @@ export function PrivateGuidancePanel({ sessionId, group, close }: PanelProps): R
         <div className="wg-history">{view.conversation?.map((m, i) => <p key={i}><b>{m.role === 'user' ? '提问' : 'AI'}</b>{m.text}</p>)}</div>
       </details>
       <section><h3>内部对话</h3>
-        {view.turns.map(t => <div className="wg-turn" key={t.id}><p><b>值班</b>{t.input}</p>{t.state === 'failed' ? <p>本次未收到助手回复</p> : t.answer && <p><b>AI</b>{t.answer}</p>}</div>)}
+        {view.turns.map(t => <div className="wg-turn" key={t.id}><p><b>值班</b>{t.input}</p>{t.state === 'failed' ? <p>本次未收到助手回复</p> : t.state === 'running' ? <p role="status">助手仍在处理，答复会自动回写</p> : t.answer && <p><b>AI</b>{t.answer}</p>}</div>)}
         {view.error && <p role="alert">{view.error}</p>}
         <label><textarea aria-label="私下给 AI 补充线索" placeholder="给 AI 补充线索，仅值班人员可见" value={text} maxLength={8000}
           onChange={e => setText(e.target.value)} onKeyDown={e => {

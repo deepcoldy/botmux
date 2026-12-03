@@ -15,6 +15,7 @@ import { createDispatchReportBinding, hasVerifiedDispatchReportBindingForCaller,
   resolveVerifiedDispatchReportTarget } from '../src/core/dispatch-report-binding.js';
 import { isTrustedVcMeetingHostRelayParent } from '../src/services/vc-meeting-send-policy.js';
 import { resolveReportRelayFallbackTarget } from '../src/core/report-session-relay.js';
+import { isDutyTurn } from '../src/utils/duty-turn.js';
 
 function extract(path: string, names: string[]): string {
   const source = ts.createSourceFile(path, readFileSync(path, 'utf8'), ts.ScriptTarget.Latest, true);
@@ -124,7 +125,7 @@ function harness(mode: Mode, options: {
     randomUUID,
     parseDispatchArgs, buildDispatchCompletionBrief, buildDispatchKickoffDelivery, buildDispatchMessages, buildProjectDispatchSyncAction,
     buildRepoPrimeText, parseDispatchBotSpec, resolveSendTarget, pickTurnReplyTarget,
-    isSilentMessageListenerSession, messageListenerSendBlocked,
+    isSilentMessageListenerSession, messageListenerSendBlocked, isDutyTurn,
     isTrustedVcMeetingHostRelayParent, resolveReportRelayFallbackTarget,
     resolveSessionContext: () => options.freshTurnId
       ? { sessionId: 'source', turnId: options.freshTurnId }

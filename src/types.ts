@@ -3083,6 +3083,9 @@ export type WorkerToDaemonBase =
    * before slow startup work; input-queue ownership is acknowledged separately
    * by turn_input_committed. */
   | { type: 'turn_input_received'; turnId: string }
+  /** A private duty input has left the worker queue and become the active CLI
+   * turn. Unlike queue-commit this starts its dashboard response budget. */
+  | { type: 'duty_turn_started'; turnId: string }
   /** The worker received an ordinary turn but could not place it into its CLI
    * input queue. This is safe to retry within the same worker generation. */
   | { type: 'turn_input_rejected'; turnId: string; dispatchAttempt?: number; reason: string; rejectedBeforeAdmission?: true; activeTurnId?: string; activeCaller?: TrustedCaller; activeController?: TrustedCaller }

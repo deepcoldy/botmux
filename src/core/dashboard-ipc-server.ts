@@ -305,6 +305,7 @@ import {
   type RelayedTurnReplyRequestAuth,
 } from './relayed-turn-reply.js';
 import { FEEDBACK_SEND_LEASE_ROUTE, handleFeedbackSendLeaseRelay } from '../services/feedback-send-lease-relay.js';
+import { hasDutyPublishPermission } from '../utils/duty-turn.js';
 import { resolveNamespaceLocalPid } from './pid-namespace-peer.js';
 import {
   emptyLinkRefExtractionStats,
@@ -1665,7 +1666,7 @@ export function routeHasNarrowUntrustedAuth(method: string, pathname: string): b
   // 该会话的 rotating per-turn
   // capability 并绑定到 URL 里的 sessionId（同 /api/asks 姿势）——capability 只
   // 证明「我是这个会话当前这一轮的 CLI」，选不了别的会话。
-  if (method === 'POST' && /^\/api\/sessions\/[^/]+\/(?:slash|cd|close|preview|chat-rename|chat-manager|rename|project|project-workstream|dispatch-tree|decision-board|decision-board\/upload|task-routing|project-dispatch-policy|continuation|self-continue|durable-send|turn-delivery|turn-reply|feedback-send-lease|reply-card-ready|feedback-bind|deferred-topic|link-refs\/register|link-refs\/resolve|auth-request|auth-status)$/.test(pathname)) return true;
+  if (method === 'POST' && /^\/api\/sessions\/[^/]+\/(?:slash|cd|close|preview|chat-rename|chat-manager|rename|project|project-workstream|dispatch-tree|decision-board|decision-board\/upload|task-routing|project-dispatch-policy|continuation|self-continue|durable-send|turn-delivery|duty-publication|turn-reply|feedback-send-lease|reply-card-ready|feedback-bind|deferred-topic|link-refs\/register|link-refs\/resolve|auth-request|auth-status)$/.test(pathname)) return true;
   // UserPromptSubmit hook 的 envelope claim：沙箱内 hook 读不到 host secret，
   // 走 body 里的 per-turn capability；handler 内 sessionCliIpcAuth 绑定到 URL 的
   // sessionId + 按 managedTurnOrigin.turnId 权威取（同 /close 姿势）。
@@ -9010,6 +9011,45 @@ const sessionHistoryRouteDeps: SessionHistoryRouteDeps = {
   },
   errorText: err => ipcErrorText(err),
 };
+
+ipcRoute('POST', '/api/sessions/:sessionId/duty-publication', async (req, res, params) => {
+  const body = await readJsonBody<Record<string, unknown>>(req, 16 * 1024).catch(() => undefined);
+  const ds = findActiveBySessionId(params.sessionId);
+  const auth = sessionCliIpcAuth(req, ds, params.sessionId, body);
+  if (!auth.ok) return jsonRes(res, 403, { ok: false, error: auth.error });
+  if (!ds) return jsonRes(res, 404, { ok: false, error: 'session_not_active' });
+  const turnId = body?.expectedTurnId;
+  if (typeof turnId !== 'string' || !hasDutyPublishPermission(turnId)
+    || (body?.originTurnId !== undefined && body.originTurnId !== turnId)
+    || ds.managedTurnOrigin?.turnId !== turnId) {
+    return jsonRes(res, 409, { ok: false, error: 'duty_publication_turn_mismatch' });
+  }
+  try {
+    const { recordAgentGuidancePublication, recordAgentGuidancePublicationAttempt } = await import('../services/private-guidance.js');
+    const op = body?.op ?? 'complete';
+    const uuid = body?.uuid;
+    if (typeof uuid !== 'string' || !/^duty_[0-9a-f]{32}$/.test(uuid)) {
+      return jsonRes(res, 400, { ok: false, error: 'invalid_duty_publication_uuid' });
+    }
+    if (op === 'begin') {
+      const textHash = body?.textHash;
+      if (typeof textHash !== 'string' || !/^[0-9a-f]{64}$/.test(textHash)) {
+        return jsonRes(res, 400, { ok: false, error: 'invalid_duty_publication_content' });
+      }
+      const result = recordAgentGuidancePublicationAttempt(config.session.dataDir, ds.session, turnId, {
+        uuid, textHash, source: 'agent',
+      });
+      if (!result.found) return jsonRes(res, 404, { ok: false, error: 'duty_guidance_turn_not_found' });
+      return jsonRes(res, 200, { ok: true, published: result.published });
+    }
+    if (op !== 'complete') return jsonRes(res, 400, { ok: false, error: 'invalid_duty_publication_op' });
+    const recorded = recordAgentGuidancePublication(config.session.dataDir, ds.session, turnId, String(body?.messageId ?? ''), uuid);
+    if (!recorded) return jsonRes(res, 404, { ok: false, error: 'duty_guidance_turn_not_found' });
+    return jsonRes(res, 200, { ok: true });
+  } catch (error) {
+    return jsonRes(res, 400, { ok: false, error: ipcErrorText(error) });
+  }
+});
 
 ipcRoute('POST', '/api/sessions/:sessionId/private-guidance', async (req, res, params) => {
   if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { error: 'trusted_host_required' });

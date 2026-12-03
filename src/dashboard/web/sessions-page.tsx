@@ -3510,7 +3510,7 @@ export function SessionsPage(): React.JSX.Element {
           const turn = view?.turns.find(t => t.history && t.id === id);
           if (!view || !turn) return null;
           const target = (turn.target ? turn.target.mode === 'thread' : historyState?.scope === 'thread') ? '原话题' : '原群';
-          if (turn.published) return <span className="fh-private-publish">已发到{target}</span>;
+          if (turn.published) return <span className="fh-private-publish">{turn.publishedBy === 'agent' ? '已由助手代发到' : '已发到'}{target}</span>;
           return <button className="fh-private-publish" type="button"
             disabled={sending || view.busy || historyRow?.status === 'closed'} onClick={async () => {
               if (await request('publish-answer', { turnId: turn.id, revision: view.revision }) && assistantSession) {

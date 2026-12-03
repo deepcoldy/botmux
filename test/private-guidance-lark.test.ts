@@ -7,6 +7,7 @@ import { writeRoleReplyPrivately } from '../src/core/role-resolver.js';
 import { getActiveSessionsRegistry, publishDutyReply, setActiveSessionsRegistry } from '../src/core/worker-pool.js';
 import { decideDashboardAuth } from '../src/dashboard/auth.js';
 import { handlePrivateGuidance } from '../src/services/private-guidance-lark.js';
+import { dutyPublicationUuid } from '../src/services/duty-publication.js';
 
 type GuidanceDependencies = NonNullable<Parameters<typeof handlePrivateGuidance>[3]>;
 const serialChat = 'oc_serial';
@@ -57,7 +58,7 @@ it('keeps internal turns off the group transport and publishes only the selected
   expect(dispatch.mock.calls[0][0]).toMatchObject({ target: { sessionId: session.sessionId }, options: { steer: true, waitForFinalOutput: true } });
   expect(same.turns[0].input).toBe('internal clue');
   await call({ op: 'publish', revision: same.revision }, 'on_staff');
-  expect(publish.mock.calls).toEqual([[session.sessionId, 'answer for group', same.turns[0].id, undefined, expect.any(Function)]]);
+  expect(publish.mock.calls).toEqual([[session.sessionId, 'answer for group', expect.stringMatching(/^duty_/), undefined, expect.any(Function)]]);
 });
 
 it('returns history replies to the operator and publishes exactly the earlier answer selected', async () => {
@@ -80,7 +81,54 @@ it('returns history replies to the operator and publishes exactly the earlier an
   const selected = history.turns[0].id;
   await call({ op: 'publish-answer', turnId: selected, revision: history.revision });
   await call({ op: 'publish-answer', turnId: selected, revision: (await open()).revision });
-  expect(publish.mock.calls).toEqual([[session.sessionId, 'first private answer', selected, undefined, expect.any(Function)]]);
+  expect(publish.mock.calls).toEqual([[session.sessionId, 'first private answer', expect.stringMatching(/^duty_/), undefined, expect.any(Function)]]);
+});
+
+it('keeps a timed-out history turn running and accepts its late final through the trusted sink', async () => {
+  const session = { sessionId: randomUUID(), chatType: 'group', chatId: 'oc_group', cliId: 'codex-app',
+    larkAppId: 'app', cliSessionId: randomUUID() } as Session;
+  const { call, open, dispatch, publish } = fixture(session);
+  dispatch.mockResolvedValue({ ok: false, errorCode: 'wait_timeout', error: 'wait timeout' });
+  await call({ op: 'append', text: 'long private task', revision: (await open()).revision });
+  await vi.waitFor(async () => expect((await open()).turns[0]?.state).toBe('running'));
+  const running = await open();
+  expect(running.busy).toBe(true);
+  const internal = dispatch.mock.calls[0]![2];
+  internal?.onLateFinalOutput?.('answer after the caller stopped waiting');
+  const answered = await open();
+  expect(answered.busy).toBe(false);
+  expect(answered.turns[0]).toMatchObject({ answer: 'answer after the caller stopped waiting', answeredAt: expect.any(Number) });
+  await call({ op: 'publish-answer', turnId: answered.turns[0]!.id, revision: answered.revision });
+  expect(publish).toHaveBeenCalledOnce();
+});
+
+it.each(['timeout-first', 'final-first'] as const)('preserves the frozen target across %s settlement for cross-channel dedup', async order => {
+  const session = { sessionId: randomUUID(), chatType: 'group', chatId: 'oc_group', cliId: 'codex-app',
+    larkAppId: 'app', cliSessionId: randomUUID(), scope: 'chat', dutyPrivateTranscript: true } as Session;
+  const { call, open, dispatch, publish } = fixture(session, { scope: 'chat', chatId: 'oc_group' });
+  let settle!: (result: object) => void;
+  let internal: typeof dispatch.mock.calls[0][2];
+  dispatch.mockImplementation((_request, _context, options) => {
+    internal = options;
+    return new Promise(resolve => { settle = resolve; });
+  });
+  await call({ op: 'append', text: 'publish after answering', revision: (await open()).revision, allowPublish: true });
+  await vi.waitFor(() => expect(dispatch).toHaveBeenCalledOnce());
+  await vi.waitFor(() => expect(settle).toBeDefined());
+  internal?.validateBeforeDispatch?.();
+  const pending = await open();
+  expect(pending.turns[0]?.target).toEqual({ mode: 'plain', chatId: 'oc_group' });
+  const turn = pending.turns[0]!;
+  const timeout = () => settle({ ok: false, triggerId: turn.dispatchTurnId, errorCode: 'wait_timeout', error: 'timeout' });
+  const final = () => internal?.onLateFinalOutput?.('public answer');
+  if (order === 'timeout-first') { timeout(); await vi.waitFor(async () => expect((await open()).turns[0]?.state).toBe('running')); final(); }
+  else { final(); timeout(); }
+  await vi.waitFor(async () => expect((await open()).turns[0]?.answer).toBe('public answer'));
+  const answered = await open();
+  expect(answered.turns[0]?.target).toEqual({ mode: 'plain', chatId: 'oc_group' });
+  await call({ op: 'publish-answer', turnId: turn.id, revision: answered.revision });
+  const expected = dutyPublicationUuid('app', session.sessionId, turn.dispatchTurnId!, { mode: 'plain', chatId: 'oc_group' }, 'public answer');
+  expect(publish.mock.calls[0]![2]).toBe(expected);
 });
 
 it('rejects public publication when the original group routes replies to a DM', async () => {
@@ -137,7 +185,8 @@ it.each([
     options: { steer: false, waitForFinalOutput: true },
   });
   expect(internal?.operatorCorrection).toBe(true);
-  expect(hasDutyPublishPermission(internal?.stableTurnId)).toBe(true);
+  expect(internal?.stableTurnId).toMatch(/^trg_duty_history_publish_[0-9a-f-]{36}$/);
+  expect(hasDutyPublishPermission(internal?.stableTurnId, Number.MAX_SAFE_INTEGER)).toBe(true);
 });
 
 it.each(['append', 'ask'] as const)('uses explicit @steer for %s when a Codex App chat requires serial input', async op => {
