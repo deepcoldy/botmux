@@ -2022,6 +2022,8 @@ export function buildMarkdownCard(
  * must keep using their existing builders and never call this helper. */
 export function buildCanonicalFinalReplyCard(opts: {
   markdown: string;
+  /** Uploaded images use the same placement/append rules as `send --images`. */
+  imageKeys?: string[];
   feedback?: { policy: FeedbackPolicy };
   completionProposal?: CompletionProposalRecord;
   recipientOpenId?: string;
@@ -2036,9 +2038,11 @@ export function buildCanonicalFinalReplyCard(opts: {
   /** Per-bot opt-in reply-card action menu binding. */
   cardActions?: ReplyCardActionBinding;
 }): string {
-  const elements = opts.markdown
-    ? buildCardBodyElements(opts.markdown, opts.workingDir, opts.localHomeLinkMode ?? 'filesystem')
-    : [];
+  const elements = opts.imageKeys?.length
+    ? buildImageCardElements(opts.markdown, opts.imageKeys, opts.workingDir, opts.localHomeLinkMode ?? 'filesystem')
+    : opts.markdown
+      ? buildCardBodyElements(opts.markdown, opts.workingDir, opts.localHomeLinkMode ?? 'filesystem')
+      : [];
   const footerElements = buildReplyCardFooterElements({
     brand: opts.brand,
     recipientOpenIds: opts.recipientOpenId ? [opts.recipientOpenId] : [],
