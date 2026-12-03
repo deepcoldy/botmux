@@ -1,3 +1,9 @@
+import { normalizeOncallSelfImprovementConfig, type OncallSelfImprovementConfig } from '../services/oncall-improvement/policy.js';
+
+function oncallImprovementConfig(raw: unknown): OncallSelfImprovementConfig | null {
+  try { return normalizeOncallSelfImprovementConfig(raw) ?? null; }
+  catch { return null; }
+}
 import { defaultSummaryRangePrefs, summaryRangeFromLegacyContentTriggers } from '../services/summary-range-store.js';
 import { selectionKeyForBot } from '../setup/cli-selection.js';
 import { normalizeReplyFooter } from '../services/reply-footer.js';
@@ -293,6 +299,10 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
       : 'always',
     docSubscribeDefaultMode: j?.docSubscribeDefaultMode === 'all' ? 'all' : 'mention-only',
     substituteMode: j?.substituteMode && typeof j.substituteMode === 'object' ? j.substituteMode : null,
+    substituteIntentPlugin: typeof j?.substituteIntentPlugin === 'string' && j.substituteIntentPlugin.trim()
+      ? j.substituteIntentPlugin
+      : null,
+    substituteTopicSessions: j?.substituteTopicSessions === true,
     feedback: j?.feedback && typeof j.feedback === 'object' ? j.feedback : null,
     oncallGroup: j?.oncallGroup && typeof j.oncallGroup === 'object' ? j.oncallGroup : null,
     steward: j?.steward && typeof j.steward === 'object' ? j.steward : null,
@@ -300,6 +310,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
       const parsed = normalizeBotTaskRoutingConfig(j?.taskRouting);
       return parsed.ok ? parsed.value : null;
     })(),
+    oncallSelfImprovement: oncallImprovementConfig(j?.oncallSelfImprovement),
     ownerGroupFollow: j?.ownerGroupFollow && typeof j.ownerGroupFollow === 'object' ? j.ownerGroupFollow : null,
     noProgressNotify: j?.noProgressNotify && typeof j.noProgressNotify === 'object' ? j.noProgressNotify : null,
     promptCache: j?.promptCache && typeof j.promptCache === 'object' ? j.promptCache : null,
@@ -309,6 +320,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     p2pOpen: j?.p2pOpen === true,
     scheduleCreateByTalkers: j?.scheduleCreateByTalkers === true,
     workflowAutoApproveHumanGates: j?.workflowAutoApproveHumanGates === true,
+    autoApprovePermissionRequests: j?.autoApprovePermissionRequests === true,
     grantRequestToOwnerDm: j?.grantRequestToOwnerDm === true,
     trustSameOwnerBots: j?.trustSameOwnerBots !== false,
     grantDelegateBots: Array.isArray(j?.grantDelegateBots)
@@ -391,6 +403,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
   larkToolBinding: boolean | undefined;
   larkUserOwnerFallback: boolean | undefined;
   autoAvoidApproval: boolean | undefined;
+  autoApprovePermissionRequests: boolean | undefined;
   streamingCardFoldedLayout: boolean | undefined;
   foldBackgroundUpdates: boolean | undefined;
   askOptionLayout: any;
@@ -398,6 +411,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
   grantDelegateBots: string[] | undefined;
   archiveCodex: boolean | undefined;
   taskRouting: unknown;
+  oncallSelfImprovement: OncallSelfImprovementConfig | null;
   sessionOwnerReminder: SessionOwnerReminderConfig | null;
 } {
   return {
@@ -408,6 +422,8 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
     // 默认开：显式 false 必须从这里带回，否则离线行会把已关闭的主人回退显示成开启。
     larkUserOwnerFallback: typeof rawEntry?.larkUserOwnerFallback === 'boolean' ? rawEntry.larkUserOwnerFallback : undefined,
     autoAvoidApproval: typeof rawEntry?.autoAvoidApproval === 'boolean' ? rawEntry.autoAvoidApproval : undefined,
+    autoApprovePermissionRequests: typeof rawEntry?.autoApprovePermissionRequests === 'boolean'
+      ? rawEntry.autoApprovePermissionRequests : undefined,
     streamingCardFoldedLayout: typeof rawEntry?.streamingCardFoldedLayout === 'boolean'
       ? rawEntry.streamingCardFoldedLayout : undefined,
     foldBackgroundUpdates: typeof rawEntry?.foldBackgroundUpdates === 'boolean'
@@ -423,6 +439,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
     archiveCodex: typeof rawEntry?.archiveCodex === 'boolean' ? rawEntry.archiveCodex : undefined,
     // 离线 bot 也带回已保存的任务分配画像，避免 daemon 离线时 Bot 配置页把画像显示为空。
     taskRouting: rawEntry?.taskRouting,
+    oncallSelfImprovement: oncallImprovementConfig(rawEntry?.oncallSelfImprovement),
     // 离线 Bot 也带回已保存的主人提醒；缺省/非法值保持 null，由编辑器使用共享默认值。
     sessionOwnerReminder: normalizeSessionOwnerReminderConfig(rawEntry?.sessionOwnerReminder) ?? null,
   };

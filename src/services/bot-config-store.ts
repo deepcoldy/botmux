@@ -38,7 +38,10 @@ import { rmwBotEntry } from './config-store.js';
 import { resolveAllowedUsersWithMap } from '../im/lark/client.js';
 import { detectUnusableOwnerEntries } from '../setup/owner-identity.js';
 import { CLI_SELECT_OPTIONS, isTtadkWrapper, resolveCliSelection, selectionKeyForBot, ttadkAcceptsModel } from '../setup/cli-selection.js';
+import { cliSupportsConfigDir, normalizeCliConfigDir } from '../core/cli-config-dir.js';
 import { dropConfiguredCliRuntime } from '../adapters/cli/runtime.js';
+import { claudeConfigIdentity } from '../adapters/cli/claude-model-catalog.js';
+import { freshClaudeStrictModels } from './claude-replace-policy.js';
 import { expandHomePath } from '../utils/working-dir.js';
 import { resolveTeamRoleFile } from '../core/role-resolver.js';
 import { existsSync, statSync } from 'node:fs';
@@ -92,6 +95,7 @@ import { validateCliLaunchModeConfig } from '../core/cli-launch-mode.js';
 import { defaultReplyDeliveryFor, supportsTranscriptReplyDeliveryForBot } from '../core/reply-delivery.js';
 import { supportsZeroPromptInjection } from '../core/prompt-injection.js';
 import { normalizeBotActorOwnerBindings } from '../core/bot-actor-owner-binding.js';
+import { bumpPermissionAutoApproveEpoch } from './permission-auto-approve-store.js';
 
 /**
  * 生效时机：
@@ -202,6 +206,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'chatManagerSharedTopic', configKey: 'chatManagerSharedTopic', kind: 'boolean', effect: 'immediate', clearable: false, hint: '群负责人免 @ 接的顶层消息也开话题 on|off（默认 off）：仅在共享回复模式（/reply-mode shared）的普通群生效，回复挂到那条消息下面、和 @ 本 bot 一样，仍是群级同一个会话；需同时开 chatManagerEnabled' },
   { key: 'worktreeMultiPicker', configKey: 'worktreeMultiPicker', kind: 'boolean', effect: 'immediate', clearable: false, hint: 'repo 卡片 worktree 选择器默认多仓库模式 on|off（卡片「切换多仓库选择器」按钮同款）' },
   { key: 'disableCliBypass', configKey: 'disableCliBypass', kind: 'boolean', effect: 'next-session', clearable: false, hint: '不加 CLI 审批/sandbox 绕过参数 on|off' },
+  { key: 'autoApprovePermissionRequests', configKey: 'autoApprovePermissionRequests', kind: 'boolean', effect: 'immediate', clearable: false, hint: '自动允许 Claude 终端权限确认 on|off（默认 off）：仅在 bypassPermissions 模式下生效，开启后跳过飞书确认卡直接放行；即时生效，无需重启' },
   { key: 'codexAppCleanInput', configKey: 'codexAppCleanInput', kind: 'boolean', effect: 'immediate', clearable: false, hint: '实验性：Codex App 用户气泡只保留真实输入，Botmux 元数据走隐藏上下文；默认 off，从下一次 turn 派发生效，不改已有历史' },
   { key: 'codexCapacityRecovery', configKey: 'codexCapacityRecovery', kind: 'boolean', effect: 'immediate', clearable: true, hint: 'Codex 模型容量不足时自动续跑 on|off（默认 off）：仅明确 server_overloaded；每个任务最多注入两条续跑输入，可能留在原生上下文；非普通限流重试' },
   { key: 'codexTransientRecovery', configKey: 'codexTransientRecovery', kind: 'boolean', effect: 'immediate', clearable: true, hint: 'Codex 网关/上游 5xx（如 503）或连接中断时自动续跑 on|off（默认 off）：15/30/60/120/240 秒后最多 5 次；每个任务最多注入五条续跑输入，可能留在原生上下文；鉴权、限流、额度错误不续跑' },
@@ -489,6 +494,22 @@ export interface ConfigSelectionPrecondition {
   /** Check named picker options against the current opt-in list under the write lock. */
   requirePickerModelChoice?: boolean;
   actorOpenId?: string;
+  /** Card-rendered cliConfigDir generation; mismatch rejects as config_selection_changed. */
+  cliConfigDir?: string;
+  /**
+   * R13：点击时按当前 Claude settings replaceBuiltInOptions 解析出的严格允许
+   * 名单（声明 options）。非空时，模型写入值必须在名单内——用于拦住 replace
+   * 开启前发出的旧卡片里的内置模型选项；名单外拒绝为 config_selection_changed。
+   * null/缺省表示无严格目录条件（如 append 语义或非 Claude CLI）。
+   */
+  strictPickerModels?: readonly string[];
+  /**
+   * R16：点击时严格名单所来自的 Claude settings 代际身份
+   * （`root:size:mtime:sha256`，与 {@link claudeConfigIdentity} 同格式）。
+   * 写锁内重读当前身份比对：点击后若 replace 目录发生 A→B 翻转（同目录
+   * settings.json 变更），即使写入值仍在旧名单内也拒绝落盘。
+   */
+  strictConfigIdentity?: string;
 }
 
 function supportsConfiguredModelChoices(config: Pick<BotConfig, 'cliId' | 'backendType' | 'wrapperCli'>): boolean {
@@ -653,6 +674,24 @@ async function applyConfigFieldInternal(
         || (precondition.requireLaunchModelSupport && !botAcceptsLaunchModel({ cliId: currentCliId as BotConfig['cliId'], backendType: entry.backendType }))) {
         return { write: false, result: 'config_selection_changed' };
       }
+      // 卡片渲染后管理员可能切换了 cliConfigDir（模型候选来自旧账户目录）；
+      // 写锁内比对卡片携带的配置目录代际，不一致则拒绝落盘，避免旧 profile 的
+      // 模型写进新目录对应的 Bot 配置。持久化值可能带尾斜杠（registry 归一化
+      // 会去掉），两侧都经 normalizeCliConfigDir 比较；该字段仅 claude-code 生效。
+      if (precondition.cliConfigDir !== undefined && cliSupportsConfigDir(currentCliId)) {
+        let currentDir = '';
+        let cardDir = '';
+        try {
+          currentDir = normalizeCliConfigDir(typeof entry.cliConfigDir === 'string' ? entry.cliConfigDir : '') ?? '';
+          cardDir = normalizeCliConfigDir(precondition.cliConfigDir) ?? '';
+        } catch {
+          currentDir = typeof entry.cliConfigDir === 'string' ? entry.cliConfigDir : '';
+          cardDir = precondition.cliConfigDir ?? '';
+        }
+        if (currentDir !== cardDir) {
+          return { write: false, result: 'config_selection_changed' };
+        }
+      }
     }
     const zeroPrompt = spec.configKey === 'promptInjection'
       ? effective === 'none'
@@ -684,6 +723,77 @@ async function applyConfigFieldInternal(
       })
       && !normalizeCustomModels(entry.customModels)?.includes(nextModel)) {
       return { write: false, result: 'model_not_in_custom_picker' };
+    }
+    // R13：Claude replaceBuiltInOptions 严格目录的写锁内二次校验。卡片点击
+    // 处理方已按当前代际解析名单并做过一次前置拒绝；锁内再比一次，覆盖解析
+    // 与落盘之间的目录代际交错。清除模型（nextModel 为空）不受限。
+    if (spec.configKey === 'model' && precondition?.strictPickerModels?.length && nextModel
+      && !precondition.strictPickerModels.includes(nextModel)) {
+      return { write: false, result: 'config_selection_changed' };
+    }
+    // R16：名单只是点击前快照；锁内重读当前 settings 代际身份，覆盖「解析后
+    // replace A→B 翻转、旧名单仍被落盘」的 TOCTOU。目录代际（cliConfigDir）
+    // 已由上面的 precondition.cliConfigDir 比较钉住，这里只比对 settings 内容身份。
+    if (spec.configKey === 'model' && precondition?.strictConfigIdentity
+      && cliSupportsConfigDir(currentCliId)) {
+      let currentIdentity = '';
+      try {
+        const entryConfigDir = typeof entry.cliConfigDir === 'string' && entry.cliConfigDir.trim()
+          ? entry.cliConfigDir
+          : undefined;
+        // 与 handler 侧 probe 上下文同源的 env 叠层（Bot 配置 env），目录显式
+        // 时根解析只认 configDir；空目录时保证 CLAUDE_CONFIG_DIR 分层一致。
+        currentIdentity = claudeConfigIdentity(botOneShotEnv(process.env, bot.config), entryConfigDir);
+      } catch {
+        currentIdentity = '';
+      }
+      if (currentIdentity && currentIdentity !== precondition.strictConfigIdentity) {
+        return { write: false, result: 'config_selection_changed' };
+      }
+    }
+    // R18：replace 严格目录的写锁内权威复核——对所有 Claude 模型写入生效
+    // （含不带 strict precondition 的路径，如 append 渲染的旧卡/其他入口），
+    // 在锁内从 fresh entry 推导 probe 上下文并重读当前 settings 名单，堵住
+    // 「点击时 append、落盘前翻转为 replace」的绕过。canProbe=false
+    // （readIsolation/重定向根不可重建）时不读源 profile；显式网关
+    // override 由 helper 禁用 picker。任何异常 fail-open 到既有校验链。
+    // R19：Bot 级 customModelsOnly 是更高优先级的独占轴（上方 custom-only
+    // 校验已按 entry.customModels 把关），此时不再叠加 settings replace 名单。
+    // R22：CLI 切换（spec.kind==='cli'）会保留旧 model，也要按切换后的目标
+    // CLI 形态复核，堵住 Codex→Claude 时旧 opus 在 replace 名单外被保留。
+    const modelPolicyWrite = spec.configKey === 'model' || spec.kind === 'cli';
+    const targetCliId = spec.kind === 'cli' ? nextCliId : currentCliId;
+    // R24：cli 写入且解析到选择项时，目标形态以选择项自身字段为准——
+    // wrapped→原生切换时选择项 wrapperCli 为 undefined，不得用 entry 旧
+    // wrapper 回退（否则校验被跳过，随后写入又删除 wrapper，名单外 model 残留）。
+    const targetWrapper = spec.kind === 'cli'
+      ? (cliSelection ? cliSelection.wrapperCli : (typeof entry.wrapperCli === 'string' ? entry.wrapperCli : undefined))
+      : (typeof entry.wrapperCli === 'string' ? entry.wrapperCli : undefined);
+    const targetLaunchMode = spec.kind === 'cli'
+      ? (cliSelection ? cliSelection.cliLaunchMode : entry.cliLaunchMode)
+      : entry.cliLaunchMode;
+    if (modelPolicyWrite && nextModel
+      && targetCliId === 'claude-code'
+      && entry.customModelsOnly !== true
+      && !(typeof targetWrapper === 'string' && targetWrapper.trim())) {
+      try {
+        const freshKey = selectionKeyForBot(
+          targetCliId as BotConfig['cliId'],
+          targetWrapper,
+          targetLaunchMode as BotConfig['cliLaunchMode'],
+        );
+        // CLI 切换时 entry 仍是旧形态，用合并后的目标形态视图做 probe 匹配。
+        const targetEntry = spec.kind === 'cli'
+          ? { ...(entry as BotConfig), cliId: targetCliId as BotConfig['cliId'], wrapperCli: targetWrapper, cliLaunchMode: targetLaunchMode }
+          : (entry as BotConfig);
+        // 共享 helper 内部完成 probe 上下文/canProbe/显式网关/快照读取边界。
+        const freshStrict = freshClaudeStrictModels(targetEntry, freshKey, process.env);
+        if (freshStrict && !freshStrict.includes(nextModel)) {
+          return { write: false, result: 'config_selection_changed' };
+        }
+      } catch {
+        // 新校验不得成为写入可用性的单点：上下文/快照异常时回退既有链。
+      }
     }
     const currentReasoningEffort = isCodexReasoningEffort(entry.reasoningEffort)
       ? entry.reasoningEffort
@@ -821,6 +931,14 @@ async function applyConfigFieldInternal(
       return { write: false, result: 'layer_too_large' };
     }
     return { write: true, result: null };
+  }, {
+    onCommitted: () => {
+      if (spec.configKey === 'autoApprovePermissionRequests') {
+        // A losing card/Desktop rollback may only precede this explicit write,
+        // never overwrite it. Advance the shared epoch before releasing the lock.
+        bumpPermissionAutoApproveEpoch(larkAppId);
+      }
+    },
   });
   if (!r.ok) return { ok: false, reason: r.reason };
   if (r.result) return { ok: false, reason: r.result };

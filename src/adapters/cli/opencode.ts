@@ -37,10 +37,10 @@ const OPENCODE_COMPOSER_POLL_MS = 250;
 
 /** 等到终端里出现 OpenCode 的输入框或超时。只有 tmux 能读到当前画面，读不到画面的
  *  后端不等。 */
-async function waitForOpenCodeComposer(pty: PtyHandle): Promise<void> {
+async function waitForOpenCodeComposer(pty: PtyHandle, isCurrent?: () => boolean): Promise<void> {
   if (!pty.captureViewportAsync) return;
   const deadline = Date.now() + scaleMs(OPENCODE_COMPOSER_WAIT_MS);
-  while (Date.now() < deadline) {
+  while (Date.now() < deadline && (!isCurrent || isCurrent())) {
     const screen = await pty.captureViewportAsync().catch(() => '');
     if (OPENCODE_COMPOSER_RE.test(screen)) return;
     await delay(OPENCODE_COMPOSER_POLL_MS);
@@ -555,6 +555,12 @@ export function createOpenCodeLikeAdapter(pathOverride: string | undefined, runt
   // 已等过输入框的终端句柄。每次 spawn 都是新的 backend 句柄，所以只有启动
   // 后的第一次写入会等；之后输入框被弹窗遮住也照常打字。
   const composerChecked = new WeakSet<PtyHandle>();
+  async function waitForFirstComposer(pty: PtyHandle, isCurrent?: () => boolean): Promise<void> {
+    if (composerChecked.has(pty)) return;
+    composerChecked.add(pty);
+    await waitForOpenCodeComposer(pty, isCurrent);
+  }
+
   return {
     id: runtime.id,
     // Whole dir kept REAL, not just auth.json: opencode keeps its global SQLite DB
@@ -659,11 +665,9 @@ export function createOpenCodeLikeAdapter(pathOverride: string | undefined, runt
       return Promise.resolve(listOpenCodeResumableSessions(opts, 'v1', runtime.dbPath()));
     },
 
+    waitForStartupCommandInput: runtime.waitsForComposer ? waitForFirstComposer : undefined,
     async writeInput(pty: PtyHandle, content: string) {
-      if (runtime.waitsForComposer && !composerChecked.has(pty)) {
-        composerChecked.add(pty);
-        await waitForOpenCodeComposer(pty);
-      }
+      if (runtime.waitsForComposer) await waitForFirstComposer(pty);
       // 提交验证基线先于写入采样（traex 同款）。斜杠命令是 TUI 命令面板输入，
       // 不产生 user message 行，跳过验证（重试 Enter 还可能误触面板项）。
       const isSlashCommand = content.startsWith('/');
