@@ -38060,7 +38060,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       // never produce a feedback delivery, so skip them outright; everyone else
       // enqueues (a hosted-team may have enabled feedback with no bot-level
       // config, so we must not gate on bot config alone).
-      if (!getBot(ds.larkAppId).config.apiOnly) {
+      if (context.deliveryStatus !== 'pending' && !getBot(ds.larkAppId).config.apiOnly) {
         void enqueueTurnTerminal({
           dataDir: config.session.dataDir,
           botAppId: ds.larkAppId,
@@ -38068,7 +38068,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           terminal: {
             turnId: terminal.turnId,
             dispatchAttempt: terminal.dispatchAttempt,
-            status: terminal.status,
+            status: context.deliveryStatus ?? terminal.status,
             // Carry the worker's real completion instant and native execution
             // span. Without these the store can only stamp its own write time
             // and leave duration NULL, which is what made recorded "completion

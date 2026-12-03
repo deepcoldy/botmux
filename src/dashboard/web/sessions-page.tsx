@@ -1669,6 +1669,15 @@ export function SessionDetailsDrawer(props: {
   suspendSession?: (row:any,button?:HTMLButtonElement)=>Promise<boolean>;
 }): React.JSX.Element {
   const row = props.row;
+  // A control request may settle after this drawer has been dismissed and
+  // another one opened, even for the same session.
+  const opening = useRef(0);
+  useLayoutEffect(() => () => { opening.current++; }, [row?.sessionId]);
+  async function dismissOnSuccess(operation: Promise<boolean>): Promise<void> {
+    const origin = opening.current;
+    if (await operation && opening.current === origin) props.onClose();
+  }
+
   const terminal = row ? terminalHref(row) : null;
   const closed = !!row && row.status === 'closed';
   const footActions = row ? drawerFootActions(row) : 'none';
@@ -1712,7 +1721,7 @@ export function SessionDetailsDrawer(props: {
                   id="resume-btn"
                   type="button"
                   className="primary drawer-btn-primary"
-                  onClick={async event => { if (await props.resumeSession(row, event.currentTarget)) props.onClose(); }}
+                  onClick={event => void dismissOnSuccess(props.resumeSession(row, event.currentTarget))}
                 >
                   {t('sessions.resume')}
                 </button>
@@ -1743,7 +1752,7 @@ export function SessionDetailsDrawer(props: {
                       id="restart-btn"
                       type="button"
                       className="drawer-btn-secondary"
-                      onClick={async event => { if (await props.restartSession(row, event.currentTarget)) props.onClose(); }}
+                      onClick={event => void dismissOnSuccess(props.restartSession(row, event.currentTarget))}
                     >
                       {t('sessions.restart')}
                     </button>
@@ -1752,7 +1761,7 @@ export function SessionDetailsDrawer(props: {
                     id="close-btn"
                     type="button"
                     className="drawer-btn-danger"
-                    onClick={async event => { if (await props.closeSession(row, event.currentTarget)) props.onClose(); }}
+                    onClick={event => void dismissOnSuccess(props.closeSession(row, event.currentTarget))}
                   >
                     {t('sessions.close')}
                   </button> : null}
@@ -1818,7 +1827,7 @@ export function SessionDetailsDrawer(props: {
                     id="start-btn"
                     type="button"
                     role="menuitem"
-                    onClick={async event => { if (await props.startSession(row, event.currentTarget)) props.onClose(); }}
+                    onClick={event => void dismissOnSuccess(props.startSession(row, event.currentTarget))}
                   >
                     {t('sessions.create.start')}
                   </button>
