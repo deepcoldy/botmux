@@ -50,6 +50,48 @@ export function mergeRedactionCandidates(
   return merged.sort((a, b) => b.length - a.length);
 }
 
+/**
+ * Stable repair-guidance openings that follow the embedded source path in
+ * `formatUnavailableSkillDiagnostic`'s `at ${sourcePath}. ${guidance}`. They
+ * anchor recovery of exact paths from legacy diagnostics written before
+ * `redactionCandidates` existed.
+ */
+const LEGACY_DIAGNOSTIC_GUIDANCE_ANCHORS = [
+  'Reinstall in copy mode',
+  'Repair or update the plugin',
+  'Restore the project Skill directory',
+  'Repair or reinstall the package/source directory',
+  'Reinstall or update with',
+];
+
+/**
+ * Recover exact source paths from `skill_source_missing` diagnostic messages
+ * produced by older versions that have no `redactionCandidates` field. The
+ * formatter embeds the path as `at ${sourcePath}.` followed by one of the
+ * stable guidance openings; a non-greedy capture anchored at the guidance
+ * start tolerates dots and spaces inside the path itself (e.g.
+ * `/home/alice/Acme Corp. Confidential Plans`). Recovered strings go through
+ * the same safety filter and exact replacement as preflight candidates.
+ */
+export function extractLegacySourcePathCandidates(
+  diagnostics: readonly SkillDiagnostic[] | undefined,
+): string[] {
+  if (!diagnostics || diagnostics.length === 0) return [];
+  const anchor = LEGACY_DIAGNOSTIC_GUIDANCE_ANCHORS
+    .map((phrase) => phrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .join('|');
+  const re = new RegExp(`\\bat\\s+([\\s\\S]+?)\\.\\s+(?=${anchor})`, 'g');
+  const recovered: string[] = [];
+  for (const diagnostic of diagnostics) {
+    if (diagnostic?.code !== 'skill_source_missing' || typeof diagnostic.message !== 'string') continue;
+    for (const match of diagnostic.message.matchAll(re)) {
+      const candidate = match[1]?.trim();
+      if (isSafeRedactionCandidate(candidate)) recovered.push(candidate);
+    }
+  }
+  return mergeRedactionCandidates(undefined, recovered);
+}
+
 export type SkillSourceHealth =
   | { ok: true }
   | { ok: false; reason: SkillSourceIssueReason; detail?: string };

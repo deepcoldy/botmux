@@ -1,6 +1,6 @@
 import { readSessionSkillManifest, SkillManifestReadError, SkillManifestParseError } from './manifest-store.js';
 import { listSkillResources, readSkillEntrypoint, readSkillResource } from './resource-reader.js';
-import { isSafeRedactionCandidate } from './source-health.js';
+import { extractLegacySourcePathCandidates, isSafeRedactionCandidate, mergeRedactionCandidates } from './source-health.js';
 import { builtinSkillContent, builtinSkillEntries, isWithheldFromWorkflowNodeSession } from '../../skills/injection-mode.js';
 import type { SessionSkillManifest, SkillDiagnostic, SkillSource } from './types.js';
 import { whiteboardEnabled } from '../../services/whiteboard-store.js';
@@ -483,7 +483,15 @@ function redactDiagnosticMessage(
   manifest: SessionSkillManifest | null,
   known: KnownHostRedactions = manifestHostPaths(manifest),
 ): string {
-  return redactHostPaths(redactExactCandidates(message, manifest?.redactionCandidates), known);
+  // New manifests carry structured redactionCandidates from preflight. Old
+  // manifests lack the field; recover exact paths from the deterministic
+  // formatter diagnostics so dotted / over-long / multi-space paths are
+  // replaced precisely instead of falling through the capped regex rules.
+  const candidates = mergeRedactionCandidates(
+    manifest?.redactionCandidates,
+    extractLegacySourcePathCandidates(manifest?.diagnostics),
+  );
+  return redactHostPaths(redactExactCandidates(message, candidates), known);
 }
 
 function redactHostPaths(message: string, known: KnownHostRedactions): string {

@@ -651,6 +651,11 @@ describe('botmux skill list --json', () => {
       'D:\\Program Files\\Acme Tool\\Confidential Plans',
       '/work trees/my project/Confidential Plans',
       'file:///D:/Program Files/Acme Tool/Confidential Plans',
+      // Legacy manifests predate redactionCandidates; dotted and over-long
+      // directory names must be recovered as exact candidates from the
+      // formatter diagnostics instead of being truncated by the capped regex.
+      '/home/alice/Acme Corp. Confidential Plans',
+      '/home/alice/one two three four five six seven eight',
     ];
     const diagnostics = paths.map((path, i) => ({
       level: 'warn' as const,
@@ -680,7 +685,10 @@ describe('botmux skill list --json', () => {
       } as never));
     });
     const serialized = JSON.stringify(parsed);
-    for (const leak of ['Acme', 'Confidential', 'Plans', 'Program Files', 'work trees', 'my project', 'file://', 'D:']) {
+    for (const leak of [
+      'Acme', 'Confidential', 'Plans', 'Program Files', 'work trees', 'my project',
+      'file://', 'D:', 'Corp.', 'seven eight', 'one two three',
+    ]) {
       expect(serialized).not.toContain(leak);
     }
     expect(serialized).not.toContain('redactionCandidates');
