@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { createSafeLogSink, type LogWritableStream } from '../src/utils/logger-sink.js';
+import { attachStreamErrorGuard } from '../src/utils/stdio-epipe-guard.js';
 
 const withCode = (code: string): NodeJS.ErrnoException =>
   Object.assign(new Error(`write ${code}`), { code });
@@ -247,5 +248,79 @@ describe('createSafeLogSink non-sink async errors', () => {
     // the sink must re-throw to preserve the pre-PR RC=1 escalation.
     expect(() => stream.emit('error', withCode('ENOENT'))).toThrow('write ENOENT');
     expect(() => stream.emit('error', withCode('EAGAIN'))).toThrow('write EAGAIN');
+  });
+});
+
+describe('createSafeLogSink non-family error listener topology (review R1.4 P2)', () => {
+  // Drive a non-family EAGAIN through a fake stream with controlled sibling
+  // listener registration. `sink.write('prime')` triggers lazy sink attachment;
+  // host/guard listeners are registered before or after that to cover every
+  // ordering, including `once` self-removal during dispatch.
+  function probe(hostMode:
+    | 'none'
+    | 'on-before' | 'on-after'
+    | 'once-before' | 'once-after'
+    | 'guard-before' | 'guard-after',
+  ): { threw: boolean; handled: number } {
+    const stream = new FakeLogStream();
+    const sink = createSafeLogSink(stream, { writeEmergency: () => {} });
+    let handled = 0;
+    const host = (): void => { handled += 1; };
+
+    if (hostMode === 'on-before' || hostMode === 'once-before' || hostMode === 'guard-before') {
+      if (hostMode === 'guard-before') attachStreamErrorGuard(stream);
+      else if (hostMode === 'once-before') stream.once('error', host);
+      else stream.on('error', host);
+    }
+
+    sink.write('prime'); // attaches the sink listener and snapshots pre-existing siblings
+
+    if (hostMode === 'on-after' || hostMode === 'once-after' || hostMode === 'guard-after') {
+      if (hostMode === 'guard-after') attachStreamErrorGuard(stream);
+      else if (hostMode === 'once-after') stream.once('error', host);
+      else stream.on('error', host);
+    }
+
+    let threw = false;
+    try {
+      stream.emit('error', withCode('EAGAIN'));
+    } catch {
+      threw = true;
+    }
+    return { threw, handled };
+  }
+
+  it('sole sink re-throws to preserve default escalation', () => {
+    expect(probe('none')).toEqual({ threw: true, handled: 0 });
+  });
+
+  it('cooperates with a persistent host .on registered before the sink', () => {
+    expect(probe('on-before')).toEqual({ threw: false, handled: 1 });
+  });
+
+  it('cooperates with a persistent host .on registered after the sink', () => {
+    expect(probe('on-after')).toEqual({ threw: false, handled: 1 });
+  });
+
+  it('cooperates with a host .once registered BEFORE the sink (once self-removal race)', () => {
+    // R1.4 P2: the once wrapper removes itself before the sink runs, so a
+    // live listenerCount() inside the sink undercounts; the attach-time
+    // sibling snapshot must keep the sink cooperative after the host handled.
+    expect(probe('once-before')).toEqual({ threw: false, handled: 1 });
+  });
+
+  it('cooperates with a host .once registered after the sink', () => {
+    expect(probe('once-after')).toEqual({ threw: false, handled: 1 });
+  });
+
+  it('keeps escalation when the stdio guard is registered before the sink', () => {
+    // The guard re-throws non-family errors; dispatch must surface it.
+    expect(probe('guard-before').threw).toBe(true);
+  });
+
+  it('keeps escalation when the stdio guard is registered after the sink', () => {
+    // Sink sees the guard as a live sibling and stays cooperative; the guard
+    // then re-throws.
+    expect(probe('guard-after').threw).toBe(true);
   });
 });
