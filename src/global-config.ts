@@ -1,3 +1,5 @@
+import { parseBytedcliMachineProfile } from './core/bytedcli-broker-credentials.js';
+import { parseHostReadOnlyMcpTools } from './core/plugins/mcp/read-only-policy.js';
 import { normalizeVcMeetingListenerPolicy, type VcMeetingListenerPolicy } from './services/vc-meeting-listener-policy.js';
 /**
  * Global botmux configuration stored at `~/.botmux/config.json`.
@@ -14,8 +16,9 @@ import { normalizeVcMeetingListenerPolicy, type VcMeetingListenerPolicy } from '
  * a future client that adds a setting we don't know about doesn't lose it.
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import type { ProjectScanOptions } from './services/project-scanner.js';
-import { join, dirname, isAbsolute } from 'node:path';
+import { join, dirname, isAbsolute, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { isLocale, type Locale } from './i18n/types.js';
 import type { VoiceConfig } from './services/voice/types.js';
@@ -310,7 +313,31 @@ export const SCHEDULE_CHILD_ONE_SHOT_MAX_DELAY_MINUTES = 7 * 24 * 60;
 export const SCHEDULE_CHILD_ONE_SHOT_DEFAULT_MAX_TASKS_PER_TURN = 1;
 export const SCHEDULE_CHILD_ONE_SHOT_MAX_TASKS_PER_TURN = 16;
 
+/** Invalid host identity selection must never silently become the default account. */
+export interface BytedcliBrokerConfig {
+  machineProfile?: string;
+  cliEntrypoint?: string;
+  /** Audited, fixed-purpose machine reads. No wildcards; new grants need a cold worker. */
+  hostReadOnlyMcpTools?: import('./core/plugins/mcp/read-only-policy.js').HostReadOnlyMcpTools;
+}
+export function parseBytedcliBrokerConfig(raw: unknown): BytedcliBrokerConfig | undefined {
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).some(key => !['machineProfile', 'cliEntrypoint', 'hostReadOnlyMcpTools'].includes(key))) {
+    throw new Error('invalid bytedcliBroker config');
+  }
+  const machineProfile = parseBytedcliMachineProfile((raw as { machineProfile?: unknown }).machineProfile);
+  const cliEntrypoint = (raw as { cliEntrypoint?: unknown }).cliEntrypoint;
+  if (cliEntrypoint !== undefined && (typeof cliEntrypoint !== 'string' || !isAbsolute(cliEntrypoint)
+    || resolve(cliEntrypoint) !== cliEntrypoint || cliEntrypoint === '/' || cliEntrypoint.startsWith('/$bunfs/')
+    || /[\u0000-\u001f\u007f]/.test(cliEntrypoint))) throw new Error('invalid bytedcliBroker CLI entrypoint');
+  const hostReadOnlyMcpTools = parseHostReadOnlyMcpTools((raw as BytedcliBrokerConfig).hostReadOnlyMcpTools);
+  return { ...(machineProfile ? { machineProfile } : {}), ...(cliEntrypoint !== undefined ? { cliEntrypoint: cliEntrypoint as string } : {}),
+    ...(hostReadOnlyMcpTools === undefined ? {} : { hostReadOnlyMcpTools }) };
+}
+
 export interface GlobalConfig {
+  /** Host only. Credential/runtime selection freezes per daemon; MCP grants freeze per cold worker. */
+  bytedcliBroker?: BytedcliBrokerConfig;
   lang?: Locale;
   codexAppTitlePrefix?: string;
   /** Machine-wide LinkRef rollout setting. Missing keeps legacy behavior. */
@@ -1103,20 +1130,46 @@ let readCache: { path: string; value: GlobalConfig; at: number } | null = null;
 let vcMeetingAgentLiveCache: { path: string; mtimeMs: number; config: VcMeetingAgentGlobalConfig } | null = null;
 let lastConfiguredProtectedMcpEnvKeys: string[] = [];
 
+interface GlobalConfigReadSnapshot {
+  read: () => GlobalConfig;
+  refresh?: () => void;
+  /** Raw document behind read(), so live readers never touch storage. */
+  readRaw?: () => Record<string, unknown>;
+  /** Receives the document a same-process write just committed. */
+  publish?: (raw: Record<string, unknown>) => void;
+}
+
+let processReadSnapshot: GlobalConfigReadSnapshot | null = null;
+
+/**
+ * 将当前进程的配置热读路径切到与存储后端解耦的只读快照。
+ * 单机默认模式下未安装快照，沿用原有的短 TTL 文件读取语义。返回 disposer 供测试或宿主清理。
+ */
+export function installGlobalConfigReadSnapshot(provider: GlobalConfigReadSnapshot): () => void {
+  const previous = processReadSnapshot;
+  processReadSnapshot = provider;
+  return () => {
+    if (processReadSnapshot === provider) processReadSnapshot = previous;
+  };
+}
+
 export function configuredProtectedMcpEnvKeys(): string[] {
+  if (processReadSnapshot?.readRaw) {
+    return protectedMcpConfiguredEnvKeys(processReadSnapshot.readRaw().protectedMcpCapabilities);
+  }
   return [...lastConfiguredProtectedMcpEnvKeys];
 }
 
-/** Typed view of the global config. Validates `lang` so a malformed file
- *  can't propagate a bad value into the i18n module. */
-export function readGlobalConfig(): GlobalConfig {
-  const path = globalConfigPath();
-  if (readCache && readCache.path === path && Date.now() - readCache.at < READ_CACHE_TTL_MS) {
-    return readCache.value;
-  }
-  const raw = readRawConfig();
-  lastConfiguredProtectedMcpEnvKeys = protectedMcpConfiguredEnvKeys(raw.protectedMcpCapabilities);
+/**
+ * 将原始配置文档纯函数地投影为类型化配置，使异步快照读取复用与同步路径一致的校验和默认值规则。
+ */
+export function normalizeGlobalConfig(rawInput: unknown): GlobalConfig {
+  const raw = rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput)
+    ? rawInput as Record<string, unknown>
+    : {};
   const out: GlobalConfig = {};
+  const bytedcliBroker = parseBytedcliBrokerConfig(raw.bytedcliBroker);
+  if (bytedcliBroker) out.bytedcliBroker = bytedcliBroker;
   if (isLocale(raw.lang)) out.lang = raw.lang;
   const codexAppTitlePrefix = normalizeCodexAppTitlePrefix(raw.codexAppTitlePrefix);
   if (codexAppTitlePrefix) out.codexAppTitlePrefix = codexAppTitlePrefix;
@@ -1181,6 +1234,50 @@ export function readGlobalConfig(): GlobalConfig {
   if (scheduleDelegation) out.scheduleDelegation = scheduleDelegation;
   const sessionEnv = globalEnvLayer(raw.sessionEnv);
   if (!isEmptyEnvLayer(sessionEnv)) out.sessionEnv = sessionEnv;
+  return out;
+}
+
+/** 不接触文件系统，直接解析一份 global-config 文档。 */
+export function parseGlobalConfigFromText(jsonText: string): {
+  raw: Record<string, unknown>;
+  config: GlobalConfig;
+} {
+  const parsed: unknown = JSON.parse(jsonText);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Global config file must contain a JSON object');
+  }
+  const raw = parsed as Record<string, unknown>;
+  return { raw, config: normalizeGlobalConfig(raw) };
+}
+
+/** Read and parse the global config off the event loop. A missing file is the
+ *  empty document; unreadable or invalid JSON rejects so a caller holding a
+ *  last-known-good snapshot can keep it. */
+export async function readGlobalConfigDocument(path: string = globalConfigPath()): Promise<{
+  raw: Record<string, unknown>;
+  config: GlobalConfig;
+}> {
+  let text: string;
+  try {
+    text = await readFile(path, 'utf-8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    text = '{}\n';
+  }
+  return parseGlobalConfigFromText(text);
+}
+
+/** Typed view of the global config. Validates `lang` so a malformed file
+ *  can't propagate a bad value into the i18n module. */
+export function readGlobalConfig(opts: { fresh?: boolean } = {}): GlobalConfig {
+  if (processReadSnapshot) return processReadSnapshot.read();
+  const path = globalConfigPath();
+  if (!opts.fresh && readCache && readCache.path === path && Date.now() - readCache.at < READ_CACHE_TTL_MS) {
+    return readCache.value;
+  }
+  const raw = readRawConfig();
+  lastConfiguredProtectedMcpEnvKeys = protectedMcpConfiguredEnvKeys(raw.protectedMcpCapabilities);
+  const out = normalizeGlobalConfig(raw);
   readCache = { path, value: out, at: Date.now() };
   return out;
 }
@@ -1195,6 +1292,7 @@ export function invalidateGlobalConfigCache(): void {
   vcMeetingAgentLiveCache = null;
   terminalEffortLiveCache = null;
   taskRoutingLiveCache = null;
+  processReadSnapshot?.refresh?.();
 }
 
 let taskRoutingLiveCache: { path: string; identity: string; value: TaskRoutingGlobalConfig | undefined } | null = null;
@@ -1202,6 +1300,9 @@ let taskRoutingLiveCache: { path: string; identity: string; value: TaskRoutingGl
  *  Bypasses the 2s `readGlobalConfig()` TTL so disabling `taskRouting.enabled` from
  *  another process or Dashboard takes effect immediately mid-dispatch. */
 export function readGlobalTaskRoutingConfigLive(): TaskRoutingGlobalConfig | undefined {
+  if (processReadSnapshot?.readRaw) {
+    return readGlobalTaskRoutingConfigFromRaw(processReadSnapshot.readRaw().taskRouting);
+  }
   const path = globalConfigPath();
   try {
     const stat = statSync(path);
@@ -1222,6 +1323,14 @@ let terminalEffortLiveCache: { path: string; identity: string; value: { enabled:
 /** Preference authority cannot use the general two-second cache: a rapid
  * off/on must invalidate a pending terminal choice in every process. */
 export function globalTerminalEffortWritebackConfigLive(): { enabled: boolean; epoch: number; enabledAtMs: number } {
+  if (processReadSnapshot?.readRaw) {
+    const dashboard = readDashboard(processReadSnapshot.readRaw().dashboard);
+    return {
+      enabled: dashboard?.terminalEffortWriteback === true,
+      epoch: dashboard?.terminalEffortWritebackEpoch ?? 0,
+      enabledAtMs: dashboard?.terminalEffortWritebackEnabledAtMs ?? 0,
+    };
+  }
   const path = globalConfigPath();
   try {
     const stat = statSync(path);
@@ -1243,6 +1352,7 @@ export function globalTerminalEffortWritebackConfigLive(): { enabled: boolean; e
  * every event.
  */
 export function globalVcMeetingAgentConfigLive(): VcMeetingAgentGlobalConfig {
+  if (processReadSnapshot?.readRaw) return vcMeetingAgentConfigFromRaw(processReadSnapshot.readRaw());
   const path = globalConfigPath();
   if (!existsSync(path)) {
     const config = { enabled: true };
@@ -1258,16 +1368,19 @@ export function globalVcMeetingAgentConfigLive(): VcMeetingAgentGlobalConfig {
   if (vcMeetingAgentLiveCache && vcMeetingAgentLiveCache.path === path && vcMeetingAgentLiveCache.mtimeMs === mtimeMs) {
     return vcMeetingAgentLiveCache.config;
   }
-  const raw = readRawConfig();
+  const config = vcMeetingAgentConfigFromRaw(readRawConfig());
+  vcMeetingAgentLiveCache = { path, mtimeMs, config };
+  return config;
+}
+
+function vcMeetingAgentConfigFromRaw(raw: Record<string, unknown>): VcMeetingAgentGlobalConfig {
   const parsed = readVcMeetingAgent(raw.vcMeetingAgent);
-  const config: VcMeetingAgentGlobalConfig = {
+  return {
     enabled: parsed?.enabled !== false,
     ...(parsed?.listenerBotAppId ? { listenerBotAppId: parsed.listenerBotAppId } : {}),
     ...(parsed?.consumerCatalog ? { consumerCatalog: parsed.consumerCatalog } : {}),
     ...(parsed?.listenerPolicy ? { listenerPolicy: parsed.listenerPolicy } : {}),
   };
-  vcMeetingAgentLiveCache = { path, mtimeMs, config };
-  return config;
 }
 
 /** 共享角色预设目录（live 读，随 mtime 失效）。undefined = 还没配置过。 */
@@ -1472,6 +1585,7 @@ export function repoPickerScanOptions(): ProjectScanOptions {
  *  a known key from the file. */
 export function mergeGlobalConfig(patch: Partial<Record<keyof GlobalConfig, GlobalConfig[keyof GlobalConfig] | null>>): void {
   assertDurableConfigMutationAllowed('global');
+  if (patch.bytedcliBroker != null) parseBytedcliBrokerConfig(patch.bytedcliBroker);
   const path = globalConfigPath();
   const dir = dirname(path);
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
@@ -1495,6 +1609,8 @@ export function mergeGlobalConfig(patch: Partial<Record<keyof GlobalConfig, Glob
   readCache = null;
   vcMeetingAgentLiveCache = null;
   terminalEffortLiveCache = null;
+  taskRoutingLiveCache = null;
+  processReadSnapshot?.publish?.(current);
 }
 
 /** The stored `sessionEnv` exactly as written (for hand-edit diagnostics). */

@@ -227,6 +227,7 @@ describe('sendToPty serial admission', () => {
       activeTurnAuthority,
       traexAutoModelRuntimeEligible: () => false,
       traexAutoModelController: undefined,
+      deferTurnInputCommitUntilSubmission: () => false,
       pendingMessages,
       // Stop immediately after the item is materialized; the queue envelope is
       // the behavior under test, not a real backend write.
@@ -426,6 +427,11 @@ describe('durable turn queue boundary', () => {
       { content: 'ordinary turn 2' },
       true,
     )).toBe(false);
+    expect(shouldStopPendingBatch(
+      { content: 'ordinary turn 1' },
+      { content: 'scheduled follow-up', queueAfterActiveTurn: true },
+      true,
+    )).toBe(true);
     expect(shouldStopPendingBatch({ content: 'user 1' }, { content: 'user 2' })).toBe(false);
   });
 

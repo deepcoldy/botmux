@@ -35,6 +35,7 @@ export function normalizeCardUsageQuota(value: unknown): StatuslineQuota | undef
     if (v !== undefined) out[k] = v;
   };
   set('contextPercent', percentField(q.contextPercent));
+  set('contextUsedTokens', nonNegativeFinite(q.contextUsedTokens) && q.contextUsedTokens > 0 ? Math.round(q.contextUsedTokens) : undefined);
   set('contextWindowTokens', nonNegativeFinite(q.contextWindowTokens) && q.contextWindowTokens > 0 ? q.contextWindowTokens : undefined);
   set('fiveHourPercent', percentField(q.fiveHourPercent));
   set('fiveHourResetsAtMs', resetsAtField(q.fiveHourResetsAtMs));
@@ -105,10 +106,12 @@ export function normalizeCardUsageSnapshot(value: unknown): CardUsageSnapshot | 
     if (typeof raw[key] === 'string' && raw[key].trim()) identity[key] = raw[key].trim();
   }
   const extensionSegments = normalizeExtensionSegments(raw.extensionSegments);
+  const credits = nonNegativeFinite(raw.credits) && raw.credits > 0 ? raw.credits : undefined;
   return {
     context,
     tokens,
     ...(quota ? { quota } : {}),
+    ...(credits !== undefined ? { credits } : {}),
     ...(extensionSegments ? { extensionSegments } : {}),
     ...identity,
   };

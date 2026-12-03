@@ -1,4 +1,4 @@
-import { DEFAULT_MODEL_VALUE_PATTERN, limitModelOptions } from '../core/model-value-pattern.js';
+import { DEFAULT_MODEL_VALUE_PATTERN, limitModelOptions, normalizeCustomModels } from '../core/model-value-pattern.js';
 import { normalizeOwnerGroupFollowConfig, notifyOwnerGroupFollowChanged } from './owner-group-follow-policy.js';
 import { botAcceptsLaunchModel } from '../core/launch-model-capability.js';
 import { parseGroupCreationDefaults } from './group-creation-options.js';
@@ -66,12 +66,18 @@ import { notifyFoldBackgroundUpdatesChanged } from './fold-background-updates-ch
 import {
   cliModelMayKeepReasoningEffort,
   cliModelSupportsReasoningEffort,
+  isBackendVariantCliId,
   isCodexReasoningCliId,
   isCodexReasoningEffort,
   isConfigurableReasoningCliId,
   reasoningEffortsForCliModel,
   type ReasoningCatalog,
 } from './codex-reasoning-effort.js';
+import {
+  formatClearedRemoteRunnerOptions,
+  unsupportedRemoteRunnerModelOptions,
+  type RemoteRunnerModelOptions,
+} from './remote-runner-model-options.js';
 import { loadBotCodexReasoningCatalog } from './codex-bot-reasoning-catalog.js';
 import { isCodexServiceTier, isCodexServiceTierCliId } from './codex-service-tier.js';
 import { validateCodexServiceTier } from './codex-service-tier-catalog.js';
@@ -86,6 +92,7 @@ import { validateCliLaunchModeConfig } from '../core/cli-launch-mode.js';
 import { defaultReplyDeliveryFor, supportsTranscriptReplyDeliveryForBot } from '../core/reply-delivery.js';
 import { supportsZeroPromptInjection } from '../core/prompt-injection.js';
 import { normalizeBotActorOwnerBindings } from '../core/bot-actor-owner-binding.js';
+import { bumpPermissionAutoApproveEpoch } from './permission-auto-approve-store.js';
 
 /**
  * 生效时机：
@@ -140,6 +147,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'codexRpcInput', configKey: 'codexRpcInput', kind: 'boolean', effect: 'next-session', clearable: true, hint: 'Codex/TraeX RPC 输入 on|off；off 显式使用终端输入，unset 跟随全局；Auto 启用时自动使用终端输入' },
   { key: 'archiveCodex', configKey: 'archiveCodex', kind: 'boolean', effect: 'immediate', clearable: true, hint: '关闭/清理会话时同步归档原生 Codex on|off；unset 继承全局 sessionCleanup.archiveCodex；不影响已有归档的恢复和标题同步' },
   { key: 'reasoningEffort', configKey: 'reasoningEffort', kind: 'enum', effect: 'next-session', clearable: true, enumValues: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], hint: '支持的 CLI 上新会话默认思考强度 low|medium|high|xhigh|max|ultra；unset 回 CLI 默认' },
+  { key: 'modelBackendVariant', configKey: 'modelBackendVariant', kind: 'enum', effect: 'next-session', clearable: true, enumValues: ['standard', 'max'], hint: '支持的 CLI / Remote Runner 新会话后端档位 standard|max；模型不支持的档位会被拒绝，改模型时自动清掉；unset 跟随默认' },
   { key: 'serviceTier', configKey: 'serviceTier', kind: 'enum', effect: 'next-session', clearable: true, enumValues: ['default', 'priority', 'ultrafast'], hint: 'Codex 新会话速度档位 default|priority|ultrafast；default 显式覆盖原生加速配置；unset 回 Codex 原生配置' },
   { key: 'cli', configKey: 'cliId', kind: 'cli', effect: 'next-session', clearable: false, hint: 'CLI 适配器（序号 1-16 或 id，如 claude-code）' },
   { key: 'launchShell', configKey: 'launchShell', kind: 'string', effect: 'next-session', clearable: true, hint: '启动 CLI 用的 shell（zsh|bash|fish|sh 或绝对路径），覆盖 $SHELL；用于 .bashrc/.zshrc 里 exec 切到别的 shell 导致会话起不来的场景；fish 用户把 PATH/nvm 放进 ~/.config/fish/config.fish，无需回填 bash/zsh；unset 回 $SHELL' },
@@ -193,11 +201,12 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'taskRouting', configKey: 'taskRouting', kind: 'json', effect: 'immediate', clearable: true, hint: '任务分配画像 JSON：{"enabled":true,"costTier":"low|medium|high","strengths":"擅长说明","limitations":"不擅长与限制"}；默认不参与分配（enabled 须显式为 true），管家与 apiOnly Bot 默认排除；unset 清除' },
   { key: 'chatManagerEnabled', configKey: 'chatManagerEnabled', kind: 'boolean', effect: 'immediate', clearable: false, hint: '允许本 bot 被设为普通群负责人（默认接待者）on|off（默认 off）：开启后才提供会话内群负责人工具并允许 set，关闭后不免 @ 接话；clear/status 不受影响' },
   { key: 'chatManagerSharedTopic', configKey: 'chatManagerSharedTopic', kind: 'boolean', effect: 'immediate', clearable: false, hint: '群负责人免 @ 接的顶层消息也开话题 on|off（默认 off）：仅在共享回复模式（/reply-mode shared）的普通群生效，回复挂到那条消息下面、和 @ 本 bot 一样，仍是群级同一个会话；需同时开 chatManagerEnabled' },
-  { key: 'groupSecretaryEnabled', configKey: 'groupSecretaryEnabled', kind: 'boolean', effect: 'immediate', clearable: false, hint: '允许本 bot 在群里用 /secretary on 当群秘书 on|off（默认 off）：关闭时 /secretary on|takeover 提示未开放、后台不旁听不巡检；off/status 不受影响' },
   { key: 'worktreeMultiPicker', configKey: 'worktreeMultiPicker', kind: 'boolean', effect: 'immediate', clearable: false, hint: 'repo 卡片 worktree 选择器默认多仓库模式 on|off（卡片「切换多仓库选择器」按钮同款）' },
   { key: 'disableCliBypass', configKey: 'disableCliBypass', kind: 'boolean', effect: 'next-session', clearable: false, hint: '不加 CLI 审批/sandbox 绕过参数 on|off' },
+  { key: 'autoApprovePermissionRequests', configKey: 'autoApprovePermissionRequests', kind: 'boolean', effect: 'immediate', clearable: false, hint: '自动允许 Claude 终端权限确认 on|off（默认 off）：仅在 bypassPermissions 模式下生效，开启后跳过飞书确认卡直接放行；即时生效，无需重启' },
   { key: 'codexAppCleanInput', configKey: 'codexAppCleanInput', kind: 'boolean', effect: 'immediate', clearable: false, hint: '实验性：Codex App 用户气泡只保留真实输入，Botmux 元数据走隐藏上下文；默认 off，从下一次 turn 派发生效，不改已有历史' },
   { key: 'codexCapacityRecovery', configKey: 'codexCapacityRecovery', kind: 'boolean', effect: 'immediate', clearable: true, hint: 'Codex 模型容量不足时自动续跑 on|off（默认 off）：仅明确 server_overloaded；每个任务最多注入两条续跑输入，可能留在原生上下文；非普通限流重试' },
+  { key: 'codexTransientRecovery', configKey: 'codexTransientRecovery', kind: 'boolean', effect: 'immediate', clearable: true, hint: 'Codex 网关/上游 5xx（如 503）或连接中断时自动续跑 on|off（默认 off）：15/30/60/120/240 秒后最多 5 次；每个任务最多注入五条续跑输入，可能留在原生上下文；鉴权、限流、额度错误不续跑' },
   { key: 'suppressDeliveredFinalFailureNotice', configKey: 'suppressDeliveredFinalFailureNotice', kind: 'boolean', effect: 'next-session', clearable: true, hint: '实验性：已送达 final 后不再补发失败通知 on|off（默认 off）：同一轮同一次尝试已带回执送达显式 final 后，结构化转写（Codex 等）收尾失败只记日志、不再发「模型连接失败」；信任该 final，不比对事后续写文本；执行状态仍为失败；下个 worker 启动生效' },
   { key: 'noProgressNotify', configKey: 'noProgressNotify', kind: 'json', effect: 'immediate', clearable: true, hint: '无进展提醒：Codex CLI 可用 {"cliEnabled":true} 显式开启（下一个 worker 生效，默认 5/15 分钟提醒，无自动重试）；Codex App（#1162）：{"enabled":false} 仅静默 Lark 推送（看板 stalled 状态与 requires_attention 保留，立即生效）；{"timeoutMs":300000} 调整阈值（整数 10000–3600000ms，默认 90000，下一个 worker 进程生效，不影响对账超时）；unset 回默认' },
   { key: 'promptCache', configKey: 'promptCache', kind: 'json', effect: 'immediate', clearable: true, hint: 'Claude Code 提示缓存：{"ttl":"1h","keepalive":{"enabled":true,"idleMinutes":54,"maxPings":2,"activeHours":"10:00-23:00","minContextTokens":50000}}；逐字段覆盖全局 promptCache，未设的字段继承全局；ttl 下个会话生效，保活立即生效；unset 回落全局' },
@@ -206,7 +215,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'topicUnavailablePolicy', configKey: 'topicUnavailablePolicy', kind: 'enum', effect: 'immediate', clearable: true, enumValues: ['legacy', 'stop'], enumDefault: () => 'legacy', hint: '原话题不可用时：legacy=保持原有发送和兜底行为（默认）｜stop=停止发送，查询异常暂停且不改发；unset 回 legacy' },
   { key: 'replyDelivery', configKey: 'replyDelivery', kind: 'enum', effect: 'next-session', clearable: true, enumValues: ['send', 'transcript'], enumDefault: cfg => defaultReplyDeliveryFor(cfg.cliId), hint: '最终回复投递方式：send=模型自己执行 botmux send（除 doubao 外所有 CLI 的默认）｜transcript=自动转发最终回复，由 botmux 从 CLI 会话记录自动取本轮最后一段回答发回飞书（默认关闭，需显式 set transcript 开启；仅 doubao 缺省 transcript）；支持 claude-code、codex、traex、coco、hermes、mtr、pi、oh-my-pi、ebsd、grok、cursor、doubao、nca，当前沙盒读不到会话记录时运行时回落 send（scratch 下仅 claude-code/codex/traex 可用，oncall 下 hermes 回落 send）；系统提示与转发方式在 /restart 或 CLI 重新拉起后换新值，逐轮信封立即生效；unset 回该 CLI 默认' },
   { key: 'senderTagHideEmail', configKey: 'senderTagHideEmail', kind: 'boolean', effect: 'immediate', clearable: false, hint: '隐藏 <sender> 邮箱 on|off（默认 off）：开启后只省略 email，保留姓名和 ID；不影响鉴权与 --mention-back。下一次新构造的输入生效，不清理历史或用户正文中的邮箱' },
-  { key: 'hideLocalAddresses', configKey: 'hideLocalAddresses', kind: 'boolean', effect: 'immediate', clearable: false, hint: '隐藏开发机地址 on|off（默认 off）：开启后模型回复发到飞书前，开发机文件路径和本机服务地址换成仓库相对引用或「【内部文件】」，提示里加上不放这类地址的规则，卡片按钮指向本机的整条拒发（宿主自己的终端/Dashboard 链接除外）；适合给别人用的 bot，只给自己用、要在回复里看到排障路径的保持 off。回复处理与每轮提示立即生效，系统提示里的完整规则从下个会话生效' },
+  { key: 'hideLocalAddresses', configKey: 'hideLocalAddresses', kind: 'boolean', effect: 'immediate', clearable: false, hint: '隐藏开发机地址 on|off（默认 off）：开启后模型回复发到飞书前，由确定性输出策略把开发机文件路径和本机服务地址换成仓库相对引用或「【内部文件】」，卡片按钮指向本机的整条拒发（宿主自己的终端/Dashboard 链接除外）；适合给别人用的 bot，只给自己用、要在回复里看到排障路径的保持 off。回复处理从下一条消息起生效' },
   { key: 'senderTag', configKey: 'senderTag', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '每轮注入 <sender> 发言人标签 on|off（默认 on）：标注本轮是谁在说话（open_id/姓名/邮箱）。关掉后模型看不到发言人身份，多人会话里无法区分谁说的；--mention-back 不受影响（走 daemon 侧独立记录）。代价：/adopt 少一条识别本 bot 自产会话的指纹，dashboard 洞察无法从标签判断发言人类型与 A2A 对方名字' },
   { key: 'restrictGrantCommands', configKey: 'restrictGrantCommands', kind: 'boolean', effect: 'immediate', clearable: false, hint: '被授权人仅能纯对话、拦截斜杠命令 on|off' },
   { key: 'grantRequestToOwnerDm', configKey: 'grantRequestToOwnerDm', kind: 'boolean', effect: 'immediate', clearable: false, hint: '授权申请卡转投 owner 私聊 on|off（默认 off）：会话里没有管理员（群里查不到管理员、或私聊被挡）时，申请卡发到主 owner 私聊，申请人只收到中性回执；适合 owner 不进群的用法' },
@@ -232,7 +241,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'codexAuthSync', configKey: 'codexAuthSync', kind: 'enum', effect: 'next-session', clearable: true, enumValues: ['shared', 'isolated'], hint: 'Codex 鉴权策略：shared=保持旧行为（非沙箱直接使用全局 ~/.codex；沙箱冷启动同步全局 auth 到 per-bot CODEX_HOME）｜isolated=无论是否启用沙箱都使用 per-bot CODEX_HOME，绝不复制全局凭证，需在该目录单独执行 codex login --with-api-key' },
   { key: 'credentialsSourceDir', configKey: 'credentialsSourceDir', kind: 'dir', effect: 'next-session', clearable: true, hint: 'CLI 凭证来源目录（如 ~/accounts/acct-b，内按 CLI 分子目录：claude/.credentials.json）：bot 每次冷启动从这里复制凭证，而不是用本机共享登录；来源不可用即拒绝启动、绝不回退共享登录；目前仅支持 claude-code；未开沙箱的 bot 会因此改用 per-bot 数据目录（旧会话转写/记忆不迁移，全局 settings 只继承 env，CLAUDE.md/skills/plugins 等不带过去），无法重定向数据目录（wrapperCli / adapter 不支持 / 缺 SESSION_DATA_DIR）则拒绝启动；token 刷新由外部负责；unset 回共享登录' },
   { key: 'codexInstancePool', configKey: 'codexInstancePool', kind: 'json', effect: 'next-session', clearable: true, hint: '会话级 Codex 实例：显式 defaultInstanceId 与 instances[{id,codexHome,weight}]，weight默认1；scope=ordinary-feishu，strategy=random。仅新会话分配，已有会话保持绑定。使用 botmux codex-instances check 检查本机目录。' },
-  { key: 'triggerUserAuth', configKey: 'triggerUserAuth', kind: 'json', effect: 'next-session', clearable: true, hint: '按触发人身份调用 CLI（默认关闭）：开启后，勾选的能力用「发这条消息的人」自己的授权，而不是本机登录态。JSON 形如 {"enabled":true,"capabilities":["lark-user","bytecloud","meego"]}：lark-user=飞书用户身份（lark-cli --as user），bytecloud=ByteCloud（bytedcli、codebase、git push、bitscli / bits-cli，同一个开关），meego=Meego（仅 bytedcli meego，独立的 meegle 命令不受管）；bytecloud / meego 未列出时对应命令保持原生，直接用本机登录态；非法取值会被拒绝保存。省略 capabilities 时按 tools 推导（lark-cli→lark-user，bytedcli→bytecloud+meego；tools 也省略=全部）。未授权时命令一律拒绝（拒绝消息里会附授权入口，授权一次后重试即可），不会用 bot 或任何人的身份代跑；旧配置里的 fallback 字段会被忽略。可选 credentialSource：可统一设置 auto、platform 或 local，也可写 {"lark-user":"local","bytecloud":"platform"} 分别设置；对象中未指定的能力继承 default，省略 default 时用 auto。auto：未绑定平台时使用本机个人授权；绑定后使用平台，受管飞书应用优先使用已有的本应用授权。platform：只用平台，未绑定或不可达一律拒绝。local：使用本机个人授权。Meego 始终使用本机个人授权。非法取值会被拒绝保存。可选 delegateOnMention（默认 true）：本 bot 在真人直接发起的一轮里用 botmux send --mention 交接给同机 bot 时，对方以这位发起人的身份调用工具；设为 false 关闭。可选 allowSpeakerSwitch（默认 false）：设为 true 后，多人话题里可在某一条命令前加 BOTMUX_AS=<open_id> 让这一条命令用本轮另一位发言人的账号。可选 gitHost（如 code.example.com）让该代码平台的 git 推送也按当轮身份鉴权，并把 SSH 远端改写成 HTTPS；可选 gitTokenExchangeUrl（https）作为 bytedcli 取不到 JWT 时的兜底换取端点。可选 gitCommitIdentity（默认 false，仅 Linux 生效）：设为 true 后，会话 PATH 中的 git 包装器在 commit、commit-tree、merge、cherry-pick、revert、rebase、am、pull 时按本轮已核验触发人的邮箱署名，核验失败以退出码 77 拒绝（含快进 pull）；重放提交保留原作者，显式 -c/--author 身份仍生效，环境里的 GIT_AUTHOR_*/GIT_COMMITTER_* 身份变量会被清理，绝对路径 git 与别名不在覆盖范围；受管命令不支持 BOTMUX_AS，oncall 禁网或 slirp 隔离 loopback 的组合会在会话启动时拒绝。下个会话生效；unset 清除（关闭）' },
+  { key: 'triggerUserAuth', configKey: 'triggerUserAuth', kind: 'json', effect: 'next-session', clearable: true, hint: '可选 bytecloudExecution：trigger-user（省略时的原模式）或 read-machine-write-actor（只在 enabled 且选中 ByteCloud 时启用）。新模式已审计读取用机器 profile，写入只用已核验执行人的个人授权；要求 Linux 受管 PTY/Tmux、新建冷启动、白名单文件/PID 隔离及受支持模型认证，不支持宿主 MCP、BOTMUX_AS、独立 Codebase/Bits 或 git 凭据导出。结束旧会话后新建，回退也先结束严格会话。机器 profile 在宿主 config.json 的 bytedcliBroker.machineProfile 配置，修改需新 daemon 代次。下述凭据导出与自动授权说明仅适用于原模式。按触发人身份调用 CLI（默认关闭）：开启后，勾选的能力用「发这条消息的人」自己的授权，而不是本机登录态。JSON 形如 {"enabled":true,"capabilities":["lark-user","bytecloud","meego"]}：lark-user=飞书用户身份（lark-cli --as user），bytecloud=ByteCloud（bytedcli、codebase、git push、bitscli / bits-cli，同一个开关），meego=Meego（仅 bytedcli meego，独立的 meegle 命令不受管）；bytecloud / meego 未列出时对应命令保持原生，直接用本机登录态；非法取值会被拒绝保存。省略 capabilities 时按 tools 推导（lark-cli→lark-user，bytedcli→bytecloud+meego；tools 也省略=全部）。未授权时命令一律拒绝（拒绝消息里会附授权入口，授权一次后重试即可），不会用 bot 或任何人的身份代跑；旧配置里的 fallback 字段会被忽略。可选 credentialSource：可统一设置 auto、platform 或 local，也可写 {"lark-user":"local","bytecloud":"platform"} 分别设置；对象中未指定的能力继承 default，省略 default 时用 auto。auto：未绑定平台时使用本机个人授权；绑定后使用平台，受管飞书应用优先使用已有的本应用授权。platform：只用平台，未绑定或不可达一律拒绝。local：使用本机个人授权。Meego 始终使用本机个人授权。非法取值会被拒绝保存。可选 delegateOnMention（默认 true）：本 bot 在真人直接发起的一轮里用 botmux send --mention 交接给同机 bot 时，对方以这位发起人的身份调用工具；设为 false 关闭。可选 allowSpeakerSwitch（默认 false）：设为 true 后，多人话题里可在某一条命令前加 BOTMUX_AS=<open_id> 让这一条命令用本轮另一位发言人的账号。可选 gitHost（如 code.example.com）让该代码平台的 git 推送也按当轮身份鉴权，并把 SSH 远端改写成 HTTPS；可选 gitTokenExchangeUrl（https）作为 bytedcli 取不到 JWT 时的兜底换取端点。可选 gitCommitIdentity（默认 false，仅 Linux 生效）：设为 true 后，会话 PATH 中的 git 包装器在 commit、commit-tree、merge、cherry-pick、revert、rebase、am、pull 时按本轮已核验触发人的邮箱署名，核验失败以退出码 77 拒绝（含快进 pull）；重放提交保留原作者，显式 -c/--author 身份仍生效，环境里的 GIT_AUTHOR_*/GIT_COMMITTER_* 身份变量会被清理，绝对路径 git 与别名不在覆盖范围；受管命令不支持 BOTMUX_AS，oncall 禁网或 slirp 隔离 loopback 的组合会在会话启动时拒绝。下个会话生效；unset 清除（关闭）' },
   { key: 'larkUserOwnerFallback', configKey: 'larkUserOwnerFallback', kind: 'boolean', defaultOn: true, effect: 'immediate', clearable: true, hint: '没有发起人时用主人的飞书身份 on|off（默认 on）：脚本、Webhook、平台、没有创建人的定时任务等没有真人发起的回合（以及签名派发里发起人是主人的 bot 消息）里，lark-cli --as user 使用 bot 主人对本应用的授权（主人没授权时私聊主人授权链接）；有真人发起的回合仍只用发起人自己的授权，不借主人的。off = 这类回合的 --as user 直接拒绝（原来的严格行为）。按触发人鉴权开启且勾了「飞书用户身份」时不生效。即时生效' },
   { key: 'larkToolBinding', configKey: 'larkToolBinding', kind: 'boolean', defaultOn: true, effect: 'next-session', clearable: true, hint: 'lark-cli 绑定当前机器人应用身份 on|off（默认 on）：会话内 lark-cli 默认使用当前 bot 凭证并允许 --profile 切换宿主 profile；设为 off 则完全不注入当前 bot 凭据；需 /restart 重启或新建会话生效' },
   { key: 'autoAvoidApproval', configKey: 'autoAvoidApproval', kind: 'boolean', defaultOn: true, effect: 'immediate', clearable: true, hint: '飞书开放平台卡审批自动避开 on|off（默认 on）：仅在提交版本前审批预判会命中企业管理员人工审批时介入，草稿态自动二分跳过需审权限并提示手动申请链接；免审账号零改动；off 则直接按原清单提交审批' },
@@ -354,7 +363,7 @@ export function getConfigSnapshot(larkAppId: string): {
 }
 
 export type ApplyFieldResult =
-  | { ok: true; oldText: string; newText: string; effect: ConfigEffect }
+  | { ok: true; oldText: string; newText: string; effect: ConfigEffect; cleared?: RemoteRunnerModelOptions }
   | { ok: false; reason: 'bot_not_registered' | 'bot_not_in_config' | string };
 
 // 展示名热更新钩子：daemon 启动时注册。displayName 落盘后立即刷新 dashboard
@@ -479,7 +488,14 @@ export interface ConfigSelectionPrecondition {
   /** null means the CLI default model; omitted means no model condition. */
   model?: string | null;
   requireLaunchModelSupport?: boolean;
+  /** Check named picker options against the current opt-in list under the write lock. */
+  requirePickerModelChoice?: boolean;
   actorOpenId?: string;
+}
+
+function supportsConfiguredModelChoices(config: Pick<BotConfig, 'cliId' | 'backendType' | 'wrapperCli'>): boolean {
+  return botAcceptsLaunchModel(config)
+    && (!isTtadkWrapper(config.wrapperCli) || ttadkAcceptsModel(config.wrapperCli));
 }
 
 export async function applyConfigField(
@@ -595,7 +611,9 @@ async function applyConfigFieldInternal(
     });
   }
 
+  let clearedRemoteOptions: RemoteRunnerModelOptions = {};
   const r = await rmwBotEntry<string | null>(larkAppId, (entry) => {
+    clearedRemoteOptions = {};
     // Snapshot for the pane-argv budget check on env / envUnset below (the
     // callback mutates `entry` in place before the generic write branch).
     const prevEnvLayer = spec.configKey === 'env' || spec.configKey === 'envUnset'
@@ -661,6 +679,14 @@ async function applyConfigFieldInternal(
         ? effective.trim()
         : undefined
       : currentModel;
+    if (spec.configKey === 'model' && precondition?.requirePickerModelChoice && entry.customModelsOnly === true
+      && nextModel && supportsConfiguredModelChoices({
+        cliId: currentCliId as BotConfig['cliId'], backendType: entry.backendType,
+        wrapperCli: typeof entry.wrapperCli === 'string' ? entry.wrapperCli : undefined,
+      })
+      && !normalizeCustomModels(entry.customModels)?.includes(nextModel)) {
+      return { write: false, result: 'model_not_in_custom_picker' };
+    }
     const currentReasoningEffort = isCodexReasoningEffort(entry.reasoningEffort)
       ? entry.reasoningEffort
       : undefined;
@@ -681,6 +707,32 @@ async function applyConfigFieldInternal(
           ? cliModelSupportsReasoningEffort(nextCliId, nextModel, nextReasoningEffort, reasoningCatalog)
           : cliModelMayKeepReasoningEffort(nextCliId, nextModel, nextReasoningEffort))) {
       return { write: false, result: 'reasoning_effort_not_supported_by_model' };
+    }
+    const currentModelBackendVariant = entry.modelBackendVariant === 'standard' || entry.modelBackendVariant === 'max'
+      ? entry.modelBackendVariant
+      : undefined;
+    const nextModelBackendVariant = spec.configKey === 'modelBackendVariant'
+      ? effective === 'standard' || effective === 'max' ? effective : undefined
+      : currentModelBackendVariant;
+    if (spec.configKey === 'modelBackendVariant' && effective !== null
+        && (!nextModelBackendVariant || !isBackendVariantCliId(nextCliId))) {
+      return { write: false, result: 'model_backend_variant_not_supported' };
+    }
+    // Validate Remote Runner model options against the deployment model catalog:
+    // reject explicitly requested unsupported values, and auto-clear inherited
+    // values that became unsupported after switching models.
+    if (nextCliId === 'remote-runner') {
+      const unsupported = unsupportedRemoteRunnerModelOptions(nextModel, {
+        modelBackendVariant: nextModelBackendVariant,
+        reasoningEffort: nextReasoningEffort,
+      });
+      if (spec.configKey === 'modelBackendVariant' && unsupported.modelBackendVariant) {
+        return { write: false, result: 'model_backend_variant_not_supported_by_model' };
+      }
+      if (spec.configKey === 'reasoningEffort' && unsupported.reasoningEffort) {
+        return { write: false, result: 'reasoning_effort_not_supported_by_model' };
+      }
+      clearedRemoteOptions = unsupported;
     }
     const currentServiceTier = isCodexServiceTier(entry.serviceTier)
       ? entry.serviceTier
@@ -758,6 +810,11 @@ async function applyConfigFieldInternal(
     if (spec.configKey === 'cliId' && !isCodexServiceTierCliId(nextCliId)) {
       delete entry.serviceTier;
     }
+    if (spec.configKey === 'cliId' && !isBackendVariantCliId(nextCliId)) {
+      delete entry.modelBackendVariant;
+    }
+    if (clearedRemoteOptions.modelBackendVariant) delete entry.modelBackendVariant;
+    if (clearedRemoteOptions.reasoningEffort) delete entry.reasoningEffort;
     // Legacy /botconfig env / envUnset writes share the retained layer budget.
     // Private pane-launch files removed the old deterministic tmux failure, but
     // keep shrinking (including clear) allowed so an already-oversized legacy
@@ -766,6 +823,14 @@ async function applyConfigFieldInternal(
       return { write: false, result: 'layer_too_large' };
     }
     return { write: true, result: null };
+  }, {
+    onCommitted: () => {
+      if (spec.configKey === 'autoApprovePermissionRequests') {
+        // A losing card/Desktop rollback may only precede this explicit write,
+        // never overwrite it. Advance the shared epoch before releasing the lock.
+        bumpPermissionAutoApproveEpoch(larkAppId);
+      }
+    },
   });
   if (!r.ok) return { ok: false, reason: r.reason };
   if (r.result) return { ok: false, reason: r.result };
@@ -803,6 +868,12 @@ async function applyConfigFieldInternal(
   if (spec.configKey === 'cliId' && !isCodexServiceTierCliId(bot.config.cliId)) {
     bot.config.serviceTier = undefined;
   }
+  if (spec.configKey === 'cliId' && !isBackendVariantCliId(bot.config.cliId)) {
+    bot.config.modelBackendVariant = undefined;
+  }
+  if (clearedRemoteOptions.modelBackendVariant) bot.config.modelBackendVariant = undefined;
+  if (clearedRemoteOptions.reasoningEffort) bot.config.reasoningEffort = undefined;
+  const cleared = formatClearedRemoteRunnerOptions(clearedRemoteOptions) ? clearedRemoteOptions : undefined;
   const newText = spec.kind === 'cli'
     ? selectionKeyForBot(bot.config.cliId, bot.config.wrapperCli, bot.config.cliLaunchMode)
     : formatFieldValue(spec, (bot.config as any)[spec.configKey], bot.config);
@@ -841,8 +912,8 @@ async function applyConfigFieldInternal(
   if (spec.configKey === 'foldBackgroundUpdates') {
     notifyFoldBackgroundUpdatesChanged(larkAppId, bot.config.foldBackgroundUpdates === true);
   }
-  logger.info(`[config:${larkAppId}] set ${spec.key}: ${oldText} -> ${newText}`);
-  return { ok: true, oldText, newText, effect: spec.effect };
+  logger.info(`[config:${larkAppId}] set ${spec.key}: ${oldText} -> ${newText}${cleared ? ` (cleared unsupported ${formatClearedRemoteRunnerOptions(cleared, ', ')})` : ''}`);
+  return { ok: true, oldText, newText, effect: spec.effect, ...(cleared ? { cleared } : {}) };
 }
 
 export type SetFeedbackPolicyResult = { ok: true } | { ok: false; reason: string };
@@ -1400,6 +1471,7 @@ export interface ConfigCardData {
   cliOptions: Array<{ id: string; label: string }>;
   model: string | null;
   modelChoices: string[];
+  customModelsOnly?: boolean;
   /** Reasoning levels offered when this bot's CLI supports the control. */
   reasoningEfforts?: string[];
   /** Currently configured reasoning effort (null = CLI/model default). */
@@ -1436,13 +1508,14 @@ export function getConfigCardData(larkAppId: string, modelChoices: readonly stri
   if (cfg.cliId === 'zcode' && selectedModel) {
     try { const ref = resolveZcodeModelReference(selectedModel, { ...process.env, ...cfg.env }); selectedModel = `${ref.providerId}/${ref.modelId}`; } catch { /* stale selections remain visible */ }
   }
-  const supportsConfiguredModel = botAcceptsLaunchModel(cfg)
-    && (!isTtadkWrapper(cfg.wrapperCli) || ttadkAcceptsModel(cfg.wrapperCli));
+  const supportsConfiguredModel = supportsConfiguredModelChoices(cfg);
   const configured = supportsConfiguredModel && selectedModel && !modelChoices.includes(selectedModel)
     && DEFAULT_MODEL_VALUE_PATTERN.test(selectedModel)
     ? [selectedModel] : [];
   const custom = supportsConfiguredModel ? cfg.customModels ?? [] : [];
-  const options = limitModelOptions([...custom, ...configured, ...modelChoices], selectedModel ?? undefined, true);
+  const customModelsOnly = supportsConfiguredModel && cfg.customModelsOnly === true;
+  const candidates = customModelsOnly ? custom : [...custom, ...configured, ...modelChoices];
+  const options = limitModelOptions(candidates, selectedModel ?? undefined, true);
   const modelChoiceLabels = cfg.cliId === 'zcode'
     // Same model name behind two gateways must stay distinguishable in the card.
     ? Object.fromEntries(options.map(m => [m, formatZcodeModelChoice(m, zcodeEnv, zcodeAmbiguousModelIds(zcodeEnv))])) : undefined;
@@ -1454,6 +1527,7 @@ export function getConfigCardData(larkAppId: string, modelChoices: readonly stri
     model: selectedModel,
     ...(modelChoiceLabels ? { modelChoiceLabels } : {}),
     modelChoices: options,
+    ...(customModelsOnly ? { customModelsOnly: true } : {}),
     ...(isConfigurableReasoningCliId(cfg.cliId)
       ? {
         reasoningEfforts: [...reasoningEffortsForCliModel(cfg.cliId, cfg.model)],

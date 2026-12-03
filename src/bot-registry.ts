@@ -1,5 +1,6 @@
 import { CORE_ONLY_BACKENDS, validateCoreOnlyBotProfile } from './core/core-only-bot-profile.js';
 import { coreOnlyBotProfileJson, isCoreOnlyEnv } from './core/runtime-mode.js';
+import type { PermissionRequestApprovalPolicy, WorkflowHumanGatePolicy } from './types.js';
 import { normalizeCustomModels } from './core/model-value-pattern.js';
 import { normalizeOwnerGroupFollowConfig, type OwnerGroupFollowConfig } from './services/owner-group-follow-policy.js';
 import { validateSessionGroupCollaborationConfig, type SessionGroupCollaborationConfig } from './services/collab-group-config.js';
@@ -13,10 +14,11 @@ import { parseInviteConfig, type InviteConfig } from './services/invite-config.j
 import { readGlobalConfig } from './global-config.js';
 import { getTurnResultRuntime } from './core/turn-result-runtime.js';
 import { parseSandboxNetworkPolicy } from './core/sandbox-network-policy.js';
-import * as Lark from '@larksuiteoapi/node-sdk';
+import type { Client as LarkClient } from '@larksuiteoapi/node-sdk';
+import { larkSdk } from './im/lark/lark-sdk.js';
 import { normalizeCodexInstancePool, registerCodexInstanceBot, clearCodexInstanceBots, validateCodexInstanceRoster } from './services/codex-instance-pool.js';
-import { readFileSync, existsSync, statSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { readFileSync, existsSync, lstatSync, statSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import { underReadIsolation } from './adapters/cli/read-isolation.js';
 import { retiredCli, retiredCliNotice } from './adapters/cli/retired-cli.js';
 import {
@@ -44,6 +46,7 @@ import {
   type CliLaunchMode,
 } from './core/cli-launch-mode.js';
 import { logger } from './utils/logger.js';
+import { LARK_UNION_ID_PATTERN } from './services/trigger-types.js';
 import { isLocalBotId } from './setup/local-bot.js';
 import {
   normalizeApprovalDeferredScopes,
@@ -62,6 +65,7 @@ import type { GroupJoinAnchorMode } from './core/auto-start.js';
 import type { PricingOverrides } from './services/model-pricing.js';
 import type { BudgetConfig } from './services/budget-tracker.js';
 import { normalizePricingOverrides } from './services/model-pricing.js';
+import { normalizeUsageProviderConfig, type UsageProviderConfig } from './services/usage-provider.js';
 import { normalizeCardFooterExtension, type CardFooterExtensionConfig } from './services/card-footer-extension.js';
 import { parseTriggerUserAuthConfig } from './services/trigger-user-auth.js';
 import { parseBudgetConfig } from './services/budget-tracker.js';
@@ -79,7 +83,7 @@ import { resolveBotmuxConfigDir, resolveBotsConfigFile, type BotsConfigProvenanc
 import { normalizeSubstituteMode } from './services/substitute-mode-normalize.js';
 import { normalizeListenerContentPolicy, type ListenerContentPolicy } from './services/message-listener-content-policy.js';
 import { normalizeCommandTriggers } from './services/command-trigger-normalize.js';
-import { normalizePluginIdList } from './core/plugins/ids.js';
+import { isValidPluginId, normalizePluginIdList } from './core/plugins/ids.js';
 import {
   ABSOLUTE_MAX_MCP_GATEWAY_TOOL_TIMEOUT_MS,
   type PluginMcpRuntimeOptions,
@@ -257,7 +261,7 @@ let cachedLarkUploadHttpPool: { instance: unknown } | null | undefined;
 export function larkUploadHttpInstance(): unknown {
   if (cachedLarkUploadHttpPool !== undefined) return cachedLarkUploadHttpPool?.instance ?? null;
   cachedLarkUploadHttpPool = createLarkUploadHttpPool(
-    Lark as unknown as { defaultHttpInstance?: any },
+    larkSdk() as unknown as { defaultHttpInstance?: any },
     { timeoutMs: LARK_UPLOAD_TIMEOUT_MS },
   );
   return cachedLarkUploadHttpPool?.instance ?? null;
@@ -1491,7 +1495,7 @@ export interface SessionGroupConfig {
   avatar?: 'auto' | 'off';
 }
 
-export interface BotConfig {
+export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApprovalPolicy {
   larkAppId: string;
   larkAppSecret: string;
   /**
@@ -1632,6 +1636,8 @@ export interface BotConfig {
   model?: string;
   /** Up to 50 extra model IDs for this bot’s configured CLI or gateway. */
   customModels?: string[];
+  /** Limit Feishu's model pickers for the configured runtime to customModels. */
+  customModelsOnly?: boolean;
   /** Experimental TraeX-only ordered model allowlist used when model=`auto`.
    * The first entry is the core model; later entries are capacity fallbacks.
    * Missing keeps the feature off. */
@@ -1690,6 +1696,10 @@ export interface BotConfig {
   /** Opt-in Codex model-capacity continuation. Missing/false is off. Each
    * admitted task may inject up to two recovery inputs into native history. */
   codexCapacityRecovery?: boolean;
+  /** Opt-in Codex continuation after a model-gateway/upstream 5xx (e.g. 503)
+   * or a dropped connection. Missing/false is off. Each admitted task may
+   * inject up to five recovery inputs into native history. */
+  codexTransientRecovery?: boolean;
   /** Experimental, off by default. When true, a structured-bridge failure
    * notice is not posted if this exact turn/attempt already delivered an
    * acknowledged explicit final. It trusts that final and does not compare it
@@ -1835,6 +1845,8 @@ export interface BotConfig {
    * platform-bound machine the link points at the platform and no machine-local
    * device login is started. See services/trigger-user-auth.ts.
    */
+  /** Includes dormant bytecloudExecution and per-capability/owner/delegation/git
+   * choices; parseTriggerUserAuthConfig is shared with saves and Dashboard. */
   triggerUserAuth?: import('./services/trigger-user-auth.js').TriggerUserAuthConfig;
   /**
    * lark-cli 应用绑定开关（默认开启）。
@@ -2053,6 +2065,14 @@ export interface BotConfig {
    * identity, simply have none and fall back to the resolved allowlist.
    */
   ownerOpenId?: string;
+  /**
+   * Owner's tenant-stable `union_id` (`on_…`), an explicit owner declaration
+   * that can be copied between this owner's bots. It is never resolved by
+   * itself: it names an owner only while the same `on_` entry is in
+   * `allowedUsers` and resolves into the current allowlist. Together with
+   * `ownerOpenId`, both must name the same person.
+   */
+  ownerUnionId?: string;
   /** 首次成功上线后私聊 owner 一次的欢迎语；已发送记录在 dataDir，见 services/welcome-message.ts。 */
   welcomeMessage?: string;
   allowedChatGroups?: string[];
@@ -2631,12 +2651,6 @@ export interface BotConfig {
    */
   chatManagerSharedTopic?: boolean;
   /**
-   * 群秘书（`/secretary on`）总开关。仅当显式为 true 时，群里才能用 `/secretary on|takeover`
-   * 把本 bot 设为群秘书，后台旁听与巡检才运行。默认（undefined/false）= 关闭，老用户行为不变；
-   * `/secretary off|status` 不被此开关阻断。
-   */
-  groupSecretaryEnabled?: boolean;
-  /**
    * 管家（决策看板）配置。仅 `enabled === true` 时本 bot 是管家：它的会话能用
    * `botmux board` 写看板，owner 在 Dashboard 提交的批次送进 `chatId` 群的 chat 级会话，
    * 该群里常驻一行 `<botmux_steward>` 提示。缺省 = 关，老用户行为不变。
@@ -2727,6 +2741,10 @@ export interface BotConfig {
    * email is preserved for future resolution but is not matched directly.
    */
   substituteMode?: SubstituteModeConfig;
+  /** Enabled service plugin that classifies eligible human substitute mentions. */
+  substituteIntentPlugin?: string;
+  /** Keep regular-group substitute conversations scoped to the source topic. */
+  substituteTopicSessions?: boolean;
   /**
    * 飞书文档评论监听（/watch-comment；/subscribe-lark-doc 也复用）新绑定的默认触发范围：
    *   • 'mention-only'（或 undefined）— 仅评论里 @bot 才触发（默认，防噪声）
@@ -2766,6 +2784,12 @@ export interface BotConfig {
    */
   pricing?: PricingOverrides;
   /**
+   * Explicit upstream provider attribution for usage ledger records (either a
+   * single provider label string or `{ default?, models? }` rules). Absent =
+   * unattributed (never guessed from model names). See services/usage-provider.ts.
+   */
+  usageProvider?: UsageProviderConfig;
+  /**
    * Custom text segments appended to the card usage line, produced by an
    * external command the daemon runs on a timer (shared by all of this bot's
    * sessions). See services/card-footer-extension.ts.
@@ -2791,12 +2815,12 @@ export interface BotState {
    *  before returning it), so we skip construction entirely rather than feed the
    *  SDK a placeholder. Every consumer reaches it via getBotClient (which gates
    *  apiOnly) or getAllBotClients (which filters apiOnly), so the null is unreachable. */
-  client: Lark.Client | null;
+  client: LarkClient | null;
   /** Same credentials/domain as `client`, but bound to a dedicated http
    * instance with the looser upload timeout. Only media uploads use it. NULL for
    * apiOnly bots for the same reason as `client` (no credential to construct one);
    * getBotUploadClient gates apiOnly before returning it, so the null is unreachable. */
-  uploadClient: Lark.Client | null;
+  uploadClient: LarkClient | null;
   botOpenId?: string;
   botName?: string;       // Lark app display name (from /bot/v3/info)
   botAvatarUrl?: string;  // Lark app avatar URL (from /bot/v3/info)
@@ -2994,9 +3018,10 @@ export function registerBot(cfg: BotConfig): BotState {
   // (getBotClient throws LarkTransportDisabledError first; getAllBotClients filters
   // apiOnly), so leave both client and uploadClient null. Zero Feishu transport is
   // the whole contract.
-  let client: Lark.Client | null = null;
-  let uploadClient: Lark.Client | null = null;
+  let client: LarkClient | null = null;
+  let uploadClient: LarkClient | null = null;
   if (cfg.apiOnly !== true) {
+    const { Client } = larkSdk();
     const clientParams = {
       appId: cfg.larkAppId,
       appSecret: cfg.larkAppSecret,
@@ -3005,14 +3030,14 @@ export function registerBot(cfg: BotConfig): BotState {
       domain: sdkDomain(normalizeBrand(cfg.brand)),
       logger: larkLogger,
     };
-    client = new Lark.Client(clientParams);
+    client = new Client(clientParams);
     configureLarkClientHttpTimeout(client);
     // Media uploads reuse the same credentials/domain but ride a dedicated http
     // instance with the looser upload timeout. When the SDK no longer exposes a
     // separable instance, fall back to the interactive client (uploads keep 15s).
     const uploadHttpInstance = larkUploadHttpInstance();
     uploadClient = uploadHttpInstance
-      ? new Lark.Client({ ...clientParams, httpInstance: uploadHttpInstance as any })
+      ? new Client({ ...clientParams, httpInstance: uploadHttpInstance as any })
       : client;
   }
   const state: BotState = {
@@ -3124,7 +3149,68 @@ export function getBot(larkAppId: string): BotState {
   return state;
 }
 
-export function getBotClient(larkAppId: string): Lark.Client {
+function sameHotReloadIdentity(current: BotConfig, next: BotConfig): boolean {
+  return current.larkAppId === next.larkAppId
+    && current.larkAppSecret === next.larkAppSecret
+    && normalizeBrand(current.brand) === normalizeBrand(next.brand)
+    && (current.apiOnly === true) === (next.apiOnly === true);
+}
+
+/**
+ * Replace the registered config generation without replacing the object.
+ *
+ * Long-lived daemon closures retain the original `BotConfig` reference, so a
+ * sibling-replica CAS watcher must mutate that exact object in place. Feishu
+ * transport identity is deliberately immutable here: changing credentials,
+ * brand or apiOnly requires a daemon restart and may never be smuggled through
+ * a runtime config refresh.
+ */
+export function hotReloadBotConfigSnapshot(
+  larkAppId: string,
+  next: BotConfig,
+): { changedKeys: string[] } {
+  const state = getBot(larkAppId);
+  const current = state.config;
+  if (next.larkAppId !== larkAppId || !sameHotReloadIdentity(current, next)) {
+    throw new Error('bot_config_reload_identity_changed');
+  }
+  const parsedStatus = parsedNativeSubagentRuntimeStatus.get(next);
+  let normalizedRuntimeValue: NativeSubagentRuntimePolicy | undefined;
+  let runtimeNormalizationFailed = false;
+  if (next.cliId === 'traex') {
+    const normalizedRuntime = normalizeNativeSubagentRuntimePolicy(next.nativeSubagentRuntime);
+    if (normalizedRuntime.ok) normalizedRuntimeValue = normalizedRuntime.value;
+    else runtimeNormalizationFailed = true;
+  }
+  const nextRuntimeStatus: NativeSubagentRuntimeConfigState['status'] =
+    parsedStatus === 'invalid' && next.nativeSubagentRuntime === undefined
+      ? 'invalid'
+      : runtimeNormalizationFailed
+        ? 'invalid'
+        : normalizedRuntimeValue
+          ? 'valid'
+          : 'absent';
+  next.nativeSubagentRuntime = nextRuntimeStatus === 'valid'
+    ? normalizedRuntimeValue
+    : undefined;
+  const changedKeys = [...new Set([...Object.keys(current), ...Object.keys(next)])]
+    .filter(key => key !== 'larkAppSecret')
+    .filter(key => JSON.stringify((current as any)[key]) !== JSON.stringify((next as any)[key]))
+    .sort();
+  for (const key of Object.keys(current)) delete (current as any)[key];
+  Object.assign(current, JSON.parse(JSON.stringify(next)) as BotConfig);
+  parsedNativeSubagentRuntimeStatus.set(current, nextRuntimeStatus);
+  state.nativeSubagentRuntimeState = nextRuntimeStatus === 'valid'
+    ? { status: 'valid', policy: current.nativeSubagentRuntime! }
+    : { status: nextRuntimeStatus };
+  registerCodexInstanceBot(current);
+  if (current.turnResults?.enabled !== true || current.apiOnly || current.readIsolation) {
+    getTurnResultRuntime()?.clearBot(current.larkAppId);
+  }
+  return { changedKeys };
+}
+
+export function getBotClient(larkAppId: string): LarkClient {
   const bot = getBot(larkAppId);
   // Bot-level transport boundary at the TRUE shared base. `apiOnly` (core-only)
   // means zero Feishu network — reads AND writes — not merely "no sends". Every
@@ -3160,8 +3246,9 @@ const detachedLarkLogger = {
   trace: (..._msg: any[]) => { /* dropped */ },
 };
 
-export function createDetachedLarkClient(cfg: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand'>): Lark.Client {
-  const client = new Lark.Client({
+export function createDetachedLarkClient(cfg: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand'>): LarkClient {
+  const { Client } = larkSdk();
+  const client = new Client({
     appId: cfg.larkAppId,
     appSecret: cfg.larkAppSecret,
     domain: sdkDomain(normalizeBrand(cfg.brand)),
@@ -3173,7 +3260,7 @@ export function createDetachedLarkClient(cfg: Pick<BotConfig, 'larkAppId' | 'lar
 
 /** Client bound to the looser upload timeout. Use only for media uploads
  * (image/file); every other call uses `getBotClient` and its interactive bound. */
-export function getBotUploadClient(larkAppId: string): Lark.Client {
+export function getBotUploadClient(larkAppId: string): LarkClient {
   const bot = getBot(larkAppId);
   // Same bot-level transport boundary as getBotClient: apiOnly (core-only) bots
   // make zero Feishu network calls, so they never have an upload client. Fail
@@ -3207,21 +3294,68 @@ export function getConfiguredOwnerOpenId(larkAppId: string): string | undefined 
 }
 
 /**
- * Current permission owner: explicit ownerOpenId keeps priority only while it
+ * The explicitly declared owner (`ownerOpenId` / `ownerUnionId`) as this app's
+ * open_id. `declared` without `openId` means a declaration exists but names
+ * nobody in the resolved allowlist, or the two fields name different people.
+ */
+function explicitOwner(bot: BotState): { declared: boolean; openId?: string } {
+  const byOpenId = getConfiguredOwnerOpenId(bot.config.larkAppId);
+  const unionId = bot.config.ownerUnionId;
+  if (!byOpenId && !unionId) return { declared: false };
+  const byUnionId = unionId ? bot.rawAllowedUserResolution.get(unionId) : undefined;
+  if (unionId && !byUnionId) return { declared: true };
+  if (byOpenId && byUnionId && byOpenId !== byUnionId) return { declared: true };
+  const openId = byOpenId ?? byUnionId!;
+  return bot.resolvedAllowedUsers.includes(openId) ? { declared: true, openId } : { declared: true };
+}
+
+/**
+ * Current permission owner: an explicit owner keeps priority only while it
  * is still in the resolved allowlist. Once removed or unresolved, ownership
  * follows the first resolved ou_ entry, matching legacy allowlist semantics.
  */
 export function getOwnerOpenId(larkAppId: string): string | undefined {
   const bot = bots.get(larkAppId);
   if (!bot) return undefined;
-  return getStrictOwnerOpenId(larkAppId) ?? bot.resolvedAllowedUsers.find(u => u.startsWith('ou_'));
+  return explicitOwner(bot).openId ?? bot.resolvedAllowedUsers.find(u => u.startsWith('ou_'));
 }
 
+/**
+ * The owner a host administrator may act as. Unlike {@link getOwnerOpenId} it
+ * never guesses among several people: an explicit owner must be in the
+ * resolved allowlist; without one, the owner is the allowlist's only person,
+ * and only when every configured entry resolved to that same person (an
+ * entry that failed to resolve may be someone else).
+ */
 export function getStrictOwnerOpenId(larkAppId: string): string | undefined {
-  const configuredOwner = getConfiguredOwnerOpenId(larkAppId);
-  if (configuredOwner && bots.get(larkAppId)?.resolvedAllowedUsers.includes(configuredOwner)) {
-    return configuredOwner;
-  }
+  const bot = bots.get(larkAppId);
+  if (!bot) return undefined;
+  const explicit = explicitOwner(bot);
+  if (explicit.declared) return explicit.openId;
+  const people = new Set(bot.resolvedAllowedUsers.filter(u => u.startsWith('ou_')));
+  if (people.size !== 1) return undefined;
+  const [only] = people;
+  const entries = bot.config.allowedUsers ?? [];
+  const allResolved = entries.length > 0
+    && entries.every(e => (bot.rawAllowedUserResolution.get(e) ?? (e.startsWith('ou_') ? e : undefined)) === only);
+  return allResolved ? only : undefined;
+}
+
+/**
+ * Whether `unionId` names `ownerOpenId` ({@link getStrictOwnerOpenId}) as far
+ * as this bot's configuration can tell: an `on_` allowlist entry or an
+ * explicit `ownerUnionId` answers directly. `lookup` means only the owner's
+ * own union_id, fetched with this app's credentials, can decide.
+ */
+export function ownerUnionIdVerdict(
+  larkAppId: string, ownerOpenId: string, unionId: string,
+): 'match' | 'mismatch' | 'lookup' {
+  const bot = bots.get(larkAppId);
+  if (!bot) return 'mismatch';
+  const listed = bot.rawAllowedUserResolution.get(unionId);
+  if (listed !== undefined) return listed === ownerOpenId ? 'match' : 'mismatch';
+  // A declared ownerUnionId that named the owner is itself in the map above.
+  return bot.config.ownerUnionId ? 'mismatch' : 'lookup';
 }
 
 /** Per-bot 最终回复投递方式的**显式**配置值；未配置 / 未注册的 bot 返回 undefined，
@@ -3787,7 +3921,16 @@ function resolveBotConfigPath(): string {
   const botsConfigPath = process.env.BOTS_CONFIG;
   if (botsConfigPath) {
     const resolved = resolve(botsConfigPath);
-    if (!existsSync(resolved)) {
+    let pinnedMissing: string | undefined;
+    try {
+      statSync(resolved);
+    } catch (err: any) {
+      // A parent that cannot be searched is a permission fault, not "gone";
+      // either way the pinned registry stays authoritative (no fallback).
+      if (err?.code !== 'ENOENT' && err?.code !== 'ENOTDIR') throw botConfigAccessError(resolved, err);
+      pinnedMissing = err.code;
+    }
+    if (pinnedMissing) {
       // FAIL CLOSED, and deliberately so. For a daemon-spawned CLI child this
       // path is the registry the daemon actually parsed (pinned by spawnCli), so
       // "it is gone now" must NOT degrade into "resolve my own HOME's default
@@ -3795,12 +3938,13 @@ function resolveBotConfigPath(): string {
       // DIFFERENT fleet's registry, and quietly switching authority would run
       // this bot against another fleet's secret and routing. Losing the file is
       // an operator-visible fault; changing registries behind their back is worse.
-      throw new Error(
+      // Keep the errno (ENOENT vs ENOTDIR) so a strict reader can say which.
+      throw Object.assign(new Error(
         `BOTS_CONFIG file not found: ${resolved}`
         + ` — refusing to fall back to a different registry.`
         + ` (For a botmux-spawned CLI this is the exact bots.json the daemon loaded;`
         + ` if it was moved or unmounted, restore it or restart the daemon.)`,
-      );
+      ), { code: pinnedMissing });
     }
     loadedConfigPath = resolved;
     loadedConfigProvenance = 'loaded';
@@ -3808,16 +3952,102 @@ function resolveBotConfigPath(): string {
   }
 
   // 2. <config dir>/bots.json (i.e. os.homedir()/.botmux/bots.json)
+  // One stat decides it: existsSync() also answers false when the path cannot
+  // be inspected (e.g. lost search permission on ~/.botmux), and only a
+  // proven-absent file is "no configuration".
   const defaultPath = resolveBotsConfigFile();
-  if (existsSync(defaultPath)) {
-    loadedConfigPath = defaultPath;
-    loadedConfigProvenance = 'loaded';
-    return defaultPath;
+  try {
+    statSync(defaultPath);
+  } catch (err: any) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+      // Only a truly absent file under an absent-or-real config directory is
+      // "no configuration". ENOTDIR (the config dir is a file, or a link to
+      // one), a bots.json link whose target moved, and a config dir that is a
+      // dangling link are all broken configurations.
+      if (!defaultConfigProvenAbsent(defaultPath, err.code)) {
+        throw new BotConfigLoadError('unreadable', defaultPath, err.code, err);
+      }
+      throw new BotConfigNotFoundError(
+        'No bot configuration found. Set BOTS_CONFIG or create ~/.botmux/bots.json.\nSee README for config format.'
+      );
+    }
+    throw botConfigAccessError(defaultPath, err);
   }
+  loadedConfigPath = defaultPath;
+  loadedConfigProvenance = 'loaded';
+  return defaultPath;
+}
 
-  throw new Error(
-    'No bot configuration found. Set BOTS_CONFIG or create ~/.botmux/bots.json.\nSee README for config format.'
-  );
+/** No bots.json exists at all (BOTS_CONFIG unset, default file absent). Lets a
+ *  caller tell "nothing is configured" apart from a file it failed to read or
+ *  parse; a pinned-but-missing BOTS_CONFIG is a fault and stays a plain Error. */
+export class BotConfigNotFoundError extends Error {
+  override name = 'BotConfigNotFoundError';
+}
+
+export type BotConfigLoadFailure = 'permission_denied' | 'unreadable' | 'invalid_json' | 'invalid_config';
+
+/**
+ * bots.json could not be loaded. The message carries only the failure category,
+ * an fs error code and the file path — never validator text, which can quote
+ * raw values (including secrets) from ANY bot's entry. The original error stays
+ * on `cause` for local debugging; do not persist or send it.
+ */
+export class BotConfigLoadError extends Error {
+  override name = 'BotConfigLoadError';
+  constructor(
+    readonly reason: BotConfigLoadFailure,
+    readonly path: string | undefined,
+    readonly code: string | undefined,
+    cause: unknown,
+  ) {
+    const category = {
+      permission_denied: 'permission denied',
+      unreadable: 'unreadable',
+      invalid_json: 'invalid JSON',
+      invalid_config: 'invalid bot configuration',
+    }[reason];
+    super(`bots.json ${category}${code ? ` (${code})` : ''}${path ? ` (file: ${path})` : ''}`, { cause });
+  }
+}
+
+/** The directory entry itself exists (lstat: a dangling symlink counts). Only
+ *  ENOENT/ENOTDIR mean absent; any other lstat failure is a read fault. */
+function pathEntryExists(path: string): boolean {
+  try { lstatSync(path); return true; } catch (err: any) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') return false;
+    throw botConfigAccessError(path, err);
+  }
+}
+
+/** stat(file) said ENOENT/ENOTDIR: true only when the file entry is absent
+ *  and its nearest existing ancestor is a real directory. Read faults on the way
+ *  (EACCES, EIO, …) throw. */
+function defaultConfigProvenAbsent(file: string, statCode: string): boolean {
+  if (statCode !== 'ENOENT' || pathEntryExists(file)) return false;
+  // Walk up to the nearest entry that exists: the file is absent only if that
+  // entry resolves to a real directory (a dangling link anywhere on the way —
+  // ~/.botmux, $HOME, … — makes the registry unreachable, not absent).
+  let dir = dirname(file);
+  while (!pathEntryExists(dir)) {
+    const parent = dirname(dir);
+    if (parent === dir) return true;
+    dir = parent;
+  }
+  try { return statSync(dir).isDirectory(); } catch (err: any) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') return false;
+    throw botConfigAccessError(dir, err);
+  }
+}
+
+function fsErrorCode(err: unknown): string | undefined {
+  const code = (err as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && /^E[A-Z0-9]+$/.test(code) ? code : undefined;
+}
+
+function botConfigAccessError(path: string, err: unknown): BotConfigLoadError {
+  const code = fsErrorCode(err);
+  return new BotConfigLoadError(code === 'EACCES' || code === 'EPERM' ? 'permission_denied' : 'unreadable', path, code, err);
 }
 
 const warnedRetiredCliApps = new Set<string>();
@@ -4004,16 +4234,37 @@ function parseBotConfigFile(filePath: string): BotConfig[] {
  * {@link loadBotConfigs} 的按原文缓存版：bots.json 内容没变就复用上次的解析结果（几十个 bot
  * 的解析要几十毫秒）。给热路径上只读的调用方用（如同机兄弟 bot 的身份判定），返回值不要改。
  * 读文件失败的语义与 loadBotConfigs 一致。
+ *
+ * `strictRead`：读不出文件时一律抛错，不走读隔离下 EPERM/EACCES → [] 的降级；除"根本没有配置"
+ * （BotConfigNotFoundError）外，所有失败都收敛为只含类别/错误码/路径的 {@link BotConfigLoadError}，
+ * 不带校验器原文。给必须区分"确实没有该 bot"与"读不到配置"、且会把错误落盘的调用方用
+ * （v3 workflow 节点配置解析）。
  */
 let parsedBotConfigsCache: { path: string; text: string; configs: BotConfig[] } | undefined;
-export function loadBotConfigsCached(): readonly BotConfig[] {
-  const synthetic = maybeSynthesizeCoreOnlyConfig();
+export function loadBotConfigsCached(options: { strictRead?: boolean } = {}): readonly BotConfig[] {
+  const strict = options.strictRead === true;
+  let synthetic: BotConfig[] | null;
+  try {
+    synthetic = maybeSynthesizeCoreOnlyConfig();
+  } catch (err) {
+    if (strict) throw new BotConfigLoadError('invalid_config', undefined, undefined, err);
+    throw err;
+  }
   if (synthetic) return synthetic;
-  const filePath = resolveBotConfigPath();
+  let filePath: string;
+  try {
+    filePath = resolveBotConfigPath();
+  } catch (err) {
+    if (!strict || err instanceof BotConfigNotFoundError || err instanceof BotConfigLoadError) throw err;
+    // A pinned BOTS_CONFIG that is gone (its message is constant text + path).
+    throw new BotConfigLoadError('unreadable',
+      process.env.BOTS_CONFIG ? resolve(process.env.BOTS_CONFIG) : undefined, fsErrorCode(err), err);
+  }
   let text: string;
   try {
     text = readFileSync(filePath, 'utf-8');
-  } catch {
+  } catch (err) {
+    if (strict) throw botConfigAccessError(filePath, err);
     return parseBotConfigFile(filePath);
   }
   if (parsedBotConfigsCache?.path === filePath && parsedBotConfigsCache.text === text) {
@@ -4023,6 +4274,11 @@ export function loadBotConfigsCached(): readonly BotConfig[] {
   try {
     configs = parseBotConfigsFromText(text);
   } catch (err: any) {
+    if (strict) {
+      let syntax = false;
+      try { JSON.parse(text); } catch { syntax = true; }
+      throw new BotConfigLoadError(syntax ? 'invalid_json' : 'invalid_config', filePath, undefined, err);
+    }
     throw new Error(`${err?.message ?? err} (file: ${filePath})`);
   }
   parsedBotConfigsCache = { path: filePath, text, configs };
@@ -4195,6 +4451,9 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     }
     if (entry.protectedResults != null && typeof entry.protectedResults !== 'boolean') {
       throw new Error(`Bot config [${i}]: protectedResults must be true or false`);
+    }
+    if (entry.autoApprovePermissionRequests != null && typeof entry.autoApprovePermissionRequests !== 'boolean') {
+      throw new Error(`Bot config [${i}]: autoApprovePermissionRequests must be true or false`);
     }
     if (entry.protectedResults === true && (!(entry.sandbox === true || entry.sandbox === 'oncall')
       || entry.larkToolBinding === false)) {
@@ -4606,6 +4865,10 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     // 非法项丢弃，全空返回 undefined。
     const pricing = normalizePricingOverrides(entry.pricing);
 
+    // usageProvider：per-bot / per-model 上游 Provider 归属配置（显式声明，
+    // 非法项丢弃，全空返回 undefined，绝不按模型名猜渠道）。
+    const usageProvider = normalizeUsageProviderConfig(entry.usageProvider);
+
     // cardFooterExtension：卡片用量段的外部命令扩展；command 缺失 / 非法 ⇒ undefined。
     const cardFooterExtension = normalizeCardFooterExtension(entry.cardFooterExtension);
 
@@ -4644,6 +4907,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         }
       })(),
       codexCapacityRecovery: entry.codexCapacityRecovery === true || undefined,
+      codexTransientRecovery: entry.codexTransientRecovery === true || undefined,
       suppressDeliveredFinalFailureNotice: entry.suppressDeliveredFinalFailureNotice === true || undefined,
       noProgressNotify: entry.noProgressNotify === undefined ? undefined : normalizeNoProgressNotifyPolicy(entry.noProgressNotify),
       promptCache: (() => {
@@ -4703,6 +4967,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         : undefined,
       model,
       customModels: normalizeCustomModels(entry.customModels),
+      customModelsOnly: entry.customModelsOnly === true || undefined,
       traexAutoModel,
       groupDefaultModels: normalizeGroupDefaultModels(entry.groupDefaultModels),
       groupSerialInput: normalizeGroupSerialInput(entry.groupSerialInput),
@@ -4822,6 +5087,9 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       ownerOpenId: typeof entry.ownerOpenId === 'string' && entry.ownerOpenId.startsWith('ou_')
         ? entry.ownerOpenId
         : undefined,
+      ownerUnionId: typeof entry.ownerUnionId === 'string' && LARK_UNION_ID_PATTERN.test(entry.ownerUnionId)
+        ? entry.ownerUnionId
+        : undefined,
       welcomeMessage: typeof entry.welcomeMessage === 'string' && entry.welcomeMessage.trim()
         ? entry.welcomeMessage.trim()
         : undefined,
@@ -4845,6 +5113,8 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // 只落显式 true（undefined = 关），与 restrictGrantCommands 同款，保持 bots.json 干净。
       p2pOpen: entry.p2pOpen === true || undefined,
       scheduleCreateByTalkers: entry.scheduleCreateByTalkers === true || undefined,
+      workflowAutoApproveHumanGates: entry.workflowAutoApproveHumanGates === true || undefined,
+      autoApprovePermissionRequests: entry.autoApprovePermissionRequests === true || undefined,
       scheduleTalkerMaxTasks: typeof entry.scheduleTalkerMaxTasks === 'number'
         && Number.isInteger(entry.scheduleTalkerMaxTasks)
         && entry.scheduleTalkerMaxTasks >= 1 && entry.scheduleTalkerMaxTasks <= 100
@@ -5015,7 +5285,6 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       autoStartOnNewTopic: entry.autoStartOnNewTopic === true || undefined,
       chatManagerEnabled: entry.chatManagerEnabled === true || undefined,
       chatManagerSharedTopic: entry.chatManagerSharedTopic === true || undefined,
-      groupSecretaryEnabled: entry.groupSecretaryEnabled === true || undefined,
       // 非法的 steward 配置按关处理（不阻断 bot 启动）；Dashboard / /config 写入时已校验。
       steward: (() => {
         const parsed = normalizeStewardConfig(entry.steward);
@@ -5063,6 +5332,8 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       soloGroupMentionBypass: entry.soloGroupMentionBypass === false ? false : undefined,
       autoAvoidApproval: entry.autoAvoidApproval === false ? false : undefined,
       substituteMode,
+      substituteIntentPlugin: isValidPluginId(entry.substituteIntentPlugin) ? entry.substituteIntentPlugin : undefined,
+      substituteTopicSessions: entry.substituteTopicSessions === true ? true : undefined,
       // 文档订阅默认触发范围。只 'all' 有意义；'mention-only'（默认）归一化为
       // undefined 让 bots.json 保持干净。
       docSubscribeDefaultMode: entry.docSubscribeDefaultMode === 'all' ? 'all' : undefined,
@@ -5080,6 +5351,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       contentTriggers,
       voice,
       pricing,
+      usageProvider,
       cardFooterExtension,
       budget: budget ?? undefined,
     };

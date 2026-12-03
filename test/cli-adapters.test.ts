@@ -114,7 +114,7 @@ describe('createCliAdapterSync factory', () => {
     if (isRemoteCliId(id) && id !== 'remote-runner') expect(adapter.resolvedBin).toBe('');
     // dsh joins the bundled-Node-runner group (upstream #858): its resolvedBin is
     // the node binary, not the pinned path.
-    else if (id === 'codex-app' || id === 'mira' || id === 'mir' || id === 'dsh' || id === 'minimax') expect(adapter.resolvedBin).toBe(process.execPath);
+    else if (id === 'codex-app' || id === 'mira' || id === 'mir' || id === 'dsh' || id === 'minimax' || id === 'atomcode') expect(adapter.resolvedBin).toBe(process.execPath);
     else expect(adapter.resolvedBin).toBe(`/opt/${id}`);
   });
 });
@@ -197,11 +197,12 @@ describe('Codex zero injection isolation', () => {
   });
 });
 
-// The full local-address rule rides the Botmux system prompt only for a bot that
-// turned on BotConfig.hideLocalAddresses; the worker hands the flag to every
-// adapter that builds that prompt.
-describe('local-address rule in adapter-built system prompts', () => {
-  const rule = t('ai.routing.no_local_addresses', undefined, 'zh');
+// The local-address rule is no longer injected into adapter system prompts
+// (removed by maintainer decision; the deterministic output policy handles
+// address rewriting). Every self-built adapter's routing block stays present
+// but must be free of the old rule copy.
+describe('local-address rule absent from adapter-built system prompts', () => {
+  const ruleFragment = '无法访问开发机文件或本机服务';
   const adapters = [
     ['claude-code', () => createClaudeCodeAdapter()],
     ['genius', () => createGeniusAdapter('/bin/genius')],
@@ -209,16 +210,14 @@ describe('local-address rule in adapter-built system prompts', () => {
     ['pi', () => createPiAdapter('/bin/pi', () => '/tmp/boundary.js')],
     ['oh-my-pi', () => createOhMyPiAdapter('/bin/omp', () => '/tmp/boundary.js')],
   ] as const;
-  it.each(adapters.flatMap(([name, create]) => [true, false, undefined].map(on => [name, create, on] as const)))(
-    '%s carries the rule when hideLocalAddresses=%s', (_name, create, hideLocalAddresses) => {
-      const env: Record<string, string> = {};
-      const args = create().buildArgs({ sessionId: 'sess-local-rule', resume: false, locale: 'zh', botName: 'B',
-        botOpenId: 'ou_b', env, ...(hideLocalAddresses === undefined ? {} : { hideLocalAddresses }) });
-      const prompt = [...args, ...Object.values(env)].join('\n');
-      expect(prompt).toContain('<botmux_routing>');
-      if (hideLocalAddresses) expect(prompt).toContain(rule);
-      else expect(prompt).not.toContain(rule);
-    });
+  it.each(adapters)('%s keeps the routing block and drops the local-address rule', (_name, create) => {
+    const env: Record<string, string> = {};
+    const args = create().buildArgs({ sessionId: 'sess-local-rule', resume: false, locale: 'zh', botName: 'B',
+      botOpenId: 'ou_b', env });
+    const prompt = [...args, ...Object.values(env)].join('\n');
+    expect(prompt).toContain('<botmux_routing>');
+    expect(prompt).not.toContain(ruleFragment);
+  });
 });
 
 describe('zero injection with structured final reply adapters', () => {
@@ -260,13 +259,18 @@ describe('zero injection with structured final reply adapters', () => {
   }
 });
 
+// The .mjs is embedded verbatim for the real Pi process; importing the typed
+// twin alone cannot catch a behavior change in just one of the two copies.
+const piTurnBoundaryImplementations = [
+  ['typed twin (.ts)', async () => registerBotmuxTurnBoundaryExtension],
+  ['runtime source (.mjs)', async (): Promise<typeof registerBotmuxTurnBoundaryExtension> =>
+    (await import('../src/adapters/cli/pi-turn-boundary-extension.mjs' as string)).default],
+] as const;
+
 // Input submitted while Pi is busy is written to the session only when Pi
 // dequeues it; the extension records the acceptance at submit time instead.
 describe('pi turn-boundary extension: queued input marker', () => {
-  for (const [name, load] of [
-    ['typed twin', async () => (await import('../src/adapters/cli/pi-turn-boundary-extension.js')).default],
-    ['runtime source', async () => (await import('../src/adapters/cli/pi-turn-boundary-extension.mjs' as string)).default],
-  ] as const) {
+  for (const [name, load] of piTurnBoundaryImplementations) {
     it(`${name}: marks input Pi will queue, and nothing for idle input`, async () => {
       const register = await load();
       const handlers: Record<string, (event?: any) => any> = {};
@@ -397,19 +401,31 @@ describe('claude-code buildArgs', () => {
     const idx = args.indexOf('--append-system-prompt');
     expect(idx).toBeGreaterThanOrEqual(0);
     const prompt = args[idx + 1];
+    expect(prompt).toContain("botmux send '消息'");
+    expect(prompt).not.toContain('botmux send "消息"');
     expect(prompt).toContain("botmux send <<'EOF'");
     expect(prompt).toContain('第一行');
     expect(prompt).toContain('第二行');
+    expect(prompt).toContain('反引号');
+    expect(prompt).toContain('botmux send "..."');
+    expect(prompt).toContain('命令替换');
     expect(prompt).toContain('botmux send "第一行\\n第二行"');
     expect(prompt).toContain('字面量');
     expect(prompt).toContain('JSON.stringify');
     expect(prompt).toContain('--content-file');
   });
 
-  it('keeps English system and inline shell hints aligned on raw multiline input', () => {
+  it('keeps English system and inline shell hints aligned on raw multiline input and shell quoting', () => {
     const systemPrompt = buildBotmuxSystemPromptText({ locale: 'en' });
     const shellHints = buildBotmuxShellHints('en').join('\n');
+    expect(systemPrompt).toContain("botmux send 'message'");
+    expect(systemPrompt).not.toContain('botmux send "message"');
+    expect(shellHints).toContain("botmux send 'your message'");
+    expect(shellHints).not.toContain('botmux send "your message"');
     for (const prompt of [systemPrompt, shellHints]) {
+      expect(prompt).toContain('backticks');
+      expect(prompt).toContain('botmux send "..."');
+      expect(prompt).toContain('command substitution');
       expect(prompt).toContain('JSON.stringify');
       expect(prompt).toContain('JSON-escaped text as a positional argument');
       expect(prompt).toContain('literal `\\n` back into newlines');
@@ -842,6 +858,24 @@ describe('coco buildArgs', () => {
     expect(args).toContain('--resume');
     expect(args).toContain('sess-3');
     expect(args).not.toContain('--session-id');
+  });
+
+  it('resumes the recorded native conversation from the worker and the local command', () => {
+    const nativeId = '11111111-1111-4111-8111-111111111111';
+    expect(adapter.buildArgs({ sessionId: 'sess-3', resume: true, resumeSessionId: nativeId }).slice(0, 2))
+      .toEqual(['--resume', nativeId]);
+    expect(adapter.buildResumeCommand?.({ sessionId: 'sess-3', cliSessionId: nativeId }))
+      .toBe(`coco --resume ${nativeId}`);
+    expect(adapter.buildArgs({ sessionId: 'sess-3', resume: false, resumeSessionId: nativeId }).slice(0, 2))
+      .toEqual(['--session-id', 'sess-3']);
+  });
+
+  it('uses the original session ID when a stored value is not a session name', () => {
+    const value = 'another/session';
+    expect(adapter.buildArgs({ sessionId: 'sess-3', resume: true, resumeSessionId: value }).slice(0, 2))
+      .toEqual(['--resume', 'sess-3']);
+    expect(adapter.buildResumeCommand?.({ sessionId: 'sess-3', cliSessionId: value }))
+      .toBe('coco --resume sess-3');
   });
 
   it('disallows plan mode tools', () => {
@@ -1455,6 +1489,15 @@ describe('dsh buildArgs (runner model)', () => {
   const adapter = createDshAdapter('/opt/dsh/bin/dsh');
   const originalBridgeFlag = process.env.BOTMUX_DSH_ASK_BRIDGE;
 
+  it('forwards exact resume identity and keeps fresh launches distinct', () => {
+    const resumed = adapter.buildArgs({ sessionId: 'topic-a', resume: true, resumeSessionId: 'session-native-a' });
+    expect(resumed).toContain('--resume');
+    expect(resumed[resumed.indexOf('--resume-session-id') + 1]).toBe('session-native-a');
+    const fresh = adapter.buildArgs({ sessionId: 'topic-b', resume: false, resumeSessionId: 'stale-id' });
+    expect(fresh).not.toContain('--resume');
+    expect(fresh).not.toContain('stale-id');
+  });
+
   beforeEach(() => {
     process.env.BOTMUX_DSH_ASK_BRIDGE = '0';
   });
@@ -1963,6 +2006,8 @@ describe('mir buildArgs (runner model)', () => {
     expect(args).toContain('ou_x');
     expect(args).toContain('--locale');
     expect(args).toContain('zh');
+    expect(args).not.toContain('--no-transport');
+    expect(adapter.buildArgs({ sessionId: 's', resume: false, noTransport: true })).toContain('--no-transport');
   });
 
   it('ignores model (mircli model is a global file, not a flag)', () => {
@@ -2556,6 +2601,84 @@ describe('pi buildArgs', () => {
     expect(modelIdx).toBeGreaterThanOrEqual(0);
     expect(args[modelIdx + 1]).toBe('custom/long-context-model');
     expect(args[0]).toBe('--extension');
+  });
+
+  it('passes a saved reasoning effort to Pi as --thinking, without a model required', () => {
+    // Dashboard 保存的档位必须抵达 Pi 进程：`--thinking` 与 `--model` 相互独立，
+    // 未显式配置模型的 Bot 也要能带上已保存档位启动。
+    const args = adapter.buildArgs({
+      sessionId: 'sess-pi',
+      resume: false,
+      reasoningEffort: 'xhigh',
+    });
+    const idx = args.indexOf('--thinking');
+    expect(idx).toBeGreaterThanOrEqual(0);
+    expect(args[idx + 1]).toBe('xhigh');
+    expect(args).not.toContain('--model');
+  });
+
+  it('lets Pi restore the session thinking level when resuming', () => {
+    const args = adapter.buildArgs({ sessionId: 'sess-pi', resume: true, reasoningEffort: 'high' });
+    expect(args).not.toContain('--thinking');
+    expect(args[args.indexOf('--session-id') + 1]).toBe('sess-pi');
+  });
+
+  describe.each(piTurnBoundaryImplementations)('resume fallback: %s', (_name, load) => {
+    it.each([
+      ['missing', 'startup', true],
+      ['present', 'startup', false],
+      ['removed after load', 'startup', false],
+      ['missing', 'not provided', true], // Older Pi without a reason field.
+      // Deliver the marker to each non-startup event directly: firing it only
+      // after startup would test env consumption, not the reason guard.
+      ['missing', 'new', false],
+      ['missing', 'resume', false],
+      ['missing', 'fork', false],
+      ['missing', 'reload', false],
+    ] as const)('handles a %s transcript (reason=%s)', async (transcriptState, reason, appliesFallback) => {
+      const register = await load();
+      const dir = mkdtempSync(join(tmpdir(), 'pi-resume-thinking-'));
+      const env: NodeJS.ProcessEnv = {};
+      const key = 'BOTMUX_PI_RESUME_FALLBACK_THINKING';
+      try {
+        const sessionId = randomUUID();
+        const transcript = join(dir, `session_${sessionId}.jsonl`);
+        if (transcriptState === 'present') writeFileSync(transcript, JSON.stringify({ type: 'session', id: sessionId, cwd: dir }) + '\n');
+        // A predicted reattach can become a cold spawn if its pane disappears.
+        expect(adapter.buildArgs({ sessionId, resume: true, reattach: true, reasoningEffort: 'high', env })).not.toContain('--thinking');
+        expect(env[key]).toBe('high');
+
+        const setThinkingLevel = vi.fn();
+        const ctx = { sessionManager: {
+          getSessionFile: () => transcript,
+          getEntries: () => transcriptState === 'removed after load' ? [{ type: 'message' }] : [],
+        } };
+        let start: ((event: { reason?: string }, context: typeof ctx) => void) | undefined;
+        register({
+          on: (name, handler) => { if (name === 'session_start') start = handler as typeof start; },
+          appendEntry: vi.fn(), setThinkingLevel,
+        });
+        vi.stubEnv(key, env[key]);
+        start!(reason === 'not provided' ? {} : { reason }, ctx);
+        expect(setThinkingLevel.mock.calls).toEqual(appliesFallback ? [['high']] : []);
+        expect(process.env[key]).toBeUndefined();
+      } finally {
+        vi.unstubAllEnvs();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  it('never puts a level Pi rejects (ultra) on Pi argv and adds no override when unset', () => {
+    // Hand-edited bots.json is filtered in the adapter too: `ultra` 不是 Pi
+    // `--thinking` 的合法值，绝不能进入启动 argv。
+    for (const effort of ['ultra', 'off', 'minimal'] as const) {
+      const args = adapter.buildArgs({ sessionId: 'sess-pi', resume: false, reasoningEffort: effort });
+      expect(args).not.toContain('--thinking');
+    }
+    // Pi 原生默认（未保存档位）不加额外覆盖。
+    const args = adapter.buildArgs({ sessionId: 'sess-pi', resume: false });
+    expect(args).not.toContain('--thinking');
   });
 
   it('injects session context and builtin skills via extension env and --skill', () => {

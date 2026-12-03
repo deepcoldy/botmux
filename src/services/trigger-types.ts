@@ -22,8 +22,15 @@ export type LegacyWorkflowRetirementReason =
  *  for the trigger API and `botmux schedule add --run-as`. */
 export const RUN_AS_PATTERN = /^(ou_[A-Za-z0-9_-]{1,160}|[^\s@]{1,128}@[^\s@]{1,128})$/;
 
+/** A tenant-stable Lark `union_id`: `actorUnionId` and the bot's `ownerUnionId`. */
+export const LARK_UNION_ID_PATTERN = /^on_[A-Za-z0-9_-]{1,128}$/;
+
 export interface TriggerRequest {
   actor?: 'owner';
+  /** With `actor: "owner"` only: the caller's tenant-stable `union_id`. The
+   *  turn is accepted only when it names this bot's owner, so a client acting
+   *  for one person cannot post as the owner of a bot that belongs to another. */
+  actorUnionId?: string;
   /** Run this one turn under a named person (open_id or email): the bot's tools
    *  (bytedcli / lark-cli / Meego / Bits) act as that person. Same trust
    *  boundary as `botmux schedule add --run-as`: only the local Dashboard
@@ -165,6 +172,7 @@ export type TriggerErrorCode =
   | 'run_as_not_allowed'
   | 'run_as_unresolved'
   | 'owner_unresolved'
+  | 'owner_mismatch'
   | 'bot_not_found'
   | 'bot_not_in_chat'
   | 'daemon_offline'
@@ -180,6 +188,7 @@ export type TriggerErrorCode =
   | 'replay'
   | 'session_not_found'
   | 'session_not_runnable'
+  | 'webhook_tool_credential_unavailable'
   | 'target_required'
   | 'trigger_failed'
   | 'wait_timeout'
@@ -287,13 +296,14 @@ export function hasTriggerActor(raw: unknown): boolean {
   return isRecord(raw) && Object.hasOwn(raw, 'actor');
 }
 
-/** A request that claims a caller identity (`actor` or `runAs`); only the local
- *  Dashboard administrator token may send one. */
+/** A request that claims a caller identity (`actor`, `actorUnionId` or
+ *  `runAs`); only the local Dashboard administrator token may send one. */
 export function hasTriggerIdentityClaim(raw: unknown): boolean {
-  return hasTriggerActor(raw) || (isRecord(raw) && Object.hasOwn(raw, 'runAs'));
+  return hasTriggerActor(raw)
+    || (isRecord(raw) && (Object.hasOwn(raw, 'actorUnionId') || Object.hasOwn(raw, 'runAs')));
 }
 
-export function validateTriggerRequest(raw: unknown): { ok: true; request: TriggerRequest } | { ok: false; status: number; body: TriggerResponse } {
+export function validateTriggerRequest(raw: unknown, verifiedUserWebhook = false): { ok: true; request: TriggerRequest } | { ok: false; status: number; body: TriggerResponse } {
   if (!isRecord(raw)) {
     return { ok: false, status: 400, body: { ok: false, errorCode: 'bad_request', error: 'request body must be an object' } };
   }
@@ -302,6 +312,12 @@ export function validateTriggerRequest(raw: unknown): { ok: true; request: Trigg
   const envelope = raw.envelope;
   if (!isRecord(source) || !isRecord(target) || !isRecord(envelope)) {
     return { ok: false, status: 400, body: { ok: false, errorCode: 'bad_request', error: 'source, target, and envelope are required objects' } };
+  }
+  if (verifiedUserWebhook && (source.type !== 'webhook' || typeof source.connectorId !== 'string' || !source.connectorId ||
+    typeof raw.runAs !== 'string' || hasTriggerActor(raw) || target.kind !== 'turn' || !(target.chatId || target.sessionId) ||
+    envelope.format !== 'botmux.webhook.v1' || envelope.trusted !== false || raw.payloadTrusted !== undefined ||
+    (isRecord(raw.options) && raw.options.workingDir !== undefined))) {
+    return { ok: false, status: 400, body: { ok: false, errorCode: 'bad_request', error: 'expected a user-bound webhook event for an existing chat or session' } };
   }
   if (hasTriggerActor(raw)) {
     if (raw.actor !== 'owner' || Object.hasOwn(envelope, 'payload') || Object.hasOwn(envelope, 'rawText')) {
@@ -313,6 +329,10 @@ export function validateTriggerRequest(raw: unknown): { ok: true; request: Trigg
       return { ok: false, status: 400, body: { ok: false, errorCode: 'bad_request', error: 'owner actor requires a turn target with botId, sessionId, and a non-empty instruction' } };
     }
   }
+  if (Object.hasOwn(raw, 'actorUnionId')
+    && (raw.actor !== 'owner' || typeof raw.actorUnionId !== 'string' || !LARK_UNION_ID_PATTERN.test(raw.actorUnionId))) {
+    return { ok: false, status: 400, body: { ok: false, errorCode: 'bad_request', error: 'actorUnionId requires actor owner and must be a union_id (on_…)' } };
+  }
   if (Object.hasOwn(raw, 'runAs')) {
     if (typeof raw.runAs !== 'string' || !RUN_AS_PATTERN.test(raw.runAs)) {
       return { ok: false, status: 400, body: { ok: false, errorCode: 'bad_request', error: 'runAs must be an ou_ open_id or an email address' } };
@@ -320,8 +340,8 @@ export function validateTriggerRequest(raw: unknown): { ok: true; request: Trigg
     if (hasTriggerActor(raw)) {
       return { ok: false, status: 400, body: { ok: false, errorCode: 'bad_request', error: 'runAs and actor are mutually exclusive' } };
     }
-    if (target.kind !== 'turn' || typeof raw.instruction !== 'string' || !raw.instruction.trim()
-      || Object.hasOwn(envelope, 'payload') || Object.hasOwn(envelope, 'rawText')) {
+    if (!verifiedUserWebhook && (target.kind !== 'turn' || typeof raw.instruction !== 'string' || !raw.instruction.trim()
+      || Object.hasOwn(envelope, 'payload') || Object.hasOwn(envelope, 'rawText'))) {
       return { ok: false, status: 400, body: { ok: false, errorCode: 'bad_request', error: 'runAs requires a turn target with a non-empty instruction and cannot carry envelope.payload or envelope.rawText' } };
     }
     if (isRecord(raw.options) && raw.options.steer === true) {

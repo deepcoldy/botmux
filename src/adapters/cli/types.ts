@@ -15,6 +15,9 @@ export interface PtyHandle {
    *  occurred, so callers must treat false as ambiguous rather than proof that
    *  zero bytes landed. `void`/`true` means the write was issued. */
   sendText?(text: string): void | boolean;
+  /** Unframed bytes in one operation, without argv size limits. Only for CLIs
+   * with synchronous native text/key parsing; control bytes are caller-owned. */
+  sendUnbracketedText?(text: string): void | boolean;
   /** Send special keys via tmux send-keys, e.g. 'Enter', 'Escape', 'C-c' (tmux mode only).
    *  Returns `false` on an unconfirmed write (see sendText). */
   sendSpecialKeys?(...keys: string[]): void | boolean;
@@ -75,6 +78,9 @@ export type SubmitRecheckResult = boolean | {
    *  (see the Codex adapter). A candidate, never a binding: callers may use it
    *  only after independently proving the observed CLI process owns it. */
   unprovenCliSessionId?: string;
+  /** See the writeInput result's `proveConsumed` / `settleConsumed`. */
+  proveConsumed?: () => { cliSessionId?: string } | undefined;
+  settleConsumed?: () => void;
 };
 
 /** See {@link CliAdapter.sessionRenameSurface}. */
@@ -104,6 +110,8 @@ export interface WriteInputContext {
    * Returning false vetoes the paste when the worker's generation became stale. */
   beforeSubmit?: () => boolean | void;
   onInputPrepared?: (content: string) => void;
+  /** Transport acknowledged both paste and submit key; not a native receipt. */
+  onPasteAcknowledged?: () => void;
   /** Durable replay identity. Runner adapters may forward this with turnId so
    * late output from an older attempt cannot settle its successor. */
   dispatchAttempt?: number;
@@ -332,9 +340,6 @@ export interface CliAdapter {
     /** Lead-only chat manager session (claude-code only; ignored by other CLIs): block
      *  file/web/agent tools, mount the dedicated lead-only guard plugin dir, append the lead-only prompt. */
     leadOnly?: boolean;
-    /** BotConfig.hideLocalAddresses when the worker was forked: adapters that
-     *  build the Botmux system prompt add the full local-address rule. */
-    hideLocalAddresses?: boolean;
     /** UI / response language for prompts injected into the CLI (e.g. zh / en). */
     locale?: import('../../i18n/index.js').Locale;
     /** Optional model name from BotConfig.model. Adapters whose CLI accepts a
@@ -438,6 +443,10 @@ export interface CliAdapter {
      *  prompt files can inspect the effective environment without mutating
      *  the worker process.env. */
     env?: NodeJS.ProcessEnv;
+    /** Composed session removals applied to the inherited environment BEFORE
+     *  `env` is overlaid. Adapters that resolve a config/data home while building
+     *  argv must apply the same ordering as the eventual CLI child environment. */
+    envUnset?: readonly string[];
     /** Extra arguments passed to the CLI via CLI_EXTRA_ARGS or configuration. */
     extraArgs?: string[];
     /** Explicit project trust override passed down to adapters with trust policies. */
@@ -546,6 +555,26 @@ export interface CliAdapter {
     cliSessionId?: string;
   }): string | null;
 
+  /** Non-secret environment required by the local/copy-paste resume command.
+   * Callers apply it AFTER executable/wrapper decoration, so the string returned
+   * by buildResumeCommand keeps its existing grammar. `env` is the same per-bot
+   * overlay supplied to buildArgs, not a request to serialize the whole process
+   * environment. Implementations must allowlist individual location variables
+   * (never credentials/tokens) and return only those needed for resume. */
+  buildResumeCommandEnv?(opts: {
+    env?: NodeJS.ProcessEnv;
+    /** Removals applied to inherited values before the explicit `env` overlay,
+     *  matching buildArgs and the native child environment. */
+    envUnset?: readonly string[];
+  }): Readonly<Record<string, string>> | undefined;
+
+  /** Adapter-allowlisted variables that the copied/local resume shell must
+   *  actually unset, not merely leave without an assignment. */
+  buildResumeCommandEnvUnset?(opts: {
+    env?: NodeJS.ProcessEnv;
+    envUnset?: readonly string[];
+  }): readonly string[] | undefined;
+
   /** True when this adapter's `buildArgs` can only resume a PRECISE
    *  `resumeSessionId` — a resume without one silently starts a FRESH session
    *  (no `--continue` / "latest" fallback, which would risk loading a SIBLING
@@ -623,6 +652,14 @@ export interface CliAdapter {
      *  terminal keybinding). Worker surfaces this immediately. */
     failureReason?: string;
     recheck?: () => SubmitRecheckResult | Promise<SubmitRecheckResult>;
+    /** The input may have landed but consumption is not proven yet: a read-only probe the worker
+     *  may poll later (without blocking the write path) for the same proof
+     *  `ownershipProven` would have carried. Returns the owned native session
+     *  once proven. Never re-sends input. */
+    proveConsumed?: () => { cliSessionId?: string } | undefined;
+    /** The probed input's turn reached its terminal unproven: release it so
+     *  it can no longer claim a record. */
+    settleConsumed?: () => void;
   }>;
 
   /** Press the composer's SUBMIT key once for a draft already parked in the
@@ -1303,6 +1340,14 @@ export interface CliAdapter {
      *  (claude-family), before parsing — so a host with many live sessions still
      *  surfaces `limit` resumable ones instead of being starved by exclusion. */
     exclude?: ReadonlySet<string>;
+    /** Effective bot env (when the adapter's session store relocates with per-bot
+     *  env such as `ATOMCODE_HOME`). Omitted by legacy callers → `process.env`. */
+    env?: NodeJS.ProcessEnv;
+    /** Exact id from a direct `/adopt <id>` invocation (`acp-<native>` wire id
+     *  or the CLI's bare native id). When set, adapters that can narrow their
+     *  store scan return only that session and are not bounded by the display
+     *  `limit`; the display-cap listing calls omit it. */
+    targetId?: string;
   }): Promise<ResumableSession[]>;
 
   /** Optional CLI version command override. Defaults to `[resolvedBin, '--version']`. */
@@ -1500,7 +1545,7 @@ export interface StructuredBridgeSpec {
   };
 }
 
-export type CliId = 'claude-code' | 'seed' | 'relay' | 'aiden' | 'coco' | 'codex' | 'codex-app' | 'cursor' | 'genius' | 'opencode' | 'opencode2' | 'mimocode' | 'antigravity' | 'mtr' | 'hermes' | 'mira' | 'mir' | 'traex' | 'pi' | 'copilot' | 'oh-my-pi' | 'ebsd' | 'kimi' | 'grok' | 'kiro-cli' | 'riff' | 'reasonix' | 'dsh' | 'dsh-tui' | 'mojo' | 'minimax' | 'remote-runner' | 'codem' | 'zcode' | 'doubao' | 'nca';
+export type CliId = 'claude-code' | 'seed' | 'relay' | 'aiden' | 'coco' | 'codex' | 'codex-app' | 'cursor' | 'genius' | 'opencode' | 'opencode2' | 'mimocode' | 'antigravity' | 'mtr' | 'hermes' | 'mira' | 'mir' | 'traex' | 'pi' | 'copilot' | 'oh-my-pi' | 'ebsd' | 'kimi' | 'grok' | 'kiro-cli' | 'riff' | 'reasonix' | 'dsh' | 'dsh-tui' | 'mojo' | 'minimax' | 'remote-runner' | 'codem' | 'zcode' | 'doubao' | 'nca' | 'atomcode';
 
 /**
  * "这个 CLI 是不是 Codex App" 的唯一字面量出口（CliId 级判定）。

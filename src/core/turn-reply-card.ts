@@ -1,6 +1,8 @@
 import { attachOncallGroupButton, prepareNativeOncallCard, recordOncallGroupDelivery } from '../im/lark/oncall-group.js';
-import { OncallGroupStore } from '../services/oncall-group-store.js';
+import { oncallSourceEnabled, OncallGroupStore } from '../services/oncall-group-store.js';
 import { join } from 'node:path';
+import { oncallPrivateIntakeEnabled } from '../services/oncall-group-policy.js';
+import { OncallPrivateIntakeStore } from '../services/oncall-private-intake.js';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { config } from '../config.js';
@@ -20,6 +22,7 @@ import { isLarkContentAuditError } from '../im/lark/content-audit.js';
 import { sendWithContentAuditRedaction } from '../im/lark/content-audit-redaction.js';
 import { logger } from '../utils/logger.js';
 import { getAskSnapshot, invalidateReplyCardAsks } from './ask-broker.js';
+import { readExplicitAskCardResult } from './explicit-ask-continuation.js';
 import { getSession } from '../services/session-store.js';
 import { MessageWithdrawnError, uploadFile, replyMessage, sendMessage } from '../im/lark/client.js';
 import { observeAcknowledgedGroupPublication, patchPublishedGroupCard, readGroupContextAuthorOrigin } from '../services/group-context-publication.js';
@@ -27,6 +30,7 @@ import { appendFailedPromptActions } from '../im/lark/failed-prompt-card.js';
 import { hasProtectedSessionMutationOwnership } from './session-mutation-guard.js';
 import { isRemoteBackendSession } from './persistent-backend.js';
 import { isSharedAdoptSession } from './shared-adopt.js';
+import { isSupersededByNewerInputFailure } from '../services/turn-failure-notice.js';
 import { buildTurnReplyCard, publicReplyCardActivity, publicReplyCardTools, replyCardPresentation } from '../im/lark/turn-reply-card.js';
 import {
   normalizeReplyCardMode, replyCardIsTerminal, supportsUnifiedReplyCardCli, TurnReplyCardStore,
@@ -139,6 +143,14 @@ export function replyCardDispatchAttempt(ds: DaemonSession, turnId: string): num
   return ds.lastThinkingUpdate?.turnId === turnId ? ds.lastThinkingUpdate.dispatchAttempt : undefined;
 }
 
+/** Frozen native admission still needs a publisher before its first POST. */
+export function replyCardAwaitsNativeThinking(ds: DaemonSession, turnId: string): boolean {
+  const store = new TurnReplyCardStore(config.session.dataDir);
+  const record = store.read(replyCardKey(ds, turnId, replyCardDispatchAttempt(ds, turnId)))
+    ?? store.read(replyCardKey(ds, turnId));
+  return record?.nativeCot === true && !record.nativeCotReady;
+}
+
 /** Resolves whether the native thinking display is live for this turn. Only a
  * live display may take over passive progress from the answer card. */
 export async function prepareReplyCardNativeThinking(ds: DaemonSession, turnId: string, dispatchAttempt?: number, owns?: () => boolean): Promise<boolean> {
@@ -198,7 +210,8 @@ export async function updateTurnReplyCard(
     if (ds.session !== session || session.status === 'closed' || options.owns?.() === false
       || ds.larkAppId !== key.larkAppId || ds.session.sessionId !== key.sessionId
       || ds.chatId !== chatId || sessionAnchorId(ds) !== anchor
-      || getBot(ds.larkAppId).config.apiOnly || isSilentScheduledTurn(ds, turnId)) {
+      || getBot(ds.larkAppId).config.apiOnly || isSilentScheduledTurn(ds, turnId)
+      || (ds.chatType !== 'p2p' && oncallPrivateIntakeEnabled(getBot(ds.larkAppId).config.oncallGroup, chatId))) {
       throw new Error('Reply-card turn no longer owns delivery');
     }
   };
@@ -207,16 +220,17 @@ export async function updateTurnReplyCard(
   await store.prepare(key, { mode, chatId: ds.chatId, rootId: sessionAnchorId(ds),
     nativeCot: store.read(replyCardKey(ds, turnId))?.nativeCot });
   const cfg = getBot(ds.larkAppId).config;
-  const oncallEnabled = ds.chatType !== 'p2p' && ((cfg.oncallGroup?.enabled === true && cfg.oncallGroup.chatIds.includes(ds.chatId))
+  const privateIntake = ds.chatType === 'p2p' ? new OncallPrivateIntakeStore(config.session.dataDir).find(ds.larkAppId, ds.chatId, anchor) : undefined;
+  const oncallEnabled = (ds.chatType !== 'p2p' || !!privateIntake) && (oncallSourceEnabled(cfg.oncallGroup, { chatId, privateIntake })
     || new OncallGroupStore(config.session.dataDir).getRequest({ appId: ds.larkAppId, sessionId: session.sessionId,
       chatId: ds.chatId, messageId: '', questionId: turnId, answer: '' })?.status === 'succeeded');
   const oncallTurn = oncallEnabled ? new OncallGroupStore(config.session.dataDir).registerTurn(ds.larkAppId, session.sessionId, turnId, { chatId: ds.chatId, rootId: anchor }) : undefined;
-  const nativeOncallLink = oncallEnabled ? await prepareNativeOncallCard(ds.larkAppId, ds.chatId, turnId, session.sessionId) : undefined;
+  const nativeOncallLink = oncallEnabled && !privateIntake ? await prepareNativeOncallCard(ds.larkAppId, ds.chatId, turnId, session.sessionId) : undefined;
   const indexOncall = (messageId: string, body: string) => {
     if (!oncallEnabled || !messageId) return;
     recordOncallGroupDelivery(config.session.dataDir, { appId: ds.larkAppId, chatId: ds.chatId, messageId,
       sessionId: session.sessionId, rootId: sessionAnchorId(ds), questionId: turnId, turnNumber: oncallTurn, dispatchAttempt: key.dispatchAttempt,
-      answer: event.kind === 'final' ? event.text : '', card: JSON.parse(body), nativeLink: nativeOncallLink });
+      answer: privateIntake ? '' : event.kind === 'final' ? event.text : '', card: JSON.parse(body), nativeLink: nativeOncallLink, privateIntake });
   };
   const groupContextAuthorOrigin = event.kind === 'final' ? readGroupContextAuthorOrigin({
     appId: ds.larkAppId, chatId: ds.chatId, sessionId: session.sessionId, turnId,
@@ -279,7 +293,7 @@ export async function updateTurnReplyCard(
       }) : raw;
       return prepareLocalAddressContent(attachOncallGroupButton(withFailedPrompt, cfg.oncallGroup, ds.chatId, ds.chatType, {
         appId: ds.larkAppId, sessionId: session.sessionId, questionId: turnId,
-        phase: record.finalCard || replyCardIsTerminal(record) ? 'final' : 'first', nativeLink: nativeOncallLink, messageId: record.messageId,
+        phase: record.finalCard || replyCardIsTerminal(record) ? 'final' : 'first', nativeLink: nativeOncallLink, messageId: record.messageId, privateIntake,
       }), 'interactive', localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir));
     },
     sendOverflow: async (text: string, uuid: string) => {
@@ -517,28 +531,39 @@ export function cardTerminalForHistoricalReply<
  * runtime state. Callers settle the turn's CoT stream synchronously themselves:
  * it must not wait on this card's network PATCH. */
 export async function settleTurnReplyCardTerminal(
-  ds: DaemonSession, msg: { turnId: string; dispatchAttempt?: number; status: 'completed' | 'failed' | 'cancelled' | 'ambiguous'; durationMs?: number; completedAtMs?: number;
-    outputDisposition?: 'nothing_to_send' | 'empty_answer' | 'boundary_unobserved' | 'explicit_final_delivered' },
+  ds: DaemonSession, msg: { turnId: string; dispatchAttempt?: number; status: 'completed' | 'failed' | 'cancelled' | 'ambiguous'; errorCode?: string; durationMs?: number; completedAtMs?: number;
+    outputDisposition?: 'nothing_to_send' | 'empty_answer' | 'boundary_unobserved' | 'explicit_final_delivered';
+    unprocessedQueuedCount?: number },
   send: ReplyCardSender, owns: () => boolean,
 ): Promise<void> {
   if (!owns() || replyCardModeFor(ds, msg.turnId) === 'legacy') return;
   await flushTurnReplyTools(ds, msg.turnId, msg.dispatchAttempt).catch(error => {
     logger.warn(`[reply-card] terminal tool flush: ${error.message}`);
   });
+  // Display-only mapping: an ambiguous terminal superseded by newer input
+  // renders as superseded instead of an unconfirmed interruption, while
+  // native/durable turn state keeps its original `ambiguous` status.
+  const phase = isSupersededByNewerInputFailure({
+    status: msg.status,
+    ...(msg.errorCode !== undefined ? { errorCode: msg.errorCode } : {}),
+  }) ? 'superseded' : msg.status;
   await updateTurnReplyCard(ds, msg.turnId, {
-    kind: 'terminal', phase: msg.status, durationMs: msg.durationMs, completedAtMs: msg.completedAtMs,
+    kind: 'terminal', phase, durationMs: msg.durationMs, completedAtMs: msg.completedAtMs,
     ...(msg.outputDisposition === 'nothing_to_send' ? { silent: true } : {}),
+    ...(phase !== 'superseded' && msg.unprocessedQueuedCount && msg.unprocessedQueuedCount > 0
+      ? { unprocessedQueuedCount: msg.unprocessedQueuedCount } : {}),
   }, send, { dispatchAttempt: msg.dispatchAttempt, owns });
 }
 
 /** UI retirement never asserts native task failure or changes task settlement. */
 export async function retireReplyCardDisplay(
-  ds: DaemonSession, msg: { turnId: string; dispatchAttempt?: number; message?: string; silent?: boolean },
+  ds: DaemonSession, msg: { turnId: string; dispatchAttempt?: number; message?: string; silent?: boolean;
+    phase?: 'completed' | 'failed' | 'cancelled' | 'ambiguous'; durationMs?: number; completedAtMs?: number },
   send: ReplyCardSender, owns: () => boolean,
 ): Promise<boolean> {
   if (!owns()) return false;
   if (replyCardModeFor(ds, msg.turnId) === 'legacy') {
-    finalizeCotMessage(ds, msg.turnId, msg.silent ? 'completed' : 'ambiguous', msg.dispatchAttempt);
+    finalizeCotMessage(ds, msg.turnId, msg.phase ?? (msg.silent ? 'completed' : 'ambiguous'), msg.dispatchAttempt);
     return false;
   }
   try {
@@ -557,7 +582,12 @@ export async function retireReplyCardDisplay(
     // Silent retirement uses the ordinary publisher: its lock, beforeEffect/
     // owns gate and pendingCreate UUID replay also cover this display-only edge.
     const retired = await updateTurnReplyCard(ds, msg.turnId, {
-      kind: 'display_retired', ...(msg.message ? { notice: msg.message } : {}), silent: msg.silent === true,
+      kind: 'display_retired',
+      ...(msg.message ? { notice: msg.message } : {}),
+      silent: msg.silent === true,
+      ...(msg.phase ? { phase: msg.phase } : {}),
+      ...(msg.durationMs !== undefined ? { durationMs: msg.durationMs } : {}),
+      ...(msg.completedAtMs !== undefined ? { completedAtMs: msg.completedAtMs } : {}),
     }, send, { dispatchAttempt: msg.dispatchAttempt, owns });
     if (retired && owns() && ds.replyCardRunningTurnId === msg.turnId) ds.replyCardRunningTurnId = undefined;
     return retired !== undefined;
@@ -566,8 +596,10 @@ export async function retireReplyCardDisplay(
       const record = new TurnReplyCardStore(config.session.dataDir).read(replyCardKey(ds, msg.turnId, msg.dispatchAttempt));
       // Silent retirement is a DISPLAY-only close after delivery/an earlier
       // notice; it must not turn that evidence into a native failure assertion.
+      // When a failed/non-completed folded turn explicitly passes its phase,
+      // preserve that phase for CoT finalization.
       finalizeCotMessage(ds, msg.turnId,
-        msg.silent ? 'completed' : record?.finalDelivered && record.phase === 'completed' ? 'completed' : 'ambiguous',
+        msg.phase ?? (msg.silent ? 'completed' : record?.finalDelivered && record.phase === 'completed' ? 'completed' : 'ambiguous'),
         msg.dispatchAttempt);
     }
   }
@@ -611,17 +643,16 @@ export async function settleTurnReplyCards(ds: DaemonSession): Promise<void> {
 }
 
 async function settleDisconnectedReplyCard(store: TurnReplyCardStore, record: import('../services/turn-reply-card.js').TurnReplyCardRecord, beforeMs?: number, workingDir?: string): Promise<void> {
-  // Resumable asks have already been restored by the broker at startup.
-  const orphanAskIds = (record.asks ?? []).filter(entry => !entry.result && !getAskSnapshot(entry.ask.askId))
-    .map(entry => entry.ask.askId);
   const beforeEffect = () => {
     if (getBot(record.larkAppId).config.apiOnly) throw new Error('Reply-card transport disabled');
   };
   // The record keeps the agent's raw text; a re-render is model output entering again.
   const localContext = localAddressContextForBot(record.larkAppId, workingDir);
   // The accepted model card keeps its link fields on re-render (see updateTurnReplyCard).
-  await replayVettedBody([record.finalCard], 'interactive', () => store.update(record, { kind: 'recover', beforeMs, orphanAskIds }, {
+  await replayVettedBody([record.finalCard], 'interactive', () => store.update(record, { kind: 'recover', beforeMs }, {
     beforeEffect,
+    getLiveAsk: getAskSnapshot,
+    getDurableAskResult: (ask, messageId) => readExplicitAskCardResult(join(config.session.dataDir, 'explicit-ask-receipts'), ask, messageId),
     send: async () => { throw new Error('Recovery may only update an existing reply card'); },
     // The persisted pendingPatch was vetted before this restart.
     patch: (id, card) => replayVettedBody(card, 'interactive', () => patchReplyCardWithAuditRedaction(record.larkAppId, card,
@@ -663,7 +694,8 @@ export async function sweepInterruptedReplyCards(larkAppId: string): Promise<voi
       if (key.larkAppId !== larkAppId) continue;
       const record = store.read(key);
       if (!record?.messageId || (record.updatedAtMs ?? record.createdAtMs) >= processStartedAtMs || record.withdrawn
-        || (replyCardIsTerminal(record) && record.phase !== 'ambiguous' && !record.pendingPatch && !record.publishPending)) continue;
+        || (replyCardIsTerminal(record) && record.phase !== 'ambiguous' && !record.pendingPatch && !record.publishPending
+          && !(record.asks ?? []).some(entry => entry.runtimeInvalidated))) continue;
       await settleDisconnectedReplyCard(store, record, processStartedAtMs, sessionWorkingDir(record.sessionId));
     } catch (error) {
       logger.warn(`[reply-card] recovery: ${error instanceof Error ? error.message : String(error)}`);

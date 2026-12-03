@@ -41,6 +41,8 @@ import { SessionContractStore } from '../src/services/session-contract-store.js'
 import { TurnTerminalDeduper } from '../src/services/turn-terminal-deduper.js';
 import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
 import { InputDeliveryEvidenceTracker } from '../src/services/input-delivery-evidence.js';
+import { LocalPassthroughTurnTracker } from '../src/core/local-passthrough-turn.js';
+import { isStructuredBridgeLifecycleBlockingCli } from '../src/services/structured-bridge-clis.js';
 import { PtyOutputGeneration } from '../src/utils/runtime-screen-status.js';
 import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 import { WrittenInputLedger } from '../src/services/prompt-submission-match.js';
@@ -215,6 +217,9 @@ describe('Claude PTY readiness before native submit evidence', () => {
     const delivery = new InputDeliveryEvidenceTracker();
     delivery.start({ turnId, cliGeneration }, Date.now(), 0, 0);
     const output = new PtyOutputGeneration();
+    const localTracker = new LocalPassthroughTurnTracker();
+    const localTerminals: unknown[][] = [];
+    const rawLocal = { type: 'raw_input', content: '/clear', turnId: 'om_local_clear' } as const;
     const detector = { reset: vi.fn(), fireIdle: vi.fn(), feed: vi.fn(), programStatusHeldBusy: vi.fn(() => false) };
     const release = vi.fn((_reason: string, exact: { turnId: string; dispatchAttempt?: number }) => authority.releaseExact(exact));
     const scope: Record<string, unknown> = {
@@ -225,6 +230,7 @@ describe('Claude PTY readiness before native submit evidence', () => {
       activeTurnAuthority: authority,
       bridgeQueue: queue,
       bridgeJsonlPath: '/test/claude.jsonl',
+      bridgeTranscriptGeneration: 1,
       backend: {}, effectiveBackendType: 'pty', cliSpawnGeneration: cliGeneration, cliRestartInProgress: false,
       cliAdapter: { busyPattern: /esc to interrupt/ },
       lastInitConfig: { cliId: 'claude-code' },
@@ -242,18 +248,60 @@ describe('Claude PTY readiness before native submit evidence', () => {
       busyProbeRegion: (screen: string) => screen,
       log: vi.fn(),
       releaseActiveTurnAuthority: release,
+      localPassthroughTurnTracker: localTracker,
+      localPassthroughClaudePreStart: undefined,
+      localPassthroughClaudePreStartTimer: null,
+      pendingRawInputs: [],
+      flushPending: vi.fn(),
+      spawnArgvInitialPromptBusy: false,
+      codexBridgeQueue: { peek: () => [], hasBlockingTurn: () => false },
+      isStructuredBridgeLifecycleBlockingCli,
+      disarmProvisionalExitWatch: vi.fn(),
+      disarmClaudeOpenTurnWatchdog: vi.fn(),
+      clearSubmittedClaudeTurnIf: vi.fn(),
+      backgroundAuthorityHold: { resetDurationMarkerObserved: vi.fn() },
+      legacyAgentAckPairer: { reset: vi.fn() },
+      emitTurnTerminal: (...args: unknown[]) => { localTerminals.push(args); },
     };
     for (const name of ['hasSubmittedUnstartedClaudeHead', 'ownsDeferredClaudePtyReady',
-      'currentUnstartedDeferredClaudePtyReady', 'revokeDeferredClaudePtyAuthority']) {
+      'currentUnstartedDeferredClaudePtyReady', 'revokeDeferredClaudePtyAuthority',
+      'openClaudeLifecycleTurn', 'bridgeHeadTurnAwaitingTerminal', 'hasStructuredLifecycleBlock',
+      'currentClaudePtyStartEvidence', 'snapshotClaudePreStartForLocalPassthrough',
+      'localPassthroughClaudePreStartBlocksReady', 'clearLocalPassthroughClaudePreStart',
+      'armLocalPassthroughClaudePreStartTimer', 'armLocalPassthroughTurn', 'settlePendingLocalPassthroughTurns',
+      'beginNewBridgeTranscriptGeneration']) {
       scope[name] = loadWorkerFunction(name, scope);
     }
+    const takeoverLocal = (evidence: unknown): void => {
+      (scope.revokeDeferredClaudePtyAuthority as () => void)();
+      scope.currentBotmuxTurnId = rawLocal.turnId;
+      authority.inheritOrStartControl(rawLocal.turnId, Date.now());
+      (scope.armLocalPassthroughTurn as (
+        msg: unknown, generation: number, targetBackend: unknown, preStart?: unknown
+      ) => void)(rawLocal, cliGeneration, scope.backend, evidence);
+    };
     return {
       scope, turnId, authority, detector, output, release, queue,
-      defer: loadWorkerFunction<() => boolean>('deferClaudePtyReadyWhileStarting', scope),
+      localTracker, localTerminals,
+      defer: loadWorkerFunction<(expectedWrite?: unknown) => boolean>('deferClaudePtyReadyWhileStarting', scope),
       supersede: scope.revokeDeferredClaudePtyAuthority as () => void,
       blocksQueuedInput: () => Boolean((scope.currentUnstartedDeferredClaudePtyReady as () => unknown)()),
+      snapshotLocal: () => (scope.snapshotClaudePreStartForLocalPassthrough as (msg: unknown) => unknown)(rawLocal),
+      takeoverLocal,
+      settleLocal: () => (scope.settlePendingLocalPassthroughTurns as () => void)(),
+      rotateTranscript: () => (scope.beginNewBridgeTranscriptGeneration as () => void)(),
     };
   }
+
+  it('honors a native start already on disk when a changed done summary arrives without a working report', () => {
+    const h = harness();
+    const write = (h.scope.currentClaudePtyStartEvidence as () => unknown)();
+    expect(write).toBeDefined();
+    h.scope.bridgeIngest = () => h.queue.ingest([mkUser('accepted', 'ordinary prompt')]);
+    expect(h.defer(write)).toBe(false);
+    expect(h.queue.peek()[0]?.started).toBe(true);
+    expect(h.detector.reset).not.toHaveBeenCalled();
+  });
 
   it('re-drives a quiet dropped input at the original write deadline even after repeated idle edges', () => {
     const h = harness();
@@ -309,6 +357,70 @@ describe('Claude PTY readiness before native submit evidence', () => {
     vi.advanceTimersByTime(busyCapMs);
     expect(h.release).toHaveBeenCalledTimes(1);
     expect(h.detector.fireIdle).not.toHaveBeenCalled();
+  });
+
+  it('re-drives a held local turn at the bounded grace after raw takeover revokes the old defer timer', () => {
+    const h = harness();
+    expect(h.defer()).toBe(true);
+    const evidence = h.snapshotLocal();
+    h.takeoverLocal(evidence);
+    h.scope.isPromptReady = true;
+    expect(h.defer()).toBe(false);
+
+    h.settleLocal();
+    expect(h.localTerminals).toEqual([]);
+    expect(h.localTracker.peek().map(entry => entry.turnId)).toEqual(['om_local_clear']);
+    expect(vi.getTimerCount()).toBe(1);
+
+    // No manual second settle and no extra ready edge: the replacement timer
+    // must perform the bounded re-evaluation that the revoked lease used to own.
+    vi.advanceTimersByTime(graceMs);
+    expect(h.localTerminals).toEqual([
+      ['om_local_clear', 'completed', undefined, undefined, 'nothing_to_send'],
+    ]);
+  });
+
+  it('captures pre-start evidence even before the first heuristic ready creates a deferred lease', () => {
+    const h = harness();
+    const evidence = h.snapshotLocal();
+    expect(evidence).toBeDefined();
+    expect(h.scope.deferredClaudePtyReady).toBeUndefined();
+
+    h.takeoverLocal(evidence);
+    h.scope.isPromptReady = true;
+    h.settleLocal();
+    expect(h.localTerminals).toEqual([]);
+    expect(h.localTracker.peek().map(entry => entry.turnId)).toEqual(['om_local_clear']);
+  });
+
+  it('hands a captured pre-start head back to structured lifecycle blocking once native start arrives', () => {
+    const h = harness();
+    expect(h.defer()).toBe(true);
+    const evidence = h.snapshotLocal();
+    h.takeoverLocal(evidence);
+    h.settleLocal();
+    expect(h.localTerminals).toEqual([]);
+
+    h.queue.ingest([mkUser('late-start', 'ordinary prompt')]);
+
+    h.settleLocal();
+    expect(h.queue.peek()[0]?.started).toBe(true);
+    expect(h.scope.localPassthroughClaudePreStart).toBeUndefined();
+    expect(h.localTerminals).toEqual([]);
+    expect(h.localTracker.peek().map(entry => entry.turnId)).toEqual(['om_local_clear']);
+  });
+
+  it('allows the local clear to settle when a real transcript rotation supersedes the model head', () => {
+    const h = harness();
+    const evidence = h.snapshotLocal();
+    h.takeoverLocal(evidence);
+    h.rotateTranscript();
+    expect(h.scope.bridgeTranscriptGeneration).toBe(2);
+
+    h.settleLocal();
+    expect(h.localTerminals).toEqual([
+      ['om_local_clear', 'completed', undefined, undefined, 'nothing_to_send'],
+    ]);
   });
 
   it('ignores the previous lease after a replacement principal takes over', () => {

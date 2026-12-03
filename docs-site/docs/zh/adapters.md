@@ -55,6 +55,7 @@ macOS 上用 Codex / Codex App 时，如果 PATH 里找不到 `codex`，botmux �
 | `zcode` | ZCode | `zcode` | 本地进程 | ✅ |
 | `doubao` | Doubao CLI（见 [Doubao 使用指南](https://github.com/deepcoldy/botmux/blob/master/docs/doubao.md)） | `doubao` | 本地进程 | ✅ |
 | `nca` | NCA | `nca` | 本地进程 | ✅ |
+| `atomcode` | AtomCode（通过 `atomcode acp` 常驻 runner 接入） | `atomcode` | 本地进程 | ✅ |
 | `pi` | Pi | `pi` | 本地进程 | ✅ |
 | `oh-my-pi` | Oh My Pi（Pi 的分支） | `omp` | 本地进程 | ✅ |
 | `aiden` | Aiden（原生 agent） | `aiden` | 本地进程 | |
@@ -156,7 +157,7 @@ export CURSOR_DATA_DIR="$HOME/.cursor"
 exec /path/to/cursor-agent-local --authless --disable-auto-update "$@"
 ```
 
-将上游模型密钥保存在网关内。通过服务的密钥配置给启动脚本传入限权的本地网关令牌。如果机器人使用[严格环境变量模式](/zh/bots-json#strict-env)过滤该环境，在允许列表加入 `CURSOR_LOCAL_AGENT_API_KEY`。网关需提供 `GET /models` 和流式 `POST /chat/completions`。使用工作区工具时，网关还需支持流式工具调用。
+将上游模型密钥保存在网关内。通过服务的密钥配置给启动脚本传入限权的本地网关令牌。如果机器人使用[严格环境变量模式](/zh/bots-json#strict-env)过滤该环境，在允许列表加入 `CURSOR_LOCAL_AGENT_API_KEY`。使用 Chat Completions 时，网关需提供 `GET /v1/models` 和流式 `POST /v1/chat/completions`。使用工作区工具时，网关还需支持流式工具调用。
 
 ```json
 {
@@ -168,6 +169,14 @@ exec /path/to/cursor-agent-local --authless --disable-auto-update "$@"
 ```
 
 `model` 填写网关公布的模型 ID。`customModels` 可以把网关模型加入飞书选择器。网关负责校验允许使用的模型。
+
+**图片附件。** Botmux 将本地文件路径传给 Cursor。Agent Local `2026.11.22-e9042b2` 使用 Chat Completions 时，`Read` 成功读取 PNG 后，下一次请求中的工具结果可能是纯文本 `Read image file: <path>`。如果请求仅以路径表示这张附件，即使模型支持视觉，也收不到附件的像素。
+
+可以在新会话的首条消息附上一张只在画面中写有随机测试码的 PNG，请机器人使用 `Read` 逐字转录。如果查看 Chat Completions 流量，请检查紧跟 `Read` 的那条请求是否含有承载这张图片的 `image_url`。
+
+如果网关只收到附件路径，可以在已有的 tmux 会话中直接给 Cursor 附上图片。在 Cursor 输入框键入问题和一个空格，再粘贴 Cursor 所在机器上带引号的 PNG 绝对路径（例如 `"/path/to/screenshot.png"`），然后按回车。实测版本会在用户消息中发送 `image_url`。如果只能使用飞书，可在消息中贴出相关文字或描述需要分析的画面细节。
+
+如果网关和模型支持 Anthropic Messages 的工具结果携带图片，实测版本也可以通过该协议发送 PNG 数据。将网关基地址设为以 `/v1` 结尾，并提供流式 `POST /v1/messages`。在 `GET /v1/models` 中为 `bots.json` 配置的模型公布 `api_types: ["anthropic_messages"]`。Agent Local 发现模型时使用 bearer token，请求 Messages 时把同一网关令牌放在 `x-api-key` 中。换一个测试码在新会话中复测，并检查 `tool_result.content` 中是否有 `image` 数据块。
 
 Botmux 从守护进程用户的 `~/.cursor` 读取会话记录。启动脚本使用同一服务账号，并将数据目录设到这里。如果 Linux 进程保护导致 Botmux 无法发现会话记录，已验证的版本支持在启动脚本中设置 `CURSOR_AGENT_ALLOW_PROCESS_INSPECTION=1`。这会允许同一用户下的进程检查，仅在需要时启用，并使用专用服务账号。
 
@@ -283,7 +292,7 @@ Remote Runner 通过 JSONL 协议接任意远端 Agent 平台。botmux 起一个
 
 ### 新接入的 CLI 怎么用 {#new-clis}
 
-Grok Build、Reasonix、OpenCode 2、DeepSeek Harness（dsh / dsh-tui）、MiniMax Code（mcode）、MiMoCode、CodeM、ZCode、Doubao、NCA 都是内置适配器，不用额外开关。启用步骤和换别的 CLI 一样（见上文[怎么给机器人换 CLI](#怎么给机器人换-cli)）：先在 daemon 的系统用户下装好对应命令并登录，然后把 Bot 的 `cliId` 设成下表的值。
+Grok Build、Reasonix、OpenCode 2、DeepSeek Harness（dsh / dsh-tui）、MiniMax Code（mcode）、MiMoCode、CodeM、ZCode、Doubao、NCA、AtomCode 都是内置适配器，不用额外开关。启用步骤和换别的 CLI 一样（见上文[怎么给机器人换 CLI](#怎么给机器人换-cli)）：先在 daemon 的系统用户下装好对应命令并登录，然后把 Bot 的 `cliId` 设成下表的值。
 
 | CLI | `cliId` | 默认命令 |
 |---|---|---|
@@ -297,6 +306,7 @@ Grok Build、Reasonix、OpenCode 2、DeepSeek Harness（dsh / dsh-tui）、MiniM
 | ZCode | `zcode` | `zcode` |
 | Doubao | `doubao` | `doubao` |
 | NCA | `nca` | `nca` |
+| AtomCode | `atomcode` | `atomcode` |
 
 **Forge × TraeX**：想经 Forge 启动 TraeX，在 `botmux setup` 或 Dashboard 的 CLI 菜单里选「Forge x TraeX」，或在 `bots.json` 写 `"cliId": "traex", "cliLaunchMode": "forge-traex"`。botmux 会改用 `forge run --agent traex --agent-args ...` 启动，所以 `forge` 要在 PATH 上。这种启动方式只能配 `cliId: "traex"`，而且不能和 `wrapperCli`、`cliRuntime`、`cliPathOverride`、文件沙盒或 `readIsolation` 一起用，否则配置会被拒绝。
 
@@ -376,7 +386,10 @@ TraeX 机器人可以把 `model` 设成 `auto`，再给一个有序的模型池�
 **其它要点：**
 
 - `DSH_HOME` 只能在 daemon 进程环境里设置；机器人级 `env.DSH_HOME` 会被拒绝，避免 profile 路径分裂。
-- 会话记录在 `$DSH_HOME/sessions/botmux/`。同一个 runner 内多轮共享上下文；daemon 重启后开新会话，不续上下文。
+- 冷启动恢复需要原生 SDK 的 `session/resume`（已验证 DSH `0.2.1-rc.2`）。先执行 `dsh sdk --dump-default-config` 初始化官方 SDK profile，再设置机器人 `dshProfile: "sdk"`；模型提供方和认证仍使用 DSH 原生配置。Botmux 识别 `@deepseek-ai/dsh-sdk-app` bundle，不会给它安装旧版 SDK 插件或改写 profile。
+- 每个 Botmux 会话具有固定的 DSH 原生 ID；已有的 `cliSessionId` 优先，首次创建的 ID 从 Botmux 会话 UUID 派生。重启后先精确恢复，再接收新消息，不会回放历史回复。原生记录由 DSH 的 `session-persistence-jsonl.root` 决定：官方 SDK 默认在 `$DSH_HOME/sessions/`；旧 profile 可使用 Botmux 注入的 `DSH_SESSION_ROOT`。
+- 恢复后以 Botmux 当前选定的工作目录为准，通过原生 working-directory API 同步；包括 DSH 内部曾切换目录的情况。目录核验或同步失败时不接收新任务，避免在旧项目执行。
+- 首次进程在提交第一条消息前退出时，重试可以用原先派生的 ID 启动会话。Botmux 需要本地标记证明从未尝试提交，并要求 SDK 明确返回该 ID 不存在。已有记录缺失、损坏或被占用，以及 SDK 不支持恢复时，启动会明确失败。旧版随机 ID 未保存的会话请保留原生记录并新建 Topic。
 - 想用全屏 TUI 而不是 runner：保持 `cliId: "dsh"`，设 `dshRuntime: "tui"`（Dashboard 里也能切）。这时启动的是 `dsh-tui` 命令，模型由 TUI 自己的配置和 `/model` 决定，TUI 自身状态在 `~/.dsh-tui`。
 - 模型调用 `ask_user_question` 时会弹飞书问答卡片。TUI 模式下优先用飞书作答，卡片表示不了的问题回退到原生 TUI。要关掉这个桥接，设 `BOTMUX_DSH_ASK_BRIDGE=0` 后重启会话。
 
@@ -411,6 +424,15 @@ mircli mcp status
 ```bash
 MIRCLI_AUTO_START_MIRAMCP=0 botmux start
 ```
+
+### AtomCode
+
+先用运行 BotMux daemon 的同一账号安装并登录本地 `atomcode`（例如 `atomcode login` 或在 `~/.atomcode/config.toml` 配置模型），再在 Setup 选择 AtomCode（序号 `37`）或设置 `cliId: "atomcode"`。
+
+- **协议与会话续期**：BotMux 通过常驻 `atomcode-runner` 驱动原生 `atomcode --no-telemetry acp`，首轮 `session/new` 后保存原生会话 ID，后续轮次自动 `session/resume`；本地终端恢复使用 `atomcode resume <id>`。
+- **模型与思考强度**：自动从 `~/.atomcode/config.toml`（或 `ATOMCODE_HOME/config.toml`）探测 `[models.*]` / `[providers.*]` 逻辑模型；思考强度支持 ACP 的 `high` / `max`（留空则沿用 AtomCode 默认）。
+- **权限审批与表单提问**：关闭自动放行（`disableCliBypass: true`）时，工具审批（`session/request_permission`）与结构化提问（`elicitation/create`）自动桥接至飞书交互卡片；真人等待期间单轮总预算暂停计时。
+- **卡片压缩与工作流**：支持飞书卡片 `/compact` 上下文压缩按钮，并已接入 `workflows/v3` 节点执行。
 
 ### NCA
 

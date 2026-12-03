@@ -179,7 +179,7 @@ const CONSUMERS: Record<string, Rule> = {
     category: 'background',
     why: 'Scheduled-run teardown; a refusal leaves the row active and is logged by '
       + 'closeSession itself. No user surface at schedule time.',
-    count: 2,
+    count: 4,
   },
   'core/session-manager.ts::deliverOwnerBatchTurn::closeSession': {
     category: 'background',
@@ -218,7 +218,10 @@ const CONSUMERS: Record<string, Rule> = {
     category: 'background',
     why: 'Loser cleanup on an idempotency race; wrapper logs both.',
   },
-  'core/trigger-session.ts::triggerSessionTurnAdmitted::closeSessionForBackgroundCleanup': {
+  // PR #4055 split this function: the webhook-credential wrapper keeps the name
+  // triggerSessionTurnAdmitted, while the former admission/dispatch body (and
+  // these four close call sites) was renamed dispatchSessionTurn.
+  'core/trigger-session.ts::dispatchSessionTurn::closeSessionForBackgroundCleanup': {
     category: 'background',
     why: 'Admission failure cleanup; wrapper logs both.',
     count: 4,
@@ -245,13 +248,6 @@ const CONSUMERS: Record<string, Rule> = {
     why: 'Assistant-mode owner left / mode enabled: stops workers that cannot be suspended; '
       + 'no UI is waiting, the wrapper logs refusal and residual.',
   },
-  'daemon.ts::closePatrolSession::closeSessionForBackgroundCleanup': {
-    category: 'background',
-    why: 'Group-secretary patrol cleanup: only a session the patrol itself created, '
-      + 'with no human activity during the round, is closed after its ledger is written; '
-      + 'nobody is waiting on it, the wrapper logs refusal and residual, and the next '
-      + 'patrol re-opens a fresh session from the ledger.',
-  },
   'daemon.ts::handleThreadReplyAdmitted::closeSession': {
     category: 'user_surface',
     why: '`@session fresh` (dispatch --into --session-mode fresh) on a live topic session: a refusal '
@@ -262,6 +258,13 @@ const CONSUMERS: Record<string, Rule> = {
     category: 'background',
     why: 'Deferred-schedule settlement injection: settlement returns close_refused '
       + 'rather than closed.',
+  },
+  'daemon.ts::close::closeSessionForBackgroundCleanup': {
+    category: 'background',
+    why: 'Group-idle close sweeper callback: closes an idle group Session through the '
+      + 'background cleanup wrapper and syncs the closed canonical Session; close failures '
+      + 'and canonical-replaced skips are logged, and the result returns to the single-flight sweeper.',
+    count: 1,
   },
   'daemon.ts::closeSession::closeSession': {
     category: 'infrastructure',
@@ -282,6 +285,12 @@ const CONSUMERS: Record<string, Rule> = {
     category: 'background',
     why: 'Authenticated dispatch-launch cancel has no direct UI surface; the '
       + 'background wrapper logs any refusal or residual remote session.',
+  },
+  'daemon.ts::startDaemon::closeSessionForBackgroundCleanup': {
+    category: 'background',
+    why: 'Operator cancellation closes only disposable scheduled-only pre-ready '
+      + 'sessions; retained human sessions use exact queue cancellation and resume. '
+      + 'The background wrapper logs refusal and residual.',
   },
   'daemon.ts::failCloseIdempotentTurnIfConvergenceWriteFailed::runIdempotencyFailClose': {
     category: 'background',
@@ -313,6 +322,15 @@ const CONSUMERS: Record<string, Rule> = {
   'daemon.ts::retireVcMeetingCodexAppDispatchAfterBackingMissing::closeCliMismatchedSessionsForBot': {
     category: 'background',
     why: 'VC retire path resweep; the sweep counts residual and failed.',
+  },
+  'daemon.ts::terminalizeOrphanSession::closeSession': {
+    category: 'background',
+    why: 'Orphan-reconciliation terminalization runs only after the provider '
+      + 'authoritatively proves the remote lineage is gone (missing-remote proof), so '
+      + 'there is no residual remote session; closeSession failures return {ok:false} and '
+      + 'the remote control resolver settles the control as not_applied for retry while '
+      + 'the proof owner is abandoned/retried. The user-facing orphaned card is emitted '
+      + 'by the resolver through the control outbox, not by this close call itself.',
   },
 };
 

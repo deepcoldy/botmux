@@ -206,9 +206,44 @@ function sealedAncestors(writable: readonly string[], roots: readonly string[]):
   return [...out].sort((a, b) => a.length - b.length || a.localeCompare(b));
 }
 
+export interface MacScratchNativeCarves {
+  readOnly: string[];
+  writable: string[];
+}
+
+/** Project trusted native files onto real + clone-home paths. A degraded clone
+ *  is a symlink to the host, so its mirror must stay read-only; only a real COW
+ *  clone may receive the writable exception. Pure given the canonicalizer. */
+export function macScratchNativeCarvePaths(opts: {
+  paths: readonly string[];
+  homeReal: string;
+  homeCloneRoot: string;
+  sessionRoot: string;
+  degradedRoots?: readonly string[];
+  canonical: (path: string) => string;
+}): MacScratchNativeCarves {
+  const readOnly = new Set<string>();
+  const writable = new Set<string>();
+  const homePrefix = opts.homeReal.endsWith(sep) ? opts.homeReal : `${opts.homeReal}${sep}`;
+  const covered = (root: string, path: string): boolean => path === root || path.startsWith(root.endsWith(sep) ? root : `${root}${sep}`);
+  for (const p of opts.paths) {
+    if (typeof p !== 'string' || !p || !isAbsolute(p)) continue;
+    const realTarget = opts.canonical(p);
+    if (realTarget === opts.sessionRoot || realTarget.startsWith(opts.sessionRoot + sep)) continue;
+    readOnly.add(realTarget);
+    if (!realTarget.startsWith(homePrefix)) continue;
+    const cloneTarget = join(opts.homeCloneRoot, relative(opts.homeReal, realTarget));
+    if ((opts.degradedRoots ?? []).some(root => covered(root, realTarget))) readOnly.add(cloneTarget);
+    else writable.add(cloneTarget);
+  }
+  return { readOnly: [...readOnly], writable: [...writable] };
+}
+
 export function buildMacScratchProfile(input: {
   /** Scratch trees granted read+write (clone trees, session tmp/outbox/shim). */
   writable: readonly string[];
+  /** Exact read-only snapshot trees opened after authority seals. */
+  readOnlyPaths?: readonly string[];
   /** Secret/authority roots sealed READ+write before the scratch re-open. */
   authorityRootDenies?: readonly string[];
   /** Final file/subtree denies (read+write for secrets; write-only callers
@@ -217,6 +252,9 @@ export function buildMacScratchProfile(input: {
   /** Final WRITE-only denies (subtrees degraded from clone to symlink must be
    *  read-native but never writable, so writes can't silently reach the host). */
   fileWriteDenyPaths?: readonly string[];
+  /** Exact trusted native paths re-opened after every deny above. */
+  finalReadOnlyCarvePaths?: readonly string[];
+  finalWritableCarvePaths?: readonly string[];
   /** REAL host cache areas granted write (Foundation/cfprefsd ignore HOME). */
   hostWritable?: readonly string[];
   mcpSocket?: string;
@@ -258,8 +296,11 @@ export function buildMacScratchProfile(input: {
   // a `file-read*` seal on ~/.botmux makes that walk fail with EPERM before it
   // ever reaches the re-opened session tree (Codex: "failed to canonicalize
   // CODEX_HOME … Operation not permitted").
-  for (const dir of sealedAncestors(input.writable ?? [], input.authorityRootDenies ?? [])) {
+  for (const dir of sealedAncestors([...(input.writable ?? []), ...(input.readOnlyPaths ?? [])], input.authorityRootDenies ?? [])) {
     lines.push(`(allow file-read-metadata (literal "${escSb(dir)}"))`);
+  }
+  for (const dir of input.readOnlyPaths ?? []) {
+    lines.push(`(allow file-read* (subpath "${escSb(dir)}"))`);
   }
   if (input.mcpSocket) {
     lines.push(`(allow file-write* (literal "${escSb(input.mcpSocket)}"))`);
@@ -275,6 +316,21 @@ export function buildMacScratchProfile(input: {
     if (typeof raw !== 'string' || !raw || !isAbsolute(raw)) continue;
     lines.push(`(deny file-write* (subpath "${escSb(raw)}"))`);
   }
+  for (const dir of input.readOnlyPaths ?? []) {
+    lines.push(`(deny file-write* (subpath "${escSb(dir)}"))`);
+  }
+  // Native exceptions are emitted LAST: the real host stays read-only while
+  // the cloned-home mirror keeps scratch's normal isolated-write behaviour.
+  for (const raw of input.finalReadOnlyCarvePaths ?? []) {
+    if (typeof raw !== 'string' || !raw || !isAbsolute(raw)) continue;
+    lines.push(`(allow file-read* (subpath "${escSb(raw)}"))`);
+    lines.push(`(deny file-write* (subpath "${escSb(raw)}"))`);
+  }
+  for (const raw of input.finalWritableCarvePaths ?? []) {
+    if (typeof raw !== 'string' || !raw || !isAbsolute(raw)) continue;
+    lines.push(`(allow file-read* (subpath "${escSb(raw)}"))`);
+    lines.push(`(allow file-write* (subpath "${escSb(raw)}"))`);
+  }
   if (!input.net) lines.push('(deny network*)');
   return lines;
 }
@@ -288,6 +344,15 @@ export interface PrepareMacScratchOpts {
   cliArgs: string[];
   /** Credential/secret REAL host paths (read+write denied in the child). */
   denyPaths?: readonly string[];
+  /** Nested home subpaths (e.g. `~/.local/share/bytedcli/data`) denied in stage 5
+   *  on BOTH the real host path and its cloned-home projection without promoting
+   *  the top-level directory (`~/.local` / `~/.config`) into `authorityRoots`. */
+  subpathDenyPaths?: readonly string[];
+  /** Exact native files re-opened after the nested denies. Real host paths are
+   *  read-only; their cloned-home mirrors stay writable (scratch COW semantics). */
+  subpathNativeReadOnlyPaths?: readonly string[];
+  /** Exact read-only snapshot trees allowed to execute inside the sandbox. */
+  readOnlyPaths?: readonly string[];
   mcpGatewaySocketPath?: string;
   net?: boolean;
 }
@@ -583,15 +648,42 @@ export function prepareMacScratchSandboxDetailed(opts: PrepareMacScratchOpts): M
   // and the per-bot lark-cli config. Read+write denied in stage 5.
   const macLarkDenies = macLarkKeystoreDenies(homeReal);
 
+  // Nested subpath denies (e.g. `~/.local/share/bytedcli/data`): sealed in
+  // stage 5 on both the real host path AND its cloned-home mirror (`.local`/
+  // `.config` are best-effort cloned) without sealing top-level `~/.local`.
+  const subpathDenies: string[] = [];
+  const homePrefix = homeReal.endsWith(sep) ? homeReal : `${homeReal}${sep}`;
+  for (const p of opts.subpathDenyPaths ?? []) {
+    if (typeof p !== 'string' || !p || !isAbsolute(p)) continue;
+    const realTarget = canonical(p);
+    if (realTarget === sessionRoot || realTarget.startsWith(sessionRoot + sep)) continue;
+    subpathDenies.push(realTarget);
+    if (realTarget.startsWith(homePrefix)) {
+      subpathDenies.push(join(homeCloneRoot, relative(homeReal, realTarget)));
+    }
+  }
+  const nativeCarves = macScratchNativeCarvePaths({
+    paths: opts.subpathNativeReadOnlyPaths ?? [],
+    homeReal,
+    homeCloneRoot,
+    sessionRoot,
+    degradedRoots: [...degradedWriteDeny],
+    canonical,
+  });
+
   const profilePath = join(sessionRoot, 'scratch.sb');
+  const readOnlyPaths = (opts.readOnlyPaths ?? []).map(canonical);
   const lines = buildMacScratchProfile({
     net: opts.net !== false,
     authorityRootDenies: [...authorityRoots].sort((a, b) => b.length - a.length),
     writable: [homeCloneRoot, workCloneRoot, tmp, outbox, shimBin],
     hostWritable,
-    fileDenyPaths: [...new Set([...callerFileDenies, ...macLarkDenies])],
+    readOnlyPaths,
+    fileDenyPaths: [...new Set([...callerFileDenies, ...macLarkDenies, ...subpathDenies])],
     fileWriteDenyPaths: [...degradedWriteDeny, claudeMcpCache]
       .filter(p => !authorityRoots.has(p)),
+    finalReadOnlyCarvePaths: nativeCarves.readOnly,
+    finalWritableCarvePaths: nativeCarves.writable,
     mcpSocket: sandboxMcpSocket,
   });
   writeFileSync(profilePath, lines.join('\n') + '\n', { mode: 0o600 });

@@ -15,7 +15,11 @@ function processAlive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch { return false; }
 }
 
-async function waitFor(check: () => boolean, logs: string[], timeout = 15_000): Promise<void> {
+// Default budget for worker-state propagation: on a loaded CI runner the worker
+// child init, fake CLI spawn and background-task authority handoff have been
+// measured to need the full 15s window (two CI failures at 15.3s, see #4021).
+// The explicit 5s cleanup call below passes its own timeout and is unaffected.
+async function waitFor(check: () => boolean, logs: string[], timeout = 30_000): Promise<void> {
   const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {
     if (check()) return;
@@ -75,6 +79,7 @@ describe('Antigravity worker background task turn authority (default send mode)'
     const cliPidFile = join(root, 'fake-cli.pid');
     const finishGate = join(root, 'finish-bg-task');
     const mixedFinishGate = join(root, 'finish-mixed-bg-task');
+    const preemptedTimerFinishGate = join(root, 'finish-preempted-timer-task');
     cliPidFiles.add(cliPidFile);
     mkdirSync(dataDir, { recursive: true });
     mkdirSync(transcriptDir, { recursive: true });
@@ -97,6 +102,7 @@ const historyPath = ${JSON.stringify(historyPath)};
 const transcriptPath = ${JSON.stringify(transcriptPath)};
 const finishGate = ${JSON.stringify(finishGate)};
 const mixedFinishGate = ${JSON.stringify(mixedFinishGate)};
+const preemptedTimerFinishGate = ${JSON.stringify(preemptedTimerFinishGate)};
 const nativeId = ${JSON.stringify(nativeId)};
 const taskId = nativeId + '/task-178';
 const extraTurns = {
@@ -133,6 +139,35 @@ const extraTurns = {
       { step_index: 76, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'daemon 通知已到达，匿名普通任务仍在运行。' },
     ],
   },
+  MULTI_TOOL_BATCH_TURN_MARKER: {
+    body: '并行多工具批处理中的后台任务仍在运行。',
+    records: [
+      { step_index: 80, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\\nMULTI_TOOL_BATCH_TURN_MARKER\\n</USER_REQUEST>' },
+      { step_index: 81, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [
+        { name: 'update_steps', args: {} },
+        { name: 'run_command', args: { CommandLine: 'tools/check-ppe-status' } },
+        { name: 'run_command', args: { CommandLine: 'bytedcli codebase mr checks' } },
+      ] },
+      { step_index: 82, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'OK' },
+      { step_index: 83, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: ' + nativeId + '/task-batch-bg\\nTask Description: tools/check-ppe-status\\n' },
+      { step_index: 84, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'Command exited with code 0.\\n' },
+      { step_index: 85, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'read_file', args: { path: 'README.md' } }] },
+      { step_index: 86, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'ok' },
+      { step_index: 87, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '并行多工具批处理中的后台任务仍在运行。' },
+    ],
+  },
+  TIMER_FIRED_FIRST_TURN_MARKER: {
+    body: '定时器先到期，真实后台命令仍在运行。',
+    records: [
+      { step_index: 280, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\\nTIMER_FIRED_FIRST_TURN_MARKER\\n</USER_REQUEST>' },
+      { step_index: 281, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'bun run build:all' } }] },
+      { step_index: 282, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: 'Created At: 2026-11-24T03:20:01Z\\nTool is running as a background task with task id: ' + nativeId + '/task-282\\nTask Description: bun run build:all\\n' },
+      { step_index: 283, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'schedule', args: { DurationSeconds: 20, Prompt: 'Check build', TimerCondition: 'any' } }] },
+      { step_index: 284, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: 'Created At: 2026-11-24T03:20:02Z\\nTool is running as a background task with task id: ' + nativeId + '/task-284\\nTask Description: Timer: 20s, Prompt: Check build\\n' },
+      { step_index: 285, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: '<SYSTEM_MESSAGE>\\n[Message] timestamp=2026-11-24T03:20:22Z sender=' + nativeId + '/task-284 priority=MESSAGE_PRIORITY_HIGH content=Check build\\n</SYSTEM_MESSAGE>' },
+      { step_index: 286, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '定时器先到期，真实后台命令仍在运行。' },
+    ],
+  },
 };
 const handledExtraTurns = new Set();
 process.stdin.setRawMode?.(true);
@@ -140,6 +175,7 @@ const drawIdle = (body) => process.stdout.write('\\x1b[2J\\x1b[H' + body + '\\r\
 setTimeout(() => drawIdle('Antigravity ready'), 100);
 let handled = false;
 let mixedHandled = false;
+let preemptedTimerHandled = false;
 let buf = '';
 process.stdin.on('data', chunk => {
   buf += chunk.toString();
@@ -195,6 +231,32 @@ process.stdin.on('data', chunk => {
       drawIdle('普通任务已完成，常驻任务继续运行。');
     };
     pollMixedFinish();
+  }
+  if (!preemptedTimerHandled && buf.includes('PREEMPTED_ANY_TIMER_TURN_MARKER')) {
+    preemptedTimerHandled = true;
+    fs.appendFileSync(historyPath, JSON.stringify({
+      display: 'PREEMPTED_ANY_TIMER_TURN_MARKER', workspace: ${JSON.stringify(dataDir)}, timestamp: Date.now(),
+    }) + '\\n');
+    const cmdTaskId = nativeId + '/task-184';
+    const timerTaskId = nativeId + '/task-196';
+    fs.appendFileSync(transcriptPath, [
+      JSON.stringify({ step_index: 182, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\\nPREEMPTED_ANY_TIMER_TURN_MARKER\\n</USER_REQUEST>' }),
+      JSON.stringify({ step_index: 183, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'bun run build' } }] }),
+      JSON.stringify({ step_index: 184, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: 'Created At: 2026-11-24T03:18:01Z\\nTool is running as a background task with task id: ' + cmdTaskId + '\\nTask Description: bun run build\\n' }),
+      JSON.stringify({ step_index: 195, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'schedule', args: { DurationSeconds: '20', Prompt: '"Check build"', TimerCondition: '"any"' } }] }),
+      JSON.stringify({ step_index: 196, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: 'Created At: 2026-11-24T03:18:02Z\\nTool is running as a background task with task id: ' + timerTaskId + '\\nTask Description: Timer: 20s, Prompt: Check build\\n' }),
+      JSON.stringify({ step_index: 197, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '等待构建任务与一次性定时器。' }),
+    ].join('\\n') + '\\n');
+    drawIdle('等待构建任务与一次性定时器。');
+    const pollPreemptedTimerFinish = () => {
+      if (!fs.existsSync(preemptedTimerFinishGate)) { setTimeout(pollPreemptedTimerFinish, 30); return; }
+      fs.appendFileSync(transcriptPath, [
+        JSON.stringify({ step_index: 198, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: '<SYSTEM_MESSAGE>\\n[Message] timestamp=2026-11-24T03:18:10Z sender=' + cmdTaskId + ' priority=MESSAGE_PRIORITY_HIGH content=Task id "' + cmdTaskId + '" finished with result: code 0\\n</SYSTEM_MESSAGE>' }),
+        JSON.stringify({ step_index: 199, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '后台构建已完成，定时器已静默取消。' }),
+      ].join('\\n') + '\\n');
+      drawIdle('后台构建已完成，定时器已静默取消。');
+    };
+    pollPreemptedTimerFinish();
   }
   for (const [marker, scenario] of Object.entries(extraTurns)) {
     if (handledExtraTurns.has(marker) || !buf.includes(marker)) continue;
@@ -347,6 +409,48 @@ setInterval(() => {}, 1_000);
       logs,
     );
 
+    // A live turn with run_command + schedule(TimerCondition="any"): once the
+    // real command completes before the timer expires, agy silently cancels the
+    // timer with no cancel record; the worker must release working state and
+    // deliver the provisionalFinal fallback reply.
+    const preemptedTurnId = 'om_bg_turn_preempted_any_timer';
+    const preemptedMessageStartIndex = messages.length;
+    const preemptedLogStart = logs.join('').length;
+    child.send({
+      type: 'message',
+      content: 'PREEMPTED_ANY_TIMER_TURN_MARKER',
+      turnId: preemptedTurnId,
+      caller: {
+        requestUserOpenId: 'ou_tester',
+        requestLarkAppId: 'app_test',
+        senderType: 'user',
+      },
+    } satisfies DaemonToWorker);
+
+    await waitFor(
+      () => logs.join('').slice(preemptedLogStart).includes('Idle prompt while Antigravity background task(s)/subagent(s) pending')
+        && messages.slice(preemptedMessageStartIndex).some(m => m.type === 'managed_turn_origin' && m.turnId === preemptedTurnId),
+      logs,
+    );
+    expect(logs.join('').slice(preemptedLogStart)).not.toContain(`Released active turn authority ${preemptedTurnId.slice(0, 12)}`);
+    const preemptedRunningMsgs = messages.slice(preemptedMessageStartIndex);
+    const preemptedOriginIdx = preemptedRunningMsgs.findIndex(m => m.type === 'managed_turn_origin' && m.turnId === preemptedTurnId);
+    expect(preemptedOriginIdx).toBeGreaterThanOrEqual(0);
+    expect(preemptedRunningMsgs.slice(preemptedOriginIdx + 1).filter(m => m.type === 'screen_update' && m.status === 'idle')).toEqual([]);
+
+    writeFileSync(preemptedTimerFinishGate, 'done');
+    await waitFor(
+      () => logs.join('').slice(preemptedLogStart).includes(`Released active turn authority ${preemptedTurnId.slice(0, 12)} (turn_terminal)`),
+      logs,
+    );
+    await waitFor(
+      () => messages.slice(preemptedMessageStartIndex).some(m => m.type === 'screen_update' && m.status === 'idle')
+        && messages.slice(preemptedMessageStartIndex).some(m => m.type === 'final_output' && m.turnId === preemptedTurnId),
+      logs,
+    );
+    expect(messages.slice(preemptedMessageStartIndex).filter(m => m.type === 'final_output' && m.turnId === preemptedTurnId))
+      .toMatchObject([{ content: '后台构建已完成，定时器已静默取消。' }]);
+
     const assertTurnHeld = async (turnId: string, marker: string) => {
       const messageStart = messages.length;
       const logStart = logs.join('').length;
@@ -376,5 +480,169 @@ setInterval(() => {}, 1_000);
     await assertTurnHeld('om_bg_turn_multi_recovery', 'MULTI_RECOVERY_TURN_MARKER');
     await assertTurnHeld('om_bg_turn_late_daemon', 'LATE_DAEMON_TURN_MARKER');
     await assertTurnHeld('om_bg_turn_anon_daemon', 'ANON_DAEMON_TURN_MARKER');
+    await assertTurnHeld('om_bg_turn_multi_tool_batch', 'MULTI_TOOL_BATCH_TURN_MARKER');
+    await assertTurnHeld('om_bg_turn_timer_fired_first', 'TIMER_FIRED_FIRST_TURN_MARKER');
   }, 90_000);
+
+  it('holds authority and working status for a send_message-reused subagent shown in the live footer, and settles when the subagent exits silently', async () => {
+    const sessionId = `agy-subagent-footer-${randomUUID()}`;
+    const root = mkdtempSync(join(tmpdir(), 'botmux-agy-subagent-footer-'));
+    roots.add(root);
+    const dataDir = join(root, 'session');
+    const cliHome = join(root, '.gemini', 'antigravity-cli');
+    const nativeId = '44444444-5555-6666-7777-888888888888';
+    const transcriptDir = join(cliHome, 'brain', nativeId, '.system_generated', 'logs');
+    const transcriptPath = join(transcriptDir, 'transcript.jsonl');
+    const historyPath = join(cliHome, 'history.jsonl');
+    const cliPidFile = join(root, 'fake-cli.pid');
+    const subagentDoneGate = join(root, 'subagent-done');
+    cliPidFiles.add(cliPidFile);
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(transcriptDir, { recursive: true });
+
+    const fakeCli = join(root, 'fake-agy');
+    writeFileSync(fakeCli, `#!${tsRunnerPrefix().command}
+const fs = require('node:fs');
+const path = require('node:path');
+if (process.argv.includes('--version')) { console.log('1.5.18'); process.exit(0); }
+fs.writeFileSync(${JSON.stringify(cliPidFile + '.tmp')}, String(process.pid));
+fs.renameSync(${JSON.stringify(cliPidFile + '.tmp')}, ${JSON.stringify(cliPidFile)});
+const args = process.argv.slice(2);
+const logIdx = args.indexOf('--log-file');
+if (logIdx >= 0) {
+  const logFile = args[logIdx + 1];
+  fs.mkdirSync(path.dirname(logFile), { recursive: true });
+  fs.appendFileSync(logFile, 'I1126 18:40:28.000001 100 server.go:1] Streaming conversation ${nativeId}\\n');
+}
+const historyPath = ${JSON.stringify(historyPath)};
+const transcriptPath = ${JSON.stringify(transcriptPath)};
+const subagentDoneGate = ${JSON.stringify(subagentDoneGate)};
+process.stdin.setRawMode?.(true);
+const drawIdle = (body) => process.stdout.write(
+  '\\x1b[2J\\x1b[H' + body
+  + '\\r\\n────────\\r\\n>\\r\\n────────\\r\\n? for shortcuts   auto · Gemini 4 Neon · xhigh\\r\\n',
+);
+const drawSubagentWaiting = (body) => process.stdout.write(
+  '\\x1b[2J\\x1b[H' + body
+  + '\\r\\n────────\\r\\n>\\r\\n────────\\r\\n● Agent(research: Reviewer) · Gemini 4 Neon  Checking ... · 12s\\r\\n────────\\r\\n? for shortcuts   auto · Gemini 4 Neon · xhigh · 1 subagent(s)\\r\\n',
+);
+setTimeout(() => drawIdle('Antigravity ready'), 100);
+let handled = false;
+let buf = '';
+process.stdin.on('data', chunk => {
+  buf += chunk.toString();
+  if (!handled && buf.includes('REUSED_SUBAGENT_TURN_MARKER')) {
+    handled = true;
+    fs.appendFileSync(historyPath, JSON.stringify({
+      display: 'REUSED_SUBAGENT_TURN_MARKER', workspace: ${JSON.stringify(dataDir)}, timestamp: Date.now(),
+    }) + '\\n');
+    fs.writeFileSync(transcriptPath, [
+      JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\\nREUSED_SUBAGENT_TURN_MARKER\\n</USER_REQUEST>' }),
+      JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'send_message', args: { Recipient: '"reused-sub-1"', Message: '"请开始审查"' } }] }),
+      JSON.stringify({ step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'Message sent to "reused-sub-1".' }),
+      JSON.stringify({ step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '已交由审查 subagent，等待反馈。' }),
+    ].join('\\n') + '\\n');
+    drawSubagentWaiting('已交由审查 subagent，等待反馈。');
+    const pollDone = () => {
+      if (!fs.existsSync(subagentDoneGate)) { setTimeout(pollDone, 30); return; }
+      // Simulate BubbleTea differential ANSI redraw on silent subagent exit:
+      // erase ONLY the \`● Agent(...)\` strip and the \` · 1 subagent(s)\` suffix via cursor
+      // positioning WITHOUT re-emitting \`? for shortcuts\`, so IdleDetector cannot fire on
+      // its own and recovery MUST come from the worker's \`subagent-idle\` probe.
+      // Screen layout from drawSubagentWaiting (1-based rows):
+      //   row 1: body
+      //   row 2: ────────
+      //   row 3: >
+      //   row 4: ────────
+      //   row 5: ● Agent(...)
+      //   row 6: ────────
+      //   row 7: ? for shortcuts   auto · Gemini 4 Neon · xhigh · 1 subagent(s)
+      process.stdout.write('\\x1b[5;1H\\x1b[2K\\x1b[7;55H\\x1b[K');
+    };
+    pollDone();
+  }
+});
+setInterval(() => {}, 1_000);
+`);
+    chmodSync(fakeCli, 0o755);
+
+    const messages: WorkerToDaemon[] = [];
+    const logs: string[] = [];
+    const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
+      cwd: resolve('.'),
+      env: {
+        ...process.env,
+        HOME: root,
+        SESSION_DATA_DIR: dataDir,
+        BOTMUX_SESSION_ID: sessionId,
+        BOTMUX_TIME_SCALE: '0.05',
+        LARK_APP_ID: 'app_test',
+        LARK_APP_SECRET: 'secret',
+      },
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    });
+    children.add(child);
+    child.on('message', raw => messages.push(raw as WorkerToDaemon));
+    child.stdout?.on('data', chunk => logs.push(chunk.toString()));
+    child.stderr?.on('data', chunk => logs.push(chunk.toString()));
+
+    child.send({
+      type: 'init',
+      sessionId,
+      chatId: 'oc_test',
+      rootMessageId: 'om_root',
+      workingDir: dataDir,
+      cliId: 'antigravity',
+      cliPathOverride: fakeCli,
+      backendType: 'pty',
+      sandbox: false,
+      prompt: '',
+      larkAppId: 'app_test',
+      larkAppSecret: 'secret',
+    } satisfies DaemonToWorker);
+
+    await waitFor(
+      () => messages.some(m => m.type === 'prompt_ready')
+        && messages.some(m => m.type === 'screen_update' && m.status === 'idle'),
+      logs,
+    );
+
+    const turnId = 'om_reused_subagent_turn_1';
+    const messageStart = messages.length;
+    child.send({
+      type: 'message',
+      content: 'REUSED_SUBAGENT_TURN_MARKER',
+      turnId,
+      caller: {
+        requestUserOpenId: 'ou_tester',
+        requestLarkAppId: 'app_test',
+        senderType: 'user',
+      },
+    } satisfies DaemonToWorker);
+
+    await waitFor(
+      () => logs.join('').includes('Idle prompt while Antigravity background task(s)/subagent(s) pending')
+        && messages.slice(messageStart).some(m => m.type === 'screen_update' && m.status === 'working' && m.backgroundTasks === 1),
+      logs,
+    );
+
+    const postTurnMessages = messages.slice(messageStart);
+    const originIdx = postTurnMessages.findIndex(m => m.type === 'managed_turn_origin' && m.turnId === turnId);
+    expect(originIdx).toBeGreaterThanOrEqual(0);
+    expect(logs.join('')).not.toContain(`Released active turn authority ${turnId.slice(0, 12)}`);
+    expect(postTurnMessages.filter(m => m.type === 'managed_turn_origin_revoked' && m.turnId === turnId)).toEqual([]);
+    expect(postTurnMessages.slice(originIdx + 1).filter(m => m.type === 'screen_update' && m.status === 'idle')).toEqual([]);
+
+    // Now the subagent finishes silently (differential ANSI clear without re-emitting \`? for shortcuts\`).
+    writeFileSync(subagentDoneGate, 'done');
+    await waitFor(
+      () => logs.join('').includes('Antigravity subagent-idle idle probe')
+        && new RegExp(`Released active turn authority ${turnId.slice(0, 12)} \\((?:prompt_ready|turn_terminal)\\)`).test(logs.join('')),
+      logs,
+    );
+    await waitFor(
+      () => messages.slice(messageStart).some(m => m.type === 'screen_update' && m.status === 'idle' && !m.backgroundTasks),
+      logs,
+    );
+  }, 60_000);
 });

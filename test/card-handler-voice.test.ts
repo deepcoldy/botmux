@@ -12,6 +12,11 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
   return { Client: FakeClient };
 });
 
+import * as sessionStore from '../src/services/session-store.js';
+import * as types from '../src/core/types.js';
+import * as registry from '../src/bot-registry.js';
+import * as handler from '../src/im/lark/card-handler.js';
+
 const deps = { activeSessions: new Map(), sessionReply: vi.fn(async () => 'mid'), lastRepoScan: new Map() } as any;
 
 function fakeSession(workerSend: ReturnType<typeof vi.fn>, killed = false, lastScreenStatus = 'idle'): any {
@@ -44,25 +49,22 @@ function retryAction(): any {
 }
 
 async function fresh() {
-  vi.resetModules();
-  const sessionStore = await import('../src/services/session-store.js');
+  registry.__testOnly_resetBotRegistry();
   sessionStore.init('h1');
-  const types = await import('../src/core/types.js');
-  const registry = await import('../src/bot-registry.js');
-  const handler = await import('../src/im/lark/card-handler.js');
   registry.loadBotConfigs().forEach((c) => registry.registerBot(c));
   return { types, handler };
 }
 
 beforeEach(() => {
+  registry.__testOnly_resetBotRegistry();
   const dir = mkdtempSync(join(tmpdir(), 'botmux-cardvoice-'));
   const cfg = join(dir, 'bots.json');
   writeFileSync(cfg, JSON.stringify([{ larkAppId: 'h1', larkAppSecret: 's', cliId: 'claude-code' }], null, 2));
-  process.env.BOTS_CONFIG = cfg;
-  process.env.SESSION_DATA_DIR = dir;
+  vi.stubEnv('BOTS_CONFIG', cfg);
+  vi.stubEnv('SESSION_DATA_DIR', dir);
   deps.activeSessions = new Map();
 });
-afterEach(() => { delete process.env.BOTS_CONFIG; vi.restoreAllMocks(); });
+afterEach(() => { registry.__testOnly_resetBotRegistry(); vi.unstubAllEnvs(); vi.restoreAllMocks(); });
 
 describe('card-handler voice_summary', () => {
   it('injects a condense+speak instruction and returns the "please wait" toast', async () => {
@@ -70,7 +72,7 @@ describe('card-handler voice_summary', () => {
     const send = vi.fn();
     deps.activeSessions.set(types.sessionKey('om_root', 'h1'), fakeSession(send));
 
-    const res = await handler.handleCardAction(voiceAction('om_card1'), deps, 'h1');
+    const res = await handler.handleCardAction(voiceAction('om_card_inject'), deps, 'h1');
 
     expect(res?.toast?.type).toBe('success');
     expect(send).toHaveBeenCalledTimes(1);
@@ -85,8 +87,8 @@ describe('card-handler voice_summary', () => {
     const send = vi.fn();
     deps.activeSessions.set(types.sessionKey('om_root', 'h1'), fakeSession(send));
 
-    const r1 = await handler.handleCardAction(voiceAction('om_card1'), deps, 'h1');
-    const r2 = await handler.handleCardAction(voiceAction('om_card1'), deps, 'h1');
+    const r1 = await handler.handleCardAction(voiceAction('om_card_dedupe'), deps, 'h1');
+    const r2 = await handler.handleCardAction(voiceAction('om_card_dedupe'), deps, 'h1');
 
     expect(r1?.toast?.type).toBe('success');
     expect(r2?.toast?.type).toBe('info'); // already-on-the-way
@@ -99,13 +101,13 @@ describe('card-handler voice_summary', () => {
     const ds = fakeSession(send, false, 'working');
     deps.activeSessions.set(types.sessionKey('om_root', 'h1'), ds);
 
-    const busy = await handler.handleCardAction(voiceAction('om_card1'), deps, 'h1');
+    const busy = await handler.handleCardAction(voiceAction('om_card_busy'), deps, 'h1');
     expect(busy?.toast?.type).toBe('warning');
     expect(busy?.toast?.content).toContain('执行中');
     expect(send).not.toHaveBeenCalled();
 
     ds.lastScreenStatus = 'idle';
-    const idle = await handler.handleCardAction(voiceAction('om_card1'), deps, 'h1');
+    const idle = await handler.handleCardAction(voiceAction('om_card_busy'), deps, 'h1');
     expect(idle?.toast?.type).toBe('success');
     expect(send).toHaveBeenCalledTimes(1);
   });
@@ -131,7 +133,7 @@ describe('card-handler voice_summary', () => {
     const ds = fakeSession(send, false, 'idle');
     deps.activeSessions.set(types.sessionKey('om_root', 'h1'), ds);
 
-    const first = await handler.handleCardAction(voiceAction('om_card1'), deps, 'h1');
+    const first = await handler.handleCardAction(voiceAction('om_card_reclick'), deps, 'h1');
     expect(first?.toast?.type).toBe('success'); // triggered
     expect(send).toHaveBeenCalledTimes(1);
 
@@ -139,7 +141,7 @@ describe('card-handler voice_summary', () => {
     // click on the same card must surface the dedupe "already on the way" hint,
     // not the busy toast (dedupe read is ordered before the busy guard).
     ds.lastScreenStatus = 'working';
-    const second = await handler.handleCardAction(voiceAction('om_card1'), deps, 'h1');
+    const second = await handler.handleCardAction(voiceAction('om_card_reclick'), deps, 'h1');
     expect(second?.toast?.type).toBe('info');
     expect(second?.toast?.content).toContain('已经在生成语音');
     expect(send).toHaveBeenCalledTimes(1); // no re-inject
@@ -148,7 +150,7 @@ describe('card-handler voice_summary', () => {
   it('session offline → warning toast, no injection', async () => {
     const { handler } = await fresh();
     // activeSessions empty → ds resolves to undefined
-    const res = await handler.handleCardAction(voiceAction('om_card1'), deps, 'h1');
+    const res = await handler.handleCardAction(voiceAction('om_card_offline'), deps, 'h1');
     expect(res?.toast?.type).toBe('warning');
   });
 
@@ -162,7 +164,7 @@ describe('card-handler voice_summary', () => {
     const send = vi.fn();
     deps.activeSessions.set(types.sessionKey('om_root', 'h1'), fakeSession(send));
 
-    const res = await handler.handleCardAction(voiceAction('om_card1'), deps, 'h1'); // operator = ou_clicker
+    const res = await handler.handleCardAction(voiceAction('om_card_unauth'), deps, 'h1'); // operator = ou_clicker
     expect(res?.toast?.type).toBe('warning');
     expect(send).not.toHaveBeenCalled();
   });

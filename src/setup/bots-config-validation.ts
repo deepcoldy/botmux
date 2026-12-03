@@ -163,6 +163,9 @@ export function validateBotConfigEntries(parsed: unknown): BotConfigValidationRe
       if (entry.protectedResults != null && typeof entry.protectedResults !== 'boolean') {
         throw new Error(`Bot config [${i}]: protectedResults must be true or false`);
       }
+      if (entry.autoApprovePermissionRequests != null && typeof entry.autoApprovePermissionRequests !== 'boolean') {
+        throw new Error(`Bot config [${i}]: autoApprovePermissionRequests must be true or false`);
+      }
       if (
         entry.protectedResults === true
         && (!(entry.sandbox === true || entry.sandbox === 'oncall') || entry.larkToolBinding === false)

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { hasAskForm } from '../../core/ask-form.js';
 import { buildAskFormElements } from './ask-form-elements.js';
 import type { ReplyCardAsk } from '../../services/turn-reply-card.js';
@@ -16,10 +17,12 @@ const safe = (text: string) => stripCardMarkdownImages(text.replace(/<at\b[^>]*>
 const embeddedPrompt = (text: string) => escapeQuestion(text.replace(/<at\b[^>]*>[\s\S]*?<\/at>/gi, '[mention]'))
   .replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
-/** Element IDs by role: the shared-context projection keeps questions, lists option labels and drops controls. */
-function roleStamper(): (role: AskElementRole, element: Record<string, any>) => Record<string, any> {
+/** Element IDs by role: the shared-context projection keeps questions, lists option labels and drops controls.
+ * The footer id also binds the exact Ask, so a later question cannot inherit it. */
+function roleStamper(askId: string, nonce: string): (role: AskElementRole, element: Record<string, any>) => Record<string, any> {
   let next = 0;
-  const prefix = { question: 'botmux_turn_question', options: 'botmux_turn_options', control: 'botmux_turn_control_ask' };
+  const askDigest = createHash('sha256').update(JSON.stringify([askId, nonce])).digest('hex').slice(0, 16);
+  const prefix = { question: 'botmux_turn_question', options: 'botmux_turn_options', control: `botmux_turn_control_ask_${askDigest}` };
   return (role, element) => ({ ...element, element_id: `${prefix[role]}_${next++}` });
 }
 
@@ -30,11 +33,17 @@ function roleStamper(): (role: AskElementRole, element: Record<string, any>) => 
 export function buildTurnReplyAskElements(entry: ReplyCardAsk, locale: Locale = 'zh',
   maxElements = ASK_CARD_ELEMENT_LIMIT): Array<Record<string, any>> {
   const { ask } = entry;
-  if (hasAskForm(ask.questions)) return buildAskFormElements(ask, locale, entry.result);
+  if (hasAskForm(ask.questions)) {
+    const elements = buildAskFormElements(ask, locale, entry.result, undefined, { prompt: embeddedPrompt });
+    const stamp = roleStamper(ask.askId, ask.nonce);
+    // Forms also end with the shared footer. Bind it to this Ask so a short
+    // publisher can retain the host hint without reusing another Ask's footer.
+    return elements.map((element, index) => index === elements.length - 1 ? stamp('control', element) : element);
+  }
   const densities: AskDensity[] = ['rows', 'compact'];
   let elements: Array<Record<string, any>> = [];
   for (const density of densities) {
-    const stamp = roleStamper();
+    const stamp = roleStamper(ask.askId, ask.nonce);
     const body = buildAskChoiceBody(ask, { locale, density, prompt: embeddedPrompt, descriptionCap: Infinity,
       confirmEmptyArmed: entry.confirmEmptyArmed, stamp });
     elements = [...body.elements, stamp('control', askFooter(deadlineLine(ask, locale), [askReplyHint(ask, locale) ?? '']))];
@@ -55,6 +64,7 @@ export function turnReplyAskSummary(entry: ReplyCardAsk, locale: Locale = 'zh'):
   if (result?.kind === 'answered') {
     if (result.comment) lines.push(`💬 ${safe(result.comment)}`);
     else if (!result.inputs?.some(Boolean) && !result.customAnswers?.some(Boolean) && result.answers.every(keys => keys.length === 0)) lines.push(locale === 'en' ? '✓ No options selected' : '✓ 未选择任何选项');
+    if (permission?.autoApproveEnabled) lines.push(permission.detail);
   } else if (permission) {
     lines.push(`${permission.headline}\n${permission.detail}`);
   } else {

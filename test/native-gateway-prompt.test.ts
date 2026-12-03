@@ -238,7 +238,7 @@ describe('native gateway identity', () => {
   });
 
   it('system prompt shows only a display name, never an open_id', () => {
-    const base = { locale: 'zh' as const, botOpenId: `bot_${APP}`, larkAppId: APP, noTransport: true, hideLocalAddresses: false, cliId: 'claude-code' as const };
+    const base = { locale: 'zh' as const, botOpenId: `bot_${APP}`, larkAppId: APP, noTransport: true, cliId: 'claude-code' as const };
     enter('bare-core');
     expect(buildBotmuxSystemPromptText({ ...base, botName: APP })).toContain('<open_id>');
     enter('native');

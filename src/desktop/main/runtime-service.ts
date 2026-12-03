@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { callDashboard, type DashboardResult } from '../../cli/dashboard-endpoint.js';
 import { validateBotConfigEntries } from '../../setup/bots-config-validation.js';
 import type { DesktopPaths, DesktopRuntimeState, RuntimeSource } from '../shared/types.js';
+import { isPathInsideBoundary } from '../shared/path-boundary.js';
 import { buildBundledBotmuxCommand, buildExternalBotmuxCommand, type BotmuxCommand } from './node-command.js';
 import { classifyRuntimeSource, countActiveBotmuxDaemonApps, type FleetAppSummary } from './runtime-source.js';
 import { sanitizeDeviceStatusCommandResult } from './device-status.js';
@@ -339,7 +340,12 @@ export function createRuntimeService(deps: RuntimeServiceDeps) {
 
   function isRuntimeOwned(runtime: RuntimeLaunchTarget, sourcePath: string | null, sourceVersion: string | null): boolean {
     if (runtime.kind !== 'bundled') return true;
-    const ownedPath = Boolean(sourcePath && (sourcePath === runtime.cliPath || sourcePath.startsWith(`${runtime.root}/`)));
+    // The boundary check canonicalizes symlinks: a bundle launched through an
+    // alias can pair an alias runtime.root with a realpath'd supervisor entry.
+    const ownedPath = Boolean(sourcePath && (
+      sourcePath === runtime.cliPath
+      || isPathInsideBoundary(sourcePath, runtime.root)
+    ));
     return ownedPath && (!sourceVersion || sourceVersion === runtime.version);
   }
 

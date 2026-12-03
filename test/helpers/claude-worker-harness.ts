@@ -28,7 +28,9 @@ import type { DaemonToWorker, WorkerToDaemon } from '../../src/types.js';
 import { privateTmuxEnv } from './private-tmux-env.js';
 import { readJsonLines } from './read-json-lines.js';
 import { killProcessTree } from './process-tree.js';
-import { spawnNodeTsScript } from './ts-runner.js';
+import { useWorkerTestModulesCleanup, workerTestModules } from './worker-test-modules.js';
+
+useWorkerTestModulesCleanup();
 
 export const claudeHarnessRunnable = process.platform === 'linux' && probeTmuxFunctional().ok;
 
@@ -644,7 +646,10 @@ child.on('exit', code => process.exit(code ?? 1));
       };
       const child = process.env.BOTMUX_TEST_WORKER_BINARY
         ? spawn(process.env.BOTMUX_TEST_WORKER_BINARY, ['__worker'], spawnOptions)
-        : spawnNodeTsScript(resolve('src/worker.ts'), [], spawnOptions);
+        : (() => {
+            const modules = workerTestModules();
+            return modules.spawn(modules.path('worker.ts'), [], spawnOptions);
+          })();
       child.on('message', m => {
         messages.push(m as WorkerToDaemon);
         if ((m as WorkerToDaemon).type === 'prompt_ready') readyAt.push(Date.now());
@@ -695,11 +700,13 @@ export async function backgroundTurn(h: Harness, g: Generation, reply: string): 
   await g.waitFor(() => g.finals().some(text => text.includes(reply)), `the forwarded reply "${reply}"`);
 }
 
-export async function passthrough(h: Harness, g: Generation, command: string): Promise<void> {
-  g.child.send({ type: 'raw_input', content: command, turnId: `om_${randomUUID().slice(0, 8)}` } satisfies DaemonToWorker);
+export async function passthrough(h: Harness, g: Generation, command: string): Promise<string> {
+  const turnId = `om_${randomUUID().slice(0, 8)}`;
+  g.child.send({ type: 'raw_input', content: command, turnId } satisfies DaemonToWorker);
   await settled(h, g, 'command', command);
   // One bridge poll tick (1s) for the worker to observe the rotation.
   await new Promise(done => setTimeout(done, 1_500));
+  return turnId;
 }
 
 /** SIGKILL the worker (pane and CLI survive), then re-attach a new one. */

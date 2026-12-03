@@ -17,7 +17,7 @@
  */
 import { appendFileSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { isJsonObject, readJsonFileSoft } from '../utils/json-file.js';
@@ -26,6 +26,7 @@ import { getSessionUsageRecovery, getSessionTokenUsage, type SessionTokenUsage }
 import { estimateCostCny, type ResolvedModelPricing } from './model-pricing.js';
 import type { DaemonSession } from '../core/types.js';
 import { modelTokenDeltas, normalizeModelTokenUsage, type ModelTokenUsage } from './model-token-usage.js';
+import { resolveRecordProviderAttribution, type UsageProviderConfig } from './usage-provider.js';
 
 export type InputTokenSemantics = 'includes_cache' | 'uncached';
 
@@ -54,9 +55,11 @@ export interface UsageLedgerRecord {
   /** open_id of the user whose message triggered this turn — attribution
    *  metadata only; usage is billed to the machine owner. */
   callerOpenId?: string;
+  /** Explicit upstream provider attribution; omitted when unconfigured or mixed across models. */
+  provider?: string;
   model: string;
   /** Attribution of this delta; a mixed delta has model="". */
-  models?: Array<ModelTokenUsage & { costCny?: number }>;
+  models?: Array<ModelTokenUsage & { costCny?: number; provider?: string }>;
   /** Cumulative attribution, committed with the same append as the delta so
    * restart recovery does not depend on a later state-file write. */
   modelTotals?: ModelTokenUsage[];
@@ -87,6 +90,10 @@ export interface RecordSessionUsageArgs {
   callerOpenId?: string;
   /** 定价覆盖（按 bot 解析后的结果）；缺省时走进程级 pricingResolver。 */
   pricing?: ResolvedModelPricing;
+  /** 显式单次调用 Provider 归属覆盖；优先于 usageProvider / providerResolver。 */
+  provider?: string;
+  /** Provider 规则覆盖（按 bot 解析后的结果）；缺省时走进程级 providerResolver。 */
+  usageProvider?: UsageProviderConfig;
   /** Native usage event time; persistence and retention still use now. */
   occurredAt?: Date;
   /** Injectable for tests; defaults to wall clock. */
@@ -105,6 +112,9 @@ interface SessionBaseline {
   inputTokenSemantics?: InputTokenSemantics;
   recordedAt: string;
   nativeCheckpoint?: string;
+  /** Native conversation identity paired with the checkpoint. AtomCode bucket
+   *  high-water applies only while this identity is unchanged; /new must reset. */
+  cliSessionId?: string;
   /** Bumped on every baseline reset (shrink, explicit anchor) so identical
    *  totals transitions in different epochs get distinct recordIds. */
   epoch?: number;
@@ -125,23 +135,31 @@ export function __resetUsageLedgerMemoryForTest(): void {
   sessionBaselineMemory.clear();
   ownershipWritten.clear();
   pricingResolver = null;
+  providerResolver = null;
   recordSink = null;
 }
 
 // ─── Cost governance seams ───────────────────────────────────────────────────
 // 进程级注册缝，由 daemon 启动段接线：pricingResolver 把 larkAppId 解析成
-// bot 的定价配置（bots.json pricing 块 → 内置表），recordSink 在每条正
-// delta 记录成功落盘后被动喂给预算累加器（budget-tracker）。默认都不接
-// 线，ledger 行为与之前完全一致；sink 内异常被 catch，绝不影响主路径。
+// bot 的定价配置（bots.json pricing 块 → 内置表），providerResolver 解析
+// bots.json 的 usageProvider 块，recordSink 在每条正 delta 记录成功落盘后
+// 被动喂给预算累加器（budget-tracker）。默认都不接线，ledger 行为与之前完全
+// 一致；sink 内异常被 catch，绝不影响主路径。
 
 export type UsageLedgerPricingResolver = (larkAppId?: string) => ResolvedModelPricing | undefined;
+export type UsageLedgerProviderResolver = (larkAppId?: string) => UsageProviderConfig | undefined;
 export type UsageLedgerRecordSink = (record: UsageLedgerRecord) => void;
 
 let pricingResolver: UsageLedgerPricingResolver | null = null;
+let providerResolver: UsageLedgerProviderResolver | null = null;
 let recordSink: UsageLedgerRecordSink | null = null;
 
 export function setUsageLedgerPricingResolver(resolver: UsageLedgerPricingResolver | null): void {
   pricingResolver = resolver;
+}
+
+export function setUsageLedgerProviderResolver(resolver: UsageLedgerProviderResolver | null): void {
+  providerResolver = resolver;
 }
 
 export function setUsageLedgerRecordSink(sink: UsageLedgerRecordSink | null): void {
@@ -236,6 +254,7 @@ function baselineFromLedger(dir: string, sessionId: string, cliId: string | unde
           ...(semanticsPresent ? { inputTokenSemantics: latest.inputTokenSemantics } : {}),
           recordedAt: typeof latest.ts === 'string' ? latest.ts : new Date(0).toISOString(),
           ...(typeof latest.nativeCheckpoint === 'string' ? { nativeCheckpoint: latest.nativeCheckpoint } : {}),
+          ...(typeof latest.cliSessionId === 'string' ? { cliSessionId: latest.cliSessionId } : {}),
           epoch: finiteNum(latest.epoch),
           models: normalizeModelTokenUsage(latest.modelTotals, {
             inputTokens: finiteNum(latest.totalInputTokens), outputTokens: finiteNum(latest.totalOutputTokens),
@@ -283,7 +302,33 @@ function resolveBaseline(
 const BASELINE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
 export function defaultLedgerDir(): string {
-  return process.env.BOTMUX_USAGE_DIR || join(homedir(), '.botmux', 'usage');
+  return process.env.BOTMUX_USAGE_DIR?.trim() || join(homedir(), '.botmux', 'usage');
+}
+
+/**
+ * Ordered, deduplicated ledger directories for read-only analytics.
+ * Starts with the local write directory (`BOTMUX_USAGE_DIR` / `~/.botmux/usage`)
+ * and appends any additional directories listed in `BOTMUX_USAGE_READ_DIRS`
+ * (separated by `path.delimiter`, i.e. `:` on POSIX and `;` on Windows).
+ * Writes still target `defaultLedgerDir()` exclusively so per-host/per-slot
+ * baselines never contend on a shared state file.
+ */
+export function defaultLedgerReadDirs(): string[] {
+  const candidates = [
+    defaultLedgerDir(),
+    ...(process.env.BOTMUX_USAGE_READ_DIRS?.split(delimiter) ?? []),
+  ];
+  const seen = new Set<string>();
+  const dirs: string[] = [];
+  for (const entry of candidates) {
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    const resolved = resolve(trimmed);
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
+    dirs.push(resolved);
+  }
+  return dirs;
 }
 
 // Baselines are partitioned per bot (larkAppId): botmux can run one daemon
@@ -385,11 +430,21 @@ export function recordSessionUsage(args: RecordSessionUsageArgs): UsageLedgerRec
       inputTokenSemantics: 'uncached',
       recordedAt: now.toISOString(),
       ...(cur.nativeCheckpoint ? { nativeCheckpoint: cur.nativeCheckpoint } : {}),
+      ...(args.cliSessionId ? { cliSessionId: args.cliSessionId } : {}),
       epoch: prevEpoch,
       ...(models ? { models } : {}),
     };
 
     if (deltaInput < 0 || deltaOutput < 0 || deltaCacheRead < 0 || deltaCacheCreate < 0) {
+      // AtomCode native totals are monotonic within a session. A lower duplicate
+      // bucket is stale evidence, not /clear: retain the persisted cross-path
+      // high-water so deleting/reselecting it cannot bill the higher copy again.
+      // A regression at the SAME checkpoint or a native /new generation keeps
+      // the ordinary reset semantics.
+      if (args.cliId === 'atomcode' && prev?.nativeCheckpoint && cur.nativeCheckpoint
+        && prev.cliSessionId && args.cliSessionId && prev.cliSessionId === args.cliSessionId
+        && prev.nativeCheckpoint !== cur.nativeCheckpoint) return null;
+
       // Cumulative shrank (/clear, rotation): re-anchor, never write negatives.
       // The epoch bump keeps a later identical totals transition from reusing
       // a pre-reset recordId.
@@ -440,8 +495,32 @@ export function recordSessionUsage(args: RecordSessionUsageArgs): UsageLedgerRec
     }
 
     // 金额估算：显式 args.pricing 优先，否则问进程级 resolver（daemon 按
-    // bot 接线）。未定价模型 / 无 pricing → null（fail-closed，绝不猜价）。
-    const pricing = args.pricing ?? pricingResolver?.(args.larkAppId);
+    // bot 接线）。未定价模型 / 无 pricing / resolver 异常 → fail-closed 不丢账本。
+    let pricing = args.pricing;
+    if (pricing === undefined && pricingResolver) {
+      try {
+        pricing = pricingResolver(args.larkAppId);
+      } catch (err: any) {
+        logger.warn(`usage-ledger: pricing resolver failed: ${err?.message ?? err}`);
+      }
+    }
+    const recordModel = models ? (deltas?.length === 1 ? deltas[0].model : '') : cur.model;
+    // Provider 归属：显式 args.provider 优先，其次 args.usageProvider / 进程级
+    // providerResolver；未配置或 resolver 异常时留空（fail-closed，不丢账本）。
+    let providerConfig = args.usageProvider;
+    if (providerConfig === undefined && providerResolver) {
+      try {
+        providerConfig = providerResolver(args.larkAppId);
+      } catch (err: any) {
+        logger.warn(`usage-ledger: provider resolver failed: ${err?.message ?? err}`);
+      }
+    }
+    const providerAttribution = resolveRecordProviderAttribution({
+      explicitProvider: args.provider,
+      config: providerConfig,
+      model: recordModel,
+      deltas,
+    });
     // delta 口径计价：record 本身记的是区间增量，budget-tracker 逐条累加，
     // 用累计快照 cur 会随记录数线性虚增金额。
     const costCny = pricing
@@ -451,7 +530,7 @@ export function recordSessionUsage(args: RecordSessionUsageArgs): UsageLedgerRec
             outputTokens: deltaOutput,
             cacheReadTokens: deltaCacheRead,
             cacheCreateTokens: deltaCacheCreate,
-            model: models ? (deltas?.length === 1 ? deltas[0].model : '') : cur.model,
+            model: recordModel,
             ...(deltas ? { models: deltas } : {}),
           },
           pricing,
@@ -473,10 +552,16 @@ export function recordSessionUsage(args: RecordSessionUsageArgs): UsageLedgerRec
       ...(args.title ? { title: args.title } : {}),
       ...(args.workingDir ? { workingDir: args.workingDir } : {}),
       ...(args.callerOpenId ? { callerOpenId: args.callerOpenId } : {}),
-      model: models ? (deltas?.length === 1 ? deltas[0].model : '') : cur.model,
-      ...(deltas ? { models: deltas.map(delta => {
+      ...(providerAttribution.provider ? { provider: providerAttribution.provider } : {}),
+      model: recordModel,
+      ...(deltas ? { models: deltas.map((delta, index) => {
         const cost = estimateCostCny(delta, pricing);
-        return { ...delta, ...(cost !== null && Number.isFinite(cost) ? { costCny: cost } : {}) };
+        const partProvider = providerAttribution.modelProviders?.[index];
+        return {
+          ...delta,
+          ...(partProvider ? { provider: partProvider } : {}),
+          ...(cost !== null && Number.isFinite(cost) ? { costCny: cost } : {}),
+        };
       }) } : {}),
       ...(models ? { modelTotals: models } : {}),
       inputTokens: deltaInput,
@@ -538,6 +623,7 @@ export function anchorSessionUsage(args: RecordSessionUsageArgs): void {
       inputTokenSemantics: 'uncached',
       recordedAt: now.toISOString(),
       ...(args.usage.nativeCheckpoint ? { nativeCheckpoint: args.usage.nativeCheckpoint } : {}),
+      ...(args.cliSessionId ? { cliSessionId: args.cliSessionId } : {}),
       // Anchors start a new epoch: transitions after a re-anchor must never
       // collide with recordIds from before it.
       epoch: (prev?.epoch ?? 0) + 1,

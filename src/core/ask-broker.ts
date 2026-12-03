@@ -32,7 +32,8 @@ import { AskDispatchError, nativeGatewayExecutionEndedResult } from './ask-types
 import type { NativeGatewayAnswerAction } from './native-gateway-contract.js';
 import { supportsAskCustomInput, parseAskCustomFields } from './ask-custom-input.js';
 import { askChoiceProblem, splitAskTexts } from './ask-choice.js';
-import { isHookPermissionAsk } from './ask-hook/types.js';
+import { isHookPermissionAsk, PERMISSION_ALLOW_ALWAYS_KEY } from './ask-hook/types.js';
+import { allowsTaskOwnerAnswer, type AskOwnerBinding } from './ask-owner-answer.js';
 
 /** Origins for which restart-resume + durable handoff are enabled. Only a
  *  caller that has a reconnecting claimant after a daemon restart may persist:
@@ -189,6 +190,17 @@ let canTalkChecker:
   | ((larkAppId: string, chatId: string, openId: string, chatType?: 'group' | 'p2p', actor?: AskAnswerActor) => boolean)
   | null = null;
 
+let askOwnerResolver: ((ask: AskOwnerBinding) => string | undefined) | null = null;
+
+/** Host-only owner lookup. Re-evaluated on every answer, including after restore. */
+export function setAskOwnerResolver(resolver: (ask: AskOwnerBinding) => string | undefined): void {
+  askOwnerResolver = resolver;
+}
+
+function ownerAnswerer(ask: AskOwnerBinding): string | undefined {
+  return allowsTaskOwnerAnswer(ask) ? askOwnerResolver?.(ask) : undefined;
+}
+
 /** Wire the canTalk predicate. Called once during daemon bootstrap. */
 export function setCanTalkChecker(
   fn: (larkAppId: string, chatId: string, openId: string, chatType?: 'group' | 'p2p', actor?: AskAnswerActor) => boolean,
@@ -213,10 +225,11 @@ const TALK_AUTHORITY: AnswerAuthority = { kind: 'talk' };
 /** A click is authorized iff the clicker may `canTalk` to the bot in this chat.
  *  `botmux ask` is a talk-level interaction (answering the agent's question),
  *  so it follows the canTalk gate — not the stricter canOperate / allowedUsers.
- *  A native gateway answer skips canTalk (see AnswerAuthority) but never the
- *  responder lock. */
+ *  A native gateway answer skips canTalk (see AnswerAuthority), still enforces
+ *  the responder lock, and never uses the Lark task-owner exception. */
 function isAuthorizedToAnswer(ask: InternalPending, by: string, authority: AnswerAuthority): boolean {
-  if (ask.answererOpenId && ask.answererOpenId !== by) return false;
+  if (ask.answererOpenId && ask.answererOpenId !== by
+    && (authority.kind === 'native_gateway' || authority.actor?.botSender || ownerAnswerer(ask) !== by)) return false;
   if (authority.kind === 'native_gateway') return true;
   const actor = authority.actor;
   if (ask.deliveryTarget && (ask.deliveryTarget.openId !== by || actor?.botSender)) return false;
@@ -247,6 +260,13 @@ export function answerNativeGatewayAsk(input: {
   if (!isNativeGatewayResponder(input.by)) return 'unauthorized';
   const authority: AnswerAuthority = { kind: 'native_gateway' };
   const { askId, nonce, by } = input;
+  const target = pending.get(askId);
+  // Native gateways do not carry Lark bot-admin identity and do not persist
+  // bots.json autoApprovePermissionRequests; never let them toggle/submit allow_always.
+  if (target && isHookPermissionAsk(target)) {
+    if (input.action === 'toggle' && input.key === PERMISSION_ALLOW_ALWAYS_KEY) return 'unauthorized';
+    if (input.action === 'submit' && target.selections.get(0)?.has(PERMISSION_ALLOW_ALWAYS_KEY)) return 'unauthorized';
+  }
   if (input.action === 'toggle') {
     return toggleAskWith({ askId, nonce, by, questionIndex: input.questionIndex ?? -1, key: input.key ?? '' }, authority);
   }
@@ -351,6 +371,9 @@ function registerAskInternal(input: CreateAskInput, hostManaged: boolean, signal
   }
 
   const originKind = input.originKind ?? 'hook';
+  if (input.literalPrompt && (hostManaged || originKind !== 'explicit' || input.requestId !== undefined)) {
+    throw new Error('ask-broker: exact-intent confirmation cannot be resumed');
+  }
   if (input.timeoutMs === 0 && !(hostManaged && originKind === 'host_explicit' && input.requestId?.trim())) {
     throw new Error('ask-broker: no deadline requires a managed explicit Ask with a stable requestId');
   }
@@ -450,6 +473,7 @@ function registerAskInternal(input: CreateAskInput, hostManaged: boolean, signal
       answererOpenId: input.answererOpenId,
       mentionedOpenId: input.mentionedOpenId,
       deliveryTarget: input.deliveryTarget ? { ...input.deliveryTarget } : undefined,
+      literalPrompt: input.literalPrompt,
       questions: input.questions,
       replyCardTarget: input.replyCardTarget,
       ...(input.nativeGatewayOrigin ? { nativeGatewayOrigin: input.nativeGatewayOrigin } : {}),
@@ -527,6 +551,7 @@ function sameIdentity(ask: InternalPending, input: CreateAskInput): boolean {
     ask.rootMessageId === input.rootMessageId &&
     ask.originKind === (input.originKind ?? 'hook') &&
     (ask.timeoutMs === 0) === (input.timeoutMs === 0) &&
+    ask.literalPrompt === input.literalPrompt &&
     ask.answererOpenId === input.answererOpenId &&
     JSON.stringify(ask.deliveryTarget) === JSON.stringify(input.deliveryTarget) &&
     JSON.stringify(ask.nativeGatewayOrigin) === JSON.stringify(input.nativeGatewayOrigin) &&
@@ -1860,6 +1885,8 @@ function snapshot(ask: InternalPending): PendingAsk {
   } = ask;
   return {
     ...rest,
+    requestId: ask.requestId,
+    ownerAnswererOpenId: ownerAnswerer(ask),
     ...(ask.customAnswers ? { customAnswers: [...ask.customAnswers] } : {}),
     ...(ask.deliveryTarget ? { deliveryTarget: { ...ask.deliveryTarget } } : {}),
     ...(ask.terminalResult ? { result: ask.terminalResult } : {}),
@@ -2018,6 +2045,7 @@ export function _resetForTest(): void {
   pending.clear();
   dispatcher = null;
   canTalkChecker = null;
+  askOwnerResolver = null;
   explicitAskSessionChecker = null;
   nativeGatewayAskIsLive = null;
   nativeGatewayLivenessFailures.clear();

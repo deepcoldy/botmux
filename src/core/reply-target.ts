@@ -427,7 +427,12 @@ export function resolveSendTarget(opts: {
   return { mode: 'thread', rootMessageId: opts.rootMessageId };
 }
 
-let finalOutputOriginRecorder: ((ds: DaemonSession, turnId: string, context: FrozenSessionReplyContext) => void) | undefined;
+let finalOutputOriginRecorder: ((
+  ds: DaemonSession,
+  turnId: string,
+  context: FrozenSessionReplyContext,
+  opts?: { noAnswerRequired?: true },
+) => void) | undefined;
 const TURN_REPLY_CONTEXTS_MAX = 256;
 
 export function setFinalOutputOriginRecorder(recorder: typeof finalOutputOriginRecorder): void {
@@ -471,7 +476,7 @@ export function beginReplyTargetTurn(
   replyRootId: string | undefined,
   turnId: string,
   nowIso = new Date().toISOString(),
-  opts?: { quoteOnly?: boolean; substitute?: boolean; senderOpenId?: string; participants?: TurnParticipant[]; participantsIncomplete?: boolean; inThread?: boolean; foldedRootId?: string; sourceMessageId?: string; synthetic?: true; registerSharedTopic?: true; crossChatOrigin?: { sourceChatId: string; followedChatId: string; followedRootMessageId: string } },
+  opts?: { quoteOnly?: boolean; substitute?: boolean; senderOpenId?: string; participants?: TurnParticipant[]; participantsIncomplete?: boolean; inThread?: boolean; foldedRootId?: string; sourceMessageId?: string; synthetic?: true; registerSharedTopic?: true; noAnswerRequired?: true; crossChatOrigin?: { sourceChatId: string; followedChatId: string; followedRootMessageId: string } },
 ): void {
   if (isLarkChatId(replyRootId)) replyRootId = undefined;
   // #597: the frozen per-turn dispatch context — the authoritative reply target
@@ -520,7 +525,12 @@ export function beginReplyTargetTurn(
   };
   // The output owner records the authenticated origin before bounded UI
   // projections can prune it. Failure prevents admission, not a forged ACK.
-  finalOutputOriginRecorder?.(ds, turnId, exactContexts[turnId]);
+  finalOutputOriginRecorder?.(
+    ds,
+    turnId,
+    exactContexts[turnId],
+    opts?.noAnswerRequired ? { noAnswerRequired: true } : undefined,
+  );
   const overflow = Object.keys(exactContexts).length - TURN_REPLY_CONTEXTS_MAX;
   if (overflow > 0) {
     for (const staleTurnId of Object.keys(exactContexts).slice(0, overflow)) {

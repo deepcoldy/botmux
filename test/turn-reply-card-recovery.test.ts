@@ -1,5 +1,5 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { stat } from 'node:fs/promises';
@@ -10,6 +10,12 @@ import { updateMessage } from '../src/im/lark/client.js';
 import { TurnReplyCardStore, type TurnReplyCardTransport } from '../src/services/turn-reply-card.js';
 import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
 import { buildTurnReplyCard } from '../src/im/lark/turn-reply-card.js';
+import {
+  _resetForTest as resetAskBroker, registerHostAsk, restorePersistedAsks, setAskPersistStore,
+  setCanTalkChecker, setCardDispatcher, submitCustomReply,
+} from '../src/core/ask-broker.js';
+import { createAskPersistStore } from '../src/core/ask-persist-store.js';
+import type { CreateAskInput, PendingAsk } from '../src/core/ask-types.js';
 vi.mock('../src/config.js', () => ({ config: { session: { dataDir: '' } } }));
 vi.mock('../src/core/cost-calculator.js', () => ({ getSessionUsageSnapshot: vi.fn(() => ({ context: null, tokens: null })) }));
 vi.mock('../src/im/lark/card-handler.js', () => ({ resolveCardOperatorUnionId: vi.fn() }));
@@ -33,6 +39,7 @@ async function drain<T>(p: Promise<T>): Promise<T> {
 describe('reply-card recovery under partial writes and overlapping writers', () => {
  let dir: string; let store: TurnReplyCardStore; let io: TurnReplyCardTransport;
  let remote: string; let patches: number; let bot: any;
+ let askCard: PendingAsk; let askWaiting: ReturnType<typeof registerHostAsk>; let askInput: CreateAskInput;
  beforeEach(async () => {
   vi.useFakeTimers({toFake:['Date','setTimeout','clearTimeout']}); vi.setSystemTime(1_000_000);
   dir=mkdtempSync('/tmp/botmux-card-probe-state-'); config.session.dataDir=dir;
@@ -45,12 +52,78 @@ describe('reply-card recovery under partial writes and overlapping writers', () 
     patch:async (_id,card)=>{patches++;remote=card}};
   await store.prepare(key,input); await store.update(key,{kind:'start'},io);
  });
- afterEach(()=>{vi.restoreAllMocks();vi.useRealTimers();rmSync(dir,{recursive:true,force:true})});
+ afterEach(()=>{resetAskBroker();vi.restoreAllMocks();vi.useRealTimers();rmSync(dir,{recursive:true,force:true})});
+ function wireAskBroker() {
+  setCanTalkChecker(()=>true);
+  setCardDispatcher({send:async ask=>{askCard=ask;return {messageId:'om_ask'}}});
+  setAskPersistStore(createAskPersistStore(join(dir,'ask-store')));
+ }
+ async function startInlineAsk() {
+  wireAskBroker();
+  askInput={larkAppId:key.larkAppId,sessionId:key.sessionId,chatId:input.chatId,rootMessageId:input.rootId,
+   originKind:'host_explicit',requestId:'sweep-recovery',timeoutMs:60_000,answererOpenId:'ou_collaborator',
+   questions:[{prompt:'Sweep recovery question',multiSelect:false,options:[{key:'yes',label:'Yes'},{key:'no',label:'No'}]}]};
+  askWaiting=registerHostAsk(askInput);
+  await vi.advanceTimersByTimeAsync(0);
+  await store.update(key,{kind:'ask',entry:{ask:askCard}},io);
+ }
+ async function answerInlineAskAndRestore() {
+  expect(submitCustomReply({askId:askCard.askId,by:'ou_collaborator',text:'sweep accepted answer'})).toBe('accepted');
+  await expect(askWaiting).resolves.toMatchObject({kind:'answered'});
+  resetAskBroker();wireAskBroker();
+  expect(restorePersistedAsks(Date.now(),key.larkAppId)).toBe(1);
+ }
  async function pending() {
   const real=io.patch; io.patch=async()=>{throw Error('PATCH unavailable')};
   await expect(store.update(key,{kind:'terminal',phase:'completed',durationMs:1234},io)).rejects.toThrow('PATCH unavailable');
   io.patch=real; vi.setSystemTime(2_000_000);
  }
+ it('reconciles a durable answered Ask through the production recovery sweep',async()=>{
+  await startInlineAsk();await answerInlineAskAndRestore();
+  await sweepInterruptedReplyCards(key.larkAppId);
+  const entry=store.read(key)?.asks?.[0];
+  expect(entry?.result).toMatchObject({kind:'answered',comment:'sweep accepted answer'});
+  expect(entry?.ask).not.toHaveProperty('ownerAnswererOpenId');
+  expect(remote).toContain('sweep accepted answer');
+ });
+ it('recovers a clean completed provisional invalidation without changing the terminal phase',async()=>{
+  await startInlineAsk();
+  await store.update(key,{kind:'terminal',phase:'completed',orphanAskIds:[askCard.askId]},io);
+  const clean=store.read(key)!;
+  expect(clean.phase).toBe('completed');expect(clean.pendingPatch).toBeUndefined();expect(clean.publishPending).toBeUndefined();
+  await answerInlineAskAndRestore();
+  await sweepInterruptedReplyCards(key.larkAppId);
+  const record=store.read(key)!;
+  expect(record.phase).toBe('completed');
+  expect(record.asks?.[0]?.result).toMatchObject({kind:'answered',comment:'sweep accepted answer'});
+  expect(record.asks?.[0]?.runtimeInvalidated).toBeUndefined();
+  expect(remote).toContain('sweep accepted answer');
+ });
+ it('keeps a clean terminal provisional result recoverable after a transient live-restore miss',async()=>{
+  await startInlineAsk();
+  await store.update(key,{kind:'terminal',phase:'completed',orphanAskIds:[askCard.askId]},io);
+  expect(submitCustomReply({askId:askCard.askId,by:'ou_collaborator',text:'sweep accepted answer'})).toBe('accepted');
+  await expect(askWaiting).resolves.toMatchObject({kind:'answered'});
+  resetAskBroker();wireAskBroker();
+  await sweepInterruptedReplyCards(key.larkAppId);
+  expect(store.read(key)?.asks?.[0]).toMatchObject({result:{kind:'invalidated'},runtimeInvalidated:true});
+  resetAskBroker();wireAskBroker();
+  expect(restorePersistedAsks(Date.now(),key.larkAppId)).toBe(1);
+  await sweepInterruptedReplyCards(key.larkAppId);
+  const record=store.read(key)!;
+  expect(record.phase).toBe('completed');
+  expect(record.asks?.[0]?.result).toMatchObject({kind:'answered',comment:'sweep accepted answer'});
+  expect(record.asks?.[0]?.runtimeInvalidated).toBeUndefined();
+  expect(remote).toContain('sweep accepted answer');
+ });
+ it('treats a nonce-mismatched live Ask as orphaned without adopting its answer',async()=>{
+  await startInlineAsk();await answerInlineAskAndRestore();
+  const file=join(store.directory,`${store.id(key)}.json`);
+  const disk=JSON.parse(readFileSync(file,'utf8'));disk.asks[0].ask.nonce='stale-nonce';writeFileSync(file,JSON.stringify(disk));
+  await sweepInterruptedReplyCards(key.larkAppId);
+  expect(store.read(key)?.asks?.[0]?.result).toMatchObject({kind:'invalidated'});
+  expect(remote).not.toContain('sweep accepted answer');
+ });
  it('settles an old disconnected reply while preserving the successor display owner',async()=>{
   await store.update(key,{kind:'terminal',phase:'ambiguous',disconnected:true},io);
   await store.update(key,{kind:'final',text:'RECOVERY_OK',source:'explicit',card:JSON.stringify({schema:'2.0',body:{elements:[{tag:'markdown',content:'RECOVERY_OK'}]}})},io);
@@ -78,6 +151,47 @@ describe('reply-card recovery under partial writes and overlapping writers', () 
     outputDisposition:'nothing_to_send'},async()=>{throw Error('must patch existing card')},()=>true));
   expect(store.read(key)?.silentTurn).toBeUndefined();
   expect(remote).not.toContain('silent_superseded');
+ });
+ it('maps superseded ambiguous terminals to superseded phase on unified cards without interruption copy',async()=>{
+  const ds:any={larkAppId:key.larkAppId,chatId:input.chatId,chatType:'group',rootMessageId:input.rootId,
+    session:{sessionId:key.sessionId,status:'active',rootMessageId:input.rootId}};
+  await drain(settleTurnReplyCardTerminal(ds,{turnId:key.turnId,status:'ambiguous',
+    errorCode:'antigravity_turn_superseded',durationMs:120,unprocessedQueuedCount:2},
+    async()=>{throw Error('must patch existing card')},()=>true));
+  expect(store.read(key)).toMatchObject({phase:'superseded',durationMs:120});
+  expect(store.read(key)?.unprocessedQueuedCount).toBeUndefined();
+  const elementIds=(JSON.parse(remote).body?.elements??[]).map((el:any)=>el.element_id);
+  expect(elementIds).toContain('botmux_turn_status');
+  expect(elementIds).not.toContain('botmux_turn_progress_0');
+  expect(elementIds).not.toContain('botmux_turn_queued_failed_notice');
+ });
+ it('silently retires an unshown unified card for a superseded ambiguous terminal without posting',async()=>{
+  const unshownKey={...key,turnId:'om_unshown_superseded'};
+  await store.prepare(unshownKey,{mode:'unified',chatId:input.chatId,rootId:input.rootId});
+  const ds:any={larkAppId:key.larkAppId,chatId:input.chatId,chatType:'group',rootMessageId:input.rootId,
+    session:{sessionId:key.sessionId,status:'active',rootMessageId:input.rootId}};
+  let sent=0;
+  await drain(settleTurnReplyCardTerminal(ds,{turnId:unshownKey.turnId,status:'ambiguous',
+    errorCode:'antigravity_turn_superseded',durationMs:50},async()=>{sent++;return 'om_unexpected';},()=>true));
+  expect(sent).toBe(0);
+  expect(store.read(unshownKey)).toMatchObject({phase:'superseded'});
+  expect(store.read(unshownKey)?.messageId).toBeUndefined();
+ });
+ it('keeps genuine ambiguous interruptions and failed terminals visible on unified cards',async()=>{
+  const ds:any={larkAppId:key.larkAppId,chatId:input.chatId,chatType:'group',rootMessageId:input.rootId,
+    session:{sessionId:key.sessionId,status:'active',rootMessageId:input.rootId}};
+  await drain(settleTurnReplyCardTerminal(ds,{turnId:key.turnId,status:'ambiguous',
+    errorCode:'antigravity_interrupted',durationMs:90},async()=>{throw Error('must patch existing card')},()=>true));
+  expect(store.read(key)).toMatchObject({phase:'ambiguous'});
+  const elementIds=(JSON.parse(remote).body?.elements??[]).map((el:any)=>el.element_id);
+  expect(elementIds).toContain('botmux_turn_status');
+  expect(elementIds).toContain('botmux_turn_progress_0');
+  const failedKey={...key,turnId:'om_failed_superseded_code'};
+  await store.prepare(failedKey,{mode:'unified',chatId:input.chatId,rootId:input.rootId});
+  await store.update(failedKey,{kind:'start'},io);
+  await drain(settleTurnReplyCardTerminal(ds,{turnId:failedKey.turnId,status:'failed',
+    errorCode:'antigravity_turn_superseded',durationMs:95},async()=>{throw Error('must patch existing card')},()=>true));
+  expect(store.read(failedKey)).toMatchObject({phase:'failed'});
  });
  it('sweep re-renders a settled card when externalFinal is marked after the terminal',async()=>{
   await store.update(key,{kind:'terminal',phase:'completed',silent:true,durationMs:123},io);

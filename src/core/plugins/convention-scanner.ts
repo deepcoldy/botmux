@@ -11,11 +11,13 @@ import type {
   PluginCardActionsContribution,
   PluginCommandEntry,
   PluginCommandsContribution,
+  PluginImUserBridgeContribution,
   PluginMcpServer,
   PluginServiceMode,
   PluginWebhooksContribution,
   ScannedPluginContributions,
 } from './types.js';
+import { parsePluginImUserBridgeContribution } from './im-user-bridge/protocol.js';
 import {
   assertWebhookRoutesAvoidReservedEndpoints,
   collectReservedPluginCallbackEndpoints,
@@ -26,6 +28,8 @@ import {
   PROTECTED_MCP_SECRET_FD_ENV,
 } from '../protected-mcp-capabilities.js';
 import { normalizeProtectedHttpEgressPolicy } from '../protected-http-egress.js';
+import { scanPluginBytedcliOperationPresets } from './bytedcli-operation-presets.js';
+import { parsePluginSubstituteIntentContribution } from './substitute-intent/protocol.js';
 
 function isFile(path: string): boolean {
   try {
@@ -355,7 +359,18 @@ const scanWebhooks = (
   return parsePluginWebhooksContribution(JSON.parse(readFileSync(join(runtimeDir, rel), 'utf-8')));
 };
 
+const scanImUserBridge = (
+  runtimeDir: string,
+  service: ScannedPluginContributions['service'],
+): PluginImUserBridgeContribution | undefined => {
+  const rel = 'im-user-bridge/index.json';
+  if (!isFile(join(runtimeDir, rel))) return undefined;
+  if (!service) throw new Error('plugin_im_user_bridge_service_required');
+  return parsePluginImUserBridgeContribution(JSON.parse(readFileSync(join(runtimeDir, rel), 'utf-8')));
+};
+
 export function scanPluginContributions(runtimeDir: string, manifest: BotmuxPluginManifest): ScannedPluginContributions | undefined {
+  const bytedcliOperationPresets = scanPluginBytedcliOperationPresets(runtimeDir);
   const skills = scanSkills(runtimeDir, manifest.id);
   const mcp = scanMcp(runtimeDir, manifest.id);
   const dashboard = scanDashboard(runtimeDir, manifest.id);
@@ -363,11 +378,18 @@ export function scanPluginContributions(runtimeDir: string, manifest: BotmuxPlug
   const service = scanService(runtimeDir, manifest.service?.mode);
   const cardActions = scanCardActions(runtimeDir, service);
   const commands = scanCommands(runtimeDir, service);
+  const substituteIntentPath = join(runtimeDir, 'substitute-intent', 'index.json');
+  const hasSubstituteIntent = isFile(substituteIntentPath);
+  if (hasSubstituteIntent && !service) throw new Error('plugin_substitute_intent_service_required');
+  const substituteIntent = hasSubstituteIntent
+    ? parsePluginSubstituteIntentContribution(JSON.parse(readFileSync(substituteIntentPath, 'utf-8')))
+    : undefined;
   const webhooks = scanWebhooks(runtimeDir, service);
+  const imUserBridge = scanImUserBridge(runtimeDir, service);
   if (webhooks) {
     assertWebhookRoutesAvoidReservedEndpoints(
       webhooks,
-      collectReservedPluginCallbackEndpoints({ cardActions, commands }),
+      collectReservedPluginCallbackEndpoints({ cardActions, commands, imUserBridge, substituteIntent }),
     );
   }
   const prerequisiteEntry = 'prerequisites/index.mjs';
@@ -375,6 +397,7 @@ export function scanPluginContributions(runtimeDir: string, manifest: BotmuxPlug
     throw new Error('plugin_prerequisites_entry_not_found');
   }
   const contributions: ScannedPluginContributions = {
+    ...(bytedcliOperationPresets ? { bytedcliOperationPresets } : {}),
     ...(skills ? { skills } : {}),
     ...(mcp ? { mcp } : {}),
     ...(dashboard ? { dashboard } : {}),
@@ -384,7 +407,9 @@ export function scanPluginContributions(runtimeDir: string, manifest: BotmuxPlug
   };
   if (cardActions) contributions.cardActions = cardActions;
   if (commands) contributions.commands = commands;
+  if (substituteIntent) contributions.substituteIntent = substituteIntent;
   if (webhooks) contributions.webhooks = webhooks;
+  if (imUserBridge) contributions.imUserBridge = imUserBridge;
   return Object.keys(contributions).length > 0 ? contributions : undefined;
 }
 
