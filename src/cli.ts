@@ -18665,8 +18665,11 @@ async function cmdDispatchTree(rest: string[]): Promise<void> {
     if (!valueFlags.has(flag)) {
       dispatchTreeFail(wantsJson, 2, 'unknown_option', `未知参数: ${token}。用法见 botmux dispatch tree --help`);
     }
-    const value = eq >= 0 ? token.slice(eq + 1) : rest[++i];
-    if (value === undefined || value === '' || value.startsWith('--')) {
+    const inlineValue = eq >= 0;
+    const value = inlineValue ? token.slice(eq + 1) : rest[++i];
+    // Only the separated form can mistake the next flag for a value. An
+    // inline `--task-id=--release-1` is unambiguous and must keep its value.
+    if (value === undefined || value === '' || (!inlineValue && value.startsWith('--'))) {
       dispatchTreeFail(wantsJson, 2, 'missing_value', `${flag} 需要一个值。`);
     }
     flags.set(flag, value);
@@ -18691,7 +18694,13 @@ async function cmdDispatchTree(rest: string[]): Promise<void> {
     dispatchTreeFail(wantsJson, 1, 'session_unresolved', '无法推断 session-id。请在 Lark 话题内的 CLI 会话中运行，或传 --session-id <id>。');
   }
   const originClaim = freezeDispatchOriginClaim(sid);
-  const resolved = await resolveSessionById(sid, { dataDir: resolveDataDir() });
+  // Session resolution may throw (e.g. a SQLite store exists but the runtime
+  // has no engine). `--json` must still keep the one-JSON-object stderr
+  // contract; text mode keeps the original error and stack.
+  const resolved = await resolveSessionById(sid, { dataDir: resolveDataDir() }).catch((error: unknown) => {
+    if (!wantsJson) throw error;
+    dispatchTreeFail(true, 1, 'session_resolution_failed', error instanceof Error ? error.message : String(error));
+  });
   if (!resolved.ok) dispatchTreeFail(wantsJson, 1, 'session_not_found', resolved.message);
   const s = resolved.session as unknown as SessionData;
   if (!s.larkAppId) dispatchTreeFail(wantsJson, 1, 'session_missing_lark_app_id', `session ${sid} 缺少 larkAppId`);
@@ -23246,7 +23255,12 @@ if (process.env.BOTMUX_SESSION_ID && !command?.startsWith('__')
     const riffStdin = makeRiffStdinReader(cachedStdin, readStdin);
     if (await maybeRunRiffHostTool(process.argv.slice(2), riffStdin)) process.exit(process.exitCode ?? 0);
   } catch (error) {
-    console.error(`botmux Riff host: ${error instanceof Error ? error.message : String(error)}`);
+    const message = error instanceof Error ? error.message : String(error);
+    if (isDispatchTreeJsonInvocation(command, process.argv.slice(3))) {
+      const errorCode = /^(riff_host_[a-z0-9_]+)/.exec(message)?.[1] ?? 'riff_host_unavailable';
+      dispatchTreeFail(true, 1, errorCode, `botmux Riff host: ${message}`);
+    }
+    console.error(`botmux Riff host: ${message}`);
     process.exit(1);
   }
 }
@@ -23602,10 +23616,13 @@ if (process.env.BOTMUX_WORKFLOW === '1') {
         : rootDenied
           ? 'This root command is not in the workflow read-only allowlist; chat-facing effects belong in a hostExecutor activity.'
           : 'Chat-facing or schedule-mutating effects belong in a hostExecutor activity, not a subagent.';
-    console.error(
+    const refusal =
       `botmux ${command}${sub ? ` ${sub}` : ''} refused inside workflow ` +
-      `subagent (run=${runId} node=${nodeId}).  ${guidance}`,
-    );
+      `subagent (run=${runId} node=${nodeId}).  ${guidance}`;
+    if (isDispatchTreeJsonInvocation(command, process.argv.slice(3))) {
+      dispatchTreeFail(true, 2, 'workflow_denied', refusal);
+    }
+    console.error(refusal);
     process.exit(2);
   }
 }

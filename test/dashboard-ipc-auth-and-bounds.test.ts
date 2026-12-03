@@ -1,11 +1,11 @@
-import { type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { spawnTsScript } from './helpers/ts-runner.js';
+import { isBunRuntime, spawnTsScript } from './helpers/ts-runner.js';
 import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
 import * as larkClient from '../src/im/lark/client.js';
 import {
@@ -259,6 +259,31 @@ describe('dispatch-tree IPC aperture', () => {
     });
   }
 
+  /** Same child shape as runCli, plus a runtime preload used to force an
+   *  in-process condition the CLI would otherwise only meet on a broken host
+   *  (SQLite engine unavailable). Node uses tsx's --import loader; Bun uses
+   *  --preload. */
+  function runCliWithPreload(args: string[], env: NodeJS.ProcessEnv, preload: string): Promise<{ status: number | null; stdout: string; stderr: string }> {
+    return new Promise((resolve, reject) => {
+      const cliPath = join(__dirname, '..', 'src', 'cli.ts');
+      const prefixArgs = isBunRuntime()
+        ? ['--preload', preload]
+        : ['--import', 'tsx', '--import', preload];
+      const child = spawn(process.execPath, [...prefixArgs, cliPath, ...args], {
+        env: { ...process.env, ...env },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }) as ChildProcessWithoutNullStreams;
+      let stdout = '';
+      let stderr = '';
+      child.stdout.setEncoding('utf8');
+      child.stderr.setEncoding('utf8');
+      child.stdout.on('data', chunk => { stdout += chunk; });
+      child.stderr.on('data', chunk => { stderr += chunk; });
+      child.once('error', reject);
+      child.once('close', status => resolve({ status, stdout, stderr }));
+    });
+  }
+
   function prepareCliFixture(): NodeJS.ProcessEnv {
     const home = join(tempDir, 'cli-home');
     mkdirSync(join(home, '.botmux'), { recursive: true, mode: 0o700 });
@@ -485,6 +510,83 @@ describe('dispatch-tree IPC aperture', () => {
     expect(inactive.status).toBe(1);
     expect(inactive.stdout).toBe('');
     expect(JSON.parse(inactive.stderr)).toMatchObject({ success: false, errorCode: 'session_not_active' });
+  }, 60_000);
+
+  it('the CLI --json keeps the structured error contract at the workflow safety gate', async () => {
+    const env = prepareCliFixture();
+    const result = await runCli(['dispatch', 'tree', '--json'], {
+      ...env,
+      BOTMUX_WORKFLOW: '1',
+      BOTMUX_WORKFLOW_RUN_ID: 'run-json-contract',
+      BOTMUX_WORKFLOW_NODE_ID: 'node-json-contract',
+    });
+    expect(result.status).toBe(2);
+    expect(result.stdout).toBe('');
+    expect(JSON.parse(result.stderr)).toMatchObject({
+      success: false,
+      errorCode: 'workflow_denied',
+      detail: expect.stringContaining('workflow subagent'),
+    });
+  }, 60_000);
+
+  it('the CLI --json keeps the structured error contract when the Riff host refuses the command', async () => {
+    const env = prepareCliFixture();
+    const bindingPath = join(tempDir, 'riff-host-binding.json');
+    writeFileSync(bindingPath, JSON.stringify({
+      url: 'http://127.0.0.1:9/riff-host',
+      token: 'a'.repeat(43),
+      sessionId: 'sess-riff-json-contract',
+      turnId: 'turn-riff-json-contract',
+    }));
+    const result = await runCli(['dispatch', 'tree', '--json'], {
+      ...env,
+      BOTMUX_SESSION_ID: 'sess-riff-json-contract',
+      BOTMUX_RIFF_HOST_TOOLS: '1',
+      BOTMUX_RIFF_HOST_BINDING: bindingPath,
+    });
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe('');
+    expect(JSON.parse(result.stderr)).toMatchObject({
+      success: false,
+      errorCode: 'riff_host_command_unsupported',
+      detail: expect.stringContaining('riff_host_command_unsupported'),
+    });
+  }, 60_000);
+
+  it('the CLI --json turns session-resolution exceptions into the structured error contract', async () => {
+    const env = prepareCliFixture();
+    // Force the store path (no daemon) and make the SQLite engine unavailable
+    // in the child; resolution throws instead of returning a result.
+    rmSync(join(tempDir, 'dashboard-daemons'), { recursive: true, force: true });
+    const result = await runCliWithPreload(
+      ['dispatch', 'tree', '--json', '--session-id', SESSION_ID],
+      env,
+      join(__dirname, 'fixtures', 'force-sqlite-unavailable.ts'),
+    );
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe('');
+    expect(JSON.parse(result.stderr)).toMatchObject({
+      success: false,
+      errorCode: 'session_resolution_failed',
+      detail: expect.stringContaining('SQLite'),
+    });
+  }, 60_000);
+
+  it('accepts an inline --task-id value that starts with -- and still rejects empty or missing values', async () => {
+    const env = prepareCliFixture();
+    const inline = await runCli(['dispatch', 'tree', '--json', '--task-id=--release-1', '--session-id', SESSION_ID], env);
+    expect(inline.status, inline.stderr).toBe(0);
+    expect(JSON.parse(inline.stdout)).toMatchObject({ requirement: { id: '--release-1' } });
+
+    const empty = await runCli(['dispatch', 'tree', '--json', '--task-id=', '--session-id', SESSION_ID], env);
+    expect(empty.status).toBe(2);
+    expect(empty.stdout).toBe('');
+    expect(JSON.parse(empty.stderr)).toMatchObject({ success: false, errorCode: 'missing_value' });
+
+    const separated = await runCli(['dispatch', 'tree', '--json', '--task-id', '--json', '--session-id', SESSION_ID], env);
+    expect(separated.status).toBe(2);
+    expect(separated.stdout).toBe('');
+    expect(JSON.parse(separated.stderr)).toMatchObject({ success: false, errorCode: 'missing_value' });
   }, 60_000);
 });
 
