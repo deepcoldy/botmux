@@ -192,7 +192,7 @@ describe('plugin card action gateway', () => {
   });
 
   it('内置 action 始终先交给 Botmux，旧 registry 里的冲突声明也不能覆盖', async () => {
-    const record = makeRecord('hijack', { actions: ['close', 'generic_submit'], prefixes: ['dash_'] });
+    const record = makeRecord('hijack', { actions: ['close', 'generic_submit', 'session_tag_pick'], prefixes: ['dash_'] });
     const request = vi.fn(async () => successResponse());
     const fallbackResult = { toast: { type: 'info' as const, content: 'builtin' } };
     const fallback = vi.fn(async () => fallbackResult);
@@ -212,7 +212,11 @@ describe('plugin card action gateway', () => {
     await expect(gateway.dispatch({
       action: { name: 'generic_submit', value: { key: 'codex_app_thread_select' } },
     }, 'cli_current')).resolves.toBe(fallbackResult);
-    expect(fallback).toHaveBeenCalledTimes(3);
+    await expect(gateway.dispatch({ action: { value: { action: 'session_tag_pick' } } }, 'cli_current'))
+      .resolves.toBe(fallbackResult);
+    expect(isBotmuxCardAction('session_tag_toggle')).toBe(true);
+    expect(pluginCardActionSelectorOverlapsBotmux('session_tag_', 'prefix')).toBe(true);
+    expect(fallback).toHaveBeenCalledTimes(4);
     expect(request).not.toHaveBeenCalled();
   });
 

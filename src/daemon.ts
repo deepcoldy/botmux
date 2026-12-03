@@ -230,6 +230,7 @@ import { renameBotOnOpenPlatform, changeBotAvatarOnOpenPlatform, readBotDescript
 import { createSerializedBotRenamer, persistRenamedBotName } from './services/bot-name-sync.js';
 import { migrateSandboxConfigAtStartup } from './services/sandbox-migration.js';
 import * as sessionStore from './services/session-store.js';
+import { resubmitPendingSessionTagsAfterRestore } from './services/session-tag.js';
 import { coordinationModeIsPrimary, initializeDurableCoordinationRuntime, type DurableCoordinationMode } from './services/durable-coordination-runtime.js';
 import { effortTaskFingerprint } from './services/codex-effort-task-state.js';
 import { closeLinkRefRuntime, initializeLinkRefRuntime } from './services/link-ref-runtime.js';
@@ -1677,6 +1678,16 @@ async function restoreSessionsAndScheduleStartupRecovery(opts: {
       if (ds.larkAppId !== opts.larkAppId || !ds.session.crossPrincipalInterruptions?.length) continue;
       void driveCrossPrincipalInterruptions(ds);
     }
+    resubmitPendingSessionTagsAfterRestore(activeSessions, opts.larkAppId, {
+      // Keep the resubmit payload on the same live directory the options
+      // command saw, including bot-default / $HOME fallbacks.
+      workingDir: session => {
+        for (const ds of activeSessions.values()) {
+          if (ds.session.sessionId === session.sessionId) return getSessionWorkingDir(ds);
+        }
+        return session.workingDir ?? '';
+      },
+    });
   });
   return quarantineNotices;
 }
