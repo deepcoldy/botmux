@@ -1045,7 +1045,7 @@ function buildExistingSessionContent(
 }
 
 function stageTriggerReadModel(ds: DaemonSession, req: TriggerRequest, turnId: string, owner?: ResolvedSender, rootMessageId?: string): void {
-  if (ds.session.status === 'closed') return;
+  if (ds.session.status === 'closed' || isDutyTurn(turnId)) return;
   try {
     stageSessionTurnInbound(config.session.dataDir, ds.session.sessionId, turnId, {
       via: req.actor === 'owner' ? 'owner_actor' : 'trigger',

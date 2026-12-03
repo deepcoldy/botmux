@@ -10501,6 +10501,13 @@ function crossPrincipalIsolationOn(): boolean {
   return isCrossPrincipalInterruptionEnabled();
 }
 
+function privateTurnBlocksSuccessor(turnId?: string): boolean {
+  // Text CLIs can absorb a successor before the private final is attributed.
+  // Codex App controls steering in its native runner.
+  const activeTurnId = activeTurnAuthority.identity().turnId;
+  return activeTurnId !== turnId && isDutyTurn(activeTurnId) && !isCodexAppCliId(lastInitConfig?.cliId);
+}
+
 function activeTurnBlocks(input: {
   turnId?: string;
   queueAfterActiveTurn?: true;
@@ -10508,10 +10515,7 @@ function activeTurnBlocks(input: {
   trustedCaller?: TrustedCaller;
   trustedController?: TrustedCaller;
 }): boolean {
-  // Text CLIs can otherwise absorb the next input before the private final
-  // is attributed. Codex App controls steering in its native runner instead.
-  const activeTurnId = activeTurnAuthority.identity().turnId;
-  if (activeTurnId !== input.turnId && isDutyTurn(activeTurnId) && !isCodexAppCliId(lastInitConfig?.cliId)) return true;
+  if (privateTurnBlocksSuccessor(input.turnId)) return true;
   // Group FIFO is independent of the experimental cross-principal question gate.
   if (!input.queueAfterActiveTurn && !crossPrincipalIsolationOn()) return false;
   return activeTurnAuthority.blocks(turnAuthorityIdentity(input));
@@ -55600,17 +55604,18 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         trustedController: msg.trustedController,
       });
       const activeTurnSnapshotForMessage = activeTurnAuthority.snapshot();
+      const queueAfterActiveTurn = msg.queueAfterActiveTurn === true || privateTurnBlocksSuccessor(msg.turnId);
       const promotedActivationDecision = typeof decidePromotedActivationMessageHandling === 'function'
         ? decidePromotedActivationMessageHandling({
             hasQueuedActivationToken: !!msg.queuedActivationToken,
-            explicitQueueAfterActiveTurn: msg.queueAfterActiveTurn === true,
+            explicitQueueAfterActiveTurn: queueAfterActiveTurn,
             reattachOpenTurnGate: typeof reattachOpenTurnGate === 'boolean' && reattachOpenTurnGate,
             remoteRunnerRecoveredTurnInFlight: typeof remoteRunnerRecoveredTurnInFlight === 'boolean' && remoteRunnerRecoveredTurnInFlight,
             activeTurnBlocks: messageActiveTurnBlocked,
             activeTurnStartedOnDifferentTurn: activeTurnSnapshotForMessage?.started === true
               && activeTurnSnapshotForMessage.turnId !== msg.turnId,
           })
-        : { queueAfterActiveTurn: msg.queueAfterActiveTurn === true, reason: 'none' as const };
+        : { queueAfterActiveTurn, reason: 'none' as const };
       const effectiveQueueAfterActiveTurn = promotedActivationDecision.queueAfterActiveTurn;
       if (!effectiveQueueAfterActiveTurn && messageActiveTurnBlocked) {
         if (ordinaryImTurnId) {

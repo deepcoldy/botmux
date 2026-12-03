@@ -1,3 +1,4 @@
+import { hasDutyPublishPermission, isDutyTurn } from '../../src/utils/duty-turn.js';
 import { PurgeContinuationLease } from '../../src/services/image-purge-recovery.js';
 import { parseTestMsEnv } from '../../src/utils/timing.js';
 import { captureTraexPromptCheckpoint, inspectTraexFailedPrompt, withTraexFailedPrompt } from '../../src/services/traex-prompt-checkpoint.js';
@@ -540,6 +541,12 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (keepaliveDefault !== undefined) return keepaliveDefault;
     if (key === 'stripTrailingBridgeSentinelLine') return stripTrailingBridgeSentinelLine;
     if (key === 'isFinalBridgeSendMarker') return isFinalBridgeSendMarker;
+    if (key === 'isDutyTurn') return isDutyTurn;
+    if (key === 'hasDutyPublishPermission') return hasDutyPublishPermission;
+    if (key === 'privateTurnBlocksSuccessor') {
+      if (!dependencies.has(key)) dependencies.set(key, loadWorkerFunction(key, scope));
+      return dependencies.get(key);
+    }
     if (key === 'finalBridgeSendMarkerCoversOwnThread') return finalBridgeSendMarkerCoversOwnThread;
     if (key === 'isStructuredNoticeProtocolMessage') return isStructuredNoticeProtocolMessage;
     if (key === 'decideFirstPromptTimeoutProgramStatus') return decideFirstPromptTimeoutProgramStatus;

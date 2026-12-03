@@ -135,7 +135,13 @@ import {
 import { supportsPrivateGuidance } from '../../utils/duty-turn.js';
 import { AssistantComposer, useAssistantNotes, usePrivateHistory } from './session-history/AssistantComposer.js';
 
-type SessionRow = Record<string, any> & { sessionId: string; status: string };
+type SessionRow = Record<string, any> & {
+  sessionId: string;
+  status: string;
+  cliId?: string;
+  chatType?: string;
+  chatId?: string;
+};
 
 type FiltersState = SessionRowFilters;
 

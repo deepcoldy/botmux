@@ -38,4 +38,3 @@ export function computeCodexAppSteerable(facts: {
     && !facts.vcMeetingImTurnOrigin
     && !facts.crossChatFollowUp;
 }
-
