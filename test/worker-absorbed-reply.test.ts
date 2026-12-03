@@ -388,6 +388,43 @@ describe('worker: Claude transcript HTTP terminal without a captured answer', ()
     expect(terms.get('trg_B')).toMatchObject({ disposition: 'boundary_unobserved' });
     expect(h.finals()).toEqual([]);
   });
+
+  // R4 blocker (review 6167523101): when the merged execution ends on the
+  // host's bare BOTMUX_NOTHING_TO_SEND sentinel, the host settles
+  // completed-empty (nothing_to_send) but the folded member must inherit the
+  // same legitimate silence instead of falling through to boundary_unobserved
+  // (which would fail its independent Async/Wait sink).
+  it('propagates the host bare nothing-to-send silence to a folded HTTP member', () => {
+    const h = harness({ ...foldedHttp, members: [{ id: 'trg_B', prompt: PROMPT_B }] });
+    h.live([
+      user('uA', PROMPT_A), tool('t0'), result('r0'),
+      fold('qB', PROMPT_B),
+      text('a-silent', gateModule.BRIDGE_NOTHING_TO_SEND_SENTINEL, 'end_turn'),
+      duration('end'),
+    ]);
+    h.emit();
+    const terms = terminalByTurn(h);
+    expect(terms.get('trg_host')).toEqual({ turnId: 'trg_host', status: 'completed', disposition: 'nothing_to_send' });
+    expect(terms.get('trg_B')).toEqual({ turnId: 'trg_B', status: 'completed', disposition: 'nothing_to_send' });
+    expect(h.finals()).toEqual([]);
+  });
+
+  it('propagates silence to every folded HTTP member with the fold before the sentinel', () => {
+    const h = harness({
+      ...foldedHttp,
+      members: [{ id: 'trg_B', prompt: PROMPT_B }, { id: 'trg_C', prompt: PROMPT_C }],
+    });
+    h.live([
+      user('uA', PROMPT_A), tool('t0'), result('r0'),
+      fold('qB', PROMPT_B), fold('qC', PROMPT_C),
+      text('a-silent', gateModule.BRIDGE_NOTHING_TO_SEND_SENTINEL, 'end_turn'),
+      duration('end'),
+    ]);
+    h.emit();
+    const terms = terminalByTurn(h);
+    expect(terms.get('trg_B')).toMatchObject({ disposition: 'nothing_to_send' });
+    expect(terms.get('trg_C')).toMatchObject({ disposition: 'nothing_to_send' });
+  });
 });
 
 describe('worker: replies to folded Lark messages (adopt)', () => {

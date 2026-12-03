@@ -310,7 +310,7 @@ export interface BridgePendingTurn {
    *  throw still knows. */
   absorbedHostFinalUuids?: ReadonlySet<string>;
   /** Exact HTTP host delivery proof, kept if an emit failure restores just this member. */
-  absorbedHttpFinal?: { kind: 'transcript'; content: string; lastUuid: string } | { kind: 'explicit' };
+  absorbedHttpFinal?: { kind: 'transcript'; content: string; lastUuid: string } | { kind: 'explicit' } | { kind: 'nothing_to_send' };
   /** The live check for this folded turn's reply has run (see
    *  takeAbsorbedReplyCandidates); whatever it found, it does not run again. */
   absorbedLiveChecked?: boolean;

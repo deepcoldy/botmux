@@ -20213,6 +20213,27 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       // sentinel (no prose, no send), never "already sent" / local-typed.
       if (!adoptMode && isBridgeNothingToSendFinal(assistantText)) {
         nothingToSendTurns.add(turn);
+        // Propagate the host's legitimate silence to folded HTTP members whose
+        // fold record precedes the sentinel (same ordering proof as the
+        // shared-answer fanout). Without this the members fall through to
+        // boundary_unobserved and the merged execution settles contradictorily
+        // (host completed-empty vs members failed/rejected).
+        if (httpMembers?.length) {
+          let sentinelIndex = -1;
+          for (let eventIndex = drained.events.length - 1; eventIndex >= 0; eventIndex--) {
+            const event = drained.events[eventIndex]!;
+            if (event.uuid && set.has(event.uuid) && joinAssistantText([event]).trim()) {
+              sentinelIndex = eventIndex;
+              break;
+            }
+          }
+          for (const member of httpMembers) {
+            const foldIndex = drained.events.findIndex(event => event.uuid === member.absorbedAtUuid);
+            if (foldIndex >= 0 && sentinelIndex >= 0 && foldIndex < sentinelIndex) {
+              member.absorbedHttpFinal ??= { kind: 'nothing_to_send' };
+            }
+          }
+        }
       } else {
         observedOutputTurns.add(turn);
       }
@@ -20715,8 +20736,12 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     } else if (!turn.isLocal) {
       if (managedClaudeHttpOutput && !turn.isScheduled) {
         if (!emittedFinalOutputTurns.has(turn) && !handoffOfferedTurns.has(turn)) {
-          outputDisposition = finalMarkerTurns.has(turn) || turn.absorbedHttpFinal?.kind === 'explicit'
-            ? 'explicit_final_delivered' : 'boundary_unobserved';
+          const absorbedHttpFinalKind = turn.absorbedHttpFinal?.kind;
+          outputDisposition = finalMarkerTurns.has(turn) || absorbedHttpFinalKind === 'explicit'
+            ? 'explicit_final_delivered'
+            : absorbedHttpFinalKind === 'nothing_to_send'
+              ? 'nothing_to_send'
+              : 'boundary_unobserved';
         }
       } else if (!turn.terminalObserved) {
         if (finalMarkerTurns.has(turn) && !emittedFinalOutputTurns.has(turn)) {

@@ -1052,4 +1052,43 @@ describe('folded HTTP merged-turn fanout settlement (PR #4444 R1 blocker)', () =
     expect(sessionReplyMock).not.toHaveBeenCalled();
     expect(recordCompletedStrictMock).not.toHaveBeenCalled();
   });
+
+  it('settles a folded async member nothing_to_send terminal completed-empty', async () => {
+    const ds = makeDs();
+    ds.session.chatId = ds.chatId = 'http_async_fixture';
+    ds.asyncTriggerResults = new Map([
+      ['trg_silent_B', { status: 'pending', createdAt: Date.now() } as any],
+    ]);
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+
+    (ds.worker as any).emit('message', terminalMsg('trg_silent_B', { outputDisposition: 'nothing_to_send' }));
+
+    await vi.waitFor(() => {
+      expect(ds.asyncTriggerResults!.get('trg_silent_B')).toMatchObject({
+        status: 'completed', content: '',
+      });
+    });
+    expect(recordCompletedMock).toHaveBeenCalledWith(
+      'sid-async-settle', 'trg_silent_B', '', expect.any(Number), 'app_test',
+    );
+    expect(recordTerminalFailureStrictMock.mock.calls.filter(call => call[1] === 'trg_silent_B')).toEqual([]);
+  });
+
+  it('resolves a folded http_wait member nothing_to_send terminal with empty content', async () => {
+    const ds = makeDs();
+    ds.session.chatId = ds.chatId = 'http_wait_fixture';
+    const resolveMember = vi.fn();
+    const rejectMember = vi.fn();
+    ds.pendingWaitPromises = new Map([
+      ['trg_silent_wait_B', { resolve: resolveMember, reject: rejectMember } as any],
+    ]);
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+
+    (ds.worker as any).emit('message', terminalMsg('trg_silent_wait_B', { outputDisposition: 'nothing_to_send' }));
+
+    await vi.waitFor(() => expect(resolveMember).toHaveBeenCalledWith(''));
+    expect(rejectMember).not.toHaveBeenCalled();
+    expect(ds.pendingWaitPromises!.has('trg_silent_wait_B')).toBe(false);
+    expect(recordTerminalFailureStrictMock).not.toHaveBeenCalled();
+  });
 });
