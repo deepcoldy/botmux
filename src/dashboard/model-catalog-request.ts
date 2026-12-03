@@ -100,7 +100,12 @@ export function modelCatalogProbeContext(
       ? `${botConfig.larkAppId}:${cliId}:${runtimeExecutable ?? 'default'}${configDir ? `:${configDir}` : ''}`
       : undefined,
     probeEnv: probe?.env ?? (botConfig === undefined ? baseEnv : undefined),
-    probeSettingsEnv: probe?.settingsEnv ?? (botConfig === undefined ? baseEnv : undefined),
+    // R28：probeSettingsEnv 只承载真实 Botmux --settings overlay（Bot 路径的
+    // botOneShotProbeEnv.settingsEnv）；无 Bot 宿主探测没有 overlay，不能把
+    // baseEnv 同时塞进最高优先级 settingsEnv 层——合并序为 继承 env <
+    // settings.json env < overlay，双重提升会让继承网关反向覆盖 settings.json
+    // 自己的网关（Kimi R27 review 6163919405 阻断）。
+    probeSettingsEnv: probe?.settingsEnv,
     fingerprint: probe?.fingerprint,
     configDir,
     // Without a Bot we probe the host default CLI (the pre-bot behaviour).

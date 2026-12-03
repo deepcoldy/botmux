@@ -407,7 +407,9 @@ describe('R26/R27 无 Bot 冻结会话探测的配置根环境贯穿', () => {
       expect(probe.configDir).toBeUndefined();
       // 守卫：无 Bot 宿主探测必须把同一 baseEnv 作为 probeEnv 带出（M50 变异点）。
       expect(probe.probeEnv).toBe(baseEnv);
-      expect(probe.probeSettingsEnv).toBe(baseEnv);
+      // R28：没有真实 Botmux overlay 时 probeSettingsEnv 必须为空——把 baseEnv
+      // 同时当成最高层 overlay 会让继承网关覆盖 settings.json 网关（M51 变异点）。
+      expect(probe.probeSettingsEnv).toBeUndefined();
 
       // 写侧：freshClaudeStrictModels 经 probe 的 env 读显式根 → env-only。
       expect(freshClaudeStrictModels(undefined, 'claude-code', baseEnv)).toEqual(['env-only']);
@@ -435,6 +437,49 @@ describe('R26/R27 无 Bot 冻结会话探测的配置根环境贯穿', () => {
       restoreRelayEnv(saved);
       rmSync(envRoot, { recursive: true, force: true });
       rmSync(homeRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('R28: 无 Bot 探测不把继承 env 伪装成 overlay；settings.json 网关优先于继承网关（双端点）', async () => {
+    // Kimi R27 review 6163919405 阻断：R27 把 baseEnv 同时设为 probeEnv 与
+    // probeSettingsEnv，而探测合并序是 继承 env < settings.json env < overlay，
+    // 导致继承网关 A 被重复提升为最高层、覆盖 settings.json 的网关 B。
+    const envRoot = mkdtempSync(join(tmpdir(), 'pr4370-r28-env-root-'));
+    // settings.json 自己的 env 指向网关 B（本机 CLI 配置层，应压过继承 A）。
+    writeFileSync(join(envRoot, 'settings.json'), JSON.stringify({
+      env: { ANTHROPIC_BASE_URL: 'http://gateway-b.example', ANTHROPIC_AUTH_TOKEN: 'token-b' },
+    }));
+    const baseEnv: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH,
+      TMPDIR: process.env.TMPDIR,
+      CLAUDE_CONFIG_DIR: envRoot,
+      ANTHROPIC_BASE_URL: 'http://gateway-a.example',
+      ANTHROPIC_AUTH_TOKEN: 'token-a',
+    };
+    const urls: string[] = [];
+    const fakeFetch = (async (url: unknown) => {
+      const u = String(url);
+      urls.push(u);
+      const id = u.includes('gateway-b') ? 'gateway-b-model' : 'gateway-a-model';
+      return { ok: true, text: async () => JSON.stringify({ data: [{ id }] }) };
+    }) as unknown as typeof fetch;
+    try {
+      const probe = modelCatalogProbeContext('claude-code', undefined, baseEnv);
+      expect(probe.probeEnv).toBe(baseEnv);
+      expect(probe.probeSettingsEnv).toBeUndefined();
+
+      const models = await detectClaudeModels({
+        env: probe.probeEnv,
+        settingsEnv: probe.probeSettingsEnv,
+        configDir: probe.configDir,
+        fetchImpl: fakeFetch,
+      });
+      // 合并序正确时请求必须发往 settings.json 的网关 B，而不是继承的 A。
+      expect(urls).toHaveLength(1);
+      expect(urls[0]).toContain('gateway-b.example/v1/models');
+      expect(models).toEqual(['gateway-b-model']);
+    } finally {
+      rmSync(envRoot, { recursive: true, force: true });
     }
   });
 });
