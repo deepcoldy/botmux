@@ -7647,7 +7647,7 @@ export async function handleCommand(
 
         // Front guards (fork needs a clean, real, idle source — same as relay).
         // These MUST run before creating either a topic root or a new group.
-        if (isSharedAdoptSession(ds)) {
+        if (isSharedAdoptSession(ds) && !ds.session.existingAppServerEndpoint) {
           await sessionReply(rootId, t('cmd.fork.adopt_not_forkable', undefined, loc));
           break;
         }

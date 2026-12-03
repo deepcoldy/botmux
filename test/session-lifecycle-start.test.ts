@@ -473,6 +473,21 @@ describe('new topics on the existing shared server', () => {
     return replacement;
   }
 
+  it('attaches a shared fork without fabricating an opening user message', async () => {
+    const ds = setup();
+    ds.session.sharedThreadOpening!.sourceThreadId = 'source-thread';
+    sharedOpenMock.mockImplementation(async () => {
+      expect(ds.session.queuedActivationInput).toBeUndefined();
+      ds.session.cliSessionId = 'fork-thread';
+      ds.session.existingAppServerEndpoint = 'unix:///tmp/shared-test.sock';
+      return 'fork-thread';
+    });
+    expect(() => forkWorker(ds, '', true)).not.toThrow();
+    await vi.waitFor(() => expect(forkMock).toHaveBeenCalledOnce());
+    expect(ds.initConfig).toMatchObject({ cliSessionId: 'fork-thread', resume: true, prompt: '' });
+    expect(ds.session.queuedActivationInput).toBeUndefined();
+  });
+
   it('journals the first input before creation and retains a successor in the existing FIFO', async () => {
     const ds = setup();
     let release!: () => void;

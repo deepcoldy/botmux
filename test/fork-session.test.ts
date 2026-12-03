@@ -85,6 +85,16 @@ vi.mock('../src/core/dashboard-events.js', () => ({
 }));
 
 const forkWorkerSpy = vi.fn();
+vi.mock('../src/core/shared-thread-opening.js', () => ({
+  SharedThreadClient: class {
+    async initialize() {}
+    async request(_method: string, params: any) {
+      return { thread: { id: params.threadId, turns: [{ id: 'settled-turn', status: 'completed' }] } };
+    }
+    close() {}
+  },
+  openSharedThread: vi.fn(),
+}));
 
 import {
   forkSession,
@@ -296,6 +306,23 @@ describe('forkSession — frozen launch posture inheritance', () => {
       config: { cliId: 'claude-code', larkAppId: 'cli_app_test' },
       botName: 'TestBot',
     } as any);
+  });
+
+  it('prepares a shared child without handing the source ID to terminal fork', async () => {
+    const src = makeSourceDs({ cliId: 'codex', existingAppServerEndpoint: 'unix:///tmp/server.sock' });
+    registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
+    expect(isForkCapableSession(src)).toBe(true);
+    expect((await callFork(src)).ok).toBe(true);
+    const child = vi.mocked(sessionStore.createSession).mock.results[0].value as Session;
+    expect(child.cliSessionId).toBeUndefined();
+    expect(child.pendingForkSession).toBe(false);
+    expect(child.sharedThreadOpening).toMatchObject({
+      endpoint: 'unix:///tmp/server.sock', sourceThreadId: src.session.cliSessionId,
+      sourceLastTurnId: 'settled-turn',
+      cwd: '/tmp/project', projectRouteRevision: 1,
+    });
+    expect(src.session.cliSessionId).toBe('cli-native-src-abc');
+    expect(src.session.existingAppServerEndpoint).toBe('unix:///tmp/server.sock');
   });
 
   // ── THE P1 death-test: forking a SANDBOXED source must yield a SANDBOXED
