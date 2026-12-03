@@ -1,21 +1,19 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const handlers = new Map<string, (...args: any[]) => unknown>();
-const electronMock = vi.hoisted(() => {
-  const loginItemState = { openAtLogin: false };
-  return {
-    loginItemState,
-    getLoginItemSettings: vi.fn(() => ({ openAtLogin: loginItemState.openAtLogin })),
-    setLoginItemSettings: vi.fn((settings: { openAtLogin?: boolean }) => {
-      loginItemState.openAtLogin = Boolean(settings.openAtLogin);
-    }),
-  };
-});
+const loginItemState = { openAtLogin: false };
+const electronMock = {
+  loginItemState,
+  getLoginItemSettings: vi.fn(() => ({ openAtLogin: loginItemState.openAtLogin })),
+  setLoginItemSettings: vi.fn((settings: { openAtLogin?: boolean }) => {
+    loginItemState.openAtLogin = Boolean(settings.openAtLogin);
+  }),
+};
 
 vi.mock('electron', () => ({
   app: {
-    getLoginItemSettings: electronMock.getLoginItemSettings,
-    setLoginItemSettings: electronMock.setLoginItemSettings,
+    getLoginItemSettings: () => electronMock.getLoginItemSettings(),
+    setLoginItemSettings: (settings: { openAtLogin?: boolean }) => electronMock.setLoginItemSettings(settings),
   },
   ipcMain: {
     handle: vi.fn((channel: string, handler: (...args: any[]) => unknown) => {
@@ -62,7 +60,8 @@ describe('desktop IPC runtime monitor', () => {
       intervalMs: 5000,
     });
     monitor.start();
-    await vi.runAllTicks();
+    await Promise.resolve();
+    await Promise.resolve();
 
     expect(send).toHaveBeenCalledWith(states[0]);
 

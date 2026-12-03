@@ -10,9 +10,7 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { emitHookEventMock } = vi.hoisted(() => ({
-  emitHookEventMock: vi.fn(),
-}));
+const emitHookEventMock = vi.fn();
 
 vi.mock('../src/services/hook-runner.js', () => ({
   emitHookEvent: (...args: unknown[]) => emitHookEventMock(...args),
@@ -70,6 +68,7 @@ vi.mock('../src/services/frozen-card-store.js', () => ({
 }));
 
 vi.mock('../src/core/session-manager.js', () => ({
+  prepareFollowUpReforkInput: (_ds: unknown, input: unknown) => input,
   ensureSessionWhiteboard: vi.fn(),
   persistStreamCardState: vi.fn(),
 }));

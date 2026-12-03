@@ -136,7 +136,7 @@ function antigravityTranscriptExistenceUnknown(conversationId: string): boolean 
   return false;
 }
 
-/** Build a JSON-escaped prefix marker for substring-matching against
+/** Build a JSON-escaped full-content marker for substring-matching against
  *  history.jsonl's raw bytes. Three things to keep aligned with agy's
  *  on-disk encoding:
  *
@@ -145,21 +145,29 @@ function antigravityTranscriptExistenceUnknown(conversationId: string): boolean 
  *    2. agy is Go and its writer uses encoding/json's default
  *       SetEscapeHTML(true), so `<` / `>` / `&` land as `\u003c` /
  *       `\u003e` / `\u0026` on disk — JS's JSON.stringify does NOT
- *       emit those escapes, so we patch them in manually. Without this,
+ *       emit those escapes, so we patch them in manually. Go also always
+ *       escapes U+2028/U+2029, including when SetEscapeHTML is false. Without
+ *       these patches,
  *       botmux prompts (which always wrap user text in `<user_message>`
  *       and `<botmux_routing>` tags) would NEVER match and the worker
  *       would always show a spurious "submit not confirmed" warning,
  *       even though the model did receive the prompt.
- *    3. 40 chars is plenty unique even when several bots submit nearly
- *       identical opening lines.
+ *    3. The needle matches the FULL encoded display value including the
+ *       closing quote. Concurrent sessions share identical leading
+ *       `<botmux_reminder>` / `<role>` boilerplate, so a 40-char prefix
+ *       could confirm a sibling session's freshly appended line.
  */
 function historyMarker(content: string): string {
-  const prefix = content.slice(0, 40);
-  return JSON.stringify(prefix)
+  // Match the full encoded display string (not a 40-char prefix) so concurrent
+  // sessions whose follow-ups start with identical `<botmux_reminder>` or
+  // `<role>` boilerplate never falsely confirm each other's submit.
+  return JSON.stringify(content)
     .slice(1, -1)
     .replace(/</g, '\\u003c')
     .replace(/>/g, '\\u003e')
-    .replace(/&/g, '\\u0026');
+    .replace(/&/g, '\\u0026')
+    .replaceAll(String.fromCodePoint(0x2028), '\\u2028')
+    .replaceAll(String.fromCodePoint(0x2029), '\\u2029');
 }
 
 function historyDeltaContains(path: string, fromByte: number, marker: string): boolean {
@@ -176,12 +184,12 @@ function historyDeltaContains(path: string, fromByte: number, marker: string): b
     closeSync(fd);
   }
   const delta = buf.toString('utf8');
-  // Each line is a self-contained JSON object; we only care that one of them
-  // is a `display` field starting with our marker. Don't bother JSON.parse —
-  // raw substring on the encoded form is sufficient and robust against
-  // partial trailing writes.
+  // Each line is a self-contained JSON object; match the full encoded display
+  // value so concurrent sessions sharing a leading boilerplate tag never
+  // collide.
+  const needle = `"display":"${marker}"`;
   for (const line of delta.split('\n')) {
-    if (!line.includes(`"display":"${marker}`)) continue;
+    if (!line.includes(needle)) continue;
     return true;
   }
   return false;

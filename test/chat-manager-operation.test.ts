@@ -2,10 +2,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
-const remote = vi.hoisted(() => ({
+const remote = {
   name: 'Project', description: 'Human notes\n', failUpdate: false,
   lieAboutUpdate: false, failRead: false, writes: 0, mode: 'group',
-}));
+};
 vi.mock('@larksuiteoapi/node-sdk', () => ({
   Client: class {
     request = async () => {

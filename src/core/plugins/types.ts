@@ -89,6 +89,12 @@ export interface PluginCommandsContribution {
   commands: PluginCommandEntry[];
 }
 
+/** Install-time declaration of the internal substitute intent classifier endpoint. */
+export interface PluginSubstituteIntentContribution {
+  schemaVersion: 1;
+  endpoint: string;
+}
+
 /** One external webhook route exposed at `POST /webhook/plugin/<pluginId><path>`. */
 export interface PluginWebhookRouteEntry {
   /** Relative route path under `/webhook/plugin/<pluginId>` (starts with `/`, no trailing `/`). */
@@ -109,6 +115,22 @@ export interface PluginWebhooksContribution {
   routes: PluginWebhookRouteEntry[];
 }
 
+export type PluginImUserBridgeCapability = 'status' | 'send' | 'react';
+
+export interface PluginImUserBridgeEndpoints {
+  status: string;
+  send: string;
+  react?: string;
+}
+
+/** Public, install-time declaration of a user-identity IM bridge exposed by a plugin service. */
+export interface PluginImUserBridgeContribution {
+  schemaVersion: 1;
+  platforms: string[];
+  capabilities: PluginImUserBridgeCapability[];
+  endpoints: PluginImUserBridgeEndpoints;
+}
+
 export interface PluginContributions {
   bytedcliOperationPresets?: PluginBytedcliOperationPresetsContribution;
   skills?: PluginSkillEntry[];
@@ -118,7 +140,9 @@ export interface PluginContributions {
   service?: PluginServiceContribution;
   cardActions?: PluginCardActionsContribution;
   commands?: PluginCommandsContribution;
+  substituteIntent?: PluginSubstituteIntentContribution;
   webhooks?: PluginWebhooksContribution;
+  imUserBridge?: PluginImUserBridgeContribution;
   prerequisites?: PluginRuntimeEntrypoint;
 }
 
@@ -219,5 +243,7 @@ export interface PluginMaterializedFile {
   service?: Array<{ name: string }>;
   cardActions?: PluginCardActionsContribution;
   commands?: PluginCommandsContribution;
+  substituteIntent?: PluginSubstituteIntentContribution;
   webhooks?: PluginWebhooksContribution;
+  imUserBridge?: PluginImUserBridgeContribution;
 }

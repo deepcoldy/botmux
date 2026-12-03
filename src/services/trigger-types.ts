@@ -188,6 +188,7 @@ export type TriggerErrorCode =
   | 'replay'
   | 'session_not_found'
   | 'session_not_runnable'
+  | 'webhook_tool_credential_unavailable'
   | 'target_required'
   | 'trigger_failed'
   | 'wait_timeout'
@@ -302,7 +303,7 @@ export function hasTriggerIdentityClaim(raw: unknown): boolean {
     || (isRecord(raw) && (Object.hasOwn(raw, 'actorUnionId') || Object.hasOwn(raw, 'runAs')));
 }
 
-export function validateTriggerRequest(raw: unknown): { ok: true; request: TriggerRequest } | { ok: false; status: number; body: TriggerResponse } {
+export function validateTriggerRequest(raw: unknown, verifiedUserWebhook = false): { ok: true; request: TriggerRequest } | { ok: false; status: number; body: TriggerResponse } {
   if (!isRecord(raw)) {
     return { ok: false, status: 400, body: { ok: false, errorCode: 'bad_request', error: 'request body must be an object' } };
   }
@@ -311,6 +312,12 @@ export function validateTriggerRequest(raw: unknown): { ok: true; request: Trigg
   const envelope = raw.envelope;
   if (!isRecord(source) || !isRecord(target) || !isRecord(envelope)) {
     return { ok: false, status: 400, body: { ok: false, errorCode: 'bad_request', error: 'source, target, and envelope are required objects' } };
+  }
+  if (verifiedUserWebhook && (source.type !== 'webhook' || typeof source.connectorId !== 'string' || !source.connectorId ||
+    typeof raw.runAs !== 'string' || hasTriggerActor(raw) || target.kind !== 'turn' || !(target.chatId || target.sessionId) ||
+    envelope.format !== 'botmux.webhook.v1' || envelope.trusted !== false || raw.payloadTrusted !== undefined ||
+    (isRecord(raw.options) && raw.options.workingDir !== undefined))) {
+    return { ok: false, status: 400, body: { ok: false, errorCode: 'bad_request', error: 'expected a user-bound webhook event for an existing chat or session' } };
   }
   if (hasTriggerActor(raw)) {
     if (raw.actor !== 'owner' || Object.hasOwn(envelope, 'payload') || Object.hasOwn(envelope, 'rawText')) {
@@ -333,8 +340,8 @@ export function validateTriggerRequest(raw: unknown): { ok: true; request: Trigg
     if (hasTriggerActor(raw)) {
       return { ok: false, status: 400, body: { ok: false, errorCode: 'bad_request', error: 'runAs and actor are mutually exclusive' } };
     }
-    if (target.kind !== 'turn' || typeof raw.instruction !== 'string' || !raw.instruction.trim()
-      || Object.hasOwn(envelope, 'payload') || Object.hasOwn(envelope, 'rawText')) {
+    if (!verifiedUserWebhook && (target.kind !== 'turn' || typeof raw.instruction !== 'string' || !raw.instruction.trim()
+      || Object.hasOwn(envelope, 'payload') || Object.hasOwn(envelope, 'rawText'))) {
       return { ok: false, status: 400, body: { ok: false, errorCode: 'bad_request', error: 'runAs requires a turn target with a non-empty instruction and cannot carry envelope.payload or envelope.rawText' } };
     }
     if (isRecord(raw.options) && raw.options.steer === true) {

@@ -5,15 +5,21 @@
  * pm2 `ecosystemConfig` computed, minus pm2 itself.
  */
 
-import { join, dirname } from 'node:path';
+import { delimiter, join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 import { existsSync, readFileSync, openSync, mkdirSync, statSync } from 'node:fs';
 import { spawn } from 'node:child_process';
+import {
+  managedToolDirs,
+  mergePathEntries,
+  resolveLoginShellPath,
+  sanitizeDurablePathEntries,
+} from '../autostart.js';
 import type { FleetBotSpec, FleetGroupResolution } from './fleet-supervisor.js';
 import { pidAlive } from './fleet-supervisor.js';
 import { resolveEntrySpawn } from './self-spawn.js';
-import { readFleetState } from './fleet-state-store.js';
+import { readFleetState, readFleetStateSnapshot } from './fleet-state-store.js';
 import { resolveBotmuxDataDir } from './data-dir.js';
 import {
   enqueueFleetCommand,
@@ -22,6 +28,9 @@ import {
   type FleetMemberCommandOp,
 } from './fleet-command-queue.js';
 import { resolveWecomFleetMembers } from './fleet-wecom-members.js';
+import { resolveDingtalkFleetMembers } from './fleet-dingtalk-members.js';
+import { DINGTALK_GATEWAY_KILL_TIMEOUT_MS } from '../im/dingtalk/config/gateway-budgets.js';
+import { isDingtalkFleetMemberName } from '../im/dingtalk/contract/fleet-member.js';
 import { WECOM_GATEWAY_KILL_TIMEOUT_MS } from '../im/wecom/config/gateway-budgets.js';
 import { isWecomFleetMemberName } from '../im/wecom/config/fleet-member-name.js';
 import { FLEET_DAEMON_EXIT_SLACK_MS, FLEET_SUCCESSOR_SETTLE_MS } from './shutdown-budgets.js';
@@ -136,6 +145,50 @@ export function readFleetDaemonEnvFile(
   return { status: 'failed' };
 }
 
+/** Per-shell timeout when probing the user's login-shell PATH for fleet startup. */
+export const FLEET_LOGIN_PATH_PROBE_TIMEOUT_MS = 1_500;
+/** Total wall-clock budget across all shells during fleet startup PATH probing. */
+export const FLEET_LOGIN_PATH_PROBE_BUDGET_MS = 3_000;
+
+/**
+ * Best-effort login-shell PATH probe for `botmux start` / `botmux restart`.
+ *
+ * Non-interactive invocations (e.g. `ssh <host> 'botmux restart'`) inherit only
+ * a minimal system PATH (missing `~/.npm-global/bin`, `~/.local/bin`, nvm/fnm,
+ * etc.). Probing the user's login/interactive shell PATH with a bounded budget
+ * and exception fallback keeps the spawned supervisor and daemons aligned with
+ * interactive shells and autostart units without ever failing or stalling startup.
+ */
+export function resolveFleetLoginShellPath(options: {
+  timeoutMs?: number;
+  totalBudgetMs?: number;
+  probe?: (timeoutMs: number, totalBudgetMs?: number) => string | undefined;
+  managedDirs?: readonly string[];
+  targetPlatform?: NodeJS.Platform;
+} = {}): string | undefined {
+  const targetPlatform = options.targetPlatform ?? process.platform;
+  const separator = targetPlatform === 'win32' ? ';' : ':';
+  const timeoutMs = options.timeoutMs ?? FLEET_LOGIN_PATH_PROBE_TIMEOUT_MS;
+  const totalBudgetMs = options.totalBudgetMs ?? FLEET_LOGIN_PATH_PROBE_BUDGET_MS;
+  const probe = options.probe ?? resolveLoginShellPath;
+  let probed = '';
+  try {
+    probed = probe(timeoutMs, totalBudgetMs)?.trim() ?? '';
+  } catch {
+    probed = '';
+  }
+  let managed = '';
+  try {
+    const dirs = options.managedDirs ?? managedToolDirs(homedir(), targetPlatform);
+    managed = dirs.join(separator);
+  } catch {
+    managed = '';
+  }
+  const combined = mergePathEntries(probed, managed, separator);
+  const sanitized = sanitizeDurablePathEntries(combined, targetPlatform);
+  return sanitized || undefined;
+}
+
 export function resolveFleetDaemonEnv(
   inheritedEnv: NodeJS.ProcessEnv = process.env,
   envFile: FleetDaemonEnvFileRead | string | undefined = readFleetDaemonEnvFile(),
@@ -189,6 +242,30 @@ export function resolveFleetDaemonEnv(
   // (daemon breadcrumb, else ~/.botmux/data). Any other invoker keeps its
   // environment exactly as before.
   scrubCoreOnlyServiceEnv(env);
+  // Merge login-shell PATH behind the caller's explicit PATH so non-interactive
+  // starts/restarts (e.g. `ssh host 'botmux restart'`) retain caller precedence
+  // while still discovering user-installed tools (`~/.npm-global/bin`, etc.).
+  const explicitLoginPath = typeof options === 'boolean' ? undefined : options.loginShellPath;
+  const shouldProbeLoginPath = typeof options !== 'boolean' && options.probeLoginShellPath === true;
+  const loginPathProbe = typeof options === 'boolean' ? undefined : options.loginShellPathProbe;
+  let rawLoginPath: string | undefined;
+  if (explicitLoginPath === null) {
+    rawLoginPath = undefined;
+  } else if (typeof explicitLoginPath === 'string') {
+    rawLoginPath = explicitLoginPath;
+  } else if (shouldProbeLoginPath) {
+    try {
+      rawLoginPath = loginPathProbe ? loginPathProbe() : resolveFleetLoginShellPath();
+    } catch {
+      rawLoginPath = undefined;
+    }
+  }
+  if (rawLoginPath) {
+    const sanitizedLoginPath = sanitizeDurablePathEntries(rawLoginPath, process.platform);
+    if (sanitizedLoginPath) {
+      env.PATH = mergePathEntries(env.PATH ?? '', sanitizedLoginPath, delimiter);
+    }
+  }
   //
   // MIGRATION-CRITICAL: pin SESSION_DATA_DIR for every supervised child. The old
   // pm2 ecosystem injected `SESSION_DATA_DIR: DATA_DIR` into both the bot daemons
@@ -317,7 +394,18 @@ export interface ResolveFleetMembersOptions {
  * keeps the Feishu bots or the dashboard from starting.
  */
 export function resolveFleetMembers(options: ResolveFleetMembersOptions = {}): FleetBotSpec[] {
-  return [...resolveFleetBots(), resolveDashboardSpec(), ...(process.env.BOTMUX_TOPIC_SEARCH === '0' ? [] : [resolveTopicIndexSpec()]), ...resolveWecomMembersOrNone(options)];
+  return [...resolveFleetBots(), resolveDashboardSpec(), ...(process.env.BOTMUX_TOPIC_SEARCH === '0' ? [] : [resolveTopicIndexSpec()]), ...resolveWecomMembersOrNone(options), ...resolveDingtalkMembersOrNone(options)];
+}
+
+function resolveDingtalkMembersOrNone(options: ResolveFleetMembersOptions): FleetBotSpec[] {
+  try {
+    const group = resolveDingtalkGroup(options.baseEnv ?? process.env);
+    for (const note of group.notes) options.log?.(`dingtalk: ${note}`);
+    return [...group.members];
+  } catch { options.log?.('dingtalk: configuration unavailable; connections not started'); return []; }
+}
+export function resolveDingtalkGroup(baseEnv: NodeJS.ProcessEnv): FleetGroupResolution & { notes: string[] } {
+  return resolveDingtalkFleetMembers({ distDir: fleetDistDir(), baseEnv });
 }
 
 function resolveWecomMembersOrNone(options: ResolveFleetMembersOptions): FleetBotSpec[] {
@@ -418,6 +506,12 @@ export interface StartFleetOptions {
   refreshPersistedEnv?: boolean;
   readFailureFallback?: RestartEnvFallback;
   defaultDashboardHost?: string;
+  /** Pre-resolved login-shell PATH to append behind the caller's PATH (or `null` to skip). */
+  loginShellPath?: string | null;
+  /** When true and `loginShellPath` is undefined, probe the user's login-shell PATH. */
+  probeLoginShellPath?: boolean;
+  /** Optional probe override (for tests); defaults to {@link resolveFleetLoginShellPath}. */
+  loginShellPathProbe?: () => string | undefined;
 }
 
 export function startFleetViaSupervisor(options: StartFleetOptions = {}): StartFleetResult {
@@ -432,11 +526,14 @@ export function startFleetViaSupervisor(options: StartFleetOptions = {}): StartF
   const err = openSync(join(LOG_DIR, 'supervisor-err.log'), 'a');
   const { command, args } = resolveEntrySpawn('supervisor', fleetDistDir());
   const nodeArgs = args.length > 0 && args[0].startsWith('__') ? [] : ['--enable-source-maps'];
+  const envOptions: StartFleetOptions = options.loginShellPath === undefined && options.probeLoginShellPath === undefined
+    ? { ...options, probeLoginShellPath: true }
+    : options;
   const child = spawn(command, [...nodeArgs, ...args], {
     cwd: CONFIG_DIR,
     detached: true,
     stdio: ['ignore', out, err],
-    env: resolveFleetDaemonEnv(process.env, readFleetDaemonEnvFile(), options),
+    env: resolveFleetDaemonEnv(process.env, readFleetDaemonEnvFile(), envOptions),
   });
   child.unref();
   return { action: 'started', supervisorPid: child.pid ?? 0, botCount: bots.length };
@@ -473,7 +570,10 @@ export const WECOM_FLEET_EXIT_WAIT_MS =
 export function fleetStopWaitMs(requestedMs: number, state: FleetState | null): number {
   const liveGateway = (state?.procs ?? []).some(p =>
     isWecomFleetMemberName(p.name) && p.status === 'online' && pidAlive(p.pid));
-  return liveGateway ? Math.max(requestedMs, WECOM_FLEET_EXIT_WAIT_MS) : requestedMs;
+  const dingtalk = (state?.procs ?? []).some(p =>
+    isDingtalkFleetMemberName(p.name) && p.status === 'online' && pidAlive(p.pid));
+  return Math.max(requestedMs, liveGateway ? WECOM_FLEET_EXIT_WAIT_MS : 0,
+    dingtalk ? DINGTALK_GATEWAY_KILL_TIMEOUT_MS + FLEET_SUCCESSOR_SETTLE_MS + FLEET_DAEMON_EXIT_SLACK_MS : 0);
 }
 
 export interface StopFleetResult {
@@ -533,6 +633,9 @@ export function restartFleet(options: RestartFleetOptions = {}): RestartFleetRes
     refreshPersistedEnv: options.refreshPersistedEnv,
     readFailureFallback: options.readFailureFallback,
     defaultDashboardHost: options.defaultDashboardHost,
+    loginShellPath: options.loginShellPath,
+    probeLoginShellPath: options.probeLoginShellPath,
+    loginShellPathProbe: options.loginShellPathProbe,
   });
   return { stop, start };
 }
@@ -589,12 +692,16 @@ export function projectFleetStatus(
  * on its next tick, but status should never lie about liveness in the meantime.
  */
 export function readFleetStatus(statePath: string = fleetStatePath()): FleetStatus {
-  const state = readFleetState(statePath);
+  return readFleetStatusSnapshot(statePath).status;
+}
+
+export function readFleetStatusSnapshot(statePath: string = fleetStatePath()) {
+  const { kind, state } = readFleetStateSnapshot(statePath);
   const status = projectFleetStatus(state);
-  if (!state || state.supervisorPid <= 1) return status;
-  const inspection = inspectSupervisorState(state);
-  status.supervisorAlive = inspection.status === 'exact';
-  return status;
+  if (state && state.supervisorPid > 1) {
+    status.supervisorAlive = inspectSupervisorState(state).status === 'exact';
+  }
+  return { kind, status };
 }
 
 /** Block for `ms` without a busy-spin (one-shot CLI; stalling its loop is fine). */
@@ -658,7 +765,7 @@ export function waitFleetOnline(
  *  restart or roll back an update. Their state is reported separately
  *  (wecomFleetMemberNames). */
 export function fleetHealthMembers(): FleetBotSpec[] {
-  return resolveFleetMembers().filter((m) => m.entry !== 'topic-indexer' && m.group !== 'wecom');
+  return resolveFleetMembers().filter((m) => m.entry !== 'topic-indexer' && m.group !== 'wecom' && m.group !== 'dingtalk');
 }
 
 /** Names of the WeCom members the supervisor is expected to run (desired

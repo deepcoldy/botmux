@@ -39,6 +39,10 @@ vi.mock('../src/services/session-store.js', () => ({
   }),
   updateSession: vi.fn((s: Session) => { store.set(s.sessionId, s); }),
   getSession: vi.fn((id: string) => store.get(id)),
+  getSessionFresh: vi.fn((id: string) => {
+    const session = store.get(id);
+    return session && structuredClone(session);
+  }),
   listSessions: vi.fn(() => [...store.values()]),
   mutateOwnedSessionsAtomically: vi.fn((ids: readonly string[], mutate: (fresh: Map<string, Session>) => unknown) => {
     const fresh = new Map<string, Session>();
@@ -143,6 +147,8 @@ vi.mock('../src/bot-registry.js', () => ({
 vi.mock('../src/core/dashboard-events.js', () => ({ dashboardEventBus: { publish: vi.fn() } }));
 vi.mock('../src/core/dashboard-rows.js', () => ({
   composeRowFromActive: vi.fn((ds: DaemonSession) => ({ sessionId: ds.session.sessionId, queued: !!ds.session.queued })),
+  composeRowFromPersistedActive: vi.fn((session: Session) => ({ sessionId: session.sessionId, queued: !!session.queued })),
+  setDashboardRestoreFailure: vi.fn(),
 }));
 vi.mock('../src/core/role-resolver.js', () => ({
   resolveRole: vi.fn(() => ({ content: null, source: undefined })),

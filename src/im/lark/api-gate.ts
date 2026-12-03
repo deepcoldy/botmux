@@ -231,24 +231,27 @@ export function isRetryableLarkError(err: unknown): boolean {
 }
 
 /** 从 Retry-After / x-ogw-ratelimit-reset 头解析等待 ms（头值单位为秒）。 */
-function retryAfterHeaderMs(err: unknown): number | undefined {
+export function larkRetryAfterMs(err: unknown): number | undefined {
   const e = err as {
     response?: { headers?: Record<string, unknown> };
     headers?: Record<string, unknown>;
   } | null | undefined;
   const headers = e?.response?.headers ?? e?.headers;
   if (!headers) return undefined;
-  const raw = headers['retry-after'] ?? headers['Retry-After']
-    ?? headers['x-ogw-ratelimit-reset'] ?? headers['X-Ogw-Ratelimit-Reset'];
-  if (raw == null) return undefined;
-  const seconds = Number(raw);
-  if (!Number.isFinite(seconds) || seconds <= 0) return undefined;
-  return seconds * 1000;
+  let waitMs = 0;
+  for (const [name, value] of Object.entries(headers)) {
+    const key = name.toLowerCase();
+    if (key !== 'retry-after' && key !== 'x-ogw-ratelimit-reset') continue;
+    if (typeof value !== 'number' && typeof value !== 'string') continue;
+    const seconds = Number(value);
+    if (Number.isFinite(seconds) && seconds > 0) waitMs = Math.max(waitMs, seconds * 1000);
+  }
+  return waitMs || undefined;
 }
 
 function computeBackoffMs(cfg: LarkGateConfig, attempt: number, err: unknown): number {
   const base = Math.min(cfg.retryBaseMs * 2 ** attempt, cfg.retryMaxMs);
-  const headerMs = retryAfterHeaderMs(err);
+  const headerMs = larkRetryAfterMs(err);
   if (headerMs === undefined) return base;
   return Math.min(Math.max(base, headerMs), cfg.retryMaxMs * 4);
 }
@@ -374,7 +377,7 @@ export async function executeWithLarkGate<T>(
   larkAppId: string,
   op: string,
   fn: () => Promise<T>,
-  options?: { signal?: AbortSignal; retryMaxAttempts?: number },
+  options?: { signal?: AbortSignal; retryMaxAttempts?: number; singleAttempt?: boolean },
 ): Promise<T> {
   const cfg = resolveLarkGateConfig();
   const signal = options?.signal;
@@ -414,7 +417,7 @@ export async function executeWithLarkGate<T>(
       return result;
     } catch (err) {
       const retryable = isRetryableLarkError(err);
-      if (retryable && attempt < retryMaxAttempts) {
+      if (retryable && !options?.singleAttempt && attempt < retryMaxAttempts) {
         priorAttemptErrors.push(err);
         const backoffMs = computeBackoffMs(cfg, attempt, err);
         attempt += 1;

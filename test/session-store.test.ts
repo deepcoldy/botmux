@@ -18,6 +18,7 @@ import { dirname, join, resolve } from 'path';
 import { tmpdir } from 'os';
 import { readCodexModelLaunchReceipt, recordCodexModelLaunch, refreshCodexModelSelection, spawnWithCodexModelLaunch } from '../src/services/codex-model-selection.js';
 import { resolveSessionLaunchModel } from '../src/core/session-model.js';
+import { inheritSessionLaunchConfiguration } from '../src/core/session-launch-inheritance.js';
 
 // ─── Mocks ────────────────────────────────────────────────────────────────
 
@@ -98,6 +99,7 @@ import {
   registerSessionBridgeSendMarkerCleanupFence,
   reactivateClosedSession,
   updateSession,
+  updateSessionTag,
   updateSessionPid,
   persistActiveRemoteLineageExact,
   persistActiveRemoteLineagesExactBatch,
@@ -318,6 +320,25 @@ afterEach(() => {
 });
 
 describe('native Codex model preference persistence', () => {
+  it('restores inherited protected tool snapshots from SQLite independently of later source changes', () => {
+    const source = createSession('oc_source', 'om_source', 'protected source');
+    source.sandbox = true; source.protectedResults = true;
+    source.protectedResultTools = { 'data-plugin': ['query', 'export'] };
+    updateSession(source);
+    const child = createSession('oc_child', 'om_child', 'protected recovery');
+    inheritSessionLaunchConfiguration(source, child); updateSession(child);
+    source.protectedResultTools['data-plugin'].push('new_source_tool'); updateSession(source);
+    init('test-app');
+    const recovered = getSession(child.sessionId)!;
+    expect(recovered.protectedResults).toBe(true);
+    expect(recovered.protectedResultTools).toEqual({ 'data-plugin': ['query', 'export'] });
+    const parent = getSession(source.sessionId)!;
+    expect(parent.protectedResultTools).toEqual({ 'data-plugin': ['query', 'export', 'new_source_tool'] });
+    recovered.protectedResultTools!['data-plugin'].push('recovered_only'); updateSession(recovered);
+    init('test-app');
+    expect(getSession(child.sessionId)?.protectedResultTools).toEqual({ 'data-plugin': ['query', 'export', 'recovered_only'] });
+    expect(getSession(source.sessionId)?.protectedResultTools).toEqual({ 'data-plugin': ['query', 'export', 'new_source_tool'] });
+  });
   it('keeps a native choice through a real SQLite store reopen', () => {
     const session = createSession('chat-model', 'root-model', 'native model');
     Object.assign(session, { cliId: 'codex', cliSessionId: 'native-1', model: 'A', backendType: 'tmux' });
@@ -852,6 +873,8 @@ describe('principal lane durable store', () => {
     source.sandbox = true;
     source.sandboxNetwork = true;
     source.sandboxWithholdBotSecret = true;
+    source.protectedResults = true;
+    source.protectedResultTools = { 'data-plugin': ['query', 'export'] };
     source.sandboxNetworkPolicy = {
       version: 1, public: { mode: 'allow' },
       private: { mode: 'allowlist', rules: [{ cidr: '10.77.0.1', protocol: 'tcp', ports: [443] }] },
@@ -888,21 +911,26 @@ describe('principal lane durable store', () => {
       sandbox: true,
       sandboxNetwork: true,
       sandboxWithholdBotSecret: true,
+      protectedResults: true,
+      protectedResultTools: { 'data-plugin': ['query', 'export'] },
       sandboxNetworkPolicy: frozen,
       protectedHttpEgressPolicy: frozenProtectedEgress,
     });
     // Mutate the actual stored source, including nested arrays: copying only
     // the outer object must not weaken the child policy.
     const storedSource = getOwnedSession(source.sessionId)!;
+    storedSource.protectedResultTools!['data-plugin'].push('source_only');
     storedSource.sandboxNetworkPolicy!.private.rules![0]!.ports!.push(80);
     storedSource.sandboxNetworkPolicy!.dnsServers!.push('8.8.8.8');
     updateSession(storedSource);
     storedSource.protectedHttpEgressPolicy!.frozenAddresses[0]!.push('10.20.30.41');
     expect(shadow.session.sandboxNetworkPolicy).toEqual(frozen);
     expect(shadow.session.protectedHttpEgressPolicy).toEqual(frozenProtectedEgress);
+    expect(shadow.session.protectedResultTools).toEqual({ 'data-plugin': ['query', 'export'] });
     init(appId);
     expect(getOwnedSession(shadow.session.sessionId)?.sandboxNetworkPolicy).toEqual(frozen);
     expect(getOwnedSession(shadow.session.sessionId)?.protectedHttpEgressPolicy).toEqual(frozenProtectedEgress);
+    expect(getOwnedSession(shadow.session.sessionId)?.protectedResultTools).toEqual({ 'data-plugin': ['query', 'export'] });
   });
 
   it('publishes one isolated worktree proof atomically and hydrates only that shadow cwd', async () => {
@@ -3752,6 +3780,71 @@ describe('reactivateClosedSession()', () => {
 });
 
 // ─── updateSession() ─────────────────────────────────────────────────────
+
+describe('sessionTag atomic persistence', () => {
+  const tagAt = (seq: number, submittedSeq = 0): import('../src/services/session-tag-config.js').SessionTagState => ({
+    nonce: 'nonce-one',
+    messageId: 'om_card',
+    options: { options: [{ value: 'proj-a', text: 'Core service' }], toggles: [] },
+    selection: { path: ['proj-a'], toggles: {} },
+    seq,
+    submittedSeq,
+    sentAt: '2026-11-28T00:00:00.000Z',
+  });
+
+  it('keeps a newer tag through stale whole-row updates and deletion attempts', () => {
+    const session = createSession('chat-tag', 'root-tag', 'tag');
+    updateSessionTag(session.sessionId, () => tagAt(5, 4));
+    const stale = structuredClone(session);
+    stale.sessionTag = tagAt(2, 1);
+    stale.title = 'metadata only';
+    updateSession(stale);
+    expect(getSessionFresh(session.sessionId)?.sessionTag).toMatchObject({ seq: 5, submittedSeq: 4 });
+
+    const erased = structuredClone(session);
+    delete erased.sessionTag;
+    updateSession(erased);
+    init('test-app');
+    expect(getSession(session.sessionId)?.sessionTag).toMatchObject({ seq: 5, submittedSeq: 4 });
+  });
+
+  it('mutates the fresh row without rewinding unrelated session fields', () => {
+    const session = createSession('chat-tag-fresh', 'root-tag-fresh', 'before');
+    const staleSnapshot = structuredClone(session);
+    session.title = 'outside writer';
+    session.cliId = 'codex';
+    updateSession(session);
+
+    updateSessionTag(session.sessionId, current => {
+      expect(current).toBeUndefined();
+      expect(getSessionFresh(session.sessionId)).toMatchObject({ title: 'outside writer', cliId: 'codex' });
+      return tagAt(1, 0);
+    });
+    expect(staleSnapshot.title).toBe('before');
+    expect(getSessionFresh(session.sessionId)).toMatchObject({
+      title: 'outside writer', cliId: 'codex', sessionTag: { seq: 1 },
+    });
+  });
+
+  it('does not let an ordinary insert introduce a tag outside the dedicated writer', () => {
+    const session = createSession('chat-tag-insert-source', 'root-tag-insert-source', 'source');
+    const manual = {
+      ...structuredClone(session), sessionId: 'manual-tag-insert',
+      chatId: 'chat-tag-insert', rootMessageId: 'root-tag-insert', sessionTag: tagAt(1, 1),
+    };
+    updateSession(manual);
+    expect(getSessionFresh('manual-tag-insert')?.sessionTag).toBeUndefined();
+  });
+
+  it('rejects sequence regression even on the dedicated writer and allows explicit clear', () => {
+    const session = createSession('chat-tag-clear', 'root-tag-clear', 'tag');
+    updateSessionTag(session.sessionId, () => tagAt(3, 2));
+    expect(() => updateSessionTag(session.sessionId, () => tagAt(2, 1))).toThrow(/sequence regression/);
+    updateSessionTag(session.sessionId, current => ({ ...current!, submittedSeq: 3 }));
+    updateSessionTag(session.sessionId, () => undefined);
+    expect(getSessionFresh(session.sessionId)?.sessionTag).toBeUndefined();
+  });
+});
 
 describe('updateSession()', () => {
   it('should update a session in place', () => {
