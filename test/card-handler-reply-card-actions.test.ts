@@ -168,6 +168,12 @@ vi.mock('../src/global-config.js', () => ({
 
 const staticModelChoicesMock = vi.fn(() => ['fable', 'opus', 'sonnet', 'haiku']);
 const detectModelsMock = vi.fn(async () => null);
+// R16：写路径轻量 settings 快照严格目录判定（card-handler 直接 import 的适配器 helper）。
+const readClaudeReplaceCatalogueMock = vi.fn(() => null);
+// R17：共享 probe 上下文（canProbe/configDir/probeEnv 分层），默认模拟原生可探测。
+const modelCatalogProbeContextMock = vi.fn();
+// R13：模拟 Claude settings replaceBuiltInOptions 的同源严格标记。
+let catalogReplaceBuiltIn = false;
 const readTraexModelLoadsMock = vi.fn(async (..._args: any[]) => null as Map<string, number> | null);
 vi.mock('../src/services/traex-model-load.js', () => ({
   readTraexModelLoads: (...args: any[]) => readTraexModelLoadsMock(...args),
@@ -175,10 +181,22 @@ vi.mock('../src/services/traex-model-load.js', () => ({
 vi.mock('../src/services/model-catalog.js', () => ({
   staticModelChoices: (...args: any[]) => staticModelChoicesMock(...args),
   detectModels: (...args: any[]) => detectModelsMock(...args),
+  // 真实服务的 detectModelCatalog 返回与 models 同源的目录元数据；委托
+  // detectModelsMock 列表并按测试开关附加 replace 严格标记。
+  detectModelCatalog: (...args: any[]) => detectModelsMock(...args).then((models: any) => ({
+    models: Array.isArray(models) ? models : [],
+    ...(catalogReplaceBuiltIn ? { claudePickerReplace: true } : {}),
+  })),
   // Mirror the real helper: a non-empty live catalogue wins; static is only
   // the fallback when live probing returns null/empty.
   mergeModelChoices: (stat: string[], live: string[] | null) => ({ models: live && live.length ? [...live] : [...stat] }),
   runtimeExecutableForBotSelection: () => undefined,
+}));
+vi.mock('../src/adapters/cli/claude-model-catalog.js', () => ({
+  readClaudeReplaceCatalogue: (...args: any[]) => readClaudeReplaceCatalogueMock(...args),
+}));
+vi.mock('../src/dashboard/model-catalog-request.js', () => ({
+  modelCatalogProbeContext: (...args: any[]) => modelCatalogProbeContextMock(...args),
 }));
 
 import { buildDefaultModelPickerCard, buildSessionModelPickerCard, claudeSettingsPickerVersion, showSessionModelPicker } from '../src/im/lark/session-model-picker.js';
@@ -309,6 +327,20 @@ beforeEach(() => {
   deliverEphemeralOrReplyMock.mockClear();
   staticModelChoicesMock.mockReset().mockImplementation(() => ['fable', 'opus', 'sonnet', 'haiku']);
   detectModelsMock.mockReset().mockResolvedValue(null);
+  catalogReplaceBuiltIn = false;
+  readClaudeReplaceCatalogueMock.mockReset().mockReturnValue(null);
+  modelCatalogProbeContextMock.mockReset().mockImplementation((_key: string, botConfig: any, baseEnv: NodeJS.ProcessEnv) => ({
+    cliId: 'claude-code',
+    runtimeExecutable: undefined,
+    // 非空 runtimeContext：pickerLoad 对 traex 等 CLI 据此继续加载负载元数据。
+    runtimeContext: 'mock-probe-runtime-context',
+    probeEnv: baseEnv,
+    probeSettingsEnv: {},
+    fingerprint: undefined,
+    configDir: botConfig?.cliConfigDir,
+    canProbe: true,
+    wrapperCli: botConfig?.wrapperCli,
+  }));
   readTraexModelLoadsMock.mockReset().mockResolvedValue(null);
   remoteAccessEnabledMock.mockReset().mockReturnValue(false);
   platformTerminalBaseUrlMock.mockReset().mockReturnValue(null);
@@ -1037,6 +1069,196 @@ describe('/models bot defaults at top level', () => {
     expect(result.toast.type).toBe('success');
   });
 
+  it('rejects a default model pick whose cliConfigDir generation changed after the card was rendered', async () => {
+    const bot = adminBot();
+    bot.config.cliConfigDir = '/profiles/b';
+    vi.mocked(applyConfigField).mockClear();
+    const result = await handleCardAction(
+      defaultPick('a-only-model', { cli_config_dir: '/profiles/a' }),
+      depsWith(undefined),
+      LARK_APP_ID,
+    );
+    expect(result.toast.type).toBe('warning');
+    expect(applyConfigField).not.toHaveBeenCalled();
+  });
+
+  it('R13: replace 目录开启后，replace 前发出的旧卡仍选内置 opus 时按当前严格目录拒绝落盘', async () => {
+    const bot = adminBot();
+    bot.config.cliConfigDir = '/profiles/replace';
+    // 当前 settings 代际为 replace=true，轻量快照守卫返回权威目录只有 custom-model。
+    readClaudeReplaceCatalogueMock.mockReturnValue({ models: ['custom-model'], identity: 'gen-replace-a' });
+    vi.mocked(findConfigField).mockReturnValue(modelSpec);
+    vi.mocked(coerceConfigValue).mockReturnValue({ ok: true, value: 'opus' } as any);
+    vi.mocked(applyConfigField).mockClear();
+
+    // 旧卡片的 action 值仍携带渲染时的目录代际（与当前目录一致），但选项里有
+    // replace 开启前的内置模型 opus——目录代际守卫放行，严格目录守卫必须拦下。
+    const result = await handleCardAction(
+      defaultPick('opus', { cli_config_dir: '/profiles/replace' }),
+      depsWith(undefined),
+      LARK_APP_ID,
+    );
+    expect(result.toast.type).toBe('warning');
+    expect(applyConfigField).not.toHaveBeenCalled();
+  });
+
+  it('R13: replace 严格目录内的声明模型正常落盘，并把严格名单与代际身份传入写锁前置条件', async () => {
+    const bot = adminBot();
+    bot.config.cliConfigDir = '/profiles/replace';
+    // 写路径轻量快照 seam。
+    readClaudeReplaceCatalogueMock.mockReturnValue({ models: ['custom-model'], identity: 'gen-replace-a' });
+    // 保存后重建卡片仍走 picker 数据 seam（服务 mock 的 replace 标记驱动严格卡片）。
+    catalogReplaceBuiltIn = true;
+    detectModelsMock.mockResolvedValue(['custom-model']);
+    vi.mocked(findConfigField).mockReturnValue(modelSpec);
+    vi.mocked(coerceConfigValue).mockReturnValue({ ok: true, value: 'custom-model' } as any);
+    vi.mocked(applyConfigField).mockImplementation(async (_app, _spec, value) => {
+      bot.config.model = value;
+      return { ok: true, newText: 'custom-model' } as any;
+    });
+
+    const result = await handleCardAction(
+      defaultPick('custom-model', { cli_config_dir: '/profiles/replace' }),
+      depsWith(undefined),
+      LARK_APP_ID,
+    );
+    expect(result.toast.type).toBe('success');
+    expect(applyConfigField).toHaveBeenCalledWith(
+      LARK_APP_ID, modelSpec, 'custom-model',
+      expect.objectContaining({
+        selectionKey: 'claude-code',
+        cliConfigDir: '/profiles/replace',
+        strictPickerModels: ['custom-model'],
+        strictConfigIdentity: 'gen-replace-a',
+      }),
+    );
+    // 保存后重建的响应卡片同样是严格目录：只有清除项与声明模型。
+    const refreshedSelect = result.card.data.elements.flatMap((e: any) => e.actions ?? [])
+      .find((action: any) => action.value?.action === 'models_default_pick');
+    expect(refreshedSelect.options.map((option: any) => option.value)).toEqual(['__unset__', 'custom-model']);
+    // R17：轻量 helper 必须复用共享 probe 上下文解析出的 configDir/env 分层。
+    expect(readClaudeReplaceCatalogueMock).toHaveBeenCalledWith(
+      expect.objectContaining({ configDir: '/profiles/replace' }),
+    );
+  });
+
+  it('R17: readIsolation 使 probe 上下文 canProbe=false 时不读源 profile 严格名单，按普通前置落盘', async () => {
+    const bot = adminBot();
+    bot.config.cliConfigDir = '/profiles/source-profile';
+    bot.config.readIsolation = true;
+    // 即使 helper seam 返回严格名单，canProbe=false 时也不得调用它。
+    readClaudeReplaceCatalogueMock.mockReturnValue({ models: ['source-only-model'], identity: 'source-gen' });
+    modelCatalogProbeContextMock.mockReturnValue({
+      cliId: 'claude-code', canProbe: false, configDir: '/profiles/isolated-redirect',
+      probeEnv: {}, probeSettingsEnv: {},
+    });
+    vi.mocked(findConfigField).mockReturnValue(modelSpec);
+    vi.mocked(coerceConfigValue).mockReturnValue({ ok: true, value: 'custom-model' } as any);
+    vi.mocked(applyConfigField).mockImplementation(async (_app, _spec, value) => {
+      bot.config.model = value;
+      return { ok: true, newText: 'custom-model' } as any;
+    });
+
+    const result = await handleCardAction(
+      defaultPick('custom-model', { cli_config_dir: '/profiles/source-profile' }),
+      depsWith(undefined),
+      LARK_APP_ID,
+    );
+    expect(result.toast.type).toBe('success');
+    expect(readClaudeReplaceCatalogueMock).not.toHaveBeenCalled();
+    expect(applyConfigField).toHaveBeenCalledWith(
+      LARK_APP_ID, modelSpec, 'custom-model',
+      expect.objectContaining({ selectionKey: 'claude-code' }),
+    );
+    const precondition = vi.mocked(applyConfigField).mock.calls[0][3] as Record<string, unknown>;
+    expect(precondition).not.toHaveProperty('strictPickerModels');
+    expect(precondition).not.toHaveProperty('strictConfigIdentity');
+  });
+
+  it('R16: 点击 __unset__ 清除时不调用 replace 快照探测，直接落盘 null 且不带严格前置', async () => {
+    const bot = adminBot();
+    bot.config.cliConfigDir = '/profiles/replace';
+    // 即使当前确实处于 replace 严格代际，清除动作也不需要目录校验。
+    readClaudeReplaceCatalogueMock.mockReturnValue({ models: ['custom-model'], identity: 'gen-replace-a' });
+    vi.mocked(findConfigField).mockReturnValue(modelSpec);
+    vi.mocked(applyConfigField).mockImplementation(async (_app, _spec, value) => {
+      bot.config.model = value ?? undefined;
+      return { ok: true, newText: 'cleared' } as any;
+    });
+
+    const result = await handleCardAction(
+      defaultPick('__unset__', { cli_config_dir: '/profiles/replace' }),
+      depsWith(undefined),
+      LARK_APP_ID,
+    );
+    expect(result.toast.type).toBe('success');
+    expect(readClaudeReplaceCatalogueMock).not.toHaveBeenCalled();
+    expect(applyConfigField).toHaveBeenCalledWith(
+      LARK_APP_ID, modelSpec, null,
+      expect.objectContaining({ selectionKey: 'claude-code', cliConfigDir: '/profiles/replace' }),
+    );
+    const precondition = vi.mocked(applyConfigField).mock.calls[0][3] as Record<string, unknown>;
+    expect(precondition).not.toHaveProperty('strictPickerModels');
+    expect(precondition).not.toHaveProperty('strictConfigIdentity');
+  });
+
+  it('R16: 非 Claude 选择（codex 有效卡片）跳过 replace 快照守卫，按普通前置落盘', async () => {
+    const bot = adminBot();
+    bot.config.cliId = 'codex';
+    vi.mocked(findConfigField).mockReturnValue(modelSpec);
+    vi.mocked(coerceConfigValue).mockReturnValue({ ok: true, value: 'gpt-5' } as any);
+    vi.mocked(applyConfigField).mockImplementation(async (_app, _spec, value) => {
+      bot.config.model = value;
+      return { ok: true, newText: 'gpt-5' } as any;
+    });
+
+    const result = await handleCardAction(
+      defaultPick('gpt-5', { selection_key: 'codex' }),
+      depsWith(undefined),
+      LARK_APP_ID,
+    );
+    expect(result.toast.type).toBe('success');
+    expect(readClaudeReplaceCatalogueMock).not.toHaveBeenCalled();
+    expect(applyConfigField).toHaveBeenCalledWith(
+      LARK_APP_ID, modelSpec, 'gpt-5',
+      expect.objectContaining({ selectionKey: 'codex' }),
+    );
+    const precondition = vi.mocked(applyConfigField).mock.calls[0][3] as Record<string, unknown>;
+    expect(precondition).not.toHaveProperty('strictPickerModels');
+    expect(precondition).not.toHaveProperty('strictConfigIdentity');
+  });
+
+  it('R18: customModelsOnly 独占时跳过 settings replace 守卫，Bot custom 名单内选择正常落盘', async () => {
+    const bot = adminBot();
+    bot.config.customModelsOnly = true;
+    bot.config.customModels = ['team-model'];
+    bot.config.cliConfigDir = '/profiles/replace';
+    // settings replace 名单与 Bot custom 名单冲突：若错误套用 settings 守卫，team-model 会被拒。
+    readClaudeReplaceCatalogueMock.mockReturnValue({ models: ['settings-model'], identity: 'gen-settings' });
+    vi.mocked(findConfigField).mockReturnValue(modelSpec);
+    vi.mocked(coerceConfigValue).mockReturnValue({ ok: true, value: 'team-model' } as any);
+    vi.mocked(applyConfigField).mockImplementation(async (_app, _spec, value) => {
+      bot.config.model = value;
+      return { ok: true, newText: 'team-model' } as any;
+    });
+
+    const result = await handleCardAction(
+      defaultPick('team-model', { cli_config_dir: '/profiles/replace' }),
+      depsWith(undefined),
+      LARK_APP_ID,
+    );
+    expect(result.toast.type).toBe('success');
+    // customModelsOnly 优先级更高：settings replace 快照守卫整条不进入。
+    expect(readClaudeReplaceCatalogueMock).not.toHaveBeenCalled();
+    expect(applyConfigField).toHaveBeenCalledWith(
+      LARK_APP_ID, modelSpec, 'team-model',
+      expect.objectContaining({ selectionKey: 'claude-code' }),
+    );
+    const precondition = vi.mocked(applyConfigField).mock.calls[0][3] as Record<string, unknown>;
+    expect(precondition).not.toHaveProperty('strictPickerModels');
+    expect(precondition).not.toHaveProperty('strictConfigIdentity');
+  });
+
   it.each([false, true])('top-level /models shows bot defaults with an existing flat session: %s', async existing => {
     adminBot();
     const ds = makeDs({ scope: 'chat', sessionOverrides: { model: 'session-model' } });
@@ -1081,7 +1303,7 @@ describe('/models bot defaults at top level', () => {
     });
     const result = await handleCardAction(defaultPick('haiku', { field: 'cli' }), depsWith(ds), LARK_APP_ID);
     expect(applyConfigField).toHaveBeenCalledWith(LARK_APP_ID, modelSpec, 'haiku', {
-      selectionKey: 'claude-code', requireLaunchModelSupport: true, requirePickerModelChoice: true, actorOpenId: OWNER,
+      selectionKey: 'claude-code', requireLaunchModelSupport: true, requirePickerModelChoice: true, actorOpenId: OWNER, cliConfigDir: '',
     });
     expect(bot.config.model).toBe('haiku');
     expect(ds.session.model).toBe('session-model');
@@ -1122,10 +1344,17 @@ describe('/models bot defaults at top level', () => {
 
   it.each(['cli', 'backend'])('does not stamp old model choices with changed defaults after saving: %s', async change => {
     const bot = adminBot();
-    let resolve!: (models: string[] | null) => void;
-    let started!: () => void;
-    const detectionStarted = new Promise<void>(r => { started = r; });
-    detectModelsMock.mockImplementation(() => { started(); return new Promise(r => { resolve = r; }); });
+    let resolveDetection!: (models: string[] | null) => void;
+    let markStarted!: () => void;
+    const detectionStarted = new Promise<void>(r => { markStarted = r; });
+    // R13 后点击链路在写前严格目录解析与写后卡片重建各读一次目录；真实服务层
+    // 有 in-flight 去重与 TTL 缓存，这里让所有调用共享同一个受控探测结果。
+    const detection = new Promise<(string[] | null)>(resolve => { resolveDetection = resolve; });
+    let firstDetectionCall = true;
+    detectModelsMock.mockImplementation(() => {
+      if (firstDetectionCall) { firstDetectionCall = false; markStarted(); }
+      return detection;
+    });
     vi.mocked(findConfigField).mockReturnValue(modelSpec);
     vi.mocked(coerceConfigValue).mockReturnValue({ ok: true, value: 'haiku' } as any);
     vi.mocked(applyConfigField).mockImplementation(async () => { bot.config.model = 'haiku'; return { ok: true, newText: 'haiku', effect: 'next-session' } as any; });
@@ -1133,7 +1362,7 @@ describe('/models bot defaults at top level', () => {
     await detectionStarted;
     if (change === 'cli') bot.config.cliId = 'codex';
     else bot.config.backendType = 'riff';
-    resolve(['opus', 'sonnet']);
+    resolveDetection(['opus', 'sonnet']);
     const result = await pending;
     expect(result.toast.type).toBe('success');
     expect(result.card).toBeUndefined();
@@ -1170,7 +1399,7 @@ describe('/models bot defaults at top level', () => {
       return { ok: true, newText: 'high', effect: 'next-session' } as any;
     });
     const result = await handleCardAction(effortPick(), depsWith(ds), LARK_APP_ID);
-    expect(applyConfigField).toHaveBeenCalledWith(LARK_APP_ID, effortSpec, 'high', { selectionKey: 'claude-code', model: 'opus', requireLaunchModelSupport: true, actorOpenId: OWNER });
+    expect(applyConfigField).toHaveBeenCalledWith(LARK_APP_ID, effortSpec, 'high', { selectionKey: 'claude-code', model: 'opus', requireLaunchModelSupport: true, actorOpenId: OWNER, cliConfigDir: '' });
     expect(ds.session.reasoningEffort).toBe('low');
     const select = result.card.data.elements.filter((e: any) => e.tag === 'action')[1].actions[0];
     expect(select.initial_option).toBe('high');
@@ -1182,7 +1411,7 @@ describe('/models bot defaults at top level', () => {
     vi.mocked(findConfigField).mockReturnValue(effortSpec);
     vi.mocked(applyConfigField).mockImplementation(async () => { bot.config.reasoningEffort = undefined; return { ok: true, newText: 'default' } as any; });
     const result = await handleCardAction(effortPick('__unset__'), depsWith(undefined), LARK_APP_ID);
-    expect(applyConfigField).toHaveBeenCalledWith(LARK_APP_ID, effortSpec, null, { selectionKey: 'claude-code', model: 'opus', requireLaunchModelSupport: true, actorOpenId: OWNER });
+    expect(applyConfigField).toHaveBeenCalledWith(LARK_APP_ID, effortSpec, null, { selectionKey: 'claude-code', model: 'opus', requireLaunchModelSupport: true, actorOpenId: OWNER, cliConfigDir: '' });
     expect(bot.config.model).toBe('opus');
     expect(result.toast.type).toBe('success');
   });
@@ -1260,7 +1489,7 @@ describe('/models bot defaults at top level', () => {
     });
     const result = await handleCardAction(defaultPick('__unset__'), depsWith(undefined), LARK_APP_ID);
     expect(applyConfigField).toHaveBeenCalledWith(LARK_APP_ID, modelSpec, null, {
-      selectionKey: 'claude-code', requireLaunchModelSupport: true, requirePickerModelChoice: true, actorOpenId: OWNER,
+      selectionKey: 'claude-code', requireLaunchModelSupport: true, requirePickerModelChoice: true, actorOpenId: OWNER, cliConfigDir: '',
     });
     expect(result.toast.type).toBe('success');
   });
