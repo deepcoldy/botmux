@@ -19,7 +19,7 @@ import {
 import type { FleetBotSpec, FleetGroupResolution } from './fleet-supervisor.js';
 import { pidAlive } from './fleet-supervisor.js';
 import { resolveEntrySpawn } from './self-spawn.js';
-import { readFleetState } from './fleet-state-store.js';
+import { readFleetState, readFleetStateSnapshot } from './fleet-state-store.js';
 import { resolveBotmuxDataDir } from './data-dir.js';
 import {
   enqueueFleetCommand,
@@ -692,12 +692,16 @@ export function projectFleetStatus(
  * on its next tick, but status should never lie about liveness in the meantime.
  */
 export function readFleetStatus(statePath: string = fleetStatePath()): FleetStatus {
-  const state = readFleetState(statePath);
+  return readFleetStatusSnapshot(statePath).status;
+}
+
+export function readFleetStatusSnapshot(statePath: string = fleetStatePath()) {
+  const { kind, state } = readFleetStateSnapshot(statePath);
   const status = projectFleetStatus(state);
-  if (!state || state.supervisorPid <= 1) return status;
-  const inspection = inspectSupervisorState(state);
-  status.supervisorAlive = inspection.status === 'exact';
-  return status;
+  if (state && state.supervisorPid > 1) {
+    status.supervisorAlive = inspectSupervisorState(state).status === 'exact';
+  }
+  return { kind, status };
 }
 
 /** Block for `ms` without a busy-spin (one-shot CLI; stalling its loop is fine). */

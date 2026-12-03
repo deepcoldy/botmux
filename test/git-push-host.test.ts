@@ -37,7 +37,15 @@ function fixture() {
   let revoked = false, dispatched = 0;
   const run = async (invocation: BytedcliChildInvocation) => {
     calls.push(invocation);
-    if (invocation.argv.includes('get-codebase-jwt-token')) return { stdout: Buffer.from('{"status":"success","data":{"jwt":"code-secret"}}'), stderr: Buffer.alloc(0), exitCode: 0 };
+    if (invocation.argv.includes('get-codebase-jwt-token')) {
+      // bytedcli 0.199.0 requires an explicit global site for a borrowed user JWT.
+      const site = invocation.argv.indexOf('--site');
+      if (site < 0 || site > invocation.argv.indexOf('auth') || invocation.argv[site + 1] !== 'cn') {
+        return { stdout: Buffer.from('{"status":"error","data":null,"error":{"code":"AUTH_REQUEST_JWT_SITE_REQUIRED"}}'),
+          stderr: Buffer.alloc(0), exitCode: 1 };
+      }
+      return { stdout: Buffer.from('{"status":"success","data":{"jwt":"code-secret"}}'), stderr: Buffer.alloc(0), exitCode: 0 };
+    }
     // Replace only the remote transport with a private local bare repository.
     // Keep the actual production bwrap root, Git executable and clean env.
     const args = [...invocation.argv];
@@ -107,7 +115,7 @@ describe.skipIf(process.platform !== 'linux')('isolated host Git push', () => {
     expect(f.calls.filter(call => call.argv.includes('get-codebase-jwt-token'))).toHaveLength(1);
     await executor.close(); expect(readdirSync(join(root, 'requests'))).toEqual([]);
   });
-  it('imports an incremental bundle and pushes its fixed commit in a clean isolated bare repository', async () => {
+  it('exchanges a scoped CN user JWT and pushes an incremental bundle in a clean isolated bare repository', async () => {
     const f = fixture(); const result = await f.runner(f.input);
     expect(result.exitCode).toBe(0); expect(f.dispatched()).toBe(1);
     expect(f.git(f.remote, 'rev-parse', 'refs/heads/topic/test').toString().trim()).toBe(f.commit);
