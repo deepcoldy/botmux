@@ -14,6 +14,7 @@
  */
 
 import { existsSync, readFileSync, statSync, mkdirSync, unlinkSync } from 'node:fs';
+import { withFileLockSync } from '../utils/file-lock.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { join, dirname } from 'node:path';
 import { config } from '../config.js';
@@ -225,27 +226,101 @@ export function resolveTeamRoleFile(larkAppId: string): string | null {
   return readRoleFile(teamRoleFilePath(larkAppId), teamCacheKey(larkAppId), `team app=${larkAppId}`);
 }
 
-/** Write or overwrite the team-level role for a bot. */
-export function writeTeamRoleFile(larkAppId: string, content: string): void {
-  const filePath = teamRoleFilePath(larkAppId);
-  mkdirSync(dirname(filePath), { recursive: true });
-  const trimmed = truncateToByteLimit(content.trim());
-  atomicWriteFileSync(filePath, trimmed);
-  cache.delete(teamCacheKey(larkAppId));
-  logger.info(`[role] wrote team app=${larkAppId} file=${filePath} (${Buffer.byteLength(trimmed, 'utf-8')} bytes)`);
+/** Paths and lock shared by interactive writers and batched role/skill writes. */
+export function teamRolePaths(larkAppId: string, dataDir = config.session.dataDir) {
+  if (!/^[A-Za-z0-9_-]+$/.test(larkAppId)) throw new Error('invalid_role_app');
+  const dir = join(dataDir, 'team-roles');
+  return { role: join(dir, `${larkAppId}.md`), meta: join(dir, `${larkAppId}.meta.json`) };
 }
 
-/** Delete the team-level role for a bot. */
-export function deleteTeamRoleFile(larkAppId: string): boolean {
-  const filePath = teamRoleFilePath(larkAppId);
+export function withTeamRoleLock<T>(larkAppId: string, operation: () => T, dataDir = config.session.dataDir): T {
+  const path = teamRolePaths(larkAppId, dataDir).role;
+  mkdirSync(dirname(path), { recursive: true });
+  return withFileLockSync(path, operation);
+}
+
+export interface TeamRoleValue { role: string; injectMode: RoleInjectMode }
+
+function readTeamRoleText(path: string): string | null {
+  try { return readFileSync(path, 'utf8'); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+export class TeamRoleReadError extends Error {
+  constructor(cause: unknown) {
+    super('role_read_failed', { cause });
+  }
+}
+
+/** Call under the team role lock when a subsequent write depends on this value. */
+export function readTeamRoleStrict(larkAppId: string, dataDir = config.session.dataDir): TeamRoleValue {
+  if (!larkAppId) return { role: '', injectMode: 'every' };
+  const paths = teamRolePaths(larkAppId, dataDir);
   try {
-    unlinkSync(filePath);
-    cache.delete(teamCacheKey(larkAppId));
-    logger.info(`[role] deleted team app=${larkAppId} file=${filePath}`);
+    return { role: readTeamRoleText(paths.role) ?? '', injectMode: readTeamRoleInjectModeStrict(larkAppId, dataDir) };
+  } catch (cause) {
+    throw new TeamRoleReadError(cause);
+  }
+}
+
+/** Call under the team role lock to get a coherent display snapshot. */
+export function readTeamRoleForDisplay(larkAppId: string, dataDir = config.session.dataDir): TeamRoleValue {
+  if (!larkAppId) return { role: '', injectMode: 'every' };
+  return { role: readTeamRoleText(teamRolePaths(larkAppId, dataDir).role) ?? '',
+    injectMode: readTeamRoleInjectMode(larkAppId, dataDir) };
+}
+
+function setTeamRoleFile(path: string, text: string | null): boolean {
+  if (text !== null) {
+    atomicWriteFileSync(path, text);
     return true;
-  } catch (err: any) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
-    logger.warn(`[role] failed to delete ${filePath}: ${err?.message ?? err}`);
+  }
+  try { unlinkSync(path); return true; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+export function invalidateTeamRoleCache(larkAppId: string): void {
+  cache.delete(teamCacheKey(larkAppId));
+}
+
+export function updateTeamRole(larkAppId: string, update: Partial<TeamRoleValue>,
+  expected?: TeamRoleValue, dataDir = config.session.dataDir): (TeamRoleValue & { deleted: boolean }) | null {
+  return withTeamRoleLock(larkAppId, () => {
+    const paths = teamRolePaths(larkAppId, dataDir);
+    if (expected) {
+      const before = readTeamRoleStrict(larkAppId, dataDir);
+      if (before.role !== expected.role || before.injectMode !== expected.injectMode) return null;
+    }
+    let deleted = false;
+    if (update.role !== undefined) {
+      const role = normalizeRoleContent(update.role);
+      const changed = setTeamRoleFile(paths.role, role || null);
+      deleted = changed && !role;
+      invalidateTeamRoleCache(larkAppId);
+    }
+    if (update.injectMode !== undefined) {
+      setTeamRoleFile(paths.meta, update.injectMode === 'once' ? JSON.stringify({ inject: 'once' }) : null);
+    }
+    const role = update.role === undefined ? readTeamRoleText(paths.role) ?? '' : normalizeRoleContent(update.role);
+    const injectMode = update.injectMode ?? readTeamRoleInjectMode(larkAppId, dataDir);
+    return { role, injectMode, deleted };
+  }, dataDir);
+}
+
+export function writeTeamRoleFile(larkAppId: string, content: string): void {
+  updateTeamRole(larkAppId, { role: content });
+}
+
+export function deleteTeamRoleFile(larkAppId: string): boolean {
+  try { return updateTeamRole(larkAppId, { role: '' })?.deleted === true; }
+  catch (error) {
+    logger.warn(`[role] failed to delete team app=${larkAppId}: ${error instanceof Error ? error.message : error}`);
     return false;
   }
 }
@@ -317,26 +392,18 @@ function writeRoleMeta(larkAppId: string, chatId: string, meta: RoleMeta): void 
   atomicWriteFileSync(fp, JSON.stringify(meta));
 }
 
-/** Absolute path to the bot-level default role metadata sidecar (sits next to
- *  the team role .md, keyed by app only — no chat). */
-function teamRoleMetaFilePath(larkAppId: string): string {
-  return join(config.session.dataDir, 'team-roles', `${larkAppId}.meta.json`);
-}
-
 /**
  * Strict bot-level injection-mode read for compare-and-set. Only an actually
  * absent sidecar means the legacy 'every' default: an unreadable or malformed
  * sidecar must not be mistaken for a matching expected value.
  */
-export function readTeamRoleInjectModeStrict(larkAppId: string): RoleInjectMode {
+export function readTeamRoleInjectModeStrict(larkAppId: string, dataDir = config.session.dataDir): RoleInjectMode {
   if (!larkAppId) return 'every';
-  let raw: string;
-  try {
-    raw = readFileSync(teamRoleMetaFilePath(larkAppId), 'utf-8');
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return 'every';
-    throw err;
-  }
+  return decodeTeamRoleMode(readTeamRoleText(teamRolePaths(larkAppId, dataDir).meta));
+}
+
+function decodeTeamRoleMode(raw: string | null): RoleInjectMode {
+  if (raw === null) return 'every';
   const parsed: unknown = JSON.parse(raw);
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('invalid team role inject mode metadata');
@@ -354,24 +421,12 @@ export function readTeamRoleInjectModeStrict(larkAppId: string): RoleInjectMode 
  * without touching each chat individually. Display paths keep this tolerant
  * behavior; conditional writes use readTeamRoleInjectModeStrict instead.
  */
-export function readTeamRoleInjectMode(larkAppId: string): RoleInjectMode {
+export function readTeamRoleInjectMode(larkAppId: string, dataDir = config.session.dataDir): RoleInjectMode {
   try {
-    return readTeamRoleInjectModeStrict(larkAppId);
+    return readTeamRoleInjectModeStrict(larkAppId, dataDir);
   } catch {
     return 'every';
   }
-}
-
-/** Persist the bot-level default injection mode. 'every' removes the sidecar. */
-export function writeTeamRoleInjectMode(larkAppId: string, mode: RoleInjectMode): void {
-  const fp = teamRoleMetaFilePath(larkAppId);
-  if (mode === 'once') {
-    mkdirSync(dirname(fp), { recursive: true });
-    atomicWriteFileSync(fp, JSON.stringify({ inject: 'once' }));
-  } else {
-    try { unlinkSync(fp); } catch { /* already absent */ }
-  }
-  logger.info(`[role] team inject mode app=${larkAppId} => ${mode}`);
 }
 
 /**
