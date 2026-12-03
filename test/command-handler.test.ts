@@ -91,6 +91,7 @@ vi.mock('../src/core/daemon-ipc-auth.js', async (importOriginal) => {
 
 vi.mock('../src/global-config.js', () => ({
   readGlobalConfig: vi.fn(() => ({})),
+  readRawGlobalSessionEnv: vi.fn(() => undefined),
   // The empty machine config has no raw secret names to redact. Keep title
   // admission's real isolation checks active instead of failing on a missing mock export.
   configuredProtectedMcpEnvKeys: vi.fn(() => []),
@@ -514,6 +515,11 @@ vi.mock('../src/core/worker-pool.js', () => ({
   // factory mock must export it or the call is `undefined` at runtime and the
   // resume reply dies inside handleCommand's catch. Default = headless.
   dshRuntimeForSession: vi.fn((): 'official' | 'tui' | undefined => undefined),
+  // The R2 env-consistency fix routes the receipt freshness probe through the
+  // session-composed env helper. These /adopt unit fixtures have no bot env
+  // overlay, so the stub returns undefined → resumeSuccessMessage keeps the
+  // pre-fix no-probe-env behaviour the wording assertions expect.
+  resumeProbeEnvForSession: vi.fn((): NodeJS.ProcessEnv | undefined => undefined),
 }));
 
 vi.mock('../src/utils/daemon-discovery.js', () => ({
@@ -612,10 +618,22 @@ vi.mock('../src/services/revoke-trigger-user-auth.js', () => ({
   revokeTriggerUserAuth: vi.fn(async () => ({
     ok: true,
     openId: 'ou_sender',
-    removed: { larkCli: false, bytedcli: false, userToken: false },
+    removed: { larkCli: false, bytedcli: false, meego: false, userToken: false },
     remoteLogout: { larkCli: 'skipped', bytedcli: 'skipped' },
     identitiesDropped: 0,
   })),
+  revokeAllTriggerUserAuth: vi.fn(async () => ({
+    ok: true,
+    openId: 'ou_sender',
+    removed: { larkCli: false, bytedcli: false, meego: true, userToken: false },
+    remoteLogout: { larkCli: 'skipped', bytedcli: 'skipped' },
+    identitiesDropped: 0,
+  })),
+}));
+
+vi.mock('../src/core/platform-credential-source.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/core/platform-credential-source.js')>(),
+  platformUnionIdFor: vi.fn(async () => null),
 }));
 
 vi.mock('../src/utils/user-token.js', () => ({
@@ -840,7 +858,8 @@ import { createRepoWorktree, pushWorktreeBranch, isLinkedWorktree, mainWorktreeF
 import { discoverAdoptableSessions, validateAdoptTarget } from '../src/core/session-discovery.js';
 import { listCodexAppThreads } from '../src/services/codex-app-threads.js';
 import { discoverSlashCommandsForAdapter } from '../src/core/command-discovery.js';
-import { revokeTriggerUserAuth } from '../src/services/revoke-trigger-user-auth.js';
+import { revokeAllTriggerUserAuth, revokeTriggerUserAuth } from '../src/services/revoke-trigger-user-auth.js';
+import { platformUnionIdFor } from '../src/core/platform-credential-source.js';
 
 // ─── Fixtures ───────────────────────────────────────────────────────────────
 
@@ -4371,6 +4390,51 @@ describe('handleCommand', () => {
   });
 
   describe('/close', () => {
+    it.each([
+      ['same thread, old card frozen', 'thread', ROOT_ID, true, 'text'],
+      ['same thread, old card withdrawn', 'thread', ROOT_ID, false, 'interactive'],
+      ['the old card lives in another thread', 'thread', 'om_other', true, 'interactive'],
+      ['old card predates routing keys', 'thread', undefined, true, 'interactive'],
+      ['continuous group session', 'chat', ROOT_ID, true, 'interactive'],
+    ] as const)('confirms at the command location: %s', async (_case, scope, oldRoot, delivered, type) => {
+      const ds = makeDaemonSession({ scope, streamCardId: 'om_old',
+        streamCardReplyTargetKey: oldRoot ? `thread:${oldRoot}` : undefined });
+      const deps = makeDeps(ds);
+      vi.mocked(closeSession).mockImplementationOnce(async (_id, options) => {
+        options?.onClosedCardQueued?.(Promise.resolve(delivered), ds.streamCardReplyTargetKey);
+        return { ok: true, outcome: 'closed', alreadyClosed: false, known: true };
+      });
+      await handleCommand('/close', ROOT_ID, makeLarkMessage('/close'), deps, LARK_APP_ID);
+      if (type === 'text') {
+        expect(deps.sessionReply).toHaveBeenCalledWith(ROOT_ID, '🛑 会话已关闭', 'text', LARK_APP_ID, 'msg_001');
+        expect(deliverEphemeralOrReply).not.toHaveBeenCalled();
+      } else {
+        expect(deliverEphemeralOrReply).toHaveBeenCalledOnce();
+      }
+    });
+
+    it('keeps resume available at the command if the old card is still unconfirmed at the deadline', async () => {
+      vi.useFakeTimers();
+      try {
+        const ds = makeDaemonSession({ scope: 'thread', streamCardId: 'om_old', streamCardReplyTargetKey: `thread:${ROOT_ID}` });
+        const deps = makeDeps(ds);
+        let confirm!: (success: boolean) => void;
+        vi.mocked(closeSession).mockImplementationOnce(async (_id, options) => {
+          options?.onClosedCardQueued?.(new Promise(resolve => { confirm = resolve; }), ds.streamCardReplyTargetKey);
+          return { ok: true, outcome: 'closed', alreadyClosed: false, known: true };
+        });
+        const closing = handleCommand('/close', ROOT_ID, makeLarkMessage('/close'), deps, LARK_APP_ID);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(deps.sessionReply).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1_500);
+        await closing;
+        expect(deliverEphemeralOrReply).toHaveBeenCalledOnce();
+        confirm(true);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(deps.sessionReply).toHaveBeenCalledTimes(1);
+      } finally { vi.useRealTimers(); }
+    });
+
     it.each(['/close', '/close wt', '/close wt --yes --state=unsafe'])('%s fails closed in durable primary before local close or worktree cleanup', async content => {
       process.env.BOTMUX_COORDINATION_MODE = 'primary';
       try {
@@ -8405,6 +8469,8 @@ describe('handleCommand', () => {
   describe('/logout', () => {
     beforeEach(() => {
       vi.mocked(revokeTriggerUserAuth).mockClear();
+      vi.mocked(revokeAllTriggerUserAuth).mockClear();
+      vi.mocked(platformUnionIdFor).mockClear();
     });
 
     it('revokes only the sender, even when the text names someone else', async () => {
@@ -8419,6 +8485,40 @@ describe('handleCommand', () => {
       const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
       expect(replyContent.length).toBeGreaterThan(0);
       expect(replyContent).not.toContain('ou_other');
+    });
+
+    it('/logout all uses the cross-bot revocation and resolves sibling brands from bots.json', async () => {
+      vi.mocked(loadBotConfigs).mockReturnValueOnce([
+        { larkAppId: 'app-1', brand: 'feishu' },
+        { larkAppId: 'app-2', brand: 'lark' },
+      ] as any);
+      const deps = makeDeps();
+      await handleCommand('/logout', ROOT_ID, makeLarkMessage('/logout all'), deps, LARK_APP_ID);
+      expect(revokeAllTriggerUserAuth).toHaveBeenCalledTimes(1);
+      expect(revokeTriggerUserAuth).not.toHaveBeenCalled();
+      const args = vi.mocked(revokeAllTriggerUserAuth).mock.calls[0]![0] as {
+        openId: string; appId: string; brand: string; brandOf: (appId: string) => string | undefined;
+      };
+      expect(args).toMatchObject({ openId: 'ou_sender', appId: 'app-1', brand: 'feishu' });
+      expect(args.brandOf('app-2')).toBe('lark');
+      expect(args.brandOf('app-missing')).toBeUndefined();
+      const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
+      expect(replyContent).toContain(t('cmd.logout.ok_all', undefined, 'zh'));
+    });
+
+    it('/logout all reports the real partial scope when the sender union stays unresolved', async () => {
+      vi.mocked(revokeAllTriggerUserAuth)
+        .mockResolvedValueOnce({ ok: false, error: 'person_unresolved' })
+        .mockResolvedValueOnce({ ok: false, error: 'person_unresolved' });
+      const deps = makeDeps();
+      await handleCommand('/logout', ROOT_ID, makeLarkMessage('/logout all'), deps, LARK_APP_ID);
+
+      expect(platformUnionIdFor).toHaveBeenCalledExactlyOnceWith('app-1', 'ou_sender');
+      expect(revokeAllTriggerUserAuth).toHaveBeenCalledTimes(2);
+      expect(revokeTriggerUserAuth).toHaveBeenCalledTimes(1);
+      const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
+      expect(replyContent).toContain(t('cmd.logout.ok_partial_all', undefined, 'zh'));
+      expect(replyContent).not.toContain(t('cmd.logout.ok_all', undefined, 'zh'));
     });
 
     it('does not revoke when the sender id is unusable', async () => {
@@ -8540,7 +8640,7 @@ describe('handleCommand', () => {
           const { requestMeegoLogin } = await import('../src/services/meego-auth.js');
           const deps = makeDeps(makeDaemonSession({ chatType: 'group' }));
           await handleCommand('/login', ROOT_ID, makeLarkMessage('/login meego'), deps, LARK_APP_ID);
-          expect(requestMeegoLogin).toHaveBeenCalledExactlyOnceWith('ou_sender', undefined);
+          expect(requestMeegoLogin).toHaveBeenCalledExactlyOnceWith('ou_sender', undefined, LARK_APP_ID);
           const [, openId, dmText] = vi.mocked(sendUserMessage).mock.calls[0]!;
           expect(openId).toBe('ou_sender');
           expect(dmText).toContain('https://meego.example/device?code=M1');
@@ -8555,7 +8655,7 @@ describe('handleCommand', () => {
             vi.mocked(sendEphemeralCard).mockRejectedValueOnce(new Error('18053'));
             const deps = makeDeps(makeDaemonSession({ chatType: 'group' }));
             await handleCommand('/login', ROOT_ID, makeLarkMessage(text), deps, LARK_APP_ID);
-            expect(requestMeegoLogin).toHaveBeenCalledExactlyOnceWith('ou_sender', 'dcar');
+            expect(requestMeegoLogin).toHaveBeenCalledExactlyOnceWith('ou_sender', 'dcar', LARK_APP_ID);
             expect(replies(deps)).toEqual([t('auth_link.dm_failed', { command: '/login meego dcar' }, 'zh')]);
           });
 
@@ -10056,6 +10156,220 @@ describe('handleCommand', () => {
         expect(forkWorker).not.toHaveBeenCalled();
         expect(ds.session.cliSessionId).toBeUndefined();
         expect((deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1]).toContain('未找到');
+      });
+
+      it('/adopt <bare atomcode id> matches acp-<id> resumable session and rejects already-managed other-topic sessions', async () => {
+        const prevGetBot = vi.mocked(getBot).getMockImplementation();
+        const botEnv = { ATOMCODE_HOME: '/tmp/custom-atomcode-bot-home' };
+        vi.mocked(getBot).mockReturnValue({
+          config: { larkAppId: LARK_APP_ID, larkAppSecret: 'sec', cliId: 'atomcode', env: botEnv },
+          resolvedAllowedUsers: [],
+          resolvedBlockedUsers: [],
+          botOpenId: 'ou_bot',
+        } as any);
+        try {
+          const list = fakeResumeStore([history('acp-768dcd96-0438-470a-a4f8-557d90bf450b', 1)]);
+          const ds = makeDaemonSession({ session: makeSession({ cliId: 'atomcode' }) });
+          const deps = makeDeps(ds);
+
+          await handleCommand('/adopt', ROOT_ID, makeLarkMessage('/adopt 768dcd96-0438-470a-a4f8-557d90bf450b'), deps, LARK_APP_ID);
+
+          expect((list.mock.calls[0][0] as { env?: NodeJS.ProcessEnv }).env?.ATOMCODE_HOME).toBe(botEnv.ATOMCODE_HOME);
+          expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
+          expect(ds.session.cliSessionId).toBe('acp-768dcd96-0438-470a-a4f8-557d90bf450b');
+
+          // Bare id already managed in another topic (with cliId, cliLaunchSnapshot, or legacy missing cliId)
+          // must hit managed_other_topic rather than pane_not_found.
+          for (const managedRow of [
+            makeSession({
+              sessionId: 'bm-other-1',
+              rootMessageId: 'om_other_root_1',
+              cliId: 'atomcode',
+              cliSessionId: 'acp-99999999-0438-470a-a4f8-557d90bf450b',
+              status: 'closed',
+            }),
+            makeSession({
+              sessionId: 'bm-other-2',
+              rootMessageId: 'om_other_root_2',
+              cliId: 'claude-code',
+              cliLaunchSnapshot: { cliId: 'atomcode', state: 'active' } as any,
+              cliSessionId: 'acp-88888888-0438-470a-a4f8-557d90bf450b',
+              status: 'closed',
+            }),
+            makeSession({
+              sessionId: 'bm-other-3',
+              rootMessageId: 'om_other_root_3',
+              cliId: undefined,
+              cliSessionId: 'acp-77777777-0438-470a-a4f8-557d90bf450b',
+              status: 'closed',
+            }),
+          ]) {
+            vi.mocked(forkWorker).mockClear();
+            vi.mocked(sessionStore.listSessions).mockReturnValueOnce([managedRow]);
+            const ds2 = makeDaemonSession({ session: makeSession({ cliId: 'atomcode' }) });
+            const deps2 = makeDeps(ds2);
+            const bareId = managedRow.cliSessionId!.slice(4);
+            await handleCommand('/adopt', ROOT_ID, makeLarkMessage(`/adopt ${bareId}`), deps2, LARK_APP_ID);
+            expect(forkWorker).not.toHaveBeenCalled();
+            expect((deps2.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1]).toContain(managedRow.sessionId);
+          }
+
+          // Topic with /cli cliLaunchSnapshot honors skipBotSet so /adopt scans the same env forkWorker uses.
+          const listSnap = fakeResumeStore([history('acp-66666666-0438-470a-a4f8-557d90bf450b', 1)]);
+          const dsSnap = makeDaemonSession({
+            session: makeSession({
+              cliId: 'atomcode',
+              cliLaunchSnapshot: { cliId: 'atomcode', state: 'pending' } as any,
+            }),
+          });
+          await handleCommand('/adopt', ROOT_ID, makeLarkMessage('/adopt 66666666-0438-470a-a4f8-557d90bf450b'), makeDeps(dsSnap), LARK_APP_ID);
+          expect((listSnap.mock.calls[0][0] as { env?: NodeJS.ProcessEnv }).env?.ATOMCODE_HOME).not.toBe(botEnv.ATOMCODE_HOME);
+        } finally {
+          if (prevGetBot) vi.mocked(getBot).mockImplementation(prevGetBot);
+          else vi.mocked(getBot).mockReset();
+        }
+      });
+
+      it('/adopt <bare atomcode id> reaches a session beyond the 20-entry display cap via a single ID-targeted query', async () => {
+        const prevGetBot = vi.mocked(getBot).getMockImplementation();
+        vi.mocked(getBot).mockReturnValue({
+          config: { larkAppId: LARK_APP_ID, larkAppSecret: 'sec', cliId: 'atomcode', env: { ATOMCODE_HOME: '/tmp/custom-atomcode-bot-home' } },
+          resolvedAllowedUsers: [],
+          resolvedBlockedUsers: [],
+          botOpenId: 'ou_bot',
+        } as any);
+        try {
+          // The display page holds 20 newer sessions; the explicit target is the 21st (cut by the cap).
+          const rows = [
+            ...Array.from({ length: 20 }, (_, i) => history(`acp-new-${String(i).padStart(2, '0')}`, 100 - i)),
+            history('acp-old-native', 1),
+          ];
+          // Mirrors the real atomcode adapter: default calls exclude-then-slice(limit);
+          // an explicit targetId narrows to that one id and is not bounded by the display cap.
+          const list = vi.fn(async (opts: {
+            limit: number;
+            exclude?: ReadonlySet<string>;
+            env?: NodeJS.ProcessEnv;
+            targetId?: string;
+          }) => {
+            const visible = rows.filter(r => !opts.exclude?.has(r.cliSessionId));
+            if (opts.targetId) {
+              const want = opts.targetId.startsWith('acp-') ? opts.targetId : `acp-${opts.targetId}`;
+              return visible.filter(r => r.cliSessionId === want);
+            }
+            return visible.slice(0, opts.limit);
+          });
+          resumeStore.list = list as any;
+
+          const ds = makeDaemonSession({ session: makeSession({ cliId: 'atomcode' }) });
+          const deps = makeDeps(ds);
+          await handleCommand('/adopt', ROOT_ID, makeLarkMessage('/adopt old-native'), deps, LARK_APP_ID);
+
+          expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
+          expect(ds.session.cliSessionId).toBe('acp-old-native');
+          // Direct `/adopt <id>` on AtomCode narrows straight to targetId in one call
+          // without paying an upfront full-store capped scan.
+          expect(list).toHaveBeenCalledTimes(1);
+          expect(list.mock.calls[0]![0].limit).toBe(20);
+          expect(list.mock.calls[0]![0].targetId).toBe('old-native');
+        } finally {
+          resumeStore.list = undefined;
+          if (prevGetBot) vi.mocked(getBot).mockImplementation(prevGetBot);
+          else vi.mocked(getBot).mockReset();
+        }
+      });
+
+      it('/adopt <bare atomcode id> keeps the live-pane exclusion on the targeted query (no second import of a running pane)', async () => {
+        const prevGetBot = vi.mocked(getBot).getMockImplementation();
+        vi.mocked(getBot).mockReturnValue({
+          config: { larkAppId: LARK_APP_ID, larkAppSecret: 'sec', cliId: 'atomcode', env: { ATOMCODE_HOME: '/tmp/custom-atomcode-bot-home' } },
+          resolvedAllowedUsers: [],
+          resolvedBlockedUsers: [],
+          botOpenId: 'ou_bot',
+        } as any);
+        // A live herdr AtomCode pane whose native id is the bare UUID (the shape
+        // `atomcode resume` prints); its on-disk history is the `acp-<uuid>` row.
+        const liveNative = '11111111-1111-4111-8111-111111111111';
+        vi.mocked(discoverAdoptableSessions).mockReturnValueOnce([{
+          source: 'herdr',
+          herdrSessionName: 'default',
+          herdrTarget: 'default:w1.p1',
+          herdrPaneId: 'w1.p1',
+          herdrAgentName: 'atomcode',
+          cliId: 'atomcode',
+          cwd: '/work/demo',
+          paneCols: 120,
+          paneRows: 40,
+          sessionId: liveNative,
+        }] as any);
+        try {
+          const rows = [history(`acp-${liveNative}`, 1), history('acp-other-old', 2)];
+          // Mirror the real atomcode adapter's dual-shape exclude (wire id + bare native).
+          const list = vi.fn(async (opts: {
+            limit: number;
+            exclude?: ReadonlySet<string>;
+            targetId?: string;
+          }) => {
+            const visible = rows.filter((r) => {
+              if (!opts.exclude) return true;
+              const bare = r.cliSessionId.replace(/^acp-/, '');
+              return !opts.exclude.has(r.cliSessionId) && !opts.exclude.has(bare);
+            });
+            if (opts.targetId) {
+              const want = opts.targetId.startsWith('acp-') ? opts.targetId : `acp-${opts.targetId}`;
+              return visible.filter(r => r.cliSessionId === want);
+            }
+            return visible.slice(0, opts.limit);
+          });
+          resumeStore.list = list as any;
+
+          const ds = makeDaemonSession({ session: makeSession({ cliId: 'atomcode' }) });
+          const deps = makeDeps(ds);
+          await handleCommand('/adopt', ROOT_ID, makeLarkMessage(`/adopt ${liveNative}`), deps, LARK_APP_ID);
+
+          // The running live pane must not be resume-imported a second time.
+          expect(forkWorker).not.toHaveBeenCalled();
+          expect(ds.session.cliSessionId).toBeUndefined();
+          const precise = list.mock.calls.find(call => call[0].targetId === liveNative);
+          expect(precise).toBeTruthy();
+          // The single targeted collection call carries both the target id and
+          // the same live-pane exclusion set the rendered picker used.
+          expect(list.mock.calls[0]![0].exclude?.has(liveNative)).toBe(true);
+          expect(precise?.[0].exclude?.has(liveNative)).toBe(true);
+        } finally {
+          resumeStore.list = undefined;
+          if (prevGetBot) vi.mocked(getBot).mockImplementation(prevGetBot);
+          else vi.mocked(getBot).mockReset();
+        }
+      });
+
+      it('/adopt <atomcode id> runs the ID-targeted query directly when a capped listing would be empty', async () => {
+        const prevGetBot = vi.mocked(getBot).getMockImplementation();
+        vi.mocked(getBot).mockReturnValue({
+          config: { larkAppId: LARK_APP_ID, larkAppSecret: 'sec', cliId: 'atomcode', env: { ATOMCODE_HOME: '/tmp/custom-atomcode-bot-home' } },
+          resolvedAllowedUsers: [],
+          resolvedBlockedUsers: [],
+          botOpenId: 'ou_bot',
+        } as any);
+        try {
+          // A non-targeted bounded listing returns nothing (newer candidates
+          // starve the scan caps); the single ID-targeted query sees the older session.
+          const list = vi.fn(async (opts: { limit: number; targetId?: string }) =>
+            opts.targetId ? [history('acp-old-target', 1)] : []);
+          resumeStore.list = list as any;
+
+          const ds = makeDaemonSession({ session: makeSession({ cliId: 'atomcode' }) });
+          const deps = makeDeps(ds);
+          await handleCommand('/adopt', ROOT_ID, makeLarkMessage('/adopt old-target'), deps, LARK_APP_ID);
+
+          expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
+          expect(ds.session.cliSessionId).toBe('acp-old-target');
+          expect(list.mock.calls.some(call => call[0].targetId === 'old-target')).toBe(true);
+        } finally {
+          resumeStore.list = undefined;
+          if (prevGetBot) vi.mocked(getBot).mockImplementation(prevGetBot);
+          else vi.mocked(getBot).mockReset();
+        }
       });
     });
   });

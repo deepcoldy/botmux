@@ -1566,6 +1566,22 @@ describe('model pin explicit entry semantics', () => {
     expect(requestSessionRestartMock).not.toHaveBeenCalled();
     if (kind === 'command') expect(JSON.stringify(vi.mocked(deps.sessionReply).mock.calls)).toContain('spawn-override');
   });
+  it('applies a card model after a settled temporary capacity downgrade', async () => {
+    const pool = await useRealWriter(); enableMenu('codex');
+    detectModelsMock.mockResolvedValue(['gpt-6.2-sol']);
+    const ds = makeDs({ activeModel: 'gpt-6-astra', spawnModelOverride: 'gpt-6-astra',
+      codexCapacityOverride: { model: 'gpt-6-astra' },
+      sessionOverrides: { cliId: 'codex', backendType: 'pty' } } as any);
+    const deliver = vi.fn(() => true);
+    const result = await handleCardAction(pickData('gpt-6.2-sol'), depsWith(ds, deliver), LARK_APP_ID);
+    expect(result.toast.type, JSON.stringify(result)).toBe('success');
+    expect(ds.session.modelPin?.model).toBe('gpt-6.2-sol');
+    expect(ds.spawnModelOverride).toBeUndefined();
+    expect(ds.codexCapacityOverride).toBeUndefined();
+    expect(deliver).toHaveBeenCalledWith(ds, '/model gpt-6.2-sol', expect.anything());
+    expect(requestSessionRestartMock).toHaveBeenCalledWith(ds, expect.objectContaining({ source: 'card' }));
+    expect(pool.latestModelForRespawn(ds)).toBe('gpt-6.2-sol');
+  });
   it.each(['command', 'card'])('%s retains omitted effort only for the same pinned model', async kind => {
     await useRealWriter(); enableMenu('claude-code'); detectModelsMock.mockResolvedValue(['sonnet', 'opus']); const ds = makeDs();
     ds.session.modelPin = { model: 'sonnet', effort: 'high', source: 'topic-header', setBy: OWNER, setAt: 'old' };

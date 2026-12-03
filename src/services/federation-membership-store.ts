@@ -9,6 +9,8 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { isJsonObject, readJsonFileSoft } from '../utils/json-file.js';
+import { withFileLockSync } from '../utils/file-lock.js';
+import { logger } from '../utils/logger.js';
 
 export interface RemoteMembership {
   hubUrl: string;
@@ -20,6 +22,9 @@ export interface RemoteMembership {
   /** Token THIS spoke issued to the hub at join; the hub presents it on
    *  delegate-group calls so we can verify the request came from a hub we joined. */
   delegationToken?: string;
+  hubDeploymentId?: string;
+  hubIdentityConflict?: boolean;
+  hubConflictNotifications?: Record<string, number>;
 }
 
 type FileShape = Record<string, RemoteMembership>; // key = `${hubUrl}::${teamId}`
@@ -48,16 +53,71 @@ function writeFileAtomic(dataDir: string, data: FileShape): void {
 
 /** Record (or replace) a remote-team membership. */
 export function addMembership(dataDir: string, m: Omit<RemoteMembership, 'joinedAt'> & { joinedAt?: number }, now: number = Date.now()): RemoteMembership {
-  const data = readFile(dataDir);
-  const full: RemoteMembership = { ...m, joinedAt: m.joinedAt ?? now };
-  data[keyOf(m.hubUrl, m.teamId)] = full;
-  writeFileAtomic(dataDir, data);
-  return full;
+  mkdirSync(dataDir, { recursive: true });
+  return withFileLockSync(filePath(dataDir), () => {
+    const data = readFile(dataDir);
+    const previous = data[keyOf(m.hubUrl, m.teamId)];
+    if (previous?.hubDeploymentId && m.hubDeploymentId && previous.hubDeploymentId !== m.hubDeploymentId) throw new Error('hub_identity_conflict');
+    const full: RemoteMembership = { ...m, joinedAt: m.joinedAt ?? now,
+      hubDeploymentId: previous?.hubDeploymentId ?? m.hubDeploymentId,
+      hubIdentityConflict: previous?.hubIdentityConflict || m.hubIdentityConflict,
+      hubConflictNotifications: previous?.hubConflictNotifications ?? m.hubConflictNotifications };
+    data[keyOf(m.hubUrl, m.teamId)] = full;
+    writeFileAtomic(dataDir, data);
+    return full;
+  });
+}
+
+export function membershipCredentialsMatch(current: RemoteMembership, expected: RemoteMembership): boolean {
+  return current.hubUrl === expected.hubUrl && current.teamId === expected.teamId
+    && current.deploymentId === expected.deploymentId && current.joinedAt === expected.joinedAt
+    && current.syncToken === expected.syncToken && current.delegationToken === expected.delegationToken;
+}
+
+export function pinMembershipHub(dataDir: string, expected: RemoteMembership, hubDeploymentId: string): RemoteMembership | undefined {
+  if (!/^[A-Za-z0-9_-]{1,240}$/.test(hubDeploymentId)) throw new Error('invalid_hub_identity');
+  mkdirSync(dataDir, { recursive: true });
+  return withFileLockSync(filePath(dataDir), () => {
+    const data = readFile(dataDir);
+    const current = data[keyOf(expected.hubUrl, expected.teamId)];
+    if (!current || !membershipCredentialsMatch(current, expected)) return;
+    if (current.hubDeploymentId && current.hubDeploymentId !== hubDeploymentId) {
+      current.hubIdentityConflict = true;
+      writeFileAtomic(dataDir, data);
+      logger.warn(`[federation-membership] hub_identity_conflict team=${current.teamId}`);
+      return;
+    }
+    if (current.hubIdentityConflict) return;
+    if (!current.hubDeploymentId) {
+      current.hubDeploymentId = hubDeploymentId;
+      writeFileAtomic(dataDir, data);
+    }
+    return current;
+  });
 }
 
 /** All remote teams this deployment has joined. */
 export function listMemberships(dataDir: string): RemoteMembership[] {
   return Object.values(readFile(dataDir));
+}
+
+export async function notifyHubIdentityConflicts(dataDir: string, appId: string,
+  send: (membership: RemoteMembership) => Promise<void>): Promise<void> {
+  const claims = withFileLockSync(filePath(dataDir), () => {
+    const data = readFile(dataDir);
+    const pending: RemoteMembership[] = [];
+    for (const member of Object.values(data)) {
+      if (!member.hubIdentityConflict || member.hubConflictNotifications?.[appId] !== undefined) continue;
+      member.hubConflictNotifications = { ...member.hubConflictNotifications, [appId]: Date.now() };
+      pending.push(member);
+    }
+    if (pending.length) writeFileAtomic(dataDir, data);
+    return pending;
+  });
+  for (const member of claims) {
+    try { await send(member); }
+    catch { logger.warn(`[federation-membership] hub_identity_conflict_notification_unknown team=${member.teamId}`); }
+  }
 }
 
 /** Find the membership whose delegationToken matches (verifies an incoming
@@ -69,10 +129,13 @@ export function findMembershipByDelegationToken(dataDir: string, token: string):
 
 /** Remove one membership. Returns true if removed. */
 export function removeMembership(dataDir: string, hubUrl: string, teamId: string): boolean {
-  const data = readFile(dataDir);
-  const key = keyOf(hubUrl, teamId);
-  if (!data[key]) return false;
-  delete data[key];
-  writeFileAtomic(dataDir, data);
-  return true;
+  mkdirSync(dataDir, { recursive: true });
+  return withFileLockSync(filePath(dataDir), () => {
+    const data = readFile(dataDir);
+    const key = keyOf(hubUrl, teamId);
+    if (!data[key]) return false;
+    delete data[key];
+    writeFileAtomic(dataDir, data);
+    return true;
+  });
 }

@@ -148,6 +148,7 @@ import {
 } from './dashboard/public-redact.js';
 import { handleWebhookRoute } from './dashboard/webhook-routes.js';
 import { handleUsageAnalyticsApi } from './dashboard/usage-analytics-api.js';
+import { handleSubstituteRoutesApi } from './dashboard/substitute-routes-api.js';
 import { createUsageAnalytics } from './services/usage-analytics.js';
 import { handleFeedbackAnalyticsApi } from './dashboard/feedback-analytics-api.js';
 import { handleFeedbackStorageApi } from './dashboard/feedback-storage-api.js';
@@ -221,6 +222,7 @@ import {
 } from './services/model-catalog.js';
 import { cliAvailabilityResponse } from './dashboard/cli-availability-request.js';
 import { modelCatalogProbeContext } from './dashboard/model-catalog-request.js';
+import { loadCodexServiceTierCatalog } from './services/codex-service-tier-catalog.js';
 import { checkCliAvailability, preliminaryCliAvailability } from './setup/cli-availability.js';
 import { invalidWorkingDirs } from './utils/working-dir.js';
 import { applyGlobalSessionEnvOps, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, mergeDashboardConfig, mergeGlobalConfig, readGlobalConfig, type MaintenanceConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
@@ -442,6 +444,15 @@ import { parseDashboardImageUploads } from './core/dashboard-images.js';
 import { checkLarkCliVersion, MIN_LARK_CLI_VERSION_FOR_VC_BOT } from './vc-agent/polling-source.js';
 import { larkHosts, normalizeBrand } from './im/lark/lark-hosts.js';
 import { buildResourceMonitorDaemonSeeds, createResourceMonitorService, handleResourceMonitorApi, toResourceMonitorSessionSeed } from './dashboard/resource-monitor-service.js';
+import { handleReplicaPoolApi } from './dashboard/replica-pool-api.js';
+import {
+  createDurableReplicaPoolRegistry,
+  DURABLE_REPLICA_HEARTBEAT_DEFAULT_MS,
+  DURABLE_REPLICA_TTL_DEFAULT_MS,
+  durableReplicaPoolEnvConfig,
+  resolveReplicaIdFromEnv,
+} from './services/durable-replica-pool.js';
+import { startDurableHostReplicaHeartbeat } from './services/durable-replica-pool-runtime.js';
 import { readPluginRegistry } from './services/plugin-registry-store.js';
 import { pluginRuntimeDir, resolvePluginPath } from './core/plugins/paths.js';
 import { isValidPluginId, normalizePluginIdList } from './core/plugins/ids.js';
@@ -455,6 +466,7 @@ import { resolveRunningPluginServiceTarget } from './core/plugins/webhooks/servi
 import type { InstalledPluginRecord, PluginDashboardEntry } from './core/plugins/types.js';
 import { createPluginWebhookRouteHandler, earlyGuardPluginProxyRequest } from './dashboard/plugin-webhook-routes.js';
 import { createPluginServiceProxyHandler } from './dashboard/plugin-service-proxy.js';
+import { handleDashboardImUserBridgeHttp } from './dashboard/im-user-bridge-api.js';
 import { fetchDaemonIpc } from './core/daemon-ipc-auth.js';
 import { createLazyTopicLinkBackfill } from './dashboard/lazy-topic-link-backfill.js';
 import {
@@ -989,9 +1001,52 @@ const dashboardCoordinationRuntime = coordinationModeIsPrimary()
       // Daemon providers own the Pod health snapshot/metrics. The dashboard's
       // narrow config/route provider must not race those reporters on one path.
       BOTMUX_COORDINATION_HEALTH_FILE: '',
-    }, { allowPrimary: true })
+    }, {
+      allowPrimary: true,
+      onProviderStderr: line => logger.warn(`[durable-provider] ${line}`),
+      onProviderWarning: message => logger.warn(`[durable-provider] ${message}`),
+    })
   : undefined;
 const terminalRouteInstanceId = (process.env.MY_POD_NAME || process.env.HOSTNAME || `dashboard-${process.pid}`).trim();
+const dashboardStartedAt = Date.now();
+const replicaPoolConfig = dashboardCoordinationRuntime?.mode === 'primary'
+  ? durableReplicaPoolEnvConfig(process.env, 'dashboard')
+  : {
+      // Non-primary mode never starts the pool or consumes its tuning knobs.
+      // Resolve only the display/routing identity; invalid pool tuning must not
+      // prevent an otherwise standalone Dashboard from starting.
+      enabled: false,
+      replicaId: resolveReplicaIdFromEnv(process.env, 'dashboard'),
+      heartbeatMs: DURABLE_REPLICA_HEARTBEAT_DEFAULT_MS,
+      ttlMs: DURABLE_REPLICA_TTL_DEFAULT_MS,
+    };
+const replicaPoolRegistry = dashboardCoordinationRuntime?.mode === 'primary'
+  ? createDurableReplicaPoolRegistry({
+      store: dashboardCoordinationRuntime.store,
+      ownerId: `replica-pool-dashboard:${replicaPoolConfig.replicaId}:${process.pid}`,
+      ttlMs: replicaPoolConfig.ttlMs,
+    })
+  : undefined;
+const hostReplicaHeartbeat = dashboardCoordinationRuntime?.mode === 'primary' && replicaPoolConfig.enabled
+  ? startDurableHostReplicaHeartbeat({
+      store: dashboardCoordinationRuntime.store,
+      ownerId: `replica-pool-host:${replicaPoolConfig.replicaId}:${process.pid}`,
+      replicaId: replicaPoolConfig.replicaId,
+      heartbeatMs: replicaPoolConfig.heartbeatMs,
+      ttlMs: replicaPoolConfig.ttlMs,
+      versionTag: readBotmuxVersion(),
+      sampleHostMetrics: () => {
+        const host = resourceMonitor.current().host;
+        if (!host) return {};
+        return {
+          cpuPercent: host.cpuPct,
+          memoryUsedBytes: Math.max(0, host.memTotalBytes - host.memAvailableBytes),
+          memoryLimitBytes: host.memTotalBytes,
+        };
+      },
+      onWarn: message => logger.warn(`[replica-pool] ${message}`),
+    })
+  : undefined;
 const terminalRouteRegistry = dashboardCoordinationRuntime?.mode === 'primary'
   ? createDurableTerminalRouteRegistry({
       store: dashboardCoordinationRuntime.store,
@@ -4456,7 +4511,7 @@ const server = createServer(async (req, res) => {
     }
 
     // The random capability grants access only to its issued native form.
-    if (handleOncallSidebar(req, res, url, config.session.dataDir,
+    if (await handleOncallSidebar(req, res, url, config.session.dataDir,
       appId => loadBotConfigsCached().find(bot => bot.larkAppId === appId)?.oncallGroup)) return;
 
     // Pinned xterm 5.5.0 browser bundle (the #1940 set) for pages rendered at
@@ -4961,6 +5016,11 @@ const server = createServer(async (req, res) => {
     }
 
     if (await handleUsageAnalyticsApi(req, res, url, { canManageHost: authed, query: queryDashboardUsage })) return;
+    if (await handleSubstituteRoutesApi(req, res, url, {
+      isHostOwner: legacyAuthed && requestIdentity?.kind === 'legacy-dashboard',
+      dataDir: config.session.dataDir,
+      findBot: appId => loadBotConfigsCached().find(bot => bot.larkAppId === appId && !bot.apiOnly && !!bot.larkAppSecret),
+    })) return;
 
     if (url.pathname.startsWith('/api/feedback/analytics/')) {
       await handleFeedbackAnalyticsApi(req, res, url, { service: (await getFeedbackStorage(config.session.dataDir)).analytics });
@@ -5180,6 +5240,47 @@ const server = createServer(async (req, res) => {
     }
 
     if (await handleResourceMonitorApi(req, res, url, resourceMonitor, () => registry.list())) {
+      return;
+    }
+
+    if (await handleReplicaPoolApi(req, res, url, {
+      coordinationMode: dashboardCoordinationRuntime?.mode ?? 'disabled',
+      localReplicaId: replicaPoolConfig.replicaId,
+      ...(replicaPoolRegistry ? { registry: replicaPoolRegistry } : {}),
+      localFallback: {
+        localReplicaId: replicaPoolConfig.replicaId,
+        versionTag: readBotmuxVersion(),
+        startedAt: dashboardStartedAt,
+        listLocalBots: () => {
+          const rows = aggregator.getSessions();
+          return registry.list().map(daemon => {
+            const botRows = rows.filter(r => r.larkAppId === daemon.larkAppId && r.status !== 'closed');
+            const activeTurns = botRows.filter(r => r.status === 'working' || r.status === 'starting').length;
+            return {
+              larkAppId: daemon.larkAppId,
+              activeSessions: botRows.length,
+              activeTurns,
+            };
+          });
+        },
+        sampleHostMetrics: () => {
+          const host = resourceMonitor.current().host;
+          if (!host) return {};
+          return {
+            cpuPercent: host.cpuPct,
+            memoryUsedBytes: Math.max(0, host.memTotalBytes - host.memAvailableBytes),
+            memoryLimitBytes: host.memTotalBytes,
+          };
+        },
+      },
+      isAdminAuthorized: () => Boolean(requestIdentity?.canManageHost),
+      enforceControlCsrf: (r, s) => Boolean(requestIdentity && enforceControlCsrf(r, s, requestIdentity)),
+      resolveActor: () => requestIdentity?.userId ?? (legacyAuthed ? 'legacy-admin' : undefined),
+      readJsonBody,
+      isBodyTooLarge: error => error instanceof DashboardJsonBodyTooLargeError,
+      jsonRes,
+      onWarn: message => logger.warn(`[replica-pool] ${message}`),
+    })) {
       return;
     }
 
@@ -6605,6 +6706,7 @@ const server = createServer(async (req, res) => {
             available: availability.available,
             availabilityStatus: availability.status,
             command: availability.command,
+            ...(o.wrapperCli ? { wrapperCli: o.wrapperCli } : {}),
             searchTerms: CLI_ALIASES[o.cliId],
             availabilityReason: availability.reason,
             ...(o.cliLaunchMode ? { cliLaunchMode: o.cliLaunchMode } : {}),
@@ -6665,6 +6767,13 @@ const server = createServer(async (req, res) => {
       const probeContext = modelCatalogProbeContext(key, botConfig, process.env);
       const resolveExecutable = createDashboardExecutableResolver(probeContext.probeEnv ?? process.env);
       const body = await buildModelChoicesResponse(key, {
+        requireRuntimeCatalog: probeContext.requireRuntimeCatalog,
+        ...(probeContext.wrapperCli && probeContext.canProbe ? {
+          capabilitiesDetector: () => loadCodexServiceTierCatalog({
+            cliBin: probeContext.runtimeExecutable!, env: probeContext.probeEnv,
+            wrapperCli: probeContext.wrapperCli, model: probeContext.model,
+          }),
+        } : {}),
         runtimeContext: probeContext.runtimeContext,
         probeEnv: probeContext.probeEnv,
         probeSettingsEnv: probeContext.probeSettingsEnv,
@@ -7182,12 +7291,73 @@ const server = createServer(async (req, res) => {
       const sid = decodeURIComponent(m[1]);
       const owner = aggregator.ownerOf(sid);
       if (!owner) return jsonRes(res, 404, { ok: false, error: 'unknown_session' });
-      const upstream = await proxyToDaemon(owner, `/api/sessions/${sid}/history${url.search ?? ''}`, { method: 'GET' });
+      const upstream = await proxyToDaemon(owner, `/api/sessions/${encodeURIComponent(sid)}/history${url.search ?? ''}`, { method: 'GET' });
       res.writeHead(upstream.status, { 'content-type': 'application/json' });
       res.end(await upstream.text());
       return;
     }
 
+    // 会话历史按需表情回应批量拉取（owner-only）。
+    if (req.method === 'GET' && (m = url.pathname.match(/^\/api\/sessions\/([^/]+)\/history\/reactions$/))) {
+      const sid = decodeURIComponent(m[1]);
+      const owner = aggregator.ownerOf(sid);
+      if (!owner) return jsonRes(res, 404, { ok: false, error: 'unknown_session' });
+      const upstream = await proxyToDaemon(owner, `/api/sessions/${encodeURIComponent(sid)}/history/reactions${url.search ?? ''}`, { method: 'GET' });
+      res.writeHead(upstream.status, { 'content-type': 'application/json' });
+      res.end(await upstream.text());
+      return;
+    }
+
+    // 会话历史合并转发展开（owner-only）。
+    if (req.method === 'GET' && (m = url.pathname.match(/^\/api\/sessions\/([^/]+)\/history\/([^/]+)\/merge-forward$/))) {
+      const sid = decodeURIComponent(m[1]);
+      const mid = decodeURIComponent(m[2]);
+      const owner = aggregator.ownerOf(sid);
+      if (!owner) return jsonRes(res, 404, { ok: false, error: 'unknown_session' });
+      const upstream = await proxyToDaemon(owner, `/api/sessions/${encodeURIComponent(sid)}/history/${encodeURIComponent(mid)}/merge-forward`, { method: 'GET' });
+      res.writeHead(upstream.status, { 'content-type': 'application/json' });
+      res.end(await upstream.text());
+      return;
+    }
+
+    // 会话历史媒体资源代理（图片/文件/音视频；owner-only，透传安全响应头并保留二进制流）。
+    if (req.method === 'GET' && (m = url.pathname.match(/^\/api\/sessions\/([^/]+)\/media\/([^/]+)\/([^/]+)$/))) {
+      const sid = decodeURIComponent(m[1]);
+      const mid = decodeURIComponent(m[2]);
+      const rkey = decodeURIComponent(m[3]);
+      const owner = aggregator.ownerOf(sid);
+      if (!owner) return jsonRes(res, 404, { ok: false, error: 'unknown_session' });
+      const upstream = await proxyToDaemon(
+        owner,
+        `/api/sessions/${encodeURIComponent(sid)}/media/${encodeURIComponent(mid)}/${encodeURIComponent(rkey)}${url.search ?? ''}`,
+        { method: 'GET' },
+      );
+      const body = Buffer.from(await upstream.arrayBuffer());
+      const headers: Record<string, string> = {
+        'content-type': upstream.headers.get('content-type') || 'application/octet-stream',
+        'content-length': String(body.length),
+        'x-content-type-options': upstream.headers.get('x-content-type-options') || 'nosniff',
+      };
+      const disp = upstream.headers.get('content-disposition');
+      if (disp) headers['content-disposition'] = disp;
+      const csp = upstream.headers.get('content-security-policy');
+      if (csp) headers['content-security-policy'] = csp;
+      const cache = upstream.headers.get('cache-control');
+      if (cache) headers['cache-control'] = cache;
+      res.writeHead(upstream.status, headers);
+      res.end(body);
+      return;
+    }
+
+    if (await handleDashboardImUserBridgeHttp(req, res, url, {
+      identity: requestIdentity,
+      csrfTokens: controlCsrfTokens,
+      ownerOf: sid => aggregator.ownerOf(sid),
+      proxyToDaemon,
+      statusDeps: { forbiddenPorts: pluginProxyForbiddenPorts },
+    })) {
+      return;
+    }
     // 单会话元信息（状态/标题/cli/工作目录等）。dashboard 之前只代理了
     // GET /api/sessions（列表），没有单会话 :id 路由，编程式调用方（如任务
     // 编排器的「任务详情」面板）走 getMeta 会落到最底的 404 not_found_yet。
@@ -9290,6 +9460,7 @@ async function shutdown(): Promise<void> {
   resourceMonitor.stop();
   platformTunnel?.stop();
   hostTerminalManager.shutdown();
+  await hostReplicaHeartbeat?.stop(1_500);
   await closeFeedbackStorage(config.session.dataDir);
   setDurableConfigCoordinator(undefined);
   if (oauthCallbackServer.listening) oauthCallbackServer.close();

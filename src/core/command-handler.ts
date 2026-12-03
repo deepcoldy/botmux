@@ -1,7 +1,9 @@
+import { recentRepoChoices } from './recent-repo-choices.js';
 import { sessionDelegatedSlashCommands } from './remote-runner-slash.js';
 import { advancePendingStreamingCardTurn } from './streaming-card-post-slot.js';
 import { isSilentMessageListenerSession } from './message-listener-silence.js';
 import { privateReplyEnabled } from './private-reply.js';
+import { replyTargetKey } from './reply-target.js';
 import { noteReplyCardTurnStarted } from './reply-card-turn-start.js';
 import { resolveSessionModelPinView } from './session-model.js';
 import { sessionContractPrimary } from './session-contract-primary.js';
@@ -35,10 +37,12 @@ import { join, resolve, basename } from 'node:path';
 import { config } from '../config.js';
 import { buildTerminalUrl } from './terminal-url.js';
 import { getBot, getAllBots, getBotOpenId, getOwnerOpenId, findOncallChat, effectiveDefaultWorkingDir, loadBotConfigs, type BotConfig } from '../bot-registry.js';
+import { resolveAtomcodeAdoptEnv } from './session-env-resolve.js';
 import { triggerUserAuthApplies, credentialSourceOf, capabilityOn, type TriggerUserAuthCredentialSourceCapability } from '../services/trigger-user-auth.js';
 import { platformCredentialsUrl } from '../platform/credential-grant-client.js';
 import { startBytedcliLogin, completeBytedcliLogin, describeBytedcliAuth, pendingBytedcliChallenge, hasBytedcliHome } from '../services/bytedcli-auth.js';
 import { requestMeegoLogin } from '../services/meego-auth.js';
+import { grantSharedLoginConsent } from '../services/shared-login-consent.js';
 import { MEEGO_TENANTS, type MeegoTenant } from '../services/bytedcli-home.js';
 import { meegoLoginCommand } from './provider-auth-request.js';
 import { beginLarkCliLogin, completeLarkCliLogin, pendingLarkCliChallenge, hasLarkCliHome } from '../services/lark-cli-auth.js';
@@ -86,7 +90,7 @@ import { updateReplyCardNativeThinking, replyCardModeFor, updateTurnReplyCard } 
 import { supportsUnifiedReplyCardCli } from '../services/turn-reply-card.js';
 import { publicReplyCardActivity, publicReplyCardTools } from '../im/lark/turn-reply-card.js';
 import { scheduleTimeZone } from '../utils/timezone.js';
-import { scheduleActiveRuntimePatch, sessionSupportsIdleAutoCompact, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, adoptSandboxBlocked, getCurrentCliVersion, postFreshStreamingCard, postPrivateSnapshotCard, resolvePrivateCardAudience, deliverEphemeralOrReply, deliverWritableTerminalCardTo, closeSession as closeWorkerPoolSession, withActiveSessionKeyLock, isResumeRecoveryPlaceholder, forkClosedSession, requestSessionRestart, isSessionTransferring, updateCodexAppEffort, updateCodexCliEffort, interruptCodexAppTurn, sendWorkerInput, sendWorkerSessionInput, type WorkerSessionReplyOptions } from './worker-pool.js';
+import { scheduleActiveRuntimePatch, sessionSupportsIdleAutoCompact, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, adoptSandboxBlocked, getCurrentCliVersion, postFreshStreamingCard, postPrivateSnapshotCard, resolvePrivateCardAudience, deliverEphemeralOrReply, deliverWritableTerminalCardTo, closeSession as closeWorkerPoolSession, withActiveSessionKeyLock, isResumeRecoveryPlaceholder, forkClosedSession, requestSessionRestart, isSessionTransferring, updateCodexAppEffort, updateCodexCliEffort, interruptCodexAppTurn, sendWorkerInput, sendWorkerSessionInput, type WorkerSessionReplyOptions, resumeProbeEnvForSession } from './worker-pool.js';
 import {
   expandHome,
   getSessionWorkingDir,
@@ -109,7 +113,8 @@ import { validateOrcaAdoptTarget } from './orca-adopt-discovery.js';
 import { adoptedFromForTarget, isOrcaAdoptTarget, isZellijAdoptTarget, type LiveAdoptTarget } from './adopt-target.js';
 import { listCodexAppThreads, type CodexAppThreadSummary } from '../services/codex-app-threads.js';
 import { generateAuthUrl, getTokenStatus, resolveUserToken, listAuthorizedUsers, resolveOAuthRedirectUri, DOC_COMMENT_OAUTH_SCOPES, FEED_GROUP_OAUTH_SCOPES, isUsableOpenId } from '../utils/user-token.js';
-import { revokeTriggerUserAuth } from '../services/revoke-trigger-user-auth.js';
+import { revokeAllTriggerUserAuth, revokeTriggerUserAuth } from '../services/revoke-trigger-user-auth.js';
+import { platformUnionIdFor } from './platform-credential-source.js';
 import { DocSubscriptionPermissionError, fetchDocTitle, listDocComments, resolveDocFile, subscribeDocFile, unsubscribeDocFile } from '../im/lark/doc-comment.js';
 import { parseDocWatchCommand } from './doc-watch-command.js';
 import { parseVcMeetingPrepareCommand } from './vc-meeting-prepare-command.js';
@@ -132,6 +137,7 @@ import {
   CONFIG_FIELDS, findConfigField, settableFieldKeys, parseBooleanValue,
   applyConfigField, setBotAllowedUsers, getConfigSnapshot, getConfigCardData, coerceConfigValue, type ConfigEffect,
 } from '../services/bot-config-store.js';
+import { formatClearedRemoteRunnerOptions, type RemoteRunnerModelOptions } from '../services/remote-runner-model-options.js';
 import { resolveCliId, findInvalidAllowedUserEntries } from '../setup/bot-config-editor.js';
 import { buildClosedSessionCard } from './closed-session-card.js';
 import { ttadkConfigModelChoices } from '../setup/cli-selection.js';
@@ -168,7 +174,7 @@ import { runSkillsImCommand } from './skills/im-command.js';
 import { fetchDaemonIpc } from './daemon-ipc-auth.js';
 import { findOnlineDaemon } from '../utils/daemon-discovery.js';
 import { modelPinText } from './model-pin.js';
-import { writeSessionModelPin, sessionAcceptsDirectCommand, recordTurnExplicitMention } from './worker-pool.js';
+import { writeSessionModelPin, sessionAcceptsDirectCommand, recordTurnExplicitMention, stopActiveWorkerTurn } from './worker-pool.js';
 import { loadSessionCodexReasoningCatalog } from '../services/codex-bot-reasoning-catalog.js';
 import { failedTurnRewindInFlight } from './failed-turn-rewind.js';
 import { messageMentionsBot, parseApiMessage, extractResources } from '../im/lark/message-parser.js';
@@ -663,6 +669,17 @@ function invalidConfiguredWorkingDirs(ds: DaemonSession | undefined, larkAppId: 
 
 
 // ─── Types ───────────────────────────────────────────────────────────────────
+
+// Wait outside the turn mutation gate. A slow or unconfirmed PATCH must
+// leave the latest message with a usable resume card.
+async function closedCardConfirmed(receipt: Promise<boolean>): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([receipt, new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), 1_500); })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export interface CommandHandlerDeps {
   /** Source entry, independent of a shared session or newly created topic. */
@@ -1231,6 +1248,11 @@ function configEffectNote(effect: ConfigEffect, loc: Locale): string {
     : t('cmd.config.effect_next_session', undefined, loc);
 }
 
+function clearedUnsupportedNote(cleared: RemoteRunnerModelOptions | undefined, loc: Locale): string {
+  const items = formatClearedRemoteRunnerOptions(cleared, loc === 'en' ? ', ' : '、');
+  return items ? `\n${t('cmd.config.cleared_unsupported', { items }, loc)}` : '';
+}
+
 /** `/botconfig zh|en`（及常见别名）→ 卡片显示语言；非语言参数 → undefined（按子命令走）。 */
 function cardLocaleArg(sub: string | undefined): Locale | undefined {
   if (!sub) return undefined;
@@ -1501,6 +1523,7 @@ async function handleConfigCommand(
       const r = await applyConfigField(larkAppId, spec, null);
       if (!r.ok) { await reply(configWriteFailureText(spec, r.reason, loc).text); return; }
       await reply(t('cmd.config.unset_ok', { field: spec.key, old: r.oldText, effect: configEffectNote(r.effect, loc) }, loc)
+        + clearedUnsupportedNote(r.cleared, loc)
         + await agentManagedNoteSuffix(larkAppId, spec.key, loc));
       return;
     }
@@ -1581,6 +1604,7 @@ async function handleConfigCommand(
     const r = await applyConfigField(larkAppId, spec, value);
     if (!r.ok) { await reply(configWriteFailureText(spec, r.reason, loc).text); return; }
     await reply(t('cmd.config.set_ok', { field: spec.key, old: r.oldText, new: r.newText, effect: configEffectNote(r.effect, loc) }, loc)
+      + clearedUnsupportedNote(r.cleared, loc)
       + await agentManagedNoteSuffix(larkAppId, spec.key, loc));
     return;
   }
@@ -1918,7 +1942,11 @@ function resumeResultMessage(result: Awaited<ReturnType<typeof resumeSession>>, 
   if (result.ok) {
     const cliName = sessionCliDisplayName(result.ds);
     const resultLoc = localeForBot(result.ds.larkAppId);
-    return resumeSuccessMessage(result, cliName, resultLoc, dshRuntimeForSession(result.ds));
+    return resumeSuccessMessage(
+      result, cliName, resultLoc, dshRuntimeForSession(result.ds),
+      resumeProbeEnvForSession(result.ds, getBot(result.ds.larkAppId)?.config),
+      getSessionWorkingDir(result.ds),
+    );
   }
   switch (result.error) {
     case 'not_closed': return t('card.action.resume_not_closed', undefined, loc);
@@ -3104,6 +3132,7 @@ export async function handleCommand(
             }
           }
           const targetSessionId = ds.session.sessionId;
+          let closedCardReceipt: Promise<boolean> | undefined;
           const closed = await withBotTurnMutation(ds.larkAppId, async () => {
             // Re-resolve the exact session after all peer admissions drain. A
             // relay may have moved it to another key while this command was
@@ -3126,6 +3155,14 @@ export async function handleCommand(
               const closeArgs: Parameters<typeof closeWorkerPoolSession> = privateCard
                 ? [targetSessionId, { cardVisibility: 'private', explicitClose: true, onArchiveError: error => sessionReply(rootId, `⚠️ Botmux 会话已关闭，Codex 归档失败：${error}`) }]
                 : [targetSessionId, { explicitClose: true, onArchiveError: error => sessionReply(rootId, `⚠️ Botmux 会话已关闭，Codex 归档失败：${error}`) }];
+              if (!privateCard && !removeWorktree && current.chatType === 'group' && current.scope === 'thread'
+                  && current.session.rootMessageId === rootId
+                  && (!deps.invocationReplyTarget || (deps.invocationReplyTarget.mode === 'thread'
+                    && deps.invocationReplyTarget.rootMessageId === rootId))) {
+                closeArgs[1]!.onClosedCardQueued = (receipt, targetKey) => {
+                  if (targetKey === replyTargetKey({ mode: 'thread', rootMessageId: rootId })) closedCardReceipt = receipt;
+                };
+              }
               closeResult = await closeWorkerPoolSession(...closeArgs);
             } catch (err) {
               return { status: 'teardown_failed' as const, err };
@@ -3238,6 +3275,8 @@ export async function handleCommand(
                 await sendEphemeralCard(closed.current.larkAppId, closed.current.chatId, openId, closed.card)
                   .catch(err => logger.warn(`[${logTag}] private close card delivery failed: ${err}`));
               }
+            } else if (closedCardReceipt && await closedCardConfirmed(closedCardReceipt)) {
+              await sessionReply(rootId, t('card.status.session_closed', undefined, loc), 'text');
             } else {
               // The live card's closing PATCH may land far above the /close
               // message, so the operator also gets a confirmation where they typed.
@@ -3531,6 +3570,34 @@ export async function handleCommand(
         if (effectiveCliId === 'codex-app' && !isRemoteBackendSession(ds)) {
           const status = await interruptCodexAppTurn(ds);
           await sessionReply(rootId, t(`cmd.stop.app_${status}`, undefined, loc));
+          break;
+        }
+        const isRemoteRunner = (ds.initConfig?.backendType ?? ds.session.backendType) === 'remote-runner'
+          || effectiveCliId === 'remote-runner';
+        if (isRemoteRunner) {
+          if (!ds.worker || ds.worker.killed) {
+            await sessionReply(rootId, t('cmd.stop.no_active_turn', undefined, loc));
+            break;
+          }
+          if (ds.activeTurnControls?.worker === ds.worker && !ds.activeTurnControls.interrupt) {
+            await sessionReply(rootId, t('cmd.stop.unsupported', undefined, loc));
+            break;
+          }
+          const stopBudgetMs = 15_000;
+          // Lark stamps create_time as a millisecond epoch STRING on both the
+          // event and REST shapes (LarkMessage.createTime is `string`); a
+          // typeof === 'number' guard would therefore always yield undefined
+          // and silently disable the successor-turn clock guard in the
+          // backend's interruptActiveTurn. Coerce like the /close plugin
+          // gateway path below.
+          const issuedAtMs = Number(message.createTime);
+          const issuedAt = Number.isFinite(issuedAtMs) && issuedAtMs > 0 ? issuedAtMs : undefined;
+          const stopped = await stopActiveWorkerTurn(ds, stopBudgetMs, issuedAt);
+          logger.info(`[${logTag}] /stop (remote-runner): ${stopped.outcome}${stopped.turnId ? ` turn=${stopped.turnId.slice(0, 8)}` : ''}`);
+          const replyText = stopped.outcome === 'unconfirmed'
+            ? t('cmd.stop.unconfirmed', { seconds: Math.round(stopBudgetMs / 1_000) }, loc)
+            : t(`cmd.stop.${stopped.outcome}`, undefined, loc);
+          await sessionReply(rootId, replyText);
           break;
         }
         if (ds.initConfig?.codexRpcInput === true || isRemoteCliId(effectiveCliId) || isRemoteBackendSession(ds)) {
@@ -3863,7 +3930,7 @@ export async function handleCommand(
             // 被 @ 回执的来源记录挂在交给 forkWorker 的同一 turnId 上（turn_terminal 带回的就是它）；
             // raw 冷启动的 turnId 不经 forkWorker，而是在 prompt_ready 随 raw_input 下发，这里不记。
             if (!emptyStart && !pendingRawInput && pendingTurnId) {
-              recordTurnExplicitMention(current, pendingTurnId, messageMentionsBot(
+              recordTurnExplicitMention(current, pendingTurnId, current.pendingInlineMention === true || messageMentionsBot(
                 { mentions: current.pendingMentions },
                 current.larkAppId,
                 selfBot.botOpenId,
@@ -3898,6 +3965,7 @@ export async function handleCommand(
             current.pendingGroupJoinContext = undefined;
             current.pendingTrustedCaller = undefined;
             current.pendingAttachments = undefined;
+            current.pendingInlineMention = undefined;
             current.pendingMentions = undefined;
             current.pendingSubstituteTrigger = undefined;
             current.pendingSender = undefined;
@@ -4360,7 +4428,7 @@ export async function handleCommand(
         }
         if (ds) lastRepoScan.set(ds.chatId, projects);
         const currentCwd = getSessionWorkingDir(ds);
-        const cardJson = buildRepoSelectCard(projects, currentCwd, rootId, loc, ds ? getBot(ds.larkAppId).config.worktreeMultiPicker : undefined);
+        const cardJson = buildRepoSelectCard(projects, currentCwd, rootId, loc, ds ? getBot(ds.larkAppId).config.worktreeMultiPicker : undefined, undefined, recentRepoChoices(ds, projects, message.senderId));
         const repoCardMsgId = await sessionReply(rootId, cardJson, 'interactive');
         if (ds) {
           ds.repoCardMessageId = repoCardMsgId;
@@ -4405,6 +4473,7 @@ export async function handleCommand(
         });
         const retryInput: CliTurnPayload = {
           content: replayed.content,
+          ...(failedTurn.isFollowUp ? { isFollowUp: true as const } : {}),
           ...(replayed.hookEnvelope ? { hookEnvelope: replayed.hookEnvelope } : {}),
           ...(retryCodexAppInput ? { codexAppInput: retryCodexAppInput } : {}),
         };
@@ -4682,7 +4751,10 @@ export async function handleCommand(
               // The re-scan and the cut go through ONE open descriptor: the
               // offset is cut on exactly the file it was read from, never on
               // whatever the path names by the time of the cut.
-              const cut = withOpenTranscript(rewindJsonl, rewindScope, transcript => {
+              const cut = withOpenTranscript(rewindJsonl, {
+                ...rewindScope,
+                onBackupWritten: path => registerRewindBackup(path, config.session.dataDir, note => logger.warn(`[${logTag}] ${note}`)),
+              }, transcript => {
                 // Re-resolve the target by identity: the file may have gained a turn
                 // between preview and confirm, which shifts every index.
                 const target = findCheckpoint(transcript.scan(50), pendingPreview.target);
@@ -4729,9 +4801,6 @@ export async function handleCommand(
               });
               if (!cut.ok) return cut;
               const result: RewindResult = cut.result;
-              // A backup next to the transcript is registered at once, so the
-              // periodic sweep reaches its directory whatever happens next.
-              registerRewindBackup(result.backupPath, config.session.dataDir, note => logger.warn(`[${logTag}] ${note}`));
               // The CLI will cold-resume from the truncated transcript under the SAME
               // native session id, so group-context coverage still marks the dropped
               // turn's background as delivered and it is not re-injected.
@@ -5054,12 +5123,36 @@ export async function handleCommand(
           await sessionReply(rootId, t('cmd.logout.no_bot', undefined, loc));
           break;
         }
-        await revokeTriggerUserAuth({
+        // `/logout` withdraws this bot; `/logout all` every bot of the sender on this host.
+        const logoutAll = /^\/logout\s+all\s*$/i.test(message.content.trim());
+        const revokeArgs = {
           openId,
           appId: botCfg.larkAppId,
           brand: normalizeBrand(botCfg.brand),
           sessionDataDir: config.session.dataDir,
-        });
+        };
+        let completeLogoutAll = false;
+        if (logoutAll) {
+          // 生产 fleet 一个 daemon 只注册一个 bot（BOTMUX_BOT_INDEX），进程内 getBot
+          // 看不到目录里其他 appId；兄弟机器人的 brand 从 bots.json 全量配置解析，
+          // 否则跨 brand（feishu/lark）时 clearUserToken 的 brand 校验会跳过删 token 文件。
+          const brandOf = (appId: string) => {
+            const cfg = loadBotConfigs().find(candidate => candidate.larkAppId === appId);
+            return cfg ? normalizeBrand(cfg.brand) : undefined;
+          };
+          // Unknown-person preflight has no side effects. A contact lookup can
+          // establish the current mapping and the union tombstone; if it stays
+          // inconclusive, perform only the local revoke and report that scope.
+          let result = await revokeAllTriggerUserAuth({ ...revokeArgs, brandOf });
+          if (!result.ok && result.error === 'person_unresolved') {
+            try { await platformUnionIdFor(botCfg.larkAppId, openId); } catch { /* partial reply below */ }
+            result = await revokeAllTriggerUserAuth({ ...revokeArgs, brandOf });
+          }
+          completeLogoutAll = result.ok;
+          if (!completeLogoutAll) await revokeTriggerUserAuth(revokeArgs);
+        } else {
+          await revokeTriggerUserAuth(revokeArgs);
+        }
         // Local homes and this app's user token are gone. A platform grant is
         // fetched again next turn; this process cannot revoke it. Say so when
         // this bot actually takes credentials from the platform, the same way
@@ -5074,7 +5167,9 @@ export async function handleCommand(
           : platformUrl
             ? `\n${t('cmd.logout.platform_note', { tool: platformTools, url: platformUrl }, loc)}`
             : `\n${t('cmd.logout.platform_unbound', undefined, loc)}`;
-        await sessionReply(rootId, t('cmd.logout.ok', undefined, loc) + platformNote);
+        const logoutReply = !logoutAll ? 'cmd.logout.ok'
+          : completeLogoutAll ? 'cmd.logout.ok_all' : 'cmd.logout.ok_partial_all';
+        await sessionReply(rootId, t(logoutReply, undefined, loc) + platformNote);
         break;
       }
 
@@ -5174,7 +5269,10 @@ export async function handleCommand(
             await sessionReply(rootId, t('cmd.login.no_credentials', undefined, loc));
             break;
           }
-          const login = await requestMeegoLogin(loginOpenId, tenant);
+          // The person asked this bot for Meego themselves: that is their consent
+          // to it using the login they share across bots.
+          grantSharedLoginConsent(botCfg2.larkAppId, loginOpenId);
+          const login = await requestMeegoLogin(loginOpenId, tenant, botCfg2.larkAppId);
           if (login.state === 'link') {
             await authLinkReply([
               t('auth_link.meego_title', undefined, loc), login.authUrl, '', t('auth_link.meego_footer', undefined, loc),
@@ -5992,7 +6090,10 @@ export async function handleCommand(
         // two Botmux owners for one underlying history session.
         if (directTarget) {
           const managedTarget = sessionStore.getOwnedSession(directTarget)
-            ?? sessionStore.listSessions().find(s => s.cliSessionId === directTarget);
+            ?? sessionStore.listSessions().find(s =>
+              s.cliSessionId === directTarget
+              || ((s.cliLaunchSnapshot?.cliId === 'atomcode' || s.cliId === 'atomcode' || (!s.cliId && botCliId === 'atomcode'))
+                && s.cliSessionId === `acp-${directTarget}`));
           if (managedTarget) {
             const managedAnchor = storedSessionAnchorId(managedTarget);
             if (!ds || !adoptAnchor || managedAnchor !== adoptAnchor) {
@@ -6015,6 +6116,16 @@ export async function handleCommand(
         // one snapshot; we cache it (by root message id) so the V2 picker's
         // search / page re-renders don't re-shell-out to tmux each click.
         const { collectAdoptCandidates, cacheAdoptCandidates } = await import('../services/adopt-picker.js');
+        const adoptBotEnv = botCliId === 'atomcode'
+          ? resolveAtomcodeAdoptEnv(process.env, botCfgForAdopt, ds?.session)
+          : undefined;
+        const targetedAtomcodeCollect = Boolean(directTarget && botCliId === 'atomcode');
+        const collectOpts = (adoptBotEnv || targetedAtomcodeCollect)
+          ? {
+              ...(adoptBotEnv ? { botEnv: adoptBotEnv } : {}),
+              ...(targetedAtomcodeCollect ? { targetId: directTarget } : {}),
+            }
+          : undefined;
         const candidates = await collectAdoptCandidates(
           botCliId,
           botCfgForAdopt?.cliPathOverride,
@@ -6022,6 +6133,7 @@ export async function handleCommand(
           discoverResumableSessionsForBot,
           ADOPT_RESUME_LIMIT,
           botCfgForAdopt?.cliRuntime?.executable,
+          collectOpts,
         );
         const sessions = candidates.sessions;
         const resumable = candidates.resumable;
@@ -6042,7 +6154,10 @@ export async function handleCommand(
           break;
         }
 
-        if (sessions.length === 0 && resumable.length === 0) {
+        // Keep the `pane_not_found` reply (rather than `no_sessions`) when a
+        // direct `/adopt <id>` misses; the picker card (no direct target) keeps
+        // the empty-list reply.
+        if (!directTarget && sessions.length === 0 && resumable.length === 0) {
           await sessionReply(rootId, t('cmd.adopt.no_sessions', undefined, loc));
           break;
         }
@@ -6062,8 +6177,15 @@ export async function handleCommand(
             if (ds) await startAdoptSession(target, ds, deps, larkAppId);
             break;
           }
-          // Fall back to a resumable session matched by its CLI-native id.
-          const resumeTarget = resumable.find(r => r.cliSessionId === directTarget);
+          // Fall back to a resumable session matched by its CLI-native id (or bare
+          // native AtomCode id, which `atomcode resume` prints without the `acp-`
+          // prefix). For AtomCode, `collectAdoptCandidates` above already narrowed
+          // the disk query directly to `directTarget` with the exact `liveSessionIds`
+          // exclusion set so targets beyond the 20-entry picker cap are reached in a
+          // single pass without an upfront full-store scan.
+          const resumeTarget = resumable.find(r =>
+            r.cliSessionId === directTarget
+            || (botCliId === 'atomcode' && r.cliSessionId === `acp-${directTarget}`));
           if (resumeTarget) {
             if (ds) await startResumeImportSession(resumeTarget, ds, deps, larkAppId);
             break;
@@ -8442,6 +8564,10 @@ export async function discoverResumableSessionsForBot(
   activeSessions: Map<string, DaemonSession>,
   limit = ADOPT_RESUME_LIMIT,
   extraExclude?: ReadonlySet<string>,
+  botEnv?: NodeJS.ProcessEnv,
+  /** Exact id for a direct `/adopt <id>` lookup; adapters that support it narrow
+   *  the scan so the display `limit` cannot hide the target. */
+  targetId?: string,
 ): Promise<ResumableSession[]> {
   let adapter: ReturnType<typeof createCliAdapterSync>;
   try { adapter = createCliAdapterSync(cliId, cliPathOverride); } catch { return []; }
@@ -8467,7 +8593,15 @@ export async function discoverResumableSessionsForBot(
   }
   for (const id of extraExclude ?? []) exclude.add(id);
   try {
-    return await adapter.listResumableSessions({ limit, exclude });
+    const options: {
+      limit: number;
+      exclude: Set<string>;
+      env?: NodeJS.ProcessEnv;
+      targetId?: string;
+    } = { limit, exclude };
+    if (botEnv) options.env = botEnv;
+    if (targetId !== undefined) options.targetId = targetId;
+    return await adapter.listResumableSessions(options);
   } catch {
     return [];
   }

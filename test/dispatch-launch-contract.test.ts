@@ -320,6 +320,37 @@ describe('dispatch launch versioned codecs', () => {
     })).toThrow('target identity mismatch');
   });
 
+  it('binds the topicStart root and directory to the kickoff digest', () => {
+    const topicStart = { rootMessageId: 'om_topic_root_0123456789', workingDir: '/workspace/project b' };
+    const kickoff = canonicalizeDispatchLaunchKickoff({
+      title: '话题任务', brief: 'Do the work', sourceDisplay: 'Source', targetLarkAppId: 'cli_target',
+      topicStart,
+    });
+    const request = {
+      schemaVersion: 1, protocol: 'v1', dispatchId: `dl_${'a'.repeat(32)}`,
+      source: { larkAppId: 'cli_source', sessionId: 's', turnId: 't' },
+      targetLarkAppId: 'cli_target', chatId: 'oc_chat', kickoff,
+      requestedOverride: { model: 'gpt-5.6-sol' }, expiresAt: LATER,
+    };
+    const parsed = parseDispatchLaunchPrepareRequest(request);
+    expect(parsed.kickoff.payload.topicStart).toEqual(topicStart);
+
+    const tamperedParse = (patch: Partial<typeof topicStart>) => () => parseDispatchLaunchPrepareRequest({
+      ...request,
+      kickoff: {
+        ...kickoff,
+        payload: { ...kickoff.payload, topicStart: { ...topicStart, ...patch } },
+      },
+    });
+    expect(tamperedParse({ workingDir: '/etc' })).toThrow('kickoff canonicalization mismatch');
+    expect(tamperedParse({ rootMessageId: 'om_other_root' })).toThrow('kickoff canonicalization mismatch');
+
+    expect(() => canonicalizeDispatchLaunchKickoff({
+      title: 't', brief: 'b', sourceDisplay: 's', targetLarkAppId: 'cli_target',
+      topicStart: { rootMessageId: 'not-an-om-id', workingDir: '/workspace/x' },
+    })).toThrow();
+  });
+
   it('validates prepare target binding, admission settlement and fork provenance', () => {
     const base = operation();
     expect(parseDispatchLaunchPrepareRequest({

@@ -38,6 +38,8 @@ import { normalizeMircliPrompt } from './mir-prompt.js';
 import { resolveMirRunnerTimeoutMs } from './mir-runner-config.js';
 import { RunnerControlWriter } from './adapters/cli/runner-control-channel.js';
 import { larkToolPromptFromEnv } from './core/lark-tool-binding.js';
+import { registerPromptOverrideResolver } from './skills/effective-builtins.js';
+import { t } from './i18n/index.js';
 import { errorMessage } from './utils/error-message.js';
 import { createRunnerTerminal, parseRunnerFlags } from './runner-common.js';
 
@@ -47,6 +49,7 @@ interface Args {
   botOpenId?: string;
   locale?: string;
   mircliBin?: string;
+  noTransport?: boolean;
 }
 
 const output = new RunnerControlWriter();
@@ -68,6 +71,7 @@ function parseArgs(argv: string[]): Args {
     '--locale': 'locale',
     '--mircli-bin': 'mircliBin',
   });
+  out.noTransport = argv.includes('--no-transport');
   if (!out.sessionId) throw new Error('--session-id is required');
   return out;
 }
@@ -142,6 +146,12 @@ function runtimeSystemPrompt(): string {
     'Do not say the local MCP bridge is disconnected, that only a cloud sandbox is available, or that the operation is cancelled unless a concrete local tool invocation actually returned that error.',
     'If a local tool invocation fails, report the exact failed operation and error concisely, then stop or ask for the missing input.',
   );
+  if (!args.noTransport) {
+    const locale = args.locale === 'en' ? 'en' : 'zh';
+    lines.push(`Response formatting: ${t('ai.followup.feishu_safe_emphasis', undefined, locale)}`);
+    // #4068: the conditional no_local_addresses instruction line was removed
+    // with the prompt rule; address safety is owned by deterministic sanitization.
+  }
   const larkPrompt = larkToolPromptFromEnv(args.locale);
   if (larkPrompt) lines.push(larkPrompt);
   return [
@@ -359,6 +369,7 @@ function handleInput(data: Buffer): void {
 }
 
 async function main(): Promise<void> {
+  registerPromptOverrideResolver();
   await client.ensureSession();
   writeLine('Mir CLI runner ready.');
   if (process.stdin.isTTY) process.stdin.setRawMode(true);

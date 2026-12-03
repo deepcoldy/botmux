@@ -1,13 +1,11 @@
 import { EventEmitter } from 'node:events';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { emitHookEventMock, botConfig } = vi.hoisted(() => ({
-  emitHookEventMock: vi.fn(),
-  botConfig: {
-    larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'claude-code',
-    silentTurnReactions: undefined as boolean | undefined,
-  },
-}));
+const emitHookEventMock = vi.fn();
+const botConfig = {
+  larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'claude-code',
+  silentTurnReactions: undefined as boolean | undefined,
+};
 
 vi.mock('../src/services/hook-runner.js', () => ({
   emitHookEvent: (...args: unknown[]) => emitHookEventMock(...args),
@@ -32,13 +30,15 @@ vi.mock('../src/im/lark/card-builder.js', () => ({
   getCliDisplayName: vi.fn(() => 'Claude'),
 }));
 
+const defaultGetBot = () => ({
+  config: botConfig,
+  resolvedAllowedUsers: [],
+  botOpenId: 'ou_bot',
+  botName: 'TestBot',
+});
+
 vi.mock('../src/bot-registry.js', () => ({
-  getBot: vi.fn(() => ({
-    config: botConfig,
-    resolvedAllowedUsers: [],
-    botOpenId: 'ou_bot',
-    botName: 'TestBot',
-  })),
+  getBot: vi.fn((..._args: unknown[]) => defaultGetBot()),
   getAllBots: vi.fn(() => []),
 }));
 
@@ -65,6 +65,7 @@ vi.mock('../src/services/frozen-card-store.js', () => ({
 }));
 
 vi.mock('../src/core/session-manager.js', () => ({
+  prepareFollowUpReforkInput: (_ds: unknown, input: unknown) => input,
   ensureSessionWhiteboard: vi.fn(),
   persistStreamCardState: vi.fn(),
 }));
@@ -351,7 +352,7 @@ describe('worker-pool lifecycle hook integration', () => {
     await flush();
     expect(sessionReply).toHaveBeenCalledTimes(2);
 
-    restoreGetBot.mockRestore();
+    vi.mocked(getBot).mockImplementation(() => defaultGetBot() as never);
   });
 
   it('repaints the status card from current state when an input was not submitted', async () => {

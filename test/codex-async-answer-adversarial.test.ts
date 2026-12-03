@@ -3,6 +3,7 @@ import { codexAsyncAnswerSteerTarget, codexAsyncAnswerSteerable, codexAsyncSteer
 import { buildCodexAppTurnStartParams, supportsClientUserMessageId } from '../src/adapters/cli/codex-app-turn.js';
 import { productionFunction, productionClass, delivery, deliveryIsCurrent } from './helpers/codex-async-answer-function-harness.js';
 import { beginReplyTargetTurn, pickTurnReplyTarget, registryTurnMayAuthenticateHuman } from '../src/core/reply-target.js';
+import { admitSubstituteRoute } from '../src/services/substitute-route-audit.js';
 import { dispatchCallerFromReply } from '../src/core/dispatch-user-delegation.js';
 import { publishTurnCliIdentity } from '../src/core/turn-cli-identity.js';
 import { allowsPersonalIdentityForTurn, isPersonActorTurnId, isRunAsTurnId, isUnattendedIdentityTurnId } from '../src/core/workflow-event-turn.js';
@@ -210,7 +211,7 @@ describe('correlated async answer adversarial production probes', () => {
     const botConfig = { triggerUserAuth: { enabled: true, tools: ['bytedcli'], credentialSource: 'local' } };
     Object.assign(scope, {
       config: { session: { dataDir: dir } }, getBot: () => ({ config: botConfig }),
-      pickTurnReplyTarget, dispatchCallerFromReply, publishTurnCliIdentity,
+      pickTurnReplyTarget, dispatchCallerFromReply, publishTurnCliIdentity, admitSubstituteRoute,
       isUnattendedIdentityTurnId, allowsPersonalIdentityForTurn, isPersonActorTurnId, isRunAsTurnId, clearRestoredLapses, unattendedTask,
       getStrictOwnerOpenId: () => undefined,
       beginReplyTargetTurn, identityPublicationConflicted: () => false,
@@ -222,7 +223,7 @@ describe('correlated async answer adversarial production probes', () => {
     } });
     Object.assign(scope.askSession.session, { sessionId: 'session', rootMessageId: 'om_root',
       ownerOpenId: 'ou_other', lastCallerOpenId: 'ou_other' });
-    for (const name of ['dispatchUserForTurn', 'refreshTurnCliIdentity', 'registerOncallTurn', 'noteTurnReceived']) {
+    for (const name of ['dispatchUserForTurn', 'refreshTurnCliIdentity', 'registerOncallTurn', 'observeAdmittedSubstituteTurn', 'noteTurnReceived']) {
       scope[name] = productionFunction('src/daemon.ts', name, scope);
     }
     scope.sendWorkerInput = vi.fn(() => {

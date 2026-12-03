@@ -187,6 +187,32 @@ botmux schedule update <id> --schedule "0 9 * * 1-5" --prompt-file report-prompt
 
 The task ID, execution position, Bash precondition, work calendar, creator identity, enabled state and run history are kept; silent mode can be switched with `--silent` / `--no-silent`. A run already in progress keeps the old configuration; the next run uses the new one. Permissions match the Dashboard edit: whoever can change the prompt can change the frequency, and delegated tasks still need a new authorization. See `botmux schedule update --help` for every field.
 
+### Triggered by another bot's group message {#message-trigger}
+
+Some bots (a mail relay, a CI notifier…) @-mention this bot in a group to ask for work. An ordinary turn opened by such a message runs as **that bot**, so tools that only trust a person or a scheduled task's creator (for example a per-user data tool) refuse it. Instead, a person creates a scheduled task once and attaches a message trigger:
+
+```bash
+# Run once whenever a listed bot @-mentions this bot in the task's group, at most 10 times an hour
+botmux schedule update <id> --on-message-from ou_xxx,cli_xxx --max-per-hour 10
+# Only messages mentioning "report", never ones marked "test", at most 30 per 24 hours
+botmux schedule update <id> --on-message-from cli_xxx --trigger-include report --trigger-exclude test --max-per-day 30
+# Only want message-driven runs? Pause the timed schedule
+botmux schedule pause <id>
+# Turn the message trigger off
+botmux schedule update <id> --no-message-trigger
+```
+
+`schedule add` accepts `--on-message-from` and the options below, and attaches the trigger right after creating the task. Setting `--on-message-from` again replaces the whole trigger: options you leave out (limits, keywords, trigger group) go back to their defaults.
+
+- **Open-ended recurring tasks only**: one-shot tasks, tasks with a fixed number of runs and until-done (`--until-done`) tasks can't get a message trigger — every run counts against their plan, so an extra message run would use up a timed one. For a message-only task, use a recurring schedule (e.g. `每天9点`) and pause it. A task with a trigger can't be switched to a one-shot time either; remove the trigger with `--no-message-trigger` first.
+- **Runs as the creator**: a matching message runs the task once, like Dashboard "Run now", with the task's run-as identity (the creator). It never falls back to the sending bot. A task without a creator identity can't get a trigger, and if the identity is lost later, the message gets a short notice instead of a run.
+- **Only listed bots match**: the sender must be a bot, in the task's group, @-mentioning this bot, with a platform-stamped id (`ou_` / `on_` / `cli_`) on the list. Human messages, unlisted bots and other groups are handled exactly as before.
+- **Content filter (optional)**: `--trigger-include kw,...` requires the text to contain at least one keyword; `--trigger-exclude kw,...` refuses a message containing any of them (case-insensitive, comma separated, spaces allowed inside a keyword). A message that fails the filter doesn't fire the task and is handled as an ordinary bot message — for example, `--trigger-exclude test` lets the other bot's test messages through untouched. The trigger group defaults to the task's group; for a task bound to several groups, pick one with `--trigger-chat-id oc_xxx`.
+- **Message content is data**: the run's prompt gets the triggering message id, its text (up to 4000 characters) and its attachment list appended, JSON-encoded inside a separate untrusted-data block, with an explicit note that this is data to process and that the task prompt says what to do. The run downloads attachments or reads the full original with `botmux quoted <om_...>`. Run logs show these runs as "Group message trigger" with the message id.
+- **Pause vs. off**: pausing stops timed runs only; messages still trigger (handy for message-only tasks). `--no-message-trigger` stops message runs; removing the task stops everything. A message run doesn't move the next timed run and ignores the work calendar, like "Run now".
+- **Rate limit and queueing**: 6 runs per task per hour by default (`--max-per-hour`, up to 60); `--max-per-day N` adds a cap over a rolling 24 hours (up to 500, off by default). Past either limit the group gets a notice and the message doesn't run. While a run is in progress, one new message waits in a single queue slot and runs about 30 seconds after the current run ends; a further message while the slot is taken gets a "one is already queued" notice — nothing is dropped silently. Before the queued message runs, it is checked again against the task's latest state (creator identity, trigger settings, group, task state); if it no longer qualifies it is discarded and logged. Changing the trigger also discards a queued message. A message redelivered within 24 hours counts once.
+- **Permissions**: the same as editing the prompt — a bot administrator, or the task's own creator when members may create tasks. Delegated tasks aren't supported yet.
+
 ## Run logs and multiple groups (Dashboard) {#logs-and-multi-chat}
 
 Like the [Bash precondition](#bash-precondition), these two are only available on the Dashboard's **Scheduled Tasks** page.
