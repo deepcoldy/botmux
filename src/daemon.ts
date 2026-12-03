@@ -38451,14 +38451,16 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         const forkAccepted = forkWorker(ds, input, {
           turnId: operation.sourceTurnId,
           trustedCaller: input.trustedCaller,
+          ...(operation.kickoff.payload.topicStart ? { atMostOnce: true } : {}),
+        }, {
           deferDuringDeviceIsolation: false,
           onAdmission: admission => { workerAdmission = admission; },
-          ...(operation.kickoff.payload.topicStart ? { atMostOnce: true } : {}),
         });
-        if (!isDispatchLaunchWorkerForkAccepted(forkAccepted, workerAdmission, ds.workerGeneration)) {
+        const workerGeneration = ds.workerGeneration;
+        if (!isDispatchLaunchWorkerForkAccepted(forkAccepted, workerAdmission, workerGeneration)) {
           throw new Error('dispatch launch worker was not synchronously admitted');
         }
-        return { kickoffTurnId: operation.sourceTurnId, workerGeneration: ds.workerGeneration };
+        return { kickoffTurnId: operation.sourceTurnId, workerGeneration };
       },
       isLaunchSessionActive: (operation) => {
         const session = sessionStore.listSessions().find(candidate =>

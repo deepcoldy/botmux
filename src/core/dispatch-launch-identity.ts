@@ -83,7 +83,7 @@ export function isDispatchLaunchWorkerForkAccepted(
   forkAccepted: boolean,
   admission: 'accepted' | 'deferred' | 'rejected' | undefined,
   workerGeneration: number | undefined,
-): boolean {
+): workerGeneration is number {
   return forkAccepted && admission === 'accepted' && typeof workerGeneration === 'number' && workerGeneration > 0;
 }
 
