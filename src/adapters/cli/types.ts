@@ -15,12 +15,18 @@ export interface PtyHandle {
    *  occurred, so callers must treat false as ambiguous rather than proof that
    *  zero bytes landed. `void`/`true` means the write was issued. */
   sendText?(text: string): void | boolean;
-  /** Unframed bytes in one operation, without argv size limits. Only for CLIs
-   * with synchronous native text/key parsing; control bytes are caller-owned. */
+  /** Unframed text in one operation, without argv size limits. Only for CLIs
+   * with synchronous native text/key parsing. Terminal control keys must be
+   * sent separately: newer tmux versions escape control bytes in paste buffers. */
   sendUnbracketedText?(text: string): void | boolean;
   /** Send special keys via tmux send-keys, e.g. 'Enter', 'Escape', 'C-c' (tmux mode only).
    *  Returns `false` on an unconfirmed write (see sendText). */
   sendSpecialKeys?(...keys: string[]): void | boolean;
+  /** Paste unframed literal text, then synchronously send one named submit key.
+   * Keeps terminal control bytes out of tmux paste buffers. Empty text skips the
+   * buffer. `false` means the paste or key was not confirmed; a rejected paste
+   * must never be followed by the key. */
+  submitUnbracketedText?(text: string, submitKey: string): void | boolean;
   /** Deliver one explicit bracketed-paste frame, preserving embedded newlines.
    * Unlike pasteText, this capability guarantees the boundary markers. */
   sendBracketedPaste?(text: string): void | boolean;
@@ -173,7 +179,7 @@ export interface SkillDeliveryCapability {
 export interface McpGatewayInstallSpec {
   /** Stable CLI-global config file that receives the single `botmux` entry. */
   readonly configPath: string;
-  readonly format: 'codex-toml' | 'claude-json' | 'antigravity-json';
+  readonly format: 'codex-toml' | 'claude-json' | 'antigravity-json' | 'atomcode-json';
 }
 
 /** UTF-8 budget for a first prompt baked into launch argv.
@@ -230,6 +236,11 @@ export interface CliModelDetectionOptions {
    *  runs in this process's own environment switch to `env` only when this
    *  is set; adapters that already use `env` may ignore it. */
   isolatedEnv?: boolean;
+  /** Claude Code only: a settings snapshot already read by the catalog cache
+   *  layer for this probe generation. When provided, detectClaudeModels uses it
+   *  instead of re-reading settings.json, so the cache key identity and the
+   *  probed configuration are the same generation (rollback-safe caching). */
+  claudeSettingsSnapshot?: import('./claude-model-catalog.js').ClaudeSettingsSnapshot;
 }
 
 export interface CliAdapter {

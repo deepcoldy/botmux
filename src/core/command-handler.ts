@@ -8,7 +8,7 @@ import { noteReplyCardTurnStarted } from './reply-card-turn-start.js';
 import { resolveSessionModelPinView } from './session-model.js';
 import { sessionContractPrimary } from './session-contract-primary.js';
 import { forkManualTurn } from './manual-turn-dispatch.js';
-import { showDefaultModelPicker, showSessionModelPicker } from '../im/lark/session-model-picker.js';
+import { showDefaultModelPicker, showSessionModelPicker, authorizeSessionPinModel } from '../im/lark/session-model-picker.js';
 import { supportsCodexModelSelection } from '../services/codex-model-selection.js';
 import { inspectAntigravityAccounts } from '../services/antigravity-accounts.js';
 import { cancelAntigravityRotationReplay, formatAntigravityStatusLine } from './antigravity-rotation.js';
@@ -90,7 +90,7 @@ import { updateReplyCardNativeThinking, replyCardModeFor, updateTurnReplyCard } 
 import { supportsUnifiedReplyCardCli } from '../services/turn-reply-card.js';
 import { publicReplyCardActivity, publicReplyCardTools } from '../im/lark/turn-reply-card.js';
 import { scheduleTimeZone } from '../utils/timezone.js';
-import { scheduleActiveRuntimePatch, sessionSupportsIdleAutoCompact, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, adoptSandboxBlocked, getCurrentCliVersion, postFreshStreamingCard, postPrivateSnapshotCard, resolvePrivateCardAudience, deliverEphemeralOrReply, deliverWritableTerminalCardTo, closeSession as closeWorkerPoolSession, withActiveSessionKeyLock, isResumeRecoveryPlaceholder, forkClosedSession, requestSessionRestart, isSessionTransferring, updateCodexAppEffort, updateCodexCliEffort, interruptCodexAppTurn, sendWorkerInput, sendWorkerSessionInput, type WorkerSessionReplyOptions, resumeProbeEnvForSession, updateAtomcodeEffort, updateAtomcodeRuntimeConfig } from './worker-pool.js';
+import { scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, sessionSupportsIdleAutoCompact, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, adoptSandboxBlocked, getCurrentCliVersion, postFreshStreamingCard, postPrivateSnapshotCard, resolvePrivateCardAudience, deliverEphemeralOrReply, deliverWritableTerminalCardTo, closeSession as closeWorkerPoolSession, withActiveSessionKeyLock, isResumeRecoveryPlaceholder, forkClosedSession, requestSessionRestart, isSessionTransferring, updateCodexAppEffort, updateCodexCliEffort, interruptCodexAppTurn, sendWorkerInput, sendWorkerSessionInput, type WorkerSessionReplyOptions, resumeProbeEnvForSession, updateAtomcodeEffort, updateAtomcodeRuntimeConfig } from './worker-pool.js';
 import {
   expandHome,
   getSessionWorkingDir,
@@ -1938,14 +1938,20 @@ function replyTransferInProgress(send: GuardReply, loc: Locale): Promise<unknown
 }
 
 /** 「恢复会话」结果 → 回复文案；`/adopt <id>` 与 `/resume` 共用，失败口径与卡片按钮一致。 */
-function resumeResultMessage(result: Awaited<ReturnType<typeof resumeSession>>, loc: Locale): string {
+function resumeResultMessage(
+  result: Awaited<ReturnType<typeof resumeSession>>,
+  loc: Locale,
+  useBotNoticePolicy = false,
+): string | undefined {
   if (result.ok) {
     const cliName = sessionCliDisplayName(result.ds);
     const resultLoc = localeForBot(result.ds.larkAppId);
+    const botCfg = getBot(result.ds.larkAppId)?.config;
     return resumeSuccessMessage(
       result, cliName, resultLoc, dshRuntimeForSession(result.ds),
-      resumeProbeEnvForSession(result.ds, getBot(result.ds.larkAppId)?.config),
+      resumeProbeEnvForSession(result.ds, botCfg),
       getSessionWorkingDir(result.ds),
+      useBotNoticePolicy && botCfg?.suppressResumeSuccessNotice === true,
     );
   }
   switch (result.error) {
@@ -2410,6 +2416,19 @@ export async function handleCommand(
         try {
           const beforePin = ds.session.modelPin ? { ...ds.session.modelPin } : undefined;
           const beforeView = resolveSessionModelPinView(ds, getBot(ds.larkAppId).config);
+          // R22/R24：直接 /modelpin 命令与卡片路径同源，落 pin 前过会话级
+          // 写入授权（遵循 adopt/冻结形态边界；customOnly 校验 Bot 名单，
+          // settings replace 校验当前名单；清除/--follow-bot 放行）。
+          if (args[0] !== '--follow-bot') {
+            const denial = authorizeSessionPinModel(ds, args[0]!);
+            if (denial) {
+              const hint = denial.reason === 'model_not_in_custom_picker'
+                ? `模型 ${args[0]} 不在 Bot 自定义模型名单（customModels）内；请改用名单内模型或调整配置。`
+                : `模型 ${args[0]} 不在当前 Claude settings modelPicker 允许名单内；请调整设置或改用名单内模型。`;
+              await sessionReply(rootId, hint);
+              break;
+            }
+          }
           // A pinned Codex level is judged against the live catalogue of the
           // runtime this session launches (its frozen CLI/runtime/profile).
           const reasoningCatalog = args[0] !== '--follow-bot' && args[1]
@@ -3811,6 +3830,7 @@ export async function handleCommand(
           await sessionReply(rootId, t('cmd.rename.usage', undefined, loc));
           break;
         }
+        scheduleStreamingCardTitlePatch(ds);
         const agentSync = requestAgentSessionRename(ds, updated.title);
         const cliName = sessionCliDisplayName(ds);
         if (agentSync.status === 'requested') {
@@ -6088,7 +6108,8 @@ export async function handleCommand(
             return;
           }
           const result = await resumeSession(session.sessionId, activeSessions);
-          await sessionReply(rootId, resumeResultMessage(result, loc));
+          const notice = resumeResultMessage(result, loc, true);
+          if (notice) await sessionReply(rootId, notice);
         };
         if (larkAppId) await runDetachedBotTurnAdmission(larkAppId, runResume);
         else await runResume();
@@ -6149,7 +6170,8 @@ export async function handleCommand(
             }
 
             const result = await resumeSession(managedTarget.sessionId, activeSessions);
-            await sessionReply(rootId, resumeResultMessage(result, loc));
+            const notice = resumeResultMessage(result, loc, true);
+            if (notice) await sessionReply(rootId, notice);
             break;
           }
         }

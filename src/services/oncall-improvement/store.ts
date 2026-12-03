@@ -1,0 +1,327 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { atomicWriteFileSync } from '../../utils/atomic-write.js';
+import { withFileLockSync } from '../../utils/file-lock.js';
+import type { RoleInjectMode } from '../../core/role-resolver.js';
+
+export function sha256(value: string | Buffer): string {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+export interface EvidenceRef {
+  id: string;
+  source: 'oncall' | 'session' | 'expansion';
+  at: number;
+  chatId?: string;
+  messageId?: string;
+  threadId?: string;
+  sessionId?: string;
+  turnIndex?: number;
+}
+
+export interface ImprovementCoverage {
+  chatsRead: number;
+  chatsSkipped: Array<{ chatId: string; reason: string }>;
+  sessionsRead: number;
+  sessionsSkipped: number;
+  truncated: boolean;
+}
+
+export interface ImprovementEdit {
+  targetId: string;
+  target: { kind: 'role'; oldRole: string; oldMode: RoleInjectMode; newMode: RoleInjectMode }
+    | { kind: 'skill'; path: string; oldSha256: string };
+  content: string;
+  rationale: string;
+  evidenceIds: string[];
+  diff: string;
+}
+
+export interface FileSnapshot {
+  file: { kind: 'role' | 'role-meta' } | { kind: 'skill'; path: string };
+  before: { bytes: string; mode: number } | null;
+  after: { bytes: string; mode: number } | null;
+  expectedNewSha256: string | null;
+}
+
+export interface ImprovementProposal {
+  id: string;
+  version: string;
+  nonce: string;
+  epoch: number;
+  owner: string;
+  createdAt: number;
+  state: 'pending' | 'approved' | 'applying' | 'applied' | 'rejected' | 'superseded' | 'conflict' | 'rolling_back' | 'rolled_back';
+  edits: ImprovementEdit[];
+  selected?: string[];
+  coverage: ImprovementCoverage;
+  evidence: EvidenceRef[];
+  notification: { state: 'pending' | 'sending' | 'sent' | 'failed'; messageId?: string; attemptedAt?: number };
+  snapshots?: FileSnapshot[];
+  error?: string;
+}
+
+export interface ImprovementRun {
+  id: string;
+  key: string;
+  date: string;
+  epoch: number;
+  state: 'running' | 'done' | 'failed' | 'superseded';
+  startedAt: number;
+  coverage?: ImprovementCoverage;
+  error?: string;
+}
+
+type ProposalDetails = Pick<ImprovementProposal, 'edits' | 'evidence' | 'coverage' | 'snapshots'>;
+type ProposalIndex = Omit<ImprovementProposal, keyof ProposalDetails> & { targetIds: string[]; hasSnapshot: boolean; terminalSeq?: number };
+type ManualClaim = { key: string; id: string; at: number };
+
+export interface ImprovementState {
+  version: 2;
+  configEpoch: number;
+  terminalSeq?: number;
+  authority?: string;
+  schedule?: string;
+  scheduleSince?: number;
+  readyEpoch?: number;
+  readySource?: 'local' | 'platform';
+  daily: Record<string, string>;
+  run?: ImprovementRun;
+  manual: ManualClaim[];
+  proposals: ProposalIndex[];
+}
+
+type LegacyState = Omit<ImprovementState, 'version' | 'manual' | 'proposals'> & {
+  version?: undefined; manual: Array<Omit<ManualClaim, 'at'>>; proposals: ImprovementProposal[];
+};
+
+const dayMs = 86_400_000;
+const terminalLimit = 60;
+const pendingLimit = 24;
+
+function emptyState(): ImprovementState {
+  return { version: 2, configEpoch: 0, terminalSeq: 0, daily: {}, manual: [], proposals: [] };
+}
+
+function isTerminal(proposal: Pick<ImprovementProposal, 'state'>): boolean {
+  return !['pending', 'approved', 'applying', 'rolling_back'].includes(proposal.state);
+}
+
+export class ImprovementStore {
+  readonly path: string;
+  private readonly detailsDir: string;
+
+  constructor(dataDir: string, appId: string, private readonly now = Date.now) {
+    const dir = join(dataDir, 'oncall-self-improvement');
+    const bot = sha256(appId);
+    this.path = join(dir, `${bot}.json`);
+    this.detailsDir = join(dir, bot);
+  }
+
+  private readDisk(): ImprovementState | LegacyState {
+    try { return JSON.parse(readFileSync(this.path, 'utf8')) as ImprovementState | LegacyState; }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return emptyState();
+      throw error;
+    }
+  }
+
+  read(): ImprovementState {
+    const state = this.readDisk();
+    return state.version === 2 ? state : withFileLockSync(this.path, () => this.loadLocked());
+  }
+
+  private detailName(id: string): string { return `${sha256(id)}.json`; }
+
+  loadProposal(index: ProposalIndex): ImprovementProposal | undefined {
+    try {
+      const details = JSON.parse(readFileSync(join(this.detailsDir, this.detailName(index.id)), 'utf8')) as ProposalDetails;
+      const { hasSnapshot, targetIds: _targetIds, terminalSeq: _terminalSeq, ...metadata } = index;
+      return { ...details, ...metadata, snapshots: hasSnapshot ? details.snapshots : undefined };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw error;
+    }
+  }
+
+  readProposal(id: string): ImprovementProposal | undefined {
+    const entry = this.read().proposals.find(proposal => proposal.id === id);
+    return entry && this.loadProposal(entry);
+  }
+
+  private write(path: string, value: ImprovementState | ProposalDetails): void {
+    atomicWriteFileSync(path, JSON.stringify(value), { mode: 0o600, durable: true, followTargetSymlink: false });
+  }
+
+  private writeDetails(id: string, details: ProposalDetails): void {
+    const created = mkdirSync(this.detailsDir, { recursive: true, mode: 0o700 });
+    this.write(join(this.detailsDir, this.detailName(id)), details);
+    if (created !== undefined && process.platform !== 'win32') {
+      const parent = openSync(dirname(this.detailsDir), 'r');
+      try { fsyncSync(parent); } finally { closeSync(parent); }
+    }
+  }
+
+  // Called inside transaction, so a detail file is durable before its index is published.
+  addProposal(state: ImprovementState, proposal: ImprovementProposal): void {
+    if (state.proposals.some(p => p.id === proposal.id)) throw new Error('duplicate_proposal');
+    const { edits, evidence, coverage, snapshots, ...metadata } = proposal;
+    this.writeDetails(proposal.id, { edits, evidence, coverage, snapshots });
+    state.proposals.push({ ...metadata, targetIds: edits.map(edit => edit.targetId), hasSnapshot: !!snapshots?.length });
+  }
+
+  saveSnapshots(index: ProposalIndex, snapshots: FileSnapshot[]): void {
+    const proposal = this.loadProposal(index);
+    if (!proposal) throw new Error('proposal_details_unavailable');
+    const { edits, evidence, coverage } = proposal;
+    this.writeDetails(index.id, { edits, evidence, coverage, snapshots });
+    index.hasSnapshot = !!snapshots.length;
+  }
+
+  private nextTerminalSeq(state: ImprovementState): number {
+    let max = typeof state.terminalSeq === 'number' && Number.isFinite(state.terminalSeq) ? state.terminalSeq : 0;
+    for (const item of state.proposals) {
+      if (typeof item.terminalSeq === 'number' && Number.isFinite(item.terminalSeq) && item.terminalSeq > max) {
+        max = item.terminalSeq;
+      }
+    }
+    state.terminalSeq = max + 1;
+    return state.terminalSeq;
+  }
+
+  private stampTerminalTransitions(state: ImprovementState, priorStates: Map<string, ImprovementProposal['state']>): void {
+    // Backfill pre-existing terminal records lacking terminalSeq first so newly transitioned items strictly outrank them.
+    for (const item of state.proposals) {
+      const prev = priorStates.get(item.id);
+      if (prev !== undefined && isTerminal({ state: prev }) && prev === item.state && typeof item.terminalSeq !== 'number') {
+        item.terminalSeq = this.nextTerminalSeq(state);
+      }
+    }
+    for (const item of state.proposals) {
+      if (!isTerminal(item)) {
+        delete item.terminalSeq;
+        continue;
+      }
+      const prev = priorStates.get(item.id);
+      if (prev === undefined || prev !== item.state || typeof item.terminalSeq !== 'number') {
+        item.terminalSeq = this.nextTerminalSeq(state);
+      }
+    }
+  }
+
+  private prune(state: ImprovementState): void {
+    const now = this.now();
+    const cutoffDate = new Date(now - 90 * dayMs).toISOString().slice(0, 10);
+    state.daily = Object.fromEntries(Object.entries(state.daily).filter(([date]) => date >= cutoffDate)
+      .sort(([a], [b]) => b.localeCompare(a)).slice(0, 62));
+    state.manual = state.manual.filter(claim => this.manualRetained(state, claim, now)).slice(-256);
+    const pending = state.proposals.filter(p => p.state === 'pending');
+    for (const item of pending.slice(0, Math.max(0, pending.length - pendingLimit))) {
+      item.state = 'superseded';
+      item.terminalSeq = this.nextTerminalSeq(state);
+    }
+    const terminal = state.proposals
+      .map((proposal, index) => ({ proposal, index }))
+      .filter(({ proposal }) => isTerminal(proposal))
+      .sort((a, b) => ((a.proposal.terminalSeq ?? 0) - (b.proposal.terminalSeq ?? 0)) || (a.index - b.index));
+    const expired = new Set(terminal.slice(0, Math.max(0, terminal.length - terminalLimit)).map(({ proposal }) => proposal.id));
+    state.proposals = state.proposals.filter(p => !expired.has(p.id));
+  }
+
+  private sweep(state: ImprovementState): void {
+    const retained = new Set(state.proposals.map(p => this.detailName(p.id)));
+    try {
+      for (const name of readdirSync(this.detailsDir)) {
+        if (/^[a-f0-9]{64}\.json$/.test(name) && !retained.has(name)) {
+          rmSync(join(this.detailsDir, name), { force: true });
+        }
+      }
+    } catch {
+      // The hot index already committed. Retry garbage collection on the next write.
+    }
+  }
+
+  private loadLocked(): ImprovementState {
+    const disk = this.readDisk();
+    if (disk.version === 2) return disk;
+    if (disk.version !== undefined) throw new Error('unsupported_improvement_store');
+    const { proposals, manual, ...rest } = disk;
+    const state: ImprovementState = { ...rest, version: 2, terminalSeq: 0, proposals: [],
+      manual: manual.slice(-256).map(claim => ({ ...claim, at: this.now() })) };
+    const retained = new Set(proposals.filter(isTerminal).slice(-terminalLimit).map(p => p.id));
+    for (const proposal of proposals) {
+      if (!isTerminal(proposal) || retained.has(proposal.id)) this.addProposal(state, proposal);
+    }
+    this.stampTerminalTransitions(state, new Map());
+    this.prune(state);
+    this.write(this.path, state);
+    this.sweep(state);
+    return state;
+  }
+
+  transaction<T>(fn: (state: ImprovementState) => { value: T; changed?: boolean }): T {
+    mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
+    return withFileLockSync(this.path, () => {
+      const state = this.loadLocked();
+      const priorStates = new Map(state.proposals.map(p => [p.id, p.state] as const));
+      const { value, changed = true } = fn(state);
+      if (changed) {
+        this.stampTerminalTransitions(state, priorStates);
+        this.prune(state);
+        this.write(this.path, state);
+        this.sweep(state);
+      }
+      return value;
+    });
+  }
+
+  private manualRetained(state: ImprovementState, claim: ManualClaim, now: number): boolean {
+    return (state.run?.state === 'running' && state.run.id === claim.id) || now - claim.at < 7 * dayMs;
+  }
+
+  manualRun(key: string): string | undefined {
+    const state = this.read();
+    const now = this.now();
+    return state.manual.find(claim => claim.key === key && this.manualRetained(state, claim, now))?.id;
+  }
+
+  syncAuthority(authority: string, schedule: string, now: number): ImprovementState {
+    const current = this.read();
+    if (current.authority === authority && current.schedule === schedule) return current;
+    return this.transaction(state => {
+      const changed = state.authority !== authority || state.schedule !== schedule;
+      if (state.schedule !== schedule) {
+        state.schedule = schedule;
+        state.scheduleSince = now;
+      }
+      if (state.authority !== authority) {
+        state.authority = authority;
+        state.configEpoch++;
+        delete state.readyEpoch;
+        if (state.run?.state === 'running') state.run.state = 'superseded';
+        for (const proposal of state.proposals) {
+          if (proposal.state === 'pending' || proposal.state === 'approved') proposal.state = 'superseded';
+        }
+      }
+      return { value: state, changed };
+    });
+  }
+
+  claim(key: string, date: string, epoch: number, now: number, manual: boolean): { status: 'claimed' | 'duplicate' | 'busy' | 'stale'; id?: string } {
+    return this.transaction<{ status: 'claimed' | 'duplicate' | 'busy' | 'stale'; id?: string }>(state => {
+      if (epoch !== state.configEpoch) return { value: { status: 'stale' } as const, changed: false };
+      const replay = manual && state.manual.find(run => run.key === key && this.manualRetained(state, run, now));
+      if (replay) return { value: { status: 'duplicate', id: replay.id } as const, changed: false };
+      if (state.run?.state === 'running') return { value: { status: 'busy', id: state.run.id } as const, changed: false };
+      if (!manual && state.daily[date]) {
+        return { value: { status: 'duplicate', id: state.daily[date] } as const, changed: false };
+      }
+      const id = randomUUID();
+      state.run = { id, key, date, epoch, state: 'running', startedAt: now };
+      if (manual) state.manual.push({ key, id, at: now });
+      else state.daily[date] = id;
+      return { value: { status: 'claimed', id } as const };
+    });
+  }
+}

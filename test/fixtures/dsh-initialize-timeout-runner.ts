@@ -11,7 +11,10 @@ if (!process.argv.includes('--resume')) {
     if (method !== 'initialize') return track.call(this, id, method, options) as Promise<T>;
     return track.call(this, id, method, {
       ...options,
-      timeoutMs: 3_000,
+      // The fake server deliberately never answers this request. Keep the
+      // intentional wait short so process startup and two real prompt-idle
+      // edges do not consume the integration test's entire 20s budget.
+      timeoutMs: 250,
       onTimeout(method, timeoutMs) {
         // The PTY exit tail is best-effort across test runtimes. Capture the
         // actual transport timeout as it fires, before the runner shuts down.

@@ -11,10 +11,13 @@ export function createDingtalkGateway(options: Omit<DingtalkBridgeOptions, 'repl
   socketFactory?: DingtalkStreamOptions['socketFactory'];
   secret?: () => string;
   onState?: DingtalkStreamOptions['onState'];
+  signal?: AbortSignal;
 }): { bridge: DingtalkBridge; stream: DingtalkStream; stop: () => Promise<void> } {
   const config = parseDingtalkConfig(options.config());
   const secret = options.secret ?? (() => readDingtalkSecret(config));
-  const outbound = new DingtalkOutbound({ clientId: config.clientId, secret, request: options.request, now: options.now });
+  const outbound = new DingtalkOutbound({
+    clientId: config.clientId, secret, request: options.request, now: options.now, signal: options.signal,
+  });
   const bridge = new DingtalkBridge({ ...options, reply: (target, text) => outbound.reply(target, text) });
   const stream = new DingtalkStream({
     clientId: config.clientId, secret, request: options.request, socketFactory: options.socketFactory,

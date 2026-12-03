@@ -34,7 +34,7 @@
  * external root.
  */
 import { createHash } from 'node:crypto';
-import { accessSync, constants, mkdirSync, realpathSync, statSync } from 'node:fs';
+import { accessSync, constants, lstatSync, mkdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { isPrivateDarwinRuntimeDirectory } from '../utils/darwin-runtime-directory.js';
@@ -153,6 +153,37 @@ export function resolveTraexRuntimeDomain(
       detail,
     });
     return { kind: 'uncoordinated', reason: 'registry-root-unavailable', detail };
+  }
+  // The metadata root is shared by every occupant of this physical cache, so a
+  // pre-planted redirect or a world-writable location must fail closed. This is
+  // deliberately conservative: real directory (no symlink) + owner + not
+  // world-writable. Group sharing is allowed for shared deployments. Windows
+  // has no getuid and its mode bits are not POSIX, so the check is skipped.
+  if (process.platform !== 'win32') {
+    let coordinationStat: ReturnType<typeof lstatSync>;
+    try {
+      coordinationStat = lstatSync(coordinationRoot);
+    } catch (err) {
+      const detail = `${coordinationRoot}: ${errorText(err)}`;
+      logger.warn('[traex-runtime] coordination root unprovable', { coordinationRoot, detail });
+      return { kind: 'uncoordinated', reason: 'identity-unprovable', detail };
+    }
+    if (coordinationStat.isSymbolicLink() || !coordinationStat.isDirectory()) {
+      const detail = `${coordinationRoot}: coordination root must be a real directory, not a symlink`;
+      logger.warn('[traex-runtime] coordination root unprovable', { coordinationRoot, detail });
+      return { kind: 'uncoordinated', reason: 'identity-unprovable', detail };
+    }
+    const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+    if (uid !== undefined && coordinationStat.uid !== uid) {
+      const detail = `${coordinationRoot}: coordination root owner uid ${coordinationStat.uid} != ${uid}`;
+      logger.warn('[traex-runtime] coordination root unprovable', { coordinationRoot, detail });
+      return { kind: 'uncoordinated', reason: 'identity-unprovable', detail };
+    }
+    if ((coordinationStat.mode & 0o002) !== 0) {
+      const detail = `${coordinationRoot}: coordination root is world-writable`;
+      logger.warn('[traex-runtime] coordination root unprovable', { coordinationRoot, detail });
+      return { kind: 'uncoordinated', reason: 'identity-unprovable', detail };
+    }
   }
   const domainKey = createHash('sha256')
     .update(`${stat.dev}:${stat.ino}`)
