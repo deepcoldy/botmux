@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { hasDutyPublishPermission, isDutyTurn } from './utils/duty-turn.js';
+import { isModelRemovalAbort, modelRemovalReceiptKey, shouldInterruptRemovedModel, type ModelRemovalInterruptReceipt } from './core/model-removal-interrupt.js';
 import { bytedcliLoopbackServices } from './core/bytedcli-protected-loopback.js';
 import { assertBytedcliLaunchSupported, createBytedcliContainmentReport } from './core/bytedcli-linux-containment.js';
 import { approvedReadOnlyTools, assertHostRestrictedMcpRuntime, isCurrentReadOnlyMcpExecution } from './core/plugins/mcp/read-only-policy.js';
@@ -539,7 +540,7 @@ import {
   setCodexAppThreadName,
 } from './services/codex-app-threads.js';
 import { buildBotmuxLarkNativeSessionTitle } from './core/session-title.js';
-import { CODEX_CAPACITY_ERROR_CODE, CODEX_AUTH_ERROR_CODE, CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE, CODEX_CONNECTION_ERROR_CODE, CODEX_INVALID_REQUEST_ERROR_CODE, CODEX_UPSTREAM_ERROR_CODE, drainCodexRollout, findCodexRolloutBySessionId, findCodexRolloutByPid, findCodexRolloutSetByPid, readCodexLiveSessionId, codexHistorySidIsOwned, splitCodexEventsByCutoff, extractLastCodexTurn, codexGenerationSessionIdFromRolloutPath, isCodexRateLimitEvent, codexSessionsRootFromRolloutPath, scanCodexThreadSettings, readLatestCodexRuntime, codexRolloutHasAsyncQuestionReply, findPendingCodexAsyncQuestion, selectNewCodexAsyncQuestions, type CodexAsyncQuestionRecord, type CodexBridgeEvent, type CodexDrainResult } from './services/codex-transcript.js';
+import { CODEX_CAPACITY_ERROR_CODE, CODEX_AUTH_ERROR_CODE, CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE, CODEX_CONNECTION_ERROR_CODE, CODEX_INVALID_REQUEST_ERROR_CODE, CODEX_MODEL_UNAVAILABLE_ERROR_CODE, CODEX_UPSTREAM_ERROR_CODE, drainCodexRollout, findCodexRolloutBySessionId, findCodexRolloutByPid, findCodexRolloutSetByPid, readCodexLiveSessionId, codexHistorySidIsOwned, splitCodexEventsByCutoff, extractLastCodexTurn, codexGenerationSessionIdFromRolloutPath, isCodexRateLimitEvent, codexSessionsRootFromRolloutPath, scanCodexThreadSettings, readLatestCodexRuntime, codexRolloutHasAsyncQuestionReply, findPendingCodexAsyncQuestion, selectNewCodexAsyncQuestions, type CodexAsyncQuestionRecord, type CodexBridgeEvent, type CodexDrainResult } from './services/codex-transcript.js';
 import { parseCodexAsyncQuestions } from './services/codex-async-user-input.js';
 import { codexConsumedRolloutEvents, codexEventsWithStableIds } from './services/codex-rollout-replay.js';
 import { PI_CREDENTIAL_ERROR_CODE, adoptPiTranscriptIntoBotmuxDir, piAnswerCanPublishWhileBusy, piPersistentTranscriptDir, piPreviousTranscriptDir, piProfileTranscriptDir, piSessionUsesBotmuxDir } from './services/pi-transcript.js';
@@ -16129,6 +16130,9 @@ function emptyCompletedBridgeFallbackContent(): string {
 }
 
 function failedBridgeFailureText(errorCode?: string, summary?: string): string {
+  if (errorCode === CODEX_MODEL_UNAVAILABLE_ERROR_CODE) {
+    return t('worker.empty_final_failed_model_unavailable');
+  }
   const reason = summary || t('worker.failed_reason_unavailable');
   const key = errorCode === TRAEX_TOOL_IMAGE_UPLOAD_ERROR_CODE
     ? 'worker.empty_final_failed_tool_image_upload'
@@ -25057,13 +25061,18 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       : {};
     const sourceHermesSessionId = structuredBridgeIs('hermes') ? turn.sourceSessionId : undefined;
     const nextBoundaryMs = (i + 1 < ready.length ? ready[i + 1].markTimeMs : nextPendingMarkTimeMs);
+    // A confirmed native abort still has uncertain effects; change only the
+    // reply text, never the native terminal's ambiguity or replay eligibility.
+    const removalReceiptKey = modelRemovalReceiptKey(turn.turnId, turn.dispatchAttempt, cliSpawnGeneration);
+    const removalAbort = isModelRemovalAbort(modelRemovalReceipts.get(removalReceiptKey), turn, cliSpawnGeneration);
+    const noticeCode = removalAbort ? CODEX_MODEL_UNAVAILABLE_ERROR_CODE : turn.terminalErrorCode;
     const gateInput = bridgeGateInputForTurn(sessionId, turn, {
       markTimeMs: turn.markTimeMs,
       isLocal: turn.isLocal,
       forwardLocalFinal: zeroPromptTerminalSync(),
       finalText: turn.finalText,
-      terminalStatus: turn.terminalStatus,
-      terminalErrorCode: turn.terminalErrorCode,
+      terminalStatus: removalAbort ? 'failed' : turn.terminalStatus,
+      terminalErrorCode: noticeCode,
     }, lastInitConfig?.chatId, lastInitConfig?.rootMessageId);
     // The rate-limit skip is narrowed to CLIs with a dedicated structured
     // rate-limit chain (Codex): TRAE 429 has no such chain, so skipping the
@@ -25097,7 +25106,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     }
     const content = fallbackKind === 'failed'
       ? composeFailedBridgeFallbackContent(
-          failedBridgeFailureText(turn.terminalErrorCode, turn.terminalErrorSummary),
+          failedBridgeFailureText(noticeCode, turn.terminalErrorSummary),
           gateInput,
           nextBoundaryMs,
           markers,
@@ -25252,8 +25261,8 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       // silently in bot-to-bot sessions.
       ...(fallbackKind === 'failed' ? {
         turnFailed: true,
-        turnFailureCode: turn.terminalErrorCode || 'worker_turn_failed',
-        turnFailureNotice: failedBridgeFailureText(turn.terminalErrorCode, turn.terminalErrorSummary),
+        turnFailureCode: noticeCode || 'worker_turn_failed',
+        turnFailureNotice: failedBridgeFailureText(noticeCode, turn.terminalErrorSummary),
       } : {}),
       ...(fallbackKind === 'empty_completed' ? { emptyCompletedNotice: true } : {}),
     });
@@ -25329,6 +25338,10 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
         outputDisposition,
       );
     }
+    // The emit-time notice override already consumed this exact attempt's
+    // receipt; delete only the identity-matching entry so a delayed terminal
+    // for an older attempt cannot remove a newer attempt's receipt.
+    modelRemovalReceipts.delete(modelRemovalReceiptKey(turn.turnId, turn.dispatchAttempt, cliSpawnGeneration));
   }
   retireStructuredTurnAttribution(ready.flatMap(turn => [...(turn.supersededTurns ?? []), turn]));
 }
@@ -28396,8 +28409,25 @@ function handleQueuedTurnCancel(requestId: string, turnId: string): void {
 /** Deliver Ctrl+C only when the daemon's requested turn is still the worker's
  *  active turn. This is deliberately separate from card `term_action`: a stale
  *  HTTP request must never interrupt a newer turn that reused this CLI process. */
-async function handleExactTurnInterrupt(requestId: string, turnId: string): Promise<void> {
-  if (activeTranscriptImagePurge?.turnId === turnId
+/**
+ * Correlation receipts for catalog-driven model-removal interrupts, keyed by
+ * the full exact-attempt identity (`spawnGeneration:turnId:dispatchAttempt`).
+ * A turnId-only slot was overwritten when a second removal targeted a
+ * successor turn before the first turn's terminal was emitted (silently
+ * dropping the first notice), and a turnId-only dedup/delete let a reused
+ * turn id across dispatch attempts swallow a new attempt's keypress or let
+ * an old terminal delete a newer attempt's receipt. Entries are consumed when
+ * the matching turn's terminal is emitted. `writeConfirmed` marks a keypress
+ * actually delivered: unconfirmed entries support the bounded retry but can
+ * never drive the notice override (see isModelRemovalAbort).
+ */
+const modelRemovalReceipts = new Map<string, ModelRemovalInterruptReceipt>();
+
+async function handleExactTurnInterrupt(
+  requestId: string, turnId: string,
+  removal?: Extract<DaemonToWorker, { type: 'interrupt_turn' }>['modelRemoval'],
+): Promise<void> {
+  if (!removal && activeTranscriptImagePurge?.turnId === turnId
     && (!workerSessionEventScope || hasCurrentSessionRuntime()) && activeTranscriptImagePurge.cancel()) {
     send({ type: 'turn_interrupt_result', requestId, turnId, delivered: true });
     return;
@@ -28405,7 +28435,16 @@ async function handleExactTurnInterrupt(requestId: string, turnId: string): Prom
   const expectedExecution = workerSessionEventScope?.capture()?.execution;
   const isCurrentExact = () => turnId === currentBotmuxTurnId
     && (!expectedExecution || expectedExecution.dispatchAttempt === currentBotmuxDispatchAttempt)
-    && (!workerSessionEventScope || hasCurrentSessionRuntime());
+    && (!workerSessionEventScope || hasCurrentSessionRuntime())
+    && (!removal || shouldInterruptRemovedModel({ turnId, ...removal },
+      !publishedActiveRuntimeSeeded && publishedActiveRuntime.model
+        && statuslineLaunchGenAtSpawn?.generation === cliSpawnGeneration
+        && !lastInitConfig?.adoptMode && !lastInitConfig?.existingAppServerEndpoint
+        && lastInitConfig?.cliId === 'codex'
+        && !activeTranscriptImagePurge
+        && !turnTerminalEmitted(turnId, currentBotmuxDispatchAttempt)
+        ? { turnId, model: publishedActiveRuntime.model, launchGeneration: statuslineLaunchGenAtSpawn.token }
+        : undefined, removal.observation, Date.now()));
   if (!isCurrentExact()) {
     send({ type: 'turn_interrupt_result', requestId, turnId, delivered: false, reason: 'stale_turn' });
     return;
@@ -28446,6 +28485,7 @@ async function handleExactTurnInterrupt(requestId: string, turnId: string): Prom
   // Adapters whose CLI treats Ctrl+C as "exit" and Escape as "interrupt",
   // instead of the usual opposite. See CliAdapter.interruptKey.
   const interruptKey: CriticalInterruptKey = cliAdapter?.interruptKey === 'esc' ? 'esc' : 'ctrlc';
+  let duplicateRemoval = false;
   let delivered = false;
   try {
     delivered = await runAfterAmbiguousSubmissionWrites(targetBackend, async () => {
@@ -28456,6 +28496,33 @@ async function handleExactTurnInterrupt(requestId: string, turnId: string): Prom
       }
       return sendCriticalControlKey(interruptKey, () => {
         if (backend !== targetBackend || !isCurrentExact()) return true;
+        if (removal) {
+          const receiptKey = modelRemovalReceiptKey(turnId, currentBotmuxDispatchAttempt, cliSpawnGeneration);
+          const existing = modelRemovalReceipts.get(receiptKey);
+          if (existing && existing.writeConfirmed === true) {
+            // This exact (turn, dispatch attempt, spawn generation) delivery
+            // was already confirmed: never inject a second keypress that
+            // could quit an already idle CLI. A new dispatch attempt has a
+            // different key and is delivered independently.
+            duplicateRemoval = true;
+            return true;
+          }
+          // Record before the transport write so a lost ACK / duplicate
+          // client request cannot double-send after a successful write. An
+          // unconfirmed entry means the previous write failed and the
+          // critical-key retry / client retry is allowed to write again.
+          const receipt: ModelRemovalInterruptReceipt = existing
+            ?? { turnId, dispatchAttempt: currentBotmuxDispatchAttempt, generation: cliSpawnGeneration };
+          receipt.turnId = turnId;
+          receipt.dispatchAttempt = currentBotmuxDispatchAttempt;
+          receipt.generation = cliSpawnGeneration;
+          receipt.writeConfirmed = false;
+          modelRemovalReceipts.set(receiptKey, receipt);
+          cliInterruptGeneration++;
+          const writeResult = sendTermActionOnce(targetBackend, interruptKey);
+          receipt.writeConfirmed = writeResult !== false;
+          return writeResult;
+        }
         return sendTermActionOnce(targetBackend, interruptKey);
       });
     });
@@ -28466,6 +28533,7 @@ async function handleExactTurnInterrupt(requestId: string, turnId: string): Prom
     send({ type: 'turn_interrupt_result', requestId, turnId, delivered: false, reason: 'stale_turn' });
     return;
   }
+  if (duplicateRemoval) delivered = false;
   if (traexQuotaPending?.failedTurn) settleStoppedTraexRecovery(turnId);
   if (delivered) {
     if (typeof revokeDeferredClaudePtyAuthority === 'function') revokeDeferredClaudePtyAuthority();
@@ -56894,9 +56962,11 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
     }
 
     case 'interrupt_turn': {
-      cliInterruptGeneration++;
-      if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
-      await handleExactTurnInterrupt(msg.requestId, msg.turnId);
+      if (!msg.modelRemoval) {
+        cliInterruptGeneration++;
+        if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
+      }
+      await handleExactTurnInterrupt(msg.requestId, msg.turnId, msg.modelRemoval);
       break;
     }
 

@@ -1,3 +1,4 @@
+import { modelRemovalObservation, shouldInterruptRemovedModel, type ModelRemovalTarget } from './model-removal-interrupt.js';
 import { turnResultBinding, observeTurnResultDelivery } from './turn-result-session.js';
 import { recoveryOutcomeView } from './recovery-outcome.js';
 import { freezeBytedcliHostLayout } from './bytedcli-host-layout.js';
@@ -572,6 +573,7 @@ import {
   resolveListenerSenderIdentity,
   renderMessageListenerInstruction,
   resolveEffectiveMessageListener,
+  listenerMessageRawContent,
   type MessageListenerPreviewMatch,
 } from '../services/message-listener.js';
 import {
@@ -581,6 +583,8 @@ import {
   markMessageListenerRunPreviewFailed,
   markMessageListenerRunPreviewTriggered,
 } from '../services/message-listener-run-preview-store.js';
+import { classifyListenerMessage } from '../services/message-listener-preflight.js';
+import { supportsListenerPreflight } from '../services/message-listener-preflight-config.js';
 import { listChatMemberDisplays } from '../services/groups-store.js';
 
 const MESSAGE_LISTENER_PREVIEW_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -3637,6 +3641,58 @@ ipcRoute('POST', '/api/sessions/:sessionId/close', async (req, res, params) => {
     const r = await closeCurrentGeneration();
     const archiveError = r.ok ? await cleanupArchive() : undefined;
     jsonRes(res, r.ok ? 200 : 502, { ...r, ...(archiveError ? { archiveError } : {}) });
+  });
+});
+
+// Intentionally not proxied through the public Dashboard or the core-only
+// unauthenticated async-trigger allowlist.
+const MODEL_REMOVAL_ROUTE = '/api/sessions/:sessionId/model-removal-interrupt';
+function liveModelRemovalTarget(ds: DaemonSession): ModelRemovalTarget | undefined {
+  const { session, activeInteractiveTurn } = ds;
+  const caller = activeInteractiveTurn?.caller;
+  if (session.creationSource !== 'ordinary-feishu' || session.status === 'closed'
+      || !larkTransportEnabled(ds) || !caller || caller.senderType !== 'user' || caller.source
+      || ds.adoptedFrom || ds.initConfig?.adoptMode || ds.initConfig?.existingAppServerEndpoint
+      || ds.initConfig?.codexRpcInput || ds.initConfig?.workflowNodeSession
+      || isRemoteBackendSession(ds) || isSessionTransferring(ds) || isSessionRestartInFlight(ds)
+      || session.codexModelSelection?.override || session.groupDefaultModels?.codex
+      || ds.spawnModelOverride
+      || (ds.initConfig?.cliId ?? session.cliId) !== 'codex'
+      || !ds.worker || ds.worker.killed || ds.statuslineActiveModelStale || ds.activeModelFromSeed
+      || !ds.activeModel || !ds.statuslineLaunchGen) return;
+  return { turnId: activeInteractiveTurn!.turnId, model: ds.activeModel, launchGeneration: ds.statuslineLaunchGen };
+}
+
+ipcRoute('GET', MODEL_REMOVAL_ROUTE, (req, res, params) => {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  const ds = findActiveBySessionId(params.sessionId);
+  if (!ds || ds.larkAppId !== cachedLarkAppId) return jsonRes(res, 404, { ok: false, error: 'session_not_found' });
+  return jsonRes(res, 200, { ok: true, target: liveModelRemovalTarget(ds) ?? null });
+});
+
+ipcRoute('POST', MODEL_REMOVAL_ROUTE, async (req, res, params) => {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  const ds = findActiveBySessionId(params.sessionId);
+  if (!ds || ds.larkAppId !== cachedLarkAppId) return jsonRes(res, 404, { ok: false, error: 'session_not_found' });
+  let body: { turnId: string; model: string; launchGeneration: string; catalog?: unknown };
+  try { body = await readJsonBody(req, 128 * 1024); }
+  catch { return jsonRes(res, 400, { ok: false, error: 'bad_json' }); }
+  if (!body || typeof body !== 'object') return jsonRes(res, 400, { ok: false, error: 'bad_json' });
+  return withBotTurnMutation(ds.larkAppId, async () => {
+    if (req.aborted || res.destroyed) return;
+    const now = Date.now();
+    const catalog = modelRemovalObservation(body.catalog, now);
+    if (!catalog) return jsonRes(res, 400, { ok: false, error: 'invalid_catalog' });
+    const target = findActiveBySessionId(params.sessionId) === ds ? liveModelRemovalTarget(ds) : undefined;
+    if (!shouldInterruptRemovedModel(body, target, catalog, now)) {
+      return jsonRes(res, 409, { ok: false, error: 'model_removal_target_changed_or_available' });
+    }
+    const result = await interruptExactWorkerTurn(ds, body.turnId, 10_000, {
+      model: body.model, launchGeneration: body.launchGeneration, observation: catalog,
+    });
+    // Delivery is not proof that the CLI has exited or reached a native terminal.
+    return jsonRes(res, result.ok ? 202 : result.reason === 'stale_turn' ? 409 : 503,
+      result.ok ? { ok: true, state: 'interrupt_delivered' } : { ok: false, error: result.reason });
   });
 });
 
@@ -11949,7 +12005,7 @@ ipcRoute('PUT', '/api/message-listeners/:chatId', requireBoundBot(async (req, re
     return jsonRes(res, 400, { ok: false, error: 'prompt_too_large' });
   }
   const result = await updateMessageListenerConfig(cachedLarkAppId, p.chatId, update);
-  if (!result.ok) return jsonRes(res, ['prompt_required', 'sender_required'].includes(result.reason) ? 400 : 500, { ok: false, error: result.reason });
+  if (!result.ok) return jsonRes(res, ['prompt_required', 'sender_required', 'preflight_codex_required'].includes(result.reason) ? 400 : 500, { ok: false, error: result.reason });
   jsonRes(res, 200, { ok: true, listener: result.listener });
 }));
 
@@ -12001,6 +12057,7 @@ async function collectMessageListenerPreviewMatches(
   chatId: string,
   listener: NonNullable<ReturnType<typeof sanitizeMessageListenerUpdate>>,
   limit: number,
+  options: { newestFirst?: boolean; signal?: AbortSignal } = {},
 ): Promise<MessageListenerPreviewMatch[]> {
   const bot = getBot(larkAppId);
   // Build the preview listener with the SAME builder the save path uses, so
@@ -12030,16 +12087,20 @@ async function collectMessageListenerPreviewMatches(
   const cutoff = Date.now() - MESSAGE_LISTENER_PREVIEW_WINDOW_MS;
   const messages = await listChatMessagesUntil(larkAppId, chatId, {
     pageSize: 50,
+    ...(options.signal ? { signal: options.signal } : {}),
     stopAfter: (message, seenCount) => {
       const createdAt = dashboardMessageCreateTimeMs(message);
       return seenCount >= Math.max(100, limit * 5) ||
         (Number.isFinite(createdAt) && (createdAt as number) < cutoff);
     },
   });
+  options.signal?.throwIfAborted();
   const candidateBotAppIds = collectListenerBotAppIds(messages, dashboardHistoryMessageSender);
   const appIdToOpenId = await buildListenerBotAppIdToOpenId(larkAppId, chatId, candidateBotAppIds);
   const matches: MessageListenerPreviewMatch[] = [];
-  for (const message of messages) {
+  for (const message of options.newestFirst ? [...messages].reverse() : messages) {
+    options.signal?.throwIfAborted();
+    if (options.newestFirst && (dashboardMessageCreateTimeMs(message) ?? Infinity) < cutoff) continue;
     const messageId = String(message?.message_id ?? '');
     if (!messageId) continue;
     const sender = dashboardHistoryMessageSender(message);
@@ -12056,7 +12117,10 @@ async function collectMessageListenerPreviewMatches(
     // spawn a session for a message live routing never sends to the listener).
       explicitlyMentionedThisBot: messageMentionsBot(message, larkAppId, bot.botOpenId),
     });
-    if (match) matches.push({ ...match, messageId, createTime: message?.create_time ? String(message.create_time) : undefined });
+    if (match) {
+      matches.push({ ...match, messageId, createTime: message?.create_time ? String(message.create_time) : undefined });
+      if (options.newestFirst && matches.length >= limit) break;
+    }
   }
   matches.splice(0, Math.max(0, matches.length - limit));
   // The listener matcher extracts card text from the SIMPLIFIED history view,
@@ -12101,6 +12165,40 @@ ipcRoute('POST', '/api/message-listeners/:chatId/preview', requireBoundBot(async
     });
   } catch (err) {
     jsonRes(res, 502, { ok: false, error: ipcErrorText(err) });
+  }
+}, NOT_BOUND_BODY.okFalse));
+
+ipcRoute('POST', '/api/message-listeners/:chatId/preflight-preview', requireBoundBot(async (req, res, p) => {
+  if (!isValidRoleChatId(p.chatId)) return jsonRes(res, 400, { ok: false, error: 'invalid_chat_id' });
+  const parsed = await readMessageListenerPreviewRequest(req);
+  if (!parsed.ok) return jsonRes(res, parsed.status, { ok: false, error: parsed.error });
+  const policy = parsed.listener.preflight;
+  if (!policy?.enabled) return jsonRes(res, 400, { ok: false, error: 'preflight_prompt_required' });
+  const appId = cachedLarkAppId;
+  const bot = getBot(appId);
+  if (!supportsListenerPreflight(bot.config)) {
+    return jsonRes(res, 400, { ok: false, error: 'preflight_codex_required' });
+  }
+  const start = Date.now();
+  try {
+    const [match] = await runWithAbortDeadline('message listener preview history', 20_000, signal =>
+      collectMessageListenerPreviewMatches(appId, p.chatId, parsed.listener, 1, { newestFirst: true, signal }),
+    );
+    if (!match) return jsonRes(res, 200, { ok: true, requestedLimit: 1, matches: [] });
+    const detail = await getMessageDetail(appId, match.messageId, { userCardContent: false, timeoutMs: 10_000 });
+    const current = detail?.items?.find((item: any) => item?.chat_id === p.chatId && item?.message_id === match.messageId);
+    const preflight = current?.body
+      ? await classifyListenerMessage(bot, p.chatId, {
+          messageId: match.messageId,
+          messageType: match.msgType,
+          rawContent: listenerMessageRawContent(current),
+          config: policy,
+        }, { preview: true })
+      : { decision: 'unavailable', elapsedMs: Date.now() - start };
+    jsonRes(res, 200, { ok: true, requestedLimit: 1, matches: [], preflight });
+  } catch (error) {
+    const decision = error instanceof AbortDeadlineError ? 'timeout' : 'unavailable';
+    jsonRes(res, 200, { ok: true, requestedLimit: 1, matches: [], preflight: { decision, elapsedMs: Date.now() - start } });
   }
 }, NOT_BOUND_BODY.okFalse));
 
@@ -12423,7 +12521,7 @@ ipcRoute('PUT', '/api/global-message-listener', requireBoundBot(async (req, res)
   if (!validation.ok) return jsonRes(res, 400, { ok: false, error: validation.reason });
   if (update.prompt && Buffer.byteLength(update.prompt, 'utf-8') > MAX_MESSAGE_LISTENER_PROMPT_BYTES) return jsonRes(res, 400, { ok: false, error: 'prompt_too_large' });
   const result = await updateGlobalMessageListenerConfig(cachedLarkAppId, update);
-  if (!result.ok) return jsonRes(res, 500, { ok: false, error: result.reason });
+  if (!result.ok) return jsonRes(res, result.reason === 'preflight_group_only' ? 400 : 500, { ok: false, error: result.reason });
   jsonRes(res, 200, { ok: true, listener: result.listener });
 }));
 
@@ -12456,7 +12554,7 @@ ipcRoute('PUT', '/api/group-message-listeners/:chatId', requireBoundBot(async (r
     return jsonRes(res, 400, { ok: false, error: 'prompt_too_large' });
   }
   const result = await saveCustomGroupMessageListener(cachedLarkAppId, p.chatId, update);
-  if (!result.ok) return jsonRes(res, ['prompt_required', 'sender_required'].includes(result.reason) ? 400 : 500, { ok: false, error: result.reason });
+  if (!result.ok) return jsonRes(res, ['prompt_required', 'sender_required', 'preflight_codex_required'].includes(result.reason) ? 400 : 500, { ok: false, error: result.reason });
   // Answer from the same reads as GET: the page takes this as what the group now runs.
   jsonRes(res, 200, { ok: true, mode: getGroupMessageListenerMode(cachedLarkAppId, p.chatId), listener: getMessageListenerConfig(cachedLarkAppId, p.chatId) });
 }));

@@ -2713,7 +2713,10 @@ type DaemonToWorkerBase =
   | { type: 'term_action'; key: TermActionKey }
   /** Exact turn-level interruption. The worker verifies `turnId` against its
    * own active turn before injecting Ctrl+C and acknowledges the result. */
-  | { type: 'interrupt_turn'; requestId: string; turnId: string }
+  | { type: 'interrupt_turn'; requestId: string; turnId: string; modelRemoval?: {
+      model: string; launchGeneration: string;
+      observation: import('./core/model-removal-interrupt.js').ModelRemovalObservation;
+    } }
   /** Remote Runner `/stop`: interrupt whatever turn the worker is running and
    * report what the provider proved before `deadline` (epoch ms). `issuedAt`
    * is the stop message's create_time; a turn submitted clearly after it is
