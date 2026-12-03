@@ -25,6 +25,9 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
   return { Client: FakeClient };
 });
 
+import * as registry from '../src/bot-registry.js';
+import * as mod from '../src/services/default-worktree.js';
+
 let tempRoot: string;
 let configPath: string;
 
@@ -80,10 +83,8 @@ async function loadWithBot(
     ...(agent.env ? { env: agent.env } : {}),
     ...(agent.mojo ? { mojo: agent.mojo } : {}),
   }], null, 2), 'utf-8');
-  vi.resetModules();
-  const registry = await import('../src/bot-registry.js');
+  registry.__testOnly_resetBotRegistry();
   registry.loadBotConfigs().forEach(c => registry.registerBot(c));
-  const mod = await import('../src/services/default-worktree.js');
   return { registry, mod };
 }
 

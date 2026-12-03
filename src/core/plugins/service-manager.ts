@@ -20,6 +20,7 @@ import {
 import {
   getOrCreatePluginCardActionToken,
   getOrCreatePluginImUserBridgeToken,
+  getOrCreatePluginSubstituteIntentToken,
   getOrCreatePluginWebhookToken,
 } from './card-actions/auth.js';
 import {
@@ -28,6 +29,10 @@ import {
 } from './card-actions/protocol.js';
 import { PLUGIN_COMMANDS_ENDPOINT_ENV } from './commands/protocol.js';
 import { PLUGIN_IM_USER_BRIDGE_TOKEN_ENV } from './im-user-bridge/protocol.js';
+import {
+  PLUGIN_SUBSTITUTE_INTENT_ENDPOINT_ENV,
+  PLUGIN_SUBSTITUTE_INTENT_TOKEN_ENV,
+} from './substitute-intent/protocol.js';
 import { PLUGIN_WEBHOOK_TOKEN_ENV } from './webhooks/protocol.js';
 import { loadPluginServiceDefinition, type PluginServiceDefinition } from './runtime.js';
 import { changePluginService, readPluginProcesses, shutdownPluginSupervisor, type PluginProcessInfo } from './supervisor-client.js';
@@ -112,11 +117,11 @@ export function resolveDeclaredServicePort(definition: PluginServiceDefinition):
   return parseValidTcpPort(definition.port) ?? parseValidTcpPort(definition.pm2.env?.PORT);
 }
 
-/** Card actions, Lark slash commands, webhooks, and IM user bridges are host →
- * plugin loopback calls: they require a fixed port and receive a per-plugin bearer token. */
+/** Host → plugin loopback callbacks require a fixed port and a bearer token. */
 const hostCallbackContributions = (record: InstalledPluginRecord): boolean =>
   !!record.contributions?.cardActions
   || !!record.contributions?.commands
+  || !!record.contributions?.substituteIntent
   || !!record.contributions?.webhooks
   || !!record.contributions?.imUserBridge;
 
@@ -127,13 +132,11 @@ const assertHostCallbackServicePort = (
   const fixedPort = parseValidTcpPort(definition.port);
   if (!hostCallbackContributions(record)) return fixedPort;
   if (fixedPort === undefined) {
-    throw new Error(record.contributions?.cardActions
-      ? `plugin_card_actions_fixed_port_required:${record.id}`
-      : record.contributions?.commands
-        ? `plugin_commands_fixed_port_required:${record.id}`
-        : record.contributions?.webhooks
-          ? `plugin_webhooks_fixed_port_required:${record.id}`
-          : `plugin_im_user_bridge_fixed_port_required:${record.id}`);
+    if (record.contributions?.cardActions) throw new Error(`plugin_card_actions_fixed_port_required:${record.id}`);
+    if (record.contributions?.commands) throw new Error(`plugin_commands_fixed_port_required:${record.id}`);
+    if (record.contributions?.webhooks) throw new Error(`plugin_webhooks_fixed_port_required:${record.id}`);
+    if (record.contributions?.imUserBridge) throw new Error(`plugin_im_user_bridge_fixed_port_required:${record.id}`);
+    throw new Error(`plugin_substitute_intent_fixed_port_required:${record.id}`);
   }
   return fixedPort;
 };
@@ -154,6 +157,8 @@ const publicDefinitionEnv = (record: InstalledPluginRecord, definition: PluginSe
   delete env[PLUGIN_CARD_ACTION_TOKEN_ENV];
   delete env[PLUGIN_WEBHOOK_TOKEN_ENV];
   delete env[PLUGIN_IM_USER_BRIDGE_TOKEN_ENV];
+  delete env[PLUGIN_SUBSTITUTE_INTENT_TOKEN_ENV];
+  delete env[PLUGIN_SUBSTITUTE_INTENT_ENDPOINT_ENV];
   if (process.env.SESSION_DATA_DIR?.trim()) {
     env.SESSION_DATA_DIR = dataDir;
   }
@@ -162,6 +167,9 @@ const publicDefinitionEnv = (record: InstalledPluginRecord, definition: PluginSe
   }
   if (record.contributions?.commands) {
     env[PLUGIN_COMMANDS_ENDPOINT_ENV] = record.contributions.commands.endpoint;
+  }
+  if (record.contributions?.substituteIntent) {
+    env[PLUGIN_SUBSTITUTE_INTENT_ENDPOINT_ENV] = record.contributions.substituteIntent.endpoint;
   }
   if (fixedPort !== undefined) env.PORT = String(fixedPort);
   return env;
@@ -182,6 +190,9 @@ const definitionEnv = (record: InstalledPluginRecord, definition: PluginServiceD
   }
   if (record.contributions?.imUserBridge) {
     out[PLUGIN_IM_USER_BRIDGE_TOKEN_ENV] = getOrCreatePluginImUserBridgeToken(record.id);
+  }
+  if (record.contributions?.substituteIntent) {
+    out[PLUGIN_SUBSTITUTE_INTENT_TOKEN_ENV] = getOrCreatePluginSubstituteIntentToken(record.id);
   }
   return out;
 };

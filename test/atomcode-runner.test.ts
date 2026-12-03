@@ -423,4 +423,40 @@ describe('atomcode-runner', () => {
       { nativeSessionId: 'acp-fixture-session-1', reasoningEffort: 'high' },
     ]);
   });
+
+  it('handles framed effort and config control messages live on the warm ACP session without restarting', async () => {
+    const r = startRunner(['--model', 'demo-default', '--effort', 'high']);
+    await waitFor(() => /^›$/m.test(r.h.stdout));
+
+    const sendFrame = (payload: Record<string, unknown>) => {
+      r.h.child.stdin.write(`::botmux-atomcode:${Buffer.from(JSON.stringify(payload)).toString('base64')}\n`);
+    };
+
+    r.send('first-turn', 'turn-1', 1);
+    await waitFor(() => markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'turn-1'));
+
+    sendFrame({ type: 'effort', requestId: 'req-eff-1', effort: 'max' });
+    await waitFor(() => markers(r.h.stdout).some(m => m.kind === 'effort_result' && m.payload.requestId === 'req-eff-1'));
+    expect(markers(r.h.stdout).find(m => m.kind === 'effort_result' && m.payload.requestId === 'req-eff-1')?.payload)
+      .toEqual({ requestId: 'req-eff-1', status: 'future_only', reason: 'cli_next_turn' });
+
+    sendFrame({ type: 'effort', requestId: 'req-eff-bad', effort: 'low' });
+    await waitFor(() => markers(r.h.stdout).some(m => m.kind === 'effort_result' && m.payload.requestId === 'req-eff-bad'));
+    expect(markers(r.h.stdout).find(m => m.kind === 'effort_result' && m.payload.requestId === 'req-eff-bad')?.payload)
+      .toEqual({ requestId: 'req-eff-bad', status: 'invalid', choices: ['high', 'max'] });
+
+    sendFrame({ type: 'config', requestId: 'req-cfg-1', model: 'codingplan/glm-5', effort: 'high' });
+    await waitFor(() => markers(r.h.stdout).some(m => m.kind === 'config_result' && m.payload.requestId === 'req-cfg-1'));
+    expect(markers(r.h.stdout).find(m => m.kind === 'config_result' && m.payload.requestId === 'req-cfg-1')?.payload)
+      .toEqual({ requestId: 'req-cfg-1', status: 'applied' });
+
+    r.send('second-turn', 'turn-2', 2);
+    await waitFor(() => markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'turn-2'));
+
+    // Exactly one ACP child process served both turns and both live switches.
+    const pids = [...new Set(readCalls(r.h.log).filter(c => c.pid).map(c => c.pid))];
+    expect(pids).toHaveLength(1);
+    expect(markers(r.h.stdout).filter(m => m.kind === 'runtime').map(m => m.payload).at(-1))
+      .toEqual({ threadId: 'acp-fixture-session-1', model: 'codingplan/glm-5', reasoningEffort: 'high' });
+  });
 });
