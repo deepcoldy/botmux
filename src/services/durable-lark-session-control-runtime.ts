@@ -6,6 +6,7 @@ import type { Session } from '../types.js';
 import type { DurableCoordinationStore, DurableJson } from './durable-coordination.js';
 import {
   durableLarkOutboxMessage,
+  parseDurableLarkOutboxRecord,
   type DurableLarkOutboxFallbackTarget,
 } from './durable-lark-outbox.js';
 import {
@@ -890,6 +891,8 @@ export function createDurableLarkSessionControlRuntime(
           if (committed.kind !== 'committed') {
             throw new Error(`canonical control commit failed: ${committed.kind}`);
           }
+          const digest = createHash('sha256').update(control.operationId, 'utf8').digest('hex');
+          const cardOutboxMessageId = `control_update_${digest}`;
           if (control.action === 'resume' && status === 'active') {
             const active = options.findActiveSession(control.sessionId);
             if (active?.session.sessionId === control.sessionId) {
@@ -903,23 +906,53 @@ export function createDurableLarkSessionControlRuntime(
               // transition) can land in that window: while suppression was set
               // the timer-driven patch was intentionally dropped, because the
               // provisional rebuild must not repaint the canonical closed card.
-              // Rebuild the projection here so the outbox card carries the latest
-              // state instead of the stale readiness snapshot (PR #4093 review).
-              try {
-                const freshCardJson = options.buildActiveCard(active);
-                if (typeof freshCardJson === 'string' && freshCardJson) {
-                  parsed.cardJson = freshCardJson;
+              // Rebuild the projection here on the FIRST commit so the outbox
+              // card carries the latest state instead of the stale readiness
+              // snapshot (PR #4093 review R2).
+              //
+              // commit is part of the at-least-once dispatch contract and must be
+              // idempotent. The card outbox id is deterministic per operation;
+              // if an earlier commit attempt already inserted the card row
+              // (canonical commit + outbox insert succeeded, then a later step
+              // failed or recovery replayed commit), replay the exact stored
+              // payload instead of rebuilding from drifted live state — the
+              // outbox store rejects same-id/different-hash inserts as conflict
+              // (PR #4093 review R3).
+              let cardPayloadReused = false;
+              const priorCard = await options.store.readOutbox(cardOutboxMessageId);
+              if (priorCard) {
+                try {
+                  const priorEnvelope = parseDurableLarkOutboxRecord(priorCard);
+                  if (priorEnvelope.target.kind === 'update'
+                      && typeof priorEnvelope.content === 'string'
+                      && priorEnvelope.content) {
+                    parsed.cardJson = priorEnvelope.content;
+                    cardPayloadReused = true;
+                  }
+                } catch (error) {
+                  logger.warn(
+                    `[durable-control] resume ${control.sessionId.substring(0, 8)} reuse prior card outbox failed: ${
+                      error instanceof Error ? error.message : String(error)
+                    }`,
+                  );
                 }
-              } catch (error) {
-                logger.warn(
-                  `[durable-control] resume ${control.sessionId.substring(0, 8)} rebuild active card at commit failed: ${
-                    error instanceof Error ? error.message : String(error)
-                  }`,
-                );
+              }
+              if (!cardPayloadReused) {
+                try {
+                  const freshCardJson = options.buildActiveCard(active);
+                  if (typeof freshCardJson === 'string' && freshCardJson) {
+                    parsed.cardJson = freshCardJson;
+                  }
+                } catch (error) {
+                  logger.warn(
+                    `[durable-control] resume ${control.sessionId.substring(0, 8)} rebuild active card at commit failed: ${
+                      error instanceof Error ? error.message : String(error)
+                    }`,
+                  );
+                }
               }
             }
           }
-          const digest = createHash('sha256').update(control.operationId, 'utf8').digest('hex');
           const fallbackTarget = resolveControlOutboxFallbackTarget(control.rootId, current);
           const enqueue = async (message: ReturnType<typeof durableLarkOutboxMessage>, label: string) => {
             const enqueued = await options.store.enqueueOutbox({ lease: committed.lease, message });
@@ -932,7 +965,7 @@ export function createDurableLarkSessionControlRuntime(
               && typeof effectiveCardMessageId === 'string'
               && effectiveCardMessageId.startsWith('om_')) {
             await enqueue(durableLarkOutboxMessage({
-              messageId: `control_update_${digest}`,
+              messageId: cardOutboxMessageId,
               sessionKey: canonicalKey,
               larkAppId: options.larkAppId,
               target: { kind: 'update', messageId: effectiveCardMessageId },

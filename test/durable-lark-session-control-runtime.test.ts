@@ -1121,6 +1121,137 @@ describe('durable Lark session control runtime', () => {
     await store.close();
   });
 
+  it('replays commit with drifted live card state without breaking outbox idempotency', async () => {
+    // R3 blocker regression: target.commit is an idempotent dispatch contract.
+    // After the first commit enqueued the deterministic control_update message,
+    // a recovery replay of the same completed result may observe changed live
+    // card state. The replay must reuse the stored payload bytes instead of
+    // regenerating a different payload for the same outbox message id (the store
+    // rejects same-id/different-hash inserts as conflict).
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-control-runtime-resume-commit-replay-'));
+    tempDirs.push(dir);
+    let now = 10;
+    const store = new SqliteDurableCoordinationStore(join(dir, 'coordination.db'), { now: () => now });
+    const facade = createDurableSessionFacade({ store, ownerId: 'session-owner' });
+    const closed = session({
+      status: 'closed',
+      closedAt: '2026-10-09T00:01:00.000Z',
+      remoteBackendState: {
+        version: 1,
+        provider: 'test-runner',
+        generation: 2,
+        agentThreadId: 'thread-1',
+      },
+    });
+    let persisted: Session = closed;
+    let active: DaemonSession | undefined;
+    await admitDurableLarkSession({ facade, message: message(), session: closed });
+    const resumeSession = vi.fn(async () => {
+      persisted = {
+        ...closed,
+        status: 'active',
+        closedAt: undefined,
+        remoteBackendState: {
+          version: 1,
+          provider: 'test-runner',
+          generation: 3,
+          remoteSessionId: 'compute-2',
+          agentThreadId: 'thread-1',
+        },
+        usageLimit: {
+          limited: true,
+          kind: 'usage',
+          retryReady: true,
+          retryAtMs: 1,
+          retryLabel: '15:05',
+        },
+      };
+      active = {
+        session: persisted,
+        larkAppId: 'cli_test',
+        chatId: 'oc_chat',
+        streamCardId: 'om_card',
+        suppressRecoveryCard: true,
+        worker: { killed: false },
+        workerReady: true,
+        usageLimit: persisted.usageLimit,
+      } as DaemonSession;
+      return { ok: true as const, ds: active, recoveryPending: true as const };
+    });
+    let cardVersion = 1;
+    const buildActiveCard = vi.fn((ds: DaemonSession) => JSON.stringify({
+      projection: 'active-card',
+      version: cardVersion,
+      retryReady: ds.usageLimit?.retryReady === true,
+    }));
+    const runtime = createDurableLarkSessionControlRuntime({
+      larkAppId: 'cli_test',
+      privateCard: false,
+      store,
+      facade: () => facade,
+      listActiveSessions: () => active ? [active] : [],
+      findActiveSession: () => active,
+      listPersistedSessions: () => [persisted],
+      getPersistedSession: () => persisted,
+      materializeClosedSession: value => value,
+      canOperate: () => true,
+      closeSession: async () => ({ ok: false, error: 'not active' }),
+      resumeSession,
+      isResumeReady: ds => !!ds.worker && !ds.worker.killed && ds.workerReady === true,
+      buildClosedCard: () => 'closed',
+      buildActiveCard,
+      resumeRefusedText: error => error,
+      resumeReadinessPollMs: 10,
+      resumeReadinessStabilityMs: 0,
+      resumeReadinessTimeoutMs: 1_000,
+      now: () => now,
+      wait: async ms => { now += ms; },
+    });
+    const input = control('resume');
+    const digest = createHash('sha256').update(input.control.operationId).digest('hex');
+    const cardMessageId = `control_update_${digest}`;
+    let replayCommit: (() => Promise<void>) | undefined;
+    const dispatch = createDurableSessionControlDispatch({
+      store,
+      sessionOwnerId: facade.ownerId,
+      resolve: async (controlClaim, context) => {
+        const resolved = await runtime.resolve(controlClaim, context);
+        if (resolved.kind === 'target') {
+          const originalCommit = resolved.target.commit.bind(resolved.target);
+          resolved.target.commit = async (result, signal) => {
+            replayCommit = () => originalCommit(result, signal);
+            return originalCommit(result, signal);
+          };
+        }
+        return resolved;
+      },
+    });
+
+    await expect(dispatch(input.control, {
+      claim: input.claim,
+      signal: new AbortController().signal,
+    })).resolves.toEqual({ kind: 'settled' });
+
+    const firstEnvelope = parseDurableLarkOutboxRecord((await store.readOutbox(cardMessageId))!);
+    expect(firstEnvelope.target).toMatchObject({ kind: 'update', messageId: 'om_card' });
+    expect(firstEnvelope.content).toContain('"version":1');
+    expect(firstEnvelope.content).toContain('"retryReady":true');
+
+    // Live card state drifts before the recovery replay (deadline state and the
+    // rendered projection both change). The replay must succeed and keep the
+    // first committed payload byte-for-byte.
+    cardVersion = 2;
+    active!.usageLimit = { ...active!.usageLimit!, retryReady: false };
+    await expect(replayCommit!()).resolves.toBeUndefined();
+
+    const replayEnvelope = parseDurableLarkOutboxRecord((await store.readOutbox(cardMessageId))!);
+    expect(replayEnvelope.content).toBe(firstEnvelope.content);
+    expect(replayEnvelope.content).toContain('"version":1');
+    expect(replayEnvelope.content).toContain('"retryReady":true');
+    await facade.stop();
+    await store.close();
+  });
+
   it('durably reports a close residual instead of rendering an ordinary closed card', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-control-runtime-residual-'));
     tempDirs.push(dir);
