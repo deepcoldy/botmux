@@ -1478,8 +1478,19 @@ export function finalizeCotMessage(
     // finishStatus was set). Close it here rather than letting it spin until
     // the next daemon restart's orphan sweep.
     if (state.cotId && !state.settled) {
-      state.settled = true;
-      void completeAndClear(ds, state, state.finishStatus === 'done' ? 'done' : 'error');
+      // The pump has already exited, so its catch-time ownership recheck no
+      // longer runs. A publisher that lost authority after the failure must
+      // follow the same retirement rule as the in-flight paths: stopUnownedCot
+      // forces the interrupted outcome and closes the entity as error (and its
+      // completeAndClear re-checkpoints the marker to that outcome), instead of
+      // inheriting this finalize call's turn result (e.g. completed -> done).
+      const abandoned = stopUnownedCot(ds, state);
+      if (abandoned) {
+        void abandoned;
+      } else {
+        state.settled = true;
+        void completeAndClear(ds, state, state.finishStatus === 'done' ? 'done' : 'error');
+      }
     }
     return false;
   }

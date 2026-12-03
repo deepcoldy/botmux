@@ -158,6 +158,47 @@ describe('independent native CoT adversarial lifecycle', () => {
     expect(request.mock.calls.filter(([req]) => req.url.includes('/complete/'))).toHaveLength(1);
   });
 
+  it.each([false, true] as const)('closes a disabled-then-retired publisher as error at finalize (recovery binding=%s)', async withRecovery => {
+    if (withRecovery) ds.session.cliSessionId = 'native-sess-1';
+    let owned = true;
+    let appendStarted = false;
+    let rejectAppend!: (error: Error) => void;
+    const failingAppend = new Promise<never>((_, reject) => { rejectAppend = reject; });
+    handleCotThinkingUpdate(ds, {
+      type: 'thinking_update', turnId: 'om_turn', entries: [{ kind: 'thinking', text: 'first' }],
+    }, 'unified', () => owned);
+    await until(() => entities.get('cot1')!.events.some(e => e.type === 'REASONING_MESSAGE_CONTENT'));
+
+    // The next cumulative progress batch is rejected: the pump catches it,
+    // disables the turn and exits while no terminal status is recorded.
+    intercept = req => {
+      if (req.method !== 'PUT' || !req.data.events.some((e: any) => e.event_type === 'REASONING_MESSAGE_CONTENT')) return;
+      appendStarted = true;
+      return failingAppend;
+    };
+    handleCotThinkingUpdate(ds, {
+      type: 'thinking_update', turnId: 'om_turn',
+      entries: [{ kind: 'thinking', text: 'first' }, { kind: 'thinking', text: 'second' }],
+    }, 'unified', () => owned);
+    await until(() => appendStarted);
+    rejectAppend(new Error('progress unavailable'));
+    await flush(); await nextImmediate(); await flush();
+
+    // The failed mid-turn batch must not have closed the bubble yet.
+    expect(request.mock.calls.filter(([req]) => req.url.includes('/complete/'))).toHaveLength(0);
+
+    // Authority is revoked only after the pump has exited; finalize then
+    // reports the turn completed. A retired publisher closes its own entity
+    // through the interrupt rule, never inheriting the turn's success outcome.
+    owned = false;
+    finalizeCotMessage(ds, 'om_turn', 'completed');
+    await until(() => markers().length === 0);
+    const completes = request.mock.calls.filter(([req]) => req.url.includes('/complete/'));
+    expect(completes).toHaveLength(1);
+    expect(completes[0][0].params.reason).toBe('error');
+    expect(entities.get('cot1')?.status).toBe('error');
+  });
+
   it('does not resurrect a pending native bubble when cancellation wins the starting-card wait', async () => {
     let release!: () => void;
     trackStartingCardPublication(ds, new Promise<void>(resolve => { release = resolve; }));
