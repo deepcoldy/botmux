@@ -12,12 +12,22 @@ import {
 } from '../src/core/dispatch-launch-contract.js';
 import {
   assertDispatchLaunchWorkerIdentity,
+  isDispatchLaunchWorkerForkAccepted,
   resolveDispatchLaunchIdentity,
 } from '../src/core/dispatch-launch-identity.js';
 import { createDispatchLaunchOperationStore } from '../src/core/dispatch-launch-operation-store.js';
 import { createDispatchLaunchTargetCoordinator } from '../src/core/dispatch-launch-target.js';
 
 describe('dispatch launch final worker identity fence', () => {
+  it('does not mistake a deferred fork for an accepted worker even with an old generation', () => {
+    expect(isDispatchLaunchWorkerForkAccepted(true, 'accepted', 7)).toBe(true);
+    expect(isDispatchLaunchWorkerForkAccepted(true, 'deferred', 7)).toBe(false);
+    expect(isDispatchLaunchWorkerForkAccepted(true, 'rejected', 7)).toBe(false);
+    expect(isDispatchLaunchWorkerForkAccepted(true, undefined, 7)).toBe(false);
+    expect(isDispatchLaunchWorkerForkAccepted(false, 'accepted', 7)).toBe(false);
+    expect(isDispatchLaunchWorkerForkAccepted(true, 'accepted', undefined)).toBe(false);
+  });
+
   it.each([
     {
       kind: 'Dsh',

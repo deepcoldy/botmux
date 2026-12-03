@@ -78,6 +78,15 @@ export function resolveDispatchLaunchIdentity(bot: BotConfig, targetDefaults = f
   };
 }
 
+/** Only a synchronously accepted fork is proof of a launch; deferred/rejected is not. */
+export function isDispatchLaunchWorkerForkAccepted(
+  forkAccepted: boolean,
+  admission: 'accepted' | 'deferred' | 'rejected' | undefined,
+  workerGeneration: number | undefined,
+): boolean {
+  return forkAccepted && admission === 'accepted' && typeof workerGeneration === 'number' && workerGeneration > 0;
+}
+
 /** Final synchronous fence used after all async worker preparation and before fork. */
 export function assertDispatchLaunchWorkerIdentity(
   operation: Extract<DispatchLaunchOperationV1, { state: 'starting' }>,
