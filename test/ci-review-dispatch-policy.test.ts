@@ -461,6 +461,20 @@ describe('Gate 4 — tiered self-hosted pool routing & anti-escalation', () => {
     });
   });
 
+  it('fails closed to ubuntu-latest when the Compare API reports truncated even with few returned files', () => {
+    const truncated = evaluateDispatchGates({
+      ...baseArgs,
+      commentBody: `/ci ${HEAD_SHA} --runner=self-hosted`,
+      pr: makePr({ user: { login: 'trusted-fork-dev' } }),
+      compareDiff: { ok: true, files: [{ filename: 'src/cli.ts' }], totalFiles: 1, truncated: true },
+    });
+    expect(truncated).toMatchObject({
+      approved: true,
+      useSelfHosted: false,
+      routingReason: 'external-fork-diff-unverified',
+    });
+  });
+
   it('routes untrusted external fork authors and missing head.repo PRs to ubuntu-latest even with --runner=self-hosted', () => {
     for (const pr of [
       makePr({ user: { login: 'stranger-dev' }, head: { sha: HEAD_SHA, repo: { full_name: 'stranger-dev/botmux' } } }),
@@ -649,6 +663,56 @@ describe('End-to-end GitHub API gate & Commit Status writeback', () => {
     const comment = requests.find((r) => r.method === 'POST' && r.url.endsWith('/issues/4242/comments'));
     expect((comment?.body as { body: string }).body).toContain(HEAD_SHA);
     expect((comment?.body as { body: string }).body).toContain(OTHER_SHA);
+  });
+
+  it('wires the Compare API truncated flag through the runner to fail-closed hosted routing', async () => {
+    const outputs: Record<string, string> = {};
+    const fetchImpl = async (url: string) => {
+      if (url.endsWith('/pulls/4242')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify(makePr()) };
+      }
+      if (url.includes(`/compare/${BASE_SHA}...master`)) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ status: 'ahead' }) };
+      }
+      if (url.includes(`/compare/${BASE_SHA}...${HEAD_SHA}`)) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ status: 'ahead', truncated: true, files: [{ filename: 'src/cli.ts' }] }),
+        };
+      }
+      return { ok: true, status: 201, text: async () => JSON.stringify({ id: 1 }) };
+    };
+
+    const res = await runDispatchGate({
+      env: {
+        GITHUB_REPOSITORY: REPO,
+        GITHUB_TOKEN: 'test-token',
+        GITHUB_SERVER_URL: 'https://github.com',
+        GITHUB_API_URL: 'https://api.github.com',
+        GITHUB_RUN_ID: '987655',
+        DEFAULT_BRANCH: 'master',
+        SELF_HOSTED_TEST_RUNNERS: 'true',
+        SELF_HOSTED_TRUSTED_FORK_AUTHORS: 'trusted-fork-dev',
+      },
+      eventPayload: {
+        issue: { number: 4242, pull_request: {} },
+        comment: { body: `/ci ${HEAD_SHA} --runner=self-hosted`, user: { login: 'deepcoldy' } },
+      },
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleepImpl: async () => {},
+      writeOutput: (entries) => Object.assign(outputs, entries),
+      log: () => {},
+    });
+
+    expect(res.approved).toBe(true);
+    expect(res.useSelfHosted).toBe(false);
+    expect(res.routingReason).toBe('external-fork-diff-unverified');
+    expect(outputs).toMatchObject({
+      approved: 'true',
+      use_self_hosted: 'false',
+      routing_reason: 'external-fork-diff-unverified',
+    });
   });
 
   it('reports exact per-job Commit Statuses from Jobs API even when sibling jobs fail or binary jobs are skipped/cancelled', async () => {

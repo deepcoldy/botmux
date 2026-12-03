@@ -997,6 +997,9 @@ export async function runDispatchGate({
           ok: true,
           files: Array.isArray(compareRes.data?.files) ? compareRes.data.files : [],
           totalFiles: Array.isArray(compareRes.data?.files) ? compareRes.data.files.length : 0,
+          // Honor the Compare API's own truncation flag alongside the 300-file
+          // count cross-check; the engine fails closed when this is true.
+          truncated: compareRes.data?.truncated === true,
         }
       : { ok: false, error: compareRes.error };
   }
