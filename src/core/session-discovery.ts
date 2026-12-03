@@ -406,6 +406,74 @@ export function isNonInteractiveCodexArgv(argv: string[]): boolean {
   return false;
 }
 
+const TRAEX_NONINTERACTIVE_COMMANDS = new Set([
+  'mcp', 'mcp-server', 'app-server', 'exec', 'e', 'review', 'login', 'logout',
+  'completion', 'features', 'help', 'update', 'doctor', 'plugin', 'plugins', 'channel',
+  'worktree-apply', 'backend', 'dashboard', 'release-notes', 'connector', 'acp',
+  'remote-control', 'sandbox', 'debug', 'models', 'apply', 'a', 'archive', 'queue',
+  'delete', 'unarchive', 'exec-server', 'migrate', 'migrate-rollouts',
+]);
+
+// TRAE's root options are not identical to Codex's. Keep their actual arity so
+// an option value such as `--worktree-base mcp` cannot become a root command.
+const TRAEX_VALUE_OPTIONS = new Set([
+  '-c', '--config', '--enable', '--disable', '--remote', '--remote-auth-token-env',
+  '--disabled-tool', '--worktree-base', '--worktree-mode', '--session-id',
+  '--shell-tool-timeout', '-m', '--model', '--local-provider', '-p', '--profile',
+  '--permission-mode', '-s', '--sandbox', '-a', '--ask-for-approval', '-C', '--cd',
+  '--add-dir', '--allowed-tool', '--disallowed-tool',
+]);
+const TRAEX_OPTIONAL_VALUE_OPTIONS = new Set(['-w', '--worktree', '--resume']);
+const TRAEX_VARIADIC_VALUE_OPTIONS = new Set(['-i', '--image']);
+const TRAEX_BOOLEAN_OPTIONS = new Set([
+  '--oss', '--strict-config', '--no-daemon', '-y',
+  '--dangerously-bypass-approvals-and-sandbox', '--dangerously-bypass-hook-trust',
+  '--search', '--no-alt-screen',
+]);
+const TRAEX_NONINTERACTIVE_FLAGS = new Set(['--acp', '--help', '-h', '--version', '-V', '-v']);
+
+/** Startup probes share the interactive executable's comm. Inspect only the
+ * root command after applying TRAE's own option arities. Ambiguous optional or
+ * variadic values switch to an interactive tail; an unknown option also keeps
+ * the candidate because its following token may be a value, not a command.
+ * Missing exact argv is handled by the launcher's post-selection monitor. */
+export function isNonInteractiveTraexArgv(argv: string[]): boolean {
+  let interactiveSubcommand = false;
+  for (let index = 1; index < argv.length; index++) {
+    const arg = argv[index]!;
+    if (arg === '--') return false;
+    if (TRAEX_NONINTERACTIVE_FLAGS.has(arg)) return true;
+    if (TRAEX_VALUE_OPTIONS.has(arg)) { index++; continue; }
+    if (TRAEX_VARIADIC_VALUE_OPTIONS.has(arg)) {
+      interactiveSubcommand = true;
+      while (index + 1 < argv.length && argv[index + 1] !== '--' && !argv[index + 1]!.startsWith('-')) index++;
+      continue;
+    }
+    if (TRAEX_OPTIONAL_VALUE_OPTIONS.has(arg)) {
+      interactiveSubcommand = true;
+      const next = argv[index + 1];
+      if (next && next !== '--' && !next.startsWith('-')) index++;
+      continue;
+    }
+    if (arg.startsWith('-')) {
+      const equals = arg.indexOf('=');
+      if (equals >= 0) {
+        const option = arg.slice(0, equals);
+        if (TRAEX_OPTIONAL_VALUE_OPTIONS.has(option) || TRAEX_VARIADIC_VALUE_OPTIONS.has(option)) {
+          interactiveSubcommand = true;
+        }
+        continue;
+      }
+      if (TRAEX_BOOLEAN_OPTIONS.has(arg)) continue;
+      return false;
+    }
+    if (interactiveSubcommand) continue;
+    if (arg === 'resume' || arg === 'fork') { interactiveSubcommand = true; continue; }
+    return TRAEX_NONINTERACTIVE_COMMANDS.has(arg);
+  }
+  return false;
+}
+
 /** Claude's bare help/version commands are metadata probes, not the resident
  * interactive CLI. Keep this deliberately narrow: other short-lived helpers
  * are handled by the startup liveness monitor rather than an argv blacklist. */
@@ -824,6 +892,8 @@ function findLaunchedCliPidWithUnknownState(
         && !(cursorArgv && isElectronHelperProcessArgv(cursorArgv))) {
         if (targetCliId === 'codex'
           && (isZombie(pid) || isNonInteractiveCodexArgv(cmdlineOf(pid)))) continue;
+        if (targetCliId === 'traex'
+          && (isZombie(pid) || isNonInteractiveTraexArgv(cmdlineOf(pid)))) continue;
         if (probes.isUnknownWrapper?.(pid, comm)) {
           // An unidentified wrapper may hide the real CLI in its pruned subtree.
           // Do not let a same-level helper become the fallback merely because

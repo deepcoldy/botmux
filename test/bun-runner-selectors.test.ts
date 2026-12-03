@@ -86,6 +86,9 @@ describe('bun leg selectors — files that must stay runnable', () => {
     ['a type-only import clause', "import type { inject } from 'vitest';"],
     ['an inline type specifier', "import { type inject } from 'vitest';"],
     ['type-only inject beside a value import', "import { type inject, describe } from 'vitest';"],
+    // Conditional skips stay in the Bun leg; runner evidence accepts their collected tests.
+    ['an intentional Bun runtime skip', "it.skipIf(process.versions.bun)('node only', () => {});"],
+    ['a Bun-skipped test beside a conditional each chain', "it.skipIf(process.versions.bun)('node only', () => {}); it.skipIf(!hasTmux).each(['a', 'b'])('runs on Bun with tmux', () => {});"],
   ])('keeps runnable: %s', (_label, source) => {
     expect(isDeferredFromBunLeg(source)).toBe(false);
   });
@@ -122,6 +125,11 @@ describe('bun leg selectors — files that must stay runnable', () => {
 });
 
 describe('bun leg selectors — this guard runs inside the leg it guards', () => {
+  it('keeps the real optional-pg conditional-skip guard in the Bun leg', async () => {
+    const { readFileSync } = await import('node:fs');
+    expect(isDeferredFromBunLeg(readFileSync('test/feedback-pg-optional-load.test.ts', 'utf8'))).toBe(false);
+  });
+
   it('is not deferred by its own rules', async () => {
     const { readFileSync } = await import('node:fs');
     // The earlier copy-the-patterns version excluded itself, so it never ran in CI.
