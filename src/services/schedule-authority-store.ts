@@ -27,7 +27,8 @@ export type ScheduleRuntimeRootTransitionReason = 'task-materialize' | 'follow-a
 
 export interface ScheduleRuntimeRootTransition {
   reason: ScheduleRuntimeRootTransitionReason;
-  state: 'pending';
+  state: 'pending' | 'awaiting-session';
+  awaitSession: boolean;
   beforeRootMessageId?: string;
   afterRootMessageId: string;
   beforeCanonicalInputHash: string;
@@ -248,20 +249,24 @@ export class ScheduleAuthorityStore {
         db.exec('ALTER TABLE schedule_authority_tasks ADD COLUMN self_manage INTEGER NOT NULL DEFAULT 0;');
       }
       if (!columns.has('root_repair_provenance')) {
-        // Rows that were already authoritative at this migration retain the
-        // legacy repair privilege. initializeApp marks later JSON imports
-        // explicitly and permanently as 'json-import'.
+        // The additive default only describes NEW direct/delegated rows. Every
+        // pre-existing legacy row originally crossed the JSON trust boundary,
+        // including one imported by an older build, so it must not inherit the
+        // forward-repair privilege merely because this column was absent.
         db.exec(`ALTER TABLE schedule_authority_tasks ADD COLUMN root_repair_provenance
           TEXT NOT NULL DEFAULT 'authority'
           CHECK(root_repair_provenance IN ('authority','json-import'));`);
       }
+      db.exec(`UPDATE schedule_authority_tasks
+        SET root_repair_provenance = 'json-import' WHERE kind = 'legacy';`);
       migrateLegacyGrantUnique(db);
       db.exec(`
         CREATE TABLE IF NOT EXISTS schedule_runtime_root_transitions (
           app_id TEXT NOT NULL,
           task_id TEXT NOT NULL,
           reason TEXT NOT NULL CHECK(reason IN ('task-materialize','follow-active')),
-          state TEXT NOT NULL CHECK(state = 'pending'),
+          state TEXT NOT NULL CHECK(state IN ('pending','awaiting-session')),
+          await_session INTEGER NOT NULL DEFAULT 0 CHECK(await_session IN (0,1)),
           before_root TEXT,
           after_root TEXT NOT NULL,
           before_canonical_hash TEXT NOT NULL,
@@ -563,7 +568,7 @@ export class ScheduleAuthorityStore {
     appId: string,
     taskId: string,
     mutate: (task: ScheduledTask) => ScheduledTask | undefined,
-    runtimeRootTransition?: { reason: ScheduleRuntimeRootTransitionReason; afterRoot: string },
+    runtimeRootTransition?: { reason: ScheduleRuntimeRootTransitionReason; afterRoot: string; awaitSession?: boolean },
   ): ScheduledTask | undefined {
     this.db.exec('BEGIN IMMEDIATE;');
     let retired: string[] = [];
@@ -604,7 +609,8 @@ export class ScheduleAuthorityStore {
           || pending.beforeCanonicalInputHash !== beforeHash
           || pending.afterCanonicalInputHash !== afterHash
           || pending.taskCreatedAt !== record.task.createdAt
-          || pending.preconditionRef !== record.task.preconditionRef)) {
+          || pending.preconditionRef !== record.task.preconditionRef
+          || pending.awaitSession !== (runtimeRootTransition.awaitSession === true))) {
           throw new Error('schedule_runtime_root_transition_conflict');
         }
       }
@@ -646,12 +652,12 @@ export class ScheduleAuthorityStore {
         } else {
           this.db.prepare(`
             INSERT INTO schedule_runtime_root_transitions
-              (app_id, task_id, reason, state, before_root, after_root,
+              (app_id, task_id, reason, state, await_session, before_root, after_root,
                before_canonical_hash, after_canonical_hash, task_created_at,
                precondition_ref, created_at, updated_at)
-            VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?)
           `).run(
-            appId, taskId, runtimeRootTransition.reason,
+            appId, taskId, runtimeRootTransition.reason, runtimeRootTransition.awaitSession === true ? 1 : 0,
             record.task.rootMessageId ?? null, runtimeRootTransition.afterRoot.trim(),
             beforeHash, afterHash, record.task.createdAt,
             record.task.preconditionRef ?? null, now, now,
@@ -678,13 +684,14 @@ export class ScheduleAuthorityStore {
 
   private readRuntimeRootTransition(appId: string, taskId: string): ScheduleRuntimeRootTransition | undefined {
     const row = this.db.prepare(`
-      SELECT reason, state, before_root, after_root, before_canonical_hash,
+      SELECT reason, state, await_session, before_root, after_root, before_canonical_hash,
              after_canonical_hash, task_created_at, precondition_ref, created_at, updated_at
       FROM schedule_runtime_root_transitions WHERE app_id = ? AND task_id = ?
     `).get(appId, taskId) as Record<string, unknown> | undefined;
     if (!row) return;
     if ((row.reason !== 'task-materialize' && row.reason !== 'follow-active')
-      || row.state !== 'pending'
+      || (row.state !== 'pending' && row.state !== 'awaiting-session')
+      || (row.await_session !== 0 && row.await_session !== 1)
       || (row.before_root !== null && typeof row.before_root !== 'string')
       || typeof row.after_root !== 'string' || row.after_root.trim().length === 0
       || typeof row.before_canonical_hash !== 'string'
@@ -696,7 +703,8 @@ export class ScheduleAuthorityStore {
     }
     return {
       reason: row.reason,
-      state: 'pending',
+      state: row.state,
+      awaitSession: row.await_session === 1,
       ...(typeof row.before_root === 'string' ? { beforeRootMessageId: row.before_root } : {}),
       afterRootMessageId: row.after_root,
       beforeCanonicalInputHash: row.before_canonical_hash,
@@ -740,6 +748,26 @@ export class ScheduleAuthorityStore {
       WHERE app_id = ? AND task_id = ? AND state = 'pending' AND after_canonical_hash = ?`)
       .run(appId, taskId, expectedAfterHash);
     if (Number(result.changes) !== 1) throw new Error('schedule_runtime_root_transition_completion_conflict');
+  }
+
+  markRuntimeRootTransitionAwaitingSession(appId: string, taskId: string, expectedAfterHash: string): void {
+    const result = this.db.prepare(`UPDATE schedule_runtime_root_transitions
+      SET state = 'awaiting-session', updated_at = ?
+      WHERE app_id = ? AND task_id = ? AND state = 'pending' AND await_session = 1 AND after_canonical_hash = ?`)
+      .run(new Date().toISOString(), appId, taskId, expectedAfterHash);
+    if (Number(result.changes) === 1) return;
+    const current = this.readRuntimeRootTransition(appId, taskId);
+    if (current?.state === 'awaiting-session' && current.awaitSession
+      && current.afterCanonicalInputHash === expectedAfterHash) return;
+    throw new Error('schedule_runtime_root_transition_session_conflict');
+  }
+
+  completeRuntimeRootSession(appId: string, taskId: string, expectedAfterHash: string): void {
+    const result = this.db.prepare(`DELETE FROM schedule_runtime_root_transitions
+      WHERE app_id = ? AND task_id = ? AND state = 'awaiting-session'
+        AND await_session = 1 AND after_canonical_hash = ?`)
+      .run(appId, taskId, expectedAfterHash);
+    if (Number(result.changes) !== 1) throw new Error('schedule_runtime_root_session_completion_conflict');
   }
 
   revoke(appId: string, taskId: string): boolean {

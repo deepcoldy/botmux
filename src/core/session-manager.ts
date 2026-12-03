@@ -25,7 +25,13 @@ import { assistantMultiUserGroupsOff, assistantSoloGroupAdmission, resolveAssist
 import * as sessionStore from '../services/session-store.js';
 import type { TakeoverFailureBudget } from './takeover-failure-budget.js';
 import { groupContextEpoch, groupContextForPrompt } from '../services/group-context-prompt.js';
-import { bindRuntimeTaskRootMessageId, getRuntimeTask, scheduledWorkingDirSwapReason } from './scheduler.js';
+import {
+  bindRuntimeTaskRootMessageId,
+  completeRuntimeTaskRootSession,
+  getRuntimeTask,
+  getRuntimeTaskRootAwaitingSession,
+  scheduledWorkingDirSwapReason,
+} from './scheduler.js';
 import * as messageQueue from '../services/message-queue.js';
 import { downloadMessageResource, listChatBotMembers, UserTokenMissingError } from '../im/lark/client.js';
 import { logger } from '../utils/logger.js';
@@ -5485,13 +5491,20 @@ export async function executeScheduledTask(
   // Runs before position/scope resolution so the rest of the fire path sees
   // an ordinary retained-topic / new-topic task.
   const taskBeforeFollowActive = task;
-  const persistLanding = (id: string, rootMessageId: string, appId?: string) => {
-    if (!bindRuntimeTaskRootMessageId(id, rootMessageId, appId ?? larkAppId, 'follow-active')) {
+  const persistLanding = (id: string, rootMessageId: string, appId?: string, options?: { awaitSession?: boolean }) => {
+    if (!bindRuntimeTaskRootMessageId(id, rootMessageId, appId ?? larkAppId, 'follow-active', options)) {
       throw new Error(`schedule task ${id} no longer exists`);
     }
   };
-  task = applyFollowActive(task, { persist: persistLanding, persistRequired: true });
+  const awaitingFollowActiveRoot = getRuntimeTaskRootAwaitingSession(task.id, larkAppId);
+  task = awaitingFollowActiveRoot
+    // A fresh seed may already be public while no session owns it yet. Pin the
+    // durable after-root instead of interpreting "nothing open" as permission
+    // to publish another fresh topic.
+    ? { ...task, rootMessageId: awaitingFollowActiveRoot, executionPosition: 'topic', scope: 'thread' }
+    : applyFollowActive(task, { persist: persistLanding, persistRequired: true });
   const followActiveFreshTopic = followActiveOpenedFreshTopic(taskBeforeFollowActive, task);
+  const followActiveSessionPending = followActiveFreshTopic || awaitingFollowActiveRoot !== undefined;
 
   const larkClient = await import('../im/lark/client.js');
   const { getChatMode, sendMessage, replyMessage } = larkClient;
@@ -5987,6 +6000,16 @@ export async function executeScheduledTask(
   }
 
   const key = sessionKey(anchor, larkAppId);
+  const settleFollowActiveSession = (): void => {
+    if (!followActiveSessionPending) return;
+    try {
+      completeRuntimeTaskRootSession(taskBeforeFollowActive.id, anchor, larkAppId);
+    } catch (error) {
+      // The turn already reached its worker. Keep the awaiting intent for the
+      // next fire rather than converting this into a second dispatch failure.
+      logger.warn(`[scheduler] Could not clear follow-active session intent for ${taskBeforeFollowActive.id}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
   return withActiveSessionKeyLock(activeSessions, key, async () => {
     // Reuse the canonical owner only when it is an actual conversation.  A
     // worker:null entry is also used for deliberately non-runnable states:
@@ -6140,6 +6163,7 @@ export async function executeScheduledTask(
               scheduledTrustedCaller ? { trustedCaller: scheduledTrustedCaller } : {},
             )) {
               noteTurnDispatched(existing, scheduledTurnId);
+              settleFollowActiveSession();
               logger.info(`[scheduler] Task "${task.name}" injected into live session ${existing.session.sessionId}${silent ? ' (silent)' : ''}`);
               return 'dispatched';
             }
@@ -6164,6 +6188,7 @@ export async function executeScheduledTask(
           throw err;
         }
         logger.info(`[scheduler] Task "${task.name}" cold-resumed session ${existing.session.sessionId}${silent ? ' (silent)' : ''}`);
+        settleFollowActiveSession();
         return 'dispatched';
       }
 
@@ -6322,6 +6347,7 @@ export async function executeScheduledTask(
     ds.pendingPrompt = undefined;
 
     logger.info(`[scheduler] Task "${task.name}" (${task.id}) spawned (session: ${session.sessionId}, scope: ${runtimeScope}, anchor: ${anchor}, continuation: ${isContinuation}${silent ? ', silent' : ''})`);
+    settleFollowActiveSession();
     return 'dispatched';
   });
 }

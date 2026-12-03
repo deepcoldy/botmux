@@ -334,7 +334,7 @@ describe('step 4 completion', () => {
   it('recordFollowActiveFreshTopic persists the fresh root as the landing point and swallows persist errors by default', () => {
     const persist = vi.fn();
     recordFollowActiveFreshTopic(task(), 'om_fresh', persist);
-    expect(persist).toHaveBeenCalledWith('task-1', 'om_fresh', 'cli_app_1');
+    expect(persist).toHaveBeenCalledWith('task-1', 'om_fresh', 'cli_app_1', { awaitSession: true });
     expect(() => recordFollowActiveFreshTopic(task(), 'om_fresh', () => { throw new Error('disk full'); })).not.toThrow();
   });
 

@@ -143,7 +143,12 @@ export function resolveFollowActiveRoot(
   return { rootMessageId: undefined, source: 'fresh' };
 }
 
-export type PersistFollowActiveLanding = (id: string, rootMessageId: string, appId?: string) => void;
+export type PersistFollowActiveLanding = (
+  id: string,
+  rootMessageId: string,
+  appId?: string,
+  options?: { awaitSession?: boolean },
+) => void;
 
 const persistViaStore: PersistFollowActiveLanding = (id, rootMessageId, appId) => {
   scheduleStore.updateTask(id, { rootMessageId }, appId);
@@ -211,7 +216,7 @@ export function recordFollowActiveFreshTopic(
   options: { persistRequired?: boolean } = {},
 ): void {
   try {
-    persist(task.id, rootMessageId, task.larkAppId);
+    persist(task.id, rootMessageId, task.larkAppId, { awaitSession: true });
     logger.info(`[scheduler] Task "${task.name}" (${task.id}) follow-active: fresh topic ${rootMessageId} is now the landing point`);
   } catch (err) {
     if (options.persistRequired) throw err;

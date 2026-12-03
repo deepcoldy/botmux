@@ -23,12 +23,15 @@ import {
 } from '../src/services/schedule-precondition-store.js';
 import {
   bindRuntimeTaskRootMessageId,
+  completeRuntimeTaskRootSession,
   getRuntimeTask,
+  getRuntimeTaskRootAwaitingSession,
   repairAuthoritativePreconditionBindings,
   setScheduleAuthorityStore,
   updateRuntimeTaskState,
 } from '../src/core/scheduler.js';
-import { ScheduleAuthorityStore } from '../src/services/schedule-authority-store.js';
+import { ScheduleAuthorityStore, scheduleAuthorityDbPath } from '../src/services/schedule-authority-store.js';
+import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import {
   createTaskWithOptionalPrecondition,
   removeTaskWithPrecondition,
@@ -771,6 +774,32 @@ describe('runtime rootMessageId binding with Bash preconditions and authority st
       .toMatchObject({ kind: 'configured', enabled: true });
   });
 
+  it('keeps a followActive fresh root pinned until its session half completes', () => {
+    const created = createTaskWithOptionalPrecondition({
+      ...createParams('awaiting fresh session'),
+      executionPosition: 'topic', scope: 'thread', followActive: true,
+      rootMessageId: 'om_creator', creatorRootMessageId: 'om_creator',
+    }, APP_ID, 'printf 1');
+
+    expect(bindRuntimeTaskRootMessageId(
+      created.id, 'om_fresh_waiting', APP_ID, 'follow-active', { awaitSession: true },
+    )).toBe(true);
+    expect(resolveSchedulePrecondition(getRuntimeTask(created.id, APP_ID)!, APP_ID))
+      .toMatchObject({ kind: 'configured' });
+    expect(getRuntimeTaskRootAwaitingSession(created.id, APP_ID)).toBe('om_fresh_waiting');
+    expect(authority.getPendingRuntimeRootTransition(APP_ID, created.id)?.transition)
+      .toMatchObject({ state: 'awaiting-session', awaitSession: true });
+
+    // Startup/managed recovery must not clear the session half prematurely.
+    expect(repairAuthoritativePreconditionBindings(APP_ID, [getRuntimeTask(created.id, APP_ID)!])).toBe(0);
+    expect(getRuntimeTaskRootAwaitingSession(created.id, APP_ID)).toBe('om_fresh_waiting');
+    expect(() => completeRuntimeTaskRootSession(created.id, 'om_other', APP_ID))
+      .toThrow('schedule_runtime_root_session_root_mismatch');
+    expect(completeRuntimeTaskRootSession(created.id, 'om_fresh_waiting', APP_ID)).toBe(true);
+    expect(getRuntimeTaskRootAwaitingSession(created.id, APP_ID)).toBeUndefined();
+    expect(authority.getPendingRuntimeRootTransition(APP_ID, created.id)).toBeUndefined();
+  });
+
   it('ignores stale task-materialize writeback if a human moved the task away from task position mid-run', async () => {
     const created = createTaskWithOptionalPrecondition({
       ...createParams('midway edit'),
@@ -934,10 +963,14 @@ describe('runtime rootMessageId binding with Bash preconditions and authority st
       expect(authority.getRecord(APP_ID, task.id)?.runtimeRootRepairProvenance).toBe('json-import');
     }
 
-    // Simulate a later daemon restart: the initialized marker alone must not
-    // make these rows eligible for legacy forward repair.
+    // Simulate a later daemon restart through the REAL legacy-schema
+    // migration: dropping the new column reproduces the pre-provenance DB.
+    // Merely preserving the in-memory value would not test the upgrade path.
     setScheduleAuthorityStore(null);
     authority.close();
+    const legacyDb = openDatabaseSyncOrThrow(scheduleAuthorityDbPath(config.session.dataDir));
+    legacyDb.exec('ALTER TABLE schedule_authority_tasks DROP COLUMN root_repair_provenance;');
+    legacyDb.close();
     authority = ScheduleAuthorityStore.open(config.session.dataDir);
     setScheduleAuthorityStore(authority);
     expect(repairAuthoritativePreconditionBindings(APP_ID, authority.listTasks(APP_ID))).toBe(0);

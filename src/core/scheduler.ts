@@ -364,11 +364,52 @@ export function recoverRuntimeTaskRootBinding(task: ScheduledTask, appId?: strin
     }
     rebindSchedulePreconditionForRuntimeRoot(pending.beforeTask, pending.afterTask, preconditionAppId);
   }
+  if (pending.transition.awaitSession) {
+    if (pending.transition.state === 'pending') {
+      authorityStore.markRuntimeRootTransitionAwaitingSession(
+        effectiveAppId,
+        task.id,
+        pending.transition.afterCanonicalInputHash,
+      );
+      return true;
+    }
+    // The sidecar is ready, but the published fresh root must remain pinned
+    // until a real session owns it. Returning false means no NEW recovery was
+    // needed; callers must still honor getRuntimeTaskRootAwaitingSession.
+    return false;
+  }
   authorityStore.completeRuntimeRootTransition(
     effectiveAppId,
     task.id,
     pending.transition.afterCanonicalInputHash,
   );
+  return true;
+}
+
+/** A published followActive fresh root remains forced until a session accepts
+ * its first dispatch. This is what prevents a recovered fire with no OPEN
+ * session from resolving as "fresh" a second time. */
+export function getRuntimeTaskRootAwaitingSession(id: string, appId?: string): string | undefined {
+  if (authorityUnavailable || !authorityStore) return;
+  const effectiveAppId = authorityAppId(appId);
+  if (!effectiveAppId || !authorityStore.isInitialized(effectiveAppId)) return;
+  const pending = authorityStore.getPendingRuntimeRootTransition(effectiveAppId, id);
+  return pending?.transition.awaitSession ? pending.transition.afterRootMessageId : undefined;
+}
+
+/** Complete the session half of a fresh-root transition. The caller invokes
+ * this only after a worker accepted the turn; failure is safe to retry on a
+ * later fire because the awaiting intent still pins the same root. */
+export function completeRuntimeTaskRootSession(id: string, rootMessageId: string, appId?: string): boolean {
+  if (authorityUnavailable || !authorityStore) return false;
+  const effectiveAppId = authorityAppId(appId);
+  if (!effectiveAppId || !authorityStore.isInitialized(effectiveAppId)) return false;
+  const pending = authorityStore.getPendingRuntimeRootTransition(effectiveAppId, id);
+  if (!pending?.transition.awaitSession) return false;
+  if (pending.transition.afterRootMessageId !== rootMessageId) {
+    throw new Error('schedule_runtime_root_session_root_mismatch');
+  }
+  authorityStore.completeRuntimeRootSession(effectiveAppId, id, pending.transition.afterCanonicalInputHash);
   return true;
 }
 
@@ -418,6 +459,7 @@ export function bindRuntimeTaskRootMessageId(
   rootMessageId: string,
   appId?: string,
   reason: RuntimeTaskRootBindReason = 'task-materialize',
+  options: { awaitSession?: boolean } = {},
 ): boolean {
   assertScheduleAuthorityAvailable();
   const normalizedRoot = rootMessageId.trim();
@@ -444,6 +486,7 @@ export function bindRuntimeTaskRootMessageId(
     const updated = authorityStore.updateTask(effectiveAppId, id, mutate, {
       reason,
       afterRoot: normalizedRoot,
+      awaitSession: options.awaitSession,
     });
     if (!updated) return false;
     project(updated);
