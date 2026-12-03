@@ -203,7 +203,7 @@ describe('recovery evidence from original IM and native receipts', () => {
     expect(await readImDeliveryRecoveryEvidence(query)).toBeUndefined();
   });
 
-  it('selects the last phase-less assistant only at its completed matching root boundary', async () => {
+  it('recovers only a unique phase-less assistant at its completed matching root boundary', async () => {
     stage(); commit();
     const message = (id: string, text: string, owner = nativeId, changes: Record<string, unknown> = {}) =>
       record('response_item', { id, type: 'message', role: 'assistant', status: 'completed',
@@ -214,8 +214,10 @@ describe('recovery evidence from original IM and native receipts', () => {
     const answer = message('answer', final);
     const tool = record('response_item', { type: 'function_call', name: 'exec_command', call_id: 'call-1', arguments: '{}' });
     const cases: Array<{ rows: unknown[]; terminal?: unknown; expected?: string }> = [
-      { rows: [before, tool, answer], expected: final },
-      { rows: [before, answer, answer], expected: final },
+      { rows: [tool, answer], expected: final },
+      { rows: [before, tool, answer] },
+      { rows: [before, answer] },
+      { rows: [answer, answer], expected: final },
       { rows: [answer, event('item_completed', nativeId, { item: { type: 'AgentMessage', id: 'answer',
         content: [{ type: 'Text', text: final }] } })], expected: final },
       { rows: [answer, event('item_completed', nativeId, { item: { type: 'AgentMessage', id: 'answer' } })], expected: final },
@@ -225,6 +227,7 @@ describe('recovery evidence from original IM and native receipts', () => {
       { rows: [before, tool] },
       { rows: [before, message('comment', '仍在检查。', nativeId, { phase: 'commentary' })] },
       { rows: [before, message('unsafe', 'Authorization: Bearer private')] },
+      { rows: [message('explicit', final, nativeId, { phase: 'final_answer' }), message('unsafe', 'Authorization: Bearer private')] },
       { rows: [message('foreign', final, 'another-turn')] },
       { rows: [answer], terminal: event('turn_aborted', nativeId) },
       { rows: [answer], terminal: event('task_complete', 'another-turn') },

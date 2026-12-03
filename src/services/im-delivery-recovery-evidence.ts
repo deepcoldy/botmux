@@ -191,7 +191,7 @@ async function nativeTurnEvidence(anchors: Anchor[], codexHome?: string): Promis
   if (!path) return;
   const sessionId = latest.cliSessionId;
   let headerSeen = false;
-  let current: { id: string; matched: boolean; commands: Map<string, boolean>; facts: Set<QueryFact>; models: Set<string | undefined>; final?: { id: string; text: string }; phaseLessFinal?: { id: string; text: string }; invalidFinal?: boolean } | undefined;
+  let current: { id: string; matched: boolean; commands: Map<string, boolean>; facts: Set<QueryFact>; models: Set<string | undefined>; final?: { id: string; text: string }; phaseLessFinal?: { id: string; text: string }; phaseLessSeen?: { id: string; text: string }; invalidPhaseLess?: boolean; invalidFinal?: boolean } | undefined;
   let result: NativeTurnEvidence | undefined;
   let matches = 0;
   // Only the trusted session header, original input hash, root turn boundaries
@@ -245,10 +245,18 @@ async function nativeTurnEvidence(anchors: Anchor[], codexHome?: string): Promis
         const owner = p.internal_chat_message_metadata_passthrough?.turn_id;
         const answer = owner === current.id ? nativeAnswer(p) : undefined;
         if (p.phase == null) {
-          // Select the last candidate inside the completed root, never an
-          // earlier safe message when the last message is unsafe or unowned.
+          // Phase-less preambles and answers are indistinguishable. Require a
+          // unique well-formed candidate across the whole root, not a guess at
+          // the last of multiple different messages. Unsafe tails still clear
+          // the eligible candidate rather than falling back to earlier text.
+          const seen = current.final ?? current.phaseLessSeen;
+          if (answer && seen && (seen.id !== answer.id || seen.text !== answer.text)) current.invalidPhaseLess = true;
+          if (!answer && current.final) current.invalidFinal = true;
+          if (answer) current.phaseLessSeen = answer;
           current.phaseLessFinal = answer;
-        } else if (!answer || (current.final && (current.final.id !== answer.id || current.final.text !== answer.text))) {
+        } else if (!answer || ((current.final ?? current.phaseLessSeen)
+          && ((current.final ?? current.phaseLessSeen)!.id !== answer.id
+            || (current.final ?? current.phaseLessSeen)!.text !== answer.text))) {
           current.invalidFinal = true;
         } else {
           current.final = answer;
@@ -260,7 +268,7 @@ async function nativeTurnEvidence(anchors: Anchor[], codexHome?: string): Promis
             const statuses = [...current.commands.values()];
             const model = current.models.size === 1 ? [...current.models][0] : undefined;
             const last = p.last_agent_message;
-            const finalText = !current.invalidFinal && (last == null || (typeof last === 'string' && !last.trim()))
+            const finalText = !current.invalidFinal && !current.invalidPhaseLess && (last == null || (typeof last === 'string' && !last.trim()))
               ? (current.final ?? current.phaseLessFinal)?.text : undefined;
             result = { succeeded: statuses.filter(Boolean).length, failed: statuses.filter(ok => !ok).length,
               facts: current.facts, ...(model ? { model } : {}), ...(finalText ? { finalText } : {}) };
