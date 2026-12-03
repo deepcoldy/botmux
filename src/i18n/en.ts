@@ -1399,6 +1399,7 @@ export const messages: Record<string, string> = {
   'cmd.fork.source_changed': 'The source conversation changed while waiting. This fork was cancelled.',
   'cmd.fork.source_check_failed': 'The original fork command could not be verified. No fork was created.',
   'cmd.fork.fork_source_unavailable': '⚠️ Failed to read the latest turn of the shared App Server source session; no fork was created. Please try again later.',
+  'cmd.fork.server_turn_in_progress': '⚠️ The source session is running a turn on the shared App Server (possibly started by another client such as Codex Desktop or the CLI). Wait for that turn to finish and send /fork again; this attempt was not queued.',
   'cmd.fork.not_started_yet': '⚠️ The session has not really started (no repo / CLI not up / no context) and cannot be forked.',
   'cmd.fork.adopt_not_forkable': '⚠️ This session was adopted from an external CLI and cannot be forked.',
   'cmd.fork.created': '✅ Created group "{name}" and forked a clone (the source session is left running untouched)\n👉 {link}\n\nThe clone carries the full context at fork time — go to the new group and @ the bot to continue.',

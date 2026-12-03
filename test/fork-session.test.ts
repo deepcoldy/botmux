@@ -207,6 +207,13 @@ describe('isForkCapableSession', () => {
       { cliId: 'codex', existingAppServerEndpoint: endpoint },
       { adoptedFrom: { source: 'tmux', tmuxTarget: '0:1.0' } as any },
     ))).toBe(false);
+    // The real Codex App adopt exit (startCodexAppThreadSession) clears both
+    // adoptedFrom markers and never sets initConfig.adoptMode; its durable
+    // provenance is projectImportSource='adopt'. The gate must still refuse it.
+    expect(isForkCapableSession(makeSourceDs({
+      cliId: 'codex', existingAppServerEndpoint: endpoint,
+      projectImportSource: 'adopt',
+    }))).toBe(false);
   });
 
   it('refuses Antigravity on a remote backend without a local native terminal', () => {
@@ -365,14 +372,17 @@ describe('forkSession — frozen launch posture inheritance', () => {
     expect(childDs.session.sharedThreadOpening?.sourceThreadId).toBe('cli-native-src-abc');
   });
 
-  it('refuses a shared fork with worker_busy when the source last turn is still in progress', async () => {
+  it('returns a distinct server-busy code when the source last turn is inProgress', async () => {
     sharedForkMock.requestImpl = async () => ({
       thread: { id: 'cli-native-src-abc', turns: [{ id: 'turn-live', status: 'inProgress' }] },
     });
     const src = makeSourceDs({ cliId: 'codex', existingAppServerEndpoint: 'unix:///tmp/server.sock' });
     registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
     const createdBefore = vi.mocked(sessionStore.createSession).mock.calls.length;
-    await expect(callFork(src)).resolves.toEqual({ ok: false, error: 'worker_busy' });
+    // Distinct from local 'worker_busy': the command layer must show retry
+    // guidance instead of enqueueing behind local idle edges that never fire
+    // for an external client's server-side turn.
+    await expect(callFork(src)).resolves.toEqual({ ok: false, error: 'fork_source_turn_in_progress' });
     // The boundary read happens before the child row is minted.
     expect(vi.mocked(sessionStore.createSession).mock.calls.length).toBe(createdBefore);
     expect(forkWorkerSpy).not.toHaveBeenCalled();

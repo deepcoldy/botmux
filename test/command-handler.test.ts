@@ -2633,6 +2633,18 @@ describe('handleCommand', () => {
       expect(texts.some(text => text.includes('fork_source_unavailable'))).toBe(false);
     });
 
+    it('shows retry guidance and does not requeue a server-only inProgress fork', async () => {
+      const { ds, deps, msg } = await queueDedicatedForkForTest('om_fork_server_busy');
+      vi.mocked(forkSession).mockResolvedValueOnce({ ok: false, error: 'fork_source_turn_in_progress' } as any);
+      ds.lastScreenStatus = 'idle';
+      await drainQueuedForks(ds);
+      const texts = vi.mocked(deps.sessionReply).mock.calls.map(call => String(call[1] ?? ''));
+      expect(texts).toContain(t('cmd.fork.server_turn_in_progress', undefined, 'zh'));
+      expect(texts.some(text => text.includes('fork_source_turn_in_progress'))).toBe(false);
+      // The distinct server-busy code must not re-enter the local-idle queue.
+      expect(isPendingForkTopic(ds, msg.messageId)).toBe(false);
+    });
+
     async function queueDedicatedForkForTest(messageId = 'om_queued_fixture') {
       vi.mocked(isSessionGroup).mockReturnValue(true);
       onTestFinished(() => { vi.mocked(isSessionGroup).mockReturnValue(false); });
@@ -3694,6 +3706,22 @@ describe('handleCommand', () => {
       const texts = vi.mocked(deps.sessionReply).mock.calls.map(call => String(call[1] ?? ''));
       expect(texts).toContain(t('cmd.fork.fork_source_unavailable', undefined, 'zh'));
       expect(texts.some(text => text.includes('fork_source_unavailable'))).toBe(false);
+    });
+
+    it('renders retry guidance for a server-only inProgress fork in the --create path without queueing', async () => {
+      useBotDefault('chat');
+      vi.mocked(forkSession).mockResolvedValueOnce({ ok: false, error: 'fork_source_turn_in_progress' } as any);
+      const ds = makeDaemonSession({
+        scope: 'chat',
+        lastScreenStatus: 'idle',
+        session: makeSession({ ownerOpenId: 'ou_sender', scope: 'chat' }),
+      });
+      const deps = makeDeps(ds);
+      await handleCommand('/fork', ROOT_ID, makeLarkMessage('/fork --create 服务器忙'), deps, LARK_APP_ID);
+      const texts = vi.mocked(deps.sessionReply).mock.calls.map(call => String(call[1] ?? ''));
+      expect(texts).toContain(t('cmd.fork.server_turn_in_progress', undefined, 'zh'));
+      expect(texts.some(text => text.includes('fork_source_turn_in_progress'))).toBe(false);
+      expect(isPendingForkTopic(ds, ROOT_ID)).toBe(false);
     });
 
     it.each(['chat', 'chat-topic', 'shared'] as const)('Bot 默认 %s：顶层本来就落在 chatId，不写群级覆盖', async (mode) => {

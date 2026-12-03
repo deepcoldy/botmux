@@ -19991,8 +19991,15 @@ export function isForkCapableSession(ds: DaemonSession): boolean {
     && sessionCardSandboxMode(ds.session.sandbox, ds.reportedIdentityModel?.sandboxEngaged) === 'scratch') return false;
   // Shared Codex threads fork on their server, never through terminal CODEX_HOME.
   if (ds.session.existingAppServerEndpoint) {
+    // The real Codex App /adopt exit (startCodexAppThreadSession) clears both
+    // adoptedFrom markers and never sets initConfig.adoptMode; its durable
+    // provenance is projectImportSource='adopt'. Such an externally adopted
+    // thread keeps the adopt ownership boundary and must stay refused, while
+    // BotMux-opened shared threads (unset provenance) and fork children
+    // ('fork') remain forkable.
     return cliId === 'codex' && !ds.adoptedFrom && !ds.session.adoptedFrom
-      && ds.initConfig?.adoptMode !== true;
+      && ds.initConfig?.adoptMode !== true
+      && ds.session.projectImportSource !== 'adopt';
   }
   // Codex/TraeX terminal mode is forkable; Hybrid RPC input is not (the
   // thread is an app-server live session, no local rollout to `codex fork`).
@@ -20235,7 +20242,14 @@ async function forkFromSource(
         }
         const last = read.thread.turns.at(-1);
         if (!last?.id) return { ok: false, error: 'not_started_yet' };
-        if (last?.status === 'inProgress') return { ok: false, error: 'worker_busy' };
+        // This is a SERVER-reported turn state (the shared App Server may be
+        // driven by another client such as Codex Desktop/CLI while the local
+        // session is workerless/idle). It must NOT reuse the local 'worker_busy'
+        // code: the command layer queues worker_busy behind local idle/terminal
+        // edges that never fire for an external client's turn, which would
+        // strand the queued fork forever. The distinct code maps to a typed
+        // "wait and resend" notice without entering that queue.
+        if (last?.status === 'inProgress') return { ok: false, error: 'fork_source_turn_in_progress' };
         sourceLastTurnId = last?.id;
       } catch (error) {
         logger.warn(`Shared fork source read failed: ${String(error)}`);
