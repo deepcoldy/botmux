@@ -633,6 +633,7 @@ export class ScheduleAuthorityStore {
 
       const beforeHash = taskHash(record.task);
       const afterHash = taskHash(next);
+      const preconditionRefChanged = next.preconditionRef !== record.task.preconditionRef;
       let pending: ScheduleRuntimeRootTransition | undefined;
       if (runtimeRootTransition) {
         const afterRoot = runtimeRootTransition.afterRoot.trim();
@@ -655,12 +656,12 @@ export class ScheduleAuthorityStore {
           || pending.awaitSession !== (runtimeRootTransition.awaitSession === true))) {
           throw new Error('schedule_runtime_root_transition_conflict');
         }
-      } else if (beforeHash !== afterHash) {
+      } else if (beforeHash !== afterHash || preconditionRefChanged) {
         const existing = this.readRuntimeRootTransition(appId, taskId);
         if (existing?.awaitSession) {
           // A fresh published root is not yet owned by a session. A canonical
-          // edit may not silently delete its only reuse proof; callers receive
-          // an in-flight refusal and may retry after dispatch settles.
+          // or protected-ref edit may not silently delete its only reuse proof;
+          // callers receive an in-flight refusal and may retry after dispatch settles.
           throw new Error('schedule_runtime_root_session_pending');
         }
       }
@@ -713,7 +714,7 @@ export class ScheduleAuthorityStore {
             record.task.preconditionRef ?? null, now, now,
           );
         }
-      } else if (beforeHash !== afterHash) {
+      } else if (beforeHash !== afterHash || preconditionRefChanged) {
         // A different canonical edit invalidates any older root intent. Managed
         // precondition edits replay that intent before reaching this write;
         // all other canonical writers must fail closed rather than replay a

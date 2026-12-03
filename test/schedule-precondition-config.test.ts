@@ -797,6 +797,12 @@ describe('runtime rootMessageId binding with Bash preconditions and authority st
       .toMatchObject({ ok: false, error: 'schedule_runtime_root_session_pending' });
     expect(toggleTaskDeliveryWithPrecondition(created.id, APP_ID))
       .toMatchObject({ ok: false, error: 'schedule_runtime_root_session_pending' });
+    expect(updateTaskWithOptionalPrecondition(created.id, {}, APP_ID, null))
+      .toMatchObject({ ok: false, error: 'schedule_runtime_root_session_pending' });
+    expect(updateTaskWithOptionalPrecondition(created.id, {}, APP_ID, 'printf 0'))
+      .toMatchObject({ ok: false, error: 'schedule_runtime_root_session_pending' });
+    expect(() => updateRuntimeTaskState(created.id, { preconditionRef: undefined }, APP_ID))
+      .toThrow('schedule_runtime_root_session_pending');
     expect(authority.getPendingRuntimeRootTransition(APP_ID, created.id)?.transition)
       .toMatchObject({ state: 'awaiting-session', afterRootMessageId: 'om_fresh_waiting' });
     expect(() => completeRuntimeTaskRootSession(created.id, 'om_other', APP_ID))

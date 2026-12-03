@@ -333,7 +333,7 @@ export function updateTaskWithOptionalPrecondition(
   // never come from the sandbox-writable schedules.json projection.
   let before = scheduler.getRuntimeTask(id, appId);
   if (!before) return { ok: false, error: 'not_found' };
-  if (Object.keys(updates).length > 0 && scheduler.hasRuntimeTaskRootAwaitingSession(id, appId)) {
+  if (scheduler.hasRuntimeTaskRootAwaitingSession(id, appId)) {
     return { ok: false, error: 'schedule_runtime_root_session_pending' };
   }
 
