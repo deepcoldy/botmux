@@ -20,7 +20,7 @@ vi.mock('../src/utils/logger.js', () => ({
 }));
 import * as store from '../src/services/session-store.js';
 import {
-  readCodexModelSettingsCursor, recordCodexModelLaunch, spawnWithCodexModelLaunch,
+  confirmCodexModelPinApplication, readCodexModelSettingsCursor, recordCodexModelLaunch, spawnWithCodexModelLaunch,
 } from '../src/services/codex-model-selection.js';
 import {
   __testOnly_resetRestartCoordinator, latestModelForRespawn, requestSessionRestart,
@@ -145,6 +145,47 @@ describe('Codex model pin restart overlaps', () => {
       status: 'succeeded', appliedModelPin: { model: 'C', setAt: selected.setAt, nativeSessionId: sid } });
     expect(ds.session.modelPin.model).toBe('D');
     expect(ds.session.codexModelSelection).toEqual(prior);
+  });
+
+  it('binds a pin confirmation to the exact pin generation when the same model is re-pinned', () => {
+    // Clicking the same model again saves a new pin generation (new setAt).
+    // A late receipt for the previous generation must not settle the new pin.
+    const session: any = {
+      cliId: 'codex', cliSessionId: sid, model: 'A',
+      modelPin: { model: 'C', setAt: 'pin-generation-2' },
+      codexModelSelection: {
+        nativeSessionId: sid, launchModel: 'C', launchStartedAtMs: 500,
+        observedModel: 'C', launchModelObserved: true, appliedPinSetAt: 'pin-generation-2',
+      },
+    };
+    const before = structuredClone(session.codexModelSelection);
+    const accepted = confirmCodexModelPinApplication(session, {
+      model: 'C', reasoningEffort: null, setAt: 'pin-generation-1', nativeSessionId: sid, startedAtMs: 300,
+    });
+    expect(accepted).toBe(false);
+    expect(session.codexModelSelection).toEqual(before);
+  });
+
+  it('persists the confirmed pin checkpoint so a daemon reload keeps the pin generation marker', async () => {
+    const ds = subject();
+    appendFileSync(path, settings('A', 10));
+    now(200);
+    writeSessionModelPin(ds, pin('C'));
+    const selected = ds.session.modelPin;
+    now(210);
+    const request = requestSessionRestart(ds, observer(), { applyModelPinNow: true });
+    const boundary = { startedAtMs: Date.now(), settingsCursor: readCodexModelSettingsCursor(path)?.cursor };
+    now(220);
+    appendFileSync(path, settings('C', 220)); // settings/update ACK
+    now(250);
+    await message(ds, { type: 'restart_result', attemptId: request!.attemptId,
+      status: 'succeeded', appliedModelPin: { model: 'C', setAt: selected.setAt, nativeSessionId: sid, ...boundary } });
+    // The checkpoint is persisted by the restart_result handler, independent of
+    // the in-memory coordinator attempt; a daemon reload must read it back.
+    store.init(appId);
+    const reloaded = store.getSession(ds.session.sessionId);
+    expect(reloaded.codexModelSelection?.appliedPinSetAt).toBe(selected.setAt);
+    expect(reloaded.codexModelSelection?.launchModel).toBe('C');
   });
 
   it('preserves a later manual model through duplicate and late old restart receipts', async () => {
