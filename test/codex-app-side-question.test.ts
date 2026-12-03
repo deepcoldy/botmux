@@ -1,6 +1,15 @@
 import { expect, it, vi } from 'vitest';
 import { CodexAppSideQuestion } from '../src/services/codex-app-side-question.js';
 
+// The state machine under test drives an async RPC chain (config/read ->
+// thread/fork -> turn/start -> event wait) between timer phases. Vitest's
+// advanceTimers*Async drains the whole microtask queue; the Bun test shim's
+// async timer helpers only drain one tick. Pump explicit microtask layers so
+// the chain reaches the timer/wait state on both runners.
+async function flushMicrotasks(ticks = 32): Promise<void> {
+  for (let i = 0; i < ticks; i += 1) await Promise.resolve();
+}
+
 it.each(['answer timeout', 'start acknowledgement timeout', 'control disconnect'])('interrupts only the affected fork after a %s', async failure => {
   vi.useFakeTimers();
   try {
@@ -31,12 +40,14 @@ it.each(['answer timeout', 'start acknowledgement timeout', 'control disconnect'
       lifetime: new AbortController() };
     const owner = new AbortController();
     const first = side.ask(client, { ...options, signal: owner.signal });
+    // Let the async RPC chain bind the child/turn and register its wait timer.
+    await flushMicrotasks();
     if (failure === 'control disconnect') {
-      await vi.advanceTimersByTimeAsync(0);
       owner.abort();
-      await vi.advanceTimersByTimeAsync(0);
+      await flushMicrotasks();
     } else {
       await vi.advanceTimersToNextTimerAsync();
+      await flushMicrotasks();
     }
     expect(request).toHaveBeenCalledWith('turn/interrupt', { threadId: 'child-1', turnId: 'turn-child-1' }, expect.any(Number));
     expect(request).toHaveBeenCalledWith('thread/unsubscribe', { threadId: 'child-1' }, expect.any(Number));
@@ -45,7 +56,7 @@ it.each(['answer timeout', 'start acknowledgement timeout', 'control disconnect'
     await expect(first).resolves.toEqual({ reason: 'unconfirmed' });
 
     const next = side.ask(client, options);
-    await vi.advanceTimersByTimeAsync(0);
+    await flushMicrotasks();
     const complete = (threadId: string, turnId: string, text: string) => {
       side.observe('item/completed', { threadId, turnId, item: { type: 'agentMessage', phase: null, text } });
       side.observe('turn/completed', { threadId, turn: { id: turnId, status: 'completed' } });
