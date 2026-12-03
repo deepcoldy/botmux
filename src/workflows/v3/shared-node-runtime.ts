@@ -937,10 +937,11 @@ export async function runWorkflow(
     writeState(statePath, snap);
     const capacityRecoveryPending = !await reconcileUnexecutedCapacity(events) || !reconcileClosedCapacityOrphans(events);
     // An unsettled durable duty blocks NEW execution while the run is active.
-    // It must not prevent cancellation/terminal publication: the durable duty
-    // remains available to a later owner instead of trapping this run forever.
-    if (capacityRecoveryPending && snap.runStatus !== 'cancelling'
-      && !isTrueRunTerminal(snap.runStatus) && !opts.cancelSignal?.aborted) {
+    // It must not prevent cancellation or its terminal publication: the durable
+    // duty remains available to a later owner instead of trapping this run forever.
+    // Successful/failed/blocked terminals still wait for an unknown recovery.
+    if (capacityRecoveryPending && snap.runStatus !== 'cancelling' && snap.runStatus !== 'cancelled'
+      && !opts.cancelSignal?.aborted) {
       await new Promise(resolve => setTimeout(resolve, 250));
       continue;
     }
