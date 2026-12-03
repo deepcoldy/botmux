@@ -30,6 +30,9 @@ import { join } from 'node:path';
  *                       (Ctrl+Q → remove);
  *   - `submit-delay`    milliseconds between sending a request and its
  *                       assignment.md section (default 300);
+ *   - `paste-delay`     clipboard probe delay before text appears in the
+ *                       composer; Enter is ignored while it is pending;
+ *   - `paste-hold`      keep the clipboard probe pending until removed;
  *   - `row-first`       the request's `role:user` trajectory row lands first,
  *                       its assignment.md section this many ms later;
  *   - `row-after`       the section lands first, the request row this many
@@ -37,6 +40,9 @@ import { join } from 'node:path';
  *   - `panel`           a full-screen panel (Ctrl+Q queue manager) covers the
  *                       conversation, busy footer, composer and queue line.
  *   - `no-trajectory`   suppress every trajectory.jsonl row, including the final
+ *   - `export-only`     answers are exported but no trajectory rows are written;
+ *   - `export-error`    the read-only export command exits nonzero;
+ *   - `export-delay`    delays returning an export snapshot, in milliseconds.
  * Every stdin chunk is appended to `inputLog` as one JSON line.
  */
 export function writeFakeDoubaoTui(dir: string, opts: {
@@ -59,9 +65,33 @@ const ctl = name => path.join(CTL, name);
 const has = name => fs.existsSync(ctl(name));
 const read = name => { try { return fs.readFileSync(ctl(name), 'utf8').trim(); } catch { return ''; } };
 const appendJson = row => { if (!has('no-trajectory')) fs.appendFileSync(TRAJECTORY, JSON.stringify(row) + '\\n'); };
+const EXPORT = ctl('export.json');
+if (process.argv.includes('--hold-export-pipes')) { setInterval(() => {}, 100); return; }
+if (process.argv.includes('--export')) {
+  const stdin = fs.fstatSync(0);
+  if (!process.stdin.isTTY && !stdin.isFIFO() && !stdin.isFile()) {
+    process.stderr.write('stdin must be a terminal, pipe or regular file\\n');
+    process.exit(2);
+  }
+  fs.appendFileSync(ctl('exports.log'), 'export\\n');
+  fs.writeFileSync(ctl('export-process.pid'), String(process.pid));
+  if (has('export-hang')) { process.on('SIGTERM', () => {}); setInterval(() => {}, 100); return; }
+  if (has('export-held-pipes')) {
+    const child = require('node:child_process').spawn(process.execPath, [__filename, '--hold-export-pipes'], { stdio: ['ignore', 1, 2] });
+    fs.writeFileSync(ctl('export-child.pid'), String(child.pid));
+    process.stdout.write('[]'); process.exit(0);
+  }
+  if (has('export-error')) process.exit(2);
+  const snapshot = has('export-invalid') ? '{' : (has('export.json') ? fs.readFileSync(EXPORT, 'utf8') : '[]');
+  setTimeout(() => { process.stdout.write(snapshot); process.exit(0); }, Number(read('export-delay')) || 0);
+  return;
+}
+const exported = has('export.json') ? JSON.parse(fs.readFileSync(EXPORT, 'utf8')) : [];
 
 let composer = '';
 let pasted = 0;
+let pendingPaste = false;
+let pasteGeneration = 0;
 let turn = null;            // { n, startedAt, midDone }
 let background = null;      // { startedAt }
 let turnCount = 0;
@@ -116,11 +146,14 @@ function pump() {
   if (turn || background || queue.length === 0) return;
   const prompt = queue.shift();
   const n = ++turnCount;
-  turn = { n, startedAt: Date.now(), midDone: false };
+  turn = { n, startedAt: Date.now(), midDone: false, prompt, exportIndex: exported.length };
   setTimeout(() => {
     if (!turn || turn.n !== n) return;
     const section = () => fs.appendFileSync(ASSIGNMENT, '## [' + new Date().toISOString() + '] 需求\\n' + prompt + '\\n\\n');
     if (has('row-first')) setTimeout(section, Number(read('row-first')) || 3000); else section();
+    exported.push({ query: prompt, response: '' });
+    fs.writeFileSync(EXPORT, JSON.stringify(exported));
+    if (has('export-only')) return;
     if (has('row-after')) setTimeout(() => appendJson({ role: 'user', content: prompt }), Number(read('row-after')) || 400);
     else appendJson({ role: 'user', content: prompt });
     appendJson({ role: 'assistant', content: '', tool_calls: [{ id: 'call-' + n, function: { name: 'Read', arguments: '{}' } }] });
@@ -129,10 +162,11 @@ function pump() {
 }
 
 function submit() {
-  if (!composer) return;
+  if (!composer || pendingPaste) return;
   if (has('drop-enter')) return;
   const text = composer;
   composer = '';
+  pasted = 0;
   if (has('background-busy') && !turn && !background) background = { startedAt: Date.now() };
   queue.push(text);
   pump();
@@ -157,8 +191,18 @@ process.stdin.on('data', chunk => {
       pending = pending.slice(end + 6);
       inPaste = false;
       const text = pasteBuf.replace(/\\r\\n?/g, '\\n');
-      if (text.split('\\n').length >= 4) pasted++;
-      composer += text;
+      const generation = ++pasteGeneration;
+      pendingPaste = true;
+      const readyAt = Date.now() + (Number(read('paste-delay')) || 0);
+      const finishPaste = () => {
+        if (generation !== pasteGeneration) return;
+        if (has('paste-hold') || Date.now() < readyAt) { setTimeout(finishPaste, 50); return; }
+        pendingPaste = false;
+        if (text.split('\\n').length >= 4) pasted++;
+        composer += text;
+        render();
+      };
+      setTimeout(finishPaste, 0);
       pasteBuf = '';
       continue;
     }
@@ -172,8 +216,10 @@ process.stdin.on('data', chunk => {
     }
     const ch = pending[0];
     pending = pending.slice(1);
-    if (ch === '\\r' || ch === '\\n') submit();
+    if (ch === '\\r' || ch === '\\x13') submit();
+    else if (ch === '\\n') composer += '\\n';
     else if (ch === '\\x7f') composer = composer.slice(0, -1);
+    else if (ch === '\\x15') { composer = ''; pasted = 0; pendingPaste = false; pasteGeneration++; }
     else if (ch === '\\x03') process.exit(0);
     else if (ch >= ' ') composer += ch;
   }
@@ -194,9 +240,15 @@ setInterval(() => {
       appendJson({ role: 'assistant', content: read('midfinal-' + n) || 'Still working on it.' });
     }
     if (has('finish-' + n)) {
-      appendJson({ role: 'tool', tool_call_id: 'call-' + n, content: 'ok' });
       const answer = read('finish-' + n) || ('ANSWER_' + n);
-      appendJson({ role: 'assistant', content: answer });
+      if (!has('export-only')) {
+        appendJson({ role: 'tool', tool_call_id: 'call-' + n, content: 'ok' });
+        appendJson({ role: 'assistant', content: answer });
+      }
+      if (exported[turn.exportIndex]) {
+        exported[turn.exportIndex].response = answer;
+        fs.writeFileSync(EXPORT, JSON.stringify(exported));
+      }
       transcript.push(answer);
       turn = null;
       setTimeout(pump, 200);

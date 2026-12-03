@@ -4,8 +4,10 @@
  *
  * When a bot sets `sandboxWithholdBotSecret`, its file sandbox cannot read
  * `<BOT_HOME>/send-cred.json`, so these commands cannot call Lark themselves.
- * Instead they drop one structured request into the session outbox; the host
- * watcher re-runs the command with real credentials, forces this session's id,
+ * `protectedResults` also selects this host reader even when credentials remain
+ * readable: exact human read authority is revalidated on the host, while its
+ * read-only protected index is the fail-closed direct fallback. The sandbox drops
+ * one structured request into the session outbox; the host watcher re-runs the command with real credentials, forces this session's id,
  * and (for `quoted`) refuses a message outside this session's chat. The request
  * reuses the remote-runner session-tool contract, so the host never executes
  * sandbox-supplied argv.
@@ -154,7 +156,7 @@ export function materializeRelayedAttachments(
       if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
       const item = raw as Record<string, unknown>;
       const match = typeof item.path === 'string' ? byPlaceholder.get(item.path) : undefined;
-      if (!match) continue;
+      if (!match || !('dataBase64' in match.att)) continue;
       const safe = basename(String(match.att.name ?? '')).replace(/^\.+/, '').slice(0, 200) || 'attachment';
       const path = join(dir, `${match.index}-${safe}`);
       const fd = openSync(path, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600);

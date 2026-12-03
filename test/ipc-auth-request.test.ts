@@ -20,6 +20,7 @@ import * as larkCliAuth from '../src/services/lark-cli-auth.js';
 import { __resetUnattendedNoticesForTest } from '../src/core/capability-authorization.js';
 import { sessionAuthRequests } from '../src/core/session-auth-requests.js';
 import { __resetProviderAuthForTest } from '../src/core/provider-auth-request.js';
+import { __resetPersonDirectoryForTest } from '../src/services/person-directory.js';
 import { __setPlatformCredentialDepsForTest } from '../src/core/platform-credential-source.js';
 import { __resetPlatformAuthorizationRequestForTest } from '../src/core/platform-authorization-request.js';
 import type { CredentialGrantRequest, CredentialGrantResult } from '../src/platform/credential-grant-client.js';
@@ -38,6 +39,7 @@ let ipc: IpcServerHandle;
 let session: any;
 
 beforeEach(async () => {
+  __resetPersonDirectoryForTest();
   session = {
     session: { sessionId: 'auth-session', status: 'active', backendType: 'pty' },
     // A 1:1 chat with the requester: the only place auth request hands the
@@ -858,7 +860,7 @@ describe('provider authorization asked for by the bytedcli wrapper', () => {
     const body = await response.json() as Record<string, unknown>;
     expect(body).toMatchObject({ ok: true, provider: 'meego', status: 'delivered', delivery: 'dm' });
     expect(JSON.stringify(body)).not.toContain(MEEGO_URL);
-    expect(meegoAuth.requestMeegoLogin).toHaveBeenCalledExactlyOnceWith('ou_sender', undefined);
+    expect(meegoAuth.requestMeegoLogin).toHaveBeenCalledExactlyOnceWith('ou_sender', undefined, 'cli_test');
     expect(dm).toHaveBeenCalledTimes(1);
     expect(dm.mock.calls[0].slice(0, 2)).toEqual(['cli_test', 'ou_sender']);
     expect(dm.mock.calls[0][2]).toContain(MEEGO_URL);
@@ -1364,7 +1366,8 @@ describe('provider authorization asked for by the bytedcli wrapper', () => {
       const body = await (await ask({ provider: 'bytedcli' })).json();
       expect(body).toMatchObject({ ok: true, status: 'delivered', delivery: 'ephemeral' });
       expect(JSON.stringify(body)).not.toMatch(/https?:/);
-      expect(ephemeral).toHaveBeenCalledExactlyOnceWith('cli_test', 'oc_test', 'ou_sender', expect.stringContaining(PAGE));
+      expect(ephemeral).toHaveBeenCalledOnce();
+      expect(ephemeral.mock.calls[0].slice(0,4)).toEqual(['cli_test', 'oc_test', 'ou_sender', expect.stringContaining(PAGE)]);
     });
 
     it.each([undefined, 'platform'])('credentialSource %s: an old platform that will not issue for the person is final: refused, no device login, no request', async source => {
@@ -1595,7 +1598,7 @@ esac
         // A subsequent real Meego request still privately delivers its own link.
         expect(await (await ask({ unattended: true, provider: 'meego' })).json())
           .toMatchObject({ ok: true, status: 'delivered' });
-        expect(meegoAuth.requestMeegoLogin).toHaveBeenCalledExactlyOnceWith('ou_sender', undefined);
+        expect(meegoAuth.requestMeegoLogin).toHaveBeenCalledExactlyOnceWith('ou_sender', undefined, 'cli_test');
         expect(platformRequest).toHaveBeenCalledTimes(1);
         expect(dm).toHaveBeenCalledTimes(1);
         expect(dm.mock.calls[0][2]).toContain(MEEGO_URL);
@@ -1734,7 +1737,7 @@ esac
   it('passes the Meego tenant through, and only a tenant bytedcli knows', async () => {
     vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
     expect((await ask({ tenant: 'dcar' })).status).toBe(200);
-    expect(meegoAuth.requestMeegoLogin).toHaveBeenCalledExactlyOnceWith('ou_sender', 'dcar');
+    expect(meegoAuth.requestMeegoLogin).toHaveBeenCalledExactlyOnceWith('ou_sender', 'dcar', 'cli_test');
     expect((await ask({ tenant: 'other' })).status).toBe(400);
     expect((await ask({ provider: 'bytedcli', tenant: 'dcar' })).status).toBe(400);
     expect(meegoAuth.requestMeegoLogin).toHaveBeenCalledTimes(1);
