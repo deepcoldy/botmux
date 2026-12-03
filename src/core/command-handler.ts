@@ -1939,14 +1939,20 @@ function replyTransferInProgress(send: GuardReply, loc: Locale): Promise<unknown
 }
 
 /** 「恢复会话」结果 → 回复文案；`/adopt <id>` 与 `/resume` 共用，失败口径与卡片按钮一致。 */
-function resumeResultMessage(result: Awaited<ReturnType<typeof resumeSession>>, loc: Locale): string {
+function resumeResultMessage(
+  result: Awaited<ReturnType<typeof resumeSession>>,
+  loc: Locale,
+  useBotNoticePolicy = false,
+): string | undefined {
   if (result.ok) {
     const cliName = sessionCliDisplayName(result.ds);
     const resultLoc = localeForBot(result.ds.larkAppId);
+    const botCfg = getBot(result.ds.larkAppId)?.config;
     return resumeSuccessMessage(
       result, cliName, resultLoc, dshRuntimeForSession(result.ds),
-      resumeProbeEnvForSession(result.ds, getBot(result.ds.larkAppId)?.config),
+      resumeProbeEnvForSession(result.ds, botCfg),
       getSessionWorkingDir(result.ds),
+      useBotNoticePolicy && botCfg?.suppressResumeSuccessNotice === true,
     );
   }
   switch (result.error) {
@@ -6150,7 +6156,8 @@ export async function handleCommand(
             return;
           }
           const result = await resumeSession(session.sessionId, activeSessions);
-          await sessionReply(rootId, resumeResultMessage(result, loc));
+          const notice = resumeResultMessage(result, loc, true);
+          if (notice) await sessionReply(rootId, notice);
         };
         if (larkAppId) await runDetachedBotTurnAdmission(larkAppId, runResume);
         else await runResume();
@@ -6211,7 +6218,8 @@ export async function handleCommand(
             }
 
             const result = await resumeSession(managedTarget.sessionId, activeSessions);
-            await sessionReply(rootId, resumeResultMessage(result, loc));
+            const notice = resumeResultMessage(result, loc, true);
+            if (notice) await sessionReply(rootId, notice);
             break;
           }
         }
