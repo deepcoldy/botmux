@@ -1585,6 +1585,8 @@ export function extractTurnStartText(ev: TranscriptEvent | null | undefined): st
 
 export interface DrainResult {
   events: TranscriptEvent[];
+  /** Actual byte origin and file identity for a live cross-poll ordering proof. */
+  appendStream?: { start: number; fileIdentity: string };
   /** Byte offset to pass back on the next drain. */
   newOffset: number;
   /** Trailing partial line (no newline yet) — kept so the next drain can
@@ -1608,10 +1610,16 @@ export interface DrainResult {
 export function drainTranscript(
   path: string,
   fromOffset: number,
+  trackFileIdentity = false,
 ): DrainResult {
   // Truncated/rotated (size < fromOffset) re-reads from the top.
-  const step = beginJsonlDrain(path, fromOffset);
-  if (step.kind !== 'read') return { events: [], newOffset: step.newOffset, pendingTail: '' };
+  const step = beginJsonlDrain(path, fromOffset, { trackFileIdentity });
+  if (step.kind === 'skip') return { events: [], newOffset: step.newOffset, pendingTail: '' };
+  const { start, fileIdentity } = step.window;
+  const appendStream = fileIdentity ? { start, fileIdentity } : undefined;
+  if (step.kind === 'idle') {
+    return { events: [], newOffset: step.newOffset, pendingTail: '', ...(appendStream ? { appendStream } : {}) };
+  }
   // Anything after the last '\n' is a partial line we shouldn't commit yet:
   // it stays out of `newOffset` so the next drain re-reads it.
   const { completeText, pendingTail, newOffset } = step.window;
@@ -1628,7 +1636,7 @@ export function drainTranscript(
       // line, so this means a debug/non-JSON line snuck in; not our concern.
     }
   }
-  return { events, newOffset, pendingTail };
+  return { events, newOffset, pendingTail, ...(appendStream ? { appendStream } : {}) };
 }
 
 /**

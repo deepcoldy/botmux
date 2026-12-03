@@ -720,6 +720,104 @@ function matchesRecentUnobservedLineage(
   return true;
 }
 
+/** Identity and byte range of a primary live Claude transcript read for a
+ * managed API-only HTTP session. Replays do not supply this scope. */
+export interface ManagedHttpClaudeTranscriptRead {
+  nativeSessionId: string;
+  generation: number;
+  fileIdentity: string;
+  start: number;
+  end: number;
+}
+
+const MANAGED_HTTP_APPEND_MAX_EVENTS = 128;
+const MANAGED_HTTP_APPEND_MAX_BYTES = 512 * 1024;
+
+interface ManagedHttpAppendWindow {
+  path: string;
+  read: ManagedHttpClaudeTranscriptRead;
+  mark: BridgePendingTurn;
+  final: TranscriptEvent;
+  deadlineMs: number;
+  nextOffset: number;
+  events: TranscriptEvent[];
+}
+
+function isManagedHttpTurnBoundary(event: TranscriptEvent): boolean {
+  return event.isSidechain !== true
+    && (hasTranscriptRole(event, 'assistant')
+      || hasTranscriptRole(event, 'user')
+      || event.attachment?.type === 'queued_command'
+      || isClaudeTurnTerminalEvent(event)
+      || event.type === 'queue-operation'
+      || event.subtype === 'compact_boundary');
+}
+
+/** Follow native parent UUIDs through attachment records. A missing UUID can
+ * still arrive in a subsequent read. A different root or cycle cannot. */
+function managedHttpAttachmentChain(
+  from: TranscriptEvent,
+  to: TranscriptEvent,
+  nativeSessionId: string,
+  byUuid: ReadonlyMap<string, TranscriptEvent>,
+): TranscriptEvent[] | 'incomplete' | 'unrelated' {
+  const chain: TranscriptEvent[] = [from];
+  const visited = new Set([from.uuid]);
+  let parent = from.parentUuid;
+  while (typeof parent === 'string' && parent.length > 0) {
+    const event = byUuid.get(parent);
+    if (!event) return 'incomplete';
+    if (event === to) return chain.reverse();
+    if (visited.has(parent)
+      || event.sessionId !== nativeSessionId
+      || event.isSidechain === true
+      || event.type !== 'attachment'
+      || event.attachment?.type === 'queued_command') return 'unrelated';
+    visited.add(parent);
+    chain.push(event);
+    parent = event.parentUuid;
+  }
+  return 'unrelated';
+}
+
+/** Repair just the proved native chain. Preserve the positions of all other
+ * records. undefined means wait for another read, or expiry of the window. */
+function orderManagedHttpAppend(
+  { events, final, read }: ManagedHttpAppendWindow,
+  matchesUser: (event: TranscriptEvent) => boolean,
+  seen: ReadonlySet<string>,
+): TranscriptEvent[] | undefined {
+  const byUuid = new Map<string, TranscriptEvent>();
+  let user: TranscriptEvent | undefined;
+  let duration: TranscriptEvent | undefined;
+  for (const event of events) {
+    if (event.uuid) {
+      if (byUuid.has(event.uuid)) return events;
+      byUuid.set(event.uuid, event);
+    }
+    if (event === final || !isManagedHttpTurnBoundary(event)) continue;
+    if (!event.uuid || seen.has(event.uuid) || event.sessionId !== read.nativeSessionId) return events;
+    if (!user && isMeaningfulUserEvent(event) && !isScheduledTurnStartEvent(event)
+      && (!event.origin || event.origin.kind === 'human') && matchesUser(event)) {
+      user = event;
+    } else if (!duration && isClaudeTurnDurationEvent(event)) {
+      duration = event;
+    } else {
+      return events;
+    }
+  }
+  if (!user || !duration) return undefined;
+  const beforeFinal = managedHttpAttachmentChain(final, user, read.nativeSessionId, byUuid);
+  const afterFinal = managedHttpAttachmentChain(duration, final, read.nativeSessionId, byUuid);
+  if (beforeFinal === 'unrelated' || afterFinal === 'unrelated') return events;
+  if (beforeFinal === 'incomplete' || afterFinal === 'incomplete') return undefined;
+  const ordered = [user, ...beforeFinal, ...afterFinal];
+  if (ordered.some(event => !event.uuid || seen.has(event.uuid))) return events;
+  const chain = new Set(ordered);
+  let next = 0;
+  return events.map(event => chain.has(event) ? ordered[next++]! : event);
+}
+
 export class BridgeTurnQueue {
   constructor(
     private readonly onLocalTurnStarted?: (turn: BridgePendingTurn) => void,
@@ -737,6 +835,7 @@ export class BridgeTurnQueue {
     private readonly onEventsRead?: (events: readonly TranscriptEvent[], sourceJsonlPath: string) => void,
   ) {}
   private seen = new Set<string>();
+  private managedHttpAppendWindow: ManagedHttpAppendWindow | undefined;
   /** Mirror of Claude's type-ahead queue, in order, from the queue-operation
    *  records read so far. `dequeue` records carry no content, so only the order
    *  says which input left. A mirror that started mid-queue can release a mark
@@ -1005,6 +1104,7 @@ export class BridgeTurnQueue {
    *  next session's first-turn protection. The baseline probe then re-proves
    *  `seen` from the new file. */
   resetDurationMarkerVerdicts(): void {
+    this.managedHttpAppendWindow = undefined;
     this.durationMarkerSeen = false;
     this.durationMarkerWaitExpired = false;
     this.recentUnobservedTurn = null;
@@ -1253,6 +1353,7 @@ export class BridgeTurnQueue {
    *  reliably attribute future events (e.g. baseline raced with a turn
    *  already in flight) and wants to clear the slate. */
   clearPending(): BridgePendingTurn[] {
+    this.managedHttpAppendWindow = undefined;
     this.lastLocalTurnId = undefined;
     this.pendingBackgroundWake = undefined;
     this.recentUnobservedTurn = null;
@@ -1348,6 +1449,62 @@ export class BridgeTurnQueue {
     return dropped;
   }
 
+  private orderManagedHttpRead(
+    events: TranscriptEvent[],
+    path: string,
+    read: ManagedHttpClaudeTranscriptRead,
+  ): { events: TranscriptEvent[]; unprovedFor?: BridgePendingTurn } {
+    let window = this.managedHttpAppendWindow;
+    if (window && (window.path !== path
+      || window.read.generation !== read.generation
+      || window.read.nativeSessionId !== read.nativeSessionId
+      || window.read.fileIdentity !== read.fileIdentity
+      || window.nextOffset !== read.start)) {
+      this.managedHttpAppendWindow = window = undefined;
+    }
+    if (!window && !events.length) return { events };
+    const pending = this.queue.filter(turn => !turn.started);
+    const mark = pending.length === 1 ? pending[0] : undefined;
+    const canOrder = mark?.turnId.startsWith('trg_') && mark.contentFingerprint && mark.contentNormalized
+      && !this.collecting && !this.pendingBackgroundWake && !this.recentUnobservedTurn && !this.cliQueue.length;
+
+    if (!window && canOrder && mark
+      && events.length <= MANAGED_HTTP_APPEND_MAX_EVENTS && read.end - read.start <= MANAGED_HTTP_APPEND_MAX_BYTES) {
+      const final = events.find(isManagedHttpTurnBoundary);
+      if (final?.uuid && final.parentUuid && final.sessionId === read.nativeSessionId
+        && !this.seen.has(final.uuid) && hasTranscriptRole(final, 'assistant')
+        && !isSyntheticAssistantRecord(final) && final.isApiErrorMessage !== true
+        && final.message?.stop_reason === 'end_turn' && assistantHasVisibleText(final.message.content)) {
+        window = { path, read, mark, final, events: [], nextOffset: read.start, deadlineMs: Date.now() + PROVISIONAL_EXIT_WATCH_MS };
+        this.managedHttpAppendWindow = window;
+      }
+    }
+    if (!window) return { events };
+
+    // Expiry, capacity, or a changed turn owner returns the staged reads to
+    // their original consumer in producer order under the same stream scope.
+    if (canOrder && window.mark === mark && Date.now() < window.deadlineMs
+      && window.events.length + events.length <= MANAGED_HTTP_APPEND_MAX_EVENTS
+      && read.end - window.read.start <= MANAGED_HTTP_APPEND_MAX_BYTES) {
+      window.events.push(...events);
+      window.nextOffset = read.end;
+      const ordered = orderManagedHttpAppend(window, event => {
+        const evaluations = evaluateMarksAgainstTranscript(
+          this.attributionMatchTurns(pending),
+          normaliseTranscriptFingerprintCandidates(extractTurnStartText(event)),
+        );
+        const head = evaluations[0]!;
+        return head.match.legacyExactContentMatch && head.match.fingerprintMatch
+          && residueAttributionConflictTurns(evaluations, head).length === 0;
+      }, this.seen);
+      if (!ordered) return { events: [] };
+      this.managedHttpAppendWindow = undefined;
+      return { events: ordered, ...(ordered === window.events ? { unprovedFor: window.mark } : {}) };
+    }
+    this.managedHttpAppendWindow = undefined;
+    return { events: window.events.concat(events), unprovedFor: window.mark };
+  }
+
   /** Process newly-appended events. Idempotent on uuid: events with seen
    *  uuids are skipped, so callers can safely replay.
    *
@@ -1378,9 +1535,17 @@ export class BridgeTurnQueue {
      *  non-terminal Monitor wake before the first visible text block (and for
      *  text-less Monitor wakes closed by `system/turn_duration`). */
     pendingWakeObserver?: PendingWakeCotObserver,
-  ): void {
+    managedHttpRead?: ManagedHttpClaudeTranscriptRead,
+  ): TranscriptEvent[] {
     if (sourceJsonlPath && events.length > 0) this.onEventsRead?.(events, sourceJsonlPath);
+    let unprovedFor: BridgePendingTurn | undefined;
+    if (sourceJsonlPath && managedHttpRead) {
+      ({ events, unprovedFor } = this.orderManagedHttpRead(events, sourceJsonlPath, managedHttpRead));
+    } else if (this.managedHttpAppendWindow?.path === sourceJsonlPath) {
+      this.managedHttpAppendWindow = undefined;
+    }
     let batchMadeUuidProgress = false;
+    let unattributedDurations: Set<TranscriptEvent> | undefined;
     for (const ev of events) {
       if (ev.type === 'queue-operation') {
         this.observeCliQueueOperation(ev);
@@ -1423,6 +1588,15 @@ export class BridgeTurnQueue {
       if (!uuid || this.seen.has(uuid)) continue;
       this.seen.add(uuid);
       batchMadeUuidProgress = true;
+      // An exact user alone does not make a duration staged with an unproved
+      // orphan final its terminal boundary. Keep the raw observation and the
+      // writer's marker capability, but leave the managed turn open.
+      if (unprovedFor && this.collecting === unprovedFor && !unprovedFor.assistantUuids.length
+        && isClaudeTurnDurationEvent(ev)) {
+        this.durationMarkerSeen = true;
+        (unattributedDurations ??= new Set()).add(ev);
+        continue;
+      }
       if ((ev as any).isSidechain === true) {
         if (this.collecting && !this.collecting.terminalObserved && !this.collecting.closedByDurationMarker) {
           const live = this.liveStates.get(this.collecting);
@@ -2013,6 +2187,7 @@ export class BridgeTurnQueue {
         }
       }
     }
+    return unattributedDurations ? events.filter(event => !unattributedDurations!.has(event)) : events;
   }
 
   /** Pair CronCreate tool_result acks with their earlier tool_use calls and

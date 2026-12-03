@@ -12,7 +12,7 @@
  *   - drainEmittable holds back started turns that have no assistant text
  *     yet (e.g. Claude is still in tool-use mid-turn)
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { BridgeTurnQueue, CLI_QUEUE_HOLD_MAX_MS, isHeldInCliQueue, isHeldPendingMark, makeFingerprint, isTruncatedMatch, normaliseForFingerprint, takeAbsorbedReplyCandidates, type BridgePendingTurn } from '../src/services/bridge-turn-queue.js';
 import { shouldSuppressBridgeEmit, type BridgeSendMarker } from '../src/services/bridge-fallback-gate.js';
@@ -4270,8 +4270,17 @@ describe('BridgeTurnQueue open-turn evidence, interrupts, and Scenario 3 unobser
     timestamp: new Date().toISOString(),
   });
 
-  it.each(['append order', 'ancestor order'] as const)('attributes the exact HTTP final in %s', order => {
-    const q = new BridgeTurnQueue();
+  it.each([
+    'append order', 'ancestor order', 'unscoped replay', 'unrelated final', 'unrelated duration',
+    'different native session', 'plugin user', 'different path', 'different generation', 'different inode',
+    'cursor reset', 'expired window',
+  ] as const)('attributes a managed HTTP final only with exact native proof in %s', scenario => {
+    const rawReads: string[] = [];
+    const finalOwners: string[] = [];
+    const durationOwners: string[] = [];
+    const q = new BridgeTurnQueue(undefined, undefined, undefined, events => {
+      rawReads.push(...events.map(event => event.uuid!));
+    });
     const turnId = 'trg_exact_http';
     const sessionId = '8a67fd00-3528-41d6-a316-2bf960c489ad';
     const path = `/t/${sessionId}.jsonl`;
@@ -4282,35 +4291,75 @@ describe('BridgeTurnQueue open-turn evidence, interrupts, and Scenario 3 unobser
       type: 'attachment', attachment: { type: 'hook_success' }, uuid, parentUuid, sessionId, timestamp: at(offset),
     });
     const ready: BridgePendingTurn[] = [];
-    const poll = (events: TranscriptEvent[]) => {
-      q.ingest(events, path);
+    const rawOrder: string[] = [];
+    let offset = 0;
+    const poll = (events: TranscriptEvent[], switchSource = false) => {
+      rawOrder.push(...events.map(event => event.uuid!));
+      const start = switchSource && scenario === 'cursor reset' ? 0 : offset;
+      offset = start + events.length * 128;
+      q.ingest(
+        events,
+        switchSource && scenario === 'different path' ? `/other/${sessionId}.jsonl` : path,
+        (event, turn) => { if (event.uuid === 'final') finalOwners.push(turn.turnId); },
+        (event, turn) => { if (event.uuid === 'duration') durationOwners.push(turn.turnId); },
+        undefined,
+        scenario !== 'unscoped replay' ? {
+          nativeSessionId: sessionId,
+          generation: switchSource && scenario === 'different generation' ? 2 : 1,
+          fileIdentity: switchSource && scenario === 'different inode' ? '3:7' : '3:5',
+          start, end: offset,
+        } : undefined,
+      );
       ready.push(...q.drainEmittable({ explicitTerminalOnly: true }));
     };
 
-    const start = mkUser('user', prompt, { sessionId, timestamp: at(0) });
-    const firstAttachment = attachment('first-attachment', 'user', -1);
+    const start = mkUser('user', prompt, {
+      sessionId, timestamp: at(0), ...(scenario === 'plugin user' ? { origin: { kind: 'plugin' } } : {}),
+    });
+    const firstAttachment = attachment('first-attachment', scenario === 'unrelated final' ? 'final' : 'user', -1);
     const lastAttachment = attachment('last-attachment', 'first-attachment', 1490);
+    if (scenario === 'different native session') lastAttachment.sessionId = 'another-session';
     const final = mkAssistant('final', 'last-attachment', [{ type: 'text', text: 'Exact reply.' }], 'end_turn', {
       sessionId, timestamp: at(1700),
     });
-    const afterFinal = attachment('after-final', 'final', 1780);
+    const afterFinal = attachment('after-final', scenario === 'unrelated duration' ? 'user' : 'final', 1780);
     const duration = { ...mkDuration('duration', 'after-final'), sessionId, timestamp: at(1790) };
     q.mark(turnId, makeFingerprint(prompt), startedAt, normaliseForFingerprint(prompt));
-    if (order === 'append order') {
-      // Preserve producer append order, including a duration before a missing ancestor.
-      poll([final]);
-      poll([start, afterFinal, duration, firstAttachment]);
-      poll([lastAttachment]);
-    } else {
+    if (scenario === 'ancestor order') {
       poll([start, firstAttachment]);
       poll([lastAttachment]);
       poll([final, afterFinal, duration]);
+    } else {
+      // Preserve producer append order, including a duration before a missing ancestor.
+      poll([final]);
+      poll([start, afterFinal, duration, firstAttachment], true);
+      if (scenario === 'append order') {
+        expect(ready).toEqual([]);
+        expect(finalOwners).toEqual([]);
+        expect(durationOwners).toEqual([]);
+      }
+      if (scenario === 'expired window') {
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(startedAt + 3_000);
+        try { poll([]); } finally { clock.mockRestore(); }
+      }
+      poll([lastAttachment], true);
     }
 
-    expect(ready.map(turn => ({
-      turnId: turn.turnId, local: turn.isLocal === true, exact: turn.exactContentMatch === true,
-      assistants: turn.assistantUuids, terminal: turn.terminalObserved,
-    }))).toEqual([{ turnId, local: false, exact: true, assistants: ['final'], terminal: true }]);
+    expect(rawReads).toEqual(rawOrder);
+    if (scenario === 'append order' || scenario === 'ancestor order') {
+      expect(ready.map(turn => ({
+        turnId: turn.turnId, local: turn.isLocal === true, exact: turn.exactContentMatch === true,
+        assistants: turn.assistantUuids, terminal: turn.terminalObserved,
+      }))).toEqual([{ turnId, local: false, exact: true, assistants: ['final'], terminal: true }]);
+      expect(finalOwners).toEqual([turnId]);
+      expect(durationOwners).toEqual([turnId]);
+    } else if (['different path', 'different generation', 'different inode', 'cursor reset'].includes(scenario)) {
+      expect(finalOwners).toEqual([]);
+    } else {
+      expect(finalOwners).toEqual(['local-headless-final']);
+      expect(ready.find(turn => turn.turnId === turnId)?.assistantUuids ?? []).toEqual([]);
+      if (scenario !== 'unscoped replay') expect(durationOwners).not.toContain(turnId);
+    }
   });
 
   it('tracks api-request, unmatched tool_use (including <synthetic>), tool_result, attachment, progress, and sidechain activity', () => {
