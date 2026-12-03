@@ -1,3 +1,5 @@
+import { MessageWithdrawnError } from '../src/im/lark/client.js';
+import { readHistoricalSink } from '../src/core/turn-reply-card.js';
 import { sameExecution } from '../src/services/session-contract.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -31,9 +33,12 @@ function receipt(sent: WorkerFinalOutput): OutputHandoffReceipt { return { type:
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); for (const db of dbs.splice(0)) try { db.close(); } catch {} for (const dir of directories.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
 function deliveryScope(scope: Record<string, any>) {
-  Object.assign(scope, { INTERNAL_BRIDGE_FINAL_REJECTION, REUSED_IM_FINAL_RECEIPT, isInternalBridgeFinal });
+  Object.assign(scope, { MessageWithdrawnError, INTERNAL_BRIDGE_FINAL_REJECTION, REUSED_IM_FINAL_RECEIPT, isInternalBridgeFinal });
   scope.TurnSendLedger ??= TurnSendLedger;
   scope.outputSnapshot ??= outputSnapshot;
+  scope.finalOutputPersistAck ??= loadWorkerPoolFunction('finalOutputPersistAck', scope);
+  scope.readHistoricalSink ??= readHistoricalSink;
+  scope.logger ??= { warn: vi.fn() };
   scope.requiredReplyDisplayDecision = loadWorkerPoolFunction('requiredReplyDisplayDecision', scope);
   scope.managedAuxUiSuppressed ??= () => false;
   scope.settleTurnReplyCardTerminal ??= vi.fn(async () => {});
@@ -44,6 +49,8 @@ function deliveryScope(scope: Record<string, any>) {
 }
 
 function currentDisplayScope(scope: Record<string, any>) {
+  scope.readHistoricalSink ??= readHistoricalSink;
+  scope.logger ??= { warn: vi.fn() };
   scope.requiredReplyDisplayDecision ??= loadWorkerPoolFunction('requiredReplyDisplayDecision', scope);
   scope.replyCardModeFor ??= () => 'unified';
   scope.retireReplyCardDisplay ??= vi.fn(async () => true);
@@ -76,6 +83,45 @@ describe('journal app identity', () => {
       expect(() => new WorkerOutputJournal(dir, bad, output.sessionId!)).toThrow('invalid_output_journal_identity');
       expect(() => FinalOutputHandoffStore.path(dir, bad)).toThrow('invalid_handoff_app');
     }
+  });
+});
+
+describe('WorkerOutputJournal.readPending concurrent record removal', () => {
+  // CI run 46771059920 test (1/3) failed on worker-doubao-export: the handoff
+  // ACK path unlinks a journal record between readdir and read, so the
+  // enumeration must skip the vanished (ENOENT) record instead of failing.
+  it('skips a record that vanishes between listing and reading (ENOENT)', () => {
+    const dir = directory();
+    const journal = new WorkerOutputJournal(dir, app, output.sessionId!);
+    const first = outputSnapshot(app, { ...output, turnId: 'om_turn_first', lastUuid: 'uuid-first', content: 'first answer' });
+    const second = outputSnapshot(app, { ...output, turnId: 'om_turn_second', lastUuid: 'uuid-second', content: 'second answer' });
+    journal.save(first);
+    journal.save(second);
+    const vanishedPath = join(journal.directory, `${first.id}.json`);
+    const originalRead = (WorkerOutputJournal.prototype as any).read as (path: string) => unknown;
+    vi.spyOn(journal as any, 'read').mockImplementation(function (this: WorkerOutputJournal, path: string) {
+      if (path === vanishedPath) {
+        const error = new Error(`ENOENT: no such file or directory, open '${path}'`) as NodeJS.ErrnoException;
+        error.code = 'ENOENT';
+        throw error;
+      }
+      return originalRead.call(this, path);
+    });
+    const pending = journal.readPending();
+    expect(pending).toHaveLength(1);
+    expect(pending[0].output.content).toBe('second answer');
+  });
+
+  it('still propagates non-ENOENT read failures', () => {
+    const dir = directory();
+    const journal = new WorkerOutputJournal(dir, app, output.sessionId!);
+    journal.save(outputSnapshot(app, output));
+    vi.spyOn(journal as any, 'read').mockImplementation(() => {
+      const error = new Error('unsafe_output_journal_record') as NodeJS.ErrnoException;
+      error.code = 'EACCES';
+      throw error;
+    });
+    expect(() => journal.readPending()).toThrow('unsafe_output_journal_record');
   });
 });
 
@@ -659,7 +705,7 @@ describe('native and generic settlement contracts', () => {
     const retireReplyCardDisplay = vi.fn();
     const settleTurnReplyCardTerminal = vi.fn();
     const scope = {
-      TurnSendLedger, config: { session: { dataDir: dir } }, INTERNAL_BRIDGE_FINAL_REJECTION,
+      TurnSendLedger, readHistoricalSink, logger: { warn: vi.fn() }, config: { session: { dataDir: dir } }, INTERNAL_BRIDGE_FINAL_REJECTION,
       finalizeCotMessage, retireReplyCardDisplay, settleTurnReplyCardTerminal,
       tr: () => 'pending', localeForBot: () => 'en',
       requiredReplyCotHoldKey: (turnId: string, attempt?: number) => `${turnId}:${attempt}`,
@@ -756,7 +802,7 @@ describe('native and generic settlement contracts', () => {
       (ds: unknown, msg: WorkerFinalOutput, tag: string, control: OutputDeliveryControl, target: unknown) => Promise<OutputReceipt | undefined>
     >(
       'deliverFinalOutputWithOutputControl', {
-        TurnSendLedger, OutputDeliveryTerminalError, config: { session: { dataDir: dir } },
+        MessageWithdrawnError, TurnSendLedger, OutputDeliveryTerminalError, config: { session: { dataDir: dir } },
         isInternalBridgeFinal, INTERNAL_BRIDGE_FINAL_REJECTION, REUSED_IM_FINAL_RECEIPT,
         deliverFinalOutput: send, bridgeFinalOutputUuid: () => 'bridge_uuid',
         beginFinalOutputDelivery: () => () => {}, sessionPromptInjection: () => 'default',
@@ -840,7 +886,7 @@ describe('native and generic settlement contracts', () => {
       });
       const helper = loadWorkerPoolFunction<(ds: any, msg: WorkerFinalOutput, t: string, control: any, target: unknown) => Promise<any>>(
         'deliverFinalOutputWithOutputControl', {
-          TurnSendLedger, OutputDeliveryTerminalError, config: { session: { dataDir: dir } }, deliverFinalOutput,
+          MessageWithdrawnError, TurnSendLedger, OutputDeliveryTerminalError, config: { session: { dataDir: dir } }, deliverFinalOutput,
           isInternalBridgeFinal, INTERNAL_BRIDGE_FINAL_REJECTION, REUSED_IM_FINAL_RECEIPT,
           bridgeFinalOutputUuid: () => 'stable_original_delivery', beginFinalOutputDelivery: () => () => {},
           sessionPromptInjection: () => 'default',
@@ -993,7 +1039,7 @@ describe('native and generic settlement contracts', () => {
     await ledger.execute({ larkAppId: app, sessionId: output.sessionId!, turnId: output.turnId }, 'final', 'explicit', async () => 'om_explicit', { fenced: true });
     const record = { ...outputSnapshot(app, output), sink: { kind: 'im', context: { target: { mode: 'thread', rootMessageId: 'om_root' } }, chatId: 'oc_chat', chatType: 'group' }, state: 'pending' } as OutputDeliveryRecord;
     const deliverFinalOutput = vi.fn();
-    const helper = loadWorkerPoolFunction<(ds: any, msg: WorkerFinalOutput, t: string, control: any) => Promise<any>>('deliverFinalOutputWithOutputControl', { TurnSendLedger, isInternalBridgeFinal, config: { session: { dataDir: dir } }, deliverFinalOutput, bridgeFinalOutputUuid: () => 'stable', beginFinalOutputDelivery: vi.fn() });
+    const helper = loadWorkerPoolFunction<(ds: any, msg: WorkerFinalOutput, t: string, control: any) => Promise<any>>('deliverFinalOutputWithOutputControl', { MessageWithdrawnError, TurnSendLedger, isInternalBridgeFinal, config: { session: { dataDir: dir } }, deliverFinalOutput, bridgeFinalOutputUuid: () => 'stable', beginFinalOutputDelivery: vi.fn() });
     const receipt = await helper(ds, output, 'probe', { record, owns: () => true });
     expect(receipt.messageId).toBe('om_explicit'); expect(deliverFinalOutput).not.toHaveBeenCalled();
   });

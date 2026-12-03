@@ -104,6 +104,36 @@ describe('开关', () => {
     expect(text).not.toContain('TEST_ONLY_VALUE');
   });
 
+  it('never persists a TRAE login callback, but keeps discussion about the command', () => {
+    setGroupContextSettingsResolver(() => ({ enabled: true }));
+    const secret = 'GROUP_CONTEXT_TRAE_CALLBACK_SECRET';
+    expect(ingestGroupContextEvent(APP, event({ messageId: 'om_trae_callback',
+      text: `/dashboard trae-login complete req-1 http://127.0.0.1:1234/authorize?token=${secret}`,
+    }))).toBe('skipped_sensitive');
+    expect(getGroupContextMessage(APP, CHAT, 'om_trae_callback')).toBeUndefined();
+    expect(JSON.stringify(listGroupContextMessages(APP, CHAT))).not.toContain(secret);
+
+    expect(ingestGroupContextEvent(APP, event({ messageId: 'om_trae_discussion', msgType: 'post',
+      content: JSON.stringify({ zh_cn: { title: '', content: [[
+        { tag: 'at', user_id: 'ou_bot', user_name: 'Bot' },
+        { tag: 'text', text: '请解释 /dashboard trae-login complete 命令的含义' },
+      ]] } }),
+    }))).toBe('stored');
+    expect(getGroupContextMessage(APP, CHAT, 'om_trae_discussion')?.text).toContain('/dashboard trae-login complete');
+  });
+
+  it('TRAE 登录秘密即使不是登录命令（裸回调 URL / code_block）也不进入旁听存储', () => {
+    setGroupContextSettingsResolver(() => ({ enabled: true, maxContextChars: 1000 }));
+    expect(ingestGroupContextEvent(APP, event({ messageId: 'om_trae_bare',
+      text: '登好了 http://127.0.0.1:43210/authorize?code=GROUP_BARE_SECRET&state=s',
+    }))).toBe('skipped_sensitive');
+    expect(ingestGroupContextEvent(APP, event({ messageId: 'om_trae_code', msgType: 'post',
+      content: JSON.stringify({ zh_cn: { title: '', content: [[{ tag: 'code_block', language: 'PLAIN_TEXT',
+        text: '/dashboard trae-login complete req-1 http://127.0.0.1:43210/authorize?token=GROUP_CODE_SECRET' }]] } }),
+    }))).toBe('skipped_sensitive');
+    expect(JSON.stringify(listGroupContextMessages(APP, CHAT))).not.toMatch(/GROUP_(BARE|CODE)_SECRET/);
+  });
+
   it('未注册 resolver → disabled，零写入（默认关）', () => {
     expect(ingestGroupContextEvent(APP, event())).toBe('disabled');
     expect(listGroupContextMessages(APP, CHAT).messages).toHaveLength(0);

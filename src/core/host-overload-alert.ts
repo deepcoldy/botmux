@@ -169,18 +169,24 @@ export function computeOverloadThresholds(inputs: OverloadThresholdInputs): Over
   // Enter thresholds: env wins, but only if it passes the strict predicate;
   // otherwise fall back to the (already-validated) config/default value.
   const enterLoadRatio = parseOverloadEnvFloat(env.enterLoadRatio, cfgEnterLoad, isValidEnterLoadRatio);
-  let exitLoadRatio = parseOverloadEnvFloat(env.exitLoadRatio, DEFAULT_OVERLOAD_THRESHOLDS.exitLoadRatio);
+  const explicitExitLoad = parseOverloadEnvFloat(env.exitLoadRatio, Number.NaN);
+  let exitLoadRatio = Number.isFinite(explicitExitLoad) ? explicitExitLoad : DEFAULT_OVERLOAD_THRESHOLDS.exitLoadRatio;
   const enterMemUsedFrac = parseOverloadEnvFloat(env.enterMemUsedFrac, cfgEnterMem, isValidEnterMemUsedFrac);
-  let exitMemUsedFrac = parseOverloadEnvFloat(env.exitMemUsedFrac, DEFAULT_OVERLOAD_THRESHOLDS.exitMemUsedFrac);
-  const HYSTERESIS_MARGIN = 0.95; // exit = 95% of enter when misconfigured
+  const explicitExitMem = parseOverloadEnvFloat(env.exitMemUsedFrac, Number.NaN);
+  let exitMemUsedFrac = Number.isFinite(explicitExitMem) ? explicitExitMem : DEFAULT_OVERLOAD_THRESHOLDS.exitMemUsedFrac;
+  const HYSTERESIS_MARGIN = 0.95; // exit = 95% of enter when derived or misconfigured
   if (exitLoadRatio >= enterLoadRatio) {
     const clamped = enterLoadRatio * HYSTERESIS_MARGIN;
-    inputs.warn?.(`[overload] BOTMUX_OVERLOAD_EXIT_LOAD_RATIO (${exitLoadRatio}) >= ENTER (${enterLoadRatio}); clamping exit to ${clamped}`);
+    if (Number.isFinite(explicitExitLoad)) {
+      inputs.warn?.(`[overload] BOTMUX_OVERLOAD_EXIT_LOAD_RATIO (${exitLoadRatio}) >= ENTER (${enterLoadRatio}); clamping exit to ${clamped}`);
+    }
     exitLoadRatio = clamped;
   }
   if (exitMemUsedFrac >= enterMemUsedFrac) {
     const clamped = enterMemUsedFrac * HYSTERESIS_MARGIN;
-    inputs.warn?.(`[overload] BOTMUX_OVERLOAD_EXIT_MEM_FRAC (${exitMemUsedFrac}) >= ENTER (${enterMemUsedFrac}); clamping exit to ${clamped}`);
+    if (Number.isFinite(explicitExitMem)) {
+      inputs.warn?.(`[overload] BOTMUX_OVERLOAD_EXIT_MEM_FRAC (${exitMemUsedFrac}) >= ENTER (${enterMemUsedFrac}); clamping exit to ${clamped}`);
+    }
     exitMemUsedFrac = clamped;
   }
   return {

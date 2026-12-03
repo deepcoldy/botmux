@@ -1,4 +1,7 @@
+import { authenticationFailureMetadata, observeAuthenticationFailure } from './credential-recovery.js';
+import { prepareRecoveryOutcome, recoveryOutcomeStore } from './recovery-outcome.js';
 import { randomUUID } from 'node:crypto';
+import { recoveryReplyCardHandoff } from './reply-card-turn-start.js';
 import type { FailedTurnRecord, TrustedCaller, CliTurnPayload, Session } from '../types.js';
 import type { DaemonSession } from './types.js';
 import { activeSessionKey } from './types.js';
@@ -7,6 +10,7 @@ import {
   buildFailedTurnRecord,
   failedTurnDirectFailureProofMatches,
   syncFailedTurnDirectFailureProof,
+  clearRecoveredRemoteTurnMarker,
 } from '../services/failed-turn-retry.js';
 import { turnAnswersInChat } from './failed-turn-rewind.js';
 import { isAutoCompactSafeComposerRefusal } from './auto-compact.js';
@@ -17,6 +21,8 @@ import { hasProtectedSessionMutationOwnership } from './session-mutation-guard.j
 import { pickTurnReplyTarget } from './reply-target.js';
 import { failedTurnCaller, failedTurnCrossChatOrigin } from './failed-turn-caller.js';
 import { buildFollowUpCliInput, rememberLastCliInput } from './session-manager.js';
+import { advancePendingStreamingCardTurn } from './streaming-card-post-slot.js';
+import { prepareHookEnvelopeForReplay } from './prompt-hook-replay.js';
 import { localeForBot } from '../i18n/index.js';
 import { logger } from '../utils/logger.js';
 import { inheritSessionLaunchConfiguration } from './session-launch-inheritance.js';
@@ -232,7 +238,10 @@ export function recordLimitedFailedTurn(ds: DaemonSession, turnId: string | unde
     status: 'failed',
     errorCode: `${ds.usageLimit.kind}_limited`,
   }, {
-    userPrompt: ds.lastUserPrompt, cliInput: ds.lastCliInput, codexAppInput: ds.lastCodexAppInput,
+    userPrompt: ds.lastUserPrompt, cliInput: ds.lastCliInput,
+    isFollowUp: ds.lastCliInputIsFollowUp ?? ds.session.lastCliInputIsFollowUp,
+    hookEnvelope: ds.lastHookEnvelope ?? ds.session.lastHookEnvelope,
+    codexAppInput: ds.lastCodexAppInput,
     attachments: ds.session.lastAttachments, trustedCaller: caller, silent: isSilentScheduledTurn(ds, turnId),
     originalTurnId: ds.session.failedTurnRecovery?.turnId === turnId
       ? ds.session.failedTurnRecovery.originalTurnId : turnId,
@@ -292,7 +301,7 @@ export function clearLimitedFailedTurn(
  * active turn; a late terminal must not erase an already-claimed receipt. */
 export function recordFailedTurnTerminal(
   ds: DaemonSession,
-  terminal: { turnId: string; status: string; errorCode?: string; retryable?: boolean; directFailure?: true },
+  terminal: { turnId: string; status: string; errorCode?: string; retryable?: boolean; directFailure?: true; recoveredRemoteTurn?: true; traexPromptCheckpoint?: FailedTurnRecord["traexPromptCheckpoint"] },
   context: { workerGeneration: number; caller: TrustedCaller | undefined; silent: boolean },
 ): void {
   const pendingRecordRetry = limitedFailedTurnRecordRetries.get(ds);
@@ -301,6 +310,14 @@ export function recordFailedTurnTerminal(
   }
   if (terminal.status === 'completed' && ds.session.workerGeneration === context.workerGeneration) {
     clearLimitedFailedTurn(ds, terminal.turnId, { currentGenerationCompleted: true });
+    if (clearRecoveredRemoteTurnMarker(ds.session, terminal.turnId)) {
+      // Keep the failed-turn record available for /retry, but stop presenting
+      // its historical recovered failure as current orphan evidence. Keep the
+      // in-memory clear on an I/O error so the live-owner guard stays safe;
+      // the next admission/snapshot persists it again.
+      try { store.updateSession(ds.session); }
+      catch (error) { logger.warn(`[recovery] Failed to clear recovered-turn marker: ${String(error)}`); }
+    }
   }
   if (terminal.status !== 'failed' && terminal.status !== 'ambiguous') return;
   // A fail-closed refusal of synthetic maintenance is expected operational
@@ -314,25 +331,34 @@ export function recordFailedTurnTerminal(
   const crossChatOrigin = failedTurnCrossChatOrigin(ds.session, terminal.turnId)
     ?? (originalTurnId ? failedTurnCrossChatOrigin(ds.session, originalTurnId) : undefined);
   const record = buildFailedTurnRecord({ ...terminal, status: terminal.status }, {
-    userPrompt: ds.lastUserPrompt, cliInput: ds.lastCliInput, codexAppInput: ds.lastCodexAppInput,
+    userPrompt: ds.lastUserPrompt, cliInput: ds.lastCliInput,
+    isFollowUp: ds.lastCliInputIsFollowUp ?? ds.session.lastCliInputIsFollowUp,
+    hookEnvelope: ds.lastHookEnvelope ?? ds.session.lastHookEnvelope,
+    codexAppInput: ds.lastCodexAppInput,
     attachments: ds.session.lastAttachments, trustedCaller: context.caller, silent: context.silent,
     originalTurnId,
   });
   // Where its answer was to go is known only now (HTTP and suppression state
-  // is dropped once the terminal settles): freeze it for the rewind decision.
-  if (record?.directFailure && !context.silent && turnAnswersInChat(ds, terminal.turnId)) record.answersInChat = true;
+  // is dropped once the terminal settles): freeze it for rewind and visible retries.
+  if (record && !context.silent && turnAnswersInChat(ds, terminal.turnId)) record.answersInChat = true;
+  if (record && terminal.recoveredRemoteTurn) record.recoveredRemoteTurn = true;
   if (record && crossChatOrigin) record.crossChatOrigin = crossChatOrigin;
-  if (record) { ds.session.lastFailedTurn = record; store.updateSession(ds.session); }
+  if (record) {
+    const authentication = authenticationFailureMetadata(ds, record, context.workerGeneration);
+    if (authentication) record.authentication = authentication;
+    ds.session.lastFailedTurn = record; store.updateSession(ds.session);
+    observeAuthenticationFailure(ds, record);
+  }
 }
 
 export type FailedTurnRecoveryResult =
   | { ok: false; error: string }
-  | { ok: true; state: NonNullable<FailedTurnRecord['recovery']>['state']; sessionId: string; turnId: string; originalTurnId: string };
+  | { ok: true; state: NonNullable<FailedTurnRecord['recovery']>['state']; sessionId: string; turnId: string; originalTurnId: string; resultId?: string };
 
 function receipt(record: FailedTurnRecord): FailedTurnRecoveryResult {
   const value = record.recovery!;
   return { ok: true, state: value.state, sessionId: value.sessionId, turnId: value.turnId,
-    originalTurnId: record.originalTurnId ?? record.turnId };
+    originalTurnId: record.originalTurnId ?? record.turnId, ...(value.resultId ? { resultId: value.resultId } : {}) };
 }
 
 function newerInput(ds: DaemonSession, record: FailedTurnRecord, allowRecoveryTurnId?: string): boolean {
@@ -361,7 +387,9 @@ function newerInput(ds: DaemonSession, record: FailedTurnRecord, allowRecoveryTu
 /** Admin-only primitive; polling, error classification and delay policy stay
  * outside Botmux. A durable attempting receipt precedes every side effect.
  * Unknown admission is never replayed, including after daemon restart. */
-export async function recoverFailedTurn(sessionId: string, request: FailedTurnRecoveryRequest): Promise<FailedTurnRecoveryResult> {
+export async function recoverFailedTurn(sessionId: string, request: FailedTurnRecoveryRequest, authorization?: { stillAllowed(): boolean }): Promise<FailedTurnRecoveryResult> {
+  const allowed = () => { try { return authorization?.stillAllowed() !== false; } catch { return false; } };
+  if (!allowed()) return { ok: false, error: 'recovery_authorization_changed' };
   const initial = findActiveBySessionId(sessionId);
   const row = initial?.session ?? store.getOwnedSession(sessionId);
   const old = row?.lastFailedTurn;
@@ -385,6 +413,7 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
   pending.set(key, transaction);
   try {
     return await withBotTurnMutation(initial.larkAppId, async () => {
+      if (!allowed()) return { ok: false, error: 'recovery_authorization_changed' };
       const ds = findActiveBySessionId(sessionId);
       const record = ds?.session.lastFailedTurn;
       if (!ds || ds !== initial || record !== old || record.turnId !== request.turnId
@@ -404,15 +433,17 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
           || !caller.requestUserOpenId?.startsWith('ou_')) return { ok: false, error: 'original_actor_unavailable' };
       if (!canTalk(ds.larkAppId, ds.chatId, caller.requestUserOpenId, undefined,
         caller.requestUserUnionId, ds.chatType)) return { ok: false, error: 'original_actor_no_longer_allowed' };
-      if (transaction.cancelled || newerInput(ds, record)) return { ok: false, error: 'newer_input' };
+      if (!allowed() || transaction.cancelled || newerInput(ds, record)) return { ok: false, error: 'newer_input' };
       if (ds.adoptedFrom || ds.initConfig?.adoptMode || isRemoteBackendSession(ds)
           || ds.session.principalLane || ds.session.workspaceRetirement) {
         return { ok: false, error: 'recovery_unsupported' };
       }
-      const turnId = caller.source === 'schedule_creator' && caller.taskId
+      const proposedTurnId = caller.source === 'schedule_creator' && caller.taskId
         ? `schedule:${caller.taskId}:${randomUUID()}` : `bmx-recovery-${randomUUID()}`;
+      const outcome = prepareRecoveryOutcome(ds, record, request.requestId, proposedTurnId);
+      const turnId = outcome.turnId;
       record.recovery = { requestId: request.requestId, mode: request.mode,
-        turnId, sessionId, state: 'attempting' };
+        turnId, sessionId, state: 'attempting', resultId: outcome.id };
       const persistRecord = () => {
         // Session Store refreshes nested objects from SQLite on every write.
         // Reattach the transaction's receipt before each source-row persist.
@@ -424,6 +455,7 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
       const setState = (state: NonNullable<FailedTurnRecord['recovery']>['state']) => {
         record.recovery!.state = state;
         persistRecord();
+        try { recoveryOutcomeStore().dispatch(outcome.id, state); } catch {}
         return receipt(record);
       };
       let target = ds;
@@ -449,7 +481,7 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
         if (request.mode === 'fresh') {
           const closed = await closeSessionForBackgroundCleanup(sessionId, 'failed-turn recovery');
           if (!closed.ok || closed.outcome !== 'closed') return setState('dispatch_unknown');
-          if (transaction.cancelled || newerInput(ds, record, turnId)) return setState('cancelled');
+          if (!allowed() || transaction.cancelled || newerInput(ds, record, turnId)) return setState('cancelled');
           const created = store.createSession(ds.chatId, ds.session.rootMessageId, ds.session.title,
             ds.chatType, ds.scope, { source: 'other', inherit: ds.session });
           created.larkAppId = ds.larkAppId;
@@ -474,7 +506,9 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
         }
         const recoveredCaller: TrustedCaller = { ...caller,
           source: caller.source === 'schedule_creator' ? caller.source : 'failed_turn_recovery' };
-        target.session.failedTurnRecovery = { originalTurnId: transaction.originalTurnId, turnId, caller: { ...caller } };
+        recoveryOutcomeStore().target(outcome.id, target.session.sessionId);
+        target.session.failedTurnRecovery = { resultId: outcome.id, recoveryLogicalTurnId: turnId, recoveryAttempt: 0,
+          originalTurnId: transaction.originalTurnId, turnId, caller: { ...caller } };
         const priorReply = pickTurnReplyTarget(ds.session, record.turnId);
         target.session.replyTargets = { ...target.session.replyTargets,
           [turnId]: { ...priorReply, rootMessageId: priorReply?.rootMessageId ?? ds.session.rootMessageId,
@@ -496,9 +530,11 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
             larkAppId: target.larkAppId, chatId: target.chatId, cliId: target.session.cliId,
             locale: localeForBot(target.larkAppId), turnId, codexAppText: codexAppInput?.text,
             attachments: record.attachments,
+            isRefork: true,
           })
           : {
             content: record.cliInput,
+            ...(record.isFollowUp ? { isFollowUp: true as const } : {}),
             ...(codexAppInput ? { codexAppInput } : {}),
             ...(record.attachments?.length ? { attachments: structuredClone(record.attachments) } : {}),
           };
@@ -511,20 +547,51 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
         await prepareFailedTurnRecoveryIdentity(target, turnId);
         if (record.silent) armSilentScheduledTurn(target, turnId);
         // Synchronous final check + worker admission is the linearization edge.
-        if (transaction.cancelled || newerInput(ds, record, turnId) || (target !== ds && target.lastDirectTerminalInputAt !== undefined)) {
+        if (!allowed() || !canTalk(ds.larkAppId, ds.chatId, caller.requestUserOpenId, undefined, caller.requestUserUnionId, ds.chatType)
+          || transaction.cancelled || newerInput(ds, record, turnId) || (target !== ds && target.lastDirectTerminalInputAt !== undefined)) {
           abandonUndispatched();
           return setState('cancelled');
         }
+        const willUseLiveWorker = !!(target.worker && !target.worker.killed);
+        const replayed = request.mode === 'retry'
+          ? prepareHookEnvelopeForReplay({
+            ds: target,
+            content: input.content,
+            turnId,
+            hookEnvelope: record.hookEnvelope,
+            willUseLiveWorker,
+          })
+          : undefined;
+        const dispatchInput: CliTurnPayload = replayed
+          ? { ...input, content: replayed.content, ...(replayed.hookEnvelope ? { hookEnvelope: replayed.hookEnvelope } : {}) }
+          : input;
+        // Silent and non-chat recoveries leave the latest visible card in place.
+        const handoff = record.answersInChat === true && turnAnswersInChat(target, turnId)
+          ? recoveryReplyCardHandoff(target, turnId) : undefined;
         let rejected = false;
+        let deferred = false;
         ipcAttempted = true;
-        const accepted = target.worker && !target.worker.killed
-          ? sendWorkerInput(target, input, turnId, { trustedCaller: recoveredCaller, atMostOnce: true })
-          : forkWorker(target, input, { resume: request.mode === 'retry' && target.hasHistory,
+        const accepted = willUseLiveWorker
+          ? sendWorkerInput(target, dispatchInput, turnId, {
+            trustedCaller: recoveredCaller, atMostOnce: true,
+            onDeferred: () => { deferred = true; handoff?.deferred(); },
+          })
+          : forkWorker(target, dispatchInput, { resume: request.mode === 'retry' && target.hasHistory,
             turnId, trustedCaller: recoveredCaller, atMostOnce: true }, {
-            onAdmission: admission => { rejected = admission === 'rejected'; },
+            onAdmission: admission => {
+              rejected = admission === 'rejected';
+              if (admission === 'accepted') handoff?.accepted();
+              else if (admission === 'deferred') { deferred = true; handoff?.deferred(); }
+              else handoff?.rejected();
+            },
           });
-        if (!accepted || rejected) return setState('dispatch_unknown');
-        rememberLastCliInput(target, record.userPrompt, input, turnId);
+        if (!accepted || rejected) {
+          if (!deferred) handoff?.rejected();
+          return setState('dispatch_unknown');
+        }
+        if (willUseLiveWorker && !deferred) handoff?.accepted();
+        rememberLastCliInput(target, record.userPrompt, dispatchInput, turnId);
+        if (target.streamCardPending) advancePendingStreamingCardTurn(target);
         store.updateSession(target.session);
         return setState('accepted');
       } catch {

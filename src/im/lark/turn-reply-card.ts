@@ -1,8 +1,10 @@
 import type { BotConfig } from '../../bot-registry.js';
 import type { CotEntry } from '../../types.js';
+import { t } from '../../i18n/index.js';
 import { subjectFromArgsString } from '../../services/cot-subject.js';
 import {
-  replyCardIsTerminal, type ReplyCardTool, type TurnReplyCardRecord, type ReplyCardActivity,
+  collapseThinkingActivity, replyCardAskSnapshotMatches, replyCardIsTerminal,
+  type ReplyCardTool, type TurnReplyCardRecord, type ReplyCardActivity,
 } from '../../services/turn-reply-card.js';
 import { buildTurnReplyAskElements, turnReplyAskSummary } from './turn-reply-ask-elements.js';
 import { ASK_CARD_COLORS, ASK_CARD_ELEMENT_LIMIT, countCardElements } from './ask-card-look.js';
@@ -12,6 +14,7 @@ import { markGroupContextCardPurpose } from './group-context-card.js';
 import { repairCardStrongPunctuation } from './card-strong-punctuation.js';
 import { buildNextStepElement, NEXT_STEP_ELEMENT_ID } from './next-step-card.js';
 import { buildRecapElement } from './turn-recap-card.js';
+import { getAskSnapshot } from '../../core/ask-broker.js';
 
 export interface TurnReplyCardPresentation {
   locale?: 'zh' | 'en';
@@ -21,6 +24,9 @@ export interface TurnReplyCardPresentation {
   canStop: boolean;
   workingDir?: string;
   showLiveUsage?: boolean;
+  /** An unconnected `botmux send` process may retain the last host-rendered Ask
+   *  footer instead of dropping its live-only owner hint. Recovery never opts in. */
+  preserveStoredAskFooter?: boolean;
 }
 
 /** Extract tools without mixing provider-supplied reasoning into tool output. */
@@ -170,10 +176,45 @@ function processPreview(entries: ProcessEntry[], byteLimit: number, notice: stri
   return { content: content ? `${content}\n\n${notice}` : notice, shownTools: tools.filter(entry => rendered.has(entry)).length };
 }
 
+/** Reuse only the previous Ask footer, never its authorization or answer state. */
+function restoreStoredAskFooter(elements: Array<Record<string, any>>, lastCard: string, singleAskRecord: boolean): Array<Record<string, any>> {
+  try {
+    const previous = JSON.parse(lastCard).body?.elements;
+    if (!Array.isArray(previous)) return elements;
+    const stored = new Map(previous.filter(element => element?.tag === 'markdown' && typeof element.element_id === 'string')
+      .map(element => [element.element_id, element]));
+    return elements.map(element => {
+      const id = element.element_id;
+      if (typeof id !== 'string' || !id.startsWith('botmux_turn_control_ask_')) return element;
+      if (stored.has(id)) return stored.get(id);
+      // Pre-hash cards used only the numeric suffix. A single-Ask record proves
+      // there is no other question whose footer could be inherited here.
+      const legacyId = singleAskRecord
+        ? id.match(/^(botmux_turn_control_ask_)[0-9a-f]{16}_(\d+)$/)?.slice(1).join('') : undefined;
+      return legacyId && stored.has(legacyId) ? stored.get(legacyId) : element;
+    });
+  } catch {
+    return elements;
+  }
+}
+
 export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: TurnReplyCardPresentation): string {
   const en = presentation.locale === 'en';
   const terminal = replyCardIsTerminal(record);
-  const pendingAsks = (record.asks ?? []).filter(entry => !entry.result && !entry.ask.settled);
+  const storedFooterFor = new Set<string>();
+  const displayAsks = (record.asks ?? []).map(entry => {
+    if (entry.result && !entry.runtimeInvalidated) return entry;
+    const live = getAskSnapshot(entry.ask.askId);
+    if (presentation.preserveStoredAskFooter && !live) storedFooterFor.add(entry.ask.askId);
+    const { ownerAnswererOpenId: _owner, ...stored } = entry.ask;
+    // A record is display history, not an authorization source. Match the
+    // broker's exact card/session binding before using its current state.
+    const ask = live && replyCardAskSnapshotMatches(record, stored, live) ? live : stored;
+    // A broker outcome can be durable before the reply-card result write lands.
+    // Use it for both pending-control filtering and the activity summary.
+    return { ...entry, ask, ...(ask.result ? { result: ask.result, runtimeInvalidated: undefined } : {}) };
+  });
+  const pendingAsks = displayAsks.filter(entry => !entry.result && !entry.ask.settled);
   // Native thinking carries the runtime status, so only its opt-in turns drop the in-card chrome.
   const simpleFinal = record.nativeCot === true && !!record.finalCard && record.phase === 'completed' && !pendingAsks.length;
   const compactRuntime = record.nativeCot === true && !terminal && !record.finalCard && !pendingAsks.length;
@@ -222,16 +263,41 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
     // can turn escaped fences into real ones and thereby hand back image syntax
     // that was inert when we scanned. Run the same normalization first so the
     // strip sees exactly the text the renderer will parse.
+    // A final delivered as a separate message (externalFinal) is delivery
+    // fact that overrides the worker's silence inference: with no progress
+    // text to show, render no body warning at all — neither the "no reply
+    // needed" receipt nor the "missing final answer" warning is honest once an
+    // answer is already visible in the chat.
+    const externallyDelivered = record.externalFinal === true;
     const content = record.displayRetired && record.progress.length === 0
       // Silent display retirement after external delivery/an earlier notice has
       // no warning body to add. Do not synthesise the generic "no final" prose.
       ? ''
       : latest
         ? stripCardMarkdownImages(prepareCardMarkdown(bounded(latest, 6000), presentation.workingDir, 'disabled'))
+        : terminal && externallyDelivered ? ''
+        : terminal && record.silentTurn ? t('worker.turn_terminal_receipt.silent_superseded', undefined, en ? 'en' : 'zh')
+        : terminal && record.phase === 'superseded' ? ''
         : terminal ? (en ? 'No final answer was provided. See the turn record below.' : '本轮没有提供最终答复，可查看下方过程记录。')
           : (en ? 'Working on your request…' : '正在处理你的请求…');
     card.body.elements.push(...buildCardBodyElements(content, presentation.workingDir, 'disabled')
       .map((element, index) => ({ ...element, element_id: element.element_id ?? `botmux_turn_progress_${index}` })));
+  }
+  if (terminal && (record.phase === 'failed' || record.phase === 'ambiguous')
+    && typeof record.unprocessedQueuedCount === 'number' && record.unprocessedQueuedCount > 0
+    && !pendingAsks.length) {
+    const count = record.unprocessedQueuedCount;
+    const noticeElement = {
+      tag: 'markdown' as const,
+      element_id: 'botmux_turn_queued_failed_notice',
+      content: en
+        ? `<font color='orange'>⚠️ ${count} queued follow-up ${count === 1 ? 'message was' : 'messages were'} also not processed. You can retry or resend ${count === 1 ? 'it' : 'them'}.</font>`
+        : `<font color='orange'>⚠️ 后续排队的 ${count} 条消息也未处理，可重试或重发。</font>`,
+    };
+    const footerIndex = card.body.elements.findIndex(element =>
+      element.element_id === 'botmux_feedback' || element.element_id === 'botmux_reply_footer'
+      || element.element_id === 'botmux_reply_actions');
+    card.body.elements.splice(footerIndex < 0 ? card.body.elements.length : footerIndex, 0, noticeElement);
   }
 
   const process: ProcessEntry[] = [];
@@ -251,15 +317,18 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
       ).join('\n')) });
     }
   }
-  const activity: ReplyCardActivity[] = record.activity ?? [
+  // The stored activity is canonical and un-collapsed; blank filtering and
+  // per-stage thinking dedupe are display-only and also cover records written
+  // by older versions that already hold blank or repeated thinking.
+  const activity: ReplyCardActivity[] = collapseThinkingActivity(record.activity ?? [
     ...record.progress.map((text, i) => ({ kind: 'progress' as const, id: String(i), text })),
     ...record.tools.map(tool => ({ kind: 'tool' as const, id: tool.id })),
-  ];
+  ]);
   for (const item of activity) {
     if (item.kind === 'progress') {
       if (terminal || record.finalCard || record.progress.length > 1 || pendingAsks.length) process.push({ kind: 'text', content: `💬 ${narrationText(item.text)}` });
     } else if (item.kind === 'ask') {
-      const entry = record.asks?.find(entry => entry.ask.askId === item.id);
+      const entry = displayAsks.find(entry => entry.ask.askId === item.id);
       if (entry?.result) process.push({ kind: 'text', content: turnReplyAskSummary(entry, presentation.locale) });
     } else if (presentation.showProcess && item.kind === 'thinking') {
       process.push({ kind: 'text', content: `💭 ${narrationText(item.text)}` });
@@ -342,8 +411,10 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
   if (pendingAsks.length) {
     // Built last so it gets what the rest of the card leaves of Feishu's element limit
     // (two spare for the purpose marker carrier). It sits right under the status line.
-    const askElements = buildTurnReplyAskElements(pendingAsks[0], presentation.locale,
+    const renderedAsk = buildTurnReplyAskElements(pendingAsks[0], presentation.locale,
       ASK_CARD_ELEMENT_LIMIT - 2 - countCardElements(card));
+    const askElements = storedFooterFor.has(pendingAsks[0].ask.askId) && record.lastCard
+      ? restoreStoredAskFooter(renderedAsk, record.lastCard, record.asks?.length === 1) : renderedAsk;
     card.body.elements.splice(card.body.elements[0]?.element_id === 'botmux_turn_status' ? 1 : 0, 0, ...askElements);
     const config = card.config as Record<string, any>;
     card.config = { ...config, style: { ...config.style, color: { ...config.style?.color, ...ASK_CARD_COLORS } } } as unknown as typeof card.config;

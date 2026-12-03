@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import WebKit
 
 /// One window, one WKWebView. While the fleet runs it shows the web dashboard
@@ -6,20 +7,31 @@ import WebKit
 /// re-implements dashboard chrome. Otherwise it shows the bundled status page
 /// (`status/index.html`), the only page that gets the privileged bridge.
 final class MainWindowController: NSWindowController, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate,
-    WKScriptMessageHandlerWithReply {
-    private let host: HostProcess
+    WKScriptMessageHandlerWithReply, WKDownloadDelegate {
+    private var host: HostProcess?
     private let statusDir: URL
     private let webView: WKWebView
     private var dashboardURL: URL?
     private var locating = false
     private var lastLocateAttempt = Date.distantPast
     private var lastLocateError: String?
+    private var pendingHostCalls: [(method: String, params: [Any], reply: (Any?, String?) -> Void)] = []
+    private var activeDownloads: [ObjectIdentifier: WKDownload] = [:]
+    /// Chosen final destination plus a unique sibling temp file per download.
+    /// The user's existing file is left untouched until `downloadDidFinish`
+    /// atomically swaps the completed temp into place.
+    private var downloadTargets: [ObjectIdentifier: DownloadTarget] = [:]
+
+    private struct DownloadTarget {
+        let finalURL: URL
+        let tempURL: URL
+    }
     private(set) var overview: [String: Any] = [:]
 
-    /// Extra bridge methods handled natively (login item, update, …).
+    /// Extra bridge methods handled natively (login item, language, folders, …).
     var nativeMethods: [String: ([Any], @escaping (Any?, String?) -> Void) -> Void] = [:]
 
-    init(host: HostProcess, statusDir: URL, bridgeScript: String) {
+    init(host: HostProcess? = nil, statusDir: URL, bridgeScript: String) {
         self.host = host
         self.statusDir = statusDir
 
@@ -58,6 +70,17 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, WKNaviga
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
+    /// Attach the `HostProcess` once background runtime seeding completes, and
+    /// flush any bridge requests queued by the status page during startup.
+    func attach(host: HostProcess) {
+        self.host = host
+        let queued = pendingHostCalls
+        pendingHostCalls.removeAll()
+        for call in queued {
+            forwardToHost(call.method, params: call.params, reply: call.reply)
+        }
+    }
+
     func show() {
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
@@ -84,6 +107,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, WKNaviga
     }
 
     func locateDashboard(force: Bool = false) {
+        guard let host else { return }
         guard !locating, force || Date().timeIntervalSince(lastLocateAttempt) > 8 else { return }
         locating = true
         lastLocateAttempt = Date()
@@ -100,7 +124,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, WKNaviga
                 self.dashboardURL = url
                 self.webView.load(URLRequest(url: url))
             } else {
-                self.lastLocateError = located["message"] as? String ?? "Dashboard unavailable"
+                self.lastLocateError = located["message"] as? String ?? L10n.t("控制台暂不可用", "Dashboard unavailable")
                 self.pushOverviewToStatusPage()
             }
         }
@@ -111,12 +135,25 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, WKNaviga
     }
 
     private func pushOverviewToStatusPage() {
-        guard webView.url?.isFileURL == true else { return }
+        guard let currentURL = webView.url, Self.isAllowedStatusFileURL(currentURL, within: statusDir) else { return }
         var payload = overview
         if let error = lastLocateError { payload["dashboardError"] = error }
         guard let data = try? JSONSerialization.data(withJSONObject: payload),
               let json = String(data: data, encoding: .utf8) else { return }
         webView.evaluateJavaScript("window.botmuxStatus && window.botmuxStatus.render(\(json))")
+    }
+
+    private func forwardToHost(_ method: String, params: [Any], reply: @escaping (Any?, String?) -> Void) {
+        guard let host else {
+            pendingHostCalls.append((method: method, params: params, reply: reply))
+            return
+        }
+        host.call(method, params: params) { result in
+            switch result {
+            case .success(let value): reply(value, nil)
+            case .failure(let error): reply(nil, error.localizedDescription)
+            }
+        }
     }
 
     // MARK: - NSWindowDelegate
@@ -131,10 +168,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, WKNaviga
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage,
                                replyHandler: @escaping (Any?, String?) -> Void) {
-        // Only the bundled status page may drive the runtime; the dashboard is
-        // HTTP content and never reaches this handler's privileges.
-        guard message.frameInfo.isMainFrame, message.frameInfo.securityOrigin.protocol == "file",
-              let body = message.body as? [String: Any], let method = body["method"] as? String else {
+        // Only the bundled status page (within statusDir boundary) may drive the
+        // runtime; the dashboard is HTTP content and never reaches this handler's privileges.
+        guard message.frameInfo.isMainFrame,
+              message.frameInfo.securityOrigin.protocol == "file",
+              let frameURL = message.frameInfo.request.url,
+              Self.isAllowedStatusFileURL(frameURL, within: statusDir),
+              let body = message.body as? [String: Any],
+              let method = body["method"] as? String else {
             replyHandler(nil, "bridge call rejected")
             return
         }
@@ -154,32 +195,143 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, WKNaviga
             replyHandler(nil, "unknown method: \(method)")
             return
         }
-        host.call(method, params: params) { result in
-            switch result {
-            case .success(let value): replyHandler(value, nil)
-            case .failure(let error): replyHandler(nil, error.localizedDescription)
-            }
-        }
+        forwardToHost(method, params: params, reply: replyHandler)
     }
 
-    // MARK: - Navigation
+    // MARK: - Navigation & Download Policy
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard let url = navigationAction.request.url else { return decisionHandler(.cancel) }
-        if url.isFileURL { return decisionHandler(url.path.hasPrefix(statusDir.path) ? .allow : .cancel) }
-        if url.scheme == "about" || url.scheme == "blob" || url.scheme == "data" { return decisionHandler(.allow) }
+        if url.isFileURL {
+            return decisionHandler(Self.isAllowedStatusFileURL(url, within: statusDir) ? .allow : .cancel)
+        }
+        let scheme = url.scheme?.lowercased()
+        if scheme == "about" || scheme == "blob" || scheme == "data" {
+            return decisionHandler(navigationAction.shouldPerformDownload ? .download : .allow)
+        }
         // Subframes (embedded terminals, previews) load freely inside the dashboard.
-        if navigationAction.targetFrame?.isMainFrame == false { return decisionHandler(.allow) }
+        if navigationAction.targetFrame?.isMainFrame == false {
+            return decisionHandler(navigationAction.shouldPerformDownload ? .download : .allow)
+        }
         if let dashboard = dashboardURL, Self.origin(of: url) == Self.origin(of: dashboard) {
-            return decisionHandler(.allow)
+            return decisionHandler(navigationAction.shouldPerformDownload ? .download : .allow)
         }
         if Self.isWeb(url) { NSWorkspace.shared.open(url) }
         decisionHandler(.cancel)
     }
 
+    func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
+                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        if !navigationResponse.canShowMIMEType || Self.isAttachmentResponse(navigationResponse.response) {
+            decisionHandler(.download)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        attachDownload(download)
+    }
+
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        attachDownload(download)
+    }
+
+    private func attachDownload(_ download: WKDownload) {
+        activeDownloads[ObjectIdentifier(download)] = download
+        download.delegate = self
+    }
+
+    // MARK: - WKDownloadDelegate
+
+    func download(_ download: WKDownload, decideDestinationUsing response: URLResponse,
+                  suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
+        let safeName = Self.sanitizedDownloadFilename(suggestedFilename)
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        panel.nameFieldStringValue = safeName
+
+        let finish: (NSApplication.ModalResponse) -> Void = { [weak self] modalResponse in
+            guard modalResponse == .OK, let destination = panel.url else {
+                completionHandler(nil)
+                return
+            }
+            // Write to a unique sibling temp file (same filesystem for the
+            // final rename). The previously chosen destination — including an
+            // existing file the user confirmed replacing — is NOT touched here;
+            // downloadDidFinish swaps the temp into place only after the bytes
+            // landed, and failure/cancel leaves the old file intact.
+            let dir = destination.deletingLastPathComponent()
+            let tempURL = dir.appendingPathComponent(".botmux-download-\(UUID().uuidString)-\(safeName)")
+            self?.downloadTargets[ObjectIdentifier(download)] = DownloadTarget(
+                finalURL: destination,
+                tempURL: tempURL
+            )
+            completionHandler(tempURL)
+        }
+
+        if let window = self.window {
+            panel.beginSheetModal(for: window, completionHandler: finish)
+        } else {
+            finish(panel.runModal())
+        }
+    }
+
+    func downloadDidFinish(_ download: WKDownload) {
+        let key = ObjectIdentifier(download)
+        activeDownloads.removeValue(forKey: key)
+        guard let target = downloadTargets.removeValue(forKey: key) else { return }
+        // Atomic replace via the POSIX rename(2) directly. FileManager.moveItem
+        // does NOT overwrite an existing destination — its contract stops with
+        // an error when a same-name item exists at dstURL — so using it here
+        // would make the confirmed-replace main scenario fail after a successful
+        // download (and the catch would discard the new temp). The temp is a
+        // sibling of finalURL, so rename is intra-filesystem and atomically
+        // replaces a regular-file destination; on failure (-1/errno) the old
+        // destination stays untouched. This matches RuntimeInstaller's reseed
+        // swap and the Node renameSync contract tested in desktop-native-build.
+        let rc = rename(target.tempURL.path, target.finalURL.path)
+        if rc != 0 {
+            let error = NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(errno),
+                userInfo: [NSLocalizedDescriptionKey: "rename failed with errno \(errno)"]
+            )
+            try? FileManager.default.removeItem(at: target.tempURL)
+            DispatchQueue.main.async {
+                let alert = NSAlert()
+                alert.messageText = L10n.t("下载保存失败", "Download Save Failed")
+                alert.informativeText = String(error.localizedDescription.prefix(1200))
+                alert.addButton(withTitle: L10n.t("确定", "OK"))
+                alert.runModal()
+            }
+        }
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        let key = ObjectIdentifier(download)
+        activeDownloads.removeValue(forKey: key)
+        if let target = downloadTargets.removeValue(forKey: key) {
+            try? FileManager.default.removeItem(at: target.tempURL)
+        }
+        let code = (error as NSError).code
+        guard code != NSURLErrorCancelled else { return }
+        DispatchQueue.main.async {
+            let alert = NSAlert()
+            alert.messageText = L10n.t("下载失败", "Download Failed")
+            alert.informativeText = String(error.localizedDescription.prefix(1200))
+            alert.runModal()
+        }
+    }
+
+    // MARK: - Navigation Lifecycle
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        if webView.url?.isFileURL == true { pushOverviewToStatusPage() }
+        if let currentURL = webView.url, Self.isAllowedStatusFileURL(currentURL, within: statusDir) {
+            pushOverviewToStatusPage()
+        }
         if ProcessInfo.processInfo.environment["BOTMUX_DESKTOP_DEBUG"] == "1" {
             // Origin + hash only: the query can carry the dashboard token.
             let url = webView.url
@@ -234,6 +386,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, WKNaviga
                  initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
         let alert = NSAlert()
         alert.messageText = message
+        alert.addButton(withTitle: L10n.t("确定", "OK"))
         alert.runModal()
         completionHandler()
     }
@@ -242,8 +395,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, WKNaviga
                  initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
         let alert = NSAlert()
         alert.messageText = message
-        alert.addButton(withTitle: "OK")
-        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: L10n.t("确定", "OK"))
+        alert.addButton(withTitle: L10n.t("取消", "Cancel"))
         completionHandler(alert.runModal() == .alertFirstButtonReturn)
     }
 
@@ -254,8 +407,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, WKNaviga
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
         field.stringValue = defaultText ?? ""
         alert.accessoryView = field
-        alert.addButton(withTitle: "OK")
-        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: L10n.t("确定", "OK"))
+        alert.addButton(withTitle: L10n.t("取消", "Cancel"))
         completionHandler(alert.runModal() == .alertFirstButtonReturn ? field.stringValue : nil)
     }
 
@@ -270,6 +423,37 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, WKNaviga
     }
 
     // MARK: - Helpers
+
+    /// Trailing-slash boundary check after symlink & `..` normalization so a sibling
+    /// directory like `status-evil/` or `status/../bridge.js` can never match `status/`.
+    /// Only local file URLs (empty host) or `localhost` are accepted; a remote
+    /// `file://host/...` URL is not the bundled status page.
+    static func isAllowedStatusFileURL(_ url: URL, within statusDir: URL) -> Bool {
+        guard url.isFileURL else { return false }
+        let host = url.host?.lowercased() ?? ""
+        if !host.isEmpty && host != "localhost" { return false }
+        let base = statusDir.standardizedFileURL.resolvingSymlinksInPath().path
+        let prefix = base.hasSuffix("/") ? base : base + "/"
+        let target = url.standardizedFileURL.resolvingSymlinksInPath().path
+        return target.hasPrefix(prefix)
+    }
+
+    static func isAttachmentResponse(_ response: URLResponse) -> Bool {
+        guard let http = response as? HTTPURLResponse,
+              let disposition = http.value(forHTTPHeaderField: "Content-Disposition") else {
+            return false
+        }
+        return disposition.lowercased().contains("attachment")
+    }
+
+    static func sanitizedDownloadFilename(_ suggested: String) -> String {
+        let base = URL(fileURLWithPath: suggested).lastPathComponent
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if base.isEmpty || base == "." || base == ".." || base == "/" {
+            return "download"
+        }
+        return base
+    }
 
     static func isWeb(_ url: URL) -> Bool {
         let scheme = url.scheme?.lowercased()

@@ -321,6 +321,81 @@ describe('device-isolation daemon transaction', () => {
     });
   });
 
+  it('uses the attested microsecond identity only for a Darwin CLI while worker comparison stays legacy', () => {
+    const session = ownedPtySession();
+    session.attestation!.cli!.procStart = '1764380010.111111';
+    const legacyCalls: number[] = [];
+    setDeviceIsolationDaemonDependenciesForTest({
+      listSessions: () => [session],
+      processStart: pid => {
+        legacyCalls.push(pid);
+        return pid === 2001 ? 'worker-start' : 'legacy-cli-lstart';
+      },
+      attestedProcessStart: pid => pid === 2002 ? '1764380010.111111' : undefined,
+    });
+
+    const healthy = buildDeviceIsolationInventory();
+    expect(healthy.entries[0]).toMatchObject({
+      sessionId: 'session-owned', disposition: 'owned_local',
+    });
+    expect(healthy.blockers).toEqual([]);
+    expect(legacyCalls).toEqual([2001]);
+
+    session.attestation!.cli!.procStart = '1764380010.111112';
+    expect(buildDeviceIsolationInventory().entries[0]).toMatchObject({
+      disposition: 'blocked', blocker: 'stale_attestation',
+    });
+  });
+
+  it('does not skip a live Darwin CLI during prepare-commit quiescence', async () => {
+    const marker = pendingMarker();
+    const session = ownedPtySession();
+    let sessions = [session];
+    session.attestation!.cli!.procStart = '1764380010.111111';
+    let now = NOW;
+    let cliAlive = true;
+    const legacyLive = new Map<number, string>([
+      [process.pid, 'daemon-start'],
+      [2001, 'worker-start'],
+      [2002, 'legacy-cli-lstart'],
+    ]);
+    const signals: Array<{ pid: number; signal: NodeJS.Signals }> = [];
+    setDeviceIsolationDaemonDependenciesForTest({
+      now: () => now,
+      dataDir: () => '/tmp/botmux-device-isolation-data',
+      listSessions: () => sessions,
+      processStart: pid => legacyLive.get(pid),
+      attestedProcessStart: pid => pid === 2002 && cliAlive ? '1764380010.111111' : undefined,
+      processExists: pid => legacyLive.has(pid) || (pid === 2002 && cliAlive),
+      signalProcess: (pid, signal) => { signals.push({ pid, signal }); },
+      readMarker: () => marker,
+      closeWorker: () => {
+        legacyLive.delete(2001);
+        sessions = [{
+          sessionId: 'session-owned', adopted: false, frozenBackend: 'pty', workerPresent: false,
+        }];
+      },
+      sleep: async ms => { now += ms; },
+    });
+
+    const prepared = prepareDeviceIsolationActivation({ activationVersion: 1, nonce: NONCE });
+    expect(prepared.status).toBe(200);
+    const committed = await commitDeviceIsolationActivation({
+      activationVersion: 1,
+      nonce: NONCE,
+      leaseId: prepared.body.leaseId as string,
+      markerSha256: digest(marker),
+    });
+
+    expect(committed.status).not.toBe(200);
+    expect(cliAlive).toBe(true);
+    expect(signals).toEqual(expect.arrayContaining([
+      { pid: 2002, signal: 'SIGTERM' },
+      { pid: 2002, signal: 'SIGKILL' },
+    ]));
+    expect(signals.filter(item => item.pid === 2001)).toEqual([]);
+  });
+
   it('freezes, quiesces exact local identities, accepts ACTIVE release hash, then unfreezes', async () => {
     let marker = pendingMarker();
     let sessions = [ownedPtySession()];

@@ -105,7 +105,10 @@ function makeFakeWorker() {
 let seq = 0;
 
 /** A live, ready, idle session wired to the real worker-pool IPC handler. */
-function armSession(): { ds: DaemonSession; worker: any; sessionId: string } {
+function armSession(options: {
+  startupState?: { ready: boolean; failureNotified: boolean; onPreReadyExit?: () => void };
+  configure?: (ds: DaemonSession) => void;
+} = {}): { ds: DaemonSession; worker: any; sessionId: string } {
   const sessionId = `sid-restart-paths-${++seq}`;
   const worker = makeFakeWorker();
   const ds = {
@@ -124,7 +127,7 @@ function armSession(): { ds: DaemonSession; worker: any; sessionId: string } {
     worker,
     workerPort: 9999,
     workerToken: 'tok',
-    workerReady: true,
+    workerReady: !options.startupState || options.startupState.ready,
     cliReady: true,
     larkAppId: APP_ID,
     chatId: 'oc_chat',
@@ -137,9 +140,12 @@ function armSession(): { ds: DaemonSession; worker: any; sessionId: string } {
     lastScreenContent: '',
     lastScreenStatus: 'idle',
   } as unknown as DaemonSession;
+  options.configure?.(ds);
   workerPool.setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
-  workerPool.__testOnly_setupWorkerHandlers(ds, worker);
-  expect(workerPool.isSessionLifecycleInFlight(ds)).toBe(false);
+  workerPool.__testOnly_setupWorkerHandlers(ds, worker, options.startupState);
+  expect(workerPool.isSessionLifecycleInFlight(ds)).toBe(
+    options.startupState ? !options.startupState.ready : false,
+  );
   return { ds, worker, sessionId };
 }
 
@@ -277,6 +283,58 @@ describe('#1863 CLI crash auto-restart (reason cli_crash)', () => {
     receipt(worker, msg.attemptId, 'succeeded');
 
     expect(ds.workerReady).toBe(false);
+  });
+
+  it('records only correlated successful turn-terminal attestations and scopes them to the worker generation', async () => {
+    const { ds, worker } = armSession();
+    const observer = { source: 'slash' as const, notify: vi.fn() };
+
+    const first = workerPool.requestSessionRestart(ds, observer)!;
+    expect(ds.inPlaceRestartTurnTerminalPending).toEqual({
+      workerGeneration: ds.workerGeneration,
+      attemptId: first.attemptId,
+    });
+    worker.emit('message', {
+      type: 'restart_result', attemptId: first.attemptId, status: 'succeeded', reliableTurnTerminal: true,
+    });
+    expect(ds.inPlaceRestartTurnTerminal).toEqual({
+      workerGeneration: ds.workerGeneration,
+      reliableTurnTerminal: true,
+    });
+    expect(ds.inPlaceRestartTurnTerminalPending).toBeUndefined();
+
+    const second = workerPool.requestSessionRestart(ds, observer)!;
+    expect(ds.workerReady).toBe(false);
+    worker.emit('message', { type: 'restart_result', attemptId: second.attemptId, status: 'failed' });
+    expect(ds.inPlaceRestartTurnTerminal?.reliableTurnTerminal).toBe(true);
+    expect(ds.inPlaceRestartTurnTerminalPending?.attemptId).toBe(second.attemptId);
+    worker.emit('message', {
+      type: 'restart_result', attemptId: second.attemptId, status: 'succeeded', reliableTurnTerminal: false,
+    });
+    expect(ds.inPlaceRestartTurnTerminal?.reliableTurnTerminal).toBe(true);
+    expect(ds.inPlaceRestartTurnTerminalPending?.attemptId).toBe(second.attemptId);
+
+    const third = workerPool.requestSessionRestart(ds, observer)!;
+    worker.emit('message', {
+      type: 'restart_result', attemptId: third.attemptId, status: 'succeeded', reliableTurnTerminal: false,
+    });
+    expect(ds.inPlaceRestartTurnTerminal).toEqual({
+      workerGeneration: ds.workerGeneration,
+      reliableTurnTerminal: false,
+    });
+    expect(ds.inPlaceRestartTurnTerminalPending).toBeUndefined();
+
+    const untouched = workerPool.requestSessionRestart(ds, observer)!;
+    worker.emit('message', {
+      type: 'restart_result', attemptId: untouched.attemptId, status: 'failed', untouched: true,
+    });
+    expect(ds.inPlaceRestartTurnTerminalPending).toBeUndefined();
+    expect(ds.inPlaceRestartTurnTerminal?.reliableTurnTerminal).toBe(false);
+
+    const attestedGeneration = ds.workerGeneration;
+    workerPool.reserveWorkerGeneration(ds);
+    expect(ds.workerGeneration).not.toBe(attestedGeneration);
+    expect(ds.inPlaceRestartTurnTerminal?.workerGeneration).toBe(attestedGeneration);
   });
 
   it('a crash while a /restart attempt is in flight joins it instead of stacking a second respawn', async () => {
@@ -463,5 +521,51 @@ describe('#1863 role-switch cwd move (updateWorkingDir)', () => {
     expect(await res.json()).toEqual({ ok: true, mode: 'cold-restart', dir: roleDirReal });
     expect(killSpy).toHaveBeenCalledWith(ds);
     expect(ds.session.workingDir).toBe(roleDirReal);
+  });
+
+  it('dispatches ordinary and recovered Remote Runner commit IPC through the real handler', async () => {
+    const commits: string[] = [];
+    const recovered: string[] = [];
+    workerPool.initWorkerPool({
+      sessionReply: vi.fn(async () => 'om_reply'),
+      getSessionWorkingDir: () => '/tmp',
+      getActiveCount: () => 1,
+      closeSession: vi.fn(),
+      onTurnInputCommitted: (_ds: DaemonSession, msg: any) => { commits.push(msg.turnId); },
+      onRecoveredTurnAcknowledged: (_ds: DaemonSession, msg: any) => { recovered.push(msg.turnId); },
+    } as any);
+    const { worker } = armSession({
+      configure: ds => {
+        ds.session.backendType = 'remote-runner';
+        ds.initConfig = { backendType: 'remote-runner' } as any;
+      },
+    });
+    worker.emit('message', { type: 'turn_input_committed', turnId: 'om_opening' });
+    await new Promise(resolve => setImmediate(resolve));
+    expect(commits).toEqual(['om_opening']);
+    worker.emit('message', { type: 'turn_input_committed', turnId: 'om_recovered', recoveredTurn: true });
+    await new Promise(resolve => setImmediate(resolve));
+    expect(commits).toEqual(['om_opening', 'om_recovered']);
+    expect(recovered).toEqual(['om_recovered']);
+  });
+
+  it('does not count deliberate pre-ready close as an unexpected takeover failure', () => {
+    const onPreReadyExit = vi.fn();
+    const { ds, worker } = armSession({
+      startupState: { ready: false, failureNotified: false, onPreReadyExit },
+    });
+    worker.killed = true;
+    ds.session.status = 'closed';
+    worker.emit('exit', 0, null);
+    expect(onPreReadyExit).not.toHaveBeenCalled();
+  });
+
+  it('still reports an unexpected pre-ready exit through the budget hook', () => {
+    const onPreReadyExit = vi.fn();
+    const { worker } = armSession({
+      startupState: { ready: false, failureNotified: false, onPreReadyExit },
+    });
+    worker.emit('exit', 1, null);
+    expect(onPreReadyExit).toHaveBeenCalledOnce();
   });
 });

@@ -104,6 +104,7 @@ The optional `brand` says which platform the app belongs to: `feishu` (default, 
 | `cliId` | Which CLI to run. Defaults to `claude-code`. See [Multi-CLI adapters](/en/adapters) for the options. `gemini` has been removed: a bot still set to `"gemini"` refuses to start and tells you to switch to `"antigravity"` |
 | `model` | Model passed to the CLI at launch (e.g. `claude --model opus`); empty means the CLI's own default. Several bots on the same CLI can run different models. It is read every time a session starts or resumes, so after a change, existing sessions without a per-group model pick up the new model on their next resume |
 | `customModels` | Up to 50 extra model IDs for the Feishu pickers in `/models`, `/models default`, `/botconfig`, and the reply-card model menu. For example, `["gateway/model-v2:1"]`. IDs are case-sensitive, start with an ASCII letter or digit, support `.`, `_`, `:`, `/`, and `-`, and are limited to 64 characters. List models your CLI or gateway accepts |
+| `customModelsOnly` | Set to `true` to offer only `customModels` in these Feishu pickers for the bot's configured runtime. An empty list offers no named models. The default is to add `customModels` to the runtime catalog. Your CLI or gateway still validates which models it can run |
 | `reasoningEffort` | Default reasoning effort for new sessions: `low` / `medium` / `high` / `xhigh` / `max` / `ultra`. Supported CLIs: Claude Code, Codex, Codex App, TraeX, Grok, Kimi, ZCode, Doubao, `remote-runner`. Checked against the CLI and model; unsupported combinations are ignored. For example, Kimi only applies with model `kimi-code/k3` or `kimi-code/k3-256k`, and only has `low` / `high` / `max`; Claude's Haiku models take no reasoning effort |
 | `groupDefaultModels` | Per-group default model for new topics; Codex and Claude Code for now. See [Per-group default model](#group-default-models) below |
 | `serviceTier` | Codex only: speed tier for new sessions, `default` / `priority` / `ultrafast`. Empty keeps Codex's own setting |
@@ -124,6 +125,7 @@ The optional `brand` says which platform the app belongs to: `feishu` (default, 
 | `quotaFallbackChain` | When CLI quota runs out, the same bot moves the session to the next CLI / model and continues. Off by default. See [Quota CLI / model switch](#quota-fallback-chain) below |
 | `quotaFallbackBot` | Hand the session to another bot when CLI quota runs out. Off by default. See [Quota handoff](#quota-fallback) below |
 | `codexCapacityRecovery` | Codex / Codex App only: automatically continue after an explicit model-capacity error. Off by default; at most two recovery inputs per task. Ordinary rate limits and exhausted quota don't count |
+| `codexTransientRecovery` | Codex / Codex App only: automatically continue after a model-gateway/upstream 5xx (such as 503) or a dropped connection, after 15/30/60/120/240 seconds — at most five times. Off by default; at most five recovery inputs per task. Authentication, invalid-request, rate-limit and exhausted-quota errors don't count |
 | `suppressDeliveredFinalFailureNotice` | Experimental, off by default. Once a turn's final answer has been delivered, a later model-service error no longer posts a "model connection failed" notice |
 | `turnTimeoutMs` | dsh / MiniMax only: per-turn time limit (ms, positive integer). Unset by default, meaning no limit. dsh: an idle watchdog that ends the turn after this long with no new events, plus a hard cap of 4x this value; MiniMax: total execution time for the turn, not reset by model output or tool progress, and time spent waiting for a human doesn't count. Other CLIs ignore it |
 | `codexRpcInput` | Experimental, Codex / TraeX only: send input over app-server JSON-RPC instead of typing into the terminal. `true` on, `false` off; if unset it follows the Dashboard global switch. `/stop` (use `/close` instead) and `/fast` are not supported in this mode. Can't be combined with `existingAppServer` |
@@ -413,6 +415,7 @@ For the full permission model see [Permissions](/en/permissions).
 |------|------|
 | `allowedUsers` | Admin list: can run admin commands and press card buttons. Prefer full email, phone number or `on_xxx`. An `ou_xxx` is only valid for the app that issued it, so don't copy it from another bot. If `allowedChatGroups` is set, you need at least one admin |
 | `ownerOpenId` | Explicit primary admin `ou_xxx`. Only counts while it is still in `allowedUsers`; defaults to the first person in `allowedUsers` |
+| `ownerUnionId` | Explicit primary admin by `on_xxx`, which can be copied between one person's bots. Only counts while the same `on_xxx` is listed in `allowedUsers` and resolves; together with `ownerOpenId`, both must name the same person, otherwise no primary admin is set explicitly |
 | `allowedChatGroups` | Groups (`oc_xxx`) where anyone can talk to the bot. Admin actions still require `allowedUsers` |
 | `p2pOpen` | `true` lets anyone within the Feishu app's availability scope DM the bot (talk only). Groups are unaffected |
 | `oncallChats` | Oncall bindings: `[{ "chatId": "oc_xxx", "workingDir": "~/projects/foo" }]`. See [Oncall](/en/oncall) |
@@ -619,9 +622,10 @@ Edit it visually in Dashboard "Bot Config → Message Cards → Final answer fee
 | `senderTagHideEmail` | Off by default. When on, the `<sender>` tag leaves out the email; name and ID stay |
 | `hideLocalAddresses` | Off by default: model replies reach Feishu as written. When on, host paths and local service addresses are kept out of replies. See [Hide development host addresses](#hide-local-addresses) below |
 | `promptInjection` | `"default"` (default) or `"none"`. `none` is zero-injection mode: botmux adds no system prompt or reminders, passes only the task and attachments, and forwards the final answer automatically. See below |
-| `envelopeInjection` | Claude Code only: `auto` moves the per-turn reminder into a hook, so the terminal input box shows only the message itself. Default `off` keeps it as is |
-| `topicUnavailablePolicy` | What to do when the original topic is deleted or unavailable. See [Topic unavailable policy](/en/topic-unavailable-policy) |
+| `topicUnavailablePolicy` | What to do when the original topic is unavailable. See [Topic unavailable policy](/en/topic-unavailable-policy) |
 | `turnResults` | Structured per-turn results for external systems to read. See [Turn results](/en/turn-results) |
+
+> For Claude Code on local backends with the `UserPromptSubmit` hook installed, per-turn context injection via hook is now enabled by default (falling back automatically to inline when zero-injection is set, on remote backends, in non-loopback sandboxes, or when the hook is absent). Legacy `envelopeInjection` entries in existing `bots.json` files are compatibly ignored without errors.
 
 ### Auto-forward final reply (`replyDelivery: "transcript"`)
 
@@ -692,7 +696,7 @@ When off (the default), replies and cards are sent as written and no related rul
 - Reply processing and the per-turn reminder apply immediately; the full rule in the system prompt applies from the next new session.
 - The Dashboard switch "Bot Config → Message Cards → Development host addresses" writes this field.
 
-### Zero prompt injection (`promptInjection: "none"`)
+### Zero prompt injection (`promptInjection: "none"`) {#zero-prompt-injection}
 
 For multi-agent pipelines where a lead bot hands out work and sub-bots just execute, or whenever you don't want botmux adding anything to the prompt.
 

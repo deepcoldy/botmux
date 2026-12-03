@@ -4,7 +4,7 @@ import { runInNewContext } from 'node:vm';
 import { transpileModule, ModuleKind, ScriptTarget } from 'typescript';
 import { describe, it, expect, vi } from 'vitest';
 import { cliAdapterBindsOwnershipPid } from '../src/adapters/cli/ownership-pid.js';
-import { CODEX_LEAF_SEARCH_DEPTH, cliIdForComm, createElapsedDeadline, findLaunchedCliPid, isClaudeMetadataProbeArgv, wrapperGenericLauncherComm, isNonInteractiveCodexArgv, launcherRetryStillValid, processExecutableArgvSlots, scheduleWrapperRealCliPid } from '../src/core/session-discovery.js';
+import { CODEX_LEAF_SEARCH_DEPTH, cliIdForComm, createElapsedDeadline, findLaunchedCliPid, isClaudeMetadataProbeArgv, wrapperGenericLauncherComm, isNonInteractiveCodexArgv, launcherRetryStillValid, managedCodexLeafExecutable, processExecutableArgvSlots, scheduleWrapperRealCliPid } from '../src/core/session-discovery.js';
 import { sameExecutableObject } from '../src/services/cli-install-identity.js';
 import { isProgramStatusRelayArgv } from '../src/core/program-status-relay-launch.js';
 import { unwrapBotmuxLaunchLayers } from '../src/core/launch-layers.js';
@@ -130,7 +130,9 @@ function runWorkerWiring(late: boolean, options: {
   /** This spawn wrapped the CLI in the OSC 7501 relay / backend reused an existing pane. */
   relayLaunched?: boolean;
   reattached?: boolean;
-  cliRuntime?: { source: string; executable: string };
+  cliRuntime?: { id?: string; source: string; executable: string };
+  nodeLauncher?: boolean;
+  resolvedCliExecutable?: string;
   /** The pane pid is the owned-scope supervisor; resolve to this payload pid. */
   scopePayloadPid?: number;
   /** Which pid is the scope supervisor (default: the pane, 100). */
@@ -231,6 +233,7 @@ function runWorkerWiring(late: boolean, options: {
     options.exited?.includes(pid) ? undefined
       : options.processStarts ? options.processStarts[pid] : `birth-${pid}`;
   const context = {
+    cliAdapter: { resolvedBin: options.resolvedCliExecutable ?? options.cliRuntime?.executable },
     cfg: {
       cliId: options.cliId ?? 'codex', wrapperCli: options.wrapperCli ?? 'launcher', workingDir: '/work',
       ...(options.cliRuntime ? { cliRuntime: options.cliRuntime } : {}),
@@ -246,6 +249,11 @@ function runWorkerWiring(late: boolean, options: {
     // wiring runs in this VM without worker.ts's declaration, so supply its
     // initial value. It is only read inside the slice, never assigned.
     cliSpawnGeneration: 0,
+    lastSpawnTraexAppliedProcess: undefined,
+    // The slice calls this closure (declared earlier in spawnCliBody, outside
+    // the slice) after it resolves the real CLI leaf. PID resolution is what
+    // this suite covers; the lease bookkeeping is exercised elsewhere.
+    attachTraexLeaseCli: vi.fn(),
     scopePayloadLauncherActive: options.scopeLaunched ?? options.scopePayloadPid !== undefined,
     lastSpawnOuterBwrapActive: false, lastSpawnTraexLauncherActive: false, lastSpawnCodexLauncherActive: false,
     lastSpawnCodexExecutable: undefined,
@@ -260,6 +268,10 @@ function runWorkerWiring(late: boolean, options: {
     process: { env: {} }, cliPidMarker: undefined,
     cliAdapterBindsOwnershipPid,
     findLaunchedCliPid: findLaunchedCliPidMock, cliIdForComm, isClaudeMetadataProbeArgv,
+    managedCodexLeafExecutable: (runtime: Parameters<typeof managedCodexLeafExecutable>[0]) =>
+      managedCodexLeafExecutable(runtime, path => options.nodeLauncher
+        && path === (options.resolvedCliExecutable ?? options.cliRuntime?.executable)
+        ? '#!/usr/bin/env node\n' : undefined),
     scheduleWrapperRealCliPid: (pid: number, deps: Parameters<typeof scheduleWrapperRealCliPid>[1]) =>
       scheduleWrapperRealCliPid(pid, { ...deps, now: scheduler.now }),
     createElapsedDeadline: (maxElapsedMs: number | undefined) => createElapsedDeadline(maxElapsedMs, scheduler.now),
@@ -290,6 +302,7 @@ function runWorkerWiring(late: boolean, options: {
     readComm: (pid: number) => (pid === 100 ? (options.comm ?? 'node') : (options.childComms?.[pid] ?? 'claude')),
     readCwd: () => '/work',
     readProcessStartIdentity: currentProcessStart,
+    readAttestedProcessStartIdentity: currentProcessStart,
     readRunningExeIdentity: (pid: number, expectedProcStart?: string) => {
       const path = options.runningExes?.[pid];
       const procStart = currentProcessStart(pid);
@@ -311,7 +324,13 @@ function runWorkerWiring(late: boolean, options: {
   };
   // The REAL layer walk and TRAE leaf resolver, probing the same synthetic
   // process table.
-  const traexProbes = { childrenOf: context.getChildPids, commOf: context.readComm };
+  const traexProbes = {
+    childrenOf: context.getChildPids,
+    commOf: context.readComm,
+    cmdlineOf: context.readCmdline,
+    isZombie: context.isZombieProcess,
+    processStartOf: context.readAttestedProcessStartIdentity,
+  };
   Object.assign(context, {
     resolveTraexOwnershipPid: (pid: number, active: boolean) => resolveTraexOwnershipPid(pid, active, traexProbes),
     scheduleTraexLeafPidResolve: (pid: number, deps: Parameters<typeof scheduleTraexLeafPidResolve>[1]) =>
@@ -368,6 +387,28 @@ describe('worker wrapper PID wiring', () => {
     expect(result.backend.cliPid).toBe(200);
     expect(result.bridgeCliPid).toBe(200);
     expect(lastPublishedPid(result)).toBe(200);
+  });
+
+  it('republishes an execed root when a synchronously bound probe exits before the first tick', () => {
+    const options = {
+      cliId: 'traex', wrapperCli: '', scopeLaunched: false,
+      comm: 'node', relayChildren: [200], childComms: { 200: 'traex' } as Record<number, string>,
+      beforeTimers: (scope: Record<string, any>) => {
+        // The real synchronous wiring selects the helper before the resolver's
+        // timer starts. The root then execs TRAE inside that first-tick window.
+        expect(scope.backend.cliPid).toBe(200);
+        expect(scope.bridgeCliPid).toBe(200);
+        scope.publishLocalProcessAttestation.mockClear();
+        scope.attachTraexLeaseCli.mockClear();
+        options.comm = 'traex';
+        options.childComms[200] = 'node';
+      },
+    };
+    const result = runWorkerWiring(false, options);
+    expect(result.backend.cliPid).toBe(100);
+    expect(result.bridgeCliPid).toBe(100);
+    expect(publicationPids(result)).toEqual([100]);
+    expect(result.attachTraexLeaseCli.mock.calls).toEqual([[100]]);
   });
 
   it.each([false, true])('discovers a delayed TRAE child without a sandbox or wrapperCli setting (late PID=%s)', late => {
@@ -1844,6 +1885,41 @@ describe('worker wrapper PID wiring', () => {
     expect(rootedCalls.length).toBe(2);
   });
 
+  it.each([false, true])('binds the native Codex leaf below two configured Node launchers (late PID=%s)', late => {
+    const result = runWorkerWiring(late, {
+      wrapperCli: '', realCodexSearch: true, nodeLauncher: true,
+      cliRuntime: { id: 'custom-codex', source: 'configured', executable: '/opt/test/custom-codex' },
+      relayChildren: [150], children: { 150: [200] },
+      childComms: { 150: 'node', 200: 'codex' },
+    });
+    expect(result.backend.cliPid).toBe(200);
+    expect(result.bridgeCliPid).toBe(200);
+    expect(lastPublishedPid(result)).toBe(200);
+  });
+
+  it.each([false, true])('keeps exact matching for a configured renamed native binary (late PID=%s)', late => {
+    const result = runWorkerWiring(late, {
+      wrapperCli: '', realCodexSearch: true,
+      cliRuntime: { id: 'custom-codex', source: 'configured', executable: '/opt/test/alias-cdx' },
+      relayChildren: [150], children: { 150: [200] },
+      childComms: { 150: 'codex', 200: 'alias-cdx' },
+    });
+    expect(result.backend.cliPid).toBe(200);
+    expect(lastPublishedPid(result)).toBe(200);
+  });
+
+  it.each([false, true])('uses the resolved Node launch script for a configured bare command (late PID=%s)', late => {
+    const result = runWorkerWiring(late, {
+      wrapperCli: '', realCodexSearch: true, nodeLauncher: true,
+      cliRuntime: { id: 'arbitrary-distribution', source: 'configured', executable: 'custom-codex' },
+      resolvedCliExecutable: '/opt/test/launcher.js',
+      relayChildren: [150], children: { 150: [200] },
+      childComms: { 150: 'node', 200: 'codex' },
+    });
+    expect(result.backend.cliPid).toBe(200);
+    expect(lastPublishedPid(result)).toBe(200);
+  });
+
   it.each([false, true])('forwards the configured custom codex executable to BOTH resolve sites (late PID=%s)', late => {
     // Renamed Codex-compatible runtime: the child never forks, so every
     // descendant probe — the synchronous resolve and the full startup window —
@@ -2022,6 +2098,34 @@ describe('findLaunchedCliPid()', () => {
     const t: Record<number, number[]> = { 500: [501], 501: [] };
     const c: Record<number, string> = { 500: 'bwrap', 501: 'bwrap' };
     expect(findLaunchedCliPid(500, 'traex', 6, { childrenOf: (pid) => t[pid] ?? [], commOf: (pid) => c[pid] })).toBeNull();
+  });
+
+  it.each(['cursor-agent-local', 'cursor-agent-lo'])('finds Agent Local below a persistent wrapper by comm (%s)', localComm => {
+    const tree: Record<number, number[]> = { 100: [101], 101: [] };
+    expect(findLaunchedCliPid(100, 'cursor', 6, {
+      childrenOf: pid => tree[pid] ?? [],
+      commOf: pid => ({ 100: 'sh', 101: localComm })[pid],
+      cmdlineOf: () => ['/opt/cursor-agent-local', '--authless'],
+    })).toBe(101);
+  });
+
+  it('finds a MainThread Agent Local leaf below bwrap by executable argv', () => {
+    const tree: Record<number, number[]> = { 500: [501], 501: [502], 502: [] };
+    const comm: Record<number, string> = { 500: 'bwrap', 501: 'bwrap', 502: 'MainThread' };
+    expect(findLaunchedCliPid(500, 'cursor', 6, {
+      childrenOf: pid => tree[pid] ?? [],
+      commOf: pid => comm[pid],
+      cmdlineOf: pid => pid === 502 ? ['/opt/cursor-agent-local', '--authless', '--disable-auto-update'] : [],
+    })).toBe(502);
+  });
+
+  it('does not identify Agent Local from an arbitrary MainThread program argument', () => {
+    const tree: Record<number, number[]> = { 100: [101], 101: [] };
+    expect(findLaunchedCliPid(100, 'cursor', 6, {
+      childrenOf: pid => tree[pid] ?? [],
+      commOf: pid => ({ 100: 'sh', 101: 'MainThread' })[pid],
+      cmdlineOf: () => ['node', '/srv/unrelated.js', '/opt/cursor-agent-local'],
+    })).toBeNull();
   });
 
   it('terminates on cycles in the reported tree (seen guard)', () => {
@@ -2308,4 +2412,29 @@ describe('scheduleWrapperRealCliPid()', () => {
     expect(discoveries).toBe(2);
     expect(sch.pending()).toBe(0);
   });
+});
+
+describe('configured Codex launch script discovery', () => {
+  it.each([
+    ['#!/usr/bin/env node\n', undefined],
+    ['#!/usr/bin/env -S node --no-warnings\n', undefined],
+    ['#!/usr/bin/env /usr/bin/node\n', undefined],
+    ['#!/usr/bin/env -S /usr/bin/node --no-warnings\n', undefined],
+    ['#!/opt/node/bin/nodejs\n', undefined],
+    ['#!/bin/sh\n', '/opt/test/alias-cdx'],
+    ['#!/usr/bin/env node-wrapper\n', '/opt/test/alias-cdx'],
+    [undefined, '/opt/test/alias-cdx'],
+  ] as const)('chooses the native filter from the interpreter %s', (head, expected) => {
+    const runtime = { id: 'arbitrary-distribution', source: 'configured' as const, executable: '/opt/test/alias-cdx' };
+    expect(managedCodexLeafExecutable(runtime, () => head)).toBe(expected);
+  });
+});
+
+it('keeps Node flag parsing constrained to its executable script slot', () => {
+  expect(processExecutableArgvSlots('node', ['node', '--no-warnings', '/opt/launcher.js', '/opt/other.js']))
+    .toEqual(['node', '/opt/launcher.js']);
+  expect(processExecutableArgvSlots('node', ['node', '--require', '/opt/preload.js', '/opt/launcher.js']))
+    .toEqual(['node']);
+  expect(processExecutableArgvSlots('python', ['python', '--no-warnings', '/opt/launcher.py']))
+    .toEqual(['python']);
 });

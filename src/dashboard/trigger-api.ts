@@ -1,3 +1,4 @@
+import { webhookCredentialProofHeader } from '../platform/webhook-user.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import type { TriggerRequest, TriggerResponse } from '../services/trigger-types.js';
@@ -103,10 +104,12 @@ export async function dispatchTriggerRequest(
   body: TriggerRequest,
   deps: TriggerApiDeps,
   logContext?: TriggerDispatchLogContext,
+  webhookUser?: { email: string; credentialProof?: string },
 ): Promise<{ status: number; body: TriggerResponse }> {
   // Both turn and workflow are proxied by botId to the owning daemon. Requests
-  // carrying host-only fields use /api/trigger/host so older daemons 404 rather
-  // than silently dropping them; the daemon IPC handler dispatches turn vs workflow.
+  // carrying host-only fields use /api/trigger/host, and requests carrying
+  // actorUnionId use /api/trigger/owner-union, so older daemons 404 rather than
+  // silently dropping them; the daemon IPC handler dispatches turn vs workflow.
   const botId = body.target.botId;
   if (!botId) {
     return {
@@ -116,15 +119,21 @@ export async function dispatchTriggerRequest(
   }
 
   const hostFields = body.runAs !== undefined || body.options?.workingDir !== undefined;
-  const daemonPath = hostFields
-    ? '/api/trigger/host'
-    : body.actor === 'owner' ? '/api/trigger/owner' : '/api/trigger';
+  const ownerUnion = body.actorUnionId !== undefined;
+  let daemonPath = '/api/trigger';
+  if (webhookUser) daemonPath = '/api/trigger/webhook-user';
+  else if (ownerUnion) daemonPath = '/api/trigger/owner-union';
+  else if (hostFields) daemonPath = '/api/trigger/host';
+  else if (body.actor === 'owner') daemonPath = '/api/trigger/owner';
   let upstream: Response;
   try {
     upstream = await deps.proxyToDaemon(botId, daemonPath, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body),
+      headers: {
+        'content-type': 'application/json',
+        ...(webhookUser?.credentialProof ? { [webhookCredentialProofHeader]: webhookUser.credentialProof } : {}),
+      },
+      body: JSON.stringify(webhookUser ? { ...body, runAs: webhookUser.email, payloadTrusted: undefined } : body),
     });
   } catch (error: any) {
     upstream = new Response(JSON.stringify({
@@ -147,14 +156,16 @@ export async function dispatchTriggerRequest(
     };
   }
 
-  if (hostFields && upstream.status === 404 && parsed.errorCode === undefined) {
-    // An older daemon has no /api/trigger/host route. Its router 404 carries no
+  if ((webhookUser || hostFields || ownerUnion) && upstream.status === 404 && parsed.errorCode === undefined) {
+    // An older daemon has no such route. Its router 404 carries no
     // errorCode; a current daemon's session_not_found DOES, so do not mask that
     // legitimate target failure as an upgrade problem.
     upstream = new Response(JSON.stringify({
       ok: false,
       errorCode: 'daemon_upgrade_required',
-      error: 'target daemon does not support runAs/options.workingDir; upgrade it before using these fields',
+      error: webhookUser
+        ? 'target daemon does not support verified user webhooks; upgrade it before sending these requests'
+        : 'target daemon does not support runAs/options.workingDir/actorUnionId; upgrade it before using these fields',
     }), { status: 503, headers: { 'content-type': 'application/json' } });
     parsed = await upstream.json() as TriggerResponse;
   }

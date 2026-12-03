@@ -14,6 +14,7 @@ const forkWorkerMock = vi.fn((..._args: any[]) => true);
 const prepareMock = vi.fn(async (..._args: any[]) => {});
 const waitExitMock = vi.fn((worker: any) => new Promise(resolve => worker.once('exit', () => resolve(true))));
 const destroyPaneMock = vi.fn();
+const resolveTranscriptMock = vi.fn();
 let activeDs: any;
 
 vi.mock('../src/core/worker-pool.js', () => ({
@@ -56,6 +57,9 @@ vi.mock('../src/core/failed-turn-recovery.js', async importOriginal => ({
   recoverFailedTurn: (...a: any[]) => recoverMock(...a),
 }));
 vi.mock('../src/services/session-store.js', () => ({ updateSession: () => {} }));
+vi.mock('../src/services/transcript-resolver.js', () => ({
+  resolveSessionTranscriptPath: (...args: any[]) => resolveTranscriptMock(...args),
+}));
 vi.mock('../src/core/session-mutation-guard.js', () => ({ hasProtectedSessionMutationOwnership: () => false }));
 vi.mock('../src/im/lark/event-dispatcher.js', () => ({ canTalk: () => true, canOperate: () => true }));
 
@@ -126,6 +130,8 @@ async function settle(): Promise<void> {
 describe('quota fallback chain switch', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    resolveTranscriptMock.mockReset();
+    resolveTranscriptMock.mockReturnValue(null);
     forkWorkerMock.mockImplementation(() => true);
     prepareMock.mockImplementation(async () => {});
     waitExitMock.mockImplementation((worker: any) => new Promise(resolve => worker.once('exit', () => resolve(true))));
@@ -175,6 +181,38 @@ describe('quota fallback chain switch', () => {
     expect(reply).toHaveBeenCalledTimes(1);
     expect(reply.mock.calls[0]![0]).toContain('TRAE · GPT-6.1-Sol');
     expect(fallThrough).not.toHaveBeenCalled();
+  });
+
+  it('includes a resolved transcript only when its kind carries conversation history', async () => {
+    const transcriptPath = '/tmp/claude/native-session.jsonl';
+    resolveTranscriptMock.mockReturnValue({ path: transcriptPath, kind: 'claude' });
+    const ds = makeDs();
+    activeDs = ds;
+    expect(startQuotaFallbackChainSwitch(ds, trigger(ds).args)).toBe(true);
+    await settle();
+
+    const [, input] = forkWorkerMock.mock.calls[0]!;
+    expect(input.content).toContain(transcriptPath);
+  });
+
+  it.each([
+    { cliId: 'atomcode', kind: 'atomcode', path: '/tmp/atomcode/session.index' },
+    { cliId: 'minimax', kind: 'minimax', path: '/tmp/minimax/runtime-state.sqlite' },
+    { cliId: 'claude-code', kind: 'future-usage-store', path: '/tmp/future/usage.db' },
+  ])('omits $kind metadata from the conversation handoff', async ({ cliId, kind, path }) => {
+    registerBot({
+      larkAppId: APP, larkAppSecret: 'secret', cliId, allowedUsers: ['ou_owner'],
+      quotaFallbackChain: { enabled: true, kinds: ['usage', 'rate'], steps: [{ cliId: 'traex' }] },
+    } as any);
+    resolveTranscriptMock.mockReturnValue({ path, kind });
+    const ds = makeDs({}, { cliId, cliSessionId: 'native-session-1' });
+    activeDs = ds;
+    expect(startQuotaFallbackChainSwitch(ds, trigger(ds).args)).toBe(true);
+    await settle();
+
+    const [, input] = forkWorkerMock.mock.calls[0]!;
+    expect(input.content).not.toContain(path);
+    expect(input.content).toContain('botmux history');
   });
 
   it('carries the interrupted input attachments into a fresh CLI without relying on a transcript', async () => {

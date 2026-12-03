@@ -24,10 +24,14 @@ import { withFileLockSync } from '../utils/file-lock.js';
 export const MAX_SCHEDULE_RUN_LOG_ENTRIES = 100;
 export const MAX_SCHEDULE_RUN_LOG_ERROR_BYTES = 2 * 1024;
 
-export type ScheduleRunTrigger = 'scheduler' | 'dashboard';
+/** `message`: fired by a bot message matching the task's messageTrigger. */
+export type ScheduleRunTrigger = 'scheduler' | 'dashboard' | 'message';
 export type ScheduleRunOutcome = 'model_dispatched' | 'precondition_skipped' | 'calendar_skipped' | 'error';
 export type ScheduleRunPrecondition = 'not_checked' | 'none' | 'disabled' | 'passed' | 'skipped' | 'error';
-export type ScheduleRunTargetOutcome = 'model_dispatched' | 'error';
+/** Per-target dispatch fact. `deferred` means this target's input was held
+ *  behind a managed-runtime handoff; it is not a run-log terminal state and
+ *  the run's own outcome stays unset until every target settles. */
+export type ScheduleRunTargetOutcome = 'model_dispatched' | 'deferred' | 'error';
 
 export interface ScheduleRunTargetResult {
   chatId: string;
@@ -51,6 +55,8 @@ export interface ScheduleRunLogEntry {
   error?: string;
   /** Per-chat dispatch results for multi-chat tasks. Absent on legacy records. */
   targetResults?: ScheduleRunTargetResult[];
+  /** `trigger: 'message'` only: the Lark message id that fired this run. */
+  triggerMessageId?: string;
   /** Preserve dispatch facts while late delivery observations correct the row. */
   deliveryFailureBaseline?: {
     outcome: ScheduleRunOutcome;
@@ -73,7 +79,7 @@ export interface ScheduleRunLogPage {
   hasMore: boolean;
 }
 
-const TRIGGERS = new Set<ScheduleRunTrigger>(['scheduler', 'dashboard']);
+const TRIGGERS = new Set<ScheduleRunTrigger>(['scheduler', 'dashboard', 'message']);
 const OUTCOMES = new Set<ScheduleRunOutcome>([
   'model_dispatched',
   'precondition_skipped',
@@ -88,7 +94,7 @@ const PRECONDITIONS = new Set<ScheduleRunPrecondition>([
   'skipped',
   'error',
 ]);
-const TARGET_OUTCOMES = new Set<ScheduleRunTargetOutcome>(['model_dispatched', 'error']);
+const TARGET_OUTCOMES = new Set<ScheduleRunTargetOutcome>(['model_dispatched', 'deferred', 'error']);
 
 function assertNonEmpty(value: unknown, label: string): asserts value is string {
   if (typeof value !== 'string' || value.length === 0) {
@@ -231,6 +237,8 @@ function projectEntry(value: unknown, expectedTaskId?: string): ScheduleRunLogEn
     typeof raw.additionalPrompt !== 'boolean' ||
     (raw.errorCode !== undefined && typeof raw.errorCode !== 'string') ||
     (raw.error !== undefined && typeof raw.error !== 'string') ||
+    (raw.triggerMessageId !== undefined
+      && (typeof raw.triggerMessageId !== 'string' || !/^om_[A-Za-z0-9_-]{1,128}$/.test(raw.triggerMessageId))) ||
     targetResults === null || (baseline && (!OUTCOMES.has(baseline.outcome)
       || (baseline.errorCode !== undefined && typeof baseline.errorCode !== 'string')
       || (baseline.error !== undefined && typeof baseline.error !== 'string') || baselineTargets === null))
@@ -254,6 +262,7 @@ function projectEntry(value: unknown, expectedTaskId?: string): ScheduleRunLogEn
       ? { error: truncateUtf8(raw.error, MAX_SCHEDULE_RUN_LOG_ERROR_BYTES) }
       : {}),
     ...(targetResults !== undefined ? { targetResults } : {}),
+    ...(typeof raw.triggerMessageId === 'string' ? { triggerMessageId: raw.triggerMessageId } : {}),
     ...(baseline ? { deliveryFailureBaseline: { outcome: baseline.outcome,
       ...(baseline.errorCode !== undefined ? { errorCode: baseline.errorCode } : {}),
       ...(baseline.error !== undefined ? { error: truncateUtf8(baseline.error, MAX_SCHEDULE_RUN_LOG_ERROR_BYTES) } : {}),
@@ -402,6 +411,19 @@ export function queryScheduleRunLogs(
     offset,
     hasMore: offset + limit < logs.length,
   };
+}
+
+/** Host-side provenance for pre-trigger scheduledRun rows. Missing history is
+ * different from a read failure: callers may retain on the latter, but must not
+ * guess scheduler/dashboard semantics on the former. */
+export function findScheduleRunTrigger(
+  taskId: string,
+  runId: string,
+  appId: string,
+  dataDir: string = config.session.dataDir,
+): ScheduleRunTrigger | undefined {
+  return queryScheduleRunLogs(taskId, { limit: MAX_SCHEDULE_RUN_LOG_ENTRIES }, appId, dataDir)
+    .logs.find(entry => entry.id === runId)?.trigger;
 }
 
 /** Delete only the selected task's history. Returns whether a file existed. */

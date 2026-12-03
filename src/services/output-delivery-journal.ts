@@ -37,6 +37,7 @@ export interface OutputDeliveryRecord extends OutputSnapshot {
  * This journal records the shared recovery owner and frozen destination. */
 export class OutputDeliveryJournal {
   private readonly db: DatabaseSyncLike;
+  private closed = false;
   private readonly scanCursors = new Map<string, { after: { createdAt: number; id: string }; upperRowId: number }>();
   readonly filename: string;
   constructor(dataDir: string, readonly appId: string) {
@@ -58,7 +59,12 @@ export class OutputDeliveryJournal {
       CREATE TABLE IF NOT EXISTS output_effects(output_id TEXT NOT NULL,effect_key TEXT NOT NULL,state TEXT NOT NULL,receipt TEXT,PRIMARY KEY(output_id,effect_key));`);
     chmodSync(this.filename, 0o600);
   }
-  close(): void { this.db.close(); }
+  get isClosed(): boolean { return this.closed; }
+  close(): void {
+    if (this.closed) return;
+    this.db.close();
+    this.closed = true;
+  }
   private transaction<T>(run: () => T): T {
     this.db.exec('BEGIN IMMEDIATE');
     try { const result = run(); this.db.exec('COMMIT'); return result; }
@@ -248,6 +254,6 @@ const journals = new Map<string, OutputDeliveryJournal>();
 export function outputDeliveryJournal(dataDir: string, appId: string): OutputDeliveryJournal {
   const key = `${dataDir}:${appId}`;
   let journal = journals.get(key);
-  if (!journal) { journal = new OutputDeliveryJournal(dataDir, appId); journals.set(key, journal); }
+  if (!journal || journal.isClosed) { journal = new OutputDeliveryJournal(dataDir, appId); journals.set(key, journal); }
   return journal;
 }

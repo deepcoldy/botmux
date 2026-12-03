@@ -6,6 +6,7 @@ import { hostname, networkInterfaces } from 'node:os';
 import { WebSocket, type RawData } from 'ws';
 import { setPlatformTeams, clearPlatformBinding, type PlatformBinding, type PlatformTeam } from './binding.js';
 import { registerPlatformTunnelBridge } from './tunnel-peers.js';
+import { registerWebhookUserKey, clearWebhookUserKey } from './webhook-user.js';
 
 /** 本机一个 botmux bot 的概要（上报给平台，供团队页「人→机器→bot」展示 + 拉群）。 */
 export interface PlatformBotInfo {
@@ -81,6 +82,11 @@ const WS_BACKPRESSURE_PROBE_MS = 20;
 // 本地 dashboard FIN 后，等 WebSocket 把已排队的帧刷完并收到对端 close 的上限；
 // 到点仍未收到就硬收尾，别把 socket 永久挂着。
 const WS_CLOSE_FLUSH_TIMEOUT_MS = 30_000;
+
+/** Text+base64 data-channel raw chunk limit (48 KiB -> 64 KiB base64 JSON frame). */
+const TEXT_BASE64_CHUNK_BYTES = 48 * 1024;
+
+export type TunnelDataEncoding = 'binary' | 'base64';
 
 // 控制连接并行拨号（happy-eyeballs）：一轮并行拨几条、谁先握手成功用谁，兜住入口 VIP 对新建连接
 // ~35% 的黑洞。单条超时给足 TLS 握手时间（好连接 ~40ms，黑洞则等满超时判负）。
@@ -223,8 +229,12 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
   }
 
   // 采纳某条已握手成功的控制连接：重置重连退避、挂正式收发 handler、发 register、起心跳。
+  let dataEncoding: TunnelDataEncoding = 'binary';
+
   function adoptControl(sock: WebSocket): void {
     ws = sock;
+    dataEncoding = 'binary';
+    registerWebhookUserKey(sock, opts.binding.machineId, undefined);
     controlDials = null;
     backoff = BACKOFF_MIN_MS;
     opts.log('隧道已连接平台');
@@ -248,13 +258,16 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
     }, CONTROL_PING_MS);
 
     sock.on('message', (data) => {
-      let msg: { type?: string; streamId?: string; teamId?: string; teamName?: string; rev?: string; teams?: unknown[] };
+      let msg: { type?: string; streamId?: string; teamId?: string; teamName?: string; rev?: string; teams?: unknown[]; machineId?: string; webhookIdentityKey?: string; dataEncoding?: string };
       try {
         msg = JSON.parse(data.toString());
       } catch {
         return;
       }
-      if (msg.type === 'open-stream' && msg.streamId) {
+      if (msg.type === 'registered' && ws === sock && !stopped && msg.machineId === opts.binding.machineId) {
+        registerWebhookUserKey(sock, opts.binding.machineId, msg.webhookIdentityKey);
+        dataEncoding = msg.dataEncoding === 'base64' ? 'base64' : 'binary';
+      } else if (msg.type === 'open-stream' && msg.streamId) {
         openDataStream(msg.streamId);
       } else if (msg.type === 'join-team' && msg.teamId) {
         joinTeam(msg.teamId, msg.teamName || msg.teamId, sock);
@@ -275,6 +288,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
     });
 
     sock.on('close', () => {
+      clearWebhookUserKey(sock);
       cleanupSock();
       scheduleReconnect();
     });
@@ -307,6 +321,8 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
   function sendRegister(sock: WebSocket): void {
     safeSend(sock, {
       type: 'register',
+      webhookIdentityV1: true,
+      webhookToolCredentialV1: true,
       name: opts.binding.name || hostname(),
       botmuxVersion: opts.getVersion(),
       dashboardToken: opts.getDashboardToken() || '',
@@ -352,6 +368,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
   // 平台同时已吊销该 machine token，故即便这条消息没送达、旧 token 重连也会被握手拒掉（401）。
   // dashboard 进程本身不退出——本机 bot 照常跑，只是不再对平台暴露；下次 `botmux bind` 即可重新绑定。
   function handleUnbound(sock: WebSocket): void {
+    clearWebhookUserKey(sock);
     opts.log('平台已解绑本机，清除本地绑定并停止隧道');
     stopped = true; // 必须先置位：下面 close 会触发 scheduleReconnect，stopped 让它早退、不再重连
     cleanupSock();
@@ -376,7 +393,9 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
   }
 
   function openDataStream(streamId: string): void {
-    const url = `${base}/tunnel/data?token=${tokenQ}&stream=${encodeURIComponent(streamId)}`;
+    const encoding = dataEncoding;
+    const encQuery = encoding === 'base64' ? '&enc=base64' : '';
+    const url = `${base}/tunnel/data?token=${tokenQ}&stream=${encodeURIComponent(streamId)}${encQuery}`;
     const startedAt = Date.now();
     let won = false;               // 本 stream 是否已有连接胜出并桥接
     let wave = 0;
@@ -391,7 +410,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
       }
       inflight.clear();
       // 数据流必须关 permessage-deflate（连接创建时已设），否则大文件帧经网关压缩协商错位 → RSV1 断流。
-      bridgeDataChannel(winner, opts.getDashboardPort());
+      bridgeDataChannel(winner, opts.getDashboardPort(), { encoding });
     };
 
     // 每波并行拨 DATA_DIAL_PARALLEL 条，谁先 open 谁胜出；一波全黑洞/失败才进下一波（有界）。
@@ -495,12 +514,17 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
  * 导出而非内联在 `openDataStream` 里，是为了让测试能 import 到**生产这一份**——
  * 早先测试自己复制了一份桥接，结果删掉整段背压/改成发文本都不报红。
  */
-export function bridgeDataChannel(winner: WebSocket, dashboardPort: number): void {
+export function bridgeDataChannel(
+  winner: WebSocket,
+  dashboardPort: number,
+  options?: { encoding?: TunnelDataEncoding },
+): void {
+  const textBase64 = options?.encoding === 'base64';
   const tcp = net.connect(dashboardPort, '127.0.0.1');
   // Lets the dashboard recognise requests that really came through the
   // platform (and only those) as carrying platform-injected identity headers.
   let forgetBridge = (): void => {};
-  tcp.on('connect', () => { forgetBridge = registerPlatformTunnelBridge(tcp.localPort); });
+  tcp.on('connect', () => { forgetBridge = registerPlatformTunnelBridge(tcp.localPort, { textFrames: textBase64 }); });
   tcp.on('close', () => forgetBridge());
   // 交互式终端关 Nagle：终端输出常被拆成「回显字符 + 光标/颜色控制序列」这类分帧小包，
   // Nagle 会把紧随其后的小包扣到对端 delayed-ACK(~40ms)才发出。网页终端经平台隧道中转时
@@ -508,7 +532,7 @@ export function bridgeDataChannel(winner: WebSocket, dashboardPort: number): voi
   tcp.setNoDelay(true);
   let killed = false;
   let ending = false;
-  // 「已交给 WebSocket 的字节数」与「被 pong 确认的字节数」，两者之差是反向背压水位，同时是
+  // 「已交给 WebSocket 的字节数」与「被确认的字节数」，两者之差是反向背压水位，同时是
   // finish() 判断排空的依据。声明在 kill/finish 之前：它们会读这些变量，别让顺序变成 TDZ 隐患。
   //
   // ⚠️ pong 只证明对端读到了**那个 ping 之前**发出的字节。闸门暂停期间每 20ms 就补一个 ping，
@@ -517,11 +541,24 @@ export function bridgeDataChannel(winner: WebSocket, dashboardPort: number): voi
   // 对端才读到 4.6MB），本地 FIN 后 finish() 也在对端只读到 4.6MB 时就 close()（#2295）。
   // 所以每个 ping 带上发出时的 `sent`，pong 原样回带（RFC 6455 要求 pong 与 ping 的应用数据
   // 相同；Node ws、Bun 1.4.3/1.4.4、平台侧的 Node ws 服务端都实测原样回带），按回带的偏移确认。
+  // base64 JSON 文本模式下改用应用层 `{"p":sent}` → `{"a":sent}` 文本帧确认，兼容会改写或
+  // 吞掉 RFC 6455 ping/pong 载荷的中间网关。
   let sent = 0;
   let acked = 0;
   let probing = false;
   const unacked = (): number => sent - acked;
-  const probe = (): void => { winner.ping(Buffer.from(String(sent))); };
+  const probe = (): void => {
+    if (textBase64) {
+      winner.send(JSON.stringify({ p: sent }), { binary: false });
+      return;
+    }
+    winner.ping(Buffer.from(String(sent)));
+  };
+  const acceptAckOffset = (offset: number): void => {
+    if (Number.isSafeInteger(offset) && offset > acked) acked = Math.min(offset, sent);
+    if (killed) return;
+    if (unacked() <= WS_BACKPRESSURE_BYTES) tcp.resume();
+  };
   /**
    * 硬收尾：双向都会触发 close/error，去重避免重复 destroy。
    *
@@ -576,6 +613,22 @@ export function bridgeDataChannel(winner: WebSocket, dashboardPort: number): voi
   // 别把它读成这一侧的兜底。保留 pause/resume 是因为它在 Node（源码/npm 形态）下真实有效且在
   // Bun 下无害。编译态这一侧待 follow-up。
   winner.on('message', (data: RawData) => {
+    if (textBase64) {
+      let msg: { d?: unknown; a?: unknown };
+      try {
+        msg = JSON.parse(toBuffer(data).toString('utf8')) as { d?: unknown; a?: unknown };
+      } catch {
+        return;
+      }
+      if (typeof msg.a === 'number') acceptAckOffset(msg.a);
+      if (typeof msg.d === 'string' && msg.d.length > 0) {
+        const buf = Buffer.from(msg.d, 'base64');
+        if (buf.length && !tcp.write(buf)) {
+          try { winner.pause(); } catch { /* ignore */ }
+        }
+      }
+      return;
+    }
     const buf = toBuffer(data);
     if (!buf.length) return;
     if (!tcp.write(buf)) {
@@ -588,10 +641,7 @@ export function bridgeDataChannel(winner: WebSocket, dashboardPort: number): voi
   // 水位变量见函数开头（sent/acked/probing）。不用 bufferedAmount：Bun 下恒为 0。
   const onPong = (data: RawData): void => {
     // 回带的偏移之前的字节对端都读到了；读不出偏移的 pong（不是我们的 ping 换来的）不算确认。
-    const offset = Number(toBuffer(data).toString());
-    if (Number.isSafeInteger(offset) && offset > acked) acked = Math.min(offset, sent);
-    if (killed) return;
-    if (unacked() <= WS_BACKPRESSURE_BYTES) tcp.resume();
+    acceptAckOffset(Number(toBuffer(data).toString()));
   };
   winner.on('pong', onPong);
 
@@ -604,10 +654,17 @@ export function bridgeDataChannel(winner: WebSocket, dashboardPort: number): voi
 
   tcp.on('data', (chunk: Buffer) => {
     if (winner.readyState !== winner.OPEN) return;
-    // binary:true 是显式声明，不是必需的保险：实测 ws 对 Buffer 入参本就发二进制帧
-    // （不加也是 isBinary=true、字节逐字不变）。写出来是为了让「这是裸字节桥、
-    // 不许按文本处理」这件事在代码里可见，避免日后有人换成 string 载荷。
-    winner.send(chunk, { binary: true });
+    if (textBase64) {
+      for (let off = 0; off < chunk.length; off += TEXT_BASE64_CHUNK_BYTES) {
+        const slice = chunk.subarray(off, Math.min(off + TEXT_BASE64_CHUNK_BYTES, chunk.length));
+        winner.send(JSON.stringify({ d: slice.toString('base64') }), { binary: false });
+      }
+    } else {
+      // binary:true 是显式声明，不是必需的保险：实测 ws 对 Buffer 入参本就发二进制帧
+      // （不加也是 isBinary=true、字节逐字不变）。写出来是为了让「这是裸字节桥、
+      // 不许按文本处理」这件事在代码里可见，避免日后有人换成 string 载荷。
+      winner.send(chunk, { binary: true });
+    }
     sent += chunk.length;
     if (unacked() > WS_BACKPRESSURE_BYTES) {
       // 每次超水位都要停读：pong 可能在探测周期中途就把 tcp 恢复了，只在「首次超水位」时

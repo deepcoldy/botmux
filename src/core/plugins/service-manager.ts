@@ -19,6 +19,8 @@ import {
 } from './paths.js';
 import {
   getOrCreatePluginCardActionToken,
+  getOrCreatePluginImUserBridgeToken,
+  getOrCreatePluginSubstituteIntentToken,
   getOrCreatePluginWebhookToken,
 } from './card-actions/auth.js';
 import {
@@ -26,9 +28,14 @@ import {
   PLUGIN_CARD_ACTION_TOKEN_ENV,
 } from './card-actions/protocol.js';
 import { PLUGIN_COMMANDS_ENDPOINT_ENV } from './commands/protocol.js';
+import { PLUGIN_IM_USER_BRIDGE_TOKEN_ENV } from './im-user-bridge/protocol.js';
+import {
+  PLUGIN_SUBSTITUTE_INTENT_ENDPOINT_ENV,
+  PLUGIN_SUBSTITUTE_INTENT_TOKEN_ENV,
+} from './substitute-intent/protocol.js';
 import { PLUGIN_WEBHOOK_TOKEN_ENV } from './webhooks/protocol.js';
 import { loadPluginServiceDefinition, type PluginServiceDefinition } from './runtime.js';
-import { changePluginService, readPluginProcesses, type PluginProcessInfo } from './supervisor-client.js';
+import { changePluginService, readPluginProcesses, shutdownPluginSupervisor, type PluginProcessInfo } from './supervisor-client.js';
 import { ensurePluginServicePreload, pluginServiceName, type PluginServiceSpec } from './supervisor-store.js';
 import { isStandaloneBinary } from '../self-spawn.js';
 import type { InstalledPluginRecord, PluginServiceMode, PluginServiceState } from './types.js';
@@ -110,12 +117,13 @@ export function resolveDeclaredServicePort(definition: PluginServiceDefinition):
   return parseValidTcpPort(definition.port) ?? parseValidTcpPort(definition.pm2.env?.PORT);
 }
 
-/** Card actions, Lark slash commands, and webhooks are host → plugin loopback
- * calls: they require a fixed port and receive the per-plugin bearer token. */
+/** Host → plugin loopback callbacks require a fixed port and a bearer token. */
 const hostCallbackContributions = (record: InstalledPluginRecord): boolean =>
   !!record.contributions?.cardActions
   || !!record.contributions?.commands
-  || !!record.contributions?.webhooks;
+  || !!record.contributions?.substituteIntent
+  || !!record.contributions?.webhooks
+  || !!record.contributions?.imUserBridge;
 
 const assertHostCallbackServicePort = (
   record: InstalledPluginRecord,
@@ -124,11 +132,11 @@ const assertHostCallbackServicePort = (
   const fixedPort = parseValidTcpPort(definition.port);
   if (!hostCallbackContributions(record)) return fixedPort;
   if (fixedPort === undefined) {
-    throw new Error(record.contributions?.cardActions
-      ? `plugin_card_actions_fixed_port_required:${record.id}`
-      : record.contributions?.commands
-        ? `plugin_commands_fixed_port_required:${record.id}`
-        : `plugin_webhooks_fixed_port_required:${record.id}`);
+    if (record.contributions?.cardActions) throw new Error(`plugin_card_actions_fixed_port_required:${record.id}`);
+    if (record.contributions?.commands) throw new Error(`plugin_commands_fixed_port_required:${record.id}`);
+    if (record.contributions?.webhooks) throw new Error(`plugin_webhooks_fixed_port_required:${record.id}`);
+    if (record.contributions?.imUserBridge) throw new Error(`plugin_im_user_bridge_fixed_port_required:${record.id}`);
+    throw new Error(`plugin_substitute_intent_fixed_port_required:${record.id}`);
   }
   return fixedPort;
 };
@@ -148,6 +156,9 @@ const publicDefinitionEnv = (record: InstalledPluginRecord, definition: PluginSe
   // into public env / urls() or survive on non-HTTP services.
   delete env[PLUGIN_CARD_ACTION_TOKEN_ENV];
   delete env[PLUGIN_WEBHOOK_TOKEN_ENV];
+  delete env[PLUGIN_IM_USER_BRIDGE_TOKEN_ENV];
+  delete env[PLUGIN_SUBSTITUTE_INTENT_TOKEN_ENV];
+  delete env[PLUGIN_SUBSTITUTE_INTENT_ENDPOINT_ENV];
   if (process.env.SESSION_DATA_DIR?.trim()) {
     env.SESSION_DATA_DIR = dataDir;
   }
@@ -156,6 +167,9 @@ const publicDefinitionEnv = (record: InstalledPluginRecord, definition: PluginSe
   }
   if (record.contributions?.commands) {
     env[PLUGIN_COMMANDS_ENDPOINT_ENV] = record.contributions.commands.endpoint;
+  }
+  if (record.contributions?.substituteIntent) {
+    env[PLUGIN_SUBSTITUTE_INTENT_ENDPOINT_ENV] = record.contributions.substituteIntent.endpoint;
   }
   if (fixedPort !== undefined) env.PORT = String(fixedPort);
   return env;
@@ -173,6 +187,12 @@ const definitionEnv = (record: InstalledPluginRecord, definition: PluginServiceD
     : { ...env };
   if (record.contributions?.webhooks) {
     out[PLUGIN_WEBHOOK_TOKEN_ENV] = getOrCreatePluginWebhookToken(record.id);
+  }
+  if (record.contributions?.imUserBridge) {
+    out[PLUGIN_IM_USER_BRIDGE_TOKEN_ENV] = getOrCreatePluginImUserBridgeToken(record.id);
+  }
+  if (record.contributions?.substituteIntent) {
+    out[PLUGIN_SUBSTITUTE_INTENT_TOKEN_ENV] = getOrCreatePluginSubstituteIntentToken(record.id);
   }
   return out;
 };
@@ -502,7 +522,7 @@ export async function startPluginServices(
 
 export async function stopPluginServices(
   pluginIds?: readonly string[],
-  options: { autoOnly?: boolean } = {},
+  options: { autoOnly?: boolean; shutdownSupervisor?: boolean } = {},
 ): Promise<PluginServiceReport[]> {
   return withPluginServiceLock(async () => {
     const reports: PluginServiceReport[] = [];
@@ -517,13 +537,22 @@ export async function stopPluginServices(
           reports.push(reportFromState(record, 'not-running', state));
           continue;
         }
-        await changePluginService(record.id, 'stop');
+        if (!options.shutdownSupervisor || !isStoppedService(before)) {
+          await changePluginService(record.id, 'stop', undefined, { existingSupervisorOnly: options.shutdownSupervisor });
+        }
         const app = findService(name);
         const state = writeServiceState(record, definition, app);
         reports.push(reportFromState(record, isStoppedService(before) ? 'not-running' : 'stopped', state));
       } catch (err: any) {
         reports.push(reportFromState(record, 'failed', readPluginServiceState(record.id), err?.message ?? String(err)));
       }
+    }
+    if (options.shutdownSupervisor) {
+      const failures = reports.filter(report => report.action === 'failed');
+      if (failures.length > 0) {
+        throw new Error(`plugin_service_stop_failed:${failures.map(report => `${report.pluginId}:${report.warning}`).join(';')}`);
+      }
+      await shutdownPluginSupervisor();
     }
     return reports;
   });

@@ -24,7 +24,7 @@ vi.mock('../src/im/lark/identity-cache.js', () => ({ resolveSender: mocks.sender
 vi.mock('../src/im/lark/client.js', () => ({ replyMessage: mocks.reply, updateMessage: mocks.update, deleteMessage: mocks.withdraw,
   getMessageDetail: mocks.detail, getChatModeStrict: mocks.mode, getChatInviteLink: mocks.invite,
   listThreadMessagesWithContext: mocks.thread, mergeForwardMessages: mocks.merge, forwardMessage: vi.fn(), isBotInChat: mocks.membership }));
-import { handleOncallGroupAction, handleOncallFormAction, retryPendingOncallHandoffs } from '../src/im/lark/oncall-group.js';
+import { handleOncallGroupAction, handleOncallFormAction, reconcileNativeOncallSubmissions, retryPendingOncallHandoffs } from '../src/im/lark/oncall-group.js';
 import { OncallFormStore } from '../src/services/oncall-form-store.js';
 import { OncallGroupStore, type OncallGroupSource } from '../src/services/oncall-group-store.js';
 import { createNativeOncallLink, readNativeOncallResultCandidates } from '../src/services/oncall-platform.js';
@@ -68,11 +68,11 @@ beforeEach(() => {
   vi.stubGlobal('fetch', fetcher);
 });
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.useRealTimers(); rmSync(dir, { recursive: true, force: true }); });
-async function open() {
-  const result = await handleOncallGroupAction({ operator: { open_id: 'ou_actor' }, context: { open_chat_id: source.chatId, open_message_id: source.messageId },
+async function open(origin = source) {
+  const result = await handleOncallGroupAction({ operator: { open_id: 'ou_actor' }, context: { open_chat_id: origin.chatId, open_message_id: origin.messageId },
     action: { value: { action: 'oncall_group_create' } } } as any, appId);
   expect(result.toast.type).toBe('info');
-  return new OncallFormStore(dir).pendingNativeSubmissions(appId)[0];
+  return new OncallFormStore(dir).pendingNativeSubmissions(appId).find(d => d.source.sessionId === origin.sessionId)!;
 }
 function submitted(d: any) {
   rows = [{ id: 1234, tenant_id: 12, source_location: d.nativeSubmission.attempts[0]!.sourceLocation, originator_user: 'actor',
@@ -100,14 +100,147 @@ function queriedRows(init?: RequestInit) {
 }
 const current = (d: any) => new OncallFormStore(dir).use(appId, d.id, 'ou_actor', async value => ({ ...value }), { allowClosed: true });
 
+async function reconcileAndDeliver() {
+  await reconcileNativeOncallSubmissions(appId);
+  await retryPendingOncallHandoffs(appId);
+}
+
 describe('native submission completion', () => {
+  it.each(['direct', 'hosted', 'previously-issued'])('updates the issuing card and forwards to the matching group when its marked URL survives (%s)', async entry => {
+    if (entry !== 'direct') vi.stubEnv('BOTMUX_PUBLIC_URL', 'https://dashboard.example.test');
+    const d = await open();
+    submitted(d);
+    const officialPage = new URL(new URL(d.nativeFormLink!).searchParams.get('url')!);
+    const channel = officialPage.searchParams.get('bizFrom');
+    expect(channel).toMatch(/^botmux_[0-9a-f]{24}$/);
+    if (entry === 'previously-issued') {
+      await new OncallFormStore(dir).use(appId, d.id, 'ou_actor', async draft => {
+        const attempt = draft.nativeSubmission!.attempts[0]!;
+        const legacy = new URL(attempt.sourceLocation);
+        legacy.searchParams.delete('bizFrom');
+        attempt.sourceLocation = legacy.href;
+      });
+    }
+    rows[0].source_location = officialPage.href.slice(0, 200);
+    rows[0].source_type = channel;
+    // Same account, category, and launch time, but a different form and chat.
+    rows.push({ ...rows[0], id: 1235, chat_id: '9999', source_location: 'https://oncall.example.test/', source_type: 'botmux_' + 'f'.repeat(24) });
+    mocks.bot.config.oncallGroup.button = { minTurns: 3 };
+    await reconcileAndDeliver();
+    vi.setSystemTime(started + 21_000);
+    await reconcileAndDeliver();
+    expect(new OncallGroupStore(dir).getRequest(source)).toMatchObject({ status: 'succeeded', flowId: '1234',
+      openChatId: 'oc_destination', forwarded: ['om_q1', 'om_a1', 'om_q2', 'om_a2', 'om_file'] });
+    expect(mocks.update.mock.calls.some(([, message, card]) => message === source.messageId && card.includes('进入人工 Oncall 群'))).toBe(true);
+    const conversions = fetcher.mock.calls.filter(([url]) => url.includes('/chat_id_to_open_chat_id'));
+    expect([...new Set(conversions.map(([url]) => new URL(url).searchParams.get('chat_id')))]).toEqual(['1234567890123']);
+    expect(mocks.invite).toHaveBeenCalledWith(appId, 'oc_destination');
+    expect(mocks.merge).toHaveBeenCalledExactlyOnceWith(appId, ['om_q1', 'om_a1', 'om_q2', 'om_a2', 'om_file'], 'oc_destination', expect.any(String));
+  });
+
+  it.each(['current', 'stale', 'wrong flow', 'wrong chat', 'two orders', 'missing marker', 'navigation referrer'])('verifies the submitting topic and destination for a reused order (%s)', async channel => {
+    vi.stubEnv('BOTMUX_PUBLIC_URL', 'https://dashboard.example.test');
+    const first = await open();
+    const secondSource = { ...source, sessionId: 'session-b', rootId: 'om_bq', questionId: 'om_bq', messageId: 'om_ba' };
+    const groups = new OncallGroupStore(dir);
+    groups.registerTurn(appId, secondSource.sessionId, secondSource.questionId);
+    groups.recordSource({ ...secondSource, cardJson: JSON.stringify({ schema: '2.0', body: { elements: [] } }) });
+    vi.setSystemTime(started + 60_000);
+    const second = await open(secondSource);
+    submitted(second);
+    const created = new Date(started + 8000).toISOString();
+    const launched = new Date(started + 80_000).toISOString();
+    Object.assign(rows[0], {
+      create_time: created, update_time: launched, create_chat_time: launched, oncall_start_time: launched,
+      source_type: new URL((channel === 'current' ? second : first).nativeSubmission!.attempts[0]!.sourceLocation).searchParams.get('bizFrom'),
+    });
+    const attempt = second.nativeSubmission!.attempts[0]!;
+    if (channel !== 'navigation referrer') rows[0].source_location = attempt.hostedSourceLocation;
+    if (channel === 'missing marker') rows[0].source_location = new URL(attempt.sourceLocation).origin;
+    if (channel === 'two orders') rows.push({ ...rows[0], id: 5678, chat_id: '98765' });
+    expect(await new OncallFormStore(dir).recordSidebarReceipt(appId, second.id, attempt.sidebarLink!.token,
+      { flowId: channel === 'wrong flow' ? '911' : '1234', openChatId: channel === 'wrong chat' ? 'oc_other' : 'oc_destination' }, () => mocks.bot.config.oncallGroup)).toBe(true);
+    mocks.thread.mockResolvedValue({ verifiedThread: true, messages: [
+      { message_id: 'om_bq', create_time: String(started + 55_000) },
+      { message_id: 'om_ba', create_time: String(started + 56_000) },
+    ] });
+    vi.setSystemTime(started + 85_000);
+    await reconcileAndDeliver();
+    vi.setSystemTime(started + 110_000);
+    await reconcileAndDeliver();
+    expect(groups.getRequest(source)).toBeUndefined();
+    if (!['current', 'stale'].includes(channel)) {
+      expect(groups.getRequest(secondSource)).toBeUndefined();
+      expect(mocks.merge).not.toHaveBeenCalled();
+      return;
+    }
+    expect(groups.getRequest(secondSource)).toMatchObject({ status: 'succeeded', openChatId: 'oc_destination' });
+    expect(mocks.update.mock.calls.some(([, id, card]) => id === secondSource.messageId && card.includes('进入人工 Oncall 群'))).toBe(true);
+    expect(mocks.merge).toHaveBeenCalledExactlyOnceWith(appId, ['om_bq', 'om_ba'], 'oc_destination', expect.any(String));
+  });
+
+  it.each(['homepage', 'missing', 'malformed', 'conflicting markers', 'conflicting URL channel'])(
+    'never forwards either topic when a reused ticket has a stale channel (%s)', async scenario => {
+      const a = await open();
+      const groups = new OncallGroupStore(dir);
+      const other = { ...source, sessionId: 'session-b', rootId: 'om_bq', questionId: 'om_bq', messageId: 'om_ba' };
+      groups.registerTurn(appId, other.sessionId, other.questionId);
+      groups.recordSource({ ...other, cardJson: JSON.stringify({ schema: '2.0', body: { elements: [] } }) });
+      vi.setSystemTime(started + 1000);
+      const b = await open(other);
+      expect(a.id).not.toBe(b.id);
+      submitted(b);
+      const channel = new URL(a.nativeSubmission!.attempts[0]!.sourceLocation).searchParams.get('bizFrom');
+      expect(channel).toMatch(/^botmux_[a-f0-9]{24}$/);
+      const newerPage = new URL(b.nativeSubmission!.attempts[0]!.sourceLocation);
+      rows[0].source_type = channel;
+      if (scenario === 'homepage') rows[0].source_location = newerPage.origin + '/';
+      if (scenario === 'missing') delete rows[0].source_location;
+      if (scenario === 'malformed') rows[0].source_location = 'unparseable';
+      if (scenario === 'conflicting URL channel') {
+        rows[0].source_type = 'lark';
+        newerPage.searchParams.set('bizFrom', channel!);
+        rows[0].source_location = newerPage.href;
+      }
+      await reconcileAndDeliver();
+      vi.setSystemTime(started + 25_000);
+      await reconcileAndDeliver();
+      expect(fetcher.mock.calls.some(([url]) => url.includes('/chat_id_to_open_chat_id'))).toBe(false);
+      expect(groups.getRequest(source)).toBeUndefined();
+      expect(groups.getRequest(other)).toBeUndefined();
+      expect(mocks.update).not.toHaveBeenCalled();
+      expect(mocks.invite).not.toHaveBeenCalled();
+      expect(mocks.merge).not.toHaveBeenCalled();
+    });
+
+  it('leaves an unmarked ticket unbound even when all routing and timing fields match', async () => {
+    const d = await open();
+    submitted(d);
+    rows[0].source_location = 'https://oncall.example.test/';
+    rows[0].source_type = 'lark';
+    await reconcileAndDeliver();
+    expect(new OncallGroupStore(dir).getRequest(source)).toBeUndefined();
+    expect(mocks.update).not.toHaveBeenCalled();
+    expect(mocks.merge).not.toHaveBeenCalled();
+  });
+
+  it('leaves the source untouched when the ticket carries a conflicting form identity', async () => {
+    const d = await open();
+    submitted(d);
+    rows[0].source_type = new URL(d.nativeSubmission.attempts[0]!.sourceLocation).searchParams.get('bizFrom');
+    rows[0].source_location = 'https://oncall.example.test/chat?bm_form=another-draft';
+    await reconcileAndDeliver();
+    expect(new OncallGroupStore(dir).getRequest(source)).toBeUndefined();
+    expect(mocks.merge).not.toHaveBeenCalled();
+  });
+
   it('adopts a group from an earlier platform draft and forwards the conversation through launch time once', async () => {
     const d = await open(); submitted(d);
     const page = new URL(new URL(d.nativeFormLink!).searchParams.get('url')!);
     expect([...page.searchParams.keys()][0]).toBe('bm_form');
     expect(page.searchParams.get('bm_form')).toBe(new URL(d.nativeSubmission.attempts[0]!.sourceLocation).searchParams.get('bm_form'));
     expect(d.nativeSubmission.attempts[0]!.sourceLocation).toContain(d.id);
-    await retryPendingOncallHandoffs(appId);
+    await reconcileAndDeliver();
     const request = new OncallGroupStore(dir).getRequest(source)!;
     expect(request).toMatchObject({ status: 'succeeded', flowId: '1234', openChatId: 'oc_destination', forwardMode: 'merge', submittedAtMs: started + 2000,
       messageIdsSnapshot: ['om_q1', 'om_a1', 'om_q2', 'om_a2', 'om_file'], forwarded: ['om_q1', 'om_a1', 'om_q2', 'om_a2', 'om_file'] });
@@ -118,11 +251,23 @@ describe('native submission completion', () => {
       expect(button.behaviors[0]).toMatchObject({ type: 'open_url', default_url: expect.stringContaining('add_by_link') });
     }
     expect((await current(d)).nativeSubmission?.completed).toBe(true);
-    await retryPendingOncallHandoffs(appId); expect(mocks.merge).toHaveBeenCalledOnce();
+    await reconcileAndDeliver(); expect(mocks.merge).toHaveBeenCalledOnce();
     expect(fetcher.mock.calls.filter(([url]) => new URL(url).pathname.endsWith('/chat/'))).toHaveLength(0);
   });
+  it('stops looking for unconfirmed sidebar submissions when the draft expires', async () => {
+    await open();
+    vi.setSystemTime(started + 24 * 60 * 60_000);
+    fetcher.mockClear();
+    await reconcileAndDeliver();
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(new OncallFormStore(dir).pendingNativeSubmissions(appId)).toEqual([]);
+    expect(new OncallGroupStore(dir).getRequest(source)).toBeUndefined();
+    expect(mocks.update).not.toHaveBeenCalled();
+    expect(mocks.merge).not.toHaveBeenCalled();
+  });
+
   it('waits for submission and never treats an open sidebar as a created group', async () => {
-    await open(); await retryPendingOncallHandoffs(appId);
+    await open(); await reconcileAndDeliver();
     expect(new OncallGroupStore(dir).getRequest(source)).toBeUndefined(); expect(mocks.merge).not.toHaveBeenCalled(); expect(mocks.withdraw).not.toHaveBeenCalled();
   });
   it.each([false, true])('uses the group creation cutoff even with delayed duty start (recorded: %s)', async dutyStarted => {
@@ -130,7 +275,7 @@ describe('native submission completion', () => {
     submitted(d);
     rows[0].create_chat_time = '2026-01-01T08:00:02';
     rows[0].oncall_start_time = dutyStarted ? '2026-01-01T08:00:04' : null;
-    await retryPendingOncallHandoffs(appId);
+    await reconcileAndDeliver();
     const request = new OncallGroupStore(dir).getRequest(source);
     expect(request).toMatchObject({ status: 'succeeded', openChatId: 'oc_destination', submittedAtMs: started + 2000,
       messageIdsSnapshot: ['om_q1', 'om_a1', 'om_q2', 'om_a2', 'om_file'] });
@@ -140,58 +285,108 @@ describe('native submission completion', () => {
     expect((await current(d)).nativeSubmission?.completed).toBe(true);
     rows[0].oncall_start_time = '2026-01-01T08:00:04';
     vi.setSystemTime(started + 20_000);
-    await retryPendingOncallHandoffs(appId);
+    await reconcileAndDeliver();
+    expect(mocks.merge).toHaveBeenCalledOnce();
+  });
+  it('adopts an earlier native submission after a replacement Botmux attempt fails', async () => {
+    mocks.bot.config.oncallGroup.customFormMode = 'botmux';
+    const initialFetch = fetcher.getMockImplementation()!;
+    fetcher.mockImplementation((url: string, init?: RequestInit) => url.includes('/workflow/')
+      ? json({ tenant_id: 12, type_id: 34, config: JSON.stringify([{ base: { key: 'field', label: '字段', type: 'input' } }]) })
+      : initialFetch(url, init));
+    const opened = await handleOncallGroupAction({ operator: { open_id: 'ou_actor' }, context: { open_chat_id: source.chatId, open_message_id: source.messageId },
+      action: { value: { action: 'oncall_group_create' } } } as any, appId);
+    expect(opened.toast.type).toBe('info');
+    const active = () => new OncallFormStore(dir).open({ appId, ownerOpenId: 'ou_actor', source,
+      choices: { regions: { cn: [category] } }, region: 'cn', typeId: 34, priority: 'P2', description: 'question' });
+    const callback = (action: string, draft: any, option?: string): any => ({ operator: { open_id: 'ou_actor' },
+      context: { open_chat_id: source.chatId, open_message_id: draft.messageId },
+      action: { value: { action, draftId: draft.id, version: draft.version }, ...(option ? { option } : {}) } });
+    let d = active();
+    for (const priority of ['P0', 'P2']) {
+      const changed = await handleOncallFormAction(callback('oncall_group_form_priority', d, priority), appId);
+      expect(changed.toast.type).toBe('info');
+      await changed.afterAck?.();
+      d = active();
+      if (priority === 'P0') submitted(d);
+    }
+    expect(d.botmuxFields).toHaveLength(1);
+    expect(d.nativeSubmission.attempts).toHaveLength(1);
+
+    const respond = fetcher.getMockImplementation()!;
+    let finishCreate!: (value: Response) => void;
+    const pendingCreate = new Promise<Response>(resolve => { finishCreate = resolve; });
+    fetcher.mockImplementation((url: string, init?: RequestInit) => url.endsWith('/api/inf/v1/chat/') && init?.method === 'POST'
+      ? pendingCreate : respond(url, init));
+    const submission = callback('oncall_group_form_botmux_submit', d);
+    submission.action.form_value = { oncall_field_0: 'value' };
+    const accepted = await handleOncallFormAction(submission, appId);
+    expect(accepted.toast.type).toBe('info');
+    const settled = accepted.afterAck().catch((error: unknown) => error);
+    await vi.waitFor(() => { expect(mocks.withdraw).toHaveBeenCalledOnce(); });
+    finishCreate(new Response('{}', { status: 400 }));
+    await settled;
+    expect(new OncallGroupStore(dir).getRequest(source)?.status).toBe('failed');
+    expect((await current(d)).closed).toBe(true);
+
+    await reconcileAndDeliver();
+    expect(new OncallGroupStore(dir).getRequest(source)).toMatchObject({
+      status: 'succeeded', flowId: '1234', openChatId: 'oc_destination',
+    });
+    expect((await current(d)).nativeSubmission?.completed).toBe(true);
+    expect(fetcher.mock.calls.filter(([url, init]) => String(url).endsWith('/api/inf/v1/chat/') && init?.method === 'POST')).toHaveLength(1);
+    expect(fetcher.mock.calls.filter(([url]) => String(url).includes('/oncall_flow/list')).length).toBeGreaterThan(0);
     expect(mocks.merge).toHaveBeenCalledOnce();
   });
   it('still adopts a submitted native form if the default changes to Botmux before reconciliation', async () => {
     const d = await open();
     submitted(d);
     mocks.bot.config.oncallGroup.customFormMode = 'botmux';
-    await retryPendingOncallHandoffs(appId);
+    await reconcileAndDeliver();
     expect(new OncallGroupStore(dir).getRequest(source)).toMatchObject({ status: 'succeeded', openChatId: 'oc_destination' });
     expect((await current(d)).nativeSubmission?.completed).toBe(true);
   });
   it.each(['originator_user', 'tenant_id', 'source_location', 'region'])('rejects a mismatched %s without adoption or forwarding', async key => {
     const d = await open(); submitted(d); rows[0][key] = typeof rows[0][key] === 'number' ? 99 : 'different';
-    await retryPendingOncallHandoffs(appId); expect(new OncallGroupStore(dir).getRequest(source)).toBeUndefined(); expect(mocks.merge).not.toHaveBeenCalled();
+    await reconcileAndDeliver(); expect(new OncallGroupStore(dir).getRequest(source)).toBeUndefined(); expect(mocks.merge).not.toHaveBeenCalled();
   });
   it('updates the original answer and forwards once after Oncall changes the category', async () => {
     const d = await open(); submitted(d);
     rows[0].oncall_question_type_id = 99;
-    await retryPendingOncallHandoffs(appId);
+    await reconcileAndDeliver();
     expect(new OncallGroupStore(dir).getRequest(source)).toMatchObject({ status: 'succeeded', flowId: '1234', openChatId: 'oc_destination' });
     expect(mocks.update.mock.calls.some(([, message]) => message === source.messageId)).toBe(true);
     expect(mocks.merge).toHaveBeenCalledOnce();
   });
   it('does not guess between two orders submitted from the same form', async () => {
     const d = await open(); submitted(d); rows.push({ ...rows[0], id: 5678 });
-    await retryPendingOncallHandoffs(appId); expect(new OncallGroupStore(dir).getRequest(source)).toBeUndefined(); expect(mocks.merge).not.toHaveBeenCalled();
+    await reconcileAndDeliver(); expect(new OncallGroupStore(dir).getRequest(source)).toBeUndefined(); expect(mocks.merge).not.toHaveBeenCalled();
   });
   it('recovers adoption after a failed card update, using the same group and forwarding receipt', async () => {
     const d = await open(); submitted(d); mocks.update.mockRejectedValueOnce(new Error('patch failed'));
-    await retryPendingOncallHandoffs(appId);
+    await reconcileAndDeliver();
     const attempt = new OncallGroupStore(dir).getRequest(source)!.attemptId;
     const checks = fetcher.mock.calls.filter(([url]) => url.includes('/oncall_flow/list')).length;
-    vi.setSystemTime(started + 70000); await retryPendingOncallHandoffs(appId);
+    vi.setSystemTime(started + 70000); await reconcileAndDeliver();
     expect(new OncallGroupStore(dir).getRequest(source)!.attemptId).toBe(attempt); expect(mocks.merge).toHaveBeenCalledOnce();
     expect(fetcher.mock.calls.filter(([url]) => url.includes('/oncall_flow/list'))).toHaveLength(checks);
     expect((await current(d)).nativeSubmission?.completed).toBe(true);
   });
   it('preserves existing session ownership and never rebinds a pending ordinary request', async () => {
     const d = await open(); submitted(d); const groups = new OncallGroupStore(dir); groups.claim(source, 'ou_other');
-    await retryPendingOncallHandoffs(appId); expect(groups.getRequest(source)).toMatchObject({ status: 'pending', operatorOpenId: 'ou_other' });
+    await reconcileAndDeliver(); expect(groups.getRequest(source)).toMatchObject({ status: 'pending', operatorOpenId: 'ou_other' });
     expect(mocks.merge).not.toHaveBeenCalled();
   });
   it('honors the no-forward setting while still producing the group invitation', async () => {
     mocks.bot.config.oncallGroup.forwardMode = 'none'; const d = await open(); submitted(d);
-    await retryPendingOncallHandoffs(appId); expect(mocks.thread).not.toHaveBeenCalled(); expect(mocks.merge).not.toHaveBeenCalled();
+    await reconcileAndDeliver(); expect(mocks.thread).not.toHaveBeenCalled(); expect(mocks.merge).not.toHaveBeenCalled();
     expect(new OncallGroupStore(dir).getRequest(source)).toMatchObject({ status: 'succeeded', forwardMode: 'none', messageIdsSnapshot: [] });
   });
   it('does not attach an order after the initiator cancels the original form', async () => {
     const d = await open(); submitted(d);
     await handleOncallFormAction({ operator: { open_id: 'ou_actor' }, context: { open_chat_id: source.chatId, open_message_id: d.messageId },
       action: { value: { action: 'oncall_group_form_cancel', draftId: d.id, version: d.version } } } as any, appId);
-    await retryPendingOncallHandoffs(appId); expect(new OncallGroupStore(dir).getRequest(source)).toBeUndefined(); expect(mocks.merge).not.toHaveBeenCalled();
+    await reconcileAndDeliver(); expect(new OncallGroupStore(dir).getRequest(source)).toBeUndefined(); expect(mocks.merge).not.toHaveBeenCalled();
   });
   it.each(['stale', 'future', 'missing'])('does not adopt a platform ticket with a %s launch time', async kind => {
     const d = await open(); submitted(d);
@@ -199,7 +394,7 @@ describe('native submission completion', () => {
       : new Date(kind === 'stale' ? started - 60_000 : started + 500_000).toISOString();
     // Exercise local validation even if the platform returns a row outside the filter.
     fetcher.mockImplementation(async (url: string) => json(url.includes('/oncall_flow/list') ? rows : 'oc_destination'));
-    await retryPendingOncallHandoffs(appId);
+    await reconcileAndDeliver();
     expect(new OncallGroupStore(dir).getRequest(source)).toBeUndefined(); expect(mocks.merge).not.toHaveBeenCalled();
   });
 });
@@ -217,7 +412,7 @@ describe('platform completion protocol', () => {
     rows[0].source_location = original.href.slice(0, 200);
     const other = new URL(rows[0].source_location); other.searchParams.set('bm_form', 'different-form');
     rows.push({ ...rows[0], id: 5678, source_location: other.href });
-    await retryPendingOncallHandoffs(appId);
+    await reconcileAndDeliver();
     expect(new OncallGroupStore(dir).getRequest(source)).toMatchObject({ flowId: '1234', openChatId: 'oc_destination' });
     expect(mocks.merge).toHaveBeenCalledOnce();
   });
@@ -227,17 +422,17 @@ describe('platform completion protocol', () => {
     expect(buildDashboardUrls({ host: 'localhost', port: 7891 }).url).toBe('https://sso.example.test/');
     const d = await open();
     const card = JSON.parse(mocks.reply.mock.calls[0]![2]);
-    const button = card.elements.at(-1).actions[0];
-    const hosted = new URL(new URL(button.url).searchParams.get('url')!);
+    const button = card.body.elements.at(-1).columns[0].elements[0];
+    const hosted = new URL(new URL(button.behaviors[0].default_url).searchParams.get('url')!);
     expect(hosted.href).toMatch(/^https:\/\/dashboard\.example\.test\/prefix\/oncall\/sidebar\//);
     submitted(d);
     const expected = d.nativeSubmission.attempts[0]!.hostedSourceLocation;
     expect(new URL(expected).searchParams.size).toBe(1);
     rows[0].source_location = expected;
-    await retryPendingOncallHandoffs(appId);
+    await reconcileAndDeliver();
     expect(new OncallGroupStore(dir).getRequest(source)).toBeUndefined();
     vi.setSystemTime(started + 21_000);
-    await retryPendingOncallHandoffs(appId);
+    await reconcileAndDeliver();
     const lists = fetcher.mock.calls.filter(([url]) => url.includes('/oncall_flow/list'));
     expect(lists).toHaveLength(2);
     expect(JSON.parse(lists[0]![1].body).filter_fields).toContainEqual({ field: 'source_location', value: [expected], operator: 'in' });
@@ -259,11 +454,11 @@ describe('platform completion protocol', () => {
       if (filters.some((filter: any) => filter.field === 'source_location')) return json(rows);
       return respond(url, init);
     });
-    await retryPendingOncallHandoffs(appId);
+    await reconcileAndDeliver();
     expect(new OncallGroupStore(dir).getRequest(source)).toBeUndefined();
     expect((await current(d)).nativeSubmission?.scan).toMatchObject({ afterId: 0, verifyFlowId: 1234 });
     vi.setSystemTime(started + 21_000);
-    await retryPendingOncallHandoffs(appId);
+    await reconcileAndDeliver();
     expect(new OncallGroupStore(dir).getRequest(source)?.flowId).toBe('1234');
     expect(mocks.merge).toHaveBeenCalledOnce();
   });
@@ -276,10 +471,10 @@ describe('platform completion protocol', () => {
     const exact = { ...rows[0], id: 5678, source_location: expected };
     rows[0].source_location = `${expected}&bizFrom=lark`;
     if (duplicate) rows.push(exact);
-    await retryPendingOncallHandoffs(appId);
+    await reconcileAndDeliver();
     expect(new OncallGroupStore(dir).getRequest(source)).toBeUndefined();
     vi.setSystemTime(started + 21_000);
-    await retryPendingOncallHandoffs(appId);
+    await reconcileAndDeliver();
     expect(new OncallGroupStore(dir).getRequest(source)?.flowId).toBe(duplicate ? undefined : '1234');
     expect(mocks.merge).toHaveBeenCalledTimes(duplicate ? 0 : 1);
   });
@@ -289,12 +484,12 @@ describe('platform completion protocol', () => {
     vi.stubEnv('BOTMUX_PUBLIC_URL', 'https://dashboard.example.test');
     const d = await open(); submitted(d);
     rows[0].source_location = d.nativeSubmission.attempts[0]!.hostedSourceLocation!;
-    await retryPendingOncallHandoffs(appId);
+    await reconcileAndDeliver();
     expect((await current(d)).nativeSubmission?.scan).toMatchObject({ afterId: 0, verifyFlowId: 1234 });
     rows.push({ ...rows[0], id: 5678,
       create_time: new Date(started + 10_000).toISOString(), update_time: new Date(started + 10_000).toISOString() });
     vi.setSystemTime(started + 21_000);
-    await retryPendingOncallHandoffs(appId);
+    await reconcileAndDeliver();
     expect(new OncallGroupStore(dir).getRequest(source)).toBeUndefined();
     expect((await current(d)).nativeSubmission?.scan).toBeUndefined();
     expect(mocks.merge).not.toHaveBeenCalled();
@@ -307,12 +502,12 @@ describe('platform completion protocol', () => {
     const targetRow = { ...rows[0], id: 101, source_location: d.nativeSubmission.attempts[0]!.hostedSourceLocation! };
     rows = [...Array.from({ length: 100 }, (_, i) => ({ ...rows[0], id: i + 1,
       source_location: 'https://oncall.example.test/chat?bm_form=other' })), targetRow];
-    await retryPendingOncallHandoffs(appId);
+    await reconcileAndDeliver();
     let passes = 0;
     while ((await current(d)).nativeSubmission?.scan && passes < 5) {
       passes++;
       vi.setSystemTime(started + 6_000 + passes * 15_000);
-      await retryPendingOncallHandoffs(appId);
+      await reconcileAndDeliver();
       expect(new OncallGroupStore(dir).getRequest(source)).toBeUndefined();
       if (passes === 1) expect((await current(d)).nativeSubmission?.scan).toMatchObject({ afterId: 0, verifyFlowId: 101, verifyRounds: 1 });
     }
@@ -325,8 +520,8 @@ describe('platform completion protocol', () => {
     mocks.remote = remote;
     expect(buildDashboardUrls({ host: 'localhost', port: 7891 }).url).toBe(`https://${remote}.example.test/`);
     const d = await open();
-    const button = JSON.parse(mocks.reply.mock.calls[0]![2]).elements.at(-1).actions[0];
-    expect(button.url).toBe(d.nativeFormLink);
+    const button = JSON.parse(mocks.reply.mock.calls[0]![2]).body.elements.at(-1).columns[0].elements[0];
+    expect(button.behaviors[0].default_url).toBe(d.nativeFormLink);
     expect(d.nativeSubmission.attempts[0]!.hostedSourceLocation).toBeUndefined();
   });
 
@@ -337,13 +532,13 @@ describe('platform completion protocol', () => {
       source_location: 'https://oncall.example.test/chat?bm_form=other' }));
     if (duplicate) rows[0] = { ...wanted, id: 1 };
     rows.push(wanted);
-    await retryPendingOncallHandoffs(appId);
+    await reconcileAndDeliver();
     expect(new OncallGroupStore(dir).getRequest(source)).toBeUndefined();
     expect((await current(d)).nativeSubmission?.scan).toMatchObject({ afterId: 1000 });
     expect(mocks.merge).not.toHaveBeenCalled();
     wanted.update_time = new Date(started + 20_000).toISOString();
     vi.setSystemTime(started + 21_000);
-    await retryPendingOncallHandoffs(appId);
+    await reconcileAndDeliver();
     const lists = fetcher.mock.calls.filter(([url]) => url.includes('/oncall_flow/list'));
     expect(lists).toHaveLength(11);
     expect(JSON.parse(lists[10]![1].body).filter_fields).toContainEqual({ field: 'id', value: '1001', operator: 'greater_or_equals' });
@@ -353,7 +548,7 @@ describe('platform completion protocol', () => {
     expect((await current(d)).nativeSubmission?.scan).toMatchObject({ afterId: 0, verifyFlowId: 1234 });
     rows = [wanted];
     vi.setSystemTime(started + 36_000);
-    await retryPendingOncallHandoffs(appId);
+    await reconcileAndDeliver();
     expect(fetcher.mock.calls.filter(([url]) => url.includes('/oncall_flow/list'))).toHaveLength(12);
     expect(new OncallGroupStore(dir).getRequest(source)?.flowId).toBe('1234');
     expect(mocks.merge).toHaveBeenCalledOnce();
@@ -365,19 +560,19 @@ describe('platform completion protocol', () => {
     const duplicate = { ...rows[0], id: 1, update_time: new Date(started - 60_000).toISOString() };
     rows = [duplicate, ...Array.from({ length: 999 }, (_, i) => ({ ...rows[0], id: i + 2,
       source_location: 'https://oncall.example.test/chat?bm_form=other' })), targetRow];
-    await retryPendingOncallHandoffs(appId);
+    await reconcileAndDeliver();
     expect((await current(d)).nativeSubmission?.scan).toMatchObject({ afterId: 1001, flowId: 1001 });
     duplicate.update_time = new Date(started + 6000).toISOString();
     vi.setSystemTime(started + 21_000);
-    await retryPendingOncallHandoffs(appId);
+    await reconcileAndDeliver();
     expect((await current(d)).nativeSubmission?.scan).toMatchObject({ afterId: 0, verifyFlowId: 1001 });
     expect(new OncallGroupStore(dir).getRequest(source)).toBeUndefined();
     vi.setSystemTime(started + 36_000);
-    await retryPendingOncallHandoffs(appId);
+    await reconcileAndDeliver();
     expect((await current(d)).nativeSubmission?.scan).toMatchObject({ afterId: 1000, flowId: 1, verifyFlowId: 1001 });
     expect(new OncallGroupStore(dir).getRequest(source)).toBeUndefined();
     vi.setSystemTime(started + 51_000);
-    await retryPendingOncallHandoffs(appId);
+    await reconcileAndDeliver();
     expect(new OncallGroupStore(dir).getRequest(source)).toBeUndefined();
     expect((await current(d)).nativeSubmission?.scan).toBeUndefined();
     expect(mocks.merge).not.toHaveBeenCalled();
@@ -399,11 +594,11 @@ describe('platform completion protocol', () => {
       }
       return result;
     });
-    await retryPendingOncallHandoffs(appId);
+    await reconcileAndDeliver();
     expect((await current(d)).nativeSubmission?.scan).toMatchObject({ afterId: 0, verifyFlowId: 102 });
     expect(new OncallGroupStore(dir).getRequest(source)).toBeUndefined();
     vi.setSystemTime(started + 21_000);
-    await retryPendingOncallHandoffs(appId);
+    await reconcileAndDeliver();
     expect(new OncallGroupStore(dir).getRequest(source)).toBeUndefined();
     expect((await current(d)).nativeSubmission?.scan).toBeUndefined();
     expect(mocks.merge).not.toHaveBeenCalled();
@@ -417,7 +612,7 @@ describe('platform completion protocol', () => {
     const duplicate = { ...rows[0], id: 1, update_time: new Date(started - 60_000).toISOString() };
     rows = [duplicate, ...Array.from({ length: 100 }, (_, i) => ({ ...rows[0], id: i + 2,
       source_location: 'https://oncall.example.test/chat?bm_form=other' })), targetRow];
-    await retryPendingOncallHandoffs(appId);
+    await reconcileAndDeliver();
     const respond = fetcher.getMockImplementation()!;
     let firstVerificationPage = true;
     fetcher.mockImplementation(async (url, init) => {
@@ -430,11 +625,11 @@ describe('platform completion protocol', () => {
       return result;
     });
     vi.setSystemTime(started + 21_000);
-    await retryPendingOncallHandoffs(appId);
+    await reconcileAndDeliver();
     expect(new OncallGroupStore(dir).getRequest(source)).toBeUndefined();
     expect((await current(d)).nativeSubmission?.scan).toMatchObject({ afterId: 0, verifyFlowId: 102, verifyRounds: 1 });
     vi.setSystemTime(started + 36_000);
-    await retryPendingOncallHandoffs(appId);
+    await reconcileAndDeliver();
     expect(new OncallGroupStore(dir).getRequest(source)).toBeUndefined();
     expect((await current(d)).nativeSubmission?.scan).toBeUndefined();
     expect(mocks.merge).not.toHaveBeenCalled();
@@ -448,18 +643,18 @@ describe('platform completion protocol', () => {
     const duplicate = { ...rows[0], id: 1, update_time: new Date(started - 60_000).toISOString() };
     rows = [duplicate, ...Array.from({ length: 1000 }, (_, i) => ({ ...rows[0], id: i + 2,
       source_location: 'https://oncall.example.test/chat?bm_form=other' })), targetRow];
-    await retryPendingOncallHandoffs(appId);
+    await reconcileAndDeliver();
     vi.setSystemTime(started + 21_000);
-    await retryPendingOncallHandoffs(appId);
+    await reconcileAndDeliver();
     expect((await current(d)).nativeSubmission?.scan).toMatchObject({ afterId: 1001, verifyFlowId: 1002, verifyRounds: 0 });
     duplicate.update_time = new Date(started + 22_000).toISOString();
     vi.setSystemTime(started + 36_000);
-    await retryPendingOncallHandoffs(appId);
+    await reconcileAndDeliver();
     expect(new OncallGroupStore(dir).getRequest(source)).toBeUndefined();
     expect((await current(d)).nativeSubmission?.scan).toMatchObject({ afterId: 0, verifyFlowId: 1002, verifyRounds: 1 });
     rows = [duplicate, targetRow];
     vi.setSystemTime(started + 51_000);
-    await retryPendingOncallHandoffs(appId);
+    await reconcileAndDeliver();
     expect(new OncallGroupStore(dir).getRequest(source)).toBeUndefined();
     expect((await current(d)).nativeSubmission?.scan).toBeUndefined();
     expect(mocks.merge).not.toHaveBeenCalled();
@@ -470,11 +665,11 @@ describe('platform completion protocol', () => {
     const targetRow = { ...rows[0], id: 101 };
     rows = [...Array.from({ length: 100 }, (_, i) => ({ ...rows[0], id: i + 1,
       source_location: 'https://oncall.example.test/chat?bm_form=other' })), targetRow];
-    await retryPendingOncallHandoffs(appId);
+    await reconcileAndDeliver();
     expect((await current(d)).nativeSubmission?.scan).toMatchObject({ afterId: 0, verifyFlowId: 101 });
     rows = [{ ...targetRow, id: 202 }];
     vi.setSystemTime(started + 21_000);
-    await retryPendingOncallHandoffs(appId);
+    await reconcileAndDeliver();
     expect(new OncallGroupStore(dir).getRequest(source)).toBeUndefined();
     expect((await current(d)).nativeSubmission?.scan).toBeUndefined();
     expect(mocks.merge).not.toHaveBeenCalled();
@@ -485,7 +680,7 @@ describe('platform completion protocol', () => {
     const wanted = { ...rows[0], id: 1 };
     rows = [wanted, ...Array.from({ length: 999 }, (_, i) => ({ ...wanted, id: i + 2,
       source_location: 'https://oncall.example.test/chat?bm_form=other' }))];
-    await retryPendingOncallHandoffs(appId);
+    await reconcileAndDeliver();
     const checkpoint = (await current(d)).nativeSubmission?.scan;
     expect(checkpoint).toMatchObject({ afterId: 1000, flowId: 1 });
     const respond = fetcher.getMockImplementation()!;
@@ -495,17 +690,17 @@ describe('platform completion protocol', () => {
       return respond(url, init);
     });
     vi.setSystemTime(started + 21_000);
-    await retryPendingOncallHandoffs(appId);
+    await reconcileAndDeliver();
     expect((await current(d)).nativeSubmission?.scan).toEqual(checkpoint);
     expect(mocks.merge).not.toHaveBeenCalled();
     failConversion = false;
     vi.setSystemTime(started + 82_000);
-    await retryPendingOncallHandoffs(appId);
+    await reconcileAndDeliver();
     expect((await current(d)).nativeSubmission?.scan).toMatchObject({ afterId: 0, verifyFlowId: 1 });
     expect(mocks.merge).not.toHaveBeenCalled();
     rows = [wanted];
     vi.setSystemTime(started + 97_000);
-    await retryPendingOncallHandoffs(appId);
+    await reconcileAndDeliver();
     expect((await current(d)).nativeSubmission?.scan).toBeUndefined();
     expect(mocks.merge).toHaveBeenCalledOnce();
   });

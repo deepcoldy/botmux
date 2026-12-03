@@ -9,6 +9,7 @@ import {
   globalVcMeetingAgentListenerBotAppId,
   globalConfigPath,
   globalTerminalEffortWritebackConfigLive,
+  installGlobalConfigReadSnapshot,
   isGlobalVcMeetingAgentEnabled,
   invalidateGlobalConfigCache,
   isMultiTopicOrchestrationEnabled,
@@ -16,9 +17,11 @@ import {
   isWorkflowFeatureEnabled,
   mergeDashboardConfig,
   mergeGlobalConfig,
+  normalizeGlobalConfig,
   paneSwitchEnv,
   mergeWorkerConfig,
   readGlobalConfig,
+  readGlobalTaskRoutingConfigLive,
   writeCodexNotifierConfig,
   writeHostOverloadAlertConfig,
   writeScheduleBotGrantConfig,
@@ -58,6 +61,22 @@ describe('global dashboard config', () => {
   afterEach(() => {
     vi.unstubAllEnvs();
     rmSync(home, { recursive: true, force: true });
+  });
+
+  it.each([
+    ['botmux：', 'botmux：'],
+    ['[BotMux] ', '[BotMux] '],
+    ['🧰'.repeat(24), '🧰'.repeat(24)],
+    [' ', undefined],
+    ['bad\nlabel', undefined],
+    ['x'.repeat(25), undefined],
+    ['bad\ud800label', undefined],
+    [true, undefined],
+  ])('reads the global Codex App title prefix without changing separators, row %#', (value, expected) => {
+    writeFileSync(globalConfigPath(), JSON.stringify({ codexAppTitlePrefix: value, lang: 'zh' }));
+    invalidateGlobalConfigCache();
+    expect(readGlobalConfig()).toMatchObject({ lang: 'zh' });
+    expect(readGlobalConfig().codexAppTitlePrefix).toBe(expected);
   });
 
   it('defaults terminal effort writeback off and preserves unrelated keys when toggled', () => {
@@ -1044,5 +1063,30 @@ describe('dispatch task-tree card switch (multiTopic.taskTreeCard)', () => {
     expect(readGlobalConfig().multiTopic).toEqual({ enabled: true, taskTreeCard: true });
     mergeGlobalConfig({ multiTopic: { enabled: false, taskTreeCard: true } });
     expect(readGlobalConfig().multiTopic).toEqual({ enabled: false, taskTreeCard: true });
+  });
+
+  it('serves protected MCP env keys and live routing/effort reads from processReadSnapshot when installed', () => {
+    const raw: Record<string, unknown> = {
+      protectedMcpCapabilities: {
+        demo: { enabled: false, secret: { source: 'env', name: 'SNAP_SECRET_TOKEN' }, isolation: { redactEnv: ['SNAP_EXTRA'] } },
+      },
+      taskRouting: { enabled: true },
+      dashboard: { terminalEffortWriteback: true, terminalEffortWritebackEpoch: 4, terminalEffortWritebackEnabledAtMs: 1234 },
+    };
+    const dispose = installGlobalConfigReadSnapshot({
+      read: () => normalizeGlobalConfig(raw),
+      readRaw: () => raw,
+    });
+    try {
+      expect(configuredProtectedMcpEnvKeys()).toEqual(expect.arrayContaining(['SNAP_SECRET_TOKEN', 'SNAP_EXTRA']));
+      expect(readGlobalTaskRoutingConfigLive()).toMatchObject({ enabled: true });
+      expect(globalTerminalEffortWritebackConfigLive()).toEqual({
+        enabled: true,
+        epoch: 4,
+        enabledAtMs: 1234,
+      });
+    } finally {
+      dispose();
+    }
   });
 });

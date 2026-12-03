@@ -54,8 +54,11 @@
  */
 import type { DaemonSession } from './types.js';
 import { supportsNativeAutoCompactRuntime, type AutoCompactBlocker } from './auto-compact.js';
+import { isLocalCliCommand } from './passthrough-commands.js';
 import { KEEPALIVE_IN_FLIGHT_STALE_MS } from '../services/prompt-cache-policy.js';
 import type { PromptCacheKeepaliveRefusal } from './unattended-input-refusal.js';
+
+export { isLocalCliCommand };
 
 export interface IdleAutoCompactSetting {
   enabled: boolean;
@@ -112,20 +115,6 @@ export const IDLE_AUTO_COMPACT_DEFAULT_MINUTES = 55;
  *  delivered) is dropped: a much later busy period is not its request. */
 export const IDLE_AUTO_COMPACT_ARM_BUSY_GRACE_MS = 10 * 60_000;
 const BUSY_SCREEN_STATUSES: ReadonlySet<string> = new Set(['working', 'analyzing']);
-
-/** CLI slash commands answered locally with no model request: delivered as a
- *  passthrough turn, they must not arm a warm stretch. Anything else typed as a
- *  passthrough (/review, /compact, skills, …) does reach the model. */
-const LOCAL_CLI_COMMANDS: ReadonlySet<string> = new Set([
-  '/model', '/cost', '/context', '/usage', '/status', '/mcp', '/effort', '/fast',
-  '/plugin', '/plugins', '/diff', '/clear', '/new', '/config', '/help', '/memory',
-  '/permissions', '/approvals', '/doctor', '/agents', '/hooks', '/resume',
-  '/export', '/theme', '/vim', '/statusline', '/output-style',
-]);
-
-export function isLocalCliCommand(cmd: string): boolean {
-  return LOCAL_CLI_COMMANDS.has(cmd.trim().split(/\s+/)[0]!.toLowerCase());
-}
 export const IDLE_AUTO_COMPACT_MIN_MINUTES = 1;
 /** Must stay below the cache window so at least one sweep tick lands in it. */
 export const IDLE_AUTO_COMPACT_MAX_MINUTES = 59;

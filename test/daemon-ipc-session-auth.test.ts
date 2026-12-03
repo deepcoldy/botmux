@@ -13,16 +13,24 @@ const liveOrigin = {
 };
 
 describe('daemon IPC session-scoped fallback', () => {
-  it('keeps the versioned form endpoint behind the same exact session-auth aperture', () => {
-    expect(routeHasNarrowUntrustedAuth('POST', '/api/asks')).toBe(true);
-    expect(routeHasNarrowUntrustedAuth('POST', '/api/asks/form-v1')).toBe(true);
-    expect(routeHasNarrowUntrustedAuth('POST', '/api/asks/cli-resolved')).toBe(true);
-    for (const path of ['/api/asks/form-v1/', '/api/asks/form-v1/answer', '/api/asks/form-v10', '/api/asks/answer', '/api/asks/pending', '/api/asks/cli-resolved/', '/api/asks/cli-resolved/x']) {
-      expect(routeHasNarrowUntrustedAuth('POST', path)).toBe(false);
+  it('keeps every session-capability ask endpoint behind the same exact aperture', () => {
+    const capabilityRoutes = ['/api/asks', '/api/asks/form-v1', '/api/asks/no-deadline-v1', '/api/asks/cli-resolved'];
+    for (const path of capabilityRoutes) {
+      expect(routeHasNarrowUntrustedAuth('POST', path)).toBe(true);
+      for (const method of ['GET', 'PUT', 'PATCH', 'DELETE']) {
+        expect(routeHasNarrowUntrustedAuth(method, path)).toBe(false);
+      }
     }
-    for (const method of ['GET', 'PUT', 'PATCH', 'DELETE']) {
-      expect(routeHasNarrowUntrustedAuth(method, '/api/asks/form-v1')).toBe(false);
-      expect(routeHasNarrowUntrustedAuth(method, '/api/asks/cli-resolved')).toBe(false);
+    for (const path of [
+      '/api/asks/form-v1/', '/api/asks/form-v1/answer', '/api/asks/form-v10',
+      '/api/asks/no-deadline-v1/', '/api/asks/no-deadline-v10',
+      '/api/asks/answer', '/api/asks/pending',
+      '/api/protected-tool-confirmation', '/api/protected-tool-confirmation/',
+      '/api/asks/managed/describe', '/api/asks/managed/inspect',
+      '/api/asks/managed/retire', '/api/asks/managed/release',
+      '/api/asks/cli-resolved/', '/api/asks/cli-resolved/x',
+    ]) {
+      expect(routeHasNarrowUntrustedAuth('POST', path)).toBe(false);
     }
   });
 
@@ -157,6 +165,7 @@ describe('daemon session-scoped IPC route wiring', () => {
     // Both versioned and legacy endpoints reuse the same authenticated handler.
     expect(route('/api/asks')).toContain("'/api/asks', handleAskRequest");
     expect(route('/api/asks/form-v1')).toContain("'/api/asks/form-v1', handleAskRequest");
+    expect(route('/api/asks/no-deadline-v1')).toContain("'/api/asks/no-deadline-v1', handleAskRequest");
     const ask = source.slice(source.indexOf('const handleAskRequest:'), source.indexOf("ipcRoute('POST', '/api/asks'"));
     const askBindAt = ask.indexOf('boundAsk = bindSessionScopedIpcIdentity(');
     const authAt = ask.indexOf('if (!isTrustedHostIpcRequest(req)) {');

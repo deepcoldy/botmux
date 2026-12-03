@@ -1,0 +1,1104 @@
+import { existsSync, writeFileSync } from 'node:fs';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { decideDashboardAuth, decideWorkbenchH5Auth } from '../src/dashboard/auth.js';
+import { ResourceTooLargeError } from '../src/im/lark/resource-range-download.js';
+import { InvalidSessionHistoryCursorError } from '../src/im/lark/client.js';
+import {
+  SessionHistoryCardCache,
+  deleteCardSnapshot,
+  recordCardSnapshot,
+} from '../src/dashboard/session-history-card-cache.js';
+import {
+  MAX_MEDIA_PROXY_BYTES,
+  SessionHistoryAccessRegistry,
+  aggregateMessageReactions,
+  buildMediaResponseHeaders,
+  buildStructuredHistoryMessage,
+  detectMediaMime,
+  extractHistoryMentions,
+  fetchReactionsBatch,
+  handleSessionHistoryGet,
+  handleSessionHistoryMediaGet,
+  handleSessionHistoryMergeForwardGet,
+  handleSessionHistoryReactionsGet,
+  normalizeCardData,
+  parseInlineTextParts,
+  parsePostParts,
+  resetSessionHistoryMediaCache,
+  trimTrailingUrlPunctuation,
+  verifySessionMessageAccess,
+  type SessionHistoryRouteDeps,
+  type SessionHistorySessionRecord,
+} from '../src/dashboard/session-history-structured.js';
+
+function makeMockRes() {
+  let statusCode = 0;
+  let headers: Record<string, string> = {};
+  let body: Buffer = Buffer.alloc(0);
+  const res = {
+    writeHead(status: number, hdrs?: Record<string, string | number | string[]>) {
+      statusCode = status;
+      headers = {};
+      for (const [k, v] of Object.entries(hdrs ?? {})) {
+        headers[k.toLowerCase()] = Array.isArray(v) ? v.join(', ') : String(v);
+      }
+      return res;
+    },
+    end(chunk?: string | Buffer) {
+      if (chunk !== undefined) {
+        body = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
+      }
+      return res;
+    },
+  } as unknown as ServerResponse;
+  return {
+    res,
+    get status() { return statusCode; },
+    get headers() { return headers; },
+    get body() { return body; },
+    json() { return JSON.parse(body.toString('utf8')); },
+  };
+}
+
+function makeMockReq(url: string): IncomingMessage {
+  return { url, method: 'GET', headers: {} } as unknown as IncomingMessage;
+}
+
+const VALID_PNG = Buffer.from([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+  0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+]);
+
+afterEach(() => {
+  resetSessionHistoryMediaCache();
+});
+
+describe('session history structured AST & mention parsing', () => {
+  it('resolves @_user_N mentions, links, and line breaks in text messages', () => {
+    const rawMsg = {
+      message_id: 'om_text_1',
+      msg_type: 'text',
+      create_time: '1732950000000',
+      parent_id: 'om_parent_0',
+      root_id: 'om_root_0',
+      thread_id: 'omt_thread_1',
+      updated: true,
+      update_time: '1732950005000',
+      sender: { id: 'ou_alice', sender_type: 'user', sender_name: 'Alice' },
+      mentions: [
+        { key: '@_user_1', id: { open_id: 'ou_bot_1' }, name: 'CodeBot' },
+      ],
+      body: {
+        content: JSON.stringify({
+          text: '@_user_1 请看 https://example.com/pr/42。\n顺便检查 <at user_id="all"></at>',
+        }),
+      },
+    };
+
+    const msg = buildStructuredHistoryMessage(rawMsg);
+    expect(msg.messageId).toBe('om_text_1');
+    expect(msg.content).toContain('@CodeBot');
+    expect(msg.content).not.toContain('@_user_1');
+    expect(msg.parentId).toBe('om_parent_0');
+    expect(msg.rootId).toBe('om_root_0');
+    expect(msg.threadId).toBe('omt_thread_1');
+    expect(msg.updated).toBe(true);
+    expect(msg.updateTime).toBe(1732950005000);
+    expect(msg.mentions).toEqual([
+      expect.objectContaining({ key: '@_user_1', name: 'CodeBot', id: 'ou_bot_1', openId: 'ou_bot_1' }),
+    ]);
+
+    expect(msg.parts).toEqual([
+      { type: 'mention', key: '@_user_1', name: 'CodeBot', id: 'ou_bot_1' },
+      { type: 'text', text: ' 请看 ' },
+      { type: 'link', text: 'https://example.com/pr/42', href: 'https://example.com/pr/42' },
+      { type: 'text', text: '。' },
+      { type: 'br' },
+      { type: 'text', text: '顺便检查 ' },
+      { type: 'mention', name: '所有人', id: 'all', isAll: true },
+    ]);
+  });
+
+  it('trims trailing URL punctuation linearly while keeping balanced parentheses', () => {
+    // Balanced parentheses are part of the URL and must survive.
+    expect(trimTrailingUrlPunctuation('https://en.wikipedia.org/wiki/Foo_(bar)'))
+      .toBe('https://en.wikipedia.org/wiki/Foo_(bar)');
+    // Prose wrapping leaves an unmatched closing paren that must be stripped.
+    expect(trimTrailingUrlPunctuation('https://a.com/path)')).toBe('https://a.com/path');
+    // Only the unmatched trailing close is removed; the balanced one stays.
+    expect(trimTrailingUrlPunctuation('https://a.com/x(y))')).toBe('https://a.com/x(y)');
+    expect(trimTrailingUrlPunctuation('https://a.com/).')).toBe('https://a.com/');
+    expect(trimTrailingUrlPunctuation('https://a.com/p,')).toBe('https://a.com/p');
+    expect(trimTrailingUrlPunctuation('https://a.com/clean')).toBe('https://a.com/clean');
+
+    // A long run of unmatched closing parens must be fully removed without
+    // quadratic re-scanning (regression guard for the O(n²) tail-trim loop);
+    // assert the behavior, not wall-clock time, so CI load cannot flake it.
+    // The stripped parens sit outside the URL and survive as prose text, which
+    // is the same boundary the old per-character loop produced.
+    const longUrl = 'https://a/' + ')'.repeat(100_000);
+    const longParts = parseInlineTextParts(longUrl, [], undefined, true);
+    expect(longParts.filter(p => p.type === 'link')).toEqual([
+      { type: 'link', text: 'https://a/', href: 'https://a/' },
+    ]);
+    expect(longParts.filter(p => p.type === 'text')).toEqual([
+      { type: 'text', text: ')'.repeat(100_000) },
+    ]);
+  });
+
+  it('shows the original table from the Feishu GET post instead of its flattened compatibility text', () => {
+    const markdown = '| Package | Result |\n|---|---|\n| worker | passed |';
+    const legacy = [[{ tag: 'text', text: 'Package Result' }], [{ tag: 'text', text: 'worker passed' }]];
+    const message = buildStructuredHistoryMessage({
+      message_id: 'om_report', msg_type: 'post', create_time: '1000', sender: { id: 'ou_author', sender_type: 'user' },
+      body: { content: JSON.stringify({ title: 'Report', content: legacy, content_v2: [[{ tag: 'md', text: markdown }]] }) },
+    });
+    expect(message.parts).toEqual([{ type: 'title', text: 'Report' }, { type: 'markdown', text: markdown }]);
+    expect(message.content).toContain('worker passed');
+  });
+
+  it.each([
+    { tag: 'text', text: 'marked text', style: ['bold', 'code'] },
+    { tag: 'at', user_id: 'ou_owner', user_name: 'Owner' },
+    { tag: 'img', image_key: 'img_history' },
+    { tag: 'a', text: 'Report', href: 'https://example.com/report' },
+    { tag: 'file', file_key: 'file_history', file_name: 'build.log' },
+    { tag: 'media', file_key: 'video_history', duration: 3100 },
+  ])('keeps legacy $tag parts when the Markdown folds them into its source', node => {
+    const content = [[{ tag: 'text', text: 'See ' }, node]];
+    const raw = { title: '', content };
+    expect(parsePostParts(JSON.stringify({ ...raw, content_v2: [[{ tag: 'md', text: 'Different projection' }]] })))
+      .toEqual(parsePostParts(JSON.stringify(raw)));
+  });
+
+  it('preserves mention placeholders enriched from the GET message metadata', () => {
+    const content = [[{ tag: 'text', text: 'See @_user_1' }]];
+    const mentions = [{ key: '@_user_1', id: 'ou_owner', name: 'Owner' }];
+    expect(parsePostParts(JSON.stringify({ content, content_v2: [[{ tag: 'md', text: 'See <at user_id="ou_owner"></at>' }]] }), mentions))
+      .toEqual(parsePostParts(JSON.stringify({ content }), mentions));
+  });
+
+  it.each([
+    { rich: null },
+    { rich: [] },
+    { rich: [[]] },
+    { rich: [[{ tag: 'md', text: '  ' }]] },
+    { rich: [[{ tag: 'unknown' }]] },
+    { rich: [[{ tag: 'md', text: 'only half' }], null] },
+  ])('keeps legacy text if the Markdown projection is incomplete (%j)', ({ rich }) => {
+    const content = [[{ tag: 'text', text: 'All the text' }]];
+    expect(parsePostParts(JSON.stringify({ content, content_v2: rich })))
+      .toEqual([{ type: 'paragraph', children: [{ type: 'text', text: 'All the text' }] }]);
+  });
+
+  it('parses Feishu post rich text with styles, links, mentions, code blocks, media, and hr', () => {
+    const postPayload = {
+      zh_cn: {
+        title: '发布检查报告',
+        content: [
+          [
+            { tag: 'at', user_id: 'ou_bob', user_name: 'Bob' },
+            { tag: 'text', text: ' 核心结果: ', style: ['bold'] },
+            { tag: 'text', text: 'cache-key.json', style: ['code', 'italic'] },
+            { tag: 'a', text: 'CI 日志', href: 'https://ci.example.com/1' },
+            { tag: 'emotion', emoji_type: 'THUMBSUP' },
+          ],
+          [
+            { tag: 'code_block', language: 'ts', text: 'const x = 1;\n' },
+          ],
+          [
+            { tag: 'img', image_key: 'img_v3_post_1', width: 640, height: 360 },
+            { tag: 'file', file_key: 'file_v3_1', file_name: 'trace.log', file_size: 2048 },
+            { tag: 'media', file_key: 'file_v3_vid', image_key: 'img_v3_cover', file_name: 'demo.mp4', duration: 12000 },
+          ],
+          [{ tag: 'hr' }],
+          [{ tag: 'md', text: '**Markdown** 表格行' }],
+        ],
+      },
+    };
+    const rawMsg = {
+      message_id: 'om_post_1',
+      msg_type: 'post',
+      create_time: '1732950010000',
+      sender: { id: 'ou_alice', sender_type: 'user' },
+      body: { content: JSON.stringify(postPayload) },
+    };
+
+    const mentions = extractHistoryMentions(rawMsg);
+    expect(mentions).toEqual([expect.objectContaining({ name: 'Bob', id: 'ou_bob' })]);
+
+    const parts = parsePostParts(rawMsg.body.content, mentions);
+    expect(parts[0]).toEqual({ type: 'title', text: '发布检查报告' });
+    expect(parts[1]).toEqual({
+      type: 'paragraph',
+      children: [
+        { type: 'mention', name: 'Bob', id: 'ou_bob' },
+        { type: 'text', text: ' 核心结果: ', style: ['bold'] },
+        { type: 'text', text: 'cache-key.json', style: ['code', 'italic'] },
+        { type: 'link', text: 'CI 日志', href: 'https://ci.example.com/1' },
+        { type: 'emotion', emojiType: 'THUMBSUP' },
+      ],
+    });
+    expect(parts[2]).toEqual({ type: 'code_block', language: 'ts', code: 'const x = 1;' });
+    expect(parts[3]).toEqual({
+      type: 'paragraph',
+      children: [
+        { type: 'image', imageKey: 'img_v3_post_1', width: 640, height: 360 },
+        { type: 'file', fileKey: 'file_v3_1', fileName: 'trace.log', fileSize: 2048 },
+        { type: 'video', fileKey: 'file_v3_vid', imageKey: 'img_v3_cover', fileName: 'demo.mp4', durationMs: 12000 },
+      ],
+    });
+    expect(parts[4]).toEqual({ type: 'hr' });
+    expect(parts[5]).toEqual({ type: 'markdown', text: '**Markdown** 表格行' });
+  });
+
+  it('normalizes standalone media, merge_forward, recalled messages, and Schema 1.0/2.0 cards', () => {
+    const recalled = buildStructuredHistoryMessage({
+      message_id: 'om_del_1',
+      msg_type: 'text',
+      deleted: true,
+      sender: { id: 'ou_a', sender_type: 'user' },
+      body: { content: '{"text":"This message was recalled"}' },
+    });
+    expect(recalled.deleted).toBe(true);
+    expect(recalled.parts).toEqual([{ type: 'system', text: '此消息已撤回' }]);
+
+    const audio = buildStructuredHistoryMessage({
+      message_id: 'om_aud_1',
+      msg_type: 'audio',
+      sender: { id: 'ou_a', sender_type: 'user' },
+      body: { content: JSON.stringify({ file_key: 'file_v3_aud', duration: 4500 }) },
+    });
+    expect(audio.parts).toEqual([{ type: 'audio', fileKey: 'file_v3_aud', durationMs: 4500 }]);
+
+    const sticker = buildStructuredHistoryMessage({
+      message_id: 'om_stk_1',
+      msg_type: 'sticker',
+      sender: { id: 'ou_a', sender_type: 'user' },
+      body: { content: JSON.stringify({ file_key: 'img_v3_sticker' }) },
+    });
+    expect(sticker.parts).toEqual([{ type: 'sticker', fileKey: 'img_v3_sticker' }]);
+
+    const mf = buildStructuredHistoryMessage({
+      message_id: 'om_mf_1',
+      msg_type: 'merge_forward',
+      sender: { id: 'ou_a', sender_type: 'user' },
+      body: { content: '{"text":"Merged and Forwarded Message"}' },
+    });
+    expect(mf.parts).toEqual([{ type: 'merge_forward', messageId: 'om_mf_1', title: '合并转发消息' }]);
+
+    const v1Card = buildStructuredHistoryMessage({
+      message_id: 'om_card_v1',
+      msg_type: 'interactive',
+      sender: { id: 'cli_bot', sender_type: 'app' },
+      body: {
+        content: JSON.stringify({
+          header: { title: { tag: 'plain_text', content: 'Deploy Status' }, template: 'blue' },
+          elements: [{ tag: 'markdown', content: 'All checks **passed**.' }],
+        }),
+      },
+    });
+    expect(v1Card.card?.schema).toBe('1.0');
+    expect(v1Card.card?.header).toEqual({ title: 'Deploy Status', template: 'blue' });
+    expect(v1Card.card?.elements).toHaveLength(1);
+
+    // Schema 2.0 cache hit overrides degraded upgrade-fallback payload from Feishu list API
+    const v2CardObj = {
+      schema: '2.0',
+      header: { title: { tag: 'plain_text', content: '思考完成' }, template: 'green' },
+      body: {
+        elements: [
+          { tag: 'markdown', content: '正文结论' },
+          {
+            tag: 'collapsible_panel',
+            expanded: false,
+            header: { title: { tag: 'plain_text', content: '执行过程' } },
+            elements: [{ tag: 'markdown', content: '工具输出' }],
+          },
+        ],
+      },
+    };
+    const v2Msg = buildStructuredHistoryMessage(
+      {
+        message_id: 'om_card_v2',
+        msg_type: 'interactive',
+        sender: { id: 'cli_bot', sender_type: 'app' },
+        body: { content: JSON.stringify({ elements: [[{ tag: 'text', text: '请升级至最新版本客户端，以查看内容' }]] }) },
+      },
+      {
+        cardSnapshot: {
+          messageId: 'om_card_v2',
+          card: v2CardObj,
+          bytes: 300,
+          updatedAt: 1732950100000,
+        },
+      },
+    );
+    expect(v2Msg.card?.schema).toBe('2.0');
+    expect(v2Msg.card?.source).toBe('cache');
+    expect(v2Msg.card?.header?.template).toBe('green');
+    expect(v2Msg.card?.elements).toHaveLength(2);
+    expect(normalizeCardData({ type: 'template' }, 'live')).toBeNull();
+    expect(parseInlineTextParts('plain', [])).toEqual([{ type: 'text', text: 'plain' }]);
+  });
+});
+
+describe('session history card snapshot LRU cache', () => {
+  it('enforces maxEntries LRU eviction and deep-clones stored cards', () => {
+    let now = 10_000;
+    const cache = new SessionHistoryCardCache({ maxEntries: 2, maxTotalBytes: 64 * 1024, now: () => now });
+    const card = (label: string) => JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: label }] } });
+
+    expect(cache.record('om_1', card('one'))).toBe(true);
+    expect(cache.record('om_2', card('two'))).toBe(true);
+    // Touch om_1 so om_2 becomes LRU
+    const read1 = cache.get('om_1');
+    expect((read1 as any).body.elements[0].content).toBe('one');
+    // Mutating returned object must not corrupt cache
+    (read1 as any).body.elements[0].content = 'mutated';
+    expect((cache.get('om_1') as any).body.elements[0].content).toBe('one');
+
+    expect(cache.record('om_3', card('three'))).toBe(true);
+    expect(cache.size).toBe(2);
+    expect(cache.get('om_2')).toBeUndefined();
+    expect(cache.get('om_1')).toBeDefined();
+    expect(cache.get('om_3')).toBeDefined();
+
+    // TTL expiration
+    now += 25 * 60 * 60 * 1000;
+    expect(cache.get('om_1')).toBeUndefined();
+  });
+
+  it('enforces maxTotalBytes and maxEntryBytes limits strictly', () => {
+    const cache = new SessionHistoryCardCache({ maxEntries: 50, maxTotalBytes: 2048, maxEntryBytes: 1024 });
+    const makeSized = (len: number) => JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'a'.repeat(len) }] } });
+
+    expect(cache.record('om_a', makeSized(700))).toBe(true);
+    expect(cache.record('om_b', makeSized(700))).toBe(true);
+    expect(cache.byteSize).toBeLessThanOrEqual(2048);
+
+    // Adding a third 700-byte entry evicts om_a to stay within 2048 total bytes
+    expect(cache.record('om_c', makeSized(700))).toBe(true);
+    expect(cache.get('om_a')).toBeUndefined();
+    expect(cache.byteSize).toBeLessThanOrEqual(2048);
+
+    // Entry exceeding maxEntryBytes is rejected and removes any stale entry for that messageId
+    expect(cache.record('om_b', makeSized(1200))).toBe(false);
+    expect(cache.get('om_b')).toBeUndefined();
+  });
+
+  it('tracks CardKit streaming & element-level mutations through cardId binding', () => {
+    const cache = new SessionHistoryCardCache();
+    cache.record('om_stream_1', JSON.stringify({
+      schema: '2.0',
+      body: {
+        elements: [
+          { tag: 'markdown', element_id: 'body_md', content: 'initial' },
+          { tag: 'markdown', element_id: 'footer', content: 'working' },
+        ],
+      },
+    }));
+    cache.bindCardId('card_kit_1', 'om_stream_1');
+
+    expect(cache.updateElementContent('card_kit_1', 'body_md', 'streamed answer')).toBe(true);
+    expect(cache.patchElement('card_kit_1', 'footer', { content: 'done', text_size: 'notation' })).toBe(true);
+    expect(cache.insertElements('card_kit_1', { type: 'insert_before', targetElementId: 'footer' }, [
+      { tag: 'hr', element_id: 'sep_1' },
+    ])).toBe(true);
+    expect(cache.replaceElement('card_kit_1', 'sep_1', { tag: 'markdown', content: '---' })).toBe(true);
+    expect(cache.deleteElement('card_kit_1', 'footer')).toBe(true);
+
+    const snap = cache.get('om_stream_1') as any;
+    expect(snap.body.elements).toEqual([
+      { tag: 'markdown', element_id: 'body_md', content: 'streamed answer' },
+      { tag: 'markdown', element_id: 'sep_1', content: '---' },
+    ]);
+
+    // Missed element mutation invalidates the cache entry instead of serving a diverged snapshot
+    expect(cache.patchElement('card_kit_1', 'nonexistent_id', { content: 'x' })).toBe(false);
+    expect(cache.get('om_stream_1')).toBeUndefined();
+  });
+});
+
+describe('media proxy MIME sniffing, anti-XSS headers, and anti-IDOR checks', () => {
+  it('serves verified raster images inline with nosniff and CSP sandbox', () => {
+    expect(detectMediaMime(VALID_PNG, 'chart.png')).toBe('image/png');
+    const headers = buildMediaResponseHeaders(VALID_PNG, { fileName: 'chart.png' });
+    expect(headers['Content-Type']).toBe('image/png');
+    expect(headers['Content-Disposition']).toBe('inline');
+    expect(headers['X-Content-Type-Options']).toBe('nosniff');
+    expect(headers['Content-Security-Policy']).toContain('sandbox');
+    expect(headers['Cache-Control']).toContain('private');
+
+    const forced = buildMediaResponseHeaders(VALID_PNG, { fileName: 'chart.png', forceDownload: true });
+    expect(forced['Content-Disposition']).toMatch(/^attachment;/);
+  });
+
+  it('forces Content-Disposition: attachment for SVG, HTML, JS, and disguised payloads', () => {
+    const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>', 'utf8');
+    const svgHeaders = buildMediaResponseHeaders(svg, { fileName: 'evil.svg' });
+    expect(svgHeaders['Content-Type']).toBe('image/svg+xml');
+    expect(svgHeaders['Content-Disposition']).toMatch(/^attachment;/);
+    expect(svgHeaders['X-Content-Type-Options']).toBe('nosniff');
+
+    // SVG renamed to .png MUST still be sniffed as SVG and forced attachment!
+    const disguisedSvg = buildMediaResponseHeaders(svg, { fileName: 'innocent.png' });
+    expect(disguisedSvg['Content-Type']).toBe('image/svg+xml');
+    expect(disguisedSvg['Content-Disposition']).toMatch(/^attachment;/);
+
+    const html = Buffer.from('<!DOCTYPE html><html><body><script>alert(1)</script></body></html>', 'utf8');
+    const htmlHeaders = buildMediaResponseHeaders(html, { fileName: 'report.html' });
+    expect(htmlHeaders['Content-Type']).toContain('text/html');
+    expect(htmlHeaders['Content-Disposition']).toMatch(/^attachment;/);
+
+    // Arbitrary JS text renamed to .png must NEVER be promoted to inline image/png
+    const spoofedJs = Buffer.from('alert(document.cookie);', 'utf8');
+    const spoofedHeaders = buildMediaResponseHeaders(spoofedJs, { fileName: 'fake.png' });
+    expect(spoofedHeaders['Content-Type']).toBe('application/octet-stream');
+    expect(spoofedHeaders['Content-Disposition']).toMatch(/^attachment;/);
+  });
+
+  it('blocks cross-chat, cross-thread, and mismatched-resource media requests', async () => {
+    const session: SessionHistorySessionRecord = {
+      sessionId: 'sess-1',
+      chatId: 'oc_chat_a',
+      rootMessageId: 'om_root_a',
+      scope: 'thread',
+      larkAppId: 'cli_a',
+    };
+    const registry = new SessionHistoryAccessRegistry();
+
+    // Cross-chat message -> 403
+    const crossChat = await verifySessionMessageAccess(session, 'cli_a', 'om_other_chat', 'img_secret', {
+      accessRegistry: registry,
+      getMessageDetail: vi.fn(async () => ({
+        items: [{ message_id: 'om_other_chat', chat_id: 'oc_chat_b', msg_type: 'image', body: { content: '{"image_key":"img_secret"}' } }],
+      })),
+    });
+    expect(crossChat).toEqual({ ok: false, status: 403, error: 'message_not_in_session' });
+
+    // Chat-scoped session: thread membership checks are skipped, so the chatId guard
+    // is the ONLY boundary. The foreign message really carries the requested key,
+    // proving the chat match (not the resource matcher) blocks the IDOR.
+    const chatScopeSession: SessionHistorySessionRecord = {
+      sessionId: 'sess-chat-scope',
+      chatId: 'oc_chat_a',
+      scope: 'chat',
+      larkAppId: 'cli_a',
+    };
+    const crossChatInChatScope = await verifySessionMessageAccess(
+      chatScopeSession,
+      'cli_a',
+      'om_foreign_chat',
+      'img_foreign_key',
+      {
+        accessRegistry: new SessionHistoryAccessRegistry(),
+        getMessageDetail: vi.fn(async () => ({
+          items: [{
+            message_id: 'om_foreign_chat',
+            chat_id: 'oc_chat_b',
+            msg_type: 'image',
+            body: { content: '{"image_key":"img_foreign_key"}' },
+          }],
+        })),
+      },
+    );
+    expect(crossChatInChatScope).toEqual({ ok: false, status: 403, error: 'message_not_in_session' });
+
+    // Same chat, DIFFERENT thread -> 403
+    const crossThread = await verifySessionMessageAccess(session, 'cli_a', 'om_other_topic', 'img_topic_b', {
+      accessRegistry: registry,
+      getMessageDetail: vi.fn(async () => ({
+        items: [{
+          message_id: 'om_other_topic',
+          chat_id: 'oc_chat_a',
+          root_id: 'om_root_other',
+          thread_id: 'omt_other',
+          msg_type: 'image',
+          body: { content: '{"image_key":"img_topic_b"}' },
+        }],
+      })),
+      getMessageThreadId: vi.fn(async () => 'omt_a'),
+    });
+    expect(crossThread).toEqual({ ok: false, status: 403, error: 'message_not_in_session' });
+
+    // Valid thread message, but wrong resourceKey -> 403
+    const wrongResource = await verifySessionMessageAccess(session, 'cli_a', 'om_in_thread', 'img_not_here', {
+      accessRegistry: registry,
+      getMessageDetail: vi.fn(async () => ({
+        items: [{
+          message_id: 'om_in_thread',
+          chat_id: 'oc_chat_a',
+          root_id: 'om_root_a',
+          msg_type: 'image',
+          body: { content: '{"image_key":"img_real_one"}' },
+        }],
+      })),
+    });
+    expect(wrongResource).toEqual({ ok: false, status: 403, error: 'resource_not_in_message' });
+
+    // Invalid messageId / traversal resourceKey -> 400
+    expect(await verifySessionMessageAccess(session, 'cli_a', '../etc/passwd', 'img_1', { accessRegistry: registry }))
+      .toEqual({ ok: false, status: 400, error: 'invalid_message_id' });
+    expect(await verifySessionMessageAccess(session, 'cli_a', 'om_valid', '../secret', { accessRegistry: registry }))
+      .toEqual({ ok: false, status: 400, error: 'invalid_resource_key' });
+
+    // Substring in JSON field name ("text" in {"text":"hello"}) must NOT bypass exact resource check
+    const substringBypass = await verifySessionMessageAccess(session, 'cli_a', 'om_text_in_thread', 'text', {
+      accessRegistry: registry,
+      getMessageDetail: vi.fn(async () => ({
+        items: [{
+          message_id: 'om_text_in_thread',
+          chat_id: 'oc_chat_a',
+          root_id: 'om_root_a',
+          msg_type: 'text',
+          body: { content: JSON.stringify({ text: 'hello world' }) },
+        }],
+      })),
+    });
+    expect(substringBypass).toEqual({ ok: false, status: 403, error: 'resource_not_in_message' });
+
+    // Thread-scoped session missing rootMessageId must fail closed (403), never widen to chat scope
+    const brokenThreadSession: SessionHistorySessionRecord = {
+      sessionId: 'sess-no-root',
+      chatId: 'oc_chat_a',
+      scope: 'thread',
+      larkAppId: 'cli_a',
+    };
+    const missingRoot = await verifySessionMessageAccess(brokenThreadSession, 'cli_a', 'om_any_in_chat', undefined, {
+      accessRegistry: registry,
+      getMessageDetail: vi.fn(async () => ({
+        items: [{ message_id: 'om_any_in_chat', chat_id: 'oc_chat_a', msg_type: 'text', body: { content: '{"text":"hi"}' } }],
+      })),
+    });
+    expect(missingRoot).toEqual({ ok: false, status: 403, error: 'message_not_in_session' });
+  });
+
+  it('authorizes real images in restored Markdown tables without collecting code examples', async () => {
+    const realKey = 'img_v3_table_real_image';
+    const missingKey = 'img_v3_table_not_present';
+    const inlineCodeKey = 'img_v3_inline_code_example';
+    const fencedCodeKey = 'img_v3_fenced_code_example';
+    const escapedKey = 'img_v3_escaped_example';
+    const markdown = [
+      '| Image |',
+      '| --- |',
+      `| ![real](${realKey}) |`,
+      '',
+      `\`![inline](${inlineCodeKey})\``,
+      '',
+      '```md',
+      `![fenced](${fencedCodeKey})`,
+      '```',
+      '',
+      `\\![escaped](${escapedKey})`,
+    ].join('\n');
+    const item = {
+      message_id: 'om_md_table_image',
+      chat_id: 'oc_chat_md_table',
+      msg_type: 'post',
+      create_time: '1000',
+      sender: { id: 'ou_author', sender_type: 'user' },
+      body: {
+        content: JSON.stringify({
+          title: '',
+          content: [[{ tag: 'text', text: 'Diagram' }]],
+          content_v2: [[{ tag: 'md', text: markdown }]],
+        }),
+      },
+    };
+    expect(buildStructuredHistoryMessage(item).parts).toEqual([{ type: 'markdown', text: markdown }]);
+
+    const session: SessionHistorySessionRecord = {
+      sessionId: 'sess-md-table',
+      chatId: 'oc_chat_md_table',
+      scope: 'chat',
+      larkAppId: 'cli_md_table',
+    };
+    const deps = {
+      accessRegistry: new SessionHistoryAccessRegistry(),
+      getMessageDetail: vi.fn(async () => ({ items: [item] })),
+      getCardSnapshot: () => undefined,
+    };
+    const verify = (resourceKey: string) => verifySessionMessageAccess(
+      session, 'cli_md_table', 'om_md_table_image', resourceKey, deps,
+    );
+
+    expect(await verify(realKey)).toMatchObject({ ok: true });
+    for (const key of [missingKey, inlineCodeKey, fencedCodeKey, escapedKey]) {
+      expect(await verify(key)).toEqual({ ok: false, status: 403, error: 'resource_not_in_message' });
+    }
+  });
+
+  it('rejects non-allowlisted media type query and serves verified download with nosniff', async () => {
+    const session: SessionHistorySessionRecord = {
+      sessionId: 'sess-media',
+      chatId: 'oc_chat_1',
+      rootMessageId: 'om_root_1',
+      scope: 'chat',
+      larkAppId: 'cli_1',
+    };
+    const downloadSpy = vi.fn(async (_appId, _mid, _key, _type, savePath) => {
+      writeFileSync(savePath, VALID_PNG);
+    });
+    const deps: SessionHistoryRouteDeps = {
+      findSessionRecord: id => (id === 'sess-media' ? session : undefined),
+      resolveAppId: s => s.larkAppId,
+      isTransportEnabled: () => true,
+      readBotInfosRaw: () => [],
+      getSelfIdentity: () => undefined,
+      errorText: e => String(e),
+      getMessageDetail: vi.fn(async () => ({
+        items: [{ message_id: 'om_img_1', chat_id: 'oc_chat_1', msg_type: 'image', body: { content: '{"image_key":"img_v3_ok"}' } }],
+      })),
+      downloadMessageResource: downloadSpy as any,
+    };
+
+    // Disallowed type -> 400 and never downloads
+    const badRes = makeMockRes();
+    await handleSessionHistoryMediaGet(makeMockReq('/api/sessions/sess-media/media/om_img_1/img_v3_ok?type=svg'), badRes.res, 'sess-media', 'om_img_1', 'img_v3_ok', deps);
+    expect(badRes.status).toBe(400);
+    expect(badRes.json()).toEqual({ ok: false, error: 'invalid_resource_type' });
+    expect(downloadSpy).not.toHaveBeenCalled();
+
+    // Valid image -> 200 inline with nosniff + allowUserTokenFallback:false
+    const okRes = makeMockRes();
+    await handleSessionHistoryMediaGet(makeMockReq('/api/sessions/sess-media/media/om_img_1/img_v3_ok?type=image'), okRes.res, 'sess-media', 'om_img_1', 'img_v3_ok', deps);
+    expect(okRes.status).toBe(200);
+    expect(okRes.headers['content-type']).toBe('image/png');
+    expect(okRes.headers['content-disposition']).toBe('inline');
+    expect(okRes.headers['x-content-type-options']).toBe('nosniff');
+    expect(okRes.body.equals(VALID_PNG)).toBe(true);
+    expect(downloadSpy).toHaveBeenCalledWith(
+      'cli_1', 'om_img_1', 'img_v3_ok', 'image', expect.any(String), undefined,
+      expect.objectContaining({ allowUserTokenFallback: false }),
+    );
+    // A streaming downloader may abort before publishing the payload. The route
+    // must preserve its 413 contract and remove the whole private work directory.
+    resetSessionHistoryMediaCache();
+    let oversizedWorkDir = '';
+    const oversizedDownload = vi.fn(async (_appId, _mid, _key, _type, savePath, _sender, options) => {
+      oversizedWorkDir = options.withinRoot;
+      writeFileSync(savePath, Buffer.alloc(32));
+      throw new ResourceTooLargeError(MAX_MEDIA_PROXY_BYTES, MAX_MEDIA_PROXY_BYTES + 1);
+    });
+    const oversizedRes = makeMockRes();
+    await handleSessionHistoryMediaGet(
+      makeMockReq('/api/sessions/sess-media/media/om_img_1/img_v3_ok?type=image'),
+      oversizedRes.res,
+      'sess-media',
+      'om_img_1',
+      'img_v3_ok',
+      { ...deps, downloadMessageResource: oversizedDownload as any },
+    );
+    expect(oversizedRes.status).toBe(413);
+    expect(oversizedRes.json()).toEqual({ ok: false, error: 'media_too_large', maxBytes: MAX_MEDIA_PROXY_BYTES });
+    expect(oversizedDownload).toHaveBeenCalledWith(
+      'cli_1', 'om_img_1', 'img_v3_ok', 'image', expect.any(String), undefined,
+      expect.objectContaining({ allowUserTokenFallback: false, maxBytes: MAX_MEDIA_PROXY_BYTES }),
+    );
+    expect(oversizedWorkDir).not.toBe('');
+    expect(existsSync(oversizedWorkDir)).toBe(false);
+  });
+});
+
+describe('session history routes: compatibility, pagination, reactions, merge-forward & auth', () => {
+  it('rejects an invalid bound page token as a client error without reading history', async () => {
+    const session: SessionHistorySessionRecord = {
+      sessionId: 'sess-invalid-cursor',
+      chatId: 'oc_invalid_cursor',
+      rootMessageId: 'om_root_invalid',
+      scope: 'thread',
+      larkAppId: 'cli_invalid',
+    };
+    const listSpy = vi.fn(async () => { throw new InvalidSessionHistoryCursorError(); });
+    const res = makeMockRes();
+    await handleSessionHistoryGet(
+      makeMockReq('/api/sessions/sess-invalid-cursor/history?pageToken=forged'),
+      res.res,
+      session.sessionId,
+      {
+        findSessionRecord: () => session,
+        resolveAppId: s => s.larkAppId,
+        isTransportEnabled: () => true,
+        readBotInfosRaw: () => [],
+        getSelfIdentity: () => undefined,
+        errorText: e => String(e),
+        listSessionMessagesPage: listSpy as any,
+      },
+    );
+    expect(res.status).toBe(400);
+    expect(res.json()).toEqual({ ok: false, error: 'invalid_page_token' });
+    expect(listSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves backwards-compatible response fields, apiOnly hint, pagination cursor, and reaction degradation', async () => {
+    const session: SessionHistorySessionRecord = {
+      sessionId: 'sess-h1',
+      chatId: 'oc_h1',
+      rootMessageId: 'om_root_h1',
+      scope: 'thread',
+      ownerOpenId: 'ou_owner',
+      larkAppId: 'cli_h1',
+    };
+    const listSpy = vi.fn(async () => ({
+      messages: [
+        {
+          message_id: 'om_h1_1',
+          msg_type: 'text',
+          create_time: '1732950000000',
+          root_id: 'om_root_h1',
+          sender: { id: 'ou_owner', sender_type: 'user', sender_name: 'Owner' },
+          body: { content: JSON.stringify({ text: 'hello world' }) },
+        },
+        {
+          message_id: 'om_h1_2',
+          msg_type: 'interactive',
+          create_time: '1732950060000',
+          root_id: 'om_root_h1',
+          sender: { id: 'cli_h1', sender_type: 'app', sender_name: 'HelperBot' },
+          body: { content: JSON.stringify({ elements: [[{ tag: 'text', text: '请升级至最新版本客户端' }]] }) },
+        },
+      ],
+      hasMore: true,
+      pageToken: 'tok_page_2',
+      threadId: 'omt_h1',
+    }));
+
+    recordCardSnapshot('om_h1_2', JSON.stringify({
+      schema: '2.0',
+      header: { title: { tag: 'plain_text', content: '分析结果' }, template: 'blue' },
+      body: { elements: [{ tag: 'markdown', content: '已完成' }] },
+    }));
+
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const reactionSpy = vi.fn(async (_appId: string, mid: string) => {
+      inFlight += 1;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      await new Promise(r => setTimeout(r, 5));
+      inFlight -= 1;
+      if (mid === 'om_h1_2') throw new Error('scope_missing');
+      return [
+        { emojiType: 'THUMBSUP', operatorId: 'ou_owner', operatorType: 'user' },
+        { emojiType: 'THUMBSUP', operatorId: 'ou_peer', operatorType: 'user' },
+      ];
+    });
+
+    const registry = new SessionHistoryAccessRegistry();
+    const deps: SessionHistoryRouteDeps = {
+      findSessionRecord: id => (id === 'sess-h1' ? session : undefined),
+      resolveAppId: s => s.larkAppId,
+      isTransportEnabled: () => true,
+      readBotInfosRaw: () => [{ larkAppId: 'cli_h1', botName: 'HelperBot', botAvatarUrl: 'https://img/bot' }],
+      getSelfIdentity: () => ({ botName: 'HelperBot', botAvatarUrl: 'https://img/bot' }),
+      errorText: e => String(e),
+      listSessionMessagesPage: listSpy as any,
+      listMessageReactions: reactionSpy as any,
+      getUserProfile: vi.fn(async () => ({ name: 'Alex', avatarUrl: 'https://img/alex' })) as any,
+      listChatBotMembers: vi.fn(async () => []) as any,
+      accessRegistry: registry,
+    };
+
+    try {
+      const r = makeMockRes();
+      await handleSessionHistoryGet(
+        makeMockReq('/api/sessions/sess-h1/history?limit=50&pageToken=tok_page_1&includeReactions=1'),
+        r.res,
+        'sess-h1',
+        deps,
+      );
+      expect(r.status).toBe(200);
+      const data = r.json();
+      expect(data.ok).toBe(true);
+      expect(data.scope).toBe('thread');
+      expect(data.ownerOpenId).toBe('ou_owner');
+      expect(data.hasMore).toBe(true);
+      expect(data.pageToken).toBe('tok_page_2');
+      expect(listSpy).toHaveBeenCalledWith('cli_h1', expect.objectContaining({ limit: 50, pageToken: 'tok_page_1' }));
+
+      // Backwards-compatible fields + structured extensions
+      expect(data.messages[0]).toMatchObject({
+        messageId: 'om_h1_1',
+        senderId: 'ou_owner',
+        senderType: 'user',
+        senderName: 'Alex',
+        senderAvatar: 'https://img/alex',
+        avatarUrl: 'https://img/alex',
+        msgType: 'text',
+        content: 'hello world',
+        createTime: 1732950000000,
+      });
+      expect(data.messages[0].reactions).toEqual([
+        { emojiType: 'THUMBSUP', count: 2, operators: [{ id: 'ou_owner', type: 'user' }, { id: 'ou_peer', type: 'user' }] },
+      ]);
+      // Second message got cached Schema 2.0 card AND degraded failed reaction cleanly to []
+      expect(data.messages[1].card?.schema).toBe('2.0');
+      expect(data.messages[1].card?.header?.title).toBe('分析结果');
+      expect(data.messages[1].reactions).toEqual([]);
+      expect(peakInFlight).toBeLessThanOrEqual(6);
+
+      // Separate on-demand /reactions route only serves messages verified for this session
+      const rxRes = makeMockRes();
+      await handleSessionHistoryReactionsGet(
+        makeMockReq('/api/sessions/sess-h1/history/reactions?messageIds=om_h1_1,om_foreign_999'),
+        rxRes.res,
+        'sess-h1',
+        deps,
+      );
+      expect(rxRes.status).toBe(200);
+      expect(Object.keys(rxRes.json().reactionsByMessageId)).toEqual(['om_h1_1']);
+    } finally {
+      deleteCardSnapshot('om_h1_2');
+    }
+
+    // apiOnly / no transport keeps exact legacy response
+    const apiOnlyRes = makeMockRes();
+    await handleSessionHistoryGet(makeMockReq('/api/sessions/sess-h1/history'), apiOnlyRes.res, 'sess-h1', {
+      ...deps,
+      isTransportEnabled: () => false,
+    });
+    expect(apiOnlyRes.status).toBe(200);
+    expect(apiOnlyRes.json()).toEqual({ ok: true, messages: [], hint: 'no_feishu_transport' });
+  });
+
+  it('respects reaction batch concurrency limit and aggregates duplicates cleanly', async () => {
+    expect(aggregateMessageReactions([
+      { emojiType: 'OK', operatorId: 'ou_1', operatorType: 'user' },
+      { emojiType: 'OK', operatorId: 'ou_1', operatorType: 'user' },
+      { emojiType: 'DONE', operatorId: 'ou_2', operatorType: 'user' },
+    ])).toEqual([
+      { emojiType: 'OK', count: 2, operators: [{ id: 'ou_1', type: 'user' }] },
+      { emojiType: 'DONE', count: 1, operators: [{ id: 'ou_2', type: 'user' }] },
+    ]);
+
+    let active = 0;
+    let peak = 0;
+    const ids = Array.from({ length: 12 }, (_, i) => `om_batch_${i}`);
+    const map = await fetchReactionsBatch(
+      ids,
+      async id => {
+        active += 1;
+        peak = Math.max(peak, active);
+        await new Promise(r => setTimeout(r, 8));
+        active -= 1;
+        if (id.endsWith('3')) throw new Error('boom');
+        return [{ emojiType: 'HEART', operatorId: 'ou_x', operatorType: 'user' }];
+      },
+      { concurrency: 3, totalBudgetMs: 5_000 },
+    );
+    expect(peak).toBeLessThanOrEqual(3);
+    expect(map.get('om_batch_0')?.[0]?.emojiType).toBe('HEART');
+    expect(map.get('om_batch_3')).toEqual([]);
+  });
+
+  it('expands merge_forward messages after verifying session ownership and authorizes nested child media', async () => {
+    const session: SessionHistorySessionRecord = {
+      sessionId: 'sess-mf',
+      chatId: 'oc_mf',
+      scope: 'chat',
+      larkAppId: 'cli_mf',
+    };
+    const registry = new SessionHistoryAccessRegistry();
+    const deps: SessionHistoryRouteDeps = {
+      findSessionRecord: id => (id === 'sess-mf' ? session : undefined),
+      resolveAppId: s => s.larkAppId,
+      isTransportEnabled: () => true,
+      readBotInfosRaw: () => [],
+      getSelfIdentity: () => undefined,
+      errorText: e => String(e),
+      getMessageDetail: vi.fn(async () => ({
+        items: [{ message_id: 'om_mf_outer', chat_id: 'oc_mf', msg_type: 'merge_forward', body: { content: '{}' } }],
+      })),
+      fetchMergeForwardItems: vi.fn(async () => [
+        { message_id: 'om_mf_outer', msg_type: 'merge_forward', body: { content: '{}' } },
+        {
+          message_id: 'om_mf_child_1',
+          upper_message_id: 'om_mf_outer',
+          msg_type: 'image',
+          create_time: '1732950010000',
+          sender: { id: 'ou_orig', sender_type: 'user', sender_name: 'Origin User' },
+          body: { content: JSON.stringify({ image_key: 'img_v3_nested_1' }) },
+        },
+      ]),
+      getUserProfile: vi.fn(async () => null) as any,
+      listChatBotMembers: vi.fn(async () => []) as any,
+      accessRegistry: registry,
+    };
+
+    const res = makeMockRes();
+    await handleSessionHistoryMergeForwardGet(
+      makeMockReq('/api/sessions/sess-mf/history/om_mf_outer/merge-forward'),
+      res.res,
+      'sess-mf',
+      'om_mf_outer',
+      deps,
+    );
+    expect(res.status).toBe(200);
+    const body = res.json();
+    expect(body.ok).toBe(true);
+    expect(body.messages).toHaveLength(1);
+    expect(body.messages[0]).toMatchObject({
+      messageId: 'om_mf_child_1',
+      senderName: 'Origin User',
+      parts: [{ type: 'image', imageKey: 'img_v3_nested_1' }],
+    });
+
+    // Nested child image uses outer forward `om_mf_outer` as primary download ID
+    // (avoiding 230002 on foreign chats) and falls back to leaf `om_mf_child_1`.
+    const access = await verifySessionMessageAccess(session, 'cli_mf', 'om_mf_child_1', 'img_v3_nested_1', {
+      accessRegistry: registry,
+    });
+    expect(access).toEqual({
+      ok: true,
+      primaryMessageId: 'om_mf_outer',
+      fallbackMessageIds: ['om_mf_child_1'],
+    });
+
+    const dlSpy = vi.fn(async (_appId, _mid, _key, _type, savePath) => {
+      writeFileSync(savePath, VALID_PNG);
+    });
+    const mediaRes = makeMockRes();
+    await handleSessionHistoryMediaGet(
+      makeMockReq('/api/sessions/sess-mf/media/om_mf_child_1/img_v3_nested_1?type=image'),
+      mediaRes.res,
+      'sess-mf',
+      'om_mf_child_1',
+      'img_v3_nested_1',
+      { ...deps, downloadMessageResource: dlSpy as any },
+    );
+    expect(mediaRes.status).toBe(200);
+    expect(dlSpy).toHaveBeenCalledWith(
+      'cli_mf',
+      'om_mf_outer',
+      'img_v3_nested_1',
+      'image',
+      expect.any(String),
+      undefined,
+      expect.objectContaining({ fallbackMessageIds: ['om_mf_child_1'], allowUserTokenFallback: false }),
+    );
+  });
+
+  it('invalidates stale cached card snapshots when live Format A update_time is newer and bounds card resolution concurrency', async () => {
+    const session: SessionHistorySessionRecord = {
+      sessionId: 'sess-stale',
+      chatId: 'oc_stale',
+      rootMessageId: 'om_root_stale',
+      scope: 'thread',
+      larkAppId: 'cli_stale',
+    };
+    recordCardSnapshot('om_stale_card', JSON.stringify({
+      schema: '2.0',
+      header: { title: { tag: 'plain_text', content: 'Old Pending Card' }, template: 'orange' },
+      body: { elements: [{ tag: 'markdown', content: 'Waiting...' }] },
+    }));
+
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const resolveRequestOptions: any[] = [];
+    const resolveSpy = vi.fn(async (_appId: string, mid: string, _numberer?: unknown, options?: any) => {
+      resolveRequestOptions.push(options);
+      inFlight += 1;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      await new Promise(r => setTimeout(r, 5));
+      inFlight -= 1;
+      return {
+        text: `Updated ${mid}`,
+        structuredContent: JSON.stringify({
+          schema: '2.0',
+          header: { title: { tag: 'plain_text', content: `Updated ${mid}` }, template: 'green' },
+          body: { elements: [{ tag: 'markdown', content: 'Approved' }] },
+        }),
+      };
+    });
+
+    const futureUpdateTime = String(Date.now() + 60_000);
+    const messages = [
+      {
+        message_id: 'om_stale_card',
+        msg_type: 'interactive',
+        create_time: '1732950000000',
+        update_time: futureUpdateTime,
+        root_id: 'om_root_stale',
+        sender: { id: 'cli_stale', sender_type: 'app' },
+        // Format A simplified shape returned by Feishu list API
+        body: { content: JSON.stringify({ title: 'Updated', elements: [[{ tag: 'text', text: 'Approved' }]] }) },
+      },
+      ...Array.from({ length: 10 }, (_, i) => ({
+        message_id: `om_cold_${i}`,
+        msg_type: 'interactive',
+        create_time: String(1732950001000 + i),
+        root_id: 'om_root_stale',
+        sender: { id: 'cli_stale', sender_type: 'app' },
+        body: { content: JSON.stringify({ elements: [[{ tag: 'text', text: '请升级至最新版本客户端' }]] }) },
+      })),
+    ];
+
+    const res = makeMockRes();
+    try {
+      await handleSessionHistoryGet(
+        makeMockReq('/api/sessions/sess-stale/history?limit=50'),
+        res.res,
+        'sess-stale',
+        {
+          findSessionRecord: id => (id === 'sess-stale' ? session : undefined),
+          resolveAppId: s => s.larkAppId,
+          isTransportEnabled: () => true,
+          readBotInfosRaw: () => [],
+          getSelfIdentity: () => undefined,
+          errorText: e => String(e),
+          listSessionMessagesPage: vi.fn(async () => ({ messages, hasMore: false })) as any,
+          resolveMergedCardContent: resolveSpy as any,
+          getUserProfile: vi.fn(async () => null) as any,
+          listChatBotMembers: vi.fn(async () => []) as any,
+          accessRegistry: new SessionHistoryAccessRegistry(),
+        },
+      );
+      expect(res.status).toBe(200);
+      const body = res.json();
+      expect(body.messages[0].card?.header?.title).toBe('Updated om_stale_card');
+      expect(body.messages[0].card?.source).toBe('merged');
+      expect(peakInFlight).toBeLessThanOrEqual(5);
+      expect(resolveRequestOptions.length).toBeGreaterThan(0);
+      for (const options of resolveRequestOptions) {
+        expect(options.timeoutMs).toBeGreaterThan(0);
+        expect(options.timeoutMs).toBeLessThanOrEqual(5_000);
+        expect(options.signal).toBeInstanceOf(AbortSignal);
+        expect(options.signal.aborted).toBe(false);
+      }
+    } finally {
+      deleteCardSnapshot('om_stale_card');
+    }
+  });
+
+  it('keeps history, reactions, merge-forward, and media routes behind Dashboard auth (fail-closed)', () => {
+    const routes = [
+      '/api/sessions/s1/history',
+      '/api/sessions/s1/history/reactions',
+      '/api/sessions/s1/history/om_1/merge-forward',
+      '/api/sessions/s1/media/om_1/img_v3_1',
+    ];
+    for (const pathname of routes) {
+      expect(decideDashboardAuth({
+        method: 'GET',
+        pathname,
+        hasTokenParam: false,
+        presentedToken: undefined,
+        activeToken: 'secret-token',
+        publicReadOnly: true,
+      })).toEqual({ kind: 'deny401' });
+
+      expect(decideWorkbenchH5Auth({ method: 'GET', pathname })).toEqual({ kind: 'deny401' });
+
+      expect(decideDashboardAuth({
+        method: 'GET',
+        pathname,
+        hasTokenParam: false,
+        presentedToken: 'secret-token',
+        activeToken: 'secret-token',
+        publicReadOnly: false,
+      })).toEqual({ kind: 'allow' });
+    }
+  });
+});

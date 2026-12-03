@@ -6,7 +6,7 @@ import type { DaemonSession } from '../src/core/types.js';
 import { config } from '../src/config.js';
 import { getBot, getBotClient } from '../src/bot-registry.js';
 import { updateMessage, MessageWithdrawnError } from '../src/im/lark/client.js';
-import { replyCardModeFor, queueTurnReplyTools, flushTurnReplyTools, updateTurnReplyCard, updateReplyCardNativeThinking, prepareReplyCardNativeThinking, retireReplyCardDisplay, settleTurnReplyCardTerminal, supersedeTurnReplyCard, __testOnlyDrainTurnReplyTools } from '../src/core/turn-reply-card.js';
+import { readHistoricalSink, replyCardModeFor, queueTurnReplyTools, flushTurnReplyTools, updateTurnReplyCard, updateReplyCardNativeThinking, prepareReplyCardNativeThinking, retireReplyCardDisplay, settleTurnReplyCardTerminal, supersedeTurnReplyCard, __testOnlyDrainTurnReplyTools } from '../src/core/turn-reply-card.js';
 import { abortCotMessage, handleCotThinkingSuperseded, handleCotThinkingUpdate, finalizeCotMessage, cotMessageFinishStatus } from '../src/im/lark/cot-message.js';
 import { TurnReplyCardStore, ReplyCardWithdrawnError } from '../src/services/turn-reply-card.js';
 import { deliverStructuredNotice, StructuredNoticeCardPendingError } from '../src/services/structured-notice-delivery.js';
@@ -115,7 +115,7 @@ describe('unified replies with an independent native CoT channel', () => {
   function requiredDisplayScope(journal: OutputDeliveryJournal) {
     const finalize = vi.fn();
     const scope: Record<string, any> = {
-      ds, journal, config, TurnSendLedger, INTERNAL_BRIDGE_FINAL_REJECTION: internalRejection,
+      ds, journal, config, TurnSendLedger, readHistoricalSink, logger: { warn: vi.fn() }, INTERNAL_BRIDGE_FINAL_REJECTION: internalRejection,
       replyCardModeFor, retireReplyCardDisplay, settleTurnReplyCardTerminal,
       tr: () => 'reply pending', localeForBot: () => 'en',
       isReplayOfHeldCotTerminal: () => false, releaseHeldCotMessage: vi.fn(),

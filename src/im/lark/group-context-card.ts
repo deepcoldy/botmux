@@ -200,7 +200,7 @@ function optionButtons(node: CardNode): CardNode[] {
     && ['ask_select', 'ask_toggle'].includes(callbackValue(child)?.action));
 }
 
-const RUNTIME_ID = /^(?:botmux_turn_(?:status|usage|process|thinking|tools|control)(?:_\d+|_ask_\d+)?|botmux_turn_progress_\d+|botmux_feedback|botmux_oncall_group|botmux_reply_footer|botmux_reply_actions)$/;
+const RUNTIME_ID = /^(?:botmux_turn_(?:status|usage|process|thinking|tools|control)(?:_\d+|_ask_(?:\d+|[0-9a-f]{16}_\d+))?|botmux_turn_progress_\d+|botmux_feedback|botmux_oncall_group|botmux_reply_footer|botmux_reply_actions)$/;
 
 function buttonLink(node: CardNode): string | undefined {
   const destinations = [node.url, node.multi_url?.url, node.multi_url?.pc_url, node.multi_url?.android_url, node.multi_url?.ios_url];
@@ -213,9 +213,10 @@ function buttonLink(node: CardNode): string | undefined {
 }
 
 /** An Ask's question or option as plain text: the card's own styling (colour and tag markup,
- * bold markers, Markdown escapes added for display) is not part of what was asked. */
+ * bold markers, Markdown escapes added for display) is not part of what was asked. The synthetic
+ * question number renders as `1\. ` on the card, so the escaped dot is unescaped here too. */
 function plainAskText(text: string): string {
-  return text.replace(/<\/?(?:font|text_tag)\b[^>]*>/g, '').replace(/(?<!\\)\*\*/g, '').replace(/\\([\\`*_~[\]])/g, '$1');
+  return text.replace(/<\/?(?:font|text_tag)\b[^>]*>/g, '').replace(/(?<!\\)\*\*/g, '').replace(/\\([\\`*_~[\].])/g, '$1');
 }
 
 /** Visible option text of an options region: legacy buttons, checker rows, one-click rows (their

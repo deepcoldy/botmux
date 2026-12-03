@@ -24,7 +24,14 @@ const immutableFacts = new Set(['turn_terminal', 'final_output', 'final_output_o
 // failed_turn_rewind likewise: it is sent from inside the CLI restart that cuts
 // a failed turn, before the queued message runs. Type-ahead queue observations
 // are also worker-scoped: naming an execution never claims that it started.
-const workerEvents = new Set(['worker_ipc_ready', 'ready', 'worker_error', 'error', 'transfer_detached', 'runtime_binding', 'runtime_binding_started', 'runtime_binding_aborted', 'turn_input_received', 'turn_input_committed', 'turn_input_rejected', 'turn_interrupt_result', 'restart_result', 'session_ready_ack', 'persistent_backend_target', 'session_identity_decision', 'cli_input_backlog', 'failed_turn_rewind', 'type_ahead_queued', 'type_ahead_turn_dropped', 'type_ahead_queue_snapshot']);
+// queued_activation_submitted is a worker-process token receipt authenticated by
+// sameWorker(state.worker, channel) + ownsLifecycleMutation() + single-use UUID
+// activationToken; scoping it to a runtime drops pre-spawn RPC, post-spawn argv,
+// raw-input, and post-rebind deferred ACKs silently while claimOnce blocks retry.
+// A TRAE shared-cache wait is also pre-runtime: it reports why exec has NOT
+// happened. Accept only the current worker (and validate any queued execution);
+// the notice itself must never bind a runtime or commit an input.
+const workerEvents = new Set(['worker_ipc_ready', 'ready', 'worker_error', 'error', 'transfer_detached', 'runtime_binding', 'runtime_binding_started', 'runtime_binding_aborted', 'turn_input_received', 'turn_input_committed', 'turn_input_rejected', 'turn_input_superseded', 'turn_interrupt_result', 'restart_result', 'session_ready_ack', 'persistent_backend_target', 'session_identity_decision', 'cli_input_backlog', 'failed_turn_rewind', 'type_ahead_queued', 'type_ahead_turn_dropped', 'type_ahead_queue_snapshot', 'queued_activation_submitted', 'traex_runtime_deferred']);
 /** A trusted channel supplies producer identity. An event cannot self-upgrade
  * to the current execution instance merely because its IPC worker survived. */
 export class SessionEventGateway {
@@ -76,7 +83,7 @@ export class SessionEventGateway {
       // zero-prompt session a local final without that record is not delivered.
       const unboundCurrent = sameWorker(state.worker, channel) && sameRuntime(state.activeRuntime, runtime)
         && (['turn_execution_started', 'native_input_consumed', 'turn_terminal', 'final_output'].includes(type)
-          || (execution.phase === 'queued' && ['managed_turn_origin', 'managed_turn_origin_revoked', 'codex_app_dispatch_transition', 'capture_identity', 'terminal_turn_started'].includes(type)));
+          || (execution.phase === 'queued' && ['managed_turn_origin', 'managed_turn_origin_revoked', 'codex_app_dispatch_transition', 'capture_identity', 'terminal_turn_started', 'user_notify'].includes(type)));
       const sourceRuntime = execution.runtime ? this.store.runtime(this.session, execution.runtime.runtimeId) : undefined;
       const sameContinuedExecutionRuntime = !!execution.runtime && sameWorker(state.worker, channel)
         && (this.store.runtimeContinues(this.session, execution.runtime, runtime, channel)

@@ -1,3 +1,4 @@
+import { isWebhookCredentialTurn } from '../core/workflow-event-turn.js';
 import { loopbackFetchImpl } from '../core/loopback-fetch.js';
 import { isBytedcliIdentityRegion, type BytedcliIdentityRegion } from '../platform/bytedcli-grant-regions.js';
 import { GRANT_ROUTE_CLIENT_TIMEOUT_MS } from '../platform/credential-grant-budget.js';
@@ -19,6 +20,7 @@ export const CURRENT_EXECUTION_TRIGGER_SOURCES = ['webhook', 'ui', 'workflow', '
  *  so keeps receiving exactly the fields its strict key check accepts. */
 export const CURRENT_EXECUTION_ORIGIN_FIELD = 'origin' as const;
 export const CURRENT_EXECUTION_CLI_FIELD = 'cli' as const;
+export const CURRENT_EXECUTION_GIT_WEBHOOK_FIELD = 'git-webhook' as const;
 
 export interface CurrentExecutionDocument {
   schema: typeof CURRENT_EXECUTION_SCHEMA;
@@ -102,6 +104,26 @@ export async function resolveCurrentExecution(options: {
   return body;
 }
 
+/** Ask only which execution the Git caller belongs to. No credential is returned. */
+export async function resolveGitWebhookTurn(options: {
+  ipcPort: number; sessionId: string; larkAppId: string;
+}): Promise<string> {
+  const ipcPort = parseDaemonIpcPort(findOnlineDaemon(options.larkAppId)?.ipcPort) ?? options.ipcPort;
+  if (!Number.isSafeInteger(ipcPort) || ipcPort <= 0 || ipcPort > 65535
+    || !identifier(options.sessionId) || !identifier(options.larkAppId)) throw new Error('git_execution_unverified');
+  const response = await loopbackFetchImpl(`http://127.0.0.1:${ipcPort}${CURRENT_EXECUTION_ROUTE}`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ sessionId: options.sessionId, fields: [CURRENT_EXECUTION_GIT_WEBHOOK_FIELD] }),
+    redirect: 'error', signal: AbortSignal.timeout(2000),
+  });
+  const body = await response.json() as { sessionId?: unknown; larkAppId?: unknown; gitTurn?: unknown } | null;
+  if (!response.ok || body?.sessionId !== options.sessionId || body.larkAppId !== options.larkAppId
+    || !identifier(body.gitTurn) || (body.gitTurn !== 'legacy' && !isWebhookCredentialTurn(body.gitTurn))) {
+    throw new Error('git_execution_unverified');
+  }
+  return body.gitTurn;
+}
+
 export const CURRENT_EXECUTION_IDENTITY_SCHEMA = 'botmux.current-execution-identity.v1' as const;
 export const CURRENT_EXECUTION_IDENTITY_ROUTE = '/api/current-execution-identity';
 
@@ -144,7 +166,9 @@ export const IDENTITY_REFUSAL_REASONS = [
   'identity_decision_missing', 'identity_decision_conflict', 'identity_model_single',
   // daemon: caller proven, no identity material for the turn (HTTP 404)
   'identity_material_unavailable',
-  'bytecloud_grant_unavailable', 'bytecloud_grant_denied',
+  'bytecloud_grant_unavailable', 'bytecloud_grant_denied', 'bytecloud_region_authorization_required',
+  'codebase_grant_authorization_required',
+  'lark_grant_unavailable', 'lark_grant_denied',
   // daemon: caller proven, BOTMUX_AS names nobody who spoke in this turn / cannot name anyone here
   'as_not_speaker', 'as_unavailable',
   // client side
@@ -186,12 +210,18 @@ export async function resolveCurrentExecutionIdentity(options: {
   /** `BOTMUX_AS`: the speaker of the current turn this call runs as. */
   as?: string;
   region?: BytedcliIdentityRegion;
+  /** A bytedcli Codebase subcommand uses the Codebase JWT instead of ByteCloud. */
+  codebase?: true;
+  /** The Git helper or Bits Codebase command needs an exchanged Webhook token. */
+  needsCodebase?: boolean;
   fetchImpl?: typeof fetch;
 }): Promise<CurrentExecutionIdentityDocument> {
   if (!Number.isSafeInteger(options.ipcPort) || options.ipcPort <= 0 || options.ipcPort > 65535
     || !identifier(options.sessionId) || !identifier(options.larkAppId)
     || !identityTool(options.tool)
-    || (options.region !== undefined && (options.tool !== 'bytedcli' || !isBytedcliIdentityRegion(options.region)))) {
+    || (options.needsCodebase !== undefined && (options.needsCodebase !== true || (options.tool !== 'bytedcli' && options.tool !== 'bitscli')))
+    || (options.region !== undefined && (options.tool !== 'bytedcli' || !isBytedcliIdentityRegion(options.region)))
+    || (options.codebase !== undefined && (options.tool !== 'bytedcli' || options.codebase !== true || options.region !== undefined))) {
     throw new CurrentExecutionIdentityError('current_execution_route_unavailable', 'invalid_invocation');
   }
   let response: Response;
@@ -210,6 +240,8 @@ export async function resolveCurrentExecutionIdentity(options: {
           sessionId: options.sessionId, tool: options.tool,
           ...(options.as ? { as: options.as } : {}),
           ...(options.region ? { region: options.region } : {}),
+          ...(options.codebase ? { codebase: true } : {}),
+          ...(options.needsCodebase ? { needsCodebase: true } : {}),
         }),
         redirect: 'error', signal: AbortSignal.timeout(GRANT_ROUTE_CLIENT_TIMEOUT_MS),
       },

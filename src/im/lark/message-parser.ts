@@ -1,5 +1,6 @@
 import type { LarkMessage, LarkMention } from '../../types.js';
-import { getMessageDetail } from './client.js';
+import { containsTraeLoginSecret } from '../../services/trae-login-message.js';
+import { getMessageDetail, type LarkRequestOptions } from './client.js';
 import { logger } from '../../utils/logger.js';
 import { getAllBots, effectiveBotDisplayName } from '../../bot-registry.js';
 import {
@@ -293,16 +294,143 @@ export function mentionUnionId(m: { id?: { union_id?: string } | string | null; 
 }
 
 /**
+ * 飞书富文本编辑器（修改消息、转发+附言等）会把 msg_type="text" 的正文包成
+ * `<p>正文</p>`（多段为多个 `<p>…</p>`），而常规纯文本消息没有这层包裹。
+ * 这里把「整段恰好被一个或多个 `<p>…</p>` 包裹」的文本还原为按换行连接的纯文本；
+ * 只要去掉所有 `<p>…</p>` 后仍有非空白残留，说明 `<p>` 只是正文的一部分，保持原样。
+ */
+export function unwrapParagraphWrappedText(text: string): string {
+  if (!text.includes('<p>')) return text;
+  const paragraphs = [...text.matchAll(/<p>([\s\S]*?)<\/p>/g)].map(m => m[1]);
+  // 去掉所有 <p>…</p> 后若还有非空白残留，说明 <p> 只是正文的一部分，保持原样。
+  const residual = text.replace(/<p>[\s\S]*?<\/p>/g, '').trim();
+  if (paragraphs.length === 0 || residual !== '') return text;
+  return paragraphs.join('\n');
+}
+
+/** Unwrap full `<p>…</p>` paragraph wrappers inside a JSON `{"text":"..."}` payload. */
+export function unwrapParagraphWrappedTextContent(rawContent: string): string {
+  let parsed: any;
+  try {
+    parsed = JSON.parse(rawContent);
+  } catch {
+    return rawContent;
+  }
+  const text = parsed?.text;
+  if (typeof text !== 'string') return rawContent;
+  const unwrapped = unwrapParagraphWrappedText(text);
+  if (unwrapped === text) return rawContent;
+  return JSON.stringify({ ...parsed, text: unwrapped });
+}
+
+/** Normalize an inbound Lark event's text content by stripping full `<p>…</p>`
+ *  wrappers before routing, command detection, or persistence. Returns the
+ *  original object reference untouched when no unwrapping applies. */
+export function normalizeInboundTextEvent<T extends { message?: any }>(data: T): T {
+  const message = data?.message;
+  if (!message) return data;
+  const msgType = message.message_type ?? message.msg_type;
+  if ((msgType && msgType !== 'text') || typeof message.content !== 'string') return data;
+  const unwrapped = unwrapParagraphWrappedTextContent(message.content);
+  if (unwrapped === message.content) return data;
+  return {
+    ...data,
+    message: {
+      ...message,
+      content: unwrapped,
+    },
+  };
+}
+
+/** Sentinel key carrying a resolved chat display name onto a `share_chat` payload. */
+const RESOLVED_CHAT_NAME_KEY = '__botmux_chat_name__';
+const SHARE_CHAT_NAME_TIMEOUT_MS = 3_000;
+
+export function extractShareChatId(rawContent: string): string | null {
+  try {
+    const parsed = JSON.parse(rawContent);
+    const chatId = typeof parsed?.chat_id === 'string' ? parsed.chat_id.trim() : '';
+    return chatId || null;
+  } catch {
+    return null;
+  }
+}
+
+export function formatShareChatPlaceholder(chatId: string | null, chatName?: string | null): string {
+  const name = typeof chatName === 'string' ? chatName.trim() : '';
+  if (chatId && name) return `[分享群名片: ${name} (${chatId})]`;
+  if (chatId) return `[分享群名片 (chat_id: ${chatId})]`;
+  if (name) return `[分享群名片: ${name}]`;
+  return '[分享群名片]';
+}
+
+function extractInlineShareChatName(parsed: any): string {
+  for (const candidate of [parsed?.[RESOLVED_CHAT_NAME_KEY], parsed?.chat_name, parsed?.name]) {
+    if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
+  }
+  return '';
+}
+
+function formatShareChatContent(rawContent: string): string {
+  try {
+    const parsed = JSON.parse(rawContent);
+    const chatId = extractShareChatId(rawContent);
+    const chatName = extractInlineShareChatName(parsed);
+    return formatShareChatPlaceholder(chatId, chatName || null);
+  } catch {
+    return '[分享群名片]';
+  }
+}
+
+/** Best-effort chat name enrichment for inbound `share_chat` messages.
+ *  Never throws and never blocks delivery if the bot cannot read the target chat. */
+async function resolveEventShareChat(data: RawEventData, larkAppId: string): Promise<void> {
+  if (data.message.message_type !== 'share_chat') return;
+  const rawContent = data.message.content ?? '';
+  let parsed: any;
+  try {
+    parsed = JSON.parse(rawContent);
+  } catch {
+    return;
+  }
+  const chatId = extractShareChatId(rawContent);
+  if (!chatId) return;
+  if (extractInlineShareChatName(parsed)) {
+    return;
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const clientMod = await import('./client.js');
+    if (typeof clientMod.getChatName !== 'function') return;
+    const name = await Promise.race([
+      Promise.resolve()
+        .then(() => clientMod.getChatName(larkAppId, chatId, { timeoutMs: SHARE_CHAT_NAME_TIMEOUT_MS }))
+        .catch(() => null),
+      new Promise<null>(resolve => {
+        timer = setTimeout(() => resolve(null), SHARE_CHAT_NAME_TIMEOUT_MS);
+        timer.unref?.();
+      }),
+    ]);
+    if (typeof name === 'string' && name.trim()) {
+      data.message.content = JSON.stringify({ ...parsed, [RESOLVED_CHAT_NAME_KEY]: name.trim() });
+    }
+  } catch (err) {
+    logger.debug(`[parser] Failed to resolve share_chat name for ${chatId}: ${err}`);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
  * When the WebSocket event delivers message_type "nonsupport", call the REST API
  * to fetch the real message content and patch the event data in-place.
  *
- * Also handles `interactive`: the WebSocket event only carries a simplified
- * fallback view of cards (often literally "请升级至最新版本客户端，以查看内容"),
- * so we fetch the real card JSON (including v2 `body.elements`) via REST.
+ * Also handles `interactive` (fetching full merged card text) and `share_chat`
+ * (best-effort resolving the shared group's display name while preserving chat_id).
  */
 export async function resolveNonsupportMessage(data: RawEventData, larkAppId: string): Promise<void> {
   const type = data.message.message_type;
-  if (type !== 'nonsupport' && type !== 'interactive') return;
+  if (type !== 'nonsupport' && type !== 'interactive' && type !== 'share_chat') return;
 
   // Interactive cards: resolve to the COMPLETE merged text (union of both
   // im.message.get representations) so forwarded cards reach the model fully
@@ -310,6 +438,11 @@ export async function resolveNonsupportMessage(data: RawEventData, larkAppId: st
   // to local user_dsl unwrap if REST is unavailable (e.g. cross-tenant).
   if (type === 'interactive') {
     await resolveEventCard(data, larkAppId);
+    return;
+  }
+
+  if (type === 'share_chat') {
+    await resolveEventShareChat(data, larkAppId);
     return;
   }
 
@@ -323,7 +456,12 @@ export async function resolveNonsupportMessage(data: RawEventData, larkAppId: st
     if (realType && realContent) {
       logger.info(`[parser] Resolved ${type} → ${realType} for ${data.message.message_id}`);
       data.message.message_type = realType;
-      data.message.content = realContent;
+      data.message.content = realType === 'text'
+        ? unwrapParagraphWrappedTextContent(realContent)
+        : realContent;
+      if (realType === 'share_chat') {
+        await resolveEventShareChat(data, larkAppId);
+      }
     }
   } catch (err) {
     logger.debug(`[parser] Failed to resolve ${type} message ${data.message.message_id}: ${err}`);
@@ -561,7 +699,7 @@ export function parseEventMessage(
   // content can be many KB and may include attachment metadata that's
   // noisy or sensitive — truncate to ~500 chars so DEBUG logs stay scannable.
   if (message.message_type !== 'text' && logger.isDebug()) {
-    const raw = message.content ?? '';
+    const raw = containsTraeLoginSecret(data) ? '[TRAE login callback redacted]' : message.content ?? '';
     const trimmed = raw.length > 500 ? raw.slice(0, 500) + `…(+${raw.length - 500}b)` : raw;
     logger.debug(`[parser] type=${message.message_type} content=${trimmed} keys=${Object.keys(message).join(',')}`);
   }
@@ -655,7 +793,9 @@ export function rawPlaceholderText(msgType: string, rawContent: string): string 
   try {
     if (msgType === 'text') {
       const parsed = JSON.parse(rawContent);
-      const text = typeof parsed?.text === 'string' ? parsed.text : rawContent;
+      const text = typeof parsed?.text === 'string'
+        ? unwrapParagraphWrappedText(parsed.text)
+        : rawContent;
       return text.trim();
     }
     if (msgType === 'post') return postCanonicalBody(JSON.parse(rawContent));
@@ -1177,7 +1317,10 @@ function extractTextContent(msgType: string, rawContent: string, mentions?: RawE
   try {
     if (msgType === 'text') {
       const parsed = JSON.parse(rawContent);
-      return resolveMentions(parsed.text ?? rawContent, mentions);
+      const text = typeof parsed.text === 'string'
+        ? unwrapParagraphWrappedText(parsed.text)
+        : rawContent;
+      return resolveMentions(text, mentions);
     }
     if (msgType === 'post') {
       const parsed = JSON.parse(rawContent);
@@ -1218,6 +1361,9 @@ function extractTextContent(msgType: string, rawContent: string, mentions?: RawE
     }
     if (msgType === 'merge_forward') {
       return '[合并转发消息]';
+    }
+    if (msgType === 'share_chat') {
+      return formatShareChatContent(rawContent);
     }
     return resolveMentions(rawContent, mentions);
   } catch {
@@ -1627,6 +1773,7 @@ export function isPlaceholderOnlyText(text: string): boolean {
     .replace(/\[(?:图片|文件|视频|语音|卡片)(?:\s+\d+)?\]/g, '')
     .replace(/\[卡片 \(模板\)\]/g, '')
     .replace(/\[合并转发消息\]/g, '')
+    .replace(/\[分享群名片(?:\s*\(chat_id:[^)]*\))?\]/g, '')
     .replaceAll(CARD_EMBEDDED_PLACEHOLDER, '')
     .trim();
   return stripped === '';
@@ -1746,13 +1893,14 @@ export function mergeCardText(textA: string, textB: string): string {
  * by BOTH the live event path and `botmux history` so a single message_id
  * resolves identically everywhere. Returns null when neither representation
  * could be fetched (caller keeps whatever it already had).
+ * `requestOptions` applies the same caller deadline/cancellation to both reads.
  */
 export async function resolveMergedCardContent(
-  larkAppId: string, messageId: string, numberer?: ImgNumberer,
+  larkAppId: string, messageId: string, numberer?: ImgNumberer, requestOptions?: LarkRequestOptions,
 ): Promise<{ text: string; structuredContent: string; resources: MessageResource[]; updateTime?: number } | null> {
   const [aRes, bRes] = await Promise.all([
-    getMessageDetail(larkAppId, messageId, { userCardContent: false }).catch(() => null),
-    getMessageDetail(larkAppId, messageId, { userCardContent: true }).catch(() => null),
+    getMessageDetail(larkAppId, messageId, { userCardContent: false, ...requestOptions }).catch(() => null),
+    getMessageDetail(larkAppId, messageId, { userCardContent: true, ...requestOptions }).catch(() => null),
   ]);
   const aContent = aRes?.items?.[0]?.body?.content;
   const bContent = bRes?.items?.[0]?.body?.content;

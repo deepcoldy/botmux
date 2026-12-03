@@ -77,6 +77,7 @@ import type {
 } from '../../../services/link-ref-types.js';
 import {
   PROTECTED_MCP_CHILD_SECRET_FD,
+  PROTECTED_MCP_EGRESS_GUARD_CONTAINMENT_PROFILE,
   PROTECTED_MCP_SECRET_FD_ENV,
   protectedMcpRedactedEnvKeys,
   type ProtectedMcpWorkerPolicy,
@@ -84,6 +85,7 @@ import {
 } from '../../protected-mcp-capabilities.js';
 import { ProtectedSecretClientTransport } from './protected-secret-transport.js';
 import { PROTECTED_HTTP_EGRESS_SOCKET_ENV } from '../../protected-http-egress-host.js';
+import { approvedReadOnlyTools, assertHostRestrictedMcpRuntime, assertHostReadOnlyMcpRuntimeTree, readOnlyMcpTurnKey, type HostReadOnlyMcpTools } from './read-only-policy.js';
 
 const GATEWAY_VERSION = '1.0.0';
 const DOWNSTREAM_INITIALIZE_TIMEOUT_MS = 10_000;
@@ -107,6 +109,7 @@ interface GatewayDescriptor {
   server: PluginMcpServer;
   pluginDir: string;
   toolTimeoutMs?: number;
+  readOnlyTools?: readonly string[];
 }
 
 interface GatewayConnection extends GatewayDescriptor {
@@ -140,6 +143,13 @@ export interface GatewayTrustedTurnIdentity {
 }
 
 export type GatewayTrustedTurnIdentityProvider = () => GatewayTrustedTurnIdentity | undefined;
+export interface GatewayReadOnlyPolicy {
+  tools: HostReadOnlyMcpTools;
+  /** Host-only live permission check. Both dispatch and result release must pass. */
+  authorize: (pluginId: string, toolName: string, identity: GatewayTrustedTurnIdentity) => boolean;
+  /** Mixed worker's live capability/config check, in addition to its attested grant. */
+  authorizeProtected?: (pluginId: string, capabilityId: string, identity: GatewayTrustedTurnIdentity) => boolean;
+}
 export type GatewayTrustedResultDeliveryHandler = (input: {
   pluginId: string;
   identity: GatewayTrustedTurnIdentity;
@@ -256,6 +266,7 @@ function snapshotGatewayDescriptors(snapshot: SessionMcpRuntimeManifest): Gatewa
     pluginId: entry.pluginId,
     server: entry.server,
     pluginDir: entry.pluginDir,
+    ...(entry.readOnlyTools ? { readOnlyTools: entry.readOnlyTools } : {}),
     ...(entry.toolTimeoutMs === undefined ? {} : { toolTimeoutMs: entry.toolTimeoutMs }),
   }));
 }
@@ -263,13 +274,23 @@ function snapshotGatewayDescriptors(snapshot: SessionMcpRuntimeManifest): Gatewa
 function resolveGatewayRuntime(
   requestedPluginIds: string[] | undefined,
   env: NodeJS.ProcessEnv,
+  readOnly?: GatewayReadOnlyPolicy,
+  protectedMcpPolicy?: ProtectedMcpWorkerPolicy,
 ): { pluginIds: string[]; descriptors: GatewayDescriptor[] } {
+  if (readOnly) {
+    if (requestedPluginIds) throw new Error('host read-only MCP requires a session snapshot');
+    const snapshot = env.BOTMUX_SESSION_ID ? readSessionMcpRuntimeManifest(env.BOTMUX_SESSION_ID, gatewayDataDir(env)) : null;
+    assertHostRestrictedMcpRuntime(snapshot, readOnly.tools, protectedMcpPolicy);
+    for (const entry of snapshot!.entries) assertHostReadOnlyMcpRuntimeTree(entry.pluginId, entry.pluginDir);
+    return { pluginIds: snapshot!.pluginIds, descriptors: snapshotGatewayDescriptors(snapshot!) };
+  }
   if (!requestedPluginIds) {
     const sessionId = env.BOTMUX_SESSION_ID?.trim();
     const snapshot = sessionId
       ? readSessionMcpRuntimeManifest(sessionId, gatewayDataDir(env))
       : null;
     if (snapshot) {
+      if (snapshot.entries.some(entry => entry.readOnlyTools)) throw new Error('host read-only MCP snapshot requires a restricted gateway');
       return {
         pluginIds: snapshot.pluginIds,
         descriptors: snapshotGatewayDescriptors(snapshot),
@@ -366,6 +387,7 @@ export class PluginMcpGateway {
   private readonly requestProtectedSecretChannel?: (capabilityId: string) => Promise<Duplex>;
   private readonly protectedMcpPolicy?: ProtectedMcpWorkerPolicy;
   private readonly protectedEgressSocketPath?: string;
+  private readonly readOnly?: GatewayReadOnlyPolicy;
   private readonly pluginIds: string[];
   private readonly descriptors: GatewayDescriptor[];
   private readonly diagnostics: McpGatewayDiagnostic[] = [];
@@ -390,24 +412,26 @@ export class PluginMcpGateway {
       requestProtectedSecretChannel?: (capabilityId: string) => Promise<Duplex>;
       protectedMcpPolicy?: ProtectedMcpWorkerPolicy;
       protectedEgressSocketPath?: string;
+      readOnly?: GatewayReadOnlyPolicy;
     } = {},
   ) {
     this.env = env;
+    this.readOnly = opts.readOnly;
     this.trustedTurnIdentity = opts.trustedTurnIdentity;
-    this.trustedResultDelivery = opts.trustedResultDelivery;
-    this.trustedResultStatus = opts.trustedResultStatus;
+    this.trustedResultDelivery = opts.readOnly ? undefined : opts.trustedResultDelivery;
+    this.trustedResultStatus = opts.readOnly ? undefined : opts.trustedResultStatus;
     this.protectedResultDeliveryAvailable = opts.protectedResultDeliveryAvailable;
     this.linkRefRegistration = opts.linkRefRegistration;
     this.requestProtectedSecretChannel = opts.requestProtectedSecretChannel;
     this.protectedMcpPolicy = opts.protectedMcpPolicy;
     this.protectedEgressSocketPath = opts.protectedEgressSocketPath;
-    const runtime = resolveGatewayRuntime(pluginIds, env);
+    const runtime = resolveGatewayRuntime(pluginIds, env, opts.readOnly, opts.protectedMcpPolicy);
     this.pluginIds = runtime.pluginIds;
     this.descriptors = runtime.descriptors;
     this.server = new Server(
       { name: 'botmux', version: GATEWAY_VERSION },
       {
-        capabilities: {
+        capabilities: opts.readOnly ? { tools: { listChanged: true } } : {
           tools: { listChanged: true },
           resources: { subscribe: true, listChanged: true },
           prompts: { listChanged: true },
@@ -509,14 +533,20 @@ export class PluginMcpGateway {
           descriptor.server.protectedCapability,
         );
         let protectedSecretChannel: Duplex | undefined;
+        if (this.readOnly && !descriptor.readOnlyTools && (!protectedCapability
+          || (protectedCapability.containmentProfile === PROTECTED_MCP_EGRESS_GUARD_CONTAINMENT_PROFILE && !this.protectedEgressSocketPath))) {
+          throw new Error('host protected MCP capability or egress guard unavailable');
+        }
         if (protectedCapability && this.requestProtectedSecretChannel) {
           try {
             protectedSecretChannel = await this.requestProtectedSecretChannel(protectedCapability.id);
           } catch {
-            // A protected capability is optional for process startup. When the
-            // daemon cannot provide its one-shot channel, keep the MCP online
-            // without fd 3; the connection also remains ineligible for grants.
+            // Ordinary gateways retain the unprivileged startup fallback;
+            // restricted gateways reject this protected connection below.
           }
+        }
+        if (this.readOnly && !descriptor.readOnlyTools && !protectedSecretChannel) {
+          throw new Error('host protected MCP secret channel unavailable');
         }
         if (protectedCapability && protectedSecretChannel) {
           activeProtectedCapabilityId = protectedCapability.id;
@@ -545,39 +575,41 @@ export class PluginMcpGateway {
       const client = new Client(
         { name: `botmux/${descriptor.key}`, version: GATEWAY_VERSION },
         {
-          capabilities: clientCapabilities,
+          capabilities: this.readOnly ? {} : clientCapabilities,
           listChanged: {
             tools: { onChanged: async () => { this.toolRoutes.clear(); await this.server.sendToolListChanged(); } },
-            prompts: { onChanged: async () => { this.promptRoutes.clear(); await this.server.sendPromptListChanged(); } },
+            ...(this.readOnly ? {} : { prompts: { onChanged: async () => { this.promptRoutes.clear(); await this.server.sendPromptListChanged(); } },
             resources: {
               onChanged: async () => {
                 this.resourceRoutes.clear();
                 this.resourceTemplateRoutes = [];
                 await this.server.sendResourceListChanged();
               },
-            },
+            } }),
           },
         },
       );
-      this.registerReverseHandlers(client, clientCapabilities);
-      client.setNotificationHandler(LoggingMessageNotificationSchema, notification => this.server.sendLoggingMessage(notification.params));
-      client.setNotificationHandler(ResourceUpdatedNotificationSchema, async (notification) => {
-        const mapped = this.mapDownstreamUri(descriptor.key, notification.params.uri);
-        await this.server.sendResourceUpdated({ ...notification.params, uri: mapped });
-      });
-      client.setNotificationHandler(ToolListChangedNotificationSchema, async () => {
-        this.toolRoutes.clear();
-        await this.server.sendToolListChanged();
-      });
-      client.setNotificationHandler(PromptListChangedNotificationSchema, async () => {
-        this.promptRoutes.clear();
-        await this.server.sendPromptListChanged();
-      });
-      client.setNotificationHandler(ResourceListChangedNotificationSchema, async () => {
-        this.resourceRoutes.clear();
-        this.resourceTemplateRoutes = [];
-        await this.server.sendResourceListChanged();
-      });
+      if (!this.readOnly) {
+        this.registerReverseHandlers(client, clientCapabilities);
+        client.setNotificationHandler(LoggingMessageNotificationSchema, notification => this.server.sendLoggingMessage(notification.params));
+        client.setNotificationHandler(ResourceUpdatedNotificationSchema, async (notification) => {
+          const mapped = this.mapDownstreamUri(descriptor.key, notification.params.uri);
+          await this.server.sendResourceUpdated({ ...notification.params, uri: mapped });
+        });
+        client.setNotificationHandler(ToolListChangedNotificationSchema, async () => {
+          this.toolRoutes.clear();
+          await this.server.sendToolListChanged();
+        });
+        client.setNotificationHandler(PromptListChangedNotificationSchema, async () => {
+          this.promptRoutes.clear();
+          await this.server.sendPromptListChanged();
+        });
+        client.setNotificationHandler(ResourceListChangedNotificationSchema, async () => {
+          this.resourceRoutes.clear();
+          this.resourceTemplateRoutes = [];
+          await this.server.sendResourceListChanged();
+        });
+      }
       await client.connect(transport, { timeout: DOWNSTREAM_INITIALIZE_TIMEOUT_MS });
       const connection: GatewayConnection = {
         ...descriptor,
@@ -629,7 +661,7 @@ export class PluginMcpGateway {
       signal: extra.signal,
       resetTimeoutOnProgress: true,
       ...pluginMcpToolTimeoutOptions(timeout),
-      ...(token === undefined ? {} : {
+      ...(token === undefined || this.readOnly ? {} : {
         onprogress: (progress: { progress: number; total?: number; message?: string }) => {
           void this.server.notification({ method: 'notifications/progress', params: { progressToken: token, ...progress } });
         },
@@ -786,7 +818,8 @@ export class PluginMcpGateway {
     for (const connection of this.capable('tools')) {
       try {
         const tools = await allPages<any>(cursor => connection.client.listTools(cursor ? { cursor } : {}) as any, 'tools');
-        entries.push(...tools.map(tool => ({ connection, tool })));
+        entries.push(...tools.filter(tool => !this.readOnly || !connection.readOnlyTools || (connection.readOnlyTools.includes(tool.name)
+          && approvedReadOnlyTools(this.readOnly.tools, connection.pluginId).includes(tool.name))).map(tool => ({ connection, tool })));
         const diagnostic = this.diagnostics.find(item => item.status === 'connected' && item.pluginId === connection.pluginId && item.serverName === connection.server.name);
         if (diagnostic) diagnostic.tools = tools.length;
       } catch (err) {
@@ -909,6 +942,37 @@ export class PluginMcpGateway {
       : undefined;
   }
 
+  private assertReadOnlyCall(route: NamedRoute, identity: GatewayTrustedTurnIdentity | undefined, expectedTurn?: string): string | undefined {
+    if (!this.readOnly || !route.connection.readOnlyTools) return undefined;
+    const turn = readOnlyMcpTurnKey(identity);
+    const current = readOnlyMcpTurnKey(this.trustedTurnIdentity?.());
+    if (!turn || current !== turn || (expectedTurn !== undefined && expectedTurn !== turn)
+      || !route.connection.readOnlyTools?.includes(route.originalName)
+      || !approvedReadOnlyTools(this.readOnly.tools, route.connection.pluginId).includes(route.originalName)
+      || !this.readOnly.authorize(route.connection.pluginId, route.originalName, identity!)) {
+      throw new Error('host read-only MCP requires a current authorized execution turn');
+    }
+    return turn;
+  }
+
+  private assertProtectedCall(route: NamedRoute, identity: GatewayTrustedTurnIdentity | undefined, expectedTurn?: string): string | undefined {
+    if (!this.readOnly || route.connection.readOnlyTools) return undefined;
+    const turn = readOnlyMcpTurnKey(identity);
+    const currentIdentity = this.trustedTurnIdentity?.();
+    const grant = this.protectedTurnGrant(route.connection, identity);
+    const currentGrant = this.protectedTurnGrant(route.connection, currentIdentity);
+    if (!turn || turn !== readOnlyMcpTurnKey(currentIdentity) || (expectedTurn !== undefined && expectedTurn !== turn)
+      || !grant || !currentGrant || JSON.stringify(grant) !== JSON.stringify(currentGrant)
+      || (this.readOnly.authorizeProtected && !this.readOnly.authorizeProtected(
+        route.connection.pluginId, route.connection.protectedCapabilityId!, identity!))) {
+      // Once dispatched, even a withheld response cannot prove that the write
+      // did not happen. Preserve the client's unknown-outcome classification.
+      if (expectedTurn !== undefined) throw new Error('host protected MCP result withheld after dispatch');
+      throw methodUnsupported('tools/call:protected_current_turn_required');
+    }
+    return turn;
+  }
+
   private registerHandlers(): void {
     this.server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: await this.refreshTools() }));
     this.server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
@@ -946,6 +1010,8 @@ export class PluginMcpGateway {
       if (this.toolRoutes.size === 0) await this.refreshTools();
       const route = this.toolRoutes.get(request.params.name);
       if (!route) throw methodUnsupported(`tools/call:${request.params.name}`);
+      const readTurn = this.assertReadOnlyCall(route, identity);
+      const protectedTurn = this.assertProtectedCall(route, identity);
       const original = identity?.sessionOrigin;
       if (original) {
         const latest = this.trustedTurnIdentity?.()?.sessionOrigin;
@@ -956,7 +1022,7 @@ export class PluginMcpGateway {
       }
       const result = await this.toolCallIdentity.run({ identity }, () => route.connection.client.callTool(
         this.withTrustedTurnMeta(
-          { ...request.params, name: route.originalName },
+          { ...request.params, ...(this.readOnly && route.connection.readOnlyTools ? { _meta: undefined } : {}), name: route.originalName },
           identity,
           route.connection,
         ),
@@ -966,6 +1032,11 @@ export class PluginMcpGateway {
       const deliveryValue = isRecord(result._meta)
         ? result._meta[BOTMUX_HOST_DELIVERY_META_KEY]
         : undefined;
+      if (this.readOnly) {
+        this.assertReadOnlyCall(route, identity, readTurn);
+        this.assertProtectedCall(route, identity, protectedTurn);
+        if (deliveryValue !== undefined) throw new Error('host read-only MCP forbids host delivery');
+      }
       if (deliveryValue === undefined) {
         const registration = await this.registerLinkRefs({
           pluginId: route.connection.pluginId,
@@ -973,6 +1044,10 @@ export class PluginMcpGateway {
           sourceId: `tool:${route.originalName}`,
           value: result,
         });
+        if (this.readOnly) {
+          this.assertReadOnlyCall(route, identity, readTurn);
+          this.assertProtectedCall(route, identity, protectedTurn);
+        }
         return identity?.linkRefMode === 'enabled' && registration?.companion
           ? appendToolLinkRefCompanion(result, registration.companion)
           : result;
@@ -1033,6 +1108,7 @@ export class PluginMcpGateway {
       });
     });
 
+    if (this.readOnly) return;
     this.server.setRequestHandler(ListPromptsRequestSchema, async () => ({ prompts: await this.refreshPrompts() }));
     this.server.setRequestHandler(GetPromptRequestSchema, async (request, extra) => {
       if (this.promptRoutes.size === 0) await this.refreshPrompts();

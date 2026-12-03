@@ -253,8 +253,9 @@ describe('auto-model Worker admission and original-input retirement', () => {
     const recovery = { content: 'continue', traexAutoModelRecovery: true };
     attach(recovery);
     expect(recovery).toMatchObject({ content: 'continue\n\n<botmux_skills_refresh>changed</botmux_skills_refresh>',
-      logicalContent: 'continue' });
-    expect(scope.deliveredPluginSkillCatalogFingerprint).toBe('changed-hash');
+      logicalContent: 'continue', skillCatalogFingerprint: 'changed-hash' });
+    // Delivered fingerprint waits until flushPending confirms submission.
+    expect(scope.deliveredPluginSkillCatalogFingerprint).toBe('old-hash');
     const next = { content: 'next ask' };
     attach(next);
     expect(next.content).toBe('next ask');
@@ -316,6 +317,11 @@ describe('auto-model Worker admission and original-input retirement', () => {
         decideSessionRenameSettlement,
       });
       h.scope.forceClearSessionRenameInFlight = loadWorkerFunction('forceClearSessionRenameInFlight', h.scope);
+      Object.assign(h.scope, {
+        idleDetector: { programStatusHeldBusy: () => false, adoptPromptReady: vi.fn() },
+        programStatusBlockedHoldsTypeAhead: () => false,
+      });
+      h.scope.restoreSessionRenameReadiness = loadWorkerFunction('restoreSessionRenameReadiness', h.scope);
       h.scope.settleSessionRename = loadWorkerFunction('settleSessionRename', h.scope);
       expect(h.scope.activeTurnAuthority.snapshot()).toMatchObject({ turnId: 'turn', started: true });
       loadWorkerFunction<() => void>('armSessionRenameIdleTimeout', h.scope)();

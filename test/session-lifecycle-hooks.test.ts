@@ -1,13 +1,11 @@
 import { EventEmitter } from 'node:events';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { emitHookEventMock, botConfig } = vi.hoisted(() => ({
-  emitHookEventMock: vi.fn(),
-  botConfig: {
-    larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'claude-code',
-    silentTurnReactions: undefined as boolean | undefined,
-  },
-}));
+const emitHookEventMock = vi.fn();
+const botConfig = {
+  larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'claude-code',
+  silentTurnReactions: undefined as boolean | undefined,
+};
 
 vi.mock('../src/services/hook-runner.js', () => ({
   emitHookEvent: (...args: unknown[]) => emitHookEventMock(...args),
@@ -32,13 +30,15 @@ vi.mock('../src/im/lark/card-builder.js', () => ({
   getCliDisplayName: vi.fn(() => 'Claude'),
 }));
 
+const defaultGetBot = () => ({
+  config: botConfig,
+  resolvedAllowedUsers: [],
+  botOpenId: 'ou_bot',
+  botName: 'TestBot',
+});
+
 vi.mock('../src/bot-registry.js', () => ({
-  getBot: vi.fn(() => ({
-    config: botConfig,
-    resolvedAllowedUsers: [],
-    botOpenId: 'ou_bot',
-    botName: 'TestBot',
-  })),
+  getBot: vi.fn((..._args: unknown[]) => defaultGetBot()),
   getAllBots: vi.fn(() => []),
 }));
 
@@ -65,6 +65,7 @@ vi.mock('../src/services/frozen-card-store.js', () => ({
 }));
 
 vi.mock('../src/core/session-manager.js', () => ({
+  prepareFollowUpReforkInput: (_ds: unknown, input: unknown) => input,
   ensureSessionWhiteboard: vi.fn(),
   persistStreamCardState: vi.fn(),
 }));
@@ -112,6 +113,8 @@ import {
 } from '../src/services/session-lifecycle-hooks.js';
 import {
   detachWorkerForTransfer,
+  updateAtomcodeEffort,
+  updateAtomcodeRuntimeConfig,
   updateCodexAppEffort,
   updateCodexCliEffort,
   initWorkerPool,
@@ -351,7 +354,7 @@ describe('worker-pool lifecycle hook integration', () => {
     await flush();
     expect(sessionReply).toHaveBeenCalledTimes(2);
 
-    restoreGetBot.mockRestore();
+    vi.mocked(getBot).mockImplementation(() => defaultGetBot() as never);
   });
 
   it('repaints the status card from current state when an input was not submitted', async () => {
@@ -872,6 +875,30 @@ describe('worker-pool lifecycle hook integration', () => {
       expect.objectContaining({ sessionId: 'sid-lifecycle-test', reason: 'exit_code_1' }),
     );
   });
+
+  it('marks a late exit from a superseded worker as not current', () => {
+    const onWorkerExit = vi.fn();
+    initWorkerPool({
+      sessionReply: vi.fn(async () => 'om_reply'),
+      getSessionWorkingDir: () => '/repo',
+      getActiveCount: () => 1,
+      closeSession: vi.fn(),
+      onWorkerExit,
+    });
+    const oldWorker = makeFakeWorker();
+    const ds = makeDs({ worker: oldWorker });
+    __testOnly_setupWorkerHandlers(ds, oldWorker);
+    ds.worker = makeFakeWorker();
+    ds.workerGeneration = 2;
+
+    oldWorker.emit('exit', 0, null);
+
+    expect(onWorkerExit).toHaveBeenCalledWith(ds, expect.objectContaining({
+      sessionId: 'sid-lifecycle-test',
+      workerGeneration: 1,
+      currentWorker: false,
+    }));
+  });
 });
 
 describe('Codex App effort IPC', () => {
@@ -1097,5 +1124,120 @@ describe('Codex CLI effort IPC', () => {
       expect(ds.session.reasoningEffort).toBe('high');
       expect(worker.listenerCount('message')).toBe(0);
     } finally { vi.useRealTimers(); }
+  });
+});
+
+describe('updateAtomcodeEffort & updateAtomcodeRuntimeConfig', () => {
+  const atomcodeFixture = (overrides?: Partial<DaemonSession>) => {
+    const worker = makeFakeWorker();
+    const ds = makeDs({
+      worker,
+      workerReady: true,
+      cliReady: true,
+      workerGeneration: 1,
+      ...overrides,
+    });
+    ds.session.cliId = 'atomcode';
+    ds.session.backendType = 'pty';
+    ds.session.workerGeneration = 1;
+    ds.session.reasoningEffort = 'high';
+    ds.session.cliLaunchSnapshot = { cliId: 'atomcode', model: 'AtomGit-qwen3.8-27b', reasoningEffort: 'high' } as any;
+    ds.initConfig = {
+      type: 'init',
+      sessionId: ds.session.sessionId,
+      chatId: ds.session.chatId,
+      rootMessageId: ds.session.rootMessageId,
+      workingDir: ds.session.workingDir,
+      cliId: 'atomcode',
+      backendType: 'pty',
+      model: 'AtomGit-qwen3.8-27b',
+      reasoningEffort: 'high',
+      prompt: '',
+      larkAppId: 'app_test',
+      larkAppSecret: 'secret',
+    };
+    return { worker, ds };
+  };
+
+  it('persists AtomCode /effort even when Turn 1 binds cliSessionId and activeModel mid-request', async () => {
+    const { worker, ds } = atomcodeFixture();
+    // Pre-Turn-1 state: cliSessionId and activeModel are still undefined.
+    ds.session.cliSessionId = undefined;
+    ds.activeModel = undefined;
+    if (ds.initConfig) ds.initConfig.model = undefined;
+
+    const pending = updateAtomcodeEffort(ds, 'max', 5_000);
+    const request = worker.send.mock.calls[0][0];
+    expect(request).toMatchObject({ type: 'atomcode_effort', effort: 'max' });
+
+    // Simulate Turn 1 session/new + active_runtime arriving before effort_result.
+    ds.session.cliSessionId = 'acp-first-turn-id';
+    ds.activeModel = 'AtomGit-qwen3.8-27b';
+    worker.emit('message', {
+      type: 'atomcode_effort_result',
+      requestId: request.requestId,
+      status: 'future_only',
+      reason: 'cli_next_turn',
+    });
+
+    expect(await pending).toMatchObject({
+      status: 'future_only',
+      reason: 'cli_next_turn',
+    });
+    expect(ds.session.reasoningEffort).toBe('max');
+    expect(ds.initConfig?.reasoningEffort).toBe('max');
+  });
+
+  it('rejects unsupported AtomCode effort levels immediately without messaging worker', async () => {
+    const { worker, ds } = atomcodeFixture();
+    expect(await updateAtomcodeEffort(ds, 'low')).toEqual({ status: 'invalid', choices: ['high', 'max'] });
+    expect(worker.send).not.toHaveBeenCalled();
+  });
+
+  it('falls back to unavailable when /modelpin --follow-bot has no target model or clears a BotMux-configured effort, but live-switches model-only pins over CLI defaults', async () => {
+    const prevCliId = botConfig.cliId;
+    botConfig.cliId = 'atomcode';
+    try {
+      const { worker, ds } = atomcodeFixture();
+      // Bot has no default model (cliId='atomcode' with model=undefined), while session has reasoningEffort='max':
+      // must NOT send an effort-only atomcode_config that leaves the old pinned model stuck.
+      ds.session.reasoningEffort = 'max';
+      ds.session.modelPin = undefined;
+      expect(await updateAtomcodeRuntimeConfig(ds)).toEqual({ status: 'unavailable' });
+      expect(worker.send).not.toHaveBeenCalled();
+
+      // Switching to a pinned model without effort while session has a BotMux-configured effort='high':
+      // must return unavailable so /modelpin restarts cleanly to clear effort back to CLI default.
+      ds.session.reasoningEffort = undefined;
+      ds.session.modelPin = { model: 'AtomGit-glm5.3-flash', source: 'command', setBy: 'ou_1', setAt: new Date().toISOString() };
+      ds.initConfig!.reasoningEffort = 'high';
+      ds.activeReasoningEffort = 'high';
+      expect(await updateAtomcodeRuntimeConfig(ds)).toEqual({ status: 'unavailable' });
+      expect(worker.send).not.toHaveBeenCalled();
+
+      // Switching to a pinned model without effort when BotMux never configured an effort
+      // (initConfig.reasoningEffort is undefined, even if CLI default activeReasoningEffort='high'):
+      // MUST hot-switch live without forcing a restart!
+      ds.initConfig!.reasoningEffort = undefined;
+      ds.activeReasoningEffort = 'high';
+      const modelOnlyPending = updateAtomcodeRuntimeConfig(ds);
+      const modelOnlyReq = worker.send.mock.calls[0][0];
+      expect(modelOnlyReq).toMatchObject({ type: 'atomcode_config', model: 'AtomGit-glm5.3-flash' });
+      expect(modelOnlyReq.effort).toBeUndefined();
+      worker.emit('message', { type: 'atomcode_config_result', requestId: modelOnlyReq.requestId, status: 'applied' });
+      expect(await modelOnlyPending).toMatchObject({ status: 'applied' });
+      expect(ds.initConfig?.model).toBe('AtomGit-glm5.3-flash');
+
+      // Explicit model + effort hot-switches live without restart.
+      const livePending = updateAtomcodeRuntimeConfig(ds, { model: 'AtomGit-glm5.3-flash', effort: 'max' });
+      const req = worker.send.mock.calls[1][0];
+      expect(req).toMatchObject({ type: 'atomcode_config', model: 'AtomGit-glm5.3-flash', effort: 'max' });
+      worker.emit('message', { type: 'atomcode_config_result', requestId: req.requestId, status: 'applied' });
+      expect(await livePending).toMatchObject({ status: 'applied' });
+      expect(ds.initConfig?.model).toBe('AtomGit-glm5.3-flash');
+      expect(ds.initConfig?.reasoningEffort).toBe('max');
+    } finally {
+      botConfig.cliId = prevCliId;
+    }
   });
 });

@@ -26,7 +26,8 @@ import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { workerTestModules } from './helpers/worker-test-modules.js';
 
 vi.mock('../src/im/lark/client.js', async importOriginal => ({
   ...(await importOriginal<typeof import('../src/im/lark/client.js')>()),
@@ -68,6 +69,10 @@ const caller = { requestUserOpenId: 'ou_requester', requestLarkAppId: APP, sende
 let previousDataDir: string | undefined;
 let closeContract: (() => void) | undefined;
 
+beforeAll(() => {
+  if (!process.env.BOTMUX_TEST_WORKER_BINARY) workerTestModules();
+}, 120_000);
+
 afterEach(async () => {
   await cleanUpClaudeHarnesses();
   closeContract?.(); closeContract = undefined;
@@ -96,7 +101,17 @@ function wakeSuspendedSession() {
   // bound the CLI's runtime, so the native session id first arrives with the
   // write — the identity update this file is about. (A record readable at the
   // first binding puts the id there and there is no later update to retire on.)
-  const h = setupFakeClaude({ turnMs: 800, pidStateGated: true });
+  const h = setupFakeClaude({
+    turnMs: 800,
+    pidStateGated: true,
+    workerEnv: {
+      // Compress the SessionStart ready-gate fallback (45s -> 2s) and idle
+      // quiescence (2s -> 0.8s) so every test still exercises the full armed
+      // gate -> timeout fallback -> startup command -> late identity sequence.
+      BOTMUX_TEST_IDLE_QUIESCENCE_MS: '800',
+      BOTMUX_TEST_READY_SIGNAL_TIMEOUT_MS: '2000',
+    },
+  });
   const transcript = h.transcript(h.sessionId);
   const ago = (ms: number) => new Date(Date.now() - 3_600_000 + ms).toISOString();
   mkdirSync(dirname(transcript), { recursive: true });
@@ -271,7 +286,10 @@ describe.skipIf(!runnable)('late runtime identity and worker retirement', () => 
 
     // A message reaching the retired worker before it is gone.
     expect(sendNext()).toBe(true);
-    await g.waitFor(() => g.logs.join('').includes('Queued message while CLI backend is restarting'), 'the message queued');
+    // Queue ownership has a structural receipt; do not synchronize on the
+    // restarting/unavailable log wording of the branch that accepted it.
+    await g.waitFor(() => g.messages.some(message => message.type === 'turn_input_committed' && message.turnId === NEXT_TURN),
+      'the worker to commit ownership of the queued message');
 
     // The way out: the worker ends its generation on its own, handing the
     // message over (as on a suspend, so nothing tells the group it was lost).

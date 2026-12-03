@@ -1,11 +1,13 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import type { DaemonSession } from './types.js';
 import { config } from '../config.js';
 import { sessionContractStore, type SessionContractStore } from '../services/session-contract-store.js';
 import {
   contractReadiness, sameWorker, sameRuntime, sameExecution, type ContractSessionRef, type WorkerRef, type RuntimeRef,
-  type RuntimeIdentity, type SessionEventContext, type ContractEvent, type ExecutionRef, type ControlKind,
+  type RuntimeIdentity, type SessionEventContext, type ContractEvent, type ExecutionRef, type ExecutionContract, type ExecutionPhase, type ControlKind,
   type ControlOperation, type RuntimeContract, type RuntimeExecutionContinuation, type RuntimeExecutionContinuationFailure,
   TRAEX_CONTINUATION_BACKENDS,
   sessionContractsEnabled,
@@ -15,6 +17,7 @@ import {
 import { SessionEventGateway, type SessionEventAdmission } from './session-event-gateway.js';
 import { isOutputJournalAppId } from '../services/universal-output-handoff.js';
 import { commitPrimarySessionContract, sessionContractPrimary } from './session-contract-primary.js';
+import { survivingConfiguredCodexLeaf } from './codex-launcher-runtime-recovery.js';
 import { isCodexFamilyCliId } from '../adapters/cli/types.js';
 import { isStructuredNoticeProtocolMessage } from '../services/structured-notice-protocol.js';
 
@@ -36,6 +39,7 @@ export class SessionController {
   private primaryQueue = Promise.resolve();
   private detached = false;
   private readonly abortedBindings = new Set<string>();
+  private readonly deferredRuntimeAssignments = new Map<string, () => void>();
   private readonly continuationFailureEffects = new Map<string, Promise<void>>();
   private readonly appliedContinuationFailureEffects = new Set<string>();
   constructor(readonly ds: DaemonSession, store?: SessionContractStore) {
@@ -63,13 +67,22 @@ export class SessionController {
   /** Detach after the owner object is reused for another session. The
    * controller keeps serving reads for its own contract via the store, but
    * late IPC callbacks can no longer write through onto the replacement. */
-  detach(): void { this.detached = true; }
+  detach(): void { this.detached = true; this.deferredRuntimeAssignments.clear(); }
   refresh(): void {
     if (!this.ownerMatchesRef()) return;
     const state = this.store.read(this.ref)!;
     this.ds.session.sessionLifecycle = state.lifecycle;
     this.ds.session.sessionContractRevision = state.revision;
     this.ds.session.status = state.lifecycle === 'closed' ? 'closed' : 'active';
+    if (state.lifecycle === 'closed') this.deferredRuntimeAssignments.clear();
+    else if (state.lifecycle === 'active' && !state.activeOperationId) {
+      const pending = [...this.deferredRuntimeAssignments.values()];
+      this.deferredRuntimeAssignments.clear();
+      for (const retry of pending) queueMicrotask(retry);
+    }
+  }
+  deferRuntimeAssignment(bindingId: string, retry: () => void): void {
+    this.deferredRuntimeAssignments.set(bindingId, retry);
   }
   flushPrimary(): Promise<void> {
     if (!sessionContractPrimary(this.ref.appId) || !this.ownerMatchesRef()) return Promise.resolve();
@@ -178,6 +191,29 @@ export class SessionController {
   bindingMayStart(bindingId: string): boolean {
     return !this.abortedBindings.has(bindingId) && this.store.binding(this.ref, bindingId)?.phase === 'starting';
   }
+  recoverConfiguredCodexLauncher(worker: WorkerRef): void {
+    const cfg = this.ds.initConfig;
+    if (cfg?.cliId !== 'codex' || cfg.adoptMode || cfg.existingAppServerEndpoint || cfg.codexRpcInput) return;
+    this.store.atomic(() => {
+      const state = this.store.read(this.ref); const current = this.store.runtime(this.ref);
+      if (state?.lifecycle !== 'active' || state.activeOperationId || !sameWorker(state.worker, worker)
+        || !current || !sameWorker(current.worker, worker) || !['starting', 'ready'].includes(current.phase)) return;
+      const candidates = new Map<string, RuntimeContract>();
+      for (const execution of this.store.executions(this.ref)) {
+        if (!execution.runtime || execution.terminal || !['submitting', 'accepted', 'reconciling'].includes(execution.phase)) continue;
+        const source = this.store.runtime(this.ref, execution.runtime.runtimeId);
+        if (source?.phase === 'unresolved' && source.ref.epoch < current.ref.epoch
+          && !sameWorker(source.worker, worker)
+          && !this.store.continuedRuntimes(this.ref, source.ref, source.worker).length
+          && survivingConfiguredCodexLeaf(cfg.cliRuntime, source.identity, current.identity, this.ds.worker?.pid)) {
+          candidates.set(source.ref.runtimeId, source);
+        }
+      }
+      if (candidates.size !== 1) return;
+      const source = [...candidates.values()][0];
+      this.store.continueRuntime(this.ref, source.ref, current.ref, source.worker, true);
+    });
+  }
   abandonBinding(bindingId: string, worker: WorkerRef, eventId: string, reason = 'runtime_start_aborted'): boolean {
     const runtime = this.store.binding(this.ref, bindingId);
     if (!runtime || runtime.identity || !this.store.bindingProducer(this.ref, bindingId, worker)) return false;
@@ -285,8 +321,46 @@ export class SessionController {
   command(message: { type: string; turnId?: string; dispatchAttempt?: number; attemptId?: string; sessionCommand?: import('../services/session-contract.js').SessionCommandContext }): import('../services/session-contract.js').SessionCommandContext {
     const execution = message.sessionCommand?.execution ?? (message.turnId ? this.store.executions(this.ref, message.turnId, message.dispatchAttempt)[0]?.ref : undefined);
     const operation = message.attemptId ? this.operation(message.attemptId) : this.operation();
-    const target = execution ? this.store.execution(this.ref, execution.executionId)?.runtime ?? this.currentRuntime() : this.currentRuntime();
-    return message.sessionCommand ?? { version: 2, ...(target ? { runtime: target } : {}),
+    // Never stamp a predecessor worker's stopped/unresolved runtime onto a
+    // replacement worker's command before the replacement binds its own runtime;
+    // admitSessionCommand rejects that stale runtime with stale_runtime_target.
+    const state = this.store.read(this.ref);
+    const liveCurrentWorkerRuntime = (ref?: RuntimeRef): RuntimeRef | undefined => {
+      if (!ref) return undefined;
+      const runtime = this.store.runtime(this.ref, ref.runtimeId);
+      // Restart intentionally targets the current worker's stopped runtime after
+      // a CLI exit. Only replacement-input delivery must exclude stopped refs;
+      // no command may borrow an unresolved or predecessor-worker runtime.
+      const restartTargetsStoppedRuntime = message.type === 'restart' && runtime?.phase === 'stopped';
+      return runtime
+        && sameWorker(runtime.worker, state?.worker)
+        && (runtime.phase !== 'stopped' || restartTargetsStoppedRuntime)
+        && runtime.phase !== 'unresolved'
+        ? runtime.ref
+        : undefined;
+    };
+    const liveCurrentRuntime = liveCurrentWorkerRuntime(state?.activeRuntime);
+    const execRuntime = execution
+      ? liveCurrentWorkerRuntime(this.store.execution(this.ref, execution.executionId)?.runtime)
+      : undefined;
+    const target = execRuntime ?? liveCurrentRuntime;
+    const base = message.sessionCommand;
+    if (base) {
+      // Never retrofit `runtime` onto a pre-scoped `message` command: during an
+      // in-worker restart/rebind the worker has no assigned runtime yet, and
+      // admitSessionCommand allows runtime-less `message` delivery so turns are
+      // never silently dropped as stale_runtime_target.
+      const attachRuntime = message.type !== 'message'
+        && message.type !== 'cancel_queued_turn'
+        && !base.runtime && !!target;
+      return {
+        ...base,
+        ...(attachRuntime ? { runtime: target } : {}),
+        ...(!base.execution && execution ? { execution } : {}),
+        ...(!base.operationId && operation ? { operationId: operation.operationId } : {}),
+      };
+    }
+    return { version: 2, ...(target ? { runtime: target } : {}),
       ...(execution ? { execution } : {}), ...(operation ? { operationId: operation.operationId } : {}) };
   }
   operation(operationId?: string): ControlOperation | undefined { return this.store.operation(this.ref, operationId); }
@@ -393,6 +467,83 @@ export class SessionController {
     const active = this.store.read(this.ref)?.activeRuntime;
     return active && !sameRuntime(runtime, active) && this.store.runtimeContinues(this.ref, runtime, active, channel) ? active : runtime;
   }
+  /** Re-run the wait-episode fence after worker-pool's asynchronous primary
+   * flush. The first admission deliberately strips binding/operation/runtime;
+   * the original worker metadata supplies those immutable episode references. */
+  revalidateTraexRuntimeDeferred(
+    message: ControlledWorkerMessage,
+    context: SessionEventContext,
+    channel: WorkerRef,
+    original: WorkerContractContext | undefined,
+  ): SessionEventAdmission {
+    return this.store.atomic(() => {
+      const next: WorkerContractContext = structuredClone(context);
+      if (original?.bindingId) next.bindingId = original.bindingId;
+      if (original?.scope.operationId) next.scope.operationId = original.scope.operationId;
+      const rejected = this.validateTraexRuntimeDeferred(message, next, channel);
+      if (rejected) return rejected;
+      return this.gateway.admit(message.type, next, channel);
+    });
+  }
+  private validateTraexRuntimeDeferred(
+    message: ControlledWorkerMessage,
+    context: WorkerContractContext,
+    channel: WorkerRef,
+  ): SessionEventAdmission | undefined {
+    const state = this.store.read(this.ref);
+    const attempt = context.scope.execution
+      ? this.store.execution(this.ref, context.scope.execution.executionId) : undefined;
+    const operationId = context.scope.operationId;
+    // An operation-scoped wait is valid only while THAT operation is active.
+    // An unscoped wait must not borrow a different lifecycle operation.
+    const operationObsolete = operationId
+      ? state?.activeOperationId !== operationId
+      : !!state?.activeOperationId;
+    // This is a wait, not an acceptance receipt. Once input has started,
+    // ended or been cancelled, a delayed wait must not describe it as queued.
+    if (!state || !sameWorker(state.worker, channel) || state.lifecycle !== 'active'
+      || operationObsolete || (message.turnId && !attempt)
+      || (attempt && (attempt.phase !== 'queued' || attempt.cancelRequested))) {
+      return { kind: 'reject', reason: 'runtime_wait_no_longer_pending' };
+    }
+    if (context.bindingId) {
+      const pending = this.store.binding(this.ref, context.bindingId);
+      // Respect an abort even if its durable write failed, and a successor
+      // whose reservation/bind arrived before the old abort receipt. Use
+      // real pending/active bindings, not the allocator's orphan epoch floor.
+      if (!pending || pending.identity || !this.bindingMayStart(context.bindingId)
+        || this.store.hasPendingRuntimeReplacement(this.ref, pending.ref)
+        || (state.activeRuntime && state.activeRuntime.epoch > pending.ref.epoch)
+        || !this.store.bindingProducer(this.ref, context.bindingId, channel)) {
+        return { kind: 'reject', reason: 'runtime_wait_binding_obsolete' };
+      }
+    } else {
+      const operation = operationId ? this.store.operation(this.ref, operationId) : undefined;
+      const origin = context.runtimeWaitOrigin?.runtime ?? operation?.targetRuntime;
+      const active = state.activeRuntime ? this.store.runtime(this.ref, state.activeRuntime.runtimeId) : undefined;
+      // A pre-binding wait may carry a queued turn or an active restart. Those
+      // facts do not prove it is still the current launch: compare the runtime
+      // it started from, and fence BOTH reserved and bound successors.
+      const superseded = origin
+        ? (!!active && !sameRuntime(active.ref, origin))
+          || this.store.hasPendingRuntimeStart(this.ref, origin.epoch)
+        : (!!active && active.phase !== 'stopped' && sameWorker(active.worker, channel))
+          || this.store.hasPendingRuntimeStart(this.ref);
+      if (superseded) return { kind: 'reject', reason: 'runtime_wait_binding_obsolete' };
+      if (!attempt && !operationId) {
+        // Empty-prompt RPC has no execution or operation either. It is a cold
+        // start only while no current-worker runtime or starting successor exists.
+        const coldStart = !active || active.phase === 'stopped' || !sameWorker(active.worker, channel);
+        if (!coldStart) return { kind: 'reject', reason: 'runtime_wait_origin_missing' };
+      }
+    }
+    // The still-pending binding/operation proves WHICH wait this is. Do not
+    // enqueue the explanation behind the runtime it explains cannot start.
+    delete context.bindingId;
+    delete context.scope.runtime;
+    delete context.scope.operationId;
+    return undefined;
+  }
   ingest(message: ControlledWorkerMessage, channel: WorkerRef, recoveredOrigin?: SessionEventContext,
     options?: { suppressOutputProjection?: boolean }): SessionEventAdmission {
     return this.store.atomic(() => this.ingestInside(message, channel, recoveredOrigin, options?.suppressOutputProjection === true));
@@ -433,6 +584,10 @@ export class SessionController {
       || !Number.isSafeInteger(context.sequence) || context.sequence < 1 || context.eventId !== `${channel.workerId}:${context.sequence}`
       || (message.turnId && context.scope.execution && (message.turnId !== context.scope.execution.turnId || ('dispatchAttempt' in message && message.dispatchAttempt !== context.scope.execution.dispatchAttempt)))) return { kind: 'reject', reason: 'session_event_reference_mismatch' };
     if (context.scope.execution && !sameExecution(this.store.execution(this.ref, context.scope.execution.executionId)?.ref, context.scope.execution)) return { kind: 'reject', reason: 'execution_scope_unproven' };
+    if (message.type === 'traex_runtime_deferred') {
+      const rejected = this.validateTraexRuntimeDeferred(message, context, channel);
+      if (rejected) return rejected;
+    }
     if (context.bindingId) {
       const runtime = this.store.binding(this.ref, context.bindingId);
       if (runtime && this.store.bindingProducer(this.ref, context.bindingId, channel)) {
@@ -442,14 +597,16 @@ export class SessionController {
         // is worker-scoped and must outlive the released reservation.
         const failureReport = message.type === 'error' || message.type === 'worker_error' || (message.type === 'restart_result' && message.status !== 'succeeded');
         if (!runtime.identity && !failureReport && ['stopped', 'retiring'].includes(runtime.phase)) return { kind: 'reject', reason: 'runtime_reservation_abandoned' };
-        if (!runtime.identity && !failureReport && (waitsForBinding || !['ready', 'turn_input_received', 'turn_input_committed', 'turn_input_rejected', 'managed_turn_origin_revoked', 'restart_result', 'session_ready_ack', 'persistent_backend_target'].includes(message.type))) {
+        if (!runtime.identity && !failureReport && (waitsForBinding || !['ready', 'turn_input_received', 'turn_input_committed', 'turn_input_rejected', 'managed_turn_origin_revoked', 'restart_result', 'session_ready_ack', 'persistent_backend_target', 'queued_activation_submitted'].includes(message.type))) {
           this.store.deferEvent(this.ref, context.bindingId, context.eventId, context.sequence, message);
           return { kind: 'defer', bindingId: context.bindingId };
         }
         if (runtime.identity) context.scope.runtime = runtime.ref;
       }
     }
-    if (!recoveredOrigin && context.scope.execution && context.scope.runtime) {
+    // An interrupt receipt describes the commanded executor, not the runtime
+    // that originally submitted the turn in the same surviving process.
+    if (!recoveredOrigin && message.type !== 'turn_interrupt_result' && context.scope.execution && context.scope.runtime) {
       const stored = this.store.execution(this.ref, context.scope.execution.executionId);
       if (stored?.runtime && !sameRuntime(stored.runtime, context.scope.runtime)
         && this.sameOrContinuedRuntime(stored.runtime, context.scope.runtime, channel)) {
@@ -546,6 +703,22 @@ export class SessionController {
     if (message.type === 'prompt_ready' && liveRuntime) event = { type: 'runtime_ready', runtime: liveRuntime };
     if (message.type === 'screen_update' && liveRuntime && message.status === 'working') event = { type: 'runtime_busy', runtime: liveRuntime };
     if (message.type === 'claude_exit' && runtime) event = { type: 'runtime_lost', runtime, confirmed: true, reason: 'native_exit' };
+    if (message.type === 'turn_input_superseded' && message.rememberTerminal !== false && typeof message.turnId === 'string') {
+      // This is a current-worker queue observation, deliberately admitted without
+      // runtime/execution scope so it can retire an unbound predecessor. Resolve
+      // the exact persisted admission only AFTER the gateway authenticated it.
+      // Reconfirmable drops (rememberTerminal:false) never mint a terminal.
+      const superseded = this.store.executions(this.ref, message.turnId, message.dispatchAttempt)[0];
+      if (superseded) {
+        const terminalRuntime = superseded.runtime ?? this.currentRuntime();
+        event = {
+          type: 'execution_terminal', execution: superseded.ref,
+          ...(terminalRuntime ? { runtime: terminalRuntime } : {}),
+          status: 'cancelled', evidence: 'worker_superseded',
+          ...(typeof message.reason === 'string' ? { errorCode: message.reason } : {}),
+        };
+      }
+    }
     if (message.type === 'turn_execution_started' && runtime && execution) event = { type: 'execution_phase', runtime, execution, phase: 'submitting' };
     if (message.type === 'native_input_consumed' && runtime && execution) event = { type: 'execution_phase', runtime, execution, phase: 'accepted' };
     if (message.type === 'turn_terminal' && runtime && execution) {
@@ -561,6 +734,7 @@ export class SessionController {
     if (message.type === 'turn_interrupt_result' && context.scope.operationId) {
       const operation = this.operation(context.scope.operationId);
       if (!operation || operation.kind !== 'cancel' || operation.targetExecution?.turnId !== message.turnId
+        || !sameExecution(operation.targetExecution, execution)
         || (operation.targetRuntime && !sameRuntime(operation.targetRuntime, runtime))) return { kind: 'reject', reason: 'cancel_operation_mismatch' };
       event = { type: 'control_result', operationId: operation.operationId, phase: message.delivered ? 'confirmed' : message.reason === 'delivery_failed' ? 'uncertain' : 'rejected' };
     }
@@ -631,4 +805,87 @@ export function controllerForSession(ds: DaemonSession, bootstrap = false): Sess
   }
   if (!controller) { controller = new SessionController(ds); controllers.set(ds, controller); }
   return controller;
+}
+
+function readExecutionFromPrimarySnapshot(
+  snapshot: NonNullable<DaemonSession['session']['sessionRuntimeContract']>,
+  ref: ContractSessionRef,
+  turnId: string,
+  dispatchAttempt?: number,
+): ExecutionContract | undefined {
+  if (snapshot.session.ref.appId !== ref.appId || snapshot.session.ref.sessionId !== ref.sessionId) {
+    return undefined;
+  }
+  const rows = snapshot.tables?.entities;
+  if (!Array.isArray(rows)) return undefined;
+  for (const row of rows) {
+    if (row.kind !== 'execution' || typeof row.value !== 'string') continue;
+    try {
+      const parsed = JSON.parse(row.value) as ExecutionContract;
+      if (parsed?.ref?.turnId === turnId && parsed.ref.dispatchAttempt === dispatchAttempt) {
+        return parsed;
+      }
+    } catch { /* ignore malformed row */ }
+  }
+  return undefined;
+}
+
+/** Read-only inspection of a persisted execution contract for a session turn.
+ *  Never calls `store.ensure()`, never constructs a `SessionController`, and
+ *  never mutates `ds` or SQLite — safe to call before rollbackable restore or
+ *  fork decisions. */
+export function readPersistedExecutionContract(
+  ds: DaemonSession,
+  turnId?: string,
+  dispatchAttempt?: number,
+): { hasContract: boolean; execution?: ExecutionContract; phase?: ExecutionPhase } {
+  if (!sessionContractsEnabled() || !isOutputJournalAppId(ds.larkAppId)) {
+    return { hasContract: false };
+  }
+  const ref: ContractSessionRef = { appId: ds.larkAppId, sessionId: ds.session.sessionId };
+  const cached = controllers.get(ds);
+  if (cached && cached.ref.appId === ref.appId && cached.ref.sessionId === ref.sessionId) {
+    const state = cached.store.read(ref);
+    if (!state) return { hasContract: false };
+    const execution = turnId ? cached.store.executions(ref, turnId, dispatchAttempt)[0] : undefined;
+    return {
+      hasContract: true,
+      ...(execution ? { execution, phase: execution.phase } : {}),
+    };
+  }
+  const primarySnapshot = ds.session.sessionRuntimeContract && sessionContractPrimary(ds.larkAppId)
+    ? ds.session.sessionRuntimeContract
+    : undefined;
+  if (primarySnapshot
+    && primarySnapshot.session.ref.appId === ref.appId
+    && primarySnapshot.session.ref.sessionId === ref.sessionId) {
+    // Primary snapshot is authoritative: SessionController.constructor restores
+    // it over local SQLite, so never fall through to stale local rows if the
+    // queried execution is absent from the snapshot.
+    const execution = turnId
+      ? readExecutionFromPrimarySnapshot(primarySnapshot, ref, turnId, dispatchAttempt)
+      : undefined;
+    return {
+      hasContract: true,
+      ...(execution ? { execution, phase: execution.phase } : {}),
+    };
+  }
+  const dbPath = join(config.session.dataDir, 'session-stores', ds.larkAppId, 'sessions.db');
+  if (!ds.initConfig?.sessionContract
+    && ds.session.sessionContractRevision === undefined
+    && !existsSync(dbPath)) {
+    return { hasContract: false };
+  }
+  try {
+    const store = sessionContractStore(config.session.dataDir, ds.larkAppId);
+    const state = store.read(ref);
+    if (!state) return { hasContract: false };
+    const execution = turnId ? store.executions(ref, turnId, dispatchAttempt)[0] : undefined;
+    return {
+      hasContract: true,
+      ...(execution ? { execution, phase: execution.phase } : {}),
+    };
+  } catch {
+    return { hasContract: false };
+  }
 }
