@@ -116,12 +116,12 @@ export const DISPATCH_LAUNCH_BACKEND_TYPES = ['pty', 'tmux', 'herdr', 'zellij', 
 export type DispatchLaunchBackendType = typeof DISPATCH_LAUNCH_BACKEND_TYPES[number];
 
 export interface DispatchLaunchIdentityV1 {
-  cliId: 'codex' | 'claude-code';
+  cliId: string;
   cliRuntimeDigest: string;
   executable: string;
   wrapperCli?: string;
   backendType: DispatchLaunchBackendType;
-  codexRpcInput: false;
+  codexRpcInput: boolean;
   existingAppServer: false;
   botConfigDigest: string;
   policyDigest: string;
@@ -349,12 +349,12 @@ const canonicalKickoffSchema = z.object({
 }).strict();
 
 const launchIdentitySchema = z.object({
-  cliId: z.enum(['codex', 'claude-code']),
+  cliId: identifierSchema,
   cliRuntimeDigest: digestSchema,
   executable: controlledString(DISPATCH_LAUNCH_CONTROL_LIMITS.executableChars),
   wrapperCli: controlledString(DISPATCH_LAUNCH_CONTROL_LIMITS.wrapperChars).optional(),
   backendType: z.enum(DISPATCH_LAUNCH_BACKEND_TYPES),
-  codexRpcInput: z.literal(false),
+  codexRpcInput: z.boolean(),
   existingAppServer: z.literal(false),
   botConfigDigest: digestSchema,
   policyDigest: digestSchema,
@@ -515,7 +515,7 @@ export const DispatchLaunchOperationSchema = z.discriminatedUnion('state', [
   const targetDefaults = value.requestedOverride === null;
   if ((targetDefaults && (!value.kickoff.payload.topicStart || value.callerUnionId))
       || (effectiveOverride !== undefined && (effectiveOverride === null) !== targetDefaults)
-      || (launchIdentity?.cliId === 'claude-code' && !targetDefaults)) {
+      || (!targetDefaults && launchIdentity && (launchIdentity.cliId !== 'codex' || launchIdentity.codexRpcInput))) {
     context.addIssue({ code: z.ZodIssueCode.custom, message: 'invalid target-default topic launch' });
   }
   if ((effectiveOverride === undefined) !== (launchIdentity === undefined)) {

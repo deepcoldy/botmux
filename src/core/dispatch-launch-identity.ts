@@ -2,9 +2,10 @@ import { createHash } from 'node:crypto';
 
 import type { BotConfig } from '../bot-registry.js';
 import { config } from '../config.js';
-import { resolveCodexRpcInput } from '../services/codex-rpc-input-policy.js';
+import { resolveBotCodexRpcInput } from '../services/codex-rpc-input-policy.js';
 import { canonicalJson } from '../utils/canonical-input-hash.js';
 import { resolveCliRuntime, snapshotCliRuntime } from '../adapters/cli/runtime.js';
+import { rawCliExecutable, createCliAdapterSync } from '../adapters/cli/registry.js';
 import { resolvePairedSpawnBackendType } from './persistent-backend.js';
 import {
   DISPATCH_LAUNCH_BACKEND_TYPES,
@@ -21,10 +22,12 @@ function digest(value: unknown): string {
 export function resolveDispatchLaunchIdentity(bot: BotConfig, targetDefaults = false): DispatchLaunchIdentityV1 {
   const policy = bot.dispatchLaunchPolicy;
   if (!targetDefaults && !policy?.enabled) throw new Error('dispatch launch policy is unavailable');
-  if ((bot.cliId !== 'codex' && !(targetDefaults && bot.cliId === 'claude-code')) || resolveCodexRpcInput(bot.cliId, bot.codexRpcInput, config.codexRpcInputDefault)
-    || bot.existingAppServer !== undefined) {
-    throw new Error(targetDefaults ? 'topic repo dispatch supports local Codex TUI and Claude Code'
-      : 'dispatch launch v1 supports only the official Codex TUI');
+  const codexRpcInput = resolveBotCodexRpcInput(bot, config.codexRpcInputDefault);
+  if (!targetDefaults && (bot.cliId !== 'codex' || codexRpcInput || bot.existingAppServer !== undefined)) {
+    throw new Error('dispatch launch v1 supports only the official Codex TUI');
+  }
+  if (bot.existingAppServer !== undefined) {
+    throw new Error('existing app server cannot attest the requested host directory for a fresh session');
   }
   const runtime = resolveCliRuntime({
     cliId: bot.cliId, cliRuntime: bot.cliRuntime, cliPathOverride: bot.cliPathOverride,
@@ -34,18 +37,23 @@ export function resolveDispatchLaunchIdentity(bot: BotConfig, targetDefaults = f
     bot.cliId, undefined, bot.backendType, config.daemon.backendType,
   );
   if (!(DISPATCH_LAUNCH_BACKEND_TYPES as readonly string[]).includes(backendType)) {
-    throw new Error('dispatch launch v1 requires a supported local session backend');
+    throw new Error(`backend ${backendType} cannot start a fresh worker in the verified host directory`);
   }
+  if (targetDefaults && createCliAdapterSync(bot.cliId, bot.cliPathOverride).remoteWorkspace) {
+    throw new Error(`adapter ${bot.cliId} runs tasks in a remote workspace, outside the verified host directory`);
+  }
+  const executable = runtime?.executable ?? rawCliExecutable(bot.cliId, bot.cliPathOverride);
+  if (!executable) throw new Error(`no local executable for adapter ${bot.cliId}`);
   return {
     cliId: bot.cliId,
     // A default Claude Code bot has no structured runtime descriptor (the
     // adapter resolves its bin at spawn); hash the absent snapshot as null so
     // the identity freeze does not throw on canonicalJson(undefined).
     cliRuntimeDigest: digest(snapshotCliRuntime(runtime) ?? null),
-    executable: runtime?.executable ?? bot.cliPathOverride ?? (bot.cliId === 'codex' ? 'codex' : 'claude'),
+    executable,
     ...(bot.wrapperCli ? { wrapperCli: bot.wrapperCli } : {}),
     backendType: backendType as DispatchLaunchBackendType,
-    codexRpcInput: false,
+    codexRpcInput,
     existingAppServer: false,
     botConfigDigest: digest({
       cliId: bot.cliId, cliRuntime: snapshotCliRuntime(runtime), wrapperCli: bot.wrapperCli ?? null,

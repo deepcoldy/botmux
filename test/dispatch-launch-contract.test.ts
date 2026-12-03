@@ -233,10 +233,10 @@ describe('dispatch launch versioned codecs', () => {
     })).toThrow('effective override does not satisfy requested override');
     expect(() => parseDispatchLaunchOperation({
       ...operation(), launchIdentity: { ...identity, cliId: 'traex' },
-    })).toThrow('Invalid enum value');
+    })).toThrow('invalid target-default topic launch');
     expect(() => parseDispatchLaunchOperation({
       ...operation(), launchIdentity: { ...identity, codexRpcInput: true },
-    })).toThrow('Invalid literal value');
+    })).toThrow('invalid target-default topic launch');
     expect(() => parseDispatchLaunchOperation({
       ...operation(), launchIdentity: { ...identity, backendType: 'riff' },
     })).toThrow('Invalid enum value');

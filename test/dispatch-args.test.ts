@@ -2,7 +2,7 @@ import { type SpawnSyncReturns } from 'node:child_process';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-import { parseDispatchArgs, topicDispatchDirectory } from '../src/cli/dispatch-args.js';
+import { dispatchRelayTimeoutMs, parseDispatchArgs, topicDispatchDirectory } from '../src/cli/dispatch-args.js';
 import { spawnSyncTsScript } from './helpers/ts-runner.js';
 
 describe('parseDispatchArgs', () => {
@@ -136,8 +136,15 @@ describe('parseDispatchArgs', () => {
     const parsed = parseDispatchArgs([
       '--into', 'om_root', '--bot-app', 'cli_b', '--repo', '/work', '--start-in', '/other',
     ]);
+    expect(parsed).toMatchObject({ ok: false, errorCode: 'CONFLICTING_OPTIONS' });
+  });
+
+  it('budgets relay receipt time per distinct serial topic target', () => {
+    const parsed = parseDispatchArgs(['--into', 'om_root', '--repo', '/work', '--bot-app', 'cli_b',
+      '--bot-app', 'cli_c', '--bot-app', 'cli_b:review']);
     if (!parsed.ok) throw new Error(parsed.error);
-    expect(() => topicDispatchDirectory(parsed.value)).toThrow('--repo 和 --start-in 只能指定一个目录');
+    expect(dispatchRelayTimeoutMs(parsed.value)).toBe(240_000);
+    expect(dispatchRelayTimeoutMs({ ...parsed.value, repo: undefined })).toBe(120_000);
   });
 
   it('parses --start-in as one directory option in both spellings', () => {

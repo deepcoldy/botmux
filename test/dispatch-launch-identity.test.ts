@@ -7,6 +7,8 @@ import {
   dispatchLaunchPolicyDigest,
   type DispatchLaunchPolicyV1,
 } from '../src/core/dispatch-launch-contract.js';
+import { ALL_CLI_IDS, rawCliExecutable } from '../src/adapters/cli/registry.js';
+import { isRemoteCliId } from '../src/core/remote-cli-ids.js';
 import type { BotConfig } from '../src/bot-registry.js';
 
 function botConfig(overrides: Record<string, unknown>): BotConfig {
@@ -39,6 +41,21 @@ describe('resolveDispatchLaunchIdentity target-defaults', () => {
     // Managed (override) mode reaches the CLI gate only after a policy exists.
     expect(() => resolveDispatchLaunchIdentity(botConfig({ cliId: 'claude-code', dispatchLaunchPolicy: policy }), false))
       .toThrow('supports only the official Codex TUI');
+  });
+
+  it.each(ALL_CLI_IDS)('resolves the workspace and executable of registered adapter %s', cliId => {
+    const resolve = () => resolveDispatchLaunchIdentity(botConfig({ cliId, backendType: 'pty' }), true);
+    if (isRemoteCliId(cliId) || cliId === 'mira') {
+      expect(resolve).toThrow(/verified host directory/);
+    } else {
+      expect(resolve()).toMatchObject({ cliId, executable: rawCliExecutable(cliId), backendType: 'pty' });
+    }
+  });
+
+  it('allows a fresh local RPC thread but refuses an existing server or attached terminal', () => {
+    expect(resolveDispatchLaunchIdentity(botConfig({ cliId: 'codex', codexRpcInput: true }), true).codexRpcInput).toBe(true);
+    expect(() => resolveDispatchLaunchIdentity(botConfig({ existingAppServer: {} }), true)).toThrow('existing app server');
+    expect(() => resolveDispatchLaunchIdentity(botConfig({ backendType: 'orca' }), true)).toThrow('orca');
   });
 
   it('uses the real policy digest when a policy block is configured', () => {

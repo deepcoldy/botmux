@@ -194,7 +194,7 @@ import { scheduleTimeZone } from './utils/timezone.js';
 import { expandHomePath, invalidWorkingDirs } from './utils/working-dir.js';
 import { firstPositional, unknownFlags } from './cli/arg-utils.js';
 import { defaultStatFile, parseSendInvocation, validateClientSendInvocation, type ClientSendPlan } from './cli/send-invocation.js';
-import { parseDispatchArgs, topicDispatchDirectory, type DispatchArgs } from './cli/dispatch-args.js';
+import { dispatchRelayTimeoutMs, parseDispatchArgs, topicDispatchDirectory, type DispatchArgs } from './cli/dispatch-args.js';
 import { safeRequirementUrl } from './core/dispatch-task-tree.js';
 import { createCliAdapterSync } from './adapters/cli/registry.js';
 import { createDispatchModelDetector } from './cli/dispatch-model-probe.js';
@@ -12323,7 +12323,8 @@ async function relayDispatch(rest: string[], relayDir: string): Promise<void> {
     ...(originCapability ? { originCapability } : {}),
   }));
   const resPath = join(relayDir, `${id}.res.json`);
-  const deadlineMs = Date.now() + 120_000;
+  const timeoutMs = dispatchRelayTimeoutMs(parsedRelayArgs.value);
+  const deadlineMs = Date.now() + timeoutMs;
   while (Date.now() < deadlineMs) {
     if (existsSync(resPath)) {
       try {
@@ -12338,10 +12339,9 @@ async function relayDispatch(rest: string[], relayDir: string): Promise<void> {
   console.error(JSON.stringify({
     success: false,
     sourceSessionId: sid,
-    transportState: 'failed',
-    acceptanceState: 'not_requested',
-    errorCode: 'TRANSPORT_FAILED',
-    detail: 'daemon relay response timed out after 120s',
+    ...(topicDirectory === undefined ? { transportState: 'failed', acceptanceState: 'not_requested',
+      errorCode: 'TRANSPORT_FAILED' } : { acceptanceState: 'timed_out', errorCode: 'RECEIPT_TIMEOUT' }),
+    detail: `daemon relay did not return a receipt within ${timeoutMs / 1000}s; check target sessions before retrying`,
   }));
   process.exit(1);
 }
