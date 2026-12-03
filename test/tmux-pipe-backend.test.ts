@@ -2427,25 +2427,43 @@ describe('TmuxPipeBackend lifecycle watcher', () => {
 
   it('a newer live write cancels an in-flight corpse status capture sleep immediately', async () => {
     const timersBefore = vi.getTimerCount();
-    const world = createTmuxWorld({ pane: { dead: '' } });
-    const { be, exits } = watch(world);
-    world.holdAsync = true;
-    await vi.advanceTimersByTimeAsync(INITIAL);
-    for (const deliver of world.held.splice(0)) deliver(); // main probe: dead without status -> enters 50ms sleep
-    await vi.advanceTimersByTimeAsync(0);
-    expect(vi.getTimerCount()).toBe(timersBefore + 1); // only the 50ms death-capture sleep is armed
+    // Observe the fake-timer handles so the cancellation is asserted on the
+    // exact 50ms capture-sleep timer, not just on the aggregate timer count
+    // (one pending timer can replace another and hide a missing cancel).
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+    const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
+    try {
+      const world = createTmuxWorld({ pane: { dead: '' } });
+      const { be, exits } = watch(world);
+      world.holdAsync = true;
+      await vi.advanceTimersByTimeAsync(INITIAL);
+      for (const deliver of world.held.splice(0)) deliver(); // main probe: dead without status -> enters 50ms sleep
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(timersBefore + 1); // only the 50ms death-capture sleep is armed
+      const deathSleepCall = setTimeoutSpy.mock.calls.find(call => call[1] === 50);
+      expect(deathSleepCall).toBeDefined();
+      const deathSleepHandle = setTimeoutSpy.mock.results[setTimeoutSpy.mock.calls.indexOf(deathSleepCall!)]?.value;
+      expect(deathSleepHandle).toBeDefined();
 
-    world.pane = 'alive';
-    world.holdAsync = false;
-    resetCalls(world);
-    expect(be.sendText('newer-live-proof')).toBe(true);
-    // Settling the invalidated capture needs zero fake time: the sleep was woken
-    // and cancelled immediately, no obsolete #{pane_dead} re-read runs, and only
-    // the single healthy lifecycle timer is armed.
-    await vi.advanceTimersByTimeAsync(0);
-    expect(world.asyncCalls.filter(a => String(a.at(-1)).startsWith('#{pane_dead}'))).toEqual([]);
-    expect(vi.getTimerCount()).toBe(timersBefore + 1);
-    expect(exits).toEqual([]);
+      world.pane = 'alive';
+      world.holdAsync = false;
+      resetCalls(world);
+      expect(be.sendText('newer-live-proof')).toBe(true);
+      // The live write advances the evidence generation and must cancel the
+      // pending 50ms retry timer on the spot (the noteAuthoritativePaneExists
+      // wake), rather than leaving it to fire and drain later.
+      expect(clearTimeoutSpy).toHaveBeenCalledWith(deathSleepHandle);
+      // Settling the invalidated capture needs zero fake time: the sleep was woken
+      // and cancelled immediately, no obsolete #{pane_dead} re-read runs, and only
+      // the single healthy lifecycle timer is armed.
+      await vi.advanceTimersByTimeAsync(0);
+      expect(world.asyncCalls.filter(a => String(a.at(-1)).startsWith('#{pane_dead}'))).toEqual([]);
+      expect(vi.getTimerCount()).toBe(timersBefore + 1);
+      expect(exits).toEqual([]);
+    } finally {
+      setTimeoutSpy.mockRestore();
+      clearTimeoutSpy.mockRestore();
+    }
   });
 
   it('a torn-down real-clock backend never injects probes into a later fake-clock world (#4441, #3895)', async () => {
