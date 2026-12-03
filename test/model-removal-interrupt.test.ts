@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isModelRemovalAbort, modelRemovalObservation, shouldInterruptRemovedModel } from '../src/core/model-removal-interrupt.js';
+import { isModelRemovalAbort, modelRemovalObservation, modelRemovalReceiptKey, shouldInterruptRemovedModel } from '../src/core/model-removal-interrupt.js';
 
 const now = 100_000;
 const target = { turnId: 'old-turn', launchGeneration: 'cli-1', model: 'astra' };
@@ -34,8 +34,8 @@ describe('model removal interrupt evidence', () => {
 });
 
 describe('model removal abort notice', () => {
-  it('classifies only the native abort of the exact interrupted attempt without mutating its terminal', () => {
-    const receipt = { turnId: 'turn', dispatchAttempt: 2, generation: 3 };
+  it('classifies only the native abort of the exact confirmed interrupted attempt without mutating its terminal', () => {
+    const receipt = { turnId: 'turn', dispatchAttempt: 2, generation: 3, writeConfirmed: true };
     const terminal = { turnId: 'turn', dispatchAttempt: 2, terminalStatus: 'ambiguous',
       terminalErrorCode: 'codex_turn_aborted:interrupted' };
     expect(isModelRemovalAbort(receipt, terminal, 3)).toBe(true);
@@ -44,5 +44,29 @@ describe('model removal abort notice', () => {
     expect(isModelRemovalAbort(receipt, { ...terminal, dispatchAttempt: 3 }, 3)).toBe(false);
     expect(isModelRemovalAbort(receipt, { ...terminal, terminalStatus: 'completed' }, 3)).toBe(false);
     expect(isModelRemovalAbort(receipt, { ...terminal, terminalErrorCode: 'unconfirmed' }, 3)).toBe(false);
+  });
+
+  it('does not attribute a native abort to a removal whose keypress was never confirmed delivered', () => {
+    const terminal = { turnId: 'turn', dispatchAttempt: 0, terminalStatus: 'ambiguous',
+      terminalErrorCode: 'codex_turn_aborted:user_interrupt' };
+    // Write failed: the receipt stays unconfirmed for retry bookkeeping, but
+    // a later human stop must not be rewritten as the model-removal notice.
+    expect(isModelRemovalAbort(
+      { turnId: 'turn', dispatchAttempt: 0, generation: 1, writeConfirmed: false }, terminal, 1,
+    )).toBe(false);
+    // Receipts written before the writeConfirmed gate existed (undefined)
+    // are also not treated as confirmed.
+    expect(isModelRemovalAbort(
+      { turnId: 'turn', dispatchAttempt: 0, generation: 1 }, terminal, 1,
+    )).toBe(false);
+    expect(isModelRemovalAbort(undefined, terminal, 1)).toBe(false);
+  });
+
+  it('keys receipts by the full exact-attempt identity', () => {
+    expect(modelRemovalReceiptKey('turn', 0, 1)).toBe('1:turn:0');
+    expect(modelRemovalReceiptKey('turn', undefined, 1)).toBe('1:turn:');
+    expect(modelRemovalReceiptKey('turn', 1, 1)).not.toBe(modelRemovalReceiptKey('turn', 0, 1));
+    expect(modelRemovalReceiptKey('turn-A', 0, 1)).not.toBe(modelRemovalReceiptKey('turn-B', 0, 1));
+    expect(modelRemovalReceiptKey('turn', 0, 2)).not.toBe(modelRemovalReceiptKey('turn', 0, 1));
   });
 });

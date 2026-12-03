@@ -1,4 +1,4 @@
-import { isModelRemovalAbort, shouldInterruptRemovedModel } from '../src/core/model-removal-interrupt.js';
+import { isModelRemovalAbort, modelRemovalReceiptKey, shouldInterruptRemovedModel } from '../src/core/model-removal-interrupt.js';
 import { sendCriticalControlKey } from '../src/adapters/backend/critical-control-key.js';
 import { readFileSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -40,6 +40,7 @@ function harness(delivered = true, interruptKey?: 'ctrlc' | 'esc', cliId = 'code
   const context = createContext({
     activeTranscriptImagePurge: undefined,
     modelRemovalReceipts: new Map(),
+    modelRemovalReceiptKey,
     shouldInterruptRemovedModel, publishedActiveRuntime: { model: 'astra' }, publishedActiveRuntimeSeeded: false,
     statuslineLaunchGenAtSpawn: { generation: 1, token: 'launch-1' }, cliSpawnGeneration: 1, cliInterruptGeneration: 0,
     turnTerminalEmitted: vi.fn(() => false),
@@ -360,15 +361,18 @@ describe('catalog-driven exact worker interrupt', () => {
     expect(h.send).toHaveBeenNthCalledWith(1, expect.objectContaining({ requestId: 'req-A', turnId: 'turn-A', delivered: true }));
     expect(h.send).toHaveBeenNthCalledWith(2, expect.objectContaining({ requestId: 'req-B', turnId: 'turn-B', delivered: true }));
     // The slice declares its own per-harness Map in the shared vm lexical
-    // scope; read it back through the same context.
+    // scope; read it back through the same context. Keys are the full
+    // attempt identity (generation:turnId:dispatchAttempt).
     const receipts = runInContext('modelRemovalReceipts', h.context) as Map<string, { turnId: string; generation: number }>;
-    expect([...receipts.keys()]).toEqual(['turn-A', 'turn-B']);
+    const keyA = modelRemovalReceiptKey('turn-A', undefined, 1);
+    const keyB = modelRemovalReceiptKey('turn-B', undefined, 1);
+    expect([...receipts.keys()]).toEqual([keyA, keyB]);
     const abortedTurn = (turnId: string) => ({
       turnId, dispatchAttempt: undefined, terminalStatus: 'ambiguous',
       terminalErrorCode: 'codex_turn_aborted:interrupted',
     });
-    expect(isModelRemovalAbort(receipts.get('turn-A'), abortedTurn('turn-A'), 1)).toBe(true);
-    expect(isModelRemovalAbort(receipts.get('turn-B'), abortedTurn('turn-B'), 1)).toBe(true);
+    expect(isModelRemovalAbort(receipts.get(keyA), abortedTurn('turn-A'), 1)).toBe(true);
+    expect(isModelRemovalAbort(receipts.get(keyB), abortedTurn('turn-B'), 1)).toBe(true);
   });
 
   it('retries the keypress after a failed first write but suppresses a confirmed duplicate', async () => {
@@ -392,5 +396,32 @@ describe('catalog-driven exact worker interrupt', () => {
     expect(h.send).toHaveBeenLastCalledWith(
       expect.objectContaining({ delivered: false, reason: 'delivery_failed' }),
     );
+  });
+
+  it('delivers a new dispatch attempt for the same turn id instead of deduping on the old attempt receipt', async () => {
+    // Kimi R1 P2-2 scenario 1: the duplicate guard must compare the full
+    // (turnId, dispatchAttempt, generation) identity. After attempt 0 is
+    // confirmed, attempt 1 of the same logical turn must write the key again
+    // and ACK delivered — not be swallowed as a duplicate of attempt 0.
+    const h = harness();
+    const syncWrite = vi.fn(() => true);
+    h.context.sendTermActionOnce = syncWrite;
+    const removalPayload = () => ({
+      model: 'astra', launchGeneration: 'launch-1',
+      observation: { availableModels: ['5.6'], fetchedAtMs: Date.now() },
+    });
+    const call = (attempt: number) => runInContext(
+      `handleExactTurnInterrupt('req-a${attempt}', 'stop', removal)`,
+      Object.assign(h.context, { currentBotmuxDispatchAttempt: attempt, removal: removalPayload() }),
+    ) as Promise<void>;
+    await call(0);
+    await call(1);
+    expect(syncWrite).toHaveBeenCalledTimes(2);
+    expect(h.send).toHaveBeenNthCalledWith(1, expect.objectContaining({
+      requestId: 'req-a0', turnId: 'stop', delivered: true,
+    }));
+    expect(h.send).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      requestId: 'req-a1', turnId: 'stop', delivered: true,
+    }));
   });
 });

@@ -33,14 +33,35 @@ export function shouldInterruptRemovedModel(
     && !observation.availableModels.includes(current.model);
 }
 
-export type ModelRemovalInterruptReceipt = { turnId: string; dispatchAttempt?: number; generation: number };
+export type ModelRemovalInterruptReceipt = {
+  turnId: string;
+  dispatchAttempt?: number;
+  generation: number;
+  /** True only after the interrupt keypress was confirmed delivered. An
+   *  unconfirmed entry is kept for retry bookkeeping but must never drive the
+   *  model-unavailable notice: a later native abort (e.g. the human pressed
+   *  Stop) would otherwise be misattributed to an undelivered removal. */
+  writeConfirmed?: boolean;
+};
+
+/** Composite identity of one removal-interrupt attempt. A reused `turnId`
+ *  across dispatch attempts or CLI spawn generations must not share dedup or
+ *  terminal-cleanup state. */
+export function modelRemovalReceiptKey(
+  turnId: string,
+  dispatchAttempt: number | undefined,
+  generation: number,
+): string {
+  return `${generation}:${turnId}:${dispatchAttempt ?? ''}`;
+}
 
 export function isModelRemovalAbort(
   receipt: ModelRemovalInterruptReceipt | undefined,
   turn: { turnId: string; dispatchAttempt?: number; terminalErrorCode?: string; terminalStatus?: string },
   generation: number,
 ): boolean {
-  return !!receipt && receipt.generation === generation && receipt.turnId === turn.turnId
+  return !!receipt && receipt.writeConfirmed === true
+    && receipt.generation === generation && receipt.turnId === turn.turnId
     && receipt.dispatchAttempt === turn.dispatchAttempt && turn.terminalStatus === 'ambiguous'
     && !!turn.terminalErrorCode?.startsWith('codex_turn_aborted:');
 }

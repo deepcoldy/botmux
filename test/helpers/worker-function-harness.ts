@@ -71,7 +71,7 @@ import { readGrokRuntimeObservation } from '../../src/services/grok-runtime-obse
 import { ClaudeEffortObserver } from '../../src/services/claude-effort-observer.js';
 import { TerminalEffortChoiceTracker } from '../../src/services/terminal-effort-choice.js';
 import { shouldSkipAtomcodeScratchResumeProbe } from '../../src/services/atomcode-sessions.js';
-import { isModelRemovalAbort, shouldInterruptRemovedModel } from '../../src/core/model-removal-interrupt.js';
+import { isModelRemovalAbort, modelRemovalReceiptKey, shouldInterruptRemovedModel } from '../../src/core/model-removal-interrupt.js';
 import { CODEX_MODEL_UNAVAILABLE_ERROR_CODE } from '../../src/services/codex-transcript.js';
 import { attributableSupersededFinalMarkers, finalBridgeSendMarkerCoversOwnThread, isBridgeNothingToSendFinal, isFinalBridgeSendMarker, stripTrailingBridgeSentinelLine } from '../../src/services/bridge-fallback-gate.js';
 import { resolveAbsorbedTurnCoverage } from '../../src/core/turn-absorption.js';
@@ -631,6 +631,7 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     // pure policy instead of falling back to an undefined global.
     if (key === 'isModelRemovalAbort') return isModelRemovalAbort;
     if (key === 'shouldInterruptRemovedModel') return shouldInterruptRemovedModel;
+    if (key === 'modelRemovalReceiptKey') return modelRemovalReceiptKey;
     if (key === 'CODEX_MODEL_UNAVAILABLE_ERROR_CODE') return CODEX_MODEL_UNAVAILABLE_ERROR_CODE;
     // The per-turn receipt Map is worker-module state; an extracted function
     // gets one stable map per harness scope (tests may seed it beforehand).
