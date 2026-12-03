@@ -853,6 +853,7 @@ import {
   SCHEDULED_SEND_IN_FLIGHT_LIMIT_MS,
   scheduledSendInFlightRecheckMs,
   scheduledSessionRun,
+  scheduledTaskTurnOpen,
   scheduledTurnsOfCurrentRuns,
   type ScheduledDeliveryStep,
   type ScheduledSendSettlement,
@@ -1323,7 +1324,7 @@ import {
   markPassthroughActivity,
   stampHumanActivity,
 } from './core/session-activity.js';
-import { nextTurnInputOrder, noteTurnInputActivity, noteTurnStarted } from './core/turn-outcome.js';
+import { nextTurnInputOrder, noteTurnInputActivity, noteTurnStarted, turnDispatchedAt } from './core/turn-outcome.js';
 import { emitSessionLifecycleHook } from './services/session-lifecycle-hooks.js';
 import { botAutoWorktreeEnabled } from './services/default-worktree.js';
 import { createRepoWorktree, isGitWorkTree } from './services/git-worktree.js';
@@ -38191,7 +38192,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       // never produce a feedback delivery, so skip them outright; everyone else
       // enqueues (a hosted-team may have enabled feedback with no bot-level
       // config, so we must not gate on bot config alone).
-      if (!getBot(ds.larkAppId).config.apiOnly) {
+      if (context.deliveryStatus !== 'pending' && !getBot(ds.larkAppId).config.apiOnly) {
         void enqueueTurnTerminal({
           dataDir: config.session.dataDir,
           botAppId: ds.larkAppId,
@@ -38199,7 +38200,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           terminal: {
             turnId: terminal.turnId,
             dispatchAttempt: terminal.dispatchAttempt,
-            status: terminal.status,
+            status: context.deliveryStatus ?? terminal.status,
             // Carry the worker's real completion instant and native execution
             // span. Without these the store can only stamp its own write time
             // and leave duration NULL, which is what made recorded "completion
@@ -41130,6 +41131,16 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     }
   });
   scheduler.setOwnerFilter(cfg.larkAppId, idx === 0);
+  // Message triggers wait while a turn of the task is still in a model session,
+  // not just until its dispatch returned (see setScheduledTurnOpenProbe).
+  scheduler.setScheduledTurnOpenProbe(task => {
+    const now = Date.now();
+    for (const ds of activeSessions.values()) {
+      if (task.larkAppId && ds.larkAppId !== task.larkAppId) continue;
+      if (scheduledTaskTurnOpen(ds, task.id, now, turnId => turnDispatchedAt(ds, turnId))) return true;
+    }
+    return false;
+  });
   scheduler.setParkedRunCancellationHandler((task, runId) => {
     cancelPreReadyScheduledWorkers(activeSessions.values(), runId, async ds => {
       await closeSessionForBackgroundCleanup(ds.session.sessionId, 'scheduled run cancelled');
