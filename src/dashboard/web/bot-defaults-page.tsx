@@ -4181,6 +4181,12 @@ export function BotAgentSection(props: {
         setDshRuntimeTouched(false);
         setRuntimeTouched(false);
         setCliSelectionTouched(false);
+        const savedWrapperCli = res.body.wrapperCli === undefined
+          ? launcherTouched ? launcherCommand.trim() || null : bot.wrapperCli ?? null
+          : res.body.wrapperCli;
+        setLauncherCommand(savedWrapperCli ?? '');
+        setLauncherTouched(false);
+        setLauncherError(null);
         setNativePolicyTouched(false);
         const savedNativePolicy = res.body.nativeSubagentRuntime;
         setNativeModelMode(nativePolicyModeFrom(savedNativePolicy?.model));
@@ -4224,7 +4230,7 @@ export function BotAgentSection(props: {
           : blocked
             ? tr('botDefaults.agentBlockedBySessions', { detail: blocked })
             : res.body?.error === 'reasoning_capabilities_unconfirmed'
-              ? tr('botDefaults.launcherCapabilitiesUnconfirmed')
+              ? tr('botDefaults.launcherSaveEffortUnconfirmed')
               : typeof res.body?.message === 'string' && res.body.message
               ? res.body.message
               : configErrorText(res, tr);
