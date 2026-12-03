@@ -1,5 +1,5 @@
 import { useDingtalkConnections } from './dingtalk-connections-section.js';
-import { dingtalkErrorText, dingtalkStatusKey } from './dingtalk-bot-defaults-card.js';
+import { dingtalkConnectionLabel, dingtalkErrorText, dingtalkStatusKey } from './dingtalk-bot-defaults-card.js';
 import { deploymentSupports, useProviderRoster } from './provider-roster.js';
 import { providerBotKey } from './providers/registry.js';
 import type React from 'react';
@@ -270,9 +270,9 @@ export function MateCard({ card }: { card: BotCard }) {
         </IconTip>
       ) : null}
       <div className="mate-top">
-        <Html html={botAvatarHtml({ name: card.botName, larkAppId: card.larkAppId, avatarUrl: card.botAvatarUrl, dot: dotClass })} />
+        <Html html={botAvatarHtml({ name: card.dingtalk ? dingtalkConnectionLabel(card.dingtalk, tr) : card.botName, larkAppId: card.larkAppId, avatarUrl: card.botAvatarUrl, dot: dotClass })} />
         <div className="mate-id">
-          <b>{card.botName}</b>
+          <b>{card.dingtalk ? dingtalkConnectionLabel(card.dingtalk, tr) : card.botName}</b>
           <span className="mate-role">{card.dingtalk ? tr('provider.dingtalk') : card.cliId}</span>
         </div>
       </div>

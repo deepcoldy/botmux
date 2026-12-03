@@ -13,6 +13,13 @@ export function dingtalkStatusKey(connection: Pick<DingtalkConnectionDto, 'conne
   return `dingtalk.connection.${connection.gateway === 'unknown' ? 'unknown' : connection.connection}`;
 }
 
+export function dingtalkConnectionLabel(
+  connection: Pick<DingtalkConnectionDto, 'configuration' | 'label'>,
+  tr: (key: string) => string,
+): string {
+  return connection.configuration === 'invalid' ? tr('dingtalk.invalidLabel') : connection.label;
+}
+
 export function dingtalkErrorText(code: string, tr: (key: string) => string): string {
   const key = `dingtalk.error.${code}`;
   const text = tr(key);
@@ -144,12 +151,13 @@ export function DingtalkBotDefaultsCard({ connection, client = dingtalkStore }: 
     setConfig(current => current ? { ...current, [key]: value } : current);
     setSaved(false);
   };
+  const displayLabel = dingtalkConnectionLabel(row, tr);
   return (
     <BotProfileLayout
       id={`dingtalk:${row.id}`}
-      avatar={<Html html={botAvatarHtml({ name: row.label })} />}
+      avatar={<Html html={botAvatarHtml({ name: displayLabel })} />}
       identity={<div className="bd-profile-id">
-        <strong data-bot-name>{row.label}</strong>
+        <strong data-bot-name>{displayLabel}</strong>
         <div>{tr('provider.dingtalk')} · <code>{row.clientIdHint}</code></div>
         <span className={`tag ${row.connection === 'connected' ? 'tag-ok' : ''}`} data-dingtalk-status={row.connection}>
           {tr(dingtalkStatusKey(row))}

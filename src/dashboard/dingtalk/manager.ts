@@ -10,6 +10,10 @@ import type { FleetState } from '../../core/fleet-supervisor-policy.js';
 import { readDingtalkDesiredStates } from '../../im/dingtalk/config/fleet-desired-state.js';
 import { readDingtalkConfiguration } from '../../im/dingtalk/config/store.js';
 import { inspectDingtalkRuntime, readDingtalkRuntime } from '../../im/dingtalk/config/runtime.js';
+import {
+  acquireDingtalkOperationLease, attachDingtalkOperationLeaseChild, dingtalkOperationLeasePath,
+  observeDingtalkOperationLease, releaseDingtalkOperationLease, updateDingtalkOperationLease,
+} from '../../im/dingtalk/config/operation-lease.js';
 import { readDingtalkPrivateText } from '../../im/dingtalk/config/discovery.js';
 import { dingtalkRestartSettingsFingerprint } from '../../im/dingtalk/contract/runtime-config.js';
 import { dingtalkFleetMemberName } from '../../im/dingtalk/contract/fleet-member.js';
@@ -27,10 +31,19 @@ export interface DingtalkDashboardManagerOptions {
   now?: () => number;
   runLifecycle?: (action:DingtalkConnectionAction,id:string,hooks:DingtalkLifecycleHooks,root:string)=>Promise<DingtalkLifecycleOutcome>;
 }
-interface Failure extends NonNullable<DingtalkConnectionDto['lastFailure']> { fingerprint?: string }
+interface Failure extends NonNullable<DingtalkConnectionDto['lastFailure']> {
+  fingerprint?: string;
+  configFingerprint?: string;
+}
 function fingerprint(row:DingtalkConnectionDto):string {
   const {operation:_operation,lastFailure:_failure,...state}=row;
   return JSON.stringify(state);
+}
+function configFingerprint(row:DingtalkConnectionDto):string {
+  return JSON.stringify({
+    label:row.label,clientIdHint:row.clientIdHint,
+    allowedUserCount:row.allowedUserCount,adminCount:row.adminCount,configuration:row.configuration,
+  });
 }
 function fleetSnapshot():FleetState|null|undefined {
   try {
@@ -73,7 +86,7 @@ export class DingtalkDashboardManager {
       let config;
       try {config=readDingtalkConfiguration(entry.file,root).config;}catch{/* keep an invalid row */}
       let row:DingtalkConnectionDto={
-        id:entry.id,label:config?.displayName??(config?'DingTalk':'钉钉配置不可读'),
+        id:entry.id,label:config?.displayName??'DingTalk',
         clientIdHint:config?`…${config.clientId.slice(-6)}`:'—',
         allowedUserCount:config?.allowedUsers.length??0,adminCount:config?.admins.length??0,
         configuration:config?'ready':'invalid',...unknownDingtalkState(),
@@ -103,11 +116,39 @@ export class DingtalkDashboardManager {
       }
       if(sandbox.inSandbox)row={...row,notice:'sandbox_readonly',canStart:false,canStop:false,canRestart:false};
       const failure=this.failures.get(entry.id);
-      if(failure?.fingerprint!==undefined && failure.fingerprint!==fingerprint(row))this.failures.delete(entry.id);
+      if(failure){
+        if(failure.fingerprint===undefined){
+          if((failure.reason==='fleet_down' && row.notRunning?.cause==='fleet_down')
+            || (failure.configFingerprint!==undefined && failure.configFingerprint!==configFingerprint(row))){
+            this.failures.delete(entry.id);
+          }else{
+            failure.fingerprint=fingerprint(row);
+          }
+        }else if(failure.fingerprint!==fingerprint(row)){
+          this.failures.delete(entry.id);
+        }
+      }
       const shown=this.failures.get(entry.id);
-      if(shown){const {fingerprint:_fingerprint,...view}=shown;row.lastFailure=view;}
+      if(shown){const {fingerprint:_fingerprint,configFingerprint:_cfg,...view}=shown;row.lastFailure=view;}
       const operation=this.operations.get(entry.id);
-      if(operation)row={...row,operation:{...operation},canStart:false,canStop:false,canRestart:false};
+      if(operation){
+        row={...row,operation:{...operation},canStart:false,canStop:false,canRestart:false};
+      }else if(!sandbox.hostProcessesHidden){
+        const observed=observeDingtalkOperationLease(dingtalkOperationLeasePath(entry.botRoot),root,processes);
+        if(observed.status==='active'){
+          row={...row,operation:{...observed.operation},canStart:false,canStop:false,canRestart:false};
+        }else if(observed.status==='unverifiable'){
+          const fallbackOp=observed.record?{
+            action:observed.record.action,startedAt:observed.record.startedAt,
+            state:'unconfirmed' as const,timedOutAt:observed.record.timedOutAt??observed.record.startedAt,
+          }:undefined;
+          row={
+            ...row,
+            ...(fallbackOp?{operation:fallbackOp}:{notice:row.notice??'evidence_unavailable'}),
+            canStart:false,canStop:false,canRestart:false,
+          };
+        }
+      }
       return row;
     });
   }
@@ -118,17 +159,44 @@ export class DingtalkDashboardManager {
   begin(action:DingtalkConnectionAction,id:string):DingtalkConnectionDto {
     if(this.context().inSandbox)return dingtalkError(409,'dingtalk_host_required');
     if(this.operations.has(id))return dingtalkError(409,'dingtalk_operation_in_progress');
+    const registry=dingtalkRegistry(this.options.root);
+    const entry=registry.entries.find(item=>item.id===id);
     const row=this.connection(id);
-    if(!row)return dingtalkError(404,'dingtalk_connection_not_found');
+    if(!row||!entry)return dingtalkError(404,'dingtalk_connection_not_found');
     if(row.configuration!=='ready')return dingtalkError(409,'dingtalk_configuration_invalid');
+    const root=registry.root, processes=this.options.runtime??fleetProcessIdentityRuntime;
+    const leaseFile=dingtalkOperationLeasePath(entry.botRoot);
+    const existingLease=observeDingtalkOperationLease(leaseFile,root,processes);
+    if(row.operation||existingLease.status==='active'||existingLease.status==='unverifiable'){
+      return dingtalkError(409,'dingtalk_operation_in_progress');
+    }
     const allowed=action==='start'?row.canStart:action==='stop'?row.canStop:row.canRestart;
     if(!allowed)return dingtalkError(409,'dingtalk_gateway_not_owned_or_unknown');
-    const root=dingtalkRegistry(this.options.root).root;
-    const op:DingtalkOperationDto={action,startedAt:this.now(),state:'running'};
+    const startedAt=this.now();
+    let leaseId:string;
+    try {
+      const acquired=acquireDingtalkOperationLease({file:leaseFile,root,configId:id,action,startedAt,runtime:processes});
+      if(!acquired.acquired)return dingtalkError(409,'dingtalk_operation_in_progress');
+      leaseId=acquired.record.leaseId;
+    }catch{
+      return dingtalkError(409,'dingtalk_operation_in_progress');
+    }
+    const beforeConfig=configFingerprint(row);
+    const op:DingtalkOperationDto={action,startedAt,state:'running'};
     this.operations.set(id,op);this.failures.delete(id);
-    const hooks:DingtalkLifecycleHooks={onUnconfirmed:()=>{
-      if(this.operations.get(id)===op){op.state='unconfirmed';op.timedOutAt??=this.now();}
-    }};
+    const hooks:DingtalkLifecycleHooks={
+      onSpawn:pid=>{
+        if(this.operations.get(id)===op)attachDingtalkOperationLeaseChild(leaseFile,leaseId,pid,root,processes);
+      },
+      onUnconfirmed:()=>{
+        if(this.operations.get(id)===op){
+          op.state='unconfirmed';op.timedOutAt??=this.now();
+          updateDingtalkOperationLease(leaseFile,leaseId,current=>({
+            ...current,state:'unconfirmed',timedOutAt:op.timedOutAt,
+          }),root);
+        }
+      },
+    };
     const settled=(async()=>{
       let outcome:DingtalkLifecycleOutcome;
       try {
@@ -138,18 +206,21 @@ export class DingtalkDashboardManager {
       }catch{outcome={ok:false,reason:'cli_failed',message:'生命周期命令未确认。'};}
       if(this.operations.get(id)!==op)return;
       this.operations.delete(id);
+      releaseDingtalkOperationLease(leaseFile,leaseId,root);
       if(!outcome.ok){
         if(outcome.reason==='fleet_down' && action!=='restart')return;
         let current:DingtalkConnectionDto|undefined;
         try {current=this.connection(id);}catch{/* preserve failure until readable */}
         if(outcome.reason==='fleet_down' && current?.notRunning?.cause==='fleet_down')return;
         this.failures.set(id,{action,reason:outcome.reason??'cli_failed',
-          message:'生命周期操作未确认，请检查宿主日志。',at:this.now(),fingerprint:current?fingerprint(current):undefined});
+          message:'生命周期操作未确认，请检查宿主日志。',at:this.now(),
+          fingerprint:current?fingerprint(current):undefined,configFingerprint:beforeConfig});
       }
     })();
     // Unexpected observer faults must not turn an unconfirmed command into a
     // retryable slot. Keep the marker; no automatic retry or process signal.
     void settled.catch(()=>hooks.onUnconfirmed());
-    return {...row,operation:{...op},canStart:false,canStop:false,canRestart:false};
+    const {lastFailure:_cleared,...cleanRow}=row;
+    return {...cleanRow,operation:{...op},canStart:false,canStop:false,canRestart:false};
   }
 }

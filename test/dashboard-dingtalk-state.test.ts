@@ -1,5 +1,7 @@
 import { join } from 'node:path';
-import { writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { deriveDingtalkConnectionState, type DingtalkConnectionFacts } from '../src/dashboard/dingtalk/connection-state.js';
 import { DingtalkDashboardManager } from '../src/dashboard/dingtalk/manager.js';
@@ -9,6 +11,7 @@ import { setDingtalkDesiredState } from '../src/im/dingtalk/config/fleet-desired
 import { dingtalkFleetMemberName } from '../src/im/dingtalk/contract/fleet-member.js';
 import { dingtalkRestartSettingsFingerprint } from '../src/im/dingtalk/contract/runtime-config.js';
 import { writeDingtalkRuntime, type DingtalkRuntimeRecord } from '../src/im/dingtalk/config/runtime.js';
+import { dingtalkOperationLeasePath, readDingtalkOperationLease } from '../src/im/dingtalk/config/operation-lease.js';
 import type { FleetProcessIdentityRuntime } from '../src/core/fleet-process-identity.js';
 import type { FleetState, FleetProcState } from '../src/core/fleet-supervisor-policy.js';
 import type { DingtalkLifecycleHooks, DingtalkLifecycleOutcome } from '../src/dashboard/dingtalk/lifecycle-cli.js';
@@ -145,6 +148,7 @@ describe('DingTalk Dashboard manager with real private state',()=>{
       writeFileSync(f.file,'{private-corrupt-content');
       const manager=new DingtalkDashboardManager({root:f.root,sandbox:()=>host,fleet:()=>null});
       expect(manager.list()[0]).toMatchObject({configuration:'invalid',gateway:'unknown',canStart:false});
+      expect(/[一-鿿]/.test(manager.list()[0].label)).toBe(false);
       expect(JSON.stringify(manager.list())).not.toContain('private-corrupt-content');
     }finally{f.cleanup();}
   });
@@ -199,5 +203,106 @@ describe('DingTalk Dashboard manager with real private state',()=>{
       }
       expect(calls).toBe(1);
     }finally{lifetime.resolve({ok:true,message:'cleanup'});fixture.cleanup();}
+  });
+  it('enforces single-flight across separate manager instances and across a restarted Dashboard with a live CLI child',async()=>{
+    const f=await dingtalkRuntimeFixture(),configId=dingtalkConfigId(f.file);
+    const lifetime=deferred<DingtalkLifecycleOutcome>();
+    let calls=0;
+    const child=spawn(process.execPath,['-e','console.log("ready");process.on("SIGTERM",()=>process.exit(0));setInterval(()=>{},1000)'],{
+      stdio:['ignore','pipe','ignore'],
+    });
+    try{
+      await new Promise<void>((done,fail)=>{
+        child.stdout!.once('data',()=>done());
+        child.once('exit',()=>fail(new Error('child exited early')));
+      });
+      // 1. Two manager instances sharing the same private root cannot both admit a lifecycle operation.
+      const first=new DingtalkDashboardManager({root:f.root,sandbox:()=>host,fleet:()=>null,
+        runLifecycle:(_action,_id,hooks)=>{calls++;hooks.onSpawn?.(child.pid!);return lifetime.promise;}});
+      const second=new DingtalkDashboardManager({root:f.root,sandbox:()=>host,fleet:()=>null,
+        runLifecycle:async()=>{calls++;return {ok:true,message:'second'};}});
+      expect(first.begin('start',configId).operation?.state).toBe('running');
+      expect(second.connection(configId)).toMatchObject({operation:{action:'start',state:'running'},canStart:false});
+      expect(()=>second.begin('start',configId)).toThrow('dingtalk_operation_in_progress');
+      expect(calls).toBe(1);
+
+      // 2. Simulate Dashboard process death while the spawned CLI child is still running:
+      // a fresh manager observes the live child lease as unconfirmed and refuses overlapping admission.
+      const leaseFile=dingtalkOperationLeasePath(f.botRoot);
+      const lease=readDingtalkOperationLease(leaseFile,f.root)!;
+      expect(lease.child?.pid).toBe(child.pid);
+      writeFileSync(leaseFile,JSON.stringify({
+        ...lease,owner:{pid:999_999,processStart:'dead-dashboard-birth'},
+      }),{mode:0o600});
+      const restarted=new DingtalkDashboardManager({root:f.root,sandbox:()=>host,fleet:()=>null,
+        runLifecycle:async()=>{calls++;return {ok:true,message:'restarted'};}});
+      expect(restarted.connection(configId)).toMatchObject({operation:{action:'start',state:'unconfirmed'},canStart:false});
+      expect(()=>restarted.begin('start',configId)).toThrow('dingtalk_operation_in_progress');
+      expect(calls).toBe(1);
+
+      // 3. Once the orphaned CLI child actually exits, the stale lease is reclaimed and new operations proceed.
+      child.kill('SIGKILL');
+      await once(child,'exit');
+      expect(restarted.connection(configId)?.operation).toBeUndefined();
+      expect(restarted.begin('start',configId).operation?.state).toBe('running');
+      await flushDingtalk();
+      expect(calls).toBe(2);
+
+      // 4. A corrupt lease file fails closed and is preserved rather than deleted.
+      writeFileSync(leaseFile,'{corrupt-lease',{mode:0o600});
+      expect(restarted.connection(configId)?.canStart).toBe(false);
+      expect(()=>restarted.begin('start',configId)).toThrow('dingtalk_operation_in_progress');
+      expect(readFileSync(leaseFile,'utf8')).toBe('{corrupt-lease');
+      expect(calls).toBe(2);
+    }finally{
+      lifetime.resolve({ok:true,message:'cleanup'});
+      if(child.exitCode===null&&child.signalCode===null){child.kill('SIGKILL');await once(child,'exit');}
+      f.cleanup();
+    }
+  });
+  it('strips previous lastFailure from the 202 begin response and clears fingerprintless failures after observation recovers',async()=>{
+    const f=await dingtalkRuntimeFixture(),configId=dingtalkConfigId(f.file);
+    let failObservation=false;
+    const lifetime=deferred<DingtalkLifecycleOutcome>();
+    let runCount=0;
+    try{
+      const manager=new DingtalkDashboardManager({
+        root:f.root,sandbox:()=>host,
+        fleet:()=>{if(failObservation)throw new Error('transient_fleet_read_error');return null;},
+        runLifecycle:()=>{
+          runCount++;
+          if(runCount===1)return Promise.resolve({ok:false,reason:'cli_failed',message:'first failed'});
+          return lifetime.promise;
+        },
+      });
+      // First operation fails while observation throws during settlement -> stored with no fingerprint.
+      failObservation=false;
+      const firstAccepted=manager.begin('start',configId);
+      expect(firstAccepted.operation?.state).toBe('running');
+      failObservation=true;
+      await flushDingtalk();
+      // Observation recovers: failure is visible on the first recovered read (establishing baseline),
+      // then clears as soon as configuration changes.
+      failObservation=false;
+      expect(manager.connection(configId)?.lastFailure).toMatchObject({action:'start',reason:'cli_failed'});
+      const configuration=new DingtalkDashboardConfig({root:f.root});
+      await configuration.patch(configId,{revision:configuration.get(configId).revision,displayName:'Recovered Label'});
+      const afterEdit=manager.connection(configId)!;
+      expect(afterEdit.label).toBe('Recovered Label');
+      expect(afterEdit.lastFailure).toBeUndefined();
+
+      // Trigger another failure and verify the immediate 202 begin() response does NOT carry stale lastFailure.
+      runCount=0;
+      manager.begin('start',configId);
+      await flushDingtalk();
+      expect(manager.connection(configId)?.lastFailure).toMatchObject({action:'start',reason:'cli_failed'});
+      const secondAccepted=manager.begin('start',configId);
+      expect(secondAccepted.operation?.state).toBe('running');
+      expect(secondAccepted.lastFailure).toBeUndefined();
+      expect('lastFailure' in secondAccepted).toBe(false);
+    }finally{
+      lifetime.resolve({ok:true,message:'cleanup'});
+      f.cleanup();
+    }
   });
 });

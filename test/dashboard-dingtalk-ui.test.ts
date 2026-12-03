@@ -7,7 +7,7 @@ import type {
 } from '../src/im/dingtalk/contract/dashboard-dto.js';
 import type { DingtalkApi } from '../src/dashboard/web/dingtalk-api.js';
 import { createDingtalkStore, dingtalkStore } from '../src/dashboard/web/dingtalk-store.js';
-import { DingtalkBotDefaultsCard, dingtalkConfigPatch, dingtalkErrorText, dingtalkFailureText, dingtalkRuntimeReasonText } from '../src/dashboard/web/dingtalk-bot-defaults-card.js';
+import { DingtalkBotDefaultsCard, dingtalkConfigPatch, dingtalkConnectionLabel, dingtalkErrorText, dingtalkFailureText, dingtalkRuntimeReasonText } from '../src/dashboard/web/dingtalk-bot-defaults-card.js';
 import { useDingtalkConnections } from '../src/dashboard/web/dingtalk-connections-section.js';
 import { DashboardRequestError } from '../src/dashboard/web/dashboard-api.js';
 import { BotDefaultsCard, BotDefaultsPage } from '../src/dashboard/web/bot-defaults-page.js';
@@ -79,7 +79,7 @@ beforeEach(() => {
   vi.stubGlobal('window', fakeWindow());
   vi.stubGlobal('location', window.location);
   vi.stubGlobal('history', window.history);
-  vi.stubGlobal('document', { hidden: false, querySelector: () => null, addEventListener() {}, removeEventListener() {} });
+  vi.stubGlobal('document', { hidden: false, documentElement: { lang: '' }, querySelector: () => null, addEventListener() {}, removeEventListener() {} });
   publishProviderRosters({ lark: 1, wecom: 0, dingtalk: 0 });
   dingtalkStore.setAccess(false, 0);
   ui.authed = true;
@@ -398,5 +398,64 @@ describe('DingTalk overview and page integration', () => {
     expect(alertTree).toContain(tr('dingtalk.failure.fleet_down'));
     expect(alertTree).not.toContain(backendMessage);
     expect(JSON.stringify(page.toJSON())).toContain(tr('dingtalk.runtimeReason.configuration_or_state_unavailable'));
+  });
+
+  it('localizes unreadable configuration labels across card, roster, and overview in both locales', async () => {
+    const invalidRow: DingtalkConnectionDto = {
+      ...row, configuration: 'invalid', label: 'DingTalk',
+      gateway: 'unknown', connection: 'unknown', ownership: 'unknown',
+      canStart: false, canStop: false, canRestart: false, restartState: 'unknown',
+    };
+    const zhTr = createDashboardTranslator('zh');
+    const enTr = createDashboardTranslator('en');
+    expect(dingtalkConnectionLabel(invalidRow, zhTr)).toBe(zhTr('dingtalk.invalidLabel'));
+    expect(dingtalkConnectionLabel(invalidRow, enTr)).toBe(enTr('dingtalk.invalidLabel'));
+    expect(/[一-鿿]/.test(dingtalkConnectionLabel(invalidRow, enTr))).toBe(false);
+    expect(dingtalkConnectionLabel(row, enTr)).toBe(row.label);
+
+    const prevLocale = ui.locale;
+    ui.setLocale('en');
+    try {
+      const api = transport({ list: async () => ({ connections: [invalidRow] }) });
+      const { page: cardPage } = await mountCard(api, invalidRow);
+      const cardText = JSON.stringify(cardPage.toJSON());
+      expect(cardText).toContain(enTr('dingtalk.invalidLabel'));
+      expect(cardText).not.toContain('钉钉配置不可读');
+
+      const rosterHtml = renderToStaticMarkup(React.createElement(BotRosterRow, {
+        id: `dingtalk:${invalidRow.id}`,
+        name: dingtalkConnectionLabel(invalidRow, enTr),
+        subtitle: `${enTr('provider.dingtalk')} · ${enTr('dingtalk.connection.unknown')}`,
+        avatar: null,
+        selected: true,
+        onSelect: () => {},
+      }));
+      expect(rosterHtml).toContain(enTr('dingtalk.invalidLabel'));
+      expect(rosterHtml).not.toContain('钉钉配置不可读');
+
+      // Exercise the real BotDefaultsPage roster + detail card in English.
+      vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+        if (input === '/api/dingtalk/connections') return { ok: true, status: 200, json: async () => ({ connections: [invalidRow] }) };
+        return { ok: true, status: 200, json: async () => ({}) };
+      }));
+      publishProviderRosters({ lark: 0, wecom: 0, dingtalk: 1 });
+      dingtalkStore.setAccess(true, 1);
+      await dingtalkStore.refresh();
+      const defaultsPage = await mount(React.createElement(BotDefaultsPage));
+      const defaultsText = JSON.stringify(defaultsPage.toJSON());
+      expect(defaultsText).toContain(enTr('dingtalk.invalidLabel'));
+      expect(defaultsText).not.toContain('钉钉配置不可读');
+
+      const overviewHtml = renderToStaticMarkup(React.createElement(MateCard, {
+        card: {
+          botName: invalidRow.label, provider: 'dingtalk', providerBotId: invalidRow.id, dingtalk: invalidRow,
+          cliId: '', online: false, sessions: [], active: [], busy: [], attention: [], lastActiveAt: 0,
+        },
+      }));
+      expect(overviewHtml).toContain(enTr('dingtalk.invalidLabel'));
+      expect(overviewHtml).not.toContain('钉钉配置不可读');
+    } finally {
+      ui.setLocale(prevLocale);
+    }
   });
 });

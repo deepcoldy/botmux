@@ -1,7 +1,7 @@
 import type { OncallSelfImprovementConfig } from '../../services/oncall-improvement/policy.js';
 import type { ImprovementReadiness } from '../../services/oncall-improvement/runtime.js';
 import type { EvidenceRef, ImprovementCoverage, ImprovementProposal } from '../../services/oncall-improvement/store.js';
-import { DingtalkBotDefaultsCard, dingtalkErrorText, dingtalkStatusKey } from './dingtalk-bot-defaults-card.js';
+import { DingtalkBotDefaultsCard, dingtalkConnectionLabel, dingtalkErrorText, dingtalkStatusKey } from './dingtalk-bot-defaults-card.js';
 import { useDingtalkConnections } from './dingtalk-connections-section.js';
 import type { AvailableBytedcliOperationPreset, PluginBytedcliOperationPresetsSnapshot } from '../../core/plugins/bytedcli-operation-presets-protocol.js';
 import { BYTEDCLI_OPERATION_CATALOG, BYTEDCLI_AUDITED_RELEASE, BYTEDCLI_OPERATION_CATALOG_VERSION } from '../../core/bytedcli-operation-catalog.js';
@@ -1163,7 +1163,7 @@ export function BotDefaultsPage() {
   }, [filtered.length, filteredWecom, selectedWecomId, wecom.loading, choosingWecom, choosingDingtalk, selectedDingtalkId]);
   const filteredDingtalk = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return dingtalk.connections.filter(bot => !q || `${bot.label} ${bot.clientIdHint} ${tr('provider.dingtalk')} dingtalk`.toLowerCase().includes(q));
+    return dingtalk.connections.filter(bot => !q || `${dingtalkConnectionLabel(bot, tr)} ${bot.clientIdHint} ${tr('provider.dingtalk')} dingtalk`.toLowerCase().includes(q));
   }, [dingtalk.connections, query, tr]);
   useEffect(() => {
     if (dingtalk.loading || (choosingDingtalk && !providerRoster.dingtalkKnown)) return;
@@ -1369,10 +1369,12 @@ export function BotDefaultsPage() {
             ) : null}
           </div>
           <div className="bd-roster-list">
-            {filteredDingtalk.map(bot => (
-              <BotRosterRow key={`dingtalk:${bot.id}`} id={`dingtalk:${bot.id}`} name={bot.label}
+            {filteredDingtalk.map(bot => {
+              const label = dingtalkConnectionLabel(bot, tr);
+              return (
+              <BotRosterRow key={`dingtalk:${bot.id}`} id={`dingtalk:${bot.id}`} name={label}
                 subtitle={`${tr('provider.dingtalk')} · ${tr(dingtalkStatusKey(bot))}`}
-                avatar={<Html html={botAvatarHtml({ name: bot.label, size: 'sm' })} />}
+                avatar={<Html html={botAvatarHtml({ name: label, size: 'sm' })} />}
                 selected={selectedDingtalkId === bot.id}
                 onSelect={() => {
                   userTookOverWecomLink();
@@ -1381,7 +1383,8 @@ export function BotDefaultsPage() {
                   setSelectedWecomId(null);
                   setSelectedAppId(null);
                 }} />
-            ))}
+              );
+            })}
             {filteredWecom.map(bot => (
               <BotRosterRow
                 key={`wecom:${bot.id}`}

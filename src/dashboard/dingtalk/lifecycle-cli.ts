@@ -9,7 +9,7 @@ import { DINGTALK_GATEWAY_KILL_TIMEOUT_MS } from '../../im/dingtalk/config/gatew
 import type { DingtalkConnectionAction } from '../../im/dingtalk/contract/dashboard-dto.js';
 
 export interface DingtalkLifecycleOutcome { ok: boolean; reason?: string; message: string }
-export interface DingtalkLifecycleHooks { onUnconfirmed(): void }
+export interface DingtalkLifecycleHooks { onUnconfirmed(): void; onSpawn?(pid: number): void }
 export interface DingtalkLifecycleCliDependencies {
   root: string;
   env?: NodeJS.ProcessEnv;
@@ -54,6 +54,7 @@ export function runDingtalkLifecycleCli(
         stdio:['ignore','pipe','pipe'],cwd:globalInstallUpdateCwd(),
         env:{...redactChildEnv(deps.env??process.env),BOTMUX_DINGTALK_ROOT:deps.root},
       });
+      if(typeof child.pid==='number' && child.pid>1)hooks.onSpawn?.(child.pid);
     } catch {
       finish({ok:false,reason:'cli_unavailable',message:'无法启动生命周期命令。'});return;
     }

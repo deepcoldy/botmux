@@ -14,12 +14,14 @@ class Child extends EventEmitter {
 describe('DingTalk lifecycle CLI lifetime observation',()=>{
   it('spawns only the lifecycle entry, strips H5 credentials, and keeps its lifetime after timeout',async()=>{
     const child=new Child();let fire:()=>void=()=>{},cancelled=0,unconfirmed=0,settled=false;
+    const spawnedPids:number[]=[];
     let observed:SpawnOptions|undefined,args:string[]=[];
-    const result=runDingtalkLifecycleCli('restart','a'.repeat(64),{onUnconfirmed:()=>unconfirmed++},{
+    const result=runDingtalkLifecycleCli('restart','a'.repeat(64),{onUnconfirmed:()=>unconfirmed++,onSpawn:pid=>spawnedPids.push(pid)},{
       root:'/private-test-root',env:{PATH:'/usr/bin',BOTMUX_DASHBOARD_FEISHU_H5_APP_SECRET:'hidden'},
       spawn:(_cmd,argv,options)=>{args=argv;observed=options;return child as unknown as ChildProcess;},
       observeTimeout:(ms,fn)=>{expect(ms).toBeGreaterThan(dingtalkLifecycleObservationBudget('start'));fire=fn;return()=>cancelled++;},
     });
+    expect(spawnedPids).toEqual([123]);
     void result.then(()=>{settled=true;});
     expect(args.slice(-4)).toEqual(['dingtalk','restart','a'.repeat(64),'--json']);
     expect(observed?.env?.BOTMUX_DASHBOARD_FEISHU_H5_APP_SECRET).toBeUndefined();
