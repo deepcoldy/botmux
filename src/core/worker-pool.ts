@@ -1,3 +1,4 @@
+import type { FreshBootstrapPermit } from './fresh-bootstrap-window.js';
 import { preflightRequesterAuth } from './requester-auth-preflight.js';
 import { rememberCredentialRevision } from './credential-recovery.js';
 import { linkRecoveryOutcomeContinuation, observeRecoveryStarted } from './recovery-outcome.js';
@@ -1407,6 +1408,7 @@ import {
 } from './session-worker-identity.js';
 
 type WorkerStartupState = {
+  freshBootstrap?: FreshBootstrapPermit;
   ready: boolean;
   failureNotified: boolean;
   onPreReadyExit?: () => void;
@@ -22566,6 +22568,7 @@ export interface WorkerAdmissionBlockedNotice {
   turnId?: string;
 }
 export type ForkWorkerOptions = {
+  freshBootstrap?: FreshBootstrapPermit;
   /** Background recovery must never post host diagnostics into old conversations. */
   memoryNoticeAudience?: 'owner-only';
   deploymentContinuation?: import('../services/deployment-continuation.js').DeploymentContinuation;
@@ -23019,6 +23022,7 @@ export function forkWorker(
   resumeOrTurnId: ForkResumeOrTurnId = false,
   opts: ForkWorkerOptions = {},
 ): boolean {
+  if (opts.freshBootstrap && !opts.freshBootstrap.canFork()) return false;
   if (feedbackMaintenanceActive(config.session.dataDir)) {
     opts.onAdmission?.('rejected');
     return false;
@@ -23409,6 +23413,7 @@ function forkWorkerPrepared(
     opts.onAdmission?.('rejected');
     return false;
   }
+  if (opts.freshBootstrap && !opts.freshBootstrap.canFork()) return false;
   let admissionReported = false;
   const reportAdmission = (admission: WorkerForkAdmission): void => {
     if (admissionReported) return;
@@ -23835,6 +23840,8 @@ function forkWorkerPrepared(
         },
         readAdmission: () => checkWorkerAdmission(readGlobalConfig().worker),
       }).then(outcome => {
+        // Expiry also fences the direct existing-worker input path below.
+        if (opts.freshBootstrap && !opts.freshBootstrap.canFork()) return;
         // The session may have been closed, moved, or replaced while waiting.
         if (!isCurrent()) return;
         if (outcome.result !== 'allowed') {
@@ -24595,14 +24602,16 @@ function forkWorkerPrepared(
       LARK_APP_SECRET: larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly }) ? botCfg.larkAppSecret : '',
     } as NodeJS.ProcessEnv,
   });
-  serveProtectedMcpSecrets(worker, protectedMcpProvisioning.secrets);
   spawnedWorker = worker;
+  opts.freshBootstrap?.attachWorker(worker);
+  serveProtectedMcpSecrets(worker, protectedMcpProvisioning.secrets);
   startupState = {
     ready: false, failureNotified: false,
     initTurnId: initAttributionTurnId,
     initDispatchAttempt,
     ownerOnlyActivationToken: opts.memoryNoticeAudience === 'owner-only'
       ? ds.session.queuedActivationToken : undefined,
+    freshBootstrap: opts.freshBootstrap,
     onPreReadyExit: opts.onPreReadyExit,
     onWorkerReady: opts.onWorkerReady,
     onRemoteBackendStartupExit: opts.onRemoteBackendStartupExit,
@@ -29167,6 +29176,8 @@ function setupWorkerHandlers(
 
       case 'prompt_ready': {
         if (ds.worker !== worker || ds.workerGeneration !== workerGeneration) break;
+        startupState.freshBootstrap?.nativeReady();
+        delete startupState.freshBootstrap;
         if (msg.settledTurn?.turnId) {
           settlePromptReadyAcceptedInputTurn(ds, msg.settledTurn, workerGeneration, msg.displacedTurns);
         }

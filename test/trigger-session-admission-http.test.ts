@@ -8,6 +8,8 @@ import { config } from '../src/config.js';
 import * as botRegistry from '../src/bot-registry.js';
 import * as workerBudget from '../src/core/worker-budget.js';
 import * as workerPool from '../src/core/worker-pool.js';
+import * as bootstrap from '../src/core/fresh-bootstrap-window.js';
+import * as botTurnGate from '../src/core/bot-turn-mutation-gate.js';
 import { setLarkAppId, startIpcServer, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
 import * as sessionStore from '../src/services/session-store.js';
 import * as asyncTriggerStore from '../src/services/async-trigger-store.js';
@@ -54,11 +56,11 @@ async function startFixture(cliId: 'claude-code' | 'codex' = 'claude-code') {
   setLarkAppId(app);
   handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true, coreOnlyPublicRoutes: true });
   const endpoint = `http://127.0.0.1:${handle.port}`;
-  const post = async (key?: string, sessionId?: string) => {
+  const post = async (key?: string, sessionId?: string, signal?: AbortSignal) => {
     const request = { source: { type: 'webhook' }, target: { kind: 'turn', botId: app, ...(sessionId ? { sessionId } : {}) }, instruction: 'Run the offline acceptance test',
       envelope: { format: 'text', sourceName: 'repro', trusted: false }, options: { asyncReturnSessionId: true,
         ...(key ? sessionId ? { turnIdempotencyKey: key } : { idempotencyKey: key } : {}) } };
-    const response = await fetch(endpoint + '/api/trigger', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(request) });
+    const response = await fetch(endpoint + '/api/trigger', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(request), signal });
     return { status: response.status, body: await response.json() };
   };
   const poll = async (sessionId: string, triggerId: string) => {
@@ -233,4 +235,159 @@ it('a sibling turn that wins a live worker during the marginal defer window does
   }, { timeout: 6000, interval: 300 });
   expect(asyncTriggerStore.lookup(sessionId, triggerA)?.result.status).toBe('failed');
   expect(sessionStore.getOwnedSession(sessionId)?.status).toBe('active');
+});
+
+it('keeps a settled-window waiter outside the durable lease until the exact idle owner settles', async () => {
+  const { post, registry } = await startFixture();
+  vi.spyOn(bootstrap, 'configuredFreshBootstrapLimit').mockReturnValue(1);
+  vi.spyOn(bootstrap, 'configuredFreshBootstrapRelease').mockReturnValue('first-turn-settled');
+  vi.spyOn(workerBudget, 'checkWorkerAdmission').mockReturnValue(memoryAvailable(8192));
+  const observedSignals: AbortSignal[] = [];
+  let readyFirstWorker: (() => void) | undefined;
+  const createWindow = bootstrap.createFreshBootstrapWindow;
+  vi.spyOn(bootstrap, 'createFreshBootstrapWindow').mockImplementation((limit, releaseAt) => {
+    const window = createWindow(limit, releaseAt);
+    return { reserve(signal, bytes, canUseCanonicalPath) {
+      observedSignals.push(signal);
+      const result = window.reserve(signal, bytes, canUseCanonicalPath);
+      if (!(result instanceof Promise) && result.kind === 'granted') readyFirstWorker ??= () => result.permit.nativeReady();
+      return result;
+    } };
+  });
+  const children = [fakeWorker(), fakeWorker()];
+  const spawn = vi.fn<() => ChildProcess>().mockReturnValueOnce(children[0]).mockReturnValueOnce(children[1]);
+  workerPool.__testOnly_setWorkerSpawner(spawn);
+  const lookup = vi.spyOn(idempotencyStore, 'lookup');
+  const nextAbort = new AbortController();
+  try {
+    const first = await post('held-bootstrap');
+    expect(first.status).toBe(200);
+    expect(spawn).toHaveBeenCalledTimes(1);
+    const abort = new AbortController();
+    const cancelled = post('aborted-before-bootstrap', undefined, abort.signal).catch(error => error);
+    await vi.waitFor(() => expect(lookup).toHaveBeenCalledWith(app, 'aborted-before-bootstrap'));
+    const replay = await post('held-bootstrap');
+    expect(replay.body).toMatchObject({ idempotent: true, triggerId: first.body.triggerId });
+    abort.abort();
+    expect((await cancelled).name).toBe('AbortError');
+    await vi.waitFor(() => expect(observedSignals[1]?.aborted).toBe(true));
+    expect(registry.size).toBe(1);
+    expect(idempotencyStore.lookup(app, 'aborted-before-bootstrap')).toBeUndefined();
+    const { triggerId, target: { sessionId } } = first.body;
+    const ds = workerPool.findActiveBySessionId(sessionId)!;
+    const inMemory = ds.asyncTriggerResults!.get(triggerId)!;
+    // Simulate the readiness callback after private IPC/session-contract admission.
+    expect(readyFirstWorker).toBeDefined();
+    readyFirstWorker!();
+    ds.lastScreenStatus = 'idle';
+    const nextPending = post('next-after-settlement', undefined, nextAbort.signal).catch(error => error);
+    await vi.waitFor(() => expect(lookup).toHaveBeenCalledWith(app, 'next-after-settlement'));
+
+    // A sibling's durable result and a premature cache update for the first
+    // turn cannot stand in for its exact durable result.
+    asyncTriggerStore.recordCompletedStrict(sessionId, 'sibling-turn', 'sibling', Date.now(), app);
+    inMemory.status = 'completed';
+    const readTerminal = asyncTriggerStore.lookupStrict;
+    let problem: 'unreadable' | 'wrong-owner' | undefined;
+    const lookupTerminal = vi.spyOn(asyncTriggerStore, 'lookupStrict').mockImplementation((session, trigger) => {
+      if (problem === 'unreadable') throw new Error('terminal unreadable');
+      const terminal = readTerminal(session, trigger);
+      return terminal && problem === 'wrong-owner' ? { ...terminal, ownerLarkAppId: 'other-app' } : terminal;
+    });
+    await vi.waitFor(() => expect(lookupTerminal).toHaveBeenCalledWith(sessionId, triggerId));
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(readTerminal(sessionId, triggerId)?.result.status).toBe('pending');
+
+    asyncTriggerStore.recordCompletedStrict(sessionId, triggerId, 'first result', Date.now(), app);
+    problem = 'unreadable';
+    lookupTerminal.mockClear();
+    await vi.waitFor(() => expect(lookupTerminal).toHaveBeenCalledWith(sessionId, triggerId));
+    expect(spawn).toHaveBeenCalledTimes(1);
+
+    problem = 'wrong-owner';
+    lookupTerminal.mockClear();
+    await vi.waitFor(() => expect(lookupTerminal).toHaveBeenCalledWith(sessionId, triggerId));
+    expect(spawn).toHaveBeenCalledTimes(1);
+
+    // An exact durable result cannot release while the observed idle belongs
+    // to a replacement child. Restore the original owner and let it settle.
+    ds.worker = children[1];
+    problem = undefined;
+    lookupTerminal.mockClear();
+    await new Promise(resolve => setTimeout(resolve, 220));
+    expect(lookupTerminal).not.toHaveBeenCalled();
+    expect(spawn).toHaveBeenCalledTimes(1);
+    ds.worker = children[0];
+    const next = await nextPending;
+    expect(next.status).toBe(200);
+    expect(spawn).toHaveBeenCalledTimes(2);
+  } finally {
+    nextAbort.abort();
+    for (const child of children) child.emit('close');
+  }
+});
+
+it('cannot dispatch with a replay-only bypass when the observed reservation is withdrawn', async () => {
+  const { post, registry } = await startFixture();
+  vi.spyOn(bootstrap, 'configuredFreshBootstrapLimit').mockReturnValue(1);
+  const spawn = vi.fn(() => fakeWorker());
+  workerPool.__testOnly_setWorkerSpawner(spawn);
+  vi.spyOn(idempotencyStore, 'lookup').mockReturnValueOnce({
+    ownerLarkAppId: app, sessionId: 'withdrawn-session', triggerId: 'withdrawn-turn',
+    requestHash: 'first-lookup-only', ownerBootId: workerPool.getDaemonBootId(),
+    revision: 1, state: 'reserved', createdAt: 0, updatedAt: 0,
+  });
+  const result = await post('withdrawn-reservation-key');
+  expect(result).toMatchObject({ status: 503, body: { ok: false, retryable: true } });
+  expect(result.body.triggerId).toBeUndefined();
+  expect(idempotencyStore.lookup(app, 'withdrawn-reservation-key')).toBeUndefined();
+  expect(registry.size).toBe(0);
+  expect(spawn).not.toHaveBeenCalled();
+});
+
+it('reclaims an aborted HTTP grant while the Bot mutation still owns admission', async () => {
+  const { post, registry } = await startFixture();
+  vi.spyOn(bootstrap, 'configuredFreshBootstrapLimit').mockReturnValue(1);
+  vi.spyOn(workerBudget, 'checkWorkerAdmission').mockReturnValue(memoryAvailable(8192));
+  const child = fakeWorker();
+  const spawn = vi.fn(() => child);
+  workerPool.__testOnly_setWorkerSpawner(spawn);
+
+  const admission = vi.spyOn(botTurnGate, 'withBotTurnAdmission');
+  const entered = Promise.withResolvers<void>();
+  const releaseMutation = Promise.withResolvers<void>();
+  const mutation = botTurnGate.withBotTurnMutation(app, async () => {
+    entered.resolve();
+    await releaseMutation.promise;
+  });
+  await entered.promise;
+  const abort = new AbortController();
+  const peerAbort = new AbortController();
+  const cancelled = post('abort-after-grant', undefined, abort.signal).catch(error => error);
+  let peer: ReturnType<typeof post> | undefined;
+  try {
+    await vi.waitFor(() => expect(admission).toHaveBeenCalledOnce());
+    abort.abort();
+    expect((await cancelled).name).toBe('AbortError');
+
+    peer = post('peer-after-abort', undefined, peerAbort.signal);
+    // The peer must acquire the bootstrap slot while the mutation is still
+    // holding both HTTP requests outside durable admission.
+    await vi.waitFor(() => expect(admission).toHaveBeenCalledTimes(2));
+    expect(idempotencyStore.lookup(app, 'abort-after-grant')).toBeUndefined();
+    expect(idempotencyStore.lookup(app, 'peer-after-abort')).toBeUndefined();
+    expect(registry.size).toBe(0);
+    expect(spawn).not.toHaveBeenCalled();
+
+    releaseMutation.resolve();
+    expect(await peer).toMatchObject({ status: 200, body: { action: 'queued' } });
+    expect(spawn).toHaveBeenCalledOnce();
+    expect(idempotencyStore.lookup(app, 'abort-after-grant')).toBeUndefined();
+  } finally {
+    releaseMutation.resolve();
+    peerAbort.abort();
+    await mutation;
+    await peer?.catch(() => undefined);
+    child.emit('close');
+  }
 });

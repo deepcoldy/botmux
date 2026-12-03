@@ -1,4 +1,5 @@
 import { modelRemovalObservation, shouldInterruptRemovedModel, type ModelRemovalTarget } from './model-removal-interrupt.js';
+import { configuredFreshBootstrapLimit } from './fresh-bootstrap-window.js';
 import { turnResultBinding, observeTurnResultDelivery } from './turn-result-session.js';
 import { recoveryOutcomeView } from './recovery-outcome.js';
 import { freezeBytedcliHostLayout } from './bytedcli-host-layout.js';
@@ -11101,14 +11102,23 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
         error: 'active session registry unavailable',
       });
     }
+    const bootstrapAbort = endpoint === 'ordinary' && configuredFreshBootstrapLimit() ? new AbortController() : undefined;
+    const onBootstrapClose = () => { if (!res.writableEnded) bootstrapAbort?.abort(); };
+    if (bootstrapAbort) {
+      res.once('close', onBootstrapClose);
+      if (req.aborted || res.destroyed) bootstrapAbort.abort();
+    }
     const result = await triggerSessionTurn(valid.request, {
       larkAppId: cachedLarkAppId, activeSessions,
+      ...(bootstrapAbort ? { freshBootstrapSignal: bootstrapAbort.signal } : {}),
       externalRequest: isExternallySubmittedTriggerSource(valid.request.source),
       verifiedUserWebhook: webhookUser,
       webhookCredentialProof: webhookUser && typeof req.headers[webhookCredentialProofHeader] === 'string'
         ? req.headers[webhookCredentialProofHeader] : undefined,
       resolveRunAs: (chatId: string, runAs: string) => resolveRunAs(cachedLarkAppId, chatId, runAs),
-    });
+    }).finally(() => { if (bootstrapAbort) res.off('close', onBootstrapClose); });
+    if (res.destroyed) return;
+    if (result.retryable && !result.triggerId) return jsonRes(res, 503, result);
     const status = result.ok
       ? 200
       // An idempotent retry that resolves to a durable `failed` async state is a
