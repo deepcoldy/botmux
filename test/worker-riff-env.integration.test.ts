@@ -173,7 +173,11 @@ describe('Riff worker session environment', () => {
     }
   }, 25_000);
 
-  it.each(['om_riff_env', 'ml:om_riff_env'])('forwards reply-card usage and frozen session policies into the remote sandbox (%s)', async rootMessageId => {
+  it.each([
+    { rootMessageId: 'om_riff_env', withTag: true },
+    { rootMessageId: 'ml:om_riff_env', withTag: true },
+    { rootMessageId: 'om_riff_env_no_tag', withTag: false },
+  ])('forwards reply-card usage and frozen session policies into the remote sandbox ($rootMessageId, tag=$withTag)', async ({ rootMessageId, withTag }) => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-riff-env-'));
     const sockets = new Set<Socket>();
     let child: ChildProcess | undefined;
@@ -327,15 +331,17 @@ describe('Riff worker session environment', () => {
           theme: 'minimal',
           layoutTags: { blocked: '请处理' },
         },
-        sessionTag: {
-          nonce: 'n-riff-env',
-          messageId: 'om_riff_card',
-          options: { options: [{ value: 'proj-a', text: 'Core service' }], toggles: [] },
-          selection: { path: ['proj-a', 'core'], toggles: {} },
-          seq: 1,
-          submittedSeq: 1,
-          sentAt: '2026-12-03T00:00:00.000Z',
-        },
+        ...(withTag ? {
+          sessionTag: {
+            nonce: 'n-riff-env',
+            messageId: 'om_riff_card',
+            options: { options: [{ value: 'proj-a', text: 'Core service' }], toggles: [] },
+            selection: { path: ['proj-a', 'core'], toggles: {} },
+            seq: 1,
+            submittedSeq: 1,
+            sentAt: '2026-12-03T00:00:00.000Z',
+          },
+        } : {}),
       };
       child.send(init);
 
@@ -358,8 +364,12 @@ describe('Riff worker session environment', () => {
       expect(request.config?.env?.__OWNER_OPEN_ID).toBe('ou_authenticated_owner');
       // The session attribution path is host-owned and re-frozen after the raw
       // riff env merge; the stale backendConfig.env '["stale-forged"]' must not
-      // reach the remote sandbox.
-      expect(request.config?.env?.BOTMUX_SESSION_TAG_PATH).toBe('["proj-a","core"]');
+      // reach the remote sandbox. Without a tag, the forged value must be removed.
+      if (withTag) {
+        expect(request.config?.env?.BOTMUX_SESSION_TAG_PATH).toBe('["proj-a","core"]');
+      } else {
+        expect(request.config?.env?.BOTMUX_SESSION_TAG_PATH).toBeUndefined();
+      }
       // The workflow kill-switch is host-resolved and re-frozen after the merge:
       // the host is explicitly forced ON (BOTMUX_WORKFLOW_ENABLED=true in the
       // worker env), so the stale backendConfig.env `false` must NOT survive
