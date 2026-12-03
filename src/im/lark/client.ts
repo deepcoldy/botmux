@@ -65,7 +65,7 @@ import {
 // larkGet lives in a dependency-free module so setup/owner-identity.ts (shared
 // by every onboarding / allowedUsers write path) can use the same no-body GET
 // without importing this whole client graph. Re-exported for existing callers.
-import { larkGet, larkRequestDeadline, type LarkRequestOptions } from './lark-get.js';
+import { larkGet, larkRequestDeadline, LarkCallTimeoutError, withLarkCallTimeout, type LarkRequestOptions } from './lark-get.js';
 export { larkGet, type LarkRequestOptions };
 
 // Cached lightweight Lark clients for all configured bots (for isInChat checks).
@@ -3739,24 +3739,6 @@ export type CurrentChatBotAppResolution =
       timeoutMs?: number;
     };
 
-class LarkCallTimeoutError extends Error {
-  constructor(label: string, readonly timeoutMs: number) {
-    super(`${label} timed out after ${timeoutMs}ms`);
-    this.name = 'LarkCallTimeoutError';
-  }
-}
-
-function promiseWithTimeout<T>(p: Promise<T>, timeoutMs: number, label: string): Promise<T> {
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return p;
-  let timer: NodeJS.Timeout | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new LarkCallTimeoutError(label, timeoutMs)), timeoutMs);
-  });
-  return Promise.race([p, timeout]).finally(() => {
-    if (timer) clearTimeout(timer);
-  });
-}
-
 async function listChatBotsViaMembersBots(
   larkAppId: string,
   chatId: string,
@@ -3764,7 +3746,7 @@ async function listChatBotsViaMembersBots(
 ): Promise<ChatBotListApiResult> {
   try {
     const c = getBotClient(larkAppId);
-    const res = await promiseWithTimeout(
+    const res = await withLarkCallTimeout(
       larkGet(c, `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}/members/bots`),
       timeoutMs,
       'list chat bot members',
@@ -3899,7 +3881,7 @@ export async function resolveCurrentChatBotOpenIdsByLarkAppIds(
   for (const appId of candidateAppIds) {
     const entry = configuredByAppId.get(appId)!;
     try {
-      const res = await promiseWithTimeout(
+      const res = await withLarkCallTimeout(
         larkGet(entry.client, `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}/members/is_in_chat`),
         timeoutMs,
         `is_in_chat for ${appId}`,
