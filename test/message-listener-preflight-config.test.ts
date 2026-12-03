@@ -8,7 +8,7 @@ import {
 } from '../src/services/message-listener-preflight-config.js';
 
 describe('listener screening settings', () => {
-  it.each([undefined, null, [], 'enabled', 1])('ignores non-object settings %j', value => {
+  it.each([[undefined], [null], [[]], ['enabled'], [1]])('ignores non-object settings %j', value => {
     expect(normalizeListenerPreflight(value)).toBeUndefined();
   });
 
