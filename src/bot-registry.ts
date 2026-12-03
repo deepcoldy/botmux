@@ -67,6 +67,7 @@ import type { PricingOverrides } from './services/model-pricing.js';
 import type { BudgetConfig } from './services/budget-tracker.js';
 import { normalizePricingOverrides } from './services/model-pricing.js';
 import { normalizeUsageProviderConfig, type UsageProviderConfig } from './services/usage-provider.js';
+import { normalizeSessionTagConfig, type SessionTagConfig } from './services/session-tag-config.js';
 import { normalizeCardFooterExtension, type CardFooterExtensionConfig } from './services/card-footer-extension.js';
 import { normalizeModelDisplayNames, type ModelDisplayNames } from './services/model-display-name.js';
 import { parseTriggerUserAuthConfig } from './services/trigger-user-auth.js';
@@ -161,8 +162,11 @@ import type {
 } from './types.js';
 import type { VcMeetingActivityType } from './vc-agent/types.js';
 import {
+  normalizeClaudeAdvisorButtonModel,
   normalizeHiddenStreamingCardButtons,
+  normalizeStreamingCardCommandButtons,
   type StreamingCardButtonId,
+  type StreamingCardCommandButton,
 } from './im/lark/streaming-card-buttons.js';
 
 /**
@@ -2424,6 +2428,16 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   hiddenStreamingCardButtons?: StreamingCardButtonId[];
   /** Fold low-frequency live-card controls. Default on; false restores the classic layout. */
   streamingCardFoldedLayout?: boolean;
+  /** Extra live-card buttons, each typing one fixed CLI slash command into the session. */
+  streamingCardCommandButtons?: StreamingCardCommandButton[];
+  /** Claude Code: a card effort pick reloads the idle session in place (conversation kept)
+   *  instead of waiting for the next restart. Default off. */
+  claudeEffortApplyNow?: boolean;
+  /** Claude Code: live-card Advisor button typing `/advisor <claudeAdvisorButtonModel>`,
+   *  plus a note once the CLI reports the result. Default off. */
+  claudeAdvisorButton?: boolean;
+  /** Model the Advisor button passes to `/advisor` (one alias or id). Default `opus`. */
+  claudeAdvisorButtonModel?: string;
   /**
    * Opt-in (default off): prefer the manual session title or the CLI's native
    * AI-summarized title (Antigravity, Claude Code, Codex) in streaming card
@@ -2712,6 +2726,9 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * persists so all of this bot's future sessions default to it. Default false.
    */
   worktreeMultiPicker?: boolean;
+  /** Optional attribution card. Explicit enabled=true is required; command
+   * paths are managed by bots.json/Dashboard, never by group config commands. */
+  sessionTag?: SessionTagConfig;
   /**
    * Per-bot DEFAULT session mode for regular Lark groups (overridable per-chat
    * via `/reply-mode` → `chatReplyModes`). Resolved by
@@ -5227,6 +5244,10 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       replyCardNativeCot: entry.replyCardNativeCot === true ? true : undefined,
       hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(entry.hiddenStreamingCardButtons),
       streamingCardFoldedLayout: entry.streamingCardFoldedLayout === false ? false : undefined,
+      streamingCardCommandButtons: normalizeStreamingCardCommandButtons(entry.streamingCardCommandButtons),
+      claudeEffortApplyNow: entry.claudeEffortApplyNow === true || undefined,
+      claudeAdvisorButton: entry.claudeAdvisorButton === true || undefined,
+      claudeAdvisorButtonModel: normalizeClaudeAdvisorButtonModel(entry.claudeAdvisorButtonModel),
       streamingCardAutoTitle: entry.streamingCardAutoTitle === true || undefined,
       pinStreamingCard: entry.pinStreamingCard === true || undefined,
       // Default ON: only an explicit false is meaningful/persisted (undefined = on).
@@ -5364,6 +5385,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       messageListeners: legacyMessageListeners,
       commandTriggers,
       worktreeMultiPicker: entry.worktreeMultiPicker === true || undefined,
+      sessionTag: normalizeSessionTagConfig(entry.sessionTag, entry.larkAppId),
       // Per-bot regular-group default mode. Default is 'chat-topic' (顶层平铺
       // 连续会话；群内原生话题各自独立会话), so only the NON-default modes
       // ('chat' | 'new-topic' | 'shared') are meaningful and persist; 'chat-topic'

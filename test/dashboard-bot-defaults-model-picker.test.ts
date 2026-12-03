@@ -152,6 +152,17 @@ describe('BotAgentSection Codex reasoning levels from the live catalogue', () =>
     };
   }
 
+  it('restores a catalogue-only effort when a model reset is undone before saving', async () => {
+    const view = await renderWithCatalog({ model: FUTURE, reasoningEffort: 'ultra' });
+    try {
+      await view.answer({ models: [FUTURE], source: 'live', reasoningEffortsByModel: { [FUTURE]: SIX } });
+      view.pickModel('');
+      expect(view.effort().value).toBe('');
+      view.pickModel(FUTURE);
+      expect(view.effort().value).toBe('ultra');
+    } finally { view.done(); }
+  });
+
   it('keeps a saved catalogue-only level while the catalogue loads, then offers it', async () => {
     const view = await renderWithCatalog({ model: FUTURE, reasoningEffort: 'max' });
     try {
@@ -271,15 +282,15 @@ describe('BotAgentSection 主模型选择器', () => {
     return JSON.parse(readFileSync(configPath, 'utf8'))[0];
   }
 
-  async function renderStored(): Promise<void> {
+  async function renderStored(extraBot: Record<string, unknown> = {}): Promise<void> {
     if (renderer) act(() => renderer!.unmount());
     const bot = loadBotConfigs()[0]!;
     await act(async () => {
       renderer = TestRenderer.create(React.createElement(BotAgentSection, {
-        bot: { ...bot, agentSelectionKey: bot.cliId } as BotDefaultsRow,
+        bot: { ...bot, agentSelectionKey: bot.cliId, ...extraBot } as BotDefaultsRow,
         sessionFallback: bot.cliId!,
         cliState: {
-          options: [{ id: 'codex', label: 'Codex', modelChoices: ['static-model'] }],
+          options: [{ id: bot.cliId!, label: bot.cliId!, modelChoices: ['static-model'] }],
           ttadkModelDefault: '',
           ttadkModelSuggestions: [],
         },
@@ -292,12 +303,20 @@ describe('BotAgentSection 主模型选择器', () => {
     return renderer!.root.findByProps({ id: 'bd-menu-agentModel' });
   }
 
-  it('固定过模型的 Bot 能从下拉顶部选回「跟随 CLI 默认」，保存清掉 model，重新加载仍显示跟随默认', async () => {
+  it.each([
+    { cliId: 'codex', serviceTier: 'priority', effort: 'high', savedTier: undefined, savedEffort: 'high' },
+    { cliId: 'codex-app', serviceTier: 'ultrafast', effort: 'high', savedTier: undefined, savedEffort: 'high' },
+    { cliId: 'codex', serviceTier: 'default', effort: 'high', savedTier: 'default', savedEffort: 'high' },
+    { cliId: 'traex', serviceTier: undefined, effort: 'xhigh', savedTier: undefined, savedEffort: undefined },
+    { cliId: 'traex', serviceTier: undefined, effort: 'high', savedTier: undefined, savedEffort: 'high' },
+  ])('$cliId 重选「跟随 CLI 默认」并保存，仅清除模型专属设置 ($serviceTier / $effort)', async ({
+    cliId, serviceTier, effort, savedTier, savedEffort,
+  }) => {
     dir = mkdtempSync(join(tmpdir(), 'dashboard-model-default-'));
     configPath = join(dir, 'bots.json');
     vi.stubEnv('BOTS_CONFIG', configPath);
     writeFileSync(configPath, JSON.stringify([
-      { larkAppId: appId, larkAppSecret: 'fixture', cliId: 'codex', model: PINNED_MODEL },
+      { larkAppId: appId, larkAppSecret: 'fixture', cliId, model: PINNED_MODEL, serviceTier, reasoningEffort: effort },
     ]));
     loadBotConfigs().forEach(registerBot);
     setLarkAppId(appId);
@@ -328,6 +347,7 @@ describe('BotAgentSection 主模型选择器', () => {
     expect(pinnedMenu.props.options[0]).toEqual({ value: '', label: FOLLOW_CLI_DEFAULT });
     expect(pinnedMenu.props.options.map((option: MenuOption) => option.value).slice(1, 3)).toEqual(LIVE_MODELS);
 
+    expect(loadBotConfigs()[0]!.reasoningEffort).toBe(effort);
     act(() => pinnedMenu.props.onChange(''));
     expect(modelMenu().props.label).toBe(FOLLOW_CLI_DEFAULT);
 
@@ -337,13 +357,124 @@ describe('BotAgentSection 主模型选择器', () => {
       expect(await completed).toMatchObject({ status: 200, body: { ok: true } });
     });
     expect(agentSaveBodies).toHaveLength(1);
-    expect(agentSaveBodies[0]).toMatchObject({ cliId: 'codex', model: '' });
+    expect(agentSaveBodies[0]).toMatchObject({ cliId, model: '' });
     expect(stored()).not.toHaveProperty('model');
+    expect(stored().serviceTier).toBe(savedTier);
+    expect(stored().reasoningEffort).toBe(savedEffort);
     expect(loadBotConfigs()[0]!.model).toBeUndefined();
 
     await renderStored();
     expect(renderer!.root.findByType(ModelPickerField).props.value).toBe('');
     expect(modelMenu().props.label).toBe(FOLLOW_CLI_DEFAULT);
+  });
+
+  it('custom launcher 原本跟随 CLI 默认时，无编辑保存保留思考强度', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'dashboard-model-default-'));
+    configPath = join(dir, 'bots.json');
+    const launcher = join(dir, 'codex-launcher');
+    writeFileSync(launcher, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    vi.stubEnv('BOTS_CONFIG', configPath);
+    writeFileSync(configPath, JSON.stringify([
+      {
+        larkAppId: appId,
+        larkAppSecret: 'fixture',
+        cliId: 'codex',
+        wrapperCli: JSON.stringify(launcher),
+        model: '',
+        reasoningEffort: 'high',
+      },
+    ]));
+    loadBotConfigs().forEach(registerBot);
+    setLarkAppId(appId);
+    server = await startIpcServer({ host: '127.0.0.1', port: 0 });
+    const base = `http://127.0.0.1:${server.port}`;
+    let finishSave: ((result: { status: number; body: unknown }) => void) | undefined;
+    vi.stubGlobal('fetch', (async (url, init) => {
+      const path = String(url);
+      if (path === `/api/bots/${appId}/agent` && init?.method === 'PUT') {
+        agentSaveBodies.push(JSON.parse(String(init.body)));
+        const response = await originalFetch(`${base}/api/bot-agent`, init);
+        finishSave?.({ status: response.status, body: await response.clone().json() });
+        return response;
+      }
+      if (path.startsWith('/api/cli-options/models?')) {
+        return new Response(JSON.stringify({ models: [], source: 'live', capabilityStatus: 'confirmed' }));
+      }
+      if (path.startsWith('/api/cli-options/availability?')) {
+        return new Response(JSON.stringify({ status: 'unknown' }));
+      }
+      throw new Error(`Unexpected request: ${path}`);
+    }) as typeof fetch);
+    await renderStored({ localLauncherConfigSupported: true });
+
+    const displayedEffort = renderer!.root.findByProps({ dataInput: 'agentReasoningEffort' }).props.value;
+    const completed = new Promise<{ status: number; body: unknown }>(resolve => { finishSave = resolve; });
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-action': 'save-agent' }).props.onClick();
+      expect(await completed).toMatchObject({ status: 200, body: { ok: true } });
+    });
+    expect(agentSaveBodies).toHaveLength(1);
+    expect({
+      displayedEffort,
+      requestedEffort: agentSaveBodies[0]!.reasoningEffort,
+      storedEffort: stored().reasoningEffort,
+    }).toEqual({ displayedEffort: 'high', requestedEffort: 'high', storedEffort: 'high' });
+  });
+
+  it('默认模型经固定模型往返后，保存清除本次新增的模型专属强度', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'dashboard-model-default-'));
+    configPath = join(dir, 'bots.json');
+    vi.stubEnv('BOTS_CONFIG', configPath);
+    writeFileSync(configPath, JSON.stringify([
+      { larkAppId: appId, larkAppSecret: 'fixture', cliId: 'codex', model: '', reasoningEffort: 'high' },
+    ]));
+    loadBotConfigs().forEach(registerBot);
+    setLarkAppId(appId);
+    server = await startIpcServer({ host: '127.0.0.1', port: 0 });
+    const base = `http://127.0.0.1:${server.port}`;
+    let finishSave: ((result: { status: number; body: unknown }) => void) | undefined;
+    vi.stubGlobal('fetch', (async (url, init) => {
+      const path = String(url);
+      if (path === `/api/bots/${appId}/agent` && init?.method === 'PUT') {
+        agentSaveBodies.push(JSON.parse(String(init.body)));
+        const response = await originalFetch(`${base}/api/bot-agent`, init);
+        finishSave?.({ status: response.status, body: await response.clone().json() });
+        return response;
+      }
+      if (path.startsWith('/api/cli-options/models?')) {
+        return new Response(JSON.stringify({
+          models: LIVE_MODELS,
+          source: 'live',
+          reasoningEffortsByModel: { [PINNED_MODEL]: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] },
+        }));
+      }
+      if (path.startsWith('/api/cli-options/availability?')) {
+        return new Response(JSON.stringify({ status: 'unknown' }));
+      }
+      throw new Error(`Unexpected request: ${path}`);
+    }) as typeof fetch);
+    await renderStored();
+
+    const effortField = () => renderer!.root.findByProps({ dataInput: 'agentReasoningEffort' });
+    act(() => modelMenu().props.onChange(PINNED_MODEL));
+    act(() => effortField().props.onChange('ultra'));
+    expect(effortField().props.value).toBe('ultra');
+    act(() => modelMenu().props.onChange(''));
+    const displayedEffort = effortField().props.value;
+
+    const completed = new Promise<{ status: number; body: unknown }>(resolve => { finishSave = resolve; });
+    let saveStatus = 0;
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-action': 'save-agent' }).props.onClick();
+      saveStatus = (await completed).status;
+    });
+    expect(agentSaveBodies).toHaveLength(1);
+    expect({
+      displayedEffort,
+      requestedEffort: agentSaveBodies[0]!.reasoningEffort,
+      saveStatus,
+      storedEffort: stored().reasoningEffort,
+    }).toEqual({ displayedEffort: '', requestedEffort: '', saveStatus: 200, storedEffort: undefined });
   });
 });
 

@@ -502,6 +502,7 @@ export function chatTaskSummaryText(states: readonly ChatTaskState[], tr: Transl
 export const BOARD_EVENT_KIND_KEYS: Readonly<Record<BoardEvent['kind'], string>> = {
   create: 'decisionBoard.eventCreate',
   note: 'decisionBoard.eventNote',
+  receipt: 'decisionBoard.eventReceipt',
   state: 'decisionBoard.eventState',
   edit: 'decisionBoard.eventEdit',
   decision: 'decisionBoard.eventDecision',

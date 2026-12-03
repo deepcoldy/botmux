@@ -31,6 +31,7 @@ import { minimaxCompactQueueSuppressesPromptReady } from '../src/core/inject-que
 import { buildDispatchKickoffDelivery } from '../src/core/dispatch.js';
 
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
+import { loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
 import { drainTraexRollout } from '../src/services/traex-transcript.js';
 import { isStructuredBridgeLifecycleBlockingCli } from '../src/services/structured-bridge-clis.js';
 import { isCodexAppCliId } from '../src/adapters/cli/types.js';
@@ -163,6 +164,8 @@ function deliverPassthrough(h: ReturnType<typeof harness>, messageId: string, tu
     invalidateIdleAutoCompactRetryForTurn: () => ({ changed: false }),
     sendWorkerSessionInput: () => true, trustedSessionController: () => undefined,
     mojoLivePatchForSession: () => undefined, beginNewTurn: () => {}, markPassthroughActivity: () => {},
+    // The accepted passthrough fences its raw input (card command queue).
+    rawInputFenceFor: loadWorkerPoolFunction('rawInputFenceFor', {}),
     logger: { info: vi.fn(), warn: vi.fn() },
   });
   expect(deliver(h.ds, '/compact', '/compact', 'om_root', 'cli_source', {
