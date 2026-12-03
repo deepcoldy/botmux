@@ -381,11 +381,12 @@ async function settleSubmit(job: SubmitJob, outcome: 'ok' | 'failed' | 'supersed
   const session = job.env.resolve(job.sessionId);
   const state = session?.sessionTag;
   if (!session || !state || state.seq < job.seq) return;
-  const cardGenerationChanged = state.nonce !== job.nonce;
-  // A resend rotates only the visible card. A successful provider response still
-  // proves delivery of this seq, so record it; never mark an old failure onto a
-  // replacement card and never PATCH its old message id.
-  if (cardGenerationChanged && outcome !== 'ok') return;
+  // nonce rotates only when /tag resend posts a replacement card for the SAME
+  // seq and selection. The settlement below always patches the CURRENT message
+  // id and renders the CURRENT nonce, so a job enqueued under the old card may
+  // still update the replacement card's sync line. What must suppress the patch
+  // is a newer change (state.seq > job.seq): that job's own lane settlement
+  // renders the latest card.
   const next: SessionTagState = { ...state };
   if (outcome === 'ok') {
     next.submittedSeq = Math.max(state.submittedSeq ?? 0, job.seq);
@@ -400,7 +401,7 @@ async function settleSubmit(job: SubmitJob, outcome: 'ok' | 'failed' | 'supersed
   } catch (err) {
     logger.warn(`${tag} persist after submit failed: ${err instanceof Error ? err.message : String(err)}`);
   }
-  if (cardGenerationChanged || next.seq !== job.seq || !next.messageId || !session.larkAppId) return;
+  if (next.seq !== job.seq || !next.messageId || !session.larkAppId) return;
   try {
     await job.env.patchCard(session.larkAppId, next.messageId, cardFor(session, next, localeForBot(session.larkAppId)));
   } catch (err) {
@@ -766,6 +767,8 @@ export interface SessionTagActionInput {
   value: Record<string, unknown> | undefined;
   option: unknown;
   operatorOpenId: string | undefined;
+  /** Platform event operator union_id, forwarded to canOperate for the team/roster trust legs. */
+  operatorUnionId?: string;
   larkAppId: string | undefined;
   cardMessageId: string | undefined;
 }
@@ -773,7 +776,7 @@ export interface SessionTagActionInput {
 export interface SessionTagActionDeps {
   /** daemon 的 activeSessions：优先用活会话上的 session 对象，避免旧对象整行回写。 */
   activeSessions: ReadonlyMap<string, { session: Session }>;
-  canOperate: (larkAppId: string, chatId: string | undefined, openId: string | undefined) => boolean;
+  canOperate: (larkAppId: string, chatId: string | undefined, openId: string | undefined, unionId?: string) => boolean;
   getStoredSession?: (sessionId: string) => Session | undefined;
   getConfig?: (larkAppId: string) => SessionTagConfig | undefined;
   persist?: (session: Session) => void;
@@ -799,7 +802,7 @@ function findSession(deps: SessionTagActionDeps, sessionId: string): Session | u
  * 连点不会互相覆盖。
  */
 export function handleSessionTagCardAction(input: SessionTagActionInput, deps: SessionTagActionDeps): any {
-  const { value, operatorOpenId, larkAppId } = input;
+  const { value, operatorOpenId, operatorUnionId, larkAppId } = input;
   const locale = localeForBot(larkAppId);
   const action = typeof value?.action === 'string' ? value.action : '';
   const sessionId = typeof value?.session_id === 'string' ? value.session_id : '';
@@ -823,7 +826,7 @@ export function handleSessionTagCardAction(input: SessionTagActionInput, deps: S
   }
 
   const isOwner = !!operatorOpenId && operatorOpenId === session.ownerOpenId;
-  if (!isOwner && !deps.canOperate(larkAppId, session.chatId, operatorOpenId)) {
+  if (!isOwner && !deps.canOperate(larkAppId, session.chatId, operatorOpenId, operatorUnionId)) {
     logger.info(`[session-tag] ${action} blocked for ${operatorOpenId ?? '?'} (chat=${session.chatId})`);
     return toast('error', 'card.session_tag.toast_no_perm', locale);
   }

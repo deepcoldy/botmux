@@ -349,12 +349,34 @@ describe('handleSessionTagCardAction', () => {
   it('only the session owner or an operator may change it', () => {
     const denied = click({ action: SESSION_TAG_PICK_ACTION }, { option: 'recA', operator: 'ou_stranger' });
     expect(denied.toast.type).toBe('error');
-    expect(canOperate).toHaveBeenCalledWith('app_1', 'oc_chat', 'ou_stranger');
+    expect(canOperate).toHaveBeenCalledWith('app_1', 'oc_chat', 'ou_stranger', undefined);
     expect(run).not.toHaveBeenCalled();
 
     canOperate.mockReturnValue(true);
     click({ action: SESSION_TAG_PICK_ACTION }, { option: 'recA', operator: 'ou_admin' });
     expect(lastSubmit().selection.path).toEqual(['recA']);
+  });
+
+  it('forwards the platform operator union_id to canOperate for the team/roster trust leg', () => {
+    const unionCanOperate = vi.fn(() => false);
+    const res = handleSessionTagCardAction({
+      value: { session_id: session.sessionId, nonce: 'n1', action: SESSION_TAG_PICK_ACTION },
+      option: 'recA',
+      operatorOpenId: 'ou_stranger',
+      operatorUnionId: 'on_union_xyz',
+      larkAppId: 'app_1',
+      cardMessageId: 'om_card',
+    }, {
+      activeSessions: new Map([['k', { session }]]),
+      canOperate: unionCanOperate,
+      getConfig: () => cfg,
+      persist,
+      run,
+      submitEnv: { sleep: async () => {}, patchCard: async () => {} },
+    });
+    expect(unionCanOperate).toHaveBeenCalledWith('app_1', 'oc_chat', 'ou_stranger', 'on_union_xyz');
+    expect(res.toast.type).toBe('error');
+    expect(run).not.toHaveBeenCalled();
   });
 });
 
@@ -1237,6 +1259,71 @@ describe('sessionTag adversarial timing regressions', () => {
     pending.resolve({ ok: true });
     await tick();
     expect(session.sessionTag).toMatchObject({ seq: 1, submittedSeq: 1, messageId: 'om_new' });
+  });
+
+  // R1 回归：resend 轮换 nonce 时旧代际提交仍在途；它结算成功后必须把「已同步」
+  // 刷到替换卡（当前 messageId），否则新卡会永久停在「同步中」。
+  it('patches the replacement card to the terminal sync state when the old-generation submit settles after resend', async () => {
+    const session = baseSession({ sessionTag: stateFor() });
+    const pending = deferred<{ ok: boolean }>();
+    const run = vi.fn(() => pending.promise);
+    const patchCard = vi.fn(async () => {});
+    const persist = vi.fn();
+    click(session, 'recA', { run, persist, submitEnv: { sleep: async () => {}, patchCard } });
+    await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
+    const oldNonce = session.sessionTag!.nonce;
+
+    const ds = { session, scope: 'thread' as const, chatId: 'oc_chat', larkAppId: 'app_1' } as SessionTagSpawnTarget;
+    const resent = await resendSessionTagCard(ds, { sessionReply: async () => 'om_new' }, {
+      persist, submitEnv: { patchCard },
+    });
+    expect(resent.ok).toBe(true);
+    expect(session.sessionTag!.nonce).not.toBe(oldNonce);
+
+    pending.resolve({ ok: true });
+    await tick();
+
+    const newCardPatches = patchCard.mock.calls
+      .filter(call => call[1] === 'om_new')
+      .map(call => String(call[2]));
+    expect(newCardPatches.length).toBeGreaterThanOrEqual(2);
+    expect(newCardPatches.at(-1)).toContain('已同步');
+    expect(session.sessionTag).toMatchObject({ seq: 1, submittedSeq: 1, messageId: 'om_new' });
+  });
+
+  it('records a failed old-generation submit onto the replacement card after resend', async () => {
+    const session = baseSession({ sessionTag: stateFor() });
+    const pending = deferred<{ ok: boolean }>();
+    const run = vi.fn(() => pending.promise);
+    const patchCard = vi.fn(async () => {});
+    const persist = vi.fn();
+    click(session, 'recA', {
+      run, persist,
+      submitEnv: { sleep: async () => {}, patchCard },
+    });
+    await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
+    const oldNonce = session.sessionTag!.nonce;
+
+    // 旧代际提交仍在途时 /tag resend：轮换卡片，seq 与选择不变。
+    const ds = { session, scope: 'thread' as const, chatId: 'oc_chat', larkAppId: 'app_1' } as SessionTagSpawnTarget;
+    const resent = await resendSessionTagCard(ds, { sessionReply: async () => 'om_new2' }, {
+      persist, submitEnv: { patchCard },
+    });
+    expect(resent.ok).toBe(true);
+    expect(session.sessionTag!.nonce).not.toBe(oldNonce);
+    expect(session.sessionTag!.failedSeq).toBeUndefined();
+
+    // 旧代际提交在 resend 之后才重试用尽：失败终态必须刷到替换卡。
+    pending.resolve({ ok: false });
+    await tick();
+
+    expect(run).toHaveBeenCalledTimes(SESSION_TAG_SUBMIT_ATTEMPTS);
+    const newCardPatches = patchCard.mock.calls
+      .filter(call => call[1] === 'om_new2')
+      .map(call => String(call[2]));
+    expect(newCardPatches.length).toBeGreaterThanOrEqual(2);
+    expect(newCardPatches.at(-1)).toContain('同步失败');
+    expect(session.sessionTag).toMatchObject({ seq: 1, failedSeq: 1, messageId: 'om_new2' });
   });
 
   it('does not call the provider when the durable selection write fails', () => {

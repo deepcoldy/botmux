@@ -2418,7 +2418,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
   // The session-tag handler validates nonce, card id, and owner/operator rights.
   if (typeof value?.action === 'string' && SESSION_TAG_ACTIONS.has(value.action)) {
     return handleSessionTagCardAction(
-      { value, option: action?.option, operatorOpenId, larkAppId, cardMessageId },
+      { value, option: action?.option, operatorOpenId, operatorUnionId: data?.operator?.union_id, larkAppId, cardMessageId },
       { activeSessions, canOperate },
     );
   }
