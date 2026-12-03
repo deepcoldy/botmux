@@ -26,7 +26,10 @@ function record(label: string, value: unknown) { if (evidence) appendFileSync(jo
 async function receiver(command: string, extra: object = {}) {
   const id = ++seq;
   return await new Promise<any>((resolve, reject) => {
-    const timer = setTimeout(() => { cleanup(); reject(new Error(`NOT_RED receiver fixture timeout ${command}: ${childStderr}`)); }, 12000);
+    // Under a full CI shard, a real receiver can take >12s to finish its first
+    // SQLite/IPC operation or to exit. Keep command waits bounded but leave room
+    // for that measured scheduling delay; child-exit cleanup still always runs.
+    const timer = setTimeout(() => { cleanup(); reject(new Error(`NOT_RED receiver fixture timeout ${command}: ${childStderr}`)); }, 30000);
     const onMessage = (event: any) => { if (event.id !== id) return; cleanup(); event.error ? reject(new Error(`NOT_RED fixture command ${command}: ${event.error}`)) : resolve(event.value); };
     const onExit = (code: number | null) => { cleanup(); reject(new Error(`NOT_RED fixture exited ${code}: ${childStderr}`)); };
     const cleanup = () => { clearTimeout(timer); child?.off('message', onMessage); child?.off('exit', onExit); };
