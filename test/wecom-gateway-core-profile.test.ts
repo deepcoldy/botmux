@@ -165,9 +165,14 @@ describe('a running gateway and its managed core', () => {
       body: { msgid: id, chattype: 'single', from: { userid: userId }, msgtype: 'text', text: { content: 'task' } },
     });
 
-    // Taken: a new task records the model the core now runs.
-    writeFileSync(file, configWith('model-b'));
-    await vi.waitFor(() => expect(pushedModels()).toContain('model-b'), { timeout: 30_000, interval: 50 });
+    // The request log only proves delivery. Wait for the gateway to receive
+    // the acknowledgement and publish the effective config for this save.
+    const accepted = configWith('model-b');
+    writeFileSync(file, accepted);
+    await vi.waitFor(() => expect(readWecomRuntime(botId)?.coreProfile).toEqual({
+      configHash: wecomFleetConfigHash(accepted), outcome: 'applied',
+    }), { timeout: 30_000, interval: 50 });
+    expect(pushedModels()).toContain('model-b');
     message('m1', 'alice');
     await vi.waitFor(() => expect(taskModel('alice')).toBe('model-b'), { timeout: 30_000, interval: 50 });
 

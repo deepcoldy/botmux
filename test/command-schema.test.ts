@@ -20,6 +20,7 @@ import {
   MULTILINE_COMMANDS,
   ROUTE_SPECIAL_COMMANDS,
   SESSIONLESS_DAEMON_COMMANDS,
+  commandCliIdMatches,
   commandSpec,
 } from '../src/core/command-schema.js';
 import { PASSTHROUGH_COMMANDS } from '../src/core/passthrough-commands.js';
@@ -66,8 +67,11 @@ describe('command schema ↔ 冻结的 legacy 集合', () => {
     for (const n of all) expect(n).toMatch(/^\/[a-z][a-z0-9-]*$/);
     expect(commandSpec('/G')?.name).toBe('/group');
   });
-  it('/effort 为 Codex CLI 与 App 注册，不遮蔽其它 CLI 的透传', () => {
-    expect(commandSpec('/effort')).toMatchObject({ cliId: ['codex-app', 'codex'], sessionPolicy: 'existingOnly' });
+  it('/effort 为 Codex CLI/App 与 AtomCode 注册，不遮蔽其它 CLI 的透传', () => {
+    expect(commandSpec('/effort')).toMatchObject({ cliId: ['codex-app', 'codex', 'atomcode'], sessionPolicy: 'existingOnly' });
+    expect(commandCliIdMatches(commandSpec('/effort')!.cliId!, 'atomcode')).toBe(true);
+    expect(commandCliIdMatches(commandSpec('/effort')!.cliId!, 'codex')).toBe(true);
+    expect(commandCliIdMatches(commandSpec('/effort')!.cliId!, 'claude-code')).toBe(false);
     expect(DAEMON_COMMANDS.has('/effort')).toBe(false);
     expect(EXISTING_SESSION_ONLY_DAEMON_COMMANDS.has('/effort')).toBe(false);
     expect(PASSTHROUGH_COMMANDS.has('/effort')).toBe(true);

@@ -3,14 +3,12 @@ import { chmodSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createServer, type Server as NetServer, type Socket } from 'node:net';
 import type { Duplex } from 'node:stream';
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import {
-  PluginMcpGateway,
-  type GatewayLinkRefRegistrationHandler,
-  type GatewayTrustedResultDeliveryHandler,
-  type GatewayTrustedResultStatusHandler,
-  type GatewayTrustedTurnIdentityProvider,
-  type GatewayReadOnlyPolicy,
+import type {
+  GatewayLinkRefRegistrationHandler,
+  GatewayTrustedResultDeliveryHandler,
+  GatewayTrustedResultStatusHandler,
+  GatewayTrustedTurnIdentityProvider,
+  GatewayReadOnlyPolicy,
 } from './gateway.js';
 import { acceptMcpGatewayHandshake, mcpGatewayAuthTokenPath } from './socket-auth.js';
 import { ensurePrivateGatewayDir, sessionMcpGatewaySocketDir } from './socket-dir.js';
@@ -77,6 +75,12 @@ export async function startSessionMcpGatewayHost(opts: {
   readOnly?: GatewayReadOnlyPolicy;
   onError?: (error: Error) => void;
 }): Promise<SessionMcpGatewayHost> {
+  // Workers also import this module for socket paths. Load the SDK only
+  // when a session starts a gateway, before changing socket or token files.
+  const [{ StdioServerTransport }, { PluginMcpGateway }] = await Promise.all([
+    import('@modelcontextprotocol/sdk/server/stdio.js'),
+    import('./gateway.js'),
+  ]);
   const resultEgressPolicy = snapshotResultEgressPolicy(opts.resultEgressPolicy);
   const socketDir = sessionMcpGatewaySocketDir(opts.sessionId, opts.dataDir);
   const socketPath = join(socketDir, 'g.sock');

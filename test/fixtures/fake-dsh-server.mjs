@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 /**
  * Fake dsh SDK JSON-RPC server for dsh-runner tests.
  *
@@ -29,6 +30,7 @@ import { appendFileSync } from 'node:fs';
  *   model-not-ready - the first two initialize calls fail with "has no configured
  *                     model" (a plugin provider still registering its models)
  *   initialize-error - every initialize fails with an unrelated JSON-RPC error
+ *   initialize-timeout-once - the first process drops initialize, the next responds
  *   error           - session/prompt fails with a JSON-RPC error
  *   turn-error      - prompt accepted, but the turn ends with an LLM error
  *                     (like the real 401 path): no assistant/message, a
@@ -41,12 +43,17 @@ import { appendFileSync } from 'node:fs';
  */
 
 const scenario = process.env.FAKE_DSH_SCENARIO ?? 'happy';
-const finalText = process.env.FAKE_DSH_FINAL_TEXT ?? '你好，我是 dsh。';
+let finalText = process.env.FAKE_DSH_FINAL_TEXT ?? '你好，我是 dsh。';
 const logPath = process.env.FAKE_DSH_LOG;
 
 if (process.argv[2] === 'plugin') {
+  if (logPath) appendFileSync(logPath, JSON.stringify({ plugin: process.argv.slice(2) }) + '\n');
   process.exit(0);
 }
+const storeDir = process.env.FAKE_DSH_STORE;
+const nativeFile = id => join(storeDir, encodeURIComponent(id) + '.json');
+let restored = false;
+let activeCwd = process.cwd();
 const expectedEnv = process.env.FAKE_DSH_EXPECT_ENV_JSON
   ? JSON.parse(process.env.FAKE_DSH_EXPECT_ENV_JSON)
   : {};
@@ -90,6 +97,7 @@ if (logPath) appendFileSync(logPath, JSON.stringify(launch) + '\n');
 let inputBuffer = '';
 let promptCount = 0;
 let initializeCount = 0;
+let lastPrompt;
 
 function send(obj) {
   process.stdout.write(JSON.stringify(obj) + '\n');
@@ -323,6 +331,14 @@ function handleLine(line) {
   if (msg.method === 'initialize') {
     if (logPath) appendFileSync(logPath, JSON.stringify({ initialize: msg.params }) + '\n');
     initializeCount++;
+    if (scenario === 'initialize-timeout-once') {
+      const attempt = join(storeDir, '.first-initialize');
+      mkdirSync(storeDir, { recursive: true });
+      if (!existsSync(attempt)) {
+        writeFileSync(attempt, '');
+        return;
+      }
+    }
     if (scenario === 'model-not-ready' && initializeCount <= 2) {
       send({
         jsonrpc: '2.0',
@@ -346,7 +362,57 @@ function handleLine(line) {
     });
     return;
   }
+  if (msg.method === 'session/resume') {
+    if (logPath) appendFileSync(logPath, JSON.stringify({ resume: msg.params }) + '\n');
+    if (process.env.FAKE_DSH_RESUME_ERROR) {
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: process.env.FAKE_DSH_RESUME_ERROR } });
+      return;
+    }
+    try {
+      const stored = JSON.parse(readFileSync(nativeFile(msg.params.sessionId), 'utf8'));
+      finalText = stored.memory;
+      activeCwd = stored.cwd;
+      restored = true;
+      const reply = () => {
+        send({ jsonrpc: '2.0', id: msg.id, result: {} });
+        // Old output must never be forwarded as the next turn's answer.
+        sessionEvent(msg.params.sessionId, { type: 'assistant/message', data: {
+          message: { content: [{ type: 'text', text: 'STALE RESUME OUTPUT' }] },
+        } });
+        notify('session.status', { sessionId: msg.params.sessionId, status: 'idle' });
+      };
+      const delay = Number(process.env.FAKE_DSH_RESUME_DELAY_MS ?? 0);
+      if (delay) setTimeout(reply, delay); else reply();
+    } catch (err) {
+      const error = err?.code === 'ENOENT'
+        ? { code: -32603, message: `session ${JSON.stringify(msg.params.sessionId)} not found` }
+        : { code: -32000, message: String(err) };
+      send({ jsonrpc: '2.0', id: msg.id, error });
+    }
+    return;
+  }
+  if (msg.method === 'session/working-directory/get') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { cwd: activeCwd } });
+    return;
+  }
+  if (msg.method === 'session/working-directory/set') {
+    if (logPath) appendFileSync(logPath, JSON.stringify({ setCwd: msg.params }) + '\n');
+    if (process.env.FAKE_DSH_CWD_ERROR) {
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: process.env.FAKE_DSH_CWD_ERROR } });
+    } else if (process.env.FAKE_DSH_CWD_BAD_RESULT) {
+      // The SDK reports a cwd that does not exist on disk: post-set
+      // canonicalization must fail closed instead of accepting the sync.
+      send({ jsonrpc: '2.0', id: msg.id, result: { cwd: `/tmp/dsh-cwd-bad-result-${process.pid}-${Date.now()}` } });
+    } else {
+      activeCwd = msg.params.path;
+      const file = nativeFile(msg.params.sessionId);
+      writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), cwd: activeCwd }));
+      send({ jsonrpc: '2.0', id: msg.id, result: { cwd: activeCwd } });
+    }
+    return;
+  }
   if (msg.method === 'session/prompt') {
+    lastPrompt = msg;
     if (logPath) appendFileSync(logPath, JSON.stringify({ prompt: msg.params }) + '\n');
     if (scenario === 'bad-prompt-ack' && promptCount === 0) {
       promptCount++;
@@ -365,6 +431,16 @@ function handleLine(line) {
     promptCount++;
     const messageId = `msg-${msg.id}`;
     const sessionId = msg.params?.sessionId ?? 'unknown';
+    if (storeDir && !restored) {
+      mkdirSync(storeDir, { recursive: true });
+      if (existsSync(nativeFile(sessionId))) {
+        send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'Native session already exists; resume required' } });
+        return;
+      }
+      writeFileSync(nativeFile(sessionId), JSON.stringify({ memory: msg.params.contentBlocks[0].text, cwd: activeCwd }));
+      restored = true;
+      if (scenario === 'durable-before-ack') return;
+    }
     if (scenario === 'early-receipt') {
       // Notifications BEFORE the JSON-RPC response (real async ordering:
       // the real server emits the spliced receipt before returning the ACK).
@@ -385,8 +461,15 @@ function handleLine(line) {
     return;
   }
   if (msg.method === 'shutdown') {
-    send({ jsonrpc: '2.0', id: msg.id, result: {} });
-    setTimeout(() => process.exit(0), 50);
+    if (lastPrompt && process.env.FAKE_DSH_SHUTDOWN_COMPLETES_TURN === '1') {
+      runHappyTurn(lastPrompt.params.sessionId, `msg-${lastPrompt.id}`);
+    }
+    const finish = () => {
+      send({ jsonrpc: '2.0', id: msg.id, result: {} });
+      setTimeout(() => process.exit(0), 50);
+    };
+    const delay = Number(process.env.FAKE_DSH_SHUTDOWN_DELAY_MS ?? 0);
+    if (delay) setTimeout(finish, delay); else finish();
   }
 }
 

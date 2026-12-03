@@ -1,7 +1,8 @@
 import { spawnOwnedModelProcess } from './constrained-invocation/native-process.js';
 import { applySessionOwnerEnv } from '../utils/child-env.js';
 import { isNativeReasoningEffort } from './native-reasoning-observation.js';
-import type { CodexReasoningEffort } from './codex-reasoning-effort.js';
+import { ATOMCODE_REASONING_EFFORTS, isCodexReasoningEffort, type CodexReasoningEffort } from './codex-reasoning-effort.js';
+import { detectAtomcodeModels } from './atomcode-models.js';
 
 type Json = Record<string, any>;
 
@@ -20,6 +21,9 @@ export const ATOMCODE_FINAL_MAX_BYTES = 8_000_000;
 const MAX_JSON_STRING_ESCAPE_RATIO = 6;
 const MAX_FRAME_BYTES = ATOMCODE_FINAL_MAX_BYTES * MAX_JSON_STRING_ESCAPE_RATIO + 4096;
 const REQUEST_TIMEOUT_MS = 30_000;
+// Bounded live hot-switch RPC timeout so paired model+effort (<= 12s) stays strictly
+// below worker (15s) and daemon (20s) timeouts, preventing late-commit divergence.
+const LIVE_CONFIG_TIMEOUT_MS = 6_000;
 // Slightly above AtomCode's own 5s stop_and_wait bound so graceful session/close
 // is not truncated before the runtime commits state and drops its .lease lock.
 const CLOSE_REQUEST_TIMEOUT_MS = 6_000;
@@ -85,6 +89,12 @@ export interface AtomcodeAcpSessionOptions {
 export interface AtomcodeAcpResult {
   sessionId: string;
   content: string;
+}
+
+export interface AtomcodeLiveConfigResult {
+  status: 'applied' | 'future_only' | 'invalid' | 'unavailable' | 'error';
+  choices?: string[];
+  reason?: 'cli_next_turn';
 }
 
 const isObject = (value: unknown): value is Json =>
@@ -415,27 +425,28 @@ class AtomcodeAcpConnection {
       }
       opts.onSession?.(conn.sessionId);
 
-      const configure = async (configId: string, value: string) => {
-        const option = conn.configOptions.find((entry: Json) => entry.id === configId);
+      const configure = async (configId: string, category: string, value: string) => {
+        const option = atomcodeAcpConfigOption(conn.configOptions, configId, category);
         if (!option || !Array.isArray(option.options) || !option.options.some((entry: Json) => entry.value === value)) {
           throw new Error(`atomcode ACP 不支持配置 ${configId}=${value}`);
         }
+        const wireConfigId = typeof option.id === 'string' && option.id ? option.id : configId;
         if (option.currentValue !== value) {
           await conn.request('session/set_config_option', {
             sessionId: conn.sessionId,
-            configId,
+            configId: wireConfigId,
             value,
           }, REQUEST_TIMEOUT_MS, result => conn.observeConfigState(result));
         }
       };
 
       const desiredMode = opts.permission === 'full' ? 'bypass' : 'build';
-      await configure('mode', desiredMode);
+      await configure('mode', 'mode', desiredMode);
       if (opts.model?.trim()) {
-        await configure('model', opts.model.trim());
+        await configure('model', 'model', opts.model.trim());
       }
       if (opts.effort?.trim()) {
-        await configure('reasoning_effort', opts.effort.trim());
+        await configure('reasoning_effort', 'thought_level', opts.effort.trim());
       }
       conn.settleRuntime();
       return conn;
@@ -457,6 +468,73 @@ class AtomcodeAcpConnection {
       && this.child.signalCode === null
       && !this.child.stdin.destroyed
       && !this.child.stdin.writableEnded;
+  }
+
+  /** Advertised option values for a config option (filtered to BotMux reasoning
+   *  levels when querying `reasoning_effort` so `off` is not suggested to `/effort`). */
+  advertisedChoices(configId: 'model' | 'reasoning_effort'): string[] {
+    const category = configId === 'model' ? 'model' : 'thought_level';
+    const option = atomcodeAcpConfigOption(this.configOptions, configId, category);
+    if (!option || !Array.isArray(option.options)) return [];
+    const values = option.options
+      .map((entry: unknown) => (isObject(entry) && typeof entry.value === 'string' ? entry.value.trim() : ''))
+      .filter(Boolean);
+    return configId === 'reasoning_effort'
+      ? values.filter(v => isCodexReasoningEffort(v))
+      : values;
+  }
+
+  currentConfigValue(configId: 'model' | 'reasoning_effort'): string | undefined {
+    const category = configId === 'model' ? 'model' : 'thought_level';
+    const option = atomcodeAcpConfigOption(this.configOptions, configId, category);
+    return option && typeof option.currentValue === 'string' && option.currentValue.trim()
+      ? option.currentValue.trim()
+      : undefined;
+  }
+
+  /** Live in-session `session/set_config_option` update on a warm idle connection.
+   *  JSON-RPC `-32602` validation errors leave the connection healthy and reusable. */
+  async setConfigOption(
+    configId: 'model' | 'reasoning_effort',
+    value: string,
+  ): Promise<{ ok: true } | { ok: false; reason: 'invalid' | 'unavailable' | 'error'; choices?: string[] }> {
+    if (!this.isReusable() || !this.sessionId) {
+      return { ok: false, reason: 'unavailable' };
+    }
+    const category = configId === 'model' ? 'model' : 'thought_level';
+    const option = atomcodeAcpConfigOption(this.configOptions, configId, category);
+    const rawValues = option && Array.isArray(option.options)
+      ? option.options
+        .map((entry: unknown) => (isObject(entry) && typeof entry.value === 'string' ? entry.value : ''))
+        .filter(Boolean)
+      : [];
+    const choices = this.advertisedChoices(configId);
+    if (!option || !rawValues.includes(value)) {
+      return { ok: false, reason: 'invalid', ...(choices.length ? { choices } : {}) };
+    }
+    const wireConfigId = typeof option.id === 'string' && option.id ? option.id : configId;
+    if (option.currentValue === value) {
+      return { ok: true };
+    }
+    try {
+      await this.request(
+        'session/set_config_option',
+        { sessionId: this.sessionId, configId: wireConfigId, value },
+        LIVE_CONFIG_TIMEOUT_MS,
+        result => this.observeConfigState(result),
+      );
+      return { ok: true };
+    } catch (error) {
+      if (error instanceof AtomcodeAcpRpcError) {
+        const refreshedChoices = this.advertisedChoices(configId);
+        return {
+          ok: false,
+          reason: error.code === -32602 ? 'invalid' : 'error',
+          ...(refreshedChoices.length ? { choices: refreshedChoices } : {}),
+        };
+      }
+      return { ok: false, reason: 'unavailable' };
+    }
   }
 
   /** Execute a single `session/prompt` turn on this live connection. Leaves
@@ -952,6 +1030,10 @@ export class AtomcodeAcpSession {
   private readonly lifecycle = new AbortController();
   private readonly closingConnections = new Set<AtomcodeAcpConnection>();
   private nativeSessionId?: string;
+  private desiredModel?: string;
+  private desiredEffort?: string;
+  private pendingConfig?: { model?: string; effort?: string };
+  private configUpdateChain: Promise<void> = Promise.resolve();
   private connection?: AtomcodeAcpConnection;
   private openingPromise?: Promise<void>;
   private teardownPromise?: Promise<void>;
@@ -966,11 +1048,133 @@ export class AtomcodeAcpSession {
 
   constructor(private readonly opts: AtomcodeAcpSessionOptions) {
     this.nativeSessionId = opts.nativeSessionId;
+    this.desiredModel = opts.model?.trim() || undefined;
+    this.desiredEffort = opts.effort?.trim() || undefined;
     const rawIdle = opts.idleTimeoutMs ?? DEFAULT_ATOMCODE_IDLE_RELEASE_MS;
     if (!Number.isSafeInteger(rawIdle) || rawIdle < 0 || rawIdle > 2_147_483_647) {
       throw new Error('invalid_atomcode_idle_timeout');
     }
     this.idleTimeoutMs = rawIdle;
+  }
+
+  /** Hot-switch model and/or reasoning effort without restarting the runner.
+   *  - Warm idle connection: applies immediately via ACP `session/set_config_option`,
+   *    commits `desiredModel`/`desiredEffort` so future idle-release resumes retain
+   *    the choice, and rolls back `model` if a paired `effort` fails.
+   *  - Busy turn: never interferes with the active `session/prompt`; effort-only
+   *    updates queue into `pendingConfig` + `desiredEffort` for the next turn, while
+   *    model switches report `unavailable`.
+   *  - Cold idle (no live ACP child yet or after idle `.lease` release): validates
+   *    against `ATOMCODE_REASONING_EFFORTS` / `config.toml` and stores the desired
+   *    values so the next `open()` applies them cleanly without restarting. */
+  async updateRuntimeConfig(patch: { model?: string; effort?: string }): Promise<AtomcodeLiveConfigResult> {
+    let result: AtomcodeLiveConfigResult = { status: 'error' };
+    const run = async () => {
+      result = await this.performRuntimeConfigUpdate(patch);
+    };
+    const next = this.configUpdateChain.then(run, run);
+    this.configUpdateChain = next.catch(() => {});
+    await next;
+    return result;
+  }
+
+  private async performRuntimeConfigUpdate(
+    patch: { model?: string; effort?: string },
+  ): Promise<AtomcodeLiveConfigResult> {
+    if (this.disposed) return { status: 'unavailable' };
+    const hasModel = typeof patch.model === 'string' && patch.model.trim().length > 0;
+    const hasEffort = typeof patch.effort === 'string' && patch.effort.trim().length > 0;
+    if (!hasModel && !hasEffort) return { status: 'invalid' };
+    const nextModel = hasModel ? patch.model!.trim() : undefined;
+    const nextEffort = hasEffort ? patch.effort!.trim().toLowerCase() : undefined;
+
+    const conn = this.connection;
+    const warmIdle = !this.busy && !this.openingPromise && !this.teardownPromise && !!conn && conn.isReusable();
+
+    if (warmIdle && conn) {
+      this.clearIdleTimer();
+      try {
+        const prevModel = conn.currentConfigValue('model');
+        if (nextModel) {
+          const modelRes = await conn.setConfigOption('model', nextModel);
+          if (!modelRes.ok) {
+            return {
+              status: modelRes.reason,
+              ...(modelRes.choices?.length ? { choices: modelRes.choices } : {}),
+            };
+          }
+        }
+        if (nextEffort) {
+          const effortRes = await conn.setConfigOption('reasoning_effort', nextEffort);
+          if (!effortRes.ok) {
+            if (nextModel && prevModel !== nextModel) {
+              const rolledBack = !!prevModel && conn.isReusable()
+                && (await conn.setConfigOption('model', prevModel)).ok;
+              if (!rolledBack) {
+                await this.detachAndClose(conn, false);
+              }
+            }
+            return {
+              status: effortRes.reason,
+              ...(effortRes.choices?.length ? { choices: effortRes.choices } : {}),
+            };
+          }
+        }
+        if (nextModel) {
+          this.desiredModel = nextModel;
+          if (this.pendingConfig) delete this.pendingConfig.model;
+        }
+        if (nextEffort) {
+          this.desiredEffort = nextEffort;
+          if (this.pendingConfig) delete this.pendingConfig.effort;
+        }
+        if (this.pendingConfig && !this.pendingConfig.model && !this.pendingConfig.effort) {
+          this.pendingConfig = undefined;
+        }
+        return nextModel
+          ? { status: 'applied' }
+          : { status: 'future_only', reason: 'cli_next_turn' };
+      } finally {
+        if (!this.busy && !this.disposed && this.connection === conn && conn.isReusable()) {
+          this.armIdleTimer();
+        }
+      }
+    }
+
+    // Busy turn: never switch models mid-turn; effort-only changes apply cleanly before the next turn.
+    if (this.busy) {
+      if (nextModel) return { status: 'unavailable' };
+      const choices = conn?.advertisedChoices('reasoning_effort');
+      const allowed: readonly string[] = choices && choices.length > 0 ? choices : ATOMCODE_REASONING_EFFORTS;
+      if (!nextEffort || !allowed.includes(nextEffort)) {
+        return { status: 'invalid', choices: [...allowed] };
+      }
+      this.desiredEffort = nextEffort;
+      this.pendingConfig = { ...this.pendingConfig, effort: nextEffort };
+      return { status: 'future_only', reason: 'cli_next_turn' };
+    }
+
+    // Cold idle (no live ACP child yet, or idle .lease already released, or transitioning).
+    if (nextEffort && !ATOMCODE_REASONING_EFFORTS.includes(nextEffort as CodexReasoningEffort)) {
+      return { status: 'invalid', choices: [...ATOMCODE_REASONING_EFFORTS] };
+    }
+    if (nextModel) {
+      const configuredModels = await detectAtomcodeModels({ env: this.opts.env });
+      if (!configuredModels) return { status: 'unavailable' };
+      if (!configuredModels.includes(nextModel)) {
+        return { status: 'invalid', choices: [...configuredModels] };
+      }
+    }
+    if (this.disposed) return { status: 'unavailable' };
+    if (nextModel) {
+      this.desiredModel = nextModel;
+      if (this.connection) this.pendingConfig = { ...this.pendingConfig, model: nextModel };
+    }
+    if (nextEffort) {
+      this.desiredEffort = nextEffort;
+      if (this.connection) this.pendingConfig = { ...this.pendingConfig, effort: nextEffort };
+    }
+    return { status: 'future_only', reason: 'cli_next_turn' };
   }
 
   /** Run one turn on the warm connection, or open/resume a new one after any
@@ -988,6 +1192,8 @@ export class AtomcodeAcpSession {
     let conn: AtomcodeAcpConnection | undefined;
     let armIdle = false;
     try {
+      // Wait for any in-flight live config RPC so set_config_option never races with session/prompt.
+      await awaitWithAbort(this.configUpdateChain, turnSignal);
       // Wait for any in-flight teardown (such as an idle lease release) so the
       // retiring child drops its OS .lease lock before session/resume starts.
       if (this.teardownPromise) {
@@ -996,19 +1202,66 @@ export class AtomcodeAcpSession {
       turnSignal.throwIfAborted();
       if (this.disposed) throw new Error('atomcode_acp_closed');
 
-      const existing = this.connection;
+      let existing = this.connection;
       if (existing && existing.isReusable()) {
+        // Track `existing` in `conn` immediately so any abort or thrown error
+        // while draining `pendingConfig` hits `catch` and detaches/closes it
+        // cleanly instead of leaking an untimed connection or OS `.lease`.
         conn = existing;
-        // A replacement worker on a persistent backend (tmux/zellij/herdr/zmx)
-        // can attach to this same surviving runner and its warm ACP connection.
-        // That worker's marker dedupe starts empty and the daemon cleared runtime
-        // state when it bound the new worker generation, while change-deduped
-        // announcements from earlier turns are never re-sent. Re-emit the last
-        // settled snapshot at the start of this warm turn so the replacement
-        // worker recovers the card; the originating worker's publish dedupe
-        // suppresses unchanged frames on the ordinary path.
-        this.replayWarmRuntime(conn);
-      } else {
+        // Apply any effort/model update queued while the previous turn was busy
+        // before dispatching the next prompt on this warm connection.
+        const queued = this.pendingConfig;
+        let warmReady = true;
+        if (queued) {
+          this.pendingConfig = undefined;
+          if (queued.model) {
+            const applied = await awaitWithAbort(existing.setConfigOption('model', queued.model), turnSignal);
+            turnSignal.throwIfAborted();
+            if (!applied.ok) {
+              if (applied.reason === 'unavailable') {
+                await awaitWithAbort(this.detachAndClose(existing, false), turnSignal);
+                conn = undefined;
+                existing = undefined;
+                warmReady = false;
+              } else {
+                this.desiredModel = existing.currentConfigValue('model');
+                throw new Error(`atomcode ACP 不支持配置 model=${queued.model}`);
+              }
+            }
+          }
+          if (warmReady && existing && queued.effort) {
+            const applied = await awaitWithAbort(existing.setConfigOption('reasoning_effort', queued.effort), turnSignal);
+            turnSignal.throwIfAborted();
+            if (!applied.ok) {
+              if (applied.reason === 'unavailable') {
+                await awaitWithAbort(this.detachAndClose(existing, false), turnSignal);
+                conn = undefined;
+                existing = undefined;
+                warmReady = false;
+              } else {
+                const observed = existing.currentConfigValue('reasoning_effort');
+                this.desiredEffort = observed && isCodexReasoningEffort(observed) ? observed : undefined;
+                throw new Error(`atomcode ACP 不支持配置 reasoning_effort=${queued.effort}`);
+              }
+            }
+          }
+        }
+        if (warmReady && existing && existing.isReusable()) {
+          conn = existing;
+          // A replacement worker on a persistent backend (tmux/zellij/herdr/zmx)
+          // can attach to this same surviving runner and its warm ACP connection.
+          // That worker's marker dedupe starts empty and the daemon cleared runtime
+          // state when it bound the new worker generation, while change-deduped
+          // announcements from earlier turns are never re-sent. Re-emit the last
+          // settled snapshot at the start of this warm turn so the replacement
+          // worker recovers the card; the originating worker's publish dedupe
+          // suppresses unchanged frames on the ordinary path.
+          this.replayWarmRuntime(conn);
+        } else {
+          conn = undefined;
+        }
+      }
+      if (!conn) {
         if (existing) {
           await awaitWithAbort(this.detachAndClose(existing, false), turnSignal);
         }
@@ -1022,13 +1275,16 @@ export class AtomcodeAcpSession {
         const opening = new Promise<void>(resolve => { finishOpen = resolve; });
         this.openingPromise = opening;
         try {
+          const openModel = this.desiredModel;
+          const openEffort = this.desiredEffort;
+          this.pendingConfig = undefined;
           opened = await AtomcodeAcpConnection.open({
             executable: this.opts.executable,
             cwd: this.opts.cwd,
             env: this.opts.env,
             nativeSessionId: this.nativeSessionId,
-            model: this.opts.model,
-            effort: this.opts.effort,
+            model: openModel,
+            effort: openEffort,
             permission: this.opts.permission,
             onSession: sessionId => {
               this.nativeSessionId = sessionId;
@@ -1079,7 +1335,7 @@ export class AtomcodeAcpSession {
     } finally {
       // Clear busy before arming the idle timer so armIdleTimer() observes the idle state.
       this.busy = false;
-      if (armIdle) this.armIdleTimer();
+      if (armIdle || (!this.disposed && this.connection?.isReusable())) this.armIdleTimer();
     }
   }
 

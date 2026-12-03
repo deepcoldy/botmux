@@ -34,6 +34,67 @@ describe('parseEventMessage sender identity', () => {
   });
 });
 
+describe('structured mention keys in Feishu message text', () => {
+  const member = (key: string, name: string) => ({ key, name, id: { open_id: 'ou_' + key.slice(1) } });
+
+  function projections(text: string, mentions: ReturnType<typeof member>[]) {
+    const content = JSON.stringify({ text });
+    const { parsed } = parseEventMessage({
+      sender: { sender_type: 'user', sender_id: { open_id: 'ou_sender' } },
+      message: { message_id: 'om_mentions', chat_id: 'oc_team', chat_type: 'group', message_type: 'text', content, create_time: '1000', mentions },
+    });
+    const history = parseApiMessage({ ...makeMsg('text', content), mentions }, undefined, { resolveMentions: true });
+    expect(parsed.mentions?.map(row => row.openId)).toEqual(mentions.map(row => row.id.open_id));
+    return [parsed.content, history.content];
+  }
+
+  it('renders the full numbered key in live messages and REST history, in either metadata order', () => {
+    const mentions = [member('@_user_1', '小何'), member('@_user_10', '王明'), member('@_user_1000', '李·安')];
+    const input = '请「@_user_10」对接@_user_1、@_user_1000。再问@_user_10！';
+    const expected = '请「@王明」对接@小何、@李·安。再问@王明！';
+    for (const rows of [mentions, [...mentions].reverse()]) {
+      expect(projections(input, rows)).toEqual([expected, expected]);
+    }
+  });
+
+  it('never assigns a missing longer key to a known shorter one, including mixed inline at tags', () => {
+    const members = [member('@_user_1', '林一'), member('@_user_2', '周二')];
+    const expected = '确认：，交给 @林一';
+    expect(projections('确认：@_user_10，交给 <at id=ou_other_view></at>', members)).toEqual([expected, expected]);
+  });
+
+  it('reserves complete numbered tokens even alongside a custom prefix and Unicode punctuation', () => {
+    const members = [member('@_user_', '扩展'), member('@_user_10', '阿明'), member('@_user_10', '重复')];
+    const expected = '扩展 @扩展，@阿明！';
+    expect(projections('扩展 @_user_，@_user_10！@_user_1000', members)).toEqual([expected, expected]);
+  });
+
+  it('keeps a name containing literal at markup or a placeholder intact while rendering source tags', () => {
+    const members = [member('@_user_1', '小林<at id=all/>'), member('@_user_2', '陆</at>@_user_1')];
+    const expected = '@小林<at id=all/>，@陆</at>@_user_1，@所有人';
+    expect(projections('@_user_1，<at id=ou__user_2></at>，<at id=all/>', members)).toEqual([expected, expected]);
+  });
+
+  it('prefers an exact inline tag identity even when its label contains an unknown key', () => {
+    const members = [member('@_user_1', '王明')];
+    const expected = 'row    value @王明';
+    expect(projections('row    value <at id="ou__user_1">@_user_999</at>', members)).toEqual([expected, expected]);
+  });
+
+  it('removes an unknown key without flattening unrelated code indentation or a display name', () => {
+    const members = [member('@_user_1', 'Jan  Peter')];
+    const expected = '给 @Jan  Peter 看\n    sample()';
+    expect(projections('给 @_user_1 @_user_10 看\n    sample()', members)).toEqual([expected, expected]);
+  });
+
+  it('renders names as literal text without reinterpreting named members as new keys', () => {
+    const members = [member('@_user_1', "D$&/$'"), member('@_user_2', '@_user_1'), member('@ext.+', '何$&')];
+    const input = '问 @_user_2，与@_user_1、@ext.+ 确认';
+    const expected = "问 @@_user_1，与@D$&/$'、@何$& 确认";
+    expect(projections(input, members)).toEqual([expected, expected]);
+  });
+});
+
 // ─── API message metadata ─────────────────────────────────────────────────
 
 describe('parseApiMessage metadata', () => {
