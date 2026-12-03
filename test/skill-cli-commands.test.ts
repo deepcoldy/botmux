@@ -5,6 +5,11 @@ import { tmpdir } from 'node:os';
 
 import { resolveSessionId, runSkillSessionCommand } from '../src/core/skills/cli-session-command.js';
 import { writeSessionSkillManifest } from '../src/core/skills/manifest-store.js';
+import {
+  filterAvailableSessionSkills,
+  formatUnavailableSkillDiagnostic,
+  repairGuidanceForSkill,
+} from '../src/core/skills/source-health.js';
 import { resolveSessionSkillManifest } from '../src/core/skills/session-resolver.js';
 import { snapshotSessionSkills } from '../src/core/skills/snapshot.js';
 import type { SessionSkillManifest } from '../src/core/skills/types.js';
@@ -487,6 +492,56 @@ describe('botmux skill list --json', () => {
       'git.internal.example', 'git@', 'ssh://',
     ]) {
       expect(res.stdout).not.toContain(leaked);
+    }
+  });
+
+  it('fully redacts final path components that contain spaces through the real preflight → manifest → skill list chain', () => {
+    const cases = [
+      { name: 'spaced-final-posix-skills', path: '/home/alice/My Skills', leaks: ['/home/alice', 'My Skills', 'Skills'] },
+      { name: 'spaced-final-posix-support', path: '/Users/Alice/Library/Application Support', leaks: ['/Users/Alice', 'Application Support', 'Support'] },
+      { name: 'spaced-final-win-program', path: 'D:\\Program Files', leaks: ['D:', 'Program Files', 'Files'] },
+      { name: 'spaced-final-posix-confidential', path: '/home/alice/Acme Confidential Plans', leaks: ['/home/alice', 'Acme', 'Confidential', 'Plans'] },
+      { name: 'spaced-final-win-confidential', path: 'D:\\Acme Confidential Plans', leaks: ['D:', 'Acme', 'Confidential', 'Plans'] },
+      { name: 'spaced-final-file-uri', path: 'file:///home/alice/Acme Confidential Plans', leaks: ['file://', '/home/alice', 'Acme', 'Confidential', 'Plans'] },
+    ];
+    const preflight = filterAvailableSessionSkills({
+      sessionId: 'spaced-final-e2e',
+      cliId: 'codex',
+      workingDir: '/repo',
+      policyMode: 'priority',
+      prioritySkills: cases.map(({ name, path }) => ({
+        id: name,
+        name,
+        description: name,
+        tags: [],
+        rootDir: path,
+        entrypoint: 'SKILL.md',
+        source: { type: 'local-link' as const, path },
+        priorityReason: 'bot:include',
+      })),
+      diagnostics: [],
+      generatedAt: '2026-12-04T00:00:00.000Z',
+    });
+    expect(preflight.availableSkills).toHaveLength(0);
+    expect(preflight.unavailableSkills).toHaveLength(cases.length);
+    writeSessionSkillManifest(preflight.manifest);
+    const res = runSkillSessionCommand(['list', '--json'], { BOTMUX_SESSION_ID: 'spaced-final-e2e' });
+    expect(res.code).toBe(0);
+    expect(res.stderr).toBe('');
+    const parsed = parseListJson(res.stdout);
+    expect(parsed.diagnostics).toHaveLength(cases.length);
+    const diagnosticText = parsed.diagnostics.map((d) => d.message).join('\n');
+    preflight.unavailableSkills.forEach((entry, i) => {
+      const expected = formatUnavailableSkillDiagnostic({ ...entry, sourcePath: '<path>' });
+      expect(parsed.diagnostics[i].message).toBe(expected);
+      expect(parsed.diagnostics[i].message).toContain('at <path>. ');
+      expect(parsed.diagnostics[i].message.endsWith(repairGuidanceForSkill(entry))).toBe(true);
+    });
+    for (const { leaks } of cases) {
+      for (const leak of leaks) {
+        expect(diagnosticText).not.toContain(leak);
+        expect(res.stdout).not.toContain(leak);
+      }
     }
   });
 
