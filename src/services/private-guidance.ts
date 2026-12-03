@@ -45,7 +45,7 @@ export interface GuidanceView extends RecordData {
   title: string;
   busy: boolean;
   canAgentPublish?: boolean;
-  active?: { question: string; queued?: number; target?: string };
+  active?: { question: string; queued?: number; target?: string; replyDestination?: 'dashboard' | 'feishu' };
   conversation?: GuidanceMessage[];
   conversationError?: string;
 }

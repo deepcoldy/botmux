@@ -108,6 +108,7 @@ it.each([
   });
   const before = await open();
   expect(before.active?.queued).toBe(3);
+  expect(before.active?.replyDestination).toBe('feishu');
   await call({ op: 'guide', target: before.active!.target });
   expect(guide).toHaveBeenLastCalledWith(ds, JSON.stringify(['gen', 7, 'om_C']));
   expect(dispatch).not.toHaveBeenCalled();

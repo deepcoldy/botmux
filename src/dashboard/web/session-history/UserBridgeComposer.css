@@ -214,6 +214,11 @@ span.fh-private-publish {
   color: var(--fg);
 }
 
+.guidance-queue-summary {
+  display: grid;
+  text-align: right;
+}
+
 .guidance-editor {
   min-width: 0;
   padding: 8px;

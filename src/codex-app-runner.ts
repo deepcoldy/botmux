@@ -936,11 +936,11 @@ function publishInterruptTarget(): void {
   const nativeId = turn?.canonicalNativeTurnId;
   const replyTurnId = replyOwner(turn)?.replyTurnId;
   const tail = queue.at(-1)?.replyTurnId;
-  const canGuide = tail && turn && !turn.steerInFlight && turn.accepted?.every(m =>
+  const batch = tail && turn && !turn.steerInFlight && turn.accepted?.every(m =>
     m.replyTurnId?.startsWith('om_') || isHistoryInput(m.replyTurnId)) && dutySteerBatch(turn.accepted[0]?.input, queue, tail);
   emitMarker('interrupt_target', turn && turn.serverStarted && !turn.completed && nativeId
     && nativeId === nativeActiveTurnId && replyTurnId
-    ? { turnEpoch: turn.epoch, replyTurnId, ...(canGuide ? { queueCount: queue.length, queueTail: tail } : {}) } : {});
+    ? { turnEpoch: turn.epoch, replyTurnId, ...(batch ? { queueCount: batch.length, queueTail: tail } : {}) } : {});
 }
 
 async function interruptTurn(requestId: string, turnEpoch: number): Promise<void> {
@@ -2351,7 +2351,7 @@ async function tryAdmitSteer(tailId?: string): Promise<boolean> {
   const turn = activeTurn;
   if (!turn) return false;
   const group = turn.accepted;
-  const batch = group?.every(member => member.replyTurnId?.startsWith('om_') || isHistoryInput(member.replyTurnId))
+  const batch = tailId !== undefined && group?.every(member => member.replyTurnId?.startsWith('om_') || isHistoryInput(member.replyTurnId))
     ? dutySteerBatch(group[0]?.input, queue, tailId) : undefined;
   if (tailId !== undefined && !batch) return false;
   const head = batch?.at(-1) ?? queue[0];

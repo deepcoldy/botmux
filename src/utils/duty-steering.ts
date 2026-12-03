@@ -22,26 +22,27 @@ function conversationInput(input: Input): boolean {
     && !isDutyPublishTurn(input.replyTurnId) && !input.codexAppInput?.steerTargetTurnId;
 }
 
-/** Snapshot the whole queue. A later input or a different turn invalidates a dashboard click. */
-export function dutySteerBatch<T extends Input>(root: Input | undefined, queue: readonly T[], tailId?: string): T[] | undefined {
-  if (!root || !conversationInput(root) || !queue.length) return;
-  if (tailId !== undefined) {
-    if (queue.at(-1)?.replyTurnId === tailId && queue.every(conversationInput)) return [...queue];
-    return;
-  }
-  // A group mention may still guide a private root through its usual native admission.
-  if (isHistoryInput(root.replyTurnId) && publicMention(queue[0]) && conversationInput(queue[0])) return [queue[0]];
+/** Validate the full queue snapshot, then take only its same-visibility FIFO prefix. */
+export function dutySteerBatch<T extends Input>(root: Input | undefined, queue: readonly T[], tailId: string): T[] | undefined {
+  if (!root || !conversationInput(root) || queue.at(-1)?.replyTurnId !== tailId) return;
+  const privateRound = isHistoryInput(root.replyTurnId);
+  const boundary = queue.findIndex(input => isHistoryInput(input.replyTurnId) !== privateRound || !conversationInput(input));
+  if (boundary !== 0) return queue.slice(0, boundary < 0 ? queue.length : boundary);
 }
 
 export function guidanceQueueSnapshot(
   target: Extract<WorkerToDaemon, { type: 'codex_app_interrupt_target' }>['target'],
   ledger?: readonly CodexAppDispatchLedgerEntry[],
-): { queued: number; target: string } | undefined {
+): { queued: number; target: string; replyDestination: 'dashboard' | 'feishu' } | undefined {
   if (!target?.guide) return;
   // An input may already be accepted by the daemon but still in transit to the runner.
   const last = ledger?.at(-1);
   if (last && last.turnId !== target.guide.tailId && last.replyTurnId !== target.guide.tailId) return;
-  return { queued: target.guide.count, target: JSON.stringify([target.generation, target.turnEpoch, target.guide.tailId]) };
+  return {
+    queued: target.guide.count,
+    target: JSON.stringify([target.generation, target.turnEpoch, target.guide.tailId]),
+    replyDestination: isHistoryInput(target.replyTurnId) ? 'dashboard' : 'feishu',
+  };
 }
 
 export function guidanceReceipt(id: string): string {

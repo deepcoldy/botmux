@@ -176,8 +176,12 @@ export function AssistantComposer({ history }: { history: ReturnType<typeof useP
   return <div className="user-bridge-composer">
     <div className="user-bridge-header guidance-header">
       <label htmlFor="history-assistant-input" title={view?.active?.question}>{view?.active ? '当前正在处理：' + view.active.question : '与助手私聊 · 仅后台可见'}</label>
-      {view?.active?.target && <div className="guidance-queue" role="group" aria-label="消息队列">
-        <span>{view.active.queued} 条消息排队中</span>
+      {view?.active?.target && view.active.replyDestination && <div className="guidance-queue" role="group" aria-label="消息队列">
+        <div className="guidance-queue-summary">
+          <span>{view.active.queued} 条{view.active.replyDestination === 'dashboard' ? '后台' : '飞书'}消息可引导</span>
+          <span>{view.active.replyDestination === 'dashboard' ? '答复留在后台'
+            : view.canAgentPublish === false ? '答复优先发到飞书私聊' : '答复发回原群或话题'}</span>
+        </div>
         <button type="button" title="用排队消息引导当前轮" aria-label="用排队消息引导当前轮" disabled={sending}
           onClick={() => void request('guide', { target: view.active!.target })}>↑</button>
       </div>}

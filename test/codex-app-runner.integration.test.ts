@@ -2052,7 +2052,14 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
     }
   });
 
-  it.each(['substitute', 'direct', 'private', 'finished', 'public-only', 'no-click', 'private-no-click'] as const)('keeps the %s root as the sole reply owner during duty steering', async mode => {
+  it.each([
+    { mode: 'public', root: 'om_A', prefix: ['om_B', 'om_C', 'om_D'], waiting: [] },
+    { mode: 'mixed public', root: 'om_A', prefix: ['om_B', 'om_C'], waiting: ['trg_duty_history_D', 'om_E'] },
+    { mode: 'mixed private', root: 'trg_duty_history_A', prefix: ['trg_duty_history_B', 'trg_duty_history_C'], waiting: ['om_D'] },
+    { mode: 'finished public', root: 'om_A', prefix: ['om_B', 'om_C'], waiting: ['trg_duty_history_D'] },
+    { mode: 'private queue head', root: 'om_A', prefix: [], waiting: ['trg_duty_history_D', 'om_E'] },
+    { mode: 'public queue head', root: 'trg_duty_history_A', prefix: [], waiting: ['om_D'] },
+  ])('keeps the $mode duty queue within the active reply audience and in FIFO order', async ({ mode, root, prefix, waiting }) => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-duty-steer-'));
     const fakeCodex = join(dir, 'fake-codex');
     const logPath = join(dir, 'requests.jsonl');
@@ -2062,60 +2069,62 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
     control.turnInterrupt = true;
     await control.listen();
     const finishGate = join(dir, 'finish');
-    const behavior = mode.endsWith('no-click') ? 'success' : mode === 'finished' ? 'steer-admit-reject-buffered' : 'steer-started-first';
-    const harness = startRunner(fakeCodex, dir, logPath, '0.144.6', behavior, control.bootstrap.path,
-      mode.endsWith('no-click') ? { env: { FAKE_CODEX_FINISH_GATE: finishGate } } : {});
+    const finished = mode === 'finished public';
+    const behavior = !prefix.length ? 'success' : finished ? 'steer-admit-reject-buffered' : 'steer-started-first';
+    const harness = startRunner(fakeCodex, dir, logPath, '0.144.6', behavior, control.bootstrap.path, {
+      env: prefix.length ? { FAKE_CODEX_STEER_FIRST_TURN_ONLY: '1' } : { FAKE_CODEX_FINISH_GATE: finishGate },
+    });
     const write = (id: string, substitute = false) => {
       const encoded = encodeRunnerInput(id, { text: id, clientUserMessageId: id,
         ...(substitute ? { additionalContext: { botmux_substitute_policy: { kind: 'application' as const, value: 'substitute' } } } : {}) },
         id, !substitute && id.startsWith('om_'));
       harness.child.stdin.write(CONTROL_PREFIX + encoded + '\r');
     };
-    const root = mode.startsWith('private') ? 'trg_duty_history_A' : 'om_A';
-    const follower = mode === 'public-only' ? 'om_mention' : 'trg_duty_history_D';
+    const allQueued = [...prefix, ...waiting];
+    const tail = allQueued.at(-1)!;
+    const targets = () => control.markers.filter(m => m.kind === 'interrupt_target' && m.payload.replyTurnId === root);
+    const text = (request: any) => request.params.input.map((item: { text?: string }) => item.text ?? '').join('\n');
     try {
       await waitFor(harness, () => control.states.some(state => !state.busy));
-      write(root, mode === 'substitute' || mode === 'finished');
-      await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'turn/start'));
-      const substitutes = ['om_B', 'om_C'];
-      write('om_B', true);
-      write('om_C');
-      write(follower);
-      const pending = () => control.markers.findLast(m => m.kind === 'interrupt_target' && m.payload.queueTail === follower);
-      await waitFor(harness, () => !!pending());
-      expect(pending()!.payload.queueCount).toBe(3);
-      expect(readRequests(logPath).some(r => r.method === 'turn/steer')).toBe(false);
-      if (!mode.endsWith('no-click')) {
-        const epoch = pending()!.payload.turnEpoch;
-        control.guide('stale-click', epoch, 'om_C');
-        await waitFor(harness, () => control.markers.some(m => m.payload.requestId === 'stale-click' && m.payload.status === 'stale_turn'));
-        control.guide('click', epoch, follower);
-      } else writeFileSync(finishGate, '');
-      await waitFor(harness, () => control.finals.length === 2 + substitutes.length);
+      write(root, mode === 'mixed public' || finished);
+      await waitFor(harness, () => targets().length > 0);
+      for (const id of allQueued) {
+        const previous = targets().length;
+        write(id, id === 'om_B');
+        await waitFor(harness, () => targets().length > previous);
+      }
+      const target = targets().at(-1)!;
+      expect(target.payload.queueCount).toBe(prefix.length || undefined);
+      expect(target.payload.queueTail).toBe(prefix.length ? tail : undefined);
+      expect(readRequests(logPath).filter(r => r.method === 'turn/steer')).toHaveLength(0);
+
+      const staleTail = prefix.length ? 'om_stale' : tail;
+      control.guide('stale-click', target.payload.turnEpoch, staleTail);
+      await waitFor(harness, () => control.markers.some(m => m.payload.requestId === 'stale-click' && m.payload.status === 'stale_turn'));
+      if (prefix.length) control.guide('click', target.payload.turnEpoch, tail);
+      else writeFileSync(finishGate, '');
+
+      await waitFor(harness, () => control.finals.length === 1 + allQueued.length);
       const reqs = readRequests(logPath);
       const starts = reqs.filter(r => r.method === 'turn/start');
-      if (mode.endsWith('no-click')) {
-        expect(starts.length).toBeGreaterThan(1);
-        expect(control.finals.at(-1)).toMatchObject({ turnId: follower, content: expect.stringMatching(/fake answer/) });
-        expect(reqs.filter(r => r.method === 'turn/steer').some(r => r.params.clientUserMessageId === follower)).toBe(false);
-        return;
-      }
-      expect(starts).toHaveLength(mode === 'finished' ? 2 : 1);
-      if (mode === 'finished') {
-        const answer = starts[1].params.input.map((item: { text: string }) => item.text).join('');
-        for (const id of ['om_B', 'om_C', follower]) expect(answer).toContain(id);
-        expect(control.finals.slice(1).map(f => [f.turnId, f.content])).toEqual([
-          ['om_B', 'fake answer 2'], ['om_C', ''], [follower, 'botmux:guided:' + follower],
-        ]);
-        return;
-      }
       const steers = reqs.filter(r => r.method === 'turn/steer');
-      expect(steers).toHaveLength(1);
-      expect(steers[0].params.input.map((i: { text: string }) => i.text).slice(0, -1)).toEqual([...substitutes, follower]);
-      expect(control.finals.map(f => [f.turnId, f.content])).toEqual([
-        [root, 'fake answer 1'], ...substitutes.map(id => [id, '']),
-        [follower, mode === 'public-only' ? '' : 'botmux:guided:' + follower],
-      ]);
+      expect(starts.map(r => r.params.clientUserMessageId)).toEqual([root, ...(finished ? prefix.slice(0, 1) : []), ...waiting]);
+      expect(steers).toHaveLength(prefix.length ? 1 : 0);
+      if (prefix.length) {
+        expect(steers[0].params.input.map((i: { text: string }) => i.text).slice(0, -1)).toEqual(prefix);
+        if (finished) for (const id of prefix) expect(text(starts[1])).toContain(id);
+      }
+      for (const [i, id] of waiting.entries()) {
+        const startsAfterRoot = starts.slice(finished ? 2 : 1);
+        expect(text(startsAfterRoot[i])).toContain(id);
+        expect(control.finals.find(f => f.turnId === id)?.content).toMatch(/fake answer/);
+        expect(text(starts[0])).not.toContain(id);
+        if (finished) expect(text(starts[1])).not.toContain(id);
+      }
+      expect(control.finals[0]).toMatchObject({ turnId: root, content: expect.stringMatching(/answer/) });
+      if (mode === 'mixed private') {
+        expect(control.finals.slice(1, 3).map(f => [f.turnId, f.content])).toEqual(prefix.map(id => [id, 'botmux:guided:' + id]));
+      }
     } finally {
       await stopChild(harness.child);
       await control.close();

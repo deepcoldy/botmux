@@ -1038,7 +1038,7 @@ function handle(request) {
     }
     return;
   }
-  if (behavior === 'steer-started-first') {
+  if (behavior === 'steer-started-first' && (!process.env.FAKE_CODEX_STEER_FIRST_TURN_ONLY || turnAttempt === 1)) {
     // B1 (exact-started-before-response): emit turn/started carrying the exact
     // root clientId in full items BEFORE responding to turn/start. This proves
     // the canonical native id via exact match while the start response is still
