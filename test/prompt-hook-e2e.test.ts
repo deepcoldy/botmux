@@ -20,6 +20,9 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { createServer } from 'node:http';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -43,6 +46,7 @@ import {
 } from '../src/adapters/hook-installer.js';
 import { createCliAdapterSync } from '../src/adapters/cli/registry.js';
 import { sanitizeClaudeInput } from '../src/adapters/cli/claude-code.js';
+import { CLAUDE_NATIVE_WAKE_MARKER } from '../src/services/claude-native-wake.js';
 import { prepareCliPluginGeneration } from '../src/core/plugins/cli-generation.js';
 import { installLocalSkill } from '../src/services/skill-registry-store.js';
 import { createLinkRefRuntime } from '../src/services/link-ref-runtime.js';
@@ -63,6 +67,10 @@ const STANDALONE_ENTRY = join(REPO_ROOT, 'src', 'standalone-entry.ts');
 const HOST_SECRET = 'e2e-prompt-hook-host-secret-0123456789abcdef';
 const CAPABILITY = 'abcdef01'.repeat(8);
 const APP_ID = 'cli_e2e_hook_default_on';
+const PROMPT_HOOK_ENTRIES = [
+  { name: 'CLI', entry: CLI_ENTRY },
+  { name: 'standalone', entry: STANDALONE_ENTRY },
+];
 
 async function runUserPromptHook(opts: {
   homeDir: string;
@@ -72,6 +80,8 @@ async function runUserPromptHook(opts: {
   prompt: string;
   relayDir?: string;
   entry?: string;
+  promptId?: string;
+  nativeWakePromptId?: string;
 }): Promise<{ status: number | null; stdout: string; stderr: string }> {
   const { command, prefixArgs } = tsRunnerPrefix();
   const env: NodeJS.ProcessEnv = {
@@ -85,6 +95,9 @@ async function runUserPromptHook(opts: {
   delete env.BOTMUX_RIFF_HOST_TOOLS;
   if (opts.relayDir) env.BOTMUX_SEND_RELAY = opts.relayDir;
   else delete env.BOTMUX_SEND_RELAY;
+  if (opts.nativeWakePromptId) {
+    env[CLAUDE_NATIVE_WAKE_MARKER] = opts.nativeWakePromptId + ':' + createHash('sha256').update(opts.prompt).digest('hex');
+  } else delete env[CLAUDE_NATIVE_WAKE_MARKER];
 
   return new Promise((resolveDone, rejectDone) => {
     const child = spawn(command, [...prefixArgs, opts.entry ?? CLI_ENTRY, 'user-prompt-hook'], {
@@ -111,8 +124,27 @@ async function runUserPromptHook(opts: {
         stderr: Buffer.concat(stderrChunks).toString('utf8'),
       });
     });
-    child.stdin.end(JSON.stringify({ prompt: opts.prompt }));
+    child.stdin.end(JSON.stringify({ prompt: opts.prompt,
+      ...(opts.promptId ? { hook_event_name: 'UserPromptSubmit', prompt_id: opts.promptId } : {}),
+    }));
   });
+}
+
+async function withFakeDaemon(status: number, run: (port: number) => Promise<void>): Promise<void> {
+  const server = createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: status === 403 ? 'origin_unproven' : 'test_failure' }));
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    await run((server.address() as { port: number }).port);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
 }
 
 describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bots.json)', () => {
@@ -176,6 +208,103 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
     else process.env.BOTMUX_GLOBAL_CONFIG_FILE = prevGlobalConfig;
 
     rmSync(rootDir, { recursive: true, force: true });
+  });
+
+  it.each(PROMPT_HOOK_ENTRIES)('keeps ordinary same-prefix claims working after a native wake via $name', async ({ entry }) => {
+    const sessionId = 'e2e-native-wake';
+    const turnId = 'om_existing';
+    const worker = new EventEmitter();
+    const send = vi.fn((message: { nativeWake?: { requestId: string } }, callback?: (error?: Error | null) => void) => {
+      callback?.(null);
+      if (message.nativeWake) worker.emit('message', {
+        type: 'prompt_submitted_processed', requestId: message.nativeWake.requestId, disposition: 'retained',
+      });
+    });
+    const ds = {
+      session: { sessionId, status: 'active', cliId: 'claude-code' },
+      worker: Object.assign(worker, { connected: true, killed: false, send }),
+      managedTurnOrigin: { turnId, capability: CAPABILITY },
+      workerGeneration: 1,
+    } as unknown as DaemonSession;
+    vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds);
+
+    const nativeWakePromptId = 'ba5278d1-aef0-499c-a707-e7fe8899f8c1';
+    const prompt = '<task-notification>\n<task-id>fixture-task</task-id>\n<status>completed</status>\n</task-notification>';
+    expect(writePromptContext(sessionId, turnId, prompt, 'IM context')).toBe('written');
+    const registry = join(dataDir, 'dashboard-daemons');
+    mkdirSync(registry, { recursive: true });
+    writeFileSync(join(registry, `${APP_ID}.json`), JSON.stringify({
+      larkAppId: APP_ID, ipcPort: handle!.port, lastHeartbeat: Date.now(),
+    }));
+    const hook = { homeDir, dataDir, sessionId, ipcPort: 1, prompt, nativeWakePromptId, entry };
+
+    const native = await runUserPromptHook({ ...hook, promptId: nativeWakePromptId });
+    expect(native.status).toBe(0);
+    expect(native.stdout).toBe('');
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0]?.[0]).toMatchObject({ type: 'prompt_submitted', nativeWake: { turnId, taskIds: ['fixture-task'] } });
+
+    const ordinary = await runUserPromptHook({ ...hook, promptId: 'c57ae40e-bce7-40a0-9548-dabe5b697c14' });
+    expect(ordinary.status).toBe(0);
+    expect(JSON.parse(ordinary.stdout).hookSpecificOutput.additionalContext).toBe('IM context');
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[1]?.[0]).toEqual({ type: 'prompt_submitted', fingerprint: fingerprintPromptText(prompt), prefix: prefixOf(prompt) });
+  });
+
+  it.each([200, 400, 403, 404, 500, 503])('blocks a recognized native wake after an unconfirmed daemon HTTP %s', async (status) => {
+    const sessionId = `e2e-native-http-${status}`;
+    const prompt = '<task-notification>\n<task-id>fixture-task</task-id>\n<status>completed</status>\n</task-notification>';
+    const promptId = 'ba5278d1-aef0-499c-a707-e7fe8899f8c1';
+    await withFakeDaemon(status, async ipcPort => {
+      const result = await runUserPromptHook({
+        homeDir, dataDir, sessionId, ipcPort, prompt, promptId, nativeWakePromptId: promptId,
+      });
+      expect(result.status).toBe(2);
+      expect(result.stdout).toBe('');
+      expect(result.stderr).toContain('Botmux could not check this background wake');
+    });
+  });
+
+  it.each(PROMPT_HOOK_ENTRIES)('blocks a native wake on a dead port and accepts ordinary prompts via $name', async ({ entry }) => {
+    const sessionId = 'e2e-native-dead-port';
+    const prompt = '<task-notification>\n<task-id>fixture-task</task-id>\n<status>failed</status>\n</task-notification>';
+    const promptId = 'ba5278d1-aef0-499c-a707-e7fe8899f8c1';
+    const hook = { homeDir, dataDir, sessionId, ipcPort: 1, entry };
+    const native = await runUserPromptHook({ ...hook, prompt, promptId, nativeWakePromptId: promptId });
+    expect(native.status).toBe(2);
+    expect(native.stderr).toContain('Botmux could not check this background wake');
+
+    const ordinary = await runUserPromptHook({ ...hook, prompt: 'ordinary input' });
+    expect(ordinary.status).toBe(0);
+    expect(ordinary.stdout).toBe('');
+  });
+
+  it('blocks a native wake when the sandbox origin capability remains stale after retries', async () => {
+    const sessionId = 'e2e-native-stale-capability';
+    const prompt = '<task-notification>\n<task-id>fixture-task</task-id>\n<status>completed</status>\n</task-notification>';
+    const promptId = 'ba5278d1-aef0-499c-a707-e7fe8899f8c1';
+    const worker = new EventEmitter();
+    const send = vi.fn();
+    const ds = {
+      session: { sessionId, status: 'active', cliId: 'claude-code' },
+      worker: Object.assign(worker, { connected: true, killed: false, send }),
+      managedTurnOrigin: { turnId: 'om_current', capability: CAPABILITY },
+      workerGeneration: 1,
+    } as unknown as DaemonSession;
+    vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds);
+    const relayDir = join(rootDir, 'stale-relay');
+    mkdirSync(relayDir, { recursive: true });
+    writeFileSync(join(relayDir, RELAY_ORIGIN_CAPABILITY_BASENAME), JSON.stringify({
+      sessionId, capability: '0'.repeat(64), turnId: 'om_stale', ipcPort: handle!.port,
+    }), { mode: 0o600 });
+
+    const result = await runUserPromptHook({
+      homeDir, dataDir, sessionId, ipcPort: handle!.port, relayDir,
+      prompt, promptId, nativeWakePromptId: promptId,
+    });
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain('Botmux could not check this background wake');
+    expect(send).not.toHaveBeenCalled();
   });
 
   it('runs default-on opening + skill rekey + follow-up LinkRef rekey + legacy bots.json compat end-to-end', async () => {

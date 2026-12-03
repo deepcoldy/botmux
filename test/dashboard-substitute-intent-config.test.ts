@@ -1,0 +1,120 @@
+import React from 'react';
+import TestRenderer, { act } from 'react-test-renderer';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { SubstituteModeSection } from '../src/dashboard/web/bot-defaults-page.js';
+import { sendJson } from '../src/dashboard/web/dashboard-api.js';
+import type { BotDefaultsRow } from '../src/dashboard/web/bot-defaults.js';
+
+vi.mock('../src/dashboard/web/dashboard-api.js', () => ({ sendJson: vi.fn() }));
+(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+
+const classifierPlugins = [
+  { id: 'intent-demo', displayName: 'Intent Demo', contributions: { substituteIntent: { schemaVersion: 1, endpoint: '/classify' } } },
+  { id: 'intent-off', displayName: 'Intent Not Enabled', contributions: { substituteIntent: { schemaVersion: 1, endpoint: '/classify' } } },
+  { id: 'card-only', displayName: 'Card Only', contributions: { cardActions: { endpoint: '/cb' } } },
+];
+
+function stubPluginsPayload() {
+  const fetchMock = vi.fn(async (url: string) => {
+    if (url === '/api/plugins') {
+      return {
+        ok: true,
+        json: async () => ({
+          plugins: classifierPlugins,
+          bots: [{ id: 'app_test', plugins: ['intent-demo'] }],
+        }),
+      } as Response;
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  return fetchMock;
+}
+
+const baseBot = {
+  larkAppId: 'app_test',
+  substituteMode: {
+    enabled: true,
+    disclosure: 'prefix',
+    targets: [{ openId: 'ou_sub', name: 'Substitute' }],
+  },
+} as BotDefaultsRow;
+
+describe('substitute intent config controls', () => {
+  let renderer: TestRenderer.ReactTestRenderer;
+
+  afterEach(() => {
+    act(() => renderer?.unmount());
+    vi.unstubAllGlobals();
+    vi.clearAllMocks();
+  });
+
+  async function render(bot: BotDefaultsRow = baseBot) {
+    const patchBot = vi.fn();
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(SubstituteModeSection, { bot, patchBot }));
+    });
+    // Flush the /api/plugins effect and its state update.
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    return patchBot;
+  }
+
+  it('lists only classifier plugins, marks bot enablement, and saves both new settings', async () => {
+    const fetchMock = stubPluginsPayload();
+    vi.mocked(sendJson).mockResolvedValue({
+      ok: true, status: 200,
+      body: { ok: true, substituteMode: baseBot.substituteMode },
+    } as any);
+
+    await render();
+    expect(fetchMock).toHaveBeenCalledWith('/api/plugins');
+
+    const select = renderer.root.findByProps({ 'data-input': 'substituteIntentPlugin' });
+    const optionValues = renderer.root.findAllByType('option').map(option => option.props.value);
+    expect(optionValues).toContain('intent-demo');
+    expect(optionValues).toContain('intent-off');
+    expect(optionValues).not.toContain('card-only');
+    // The not-enabled classifier is labelled in its option text (locale-independent check).
+    const offOption = renderer.root.findAllByType('option').find(option => option.props.value === 'intent-off');
+    expect(String(offOption?.props.children)).toMatch(/not enabled for this bot|未在本 Bot 启用/);
+
+    await act(async () => select.props.onChange({ currentTarget: { value: 'intent-demo' } }));
+    const topicToggle = renderer.root.findByProps({ 'data-action': 'toggle-substitute-topic-sessions' });
+    expect(topicToggle.props.checked).toBe(false);
+    await act(async () => topicToggle.props.onChange({ currentTarget: { checked: true } }));
+
+    await act(async () => {
+      renderer.root.findByProps({ 'data-action': 'save-substitute-mode' }).props.onClick();
+    });
+
+    expect(sendJson).toHaveBeenCalledWith(
+      'PUT',
+      '/api/bots/app_test/substitute-mode',
+      expect.objectContaining({
+        substituteIntentPlugin: 'intent-demo',
+        substituteTopicSessions: true,
+      }),
+    );
+  });
+
+  it('shows a persisted classifier id even when the plugin list no longer contains it', async () => {
+    stubPluginsPayload();
+    vi.mocked(sendJson).mockResolvedValue({
+      ok: true, status: 200,
+      body: { ok: true, substituteMode: baseBot.substituteMode },
+    } as any);
+
+    await render({
+      ...baseBot,
+      substituteIntentPlugin: 'intent-removed',
+      substituteTopicSessions: true,
+    } as BotDefaultsRow);
+
+    const select = renderer.root.findByProps({ 'data-input': 'substituteIntentPlugin' });
+    expect(select.props.value).toBe('intent-removed');
+    const orphanOption = renderer.root.findAllByType('option').find(option => option.props.value === 'intent-removed');
+    expect(orphanOption).toBeTruthy();
+    const topicToggle = renderer.root.findByProps({ 'data-action': 'toggle-substitute-topic-sessions' });
+    expect(topicToggle.props.checked).toBe(true);
+  });
+});
