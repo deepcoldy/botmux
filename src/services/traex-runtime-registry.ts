@@ -22,7 +22,7 @@ import { execFileSync } from 'node:child_process';
 
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { PROCESS_TABLE_MAX_BUFFER } from '../utils/exec-limits.js';
-import { withExclusiveFileLock } from '../utils/file-flock.js';
+import { withExclusiveFileLock, withExclusiveFileLockAsync } from '../utils/file-flock.js';
 import { pidNotProvablyGone } from '../utils/process-alive.js';
 import {
   findProcessesRunningUnder,
@@ -96,6 +96,12 @@ interface TraexRuntimeRegistryFile {
 export interface TraexStartRequest {
   occupantId: string;
   comboKey: string;
+  /** Snapshot rows independently verified by the gate as differing ONLY in
+   * installation JSON whitespace. Transient admission proof, not persisted
+   * identity; never supplied by an unverified process/IPC observation.
+   * `isCurrent` is evaluated inside the registry lock and may re-hash bytes
+   * (stat stamps alone cannot detect a same-size rewrite on coarse clocks). */
+  formatCompatibleSnapshots?: readonly { occupantId: string; comboKey: string; snapshotDir: string; isCurrent: () => boolean | Promise<boolean> }[];
   installSignature?: string;
   /** Private snapshot directory this runtime execs from, when one is used.
    *  Recorded at `starting` so a daemon crash before `markRunning` can still be
@@ -527,16 +533,44 @@ function pruneDead(registry: TraexRuntimeRegistryFile, now: number): { occupants
   return { occupants: kept, pruned };
 }
 
-function blockersFor(occupants: readonly TraexRuntimeOccupant[], requestedComboKey: string): TraexRuntimeBlocker[] {
-  return occupants
-    .filter((occupant) => !contentCompatible(occupant.comboKey, requestedComboKey))
-    .map((occupant) => ({
+async function blockersFor(
+  occupants: readonly TraexRuntimeOccupant[],
+  requestedComboKey: string,
+  formatCompatibleSnapshots: NonNullable<TraexStartRequest['formatCompatibleSnapshots']> = [],
+): Promise<TraexRuntimeBlocker[]> {
+  const blockers: TraexRuntimeBlocker[] = [];
+  for (const occupant of occupants) {
+    if (contentCompatible(occupant.comboKey, requestedComboKey)) continue;
+    let formatExempt = false;
+    if (requestedComboKey.length > 0 && occupant.comboKey.length > 0) {
+      for (const proof of formatCompatibleSnapshots) {
+        if (proof.occupantId !== occupant.occupantId
+          || proof.comboKey !== occupant.comboKey
+          || proof.snapshotDir !== occupant.snapshotDir) continue;
+        // Evaluated inside the registry critical section; the gate's check
+        // re-hashes bytes so a coarse-timestamp stamp collision cannot exempt
+        // a rewritten snapshot. A rejecting check fails closed.
+        try {
+          if (await proof.isCurrent()) {
+            formatExempt = true;
+            break;
+          }
+        } catch {
+          formatExempt = false;
+          break;
+        }
+      }
+    }
+    if (formatExempt) continue;
+    blockers.push({
       occupantId: occupant.occupantId,
       comboKey: occupant.comboKey,
       phase: occupant.phase,
       fixedPath: occupant.fixedPath === true,
       ...(occupant.cliPid !== undefined ? { pid: occupant.cliPid } : {}),
-    }));
+    });
+  }
+  return blockers;
 }
 
 /**
@@ -584,7 +618,10 @@ export async function acquireTraexRuntimeStart(
   request: TraexStartRequest,
 ): Promise<TraexGateDecision> {
   const now = request.now ?? Date.now();
-  const locked = await withExclusiveFileLock(domain.lockPath, TRAEX_RUNTIME_LOCK_TIMEOUT_MS, () => {
+  // Async critical section: the format-compatibility freshness predicate may
+  // re-hash snapshot bytes inside the lock; the sync lock variant would not
+  // wait for that promise (and would release the flock early).
+  const locked = await withExclusiveFileLockAsync(domain.lockPath, TRAEX_RUNTIME_LOCK_TIMEOUT_MS, async () => {
     // Seed the relocated registry before the first read. Inside the flock and
     // before `readRegistry`, so a concurrent seeder cannot overwrite an
     // occupant this critical section is about to observe/register.
@@ -622,7 +659,9 @@ export async function acquireTraexRuntimeStart(
     // `force` registers occupancy without asserting content compatibility.
     // Used only for runtimes this worker did not start (adopt/reattach/...),
     // which must still make an incompatible start wait.
-    const blockers = request.force === true ? [] : blockersFor(remaining, effectiveComboKey);
+    const blockers = request.force === true
+      ? []
+      : await blockersFor(remaining, effectiveComboKey, request.formatCompatibleSnapshots);
     if (blockers.length > 0) {
       if (pruned.pruned.length > 0 || superseded.length > 0 || reconciled.changed) {
         writeRegistry(domain, { version: TRAEX_RUNTIME_REGISTRY_VERSION, occupants: remaining });

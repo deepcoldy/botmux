@@ -105,6 +105,7 @@ export function buildListenerSavePayload(
       scope: 'top_level',
     },
     ...(contentPolicy ? { contentPolicy } : {}),
+    ...(listener.preflight ? { preflight: { enabled: listener.preflight.enabled, prompt: listener.preflight.prompt.trim() } } : {}),
     replyPolicy: { mode: normalizeMessageListenerReplyMode(listener.replyPolicy?.mode), sessionMode: 'per_message' },
   };
 }

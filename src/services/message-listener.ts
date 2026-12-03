@@ -1,6 +1,7 @@
+import { createHash } from 'node:crypto';
 import { redactProtectedLarkEvent } from '../im/lark/protected-event.js';
 import { getAllBots, type BotState, type MessageListenerConfig } from '../bot-registry.js';
-import { extractCardContent, extractMentionIdentities, extractPostListenerText, unwrapUserDslContent } from '../im/lark/message-parser.js';
+import { extractCardContent, extractMentionIdentities, extractPostListenerText, extractResources, unwrapUserDslContent } from '../im/lark/message-parser.js';
 import { resolveCurrentChatBotOpenIdsByLarkAppIds } from '../im/lark/client.js';
 import { logger } from '../utils/logger.js';
 import { resolveListenerDocumentTitles } from './message-listener-document-titles.js';
@@ -11,6 +12,7 @@ export const MAX_MESSAGE_LISTENER_PROMPT_BYTES = 32 * 1024;
 export type MessageListenerSenderType = 'user' | 'bot';
 
 export interface MessageListenerMatch {
+  preflight?: { config: NonNullable<MessageListenerConfig['preflight']>; revision: string };
   autoCloseAfterCompletion?: boolean;
   name?: string;
   replyCardTitle?: string;
@@ -42,7 +44,7 @@ export function messageTypeOf(message: any): string {
   return String(message?.message_type ?? message?.msg_type ?? '').trim() || 'text';
 }
 
-function listenerMessageRawContent(message: any): string {
+export function listenerMessageRawContent(message: any): string {
   const content = message?.content ?? message?.body?.content;
   return typeof content === 'string' ? content : '';
 }
@@ -303,6 +305,10 @@ export function matchesContentPolicy(text: string, policy: MessageListenerConten
   return hits.some(Boolean);
 }
 
+export function listenerPreflightRevision(listener: MessageListenerConfig): string {
+  return createHash('sha256').update(JSON.stringify(listener)).digest('hex');
+}
+
 export function findMessageListenerForChat(bot: BotState, chatId: string): MessageListenerConfig | undefined {
   const listener = resolveEffectiveMessageListener(bot, chatId);
   if (!listener?.enabled) return undefined;
@@ -375,7 +381,11 @@ export function evaluateMessageListener(input: {
   const messageText = input.messageTextOverride ?? extractListenerMessageText(input.message);
   // A rich post containing only @nodes has no text projection, but can still
   // satisfy an identity-only rule. The content policy below verifies the @.
-  if (!messageText && (msgType === 'text' || msgType === 'post') && !listener.contentPolicy?.includeMentionedOpenIds?.length) return undefined;
+  if (!messageText && (msgType === 'text' || msgType === 'post') && !listener.contentPolicy?.includeMentionedOpenIds?.length) {
+    const hasImage = listener.preflight?.enabled && msgType === 'post'
+      && extractResources('post', listenerMessageRawContent(input.message)).some(resource => resource.type === 'image');
+    if (!hasImage) return undefined;
+  }
   const messageTitle = extractListenerMessageTitle(input.message);
 
   // Daemon-side keyword pre-filter: the shared choke point for the
@@ -391,6 +401,7 @@ export function evaluateMessageListener(input: {
     replyMode: normalizeMessageListenerReplyMode(listener.replyPolicy?.mode),
     sourceMessageId: messageId || undefined,
     ...(listener.autoCloseAfterCompletion === true ? { autoCloseAfterCompletion: true } : {}),
+    ...(listener.preflight?.enabled ? { preflight: { config: listener.preflight, revision: listenerPreflightRevision(listener) } } : {}),
     messageText,
     messageTitle,
     msgType,
