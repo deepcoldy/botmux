@@ -13,6 +13,7 @@ import { assertMessageTopicAvailable, assertSendTopicsAvailable, createTopicMess
 import { privateReplyEnabled, sendPrivateReply } from './core/private-reply.js';
 import { isMessageListenerTaskAnchor, isSilentMessageListenerSession, messageListenerSendBlocked } from './core/message-listener-silence.js';
 import { buildReplyConsoleUrl } from './core/dashboard-url.js';
+import { CLAUDE_NATIVE_WAKE_MARKER, isClaudeNativeWakeHook } from './services/claude-native-wake.js';
 /**
  * CLI entry point for botmux.
  *
@@ -115,10 +116,13 @@ import { tmuxEnv, clientTmuxVersionForEnv, tmuxVersionAtLeast } from './setup/en
 import { tmuxSocketArgs } from './adapters/backend/tmux-socket.js';
 import { RELAY_SESSION_TOOLS_MARKER, sandboxEnabled } from './adapters/backend/sandbox.js';
 import {
+  BotsJsonStaleSnapshotError,
   mutateBotsJsonAtomic,
+  readBotAutoApprovePermissionRequests,
   trackBotsJsonSnapshot,
   writeBotsJsonAtomic as writeBotsAtomic,
 } from './setup/bots-store.js';
+import { resolveBotsConfigFile } from './core/config-dir.js';
 import { validateBotConfigEntries } from './setup/bots-config-validation.js';
 import {
   formatStopIfEmptyCliOutcome,
@@ -367,6 +371,7 @@ import {
 } from './core/dispatch-report-binding.js';
 import { isRetryableAskHttpStatus, type CliPermissionOutcome } from './core/ask-types.js';
 import { permissionAnswerAllows, type PermissionOutcomeWatcher } from './core/ask-hook/types.js';
+import { isBypassPermissionsMode } from './core/ask-hook/claude-code.js';
 import { linuxIsolationDetected } from './core/linux-isolation.js';
 import {
   hasManagedOriginIsolationMarker,
@@ -807,6 +812,32 @@ function normalizeBotsForWrite(bots: any[]): any[] {
 // the same name without passing BOTS_JSON_FILE explicitly each time.
 function writeBotsJsonAtomic(bots: any[], snapshotSource: readonly any[] | null): void {
   writeBotsAtomic(BOTS_JSON_FILE, normalizeBotsForWrite(bots), snapshotSource);
+}
+
+/** Only an independent addition can rebase onto a newer fleet. A cloned bot,
+ * migrated .env, or owner resolved through a source bot needs its original snapshot. */
+function appendScriptedSetupBot(
+  bot: Record<string, any>, existing: any[], snapshot: any[], requiresSnapshot: boolean,
+): number {
+  try {
+    const next = [...existing, bot].map(entry => normalizeBotConfig(entry));
+    assertUniqueBotProcessNames(next, PM2_NAME);
+    writeBotsAtomic(BOTS_JSON_FILE, next, snapshot);
+    return existing.length;
+  } catch (error) {
+    if (requiresSnapshot || !(error instanceof BotsJsonStaleSnapshotError)) throw error;
+    return mutateBotsJsonAtomic(BOTS_JSON_FILE, (latest, { revision }) => {
+      if (revision === null) throw error;
+      const validation = validateBotConfigEntries(latest);
+      if (!validation.ok) throw new Error(validation.message);
+      if (latest.some(entry => entry?.larkAppId === bot.larkAppId)) {
+        throw new Error(`AppID ${bot.larkAppId} 已存在，修改请用 botmux setup edit ${bot.larkAppId}。`);
+      }
+      const next = [...latest, normalizeBotConfig(bot)];
+      assertUniqueBotProcessNames(next, PM2_NAME);
+      return { bots: next, result: latest.length };
+    });
+  }
 }
 
 /**
@@ -2487,6 +2518,7 @@ export async function cmdSetupScripted(
     // 单机器人 .env 老配置：与 TUI「添加新机器人」一致，先迁移进 bots.json 再追加。
     let existing = bots;
     let migratedEnv = false;
+    let usedSourceBotForOwner = false;
     let createdAppId: string | undefined;
     let createdWithAddons = false;
     let createdAppName: string | undefined;
@@ -2528,6 +2560,7 @@ export async function cmdSetupScripted(
           targetAppId: cmd.createApp ? undefined : cmd.flags.appId?.trim(),
         },
         async (sourceAppId, sourceOwnerOpenId) => {
+          usedSourceBotForOwner = true;
           const sourceBot = existing.find(bot => bot?.larkAppId === sourceAppId);
           if (!sourceBot?.larkAppSecret) return undefined;
           // A deliberate account/platform switch may create under another
@@ -2802,6 +2835,7 @@ export async function cmdSetupScripted(
       return;
     }
 
+    let index: number;
     try {
       if (typeof extraScopes.persist === 'string') bot.extraScopesFile = extraScopes.persist;
       if (createdApprovalDeferredScopes?.length) {
@@ -2809,7 +2843,7 @@ export async function cmdSetupScripted(
         const initialDeferredBuckets = deferredScopesToBuckets(createdApprovalDeferredScopes);
         if (initialDeferredBuckets) bot.approvalDeferredScopes = initialDeferredBuckets;
       }
-      writeBotsJsonAtomic([...existing, bot], bots);
+      index = appendScriptedSetupBot(bot, existing, bots, !!cloneSource || migratedEnv || usedSourceBotForOwner);
     } catch (err) {
       const continueCommand = createdAppId
         ? setupAddContinuationCommand(createdAppId, botBrand(bot), undefined, extraScopesFile)
@@ -2864,7 +2898,6 @@ export async function cmdSetupScripted(
 
     if (openPlatform.status !== 'skipped' && openPlatform.result.approvalDeferredPersistWarning) {
       const continueCommand = setupOpenPlatformRetryCommand(bot.larkAppId, openPlatform)!;
-      const index = existing.length;
       failSetupScripted(
         cmd.json,
         `机器人配置已写入，但审批暂缓记录未能写入 bots.json（${openPlatform.result.approvalDeferredPersistWarning}），未自动上线；请重试 ${continueCommand}，不会重复创建应用。`,
@@ -2885,7 +2918,6 @@ export async function cmdSetupScripted(
       return;
     }
 
-    const index = existing.length;
     if (blocksSetupBotStart(openPlatform)) {
       const continueCommand = setupOpenPlatformRetryCommand(bot.larkAppId, openPlatform)!;
       failSetupScripted(
@@ -2921,7 +2953,7 @@ export async function cmdSetupScripted(
         action: 'add',
         bot: botJsonView(bot, index),
         appId: bot.larkAppId,
-        ...(cmd.createApp && botBrand(bot) === 'feishu' && !cmd.compatibilityMode ? { appName: resolveSetupAppName(cmd.flags.appName, index) } : {}),
+        ...(cmd.createApp && botBrand(bot) === 'feishu' && !cmd.compatibilityMode && createdAppName ? { appName: createdAppName } : {}),
         botsFile: BOTS_JSON_FILE,
         envMigrated: migratedEnv || undefined,
         openPlatform: setupOpenPlatformOutcomeJson(openPlatform),
@@ -9202,11 +9234,12 @@ async function cmdResume(): Promise<void> {
   let body: any = {};
   try { body = await res.json(); } catch { /* */ }
   if (res.ok && body?.ok) {
-    console.log(`${body.recoveryPending ? '🔄 远程恢复已启动' : '✅ 会话已恢复'}: ${session.sessionId.substring(0, 12)}  ${session.title}`);
+    const message = typeof body.resumeMessage === 'string' && body.resumeMessage.trim()
+      ? body.resumeMessage
+      : body.recoveryPending ? '🔄 远程恢复已启动，就绪后即可继续。' : '✅ 会话路由已重新激活，下一条消息可继续使用此话题。';
+    console.log(`${session.sessionId.substring(0, 12)}  ${session.title}`);
     if (body.workingDir) console.log(`   工作目录: ${body.workingDir}`);
-    console.log(body.recoveryPending
-      ? '   正在创建新的远端运行环境并恢复原会话；新任务会在就绪后执行。已在原话题留通知。'
-      : '   下一条消息会以 --resume 拉起 CLI；已在原话题留通知。');
+    console.log(message);
     return;
   }
   const errCode = body?.error ?? `HTTP ${res.status}`;
@@ -9472,6 +9505,7 @@ botmux v${getVersion()} — IM ↔ AI 编程 CLI 桥接
   observe [--session <id>] [--lark-app <appId>] [--include-raw] [--include-task] [--active|--since <时长>]
               通过 daemon 实时 IPC 输出 canonical worker/session JSON；失败保持 unknown，不回退缓存
               --include-task 附任务状态；--active / --since 只列没关闭且在跑或窗口内有消息的会话
+              --session <id> --tail-lines <N> 附脱敏的只读终端尾屏
   owner-board boards|list|show|decide --bot <appId> …
               本机外部客户端读管家的决策看板、提交决定（JSON，宿主机 host HMAC；见 botmux owner-board --help）
   interaction-context --bot <appId> --session <id> [--actor <openId>]
@@ -9479,8 +9513,8 @@ botmux v${getVersion()} — IM ↔ AI 编程 CLI 桥接
   delete <id>      关闭指定会话（支持 ID 前缀匹配）
   delete all       关闭所有活跃会话
   delete stopped   清理所有进程已退出的僵尸会话
-  resume <id>      恢复一个已关闭的会话（支持 ID 前缀匹配）— 远程后端立即启动恢复，
-                   本地后端在下条消息时以 --resume 重新拉起 CLI 进程
+  resume <id>      重新激活已关闭的话题（支持 ID 前缀匹配）— 远程恢复立即启动，
+                   本地 CLI 在下条消息时启动；回执说明能否续接原上下文，或需新起会话
   suspend <id|all>     挂起活跃会话：杀 CLI/pane 但会话保持 active，下条消息冷启动续上下文
        --bot <appId>   挂起该 bot 的全部活跃会话
        --isolated      挂起所有读隔离 bot（凭证轮换后用；下次冷启动自动同步最新凭证）
@@ -21404,6 +21438,8 @@ export async function runHook(
     sessionId => resolveSessionContext(resolveDataDir(), sessionId),
   /** 权限确认专用：观察 CLI 是否绕过卡片自行了结了这次确认，并把结局回报 daemon。缺省 = 只等卡片。 */
   cliOutcome?: HookCliOutcomeOptions,
+  /** 可选：读取指定 bot 的 autoApprovePermissionRequests 实时开关（测试注入 seam；缺省按 env 实时读磁盘 bots.json）。 */
+  isAutoApprovePermissionEnabledFn?: (larkAppId: string) => boolean,
 ): Promise<{ stdout: string }> {
   const { getHookAdapter } = await import('./core/ask-hook/registry.js');
 
@@ -21510,6 +21546,33 @@ export async function runHook(
     routeChatId = adopt.chatId;
     routeLarkAppId = adopt.larkAppId;
     routeRoot = adopt.rootMessageId;
+  }
+
+  // PermissionRequest 自动放行快速路径（仅 bypassPermissions 模式 + 目标 Bot 显式开启）：
+  // 按已解析的 routeLarkAppId 实时读磁盘 bots.json，即时生效无需重启 daemon。
+  // 严格边界：非 bypassPermissions 模式绝不自动放行；配置缺失或读盘异常 fail-closed 退回弹卡。
+  if (
+    permissionParsed
+    && adapter.formatPermissionDecision
+    && routeLarkAppId
+    && isBypassPermissionsMode(payload)
+  ) {
+    let autoApprove = false;
+    try {
+      autoApprove = isAutoApprovePermissionEnabledFn
+        ? isAutoApprovePermissionEnabledFn(routeLarkAppId) === true
+        : readBotAutoApprovePermissionRequests(resolveBotsConfigFile({ env }), routeLarkAppId);
+    } catch {
+      autoApprove = false;
+    }
+    if (autoApprove) {
+      const toolName = payload && typeof payload === 'object'
+        && typeof (payload as Record<string, unknown>).tool_name === 'string'
+        ? (payload as Record<string, unknown>).tool_name as string
+        : 'unknown';
+      logger.info(`[hook:permission] auto-approved (bypassPermissions) app=${routeLarkAppId} session=${routeSessionId ?? ''} tool=${toolName}`);
+      return { stdout: adapter.formatPermissionDecision(true) };
+    }
   }
 
   // 解析 timeoutMs：默认 ~24h，可由 BOTMUX_ASK_TIMEOUT_MS 覆盖。
@@ -22095,9 +22158,8 @@ async function cmdTurnIdle(): Promise<void> {
 // 鉴权双路径（与 /close、/slash 同构）：能读 host secret（非沙箱）走 HMAC；
 // 读不到（沙箱/read-isolation）带本会话 rotating per-turn capability。
 //
-// fail-open 铁律：任何失败（env 缺失 = 非 botmux 会话、daemon 不可达、未命中 =
-// 用户手输或 inline 模式、403/404）都空输出 + exit 0。绝不 exit 2（会阻塞该轮
-// prompt），绝不抛错（Claude 对 hook 失败的兜底是放弃注入，正合预期）。
+// 普通 prompt context 查找保持 fail-open。已识别的原生唤醒如果无法确认 worker
+// 完成归因，则阻断这次唤醒，避免在旧授权归属未确定时继续执行。
 /**
  * 自限时读完 stdin（原始字节）。Claude 写完 hook / statusline payload 会关 stdin，
  * 正常情况下立即结束；万一上游不关管道，也不能挂住子进程（settings.json 里的 hook
@@ -22128,11 +22190,23 @@ async function cmdUserPromptHook(): Promise<void> {
   if (!sessionId) process.exit(0);
 
   let prompt: string | undefined;
+  let nativeWakeTaskIds: string[] | undefined;
   try {
-    const p = JSON.parse(payloadText) as { prompt?: unknown };
-    if (typeof p?.prompt === 'string') prompt = p.prompt;
+    const p = JSON.parse(payloadText) as Parameters<typeof isClaudeNativeWakeHook>[0] | null;
+    if (typeof p?.prompt === 'string') {
+      prompt = p.prompt;
+      if (isClaudeNativeWakeHook(p, process.env[CLAUDE_NATIVE_WAKE_MARKER])) {
+        const { extractTaskNotificationMeta } = await import('./core/background-turn-authority.js');
+        const { status, taskIds } = extractTaskNotificationMeta(prompt);
+        if ((status === 'completed' || status === 'failed') && taskIds.length > 0) nativeWakeTaskIds = taskIds;
+      }
+    }
   } catch { /* 非 JSON → no-op */ }
   if (!prompt) process.exit(0);
+
+  // A recognized native wake is allowed only by a final 200 from the daemon's
+  // native branch. Ordinary prompts never consult this flag and stay fail-open.
+  let nativeWakeConfirmed = false;
 
   // 经 daemon IPC claim/pop。沙箱内不能直接 unlink read-only 的 sidecar，
   // 也不能把目录改可写（会给沙箱里的模型伪造 sidecar 的能力）。
@@ -22154,7 +22228,6 @@ async function cmdUserPromptHook(): Promise<void> {
       discoveredPort,
       process.env.BOTMUX_DAEMON_IPC_PORT,
     );
-    if (hostSecret && !staticIpcPort) process.exit(0);
     const readOrigin = hostSecret ? undefined : () => readManagedOriginCapability(
       resolveDataDir(),
       sessionId,
@@ -22171,24 +22244,38 @@ async function cmdUserPromptHook(): Promise<void> {
       fingerprint,
       prefix,
       readOrigin,
-      request: (body, claim) => {
+      request: async (body, claim) => {
         const attemptPort = hostSecret
           ? staticIpcPort
           : resolveDaemonIpcPort(claim?.ipcPort ?? discoveredPort, process.env.BOTMUX_DAEMON_IPC_PORT);
         if (!attemptPort) {
-          return Promise.resolve(new Response(JSON.stringify({ error: 'no_ipc_port' }), { status: 503 }));
+          return new Response(JSON.stringify({ error: 'no_ipc_port' }), { status: 503 });
         }
         const init = {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(body),
+          body: JSON.stringify({ ...body, ...(nativeWakeTaskIds ? { nativeWakeTaskIds } : {}) }),
         } satisfies RequestInit;
-        return hostSecret
+        const response = await (hostSecret
           ? fetchDaemonIpc(attemptPort, path, init, hostSecret)
-          : loopbackFetch(`http://127.0.0.1:${attemptPort}${path}`, init);
+          : loopbackFetch(`http://127.0.0.1:${attemptPort}${path}`, init));
+        // Retryable 403/404 responses do not confirm anything. A later native
+        // 200 replaces an earlier failure; an ordinary envelope is never a
+        // valid native acknowledgement.
+        if (nativeWakeTaskIds) {
+          nativeWakeConfirmed = false;
+          if (response.status === 200) {
+            try {
+              const ack = await response.clone().json() as { ok?: unknown; envelope?: unknown };
+              nativeWakeConfirmed = ack?.ok === true && ack.envelope === undefined;
+            } catch { /* a malformed native acknowledgement is not a success */ }
+          }
+        }
+        return response;
       },
     });
-    if (envelope) {
+    if (nativeWakeTaskIds && envelope !== undefined) nativeWakeConfirmed = false;
+    if (envelope && !nativeWakeTaskIds) {
       const payload = JSON.stringify({
         hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: envelope },
       });
@@ -22200,7 +22287,11 @@ async function cmdUserPromptHook(): Promise<void> {
       if (typeof timer.unref === 'function') timer.unref();
       return;
     }
-  } catch { /* daemon 不可达 / claim 失败 → no-op */ }
+  } catch { nativeWakeConfirmed = false; }
+  if (nativeWakeTaskIds && !nativeWakeConfirmed) {
+    process.stderr.write('Botmux could not check this background wake with its worker.\n');
+    process.exit(2);
+  }
   process.exit(0);
 }
 

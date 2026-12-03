@@ -6,6 +6,7 @@ import {
   openSync,
   readSync,
   statSync,
+  type Stats,
 } from 'node:fs';
 
 export interface JsonlCursor {
@@ -16,6 +17,7 @@ export interface JsonlCursor {
 export interface JsonlScanOptions {
   endOffset?: number;
   chunkSize?: number;
+  expectedStat?: Stats;
   onLine?: (line: string, lineStart: number) => void;
   onError?: (error: unknown) => void;
 }
@@ -84,6 +86,11 @@ export function scanJsonlFromFd(fd: number, fromOffset: number, opts: JsonlScanO
   return scanJsonlFromOpenFd(fd, fromOffset, opts);
 }
 
+function matchesSnapshot(actual: Stats, expected: Stats): boolean {
+  return actual.dev === expected.dev && actual.ino === expected.ino && actual.size === expected.size
+    && actual.mtimeMs === expected.mtimeMs && actual.ctimeMs === expected.ctimeMs;
+}
+
 /**
  * Scan an append-only JSONL file from `fromOffset` using chunked reads. Calls
  * `onLine` for each COMPLETE line, and returns the durable byte frontier plus
@@ -97,10 +104,17 @@ export function scanJsonlFromOffset(path: string, fromOffset: number, opts: Json
     // hanging the daemon. Validate the opened fd (rather than only the path)
     // so directories/devices and the stat→open replacement window fail closed.
     fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
-    if (!fstatSync(fd).isFile()) {
+    const opened = fstatSync(fd);
+    if (!opened.isFile()) {
       throw new Error(`JSONL source is not a regular file: ${path}`);
     }
-    return scanJsonlFromOpenFd(fd, fromOffset, opts);
+    const expected = opts.expectedStat;
+    if (expected && !matchesSnapshot(opened, expected)) return null;
+    const scanned = scanJsonlFromOpenFd(fd, fromOffset, opts);
+    if (scanned && expected && (!matchesSnapshot(fstatSync(fd), expected) || !matchesSnapshot(statSync(path), expected))) {
+      return null;
+    }
+    return scanned;
   } catch (error) {
     opts.onError?.(error);
     return null;

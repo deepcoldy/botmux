@@ -118,6 +118,8 @@ export interface TokenStore {
   token_type: string;
   expires_at: string;           // ISO 8601
   refresh_expires_at: string;   // ISO 8601
+  /** Wall-clock start of the explicit authorization flow, preserved on refresh. */
+  authorizationStartedAt?: number;
   scope: string;
   /**
    * token 所属应用 / 品牌。旧的单文件没有这两个字段（undefined）——按"属于升级前
@@ -509,6 +511,32 @@ export function clearUserToken(appId: string, brand: Brand, openId: string): boo
   }, { maxWaitMs: 30_000 });
 }
 
+/** Revoke a legacy per-app token only after a trusted open_id→person mapping
+ * proves its owner. The cutoff preserves an explicit login made after logout
+ * all. `beforeRevoke` runs under the token lock so the caller can fence the
+ * corresponding published CLI identities before the token epoch advances. */
+export function revokeLegacyUserTokenForKnownOwner(
+  appId: string, openId: string, cutoffMs: number, beforeRevoke?: () => void,
+): boolean {
+  if (!isUsableOpenId(openId) || !APP_ID_RE.test(appId)) return false;
+  const path = tokenPathForApp(appId, openId);
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  return withFileLockSync(path, () => {
+    const current = loadTokenFromPath(path);
+    if (!current || current.openId !== openId || (current.appId !== undefined && current.appId !== appId)) return false;
+    const startedAt = current.authorizationStartedAt;
+    // Only an explicitly post-tombstone flow is safe to keep. A newer mtime
+    // can equally be a pre-logout callback/poll/refresh completing late.
+    if (typeof startedAt === 'number' && Number.isFinite(startedAt) && startedAt > cutoffMs) return false;
+    beforeRevoke?.();
+    writeUserTokenEpochUnlocked(appId, openId, readUserTokenEpochUnlocked(appId, openId) + 1);
+    try { unlinkSync(path); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    return true;
+  }, { maxWaitMs: 30_000 });
+}
+
 // ─── Token refresh ────────────────────────────────────────────────────────────
 
 async function refreshToken(
@@ -546,6 +574,7 @@ async function refreshToken(
         ? new Date(now.getTime() + data.refresh_token_expires_in * 1000).toISOString()
         : token.refresh_expires_at,
       scope: data.scope || token.scope,
+      ...(token.authorizationStartedAt !== undefined ? { authorizationStartedAt: token.authorizationStartedAt } : {}),
       appId,
       brand,
       // 归属不因刷新而改变——刷新的是同一个人的 token。旧文件没有 openId 时保持
@@ -774,6 +803,7 @@ export async function requestUserAuthorization(
 }> {
   if (!isUsableOpenId(openId) || !isCurrent()) throw new Error('authorization_origin_changed');
   const authEpoch = readUserTokenEpoch(appId, openId);
+  const authorizationStartedAt = Date.now();
   const scopes = authorizationScopes(appId, brand, extraScopes, openId);
   const response = await fetch(`${larkHosts(brand).accounts}/oauth/v1/device_authorization`, {
     method: 'POST',
@@ -868,6 +898,7 @@ export async function requestUserAuthorization(
           ? new Date(now + data.refresh_token_expires_in * 1_000).toISOString()
           : '',
         scope: data.scope,
+        authorizationStartedAt,
         appId,
         brand,
         openId,
@@ -1244,6 +1275,7 @@ export async function handleCallbackUrlDetailed(url: string): Promise<{ message:
         ? new Date(now.getTime() + data.refresh_token_expires_in * 1000).toISOString()
         : '',
       scope: data.scope,
+      authorizationStartedAt: pending.createdAt,
       appId: pending.appId,
       brand: pending.brand,
       openId: ownerOpenId,
