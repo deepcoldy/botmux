@@ -389,10 +389,11 @@ describe('buildDmgRetryOptions ownership-scoped cleanup', () => {
       expect(() => createDmgWithRetry(options)).toThrow(/Resource busy/);
       const detaches = fake.calls.filter((c) => c.args[0] === 'detach');
       expect(detaches).toHaveLength(DMG_CREATE_MAX_ATTEMPTS - 1);
-      expect(detaches.map((c) => c.args.join(' '))).toEqual([
-        'detach /Volumes/Botmux -force',
-        'detach /Volumes/Botmux -force',
-      ]);
+      const expectedDetachArgs = Array.from(
+        { length: DMG_CREATE_MAX_ATTEMPTS - 1 },
+        () => 'detach /Volumes/Botmux -force',
+      );
+      expect(detaches.map((c) => c.args.join(' '))).toEqual(expectedDetachArgs);
       expect(logs.some((line) => line.includes('detach /Volumes/Botmux failed'))).toBe(true);
     } finally {
       console.log = originalLog;
