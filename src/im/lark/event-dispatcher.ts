@@ -6373,6 +6373,7 @@ export interface LarkEventDispatcherRuntimeOptions {
 interface PrimaryProcessContext {
   message: DurableLarkMessageClaim;
   context: DurableLarkCanonicalHandlerContext;
+  dispatchScreenedListener?: () => Promise<DurableLarkCanonicalHandlerResult>;
 }
 
 /** Build routing once. In primary mode every replica connects WS; the
@@ -6565,6 +6566,24 @@ export function createLarkEventDispatcherRuntime(
     if (runtimeOptions.readPrimarySession) {
       ctx.readPrimarySession = runtimeOptions.readPrimarySession;
     }
+  };
+
+  const dispatchPrimaryMessage = async (
+    payload: PendingForwardTopicPayload,
+    primary: PrimaryProcessContext,
+  ): Promise<DurableLarkCanonicalHandlerResult | void> => {
+    preparePrimaryRoutingContext(payload.ctx, primary);
+    const dispatch = async () => {
+      await dispatchHumanMessage(payload);
+      return primaryResult(payload.ctx, primary);
+    };
+    if (payload.ctx.messageListener?.preflight) {
+      // Let other independently claimed topic rows use the chat's local
+      // routing queue while the owning Inbox handler awaits this dispatch.
+      primary.dispatchScreenedListener = dispatch;
+      return;
+    }
+    return dispatch();
   };
 
   const assertPrimaryRouteOwner = async (
@@ -7025,15 +7044,14 @@ export function createLarkEventDispatcherRuntime(
             larkAppId,
           });
           if (primary) {
-            preparePrimaryRoutingContext(listenerPayload.ctx, primary);
             if (botMessageListener.preflight) {
               listenerPayload.ensurePrimaryOwner = () => assertPrimaryRouteOwner(listenerPayload.ctx, primary);
             }
-            await dispatchHumanMessage(listenerPayload);
-            return primaryResult(listenerPayload.ctx, primary);
+            return await dispatchPrimaryMessage(listenerPayload, primary);
           }
-          await dispatchHumanMessage(listenerPayload)
+          const dispatch = dispatchHumanMessage(listenerPayload)
             .catch(err => logger.error(`Error handling bot message listener event: ${err}`));
+          if (!botMessageListener.preflight) await dispatch;
           return;
         }
         const explicitlyMentionedThisBot = isBotMentioned(larkAppId, message, undefined);
@@ -8702,11 +8720,7 @@ export function createLarkEventDispatcherRuntime(
       // release the raw lane so independent topics in the same chat can run
       // concurrently. Same-anchor handlers remain strictly serialized by
       // dispatchHumanMessage's canonical queue.
-      if (primary) {
-        preparePrimaryRoutingContext(ctx, primary);
-        await dispatchHumanMessage(payload);
-        return primaryResult(ctx, primary);
-      }
+      if (primary) return await dispatchPrimaryMessage(payload, primary);
       // Join the per-anchor tail even after sessionsRestored flips true: the
       // restored flush may still be running, and this message may have crossed
       // its own async gates while readiness was published.
@@ -9890,7 +9904,7 @@ export function createLarkEventDispatcherRuntime(
       if (message.eventType === 'lark.im.message.receive_v1') {
         message = { ...message, data: normalizeInboundTextEvent(redactProtectedLarkEvent(message.data as any, config.session.dataDir)) };
       }
-      const primary = { message, context };
+      const primary: PrimaryProcessContext = { message, context };
       const result = await serializeByAnchor(
         message.partitionKey,
         async () => {
@@ -9960,6 +9974,9 @@ export function createLarkEventDispatcherRuntime(
         },
         0,
       );
+      // The durable claim stays live until the screened dispatch settles.
+      // A keyless row is still a durable whole-chat ordering barrier.
+      if (primary.dispatchScreenedListener) return await primary.dispatchScreenedListener();
       return result ?? { kind: 'ignored', reason: 'message was filtered before canonical admission' };
     },
   };
