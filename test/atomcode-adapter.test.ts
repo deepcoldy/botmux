@@ -157,13 +157,20 @@ describe('AtomCode CLI adapter', () => {
 [models.fast]
 account = "a"
 model = "m-fast"
+context_window = 262144
+reasoning_effort = "high"
 
 [providers.smart]
 type = "openai"
 model = "m-smart"
+context_window = 512000
 `);
     const adapter = createAtomcodeAdapter('/bin/true');
     expect(await adapter.detectModels?.({ env: { ATOMCODE_HOME: dir } })).toEqual(['fast', 'smart']);
+    expect(await adapter.detectModelCapabilities?.({ env: { ATOMCODE_HOME: dir } })).toEqual([
+      { slug: 'fast', serviceTiers: [], reasoningEfforts: ['high', 'max'], contextWindow: 262144, defaultReasoningEffort: 'high' },
+      { slug: 'smart', serviceTiers: [], reasoningEfforts: ['high', 'max'], contextWindow: 512000 },
+    ]);
 
     const writes: string[] = [];
     const pty = { write: vi.fn((chunk: string) => { writes.push(chunk); return true; }) };

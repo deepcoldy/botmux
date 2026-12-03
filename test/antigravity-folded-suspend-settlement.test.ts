@@ -1428,4 +1428,50 @@ describe('Antigravity cold-resume restart interruption scan & journal recovery',
     const scan = drainAntigravityTranscriptForRestartScan(fullPath, firstLineLen, RESUME_BEFORE_MS);
     expect(antigravityRestartTurnOpen(scan, RESUME_BEFORE_MS)).toBe(true);
   });
+
+  it('does not misreport interruption on cold resume after schedule(TimerCondition="any") was silently cancelled by command completion, while keeping turnOpen=true if timer fired first', () => {
+    const cmdId = `${CONVERSATION_ID}/task-184`;
+    const timerId = `${CONVERSATION_ID}/task-196`;
+    const commonPrefix = [
+      userRecord(182, '2026-12-01T17:00:00Z', HOST_TURN_ID, 'Run command and wait'),
+      {
+        step_index: 183,
+        created_at: '2026-12-01T17:00:01Z',
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        tool_calls: [{ name: 'run_command', args: { CommandLine: 'bun run build' } }],
+      },
+      bgRunningRecord(184, '2026-12-01T17:00:02Z', cmdId, 'bun run build'),
+      {
+        step_index: 195,
+        created_at: '2026-12-01T17:00:03Z',
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        tool_calls: [{
+          name: 'schedule',
+          args: { DurationSeconds: 20, Prompt: 'Check build', TimerCondition: 'any' },
+        }],
+      },
+      bgRunningRecord(196, '2026-12-01T17:00:04Z', timerId, 'Timer: 20s, Prompt: Check build'),
+      plannerRecord(197, '2026-12-01T17:00:05Z', 'Waiting for build...'),
+    ];
+
+    // Command finishes before timer -> timer silently cancelled -> cold resume must report clean idle.
+    writePaired([
+      ...commonPrefix,
+      bgDoneSystemRecord(198, '2026-12-01T17:00:12Z', cmdId),
+      plannerRecord(199, '2026-12-01T17:00:13Z', 'BOTMUX_NOTHING_TO_SEND'),
+    ]);
+    expect(runScan().pendingRestartInterruption).toBeUndefined();
+
+    // Control invariant: timer fires FIRST while real command task-184 is STILL RUNNING -> turnOpen=true.
+    writePaired([
+      ...commonPrefix,
+      bgDoneSystemRecord(198, '2026-12-01T17:00:24Z', timerId, 'Check build'),
+      plannerRecord(199, '2026-12-01T17:00:25Z', 'Build still running...'),
+    ]);
+    expect(runScan().pendingRestartInterruption).toEqual({ turnOpen: true, tasks: [] });
+  });
 });

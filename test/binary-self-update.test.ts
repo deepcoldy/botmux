@@ -36,7 +36,15 @@ import {
   mainPackageRootForSubpackageBinary,
   resolveUpdateStrategy,
 } from '../src/core/binary-install-shape.js';
-import { isMuslHost, releaseAssetName, releaseAssetBaseUrl, replaceStandaloneBinary, applyStandaloneUpdate } from '../src/core/binary-self-update.js';
+import {
+  binaryBackupPath,
+  isMuslHost,
+  releaseAssetName,
+  releaseAssetBaseUrl,
+  replaceStandaloneBinary,
+  rollbackStandaloneBinary,
+  applyStandaloneUpdate,
+} from '../src/core/binary-self-update.js';
 import { parseUpdateTarget } from '../src/core/update-check.js';
 import { standaloneSleep } from './helpers/standalone-sleep.js';
 import type { BinaryUpdateProgress } from '../src/core/binary-self-update.js';
@@ -976,7 +984,7 @@ describe('replaceStandaloneBinary — atomic swap of a live executable', () => {
     });
     await replaceStandaloneBinary('3.99.0', target, {
       fetchStream: async () => stream,
-      fetchChecksum: async () => null,
+      fetchChecksum: async () => sha256(payload),
       probeBinary: probeOk,
       onProgress: event => events.push({ ...event }),
     });
@@ -1009,7 +1017,7 @@ describe('replaceStandaloneBinary — atomic swap of a live executable', () => {
     const events: BinaryUpdateProgress[] = [];
     await replaceStandaloneBinary('3.99.0', target, {
       fetchStream: async () => Readable.from([payload]),
-      fetchChecksum: async () => null,
+      fetchChecksum: async () => sha256(payload),
       probeBinary: probeOk,
       onProgress: event => events.push({ ...event }),
     });
@@ -1032,17 +1040,151 @@ describe('replaceStandaloneBinary — atomic swap of a live executable', () => {
       .toEqual(['botmux']);
   });
 
-  it('a truncated download (no checksum published) is rejected, not installed', async () => {
-    // GitHub serving an HTML error page is the real shape here: a few hundred
-    // bytes that would replace a working 100MB+ executable.
+  it('FAIL CLOSED: missing or malformed .sha256 on GitHub fallback aborts without touching the working binary', async () => {
+    for (const badChecksum of [null, '', 'not-a-sha256', 'z'.repeat(64)]) {
+      const dir = tmp();
+      const target = join(dir, 'botmux');
+      writeFileSync(target, 'OLD BINARY', { mode: 0o755 });
+      const payload = fakeAsset();
+      await expect(replaceStandaloneBinary('3.99.0', target, {
+        fetchStream: async () => Readable.from([payload]),
+        fetchChecksum: async () => badChecksum,
+        probeBinary: probeOk,
+      })).rejects.toThrow(/SHA-256/);
+      expect(readFileSync(target, 'utf-8')).toBe('OLD BINARY');
+      expect(execFileSync('ls', ['-A', dir], { encoding: 'utf-8' }).trim().split('\n').sort())
+        .toEqual(['botmux']);
+    }
+  });
+
+  it('a truncated download is rejected even if its checksum matches, leaving the working binary intact', async () => {
+    // GitHub serving an HTML error page (or a corrupt tiny artifact) must never
+    // replace a working 100MB+ executable.
     const dir = tmp();
     const target = join(dir, 'botmux');
     writeFileSync(target, 'OLD BINARY', { mode: 0o755 });
+    const tiny = Buffer.from('<html>404 Not Found</html>');
     await expect(replaceStandaloneBinary('3.99.0', target, {
-      fetchStream: async () => Readable.from([Buffer.from('<html>404 Not Found</html>')]),
-      fetchChecksum: async () => null, // release published no .sha256
+      fetchStream: async () => Readable.from([tiny]),
+      fetchChecksum: async () => sha256(tiny),
     })).rejects.toThrow(/字节/);
     expect(readFileSync(target, 'utf-8')).toBe('OLD BINARY');
+    expect(execFileSync('ls', ['-A', dir], { encoding: 'utf-8' }).trim().split('\n').sort())
+      .toEqual(['botmux']);
+  });
+
+  it('preserves a .prev backup before swapping and returns backupPath + installedIdentity', async () => {
+    const dir = tmp();
+    const target = join(dir, 'botmux');
+    writeFileSync(target, 'OLD BINARY v1', { mode: 0o755 });
+    const oldIno = statSync(target).ino;
+    const payload = fakeAsset(0x55);
+    const result = await replaceStandaloneBinary('3.99.0', target, {
+      fetchStream: async () => Readable.from([payload]),
+      fetchChecksum: async () => sha256(payload),
+      probeBinary: probeOk,
+    });
+    const backup = binaryBackupPath(target);
+    expect(result.backupPath).toBe(backup);
+    expect(result.installedIdentity).toBeDefined();
+    expect(result.installedIdentity?.ino).toBe(statSync(target).ino);
+    expect(readFileSync(target)).toEqual(payload);
+    expect(readFileSync(backup, 'utf-8')).toBe('OLD BINARY v1');
+    expect(statSync(backup).ino).toBe(oldIno);
+  });
+
+  it('automatically rolls back from .prev when the post-swap probe fails', async () => {
+    const dir = tmp();
+    const target = join(dir, 'botmux');
+    writeFileSync(target, 'WORKING OLD BINARY', { mode: 0o755 });
+    const oldIno = statSync(target).ino;
+    const payload = fakeAsset(0x56);
+    await expect(replaceStandaloneBinary('3.99.0', target, {
+      fetchStream: async () => Readable.from([payload]),
+      fetchChecksum: async () => sha256(payload),
+      probeBinary: probeOk,
+      postSwapProbeBinary: () => ({ status: 137, stderr: 'SIGKILL after swap' }),
+    })).rejects.toThrow(/已自动回滚/);
+    expect(readFileSync(target, 'utf-8')).toBe('WORKING OLD BINARY');
+    expect(statSync(target).ino).toBe(oldIno);
+    expect(execFileSync('ls', ['-A', dir], { encoding: 'utf-8' }).trim().split('\n').sort())
+      .toEqual(['botmux']);
+  });
+
+  it('automatically rolls back from .prev when post-swap verifyInstalled throws', async () => {
+    const dir = tmp();
+    const target = join(dir, 'botmux');
+    writeFileSync(target, 'WORKING OLD BINARY', { mode: 0o755 });
+    const payload = fakeAsset(0x57);
+    await expect(replaceStandaloneBinary('3.99.0', target, {
+      fetchStream: async () => Readable.from([payload]),
+      fetchChecksum: async () => sha256(payload),
+      probeBinary: probeOk,
+      verifyInstalled: async () => { throw new Error('fleet failed to boot'); },
+    })).rejects.toThrow(/已自动回滚[\s\S]*fleet failed to boot/);
+    expect(readFileSync(target, 'utf-8')).toBe('WORKING OLD BINARY');
+    expect(execFileSync('ls', ['-A', dir], { encoding: 'utf-8' }).trim().split('\n').sort())
+      .toEqual(['botmux']);
+  });
+
+  it('removes a bad fresh install on post-swap failure without adopting an unrelated .prev', async () => {
+    const dir = tmp();
+    const target = join(dir, 'botmux');
+    const strayPrev = binaryBackupPath(target);
+    writeFileSync(strayPrev, 'UNRELATED STRAY', { mode: 0o755 });
+    const payload = fakeAsset(0x58);
+    await expect(replaceStandaloneBinary('3.99.0', target, {
+      fetchStream: async () => Readable.from([payload]),
+      fetchChecksum: async () => sha256(payload),
+      probeBinary: probeOk,
+      postSwapProbeBinary: () => ({ status: 1, stderr: 'bad fresh install' }),
+    })).rejects.toThrow(/已移除异常文件/);
+    expect(() => statSync(target)).toThrow();
+    expect(readFileSync(strayPrev, 'utf-8')).toBe('UNRELATED STRAY');
+  });
+
+  it('rollbackStandaloneBinary restores .prev and refuses to clobber a concurrent update', async () => {
+    const dir = tmp();
+    const target = join(dir, 'botmux');
+    writeFileSync(target, 'OLD v1', { mode: 0o755 });
+    const payload = fakeAsset(0x59);
+    const updated = await replaceStandaloneBinary('3.99.0', target, {
+      fetchStream: async () => Readable.from([payload]),
+      fetchChecksum: async () => sha256(payload),
+      probeBinary: probeOk,
+    });
+
+    // Simulate a concurrent out-of-band update replacing `target` with a new inode.
+    const concurrentTmp = join(dir, '.concurrent');
+    writeFileSync(concurrentTmp, 'CONCURRENT v4', { mode: 0o755 });
+    execFileSync('mv', [concurrentTmp, target]);
+    expect(rollbackStandaloneBinary(target, {
+      backupPath: updated.backupPath,
+      expectedCurrentIdentity: updated.installedIdentity,
+    })).toEqual({ rolledBack: false, reason: 'target-changed', backupPath: updated.backupPath });
+    expect(readFileSync(target, 'utf-8')).toBe('CONCURRENT v4');
+
+    // Now test matching identity rollback.
+    const dir2 = tmp();
+    const target2 = join(dir2, 'botmux');
+    writeFileSync(target2, 'OLD v1', { mode: 0o755 });
+    const updated2 = await replaceStandaloneBinary('3.99.0', target2, {
+      fetchStream: async () => Readable.from([payload]),
+      fetchChecksum: async () => sha256(payload),
+      probeBinary: probeOk,
+    });
+    expect(rollbackStandaloneBinary(target2, {
+      backupPath: updated2.backupPath,
+      expectedCurrentIdentity: updated2.installedIdentity,
+    })).toEqual({ rolledBack: true, backupPath: updated2.backupPath });
+    expect(readFileSync(target2, 'utf-8')).toBe('OLD v1');
+
+    // Missing backup reports missing-backup cleanly.
+    expect(rollbackStandaloneBinary(target2)).toEqual({
+      rolledBack: false,
+      reason: 'missing-backup',
+      backupPath: binaryBackupPath(target2),
+    });
   });
 
   it('a mid-download network failure leaves no temp file and no damage', async () => {
