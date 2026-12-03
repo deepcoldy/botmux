@@ -18,10 +18,12 @@ import {
   classifySensitiveFiles,
   computeFinalStatusPayloadsFromJobs,
   computePendingStatusPayloads,
+  createDispatchGeneration,
   evaluateDispatchGates,
   evaluatePreApiGate,
   formatDispatchReceiptComment,
   formatGateRejectionComment,
+  isDispatchSuperseded,
   matchSensitivePath,
   normalizeRepoPath,
   parseCiCommand,
@@ -145,14 +147,27 @@ describe('Gate 1 — /ci command parsing and maintainer allowlist', () => {
     });
   });
 
-  it('ignores non-command prose, blockquotes, and fenced code blocks', () => {
+  it('ignores non-command prose, blockquotes, code blocks, and HTML comments', () => {
     expect(parseCiCommand('')).toEqual({ kind: 'none' });
     expect(parseCiCommand('LGTM! Ready to run CI.')).toEqual({ kind: 'none' });
     expect(parseCiCommand(`Please run /ci ${HEAD_SHA} when ready`)).toEqual({ kind: 'none' });
-    expect(parseCiCommand(`> /ci ${HEAD_SHA}`)).toEqual({ kind: 'none' });
-    expect(parseCiCommand(`\`\`\`\n/ci ${HEAD_SHA}\n\`\`\``)).toEqual({ kind: 'none' });
-    expect(parseCiCommand(`~~~\n/ci ${HEAD_SHA} --runner=hosted\n~~~`)).toEqual({ kind: 'none' });
+    const hiddenCommands = [
+      `> /ci ${HEAD_SHA}`,
+      `\`\`\`\n/ci ${HEAD_SHA}\n\`\`\``,
+      `~~~\n/ci ${HEAD_SHA} --runner=hosted\n~~~`,
+      `<!-- /ci ${HEAD_SHA} -->`,
+      `<!--\n/ci ${HEAD_SHA}\n-->`,
+      `    /ci ${HEAD_SHA}`,
+      `\t/ci ${HEAD_SHA}`,
+      `> Example:\n/ci ${HEAD_SHA}`,
+    ];
+    for (const body of hiddenCommands) {
+      expect(parseCiCommand(body), body).toEqual({ kind: 'none' });
+    }
     expect(parseCiCommand(`/CI ${HEAD_SHA}`)).toEqual({ kind: 'none' });
+    // A command after a real blank-line boundary remains live.
+    expect(parseCiCommand(`> Example:\n\n/ci ${HEAD_SHA}`)).toMatchObject({ kind: 'valid', requestedSha: HEAD_SHA });
+    expect(parseCiCommand(`<!-- note -->\n\n/ci ${HEAD_SHA}`)).toMatchObject({ kind: 'valid', requestedSha: HEAD_SHA });
   });
 
   it('rejects malformed /ci directives (short SHA, uppercase SHA, extra args, invalid flag, multiple commands)', () => {
@@ -528,6 +543,45 @@ describe('Gate 4 — tiered self-hosted pool routing & anti-escalation', () => {
   });
 });
 
+describe('Dispatch generation ordering and freshness', () => {
+  const statusAtGeneration = (context: string, generation: string) => ({
+    context,
+    target_url: `https://example.invalid/run?botmux_ci_generation=${generation}`,
+  });
+
+  it('orders run IDs and rerun attempts without losing integer precision', () => {
+    expect(createDispatchGeneration('100', '2')).toBe('100.2');
+    expect(isDispatchSuperseded({
+      dispatchGeneration: '100.2',
+      statuses: [statusAtGeneration('build', '100.10')],
+    })).toBe(true);
+    expect(isDispatchSuperseded({
+      dispatchGeneration: '99999999999999999999.1',
+      statuses: [statusAtGeneration('build', '100000000000000000000.1')],
+    })).toBe(true);
+    expect(isDispatchSuperseded({
+      dispatchGeneration: '100.2',
+      statuses: [statusAtGeneration('build', '99.999')],
+    })).toBe(false);
+  });
+
+  it('uses only the newest status per core context and ignores legacy URLs', () => {
+    expect(isDispatchSuperseded({
+      dispatchGeneration: '100.2',
+      statuses: [
+        statusAtGeneration('build', '100.2'),
+        statusAtGeneration('build', '101.1'),
+        { context: 'test', target_url: 'https://example.invalid/legacy' },
+      ],
+    })).toBe(false);
+    expect(isDispatchSuperseded({
+      dispatchGeneration: '100.2',
+      statuses: [statusAtGeneration('bun-test', '101.1')],
+    })).toBe(true);
+    expect(isDispatchSuperseded({ dispatchGeneration: 'invalid', statuses: [] })).toBe(true);
+  });
+});
+
 describe('End-to-end GitHub API gate & Commit Status writeback', () => {
   it('makes zero API requests when a non-maintainer comments /ci', async () => {
     let calls = 0;
@@ -562,6 +616,9 @@ describe('End-to-end GitHub API gate & Commit Status writeback', () => {
       const method = init?.method ?? 'GET';
       const parsedBody = init?.body ? JSON.parse(init.body) : null;
       requests.push({ method, url, body: parsedBody });
+      if (method === 'GET' && url.includes(`/commits/${HEAD_SHA}/statuses`)) {
+        return { ok: true, status: 200, text: async () => '[]' };
+      }
       if (method === 'GET' && url.endsWith('/pulls/4242')) {
         return { ok: true, status: 200, text: async () => JSON.stringify(makePr()) };
       }
@@ -604,6 +661,7 @@ describe('End-to-end GitHub API gate & Commit Status writeback', () => {
       head_sha: HEAD_SHA,
       use_self_hosted: 'true',
       routing_reason: 'trusted-fork-author',
+      dispatch_generation: '987654.1',
     });
 
     const statusPosts = requests.filter((r) => r.method === 'POST' && r.url.endsWith(`/statuses/${HEAD_SHA}`));
@@ -611,7 +669,7 @@ describe('End-to-end GitHub API gate & Commit Status writeback', () => {
     for (const post of statusPosts) {
       expect(post.body).toMatchObject({
         state: 'pending',
-        target_url: `https://github.com/${REPO}/actions/runs/987654`,
+        target_url: `https://github.com/${REPO}/actions/runs/987654?botmux_ci_generation=987654.1`,
       });
     }
 
@@ -623,12 +681,121 @@ describe('End-to-end GitHub API gate & Commit Status writeback', () => {
     expect(commentBody).toContain('https://github.com/deepcoldy/botmux/actions/runs/987654');
   });
 
+  it('publishes dispatch outputs and tries every pending context after a partial Status API outage', async () => {
+    const outputs: Record<string, string> = {};
+    const statusAttempts: string[] = [];
+    const fetchImpl = async (url: string, init?: { method?: string; body?: string }) => {
+      const method = init?.method ?? 'GET';
+      if (method === 'GET' && url.includes(`/commits/${HEAD_SHA}/statuses`)) {
+        return { ok: true, status: 200, text: async () => '[]' };
+      }
+      if (method === 'GET' && url.endsWith('/pulls/4242')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify(makePr()) };
+      }
+      if (method === 'GET' && url.includes(`/compare/${BASE_SHA}...master`)) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ status: 'ahead' }) };
+      }
+      if (method === 'GET' && url.includes(`/compare/${BASE_SHA}...${HEAD_SHA}`)) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ files: [{ filename: 'src/cli.ts' }] }) };
+      }
+      if (method === 'POST' && url.endsWith(`/statuses/${HEAD_SHA}`)) {
+        const body = JSON.parse(init!.body!) as { context: string; target_url: string };
+        statusAttempts.push(body.context);
+        expect(body.target_url).toContain('botmux_ci_generation=987654.1');
+        if (body.context === 'test') {
+          return { ok: false, status: 500, text: async () => JSON.stringify({ message: 'injected outage' }) };
+        }
+      }
+      return { ok: true, status: 201, text: async () => '{}' };
+    };
+
+    const res = await runDispatchGate({
+      env: {
+        GITHUB_REPOSITORY: REPO,
+        GITHUB_TOKEN: 'test-token',
+        GITHUB_RUN_ID: '987654',
+        GITHUB_RUN_ATTEMPT: '1',
+        SELF_HOSTED_TEST_RUNNERS: 'true',
+        SELF_HOSTED_TRUSTED_FORK_AUTHORS: 'trusted-fork-dev',
+      },
+      eventPayload: {
+        issue: { number: 4242, pull_request: {} },
+        comment: { body: `/ci ${HEAD_SHA}`, user: { login: 'deepcoldy' } },
+      },
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleepImpl: async () => {},
+      writeOutput: (entries) => Object.assign(outputs, entries),
+      log: () => {},
+    });
+
+    expect(res).toMatchObject({ approved: true, dispatchGeneration: '987654.1' });
+    expect(res.pendingStatusErrors).toHaveLength(1);
+    expect(outputs).toMatchObject({ approved: 'true', head_sha: HEAD_SHA, dispatch_generation: '987654.1' });
+    expect(statusAttempts).toEqual(['build', 'test', 'test', 'test', 'bun-test']);
+  });
+
+  it('rejects an older gate before it can replace a newer generation final status', async () => {
+    const outputs: Record<string, string> = {};
+    const statusPosts: unknown[] = [];
+    const fetchImpl = async (url: string, init?: { method?: string; body?: string }) => {
+      const method = init?.method ?? 'GET';
+      if (method === 'GET' && url.includes(`/commits/${HEAD_SHA}/statuses`)) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify([{
+            context: 'build',
+            state: 'success',
+            target_url: 'https://example.invalid/run/987655?botmux_ci_generation=987655.1',
+          }]),
+        };
+      }
+      if (method === 'GET' && url.endsWith('/pulls/4242')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify(makePr()) };
+      }
+      if (method === 'GET' && url.includes(`/compare/${BASE_SHA}...master`)) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ status: 'ahead' }) };
+      }
+      if (method === 'GET' && url.includes(`/compare/${BASE_SHA}...${HEAD_SHA}`)) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ files: [{ filename: 'src/cli.ts' }] }) };
+      }
+      if (method === 'POST' && url.endsWith(`/statuses/${HEAD_SHA}`)) statusPosts.push(init?.body);
+      return { ok: true, status: 201, text: async () => '{}' };
+    };
+
+    const res = await runDispatchGate({
+      env: {
+        GITHUB_REPOSITORY: REPO,
+        GITHUB_TOKEN: 'test-token',
+        GITHUB_RUN_ID: '987654',
+        GITHUB_RUN_ATTEMPT: '1',
+        SELF_HOSTED_TEST_RUNNERS: 'true',
+        SELF_HOSTED_TRUSTED_FORK_AUTHORS: 'trusted-fork-dev',
+      },
+      eventPayload: {
+        issue: { number: 4242, pull_request: {} },
+        comment: { body: `/ci ${HEAD_SHA}`, user: { login: 'deepcoldy' } },
+      },
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleepImpl: async () => {},
+      writeOutput: (entries) => Object.assign(outputs, entries),
+      log: () => {},
+    });
+
+    expect(res).toMatchObject({ approved: false, reason: 'superseded-dispatch' });
+    expect(outputs).toMatchObject({ approved: 'false', routing_reason: 'superseded-dispatch' });
+    expect(statusPosts).toHaveLength(0);
+  });
+
   it('aborts with TOCTOU rejection comment and writes zero pending statuses when PR head moved', async () => {
     const requests: Array<{ method: string; url: string; body: unknown }> = [];
     const outputs: Record<string, string> = {};
     const fetchImpl = async (url: string, init?: { method?: string; body?: string }) => {
       const method = init?.method ?? 'GET';
       requests.push({ method, url, body: init?.body ? JSON.parse(init.body) : null });
+      if (method === 'GET' && url.includes(`/commits/${HEAD_SHA}/statuses`)) {
+        return { ok: true, status: 200, text: async () => '[]' };
+      }
       if (method === 'GET' && url.endsWith('/pulls/4242')) {
         return {
           ok: true,
@@ -668,6 +835,9 @@ describe('End-to-end GitHub API gate & Commit Status writeback', () => {
   it('wires the Compare API truncated flag through the runner to fail-closed hosted routing', async () => {
     const outputs: Record<string, string> = {};
     const fetchImpl = async (url: string) => {
+      if (url.includes(`/commits/${HEAD_SHA}/statuses`)) {
+        return { ok: true, status: 200, text: async () => '[]' };
+      }
       if (url.endsWith('/pulls/4242')) {
         return { ok: true, status: 200, text: async () => JSON.stringify(makePr()) };
       }
@@ -719,6 +889,9 @@ describe('End-to-end GitHub API gate & Commit Status writeback', () => {
     const posted: Array<{ context: string; state: string; target_url: string; description: string }> = [];
     const fetchImpl = async (url: string, init?: { method?: string; body?: string }) => {
       const method = init?.method ?? 'GET';
+      if (method === 'GET' && url.includes(`/commits/${HEAD_SHA}/statuses`)) {
+        return { ok: true, status: 200, text: async () => '[]' };
+      }
       if (method === 'GET' && url.includes('/actions/runs/555/jobs')) {
         return {
           ok: true,
@@ -747,6 +920,8 @@ describe('End-to-end GitHub API gate & Commit Status writeback', () => {
         GITHUB_API_URL: 'https://api.github.com',
         GITHUB_RUN_ID: '555',
         DISPATCH_HEAD_SHA: HEAD_SHA,
+        DISPATCH_GENERATION: '555.1',
+        GITHUB_RUN_ATTEMPT: '1',
         // Even if workflow_call dropped outputs because sibling job failed, Jobs API reports exact truth!
         BUILD_RESULT: '',
         TEST_RESULT: '',
@@ -758,9 +933,9 @@ describe('End-to-end GitHub API gate & Commit Status writeback', () => {
     });
 
     expect(posted).toEqual([
-      expect.objectContaining({ context: 'build', state: 'success', target_url: 'https://github.com/r/j/1' }),
-      expect.objectContaining({ context: 'test', state: 'failure', target_url: 'https://github.com/r/j/2' }),
-      expect.objectContaining({ context: 'bun-test', state: 'success', target_url: 'https://github.com/r/j/3' }),
+      expect.objectContaining({ context: 'build', state: 'success', target_url: 'https://github.com/r/j/1?botmux_ci_generation=555.1' }),
+      expect.objectContaining({ context: 'test', state: 'failure', target_url: 'https://github.com/r/j/2?botmux_ci_generation=555.1' }),
+      expect.objectContaining({ context: 'bun-test', state: 'success', target_url: 'https://github.com/r/j/3?botmux_ci_generation=555.1' }),
     ]);
 
     // Merge conflict failure surfaces in description and marks core statuses failed.
@@ -795,6 +970,125 @@ describe('End-to-end GitHub API gate & Commit Status writeback', () => {
     });
     expect(receipt).toContain(HOSTED_RUNNER);
     expect(receipt).toContain('package.json');
+
+    const hostileReceipt = formatDispatchReceiptComment({
+      headSha: HEAD_SHA,
+      baseSha: BASE_SHA,
+      useSelfHosted: false,
+      routingReason: 'external-fork-sensitive-paths',
+      sensitiveFiles: [{ file: '.github/x`\n@mentioned-user\rsuffix', rule: 'github-workflows-and-actions' }],
+      runUrl: 'https://example.invalid/run/1',
+    });
+    expect(hostileReceipt).toContain('`` .github/x`\\n@mentioned-user\\rsuffix ``');
+    expect(hostileReceipt.split('\n')).toHaveLength(receipt.split('\n').length);
+  });
+});
+
+describe('Commit Status finalization freshness and partial failures', () => {
+  const reportEnv = (runId: string) => ({
+    GITHUB_REPOSITORY: REPO,
+    GITHUB_TOKEN: 'test-token',
+    GITHUB_RUN_ID: runId,
+    GITHUB_RUN_ATTEMPT: '1',
+    DISPATCH_HEAD_SHA: HEAD_SHA,
+    DISPATCH_GENERATION: `${runId}.1`,
+  });
+  const jobsPayload = (conclusion: string) => JSON.stringify({
+    jobs: CORE_STATUS_CONTEXTS.map((name) => ({
+      name: `ci / ${name}`,
+      status: 'completed',
+      conclusion,
+      html_url: `https://example.invalid/job/${name}`,
+    })),
+  });
+
+  it('keeps the newer final result when the old reporter runs last for the same head', async () => {
+    const latestStatuses = new Map<string, { context: string; state: string; target_url: string }>();
+    const writes: string[] = [];
+
+    const report = async (runId: string, conclusion: string) => {
+      const fetchImpl = async (url: string, init?: { method?: string; body?: string }) => {
+        const method = init?.method ?? 'GET';
+        if (method === 'GET' && url.includes(`/commits/${HEAD_SHA}/statuses`)) {
+          return { ok: true, status: 200, text: async () => JSON.stringify([...latestStatuses.values()]) };
+        }
+        if (method === 'GET' && url.includes(`/actions/runs/${runId}/jobs`)) {
+          return { ok: true, status: 200, text: async () => jobsPayload(conclusion) };
+        }
+        const body = JSON.parse(init!.body!) as { context: string; state: string; target_url: string };
+        latestStatuses.set(body.context, body);
+        writes.push(`${runId}:${body.context}=${body.state}`);
+        return { ok: true, status: 201, text: async () => '{}' };
+      };
+      return runReportStatuses({
+        env: reportEnv(runId),
+        fetchImpl: fetchImpl as unknown as typeof fetch,
+        sleepImpl: async () => {},
+        log: () => {},
+      });
+    };
+
+    await report('200', 'failure');
+    const stalePayloads = await report('100', 'success');
+
+    expect(stalePayloads).toEqual([]);
+    expect(writes).toEqual([
+      '200:build=failure',
+      '200:test=failure',
+      '200:bun-test=failure',
+    ]);
+    expect(Object.fromEntries([...latestStatuses].map(([context, status]) => [context, status.state]))).toEqual({
+      build: 'failure',
+      test: 'failure',
+      'bun-test': 'failure',
+    });
+  });
+
+  it('attempts every final context and aggregates an isolated Status API failure', async () => {
+    const attempts: string[] = [];
+    const succeeded: string[] = [];
+    const fetchImpl = async (url: string, init?: { method?: string; body?: string }) => {
+      const method = init?.method ?? 'GET';
+      if (method === 'GET' && url.includes(`/commits/${HEAD_SHA}/statuses`)) {
+        return { ok: true, status: 200, text: async () => '[]' };
+      }
+      if (method === 'GET' && url.includes('/actions/runs/555/jobs')) {
+        return { ok: true, status: 200, text: async () => jobsPayload('success') };
+      }
+      const body = JSON.parse(init!.body!) as { context: string };
+      attempts.push(body.context);
+      if (body.context === 'test') {
+        return { ok: false, status: 500, text: async () => JSON.stringify({ message: 'injected outage' }) };
+      }
+      succeeded.push(body.context);
+      return { ok: true, status: 201, text: async () => '{}' };
+    };
+
+    await expect(runReportStatuses({
+      // Re-running only the failed reporter increments run_attempt but keeps
+      // the successful gate's original generation output.
+      env: { ...reportEnv('555'), GITHUB_RUN_ATTEMPT: '2' },
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleepImpl: async () => {},
+      log: () => {},
+    })).rejects.toThrow(/test: HTTP 500/);
+
+    expect(attempts).toEqual(['build', 'test', 'test', 'test', 'bun-test']);
+    expect(succeeded).toEqual(['build', 'bun-test']);
+  });
+
+  it('rejects malformed gate generations before making any API request', async () => {
+    let calls = 0;
+    await expect(runReportStatuses({
+      env: { ...reportEnv('555'), DISPATCH_GENERATION: 'not-a-generation' },
+      fetchImpl: async () => {
+        calls += 1;
+        throw new Error('must not call the API');
+      },
+      sleepImpl: async () => {},
+      log: () => {},
+    })).rejects.toThrow(/Invalid DISPATCH_GENERATION/);
+    expect(calls).toBe(0);
   });
 });
 
@@ -944,7 +1238,9 @@ describe('ci-dispatch.yml and ci.yml workflow security & hygiene invariants', ()
       'runs-on'?: string;
       permissions?: Record<string, string>;
       with?: Record<string, unknown>;
-      steps?: Array<{ uses?: string; run?: string; with?: Record<string, unknown> }>;
+      outputs?: Record<string, string>;
+      concurrency?: { group?: string; 'cancel-in-progress'?: boolean };
+      steps?: Array<{ uses?: string; run?: string; with?: Record<string, unknown>; env?: Record<string, string> }>;
     }>;
   };
   const ci = parseYaml(readFileSync(CI_YML_PATH, 'utf8')) as {
@@ -988,22 +1284,46 @@ describe('ci-dispatch.yml and ci.yml workflow security & hygiene invariants', ()
     }
   });
 
-  it('pre-filters gate job to pull_request comments mentioning /ci without waking runners on normal comments', () => {
+  it('pre-filters arbitrary public commenters before runner allocation while allowing trusted associations', () => {
     const gateIf = dispatch.jobs.gate?.if ?? '';
     const contains = (haystack: unknown, needle: unknown) => String(haystack ?? '').includes(String(needle ?? ''));
-    const evalGateIf = (isPr: boolean, body: string) => isTruthy(evaluateExpression(gateIf, {
+    const evalGateIf = (isPr: boolean, body: string, authorAssociation = 'OWNER') => isTruthy(evaluateExpression(gateIf, {
       github: {
         event: {
           issue: { pull_request: isPr ? {} : null },
-          comment: { body },
+          comment: { body, author_association: authorAssociation },
         },
       },
     }, { contains }));
 
-    expect(evalGateIf(true, `/ci ${HEAD_SHA}`)).toBe(true);
+    for (const association of ['OWNER', 'MEMBER', 'COLLABORATOR']) {
+      expect(evalGateIf(true, `/ci ${HEAD_SHA}`, association)).toBe(true);
+    }
+    for (const association of ['NONE', 'CONTRIBUTOR', 'FIRST_TIME_CONTRIBUTOR', '']) {
+      expect(evalGateIf(true, `/ci ${HEAD_SHA}`, association)).toBe(false);
+    }
     expect(evalGateIf(true, `LGTM\n/ci ${HEAD_SHA} --runner=hosted`)).toBe(true);
     expect(evalGateIf(true, 'Looks good!')).toBe(false);
     expect(evalGateIf(false, `/ci ${HEAD_SHA}`)).toBe(false);
+  });
+
+  it('serializes gate/report generations and keeps approved CI running after gate side-effect failures', () => {
+    expect(dispatch.jobs.gate?.concurrency).toEqual({ group: 'ci-dispatch-gate', 'cancel-in-progress': false });
+    expect(dispatch.jobs['report-status']?.concurrency).toEqual({
+      group: 'ci-dispatch-report-${{ needs.gate.outputs.head_sha }}',
+      'cancel-in-progress': false,
+    });
+    expect(dispatch.jobs.ci?.if).toBe("always() && needs.gate.outputs.approved == 'true'");
+    expect(dispatch.jobs['report-status']?.if).toBe("always() && needs.gate.outputs.approved == 'true'");
+    expect(dispatch.jobs.gate?.outputs?.dispatch_generation).toBe('${{ steps.evaluate.outputs.dispatch_generation }}');
+
+    const gateStep = dispatch.jobs.gate?.steps?.find((step) => step.run?.includes(' gate'));
+    const reportStep = dispatch.jobs['report-status']?.steps?.find((step) => step.run?.includes('report-status'));
+    expect(gateStep?.env?.GITHUB_RUN_ATTEMPT).toBe('${{ github.run_attempt }}');
+    expect(reportStep?.env).toMatchObject({
+      DISPATCH_GENERATION: '${{ needs.gate.outputs.dispatch_generation }}',
+    });
+    expect(reportStep?.env).not.toHaveProperty('GITHUB_RUN_ATTEMPT');
   });
 
   it('wires workflow_call synthetic merge into every checkout job of ci.yml and supports issue_comment binary gating', () => {

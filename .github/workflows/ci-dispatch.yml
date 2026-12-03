@@ -22,7 +22,19 @@ permissions:
 jobs:
   gate:
     name: Dispatch Gate
-    if: github.event.issue.pull_request != null && contains(github.event.comment.body, '/ci')
+    # Block arbitrary public commenters before allocating a hosted runner. The
+    # trusted policy script still performs the exact maintainer allowlist check.
+    if: >-
+      github.event.issue.pull_request != null &&
+      contains(github.event.comment.body, '/ci') &&
+      (github.event.comment.author_association == 'OWNER' ||
+       github.event.comment.author_association == 'MEMBER' ||
+       github.event.comment.author_association == 'COLLABORATOR')
+    # Gates are short and serialized so an older gate cannot publish stale
+    # pending statuses after a newer dispatch has already finalized this SHA.
+    concurrency:
+      group: ci-dispatch-gate
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -37,6 +49,7 @@ jobs:
       head_sha: ${{ steps.evaluate.outputs.head_sha }}
       use_self_hosted: ${{ steps.evaluate.outputs.use_self_hosted }}
       routing_reason: ${{ steps.evaluate.outputs.routing_reason }}
+      dispatch_generation: ${{ steps.evaluate.outputs.dispatch_generation }}
 
     steps:
       - name: Checkout trusted dispatch policy script from default branch
@@ -60,6 +73,7 @@ jobs:
           GITHUB_SERVER_URL: ${{ github.server_url }}
           GITHUB_API_URL: ${{ github.api_url }}
           GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'master' }}
           CI_DISPATCH_MAINTAINERS: ${{ vars.CI_DISPATCH_MAINTAINERS }}
           SELF_HOSTED_TEST_RUNNERS: ${{ vars.SELF_HOSTED_TEST_RUNNERS }}
@@ -69,7 +83,7 @@ jobs:
   ci:
     name: ci
     needs: gate
-    if: needs.gate.outputs.approved == 'true'
+    if: always() && needs.gate.outputs.approved == 'true'
     permissions:
       contents: read
     uses: ./.github/workflows/ci.yml
@@ -84,6 +98,11 @@ jobs:
     name: Report Commit Statuses
     needs: [gate, ci]
     if: always() && needs.gate.outputs.approved == 'true'
+    # Serialize reporters for the same commit. Together with generation checks,
+    # this makes the newest completed dispatch the final status writer.
+    concurrency:
+      group: ci-dispatch-report-${{ needs.gate.outputs.head_sha }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -112,6 +131,7 @@ jobs:
           GITHUB_API_URL: ${{ github.api_url }}
           GITHUB_RUN_ID: ${{ github.run_id }}
           DISPATCH_HEAD_SHA: ${{ needs.gate.outputs.head_sha }}
+          DISPATCH_GENERATION: ${{ needs.gate.outputs.dispatch_generation }}
           BUILD_RESULT: ${{ needs.ci.outputs.build_result }}
           TEST_RESULT: ${{ needs.ci.outputs.test_result }}
           BUN_TEST_RESULT: ${{ needs.ci.outputs.bun_test_result }}

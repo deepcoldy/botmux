@@ -46,9 +46,13 @@ export const OPTIONAL_BINARY_STATUS_CONTEXTS = Object.freeze([
 const SHA40_LOWER_PATTERN = /^[0-9a-f]{40}$/;
 const SHA40_ANY_CASE_PATTERN = /^[0-9a-f]{40}$/i;
 const GITHUB_LOGIN_PATTERN = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\[bot\])?$/i;
-const COMMAND_TRIGGER_LINE_PATTERN = /^[ \t]*\/ci(?:$|[ \t])/;
-const COMMAND_STRICT_PATTERN = /^[ \t]*\/ci[ \t]+([0-9a-f]{40})(?:[ \t]+--runner=(hosted|self-hosted))?[ \t]*$/;
+const DISPATCH_GENERATION_PATTERN = /^([1-9][0-9]*)\.([1-9][0-9]*)$/;
+const DISPATCH_GENERATION_QUERY_PARAM = 'botmux_ci_generation';
+// Four-space/tab indentation is a Markdown code block, not a live command.
+const COMMAND_TRIGGER_LINE_PATTERN = /^ {0,3}\/ci(?:$|[ \t])/;
+const COMMAND_STRICT_PATTERN = /^ {0,3}\/ci[ \t]+([0-9a-f]{40})(?:[ \t]+--runner=(hosted|self-hosted))?[ \t]*$/;
 const FENCE_OPEN_PATTERN = /^[ \t]{0,3}(`{3,}|~{3,})/;
+const BLOCKQUOTE_LINE_PATTERN = /^[ \t]{0,3}>/;
 
 export const SENSITIVE_PATH_RULES = Object.freeze([
   Object.freeze({
@@ -96,6 +100,71 @@ export function isValidLowerSha40(value) {
 
 export function isValidSha40(value) {
   return typeof value === 'string' && SHA40_ANY_CASE_PATTERN.test(value.trim());
+}
+
+/**
+ * A monotonically ordered dispatch generation. A new issue-comment run gets a
+ * newer run ID; re-running its gate gets a newer attempt number. A standalone
+ * reporter retry keeps the successful gate's original generation output.
+ */
+export function createDispatchGeneration(runId, runAttempt = '1') {
+  const run = String(runId ?? '').trim();
+  const attempt = String(runAttempt ?? '').trim();
+  if (!/^[1-9][0-9]*$/.test(run) || !/^[1-9][0-9]*$/.test(attempt)) {
+    throw new Error(`Invalid dispatch generation coordinates: run=${run || '<empty>'} attempt=${attempt || '<empty>'}`);
+  }
+  return `${run}.${attempt}`;
+}
+
+function parseDispatchGeneration(value) {
+  const match = typeof value === 'string' ? DISPATCH_GENERATION_PATTERN.exec(value) : null;
+  return match ? { runId: BigInt(match[1]), attempt: BigInt(match[2]) } : null;
+}
+
+function compareDispatchGenerations(left, right) {
+  const a = parseDispatchGeneration(left);
+  const b = parseDispatchGeneration(right);
+  if (!a || !b) return null;
+  if (a.runId !== b.runId) return a.runId < b.runId ? -1 : 1;
+  if (a.attempt === b.attempt) return 0;
+  return a.attempt < b.attempt ? -1 : 1;
+}
+
+function withDispatchGeneration(targetUrl, dispatchGeneration) {
+  if (!dispatchGeneration) return targetUrl;
+  if (!parseDispatchGeneration(dispatchGeneration)) {
+    throw new Error(`Invalid dispatch generation: ${dispatchGeneration}`);
+  }
+  const url = new URL(targetUrl);
+  url.searchParams.set(DISPATCH_GENERATION_QUERY_PARAM, dispatchGeneration);
+  return url.toString();
+}
+
+function generationFromStatus(status) {
+  if (typeof status?.target_url !== 'string' || !status.target_url) return null;
+  try {
+    const value = new URL(status.target_url).searchParams.get(DISPATCH_GENERATION_QUERY_PARAM);
+    return value && parseDispatchGeneration(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Commit statuses are shared by every run for a SHA. The API returns newest
+ * statuses first; a newer generation on any core context makes this whole
+ * reporter stale. Legacy statuses without our marker never block recovery.
+ */
+export function isDispatchSuperseded({ dispatchGeneration, statuses }) {
+  if (!parseDispatchGeneration(dispatchGeneration) || !Array.isArray(statuses)) return true;
+  for (const context of CORE_STATUS_CONTEXTS) {
+    const latest = statuses.find((status) => status?.context === context);
+    const latestGeneration = generationFromStatus(latest);
+    if (latestGeneration && compareDispatchGenerations(latestGeneration, dispatchGeneration) > 0) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -151,7 +220,8 @@ export function parseTrustedForkAuthors(raw) {
 /**
  * Parse a PR comment body for a strict `/ci <40-hex-sha> [--runner=hosted|self-hosted]`
  * directive on the first line or any standalone line outside Markdown fenced
- * code blocks and blockquotes.
+ * or indented code blocks, HTML comments, and blockquote/lazy-continuation
+ * containers.
  *
  * @param {string | null | undefined} commentBody
  * @returns {{ kind: 'none' } | { kind: 'valid', requestedSha: string, requestedRunner: 'auto' | 'hosted' | 'self-hosted', lineNumber: number, rawLine: string } | { kind: 'invalid', reason: string, lineNumber: number, rawLine: string }}
@@ -163,10 +233,12 @@ export function parseCiCommand(commentBody) {
   const lines = commentBody.split(/\r?\n/);
   let activeFenceChar = null;
   let activeFenceLen = 0;
+  let activeHtmlComment = false;
+  let activeBlockquote = false;
   const directiveLines = [];
 
   for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i];
+    let line = lines[i];
     if (activeFenceChar !== null) {
       const closeRe = new RegExp(`^[ \\t]{0,3}${activeFenceChar}{${activeFenceLen},}[ \\t]*$`);
       if (closeRe.test(line)) {
@@ -176,13 +248,55 @@ export function parseCiCommand(commentBody) {
       continue;
     }
 
+    if (activeHtmlComment) {
+      const close = line.indexOf('-->');
+      if (close < 0) continue;
+      activeHtmlComment = false;
+      line = line.slice(close + 3);
+    }
+
+    // Strip HTML comments before looking for commands or Markdown containers.
+    // A comment may open and close more than once on the same physical line.
+    let visible = '';
+    let cursor = 0;
+    while (cursor < line.length) {
+      const open = line.indexOf('<!--', cursor);
+      if (open < 0) {
+        visible += line.slice(cursor);
+        break;
+      }
+      visible += line.slice(cursor, open);
+      const close = line.indexOf('-->', open + 4);
+      if (close < 0) {
+        activeHtmlComment = true;
+        cursor = line.length;
+        break;
+      }
+      cursor = close + 3;
+    }
+    line = visible;
+
+    if (!line.trim()) {
+      activeBlockquote = false;
+      continue;
+    }
+
     const fenceOpen = FENCE_OPEN_PATTERN.exec(line);
     if (fenceOpen) {
       const marker = fenceOpen[1];
       activeFenceChar = marker[0];
       activeFenceLen = marker.length;
+      activeBlockquote = false;
       continue;
     }
+
+    if (BLOCKQUOTE_LINE_PATTERN.test(line)) {
+      activeBlockquote = true;
+      continue;
+    }
+    // A non-blank line following a blockquote can be a lazy continuation. Be
+    // conservative until a blank line or an unquoted fenced block ends it.
+    if (activeBlockquote) continue;
 
     if (COMMAND_TRIGGER_LINE_PATTERN.test(line)) {
       directiveLines.push({ lineNumber: i + 1, rawLine: line });
@@ -656,6 +770,14 @@ const ROUTING_REASON_LABELS = Object.freeze({
   'untrusted-fork-author': 'external fork author not in SELF_HOSTED_TRUSTED_FORK_AUTHORS (fail-closed to hosted)',
 });
 
+function formatMarkdownCodeSpan(value) {
+  const text = String(value ?? '').replace(/\r/g, '\\r').replace(/\n/g, '\\n');
+  const longestBacktickRun = (text.match(/`+/g) ?? []).reduce((max, run) => Math.max(max, run.length), 0);
+  const fence = '`'.repeat(longestBacktickRun + 1);
+  // Padding also makes leading/trailing backticks unambiguous to CommonMark.
+  return `${fence} ${text} ${fence}`;
+}
+
 export function formatDispatchReceiptComment({
   headSha,
   baseSha,
@@ -674,7 +796,7 @@ export function formatDispatchReceiptComment({
     `- **Routing reason**: ${reasonText}`,
   ];
   if (routingReason === 'external-fork-sensitive-paths' && sensitiveFiles.length > 0) {
-    const shown = sensitiveFiles.slice(0, 5).map((item) => `\`${item.file}\``).join(', ');
+    const shown = sensitiveFiles.slice(0, 5).map((item) => formatMarkdownCodeSpan(item.file)).join(', ');
     const more = sensitiveFiles.length > 5 ? ` (+${sensitiveFiles.length - 5} more)` : '';
     lines.push(`- **Sensitive paths matched**: ${shown}${more}`);
   }
@@ -715,13 +837,13 @@ export function formatGateRejectionComment({
   return `CI dispatch aborted (\`${reason}\`): ${detail ?? 'failed safety gate'}.${suffix}`;
 }
 
-export function computePendingStatusPayloads({ headSha, runUrl, useSelfHosted }) {
+export function computePendingStatusPayloads({ headSha, runUrl, useSelfHosted, dispatchGeneration = '' }) {
   const poolShort = useSelfHosted ? 'self-hosted' : HOSTED_RUNNER;
   return CORE_STATUS_CONTEXTS.map((context) => ({
     sha: headSha,
     context,
     state: 'pending',
-    target_url: runUrl,
+    target_url: withDispatchGeneration(runUrl, dispatchGeneration),
     description: `Dispatched CI (${poolShort}) for ${headSha.slice(0, 12)}`,
   }));
 }
@@ -764,6 +886,7 @@ export function computeFinalStatusPayloadsFromJobs({
   runUrl,
   jobs = null,
   fallbackOutputs = {},
+  dispatchGeneration = '',
 }) {
   const mergeConflict = detectMergeConflictFailure(jobs);
   const payloads = [];
@@ -809,7 +932,7 @@ export function computeFinalStatusPayloadsFromJobs({
       sha: headSha,
       context,
       state,
-      target_url: targetUrl,
+      target_url: withDispatchGeneration(targetUrl, dispatchGeneration),
       description: description.slice(0, 140),
     });
   }
@@ -825,7 +948,7 @@ export function computeFinalStatusPayloadsFromJobs({
         sha: headSha,
         context,
         state,
-        target_url: targetUrl,
+        target_url: withDispatchGeneration(targetUrl, dispatchGeneration),
         description: (state === 'success'
           ? `${context} succeeded (${headSha.slice(0, 12)})`
           : `${context} ${job.conclusion ?? job.status ?? 'failed'} (${headSha.slice(0, 12)})`).slice(0, 140),
@@ -897,6 +1020,20 @@ async function githubRequest({
     }
   }
   return { ok: false, status: 0, data: null, error: lastError ?? 'request failed' };
+}
+
+async function fetchCommitStatuses({ fetchImpl, sleepImpl, apiBase, token, repository, headSha }) {
+  const res = await githubRequest({
+    fetchImpl,
+    sleepImpl,
+    apiBase,
+    token,
+    path: `/repos/${repository}/commits/${encodeURIComponent(headSha)}/statuses?per_page=100`,
+  });
+  if (!res.ok || !Array.isArray(res.data)) {
+    return { ok: false, statuses: null, error: res.error ?? 'Commit Statuses API returned a non-array response' };
+  }
+  return { ok: true, statuses: res.data, error: null };
 }
 
 function defaultWriteOutput(outputPath, entries) {
@@ -1043,12 +1180,83 @@ export async function runDispatchGate({
     return decision;
   }
 
-  // Write pending Commit Statuses on exact head_sha.
+  const dispatchGeneration = createDispatchGeneration(runId, env.GITHUB_RUN_ATTEMPT ?? '1');
+  const currentStatuses = await fetchCommitStatuses({
+    fetchImpl,
+    sleepImpl,
+    apiBase,
+    token,
+    repository,
+    headSha: decision.headSha,
+  });
+  let freshnessRejection = null;
+  if (!currentStatuses.ok) {
+    freshnessRejection = {
+      reason: 'status-freshness-unavailable',
+      detail: currentStatuses.error,
+    };
+  } else if (isDispatchSuperseded({ dispatchGeneration, statuses: currentStatuses.statuses })) {
+    freshnessRejection = {
+      reason: 'superseded-dispatch',
+      detail: `a newer dispatch already owns statuses for ${decision.headSha}`,
+    };
+  }
+  if (freshnessRejection) {
+    log(`[ci-dispatch] Gate rejected: reason=${freshnessRejection.reason}`);
+    if (prNumber > 0 && repository && token) {
+      await githubRequest({
+        fetchImpl,
+        sleepImpl,
+        apiBase,
+        token,
+        method: 'POST',
+        path: `/repos/${repository}/issues/${prNumber}/comments`,
+        body: {
+          body: formatGateRejectionComment({
+            reason: freshnessRejection.reason,
+            requestedSha: pre.command.requestedSha,
+            currentHeadSha: decision.currentHeadSha,
+            prState: decision.prState,
+            detail: freshnessRejection.detail,
+            runUrl,
+          }),
+        },
+      });
+    }
+    writeOutput({ approved: 'false', routing_reason: freshnessRejection.reason });
+    return {
+      ...decision,
+      approved: false,
+      action: 'reject',
+      reason: freshnessRejection.reason,
+      detail: freshnessRejection.detail,
+      dispatchGeneration,
+    };
+  }
+
+  // Publish the fully authorized dispatch before any best-effort side effect.
+  // Downstream jobs use always() so even an unexpected later gate failure cannot
+  // strand an approved run without CI and finalization.
+  writeOutput({
+    approved: 'true',
+    pr_number: String(prNumber),
+    base_sha: decision.baseSha,
+    base_ref: decision.baseRef,
+    head_sha: decision.headSha,
+    use_self_hosted: decision.useSelfHosted ? 'true' : 'false',
+    routing_reason: decision.routingReason,
+    dispatch_generation: dispatchGeneration,
+  });
+
+  // A pending write is only a progress hint. Try every context and let the real
+  // CI + final reporter repair partial outages instead of orphaning statuses.
   const pendingPayloads = computePendingStatusPayloads({
     headSha: decision.headSha,
     runUrl,
     useSelfHosted: decision.useSelfHosted,
+    dispatchGeneration,
   });
+  const pendingStatusErrors = [];
   for (const payload of pendingPayloads) {
     const statusRes = await githubRequest({
       fetchImpl,
@@ -1065,7 +1273,9 @@ export async function runDispatchGate({
       },
     });
     if (!statusRes.ok) {
-      throw new Error(`Failed to write pending commit status for ${payload.context}: ${statusRes.error}`);
+      const error = `${payload.context}: ${statusRes.error}`;
+      pendingStatusErrors.push(error);
+      log(`[ci-dispatch] Warning: failed to write pending commit status for ${error}`);
     }
   }
 
@@ -1093,18 +1303,9 @@ export async function runDispatchGate({
 
   log(
     `[ci-dispatch] Approved PR #${prNumber} head=${decision.headSha} base=${decision.baseSha} `
-    + `use_self_hosted=${decision.useSelfHosted} reason=${decision.routingReason}`,
+    + `use_self_hosted=${decision.useSelfHosted} reason=${decision.routingReason} generation=${dispatchGeneration}`,
   );
-  writeOutput({
-    approved: 'true',
-    pr_number: String(prNumber),
-    base_sha: decision.baseSha,
-    base_ref: decision.baseRef,
-    head_sha: decision.headSha,
-    use_self_hosted: decision.useSelfHosted ? 'true' : 'false',
-    routing_reason: decision.routingReason,
-  });
-  return decision;
+  return { ...decision, dispatchGeneration, pendingStatusErrors };
 }
 
 async function fetchAllRunJobs({ fetchImpl, sleepImpl, apiBase, token, repository, runId }) {
@@ -1140,9 +1341,13 @@ export async function runReportStatuses({
   const apiBase = String(env.GITHUB_API_URL ?? 'https://api.github.com').replace(/\/$/, '');
   const token = String(env.GITHUB_TOKEN ?? '');
   const headSha = String(env.DISPATCH_HEAD_SHA ?? '').trim().toLowerCase();
+  const dispatchGeneration = String(env.DISPATCH_GENERATION ?? '').trim();
 
   if (!isValidLowerSha40(headSha)) {
     throw new Error(`Invalid DISPATCH_HEAD_SHA for status writeback: ${headSha}`);
+  }
+  if (!parseDispatchGeneration(dispatchGeneration)) {
+    throw new Error(`Invalid DISPATCH_GENERATION for status writeback: ${dispatchGeneration || '<empty>'}`);
   }
 
   let jobs = null;
@@ -1182,8 +1387,29 @@ export async function runReportStatuses({
       testResult: env.TEST_RESULT ?? '',
       bunTestResult: env.BUN_TEST_RESULT ?? '',
     },
+    dispatchGeneration,
   });
 
+  // This runs after the Jobs query, immediately before the first write, while
+  // the per-head reporter concurrency lock is held. A newer pending/final
+  // generation makes this reporter a no-op instead of a stale last writer.
+  const currentStatuses = await fetchCommitStatuses({
+    fetchImpl,
+    sleepImpl,
+    apiBase,
+    token,
+    repository,
+    headSha,
+  });
+  if (!currentStatuses.ok) {
+    throw new Error(`Failed to verify dispatch freshness before final status write: ${currentStatuses.error}`);
+  }
+  if (isDispatchSuperseded({ dispatchGeneration, statuses: currentStatuses.statuses })) {
+    log(`[ci-dispatch] Skipping stale final status write for generation ${dispatchGeneration} on ${headSha}`);
+    return [];
+  }
+
+  const writeErrors = [];
   for (const payload of payloads) {
     const res = await githubRequest({
       fetchImpl,
@@ -1200,9 +1426,15 @@ export async function runReportStatuses({
       },
     });
     if (!res.ok) {
-      throw new Error(`Failed to write final commit status for ${payload.context}: ${res.error}`);
+      const error = `${payload.context}: ${res.error}`;
+      writeErrors.push(error);
+      log(`[ci-dispatch] Warning: failed to write final commit status for ${error}`);
+      continue;
     }
     log(`[ci-dispatch] Reported status ${payload.context}=${payload.state} on ${headSha}`);
+  }
+  if (writeErrors.length > 0) {
+    throw new Error(`Failed to write final commit statuses: ${writeErrors.join('; ')}`);
   }
   return payloads;
 }
