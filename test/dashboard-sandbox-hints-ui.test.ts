@@ -12,10 +12,11 @@ import TestRenderer, { act } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const confirmMock = vi.fn<(options: { title: string; message: string }) => Promise<boolean>>();
-vi.mock('../src/dashboard/web/confirm-modal.js', async () => {
-  const actual = await vi.importActual<typeof import('../src/dashboard/web/confirm-modal.js')>('../src/dashboard/web/confirm-modal.js');
-  return { ...actual, confirm: (options: any) => confirmMock(options) };
-});
+vi.mock('../src/dashboard/web/confirm-modal.js', () => ({
+  confirm: (options: any) => confirmMock(options),
+  promptText: () => Promise.resolve(null),
+  ConfirmModalRoot: () => null,
+}));
 
 import {
   CardBehaviorSection,

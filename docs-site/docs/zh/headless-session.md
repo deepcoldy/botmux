@@ -84,7 +84,7 @@ botmux session publish "$SID" --create-group --name "依赖升级排查"
 | `--trigger-id` | `wait` / `result` | 指定某一轮；不写时取最近一轮 |
 | `--json` | 全部 | 输出 JSON |
 
-> `--timeout` 只管命令等多久。超时后命令照常退出，AI 那边**还在继续跑**，之后用 `session wait` 或 `session result` 再取。用 `--json` 时，超时的结果里会带 `"timedOut": true`，状态仍是 `running`。
+> `--timeout` 只管命令等多久，是一个总期限：每次查结果的请求（含响应头、响应体）和查询间隔都算在内，某次请求卡住也会按时结束。超时后命令以**退出码 1** 结束，AI 那边**还在继续跑**，之后用 `session wait` 或 `session result` 再取，不要重新提交。用 `--json` 时，超时的结果里 `ok` 为 `false`、带 `"timedOut": true`，最后看到的状态可能是 `running`，也可能因为一直没收到响应而没有状态。`run`/`send --wait` 的等待从提交成功后开始计时。
 
 结果状态（`state`）：
 
@@ -98,7 +98,7 @@ botmux session publish "$SID" --create-group --name "依赖升级排查"
 
 退出码：状态为 `failed` 或 `not_found` 时非 0；参数写错时为 2。
 
-> `session start` 失败（退出码非 0）时，输出的是底层 `headless run` 的原始 JSON，不是上面那种精简格式；会话 ID 在 `created.headlessId` 里。
+> `session start` 等待结束但轮次失败或超时（退出码非 0、输出中带 `result`）时，仍输出上面那种精简格式并沿用退出码，其中 `sessionId` 即底层的 `created.headlessId`，完整原始响应在 `raw` 字段里；只有提交被拒、参数错误等没有等待结果的非零退出，才原样输出底层 `headless run` 的 JSON。
 
 ## 发布和绑定：让人接手
 
@@ -142,7 +142,17 @@ botmux session publish "$SID" --create-group --name "依赖升级排查"
 | `--title` | 会话标题 | 新话题的标题 |
 | `--replay latest\|none` | `latest` | 是否把最近一轮（或 `--trigger-id` 指定的那轮）回复发进群 |
 
-`session start` 等价于 `headless run --wait --json`，只是把输出整理成更短的 JSON（`sessionId`、`triggerId`、`state`、`output`，完整原始响应在 `raw` 里）。
+`session start` 等价于 `headless run --wait --json`，只是把输出整理成更短的 JSON（`sessionId`、`triggerId`、`state`、`output`，完整原始响应在 `raw` 里）；超时时同样输出这个结构，并以退出码 1 结束。
+
+退出码（`wait`、`run/send --wait`、`result`）：
+
+| 情况 | 退出码 |
+|---|---|
+| 等到 `completed` | 0 |
+| `failed`、`not_found`、请求失败或等待超时 | 1 |
+| 参数错误 | 2 |
+
+`result` 只查一次，读到 `running` 也是退出 0；自动化应检查 `state` 是否为所需的终态，不能把提交成功或查询成功当作任务完成。
 
 ## `session invoke`：纯模型结构化调用
 

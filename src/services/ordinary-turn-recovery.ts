@@ -466,8 +466,8 @@ export interface OrdinaryTurnRecoveryDeps<TTimer = unknown> {
   /** Uniform [0, 1) source for scheduling jitter (window-paced only). */
   random?: () => number;
   /** Fixed ladder: one continuation per entry, then `exhausted`. Ignored when
-   *  `pacing` is set. */
-  backoffMs?: readonly number[];
+   *  `pacing` is set. A function is read at every scheduling decision. */
+  backoffMs?: readonly number[] | (() => readonly number[]);
   /** Window-paced recovery (see {@link OrdinaryTurnRecoveryPacing}). A
    *  function is read at every scheduling decision, so a configuration change
    *  applies to the next failure without re-attaching. */
@@ -476,15 +476,18 @@ export interface OrdinaryTurnRecoveryDeps<TTimer = unknown> {
    *  a retryable failure settles at once as {@link RECOVERY_OFF} with the
    *  failure notice, and a pending wait is dropped when it comes due (settled
    *  `recovery_disabled`, also with the notice). Turn bookkeeping is unaffected.
-   *  Absent = always enabled. */
-  continuationsEnabled?: () => boolean;
+   *  Absent = always enabled. Receives the failure's code: the new terminal's
+   *  when it arrives, the pending failure's when its wait comes due. */
+  continuationsEnabled?: (errorCode?: string) => boolean;
   /** Window-paced: called once per logical turn, after the state is saved,
    *  when a continuation is scheduled at least `waitNoticeMinDelayMs` out.
    *  Never for a silent scheduled turn. Must not throw into the caller. */
   notifyWaiting?: (state: OrdinaryTurnRecoveryState) => void;
   /** A narrow CLI may continue only these explicit failure codes. Other
-   * terminals settle bookkeeping silently and keep their normal UI path. */
-  recoverableErrorCodes?: readonly string[];
+   * terminals settle bookkeeping silently and keep their normal UI path.
+   * A function is read at every decision, so a configuration change applies
+   * without re-attaching. */
+  recoverableErrorCodes?: readonly string[] | (() => readonly string[]);
   /** Codex newer input supersedes the old recovery even during execution. */
   supersedeOnUserInput?: boolean;
   /** A newer user action may have failed to persist before the old process
@@ -541,15 +544,25 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
   private readonly now: () => number;
   private readonly randomId: () => string;
   private readonly random: () => number;
-  private readonly backoffMs: readonly number[];
+  private readonly backoffMsSource: readonly number[] | (() => readonly number[]);
   private readonly pacing: OrdinaryTurnRecoveryPacing | (() => OrdinaryTurnRecoveryPacing) | undefined;
 
   constructor(private readonly deps: OrdinaryTurnRecoveryDeps<TTimer>) {
     this.now = deps.now ?? Date.now;
     this.randomId = deps.randomId ?? (() => Math.random().toString(36).slice(2));
     this.random = deps.random ?? Math.random;
-    this.backoffMs = deps.backoffMs ?? [2_000, 8_000];
+    this.backoffMsSource = deps.backoffMs ?? [2_000, 8_000];
     this.pacing = deps.pacing;
+  }
+
+  private backoffLadder(): readonly number[] {
+    return typeof this.backoffMsSource === 'function' ? this.backoffMsSource() : this.backoffMsSource;
+  }
+
+  /** Undefined: every retryable failure may be continued (Claude). */
+  private recoverableCodes(): readonly string[] | undefined {
+    const codes = this.deps.recoverableErrorCodes;
+    return typeof codes === 'function' ? codes() : codes;
   }
 
   restore(state: OrdinaryTurnRecoveryState): void {
@@ -712,9 +725,10 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
         ...(current.foldedAbsorbedTurnHosts ? { foldedAbsorbedTurnHosts: current.foldedAbsorbedTurnHosts } : {}),
       }, rest));
     }
-    if (this.deps.recoverableErrorCodes
+    const recoverableCodes = this.recoverableCodes();
+    if (recoverableCodes
       && (terminal.status !== 'failed'
-        || !this.deps.recoverableErrorCodes.includes(terminal.errorCode ?? ''))) {
+        || !recoverableCodes.includes(terminal.errorCode ?? ''))) {
       return this.commit({ ...current, status: 'cancelled', nextAttemptAt: undefined });
     }
     if (terminal.errorCode === 'provider_rate_limited') {
@@ -733,7 +747,7 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
     }
     if (terminal.status !== 'failed'
       || terminal.retryable === false
-      || (!this.deps.recoverableErrorCodes && terminal.retryable !== true)) {
+      || (!recoverableCodes && terminal.retryable !== true)) {
       const next = {
         ...currentWithQueued,
         status: 'attention_required' as const,
@@ -743,12 +757,15 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
       return next;
     }
     const causeErrorCode = terminal.errorCode ?? currentWithQueued.causeErrorCode;
-    if (this.deps.continuationsEnabled?.() === false) return this.settleNotContinued(currentWithQueued, terminal, causeErrorCode);
+    if (this.deps.continuationsEnabled?.(terminal.errorCode) === false) {
+      return this.settleNotContinued(currentWithQueued, terminal, causeErrorCode);
+    }
     if (this.pacing) {
       const pacing = typeof this.pacing === 'function' ? this.pacing() : this.pacing;
       return this.scheduleWindowedContinuation(currentWithQueued, terminal, causeErrorCode, pacing);
     }
-    if (currentWithQueued.continuationsStarted >= this.backoffMs.length) {
+    const ladder = this.backoffLadder();
+    if (currentWithQueued.continuationsStarted >= ladder.length) {
       const exhausted = {
         ...currentWithQueued,
         status: 'exhausted' as const,
@@ -758,7 +775,7 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
       this.warnOnce(exhausted);
       return exhausted;
     }
-    const delayMs = this.backoffMs[currentWithQueued.continuationsStarted];
+    const delayMs = ladder[currentWithQueued.continuationsStarted];
     const next = this.commit({
       ...currentWithQueued,
       status: 'backoff',
@@ -977,7 +994,7 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
       this.timer = undefined;
       const live = this.state;
       if (!live || live.status !== 'backoff') return;
-      if (this.deps.continuationsEnabled?.() === false) {
+      if (this.deps.continuationsEnabled?.(live.lastErrorCode) === false) {
         // Switched off during the wait: nothing is continued; say so. It ends
         // like any failure left to a person — not `cancelled`, which would drop
         // the frozen input the card's retry needs and keep the next message
@@ -1132,7 +1149,8 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
   }
 
   handlesTerminal(terminal: OrdinaryTurnRecoveryTerminal, current: OrdinaryTurnRecoveryState): boolean {
-    if (!this.deps.recoverableErrorCodes) return true;
+    const recoverableCodes = this.recoverableCodes();
+    if (!recoverableCodes) return true;
     // RPC can report the terminal before its rollout fallback appears. Keep
     // owning that same failure during backoff/exhaustion so the late diagnostic
     // cannot duplicate the coordinator's notice. New input/cancellation fences
@@ -1144,7 +1162,7 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
     return current.status !== 'cancelled'
       && (current.status !== 'completed' || recoveredPredecessor)
       && terminal.status === 'failed'
-      && this.deps.recoverableErrorCodes.includes(terminal.errorCode ?? '');
+      && recoverableCodes.includes(terminal.errorCode ?? '');
   }
 
   /** A queued successor's failure that onTerminal will raise as its own
@@ -1157,7 +1175,7 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
 
   handlesRecoveredPredecessor(terminal: OrdinaryTurnRecoveryTerminal, current: OrdinaryTurnRecoveryState): boolean {
     return terminal.status === 'failed'
-      && this.deps.recoverableErrorCodes?.includes(terminal.errorCode ?? '') === true
+      && this.recoverableCodes()?.includes(terminal.errorCode ?? '') === true
       && current.continuationsStarted > 0 && terminal.turnId === current.logicalTurnId;
   }
 }
