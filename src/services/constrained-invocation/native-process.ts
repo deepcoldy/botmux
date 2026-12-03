@@ -78,6 +78,9 @@ export function spawnOwnedModelProcess(
     cwd: runtime.cwd, env: runtime.env,
     stdio: runtime.beforeStart ? ['pipe', 'pipe', 'pipe', 'pipe', 'ignore', 'pipe'] : ['pipe', 'pipe', 'pipe', 'pipe'], detached: true,
   });
+  // A gated spawn may fail synchronously below and never return its child to
+  // the caller. Consume the later spawn error before touching nullable fds.
+  if (runtime.beforeStart) child.once('error', () => {});
   const guard = child.stdio[3];
   if (guard) {
     guard.on('error', () => {});
@@ -89,15 +92,18 @@ export function spawnOwnedModelProcess(
     child.once('error', closeGuard);
   }
   if (runtime.beforeStart) {
-    const gate = (child.stdio as Array<Readable | Writable | null>)[5] as Writable;
-    gate.on('error', () => {});
+    const gate = (child.stdio as Array<Readable | Writable | null>)[5] as Writable | null | undefined;
     try {
-      if (!child.pid) throw new Error('native_owner_guard_start_failed');
+      if (!child.pid || !gate) throw new Error('native_owner_guard_start_failed');
+      gate.on('error', () => {});
       runtime.beforeStart(child.pid);
       gate.end('start\n');
     } catch (error) {
-      child.once('error', () => {});
-      gate.destroy();
+      gate?.destroy();
+      guard?.destroy();
+      child.stdin?.destroy();
+      child.stdout?.destroy();
+      child.stderr?.destroy();
       if (child.pid) { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already exited */ } }
       throw error;
     }

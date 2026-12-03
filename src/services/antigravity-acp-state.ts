@@ -10,6 +10,7 @@ import { openDatabaseSyncOrThrow } from './sqlite-compat.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { FileLockTimeoutError, withFileLock } from '../utils/file-lock.js';
 import { readProcessStartIdentity } from '../utils/process-identity.js';
+import { PROCESS_TABLE_MAX_BUFFER } from '../utils/exec-limits.js';
 
 const SAFE_ID = /^[A-Za-z0-9_-]+$/;
 
@@ -33,7 +34,7 @@ function nativeGroupHasLiveMembers(pgid: number): boolean | undefined {
     }
     if (process.platform === 'darwin') {
       const table = execFileSync('/bin/ps', ['-axo', 'pid=,pgid=,stat='], {
-        encoding: 'utf8', timeout: 2_000, maxBuffer: 8 * 1024 * 1024,
+        encoding: 'utf8', timeout: 2_000, maxBuffer: PROCESS_TABLE_MAX_BUFFER,
         stdio: ['ignore', 'pipe', 'ignore'], env: { PATH: '/usr/bin:/bin', LANG: 'C' },
       }).trim();
       if (!table) return undefined;
