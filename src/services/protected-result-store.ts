@@ -212,6 +212,12 @@ export class ProtectedResultStore {
     return this.indices().some(index => Object.values(index.deliveries).some(record =>
       record.context.appId === appId && record.context.sessionId === sessionId && record.status !== 'aborted'));
   }
+  ownsFinalForTurn(appId: string, sessionId: string, turnId: string): boolean {
+    return this.indices().some(index => Object.values(index.deliveries).some(record =>
+      record.context.appId === appId && record.context.sessionId === sessionId
+      && record.acknowledgedTurns.includes(turnId) && record.context.responseKind !== 'auxiliary'
+      && record.status !== 'aborted'));
+  }
   completedFinal(appId: string, sessionId: string, turnId: string): string[] | undefined {
     const record = this.indices().flatMap(index => Object.values(index.deliveries)).find(record =>
       record.context.appId === appId && record.context.sessionId === sessionId && record.acknowledgedTurns.includes(turnId)

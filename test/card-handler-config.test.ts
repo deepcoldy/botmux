@@ -12,6 +12,9 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
   return { Client: FakeClient };
 });
 
+import * as registry from '../src/bot-registry.js';
+import * as handler from '../src/im/lark/card-handler.js';
+
 const deps = {
   activeSessions: new Map(),
   sessionReply: vi.fn(async () => 'om_reply'),
@@ -22,14 +25,13 @@ let root: string;
 let configPath: string;
 
 async function fresh() {
-  vi.resetModules();
-  const registry = await import('../src/bot-registry.js');
-  const handler = await import('../src/im/lark/card-handler.js');
+  registry.__testOnly_resetBotRegistry();
   registry.loadBotConfigs().forEach(cfg => registry.registerBot(cfg));
   return { registry, handler };
 }
 
 beforeEach(() => {
+  registry.__testOnly_resetBotRegistry();
   root = mkdtempSync(join(tmpdir(), 'botmux-card-config-'));
   configPath = join(root, 'bots.json');
   writeFileSync(configPath, JSON.stringify([{
@@ -38,11 +40,12 @@ beforeEach(() => {
     cliId: 'claude-code',
     allowedUsers: ['ou_owner'],
   }], null, 2));
-  process.env.BOTS_CONFIG = configPath;
+  vi.stubEnv('BOTS_CONFIG', configPath);
 });
 
 afterEach(() => {
-  delete process.env.BOTS_CONFIG;
+  registry.__testOnly_resetBotRegistry();
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
   rmSync(root, { recursive: true, force: true });
 });
@@ -125,6 +128,25 @@ describe('/botconfig model change with incompatible effort', () => {
     expect(result?.toast?.content).not.toContain('reasoning_effort_not_supported_by_model');
     expect(readFileSync(configPath, 'utf8')).toBe(before);
     expect(registry.getBot('app_config').config).toMatchObject({ model: 'MiniMax-M3.1-Flash#thinking', reasoningEffort: 'xhigh' });
+  });
+
+  it('refreshes the card without exposing the internal reason on a picker precondition conflict', async () => {
+    const { registry, handler } = await fresh();
+    const config = JSON.parse(readFileSync(configPath, 'utf8'));
+    config[0].allowedUsers = ['ou_other'];
+    writeFileSync(configPath, JSON.stringify(config));
+    const before = readFileSync(configPath, 'utf8');
+
+    const result = await handler.handleCardAction({
+      operator: { open_id: 'ou_owner' },
+      action: { value: { action: 'config_set', field: 'model', loc: 'en' }, option: 'sonnet' },
+    }, deps, 'app_config');
+
+    expect(result?.toast?.type).toBe('warning');
+    expect(result?.toast?.content).not.toContain('config_selection_changed');
+    expect(result?.card?.data?.elements).toBeDefined();
+    expect(readFileSync(configPath, 'utf8')).toBe(before);
+    expect(registry.getBot('app_config').config.model).toBeUndefined();
   });
 
   it('still reports unrelated write failures as errors with their reason', async () => {

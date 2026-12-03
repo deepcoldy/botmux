@@ -6,18 +6,23 @@ import { Readable } from 'node:stream';
 import { createServer } from 'node:http';
 import { Client } from '@larksuiteoapi/node-sdk';
 import {
-  downloadResourceWithRange, isResourceSizeLimitError, type ResourceStream,
+  downloadResourceWithRange, isResourceSizeLimitError, ResourceTooLargeError, type ResourceStream,
 } from '../src/im/lark/resource-range-download.js';
 
-const mocks = vi.hoisted(() => ({ request: vi.fn(), userToken: vi.fn(), userTokenWithScopes: vi.fn(), storedScopes: vi.fn(), apiOnly: false, brand: 'feishu' }));
+const mocks = { request: vi.fn(), userToken: vi.fn(), userTokenWithScopes: vi.fn(), storedScopes: vi.fn(), apiOnly: false, brand: 'feishu' };
 vi.mock('../src/bot-registry.js', () => ({
-  getBotClient: () => ({ request: mocks.request }), getAllBots: () => [],
+  getBotClient: () => ({ request: (...a: any[]) => mocks.request(...a) }),
+  getBotUploadClient: vi.fn(),
+  getAllBots: () => [],
+  loadBotConfigs: () => [],
   getBot: () => ({ config: { larkAppId: 'cli_test', larkAppSecret: 'test-only', apiOnly: mocks.apiOnly, brand: mocks.brand } }),
   formatLarkError: String,
   LarkTransportDisabledError: class extends Error {},
+  LARK_REQUEST_TIMEOUT_MS: 10_000,
 }));
 vi.mock('../src/utils/user-token.js', () => ({
-  resolveUserToken: mocks.userToken, resolveUserTokenWithScopes: mocks.userTokenWithScopes,
+  resolveUserToken: (...a: any[]) => mocks.userToken(...a),
+  resolveUserTokenWithScopes: (...a: any[]) => mocks.userTokenWithScopes(...a),
 }));
 import { downloadMessageResource, UserTokenMissingError } from '../src/im/lark/client.js';
 
@@ -129,6 +134,24 @@ describe('Range transfer', () => {
     await expect(downloadResourceWithRange(async () => partial(0, 0, 2 ** 31 + 1), output)).rejects.toThrow('2 GiB');
     expect(await readdir(dirs[dirs.length - 1])).toEqual([]);
   });
+  it('applies a caller byte limit from the probe and cleans its staging file', async () => {
+    const output = await outputPath();
+    const request = vi.fn(async () => partial(0, 0, 5));
+    await expect(downloadResourceWithRange(request, output, undefined, { maxBytes: 4 }))
+      .rejects.toMatchObject({ name: 'ResourceTooLargeError', maxBytes: 4, actualBytes: 5 });
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(await readdir(dirs[dirs.length - 1])).toEqual([]);
+  });
+  it('enforces the caller byte limit while draining a malformed range body', async () => {
+    const output = await outputPath();
+    const request = vi.fn(async () => partial(0, 0, 4));
+    request.mockImplementationOnce(async () => partial(0, 0, 4));
+    request.mockImplementationOnce(async () => partial(0, 3, 4, Buffer.alloc(5, 7)));
+    await expect(downloadResourceWithRange(request, output, undefined, { maxBytes: 4 }))
+      .rejects.toBeInstanceOf(ResourceTooLargeError);
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(await readdir(dirs[dirs.length - 1])).toEqual([]);
+  });
   it('does not retry a probe 403 or publish a partial file', async () => {
     const output = await outputPath();
     const request = vi.fn(async () => partial(0, 0, 3));
@@ -180,6 +203,15 @@ describe('downloadMessageResource wiring', () => {
     expect(mocks.request).toHaveBeenCalledTimes(1);
     expect(mocks.request.mock.calls[0][0].headers).toBeUndefined();
     expect(mocks.userToken).not.toHaveBeenCalled();
+  });
+  it('aborts an ordinary stream at maxBytes without publishing or falling back to a user token', async () => {
+    const output = await outputPath();
+    mocks.request.mockResolvedValue(Readable.from([Buffer.alloc(3, 1), Buffer.alloc(3, 2)]));
+    await expect(downloadMessageResource('cli_test', 'om_test', 'file_test', 'file', output, undefined, { maxBytes: 5 }))
+      .rejects.toBeInstanceOf(ResourceTooLargeError);
+    expect(mocks.request).toHaveBeenCalledTimes(1);
+    expect(mocks.userToken).not.toHaveBeenCalled();
+    expect(await readdir(dirs[dirs.length - 1])).toEqual([]);
   });
   it.each([true, false])('uses the same app identity for 234037, allowUserTokenFallback=%s', async allowUserTokenFallback => {
     const output = await outputPath(); mocks.request.mockRejectedValueOnce(sizeError(true));

@@ -20,6 +20,10 @@ import type {
 import type { CliUsageLimitState } from '../utils/cli-usage-limit.js';
 import type { CodexServiceTierSnapshot } from '../services/codex-service-tier.js';
 import type { TurnSendKind } from '../services/turn-send-ledger.js';
+import type {
+  RemoteRunnerOrphanVerdict,
+  RemoteRunnerTurnTodos,
+} from '../adapters/backend/remote-runner-protocol.js';
 
 /** Frozen card state — cached content for historical streaming cards that can still be toggled. */
 export interface FrozenCard {
@@ -99,6 +103,16 @@ export interface DaemonSession {
    * receipts wait on only their own turn, so a slow sibling cannot reorder the
    * visible answer/receipt pair or block an unrelated completion marker. */
   finalOutputDeliveriesByTurn?: Map<string, Set<Promise<void>>>;
+  /** Re-delivered Remote Runner finals whose `final_ack` has not yet been
+   * reported back by the worker. Managed only by `remote-final-redelivery-ack.ts`. */
+  remoteFinalRedeliveryAcks?: Map<string, { settled: Promise<void>; settle: () => void }>;
+  /** Exact persistAckRequestId → daemon delivery outcome. Independent of the
+   * provider ack Map so a same-turn replacement cannot misattribute persistence. */
+  remoteFinalRedeliveryPersistence?: Map<string, {
+    turnId: string;
+    settled: Promise<boolean>;
+    settle: (ok: boolean) => void;
+  }>;
   /** True after the current worker generation has completed init. Kept
    * separate from workerPort because backends without a Web Terminal still
    * emit screen/idle/screenshot updates and support native local attach. */
@@ -129,6 +143,14 @@ export interface DaemonSession {
    *  cannot tell the two apart.
    *  See docs/design/2026-09-11-command-router.md §5 / §6. */
   cliReadyGeneration?: number;
+  /** In-turn controls the live Remote Runner provider negotiated, as reported
+   * by that worker's `active_turn_controls`. Bound to the worker object so a
+   * respawned worker never inherits the previous generation's answer. */
+  activeTurnControls?: { worker: unknown; steer: boolean; interrupt: boolean };
+  /** Accepted steered follow-ups waiting to queue their acceptance notice. */
+  steeredInputTurnIds?: Set<string>;
+  /** Follow-ups the worker handed back while a given turn was active. */
+  handedBackSteers?: { activeTurnId: string; turnIds: Set<string> };
   /** runtime 级联定序器（daemon 的 runPassthroughCascade）在飞：同 anchor 后到的普通消息 /
    *  单条透传排进 `cascadeDeferred`，定序器收尾时按到达顺序重入 handleThreadReply；第二条级联
    *  fail closed。`parsed` / `resources` 是首过 preamble（parse、merge_forward 展开、语音转写）
@@ -154,16 +176,29 @@ export interface DaemonSession {
     /** Actual running executable image (Linux `/proc/<pid>/exe`). Absent when
      * unknown; an unknown identity never authorizes an automatic reclaim. */
     cliExe?: import('../services/cli-install-identity.js').ExecutableIdentity;
-    /** Install entry the worker's adapter resolved at spawn. */
+    /** Configured install entry the operator/bot selected (the mutable path a
+     *  version upgrade rewrites). It is NOT the snapshot the process may exec. */
     cliInstallEntry?: string;
-    /** What `cliInstallEntry` resolved to right before this CLI spawn. Only a
-     *  process whose `cliExe` is this very object was launched from the entry. */
+    /** What `cliInstallEntry` resolved to right before this CLI spawn. Compared
+     *  against a later resolution of the same configured entry to detect an
+     *  upgrade; it need not equal `cliExe` when the launch used a frozen copy. */
     cliInstallAtSpawn?: import('../services/cli-install-identity.js').ExecutableIdentity;
+    /** The exact object this generation exec'd (snapshot copy or pinned path). */
+    cliLaunchTarget?: string;
+    /** Identity of `cliLaunchTarget` right after materialisation, before exec.
+     *  A proven launch means `cliExe` is this very object. */
+    cliLaunchTargetIdentity?: import('../services/cli-install-identity.js').ExecutableIdentity;
+    /** Content combination key of the exec'd object. */
+    cliLaunchComboKey?: string;
+    /** Private snapshot directory backing `cliLaunchTarget`, when one was used. */
+    cliSnapshotDir?: string;
     /** Worker-local CLI spawn counter that produced `cliExe`. */
     cliSpawnGeneration?: number;
     enginePid?: number;
     engineProcStart?: string;
     workerGeneration?: number;
+    /** Last applied private IPC observation; deferred startup frames may replay later. */
+    ipcSequence?: number;
   };
   /** Per-worker-generation HMAC key for the protected local-service proxy.
    * It exists only in daemon/worker memory and crosses only their private IPC. */
@@ -221,6 +256,18 @@ export interface DaemonSession {
   resumeFreshFallbackNotified?: boolean;
   workingDir?: string;
   initConfig?: Extract<DaemonToWorker, { type: 'init' }>;   // stored for restart
+  /** Actual turn-terminal capability reported by a correlated, successful
+   *  in-place restart. Scoped to that worker generation: a refork invalidates
+   *  the report automatically, while an in-place respawn keeps the generation.
+   *  Before the first such report the fork-time initConfig is sufficient; while
+   *  workerReady is false the current capability is unknown and consumers must
+   *  fail closed rather than reuse this attestation. */
+  inPlaceRestartTurnTerminal?: { workerGeneration: number; reliableTurnTerminal: boolean };
+  /** A live restart has invalidated the previous attestation and no correlated
+   *  success has confirmed the replacement yet. Kept after failure/timeout and
+   *  across parked prompt_ready recovery; only an untouched receipt may restore
+   *  the previous state. A worker exit/refork makes this generation stale. */
+  inPlaceRestartTurnTerminalPending?: { workerGeneration: number | undefined; attemptId: string };
   /**
    * Unprovable launcher-env keys this worker generation was ever HANDED, kept as
    * a monotonically growing set for the life of the generation.
@@ -275,6 +322,9 @@ export interface DaemonSession {
    *  Kept (not cleared after the first spawn) so a spawn retry or an in-boot
    *  re-fork of the same session launches identically. */
   spawnModelOverride?: string;
+  /** Ownership of a temporary capacity override; survives turn settlement so
+   * a later explicit pin can remove only this fallback, not a trigger choice. */
+  codexCapacityOverride?: { model: string; previousSpawnModelOverride?: string };
   /** Formerly pinned workers must also clear their effort launch snapshot. */
   modelPinCleared?: boolean;
   /** True while this session's worker sits in the crash-loop park state: its CLI
@@ -314,6 +364,10 @@ export interface DaemonSession {
    * still fails — never leave a live worker beside an unpromoted tail. Cleared
    * once promotion succeeds. In-memory only. */
   quarantinedActivationTailPromotion?: boolean;
+  /** Cancellation tombstone could not be persisted. Promotion must stay blocked
+   * until a retry records it; unlike generic promotion quarantine, this is NOT
+   * cleared by an offline recovery attempt. In-memory only. */
+  activationCancellationPending?: boolean;
   /** Generation token for the handler that atomically reserved a worker:null
    * refork. Later same-anchor handlers may prepare concurrently, but only this
    * owner may cross the fork boundary; followers buffer behind its gate. */
@@ -347,6 +401,11 @@ export interface DaemonSession {
   };
   worktreeCreating?: boolean;    // a worktree-open is in flight — dedups repeated card clicks / `/repo wt`
   pendingPrompt?: string;        // original user message to send after repo is selected
+  /** Exact structured scheduled input (content + trustedCaller/linkRefs) built
+   *  for a fresh scheduled fire. A refused durable admission keeps it here so
+   *  the same run/turn retry re-sends the ORIGINAL payload instead of only its
+   *  text. In-memory only; a restart rebuilds it from the frozen task identity. */
+  scheduledStagedInput?: import('../types.js').CliTurnPayload;
   /** Exact Lark message id whose user input is waiting for the first worker
    *  spawn. This is intentionally in-memory and must come from the accepted
    *  inbound event: restoring a session must never recover per-turn authority
@@ -397,6 +456,7 @@ export interface DaemonSession {
     codexAppInputGateFrozen?: true;
   };
   pendingAttachments?: LarkAttachment[];
+  pendingInlineMention?: true;          // Opening post directly addressed this bot in its inline at nodes.
   pendingMentions?: LarkMention[];    // @mentions from initial message, used when building prompt after repo selection
   pendingSubstituteTrigger?: import('../types.js').SubstituteTrigger;
   /** Sender (open_id + type + resolved name/email) of the initial message — stashed
@@ -463,12 +523,43 @@ export interface DaemonSession {
   };
   pendingLocalCliButtonRefresh?: boolean; // true when cli_session_id arrived while the streaming card POST was in flight
   pendingRiffUrlCardRefresh?: boolean; // true when riff_access_url arrived while the streaming card POST was in flight
+  /** Remote Runner startup stage while preparing a turn before busy ack. */
+  remoteStartupStage?: {
+    stage: string;
+    turnId?: string;
+    dispatchAttempt?: number;
+    workerGeneration?: number;
+    since: number;
+    previous?: { stage: string; ms: number };
+  };
+  /** Remote Runner busy acknowledgement timestamp for elapsed timer on live card. */
+  remoteWorkingSince?: { turnId?: string; dispatchAttempt?: number; workerGeneration?: number; since: number };
+  /** Remote Runner slow/retrying model notice for the active turn. */
+  remoteTurnNotice?: { turnId?: string; notice: 'model_slow' | 'model_retrying' };
+  /** Remote Runner latest tool call activity category and receive timestamp. */
+  remoteTurnActivity?: { turnId?: string; kind: string; at: number };
+  /** Remote Runner latest plan/TODO snapshot for live card display. */
+  remoteTurnTodos?: { turnId?: string; todos: RemoteRunnerTurnTodos; updatedAt: number };
+  remoteTurnTodosPatchedAt?: number;
+  remoteTurnTodosPendingPatch?: boolean;
+  /** Follow-up queued behind an active remote turn (not steered). */
+  remoteFollowUpQueued?: { turnId: string };
+  /** Last elapsed/stage card patch timestamp for throttling. */
+  remoteElapsedPatchedAt?: number;
   /** Set on sessions restored after a daemon restart: suppresses the automatic
    *  card post/patch from the recovery re-fork so a restart stays silent in the
    *  group (the owner gets a private DM summary instead). Cleared on the first
    *  real CLI input (rememberLastCliInput) — the next turn posts a card normally.
    *  In-memory only. See core/restart-report.ts. */
   suppressRecoveryCard?: boolean;
+  /** Until when a durable primary message is waiting on this Session; idle
+   * retirement leaves it alone meanwhile. In-memory only. */
+  durableIngressWaitingUntil?: number;
+  /** Set by an `orphan-reconcile` provider that proved this Session is not an
+   * orphan. In-memory only: lets the durable orphan control settle. */
+  remoteOrphanVerdict?: RemoteRunnerOrphanVerdict;
+  /** Recovered turn id reported by a newly attached Remote Runner worker. */
+  recoveredTurnId?: string;
   /** Turn-exact ids for silent scheduled fires. Every worker→Lark output path
    *  checks its own turn id against this bounded in-memory registry, so a
    *  queued normal user turn cannot un-hush the schedule (or inherit its hush).
@@ -507,7 +598,9 @@ export interface DaemonSession {
    *  bare force flag could otherwise miss a turn whose thinking already
    *  ended). Cleared on turn_terminal: a bubble created after its turn
    *  settled would never receive RUN_FINISHED and spin forever. */
-  lastThinkingUpdate?: { entries: CotEntry[]; turnId: string; dispatchAttempt?: number };
+  lastThinkingUpdate?: { entries: CotEntry[]; turnId: string; dispatchAttempt?: number; workerGeneration?: number };
+  /** Ephemeral native gateway projection; never promotes an old worker/turn snapshot. */
+  lastNativeGatewayGoal?: { goal: import('../services/native-goal-state.js').NativeGoalState | null; turnId: string; dispatchAttempt?: number; workerGeneration: number };
   /** Bounded per-turn admission times for optional reply timing; not restored or guessed. */
   turnReceivedAtMs?: Map<string, number>;
   /** Native write observations, scoped to the worker generation and exact attempt. */
@@ -528,6 +621,10 @@ export interface DaemonSession {
    * Values are receipt epoch milliseconds, also fencing older legacy starts
    * when a compatibility terminal omitted its attempt before any start arrived. */
   replyExecutionTerminals?: Map<string, number>;
+  /** Exact terminal-like supersessions keyed by worker generation and turn for
+   *  attempt-less starts only. Kept separate from legacy null terminal facts so
+   *  numeric retries of the same logical turn remain reconfirmable. */
+  replyExecutionAttemptlessSupersessions?: Map<string, number>;
   /** Two-phase turn reactions (auto-on for card-off sessions, i.e. streaming
    *  card disabled). The bot reacts 冲! on each user message the moment it's accepted for the session
    *  (bound to the message, NOT a worker status edge — so type-ahead / busy-
@@ -609,6 +706,17 @@ export interface DaemonSession {
   /** A completed turn whose CoT message is left open while background tasks
    *  run; closing it renders 「任务已完成」. See finalizeOrHoldCotMessage. */
   cotHeldForBackground?: { turnId: string; dispatchAttempt?: number };
+  /** Working→idle deferred the ✋→✅ reaction swap because background tasks
+   *  were still running at that edge. The exact ack batch and its worker
+   *  turn/attempt/generation are captured together: old-turn frames cannot
+   *  evict or widen the snapshot, and a replacement generation cannot settle
+   *  it. Cleared on a proven newer working turn, CLI loss, or snapshot drain. */
+  turnReactionsDeferredForBackground?: {
+    ackMessageIds: string[];
+    turnId?: string;
+    dispatchAttempt?: number;
+    workerGeneration: number;
+  };
   /** answerRequired turns need two independent settlement facts. A map avoids
    * a newer terminal evicting an older turn whose durable reply is still due. */
   requiredReplyCotHolds?: Map<string, {
@@ -649,6 +757,20 @@ export interface DaemonSession {
    *  turn_terminal so a fresh post-terminal window starts clean. In-memory only. */
   postTerminalLiveWorkAt?: number;
   lastTurnTerminalStatus?: Extract<import('../types.js').WorkerToDaemon, { type: 'turn_terminal' }>['status'];
+  /** Execution-host provenance for the last completed terminal turn when that
+   *  turn was absorbed mid-flight into a running host (e.g. visible user turn
+   *  absorbed into a silent scheduled host). In-memory only; prevents residual
+   *  host frames from being misclassified as new post-terminal live work. */
+  lastTurnTerminalExecutionHost?: {
+    turnId: string;
+    hostTurnId: string;
+    hostDispatchAttempt?: number;
+    hwTransition?: number;
+  };
+  /** Whether the latest `lastScreenStatus` update came from a card-suppressed
+   *  frame (managed/silent/substitute/disabled). Prevents suppressed frames
+   *  from forging visible busy card provenance on an untracked/restored card. */
+  lastScreenStatusFromSuppressedFrame?: boolean;
   /**
    * Timestamp (ms) since which the session has CONTINUOUSLY been `idle`
    * (stamped on the non-idle → idle edge, cleared on any other status). Drives
@@ -743,6 +865,9 @@ export interface DaemonSession {
   currentTurnId?: string;
   /** Successful listener terminal evidence; idle alone never authorizes closing. */
   messageListenerCompletedTurnId?: string;
+  /** A raw command has no replay payload. Its listener receipt supersedes only
+   * the business input that was current when the worker accepted the command. */
+  messageListenerPassthrough?: { turnId: string; previousInputTurnId?: string; workerGeneration?: number };
   /** Actual input-committed turn for the managed reply card's Stop control. */
   replyCardRunningTurnId?: string;
   codexAppInterruptTarget?: Extract<WorkerToDaemon, { type: 'codex_app_interrupt_target' }>['target'];
@@ -764,6 +889,15 @@ export interface DaemonSession {
      * that happened to start the current CLI turn. */
     controller?: import('../types.js').TrustedCaller;
   };
+  /** Exact caller exposed only while daemon-owned turn identity preparation is
+   * running. In-memory only. */
+  preparingInteractiveTurn?: {
+    turnId: string;
+    caller: import('../types.js').TrustedCaller;
+    userPrompt?: string;
+  };
+  /** Exact scheduled turns accepted by this worker generation. */
+  scheduledRunTurnIds?: Set<string>;
   /** Daemon-authenticated scheduled creator identities waiting for the worker
    * to publish the matching managed-turn capability. Keyed by the exact
    * daemon-minted schedule turn id and never persisted. The worker can name a
@@ -896,6 +1030,11 @@ export interface DaemonSession {
     entry: string;
     running: import('../services/cli-install-identity.js').ExecutableIdentity;
     installAtSpawn: import('../services/cli-install-identity.js').ExecutableIdentity;
+    /** Frozen object actually exec'd when it differs from the source install. */
+    launchTargetIdentity?: import('../services/cli-install-identity.js').ExecutableIdentity;
+    /** Legacy snapshot attestation: source release identity frozen at claim time. */
+    sourceReleaseDir?: string;
+    sourceSignature?: string;
     workerGeneration: number;
     cliSpawnGeneration?: number;
     cliPid?: number;
@@ -969,6 +1108,15 @@ export interface DaemonSession {
   directInputEpoch?: number;
   /** Latest timestamp of a direct Web Terminal submission (cancels pending recovery/replay). */
   lastDirectTerminalInputAt?: number;
+  /** Structured usage / rate limit a native gateway may show for one exact turn (rememberCoreOnlyLimit). */
+  nativeGatewayLimit?: {
+    turnId: string;
+    workerGeneration: number;
+    dispatchAttempt?: number;
+    key: string;
+    kind: 'usage' | 'rate';
+    retryAtMs: number;
+  };
   /** A failed persistence must be retried even if the next frame is identical. */
   usageLimitPersistPending?: boolean;
   usageLimitRetryTimer?: NodeJS.Timeout;
@@ -1008,12 +1156,16 @@ export interface DaemonSession {
   antigravityAccountId?: string;
   /** In-flight and per-turn state for Antigravity quota-limit auto-rotation. */
   antigravityRotation?: import('./antigravity-rotation.js').AntigravitySessionRotationState;
-  /** Interval that re-PATCHes the live streaming card with fresh Context/Token
-   *  usage while a turn is executing (streaming display mode). Armed on the
-   *  working edge, cleared on idle/turn-end/card removal. */
+  /** In-flight and per-turn confirmation state for Codex model-capacity downgrade. */
+  codexCapacityFallback?: import('./codex-capacity-fallback.js').CodexCapacityFallbackState;
+  /** Shared bounded interval for live-card usage and waiting-time PATCHes.
+   *  Eligibility is independent; simultaneous needs share the same timer. */
   usageRefreshTimer?: NodeJS.Timeout;
   lastUserPrompt?: string;
   lastCliInput?: string;
+  /** Whether lastCliInput was built as a slim follow-up and therefore needs
+   *  its declarations restored at a cold fork. */
+  lastCliInputIsFollowUp?: true;
   /** Exact dispatch turn that owns lastCliInput; absent inputs cannot be replayed automatically. */
   lastCliInputTurnId?: string;
   /** Inputs sent with a failed-turn rewind directive, until the worker says
@@ -1021,13 +1173,17 @@ export interface DaemonSession {
    *  input's turn id; bounded, in-memory (a dead worker never reports). */
   pendingFailedTurnRewinds?: Map<string, {
     failedTurnId: string;
-    mode: 'merge' | 'resend';
+    mode: 'merge' | 'resend' | 'edit';
     content: string;
+    /** Envelope that will remain sidecar-injected in the final rewritten input;
+     * absent when the directive restored it inline. */
+    hookEnvelope?: string;
     failedUserPrompt: string;
     /** The worker process that was asked; another one never answers. */
     worker: DaemonSession['worker'];
   }>;
   lastCodexAppInput?: CodexAppTurnInput;
+  lastHookEnvelope?: string;
   replyThreadAliases?: { [rootMessageId: string]: { createdAt: string; lastUsedAt: string } };
   currentReplyTarget?: { rootMessageId: string; turnId: string; updatedAt: string; quoteOnly?: boolean; substitute?: boolean };
   /** Lark turns that a still-running Claude background task was launched
@@ -1060,6 +1216,13 @@ export interface DaemonSession {
   pendingWaitPromises?: Map<string, { resolve: (text: string) => void; reject?: (err: Error) => void; createdAt?: number }>;
   /** Bounded HTTP terminal tombstones: late outputs cannot fall through to IM. */
   settledHttpTerminalTurns?: Set<string>;
+  /** Codex recovery (runtime only): failure codes the current logical turn's
+   *  recovery owns, fixed from the switches on at its admission. A failure
+   *  reaches the daemon as two IPCs in either order; a switch flipped between
+   *  them must not make one IPC see the failure as owned and the other not
+   *  (no card, or two). Switch changes apply to ownership from the next turn;
+   *  turning one off still stops continuing the current failure. */
+  codexRecoveryOwnedCodes?: Set<string>;
   /** Async webhook trigger state keyed by triggerId. `sessionId` polling reads
    *  `latestAsyncTriggerId`; callers that need exact-match semantics can also
    *  pass the triggerId returned by the initial async activation response. */
@@ -1071,6 +1234,10 @@ export interface DaemonSession {
     content?: string;
     errorCode?: 'trigger_failed';
     terminalErrorCode?: string;
+    /** Fresh virtual HTTP admission has deferred, and no worker owns the input yet. */
+    awaitingWorkerAdmission?: true;
+    /** A pre-spawn host-memory rejection awaiting its durable terminal write. */
+    hostMemoryRejectedAt?: number;
     /** In memory only (never in the durable async store): the provider's raw
      *  error text and the screen tail the worker's failed terminal carried,
      *  masked and clipped (services/turn-failure-diagnostics). */
@@ -1170,6 +1337,7 @@ export interface DaemonSession {
    *  disabled after restart): identity publication is withheld on both models
    *  until a live worker reports again. */
   reportedIdentityModel?: {
+    attestedLoopback?: boolean;
     cliExecution?: import('./cli-execution-mode.js').WorkerCliExecution;
     model: import('./lark-tool-binding.js').IdentityStorageModel;
     sandboxEngaged: boolean;

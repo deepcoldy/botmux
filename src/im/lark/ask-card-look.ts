@@ -59,7 +59,7 @@ export function buildAskListBody(ask: PendingAsk, options: { locale: Locale; pro
       return `• ${text.content.replace(/\n/g, '\n   ')}`;
     });
     const [first = '', ...rest] = options.prompt(q.prompt).trim().split('\n');
-    return [`**${ask.questions.length > 1 ? `${i + 1}. ` : ''}${first.trim()}**`, ...rest, ...lines].join('\n');
+    return [`${ask.questions.length > 1 ? `${i + 1}\\. ` : ''}${first.trim()}`, ...rest, ...lines].join('\n');
   });
   return { descriptionsTruncated, elements: [{ tag: 'markdown', content: blocks.join('\n\n') }] };
 }
@@ -104,16 +104,16 @@ export function isRecommended(q: AskQuestion, option: AskOption): boolean {
   return recommendedLabel(option.label || option.key).recommended || !!q.defaultSelectedKeys?.includes(option.key);
 }
 
-/** `**label** [推荐]` plus the description in grey; `descriptionCap` limits the description. */
+/** Regular-weight `label [推荐]` plus the description in grey; `descriptionCap` limits the description. */
 export function optionContent(q: AskQuestion, option: AskOption, locale: Locale, descriptionCap = Infinity,
   options: { withDescription?: boolean } = {}): { content: string; truncated: boolean } {
   const label = escapeOptionText(recommendedLabel(option.label || option.key).label.trim() || option.key);
   const tag = isRecommended(q, option) ? ` <text_tag color='green'>${t('card.ask.recommended', undefined, locale)}</text_tag>` : '';
   const description = option.description ?? '';
-  if (!description || options.withDescription === false) return { content: `**${label}**${tag}`, truncated: false };
+  if (!description || options.withDescription === false) return { content: `${label}${tag}`, truncated: false };
   const truncated = description.length > descriptionCap;
   const shown = truncated ? (descriptionCap > 0 ? `${capChars(description, descriptionCap)}…` : '') : description;
-  return { content: `**${label}**${tag}${shown ? `\n${greyLines(escapeOptionText(shown))}` : ''}`, truncated };
+  return { content: `${label}${tag}${shown ? `\n${greyLines(escapeOptionText(shown))}` : ''}`, truncated };
 }
 
 function kindOf(q: AskQuestion): { kind: string; color: 'blue' | 'orange' } {
@@ -130,11 +130,12 @@ export function askEyebrow(q: AskQuestion, locale: Locale, how?: string): El {
     content: `<font color='${color}'>**${how ? `${text} · ${t(how, undefined, locale)}` : text}**</font>` };
 }
 
-/** The question in heading size, numbered when the Ask has several; lines after the first stay normal size. */
+/** The question in heading size without bold, numbered when the Ask has several; lines after the first stay normal size. */
 export function questionHeading(prompt: string, index: number, total: number): El[] {
   const [first = '', ...rest] = prompt.trim().split('\n');
+  // Keep the visible number literal now that it is no longer inside a bold span.
   const heading: El = { tag: 'markdown', text_size: 'heading', margin: '0px 0px -2px 0px',
-    content: `**${total > 1 ? `${index + 1}. ` : ''}${first.trim()}**` };
+    content: `${total > 1 ? `${index + 1}\\. ` : ''}${first.trim()}` };
   const more = rest.join('\n').trim();
   return more ? [heading, { tag: 'markdown', text_size: 'normal', content: more }] : [heading];
 }
@@ -207,7 +208,7 @@ export function formatAskDeadline(deadlineAt: number, locale: Locale, createdAt?
 }
 
 /** Who may answer: plain footer text, or a designated answerer's mention (kept out of the grey font). */
-function answerable(ask: Pick<PendingAsk, 'answererOpenId' | 'originKind'>, locale: Locale): { text: string } | { mention: string } {
+function answerable(ask: Pick<PendingAsk, 'answererOpenId' | 'ownerAnswererOpenId' | 'originKind'>, locale: Locale): { text: string } | { mention: string } {
   if (!ask.answererOpenId) return { text: t('card.ask.footer.talk_members', undefined, locale) };
   // XPI can resolve this id from union_id in another app. It is valid for the broker's callback
   // authorization, but embedding it as an at resource can make Lark reject the card with 230099.
@@ -221,10 +222,12 @@ export function askFooter(first: string, extraLines: string[] = []): El {
 }
 
 /** 「截止 … · 本群可对话成员可答」, or 「截止 … · @someone 可答」 for a designated answerer. */
-export function deadlineLine(ask: Pick<PendingAsk, 'deadlineAt' | 'createdAt' | 'answererOpenId' | 'originKind'>, locale: Locale): string {
+export function deadlineLine(ask: Pick<PendingAsk, 'deadlineAt' | 'createdAt' | 'answererOpenId' | 'ownerAnswererOpenId' | 'originKind'>, locale: Locale): string {
   const who = answerable(ask, locale);
-  return 'text' in who ? grey(`${deadlineText(ask, locale)} · ${who.text}`)
+  const line = 'text' in who ? grey(`${deadlineText(ask, locale)} · ${who.text}`)
     : `${grey(`${deadlineText(ask, locale)} · `)}${who.mention}${grey(t('card.ask.footer.may_answer', undefined, locale))}`;
+  return ask.answererOpenId && ask.ownerAnswererOpenId && ask.ownerAnswererOpenId !== ask.answererOpenId
+    ? `${line}${grey(t('card.ask.footer.owner_also', undefined, locale))}` : line;
 }
 
 /** 「截止 11月24日 03:21」, or the no-deadline wording for a deadline of 0. */

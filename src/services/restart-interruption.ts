@@ -20,9 +20,13 @@ import {
   backgroundTaskDispatchToolUseIds,
   backgroundTaskLaunches,
   backgroundTaskSettledIds,
+  hasTranscriptRole,
   isClaudeApiRequestBlob,
+  isClaudeStopHookContinuationEvent,
+  isClaudeStopHookStoppedContinuationEvent,
   isClaudeTurnTerminalEvent,
   isClaudeUserInterruptEvent,
+  isMainThreadApiRequestEvent,
   isMeaningfulQueuedCommand,
   isMeaningfulUserEvent,
   isScheduledTurnStartEvent,
@@ -246,18 +250,20 @@ export function claudeInterruptedWork(
       continue;
     }
 
-    const role = ev.message?.role ?? ev.type;
-    if (isClaudeUserInterruptEvent(ev)) {
+    const isUser = hasTranscriptRole(ev, 'user');
+    const isAssistant = hasTranscriptRole(ev, 'assistant');
+    if (isClaudeUserInterruptEvent(ev) || isClaudeStopHookStoppedContinuationEvent(ev)) {
       turnOpen = false;
-    } else if (isMeaningfulUserEvent(ev) || isMeaningfulQueuedCommand(ev) || isScheduledTurnStartEvent(ev)) {
+    } else if (isMeaningfulUserEvent(ev) || isMeaningfulQueuedCommand(ev) || isScheduledTurnStartEvent(ev)
+      || isClaudeStopHookContinuationEvent(ev) || isMainThreadApiRequestEvent(ev)) {
       turnOpen = true;
     } else if (isClaudeTurnTerminalEvent(ev)) {
       turnOpen = false;
-    } else if (role === 'assistant') {
+    } else if (isAssistant) {
       turnOpen = true;
     }
 
-    if (role === 'assistant' && Array.isArray(ev.message?.content)) {
+    if (isAssistant && Array.isArray(ev.message?.content)) {
       for (const block of ev.message!.content as any[]) {
         if (block && block.type === 'tool_use' && typeof block.id === 'string') {
           toolUses.set(block.id, toolUseDescription(block.input));
@@ -267,7 +273,7 @@ export function claudeInterruptedWork(
         legacyAwaitingAck.set(toolUseId, toolUses.get(toolUseId));
       }
     }
-    if (role === 'user') {
+    if (isUser) {
       const resultToolUseIds = toolResultToolUseIds(ev);
       const launchDescription = resultToolUseIds.length === 1 ? toolUses.get(resultToolUseIds[0]) : undefined;
       for (const l of backgroundTaskLaunches(ev)) {
@@ -351,6 +357,20 @@ export function structuredTurnOpen(
     }
   }
   return open;
+}
+
+/** Whether an Antigravity restart-scan result leaves an open turn before
+ *  `beforeMs`. Composes `structuredTurnOpen` over the flushed pre-restart
+ *  events with `hasUnclosedTailActivity` when `transcriptTailOffset` cut off
+ *  the opening `USER_INPUT`. */
+export function antigravityRestartTurnOpen(
+  scan: {
+    events: ReadonlyArray<Pick<CodexBridgeEvent, 'kind' | 'timestampMs'>>;
+    hasUnclosedTailActivity: boolean;
+  },
+  beforeMs: number,
+): boolean {
+  return structuredTurnOpen(scan.events, beforeMs) || scan.hasUnclosedTailActivity;
 }
 
 /** First line boundary of the last `maxBytes` of `path` (0 for a smaller

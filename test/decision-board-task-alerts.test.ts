@@ -102,7 +102,9 @@ describe('子任务提醒', () => {
     expect(prompt).toContain(`#${a} 修登录 — 子任务已交付`);
     expect(prompt).toContain('修好了');
     expect(prompt).toContain(`#${b} 改文档 — 子任务中断`);
-    expect(delivered[0]!.announcement.texts.join('')).toContain('【决策看板 · 子任务】');
+    expect(delivered[0]!.announcement.texts).toEqual([]);
+    expect(delivered[0]!.announcement.card).toBeUndefined();
+    expect(delivered[0]!.prompt).toContain('https://applink.feishu.cn/');
     expect(delivered[0]!.chatId).toBe('oc_steward');
     expect(delivered[0]!.turnId).toMatch(new RegExp(`^board:${APP}:hint-`));
     const after = service.store().getItem(APP, a)!;

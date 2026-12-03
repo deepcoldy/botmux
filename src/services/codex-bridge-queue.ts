@@ -42,7 +42,8 @@
  *     reached either terminal edge.
  */
 import { makeFingerprint, normaliseForFingerprint } from './bridge-turn-queue.js';
-import type { CodexBridgeEvent, CodexCotEntry } from './codex-transcript.js';
+import { isCursorInputMarker, readCursorInputMarker, type CodexBridgeEvent, type CodexCotEntry } from './codex-transcript.js';
+import { parseTestMsEnv } from '../utils/timing.js';
 import { createHash } from 'node:crypto';
 
 function exactInputHash(text: string): string {
@@ -56,16 +57,28 @@ export function wholeInputHash(text: string): string {
 
 const UNMATCHED_REPLAY_WINDOW_MS = 5_000;
 const MAX_BUFFERED_UNMATCHED_EVENTS = 20;
+const CORRELATION_TRAILER_RE = / <botmux_routing> botmux_input_id: [0-9a-f]{32} <\/botmux_routing>$/;
+// This prefix only exists in the journal. Older workers truncate the stored
+// fingerprint to 30 characters, which must never match a real Cursor row.
+const CURSOR_INPUT_FINGERPRINT_PREFIX = 'cursor-input-marker:';
+
+function cursorInputMarkerForFingerprint(fingerprint: string | undefined): string | undefined {
+  if (!fingerprint?.startsWith(CURSOR_INPUT_FINGERPRINT_PREFIX)) return undefined;
+  const marker = fingerprint.slice(CURSOR_INPUT_FINGERPRINT_PREFIX.length);
+  return isCursorInputMarker(marker) ? marker : undefined;
+}
+/** Bound busy-screen lease refresh for Cursor's delayed transcript. A stuck
+ *  busy marker leaves only the ordinary attribution lease after this age. */
+export const CURSOR_BUSY_REFRESH_MAX_MS = 120_000;
 /** A verified submit may be parked in a type-ahead queue before its transcript
  *  user event is written. Keep that hand-off busy for a bounded interval: long
  *  enough for the active turn to finish and dequeue it, but never forever if
  *  the CLI accepted the keypress without producing a structured event. */
 export const STRUCTURED_SUBMIT_START_GRACE_MS = 20_000;
 /** Maximum time an unconfirmed worker mark may remain at the attribution
- *  head after the adapter write/verification path stops. This lease never
- *  contributes to lifecycle busy: it exists only so a late transcript user
- *  event can still claim the mark without allowing a silent write to wedge
- *  every later turn forever. */
+ *  head after the adapter write/verification path stops. This lease lets a
+ *  late transcript user event claim the mark without a silent write wedging
+ *  later turns. It does not count as general lifecycle busy. */
 export const STRUCTURED_UNCONFIRMED_ATTRIBUTION_GRACE_MS = 20_000;
 /** Maximum time a task_started-only claim may wait for its fingerprinted user
  *  record. Real Codex rollouts have shown delays just under ten minutes, but
@@ -80,6 +93,25 @@ export const STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS = 30_000;
  * rollout record may still be appended just after attach. Keep a short revival
  * window that does not participate in stale-restored lifecycle classification. */
 export const STRUCTURED_RESTORED_PASS_REVIVIAL_GRACE_MS = 30_000;
+const structuredSubmitStartGraceMs = (): number =>
+  parseTestMsEnv('BOTMUX_TEST_STRUCTURED_SUBMIT_START_GRACE_MS') ?? STRUCTURED_SUBMIT_START_GRACE_MS;
+const structuredUnconfirmedAttributionGraceMs = (): number =>
+  parseTestMsEnv('BOTMUX_TEST_STRUCTURED_UNCONFIRMED_ATTRIBUTION_GRACE_MS') ?? STRUCTURED_UNCONFIRMED_ATTRIBUTION_GRACE_MS;
+const structuredSubmitVerificationGraceMs = (): number =>
+  parseTestMsEnv('BOTMUX_TEST_STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS') ?? STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS;
+
+/** Remaining wait for this exact pending input, including an unconfirmed
+ * write. Unlike the FIFO prune, this can expire behind a started predecessor
+ * whose terminal was missed. */
+export function preStartAttributionLeaseRemainingMs(turn: CodexPendingTurn, nowMs: number): number | undefined {
+  if (turn.started || turn.finalText !== undefined || turn.passedBySuccessor) return undefined;
+  const verification = (turn.submitVerificationStartedAtMs ?? -Infinity) + structuredSubmitVerificationGraceMs();
+  const attribution = turn.submitConfirmedAtMs !== undefined
+    ? turn.submitConfirmedAtMs + structuredSubmitStartGraceMs()
+    : (turn.unconfirmedAttributionStartedAtMs ?? -Infinity) + structuredUnconfirmedAttributionGraceMs();
+  const remaining = Math.max(verification, attribution) - nowMs;
+  return remaining >= 0 ? remaining : undefined;
+}
 
 export interface CodexTurnStartEvidence {
   /** True only when the corroborated transcript user record matches this turn's
@@ -102,6 +134,8 @@ export interface CodexPendingTurn {
    *  rollback and left undefined on bare task_started claims. */
   exactUserInputMatch?: boolean;
   contentFingerprint?: string;
+  /** The specific user row that claimed this turn's managed Cursor marker. */
+  cursorInputUserUuid?: string;
   /** Full normalised mark, retained in memory only. Doubao's native request
    * row ownership uses it, and so does whole-input attribution: a shared
    * 30-char prefix cannot tell an old retry from the next input, nor two
@@ -188,6 +222,12 @@ export interface CodexPendingTurn {
    *  lease anchors it is never refreshed, so it can be compared with later
    *  screen observations of whether the CLI still holds the input. */
   writeSettledAtMs?: number;
+  /** Local observation time when an earlier started turn reached its terminal
+   *  edge while this mark was waiting unstarted behind it. Busy-tick lease
+   *  refresh caps (`maxSinceMarkMs`) measure from the later of `markTimeMs` and
+   *  this hand-off edge so a type-ahead follow-up that waited > 120s behind a
+   *  long predecessor still gets its own bounded window to flush its `user` row. */
+  predecessorTerminalAtMs?: number;
   /** The worker still owns an ambiguous draft in this CLI generation. Keep
    * its exact fingerprint for a later manual submit, without claiming success. */
   inputDeliveryQuarantined?: true;
@@ -364,6 +404,13 @@ export class CodexBridgeQueue {
    *  passing (e.g. 1_000 for RFC3339 1-second timestamps such as agy). */
   private wholeInputTimestampGranularityMs = 1;
   private bufferedUnmatched: CodexBridgeEvent[] = [];
+  private readonly ambiguousSoftNewlineInputs = new WeakSet<NonNullable<CodexBridgeEvent['softNewlineInput']>>();
+  /** Drop conflict observed at least once while this input was being ingested.
+   * Unlike an ambiguous verdict, this does NOT suppress a later raw-exact retry.
+   * It is consulted only when the stripped candidate tries to claim a turn, so
+   * buffered replay cannot lose the conflict to tombstone expiry or eviction. */
+  private readonly softNewlineObservedDropConflicts = new WeakSet<NonNullable<CodexBridgeEvent['softNewlineInput']>>();
+  private readonly recentlyDroppedInputs: Array<{ hashes: readonly string[]; droppedAtMs: number }> = [];
   private lastClosedAssistantFinalTimeMs: number | undefined;
   /** Lower bound (ms) for synthesising local turns — protects against a
    *  fresh-empty attach replaying historical iTerm conversation as
@@ -377,6 +424,9 @@ export class CodexBridgeQueue {
   ) {}
 
   private matchesUserInput(turn: CodexPendingTurn, event: CodexBridgeEvent): boolean {
+    if (event.cursorInputMarker || cursorInputMarkerForFingerprint(turn.contentFingerprint)) {
+      return this.matchesCursorInputMarker(turn, event);
+    }
     if (event.inputTextAliases !== undefined) {
       if (turn.inputTextHash === undefined && turn.submittedInputTextHash === undefined) return false;
       return [event.text, ...event.inputTextAliases]
@@ -396,27 +446,81 @@ export class CodexBridgeQueue {
    *  link both pass. Driver-proved aliases are already exact. A restored mark
    *  has only its digest (older journals: nothing, and it never matches). */
   private exactlyMatchesUserInput(turn: CodexPendingTurn, event: CodexBridgeEvent): boolean {
+    if (event.cursorInputMarker || cursorInputMarkerForFingerprint(turn.contentFingerprint)) {
+      return this.matchesCursorInputMarker(turn, event)
+        && this.matchesWholeInput(turn, normaliseForFingerprint(event.text));
+    }
     if (event.inputTextAliases !== undefined) return this.matchesUserInput(turn, event);
     if (!turn.contentFingerprint && turn.inputTextHash === undefined
       && !turn.wholeInputHash && !turn.nativeInputText && !turn.submittedInputText) {
       return false;
     }
-    const normalised = normaliseForFingerprint(event.text);
-    const correlationTrailerRe = / <botmux_routing> botmux_input_id: [0-9a-f]{32} <\/botmux_routing>$/;
-    const stripped = correlationTrailerRe.test(normalised)
-      ? normalised.replace(correlationTrailerRe, '')
-      : undefined;
+    return this.matchesWholeInput(turn, normaliseForFingerprint(event.text));
+  }
+
+  private matchesWholeInput(turn: CodexPendingTurn, normalised: string): boolean {
+    const cursorMarker = cursorInputMarkerForFingerprint(turn.contentFingerprint);
+    const stripped = cursorMarker && normalised.endsWith(` ${cursorMarker}`)
+      ? normalised.slice(0, -(cursorMarker.length + 1))
+      : CORRELATION_TRAILER_RE.test(normalised) ? normalised.replace(CORRELATION_TRAILER_RE, '') : undefined;
     if (turn.nativeInputText || turn.submittedInputText) {
       const matchesTarget = (target: string | undefined): boolean => {
         if (!target) return false;
         if (normalised === target) return true;
-        return stripped !== undefined && !correlationTrailerRe.test(target) && stripped === target;
+        return stripped !== undefined && !CORRELATION_TRAILER_RE.test(target) && stripped === target;
       };
       return matchesTarget(turn.nativeInputText) || matchesTarget(turn.submittedInputText);
     }
     if (!turn.wholeInputHash) return false;
     if (wholeInputHash(normalised) === turn.wholeInputHash) return true;
     return stripped !== undefined && wholeInputHash(stripped) === turn.wholeInputHash;
+  }
+
+  private matchesCursorInputMarker(turn: CodexPendingTurn, event: CodexBridgeEvent): boolean {
+    const marker = event.cursorInputMarker;
+    return !!marker && marker.value === cursorInputMarkerForFingerprint(turn.contentFingerprint)
+      && (event.kind !== 'user' || event.uuid === marker.userUuid)
+      && Number.isSafeInteger(marker.userOffset) && marker.userOffset >= 0
+      && (turn.recoveryJsonlPathAtMark === undefined || marker.jsonlPath === turn.recoveryJsonlPathAtMark)
+      && (turn.recoveryOffsetAtMark === undefined || marker.userOffset >= turn.recoveryOffsetAtMark);
+  }
+
+  private hasPendingCursorInputMarker(event: CodexBridgeEvent): boolean {
+    return this.queue.some(turn => !turn.started && turn.finalText === undefined && !turn.passedBySuccessor
+      && this.matchesCursorInputMarker(turn, event));
+  }
+
+  /** Snapshot drop evidence while it is observable. The verdict remains
+   * deferred: a raw-exact retry may still own the record, but a later soft
+   * candidate match must not reinterpret it after the evidence ring expires. */
+  private observeSoftNewlineDropConflict(event: CodexBridgeEvent): void {
+    const input = event.softNewlineInput;
+    if (!input || event.inputTextAliases !== undefined || this.softNewlineObservedDropConflicts.has(input)) return;
+    const original = normaliseForFingerprint(event.text);
+    const originalHashes = [wholeInputHash(original)];
+    if (CORRELATION_TRAILER_RE.test(original)) {
+      originalHashes.push(wholeInputHash(original.replace(CORRELATION_TRAILER_RE, '')));
+    }
+    const nowMs = this.now();
+    const conflictObserved = this.recentlyDroppedInputs.some(({ hashes, droppedAtMs }) =>
+      nowMs - droppedAtMs <= CURSOR_BUSY_REFRESH_MAX_MS + structuredSubmitStartGraceMs()
+      && hashes.some(hash => originalHashes.includes(hash)));
+    if (conflictObserved) this.softNewlineObservedDropConflicts.add(input);
+  }
+
+  /** Match a transport-rewritten input to the FIFO head. The original
+   * record may instead be a later mark with a literal line-ending backslash. */
+  private matchSoftNewlineInput(turn: CodexPendingTurn, event: CodexBridgeEvent): 'matched' | 'ambiguous' | undefined {
+    if (event.cursorInputMarker || cursorInputMarkerForFingerprint(turn.contentFingerprint)) return undefined;
+    const input = event.softNewlineInput;
+    const candidate = input?.candidate;
+    if (!input || !candidate || event.inputTextAliases !== undefined || !this.matchesWholeInput(turn, candidate)) return undefined;
+    const original = normaliseForFingerprint(event.text);
+    const competingMark = this.queue.some(other => other !== turn && !other.started && other.finalText === undefined
+      && (other.markTimeMs === undefined || event.timestampMs >= other.markTimeMs - UNMATCHED_REPLAY_WINDOW_MS)
+      && this.matchesWholeInput(other, original));
+    if (competingMark) return 'ambiguous';
+    return this.softNewlineObservedDropConflicts.has(input) ? 'ambiguous' : 'matched';
   }
 
   /** A mark the CLI may still deliver: never passed over. */
@@ -598,8 +702,14 @@ export class CodexBridgeQueue {
   }
 
   private targetForNativeEvent(ev: CodexBridgeEvent): CodexPendingTurn | null {
+    if (ev.cursorInputMarker) {
+      return this.queue.find(turn => turn.started && turn.finalText === undefined
+        && turn.cursorInputUserUuid === ev.cursorInputMarker?.userUuid
+        && this.matchesCursorInputMarker(turn, ev)) ?? null;
+    }
     if (!ev.sourceTurnId) {
-      return this.isProvisionalTaskStart(this.collecting) ? null : this.collecting;
+      return this.isProvisionalTaskStart(this.collecting)
+        || cursorInputMarkerForFingerprint(this.collecting?.contentFingerprint) ? null : this.collecting;
     }
     const exact = this.queue.find(turn => turn.started && turn.finalText === undefined
       && !this.isProvisionalTaskStart(turn)
@@ -756,7 +866,12 @@ export class CodexBridgeQueue {
     linkRefMode?: 'observe' | 'enabled',
     requireExactInput = false,
     submittedMessage?: string,
+    cursorInputMarker?: string,
   ): void {
+    if (cursorInputMarker !== undefined
+      && (!isCursorInputMarker(cursorInputMarker) || readCursorInputMarker(submittedMessage ?? message) !== cursorInputMarker)) {
+      throw new Error('Cursor input marker does not match the submitted prompt');
+    }
     const normalisedSubmitted = submittedMessage && submittedMessage !== message
       ? normaliseForFingerprint(submittedMessage)
       : undefined;
@@ -771,7 +886,8 @@ export class CodexBridgeQueue {
       ...(linkRefMode ? { linkRefMode } : {}),
       started: false,
       markOrder: this.nextMarkOrder++,
-      contentFingerprint: makeFingerprint(message),
+      contentFingerprint: cursorInputMarker === undefined ? makeFingerprint(message)
+        : CURSOR_INPUT_FINGERPRINT_PREFIX + cursorInputMarker,
       nativeInputText: normaliseForFingerprint(message),
       ...(normalisedSubmitted ? { submittedInputText: normalisedSubmitted } : {}),
       wholeInputHash: wholeInputHash(message),
@@ -816,7 +932,9 @@ export class CodexBridgeQueue {
           restoredPassedRevivalUntilMs: this.now() + STRUCTURED_RESTORED_PASS_REVIVIAL_GRACE_MS,
         } : {}),
         ...(entry.linkRefMode ? { linkRefMode: entry.linkRefMode } : {}),
-        contentFingerprint: makeFingerprint(entry.fingerprint), markTimeMs: entry.markTimeMs,
+        contentFingerprint: cursorInputMarkerForFingerprint(entry.fingerprint)
+          ? entry.fingerprint : makeFingerprint(entry.fingerprint),
+        markTimeMs: entry.markTimeMs,
         ...(entry.inputTextHash ? { inputTextHash: entry.inputTextHash } : {}),
         ...(entry.wholeInputHash ? { wholeInputHash: entry.wholeInputHash } : {}),
         recoveryJsonlPathAtMark: entry.jsonlPath,
@@ -845,6 +963,7 @@ export class CodexBridgeQueue {
     const dropped = this.queue.splice(0);
     if (this.collecting && dropped.includes(this.collecting)) this.collecting = null;
     this.bufferedUnmatched = [];
+    this.recentlyDroppedInputs.length = 0;
     this.lastClosedAssistantFinalTimeMs = undefined;
     this.lastTranscriptEventTimeMs = undefined;
     return dropped;
@@ -868,6 +987,16 @@ export class CodexBridgeQueue {
     );
     if (index < 0) return null;
     const [dropped] = this.queue.splice(index, 1);
+    if (dropped && !dropped.started && dropped.finalText === undefined) {
+      // A cancelled or expired input can still reach the transcript. Retain
+      // its whole-input digests as short-lived conflict evidence only.
+      const hashes = dropped.wholeInputHash === undefined ? [] : [dropped.wholeInputHash];
+      if (dropped.submittedInputText) hashes.push(wholeInputHash(dropped.submittedInputText));
+      if (hashes.length > 0) {
+        this.recentlyDroppedInputs.push({ hashes, droppedAtMs: this.now() });
+        if (this.recentlyDroppedInputs.length > MAX_BUFFERED_UNMATCHED_EVENTS) this.recentlyDroppedInputs.shift();
+      }
+    }
     if (this.collecting === dropped) this.collecting = null;
     if (allowStarted) this.refreshNextPreStartLease();
     // A later turn's user event can already be buffered behind this failed
@@ -910,13 +1039,14 @@ export class CodexBridgeQueue {
       // Only an in-flight submit check or late delivery evidence may still
       // prove it arrived. Setters for positive evidence also revoke the pass,
       // but keep this guard fail-closed against every future evidence field.
+      const verificationGraceMs = structuredSubmitVerificationGraceMs();
       const passed = this.queue.find(turn => turn.passedBySuccessor
         && !turn.started && turn.finalText === undefined
         && !this.mayStillArrive(turn)
         && !(turn.restoredPassedRevivalUntilMs !== undefined
           && nowMs <= turn.restoredPassedRevivalUntilMs)
         && !(turn.submitVerificationStartedAtMs !== undefined
-          && nowMs - turn.submitVerificationStartedAtMs <= STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS));
+          && nowMs - turn.submitVerificationStartedAtMs <= verificationGraceMs));
       if (passed) {
         const removed = this.dropPendingTurn(passed.turnId, passed.dispatchAttempt);
         if (!removed) break;
@@ -943,17 +1073,8 @@ export class CodexBridgeQueue {
       // once it finishes, finishSubmitVerification refreshes attribution from
       // local observation time, and once this bounded verification lease
       // expires the old mark becomes eligible again.
-      const verificationActive = head.submitVerificationStartedAtMs !== undefined
-        && nowMs - head.submitVerificationStartedAtMs <= STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS;
-      if (verificationActive) break;
-
-      const leaseStartedAtMs = head.submitConfirmedAtMs
-        ?? head.unconfirmedAttributionStartedAtMs;
-      if (leaseStartedAtMs === undefined) break;
-      const leaseGraceMs = head.submitConfirmedAtMs !== undefined
-        ? STRUCTURED_SUBMIT_START_GRACE_MS
-        : STRUCTURED_UNCONFIRMED_ATTRIBUTION_GRACE_MS;
-      if (nowMs - leaseStartedAtMs <= leaseGraceMs) break;
+      if (head.submitConfirmedAtMs === undefined && head.unconfirmedAttributionStartedAtMs === undefined) break;
+      if (preStartAttributionLeaseRemainingMs(head, nowMs) !== undefined) break;
 
       const removed = this.dropPendingTurn(head.turnId, head.dispatchAttempt);
       if (!removed) break;
@@ -999,12 +1120,16 @@ export class CodexBridgeQueue {
       if (head.rpcActive) continue;
       if (this.isProvisionalTaskStart(head)) continue;
       if (head.submitVerificationStartedAtMs !== undefined
-        && nowMs - head.submitVerificationStartedAtMs <= STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS) {
+        && nowMs - head.submitVerificationStartedAtMs <= structuredSubmitVerificationGraceMs()) {
         continue;
       }
+      const capAnchorMs = head.predecessorTerminalAtMs !== undefined
+        && (head.markTimeMs === undefined || head.predecessorTerminalAtMs > head.markTimeMs)
+        ? head.predecessorTerminalAtMs
+        : head.markTimeMs;
       if (maxSinceMarkMs !== undefined
-        && head.markTimeMs !== undefined
-        && nowMs - head.markTimeMs > maxSinceMarkMs) {
+        && capAnchorMs !== undefined
+        && nowMs - capAnchorMs > maxSinceMarkMs) {
         continue;
       }
       if (head.submitConfirmedAtMs !== undefined) {
@@ -1264,9 +1389,9 @@ export class CodexBridgeQueue {
       // Its input is not coming: nothing the CLI does can still be this turn.
       if (turn.passedBySuccessor) return false;
       const confirmed = turn.submitConfirmedAtMs !== undefined
-        && nowMs - turn.submitConfirmedAtMs <= STRUCTURED_SUBMIT_START_GRACE_MS;
+        && nowMs - turn.submitConfirmedAtMs <= structuredSubmitStartGraceMs();
       const verifying = turn.submitVerificationStartedAtMs !== undefined
-        && nowMs - turn.submitVerificationStartedAtMs <= STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS;
+        && nowMs - turn.submitVerificationStartedAtMs <= structuredSubmitVerificationGraceMs();
       return confirmed || verifying;
     });
   }
@@ -1290,10 +1415,10 @@ export class CodexBridgeQueue {
       if (candidate.started) return [];
       if (candidate.passedBySuccessor) return [];
       if (candidate.submitConfirmedAtMs !== undefined) {
-        leases.push(STRUCTURED_SUBMIT_START_GRACE_MS - (nowMs - candidate.submitConfirmedAtMs));
+        leases.push(structuredSubmitStartGraceMs() - (nowMs - candidate.submitConfirmedAtMs));
       }
       if (candidate.submitVerificationStartedAtMs !== undefined) {
-        leases.push(STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS - (nowMs - candidate.submitVerificationStartedAtMs));
+        leases.push(structuredSubmitVerificationGraceMs() - (nowMs - candidate.submitVerificationStartedAtMs));
       }
       return leases.filter(remaining => remaining >= 0);
     });
@@ -1344,21 +1469,24 @@ export class CodexBridgeQueue {
     }
   }
 
-  /** Refresh the next queued submit from the locally-observed terminal edge.
+  /** Refresh queued unstarted submits from the locally-observed terminal edge.
    *  External transcript clocks may be skewed, so lease boundedness must use
-   *  this process's clock for both successful and aborted predecessors. */
+   *  this process's clock for both successful and aborted predecessors. Every
+   *  unstarted successor that waited behind the completed turn gets its lease
+   *  and busy-refresh cap re-anchored to this hand-off time. */
   private refreshNextPreStartLease(): void {
-    const nextPending = this.queue.find(turn => !turn.started
-      && turn.finalText === undefined && !turn.passedBySuccessor);
-    if (!nextPending) return;
-    // RPC turns keep their own rpcActive flag for lifecycle gating; do not
-    // overwrite it with a bounded confirmation/attribution lease.
-    if (nextPending.rpcActive) return;
     const observedAtMs = this.now();
-    if (nextPending.submitConfirmedAtMs !== undefined) {
-      nextPending.submitConfirmedAtMs = observedAtMs;
-    } else {
-      nextPending.unconfirmedAttributionStartedAtMs = observedAtMs;
+    for (const nextPending of this.queue) {
+      if (nextPending.started || nextPending.finalText !== undefined || nextPending.passedBySuccessor) continue;
+      // RPC turns keep their own rpcActive flag for lifecycle gating; do not
+      // overwrite it with a bounded confirmation/attribution lease.
+      if (nextPending.rpcActive) continue;
+      nextPending.predecessorTerminalAtMs = observedAtMs;
+      if (nextPending.submitConfirmedAtMs !== undefined) {
+        nextPending.submitConfirmedAtMs = observedAtMs;
+      } else {
+        nextPending.unconfirmedAttributionStartedAtMs = observedAtMs;
+      }
     }
   }
 
@@ -1373,6 +1501,7 @@ export class CodexBridgeQueue {
   }
 
   private ingestOne(ev: CodexBridgeEvent, bufferUnmatched: boolean): void {
+    if (ev.softNewlineInput && this.ambiguousSoftNewlineInputs.has(ev.softNewlineInput)) return;
     // A stable-id replay from a closed turn is never evidence for the current
     // id-less turn. Reject it before any compatibility fallback can run.
     if (ev.sourceTurnId && this.isClosedNativeTurn(ev.sourceSessionId, ev.sourceTurnId)) return;
@@ -1508,6 +1637,8 @@ export class CodexBridgeQueue {
       return;
     }
     if (ev.kind === 'user') {
+      if (ev.cursorInputMarker && !this.hasPendingCursorInputMarker(ev)) return;
+      this.observeSoftNewlineDropConflict(ev);
       const messageKey = this.nativeUserMessageKey(ev);
       if (messageKey && this.seenNativeUserMessages.has(messageKey)) return;
       // task_started can precede the response_item/user by well over the
@@ -1579,9 +1710,15 @@ export class CodexBridgeQueue {
       // Both the HOL-drop and the actual start key off this decision.
       const { next, passed } = this.userRecordOwner(ev);
       const tooOld = !!next && next.markTimeMs !== undefined && ev.timestampMs < next.markTimeMs - UNMATCHED_REPLAY_WINDOW_MS;
-      let fingerprintOk = true;
-      if (next) fingerprintOk = this.matchesUserInput(next, ev);
-      const willStartNext = !!next && !tooOld && fingerprintOk;
+      const rawMatch = !!next && !tooOld && this.matchesUserInput(next, ev);
+      const softNewlineMatch = next && !tooOld && !rawMatch ? this.matchSoftNewlineInput(next, ev) : undefined;
+      // Buffering cannot resolve two possible owners: cancelling or expiring
+      // one mark would let the other claim the same ambiguous record on replay.
+      if (softNewlineMatch === 'ambiguous' && ev.softNewlineInput) {
+        this.ambiguousSoftNewlineInputs.add(ev.softNewlineInput);
+        return;
+      }
+      const willStartNext = rawMatch || softNewlineMatch === 'matched';
       const willSynthLocal = !willStartNext && this.localTurnsEnabled && ev.timestampMs >= this.localLowerBoundMs - UNMATCHED_REPLAY_WINDOW_MS;
       if (willStartNext) this.revalidateRestoredMerge(next!, ev);
 
@@ -1637,6 +1774,7 @@ export class CodexBridgeQueue {
         const exactUserInputMatch = this.exactlyMatchesUserInput(next!, ev);
         next!.started = true;
         next!.exactUserInputMatch = exactUserInputMatch;
+        next!.cursorInputUserUuid = ev.cursorInputMarker?.userUuid;
         next!.passedBySuccessor = undefined;
         next!.restoredPassedRevivalUntilMs = undefined;
         for (const turn of passed) {
@@ -1654,7 +1792,9 @@ export class CodexBridgeQueue {
         next!.sourceMessageId = ev.sourceMessageId;
         this.rememberNativeUserMessage(ev);
         next!.transcriptStartTimeMs = ev.timestampMs;
-        next!.nativeUserProof = { uuid: ev.uuid, hash: createHash('sha256').update(ev.text).digest('hex'), timestampMs: ev.timestampMs };
+        next!.nativeUserProof = !ev.cursorInputMarker || exactUserInputMatch
+          ? { uuid: ev.uuid, hash: createHash('sha256').update(ev.text).digest('hex'), timestampMs: ev.timestampMs }
+          : undefined;
         // Anchor the bridge-fallback suppression window to when the turn
         // ACTUALLY started processing (the transcript user event's
         // timestamp), not when the worker marked it. With type-ahead the
@@ -1747,7 +1887,8 @@ export class CodexBridgeQueue {
         // attribution-only lease expire while the predecessor was legitimately
         // running.
         this.refreshNextPreStartLease();
-      } else if (bufferUnmatched && !this.localTurnsEnabled && !this.hasRolledBackTaskStart()) {
+      } else if (bufferUnmatched && !this.localTurnsEnabled && !this.hasRolledBackTaskStart()
+        && (!ev.cursorInputMarker || this.hasPendingCursorInputMarker(ev))) {
         this.rememberUnmatched(ev);
       }
     } else if (ev.kind === 'turn_aborted') {
@@ -1782,11 +1923,11 @@ export class CodexBridgeQueue {
 
   /** Pop FIFO any leading turn that is started AND observed a terminal edge.
    *  Empty final text closes a durable turn without producing final_output. */
-  drainEmittable(): CodexPendingTurn[] {
+  drainEmittable(accept?: (turn: CodexPendingTurn) => boolean): CodexPendingTurn[] {
     const out: CodexPendingTurn[] = [];
     while (this.queue.length > 0) {
       const head = this.queue[0];
-      if (!head.started || head.finalText === undefined) break;
+      if (!head.started || head.finalText === undefined || (accept && !accept(head))) break;
       this.queue.shift();
       if (this.collecting === head) this.collecting = null;
       out.push(head);

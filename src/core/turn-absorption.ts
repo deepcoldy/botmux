@@ -1,0 +1,195 @@
+/**
+ * Deterministic merged-turn membership for turns that a CLI folded mid-turn
+ * into an already-running host turn (Claude `attachment(queued_command)`).
+ *
+ * Membership state lives in the dependency-free `turn-absorption-state.ts`
+ * leaf so low-level state modules can consult sameMergedTurnGroup without
+ * pulling in the reply-target/session-store module graph. The coverage and
+ * folding verdicts below add reply-destination and ledger evidence on top.
+ */
+import type { DaemonSession } from './types.js';
+import { parseReplyMessageTarget } from './reply-message.js';
+import { replyTargetKey } from './reply-target.js';
+import {
+  absorbedHostForTurn,
+  absorbedMembersOfHost,
+  canonicalMergedHostTurnId,
+  clearTurnAbsorption,
+  recordTurnAbsorbedMembers,
+  recordTurnAbsorption,
+  sameMergedTurnGroup,
+  type AbsorbedTurnHost,
+} from './turn-absorption-state.js';
+
+export {
+  absorbedHostForTurn,
+  absorbedMembersOfHost,
+  canonicalMergedHostTurnId,
+  clearTurnAbsorption,
+  recordTurnAbsorbedMembers,
+  recordTurnAbsorption,
+  sameMergedTurnGroup,
+};
+
+export type { AbsorbedTurnHost };
+
+export type AbsorbedTurnCoverage = 'settled' | 'host_execution' | 'pre_send_unmarked';
+
+/** Whether two turns in a chat-scope session address the exact same Lark reply
+ *  destination. Thread-scope sessions share one root thread and always return
+ *  true; missing chat-scope metadata fails closed (false). */
+export function sameChatReplyDestination(
+  ds: Pick<DaemonSession, 'scope' | 'session'>,
+  hostTurnId: string,
+  memberTurnId: string,
+): boolean {
+  if (ds.scope === 'thread') return true;
+  const hostTarget = parseReplyMessageTarget(ds.session.turnReplyContexts?.[hostTurnId]?.target);
+  const memberTarget = parseReplyMessageTarget(ds.session.turnReplyContexts?.[memberTurnId]?.target);
+  if (!hostTarget || !memberTarget) return false;
+  return replyTargetKey(hostTarget) === replyTargetKey(memberTarget);
+}
+
+/** Whether two turns in a private-reply session belong to the exact same human
+ *  recipient. Missing sender metadata fails closed (false). */
+export function samePrivateReplySender(
+  ds: Pick<DaemonSession, 'session'>,
+  hostTurnId: string,
+  memberTurnId: string,
+): boolean {
+  const senderOf = (turnId: string): string | undefined =>
+    ds.session.replyTargets?.[turnId]?.senderOpenId
+    ?? ds.session.turnReplyContexts?.[turnId]?.replyTargetSenderOpenId;
+  const hostSender = senderOf(hostTurnId);
+  const memberSender = senderOf(memberTurnId);
+  return !!hostSender && !!memberSender && hostSender === memberSender;
+}
+
+export interface AbsorbedTurnCoverageInput {
+  turnId: string;
+  turnDispatchAttempt?: number;
+  turnMarkTimeMs?: number;
+  hostTurnId: string | undefined;
+  hostDispatchAttempt?: number;
+  /** Whether the host turn is a synthesised local/scheduled turn (`local-*`, `scheduled-*`). */
+  hostIsLocal?: boolean;
+  /** This absorbed turn delivered its own explicit final or final_output. */
+  hasOwnFinal: boolean;
+  /** Durable per-turn ledger proof that the member's own final was delivered.
+   * Unlike a transient marker, this permits a completed terminal and the
+   * external-final display protocol after a later host failure. */
+  ownFinalDelivered?: boolean;
+  /** Host turn delivered (or has ledger evidence of) an explicit `botmux send --response-kind final`. */
+  hostHasExplicitFinal: boolean;
+  /** Host's explicit final durably settled this turn (#3880 settledAbsorbedTurnIds / legacy marker). */
+  settledByHostFinal: boolean;
+  /** Ledger lookup status for the host turn's explicit final. */
+  ledgerKind?: 'ledger' | 'legacy' | 'unknown';
+  /** Timestamp at which the host turn's explicit final was sent. */
+  hostFinalSentAtMs?: number;
+  /** Delivery kind recorded on the host final's bridge/ledger marker. */
+  hostFinalDeliveryKind?: string;
+  /** True when the host's explicit final carried flags that forbid settling
+   *  absorbed follow-ups (e.g. `--reply-to`, `--quote`, routing override, excluded send kind). */
+  hostFinalSettlementIneligible?: boolean;
+  /** Wall-clock ms sampled BEFORE the worker persisted `absorbedIntoTurnId` on
+   *  the PID marker for this turn. When `<= hostFinalSentAtMs`, `cli.ts` already
+   *  evaluated this turn through #3880's settlement gate; omission from
+   *  `settledByHostFinal` then means an explicit gate refusal that must stay fail-closed. */
+  absorbedMarkerWrittenAtMs?: number;
+  /** Cross-principal isolation detected incompatible or unproven principals between host and member. */
+  crossPrincipalMismatch?: boolean;
+  /** Both host and absorbed member ended in a failed/ambiguous terminal
+   *  propagated from the host's failure (e.g. StopFailure / API error). An
+   *  earlier explicit final on the host must not prevent failure-folding. */
+  hostAndMemberFailed?: boolean;
+}
+
+/** Worker-side deterministic classification of whether an absorbed turn was
+ *  covered by its host turn's execution/final, or must remain standalone. */
+export function resolveAbsorbedTurnCoverage(
+  input: AbsorbedTurnCoverageInput,
+): AbsorbedTurnCoverage | undefined {
+  if (!input.hostTurnId || input.hostTurnId === input.turnId) return undefined;
+  if (input.hasOwnFinal && input.ownFinalDelivered !== true) return undefined;
+  // Non-Lark / local / scheduled hosts have no unified Lark reply card and may
+  // suppress output/failure terminals; never fold a real Lark turn into them.
+  if (input.hostIsLocal === true || !input.hostTurnId.startsWith('om_')) return undefined;
+  if (input.turnDispatchAttempt !== undefined || input.hostDispatchAttempt !== undefined) return undefined;
+  if (input.turnId.startsWith('schedule:') || input.turnId.startsWith('wf:')) return undefined;
+  if (input.crossPrincipalMismatch) return undefined;
+  // Positive own-final delivery settles the member, not the host's remaining
+  // work. Keep all host/attempt/XPI guards above: this is not permission to
+  // merge an otherwise ineligible destination.
+  if (input.ownFinalDelivered === true) return 'settled';
+  if (!input.hostHasExplicitFinal) return 'host_execution';
+  // A durable host final that explicitly settled this member is stronger than
+  // a later host failure: the member's answer already went out. Failure folding
+  // only covers members that were NOT settled by that earlier final.
+  if (input.settledByHostFinal) return 'settled';
+  if (input.hostAndMemberFailed === true) return 'host_execution';
+  if (input.ledgerKind === 'unknown') return undefined;
+  if (input.hostFinalSettlementIneligible) return undefined;
+  if (input.hostFinalDeliveryKind !== undefined && input.hostFinalDeliveryKind !== 'current_session_send') {
+    return undefined;
+  }
+  if (input.turnMarkTimeMs === undefined || input.hostFinalSentAtMs === undefined) return undefined;
+  // TOCTOU: input was folded AFTER host's final was sent; host's answer could
+  // not have addressed it.
+  if (input.turnMarkTimeMs > input.hostFinalSentAtMs) return undefined;
+  if (input.ledgerKind === 'legacy') return 'pre_send_unmarked';
+  // Ledger exists and did NOT settle this turn: if the PID marker already carried
+  // `absorbedIntoTurnId` before the send, #3880's gate explicitly refused settlement
+  // (e.g. --reply-to, destination mismatch, privateReply, XPI). Stay fail-closed.
+  if (input.absorbedMarkerWrittenAtMs !== undefined && input.absorbedMarkerWrittenAtMs <= input.hostFinalSentAtMs) {
+    return undefined;
+  }
+  return 'pre_send_unmarked';
+}
+
+export interface DaemonAbsorbedFoldInput {
+  turnId: string;
+  absorbedIntoTurnId?: string;
+  absorbedCoverage?: AbsorbedTurnCoverage;
+  /** Terminal status of this absorbed member turn (defaults to 'completed' when omitted). */
+  status?: 'completed' | 'failed' | 'cancelled' | 'ambiguous';
+  /** True when this member turn already has a visible reply card (created or POST in flight). */
+  memberHasVisibleCard?: boolean;
+  /** Whether the daemon session's scope is `'thread'` or `'chat'`. */
+  scope?: 'chat' | 'thread';
+  /** Whether private-reply mode is active on this session. */
+  privateReply: boolean;
+  /** Required when `privateReply` is true (verified via host ledger or matching sender). */
+  samePrivateReplyRecipient?: boolean;
+  /** Whether the member turn came from a cross-chat followed thread. */
+  memberHasCrossChatOrigin: boolean;
+  /** Whether this turn has its own final card, externalFinal, carrier, or ledger final. */
+  hasOwnFinal: boolean;
+  /** Fail-closed #3911 rule: IM sink required an answer and neither this turn nor
+   *  its host proved delivery. */
+  requiresReplyUnanswered: boolean;
+  /** Whether host and member share the same reply destination (or host ledger settled member). */
+  sameDestination: boolean;
+}
+
+/** Daemon-side deterministic verdict for whether an absorbed member's terminal
+ *  should silently fold into its host turn instead of creating/settling a
+ *  standalone unified reply card or legacy receipt strip. */
+export function shouldFoldAbsorbedTurnReplyCard(input: DaemonAbsorbedFoldInput): boolean {
+  if (!input.absorbedIntoTurnId || input.absorbedIntoTurnId === input.turnId) return false;
+  if (!input.absorbedCoverage) return false;
+  // A failed/non-completed absorbed member that already created its own visible
+  // card must update that existing card in place (never turn green or stay stuck
+  // working). Only unshown queued/absorbed failures fold into the host card.
+  if (input.status && input.status !== 'completed' && input.memberHasVisibleCard === true) {
+    return false;
+  }
+  if (input.hasOwnFinal || input.requiresReplyUnanswered) return false;
+  if (input.memberHasCrossChatOrigin) return false;
+  if (input.privateReply && input.samePrivateReplyRecipient !== true) return false;
+  if (!input.sameDestination) return false;
+  if (input.absorbedCoverage === 'pre_send_unmarked') {
+    return input.scope === 'thread';
+  }
+  return true;
+}

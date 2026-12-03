@@ -41,6 +41,7 @@
 | `/sessions` | 列出当前机器人在本群的活跃话题会话，可直接回到原话题（旧会话安全降级为定位通知） |
 | `/dashboard [模块]` | 在飞书里打开 Dashboard 控制卡片。模块：`overview`（跨 bot 总览，默认）、`sessions`（会话）、`groups`（群组）、`schedules`（定时任务）、`settings`（全局设置）、`link`（管理首页链接，同 `/dash`）、`help`。除 `link` 外，卡片都私信给你，话题里只回一句确认。仅 `allowedUsers` 可用。网页端的多会话视图见[驾驶舱](/workbench) |
 | `/dash` | 等价于 `/dashboard link`：私密返回当前 Dashboard 管理首页完整链接（本机直连时形如 `http://<主机>:<端口>/?t=<token>#/`；开启远程访问或配置反代时改用对应地址；普通群仅你可见的临时卡，话题群/话题回复/单聊走私聊；仅 allowedUsers；`/dash` 与 `/dashboard link` 在群里免 @ 也能用；不创建会话或 worktree；token 轮换后重发即得新链接） |
+| `/dashboard trae-login [status\|cancel]` | 管理员通过私聊完成 Linux 宿主的原生 TRAE CLI 企业登录（需 flock/setpriv）；授权后仅在本机器人私聊发送 `/dashboard trae-login complete <请求ID> <完整回调URL>`，再用 status 核验。无需模型或活跃会话，10 分钟超时；不先退出已有账号。远程、wrapper、Forge、沙箱和设备隔离环境不支持。共享 TRAE_HOME 的会话使用同一登录账号。 |
 | `@机器人 /project enable\|status\|roles\|disable` | 在当前普通群启用、查看、配置 Agent 角色或退出项目群模式（仅 owner/allowedUsers；不占用会话槽位） |
 | `@机器人 /context-sharing on\|off\|status` | 开启、关闭或查看当前群的后台上下文共享（默认关闭；仅 owner/allowedUsers；不创建会话或启动额外模型回合） |
 | `/insight` | owner 专用：在当前会话即时回一张「本会话洞察摘要」卡片（聚合指标 + 规则建议；动作 span 明细 / 逐轮对账 / 对话回放在 Dashboard「洞察」页看） |
@@ -93,7 +94,9 @@ botmux 日常运维
 - 头部的 `/repo wt` 不接受编号形式（编号只在选仓卡片上有意义）；会话内的 `/repo wt <编号|项目名> [分支]` 仍可用。
 - 会话中途单独发的 `/repo` 仍然吃整行，与头部里的单 token 规则不同。
 
-Codex 容量不足自动续跑**默认关闭**。管理员可用 `/botconfig set codexCapacityRecovery on` 开启，`/botconfig set codexCapacityRecovery off` 关闭。开启后，Botmux 管理的 Codex / Codex App 飞书会话遇到明确的模型容量错误（`server_overloaded`）时，会在 15 秒、45 秒后各自动续跑一次。每次续跑会向原生会话追加一条恢复提示（每个任务最多两条），可能保留在模型上下文中，关闭开关不会删除已有历史。关闭时若存在待执行的恢复，会保存取消状态并只提示一次；重新开启或重启不会自动恢复这条旧任务。这不是只针对 modelhub 的识别，也不保证错误会在短时间内恢复。续跑沿用当前会话进度，不重发原始任务；新消息、`/stop` 或关闭会话会停止旧轮恢复。进程重启后，尚未执行的恢复与交接结果未知的恢复均停止并提示人工继续；已在执行的任务仍可正常交付成功结果，但晚到的容量失败不会再自动续跑，避免重放未能保存的取消操作。两次仍未恢复时显示失败卡，可稍后点击重试继续。普通 503、断流、鉴权和限额错误不进入这条恢复链，外部 adopt、HTTP 和会议接收会话也不受影响。
+Codex 容量不足自动续跑**默认关闭**。管理员可用 `/botconfig set codexCapacityRecovery on` 开启，`/botconfig set codexCapacityRecovery off` 关闭。开启后，Botmux 管理的 Codex / Codex App 飞书会话遇到明确的模型容量错误（`server_overloaded`）时，会在 15 秒、45 秒后各自动续跑一次。每次续跑会向原生会话追加一条恢复提示（每个任务最多两条），可能保留在模型上下文中，关闭开关不会删除已有历史。关闭时若存在待执行的恢复，会保存取消状态并只提示一次；重新开启或重启不会自动恢复这条旧任务。这不是只针对 modelhub 的识别，也不保证错误会在短时间内恢复。续跑沿用当前会话进度，不重发原始任务；新消息、`/stop` 或关闭会话会停止旧轮恢复。进程重启后，尚未执行的恢复与交接结果未知的恢复均停止并提示人工继续；已在执行的任务仍可正常交付成功结果，但晚到的容量失败不会再自动续跑，避免重放未能保存的取消操作。两次仍未恢复时显示失败卡，可稍后点击重试继续。普通 503、断流（由下方 `codexTransientRecovery` 单独控制）、鉴权和限额错误不进入这条恢复链，外部 adopt、HTTP 和会议接收会话也不受影响。
+
+Codex 网关暂态故障自动续跑同样**默认关闭**，与容量续跑相互独立：`/botconfig set codexTransientRecovery on` 开启，`off` 关闭，无需重启会话：开启从下一条用户消息起生效，关闭会让进行中的等待到期即停止并提示一次。开启后，Codex / Codex App 飞书会话遇到模型网关/上游 5xx（如 `503 Service Unavailable`）或连接中断时，会在 15、30、60、120、240 秒后依次自动续跑，最多 5 次；续跑期间不发失败卡，任一次成功就不再提示，5 次仍未恢复时只发一张失败卡。续跑方式、取消条件和重启语义与容量续跑相同；每个任务最多追加五条恢复提示。两个开关同时开启时，容量错误也按这条 5 次阶梯续跑。
 
 ### 改会话名、给新会话换 CLI（`/rename`、`/cli`） {#rename-cli}
 

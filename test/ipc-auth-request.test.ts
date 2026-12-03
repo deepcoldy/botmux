@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { startIpcServer, setIpcAuthSecret, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
 import { daemonIpcAuthHeaders } from '../src/core/daemon-ipc-auth.js';
-import { readProcessStartIdentity } from '../src/utils/process-identity.js';
+import { readAttestedProcessStartIdentity } from '../src/utils/process-identity.js';
 import * as workerPool from '../src/core/worker-pool.js';
 import * as botRegistry from '../src/bot-registry.js';
 import * as identities from '../src/im/lark/identity-cache.js';
@@ -20,8 +20,11 @@ import * as larkCliAuth from '../src/services/lark-cli-auth.js';
 import { __resetUnattendedNoticesForTest } from '../src/core/capability-authorization.js';
 import { sessionAuthRequests } from '../src/core/session-auth-requests.js';
 import { __resetProviderAuthForTest } from '../src/core/provider-auth-request.js';
+import { __resetPersonDirectoryForTest } from '../src/services/person-directory.js';
 import { __setPlatformCredentialDepsForTest } from '../src/core/platform-credential-source.js';
 import { __resetPlatformAuthorizationRequestForTest } from '../src/core/platform-authorization-request.js';
+import type { CredentialGrantRequest, CredentialGrantResult } from '../src/platform/credential-grant-client.js';
+import { GRANT_WAIT_CAP_MS } from '../src/platform/credential-grant-budget.js';
 import * as credentialRequestClient from '../src/platform/credential-request-client.js';
 import * as turnCliIdentity from '../src/core/turn-cli-identity.js';
 import type { TriggerUserAuthConfig } from '../src/services/trigger-user-auth.js';
@@ -36,6 +39,7 @@ let ipc: IpcServerHandle;
 let session: any;
 
 beforeEach(async () => {
+  __resetPersonDirectoryForTest();
   session = {
     session: { sessionId: 'auth-session', status: 'active', backendType: 'pty' },
     // A 1:1 chat with the requester: the only place auth request hands the
@@ -689,7 +693,7 @@ describe.skipIf(process.platform !== 'linux')('agent authorization over a manage
   let unrelatedProcess: ChildProcess | undefined;
 
   function hostSession(): any {
-    const start = readProcessStartIdentity(process.pid);
+    const start = readAttestedProcessStartIdentity(process.pid);
     return {
       session: { sessionId: 'host-session', status: 'active', backendType: 'pty' },
       larkAppId: 'cli_test', chatId: 'oc_test', chatType: 'p2p',
@@ -773,7 +777,7 @@ describe.skipIf(process.platform !== 'linux')('agent authorization over a manage
 
   it('authorizes an RPC client through the independently attested engine root', async () => {
     const enginePid = process.ppid;
-    const engineProcStart = readProcessStartIdentity(enginePid);
+    const engineProcStart = readAttestedProcessStartIdentity(enginePid);
     delete session.localProcessAttestation.cliPid;
     delete session.localProcessAttestation.cliProcStart;
     session.localProcessAttestation.enginePid = enginePid;
@@ -789,7 +793,7 @@ describe.skipIf(process.platform !== 'linux')('agent authorization over a manage
     unrelatedProcess = spawn('/bin/sleep', ['60'], { stdio: 'ignore' });
     const enginePid = unrelatedProcess.pid;
     expect(enginePid).toBeTypeOf('number');
-    const engineProcStart = readProcessStartIdentity(enginePid!);
+    const engineProcStart = readAttestedProcessStartIdentity(enginePid!);
     delete session.localProcessAttestation.cliPid;
     delete session.localProcessAttestation.cliProcStart;
     session.localProcessAttestation.enginePid = enginePid;
@@ -856,7 +860,7 @@ describe('provider authorization asked for by the bytedcli wrapper', () => {
     const body = await response.json() as Record<string, unknown>;
     expect(body).toMatchObject({ ok: true, provider: 'meego', status: 'delivered', delivery: 'dm' });
     expect(JSON.stringify(body)).not.toContain(MEEGO_URL);
-    expect(meegoAuth.requestMeegoLogin).toHaveBeenCalledExactlyOnceWith('ou_sender', undefined);
+    expect(meegoAuth.requestMeegoLogin).toHaveBeenCalledExactlyOnceWith('ou_sender', undefined, 'cli_test');
     expect(dm).toHaveBeenCalledTimes(1);
     expect(dm.mock.calls[0].slice(0, 2)).toEqual(['cli_test', 'ou_sender']);
     expect(dm.mock.calls[0][2]).toContain(MEEGO_URL);
@@ -966,12 +970,51 @@ describe('provider authorization asked for by the bytedcli wrapper', () => {
       expect(device).not.toHaveBeenCalled();
       expect(deviceLink).not.toHaveBeenCalled();
     };
+    const grantUnavailable = { ok: false, reason: 'unavailable', status: 503, error: 'store_unavailable' } as const;
+    const requestGrant = vi.fn<(request: CredentialGrantRequest) => Promise<CredentialGrantResult>>();
+    function cloudJwt(expiresAt: number) {
+      const payload = Buffer.from(JSON.stringify({ exp: Math.floor(expiresAt / 1000) })).toString('base64url');
+      return `test.${payload}.signature`;
+    }
+    function byteCloudGrant(jwt: string): CredentialGrantResult {
+      return {
+        ok: true,
+        value: {
+          tool: 'bytedcli', unionId: 'on_sender', expiresAt: Date.now() + 3_600_000,
+          variables: { BYTEDCLI_USER_CLOUD_JWT: jwt },
+        },
+      };
+    }
+    const currentByteCloud = () => cliIdentity.recallProvenIdentityContent(config.session.dataDir, 'auth-session', 'om_turn', 'bytedcli');
+    async function publishExpiringByteCloud() {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      botWith('platform');
+      const expiresAt = Date.now() + 60_000;
+      const jwt = cloudJwt(expiresAt);
+      requestGrant.mockResolvedValueOnce(byteCloudGrant(jwt));
+      onTestFinished(() => cliIdentity.forgetProvenIdentityContent(config.session.dataDir, 'auth-session'));
+      await turnCliIdentity.publishTurnCliIdentity({
+        botConfig: botRegistry.getBot('cli_test').config,
+        sessionDataDir: config.session.dataDir, sessionId: 'auth-session', turnId: 'om_turn',
+        senderOpenId: 'ou_sender', storageModel: 'proven',
+      });
+      expect(currentByteCloud()).toContain(`BYTEDCLI_USER_CLOUD_JWT='${jwt}'`);
+      requestGrant.mockClear();
+      vi.setSystemTime(expiresAt + 1000);
+      return jwt;
+    }
     let platformRequest: ReturnType<typeof vi.spyOn>;
     beforeEach(() => {
       __resetPlatformAuthorizationRequestForTest();
+      // These tests model a bound daemon with a proven worker. IPC behavior
+      // is independent of whether the machine running the tests supports it.
+      session.reportedIdentityModel.model = 'proven';
+      vi.spyOn(workerPool, 'identityStorageModelForDaemonSession').mockReturnValue('proven');
+      requestGrant.mockReset().mockResolvedValue(grantUnavailable);
       __setPlatformCredentialDepsForTest({
         readBinding: () => ({ platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId: 'm-1' }) as any,
         resolveUnionId: async () => 'on_sender',
+        requestGrant,
       });
       platformRequest = vi.spyOn(credentialRequestClient, 'requestCredentialAuthorization')
         .mockResolvedValue({ ok: true, status: 'sent', requestId: 'cr_1', deduped: false });
@@ -1083,6 +1126,159 @@ describe('provider authorization asked for by the bytedcli wrapper', () => {
       expectNoDeviceLogin();
     });
 
+    it('replaces the expired platform ByteCloud JWT in the same turn before reporting ready', async () => {
+      const expired = await publishExpiringByteCloud();
+      const fresh = cloudJwt(Date.now() + 3_600_000);
+      requestGrant.mockResolvedValue(byteCloudGrant(fresh));
+      const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
+
+      const response = await ask({ provider: 'bytedcli' });
+      expect(response.status).toBe(200);
+      const body = await response.json();
+      expect(body).toMatchObject({ ok: true, provider: 'bytedcli', status: 'ready' });
+      expect(JSON.stringify(body)).not.toContain(fresh);
+      expect(requestGrant).toHaveBeenCalledTimes(1);
+      expect(requestGrant.mock.calls[0][0]).toMatchObject({
+        tool: 'bytedcli', unionId: 'on_sender', appId: 'cli_test', sessionId: 'auth-session', turnId: 'om_turn',
+      });
+      expect(currentByteCloud()).toContain(`BYTEDCLI_USER_CLOUD_JWT='${fresh}'`);
+      expect(currentByteCloud()).not.toContain(expired);
+      expect(platformRequest).not.toHaveBeenCalled();
+      expect(dm).not.toHaveBeenCalled();
+      expectNoDeviceLogin();
+    });
+
+    it.each(['same expired JWT', 'platform unavailable'])(
+      '%s keeps the expired JWT and reports unavailable without asking the user to log in again', async outcome => {
+        const expired = await publishExpiringByteCloud();
+        const before = currentByteCloud();
+        if (outcome === 'same expired JWT') requestGrant.mockResolvedValue(byteCloudGrant(expired));
+        const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
+
+        const response = await ask({ provider: 'bytedcli' });
+        expect(response.status).toBe(200);
+        expect(await response.json()).toMatchObject({
+          ok: true, provider: 'bytedcli', status: 'unavailable',
+          message: t('provider_auth.ready_bytedcli_unavailable', undefined, 'zh'),
+        });
+        expect(requestGrant).toHaveBeenCalledTimes(1);
+        expect(currentByteCloud()).toBe(before);
+        expect(platformRequest).not.toHaveBeenCalled();
+        expect(dm).not.toHaveBeenCalled();
+        expectNoDeviceLogin();
+      },
+    );
+
+    it('discards a renewed platform ByteCloud JWT when a different turn becomes current', async () => {
+      await publishExpiringByteCloud();
+      const before = currentByteCloud();
+      const fresh = cloudJwt(Date.now() + 3_600_000);
+      requestGrant.mockImplementationOnce(async () => {
+        session.managedTurnOrigin = { capability: 'bc'.repeat(32), turnId: 'om_new', callerOpenId: 'ou_other' };
+        return byteCloudGrant(fresh);
+      });
+
+      const response = await ask({ provider: 'bytedcli' });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ ok: true, provider: 'bytedcli', status: 'unavailable' });
+      expect(requestGrant).toHaveBeenCalledTimes(1);
+      expect(currentByteCloud()).toBe(before);
+      expect(cliIdentity.recallProvenIdentityContent(config.session.dataDir, 'auth-session', 'om_new', 'bytedcli'))
+        .toBeUndefined();
+      expect(platformRequest).not.toHaveBeenCalled();
+      expectNoDeviceLogin();
+    });
+
+    it('uses the existing platform authorization flow when renewal reports authorization is required', async () => {
+      await publishExpiringByteCloud();
+      requestGrant.mockResolvedValue({ ok: false, reason: 'not_authorized', error: 'credential_reauth_required' });
+
+      const response = await ask({ provider: 'bytedcli' });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ ok: true, provider: 'bytedcli', status: 'delivered', delivery: 'platform_dm' });
+      expect(requestGrant).toHaveBeenCalledTimes(1);
+      expect(platformRequest).toHaveBeenCalledTimes(1);
+      expectNoDeviceLogin();
+    });
+
+    it('retries once past the refusal cooldown when the platform reports ready', async () => {
+      const expired = await publishExpiringByteCloud();
+      const fresh = cloudJwt(Date.now() + 3_600_000);
+      requestGrant
+        .mockResolvedValueOnce({ ok: false, reason: 'not_authorized', error: 'credential_reauth_required' })
+        .mockResolvedValueOnce(byteCloudGrant(fresh));
+      platformRequest.mockResolvedValue({ ok: true, status: 'ready' });
+
+      const response = await ask({ provider: 'bytedcli' });
+      expect(await response.json()).toMatchObject({ ok: true, provider: 'bytedcli', status: 'ready' });
+      expect(requestGrant).toHaveBeenCalledTimes(2);
+      expect(platformRequest).toHaveBeenCalledTimes(1);
+      expect(currentByteCloud()).toContain(fresh);
+      expect(currentByteCloud()).not.toContain(expired);
+      expectNoDeviceLogin();
+    });
+
+    it('starts one forced renewal after a joined older attempt returns a stale refusal', async () => {
+      await publishExpiringByteCloud();
+      let refuse!: (result: CredentialGrantResult) => void;
+      requestGrant.mockImplementationOnce(() => new Promise<CredentialGrantResult>(resolve => { refuse = resolve; }));
+      const args = {
+        sessionDataDir: config.session.dataDir, sessionId: 'auth-session', turnId: 'om_turn', speakerOpenId: 'ou_sender',
+        currentPolicy: () => botRegistry.getBot('cli_test').config.triggerUserAuth,
+        executionStillCurrent: () => true, waitMs: 10_000,
+      };
+      const unforced = turnCliIdentity.refreshExpiredPlatformBytedcli(args);
+      await vi.waitFor(() => expect(requestGrant).toHaveBeenCalledTimes(1));
+      const forced = turnCliIdentity.refreshExpiredPlatformBytedcli({ ...args, force: true });
+      const fresh = cloudJwt(Date.now() + 3_600_000);
+      requestGrant.mockResolvedValueOnce(byteCloudGrant(fresh));
+      refuse({ ok: false, reason: 'not_authorized', error: 'stale refusal' });
+
+      expect(await unforced).toBe('not_authorized');
+      expect(await forced).toBe('ready');
+      expect(requestGrant).toHaveBeenCalledTimes(2);
+      expect(currentByteCloud()).toContain(fresh);
+    });
+
+    it('shares a failed forced attempt instead of forcing again in series', async () => {
+      await publishExpiringByteCloud();
+      let refuse!: (result: CredentialGrantResult) => void;
+      requestGrant.mockImplementationOnce(() => new Promise<CredentialGrantResult>(resolve => { refuse = resolve; }));
+      const args = {
+        sessionDataDir: config.session.dataDir, sessionId: 'auth-session', turnId: 'om_turn', speakerOpenId: 'ou_sender',
+        currentPolicy: () => botRegistry.getBot('cli_test').config.triggerUserAuth,
+        executionStillCurrent: () => true, waitMs: 10_000, force: true,
+      };
+      const first = turnCliIdentity.refreshExpiredPlatformBytedcli(args);
+      await vi.waitFor(() => expect(requestGrant).toHaveBeenCalledTimes(1));
+      const second = turnCliIdentity.refreshExpiredPlatformBytedcli(args);
+      refuse({ ok: false, reason: 'not_authorized', error: 'still unauthorized' });
+
+      expect(await first).toBe('not_authorized');
+      expect(await second).toBe('not_authorized');
+      expect(requestGrant).toHaveBeenCalledTimes(1);
+    });
+
+    it('starts the post-authorization grant with a fresh budget after the first budget is exhausted', async () => {
+      await publishExpiringByteCloud();
+      requestGrant.mockImplementationOnce(async () => {
+        vi.setSystemTime(Date.now() + GRANT_WAIT_CAP_MS);
+        return { ok: false, reason: 'not_authorized', error: 'credential_reauth_required' };
+      });
+      platformRequest.mockImplementationOnce(async () => {
+        vi.setSystemTime(Date.now() + 15_000);
+        return { ok: true, status: 'ready' };
+      });
+      const fresh = cloudJwt(Date.now() + 3_600_000);
+      requestGrant.mockResolvedValue(byteCloudGrant(fresh));
+
+      const response = await ask({ provider: 'bytedcli' });
+      expect(await response.json()).toMatchObject({ ok: true, provider: 'bytedcli', status: 'ready' });
+      expect(requestGrant).toHaveBeenCalledTimes(2);
+      expect(currentByteCloud()).toContain(fresh);
+      expectNoDeviceLogin();
+    });
+
     it('the platform says nothing is missing: the turn re-asks for the grant at once and the agent is told to retry', async () => {
       botWith();
       publish('platform_consent_missing');
@@ -1144,7 +1340,7 @@ describe('provider authorization asked for by the bytedcli wrapper', () => {
       expectNoDeviceLogin();
     });
 
-    it('a platform without the endpoint (404): the plain credentials page is DMed with the Meego link, as before', async () => {
+    it('a platform without the endpoint (404): ByteCloud DMs its credentials page without requesting Meego', async () => {
       botWith();
       publish('platform_not_authorized');
       platformRequest.mockResolvedValue({ ok: false, reason: 'not_deployed' });
@@ -1154,7 +1350,8 @@ describe('provider authorization asked for by the bytedcli wrapper', () => {
       expect(JSON.stringify(body)).not.toMatch(/https?:/);
       expect(dm).toHaveBeenCalledTimes(1);
       expect(dm.mock.calls[0][2]).toContain(PAGE);
-      expect(dm.mock.calls[0][2]).toContain(MEEGO_URL);
+      expect(dm.mock.calls[0][2]).not.toContain(MEEGO_URL);
+      expect(meegoAuth.requestMeegoLogin).not.toHaveBeenCalled();
       expectNoDeviceLogin();
       expect(await (await ask({ provider: 'bytedcli' })).json()).toMatchObject({ status: 'pending' });
       expect(dm).toHaveBeenCalledTimes(1);
@@ -1169,7 +1366,8 @@ describe('provider authorization asked for by the bytedcli wrapper', () => {
       const body = await (await ask({ provider: 'bytedcli' })).json();
       expect(body).toMatchObject({ ok: true, status: 'delivered', delivery: 'ephemeral' });
       expect(JSON.stringify(body)).not.toMatch(/https?:/);
-      expect(ephemeral).toHaveBeenCalledExactlyOnceWith('cli_test', 'oc_test', 'ou_sender', expect.stringContaining(PAGE));
+      expect(ephemeral).toHaveBeenCalledOnce();
+      expect(ephemeral.mock.calls[0].slice(0,4)).toEqual(['cli_test', 'oc_test', 'ou_sender', expect.stringContaining(PAGE)]);
     });
 
     it.each([undefined, 'platform'])('credentialSource %s: an old platform that will not issue for the person is final: refused, no device login, no request', async source => {
@@ -1322,7 +1520,7 @@ esac
       .toContain('[reason=provider_unavailable]');
   });
 
-  it('an attended ByteCloud refusal also carries the Meego link when that login is missing too: one DM', async () => {
+  it('an attended ByteCloud refusal sends its own link without requesting the enabled Meego capability', async () => {
     vi.spyOn(bytedcliAuth, 'describeBytedcliAuth').mockResolvedValue({ state: 'needs-login' });
     vi.spyOn(bytedcliAuth, 'startBytedcliLogin')
       .mockResolvedValue({ state: 'challenge', challenge: { authUrl: 'https://cloud.example/device?code=B1', completeToken: 'tok-b' } });
@@ -1331,7 +1529,8 @@ esac
     expect(body).toMatchObject({ ok: true, status: 'delivered' });
     expect(dm).toHaveBeenCalledTimes(1);
     expect(dm.mock.calls[0][2]).toContain('https://cloud.example/device?code=B1');
-    expect(dm.mock.calls[0][2]).toContain(MEEGO_URL);
+    expect(dm.mock.calls[0][2]).not.toContain(MEEGO_URL);
+    expect(meegoAuth.requestMeegoLogin).not.toHaveBeenCalled();
   });
 
   describe('unattended turns', () => {
@@ -1373,7 +1572,7 @@ esac
       expect(dm).toHaveBeenCalledTimes(1);
     });
 
-    it('--unattended on a bound host: the platform card is requested and botmux DMs only the Meego link', async () => {
+    it('--unattended on a bound host: ByteCloud requests its platform card and Meego waits until called', async () => {
       __resetPlatformAuthorizationRequestForTest();
       __setPlatformCredentialDepsForTest({
         readBinding: () => ({ platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId: 'm-1' }) as any,
@@ -1390,14 +1589,21 @@ esac
         expect(body).toMatchObject({ ok: true, status: 'delivered' });
         expect(platformRequest).toHaveBeenCalledTimes(1);
         expect(platformRequest.mock.calls[0][0]).toEqual({ unionId: 'on_sender', appId: 'cli_test', tools: ['bytedcli'] });
+        expect(dm).not.toHaveBeenCalled();
+        expect(meegoAuth.requestMeegoLogin).not.toHaveBeenCalled();
+        // The same lapse is not requested again.
+        await ask({ unattended: true, provider: 'bytedcli' });
+        expect(platformRequest).toHaveBeenCalledTimes(1);
+        expect(dm).not.toHaveBeenCalled();
+        // A subsequent real Meego request still privately delivers its own link.
+        expect(await (await ask({ unattended: true, provider: 'meego' })).json())
+          .toMatchObject({ ok: true, status: 'delivered' });
+        expect(meegoAuth.requestMeegoLogin).toHaveBeenCalledExactlyOnceWith('ou_sender', undefined, 'cli_test');
+        expect(platformRequest).toHaveBeenCalledTimes(1);
         expect(dm).toHaveBeenCalledTimes(1);
         expect(dm.mock.calls[0][2]).toContain(MEEGO_URL);
         expect(dm.mock.calls[0][2]).not.toContain('platform.example.test');
         expect(dm.mock.calls[0][2]).not.toContain('https://cloud.example/device');
-        // The same lapse is not requested again.
-        await ask({ unattended: true, provider: 'bytedcli' });
-        expect(platformRequest).toHaveBeenCalledTimes(1);
-        expect(dm).toHaveBeenCalledTimes(1);
       } finally {
         __setPlatformCredentialDepsForTest(null);
       }
@@ -1531,7 +1737,7 @@ esac
   it('passes the Meego tenant through, and only a tenant bytedcli knows', async () => {
     vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
     expect((await ask({ tenant: 'dcar' })).status).toBe(200);
-    expect(meegoAuth.requestMeegoLogin).toHaveBeenCalledExactlyOnceWith('ou_sender', 'dcar');
+    expect(meegoAuth.requestMeegoLogin).toHaveBeenCalledExactlyOnceWith('ou_sender', 'dcar', 'cli_test');
     expect((await ask({ tenant: 'other' })).status).toBe(400);
     expect((await ask({ provider: 'bytedcli', tenant: 'dcar' })).status).toBe(400);
     expect(meegoAuth.requestMeegoLogin).toHaveBeenCalledTimes(1);

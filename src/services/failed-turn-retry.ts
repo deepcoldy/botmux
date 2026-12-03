@@ -18,6 +18,21 @@ import {
 /** Cooldown between two `/retry` attempts on the same session. */
 export const RETRY_COOLDOWN_MS = 10_000;
 
+/** Clear only the current-orphan-evidence bit, retaining the real failed-turn
+ * record for /retry. An exact recovered-turn completion or a newer admitted
+ * input proves that the old recovered failure is no longer a stranded runtime. */
+export function clearRecoveredRemoteTurnMarker(
+  session: Pick<import('../types.js').Session, 'lastFailedTurn'>,
+  turnId?: string,
+): boolean {
+  const record = session.lastFailedTurn;
+  if (!record?.recoveredRemoteTurn || (turnId !== undefined && record.turnId !== turnId)) return false;
+  const next = { ...record };
+  delete next.recoveredRemoteTurn;
+  session.lastFailedTurn = next;
+  return true;
+}
+
 /** Build the persisted record for a failed/interrupted turn. Returns undefined
  *  when there is no CLI input to re-inject (e.g. a turn that died before its
  *  prompt was wrapped). */
@@ -30,8 +45,9 @@ export function buildFailedTurnRecord(
     retryable?: boolean;
     /** turn_terminal `directFailure`: nothing but API errors answered it. */
     directFailure?: true;
+    traexPromptCheckpoint?: FailedTurnRecord["traexPromptCheckpoint"];
   },
-  sources: { userPrompt?: string; cliInput?: string; codexAppInput?: CodexAppTurnInput;
+  sources: { userPrompt?: string; cliInput?: string; isFollowUp?: boolean; hookEnvelope?: string; codexAppInput?: CodexAppTurnInput;
     attachments?: LarkAttachment[]; trustedCaller?: TrustedCaller; originalTurnId?: string; silent?: boolean },
   now: Date = new Date(),
 ): FailedTurnRecord | undefined {
@@ -40,6 +56,8 @@ export function buildFailedTurnRecord(
     turnId: terminal.turnId,
     userPrompt: sources.userPrompt ?? sources.cliInput,
     cliInput: sources.cliInput,
+    ...(sources.isFollowUp ? { isFollowUp: true as const } : {}),
+    ...(sources.hookEnvelope ? { hookEnvelope: sources.hookEnvelope } : {}),
     ...(sources.codexAppInput ? { codexAppInput: sources.codexAppInput } : {}),
     ...(sources.attachments?.length ? { attachments: structuredClone(sources.attachments) } : {}),
     failedAt: now.toISOString(),
@@ -47,6 +65,7 @@ export function buildFailedTurnRecord(
     status: terminal.status,
     ...(terminal.retryable !== undefined ? { retryable: terminal.retryable } : {}),
     ...(terminal.directFailure && terminal.status === 'failed' ? { directFailure: true as const } : {}),
+    ...(terminal.directFailure && terminal.traexPromptCheckpoint ? { traexPromptCheckpoint: { ...terminal.traexPromptCheckpoint } } : {}),
     retryCount: 0,
     ...(sources.silent ? { silent: true } : {}),
     ...(sources.trustedCaller ? { trustedCaller: { ...sources.trustedCaller } } : {}),

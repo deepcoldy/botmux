@@ -8,7 +8,7 @@
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync, existsSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, renameSync, rmSync, existsSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, parse, relative } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 
@@ -16,6 +16,7 @@ import { createRepoWorktree, createRepoWorktreeAndCommit, removeCleanWorktree, r
 import { localWorktreeSlugFromContext } from '../src/services/worktree-slug-ai.js';
 import { invalidateGlobalConfigCache } from '../src/global-config.js';
 import { FileLockTimeoutError, withFileLock } from '../src/utils/file-lock.js';
+import { logger } from '../src/utils/logger.js';
 
 let tempRoot: string;
 
@@ -508,6 +509,146 @@ describe('worktreeRoot setting', () => {
     expect(origin).toEqual({ repo, branch: 'feat/x' });
     expect(rebuilt.path).toBe(created.path);
     expect(git(created.path, 'rev-parse', '--abbrev-ref', 'HEAD')).toBe('feat/x');
+  });
+
+  it.each(['direct', 'symlink'])('keeps a recorded opening pending until its %s worktree root is back', async kind => {
+    const repo = makeClone(makeUpstream('upstream'), 'proj');
+    const disk = useRoot('mounted');
+    if (kind === 'symlink') {
+      const alias = join(tempRoot, 'volume-alias');
+      symlinkSync('mounted', alias);
+      setWorktreeRoot(alias);
+    }
+    const path = worktreeTargetPath(repo, 'proj-topic');
+    const offline = join(tempRoot, 'unplugged');
+    const options = { branch: 'topic', worktreePath: path, reuseExisting: true };
+    const commit = vi.fn(async () => {});
+    renameSync(disk, offline);
+
+    await expect(createRepoWorktreeAndCommit(repo, options, commit)).rejects.toThrow(/worktreeRoot/);
+    expect(commit).not.toHaveBeenCalled();
+    expect(existsSync(disk)).toBe(false);
+    expect(git(repo, 'branch', '--list', 'topic')).toBe('');
+    await expect(createRepoWorktree(repo, options)).rejects.toThrow(/worktreeRoot/);
+    await expect(createRepoWorktree(repo, { ...options, reuseExisting: false })).rejects.toThrow(/worktreeRoot/);
+    expect(existsSync(disk)).toBe(false);
+
+    renameSync(offline, disk);
+    const { creation } = await createRepoWorktreeAndCommit(repo, options, commit);
+    expect(creation.path).toBe(path);
+    expect(commit).toHaveBeenCalledOnce();
+    expect(git(path, 'branch', '--show-current')).toBe('topic');
+  });
+
+  it('preserves the linked worktree registration and its checkout while the volume is offline', async () => {
+    const repo = makeClone(makeUpstream('upstream'), 'proj');
+    const disk = useRoot('mounted');
+    const created = await createRepoWorktree(repo, { branch: 'topic' });
+    const registration = git(created.path, 'rev-parse', '--absolute-git-dir');
+    const marker = join(registration, 'fixture-metadata');
+    writeFileSync(marker, 'original registration');
+    writeFileSync(join(created.path, 'uncommitted.txt'), 'original user file');
+    const offline = join(tempRoot, 'unplugged');
+    renameSync(disk, offline);
+
+    await expect(restoreDeletedWorktree({ repo, branch: 'topic' }, created.path)).rejects.toThrow(/worktreeRoot/);
+    expect(existsSync(marker)).toBe(true);
+    expect(git(repo, 'worktree', 'list', '--porcelain')).toContain(`worktree ${created.path}\n`);
+    expect(existsSync(disk)).toBe(false);
+
+    renameSync(offline, disk);
+    expect(git(created.path, 'status', '--porcelain')).toContain('?? uncommitted.txt');
+    rmSync(created.path, { recursive: true });
+    const restored = await restoreDeletedWorktree({ repo, branch: 'topic' }, created.path);
+    expect(restored.path).toBe(created.path);
+    expect(git(restored.path, 'branch', '--show-current')).toBe('topic');
+  });
+
+  it('leaves the original dirty checkout intact if its disk returns while recovery is being checked', async () => {
+    // The rename-back here happens after restoreDeletedWorktree's synchronous
+    // upfront root check rejects (disk is offline at call time), so this case
+    // pins the fail-closed entry guard. The deterministic barrier races that
+    // actually suspend the listing/remove await and restore the directory
+    // during the hang live in test/git-worktree-restore-race.test.ts.
+    const repo = makeClone(makeUpstream('upstream'), 'proj');
+    const disk = useRoot('mounted');
+    const created = await createRepoWorktree(repo, { branch: 'topic' });
+    writeFileSync(join(created.path, 'uncommitted.txt'), 'only on this checkout');
+    const offline = join(tempRoot, 'unplugged');
+    renameSync(disk, offline);
+
+    const recovery = restoreDeletedWorktree({ repo, branch: 'topic' }, created.path);
+    renameSync(offline, disk);
+    await expect(recovery).rejects.toThrow();
+    expect(git(created.path, 'status', '--porcelain')).toContain('?? uncommitted.txt');
+  });
+
+  it('keeps an explicit path outside the missing root usable even when their names share a prefix', async () => {
+    const repo = makeClone(makeUpstream('upstream'), 'proj');
+    const disk = join(tempRoot, 'mounted');
+    setWorktreeRoot(disk);
+    const path = join(tempRoot, 'mounted-old', 'proj-topic');
+    const created = await createRepoWorktree(repo, { branch: 'topic', worktreePath: path, reuseExisting: true });
+    expect(created.path).toBe(path);
+    expect(existsSync(disk)).toBe(false);
+  });
+
+  it('locks and reuses the registered branch on another disk when the recorded target is offline', async () => {
+    const repo = makeClone(makeUpstream('upstream'), 'proj');
+    useRoot('disk-a');
+    const first = await createRepoWorktree(repo, { branch: 'topic' });
+    const disk = useRoot('disk-b');
+    const target = worktreeTargetPath(repo, 'proj-topic');
+    renameSync(disk, disk + '-offline');
+    const options = { branch: 'topic', worktreePath: target, reuseExisting: true };
+
+    const result = await createRepoWorktreeAndCommit(repo, options, async creation => {
+      expect(creation).toMatchObject({ path: first.path, branch: 'topic', reused: true });
+      await expect(withFileLock(first.path, async () => {}, { maxWaitMs: 50 })).rejects.toBeInstanceOf(FileLockTimeoutError);
+      return 'retained';
+    });
+    expect(result.result).toBe('retained');
+    expect(await createRepoWorktree(repo, options)).toMatchObject({ path: first.path, reused: true });
+    expect(existsSync(disk)).toBe(false);
+  });
+
+  it('normalizes whitespace-padded branch names when reusing a registered checkout offline', async () => {
+    const repo = makeClone(makeUpstream('upstream'), 'proj');
+    useRoot('disk-a');
+    const first = await createRepoWorktree(repo, { branch: 'topic' });
+    const disk = useRoot('disk-b');
+    const target = worktreeTargetPath(repo, 'proj-topic');
+    renameSync(disk, disk + '-offline');
+    // Callers (topic header / card) trim before reaching this service in
+    // practice, but the lock-layer reuse lookup must normalize like the
+    // creation path does instead of comparing ' topic ' to 'topic'.
+    const options = { branch: ' topic ', worktreePath: target, reuseExisting: true };
+
+    const result = await createRepoWorktreeAndCommit(repo, options, async creation => 'ok');
+    expect(result.creation).toMatchObject({ path: first.path, branch: 'topic', reused: true });
+    expect(existsSync(disk)).toBe(false);
+  });
+
+  it('rechecks the healthy checkout after the lock wait instead of committing a different branch', async () => {
+    const repo = makeClone(makeUpstream('upstream'), 'proj');
+    useRoot('disk-a');
+    const first = await createRepoWorktree(repo, { branch: 'topic' });
+    const disk = useRoot('disk-b');
+    const target = worktreeTargetPath(repo, 'proj-topic');
+    renameSync(disk, disk + '-offline');
+    const commit = vi.fn(async () => {});
+    const info = vi.spyOn(logger, 'info');
+    let pending!: Promise<unknown>;
+    try {
+      await withFileLock(first.path, async () => {
+        pending = createRepoWorktreeAndCommit(repo, { branch: 'topic', worktreePath: target, reuseExisting: true }, commit);
+        await vi.waitFor(() => expect(info).toHaveBeenCalledWith(expect.stringContaining(`reusing existing worktree ${first.path}`)));
+        git(first.path, 'switch', '-c', 'changed-while-waiting');
+      });
+      await expect(pending).rejects.toThrow(/not topic in the expected repository/);
+      expect(commit).not.toHaveBeenCalled();
+      expect(existsSync(disk)).toBe(false);
+    } finally { info.mockRestore(); }
   });
 
   it('expands a leading ~ in the root', () => {

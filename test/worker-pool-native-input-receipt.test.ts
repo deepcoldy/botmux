@@ -10,9 +10,7 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { emitHookEventMock } = vi.hoisted(() => ({
-  emitHookEventMock: vi.fn(),
-}));
+const emitHookEventMock = vi.fn();
 
 vi.mock('../src/services/hook-runner.js', () => ({
   emitHookEvent: (...args: unknown[]) => emitHookEventMock(...args),
@@ -70,6 +68,7 @@ vi.mock('../src/services/frozen-card-store.js', () => ({
 }));
 
 vi.mock('../src/core/session-manager.js', () => ({
+  prepareFollowUpReforkInput: (_ds: unknown, input: unknown) => input,
   ensureSessionWhiteboard: vi.fn(),
   persistStreamCardState: vi.fn(),
 }));
@@ -295,6 +294,23 @@ describe('native_input_consumed fencing', () => {
     expect(onNativeInputConsumed).toHaveBeenCalledTimes(1);
     expect(onNativeInputConsumed).toHaveBeenCalledWith(ds, receipt, { workerGeneration: ds.session.workerGeneration });
     expect(ds.session.workerGeneration).toBeGreaterThanOrEqual(1);
+  });
+
+  it('forwards a confirmed steer receipt only from its live worker generation', async () => {
+    const onNativeInputConsumed = vi.fn();
+    initWorkerPool({ sessionReply: vi.fn(), getSessionWorkingDir: () => '/repo', getActiveCount: () => 1, closeSession: vi.fn(), onNativeInputConsumed } as any);
+    const worker = makeFakeWorker();
+    const ds = makeDs(worker);
+    ds.session.cliId = 'traex';
+    __testOnly_setupWorkerHandlers(ds, worker);
+    const receipt = { type: 'native_input_consumed', turnId: 'om_correction', proofKind: 'codex_rpc_turn_steer', nativeSessionId: 'native-known', nativeTurnId: 'active-native' };
+    worker.emit('message', receipt);
+    await flush();
+    expect(onNativeInputConsumed).toHaveBeenCalledWith(ds, receipt, { workerGeneration: ds.session.workerGeneration });
+    ds.worker = makeFakeWorker();
+    worker.emit('message', receipt);
+    await flush();
+    expect(onNativeInputConsumed).toHaveBeenCalledTimes(1);
   });
 
   it('ignores receipts from a replaced worker or a changed generation', async () => {

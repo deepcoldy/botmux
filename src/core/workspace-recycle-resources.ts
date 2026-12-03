@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync, readlinkSync } from 'node:fs';
 import type { Session } from '../types.js';
 import type { DaemonSession } from './types.js';
-import { readDurableProcessIdentity, isLinuxZombie } from '../utils/process-identity.js';
+import { readAttestedProcessStartIdentity, readDurableProcessIdentity, isLinuxZombie } from '../utils/process-identity.js';
 import { isProcessAlive } from './session-liveness.js';
 import { parseProcessStat } from './resource-monitor/procfs.js';
 import { isSuspendableBackendType, probePersistentBackendTarget, resolvePersistentBackendTarget } from './persistent-backend.js';
@@ -61,9 +61,14 @@ export function captureRecycleResources(session: Session, ds?: DaemonSession): R
   const attestation = ds?.localProcessAttestation;
   if (attestation?.cliPid && !processes.some(p => p.pid === attestation.cliPid)) {
     const cli = sampleRecycleProcess(attestation.cliPid, 'cli');
+    const attestedMatches = !attestation.cliProcStart || (
+      process.platform === 'darwin'
+        ? readAttestedProcessStartIdentity(attestation.cliPid) === attestation.cliProcStart
+        : cli.identity?.endsWith(`:${attestation.cliProcStart}`) !== false
+          || cli.identity === attestation.cliProcStart
+    );
     // Attestation is bound to this worker generation. Refuse a reused CLI PID.
-    if (attestation.cliProcStart && cli.identity?.endsWith(`:${attestation.cliProcStart}`) === false
-        && cli.identity !== attestation.cliProcStart) errors.push('cli_process_identity_changed');
+    if (!attestedMatches) errors.push('cli_process_identity_changed');
     else processes.push(cli);
   }
   if (process.platform === 'linux') {

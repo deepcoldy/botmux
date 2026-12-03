@@ -342,7 +342,7 @@ describe('session protected HTTP egress host', () => {
     });
   });
 
-  it('forwards only the configured local service route and its declared headers', async () => {
+  it('forwards only the configured local service route and its declared headers with a Darwin microsecond peer', async () => {
     const forwarded: Array<Record<string, unknown>> = [];
     const { host, auth } = await start({
       loopbackServices: [{
@@ -370,7 +370,7 @@ describe('session protected HTTP egress host', () => {
       'x-botmux-lark-session': 'session-access-key',
       'content-type': 'application/json',
       'x-botmux-loopback-peer-pid': String(process.pid),
-      'x-botmux-loopback-peer-start': '12345',
+      'x-botmux-loopback-peer-start': '1764380010.111111',
     };
 
     const allowed = await unixHttpRequest(
@@ -426,6 +426,7 @@ describe('session protected HTTP egress host', () => {
         attestProcessPeer: true,
       },
       incoming: {
+        signal: expect.any(AbortSignal),
         method: 'POST',
         path: '/api/sessions/session-a/lark-tool-identity',
         headers: {
@@ -434,7 +435,7 @@ describe('session protected HTTP egress host', () => {
           'x-botmux-lark-session': 'session-access-key',
         },
         body,
-        peer: { pid: process.pid, procStart: '12345' },
+        peer: { pid: process.pid, procStart: '1764380010.111111' },
       },
     });
   });

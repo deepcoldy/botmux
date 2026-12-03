@@ -15,6 +15,8 @@ export interface RuntimeEventBinding {
   proposedRuntime?: RuntimeRef;
   operationId?: string;
   identity?: RuntimeIdentity;
+  configuredExecutable?: RuntimeIdentity['configuredExecutable'];
+  authorizationPending?: boolean;
   continuation?: import('./session-contract.js').RuntimeExecutionContinuation;
 }
 interface Context { binding?: RuntimeEventBinding; execution?: ExecutionRef; operationId?: string }
@@ -147,7 +149,7 @@ export class WorkerSessionEventScope {
     const source = this.submissions.get(key);
     return execution.turnId === turnId && execution.dispatchAttempt === undefined
       && sameExecution(this.executionForTurn(turnId), execution)
-      && !!current && !!binding && binding.physicalId === current.physicalId
+      && !!current && !current.authorizationPending && !!binding && binding.physicalId === current.physicalId
       && !!current.identity?.nativeSessionId && current.identity.nativeSessionId === binding.identity?.nativeSessionId
       && sameRuntime(state?.runtime, binding.runtime) && state?.phase === 'accepted'
       && !!source && source.physicalId !== binding.physicalId;
@@ -166,15 +168,47 @@ export class WorkerSessionEventScope {
     this.noteAdmission({ ref: execution, runtime: state?.runtime ?? source.runtime, phase: 'failed' });
     return this.snapshot(source, execution);
   }
-  canSubmit(turnId?: string, dispatchAttempt?: number, admitted?: ExecutionRef): boolean {
-    if (!turnId) return true;
-    if (admitted && admitted.turnId !== turnId) return false;
+  inspectSubmissionGate(
+    turnId?: string,
+    dispatchAttempt?: number,
+    admitted?: ExecutionRef,
+  ): import('./queued-activation-reconcile.js').SubmissionGateInspection {
+    if (this.current?.authorizationPending) return { canSubmit: false, reason: 'runtime_authorization_pending' };
+    if (!turnId) return { canSubmit: true };
+    if (admitted && admitted.turnId !== turnId) {
+      return { canSubmit: false, reason: 'admitted_mismatch' };
+    }
     const execution = admitted ?? this.executionForTurn(turnId, dispatchAttempt);
-    if (!execution && [...this.knownExecutions.values()].some(value => value.turnId === turnId)) return false;
-    const state = execution ? this.admissionStates.get(execution.executionId) : undefined;
-    if (state && state.phase !== 'queued') return false;
+    if (!execution && [...this.knownExecutions.values()].some(value => value.turnId === turnId)) {
+      return { canSubmit: false, reason: 'ambiguous_execution' };
+    }
     const submission = this.submissions.get(this.turnKey(turnId, admitted?.dispatchAttempt ?? dispatchAttempt));
-    return !submission;
+    const state = execution ? this.admissionStates.get(execution.executionId) : undefined;
+    const terminal = state
+      ? ['succeeded', 'failed', 'cancelled'].includes(state.phase)
+      : undefined;
+    if (submission) {
+      return {
+        canSubmit: false,
+        reason: 'local_submission',
+        ...(state ? { phase: state.phase, terminal } : {}),
+      };
+    }
+    if (state && state.phase !== 'queued') {
+      return {
+        canSubmit: false,
+        reason: 'persisted_non_queued',
+        phase: state.phase,
+        terminal,
+      };
+    }
+    return {
+      canSubmit: true,
+      ...(state ? { phase: state.phase, terminal } : {}),
+    };
+  }
+  canSubmit(turnId?: string, dispatchAttempt?: number, admitted?: ExecutionRef): boolean {
+    return this.inspectSubmissionGate(turnId, dispatchAttempt, admitted).canSubmit;
   }
   recordSubmission(turnId?: string, dispatchAttempt?: number): void {
     const binding = this.storage.getStore()?.binding ?? this.current;
@@ -229,6 +263,11 @@ export class WorkerSessionEventScope {
     const execution = this.executionForTurn(turnId, dispatchAttempt);
     const state = execution ? this.admissionStates.get(execution.executionId) : undefined;
     return !!state && ['succeeded', 'failed', 'cancelled'].includes(state.phase);
+  }
+  isExecutionActive(turnId: string, dispatchAttempt?: number): boolean {
+    const execution = this.executionForTurn(turnId, dispatchAttempt);
+    const state = execution ? this.admissionStates.get(execution.executionId) : undefined;
+    return !!state && ['submitting', 'accepted', 'running'].includes(state.phase);
   }
   bindingForRuntime(runtime: RuntimeRef): RuntimeEventBinding | undefined {
     return [...this.bindings.values()].find(binding => binding.runtime?.runtimeId === runtime.runtimeId && binding.runtime.epoch === runtime.epoch);
@@ -381,6 +420,40 @@ export class WorkerSessionEventScope {
     const captured = this.storage.getStore()?.binding;
     if (captured && captured.physicalId !== current.physicalId) return undefined;
     return this.snapshot(current);
+  }
+  /**
+   * Origin for a runtime-scoped user notice emitted from a bound callback whose
+   * captured binding was superseded by an in-process relay/scope rebind of the
+   * SAME physical CLI.
+   *
+   * Strictly fail-closed compared to `liveProcessOrigin()`:
+   *  - Unbound callbacks (no ALS binding) return `undefined` so they never
+   *    borrow `this.current`.
+   *  - Callbacks from a replaced physical process (`physicalId` mismatch)
+   *    return `undefined` so they keep their stale fence.
+   *  - While a same-process rebind is still pending assignment (`runtime ===
+   *    undefined`), walks backward on the same-process predecessor chain to the
+   *    newest non-aborted assigned binding so notices are not rejected as
+   *    `runtime_scope_missing`.
+   *  - Preserves an explicit ALS `execution` when present (matching `origin()`).
+   */
+  sameProcessAssignedOrigin(turnId?: string, dispatchAttempt?: number): CapturedSessionOrigin | undefined {
+    const context = this.storage.getStore();
+    const captured = context?.binding;
+    const current = this.current;
+    if (!captured || !current || captured.physicalId !== current.physicalId) return undefined;
+    let binding: RuntimeEventBinding | undefined = current;
+    while (binding?.physicalId === current.physicalId) {
+      if (binding.runtime && !this.aborted.has(binding.bindingId)) break;
+      binding = this.predecessors.get(binding.bindingId);
+    }
+    const target = binding?.physicalId === current.physicalId && binding.runtime && !this.aborted.has(binding.bindingId)
+      ? binding
+      : captured;
+    const execution = context.execution && (!turnId || (context.execution.turnId === turnId && context.execution.dispatchAttempt === dispatchAttempt))
+      ? context.execution
+      : undefined;
+    return this.snapshot(target, execution);
   }
   /** A physical exit must survive a pending rebind being refused. Its
    * unassigned reservation can be abandoned (and deferred events discarded),

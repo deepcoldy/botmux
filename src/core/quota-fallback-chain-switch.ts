@@ -22,9 +22,10 @@ import type { ChildProcess } from 'node:child_process';
 import type { CliId } from '../adapters/cli/types.js';
 import type { CliTurnPayload, LarkAttachment, Session, SessionCliLaunchSnapshotV1, TrustedCaller } from '../types.js';
 import type { DaemonSession } from './types.js';
+import { advancePendingStreamingCardTurn } from './streaming-card-post-slot.js';
 import { getBot } from '../bot-registry.js';
 import * as sessionStore from '../services/session-store.js';
-import { resolveSessionTranscriptPath } from '../services/transcript-resolver.js';
+import { resolveSessionTranscriptPath, type TranscriptKind } from '../services/transcript-resolver.js';
 import { cancelOrdinaryTurnRecoveryForUserInput } from '../services/ordinary-turn-recovery.js';
 import type { QuotaFallbackKind } from '../services/quota-fallback.js';
 import {
@@ -40,6 +41,7 @@ import { cliSelectionSnapshot } from './cli-selection-snapshot.js';
 import { failedTurnCaller, recoverFailedTurn } from './failed-turn-recovery.js';
 import { isRemoteBackendSession } from './persistent-backend.js';
 import { sessionPromptInjection, supportsZeroPromptInjectionForBot } from './prompt-injection.js';
+import { plannedOpeningBackendType } from './opening-backend.js';
 import { noteReplyCardTurnStarted } from './reply-card-turn-start.js';
 import { pickTurnReplyTarget } from './reply-target.js';
 import { hasProtectedSessionMutationOwnership } from './session-mutation-guard.js';
@@ -151,16 +153,24 @@ function planSwitch(ds: DaemonSession, trigger: QuotaFallbackChainTrigger): Plan
   };
 }
 
+/** Usage resolvers also cover metadata stores that contain no conversation.
+ *  Keep handoff on an allowlist so a future usage-only kind degrades to topic
+ *  history instead of being presented to the next agent as a raw transcript. */
+const CONVERSATION_TRANSCRIPT_KINDS: ReadonlySet<TranscriptKind> = new Set([
+  'claude', 'codex', 'coco', 'cursor', 'traex', 'pi', 'grok', 'kimi', 'antigravity',
+]);
+
 function previousTranscriptPath(ds: DaemonSession, cliId: CliId): string | undefined {
   try {
-    return resolveSessionTranscriptPath({
+    const resolved = resolveSessionTranscriptPath({
       cliId,
       sessionId: ds.session.sessionId,
       cliSessionId: ds.session.cliSessionId,
       cwd: ds.workingDir ?? ds.session.workingDir,
       larkAppId: ds.larkAppId,
       fresh: true,
-    })?.path;
+    });
+    return resolved && CONVERSATION_TRANSCRIPT_KINDS.has(resolved.kind) ? resolved.path : undefined;
   } catch {
     return undefined;
   }
@@ -207,6 +217,7 @@ function buildInput(ds: DaemonSession, plan: PlannedSwitch, prompt: string, turn
       promptInjection: sessionPromptInjection(ds),
       larkToolResume: false,
       turnId,
+      sessionBackendType: plannedOpeningBackendType(ds, plan.next.cliId, bot.config),
     },
   );
 }
@@ -352,6 +363,9 @@ async function runSwitch(ds: DaemonSession, trigger: QuotaFallbackChainTrigger, 
         delete ds.session.lastFailedTurn;
       }
       sessionStore.updateSession(ds.session);
+      if (plan.freshCli && plan.next.cliId === 'claude-code') {
+        try { (await import('./worker-pool.js')).ensureCliEnv?.('claude-code', snapshot?.cliPathOverride ?? undefined); } catch { /* best-effort */ }
+      }
       const built = buildInput(ds, plan, prompt, turnId, snapshot, recoveredCaller, locale);
       let rejected = false;
       const accepted = forkWorker(ds, built, {
@@ -378,7 +392,7 @@ async function runSwitch(ds: DaemonSession, trigger: QuotaFallbackChainTrigger, 
     try {
       rememberLastCliInput(ds, userPrompt, input, turnId);
       noteReplyCardTurnStarted(ds, turnId);
-      ds.streamCardPending = true;
+      advancePendingStreamingCardTurn(ds);
       persistStreamCardState(ds);
       sessionStore.updateSession(ds.session);
     } catch (error) {

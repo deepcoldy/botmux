@@ -5,6 +5,7 @@ import {
   STRUCTURED_TASK_START_CORROBORATION_GRACE_MS,
   STRUCTURED_UNCONFIRMED_ATTRIBUTION_GRACE_MS,
   STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS,
+  preStartAttributionLeaseRemainingMs,
   selectStaleRestoredJournalTurns,
 } from '../src/services/codex-bridge-queue.js';
 import { buildBridgeSendMarkerContent, shouldSuppressBridgeEmit, type BridgeSendMarker } from '../src/services/bridge-fallback-gate.js';
@@ -1159,6 +1160,60 @@ describe('CodexBridgeQueue', () => {
     expect(q.pruneExpiredPreStartHeads().map(turn => turn.turnId)).toEqual(['queued-bare']);
   });
 
+  it('re-anchors busy-refresh caps and multi-follow-up leases when a >120s predecessor finishes', () => {
+    let now = 0;
+    const q = new CodexBridgeQueue(() => now);
+
+    // Predecessor turn 1 starts at t=0 and runs for 180s (exceeding the 120s cap).
+    q.mark('turn-1', 'long predecessor task', 0);
+    q.ingest([userEv('long predecessor task', 'u-turn-1', 10)]);
+
+    // Two type-ahead follow-ups arrive at t=10s and t=40s while turn 1 is busy.
+    now = 10_000;
+    q.mark('followup-1', 'first queued follow-up', now);
+    q.beginSubmitVerification('followup-1', now);
+    q.finishSubmitVerification('followup-1', now + 500);
+
+    now = 40_000;
+    q.mark('followup-2', 'second queued follow-up', now);
+    q.beginSubmitVerification('followup-2', now);
+    q.finishSubmitVerification('followup-2', now + 500);
+
+    // Turn 1 completes at t=180s. Both follow-ups waited >120s behind turn 1,
+    // so hand-off must refresh BOTH leases and re-anchor maxSinceMarkMs to 180s.
+    now = 180_000;
+    q.ingest([asstEv('turn 1 answer', 'a-turn-1', now)]);
+    expect(q.drainEmittable().map(t => t.turnId)).toEqual(['turn-1']);
+
+    // Cursor auto-dequeues followup-1, thinking 45s before flushing its user line.
+    for (now = 181_000; now <= 225_000; now += 1_000) {
+      expect(q.refreshUnstartedHeadAttributionLease(now, 120_000)).toBe(2);
+      expect(q.pruneExpiredPreStartHeads(now)).toEqual([]);
+    }
+
+    // followup-1 user line flushes at 225.5s and completes at 310s.
+    now = 225_500;
+    q.ingest([userEv('first queued follow-up', 'u-f1', now)]);
+    now = 310_000;
+    q.ingest([asstEv('followup 1 answer', 'a-f1', now)]);
+    expect(q.drainEmittable().map(t => t.turnId)).toEqual(['followup-1']);
+
+    // followup-2 now gets its own fresh 120s window anchored at 310s.
+    for (now = 311_000; now <= 345_000; now += 1_000) {
+      expect(q.refreshUnstartedHeadAttributionLease(now, 120_000)).toBe(1);
+      expect(q.pruneExpiredPreStartHeads(now)).toEqual([]);
+    }
+
+    // Hard cap still holds from the hand-off edge if a head never starts.
+    expect(q.refreshUnstartedHeadAttributionLease(310_000 + 120_001, 120_000)).toBe(0);
+
+    now = 345_500;
+    q.ingest([userEv('second queued follow-up', 'u-f2', now)]);
+    now = 360_000;
+    q.ingest([asstEv('followup 2 answer', 'a-f2', now)]);
+    expect(q.drainEmittable().map(t => t.turnId)).toEqual(['followup-2']);
+  });
+
   it('keeps status queries pure when pruning would replay a complete buffered successor', () => {
     let now = 19_000;
     const q = new CodexBridgeQueue(() => now);
@@ -2230,5 +2285,43 @@ describe('selectStaleRestoredJournalTurns — cold-resume stale-turn retirement'
     ['new-generation mark without journal provenance', { started: true, restoredFromJournal: undefined }, 'retained'],
   ] as const)('keeps a %s', (_label, overrides) => {
     expect(selectStaleRestoredJournalTurns([turn(overrides)])).toEqual([]);
+  });
+});
+
+describe('preStartAttributionLeaseRemainingMs', () => {
+  const pending = { turnId: 't', started: false } as any;
+  const now = 10_000;
+
+  it('returns the remaining confirmed-submit attribution window', () => {
+    const turn = { ...pending, submitConfirmedAtMs: now - 3_000 };
+    expect(preStartAttributionLeaseRemainingMs(turn, now))
+      .toBe(STRUCTURED_SUBMIT_START_GRACE_MS - 3_000);
+  });
+
+  it('returns the remaining unconfirmed attribution window', () => {
+    const turn = { ...pending, unconfirmedAttributionStartedAtMs: now - 1_000 };
+    expect(preStartAttributionLeaseRemainingMs(turn, now))
+      .toBe(STRUCTURED_UNCONFIRMED_ATTRIBUTION_GRACE_MS - 1_000);
+  });
+
+  it('returns undefined after the lease expired', () => {
+    const turn = { ...pending, unconfirmedAttributionStartedAtMs: now - STRUCTURED_UNCONFIRMED_ATTRIBUTION_GRACE_MS - 1_000 };
+    expect(preStartAttributionLeaseRemainingMs(turn, now)).toBeUndefined();
+  });
+
+  it('takes the later of the verification and attribution windows', () => {
+    const turn = {
+      ...pending,
+      submitVerificationStartedAtMs: now - 1_000,
+      submitConfirmedAtMs: now,
+    };
+    expect(preStartAttributionLeaseRemainingMs(turn, now))
+      .toBe(STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS - 1_000);
+  });
+
+  it('does not report a lease for started, terminal or passed turns', () => {
+    expect(preStartAttributionLeaseRemainingMs({ ...pending, started: true, submitConfirmedAtMs: now }, now)).toBeUndefined();
+    expect(preStartAttributionLeaseRemainingMs({ ...pending, finalText: 'done', submitConfirmedAtMs: now }, now)).toBeUndefined();
+    expect(preStartAttributionLeaseRemainingMs({ ...pending, passedBySuccessor: true, submitConfirmedAtMs: now }, now)).toBeUndefined();
   });
 });
