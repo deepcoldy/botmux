@@ -245,6 +245,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     replyCardMode: j?.replyCardMode === 'unified' || j?.replyCardMode === 'final-only' ? 'unified' : 'legacy',
     hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(j?.hiddenStreamingCardButtons) ?? [],
     streamingCardFoldedLayout: resolveStreamingCardFoldedLayout(j ?? {}),
+    streamingCardAutoTitle: j?.streamingCardAutoTitle === true,
     pinStreamingCard: j?.pinStreamingCard === true,
     silentTurnReactions: j?.silentTurnReactions === true,
     codexAppCleanInput: j?.codexAppCleanInput === true,
@@ -398,6 +399,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
   autoAvoidApproval: boolean | undefined;
   autoApprovePermissionRequests: boolean | undefined;
   streamingCardFoldedLayout: boolean | undefined;
+  streamingCardAutoTitle: boolean | undefined;
   foldBackgroundUpdates: boolean | undefined;
   askOptionLayout: any;
   trustSameOwnerBots: boolean | undefined;
@@ -418,6 +420,8 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
       ? rawEntry.autoApprovePermissionRequests : undefined,
     streamingCardFoldedLayout: typeof rawEntry?.streamingCardFoldedLayout === 'boolean'
       ? rawEntry.streamingCardFoldedLayout : undefined,
+    streamingCardAutoTitle: typeof rawEntry?.streamingCardAutoTitle === 'boolean'
+      ? rawEntry.streamingCardAutoTitle : undefined,
     foldBackgroundUpdates: typeof rawEntry?.foldBackgroundUpdates === 'boolean'
       ? rawEntry.foldBackgroundUpdates : undefined,
     askOptionLayout: rawEntry?.askOptionLayout,

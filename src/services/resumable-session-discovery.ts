@@ -333,7 +333,7 @@ async function collectRecentJsonl(
  *  turn larger than the window may briefly miss them and fall back to the
  *  first prompt. Skip the first line only when the byte boundary cuts
  *  through it. */
-async function findLatestClaudeTitles(path: string): Promise<{ customTitle: string; aiTitle: string }> {
+export async function findLatestClaudeTitles(path: string): Promise<{ customTitle: string; aiTitle: string }> {
   const latest = { customTitle: '', aiTitle: '' };
   let stat;
   try {

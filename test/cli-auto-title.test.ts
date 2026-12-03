@@ -1,0 +1,313 @@
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  applyCliAutoTitleToSession,
+  cliSupportsLiveAutoTitlePolling,
+  createCliAutoTitlePoller,
+  normalizeCliAutoTitle,
+  pickClaudeAutoTitle,
+  readLiveCliAutoTitle,
+  resolveStreamingCardTitle,
+} from '../src/core/cli-auto-title.js';
+import { openDatabaseSyncNow } from '../src/services/sqlite-compat.js';
+
+const tempDirs: string[] = [];
+
+function makeTempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'botmux-cli-auto-title-'));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe('resolveStreamingCardTitle', () => {
+  it('keeps legacy currentTurnTitle priority when streamingCardAutoTitle is off', () => {
+    expect(resolveStreamingCardTitle(
+      {
+        title: '手动重命名',
+        titleSource: 'user',
+        nativeSessionTitleUserDefined: true,
+        cliAutoTitle: 'AI 自动总结标题',
+      },
+      '@bot 用户本轮输入原文',
+      'Claude',
+      { autoTitle: false },
+    )).toBe('@bot 用户本轮输入原文');
+
+    expect(resolveStreamingCardTitle(
+      { title: '首轮标题', cliAutoTitle: 'AI 自动总结标题' },
+      undefined,
+      'Claude',
+    )).toBe('首轮标题');
+  });
+
+  it('prefers manual title > cliAutoTitle > cli canonical title > currentTurnTitle when autoTitle is on', () => {
+    // 1. Manual rename beats cliAutoTitle and currentTurnTitle
+    expect(resolveStreamingCardTitle(
+      {
+        title: '排障｜支付链路超时',
+        titleSource: 'user',
+        nativeSessionTitleUserDefined: true,
+        cliAutoTitle: '支付超时分析',
+      },
+      '@bot 继续排查日志',
+      'Claude',
+      { autoTitle: true },
+    )).toBe('排障｜支付链路超时');
+
+    // Dashboard / agent rename also counts as manual
+    expect(resolveStreamingCardTitle(
+      {
+        title: '开发｜权限白名单',
+        titleSource: 'agent',
+        cliAutoTitle: '权限白名单实现',
+      },
+      '@bot 跑下单测',
+      'Antigravity',
+      { autoTitle: true },
+    )).toBe('开发｜权限白名单');
+
+    // 2. CLI auto-summarized title beats currentTurnTitle and non-manual session.title
+    expect(resolveStreamingCardTitle(
+      {
+        title: '首轮原始输入',
+        cliAutoTitle: '[BotMux·Lark] Botmux 自动总结标题',
+      },
+      '@可可5 活动页和banner用到的key都全量了就可以勾掉checkl',
+      'Antigravity',
+      { autoTitle: true },
+    )).toBe('Botmux 自动总结标题');
+
+    // 3. CLI-sourced canonical title works when cliAutoTitle is absent
+    expect(resolveStreamingCardTitle(
+      {
+        title: '[BotMux·Lark] 清理过期定时任务',
+        titleSource: 'cli',
+      },
+      '@bot 帮我看下任务状态',
+      'Codex',
+      { autoTitle: true },
+    )).toBe('清理过期定时任务');
+
+    // 4. Falls back to currentTurnTitle / session.title / cliName until AI title arrives
+    expect(resolveStreamingCardTitle(
+      { title: '首轮标题' },
+      '@bot 第一条消息',
+      'Claude',
+      { autoTitle: true },
+    )).toBe('@bot 第一条消息');
+
+    expect(resolveStreamingCardTitle(
+      { title: '' },
+      undefined,
+      'Claude',
+      { autoTitle: true },
+    )).toBe('Claude');
+  });
+});
+
+describe('applyCliAutoTitleToSession & pickClaudeAutoTitle', () => {
+  it('records initial title and follows subsequent updates while respecting manual renames', () => {
+    const session: { cliAutoTitle?: string; titleSource?: 'initial' | 'user' | 'agent' | 'cli' | 'dashboard' | 'system'; nativeSessionTitleUserDefined?: boolean } = {};
+
+    expect(applyCliAutoTitleToSession(session, '[BotMux·Lark] 初步排查')).toEqual({
+      changed: true,
+      title: '初步排查',
+    });
+    expect(session.cliAutoTitle).toBe('初步排查');
+
+    // Same title is a no-op
+    expect(applyCliAutoTitleToSession(session, '初步排查')).toEqual({ changed: false });
+
+    // Follow-update replaces with newer summary
+    expect(applyCliAutoTitleToSession(session, '修复并发锁并补充单测')).toEqual({
+      changed: true,
+      title: '修复并发锁并补充单测',
+    });
+    expect(session.cliAutoTitle).toBe('修复并发锁并补充单测');
+
+    // Manual rename freezes automatic updates
+    session.titleSource = 'user';
+    session.nativeSessionTitleUserDefined = true;
+    expect(applyCliAutoTitleToSession(session, '迟到的自动摘要')).toEqual({ changed: false });
+    expect(session.cliAutoTitle).toBe('修复并发锁并补充单测');
+  });
+
+  it('prefers non-synthetic customTitle over aiTitle in Claude transcripts', () => {
+    expect(pickClaudeAutoTitle({ customTitle: '手动改名', aiTitle: '自动标题' })).toBe('手动改名');
+    expect(pickClaudeAutoTitle({ customTitle: '[BotMux·Lark] 原始用户输入', aiTitle: '自动总结标题' })).toBe('自动总结标题');
+    expect(pickClaudeAutoTitle({ customTitle: '', aiTitle: 'EOY 营收赛性能排查' })).toBe('EOY 营收赛性能排查');
+    expect(pickClaudeAutoTitle({})).toBeUndefined();
+    expect(normalizeCliAutoTitle('  [BotMux·Lark]   ')).toBeUndefined();
+  });
+});
+
+describe('readLiveCliAutoTitle', () => {
+  it('reads and follows Antigravity conversation_summaries.db title updates', async () => {
+    const dir = makeTempDir();
+    const dbPath = join(dir, 'conversation_summaries.db');
+    const db = openDatabaseSyncNow(dbPath)!;
+    const convId = '2bcc3d42-34ce-4627-a407-6f050978e0bf';
+    db.exec('CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT "")');
+    db.prepare('INSERT INTO conversation_summaries (conversation_id, title) VALUES (?, ?)').run(convId, 'Botmux 自动总结标题');
+
+    try {
+      expect(cliSupportsLiveAutoTitlePolling('antigravity')).toBe(true);
+      expect(await readLiveCliAutoTitle({
+        cliId: 'antigravity',
+        sessionId: 'sess-1',
+        cliSessionId: convId,
+        antigravityDbPath: dbPath,
+      })).toBe('Botmux 自动总结标题');
+
+      // Follow-update when agy revises the conversation summary
+      db.prepare('UPDATE conversation_summaries SET title = ? WHERE conversation_id = ?').run('Botmux 卡片自动标题 PR', convId);
+      expect(await readLiveCliAutoTitle({
+        cliId: 'antigravity',
+        sessionId: 'sess-1',
+        cliSessionId: convId,
+        antigravityDbPath: dbPath,
+      })).toBe('Botmux 卡片自动标题 PR');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('reads and follows Claude Code JSONL ai-title and custom-title updates', async () => {
+    const dir = makeTempDir();
+    const transcriptPath = join(dir, 'session.jsonl');
+    writeFileSync(transcriptPath, [
+      JSON.stringify({ type: 'user', message: { role: 'user', content: '帮我查一下登录接口超时' } }),
+      JSON.stringify({ type: 'ai-title', aiTitle: '登录接口超时排查', sessionId: 'sess-claude' }),
+    ].join('\n') + '\n');
+
+    expect(cliSupportsLiveAutoTitlePolling('claude-code')).toBe(true);
+    expect(cliSupportsLiveAutoTitlePolling('codex')).toBe(false);
+
+    expect(await readLiveCliAutoTitle({
+      cliId: 'claude-code',
+      sessionId: 'sess-claude',
+      claudeTranscriptPath: transcriptPath,
+    })).toBe('登录接口超时排查');
+
+    // Follow-update when Claude appends a revised ai-title on a later turn
+    appendFileSync(transcriptPath, JSON.stringify({
+      type: 'ai-title',
+      aiTitle: '修复登录接口超时与重试逻辑',
+      sessionId: 'sess-claude',
+    }) + '\n');
+    expect(await readLiveCliAutoTitle({
+      cliId: 'claude-code',
+      sessionId: 'sess-claude',
+      claudeTranscriptPath: transcriptPath,
+    })).toBe('修复登录接口超时与重试逻辑');
+
+    // Explicit in-CLI /rename custom-title overrides ai-title
+    appendFileSync(transcriptPath, JSON.stringify({
+      type: 'custom-title',
+      customTitle: '登录超时修复最终版',
+      sessionId: 'sess-claude',
+    }) + '\n');
+    expect(await readLiveCliAutoTitle({
+      cliId: 'claude-code',
+      sessionId: 'sess-claude',
+      claudeTranscriptPath: transcriptPath,
+    })).toBe('登录超时修复最终版');
+  });
+});
+
+describe('createCliAutoTitlePoller', () => {
+  it('polls with bounded backoff for initial title and follows subsequent turn updates', async () => {
+    const scheduled: Array<{ id: number; fn: () => void; ms: number; cleared: boolean }> = [];
+    let nextId = 1;
+    let eligible = true;
+    let currentTitle: string | undefined;
+    let latestCliTitle: string | undefined;
+    const observed: string[] = [];
+
+    const poller = createCliAutoTitlePoller({
+      isEligible: () => eligible,
+      getCurrentTitle: () => currentTitle,
+      readTitle: async () => latestCliTitle,
+      onTitleChanged: (title) => {
+        currentTitle = title;
+        observed.push(title);
+      },
+      retryDelaysMs: [100, 200],
+      setTimer: (fn, ms) => {
+        const entry = { id: nextId++, fn, ms, cleared: false };
+        scheduled.push(entry);
+        return entry as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimer: (t) => {
+        (t as unknown as { cleared: boolean }).cleared = true;
+      },
+    });
+
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+    };
+
+    // Turn 1: title not yet generated on immediate read; arrives on first retry
+    poller.trigger();
+    await flushMicrotasks();
+    expect(observed).toEqual([]);
+    expect(scheduled).toHaveLength(1);
+    expect(scheduled[0].ms).toBe(100);
+
+    latestCliTitle = '首轮自动摘要';
+    scheduled[0].fn();
+    await flushMicrotasks();
+    expect(observed).toEqual(['首轮自动摘要']);
+    expect(scheduled).toHaveLength(1); // stopped polling once observed
+
+    // Turn 2: follow-update baselines on '首轮自动摘要', waits until CLI changes it
+    poller.trigger();
+    await flushMicrotasks();
+    expect(observed).toEqual(['首轮自动摘要']);
+    expect(scheduled).toHaveLength(2);
+    expect(scheduled[1].ms).toBe(100);
+
+    latestCliTitle = '二轮更新后的摘要';
+    scheduled[1].fn();
+    await flushMicrotasks();
+    expect(observed).toEqual(['首轮自动摘要', '二轮更新后的摘要']);
+
+    // Turn 3: re-trigger cancels earlier pending timer; dispose prevents late callback
+    poller.trigger();
+    await flushMicrotasks();
+    expect(scheduled).toHaveLength(3);
+    const pendingBeforeRetrigger = scheduled[2];
+    poller.trigger();
+    expect(pendingBeforeRetrigger.cleared).toBe(true);
+    await flushMicrotasks();
+
+    poller.dispose();
+    latestCliTitle = '销毁后不应触发';
+    for (const entry of scheduled) {
+      if (!entry.cleared) entry.fn();
+    }
+    await flushMicrotasks();
+    expect(observed).toEqual(['首轮自动摘要', '二轮更新后的摘要']);
+
+    // Ineligible poller does not schedule
+    eligible = false;
+    const onChanged = vi.fn();
+    const skipped = createCliAutoTitlePoller({
+      isEligible: () => false,
+      getCurrentTitle: () => undefined,
+      readTitle: async () => 'ignored',
+      onTitleChanged: onChanged,
+    });
+    skipped.trigger();
+    await flushMicrotasks();
+    expect(onChanged).not.toHaveBeenCalled();
+  });
+});
