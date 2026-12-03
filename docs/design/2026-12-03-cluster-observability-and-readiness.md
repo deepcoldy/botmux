@@ -41,5 +41,5 @@
 
 ## 兼容边界与隔离
 
-- 与进行中的副本池 GC（#4316）、副本池 CLI/UI（#4317）及 1C 转发轨道完全文件隔离：不修改 `durable-replica-pool.ts`、`durable-replica-pool-runtime.ts`、`replica-pool-api.ts` 或任何 1C 预留模块。
+- 与进行中的副本池 GC（#4316）、副本池 CLI/UI（#4317）等在途副本协调改动文件隔离：本 PR 不修改 `durable-replica-pool.ts`、`durable-replica-pool-runtime.ts`、`replica-pool-api.ts`，只调用这些模块已导出的只读聚合与信封解析合同。
 - 所有新增服务与 API 测试均兼容 Vitest 与 Bun 双引擎，不依赖 `vi.mock`。
