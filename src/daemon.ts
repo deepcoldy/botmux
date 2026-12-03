@@ -29207,6 +29207,9 @@ function durablePrimaryWorkerAdmission(
     resolveFinal();
   };
   const options: ForkWorkerOptions = {
+    ...(process.env.BOTMUX_CLAUDE_COLD_START_DIAGNOSTICS === '1' && ctx.durablePrimaryDispatch
+      ? { claudeColdStartPrimary: { turnId: defaultTurnId, dispatchAttempt: ctx.durablePrimaryDispatch.attempt } }
+      : {}),
     onAdmission(admission) {
       if (admission === 'deferred') {
         // The first deferred signal schedules marginal reclaim before the

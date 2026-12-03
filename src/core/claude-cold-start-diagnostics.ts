@@ -1,0 +1,127 @@
+import { createHash } from 'node:crypto';
+import type { WorkerAdmissionDecision } from './worker-budget.js';
+
+export type ColdStartPromptReady = {
+  cliSpawnGeneration: number;
+  evidence: 'screen' | 'external' | 'program-status' | 'unspecified';
+};
+
+type ProcessAttestation = {
+  backendType: string;
+  cliSpawnGeneration?: number;
+  cliPid?: number;
+  cliProcStart?: string;
+  statuslineReattach?: boolean;
+};
+
+type ColdStartFork = {
+  sessionId: string;
+  turnId: string;
+  dispatchAttempt: number;
+  worker: { pid?: number };
+  workerGeneration: number;
+  admissionStartedAt: number;
+  admittedAt: number;
+  decision: WorkerAdmissionDecision;
+  afterMarginalRetry: boolean;
+};
+
+type ColdStartObservation = {
+  stage: 'forked' | 'prompt-ready' | 'worker-exit';
+  sessionId: string;
+  turnHash: string;
+  dispatchAttempt: number;
+  daemonPid: number;
+  workerPid: number;
+  workerGeneration: number;
+  admissionCheckMs: number;
+  admissionToForkMs: number;
+  availableMemoryBytes?: number;
+  availableMemorySource: WorkerAdmissionDecision['pressure']['availableMemorySource'];
+  memoryFullAvg10?: number;
+  reserveBytes: number;
+  memoryAdmissionEnabled: boolean;
+  memoryProbeWarnings: number;
+  afterMarginalRetry: boolean;
+  forkToPromptReadyMs?: number;
+  cliSpawnGeneration?: number;
+  attestedPid?: number;
+  attestedStart?: string;
+  readinessEvidence?: ColdStartPromptReady['evidence'];
+};
+
+const elapsed = (start: number, end: number): number => Math.round((end - start) * 100) / 100;
+
+export function observeClaudeColdStart(
+  fork: ColdStartFork,
+  log: (observation: ColdStartObservation) => void,
+  readProcessBirth: (pid: number) => string | undefined,
+  now = () => performance.now(),
+) {
+  const { worker, workerGeneration, admittedAt, decision } = fork;
+  const workerPid = worker.pid;
+  if (!workerPid || !decision.allowed || !/^[a-zA-Z0-9_-]{1,128}$/.test(fork.sessionId)) return;
+  const forkedAt = now();
+  const record = {
+    sessionId: fork.sessionId,
+    turnHash: createHash('sha256').update(fork.turnId).digest('hex'),
+    dispatchAttempt: fork.dispatchAttempt,
+    daemonPid: process.pid,
+    workerPid,
+    workerGeneration,
+    admissionCheckMs: elapsed(fork.admissionStartedAt, admittedAt),
+    admissionToForkMs: elapsed(admittedAt, forkedAt),
+    availableMemoryBytes: decision.pressure.availableMemoryBytes,
+    availableMemorySource: decision.pressure.availableMemorySource,
+    memoryFullAvg10: decision.pressure.memoryFullAvg10,
+    reserveBytes: decision.policy.minAvailableMemoryBytes,
+    memoryAdmissionEnabled: decision.policy.memoryAdmissionEnabled,
+    memoryProbeWarnings: decision.pressure.warnings.length,
+    afterMarginalRetry: fork.afterMarginalRetry,
+  };
+  let attestation: ProcessAttestation | undefined;
+  let ready: { value: ColdStartPromptReady; at: number } | undefined;
+  let finished = false;
+  const emit = (observation: ColdStartObservation): void => {
+    try { log(observation); } catch { /* Diagnostic delivery has no admission authority. */ }
+  };
+  const owns = (candidate: ColdStartFork['worker'], generation: number): boolean =>
+    !finished && worker === candidate && workerGeneration === generation && worker.pid === workerPid;
+  const publishReady = (): void => {
+    if (!ready || !attestation || attestation.cliPid === undefined || !attestation.cliProcStart) return;
+    const { cliPid, cliProcStart } = attestation;
+    finished = true;
+    try {
+      if (readProcessBirth(cliPid) !== cliProcStart) return;
+    } catch { return; }
+    emit({ ...record, stage: 'prompt-ready', forkToPromptReadyMs: elapsed(forkedAt, ready.at),
+      cliSpawnGeneration: ready.value.cliSpawnGeneration, attestedPid: cliPid, attestedStart: cliProcStart,
+      readinessEvidence: ready.value.evidence });
+  };
+  emit({ ...record, stage: 'forked' });
+  return {
+    pending: () => !finished,
+    process(candidate: ColdStartFork['worker'], generation: number, value: ProcessAttestation): void {
+      if (!owns(candidate, generation)) return;
+      if (value.backendType !== 'tmux' || value.statuslineReattach || (value.cliSpawnGeneration ?? 0) > 1) {
+        finished = true;
+        return;
+      }
+      if (value.cliSpawnGeneration !== 1 || value.cliPid === undefined || !Number.isSafeInteger(value.cliPid)
+        || value.cliPid <= 1 || !value.cliProcStart || !/^\d{1,20}$/.test(value.cliProcStart)) return;
+      attestation = value;
+      publishReady();
+    },
+    prompt(candidate: ColdStartFork['worker'], generation: number, value: ColdStartPromptReady): void {
+      if (!owns(candidate, generation) || ready || value.cliSpawnGeneration !== 1
+        || !['screen', 'external', 'program-status', 'unspecified'].includes(value.evidence)) return;
+      ready = { value, at: now() };
+      publishReady();
+    },
+    exit(candidate: ColdStartFork['worker'], generation: number): void {
+      if (!owns(candidate, generation)) return;
+      finished = true;
+      emit({ ...record, stage: 'worker-exit' });
+    },
+  };
+}

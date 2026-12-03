@@ -1069,11 +1069,17 @@ describe('ordinary ingress terminal failure → actionable notice', () => {
     const ctx = makeCtx(anchor, 'om_primary_marginal_turn');
     const queuePostAdmissionOutput = vi.fn();
     ctx.queuePostAdmissionOutput = queuePostAdmissionOutput;
+    ctx.durablePrimaryDispatch = { attempt: 3, signal: new AbortController().signal };
+    const originalDiagnostics = process.env.BOTMUX_CLAUDE_COLD_START_DIAGNOSTICS;
+    vi.stubEnv('BOTMUX_CLAUDE_COLD_START_DIAGNOSTICS', undefined);
+    expect(__testOnly_durablePrimaryWorkerAdmission(ctx, ds, 'om_primary_marginal_turn')!.options.claudeColdStartPrimary).toBeUndefined();
+    vi.stubEnv('BOTMUX_CLAUDE_COLD_START_DIAGNOSTICS', '1');
     const gate = __testOnly_durablePrimaryWorkerAdmission(
       ctx,
       ds,
       'om_primary_marginal_turn',
     )!;
+    vi.stubEnv('BOTMUX_CLAUDE_COLD_START_DIAGNOSTICS', originalDiagnostics);
     const trustedCaller = {
       requestLarkAppId: APP,
       requestUserOpenId: OWNER,
@@ -1087,6 +1093,7 @@ describe('ordinary ingress terminal failure → actionable notice', () => {
     });
 
     expect(forkReservedInitialSession(ds, [], trustedCaller, gate.options)).toBe(true);
+    expect(forkOptions.claudeColdStartPrimary).toEqual({ turnId: 'om_primary_marginal_turn', dispatchAttempt: 3 });
     gate.markForkReturned();
     let settled = false;
     const waiting = gate.waitIfMarginal().then(() => { settled = true; });
