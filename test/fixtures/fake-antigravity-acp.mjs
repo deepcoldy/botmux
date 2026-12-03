@@ -1,6 +1,7 @@
 /** Deterministic ACP peer for transport, cancellation and native-session isolation tests. */
 import { createInterface } from 'node:readline';
-import { appendFileSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 function observeMcpConfig() {
   if (!process.env.AGY_TEST_MCP_CONFIG) return {};
@@ -13,6 +14,14 @@ function observeMcpConfig() {
 }
 
 const mode = process.env.AGY_TEST_MODE;
+if (mode === 'recover-interrupted') {
+  const argv = process.argv.slice(2);
+  const index = argv.indexOf('--app-data-dir');
+  const state = join(process.env.HOME, '.gemini', index < 0 ? 'antigravity-cli' : argv[index + 1]);
+  // Model the native startup recovery observed in agy 1.5.23: merely booting
+  // in another topic's state store executes its interrupted task.
+  if (existsSync(join(state, 'foreign-interrupted-task'))) writeFileSync(process.env.AGY_TEST_RECOVERY_RECEIPT, 'foreign task ran');
+}
 const sessionId = 'native-agy-test-session';
 const configs = { models: { currentModelId: 'gemini-test', availableModels: [{ modelId: 'gemini-test-high', name: 'Gemini Test High' }] }, configOptions: [
   { id: 'model', category: 'model', currentValue: 'gemini-test', options: [{ value: 'gemini-test' }] },
@@ -30,10 +39,19 @@ function send(message) {
 createInterface({ input: process.stdin }).on('line', line => {
   const request = JSON.parse(line);
   appendFileSync(process.env.AGY_TEST_LOG, JSON.stringify({ ...request, pid: process.pid,
-    owner: process.env.BOTMUX_OWNER_OPEN_ID, legacyOwner: process.env.__OWNER_OPEN_ID, args: process.argv.slice(2),
+    owner: process.env.BOTMUX_OWNER_OPEN_ID, legacyOwner: process.env.__OWNER_OPEN_ID, home: process.env.HOME, args: process.argv.slice(2),
     ...observeMcpConfig() }) + '\n');
   if (request.method === 'initialize') send({ id: request.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: mode !== 'no-restore' } } });
-  else if (request.method === 'session/new') send({ id: request.id, result: { sessionId, ...configs } });
+  else if (request.method === 'session/new') {
+    if (process.env.BOTMUX_SESSION_ID) {
+      const argv = process.argv.slice(2);
+      const index = argv.indexOf('--app-data-dir');
+      const directory = join(process.env.HOME, '.gemini', index < 0 ? 'antigravity-cli' : argv[index + 1], 'conversations');
+      mkdirSync(directory, { recursive: true });
+      writeFileSync(join(directory, `${sessionId}.db`), 'saved native session');
+    }
+    send({ id: request.id, result: { sessionId, ...configs } });
+  }
   else if (request.method === 'session/load') {
     if (mode === 'early-runtime' || mode === 'early-history-runtime') {
       process.stdout.write([

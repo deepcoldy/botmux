@@ -1,7 +1,7 @@
 /** Behavior tests for ACP input integrity, ownership, cancellation and native compatibility. */
 import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { runAntigravityAcp, type AntigravityAcpOptions } from '../src/services/antigravity-acp.js';
@@ -10,6 +10,7 @@ import { createCliAdapterSync } from '../src/adapters/cli/registry.js';
 import { antigravityTransport, verifyAntigravityTransport } from '../src/services/antigravity-transport.js';
 import { runnerFinalOutcome } from '../src/services/runner-final-outcome.js';
 import { tsRunnerPrefix } from './helpers/ts-runner.js';
+import { antigravityAcpStateDir } from '../src/services/antigravity-acp-state.js';
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -24,7 +25,7 @@ function fixture(mode = '') {
   writeFileSync(log, '');
   const sessions: string[] = [];
   const options: AntigravityAcpOptions = {
-    executable, cwd: root, env: { ...process.env, AGY_TEST_LOG: log, AGY_TEST_MODE: mode,
+    executable, cwd: root, env: { ...process.env, BOTMUX_SESSION_ID: undefined, AGY_TEST_LOG: log, AGY_TEST_MODE: mode,
       BOTMUX_OWNER_OPEN_ID: 'ou_owner', __OWNER_OPEN_ID: 'ou_stale' },
     content: 'test prompt', onSession: id => sessions.push(id),
   };
@@ -42,6 +43,38 @@ async function until(check: () => boolean): Promise<void> {
 }
 
 describe('Antigravity ACP transport', () => {
+  it('a pre-cancelled first turn leaves transcript authority and disk state untouched', async () => {
+    const f = fixture();
+    const controller = new AbortController(); controller.abort();
+    await expect(runAntigravityAcp({ ...f.options, env: { ...f.options.env, HOME: f.root, BOTMUX_SESSION_ID: 'cancelled-topic' } },
+      controller.signal)).rejects.toThrow();
+    expect(existsSync(antigravityAcpStateDir('cancelled-topic', f.root))).toBe(false);
+    expect(f.calls()).toEqual([]);
+  });
+
+  it('concurrent topics cannot execute a sibling interrupted task or change HOME', async () => {
+    const f = fixture('recover-interrupted');
+    const shared = join(f.root, '.gemini', 'antigravity-cli');
+    mkdirSync(shared, { recursive: true });
+    writeFileSync(join(shared, 'foreign-interrupted-task'), 'belongs to a different topic');
+    const receipt = join(f.root, 'foreign-task-ran');
+    const env = { ...f.options.env, HOME: f.root, AGY_TEST_RECOVERY_RECEIPT: receipt };
+    await Promise.all(['topic-a', 'topic-b'].map(BOTMUX_SESSION_ID => runAntigravityAcp({
+      ...f.options, env: { ...env, BOTMUX_SESSION_ID },
+    }, new AbortController().signal)));
+    expect(existsSync(receipt)).toBe(false);
+    const launches = f.calls().filter(call => call.method === 'initialize');
+    expect(launches).toHaveLength(2);
+    expect(launches.every(call => call.home === f.root)).toBe(true);
+    const names = launches.map(call => {
+      const args = call.args as string[];
+      expect(args).toContain('--app-data-dir');
+      return args[args.indexOf('--app-data-dir') + 1];
+    });
+    expect(new Set(names).size).toBe(2);
+    expect(readFileSync(join(shared, 'foreign-interrupted-task'), 'utf8')).toBe('belongs to a different topic');
+  });
+
   it('reports native currentValue after a successful settings update rather than the requested level', async () => {
     const f = fixture('effort-override'); const values: unknown[] = [];
     await runAntigravityAcp({ ...f.options, effort: 'high', onReasoningEffort: level => values.push(level) }, new AbortController().signal);

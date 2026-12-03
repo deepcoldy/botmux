@@ -186,10 +186,12 @@ setInterval(() => {}, 1000);
     const src = readFileSync(resolve('src/services/constrained-invocation/native-process.ts'), 'utf8');
     const match = /const OWNER_GUARD = `([\s\S]*?)`;/.exec(src);
     expect(match).not.toBeNull();
-    const script = match![1]!.replace(/\\\$/g, '$');
+    // Some macOS bash builds ignore imported SHELLOPTS. Enable the options in
+    // the actual parent so this test proves the guard preserves active flags.
+    const script = 'set -eu\n' + match![1]!.replace(/\\\$/g, '$');
 
-    const runBash = async (nativeScript: string): Promise<{ code: number | null; stdout: string; pid: number }> => {
-      const child = spawn('/bin/bash', ['--posix', '-c', script, 'botmux-model-only', '/bin/sh', '-c', nativeScript], {
+    const runBash = async (nativeScript: string, command = ['/bin/sh', '-c', nativeScript]): Promise<{ code: number | null; stdout: string; pid: number }> => {
+      const child = spawn('/bin/bash', ['--posix', '-c', script, 'botmux-model-only', ...command], {
         cwd: '/tmp',
         env: {
           PATH: '/usr/bin:/bin',
@@ -224,7 +226,10 @@ setInterval(() => {}, 1000);
     // Bash exports and rewrites SHELLOPTS when `set` changes shell options. The
     // wrapper must not strip errexit/nounset from the native environment, and a
     // non-zero native wait must still reap the guard before the leader exits.
-    const failed = await runBash('printf "native SHELLOPTS=%s\\n" "$SHELLOPTS"; exit 7');
+    // Inspect the native environment directly: macOS /bin/sh rewrites its own
+    // SHELLOPTS at startup, which would hide what the owner guard exported.
+    const failed = await runBash('', [process.execPath, '-e',
+      'console.log("native SHELLOPTS=" + process.env.SHELLOPTS); process.exit(7)']);
     expect(failed.code).toBe(7);
     expect(failed.stdout).toMatch(/SHELLOPTS=.*errexit/);
     expect(failed.stdout).toMatch(/SHELLOPTS=.*nounset/);
