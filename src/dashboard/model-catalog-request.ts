@@ -99,11 +99,22 @@ export function modelCatalogProbeContext(
     runtimeContext: runtimeApplies
       ? `${botConfig.larkAppId}:${cliId}:${runtimeExecutable ?? 'default'}${configDir ? `:${configDir}` : ''}`
       : undefined,
-    probeEnv: probe?.env,
+    probeEnv: probe?.env ?? (botConfig === undefined ? baseEnv : undefined),
+    // R28：probeSettingsEnv 只承载真实 Botmux --settings overlay（Bot 路径的
+    // botOneShotProbeEnv.settingsEnv）；无 Bot 宿主探测没有 overlay，不能把
+    // baseEnv 同时塞进最高优先级 settingsEnv 层——合并序为 继承 env <
+    // settings.json env < overlay，双重提升会让继承网关反向覆盖 settings.json
+    // 自己的网关（Kimi R27 review 6163919405 阻断）。
     probeSettingsEnv: probe?.settingsEnv,
     fingerprint: probe?.fingerprint,
     configDir,
     // Without a Bot we probe the host default CLI (the pre-bot behaviour).
+    // R27：宿主默认探测必须把调用方 baseEnv 原样作为 probeEnv 带出——读侧
+    // 服务层 settings 快照/替换标志、adapter 探测、网关 override 判断与写侧
+    // readClaudeReplaceCatalogue 共用同一环境；此前这里返回 undefined，
+    // 读侧 catalogRoots 回退 homedir()/.claude 而写侧 helper 默认
+    // process.env，显式 CLAUDE_CONFIG_DIR 下读写两个根、replace 被当成
+    // append（Kimi R26 review 6163696342 阻断 1）。
     // With a Bot, only an exactly matching launch shape may be probed: an
     // unknown wrapper must not borrow the host's native catalogue. A native
     // Claude data root redirected by the worker is not visible to this probe.
