@@ -5,7 +5,7 @@
  * scripts/scratch-sandbox-darwin-probe.mjs.
  */
 import { describe, expect, it } from 'vitest';
-import { buildMacScratchProfile, macLarkKeystoreDenies } from '../src/adapters/backend/scratch-sandbox-darwin.js';
+import { buildMacScratchProfile, macLarkKeystoreDenies, remapMacScratchCliArgs } from '../src/adapters/backend/scratch-sandbox-darwin.js';
 
 const join = (lines: string[]) => lines.join('\n');
 const idx = (p: string, rule: string) => p.indexOf(rule);
@@ -199,5 +199,25 @@ describe('macLarkKeystoreDenies (N1: scratch must seal macOS lark-cli keys)', ()
     const readDeny = idx(p, '(deny file-read* (subpath "/Users/u/Library/Application Support/lark-cli")');
     expect(writeGrant).toBeGreaterThan(0);
     expect(readDeny).toBeGreaterThan(writeGrant);
+  });
+
+  it('remapMacScratchCliArgs remaps --data-dir inside host HOME to the COW clone and leaves external dirs untouched', () => {
+    expect(remapMacScratchCliArgs(
+      ['runner.js', '--data-dir', '/Users/u/.atomcode', '--cwd', '/Users/u/proj'],
+      '/Users/u',
+      '/clone/home',
+    )).toEqual(['runner.js', '--data-dir', '/clone/home/.atomcode', '--cwd', '/Users/u/proj']);
+
+    expect(remapMacScratchCliArgs(
+      ['runner.js', '--data-dir', '/Users/u', '--permission', 'full'],
+      '/Users/u',
+      '/clone/home',
+    )).toEqual(['runner.js', '--data-dir', '/clone/home', '--permission', 'full']);
+
+    expect(remapMacScratchCliArgs(
+      ['runner.js', '--data-dir', '/opt/custom-atomcode'],
+      '/Users/u',
+      '/clone/home',
+    )).toEqual(['runner.js', '--data-dir', '/opt/custom-atomcode']);
   });
 });
