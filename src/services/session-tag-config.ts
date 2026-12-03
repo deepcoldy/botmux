@@ -105,6 +105,10 @@ export interface SessionTagState {
    *  for sessions whose raw `workingDir` is unset (the resolver falls back to the
    *  bot/default directory ladder). Optional for states created before this. */
   workingDir?: string;
+  /** The provider accepted this seq but the final card refresh failed
+   * transiently. The next spawn/restore repaints the existing card; submit is
+   * never replayed. Cleared once a refresh succeeds. */
+  cardSyncPending?: boolean;
   sentAt: string;
 }
 
