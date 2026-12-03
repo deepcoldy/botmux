@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import type { Session } from '../src/types.js';
-import { privateGuidance, type GuidanceIo } from '../src/services/private-guidance.js';
+import { privateGuidance, readGuidanceImage, type GuidanceIo } from '../src/services/private-guidance.js';
 
 it('keeps one private conversation per session when its current reply target changes', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'guidance-'));
@@ -101,4 +101,24 @@ it('keeps both messages when a second guidance arrives before the first answer',
   await vi.waitFor(async () => expect((await call({ op: 'open' })).busy).toBe(false));
   const { turns } = await call({ op: 'open' });
   expect(turns.map(t => [t.input, t.answer, t.state])).toEqual([['first', 'one answer', undefined], ['second', '', 'guided']]);
+});
+
+it('retains an image-only input after a failed answer and restricts the original to its session', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'guidance-images-'));
+  const session = { larkAppId: 'cli_fixture', sessionId: 'selected', cliId: 'codex-app', chatId: 'oc_test' } as Session;
+  const image = { name: 'shot.png', mimeType: 'image/png',
+    dataBase64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j/zQAAAAASUVORK5CYII=' };
+  const io: GuidanceIo = { context: async () => ({ question: 'original' }), conversation: async () => [],
+    generate: vi.fn(async () => { throw new Error('offline'); }), publish: vi.fn() };
+  const open = () => privateGuidance(dir, session, { op: 'open' }, io);
+  const revision = (await open()).revision;
+  await expect(privateGuidance(dir, session, { op: 'append', text: '', images: [{ ...image, mimeType: 'image/jpeg' }], revision }, io)).rejects.toThrow();
+  expect((await open()).turns).toHaveLength(0);
+  await privateGuidance(dir, session, { op: 'append', text: '', images: [image], revision }, io);
+  await vi.waitFor(async () => expect((await open()).turns[0]?.state).toBe('failed'));
+  const [turn] = (await open()).turns;
+  expect(io.generate).toHaveBeenCalledWith(expect.any(String), [image]);
+  expect(turn.images).toEqual([{ name: 'shot.png', mimeType: 'image/png' }]);
+  expect(readGuidanceImage(dir, session, turn.id, '0')?.bytes).toEqual(Buffer.from(image.dataBase64, 'base64'));
+  expect(readGuidanceImage(dir, { ...session, sessionId: 'other' }, turn.id, '0')).toBeUndefined();
 });

@@ -1,4 +1,5 @@
 import { guidanceQueueSnapshot, guidanceReceipt } from '../utils/duty-steering.js';
+import { materializeDashboardImages } from '../core/dashboard-images.js';
 import { randomUUID } from 'node:crypto';
 import { dirname } from 'node:path';
 import { getBot, getBotBrand } from '../bot-registry.js';
@@ -12,7 +13,7 @@ import { resolveDashboardAdminOpenIds } from '../dashboard/dashboard-admins.js';
 import { getMessageDetail, resolveUserUnionId } from '../im/lark/client.js';
 import { chatAppLink, threadAppLink } from '../im/lark/lark-hosts.js';
 import { extractAuthoredMessageText, extractCardContent } from '../im/lark/message-parser.js';
-import type { FrozenSessionReplyTarget, Session } from '../types.js';
+import type { FrozenSessionReplyTarget, LarkAttachment, Session } from '../types.js';
 import { computeCodexAppSteerable } from '../utils/codex-app-steerable.js';
 import { readPrivateGuidanceMessages } from './codex-app-threads.js';
 import { codexSessionsRootFromRolloutPath } from './codex-transcript.js';
@@ -45,9 +46,11 @@ export async function handlePrivateGuidance(session: Session, body: unknown, ope
   }
   const view = await privateGuidance(config.session.dataDir, session, body, {
     context: () => openingQuestion(session),
-    generate: async text => {
+    generate: async (text, images) => {
       if (request?.op !== 'append') return correctOriginalSession(session, text);
-      const result = await dispatchOperatorInput(session, text, 'history');
+      const attachments = materializeDashboardImages(app, images ?? [], session.assistantOwnerOpenId);
+      // A queued turn can outlive its dashboard waiter. The attachment sweep owns the worker copy.
+      const result = await dispatchOperatorInput(session, text, 'history', attachments);
       if (!result.ok || !result.output?.content?.trim()) throw new Error(result.error || '原会话未返回答复');
       if (result.output.content === guidanceReceipt(result.triggerId!)) return { answer: '', draft: '', guided: true };
       return { answer: result.output.content.trim(), draft: '', target: result.replyTarget };
@@ -81,7 +84,7 @@ async function openingQuestion(session: Session) {
   };
 }
 
-async function dispatchOperatorInput(session: Session, text: string, mode: 'draft' | 'history') {
+async function dispatchOperatorInput(session: Session, text: string, mode: 'draft' | 'history', attachments?: LarkAttachment[]) {
   const ds = findActiveBySessionId(session.sessionId);
   const activeSessions = getActiveSessionsRegistry();
   if (!ds || !activeSessions || ds.larkAppId !== session.larkAppId || !ds.session.cliSessionId) {
@@ -107,7 +110,7 @@ async function dispatchOperatorInput(session: Session, text: string, mode: 'draf
     presentation: { topicMessage: null, thinking: 'hidden' },
     options: { steer: !history && steer, waitForFinalOutput: true, timeoutMs: 300_000 },
   }, { larkAppId: ds.larkAppId, activeSessions }, {
-    stableTurnId: id, operatorMessage: history ? undefined : text, persistInputHistory: false,
+    operatorAttachments: attachments, stableTurnId: id, operatorMessage: history ? undefined : text, persistInputHistory: false,
     validateBeforeDispatch: () => {
       if (history) replyTarget = resolveSessionReplyTarget(ds, id);
       if (!ds.session.dutyPrivateTranscript) {

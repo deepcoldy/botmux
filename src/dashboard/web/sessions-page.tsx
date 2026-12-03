@@ -1,3 +1,4 @@
+import { CREATE_IMAGE_TYPES, CREATE_IMAGE_MAX_COUNT, CREATE_IMAGE_MAX_BYTES, CREATE_IMAGE_MAX_TOTAL_BYTES, imageFileDataUrl } from './image-upload.js';
 import { useProviderRoster } from './provider-roster.js';
 import { useSessionWaitingNow } from './session-waiting-clock.js';
 import { isWecomSource, providerBotKey, providerOfBotKey, sessionSupports, sessionMutationPayload, sessionWriteHeaders, sessionWritesControlled } from './providers/registry.js';
@@ -392,20 +393,6 @@ type CreateSessionImage = {
   dataBase64: string;
   previewUrl: string;
 };
-
-const CREATE_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
-const CREATE_IMAGE_MAX_COUNT = 8;
-const CREATE_IMAGE_MAX_BYTES = 10 * 1024 * 1024;
-const CREATE_IMAGE_MAX_TOTAL_BYTES = 25 * 1024 * 1024;
-
-function imageFileDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => typeof reader.result === 'string' ? resolve(reader.result) : reject(new Error('bad_image_data'));
-    reader.onerror = () => reject(reader.error ?? new Error('image_read_failed'));
-    reader.readAsDataURL(file);
-  });
-}
 
 type IdleCleanupCounts = { idle: number; dormant: number };
 

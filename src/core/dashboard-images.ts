@@ -7,6 +7,7 @@ import { getAttachmentsDir } from './attachment-path.js';
 export const DASHBOARD_IMAGE_MAX_COUNT = 8;
 export const DASHBOARD_IMAGE_MAX_BYTES = 10 * 1024 * 1024;
 export const DASHBOARD_IMAGE_MAX_TOTAL_BYTES = 25 * 1024 * 1024;
+export const DASHBOARD_IMAGE_JSON_LIMIT = Math.ceil(DASHBOARD_IMAGE_MAX_TOTAL_BYTES * 4 / 3) + 100_000;
 
 const IMAGE_EXTENSIONS: Record<string, string> = {
   'image/png': '.png',
@@ -89,10 +90,11 @@ export function parseDashboardImageUploads(value: unknown): DashboardImagesResul
 export function materializeDashboardImages(
   larkAppId: string,
   images: DashboardImageUpload[],
+  assistantOwnerOpenId?: string,
 ): LarkAttachment[] {
   if (images.length === 0) return [];
   const messageId = `dashboard-${randomUUID()}`;
-  const dir = getAttachmentsDir(larkAppId, messageId);
+  const dir = getAttachmentsDir(larkAppId, messageId, assistantOwnerOpenId);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   try {
     return images.map((image, index) => {

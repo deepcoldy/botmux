@@ -57,7 +57,7 @@ import { activeSessionKey, sessionKey, larkTransportEnabled, isHttpVirtualSessio
 import type { TriggerErrorCode, TriggerRequest, TriggerResponse } from '../services/trigger-types.js';
 import { computeInputHash } from '../utils/canonical-input-hash.js';
 import { logger } from '../utils/logger.js';
-import type { CliTurnPayload } from '../types.js';
+import type { CliTurnPayload, LarkAttachment } from '../types.js';
 import { withBotTurnAdmission } from './bot-turn-mutation-gate.js';
 import { stagePendingRepoSetup } from './pending-repo-journal.js';
 import { hasProtectedSessionMutationOwnership } from './session-mutation-guard.js';
@@ -86,6 +86,7 @@ export interface TriggerSessionDeps {
 export interface TriggerSessionInternalOptions {
   /** Text entered by the authenticated operator, delivered as native user input. */
   operatorMessage?: string;
+  operatorAttachments?: LarkAttachment[];
   /** Reject a host-only event before reserving its at-most-once turn lease. */
   validateBeforeClaim?: () => void;
   /** Final synchronous host-side policy fence for internal metadata events.
@@ -951,6 +952,7 @@ function buildExistingSessionContent(
   turnId: string,
   owner?: ResolvedSender,
   rootMessageId?: string,
+  attachments?: LarkAttachment[],
 ) {
   ensureSessionWhiteboard(ds);
   const botCfg = getBot(larkAppId).config;
@@ -963,6 +965,7 @@ function buildExistingSessionContent(
     chatId,
     whiteboardId: ds.session.whiteboardId,
     codexAppText,
+    attachments,
     codexAppApplicationContext,
     // Only data enters untrusted structured context; connector-owner task and
     // HTTP response directives are carried separately at application priority.
@@ -1716,7 +1719,7 @@ async function dispatchSessionTurn(
       if (!owner) stageTriggerReadModel(target, req, triggerId, undefined, sharedTopicRootId);
       content = buildExistingSessionContent(
         target, prompt, larkAppId, chatId, codexAppText, codexAppApplicationContext,
-        owner && hostInstructionOnly ? renderInboundMessageLocation({ rootMessageId: ownerRoot }) : codexAppMessageContext, triggerId, owner, ownerRoot,
+        owner && hostInstructionOnly ? renderInboundMessageLocation({ rootMessageId: ownerRoot }) : codexAppMessageContext, triggerId, owner, ownerRoot, internal?.operatorAttachments,
       );
     } catch (err) {
       withdrawSharedTopicSeed();

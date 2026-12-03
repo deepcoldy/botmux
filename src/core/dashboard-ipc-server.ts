@@ -444,7 +444,7 @@ import { buildRestartStatusCard, restartStatusCardNotifier } from './restart-sta
 import type { RestartObserver } from './restart-coordinator.js';
 
 import { parseSpawnRequest } from './session-create.js';
-import { cleanupMaterializedDashboardImages, materializeDashboardImages } from './dashboard-images.js';
+import { DASHBOARD_IMAGE_JSON_LIMIT, cleanupMaterializedDashboardImages, materializeDashboardImages } from './dashboard-images.js';
 import { getCliDisplayName } from '../im/lark/card-builder.js';
 import {
   APP_SLASH_COMMAND_READ_SCOPE,
@@ -8744,7 +8744,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/private-guidance', async (req, res, p
   if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { error: 'trusted_host_required' });
   const session = findOwnedSessionRecord(params.sessionId);
   if (!session || session.larkAppId !== cachedLarkAppId) return jsonRes(res, 404, { error: 'unknown_session' });
-  const body = await readJsonBodyOrBadJson<{ operatorUnionId?: string }>(req, res, 48_000);
+  const body = await readJsonBodyOrBadJson<{ operatorUnionId?: string }>(req, res, DASHBOARD_IMAGE_JSON_LIMIT);
   if (body === BAD_JSON) return;
   try {
     const { handlePrivateGuidance } = await import('../services/private-guidance-lark.js');
@@ -8765,9 +8765,19 @@ ipcRoute('GET', '/api/sessions/:sessionId/history/:messageId/merge-forward', (re
   handleSessionHistoryMergeForwardGet(req, res, params.sessionId, params.messageId, sessionHistoryRouteDeps),
 );
 
-ipcRoute('GET', '/api/sessions/:sessionId/media/:messageId/:resourceKey', (req, res, params) =>
-  handleSessionHistoryMediaGet(req, res, params.sessionId, params.messageId, params.resourceKey, sessionHistoryRouteDeps),
-);
+ipcRoute('GET', '/api/sessions/:sessionId/media/:messageId/:resourceKey', async (req, res, params) => {
+  if (params.messageId.startsWith('duty-image-')) {
+    if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { error: 'trusted_host_required' });
+    const session = findOwnedSessionRecord(params.sessionId);
+    const { readGuidanceImage } = await import('../services/private-guidance.js');
+    const image = session && readGuidanceImage(config.session.dataDir, session, params.messageId.slice('duty-image-'.length), params.resourceKey);
+    if (!image) return jsonRes(res, 404, { error: 'image_not_found' });
+    res.writeHead(200, { 'content-type': image.mimeType, 'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff' });
+    res.end(image.bytes);
+    return;
+  }
+  return handleSessionHistoryMediaGet(req, res, params.sessionId, params.messageId, params.resourceKey, sessionHistoryRouteDeps);
+});
 
 const daemonImUserBridgeForbiddenPorts = (req: IncomingMessage): Set<number> => {
   const ports = new Set<number>();

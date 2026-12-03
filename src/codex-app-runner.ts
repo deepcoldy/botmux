@@ -2339,6 +2339,12 @@ function resumeBufferedGroupCompletion(turn: ActiveTurn): boolean {
  * fences the generation (never falls back to a fresh start that would reorder).
  */
 let approvedFallback: QueuedInput[] | undefined;
+function guidanceLegacyInput(input: QueuedInput): string {
+  const text = input.codexAppInput?.text ?? input.content;
+  const paths = input.codexAppInput?.localImages?.map(image => image.path) ?? [];
+  return [text, ...paths].join('\n');
+}
+
 async function tryAdmitSteer(tailId?: string): Promise<boolean> {
   const turn = activeTurn;
   if (!turn) return false;
@@ -2379,7 +2385,7 @@ async function tryAdmitSteer(tailId?: string): Promise<boolean> {
   if (batch) {
     // Keep each user's text and images in order; one native RPC accepts the whole prefix.
     built.params.input = batch.flatMap(item => buildCodexAppTurnStartParams({
-      threadId: threadId!, cwd: args.cwd, legacyContent: item.codexAppInput?.text ?? item.content,
+      threadId: threadId!, cwd: args.cwd, legacyContent: guidanceLegacyInput(item),
       codexAppInput: item.codexAppInput, codexVersion: version, structuredDisabled: cleanInputUnsupported,
     }).params.input);
     built.params.input.push({ type: 'text', text_elements: [], text: dutyDeliveryInstruction(group![0].replyTurnId, batch) });
@@ -2577,7 +2583,8 @@ async function runTurn(message: QueuedInput): Promise<void> {
     const text = [...inputs.map(input => input.codexAppInput?.text ?? input.content),
       dutyDeliveryInstruction(replyTurnId, inputs)].join('\n\n');
     const localImages = inputs.flatMap(input => input.codexAppInput?.localImages ?? []);
-    message = { ...message, content: text, codexAppInput: { ...message.codexAppInput, text, localImages,
+    const legacyText = [...inputs.map(guidanceLegacyInput), dutyDeliveryInstruction(replyTurnId, inputs)].join('\n\n');
+    message = { ...message, content: legacyText, codexAppInput: { ...message.codexAppInput, text, localImages,
       additionalContext: { ...message.codexAppInput?.additionalContext, ...dutyInputContext(waiting) } } };
     turn.dutyGuided = true;
     for (const input of queue.splice(0, waiting.length)) {

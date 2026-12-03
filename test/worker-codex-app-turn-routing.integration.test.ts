@@ -719,7 +719,10 @@ describe('Codex App worker queued-turn attribution', () => {
     chmodSync(fakeCodex, 0o755);
     const sessionId = replacementSessionId('duty');
     const messages: WorkerToDaemon[] = [], logs: string[] = [];
+    const screenshot = join(dir, 'screenshot.png');
+    writeFileSync(screenshot, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j/zQAAAAASUVORK5CYII=', 'base64'));
     const input = (id: string, substitute: boolean) => ({ text: id, clientUserMessageId: id,
+      ...(id === 'trg_duty_history_D' ? { localImages: [{ path: screenshot, detail: 'original' as const }] } : {}),
       ...(substitute ? { additionalContext: { botmux_substitute_policy: { kind: 'application' as const, value: 'substitute' } } } : {}) });
     const child = spawnWorker(dir, sessionId, fakeCodex, log, 'steer-started-first', logs, messages, (msg, worker) => {
       const requestId = msg.type === 'codex_app_dispatch_transition' ? msg.requestId
@@ -747,7 +750,9 @@ describe('Codex App worker queued-turn attribution', () => {
       const finals = messages.filter(msg => msg.type === 'final_output');
       expect(finals.map(msg => [msg.codexAppSettlement?.dispatchId, msg.turnId, msg.content])).toEqual(
         ids.map((id, i) => ['dispatch' + i, id, ['fake answer 1', '', '', 'botmux:guided:' + id][i]]));
-      expect(readRequests(log).filter(r => r.method === 'turn/steer')).toHaveLength(1);
+      const steers = readRequests(log).filter(r => r.method === 'turn/steer');
+      expect(steers).toHaveLength(1);
+      expect(steers[0].params.input).toContainEqual({ type: 'localImage', path: screenshot, detail: 'original' });
     } finally { await stopChild(child); }
   }, 30_000);
 
