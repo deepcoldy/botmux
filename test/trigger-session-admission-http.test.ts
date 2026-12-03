@@ -463,6 +463,51 @@ it('boot reconcile preserves a virtual session used by a later or sibling turn a
   expect(await poll(sessionId, triggerB)).toMatchObject({ status: 200, body: { state: 'completed', output: { content: 'LATER_OK' } } });
 });
 
+it('boot reconcile quarantines a failed fresh session when the only sibling turn lease is an old-boot reserved that the sweep removes', async () => {
+  vi.stubEnv('BOTMUX_TIME_SCALE', '0.15');
+  const { registry, post, poll } = await startFixture();
+  // A's deferred launch fails permanently (spawn throws on every re-entry).
+  const spawn = vi.fn(() => { throw new Error('fresh deferred launch failure for reserved-lease case'); });
+  workerPool.__testOnly_setWorkerSpawner(spawn);
+  vi.spyOn(workerBudget, 'checkWorkerAdmission')
+    .mockReturnValueOnce(memoryAvailable(3900)) // A initial: marginal -> defer
+    .mockReturnValue(memoryAvailable(8192)); // A recheck: allowed -> re-entry throws
+  const opening = await post('boot-reserved-guard-fresh-key');
+  const { sessionId } = opening.body.target;
+  const triggerA = opening.body.triggerId;
+  await vi.waitFor(async () => {
+    expect(await poll(sessionId, triggerA)).toMatchObject({ status: 200, body: { state: 'failed', errorCode: 'no_output' } });
+  }, { timeout: 3500 });
+
+  // Sibling follow-up turn B claimed a `turn` lease in `reserved` state from a
+  // PREVIOUS boot and crashed before the reserved→attempting barrier / dispatch
+  // (no async-trigger record exists for B). The same reconcile sweep must
+  // CAS-remove that provably-pre-dispatch lease; it must NOT let the stale
+  // reserved lease keep A's failed session out of quarantine (review finding).
+  const reservedKey = `${sessionId}\u0000boot-reserved-sibling-key`;
+  const triggerB = 'trg_reserved_sibling_b';
+  idempotencyStore.claim({
+    ownerLarkAppId: app,
+    sessionId,
+    triggerId: triggerB,
+    requestHash: 'reserved-sibling-hash',
+    ownerBootId: 'old-boot-reserved',
+    key: reservedKey,
+    now: Date.now() - 10_000,
+    kind: 'turn',
+  });
+  expect(idempotencyStore.lookup(app, reservedKey, 'turn')?.state).toBe('reserved');
+
+  registry.clear();
+  const quarantined = await reconcileIdempotencyLeasesOnBoot(app, 'new-boot');
+
+  // The stale old-boot reserved turn lease is fenced away by the turn branch...
+  expect(idempotencyStore.lookup(app, reservedKey, 'turn')).toBeUndefined();
+  // ...and A's failed session is quarantined (no live/used sibling turn remains).
+  expect(quarantined.has(sessionId)).toBe(true);
+  expect(await poll(sessionId, triggerA)).toMatchObject({ status: 200, body: { state: 'failed', errorCode: 'no_output' } });
+});
+
 it('converges a dormant real-chat async follow-up during marginal defer and re-entry launch failure', async () => {
   vi.stubEnv('BOTMUX_TIME_SCALE', '0.15');
   const { registry, post, poll } = await startFixture('claude-code', false);

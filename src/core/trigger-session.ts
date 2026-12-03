@@ -622,10 +622,25 @@ export async function reconcileIdempotencyLeasesOnBoot(
     }
     asyncTriggerStore.recordFailedStrict(rec.sessionId, rec.triggerId, now, ownerLarkAppId, 'dispatch_unknown');
   };
+  // Turn leases that prove another turn used (or may still use) the session and
+  // therefore keep a failed FRESH session out of quarantine at boot. An
+  // OLD-BOOT `reserved` turn lease is the exception: the sweep below treats it
+  // as provably pre-dispatch (the reserved→attempting barrier was never
+  // crossed) and CAS-removes it in the same pass. Counting it here would spare
+  // a failed session that no live turn owns (review finding on #4415).
+  // Current-boot leases are skipped by the loop but still protect (this boot
+  // may be dispatching them); `attempting`/any other state proves a dispatch
+  // barrier was crossed and stays conservative.
+  const turnLeaseProtectsSession = (record: idempotencyStore.IdempotencyRecord): boolean => {
+    if (record.ownerLarkAppId !== ownerLarkAppId || record.kind !== 'turn') return false;
+    if (record.state === 'reserved' && record.ownerBootId !== currentBootId) return false;
+    return true;
+  };
   const sessionsWithTurnLeases = new Set(
     leases
-      .filter(entry => entry.record.ownerLarkAppId === ownerLarkAppId && entry.record.kind === 'turn')
-      .map(entry => entry.record.sessionId),
+      .map(entry => entry.record)
+      .filter(turnLeaseProtectsSession)
+      .map(record => record.sessionId),
   );
   const sessionUsedByAnotherOwnedTurn = (sessionId: string, freshTriggerId: string): boolean =>
     sessionsWithTurnLeases.has(sessionId)
