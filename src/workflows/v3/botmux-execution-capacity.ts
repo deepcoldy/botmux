@@ -68,7 +68,10 @@ export function routeExecutionCapacityPorts(targets: ReadonlyMap<string, Executi
     reserve: (prepared, signal) => target(prepared.subject.receiverBot).reserve(prepared, signal),
     validateReceiver: async app => { const port = target(app); if (port.validateReceiver) await port.validateReceiver(app); },
     resolveReceiver: async app => {
-      const port = target(app);
+      // Facade omission is an intentional legacy-disabled route, not an unknown
+      // transport. Unknown/auth failures throw before the target map is built.
+      const port = targets.get(app);
+      if (!port) return false;
       return port.resolveReceiver ? port.resolveReceiver(app) : port.enabled(app);
     },
     createIntent: grant => target(grant.receiverBot).createIntent(grant),

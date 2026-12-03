@@ -270,7 +270,9 @@ export function createRemoteExecutionCapacityPort(input: {
   let settlementTarget = target;
   let receiverEnabled: boolean | undefined;
   async function resolveReceiver(receiver: string): Promise<boolean> {
-    if (receiver !== target.larkAppId) throw new Error('capacity receiver mismatch');
+    // A mixed local/remote DAG may ask this target-bound port about its local
+    // legacy source. That is not a response from the wrong remote authority.
+    if (receiver !== target.larkAppId) return false;
     const response = await call('check', { receiverBot: receiver });
     const enabled: unknown = response.body.enabled;
     if (response.status !== 200 || response.body.receiverBot !== receiver || typeof enabled !== 'boolean') {

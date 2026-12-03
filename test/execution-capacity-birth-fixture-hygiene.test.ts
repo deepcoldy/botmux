@@ -5,6 +5,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, 
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { describe, expect, it } from 'vitest';
+import { resolveNodeExecutable } from './helpers/ts-runner.js';
 
 function descendants(root: string): string[] {
   if (!existsSync(root)) return [];
@@ -53,7 +54,11 @@ const projects = original.test!.projects!.map((project: any) => {
 });
 export default { ...original, test: { ...original.test, projects } };\n`);
     const output = join(owned, 'native.json');
-    const args = [join(source, 'scripts/fenced-run.ts'), '--', process.execPath, join(source, 'node_modules/vitest/vitest.mjs'),
+    // This nested command is explicitly Vitest, not a Bun-native test. Under an
+    // outer bun test, process.execPath would incorrectly select Bun again.
+    const vitestNode = resolveNodeExecutable();
+    if (!vitestNode) throw new Error('node not found on PATH for nested Vitest fixture');
+    const args = [join(source, 'scripts/fenced-run.ts'), '--', vitestNode, join(source, 'node_modules/vitest/vitest.mjs'),
       'run', '--project', 'unit', '--root', cwd, '--config', verifyConfig,
       'test/execution-capacity-birth-correlation.test.ts', '-t', 'CONTROL genuine receiver-native human births',
       '--reporter=json', `--outputFile=${output}`];
