@@ -12,7 +12,7 @@ const parameterValue = (p:ParameterDraft):BytedcliCommandParameter => ({name:p.n
 export type BytedcliDeclarationFields = Pick<BytedcliCustomCommandRule,'parameters'|'effect'>;
 
 /** Draft strings survive validation/save failures; only parsed declarations leave this form. */
-export function BytedcliCommandDeclarationEditor(props:{initial?:BytedcliCustomCommandRule;disabled:boolean;supported:boolean;
+export function BytedcliCommandDeclarationEditor(props:{path?:readonly string[];initial?:BytedcliCustomCommandRule;disabled:boolean;supported:boolean;
   onChange(value:BytedcliDeclarationFields|undefined):void}) {
   const tr=useT(), initialEffect=props.initial?.effect;
   const [enabled,setEnabled]=useState(!!props.initial?.parameters);
@@ -24,7 +24,7 @@ export function BytedcliCommandDeclarationEditor(props:{initial?:BytedcliCustomC
   const locked=props.disabled||!props.supported;
   let valid=true, fields:BytedcliDeclarationFields|undefined;
   try {
-    const parsed=parseBytedcliCommandDeclaration({path:['manual-command'],rule:'actor',
+    const parsed=parseBytedcliCommandDeclaration({path:props.path??['manual-command'],rule:'actor',
       ...(enabled?{parameters:{flags:flags.map(parameterValue),positionals:positionals.map(parameterValue)}}:{}),
       // Selecting "unknown" must always persist an explicit unknown floor, even
       // when editing a row that previously carried read/write: an omitted effect

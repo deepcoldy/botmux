@@ -864,9 +864,11 @@ export async function getUserProfileStrict(
   userId: string,
   idType: 'open_id' | 'union_id' = 'open_id',
   requestOptions?: LarkRequestOptions,
+  options: { useCache?: boolean } = {},
 ): Promise<UserProfileLookup> {
+  const useCache = options.useCache !== false;
   const key = `${larkAppId}:${idType}:${userId}`;
-  const hit = userProfileCache.get(key);
+  const hit = useCache ? userProfileCache.get(key) : undefined;
   if (hit !== undefined) return typeof hit === 'string' ? { status: hit } : { status: 'ok', profile: hit };
   let out: UserProfileLookup;
   try {
@@ -894,7 +896,7 @@ export async function getUserProfileStrict(
       out = { status: 'error' };
     }
   }
-  if (out.status !== 'error') {
+  if (useCache && out.status !== 'error') {
     if (userProfileCache.size >= USER_PROFILE_CACHE_MAX) userProfileCache.clear();
     userProfileCache.set(key, out.status === 'ok' ? out.profile : out.status);
   }
