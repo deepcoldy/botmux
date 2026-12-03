@@ -33,47 +33,56 @@ import { hostRequiresCredentialIsolation } from './session-group-title.js';
 import { updateSession } from './session-store.js';
 import { resolveSessionTranscriptPath } from './transcript-resolver.js';
 
-export async function handlePrivateGuidance(session: Session, body: unknown, operatorUnionId?: string) {
+const guidanceDependencies = {
+  getBotConfig: (app: string) => getBot(app).config,
+  resolveDashboardAdminOpenIds, resolveUserUnionId, getMessageDetail,
+  findActiveBySessionId, getActiveSessionsRegistry, guideCodexAppQueue, publishDutyReply, triggerSessionTurn,
+};
+type GuidanceDependencies = typeof guidanceDependencies;
+
+export async function handlePrivateGuidance(
+  session: Session, body: unknown, operatorUnionId?: string, deps: GuidanceDependencies = guidanceDependencies,
+) {
   const app = session.larkAppId;
-  const bot = app ? getBot(app).config : undefined;
+  const bot = app ? deps.getBotConfig(app) : undefined;
   if (!app || !bot || !supportsSessionPrivateGuidance(session, bot)) {
     throw new Error('此飞书群会话无法在后台接收本轮答复。');
   }
   if (operatorUnionId) {
-    const operators = await Promise.all(resolveDashboardAdminOpenIds(app).map(id => resolveUserUnionId(app, id)));
+    const operators = await Promise.all(deps.resolveDashboardAdminOpenIds(app).map(id => deps.resolveUserUnionId(app, id)));
     if (!operators.some(operator => operator.unionId === operatorUnionId)) throw new Error('仅本机器人的值班人员可以纠偏');
   }
 
   const request = body as { op?: unknown; target?: unknown; allowPublish?: unknown } | null;
-  if (request?.op === 'summary') return openingQuestion(session);
+  if (request?.op === 'summary') return openingQuestion(session, deps.getMessageDetail);
 
   const canAgentPublish = !privateReplyEnabled(session);
   if (request?.allowPublish === true && !canAgentPublish) {
     throw new Error('此会话配置为私聊回复，无法发布到原群或话题。');
   }
-  const ds = findActiveBySessionId(session.sessionId);
+  const ds = deps.findActiveBySessionId(session.sessionId);
   const native = privateGuidanceCliId(ds?.session ?? session) === 'codex-app';
   const canGuideNatively = native && !bot.groupSerialInput?.[session.chatId];
   if (request?.op === 'guide') {
     if (!canGuideNatively || !ds || typeof request.target !== 'string'
-      || await guideCodexAppQueue(ds, request.target) !== 'delivered') {
+      || await deps.guideCodexAppQueue(ds, request.target) !== 'delivered') {
       throw new Error('轮次或队列已更新，请刷新后再引导。');
     }
     body = { op: 'open' };
   }
   const view = await privateGuidance(config.session.dataDir, session, body, {
-    context: () => openingQuestion(session),
+    context: () => openingQuestion(session, deps.getMessageDetail),
     generate: async (text, images, allowPublish) => {
-      if (request?.op !== 'append') return correctOriginalSession(session, text);
+      if (request?.op !== 'append') return correctOriginalSession(session, text, deps);
       const attachments = materializeDashboardImages(app, images ?? [], session.assistantOwnerOpenId);
       // A queued turn can outlive its dashboard waiter. The attachment sweep owns the worker copy.
-      const result = await dispatchOperatorInput(session, text, 'history', attachments, allowPublish);
+      const result = await dispatchOperatorInput(session, text, 'history', deps, attachments, allowPublish);
       if (!result.ok || !result.output?.content?.trim()) throw new Error(result.error || '原会话未返回答复');
       if (result.output.content === guidanceReceipt(result.triggerId!)) return { answer: '', draft: '', guided: true };
       return { answer: result.output.content.trim(), draft: '', target: result.replyTarget };
     },
-    conversation: () => readGuidanceConversation(session),
-    publish: (draft, id, target, beforeWrite) => publishDutyReply(session.sessionId, draft, id, target, beforeWrite),
+    conversation: () => readGuidanceConversation(session, deps),
+    publish: (draft, id, target, beforeWrite) => deps.publishDutyReply(session.sessionId, draft, id, target, beforeWrite),
   });
   view.canAgentPublish = canAgentPublish;
   const target = native ? ds?.codexAppInterruptTarget : undefined;
@@ -89,10 +98,10 @@ export async function handlePrivateGuidance(session: Session, body: unknown, ope
   return view;
 }
 
-async function openingQuestion(session: Session) {
+async function openingQuestion(session: Session, readMessage: typeof getMessageDetail) {
   const app = session.larkAppId!;
   const root = session.rootMessageId?.startsWith('om_')
-    ? (await getMessageDetail(app, session.rootMessageId, { timeoutMs: 5000 }).catch(() => undefined))?.items?.[0] : undefined;
+    ? (await readMessage(app, session.rootMessageId, { timeoutMs: 5000 }).catch(() => undefined))?.items?.[0] : undefined;
   if (root && root.chat_id !== session.chatId) throw new Error('原问题不在当前群');
   const text = root?.msg_type === 'interactive' ? extractCardContent(root.body?.content ?? '')
     : root && extractAuthoredMessageText(root.msg_type, root.body?.content ?? '');
@@ -104,9 +113,12 @@ async function openingQuestion(session: Session) {
   };
 }
 
-async function dispatchOperatorInput(session: Session, text: string, mode: 'draft' | 'history', attachments?: LarkAttachment[], allowPublish?: true) {
-  const ds = findActiveBySessionId(session.sessionId);
-  const activeSessions = getActiveSessionsRegistry();
+async function dispatchOperatorInput(
+  session: Session, text: string, mode: 'draft' | 'history', deps: GuidanceDependencies,
+  attachments?: LarkAttachment[], allowPublish?: true,
+) {
+  const ds = deps.findActiveBySessionId(session.sessionId);
+  const activeSessions = deps.getActiveSessionsRegistry();
   if (!ds || !activeSessions || ds.larkAppId !== session.larkAppId || !ds.session.cliSessionId) {
     throw new Error('原 AI 会话未就绪');
   }
@@ -114,7 +126,7 @@ async function dispatchOperatorInput(session: Session, text: string, mode: 'draf
   const prefix = history ? (allowPublish ? dutyPublishTurnPrefix : dutyHistoryTurnPrefix) : 'trg_duty_';
   const id = prefix + (allowPublish ? `${Date.now() + dutyTurnTimeoutMs}_` : '') + randomUUID();
   const hasNativeSteering = privateGuidanceCliId(ds.session) === 'codex-app';
-  const native = hasNativeSteering && !getBot(ds.larkAppId).config.groupSerialInput?.[ds.session.chatId];
+  const native = hasNativeSteering && !deps.getBotConfig(ds.larkAppId).groupSerialInput?.[ds.session.chatId];
   const steer = native && computeCodexAppSteerable({
     humanSender: true, adopted: !!ds.adoptedFrom, isForeignBot: false, isBotSenderType: false,
     explicitBotSteer: false, substituteTrigger: false, controlRewrite: false,
@@ -126,7 +138,7 @@ async function dispatchOperatorInput(session: Session, text: string, mode: 'draf
     ...(hasNativeSteering ? [] : [text]),
   ].join('\n');
   let replyTarget: FrozenSessionReplyTarget | undefined;
-  const result = await triggerSessionTurn({
+  const result = await deps.triggerSessionTurn({
     source: { type: 'ui', connectorId: 'duty-sessions', requestId: id },
     target: { kind: 'turn', botId: ds.larkAppId, sessionId: session.sessionId },
     envelope: { format: 'text', sourceName: '值班人员', trusted: false, ...(history ? {} : { rawText: text }) },
@@ -149,8 +161,8 @@ async function dispatchOperatorInput(session: Session, text: string, mode: 'draf
   return { ...result, replyTarget };
 }
 
-export async function correctOriginalSession(session: Session, text: string) {
-  const result = await dispatchOperatorInput(session, text, 'draft');
+export async function correctOriginalSession(session: Session, text: string, deps: GuidanceDependencies = guidanceDependencies) {
+  const result = await dispatchOperatorInput(session, text, 'draft', deps);
   if (!result.ok || !result.output?.content) throw new Error(result.error || '原会话未返回答复');
   const raw = result.output.content.trim();
   try {
@@ -162,11 +174,11 @@ export async function correctOriginalSession(session: Session, text: string) {
   return { answer: raw, draft: '' };
 }
 
-async function readGuidanceConversation(session: Session): Promise<GuidanceMessage[]> {
+async function readGuidanceConversation(session: Session, deps: GuidanceDependencies): Promise<GuidanceMessage[]> {
   const cliId = privateGuidanceCliId(session);
-  if (cliId === 'codex-app') return readPrivateGuidanceMessages(guidanceThread(session));
+  if (cliId === 'codex-app') return readPrivateGuidanceMessages(guidanceThread(session, deps.getBotConfig));
 
-  const init = cliId === 'traex' ? findActiveBySessionId(session.sessionId)?.initConfig : undefined;
+  const init = cliId === 'traex' ? deps.findActiveBySessionId(session.sessionId)?.initConfig : undefined;
   const traeHome = init && resolveTraexChildHome({
     baseEnv: process.env, envPolicy: init.envPolicy, envUnset: init.envUnset,
     perBotEnv: botInjectedEnv(init.env, init.envPolicy, init.protectedMcpPolicy),
@@ -213,9 +225,9 @@ function readPiGuidanceEvents(path: string, offset: number) {
   }
 }
 
-function guidanceThread(session: Session) {
+function guidanceThread(session: Session, getBotConfig: GuidanceDependencies['getBotConfig']) {
   if (!session.cliSessionId) throw new Error('原会话缺少 Codex 线程标识');
-  const bot = getBot(session.larkAppId!).config;
+  const bot = getBotConfig(session.larkAppId!);
   if (hostRequiresCredentialIsolation(bot.plugins)) {
     throw new Error('当前主机要求设备凭证隔离，无法启动本机值班会话。');
   }
