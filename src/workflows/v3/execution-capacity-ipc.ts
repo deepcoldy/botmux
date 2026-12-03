@@ -14,7 +14,7 @@ import { openV3WorkerAttempts } from './attempt-ledger.js';
 import { readJournal } from './journal.js';
 import { readExecutionCapacityPreparation, parseExecutionCapacityPreparation } from './execution-capacity-preparation.js';
 import { exactRollbackGrant, publishExecutionCapacityRollback, readExecutionCapacityRollback, rollbackReceipt, pendingExecutionCapacitySenderRollbacks } from './execution-capacity-rollback.js';
-import { readExecutionCapacitySettlement } from './execution-capacity-settlement.js';
+import { readExecutionCapacitySettlement, writeExecutionCapacitySettlement } from './execution-capacity-settlement.js';
 import { logger } from '../../utils/logger.js';
 import { createWorkflowDaemonIpcNonceStore, loadWorkflowDaemonIpcSecret, workflowDaemonIpcHeaders, verifyWorkflowDaemonIpcRequest, verifyWorkflowDaemonIpcResponse, signWorkflowDaemonIpcResponse, generateWorkflowDaemonIpcNonce, type WorkflowDaemonIpcTarget } from './daemon-ipc-auth.js';
 import type { OnlineDaemonInfo } from '../../utils/daemon-discovery.js';
@@ -103,9 +103,16 @@ export function createExecutionCapacityIpcHandler(authority: CapacityIpcAuthorit
     if (!intent || intent.status === 'finalized') return true;
     if (row.ownerEpoch !== intent.grant.ownerEpoch || row.terminalProof !== intent.terminalProof
       || !row.history.some(input => input.id === intent.grant.requestId)) throw new Error('durable settlement SQL acknowledgement changed');
-    // Missing token acknowledges SQL only. Recover the persisted finalize tail
-    // through the same receiver-owned exact stop/journal/complete path.
-    return port.complete(intent.grant, durableTerminal(row, intent.terminalProof));
+    // Missing token acknowledges SQL only: the ledger row is already released
+    // (empty token + terminalProof). The lost tail is only the settlement status
+    // flip (the original finalize callback failed after the SQL commit). Finish
+    // that durable tail synchronously and only then answer 200, so the remote
+    // client's onFinalized ACK means "finalized is on disk", never "finalization
+    // was scheduled". A journal-proof/write failure throws and is mapped to 409,
+    // leaving the exact proof retained for the client's retry loop.
+    durableTerminal(row, intent.terminalProof);
+    writeExecutionCapacitySettlement({ ...intent, status: 'finalized' });
+    return true;
   }
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     let secret: string;
