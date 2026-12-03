@@ -6012,6 +6012,37 @@ describe('GET /api/sessions/:sessionId', () => {
   });
 });
 
+describe('model removal target honors daemon-only spawn overrides', () => {
+  it('exposes an ordinary turn but excludes a per-trigger pinned model', async () => {
+    const ds = {
+      larkAppId: 'cli_model_removal_test', chatId: 'oc_model_removal_test',
+      session: { sessionId: 's-model-removal', creationSource: 'ordinary-feishu', status: 'active', cliId: 'codex' },
+      activeInteractiveTurn: { turnId: 'turn-model-removal', caller: { senderType: 'user' } },
+      worker: { killed: false }, activeModel: 'removed-model', statuslineLaunchGen: 'launch-model-removal',
+    } as any;
+    const find = vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds);
+    const path = '/api/sessions/s-model-removal/model-removal-interrupt';
+    const secret = 'model-removal-test-secret';
+    try {
+      setLarkAppId(ds.larkAppId);
+      setIpcAuthSecret(secret);
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+      const read = () => fetch(`http://127.0.0.1:${handle!.port}${path}`, {
+        headers: trustedHostHeaders('GET', path, handle!.port, secret),
+      });
+      const ordinary = await read();
+      expect(ordinary.status).toBe(200);
+      expect(await ordinary.json()).toEqual({ ok: true, target: {
+        turnId: 'turn-model-removal', model: 'removed-model', launchGeneration: 'launch-model-removal',
+      } });
+      ds.spawnModelOverride = 'removed-model';
+      const pinned = await read();
+      expect(pinned.status).toBe(200);
+      expect(await pinned.json()).toEqual({ ok: true, target: null });
+    } finally { find.mockRestore(); }
+  });
+});
+
 describe('GET /api/sessions/:sessionId/usage', () => {
   it('returns the daemon-cached native usage snapshot for an active Session', async () => {
     const ds = { session: { sessionId: 's-usage' } } as any;
