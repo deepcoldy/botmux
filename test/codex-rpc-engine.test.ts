@@ -696,6 +696,55 @@ describe('CodexRpcEngine — happy-path lifecycle against a fake app-server', ()
     expect(resumeParams.config?.shell_environment_policy).toBeTruthy();
   }, 20_000);
 
+  it('applies three explicit model changes to the same resumed thread without sending chat input', async () => {
+    const requestsFile = join(tmpdir(), `rpc-model-pin-${process.pid}-${performance.now()}.jsonl`);
+    const engine = makeEngine({
+      model: 'process-default', reasoningEffort: 'low',
+      env: { ...process.env, FAKE_RPC_REQUESTS_FILE: requestsFile },
+    });
+    try {
+      await engine.start();
+      for (const [model, reasoningEffort] of [['gpt-6.1-sol', 'high'], ['gpt-6.1-terra', 'medium'], ['gpt-6.1-sol', 'xhigh']] as const) {
+        const pin = { model, reasoningEffort, setAt: new Date().toISOString() };
+        await expect(engine.resumeThread('original-thread', pin)).resolves.toBe('original-thread');
+        expect(engine.appliedModelPin).toEqual({ ...pin, nativeSessionId: 'original-thread' });
+      }
+      // A later ordinary resume has no authority to reapply the last card choice.
+      await engine.resumeThread('original-thread');
+      expect(engine.appliedModelPin).toBeUndefined();
+      const requests = readFileSync(requestsFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+      expect(requests.filter(request => request.method === 'thread/settings/update').map(request => request.params)).toEqual([
+        { threadId: 'original-thread', model: 'gpt-6.1-sol', effort: 'high' },
+        { threadId: 'original-thread', model: 'gpt-6.1-terra', effort: 'medium' },
+        { threadId: 'original-thread', model: 'gpt-6.1-sol', effort: 'xhigh' },
+      ]);
+      expect(requests.filter(request => request.method !== 'initialize').map(request => request.method)).toEqual([
+        'thread/resume', 'thread/settings/update', 'thread/resume', 'thread/settings/update',
+        'thread/resume', 'thread/settings/update', 'thread/resume',
+      ]);
+      for (const request of requests.filter(request => request.method === 'thread/resume')) {
+        expect(request.params.config.model).toBeUndefined();
+        expect(request.params.config.model_reasoning_effort).toBeUndefined();
+      }
+    } finally { await engine.stopAndWait(); rmSync(requestsFile, { force: true }); }
+  }, 20_000);
+
+  it('does not acknowledge a model pin when the native settings update rejects it', async () => {
+    const engine = makeEngine({ env: { ...process.env, FAKE_SETTINGS_ERROR: 'unsupported model' } });
+    await engine.start();
+    await expect(engine.resumeThread('original-thread', { model: 'invalid', setAt: 'pin-1' }))
+      .rejects.toThrow('unsupported model');
+    expect(engine.appliedModelPin).toBeUndefined();
+  }, 20_000);
+
+  it('refuses to apply a pin to a replacement native thread', async () => {
+    const engine = makeEngine({ env: { ...process.env, FAKE_RESUME_THREAD_ID: 'different-thread' } });
+    await engine.start();
+    await expect(engine.resumeThread('original-thread', { model: 'gpt-6.1-sol', setAt: 'pin-1' }))
+      .rejects.toThrow('changed the native thread');
+    expect(engine.appliedModelPin).toBeUndefined();
+  }, 20_000);
+
   it('waits for resumed-thread metadata to advance before restoring its title', async () => {
     const engine = makeEngine({
       sessionId: 'resume-title',

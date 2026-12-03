@@ -19,7 +19,7 @@ import {
   RuntimeReservationExpiredError,
   RuntimeReservationRefusedError,
 } from './services/runtime-reservation.js';
-import { applyWorkerLaunchModel } from './core/worker-launch-model.js';
+import { applyWorkerLaunchModel, takeCodexModelPinApply } from './core/worker-launch-model.js';
 import { shouldDeferAutoCompactForAwaySummary, type AutoCompactMaintenanceMessage } from './core/auto-compact.js';
 import { readTraexEffortComposer, validateTraexTopicEffortRestart, type TraexTopicEffortRestart } from './utils/traex-session-effort.js';
 import { deploymentContinuationTemplate } from './services/deployment-continuation.js';
@@ -543,7 +543,7 @@ import { codexConsumedRolloutEvents, codexEventsWithStableIds } from './services
 import { PI_CREDENTIAL_ERROR_CODE, adoptPiTranscriptIntoBotmuxDir, piAnswerCanPublishWhileBusy, piPersistentTranscriptDir, piPreviousTranscriptDir, piProfileTranscriptDir, piSessionUsesBotmuxDir } from './services/pi-transcript.js';
 import { CodexServiceTierTracker, resolveCodexServiceTierSnapshot } from './services/codex-service-tier.js';
 import { CodexCapacityMonitor } from './services/codex-capacity-monitor.js';
-import { readCodexModelSettingsCursor, spawnWithCodexModelLaunch, type CodexModelLaunchObservation } from './services/codex-model-selection.js';
+import { readCodexModelSettingsCursor, spawnWithCodexModelLaunch, type CodexModelLaunchObservation, type CodexModelPinApplied } from './services/codex-model-selection.js';
 import { loadCodexServiceTierCatalog, validateCodexServiceTier } from './services/codex-service-tier-catalog.js';
 import { WORKER_IPC_HANDLER_READY_EVENT } from './worker-ipc-preload.js';
 import { probeTraexHookTrustSupport, traexRejectedArgument } from './adapters/cli/traex-version.js';
@@ -1243,6 +1243,7 @@ const intentionallyRetiredBackends = new WeakSet<SessionBackend>();
 // (turn/start) instead of a tmux paste, and the pane runs `codex --remote`
 // attached to this engine's thread. All three are set together or none.
 let codexRpcEngine: CodexRpcEngine | undefined;
+let appliedCodexModelPin: CodexModelPinApplied | undefined;
 let remoteWsUrl: string | undefined;
 let remoteThreadId: string | undefined;
 let rpcDialogDismissTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1489,6 +1490,7 @@ async function stopOwnedProcessesForTraexSettlement(opts: { destroyBackend?: boo
 }
 
 function stopCodexRpcEngine(): Promise<boolean> {
+  appliedCodexModelPin = undefined;
   // Invalidate even when the engine has not yet been published: engageCodexRpc
   // may be awaiting a local engine/thread/probe while another IPC handler starts
   // a restart. That stale continuation must never republish the stopped engine.
@@ -2287,7 +2289,7 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
     // The app-server stamps the level only on a fresh thread/start (a resume
     // sends none and restores the thread's own); judge it with this
     // app-server's binary and env before it gets there.
-    const engineReasoningEffort = cfg.cliId === 'codex' && cfg.reasoningEffort && !wantResume
+    const engineReasoningEffort = cfg.cliId === 'codex' && cfg.reasoningEffort && (!wantResume || cfg.codexModelPinApply)
       ? await codexLaunchReasoningEffort(cfg, cliBin, engineEnv)
       : cfg.reasoningEffort;
     engine = new CodexRpcEngine({
@@ -2371,8 +2373,24 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
     // exists. Publish the independently attested engine root immediately so
     // current-actor remains available during that narrow startup window.
     publishLocalProcessAttestation(undefined, engine.appServerPid);
-    const threadId = wantResume ? await engine.resumeThread(cfg.cliSessionId!) : await engine.startThread();
+    const applyPin = cfg.cliId === 'codex' && cfg.codexModelPinApply
+      ? { ...cfg.codexModelPinApply, reasoningEffort: engineReasoningEffort } : undefined;
+    const pinStartedAtMs = Date.now();
+    let pinSettingsCursor: CodexModelLaunchObservation['settingsCursor'];
+    if (applyPin && wantResume) {
+      try {
+        const rollout = findCodexRolloutBySessionId(cfg.cliSessionId!, { codexHome: engineEnv.CODEX_HOME });
+        if (rollout) pinSettingsCursor = readCodexModelSettingsCursor(rollout)?.cursor;
+      } catch { /* The request-time boundary still preserves later native choices. */ }
+    }
+    const threadId = wantResume ? await engine.resumeThread(cfg.cliSessionId!, applyPin) : await engine.startThread();
     assertRpcEngagementCurrent();
+    if (applyPin) {
+      const applied = wantResume ? engine.appliedModelPin : { ...applyPin, nativeSessionId: threadId };
+      if (applied) appliedCodexModelPin = {
+        ...applied, startedAtMs: pinStartedAtMs, settingsCursor: pinSettingsCursor,
+      };
+    }
     const queueScheduledPrompt = !!(cfg.turnId && parseScheduledTurnId(cfg.turnId));
     let outcome: EngageOutcome = wantResume || queueScheduledPrompt ? 'resumed' : 'accepted';
     if (!wantResume && cfg.prompt && !queueScheduledPrompt) {
@@ -2579,7 +2597,7 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
       stopCodexRpcEngine();
       throw err;
     }
-    if (err instanceof TraexContextBudgetError) {
+    if (err instanceof TraexContextBudgetError || cfg.codexModelPinApply) {
       clearRpcEnginePidMarker();
       try { engine?.stop(); } catch { /* best effort */ }
       stopCodexRpcEngine();
@@ -32802,8 +32820,10 @@ function settleRestartAttemptOnReady(
       status: 'succeeded',
       category: 'prompt_ready',
       reliableTurnTerminal: cliAdapter?.reliableTurnTerminal === true,
+      ...(appliedCodexModelPin ? { appliedModelPin: appliedCodexModelPin } : {}),
       ...(topicEffort ? { topicEffort } : {}),
     });
+    appliedCodexModelPin = undefined;
     // The success receipt is the ONLY edge that closes the restart's status card
     // and lifts the daemon's workerReady fence, and until now nothing on either
     // side said whether it was sent. A `/restart` card that sat at 重启超时 while
@@ -45623,6 +45643,12 @@ async function spawnCliBody(
           if (path) nativeModelLaunch.settingsCursor = readCodexModelSettingsCursor(path)?.cursor;
         } catch { /* The timestamp boundary remains usable when no rollout is readable yet. */ }
       }
+      if (cfg.codexModelPinApply && appliedCodexModelPin?.setAt === cfg.codexModelPinApply.setAt) {
+        // RPC applied the model before the viewer spawn. Keep the earlier
+        // frontier, including any native user choice made before viewer ready.
+        nativeModelLaunch.startedAtMs = appliedCodexModelPin.startedAtMs ?? nativeModelLaunch.startedAtMs;
+        nativeModelLaunch.settingsCursor = appliedCodexModelPin.settingsCursor;
+      }
     }
     for (const key of protectedMcpEnvKeys) {
       delete childEnv[key];
@@ -45816,6 +45842,11 @@ async function spawnCliBody(
         });
       },
     });
+    if (cfg.codexModelPinApply && !codexRpcEngine && nativeModelLaunch?.nativeSessionId
+      && !('isReattach' in spawnBackend && spawnBackend.isReattach === true)) {
+      appliedCodexModelPin = { ...cfg.codexModelPinApply, nativeSessionId: nativeModelLaunch.nativeSessionId,
+        startedAtMs: nativeModelLaunch.startedAtMs, settingsCursor: nativeModelLaunch.settingsCursor };
+    }
     if (spawnedAntigravityAccountReport && antigravitySpawnStoreOptions
       && !('isReattach' in spawnBackend && spawnBackend.isReattach === true)) {
       send({
@@ -48859,7 +48890,8 @@ async function restartCliProcess(
           startScreenUpdates();
           startStuckDetector();
           try {
-            const restartCfg = { ...lastInitConfig, resume: true, prompt: '', cliSessionId: opts.exactResumeSessionId ?? rpcThreadId ?? lastInitConfig.cliSessionId };
+            const restartCfg = { ...lastInitConfig, resume: true, prompt: '', cliSessionId: opts.exactResumeSessionId ?? rpcThreadId ?? lastInitConfig.cliSessionId,
+              codexModelPinApply: takeCodexModelPinApply(lastInitConfig) };
             spawnedWorkingDir = restartCfg.workingDir;
             // Launch snapshot of this window. A folded request still pending
             // from before it is satisfied by this replacement (built from the
