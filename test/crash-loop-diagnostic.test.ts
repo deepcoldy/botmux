@@ -372,6 +372,7 @@ describe("crash-loop diagnostic terminal (daemon 'claude_exit' handler)", () => 
     expect(worker.send).toHaveBeenCalledWith({
       type: 'restart', attemptId: expect.any(String), reason: 'cli_crash',
       env: null, envUnset: null, envFingerprint: expect.any(String), model: null, larkToolBinding: true,
+      codexModelPinApply: null,
       replyDelivery: 'send',
       triggerUserAuth: null,
       codexRpcInput: false, traexAutoModel: null, startupCommands: null, launchShell: null,

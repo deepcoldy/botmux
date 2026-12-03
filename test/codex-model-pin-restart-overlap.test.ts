@@ -307,4 +307,33 @@ describe('Codex model pin restart overlaps', () => {
     store.init(appId);
     expect(store.getSession(ds.session.sessionId).codexModelSelection?.appliedPinSetAt).toBe(selected.setAt);
   });
+
+  it('retries a failed checkpoint with controlled timers and no second worker receipt', async () => {
+    const ds = subject();
+    appendFileSync(path, settings('A', 10));
+    now(200); writeSessionModelPin(ds, pin('C'));
+    const selected = ds.session.modelPin;
+    now(210); requestSessionRestart(ds, observer(), { applyModelPinNow: true });
+    const boundary = { startedAtMs: Date.now(), settingsCursor: readCodexModelSettingsCursor(path)?.cursor };
+    now(220); appendFileSync(path, settings('C', 220));
+    const request = ds.worker.send.mock.calls[0][0];
+    const receipt = { type: 'restart_result', attemptId: request.attemptId, status: 'succeeded',
+      appliedModelPin: { model: 'C', setAt: selected.setAt, nativeSessionId: sid, ...boundary } };
+    let failures = 0;
+    store.__testOnly_setBeforeRowPersist(() => {
+      if (failures++ === 0) throw new Error('injected transient checkpoint SQLITE_BUSY');
+    });
+    await message(ds, receipt);
+    expect(ds.workerReady).toBe(true);
+    expect(readPersistedSessionRows(dataDir, appId)[ds.session.sessionId]
+      .codexModelSelection?.appliedPinSetAt).toBeUndefined();
+
+    // No second restart_result is delivered: recovery must come from the daemon's
+    // own bounded retry, not from an artificial replay in the test.
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(readPersistedSessionRows(dataDir, appId)[ds.session.sessionId]
+      .codexModelSelection?.appliedPinSetAt).toBe(selected.setAt);
+    store.init(appId);
+    expect(store.getSession(ds.session.sessionId).codexModelSelection?.appliedPinSetAt).toBe(selected.setAt);
+  });
 });
