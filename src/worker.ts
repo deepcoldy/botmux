@@ -6,6 +6,7 @@ import { bytecloudBrokerEnabled } from './core/identity-policy.js';
 import { scrubBytedcliBrokerEnv } from './utils/child-env.js';
 import { isCliStartupFailure } from './core/cli-startup-failure.js';
 import { fingerprintPromptText, removePromptContextForTurn, rekeyPromptContextWithFallback } from './services/prompt-context-store.js';
+import { CLAUDE_NATIVE_WAKE_MARKER } from './services/claude-native-wake.js';
 import { readLatestNativeGoal, readNativeGoalForRollout } from './services/native-goal-state.js';
 import { WorkerSessionEventScope, type RuntimeEventBinding, type CapturedSessionOrigin } from './services/session-event-scope.js';
 import { admitSessionCommand } from './services/session-command-gateway.js';
@@ -527,6 +528,7 @@ import { WebTerminalInputController, WebTerminalInputWireState } from './core/we
 import { isTerminalColorQueryOnly } from './core/terminal-color-query.js';
 import { detectCodexComposerState } from './services/codex-composer-state.js';
 import { codexNativeComposerState, refreshCodexTerminalSession, codexTerminalSessionIsBound } from './services/codex-terminal-session.js';
+import { armPreStartDiagnostic, type PreStartDiagnostic } from './services/pre-start-diagnostic.js';
 import { refreshTraexTerminalSession, traexTerminalSessionIsBound, traexTerminalIdentityNeedsRefresh, traexTerminalInputBlocked } from './services/traex-terminal-session.js';
 import { splitTraexAdoptEvents } from './services/traex-transcript.js';
 import {
@@ -896,7 +898,7 @@ import type {
   SessionProbe,
   SessionShutdownDetachResult,
 } from './adapters/backend/types.js';
-import { tmuxEnv, probeTmuxFunctionalWithRetry, resolveTmuxVersionAtSessionBoundary, serverTmuxVersion, tmuxSupportsRemainOnExitFailed } from './setup/ensure-tmux.js';
+import { tmuxEnv, probeLiveTmuxServerVersion, probeTmuxFunctionalWithRetry, resolveTmuxVersionAtSessionBoundary, serverTmuxVersion, tmuxSupportsRemainOnExitFailed, type TmuxVersion } from './setup/ensure-tmux.js';
 import { probeZmxRuntime, zmxEnv } from './setup/ensure-zmx.js';
 import type { PersistentBackendTarget } from './adapters/backend/types.js';
 import { herdrConfigForSession } from './adapters/backend/types.js';
@@ -971,6 +973,7 @@ import {
 } from './core/kimi-cache-expiry.js';
 import { isAllowedStuckKeySequence, redactStuckPageTail, stuckScreenTail } from './core/stuck-page-catalog.js';
 import { turnFailureDiagnostics } from './services/turn-failure-diagnostics.js';
+import { parseObserveTailLines } from './services/observe-terminal-tail.js';
 import { processStuckWarningTuiKeys, shouldRearmStuckDetector } from './utils/stuck-key-guard.js';
 import { sendTuiKeySequence, submitTuiTextInput } from './utils/tui-input-delivery.js';
 import { snapshotToPng, snapshotToText, shouldCaptureScreen, isScreenSelfDriven } from './utils/transient-snapshot.js';
@@ -9139,7 +9142,9 @@ function setCaptureIdentity(
   }
   if (changed && (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode')) {
     minimaxFinalReceiver.reset();
-    clearAtomcodeRunnerIdleRecovery();
+    // typeof guard: unit-test harnesses extract this function and evaluate it
+    // in a Proxy scope that does not provide the module-level recovery helper.
+    if (typeof clearAtomcodeRunnerIdleRecovery === 'function') clearAtomcodeRunnerIdleRecovery();
   }
   currentBotmuxTurnId = turnId;
   currentBotmuxDispatchAttempt = dispatchAttempt;
@@ -12247,6 +12252,24 @@ let codexAppPosixOwnerLeasePromise: Promise<void> | undefined;
 let codexAppControlActiveSocket: Socket | undefined;
 let codexAppInterruptTarget: Extract<WorkerToDaemon, { type: 'codex_app_interrupt_target' }>['target'];
 const codexAppInterruptRequests = new Map<string, { socket: Socket; timer: NodeJS.Timeout }>();
+const atomcodeControlRequests = new Map<string, {
+  kind: 'effort' | 'config';
+  model?: string;
+  effort?: string;
+  timer: NodeJS.Timeout;
+}>();
+
+function failPendingAtomcodeControlRequests(status: 'unavailable' | 'error' = 'unavailable'): void {
+  for (const [requestId, request] of atomcodeControlRequests) {
+    clearTimeout(request.timer);
+    atomcodeControlRequests.delete(requestId);
+    send({
+      type: request.kind === 'effort' ? 'atomcode_effort_result' : 'atomcode_config_result',
+      requestId,
+      status,
+    });
+  }
+}
 
 function clearCodexAppInterruptTarget(): void {
   if (!codexAppInterruptTarget) return;
@@ -12331,6 +12354,7 @@ function stopCodexAppControlChannel(
   clearCodexAppInterruptTarget();
   for (const request of codexAppInterruptRequests.values()) clearTimeout(request.timer);
   codexAppInterruptRequests.clear();
+  failPendingAtomcodeControlRequests('unavailable');
   codexAppRunnerProcessIdentity = undefined;
   clearCodexAppEngineIdentity();
   // Attribution belongs to exactly one worker/control generation.  A fresh or
@@ -24531,6 +24555,49 @@ function notifyUncollectedStructuredTurns(turns: readonly CodexPendingTurn[]): v
 
 let pendingStructuredCaptureRetirement: Pick<CodexPendingTurn, 'turnId' | 'dispatchAttempt'> | undefined;
 
+// Object identity, not just the turn ID: a requeue/restored mark cannot
+// inherit what the old mark saw. No terminal bytes leave this worker.
+const preStartDiagnosticReaders = new WeakMap<CodexPendingTurn, () => PreStartDiagnostic | undefined>();
+
+function prepareCodexPreStartDiagnostic(
+  target: TmuxPipeBackend,
+  turnId: string,
+  input: string,
+  writeIsCurrent: () => boolean,
+): (() => void) | undefined {
+  // Only an isolated foreground submission with no older mark can attribute
+  // a new error. Restored, adopt, RPC, durable and type-ahead paths don't arm.
+  const [mark, other] = codexBridgeQueue.peek();
+  if (!mark || other || mark.turnId !== turnId || mark.started || mark.isLocal
+    || mark.restoredFromJournal || mark.dispatchAttempt !== undefined
+    || currentBotmuxTurnId !== turnId || currentBotmuxDispatchAttempt !== undefined) return;
+  const pid = target.cliPid;
+  const lifetime = cliLifetimeNonce;
+  const writes = cliGenerationTurnWrites;
+  const web = webTerminalInputGeneration;
+  const raw = rawInputWriteGeneration;
+  const interrupt = cliInterruptGeneration;
+  const grid = observedPaneGridRevision;
+  const current = () => writeIsCurrent() && target.cliPid === pid
+    && cliLifetimeNonce === lifetime && cliGenerationTurnWrites === writes
+    && webTerminalInputGeneration === web && rawInputWriteGeneration === raw
+    && cliInterruptGeneration === interrupt && observedPaneGridRevision === grid
+    && currentBotmuxTurnId === turnId && currentBotmuxDispatchAttempt === undefined;
+  const before = target.capturePreStartDiagnosticFrame();
+  if (!before || codexNativeComposerState(before, { allowCodex0146Hints: true }) !== 'empty') return;
+  const classify = armPreStartDiagnostic(before, input);
+  return () => {
+    if (!current()) return;
+    preStartDiagnosticReaders.set(mark, () => {
+      if (!current() || mark.started || mark.passedBySuccessor || mark.finalText !== undefined
+        || mark.taskStartedRollbackAtMs !== undefined) return;
+      const after = target.capturePreStartDiagnosticFrame();
+      return after && codexNativeComposerState(after, { allowCodex0146Hints: true }) === 'empty'
+        ? classify(after) : undefined;
+    });
+  };
+}
+
 /** Retired structured inputs must also leave the process-tree send queue.
  * Otherwise a later `botmux send` can promote an already-ended steer and
  * measure its old execution window, including idle time between turns. */
@@ -24572,6 +24639,51 @@ function retireStructuredTurnAttribution(turns: readonly Pick<CodexPendingTurn, 
   // Tombstones precede the read/merge/write so stale disk entries cannot
   // resurrect retired inputs during this write.
   writeCliPidMarker();
+}
+
+/**
+ * Whether an expired/dropped structured turn already has a PRECISE final
+ * answer delivered through the standalone `botmux send` path: an explicit
+ * `responseKind: 'final'` marker for the exact turn/attempt, inside the
+ * write-start window, that covers THIS conversation's chat/topic (target-less
+ * legacy markers keep their historical credit).
+ *
+ * This is intentionally stricter than the activity selector used by the
+ * uncollected-notice suppression (`submitActivityEvidenceSince(...) ===
+ * 'botmux-send'`): that selector only proves submission activity and accepts
+ * progress/auxiliary markers or finals detoured to another chat/topic. Those
+ * do not prove the current task was answered, so they must not suppress the
+ * `no_transcript_start` projection. The prune/drop settlements encode this
+ * strict result on `turn_input_superseded`; the daemon skips the interrupted
+ * write only when it is true.
+ */
+function structuredTurnHasFinalSendEvidence(turn: CodexPendingTurn): boolean {
+  const ownThread = {
+    sessionId,
+    chatId: lastInitConfig?.chatId,
+    rootMessageId: lastInitConfig?.rootMessageId,
+  };
+  const sinceMs = inputDeliveryEvidence.writeStartedAtMs({
+    turnId: turn.turnId,
+    dispatchAttempt: turn.dispatchAttempt,
+    cliGeneration: cliSpawnGeneration,
+  }) ?? turn.markTimeMs ?? Date.now();
+  return readSendMarkers().some(marker =>
+    marker.turnId === turn.turnId
+    && marker.dispatchAttempt === turn.dispatchAttempt
+    && isAuthoritativeSubmitSendMarker(marker, {
+      turnId: turn.turnId,
+      dispatchAttempt: turn.dispatchAttempt,
+    }, { sessionId, sinceMs })
+    && finalBridgeSendMarkerCoversOwnThread(ownThread, marker)
+    // The shared own-thread helper gives `current_session_send` credit on the
+    // same chat without comparing roots; for the per-topic state projection an
+    // explicit marker root must also be THIS topic's root. Target-less legacy
+    // markers and chat-scope sessions (no current root) keep their credit.
+    && (!ownThread.rootMessageId
+      || !marker.targetRootMessageId
+      || marker.targetRootMessageId === ownThread.rootMessageId),
+  );
 }
 
 /** Expire confirmed or attribution-only unstarted queue heads at an explicit worker
@@ -24640,10 +24752,15 @@ function pruneExpiredStructuredHeadsAndEmit(source: string): boolean {
           settledByTerminal.add(turn);
         } else if (!turn.isLocal && turn.turnId) {
           if (typeof send === 'function') {
+            const preStartDiagnostic = typeof preStartDiagnosticReaders === 'undefined' ? undefined
+              : preStartDiagnosticReaders.get(turn)?.();
+            const finalSendDelivered = structuredTurnHasFinalSendEvidence(turn);
             send({
               type: 'turn_input_superseded',
               turnId: turn.turnId,
-              reason: 'structured_pre_start_expired',
+              reason: turn.passedBySuccessor ? 'bridge_head_of_line_dropped' : 'structured_pre_start_expired',
+              ...(preStartDiagnostic ? { preStartDiagnostic } : {}),
+              ...(finalSendDelivered ? { finalSendDelivered: true } : {}),
               rememberTerminal: false,
             });
           }
@@ -24671,6 +24788,11 @@ function pruneExpiredStructuredHeadsAndEmit(source: string): boolean {
   log(`${source}: expired ${dropped.length} structured head(s) without transcript start (${dropped.map(turn => turn.turnId).join(', ')})`);
   const turnsNeedingNotice = uncollectedTurnsNeedingNotice(dropped, {
     settledByTerminal,
+    // NOTE: the notice suppression intentionally keeps the BROAD activity
+    // selector (progress/auxiliary/any send activity counts as "the turn was
+    // already noticed/answered enough to skip the uncollected warning"). The
+    // stricter final-only/own-thread predicate `structuredTurnHasFinalSendEvidence`
+    // is used only for the new `finalSendDelivered` state-projection gate.
     hasOwnNotice: turn => structuredTurnsWithSubmitNotice.delete(turn.turnId)
       || submitFailureChains.has({
         turnId: turn.turnId,
@@ -30505,6 +30627,35 @@ async function handleTrustedCodexAppMarker(
     });
     return true;
   }
+  if ((kind === 'effort_result' || kind === 'config_result') && lastInitConfig?.cliId === 'atomcode') {
+    if (typeof payload.requestId !== 'string') return false;
+    const expectedKind = kind === 'effort_result' ? 'effort' : 'config';
+    const pending = atomcodeControlRequests.get(payload.requestId);
+    if (!pending || pending.kind !== expectedKind) return false;
+    if (!['applied', 'future_only', 'invalid', 'unavailable', 'error'].includes(String(payload.status))
+      || (payload.reason !== undefined
+        && (payload.status !== 'future_only' || payload.reason !== 'cli_next_turn'))
+      || (payload.choices !== undefined && (!Array.isArray(payload.choices)
+        || payload.choices.length > 256
+        || !payload.choices.every(choice => typeof choice === 'string')))) return false;
+    clearTimeout(pending.timer);
+    atomcodeControlRequests.delete(payload.requestId);
+    if (payload.status === 'applied' || payload.status === 'future_only') {
+      if (pending.model) lastInitConfig.model = pending.model;
+      if (pending.effort && isCodexReasoningEffort(pending.effort)) {
+        lastInitConfig.reasoningEffort = pending.effort;
+      }
+    }
+    const resultFields = {
+      requestId: payload.requestId,
+      status: payload.status as import('./types.js').CodexAppEffortResult['status'],
+      ...(payload.choices ? { choices: payload.choices as string[] } : {}),
+      ...(payload.reason ? { reason: payload.reason as import('./types.js').CodexAppEffortResult['reason'] } : {}),
+    };
+    if (expectedKind === 'effort') send({ type: 'atomcode_effort_result', ...resultFields });
+    else send({ type: 'atomcode_config_result', ...resultFields });
+    return true;
+  }
   if (kind === 'effort_result' && isCodexAppCliId(lastInitConfig?.cliId)) {
     if (typeof payload.requestId !== 'string'
       || !['applied', 'future_only', 'invalid', 'unavailable', 'error'].includes(String(payload.status))
@@ -33599,11 +33750,13 @@ function notifyAmbiguousSubmissionRecovery(
  *  fast transcript append; a failed write must undo only an UNSTARTED mark.
  *  Cleanup itself does not synthesize ready: an unverified mark never blocks,
  *  and any verified pre-start lease is bounded and owns its expiry re-drive. */
-function dropFailedBridgeMark(bridgeTurnId?: string, dispatchAttempt?: number): void {
+function dropFailedBridgeMark(bridgeTurnId?: string, dispatchAttempt?: number, diagnoseNoStart = false): void {
   if (!bridgeTurnId) return;
   structuredTurnsWithSubmitNotice.delete(bridgeTurnId);
   const dropped = bridgeQueue.dropPendingTurn(bridgeTurnId, dispatchAttempt);
   const droppedStructured = codexBridgeQueue.dropPendingTurn(bridgeTurnId, dispatchAttempt);
+  const preStartDiagnostic = diagnoseNoStart && droppedStructured && typeof preStartDiagnosticReaders !== 'undefined'
+    ? preStartDiagnosticReaders.get(droppedStructured)?.() : undefined;
   if (dropped) {
     if (dropped.contentFingerprint) bridgeFingerprintScanLastMs.delete(dropped.contentFingerprint);
     journalBridgeTurnClear(bridgeTurnId, dispatchAttempt);
@@ -33611,10 +33764,9 @@ function dropFailedBridgeMark(bridgeTurnId?: string, dispatchAttempt?: number): 
   }
   if (droppedStructured) {
     log(`Structured bridge mark dropped after submit failure (turnId=${bridgeTurnId}) — later buffered turns were rechecked.`);
-    // dropPendingTurn can replay a buffered successor user+final pair. Drain
-    // it in the same explicit mutation path; leaving completion production to
-    // a later transcript event can strand fallback output indefinitely.
-    emitReadyCodexTurns();
+    // Preserve the established drain order unless we have to publish an
+    // attributable no-start outcome before a buffered successor's final.
+    if (!preStartDiagnostic) emitReadyCodexTurns();
   }
   // Durable attempts (dispatchAttempt !== undefined) are settled by
   // emitDurableTerminal -> turn_terminal. Ordinary (non-durable) turns only
@@ -33625,13 +33777,21 @@ function dropFailedBridgeMark(bridgeTurnId?: string, dispatchAttempt?: number): 
     && (dropped || droppedStructured)
     && !(dropped?.isLocal ?? droppedStructured?.isLocal)
     && typeof send === 'function') {
+    // Same strict final-only/own-thread evidence as the prune expiry path: a
+    // diagnostic-backed submit-failed drop must not re-project an already
+    // answered turn as no_transcript_start when its precise final was delivered.
+    const finalSendDelivered = !!droppedStructured
+      && structuredTurnHasFinalSendEvidence(droppedStructured);
     send({
       type: 'turn_input_superseded',
       turnId: bridgeTurnId,
       reason: 'submit_failed_bridge_mark_dropped',
+      ...(preStartDiagnostic ? { preStartDiagnostic } : {}),
+      ...(finalSendDelivered ? { finalSendDelivered: true } : {}),
       rememberTerminal: false,
     });
   }
+  if (preStartDiagnostic) emitReadyCodexTurns();
 }
 
 /** The non-durable "input not confirmed" notice, enriched with the screen it
@@ -34292,7 +34452,10 @@ function scheduleSubmitFailureNotify(
       && typeof queuedActivationReceipts?.has === 'function'
       && queuedActivationReceipts.has(turnIdentity.queuedActivationToken);
     if (!retainQuarantinedReceipt && !keepMarkForWatchedActivation) {
-      dropFailedBridgeMark(bridgeTurnId, turnIdentity?.dispatchAttempt);
+      // A deferred exact receipt check can finish before the start lease.
+      // A read-back tied to this paste can report the same no-start failure
+      // without delaying cleanup or treating every unconfirmed input as sent.
+      dropFailedBridgeMark(bridgeTurnId, turnIdentity?.dispatchAttempt, structuredTarget && !!recheck);
     }
     redriveRejectedStructuredReady();
     log(`Deferred recheck still missing — notifying user. preview="${preview}"`);
@@ -36621,6 +36784,10 @@ async function flushPending(): Promise<void> {
             pendingMessages.unshift(item);
           }
           deferredQueueOwned = writeAdapter.writeInputDefersPreparation === true;
+          const tracePreStart = writeAdapter.id === 'codex' && !lastInitConfig?.adoptMode
+            && !durableWrite && !isScheduledWrite && codexBridgeActive
+            && writeBackend instanceof TmuxPipeBackend;
+          let acknowledgePreStartPaste: (() => void) | undefined;
           const transaction = await runAmbiguousSubmissionTransaction(
             writeBackend,
             () => runScheduledCliInputWrite(item, scheduledWriteIsCurrent,
@@ -36678,9 +36845,16 @@ async function flushPending(): Promise<void> {
                   const committedIndex = pendingMessages.indexOf(item);
                   if (committedIndex < 0) return false;
                   pendingMessages.splice(committedIndex, 1);
+                  if (tracePreStart && bridgeTurnId && bridgeTurnId === item.turnId
+                    && cliSubmissionInFlight?.composerOwned) {
+                    acknowledgePreStartPaste = prepareCodexPreStartDiagnostic(
+                      writeBackend, bridgeTurnId, submittedText, writeContinuationIsCurrent,
+                    );
+                  }
                   return true;
                 } } : {}),
                 onInputPrepared: content => { submittedText = content; },
+                ...(tracePreStart ? { onPasteAcknowledged: () => acknowledgePreStartPaste?.() } : {}),
                 ...(lastInitConfig?.cliId === 'codex'
                   && !lastInitConfig.adoptMode && lastInitConfig.promptInjection !== 'none'
                   ? { correlateTranscript: true as const } : {}),
@@ -40245,10 +40419,20 @@ async function spawnCliBody(
       if (placement.probe !== 'missing' && placement.socketName !== preferredTmuxSocket) {
         log(`tmux session ${tmuxSessionName} stays on ${tmuxServerLabel(placement.socketName)} (probe=${placement.probe}); new sessions use ${tmuxServerLabel(preferredTmuxSocket)}`);
       }
+      let liveServerVersion: TmuxVersion | null = null;
       const resolved = resolveTmuxBackendGate({
         probeSession: () => placement.probe,
         binaryOnPath: () => locateExecutable('tmux', tmuxEnv()) !== null,
-        probeFunctional: () => probeTmuxFunctionalWithRetry(),
+        probeFunctional: () => {
+          // A launch that removes either key can change which server or
+          // client it uses. Per-bot pane injections do not affect this check.
+          const changesTmuxEnv = ['TMUX_TMPDIR', 'PATH'].some(key =>
+            cfg.envUnset?.includes(key) || protectedMcpEnvKeys.includes(key));
+          if (!changesTmuxEnv) {
+            liveServerVersion = probeLiveTmuxServerVersion(placement.socketName);
+          }
+          return liveServerVersion ? { ok: true } : probeTmuxFunctionalWithRetry();
+        },
       });
       resolvedTmuxSessionProbe = resolved.probe;
       available = resolved.available;
@@ -40276,7 +40460,7 @@ async function spawnCliBody(
       // (77/127) are reported there as well. The notice gates nothing.
       if (!hasLoggedTmuxVersionSelfCheck) {
         const clientVersion = resolveTmuxVersionAtSessionBoundary();
-        const tmuxVersion = serverTmuxVersion(tmuxSocketArgs(resolvedTmuxSocketName), clientVersion);
+        const tmuxVersion = liveServerVersion ?? serverTmuxVersion(tmuxSocketArgs(resolvedTmuxSocketName), clientVersion);
         const vlabel = tmuxVersion ? `${tmuxVersion.major}.${tmuxVersion.minor}` : 'unknown';
         // Surface the upgrade window explicitly: old server still answering
         // the socket while a newer binary sits on PATH.
@@ -42430,6 +42614,10 @@ async function spawnCliBody(
     if (marker) { effectiveCliSessionId = marker.cliSessionId; persistCliSessionId(marker.cliSessionId); }
   }
   const tier2ForceFresh = effectiveResume && consecutiveInWorkerRestarts >= 2
+    // A DSH SDK restart must retain its exact native conversation even after
+    // repeated failures (missing history, old SDK, lock contention). Demotion
+    // would discard the persisted id and silently replace the conversation.
+    && cliAdapter.id !== 'dsh'
     && codexAutoUpgrade?.stage !== 'restoring' && !opts.exactResumeSessionId;
   // Tier 0: see block comment above. The adapter itself drops --resume when
   // the id is missing (its buildArgs starts fresh); demoting HERE keeps
@@ -42806,6 +42994,7 @@ async function spawnCliBody(
     }
   }
   const perBotInjectEnv = botInjectedEnv(cfg.env, cfg.envPolicy, cfg.protectedMcpPolicy);
+  delete perBotInjectEnv[CLAUDE_NATIVE_WAKE_MARKER];
   if (cfg.bytedcliContainment) scrubBytedcliBrokerEnv(perBotInjectEnv);
   const boundLark = !!process.env.SESSION_DATA_DIR && usesLarkToolBinding(cfg, process.env.SESSION_DATA_DIR, isWorkflowWorker());
   if (!boundLark && process.env.SESSION_DATA_DIR) {
@@ -43122,6 +43311,10 @@ async function spawnCliBody(
   // namespaced BOTMUX_LARK_APP_ID injected below; the worker keeps its own
   // bare creds (forkWorker) for lark-upload. See utils/child-env.ts.
   const childEnv = buildSessionChildEnv(process.env, cfg.envPolicy, cfg.envUnset, cfg.protectedMcpPolicy);
+  // Literal key equal to CLAUDE_NATIVE_WAKE_MARKER: this env block is
+  // source-sliced and vm-evaluated by worker-protected-egress-observability
+  // test, whose sandbox does not provide the module import binding.
+  delete childEnv['BOTMUX_CLAUDE_NATIVE_WAKE'];
   // Pair the CLI with the helper from the SAME frozen release. Without this
   // the CLI may lazily locate a helper next to the mutable install entry,
   // which can already be the next version.
@@ -47705,7 +47898,7 @@ async function spawnCliBody(
     }
     if (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode') {
       minimaxFinalReceiver.reset();
-      clearAtomcodeRunnerIdleRecovery();
+      if (typeof clearAtomcodeRunnerIdleRecovery === 'function') clearAtomcodeRunnerIdleRecovery();
     }
     lastCliExitServerReplaced = exitMarksServerReplaced({
       intentionalRestart,
@@ -48399,7 +48592,7 @@ function killCli(opts: {
 } = {}): void {
   if (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode') {
     minimaxFinalReceiver.reset();
-    clearAtomcodeRunnerIdleRecovery();
+    if (typeof clearAtomcodeRunnerIdleRecovery === 'function') clearAtomcodeRunnerIdleRecovery();
   }
   resetAntigravityNativeQuotaLog();
   activeTransientRateLimit = undefined;
@@ -48699,6 +48892,7 @@ async function restartCliProcess(
   // until killCli/spawnCli would leave a window where an old timer can mutate
   // the next durable attempt while destroySession is still awaiting.
   cliSpawnGeneration += 1;
+  failPendingAtomcodeControlRequests('unavailable');
   // Authorization is always generation-scoped: an unrelated later restart drops it.
   authorizedQueuedActivationReplays.clear();
   if (opts.allowUnconfirmedActivationReplay) authorizeUnconfirmedQueuedActivationReplay();
@@ -55709,6 +55903,51 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       break;
     }
 
+    case 'atomcode_effort':
+    case 'atomcode_config': {
+      const kind = msg.type === 'atomcode_effort' ? 'effort' : 'config';
+      const resultType = kind === 'effort' ? 'atomcode_effort_result' : 'atomcode_config_result';
+      const model = msg.type === 'atomcode_config' && typeof msg.model === 'string' && msg.model.trim()
+        ? msg.model.trim()
+        : undefined;
+      const effort = typeof msg.effort === 'string' && msg.effort.trim()
+        ? msg.effort.trim()
+        : undefined;
+      if (lastInitConfig?.cliId !== 'atomcode' || !backend
+        || isFlushing || commandLineWritesPending > 0 || cliRestartInProgress
+        || lastInitConfig.adoptMode || atomcodeControlRequests.size >= 32
+        || atomcodeControlRequests.has(msg.requestId)
+        || (kind === 'effort' && !effort)
+        || (kind === 'config' && !model && !effort)) {
+        send({ type: resultType, requestId: msg.requestId, status: 'unavailable' });
+        break;
+      }
+      const payload = kind === 'effort'
+        ? { type: 'effort', requestId: msg.requestId, effort }
+        : { type: 'config', requestId: msg.requestId, ...(model ? { model } : {}), ...(effort ? { effort } : {}) };
+      const frame = Buffer.from(JSON.stringify(payload)).toString('base64');
+      const timer = setTimeout(() => {
+        if (atomcodeControlRequests.delete(msg.requestId)) {
+          send({ type: resultType, requestId: msg.requestId, status: 'error' });
+        }
+      }, 15_000);
+      timer.unref?.();
+      atomcodeControlRequests.set(msg.requestId, { kind, model, effort, timer });
+      try {
+        // SessionBackend.write returns `void | boolean` (e.g. ZmxBackend returns undefined on success).
+        if (backend.write(`::botmux-atomcode:${frame}\n`) === false) {
+          clearTimeout(timer);
+          atomcodeControlRequests.delete(msg.requestId);
+          send({ type: resultType, requestId: msg.requestId, status: 'error' });
+        }
+      } catch {
+        clearTimeout(timer);
+        atomcodeControlRequests.delete(msg.requestId);
+        send({ type: resultType, requestId: msg.requestId, status: 'error' });
+      }
+      break;
+    }
+
     case 'terminal_effort_writeback_ack': {
       if (terminalEffortPendingChoice?.nonce === msg.nonce) {
         terminalEffortSavedNonce = msg.nonce;
@@ -56489,8 +56728,25 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
     }
 
     case 'prompt_submitted': {
+      const nativeWake = msg.nativeWake;
+      // This wake check was sent for the old owner. A delayed IPC must not
+      // treat a successor's turn as an unrecognized local submit.
+      if (nativeWake?.turnId && activeTurnAuthority.snapshot()?.turnId && !activeTurnAuthority.matches(nativeWake)) {
+        send({ type: 'prompt_submitted_processed', requestId: nativeWake.requestId, disposition: 'stale' });
+        break;
+      }
       const wasPromptReady = isPromptReady;
       revokePromptReadiness();
+      // Native origin alone does not make a task our own. The launching turn's
+      // hold already knows the tasks it owns, before delivery is in JSONL.
+      if (nativeWake?.turnId && backgroundAuthorityHold.isBackgroundHeld()
+        && backgroundAuthorityHold.holds(nativeWake.turnId, nativeWake.dispatchAttempt)
+        && activeTurnAuthority.matches(nativeWake)
+        && backgroundAuthorityHold.ownsWakeTasks(nativeWake.taskIds)) {
+        idleDetector?.reset();
+        send({ type: 'prompt_submitted_processed', requestId: nativeWake.requestId, disposition: 'retained' });
+        break;
+      }
       // Attribution by content fingerprint, not arrival time: a keep-alive
       // injection submits through this same generic UserPromptSubmit hook, and
       // its hook can arrive before or after a human submit (independent HTTP
@@ -56503,7 +56759,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       for (const [fp, at] of inFlightKeepaliveFingerprints) {
         if (now - at >= KEEPALIVE_HOOK_CLAIM_MS) inFlightKeepaliveFingerprints.delete(fp);
       }
-      const fromKeepalive = typeof msg.fingerprint === 'string'
+      const fromKeepalive = !nativeWake && typeof msg.fingerprint === 'string'
         && inFlightKeepaliveFingerprints.has(msg.fingerprint);
       if (fromKeepalive) inFlightKeepaliveFingerprints.delete(msg.fingerprint!);
       // Provenance is independent of the ready→working screen edge: emit it for
@@ -56525,7 +56781,8 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           ...(fromKeepalive ? {} : { directSubmit: true }),
         });
       }
-      const submitted: WrittenInputIdentity | undefined = typeof writtenInputs.takeSubmittedIdentity === 'function'
+      const submitted: WrittenInputIdentity | undefined = nativeWake ? undefined
+        : typeof writtenInputs.takeSubmittedIdentity === 'function'
         ? writtenInputs.takeSubmittedIdentity(msg)
         : (() => {
             // worker-function-harness fixtures written before attempt-aware
@@ -56534,11 +56791,12 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             return turnId ? { turnId } : undefined;
           })();
       const submittedTurnId = submitted?.turnId;
-      if (typeof backgroundAuthorityHold !== 'undefined' && backgroundAuthorityHold.isBackgroundHeld()
+      const supersedesHold = typeof backgroundAuthorityHold !== 'undefined' && backgroundAuthorityHold.isBackgroundHeld()
         && typeof supersedeBackgroundAuthorityHold === 'function'
         && (!submittedTurnId
           || submittedTurnId === backgroundAuthorityHold.owner()?.turnId
-          || (typeof retiredTurnIds !== 'undefined' && retiredTurnIds.has(submittedTurnId)))) {
+          || (typeof retiredTurnIds !== 'undefined' && retiredTurnIds.has(submittedTurnId)));
+      if (supersedesHold) {
         supersedeBackgroundAuthorityHold('superseded_by_local_turn');
       }
       if (submitted) {
@@ -56551,6 +56809,8 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           ...(submitted.dispatchAttempt !== undefined ? { dispatchAttempt: submitted.dispatchAttempt } : {}),
         });
       }
+      if (nativeWake) send({ type: 'prompt_submitted_processed', requestId: nativeWake.requestId,
+        disposition: supersedesHold ? 'revoked' : 'ordinary' });
       break;
     }
 
@@ -57178,9 +57438,45 @@ function clearDeferredSessionReady(): void {
   for (const entry of deferredSessionReady.splice(0)) clearTimeout(entry.timer);
 }
 
+let observeTailReadInFlight = false;
+async function readObserveTerminalTail(msg: Extract<DaemonToWorker, { type: 'observe_terminal_tail' }>): Promise<void> {
+  if (msg.sessionId !== sessionId) return;
+  const target = backend;
+  const lifetime = cliLifetimeNonce;
+  const epoch = cliRestartEpoch;
+  const lines = parseObserveTailLines(msg.lines);
+  const isCurrent = (): boolean => (
+    sessionId === msg.sessionId && backend === target && cliLifetimeNonce === lifetime && cliRestartEpoch === epoch
+    && !cliRestartInProgress && !closeRequested && !closeRequestInFlightId && !preparedCloseRequestId
+    && !shutdownDetachRequestId && !fatalWorkerErrorPending && !parentExitShutdown
+  );
+  let tail: string[] | undefined;
+  if (lines !== undefined && target?.captureRecentText && !observeTailReadInFlight && isCurrent()) {
+    observeTailReadInFlight = true;
+    try {
+      const rows = await target.captureRecentText(lines, {
+        ...process.env, ...lastInitConfig?.env, BOTMUX_LARK_APP_SECRET: lastInitConfig?.larkAppSecret ?? process.env.BOTMUX_LARK_APP_SECRET,
+      });
+      if (isCurrent()) tail = rows;
+    } catch {
+      // Errors from terminal tools may include captured output. Never log them.
+    } finally {
+      observeTailReadInFlight = false;
+    }
+  }
+  if (process.connected) {
+    const reply: WorkerToDaemon = { type: 'observe_terminal_tail_result', requestId: msg.requestId, sessionId: msg.sessionId,
+      ...(tail === undefined ? {} : { lines: tail }) };
+    try { process.send?.(reply, () => {}); } catch { /* parent disconnected */ }
+  }
+}
+
 function dispatchDaemonMessage(raw: unknown, handle: unknown): unknown {
   const msg = raw as DaemonToWorker;
   if (!msg || typeof msg !== 'object') return;
+  // Host-only observation intentionally bypasses the command lifecycle and
+  // must never restore focus, publish worker state or write to the terminal.
+  if (msg.type === 'observe_terminal_tail') return readObserveTerminalTail(msg);
   const binding = workerSessionEventScope?.currentBinding();
   if (msg.type === 'session_ready' && binding?.authorizationPending) {
     deferSessionReadyUntilRuntimeAssigned(msg, handle);
@@ -57199,6 +57495,8 @@ function dispatchDaemonMessage(raw: unknown, handle: unknown): unknown {
         if (msg.type === 'cancel_queued_turn') send({ type: 'queued_turn_cancel_result', requestId: msg.requestId, turnId: msg.turnId, status: 'restart_required' });
         if (msg.type === 'interrupt_turn') send({ type: 'turn_interrupt_result', requestId: msg.requestId, turnId: msg.turnId, delivered: false, reason: 'stale_turn' });
         if (msg.type === 'codex_app_interrupt') send({ type: 'codex_app_interrupt_result', requestId: msg.requestId, status: 'stale_turn' });
+        if (msg.type === 'atomcode_effort') send({ type: 'atomcode_effort_result', requestId: msg.requestId, status: 'unavailable' });
+        if (msg.type === 'atomcode_config') send({ type: 'atomcode_config_result', requestId: msg.requestId, status: 'unavailable' });
         if (msg.type === 'restart' && msg.attemptId) send({ type: 'restart_result', attemptId: msg.attemptId, status: 'failed', category: 'spawn_failed', untouched: true });
       };
       if (target) workerSessionEventScope.run(target, reject, msg.sessionCommand?.execution, msg.sessionCommand?.operationId);

@@ -436,8 +436,11 @@ export function SettingsPage() {
       const body = await r.json().catch(() => ({}));
       if (!mountedRef.current) return;
       if (!r.ok) {
+        const message = [body?.error, body?.detail].find(
+          (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0,
+        );
         setUpStatus(null);
-        setUpStatusError(body?.error ?? `HTTP ${r.status}`);
+        setUpStatusError(message ?? `HTTP ${r.status}`);
         return;
       }
       setUpStatus(body as UpdateStatus);

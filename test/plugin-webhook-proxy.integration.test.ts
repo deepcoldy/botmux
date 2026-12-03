@@ -191,10 +191,11 @@ describe('live Dashboard integration: plugin webhooks + authenticated service pr
           manifest: { schemaVersion: 1, id: pluginId, service: { mode: 'manual' } },
           contributions: {
             service: { entry: 'service/index.js', mode: 'manual' },
+            substituteIntent: { schemaVersion: 1, endpoint: '/internal/classify' },
             webhooks: {
               schemaVersion: 1,
               maxBodyBytes: 128,
-              routes: [{ path: '/events' }],
+              routes: [{ path: '/events' }, { path: '/intent', endpoint: '/INTERNAL/%63lassify' }],
             },
           },
           installedAt: new Date().toISOString(),
@@ -263,6 +264,10 @@ describe('live Dashboard integration: plugin webhooks + authenticated service pr
     const undeclared = await loopbackFetch(`${base}/webhook/plugin/${pluginId}/unknown`, { method: 'POST', body: '{}' });
     expect(undeclared.status).toBe(404);
     expect(await undeclared.json()).toEqual({ ok: false, error: 'webhook_route_not_found' });
+
+    const internalIntent = await loopbackFetch(`${base}/webhook/plugin/${pluginId}/intent`, { method: 'POST', body: '{}' });
+    expect(internalIntent.status).toBe(404);
+    expect(received).toHaveLength(1);
 
     const oversized = await loopbackFetch(`${base}/webhook/plugin/${pluginId}/events`, {
       method: 'POST',
