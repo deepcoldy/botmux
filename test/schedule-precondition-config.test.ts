@@ -21,6 +21,14 @@ import {
   stageSchedulePrecondition,
 } from '../src/services/schedule-precondition-store.js';
 import {
+  bindRuntimeTaskRootMessageId,
+  getRuntimeTask,
+  repairAuthoritativePreconditionBindings,
+  setScheduleAuthorityStore,
+  updateRuntimeTaskState,
+} from '../src/core/scheduler.js';
+import { ScheduleAuthorityStore } from '../src/services/schedule-authority-store.js';
+import {
   createTaskWithOptionalPrecondition,
   removeTaskWithPrecondition,
   toggleTaskDeliveryWithPrecondition,
@@ -629,4 +637,229 @@ it('rebinds the protected Bash input after a Dashboard calendar edit', () => {
   expect(resolveSchedulePrecondition(getTask(task.id)!, APP_ID)).toMatchObject({ kind: 'configured', enabled: true });
   expect(updateTaskWithOptionalPrecondition(task.id, { calendar: null }, APP_ID)).toMatchObject({ ok: true });
   expect(resolveSchedulePrecondition(getTask(task.id)!, APP_ID)).toMatchObject({ kind: 'configured' });
+});
+
+describe('runtime rootMessageId binding with Bash preconditions and authority store', () => {
+  let authority: ScheduleAuthorityStore;
+
+  beforeEach(() => {
+    authority = ScheduleAuthorityStore.open(config.session.dataDir);
+    authority.initializeApp(APP_ID, []);
+    setScheduleAuthorityStore(authority);
+  });
+
+  afterEach(() => {
+    setScheduleAuthorityStore(null);
+    authority.close();
+  });
+
+  it('keeps dedicated task-position preconditions valid across Run 1 materialization, Run 2, and later edits', async () => {
+    const created = createTaskWithOptionalPrecondition({
+      ...createParams('task topic guarded'),
+      executionPosition: 'task',
+      scope: 'thread',
+    }, APP_ID, 'printf 1');
+    expect(created.rootMessageId).toBeUndefined();
+
+    // Run 1: precondition passes and host materializes the dedicated topic root.
+    const run1Execute = vi.fn(async () => {
+      expect(bindRuntimeTaskRootMessageId(created.id, 'om_task_topic_1', APP_ID, 'task-materialize')).toBe(true);
+    });
+    await expect(executeScheduledTaskWithPrecondition(created, APP_ID, run1Execute)).resolves.toBe('executed');
+    expect(run1Execute).toHaveBeenCalledOnce();
+
+    const afterRun1 = getRuntimeTask(created.id, APP_ID)!;
+    expect(afterRun1.rootMessageId).toBe('om_task_topic_1');
+
+    // Run 2: precondition resolves against the materialized root without canonical_input_mismatch.
+    const run2Execute = vi.fn(async () => undefined);
+    await expect(executeScheduledTaskWithPrecondition(afterRun1, APP_ID, run2Execute)).resolves.toBe('executed');
+    expect(run2Execute).toHaveBeenCalledOnce();
+
+    // Dashboard edit after materialization keeps the dedicated root and succeeds cleanly.
+    const edited = updateTaskWithOptionalPrecondition(created.id, { prompt: 'updated prompt' }, APP_ID);
+    expect(edited).toMatchObject({ ok: true, hasPrecondition: true });
+    expect(edited.task?.rootMessageId).toBe('om_task_topic_1');
+    const run3Execute = vi.fn(async () => undefined);
+    await expect(executeScheduledTaskWithPrecondition(edited.task!, APP_ID, run3Execute)).resolves.toBe('executed');
+    expect(run3Execute).toHaveBeenCalledOnce();
+
+    // Tampering with rootMessageId or prompt outside the trusted path still fails closed.
+    const tamperedRootRun = vi.fn(async () => undefined);
+    await expect(executeScheduledTaskWithPrecondition(
+      { ...edited.task!, rootMessageId: 'om_hijacked_topic' },
+      APP_ID,
+      tamperedRootRun,
+    )).rejects.toMatchObject({ code: 'canonical_input_mismatch' });
+    expect(tamperedRootRun).not.toHaveBeenCalled();
+
+    const tamperedPromptRun = vi.fn(async () => undefined);
+    await expect(executeScheduledTaskWithPrecondition(
+      { ...edited.task!, prompt: 'malicious prompt' },
+      APP_ID,
+      tamperedPromptRun,
+    )).rejects.toMatchObject({ code: 'canonical_input_mismatch' });
+    expect(tamperedPromptRun).not.toHaveBeenCalled();
+  });
+
+  it('keeps followActive topic preconditions valid across landing-point moves', async () => {
+    const created = createTaskWithOptionalPrecondition({
+      ...createParams('follow active guarded'),
+      executionPosition: 'topic',
+      scope: 'thread',
+      rootMessageId: 'om_initial_topic',
+      followActive: true,
+    }, APP_ID, 'printf 1');
+
+    await expect(executeScheduledTaskWithPrecondition(created, APP_ID, async () => {
+      expect(bindRuntimeTaskRootMessageId(created.id, 'om_moved_human_topic', APP_ID, 'follow-active')).toBe(true);
+    })).resolves.toBe('executed');
+
+    const moved = getRuntimeTask(created.id, APP_ID)!;
+    expect(moved.rootMessageId).toBe('om_moved_human_topic');
+    const run2Execute = vi.fn(async () => undefined);
+    await expect(executeScheduledTaskWithPrecondition(moved, APP_ID, run2Execute)).resolves.toBe('executed');
+    expect(run2Execute).toHaveBeenCalledOnce();
+  });
+
+  it('keeps new-topic preconditions valid across Run 1 and Run 2 without mutating task root', async () => {
+    const created = createTaskWithOptionalPrecondition({
+      ...createParams('new topic guarded'),
+      executionPosition: 'new-topic',
+      scope: 'chat',
+    }, APP_ID, 'printf 1');
+
+    const execute = vi.fn(async () => undefined);
+    await expect(executeScheduledTaskWithPrecondition(created, APP_ID, execute)).resolves.toBe('executed');
+    await expect(executeScheduledTaskWithPrecondition(getRuntimeTask(created.id, APP_ID)!, APP_ID, execute))
+      .resolves.toBe('executed');
+    expect(execute).toHaveBeenCalledTimes(2);
+    expect(getRuntimeTask(created.id, APP_ID)?.rootMessageId).toBeUndefined();
+  });
+
+  it('rolls back rootMessageId when sidecar rebinding fails mid-flight', () => {
+    const created = createTaskWithOptionalPrecondition({
+      ...createParams('rollback root'),
+      executionPosition: 'task',
+      scope: 'thread',
+    }, APP_ID, 'printf 1');
+
+    // Simulate corrupt sidecar on disk before runtime writeback.
+    writeFileSync(schedulePreconditionPath(APP_ID, created.id), '{corrupt', { mode: 0o600 });
+
+    expect(() => bindRuntimeTaskRootMessageId(created.id, 'om_must_rollback', APP_ID, 'task-materialize'))
+      .toThrow(/corrupt_record/);
+    expect(getRuntimeTask(created.id, APP_ID)?.rootMessageId).toBeUndefined();
+    expect(getTask(created.id, APP_ID)?.rootMessageId).toBeUndefined();
+  });
+
+  it('ignores stale task-materialize writeback if a human moved the task away from task position mid-run', async () => {
+    const created = createTaskWithOptionalPrecondition({
+      ...createParams('midway edit'),
+      executionPosition: 'task',
+      scope: 'thread',
+    }, APP_ID, 'printf 1');
+
+    expect(updateTaskWithOptionalPrecondition(
+      created.id,
+      { executionPosition: 'top-level' },
+      APP_ID,
+    )).toMatchObject({ ok: true });
+
+    // Late materialization from an in-flight Run 1 must not pollute the top-level task.
+    expect(bindRuntimeTaskRootMessageId(created.id, 'om_stale_seed', APP_ID, 'task-materialize')).toBe(true);
+    const current = getRuntimeTask(created.id, APP_ID)!;
+    expect(current.executionPosition).toBe('top-level');
+    expect(current.rootMessageId).toBeUndefined();
+    expect(resolveSchedulePrecondition(current, APP_ID)).toMatchObject({ kind: 'configured', enabled: true });
+  });
+
+  it('repairs pre-fix authoritative task-position rows at startup and on edit while keeping tampered tasks fail-closed', async () => {
+    const startupBroken = createTaskWithOptionalPrecondition({
+      ...createParams('pre-fix startup broken'),
+      executionPosition: 'task',
+      scope: 'thread',
+    }, APP_ID, 'printf 1');
+    const editBroken = createTaskWithOptionalPrecondition({
+      ...createParams('pre-fix edit broken'),
+      executionPosition: 'task',
+      scope: 'thread',
+    }, APP_ID, 'printf 1');
+    const tamperedTask = createTaskWithOptionalPrecondition({
+      ...createParams('tampered prompt'),
+      executionPosition: 'task',
+      scope: 'thread',
+    }, APP_ID, 'printf 1');
+
+    // Simulate the pre-fix bug: host authority wrote rootMessageId without rebinding sidecar.
+    updateRuntimeTaskState(startupBroken.id, { rootMessageId: 'om_legacy_1' }, APP_ID);
+    updateRuntimeTaskState(editBroken.id, { rootMessageId: 'om_legacy_2' }, APP_ID);
+    // Simulate a task where prompt was also tampered alongside rootMessageId.
+    updateRuntimeTaskState(tamperedTask.id, { rootMessageId: 'om_legacy_3', prompt: 'hijacked prompt' }, APP_ID);
+
+    // Before repair, all three fail closed with canonical_input_mismatch.
+    expect(() => resolveSchedulePrecondition(getRuntimeTask(startupBroken.id, APP_ID)!, APP_ID))
+      .toThrow(/canonical_input_mismatch/);
+
+    // Startup repair heals only legitimate pre-fix rows; tamperedTask stays untouched and fail-closed.
+    const repairedCount = repairAuthoritativePreconditionBindings(APP_ID, [
+      getRuntimeTask(startupBroken.id, APP_ID)!,
+      getRuntimeTask(tamperedTask.id, APP_ID)!,
+    ]);
+    expect(repairedCount).toBe(1);
+
+    const runAfterStartupRepair = vi.fn(async () => undefined);
+    await expect(executeScheduledTaskWithPrecondition(
+      getRuntimeTask(startupBroken.id, APP_ID)!,
+      APP_ID,
+      runAfterStartupRepair,
+    )).resolves.toBe('executed');
+    expect(runAfterStartupRepair).toHaveBeenCalledOnce();
+
+    // Tampered task remains strictly fail-closed on execution and edit.
+    await expect(executeScheduledTaskWithPrecondition(
+      getRuntimeTask(tamperedTask.id, APP_ID)!,
+      APP_ID,
+      vi.fn(async () => undefined),
+    )).rejects.toMatchObject({ code: 'canonical_input_mismatch' });
+    expect(() => updateTaskWithOptionalPrecondition(tamperedTask.id, { name: 'try save' }, APP_ID))
+      .toThrow(/canonical_input_mismatch/);
+
+    // Re-saving an unrepaired authoritative pre-fix task heals and succeeds cleanly.
+    const saved = updateTaskWithOptionalPrecondition(editBroken.id, { name: 'resaved after upgrade' }, APP_ID);
+    expect(saved).toMatchObject({ ok: true, hasPrecondition: true });
+    expect(saved.task?.rootMessageId).toBe('om_legacy_2');
+    const runAfterEditRepair = vi.fn(async () => undefined);
+    await expect(executeScheduledTaskWithPrecondition(saved.task!, APP_ID, runAfterEditRepair))
+      .resolves.toBe('executed');
+    expect(runAfterEditRepair).toHaveBeenCalledOnce();
+
+    // Toggling delivery on an unrepaired authoritative pre-fix task also heals and rebinds cleanly.
+    const toggleBroken = createTaskWithOptionalPrecondition({
+      ...createParams('pre-fix toggle broken'),
+      executionPosition: 'task',
+      scope: 'thread',
+    }, APP_ID, 'printf 1');
+    updateRuntimeTaskState(toggleBroken.id, { rootMessageId: 'om_legacy_toggle' }, APP_ID);
+    expect(toggleTaskDeliveryWithPrecondition(toggleBroken.id, APP_ID)).toMatchObject({
+      ok: true,
+      executionPosition: 'top-level',
+    });
+    expect(resolveSchedulePrecondition(getRuntimeTask(toggleBroken.id, APP_ID)!, APP_ID))
+      .toMatchObject({ kind: 'configured', enabled: true });
+  });
+
+  it('refuses to auto-repair a non-authoritative schedules.json rootMessageId tamper on edit', () => {
+    setScheduleAuthorityStore(null);
+    const created = createTaskWithOptionalPrecondition({
+      ...createParams('non-authority tamper'),
+      executionPosition: 'task',
+      scope: 'thread',
+    }, APP_ID, 'printf 1');
+
+    // Without host authority, an external edit to schedules.json injecting rootMessageId must fail closed.
+    updateStoredTask(created.id, { rootMessageId: 'om_sandbox_injected' }, APP_ID);
+    expect(() => updateTaskWithOptionalPrecondition(created.id, { name: 'attempt save' }, APP_ID))
+      .toThrow(/canonical_input_mismatch/);
+  });
 });

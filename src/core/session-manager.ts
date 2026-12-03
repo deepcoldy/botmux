@@ -25,7 +25,7 @@ import { assistantMultiUserGroupsOff, assistantSoloGroupAdmission, resolveAssist
 import * as sessionStore from '../services/session-store.js';
 import type { TakeoverFailureBudget } from './takeover-failure-budget.js';
 import { groupContextEpoch, groupContextForPrompt } from '../services/group-context-prompt.js';
-import { getRuntimeTask, scheduledWorkingDirSwapReason, updateRuntimeTaskState } from './scheduler.js';
+import { bindRuntimeTaskRootMessageId, getRuntimeTask, scheduledWorkingDirSwapReason } from './scheduler.js';
 import * as messageQueue from '../services/message-queue.js';
 import { downloadMessageResource, listChatBotMembers, UserTokenMissingError } from '../im/lark/client.js';
 import { logger } from '../utils/logger.js';
@@ -4106,11 +4106,19 @@ export async function restoreActiveSessions(
       // registers at the real om_ key (sessionAnchorId reads the cleared
       // marker + thread scope) instead of the stable virtual slot.
       if (binding.routingAnchor.startsWith('schedule-task:')) {
-        updateRuntimeTaskState(
-          session.deferredScheduleRun.taskId,
-          { rootMessageId: binding.rootMessageId },
-          larkAppId,
-        );
+        try {
+          bindRuntimeTaskRootMessageId(
+            session.deferredScheduleRun.taskId,
+            binding.rootMessageId,
+            larkAppId,
+            'task-materialize',
+          );
+        } catch (err) {
+          logger.error(
+            `[${session.sessionId.substring(0, 8)}] Failed to bind materialized task root for `
+            + `${session.deferredScheduleRun.taskId}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
         session.scope = 'thread';
         ds.scope = 'thread';
         session.deferredScheduleRun = undefined;
@@ -5478,7 +5486,7 @@ export async function executeScheduledTask(
   // an ordinary retained-topic / new-topic task.
   const taskBeforeFollowActive = task;
   const persistLanding = (id: string, rootMessageId: string, appId?: string) => {
-    if (!updateRuntimeTaskState(id, { rootMessageId }, appId)) {
+    if (!bindRuntimeTaskRootMessageId(id, rootMessageId, appId ?? larkAppId, 'follow-active')) {
       throw new Error(`schedule task ${id} no longer exists`);
     }
   };
@@ -5823,10 +5831,10 @@ export async function executeScheduledTask(
           const topicSeed = topicTitle
             || t('scheduler.task_started', { name: task.name }, localeForBot(larkAppId));
           const seed = await sendMessage(larkAppId, task.chatId, topicSeed);
-          // Write the root straight into the task row (store call, not the
-          // scheduler wrapper/event bus): every later fire resolves to this
+          // Write the root straight into the task row and rebind any protected
+          // precondition sidecar atomically: every later fire resolves to this
           // exact thread and resumes the session created below.
-          updateRuntimeTaskState(task.id, { rootMessageId: seed }, larkAppId);
+          bindRuntimeTaskRootMessageId(task.id, seed, larkAppId, 'task-materialize');
           return { anchor: seed, rootMessageId: seed, isContinuation: false };
         },
       );

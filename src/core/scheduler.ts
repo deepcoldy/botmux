@@ -3,7 +3,11 @@ import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import * as scheduleStore from '../services/schedule-store.js';
 import type { ScheduleOwner, ScheduleReasoningEffort } from '../services/schedule-store.js';
-import { removeSchedulePrecondition } from '../services/schedule-precondition-store.js';
+import {
+  rebindSchedulePreconditionForRuntimeRoot,
+  removeSchedulePrecondition,
+  repairAuthoritativeTaskRootPreconditionBinding,
+} from '../services/schedule-precondition-store.js';
 import { checkTaskCalendar, manualCalendarCheck, normalizeCalendarBinding, normalizeCalendarDayType } from '../services/work-calendar.js';
 import { appendScheduleRunLog, queryScheduleRunLogs, removeScheduleRunLogs } from '../services/schedule-run-log-store.js';
 import type { ScheduleRunTargetResult } from '../services/schedule-run-log-store.js';
@@ -321,6 +325,109 @@ export function updateRuntimeTaskState(
 ): boolean {
   assertScheduleAuthorityAvailable();
   return !!mutateRuntimeTask(id, task => ({ ...task, ...updates }), appId);
+}
+
+export type RuntimeTaskRootBindReason = 'task-materialize' | 'follow-active';
+
+/**
+ * Host-trusted runtime `rootMessageId` writeback (dedicated per-task topic
+ * first-fire materialization or `followActive` landing-point update).
+ *
+ * Updates the task row and synchronously rebinds its protected Bash
+ * precondition sidecar through the transition-verified store API. If sidecar
+ * rebinding fails (e.g. tampering, corruption, I/O error), only our
+ * `rootMessageId` change is rolled back and the error is rethrown fail-closed.
+ */
+export function bindRuntimeTaskRootMessageId(
+  id: string,
+  rootMessageId: string,
+  appId?: string,
+  reason: RuntimeTaskRootBindReason = 'task-materialize',
+): boolean {
+  assertScheduleAuthorityAvailable();
+  const normalizedRoot = rootMessageId.trim();
+  if (!normalizedRoot) throw new Error('invalid_runtime_root_message_id');
+
+  const effectiveAppId = authorityAppId(appId);
+  let capturedBefore: ScheduledTask | undefined;
+  let changed = false;
+
+  const updated = mutateRuntimeTask(id, current => {
+    capturedBefore = structuredClone(current);
+    if (reason === 'task-materialize') {
+      if (current.executionPosition !== 'task') return undefined;
+      if (current.rootMessageId?.trim()) return undefined;
+    } else {
+      if (current.followActive !== true) return undefined;
+      if (current.executionPosition !== undefined && current.executionPosition !== 'topic') return undefined;
+      if (current.rootMessageId === normalizedRoot) return undefined;
+    }
+    changed = true;
+    return { ...current, rootMessageId: normalizedRoot };
+  }, appId);
+
+  if (!updated || !capturedBefore) return false;
+  if (!changed) return true;
+
+  const preconditionAppId = updated.larkAppId ?? effectiveAppId;
+  if (preconditionAppId || updated.preconditionRef !== undefined) {
+    try {
+      rebindSchedulePreconditionForRuntimeRoot(capturedBefore, updated, preconditionAppId ?? '');
+    } catch (error) {
+      try {
+        mutateRuntimeTask(id, current => (
+          current.rootMessageId === normalizedRoot
+            ? { ...current, rootMessageId: capturedBefore!.rootMessageId }
+            : undefined
+        ), appId);
+      } catch (rollbackError) {
+        logger.error(
+          `[schedule-precondition] task-root rollback failed for task ${id}: `
+          + `${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`,
+        );
+      }
+      throw error;
+    }
+  }
+  return true;
+}
+
+/** True only when the task row is served by the host-only SQLite authority
+ *  store (never the sandbox-writable schedules.json projection). */
+export function hasAuthoritativeTask(id: string, appId?: string): boolean {
+  if (authorityUnavailable || !authorityStore) return false;
+  const effectiveAppId = authorityAppId(appId);
+  if (!effectiveAppId || !authorityStore.isInitialized(effectiveAppId)) return false;
+  const record = authorityStore.getRecord(effectiveAppId, id);
+  return !!record && record.state !== 'revoked';
+}
+
+/** Repair host-authoritative tasks whose protected precondition sidecar stayed
+ *  on the pre-writeback root (pre-fix `executionPosition: 'task'` first fire,
+ *  pre-fix `followActive` move, or a crash between authority write and sidecar
+ *  rebind). Callers MUST pass tasks loaded from an already-initialized host
+ *  authority store, never from a fresh import of `schedules.json`. */
+export function repairAuthoritativePreconditionBindings(
+  appId: string,
+  tasks: readonly ScheduledTask[],
+): number {
+  let repaired = 0;
+  for (const task of tasks) {
+    try {
+      if (repairAuthoritativeTaskRootPreconditionBinding(task, appId)) {
+        repaired += 1;
+        logger.info(
+          `[schedule-precondition] repaired authoritative runtime root binding for task ${task.id}`,
+        );
+      }
+    } catch (error) {
+      logger.warn(
+        `[schedule-precondition] skipped repair for task ${task.id}: `
+        + `${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+  return repaired;
 }
 
 export function rollbackUnpublishedRuntimeTask(id: string, appId: string, expectedPreconditionRef?: string): boolean {
