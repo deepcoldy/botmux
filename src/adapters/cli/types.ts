@@ -107,6 +107,7 @@ export interface WriteInputContext {
   /** Only a fenced managed Claude opening receives this explicit draft writer. */
   claudeTmuxFramedDraft?: {
     paste(text: string): boolean;
+    submit(keys: readonly string[]): boolean;
     current(): boolean;
   };
   /** Commit worker-side turn/write state after the adapter's pre-write input

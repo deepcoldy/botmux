@@ -37206,12 +37206,15 @@ async function flushPending(): Promise<void> {
           }
           deferredQueueOwned = writeAdapter.writeInputDefersPreparation === true;
           const framedDraftInit = lastInitConfig;
-          const claudeTmuxFramedDraft = framedDraftInit?.claudeTmuxFramedDraft === true
+          const framedDraftWriter = framedDraftInit?.claudeTmuxFramedDraft === true
             && process.platform === 'linux' && process.env.BOTMUX_FENCED_RUN === '1'
             && writeAdapter.id === 'claude-code' && writeBackend instanceof TmuxPipeBackend
             && !writeBackend.isReattach && writeGeneration === 1 && cliGenerationTurnWrites === 0
             && item.noReplay === true && item.turnId && item.turnId === framedDraftInit.turnId
             && item.dispatchAttempt === framedDraftInit.dispatchAttempt
+            ? writeBackend.claudeFramedDraftWriter()
+            : undefined;
+          const claudeTmuxFramedDraft = framedDraftWriter
             ? {
                 current: () => writeContinuationIsCurrent() && lastInitConfig === framedDraftInit
                   && cliInterruptGeneration === writeInterruptGeneration
@@ -37219,10 +37222,11 @@ async function flushPending(): Promise<void> {
                   && !webTerminalInputWireDirty() && !nativeSessionForkPending(),
                 paste: (text: string) => {
                   const started = performance.now();
-                  const issued = writeBackend.pasteClaudeFramedDraft(text);
+                  const issued = framedDraftWriter.paste(text);
                   log(`[claude-tmux-framed-draft] turn=${shortCorrelationId(item.turnId)} issued=${issued} elapsedMs=${Math.round(performance.now() - started)}`);
                   return issued;
                 },
+                submit: framedDraftWriter.submit,
               }
             : undefined;
           const tracePreStart = writeAdapter.id === 'codex' && !lastInitConfig?.adoptMode
@@ -46335,6 +46339,9 @@ async function spawnCliBody(
           cols: PTY_COLS,
           rows: PTY_ROWS,
           env: spawnEnvPlan.childEnv as Record<string, string>,
+          captureClaudeFramedDraftPane: cfg.claudeTmuxFramedDraft === true
+            && process.platform === 'linux' && process.env.BOTMUX_FENCED_RUN === '1'
+            && cfg.cliId === 'claude-code' && !willReattachPersistent && spawnGeneration === 1,
           injectEnv: spawnEnvPlan.injectEnv,
           gitConfigPairs,
           // Already removed from childEnv; shell-wrapped backends also `env -u`

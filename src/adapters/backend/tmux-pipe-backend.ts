@@ -28,7 +28,7 @@ import { CliStartupExitError } from '../../core/startup-failure-reason.js';
 import * as fs from 'node:fs';
 import { execSync, execFile, execFileSync, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
 import type { SessionBackend, SessionProbe, SpawnOpts } from './types.js';
@@ -50,11 +50,12 @@ import {
 import { resolveBotmuxWrapperBinDir } from '../../core/botmux-wrapper.js';
 import { LivenessGate, ADOPT_LIVENESS_MAX_FAILURES } from './liveness-gate.js';
 import { tmuxCommand, tmuxSocketArgs } from './tmux-socket.js';
-import { resolveTmuxSocketRoot } from './tmux-socket-root.js';
+import { resolveTmuxSocketRoot, tmuxSocketPathIn } from './tmux-socket-root.js';
 import { readUnreapedPaneExit, type UnreapedPaneExit } from './unreaped-pane-exit.js';
 import { pipePaneShellCommand } from './tmux-pipe-relay.js';
 import { createTmuxBootGate } from './tmux-anti-fork.js';
 import { parseCapturedScreenRows } from '../../utils/captured-screen-rows.js';
+import { readProcessStartIdentity } from '../../utils/process-identity.js';
 import type { ScreenRow } from '../../utils/terminal-cells.js';
 import {
   clampObserveTailLines,
@@ -853,6 +854,33 @@ export function __testOnly_liveFifoReaderCount(): number {
 /** `<server pid> <session id> <created>`: session ids restart at `$0` with
  *  every new tmux server, so the server pid and creation time are part of it. */
 const SESSION_IDENTITY_FORMAT = '#{pid} #{session_id} #{session_created}';
+const CLAUDE_DRAFT_PANE_FORMAT = `${SESSION_IDENTITY_FORMAT} #{pane_id} #{pane_pid} #{socket_path}`;
+const CLAUDE_DRAFT_PANE_ACCEPTED = 'botmux-claude-draft-pane-accepted';
+
+interface ClaudeDraftPane {
+  socketPath: string;
+  sessionId: string;
+  paneId: string;
+  serverPid: number;
+  serverStart: string;
+  panePid: number;
+  paneStart: string;
+}
+
+function readCreatedClaudeDraftPane(raw: string, expectedPath: string): { sessionIdentity: string; pane?: ClaudeDraftPane } | undefined {
+  // Socket paths may contain spaces. Read only the first line (later tmux
+  // commands in the new-session queue can emit their own diagnostic lines).
+  const match = /^((\d+) (\$\d+) \d+) (%\d+) (\d+) ([^\r\n]*)/.exec(raw);
+  if (!match) return undefined;
+  const [, sessionIdentity, serverPidText, sessionId, paneId, panePidText, socketPath] = match;
+  if (socketPath !== expectedPath || !isAbsolute(socketPath) || /[\x00-\x1f\x7f]/.test(socketPath)) return { sessionIdentity };
+  const serverPid = Number(serverPidText);
+  const panePid = Number(panePidText);
+  const serverStart = readProcessStartIdentity(serverPid);
+  const paneStart = readProcessStartIdentity(panePid);
+  return { sessionIdentity, ...(serverStart && paneStart
+    ? { pane: { socketPath, sessionId, paneId, serverPid, serverStart, panePid, paneStart } } : {}) };
+}
 
 /** Printed by the guarded paste when the target pane turned out dead. */
 const PASTE_REFUSED_DEAD_PANE = 'botmux-paste-refused-dead-pane';
@@ -1092,6 +1120,7 @@ export class TmuxPipeBackend implements SessionBackend {
    *  that session — never a same-named one another generation created. The
    *  server pid matters: session ids restart at `$0` with every new server. */
   private createdSession: { id: string; identity: string } | null = null;
+  private claudeDraftPane: ClaudeDraftPane | undefined;
   /** The file this spawn's pane sources (see pane-launch.ts). Its shell deletes
    *  it on read; kept so a pane we kill before that can take it along. */
   private launchFile: PaneLaunchFile | null = null;
@@ -1490,9 +1519,68 @@ export class TmuxPipeBackend implements SessionBackend {
   }
 
   /** Explicit framing for the fenced managed Claude draft experiment. */
-  pasteClaudeFramedDraft(text: string): boolean {
-    if (!this.ownsSession || !this.createSession || this.isReattach) return false;
-    return this.pasteBuffer(text, true);
+  claudeFramedDraftWriter(): { paste(text: string): boolean; submit(keys: readonly string[]): boolean } | undefined {
+    const pane = this.claudeDraftPane;
+    if (!pane) return undefined;
+    return {
+      paste: text => this.pasteClaudeFramedDraft(pane, text),
+      submit: keys => this.runClaudeDraftPane(pane, [['send-keys', '-t', pane.paneId, ...keys]]),
+    };
+  }
+
+  private pasteClaudeFramedDraft(pane: ClaudeDraftPane, text: string): boolean {
+    if (!text.length) return false;
+    const bufferName = `botmux-${randomBytes(8).toString('hex')}`;
+    return this.runClaudeDraftPane(pane, [
+      ['send-keys', '-t', pane.paneId, '-H', '1b', '5b', '32', '30', '30', '7e'],
+      ['paste-buffer', '-t', pane.paneId, '-b', bufferName, '-d', '-r'],
+      ['send-keys', '-t', pane.paneId, '-H', '1b', '5b', '32', '30', '31', '7e'],
+    ], { bufferName, text });
+  }
+
+  private isCurrentClaudeDraftPane(pane: ClaudeDraftPane): boolean {
+    return this.claudeDraftPane === pane && !this.exited && this.ownsSession && this.createSession && !this.isReattach
+      && readProcessStartIdentity(pane.serverPid) === pane.serverStart
+      && readProcessStartIdentity(pane.panePid) === pane.paneStart;
+  }
+
+  private runClaudeDraftPane(pane: ClaudeDraftPane, commands: string[][], draft?: { bufferName: string; text: string }): boolean {
+    if (!this.isCurrentClaudeDraftPane(pane)) return false;
+    const condition = [
+      `#{==:#{pid},${pane.serverPid}}`, `#{==:#{session_id},${pane.sessionId}}`,
+      `#{==:#{pane_id},${pane.paneId}}`, `#{==:#{pane_pid},${pane.panePid}}`, '#{==:#{pane_dead},0}',
+    ].reduceRight((next, check) => `#{&&:${check},${next}}`);
+    const render = (queue: string[][]) => queue.map(command => command.map(tmuxQuote).join(' ')).join(' ; ');
+    const guard = (queue: string[][]): string[] => ['if-shell', '-F', '-t', pane.paneId, condition, render(queue)];
+    const writes = [
+      ['if-shell', '-F', '-t', pane.paneId, '#{pane_in_mode}', `send-keys -t ${pane.paneId} -X cancel`],
+      ...commands,
+    ];
+    if (draft) writes.unshift(['load-buffer', '-b', draft.bufferName, '-']);
+    // Stdin loading yields the command queue, and after-command hooks can
+    // replace a pane between writes. Each guarded branch admits only one
+    // mutation and then rechecks before the next one or the final receipt.
+    const queue = writes.reduceRight((next, command) => guard([command, next]),
+      guard([['display-message', '-p', CLAUDE_DRAFT_PANE_ACCEPTED]]));
+    const route = ['-S', pane.socketPath, '-N'];
+    this.noteLifecycleActivity('input');
+    try {
+      const argv = [...route, ...queue];
+      assertTmuxCommandFits(argv);
+      const output = execFileSync('tmux', argv, {
+        input: draft?.text, encoding: 'utf8', stdio: [draft ? 'pipe' : 'ignore', 'pipe', 'ignore'],
+        timeout: 5000, env: tmuxEnv(),
+      });
+      if (output.trim() === CLAUDE_DRAFT_PANE_ACCEPTED) return true;
+    } catch { /* Only the command receipt can prove the guarded write. */ }
+    if (draft && readProcessStartIdentity(pane.serverPid) === pane.serverStart) {
+      try {
+        execFileSync('tmux', [
+          ...route, 'if-shell', '-F', `#{==:#{pid},${pane.serverPid}}`, `delete-buffer -b ${draft.bufferName}`,
+        ], { stdio: 'ignore', timeout: 1000, env: tmuxEnv() });
+      } catch { /* The queue may already have removed the unique buffer. */ }
+    }
+    return false;
   }
 
   /** The framed paste is one tmux command batch; Enter follows as a second,
@@ -2558,6 +2646,8 @@ export class TmuxPipeBackend implements SessionBackend {
     // modern host. Still fail-closed if the fresh probe is unreadable.
     const tmuxVersion = serverTmuxVersion(this.tmuxArgs, resolveTmuxVersionAtSessionBoundary());
     const newSessionAcceptsE = tmuxVersionAtLeast(tmuxVersion, 3, 2);
+    const captureClaudeDraftPane = opts.captureClaudeFramedDraftPane && newSessionAcceptsE;
+    this.claudeDraftPane = undefined;
     const remainOnExit = remainOnExitMode(tmuxVersion);
     this.legacyRetention = remainOnExit === 'on';
     const { launchFile, paneArgv } = writeManagedPaneLaunch(bin, args, opts);
@@ -2567,7 +2657,7 @@ export class TmuxPipeBackend implements SessionBackend {
       '-d',
       // Have tmux print the identity of the session THIS command created,
       // atomically with creating it (see createdSession).
-      '-P', '-F', SESSION_IDENTITY_FORMAT,
+      '-P', '-F', captureClaudeDraftPane ? CLAUDE_DRAFT_PANE_FORMAT : SESSION_IDENTITY_FORMAT,
       '-s', this.paneTarget,
       '-x', String(opts.cols),
       '-y', String(opts.rows),
@@ -2648,6 +2738,16 @@ export class TmuxPipeBackend implements SessionBackend {
     if (opts.strictEnv && process.env.TMUX_TMPDIR !== undefined) {
       bootSpawnEnv.TMUX_TMPDIR = process.env.TMUX_TMPDIR;
     }
+    const expectedClaudeSocket = captureClaudeDraftPane && typeof process.getuid === 'function'
+      ? tmuxSocketPathIn(resolveTmuxSocketRoot(bootSpawnEnv, opts.cwd), process.getuid(), this.socketName)
+      : undefined;
+    const readCreation = (output: unknown): string | null => {
+      const raw = String(output ?? '');
+      if (!expectedClaudeSocket) return parseSessionIdentity(raw);
+      const created = readCreatedClaudeDraftPane(raw, expectedClaudeSocket);
+      this.claudeDraftPane = created?.pane;
+      return created?.sessionIdentity ?? parseSessionIdentity(raw);
+    };
     const bootGate = createTmuxBootGate(this.socketName, { env: bootSpawnEnv, cwd: opts.cwd });
     for (let attempt = 0; ; attempt++) {
       // [] = normal spawn (attach, or a proven cold boot); ['-N'] = attach
@@ -2665,13 +2765,14 @@ export class TmuxPipeBackend implements SessionBackend {
       }
       const noFork = bootLeading.includes('-N');
       try {
-        const printed = execFileSync('tmux', [...this.tmuxArgs, ...bootLeading, ...argv], {
+        const leading = captureClaudeDraftPane ? ['-u', ...bootLeading] : bootLeading;
+        const printed = execFileSync('tmux', [...this.tmuxArgs, ...leading, ...argv], {
           cwd: opts.cwd,
           stdio: ['ignore', 'pipe', 'pipe'],
           timeout: 5000,
           env: tmuxEnv(bootSpawnEnv),
         });
-        createdIdentity = parseSessionIdentity(String(printed ?? ''));
+        createdIdentity = readCreation(printed);
         if (String(printed).trim().split('\n').includes(DEAD_PANE_MARKER)) {
           queuedPipeError = { error: deadPaneSubscriptionError() };
         } else {
@@ -2682,7 +2783,7 @@ export class TmuxPipeBackend implements SessionBackend {
         // new-session can succeed and print its identity before a later queue
         // command fails. Preserve that ownership for rollback, and hand the
         // failure to the existing bounded pipe-pane retry/diagnostic path.
-        createdIdentity = parseSessionIdentity(String(err?.stdout ?? ''));
+        createdIdentity = readCreation(err?.stdout);
         if (createdIdentity) {
           queuedPipeError = { error: err };
           break;

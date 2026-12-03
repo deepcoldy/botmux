@@ -9,9 +9,15 @@ import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
 import { createCodexAdapter } from '../src/adapters/cli/codex.js';
 import { codexNativeComposerState } from '../src/services/codex-terminal-session.js';
 import { armPreStartDiagnostic, preStartDiagnosticDetail } from '../src/services/pre-start-diagnostic.js';
+import { parseTmuxVersion, tmuxVersionAtLeast } from '../src/setup/ensure-tmux.js';
 import { tsRunnerPrefix } from './helpers/ts-runner.js';
 
-const hasTmux = (() => { try { execFileSync('tmux', ['-V'], { stdio: 'ignore' }); return true; } catch { return false; } })();
+const tmuxVersion = (() => {
+  try { return execFileSync('tmux', ['-V'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); }
+  catch { return undefined; }
+})();
+const hasTmux = tmuxVersion !== undefined;
+const supportsExactPane = tmuxVersion !== undefined && tmuxVersionAtLeast(parseTmuxVersion(tmuxVersion), 3, 2);
 let root: string | undefined;
 let socket: string | undefined;
 const tmux = (...args: string[]) => execFileSync('tmux', ['-L', socket!, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
@@ -54,14 +60,8 @@ process.stdin.on('data', data => appendFileSync(process.argv[2], data));
   await waitFor(() => readFileSync(output).length >= expected.length + legacy.length);
   expect(readFileSync(output)).toEqual(Buffer.concat([expected, legacy]));
   const claude = new TmuxPipeBackend(pane, { socketName: socket, createSession: true, ownsSession: true });
-  const claudeStart = readFileSync(output).length;
-  const claudeDraft = 'cafe\u0301\n' + content;
-  const claudeFrame = Buffer.from(`\x1b[200~${claudeDraft}\x1b[201~`);
-  expect(backend.pasteClaudeFramedDraft(content)).toBe(false);
-  expect(claude.pasteClaudeFramedDraft(claudeDraft)).toBe(true);
-  await waitFor(() => readFileSync(output).length >= claudeStart + claudeFrame.length);
-  await delay(100);
-  expect(readFileSync(output).subarray(claudeStart)).toEqual(claudeFrame);
+  expect(backend.claudeFramedDraftWriter()).toBeUndefined();
+  expect(claude.claudeFramedDraftWriter()).toBeUndefined();
   expect(tmux('list-buffers')).toBe('');
   // Empty input must close its paste frame; the next input must remain intact.
   const emptyStart = readFileSync(output).length;
@@ -82,7 +82,7 @@ process.stdin.on('data', data => appendFileSync(process.argv[2], data));
   expect(backend.submitBracketedPaste('')).toBe(false);
 });
 
-it.skipIf(!hasTmux).each([false, true])('routes managed Claude submit only to the original pane process (respawn=%s)', async respawn => {
+it.skipIf(!supportsExactPane).each(['unchanged', 'respawned', 'moved', 'hook-respawned'])('routes managed Claude submit only to its original pane (%s)', async route => {
   root = mkdtempSync(join(tmpdir(), 'claude-pane-frame-'));
   socket = `claude-pane-frame-${process.pid}-${Date.now()}`;
   const oldBytes = join(root, 'original');
@@ -104,30 +104,52 @@ writeFileSync(process.argv[2], '');
   try {
     backend.spawn(process.execPath, [script, oldBytes], {
       cwd: root, rows: 24, cols: 80, env: { PATH: process.env.PATH!, HOME: root }, strictEnv: true,
+      captureClaudeFramedDraftPane: true,
     });
     waitFor(() => existsSync(oldBytes));
+    const draftWriter = backend.claudeFramedDraftWriter();
+    expect(draftWriter).toBeDefined();
     const pane = tmux('display-message', '-p', '-t', 'fixture', '#{pane_id}').trim();
     const paneIdentity = () => tmux('display-message', '-p', '-t', pane, '#{pane_id} #{pane_pid}').trim();
     const oldIdentity = paneIdentity();
+    const oldSessionId = tmux('display-message', '-p', '-t', pane, '#{session_id}').trim();
+    if (route === 'hook-respawned') {
+      const spawn = [process.execPath, script, newBytes].map(value => JSON.stringify(value)).join(' ');
+      tmux('set-hook', '-t', 'fixture', 'after-send-keys', `respawn-pane -k -t ${pane} ${spawn}`);
+    }
     const result = await createClaudeCodeAdapter().writeInput(backend, input, {
       claudeTmuxFramedDraft: {
         current: () => true, // No Worker generation changed during the external tmux command.
+        submit: keys => draftWriter!.submit(keys),
         paste: text => {
-          expect(backend.pasteClaudeFramedDraft(text)).toBe(true);
+          const issued = draftWriter!.paste(text);
+          if (route === 'hook-respawned') {
+            expect(issued).toBe(false);
+            waitFor(() => existsSync(newBytes));
+            expect(paneIdentity()).not.toBe(oldIdentity);
+            return false;
+          }
+          expect(issued).toBe(true);
           waitFor(() => readFileSync(oldBytes).equals(frame));
-          if (respawn) {
+          if (route === 'respawned') {
             tmux('respawn-pane', '-k', '-t', pane, process.execPath, script, newBytes);
             waitFor(() => existsSync(newBytes));
             expect(paneIdentity()).toMatch(new RegExp(`^${pane} \\d+$`));
             expect(paneIdentity()).not.toBe(oldIdentity);
+          } else if (route === 'moved') {
+            tmux('new-session', '-d', '-s', 'other', '/bin/sleep', '60');
+            tmux('join-pane', '-s', pane, '-t', 'other');
+            expect(paneIdentity()).toBe(oldIdentity);
+            expect(tmux('display-message', '-p', '-t', pane, '#{session_id}').trim()).not.toBe(oldSessionId);
           }
           return true;
         },
       },
     });
-    if (respawn) {
+    if (route !== 'unchanged') {
       await delay(100);
-      expect(readFileSync(newBytes)).toEqual(Buffer.alloc(0));
+      if (route !== 'hook-respawned') expect(readFileSync(oldBytes)).toEqual(frame);
+      if (route === 'respawned' || route === 'hook-respawned') expect(readFileSync(newBytes)).toEqual(Buffer.alloc(0));
       expect(result?.submitted).toBe(false);
       expect(result?.suppressDeferredComposerResubmit).toBe(true);
     } else {

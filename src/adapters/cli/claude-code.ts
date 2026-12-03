@@ -1490,7 +1490,9 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       const framedDraft = context?.claudeTmuxFramedDraft && sanitizedContent.length > 0
         && !/[\x00-\x08\x0b-\x1f\x7f-\x9f]/u.test(sanitizedContent) ? context.claudeTmuxFramedDraft : undefined;
       const sendSubmit = (): boolean => {
-        if (framedDraft && !framedDraft.current()) return false;
+        if (framedDraft) {
+          return framedDraft.current() && !!keybindings.submitKeys && framedDraft.submit(keybindings.submitKeys);
+        }
         if (pty.sendSpecialKeys && keybindings.submitKeys) {
           return pty.sendSpecialKeys(...keybindings.submitKeys) !== false;
         }
@@ -1631,7 +1633,9 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
         if (await confirmSubmit(800)) {
           return observedCliSessionId ? buildResult(true) : undefined;
         }
-        if (!sendSubmit()) break;
+        // The scoped frame already issued its business key. A delayed JSONL
+        // append gives no permission to submit a different composer draft.
+        if (!framedDraft && !sendSubmit()) break;
       }
       // Final grace check.
       if (await confirmSubmit(800)) {

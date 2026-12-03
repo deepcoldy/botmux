@@ -88,28 +88,30 @@ describe('Claude submission transport acceptance', () => {
     expect(pty.sendSpecialKeys).toHaveBeenCalledExactlyOnceWith('Enter');
   });
 
-  it('writes one scoped frame and retries only the separate configured submit key', async () => {
+  it('issues one scoped frame and submit key, then accepts a delayed transcript passively', async () => {
     const pty = handle();
     const content = ['中文;', 'cafe\u0301\tline with a backslash \\', 'emoji 🙂'].join('\n');
     const events: string[] = [];
     const paste = vi.fn(() => { events.push('draft'); return true; });
     pty.sendSpecialKeys = vi.fn(() => {
       events.push('submit');
-      if (events.length === 3) {
+      setTimeout(() => {
         appendFileSync(pty.claudeJsonlPath!, JSON.stringify({
           type: 'queue-operation', operation: 'enqueue', content, timestamp: new Date().toISOString(),
         }) + '\n');
-      }
+      }, 1300);
       return true;
     });
     vi.stubEnv('CLAUDE_CODE_SUBMIT_KEY', 'meta+enter');
     try {
-      const result = await submit(pty, content, { claudeTmuxFramedDraft: { paste, current: () => true } });
+      const result = await submit(pty, content, { claudeTmuxFramedDraft: {
+        paste, current: () => true, submit: keys => pty.sendSpecialKeys!(...keys) !== false,
+      } });
       expect(result?.submitted).not.toBe(false);
       expect(paste).toHaveBeenCalledExactlyOnceWith(content);
       expect(pty.sendText).not.toHaveBeenCalled();
-      expect(vi.mocked(pty.sendSpecialKeys).mock.calls).toEqual([['M-Enter'], ['M-Enter']]);
-      expect(events).toEqual(['draft', 'submit', 'submit']);
+      expect(pty.sendSpecialKeys).toHaveBeenCalledExactlyOnceWith('M-Enter');
+      expect(events).toEqual(['draft', 'submit']);
     } finally {
       vi.unstubAllEnvs();
     }
@@ -125,8 +127,10 @@ describe('Claude submission transport acceptance', () => {
       }) + '\n');
       return true;
     });
-    const result = await submit(pty, content, { claudeTmuxFramedDraft: { paste, current: () => true } });
+    const submitFramed = vi.fn(() => false);
+    const result = await submit(pty, content, { claudeTmuxFramedDraft: { paste, current: () => true, submit: submitFramed } });
     expect(paste).not.toHaveBeenCalled();
+    expect(submitFramed).not.toHaveBeenCalled();
     expect(pty.sendText).toHaveBeenCalledExactlyOnceWith(content);
     expect(result?.suppressDeferredComposerResubmit).toBeUndefined();
   });
@@ -140,12 +144,14 @@ describe('Claude submission transport acceptance', () => {
         if (reason === 'stale after frame') current = false;
         return reason !== 'ambiguous frame';
       });
-      const result = await submit(pty, content, { claudeTmuxFramedDraft: { paste, current: () => current } });
+      const submitFramed = vi.fn(() => false);
+      const result = await submit(pty, content, { claudeTmuxFramedDraft: { paste, current: () => current, submit: submitFramed } });
       expect(result?.submitted).toBe(false);
       expect(result?.suppressDeferredComposerResubmit).toBe(true);
       expect(paste).toHaveBeenCalledTimes(reason === 'stale before frame' ? 0 : 1);
       expect(pty.sendText).not.toHaveBeenCalled();
       expect(pty.sendSpecialKeys).not.toHaveBeenCalled();
+      expect(submitFramed).not.toHaveBeenCalled();
       appendFileSync(pty.claudeJsonlPath!, JSON.stringify({
         type: 'queue-operation', operation: 'enqueue', content, timestamp: new Date().toISOString(),
       }) + '\n');
