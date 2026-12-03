@@ -7,10 +7,10 @@ import { ui } from '../src/dashboard/web/ui.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
-const confirmMock = vi.hoisted(() => vi.fn(async (_options: { title: string; message: string }) => true));
-vi.mock('../src/dashboard/web/confirm-modal.js', () => ({ confirm: confirmMock }));
-const toastMock = vi.hoisted(() => vi.fn());
-vi.mock('../src/dashboard/web/toast.js', () => ({ toast: toastMock }));
+const confirmMock = vi.fn(async (_options: { title: string; message: string }) => true);
+vi.mock('../src/dashboard/web/confirm-modal.js', () => ({ confirm: (options: { title: string; message: string }) => confirmMock(options) }));
+const toastMock = vi.fn();
+vi.mock('../src/dashboard/web/toast.js', () => ({ toast: (...a: any[]) => toastMock(...a) }));
 
 const BOT = 'cli_listener';
 const OTHER_BOT = 'cli_other';

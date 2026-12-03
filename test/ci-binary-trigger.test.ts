@@ -174,6 +174,9 @@ describe('ci-binary-trigger path classification', () => {
     ['scripts/ci-net-retry.mjs', 'packaging-and-smoke-scripts'],
     ['scripts/ci-binary-trigger.mjs', 'packaging-and-smoke-scripts'],
     ['scripts/sign-macos-cli-binaries.sh', 'packaging-and-smoke-scripts'],
+    ['scripts/release-native-macos-desktop.sh', 'packaging-and-smoke-scripts'],
+    ['scripts/prepare-macos-desktop-binaries.sh', 'packaging-and-smoke-scripts'],
+    ['src/desktop/native/Sources/main.swift', 'packaging-and-smoke-scripts'],
     ['scripts/install-path-entry.mjs', 'packaging-and-smoke-scripts'],
     ['src/standalone-entry.ts', 'standalone-entrypoints'],
     ['src/worker-ipc-preload.ts', 'standalone-entrypoints'],
@@ -402,8 +405,15 @@ describe('ci-binary-trigger event and git diff resolution', () => {
     expect(seen).toEqual([]);
   });
 
-  it('writes run_binaries, docs_only, bun_mode, and targeted file list when invoked as a CLI script', () => {
+  it('writes run_binaries, docs_only, bun_mode, vitest_mode, vitest_partition, and partitioned target lists when invoked as a CLI script', () => {
+    // Core PR touching src/worker.ts: Vitest falls back to full allowlist, which MUST
+    // promote bun_mode=full so all 2,900+ non-allowlist tests run with zero gap.
     const repo = setupSyntheticPrRepo({
+      baseFiles: {
+        'src/worker.ts': 'export const v = 1;\n',
+        'test/vitest-only-allowlist.json': '["test/legacy-allowlist.test.ts"]\n',
+        'test/legacy-allowlist.test.ts': 'export {};\n',
+      },
       prCommits: [
         (w) => writeRel(w, 'src/worker.ts', 'export const v = 3;\n'),
         (w) => writeRel(w, 'test/worker-demo.test.ts', 'export {};\n'),
@@ -429,19 +439,21 @@ describe('ci-binary-trigger event and git diff resolution', () => {
       },
     });
     expect(prRun.status, prRun.stderr).toBe(0);
-    expect(readFileSync(prOutput, 'utf8')).toBe('run_binaries=false\ndocs_only=false\nbun_mode=targeted\nvitest_mode=full\n');
-    const writtenTargets = readFileSync(prTargets, 'utf8').trim().split('\n');
-    expect(writtenTargets).toContain('test/worker-demo.test.ts');
-    for (const canary of BUN_RUNTIME_CANARY_TESTS) {
-      expect(writtenTargets).toContain(canary);
-    }
+    expect(readFileSync(prOutput, 'utf8')).toBe(
+      'run_binaries=false\ndocs_only=false\nbun_mode=full\nvitest_mode=full\nvitest_partition=allowlist\n',
+    );
+    expect(existsSync(prTargets)).toBe(false);
 
-    // Localized PR touching a dashboard component without editing any test file writes VITEST_TARGET_FILES_OUT.
+    // Localized PR touching a dashboard component whose dependents span BOTH allowlist and Bun:
+    // Vitest receives ONLY the affected allowlist file; Bun receives the non-allowlist affected
+    // test + runtime canaries (disjoint partition, zero overlap).
     const localizedRepo = setupSyntheticPrRepo({
       baseFiles: {
         'src/dashboard/web/widget.tsx': 'export const Widget = () => "v1";\n',
         'test/widget-direct.test.ts': "import { Widget } from '../src/dashboard/web/widget.js';\nvoid Widget;\n",
+        'test/widget-allowlist.test.ts': "import { Widget } from '../src/dashboard/web/widget.js';\nvoid Widget;\n",
         'test/unrelated.test.ts': 'export const ok = true;\n',
+        'test/vitest-only-allowlist.json': '["test/widget-allowlist.test.ts"]\n',
       },
       prCommits: [
         (w) => writeRel(w, 'src/dashboard/web/widget.tsx', 'export const Widget = () => "v2";\n'),
@@ -451,6 +463,7 @@ describe('ci-binary-trigger event and git diff resolution', () => {
     symlinkSync(join(ROOT, 'node_modules'), join(localizedRunner, 'node_modules'), 'dir');
     const localizedOutput = join(localizedRepo.root, 'github-output-local.txt');
     const localizedVitestTargets = join(localizedRepo.root, 'vitest-targets.txt');
+    const localizedBunTargets = join(localizedRepo.root, 'bun-targets.txt');
     const localizedRun = spawnSyncTsScript(SCRIPT, [], {
       cwd: localizedRunner,
       encoding: 'utf8',
@@ -462,11 +475,63 @@ describe('ci-binary-trigger event and git diff resolution', () => {
         PR_HEAD_SHA: localizedRepo.headSha,
         GITHUB_OUTPUT: localizedOutput,
         VITEST_TARGET_FILES_OUT: localizedVitestTargets,
+        BUN_TARGET_FILES_OUT: localizedBunTargets,
       },
     });
     expect(localizedRun.status, localizedRun.stderr).toBe(0);
-    expect(readFileSync(localizedOutput, 'utf8')).toBe('run_binaries=false\ndocs_only=false\nbun_mode=targeted\nvitest_mode=targeted\n');
-    expect(readFileSync(localizedVitestTargets, 'utf8').trim().split('\n')).toEqual(['test/widget-direct.test.ts']);
+    expect(readFileSync(localizedOutput, 'utf8')).toBe(
+      'run_binaries=false\ndocs_only=false\nbun_mode=targeted\nvitest_mode=targeted\nvitest_partition=allowlist\n',
+    );
+    expect(readFileSync(localizedVitestTargets, 'utf8').trim().split('\n')).toEqual(['test/widget-allowlist.test.ts']);
+    const writtenBunTargets = readFileSync(localizedBunTargets, 'utf8').trim().split('\n');
+    expect(writtenBunTargets).toContain('test/widget-direct.test.ts');
+    expect(writtenBunTargets).not.toContain('test/widget-allowlist.test.ts');
+    for (const canary of BUN_RUNTIME_CANARY_TESTS) {
+      expect(writtenBunTargets).toContain(canary);
+    }
+
+    // Localized PR where 0 allowlist files are affected: Vitest fast-passes via targeted-empty
+    // (does not write VITEST_TARGET_FILES_OUT) while Bun runs all affected tests + canaries.
+    const bunOnlyRepo = setupSyntheticPrRepo({
+      baseFiles: {
+        'src/dashboard/web/leaf.tsx': 'export const Leaf = () => "v1";\n',
+        'test/leaf-bun.test.ts': "import { Leaf } from '../src/dashboard/web/leaf.js';\nvoid Leaf;\n",
+        'test/other-allowlist.test.ts': 'export const other = true;\n',
+        'test/vitest-only-allowlist.json': '["test/other-allowlist.test.ts"]\n',
+      },
+      prCommits: [
+        (w) => writeRel(w, 'src/dashboard/web/leaf.tsx', 'export const Leaf = () => "v2";\n'),
+      ],
+    });
+    const bunOnlyRunner = checkoutDepth(bunOnlyRepo.root, bunOnlyRepo.remote, 'refs/pull/42/merge', 2);
+    symlinkSync(join(ROOT, 'node_modules'), join(bunOnlyRunner, 'node_modules'), 'dir');
+    const bunOnlyOutput = join(bunOnlyRepo.root, 'github-output-bunonly.txt');
+    const bunOnlyVitestTargets = join(bunOnlyRepo.root, 'vitest-targets-bunonly.txt');
+    const bunOnlyBunTargets = join(bunOnlyRepo.root, 'bun-targets-bunonly.txt');
+    const bunOnlyRun = spawnSyncTsScript(SCRIPT, [], {
+      cwd: bunOnlyRunner,
+      encoding: 'utf8',
+      env: {
+        ...GIT_ENV,
+        GITHUB_EVENT_NAME: 'pull_request',
+        PR_BASE_REF: 'master',
+        PR_BASE_SHA: bunOnlyRepo.baseSha,
+        PR_HEAD_SHA: bunOnlyRepo.headSha,
+        GITHUB_OUTPUT: bunOnlyOutput,
+        VITEST_TARGET_FILES_OUT: bunOnlyVitestTargets,
+        BUN_TARGET_FILES_OUT: bunOnlyBunTargets,
+      },
+    });
+    expect(bunOnlyRun.status, bunOnlyRun.stderr).toBe(0);
+    expect(readFileSync(bunOnlyOutput, 'utf8')).toBe(
+      'run_binaries=false\ndocs_only=false\nbun_mode=targeted\nvitest_mode=targeted-empty\nvitest_partition=allowlist\n',
+    );
+    expect(existsSync(bunOnlyVitestTargets)).toBe(false);
+    const bunOnlyWritten = readFileSync(bunOnlyBunTargets, 'utf8').trim().split('\n');
+    expect(bunOnlyWritten).toContain('test/leaf-bun.test.ts');
+    for (const canary of BUN_RUNTIME_CANARY_TESTS) {
+      expect(bunOnlyWritten).toContain(canary);
+    }
 
     const docsRepo = setupSyntheticPrRepo({
       prCommits: [
@@ -490,7 +555,9 @@ describe('ci-binary-trigger event and git diff resolution', () => {
       },
     });
     expect(docsRun.status, docsRun.stderr).toBe(0);
-    expect(readFileSync(docsOutput, 'utf8')).toBe('run_binaries=false\ndocs_only=true\nbun_mode=skip\nvitest_mode=skip\n');
+    expect(readFileSync(docsOutput, 'utf8')).toBe(
+      'run_binaries=false\ndocs_only=true\nbun_mode=skip\nvitest_mode=skip\nvitest_partition=allowlist\n',
+    );
 
     const pushOutput = join(repo.root, 'github-output-push.txt');
     const pushRun = spawnSyncTsScript(SCRIPT, [], {
@@ -503,7 +570,9 @@ describe('ci-binary-trigger event and git diff resolution', () => {
       },
     });
     expect(pushRun.status, pushRun.stderr).toBe(0);
-    expect(readFileSync(pushOutput, 'utf8')).toBe('run_binaries=true\ndocs_only=false\nbun_mode=full\nvitest_mode=full\n');
+    expect(readFileSync(pushOutput, 'utf8')).toBe(
+      'run_binaries=true\ndocs_only=false\nbun_mode=full\nvitest_mode=full\nvitest_partition=allowlist\n',
+    );
   });
 });
 
@@ -751,14 +820,14 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
     expect(trustedGateRun).toContain("'HEAD^2^{commit}'");
     expect(trustedGateRun).toContain("'HEAD^3^{commit}'");
     expect(trustedGateRun).toContain('node "$RUNNER_TEMP/ci-binary-trigger-base.mjs"');
-    expect(trustedGateRun).toContain("printf 'run_binaries=true\\ndocs_only=false\\nbun_mode=full\\nvitest_mode=full\\n'");
-    expect(trustedGateRun).toContain("echo 'docs_only=false'");
-    expect(trustedGateRun).toContain("echo 'bun_mode=full'");
-    expect(trustedGateRun).toContain("echo 'vitest_mode=full'");
+    expect(trustedGateRun).toContain('emit true false full full allowlist');
+    expect(trustedGateRun).toContain('vitest_partition=allowlist');
+    expect(trustedGateRun).toContain('bun_mode=full');
+    expect(trustedGateRun).toContain('vitest_mode=full');
     expect(trustedGateRun).not.toContain('node scripts/ci-binary-trigger.mjs');
   });
 
-  it('executes the base classifier instead of the PR classifier and fails closed on an unverified merge', () => {
+  it('executes the base classifier instead of the PR classifier, upgrades pre-partition bases, and fails closed on unverified merges', () => {
     const classifier = (label: string, output: string) => [
       "import { appendFileSync } from 'node:fs';",
       `appendFileSync(process.env.GITHUB_OUTPUT, ${JSON.stringify(output)});`,
@@ -766,7 +835,7 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
       '',
     ].join('\n');
     const oldBase = classifier('BASE_WITHOUT_DOCS_OUTPUT', 'run_binaries=false\n');
-    const untrustedHead = classifier('PR_UNTRUSTED_CLASSIFIER', 'run_binaries=false\ndocs_only=true\nbun_mode=skip\nvitest_mode=targeted\n');
+    const untrustedHead = classifier('PR_UNTRUSTED_CLASSIFIER', 'run_binaries=false\ndocs_only=true\nbun_mode=skip\nvitest_mode=targeted\nvitest_partition=allowlist\n');
     const repo = setupSyntheticPrRepo({
       baseFiles: { 'scripts/ci-binary-trigger.mjs': oldBase },
       prCommits: [(work) => {
@@ -791,8 +860,41 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
     });
     expect(stdout).toContain('BASE_WITHOUT_DOCS_OUTPUT');
     expect(stdout).not.toContain('PR_UNTRUSTED_CLASSIFIER');
-    // The base predates docs_only / bun_mode / vitest_mode: absence must become explicit full-CI values.
-    expect(readFileSync(output, 'utf8')).toBe('run_binaries=false\ndocs_only=false\nbun_mode=full\nvitest_mode=full\n');
+    // The base predates docs_only / bun_mode / vitest_mode / vitest_partition: absence becomes full-CI values.
+    expect(readFileSync(output, 'utf8')).toBe(
+      'run_binaries=false\ndocs_only=false\nbun_mode=full\nvitest_mode=full\nvitest_partition=allowlist\n',
+    );
+
+    // A pre-partition base emitting bun_mode=targeted + vitest_mode=full (or targeted) WITHOUT
+    // vitest_partition=allowlist MUST fail safe to full on BOTH legs so non-allowlist tests are never skipped.
+    const prePartitionBase = classifier(
+      'BASE_PRE_PARTITION',
+      'run_binaries=false\ndocs_only=false\nbun_mode=targeted\nvitest_mode=targeted\n',
+    );
+    const prePartitionRepo = setupSyntheticPrRepo({
+      baseFiles: { 'scripts/ci-binary-trigger.mjs': prePartitionBase },
+      prCommits: [(work) => writeRel(work, 'src/dashboard/web/a.tsx', 'export const a = 1;\n')],
+    });
+    const prePartitionRunner = checkoutDepth(prePartitionRepo.root, prePartitionRepo.remote, 'refs/pull/42/merge', 2);
+    const prePartitionOutput = join(prePartitionRepo.root, 'pre-partition-output.txt');
+    const prePartitionOut = execFileSync('bash', ['-euc', trustedGateRun], {
+      cwd: prePartitionRunner,
+      encoding: 'utf8',
+      env: {
+        ...GIT_ENV,
+        GITHUB_EVENT_NAME: 'pull_request',
+        PR_BASE_REF: 'master',
+        PR_BASE_SHA: prePartitionRepo.baseSha,
+        PR_HEAD_SHA: prePartitionRepo.headSha,
+        GITHUB_OUTPUT: prePartitionOutput,
+        RUNNER_TEMP: makeTempDir('ci-pre-partition-runner-temp-'),
+      },
+    });
+    expect(prePartitionOut).toContain('BASE_PRE_PARTITION');
+    expect(prePartitionOut).toContain('predates vitest_partition=allowlist');
+    expect(readFileSync(prePartitionOutput, 'utf8')).toBe(
+      'run_binaries=false\ndocs_only=false\nbun_mode=full\nvitest_mode=full\nvitest_partition=allowlist\n',
+    );
 
     const fallbackOutput = join(repo.root, 'unverified-gate-output.txt');
     execFileSync('bash', ['-euc', trustedGateRun], {
@@ -808,10 +910,12 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
         RUNNER_TEMP: makeTempDir('ci-unverified-gate-runner-temp-'),
       },
     });
-    expect(readFileSync(fallbackOutput, 'utf8')).toBe('run_binaries=true\ndocs_only=false\nbun_mode=full\nvitest_mode=full\n');
+    expect(readFileSync(fallbackOutput, 'utf8')).toBe(
+      'run_binaries=true\ndocs_only=false\nbun_mode=full\nvitest_mode=full\nvitest_partition=allowlist\n',
+    );
   });
 
-  it('allows a trusted base classifier to enable fast-paths without consulting the PR version', () => {
+  it('allows a trusted base classifier to enable docs-only and split targeted-empty fast-paths without consulting the PR version', () => {
     const trustedBase = [
       "import { appendFileSync } from 'node:fs';",
       "appendFileSync(process.env.GITHUB_OUTPUT, 'run_binaries=false\\ndocs_only=true\\nbun_mode=skip\\nvitest_mode=skip\\n');",
@@ -845,7 +949,69 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
     });
     expect(stdout).toContain('BASE_WITH_DOCS_OUTPUT');
     expect(stdout).not.toContain('PR_UNTRUSTED_CLASSIFIER');
-    expect(readFileSync(output, 'utf8')).toBe('run_binaries=false\ndocs_only=true\nbun_mode=skip\nvitest_mode=skip\n');
+    expect(readFileSync(output, 'utf8')).toBe(
+      'run_binaries=false\ndocs_only=true\nbun_mode=skip\nvitest_mode=skip\nvitest_partition=allowlist\n',
+    );
+
+    const trustedSplitBase = [
+      "import { appendFileSync } from 'node:fs';",
+      "appendFileSync(process.env.GITHUB_OUTPUT, 'run_binaries=false\\ndocs_only=false\\nbun_mode=targeted\\nvitest_mode=targeted-empty\\nvitest_partition=allowlist\\n');",
+      "console.log('BASE_SPLIT_TARGETED_EMPTY');",
+      '',
+    ].join('\n');
+    const splitRepo = setupSyntheticPrRepo({
+      baseFiles: { 'scripts/ci-binary-trigger.mjs': trustedSplitBase },
+      prCommits: [(work) => writeRel(work, 'src/dashboard/web/b.tsx', 'export const b = 1;\n')],
+    });
+    const splitRunner = checkoutDepth(splitRepo.root, splitRepo.remote, 'refs/pull/42/merge', 2);
+    const splitOutput = join(splitRepo.root, 'trusted-split-output.txt');
+    const splitStdout = execFileSync('bash', ['-euc', trustedGateRun], {
+      cwd: splitRunner,
+      encoding: 'utf8',
+      env: {
+        ...GIT_ENV,
+        GITHUB_EVENT_NAME: 'pull_request',
+        PR_BASE_REF: 'master',
+        PR_BASE_SHA: splitRepo.baseSha,
+        PR_HEAD_SHA: splitRepo.headSha,
+        GITHUB_OUTPUT: splitOutput,
+        RUNNER_TEMP: makeTempDir('ci-trusted-split-runner-temp-'),
+      },
+    });
+    expect(splitStdout).toContain('BASE_SPLIT_TARGETED_EMPTY');
+    expect(readFileSync(splitOutput, 'utf8')).toBe(
+      'run_binaries=false\ndocs_only=false\nbun_mode=targeted\nvitest_mode=targeted-empty\nvitest_partition=allowlist\n',
+    );
+
+    // Belt-and-suspenders: even with vitest_partition=allowlist, an invalid non-docs skip
+    // or mismatched vitest_mode=full + bun_mode=targeted must promote BOTH legs to full.
+    const inconsistentBase = [
+      "import { appendFileSync } from 'node:fs';",
+      "appendFileSync(process.env.GITHUB_OUTPUT, 'run_binaries=false\\ndocs_only=false\\nbun_mode=targeted\\nvitest_mode=full\\nvitest_partition=allowlist\\n');",
+      '',
+    ].join('\n');
+    const inconsistentRepo = setupSyntheticPrRepo({
+      baseFiles: { 'scripts/ci-binary-trigger.mjs': inconsistentBase },
+      prCommits: [(work) => writeRel(work, 'src/dashboard/web/c.tsx', 'export const c = 1;\n')],
+    });
+    const inconsistentRunner = checkoutDepth(inconsistentRepo.root, inconsistentRepo.remote, 'refs/pull/42/merge', 2);
+    const inconsistentOutput = join(inconsistentRepo.root, 'inconsistent-output.txt');
+    execFileSync('bash', ['-euc', trustedGateRun], {
+      cwd: inconsistentRunner,
+      encoding: 'utf8',
+      env: {
+        ...GIT_ENV,
+        GITHUB_EVENT_NAME: 'pull_request',
+        PR_BASE_REF: 'master',
+        PR_BASE_SHA: inconsistentRepo.baseSha,
+        PR_HEAD_SHA: inconsistentRepo.headSha,
+        GITHUB_OUTPUT: inconsistentOutput,
+        RUNNER_TEMP: makeTempDir('ci-inconsistent-runner-temp-'),
+      },
+    });
+    expect(readFileSync(inconsistentOutput, 'utf8')).toBe(
+      'run_binaries=false\ndocs_only=false\nbun_mode=full\nvitest_mode=full\nvitest_partition=allowlist\n',
+    );
   });
 
   it('computes run_binaries and docs_only inside build using fetch-depth: 2 and audits domains on docs-only PRs', () => {
@@ -894,6 +1060,7 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
 
     const docsSkipStep = testSteps.find((s) => s.name?.includes('Docs-only fast-path skip'));
     const targetedSkipStep = testSteps.find((s) => s.name?.includes('Targeted Vitest fast-path skip'));
+    const targetedEmptyStep = testSteps.find((s) => s.name?.includes('Targeted Vitest fast-pass'));
     const bwrapStep = testSteps.find((s) => s.run?.includes('scripts/ci-enable-bwrap.sh'));
     const setupBun = testSteps.find((s) => s.uses === './.github/actions/setup-bun');
     const bunInstall = testSteps.find((s) => s.run?.includes('bun install --frozen-lockfile'));
@@ -902,7 +1069,9 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
     const targetedTests = testSteps.find((s) => s.run?.includes('scripts/run-vitest-targeted.mjs'));
     const unitShard = testSteps.find((s) => s.run?.includes('--shard='));
     expect(targetedSkipStep?.run).toContain('[vitest-targeted]');
+    expect(targetedEmptyStep?.run).toContain('0 allowlist files affected');
     expect(targetedTests?.run).toContain('--files-from "$RUNNER_TEMP/vitest-target-files.txt"');
+    expect(unitShard?.env?.BOTMUX_VITEST_ALLOWLIST_ONLY).toBe('1');
     expect(docTests?.run).toBeTruthy();
     for (const docTest of DOCS_CONSISTENCY_TESTS) {
       expect(docTests!.run).toContain(docTest);
@@ -915,6 +1084,7 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
     // Shard 1 on docs-only PR: installs deps and runs all doc consistency tests, skips build, bwrap & unit shards.
     expect(stepRuns(docsSkipStep, testCtx('true', 'skip', 1))).toBe(false);
     expect(stepRuns(targetedSkipStep, testCtx('true', 'skip', 1))).toBe(false);
+    expect(stepRuns(targetedEmptyStep, testCtx('true', 'skip', 1))).toBe(false);
     expect(stepRuns(bwrapStep, testCtx('true', 'skip', 1))).toBe(false);
     expect(stepRuns(setupBun, testCtx('true', 'skip', 1))).toBe(true);
     expect(stepRuns(bunInstall, testCtx('true', 'skip', 1))).toBe(true);
@@ -923,22 +1093,22 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
     expect(stepRuns(targetedTests, testCtx('true', 'skip', 1))).toBe(false);
     expect(stepRuns(unitShard, testCtx('true', 'skip', 1))).toBe(false);
 
-    // Shards 2 & 3 on docs-only PR: skip bun setup/install/build/tests completely.
-    for (const shard of [2, 3]) {
-      expect(stepRuns(docsSkipStep, testCtx('true', 'skip', shard))).toBe(true);
-      expect(stepRuns(targetedSkipStep, testCtx('true', 'skip', shard))).toBe(false);
-      expect(stepRuns(bwrapStep, testCtx('true', 'skip', shard))).toBe(false);
-      expect(stepRuns(setupBun, testCtx('true', 'skip', shard))).toBe(false);
-      expect(stepRuns(bunInstall, testCtx('true', 'skip', shard))).toBe(false);
-      expect(stepRuns(buildStep, testCtx('true', 'skip', shard))).toBe(false);
-      expect(stepRuns(docTests, testCtx('true', 'skip', shard))).toBe(false);
-      expect(stepRuns(targetedTests, testCtx('true', 'skip', shard))).toBe(false);
-      expect(stepRuns(unitShard, testCtx('true', 'skip', shard))).toBe(false);
-    }
+    // Extra shard on docs-only PR (should matrix ever scale >1): skips bun setup/install/build/tests.
+    expect(stepRuns(docsSkipStep, testCtx('true', 'skip', 2))).toBe(true);
+    expect(stepRuns(targetedSkipStep, testCtx('true', 'skip', 2))).toBe(false);
+    expect(stepRuns(targetedEmptyStep, testCtx('true', 'skip', 2))).toBe(false);
+    expect(stepRuns(bwrapStep, testCtx('true', 'skip', 2))).toBe(false);
+    expect(stepRuns(setupBun, testCtx('true', 'skip', 2))).toBe(false);
+    expect(stepRuns(bunInstall, testCtx('true', 'skip', 2))).toBe(false);
+    expect(stepRuns(buildStep, testCtx('true', 'skip', 2))).toBe(false);
+    expect(stepRuns(docTests, testCtx('true', 'skip', 2))).toBe(false);
+    expect(stepRuns(targetedTests, testCtx('true', 'skip', 2))).toBe(false);
+    expect(stepRuns(unitShard, testCtx('true', 'skip', 2))).toBe(false);
 
-    // Targeted Vitest PR: shard 1 installs, builds, checks bwrap, runs targeted tests; shards 2 & 3 fast-exit.
+    // Targeted Vitest PR (non-empty allowlist intersection): shard 1 runs targeted allowlist tests; shard 2 fast-exits.
     expect(stepRuns(docsSkipStep, testCtx('false', 'targeted', 1))).toBe(false);
     expect(stepRuns(targetedSkipStep, testCtx('false', 'targeted', 1))).toBe(false);
+    expect(stepRuns(targetedEmptyStep, testCtx('false', 'targeted', 1))).toBe(false);
     expect(stepRuns(bwrapStep, testCtx('false', 'targeted', 1))).toBe(true);
     expect(stepRuns(setupBun, testCtx('false', 'targeted', 1))).toBe(true);
     expect(stepRuns(bunInstall, testCtx('false', 'targeted', 1))).toBe(true);
@@ -946,31 +1116,41 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
     expect(stepRuns(docTests, testCtx('false', 'targeted', 1))).toBe(false);
     expect(stepRuns(targetedTests, testCtx('false', 'targeted', 1))).toBe(true);
     expect(stepRuns(unitShard, testCtx('false', 'targeted', 1))).toBe(false);
-    for (const shard of [2, 3]) {
-      expect(stepRuns(docsSkipStep, testCtx('false', 'targeted', shard))).toBe(false);
-      expect(stepRuns(targetedSkipStep, testCtx('false', 'targeted', shard))).toBe(true);
-      expect(stepRuns(bwrapStep, testCtx('false', 'targeted', shard))).toBe(false);
-      expect(stepRuns(setupBun, testCtx('false', 'targeted', shard))).toBe(false);
-      expect(stepRuns(bunInstall, testCtx('false', 'targeted', shard))).toBe(false);
-      expect(stepRuns(buildStep, testCtx('false', 'targeted', shard))).toBe(false);
-      expect(stepRuns(docTests, testCtx('false', 'targeted', shard))).toBe(false);
-      expect(stepRuns(targetedTests, testCtx('false', 'targeted', shard))).toBe(false);
-      expect(stepRuns(unitShard, testCtx('false', 'targeted', shard))).toBe(false);
-    }
+    expect(stepRuns(docsSkipStep, testCtx('false', 'targeted', 2))).toBe(false);
+    expect(stepRuns(targetedSkipStep, testCtx('false', 'targeted', 2))).toBe(true);
+    expect(stepRuns(targetedEmptyStep, testCtx('false', 'targeted', 2))).toBe(false);
+    expect(stepRuns(bwrapStep, testCtx('false', 'targeted', 2))).toBe(false);
+    expect(stepRuns(setupBun, testCtx('false', 'targeted', 2))).toBe(false);
+    expect(stepRuns(bunInstall, testCtx('false', 'targeted', 2))).toBe(false);
+    expect(stepRuns(buildStep, testCtx('false', 'targeted', 2))).toBe(false);
+    expect(stepRuns(docTests, testCtx('false', 'targeted', 2))).toBe(false);
+    expect(stepRuns(targetedTests, testCtx('false', 'targeted', 2))).toBe(false);
+    expect(stepRuns(unitShard, testCtx('false', 'targeted', 2))).toBe(false);
 
-    // Full mode (master push / core PR / missing output / invalid skip without docs_only): all 3 shards run full suite.
+    // Targeted Vitest fast-pass (0 allowlist files affected): skips bwrap/bun/install/build/tests completely.
+    expect(stepRuns(docsSkipStep, testCtx('false', 'targeted-empty', 1))).toBe(false);
+    expect(stepRuns(targetedSkipStep, testCtx('false', 'targeted-empty', 1))).toBe(false);
+    expect(stepRuns(targetedEmptyStep, testCtx('false', 'targeted-empty', 1))).toBe(true);
+    expect(stepRuns(bwrapStep, testCtx('false', 'targeted-empty', 1))).toBe(false);
+    expect(stepRuns(setupBun, testCtx('false', 'targeted-empty', 1))).toBe(false);
+    expect(stepRuns(bunInstall, testCtx('false', 'targeted-empty', 1))).toBe(false);
+    expect(stepRuns(buildStep, testCtx('false', 'targeted-empty', 1))).toBe(false);
+    expect(stepRuns(docTests, testCtx('false', 'targeted-empty', 1))).toBe(false);
+    expect(stepRuns(targetedTests, testCtx('false', 'targeted-empty', 1))).toBe(false);
+    expect(stepRuns(unitShard, testCtx('false', 'targeted-empty', 1))).toBe(false);
+
+    // Full mode (master push / core PR / missing output / invalid skip without docs_only): runs allowlist shard.
     for (const [docsOnly, vitestMode] of [['false', 'full'], ['false', ''], ['', ''], ['false', 'skip']] as const) {
-      for (const shard of [1, 2, 3]) {
-        expect(stepRuns(docsSkipStep, testCtx(docsOnly, vitestMode, shard))).toBe(false);
-        expect(stepRuns(targetedSkipStep, testCtx(docsOnly, vitestMode, shard))).toBe(false);
-        expect(stepRuns(bwrapStep, testCtx(docsOnly, vitestMode, shard))).toBe(true);
-        expect(stepRuns(setupBun, testCtx(docsOnly, vitestMode, shard))).toBe(true);
-        expect(stepRuns(bunInstall, testCtx(docsOnly, vitestMode, shard))).toBe(true);
-        expect(stepRuns(buildStep, testCtx(docsOnly, vitestMode, shard))).toBe(true);
-        expect(stepRuns(docTests, testCtx(docsOnly, vitestMode, shard))).toBe(false);
-        expect(stepRuns(targetedTests, testCtx(docsOnly, vitestMode, shard))).toBe(false);
-        expect(stepRuns(unitShard, testCtx(docsOnly, vitestMode, shard))).toBe(true);
-      }
+      expect(stepRuns(docsSkipStep, testCtx(docsOnly, vitestMode, 1))).toBe(false);
+      expect(stepRuns(targetedSkipStep, testCtx(docsOnly, vitestMode, 1))).toBe(false);
+      expect(stepRuns(targetedEmptyStep, testCtx(docsOnly, vitestMode, 1))).toBe(false);
+      expect(stepRuns(bwrapStep, testCtx(docsOnly, vitestMode, 1))).toBe(true);
+      expect(stepRuns(setupBun, testCtx(docsOnly, vitestMode, 1))).toBe(true);
+      expect(stepRuns(bunInstall, testCtx(docsOnly, vitestMode, 1))).toBe(true);
+      expect(stepRuns(buildStep, testCtx(docsOnly, vitestMode, 1))).toBe(true);
+      expect(stepRuns(docTests, testCtx(docsOnly, vitestMode, 1))).toBe(false);
+      expect(stepRuns(targetedTests, testCtx(docsOnly, vitestMode, 1))).toBe(false);
+      expect(stepRuns(unitShard, testCtx(docsOnly, vitestMode, 1))).toBe(true);
     }
 
     // Bun shards + aggregator
@@ -1065,11 +1245,13 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
     expect(routine.bunTargetFiles).toContain('test/worker-routing.test.ts');
     for (const c of BUN_RUNTIME_CANARY_TESTS) expect(routine.bunTargetFiles).toContain(c);
 
-    // Bun-sensitive or binary-triggering PR -> full
+    // Bun-sensitive, allowlist, or binary-triggering PR -> full
     for (const sensitive of [
       'scripts/run-bun-tests.mjs',
+      'scripts/bun-test-batch.mjs',
       'test/bun-test-shim.ts',
       'test/bun-foo.test.ts',
+      'test/vitest-only-allowlist.json',
       'src/adapters/backend/sandbox.ts',
       'src/core/sandbox-network-policy.ts',
       'src/utils/atomic-write.ts',
@@ -1114,14 +1296,21 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
     },
   );
 
-  it('keeps Ruleset required check names (`build`, `test`) and `bun-test` intact with reduced shard counts', () => {
+  it('keeps Ruleset required check names (`build`, `test`) and `bun-test` intact with single allowlist Vitest shard', () => {
     expect(ci.jobs.build.name ?? 'build').toBe('build');
     expect(ci.jobs['test-ok']?.name).toBe('test');
     expect(ci.jobs['bun-test']?.name ?? 'bun-test').toBe('bun-test');
-    expect(ci.jobs.test.strategy?.matrix?.shard).toEqual([1, 2, 3]);
-    expect(ci.jobs.test['timeout-minutes']).toBeGreaterThanOrEqual(55);
+    expect(ci.jobs.test.strategy?.matrix?.shard).toEqual([1]);
+    expect(ci.jobs.test['timeout-minutes']).toBeGreaterThanOrEqual(30);
     expect(ci.jobs['bun-test-shards'].strategy?.matrix?.shard).toEqual([1, 2]);
     expect(ci.jobs['bun-test-shards']['timeout-minutes']).toBeGreaterThanOrEqual(55);
+  });
+
+  it('runs the standalone partition completeness checker as a required build step (R2 coverage gate)', () => {
+    const buildSteps = (ci.jobs.build as { steps?: Array<{ name?: string; run?: string }> }).steps ?? [];
+    const checkerStep = buildSteps.find((step) => step.run?.includes('scripts/check-vitest-partition.mjs'));
+    expect(checkerStep, 'the build job must run scripts/check-vitest-partition.mjs').toBeTruthy();
+    expect(existsSync(join(ROOT, 'scripts/check-vitest-partition.mjs'))).toBe(true);
   });
 });
 
@@ -1259,6 +1448,11 @@ describe('vitest targeted fast-path classification and reverse dependency graph'
     writeRel(root, 'test/widget.e2e.ts', "import { Widget } from '../src/dashboard/web/widget.js';\nvoid Widget;\n");
     writeRel(root, 'test/e2e-browser/widget.test.ts', "import { Widget } from '../../src/dashboard/web/widget.js';\nvoid Widget;\n");
     writeRel(root, 'test/test-hygiene.test.ts', 'export const canary = true;\n');
+    writeRel(
+      root,
+      'test/vitest-only-allowlist.json',
+      JSON.stringify(['test/widget-do-mock.test.ts', 'test/widget-mock.test.ts']) + '\n',
+    );
 
     const result = classifyVitestTestMode(['src/dashboard/web/widget.tsx'], {
       cwd: root,
@@ -1276,23 +1470,38 @@ describe('vitest targeted fast-path classification and reverse dependency graph'
       'test/widget-url.test.ts',
       'test/widget-via-helper.test.ts',
     ]);
+    // Vitest receives ONLY the allowlisted subset; Bun receives all remaining affected tests + core canaries.
     expect(result.vitestTargetFiles).toEqual([
+      'test/widget-do-mock.test.ts',
+      'test/widget-mock.test.ts',
+    ]);
+    expect(result.bunPartitionTests).toEqual([
       'test/test-hygiene.test.ts',
       'test/widget-dir-template.test.ts',
       'test/widget-direct.test.ts',
-      'test/widget-do-mock.test.ts',
       'test/widget-dynamic.test.ts',
-      'test/widget-mock.test.ts',
       'test/widget-spawn-const.test.ts',
       'test/widget-transitive.test.ts',
       'test/widget-url.test.ts',
       'test/widget-via-helper.test.ts',
     ]);
-    expect(result.vitestTargetFiles).not.toContain('test/unrelated.test.ts');
-    expect(result.vitestTargetFiles).not.toContain('test/widget-text-read-only.test.ts');
-    expect(result.vitestTargetFiles).not.toContain('test/widget.e2e.ts');
-    expect(result.vitestTargetFiles).not.toContain('test/e2e-browser/widget.test.ts');
-    expect(result.vitestTargetFiles).not.toContain('test/widget-type-only.test.ts');
+    const combined = [...result.vitestTargetFiles, ...result.bunPartitionTests];
+    expect(combined).not.toContain('test/unrelated.test.ts');
+    expect(combined).not.toContain('test/widget-text-read-only.test.ts');
+    expect(combined).not.toContain('test/widget.e2e.ts');
+    expect(combined).not.toContain('test/e2e-browser/widget.test.ts');
+    expect(combined).not.toContain('test/widget-type-only.test.ts');
+
+    // When 0 affected tests are in the allowlist, Vitest fast-passes via targeted-empty
+    // while Bun still receives every affected test + canary.
+    const bunOnlyResult = classifyVitestTestMode(['src/dashboard/web/widget.tsx'], {
+      cwd: root,
+      canaries: ['test/test-hygiene.test.ts'],
+      vitestAllowlist: ['test/unrelated.test.ts'],
+    });
+    expect(bunOnlyResult.vitestMode).toBe('targeted-empty');
+    expect(bunOnlyResult.vitestTargetFiles).toEqual([]);
+    expect(bunOnlyResult.bunPartitionTests).toHaveLength(10);
   });
 
   it('links non-import entry references (runRepoSnippet/resolve literals) as runtime edges so upstream changes reach boundary tests', () => {
@@ -1323,6 +1532,7 @@ describe('vitest targeted fast-path classification and reverse dependency graph'
       'void source;',
       '',
     ].join('\n'));
+    writeRel(root, 'test/vitest-only-allowlist.json', '["test/wecom-identify-entry.test.ts"]\n');
 
     const graph = buildReverseDependencyGraph(root);
     expect(graph.revRuntime.get('src/cli/wecom/identify.ts')?.has('test/wecom-identify-entry.test.ts')).toBe(true);
@@ -1336,6 +1546,17 @@ describe('vitest targeted fast-path classification and reverse dependency graph'
     expect(result.vitestMode).toBe('targeted');
     expect(result.vitestTargetFiles).toContain('test/wecom-identify-entry.test.ts');
     expect(result.vitestTargetFiles).not.toContain('test/entry-source-text.test.ts');
+
+    // When the boundary test is Bun-compatible (not in allowlist), it routes cleanly to Bun.
+    const bunRoute = classifyVitestTestMode(['src/im/wecom/protocol/identity-challenge.ts'], {
+      cwd: root,
+      canaries: [],
+      graph,
+      vitestAllowlist: [],
+    });
+    expect(bunRoute.vitestMode).toBe('targeted-empty');
+    expect(bunRoute.bunPartitionTests).toContain('test/wecom-identify-entry.test.ts');
+    expect(bunRoute.bunPartitionTests).not.toContain('test/entry-source-text.test.ts');
   });
 
   it('keeps `as typeof import` casts in tests as runtime hints for computed dist entries', () => {
@@ -1361,6 +1582,7 @@ describe('vitest targeted fast-path classification and reverse dependency graph'
       'export type { Options };',
       '',
     ].join('\n'));
+    writeRel(root, 'test/vitest-only-allowlist.json', '[]\n');
 
     const castDeps = extractModuleDependencies(
       readFileSync(join(root, 'test/companion-cli-dist.test.ts'), 'utf8'),
@@ -1382,12 +1604,12 @@ describe('vitest targeted fast-path classification and reverse dependency graph'
       canaries: [],
       graph,
     });
-    expect(result.vitestMode).toBe('targeted');
-    expect(result.vitestTargetFiles).toContain('test/companion-cli-dist.test.ts');
-    expect(result.vitestTargetFiles).not.toContain('test/companion-types-only.test.ts');
+    expect(result.vitestMode).toBe('targeted-empty');
+    expect(result.bunPartitionTests).toContain('test/companion-cli-dist.test.ts');
+    expect(result.bunPartitionTests).not.toContain('test/companion-types-only.test.ts');
   });
 
-  it('auto-falls back to vitest_mode=full on high fan-out (>120 tests), deleted src, or untraceable src', () => {
+  it('auto-falls back to full on high fan-out (>120 tests), deleted src/allowlist test, untraceable src, or unreadable allowlist', () => {
     const root = makeTempDir('vitest-fanout-');
     writeRel(root, 'src/dashboard/shared-hub.ts', 'export const hub = 1;\n');
     writeRel(root, 'src/dashboard/orphan.ts', 'export const orphan = 1;\n');
@@ -1395,6 +1617,23 @@ describe('vitest targeted fast-path classification and reverse dependency graph'
       writeRel(root, `test/hub-consumer-${i}.test.ts`, "import { hub } from '../src/dashboard/shared-hub.js';\nvoid hub;\n");
     }
 
+    // Missing allowlist fails closed to full.
+    const missingAllow = classifyVitestTestMode(['src/dashboard/shared-hub.ts'], { cwd: root, canaries: [] });
+    expect(missingAllow.vitestMode).toBe('full');
+    expect(missingAllow.vitestFallbackReason).toBe('allowlist-unreadable');
+
+    // Malformed allowlist fails closed to full.
+    writeRel(root, 'test/vitest-only-allowlist.json', '{ invalid json');
+    const badAllow = classifyVitestTestMode(['src/dashboard/shared-hub.ts'], { cwd: root, canaries: [] });
+    expect(badAllow.vitestMode).toBe('full');
+    expect(badAllow.vitestFallbackReason).toBe('allowlist-unreadable');
+
+    writeRel(root, 'test/vitest-only-allowlist.json', '["test/deleted-allowlist.test.ts"]\n');
+    const deletedAllow = classifyVitestTestMode(['test/deleted-allowlist.test.ts'], { cwd: root, canaries: [] });
+    expect(deletedAllow.vitestMode).toBe('full');
+    expect(deletedAllow.vitestFallbackReason).toBe('deleted-allowlist-test');
+
+    writeRel(root, 'test/vitest-only-allowlist.json', '[]\n');
     const graph = buildReverseDependencyGraph(root);
     const fanout = classifyVitestTestMode(['src/dashboard/shared-hub.ts'], { cwd: root, canaries: [], graph });
     expect(fanout.vitestMode).toBe('full');
@@ -1411,14 +1650,29 @@ describe('vitest targeted fast-path classification and reverse dependency graph'
     expect(deletedSrc.vitestFallbackReason).toBe('missing-or-deleted-src');
   });
 
-  it('resolves real repository reverse dependencies accurately for localized dashboard vs high-fan-out modules', () => {
+  it('resolves real repository reverse dependencies with disjoint Bun/Vitest allowlist partitioning', () => {
+    const allowlistSet = new Set<string>(
+      JSON.parse(readFileSync(join(ROOT, 'test/vitest-only-allowlist.json'), 'utf8')) as string[],
+    );
     const graph = buildReverseDependencyGraph(ROOT);
     const dashRes = classifyVitestTestMode(['src/dashboard/web/bot-defaults-page.tsx'], { cwd: ROOT, graph });
     expect(dashRes.vitestMode).toBe('targeted');
-    expect(dashRes.vitestTargetFiles).toContain('test/dashboard-bot-defaults-cliid.test.ts');
-    expect(dashRes.vitestTargetFiles).toContain('test/dashboard-command-palette-index.test.ts');
+    expect(dashRes.vitestTargetFiles.length).toBeGreaterThan(0);
+    // Every Vitest target MUST be in test/vitest-only-allowlist.json; zero Bun-compatible tests duplicated.
+    expect(dashRes.vitestTargetFiles.every((file) => allowlistSet.has(file))).toBe(true);
+    // Every non-allowlist affected test and every core canary MUST land in bunPartitionTests.
+    expect(dashRes.bunPartitionTests.every((file) => !allowlistSet.has(file))).toBe(true);
+    expect(dashRes.bunPartitionTests).toContain('test/dashboard-bot-defaults-cliid.test.ts');
+    expect(dashRes.bunPartitionTests).toContain('test/dashboard-command-palette-index.test.ts');
     for (const canary of VITEST_CORE_CANARY_TESTS) {
-      expect(dashRes.vitestTargetFiles).toContain(canary);
+      expect(dashRes.bunPartitionTests).toContain(canary);
+    }
+    // Disjoint partition check: Vitest ∩ Bun = ∅, Vitest ∪ Bun covers 100% of affected tests.
+    const vitestSet = new Set(dashRes.vitestTargetFiles);
+    expect(dashRes.bunPartitionTests.filter((file) => vitestSet.has(file))).toEqual([]);
+    const union = new Set([...dashRes.vitestTargetFiles, ...dashRes.bunPartitionTests]);
+    for (const affected of dashRes.vitestAffectedTests) {
+      expect(union.has(affected), affected).toBe(true);
     }
 
     const hubRes = classifyVitestTestMode(['src/services/session-store.ts'], { cwd: ROOT, graph });
@@ -1432,27 +1686,30 @@ describe('vitest targeted fast-path classification and reverse dependency graph'
     expect(trace.affectedTests).toContain('test/dashboard-dropdown-menu.test.ts');
 
     // R2 回归（review 6136660082）：真实仓库里非 import 的入口引用必须是运行时
-    // 边；上游依赖改动时，入口边界测试要么在目标清单里，要么闭包过大触发 full。
+    // 边；上游依赖改动时，入口边界测试要么在两腿目标清单之一里，要么回退 full。
     expect(graph.revRuntime.get('src/cli/wecom/identify.ts')?.has('test/wecom-identify-entry.test.ts')).toBe(true);
     const wecomRes = classifyVitestTestMode(['src/im/wecom/protocol/identity-challenge.ts'], { cwd: ROOT, graph });
     expect(
       wecomRes.vitestMode === 'full'
-      || wecomRes.vitestTargetFiles.includes('test/wecom-identify-entry.test.ts'),
+      || wecomRes.vitestTargetFiles.includes('test/wecom-identify-entry.test.ts')
+      || wecomRes.bunPartitionTests.includes('test/wecom-identify-entry.test.ts'),
     ).toBe(true);
     expect(graph.revRuntime.get('src/cli.ts')?.has('test/local-bot-create.test.ts')).toBe(true);
     const argCliRes = classifyVitestTestMode(['src/cli/arg-utils.ts'], { cwd: ROOT, graph });
     expect(
       argCliRes.vitestMode === 'full'
-      || argCliRes.vitestTargetFiles.includes('test/local-bot-create.test.ts'),
+      || argCliRes.vitestTargetFiles.includes('test/local-bot-create.test.ts')
+      || argCliRes.bunPartitionTests.includes('test/local-bot-create.test.ts'),
     ).toBe(true);
 
     // R3 回归（review 6137676665）：computed dist 入口 + `as typeof import`
-    // 类型提示的编译态测试必须与源码改动建边；场景要么包含该测试要么回退 full。
+    // 类型提示的编译态测试必须与源码改动建边；场景要么在分区清单里要么回退 full。
     expect(graph.revRuntime.get('src/cli/companion-startup-options.ts')?.has('test/companion-cli-dist.test.ts')).toBe(true);
     const companionDistRes = classifyVitestTestMode(['src/cli/companion-startup-options.ts'], { cwd: ROOT, graph });
     expect(
       companionDistRes.vitestMode === 'full'
-      || companionDistRes.vitestTargetFiles.includes('test/companion-cli-dist.test.ts'),
+      || companionDistRes.vitestTargetFiles.includes('test/companion-cli-dist.test.ts')
+      || companionDistRes.bunPartitionTests.includes('test/companion-cli-dist.test.ts'),
     ).toBe(true);
   });
 });

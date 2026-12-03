@@ -61,6 +61,10 @@ import { updateBotGrantPrefs } from '../../services/grant-prefs-store.js';
 import { MAX_GRANT_QUOTA } from '../../services/grant-policy.js';
 import { writeTeamRoleFile, deleteTeamRoleFile } from '../../core/role-resolver.js';
 import { addChatGrant, addGlobalGrant } from '../../services/grant-store.js';
+import { declineSharedLoginConsent, grantSharedLoginConsent, sharedLoginConsented, sharedLoginDeclined } from '../../services/shared-login-consent.js';
+import { requireMeegoConsentForPublishedIdentities } from '../../core/cli-identity.js';
+import { noteSenderUnionId } from '../../core/platform-credential-source.js';
+import { SHARED_LOGIN_CONSENT_ACTION, SHARED_LOGIN_CONSENT_CARD_TTL_MS, sharedLoginConsentResultCard } from './shared-login-consent-card.js';
 import {
   checkNonce,
   claimPendingGrant,
@@ -126,7 +130,7 @@ import { coordinationModeIsPrimary } from '../../services/durable-coordination-r
 import { buildFailedPromptEditCard, failedPromptCanRetry, FAILED_PROMPT_FIELD, FAILED_IMAGE_FIELD, MAX_FAILED_PROMPT_CHARS } from './failed-prompt-card.js';
 import { editFailedPrompt } from '../../services/failed-prompt-edit.js';
 import { REPLY_CARD_MENU_ACTION } from './reply-card-actions.js';
-import { sessionReasoningControl, updateCodexCliEffort, topicReasoningControl, setTopicReasoningEffort, isSessionRestartInFlight, setSessionReasoningEffort, sessionSupportsIdleAutoCompact, sessionSupportsKimiCacheExpiryAutoCompact, sendKimiCacheExpiryAutoCompactSetting, forkWorker, killWorker, suspendWorker, sendWorkerInput, sendWorkerSessionInput, interruptCodexAppTurn, codexAppStopCardTarget, closeSession as closeWorkerPoolSession, teardownAuthoritativePersistentBackingBeforeClose, scheduleCardPatch, parkStreamCard, clearUsageLimitState, cardUsageLimit, cachedStreamingCardStatus, cachedStreamCardLabel, writableTerminalLinkFor, workerHasInitialized, sessionSupportsWebTerminal, readableTerminalUrlFor, liveReadableTerminalUrlFor, resolvePrivateCardAudience, deliverWriteLinkCard, deliverEphemeralOrReply, CARD_POSTING_SENTINEL, requestSessionRestart, isSessionTransferring, getDaemonStreamingCardUsageSnapshot, withActiveSessionKeyLock, freezeSessionSandboxDecision, sessionAcceptsDirectCommand, buildStreamingCardJson, substituteCardControlFor, streamCardLabel, dshRuntimeForSession, type WorkerSessionReplyOptions, postFreshStreamingCard, displayableStreamingCardImageKey, canExpectFreshStreamingScreenshot, restoreStreamingCardIdentityFromProof, streamingCardPresentationImageKey } from '../../core/worker-pool.js';
+import { sessionReasoningControl, updateCodexCliEffort, topicReasoningControl, setTopicReasoningEffort, isSessionRestartInFlight, setSessionReasoningEffort, sessionSupportsIdleAutoCompact, sessionSupportsKimiCacheExpiryAutoCompact, sendKimiCacheExpiryAutoCompactSetting, forkWorker, killWorker, suspendWorker, sendWorkerInput, sendWorkerSessionInput, interruptCodexAppTurn, codexAppStopCardTarget, closeSession as closeWorkerPoolSession, teardownAuthoritativePersistentBackingBeforeClose, scheduleCardPatch, parkStreamCard, clearUsageLimitState, cardUsageLimit, cachedStreamingCardStatus, cachedStreamCardLabel, writableTerminalLinkFor, workerHasInitialized, sessionSupportsWebTerminal, readableTerminalUrlFor, liveReadableTerminalUrlFor, resolvePrivateCardAudience, deliverWriteLinkCard, deliverEphemeralOrReply, CARD_POSTING_SENTINEL, requestSessionRestart, isSessionTransferring, getDaemonStreamingCardUsageSnapshot, withActiveSessionKeyLock, freezeSessionSandboxDecision, sessionAcceptsDirectCommand, buildStreamingCardJson, substituteCardControlFor, streamCardLabel, dshRuntimeForSession, type WorkerSessionReplyOptions, postFreshStreamingCard, displayableStreamingCardImageKey, canExpectFreshStreamingScreenshot, restoreStreamingCardIdentityFromProof, streamingCardPresentationImageKey, resumeProbeEnvForSession } from '../../core/worker-pool.js';
 import { reconcileResumedStreamingCard } from '../../core/resume-streaming-card.js';
 import { getSessionWorkingDir, buildNewTopicCliInput, getAvailableBots, persistStreamCardState, resumeSession, rememberLastCliInput, ensureSessionWhiteboard } from '../../core/session-manager.js';
 import { markInitialUserTurnPending } from '../../core/initial-user-turn.js';
@@ -1920,6 +1924,32 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       larkAppId,
     }, localeForBot(larkAppId));
   }
+  // The person answers whether this bot may use the login they share across
+  // bots. Only the person the card was sent to may answer it.
+  if (value?.action === SHARED_LOGIN_CONSENT_ACTION && larkAppId) {
+    const loc = localeForBot(larkAppId);
+    if (!operatorOpenId || operatorOpenId !== value.target_open_id) {
+      return { toast: { type: 'error', content: t('card.shared_login_consent.not_you', undefined, loc) } };
+    }
+    if (typeof value.issued_at !== 'number' || Date.now() - value.issued_at > SHARED_LOGIN_CONSENT_CARD_TTL_MS) {
+      return { toast: { type: 'error', content: t('card.shared_login_consent.expired', undefined, loc) } };
+    }
+    const allowed = value.decision === 'allow';
+    const { unionId } = await resolveCardOperatorUnionId(data, larkAppId);
+    noteSenderUnionId(larkAppId, operatorOpenId, unionId);
+    if (allowed) grantSharedLoginConsent(larkAppId, operatorOpenId);
+    else declineSharedLoginConsent(larkAppId, operatorOpenId);
+    if (allowed && !sharedLoginConsented(larkAppId, operatorOpenId)) {
+      return { toast: { type: 'error', content: t('card.shared_login_consent.unsaved', undefined, loc) } };
+    }
+    if (!allowed) {
+      if (sharedLoginConsented(larkAppId, operatorOpenId) || !sharedLoginDeclined(larkAppId, operatorOpenId)) {
+        return { toast: { type: 'error', content: t('card.shared_login_consent.unsaved', undefined, loc) } };
+      }
+      requireMeegoConsentForPublishedIdentities(config.session.dataDir, operatorOpenId);
+    }
+    return JSON.parse(sharedLoginConsentResultCard(allowed, 'Meego', loc));
+  }
   // ─── 群内授权卡片动作（限制提交 + grant/revoke，talk-only）──────────────────
   // 不绑定 session，必须在 session 解析之前处理。owner 强闸门 + nonce 校验。
   if (value?.action && (
@@ -3490,9 +3520,13 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const adoptBotEnv = botCfg.cliId === 'atomcode'
         ? resolveAtomcodeAdoptEnv(process.env, botCfg, ds.session)
         : undefined;
-      const resumable = await discoverResumableSessionsForBot(
-        botCfg.cliId, botCfg.cliPathOverride, activeSessions, ADOPT_RESUME_LIMIT, liveSessionIds, adoptBotEnv,
-      );
+      const resumable = botCfg.cliId === 'atomcode'
+        ? await discoverResumableSessionsForBot(
+            botCfg.cliId, botCfg.cliPathOverride, activeSessions, ADOPT_RESUME_LIMIT, liveSessionIds, adoptBotEnv, cliSessionId,
+          )
+        : await discoverResumableSessionsForBot(
+            botCfg.cliId, botCfg.cliPathOverride, activeSessions, ADOPT_RESUME_LIMIT, liveSessionIds, adoptBotEnv,
+          );
       if (
         ds.session !== sourceSession || ds.session.status !== 'active'
         || activeSessions.get(sKey) !== ds || isSessionTransferring(ds)
@@ -4424,7 +4458,11 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           // the adapter can only resume a precise cliSessionId and none was
           // persisted, the next spawn starts a FRESH session — say so instead
           // of claiming history is back.
-          const resumeMsg = resumeSuccessMessage(result, cliName, localeForBot(result.ds.larkAppId), dshRuntimeForSession(result.ds));
+          const resumeMsg = resumeSuccessMessage(
+            result, cliName, localeForBot(result.ds.larkAppId), dshRuntimeForSession(result.ds),
+            resumeProbeEnvForSession(result.ds, getBot(result.ds.larkAppId)?.config),
+            getSessionWorkingDir(result.ds),
+          );
           // Restore the ORIGINAL live streaming card (🖥️ header + usage line +
           // 显示输出/终端/操作链接/关闭会话) as a WITHDRAW-then-REPOST when live
           // cards are enabled. Card-off bots only withdraw the stale closed card

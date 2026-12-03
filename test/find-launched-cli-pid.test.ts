@@ -249,6 +249,7 @@ function runWorkerWiring(late: boolean, options: {
     // wiring runs in this VM without worker.ts's declaration, so supply its
     // initial value. It is only read inside the slice, never assigned.
     cliSpawnGeneration: 0,
+    lastSpawnTraexAppliedProcess: undefined,
     // The slice calls this closure (declared earlier in spawnCliBody, outside
     // the slice) after it resolves the real CLI leaf. PID resolution is what
     // this suite covers; the lease bookkeeping is exercised elsewhere.
@@ -301,6 +302,7 @@ function runWorkerWiring(late: boolean, options: {
     readComm: (pid: number) => (pid === 100 ? (options.comm ?? 'node') : (options.childComms?.[pid] ?? 'claude')),
     readCwd: () => '/work',
     readProcessStartIdentity: currentProcessStart,
+    readAttestedProcessStartIdentity: currentProcessStart,
     readRunningExeIdentity: (pid: number, expectedProcStart?: string) => {
       const path = options.runningExes?.[pid];
       const procStart = currentProcessStart(pid);
@@ -322,7 +324,13 @@ function runWorkerWiring(late: boolean, options: {
   };
   // The REAL layer walk and TRAE leaf resolver, probing the same synthetic
   // process table.
-  const traexProbes = { childrenOf: context.getChildPids, commOf: context.readComm };
+  const traexProbes = {
+    childrenOf: context.getChildPids,
+    commOf: context.readComm,
+    cmdlineOf: context.readCmdline,
+    isZombie: context.isZombieProcess,
+    processStartOf: context.readAttestedProcessStartIdentity,
+  };
   Object.assign(context, {
     resolveTraexOwnershipPid: (pid: number, active: boolean) => resolveTraexOwnershipPid(pid, active, traexProbes),
     scheduleTraexLeafPidResolve: (pid: number, deps: Parameters<typeof scheduleTraexLeafPidResolve>[1]) =>
@@ -379,6 +387,28 @@ describe('worker wrapper PID wiring', () => {
     expect(result.backend.cliPid).toBe(200);
     expect(result.bridgeCliPid).toBe(200);
     expect(lastPublishedPid(result)).toBe(200);
+  });
+
+  it('republishes an execed root when a synchronously bound probe exits before the first tick', () => {
+    const options = {
+      cliId: 'traex', wrapperCli: '', scopeLaunched: false,
+      comm: 'node', relayChildren: [200], childComms: { 200: 'traex' } as Record<number, string>,
+      beforeTimers: (scope: Record<string, any>) => {
+        // The real synchronous wiring selects the helper before the resolver's
+        // timer starts. The root then execs TRAE inside that first-tick window.
+        expect(scope.backend.cliPid).toBe(200);
+        expect(scope.bridgeCliPid).toBe(200);
+        scope.publishLocalProcessAttestation.mockClear();
+        scope.attachTraexLeaseCli.mockClear();
+        options.comm = 'traex';
+        options.childComms[200] = 'node';
+      },
+    };
+    const result = runWorkerWiring(false, options);
+    expect(result.backend.cliPid).toBe(100);
+    expect(result.bridgeCliPid).toBe(100);
+    expect(publicationPids(result)).toEqual([100]);
+    expect(result.attachTraexLeaseCli.mock.calls).toEqual([[100]]);
   });
 
   it.each([false, true])('discovers a delayed TRAE child without a sandbox or wrapperCli setting (late PID=%s)', late => {
