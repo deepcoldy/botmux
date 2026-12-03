@@ -100,6 +100,8 @@ export interface DispatchLaunchOperationStore {
     dispatchId: string;
     expectedState: DispatchLaunchOperationState | readonly DispatchLaunchOperationState[];
     next: DispatchLaunchOperationV1;
+    /** Source-only adoption of a target snapshot that already advanced durably. */
+    allowPostPreparedReconcile?: boolean;
   }): DispatchLaunchOperationV1;
   listRecoverable(): DispatchLaunchOperationV1[];
   listAwaitingProof(): Array<Extract<DispatchLaunchOperationV1, { state: 'awaiting_proof' }>>;
@@ -216,7 +218,7 @@ export function createDispatchLaunchOperationStore(input: {
         return { created: true, operation };
       });
     },
-    transition({ dispatchId, expectedState, next: rawNext }) {
+    transition({ dispatchId, expectedState, next: rawNext, allowPostPreparedReconcile = false }) {
       const next = parseDispatchLaunchOperation(rawNext);
       assertOwner(next);
       if (next.dispatchId !== dispatchId) {
@@ -245,7 +247,10 @@ export function createDispatchLaunchOperationStore(input: {
         if (!expectedStates.includes(current.state)) {
           throw new DispatchLaunchOperationConflictError(`expected state ${expectedStates.join('|')}, got ${current.state}`, current);
         }
-        if (!ALLOWED_TRANSITIONS[current.state].includes(next.state)) {
+        const postPreparedReconcile = allowPostPreparedReconcile
+          && current.state === 'preparing'
+          && next.state !== 'created' && next.state !== 'preparing';
+        if (!postPreparedReconcile && !ALLOWED_TRANSITIONS[current.state].includes(next.state)) {
           throw new DispatchLaunchOperationConflictError(`illegal transition ${current.state} -> ${next.state}`, current);
         }
         if (Date.parse(next.updatedAt) < Date.parse(current.updatedAt)) {

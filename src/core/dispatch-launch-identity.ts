@@ -9,9 +9,11 @@ import { rawCliExecutable, createCliAdapterSync, resolveEffectiveCliId } from '.
 import { resolvePairedSpawnBackendType } from './persistent-backend.js';
 import {
   DISPATCH_LAUNCH_BACKEND_TYPES,
+  dispatchLaunchIdentityDigest,
   dispatchLaunchPolicyDigest,
   type DispatchLaunchBackendType,
   type DispatchLaunchIdentityV1,
+  type DispatchLaunchOperationV1,
 } from './dispatch-launch-contract.js';
 
 function digest(value: unknown): string {
@@ -74,4 +76,15 @@ export function resolveDispatchLaunchIdentity(bot: BotConfig, targetDefaults = f
     }),
     policyDigest: policy ? dispatchLaunchPolicyDigest(policy) : digest('target-default-topic-start'),
   };
+}
+
+/** Final synchronous fence used after all async worker preparation and before fork. */
+export function assertDispatchLaunchWorkerIdentity(
+  operation: Extract<DispatchLaunchOperationV1, { state: 'starting' }>,
+  bot: BotConfig,
+): void {
+  const current = resolveDispatchLaunchIdentity(bot, operation.requestedOverride === null);
+  if (dispatchLaunchIdentityDigest(current) !== dispatchLaunchIdentityDigest(operation.launchIdentity)) {
+    throw new Error('target launch identity changed before worker fork');
+  }
 }

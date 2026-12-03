@@ -65,9 +65,13 @@ export async function handleDispatchLaunchIpcAction(
 
   if (input.action === 'prepare') {
     const body = input.body as DispatchLaunchPrepareRequestV1;
-    // Policy disable closes new managed authorization only. Existing operations
-    // must remain queryable, cancellable, and recoverable after a lost response.
-    if (body.requestedOverride !== null && !input.managedEnabled) {
+    // Policy disable closes only a brand-new dispatch. A lost prepare response
+    // may already own prepared/starting/launched checkpoints and must reconcile.
+    const existing = input.coordinator.query(input.dispatchId);
+    if (existing && !sourceAccepted(existing.sourceLarkAppId, !!existing.kickoff.payload.topicStart)) {
+      return sourceRefusal();
+    }
+    if (!existing && body.requestedOverride !== null && !input.managedEnabled) {
       return { status: 403, payload: { ok: false, errorCode: 'POLICY_DENIED' } };
     }
     if (!sourceAccepted(body.source.larkAppId, !!body.kickoff.payload.topicStart)) return sourceRefusal();

@@ -62,7 +62,7 @@ export interface DispatchLaunchTargetDependencies {
     sourceOpenId: string;
   }): Promise<{ sessionId: string }>;
   ensureWorker(input: {
-    operation: DispatchLaunchOperationV1;
+    operation: StartingOperation;
     rootMessageId: string;
     sessionId: string;
     sourceOpenId: string;
@@ -328,8 +328,22 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
       return { ok: true, operation };
     }
     let currentIdentity: DispatchLaunchIdentityV1;
-    try { currentIdentity = deps.resolveIdentity(operation.requestedOverride === null); } catch { return fail('LAUNCH_IDENTITY_CHANGED', 'target launch identity is unavailable'); }
+    try { currentIdentity = deps.resolveIdentity(operation.requestedOverride === null); }
+    catch {
+      // A persisted starting row may already own a root, session, or worker
+      // attempt. Without its generation checkpoint we cannot prove delivery;
+      // keep both sides uncertain and retry-safe rather than source-only failed.
+      if (operation.state === 'starting') {
+        operation = failOperation(operation, 'DELIVERY_UNKNOWN');
+        return { ok: true, operation };
+      }
+      return fail('LAUNCH_IDENTITY_CHANGED', 'target launch identity is unavailable');
+    }
     if (dispatchLaunchIdentityDigest(currentIdentity) !== request.launchIdentityDigest) {
+      if (operation.state === 'starting') {
+        operation = failOperation(operation, 'DELIVERY_UNKNOWN');
+        return { ok: true, operation };
+      }
       operation = failOperation(operation, currentIdentity.policyDigest === request.policyDigest ? 'LAUNCH_IDENTITY_CHANGED' : 'POLICY_CHANGED');
       return { ok: true, operation };
     }

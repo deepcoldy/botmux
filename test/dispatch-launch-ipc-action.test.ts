@@ -49,7 +49,7 @@ function request(): DispatchLaunchPrepareRequestV1 {
   };
 }
 
-function setup() {
+function setup(resolveIdentity: () => DispatchLaunchIdentityV1 = () => identity) {
   const dataDir = mkdtempSync(join(tmpdir(), 'dispatch-ipc-action-'));
   const operationStore = createDispatchLaunchOperationStore({ dataDir, ownerLarkAppId: 'cli_target' });
   const worker = vi.fn(async () => ({ kickoffTurnId: 'source-turn', workerGeneration: 1 }));
@@ -59,7 +59,7 @@ function setup() {
     operationStore,
     admissionStore: createDispatchLaunchAdmissionStore({ dataDir, targetLarkAppId: 'cli_target' }),
     now: () => new Date('2026-09-03T10:00:00.000Z'),
-    resolveIdentity: () => identity,
+    resolveIdentity,
     resolveWorkingDir: () => '/repo',
     resolveChatType: async () => 'group' as const,
     capacityAvailable: () => true,
@@ -159,6 +159,113 @@ describe('dispatch launch authenticated IPC actions', () => {
     expect(cancelSession).toHaveBeenCalledWith(DISPATCH_ID, 'target-session');
     expect(operationStore.get(DISPATCH_ID)).toMatchObject({ state: 'cancelled' });
     expect(sourceStore.get(DISPATCH_ID)).toMatchObject({ state: 'awaiting_proof' });
+    expect(worker).toHaveBeenCalledTimes(1);
+  });
+
+  it('reconciles a lost prepare after target recovery without reopening policy', async () => {
+    const { target, operationStore, worker } = setup();
+    let managedEnabled = true;
+    let losePrepareResponse = true;
+    const invoke = async (input: Parameters<typeof requestDispatchLaunchIpc>[0]) => {
+      const result = await handleDispatchLaunchIpcAction(actionInput({
+        target, managedEnabled, action: input.action, body: input.body,
+      }));
+      if (input.action === 'prepare' && losePrepareResponse) {
+        losePrepareResponse = false;
+        return {
+          ok: false,
+          status: 500,
+          bodyRaw: JSON.stringify({ ok: false, errorCode: 'INTERNAL_ERROR', message: 'lost response' }),
+        };
+      }
+      return { ok: true, status: result.status, bodyRaw: JSON.stringify(result.payload) };
+    };
+    const sourceStore = createDispatchLaunchOperationStore({
+      dataDir: mkdtempSync(join(tmpdir(), 'dispatch-lost-prepare-source-')), ownerLarkAppId: 'cli_source',
+    });
+    const source = createDispatchLaunchSourceCoordinator({
+      sourceLarkAppId: 'cli_source', store: sourceStore,
+      targetDaemon: {
+        larkAppId: 'cli_target', ipcPort: 9000, bootInstanceId: 'A'.repeat(43),
+        dispatchLaunchIpcProtocol: 'v1', dispatchLaunchTopicStartProtocol: 'v1',
+      },
+      now: () => new Date('2026-09-03T10:00:00.000Z'), request: invoke,
+    });
+
+    expect(await source.prepare(request())).toMatchObject({ ok: false, errorCode: 'INTERNAL_ERROR' });
+    expect(sourceStore.get(DISPATCH_ID)).toMatchObject({ state: 'preparing' });
+    expect(operationStore.get(DISPATCH_ID)).toMatchObject({ state: 'prepared' });
+
+    await target.recover();
+    expect(operationStore.get(DISPATCH_ID)).toMatchObject({ state: 'awaiting_proof' });
+    expect(worker).toHaveBeenCalledTimes(1);
+
+    managedEnabled = false;
+    await expect(source.prepare(request())).resolves.toMatchObject({
+      ok: true, operation: { state: 'awaiting_proof' },
+    });
+    expect(sourceStore.get(DISPATCH_ID)).toMatchObject({ state: 'awaiting_proof' });
+    expect(operationStore.get(DISPATCH_ID)).toMatchObject({ state: 'awaiting_proof' });
+    expect(worker).toHaveBeenCalledTimes(1);
+  });
+
+  it('settles an uncertain post-fork checkpoint loss as delivery unknown', async () => {
+    let managedEnabled = true;
+    const { target, operationStore, worker } = setup(() => {
+      if (!managedEnabled) throw new Error('dispatch launch policy is unavailable');
+      return identity;
+    });
+    const transition = operationStore.transition.bind(operationStore);
+    let loseGenerationCheckpoint = true;
+    vi.spyOn(operationStore, 'transition').mockImplementation(input => {
+      if (loseGenerationCheckpoint && input.next.state === 'starting' && 'workerGeneration' in input.next) {
+        loseGenerationCheckpoint = false;
+        throw new Error('crash after fork before generation checkpoint');
+      }
+      return transition(input);
+    });
+    const invoke = async (input: Parameters<typeof requestDispatchLaunchIpc>[0]) => {
+      try {
+        const result = await handleDispatchLaunchIpcAction(actionInput({
+          target, managedEnabled, action: input.action, body: input.body,
+        }));
+        return { ok: true, status: result.status, bodyRaw: JSON.stringify(result.payload) };
+      } catch {
+        return {
+          ok: false,
+          status: 500,
+          bodyRaw: JSON.stringify({ ok: false, errorCode: 'INTERNAL_ERROR', message: 'lost response' }),
+        };
+      }
+    };
+    const sourceStore = createDispatchLaunchOperationStore({
+      dataDir: mkdtempSync(join(tmpdir(), 'dispatch-checkpoint-source-')), ownerLarkAppId: 'cli_source',
+    });
+    const source = createDispatchLaunchSourceCoordinator({
+      sourceLarkAppId: 'cli_source', store: sourceStore,
+      targetDaemon: {
+        larkAppId: 'cli_target', ipcPort: 9000, bootInstanceId: 'A'.repeat(43),
+        dispatchLaunchIpcProtocol: 'v1', dispatchLaunchTopicStartProtocol: 'v1',
+      },
+      now: () => new Date('2026-09-03T10:00:00.000Z'), request: invoke,
+    });
+
+    expect(await source.prepare(request())).toMatchObject({ ok: true });
+    expect(await source.start(DISPATCH_ID)).toMatchObject({ ok: false, errorCode: 'INTERNAL_ERROR' });
+    expect(sourceStore.get(DISPATCH_ID)).toMatchObject({ state: 'starting' });
+    expect(operationStore.get(DISPATCH_ID)).toMatchObject({ state: 'starting' });
+    expect(worker).toHaveBeenCalledTimes(1);
+
+    managedEnabled = false;
+    await expect(source.start(DISPATCH_ID)).resolves.toMatchObject({
+      ok: true, operation: { state: 'delivery_unknown', errorCode: 'DELIVERY_UNKNOWN' },
+    });
+    expect(sourceStore.get(DISPATCH_ID)).toMatchObject({
+      state: 'delivery_unknown', errorCode: 'DELIVERY_UNKNOWN',
+    });
+    expect(operationStore.get(DISPATCH_ID)).toMatchObject({
+      state: 'delivery_unknown', errorCode: 'DELIVERY_UNKNOWN',
+    });
     expect(worker).toHaveBeenCalledTimes(1);
   });
 });

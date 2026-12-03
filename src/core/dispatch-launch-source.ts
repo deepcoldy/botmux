@@ -152,9 +152,15 @@ export function createDispatchLaunchSourceCoordinator(deps: DispatchLaunchSource
       return result;
     }
     validatePeer(result.operation, operation);
-    if (result.operation.state !== 'prepared') throw new Error(`target prepare returned ${result.operation.state}`);
+    if (result.operation.state === 'created' || result.operation.state === 'preparing') {
+      throw new Error(`target prepare returned ${result.operation.state}`);
+    }
+    // A lost prepare response can be reconciled after the target has already
+    // advanced or finished. Preserve that durable history instead of requiring
+    // the target to rewind to prepared or turning it into a source-only failure.
     return { ok: true as const, operation: deps.store.transition({
       dispatchId: operation.dispatchId, expectedState: 'preparing', next: toSource(result.operation, operation),
+      allowPostPreparedReconcile: true,
     }) };
   };
 
