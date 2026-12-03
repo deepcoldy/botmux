@@ -87,6 +87,7 @@ const recordCompletedStrictMock = vi.fn(() => 'completed');
 const recordTerminalFailureStrictMock = vi.fn(() => 'written_failed');
 const recordInterruptedStrictMock = vi.fn(() => 'written_failed');
 const lookupMock = vi.fn();
+const lookupStrictMock = vi.fn();
 vi.mock('../src/services/async-trigger-store.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../src/services/async-trigger-store.js')>();
   return {
@@ -96,6 +97,7 @@ vi.mock('../src/services/async-trigger-store.js', async importOriginal => {
     recordTerminalFailureStrict: (...args: any[]) => recordTerminalFailureStrictMock(...args),
     recordInterruptedStrict: (...args: any[]) => recordInterruptedStrictMock(...args),
     lookup: (...args: any[]) => lookupMock(...args),
+    lookupStrict: (...args: any[]) => lookupStrictMock(...args),
   };
 });
 
@@ -962,6 +964,7 @@ describe('folded HTTP merged-turn fanout settlement (PR #4444 R1 blocker)', () =
     recordTerminalFailureStrictMock.mockClear();
     recordTerminalFailureStrictMock.mockReturnValue('written_failed');
     lookupMock.mockReset();
+    lookupStrictMock.mockReset();
     initWorkerPool({
       sessionReply: sessionReplyMock,
       getSessionWorkingDir: () => '/tmp',
@@ -1100,6 +1103,11 @@ describe('folded HTTP merged-turn fanout settlement (PR #4444 R1 blocker)', () =
     // at dispatch). The nothing_to_send terminal must still write a strict
     // completed-empty terminal, otherwise the poller keeps returning running.
     ds.asyncTriggerResults = new Map();
+    lookupStrictMock.mockReturnValue({
+      triggerId: 'trg_silent_restart_B',
+      result: { status: 'pending' },
+      ownerLarkAppId: 'app_test',
+    });
     __testOnly_setupWorkerHandlers(ds, ds.worker as any);
 
     (ds.worker as any).emit('message', terminalMsg('trg_silent_restart_B', { outputDisposition: 'nothing_to_send' }));
@@ -1108,5 +1116,26 @@ describe('folded HTTP merged-turn fanout settlement (PR #4444 R1 blocker)', () =
       'sid-async-settle', 'trg_silent_restart_B', '', expect.any(Number), 'app_test',
     ));
     expect(recordTerminalFailureStrictMock.mock.calls.filter(call => call[1] === 'trg_silent_restart_B')).toEqual([]);
+  });
+
+  it.each([
+    ['scheduled-synthetic-r6', 'scheduled-'],
+    ['local-synthetic-r6', 'local-'],
+    ['trg-unknown-r6', 'trg-'],
+  ])('does not fabricate a completed result for a non-pending/unknown turn %s', async turnId => {
+    const ds = makeDs();
+    ds.session.chatId = ds.chatId = 'http_async_fixture';
+    ds.asyncTriggerResults = new Map();
+    // Durable store has no such trigger (or the id is a synthetic local/scheduled
+    // turn that never owned an HTTP trigger).
+    lookupStrictMock.mockReturnValue(undefined);
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+
+    (ds.worker as any).emit('message', terminalMsg(turnId, { outputDisposition: 'nothing_to_send' }));
+    await new Promise(resolve => setTimeout(resolve, 60));
+
+    expect(recordCompletedStrictMock.mock.calls.filter(call => call[1] === turnId)).toEqual([]);
+    expect(recordCompletedMock.mock.calls.filter(call => call[1] === turnId)).toEqual([]);
+    expect(sessionReplyMock).not.toHaveBeenCalled();
   });
 });
