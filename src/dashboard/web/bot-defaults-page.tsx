@@ -32,6 +32,7 @@ import { normalizePassthroughCommand, parseCustomPassthroughInput } from '../../
 import type { OncallGroupBusinessTarget } from '../../services/oncall-group-client.js';
 import type { OncallGroupPolicy } from '../../services/oncall-group-policy.js';
 import { SessionGroupNamingRow } from './session-group-naming-row.js';
+import { SubstituteRoutesPanel } from './substitute-routes-panel.js';
 import { DEFAULT_LONG_TASK_REMINDER, normalizeLongTaskReminderConfig } from '../../services/long-task-reminder-policy.js';
 import {
   evaluateOwnerGroupFollowFilter, MAX_OWNER_GROUP_FOLLOW_RULES, validateOwnerGroupFollowRule,
@@ -1648,6 +1649,12 @@ export function BotDefaultsCard(props: {
             <section className="bd-tile" id={botDefaultsSectionDomId('steward')}><StewardSection bot={bot} patchBot={patchBot} active={props.activeTab === 'sessions'} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('task-routing')}><TaskRoutingSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('substitute')}><SubstituteModeSection bot={bot} patchBot={patchBot} /></section>
+            <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('substitute-routes')}>
+              {/* 审计详情用所属 Bot 的飞书凭证读消息；apiOnly/core-only Bot 无飞书
+                  传输且 /api/bots 载荷排除它们，渲染面板只会得到 404。格子本身保留
+                  （⌘K 落点契约按 section id 解析），仅门控面板内容。 */}
+              {!bot.apiOnly ? <SubstituteRoutesPanel appId={bot.larkAppId} /> : null}
+            </section>
             <section className="bd-tile" id={botDefaultsSectionDomId('command-trigger')}><CommandTriggerSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('cross-bot')}>
               <CrossBotSection bot={bot} putCardPref={putCardPref} />
@@ -9634,10 +9641,50 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
   // 话题群相关开关缺省开：只有显式 false 才是关（与 normalize 语义一致）。
   const [topicGroups, setTopicGroups] = useState(initial?.topicGroups !== false);
   const [topicActiveSessionTrigger, setTopicActiveSessionTrigger] = useState(initial?.topicActiveSessionTrigger !== false);
+  // 两项新路由能力均缺省关/未选：substituteTopicSessions 显式 true 才开；
+  // substituteIntentPlugin 为空表示不接判定插件，完全沿用旧路由。
+  const [topicSessions, setTopicSessions] = useState(props.bot.substituteTopicSessions === true);
+  const [intentPlugin, setIntentPlugin] = useState<string>(props.bot.substituteIntentPlugin ?? '');
+  const [intentPluginOptions, setIntentPluginOptions] = useState<Array<{ id: string; label: string; enabledForBot: boolean }>>([]);
   const [status, setStatus] = useState<StatusMessage>(null);
   const [busy, setBusy] = useState(false);
   const targetSequence = useRef(0);
   const skipModeSync = useRef(false);
+
+  // 拉取已安装且声明替身意图回调的插件作为下拉选项；列表只是配置辅助，
+  // 运行时网关还会重新校验插件安装、启用与服务存活，失败一律回原路由。
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const response = await fetch('/api/plugins');
+        if (!response.ok) return;
+        const body = await response.json() as {
+          plugins?: Array<{ id?: unknown; displayName?: unknown; contributions?: { substituteIntent?: unknown } }>;
+          bots?: Array<{ id?: unknown; plugins?: unknown }>;
+        };
+        const botPayload = (body.bots ?? []).find(entry => entry?.id === props.bot.larkAppId);
+        const effectivePlugins = new Set(
+          Array.isArray(botPayload?.plugins)
+            ? botPayload.plugins.filter((value): value is string => typeof value === 'string')
+            : [],
+        );
+        const options = (body.plugins ?? [])
+          .filter((plugin): plugin is { id: string; displayName?: unknown; contributions?: { substituteIntent?: unknown } } =>
+            typeof plugin?.id === 'string' && Boolean(plugin.contributions?.substituteIntent))
+          .map(plugin => ({
+            id: plugin.id,
+            label: typeof plugin.displayName === 'string' && plugin.displayName.trim() ? plugin.displayName.trim() : plugin.id,
+            enabledForBot: effectivePlugins.has(plugin.id),
+          }))
+          .sort((a, b) => a.label.localeCompare(b.label));
+        if (!cancelled) setIntentPluginOptions(options);
+      } catch {
+        // 插件列表不可用时保留当前已选值（下拉里仍会显示持久化的插件 id）。
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [props.bot.larkAppId]);
 
   function makeTargetDraft(target?: BotSubstituteTarget): SubstituteTargetDraft {
     const idField = substituteTargetIdField(target);
@@ -9729,11 +9776,13 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
     setKeywordsText((next?.keywords ?? []).join('\n'));
     setTopicGroups(next?.topicGroups !== false);
     setTopicActiveSessionTrigger(next?.topicActiveSessionTrigger !== false);
+    setTopicSessions(props.bot.substituteTopicSessions === true);
+    setIntentPlugin(props.bot.substituteIntentPlugin ?? '');
     const targets = next?.targets ?? [];
     setTargetRows(targets.length ? targets.map(target => makeTargetDraft(target)) : [makeTargetDraft()]);
   }, [props.bot.larkAppId, props.bot.substituteMode]);
 
-  async function save(body: { enabled: boolean; targets: BotSubstituteTarget[]; keywords?: string[]; disclosure?: 'prefix' | 'none'; chats?: string[]; excludedChats?: string[]; replyMode?: 'thread' | 'quote'; disableControlCard?: boolean; topicGroups?: boolean; topicActiveSessionTrigger?: boolean }): Promise<void> {
+  async function save(body: { enabled: boolean; targets: BotSubstituteTarget[]; keywords?: string[]; disclosure?: 'prefix' | 'none'; chats?: string[]; excludedChats?: string[]; replyMode?: 'thread' | 'quote'; disableControlCard?: boolean; topicGroups?: boolean; topicActiveSessionTrigger?: boolean; substituteTopicSessions?: boolean; substituteIntentPlugin?: string }): Promise<void> {
     setBusy(true);
     setStatus(null);
     try {
@@ -9790,7 +9839,16 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
           const targets = next?.targets ?? [];
           setTargetRows(targets.length ? targets.map(target => makeTargetDraft(target)) : [makeTargetDraft()]);
         }
-        props.patchBot(props.bot.larkAppId, { substituteMode: next });
+        props.patchBot(props.bot.larkAppId, {
+          substituteMode: next,
+          // 仅在本次保存显式携带这两项时同步本地行；「关闭替身」等精简载荷不动它们。
+          ...(body.substituteIntentPlugin !== undefined
+            ? { substituteIntentPlugin: body.substituteIntentPlugin || undefined }
+            : {}),
+          ...(body.substituteTopicSessions !== undefined
+            ? { substituteTopicSessions: body.substituteTopicSessions === true ? true : undefined }
+            : {}),
+        });
         setStatus(unresolved.length
           ? { text: `✗ ${tr('botDefaults.substituteTargetsInvalid')}: ${unresolved.join(', ')}` }
           : { text: `✓ ${tr('botDefaults.cardPrefSaved')}`, ok: true });
@@ -9828,7 +9886,7 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
       setStatus({ text: `✗ ${tr('botDefaults.substituteTargetsInvalid')}` });
       return;
     }
-    void save({ enabled, targets, keywords: parseSubstituteChats(keywordsText), disclosure, chats: parseSubstituteChats(chatsText), excludedChats: parseSubstituteChats(excludedChatsText), replyMode, disableControlCard: !controlCard, topicGroups, topicActiveSessionTrigger });
+    void save({ enabled, targets, keywords: parseSubstituteChats(keywordsText), disclosure, chats: parseSubstituteChats(chatsText), excludedChats: parseSubstituteChats(excludedChatsText), replyMode, disableControlCard: !controlCard, topicGroups, topicActiveSessionTrigger, substituteTopicSessions: topicSessions, substituteIntentPlugin: intentPlugin });
   }
 
   const disclosureOptions: DropdownFieldOption<'prefix' | 'none'>[] = [
@@ -9881,6 +9939,37 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
         help={tr('botDefaults.substituteTopicActiveHelp')}
         onChange={setTopicActiveSessionTrigger}
       />
+      <ToggleRow
+        checked={topicSessions}
+        disabled={busy}
+        dataAction="toggle-substitute-topic-sessions"
+        title={tr('botDefaults.substituteTopicSessions')}
+        help={tr('botDefaults.substituteTopicSessionsHelp')}
+        onChange={setTopicSessions}
+      />
+      <div className="bd-row">
+        <div className="bd-field">
+          <FieldTitle help={tr('botDefaults.substituteIntentPluginHelp')}>{tr('botDefaults.substituteIntentPlugin')}</FieldTitle>
+          <select
+            data-input="substituteIntentPlugin"
+            aria-label={tr('botDefaults.substituteIntentPlugin')}
+            value={intentPlugin}
+            disabled={busy}
+            onChange={event => setIntentPlugin(event.currentTarget.value)}
+          >
+            <option value="">{tr('botDefaults.substituteIntentPluginNone')}</option>
+            {intentPluginOptions.map(option => (
+              <option key={option.id} value={option.id}>
+                {option.label}{option.enabledForBot ? '' : ` — ${tr('botDefaults.substituteIntentPluginNotEnabled')}`}
+              </option>
+            ))}
+            {intentPlugin && !intentPluginOptions.some(option => option.id === intentPlugin) ? (
+              <option value={intentPlugin}>{intentPlugin}</option>
+            ) : null}
+          </select>
+          <p className="help">{tr('botDefaults.substituteIntentPluginHelp')}</p>
+        </div>
+      </div>
       <div className="bd-row">
         <div className="bd-field">
           <FieldTitle>{tr('botDefaults.substituteDisclosure')}</FieldTitle>
