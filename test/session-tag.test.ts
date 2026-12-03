@@ -1425,3 +1425,37 @@ describe('sessionTag adversarial timing regressions', () => {
     expect(session.sessionTag).toBeUndefined();
   });
 });
+
+describe('persistence failure keeps in-memory state consistent with the durable row', () => {
+  const cfg = { optionsCommand: 'opts', submitCommand: 'submit', timeoutMs: 1000 };
+
+  it('clear restores the tag and rethrows when the atomic delete write fails', () => {
+    const session = baseSession({ sessionTag: stateFor() });
+    expect(() => clearSessionTag(session, () => { throw new Error('disk full'); })).toThrow('disk full');
+    expect(session.sessionTag).toMatchObject({ nonce: 'n1', messageId: 'om_card', seq: 0 });
+  });
+
+  it('resend rolls the rotated draft back when its persist fails and never sends a card', async () => {
+    const session = baseSession({ sessionTag: stateFor({ seq: 2, submittedSeq: 2 }) });
+    const reply = vi.fn(async () => 'om_should_not_send');
+    const ds = { session, scope: 'thread' as const, chatId: 'oc_chat', larkAppId: 'app_1' } as SessionTagSpawnTarget;
+    const result = await resendSessionTagCard(ds, { sessionReply: reply }, {
+      persist: () => { throw new Error('disk full'); },
+    });
+    expect(result).toEqual({ ok: false, reason: 'publish_failed' });
+    expect(reply).not.toHaveBeenCalled();
+    expect(session.sessionTag).toMatchObject({ nonce: 'n1', messageId: 'om_card', seq: 2, submittedSeq: 2 });
+  });
+
+  it('initial offer rolls the first draft back when persist fails and sends no card', async () => {
+    const ds = { session: baseSession(), scope: 'thread' as const, chatId: 'oc_chat', larkAppId: 'app_1' } as SessionTagSpawnTarget;
+    const reply = vi.fn(async () => 'om_card');
+    await offerSessionTagOnSpawn(ds, { resume: false, workingDir: () => '/repo', sessionReply: reply }, {
+      getConfig: () => cfg,
+      run: async () => ({ ok: true, stdout: JSON.stringify(PROVIDER) }),
+      persist: () => { throw new Error('disk full'); },
+    });
+    expect(reply).not.toHaveBeenCalled();
+    expect(ds.session.sessionTag).toBeUndefined();
+  });
+});

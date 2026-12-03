@@ -2,7 +2,7 @@ import { config } from '../config.js';
 import { fetchDaemonIpc, loadDaemonIpcSecret } from '../core/daemon-ipc-auth.js';
 import { loopbackFetch } from '../core/loopback-fetch.js';
 import { readManagedOriginCapability } from '../core/managed-origin-capability.js';
-import { findOnlineDaemon } from '../utils/daemon-discovery.js';
+import { findOnlineDaemon, resolveDaemonIpcPort } from '../utils/daemon-discovery.js';
 import type { SessionTagReadSnapshot } from './session-tag-config.js';
 
 export interface SessionTagReadbackResult {
@@ -64,14 +64,23 @@ export async function fetchSessionTagReadback(
   const loopback = overrides.loopback ?? loopbackFetch;
   const readOrigin = overrides.readOrigin ?? readManagedOriginCapability;
   const loadSecret = overrides.loadSecret ?? (() => { try { return loadDaemonIpcSecret(); } catch { return undefined; } });
-  const daemon = discover(larkAppId);
-  if (!daemon?.ipcPort) throw new Error(`daemon offline for ${larkAppId}`);
 
+  // Read the rotating origin claim first: in read-isolated sessions (e.g. macOS
+  // Seatbelt) the daemon registry directory may be unreadable even though the
+  // capability marker or the injected BOTMUX_DAEMON_IPC_PORT still names the
+  // loopback port. The port is only a loopback marker; every route authenticates
+  // its own requests.
   let origin: ReturnType<typeof readManagedOriginCapability> | undefined;
   try {
     origin = readOrigin(overrides.dataDir ?? config.session.dataDir, sessionId,
       env.BOTMUX_SEND_RELAY, env.BOTMUX_ORIGIN_CHANNEL_ID);
   } catch { /* trusted-host callers do not need the rotating claim */ }
+
+  let discoveredPort: number | undefined;
+  try { discoveredPort = discover(larkAppId)?.ipcPort; } catch { /* unreadable registry: fall through to origin/env */ }
+  const ipcPort = resolveDaemonIpcPort(discoveredPort ?? origin?.ipcPort, env.BOTMUX_DAEMON_IPC_PORT);
+  if (!ipcPort) throw new Error(`daemon offline for ${larkAppId}`);
+
   const attempt = origin?.dispatchAttempt ?? Number(env.BOTMUX_DISPATCH_ATTEMPT);
   const turnId = origin?.turnId ?? env.BOTMUX_TURN_ID;
   const headers: Record<string, string> = {};
@@ -89,8 +98,8 @@ export async function fetchSessionTagReadback(
     const init = { method: 'GET', headers, signal: ctrl.signal } satisfies RequestInit;
     const secret = loadSecret();
     const response = secret
-      ? await fetchIpc(daemon.ipcPort, path, init, secret)
-      : await loopback(`http://127.0.0.1:${daemon.ipcPort}${path}`, init);
+      ? await fetchIpc(ipcPort, path, init, secret)
+      : await loopback(`http://127.0.0.1:${ipcPort}${path}`, init);
     if (!response.ok) throw new Error(`session tag read failed: HTTP ${response.status}`);
     const body = await response.json() as unknown;
     if (!body || typeof body !== 'object' || (body as any).ok !== true

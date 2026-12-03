@@ -56,8 +56,9 @@ describe('fetchSessionTagReadback', () => {
 
   it('rejects unavailable daemon, non-200 responses, malformed bodies, and session id mismatch', async () => {
     const base = { discover: () => ({ ipcPort: 4321 }) as never, loadSecret: () => 'secret' };
-    await expect(fetchSessionTagReadback('sess-1', 'app-1', { ...base, discover: () => ({}) as never }))
-      .rejects.toThrow('daemon offline');
+    await expect(fetchSessionTagReadback('sess-1', 'app-1', {
+      ...base, discover: () => ({}) as never, readOrigin: () => undefined, env: {},
+    })).rejects.toThrow('daemon offline');
     await expect(fetchSessionTagReadback('sess-1', 'app-1', {
       ...base, fetchIpc: async () => new Response('', { status: 403 }), loopback: vi.fn(),
     })).rejects.toThrow('HTTP 403');
@@ -70,5 +71,53 @@ describe('fetchSessionTagReadback', () => {
         sessionTag: { ...sessionTag, nonce: 'must-not-leak', sync: 'invalid' },
       })), loopback: vi.fn(),
     })).rejects.toThrow('malformed');
+  });
+
+  it('falls back to BOTMUX_DAEMON_IPC_PORT when discovery exposes no port and no origin claim', async () => {
+    const loopback = vi.fn(async () => new Response(JSON.stringify(safeBody)));
+    const result = await fetchSessionTagReadback('sess-1', 'app-1', {
+      discover: () => ({}) as never,
+      loadSecret: () => undefined,
+      fetchIpc: vi.fn(),
+      loopback,
+      readOrigin: () => undefined,
+      env: { BOTMUX_DAEMON_IPC_PORT: '4321' },
+    });
+    expect(result.sessionTag).toEqual(sessionTag);
+    expect(loopback).toHaveBeenCalledOnce();
+    const [url] = loopback.mock.calls[0]!;
+    expect(String(url)).toBe('http://127.0.0.1:4321/api/session-tag?sessionId=sess-1');
+  });
+
+  it('uses the rotating origin capability ipcPort when discovery and env lack a port', async () => {
+    const loopback = vi.fn(async () => new Response(JSON.stringify(safeBody)));
+    const readOrigin = vi.fn(() => ({
+      sessionId: 'sess-1', capability: 'turn-capability', turnId: 'om-turn', dispatchAttempt: 3, ipcPort: 4399,
+    }));
+    await fetchSessionTagReadback('sess-1', 'app-1', {
+      discover: () => ({}) as never,
+      loadSecret: () => undefined,
+      fetchIpc: vi.fn(),
+      loopback,
+      readOrigin,
+      env: {},
+    });
+    expect(readOrigin).toHaveBeenCalledOnce();
+    const [url, init] = loopback.mock.calls[0]!;
+    expect(String(url)).toBe('http://127.0.0.1:4399/api/session-tag?sessionId=sess-1');
+    expect((init as RequestInit).headers).toMatchObject({ 'x-botmux-origin-capability': 'turn-capability' });
+  });
+
+  it('reads the origin before deciding offline when discovery, origin and env all lack a port', async () => {
+    const readOrigin = vi.fn(() => undefined);
+    await expect(fetchSessionTagReadback('sess-1', 'app-1', {
+      discover: () => ({}) as never,
+      loadSecret: () => undefined,
+      fetchIpc: vi.fn(),
+      loopback: vi.fn(),
+      readOrigin,
+      env: {},
+    })).rejects.toThrow('daemon offline');
+    expect(readOrigin).toHaveBeenCalledOnce();
   });
 });
