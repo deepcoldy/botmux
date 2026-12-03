@@ -6,7 +6,7 @@
  * buildNewTopicPrompt injects a <role> block when given { larkAppId, chatId }.
  * Run: pnpm vitest run test/role-resolver.test.ts
  */
-import { mkdtempSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, existsSync, readFileSync, writeFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
@@ -69,6 +69,98 @@ describe('role-resolver storage', () => {
     expect(got).not.toContain('�');
     // The raised limit is well above the old 4 KB.
     expect(MAX_ROLE_BYTES).toBeGreaterThan(4096);
+  });
+});
+
+describe('role composition', () => {
+  it('keeps raw bytes when switching modes and composes the current default within the UTF-8 limit', async () => {
+    const { MAX_ROLE_BYTES, resolveRole, resolveRoleFile, writeRoleFile, writeTeamRoleFile, writeRoleComposition } = await fresh();
+    const rolePath = join(dataDir, 'roles', 'app1', 'oc_combined.md');
+    writeRoleFile('app1', 'oc_combined', '群规');
+    writeFileSync(rolePath, '  群规\n');
+    const originalMtime = statSync(rolePath).mtimeMs;
+    writeRoleComposition('app1', 'oc_combined', 'append');
+    expect(readFileSync(rolePath, 'utf8')).toBe('  群规\n');
+    expect(statSync(rolePath).mtimeMs).toBe(originalMtime);
+    expect(resolveRole('app1', 'oc_combined')).toMatchObject({ content: '群规', compositionMode: 'append' });
+
+    writeTeamRoleFile('app1', '团队默认');
+    expect(resolveRole('app1', 'oc_combined')).toMatchObject({ content: '团队默认\n\n群规', source: 'chat' });
+    writeTeamRoleFile('app1', 'x'.repeat(MAX_ROLE_BYTES - 6));
+    const combined = resolveRole('app1', 'oc_combined');
+    expect(combined.effectiveTruncated).toBe(true);
+    expect(combined.content?.endsWith('\n\n群')).toBe(true);
+    expect(Buffer.byteLength(combined.content!)).toBeLessThanOrEqual(MAX_ROLE_BYTES);
+    writeTeamRoleFile('app1', 'x'.repeat(MAX_ROLE_BYTES));
+    expect(resolveRole('app1', 'oc_combined')).toMatchObject({ content: 'x'.repeat(MAX_ROLE_BYTES), effectiveTruncated: true });
+    expect(resolveRoleFile('app1', 'oc_combined')).toBe('群规');
+
+    writeRoleComposition('app1', 'oc_combined', 'replace');
+    expect(resolveRole('app1', 'oc_combined')).toMatchObject({ content: '群规', effectiveTruncated: false });
+    expect(statSync(rolePath).mtimeMs).toBe(originalMtime);
+  });
+
+  it('does not drop unknown or invalid mode metadata during unrelated settings writes', async () => {
+    const roles = await fresh();
+    const chatId = 'oc_meta';
+    const metaPath = join(dataDir, 'roles', 'app1', 'oc_meta.meta.json');
+    roles.writeRoleComposition('app1', chatId, 'append', 'group');
+    const setters = [
+      () => roles.writeRoleInjectMode('app1', chatId, 'once'),
+      () => roles.writeRoleReplyPrivately('app1', chatId, true),
+      () => roles.writeRolePrivateReplyNotice('app1', chatId, 'notice'),
+      () => roles.writeRoleDispatchCompletionEnabled('app1', chatId, true),
+    ];
+    writeFileSync(metaPath, JSON.stringify({ future: 'preserve', compositionMode: 'unknown' }));
+    for (const set of setters) set();
+    expect(JSON.parse(readFileSync(metaPath, 'utf8'))).toEqual({
+      future: 'preserve', compositionMode: 'unknown', inject: 'once',
+      replyPrivately: true, privateReplyNotice: 'notice', dispatchCompletionEnabled: true,
+    });
+    expect(roles.resolveRole('app1', chatId)).toMatchObject({ compositionMode: null, content: 'group' });
+    expect(() => roles.writeRoleComposition('app1', chatId, 'replace', 'new')).toThrow();
+    expect(roles.resolveRoleFile('app1', chatId)).toBe('group');
+    for (const malformed of ['{', 'null', '[]']) {
+      writeFileSync(metaPath, malformed);
+      for (const set of setters) expect(set).toThrow();
+      expect(readFileSync(metaPath, 'utf8')).toBe(malformed);
+    }
+  });
+
+  it('keeps an effective role and allows retry after either side of an ordered write fails', async () => {
+    const roles = await fresh();
+    const atomic = await import('../src/utils/atomic-write.js');
+    const atomicWrite = atomic.atomicWriteFileSync;
+    const chatId = 'oc_retry';
+    const dir = join(dataDir, 'roles', 'app1');
+    const rawPath = join(dir, 'oc_retry.md');
+    const metaPath = join(dir, 'oc_retry.meta.json');
+    const fail = (target: string, run: () => void) => {
+      const mock = vi.spyOn(atomic, 'atomicWriteFileSync').mockImplementation((file, ...args) => {
+        if (file === target) throw new Error('disk full');
+        atomicWrite(file, ...args);
+      });
+      try { expect(run).toThrow('disk full'); } finally { mock.mockRestore(); }
+    };
+    roles.writeTeamRoleFile('app1', 'default');
+    fail(metaPath, () => roles.writeRoleComposition('app1', chatId, 'append', 'extension'));
+    expect(existsSync(rawPath)).toBe(false);
+    fail(rawPath, () => roles.writeRoleComposition('app1', chatId, 'append', 'extension'));
+    expect(roles.resolveRole('app1', chatId)).toMatchObject({ compositionMode: 'append', content: 'default' });
+    roles.writeRoleComposition('app1', chatId, 'append', 'extension');
+    fail(rawPath, () => roles.writeRoleComposition('app1', chatId, 'replace', 'snapshot'));
+    expect(roles.resolveRole('app1', chatId).content).toBe('default\n\nextension');
+    fail(metaPath, () => roles.writeRoleComposition('app1', chatId, 'replace', 'snapshot'));
+    expect(roles.resolveRole('app1', chatId).content).toBe('default\n\nsnapshot');
+    roles.writeRoleComposition('app1', chatId, 'replace', 'snapshot');
+    expect(roles.resolveRole('app1', chatId).content).toBe('snapshot');
+
+    roles.writeRoleComposition('app1', chatId, 'append');
+    roles.deleteRoleFile('app1', chatId);
+    fail(rawPath, () => roles.writeRoleComposition('app1', chatId, 'replace', 'profile'));
+    expect(roles.resolveRole('app1', chatId)).toMatchObject({ compositionMode: 'replace', content: 'default' });
+    roles.writeRoleComposition('app1', chatId, 'replace', 'profile');
+    expect(roles.resolveRole('app1', chatId).content).toBe('profile');
   });
 });
 
@@ -251,13 +343,13 @@ describe('team-level role + layered resolution', () => {
 
   it('resolveRole layers: chat override ＞ team ＞ none', async () => {
     const { writeRoleFile, writeTeamRoleFile, deleteRoleFile, resolveRole } = await fresh();
-    expect(resolveRole('app1', 'oc_a')).toEqual({ content: null, source: 'none' });
+    expect(resolveRole('app1', 'oc_a')).toEqual({ content: null, source: 'none', compositionMode: 'replace', effectiveTruncated: false });
     writeTeamRoleFile('app1', 'TEAM_ROLE');
-    expect(resolveRole('app1', 'oc_a')).toEqual({ content: 'TEAM_ROLE', source: 'team' });
+    expect(resolveRole('app1', 'oc_a')).toEqual({ content: 'TEAM_ROLE', source: 'team', compositionMode: 'replace', effectiveTruncated: false });
     writeRoleFile('app1', 'oc_a', 'CHAT_ROLE');
-    expect(resolveRole('app1', 'oc_a')).toEqual({ content: 'CHAT_ROLE', source: 'chat' });
+    expect(resolveRole('app1', 'oc_a')).toEqual({ content: 'CHAT_ROLE', source: 'chat', compositionMode: 'replace', effectiveTruncated: false });
     deleteRoleFile('app1', 'oc_a');
-    expect(resolveRole('app1', 'oc_a')).toEqual({ content: 'TEAM_ROLE', source: 'team' });
+    expect(resolveRole('app1', 'oc_a')).toEqual({ content: 'TEAM_ROLE', source: 'team', compositionMode: 'replace', effectiveTruncated: false });
   });
 
   it('team role is per-bot (keyed on larkAppId), shared across chats', async () => {
@@ -316,8 +408,9 @@ describe('buildFollowUpContent role injection', () => {
   });
   it.each(['codex', 'opencode'] as const)('shares stable role context before session ids across %s openings and follow-ups', async (cliId) => {
     await fresh();
-    const { writeRoleFile } = await import('../src/core/role-resolver.js');
-    writeRoleFile('app1', 'oc_cache', 'CACHEABLE_ROLE\nKeep the verified permission boundary.');
+    const { writeTeamRoleFile, writeRoleComposition } = await import('../src/core/role-resolver.js');
+    writeTeamRoleFile('app1', 'CACHEABLE_ROLE');
+    writeRoleComposition('app1', 'oc_cache', 'append', 'Keep the verified permission boundary.');
     const { buildNewTopicPrompt, buildFollowUpContent, buildReforkCliInput } = await import('../src/core/session-manager.js');
     const opts = { larkAppId: 'app1', chatId: 'oc_cache', cliId };
     const builders = [

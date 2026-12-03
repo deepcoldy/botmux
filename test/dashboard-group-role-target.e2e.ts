@@ -69,8 +69,8 @@ it('does not offer to save the preceding group draft before the selected group r
           return route.fulfill({json:{ok:true}});
         }
         if (slow && path.endsWith('beta')) await waiting;
-        if (path.endsWith('beta')) return route.fulfill({status:betaStatus,json:{...betaResponse, injectMode:'every'}});
-        return route.fulfill({json:{hasRole:true,content:'First room role',injectMode:'every'}});
+        if (path.endsWith('beta')) return route.fulfill({status:betaStatus,json:{...betaResponse, injectMode:'every',dispatchCompletionEnabled:false}});
+        return route.fulfill({json:{hasRole:true,content:'First room role',injectMode:'every',dispatchCompletionEnabled:false}});
       }
       return route.fulfill({json:{profiles:[],entries:[],bots:[],chats:[]}});
     });
@@ -158,7 +158,7 @@ it('serializes same-target saves across a re-select so the older write cannot ov
         }
         if (req.method() === 'GET') {
           roleGets += 1;
-          return route.fulfill({ json: { hasRole, content: stored, injectMode: 'every' } });
+          return route.fulfill({ json: { hasRole, content: stored, injectMode: 'every', dispatchCompletionEnabled: false } });
         }
       }
       return route.fulfill({ json: { profiles: [], entries: [], bots: [], chats: [] } });
@@ -230,7 +230,7 @@ it('converges the editor and group badges after a successful delete that raced a
         }
         if (req.method() === 'GET') {
           roleGets += 1;
-          return route.fulfill({ json: { hasRole, content, injectMode: 'every' } });
+          return route.fulfill({ json: { hasRole, content, injectMode: 'every', dispatchCompletionEnabled: false } });
         }
       }
       return route.fulfill({ json: { profiles: [], entries: [], bots: [], chats: [] } });
@@ -302,7 +302,7 @@ it('reads the saved first role when a same-target reselection waited for its PUT
         }
         if (req.method() === 'GET') {
           roleGets += 1;
-          return route.fulfill({ json: { chatId: 'oc_beta', hasRole, content, injectMode: 'every' } });
+          return route.fulfill({ json: { chatId: 'oc_beta', hasRole, content, injectMode: 'every', dispatchCompletionEnabled: false } });
         }
       }
       return route.fulfill({ json: { profiles: [], entries: [], bots: [], chats: [] } });
@@ -370,7 +370,7 @@ it('does not let an older global refresh restore stale badges across targets', a
         }
         if (req.method() === 'GET') {
           const hasRole = isAlpha ? roleAlpha : roleBeta;
-          return route.fulfill({ json: { chatId: roleMatch[1], hasRole, content: hasRole ? (isAlpha ? 'Role A' : 'Role B') : null, injectMode: 'every' } });
+          return route.fulfill({ json: { chatId: roleMatch[1], hasRole, content: hasRole ? (isAlpha ? 'Role A' : 'Role B') : null, injectMode: 'every', dispatchCompletionEnabled: false } });
         }
       }
       return route.fulfill({ json: { profiles: [], entries: [], bots: [], chats: [] } });
@@ -431,7 +431,7 @@ it('blocks all role edits while delete is pending instead of recreating a hidden
           writes.push(req.postDataJSON());
           return route.fulfill({ json: { ok: true, changed: true } });
         }
-        if (req.method() === 'GET') return route.fulfill({ json: { chatId: 'oc_beta', hasRole, content, injectMode: 'every' } });
+        if (req.method() === 'GET') return route.fulfill({ json: { chatId: 'oc_beta', hasRole, content, injectMode: 'every', dispatchCompletionEnabled: false } });
       }
       return route.fulfill({ json: { profiles: [], entries: [], bots: [], chats: [] } });
     });
@@ -470,6 +470,7 @@ it('keeps the values from a successful full save after older setting writes fail
   let injectArrived = false;
   let dispatchArrived = false;
   let serverInject = 'every';
+  let serverContent = 'Role';
   let serverDispatch = false;
   const requests: any[] = [];
   try {
@@ -484,6 +485,7 @@ it('keeps the values from a successful full save after older setting writes fail
           const body = req.postDataJSON();
           requests.push(body);
           if (body.content !== undefined) {
+            serverContent = body.content;
             serverInject = body.injectMode;
             serverDispatch = body.dispatchCompletionEnabled;
             return route.fulfill({ json: { ok: true, changed: true } });
@@ -499,7 +501,7 @@ it('keeps the values from a successful full save after older setting writes fail
             return route.fulfill({ status: 503, json: { ok: false } });
           }
         }
-        if (req.method() === 'GET') return route.fulfill({ json: { chatId: 'oc_beta', hasRole: true, content: 'Role', injectMode: serverInject, dispatchCompletionEnabled: serverDispatch } });
+        if (req.method() === 'GET') return route.fulfill({ json: { chatId: 'oc_beta', hasRole: true, content: serverContent, injectMode: serverInject, dispatchCompletionEnabled: serverDispatch } });
       }
       return route.fulfill({ json: { profiles: [], entries: [], bots: [], chats: [] } });
     });
@@ -542,6 +544,7 @@ it('does not overwrite a newer field edit when the preceding full save completes
   let saveArrived = false;
   let injectArrived = false;
   let serverInject = 'every';
+  let serverContent = 'Role';
   try {
     await page.route('http://groups.test/**', async route => {
       const req = route.request();
@@ -555,6 +558,7 @@ it('does not overwrite a newer field edit when the preceding full save completes
           if (body.content !== undefined) {
             saveArrived = true;
             await saveGate.promise;
+            serverContent = body.content;
             serverInject = body.injectMode;
             return route.fulfill({ json: { ok: true, changed: true } });
           }
@@ -564,7 +568,7 @@ it('does not overwrite a newer field edit when the preceding full save completes
             return route.fulfill({ json: { ok: true, changed: false } });
           }
         }
-        if (req.method() === 'GET') return route.fulfill({ json: { chatId: 'oc_beta', hasRole: true, content: 'Role', injectMode: serverInject } });
+        if (req.method() === 'GET') return route.fulfill({ json: { chatId: 'oc_beta', hasRole: true, content: serverContent, injectMode: serverInject, dispatchCompletionEnabled: false } });
       }
       return route.fulfill({ json: { profiles: [], entries: [], bots: [], chats: [] } });
     });
@@ -632,7 +636,7 @@ it('retains the last good group tree when a newer post-write refresh is HTTP 503
         }
         if (req.method() === 'GET') {
           const hasRole = isAlpha ? roleAlpha : roleBeta;
-          return route.fulfill({ json: { chatId: roleMatch[1], hasRole, content: hasRole ? (isAlpha ? 'Role A' : 'Role B') : null, injectMode: 'every' } });
+          return route.fulfill({ json: { chatId: roleMatch[1], hasRole, content: hasRole ? (isAlpha ? 'Role A' : 'Role B') : null, injectMode: 'every', dispatchCompletionEnabled: false } });
         }
       }
       return route.fulfill({ json: { profiles: [], entries: [], bots: [], chats: [] } });

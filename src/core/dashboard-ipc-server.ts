@@ -505,7 +505,7 @@ import {
   type DocSubscription,
 } from '../services/doc-subs-store.js';
 import { fetchDocTitle, resolveDocFile, unsubscribeDocFile } from '../im/lark/doc-comment.js';
-import { isValidRoleChatId, resolveRole, resolveRoleFile, writeRoleFile, deleteRoleFile, readRoleInjectMode, writeRoleInjectMode, deleteRoleMeta, readRoleDispatchCompletionEnabled, writeRoleDispatchCompletionEnabled, readRoleReplyPrivately, writeRoleReplyPrivately, readRolePrivateReplyNotice, writeRolePrivateReplyNotice, type RoleInjectMode } from './role-resolver.js';
+import { isValidRoleChatId, isRoleCompositionMode, resolveRole, resolveRoleFile, readRoleFileStrict, writeRoleFile, writeRoleComposition, RoleContentRequiredError, deleteRoleFile, readRoleInjectMode, writeRoleInjectMode, deleteRoleMeta, readRoleDispatchCompletionEnabled, writeRoleDispatchCompletionEnabled, readRoleReplyPrivately, writeRoleReplyPrivately, readRolePrivateReplyNotice, writeRolePrivateReplyNotice, type RoleInjectMode } from './role-resolver.js';
 import {
   deleteRoleProfileEntry,
   deleteRoleProfileIfEmpty,
@@ -11808,14 +11808,13 @@ ipcRoute('DELETE', '/api/oncall/:chatId', requireBoundBot(async (_req, res, p) =
 // ─── Role management (dashboard) ───────────────────────────────────────────
 // POST   /api/roles/batch   body: {chatIds: string[]} → role snapshots
 // GET    /api/roles/:chatId  → role, injection, and dispatch-completion settings
-// PUT    /api/roles/:chatId  body: {content?, injectMode?, dispatchCompletionEnabled?}
+// PUT    /api/roles/:chatId  body: {content?, compositionMode?, injectMode?, dispatchCompletionEnabled?}
 // DELETE /api/roles/:chatId  → remove role file and metadata
 
 const MAX_ROLE_BATCH_CHAT_IDS = 1_000;
 
-function dashboardRolePayload(larkAppId: string, chatId: string): Record<string, unknown> {
-  const content = resolveRoleFile(larkAppId, chatId);
-  const effective = resolveRole(larkAppId, chatId);
+function dashboardRolePayload(larkAppId: string, chatId: string, content = resolveRoleFile(larkAppId, chatId)): Record<string, unknown> {
+  const effective = resolveRole(larkAppId, chatId, content);
   return {
     chatId,
     content,
@@ -11825,6 +11824,8 @@ function dashboardRolePayload(larkAppId: string, chatId: string): Record<string,
     dispatchCompletionEnabled: readRoleDispatchCompletionEnabled(larkAppId, chatId),
     replyPrivately: readRoleReplyPrivately(larkAppId, chatId),
     privateReplyNotice: readRolePrivateReplyNotice(larkAppId, chatId),
+    compositionMode: effective.compositionMode,
+    effectiveTruncated: effective.effectiveTruncated,
     effectiveContent: effective.content,
     effectiveSource: effective.source,
     effectiveByteLength: effective.content ? Buffer.byteLength(effective.content, 'utf-8') : 0,
@@ -11848,12 +11849,14 @@ ipcRoute('POST', '/api/roles/batch', requireBoundBot(async (req, res) => {
 
 ipcRoute('GET', '/api/roles/:chatId', requireBoundBot(async (_req, res, p) => {
   if (!isValidRoleChatId(p.chatId)) return jsonRes(res, 400, { ok: false, error: 'invalid_chat_id' });
-  jsonRes(res, 200, dashboardRolePayload(cachedLarkAppId, p.chatId));
+  const role = readRoleFileStrict(cachedLarkAppId, p.chatId);
+  if (role.kind === 'read-error') return jsonRes(res, 500, { ok: false, error: 'role_read_failed' });
+  jsonRes(res, 200, dashboardRolePayload(cachedLarkAppId, p.chatId, role.kind === 'readable' ? role.content : null));
 }));
 
 ipcRoute('PUT', '/api/roles/:chatId', requireBoundBot(async (req, res, p) => {
   if (!isValidRoleChatId(p.chatId)) return jsonRes(res, 400, { ok: false, error: 'invalid_chat_id' });
-  const body = await readJsonBodyOrBadJson<{ content?: unknown; injectMode?: unknown; dispatchCompletionEnabled?: unknown; replyPrivately?: unknown; privateReplyNotice?: unknown }>(req, res);
+  const body = await readJsonBodyOrBadJson<{ content?: unknown; compositionMode?: unknown; injectMode?: unknown; dispatchCompletionEnabled?: unknown; replyPrivately?: unknown; privateReplyNotice?: unknown }>(req, res);
   if (body === BAD_JSON) return;
   // injectMode is a per-chat setting that can be updated on its own (no content)
   // — e.g. toggling "inject once" for a chat whose effective role is the team
@@ -11870,17 +11873,26 @@ ipcRoute('PUT', '/api/roles/:chatId', requireBoundBot(async (req, res, p) => {
     && (typeof body.privateReplyNotice !== 'string' || body.privateReplyNotice.length > 500)) {
     return jsonRes(res, 400, { ok: false, error: 'invalid_private_reply_notice' });
   }
+  const { compositionMode } = body;
+  if (compositionMode !== undefined && !isRoleCompositionMode(compositionMode)) {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_composition_mode' });
+  }
   const hasContentField = typeof body.content === 'string';
+  if (compositionMode !== undefined && body.content !== undefined && !hasContentField) {
+    return jsonRes(res, 400, { ok: false, error: 'content_required' });
+  }
   const content = hasContentField ? (body.content as string).trim() : '';
-  if (!hasContentField && injectMode === undefined && dispatchCompletionEnabled === undefined
+  if (compositionMode === undefined && !hasContentField && injectMode === undefined && dispatchCompletionEnabled === undefined
     && body.replyPrivately === undefined && body.privateReplyNotice === undefined) {
     return jsonRes(res, 400, { ok: false, error: 'role_setting_required' });
   }
   if (hasContentField && !content) return jsonRes(res, 400, { ok: false, error: 'content_required' });
   try {
+    // 显式切换先校验并提交角色，设置各自从最新侧车读取。
+    if (compositionMode !== undefined) writeRoleComposition(cachedLarkAppId, p.chatId, compositionMode, hasContentField ? content : undefined);
     if (typeof body.replyPrivately === 'boolean') writeRoleReplyPrivately(cachedLarkAppId, p.chatId, body.replyPrivately);
     if (typeof body.privateReplyNotice === 'string') writeRolePrivateReplyNotice(cachedLarkAppId, p.chatId, body.privateReplyNotice);
-    if (hasContentField) writeRoleFile(cachedLarkAppId, p.chatId, content);
+    if (compositionMode === undefined && hasContentField) writeRoleFile(cachedLarkAppId, p.chatId, content);
     if (injectMode !== undefined) writeRoleInjectMode(cachedLarkAppId, p.chatId, injectMode);
     if (dispatchCompletionEnabled !== undefined) writeRoleDispatchCompletionEnabled(cachedLarkAppId, p.chatId, dispatchCompletionEnabled);
     // `changed` reflects whether the role FILE (→ hasRole in the groups matrix)
@@ -11889,7 +11901,7 @@ ipcRoute('PUT', '/api/roles/:chatId', requireBoundBot(async (req, res, p) => {
     // this to avoid needlessly busting its 30s groups-matrix snapshot.
     jsonRes(res, 200, { ok: true, changed: hasContentField });
   } catch (e) {
-    jsonRes(res, 500, { ok: false, error: String(e) });
+    jsonRes(res, e instanceof RoleContentRequiredError ? 400 : 500, { ok: false, error: String(e instanceof RoleContentRequiredError ? e.message : e) });
   }
 }));
 
@@ -12575,7 +12587,10 @@ ipcRoute('POST', '/api/role-profiles/:profileId/apply', requireBoundBot(async (r
   if (larkAppId !== cachedLarkAppId) return jsonRes(res, 403, { ok: false, error: 'wrong_daemon' });
   const content = readRoleProfileEntry(config.session.dataDir, p.profileId, cachedLarkAppId);
   if (content === null) return jsonRes(res, 200, { ok: false, error: 'missing_entry', changed: false });
-  const existing = resolveRoleFile(cachedLarkAppId, chatId);
+  const target = content ? readRoleFileStrict(cachedLarkAppId, chatId) : null;
+  if (target?.kind === 'read-error') return jsonRes(res, 500, { ok: false, error: 'role_read_failed' });
+  // 空条目沿用旧的清除行为，非空快照才需要解析当前正文。
+  const existing = target ? target.kind === 'readable' : resolveRoleFile(cachedLarkAppId, chatId) !== null;
   const preview = body.preview === true;
   const force = body.force === true;
   if (preview) {
@@ -12583,8 +12598,8 @@ ipcRoute('POST', '/api/role-profiles/:profileId/apply', requireBoundBot(async (r
       ok: true,
       preview: true,
       changed: false,
-      wouldOverwrite: existing !== null,
-      wouldRefuse: existing !== null && !force,
+      wouldOverwrite: existing,
+      wouldRefuse: existing && !force,
       content,
       byteLength: Buffer.byteLength(content, 'utf-8'),
     });
@@ -12594,7 +12609,11 @@ ipcRoute('POST', '/api/role-profiles/:profileId/apply', requireBoundBot(async (r
     const existed = deleteRoleFile(cachedLarkAppId, chatId);
     return jsonRes(res, 200, { ok: true, changed: existed, byteLength: 0, deleted: existed });
   }
-  writeRoleFile(cachedLarkAppId, chatId, content);
+  try {
+    writeRoleComposition(cachedLarkAppId, chatId, 'replace', content);
+  } catch (e) {
+    return jsonRes(res, 500, { ok: false, error: String(e) });
+  }
   jsonRes(res, 200, { ok: true, changed: true, byteLength: Buffer.byteLength(content, 'utf-8') });
 }));
 
