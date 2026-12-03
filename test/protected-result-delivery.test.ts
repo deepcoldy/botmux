@@ -137,6 +137,21 @@ describe('protected plugin result delivery', () => {
     expect(restarted.status(context, 'receipt_abcdefgh').status).toBe('delivered');
     expect(() => restarted.update(context, 'receipt_abcdefgh', { message: { messageId: 'om_late', kind: 'attachment' } })).toThrow(/already_complete/);
   });
+  it('leaves protected primary recovery with its owner until positively aborted', () => {
+    const f = fixture();
+    const hash = createHash('sha256').update('result').digest('hex');
+    const key = 'receipt_abcdefgh';
+    const owns = (turnId: string) => f.store.ownsFinalForTurn(context.appId, context.sessionId, turnId);
+    f.store.begin({ ...context, responseKind: 'auxiliary' }, 'auxiliary_message', hash);
+    expect(owns(context.turnId)).toBe(false);
+    f.store.begin(context, key, hash);
+    expect(owns(context.turnId)).toBe(true);
+    expect(owns('om_another_turn')).toBe(false);
+    f.store.update(context, key, { status: 'unknown' });
+    expect(owns(context.turnId)).toBe(true);
+    f.store.update(context, key, { status: 'aborted' });
+    expect(owns(context.turnId)).toBe(false);
+  });
   it('rejects NUL boundary collisions instead of replaying another file layout', async () => {
     const f = fixture();
     await deliverProtectedResult({ ...f.input, files: [{ name: 'a', data: Buffer.from('x') }, { name: 'b', data: Buffer.from('y') }] });
