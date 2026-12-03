@@ -128,6 +128,7 @@
   "test/fleet-supervisor-recovery-failure.test.ts",
   "test/fork-session.test.ts",
   "test/fork-terminal-drain.test.ts",
+  "test/git-worktree-restore-race.test.ts",
   "test/grant-command.test.ts",
   "test/grant-pending-persist-failure.test.ts",
   "test/grant-request-dm-route.test.ts",
