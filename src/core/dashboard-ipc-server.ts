@@ -1,3 +1,5 @@
+import { getOncallImprovementRuntime, saveOncallImprovementConfig } from '../services/oncall-improvement/runtime.js';
+import { getStrictOwnerOpenId, ownerUnionIdVerdict } from '../bot-registry.js';
 import { modelRemovalObservation, shouldInterruptRemovedModel, type ModelRemovalTarget } from './model-removal-interrupt.js';
 import { turnResultBinding, observeTurnResultDelivery } from './turn-result-session.js';
 import { recoveryOutcomeView } from './recovery-outcome.js';
@@ -13263,6 +13265,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     steward: (() => { try { return getBot(cachedLarkAppId).config.steward ?? null; } catch { return null; } })(),
     taskRouting: (() => { try { return getBot(cachedLarkAppId).config.taskRouting ?? null; } catch { return null; } })(),
     resolvedAllowedUsers: (() => { try { return [...getBot(cachedLarkAppId).resolvedAllowedUsers]; } catch { return []; } })(),
+    oncallSelfImprovement: (() => { try { return getBot(cachedLarkAppId).config.oncallSelfImprovement ?? null; } catch { return null; } })(),
     ownerGroupFollow: (() => { try { return getBot(cachedLarkAppId).config.ownerGroupFollow ?? null; } catch { return null; } })(),
     noProgressNotify: (() => { try { return getBot(cachedLarkAppId).config.noProgressNotify ?? null; } catch { return null; } })(),
     promptCache: (() => { try { return getBot(cachedLarkAppId).config.promptCache ?? null; } catch { return null; } })(),
@@ -15020,6 +15023,95 @@ botConfigPutRoute<{ launchShell?: unknown }>('/api/bot-launch-shell', 'launchShe
 });
 
 // 管家（决策看板）：`{ steward: {...} | null }`，校验与「等于默认不写盘」同 /config steward。
+async function oncallImprovementRequest(req: IncomingMessage, res: ServerResponse, action?: string) {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  const appId = cachedLarkAppId;
+  const runtime = getOncallImprovementRuntime(appId);
+  if (!runtime) return jsonRes(res, 404, { ok: false, error: 'feature_unavailable' });
+  const owner = getStrictOwnerOpenId(appId);
+  if (!owner) return jsonRes(res, 403, { ok: false, error: 'owner_unresolved' });
+  const union = req.headers['x-botmux-oncall-owner-union'];
+  const rawProof = req.headers['x-botmux-oncall-browser-proof'];
+  const proof = typeof rawProof === 'string' && /^[a-f0-9]{64}$/.test(rawProof) ? rawProof : undefined;
+  if (action === 'pair' && proof) {
+    const code = await runtime.requestDashboardPair(proof);
+    return jsonRes(res, code ? 202 : 409, { ok: !!code, code, state: 'owner_confirmation_pending' });
+  }
+  let authorized = !!proof && runtime.dashboardPaired(proof, owner);
+  if (!authorized && typeof union === 'string' && /^on_[A-Za-z0-9]+$/.test(union)) {
+    const verdict = ownerUnionIdVerdict(appId, owner, union);
+    if (verdict === 'match') authorized = true;
+    else if (verdict === 'lookup') {
+      const result = await larkClient.resolveUnionIdFromOpenIdStrict(appId, owner);
+      authorized = result.status === 'resolved' && result.unionId === union;
+    }
+  }
+  if (!authorized || getStrictOwnerOpenId(appId) !== owner) return jsonRes(res, 403, { ok: false, error: 'owner_required' });
+  if (req.method === 'GET') {
+    const before = new URL(req.url ?? '/', 'http://localhost').searchParams.get('before') ?? undefined;
+    return jsonRes(res, 200, { ok: true, ...runtime.status(owner, before) });
+  }
+  const body = await readJsonBodyOrBadJson<Record<string, unknown>>(req, res, 24 * 1024);
+  if (body === BAD_JSON) return;
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return jsonRes(res, 400, { ok: false, error: 'bad_json' });
+  if (getStrictOwnerOpenId(appId) !== owner) return jsonRes(res, 403, { ok: false, error: 'owner_required' });
+  try {
+    if (req.method === 'PUT') {
+      if (!('config' in body)) return jsonRes(res, 400, { ok: false, error: 'missing_config' });
+      const readiness = await saveOncallImprovementConfig(appId, owner, body.config);
+      if (getStrictOwnerOpenId(appId) !== owner) return jsonRes(res, 403, { ok: false, error: 'owner_required' });
+      return jsonRes(res, 200, { ok: true, ...runtime.status(owner), readiness });
+    }
+    if (action === 'check') return jsonRes(res, 200, { ok: true, readiness: await runtime.check() });
+    if (action === 'authorize') {
+      const result = await runtime.requestAuthorization();
+      if (getStrictOwnerOpenId(appId) !== owner) return jsonRes(res, 403, { ok: false, error: 'owner_required' });
+      return jsonRes(res, 200, { ok: true, ...result });
+    }
+    if (action === 'run') {
+      if (typeof body.key !== 'string' || !/^[a-zA-Z0-9_-]{16,80}$/.test(body.key)) {
+        return jsonRes(res, 400, { ok: false, error: 'invalid_idempotency_key' });
+      }
+      const run = await runtime.run(body.key, owner);
+      return jsonRes(res, 202, { ok: true, ...run });
+    }
+    if (typeof body.id !== 'string' || typeof body.version !== 'string') {
+      return jsonRes(res, 400, { ok: false, error: 'invalid_proposal' });
+    }
+    if (action === 'rollback') {
+      const rolledBack = runtime.rollback(body.id, owner, body.version);
+      if (rolledBack) void runtime.refreshCard(body.id);
+      return jsonRes(res, rolledBack ? 200 : 409, { ok: rolledBack, ...runtime.status(owner) });
+    }
+    if (action === 'approve' || action === 'reject') {
+      const selected = body.selected;
+      if (selected !== undefined && (!Array.isArray(selected) || !selected.every(id => typeof id === 'string'))) {
+        return jsonRes(res, 400, { ok: false, error: 'invalid_targets' });
+      }
+      const decision = runtime.decide({ id: body.id, version: body.version, owner, decision: action, selected });
+      if (decision === 'approved' || decision === 'rejected') {
+        const id = body.id;
+        setImmediate(() => {
+          try {
+            if (decision === 'approved') runtime.processApplies();
+            void runtime.refreshCard(id);
+          } catch { logger.warn('[oncall-improvement] deferred application unavailable'); }
+        });
+      }
+      const accepted = !['invalid_proposal', 'invalid_targets', 'superseded', 'conflict'].includes(decision);
+      return jsonRes(res, accepted ? 202 : 409, { ok: accepted, state: decision });
+    }
+    return jsonRes(res, 404, { ok: false, error: 'unknown_action' });
+  } catch (error) {
+    const code = error instanceof Error && /^[a-z_]+$/.test(error.message) ? error.message : 'oncall_improvement_unavailable';
+    return jsonRes(res, 400, { ok: false, error: code });
+  }
+}
+for (const method of ['GET', 'PUT']) ipcRoute(method, '/api/oncall-self-improvement', (req, res) => oncallImprovementRequest(req, res));
+for (const action of ['check', 'authorize', 'run', 'approve', 'reject', 'rollback', 'pair']) {
+  ipcRoute('POST', `/api/oncall-self-improvement/${action}`, (req, res) => oncallImprovementRequest(req, res, action));
+}
+
 botConfigPutRoute<{ ownerGroupFollow?: unknown }>('/api/bot-owner-group-follow', 'ownerGroupFollow', {
   normalize: (body, spec) => {
     const parsed = coerceConfigValue(spec, JSON.stringify(body.ownerGroupFollow ?? null));
