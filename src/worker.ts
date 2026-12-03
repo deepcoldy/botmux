@@ -19954,6 +19954,13 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
   const handoffOfferedTurns = new Set<(typeof ready)[number]>();
   // Latest explicit final bridge-send marker attributed to each turn in loop 1.
   const explicitFinalMarkerByTurn = new Map<(typeof ready)[number], BridgeSendMarker>();
+  // Managed HTTP merged-turn fanout evidence: a second HTTP trigger can be
+  // type-ahead folded into the running host turn (attachment queued_command);
+  // Claude answers the merged inputs with ONE shared final emitted under the
+  // host turn. The Lark absorption coverage classifier is om_-destination
+  // only, so record the host's delivered transcript final here and fan the same
+  // content to each absorbed HTTP member's own sink in the terminal loop.
+  const hostSharedFinalOutputs = new Map<(typeof ready)[number], { content: string; lastUuid: string }>();
   let emitIndex = 0;
   try {
   for (let i = 0; i < ready.length; i++) {
@@ -20305,6 +20312,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       ...(restoredTurn ? { restoredTurn } : {}),
     });
     noteFinalCarried(true);
+    hostSharedFinalOutputs.set(turn, { content: deliveredText, lastUuid });
   }
   } catch (error) {
     bridgeQueue.restoreDrained(ready.slice(emitIndex));
@@ -20670,7 +20678,42 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     } else if (!turn.isLocal) {
       if (managedClaudeHttpOutput && !turn.isScheduled) {
         if (!emittedFinalOutputTurns.has(turn) && !handoffOfferedTurns.has(turn)) {
-          outputDisposition = finalMarkerTurns.has(turn) ? 'explicit_final_delivered' : 'boundary_unobserved';
+          // Folded HTTP member: its prompt was merged into the host's single
+          // execution and the host already delivered the shared transcript
+          // answer. Fan that answer out to THIS member's independent Wait/Async
+          // sink via a member-keyed final_output (same IPC ordering as every
+          // final_output-before-terminal pair), then leave the member terminal
+          // bare so the daemon settles the content. The Lark-only absorbed
+          // coverage classifier does not cover trg_ turns, so resolve the host
+          // evidence directly here.
+          const absorbedHost = turn.absorbedIntoTurnId
+            ? ready.find(candidate =>
+              candidate.turnId === turn.absorbedIntoTurnId
+              && candidate.dispatchAttempt === turn.absorbedIntoDispatchAttempt)
+            : undefined;
+          const hostShared = absorbedHost ? hostSharedFinalOutputs.get(absorbedHost) : undefined;
+          if (hostShared) {
+            // The daemon dedupes final_output by session+lastUuid, so the
+            // fanout needs a member-scoped token rather than reusing the
+            // host's transcript uuid (which would collapse into the host's
+            // delivery and never settle this member's sink).
+            send({
+              type: 'final_output',
+              content: hostShared.content,
+              lastUuid: `${hostShared.lastUuid}#http-fanout:${turn.turnId}`,
+              turnId: turn.turnId,
+              ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
+            });
+            emittedFinalOutputTurns.add(turn);
+            log(`Fanned host shared final to folded HTTP member ${turn.turnId.substring(0, 8)}`);
+          } else if (absorbedHost && finalMarkerTurns.has(absorbedHost)) {
+            // The host's answer was proven delivered through an explicit final
+            // send marker; the member inherits the same completed-empty
+            // settlement instead of a false unobserved failure.
+            outputDisposition = 'explicit_final_delivered';
+          } else {
+            outputDisposition = finalMarkerTurns.has(turn) ? 'explicit_final_delivered' : 'boundary_unobserved';
+          }
         }
       } else if (!turn.terminalObserved) {
         if (finalMarkerTurns.has(turn) && !emittedFinalOutputTurns.has(turn)) {

@@ -75,6 +75,8 @@ function harness(opts: {
   handoff?: boolean;
   /** Whether the daemon confirms each non-progress reply's actual delivery. */
   autoAcknowledge?: boolean;
+  /** Extra queued turns (e.g. a second HTTP trigger folded into the host). */
+  members?: Array<{ id: string; prompt?: string; attempt?: number }>;
 } = {}) {
   const sent: Array<Record<string, unknown>> = [];
   const acknowledgedReplies = new Set<Record<string, unknown>>();
@@ -186,6 +188,11 @@ function harness(opts: {
     queueModule.normaliseForFingerprint(PROMPT_A), opts.hostDispatchAttempt);
   for (const [i, prompt] of (opts.folds ?? [PROMPT_B]).entries()) {
     queue.mark(`om_${String.fromCharCode(66 + i)}`, queueModule.makeFingerprint(prompt), clock - 400 + i, queueModule.normaliseForFingerprint(prompt));
+  }
+  for (const member of opts.members ?? []) {
+    const prompt = member.prompt ?? PROMPT_B;
+    queue.mark(member.id, queueModule.makeFingerprint(prompt), clock - 400,
+      queueModule.normaliseForFingerprint(prompt), member.attempt);
   }
   /** Claude writes these records; the worker's polling read ingests them. */
   const liveOn = (file: string, events: TranscriptEvent[]) => {
@@ -304,6 +311,82 @@ describe('worker: Claude transcript HTTP terminal without a captured answer', ()
     h.live([user('start', PROMPT_A), duration('end')]);
     h.emit();
     expect(h.terminals).toEqual([{ turnId: host, status: 'completed' }]);
+  });
+
+  // A second HTTP trigger can be type-ahead folded into the running host turn
+  // via an attachment(queued_command) record. Claude answers the merged inputs
+  // with ONE shared final; the member has no assistantUuids/final_output of
+  // its own. Each HTTP trigger still owns an independent Wait/Async sink, so
+  // the host's shared answer must be fanned out to the member and the member
+  // must not be labelled boundary_unobserved (review #4444 R1 blocker).
+  const foldedHttp = {
+    adoptMode: false, folds: [] as string[], host: 'trg_host',
+    apiOnly: true, chatId: 'http_async_fixture',
+  };
+  const foldedTranscript = [
+    user('uA', PROMPT_A), tool('t0'), result('r0'),
+    fold('qB', PROMPT_B),
+    text('a-shared', 'shared answer', 'end_turn'), duration('end'),
+  ];
+  const terminalByTurn = (h: ReturnType<typeof harness>) =>
+    new Map(h.terminals.map(t => [t.turnId, t]));
+
+  it('fans the host shared answer out to a folded HTTP member and settles both bare', () => {
+    const h = harness({ ...foldedHttp, members: [{ id: 'trg_B', prompt: PROMPT_B }] });
+    h.live(foldedTranscript);
+    h.emit();
+    expect(h.finals()).toEqual([
+      ['trg_host', 'shared answer'],
+      ['trg_B', 'shared answer'],
+    ]);
+    const hostFinal = h.sent.find(msg => msg.type === 'final_output' && msg.turnId === 'trg_host') as { lastUuid: string };
+    const memberFanout = h.sent.find(msg => msg.type === 'final_output' && msg.turnId === 'trg_B') as { lastUuid: string };
+    // The fanout must carry a member-scoped dedupe token: reusing the host
+    // transcript uuid would be collapsed by the daemon's final_output dedupe.
+    expect(hostFinal.lastUuid).toBe('a-shared');
+    expect(memberFanout.lastUuid).toBe('a-shared#http-fanout:trg_B');
+    const terms = terminalByTurn(h);
+    expect(terms.get('trg_host')).toEqual({ turnId: 'trg_host', status: 'completed' });
+    expect(terms.get('trg_B')).toEqual({ turnId: 'trg_B', status: 'completed' });
+    expect(h.sent.filter(msg => msg.type === 'explicit_reply_observed')).toEqual([]);
+  });
+
+  it('keeps the fanout content identical for a folded http_wait member', () => {
+    const h = harness({
+      ...foldedHttp, chatId: 'http_wait_fixture',
+      members: [{ id: 'trg_wait_B', prompt: PROMPT_B }],
+    });
+    h.live(foldedTranscript.map(ev => ev));
+    h.emit();
+    expect(h.finals()).toContainEqual(['trg_wait_B', 'shared answer']);
+    expect(terminalByTurn(h).get('trg_wait_B')).toEqual({ turnId: 'trg_wait_B', status: 'completed' });
+  });
+
+  it('lets a folded member inherit the host confirmed explicit-final settlement', () => {
+    const hostMarker: gateModule.BridgeSendMarker = {
+      ...finalMarker(), turnId: 'trg_host',
+    };
+    const h = harness({
+      ...foldedHttp, replyMarkers: [hostMarker],
+      members: [{ id: 'trg_B', prompt: PROMPT_B }],
+    });
+    h.live([user('uA', PROMPT_A), tool('t0'), result('r0'), fold('qB', PROMPT_B), duration('end')]);
+    h.emit();
+    const terms = terminalByTurn(h);
+    expect(terms.get('trg_host')).toEqual({ turnId: 'trg_host', status: 'completed', disposition: 'explicit_final_delivered' });
+    expect(terms.get('trg_B')).toEqual({ turnId: 'trg_B', status: 'completed', disposition: 'explicit_final_delivered' });
+    // The marker side-channel carries no transcript content: no fanout final.
+    expect(h.finals()).toEqual([]);
+  });
+
+  it('fails closed for a folded HTTP group whose host produced no answer', () => {
+    const h = harness({ ...foldedHttp, members: [{ id: 'trg_B', prompt: PROMPT_B }] });
+    h.live([user('uA', PROMPT_A), tool('t0'), result('r0'), fold('qB', PROMPT_B), duration('end')]);
+    h.emit();
+    const terms = terminalByTurn(h);
+    expect(terms.get('trg_host')).toMatchObject({ disposition: 'boundary_unobserved' });
+    expect(terms.get('trg_B')).toMatchObject({ disposition: 'boundary_unobserved' });
+    expect(h.finals()).toEqual([]);
   });
 });
 

@@ -953,3 +953,86 @@ describe('a failed terminal\'s raw error and screen tail (daemon turn_terminal h
     expect('terminalErrorDetail' in third).toBe(false);
   });
 });
+
+describe('folded HTTP merged-turn fanout settlement (PR #4444 R1 blocker)', () => {
+  beforeEach(() => {
+    recordCompletedMock.mockClear();
+    recordCompletedStrictMock.mockClear();
+    recordCompletedStrictMock.mockReturnValue('completed');
+    recordTerminalFailureStrictMock.mockClear();
+    recordTerminalFailureStrictMock.mockReturnValue('written_failed');
+    lookupMock.mockReset();
+    initWorkerPool({
+      sessionReply: sessionReplyMock,
+      getSessionWorkingDir: () => '/tmp',
+      getActiveCount: () => 1,
+      closeSession: vi.fn(),
+    } as any);
+  });
+  afterEach(() => { vi.clearAllMocks(); });
+
+  const finalOutputMsg = (turnId: string, content: string, lastUuid = 'a-shared'): WorkerToDaemon => ({
+    type: 'final_output',
+    sessionId: 'sid-async-settle',
+    turnId,
+    content,
+    lastUuid,
+  } as WorkerToDaemon);
+
+  const tick = () => new Promise(resolve => setTimeout(resolve, 10));
+
+  it('settles both the host and a folded async member trigger with the shared answer', async () => {
+    const ds = makeDs();
+    ds.session.chatId = 'http_async_fixture';
+    ds.chatId = 'http_async_fixture';
+    ds.asyncTriggerResults = new Map([
+      ['trg_host', { status: 'pending', createdAt: Date.now() } as any],
+      ['trg_B', { status: 'pending', createdAt: Date.now() } as any],
+    ]);
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+
+    // Host's own shared final, then its bare terminal.
+    (ds.worker as any).emit('message', finalOutputMsg('trg_host', 'shared answer'));
+    await tick();
+    (ds.worker as any).emit('message', terminalMsg('trg_host'));
+    await tick();
+    // Fixed worker fans the same content to the folded member with a
+    // member-scoped dedupe token BEFORE its bare terminal.
+    (ds.worker as any).emit('message', finalOutputMsg('trg_B', 'shared answer', 'a-shared#http-fanout:trg_B'));
+    await tick();
+    (ds.worker as any).emit('message', terminalMsg('trg_B'));
+
+    await vi.waitFor(() => {
+      expect(ds.asyncTriggerResults!.get('trg_B')).toMatchObject({
+        status: 'completed', content: 'shared answer',
+      });
+    });
+    expect(ds.asyncTriggerResults!.get('trg_host')).toMatchObject({
+      status: 'completed', content: 'shared answer',
+    });
+    const memberStrictCalls = recordCompletedStrictMock.mock.calls.filter(call => call[1] === 'trg_B');
+    expect(memberStrictCalls).toHaveLength(1);
+    expect(memberStrictCalls[0][2]).toBe('shared answer');
+    // The folded member must never be persisted as turn_ended_unobserved.
+    expect(recordTerminalFailureStrictMock.mock.calls.filter(call => call[1] === 'trg_B')).toEqual([]);
+  });
+
+  it('resolves a folded http_wait member promise with the shared answer instead of rejecting', async () => {
+    const ds = makeDs();
+    ds.session.chatId = 'http_wait_fixture';
+    ds.chatId = 'http_wait_fixture';
+    const resolveMember = vi.fn();
+    const rejectMember = vi.fn();
+    ds.pendingWaitPromises = new Map([
+      ['trg_wait_B', { resolve: resolveMember, reject: rejectMember } as any],
+    ]);
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+
+    (ds.worker as any).emit('message',
+      finalOutputMsg('trg_wait_B', 'shared answer', 'a-shared#http-fanout:trg_wait_B'));
+
+    await vi.waitFor(() => expect(resolveMember).toHaveBeenCalledWith('shared answer'));
+    expect(rejectMember).not.toHaveBeenCalled();
+    expect(recordTerminalFailureStrictMock).not.toHaveBeenCalled();
+  });
+});
