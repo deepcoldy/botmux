@@ -35,7 +35,11 @@ const workerEvents = new Set(['worker_ipc_ready', 'ready', 'worker_error', 'erro
 /** A trusted channel supplies producer identity. An event cannot self-upgrade
  * to the current execution instance merely because its IPC worker survived. */
 export class SessionEventGateway {
-  constructor(readonly store: SessionContractStore, readonly session: ContractSessionRef) {}
+  constructor(
+    readonly store: SessionContractStore,
+    readonly session: ContractSessionRef,
+    private readonly admitContinuedPromptReady = false,
+  ) {}
   admit(type: string, context: SessionEventContext | undefined, channel: WorkerRef, recoveredOrigin?: SessionEventContext, structuredNotice = false): SessionEventAdmission {
     if (!context || context.version !== 2) return { kind: 'reject', reason: 'session_event_context_missing' };
     if (context.session.appId !== this.session.appId || context.session.sessionId !== this.session.sessionId || !sameWorker(context.producer, channel)) return { kind: 'reject', reason: 'session_event_channel_mismatch' };
@@ -103,8 +107,13 @@ export class SessionEventGateway {
         return { kind: 'reject', reason: 'execution_scope_unproven' };
       }
     }
-    const continued = !sameRuntime(state.activeRuntime, runtime) && sameWorker(state.worker, channel)
-      && this.store.continuedExecution(this.session, runtime, channel, context.scope.execution);
+    // An ephemeral workflow's first prompt can be observed under the launcher's
+    // binding before its goal is dispatched. Only a recorded continuation of
+    // this worker's runtime lets that observation mark the live runtime ready.
+    const continued = !!state.activeRuntime && !sameRuntime(state.activeRuntime, runtime) && sameWorker(state.worker, channel)
+      && (this.admitContinuedPromptReady && type === 'prompt_ready' && !context.scope.execution
+        ? this.store.runtimeContinues(this.session, runtime, state.activeRuntime, channel)
+        : this.store.continuedExecution(this.session, runtime, channel, context.scope.execution));
     if (!recovery && !observation && sameWorker(state.worker, channel) && (sameRuntime(state.activeRuntime, runtime) || continued) && state.lifecycle !== 'closed' && state.lifecycle !== 'closing') {
       if (type === 'claude_exit' && this.store.hasPendingRuntimeReplacement(this.session, runtime)) return { kind: 'historical', context };
       return { kind: 'current', context };
