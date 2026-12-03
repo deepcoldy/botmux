@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { codexAppRecoveryCaller, codexAppTurnFailureCode } from '../src/services/codex-app-failure.js';
 import { codexAppSettlementOutcome, runnerFinalOutcome } from '../src/services/runner-final-outcome.js';
 import * as recovery from '../src/services/ordinary-turn-recovery.js';
-import { CODEX_CAPACITY_ERROR_CODE } from '../src/services/codex-transcript.js';
+import { CODEX_CAPACITY_ERROR_CODE, CODEX_CONNECTION_ERROR_CODE, CODEX_UPSTREAM_ERROR_CODE } from '../src/services/codex-transcript.js';
 import { appRecoveryHarness } from './helpers/codex-app-capacity-harness.js';
 
 
@@ -74,6 +74,68 @@ describe('Codex App structured capacity failure', () => {
     else h.stop(h.ds, { type: 'term_action', key: action });
     await vi.advanceTimersByTimeAsync(60_000);
     expect(h.send).not.toHaveBeenCalled();
+    recovery.disposeOrdinaryTurnRecovery(h.ds.session);
+  });
+});
+
+describe('Codex App transient failure wiring (native error -> settlement -> continuation)', () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  it.each([
+    ['structured 503', { message: 'unexpected status 503 Service Unavailable: Service temporarily unavailable' }, CODEX_UPSTREAM_ERROR_CODE],
+    ['raw 503 text', 'unexpected status 503 Service Unavailable', CODEX_UPSTREAM_ERROR_CODE],
+    ['structured ECONNRESET', { message: 'read ECONNRESET: connection reset by peer' }, CODEX_CONNECTION_ERROR_CODE],
+    ['raw ECONNRESET text', 'ECONNRESET: connection reset by peer', CODEX_CONNECTION_ERROR_CODE],
+  ])('preserves the classified transient code %s through both collapse layers', (_label, nativeError, expectedCode) => {
+    // Layer 1: codex-app-runner's native-turn classification.
+    const nativeCode = codexAppTurnFailureCode({ status: 'failed', error: nativeError });
+    expect(nativeCode).toBe(expectedCode);
+    // Layer 2a: worker.ts runnerFinalOutcome on the final marker.
+    expect(runnerFinalOutcome('codex-app', nativeCode)).toEqual({ status: 'failed', errorCode: expectedCode });
+    // Layer 2b: daemon settlement/staging used by persistCodexAppRecoverySettlement.
+    expect(codexAppSettlementOutcome({ turnFailed: true, turnFailureCode: nativeCode }))
+      .toEqual({ status: 'failed', errorCode: expectedCode });
+  });
+
+  it.each([
+    ['auth', { message: '401 Unauthorized: invalid api key' }],
+    ['rate limit', { message: '429 Too Many Requests: rate limit exceeded' }],
+    ['invalid request', { message: '400 Bad Request: invalid_request error' }],
+    ['payload too large', { message: '413 Payload Too Large: request entity too large' }],
+  ])('still collapses non-recoverable native %s failures to the generic App code', (_label, nativeError) => {
+    const nativeCode = codexAppTurnFailureCode({ status: 'failed', error: nativeError });
+    expect(nativeCode).toBe('codex_app_turn_failed');
+    expect(runnerFinalOutcome('codex-app', nativeCode).errorCode).toBe('codex_app_turn_failed');
+    expect(codexAppSettlementOutcome({ turnFailed: true, turnFailureCode: nativeCode }).errorCode)
+      .toBe('codex_app_turn_failed');
+  });
+
+  it.each([
+    ['503', { message: 'unexpected status 503 Service Unavailable: Service temporarily unavailable' }, CODEX_UPSTREAM_ERROR_CODE],
+    ['ECONNRESET', 'ECONNRESET: connection reset by peer', CODEX_CONNECTION_ERROR_CODE],
+  ])('continues a real Codex App turn after native %s via the production code chain', async (_label, nativeError, expectedCode) => {
+    vi.useFakeTimers();
+    // Only the transient switch is on: the App path must classify and carry the
+    // code itself, not rely on a directly injected recovery code.
+    const h = appRecoveryHarness({ codexCapacityRecovery: false, codexTransientRecovery: true });
+    recovery.beginOrdinaryTurnRecovery(h.ds.session, 'om_original');
+    // Exact production chain: codexAppTurnFailureCode (codex-app-runner) ->
+    // runnerFinalOutcome (worker final marker) -> codexAppSettlementOutcome
+    // (worker-pool durable terminal + stageOrdinaryTurnRecoveryTerminal).
+    const nativeCode = codexAppTurnFailureCode({ status: 'failed', error: nativeError });
+    const settled = codexAppSettlementOutcome({ turnFailed: true, turnFailureCode: nativeCode });
+    expect(settled.errorCode).toBe(expectedCode);
+    recovery.handleOrdinaryTurnRecoveryTerminal(h.ds.session, {
+      turnId: 'om_original', status: 'failed', errorCode: settled.errorCode,
+    });
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(h.prepare).toHaveBeenCalledTimes(1);
+    expect(h.send).toHaveBeenCalledTimes(1);
+    expect(h.send.mock.calls[0][1]).toContain('checkpoint');
+    expect(h.send).toHaveBeenCalledWith(h.ds, expect.stringContaining('checkpoint'), expect.any(String), {
+      trustedCaller: { requestLarkAppId: 'app_original', requestUserOpenId: 'ou_original', senderType: 'user' },
+    });
+    expect(h.ds.session.ordinaryTurnRecovery.continuationsStarted).toBe(1);
     recovery.disposeOrdinaryTurnRecovery(h.ds.session);
   });
 });

@@ -43,6 +43,7 @@ import { withFileLockSync } from '../../utils/file-lock.js';
 import { fsyncDirectorySyncPortable, fsyncRegularFileSync } from '../../utils/fs-durability.js';
 import { DEFAULT_HUMAN_GATE_OPTIONS } from './dag.js';
 import type { GateResolver } from './runtime-host-contract.js';
+import type { V3WorkflowGateApproval } from './event-contract.js';
 
 export {
   canResolveGateWait,
@@ -72,6 +73,8 @@ export interface GateWait {
   by?: string;
   /** The concrete option selected by the reviewer. */
   selected?: string;
+  /** Kept with the decision so crash recovery preserves the approval audit. */
+  automaticApproval?: V3WorkflowGateApproval;
   /** Host-only: the exact frozen provider input this approval covers. */
   hostApproval?: { attemptId: string; approvalDigest: string; inputHash: string };
   /** Delivery state: approval-card messages posted for this wait, so a
@@ -230,6 +233,7 @@ export function resolveWaitOnce(
   resolution: 'approved' | 'rejected',
   by: string,
   selected?: string,
+  automaticApproval?: V3WorkflowGateApproval,
 ): { wait: GateWait; changed: boolean } {
   const path = waitPath(runDir, waitId);
   if (existsSync(waitsDir(runDir))) assertRealDirectory(waitsDir(runDir), 'waits directory');
@@ -246,6 +250,7 @@ export function resolveWaitOnce(
       resolvedAt: Date.now(),
       by,
       selected,
+      ...(automaticApproval ? { automaticApproval } : {}),
     };
     atomicWriteJson(path, resolved);
     return { wait: resolved, changed: true };
@@ -305,6 +310,7 @@ function normalizeWaitFile(raw: Partial<GateWait>): GateWait {
     resolvedAt: raw.resolvedAt,
     by: raw.by,
     selected: raw.selected,
+    ...(raw.automaticApproval ? { automaticApproval: raw.automaticApproval } : {}),
     ...(hostApproval ? { hostApproval } : {}),
     ...(Array.isArray(raw.cardMessageIds)
       ? { cardMessageIds: raw.cardMessageIds.filter((id): id is string => typeof id === 'string' && id.length > 0) }

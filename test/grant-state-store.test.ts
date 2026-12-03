@@ -13,6 +13,10 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
   return { Client: FakeClient };
 });
 
+import * as registry from '../src/bot-registry.js';
+import * as grantStore from '../src/services/grant-store.js';
+import * as stateStore from '../src/services/grant-state-store.js';
+
 const GRANT_KEYS = ['chatGrants', 'globalGrants', 'quotaState', 'grantExpiryState', 'dispatchLaunchQuotaReceipts'];
 
 let dir: string;
@@ -24,30 +28,32 @@ function writeBots(entries: Array<Record<string, unknown>>): void {
 function readBots(): any[] { return JSON.parse(readFileSync(configPath, 'utf-8')); }
 
 async function freshModules() {
-  vi.resetModules();
-  const registry = await import('../src/bot-registry.js');
-  const grantStore = await import('../src/services/grant-store.js');
-  const stateStore = await import('../src/services/grant-state-store.js');
+  stateStore.__resetGrantStateForTest();
+  registry.__testOnly_resetBotRegistry();
   registry.loadBotConfigs().forEach(c => registry.registerBot(c));
   return { registry, grantStore, stateStore };
 }
 
-function loadDb(stateStore: typeof import('../src/services/grant-state-store.js'), appId: string) {
-  const db = stateStore.SqliteGrantStateStore.open(dir);
+function loadDb(s: typeof import('../src/services/grant-state-store.js'), appId: string) {
+  const db = s.SqliteGrantStateStore.open(dir);
   try { return db.loadState(appId); } finally { db.close(); }
 }
 
 beforeEach(() => {
+  stateStore.__resetGrantStateForTest();
+  registry.__testOnly_resetBotRegistry();
   dir = mkdtempSync(join(tmpdir(), 'botmux-grant-state-'));
   configPath = join(dir, 'bots.json');
-  process.env.BOTS_CONFIG = configPath;
-  process.env.SESSION_DATA_DIR = dir;
+  vi.stubEnv('BOTS_CONFIG', configPath);
+  vi.stubEnv('SESSION_DATA_DIR', dir);
 });
 afterEach(() => {
-  delete process.env.BOTS_CONFIG;
-  delete process.env.SESSION_DATA_DIR;
+  stateStore.__resetGrantStateForTest();
+  registry.__testOnly_resetBotRegistry();
   delete process.env.BOTMUX_COORDINATION_MODE;
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
+  rmSync(dir, { recursive: true, force: true });
 });
 
 describe('initGrantStateForDaemon', () => {

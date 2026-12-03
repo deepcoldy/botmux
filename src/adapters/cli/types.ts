@@ -110,6 +110,8 @@ export interface WriteInputContext {
    * Returning false vetoes the paste when the worker's generation became stale. */
   beforeSubmit?: () => boolean | void;
   onInputPrepared?: (content: string) => void;
+  /** Transport acknowledged both paste and submit key; not a native receipt. */
+  onPasteAcknowledged?: () => void;
   /** Durable replay identity. Runner adapters may forward this with turnId so
    * late output from an older attempt cannot settle its successor. */
   dispatchAttempt?: number;
@@ -171,7 +173,7 @@ export interface SkillDeliveryCapability {
 export interface McpGatewayInstallSpec {
   /** Stable CLI-global config file that receives the single `botmux` entry. */
   readonly configPath: string;
-  readonly format: 'codex-toml' | 'claude-json' | 'antigravity-json';
+  readonly format: 'codex-toml' | 'claude-json' | 'antigravity-json' | 'atomcode-json';
 }
 
 /** UTF-8 budget for a first prompt baked into launch argv.
@@ -228,6 +230,11 @@ export interface CliModelDetectionOptions {
    *  runs in this process's own environment switch to `env` only when this
    *  is set; adapters that already use `env` may ignore it. */
   isolatedEnv?: boolean;
+  /** Claude Code only: a settings snapshot already read by the catalog cache
+   *  layer for this probe generation. When provided, detectClaudeModels uses it
+   *  instead of re-reading settings.json, so the cache key identity and the
+   *  probed configuration are the same generation (rollback-safe caching). */
+  claudeSettingsSnapshot?: import('./claude-model-catalog.js').ClaudeSettingsSnapshot;
 }
 
 export interface CliAdapter {
@@ -678,6 +685,9 @@ export interface CliAdapter {
    *  Returns undefined when no such evidence is available — the worker then
    *  falls back to PTY evidence (output after the submit key, then the prompt). */
   commandExecutionProbe?(pty: PtyHandle, commandLine: string): (() => boolean) | undefined;
+
+  /** Wait for the first startup command to be accepted by a newly drawn TUI. */
+  readonly waitForStartupCommandInput?: (pty: PtyHandle, isCurrent: () => boolean) => Promise<void>;
 
   /** Optional: a confirmation dialog the CLI raised for a startup-command LINE
    *  botmux typed itself (e.g. Claude Code's "Change effort level?" prompt-cache
@@ -1444,6 +1454,8 @@ export interface StructuredBridgeDrainContext {
   adoptMode: boolean;
   /** Effective backend used to submit the session's input. */
   backendType?: BackendType;
+  /** The worker may have tagged managed raw-PTY Cursor inputs. */
+  cursorInputMarkers?: boolean;
   /** `state` returned by the previous drain; undefined right after attach/detach. */
   state: unknown;
   /** Release a provisionally held trailing final (drivers that hold one). */

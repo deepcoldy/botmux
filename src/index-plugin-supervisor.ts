@@ -7,6 +7,7 @@ import { withFileLock } from './utils/file-lock.js';
 import { atomicWriteFileSync } from './utils/atomic-write.js';
 import { isLinuxZombie, readFleetDurableProcessIdentity } from './utils/process-identity.js';
 import { scrubExternalMemberEnv } from './utils/child-env.js';
+import { scrubSessionTempEnv } from './core/session-temp.js';
 import { installStdioEpipeGuard } from './utils/stdio-epipe-guard.js';
 import { moveSupervisorIntoFleetScope } from './core/fleet-scope.js';
 import { botmuxHome } from './core/plugins/paths.js';
@@ -17,6 +18,7 @@ import {
 
 installStdioEpipeGuard();
 scrubExternalMemberEnv(process.env);
+scrubSessionTempEnv(process.env);
 delete process.env.BUN_BE_BUN;
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 

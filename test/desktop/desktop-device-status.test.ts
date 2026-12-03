@@ -1,9 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { sanitizeDeviceStatusCommandResult } from '../../src/desktop/main/device-status.js';
-import { createMainWindow } from '../../src/desktop/main/window.js';
 
 type AttachWebviewHandler = (event: unknown, webPreferences: Record<string, unknown>) => void;
-const { attachWebviewHandlers } = vi.hoisted(() => ({ attachWebviewHandlers: [] as AttachWebviewHandler[] }));
+const attachWebviewHandlers: AttachWebviewHandler[] = [];
 
 vi.mock('electron', () => {
   class BrowserWindow {
@@ -21,6 +20,8 @@ vi.mock('electron', () => {
     shell: { openExternal: () => {} },
   };
 });
+
+const { createMainWindow } = await import('../../src/desktop/main/window.js');
 
 describe('desktop device status boundary', () => {
   it('accepts the exact enrolled public status shape', () => {

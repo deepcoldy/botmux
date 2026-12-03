@@ -648,3 +648,44 @@ describe.skipIf(!hasTmux)('host-terminal tmux attach', () => {
     expect(tmux('show-environment', '-t', 'demo', 'SSH_AUTH_SOCK').trim()).toBe('SSH_AUTH_SOCK=/tmp/agent.sock');
   });
 });
+
+describe('host-terminal JSON text frame mode', () => {
+  it('sends only text JSON frames when ?enc=json is negotiated and executes base64 input', async () => {
+    harness = await startHarness();
+    const id = await createShell(harness);
+    const ws = new WebSocket(`${wsUrl(harness, id)}?enc=json`, {
+      headers: { Cookie: COOKIE, Origin: harness.base },
+    });
+    let sawBinary = false;
+    let helloEncoding: string | undefined;
+    let decodedOutput = '';
+    const ready = new Promise<void>((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error('timeout waiting for json terminal echo')), 15_000);
+      ws.on('error', (err) => { clearTimeout(t); reject(err); });
+      ws.on('message', (raw, isBinary) => {
+        if (isBinary) sawBinary = true;
+        const msg = JSON.parse(String(raw)) as { t?: string; frameEncoding?: string; d?: string };
+        if (msg.t === 'hello') {
+          helloEncoding = msg.frameEncoding;
+          ws.send(JSON.stringify({ t: 'in', d: Buffer.from('echo JSON_TERM_E2E_OK\r').toString('base64') }));
+        } else if (msg.t === 'data' && typeof msg.d === 'string') {
+          const chunk = Buffer.from(msg.d, 'base64');
+          decodedOutput += chunk.toString('utf8');
+          ws.send(JSON.stringify({ t: 'ack', bytes: chunk.length }));
+          if (decodedOutput.includes('JSON_TERM_E2E_OK')) {
+            clearTimeout(t);
+            resolve();
+          }
+        }
+      });
+    });
+    try {
+      await ready;
+      expect(sawBinary).toBe(false);
+      expect(helloEncoding).toBe('json');
+      expect(decodedOutput).toContain('JSON_TERM_E2E_OK');
+    } finally {
+      ws.close();
+    }
+  });
+});
