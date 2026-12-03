@@ -35106,8 +35106,19 @@ function setupWorkerHandlers(
         const side = msg.type === 'btw_answer' ? undefined : msg;
         const turnId = msg.type === 'btw_answer' ? msg.turnId : msg.messageId;
         if (managedAuxUiSuppressed(turnId)) break;
+        // Model-bearing Codex answers are correlated to the exact native
+        // thread that produced them: after a native-session switch a stale
+        // answer must be dropped. Model-free status receipts (busy /
+        // unavailable / unconfirmed) are outcomes for the original Feishu
+        // command message: they must still be delivered when the native
+        // session has since moved on, otherwise a contract/rejection race
+        // leaves the user with no reply at all. Receipts stay behind the
+        // current-worker / active-session lifecycle fence and the om_ id.
+        const codexAnswer = !!codexSide && 'answer' in codexSide;
         const ownsSideReply = () => ownsLifecycleMutation() && !privateReplyEnabled(ds.session)
-          && (!codexSide || (!ds.session.principalLane && !isSessionRestartInFlight(ds) && ds.session.cliSessionId === codexSide.nativeSessionId));
+          && (!codexSide || !codexAnswer || (
+            !ds.session.principalLane && !isSessionRestartInFlight(ds)
+            && ds.session.cliSessionId === codexSide.nativeSessionId));
         if (side && (effectiveCliId !== (codexSide ? 'codex-app' : 'antigravity')
           || !ownsSideReply() || !side.messageId.startsWith('om_'))) break;
         const loc = localeForBot(ds.larkAppId);

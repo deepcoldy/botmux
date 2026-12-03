@@ -2262,6 +2262,49 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(replies[1][5].uuid).toBe(replies[0][5].uuid);
   });
 
+  it('delivers a stale-native Codex negative receipt but still drops a same-shape stale answer', () => {
+    const sessionReply = vi.fn(async () => 'om_side_reply');
+    initWorkerPool({
+      sessionReply,
+      getSessionWorkingDir: () => '/tmp',
+      getActiveCount: () => 1,
+      closeSession: vi.fn(),
+    });
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.scope = 'chat';
+    ds.session.scope = 'chat';
+    ds.session.cliId = 'codex-app';
+    // The native session moved from N1 (the /btw command target) to N2 before
+    // the worker's contract-rejection receipt arrived.
+    ds.session.cliSessionId = 'native-new';
+    __testOnly_setupWorkerHandlers(ds, ds.worker!);
+    const messageId = 'om_0123456789abcdef0123456789abcdef';
+
+    // A model-content-free negative receipt echoing the old native session must
+    // still reach the command's thread; the handler delivers it synchronously.
+    ds.worker!.emit('message', {
+      type: 'codex_app_btw_result', messageId, nativeSessionId: 'native-old',
+      question: 'What is the label?', reason: 'unavailable',
+    });
+    expect(sessionReply).toHaveBeenCalledTimes(1);
+    const [, content, msgType, , , options] = sessionReply.mock.calls[0] as unknown as [
+      string, string, string, string, string, { replyTarget: { mode: string; rootMessageId: string }; uuid: string },
+    ];
+    expect(msgType).toBe('text');
+    expect(content.length).toBeGreaterThan(0);
+    expect(options.replyTarget).toEqual({ mode: 'thread', rootMessageId: messageId });
+    expect(options.uuid).toMatch(/^[A-Za-z0-9_-]{1,50}$/);
+
+    // A same-shape message carrying model content from the old native session
+    // is a stale answer and the strict native correlation still drops it.
+    ds.worker!.emit('message', {
+      type: 'codex_app_btw_result', messageId, nativeSessionId: 'native-old',
+      question: 'What is the label?', answer: 'Stale old-session answer',
+    });
+    expect(sessionReply).toHaveBeenCalledTimes(1);
+  });
+
   it('routes sequential Codex App settlements through each ledger-frozen shared-chat root', async () => {
     const sessionReply = vi.fn(async () => 'om_reply');
     initWorkerPool({
