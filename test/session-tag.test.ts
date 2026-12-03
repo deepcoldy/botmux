@@ -743,6 +743,24 @@ describe('review regressions', () => {
       expect(session.sessionTag!.submittedSeq).toBe(1);
     });
 
+    it('does not retry a submit whose process group survived SIGKILL', async () => {
+      const session = baseSession({ sessionTag: stateFor() });
+      const run = vi.fn(async () => ({
+        ok: false,
+        timedOut: true,
+        processGroupStillAlive: true,
+        error: 'hook timed out; process group still alive after SIGKILL',
+      }));
+      const sleep = vi.fn(async () => {});
+      const patchCard = vi.fn(async () => {});
+      clickOn(session, deps(session, { run, submitEnv: { sleep, patchCard } }), { action: SESSION_TAG_PICK_ACTION }, 'recA');
+      await tick();
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(sleep).not.toHaveBeenCalled();
+      expect(session.sessionTag).toMatchObject({ seq: 1, failedSeq: 1 });
+      expect(currentLine((patchCard.mock.calls.at(-1) as unknown as string[])[2])).toContain('同步失败');
+    });
+
     it('a superseded submit is neither retried nor shown as failed', async () => {
       const session = baseSession({ sessionTag: stateFor() });
       let first = true;

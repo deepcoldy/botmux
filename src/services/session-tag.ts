@@ -319,6 +319,12 @@ async function drainSubmitLane(lane: SubmitLane): Promise<void> {
             settleAfterExit: true,
           });
           ok = result.ok;
+          if (result.processGroupStillAlive) {
+            // The timed-out command survived SIGKILL, so it may still be writing.
+            // Retrying would race that write; settle this job as failed instead.
+            logger.warn(`${tag} submit #${job.seq} left its process group alive after SIGKILL; not retrying`);
+            break;
+          }
           if (!ok) logger.warn(`${tag} submit #${job.seq} attempt ${attempt} failed: ${result.error ?? `code=${result.code}`}`);
         } catch (err) {
           logger.warn(`${tag} submit #${job.seq} attempt ${attempt} crashed: ${err instanceof Error ? err.message : String(err)}`);
