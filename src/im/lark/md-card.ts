@@ -1440,6 +1440,11 @@ export interface ExtractedReplyCardHeading {
   heading?: string;
 }
 
+function stripCodexCitationMarkers(input: string): string {
+  // Feishu displays Codex's private citation markers as literal text.
+  return input.replace(/\uE200cite(?:\uE202turn\d+[a-z]+\d+)+\uE201/g, '');
+}
+
 function inlineTokenPlainText(token: Token | undefined): string {
   if (!token) return '';
   if (!Array.isArray(token.children)) return token.content.trim();
@@ -1462,7 +1467,7 @@ function inlineTokenPlainText(token: Token | undefined): string {
  */
 export function extractFirstReplyCardHeading(input: string): ExtractedReplyCardHeading {
   if (!input) return { markdown: input };
-  const parseInput = unescapeFenceLines(input);
+  const parseInput = unescapeFenceLines(stripCodexCitationMarkers(input));
   const tokens = md.parse(parseInput, {});
   for (let index = 0; index < tokens.length; index++) {
     const token = tokens[index];
@@ -1507,6 +1512,7 @@ export function buildCardBodyElements(
   diagnostics?: CardRenderDiagnostic[],
 ): any[] {
   if (!input) return [];
+  input = stripCodexCitationMarkers(input);
   // Recover model-escaped fences first so markdown-it can classify their
   // contents as code before local-link normalization inspects link tokens.
   input = prepareCardMarkdown(input, cwd, localHomeLinkMode);

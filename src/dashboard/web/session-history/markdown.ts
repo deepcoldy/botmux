@@ -7,7 +7,7 @@
  */
 
 import MarkdownIt from 'markdown-it';
-import { escapeHtml } from '../ui.js';
+import { escapeHtml, t } from '../ui.js';
 import { isSafeHttpUrl, mediaProxyUrl, type HistoryMention } from './types.js';
 
 const ALLOWED_FONT_COLORS = new Set([
@@ -33,6 +33,7 @@ interface MarkdownRenderContext {
   mentions?: readonly HistoryMention[];
   mentionById?: ReadonlyMap<string, string>;
   fontDepth?: number;
+  copyFences?: boolean;
 }
 
 function sanitizeColorToken(raw: string, allowlist: ReadonlySet<string>): string {
@@ -148,6 +149,15 @@ cardMd.renderer.rules.image = (tokens, idx, _options, env: MarkdownRenderContext
     return `<span class="fh-md-img-link"><a href="${escapeHtml(src)}" target="_blank" rel="noopener noreferrer nofollow">[${label}]</a></span>`;
   }
   return `<span class="fh-md-img-placeholder">[${label}]</span>`;
+};
+
+const renderFence = cardMd.renderer.rules.fence!;
+cardMd.renderer.rules.fence = (tokens, idx, options, env: MarkdownRenderContext | undefined, self) => {
+  const pre = renderFence(tokens, idx, options, env, self);
+  if (!env?.copyFences) return pre;
+  const language = tokens[idx]!.info.trim().split(/\s+/)[0] || 'code';
+  return `<div class="fh-code-block"><div class="fh-code-head"><span class="fh-code-lang">${escapeHtml(language)}</span>`
+    + `<button type="button" class="fh-code-copy" data-fh-copy-fence>${escapeHtml(t('sessions.history.copyCode'))}</button></div>${pre}</div>`;
 };
 
 const defaultTableOpen = cardMd.renderer.rules.table_open;
