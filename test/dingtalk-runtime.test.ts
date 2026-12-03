@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { createDingtalkGateway } from '../src/im/dingtalk/gateway/runtime.js';
 import { ROBOT_TOPIC } from '../src/im/dingtalk/protocol/types.js';
-import { dingtalkTemp, testDingtalkConfig, dingtalkMessage, FakeDingtalkSocket, flushDingtalk } from './helpers/dingtalk.js';
+import { dingtalkTemp, testDingtalkConfig, dingtalkMessage, FakeDingtalkSocket, flushDingtalk, deferred } from './helpers/dingtalk.js';
 
 describe('DingTalk composed gateway', () => {
   it('runs Stream -> durable admission/ACK -> dedicated core -> HTTP reply without real services', async () => {
@@ -48,5 +48,36 @@ describe('DingTalk composed gateway', () => {
       expect(socket.terminated).toBe(true);
       expect(() => gateway.bridge.receive(dingtalkMessage({ msgId: 'late' }))).toThrow();
     } finally { await gateway.stop(); temp.cleanup(); }
+  });
+  it('settles a real in-flight outbound adapter as uncertain when shutdown aborts I/O', async () => {
+    const temp=dingtalkTemp(), controller=new AbortController(), sending=deferred<void>();
+    let sends=0;
+    const gateway=createDingtalkGateway({
+      config:testDingtalkConfig,stateFile:temp.file,coreBinding:'binding',signal:controller.signal,now:()=>0,
+      secret:()=>{throw new Error('passive reply must not ask for OAuth');},
+      core:{
+        trigger:async()=>({ok:true,triggerId:'turn',async:{status:'pending',sessionId:'session'}}),
+        result:async()=>({ok:true,state:'completed',output:{content:'answer'}}),
+        interrupt:async()=>{},
+      },
+      request:async(_url,init)=>{
+        sends++;sending.resolve();
+        return await new Promise<Response>((_done,reject)=>{
+          if(init?.signal?.aborted) reject(new Error('aborted'));
+          else init?.signal?.addEventListener('abort',()=>reject(new Error('aborted')),{once:true});
+        });
+      },
+    });
+    try{
+      gateway.bridge.receive(dingtalkMessage({
+        sessionWebhook:'https://oapi.dingtalk.com/robot/sendBySession?session=fake',
+        sessionWebhookExpiredTime:1000_000,
+      }));
+      const ticking=gateway.bridge.tick();await sending.promise;
+      const stopping=gateway.stop();controller.abort();
+      await ticking;await stopping;
+      const tasks=Object.values(JSON.parse(readFileSync(temp.file,'utf8')).tasks) as any[];
+      expect(tasks[0].phase).toBe('uncertain');expect(tasks[0].nextPart).toBe(0);expect(sends).toBe(1);
+    }finally{controller.abort();await gateway.stop();temp.cleanup();}
   });
 });
