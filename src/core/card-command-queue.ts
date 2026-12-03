@@ -76,17 +76,23 @@ export interface CardCommandQueueRuntime {
 
 const queued = new WeakMap<DaemonSession, QueuedCardCommand>();
 
-export function queueCardCommand(ds: DaemonSession, entry: QueuedCardCommand): void {
+/** Replace the session's queued click; returns the entry the new click displaced. */
+export function queueCardCommand(ds: DaemonSession, entry: QueuedCardCommand): QueuedCardCommand | undefined {
+  const previous = queued.get(ds);
   queued.set(ds, entry);
+  return previous;
 }
 
 export function hasQueuedCardCommand(ds: DaemonSession): boolean {
   return queued.has(ds);
 }
 
-/** Close or replacement owns the old entry; a reused DaemonSession must not revive it. */
-export function cancelQueuedCardCommand(ds: DaemonSession): void {
+/** Close or replacement owns the old entry; a reused DaemonSession must not revive it.
+ *  Returns the removed entry so callers can tell the displaced clicker. */
+export function cancelQueuedCardCommand(ds: DaemonSession): QueuedCardCommand | undefined {
+  const previous = queued.get(ds);
   queued.delete(ds);
+  return previous;
 }
 
 /** Type one card command into the live CLI through the passthrough path. */

@@ -1952,6 +1952,7 @@ export const messages: Record<string, string> = {
   'card.action.command_button_queue_config_changed': '排队的「{label}」没有发出：按钮配置已变化。需要的话请在最新的会话卡片上再点一次。',
   'card.action.command_button_queue_forbidden': '排队的「{label}」没有发出：点按钮的人已没有操作这个会话的权限。',
   'card.action.command_button_queue_failed': '排队的「{label}」没有发出：CLI 没有接收这条命令。需要的话请再点一次。',
+  'card.action.command_button_queue_superseded': '排队的「{label}」没有发送：已被更新的一次点击替换。需要的话请在最新的会话卡片上再点一次。',
   'card.action.command_button_failed': '命令没有送达，请检查会话状态后重试。',
   'card.action.compact_unsupported': '⚠️ 当前环境不支持卡片压缩，请直接发送 /compact',
   'card.action.close_refused': '会话关闭失败：远端会话未能确认取消（{error}），已保留会话以便重试。远端可能仍在运行，请稍后重试。',

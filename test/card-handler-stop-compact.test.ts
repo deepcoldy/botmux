@@ -1264,6 +1264,58 @@ describe('run_card_command card action', () => {
     expect(hasQueuedCardCommand(ds)).toBe(false);
   });
 
+  const COMPACT_BUTTON = { label: '🗜 压缩', command: '/compact' };
+  function mockTwoButtons() {
+    vi.mocked(pool.streamingCardCommandButtonsFor).mockReturnValue([
+      { label: ADVISOR.label, digest: streamingCardCommandDigest(ADVISOR) },
+      { label: COMPACT_BUTTON.label, digest: streamingCardCommandDigest(COMPACT_BUTTON) },
+    ]);
+    vi.mocked(getBot).mockReturnValue(botWith({ streamingCardCommandButtons: [ADVISOR, COMPACT_BUTTON] }));
+  }
+  const supersededText = (label: string) => text('card.action.command_button_queue_superseded', { label });
+
+  it('notices the displaced clicker when a different queued button is replaced while busy', async () => {
+    liveSessionAtTurnBoundaryMock.mockReturnValue(false);
+    mockTwoButtons();
+    const ds = makeDs({ cliReady: true });
+    const deliver = delivering();
+    const deps = depsWith(ds, deliver);
+    await handleCardAction(click('0', streamingCardCommandDigest(ADVISOR)), deps, LARK_APP_ID);
+    expect(hasQueuedCardCommand(ds)).toBe(true);
+    await handleCardAction(click('1', streamingCardCommandDigest(COMPACT_BUTTON)), deps, LARK_APP_ID);
+    expect(deliver).not.toHaveBeenCalled();
+    expect(hasQueuedCardCommand(ds)).toBe(true);
+    expect(deps.sessionReply).toHaveBeenCalledWith(ROOT, supersededText(ADVISOR.label), 'text', LARK_APP_ID);
+  });
+
+  it('notices the displaced queued click when a different button is delivered at the boundary', async () => {
+    mockTwoButtons();
+    const ds = makeDs({ cliReady: true });
+    const deliver = delivering();
+    const deps = depsWith(ds, deliver);
+    liveSessionAtTurnBoundaryMock.mockReturnValue(false);
+    await handleCardAction(click('0', streamingCardCommandDigest(ADVISOR)), deps, LARK_APP_ID);
+    liveSessionAtTurnBoundaryMock.mockReturnValue(true);
+    await handleCardAction(click('1', streamingCardCommandDigest(COMPACT_BUTTON)), deps, LARK_APP_ID);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(deliver.mock.calls[0]![1]).toBe('/compact');
+    expect(deps.sessionReply).toHaveBeenCalledWith(ROOT, supersededText(ADVISOR.label), 'text', LARK_APP_ID);
+  });
+
+  it('stays silent when the same button re-click replaces or supersedes the queued intent', async () => {
+    const ds = makeDs({ cliReady: true });
+    const deliver = delivering();
+    const deps = depsWith(ds, deliver);
+    liveSessionAtTurnBoundaryMock.mockReturnValue(false);
+    await handleCardAction(click(), deps, LARK_APP_ID);
+    await handleCardAction(click(), deps, LARK_APP_ID);
+    expect(deps.sessionReply).not.toHaveBeenCalled();
+    liveSessionAtTurnBoundaryMock.mockReturnValue(true);
+    await handleCardAction(click(), deps, LARK_APP_ID);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(deps.sessionReply).not.toHaveBeenCalled();
+  });
+
   it('refuses without a live worker instead of queuing', async () => {
     liveSessionAtTurnBoundaryMock.mockReturnValue(false);
     const ds = makeDs({ cliReady: true, worker: null as any });

@@ -6014,11 +6014,21 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         cardMessageId,
         rootId: typeof rootId === 'string' && rootId ? rootId : undefined,
       };
+      // A queued click for a DIFFERENT button is displaced by this click (an
+      // overwrite while busy, or the direct delivery at a boundary that cancels
+      // the wait). The displaced clicker was shown a "queued" toast, so leave
+      // one short notice instead of losing the action silently. An identical
+      // re-click only refreshes the same intent, which still runs once.
+      const noticeSuperseded = (old: { label: string; rootId?: string }) => {
+        const text = t('card.action.command_button_queue_superseded', { label: old.label }, locDs);
+        void sessionReply(old.rootId ?? sessionAnchorId(ds), text, 'text')
+          .catch(err => logger.warn(`[${tag(ds)}] superseded card-command notice failed: ${String(err)}`));
+      };
       // Never type into a running turn or right behind a command that has not
       // settled: the passthrough would take over that turn's reply binding.
       // Hold the click for the next settled boundary.
       if (!liveSessionAtTurnBoundary(ds)) {
-        queueCardCommand(ds, {
+        const previous = queueCardCommand(ds, {
           ...click,
           index,
           digest: offered.digest,
@@ -6026,11 +6036,13 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           sessionId: ds.session.sessionId,
           nativeSessionId: ds.session.cliSessionId,
         });
+        if (previous && previous.digest !== offered.digest) noticeSuperseded(previous);
         logger.info(`[${tag(ds)}] run_card_command: ${button.command.split(' ')[0]} queued until the session is free`);
         return { toast: { type: 'info', content: t('card.action.command_button_queued', { command: button.command }, locDs) } };
       }
-      // A newer click wins over one still waiting for a boundary.
-      cancelQueuedCardCommand(ds);
+      // A newer click at the boundary wins over one still waiting.
+      const cancelled = cancelQueuedCardCommand(ds);
+      if (cancelled && cancelled.digest !== offered.digest) noticeSuperseded(cancelled);
       let delivered = false;
       try {
         delivered = deliverCardCommand(ds, button.command, click, deps.deliverPassthroughCommand);

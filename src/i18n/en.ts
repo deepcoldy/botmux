@@ -1954,6 +1954,7 @@ export const messages: Record<string, string> = {
   'card.action.command_button_queue_config_changed': 'The queued "{label}" was not sent: the button configuration changed. Click it again on the latest session card if you still need it.',
   'card.action.command_button_queue_forbidden': 'The queued "{label}" was not sent: the person who clicked it can no longer operate this session.',
   'card.action.command_button_queue_failed': 'The queued "{label}" was not sent: the CLI did not accept it. Click it again if you still need it.',
+  'card.action.command_button_queue_superseded': 'The queued "{label}" was not sent: a newer click replaced it. Click the button again on the latest session card if you still need it.',
   'card.action.command_button_failed': 'The command was not delivered; check the session and retry.',
   'card.action.compact_unsupported': '⚠️ Card compact is not supported here; send /compact directly',
   'card.action.close_refused': 'Could not close the session because remote cancellation was not proven ({error}). The session was kept for retry and the remote may still be running. Retry later.',

@@ -128,15 +128,26 @@ describe('queued live-card command', () => {
     expect(drainQueuedCardCommand(ds, d.value)).toBe('delivered');
   });
 
-  it('a newer click replaces an older one', () => {
+  it('a newer click replaces an older one and returns the displaced entry', () => {
     const ds = fixture();
-    queueCardCommand(ds, click(ds, ADVISOR, 0));
-    queueCardCommand(ds, click(ds, COMPACT, 1));
+    const first = click(ds, ADVISOR, 0);
+    queueCardCommand(ds, first);
+    const second = click(ds, COMPACT, 1);
+    expect(queueCardCommand(ds, second)).toBe(first);
     ds.lastScreenStatus = 'idle';
     const d = deps();
     expect(drainQueuedCardCommand(ds, d.value)).toBe('delivered');
     expect(d.deliver).toHaveBeenCalledTimes(1);
     expect(d.deliver.mock.calls[0]![1]).toBe('/compact');
+  });
+
+  it('cancelling returns the entry it removed', () => {
+    const ds = fixture();
+    const entry = click(ds);
+    queueCardCommand(ds, entry);
+    expect(cancelQueuedCardCommand(ds)).toBe(entry);
+    expect(cancelQueuedCardCommand(ds)).toBeUndefined();
+    expect(hasQueuedCardCommand(ds)).toBe(false);
   });
 
   it('keeps waiting while the worker is down, then delivers to a new worker on the same conversation', () => {
