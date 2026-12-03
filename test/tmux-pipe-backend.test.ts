@@ -2439,10 +2439,12 @@ describe('TmuxPipeBackend lifecycle watcher', () => {
       await vi.advanceTimersByTimeAsync(INITIAL);
       for (const deliver of world.held.splice(0)) deliver(); // main probe: dead without status -> enters 50ms sleep
       await vi.advanceTimersByTimeAsync(0);
-      expect(vi.getTimerCount()).toBe(timersBefore + 1); // only the 50ms death-capture sleep is armed
-      const deathSleepCall = setTimeoutSpy.mock.calls.find(call => call[1] === 50);
-      expect(deathSleepCall).toBeDefined();
-      const deathSleepHandle = setTimeoutSpy.mock.results[setTimeoutSpy.mock.calls.indexOf(deathSleepCall!)]?.value;
+      expect(vi.getTimerCount()).toBe(timersBefore + 1); // only the death-capture retry sleep is armed
+      // The main probe delivery armed exactly one new timer: the death-capture
+      // retry sleep. Identify its handle as the newest setTimeout result rather
+      // than matching the internal poll interval literal, so changing the poll
+      // constant does not make this assertion false-red.
+      const deathSleepHandle = setTimeoutSpy.mock.results.at(-1)?.value;
       expect(deathSleepHandle).toBeDefined();
 
       world.pane = 'alive';
