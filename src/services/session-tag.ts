@@ -408,15 +408,15 @@ function markCardExpired(
  * needs a repaint. Only the exact generation/seq that failed is marked. */
 function markCardSyncPending(
   sessionId: string,
+  seq: number,
   nonce: string,
   messageId: string,
-  seq: number,
   env: Pick<SessionTagSubmitEnv, 'resolve' | 'persist'>,
 ): void {
   try {
     const session = env.resolve(sessionId);
     const state = session?.sessionTag;
-    if (!session || !state || state.nonce !== nonce || state.messageId !== messageId || state.seq !== seq) return;
+    if (!session || !state || state.seq !== seq || state.nonce !== nonce || state.messageId !== messageId) return;
     session.sessionTag = { ...state, cardSyncPending: true };
     env.persist(session);
   } catch (err) {
@@ -426,6 +426,7 @@ function markCardSyncPending(
 
 function clearCardSyncPending(
   sessionId: string,
+  seq: number,
   nonce: string,
   messageId: string,
   env: Pick<SessionTagSubmitEnv, 'resolve' | 'persist'>,
@@ -433,13 +434,93 @@ function clearCardSyncPending(
   try {
     const session = env.resolve(sessionId);
     const state = session?.sessionTag;
-    if (!session || !state || !state.cardSyncPending || state.nonce !== nonce || state.messageId !== messageId) return;
+    if (!session || !state || !state.cardSyncPending
+      || state.seq !== seq || state.nonce !== nonce || state.messageId !== messageId) return;
     const next: SessionTagState = { ...state };
     delete next.cardSyncPending;
     session.sessionTag = next;
     env.persist(session);
   } catch (err) {
     logger.warn(`[session-tag:${sessionId.slice(0, 8)}] failed to clear pending card refresh: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+// ─── 后台卡片更新通道 ───────────────────────────────────────────────────────
+// Every background card PATCH for a session goes through this one lane. The
+// lane renders from the *latest* sessionTag at execution time, so an older
+// refresh can never land after a newer click's card, and a new trigger during
+// a patch simply queues another round. submitLanes stay independent: settle
+// only enqueues a redraw and returns, so the two lanes cannot deadlock.
+
+interface CardPatchLane {
+  env: SessionTagSubmitEnv;
+  /** A trigger arrived while a round was running; drain another round. */
+  pending: boolean;
+}
+
+const cardPatchLanes = new Map<string, CardPatchLane>();
+
+/** Card version that must stay stable for a PATCH result to count as final. */
+function cardVersion(state: SessionTagState | undefined): string {
+  if (!state) return '';
+  return [state.seq, state.nonce, state.messageId, state.submittedSeq ?? '', state.failedSeq ?? ''].join('\u0000');
+}
+
+function requestCardPatch(sessionId: string, env: SessionTagSubmitEnv): void {
+  const lane = cardPatchLanes.get(sessionId);
+  if (lane) {
+    lane.pending = true;
+    lane.env = env;
+    return;
+  }
+  const fresh: CardPatchLane = { env, pending: true };
+  cardPatchLanes.set(sessionId, fresh);
+  void drainCardPatchLane(sessionId, fresh);
+}
+
+async function drainCardPatchLane(sessionId: string, lane: CardPatchLane): Promise<void> {
+  const tag = `[session-tag:${sessionId.slice(0, 8)}]`;
+  try {
+    for (;;) {
+      lane.pending = false;
+      const env = lane.env;
+      const session = env.resolve(sessionId);
+      const state = session?.sessionTag;
+      if (!session || !state || !state.messageId || !session.larkAppId) {
+        if (lane.pending) continue;
+        break;
+      }
+      const version = cardVersion(state);
+      const { seq, nonce, messageId } = state;
+      let terminal = false;
+      let patched = false;
+      try {
+        patched = await patchCardWithRetry(
+          env, session.larkAppId, messageId,
+          cardFor(session, state, localeForBot(session.larkAppId)), tag,
+        );
+      } catch (err) {
+        terminal = true;
+        if (isTerminalCardUpdateError(err)) {
+          markCardExpired(sessionId, nonce, messageId, env);
+        } else {
+          logger.warn(`${tag} card refresh failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+      if (patched) {
+        clearCardSyncPending(sessionId, seq, nonce, messageId, env);
+      } else if (!terminal) {
+        markCardSyncPending(sessionId, seq, nonce, messageId, env);
+      }
+      // The rendered card is only final if the state did not move while the
+      // PATCH was in flight. Otherwise loop and render the latest state.
+      const changed = cardVersion(env.resolve(sessionId)?.sessionTag) !== version;
+      if (!lane.pending && !changed) break;
+    }
+  } catch (err) {
+    logger.warn(`${tag} card patch lane crashed: ${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    cardPatchLanes.delete(sessionId);
   }
 }
 
@@ -471,23 +552,14 @@ async function settleSubmit(job: SubmitJob, outcome: 'ok' | 'failed' | 'supersed
   // next.messageId 是从最新活会话解析出的「当前代」卡片 id（resend 已轮换到新卡），
   // 不是 job 发起时的旧 id。同 seq 的成功与失败都必须结算到当前卡：resend 只换可见
   // 卡片，不改变 seq，因此这次失败正是当前选择唯一未送达的结论，不能因 nonce 变化丢弃。
+  // 实际 PATCH 交给每 session 的卡片通道：它从最新状态重新渲染并串行写入。
+  // Keep the settled object as a fallback so a session that just left the live
+  // map can still converge the card it settled on.
   if (next.seq !== job.seq || !next.messageId || !session.larkAppId) return;
-  try {
-    const patched = await patchCardWithRetry(
-      job.env, session.larkAppId, next.messageId,
-      cardFor(session, next, localeForBot(session.larkAppId)), tag,
-    );
-    if (patched) {
-      clearCardSyncPending(job.sessionId, next.nonce, next.messageId, job.env);
-    } else {
-      // Provider accepted the change; keep the card repaint for the next
-      // spawn/restore instead of replaying the submit.
-      markCardSyncPending(job.sessionId, next.nonce, next.messageId, job.seq, job.env);
-    }
-  } catch (err) {
-    if (isTerminalCardUpdateError(err)) markCardExpired(job.sessionId, next.nonce, next.messageId, job.env);
-    logger.warn(`${tag} card refresh after submit failed: ${err instanceof Error ? err.message : String(err)}`);
-  }
+  requestCardPatch(job.sessionId, {
+    ...job.env,
+    resolve: id => job.env.resolve(id) ?? (session.sessionId === id ? session : undefined),
+  });
 }
 
 function submitJobFor(
@@ -531,39 +603,20 @@ export function resubmitPendingSessionTag(
   if (!cfg) return false;
   const env: SessionTagSubmitEnv = {
     ...defaultSubmitEnv,
-    resolve: id => findLive?.(id) ?? sessionStore.getSession(id),
+    resolve: id => findLive?.(id) ?? sessionStore.getSession(id)
+      ?? (session.sessionId === id ? session : undefined),
     ...envOverrides,
   };
   if (state.seq <= (state.submittedSeq ?? 0)) {
     // The provider already accepted this seq; only the visible card is stale.
-    // Repaint it without replaying the submit.
-    if (state.cardSyncPending) void refreshPendingCard(session, env);
+    // Repaint it through the serial card lane without replaying the submit.
+    if (state.cardSyncPending) requestCardPatch(session.sessionId, env);
     return false;
   }
   const resolvedWorkingDir = (workingDir ?? (s => s.workingDir ?? ''))(session);
   logger.info(`[session-tag:${session.sessionId.slice(0, 8)}] resubmitting #${state.seq} (last delivered #${state.submittedSeq ?? 0})`);
   enqueueSubmit(submitJobFor(session, state, cfg, env, 'backlog', resolvedWorkingDir));
   return true;
-}
-
-/** Idempotent repaint of a card whose provider write succeeded but whose final
- * PATCH failed transiently. Never runs submitCommand. */
-async function refreshPendingCard(session: Session, env: SessionTagSubmitEnv): Promise<void> {
-  const state = session.sessionTag;
-  if (!state?.cardSyncPending || !state.messageId || !session.larkAppId) return;
-  const { nonce, messageId } = state;
-  const tag = `[session-tag:${session.sessionId.slice(0, 8)}]`;
-  try {
-    const patched = await patchCardWithRetry(
-      env, session.larkAppId, messageId, cardFor(session, state, localeForBot(session.larkAppId)), tag,
-    );
-    if (!patched) return; // keep the flag for the next spawn/restore
-  } catch (err) {
-    if (isTerminalCardUpdateError(err)) markCardExpired(session.sessionId, nonce, messageId, env);
-    logger.warn(`${tag} pending card refresh failed: ${err instanceof Error ? err.message : String(err)}`);
-    return;
-  }
-  clearCardSyncPending(session.sessionId, nonce, messageId, env);
 }
 
 // ─── 触发：新会话首次 spawn ─────────────────────────────────────────────────
@@ -742,19 +795,18 @@ export async function offerSessionTagOnSpawn(
     logger.info(`${tag} card sent (${options.options.length} options)`);
     // 卡片 id 落盘前就被点过、而回调里又没带卡片 id：那次提交结束时没有 messageId 可刷新，
     // 这里补刷一次，免得卡片一直停在「同步中」。回调已记下这个 id 时提交通道自己会刷。
+    // 与 submit 后的重绘共用同一串行通道：重试、pending 落盘和最新状态重绘都在那里。
     if (sent.seq > 0 && !knownBefore) {
-      try {
-        await (deps.submitEnv?.patchCard ?? defaultSubmitEnv.patchCard)(
-          ds.larkAppId, messageId, cardFor(target, target.sessionTag ?? sent, deps.locale(ds.larkAppId)));
-      } catch (err) {
-        if (isTerminalCardUpdateError(err)) {
-          markCardExpired(sessionId, sent.nonce, messageId, {
-            resolve: id => (ds.session.sessionId === id ? ds.session : session.sessionId === id ? session : undefined),
-            persist: deps.persist,
-          });
-        }
-        logger.warn(`${tag} card refresh after send failed: ${err instanceof Error ? err.message : String(err)}`);
-      }
+      requestCardPatch(sessionId, {
+        ...defaultSubmitEnv,
+        resolve: id => {
+          const candidates = [ds.session, target, session];
+          return candidates.find(c => c.sessionId === id && c.sessionTag)
+            ?? candidates.find(c => c.sessionId === id);
+        },
+        persist: deps.persist,
+        ...deps.submitEnv,
+      });
     }
   } catch (err) {
     logger.warn(`${tag} failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -837,20 +889,19 @@ export async function resendSessionTagCard(
     target.sessionTag = { ...target.sessionTag, messageId, cardExpired: false };
     deps.persist(target);
     // Same completion gap as the initial publish: a click may have completed
-    // its submit while the new message id was still unknown.
+    // its submit while the new message id was still unknown. Use the same
+    // serial card lane as every other background repaint.
     if (target.sessionTag.seq > 0 && !knownBefore) {
-      try {
-        await (deps.submitEnv?.patchCard ?? defaultSubmitEnv.patchCard)(
-          ds.larkAppId, messageId, cardFor(target, target.sessionTag, deps.locale(ds.larkAppId)));
-      } catch (err) {
-        if (isTerminalCardUpdateError(err)) {
-          markCardExpired(sessionId, target.sessionTag.nonce, messageId, {
-            resolve: id => (ds.session.sessionId === id ? ds.session : session.sessionId === id ? session : undefined),
-            persist: deps.persist,
-          });
-        }
-        logger.warn(`[session-tag:${sessionId.slice(0, 8)}] replacement card refresh failed: ${err instanceof Error ? err.message : String(err)}`);
-      }
+      requestCardPatch(sessionId, {
+        ...defaultSubmitEnv,
+        resolve: id => {
+          const candidates = [ds.session, target, session];
+          return candidates.find(c => c.sessionId === id && c.sessionTag)
+            ?? candidates.find(c => c.sessionId === id);
+        },
+        persist: deps.persist,
+        ...deps.submitEnv,
+      });
     }
     return { ok: true, messageId };
   } catch (err) {
