@@ -1175,7 +1175,13 @@ export function handleCotThinkingUpdate(
   if (state?.turnKey !== key && (retiredKeys.get(ds)?.includes(key) || recentStates.get(ds)?.has(key))) return true;
   // A turn that already finalized before ever emitting thinking must not spawn
   // an uncloseable zombie bubble in legacy mode, nor supersede a live newer turn.
-  if (state?.turnKey !== key && earlyTerminals.get(ds)?.has(key) && (mode === 'legacy' || (state && !state.settled && !state.finishStatus))) return false;
+  // In unified mode the terminal-injected create path can safely 补建-and-close a
+  // current turn's late update; only a NON-current (stale older) turn may be
+  // blocked here, otherwise a live older state still occupying `states` would
+  // swallow the current turn's own early-terminal 补建 (reverse ordering).
+  if (state?.turnKey !== key && earlyTerminals.get(ds)?.has(key)
+    && (mode === 'legacy'
+      || (state && !state.settled && !state.finishStatus && ds.currentTurnId !== msg.turnId))) return false;
   if (canResumeCotMessage(ds) && ds.currentTurnId && ds.currentTurnId !== msg.turnId) return false;
   if (!state || state.pausedForRestore || (state.disabled && !state.cotId)) {
     resumeCotMessage(ds);

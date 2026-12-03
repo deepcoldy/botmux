@@ -879,7 +879,8 @@ describe('finalizeCotMessage', () => {
 
   it('unified mode swallows a late update for an early-finalized older turn without disrupting the live newer turn', async () => {
     vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, replyCardNativeCot: true } } as any);
-    const ds = makeDs();
+    // The daemon's current turn is the newer T2, which owns the live CoT state.
+    const ds = makeDs({ currentTurnId: 'om_turn2' });
     // The newer turn already owns a live unified CoT bubble and has not finalized.
     expect(handleCotThinkingUpdate(ds, upd([think('turn 2 active')], 'om_turn2'), 'unified')).toBe(true);
     await flush();
@@ -899,6 +900,29 @@ describe('finalizeCotMessage', () => {
     const terminalEvents = pushedEvents().filter(event => event.type === 'RUN_FINISHED');
     expect(terminalEvents).toHaveLength(1);
     expect(pushedEvents().at(-1)!.type).toBe('RUN_FINISHED');
+  });
+
+  it('unified mode 补建当前轮的早终结更新，同时把仍活跃的旧轮气泡按顶替收口', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, replyCardNativeCot: true } } as any);
+    // Type-ahead admits T2 while T1 is still running: currentTurnId is T2 but
+    // the single live CotState still belongs to T1.
+    const ds = makeDs({ currentTurnId: 'om_turn2' });
+    expect(handleCotThinkingUpdate(ds, upd([think('turn 1 live')], 'om_turn1'), 'unified')).toBe(true);
+    await flush();
+    expect(request.mock.calls.filter(([req]) => req.method === 'POST')).toHaveLength(1);
+
+    // T2's terminal lands before any T2 thinking state exists (key -> earlyTerminals).
+    expect(finalizeCotMessage(ds, 'om_turn2', 'completed')).toBe(false);
+    // T2's own late unified update must not be swallowed by the live-T1 guard:
+    // the normal replacement settles T1 as superseded, and T2's state is born
+    // with the recorded terminal status so its bubble is created and closed at once.
+    expect(handleCotThinkingUpdate(ds, upd([think('turn 2 late')], 'om_turn2'), 'unified')).toBe(true);
+    for (let i = 0; i < 60; i++) await Promise.resolve();
+
+    // Both timelines create one bubble and each emits exactly one RUN_FINISHED.
+    expect(request.mock.calls.filter(([req]) => req.method === 'POST')).toHaveLength(2);
+    const terminalEvents = pushedEvents().filter(event => event.type === 'RUN_FINISHED');
+    expect(terminalEvents).toHaveLength(2);
   });
 
   it('falls back to explicit complete when the terminal batch fails', async () => {
