@@ -18,6 +18,7 @@ import { dirname, join, resolve } from 'path';
 import { tmpdir } from 'os';
 import { readCodexModelLaunchReceipt, recordCodexModelLaunch, refreshCodexModelSelection, spawnWithCodexModelLaunch } from '../src/services/codex-model-selection.js';
 import { resolveSessionLaunchModel } from '../src/core/session-model.js';
+import { inheritSessionLaunchConfiguration } from '../src/core/session-launch-inheritance.js';
 
 // ─── Mocks ────────────────────────────────────────────────────────────────
 
@@ -318,6 +319,25 @@ afterEach(() => {
 });
 
 describe('native Codex model preference persistence', () => {
+  it('restores inherited protected tool snapshots from SQLite independently of later source changes', () => {
+    const source = createSession('oc_source', 'om_source', 'protected source');
+    source.sandbox = true; source.protectedResults = true;
+    source.protectedResultTools = { 'data-plugin': ['query', 'export'] };
+    updateSession(source);
+    const child = createSession('oc_child', 'om_child', 'protected recovery');
+    inheritSessionLaunchConfiguration(source, child); updateSession(child);
+    source.protectedResultTools['data-plugin'].push('new_source_tool'); updateSession(source);
+    init('test-app');
+    const recovered = getSession(child.sessionId)!;
+    expect(recovered.protectedResults).toBe(true);
+    expect(recovered.protectedResultTools).toEqual({ 'data-plugin': ['query', 'export'] });
+    const parent = getSession(source.sessionId)!;
+    expect(parent.protectedResultTools).toEqual({ 'data-plugin': ['query', 'export', 'new_source_tool'] });
+    recovered.protectedResultTools!['data-plugin'].push('recovered_only'); updateSession(recovered);
+    init('test-app');
+    expect(getSession(child.sessionId)?.protectedResultTools).toEqual({ 'data-plugin': ['query', 'export', 'recovered_only'] });
+    expect(getSession(source.sessionId)?.protectedResultTools).toEqual({ 'data-plugin': ['query', 'export', 'new_source_tool'] });
+  });
   it('keeps a native choice through a real SQLite store reopen', () => {
     const session = createSession('chat-model', 'root-model', 'native model');
     Object.assign(session, { cliId: 'codex', cliSessionId: 'native-1', model: 'A', backendType: 'tmux' });
@@ -852,6 +872,8 @@ describe('principal lane durable store', () => {
     source.sandbox = true;
     source.sandboxNetwork = true;
     source.sandboxWithholdBotSecret = true;
+    source.protectedResults = true;
+    source.protectedResultTools = { 'data-plugin': ['query', 'export'] };
     source.sandboxNetworkPolicy = {
       version: 1, public: { mode: 'allow' },
       private: { mode: 'allowlist', rules: [{ cidr: '10.77.0.1', protocol: 'tcp', ports: [443] }] },
@@ -888,21 +910,26 @@ describe('principal lane durable store', () => {
       sandbox: true,
       sandboxNetwork: true,
       sandboxWithholdBotSecret: true,
+      protectedResults: true,
+      protectedResultTools: { 'data-plugin': ['query', 'export'] },
       sandboxNetworkPolicy: frozen,
       protectedHttpEgressPolicy: frozenProtectedEgress,
     });
     // Mutate the actual stored source, including nested arrays: copying only
     // the outer object must not weaken the child policy.
     const storedSource = getOwnedSession(source.sessionId)!;
+    storedSource.protectedResultTools!['data-plugin'].push('source_only');
     storedSource.sandboxNetworkPolicy!.private.rules![0]!.ports!.push(80);
     storedSource.sandboxNetworkPolicy!.dnsServers!.push('8.8.8.8');
     updateSession(storedSource);
     storedSource.protectedHttpEgressPolicy!.frozenAddresses[0]!.push('10.20.30.41');
     expect(shadow.session.sandboxNetworkPolicy).toEqual(frozen);
     expect(shadow.session.protectedHttpEgressPolicy).toEqual(frozenProtectedEgress);
+    expect(shadow.session.protectedResultTools).toEqual({ 'data-plugin': ['query', 'export'] });
     init(appId);
     expect(getOwnedSession(shadow.session.sessionId)?.sandboxNetworkPolicy).toEqual(frozen);
     expect(getOwnedSession(shadow.session.sessionId)?.protectedHttpEgressPolicy).toEqual(frozenProtectedEgress);
+    expect(getOwnedSession(shadow.session.sessionId)?.protectedResultTools).toEqual({ 'data-plugin': ['query', 'export'] });
   });
 
   it('publishes one isolated worktree proof atomically and hydrates only that shadow cwd', async () => {

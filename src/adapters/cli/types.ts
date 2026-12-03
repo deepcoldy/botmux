@@ -173,7 +173,7 @@ export interface SkillDeliveryCapability {
 export interface McpGatewayInstallSpec {
   /** Stable CLI-global config file that receives the single `botmux` entry. */
   readonly configPath: string;
-  readonly format: 'codex-toml' | 'claude-json' | 'antigravity-json';
+  readonly format: 'codex-toml' | 'claude-json' | 'antigravity-json' | 'atomcode-json';
 }
 
 /** UTF-8 budget for a first prompt baked into launch argv.
@@ -230,6 +230,11 @@ export interface CliModelDetectionOptions {
    *  runs in this process's own environment switch to `env` only when this
    *  is set; adapters that already use `env` may ignore it. */
   isolatedEnv?: boolean;
+  /** Claude Code only: a settings snapshot already read by the catalog cache
+   *  layer for this probe generation. When provided, detectClaudeModels uses it
+   *  instead of re-reading settings.json, so the cache key identity and the
+   *  probed configuration are the same generation (rollback-safe caching). */
+  claudeSettingsSnapshot?: import('./claude-model-catalog.js').ClaudeSettingsSnapshot;
 }
 
 export interface CliAdapter {
