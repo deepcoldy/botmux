@@ -1086,7 +1086,8 @@ export function BotDefaultsPage() {
       setActiveTab('common');
     };
     const selectHash = () => {
-      if (hashQueryParam('provider') === 'dingtalk') {
+      const provider = hashQueryParam('provider');
+      if (provider === 'dingtalk') {
         setChoosingDingtalk(true);
         setSelectedDingtalkId(hashQueryParam('bot'));
         setSelectedWecomId(null);
@@ -1094,8 +1095,19 @@ export function BotDefaultsPage() {
         setQuery('');
         return;
       }
-      const id = hashQueryParam('provider') === 'wecom' ? hashQueryParam('bot') : null;
-      if (id) selectCreated(new CustomEvent(BOT_ONBOARDING_COMPLETED_EVENT,{detail:{platform:'wecom',connectionId:id}}));
+      if (provider === 'wecom') {
+        const id = hashQueryParam('bot');
+        if (id) selectCreated(new CustomEvent(BOT_ONBOARDING_COMPLETED_EVENT,{detail:{platform:'wecom',connectionId:id}}));
+        return;
+      }
+      // A plain Lark deep link (or the bare defaults hash) must release the
+      // DingTalk/WeCom selection; otherwise a hashchange back to ?bot=<lark>
+      // keeps rendering the previously selected provider card.
+      setChoosingDingtalk(false);
+      setSelectedDingtalkId(null);
+      setSelectedWecomId(null);
+      const larkBotId = hashQueryParam('bot');
+      if (larkBotId) setSelectedAppId(larkBotId);
     };
     if (typeof window === 'undefined') return;
     window.addEventListener?.(BOT_ONBOARDING_COMPLETED_EVENT, selectCreated);

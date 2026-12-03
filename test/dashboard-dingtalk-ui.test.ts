@@ -269,6 +269,25 @@ describe('DingTalk overview and page integration', () => {
     expect(page.root.findAllByType(BotDefaultsCard)).toHaveLength(1);
   });
 
+  it('clears the DingTalk card when a hashchange navigates back to a Lark bot deep link', async () => {
+    stubFetch(0);
+    window.location.hash = `#/bot-defaults?provider=dingtalk&bot=${row.id}`;
+    publishProviderRosters({ lark: 1, wecom: 0, dingtalk: 1 });
+    dingtalkStore.setAccess(true, 1);
+    const page = await mount(React.createElement(BotDefaultsPage));
+    expect(page.root.findAllByType(DingtalkBotDefaultsCard)).toHaveLength(1);
+    expect(page.root.findAllByType(BotDefaultsCard)).toHaveLength(0);
+    // Browser back/forward or an external deep link fires hashchange to a plain Lark hash.
+    await act(async () => {
+      window.location.hash = '#/bot-defaults?bot=cli_lark';
+      window.dispatchEvent(new Event('hashchange'));
+      await Promise.resolve();
+    });
+    expect(page.root.findAllByType(DingtalkBotDefaultsCard)).toHaveLength(0);
+    expect(page.root.findAllByType(BotDefaultsCard)).toHaveLength(1);
+    expect(page.root.findAllByType(BotRosterRow).find(item => item.props.id === 'cli_lark')?.props.selected).toBe(true);
+  });
+
   it('preserves a registry warning and known roster rather than showing an empty deployment', async () => {
     stubFetch(1, true);
     publishProviderRosters({ lark: 0, wecom: 0, dingtalk: 1 });
