@@ -34,11 +34,9 @@ import { config, isWildcardBindHost } from './config.js';
 import { createCompanionApi, loadCompanionSecret, type CompanionRuntime } from './dashboard/companion-api.js';
 import { handleOncallServiceSecret } from './dashboard/oncall-service-secret.js';
 import {
-  deleteTeamRoleFile,
-  readTeamRoleInjectMode,
-  resolveTeamRoleFile,
-  writeTeamRoleFile,
-  writeTeamRoleInjectMode,
+  readTeamRoleForDisplay,
+  withTeamRoleLock,
+  updateTeamRole,
 } from './core/role-resolver.js';
 import { readBotsJsonOrEmpty, readConfiguredBotCount } from './setup/bots-store.js';
 import { resolveBotsConfigFile } from './core/config-dir.js';
@@ -130,7 +128,7 @@ import {
   type WorkflowDaemonIpcTarget,
 } from './workflows/v3/daemon-ipc-auth.js';
 import { handleDashboardTriggerApi, rejectActorOnDeniedTrigger } from './dashboard/trigger-api.js';
-import { BOT_PROXY_ROUTES, handleDaemonProxyRoute, type DaemonProxyDeps } from './dashboard/daemon-proxy-routes.js';
+import { BOT_PROXY_ROUTES, handleDaemonProxyRoute, handleOncallImprovementProxy, type DaemonProxyDeps } from './dashboard/daemon-proxy-routes.js';
 import { handleSessionEnvRoute } from './dashboard/session-env-api.js';
 import { handleNativeSlashCommandsProxy } from './dashboard/native-slash-commands-proxy.js';
 import { handleConnectorApi } from './dashboard/connector-api.js';
@@ -4461,14 +4459,12 @@ const companionApi = (() => {
     operations: {
       readRole: () => {
         requireBoundBot();
-        return { role: resolveTeamRoleFile(appId) ?? '', injectMode: readTeamRoleInjectMode(appId), revision: null };
+        return { ...withTeamRoleLock(appId, () => readTeamRoleForDisplay(appId)), revision: null };
       },
       writeRole: ({ role, injectMode }) => {
         requireBoundBot();
-        if (role.trim()) writeTeamRoleFile(appId, role);
-        else deleteTeamRoleFile(appId);
-        writeTeamRoleInjectMode(appId, injectMode);
-        return { role: resolveTeamRoleFile(appId) ?? '', injectMode: readTeamRoleInjectMode(appId), revision: null };
+        const applied = updateTeamRole(appId, { role, injectMode })!;
+        return { role: applied.role, injectMode: applied.injectMode, revision: null };
       },
       readRuntime,
       writeRuntime: async (runtime) => {
@@ -8730,6 +8726,7 @@ const server = createServer(async (req, res) => {
       jsonRes,
     })) return;
 
+    if (await handleOncallImprovementProxy(req, res, url, daemonProxyDeps, requestIdentity, controlCsrfTokens)) return;
     if (await handleDaemonProxyRoute(BOT_PROXY_ROUTES, req, res, url, daemonProxyDeps)) return;
 
     // GET  /api/bots/:appId/slash-commands — native Lark slash-command catalog.

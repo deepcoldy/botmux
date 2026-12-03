@@ -1,3 +1,5 @@
+import { ONCALL_IMPROVEMENT_ACTION, ONCALL_IMPROVEMENT_PAIR_ACTION } from './oncall-improvement-card.js';
+import { getOncallImprovementRuntime } from '../../services/oncall-improvement/runtime.js';
 import { recentRepoChoices } from '../../core/recent-repo-choices.js';
 import { answerDispatchTaskConsent, TASK_CONSENT_ACTION } from './dispatch-task-consent.js';
 import { readDispatchReportBindingSecret } from '../../core/dispatch-report-binding.js';
@@ -1765,6 +1767,28 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
   // Use the receiving bot's allowedUsers — the operator open_id in card actions
   // is scoped to the app that received the callback.
   const operatorOpenId = data?.operator?.open_id;
+  if (value?.action === ONCALL_IMPROVEMENT_ACTION || value?.action === ONCALL_IMPROVEMENT_PAIR_ACTION) {
+    const runtime = larkAppId ? getOncallImprovementRuntime(larkAppId) : undefined;
+    const english = larkAppId && localeForBot(larkAppId) === 'en';
+    const refused = { toast: { type: 'warning', content: english ? 'Owner required or card expired' : '仅主人可操作，或卡片已失效' } };
+    if (!runtime || !operatorOpenId || !cardMessageId || typeof value.nonce !== 'string') return refused;
+    if (value.action === ONCALL_IMPROVEMENT_PAIR_ACTION) {
+      if (!runtime.confirmDashboardPair(operatorOpenId, cardMessageId, value.nonce)) return refused;
+      return { toast: { type: 'success', content: english ? 'Dashboard verified' : 'Dashboard 已验证' } };
+    }
+    if (typeof value.proposalId !== 'string' || typeof value.version !== 'string'
+      || (value.decision !== 'approve' && value.decision !== 'reject')) return refused;
+    const result = runtime.decide({ id: value.proposalId, version: value.version, owner: operatorOpenId,
+      decision: value.decision, card: { nonce: value.nonce, messageId: cardMessageId } });
+    if (result === 'invalid_proposal' || result === 'superseded') return refused;
+    return {
+      toast: { type: 'info', content: english ? 'Decision recorded' : '已记录操作' },
+      afterAck: async () => {
+        if (result === 'approved') runtime.processApplies();
+        await runtime.refreshCard(value.proposalId);
+      },
+    };
+  }
   if (value?.action === 'preview_card_action') {
     const ds = getSessionByActionValue(activeSessions, undefined, larkAppId, value.session_id, value.action);
     if (!ds || !larkAppId || !operatorOpenId || !cardMessageId || typeof value.card_key !== 'string'
