@@ -586,7 +586,15 @@ it('converges on non-memory rejected admission returning true (remote retirement
 });
 
 it('skips worker-exit convergence while awaiting marginal admission and tracks the actual spawned worker generation', async () => {
-  vi.stubEnv('BOTMUX_TIME_SCALE', '0.15');
+  // Phase 1 makes a synchronous intermediate assertion (turn A is still
+  // awaiting marginal admission when sibling B's gen-1 worker exits). At the
+  // file-wide 0.15x scale the retry delay is ~300ms and can elapse during the
+  // two HTTP round-trips under load: A's recheck then routes into B's live
+  // worker, clears awaitingWorkerAdmission and rebinds its generation to 1, so
+  // the line-612 assertion races (reproduced red repeatedly on both Vitest and
+  // Bun). Widen this test's window so phase 1 is deterministic; phase 2 waits
+  // for the delayed re-entry spawn with a matching budget.
+  vi.stubEnv('BOTMUX_TIME_SCALE', '8');
   const { post, poll } = await startFixture();
   const child1 = fakeWorker();
   const child2 = fakeWorker();
@@ -612,7 +620,7 @@ it('skips worker-exit convergence while awaiting marginal admission and tracks t
   expect(asyncTriggerStore.lookup(sessionId, triggerA)?.result.status).toBe('pending');
 
   // A's marginal re-entry now spawns gen 2 and must re-bind its generation stamp to 2.
-  await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(2), { timeout: 3500 });
+  await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(2), { timeout: 20_000 });
   expect(ds.workerGeneration).toBe(2);
   expect(ds.idempotentAsyncTurns?.get(triggerA)?.workerGeneration).toBe(2);
   ds.worker = null;
