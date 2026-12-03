@@ -21,17 +21,35 @@ import { closeSync, constants, existsSync, fstatSync, openSync, statSync, watch,
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { scanJsonlBackwardFd, scanJsonlFromFd, scanJsonlFromOffset } from './jsonl-cursor.js';
-import { antigravityRuntimeSignature, readLatestAntigravityRuntime } from './antigravity-usage.js';
+import { antigravityRuntimeSignature, readLatestAntigravityRuntimeObservation } from './antigravity-usage.js';
 import {
   antigravityFullSiblingPath,
   mapAntigravityCompactOffsetToFull,
+  recordTimestampMs,
   resolveAntigravityTranscriptPath,
+  unwrapAntigravityUserInput,
 } from './antigravity-transcript.js';
 import { boundSubjectForTransport, subjectFromInputObject } from './cot-subject.js';
 
 export const COT_TOOL_ARGS_MAX_CHARS = 600;
 export const COT_TOOL_RESULT_MAX_CHARS = 800;
 const POLL_INTERVAL_MS = 1_000;
+
+/** The native user turn an entry batch belongs to. In adopt mode a person can
+ *  type in the pane while a Lark turn runs, so the worker must not attribute
+ *  CoT entries by "current turn" alone: it matches this input against its
+ *  pending Lark fingerprints and drops batches owned by a local/unknown turn. */
+export interface AntigravityCotTurnInput {
+  /** Submitted payload with agy's USER_REQUEST envelope removed. */
+  text: string;
+  /** Transcript timestamp of the boundary USER_INPUT record. */
+  timestampMs: number;
+}
+
+export type AntigravityCotEntriesHandler = (
+  entries: readonly AntigravityCotEntry[],
+  turnInput: AntigravityCotTurnInput | undefined,
+) => void;
 
 export type AntigravityCotEntry =
   | { kind: 'thinking'; text: string }
@@ -45,13 +63,55 @@ export type AntigravityCotEntry =
   }
   | { kind: 'tool_result'; id: string; result: string };
 
+type PendingAntigravityTools = Array<{ id: string; name: string }>;
+
+interface IdAllocation {
+  used: Set<string>;
+  nextSuffix: Map<string, number>;
+}
+
+/** Ids already used by calls in this native turn. Keeping this state separately
+ * from the FIFO is necessary: a completed call leaves pendingTools, but its id
+ * remains on the reply card and must not be reused by a later record.
+ *
+ * Non-conflicting ids retain their legacy form across an in-place upgrade. On a
+ * collision, deterministic suffixes disambiguate both mixed raw types (42 vs
+ * "42") and repeated fallback step/index pairs. restorePendingTools replays the
+ * same records in order and therefore reproduces the same allocation; no JSONL
+ * byte offsets or compact/full layout leak into the pairing key. */
+const idAllocations = new WeakMap<PendingAntigravityTools, IdAllocation>();
+
+function toolCallId(rawId: unknown, stepIndex: unknown, index: number, pendingTools: PendingAntigravityTools): string {
+  let allocation = idAllocations.get(pendingTools);
+  if (!allocation) {
+    allocation = { used: new Set(), nextSuffix: new Map() };
+    idAllocations.set(pendingTools, allocation);
+  }
+  const base = (typeof rawId === 'string' || typeof rawId === 'number') && rawId !== ''
+    ? String(rawId)
+    : `call_${stepIndex ?? 'step'}_${index}`;
+  if (!allocation.used.has(base)) {
+    allocation.used.add(base);
+    return base;
+  }
+  let suffix = allocation.nextSuffix.get(base) ?? 0;
+  let id: string;
+  do {
+    suffix += 1;
+    id = `${base}__botmux_${suffix}`;
+  } while (allocation.used.has(id));
+  allocation.nextSuffix.set(base, suffix);
+  allocation.used.add(id);
+  return id;
+}
+
 function truncateForCot(s: string, max: number): string {
   return s.length > max ? `${s.slice(0, max)}…` : s;
 }
 
 export function extractAntigravityCotEntriesFromRecord(
   d: any,
-  pendingTools: Array<{ id: string; name: string }>,
+  pendingTools: PendingAntigravityTools,
 ): AntigravityCotEntry[] {
   if (!d || typeof d !== 'object') return [];
   const entries: AntigravityCotEntry[] = [];
@@ -59,6 +119,7 @@ export function extractAntigravityCotEntriesFromRecord(
   // User input lines never enter the thinking process; reset any pending tools
   if (d.type === 'USER_INPUT' || d.source === 'USER_EXPLICIT') {
     pendingTools.length = 0;
+    idAllocations.delete(pendingTools);
     return entries;
   }
 
@@ -84,7 +145,7 @@ export function extractAntigravityCotEntriesFromRecord(
       d.tool_calls.forEach((tc: any, idx: number) => {
         if (!tc || typeof tc !== 'object') return;
         const toolName = typeof tc.name === 'string' && tc.name ? tc.name : 'tool';
-        const id = tc.id || `call_${d.step_index ?? 'step'}_${idx}`;
+        const id = toolCallId(tc.id, d.step_index, idx, pendingTools);
         pendingTools.push({ id, name: toolName });
         let argsStr = '';
         if (typeof tc.args === 'string') {
@@ -140,10 +201,19 @@ interface ReaderState {
   upgradeAttemptKey?: string;
   timer: NodeJS.Timeout;
   watcher: FSWatcher | null;
-  pendingTools: Array<{ id: string; name: string }>;
-  onEntries: (entries: readonly AntigravityCotEntry[]) => void;
-  onRuntime?: (runtime: { model: string }) => void;
+  pendingTools: PendingAntigravityTools;
+  /** Boundary of the native user turn the currently scanned records belong
+   *  to. Undefined only for lines predating the first USER_INPUT the reader
+   *  has observed. */
+  turnInput?: AntigravityCotTurnInput;
+  onEntries: AntigravityCotEntriesHandler;
+  onRuntime?: (runtime: { model: string }, info?: { seeded?: boolean }) => void;
   runtimeSignature?: string;
+  /** Latest gen_metadata row observed by this reader. A DB/WAL write without a
+   * newer row is not evidence that the historical model became live. */
+  runtimeLatestRowIdx?: number;
+  /** Baseline readers wait for a newer metadata row before clearing seeded. */
+  runtimeAwaitingLiveEvidence: boolean;
 }
 
 const readers = new Map<string, ReaderState>();
@@ -208,9 +278,18 @@ function readNewTranscriptLines(state: ReaderState): void {
       const opts = { conversationsDir: join(dirname(state.brainDir), 'conversations') };
       const signature = antigravityRuntimeSignature(state.cliSessionId, opts);
       if (!signature || signature !== state.runtimeSignature) {
-        const runtime = readLatestAntigravityRuntime(state.cliSessionId, opts);
+        const runtime = readLatestAntigravityRuntimeObservation(state.cliSessionId, opts);
         if (runtime.model) {
-          state.onRuntime({ model: runtime.model });
+          const hasNewEvidence = runtime.latestRowIdx !== undefined
+            && state.runtimeLatestRowIdx !== undefined
+            && runtime.latestRowIdx > state.runtimeLatestRowIdx;
+          const seeded = state.runtimeAwaitingLiveEvidence && !hasNewEvidence;
+          // Keep the pre-seed callback shape for live observations; only the
+          // historical baseline carries the optional marker.
+          if (seeded) state.onRuntime({ model: runtime.model }, { seeded: true });
+          else state.onRuntime({ model: runtime.model });
+          if (!seeded) state.runtimeAwaitingLiveEvidence = false;
+          if (runtime.latestRowIdx !== undefined) state.runtimeLatestRowIdx = runtime.latestRowIdx;
           // Failed/unknown reads and failed delivery stay retryable without a
           // file change. Unchanged successful snapshots need no SQLite open.
           state.runtimeSignature = signature;
@@ -229,9 +308,20 @@ function readNewTranscriptLines(state: ReaderState): void {
         if (!trimmed) return;
         try {
           const record = JSON.parse(trimmed);
+          // Track the same explicit-submit boundary the reply drainer uses:
+          // only agy's own USER_EXPLICIT submits start a native turn. Every
+          // following entry batch is tagged with this turn's submitted input
+          // so the worker can keep local-terminal turns off Lark cards.
+          if (record?.type === 'USER_INPUT'
+            && (record.source === undefined || record.source === 'USER_EXPLICIT')) {
+            const text = unwrapAntigravityUserInput(
+              typeof record.content === 'string' ? record.content : '',
+            );
+            state.turnInput = { text, timestampMs: recordTimestampMs(record) };
+          }
           const entries = extractAntigravityCotEntriesFromRecord(record, state.pendingTools);
           if (entries.length > 0) {
-            state.onEntries(entries);
+            state.onEntries(entries, state.turnInput ? { ...state.turnInput } : undefined);
           }
         } catch {
           // Half-written or malformed JSON line; skip
@@ -255,13 +345,13 @@ export interface StartAntigravityCotOptions {
   mode?: 'baseline-existing' | 'fresh';
   pollIntervalMs?: number;
   /** Observed native model, independent of the thinking-display switch. */
-  onRuntime?: (runtime: { model: string }) => void;
+  onRuntime?: (runtime: { model: string }, info?: { seeded?: boolean }) => void;
 }
 
 /** Pending tools reset at USER_INPUT. Locate that boundary backwards, then
  * replay only the latest turn's correlation state, not the whole conversation.
  * Use one regular-file fd for both passes and retain an incomplete EOF line. */
-function restorePendingTools(path: string, endOffset: number, pendingTools: Array<{ id: string; name: string }>): number {
+function restorePendingTools(path: string, endOffset: number, pendingTools: PendingAntigravityTools): number {
   let fd: number | undefined;
   try {
     fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
@@ -300,7 +390,7 @@ function restorePendingTools(path: string, endOffset: number, pendingTools: Arra
  */
 export function startAntigravityCot(
   cliSessionId: string,
-  onEntries: (entries: readonly AntigravityCotEntry[]) => void,
+  onEntries: AntigravityCotEntriesHandler,
   opts?: StartAntigravityCotOptions,
 ): boolean {
   if (!cliSessionId || !/^[a-zA-Z0-9._-]+$/.test(cliSessionId)) return false;
@@ -322,7 +412,7 @@ export function startAntigravityCot(
 
   // Restore correlation for a tool that started before this reader attached,
   // without replaying any old thinking or tool-call display entries.
-  const pendingTools: Array<{ id: string; name: string }> = [];
+  const pendingTools: PendingAntigravityTools = [];
   if (initialOffset > 0 && transcriptPath) {
     initialOffset = restorePendingTools(transcriptPath, initialOffset, pendingTools);
   }
@@ -345,6 +435,7 @@ export function startAntigravityCot(
     pendingTools,
     onEntries,
     onRuntime: opts?.onRuntime,
+    runtimeAwaitingLiveEvidence: opts?.mode !== 'fresh',
   };
 
   readers.set(cliSessionId, state);

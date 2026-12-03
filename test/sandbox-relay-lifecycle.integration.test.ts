@@ -20,7 +20,7 @@
  * sandbox mechanism is gated on a runtime probe of the exact primitive the
  * worker will use.
  */
-import { describe, it, expect, vi } from 'vitest';
+import { afterAll, beforeAll, describe, it, expect, vi } from 'vitest';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
@@ -28,9 +28,11 @@ import {
   existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { rmSandboxScratch } from './helpers/rm-sandbox-scratch.js';
 import { scratchMountRuntimeAvailable } from './helpers/scratch-mount-probe.js';
-import { nodeTsRunnerPrefix, spawnNodeTsScript, spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
+import { isBunRuntime, nodeTsRunnerPrefix, resolveNodeExecutable, spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
+import { useWorkerTestModulesCleanup, workerTestModules } from './helpers/worker-test-modules.js';
 import {
   attachSandboxOutbox,
   mountsAtOrUnder,
@@ -46,10 +48,85 @@ import { RELAY_ORIGIN_CAPABILITY_BASENAME } from '../src/core/managed-origin-cap
 import { recordedSandboxTreeFlavour } from '../src/adapters/backend/sandbox-tree-teardown.js';
 import { readJsonLines } from './helpers/read-json-lines.js';
 import { onTestProcessExit } from './helpers/exit-cleanup.js';
+import {
+  killPrivateTmuxServer,
+  registerSandboxScriptForCleanup,
+  registerTmuxServer,
+} from '../scripts/test-process-reaper.mjs';
 
 type SandboxFlavour = 'off' | 'credential-only' | 'oncall' | 'scratch';
 type Backend = 'tmux' | 'pty';
 type Detach = 'restore' | 'transfer';
+
+// Precompile src/ once so ~80 worker starts and host-relayed `botmux send`
+// re-execs skip cold `node --import tsx` transforms on both Vitest and Bun.
+let workerModules: ReturnType<typeof workerTestModules> | undefined;
+let nodeExecutable: string | undefined;
+useWorkerTestModulesCleanup();
+beforeAll(() => {
+  workerModules = workerTestModules();
+  nodeExecutable = resolveNodeExecutable();
+}, 60_000);
+
+// Batch concurrent non-scratch tests into pairs behind an afterAll hook barrier
+// so bare `bun test` (default --max-concurrency=20) never starts later batches'
+// per-test timeouts while earlier batches are running — zero semaphore queueing.
+// Scratch tests mount a host full-root overlayfs under /tmp that Linux bwrap
+// cannot recursively remount from a sibling lab, so scratch suites run
+// sequentially (batchSize = 1) with the same afterAll barrier.
+type BatchedEachFn<T> = T extends readonly unknown[] ? (...args: T) => unknown : (arg: T) => unknown;
+interface BatchedIt {
+  (name: string, fn: () => unknown, timeout?: number): void;
+  each<const T>(rows: readonly T[]): (name: string, fn: BatchedEachFn<T>, timeout?: number) => void;
+  skipIf(condition: boolean): {
+    (name: string, fn: () => unknown, timeout?: number): void;
+    each<const T>(rows: readonly T[]): (name: string, fn: BatchedEachFn<T>, timeout?: number) => void;
+  };
+}
+function describeBatched(title: string, batchSize: number, body: (test: BatchedIt) => void): void {
+  const queue: Array<() => void> = [];
+  const concurrent = batchSize > 1;
+  const makeEach = (skip: boolean) => <const T>(rows: readonly T[]) =>
+    (name: string, fn: BatchedEachFn<T>, timeout?: number) => {
+      for (const row of rows) {
+        queue.push(() => {
+          const base = skip ? it.skipIf(true) : it;
+          const target = concurrent ? base.concurrent : base;
+          target.each([row] as readonly T[])(name, fn as (...args: any[]) => unknown, timeout);
+        });
+      }
+    };
+  const batchedIt: BatchedIt = Object.assign(
+    (name: string, fn: () => unknown, timeout?: number) => {
+      queue.push(() => {
+        if (concurrent) it.concurrent(name, fn as () => Promise<void> | void, timeout);
+        else it(name, fn as () => Promise<void> | void, timeout);
+      });
+    },
+    {
+      each: makeEach(false),
+      skipIf: (condition: boolean) => Object.assign(
+        (name: string, fn: () => unknown, timeout?: number) => {
+          queue.push(() => {
+            if (concurrent) it.skipIf(condition).concurrent(name, fn as () => Promise<void> | void, timeout);
+            else it.skipIf(condition)(name, fn as () => Promise<void> | void, timeout);
+          });
+        },
+        { each: makeEach(condition) },
+      ),
+    },
+  );
+  body(batchedIt);
+  describe(title, () => {
+    for (let i = 0; i < queue.length; i += batchSize) {
+      const slice = queue.slice(i, i + batchSize);
+      describe(`batch ${Math.floor(i / batchSize) + 1}`, () => {
+        afterAll(() => {});
+        for (const register of slice) register();
+      });
+    }
+  });
+}
 
 const isRoot = process.getuid?.() === 0;
 let realTmux: string | undefined;
@@ -76,6 +153,8 @@ function runtimeAvailable(flavour: SandboxFlavour): boolean {
 }
 
 interface RelayResponse { code?: number; stdout?: string; stderr?: string }
+/** Present in the fake CLI's own directory: it fails at startup (see createLab). */
+const DIE_ON_START_BASENAME = 'die-on-start';
 interface Report { event: string; relay?: string | null; id?: string; error?: string }
 
 /** One hermetic session on a private tmux server, driven by real workers. */
@@ -83,6 +162,10 @@ function createLab(opts: { flavour: SandboxFlavour; backend: Backend }) {
   const sessionId = randomUUID();
   // Short path: tmux socket paths are length-limited.
   const dir = mkdtempSync('/tmp/sbx-life-');
+  // Strict launch drops TMUX_TMPDIR. A unique simulated -L label prevents its
+  // census from borrowing the host's botmux listener; the shim still routes
+  // every real tmux operation to this lab's private -S socket.
+  const socketName = `sbx-life-${sessionId.slice(0, 8)}`;
   const socket = join(dir, 'socket');
   const botmuxHome = join(dir, '.botmux');
   const dataDir = join(botmuxHome, 'data');
@@ -123,6 +206,10 @@ function createLab(opts: { flavour: SandboxFlavour; backend: Backend }) {
 const fs = require('node:fs');
 const path = require('node:path');
 if (process.argv.includes('--version')) { console.log('2.1.0 (Claude Code)'); process.exit(0); }
+if (fs.existsSync(path.join(__dirname, ${JSON.stringify(DIE_ON_START_BASENAME)}))) {
+  console.error('fake-cli: injected startup failure');
+  process.exit(3);
+}
 const relay = process.env.BOTMUX_SEND_RELAY || null;
 const reportFile = path.join(relay || __dirname, 'fake-cli-report.jsonl');
 const report = (entry) => { try { fs.appendFileSync(reportFile, JSON.stringify(entry) + '\\n'); } catch {} };
@@ -153,6 +240,7 @@ process.stdin.on('data', (chunk) => {
 console.log('Ready >');
 setInterval(() => {}, 1 << 30);
 `, { mode: 0o755 });
+  registerSandboxScriptForCleanup(script);
   const reportFile = (): string => join(flavour === 'off' ? workDir : outbox, 'fake-cli-report.jsonl');
   const bin = join(dir, 'bin');
   mkdirSync(bin);
@@ -174,8 +262,60 @@ setInterval(() => {}, 1 << 30);
   // exited unexpectedly`. Scoped to the pane so unrelated kills/probes
   // (diagnostic sessions, backend selection) neither arm nor count.
   const exitingServerFlag = join(dir, 'exiting-server-on-post-kill-probe');
+  // `failPipePane` creates THIS session first, then rejects its subscription,
+  // exercising a spawn failure after the pane exists.
+  const failPipePaneFlag = join(dir, 'fail-pipe-pane');
+  // `cliDiesBeforePipePane` makes the fake CLI print one line and exit 3 the
+  // moment it starts. The shim splits the creating queue and holds only its
+  // pipe-pane suffix until tmux reports the pane dead, preserving the #3470
+  // diagnostic shape without delaying (and timing out) new-session itself.
+  const holdPipePaneFlag = join(dir, 'hold-pipe-pane-until-dead');
   const paneMarker = isolationPaneMarkerPath(dataDir, sessionId);
+  const interruptPipePane = join(dir, 'interrupt-pipe-pane.cjs');
+  writeFileSync(interruptPipePane, `
+const { spawnSync } = require('node:child_process');
+const [mode, real, socketPath, pane, ...args] = process.argv.slice(2);
+const create = args.indexOf('new-session');
+const boundary = args.lastIndexOf(';');
+const queued = create >= 0 && boundary > create && args.slice(boundary + 1)
+  .some(arg => arg === 'pipe-pane' || arg.startsWith('pipe-pane '));
+const run = argv => {
+  const result = spawnSync(real, ['-S', socketPath, ...argv], { stdio: 'inherit' });
+  if (result.error) console.error(String(result.error));
+  return result.error ? 1 : (result.status ?? 1);
+};
+if (mode === 'fail' && !queued) {
+  console.error('pipe-pane refused by test');
+  process.exit(1);
+}
+// Execute new-session and remain-on-exit first. Their printed identity must
+// reach the caller exactly as it does when a real queued subscription fails.
+if (queued) {
+  const status = run(args.slice(0, boundary));
+  if (status !== 0) process.exit(status);
+}
+if (mode === 'hold') {
+  for (let i = 0; i < 400; i++) {
+    const reply = spawnSync(real, [
+      '-S', socketPath, 'display-message', '-p', '-t', pane, '#{pane_dead}',
+    ], { encoding: 'utf8' });
+    if (reply.stdout.trim() === '1') break;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+  }
+}
+if (mode === 'fail') {
+  console.error('pipe-pane refused by test');
+  process.exit(1);
+}
+process.exit(run(queued ? args.slice(boundary + 1) : args));
+`, { mode: 0o700 });
   writeFileSync(join(bin, 'tmux'), `#!/bin/sh
+# A strict worker pins its server with a leading explicit
+# \`-S <root>/tmux-<uid>/<label>\` (tmuxSocketArgs with a socket root). tmux
+# honours the LAST -S, which would beat this lab's own -S below and send the
+# call to a server that does not exist here; drop it so every call still lands
+# on the lab's private server, exactly like a -L or default-server call.
+if [ "$1" = -S ]; then shift 2; fi
 if [ -e '${failNewSessionFlag}' ]; then
   creating=0; ours=0
   for arg in "$@"; do
@@ -214,6 +354,18 @@ if [ -e '${exitingServerFlag}' ]; then
     done
   fi
 fi
+if [ -e '${failPipePaneFlag}' ] || [ -e '${holdPipePaneFlag}' ]; then
+  mode=fail
+  [ -e '${holdPipePaneFlag}' ] && mode=hold
+  piping=0; ours=0
+  for arg in "$@"; do
+    case "$arg" in *pipe-pane*) piping=1 ;; esac
+    case "$arg" in *'${paneTarget}'*) ours=1 ;; esac
+  done
+  if [ $piping = 1 ] && [ $ours = 1 ]; then
+    exec node '${interruptPipePane}' "$mode" '${realTmux}' '${socket}' '${paneTarget}' "$@"
+  fi
+fi
 if [ -e '${corruptProofFlag}' ]; then
   for arg in "$@"; do
     if [ "$arg" = pipe-pane ]; then printf 'garbled-by-test' > '${paneMarker}'; fi
@@ -229,6 +381,7 @@ exec '${realTmux}' -S '${socket}' "$@"
     ...process.env,
     PATH: `${bin}:${process.env.PATH}`,
     HOME: dir,
+    TMUX_TMPDIR: dir,
     // Pane launch goes through the user's shell; pin a plain one so the test
     // does not depend on the runner's login shell (nologin for service
     // accounts) or its rcfiles.
@@ -238,6 +391,9 @@ exec '${realTmux}' -S '${socket}' "$@"
     BOTMUX_NO_CLAIM: '1',
   };
   for (const key of Object.keys(env)) if (key.startsWith('BOTMUX_') && key !== 'BOTMUX_NO_CLAIM') delete env[key];
+  // Strict spawn filters TMUX_TMPDIR again; give the host-side socket census
+  // a private label too. The shim still routes every tmux command to `socket`.
+  env.BOTMUX_TMUX_SOCKET = `sbx-life-${sessionId}`;
   delete env.TMUX;
   delete env.TMUX_PANE;
   const init = (bootId: string) => ({
@@ -251,9 +407,15 @@ exec '${realTmux}' -S '${socket}' "$@"
     ...(flavour === 'scratch' ? { sandbox: 'scratch', scratchStorage } : {}),
   });
   const workers = new Set<ChildProcess>();
-  const tmuxCommand = (args: string[]) => spawnSync(realTmux!, ['-S', socket, ...args], { encoding: 'utf8' });
+  const tmuxCommand = (args: string[]) => {
+    const result = spawnSync(realTmux!, ['-S', socket, ...args], { encoding: 'utf8' });
+    // The lab deliberately uses the real binary for its private socket; record
+    // the same durable identity the fence shim would capture on PATH.
+    registerTmuxServer(realTmux!, socket);
+    return result;
+  };
   const lab = {
-    sessionId, dataDir, sessionRoot, outbox, capabilityLeaf, script,
+    sessionId, dataDir, sessionRoot, outbox, capabilityLeaf, script, socket,
     reports: (): Report[] => readJsonLines<Report>(reportFile()),
     starts: (): Report[] => lab.reports().filter(entry => entry.event === 'start'),
     paneAlive: (): boolean => tmuxCommand(['has-session', '-t', paneTarget]).status === 0,
@@ -264,7 +426,12 @@ exec '${realTmux}' -S '${socket}' "$@"
       try { process.kill(pid, 0); return true; } catch { return false; }
     },
     failNewSession: (): void => writeFileSync(failNewSessionFlag, ''),
+    failPipePane: (): void => writeFileSync(failPipePaneFlag, ''),
     corruptProofOnPipePane: (): void => writeFileSync(corruptProofFlag, ''),
+    cliDiesBeforePipePane: (): void => {
+      writeFileSync(join(workDir, DIE_ON_START_BASENAME), '');
+      writeFileSync(holdPipePaneFlag, '');
+    },
     exitingServerOnPostKillProbes: (ordinals: number[]): void => {
       if (ordinals.length) writeFileSync(exitingServerFlag, ordinals.join(' '));
     },
@@ -279,15 +446,32 @@ exec '${realTmux}' -S '${socket}' "$@"
     killPane: (): boolean => tmuxCommand(['kill-session', '-t', `=${paneTarget}`]).status === 0,
     /** The daemon's worker-less close (killWorker with no live worker), run
      *  out of process against this lab's data dir and tmux. */
-    closeWithoutWorker(): string {
-      const result = spawnSyncTsEvalWithRepoImports(`
-        import { killWorker } from './src/core/worker-pool.js';
+    async closeWithoutWorker(): Promise<string> {
+      const modules = workerModules ??= workerTestModules();
+      const workerPoolUrl = !isBunRuntime() && modules.compiled
+        ? pathToFileURL(modules.path('core/worker-pool.ts')).href
+        : './src/core/worker-pool.js';
+      const snippet = `
+        import { killWorker } from ${JSON.stringify(workerPoolUrl)};
         killWorker({
           larkAppId: 'app_probe', chatId: 'oc_probechat', chatType: 'group', scope: 'thread', worker: null,
           session: { sessionId: ${JSON.stringify(sessionId)}, backendType: 'tmux', rootMessageId: 'om_probe' },
           initConfig: { backendType: 'tmux' },
         });
-      `, { env, encoding: 'utf8', timeout: 60_000 });
+      `;
+      const result = await new Promise<{ status: number | null; stdout: string; stderr: string }>((resolveClose, rejectClose) => {
+        const child = !isBunRuntime() && modules.compiled && nodeExecutable
+          ? spawn(nodeExecutable, ['--input-type=module', '-e', snippet], { env, stdio: ['ignore', 'pipe', 'pipe'] })
+          : spawnTsEvalWithRepoImports(snippet, { env, stdio: ['ignore', 'pipe', 'pipe'] });
+        let stdout = '';
+        let stderr = '';
+        const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* exited */ } }, 60_000);
+        timer.unref?.();
+        child.stdout?.on('data', chunk => { stdout += chunk; });
+        child.stderr?.on('data', chunk => { stderr += chunk; });
+        child.once('error', err => { clearTimeout(timer); rejectClose(err); });
+        child.once('close', status => { clearTimeout(timer); resolveClose({ status, stdout, stderr }); });
+      });
       expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
       return `${result.stdout}\n${result.stderr}`;
     },
@@ -326,17 +510,27 @@ exec '${realTmux}' -S '${socket}' "$@"
     },
     start(
       bootId: string,
-      startOpts: { env?: NodeJS.ProcessEnv; crashHook?: boolean; flavour?: SandboxFlavour; envPolicy?: { mode: 'strict' } } = {},
+      startOpts: {
+        env?: NodeJS.ProcessEnv;
+        crashHook?: boolean;
+        flavour?: SandboxFlavour;
+        envPolicy?: { mode: 'strict' };
+        adoptTarget?: string;
+      } = {},
     ): { worker: ChildProcess; logs: () => string; errors: () => string[] } {
       if (startOpts.flavour) applyFlavour(startOpts.flavour);
       const workerEnv = { ...env, ...startOpts.env };
       const stdio: ['ignore', 'pipe', 'pipe', 'ipc'] = ['ignore', 'pipe', 'pipe', 'ipc'];
+      const modules = workerModules ??= workerTestModules();
       const worker = startOpts.crashHook
         ? (() => {
+            if (modules.compiled && nodeExecutable) {
+              return spawn(nodeExecutable, ['--require', crashHook, modules.path('worker.ts')], { env: workerEnv, stdio });
+            }
             const { command, prefixArgs } = nodeTsRunnerPrefix();
             return spawn(command, ['--require', crashHook, ...prefixArgs, 'src/worker.ts'], { env: workerEnv, stdio });
           })()
-        : spawnNodeTsScript('src/worker.ts', [], { env: workerEnv, stdio });
+        : modules.spawn(modules.path('worker.ts'), [], { env: workerEnv, stdio });
       workers.add(worker);
       let logs = '';
       const errors: string[] = [];
@@ -345,7 +539,11 @@ exec '${realTmux}' -S '${socket}' "$@"
       worker.on('message', (message: { type?: string; message?: string }) => {
         if (message?.type === 'error') errors.push(String(message.message));
       });
-      worker.send({ ...init(bootId), ...(startOpts.envPolicy ? { envPolicy: startOpts.envPolicy } : {}) });
+      worker.send({
+        ...init(bootId),
+        ...(startOpts.adoptTarget ? { adoptMode: true, adoptTmuxTarget: startOpts.adoptTarget } : {}),
+        ...(startOpts.envPolicy ? { envPolicy: startOpts.envPolicy } : {}),
+      });
       return { worker, logs: () => logs, errors: () => errors };
     },
     async stop(worker: ChildProcess, how: 'SIGTERM' | 'transfer' | 'close'): Promise<void> {
@@ -369,7 +567,7 @@ exec '${realTmux}' -S '${socket}' "$@"
    *  pane outlives a worker by design), the CLI, the scratch overlay, the dir. */
   const takeDown = (): void => {
     for (const worker of workers) { try { worker.kill('SIGKILL'); } catch { /* gone */ } }
-    try { execFileSync(realTmux!, ['-S', socket, 'kill-server'], { stdio: 'ignore' }); } catch { /* gone */ }
+    killPrivateTmuxServer(realTmux!, socket);
     for (const pid of lab.cliHostPids()) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
     // Never leave a host overlay / tmpfs slot behind a failed assertion.
     if (everScratch) teardownScratchSession(sessionId, dataDir);
@@ -384,6 +582,15 @@ exec '${realTmux}' -S '${socket}' "$@"
 }
 
 type Lab = ReturnType<typeof createLab>;
+
+async function withLab(
+  opts: { flavour: SandboxFlavour; backend: Backend },
+  body: (lab: Lab) => Promise<void>,
+): Promise<void> {
+  const lab = createLab(opts);
+  try { await body(lab); }
+  finally { await lab.dispose(); }
+}
 
 /** A request typed inside the pane is consumed by the host watcher, authorized
  *  against the CURRENT relay capability and re-executed outside the sandbox. */
@@ -403,11 +610,16 @@ async function expectPaneRelayServed(lab: Lab, logs: () => string): Promise<void
 
 async function workerExit(started: { worker: ChildProcess; logs: () => string }): Promise<void> {
   const { worker } = started;
-  if (worker.exitCode !== null || worker.signalCode !== null) return;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
+    const exited = worker.exitCode !== null || worker.signalCode !== null
+      ? Promise.resolve()
+      : once(worker, 'exit');
+    // Wait for IPC disconnect too so queued fatal `error` messages arrive
+    // before assertions inspect `started.errors()` even on fast compiled exits.
+    const ipcDrained = worker.connected ? once(worker, 'disconnect') : Promise.resolve();
     await Promise.race([
-      once(worker, 'exit'),
+      Promise.all([exited, ipcDrained]),
       new Promise((_, reject) => {
         timer = setTimeout(() => reject(new Error(`worker did not exit\n${started.logs()}`)), 60_000);
       }),
@@ -417,16 +629,17 @@ async function workerExit(started: { worker: ChildProcess; logs: () => string })
   }
 }
 
-const sandboxed: SandboxFlavour[] = ['oncall', 'scratch', 'credential-only'];
+// Group non-scratch flavours before scratch so shared labs pack concurrently
+// without repeatedly draining the queue for interleaved exclusive scratch labs.
+const sandboxed: SandboxFlavour[] = ['oncall', 'credential-only', 'scratch'];
 
-describe.each(sandboxed)('%s sandbox tree across a real worker lifecycle', (flavour) => {
+for (const flavour of sandboxed) {
+describeBatched(`${flavour} sandbox tree across a real worker lifecycle`, flavour === 'scratch' ? 1 : 2, it => {
   const runtime = runtimeAvailable(flavour);
 
   it.skipIf(!realTmux || !runtime).each(['restore', 'transfer'] as Detach[])(
     'tmux × %s: keeps the tree for the live pane, re-serves its relay, removes it on close',
-    async (detach) => {
-      const lab = createLab({ flavour, backend: 'tmux' });
-      try {
+    (detach) => withLab({ flavour, backend: 'tmux' }, async (lab) => {
         // 1. Fresh sandboxed spawn: the CLI sees the relay and the host serves it.
         const first = lab.start('boot-1');
         await vi.waitFor(() => expect(lab.starts().length, first.logs()).toBe(1), { timeout: 60_000 });
@@ -469,10 +682,7 @@ describe.each(sandboxed)('%s sandbox tree across a real worker lifecycle', (flav
         await vi.waitFor(() => expect(existsSync(lab.sessionRoot), second.logs()).toBe(false), { timeout: 20_000 });
         expect(lab.paneAlive()).toBe(false);
         if (flavour === 'scratch') expect(isMountpoint(merged!)).toBe(false);
-      } finally {
-        await lab.dispose();
-      }
-    },
+    }),
     240_000,
   );
 
@@ -480,9 +690,7 @@ describe.each(sandboxed)('%s sandbox tree across a real worker lifecycle', (flav
   // fails, nothing will ever run against that tree: the fatal exit must roll it
   // back (mountpoints, args file, scratch overlay) — the orphan sweep skips the
   // still-active session and would never reclaim it.
-  it.skipIf(!realTmux || !runtime)('tmux × fresh launch failing before the pane exists: rolls the tree back', async () => {
-    const lab = createLab({ flavour, backend: 'tmux' });
-    try {
+  it.skipIf(!realTmux || !runtime)('tmux × fresh launch failing before the pane exists: rolls the tree back', () => withLab({ flavour, backend: 'tmux' }, async (lab) => {
       lab.failNewSession();
       const first = lab.start('boot-1');
       await vi.waitFor(() => expect(first.logs()).toMatch(/Sandbox ON \(|in credential-only bwrap/), { timeout: 60_000 });
@@ -495,20 +703,17 @@ describe.each(sandboxed)('%s sandbox tree across a real worker lifecycle', (flav
         expect(isMountpoint(join(lab.sessionRoot, 'root'))).toBe(false);
         expect(existsSync(join('/var/tmp/botmux-scratch', lab.sessionId))).toBe(false);
       }
-    } finally {
-      await lab.dispose();
-    }
-  }, 120_000);
+  }), 120_000);
 
-  // tmux creates the detached pane first, then the FIFO / wake fd / pipe-pane.
-  // A failure after the pane exists must retire exactly that pane before the
-  // tree goes — and keep the tree when that cannot be proven.
-  it.skipIf(!realTmux || !runtime)('tmux × fresh launch failing after its pane exists: retires that pane, then rolls the tree back', async () => {
-    const lab = createLab({ flavour, backend: 'tmux' });
-    try {
-      const first = lab.start('boot-1', { env: { BOTMUX_TEST_FORCE_WAKE_OPEN_FAIL: '1' } });
+  // tmux prepares the FIFO/reader, then creates the pane and subscribes in one
+  // server queue. A subscription failure after the pane exists must retire
+  // exactly that pane before the tree goes — and keep the tree when that cannot
+  // be proven.
+  it.skipIf(!realTmux || !runtime)('tmux × fresh launch failing after its pane exists: retires that pane, then rolls the tree back', () => withLab({ flavour, backend: 'tmux' }, async (lab) => {
+      lab.failPipePane();
+      const first = lab.start('boot-1');
       await workerExit(first);
-      expect(first.errors().join('\n'), first.logs()).toContain('EMFILE: injected by test');
+      expect(first.errors().join('\n'), first.logs()).toContain('pipe-pane refused by test');
       expect(first.logs()).toContain('retired the tmux session it had created');
       expect(lab.paneAlive()).toBe(false);
       expect(existsSync(lab.sessionRoot), first.logs()).toBe(false);
@@ -516,27 +721,46 @@ describe.each(sandboxed)('%s sandbox tree across a real worker lifecycle', (flav
         expect(isMountpoint(join(lab.sessionRoot, 'root'))).toBe(false);
         expect(existsSync(join('/var/tmp/botmux-scratch', lab.sessionId))).toBe(false);
       }
-    } finally {
-      await lab.dispose();
-    }
-  }, 120_000);
+  }), 120_000);
 
-  it.skipIf(!realTmux || !runtime)('tmux × fresh launch failing after its pane exists, pane cannot be retired: keeps the tree for it', async () => {
-    const lab = createLab({ flavour, backend: 'tmux' });
+  // #3470: the CLI chain in the fresh pane exits before pipe-pane attaches, so
+  // tmux answers `target pane has exited`. The dead pane is retired and the
+  // tree rolled back as for any post-pane failure. The worker's local log must
+  // retain WHY (exit status, last screen); fatal IPC publishes only the safe
+  // numeric exit reason, never the terminal text.
+  it.skipIf(!realTmux || !runtime)('tmux × fresh launch whose CLI exits before pipe-pane attaches: retires the dead pane, rolls the tree back, logs the pane\'s exit reason', () => withLab({ flavour, backend: 'tmux' }, async (lab) => {
+      lab.cliDiesBeforePipePane();
+      const first = lab.start('boot-1');
+      await workerExit(first);
+      const fatal = first.errors().join('\n');
+      expect(fatal, first.logs()).toContain('退出码 3');
+      expect(fatal).not.toContain('fake-cli: injected startup failure');
+      expect(first.logs()).toContain('retired the tmux session it had created');
+      expect(first.logs(), fatal).toContain('fake-cli: injected startup failure');
+      expect(lab.paneAlive()).toBe(false);
+      expect(lab.starts()).toEqual([]);
+      expect(existsSync(lab.sessionRoot), first.logs()).toBe(false);
+      if (flavour === 'scratch') {
+        expect(isMountpoint(join(lab.sessionRoot, 'root'))).toBe(false);
+        expect(existsSync(join('/var/tmp/botmux-scratch', lab.sessionId))).toBe(false);
+      }
+  }), 120_000);
+
+  it.skipIf(!realTmux || !runtime)('tmux × fresh launch failing after its pane exists, pane cannot be retired: keeps the tree for it', () => withLab({ flavour, backend: 'tmux' }, async (lab) => {
     try {
       lab.failKillSession(true);
-      const first = lab.start('boot-1', { env: { BOTMUX_TEST_FORCE_WAKE_OPEN_FAIL: '1' } });
+      lab.failPipePane();
+      const first = lab.start('boot-1');
       await workerExit(first);
-      expect(first.errors().join('\n'), first.logs()).toContain('EMFILE: injected by test');
+      expect(first.errors().join('\n'), first.logs()).toContain('pipe-pane refused by test');
       expect(first.logs()).toContain('keeping the sandbox tree for the pane that may still run');
       expect(lab.paneAlive()).toBe(true);
       expect(existsSync(lab.outbox), first.logs()).toBe(true);
       if (flavour === 'scratch') expect(isMountpoint(join(lab.sessionRoot, 'root'))).toBe(true);
     } finally {
       lab.failKillSession(false);
-      await lab.dispose();
     }
-  }, 120_000);
+  }), 120_000);
 
   // A post-spawn failure exit (here: the provenance commit) tears the fresh
   // pane down before refusing. Preservation is armed as soon as the pane
@@ -549,9 +773,7 @@ describe.each(sandboxed)('%s sandbox tree across a real worker lifecycle', (flav
     { variant: '', exitingProbes: [] as number[] },
     { variant: ' (post-kill probe 1 meets the exiting tmux server)', exitingProbes: [1] },
     { variant: ' (post-kill probes 1 & 2 meet the exiting tmux server)', exitingProbes: [1, 2] },
-  ])('tmux × provenance commit fails after the pane exists, pane retired$variant: rolls the tree back', async ({ exitingProbes }) => {
-    const lab = createLab({ flavour, backend: 'tmux' });
-    try {
+  ])('tmux × provenance commit fails after the pane exists, pane retired$variant: rolls the tree back', ({ exitingProbes }) => withLab({ flavour, backend: 'tmux' }, async (lab) => {
       lab.corruptProofOnPipePane();
       lab.exitingServerOnPostKillProbes(exitingProbes);
       const first = lab.start('boot-1');
@@ -561,13 +783,9 @@ describe.each(sandboxed)('%s sandbox tree across a real worker lifecycle', (flav
       expect(lab.paneAlive()).toBe(false);
       expect(existsSync(lab.sessionRoot), first.logs()).toBe(false);
       if (flavour === 'scratch') expect(mountsAtOrUnder(dirname(lab.dataDir))).toEqual([]);
-    } finally {
-      await lab.dispose();
-    }
-  }, 120_000);
+  }), 120_000);
 
-  it.skipIf(!realTmux || !runtime)('tmux × provenance commit fails, pane cannot be retired: keeps the tree for it', async () => {
-    const lab = createLab({ flavour, backend: 'tmux' });
+  it.skipIf(!realTmux || !runtime)('tmux × provenance commit fails, pane cannot be retired: keeps the tree for it', () => withLab({ flavour, backend: 'tmux' }, async (lab) => {
     try {
       lab.corruptProofOnPipePane();
       lab.failKillSession(true);
@@ -579,9 +797,8 @@ describe.each(sandboxed)('%s sandbox tree across a real worker lifecycle', (flav
       if (flavour === 'scratch') expect(isMountpoint(join(lab.sessionRoot, 'root'))).toBe(true);
     } finally {
       lab.failKillSession(false);
-      await lab.dispose();
     }
-  }, 120_000);
+  }), 120_000);
 
   // A crash keeps the tree for a successor (the pane survives). If the session
   // is closed before any successor attached, the daemon's worker-less close is
@@ -592,9 +809,7 @@ describe.each(sandboxed)('%s sandbox tree across a real worker lifecycle', (flav
   it.skipIf(!realTmux || !runtime).each([
     { variant: 'the worker-less close tears the tree down', exitingProbes: [] as number[] },
     { variant: 'a post-kill probe that meets the exiting tmux server still tears the tree down', exitingProbes: [1] },
-  ])('tmux × worker crash, closed before a successor attached: $variant', async ({ exitingProbes }) => {
-    const lab = createLab({ flavour, backend: 'tmux' });
-    try {
+  ])('tmux × worker crash, closed before a successor attached: $variant', ({ exitingProbes }) => withLab({ flavour, backend: 'tmux' }, async (lab) => {
       const first = lab.start('boot-1', { crashHook: true });
       await vi.waitFor(() => expect(lab.starts().length, first.logs()).toBe(1), { timeout: 60_000 });
       await vi.waitFor(() => expect(readFileSync(isolationPaneMarkerPath(lab.dataDir, lab.sessionId), 'utf8'), first.logs())
@@ -610,7 +825,7 @@ describe.each(sandboxed)('%s sandbox tree across a real worker lifecycle', (flav
       if (merged) expect(isMountpoint(merged)).toBe(true);
 
       lab.exitingServerOnPostKillProbes(exitingProbes);
-      const closeLog = lab.closeWithoutWorker();
+      const closeLog = await lab.closeWithoutWorker();
       expect(lab.exitingServerProbesFired(), closeLog).toBe(exitingProbes.length);
       expect(lab.paneAlive(), closeLog).toBe(false);
       expect(existsSync(lab.sessionRoot), closeLog).toBe(false);
@@ -618,18 +833,13 @@ describe.each(sandboxed)('%s sandbox tree across a real worker lifecycle', (flav
         expect(isMountpoint(merged)).toBe(false);
         expect(existsSync(join('/var/tmp/botmux-scratch', lab.sessionId))).toBe(false);
       }
-    } finally {
-      await lab.dispose();
-    }
-  }, 120_000);
+  }), 120_000);
 
   // Same crash, but the pane vanished on its own and the session went inactive:
   // the daemon's periodic generic sweep runs first. It must never recurse into
   // the still-mounted full-root COW view (it would walk the whole host and fill
   // the upper with whiteouts); the scratch teardown unmounts first.
-  it.skipIf(!realTmux || !runtime || flavour !== 'scratch')('tmux × worker crash, pane gone: the generic orphan sweep never recurses into the mounted scratch tree', async () => {
-    const lab = createLab({ flavour, backend: 'tmux' });
-    try {
+  it.skipIf(!realTmux || !runtime || flavour !== 'scratch')('tmux × worker crash, pane gone: the generic orphan sweep never recurses into the mounted scratch tree', () => withLab({ flavour, backend: 'tmux' }, async (lab) => {
       const first = lab.start('boot-1', { crashHook: true });
       await vi.waitFor(() => expect(lab.starts().length, first.logs()).toBe(1), { timeout: 60_000 });
       const merged = lab.scratchMerged()!;
@@ -653,18 +863,13 @@ describe.each(sandboxed)('%s sandbox tree across a real worker lifecycle', (flav
       teardownScratchSession(lab.sessionId, lab.dataDir);
       expect(isMountpoint(merged)).toBe(false);
       expect(existsSync(lab.sessionRoot)).toBe(false);
-    } finally {
-      await lab.dispose();
-    }
-  }, 120_000);
+  }), 120_000);
 
   // A build without this fix (or any other loss) deleted the tree under a pane
   // that is still alive. Nothing can re-serve the outbox it bound by inode, so
   // the successor must cold-spawn — never reattach a pane whose sends nobody
   // answers, nor serve a recreated outbox the pane cannot see.
-  it.skipIf(!realTmux || !runtime)('tmux × restore after the tree was lost: cold-spawns instead of reattaching', async () => {
-    const lab = createLab({ flavour, backend: 'tmux' });
-    try {
+  it.skipIf(!realTmux || !runtime)('tmux × restore after the tree was lost: cold-spawns instead of reattaching', () => withLab({ flavour, backend: 'tmux' }, async (lab) => {
       const first = lab.start('boot-1');
       await vi.waitFor(() => expect(lab.starts().length, first.logs()).toBe(1), { timeout: 60_000 });
       await vi.waitFor(() => expect(readFileSync(isolationPaneMarkerPath(lab.dataDir, lab.sessionId), 'utf8'), first.logs())
@@ -687,15 +892,10 @@ describe.each(sandboxed)('%s sandbox tree across a real worker lifecycle', (flav
       await expectPaneRelayServed(lab, second.logs);
       await lab.stop(second.worker, 'close');
       await vi.waitFor(() => expect(existsSync(lab.sessionRoot), second.logs()).toBe(false), { timeout: 20_000 });
-    } finally {
-      await lab.dispose();
-    }
-  }, 240_000);
+  }), 240_000);
 
   // PTY owns its CLI: the worker's exit ends it, so nothing survives to re-serve.
-  it.skipIf(!runtime)('pty × restore: a daemon-restart exit ends the CLI and removes its tree', async () => {
-    const lab = createLab({ flavour, backend: 'pty' });
-    try {
+  it.skipIf(!runtime)('pty × restore: a daemon-restart exit ends the CLI and removes its tree', () => withLab({ flavour, backend: 'pty' }, async (lab) => {
       const first = lab.start('boot-1');
       await vi.waitFor(() => expect(lab.starts().length, first.logs()).toBe(1), { timeout: 60_000 });
       await vi.waitFor(() => expect(existsSync(lab.capabilityLeaf), first.logs()).toBe(true), { timeout: 20_000 });
@@ -705,16 +905,11 @@ describe.each(sandboxed)('%s sandbox tree across a real worker lifecycle', (flav
       await vi.waitFor(() => expect(lab.cliHostPids(), first.logs()).toEqual([]), { timeout: 20_000 });
       expect(existsSync(lab.sessionRoot), first.logs()).toBe(false);
       if (merged) expect(isMountpoint(merged)).toBe(false);
-    } finally {
-      await lab.dispose();
-    }
-  }, 120_000);
+  }), 120_000);
 
   // Transfer already kept the tree for the replacement worker (which cold-spawns
   // over it); pinned so a unified preserve decision cannot regress it.
-  it.skipIf(!runtime)('pty × transfer: keeps the tree for the replacement, which cold-spawns and serves it', async () => {
-    const lab = createLab({ flavour, backend: 'pty' });
-    try {
+  it.skipIf(!runtime)('pty × transfer: keeps the tree for the replacement, which cold-spawns and serves it', () => withLab({ flavour, backend: 'pty' }, async (lab) => {
       const first = lab.start('boot-1');
       await vi.waitFor(() => expect(lab.starts().length, first.logs()).toBe(1), { timeout: 60_000 });
       await vi.waitFor(() => expect(existsSync(lab.capabilityLeaf), first.logs()).toBe(true), { timeout: 20_000 });
@@ -726,16 +921,12 @@ describe.each(sandboxed)('%s sandbox tree across a real worker lifecycle', (flav
       await vi.waitFor(() => expect(existsSync(lab.capabilityLeaf), second.logs()).toBe(true), { timeout: 20_000 });
       await lab.stop(second.worker, 'close');
       await vi.waitFor(() => expect(existsSync(lab.sessionRoot), second.logs()).toBe(false), { timeout: 20_000 });
-    } finally {
-      await lab.dispose();
-    }
-  }, 120_000);
+  }), 120_000);
 });
+}
 
-describe('unsandboxed session across a real worker lifecycle', () => {
-  it.skipIf(!realTmux)('tmux × restore: reattaches the pane and never creates a sandbox tree', async () => {
-    const lab = createLab({ flavour: 'off', backend: 'tmux' });
-    try {
+describeBatched('unsandboxed session across a real worker lifecycle', 2, it => {
+  it.skipIf(!realTmux)('tmux × restore: reattaches the pane and never creates a sandbox tree', () => withLab({ flavour: 'off', backend: 'tmux' }, async (lab) => {
       const first = lab.start('boot-1');
       await vi.waitFor(() => expect(lab.starts().length, first.logs()).toBe(1), { timeout: 60_000 });
       expect(lab.starts()[0]!.relay).toBeNull();
@@ -750,10 +941,46 @@ describe('unsandboxed session across a real worker lifecycle', () => {
       await lab.stop(second.worker, 'close');
       expect(lab.paneAlive()).toBe(false);
       expect(existsSync(lab.sessionRoot)).toBe(false);
-    } finally {
-      await lab.dispose();
-    }
-  }, 120_000);
+  }), 120_000);
+
+  it.skipIf(!realTmux)('tmux × dead adopted pane: keeps terminal evidence in local logs and out of fatal IPC', () => withLab({ flavour: 'off', backend: 'tmux' }, async (lab) => {
+    const marker = `offscreen-${randomUUID()}`;
+    const adoptSession = 'adopted-dead';
+    const adoptTarget = `${adoptSession}:0.0`;
+    const tmux = (args: string[]) => spawnSync(realTmux!, ['-S', lab.socket, ...args], { encoding: 'utf8' });
+      // Build a long-lived user's pane, then scroll a private line off the
+      // visible screen before the CLI dies. The marker must remain within the
+      // 50-line history window so removing the fresh-only gate makes this red.
+      expect(tmux(['new-session', '-d', '-s', adoptSession, '-x', '80', '-y', '24', '/bin/sh']).status).toBe(0);
+      expect(tmux(['set-option', '-t', adoptSession, 'remain-on-exit', 'on']).status).toBe(0);
+      const adoptScript = join(lab.dataDir, 'adopt-dead.sh');
+      writeFileSync(adoptScript, `printf '%s\\n' '${marker}'
+i=0
+while [ "$i" -lt 30 ]; do
+  printf 'f-%s\\n' "$i"
+  i=$((i+1))
+done
+exit 3
+`);
+      expect(tmux(['send-keys', '-t', adoptTarget, `exec /bin/sh ${adoptScript}`, 'Enter']).status).toBe(0);
+      await vi.waitFor(() => {
+        const probe = tmux(['display-message', '-p', '-t', adoptTarget, '#{pane_dead}']);
+        expect(probe.stdout.trim(), tmux(['capture-pane', '-p', '-t', adoptTarget]).stdout).toBe('1');
+      }, { timeout: 20_000 });
+      expect(tmux(['capture-pane', '-p', '-t', adoptTarget]).stdout).not.toContain(marker);
+      expect(tmux(['capture-pane', '-p', '-S', '-50', '-t', adoptTarget]).stdout).toContain(marker);
+
+      const first = lab.start('boot-adopt', { adoptTarget });
+      await workerExit(first);
+      await vi.waitFor(() => expect(first.errors().length, first.logs()).toBeGreaterThan(0), { timeout: 20_000 });
+      const fatal = first.errors().join('\n');
+      expect(fatal, first.logs()).toContain('退出码 3');
+      expect(fatal).not.toContain('tmux pane');
+      expect(fatal).not.toContain('f-29');
+      expect(fatal).not.toContain(marker);
+      expect(first.logs()).toContain('tmux pane');
+      expect(first.logs()).toContain('f-29'); // viewport evidence remains local
+  }), 120_000);
 });
 
 // A policy flip across a daemon restart (sandbox on/off, oncall <-> scratch <->
@@ -780,15 +1007,17 @@ describe('sandbox flavour switch across a daemon restart', () => {
   // transient injected: the new pane must still cold-spawn, not be refused.
   // Probe 1 is the migration's own confirmation, probe 2 the tree
   // reconciliation's check of the same (by then gone) pane.
-  for (const [from, to, exitingProbes] of [
+  const allSwitches = [
     ...flavourSwitches.map(([from, to]) => [from, to, [] as number[]] as const),
     ['oncall', 'credential-only', [1]] as const,
     ['oncall', 'credential-only', [2]] as const,
-  ]) {
+  ] as const;
+  const nonScratchSwitches = allSwitches.filter(([from, to]) => from !== 'scratch' && to !== 'scratch');
+  const scratchSwitches = allSwitches.filter(([from, to]) => from === 'scratch' || to === 'scratch');
+
+  const registerSwitch = (testIt: BatchedIt, [from, to, exitingProbes]: (typeof allSwitches)[number]) => {
     const variant = exitingProbes.length ? ` (post-kill probe ${exitingProbes.join(' & ')} meets the exiting tmux server)` : '';
-    it.skipIf(!switchRuns(from, to))(`tmux ${from} -> ${to}${variant}: retires the old pane, tears its tree down first, then builds the new one`, async () => {
-      const lab = createLab({ flavour: from, backend: 'tmux' });
-      try {
+    testIt.skipIf(!switchRuns(from, to))(`tmux ${from} -> ${to}${variant}: retires the old pane, tears its tree down first, then builds the new one`, () => withLab({ flavour: from, backend: 'tmux' }, async (lab) => {
         const first = lab.start('boot-1');
         await vi.waitFor(() => expect(lab.starts().length, first.logs()).toBe(1), { timeout: 60_000 });
         await vi.waitFor(() => expect(readFileSync(isolationPaneMarkerPath(lab.dataDir, lab.sessionId), 'utf8'), first.logs())
@@ -824,11 +1053,15 @@ describe('sandbox flavour switch across a daemon restart', () => {
         await lab.stop(second.worker, 'close');
         await vi.waitFor(() => expect(existsSync(lab.sessionRoot), second.logs()).toBe(false), { timeout: 20_000 });
         expect(mountsAtOrUnder(dirname(lab.dataDir))).toEqual([]);
-      } finally {
-        await lab.dispose();
-      }
-    }, 240_000);
-  }
+    }), 240_000);
+  };
+
+  describeBatched('non-scratch switches', 2, testIt => {
+    for (const entry of nonScratchSwitches) registerSwitch(testIt, entry);
+  });
+  describeBatched('scratch switches', 1, testIt => {
+    for (const entry of scratchSwitches) registerSwitch(testIt, entry);
+  });
 });
 
 // A persistent pane from a generation without the configured strict
@@ -836,14 +1069,12 @@ describe('sandbox flavour switch across a daemon restart', () => {
 // unstamped generation). The kill takes the private server's last session, so
 // its post-kill probe can meet that server mid-exit ('unknown' once, or twice
 // in a row): that transient must not refuse the start.
-describe('persistent pane retired for a changed environment policy', () => {
+describeBatched('persistent pane retired for a changed environment policy', 2, it => {
   it.skipIf(!realTmux).each([
     { variant: '', exitingProbes: [] as number[] },
     { variant: ' (post-kill probe 1 meets the exiting tmux server)', exitingProbes: [1] },
     { variant: ' (post-kill probes 1 & 2 meet the exiting tmux server)', exitingProbes: [1, 2] },
-  ])('tmux, strict policy over an unstamped generation$variant: kills the old pane and cold-spawns', async ({ exitingProbes }) => {
-    const lab = createLab({ flavour: 'off', backend: 'tmux' });
-    try {
+  ])('tmux, strict policy over an unstamped generation$variant: kills the old pane and cold-spawns', ({ exitingProbes }) => withLab({ flavour: 'off', backend: 'tmux' }, async (lab) => {
       const first = lab.start('boot-1');
       await vi.waitFor(() => expect(lab.starts().length, first.logs()).toBe(1), { timeout: 60_000 });
       const oldPane = lab.panePid();
@@ -858,8 +1089,5 @@ describe('persistent pane retired for a changed environment policy', () => {
       expect(lab.exitingServerProbesFired(), second.logs()).toBe(exitingProbes.length);
       expect(lab.hostProcessAlive(oldPane)).toBe(false);
       expect(lab.panePid()).not.toBe(oldPane);
-    } finally {
-      await lab.dispose();
-    }
-  }, 120_000);
+  }), 120_000);
 });

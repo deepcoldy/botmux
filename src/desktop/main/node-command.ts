@@ -16,20 +16,25 @@ export interface BotmuxCommand {
 
 export interface BuildExternalBotmuxCommandInput {
   binPath: string;
+  /** Run `<interpreterPath> <binPath> …` when binPath is a script (dist/cli.js). */
+  interpreterPath?: string;
   botmuxHome: string;
   args: string[];
   baseEnv: NodeJS.ProcessEnv;
   pathEnv?: string;
+  extraEnv?: NodeJS.ProcessEnv;
 }
 
 export interface BuildBundledBotmuxCommandInput {
   nodePath: string;
-  cliPath: string;
+  /** Omitted for a compiled botmux binary, which dispatches its own subcommands. */
+  cliPath?: string;
   botmuxHome: string;
   args: string[];
   baseEnv: NodeJS.ProcessEnv;
   /** Probed user shell PATH (zsh/bash, profile+rc) — see probeShellPathEnv. */
   pathEnv?: string;
+  extraEnv?: NodeJS.ProcessEnv;
 }
 
 export function buildBotmuxCommand(input: BuildBotmuxCommandInput): BotmuxCommand {
@@ -48,6 +53,7 @@ export function buildBotmuxCommand(input: BuildBotmuxCommandInput): BotmuxComman
 export function buildBundledBotmuxCommand(input: BuildBundledBotmuxCommandInput): BotmuxCommand {
   const env: NodeJS.ProcessEnv = {
     ...input.baseEnv,
+    ...input.extraEnv,
     // Finder-launched apps only carry launchd's minimal PATH. The daemon this
     // command starts must still find per-bot CLIs (claude/codex/traex/... via
     // nvm/fnm/homebrew) and a `node` for their `#!/usr/bin/env node` shebangs,
@@ -58,10 +64,14 @@ export function buildBundledBotmuxCommand(input: BuildBundledBotmuxCommandInput)
     SESSION_DATA_DIR: join(input.botmuxHome, 'data'),
   };
   delete env.ELECTRON_RUN_AS_NODE;
+  // Desktop is a host-level controller, never a managed bot session; strip any
+  // inherited session marker so CLI start/restart does not silently switch to
+  // managed-session env refresh semantics.
+  delete env.BOTMUX_SESSION_ID;
 
   return {
     command: input.nodePath,
-    args: [input.cliPath, ...input.args],
+    args: input.cliPath ? [input.cliPath, ...input.args] : [...input.args],
     env,
   };
 }
@@ -69,18 +79,18 @@ export function buildBundledBotmuxCommand(input: BuildBundledBotmuxCommandInput)
 export function buildExternalBotmuxCommand(input: BuildExternalBotmuxCommandInput): BotmuxCommand {
   const env: NodeJS.ProcessEnv = {
     ...input.baseEnv,
+    ...input.extraEnv,
     // External CLI bins often use /usr/bin/env node; Finder-launched apps have
     // a small PATH, so put the bin's directory first before invoking it.
     PATH: buildExternalPath(input.baseEnv.PATH, input.binPath, input.pathEnv),
     SESSION_DATA_DIR: join(input.botmuxHome, 'data'),
   };
   delete env.ELECTRON_RUN_AS_NODE;
+  delete env.BOTMUX_SESSION_ID;
 
-  return {
-    command: input.binPath,
-    args: input.args,
-    env,
-  };
+  return input.interpreterPath
+    ? { command: input.interpreterPath, args: [input.binPath, ...input.args], env }
+    : { command: input.binPath, args: input.args, env };
 }
 
 /**

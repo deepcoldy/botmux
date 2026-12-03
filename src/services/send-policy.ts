@@ -234,7 +234,7 @@ export interface MentionClassifyResult {
   ok: boolean;
   /** present when !ok — message to print before exit(2) */
   error?: string;
-  /** literal open_id entries — always allowed, pass through untouched */
+  /** Complete literal open_id entries, passed through untouched. */
   openIdMentions: RawMention[];
   /** non-open_id entries that must be resolved + membership-gated (empty unless
    *  the switch is on) */
@@ -243,7 +243,7 @@ export interface MentionClassifyResult {
 
 /**
  * Pure gate for `botmux send --mention` identifiers. Splits literal open_ids
- * (always allowed) from non-open_id identifiers (email / union_id /
+ * (validated locally for completeness) from non-open_id identifiers (email / union_id /
  * mobile). Non-open_id identifiers are only permitted when the bot config sets
  * `allowArbitraryMention`; otherwise this returns ok:false so the caller can
  * reject before doing any Lark I/O. The actual email→open_id resolution and
@@ -256,6 +256,16 @@ export function classifyMentionIdentifiers(
 ): MentionClassifyResult {
   const openIdMentions = raw.filter(r => r.identifier.startsWith('ou_'));
   const nonOpenId = raw.filter(r => !r.identifier.startsWith('ou_'));
+  const invalidOpenIds = openIdMentions.filter(mention => !/^ou_[a-zA-Z0-9]{32}$/.test(mention.identifier));
+  if (invalidOpenIds.length > 0) {
+    return {
+      ok: false,
+      error: `--mention open_id 格式不完整或不合法（应为 ou_ 后跟 32 位字母或数字）：${invalidOpenIds.map(mention => mention.identifier).join(', ')}。\n`
+        + '消息未发送。请用 botmux bots list 或当前应用可见的群成员/历史记录重新获取完整 open_id；不要截短、猜测或通过改正文重试。格式正确也不代表属于当前应用或已有访问权限。',
+      openIdMentions: [],
+      toResolve: [],
+    };
+  }
   if (nonOpenId.length > 0 && !allowArbitraryMention) {
     return {
       ok: false,
@@ -325,6 +335,13 @@ export function validateMentionDecision(args: MentionDecisionArgs): MentionDecis
 
   const decided = args.hasMentionArgs || args.mentionBack || args.noMention;
   if (decided) return { ok: true };
+
+  if (!args.hasQuoteTargetSender) {
+    return {
+      ok: false,
+      error: '本轮没有可识别的触发消息发送者（例如定时任务）。有明确收件人时使用 --mention <ou:Name>，否则使用 --no-mention；不要从会话 owner 或历史消息推断收件人。',
+    };
+  }
 
   // No decision made — guide by message VALUE (not by human-vs-bot). Avoid
   // letting --no-mention become the lazy default, and avoid meaningless @.

@@ -73,9 +73,12 @@
 | 拉黑某人 | `blockedUsers` |
 | 限制 agent 能读写的文件 | `sandbox`（见[文件沙盒](/sandbox)） |
 | 嫌实时卡片吵 | `disableStreamingCard`、`hiddenStreamingCardButtons` |
+| bot 给别人用，回复里不带开发机路径和本机地址 | `hideLocalAddresses`（见[隐藏开发机地址](#hide-local-addresses)） |
 | 一轮只用一张卡显示进度和答复 | `replyCardMode: "unified"` |
 | 不 @ 也自动开工 | `autoStartOnNewTopic`、`autoStartOnGroupJoin` |
+| 机器人首次上线后私聊主人一句欢迎语 | `welcomeMessage`（见[上线欢迎语](#welcome-message)） |
 | 盯住告警群，有告警就自动处理 | 群消息监听（见[群消息监听](#message-listener)） |
+| 额度用完换一个 CLI / 模型接着做 | `quotaFallbackChain` |
 | 额度用完自动交给另一个 bot | `quotaFallbackBot` |
 | 不让 botmux 往 prompt 里塞任何东西 | `promptInjection: "none"` |
 | 控制会话占用的内存 | `maxLiveWorkers`、`idleSuspendMinutes` |
@@ -100,7 +103,9 @@
 | `displayName` | Dashboard 里显示的备注名。只影响 Dashboard 展示，不改飞书里的应用名 |
 | `cliId` | 用哪个 CLI，默认 `claude-code`。可选值见[多 CLI 适配器](/adapters)。`gemini` 已下线：还写着 `"gemini"` 的 bot 会拒绝启动，并提示改成 `"antigravity"` |
 | `model` | 启动 CLI 用的模型名（比如 `claude --model opus`）；不填就用 CLI 自己的默认值。同一种 CLI 的多个 bot 可以跑不同模型。每次启动或恢复会话时都按当前配置取值，所以改完后，没设群级模型的老会话下次恢复时也会用新模型 |
-| `reasoningEffort` | 新会话默认的思考强度，取值 `low` / `medium` / `high` / `xhigh` / `max` / `ultra`。支持的 CLI：Claude Code、Codex、Codex App、TraeX、Grok、Kimi、ZCode、`remote-runner`。会按 CLI 和模型的能力校验，不支持的组合会被忽略。例如 Kimi 只在模型是 `kimi-code/k3` 或 `kimi-code/k3-256k` 时生效，且只有 `low` / `high` / `max` 三档；Claude 的 Haiku 模型不支持思考强度 |
+| `customModels` | 飞书模型选择器中的额外候选，最多 50 个，例如 `["gateway/model-v2:1"]`。按配置顺序置于目录前，适用于 `/models`、`/models default`、`/botconfig` 和普通回复卡中的模型菜单。ID 区分大小写，最长 64 字符，以 ASCII 字母或数字开头，可包含 `.`、`_`、`:`、`/`、`-`。模型须受当前 CLI 或网关支持 |
+| `customModelsOnly` | 设为 `true` 后，上述飞书菜单只展示当前 Bot 运行时配置的 `customModels`。列表为空时没有具体模型可选。默认将 `customModels` 添加到运行时目录。实际可调用的模型仍由 CLI 或网关校验 |
+| `reasoningEffort` | 新会话默认的思考强度，取值 `low` / `medium` / `high` / `xhigh` / `max` / `ultra`。支持的 CLI：Claude Code、Codex、Codex App、TraeX、Grok、Kimi、ZCode、Doubao、`remote-runner`。会按 CLI 和模型的能力校验，不支持的组合会被忽略。例如 Kimi 只在模型是 `kimi-code/k3` 或 `kimi-code/k3-256k` 时生效，且只有 `low` / `high` / `max` 三档；Claude 的 Haiku 模型不支持思考强度 |
 | `groupDefaultModels` | 按群设置新话题的默认模型，目前支持 Codex 和 Claude Code。见下方[群级新话题默认模型](#group-default-models) |
 | `serviceTier` | 仅 Codex：新会话的速度档位 `default` / `priority` / `ultrafast`；不填沿用 Codex 自己的配置 |
 | `codexProfile` | 仅 Codex：使用的 Codex 配置 profile 名，可在 Dashboard 扫描选择 |
@@ -112,11 +117,15 @@
 | `cliConfigDir` | 仅 Claude Code：用 `CLAUDE_CONFIG_DIR=<目录>` 启动，设置、登录态和会话记录都来自这个目录。只影响新会话 |
 | `disableCliBypass` | 设为 `true` 时不自动追加 `--yolo`、`--dangerously-*` 这类免审批参数 |
 | `promptCache` | 仅 Claude Code：提示缓存的有效期和空闲保活，例如 `{"ttl":"1h","keepalive":{"enabled":true}}`。没写的字段沿用全局设置，默认关闭 |
+| `providerRecovery` | 仅 Claude Code：模型服务暂时出错时自动续跑，例如 `{"enabled":true,"maxWaitMinutes":30}`。没写的字段沿用全局设置，默认关闭。说明见[全局设置：暂态故障自动续跑](/global-settings#provider-recovery) |
 | `skillInjection` | botmux 自带 skill 怎么交给 CLI：`prompt`（按会话注入）、`global`（装进 CLI 全局 skill 目录）、`off`。不填时跟随全局设置，全局默认是 `prompt`。见 [Skill](/skill-cli) |
 | `customPassthroughCommands` | 额外允许透传给 CLI 的斜杠命令，例如 `["/export"]`。会和 botmux 自己命令重名的项会被丢掉。用 `/list-slash-command` 看完整放行清单。见[斜杠命令](/slash-commands) |
+| `bareRenamePassthrough` | 默认关闭。设 `true` 后，不带标题的 `/rename` 会原样交给 CLI，由 CLI 根据对话给会话起名（目前只有 Claude Code 支持，接管的会话也算）。见[斜杠命令](/slash-commands#rename-cli) |
 | `startupCommands` | 会话启动后、第一条消息之前自动发给 CLI 的命令，例如 `["/effort ultracode"]`。每次新启动或恢复都会重发 |
+| `quotaFallbackChain` | CLI 额度用完后，同一个 bot 换到下一个 CLI / 模型继续当前会话。默认关闭。见下方[额度用完切换 CLI / 模型](#quota-fallback-chain) |
 | `quotaFallbackBot` | CLI 额度用完后自动交接给另一个 bot。默认关闭。见下方[额度用完自动交接](#quota-fallback) |
 | `codexCapacityRecovery` | 仅 Codex / Codex App：遇到明确的模型容量错误时自动续跑。默认关闭；每个任务最多追加两条续跑输入。普通限流和额度用完不算 |
+| `codexTransientRecovery` | 仅 Codex / Codex App：遇到模型网关/上游 5xx（如 503）或连接中断时自动续跑，15/30/60/120/240 秒后最多 5 次。默认关闭；每个任务最多追加五条续跑输入。鉴权、请求无效、限流和额度用完不算 |
 | `suppressDeliveredFinalFailureNotice` | 实验性，默认关闭。同一轮已经送达最终答复后，再遇到模型服务错误时不再补发「模型连接失败」通知 |
 | `turnTimeoutMs` | 仅 dsh / MiniMax：单轮时长限制（毫秒，正整数），默认不设、不限时。dsh：空闲看门狗，超过这么久没有新事件就结束本轮，另有本值 4 倍的硬上限；MiniMax：单轮总执行时长，模型输出和工具进度不会重置它，等人回复的时间不计入。其它 CLI 忽略这个字段 |
 | `codexRpcInput` | 实验性，仅 Codex / TraeX：改用 app-server JSON-RPC 发送输入，而不是往终端里打字。`true` 开、`false` 关，不写时跟随 Dashboard 全局开关。这个模式下不支持 `/stop`（改用 `/close`）和 `/fast`。不能和 `existingAppServer` 一起用 |
@@ -151,6 +160,39 @@
 - 两项都不写：直接删掉整个字段。`inherit` 不是有效模式。
 
 切换到其它 CLI 时会自动删除这个字段。
+
+### 额度用完切换 CLI / 模型 {#quota-fallback-chain}
+
+`quotaFallbackChain` 让同一个 Bot 在当前会话撞上额度限制时，原地换到下一步的 CLI 和模型，接着做被打断的那条请求。起点是本 Bot 自己的 `cliId` 和 `model`，`steps` 按顺序往后走。
+
+```json
+{
+  "cliId": "claude-code",
+  "model": "claude-opus-5-5",
+  "quotaFallbackChain": {
+    "enabled": true,
+    "kinds": ["usage", "rate"],
+    "steps": [
+      { "cliId": "traex", "model": "GPT-6.1-Sol" },
+      { "cliId": "traex", "model": "DeepSeek-V4.1-Flash" }
+    ]
+  }
+}
+```
+
+| 字段 | 说明 |
+|------|------|
+| `enabled` | 只有 `true` 才开启 |
+| `kinds` | `usage`（用量上限）、`rate`（速率限制），不填两种都处理。Claude Code 的额度耗尽只会识别为 `rate`，只填 `usage` 时 Claude 不会切换 |
+| `steps` | 按顺序的切换步骤，每步一个 `cliId`；`model` 不填表示该 CLI 的默认模型。留在同一个 CLI 的一步必须写明模型 |
+
+几点要知道：
+
+- 没带恢复时间的临时限流（比如单纯的 429）先在原 CLI 上自动重试 5 次，间隔从 30 秒起逐次翻倍，都失败再切；带恢复时间或额度错误码的直接切。
+- 同一个 CLI 只换模型时，续接原来的原生会话；换 CLI 时重开原生会话，第一条消息是交接说明：先读上一个 CLI 的会话记录，再用 `botmux history` 看话题历史、检查工作目录，然后从它停下的地方继续被打断的原请求。
+- 续跑的请求按原发起人身份执行，回复落在原话题；切换完成后话题里会发一条通知。切换没能开始（例如切换前又来了新消息、找不到原发起人）时，照旧提示负责人并交接备用 Bot。
+- 切到其他 CLI 时按该 CLI 本机原生登录启动，不带本 Bot 的 `env`。一个 CLI 离开后不能再回到它。
+- 会话只往后走，不会自动切回；daemon 重启后仍停在当前这一步。新会话从本 Bot 自己的配置开始。
 
 ### 额度用完自动交接 {#quota-fallback}
 
@@ -278,7 +320,7 @@ botmux 用 app-server 协议运行 Codex 时，拿不到 Codex App 内置的 Chr
 | 字段 | 说明 |
 |------|------|
 | `family` | `chrome` 或 `edge` |
-| `pluginRoot` | 自定义插件目录（绝对路径）。一般不用填，默认从 `CODEX_HOME`（或 `~/.codex`）的官方插件缓存里选最新版本 |
+| `pluginRoot` | 自定义插件目录（绝对路径），填了就只用这一份。一般不用填，默认在 `CODEX_HOME`（或 `~/.codex`）的官方插件缓存和 Codex / ChatGPT 桌面端自带的插件里，选版本最新且文件完整的一份 |
 | `autoApproveOrigins` | 访问 HTTP/HTTPS 站点时不再逐站弹授权卡。默认关闭；登录凭据、上传下载、浏览历史和完整开发者工具不在自动授权范围内，也不会写入「始终允许」 |
 
 使用前提和边界：
@@ -303,8 +345,8 @@ botmux 用 app-server 协议运行 Codex 时，拿不到 Codex App 内置的 Chr
 
 | 字段 | 说明 |
 |------|------|
-| `backendType` | 会话后端：`tmux`（默认）、`zellij`（≥ 0.44）、`herdr`、`zmx`、`pty`。tmux 这类持久后端在本机不可用时，会弹卡提示安装，不会悄悄降级成 pty。`pty` 只在显式指定时使用，daemon 重启后会话不保留。见 [tmux 后端](/tmux)、[ZMX 后端](/zmx) |
-| `launchShell` | 启动 CLI 用的 shell，覆盖 daemon 的 `$SHELL`。填 `zsh` / `bash` / `fish` / `sh` 或绝对路径。用在登录 shell 的 rc 文件里有 `exec zsh` 之类跳转、导致会话起不来（终端里出现 `parse error`）的情况。指定后，PATH、nvm 等要写在所选 shell 的 rc 文件里（fish 是 `~/.config/fish/config.fish`）。对 tmux / zellij / zmx 的新会话生效 |
+| `backendType` | 会话后端：`tmux`（默认）、`zellij`（≥ 0.44）、`herdr`、`zmx`、`hc`（Linux / macOS，需显式选用并自备 herdr-core ≥ 0.1.19）、`pty`。tmux 这类持久后端在本机不可用时，会弹卡提示安装，不会悄悄降级成 pty。`pty` 只在显式指定时使用，daemon 重启后会话不保留。见 [tmux 后端](/tmux)、[ZMX 后端](/zmx)、[hc 后端](/hc) |
+| `launchShell` | 启动 CLI 用的 shell，覆盖 daemon 的 `$SHELL`。填 `zsh` / `bash` / `fish` / `sh` 或绝对路径。用在登录 shell 的 rc 文件里有 `exec zsh` 之类跳转、导致会话起不来（终端里出现 `parse error`）的情况。指定后，PATH、nvm 等要写在所选 shell 的 rc 文件里（fish 是 `~/.config/fish/config.fish`）。对 tmux / zellij / zmx / hc 的新会话生效 |
 | `lang` | 界面语言 `zh` / `en`；不填时看 `BOTMUX_LANG` / `LANG` 环境变量 |
 | `p2pMode` | 私聊模式：`chat`（默认，一个连续会话）、`thread`（每条私聊消息开一个独立会话）、`group`（每条私聊消息自动建一个专属会话群）。见[群聊模式](/group) |
 | `regularGroupReplyMode` | 普通群 @bot 后的默认回复形态：`chat-topic`（默认，群里顶层 @ 共用一个连续会话，群里开的原生话题各自是独立会话）、`chat`（整群共用一个会话，原生话题也并进这个会话）、`new-topic`（每次 @ 开一个话题）、`shared`（回复进话题但共用一个会话）。单个群可用 `/reply-mode` 覆盖。见[斜杠命令](/slash-commands) |
@@ -319,6 +361,25 @@ botmux 用 app-server 协议运行 Codex 时，拿不到 Codex App 内置的 Chr
 
 ### 等待提醒与无进展提醒 {#reminders}
 
+**`longTaskReminder`**：任务实际执行超过指定时长仍未结束时，在原群聊或话题发送独立提醒卡片。Dashboard「Bot 配置 → 消息卡片 → 长任务卡片提醒」提供开关和保存按钮，保存后立即生效。
+
+```json
+{
+  "longTaskReminder": {
+    "enabled": true,
+    "thresholdMinutes": 10,
+    "intervalMinutes": 10
+  }
+}
+```
+
+- 默认关闭；首次提醒阈值和后续间隔分别默认 10 分钟，均支持 1–10080 的整数分钟。
+- 从 CLI 实际接收任务并开始执行的时间计时，排队和空闲时间不计入；后续消息和正常进度不会重置已运行任务的计时。
+- 每 30 秒检查一次；首次达到阈值后提醒，之后从上次成功投递起按间隔提醒，不补发错过的周期。发送失败一分钟后重试，同一未确认通知复用投递 ID。
+- 任务完成、取消、worker 停止或会话关闭后停止提醒。每轮任务独立计时；支持普通群、私聊和话题，文档评论和无 IM 会话不发送。
+- 保持静默任务、会议驱动任务和已抑制执行轮次的辅助卡片限制；提醒不会触发普通回答的 `outbound.send` hook。
+- 偏好会持久保存，执行计时只使用当前存活 worker 的真实观测，不从旧会话或历史日志猜测。daemon 重启后，没有重新观测到执行开始的旧任务不会提醒。
+
 **`sessionOwnerReminder`**：会话停在某个需要人处理的状态、而且一直没变化时，每隔一段时间在原话题里 @ 一次会话 owner。
 
 ```json
@@ -327,7 +388,8 @@ botmux 用 app-server 协议运行 Codex 时，拿不到 Codex App 内置的 Chr
     "enabled": true,
     "intervalMinutes": 30,
     "text": "该会话已等待处理，请继续跟进。",
-    "states": ["idle", "dormant", "pending_repo", "tui_prompt", "agent_attention", "limited"]
+    "states": ["idle", "dormant", "pending_repo", "tui_prompt", "agent_attention", "limited"],
+    "quietHours": { "enabled": false, "start": "22:00", "end": "09:00" }
   }
 }
 ```
@@ -338,10 +400,12 @@ botmux 用 app-server 协议运行 Codex 时，拿不到 Codex App 内置的 Chr
 | `intervalMinutes` | 提醒间隔（分钟），默认 30，范围 1–10080 |
 | `text` | 提醒文字，最多 500 字，不能包含 `<at>` 标签 |
 | `states` | 哪些状态要提醒：`idle`（CLI 空闲）、`dormant`（会话已休眠）、`pending_repo`（等选仓库）、`tui_prompt`（等终端里的选项）、`agent_attention`（agent 请求人处理）、`limited`（额度受限）。开启时至少选一个 |
+| `quietHours` | 可选。默认关闭，启用后默认每天 22:00 至次日 09:00。开始和结束时间使用 `HH:mm`，支持跨午夜，按 Botmux 服务本地时区计算 |
 
 - 只对按话题划分的会话生效（话题群、普通群里的话题、`p2pMode: "thread"` 的私聊）；整群或整个私聊共用一个会话时不提醒。会话要有 owner。
 - 状态一直不变时，每隔 `intervalMinutes` 提醒一次；状态变化或会话里有新消息时重新计时。
-- 手写时四个字段都要写全，缺一个或写错都会当作未配置（也就是关闭）。
+- 免打扰从开始时间（含）生效，在结束时间恢复。免打扰期间继续跟踪会话状态和活动，结束后的下一次扫描会发送仍符合条件的到期提醒。
+- 手写时须提供 `enabled`、`intervalMinutes`、`text` 和 `states`。填写 `quietHours` 时须提供其中的三个字段，且开始和结束时间不能相同。配置无效时，整个提醒配置视为未设置。
 
 **`noProgressNotify`**：一轮任务长时间没有可确认的新进展时，发一条提醒卡片。它只是提醒，不会重启、中断或重试任务。
 
@@ -362,6 +426,7 @@ botmux 用 app-server 协议运行 Codex 时，拿不到 Codex App 内置的 Chr
 |------|------|
 | `allowedUsers` | 管理员名单，能执行管理命令、点卡片按钮。推荐写完整邮箱、手机号或 `on_xxx`；`ou_xxx` 只对签发它的那个应用有效，不能从别的 bot 复制过来。配了 `allowedChatGroups` 时至少要有一个管理员 |
 | `ownerOpenId` | 显式指定主管理员 `ou_xxx`。只有它仍在 `allowedUsers` 里时才算数；不填时取 `allowedUsers` 里第一个人 |
+| `ownerUnionId` | 用 `on_xxx` 显式指定主管理员，可在同一人的多个 bot 间复制。这个 `on_xxx` 必须同时写在 `allowedUsers` 里并解析成功才算数；与 `ownerOpenId` 同时填写时两者必须是同一个人，否则视为未指定主管理员 |
 | `allowedChatGroups` | 可对话的群（`oc_xxx`）。群里任何人都能和 bot 对话，管理操作仍只认 `allowedUsers` |
 | `p2pOpen` | `true` 时飞书应用可用范围内的任何人都能私聊 bot（只能对话）。群聊不受影响 |
 | `oncallChats` | oncall 绑定：`[{ "chatId": "oc_xxx", "workingDir": "~/projects/foo" }]`。见 [oncall](/oncall) |
@@ -393,12 +458,70 @@ botmux 用 app-server 协议运行 Codex 时，拿不到 Codex App 内置的 Chr
 | `scratchDenyPaths` | 仅 `scratch`：额外遮住的路径。botmux 自己的凭证总是遮住的 |
 | `sandboxNetwork` | 默认 `true` 保留网络；`false` 断开普通网络出口 |
 | `sandboxNetworkPolicy` | 按公网 / 内网分别过滤目标 IP 的高级网络策略 |
-| `credentialsSourceDir` | 沙盒 bot 每次启动时从这个目录复制 CLI 登录凭证，而不是用本机共享的登录。适合一台机器多个账号 |
+| `sandboxWithholdBotSecret` | 仅 `oncall`，默认关闭。开启后沙盒里读不到这个 Bot 的飞书 App Secret，`botmux send` / `history` / `quoted` 一律由沙盒外的 daemon 代为执行。见[文件沙盒](/sandbox#withhold-bot-secret) |
+| `credentialsSourceDir` | `claude-code` bot 每次冷启动时从这个目录复制登录凭证，而不是用本机共享的登录，白名单隔离（oncall）或关闭沙盒时可用，scratch 会拒绝启动。未开沙盒时会改用 bot 专属数据目录；适合一台机器多个账号 |
 | `codexAuthSync` | Codex 登录策略：`shared`（默认）沿用全局登录；`isolated` 始终用这个 bot 自己的 `CODEX_HOME`，不读也不复制全局凭证 |
 | `triggerUserAuth` | 默认关闭。开启后，会话里的 `lark-cli` 等工具以「发这条消息的人」自己的授权调用；没授权的人会收到授权链接 |
 | `larkToolBinding` | 默认开启：会话里的 `lark-cli` 默认用当前 bot 的应用身份调用，可用 `--as user`、`--profile` 切换。设 `false` 完全不注入 bot 凭据 |
 
 > ZMX 后端没法执行文件沙盒，开着沙盒的配置组合会直接拒绝启动，见 [ZMX 后端](/zmx)。
+
+### 受保护的本地 MCP 能力
+
+本地 stdio MCP 服务可以在插件私有的 `mcp/index.json` 中申请一个可选受保护能力。能力 ID 对 Botmux 是不透明数据；通用说明使用非业务 fixture：
+
+```json
+{
+  "transport": "stdio",
+  "command": ["node", "./mcp/server.js"],
+  "protectedCapability": "fixture.secret.v1"
+}
+```
+
+Streamable HTTP MCP 服务不能申请 `protectedCapability`，同时声明两者的插件描述会被拒绝。插件描述不提供密钥来源、主体策略或隔离规则；这些绑定只来自机器级配置。
+
+在 `bots.json` 中，`plugins` 数组只负责为当前 Bot 启用已安装插件：
+
+```json
+{
+  "plugins": ["fixture-plugin"]
+}
+```
+
+不要在 `bots.json` 中保存受保护能力绑定、密钥来源、密钥值或灰度状态。运维人员在机器级 `~/.botmux/config.json` 中绑定不透明能力 ID：
+
+```json
+{
+  "protectedMcpCapabilities": {
+    "fixture.secret.v1": {
+      "enabled": false,
+      "allowedPluginIds": ["fixture-plugin"],
+      "secret": {
+        "source": "file",
+        "path": ".botmux/secrets/fixture-protected-secret"
+      },
+      "principal": "verified-human-email",
+      "containmentProfile": "local-stdio-secret-v1",
+      "isolation": {
+        "protectedHomePaths": [".fixture-credential"],
+        "redactEnv": ["FIXTURE_AUTH_TOKEN"]
+      }
+    }
+  }
+}
+```
+
+省略 `enabled` 时默认关闭，JSON 布尔值 `true` 启用绑定，布尔值 `false` 关闭绑定。字符串 `"true"`、数字 `1` 等非布尔值会使整条能力记录被拒绝。secret 只支持 `{ "source": "file", "path": "<Home 相对路径>" }`；路径以 daemon 账户的可信 Home 为根，不接受绝对路径、`.`、`..` 或软链。运维人员预先创建当前用户拥有、精确权限为 `0600` 的非空普通文件，文件大小最多 64 KiB。Botmux 不会修复不安全文件，也不会在 daemon 启动时捕获或缓存密钥；每次新 worker fork 前现读文件，并逐级固定目录 fd 后以 no-follow 打开，拒绝中间路径或叶子的软链及替换竞态重定向。
+
+密钥只经一次性 fd 通道提供给获准 MCP，不进入 argv、通用环境或日志。文件轮换对下一次 worker fork 生效，已运行 MCP 保留本次启动获得的密钥，需重建该会话才能更新。每个有效配置的 secret 文件自动加入所有相关会话的沙箱 deny，即使 Bot 未启用匹配插件或能力关闭；额外 `protectedHomePaths` 仍按匹配插件生效。`redactEnv` 以及无效旧 `source: "env"` 记录中可辨识的合法变量名会按当前配置从 worker、模型和插件通用环境清除；旧环境来源不会授权写能力。修改机器配置沿用全局配置的短缓存刷新规则。
+
+MCP 进程启动时，如果能力已关闭或未 provision、插件不在 `allowedPluginIds` 中、配置的隔离前提不满足，或 daemon 无法提供一次性通道，Botmux 会改用不带受保护密钥文件描述符的普通 stdio transport 启动服务。服务仍可启动并提供只读工具；该连接上的 `tools/call` 不会收到 `botmuxTrustedPrincipal` 或 `botmuxGrantedCapabilities`，插件必须对受保护写入失败关闭。
+
+`principal` 是每次 `tools/call` 的授权条件，不是 MCP 进程启动条件。如果全局绑定、插件 allowlist、隔离前提和 daemon 通道在启动时均已成功，长驻 MCP 进程可能已持有一次性密钥，即使后续某次调用缺少所需的已验证真人主体或其它调用级授权条件。Botmux 会在该次调用中省略 `botmuxTrustedPrincipal` 和 `botmuxGrantedCapabilities`，插件必须拒绝受保护写入。插件必须在**每一次**受保护写操作中重新校验 `botmuxTrustedPrincipal` 以及 `botmuxGrantedCapabilities` 是否包含当前能力 ID，不得把上一轮主体、能力或授权结果缓存到进程级状态后复用；任一字段缺失、不匹配或过期都必须失败关闭。只要匹配的插件已启用，即使能力本身关闭，配置的隔离路径和环境变量清理仍然生效。
+
+迁移旧环境密钥时，先把密钥写入上述安全文件并将配置改为 `source: "file"`，再从 daemon 启动源移除旧变量并重启 daemon；仅 `delete process.env` 不能擦除旧进程的 `/proc/<pid>/environ`。新增或改变密钥文件路径前，须先结束并重建旧 CLI 会话，使新的文件 deny 生效；不要仅靠热更新撤回旧进程访问。建议固定路径后以安全文件原子替换轮换。存在受保护文件或其它需隔离的身份配置时，裸宿主 one-shot 自动标题生成会跳过并保留占位标题，不影响会话正文的读取能力。
+
+同一个 stdio MCP 子进程重启后，一次性密钥通道目前不会再次交付，受保护工具会退回只读；需重建会话恢复。不同出站策略收集入口的用户错误提示尚待统一。
 
 ### 按触发人身份调用 CLI（`triggerUserAuth`） {#trigger-user-auth}
 
@@ -417,9 +540,11 @@ botmux 用 app-server 协议运行 Codex 时，拿不到 Codex App 内置的 Chr
 规则：
 
 - 只有 `enabled` 写成 `true` 才算开。`tools` 不写表示覆盖全部工具；写了不认识的工具名会直接报错，不会悄悄降级。
+- 可选 `capabilities` 按能力逐项开关：`lark-user`（飞书用户身份，`lark-cli --as user`）、`bytecloud`（ByteCloud：bytedcli、codebase、git push、bitscli / bits-cli，同一个开关）、`meego`（仅 `bytedcli meego`，独立的 `meegle` 命令不受管）。写了不认识的值会直接报错。不写时由 `tools` 推导（`lark-cli` → `lark-user`，`bytedcli` → `bytecloud` + `meego`）。`bytecloud` / `meego` 没开时对应命令保持原生：直接用这台机器自己的登录态，botmux 不做任何干预。`lark-user` 没开时要分两种：只写 `tools` 的旧配置（不写 `capabilities`）行为与上游一致，`lark-cli --as user` 仍用当轮触发人自己的授权；只有**显式写了 `capabilities` 且不含 `lark-user`** 时，`lark-cli --as user` 才原生执行——用这台机器自己的 lark-cli 配置和登录，botmux 不注入凭据、不发授权请求（`botmux auth request` 对 lark-cli 返回 `lark_user_auth_disabled`）。
 - 没授权过的人调用时，命令会被拒绝，拒绝信息里附带授权链接。AI 也会自己用 `botmux auth request` 把链接发给这个人（见 [Agent 自助发起授权](/cli-commands#agent-auth-request)），或者让他在话题里发 `/login`。授权完成后重试即可。
-- 绝不会退回到 Bot 或其他人的身份代跑。`bytedcli` 没有 Bot 身份，没授权就是失败。
-- 可选字段：`credentialSource`（`auto` 默认 / `platform` 只用中心化平台 / `local` 只用本机扫码）、`delegateOnMention`（默认 `true`，见 [@ 交接带上发起人身份](/permissions#delegate-on-mention)）、`gitHost`（让该代码平台的 git 推送也按当轮身份鉴权）。
+- 绝不会退回到 Bot 或其他人的身份代跑，也没有「退回机器登录态」的选项。旧配置里的 `fallback` 字段会被忽略。`bytedcli` 没有 Bot 身份，没授权就是失败。
+- 可选字段：`credentialSource`（`auto` 默认 / `platform` 只用[中心化平台](/platform) / `local` 只用本机扫码）、`delegateOnMention`（默认 `true`，见 [@ 交接带上发起人身份](/permissions#delegate-on-mention)）、`allowSpeakerSwitch`（默认 `false`：设为 `true` 后，多人话题里才能在某一条命令前加 `BOTMUX_AS=<open_id>` 用本轮另一位发言人的身份执行；默认关闭时 `BOTMUX_AS` 一律被拒）、`gitHost`（让该代码平台的 git 推送也按当轮身份鉴权）。
+- 共享 Linux 开发机可设置 `triggerUserAuth.gitCommitIdentity: true`。会话 PATH 中的 Git 包装器会在每次执行 `commit`、`commit-tree`、`merge`、`cherry-pick`、`revert`、`rebase`、`am` 和 `pull` 时核验本轮触发人，用其邮箱作为默认作者与提交者。核验失败会拒绝这些操作（包括快进 pull）。Git 保留重放提交的原作者，显式指定身份仍按 Git 规则生效；受管路径上会清理环境中的 `GIT_AUTHOR_*` / `GIT_COMMITTER_*` 身份变量，shell 配置里的导出不能覆盖已核验的触发人。绝对路径与 Git 别名不在覆盖范围内。受管命令暂不支持 `BOTMUX_AS`，会拒绝执行；oncall 禁网或 slirp 隔离 daemon loopback 时，该组合会在会话启动时被拒绝。此项默认关闭，启动会话时生效，也可在 Dashboard 该 Bot 设置的「安全」区开关。
 
 #### 升级注意：旧格式授权要重新 `/login` {#legacy-user-token}
 
@@ -433,18 +558,20 @@ v3.20 起，botmux 自己保存的飞书用户授权按「应用 + 授权人」�
 
 | 字段 | 说明 |
 |------|------|
-| `replyCardMode` | `legacy`（默认）：进度和答复分开发；`unified`：同一轮的进度、工具调用和最终答复都更新在一张卡里。支持未开沙盒的 Claude Code / Codex / Grok / TraeX / Pi 普通会话，从下一轮生效 |
+| `replyCardMode` | `legacy`（默认）：进度和答复分开发；`unified`：同一轮的进度、工具调用和最终答复都更新在一张卡里。支持未开沙盒的 Claude Code / Codex / Grok / TraeX / Pi / Kimi 普通会话，从下一轮生效 |
 | `replyCardShowTools` | 仅 `unified`：设 `false` 隐藏卡里的工具调用，思考摘要和进度照常显示 |
 | `disableStreamingCard` | `true` 时不发实时终端状态卡。Web 终端照常运行，最终答复照常发送 |
 | `hiddenStreamingCardButtons` | 隐藏实时卡上的按钮，可选 `output`、`terminal`、`writeLink`、`compact`、`stop`、`close`。例如 `["terminal", "writeLink", "close"]`。也可用 `/botconfig set hiddenStreamingCardButtons terminal,close` |
 | `pinStreamingCard` | `true` 时自动置顶当前的实时状态卡，默认关闭。置顶失败不影响其它功能。单个群可以用 `/card pin off` 关掉 |
 | `cotEnabled` | 默认开启：用飞书原生「思考过程」消息实时展示模型的思考和工具调用。单个群可用 `/cot off` 关掉 |
 | `usageDisplay` | Context / Token 用量显示在哪：`streaming`（默认，实时卡正文）、`footer`（答复卡页脚）、`off`（不显示）。只影响显示，不影响用量统计。旧字段 `showUsageInCardFooter: false` 等同 `off` |
+| `showUsageQuota` | 是否在卡片用量行中显示 `5h` / `7d` 账号周期额度，默认开启；设 `false` 仅隐藏 `5h` / `7d`，仍保留上下文占用、token 统计、自定义扩展段与模型名。只影响显示，不影响后台额度检测 |
 | `cardFooterExtension` | 在用量后面追加几段自定义文字，内容来自你配置的命令：`{"command": "<命令>", "refreshSeconds": 60}`。命令交给 `/bin/sh -c` 执行，每个 bot 跑一份；`refreshSeconds` 默认 60，范围 10–3600。输出按行（或 `{"segments": [...]}`）取最多 4 段，每段最多 40 字。命令超过 3 秒算失败，失败时沿用上次结果，连续 10 分钟没成功就不显示。见[实时流式卡片](/cards) |
 | `brandLabel` | 卡片底部签名。不填显示默认的 `botmux` 链接；`""` 隐藏；其它文字原样显示（支持 markdown）。Dashboard「全局设置 → 飞书卡片」里的总开关关掉时，所有 bot 都不显示签名 |
 | `replyCardActions` | 普通答复卡上显示一个紧凑的操作菜单（打开终端 / 切换模型 / 关闭会话）。默认关闭 |
-| `askOptionLayout` | `botmux ask` 选项按钮的排布：`compact`（默认，自动换行）或 `vertical`（每行一个，长选项更好读） |
+| `askOptionLayout` | 已不影响排版：提问卡现在每个选项一行勾选框。旧值 `compact` / `vertical` 仍可保留，不会报错 |
 | `writableTerminalLinkInCard` | `true` 时卡片里直接放可写终端链接（看得到卡片的人都能操作终端）。默认藏在「获取写权限」按钮后面，只私发给点击的人 |
+| `goalStatusCard` | `true` 时，Codex / TRAE 会话设定原生目标后发一张目标状态卡，原地更新状态和 CLI 累计时长；默认关闭。静默、私有回复、文档、会议等会话不显示 |
 | `privateCard` | `true` 时 `/card` 只发给管理员可见的私有卡片，只在普通群有效，且不会实时刷新 |
 | `silentTurnReactions` | `true` 时，关了实时卡的会话不再给消息贴「冲!」/ ✅ 表情 |
 | `receivedReactionEmoji` / `doneReactionEmoji` | 换掉「已收到」/「已完成」表情（飞书 emoji_type），默认 `GoGoGo` / `DONE`。把两者设成一样，可以避免 CLI 提前判定空闲时过早出现 ✅ |
@@ -464,7 +591,7 @@ Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直�
 | --- | --- | --- |
 | `replyFooterEnabled` | 开 | 整个页脚（含分隔线和语音按钮）的总开关 |
 | `replyFooterBrand` | 开 | 品牌签名，仍受 `brandLabel` 和全局签名开关约束 |
-| `replyFooterModel` | 开 | 模型名、思考强度和后端规格 |
+| `replyFooterModel` | 开 | 最终答复页脚和飞书动态单卡处理中摘要行的模型名、思考强度和后端规格 |
 | `replyFooterUsage` | 开 | 页脚里的用量，只在 `usageDisplay: "footer"` 时显示 |
 | `replyFooterRecipients` | 开 | 「发送给」以及对应的 @ 通知；正文里的 @ 不受影响 |
 | `replyFooterVoice` | 开 | 配了语音服务时的「语音总结」按钮 |
@@ -501,35 +628,68 @@ Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直�
 
 | 字段 | 说明 |
 |------|------|
-| `replyDelivery` | 最终答复怎么送到飞书。`send`（除 Doubao 外所有 CLI 的默认）：模型自己执行 `botmux send`；`transcript`：botmux 从 CLI 的会话记录里自动取本轮最后的回答发出去。见下方说明 |
+| `replyDelivery` | 最终答复怎么送到飞书。`send`（除 Doubao 外所有 CLI 的默认）：模型自己执行 `botmux send`；`transcript`（自动转发最终回复，默认关闭，按需显式开启；Doubao 默认开启）：botmux 从 CLI 的会话记录里自动取本轮最后的回答发出去。见下方说明 |
 | `senderTag` | 默认开启：每条转给 CLI 的消息都带一个 `<sender ... />` 标签，告诉模型是谁在说话。只有写 `false` 才关闭 |
 | `senderTagHideEmail` | 默认关闭。开启后 `<sender>` 标签里不带邮箱，姓名和 ID 保留 |
+| `hideLocalAddresses` | 默认关闭：模型回复原样发到飞书。开启后把开发机路径和本机服务地址挡在回复外。见下方[隐藏开发机地址](#hide-local-addresses) |
 | `promptInjection` | `"default"`（默认）或 `"none"`。`none` 是零注入模式：botmux 不加任何系统提示和提醒，只传任务原文和附件，并自动回传最终答复。见下方说明 |
-| `envelopeInjection` | 仅 Claude Code：`auto` 时把每轮的提醒内容改由 hook 注入，终端输入框里只剩消息本身；默认 `off` 保持原样 |
 | `topicUnavailablePolicy` | 原话题被删除或不可用时怎么办。见[原话题不可用策略](/topic-unavailable-policy) |
 | `turnResults` | 提供每一轮的结构化结果，供外部系统读取。见[单轮结果](/turn-results) |
 
-### 转写回复（`replyDelivery: "transcript"`）
+> Claude Code 在本地后端且已安装 `UserPromptSubmit` hook 时，默认通过 hook 注入每轮上下文（输入框只保留消息本身；零注入、远端后端、非回环沙盒或未安装 hook 时自动回退内联）。旧配置中已有的 `envelopeInjection` 字段会被兼容忽略，不会引起解析报错。
 
-Doubao 默认就是 `transcript`（它的工具命令跑在账号级常驻进程里，模型自己 `botmux send` 容易发错话题，详见[多 CLI 适配器](/adapters)）。其它 CLI 默认 `send`，模型要自己执行 `botmux send` 才能把答复发到飞书。改成 `transcript` 后，botmux 自动从 CLI 的会话记录里取本轮最后一段回答发出去，模型直接作答就行。
+### Codex 空答复补交
+
+在需要试点的机器人条目中同时启用以下两个字段，然后重新加载该机器人。设置对新受理的消息生效。
+
+```json
+{
+  "durableImReplies": true,
+  "imEmptyReplyRecovery": true
+}
+```
+
+`durableImReplies` 为应答消息保留投递回执。`imEmptyReplyRecovery` 默认关闭。开启后，如果 Codex 在真人私聊或群内明确 @ 机器人的回合以空正文结束，Botmux 会先检查原答复是否已送达或正在投递。原生记录里有完整、归属明确的最终文字时，Botmux 可以向原话题补交一次。只有进展时，消息会标明缺少完整答复，交付状态保持未完成。补交只处理已有结果，原任务的业务操作只执行原来那一次。用户进入下一轮、原投递结果未知或后台任务仍在运行时，Botmux 会跳过自动补发。
+
+补交原文和列出已验证的进展都无需配置模型。需要模型为多条进展排序时，可使用该机器人专用的本地模型代理。配置放在 `<dataDir>/im-delivery-model-proxy/<larkAppId>/`。代理监听 `127.0.0.1`，`config.json` 只允许该客户端访问 `im-delivery-<larkAppId>`，指向原轮模型，`client-token` 存放对应的私有凭据。两个文件的权限设为 `0600`。
+
+### 自动转发最终回复（`replyDelivery: "transcript"`）
+
+除 Doubao 外，所有 CLI 默认都是 `send`（模型自己执行 `botmux send` 把答复发到飞书）；Doubao 默认是 `transcript`（它的工具命令跑在账号级常驻进程里，模型自己 `botmux send` 容易发错话题，详见[多 CLI 适配器](/adapters)）。
+
+对支持读取会话记录的 CLI，你可以按需显式开启「自动转发最终回复」（`replyDelivery: "transcript"`）：开启后，botmux 自动从 CLI 的会话记录里取本轮最后一段回答发到飞书，模型直接作答即可，不用自己执行 `botmux send`。
 
 开启后有三个变化：
 
-1. 系统提示里不再教模型用 `botmux send`。确实需要发附件、跨 bot @ 时，模型可以通过内置的 `botmux-send` skill 自己找到用法。
+1. 系统提示改成由 botmux 自动转发最终回复，不再把 `botmux send` 当作必填回复通道，也不禁止发进度更新或确认消息。仅在多 bot 协作提示里保留如何用 `botmux send --mention` / `--mention-back` 回复和 @ 别的 bot；附件、卡片、跨群等用法留在内置 `botmux-send` skill 按需查阅。
 2. 每轮不再附带 `<botmux_reminder>` 提醒。
 3. 私聊，或只有管理员和这个 bot 的 1 对 1 群里，消息不再包 `<user_message>` 壳和 `<sender/>` 标签，模型看到的就是原文。
 
-支持的 CLI：Claude Code、Codex、TraeX、CoCo、Hermes、MTR、Pi、Oh My Pi、ebsd、Grok、Cursor、Doubao。Antigravity 只在零注入模式下采集回答，显式设置会被拒绝；如果写好后又把 CLI 换成不支持的，运行时自动回到 `send`，不会丢答复。Cursor 和 Doubao 在 `sandbox: "scratch"` 下不支持 transcript（设置被拒，默认值运行时回到 `send`）；oncall 沙盒不受影响。
+支持的 CLI：Claude Code、Codex、TraeX、CoCo、Hermes、MTR、Pi、Oh My Pi、ebsd、Grok、Cursor、Doubao。其余 CLI（如 Antigravity、OpenCode、Relay、codex-app）不支持开启；Antigravity 只在零注入模式下采集回答，显式设置会被拒绝。如果写好 `transcript` 后又把 CLI 换成不支持的，运行时自动回到 `send`，不会丢答复。`sandbox: "scratch"` 下只有 Claude Code、Codex、TraeX 的会话记录在宿主侧读得到，其余 CLI 在 scratch 下运行时回到 `send`（Cursor、Doubao 显式设置 `transcript` 会被拒）；`oncall` 沙盒下 Hermes 例外：它的适配器没有把 `~/.hermes/state.db` 挂载到宿主，运行时同样回落 `send`；其它 CLI 的 oncall 沙盒不受影响。
 
-```text
-/botconfig set replyDelivery transcript   # 开启
-/botconfig set replyDelivery send         # 显式用回 botmux send（Doubao 不推荐）
-/botconfig unset replyDelivery            # 回到默认
+**开启方式**：
+
+- **Dashboard**：进入「Bot 配置 → 高级 → 回复投递」，打开「自动转发最终回复」开关（开启会写入 `replyDelivery: "transcript"`，关闭会写入 `replyDelivery: "send"`；当前 CLI 或沙盒不支持时开关是灰的）。
+- **`bots.json`**：在对应 bot 配置项里显式写：
+
+```json
+{ "replyDelivery": "transcript" }
 ```
 
-- 每轮的提醒和外壳从下一轮起变化；系统提示是会话启动时定的，已经在跑的会话要 `/restart` 才换。
-- 代价：1 对 1 会话没有了 `<user_message>` / `<sender>` 结构，`/adopt` 不再把它认作 botmux 自己的会话。
-- Dashboard 里「转写回复模式」开关改的就是这个字段，当前 CLI 不支持时开关是灰的。
+- **飞书命令**：
+
+```text
+/botconfig set replyDelivery transcript   # 开启自动转发最终回复
+/botconfig set replyDelivery send         # 显式使用 botmux send（Doubao 不推荐）
+/botconfig unset replyDelivery            # 回到该 CLI 的默认（除 Doubao 外为 send）
+```
+
+- 改了 `replyDelivery` 后，每轮的提醒和外壳从下一轮起变化；系统提示和最终回复的转发方式跟着 CLI 进程走，`/restart` 或会话重新拉起 CLI 后才换。daemon 重启后接回仍在运行的 CLI（tmux 等持久后端）时，沿用这个 CLI 启动时的方式。
+- 从 v3.59.25–v3.59.29 升级到默认改回 `send` 的版本后：未显式配置 `replyDelivery` 的 bot，新建会话或 `/restart` 后回到 `send`；已在跑、未重新拉起的持久终端继续沿用启动时的模式，不丢回复。显式写了 `"transcript"` 的 bot 照常保持开启。
+- 旧版 pane 没有启动快照时，首次重连推断出的兼容值会冻结到会话记录；后续 daemon 重连不再跟随 live 配置变化，切换 CLI 时才重算。若在首次升级重连**之前**就已编辑 `replyDelivery`、但还没重启 CLI，历史配置没有证据可精确还原，请主动 `/restart` 一次，让提示与转发门控统一到新配置。
+- bot 之间协作不变：要回复或 @ 别的 bot 协作、派活、回报，仍然用 `botmux send --mention`（或 `--mention-back`），最终回复卡不会自动 @ 对方 bot。
+- 静默定时任务不变：它的最终回复从来不发到群里，满足通知条件时仍由模型 `botmux send`。
+- 代价：1 对 1 会话没有了 `<user_message>` / `<sender>` 结构，`/adopt` 不再按内容把它认作 botmux 自己的会话（按会话 ID 排除仍然生效）。
 
 ### 关掉发言人标签（`senderTag: false`）
 
@@ -545,7 +705,24 @@ Doubao 默认就是 `transcript`（它的工具命令跑在账号级常驻进程
 - 代价：Dashboard 的会话洞察没法再从标签判断发言人类型，`/adopt` 识别 botmux 会话时少了一条线索。
 - Dashboard 里「发言人标签」开关改的就是这个字段。
 
-### 零注入模式（`promptInjection: "none"`）
+### 隐藏开发机地址（`hideLocalAddresses`） {#hide-local-addresses}
+
+飞书用户在自己的客户端里看回复，打不开开发机上的文件和本机服务。bot 给别人用时可以打开这个开关；只给自己用、需要在回复里看到排障路径的保持默认关闭。
+
+```text
+/botconfig set hideLocalAddresses on
+/botconfig set hideLocalAddresses off
+```
+
+默认关闭时，回复和卡片原样发出，提示里也不加相关规则。开启后：
+
+- 模型的回复（`botmux send`、自动转发的最终答复、动态单卡、思考过程消息、文档评论回复）发到飞书前，开发机上的绝对路径、`file://` 这类本地协议和本机服务地址会被替换：工作目录里的源码换成仓库相对路径，其它换成「【内部文件】」；技能链接只保留名称。`/dev/null`、`/proc` 这类不指向用户文件的系统路径保留。
+- 系统提示里加一条完整规则（每个会话一次），每轮提醒里加一句，要求模型不放这类地址，文件改用附件或真实可访问的链接。
+- 卡片按钮或链接指向本机地址时整条拒发，模型会收到 `LOCAL_ADDRESS_OUTBOUND_REJECTED`；botmux 自己生成的 Web 终端、Dashboard 链接照常发送。
+- 回复处理和每轮提醒立即生效；系统提示里的完整规则从下一个新会话起生效。
+- Dashboard「Bot 配置 → 消息卡片 → 开发机地址」里的开关改的就是这个字段。
+
+### 零注入模式（`promptInjection: "none"`） {#zero-prompt-injection}
 
 适合「主 bot 派活、子 bot 专心执行」的多 Agent 流水线，或者你就是不想让 botmux 往 prompt 里加任何东西。
 
@@ -558,7 +735,7 @@ Doubao 默认就是 `transcript`（它的工具命令跑在账号级常驻进程
 
 - **只传任务原文和附件**：不加 botmux 的系统提示、每轮提醒、身份信息、角色、白板、记忆和技能目录。CLI 自己的系统提示和项目里的 `AGENTS.md` 照常由 CLI 处理。
 - **自动回传答复**：从 CLI 的会话记录里取最终答复发回飞书，默认 @ 本轮发任务的人；答复里点名群里其它 bot（如 `@Reviewer`）会自动换成真正的飞书 @。
-- **支持的 CLI**：Claude Code、Codex、TraeX、CoCo、Hermes、MTR、Pi、Oh My Pi、ebsd、Grok、Cursor、Doubao、Antigravity。后端限本机的 tmux / pty / zellij / herdr / zmx（Antigravity 不支持 zmx）；Cursor、Antigravity 不支持 `scratch` 沙盒。暂不支持远端后端和 v3 工作流。
+- **支持的 CLI**：Claude Code、Codex、TraeX、CoCo、Hermes、MTR、Pi、Oh My Pi、ebsd、Grok、Cursor、Doubao、Antigravity。后端限本机的 tmux / pty / zellij / herdr / zmx / hc（Antigravity 不支持 zmx）；Cursor、Antigravity 不支持 `scratch` 沙盒；Hermes 不支持 `oncall` 沙盒（`~/.hermes/state.db` 未挂载到宿主）。暂不支持远端后端和 v3 工作流。
 
 技术细节见 [`docs/zero-prompt-injection.md`](https://github.com/deepcoldy/botmux/blob/master/docs/zero-prompt-injection.md)。
 
@@ -573,6 +750,7 @@ Doubao 默认就是 `transcript`（它的工具命令跑在账号级常驻进程
 | `autoStartOnGroupJoinPrompt` | 入群自动开工时的第一轮任务。不填时，bot 会先看看群里的上下文；没人派活就报告自己已就绪 |
 | `autoStartOnGroupJoinSeed` | 入群时先发的那条开场消息的文字，不填用内置文案 |
 | `autoStartOnGroupJoinGateRequired` | `true` 时，入群自动开工还必须有一条匹配的 `chat.bot_added` 同步 [Hook](/hooks) 明确放行，否则静默不开工。适合只让特定的群自动开工 |
+| `autoStartOnGroupJoinAnchor` | 普通群里入群会话挂在哪。默认 `"reply-mode"`，跟随群的回复模式；`"latest-message"` 时不发开场消息，直接在群里最新一条已有消息（跳过系统消息、已撤回消息和本 bot 自己的消息）的话题里开会话，适合外部平台先发一条上下文消息再拉 bot 的群。没有可用消息或读取失败时按默认处理。话题群和 `new-topic` 模式不受影响。若要锚定其他机器人发的消息（如平台卡片），还需授权 `im:message.group_msg.include_bot:read`，否则列表里只有用户消息 |
 | `autoStartExcludedChats` | 这些群里不自动开工（入群和新话题都算），被 @ 时照常响应 |
 | `groupJoinCommandEnabled` / `groupJoinCommand` | 被拉进任意群时，直接在本机执行一条命令，不起会话、不经过模型。和 `autoStartOnGroupJoin` 互不影响，也不要求群里有管理员。同样需要订阅 `im.chat.member.bot.added_v1` |
 
@@ -581,6 +759,14 @@ Doubao 默认就是 `transcript`（它的工具命令跑在账号级常驻进程
 - 不经过 shell，要用管道、重定向就写成 `bash -c '…'`；只带最少的环境变量（不含应用密钥）。
 - stdin 收到 JSON：`{event:"chat.bot_added", larkAppId, chatId, operatorOpenId, emittedAt}`；也可以读环境变量 `BOTMUX_JOIN_CHAT_ID` / `BOTMUX_JOIN_LARK_APP_ID` / `BOTMUX_JOIN_OPERATOR_OPEN_ID`。
 - 10 分钟没结束会被强制结束。
+
+### 上线欢迎语（`welcomeMessage`） {#welcome-message}
+
+填一段文字，机器人首次成功上线后会私聊主管理员（见 `ownerOpenId`）一次。用 `botmux setup add` / `botmux setup edit` 的 `--welcome-message "…"` 或 `--welcome-message-file <文件>` 设置，edit 传 `--welcome-message -` 清空；Dashboard 里暂时不能改。`--welcome-message` 的值始终按原文发送，以 `@` 开头也不会当成文件路径。
+
+- 发送记录在 daemon 数据目录的 `welcome-sent/<AppID>.json`，发过之后重启不再发，改欢迎语内容也不会重发。删掉这个文件可以让它重发，但距上次发送不到 1 小时的会被飞书去重。
+- 发送失败、还解析不到主管理员时不影响启动，下次启动重试。
+- core-only（`apiOnly`）bot 和多副本部署（`BOTMUX_COORDINATION_MODE=primary`，各副本不共享发送记录）不发送，daemon 日志里会写明原因。
 
 ## 群消息监听 {#message-listener}
 
@@ -796,7 +982,7 @@ bot 被拉进飞书视频会议后，可以按「会议角色」去做事，比�
 - 每一层里，一个变量要么「设置」要么「去掉」。「恢复继承」就是删掉本层的条目，值回落到下一层。
 - `PATH`、`HOME` 可以覆盖，不能去掉。
 - 每一层的「设置」和「去掉」加起来不超过 4 KB（tmux 单条命令有长度上限）。超出时保存会被拒绝；已经超出的老配置，往小了改总是允许的。
-- 对 tmux / zellij / zmx 会话，「去掉」在会话启动的最后一步执行，所以 tmux server 全局环境和 shell 启动文件带进来的同名变量也会被去掉。
+- 对 tmux / zellij / zmx / hc 会话，「去掉」在会话启动的最后一步执行，所以 tmux server 全局环境和 shell 启动文件带进来的同名变量也会被去掉。
 - 开着 lark-cli 应用绑定时，`ZDOTDIR` / `BASH_ENV` 由 botmux 接管；开着按触发人鉴权时，`GIT_ASKPASS` / `GIT_CONFIG_*` 也由它接管，这些变量在这个 bot 上不能设置或去掉。
 - 老配置不用迁移：`env` 就是 Bot 层的「设置」；没写 `envUnset` / `sessionEnv` 时一切和以前一样。
 - riff / mojo 后端的会话不在本机运行，只会带上本 bot 的 `env`，全局层和「去掉」对它们不生效。
@@ -837,7 +1023,7 @@ bot 被拉进飞书视频会议后，可以按「会议角色」去做事，比�
 
 **什么时候生效**：下次会话冷启动时生效；命令行离线修改只改文件，daemon 下次启动时读取。daemon 重启恢复会话时，如果旧会话的策略和现在不一致，会先关掉旧会话再重新启动，确认不了就拒绝启动。CLI 已经读到的环境没法热撤回。
 
-**覆盖范围**：严格模式覆盖 botmux 自己启动的 PTY、tmux、zellij、zmx 会话，以及本机 Codex / TraeX App Server 和标题生成等子进程。tmux / zellij 不再加载 `launchShell` 的启动文件，而是用干净环境直接启动 CLI，所以 PATH、nvm、mise 等要靠基线或你显式配置提供。没有 `TERM` 时默认用 `xterm-256color`。
+**覆盖范围**：严格模式覆盖 botmux 自己启动的 PTY、tmux、zellij、zmx、hc 会话，以及本机 Codex / TraeX App Server 和标题生成等子进程。tmux / zellij / hc 不再加载 `launchShell` 的启动文件，而是用干净环境直接启动 CLI，所以 PATH、nvm、mise 等要靠基线或你显式配置提供。没有 `TERM` 时默认用 `xterm-256color`。
 
 **不支持的情况**：Herdr、Riff、Mojo、Forge 启动模式、adopt 外部进程和外部 App Server 还做不到同样的隔离，开严格模式会拒绝这些路径。CLI 自己读取的配置和凭证文件、文件权限、云端账号也不在这个策略的隔离范围内。
 
@@ -849,6 +1035,10 @@ bot 被拉进飞书视频会议后，可以按「会议角色」去做事，比�
 | `proxyMode` 不填，且任一区域是 `block` / `allowlist` / `denylist` | 有非空代理值就拒绝启动 |
 | `proxyMode: "reject"` | 有非空代理值就拒绝启动 |
 | `proxyMode: "trusted-egress"` | 可以保留显式放行的代理；网络规则要允许连到代理的 IP 和端口，最终访问哪些目标由代理自己的 ACL 控制 |
+
+上表的通用代理委托只适用于普通会话。插件已冻结受保护 HTTP 出站策略时，`trusted-egress` 与任务代理变量均会明确拒绝，不能反复添加该配置消除报错；模型连接使用受保护模型桥，目前仅支持 Codex。详见[网络沙盒文档](sandbox.md)。
+
+`trusted-egress` 不创建代理、不自动授权环境变量、不保证 CLI 会使用代理；允许代理出口不等于限制代理后的业务目标。若模型依赖代理，不能只删掉 `inherit` 中的代理名称来让配置通过：应显式选择可信出口并配置出口规则与部署层 ACL，或先准备可直连的模型认证、获准目标 CIDR / 端口和 DNS，再移除代理授权。tmux 等持久后端、adopt 和外部 App Server 的拒绝门禁不会因 `trusted-egress` 或 `envPolicy` 放开。
 
 网络策略本身要求 Linux、本地 PTY 后端和 `sandbox: "oncall"`，详见[文件与网络沙盒](/sandbox)。
 

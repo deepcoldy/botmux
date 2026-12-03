@@ -3,17 +3,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
-import { spawnSyncTsScript } from './helpers/ts-runner.js';
+import { createCliCaptureRunner } from './helpers/cli-capture-runner.js';
 import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
 import { TurnReplyCardStore } from '../src/services/turn-reply-card.js';
 import { buildTurnReplyCard } from '../src/im/lark/turn-reply-card.js';
 import { OncallGroupStore } from '../src/services/oncall-group-store.js';
+import { attachOncallGroupButton } from '../src/im/lark/oncall-group.js';
 import { projectGroupContextCard } from '../src/im/lark/group-context-card.js';
 import { setGroupContextSettings } from '../src/services/group-context-settings-store.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import { bindGroupContextDelivery, confirmGroupContextDelivery, getDeliveredGroupContextSeqs, writePreparedGroupContext } from '../src/services/group-context-delivery-store.js';
 import { groupContextEpoch } from '../src/services/group-context-prompt.js';
 import { DEFAULT_BRAND_LABEL } from '../src/im/lark/md-card.js';
+import { REPLY_CARD_MENU_ACTION } from '../src/im/lark/reply-card-actions.js';
 import {
   shouldEmitEmptyCompletedBridgeFallback,
   type BridgeSendMarker,
@@ -21,15 +23,211 @@ import {
 import MarkdownIt from 'markdown-it';
 
 const fixture = fileURLToPath(new URL('./fixtures/send-reply-card-capture.ts', import.meta.url));
+const runCaptureCli = createCliCaptureRunner({ fixturePath: fixture });
 const key = { larkAppId: 'cli_test', sessionId: 'sid_reply', turnId: 'om_turn' };
 const presentation = { showProcess: true, showToolResults: true, canStop: true };
 
 describe('real CLI send into a running reply card', () => {
-  it.each([
+  it.concurrent.each([
+    { cliId: 'traex', timing: 'first', unified: true },
+    { cliId: 'traex', timing: 'final', unified: true },
+    { cliId: 'codex', timing: 'final', unified: true },
+    { cliId: 'codex', timing: 'final', unified: true, notify: true },
+    { cliId: 'claude-code', timing: 'final', unified: false },
+  ])('keeps a bare send as progress and attaches Oncall to the final answer ($cliId/$timing/$unified notify=$notify)', async ({ cliId, timing, unified, notify }) => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-send-kind-'));
+    const dataDir = join(root, 'data');
+    try {
+      mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+      writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify({ sessionId: key.sessionId, turnId: key.turnId }));
+      writeFileSync(join(root, 'bots.json'), JSON.stringify([{
+        larkAppId: key.larkAppId, larkAppSecret: 'fixture', cliId,
+        replyCardMode: unified ? 'unified' : 'legacy', cotEnabled: false, replyCardNativeCot: true,
+        oncallGroup: { enabled: true, chatIds: ['oc_test'], button: { timing, minTurns: 1 } },
+      }]));
+      seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
+        ...key, status: 'active', cliId, chatId: 'oc_test', rootMessageId: 'om_root',
+        scope: 'thread', chatType: 'group', workingDir: root,
+      } });
+      const store = new TurnReplyCardStore(dataDir);
+      if (unified) await store.prepare(key, { mode: 'unified', nativeCot: true, chatId: 'oc_test', rootId: 'om_root' });
+      const send = (kind?: string) => runCaptureCli(['send',
+        ...(kind === 'final' && notify ? ['--mention', 'ou_cfd751381de9686a255c242a0bc3e160:First', '--mention', 'ou_1367f33ee36907e7bac05391b726d068:Second'] : ['--no-mention']),
+        ...(kind ? ['--response-kind', kind] : []), 'A complete answer.'], {
+        cwd: fileURLToPath(new URL('..', import.meta.url)),
+        env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+          BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId,
+          BOTMUX_DAEMON_IPC_PORT: '49501', BOTMUX_TEST_NATIVE_COT_BARRIER: 'ready' },
+        timeout: 30_000,
+      });
+      const unclassified = await send();
+      expect(unclassified.status, String(unclassified.stderr)).toBe(0);
+      if (!unified || timing === 'first') expect(String(unclassified.stdout)).toContain('CAPTURE_REPLY=');
+      else {
+        expect(String(unclassified.stdout)).not.toContain('CAPTURE_REPLY=');
+        expect(String(unclassified.stdout)).toContain('"delivered":false');
+      }
+      if (!unified) return;
+      expect(store.read(key)).toMatchObject({ progress: ['A complete answer.'] });
+      expect(store.read(key)?.finalCard).toBeUndefined();
+      const final = await send('final');
+      expect(final.status, String(final.stderr)).toBe(0);
+      await store.update(key, { kind: 'terminal', phase: 'completed' }, {
+        beforeEffect: () => {}, isWithdrawn: () => false,
+        send: async () => { throw new Error('terminal must reuse the published answer'); }, patch: async () => {},
+        render: record => {
+          const raw = buildTurnReplyCard(record, { showProcess: false, showToolResults: false, canStop: false });
+          return notify ? attachOncallGroupButton(raw, { enabled: true, chatIds: ['oc_test'], button: { timing, minTurns: 1 } },
+            'oc_test', 'group', { appId: key.larkAppId, sessionId: key.sessionId, questionId: key.turnId, phase: 'final' }) : raw;
+        },
+      });
+      const record = store.read(key)!;
+      if (notify) {
+        const captures = String(final.stdout).split('\n').filter(line => line.startsWith('CAPTURE_REPLY='));
+        expect(captures).toHaveLength(1);
+        expect(captures[0]).toContain('ou_cfd751381de9686a255c242a0bc3e160');
+        expect(captures[0]).toContain('ou_1367f33ee36907e7bac05391b726d068');
+        expect(captures[0]).toContain('A complete answer.');
+        expect(record.phase).toBe('completed');
+        expect(record.messageId).toBeUndefined();
+        expect(record.externalFinal).toBe(true);
+        return;
+      }
+      expect(record.finalDelivered).toBe(true);
+      expect(record.finalSource).toBe('explicit');
+      const card = JSON.parse(record.lastCard!);
+      expect(card.body.elements.some((element: any) => element.element_id === 'botmux_turn_status')).toBe(false);
+      expect(record.lastCard).toContain('A complete answer.');
+      expect(record.lastCard).toContain('oncall_group_create');
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 35_000);
+
+  it.concurrent.each([
+    { barrier: 'ready', visible: true },
+    { barrier: 'ready-hidden', visible: false },
+    { barrier: 'ready-legacy', visible: false },
+  ])('lets only a live native thinking display take over bare progress ($barrier)', async ({ barrier, visible }) => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-native-visible-cli-'));
+    const dataDir = join(root, 'data');
+    try {
+      mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+      writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify({ sessionId: key.sessionId, turnId: key.turnId }));
+      writeFileSync(join(root, 'bots.json'), JSON.stringify([{ larkAppId: key.larkAppId, larkAppSecret: 'fixture', cliId: 'codex', replyCardMode: 'unified', replyCardNativeCot: true }]));
+      seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
+        ...key, status: 'active', cliId: 'codex', larkAppId: key.larkAppId, chatId: 'oc_test', rootMessageId: 'om_root',
+        scope: 'thread', chatType: 'group', workingDir: root,
+      } });
+      const store = new TurnReplyCardStore(dataDir);
+      store.prepareSync(key, { mode: 'unified', nativeCot: true, chatId: 'oc_test', rootId: 'om_root' });
+      const result = await runCaptureCli(['send', '--no-mention', 'Still checking the logs'], {
+        cwd: fileURLToPath(new URL('..', import.meta.url)),
+        env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+          BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId,
+          BOTMUX_DAEMON_IPC_PORT: '49501', BOTMUX_TEST_NATIVE_COT_BARRIER: barrier },
+        timeout: 30_000,
+      });
+      expect(result.status, String(result.stderr)).toBe(0);
+      const stdout = String(result.stdout);
+      expect(stdout).toContain('CAPTURE_NATIVE_READY');
+      const record = store.read(key)!;
+      expect(record).toMatchObject({ nativeCotReady: true, progress: ['Still checking the logs'] });
+      if (visible) {
+        expect(stdout).not.toContain('CAPTURE_REPLY=');
+        expect(stdout).toContain('"delivered":false');
+        expect(record).toMatchObject({ nativeCotVisible: true });
+        expect(record.messageId).toBeUndefined();
+      } else {
+        expect(stdout.split('\n').filter(line => line.startsWith('CAPTURE_REPLY='))).toHaveLength(1);
+        expect(record.nativeCotVisible).toBeUndefined();
+        expect(record.messageId).toBeTruthy();
+      }
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 35_000);
+
+  it.concurrent('marks only a final in this conversation as closing the turn, and completes a lost mark on retry', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-external-final-cli-'));
+    const dataDir = join(root, 'data');
+    try {
+      mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+      writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify({ sessionId: key.sessionId, turnId: key.turnId }));
+      writeFileSync(join(root, 'bots.json'), JSON.stringify([{ larkAppId: key.larkAppId, larkAppSecret: 'fixture', cliId: 'codex', replyCardMode: 'unified', replyCardNativeCot: true }]));
+      seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
+        ...key, status: 'active', cliId: 'codex', larkAppId: key.larkAppId, chatId: 'oc_test', rootMessageId: 'om_root',
+        scope: 'thread', chatType: 'group', workingDir: root,
+      } });
+      const store = new TurnReplyCardStore(dataDir);
+      const topLevelTurn = key;
+      const notifyTurn = { ...key, turnId: 'om_turn_notify' };
+      for (const turn of [topLevelTurn, notifyTurn]) store.prepareSync(turn, { mode: 'unified', nativeCot: true, chatId: 'oc_test', rootId: 'om_root' });
+      const sendFinal = (turnId: string, ...args: string[]) => {
+        writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify({ sessionId: key.sessionId, turnId }));
+        return runCaptureCli(['send', ...args, '--response-kind', 'final', 'Answer for everyone'], {
+          cwd: fileURLToPath(new URL('..', import.meta.url)),
+          env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+            BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: turnId, BOTMUX_LARK_APP_ID: key.larkAppId,
+            BOTMUX_DAEMON_IPC_PORT: '49501', BOTMUX_TEST_NATIVE_COT_BARRIER: 'ready' },
+          timeout: 30_000,
+        });
+      };
+      // A final posted at the group's top level leaves this topic without a closing message.
+      const elsewhere = await sendFinal(topLevelTurn.turnId, '--no-mention', '--top-level');
+      expect(elsewhere.status, String(elsewhere.stderr)).toBe(0);
+      expect(String(elsewhere.stdout)).toContain('CAPTURE_REPLY=');
+      expect(store.read(topLevelTurn)?.externalFinal).toBeUndefined();
+      // A final that notifies others stays in this topic and closes the turn.
+      const first = await sendFinal(notifyTurn.turnId, '--mention', 'ou_cfd751381de9686a255c242a0bc3e160:First');
+      expect(first.status, String(first.stderr)).toBe(0);
+      expect(String(first.stdout)).toContain('CAPTURE_REPLY=');
+      expect(store.read(notifyTurn)?.externalFinal).toBe(true);
+      // The mark is lost after delivery; the model retries the same final.
+      const notifyPath = join(store.directory, `${store.id(notifyTurn)}.json`);
+      const lost = JSON.parse(readFileSync(notifyPath, 'utf8'));
+      delete lost.externalFinal;
+      writeFileSync(notifyPath, JSON.stringify(lost));
+      const retry = await sendFinal(notifyTurn.turnId, '--mention', 'ou_cfd751381de9686a255c242a0bc3e160:First');
+      expect(retry.status, String(retry.stderr)).toBe(0);
+      expect(String(retry.stdout)).toContain('"replayed":true');
+      expect(String(retry.stdout)).not.toContain('CAPTURE_REPLY=');
+      expect(store.read(notifyTurn)?.externalFinal).toBe(true);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 70_000);
+
+  it.concurrent.each(['ready', 'denied'])('waits for the native thinking barrier before its first answer (%s)', async barrier => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-native-order-cli-'));
+    const dataDir = join(root, 'data');
+    try {
+      mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+      writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify({ sessionId: key.sessionId, turnId: key.turnId }));
+      writeFileSync(join(root, 'bots.json'), JSON.stringify([{ larkAppId: key.larkAppId, larkAppSecret: 'fixture', cliId: 'codex', replyCardMode: 'unified' }]));
+      seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
+        ...key, status: 'active', cliId: 'codex', larkAppId: key.larkAppId, chatId: 'oc_test', rootMessageId: 'om_root',
+        scope: 'thread', chatType: 'group', workingDir: root,
+      } });
+      await new TurnReplyCardStore(dataDir).prepare(key, { mode: 'unified', nativeCot: true, chatId: 'oc_test', rootId: 'om_root' });
+      const result = await runCaptureCli(['send', '--no-mention', '--response-kind', 'final', 'Ordered answer'], {
+        cwd: fileURLToPath(new URL('..', import.meta.url)),
+        env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+          BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId,
+          BOTMUX_DAEMON_IPC_PORT: '49501', BOTMUX_TEST_NATIVE_COT_BARRIER: barrier },
+        timeout: 30_000,
+      });
+      const lines = String(result.stdout).split('\n');
+      expect(lines.indexOf('CAPTURE_NATIVE_READY')).toBeGreaterThanOrEqual(0);
+      if (barrier === 'ready') {
+        expect(result.status, String(result.stderr)).toBe(0);
+        expect(lines.findIndex(line => line.startsWith('CAPTURE_REPLY='))).toBeGreaterThan(lines.indexOf('CAPTURE_NATIVE_READY'));
+      } else {
+        expect(result.status).not.toBe(0);
+        expect(lines.some(line => line.startsWith('CAPTURE_REPLY='))).toBe(false);
+      }
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it.concurrent.each([
     {
       name: 'Pi current-session --mention',
       cliId: 'pi',
-      sendArgs: ['--mention', 'ou_reviewer:ReviewBot'],
+      sendArgs: ['--mention', 'ou_0dc192ebacc934fda39c86a13fb33369:ReviewBot'],
       deliveryKind: 'current_session_send',
     },
     {
@@ -38,7 +236,10 @@ describe('real CLI send into a running reply card', () => {
       sendArgs: ['--no-mention', '--top-level'],
       deliveryKind: 'detoured_send',
     },
-  ] as const)('records $name as exact empty-final reply evidence', ({ cliId, sendArgs, deliveryKind }) => {
+  ].flatMap(scenario => (['progress', 'final', 'auxiliary'] as const)
+    .map(responseKind => ({ ...scenario, responseKind }))))(
+    'records $name/$responseKind and only treats final as completed delivery',
+    async ({ cliId, sendArgs, deliveryKind, responseKind }) => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-visible-reply-marker-'));
     const dataDir = join(root, 'data');
     const turnId = `om_${cliId}_visible_reply`;
@@ -65,9 +266,11 @@ describe('real CLI send into a running reply card', () => {
         chatType: 'group',
         workingDir: root,
       } });
-      const result = spawnSyncTsScript(
-        fixture,
-        ['send', ...sendArgs, 'Visible result already delivered.'],
+      const result = await runCaptureCli(
+        ['send', ...sendArgs,
+          // A bare send defaults to progress; it must not mask missing final delivery.
+          ...(responseKind === 'progress' ? [] : ['--response-kind', responseKind]),
+          'Visible result already delivered.'],
         {
           cwd: fileURLToPath(new URL('..', import.meta.url)),
           env: {
@@ -78,7 +281,6 @@ describe('real CLI send into a running reply card', () => {
             BOTMUX_SESSION_ID: key.sessionId,
             BOTMUX_LARK_APP_ID: key.larkAppId,
           },
-          encoding: 'utf8',
           timeout: 30_000,
         },
       );
@@ -93,6 +295,7 @@ describe('real CLI send into a running reply card', () => {
         deliveryKind,
         targetChatId: 'oc_test',
         messageId: 'om_separate_message',
+        responseKind,
       });
       expect(shouldEmitEmptyCompletedBridgeFallback({
         sessionId: key.sessionId,
@@ -101,18 +304,18 @@ describe('real CLI send into a running reply card', () => {
         isLocal: false,
         finalText: '',
         terminalStatus: 'completed',
-      }, undefined, markers, false)).toBe(false);
+      }, undefined, markers, false)).toBe(responseKind !== 'final');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
   }, 35_000);
 
-  it.each([
+  it.concurrent.each([
     ['table', '| A | B |\n| --- | --- |\n| 1 | 2 |', 'table'],
     ['image', '![Preview](img_v3_footer_test)', 'column_set'],
     ['chart', '```vega-lite\n{"data":{"values":[{"d":"a","v":1}]},"mark":"bar","encoding":{"x":{"field":"d"},"y":{"field":"v"}}}\n```', 'chart'],
     ['titled chart', '```vega-lite\n{"title":"Sales","data":{"values":[{"d":"a","v":1}]},"mark":"bar","encoding":{"x":{"field":"d"},"y":{"field":"v"}}}\n```', 'chart'],
-  ])('keeps a pure %s final free of Footer while retaining group-context purpose', (_kind, content, tag) => {
+  ])('keeps a pure %s final free of Footer while retaining group-context purpose', async (_kind, content, tag) => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-footer-carrier-'));
     const dataDir = join(root, 'data');
     try {
@@ -124,11 +327,11 @@ describe('real CLI send into a running reply card', () => {
         sessionId: key.sessionId, status: 'active', cliId: 'codex', larkAppId: key.larkAppId,
         chatId: 'oc_test', rootMessageId: 'om_root', scope: 'thread', chatType: 'group', workingDir: root,
       } });
-      const result = spawnSyncTsScript(fixture, ['send', '--no-mention', '--response-kind', 'final', '--image-mode', 'medium', content], {
+      const result = await runCaptureCli(['send', '--no-mention', '--response-kind', 'final', '--image-mode', 'medium', content], {
         cwd: fileURLToPath(new URL('..', import.meta.url)),
         env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
           BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId },
-        encoding: 'utf8', timeout: 30_000,
+        timeout: 30_000,
       });
       expect(result.status, String(result.stderr)).toBe(0);
       const captured = String(result.stdout).split('\n').find(line => line.startsWith('CAPTURE_REPLY='));
@@ -150,7 +353,7 @@ describe('real CLI send into a running reply card', () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
-  it.each<{ cliId: string; configuredCliId: string; frozenCliId?: string; mode?: 'legacy' | 'unified'; layout?: 'result'; footerOff?: boolean }>([
+  it.concurrent.each<{ cliId: string; configuredCliId: string; frozenCliId?: string; mode?: 'legacy' | 'unified'; layout?: 'result'; footerOff?: boolean }>([
     { cliId: 'codex', configuredCliId: 'codex', footerOff: true },
     { cliId: 'claude-code', configuredCliId: 'claude-code', footerOff: true },
     { cliId: 'codex', configuredCliId: 'codex', mode: 'unified', footerOff: true },
@@ -165,13 +368,15 @@ describe('real CLI send into a running reply card', () => {
     { cliId: 'minimax', configuredCliId: 'minimax', frozenCliId: 'codex' },
     { cliId: 'codex', configuredCliId: 'codex', frozenCliId: 'minimax' },
     ...['minimax', 'traex', 'codex', 'claude-code'].map(cliId => ({ cliId, configuredCliId: cliId, mode: 'unified' as const })),
-  ])('repairs reply fences for $cliId (default $configuredCliId, launch $frozenCliId, mode $mode, layout $layout)', ({ cliId, configuredCliId, frozenCliId, mode = 'legacy', layout, footerOff }) => {
+  ])('repairs reply fences for $cliId (default $configuredCliId, launch $frozenCliId, mode $mode, layout $layout)', async ({ cliId, configuredCliId, frozenCliId, mode = 'legacy', layout, footerOff }) => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-send-reply-markdown-'));
     const dataDir = join(root, 'data');
     const runtime = cliId === 'cursor'
       ? { model: 'claude-opus-5-5-high-fast' }
       : { model: 'selected-model', reasoningEffort: 'high' };
-    const content = [ ...(layout ? ['# 依赖检查完成', ''] : []), '实际进程：```plain_text', '123 update', '└ 456 download', '```', '', '配置： ```JSON', '{\"workingDir\":\"/workspace\"}', '```', '', '执行： ```bash', 'echo ready', '```', '', '**请选择：**', '1. 保持下载', '2. 清理残留'].join('\n');
+    const citation = '\uE200cite\uE202turn0search1\uE201';
+    const title = layout ? [`# 依赖检查完成${citation}`, ''] : [];
+    const content = [...title, '实际进程：```plain_text', '123 update', '└ 456 download', '```', '', '配置： ```JSON', '{\"workingDir\":\"/workspace\"}', '```', '', '执行： ```bash', 'echo ready', '```', '', '**请选择：**', '1. 保持下载', '2. 清理残留'].join('\n');
     try {
       writeFileSync(join(root, 'bots.json'), JSON.stringify([{
         larkAppId: key.larkAppId, larkAppSecret: 'test-secret', cliId: configuredCliId, replyCardMode: mode, ...(footerOff ? { replyFooterEnabled: false } : {}),
@@ -184,11 +389,11 @@ describe('real CLI send into a running reply card', () => {
           cliPathOverride: null, wrapperCli: null, model: null, reasoningEffort: null, launchShell: null, startupCommands: [],
         } } : {}),
       } });
-      const result = spawnSyncTsScript(fixture, ['send', '--no-mention', '--response-kind', 'final', ...(layout ? ['--layout', layout] : []), content], {
+      const result = await runCaptureCli(['send', '--no-mention', '--response-kind', 'final', ...(layout ? ['--layout', layout] : []), content], {
         cwd: fileURLToPath(new URL('..', import.meta.url)),
         env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
           BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId },
-        encoding: 'utf8', timeout: 30_000,
+        timeout: 30_000,
       });
       expect(result.status, String(result.stderr)).toBe(0);
       const requests = String(result.stdout).split('\n').filter(line => line.startsWith('CAPTURE_REPLY='))
@@ -222,7 +427,7 @@ describe('real CLI send into a running reply card', () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
-  it.each<{
+  it.concurrent.each<{
     cliId: string; args: string[]; senderIsBot: boolean | undefined; merged: boolean;
     sandbox?: boolean; sandboxEnv?: NodeJS.ProcessEnv; reserveCard?: boolean; oncall?: boolean;
     responseKind?: 'progress' | 'final' | 'auxiliary' | null;
@@ -233,26 +438,28 @@ describe('real CLI send into a running reply card', () => {
     { cliId: 'traex', args: ['--mention-back'], senderIsBot: false, merged: true },
     { cliId: 'traex', args: ['--no-mention'], senderIsBot: false, merged: true, responseKind: 'progress' },
     { cliId: 'traex', args: ['--no-mention'], senderIsBot: false, merged: false, sandbox: true },
-    { cliId: 'traex', args: ['--mention', 'ou_other'], senderIsBot: false, merged: false },
+    { cliId: 'traex', args: ['--mention', 'ou_bbb8a7001a23792d9ecee879da159939'], senderIsBot: false, merged: false },
     { cliId: 'pi', args: ['--mention-back'], senderIsBot: false, merged: true },
     { cliId: 'pi', args: ['--no-mention'], senderIsBot: false, merged: true, responseKind: 'progress' },
     { cliId: 'pi', args: ['--no-mention'], senderIsBot: false, merged: false, sandbox: true },
-    { cliId: 'pi', args: ['--mention', 'ou_other'], senderIsBot: false, merged: false },
+    { cliId: 'pi', args: ['--mention', 'ou_bbb8a7001a23792d9ecee879da159939'], senderIsBot: false, merged: false },
     { cliId: 'grok', args: ['--no-mention'], senderIsBot: false, merged: true, responseKind: 'progress' },
     { cliId: 'grok', args: ['--no-mention'], senderIsBot: false, merged: false, sandbox: true },
-    { cliId: 'claude-code', args: ['--mention', 'ou_requester'], senderIsBot: false, merged: true },
+    { cliId: 'claude-code', args: ['--mention', 'ou_f0b80d752021feb176cb5e31b597c7dd'], senderIsBot: false, merged: true },
     { cliId: 'claude-code', args: ['--no-mention'], senderIsBot: false, merged: true },
-    { cliId: 'claude-code', args: ['--mention', 'ou_other'], senderIsBot: false, merged: false },
+    { cliId: 'claude-code', args: ['--mention', 'ou_bbb8a7001a23792d9ecee879da159939'], senderIsBot: false, merged: false },
     { cliId: 'claude-code', args: ['--mention-back'], senderIsBot: true, merged: false },
     { cliId: 'claude-code', args: ['--mention-back'], senderIsBot: undefined, merged: false },
     { cliId: 'claude-code', args: ['--no-mention'], senderIsBot: false, merged: false, sandbox: true },
     { cliId: 'codex', args: ['--no-mention'], senderIsBot: false, merged: false, sandbox: true },
     { cliId: 'claude-code', args: ['--no-mention'], senderIsBot: false, merged: false, sandboxEnv: { BOTMUX_READ_ISOLATION: '1' } },
     { cliId: 'codex', args: ['--no-mention'], senderIsBot: false, merged: false, sandboxEnv: { BOTMUX_SANDBOX: '1' } },
+    { cliId: 'codex', args: ['--no-mention'], senderIsBot: false, merged: false, sandboxEnv: { BOTMUX_SANDBOX: 'oncall' } },
+    { cliId: 'claude-code', args: ['--no-mention'], senderIsBot: false, merged: false, sandboxEnv: { BOTMUX_SANDBOX: 'scratch' } },
     { cliId: 'claude-code', args: ['--no-mention'], senderIsBot: false, merged: false, sandbox: true, reserveCard: false },
     { cliId: 'claude-code', args: ['--no-mention'], senderIsBot: false, merged: true, oncall: true },
     { cliId: 'codex', args: ['--no-mention'], senderIsBot: false, merged: true, oncall: true },
-    { cliId: 'claude-code', args: ['--mention', 'ou_other'], senderIsBot: false, merged: false, oncall: true },
+    { cliId: 'claude-code', args: ['--mention', 'ou_bbb8a7001a23792d9ecee879da159939'], senderIsBot: false, merged: false, oncall: true },
     { cliId: 'claude-code', args: ['--no-mention'], senderIsBot: false, merged: false, reserveCard: false, responseKind: 'progress' },
     { cliId: 'claude-code', args: ['--no-mention'], senderIsBot: false, merged: false, reserveCard: false, responseKind: 'auxiliary' },
     { cliId: 'claude-code', args: ['--no-mention'], senderIsBot: false, merged: false, reserveCard: false, responseKind: null },
@@ -271,10 +478,10 @@ describe('real CLI send into a running reply card', () => {
       seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
         ...key, status: 'active', cliId, cliSessionId: 'native_reply', workerGeneration: 1, sandbox, chatId: 'oc_test', rootMessageId: 'om_root',
         scope: 'thread', chatType: 'group', workingDir: root,
-        replyTargets: { [key.turnId]: { updatedAt: new Date().toISOString(), senderOpenId: 'ou_requester',
-          participants: [{ openId: 'ou_requester', isBot: senderIsBot }] } },
+        replyTargets: { [key.turnId]: { updatedAt: new Date().toISOString(), senderOpenId: 'ou_f0b80d752021feb176cb5e31b597c7dd',
+          participants: [{ openId: 'ou_f0b80d752021feb176cb5e31b597c7dd', isBot: senderIsBot }] } },
         turnReplyContexts: { [key.turnId]: { target: { mode: 'thread', rootMessageId: 'om_root' },
-          replyTargetSenderOpenId: 'ou_requester', replyTargetSenderIsBot: senderIsBot } },
+          replyTargetSenderOpenId: 'ou_f0b80d752021feb176cb5e31b597c7dd', replyTargetSenderIsBot: senderIsBot } },
       } });
       await setGroupContextSettings('oc_test', { enabled: true }, dataDir);
       const binding = { appId: key.larkAppId, chatId: 'oc_test', sessionId: key.sessionId, turnId: key.turnId, workerGeneration: 1,
@@ -291,11 +498,11 @@ describe('real CLI send into a running reply card', () => {
         await store.update(key, { kind: 'start' }, io);
         await store.update(key, { kind: 'tools', tools: [{ id: 'tool1', name: 'Read', subject: 'README.md' }] }, io);
       }
-      const result = spawnSyncTsScript(fixture, ['send', ...args, ...(responseKind ? ['--response-kind', responseKind] : []), 'Hello! 这是完整答复。'], {
+      const result = await runCaptureCli(['send', ...args, ...(responseKind ? ['--response-kind', responseKind] : []), 'Hello! 这是完整答复。'], {
         cwd: fileURLToPath(new URL('..', import.meta.url)),
         env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
           BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId, ...sandboxEnv },
-        encoding: 'utf8', timeout: 30_000,
+        timeout: 30_000,
       });
       expect(result.status, String(result.stderr)).toBe(0);
       const requests = String(result.stdout).split('\n').filter(line => line.startsWith('CAPTURE_REPLY='))
@@ -381,13 +588,53 @@ describe('real CLI send into a running reply card', () => {
     }
   }, 35_000);
 
-  it.each([
+  // The daemon's menu callback does not re-check the sandbox, so this send-side
+  // exclusion is the only gate on the reply-card action menu.
+  it.concurrent.each([
+    { sandboxEnv: {}, menu: true },
+    { sandboxEnv: { BOTMUX_SANDBOX: '1' }, menu: false },
+    { sandboxEnv: { BOTMUX_SANDBOX: 'oncall' }, menu: false },
+    { sandboxEnv: { BOTMUX_SANDBOX: 'scratch' }, menu: false },
+  ])('final send with replyCardActions env=$sandboxEnv carries the action menu: $menu', async ({ sandboxEnv, menu }) => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-send-reply-menu-'));
+    const dataDir = join(root, 'data');
+    try {
+      mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+      writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify({
+        sessionId: key.sessionId, turnId: key.turnId,
+      }));
+      writeFileSync(join(root, 'bots.json'), JSON.stringify([{
+        larkAppId: key.larkAppId, larkAppSecret: 'test-secret', cliId: 'claude-code',
+        replyCardMode: 'legacy', replyCardActions: true,
+      }]));
+      seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
+        sessionId: key.sessionId, status: 'active', cliId: 'claude-code', larkAppId: key.larkAppId,
+        chatId: 'oc_test', rootMessageId: 'om_root', scope: 'thread', chatType: 'group', workingDir: root,
+      } });
+      const result = await runCaptureCli(['send', '--no-mention', '--response-kind', 'final', 'Hello! 这是完整答复。'], {
+        cwd: fileURLToPath(new URL('..', import.meta.url)),
+        env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+          BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId, ...sandboxEnv },
+        timeout: 30_000,
+      });
+      expect(result.status, String(result.stderr)).toBe(0);
+      const requests = String(result.stdout).split('\n').filter(line => line.startsWith('CAPTURE_REPLY='))
+        .map(line => JSON.parse(line.slice('CAPTURE_REPLY='.length)));
+      expect(requests).toHaveLength(1);
+      expect(requests[0].body.content).toContain('Hello! 这是完整答复。');
+      expect(requests[0].body.content.includes(`"action":"${REPLY_CARD_MENU_ACTION}"`)).toBe(menu);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 35_000);
+
+  it.concurrent.each([
     ['isolated (no host secret): hands the row to the daemon', false],
     // A CLI's own sandbox (e.g. a workspace-write policy) can deny the store
     // write while the host secret stays readable: the row must still reach
     // the daemon instead of being dropped.
     ['host secret readable (CLI-own sandbox): still hands the row to the daemon', true],
-  ])('when the feedback store cannot be opened — %s', (_label, hostSecret) => {
+  ])('when the feedback store cannot be opened — %s', async (_label, hostSecret) => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-send-index-'));
     const dataDir = join(root, 'data');
     try {
@@ -420,17 +667,17 @@ describe('real CLI send into a running reply card', () => {
         workingDir: root,
         replyTargets: { [key.turnId]: {
           updatedAt: new Date().toISOString(),
-          senderOpenId: 'ou_requester',
-          participants: [{ openId: 'ou_requester', isBot: false }],
+          senderOpenId: 'ou_f0b80d752021feb176cb5e31b597c7dd',
+          participants: [{ openId: 'ou_f0b80d752021feb176cb5e31b597c7dd', isBot: false }],
         } },
         turnReplyContexts: { [key.turnId]: {
           target: { mode: 'thread', rootMessageId: 'om_root' },
-          replyTargetSenderOpenId: 'ou_requester',
+          replyTargetSenderOpenId: 'ou_f0b80d752021feb176cb5e31b597c7dd',
           replyTargetSenderIsBot: false,
         } },
       } });
 
-      const result = spawnSyncTsScript(fixture, [
+      const result = await runCaptureCli([
         'send', '--no-mention', '--response-kind', 'final', 'Indexed final',
       ], {
         cwd: fileURLToPath(new URL('..', import.meta.url)),
@@ -446,7 +693,6 @@ describe('real CLI send into a running reply card', () => {
           BOTMUX_DAEMON_IPC_PORT: '7951',
           BOTMUX_TEST_DURABLE_SEND: '1',
         },
-        encoding: 'utf8',
         timeout: 30_000,
       });
 
@@ -478,7 +724,7 @@ describe('real CLI send into a running reply card', () => {
     }
   }, 35_000);
 
-  it('routes a primary-mode final through daemon durable IPC without direct Lark delivery or card PATCH', () => {
+  it.concurrent('routes a primary-mode final through daemon durable IPC without direct Lark delivery or card PATCH', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-send-durable-'));
     const dataDir = join(root, 'data');
     try {
@@ -504,17 +750,17 @@ describe('real CLI send into a running reply card', () => {
         workingDir: root,
         replyTargets: { [key.turnId]: {
           updatedAt: new Date().toISOString(),
-          senderOpenId: 'ou_requester',
-          participants: [{ openId: 'ou_requester', isBot: false }],
+          senderOpenId: 'ou_f0b80d752021feb176cb5e31b597c7dd',
+          participants: [{ openId: 'ou_f0b80d752021feb176cb5e31b597c7dd', isBot: false }],
         } },
         turnReplyContexts: { [key.turnId]: {
           target: { mode: 'thread', rootMessageId: 'om_root' },
-          replyTargetSenderOpenId: 'ou_requester',
+          replyTargetSenderOpenId: 'ou_f0b80d752021feb176cb5e31b597c7dd',
           replyTargetSenderIsBot: false,
         } },
       } });
 
-      const result = spawnSyncTsScript(fixture, [
+      const result = await runCaptureCli([
         'send', '--no-mention', '--response-kind', 'final', 'Durable final',
       ], {
         cwd: fileURLToPath(new URL('..', import.meta.url)),
@@ -530,7 +776,6 @@ describe('real CLI send into a running reply card', () => {
           BOTMUX_DAEMON_IPC_PORT: '7951',
           BOTMUX_TEST_DURABLE_SEND: '1',
         },
-        encoding: 'utf8',
         timeout: 30_000,
       });
 
@@ -555,7 +800,7 @@ describe('real CLI send into a running reply card', () => {
 
       const attachment = join(root, 'attachment.txt');
       writeFileSync(attachment, 'must not upload');
-      const blocked = spawnSyncTsScript(fixture, [
+      const blocked = await runCaptureCli([
         'send', '--no-mention', '--response-kind', 'auxiliary', '--files', attachment,
         'Unsupported multi-effect send',
       ], {
@@ -572,7 +817,6 @@ describe('real CLI send into a running reply card', () => {
           BOTMUX_DAEMON_IPC_PORT: '7951',
           BOTMUX_TEST_DURABLE_SEND: '1',
         },
-        encoding: 'utf8',
         timeout: 30_000,
       });
       expect(blocked.status).toBe(2);
@@ -584,10 +828,10 @@ describe('real CLI send into a running reply card', () => {
     }
   }, 35_000);
 
-  it.each([
+  it.concurrent.each([
     { choice: 'independent', token: 'botmux-as:v1:independent' },
     { choice: 'suggestion', token: 'botmux-as:v1:suggestion' },
-  ] as const)('sends a bare --as $choice with empty stdin: the body is synthesized downstream', ({ choice, token }) => {
+  ] as const)('sends a bare --as $choice with empty stdin: the body is synthesized downstream', async ({ choice, token }) => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-send-as-empty-'));
     const dataDir = join(root, 'data');
     try {
@@ -613,8 +857,7 @@ describe('real CLI send into a running reply card', () => {
         chatType: 'group',
         workingDir: root,
       } });
-      const result = spawnSyncTsScript(
-        fixture,
+      const result = await runCaptureCli(
         ['send', '--as', choice, '--no-mention'],
         {
           cwd: fileURLToPath(new URL('..', import.meta.url)),
@@ -628,7 +871,6 @@ describe('real CLI send into a running reply card', () => {
             BOTMUX_LARK_APP_ID: key.larkAppId,
           },
           input: '',
-          encoding: 'utf8',
           timeout: 30_000,
         },
       );
@@ -643,7 +885,7 @@ describe('real CLI send into a running reply card', () => {
     }
   }, 35_000);
 
-  it('reports the --as usage error (not the empty-body error) for a bad --as with empty stdin', () => {
+  it.concurrent('reports the --as usage error (not the empty-body error) for a bad --as with empty stdin', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-send-as-bad-'));
     const dataDir = join(root, 'data');
     try {
@@ -659,8 +901,7 @@ describe('real CLI send into a running reply card', () => {
         sessionId: key.sessionId, status: 'active', cliId: 'claude-code', larkAppId: key.larkAppId,
         chatId: 'oc_test', rootMessageId: 'om_root', scope: 'thread', chatType: 'group', workingDir: root,
       } });
-      const result = spawnSyncTsScript(
-        fixture,
+      const result = await runCaptureCli(
         ['send', '--as', 'bogus', '--no-mention'],
         {
           cwd: fileURLToPath(new URL('..', import.meta.url)),
@@ -674,7 +915,6 @@ describe('real CLI send into a running reply card', () => {
             BOTMUX_LARK_APP_ID: key.larkAppId,
           },
           input: '',
-          encoding: 'utf8',
           timeout: 30_000,
         },
       );
@@ -687,7 +927,7 @@ describe('real CLI send into a running reply card', () => {
     }
   }, 35_000);
 
-  it('top-level send includes brand footer as a standalone card', async () => {
+  it.concurrent('top-level send includes brand footer as a standalone card', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-send-toplevel-'));
     const dataDir = join(root, 'data');
     try {
@@ -703,7 +943,7 @@ describe('real CLI send into a running reply card', () => {
         chatId: 'oc_test', rootMessageId: 'om_root', scope: 'thread', chatType: 'group', workingDir: root,
       } });
 
-      const result = spawnSyncTsScript(fixture, [
+      const result = await runCaptureCli([
         'send', '--no-mention', '--top-level', 'Top level announcement',
       ], {
         cwd: fileURLToPath(new URL('..', import.meta.url)),
@@ -716,7 +956,6 @@ describe('real CLI send into a running reply card', () => {
           BOTMUX_TURN_ID: key.turnId,
           BOTMUX_LARK_APP_ID: key.larkAppId,
         },
-        encoding: 'utf8',
         timeout: 30_000,
       });
 
@@ -734,24 +973,24 @@ describe('real CLI send into a running reply card', () => {
 
 
 describe('Riff footer host policy in a warm sandbox', () => {
-  it.each([
+  it.concurrent.each([
     { disk: {}, env: '{"replyFooterEnabled":false}', hidden: true },
     { disk: { replyFooterEnabled: true }, env: '{"replyFooterEnabled":false}', hidden: true },
     { disk: { replyFooterEnabled: false }, env: '{}', hidden: false },
     { disk: { replyFooterEnabled: false }, env: '{invalid', hidden: false },
-  ])('honors host policy $env instead of stale disk $disk', ({ disk, env, hidden }) => {
+  ])('honors host policy $env instead of stale disk $disk', async ({ disk, env, hidden }) => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-riff-footer-'));
     try {
       writeFileSync(join(root, 'bots.json'), JSON.stringify([{
         larkAppId: key.larkAppId, larkAppSecret: 'stale-secret', cliId: 'riff', ...disk,
       }]));
-      const result = spawnSyncTsScript(fixture, ['send', '--no-mention', '--response-kind', 'final', 'BODY'], {
+      const result = await runCaptureCli(['send', '--no-mention', '--response-kind', 'final', 'BODY'], {
         cwd: fileURLToPath(new URL('..', import.meta.url)),
         env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: join(root, 'data'), BOTS_CONFIG: join(root, 'bots.json'),
           BOTMUX_LARK_APP_ID: key.larkAppId, BOTMUX_LARK_APP_SECRET: 'host-secret',
           BOTMUX_SESSION_ID: key.sessionId, BOTMUX_CHAT_ID: 'oc_test', BOTMUX_ROOT_MESSAGE_ID: 'om_root',
           BOTMUX_TURN_ID: key.turnId, BOTMUX_REPLY_FOOTER: env },
-        encoding: 'utf8', timeout: 30_000,
+        timeout: 30_000,
       });
       expect(result.status, String(result.stderr)).toBe(0);
       const requests = String(result.stdout).split('\n').filter(line => line.startsWith('CAPTURE_REPLY='))
@@ -767,7 +1006,7 @@ describe('Riff footer host policy in a warm sandbox', () => {
 
 
 describe('normal CLI send reply rendering snapshot', () => {
-  it.each([false, true])('uses measured timing independently of usage and footer master=%s', (hidden) => {
+  it.concurrent.each([false, true])('uses measured timing independently of usage and footer master=%s', async (hidden) => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-send-render-'));
     const dataDir = join(root, 'data');
     try {
@@ -780,7 +1019,7 @@ describe('normal CLI send reply rendering snapshot', () => {
       } });
       mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
       writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify({ sessionId: key.sessionId, turnId: key.turnId }));
-      const result = spawnSyncTsScript(fixture, ['send', '--no-mention', '--response-kind', 'final', 'TIMED BODY'], {
+      const result = await runCaptureCli(['send', '--no-mention', '--response-kind', 'final', 'TIMED BODY'], {
         cwd: fileURLToPath(new URL('..', import.meta.url)),
         env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
           BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId,
@@ -788,7 +1027,7 @@ describe('normal CLI send reply rendering snapshot', () => {
             usage: { context: null, tokens: null }, footerPreferences: { replyFooterEnabled: !hidden },
             consoleUrl: 'https://m-example.botmux.example/',
             timing: { executionDurationMs: 5000, waitingDurationMs: 2000, executionInProgress: true },
-          }) }, encoding: 'utf8', timeout: 30_000,
+          }) }, timeout: 30_000,
       });
       expect(result.status, String(result.stderr)).toBe(0);
       expect(String(result.stdout)).toContain('CAPTURE_RENDER_QUERY=?turnId=om_turn');
@@ -811,11 +1050,11 @@ describe('CLI local fallback snapshot selects the host console entry', () => {
   // is unreachable, so the CLI builds the render snapshot itself — the second
   // production generation point that must carry consoleUrl.
   const consoleEntry = 'https://m-mtest.console.example.com/';
-  it.each([
+  it.concurrent.each([
     { name: 'remote on + bound', remoteAccess: true, bound: true, linked: true },
     { name: 'remote on + unbound', remoteAccess: true, bound: false, linked: false },
     { name: 'remote off + bound', remoteAccess: false, bound: true, linked: false },
-  ])('$name', ({ remoteAccess, bound, linked }) => {
+  ])('$name', async ({ remoteAccess, bound, linked }) => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-local-console-'));
     const dataDir = join(root, 'data');
     try {
@@ -833,11 +1072,11 @@ describe('CLI local fallback snapshot selects the host console entry', () => {
         sessionId: key.sessionId, status: 'active', cliId: 'codex', larkAppId: key.larkAppId,
         chatId: 'oc_test', rootMessageId: 'om_root', scope: 'thread', chatType: 'group', workingDir: root,
       } });
-      const result = spawnSyncTsScript(fixture, ['send', '--no-mention', '--response-kind', 'final', 'LOCAL FALLBACK BODY'], {
+      const result = await runCaptureCli(['send', '--no-mention', '--response-kind', 'final', 'LOCAL FALLBACK BODY'], {
         cwd: fileURLToPath(new URL('..', import.meta.url)),
         env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
           BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId },
-        encoding: 'utf8', timeout: 30_000,
+        timeout: 30_000,
       });
       expect(result.status, String(result.stderr)).toBe(0);
       // The daemon snapshot route was unreachable: nothing should have answered it.
@@ -849,6 +1088,32 @@ describe('CLI local fallback snapshot selects the host console entry', () => {
       expect(card).toContain('LOCAL FALLBACK BODY');
       expect(card).toContain(DEFAULT_BRAND_LABEL);
       expect(card.includes(`](${consoleEntry})`)).toBe(linked);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 35_000);
+});
+
+
+describe('session Oncall after the CLI turn lease retires', () => {
+  it.concurrent('retains the proven session turn and group on an independently sent final card', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-oncall-retired-turn-')); const dataDir = join(root, 'data');
+    try {
+      writeFileSync(join(root, 'bots.json'), JSON.stringify([{ larkAppId: key.larkAppId, larkAppSecret: 'test-secret', cliId: 'claude-code',
+        replyCardMode: 'legacy', oncallGroup: { enabled: true, chatIds: ['oc_test'], flowMode: 'classify', formDisplay: 'thread_card' } }]));
+      seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: { sessionId: key.sessionId, status: 'active', cliId: 'claude-code',
+        larkAppId: key.larkAppId, chatId: 'oc_test', rootMessageId: 'om_root', scope: 'thread', chatType: 'group', workingDir: root } });
+      const source = { appId: key.larkAppId, sessionId: key.sessionId, chatId: 'oc_test', messageId: 'om_progress', questionId: key.turnId, answer: '' };
+      const store = new OncallGroupStore(dataDir); store.registerTurn(key.larkAppId, key.sessionId, key.turnId); store.recordSource(source);
+      store.claim(source); store.finish(source, { status: 'succeeded', openChatId: 'oc_existing' }, store.getRequest(source)!.attemptId);
+      const result = await runCaptureCli(['send', '--no-mention', '--response-kind', 'final', 'Delivered final'], {
+        cwd: fileURLToPath(new URL('..', import.meta.url)), env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir,
+          BOTS_CONFIG: join(root, 'bots.json'), BOTMUX_SESSION_ID: key.sessionId, BOTMUX_LARK_APP_ID: key.larkAppId }, timeout: 30_000 });
+      expect(result.status, String(result.stderr)).toBe(0);
+      const delivered = String(result.stdout).split('\n').find(line => line.startsWith('CAPTURE_REPLY='));
+      expect(delivered).toContain('oncall_group_join');
+      expect(delivered).not.toContain('oncall_group_create');
+      expect(store.getRequest(source)?.openChatId).toBe('oc_existing');
+      expect(store.findSource(key.larkAppId, 'om_separate_message')?.questionId).toBe(key.turnId);
+      store.recordSource(source); expect(store.latest(key.larkAppId, key.sessionId)?.messageId).toBe('om_separate_message');
     } finally { rmSync(root, { recursive: true, force: true }); }
   }, 35_000);
 });

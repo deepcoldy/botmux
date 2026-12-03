@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 // Build a self-contained botmux single-file executable with `bun build --compile`.
 // RUN WITH BUN (uses the programmatic Bun.build API + a build plugin):
-//   bun scripts/build-bun-binary.mjs [--target bun-linux-x64] [--out <path>] [--all]
+//   bun scripts/build-bun-binary.mjs [--target bun-linux-x64] [--out <path>] [--all] [--experimental-code-splitting]
 //
 // WHY: botmux ships on npm and needs a specific Node runtime on PATH. Users with
 // two Node versions installed end up with two competing global `botmux` installs
@@ -16,9 +16,9 @@
 //   • node-pty — VERIFIED end-to-end on linux-x64: the compiled binary spawns a
 //     real PTY when run from a directory with no node_modules. On macOS node-pty
 //     also needs a `spawn-helper` sidecar; linux uses forkpty() and does not.
-//   • @napi-rs/canvas (card PNG rendering, non-critical) — honors
+//   • @napi-rs/canvas (card PNG rendering, required in release binaries) — honors
 //     NAPI_RS_NATIVE_LIBRARY_PATH; handled by the runtime bootstrap the plugin
-//     injects. Absent native → card render degrades, daemon still runs.
+//     injects. Missing target natives fail the build instead of losing screenshots.
 //
 // PREREQ: `bun run build` first — this bundles from dist/ (the same artifact npm
 // ships); it does NOT recompile TypeScript.
@@ -28,14 +28,13 @@
 // (.github/workflows/release.yml `bun-binaries`). Windows is excluded — the
 // daemon is Unix-only (PTY/tmux/pm2).
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
-import { createHash } from 'node:crypto';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { makeNativeEmbedPlugin } from './bun-native-embed-plugin.mjs';
 import { warnIfBunVersionDrifts } from './check-bun-version.mjs';
+import { resolveCanvasSkiaNative } from './resolve-canvas-native.mjs';
 
 const require = createRequire(import.meta.url);
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -65,10 +64,11 @@ const RELEASE_TARGETS = [
 ];
 
 function parseArgs(argv) {
-  const args = { target: undefined, out: undefined, all: false };
+  const args = { target: undefined, out: undefined, all: false, splitting: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--all') args.all = true;
+    else if (a === '--experimental-code-splitting') args.splitting = true;
     else if (a === '--target') args.target = argv[++i];
     else if (a === '--out') args.out = argv[++i];
     else throw new Error(`unknown arg: ${a}`);
@@ -160,64 +160,6 @@ function resolveNodePtyNative(platform, arch, libc) {
   return { ptyNode, spawnHelper: spawnHelper && existsSync(spawnHelper) ? spawnHelper : null };
 }
 
-/**
- * Resolve the skia native that `@napi-rs/canvas` loads on a darwin target.
- *
- * WHY: canvas ships its native per arch as an optionalDependency
- * (`@napi-rs/canvas-darwin-<arch>`), and the darwin release leg runs ONE
- * `bun install` on an arm64 runner, which installs only the arm64 package. Bun
- * embeds a `.node` only when the loader's static `require()` resolves at build
- * time, so `botmux-darwin-x64` shipped without skia (v3.40.0): the worker died at
- * module load with `Cannot find native binding`. Here the x64 file is produced
- * explicitly instead — from the lockfile-pinned tarball, sha512-checked against
- * `bun.lock` — and handed to the embed plugin.
- *
- * Linux is not affected: each linux leg builds on its own arch's runner, where
- * the matching package is installed, so this stays darwin-only.
- *
- * Returns the absolute path to the skia `.node`, or throws (fail closed: a
- * darwin binary without canvas would silently lose card rendering).
- */
-async function resolveCanvasSkiaNative(platform, arch) {
-  const pkg = `@napi-rs/canvas-${platform}-${arch}`;
-  const skiaName = `skia.${platform}-${arch}.node`;
-
-  try {
-    const local = join(dirname(require.resolve(`${pkg}/package.json`)), skiaName);
-    if (existsSync(local)) return local;
-  } catch { /* not installed for this arch — fetch the locked tarball below */ }
-
-  // The version and integrity come from bun.lock, not from a live `npm view`,
-  // so the fetched bytes are exactly the ones the lockfile pins.
-  const lock = readFileSync(join(REPO_ROOT, 'bun.lock'), 'utf8');
-  const esc = pkg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const entry = new RegExp(`"${esc}": \\["${esc}@([^"]+)", "([^"]+)", \\{[^}]*\\}, "(sha512-[^"]+)"\\]`).exec(lock);
-  if (!entry) throw new Error(`${pkg} is not pinned in bun.lock; cannot resolve its skia native for darwin-${arch}.`);
-  const [, version, tarball, integrity] = entry;
-
-  const res = await fetch(tarball);
-  if (!res.ok) throw new Error(`fetching ${pkg}@${version} from ${tarball} failed: HTTP ${res.status}`);
-  const bytes = Buffer.from(await res.arrayBuffer());
-  const digest = `sha512-${createHash('sha512').update(bytes).digest('base64')}`;
-  if (digest !== integrity) throw new Error(`${pkg}@${version} integrity mismatch: bun.lock ${integrity}, downloaded ${digest}`);
-
-  const dir = mkdtempSync(join(tmpdir(), `botmux-skia-${platform}-${arch}-`));
-  const tgz = join(dir, 'canvas.tgz');
-  writeFileSync(tgz, bytes);
-  const untar = runTool(['tar', '-xzf', tgz, '-C', dir]);
-  if (untar.code !== 0) throw new Error(`extracting ${tgz} failed: ${untar.err}`);
-  const skia = join(dir, 'package', skiaName);
-  if (!existsSync(skia)) throw new Error(`${pkg}@${version} has no ${skiaName} in its tarball`);
-  // NOTE: `dir` is intentionally NOT removed here. The returned path is handed
-  // to makeNativeEmbedPlugin, which reads it during `Bun.build`; deleting it
-  // before the compile finishes would break the embed. A caller that owns the
-  // whole build (buildOne) would have to rm it after Bun.build resolves — not
-  // done today, so each local `--all` darwin target leaves ~30 MB behind (a CI
-  // runner is torn down anyway). TODO: hoist cleanup to buildOne once that
-  // lifecycle is proven on darwin.
-  return skia;
-}
-
 /** Run a tool, returning exit code + stderr instead of throwing on ENOENT. */
 function runTool(argv) {
   try {
@@ -244,7 +186,7 @@ function runTool(argv) {
  * supposed to be fixed by. oven-sh/bun#39837 is titled "compile: fix invalid
  * ad-hoc code signature on darwin-arm64" and its test only compiles
  * `--target=bun-darwin-arm64`; nothing upstream covers x86_64. So bumping bun
- * again does NOT close this — don't read "we're on 1.4.3" as "already fixed".
+ * again does NOT close this — don't read "we're on 1.4.4" as "already fixed".
  *
  * RE-MEASURED when the pin moved 1.4.1 → 1.4.2, by cross-compiling a two-line
  * hello-world from linux and recomputing the CodeDirectory page hashes (no
@@ -253,7 +195,9 @@ function runTool(argv) {
  *   1.4.2 → darwin-arm64: VALID   (15075/15075)  darwin-x64: INVALID (2/16792, incl. slot 0)
  *   1.4.3 → darwin-arm64: VALID   (17167/17167)  darwin-x64: INVALID (2/19065, incl. slot 0)
  *          (re-measured when the pin moved 1.4.2 → 1.4.3, 1.4.2 as the control)
- * So neither 1.4.2 nor 1.4.3 changes anything for the cross-compiled x64 cell: the arch-specific
+ *   1.4.4 → darwin-arm64: VALID   (21599/21599)  darwin-x64: INVALID (2/23777, incl. slot 0)
+ *          (re-measured when the pin moved 1.4.3 → 1.4.4, 1.4.3 as the control)
+ * So none of 1.4.2, 1.4.3 or 1.4.4 changes anything for the cross-compiled x64 cell: the arch-specific
  * defect is still there and this re-sign is still what makes the shipped
  * darwin-x64 binary runnable.
  * `codesign --force --sign -` is the re-signing fix confirmed in
@@ -298,10 +242,28 @@ function adhocResignDarwin(outfile) {
   console.log(`🔐 ad-hoc signed ${outfile}`);
 }
 
-async function buildOne({ target, out }) {
+function makeLazyLarkSdkPlugin() {
+  const sdkDir = join(REPO_ROOT, 'dist', 'im', 'lark');
+  const sourceAdapter = join(sdkDir, 'lark-sdk.js');
+  const standaloneAdapter = join(sdkDir, 'lark-sdk-standalone.js');
+  return {
+    name: 'lazy-lark-sdk',
+    setup(build) {
+      // Retain regular ESM imports in the source/npm runtime. In the bundled
+      // runtime the synchronous client factories can defer SDK evaluation.
+      build.onResolve({ filter: /(?:^|[\\/])lark-sdk\.js$/ }, ({ path, importer, kind }) => {
+        if (kind === 'import-statement' && resolve(dirname(importer), path) === sourceAdapter) {
+          return { path: standaloneAdapter };
+        }
+      });
+    },
+  };
+}
+
+async function buildOne({ target, out, splitting }) {
   const { platform, arch } = targetToPlatformArch(target);
   // Checked FIRST: compiling from dist/ is a hard prerequisite, and
-  // resolveCanvasSkiaNative below may download a ~30 MB tarball for darwin —
+  // resolveCanvasSkiaNative below may download a ~30 MB tarball for the target —
   // failing on a missing dist would otherwise pay that cost to report an error
   // that is knowable before any network I/O.
   const entry = join(REPO_ROOT, 'dist', 'standalone-entry.js');
@@ -311,9 +273,10 @@ async function buildOne({ target, out }) {
 
   const libc = platform === 'linux' && target ? (target.includes('-musl') ? 'musl' : 'glibc') : null;
   const { ptyNode, spawnHelper } = resolveNodePtyNative(platform, arch, libc);
-  const skiaNode = platform === 'darwin' ? await resolveCanvasSkiaNative(platform, arch) : null;
+  const skiaNode = await resolveCanvasSkiaNative(platform, arch, libc ?? (platform === 'linux' ? nativeLibc(ptyNode) : null));
 
-  const outfile = out ?? join(REPO_ROOT, 'dist-bin', target ? target.replace(/^bun-/, 'botmux-') : 'botmux');
+  const outDir = join(REPO_ROOT, 'dist-bin', splitting ? 'split' : '');
+  const outfile = out ?? join(outDir, target ? target.replace(/^bun-/, 'botmux-') : 'botmux');
   mkdirSync(dirname(outfile), { recursive: true });
 
   const baked = versionToBake();
@@ -323,6 +286,10 @@ async function buildOne({ target, out }) {
     entrypoints: [entry],
     compile: { outfile, ...(target ? { target } : {}) },
     minify: true,
+    // Keep the bulk of the CLI in deferred chunks so leaf commands such as
+    // statusline avoid parsing it on every invocation. Bun embeds the chunks
+    // in the executable. The default release still uses the flat bundle.
+    splitting,
     sourcemap: 'linked',
     // Substituted as a literal at compile time. The runtime reads it through
     // `bakedBinaryVersion()` (src/utils/install-info.ts), which is written so the
@@ -330,7 +297,7 @@ async function buildOne({ target, out }) {
     // this compiled path needs the constant.
     define: { 'process.env.BOTMUX_BAKED_VERSION': JSON.stringify(baked),
       '__BOTMUX_RUNTIME_BUILD_ID__': JSON.stringify(runtimeBuildId) },
-    plugins: [makeNativeEmbedPlugin({ ptyNode, spawnHelper, skiaNode })],
+    plugins: [makeNativeEmbedPlugin({ ptyNode, spawnHelper, skiaNode }), makeLazyLarkSdkPlugin()],
   });
   if (!result.success) {
     for (const log of result.logs) console.error(log);
@@ -350,7 +317,7 @@ async function main() {
   warnIfBunVersionDrifts();
   const args = parseArgs(process.argv.slice(2));
   if (args.all) {
-    for (const target of RELEASE_TARGETS) await buildOne({ target, out: undefined });
+    for (const target of RELEASE_TARGETS) await buildOne({ target, out: undefined, splitting: args.splitting });
   } else {
     await buildOne(args);
   }

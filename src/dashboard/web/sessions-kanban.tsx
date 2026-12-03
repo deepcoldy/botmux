@@ -1,3 +1,7 @@
+import { isWecomSource, sessionSupports } from './providers/registry.js';
+import { useSessionWaitingNow } from './session-waiting-clock.js';
+import { sessionDisplayTitle, sessionLastActivityAt } from './sessions.js';
+import { ModelPinChip } from './model-pin.js';
 import type React from 'react';
 import {
   memo,
@@ -28,6 +32,8 @@ import {
   t,
 } from './ui.js';
 import { deriveSessionBoardColumn, sessionExchangePreview } from './sessions.js';
+import { deriveSessionTaskStatus } from '../../core/session-task-status.js';
+import { sessionTaskCardLine, sessionTaskStatusText, sessionTaskTone } from './session-task-view.js';
 import { previewMarkdownHtml } from './preview-markdown.js';
 import { SandboxDriftChip } from './session-sandbox-drift-chip.js';
 import { useT } from './react-hooks.js';
@@ -58,6 +64,7 @@ export interface SessionsKanbanCallbacks {
   lockActionLabel: (row: any) => string;
   sessionStatusText: (status: unknown) => string;
   onClose?: (row: any, button?: HTMLButtonElement) => void;
+  onInterrupt?: (row: any, button?: HTMLButtonElement) => void;
   onDetails: (row: any) => void;
   onHistory: (row: any) => void;
   onMoveRows: (moves: SessionsKanbanMove[]) => void;
@@ -119,16 +126,6 @@ function repoBasename(workingDir: unknown): string {
   return parts.at(-1) ?? value;
 }
 
-function boardSignalLabel(s: any): string {
-  if (s.agentAttention?.reason) return s.agentAttention.reason;
-  if (s.agentAttention) return t('sessions.board.signalAgent');
-  if (s.pendingRepo) return t('sessions.board.signalRepo');
-  if (s.tuiPromptActive) return t('sessions.board.signalPrompt');
-  if (s.status === 'limited') return t('sessions.board.signalLimited');
-  if (s.status === 'stalled') return t('sessions.board.signalStalled');
-  return '';
-}
-
 /** 看板列 → 状态色点：与卡片左侧状态条同一套语义（需要你/进行中/待办/空闲）。 */
 function kanbanColumnDotClass(id: SessionKanbanColumn): string {
   switch (id) {
@@ -146,7 +143,7 @@ function rawHtml(html: string): { __html: string } {
 }
 
 function rowTitle(row: any): string {
-  return stripMentionPrefix(row.title) || row.sessionId;
+  return stripMentionPrefix(sessionDisplayTitle(row)) || row.sessionId;
 }
 
 function clusterRows(columnRows: any[]): { clusters: ClusterItem[]; flat: any[] } {
@@ -517,6 +514,8 @@ function RenameInput(props: {
 
 function KanbanCardBase(props: {
   row: any;
+  /** 不在群簇里的单张卡片自己带群头像；簇内成员由簇头统一显示。 */
+  chatAvatar?: boolean;
   dragId: string | null;
   dropBeforeId: string | null;
   editingId: string | null;
@@ -535,10 +534,13 @@ function KanbanCardBase(props: {
   const botName = botDisplayName(row);
   const chatTitle = chatDisplayTitle(row);
   const repo = repoBasename(row.workingDir);
-  const signal = boardSignalLabel(row);
-  // 状态色条：需要你 / 进行中 / 待办 / 空闲（deriveSessionBoardColumn）；已关闭单独一色。
-  const boardCol = deriveSessionBoardColumn(row);
-  const signalKind = boardCol ?? (row.status === 'closed' ? 'closed' : 'idle');
+  const taskStatus = deriveSessionTaskStatus(row);
+  const waitingNow = useSessionWaitingNow(taskStatus.kind !== 'closed' && row.waiting != null);
+  const taskLine = row.restoreFailed && row.status !== 'closed'
+    ? { tone: 'need', label: t('sessions.restoreFailed'), detail: undefined }
+    : sessionTaskCardLine(taskStatus, waitingNow ?? Date.now(), row.executionActivity, row.waiting);
+  // 状态色条：需要你 / 进行中 / 没做完 / 已交付 / 空闲（deriveSessionBoardColumn）；已关闭单独一色。
+  const signalKind = deriveSessionBoardColumn(row) ?? 'closed';
   const exchange = sessionExchangePreview(row);
   const meta = [botName, chatTitle].filter(Boolean).join(' · ');
   const status = String(row.status ?? 'unknown');
@@ -554,13 +556,13 @@ function KanbanCardBase(props: {
 
   const menuItems: CardMenuItem[] = [];
   // 「详情」不放菜单里：单击卡片就是打开详情。
-  menuItems.push({
+  if (sessionSupports(row, 'history')) menuItems.push({
     key: 'history',
     label: t('sessions.history.title'),
     icon: callbacks.icons.history,
     onSelect: () => callbacks.onHistory(row),
   });
-  if (row.feishuChatLink) {
+  if (!isWecomSource(row) && row.feishuChatLink) {
     menuItems.push({
       key: 'feishu',
       label: t('sessions.kanban.openFeishu'),
@@ -576,13 +578,21 @@ function KanbanCardBase(props: {
       onSelect: button => callbacks.onRestart(row, button as HTMLButtonElement),
     });
   }
-  menuItems.push({
+  if (sessionSupports(row, 'lock')) menuItems.push({
     key: 'lock',
     label: callbacks.lockActionLabel(row),
     icon: row.locked ? callbacks.icons.unlock : callbacks.icons.lock,
     onSelect: button => callbacks.onToggleLock(row, button as HTMLButtonElement),
   });
-  if (row.status !== 'closed' && callbacks.onClose) {
+  if (sessionSupports(row, 'interrupt') && callbacks.onInterrupt) {
+    menuItems.push({
+      key: 'interrupt',
+      label: t('sessions.interruptTask'),
+      icon: callbacks.icons.close,
+      onSelect: button => callbacks.onInterrupt?.(row, button as HTMLButtonElement),
+    });
+  }
+  if (sessionSupports(row, 'close') && row.status !== 'closed' && callbacks.onClose) {
     menuItems.push({
       key: 'close',
       label: t('sessions.close'),
@@ -597,10 +607,11 @@ function KanbanCardBase(props: {
       className={className}
       data-id={row.sessionId}
       data-signal={signalKind}
+      data-restore-failed={row.restoreFailed === true && row.status !== 'closed' ? 'true' : undefined}
       tabIndex={0}
       role="button"
       aria-label={String(title)}
-      draggable
+      draggable={sessionSupports(row, 'board')}
       onClick={event => props.onCardClick(row, event)}
       onKeyDown={event => props.onCardKeyDown(row, event)}
       onDragStart={event => props.onDragStartCard(row, event)}
@@ -610,15 +621,22 @@ function KanbanCardBase(props: {
           type="checkbox"
           className="kanban-card-check"
           checked={selected}
-          disabled={row.status === 'closed'}
+          disabled={row.status === 'closed' || !(sessionSupports(row, 'close') || sessionSupports(row, 'lock') || sessionSupports(row, 'monitorRoom'))}
           aria-label={t('sessions.selectSession')}
           onClick={event => event.stopPropagation()}
           onChange={() => callbacks.onToggleSelect(row)}
         />
+        {props.chatAvatar && row.chatId ? (
+          <span
+            className="kanban-card-avatar"
+            title={chatTitle ?? String(row.chatId)}
+            dangerouslySetInnerHTML={rawHtml(chatAvatarHtml({ chatId: row.chatId, name: chatTitle ?? String(row.chatId), size: 'sm' }))}
+          />
+        ) : null}
         <span className={`badge cli-${cssToken(row.cliId)}`}>{row.cliId ?? 'unknown'}</span>
-        {row.adopt ? <span className="badge">adopt</span> : null}
+        {row.adopt ?<span className="badge">adopt</span> : null}
         {row.locked ? <span className="session-lock-badge" title={t('sessions.locked')}>{t('sessions.locked')}</span> : null}
-        <SandboxDriftChip row={row} />
+        <SandboxDriftChip row={row} />{sessionSupports(row, 'modelPin') ? <ModelPinChip row={row} /> : null}
         {menuItems.length ? <CardMenu items={menuItems} /> : null}
       </div>
       <div className="kanban-card-title-row">
@@ -630,6 +648,7 @@ function KanbanCardBase(props: {
             title={String(row.title ?? title)}
             onDoubleClick={(event) => {
               event.stopPropagation();
+              if (!sessionSupports(row, 'rename')) return;
               props.cancelOpen();
               props.onBeginEdit(row);
             }}
@@ -638,8 +657,17 @@ function KanbanCardBase(props: {
           </p>
         )}
       </div>
-      {/* 「需要你」的原因单独一行、允许换行：塞在卡片头里和 CLI 徽标抢宽度时只剩几个字。 */}
-      {signal ? <p className="session-signal kanban-card-reason" title={signal}>{signal}</p> : null}
+      {/* 任务状态单独一行、允许换行：塞在卡片头里和 CLI 徽标抢宽度时只剩几个字。 */}
+      {taskLine ? (
+        <p
+          className={`${taskLine.tone === 'need' ? 'session-signal ' : ''}kanban-card-reason kanban-card-task`}
+          data-tone={taskLine.tone}
+          title={taskLine.detail ? `${taskLine.label} · ${taskLine.detail}` : taskLine.label}
+        >
+          <span className="kanban-card-task-label">{taskLine.label}</span>
+          {taskLine.detail ? <span className="kanban-card-task-detail">{taskLine.detail}</span> : null}
+        </p>
+      ) : null}
       {meta ? (
         <p className="kanban-card-meta" title={repo !== '-' ? `${meta} · ${repo}` : meta}>
           {meta}
@@ -648,14 +676,15 @@ function KanbanCardBase(props: {
       <CardPreview exchange={exchange} />
       <div className="kanban-card-foot">
         <span className="kanban-card-updated">
-          {t('sessions.kanban.updated', { time: relTime(row.lastMessageAt) })}
+          {t('sessions.kanban.updated', { time: relTime(sessionLastActivityAt(row) ?? 0) })}
           <span
             className="kanban-card-dot"
             data-status={cssToken(status)}
-            title={callbacks.sessionStatusText(status)}
+            data-task={sessionTaskTone(row)}
+            title={sessionTaskStatusText(row, waitingNow)}
           />
         </span>
-        {row.webPort && callbacks.onOpenTerminal ? (
+        {sessionSupports(row, 'terminal') && (row.webPort || row.terminalUrl) && callbacks.onOpenTerminal ? (
           <button
             type="button"
             className="kanban-card-term"
@@ -686,7 +715,7 @@ function KanbanCardBase(props: {
  * 而不是整列。
  */
 const KanbanCard = memo(KanbanCardBase, (prev, next) => {
-  if (prev.row !== next.row) return false;
+  if (prev.row !== next.row || !!prev.chatAvatar !== !!next.chatAvatar) return false;
   const id = next.row.sessionId;
   // callbacks 是整个 props 对象：selectedSessionIds 每次选中都是新 Set，onXxx 现在已在
   // 页面侧固定。所以不能拿它的引用当判据（那等于 memo 永不命中），要逐个比卡片真正
@@ -699,6 +728,7 @@ const KanbanCard = memo(KanbanCardBase, (prev, next) => {
     || a.lockActionLabel !== b.lockActionLabel
     || a.sessionStatusText !== b.sessionStatusText
     || a.onClose !== b.onClose
+    || a.onInterrupt !== b.onInterrupt
     || a.onDetails !== b.onDetails
     || a.onToggleSelect !== b.onToggleSelect
     || a.onHistory !== b.onHistory
@@ -731,7 +761,7 @@ function ClusterViewBase(props: {
   onDragStartCluster: (chatId: string, col: SessionKanbanColumn, event: DragEvent<HTMLElement>) => void;
 }): React.JSX.Element {
   const item = props.item;
-  if (item.type === 'card') return <KanbanCard {...props.cardProps} row={item.row} />;
+  if (item.type === 'card') return <KanbanCard {...props.cardProps} row={item.row} chatAvatar />;
   const title = chatDisplayTitle(item.rows[0]) ?? item.chatId;
   const dragging = props.dragCluster?.chatId === item.chatId && props.dragCluster.col === props.columnId;
   const visibleRows = props.expanded

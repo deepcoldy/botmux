@@ -25,11 +25,13 @@
  */
 import { randomUUID } from 'node:crypto';
 import type { TrustedCaller } from '../types.js';
-import { stripBotmuxDisplayBlocks } from '../utils/prompt-display-strip.js';
+import { extractLarkBusinessCode } from '../im/lark/lark-errors.js';
+import { stripBotmuxEnvelopeBlocks } from '../utils/prompt-display-strip.js';
 import {
   ordinaryTurnRecoveryCauseCode,
   type OrdinaryTurnRecoveryState,
   type OrdinaryTurnRecoveryStatus,
+  type OrdinaryTurnRecoveryStopReason,
 } from './ordinary-turn-recovery.js';
 
 /** A notice that cannot reach Feishu within this window is abandoned (logged):
@@ -59,6 +61,21 @@ export function recoveryNoticeSendNeverLanded(error: unknown): boolean {
   return /ENOTFOUND|EAI_AGAIN|ECONNREFUSED|getaddrinfo|circuit open|CircuitOpen/i.test(parts.join(' '));
 }
 
+/** Transport failures that leave the outcome unknown: the request may have
+ *  reached Feishu (timeout, connection reset mid-request). A reply from Feishu
+ *  itself (HTTP response or business code) is an answer, not one of these. */
+export function recoveryNoticeSendOutcomeUnknown(error: unknown): boolean {
+  if ((error as { response?: unknown })?.response !== undefined) return false;
+  if (extractLarkBusinessCode(error) !== undefined) return false;
+  const parts = [
+    (error as { code?: unknown })?.code,
+    (error as { name?: unknown })?.name,
+    error instanceof Error ? error.message : String(error),
+  ];
+  return /ETIMEDOUT|ECONNRESET|ECONNABORTED|EPIPE|ENETUNREACH|EHOSTUNREACH|ERR_NETWORK|socket hang up|timeout|timed out/i
+    .test(parts.join(' '));
+}
+
 /** Notice records kept per session (newest win; pending ones are never evicted
  *  in favour of settled ones). */
 export const MAX_RECOVERY_NOTICES = 5;
@@ -84,12 +101,23 @@ export interface OrdinaryRecoveryNoticeRecord {
   /** The provider failure behind it, when known (e.g. provider_server_error). */
   causeErrorCode?: string;
   continuations: number;
+  /** Window-paced recovery: why it stopped, the window's end, and the
+   *  provider's own retry time when one was known — so the card can say why
+   *  it stopped and when trying again makes sense. */
+  stopReason?: OrdinaryTurnRecoveryStopReason;
+  windowEndsAt?: number;
+  providerRetryAt?: number;
+  windowMinutes?: number;
+  windowFollowsCache?: true;
   /** Human who sent the original message — @-mentioned, may press retry. */
   initiatorOpenId?: string;
   /** Short excerpt of the original message, for "which message was this". */
   task?: string;
+  /** Number of absorbed queued follow-up messages that failed alongside this
+   *  logical turn and were folded into its single failure card. */
+  unprocessedQueuedCount?: number;
   /** Re-delivery material. Absent ⇒ the card offers no retry button. */
-  retry?: { cliInput: string; trustedCaller: TrustedCaller };
+  retry?: { cliInput: string; hookEnvelope?: string; trustedCaller: TrustedCaller };
   delivery: {
     state: RecoveryNoticeDeliveryState;
     attempts: number;
@@ -158,10 +186,25 @@ export function createOrdinaryRecoveryNotice(
     ...(state.lastErrorCode ? { errorCode: state.lastErrorCode } : {}),
     ...(causeErrorCode ? { causeErrorCode } : {}),
     continuations: state.continuationsStarted,
+    ...(state.status === 'exhausted' && state.stopReason ? { stopReason: state.stopReason } : {}),
+    ...(state.status === 'exhausted' && state.windowEndsAt !== undefined ? { windowEndsAt: state.windowEndsAt } : {}),
+    ...((state.status === 'exhausted' || state.lastErrorCode === 'recovery_off') && state.providerRetryAt !== undefined
+      ? { providerRetryAt: state.providerRetryAt } : {}),
+    ...(state.status === 'exhausted' && state.stopReason && state.windowMinutes !== undefined
+      ? { windowMinutes: state.windowMinutes } : {}),
+    ...(state.status === 'exhausted' && state.stopReason && state.windowFollowsCache ? { windowFollowsCache: true as const } : {}),
     ...(context.initiatorOpenId ? { initiatorOpenId: context.initiatorOpenId } : {}),
     ...(task ? { task } : {}),
+    ...(state.unprocessedQueuedCount && state.unprocessedQueuedCount > 0
+      ? { unprocessedQueuedCount: state.unprocessedQueuedCount } : {}),
     ...(context.retrySupported && input && context.retryCaller
-      ? { retry: { cliInput: input.cliInput, trustedCaller: { ...context.retryCaller } } }
+      ? {
+          retry: {
+            cliInput: input.cliInput,
+            ...(input.hookEnvelope ? { hookEnvelope: input.hookEnvelope } : {}),
+            trustedCaller: { ...context.retryCaller },
+          },
+        }
       : {}),
     delivery: {
       state: stale ? 'skipped' : 'pending',
@@ -198,7 +241,7 @@ export function recoveryNoticeRetryDelayMs(attempts: number): number {
   return RECOVERY_NOTICE_RETRY_DELAYS_MS[index]!;
 }
 
-export function recoveryNoticeExpired(record: OrdinaryRecoveryNoticeRecord, now: number): boolean {
+export function recoveryNoticeExpired(record: Pick<OrdinaryRecoveryNoticeRecord, 'createdAt'>, now: number): boolean {
   return now - record.createdAt > RECOVERY_NOTICE_MAX_AGE_MS;
 }
 
@@ -215,6 +258,7 @@ export function recoveryCauseI18nKey(code: string | undefined): string {
     return 'card.recovery_failed.cause.provider_auth';
   }
   if (code === 'provider_invalid_request') return 'card.recovery_failed.cause.provider_rejected';
+  if (code === 'provider_image_too_small') return 'card.recovery_failed.cause.image_too_small';
   if (code.includes('capacity')) return 'card.recovery_failed.cause.capacity';
   if (code === 'recovery_outcome_unverified') return 'card.recovery_failed.cause.outcome_unverified';
   if (code === 'recovery_restart_unverified' || code === 'recovery_dispatch_interrupted') {
@@ -229,14 +273,19 @@ export function recoveryCauseI18nKey(code: string | undefined): string {
 }
 
 /** i18n key for "how far did automatic recovery get". */
-export function recoveryOutcomeI18nKey(record: Pick<OrdinaryRecoveryNoticeRecord, 'errorCode' | 'recoveryStatus' | 'continuations'>): string {
+export function recoveryOutcomeI18nKey(record: Pick<OrdinaryRecoveryNoticeRecord, 'errorCode' | 'recoveryStatus' | 'continuations' | 'stopReason'>): string {
   if (record.errorCode === 'recovery_outcome_unverified') return 'card.recovery_failed.outcome.unverified';
+  if (record.errorCode === 'recovery_off') return 'card.recovery_failed.outcome.off';
+  if (record.errorCode === 'recovery_superseded_by_schedule') return 'card.recovery_failed.outcome.superseded_by_schedule';
   if (record.errorCode === 'recovery_queued_unrecovered') return 'card.recovery_failed.outcome.queued';
   if (record.errorCode === 'recovery_restart_unverified' || record.errorCode === 'recovery_dispatch_interrupted') {
     return 'card.recovery_failed.outcome.interrupted';
   }
   if (record.errorCode === 'recovery_enqueue_failed' || record.errorCode === 'recovery_delivery_failed') {
     return 'card.recovery_failed.outcome.not_submitted';
+  }
+  if (record.recoveryStatus === 'exhausted' && record.stopReason) {
+    return `card.recovery_failed.outcome.${record.stopReason}`;
   }
   if (record.recoveryStatus === 'exhausted') return 'card.recovery_failed.outcome.exhausted';
   return record.continuations > 0
@@ -259,9 +308,9 @@ export function userMessageExcerpt(cliInput: string, maxChars = 80): string | un
   const blocks = [...cliInput.matchAll(/<user_message\b[^>]*>([\s\S]*?)<\/user_message>/gi)];
   const raw = blocks.length > 0
     ? blocks.map(match => match[1]).join(' ')
-    // bare（transcript + solo）续轮没有 <user_message> 壳：先整块剥掉追加在
-    // 正文后的 <botmux_formatting>（含块体），再退化为去标签文本。
-    : stripBotmuxDisplayBlocks(stripRetryPrefix(cliInput)).replace(/<[^>]+>/g, ' ');
+    // hook 注入或 bare（transcript + solo）轮没有 <user_message> 壳：先整块剥掉
+    // 已知 BotMux 上下文/提示块（含块体），再退化为去标签文本。
+    : stripBotmuxEnvelopeBlocks(stripRetryPrefix(cliInput), { replacement: ' ' }).replace(/<[^>]+>/g, ' ');
   const text = decodeXmlEntities(raw).replace(/\s+/g, ' ').trim();
   if (!text) return undefined;
   return text.length > maxChars ? `${text.slice(0, maxChars)}…` : text;
@@ -365,20 +414,81 @@ export function recoveryRetryPermitted(input: {
   return input.operatorOpenId === input.initiatorOpenId && input.operatorCanTalk;
 }
 
+/**
+ * A turn failure card or worker notice whose first send hit a Feishu transport
+ * failure (#2687), kept on the session (`Session.turnNotices`) so the outbox
+ * retries it with the same uuid instead of dropping it. Keyed by that uuid.
+ */
+export interface TurnNoticeRecord {
+  kind: 'turn_failure' | 'user_notify';
+  /** Reply-target turn, frozen at the first send. */
+  turnId?: string;
+  msgType: 'interactive' | 'text';
+  content: string;
+  createdAt: number;
+  /** Structured worker/ACK notices retain pending ownership and delivered
+   * dedupe tombstones for the recovery lifetime; ordinary notices keep the old
+   * pending-only compaction behavior. */
+  retention?: 'structured';
+  carrier?: 'card' | 'text' | 'silent';
+  delivery: OrdinaryRecoveryNoticeRecord['delivery'];
+}
+
+export const MAX_TURN_NOTICES = 10;
+const MAX_STRUCTURED_TURN_NOTICES = 32;
+// Workers stop retrying at RECOVERY_NOTICE_MAX_AGE_MS. Keep daemon tombstones
+// slightly longer so no late worker replay can repeat a settled UI effect.
+const STRUCTURED_NOTICE_TOMBSTONE_MAX_AGE_MS = RECOVERY_NOTICE_MAX_AGE_MS + 5 * 60_000;
+
+/** Add a notice to the session's list. Ordinary notices retain the newest
+ * pending rows; ACKed structured notices never silently lose a pending owner or
+ * a fresh delivered dedupe tombstone. Structured capacity overflow is explicit
+ * backpressure, so the worker keeps its pendingNotice and retries later. */
+export function addTurnNotice(
+  list: readonly TurnNoticeRecord[] | undefined,
+  record: TurnNoticeRecord,
+): TurnNoticeRecord[] {
+  const retained = (list ?? []).filter(entry => entry.retention === 'structured'
+    ? record.createdAt - entry.createdAt <= STRUCTURED_NOTICE_TOMBSTONE_MAX_AGE_MS
+    : entry.delivery.state === 'pending');
+  const pending = [...retained, record];
+  const structured = pending.filter(entry => entry.retention === 'structured');
+  if (structured.length > MAX_STRUCTURED_TURN_NOTICES) throw new Error('structured_notice_backpressure');
+  const ordinary = pending.filter(entry => entry.retention !== 'structured' && entry.delivery.state === 'pending');
+  const selected = new Set([...structured, ...ordinary.slice(-MAX_TURN_NOTICES)]);
+  return pending.filter(entry => selected.has(entry));
+}
+
 // ─── Outbox ──────────────────────────────────────────────────────────────────
+
+/** What the outbox reads from a record. */
+export interface OutboxNoticeRecord {
+  logicalTurnId?: string;
+  createdAt: number;
+  /** Structured records keep their exact carrier across restart/replay. Only
+   * text-owned or legacy undefined records may enter the generic text outbox. */
+  carrier?: 'card' | 'text' | 'silent';
+  delivery: OrdinaryRecoveryNoticeRecord['delivery'];
+}
+
+/** A record's key within its session's list: the recovery card's logical turn,
+ *  otherwise the record's own delivery uuid. */
+function outboxNoticeKey(record: OutboxNoticeRecord): string {
+  return record.logicalTurnId ?? record.delivery.uuid;
+}
 
 /** One session's view of its notice records. `update` must re-read the record
  *  from the live session (the session store refreshes nested objects on every
  *  write), apply the mutation, persist, and return the fresh record. */
-export interface RecoveryNoticeHost {
+export interface RecoveryNoticeHost<TRecord extends OutboxNoticeRecord = OrdinaryRecoveryNoticeRecord> {
   readonly key: string;
-  list(): readonly OrdinaryRecoveryNoticeRecord[];
+  list(): readonly TRecord[];
   update(
-    logicalTurnId: string,
-    mutate: (record: OrdinaryRecoveryNoticeRecord) => void,
-  ): OrdinaryRecoveryNoticeRecord | undefined;
+    recordKey: string,
+    mutate: (record: TRecord) => void,
+  ): TRecord | undefined;
   /** Post the card; resolves with the Feishu message id, rejects on failure. */
-  send(record: OrdinaryRecoveryNoticeRecord): Promise<string | undefined>;
+  send(record: TRecord): Promise<string | undefined>;
   /** False while the session cannot post (closed / replaced); the record stays
    *  pending and the next attach resumes it. */
   canDeliver(): boolean;
@@ -389,6 +499,8 @@ export interface RecoveryNoticeOutboxDeps<TTimer = unknown> {
   cancel: (timer: TTimer) => void;
   now?: () => number;
   log?: (level: 'info' | 'warn' | 'error', message: string) => void;
+  /** Absent ⇒ every failed send is retried; false ⇒ the record is abandoned. */
+  retryable?: (error: unknown) => boolean;
 }
 
 function errorText(error: unknown): string {
@@ -396,7 +508,7 @@ function errorText(error: unknown): string {
   return text.length > 200 ? `${text.slice(0, 200)}…` : text;
 }
 
-export class RecoveryNoticeOutbox<TTimer = unknown> {
+export class RecoveryNoticeOutbox<TTimer = unknown, TRecord extends OutboxNoticeRecord = OrdinaryRecoveryNoticeRecord> {
   private readonly timers = new Map<string, TTimer>();
   private readonly inFlight = new Set<string>();
   private readonly now: () => number;
@@ -406,7 +518,7 @@ export class RecoveryNoticeOutbox<TTimer = unknown> {
   }
 
   /** Attempt delivery of one pending record now. */
-  deliver(host: RecoveryNoticeHost, logicalTurnId: string): Promise<void> {
+  deliver(host: RecoveryNoticeHost<TRecord>, logicalTurnId: string): Promise<void> {
     this.clearTimer(host.key, logicalTurnId);
     return this.attempt(host, logicalTurnId);
   }
@@ -416,14 +528,15 @@ export class RecoveryNoticeOutbox<TTimer = unknown> {
    *  existing timer is replaced so it always runs against the latest host (a
    *  timer armed for a replaced session object would otherwise find it unable
    *  to deliver and stop). */
-  resume(host: RecoveryNoticeHost): void {
+  resume(host: RecoveryNoticeHost<TRecord>): void {
     for (const record of host.list()) {
-      if (record.delivery.state !== 'pending') continue;
-      const key = this.keyOf(host.key, record.logicalTurnId);
+      if (record.delivery.state !== 'pending' || record.carrier === 'card' || record.carrier === 'silent') continue;
+      const recordKey = outboxNoticeKey(record);
+      const key = this.keyOf(host.key, recordKey);
       if (this.inFlight.has(key)) continue;
-      this.clearTimer(host.key, record.logicalTurnId);
+      this.clearTimer(host.key, recordKey);
       const delayMs = Math.max(0, (record.delivery.nextAttemptAt ?? this.now()) - this.now());
-      this.arm(host, record.logicalTurnId, delayMs);
+      this.arm(host, recordKey, delayMs);
     }
   }
 
@@ -447,7 +560,7 @@ export class RecoveryNoticeOutbox<TTimer = unknown> {
     this.timers.delete(key);
   }
 
-  private arm(host: RecoveryNoticeHost, logicalTurnId: string, delayMs: number): void {
+  private arm(host: RecoveryNoticeHost<TRecord>, logicalTurnId: string, delayMs: number): void {
     const key = this.keyOf(host.key, logicalTurnId);
     this.timers.set(key, this.deps.schedule(delayMs, () => {
       this.timers.delete(key);
@@ -456,10 +569,10 @@ export class RecoveryNoticeOutbox<TTimer = unknown> {
   }
 
   private safeUpdate(
-    host: RecoveryNoticeHost,
+    host: RecoveryNoticeHost<TRecord>,
     logicalTurnId: string,
-    mutate: (record: OrdinaryRecoveryNoticeRecord) => void,
-  ): OrdinaryRecoveryNoticeRecord | undefined {
+    mutate: (record: TRecord) => void,
+  ): TRecord | undefined {
     try {
       return host.update(logicalTurnId, mutate);
     } catch (error) {
@@ -468,11 +581,11 @@ export class RecoveryNoticeOutbox<TTimer = unknown> {
     }
   }
 
-  private async attempt(host: RecoveryNoticeHost, logicalTurnId: string): Promise<void> {
+  private async attempt(host: RecoveryNoticeHost<TRecord>, logicalTurnId: string): Promise<void> {
     const key = this.keyOf(host.key, logicalTurnId);
     if (this.inFlight.has(key)) return;
-    const record = host.list().find(entry => entry.logicalTurnId === logicalTurnId);
-    if (!record || record.delivery.state !== 'pending') return;
+    const record = host.list().find(entry => outboxNoticeKey(entry) === logicalTurnId);
+    if (!record || record.delivery.state !== 'pending' || record.carrier === 'card' || record.carrier === 'silent') return;
     const now = this.now();
     if (recoveryNoticeExpired(record, now)) {
       this.safeUpdate(host, logicalTurnId, entry => {
@@ -500,6 +613,17 @@ export class RecoveryNoticeOutbox<TTimer = unknown> {
       try {
         messageId = await host.send(record);
       } catch (error) {
+        if (this.deps.retryable && !this.deps.retryable(error)) {
+          this.safeUpdate(host, logicalTurnId, entry => {
+            if (entry.delivery.state !== 'pending') return;
+            entry.delivery.state = 'abandoned';
+            entry.delivery.attempts += 1;
+            entry.delivery.lastError = errorText(error);
+          });
+          this.deps.log?.('warn', `recovery notice ${logicalTurnId.slice(0, 16)} abandoned: `
+            + `the failure is not retryable (${errorText(error)})`);
+          return;
+        }
         const failedAt = this.now();
         const uncertain = !recoveryNoticeSendNeverLanded(error);
         const planDelay = (attempts: number, since: number | undefined): number => {

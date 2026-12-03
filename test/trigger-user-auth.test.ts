@@ -5,13 +5,8 @@
  *
  *   1. **Default off, and off means absent.** A bot without the field takes no
  *      part in credential resolution at all.
- *   2. **No "borrow another person's login" setting exists.** The fallback
- *      accepts only "the bot's own identity" or "fail" — asking for the machine
- *      login is refused with a message saying so, not silently normalized.
- *
- * Plus the asymmetry between the two CLIs: `bytedcli` has no non-human
- * identity, so for it "unauthorized" always means the call cannot run, even
- * when the configured fallback says `bot-identity`.
+ *   2. **No "borrow another person's login" setting exists.** The legacy
+ *      `fallback` field is parsed and ignored; nothing asks for a machine login.
  *
  * Run:  npx vitest run --project unit test/trigger-user-auth.test.ts
  */
@@ -21,10 +16,55 @@ import {
   triggerUserAuthApplies,
   TriggerUserAuthConfigError,
   TRIGGER_USER_AUTH_TOOLS,
-  tokenStoreProtection, credentialSourceOf, delegatesOnMention } from '../src/services/trigger-user-auth.js';
+  tokenStoreProtection, credentialSourceOf, delegatesOnMention, dispatchOnlyToolsForTurn } from '../src/services/trigger-user-auth.js';
 import { createDashboardTranslator } from '../src/dashboard/web/i18n.js';
+import { BYTEDCLI_AUDITED_RELEASE, BYTEDCLI_OPERATION_CATALOG_VERSION } from '../src/core/bytedcli-operation-catalog.js';
+import { BYTEDCLI_OPERATION_POLICY_SCHEMA } from '../src/core/bytedcli-operation-policy-config.js';
 
 describe('parseTriggerUserAuthConfig', () => {
+  it('preserves valid dormant operation rules in disabled and legacy capability modes', () => {
+    const bytedcliOperationPolicy = { schema: 'botmux.bytedcli-operation-policy.v1', cliVersion: '0.199.0',
+      catalogVersion: '2026-11-26.1', rules: { 'codebase.mr.list': 'actor' } };
+    for (const settings of [{ enabled: false }, { enabled: true, bytecloudExecution: 'trigger-user' },
+      { enabled: true, capabilities: ['lark-user'] }, { enabled: true, tools: ['bytedcli'] }]) {
+      const config = parseTriggerUserAuthConfig({ ...settings, bytedcliOperationPolicy });
+      expect(config).toHaveProperty('bytedcliOperationPolicy', {
+        schema: BYTEDCLI_OPERATION_POLICY_SCHEMA, cliVersion: BYTEDCLI_AUDITED_RELEASE,
+        catalogVersion: BYTEDCLI_OPERATION_CATALOG_VERSION, rules: bytedcliOperationPolicy.rules,
+      });
+      expect(parseTriggerUserAuthConfig(JSON.parse(JSON.stringify(config)))).toEqual(config);
+      expect(parseTriggerUserAuthConfig({ ...config, bytedcliOperationPolicy: null }))
+        .not.toHaveProperty('bytedcliOperationPolicy');
+    }
+  });
+
+  it('rejects malformed operation policy while disabled instead of storing unsafe rules', () => {
+    const bytedcliOperationPolicy = { schema: 'botmux.bytedcli-operation-policy.v1', cliVersion: '0.199.0',
+      catalogVersion: '2026-11-26.1', rules: { 'codebase.mr.close': 'machine' } };
+    expect(() => parseTriggerUserAuthConfig({ enabled: false, bytedcliOperationPolicy })).toThrow();
+  });
+
+  it('roundtrips the broker mode and preserves per-capability actor sources while disabled', () => {
+    const raw = { enabled: false, capabilities: ['bytecloud'],
+      credentialSource: { 'lark-user': 'local', bytecloud: 'platform' },
+      bytecloudExecution: 'read-machine-write-actor', allowOwnerActor: true };
+    const config = parseTriggerUserAuthConfig(raw);
+    expect(config).toMatchObject(raw);
+    expect(parseTriggerUserAuthConfig(JSON.parse(JSON.stringify(config)))).toEqual(config);
+    expect(credentialSourceOf(config, 'bytecloud')).toBe('platform');
+  });
+
+  it('rejects an invalid execution enum even when the policy is dormant', () => {
+    for (const bytecloudExecution of ['machine', '', null, true, {}]) {
+      expect(() => parseTriggerUserAuthConfig({ enabled: false, bytecloudExecution })).toThrow(/bytecloudExecution/);
+    }
+  });
+
+  it('preserves explicit legacy execution without adding a mode to absent legacy config', () => {
+    expect(parseTriggerUserAuthConfig({ enabled: true, bytecloudExecution: 'trigger-user' }))
+      .toHaveProperty('bytecloudExecution', 'trigger-user');
+    expect(parseTriggerUserAuthConfig({ enabled: true })).not.toHaveProperty('bytecloudExecution');
+  });
   it('treats an absent field as "not configured at all"', () => {
     expect(parseTriggerUserAuthConfig(undefined)).toBeNull();
     expect(parseTriggerUserAuthConfig(null)).toBeNull();
@@ -35,7 +75,6 @@ describe('parseTriggerUserAuthConfig', () => {
       enabled: false,
       credentialSource: 'auto',
       tools: [...TRIGGER_USER_AUTH_TOOLS],
-      fallback: 'bot-identity',
     });
   });
 
@@ -53,26 +92,30 @@ describe('parseTriggerUserAuthConfig', () => {
       .toEqual(['bytedcli']);
   });
 
-  it('defaults the fallback to the bot\'s own identity', () => {
-    expect(parseTriggerUserAuthConfig({ enabled: true })?.fallback).toBe('bot-identity');
-  });
-
-  it('accepts fallback: none', () => {
-    expect(parseTriggerUserAuthConfig({ enabled: true, fallback: 'none' })?.fallback).toBe('none');
-  });
-
-  // The whole point of the feature is to stop using someone else's login, so
-  // there must be no config value that asks for it — and the refusal has to say
-  // why, or an operator will read it as a typo and keep trying.
-  it('refuses a machine-login fallback and explains that it never exists', () => {
-    for (const asked of ['device', 'machine', 'runtime', 'device-identity']) {
-      let thrown: Error | undefined;
-      try { parseTriggerUserAuthConfig({ enabled: true, fallback: asked }); }
-      catch (e) { thrown = e as Error; }
-      expect(thrown).toBeInstanceOf(TriggerUserAuthConfigError);
-      expect(thrown!.message).toContain(asked);
-      expect(thrown!.message).toContain('never available');
+  it('parses a legacy fallback without error and ignores it', () => {
+    for (const fallback of ['bot-identity', 'none', 'device', 42]) {
+      const config = parseTriggerUserAuthConfig({ enabled: true, tools: ['bytedcli'], fallback });
+      expect(config).not.toHaveProperty('fallback');
+      expect(config?.tools).toEqual(['bytedcli']);
     }
+  });
+
+  it('leaves `capabilities` unset for a tools-only config', () => {
+    expect(parseTriggerUserAuthConfig({ enabled: true, tools: ['lark-cli', 'bytedcli'] }))
+      .not.toHaveProperty('capabilities');
+  });
+
+  it('`capabilities` overrides `tools`, which then follows the capabilities', () => {
+    expect(parseTriggerUserAuthConfig({ enabled: true, tools: ['lark-cli'], capabilities: ['meego', 'meego'] }))
+      .toMatchObject({ capabilities: ['meego'], tools: ['bytedcli'] });
+    expect(parseTriggerUserAuthConfig({ enabled: true, capabilities: ['lark-user', 'bytecloud'] }))
+      .toMatchObject({ capabilities: ['lark-user', 'bytecloud'], tools: ['lark-cli', 'bytedcli'] });
+    expect(parseTriggerUserAuthConfig({ enabled: true, capabilities: [] })).toMatchObject({ capabilities: [], tools: [] });
+  });
+
+  it('rejects unknown or mistyped capabilities by name', () => {
+    expect(() => parseTriggerUserAuthConfig({ enabled: true, capabilities: ['lark-user', 'bits'] })).toThrow(/bits/);
+    expect(() => parseTriggerUserAuthConfig({ enabled: true, capabilities: 'meego' })).toThrow(/capabilities/);
   });
 
   // A typo'd tool name must not leave the operator believing a boundary is
@@ -87,6 +130,39 @@ describe('parseTriggerUserAuthConfig', () => {
     expect(() => parseTriggerUserAuthConfig([])).toThrow(TriggerUserAuthConfigError);
     expect(() => parseTriggerUserAuthConfig({ enabled: 'true' })).toThrow(/enabled/);
     expect(() => parseTriggerUserAuthConfig({ enabled: true, tools: 'lark-cli' })).toThrow(/tools/);
+  });
+
+  it('parses exact dispatch-only scopes and keeps them out of source CLI auth', () => {
+    const config = parseTriggerUserAuthConfig({ enabled: true, tools: ['lark-cli'],
+      dispatchOnly: { tools: ['bytedcli', 'bytedcli'], targetAppIds: ['cli_target'], chatIds: ['oc_group'] } });
+    expect(config?.dispatchOnly).toEqual({ tools: ['bytedcli'], targetAppIds: ['cli_target'], chatIds: ['oc_group'] });
+    expect(triggerUserAuthApplies(config, 'bytedcli')).toBe(false);
+    expect(delegatesOnMention(config)).toBe(true);
+  });
+
+  it('rejects malformed dispatch-only scopes while the policy is enabled', () => {
+    const valid = { tools: ['bytedcli'], targetAppIds: ['cli_target'], chatIds: ['oc_group'] };
+    expect(() => parseTriggerUserAuthConfig({ enabled: true, dispatchOnly: { ...valid, chatIds: [] } })).toThrow(/chatIds/);
+    expect(() => parseTriggerUserAuthConfig({ enabled: true, dispatchOnly: { ...valid, targetAppIds: ['*'] } })).toThrow(/targetAppIds/);
+    expect(() => parseTriggerUserAuthConfig({ enabled: true, dispatchOnly: { ...valid, tools: ['git'] } })).toThrow(/tools/);
+    expect(() => parseTriggerUserAuthConfig({ enabled: true, dispatchOnly: 'nope' })).toThrow(/object/);
+  });
+
+  it('retains valid dormant dispatch scopes without activating them', () => {
+    const valid = { tools: ['bytedcli'], targetAppIds: ['cli_target'], chatIds: ['oc_group'] };
+    // A natural manual kill switch: turning `enabled` off must not invalidate
+    // the whole bots.json load, even if the dormant scope is malformed.
+    const disabled = parseTriggerUserAuthConfig({ enabled: false, tools: [], dispatchOnly: valid });
+    expect(disabled?.dispatchOnly).toEqual(valid);
+    expect(disabled?.enabled).toBe(false);
+    const malformed = parseTriggerUserAuthConfig({ enabled: false, dispatchOnly: { tools: ['nope'] } });
+    expect(malformed).not.toHaveProperty('dispatchOnly');
+    // And the disabled policy neither hands off on mention nor signs tools.
+    expect(delegatesOnMention(disabled)).toBe(false);
+    expect(dispatchOnlyToolsForTurn(disabled, {
+      sourceChatId: 'oc_group', targetChatId: 'oc_group', targetAppIds: ['cli_target'],
+      directHuman: true, inherited: false,
+    })).toEqual([]);
   });
 });
 
@@ -147,6 +223,12 @@ describe('tokenStoreProtection', () => {
 // rather than compiled in — which means the parser is the only thing standing
 // between a typo and a broken (or unsafe) git setup.
 describe('git attribution settings', () => {
+  it('requires explicit opt-in for per-turn commit identity', () => {
+    expect(parseTriggerUserAuthConfig({ enabled: true })?.gitCommitIdentity).toBeUndefined();
+    expect(parseTriggerUserAuthConfig({ enabled: true, gitCommitIdentity: true })?.gitCommitIdentity).toBe(true);
+    expect(() => parseTriggerUserAuthConfig({ enabled: true, gitCommitIdentity: 'false' })).toThrow(/gitCommitIdentity/);
+  });
+
   it('accepts a bare hostname and an https endpoint', () => {
     const c = parseTriggerUserAuthConfig({
       enabled: true,
@@ -194,13 +276,33 @@ describe('credentialSource', () => {
   });
 
   it.each(['auto', 'platform', 'local'] as const)('accepts %s', (source) => {
-    expect(parseTriggerUserAuthConfig({ enabled: true, credentialSource: source })?.credentialSource).toBe(source);
+    const cfg = parseTriggerUserAuthConfig({ enabled: true, credentialSource: source });
+    expect(cfg?.credentialSource).toBe(source);
+    expect(credentialSourceOf(cfg, 'lark-user')).toBe(source);
+    expect(credentialSourceOf(cfg, 'bytecloud')).toBe(source);
   });
 
   it.each(['device', 'machine', 'owner', 1, true])('rejects %s', (bad) => {
     expect(() => parseTriggerUserAuthConfig({ enabled: true, credentialSource: bad }))
       .toThrow(/credentialSource must be one of auto \| platform \| local/);
   });
+
+  it('resolves capability override, configured default, and implicit auto', () => {
+    const mixed = parseTriggerUserAuthConfig({ enabled: true, credentialSource: { 'lark-user': 'local', bytecloud: 'platform' } });
+    expect(credentialSourceOf(mixed, 'lark-user')).toBe('local');
+    expect(credentialSourceOf(mixed, 'bytecloud')).toBe('platform');
+    expect(credentialSourceOf(mixed)).toBe('auto');
+    const defaulted = parseTriggerUserAuthConfig({ enabled: true, credentialSource: { default: 'platform', 'lark-user': 'auto' } });
+    expect(credentialSourceOf(defaulted, 'lark-user')).toBe('auto');
+    expect(credentialSourceOf(defaulted, 'bytecloud')).toBe('platform');
+    expect(credentialSourceOf(defaulted)).toBe('platform');
+    expect(credentialSourceOf(parseTriggerUserAuthConfig({ enabled: true, credentialSource: null }), 'bytecloud')).toBe('auto');
+  });
+
+  it.each([[{}], [[]], [{ meego: 'platform' }], [{ 'lark-cli': 'local' }], [{ bytecloud: 'owner' }], [{ default: null }]])(
+    'rejects an invalid per-capability source %j',
+    bad => expect(() => parseTriggerUserAuthConfig({ enabled: true, credentialSource: bad })).toThrow(/credentialSource/),
+  );
 });
 
 describe('delegateOnMention', () => {

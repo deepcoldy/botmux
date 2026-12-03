@@ -45,7 +45,9 @@ import { logger } from '../utils/logger.js';
 import { isExecutable, locateExecutable } from '../utils/executable.js';
 import { herdrExecutable } from '../utils/herdr-executable.js';
 import { redactChildEnv } from '../utils/child-env.js';
+import { startWsHeartbeat } from '../utils/ws-heartbeat.js';
 import { preferredManagedTmuxSocket, tmuxSocketArgs } from '../adapters/backend/tmux-socket.js';
+import { isPlatformTunnelTextFramesPeer } from '../platform/tunnel-peers.js';
 import { parseCookie } from './auth.js';
 import {
   HOST_TERMINAL_API,
@@ -95,6 +97,8 @@ interface Client {
   /** 积压过多 / 卡死而停投；回到可见时整屏重同步。 */
   stale: boolean;
   lastAckAt: number;
+  /** 为 true 时以 JSON Text 帧 (`{t:'data',d:'<base64>'}`) 替代二进制 WS 帧，兼容拦截二进制帧的网关。 */
+  jsonFrames: boolean;
 }
 
 interface HostTerminal {
@@ -479,13 +483,21 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
     updateBackpressure(term);
   }
 
+  function sendTerminalFrame(c: Client, frame: Buffer): void {
+    if (c.jsonFrames) {
+      sendControl(c.ws, { t: 'data', d: frame.toString('base64') });
+      return;
+    }
+    c.ws.send(frame, { binary: true });
+  }
+
   function deliver(term: HostTerminal, c: Client, frame: Buffer): void {
     if (c.stale || c.ws.readyState !== WebSocket.OPEN) return;
     if (c.hidden && c.unacked > HIDDEN_BACKLOG_BYTES) {
       markStale(term, c);
       return;
     }
-    c.ws.send(frame, { binary: true });
+    sendTerminalFrame(c, frame);
     c.unacked += frame.length;
   }
 
@@ -543,7 +555,7 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
     if (c.ws.readyState === WebSocket.OPEN) {
       // 先告诉客户端下一帧是重放：消化它时 xterm 对历史查询的应答要丢掉。
       sendControl(c.ws, { t: 'replay' });
-      c.ws.send(replay, { binary: true });
+      sendTerminalFrame(c, replay);
       c.unacked += replay.length;
     }
     if (term.modes.altScreen || term.target.kind !== 'shell') requestRedraw(term);
@@ -718,6 +730,9 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
   // 不绑定 http server（手动 handleUpgrade）：dashboard 的 upgrade 事件全局共享。
   // perMessageDeflate 保持 ws 默认的关闭：终端帧压缩省的带宽换不回 CPU 和延迟。
   const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 8 * 1024 * 1024 });
+  // 不告而别的客户端（手机休眠、断网）要靠心跳剔除：bun 1.4.4 的 ws 服务端不再有空闲超时，
+  // 不剔除就永远挂在 term.clients 里，空闲回收永远不会启动，终端数一路涨到 MAX_TERMINALS。
+  const heartbeat = startWsHeartbeat();
 
   function setOwner(term: HostTerminal, owner: Client | null): void {
     if (term.owner === owner) return;
@@ -762,7 +777,13 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
     }
     const msg = parseClientControl(String(raw));
     if (!msg) return;
-    if (msg.t === 'reply') {
+    if (msg.t === 'in') {
+      const data = Buffer.from(msg.d, 'base64');
+      if (data.length === 0) return;
+      setOwner(term, c);
+      term.proc.write(data);
+      pty.nudgeRead(term.proc);
+    } else if (msg.t === 'reply') {
       // 主控交接按输出顺序生效：旧主控可能还在合法地应答交接点之前的查询，不能因此把主控
       // 交回给它。
       term.proc.write(msg.data);
@@ -813,11 +834,22 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
     const term = terminals.get(decodeURIComponent(m[1]));
     if (!term || term.exited) { try { socket.destroy(); } catch { /* ignore */ } return true; }
     wss.handleUpgrade(req, socket as any, head, (ws) => {
+      // Must precede the term.exited early return below: on bun 1.4.4 (and npm
+      // ws) a server-side socket with no 'error' listener turns a malformed frame
+      // into an uncaughtException, and the dashboard process installs no
+      // uncaughtException trap — one bad frame would crash every host terminal.
+      // That early return closes before a Client exists, so it can never reach
+      // the detach listener attached on the normal path; this swallow covers it.
+      // On the normal path the detach listener below is added too (both run;
+      // detach is idempotent).
+      ws.on('error', () => { /* closing or detached by the path-specific handler */ });
       if (term.exited) { try { ws.close(1000, 'process_exited'); } catch { /* ignore */ } return; }
-      const c: Client = { ws, unacked: 0, hidden: false, stale: false, lastAckAt: Date.now() };
+      const jsonFrames = isPlatformTunnelTextFramesPeer(req.socket) || /[?&]enc=json(?:&|$)/.test(req.url ?? '');
+      const c: Client = { ws, unacked: 0, hidden: false, stale: false, lastAckAt: Date.now(), jsonFrames };
       term.clients.add(c);
+      heartbeat.watch(ws);
       if (term.idleTimer) { clearTimeout(term.idleTimer); term.idleTimer = null; }
-      sendControl(ws, { t: 'hello', terminal: info(term) });
+      sendControl(ws, jsonFrames ? { t: 'hello', terminal: info(term), frameEncoding: 'json' } : { t: 'hello', terminal: info(term) });
       // 现任主控端已经收不到输出（停投 / 后台）时，新连上的端直接接任——它的尺寸若恰好
       // 和 PTY 一样就不会发 resize，等不到靠交互接管，终端查询就没人应答。
       if (!term.owner || term.owner.stale || term.owner.hidden) setOwner(term, c);
@@ -831,6 +863,7 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
   };
 
   const shutdown: HostTerminalManager['shutdown'] = () => {
+    heartbeat.stop();
     for (const term of [...terminals.values()]) destroy(term, 'dashboard_shutdown');
   };
 

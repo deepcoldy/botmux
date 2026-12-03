@@ -11,7 +11,7 @@
  *      authority (real SQLite store and scheduler).
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { connect, createServer, type Server as NetServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -268,6 +268,36 @@ describe('daemon records the Dashboard Feishu-login person as creator', () => {
     expect(record(id).task.workingDir).toBe(oncallDir);
   });
 
+  it('tests a new task precondition in the target chat oncall directory the task will use', async () => {
+    const oncallDir = join(dir, 'oncall-project');
+    mkdirSync(oncallDir);
+    bot.config.oncallChats = [{ chatId: 'oc_target', workingDir: oncallDir }];
+
+    const response = await signed('POST', '/api/schedules/precondition/test', {
+      larkAppId: APP,
+      chatId: 'oc_target',
+      source: { kind: 'inline', script: `[ "$(pwd -P)" = ${JSON.stringify(realpathSync(oncallDir))} ] && printf 1 || printf 0` },
+    });
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ ok: true, result: 'pass' });
+  });
+
+  it('reports the missing Bot default directory when testing a new task precondition', async () => {
+    bot.config.defaultWorkingDir = undefined;
+
+    const response = await signed('POST', '/api/schedules/precondition/test', {
+      larkAppId: APP, chatId: 'oc_target', source: { kind: 'inline', script: 'printf 1' },
+    });
+
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({
+      ok: false,
+      errorCode: 'schedule_working_dir_unavailable',
+      field: 'workingDir',
+    });
+  });
+
   it('uses an explicit request directory ahead of the target chat oncall directory', async () => {
     const oncallDir = join(dir, 'oncall-project');
     const explicitDir = join(dir, 'explicit-project');
@@ -468,7 +498,7 @@ describe('taskAcceptsRecordedCreator', () => {
       targetGeneration: 1, maxTasksPerTurn: 64,
     });
     scheduler.addTask({ id: 'a1b2c3d4', name: 'n', schedule: 'every 1h', prompt: 'p', workingDir: '/repo',
-      chatId: 'oc_chat', larkAppId: APP });
+      chatId: 'oc_chat', larkAppId: APP, owner: { kind: 'ownerless' } });
     expect(scheduler.taskAcceptsRecordedCreator('d1d2d3d4', APP)).toBe(false);
     expect(scheduler.taskAcceptsRecordedCreator('a1b2c3d4', APP)).toBe(true);
     // And the scheduler refuses it outright if a caller tries anyway.
@@ -487,12 +517,23 @@ describe('taskAcceptsRecordedCreator', () => {
       targetGeneration: 1, maxTasksPerTurn: 64,
     });
     scheduler.addTask({ id: 'a1b2c3d4', name: 'n', schedule: 'every 1h', prompt: 'p', workingDir: '/repo',
-      chatId: 'oc_chat', larkAppId: APP, ownerOpenId: 'ou_first', ownerUnionId: 'on_first' });
+      chatId: 'oc_chat', larkAppId: APP, owner: { kind: 'human', openId: 'ou_first', unionId: 'on_first' } });
     const reown = (task: any) => ({ ...task, ownerOpenId: 'ou_next', ownerUnionId: 'on_next' });
     store.updateTask(APP, 'a1b2c3d4', reown);
     store.updateTask(APP, 'd1d2d3d4', reown);
     expect(store.getRecord(APP, 'a1b2c3d4')).toMatchObject({ controlOpenId: 'ou_next', controlUnionId: 'on_next' });
     expect(store.getRecord(APP, 'd1d2d3d4')).toMatchObject({ controlOpenId: 'ou_delegate', controlUnionId: 'on_delegate' });
+  });
+  it('clears talk-only runtime authorization when an edit records a new creator', () => {
+    scheduler.addTask({ id: 'a1b2c3d4', name: 'n', schedule: 'every 1h', prompt: 'p', workingDir: '/repo',
+      chatId: 'oc_chat', larkAppId: APP, owner: { kind: 'human', openId: 'ou_first', unionId: 'on_first' }, ownerAccess: 'talk' });
+    expect(scheduler.updateTask('a1b2c3d4', { creator: { openId: 'ou_admin', unionId: 'on_admin' } })).toMatchObject({ ok: true });
+    const record = store.getRecord(APP, 'a1b2c3d4')!;
+    expect(record).toMatchObject({
+      controlOpenId: 'ou_admin',
+      task: { ownerOpenId: 'ou_admin' },
+    });
+    expect(record.task.ownerAccess).toBeUndefined();
   });
 });
 
@@ -524,7 +565,7 @@ describe('a failed edit does not keep the new creator', () => {
   it('restores who the task runs as, its claim and control columns when the precondition step fails', () => {
     const created = createTaskWithOptionalPrecondition({
       name: 'guarded', schedule: 'every 1h', prompt: 'p', workingDir: dir, chatId: 'oc_chat', larkAppId: APP,
-      ownerOpenId: 'ou_first', ownerUnionId: 'on_first',
+      owner: { kind: 'human', openId: 'ou_first', unionId: 'on_first' }, ownerAccess: 'talk',
     }, APP, 'printf 1');
     const claim = { openId: 'ou_claimant', unionId: 'on_claimant', larkAppId: APP, claimedAt: '2026-10-27T02:00:00.000Z' };
     expect(scheduler.claimTaskRunAs(created.id, APP, claim, null)).toMatchObject({ ok: true });
@@ -540,14 +581,14 @@ describe('a failed edit does not keep the new creator', () => {
       { action: 'replace', source: { kind: 'inline', script: 'printf 0' } },
     )).toThrow('staged protected record is missing');
     const record = store.getRecord(APP, created.id)!;
-    expect(record.task).toMatchObject({ prompt: 'p', ownerOpenId: 'ou_first', ownerUnionId: 'on_first', runAsClaim: claim });
+    expect(record.task).toMatchObject({ prompt: 'p', ownerOpenId: 'ou_first', ownerUnionId: 'on_first', runAsClaim: claim, ownerAccess: 'talk' });
     expect(record).toMatchObject({ controlOpenId: 'ou_first', controlUnionId: 'on_first' });
   });
 
   it('also restores the per-task model and reasoning effort the edit changed', () => {
     const created = createTaskWithOptionalPrecondition({
       name: 'guarded', schedule: 'every 1h', prompt: 'p', workingDir: dir, chatId: 'oc_chat', larkAppId: APP,
-      model: 'model-before', reasoningEffort: 'high',
+      model: 'model-before', reasoningEffort: 'high', owner: { kind: 'ownerless' },
     }, APP, 'printf 1');
     scheduleStore.__setScheduleStoreBeforeRenameTestHook(() => {
       scheduleStore.__setScheduleStoreBeforeRenameTestHook(undefined);
@@ -565,6 +606,7 @@ describe('a failed edit does not keep the new creator', () => {
   it('restores from the authority record even when the JSON projection lags behind it', () => {
     const created = createTaskWithOptionalPrecondition({
       name: 'guarded', schedule: 'every 1h', prompt: 'p', workingDir: dir, chatId: 'oc_chat', larkAppId: APP,
+      owner: { kind: 'ownerless' },
     }, APP, 'printf 1');
     const claim = { openId: 'ou_claimant', unionId: 'on_claimant', larkAppId: APP, claimedAt: '2026-10-27T02:00:00.000Z' };
     scheduler.claimTaskRunAs(created.id, APP, claim, null);

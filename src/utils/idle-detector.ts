@@ -1,4 +1,5 @@
 import type { CliAdapter } from '../adapters/cli/types.js';
+import { parseTestMsEnv } from './timing.js';
 
 export type IdleEvidenceSource = 'screen' | 'external' | 'program-status';
 
@@ -24,7 +25,7 @@ export interface ProgramStatusBlock {
  */
 export const PROGRAM_STATUS_FALLBACK_MS = 15_000;
 
-const PROGRAM_STATUS_RECORD_CAP = 64;
+export const PROGRAM_STATUS_RECORD_CAP = 64;
 const PROGRAM_STATUS_EVICTED_BUSY_CAP = 256;
 const PROGRAM_STATUS_STATES = new Set<ProgramStatusEvent['state']>([
   'idle', 'working', 'done', 'blocked', 'error', 'clear',
@@ -51,6 +52,8 @@ const RULE_JOINED_CLEAR_CHAR = /[─━]/;
 const QUIESCENCE_MS = 2_000;
 /** Spinner guard — don't declare idle if spinner seen within this window */
 const SPINNER_GUARD_MS = 3_000;
+const effectiveQuiescenceMs = (): number => parseTestMsEnv('BOTMUX_TEST_IDLE_QUIESCENCE_MS') ?? QUIESCENCE_MS;
+const effectiveSpinnerGuardMs = (): number => parseTestMsEnv('BOTMUX_TEST_IDLE_SPINNER_GUARD_MS') ?? SPINNER_GUARD_MS;
 
 /** Strip ANSI escape sequences from a screen/PTY text before running
  *  line-anchored adapter patterns. Shared by the IdleDetector PTY stream path
@@ -135,15 +138,36 @@ export class IdleDetector {
   private programStatusErrorMsg: string | undefined;
   /** Wall clock of the last accepted OSC 7501 report (0 = none yet). */
   private programStatusLastAtMs = 0;
+  /** Exact transcript completion in the current input cycle. Screen idle is
+   * not sufficient to retire a native question that has not drawn yet. */
+  private transcriptTerminalObservedAtMs: number | undefined;
   /** CliAdapter.programStatusSubmitAwaitsBusy. */
   private readonly submitAwaitsBusy: boolean;
   /** Deadline set by reset() when submitAwaitsBusy (0 = not waiting). Until a
    *  `working` / `blocked` report arrives, a terminal report is left over from
    *  before the submit and does not complete the turn. */
   private submitBusyDeadlineMs = 0;
+  /** See CliAdapter.programStatusStartupIdleUntrusted. */
+  private readonly programStatusStartupIdleUntrusted: boolean;
+  /** See CliAdapter.programStatusFollowsInputCycle. */
+  private readonly followsInputCycle: boolean;
+  /** See CliAdapter.programStatusYieldsToTranscriptTerminal. */
+  private readonly yieldsToTranscriptTerminal: boolean;
+  /** followsInputCycle: a botmux write cycle has begun on this process
+   *  (reset({ inputCycle: true })). Until then every report is ignored. */
+  private inputCycleStarted = false;
+  /** followsInputCycle: the current write cycle has not seen the CLI report
+   *  busy yet, so the screen decides and terminal reports are ignored. */
+  private awaitingCycleBusy = false;
+  /** The latest root report this process sent, whether or not it was acted on. */
+  private lastRootReport: ProgramStatusEvent | undefined;
+  private rootDoneAvailableForWrite = false;
+  private previousClaudeDone?: { report: ProgramStatusEvent; defer: () => boolean };
 
   constructor(cli: CliAdapter, private readonly captureStartupScreen?: () => string) {
     this.submitAwaitsBusy = cli.programStatusSubmitAwaitsBusy === true;
+    this.followsInputCycle = cli.programStatusFollowsInputCycle === true;
+    this.yieldsToTranscriptTerminal = cli.programStatusYieldsToTranscriptTerminal === true;
     this.completionPattern = cli.completionPattern;
     this.idleToBusyPattern = cli.idleToBusyPattern;
     this.staticBusyPattern = cli.staticBusyPattern;
@@ -155,6 +179,7 @@ export class IdleDetector {
     this.startupResume = cli.startupResume;
     this.firstPromptQuiescenceMs = cli.firstPromptQuiescenceMs;
     this.startupReadyFromHistory = cli.startupReadyFromHistory;
+    this.programStatusStartupIdleUntrusted = cli.programStatusStartupIdleUntrusted === true;
   }
 
   onIdle(cb: (source: IdleEvidenceSource) => void): void {
@@ -344,16 +369,25 @@ export class IdleDetector {
     // couple more cold-start cycles but changes no readiness criterion: the
     // startup hold, spinner guard and static-busy latch all still apply, and
     // the completion branch above keeps its fixed 500ms.
+    const baseQuiescenceMs = effectiveQuiescenceMs();
     const quiescenceMs = !this.firstIdlePublished
       && !this.readyPattern
       && typeof this.firstPromptQuiescenceMs === 'number'
-      && this.firstPromptQuiescenceMs > QUIESCENCE_MS
+      && this.firstPromptQuiescenceMs > baseQuiescenceMs
       ? this.firstPromptQuiescenceMs
-      : QUIESCENCE_MS;
+      : baseQuiescenceMs;
     this.quiescenceTimer = setTimeout(() => this.quiescenceCheck(), quiescenceMs);
   }
 
-  reset(): void {
+  /** Start a new detection cycle. `inputCycle`: a botmux write is about to
+   *  reach the CLI (or a flush is about to try one); it also ends the startup
+   *  phase of `programStatusFollowsInputCycle`. */
+  reset(opts: { inputCycle?: boolean } = {}): void {
+    if (opts.inputCycle) {
+      this.previousClaudeDone = undefined;
+      this.inputCycleStarted = true;
+      this.transcriptTerminalObservedAtMs = undefined;
+    }
     const keepAuthority = this.programStatusAuthority;
     this.isIdle = false;
     this.busyTransitionArmed = false;
@@ -380,6 +414,34 @@ export class IdleDetector {
       this.programStatusErrorMsg = undefined;
     }
     this.clearProgramStatusFallback();
+    if (this.followsInputCycle) {
+      // A cycle re-armed inside a turn OSC 7501 holds busy (input typed ahead,
+      // a deferred ready) stays with the CLI: its next terminal report covers
+      // it. So does a write that lands while the CLI's latest report, ignored
+      // until now (startup), says busy: neither CLI re-reports `working` for
+      // input queued behind work it is already doing (recorded: a first
+      // message during MCP boot gets only the turn's `done`). Otherwise the
+      // screen decides until the CLI reports busy again; an idle in between
+      // only acknowledges the previous result, and a command that starts no
+      // work (`/status`, `/rename`) reports nothing at all.
+      if (keepAuthority && hasBusyRecord) {
+        this.awaitingCycleBusy = false;
+        return;
+      }
+      this.dropProgramStatusState();
+      const latest = this.lastRootReport;
+      if (opts.inputCycle && (latest?.state === 'working' || latest?.state === 'blocked')) {
+        this.awaitingCycleBusy = false;
+        // Same record a live report would have made (blocked keeps its kind
+        // and message, so programStatusBlock() holds type-ahead).
+        this.programStatusRecords.set('', this.programStatusRecordFrom(latest));
+        this.programStatusAuthority = true;
+        this.applyProgramStatus();
+      } else {
+        this.awaitingCycleBusy = true;
+      }
+      return;
+    }
     if (keepAuthority) {
       this.programStatusAuthority = true;
       if (!hasBusyRecord && this.programStatusRecords.size === 0) {
@@ -426,7 +488,52 @@ export class IdleDetector {
   observeProgramStatus(event: ProgramStatusEvent): void {
     if (!PROGRAM_STATUS_STATES.has(event.state)) return;
     if (event.id !== undefined && !isProgramStatusId(event.id)) return;
+    // A terminal report the CLI sends before its composer accepts input
+    // (omp: InteractiveMode.init() reports idle ahead of session_start hooks)
+    // must not release the queued first prompt. Leave startup on the screen
+    // heuristics; a busy report or this process's first idle lifts the gate.
+    if (
+      this.programStatusStartupIdleUntrusted
+      && !this.programStatusAuthority
+      && !this.firstIdlePublished
+      && (event.state === 'idle' || event.state === 'done' || event.state === 'error')
+    ) {
+      return;
+    }
+    const busyReport = event.state === 'working' || event.state === 'blocked';
+    const previous = this.previousClaudeDone;
+    if (event.id === undefined) {
+      // A changed summary can re-publish the previous turn's root done.
+      // The owning write decides synchronously whether it is still pending.
+      if (previous && event.state === 'done' && event.app === previous.report.app
+        && event.kind === previous.report.kind && event.progress === previous.report.progress
+        && event.msg && event.msg !== previous.report.msg) {
+        // The transcript drain can also settle this write and start another
+        // one. The old observation must not publish idle on the new cycle.
+        if (previous.defer() || this.previousClaudeDone !== previous) return;
+      }
+      this.lastRootReport = event;
+      this.rootDoneAvailableForWrite = event.state === 'done';
+      this.previousClaudeDone = undefined;
+    } else if (busyReport) {
+      this.rootDoneAvailableForWrite = false;
+      this.previousClaudeDone = undefined;
+    }
+    if (this.followsInputCycle) {
+      // Before the first write the screen gates own readiness: Codex reports
+      // idle on its provisional composer (#3289), both CLIs report working
+      // while MCP servers boot although input is accepted, and a resumed
+      // TraeX reports idle in the very burst that draws its session-lock page.
+      if (!this.inputCycleStarted) return;
+      if (this.awaitingCycleBusy) {
+        if (!busyReport) return;
+        this.awaitingCycleBusy = false;
+      }
+    }
     this.programStatusLastAtMs = Date.now();
+    if (event.state === 'working' || event.state === 'blocked') {
+      this.transcriptTerminalObservedAtMs = undefined;
+    }
 
     if (event.state === 'clear') {
       if (event.id === undefined) {
@@ -460,27 +567,7 @@ export class IdleDetector {
     if (id) {
       this.evictedBusyIds.delete(id);
     }
-    const kind = event.state === 'blocked' && event.kind && PROGRAM_STATUS_KINDS.has(event.kind)
-      ? event.kind as ProgramStatusBlock['kind']
-      : undefined;
-    const progress = (event.state === 'working' || event.state === 'blocked')
-      && typeof event.progress === 'number'
-      && Number.isInteger(event.progress)
-      && event.progress >= 0
-      && event.progress <= 100
-      ? event.progress
-      : undefined;
-    const app = typeof event.app === 'string' && PROGRAM_STATUS_APP.test(event.app)
-      ? event.app
-      : undefined;
-    this.programStatusRecords.set(id, {
-      state: event.state,
-      kind,
-      msg: typeof event.msg === 'string' ? sanitizeProgramStatusMsg(event.msg) : undefined,
-      progress,
-      app,
-      at: ++this.programStatusClock,
-    });
+    this.programStatusRecords.set(id, this.programStatusRecordFrom(event));
     if (event.state === 'working' || event.state === 'blocked') this.submitBusyDeadlineMs = 0;
     this.evictProgramStatusRecords();
     this.programStatusAuthority = true;
@@ -490,6 +577,21 @@ export class IdleDetector {
 
   programStatusActive(): boolean {
     return this.programStatusAuthority;
+  }
+
+  /** Called at the literal write of a managed Claude PTY turn. A root done
+   * with live children does not describe a completed CLI. */
+  noteClaudePtyWrite(defer?: () => boolean): void {
+    this.previousClaudeDone = defer && this.rootDoneAvailableForWrite && this.programStatusAuthority
+      && this.lastRootReport?.state === 'done' && !this.hasBusyProgramStatus()
+      ? { report: this.lastRootReport, defer } : undefined;
+    this.rootDoneAvailableForWrite = false;
+  }
+
+  /** The latest root state this CLI process reported, including reports the
+   *  detector did not act on (before the first write cycle). */
+  lastProgramStatusReport(): ProgramStatusEvent['state'] | undefined {
+    return this.lastRootReport?.state;
   }
 
   /** OSC 7501 currently holds the session busy with a `working` record (a
@@ -507,6 +609,13 @@ export class IdleDetector {
   /** Milliseconds since the last accepted OSC 7501 report. */
   programStatusQuietMs(now: number = Date.now()): number {
     return this.programStatusLastAtMs === 0 ? Number.POSITIVE_INFINITY : now - this.programStatusLastAtMs;
+  }
+
+  /** OSC 7501 holds the session busy: a `working` or `blocked` record. The
+   *  same condition on which fireIdle() and adoptPromptReady() refuse to end
+   *  the turn — for a caller that would otherwise end it from the screen. */
+  programStatusHeldBusy(): boolean {
+    return this.programStatusAuthority && this.hasBusyProgramStatus();
   }
 
   /**
@@ -531,9 +640,57 @@ export class IdleDetector {
     return true;
   }
 
+  /**
+   * Drop a startup-era OSC 7501 `blocked` or `working` hold that outlived the
+   * first-prompt hard cap while OSC and PTY stayed silent and the live screen
+   * positively proved an unblocked, empty composer. Scoped strictly to pre-first-
+   * idle startup so a post-startup `blocked` permission gate is never dropped
+   * here. Leaves authority mode cleanly without firing a synthetic idle edge —
+   * the caller's first-prompt hard-cap path drives readiness from here, and any
+   * later OSC 7501 report re-engages authority as usual.
+   */
+  releaseStaleStartupProgramStatus(): boolean {
+    if (this.firstIdlePublished || !this.programStatusAuthority || !this.hasBusyProgramStatus()) return false;
+    if (this.isStartupPending()) return false;
+    this.dropProgramStatusState();
+    return true;
+  }
+
   /** Latest blocked record, for a later wait-card. Never logged here. */
   programStatusBlock(): ProgramStatusBlock | null {
     return this.programStatusBlockInfo;
+  }
+
+  /** The structured bridge closed the latest native turn in this input cycle.
+   * Ordinary screen/pre-start ready signals do not provide this evidence. */
+  noteTranscriptTerminal(): void {
+    if (this.yieldsToTranscriptTerminal) this.transcriptTerminalObservedAtMs ??= Date.now();
+  }
+
+  noteTranscriptTurnStarted(): void {
+    this.transcriptTerminalObservedAtMs = undefined;
+  }
+
+  /** Called only after a fresh authoritative screen proves the idle composer.
+   * A completed async question may retain a blocked child record. Retire only
+   * question records after both the transcript and OSC have settled; preserve
+   * permission gates, active children and unknown evicted busy records. */
+  releaseStaleQuestionStatus(): boolean {
+    const quiescenceMs = effectiveQuiescenceMs();
+    if (!this.yieldsToTranscriptTerminal || this.isStartupPending()
+      || this.transcriptTerminalObservedAtMs === undefined
+      || Date.now() - this.transcriptTerminalObservedAtMs < quiescenceMs
+      || this.programStatusQuietMs() < quiescenceMs
+      || this.programStatusBlockInfo?.kind !== 'question'
+      || this.evictedBusyIds.size > 0) return false;
+    for (const [id, record] of this.programStatusRecords) {
+      if (record.state === 'blocked' && record.kind !== 'question') return false;
+      if (id !== '' && record.state === 'working') return false;
+    }
+    this.dropProgramStatusState();
+    this.markStartupComplete();
+    this.markIdle('external');
+    return true;
   }
 
   programStatusError(): string | undefined {
@@ -549,7 +706,13 @@ export class IdleDetector {
     if (this.isIdle) return;
     // A transcript Stop must not flush queued input into a permission or
     // question prompt that OSC 7501 still reports as working or blocked.
-    if (this.programStatusAuthority && this.hasBusyProgramStatus()) return;
+    if (this.programStatusAuthority && this.hasBusyProgramStatus()) {
+      // Opt-in: the transcript's exact terminal outranks a `working` that
+      // also covers work beyond the turn (an active goal), or whose closing
+      // report never arrived. Never a `blocked` record: a human gate.
+      if (!this.yieldsToTranscriptTerminal || this.hasBlockedProgramStatus()) return;
+      this.dropProgramStatusState();
+    }
     // Actual transcript completion proves the session initialized, even if
     // its loaded banner was omitted or the operator customized the footer.
     this.markStartupComplete();
@@ -674,6 +837,7 @@ export class IdleDetector {
   dispose(): void {
     this.clearTimer();
     this.clearProgramStatusFallback();
+    this.awaitingCycleBusy = false;
     this.programStatusAuthority = false;
     this.programStatusRecords.clear();
     this.evictedBusyIds.clear();
@@ -702,11 +866,12 @@ export class IdleDetector {
     // idle and do not re-arm: the latch clears on the composer redraw, whose
     // feed() re-arms quiescence.
     if (this.staticBusyLatch) return;
+    const spinnerGuardMs = effectiveSpinnerGuardMs();
     const sinceSpinner = Date.now() - this.lastSpinnerAt;
-    if (sinceSpinner < SPINNER_GUARD_MS) {
+    if (sinceSpinner < spinnerGuardMs) {
       this.quiescenceTimer = setTimeout(
         () => this.quiescenceCheck(),
-        SPINNER_GUARD_MS - sinceSpinner + 200,
+        spinnerGuardMs - sinceSpinner + 200,
       );
       return;
     }
@@ -805,6 +970,13 @@ export class IdleDetector {
     return false;
   }
 
+  private hasBlockedProgramStatus(): boolean {
+    for (const rec of this.programStatusRecords.values()) {
+      if (rec.state === 'blocked') return true;
+    }
+    return false;
+  }
+
   private isTerminalProgramStatus(): boolean {
     if (this.hasBusyProgramStatus()) return false;
     const root = this.programStatusRecords.get('');
@@ -853,6 +1025,32 @@ export class IdleDetector {
     return true;
   }
 
+  /** The validated table record for a non-`clear` report. */
+  private programStatusRecordFrom(event: ProgramStatusEvent): ProgramStatusRecord {
+    const state = event.state as ProgramStatusRecord['state'];
+    const kind = state === 'blocked' && event.kind && PROGRAM_STATUS_KINDS.has(event.kind)
+      ? event.kind as ProgramStatusBlock['kind']
+      : undefined;
+    const progress = (state === 'working' || state === 'blocked')
+      && typeof event.progress === 'number'
+      && Number.isInteger(event.progress)
+      && event.progress >= 0
+      && event.progress <= 100
+      ? event.progress
+      : undefined;
+    const app = typeof event.app === 'string' && PROGRAM_STATUS_APP.test(event.app)
+      ? event.app
+      : undefined;
+    return {
+      state,
+      kind,
+      msg: typeof event.msg === 'string' ? sanitizeProgramStatusMsg(event.msg) : undefined,
+      progress,
+      app,
+      at: ++this.programStatusClock,
+    };
+  }
+
   private applyProgramStatus(): void {
     let blocked: ProgramStatusRecord | undefined;
     let busy = this.hasBusyProgramStatus();
@@ -885,7 +1083,13 @@ export class IdleDetector {
 
   private lockProgramStatusBusy(): void {
     this.clearTimer();
-    const wasIdle = this.isIdle;
+    // PTY output between the published idle edge and this report (a local /
+    // web-terminal input, or a report-less command the screen just settled)
+    // already cleared `isIdle`, while the one-shot busy edge stays armed.
+    // Taking OSC authority here must still emit that edge: once authoritative,
+    // the later painted Working row can no longer trip idleToBusyPattern in
+    // feed(), so without this the whole locally started turn reads as idle.
+    const wasIdle = this.isIdle || this.busyTransitionArmed;
     this.isIdle = false;
     this.busyTransitionArmed = false;
     if (wasIdle) this.busyCallback?.();
@@ -939,6 +1143,16 @@ export class IdleDetector {
     }
   }
 
+  /** Leave authority with an empty state table; the screen path owns idle. */
+  private dropProgramStatusState(): void {
+    this.programStatusAuthority = false;
+    this.programStatusRecords.clear();
+    this.evictedBusyIds.clear();
+    this.programStatusBlockInfo = null;
+    this.programStatusErrorMsg = undefined;
+    this.clearProgramStatusFallback();
+  }
+
   private exitProgramStatusAuthority(): void {
     const wasActive = this.programStatusAuthority;
     this.programStatusAuthority = false;
@@ -950,7 +1164,7 @@ export class IdleDetector {
     if (!wasActive || this.isIdle) return;
     if (this.readyPattern && !this.readySeen) return;
     this.clearTimer();
-    this.quiescenceTimer = setTimeout(() => this.quiescenceCheck(), QUIESCENCE_MS);
+    this.quiescenceTimer = setTimeout(() => this.quiescenceCheck(), effectiveQuiescenceMs());
   }
 
   private clearProgramStatusFallback(): void {

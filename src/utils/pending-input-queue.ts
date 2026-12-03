@@ -4,17 +4,30 @@ import type {
   TrustedCaller,
   VcMeetingImTurnOrigin,
 } from '../types.js';
+import { parseScheduledTurnId } from '../core/scheduled-turn-provenance.js';
+import type { Session } from '../types.js';
 import { sameTrustedPrincipal } from '../core/active-turn-authority.js';
+import { isPersonActorTurnId } from '../core/workflow-event-turn.js';
 import type { LinkRefMode } from '../services/link-ref-types.js';
 
 export interface PendingCliInput {
+  scheduledRun?: Session['scheduledRun'];
   queueAfterActiveTurn?: true;
   content: string;
+  /** Refreshed catalog parked for the TraeX RPC write edge; folded into
+   *  `content` if the item is written through a plain-text transport instead. */
+  traexSkillCatalog?: string;
+  traexSkillCatalogDigest?: string;
+  /** Fingerprint of the plugin Skill catalog embedded inside this opening
+   *  prompt; promoted to deliveredPluginSkillCatalogFingerprint only after
+   *  this item crosses the CLI submission boundary without failing. */
+  skillCatalogFingerprint?: string;
   /** The real user turn represented by `content` when delivery uses a short
    * adapter command. Transcript bridges fingerprint this value, while the PTY
    * receives `content`. */
   logicalContent?: string;
   turnId?: string;
+  structuredSourceTurnIds?: string[];
   replyTurnId?: string;
   dispatchAttempt?: number;
   /** This item belongs to the durable-primary Lark Inbox commit protocol. */
@@ -29,6 +42,10 @@ export interface PendingCliInput {
   /** Explicit positive steer authorization copied from the daemon ledger entry
    * (plain-human-interactive turns only). Missing/false ⇒ forced serial. */
   codexAppSteerable?: true;
+  /** Explicit Remote Runner in-turn steer authorization. */
+  activeTurnSteer?: true;
+  /** With `activeTurnSteer`: open_id of whoever actually sent the steer. */
+  steerSenderOpenId?: string;
   queuedActivationToken?: string;
   vcMeetingImTurnOrigin?: VcMeetingImTurnOrigin;
   trustedCaller?: TrustedCaller;
@@ -64,6 +81,9 @@ export interface PendingCliInput {
    * the original turn id for reply attribution but is never merged with a
    * later user input. */
   traexAutoModelRecovery?: true;
+  /** Captured before teardown; only the host can authorize its new runtime. */
+  traexAutoModelContinuation?: import('../services/session-contract.js').RuntimeExecutionContinuation;
+  traexAutoModelContinuationDeadlineAt?: number;
   /** This still-queued independent turn has completed its read-only TraeX load
    * admission. It survives an intentional exact-resume model restart so the
    * original prompt is submitted once without repeating the preflight. */
@@ -117,6 +137,84 @@ export function handoffQueuedDurableInputsOnBackendExit(
   return handedOff;
 }
 
+/** Remove only at-most-once inputs whose backend generation ended. Ordinary
+ * inputs and an intentional TraeX recovery restart keep their existing queue
+ * ownership. Returning the exact removed items lets probes prove that a
+ * deferred precheck cannot recreate them after the daemon terminalizes them. */
+export function dropNoReplayPendingInputsOnBackendExit(
+  pending: PendingCliInput[],
+  opts: { intentionalRestart: boolean },
+): PendingCliInput[] {
+  const dropped: PendingCliInput[] = [];
+  for (let index = pending.length - 1; index >= 0; index -= 1) {
+    const item = pending[index]!;
+    if (item.noReplay !== true || (opts.intentionalRestart && item.traexAutoModelRecovery)) continue;
+    dropped.unshift(item);
+    pending.splice(index, 1);
+  }
+  return dropped;
+}
+
+/** Whether an input must wait for the active turn's real prompt boundary.
+ *  The explicit flag marks collaborative/durable serial inputs; a cross-chat
+ *  task continuation is serial on its own even when the flag was not carried
+ *  (for example an in-worker re-enqueue), because its trustedCaller binds the
+ *  input to a bounded source-turn principal that must never splice into the
+ *  turn currently owning the CLI. While such a continuation owns the active
+ *  turn, callerless/other inputs must also wait: with cross-principal isolation
+ *  disabled, their historical envelope adoption would otherwise retain the
+ *  active continuation's credentials. Terminal-boundary counterpart of the
+ *  daemon gate in sendWorkerInput. */
+export function inputForcesSerialTurn(
+  input: {
+    queueAfterActiveTurn?: true;
+    trustedCaller?: Pick<TrustedCaller, 'taskContinuation'>;
+  },
+  activeCaller?: Pick<TrustedCaller, 'taskContinuation'>,
+): boolean {
+  return input.queueAfterActiveTurn === true
+    || !!input.trustedCaller?.taskContinuation
+    || !!activeCaller?.taskContinuation;
+}
+
+export function shouldDeferScheduledInitialPrompt(opts: { turnId?: string; adoptMode?: boolean }): boolean {
+  return !opts.adoptMode && !!(opts.turnId && parseScheduledTurnId(opts.turnId));
+}
+
+/** Parsing legacy ids permits queue cleanup only; host admission still authenticates every write. */
+export function automaticScheduledInputTask(item: PendingCliInput): string | undefined {
+  const taskId = item.turnId ? parseScheduledTurnId(item.turnId) : null;
+  if (!taskId || item.dispatchAttempt !== undefined || item.durablePrimaryInbox
+    || item.noReplay || item.taskContinuation || item.traexAutoModelRecovery
+    || item.traexAutoModelContinuation || item.queuedActivationToken
+    || item.vcMeetingImTurnOrigin || item.trustedCaller?.source === 'failed_turn_recovery') return undefined;
+  if (item.scheduledRun?.recoveryOfTurnId) return undefined;
+  if (item.scheduledRun) return item.scheduledRun.trigger === 'scheduler'
+    && item.scheduledRun.taskId === taskId && item.scheduledRun.turnId === item.turnId ? taskId : undefined;
+  return item.queueAfterActiveTurn ? taskId : undefined;
+}
+
+export function scheduledRecoveryInputTask(item: PendingCliInput): string | undefined {
+  const taskId = item.turnId ? parseScheduledTurnId(item.turnId) : null;
+  const run = item.scheduledRun;
+  if (!taskId || !run?.recoveryOfTurnId || run.taskId !== taskId || run.turnId !== item.turnId
+    || parseScheduledTurnId(run.recoveryOfTurnId) !== taskId) return undefined;
+  return taskId;
+}
+
+export function coalesceAutomaticScheduledInputs(pending: PendingCliInput[]): PendingCliInput[] {
+  const seen = new Set<string>();
+  const dropped: PendingCliInput[] = [];
+  for (let index = pending.length - 1; index >= 0; index--) {
+    const item = pending[index]!;
+    const taskId = automaticScheduledInputTask(item);
+    if (!taskId) continue;
+    if (seen.has(taskId)) dropped.unshift(...pending.splice(index, 1));
+    else seen.add(taskId);
+  }
+  return dropped;
+}
+
 export function mergeQueuedCliInput(
   pending: PendingCliInput[],
   next: PendingCliInput,
@@ -128,7 +226,8 @@ export function mergeQueuedCliInput(
   // must likewise start its own turn). Structured Codex App turns also carry
   // per-message attribution/context, so concatenating only their visible text
   // would drop or mis-attach the sidecar.
-  if (tail.queueAfterActiveTurn || next.queueAfterActiveTurn
+  if (automaticScheduledInputTask(tail) || automaticScheduledInputTask(next)
+    || tail.queueAfterActiveTurn || next.queueAfterActiveTurn
     || tail.dispatchAttempt !== undefined || next.dispatchAttempt !== undefined
     || tail.codexAppDispatchId || next.codexAppDispatchId
     || tail.traexAutoModelRecovery || next.traexAutoModelRecovery
@@ -144,8 +243,12 @@ export function mergeQueuedCliInput(
   // trustworthy sender boundary. New Lark turns carry trustedCaller; unknown
   // legacy callers fail closed and stay as separate turns.
   if (!sameTrustedPrincipal(tail.trustedCaller, next.trustedCaller)) return false;
+  const sourceIds = (item: PendingCliInput) => item.structuredSourceTurnIds ?? (item.turnId ? [item.turnId] : []);
+  tail.structuredSourceTurnIds = [...sourceIds(tail), ...sourceIds(next)];
   tail.content = `${tail.content}\n\n${next.content}`;
-  tail.turnId = next.turnId ?? tail.turnId;
+  if (!isPersonActorTurnId(tail.turnId) || isPersonActorTurnId(next.turnId)) {
+    tail.turnId = next.turnId ?? tail.turnId;
+  }
   return true;
 }
 
@@ -165,7 +268,10 @@ export function pendingInputAllowsTypeAhead(
     && !durableTurnInFlight
     && !directRpcTurnInFlight
     && next?.dispatchAttempt === undefined
-    && !next?.vcMeetingImTurnOrigin;
+    && !next?.vcMeetingImTurnOrigin
+    // Adopt init can reserve this same logical turn before the external pane
+    // is idle, so authority matching cannot authorize busy type-ahead.
+    && !inputForcesSerialTurn(next ?? {});
 }
 
 /** Args-baked first prompts bypass `flushPending`, which is where durable HOL
@@ -186,11 +292,14 @@ export function shouldDeferArgsBakedDurablePrompt(opts: {
     && (opts.dispatchAttempt !== undefined || !!opts.queuedActivationToken);
 }
 
-/** Some backends (tmux in particular) reject long launch command strings before
- *  the spawned CLI ever sees argv. For adapters that normally bake the first
- *  prompt into args, route over-limit prompts through the regular input queue
- *  instead. The comparison is strictly `>` so a prompt exactly at the adapter's
- *  declared budget keeps legacy args-baked behavior. */
+/** For adapters that normally bake the first prompt into args, route prompts
+ *  past the adapter's declared byte budget through the regular input queue.
+ *  The budget dates from the old inline tmux launch, whose command string tmux
+ *  rejected past ~16 KiB; panes now read the full launch argv from a private
+ *  pane-launch file (backend/pane-launch.ts), so the budget is retained only to
+ *  keep the args-baked vs queued split unchanged. The comparison is strictly
+ *  `>` so a prompt exactly at the adapter's declared budget keeps legacy
+ *  args-baked behavior. */
 export function shouldDeferInitialPromptForArgLimit(opts: {
   passesInitialPromptViaArgs: boolean;
   prompt?: string;
@@ -204,30 +313,72 @@ export function shouldDeferInitialPromptForArgLimit(opts: {
 }
 
 /** Resolve the physical first-prompt transport after worker defer policy is
- * known. A transformed argv prompt can provide a short deferred command while
- * retaining the original text for bridge attribution. Other adapters keep the
- * legacy behavior: argv when not deferred, original text in the queue when
- * deferred. */
+ * known. Non-argv adapters always deliver through the post-start queue rather
+ * than argv. A transformed argv prompt can provide a short deferred command
+ * while retaining the original text for bridge attribution. Legacy callers
+ * that omit `passesInitialPromptViaArgs` keep the historical argv-unless-defer
+ * behavior. */
 export function resolveInitialPromptDelivery(opts: {
   originalPrompt?: string;
   preparedArg?: string;
   preparedDeferredContent?: string;
   defer: boolean;
+  willReattachPersistent?: boolean;
+  passesInitialPromptViaArgs?: boolean;
 }): {
   argvPrompt?: string;
   queuedContent?: string;
   logicalContent?: string;
 } {
   if (!opts.originalPrompt) return {};
-  if (!opts.defer) {
+  if (!opts.defer && opts.passesInitialPromptViaArgs !== false) {
     return { argvPrompt: opts.preparedArg ?? opts.originalPrompt };
   }
-  const queuedContent = opts.preparedDeferredContent ?? opts.originalPrompt;
+  const queuedContent = opts.willReattachPersistent
+    ? opts.originalPrompt
+    : (opts.preparedDeferredContent ?? opts.originalPrompt);
   return {
     queuedContent,
     ...(queuedContent !== opts.originalPrompt
       ? { logicalContent: opts.originalPrompt }
       : {}),
+  };
+}
+
+/** Explicit opening-prompt outcome exported by spawnCli so the init handler
+ * never relies on implicit in-place mutation of the original `msg` object. */
+export interface SpawnEffectiveInitialPrompt<TCodexAppInput = unknown> {
+  effectiveInitialPrompt: string;
+  effectivePromptCodexAppInput?: TCodexAppInput;
+  effectiveInitialSkillCatalogFingerprint?: string;
+}
+
+/** Resolve the authoritative opening-turn prompt, structured input, and
+ * embedded skill-catalog fingerprint consumed by the worker `init` handler
+ * after `spawnCli` completes. Prefers the explicit `spawnCli` return value,
+ * then the module-level last-spawn state, falling back to the incoming `init`
+ * payload only when neither was produced (e.g. legacy test stubs). */
+export function resolveInitEffectivePrompt<TCodexAppInput = unknown>(opts: {
+  spawnResult?: SpawnEffectiveInitialPrompt<TCodexAppInput>;
+  lastSpawnEffectiveInitialPrompt?: string;
+  lastSpawnEffectivePromptCodexAppInput?: TCodexAppInput;
+  lastSpawnInitialSkillCatalogFingerprint?: string;
+  fallbackPrompt: string;
+  fallbackPromptCodexAppInput?: TCodexAppInput;
+  fallbackPendingSkillCatalogFingerprint?: string;
+}): SpawnEffectiveInitialPrompt<TCodexAppInput> {
+  if (opts.spawnResult) {
+    return {
+      effectiveInitialPrompt: opts.spawnResult.effectiveInitialPrompt,
+      effectivePromptCodexAppInput: opts.spawnResult.effectivePromptCodexAppInput,
+      effectiveInitialSkillCatalogFingerprint: opts.spawnResult.effectiveInitialSkillCatalogFingerprint,
+    };
+  }
+  return {
+    effectiveInitialPrompt: opts.lastSpawnEffectiveInitialPrompt ?? opts.fallbackPrompt,
+    effectivePromptCodexAppInput: opts.lastSpawnEffectivePromptCodexAppInput ?? opts.fallbackPromptCodexAppInput,
+    effectiveInitialSkillCatalogFingerprint: opts.lastSpawnInitialSkillCatalogFingerprint
+      ?? opts.fallbackPendingSkillCatalogFingerprint,
   };
 }
 
@@ -300,13 +451,18 @@ export function shouldStopPendingBatch(
     || !!written.queuedActivationToken
     || !!next?.queuedActivationToken
     || !!written.vcMeetingImTurnOrigin
-    || !!next?.vcMeetingImTurnOrigin;
+    || !!next?.vcMeetingImTurnOrigin
+    || inputForcesSerialTurn(next ?? {});
 }
 
 /** A durable attempt is a hard head-of-line barrier even if screen detection
- * says the CLI looks idle. Only its exact terminal may release the queue. */
-export function pendingInputMayFlush(durableTurnInFlight: boolean): boolean {
-  return !durableTurnInFlight;
+ * says the CLI looks idle. Only its exact terminal may release the queue,
+ * unless the head item is an explicitly authorized active-turn steer. */
+export function pendingInputMayFlush(
+  durableTurnInFlight: boolean,
+  nextItem?: Pick<PendingCliInput, 'activeTurnSteer'>,
+): boolean {
+  return !durableTurnInFlight || nextItem?.activeTurnSteer === true;
 }
 
 export function terminalReleasesDurableTurn(
@@ -316,4 +472,53 @@ export function terminalReleasesDurableTurn(
   return terminal.dispatchAttempt !== undefined
     && current.turnId === terminal.turnId
     && current.dispatchAttempt === terminal.dispatchAttempt;
+}
+
+function promoteInteractiveInputPastPrefix(
+  pending: PendingCliInput[],
+  mayControlActiveTurn: (input: PendingCliInput) => boolean,
+  isBlockedSchedule: (item: PendingCliInput) => boolean,
+  requireSerialSchedule = true,
+): boolean {
+  let index = 0;
+  while (index < pending.length) {
+    const item = pending[index]!;
+    if (!isBlockedSchedule(item)
+      || (requireSerialSchedule && !item.queueAfterActiveTurn) || item.dispatchAttempt !== undefined
+      || item.durablePrimaryInbox || item.queuedActivationToken
+      || item.vcMeetingImTurnOrigin || item.taskContinuation || item.noReplay) break;
+    index++;
+  }
+  if (index === 0 || index === pending.length) return false;
+  const input = pending[index]!;
+  if (input.trustedCaller?.senderType !== 'user' || input.trustedCaller.source !== undefined
+    || input.queueAfterActiveTurn || input.dispatchAttempt !== undefined
+    || input.durablePrimaryInbox || input.codexAppDispatchId || input.queuedActivationToken
+    || input.vcMeetingImTurnOrigin || input.taskContinuation || input.noReplay
+    || input.traexAutoModelRecovery || !mayControlActiveTurn(input)) return false;
+  pending.splice(index, 1);
+  pending.unshift(input);
+  return true;
+}
+
+/** A serial schedule prefix may wait indefinitely behind an active task.
+ * Let its authenticated human controller steer without changing the order of
+ * other user messages or crossing a durable/group/continuation boundary. */
+export function promoteInteractiveInputPastSchedules(
+  pending: PendingCliInput[],
+  mayControlActiveTurn: (input: PendingCliInput) => boolean,
+): boolean {
+  return promoteInteractiveInputPastPrefix(pending, mayControlActiveTurn,
+    item => item.trustedCaller?.source === 'schedule_creator'
+      || (item.trustedCaller === undefined && !!item.turnId && parseScheduledTurnId(item.turnId) !== null));
+}
+
+/** A quota hold applies only to automatic ticks, not to an owner's urgent input.
+ * Promote across precisely the inputs that the quota gate would hold. */
+export function promoteInteractiveInputPastQuotaSchedules(
+  pending: PendingCliInput[],
+  mayControlActiveTurn: (input: PendingCliInput) => boolean,
+): boolean {
+  return promoteInteractiveInputPastPrefix(pending, mayControlActiveTurn,
+    item => automaticScheduledInputTask(item) !== undefined, false);
 }

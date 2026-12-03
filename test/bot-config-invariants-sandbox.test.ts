@@ -119,6 +119,11 @@ describe('botConfigInvariantError — sandbox tri-state', () => {
     expect(botConfigInvariantError({
       cliId: 'antigravity', replyDelivery: 'transcript', sandbox: 'scratch',
     })).toBeUndefined();
+    // grok / pi 等在 scratch 下同样采集不到，但由运行时回落 send 兜住（见
+    // reply-delivery 用例）；写盘不变量不拦，存量条目的其它字段照样能改。
+    for (const cliId of ['grok', 'pi', 'oh-my-pi', 'coco', 'hermes', 'mtr', 'ebsd']) {
+      expect(botConfigInvariantError({ cliId, replyDelivery: 'transcript', sandbox: 'scratch' })).toBeUndefined();
+    }
     // 真静默边：本有采集、scratch 让宿主桥读不到
     expect(botConfigInvariantError({
       cliId: 'doubao', replyDelivery: 'transcript', sandbox: 'scratch',
@@ -139,6 +144,22 @@ describe('botConfigInvariantError — sandbox tri-state', () => {
     expect(botConfigInvariantError({
       cliId: 'doubao', sandbox: 'scratch',
     })).toBeUndefined();
+  });
+
+  it('flags zero injection under scratch for CLIs that lose it there (cursor/doubao/antigravity); repair exits stay writable', () => {
+    for (const cliId of ['cursor', 'doubao', 'antigravity']) {
+      expect(botConfigInvariantError({ cliId, promptInjection: 'none', sandbox: 'scratch' })).toBe('zero_prompt_unsupported');
+      // repair exits: leave scratch, or turn zero injection off
+      expect(botConfigInvariantError({ cliId, promptInjection: 'none', sandbox: 'oncall' })).toBeUndefined();
+      expect(botConfigInvariantError({ cliId, promptInjection: 'none' })).toBeUndefined();
+      expect(botConfigInvariantError({ cliId, promptInjection: 'default', sandbox: 'scratch' })).toBeUndefined();
+      expect(botConfigInvariantError({ cliId, sandbox: 'scratch' })).toBeUndefined();
+    }
+    // scratch does not take zero injection away from these
+    expect(botConfigInvariantError({ cliId: 'codex', promptInjection: 'none', sandbox: 'scratch' })).toBeUndefined();
+    expect(botConfigInvariantError({ cliId: 'claude-code', promptInjection: 'none', sandbox: 'scratch' })).toBeUndefined();
+    // a CLI with no zero injection at all is not made worse by scratch; its edits are not locked here
+    expect(botConfigInvariantError({ cliId: 'opencode', promptInjection: 'none', sandbox: 'scratch' })).toBeUndefined();
   });
 
   // 源码结构护栏(K1)：invariants 处在 config-store→invariants→…→bot-registry 环的一边，

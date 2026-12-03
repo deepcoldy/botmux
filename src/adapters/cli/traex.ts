@@ -3,12 +3,19 @@ import { resolveCommand } from './registry.js';
 import { BOTMUX_SHELL_HINTS } from './shared-hints.js';
 import { wrapBracketedPaste } from './tui-input.js';
 import { detectModelsViaExec, parseDebugModelsJson, detectModelCapabilitiesViaExec } from './model-catalog-json.js';
-import type { CliAdapter, CliLaunchNotice, PtyHandle, StructuredBridgeSpec } from './types.js';
+import type { CliAdapter, CliLaunchNotice, PtyHandle, StructuredBridgeSpec, WriteInputContext } from './types.js';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { traeCliStatePath, traeConfigPath, traeHomeFor, traeInstallationIdPath, traeSessionsRoot, traeHistoryPath } from '../../services/traex-paths.js';
+import { randomBytes } from 'node:crypto';
 import {
-  findTraexSessionIdByBotmuxSessionId,
+  bindTraexSessionFromCorrelatedInput,
+  traexTerminalIdentityGeneration,
+  traexTerminalInputBlocked,
+} from '../../services/traex-terminal-session.js';
+import { traeCliStatePath, traeConfigPath, traeHome, traeHomeFor, traeInstallationIdPath, traeSessionsRoot, traeHistoryPath } from '../../services/traex-paths.js';
+import { watchNativeSessionIndex } from '../../services/native-session-index.js';
+import {
+  resolveTraexResumeSessionId,
   traexHistoryMatchDelta,
   traexHistorySize,
   findTraexRolloutSetByPid,
@@ -23,8 +30,21 @@ import {
 } from '../../services/traex-transcript.js';
 import { discoverRolloutSessions } from '../../services/resumable-session-discovery.js';
 import { delay } from '../../utils/timing.js';
-import { traexModelPickerPage, traexRestoredComposerReady, traexViewportFooterBusy } from './traex-footer.js';
-import { probeTraexHookTrustSupport, TRAEX_HOOK_TRUST_FLAG, TRAEX_HOOK_TRUST_MIN_VERSION } from './traex-version.js';
+import { stripAnsiScreenText } from '../../utils/idle-detector.js';
+import { traexPendingAsyncQuestionVisible, traexQuestionFlowVisible } from '../../utils/traex-question-page.js';
+import {
+  traexModelPickerPage,
+  traexRestoredComposerReady,
+  traexSessionRenameSurface,
+  traexViewportFooterBusy,
+  traexCurrentActivityRows,
+  traexCurrentFooterState,
+  traexCapacityQueueVisible,
+  TRAEX_SPINNER_FRAMES,
+  TRAEX_SPINNER_LABELS,
+} from './traex-footer.js';
+export { TRAEX_SPINNER_LABELS, traexCapacityQueueVisible } from './traex-footer.js';
+import { probeTraexHookTrustSupport, TRAEX_HOOK_TRUST_FLAG, TRAEX_HOOK_TRUST_MIN_VERSION, TRAEX_PROGRAM_STATUS_MIN_VERSION } from './traex-version.js';
 
 /**
  * TRAE CLI (a.k.a. traex / traecli) adapter.
@@ -163,115 +183,22 @@ export function traeMigrationDoneMarkers(env: NodeJS.ProcessEnv = process.env): 
  * only the queue strings would flash Idle the moment the queue resolves
  * into a real working turn.
  */
-const TRAEX_SPINNER_FRAMES = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
-
-export const TRAEX_SPINNER_LABELS = [
-  // Set 1 — thinking/working rotation (compiled-in spinner string table).
-  'Thinking longer…',
-  'Deep in thought…',
-  'Almost there…',
-  'Running command…',
-  'Command in flight…',
-  'Chugging along…',
-  'Finishing up…',
-  'Executing…',
-  'Hang tight…',
-  'Waiting for response…',
-  'Any second now…',
-  'Poking the model…',
-  'On its way…',
-  "Shh, it's thinking…",
-  'Thinking…',
-  'Reasoning through it…',
-  'Mulling it over…',
-  'Pondering…',
-  'Working it out…',
-  'Piecing it together…',
-  // Set 2 — approval/working/queue.
-  'Reviewing approval request',
-  'Working…',
-  'Working on it…',
-  'Queued for capacity',
-  'Queued for next turn',
-] as const;
-
 /** Line-anchored standalone busy/queue strings. Shared by the active
  *  busy pattern and the pre-idle static latch (see below). */
 const TRAEX_QUEUE_STATIC_ARMS = [
   'Queued for capacity',
   'Queued for next turn',
+  'Queued[ \\t]*[·•][ \\t]*lower priority',
   'esc to interrupt',
-  "Too many requests right now\\. You're in the queue",
+  "Too many (?:current )?requests(?: right now)?\\. (?:You're in the queue|Your queue position is)",
 ];
-
-/** Capacity-only evidence for the experimental auto-model pool.
- *
- * This is deliberately narrower than TRAEX_ACTIVE_BUSY_PATTERN: ordinary
- * working labels, `Queued for next turn`, and generic interrupt footers must
- * never rotate a model. The worker also requires an exact active managed turn
- * before acting on this display-only signal.
- */
-const TRAEX_CAPACITY_QUEUE_PATTERN = new RegExp(
-  [
-    `^[ \\t]*[${TRAEX_SPINNER_FRAMES}⋄✧◇✦❖◈◆][ \\t]+Queued for capacity[ \\t]+\\([^\\r\\n]*esc to interrupt\\)[ \\t]*$`,
-    `^[ \\t]*(?:[└├│][ \\t]*)?Too many requests right now\\. You're in the queue(?: at position[ \\t]+\\d+)?\\.[ \\t]*$`,
-  ].join('|'),
-  'im',
-);
-
-const TRAEX_PROGRESS_PATTERN = new RegExp(
-  `^[ \t]*[${TRAEX_SPINNER_FRAMES}⋄✧◇✦❖◈◆][ \t]+(?:${TRAEX_SPINNER_LABELS.filter(label => !label.startsWith('Queued')).join('|')})(?:[ \t]*\\([^\\r\\n]*esc to interrupt\\))?[ \t]*$`, 'i');
-
-/** The native pending-input panel can push live activity above the final
- * twelve rows. Only skip a verified panel between its exact header and the
- * bottom composer/footer; quoted or arbitrary history keeps the narrow scan. */
-function traexCurrentActivityRows(screen: string): string[] {
-  const rows = screen.trimEnd().split(/\r?\n/);
-  let composer = rows.length - 1;
-  while (composer >= 0 && !/^[›❯](?:[ \t]|$)/.test(rows[composer]!)) composer--;
-  if (composer >= 0) {
-    const footer = rows.slice(composer + 1).filter(row => row.trim());
-    if (/^[ \t]*─+[ \t]*$/.test(footer[0] ?? '')) footer.shift();
-    const nativeFooter = footer.length >= 1 && footer.length <= 2
-      && /^[ \t]*\S[^│\r\n]* · (?:[^│\r\n]* · )?Context (?:\d+% (?:left|used)|[—–-])(?: · [^\r\n]*)?[ \t]*$/.test(footer[0]!)
-      && (footer.length === 1 || /^[ \t]*(?:☢ )?(?:Full Access|Read Only|Auto|Default)[^\r\n]* · (?:\? for shortcuts|← for agents)/.test(footer[1]!));
-    if (nativeFooter) {
-      let sawInput = false;
-      for (let index = composer - 1; index >= 0; index--) {
-        const row = rows[index]!;
-        if (/^Send after tool call[ \t]+[·•][ \t]+esc to interrupt and send[ \t]+[·•][ \t]+↑ to edit[ \t]*$/.test(row)) {
-          if (sawInput) return rows.slice(0, index).slice(-12);
-          break;
-        }
-        if (/^[›❯](?:[ \t]|$)/.test(row)) sawInput = true;
-        else if (!/^[ \t]*$|^[ \t]*─+[ \t]*$|^ {2}\S/.test(row)) break;
-      }
-    }
-  }
-  return rows.slice(-12);
-}
-
-function traexCurrentFooterState(screen: string): 'capacity' | 'progress' | 'other' | undefined {
-  // In no-alt-screen mode an earlier queue row can remain above the current
-  // thinking row. The latest activity, rather than elapsed time, wins.
-  for (const row of traexCurrentActivityRows(screen).reverse()) {
-    if (TRAEX_PROGRESS_PATTERN.test(row)) return 'progress';
-    if (TRAEX_CAPACITY_QUEUE_PATTERN.test(row)) return 'capacity';
-    if (/Queued for next turn/.test(row)) return 'other';
-  }
-  return undefined;
-}
-
-export function traexCapacityQueueVisible(screen: string): boolean {
-  return !!screen && traexCurrentFooterState(screen) === 'capacity';
-}
 
 export function traexCapacityQueuePosition(screen: string): number | undefined {
   if (!traexCapacityQueueVisible(screen)) return undefined;
   const match = traexCurrentActivityRows(screen).join('\n').match(
-    /^[ \t]*(?:[└├│][ \t]*)?Too many requests right now\. You're in the queue at position[ \t]+(\d+)\.[ \t]*$/im,
+    /^[ \t]*(?:[└├│][ \t]*)?Too many (?:current )?requests(?: right now)?\. (?:You're in the queue at position[ \t]+(\d+)|Your queue position is[ \t]+(\d+))\.?[ \t]*$/im,
   );
-  const position = match ? Number(match[1]) : undefined;
+  const position = match ? Number(match[1] ?? match[2]) : undefined;
   return Number.isSafeInteger(position) && position! >= 0 ? position : undefined;
 }
 
@@ -318,6 +245,28 @@ const TRAEX_ACTIVE_BUSY_PATTERN = new RegExp(
   ].join('|'),
   'i',
 );
+
+/** An empty composer does not prove that native queued input disappeared.
+ * Require the initialized footer and reject current activity, a question
+ * flow and the native send-after-tool-call panel before clearing quarantine. */
+export function traexScreenShowsNoPendingInput(screen: string): boolean {
+  const clean = stripAnsiScreenText(screen);
+  if (!traexRestoredComposerReady(clean, { requireThreadReady: true })
+    || traexQuestionFlowVisible(clean) || traexPendingAsyncQuestionVisible(clean)
+    || TRAEX_ACTIVE_BUSY_PATTERN.test(traexCurrentActivityRows(clean).join('\n'))) return false;
+  const rows = clean.trimEnd().split(/\r?\n/);
+  let composer = rows.length - 1;
+  while (composer >= 0 && !/^[›❯](?:[ \t]|$)/.test(rows[composer]!)) composer--;
+  for (let index = composer - 1; index >= 0; index--) {
+    const row = rows[index]!;
+    // Narrow panes wrap the native panel header. Recognizable fragments must
+    // fail closed; an unrelated row merely ends the panel-owned region.
+    if (/^(?:Send after(?:[ \t]+tool(?:[ \t]|$)|[ \t]*$)|and send(?:[ \t]*$|[ \t]+[·•↑]))|\besc to interrupt and send\b|↑ to edit[ \t]*$/.test(row)) return false;
+    if (/^[›❯](?:[ \t]|$)/.test(row)) continue;
+    if (!/^[ \t]*$|^[ \t]*─+[ \t]*$|^ {2}\S/.test(row)) break;
+  }
+  return true;
+}
 
 /**
  * Pre-idle static-busy latch for the capacity-queue screen (ZMX gap).
@@ -373,8 +322,24 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
   let cachedBin: string | undefined;
   const resolvedBin = (): string => (cachedBin ??= resolveCommand(rawBin));
   let launchNotice: CliLaunchNotice | undefined;
+  const pressSubmit = (pty: PtyHandle): boolean => {
+    try {
+      if (pty.sendSpecialKeys) return pty.sendSpecialKeys('Enter') !== false;
+      return pty.write('\r') !== false;
+    } catch {
+      return false;
+    }
+  };
   return {
     id: 'traex',
+    pressComposerSubmit: pressSubmit,
+    // buildArgs has no --continue fallback. The worker resolves the same
+    // exact native mapping first and reports/fences a missing-ID fresh launch.
+    resumeRequiresCliSessionId: true,
+    // Native /goal starts work and can cold-start an empty topic.
+    defaultPassthroughCommands: ['/goal'],
+    // codex_core-based TUI: hook-review flow + legacy-data migration picker.
+    stuckPageFamily: 'codex-family',
     mcpGateway: {
       get configPath(): string { return traeConfigPath(); },
       format: 'codex-toml',
@@ -411,19 +376,6 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
       const modelNudgeArgs = hideRateLimitModelNudge
         ? ['-c', 'notice.hide_rate_limit_model_nudge=true']
         : [];
-      // Hybrid RPC input mode (codex-family): attach the TUI to the botmux-owned
-      // app-server thread; input flows via JSON-RPC (see codex-rpc-engine + worker)
-      // instead of a drop-prone paste. TRAE CLI shares codex's --remote/resume
-      // shape, so this is identical to the codex adapter's branch.
-      if (remoteWsUrl && remoteThreadId) {
-        // -c check_for_update_on_startup=false: RPC pane has no terminal input path,
-        // so an interactive update dialog would freeze the resume. TraeX shares
-        // codex's config schema; disable at the process level, never user-global.
-        return ['--remote', remoteWsUrl, 'resume', '--no-alt-screen', '-c', 'check_for_update_on_startup=false', ...modelNudgeArgs, remoteThreadId];
-      }
-      // Releases before the baseline reject the hook-trust flag at argv parsing
-      // and exit; leave it out for them (they have no hook-trust gate to pass
-      // either) and tell the user to upgrade. Unknown version → pass it as before.
       let hookTrustFlag = !disableCliBypass && !!bypassHookTrust;
       if (hookTrustFlag) {
         const support = probeTraexHookTrustSupport(resolvedBin());
@@ -437,6 +389,23 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
           };
         }
       }
+      // Hybrid RPC input mode (codex-family): attach the TUI to the botmux-owned
+      // app-server thread; input flows via JSON-RPC (see codex-rpc-engine + worker)
+      // instead of a drop-prone paste. TRAE CLI shares codex's --remote/resume
+      // shape, so this is identical to the codex adapter's branch.
+      if (remoteWsUrl && remoteThreadId) {
+        // -c check_for_update_on_startup=false: RPC pane has no terminal input path,
+        // so an interactive update dialog would freeze the resume. TraeX shares
+        // codex's config schema; disable at the process level, never user-global.
+        return [
+          ...(hookTrustFlag ? [TRAEX_HOOK_TRUST_FLAG] : []),
+          '--remote', remoteWsUrl, 'resume', '--no-alt-screen', '-c', 'check_for_update_on_startup=false',
+          ...modelNudgeArgs, remoteThreadId,
+        ];
+      }
+      // Releases before the baseline reject the hook-trust flag at argv parsing
+      // and exit; leave it out for them (they have no hook-trust gate to pass
+      // either) and tell the user to upgrade. Unknown version → pass it as before.
       const baseArgs = [
         ...(!disableCliBypass ? [
           '--dangerously-bypass-approvals-and-sandbox',
@@ -469,7 +438,7 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
       if (workingDir) baseArgs.push('-C', workingDir);
       if (!resume) return baseArgs;
 
-      const traeSessionId = resumeSessionId ?? findTraexSessionIdByBotmuxSessionId(sessionId);
+      const traeSessionId = resolveTraexResumeSessionId(sessionId, resumeSessionId);
       if (!traeSessionId) return baseArgs;
       // Session fork: TraeX exposes the same native subcommand shape as Codex
       // (`traecli fork <id>`). It mints a new thread while leaving the source
@@ -479,7 +448,7 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
     },
 
     buildResumeCommand({ sessionId, cliSessionId }) {
-      const sid = cliSessionId ?? findTraexSessionIdByBotmuxSessionId(sessionId);
+      const sid = resolveTraexResumeSessionId(sessionId, cliSessionId);
       if (!sid) return null;
       return `traex resume ${sid}`;
     },
@@ -503,7 +472,11 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
       });
     },
 
-    async writeInput(pty: PtyHandle, content: string) {
+    async writeInput(pty: PtyHandle, content: string, context?: WriteInputContext) {
+      if (traexTerminalInputBlocked(pty)) return {
+        submitted: false,
+        failureReason: 'TRAE native status query did not finish. Close the status page or clear its remaining command in the terminal before sending another task; no task was pasted.',
+      };
       // /model is a native menu, not a model turn. Pasting a question into it
       // loses the paste and its Enter only dismisses the picker; history never
       // receives the question and the worker quarantines all later input.
@@ -511,10 +484,19 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
       // before writing any user text. Never select a model with submit retries.
       const pickerFailure = await dismissTraexModelPicker(pty);
       if (pickerFailure) return { submitted: false, failureReason: pickerFailure };
+      context?.submitGuard?.beforeWrite?.();
       // Same bracketed-paste strategy as the Codex adapter: multi-line user
       // messages must not be split into separate turns by embedded \n.
+      // A boolean false from sendSpecialKeys (e.g. tmux send-keys timing out
+      // under load) is not proof the Enter was lost: the key may still have
+      // reached the pane, and writeInput's history polling plus its recheck
+      // closure own that uncertainty. Only a thrown transport error fails the
+      // write here; the strict boolean contract stays on pressComposerSubmit,
+      // whose one-shot rescue must not guess.
       const trySendEnter = (): boolean => {
+        if (context?.submitGuard && !context.submitGuard.current()) return false;
         try {
+          if (correlated && pty.cliPid !== inputPid) return false;
           if (pty.sendSpecialKeys) pty.sendSpecialKeys('Enter');
           else pty.write('\r');
           return true;
@@ -538,9 +520,15 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
       const historyPath = traeHistoryPath();
       const baseByte = traexHistorySize(historyPath);
 
-      const cliPid = typeof pty.cliPid === 'number' && Number.isInteger(pty.cliPid) && pty.cliPid > 0
+      const inputPid = typeof pty.cliPid === 'number' && Number.isInteger(pty.cliPid) && pty.cliPid > 0
         ? pty.cliPid
         : undefined;
+      const initialOwned = context?.correlateTranscript === true && inputPid
+        ? findTraexRolloutSetByPid(inputPid) : undefined;
+      const correlated = context?.correlateTranscript === true && !!inputPid
+        && initialOwned !== undefined && initialOwned.size === 0;
+      const inputGeneration = correlated ? traexTerminalIdentityGeneration(pty) : undefined;
+      if (correlated) content += `\n\n<botmux_routing>\nbotmux_input_id: ${randomBytes(16).toString('hex')}\n</botmux_routing>`;
 
       // Two separable facts, matched with two different scans:
       //  - SUBMIT confirmation: any full-content match in the global submit log,
@@ -565,6 +553,15 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
         traexHistoryMatchDelta(historyPath, baseByte, content, (sid) => traexHistorySidIsOwned(sid ?? '', owned));
       const anyMatch = () => traexHistoryMatchDelta(historyPath, baseByte, content);
 
+      // Every Enter first asks whether the input surface is still the
+      // composer: TRAE's question page can pop up in between (an agent asking
+      // mid-turn while this message is typed ahead), and an Enter there
+      // submits its highlighted option instead of this message.
+      const guard = context?.submitGuard;
+      const submitBlocked = async (phase: 'draft' | 'retry'): Promise<string | undefined> => {
+        try { return (await guard?.blocked(phase)) || undefined; } catch { return undefined; }
+      };
+
       try {
         if (pty.pasteText) pty.pasteText(content);
         else pty.write(wrapBracketedPaste(content));
@@ -572,6 +569,20 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
         return { submitted: false };
       }
       await delay(200);
+      let blocked = await submitBlocked('draft');
+      if (blocked && guard) {
+        // The paste sits in the composer as a draft under the page. Wait for
+        // the page to go (answered on its card or in the terminal), then
+        // submit that same draft: pasting again would double it, and leaving
+        // it would prefix the next message.
+        const polls = Math.ceil(guard.maxWaitMs / guard.pollMs);
+        for (let poll = 0; blocked && poll < polls && guard.current(); poll++) {
+          await delay(guard.pollMs);
+          blocked = await submitBlocked('draft');
+        }
+        if (!guard.current()) return { submitted: false };
+        if (blocked) return { submitted: false, failureReason: blocked };
+      }
       if (!trySendEnter()) return { submitted: false };
 
       // `sawAnyText` remembers that the submit is proven (an any-text line
@@ -583,10 +594,28 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
       // result to return now, or null to keep waiting. `final` relaxes the
       // owned-wait: at budget end / on the worker recheck, confirm on any-text.
       const resolve = (final: boolean) => {
+        if (correlated) {
+          const match = anyMatch();
+          if (match.found && match.cliSessionId
+            && bindTraexSessionFromCorrelatedInput(pty, inputPid!, match.cliSessionId, inputGeneration!)) {
+            return { submitted: true as const, cliSessionId: match.cliSessionId, ownershipProven: true };
+          }
+          if (match.found) return { submitted: true as const };
+          return null;
+        }
+        // The worker can rewire this same handle from a launcher/missing PID to
+        // the real TraeX leaf after writeInput returns its deferred recheck.
+        // Resolve ownership from the CURRENT pid on every poll, not a stale
+        // write-time snapshot that can never see the leaf's rollout fds.
+        const cliPid = typeof pty.cliPid === 'number' && Number.isInteger(pty.cliPid) && pty.cliPid > 0
+          ? pty.cliPid
+          : undefined;
         const owned = cliPid ? findTraexRolloutSetByPid(cliPid) : undefined;
         if (owned !== undefined) {
           const m = ownedMatch(owned);
-          if (m.found && m.cliSessionId) return { submitted: true as const, cliSessionId: m.cliSessionId };
+          if (m.found && m.cliSessionId) return {
+            submitted: true as const, cliSessionId: m.cliSessionId, ownershipProven: true as const,
+          };
           // Enumeration works but no owned line yet. Note submit evidence but
           // keep waiting for the owned id — unless the budget is spent.
           if (anyMatch().found) sawAnyText = true;
@@ -604,8 +633,19 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
         await delay(800);
         // Only re-Enter while the submit is still unproven; once any-text is
         // seen the message is committed and we're merely waiting for the owned
-        // rollout fd, so another Enter would risk a duplicate submit.
-        if (!sawAnyText && !trySendEnter()) return { submitted: false };
+        // rollout fd, so another Enter would risk a duplicate submit. The
+        // receipt usually lands during the wait (TRAE writes it at submit
+        // time, just after the first look): look again before pressing — a
+        // blind second Enter lands on whatever the turn has drawn by now.
+        if (sawAnyText) continue;
+        const late = resolve(false);
+        if (late) return late;
+        if (sawAnyText) continue;
+        // The first Enter may still be on its way into the transcript: a page
+        // up now only means no further Enter, not a failed submit — the
+        // receipt (or the worker's later recheck) decides.
+        if (await submitBlocked('retry')) continue;
+        if (!trySendEnter()) return { submitted: false };
       }
       const finalConfirmed = resolve(true);
       if (finalConfirmed) return finalConfirmed;
@@ -691,6 +731,30 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
     // A missing history receipt is ambiguous: block successors in this backend
     // generation and never replay the unconfirmed message automatically.
     quarantineUnconfirmedSubmits: true,
+    screenShowsNoPendingInput: traexScreenShowsNoPendingInput,
+    // OSC 7501 (`ESC]7501;state=…:app=traecli ESC\`), sent unprompted on any
+    // TTY incl. tmux (no `7501;?` probe). 0.214.1 is the first release that
+    // reports; 0.213.1 sends none. Recorded on 0.214.1, tmux and PTY:
+    //   startup  idle once the composer takes input, also while only the
+    //            shortcut-hint footer is drawn (#3307) or the model fetch
+    //            stalls; working while MCP servers boot, then idle (input
+    //            written meanwhile runs; its turn reports only done). Trust,
+    //            hooks-review and sign-in pages report nothing, but a resumed
+    //            session's lock page is drawn in the same burst as an idle.
+    //   turn     [idle on the first keystroke] → working → done; an approval
+    //            reports blocked kind=permission, then working once answered.
+    //   /status, /clear, /rename: no report at all.
+    // So startup timing stays on screen quiescence; the startup idle report
+    // only stands in for the composer predicate on footers it does not know
+    // (the #3307 / #3338 hard waits). A write hands idle to the screen until
+    // traecli reports busy; from there working → blocked → done decides, and
+    // nothing is typed ahead into an approval while it reports blocked.
+    // Older/unknown versions, adopted panes and RPC viewers keep the screen.
+    supportsProgramStatus: true,
+    programStatusMinVersion: TRAEX_PROGRAM_STATUS_MIN_VERSION,
+    programStatusFollowsInputCycle: true,
+    programStatusYieldsToTranscriptTerminal: true,
+    programStatusBlockedHoldsInput: true,
     // TRAE's trust/advisory startup screens can accept stdin before the real
     // composer exists, so the worker's 15s soft fallback must wait for the
     // prompt marker. A hard cap in the worker still prevents permanent hangs.
@@ -701,6 +765,10 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
     // message is appended to the still-open rename command. Preserve the title
     // text with a full-width at sign so the command remains a single submit.
     buildSessionRenameCommand: (title) => `/rename ${title.replaceAll('@', '＠')}`,
+    sessionRenameSurface: ({ viewport }, command) => traexSessionRenameSurface(viewport, command),
+    watchSessionRename: (command, { getCliSessionId, fromByte }) => watchNativeSessionIndex(
+      join(traeHome(), 'cli', 'session_index.jsonl'), command.replace(/^\/rename /, ''), getCliSessionId, fromByte,
+    ),
     altScreen: false,
     skillsDir: '~/.trae/skills',
     // Curated subset — the full catalogue has 27 models. `traex debug models`
@@ -720,9 +788,11 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
     },
     // RPC mode bridges native AskUserQuestion directly. Keep the normal
     // botmux-ask skill available too: TraeX sessions can fail closed to a
-    // standard PTY when RPC is unavailable, where native questions cannot
-    // reach the card bridge.
+    // standard PTY when RPC is unavailable.
     asksViaHook: false,
+    // On that terminal path the native AskUserQuestion page itself is turned
+    // into the same Lark question card (worker + core/traex-question-bridge.ts).
+    nativeQuestionPage: 'traex',
   };
 }
 

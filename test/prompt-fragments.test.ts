@@ -1,13 +1,18 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import { buildCredentialBoundaryBlock, feishuReplyPresentationGuidance } from '../src/adapters/cli/shared-hints.js';
+import { parseTriggerUserAuthConfig } from '../src/services/trigger-user-auth.js';
 import {
   PROMPT_FRAGMENTS,
+  PROMPT_FRAGMENT_CATALOG,
   PROMPT_STAGES,
   BLOCK_META,
   fragmentStages,
+  getFragmentSpec,
+  overridableFragmentKeys,
   validateFragmentOverride,
   type PromptFragmentSpec,
 } from '../src/skills/prompt-fragments.js';
-import { shippedText } from '../src/i18n/index.js';
+import { setPromptOverrideResolver, shippedText } from '../src/i18n/index.js';
 import { SUPPORTED_LOCALES } from '../src/i18n/types.js';
 
 /**
@@ -76,22 +81,21 @@ describe('prompt fragment catalog', () => {
     expect(validateFragmentOverride(line.key, '群里有 {count} 个：{names}')).toBeUndefined();
   });
 
-  it('protects {tools}/{host} on the credential-identity fragments', () => {
-    // The governed-tool list and git host are runtime values: an override that
-    // drops either token would silently render a credential block that names no
-    // tool (or no host), recreating the over-broad promise this catalog tracks.
-    expect(
-      validateFragmentOverride('ai.credentials.acting_identity', '本会话已启用按发起人身份注入。'),
-    ).toMatch(/tools/);
-    expect(
-      validateFragmentOverride('ai.credentials.acting_identity', '已为 {tools} 启用。'),
-    ).toBeUndefined();
-    expect(
-      validateFragmentOverride('ai.credentials.git_identity', 'git 鉴权使用本轮身份。'),
-    ).toMatch(/host/);
-    expect(
-      validateFragmentOverride('ai.credentials.git_identity', 'git 对 {host} 使用本轮身份。'),
-    ).toBeUndefined();
+  it('lists exactly the credential lines the block can render', () => {
+    // Compare the customization catalog with the real renderer, so adding or
+    // removing a runtime line cannot silently orphan its customization entry.
+    setPromptOverrideResolver(key => key.startsWith('ai.credentials.') ? key : undefined);
+    try {
+      const rendered = new Set<string>();
+      for (const bytecloudExecution of ['trigger-user', 'read-machine-write-actor'] as const) {
+        const policy = parseTriggerUserAuthConfig({ enabled:true,
+          capabilities:['lark-user','bytecloud'], bytecloudExecution });
+        const block = buildCredentialBoundaryBlock(policy, 'en', true, [{openId:'ou_a'}, {openId:'ou_b'}]);
+        for (const key of block.match(/ai\.credentials\.[a-z_]+/g) ?? []) rendered.add(key);
+      }
+      expect(PROMPT_FRAGMENTS.filter(f => f.block === 'credentials').map(f => f.key).sort())
+        .toEqual([...rendered].sort());
+    } finally { setPromptOverrideResolver(undefined); }
   });
 
   it('fragmentStages lists primary + extra stages without duplicates', () => {
@@ -109,9 +113,66 @@ describe('prompt fragment catalog', () => {
       'ai.whiteboard.block_read',
       'ai.whiteboard.hint_send_shell',
       'ai.send.after_success_unified',
+      'ai.send.after_success_progress',
+      'ai.send.after_success_auxiliary',
     ];
     for (const key of migratedKeys) {
       expect(PROMPT_FRAGMENTS.some((f: PromptFragmentSpec) => f.key === key), key).toBe(true);
+    }
+  });
+});
+
+describe('prompt fragment catalog matches what each stage reads', () => {
+  afterEach(() => setPromptOverrideResolver(undefined));
+
+  it('every line of the per-turn Lark guidance comes from a follow-up fragment', () => {
+    const followup = new Set(
+      PROMPT_FRAGMENTS.filter((f) => fragmentStages(f).includes('followup')).map((f) => f.key),
+    );
+    setPromptOverrideResolver((key) => (followup.has(key) ? `<<${key}>>` : undefined));
+    for (const loc of SUPPORTED_LOCALES) {
+      // The guidance now carries only the safe-emphasis line (the local-address
+      // sentence was removed with the prompt rule); every line still must be a
+      // registered followup fragment.
+      const lines = feishuReplyPresentationGuidance(loc).split('\n');
+      expect(lines.length).toBeGreaterThanOrEqual(1);
+      for (const line of lines) expect(line, `[${loc}]`).toMatch(/^<<ai\.[\w.]+>>$/);
+    }
+  });
+
+  it('routing fragments stay on the opening turn', () => {
+    // Both routing blocks ride only the first message; a follow-up listing would
+    // show an editor entry whose copy never reaches a follow-up.
+    for (const f of PROMPT_FRAGMENTS) {
+      if (f.block !== 'routing_system' && f.block !== 'routing_shell') continue;
+      expect(fragmentStages(f), f.key).toEqual(['new']);
+    }
+  });
+});
+
+describe('channel-marked fragments', () => {
+  const marked = PROMPT_FRAGMENT_CATALOG.filter((f) => f.channel !== undefined);
+
+  it('stay out of every existing listing and lookup', () => {
+    expect(marked.length).toBeGreaterThan(0);
+    const listed = new Set(overridableFragmentKeys());
+    for (const f of marked) {
+      expect(PROMPT_FRAGMENTS.some((g) => g.key === f.key), f.key).toBe(false);
+      expect(listed.has(f.key), f.key).toBe(false);
+      expect(getFragmentSpec(f.key), f.key).toBeUndefined();
+    }
+  });
+
+  it('meet the same integrity rules as listed fragments', () => {
+    const keys = PROMPT_FRAGMENT_CATALOG.map((f) => f.key);
+    expect(new Set(keys).size).toBe(keys.length);
+    for (const f of marked) {
+      expect(BLOCK_META[f.block], `block ${f.block} of ${f.key}`).toBeTruthy();
+      for (const loc of SUPPORTED_LOCALES) {
+        const text = shippedText(f.key, loc);
+        expect(text, `${f.key} [${loc}] resolves`).not.toBe(f.key);
+        expect(text.trim().length, `${f.key} [${loc}] non-empty`).toBeGreaterThan(0);
+      }
     }
   });
 });

@@ -1,8 +1,8 @@
-import { execFileSync, type ChildProcess } from 'node:child_process';
-import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync, type ChildProcess } from 'node:child_process';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { spawnNodeTsScript } from './helpers/ts-runner.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 
@@ -25,10 +25,21 @@ import { finalizeCotMessage, handleCotThinkingUpdate, handleCotThinkingSupersede
 import type { DaemonSession } from '../src/core/types.js';
 import { PI_TURN_BOUNDARY_CUSTOM_TYPE } from '../src/adapters/cli/pi-turn-boundary-extension.js';
 import { killWorkerTmuxSession } from './helpers/worker-tmux-session.js';
+import { privateTmuxEnv } from './helpers/private-tmux-env.js';
 
 let child: ChildProcess | undefined;
 let root: string | undefined;
 let tmuxSession: string | undefined;
+// 自带私有 tmux 目录，不依赖全局 tmux 围栏。没有它时，TMUX_TMPDIR 为空的运行（例如绕过
+// setupFiles 的全量）会让 worker 的 `-L botmux` 落到宿主 /tmp/tmux-<uid>/botmux，和线上
+// fleet 共用同一个 server；2026-11-06 就有测试 worker 在宿主 socket 上起了 server，线上会话被
+// 迁到它上面，测试结束 server 退出，又断了一次。目录必须预先存在（tmux 对不存在的
+// TMUX_TMPDIR 会静默回落 /tmp），路径要短（unix socket 路径上限约 104 字节）。
+const tmuxRoot = mkdtempSync('/tmp/bmx-pc-');
+const tmuxEnv = privateTmuxEnv(tmuxRoot);
+// socket 名由 BOTMUX_TMUX_SOCKET 决定，测试围栏不清这个变量；固定成默认的 botmux。
+delete tmuxEnv.BOTMUX_TMUX_SOCKET;
+const privateManagedSocket = join(tmuxRoot, `tmux-${process.getuid?.() ?? 0}`, 'botmux');
 const tmuxAvailable = (() => {
   try { execFileSync('tmux', ['-V'], { stdio: 'ignore' }); return true; } catch { return false; }
 })();
@@ -41,12 +52,23 @@ afterEach(async () => {
   }
   child = undefined;
   if (tmuxSession) {
-    killWorkerTmuxSession(tmuxSession);
+    killWorkerTmuxSession(tmuxSession, tmuxEnv);
   }
   tmuxSession = undefined;
   if (root) rmSync(root, { recursive: true, force: true });
   root = undefined;
   request.mockClear();
+});
+
+afterAll(() => {
+  // 只关本文件私有目录里的 server，再删目录。
+  const uidDir = join(tmuxRoot, `tmux-${process.getuid?.() ?? 0}`);
+  let sockets: string[] = [];
+  try { sockets = readdirSync(uidDir); } catch { /* no server was ever started */ }
+  for (const socket of sockets) {
+    spawnSync('tmux', ['-S', join(uidDir, socket), 'kill-server'], { stdio: 'ignore', timeout: 3_000 });
+  }
+  rmSync(tmuxRoot, { recursive: true, force: true });
 });
 
 async function waitUntil(check: () => boolean, logs: string[]): Promise<void> {
@@ -97,7 +119,7 @@ setInterval(() => {
       child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
         cwd: resolve('.'),
         env: {
-          ...process.env, HOME: root, SESSION_DATA_DIR: dataDir,
+          ...tmuxEnv, HOME: root, SESSION_DATA_DIR: dataDir,
           BOTMUX_SESSION_ID: 'sid-pi-cot', LARK_APP_ID: 'app_test', LARK_APP_SECRET: 'test-only',
         },
         stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
@@ -117,32 +139,43 @@ setInterval(() => {
         type: 'init', sessionId: 'sid-pi-cot', chatId: 'oc_test', rootMessageId: 'om_root',
         workingDir: dataDir, cliId: 'pi', cliPathOverride: fakePi, cliSessionId,
         backendType,
+        // Exercise Pi's tmux behavior, not the host's default shell startup files.
+        ...(backendType === 'tmux' ? { launchShell: '/bin/bash' } : {}),
         prompt: 'inspect the entry point', larkAppId: 'app_test', larkAppSecret: 'test-only',
         turnId: 'om_pi_turn',
       } satisfies DaemonToWorker);
       await waitUntil(() => logs.some(line => line.includes('Codex bridge fresh-empty:')), logs);
+      // worker 的 server 必须在本文件的私有目录里：全局围栏也会给一个私有 TMUX_TMPDIR，
+      // 不查这里的话，上面的覆盖一旦失效，标准配置下仍会是绿的。
+      if (backendType === 'tmux') await waitUntil(() => existsSync(privateManagedSocket), logs);
       const append = (...rows: object[]) => appendFileSync(transcript, rows.map(message => JSON.stringify({
         type: 'message', timestamp: new Date().toISOString(), message,
       })).join('\n') + '\n');
       const start = [
         { role: 'user', content: [{ type: 'text', text: 'inspect the entry point' }] },
-        { role: 'assistant', stopReason: 'toolUse', content: [
+        // Pi can recover from a provider error in the same turn. Neither that
+        // transient failure nor a model stop carrying a tool call is an answer.
+        { role: 'assistant', stopReason: 'error', errorMessage: 'temporary provider failure', content: [] },
+        { role: 'assistant', stopReason: 'stop', content: [
           { type: 'text', text: 'Reading src/main.ts' },
           { type: 'toolCall', id: 'read-1', name: 'read', arguments: { path: 'src/main.ts' } },
         ] },
       ];
       const finish = [
         { role: 'toolResult', toolCallId: 'read-1', content: [{ type: 'text', text: 'export const ready = true;' }] },
-        { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Entry point inspected.' }] },
+        { role: 'assistant', stopReason: backendType === 'tmux' ? 'length' : 'stop', content: [{ type: 'text', text: 'Entry point inspected.' }] },
       ];
       if (singleBatch) {
         writeFileSync(completeFlag, 'done');
         append(...start, ...finish);
       } else {
+        await waitUntil(() => messages.some(msg => msg.type === 'screen_update' && msg.content.includes('Working...')), logs);
         append(...start);
       }
       await waitUntil(() => messages.some(msg => msg.type === 'thinking_update'), logs);
-      if (!singleBatch) expect(messages.some(msg => msg.type === 'turn_terminal')).toBe(false);
+      if (!singleBatch) {
+        expect(messages.some(msg => msg.type === 'turn_terminal' || msg.type === 'final_output')).toBe(false);
+      }
       const first = messages.find(msg => msg.type === 'thinking_update');
       expect(first?.turnId).toBe('om_pi_turn');
       expect(first?.entries.slice(0, 2)).toMatchObject([
@@ -151,11 +184,19 @@ setInterval(() => {
       ]);
       // Arrive within the throttle window: the final update must be flushed
       // before turn_terminal, otherwise RESULT is lost or a bubble stays open.
-      if (!singleBatch) {
-        writeFileSync(completeFlag, 'done');
-        append(...finish);
-      }
+      // A Pi run can remain busy processing further work after this answer.
+      // Only clear its busy viewport after the answer has reached the daemon.
+      if (!singleBatch) append(...finish);
       await waitUntil(() => messages.some(msg => msg.type === 'turn_terminal'), logs);
+      if (!singleBatch) {
+        expect(messages.filter(msg => msg.type === 'final_output')).toMatchObject([
+          { turnId: 'om_pi_turn', content: 'Entry point inspected.' },
+        ]);
+        expect(messages.some(msg => msg.type === 'prompt_ready')).toBe(false);
+        writeFileSync(completeFlag, 'done');
+        await waitUntil(() => messages.some(msg => msg.type === 'prompt_ready'), logs);
+        expect(messages.filter(msg => msg.type === 'turn_terminal' && msg.turnId === 'om_pi_turn')).toHaveLength(1);
+      }
       const updates = messages.filter(msg => msg.type === 'thinking_update');
       expect(updates.at(-1)?.entries.at(-1)).toEqual({
         kind: 'tool_result', id: 'read-1', result: 'export const ready = true;',
@@ -205,7 +246,7 @@ setInterval(() => {}, 1000);
       } as DaemonSession;
       child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
         cwd: resolve('.'),
-        env: { ...process.env, HOME: root, SESSION_DATA_DIR: dataDir,
+        env: { ...tmuxEnv, HOME: root, SESSION_DATA_DIR: dataDir,
           BOTMUX_SESSION_ID: 'sid-pi-steer', LARK_APP_ID: 'app_test', LARK_APP_SECRET: 'test-only' },
         stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
       });
@@ -222,9 +263,13 @@ setInterval(() => {}, 1000);
       child.send({
         type: 'init', sessionId: 'sid-pi-steer', chatId: 'oc_test', rootMessageId: 'om_root',
         workingDir: dataDir, cliId: 'pi', cliPathOverride: fakePi, cliSessionId, backendType,
+        ...(backendType === 'tmux' ? { launchShell: '/bin/bash' } : {}),
         prompt: 'warmup', larkAppId: 'app_test', larkAppSecret: 'test-only', turnId: 'om_warmup',
       } satisfies DaemonToWorker);
       await waitUntil(() => logs.some(line => line.includes('Codex bridge fresh-empty:')), logs);
+      // worker 的 server 必须在本文件的私有目录里：全局围栏也会给一个私有 TMUX_TMPDIR，
+      // 不查这里的话，上面的覆盖一旦失效，标准配置下仍会是绿的。
+      if (backendType === 'tmux') await waitUntil(() => existsSync(privateManagedSocket), logs);
       const append = (...rows: object[]) => appendFileSync(transcript, rows.map(message => JSON.stringify({
         type: 'message', timestamp: new Date().toISOString(), message,
       })).join('\n') + '\n');

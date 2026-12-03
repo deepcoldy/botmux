@@ -12,32 +12,36 @@
 | `/repo wt <编号\|项目名\|路径> [分支]` | 基于远端默认分支新建 worktree 并在里面打开会话；不写分支时自动按语义命名 |
 | `/cd <路径>` | 切换工作目录并重启 CLI 进程 |
 | `/status` | 查看会话信息（运行时间、终端地址等） |
-| `/models` | 顶层消息直接选择机器人的默认模型及思考强度，新会话生效（仅管理员）；强度选项随模型变化，可恢复 CLI 默认。模型/强度不兼容时保留旧设置并提示先恢复默认强度。已有话题内选择当前会话模型，切换时需空闲。 本地托管 TraeX 话题还可保存当前模型的会话思考强度；选择后点击“应用并重载会话”，空闲时恢复原生会话上下文，不改机器人或 CLI 默认配置。重载会停止该会话的后台终端任务。 模型下拉框为每个候选标注负载：本地原生 TRAE CLI 使用模型目录返回的百分比，支持超过 100%；没有数据、读取失败或其它 CLI 显示“负载未知”。负载只反映读取时的快照，重新打开 /models 刷新；数值不参与模型切换或思考强度的校验。 |
+| `/models` | 顶层消息直接选择机器人的默认模型及思考强度，新会话生效（仅管理员）；强度选项随模型变化，可恢复 CLI 默认。模型/强度不兼容时保留旧设置并提示先恢复默认强度。已有话题内选择模型会显式固定到本话题（来源 card），切换时需空闲；没有高优先级覆盖时透传后重启 CLI；有覆盖时只保存并显示实际启动选择，不承诺重启必应用 pin。adopt、远端后端及正在迁移/重启的会话拒绝应用。 本地托管 TraeX 话题还可保存当前模型的会话思考强度；选择后点击“应用并重载会话”，空闲时恢复原生会话上下文，不改机器人或 CLI 默认配置。重载会停止该会话的后台终端任务。 模型下拉框为每个候选标注负载：本地原生 TRAE CLI 使用模型目录返回的百分比，支持超过 100%；没有数据、读取失败或其它 CLI 显示“负载未知”。负载只反映读取时的快照，重新打开 /models 刷新；数值不参与模型切换或思考强度的校验。 |
+| `/modelpin <model> [effort]` / `/modelpin --follow-bot` | 显式固定当前话题的模型与可选推理强度，或解除固定。仅有命令操作权限的人可修改；不创建会话。固定参与恢复、重启及 Codex `/clear` 的启动配置；dispatch/trigger 覆盖仍有更高优先级，界面显示被覆盖及实际启动模型/强度。空闲时设置会重启 CLI 应用；忙碌时保存为下次启动设置。解除后恢复原有的群默认快照 → bot 默认模型解析顺序。同模型省略 effort 保留原 pin effort，换模型不复制旧 pin effort；匹配模型的后续会话强度修改会同步更新 pin。无 pin 解除无副作用。Dashboard 可单清或按 bot 原子批清（含关闭会话），忙碌时列出阻塞会话及原因，整批不提交，可稍后重试。 |
 | `/lane status` | 查看本人的独立 principal lane，包括分支、worktree、脏状态和未推送提交数（打开 [XPI 实验开关](/global-settings#xpi)后可用） |
 | `/lane close` | 安全关闭本人的独立 principal lane：有运行中/排队任务或未提交文件时拒绝，回收前先推送未发布提交，且不会自动合并或删除分支 |
 | `/retry` | 重试最近一个失败或被中断的 turn（10s 冷却） |
 | `/rewind [n\|n confirm]` | 回退会话上下文：不带参数列出最近检查点；`n` 预览、`n confirm` 回退到第 n 轮之前。仅 Claude Code，执行前自动备份 transcript，下条消息冷启动续上下文 |
-| `/idlecompact [on\|off\|分钟]` | 本会话闲置自动压缩：开启后 CLI 闲置 N 分钟（默认 55，可设 1–59）自动发送 `/compact`，趁 1 小时提示缓存未过期压缩上下文；上下文低于 100k tokens 时跳过。不带参数查看状态，等价于流式卡片「⏲️ 闲置自动压缩」按钮。仅 Claude Code 与 tmux 后端的 Codex |
+| `/idlecompact [on\|off\|分钟]` | 本会话闲置自动压缩：开启后 CLI 闲置 N 分钟（默认 55，可设 1–59）自动发送 `/compact`，趁 1 小时提示缓存未过期压缩上下文；上下文低于 100k tokens 时跳过。后台任务（如 CI 守望脚本）在跑时照样压缩，任务继续运行、回报照常送达；Claude Code 会话的缓存按最后一次实际请求计时（后台任务唤醒、定时任务也算），错过时机后若有新请求重新读热缓存，会在那时补压。不带参数查看状态，等价于流式卡片「⏲️ 闲置自动压缩」按钮。仅 Claude Code 与 tmux 后端的 Codex |
 | `/queue <消息>` | Codex App 活会话：将文字消息作为独立一轮排队，等当前任务结束后执行；空闲时直接开始。支持多行纯文本，暂不支持富文本和附件；需命令操作权限（可通过 canTalkDaemonCommands 授权）。无会话、尚未就绪或其它 CLI 会明确拒绝。开启 trigger-user 按人凭证时会在接纳前刷新本轮身份；但后续消息可覆盖单槽凭证，等待轮的 bytedcli/lark-cli 仍可能被 turn-mismatch 拒绝，需要重试。 |
 | `/stop` | 中断当前 turn，保留会话；等价于流式卡片里的「停止」按钮 |
 | `/restart` | 重启 CLI 进程（保留 session 上下文） |
 | `/close` | 关闭会话并发送可恢复卡片（含 CLI 自身 resume 命令）。关闭后再发消息会开新会话 |
 | `/resume [会话id]` | 本话题/本群**没有会话**时恢复已关闭的会话：不带参数恢复这里最近关闭的一个；带别处的会话 id 时像 `/fork` 一样复制到这里继续（继承完整上下文，原会话不动；仅支持可 fork 的 CLI；Codex / TraeX 的已关闭会话无法确认启动形态，需到原处恢复）。**有会话时**原样交给 CLI 自带的 `/resume`。有对话权限即可使用；跨位置复制凭会话 id（只在原聊天可见、不可猜），信任级别同 `/fork` |
-| `/dismiss` | 专属会话群顶层专用：卡片确认后关闭群内本机 Bot 的全部会话，再解散整个群（仅建群者本人且具备操作权限；代码与 worktree 保留；私聊、普通群、子话题、adopt 会话不支持）。只想关闭会话、保留群聊请用 `/close` |
+| `/dismiss` | 卡片确认后关闭群内本机 Bot 的全部会话，再解散整个群。专属会话群：只能在顶层发，仅建群者本人且具备操作权限；普通群和话题群：需要操作权限，并且 Bot 是群主、是群里唯一的 Bot，否则直接回复没有权限、不关任何会话。代码与 worktree 保留；私聊、adopt 会话不支持。只想关闭会话、保留群聊请用 `/close` |
 | `/cleanup-wt <ID>` | worktree 最终删除失败后重试已持久化的清理任务；删除前会重新校验权限、活动会话、worktree 身份和安全状态 |
-| `/fork <任务>` | 继承当前会话的完整上下文，新建一个并行的分身话题（私聊、话题群、普通群的会话话题内都能用）；源会话原样继续（Claude 系 / Codex 或 TraeX 终端模式） |
+| `/fork <任务>` | 继承当前会话上下文，在同一聊天中创建独立话题。原会话忙时排队，空闲后自动执行。BotMux 重启后需重发排队中的指令。适用于私聊、话题群及普通群的会话话题，支持 Claude 系、Codex 或 TraeX 终端模式及本机 Antigravity。Antigravity 专属群可在顶层发送，排队提示、执行卡片和结果都发在以指令消息为根的话题中。 |
+| `/btw <问题>`（Antigravity） | 在本机交互会话中发起旁问，复用当前会话上下文，在指令消息下的话题回复。主任务可继续执行，旁问和回答留在独立转录中。 |
 | `/forklist` | 重发当前会话的分身任务面板，显示运行/结束状态和子话题链接 |
-| `/rename <标题>` | 重命名当前 Botmux 会话，并同步运行中的 Codex/Claude 原生会话名 |
+| `/rename <标题>` | 重命名当前 Botmux 会话，并同步运行中的 Codex/Claude 原生会话名；开启 `bareRenamePassthrough` 后，Claude Code 会话不带标题时由 Claude 自动起名 |
 | `/fork --create <新群名>` | 不建子话题，把当前空闲会话分身到一个新建群，源会话原样保留继续（Claude 系 / Codex 或 TraeX 终端模式；Hybrid RPC / 外部 app-server 会话不支持；需在源会话内发起） |
 | `/card` | 手动召唤当前会话的流式卡片（关流式时也能召唤并恢复实时刷新；私密卡片模式下改发仅授权人可见的静态快照）。`/card off`、`/card on` 控制本群是否出流式卡；`/card pin off`、`/card pin on`、`/card pin status` 控制当前群的流式卡片置顶开关。仅 `allowedUsers` 可执行（开关影响全群，飞书没有按人视图） |
 | `/cot` | CoT 开关：`/cot off` 关闭本群的思考与工具过程，`/cot on` 恢复，`/cot show` 在开关关闭时临时展示一次当前回合，`/cot status` 查看状态（bot 级总开关 `cotEnabled` 默认 on；支持 claude-code / codex / traex）。仅 `allowedUsers` 可执行 |
 | `/mention-mode [always\|topic\|never\|ambient\|status]` | 普通群的 @ 策略：什么时候可以不 @ 也回应。查询需对话权、修改需操作权；**仅普通群可设**（私聊/话题群/会话群会被拒绝）。四模式语义与各条免 @ 例外见 [@ 策略](/mention-mode) |
+| `/assistant [status\|claim\|owner @某人]` | 个人助理模式（bot 配置 `assistantMode`）下群的归属：不带参数查看本群的助理主人；`claim` 认领一个还没有主人（或主人已退群）的群；`owner @某人` 由 bot 管理员指定主人。私聊不需要认领。详见 [个人助理模式](/assistant-mode) |
 | `/term` | 获取当前会话的「可操作终端」（带写权限）链接，私密发给 owner（群内仅你可见，话题/单聊回退私信，不在群里暴露） |
 | `/quote` | 弹出本群话题选择卡，选一个就把那个话题的聊天记录读进当前会话。补的是飞书本身的缺口——飞书的「引用」只能引单条消息，没有「引用整个话题」的入口。读完只回一句确认（多少条、时间跨度、主题），等你下一条指令 |
 | `/quote <指令>` | 同上，但选完话题直接执行你的指令，省一个来回。话题内容仍然会被明确标注为「资料而不是指令」注入 |
 | `/sessions` | 列出当前机器人在本群的活跃话题会话，可直接回到原话题（旧会话安全降级为定位通知） |
 | `/dashboard [模块]` | 在飞书里打开 Dashboard 控制卡片。模块：`overview`（跨 bot 总览，默认）、`sessions`（会话）、`groups`（群组）、`schedules`（定时任务）、`settings`（全局设置）、`link`（管理首页链接，同 `/dash`）、`help`。除 `link` 外，卡片都私信给你，话题里只回一句确认。仅 `allowedUsers` 可用。网页端的多会话视图见[驾驶舱](/workbench) |
 | `/dash` | 等价于 `/dashboard link`：私密返回当前 Dashboard 管理首页完整链接（本机直连时形如 `http://<主机>:<端口>/?t=<token>#/`；开启远程访问或配置反代时改用对应地址；普通群仅你可见的临时卡，话题群/话题回复/单聊走私聊；仅 allowedUsers；`/dash` 与 `/dashboard link` 在群里免 @ 也能用；不创建会话或 worktree；token 轮换后重发即得新链接） |
+| `/dashboard trae-login [status\|cancel]` | 管理员通过私聊完成 Linux 宿主的原生 TRAE CLI 企业登录（需 flock/setpriv）；授权后仅在本机器人私聊发送 `/dashboard trae-login complete <请求ID> <完整回调URL>`，再用 status 核验。无需模型或活跃会话，10 分钟超时；不先退出已有账号。远程、wrapper、Forge、沙箱和设备隔离环境不支持。共享 TRAE_HOME 的会话使用同一登录账号。 |
 | `@机器人 /project enable\|status\|roles\|disable` | 在当前普通群启用、查看、配置 Agent 角色或退出项目群模式（仅 owner/allowedUsers；不占用会话槽位） |
 | `@机器人 /context-sharing on\|off\|status` | 开启、关闭或查看当前群的后台上下文共享（默认关闭；仅 owner/allowedUsers；不创建会话或启动额外模型回合） |
 | `/insight` | owner 专用：在当前会话即时回一张「本会话洞察摘要」卡片（聚合指标 + 规则建议；动作 span 明细 / 逐轮对账 / 对话回放在 Dashboard「洞察」页看） |
@@ -47,7 +51,7 @@
 | `/introduce` | 让本群机器人互相登记 `open_id`，用于协作时精确 @ 对方 |
 | `@机器人 /summary` | 读取当前话题（或普通群配置范围内）的历史消息并生成总结（默认最近 50 条 / 24 小时）。若该 bot 开启了 `summaryMemory`，总结会追加写入配置的记忆文件（`summaryMemoryPath`，默认 `summary.md`），且 `/summary` 后跟随的文字会作为「只总结从这条起」的硬边界；未开启记忆时，后随文字仅作为本次总结的侧重提示 |
 | `[标题] /t [/repo <仓库> \| /repo wt <仓库> [分支]] [/model <模型>] [/effort <档位>] [<首轮任务>]`（别名 `/topic`） | 普通群内强制新开话题，一条消息把标题、仓库（或在仓库上新建 worktree）、模型、推理强度、首轮任务一次交代完。换行等价于空格；标题写在 `/t` **之前**（飞书话题列表显示的是原消息，机器人改不了）；带空格的路径用双引号；任一项写错整条不生效并回一句用法错误。裸 `/t` 进入话题设置 |
-| `/th [<首轮任务>]`、`/tw [<首轮任务>]`（等价 `/t here …` / `/t worktree …`） | 生命周期变体：`/th` 在**当前群会话的工作目录**里开新话题；`/tw` 先从该目录建一个按话题确定性命名、可被多 bot 共享的 worktree 再开话题。可与标题、`/model`、`/effort` 同用，但**不与 `/repo` 同用**（一个说用当前目录、一个点名仓库，相斥即拒） |
+| `/th [<首轮任务>]`、`/tw [<首轮任务>]`（等价 `/t here …` / `/t worktree …`） | 生命周期变体：`/th` 在**当前群会话的工作目录**里开新话题；`/tw` 先从该目录建一个按话题确定性命名、可被多 bot 共享的 worktree 再开话题。可与标题、`/model`、`/effort` 同用，但**不与 `/repo` 同用**（一个说用当前目录、一个点名仓库，相斥即拒）。首轮任务也可以是技能或斜杠命令（`/th /goal …`、`/th /status` 等），与 `/t` 后跟命令同样处理，只是目录换成当前群会话目录；`/tw` 后不能直接跟 daemon 命令（`/status` `/cd` `/close` `/help` 等，worktree 还没建好，会直接回提示）。写了标题或 `/model` `/effort` 时，后面的 `/xxx` 仍按头部指令校验，与 `/t` 相同 |
 | `/issue` | 打开 Issue Board 看板卡片，直接在卡片上领取 botmux 平台任务：选好仓库后自动建群、拉你进去、绑定平台任务并开工。需要本机已绑定平台，且发起人在该 bot 的 `allowedUsers` 里；卡片只有发起人能操作 |
 | `/issue status` | 在任务群里发，查这个群绑着哪条平台任务、现在什么状态：平台状态 / 领取人 / 本机绑定 / 有没有回写还堵在发件箱里。只读，同样限该 bot 的 `allowedUsers` |
 | `/issue done` | 在任务群里发，**验收通过**，把任务推到平台终态。agent 交付只能到「待验收」，标完成是人的决策。完成后 claim 被平台清掉，这条领取不能再释放。同样限该 bot 的 `allowedUsers` |
@@ -90,14 +94,17 @@ botmux 日常运维
 - 头部的 `/repo wt` 不接受编号形式（编号只在选仓卡片上有意义）；会话内的 `/repo wt <编号|项目名> [分支]` 仍可用。
 - 会话中途单独发的 `/repo` 仍然吃整行，与头部里的单 token 规则不同。
 
-Codex 容量不足自动续跑**默认关闭**。管理员可用 `/botconfig set codexCapacityRecovery on` 开启，`/botconfig set codexCapacityRecovery off` 关闭。开启后，Botmux 管理的 Codex / Codex App 飞书会话遇到明确的模型容量错误（`server_overloaded`）时，会在 15 秒、45 秒后各自动续跑一次。每次续跑会向原生会话追加一条恢复提示（每个任务最多两条），可能保留在模型上下文中，关闭开关不会删除已有历史。关闭时若存在待执行的恢复，会保存取消状态并只提示一次；重新开启或重启不会自动恢复这条旧任务。这不是只针对 modelhub 的识别，也不保证错误会在短时间内恢复。续跑沿用当前会话进度，不重发原始任务；新消息、`/stop` 或关闭会话会停止旧轮恢复。进程重启后，尚未执行的恢复与交接结果未知的恢复均停止并提示人工继续；已在执行的任务仍可正常交付成功结果，但晚到的容量失败不会再自动续跑，避免重放未能保存的取消操作。两次仍未恢复时显示失败卡，可稍后点击重试继续。普通 503、断流、鉴权和限额错误不进入这条恢复链，外部 adopt、HTTP 和会议接收会话也不受影响。
+Codex 容量不足自动续跑**默认关闭**。管理员可用 `/botconfig set codexCapacityRecovery on` 开启，`/botconfig set codexCapacityRecovery off` 关闭。开启后，Botmux 管理的 Codex / Codex App 飞书会话遇到明确的模型容量错误（`server_overloaded`）时，会在 15 秒、45 秒后各自动续跑一次。每次续跑会向原生会话追加一条恢复提示（每个任务最多两条），可能保留在模型上下文中，关闭开关不会删除已有历史。关闭时若存在待执行的恢复，会保存取消状态并只提示一次；重新开启或重启不会自动恢复这条旧任务。这不是只针对 modelhub 的识别，也不保证错误会在短时间内恢复。续跑沿用当前会话进度，不重发原始任务；新消息、`/stop` 或关闭会话会停止旧轮恢复。进程重启后，尚未执行的恢复与交接结果未知的恢复均停止并提示人工继续；已在执行的任务仍可正常交付成功结果，但晚到的容量失败不会再自动续跑，避免重放未能保存的取消操作。两次仍未恢复时显示失败卡，可稍后点击重试继续。普通 503、断流（由下方 `codexTransientRecovery` 单独控制）、鉴权和限额错误不进入这条恢复链，外部 adopt、HTTP 和会议接收会话也不受影响。
+
+Codex 网关暂态故障自动续跑同样**默认关闭**，与容量续跑相互独立：`/botconfig set codexTransientRecovery on` 开启，`off` 关闭，无需重启会话：开启从下一条用户消息起生效，关闭会让进行中的等待到期即停止并提示一次。开启后，Codex / Codex App 飞书会话遇到模型网关/上游 5xx（如 `503 Service Unavailable`）或连接中断时，会在 15、30、60、120、240 秒后依次自动续跑，最多 5 次；续跑期间不发失败卡，任一次成功就不再提示，5 次仍未恢复时只发一张失败卡。续跑方式、取消条件和重启语义与容量续跑相同；每个任务最多追加五条恢复提示。两个开关同时开启时，容量错误也按这条 5 次阶梯续跑。
 
 ### 改会话名、给新会话换 CLI（`/rename`、`/cli`） {#rename-cli}
 
 两条命令都默认可用，需要操作权限（管理员 / `allowedUsers`，或用 `canTalkDaemonCommands` 放开）。
 
 - **`/rename <标题>`**：在已有会话里发，改 Botmux 会话名（Dashboard、`/sessions` 列表跟着变），运行中的 Codex / Claude Code 会同步改原生会话名。飞书群名、话题名不变。
-- **`/cli <cliId>`**：只给**还没启动 CLI** 的会话选 CLI，例如在新话题里第一条就发 `/cli codex`，再发任务，这个会话就用 Codex 跑，Bot 的默认 CLI 不变。`cliId` 取值见[支持的 CLI](/adapters#支持的-cli--agent)。以下情况会被拒绝：会话已有历史或 CLI 已经起来、接管（adopt）的会话、排队中的会话、Bot 配了 `env`、用 Riff 后端、选的是 `riff`，以及所选 CLI 和 Bot 的零注入（`promptInjection: "none"`）或 `codexRpcInput` 不兼容。`/cli` 不在 `/help` 里显示。
+- **`/rename`（不带标题）**：默认只回用法提示。在 Dashboard「Bot 配置 → Slash 命令」打开「不带标题的 /rename 交给 CLI 起名」（`bots.json` 的 `bareRenamePassthrough`，也可以 `/botconfig set bareRenamePassthrough on`）后，Claude Code 会话里（含接管的 adopt 会话）会把 `/rename` 原样交给 Claude，由它根据对话自动起名。只改 Claude 自己的会话名，Botmux 会话标题不变。Claude Code 没在运行时会提示无法起名；其它 CLI 照旧回复用法。
+- **`/cli <cliId>`**：只给**还没启动 CLI** 的会话选 CLI，例如在新话题里第一条就发 `/cli codex`，再发任务，这个会话就用 Codex 跑，Bot 的默认 CLI 不变。`cliId` 取值见[支持的 CLI](/adapters#支持的-cli--agent)。也可以写程序名或简写，不区分大小写：`/cli cc` 或 `/cli claude` 选 Claude Code，`/cli omp` 选 Oh My Pi，`/cli agy` 选 Antigravity；完整 `cliId` 优先，所以 `/cli codex` 选的是 Codex 而不是同样跑 `codex` 的 Codex App。一个简写对应多个 CLI（如 `trae` 同时是 TRAE CLI 的新旧两代）时不替你选，会列出候选让你改发完整 ID。只发 `/cli` 列出全部可选 CLI 和简写。以下情况会被拒绝：会话已有历史或 CLI 已经起来、接管（adopt）的会话、排队中的会话、Bot 配了 `env`、用 Riff 后端、选的是 `riff`，以及所选 CLI 和 Bot 的零注入（`promptInjection: "none"`）或 `codexRpcInput` 不兼容。`/cli` 不在 `/help` 里显示。
 
 ## 群负责人（Agent 工具）
 
@@ -108,6 +115,10 @@ Codex 容量不足自动续跑**默认关闭**。管理员可用 `/botconfig set
 设置/取消要求当前轮真实发送者明确命中该机器人的管理员名单。会话 owner、其他机器人、定时任务和过期轮次不能代替真人授权。只作用于当前普通群，不支持跨群指定目标，也不接管自动管理的会话群。
 
 负责人接有对话权限的人的群顶层未 @ 消息；只点名其他成员时让路，@all 不算转交。群名追加机器人名，取消时保留人工改名。原有 ambient、never 和 reply-mode 独立生效；负责人是群级身份与交接，不是新的响应模式，也不保证全群只有一个机器人回复。
+
+**负责人接的消息开不开话题**：默认不开，免 @ 接下的顶层消息照旧平铺回复。回复模式为 `shared` 的普通群里，想让它像 @ 本机器人那样把回复挂到那条消息下面的话题，在 Dashboard 同一处打开「群负责人接的消息也开话题」（或 `/botconfig set chatManagerSharedTopic on`）。会话仍是群里同一个；要先打开「群负责人」；其它回复模式不受影响。话题里继续说话要不要 @，仍按本群的「群聊 @ 策略」：默认「必须 @」时话题内续话也要 @，配成「话题内免 @」、`never` 或 `ambient` 后才可免 @ 续话。
+
+![Dashboard 中「群负责人接的消息也开话题」开关](/img/chat-manager-shared-topic-dashboard.png)
 
 切换时先让旧负责人 clear，成功后再让新负责人 set。每次负责人免 @ 放行都核对群描述标记，读取失败不沿用旧状态；必须同时存在本地管理员启用记录。描述超长拒绝，不截断人写的说明。
 
@@ -195,11 +206,13 @@ Claude Code 等其它 CLI 的 `/effort` 仍按下面的透传规则处理。
 
 `/compact` `/model` `/clear` `/plugin` `/usage` `/new` `/context` `/cost` `/mcp` `/diff` `/code-review` `/security-review` `/review` `/btw` `/effort` `/fast` —— 字面送达底层 CLI，交给它的内置命令处理（Codex CLI / App 的 `/effort` 例外，见上文）。
 
-`/fast` 仅对 Codex 生效：切换 Codex 原生的 service tier 档位，流式卡片会显示只读的 `⚡ <档位>` 徽标，如实反映 Codex 实际运行的档位。在 RPC 输入模式或 Riff 后端上，按键到不了 Codex 执行器，因此 `/fast` 在这些后端会 fail-closed 给出明确提示，而非静默失效。
+**Riff 后端无透传面**：Riff 没有本地 CLI，上述斜杠命令不会以按键方式送达，而是按普通消息封装成**一次远端任务**，命令文本也不会进入任何斜杠解析器。因此在 Riff 会话里发 `/compact`、`/model` 等（含 `customPassthroughCommands` 自定义项）等价于发一条普通对话文本，不会被拆成多次远端任务。
 
-部分 CLI 还有 adapter 默认放行的命令：Claude Code / Codex 默认放行 `/goal`，因此新话题第一条发 `/goal ...` 也会先启动/选择仓库，再把 `/goal ...` 原样投给 CLI。
+`/fast` 仅对 Codex 生效：切换 Codex 原生的 service tier 档位，流式卡片会显示只读的 `⚡ <档位>` 徽标，如实反映 Codex 实际运行的档位。在 RPC 输入模式或 Mojo 后端上，`/fast` 仍走透传分支，会被 fail-closed 明确拒绝、给出提示，而不会静默生效。Riff 后端则按上一段处理：`/fast` 不进透传，而是作为普通消息封装成一次远端任务，同样不会切换档位。
 
-想放行更多命令，给该 bot 配 [`customPassthroughCommands`](/bots-json)（如 `["/export"]`）即可在上面白名单之外按需扩展。会遮蔽 botmux daemon 命令的项（如 `/status`、`/help`、`/cd`）会被自动丢弃——daemon 命令始终保留自身语义，无法被透传覆盖。
+部分 CLI 还有 adapter 默认放行的命令：Claude Code / Codex / Seed / Relay / TRAE CLI（`traex`）默认放行 `/goal`，因此新话题第一条发 `/goal ...` 也会先启动/选择仓库，再把 `/goal ...` 原样投给 CLI。`/goal` 的子命令和行为以所用 CLI 版本为准。
+
+想放行更多命令，给该 bot 配 [`customPassthroughCommands`](/bots-json)（如 `["/export"]`）即可在上面白名单之外按需扩展。会遮蔽 botmux daemon 命令的项（如 `/status`、`/help`、`/cd`）会被自动丢弃——daemon 命令始终保留自身语义，无法被透传覆盖。也可以在 Dashboard「Bot 配置 → Slash 命令 → 额外透传命令」里改：上方列出当前 CLI 已默认透传的命令，下方逐个增删额外命令（Enter、逗号或 Tab 生成一项，也可一次粘贴多个）。这里只填命令名，参数在会话里随命令一起发；额外命令只在 CLI 正在运行的会话里透传，不会像 `/goal` 那样在新话题里冷启动会话。
 
 **一条消息里级联多条透传命令**（会话内，CLI 已在跑）：每行一条透传命令，最后可以接正文，botmux 会按书写顺序逐条送出，每条之间等 CLI 空闲——
 
@@ -325,6 +338,8 @@ Dashboard 的「Bot 配置 → 权限与安全 → Slash 命令」还有一个�
 `/group <群名>`（别名 `/g`）：自动新建飞书群、邀请你进群、转让群主，整个群作为一个独立 CLI 会话。`@botA @botB /g <群名>` 可把多个机器人一并拉进新群。
 
 新群默认像群聊模式的会话群一样用渐变 logo 头像；不写群名时会在第一条消息后按内容自动改群名。
+
+加 `--start` 则正文就是任务：`/g --start 排查价格展示错误` 会按任务起群名、把引用和附件转发进新群，并让机器人在新群直接开工；引用一条消息只发 `/g --start` 则以被引用的消息为任务。机器人配置 `groupCreation.autoStart: true` 后默认就带任务开工，单次只想建群用 `/g --no-start <群名>`。
 
 加上 `--role-profile <profile>` 可以在新群里自动 bootstrap 一套按 bot 区分的角色：
 

@@ -4,11 +4,16 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DurableOutboxRecord, OutboxAttempt } from '../src/services/durable-coordination.js';
 import {
+  classifyDeterministicLarkOutboxRefusal,
   deliverDurableLarkOutbox,
-  durableLarkOutboxMessage,
+  discardedLarkOutboxError,
+  durableLarkOutboxMessage, durableReplyFileContent,
+  isDiscardedLarkOutboxReceipt,
   LARK_OUTBOX_IDEMPOTENCY_TTL_MS,
   parseDurableLarkOutboxRecord,
+  reconcileAmbiguousLarkOutbox,
 } from '../src/services/durable-lark-outbox.js';
+import { LarkApiError, LARK_CODE_BOT_NOT_IN_CHAT, LARK_CODE_CHAT_SEND_RESTRICTED } from '../src/im/lark/lark-errors.js';
 import { startDurableOutboxPump } from '../src/services/durable-outbox-pump.js';
 import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
 import { MessageUpdateExpiredError, MessageWithdrawnError } from '../src/im/lark/client.js';
@@ -231,7 +236,7 @@ describe('durable Lark outbox adapter', () => {
     if (result.kind === 'ambiguous') expect(result.error).toContain('dedupe window is exhausted');
   });
 
-  it('never retargets a withdrawn reply under the same UUID', async () => {
+  it('never retargets a withdrawn reply under the same UUID and discards it terminally', async () => {
     const record = row({
       target: { kind: 'reply', messageId: 'om_parent', replyInThread: true },
     });
@@ -244,7 +249,16 @@ describe('durable Lark outbox adapter', () => {
       { now: () => 2_000 },
     );
 
-    expect(result).toMatchObject({ kind: 'ambiguous' });
+    expect(result).toMatchObject({
+      kind: 'delivered',
+      receipt: {
+        provider: 'lark',
+        operation: 'reply',
+        targetId: 'om_parent',
+        disposition: 'discarded',
+        reason: 'message_withdrawn',
+      },
+    });
     expect(transport.sendMessage).not.toHaveBeenCalled();
   });
 
@@ -430,5 +444,50 @@ describe('durable Lark outbox adapter', () => {
     expect(transport.sendMessage).not.toHaveBeenCalled();
     expect(transport.replyMessage).not.toHaveBeenCalled();
     expect(transport.updateMessage).not.toHaveBeenCalled();
+  });
+});
+
+it('reuses the first enqueued file key only for identical answer bytes on takeover', async () => {
+  const first = JSON.stringify({ file_key: 'file_first' });
+  const retry = JSON.stringify({ file_key: 'file_reupload' });
+  const prior = row({ msgType: 'file', content: first, hookContext: { replyFileDigest: 'original' } });
+  const store = { readOutbox: vi.fn().mockResolvedValue(prior) };
+  expect(await durableReplyFileContent(store, prior.messageId, 'original', retry)).toBe(first);
+  expect(await durableReplyFileContent(store, prior.messageId, 'changed', retry)).toBe(retry);
+  store.readOutbox.mockResolvedValue(undefined);
+  expect(await durableReplyFileContent(store, prior.messageId, 'original', retry)).toBe(retry);
+});
+
+describe('ambiguous outbox reconciliation', () => {
+  it('requeues ambiguous sends inside the UUID dedupe window and abandons expired ones', () => {
+    const sendRow = row({ createdAt: 1_000 });
+    expect(reconcileAmbiguousLarkOutbox(sendRow, 1_000 + 60_000)).toEqual({ kind: 'retry' });
+    expect(reconcileAmbiguousLarkOutbox(sendRow, 1_000 + LARK_OUTBOX_IDEMPOTENCY_TTL_MS)).toMatchObject({
+      kind: 'abandon',
+    });
+
+    const plainUpdate = row({
+      target: { kind: 'update', messageId: 'om_card' },
+      createdAt: 1_000,
+    });
+    expect(reconcileAmbiguousLarkOutbox(plainUpdate, 1_000 + 60_000)).toEqual({ kind: 'retry' });
+    expect(reconcileAmbiguousLarkOutbox(plainUpdate, 1_000 + LARK_OUTBOX_IDEMPOTENCY_TTL_MS))
+      .toMatchObject({ kind: 'abandon' });
+  });
+
+  it('classifies deterministic side-effect-free refusals and formats discarded receipts', () => {
+    const outOfChat = new LarkApiError('bot not in chat (code: 230002)', LARK_CODE_BOT_NOT_IN_CHAT);
+    const restricted = new LarkApiError('restricted (code: 230018)', LARK_CODE_CHAT_SEND_RESTRICTED);
+    expect(classifyDeterministicLarkOutboxRefusal(outOfChat, 'send')).toEqual({
+      reason: 'chat_unavailable',
+      larkCode: LARK_CODE_BOT_NOT_IN_CHAT,
+    });
+    expect(classifyDeterministicLarkOutboxRefusal(restricted, 'reply')).toEqual({
+      reason: 'chat_send_restricted',
+      larkCode: LARK_CODE_CHAT_SEND_RESTRICTED,
+    });
+    const receipt = { disposition: 'discarded', reason: 'chat_unavailable', larkCode: 230002 };
+    expect(isDiscardedLarkOutboxReceipt(receipt)).toBe(true);
+    expect(discardedLarkOutboxError(receipt)).toContain('no longer in this chat');
   });
 });

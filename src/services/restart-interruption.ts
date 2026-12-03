@@ -20,7 +20,13 @@ import {
   backgroundTaskDispatchToolUseIds,
   backgroundTaskLaunches,
   backgroundTaskSettledIds,
+  hasTranscriptRole,
+  isClaudeApiRequestBlob,
+  isClaudeStopHookContinuationEvent,
+  isClaudeStopHookStoppedContinuationEvent,
   isClaudeTurnTerminalEvent,
+  isClaudeUserInterruptEvent,
+  isMainThreadApiRequestEvent,
   isMeaningfulQueuedCommand,
   isMeaningfulUserEvent,
   isScheduledTurnStartEvent,
@@ -32,17 +38,21 @@ import type { PendingCliInput } from '../utils/pending-input-queue.js';
 import { t } from '../i18n/index.js';
 
 /** Transient reason for one CLI restart; never stored in session config. */
-export type CliRestartCause = 'traex-auto-model';
+export type CliRestartCause = 'traex-auto-model' | 'antigravity-account-rotation';
 
 /** Only a planned TraeX continuation resuming the requested native session
- *  may skip interruption scanning. Preferred-model resets without a queued
- *  continuation and later crash recovery leave restartCause unset. */
+ *  or an automatic Antigravity account-rotation restart (where the daemon owns
+ *  turn replay) may skip interruption scanning. Preferred-model resets without
+ *  a queued continuation and later crash recovery leave restartCause unset. */
 export function shouldSuppressRestartInterruptionScan(input: {
   restartCause?: CliRestartCause;
   cliId: string;
   exactResumeSessionId?: string;
   effectiveCliSessionId?: string;
 }): boolean {
+  if (input.restartCause === 'antigravity-account-rotation' && input.cliId === 'antigravity') {
+    return true;
+  }
   return input.restartCause === 'traex-auto-model'
     && input.cliId === 'traex'
     && input.exactResumeSessionId !== undefined
@@ -191,23 +201,37 @@ export function claudeInterruptedWork(
   const toolUses = new Map<string, string | undefined>();
   const legacyAwaitingAck = new Map<string, string | undefined>();
   const live = new Map<string, TrackedTask>();
-  const settled = new Set<string>();
+  /** Stopped task ids, with the stop's time. An agent resumed (SendMessage)
+   *  after its stop runs again under the same id. */
+  const settled = new Map<string, number>();
   /** Tasks whose only stop so far is a `killed` record, with its time. */
   const killed = new Map<string, { task: TrackedTask; atMs: number }>();
   let lastRecordAtMs = -Infinity;
 
-  const launch = (task: TrackedTask): void => {
-    if (settled.has(task.taskId) || live.has(task.taskId) || killed.has(task.taskId)) return;
+  const launch = (task: TrackedTask, resumed = false): void => {
+    const running = live.get(task.taskId);
+    if (running) {
+      if (resumed && task.atMs !== undefined && (running.atMs === undefined || task.atMs > running.atMs)) running.atMs = task.atMs;
+      return;
+    }
+    if (killed.has(task.taskId)) return;
+    const stoppedAtMs = settled.get(task.taskId);
+    if (stoppedAtMs !== undefined || settled.has(task.taskId)) {
+      if (!resumed || task.atMs === undefined || task.atMs <= stoppedAtMs!) return;
+      settled.delete(task.taskId);
+    }
     live.set(task.taskId, task);
   };
-  const settle = (taskId: string): void => {
-    live.delete(taskId);
+  const settle = (taskId: string, atMs: number): void => {
+    // A stop written before the current run started ends an earlier run.
+    const running = live.get(taskId);
+    if (!(running?.atMs !== undefined && atMs < running.atMs)) live.delete(taskId);
     killed.delete(taskId);
-    settled.add(taskId);
+    settled.set(taskId, Math.max(settled.get(taskId) ?? -Infinity, atMs));
   };
 
   for (const ev of events) {
-    if (!ev || typeof ev !== 'object' || ev.isSidechain === true) continue;
+    if (!ev || typeof ev !== 'object' || isClaudeApiRequestBlob(ev) || ev.isSidechain === true) continue;
     const atMs = eventTimeMs(ev);
     // Untimestamped lines are Claude Code's own bookkeeping (titles, modes,
     // snapshots), not conversation; anything at/after the launch is the new
@@ -226,18 +250,20 @@ export function claudeInterruptedWork(
       continue;
     }
 
-    const role = ev.message?.role ?? ev.type;
-    if (role === 'user' && typeof (ev as { interruptedMessageId?: unknown }).interruptedMessageId === 'string') {
+    const isUser = hasTranscriptRole(ev, 'user');
+    const isAssistant = hasTranscriptRole(ev, 'assistant');
+    if (isClaudeUserInterruptEvent(ev) || isClaudeStopHookStoppedContinuationEvent(ev)) {
       turnOpen = false;
-    } else if (isMeaningfulUserEvent(ev) || isMeaningfulQueuedCommand(ev) || isScheduledTurnStartEvent(ev)) {
+    } else if (isMeaningfulUserEvent(ev) || isMeaningfulQueuedCommand(ev) || isScheduledTurnStartEvent(ev)
+      || isClaudeStopHookContinuationEvent(ev) || isMainThreadApiRequestEvent(ev)) {
       turnOpen = true;
     } else if (isClaudeTurnTerminalEvent(ev)) {
       turnOpen = false;
-    } else if (role === 'assistant') {
+    } else if (isAssistant) {
       turnOpen = true;
     }
 
-    if (role === 'assistant' && Array.isArray(ev.message?.content)) {
+    if (isAssistant && Array.isArray(ev.message?.content)) {
       for (const block of ev.message!.content as any[]) {
         if (block && block.type === 'tool_use' && typeof block.id === 'string') {
           toolUses.set(block.id, toolUseDescription(block.input));
@@ -247,7 +273,7 @@ export function claudeInterruptedWork(
         legacyAwaitingAck.set(toolUseId, toolUses.get(toolUseId));
       }
     }
-    if (role === 'user') {
+    if (isUser) {
       const resultToolUseIds = toolResultToolUseIds(ev);
       const launchDescription = resultToolUseIds.length === 1 ? toolUses.get(resultToolUseIds[0]) : undefined;
       for (const l of backgroundTaskLaunches(ev)) {
@@ -257,7 +283,7 @@ export function claudeInterruptedWork(
           atMs,
           ...(l.expiresAtMs !== undefined ? { expiresAtMs: l.expiresAtMs } : {}),
           ...(launchDescription ? { description: launchDescription } : {}),
-        });
+        }, l.resumed === true);
       }
       // Builds that predate the structured `toolUseResult`.
       for (const ack of backgroundTaskDispatchAcks(ev)) {
@@ -267,7 +293,7 @@ export function claudeInterruptedWork(
         launch({ taskId: ack.agentId, kind: 'agent', atMs, ...(description ? { description } : {}) });
       }
     }
-    for (const id of backgroundTaskSettledIds(ev)) settle(id);
+    for (const id of backgroundTaskSettledIds(ev)) settle(id, atMs);
   }
 
   const reportable = (task: TrackedTask): boolean =>
@@ -331,6 +357,20 @@ export function structuredTurnOpen(
     }
   }
   return open;
+}
+
+/** Whether an Antigravity restart-scan result leaves an open turn before
+ *  `beforeMs`. Composes `structuredTurnOpen` over the flushed pre-restart
+ *  events with `hasUnclosedTailActivity` when `transcriptTailOffset` cut off
+ *  the opening `USER_INPUT`. */
+export function antigravityRestartTurnOpen(
+  scan: {
+    events: ReadonlyArray<Pick<CodexBridgeEvent, 'kind' | 'timestampMs'>>;
+    hasUnclosedTailActivity: boolean;
+  },
+  beforeMs: number,
+): boolean {
+  return structuredTurnOpen(scan.events, beforeMs) || scan.hasUnclosedTailActivity;
 }
 
 /** First line boundary of the last `maxBytes` of `path` (0 for a smaller

@@ -1,158 +1,198 @@
-import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, readdirSync, readlinkSync } from 'node:fs';
+import { readFileSync, readlinkSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 
 import { CURRENT_ACTOR_SCHEMA, normalizeActorEmail, type CurrentActorDocument } from '../cli/current-actor.js';
 import { resolveVerifiedUserIdentity } from '../im/lark/identity-cache.js';
-import { collectSessionLineagePids } from './preview-port-owner.js';
-import { larkTransportEnabled, type DaemonSession } from './types.js';
+import {
+  collectProcfsSessionLineageStartTimes,
+  collectSessionLineagePids,
+} from './preview-port-owner.js';
+import type { DaemonSession } from './types.js';
+import { larkToolIdentityEnabled } from './lark-tool-binding.js';
+import { isWebhookCredentialTurn } from './workflow-event-turn.js';
+import type { CliExecutionMode } from './cli-execution-mode.js';
 import { parseScheduledTurnId } from './scheduled-turn-provenance.js';
+import {
+  darwinReadLiveProcessBsdInfo,
+  darwinReadProcessArgsAndEnv,
+  darwinReadProcessPath,
+  darwinReadProcessStartIdentity,
+} from '../utils/darwin-libproc.js';
 import {
   PROC_STAT_STARTTIME_INDEX,
   procStatFieldsAfterComm,
-  procStatStartTimeDigits,
 } from '../utils/proc-stat.js';
-import { isLoopbackPeer } from '../utils/loopback-peers.js';
+import {
+  PEER_SCAN_BUDGET_MS,
+  PEER_SCAN_SLICE_MS,
+  readProcStart,
+  resolveLoopbackPeerProcesses as resolveLoopbackPeerProcessesImpl,
+  supportsKernelProcessInspection,
+  usesDarwinLibproc,
+  type LoopbackPeerResolution,
+  type PeerScanTuning,
+  type ProcessIdentity,
+} from './loopback-peer-process.js';
 
-const TCP_ESTABLISHED_STATE = '01';
+export {
+  PEER_SCAN_BUDGET_MS,
+  PEER_SCAN_SLICE_MS,
+  type LoopbackPeerResolution,
+  type PeerScanTuning,
+  type ProcessIdentity,
+};
 
-export interface ProcessIdentity {
-  pid: number;
-  procStart: string;
-}
-
-export type LoopbackPeerResolution =
-  | { ok: true; peer: ProcessIdentity }
-  | { ok: false; reason: 'platform_unsupported' | 'not_loopback' | 'socket_unavailable' | 'peer_unresolved' };
-
-function readProcStart(pid: number, procRoot: string): string | undefined {
-  if (!Number.isSafeInteger(pid) || pid <= 1) return undefined;
-  try {
-    return procStatStartTimeDigits(readFileSync(join(procRoot, String(pid), 'stat'), 'utf8'));
-  } catch { /* use the hardened ps fallback below when procfs is unavailable */ }
-  if (procRoot !== '/proc') return undefined;
-  const ps = ['/usr/bin/ps', '/bin/ps'].find(existsSync);
-  if (!ps) return undefined;
-  try {
-    const started = execFileSync(ps, ['-o', 'lstart=', '-p', String(pid)], {
-      encoding: 'utf8', timeout: 2_000, stdio: ['ignore', 'pipe', 'ignore'],
-      env: { PATH: '/usr/bin:/bin', LANG: 'C' },
-    }).trim();
-    return started || undefined;
-  } catch {
-    return undefined;
-  }
-}
+const SNAPSHOT_MAX_ATTEMPTS = 5;
 
 export function snapshotProcessIdentities(
   cliPid: number,
   procRoot = '/proc',
 ): string[] | undefined {
-  if (procRoot === '/proc' && process.platform !== 'linux') return undefined;
-  const lineage = collectSessionLineagePids(procRoot, [cliPid]);
-  if (!lineage || lineage.size === 0) return undefined;
-  const identities: string[] = [];
-  for (const pid of lineage) {
-    const raw = readProcStart(pid, procRoot);
-    if (raw) identities.push(`${pid}:${raw}`);
+  if (!supportsKernelProcessInspection(procRoot)) return undefined;
+  if (!Number.isSafeInteger(cliPid) || cliPid <= 1) return undefined;
+  // Enumeration and birth reads are one all-or-nothing operation. Immediate
+  // rescans absorb genuine in-session races (e.g. a Darwin descendant exiting
+  // between parent enumeration and birth read, or chained reparenting) without
+  // accepting a partial tree.
+  const darwinMode = usesDarwinLibproc(procRoot);
+  for (let attempt = 0; attempt < SNAPSHOT_MAX_ATTEMPTS; attempt++) {
+    if (!darwinMode) {
+      // On procfs, ppid and starttime come from the same `/proc/<pid>/stat` read,
+      // eliminating the second-read race on short-lived descendants.
+      const startTimes = collectProcfsSessionLineageStartTimes(procRoot, [cliPid], { strict: true });
+      if (!startTimes || startTimes.size === 0 || !startTimes.has(cliPid)) continue;
+      return [...startTimes.entries()].map(([pid, raw]) => `${pid}:${raw}`).sort();
+    }
+    const lineage = collectSessionLineagePids(procRoot, [cliPid], { strict: true });
+    if (!lineage || lineage.size === 0) continue;
+    const identities: string[] = [];
+    let complete = true;
+    for (const pid of lineage) {
+      const raw = readProcStart(pid, procRoot);
+      if (!raw) { complete = false; break; }
+      identities.push(`${pid}:${raw}`);
+    }
+    if (complete && identities.length > 0) return identities.sort();
   }
-  return identities.length > 0 ? identities.sort() : undefined;
+  return undefined;
 }
 
-function peerSocketInodes(procRoot: string, clientPort: number, serverPort: number): Set<string> | undefined {
-  const out = new Set<string>();
-  let tableRead = false;
-  for (const relative of ['net/tcp', 'net/tcp6']) {
-    let text: string;
-    try {
-      text = readFileSync(join(procRoot, relative), 'utf8');
-      tableRead = true;
-    } catch {
-      continue;
-    }
-    for (const line of text.split('\n')) {
-      const fields = line.trim().split(/\s+/);
-      if (fields.length < 10 || fields[3] !== TCP_ESTABLISHED_STATE) continue;
-      const localPort = Number.parseInt(fields[1]?.split(':').at(-1) ?? '', 16);
-      const remotePort = Number.parseInt(fields[2]?.split(':').at(-1) ?? '', 16);
-      if (localPort !== clientPort || remotePort !== serverPort) continue;
-      if (/^\d+$/.test(fields[9])) out.add(fields[9]);
-    }
+/** Only admit processes proven to belong to an ordinary turn. Taking every
+ * live PID here would reclassify an earlier webhook's work as machine Git. */
+export function snapshotPreDispatchGitProcesses(
+  ds: DaemonSession, previous: ReadonlySet<string>, procRoot = '/proc',
+): ReadonlySet<string> {
+  const origin = ds.managedTurnOrigin;
+  const attestation = ds.localProcessAttestation;
+  if (!origin?.turnId || !origin.capability || !origin.preexistingProcessIdentities?.length
+    || isWebhookCredentialTurn(origin.turnId) || isWebhookCredentialTurn(origin.identityTurnId ?? origin.turnId)
+    || (procRoot === '/proc' && process.platform !== 'linux') || ds.session.status !== 'active'
+    || !ds.worker || ds.worker.killed || ds.worker.connected === false || !attestation
+    || attestation.workerGeneration !== ds.workerGeneration) return previous;
+  const roots = [
+    [attestation.cliPid, attestation.cliProcStart],
+    [attestation.enginePid, attestation.engineProcStart],
+  ] as const;
+  const trustedRootPids = new Set<number>();
+  for (const [pid, start] of roots) {
+    if (pid === undefined && start === undefined) continue;
+    if (pid === undefined || !start || readProcStart(pid, procRoot) !== start) return previous;
+    trustedRootPids.add(pid);
   }
-  return tableRead ? out : undefined;
+  if (!trustedRootPids.size) return previous;
+  const live = collectProcfsSessionLineageStartTimes(procRoot, [...trustedRootPids], { strict: true });
+  if (!live || !roots.every(([pid, start]) => pid === undefined || live.get(pid) === start)) return previous;
+  const preexistingProcessIdentities = new Set(origin.preexistingProcessIdentities);
+  const codexCli = (ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId) === 'codex';
+  const ordinary = new Set<string>();
+  for (const [pid, procStart] of live) {
+    if (trustedRootPids.has(pid)) continue;
+    const identity = `${pid}:${procStart}`;
+    if (previous.has(identity) || (peerBelongsToCurrentTurn({
+      peer: { pid, procStart }, trustedRootPids, procRoot, preexistingProcessIdentities, codexCli,
+    }) && readProcStart(pid, procRoot) === procStart)) ordinary.add(identity);
+  }
+  return ordinary;
 }
 
 /** Resolve the process that owns the client half of one live loopback TCP request. */
-export function resolveLoopbackPeerProcesses(input: {
-  remoteAddress?: string;
-  remotePort?: number;
-  localPort?: number;
-  procRoot?: string;
-}): LoopbackPeerResolution {
-  const procRoot = input.procRoot ?? '/proc';
-  // First ring: the peer address must be local (default loopback set, plus
-  // BOTMUX_LOOPBACK_PEERS for hosts whose kernel reports a same-machine peer
-  // as a LAN IP). This is NOT the trust boundary by itself: a remote peer can
-  // never produce a client-side row in THIS host's /proc/net/tcp, so the
-  // socket-inode → fd → process lineage resolution below still pins the peer
-  // to a local process. Relaxing the address ring only stops a local peer with
-  // a non-standard reported address from failing before that resolution.
-  if (!isLoopbackPeer(input.remoteAddress)) return { ok: false, reason: 'not_loopback' };
-  if (procRoot === '/proc' && process.platform !== 'linux') {
-    return { ok: false, reason: 'platform_unsupported' };
+export async function resolveLoopbackPeerProcesses(
+  input: Parameters<typeof resolveLoopbackPeerProcessesImpl>[0],
+): Promise<LoopbackPeerResolution> {
+  return resolveLoopbackPeerProcessesImpl(input);
+}
+
+function readProcessExePath(pid: number, procRoot: string): string | undefined {
+  if (usesDarwinLibproc(procRoot)) {
+    return darwinReadProcessPath(pid);
   }
-  if (!Number.isSafeInteger(input.remotePort) || !input.remotePort
-    || !Number.isSafeInteger(input.localPort) || !input.localPort) {
-    return { ok: false, reason: 'socket_unavailable' };
+  try {
+    return readlinkSync(join(procRoot, String(pid), 'exe'));
+  } catch {
+    return undefined;
   }
-  const inodes = peerSocketInodes(procRoot, input.remotePort, input.localPort);
-  if (!inodes || inodes.size !== 1) return { ok: false, reason: 'peer_unresolved' };
-  const inode = [...inodes][0];
-  const needle = `socket:[${inode}]`;
-  let entries: string[];
-  try { entries = readdirSync(procRoot); } catch { return { ok: false, reason: 'peer_unresolved' }; }
-  const peers: ProcessIdentity[] = [];
-  for (const entry of entries) {
-    if (!/^\d+$/.test(entry)) continue;
-    const pid = Number(entry);
-    let fds: string[];
-    try { fds = readdirSync(join(procRoot, entry, 'fd')); } catch { continue; }
-    let ownsSocket = false;
-    for (const fd of fds) {
-      try {
-        if (readlinkSync(join(procRoot, entry, 'fd', fd)) === needle) {
-          ownsSocket = true;
-          break;
-        }
-      } catch { /* process/fd raced away */ }
+}
+
+function readProcessArgv(pid: number, procRoot: string, strictTrailingNull: boolean): string[] | undefined {
+  if (usesDarwinLibproc(procRoot)) {
+    return darwinReadProcessArgsAndEnv(pid)?.argv;
+  }
+  try {
+    const cmdline = readFileSync(join(procRoot, String(pid), 'cmdline'), 'utf8');
+    if (strictTrailingNull) {
+      return cmdline.endsWith('\0') ? cmdline.slice(0, -1).split('\0') : [];
     }
-    if (!ownsSocket) continue;
-    const procStart = readProcStart(pid, procRoot);
-    if (procStart) peers.push({ pid, procStart });
+    return cmdline.split('\0');
+  } catch {
+    return undefined;
   }
-  return peers.length === 1
-    ? { ok: true, peer: peers[0] }
-    : { ok: false, reason: 'peer_unresolved' };
 }
 
 /** Codex keeps its native tool dispatcher alive across turns. It is part of
  * the attested engine, not an old user command. Never recognize it from argv
  * alone: require a direct attested Codex parent and the release sibling exe. */
 function isNativeCodexToolHost(
-  pid: number, parent: number, procRoot: string, trustedRootPids: ReadonlySet<number>,
+  pid: number, parent: number, procRoot: string, trustedRootPids: ReadonlySet<number>, codexCli: boolean,
 ): boolean {
-  if (!trustedRootPids.has(parent)) return false;
-  try {
-    const parentExe = readlinkSync(join(procRoot, String(parent), 'exe'));
-    const hostExe = readlinkSync(join(procRoot, String(pid), 'exe'));
-    const cmdline = readFileSync(join(procRoot, String(pid), 'cmdline'), 'utf8');
-    const argv = cmdline.endsWith('\0') ? cmdline.slice(0, -1).split('\0') : [];
-    return basename(parentExe) === 'codex'
-      && hostExe === join(dirname(parentExe), 'codex-code-mode-host')
-      && argv.length === 1 && argv[0].length > 0;
-  } catch {
-    return false;
+  if (!trustedRootPids.has(parent) && !(codexCli && isNativeCodexProcess(parent, procRoot, trustedRootPids))) return false;
+  const parentExe = readProcessExePath(parent, procRoot);
+  const hostExe = readProcessExePath(pid, procRoot);
+  const argv = readProcessArgv(pid, procRoot, true);
+  if (!parentExe || !hostExe || !argv) return false;
+  return basename(parentExe) === 'codex'
+    && hostExe === join(dirname(parentExe), 'codex-code-mode-host')
+    && argv.length === 1 && argv[0].length > 0;
+}
+
+/** In a Codex session whose CLI root is a launcher above the native Codex
+ * binary, the binary is a pre-existing child of the trusted root and a new tool
+ * descends from it. Only a Codex session's root can have that child: under any
+ * other CLI a direct child named `codex` is an old tool. A root that is itself
+ * the native binary never vouches for a nested codex. The App-mode
+ * `codex app-server` engine is excluded: it must be attested by signed state
+ * before its tools count. */
+function isNativeCodexProcess(
+  pid: number, procRoot: string, trustedRootPids: ReadonlySet<number>,
+): boolean {
+  let parent: number | undefined;
+  if (usesDarwinLibproc(procRoot)) {
+    parent = darwinReadLiveProcessBsdInfo(pid)?.ppid;
+  } else {
+    try {
+      const fields = procStatFieldsAfterComm(readFileSync(join(procRoot, String(pid), 'stat'), 'utf8'));
+      parent = fields ? Number(fields[1]) : undefined;
+    } catch {
+      return false;
+    }
   }
+  if (parent === undefined || !trustedRootPids.has(parent)) return false;
+  const argv = readProcessArgv(pid, procRoot, false);
+  const parentExe = readProcessExePath(parent, procRoot);
+  const selfExe = readProcessExePath(pid, procRoot);
+  return !!argv && argv.length > 0
+    && argv[1] !== 'app-server'
+    && !!parentExe && basename(parentExe) !== 'codex'
+    && !!selfExe && basename(selfExe) === 'codex';
 }
 
 function peerBelongsToCurrentTurn(input: {
@@ -160,30 +200,69 @@ function peerBelongsToCurrentTurn(input: {
   trustedRootPids: ReadonlySet<number>;
   procRoot: string;
   preexistingProcessIdentities: ReadonlySet<string>;
+  /** When present, prove an older non-native ancestor instead of the live turn. */
+  preDispatchGitProcesses?: ReadonlySet<string>;
+  /** The session runs the Codex CLI. */
+  codexCli: boolean;
+  onRefusal?: (reason: string) => void;
 }): boolean {
-  if (input.procRoot === '/proc' && process.platform !== 'linux') return false;
+  const stop = (reason: string) => { input.onRefusal?.(`lineage walk stopped: ${reason}`); return false; };
+  if (!supportsKernelProcessInspection(input.procRoot)) return stop('platform unsupported');
+  const darwinMode = usesDarwinLibproc(input.procRoot);
   let pid = input.peer.pid;
+  let hasPriorGitAncestor = false;
   for (let depth = 0; depth < 32 && pid > 1; depth++) {
-    if (input.trustedRootPids.has(pid)) return true;
-    try {
-      const fields = procStatFieldsAfterComm(readFileSync(join(input.procRoot, String(pid), 'stat'), 'utf8'));
-      if (!fields) return false;
-      const parent = Number(fields[1]);
-      const started = fields[PROC_STAT_STARTTIME_INDEX];
-      if (!Number.isSafeInteger(parent) || !/^\d+$/.test(started ?? '')) return false;
-      if (input.preexistingProcessIdentities.has(`${pid}:${started}`)) {
-        // Only traverse the native dispatcher as an ancestor of a new tool.
-        // It cannot itself claim this turn, nor can old tool descendants.
-        if (pid === input.peer.pid
-          || !isNativeCodexToolHost(pid, parent, input.procRoot, input.trustedRootPids)
-          || readProcStart(pid, input.procRoot) !== started) return false;
+    if (input.trustedRootPids.has(pid)) return input.preDispatchGitProcesses ? hasPriorGitAncestor : true;
+    let parent: number;
+    let started: string | undefined;
+    let comm: () => string;
+    if (darwinMode) {
+      const bsd = darwinReadLiveProcessBsdInfo(pid);
+      if (!bsd) return stop(`pid ${pid} is unreadable`);
+      comm = () => JSON.stringify(bsd.comm);
+      parent = bsd.ppid;
+      started = darwinReadProcessStartIdentity(pid);
+      if (!Number.isSafeInteger(parent) || parent < 0 || !started) {
+        return stop(`pid ${pid} comm ${comm()} has an invalid parent or start time`);
       }
-      pid = parent;
-    } catch {
-      return false;
+    } else {
+      try {
+        const stat = readFileSync(join(input.procRoot, String(pid), 'stat'), 'utf8');
+        comm = () => JSON.stringify(stat.slice(stat.indexOf('(') + 1, stat.lastIndexOf(')')));
+        const fields = procStatFieldsAfterComm(stat);
+        if (!fields) return stop(`pid ${pid} has an unparseable stat`);
+        parent = Number(fields[1]);
+        started = fields[PROC_STAT_STARTTIME_INDEX];
+        if (!Number.isSafeInteger(parent) || !/^\d+$/.test(started ?? '')) {
+          return stop(`pid ${pid} comm ${comm()} has an invalid parent or start time`);
+        }
+      } catch {
+        return stop(`pid ${pid} is unreadable`);
+      }
     }
+    const processIdentity = `${pid}:${started}`;
+    const existedBeforeDispatch = input.preDispatchGitProcesses?.has(processIdentity);
+    if (input.preexistingProcessIdentities.has(processIdentity) || existedBeforeDispatch) {
+      const nativeHost = isNativeCodexToolHost(pid, parent, input.procRoot, input.trustedRootPids, input.codexCli)
+        || (input.codexCli && isNativeCodexProcess(pid, input.procRoot, input.trustedRootPids));
+      if (input.preDispatchGitProcesses) {
+        // A persistent CLI dispatcher belongs to every turn. Only an older
+        // task below it can establish that this Git call predates dispatch.
+        if (!nativeHost && existedBeforeDispatch) hasPriorGitAncestor = true;
+      } else {
+        // Only traverse the native dispatcher or the native Codex binary as an
+        // ancestor of a new tool. Neither can itself claim this turn, nor can
+        // old tool descendants.
+        if (pid === input.peer.pid) return stop(`pid ${pid} comm ${comm()} is the peer itself and was pre-existing`);
+        if (!nativeHost) {
+          return stop(`pid ${pid} comm ${comm()} was pre-existing and is not ${input.codexCli ? 'a native Codex process under a trusted root' : 'the native Codex tool host (the session does not run the Codex CLI)'}`);
+        }
+      }
+      if (readProcStart(pid, input.procRoot) !== started) return stop(`pid ${pid} comm ${comm()} changed start time`);
+    }
+    pid = parent;
   }
-  return false;
+  return stop(`no trusted root reached, ended at pid ${pid}`);
 }
 
 export type CurrentActorDaemonResult =
@@ -217,6 +296,13 @@ export interface CurrentTurnPeerAttestationInput {
   findSession: (sessionId: string) => DaemonSession | undefined;
   procRoot?: string;
   expectedScheduledTurnId?: string;
+  /** Receives the check that refused the proof; for operator logs only. */
+  onRefusal?: (reason: string) => void;
+  /** Current-actor only: let the daemon's live ownerless-child tool actor
+   * satisfy the human caller requirement without promoting workflow authority. */
+  allowScheduledToolActor?: boolean;
+  /** 仅 Actor 查询提供当前模式解析；只有 native 才可读取控制人，工具凭据证明保持独立。 */
+  scheduledControlActorMode?: (ds: DaemonSession) => CliExecutionMode;
 }
 
 /**
@@ -228,6 +314,7 @@ export interface CurrentTurnPeerAttestationInput {
  */
 export function attestCurrentExecutionLoopbackPeer(
   input: CurrentTurnPeerAttestationInput,
+  preDispatchGitProcesses?: ReadonlySet<string>,
 ): CurrentExecutionPeerAttestation | null {
   const procRoot = input.procRoot ?? '/proc';
   const ds = input.findSession(input.sessionId);
@@ -247,29 +334,57 @@ export function attestCurrentExecutionLoopbackPeer(
   const scheduledCaller = input.expectedScheduledTurnId
     ? ds?.scheduledTurnCallers?.get(input.expectedScheduledTurnId)
     : undefined;
-  if (!ds || ds.session.status !== 'active'
-    || !larkTransportEnabled({ chatId: ds.chatId, apiOnly: ds.initConfig?.apiOnly })
-    || !turnId || generation === undefined
-    || !workerPid || !workerProcStart || ds.worker?.killed === true
-    || attestation?.workerGeneration !== generation
-    || ((cliPid === undefined) !== (cliProcStart === undefined))
+  const scheduledToolActor = input.allowScheduledToolActor && turnId
+    ? ds?.scheduledToolActors?.get(turnId)
+    : undefined;
+  const expectedScheduledToolActor = input.allowScheduledToolActor && input.expectedScheduledTurnId
+    ? ds?.scheduledToolActors?.get(input.expectedScheduledTurnId)
+    : undefined;
+  const scheduledControlActorMode = (() => {
+    try { return ds ? input.scheduledControlActorMode?.(ds) : undefined; }
+    catch { return undefined; }
+  })();
+  const scheduledControlActor = scheduledControlActorMode === 'native' && turnId
+    ? ds?.scheduledControlActors?.get(turnId) : undefined;
+  const expectedScheduledControlActor = scheduledControlActorMode === 'native' && input.expectedScheduledTurnId
+    ? ds?.scheduledControlActors?.get(input.expectedScheduledTurnId) : undefined;
+  const attestedCallerOpenId = callerOpenId ?? scheduledToolActor?.openId ?? scheduledControlActor?.openId;
+  const expectedScheduledCallerOpenId = scheduledCaller?.requestUserOpenId
+    ?? expectedScheduledToolActor?.openId ?? expectedScheduledControlActor?.openId;
+  const refuse = (reason: string): null => { input.onRefusal?.(reason); return null; };
+  if (!ds) return refuse('no session');
+  if (preDispatchGitProcesses && (ds.session.sessionId !== input.sessionId || ds.worker?.connected === false)) {
+    return refuse('session or worker changed');
+  }
+  if (ds.session.status !== 'active') return refuse('session not active');
+  if (!larkToolIdentityEnabled({ chatId: ds.chatId, apiOnly: ds.initConfig?.apiOnly, headless: ds.session.headless })) return refuse('lark tool identity disabled');
+  if (!turnId || generation === undefined) return refuse('no live turn');
+  if (!workerPid || !workerProcStart || ds.worker?.killed === true) return refuse('worker not live');
+  if (attestation?.workerGeneration !== generation) {
+    return refuse(`attestation generation mismatch (attested ${attestation?.workerGeneration}, live ${generation})`);
+  }
+  if (((cliPid === undefined) !== (cliProcStart === undefined))
     || ((enginePid === undefined) !== (engineProcStart === undefined))
-    || (cliPid === undefined && enginePid === undefined)
-    || !processIdentities || processIdentities.length === 0
-    || !capability
-    || (dispatchAttempt !== undefined && (!Number.isSafeInteger(dispatchAttempt) || dispatchAttempt <= 0))
-    || (cliPid !== undefined
-      && readProcStart(cliPid, procRoot) !== cliProcStart)
-    || (enginePid !== undefined
-      && readProcStart(enginePid, procRoot) !== engineProcStart)) {
-    return null;
+    || (cliPid === undefined && enginePid === undefined)) {
+    return refuse('no complete cli or engine attestation');
+  }
+  if (!processIdentities || processIdentities.length === 0) return refuse('no turn snapshot');
+  if (!capability) return refuse('no capability');
+  if (dispatchAttempt !== undefined && (!Number.isSafeInteger(dispatchAttempt) || dispatchAttempt <= 0)) {
+    return refuse('invalid dispatch attempt');
+  }
+  if (cliPid !== undefined && readProcStart(cliPid, procRoot) !== cliProcStart) {
+    return refuse(`cli pid ${cliPid} start mismatch`);
+  }
+  if (enginePid !== undefined && readProcStart(enginePid, procRoot) !== engineProcStart) {
+    return refuse(`engine pid ${enginePid} start mismatch`);
   }
   if (input.expectedScheduledTurnId
     && (!parseScheduledTurnId(input.expectedScheduledTurnId)
       || turnId !== input.expectedScheduledTurnId
-      || !scheduledCaller
-      || scheduledCaller.requestUserOpenId !== callerOpenId)) {
-    return null;
+      || !expectedScheduledCallerOpenId
+      || expectedScheduledCallerOpenId !== attestedCallerOpenId)) {
+    return refuse('scheduled caller mismatch');
   }
   const preexistingProcessIdentities = new Set(processIdentities);
   // The worker reports both roots over its private IPC channel. Binding each
@@ -281,15 +396,20 @@ export function attestCurrentExecutionLoopbackPeer(
     ...(cliPid !== undefined ? [cliPid] : []),
     ...(enginePid !== undefined ? [enginePid] : []),
   ]);
+  const roots = `trusted roots ${[...trustedRootPids].join(',')}`;
   if (!peerBelongsToCurrentTurn({
-      peer: input.peer, trustedRootPids, procRoot,
-      preexistingProcessIdentities,
-    })
-    || readProcStart(input.peer.pid, procRoot) !== input.peer.procStart) {
+    peer: input.peer, trustedRootPids, procRoot,
+    preexistingProcessIdentities, preDispatchGitProcesses,
+    codexCli: (ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId) === 'codex',
+    onRefusal: reason => input.onRefusal?.(`${reason}; ${roots}`),
+  })) {
     return null;
   }
+  if (readProcStart(input.peer.pid, procRoot) !== input.peer.procStart) {
+    return refuse(`peer pid ${input.peer.pid} start mismatch; ${roots}`);
+  }
   return {
-    ds, turnId, generation, callerOpenId, capability,
+    ds, turnId, generation, callerOpenId: attestedCallerOpenId, capability,
     ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
     workerPid, workerProcStart, cliPid, cliProcStart, enginePid, engineProcStart,
     ...(input.expectedScheduledTurnId
@@ -299,8 +419,18 @@ export function attestCurrentExecutionLoopbackPeer(
   };
 }
 
-/** Human identity remains a separate requirement for actor callers.
- * Machine-triggered executions can prove their lineage without it. */
+/** A separate proof used only to retain ordinary Git for pre-existing tasks. */
+export function attestPreDispatchGitPeer(
+  input: CurrentTurnPeerAttestationInput,
+  preDispatchGitProcesses: ReadonlySet<string>,
+): boolean {
+  return attestCurrentExecutionLoopbackPeer(input, preDispatchGitProcesses) !== null;
+}
+
+/** Human identity remains a separate requirement for actor callers. An
+ * ownerless schedule child may satisfy it only through its exact-turn,
+ * daemon-owned tool-actor entry; that entry is not workflow authority.
+ * Machine-triggered executions can otherwise prove lineage without a human. */
 export function attestCurrentTurnLoopbackPeer(
   input: CurrentTurnPeerAttestationInput,
 ): CurrentTurnPeerAttestation | null {
@@ -338,11 +468,16 @@ export async function resolveDaemonCurrentActor(input: {
   resolveIdentity?: typeof resolveVerifiedUserIdentity;
   procRoot?: string;
   expectedScheduledTurnId?: string;
+  scheduledControlActorMode?: CurrentTurnPeerAttestationInput['scheduledControlActorMode'];
 }): Promise<CurrentActorDaemonResult> {
   const procRoot = input.procRoot ?? '/proc';
   const attestInput = {
     sessionId: input.sessionId, peer: input.peer,
     findSession: input.findSession, procRoot,
+    allowScheduledToolActor: true,
+    ...(input.scheduledControlActorMode
+      ? { scheduledControlActorMode: input.scheduledControlActorMode }
+      : {}),
     ...(input.expectedScheduledTurnId
       ? { expectedScheduledTurnId: input.expectedScheduledTurnId }
       : {}),

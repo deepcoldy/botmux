@@ -2,6 +2,7 @@ import type { Session } from '../types.js';
 import { replyMessage, sendUserMessage } from '../im/lark/client.js';
 import { readRoleReplyPrivately, readRolePrivateReplyNotice } from './role-resolver.js';
 import { pickTurnReplyTarget } from './reply-target.js';
+import { classifyStreamingCardPostError } from './streaming-card-post-slot.js';
 import { logger } from '../utils/logger.js';
 
 // Reuse the group session and its existing per-turn sender record.
@@ -27,10 +28,15 @@ export async function sendPrivateReply(
   if (!sender?.startsWith('ou_') || senderIsBot) return undefined;
   let messageId: string;
   try {
-    await options?.beforeWrite?.();
-    messageId = await sendUserMessage(s.larkAppId!, sender, content, msgType, uuid);
+    const args = [s.larkAppId!, sender, content, msgType, uuid] as const;
+    messageId = options?.beforeWrite
+      ? await sendUserMessage(...args, undefined, { beforeWrite: options.beforeWrite })
+      : await sendUserMessage(...args);
   } catch (err) {
-    if (options?.failClosed) throw err;
+    // When the caller passed an explicit idempotency UUID and DM delivery ended
+    // in a commit-unknown error (e.g. HTTP 500 code=2200 or timeout), never fall
+    // open to the public group — the DM may already have landed under that UUID.
+    if (options?.failClosed || (uuid && classifyStreamingCardPostError(err).mayHaveCommitted)) throw err;
     logger.warn(`[private-reply] delivery failed for turn ${turnId}; using group reply: ${String(err)}`);
     return undefined;
   }
@@ -39,7 +45,8 @@ export async function sendPrivateReply(
     try {
       // A notice failure must not retry or publicly resend an already delivered answer.
       await replyMessage(s.larkAppId!, s.rootMessageId, notice, 'text', true,
-        undefined, undefined, { suppressHook: true });
+        undefined, undefined, { suppressHook: true,
+          ...(options?.beforeWrite ? { beforeWrite: options.beforeWrite } : {}) });
     } catch (err) {
       logger.warn(`[private-reply] notice failed after delivery ${messageId}: ${String(err)}`);
     }

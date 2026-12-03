@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { deliverAuthLink } from '../src/core/auth-link-delivery.js';
+import { deliverAuthLink, directOrEphemeral } from '../src/core/auth-link-delivery.js';
 import { t } from '../src/i18n/index.js';
 
 const LINK = 'https://accounts.example/device/verify?user_code=ABCD';
@@ -51,10 +51,63 @@ describe('deliverAuthLink', () => {
     expect(inPlace).toEqual([t('auth_link.sent_privately', undefined, 'zh')]);
   });
 
+  it('group, DM fails: the link goes in a card only the initiator can see; the group only hears that', async () => {
+    const h = harness(async () => { throw new Error('230013'); });
+    const cards: Array<[string, string]> = [];
+    expect(await deliverAuthLink({
+      privateChat: false, openId: 'ou_a', text: LINK, ...h, locale: 'zh', privateCommand: '/login meego',
+      sendEphemeral: async (openId, card) => { cards.push([openId, card]); },
+    })).toBe('ephemeral');
+    expect(cards).toHaveLength(1);
+    expect(cards[0][0]).toBe('ou_a');
+    expect(JSON.parse(cards[0][1]).elements[0].content).toBe(LINK);
+    expect(h.inPlace).toEqual([t('auth_link.sent_ephemeral', undefined, 'zh')]);
+  });
+
+  it('group, DM and the private card both fail: a way to get it, never the link', async () => {
+    const h = harness(async () => { throw new Error('230013'); });
+    expect(await deliverAuthLink({
+      privateChat: false, openId: 'ou_a', text: LINK, ...h, locale: 'zh', privateCommand: '/login meego',
+      sendEphemeral: async () => { throw new Error('18053'); },
+    })).toBe('dm_failed');
+    expect(h.inPlace).toEqual([t('auth_link.dm_failed', { command: '/login meego' }, 'zh')]);
+    expect(h.inPlace.join('')).not.toContain(LINK);
+  });
+
+  it('the private card is only a fallback: not used when the DM works or in a 1:1 chat', async () => {
+    const sendEphemeral = vi.fn(async () => undefined);
+    await deliverAuthLink({ privateChat: false, openId: 'ou_a', text: LINK, ...harness(), sendEphemeral });
+    await deliverAuthLink({ privateChat: true, openId: 'ou_a', text: LINK, ...harness(), sendEphemeral });
+    await deliverAuthLink({ privateChat: false, openId: undefined, text: LINK, ...harness(), sendEphemeral });
+    expect(sendEphemeral).not.toHaveBeenCalled();
+  });
+
   it('group without a usable initiator: no DM to anyone, no link in the group', async () => {
     const h = harness();
     expect(await deliverAuthLink({ privateChat: false, openId: undefined, text: LINK, ...h, locale: 'zh' })).toBe('dm_failed');
     expect(h.sendDirect).not.toHaveBeenCalled();
     expect(h.inPlace.join('')).not.toContain(LINK);
+  });
+});
+
+describe('directOrEphemeral', () => {
+  it('sends a direct message when it can be delivered', async () => {
+    const direct = vi.fn(async () => 'om_dm');
+    const card = vi.fn(async () => 'om_card');
+    await directOrEphemeral(direct, card)('ou_a', LINK);
+    expect(direct).toHaveBeenCalledWith('ou_a', LINK);
+    expect(card).not.toHaveBeenCalled();
+  });
+
+  it('falls back to a card only that person sees when the direct message fails', async () => {
+    const card = vi.fn(async () => 'om_card');
+    await directOrEphemeral(async () => { throw new Error('230013'); }, card)('ou_a', LINK);
+    expect(card).toHaveBeenCalledWith('ou_a', expect.stringContaining(LINK));
+  });
+
+  it('throws when neither can be sent, or no card is possible', async () => {
+    const down = async () => { throw new Error('down'); };
+    await expect(directOrEphemeral(down, down)('ou_a', LINK)).rejects.toThrow('down');
+    await expect(directOrEphemeral(down)('ou_a', LINK)).rejects.toThrow('down');
   });
 });

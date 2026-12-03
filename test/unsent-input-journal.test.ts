@@ -1,13 +1,16 @@
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import {
   UNSENT_INPUT_MAX_AGE_MS,
+  appendUnsentInputs,
   isUnsentInputReplayable,
   saveUnsentInputs,
   settleTakenUnsentInputs,
   takeUnsentInputs,
+  removeTakenUnsentInputs,
 } from '../src/services/unsent-input-journal.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'unsent-input-'));
@@ -51,6 +54,31 @@ describe('unsent input journal', () => {
     });
   });
 
+  it('appending keeps what an earlier worker saved, first', () => {
+    const path = join(dir, 'f.unsent.json');
+    expect(appendUnsentInputs(path, [{ content: 'durable', dispatchAttempt: 1 }], 0)).toBe(0);
+    expect(existsSync(path)).toBe(false);
+    saveUnsentInputs(path, [{ content: 'first', turnId: 'om_1' }], 1_000);
+    expect(appendUnsentInputs(path, [], 2_000)).toBe(0);
+    expect(appendUnsentInputs(path, [{ content: 'second', turnId: 'om_2' }], 3_000)).toBe(1);
+    expect(takeUnsentInputs(path, { nowMs: 4_000 })).toEqual({
+      inputs: [{ content: 'first', turnId: 'om_1' }, { content: 'second', turnId: 'om_2' }], expired: [], unconfirmed: [],
+    });
+  });
+
+  it('each input ages from its own save: one appended behind a day-old input is still delivered, and only it is held as taken', () => {
+    const path = join(dir, 'g.unsent.json');
+    saveUnsentInputs(path, [{ content: 'old', turnId: 'om_old' }], 0);
+    appendUnsentInputs(path, [{ content: 'recent', turnId: 'om_recent' }], UNSENT_INPUT_MAX_AGE_MS + 1_000);
+    expect(takeUnsentInputs(path, { nowMs: UNSENT_INPUT_MAX_AGE_MS + 2_000 })).toEqual({
+      inputs: [{ content: 'recent', turnId: 'om_recent' }], expired: [{ content: 'old', turnId: 'om_old' }], unconfirmed: [],
+    });
+    // (taker died before writing it)
+    expect(takeUnsentInputs(path, { nowMs: UNSENT_INPUT_MAX_AGE_MS + 3_000 })).toEqual({
+      inputs: [], expired: [], unconfirmed: [{ content: 'recent', turnId: 'om_recent' }],
+    });
+  });
+
   it('nothing to save removes an older file; a damaged file yields nothing', () => {
     const path = join(dir, 'c.unsent.json');
     saveUnsentInputs(path, [{ content: 'x' }], 0);
@@ -68,4 +96,45 @@ describe('unsent input journal', () => {
     expect(statSync(path).mode & 0o777).toBe(0o600);
     expect(isUnsentInputReplayable({ content: '' })).toBe(false);
   });
+});
+
+it('refreshes an existing legacy scheduledRun with host trigger and recovery evidence on restore', () => {
+  const path = join(dir, 'legacy-provenance.unsent.json');
+  const taskId = 'a1b2c3d4';
+  const turnId = 'schedule:a1b2c3d4:12345678-1234-1234-1234-123456789abc';
+  const originalTurn = 'schedule:a1b2c3d4:aaaaaaaa-1234-1234-1234-123456789abc';
+  saveUnsentInputs(path, [{ turnId, content: 'recovery envelope', queueAfterActiveTurn: true,
+    scheduledRun: { taskId, runId: 'run-1', turnId, trigger: 'scheduler' } }]);
+  const scope = { sessionId: 's', restoredUnsentInputs: new Set(),
+    unsentInputJournalPath: () => path, takeUnsentInputs, removeTakenUnsentInputs,
+    settleTakenUnsentInputs, log: () => {}, send: () => {}, t: (x: string) => x };
+  const restored = loadWorkerFunction<any>('takeUnsentInputsFromPredecessor', scope)({
+    cliId: 'codex', scheduledRuns: { [turnId]: { taskId, runId: 'run-1', turnId,
+      trigger: 'dashboard', recoveryOfTurnId: originalTurn } },
+  });
+  expect(restored).toHaveLength(1);
+  expect(restored[0].scheduledRun).toMatchObject({ trigger: 'dashboard', recoveryOfTurnId: originalTurn });
+});
+
+it('compacts 341 legacy scheduled inputs at worker restore and never resurrects discarded inputs after another restart', () => {
+  const path = join(dir, 'restore341.unsent.json');
+  const taskId = 'a1b2c3d4';
+  const inputs = Array.from({ length: 341 }, (_, n) => ({
+    turnId: `schedule:${taskId}:${n.toString(16).padStart(8, '0')}-1234-1234-1234-123456789abc`,
+    content: `complete input envelope ${n}`, queueAfterActiveTurn: true as const,
+  }));
+  saveUnsentInputs(path, inputs);
+  const sent: any[] = [];
+  const pendingMessages: any[] = [];
+  const scope = { sessionId: 's', pendingMessages, restoredUnsentInputs: new Set(),
+    unsentInputJournalPath: () => path, takeUnsentInputs, removeTakenUnsentInputs,
+    settleTakenUnsentInputs, log: () => {}, send: (msg: any) => sent.push(msg), t: (x: string) => x,
+  };
+  const restored = loadWorkerFunction<any>('takeUnsentInputsFromPredecessor', scope)({ cliId: 'codex' });
+  expect(restored).toEqual([inputs[340]]);
+  expect(scope.restoredUnsentInputs.size).toBe(1);
+  expect(sent.filter(x => x.type === 'turn_input_rejected')).toHaveLength(340);
+  const afterCrash = takeUnsentInputs(path);
+  expect(afterCrash).toEqual({ inputs: [], expired: [], unconfirmed: [inputs[340]] });
+  expect(takeUnsentInputs(path)).toEqual({ inputs: [], expired: [], unconfirmed: [] });
 });

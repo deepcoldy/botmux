@@ -1,20 +1,33 @@
 import type { CodexCleanupRelease } from './codex-cleanup-release.js';
 import { isAbsolute } from 'node:path';
 import type { Session } from '../types.js';
+import { getBot } from '../bot-registry.js';
+import { readGlobalConfig } from '../global-config.js';
 import { applySessionOwnerEnv } from '../utils/child-env.js';
 import { setCodexAppThreadArchived } from './codex-app-threads.js';
+
+export function codexCleanupArchiveEnabled(larkAppId: string | undefined): boolean {
+  if (larkAppId) {
+    try {
+      const override = getBot(larkAppId).config.archiveCodex;
+      if (typeof override === 'boolean') return override;
+    } catch { /* Unregistered historical rows retain the global policy. */ }
+  }
+  return readGlobalConfig().sessionCleanup?.archiveCodex === true;
+}
 
 export function ownedLocalCodex(session: Session): boolean {
   return (session.cliId === 'codex' || session.cliId === 'codex-app')
     && !session.adoptedFrom && !session.existingAppServerEndpoint
     && session.creationSource !== 'external' && !session.wrapperCli
     && session.sandbox !== 'scratch'
-    && (session.backendType === undefined || session.backendType === 'pty' || session.backendType === 'tmux');
+    && (session.backendType === undefined || session.backendType === 'pty' || session.backendType === 'tmux'
+      || session.backendType === 'hc');
 }
 
 export function codexCleanupEligible(session: Session): boolean {
   const target = session.codexCleanupTarget;
-  // The worker publishes targets only from verified local PTY/tmux launches.
+  // The worker publishes targets only from verified local PTY/tmux/hc launches.
   // Historical rows may omit backendType even after that worker proof arrives.
   return ownedLocalCodex(session) && !!target && target.threadId === session.cliSessionId
     && isAbsolute(target.codexHome) && isAbsolute(target.codexBin);

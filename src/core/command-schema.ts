@@ -81,6 +81,7 @@ export const COMMANDS: readonly CommandSpec[] = [
   { name: '/restart', sessionPolicy: 'default', help: ['help.restart'] },
   { name: '/status', sessionPolicy: 'default', help: ['help.status'] },
   { name: '/models', sessionPolicy: 'sessionless', help: ['help.models'] },
+  { name: '/modelpin', sessionPolicy: 'existingOnly', help: ['help.modelpin'] },
   { name: '/retry', sessionPolicy: 'default', help: ['help.retry'] },
   {
     name: '/rewind', sessionPolicy: 'existingOnly', help: ['help.rewind'],
@@ -149,6 +150,7 @@ export const COMMANDS: readonly CommandSpec[] = [
     name: '/context-sharing', sessionPolicy: 'sessionless', help: ['help.context_sharing'],
     notes: '群级后台上下文开关；严格 owner/allowedUsers 闸，不创建或唤醒会话',
   },
+  // 多行只在这条 /g 会带任务开工时才接受（入口经 SlashRouteInput.multilineCommands 按条放行）。
   { name: '/group', aliases: ['/g'], sessionPolicy: 'sessionless', help: ['help.group'] },
   { name: '/relay', sessionPolicy: 'default', help: ['help.relay', 'help.relay_create'] },
   { name: '/quote', sessionPolicy: 'existingOnly', help: ['help.quote'] },
@@ -204,7 +206,7 @@ export const COMMANDS: readonly CommandSpec[] = [
     notes: '恰好 1 个 token（清理任务 ID）；主干 #956 引入，rebase 时与 oracle 同步登记',
   },
   { name: '/cli', sessionPolicy: 'default', help: [], notes: '恰好 1 个 token；`/help` 不展示' },
-  { name: '/effort', cliId: ['codex-app', 'codex'], sessionPolicy: 'existingOnly', multiline: true, literalBody: true, help: ['cmd.effort.usage'] },
+  { name: '/effort', cliId: ['codex-app', 'codex', 'atomcode'], sessionPolicy: 'existingOnly', multiline: true, literalBody: true, help: ['cmd.effort.usage'] },
   {
     name: '/resume', claimWithoutSessionOnly: true, permission: 'talk', sessionPolicy: 'sessionless', help: ['help.resume'],
     notes: '无会话时恢复本话题/本群已关闭的会话（不带参数 = 最近一个）；有会话时透传给 CLI 自带的 /resume。'
@@ -235,7 +237,7 @@ export function commandSpec(cmd: string): CommandSpec | undefined {
  * declaring one would never receive it.
  */
 const PRE_ROUTING_COMMANDS: ReadonlySet<string> = new Set([
-  '/grant', '/revoke', '/introduce', '/summary', '/tabs', '/tab', '/mention-mode',
+  '/grant', '/revoke', '/introduce', '/summary', '/tabs', '/tab', '/mention-mode', '/secretary', '/assistant',
   '/substitute', '/reply-mode', '/workflow', '/template', '/invite',
 ]);
 

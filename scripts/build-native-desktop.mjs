@@ -1,0 +1,445 @@
+#!/usr/bin/env bun
+// Build the native (Swift + WKWebView) Botmux.app for Apple Silicon (arm64) or Intel (x64).
+//
+//   bun scripts/build-native-desktop.mjs \
+//     [--arch arm64|x64] [--binary <path>] [--skip-binary] \
+//     [--out-dir <dir>] [--keychain <path>] \
+//     [--dmg] [--zip] [--pack-existing] [--install] [--no-open]
+//
+// PREREQ: `bun run build` (unless `--binary` points at a prebuilt CLI binary or `--pack-existing` is set).
+//
+// The app is a ~1 MB Swift shell around the compiled botmux binary
+// (Contents/Resources/bin/botmux, the seed for ~/.botmux/app-runtime/botmux).
+// No Electron, no bundled Node, no node_modules: the binary already embeds its
+// runtime and natives. The window shows the web dashboard itself.
+//
+// Signing: ad-hoc by default (local install). Set BOTMUX_MAC_SIGN_IDENTITY to a
+// Developer ID identity to sign with the hardened runtime for distribution.
+// Contents/Resources/bin/botmux is always signed with `--identifier com.botmux.cli`
+// (matching scripts/sign-macos-cli-binaries.sh) so TCC grants survive runtime self-updates.
+import { spawnSync } from 'node:child_process';
+import {
+  chmodSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync,
+  rmSync, statSync, symlinkSync, writeFileSync,
+} from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export const MINIMUM_MACOS_VERSION = '13.0';
+export const DEFAULT_CLI_CODESIGN_IDENTIFIER = 'com.botmux.cli';
+export const DESKTOP_BUNDLE_IDENTIFIER = 'com.botmux.desktop';
+
+export const ARCH_CONFIGS = {
+  arm64: {
+    arch: 'arm64',
+    bunTarget: 'bun-darwin-arm64',
+    swiftTarget: `arm64-apple-macos${MINIMUM_MACOS_VERSION}`,
+    machoArch: 'arm64',
+    plistArch: 'arm64',
+  },
+  x64: {
+    arch: 'x64',
+    bunTarget: 'bun-darwin-x64',
+    swiftTarget: `x86_64-apple-macos${MINIMUM_MACOS_VERSION}`,
+    machoArch: 'x86_64',
+    plistArch: 'x86_64',
+  },
+};
+
+export function resolveArchConfig(arch) {
+  const key = arch ?? (process.arch === 'x64' ? 'x64' : 'arm64');
+  const config = ARCH_CONFIGS[key];
+  if (!config) {
+    throw new Error(`Unsupported --arch "${arch}" (expected "arm64" or "x64")`);
+  }
+  return config;
+}
+
+export function parseBuildArgs(argv, env = process.env) {
+  const opts = {
+    arch: undefined,
+    binary: undefined,
+    outDir: undefined,
+    keychain: env.BOTMUX_MAC_SIGN_KEYCHAIN || undefined,
+    skipBinary: false,
+    packExisting: false,
+    dmg: false,
+    zip: false,
+    install: false,
+    noOpen: false,
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--arch') {
+      const value = argv[++i];
+      if (!value || value.startsWith('--')) throw new Error('--arch requires a value ("arm64" or "x64")');
+      opts.arch = value;
+    } else if (arg.startsWith('--arch=')) {
+      opts.arch = arg.slice('--arch='.length);
+    } else if (arg === '--binary') {
+      const value = argv[++i];
+      if (!value || value.startsWith('--')) throw new Error('--binary requires a file path');
+      opts.binary = value;
+    } else if (arg.startsWith('--binary=')) {
+      opts.binary = arg.slice('--binary='.length);
+    } else if (arg === '--out-dir') {
+      const value = argv[++i];
+      if (!value || value.startsWith('--')) throw new Error('--out-dir requires a directory path');
+      opts.outDir = value;
+    } else if (arg.startsWith('--out-dir=')) {
+      opts.outDir = arg.slice('--out-dir='.length);
+    } else if (arg === '--keychain') {
+      const value = argv[++i];
+      if (!value || value.startsWith('--')) throw new Error('--keychain requires a path');
+      opts.keychain = value;
+    } else if (arg.startsWith('--keychain=')) {
+      opts.keychain = arg.slice('--keychain='.length);
+    } else if (arg === '--skip-binary') {
+      opts.skipBinary = true;
+    } else if (arg === '--pack-existing') {
+      opts.packExisting = true;
+    } else if (arg === '--dmg') {
+      opts.dmg = true;
+    } else if (arg === '--zip') {
+      opts.zip = true;
+    } else if (arg === '--install') {
+      opts.install = true;
+    } else if (arg === '--no-open') {
+      opts.noOpen = true;
+    } else {
+      throw new Error(`Unknown argument: ${arg}`);
+    }
+  }
+  return opts;
+}
+
+export function desktopAssetFilenames(version, arch) {
+  const cfg = resolveArchConfig(arch);
+  return {
+    dmg: `Botmux-${version}-mac-${cfg.arch}.dmg`,
+    zip: `Botmux-${version}-mac-${cfg.arch}.zip`,
+  };
+}
+
+export function renderInfoPlist(version, archConfig) {
+  const short = version.split('-')[0];
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+  <key>CFBundleLocalizations</key>
+  <array>
+    <string>zh_CN</string>
+    <string>en</string>
+  </array>
+  <key>CFBundleDisplayName</key><string>Botmux</string>
+  <key>CFBundleExecutable</key><string>Botmux</string>
+  <key>CFBundleIconFile</key><string>icon</string>
+  <key>CFBundleIdentifier</key><string>${DESKTOP_BUNDLE_IDENTIFIER}</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleName</key><string>Botmux</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>${short}</string>
+  <key>CFBundleVersion</key><string>${version}</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
+  <key>LSArchitecturePriority</key><array><string>${archConfig.plistArch}</string></array>
+  <key>LSMinimumSystemVersion</key><string>${MINIMUM_MACOS_VERSION}</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSPrincipalClass</key><string>NSApplication</string>
+  <key>NSAppTransportSecurity</key>
+  <dict><key>NSAllowsLocalNetworking</key><true/></dict>
+</dict>
+</plist>
+`;
+}
+
+/**
+ * Construct `codesign` argv for the embedded CLI binary (`Contents/Resources/bin/botmux`).
+ * Always pins `--identifier com.botmux.cli` (matching `scripts/sign-macos-cli-binaries.sh`)
+ * and keeps `build/entitlements.mac.plist` (`disable-library-validation` for embedded pty.node).
+ */
+export function buildInnerCliCodesignArgs({
+  binaryPath,
+  signIdentity,
+  entitlementsPath,
+  identifier = DEFAULT_CLI_CODESIGN_IDENTIFIER,
+  keychain,
+}) {
+  const args = ['--force', '--sign', signIdentity];
+  if (keychain) args.push('--keychain', keychain);
+  args.push('--identifier', identifier);
+  if (signIdentity !== '-') args.push('--options', 'runtime', '--timestamp');
+  args.push('--entitlements', entitlementsPath, binaryPath);
+  return args;
+}
+
+/**
+ * Construct `codesign` argv for the outer `Botmux.app` bundle.
+ * Deliberately omits `--deep` so signing the outer app never overwrites the embedded
+ * CLI's `com.botmux.cli` identifier or entitlements.
+ */
+export function buildAppCodesignArgs({ appDir, signIdentity, keychain }) {
+  const args = ['--force', '--sign', signIdentity];
+  if (keychain) args.push('--keychain', keychain);
+  if (signIdentity !== '-') args.push('--options', 'runtime', '--timestamp');
+  args.push(appDir);
+  return args;
+}
+
+function main() {
+  const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+  let opts;
+  try {
+    opts = parseBuildArgs(process.argv.slice(2), process.env);
+  } catch (error) {
+    fail(error instanceof Error ? error.message : String(error));
+  }
+  const archCfg = resolveArchConfig(opts.arch);
+  const outDir = opts.outDir ? resolve(root, opts.outDir) : join(root, 'build', 'native-desktop');
+  const workDir = join(outDir, archCfg.arch);
+  const appDir = join(workDir, 'Botmux.app');
+  const contents = join(appDir, 'Contents');
+  const resources = join(contents, 'Resources');
+  const nativeSrc = join(root, 'src', 'desktop', 'native');
+  const defaultBinaryOut = join(workDir, `botmux-darwin-${archCfg.arch}`);
+  const signIdentity = process.env.BOTMUX_MAC_SIGN_IDENTITY || '-';
+  const cliIdentifier = process.env.BOTMUX_CODESIGN_IDENTIFIER || DEFAULT_CLI_CODESIGN_IDENTIFIER;
+
+  if (process.platform !== 'darwin') fail('Botmux.app can only be built on macOS');
+
+  const version = resolveVersion(root);
+  mkdirSync(workDir, { recursive: true });
+
+  if (!opts.packExisting) {
+    console.log(`▶ Botmux.app ${version} (${archCfg.arch})`);
+
+    // 1. The bundled CLI binary — either a prebuilt/signed `--binary` or built fresh.
+    let binaryPath;
+    if (opts.binary) {
+      binaryPath = resolve(opts.binary);
+      if (!existsSync(binaryPath)) fail(`--binary path does not exist: ${binaryPath}`);
+      console.log(`  reusing CLI binary: ${binaryPath}`);
+    } else {
+      binaryPath = defaultBinaryOut;
+      if (!opts.skipBinary || !existsSync(binaryPath)) {
+        if (!existsSync(join(root, 'dist', 'cli.js'))) fail('dist/ is missing — run `bun run build` first');
+        run(root, 'bun', ['scripts/build-bun-binary.mjs', '--target', archCfg.bunTarget, '--out', binaryPath], {
+          // Bake the app version into the binary so `botmux --version` matches the app.
+          env: { ...process.env, BOTMUX_VERIFY_BAKED_VERSION: version },
+        });
+      }
+    }
+    assertMachoArch(root, binaryPath, archCfg.machoArch, 'CLI binary');
+
+    // 2. Icons (generated from the dashboard logo).
+    const assetsDir = join(root, 'src', 'desktop', 'assets');
+    if (!existsSync(join(assetsDir, 'trayTemplate@2x.png')) || !existsSync(join(root, 'build', 'icon.png'))) {
+      run(root, 'bun', ['scripts/build-desktop-icons.mjs']);
+    }
+
+    // 3. Swift shell compiled for the target arch with minimum macOS 13.0.
+    const shellBin = join(workDir, 'Botmux');
+    const swiftSources = readdirSync(join(nativeSrc, 'Sources'))
+      .filter(name => name.endsWith('.swift'))
+      .sort()
+      .map(name => join(nativeSrc, 'Sources', name));
+    run(root, 'swiftc', [
+      '-O', '-target', archCfg.swiftTarget,
+      '-framework', 'AppKit', '-framework', 'WebKit', '-framework', 'ServiceManagement', '-framework', 'UserNotifications',
+      '-o', shellBin,
+      ...swiftSources,
+    ]);
+    assertMachoArch(root, shellBin, archCfg.machoArch, 'Swift shell');
+
+    // 4. Assemble the bundle.
+    rmSync(appDir, { recursive: true, force: true });
+    mkdirSync(join(contents, 'MacOS'), { recursive: true });
+    mkdirSync(join(resources, 'bin'), { recursive: true });
+    cpSync(shellBin, join(contents, 'MacOS', 'Botmux'));
+    chmodSync(join(contents, 'MacOS', 'Botmux'), 0o755);
+    const bundledCliPath = join(resources, 'bin', 'botmux');
+    cpSync(binaryPath, bundledCliPath);
+    chmodSync(bundledCliPath, 0o755);
+    cpSync(join(nativeSrc, 'status'), join(resources, 'status'), { recursive: true });
+    cpSync(join(nativeSrc, 'bridge.js'), join(resources, 'bridge.js'));
+    cpSync(join(assetsDir, 'trayTemplate@2x.png'), join(resources, 'trayTemplate.png'));
+    buildIcns(root, workDir, join(root, 'build', 'icon.png'), join(resources, 'icon.icns'));
+    writeFileSync(join(contents, 'Info.plist'), renderInfoPlist(version, archCfg));
+    writeFileSync(join(contents, 'PkgInfo'), 'APPL????');
+
+    // 5. Sign inside-out: embedded CLI first (preserving com.botmux.cli + entitlements),
+    //    then outer Botmux.app WITHOUT --deep so the inner identifier is never clobbered.
+    run(root, 'codesign', buildInnerCliCodesignArgs({
+      binaryPath: bundledCliPath,
+      signIdentity,
+      entitlementsPath: join(root, 'build', 'entitlements.mac.plist'),
+      identifier: cliIdentifier,
+      keychain: opts.keychain,
+    }));
+    run(root, 'codesign', buildAppCodesignArgs({
+      appDir,
+      signIdentity,
+      keychain: opts.keychain,
+    }));
+    run(root, 'codesign', ['--verify', '--deep', '--strict', '--verbose=2', appDir]);
+    verifyEmbeddedCliSignature(bundledCliPath, cliIdentifier, signIdentity);
+    verifyOuterAppSignature(appDir, DESKTOP_BUNDLE_IDENTIFIER, signIdentity);
+
+    // 6. Smoke: execute the bundled CLI on the host architecture.
+    const hostArch = process.arch === 'x64' ? 'x64' : 'arm64';
+    if (archCfg.arch === hostArch) {
+      const smoke = spawnSync(bundledCliPath, ['--version'], {
+        encoding: 'utf-8',
+        env: { ...process.env, BOTMUX_INSTALL_PROBE: '1' },
+      });
+      if (smoke.status !== 0) fail(`bundled binary failed --version: ${smoke.stderr || smoke.stdout}`);
+      console.log(`✓ bundled botmux ${smoke.stdout.trim()} (${archCfg.arch})`);
+    } else {
+      console.log(`✓ bundled botmux (${archCfg.arch}, cross-built on ${hostArch}; arch & signature verified)`);
+    }
+    console.log(`✓ ${appDir} (${mb(du(appDir))})`);
+  } else {
+    if (!existsSync(appDir)) fail(`--pack-existing: app bundle not found at ${appDir}`);
+    console.log(`▶ Packaging existing ${appDir} (${version}, ${archCfg.arch})`);
+  }
+
+  const assets = desktopAssetFilenames(version, archCfg.arch);
+
+  if (opts.zip) {
+    const zipPath = join(outDir, assets.zip);
+    rmSync(zipPath, { force: true });
+    // `ditto -c -k --sequesterRsrc --keepParent` preserves symlinks, code
+    // signatures, extended attributes, and stapled notarization tickets.
+    run(root, 'ditto', ['-c', '-k', '--sequesterRsrc', '--keepParent', appDir, zipPath]);
+    console.log(`✓ ${zipPath} (${mb(statSync(zipPath).size)})`);
+  }
+
+  if (opts.dmg) {
+    const dmgPath = join(outDir, assets.dmg);
+    const dmgStaging = join(workDir, 'dmg-staging');
+    rmSync(dmgStaging, { recursive: true, force: true });
+    rmSync(dmgPath, { force: true });
+    mkdirSync(dmgStaging, { recursive: true });
+    try {
+      run(root, 'ditto', [appDir, join(dmgStaging, 'Botmux.app')]);
+      symlinkSync('/Applications', join(dmgStaging, 'Applications'));
+      run(root, 'hdiutil', ['create', '-volname', 'Botmux', '-srcfolder', dmgStaging, '-ov', '-format', 'UDZO', dmgPath]);
+    } finally {
+      rmSync(dmgStaging, { recursive: true, force: true });
+    }
+    console.log(`✓ ${dmgPath} (${mb(statSync(dmgPath).size)})`);
+  }
+
+  if (opts.install) {
+    const target = '/Applications/Botmux.app';
+    // Quit a running copy (Electron or native) so the bundle can be replaced; the
+    // fleet itself keeps running — only the shell exits.
+    spawnSync('osascript', ['-e', 'tell application id "com.botmux.desktop" to quit'], { stdio: 'ignore' });
+    spawnSync('sleep', ['1']);
+    rmSync(target, { recursive: true, force: true });
+    run(root, 'ditto', [appDir, target]);
+    spawnSync('xattr', ['-dr', 'com.apple.quarantine', target], { stdio: 'ignore' });
+    console.log(`✓ installed ${target}`);
+    if (!opts.noOpen) run(root, 'open', [target]);
+  }
+}
+
+function assertMachoArch(root, binaryPath, expectedArch, label) {
+  const res = spawnSync('lipo', ['-archs', binaryPath], { cwd: root, encoding: 'utf-8' });
+  if (res.status !== 0) fail(`lipo -archs failed on ${label} (${binaryPath}): ${res.stderr || res.stdout}`);
+  const actual = res.stdout.trim();
+  if (actual !== expectedArch) {
+    fail(`${label} ${binaryPath} has Mach-O arch "${actual}", expected "${expectedArch}"`);
+  }
+}
+
+function verifyEmbeddedCliSignature(cliPath, expectedIdentifier, signIdentity) {
+  const details = spawnSync('codesign', ['-dv', '--verbose=4', cliPath], { encoding: 'utf-8' });
+  const text = `${details.stdout ?? ''}\n${details.stderr ?? ''}`;
+  if (details.status !== 0) fail(`codesign -dv failed on embedded CLI ${cliPath}: ${text}`);
+  const identifier = text.match(/^Identifier=(.+)$/m)?.[1]?.trim() ?? '';
+  if (identifier !== expectedIdentifier) {
+    fail(`embedded CLI has Identifier="${identifier}", expected "${expectedIdentifier}"`);
+  }
+  if (signIdentity !== '-') {
+    const team = text.match(/^TeamIdentifier=(.+)$/m)?.[1]?.trim() ?? '';
+    const authority = text.match(/^Authority=(.+)$/m)?.[1]?.trim() ?? '';
+    if (!team || team === 'not set') fail(`embedded CLI has no stable TeamIdentifier`);
+    if (!authority.startsWith('Developer ID Application:')) {
+      fail(`embedded CLI is not signed with a Developer ID Application certificate (got "${authority}")`);
+    }
+    const req = spawnSync('codesign', ['-dr', '-', cliPath], { encoding: 'utf-8' });
+    const reqText = `${req.stdout ?? ''}\n${req.stderr ?? ''}`;
+    if (req.status !== 0 || reqText.includes('cdhash')) {
+      fail(`embedded CLI designated requirement is invalid or still uses cdhash: ${reqText}`);
+    }
+  }
+}
+
+function verifyOuterAppSignature(appDir, expectedIdentifier, signIdentity) {
+  const details = spawnSync('codesign', ['-dv', '--verbose=4', appDir], { encoding: 'utf-8' });
+  const text = `${details.stdout ?? ''}\n${details.stderr ?? ''}`;
+  if (details.status !== 0) fail(`codesign -dv failed on ${appDir}: ${text}`);
+  const identifier = text.match(/^Identifier=(.+)$/m)?.[1]?.trim() ?? '';
+  if (identifier !== expectedIdentifier) {
+    fail(`Botmux.app has Identifier="${identifier}", expected "${expectedIdentifier}"`);
+  }
+  if (signIdentity !== '-') {
+    const authority = text.match(/^Authority=(.+)$/m)?.[1]?.trim() ?? '';
+    if (!authority.startsWith('Developer ID Application:')) {
+      fail(`Botmux.app is not signed with a Developer ID Application certificate (got "${authority}")`);
+    }
+  }
+}
+
+function resolveVersion(root) {
+  const fromEnv = process.env.BOTMUX_DESKTOP_VERSION;
+  const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf-8')).version;
+  let version = fromEnv || (pkg && pkg !== '0.0.0' ? pkg : '');
+  if (!version) {
+    const tag = spawnSync('git', ['describe', '--tags', '--abbrev=0'], { cwd: root, encoding: 'utf-8' });
+    version = tag.status === 0 ? tag.stdout.trim().replace(/^v/, '') : '';
+  }
+  return /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(version) ? version : '0.0.1-local';
+}
+
+function buildIcns(root, workDir, png, out) {
+  const iconset = join(workDir, 'icon.iconset');
+  rmSync(iconset, { recursive: true, force: true });
+  mkdirSync(iconset, { recursive: true });
+  for (const size of [16, 32, 128, 256, 512]) {
+    run(root, 'sips', ['-z', String(size), String(size), png, '--out', join(iconset, `icon_${size}x${size}.png`)], { quiet: true });
+    run(root, 'sips', ['-z', String(size * 2), String(size * 2), png, '--out', join(iconset, `icon_${size}x${size}@2x.png`)], { quiet: true });
+  }
+  run(root, 'iconutil', ['-c', 'icns', iconset, '-o', out]);
+  rmSync(iconset, { recursive: true, force: true });
+}
+
+function du(path) {
+  const out = spawnSync('du', ['-sk', path], { encoding: 'utf-8' });
+  return Number(out.stdout.split(/\s+/)[0]) * 1024;
+}
+
+function mb(bytes) {
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function run(root, cmd, argv, opts = {}) {
+  const result = spawnSync(cmd, argv, {
+    cwd: root,
+    stdio: opts.quiet ? ['ignore', 'ignore', 'inherit'] : 'inherit',
+    env: opts.env ?? process.env,
+  });
+  if (result.status !== 0) fail(`${cmd} ${argv.join(' ')} exited with ${result.status ?? result.signal}`);
+}
+
+function fail(message) {
+  console.error(`✗ ${message}`);
+  process.exit(1);
+}
+
+const isEntrypoint = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isEntrypoint) {
+  main();
+}

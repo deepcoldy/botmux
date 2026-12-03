@@ -65,15 +65,25 @@ export interface PersistedAsk {
   larkAppId: string;
   chatId: string;
   rootMessageId: string | null;
+  /** Original question topic for chat-scope asks, retained so text replies stay isolated after restart. */
+  cardRootMessageId?: string;
+  /** Explicit persistence marker distinguishing records written with topic-isolated
+   *  text routing from pre-upgrade v2 records whose card topic was never persisted.
+   *  Rootless cross-principal choice cards retain an origin-scoped compatibility
+   *  fallback even with this marker; ordinary asks remain strictly isolated. */
+  topicIsolated?: true;
   sessionId: string;
   chatType?: 'group' | 'p2p';
   /** Optional app-scoped responder lock for host-owned approval asks. */
   answererOpenId?: string;
+  /** 显式 ask 要 @ 的人（daemon 已核实），跨重启保留以保证重发卡片仍带通知。 */
+  mentionedOpenId?: string;
   deliveryTarget?: CreateAskInput['deliveryTarget'];
   questions: ReadonlyArray<AskQuestion>;
   customAnswers?: ReadonlyArray<string | null>;
   customRevision?: number;
   createdAt: number;
+  /** Absolute epoch milliseconds; paired with timeoutMs=0 for no deadline. */
   deadlineAt: number;
   /** Original relative timeout. Host-owned asks defer this clock until the
    *  interaction card is confirmed delivered; ordinary CLI asks start it at
@@ -88,6 +98,7 @@ export interface PersistedAsk {
    *  the card has NOT been confirmed sent — restore/re-attach must (idempotently,
    *  keyed by requestId) send it so the user always has exactly one live card. */
   cardMessageId?: string;
+  cardDeliveredAt?: number;
   replyCardTarget?: CreateAskInput['replyCardTarget'];
   /** Accumulated per-question selections (checkbox state), so a restart mid-
    *  multi-select keeps the boxes the user already ticked. */
@@ -145,6 +156,14 @@ export function askKeyFor(
  *  a card that can't be answered. `ask-` + 40 hex = 44 chars, under the cap. */
 export function dispatchUuidForAsk(askKey: string, askId: string): string {
   return humanDecisionDispatchUuidForKey(`${askKey}|${askId}`, 'ask');
+}
+
+/** Whether a stored record carries a native gateway execution. No build writes
+ * one any more (see the restore loop below); the check only recognises records
+ * older builds left. */
+function hasNativeGatewayOrigin(raw: unknown): boolean {
+  if (!raw || typeof raw !== 'object') return false;
+  return (raw as Record<string, unknown>).nativeGatewayOrigin !== undefined;
 }
 
 export interface AskPersistStore {
@@ -209,6 +228,20 @@ export function createAskPersistStore(dir: string): AskPersistStore {
         const parsed = raw as unknown as PersistedAsk;
         if (!parsed || parsed.v !== 2 || !parsed.askKey || !parsed.requestId || !Array.isArray(parsed.questions)) {
           if (parsed?.askKey) decisions.remove(parsed.askKey);
+          continue;
+        }
+        // An earlier build persisted native gateway asks with their origin.
+        // Such an ask was bound to one live HTTP turn execution, and neither
+        // that turn nor its worker generation survives a restart: nothing can
+        // ever show or answer it again. Treat it as void and never restore it
+        // as an ordinary (Lark-card) ask.
+        if (hasNativeGatewayOrigin(raw)) {
+          decisions.remove(parsed.askKey);
+          continue;
+        }
+        if ((parsed.timeoutMs === 0 || parsed.deadlineAt === 0)
+          && !(parsed.originKind === 'host_explicit' && parsed.timeoutMs === 0 && parsed.deadlineAt === 0)) {
+          decisions.remove(parsed.askKey);
           continue;
         }
         // Reap rules:

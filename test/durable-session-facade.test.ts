@@ -630,4 +630,29 @@ describe('durable session facade', () => {
       .resolves.toMatchObject({ kind: 'written', record: { revision: 1 } });
     await facade.stop();
   });
+
+  it('releases a newly acquired lease when buildValue throws even with keepLeaseAlive, and returns false when releaseLease(when) skips', async () => {
+    const { store } = fakeStore();
+    const facade = createDurableSessionFacade({
+      store,
+      ownerId: 'facade-throw-and-when',
+      keepLeaseAlive: value => (value as { active?: boolean }).active === true,
+    });
+
+    await expect(facade.writeExactFromCurrent('session-fresh-throw', () => {
+      throw new Error('builder rejected');
+    })).rejects.toThrow('builder rejected');
+    expect(facade.ownsLease('session-fresh-throw')).toBe(false);
+    expect(store.releaseSessionLease).toHaveBeenCalledWith(expect.objectContaining({
+      sessionKey: 'session-fresh-throw',
+    }));
+
+    await facade.writeExact('session-live', { active: true });
+    expect(facade.ownsLease('session-live')).toBe(true);
+    await expect(facade.releaseLease('session-live', () => false)).resolves.toBe(false);
+    expect(facade.ownsLease('session-live')).toBe(true);
+    await expect(facade.releaseLease('session-live', () => true)).resolves.toBe(true);
+    expect(facade.ownsLease('session-live')).toBe(false);
+    await facade.stop();
+  });
 });

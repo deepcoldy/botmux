@@ -19,6 +19,8 @@ import { createOpenCodeAdapter } from './opencode.js';
 import { createOpenCode2Adapter } from './opencode2.js';
 import { createMiMoCodeAdapter } from './mimocode.js';
 import { createAntigravityAdapter, antigravityBridgeSpec } from './antigravity.js';
+import { createAntigravityAcpAdapter } from './antigravity-acp.js';
+import { antigravityTransport } from '../../services/antigravity-transport.js';
 import { createMtrAdapter } from './mtr.js';
 import { createHermesAdapter } from './hermes.js';
 import { createMiraAdapter } from './mira.js';
@@ -41,6 +43,8 @@ import { createMinimaxAdapter } from './minimax.js';
 import { createRemoteRunnerAdapter } from './remote-runner.js';
 import { createZcodeAdapter } from './zcode.js';
 import { createDoubaoAdapter, doubaoBridgeSpec } from './doubao.js';
+import { createNcaAdapter, ncaBridgeSpec } from './nca.js';
+import { createAtomcodeAdapter } from './atomcode.js';
 import { retiredCli, retiredCliNotice } from './retired-cli.js';
 
 /**
@@ -101,6 +105,9 @@ const RAW_CLI_EXECUTABLES: Readonly<Record<CliId, string | undefined>> = {
   zcode: 'zcode',
   // npm launcher (`scripts/run.cjs`) that execs the native runtime.
   doubao: 'doubao',
+  nca: 'nca',
+  // AtomCode — native ACP over stdio, wrapped by atomcode-runner.
+  atomcode: 'atomcode',
 };
 
 /**
@@ -121,6 +128,99 @@ export function rawCliExecutable(id: CliId, pathOverride?: string): string | und
   const normalized = id.toLowerCase() as CliId;
   const override = pathOverride?.trim();
   return override || (normalized === 'codem' ? defaultCodemExecutable() : RAW_CLI_EXECUTABLES[normalized]);
+}
+
+/**
+ * Short names `/cli` accepts besides the cliId, so a CLI can be picked from a
+ * phone without typing `claude-code` or `oh-my-pi`. The program name in
+ * RAW_CLI_EXECUTABLES (`claude`, `omp`, `agy` …) is always accepted too and is
+ * not repeated here. Keyed by the full CliId union: a new CLI does not compile
+ * until its aliases are decided (an empty list is fine).
+ *
+ * A name may belong to several CLIs (`trae` is both TRAE CLI generations);
+ * `/cli` then lists the candidates instead of picking one. An exact cliId always
+ * wins, which is how `codex` — also codex-app's program — stays Codex.
+ */
+const CLI_SHORT_ALIASES: Readonly<Record<CliId, readonly string[]>> = {
+  'claude-code': ['cc'],
+  seed: [],
+  relay: [],
+  aiden: [],
+  coco: ['trae'],
+  codex: [],
+  'codex-app': [],
+  cursor: [],
+  genius: [],
+  opencode: [],
+  opencode2: [],
+  mimocode: [],
+  antigravity: [],
+  mtr: [],
+  hermes: [],
+  mira: [],
+  mir: [],
+  traex: ['traecli', 'trae'],
+  pi: [],
+  copilot: [],
+  'oh-my-pi': [],
+  ebsd: [],
+  kimi: [],
+  grok: [],
+  'kiro-cli': ['kiro'],
+  riff: [],
+  reasonix: [],
+  dsh: [],
+  'dsh-tui': [],
+  mojo: [],
+  minimax: [],
+  'remote-runner': [],
+  codem: [],
+  zcode: [],
+  doubao: [],
+  nca: [],
+  atomcode: [],
+};
+
+/** Every non-id name of each CLI: its program name, then its short aliases. */
+export const CLI_ALIASES: Readonly<Record<CliId, readonly string[]>> = Object.fromEntries(
+  ALL_CLI_IDS.map((id): [CliId, readonly string[]] => [id, [...new Set(
+    [RAW_CLI_EXECUTABLES[id], ...CLI_SHORT_ALIASES[id]]
+      .filter((name): name is string => !!name && name !== id),
+  )]]),
+) as Record<CliId, readonly string[]>;
+
+export type CliNameResolution =
+  | { readonly kind: 'cli'; readonly cliId: CliId }
+  | { readonly kind: 'ambiguous'; readonly candidates: readonly CliId[] }
+  | { readonly kind: 'unknown' };
+
+/**
+ * Resolve what a user typed to pick a CLI, case-insensitively: an exact cliId
+ * first, then an alias that names exactly one CLI.
+ */
+export function resolveCliName(
+  input: string,
+  aliases: Readonly<Record<CliId, readonly string[]>> = CLI_ALIASES,
+): CliNameResolution {
+  const name = input.trim().toLowerCase();
+  if (!name) return { kind: 'unknown' };
+  const exact = ALL_CLI_IDS.find(id => id === name);
+  if (exact) return { kind: 'cli', cliId: exact };
+  const candidates = ALL_CLI_IDS.filter(id => aliases[id]?.includes(name));
+  if (candidates.length === 1) return { kind: 'cli', cliId: candidates[0]! };
+  if (candidates.length > 1) return { kind: 'ambiguous', candidates };
+  return { kind: 'unknown' };
+}
+
+/** The aliases that select `id` on their own — shadowed or shared ones left out. */
+export function cliAliasesSelecting(
+  id: CliId,
+  aliases: Readonly<Record<CliId, readonly string[]>> = CLI_ALIASES,
+): string[] {
+  return (aliases[id] ?? []).filter(name => {
+    const resolved = resolveCliName(name, aliases);
+    return resolved.kind === 'cli' && resolved.cliId === id;
+  });
 }
 
 const RESOLVE_COMMAND_SCRIPT = 'command -v -- "$1"';
@@ -145,13 +245,20 @@ export function macOSBundledCodexCandidates(userHome = homedir()): string[] {
   ]);
 }
 
+/** Absolute paths and relative launchers containing a path separator are already
+ * direct executable references. `command -v` cannot turn them into an absolute
+ * PATH result; probing them only repeats work and returns the original string. */
+export function isExecutablePathReference(cmd: string): boolean {
+  return isAbsolute(cmd) || cmd.includes('/') || cmd.includes('\\');
+}
+
 /** Resolve a command name to its absolute path via a login/interactive shell.
  *  Tries login shell first (-lc), then interactive shell (-ic) for tools
  *  whose installers add PATH entries to .bashrc/.zshrc only. The command is
  *  passed as positional argv ($1), never interpolated into the shell program:
  *  spaces and shell metacharacters therefore remain one literal filename. */
 export function resolveCommand(cmd: string): string {
-  if (isAbsolute(cmd)) return cmd;
+  if (isExecutablePathReference(cmd)) return cmd;
   const shell = process.env.SHELL || '/bin/zsh';
   const shells = [shell, '/bin/zsh', '/bin/bash'].filter((v, i, a) => a.indexOf(v) === i);
   // `setsid` (util-linux) runs the probe in its own session with NO controlling
@@ -202,7 +309,7 @@ export async function resolveCommandAsync(
   cmd: string,
   opts: { env?: NodeJS.ProcessEnv; timeoutMs?: number } = {},
 ): Promise<{ resolved: string; inconclusive: boolean }> {
-  if (isAbsolute(cmd)) return { resolved: cmd, inconclusive: false };
+  if (isExecutablePathReference(cmd)) return { resolved: cmd, inconclusive: false };
   const env = opts.env ?? process.env;
   const shells = [env.SHELL || '/bin/zsh', '/bin/zsh', '/bin/bash']
     .filter((v, i, a) => a.indexOf(v) === i);
@@ -279,6 +386,20 @@ export function resolveCommandReal(cmd: string): string {
 }
 
 /**
+ * The UPDATABLE install entry: what `resolveCommand` found, without collapsing
+ * the last alias.
+ *
+ * Use this for anything that must keep observing the operator-selected entry
+ * across time (the TRAE install watcher / runtime gate). `resolveCommandReal`
+ * freezes the path to the release leaf that happened to be current at call
+ * time, so a later `current -> releases/B` switch becomes invisible. Paths that
+ * are actually handed to a spawner still need `resolveCommandReal`.
+ */
+export function resolveCommandEntry(cmd: string): string {
+  return resolveCommand(cmd);
+}
+
+/**
  * Locate an executable the way `execvp` will at spawn time: an absolute path is
  * checked directly, a bare name is searched across the current process's PATH.
  * Returns the resolved absolute path, or null when nothing runnable is found.
@@ -295,6 +416,8 @@ const adapterCache = new Map<string, CliAdapter>();
 
 /** Per-bot launch options that change WHERE an adapter's CLI keeps its data. */
 export interface CliAdapterOptions {
+  /** Opt-in ACP transport; absent retains the native Antigravity terminal. */
+  readonly antigravityTransport?: 'terminal' | 'acp';
   /**
    * CLI config profile dir (`cliConfigDir`). Claude Code only: launched with
    * `CLAUDE_CONFIG_DIR=<dir>`, and the adapter's data root, hook target,
@@ -309,14 +432,29 @@ export interface CliAdapterOptions {
 export async function createCliAdapter(id: CliId, pathOverride?: string, opts?: CliAdapterOptions): Promise<CliAdapter> {
   const normalized = id.toLowerCase() as CliId;
   const configDir = cliSupportsConfigDir(normalized) ? opts?.configDir : undefined;
-  const key = `${normalized}:${pathOverride ?? ''}:${configDir ?? ''}`;
+  const key = `${normalized}:${pathOverride ?? ''}:${configDir ?? ''}:${normalized === 'antigravity' ? opts?.antigravityTransport ?? 'terminal' : ''}`;
   if (adapterCache.has(key)) return adapterCache.get(key)!;
-  const adapter = createCliAdapterSync(normalized, pathOverride, { configDir });
+  const adapter = createCliAdapterSync(normalized, pathOverride, { configDir, antigravityTransport: opts?.antigravityTransport });
   adapterCache.set(key, adapter);
   return adapter;
 }
 
-export { createClaudeCodeAdapter, createSeedAdapter, createRelayAdapter, createAidenAdapter, createCocoAdapter, createCodexAdapter, createCodexAppAdapter, createCursorAdapter, createGeniusAdapter, createOpenCodeAdapter, createOpenCode2Adapter, createMiMoCodeAdapter, createAntigravityAdapter, createMtrAdapter, createHermesAdapter, createMiraAdapter, createMirAdapter, createTraexAdapter, createPiAdapter, createCopilotAdapter, createOhMyPiAdapter, createEbsdAdapter, createKimiAdapter, createCodemAdapter, createGrokAdapter, createKiroCliAdapter, createRiffAdapter, createReasonixAdapter, createDshAdapter, createDshTuiAdapter, createMojoAdapter, createMinimaxAdapter, createRemoteRunnerAdapter, createZcodeAdapter, createDoubaoAdapter };
+export { createClaudeCodeAdapter, createSeedAdapter, createRelayAdapter, createAidenAdapter, createCocoAdapter, createCodexAdapter, createCodexAppAdapter, createCursorAdapter, createGeniusAdapter, createOpenCodeAdapter, createOpenCode2Adapter, createMiMoCodeAdapter, createAntigravityAdapter, createMtrAdapter, createHermesAdapter, createMiraAdapter, createMirAdapter, createTraexAdapter, createPiAdapter, createCopilotAdapter, createOhMyPiAdapter, createEbsdAdapter, createKimiAdapter, createCodemAdapter, createGrokAdapter, createKiroCliAdapter, createRiffAdapter, createReasonixAdapter, createDshAdapter, createDshTuiAdapter, createMojoAdapter, createMinimaxAdapter, createRemoteRunnerAdapter, createZcodeAdapter, createDoubaoAdapter, createNcaAdapter };
+
+/** The CLI id a session actually runs with.
+ *
+ * A bot keeps `cliId='dsh'` and selects the PTY-driven TUI through its
+ * `dshRuntime` toggle, so the worker (and every display/copy surface that asks
+ * "will a resume restore history?") must map that pair to the `dsh-tui`
+ * adapter. Keeping the mapping here — rather than re-deriving it per caller —
+ * is what stops the worker from resuming through one adapter while the closed
+ * card / resume receipt describe another. */
+export function resolveEffectiveCliId(
+  cliId: string,
+  dshRuntime?: 'official' | 'tui',
+): CliId {
+  return (cliId === 'dsh' && dshRuntime === 'tui' ? 'dsh-tui' : cliId) as CliId;
+}
 
 /** Synchronous version for use in worker process. */
 export function createCliAdapterSync(id: CliId, pathOverride?: string, opts?: CliAdapterOptions): CliAdapter {
@@ -333,7 +471,8 @@ export function createCliAdapterSync(id: CliId, pathOverride?: string, opts?: Cl
     case 'opencode': return createOpenCodeAdapter(pathOverride);
     case 'opencode2': return createOpenCode2Adapter(pathOverride);
     case 'mimocode': return createMiMoCodeAdapter(pathOverride);
-    case 'antigravity': return createAntigravityAdapter(pathOverride);
+    case 'antigravity': return opts?.antigravityTransport === 'acp'
+      ? createAntigravityAcpAdapter(pathOverride) : createAntigravityAdapter(pathOverride);
     case 'mtr': return createMtrAdapter(pathOverride);
     case 'hermes': return createHermesAdapter(pathOverride);
     case 'mira': return createMiraAdapter(pathOverride);
@@ -356,11 +495,36 @@ export function createCliAdapterSync(id: CliId, pathOverride?: string, opts?: Cl
     case 'remote-runner': return createRemoteRunnerAdapter(pathOverride);
     case 'zcode': return createZcodeAdapter(pathOverride);
     case 'doubao': return createDoubaoAdapter(pathOverride);
+    case 'nca': return createNcaAdapter(pathOverride);
+    case 'atomcode': return createAtomcodeAdapter(pathOverride);
     default:
       // A session persisted on a removed CLI (e.g. switched with `/cli gemini`)
       // fails with the migration notice, not a bare "unknown adapter".
       if (retiredCli(id)) throw new Error(retiredCliNotice(id));
       throw new Error(`Unknown CLI adapter: ${id}`);
+  }
+}
+
+/** Whether a CLI adapter exposes a reliable turn-terminal contract under the
+ *  effective launch environment (for example, Antigravity only provides one
+ *  when `AGY_BOTMUX_TRANSPORT=acp`). Fails closed on unknown CLIs or invalid
+ *  transport values. */
+export function cliAdapterHasReliableTurnTerminal(
+  cliId: string | undefined,
+  cliPathOverride?: string,
+  env?: Readonly<Record<string, string>>,
+): boolean {
+  if (!cliId) return false;
+  try {
+    const normalized = cliId.toLowerCase() as CliId;
+    const agyTransport = normalized === 'antigravity' ? antigravityTransport(env) : undefined;
+    return createCliAdapterSync(
+      normalized,
+      cliPathOverride,
+      agyTransport ? { antigravityTransport: agyTransport } : undefined,
+    ).reliableTurnTerminal === true;
+  } catch {
+    return false;
   }
 }
 
@@ -387,6 +551,7 @@ export function bridgeSpecFor(cliId: string | undefined): StructuredBridgeSpec |
     case 'ebsd': return ebsdBridgeSpec;
     case 'grok': return grokBridgeSpec;
     case 'doubao': return doubaoBridgeSpec;
+    case 'nca': return ncaBridgeSpec;
     default: return undefined;
   }
 }

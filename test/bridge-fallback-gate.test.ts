@@ -418,14 +418,38 @@ describe('cross-conversation delivery boundaries', () => {
 
   it.each([
     ['cross-chat --chat-id', { deliveryKind: 'detoured_send', targetChatId: 'oc_other' }],
-    ['same-chat --into another root', {
-      deliveryKind: 'detoured_send', targetChatId: 'oc_source', targetRootMessageId: 'om_other_root',
-    }],
     ['report to an orchestrator session', {
       deliveryKind: 'dispatch_report', targetSessionId: 'session-orchestrator',
     }],
   ] as const)('keeps the source-topic final after %s', (_label, routing) => {
     expect(shouldSuppressBridgeEmit(gate(), 200, [marker(routing)], false)).toBe(false);
+  });
+
+  it('suppresses source-topic prose after a same-chat --into final, even when the transcript is longer', () => {
+    const routing = {
+      deliveryKind: 'detoured_send' as const,
+      targetChatId: 'oc_source',
+      targetRootMessageId: 'om_other_root',
+    };
+    const long = `${finalText}${' extra transcript that was not sent.'.repeat(12)}`;
+    expect(shouldSuppressBridgeEmit(gate(), 200, [marker(routing)], false)).toBe(true);
+    expect(shouldSuppressBridgeEmit(gate(long), 200, [marker({
+      ...routing,
+      contentLength: normalise(finalText).length,
+    })], false)).toBe(true);
+  });
+
+  it('still posts source-topic prose when the same-chat detour was only progress', () => {
+    expect(shouldSuppressBridgeEmit(gate(), 200, [marker({
+      deliveryKind: 'detoured_send',
+      targetChatId: 'oc_source',
+      targetRootMessageId: 'om_other_root',
+      responseKind: 'progress',
+    })], false)).toBe(false);
+  });
+
+  it('still posts the fallback when this turn sent no final', () => {
+    expect(shouldSuppressBridgeEmit(gate(), 200, [], false)).toBe(false);
   });
 
   it.each([
@@ -454,6 +478,32 @@ describe('cross-conversation delivery boundaries', () => {
     expect(shouldEmitEmptyCompletedBridgeFallback(
       { ...emptyGate, terminalStatus: 'completed' }, 200, [delivered], false,
     )).toBe(false);
+  });
+
+  // Transcript delivery (the default for transcript-capable CLIs): the forwarded
+  // final IS the answer, and botmux send only carries what it cannot — a
+  // cross-bot @ in another chat, a report to an orchestrator, a progress detour.
+  // Only a declared final that already answered this conversation retires it.
+  describe('under transcript delivery', () => {
+    const otherRoot = { deliveryKind: 'detoured_send', targetChatId: 'oc_source', targetRootMessageId: 'om_other_root' } as const;
+    it('a same-chat --into final already answered this conversation', () => {
+      expect(shouldSuppressBridgeEmit(gate(), 200, [marker(otherRoot)], false, 'transcript')).toBe(true);
+    });
+
+    it.each([
+      ['a cross-chat send (e.g. @-ing a bot elsewhere)', { deliveryKind: 'detoured_send', targetChatId: 'oc_other' }],
+      ['a report to an orchestrator session', { deliveryKind: 'dispatch_report', targetSessionId: 'session-orchestrator' }],
+      ['a progress-only same-chat detour', { ...otherRoot, responseKind: 'progress' }],
+    ] as const)('still forwards the source-topic final after %s', (_label, routing) => {
+      expect(shouldSuppressBridgeEmit(gate(), 200, [marker(routing)], false, 'transcript')).toBe(false);
+    });
+
+    it('a shorter progress send in this topic does not swallow the forwarded final', () => {
+      expect(shouldSuppressBridgeEmit(gate(), 200, [marker({
+        deliveryKind: 'current_session_send', targetChatId: 'oc_source', responseKind: 'progress',
+        contentLength: normalise('已收到，开始处理').length, previewText: '已收到，开始处理',
+      })], false, 'transcript')).toBe(false);
+    });
   });
 });
 
@@ -1241,6 +1291,41 @@ describe('shouldSuppressBridgeEmit', () => {
     });
   });
 
+  describe('Claude background-task wake turns (isBackgroundWake)', () => {
+    const wake = (finalText?: string) => ({
+      markTimeMs: 100, isLocal: true, isBackgroundWake: true,
+      ...(finalText !== undefined ? { finalText } : {}),
+    });
+
+    it('transcript delivery forwards a wake turn\'s real answer', () => {
+      expect(shouldSuppressBridgeEmit(wake('CI 已全部跑完：12 项检查全绿'), 200, [], false, 'transcript')).toBe(false);
+    });
+
+    it('send delivery keeps a wake turn an ordinary suppressed local turn', () => {
+      expect(shouldSuppressBridgeEmit(wake('CI 已全部跑完：12 项检查全绿'), 200, [], false, 'send')).toBe(true);
+      expect(shouldSuppressBridgeEmit(wake('CI 已全部跑完：12 项检查全绿'), 200, [], false)).toBe(true);
+    });
+
+    it('NOTHING_TO_SEND silence still suppresses a wake turn in transcript delivery', () => {
+      expect(shouldSuppressBridgeEmit(wake(BRIDGE_NOTHING_TO_SEND_SENTINEL), 200, [], false, 'transcript')).toBe(true);
+    });
+
+    it('an explicit final botmux send in-window still dedups the wake turn', () => {
+      const body = 'CI 已全部跑完：12 项检查全绿';
+      const markers: BridgeSendMarker[] = [
+        { sentAtMs: 150, responseKind: 'final', ...buildBridgeSendMarkerContent(body)! },
+      ];
+      expect(shouldSuppressBridgeEmit(wake(body), 200, markers, false, 'transcript')).toBe(true);
+      // Pre-text: a declared final send dedups even before the text is read…
+      expect(shouldSuppressBridgeEmit(wake(), 200, markers, false, 'transcript')).toBe(true);
+      // …while a mere progress send defers the decision to the final text.
+      const progress: BridgeSendMarker[] = [
+        { sentAtMs: 150, ...buildBridgeSendMarkerContent('进展中，稍后汇报')! },
+      ];
+      expect(shouldSuppressBridgeEmit(wake(), 200, progress, false, 'transcript')).toBe(false);
+    });
+  });
+
   describe('transcript mode — final is the delivery channel, not a fallback (F1)', () => {
     // Markers MUST come from the real builder: hand-writing { sentAtMs,
     // contentLength } always produces the structured shape and would test the
@@ -2023,5 +2108,60 @@ describe('structuredFallbackKind', () => {
       false,
       false,
     )).toBe('none');
+  });
+});
+
+describe('empty completion requires delivery, not explicitly classified progress', () => {
+  const completed = {
+    ...turn(100), sessionId: 'session', turnId: 'turn', dispatchAttempt: 1,
+    terminalStatus: 'completed' as const, finalText: '',
+  };
+  const delivered: BridgeSendMarker = {
+    ...markerForContent(150, 'result'), sessionId: 'session', turnId: 'turn', dispatchAttempt: 1,
+    messageId: 'message', responseKind: 'final', deliveryKind: 'current_session_send',
+  };
+
+  it.each(['send', 'transcript'] as const)('keeps both classification and emit gates open for progress (%s)', mode => {
+    for (const marker of [
+      { ...delivered, responseKind: 'progress' as const },
+      { ...delivered, responseKind: 'auxiliary' as const },
+      { ...delivered, replyCardResponseKind: 'progress' as const },
+      { ...delivered, replyCardResponseKind: 'auxiliary' as const },
+    ]) {
+      const kind = structuredFallbackKind(completed, 200, [marker], false, true, mode);
+      expect(kind).toBe('empty_completed');
+      expect(shouldSuppressStructuredFallback(kind, completed, 200, [marker], false, mode)).toBe(false);
+    }
+  });
+
+  it('retains the real no-answer/no-send regression', () => {
+    expect(structuredFallbackKind(completed, 200, [], false, true)).toBe('empty_completed');
+  });
+
+  it('does not repost after a final, including an image-only final', () => {
+    for (const marker of [delivered, { ...delivered, contentLength: undefined, contentHash: undefined }]) {
+      expect(structuredFallbackKind(completed, 200, [marker], false, true)).toBe('none');
+    }
+  });
+
+  it('does not borrow another turn or attempt final', () => {
+    for (const marker of [{ ...delivered, turnId: 'other' }, { ...delivered, dispatchAttempt: 2 }]) {
+      expect(structuredFallbackKind(completed, 200, [marker], false, true)).toBe('empty_completed');
+    }
+  });
+
+  it('keeps legacy unclassified sends and explicit silence compatible', () => {
+    const { responseKind: _kind, ...legacy } = delivered;
+    expect(structuredFallbackKind(completed, 200, [legacy], false, true)).toBe('none');
+    const silent = { ...completed, finalText: 'BOTMUX_NOTHING_TO_SEND' };
+    expect(shouldSuppressStructuredFallback('final', silent, 200, [], false)).toBe(true);
+    expect(shouldEmitEmptyCompletedBridgeFallback(completed, 200, [], true)).toBe(false);
+    expect(shouldEmitEmptyCompletedBridgeFallback({ ...completed, isLocal: true }, 200, [], false)).toBe(false);
+  });
+
+  it('preserves normal final text dedup independently of completion evidence', () => {
+    const progress = { ...delivered, responseKind: 'progress' as const };
+    const answer = { ...completed, finalText: 'result' };
+    expect(shouldSuppressStructuredFallback('final', answer, 200, [progress], false)).toBe(true);
   });
 });

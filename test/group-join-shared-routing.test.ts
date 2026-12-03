@@ -26,6 +26,7 @@ const mocks = vi.hoisted(() => ({
   downloadResources: vi.fn(async () => ({ attachments: [] as any[], needLogin: false })),
   deleteMessage: vi.fn(async () => true),
   listChatMemberOpenIds: vi.fn(async () => ['ou_owner']),
+  listChatMessages: vi.fn(async () => [] as any[]),
   replyMessage: vi.fn(async () => 'om_reply'),
   scanMultipleProjects: vi.fn(() => [] as Array<{ name: string; path: string; type: 'repo' | 'worktree'; branch: string }>),
   sendMessage: vi.fn(async () => 'om_join_seed'),
@@ -55,6 +56,7 @@ vi.mock('../src/im/lark/client.js', async () => {
     deleteMessage: mocks.deleteMessage,
     getChatContext: mocks.getChatContext,
     listChatMemberOpenIds: mocks.listChatMemberOpenIds,
+    listChatMessages: mocks.listChatMessages,
     replyMessage: mocks.replyMessage,
     sendMessage: mocks.sendMessage,
   };
@@ -138,6 +140,11 @@ beforeEach(() => {
   mocks.downloadResources.mockResolvedValue({ attachments: [], needLogin: false });
   mocks.deleteMessage.mockResolvedValue(true);
   mocks.listChatMemberOpenIds.mockResolvedValue(['ou_owner']);
+  // mockReset 后再装默认实现：vi.clearAllMocks() 只清调用记录，不清上一个用例
+  // 遗留的 mockResolvedValueOnce 队列——遗留值会被下一个用例的第一次调用吃掉，
+  // 让"锚到哪条消息"的断言对着别的用例的夹具通过（顺序相关的假绿）。
+  mocks.listChatMessages.mockReset();
+  mocks.listChatMessages.mockResolvedValue([]);
   mocks.replyMessage.mockResolvedValue('om_reply');
   mocks.scanMultipleProjects.mockReturnValue([]);
   mocks.sendMessage.mockResolvedValue('om_join_seed');
@@ -702,6 +709,31 @@ describe('handleBotAdded — 普通群 shared 路由', () => {
 
     expect(mocks.forkWorker).toHaveBeenCalledOnce();
     expect(mocks.forkWorker.mock.calls[0]?.[1].content).not.toContain('<botmux_group_join');
+  });
+
+  it('persists the awaiting-content title marker for an ordinary join, but not for a forced opening', async () => {
+    const { daemon, registry, types, sessionStore } = modules;
+    for (const appId of ['app_join_title', 'app_forced_title']) {
+      registry.registerBot({
+        larkAppId: appId,
+        larkAppSecret: 's',
+        cliId: 'claude-code',
+        allowedUsers: ['ou_owner'],
+        autoStartOnGroupJoin: true,
+        autoStartOnGroupJoinPrompt: '处理群内未完成请求',
+        defaultWorkingDir: tempDir(`repo-${appId}`),
+        regularGroupReplyMode: 'chat',
+      });
+    }
+    await daemon.__testOnly_handleBotAdded('oc_join_title', 'ou_owner', 'app_join_title');
+    await daemon.__testOnly_handleBotAdded('oc_forced_title', 'ou_owner', 'app_forced_title', { forcePrompt: '处理人工领取的问题' });
+    const row = (chatId: string, appId: string) => {
+      const ds = daemon.__testOnly_activeSessions.get(types.sessionKey(chatId, appId));
+      expect(ds).toBeDefined();
+      return sessionStore.readSessionRowFromDisk(ds!.session.sessionId, 'test-app');
+    };
+    expect(row('oc_join_title', 'app_join_title')?.nativeSessionTitleAwaitingContent).toBe(true);
+    expect(row('oc_forced_title', 'app_forced_title')?.nativeSessionTitleAwaitingContent).toBeUndefined();
   });
 
   it('配置 autoStartOnGroupJoinSeed 时 shared 锚点发送自定义文案', async () => {
@@ -1634,6 +1666,149 @@ describe('handleBotAdded — 普通群 shared 路由', () => {
   });
 });
 
+describe('handleBotAdded — autoStartOnGroupJoinAnchor', () => {
+  const contextCard = {
+    message_id: 'om_context_card',
+    create_time: '1700000000000',
+    msg_type: 'interactive',
+    sender: { id: 'cli_platform', id_type: 'app_id', sender_type: 'app' },
+  };
+  const joinSystemEvent = {
+    message_id: 'om_join_event',
+    create_time: '1700000001000',
+    msg_type: 'system',
+    sender: { id: 'ou_owner', id_type: 'open_id', sender_type: 'user' },
+  };
+  const register = (appId: string, extra: Record<string, unknown>) => modules.registry.registerBot({
+    larkAppId: appId,
+    larkAppSecret: 's',
+    cliId: 'claude-code',
+    allowedUsers: ['ou_owner'],
+    autoStartOnGroupJoin: true,
+    autoStartOnGroupJoinPrompt: '开始排查',
+    defaultWorkingDir: tempDir(`repo-${appId}`),
+    ...extra,
+  } as any);
+
+  it.each(['chat', 'shared', 'chat-topic'] as const)(
+    'latest-message 在 %s 模式下锚定群里最新已有消息的话题，不发 seed',
+    async (replyMode) => {
+      const { daemon, types } = modules;
+      const appId = `app_join_anchor_${replyMode}`;
+      const chatId = `oc_join_anchor_${replyMode}`;
+      register(appId, { autoStartOnGroupJoinAnchor: 'latest-message', regularGroupReplyMode: replyMode });
+      mocks.listChatMessages.mockResolvedValueOnce([contextCard, joinSystemEvent]);
+
+      await daemon.__testOnly_handleBotAdded(chatId, 'ou_owner', appId);
+
+      expect(mocks.listChatMessages).toHaveBeenCalledWith(appId, chatId, expect.any(Number));
+      expect(mocks.sendMessage).not.toHaveBeenCalled();
+      expect(daemon.__testOnly_activeSessions.has(types.sessionKey(chatId, appId))).toBe(false);
+      const ds = daemon.__testOnly_activeSessions.get(types.sessionKey('om_context_card', appId));
+      expect(ds?.scope).toBe('thread');
+      expect(ds?.session.rootMessageId).toBe('om_context_card');
+      expect(ds?.session.turnReplyContexts?.om_context_card).toMatchObject({
+        target: { mode: 'thread', rootMessageId: 'om_context_card' },
+      });
+      expect(mocks.forkWorker).toHaveBeenCalledWith(
+        ds, expect.anything(), expect.objectContaining({ turnId: 'om_context_card' }), expect.any(Object),
+      );
+    },
+  );
+
+  it('latest-message 无可锚定消息时回退 reply mode（chat 平铺）', async () => {
+    const { daemon, types } = modules;
+    const appId = 'app_join_anchor_empty';
+    const chatId = 'oc_join_anchor_empty';
+    register(appId, { autoStartOnGroupJoinAnchor: 'latest-message', regularGroupReplyMode: 'chat' });
+    mocks.listChatMessages.mockResolvedValueOnce([joinSystemEvent]);
+
+    await daemon.__testOnly_handleBotAdded(chatId, 'ou_owner', appId);
+
+    const ds = daemon.__testOnly_activeSessions.get(types.sessionKey(chatId, appId));
+    expect(ds?.scope).toBe('chat');
+    expect(mocks.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it('latest-message 拉取消息失败时回退 reply mode（shared 照常发 seed）', async () => {
+    const { daemon, types } = modules;
+    const appId = 'app_join_anchor_error';
+    const chatId = 'oc_join_anchor_error';
+    register(appId, { autoStartOnGroupJoinAnchor: 'latest-message', regularGroupReplyMode: 'shared' });
+    mocks.listChatMessages.mockRejectedValueOnce(new Error('99991672 no permission'));
+
+    await daemon.__testOnly_handleBotAdded(chatId, 'ou_owner', appId);
+
+    const ds = daemon.__testOnly_activeSessions.get(types.sessionKey(chatId, appId));
+    expect(ds?.scope).toBe('chat');
+    expect(mocks.sendMessage).toHaveBeenCalledTimes(1);
+    expect(ds?.session.currentReplyTarget?.rootMessageId).toBe('om_join_seed');
+  });
+
+  it('new-topic 模式不受影响：照常发 seed 开独立话题，不拉历史消息', async () => {
+    const { daemon, types } = modules;
+    const appId = 'app_join_anchor_new_topic';
+    const chatId = 'oc_join_anchor_new_topic';
+    register(appId, { autoStartOnGroupJoinAnchor: 'latest-message', regularGroupReplyMode: 'new-topic' });
+
+    await daemon.__testOnly_handleBotAdded(chatId, 'ou_owner', appId);
+
+    expect(mocks.listChatMessages).not.toHaveBeenCalled();
+    expect(mocks.sendMessage).toHaveBeenCalledTimes(1);
+    expect(daemon.__testOnly_activeSessions.get(types.sessionKey('om_join_seed', appId))?.scope).toBe('thread');
+  });
+
+  it('未配置时保持现有行为，不拉历史消息', async () => {
+    const { daemon, types } = modules;
+    const appId = 'app_join_anchor_default';
+    const chatId = 'oc_join_anchor_default';
+    register(appId, { regularGroupReplyMode: 'chat' });
+    mocks.listChatMessages.mockResolvedValueOnce([contextCard]);
+
+    await daemon.__testOnly_handleBotAdded(chatId, 'ou_owner', appId);
+
+    expect(mocks.listChatMessages).not.toHaveBeenCalled();
+    expect(daemon.__testOnly_activeSessions.get(types.sessionKey(chatId, appId))?.scope).toBe('chat');
+  });
+
+  it('forcePrompt 路径不读该配置', async () => {
+    const { daemon, types } = modules;
+    const appId = 'app_join_anchor_forced';
+    const chatId = 'oc_join_anchor_forced';
+    register(appId, { autoStartOnGroupJoinAnchor: 'latest-message', regularGroupReplyMode: 'chat' });
+
+    await daemon.__testOnly_handleBotAdded(chatId, 'ou_owner', appId, { forcePrompt: '领取任务' });
+
+    expect(mocks.listChatMessages).not.toHaveBeenCalled();
+    expect(daemon.__testOnly_activeSessions.get(types.sessionKey(chatId, appId))?.scope).toBe('chat');
+  });
+
+  it('latest-message 跳过本 bot 自己 open_id 形态的最新消息，锚到次新消息', async () => {
+    // 历史消息列表里本 bot 自己的消息 sender.id 可能是 bot 的 open_id（ou_…）
+    // 而非 app_id；重复拉入等场景下最新一条恰是本 bot 早先的消息，它不能成为锚点。
+    const { daemon, types } = modules;
+    const appId = 'app_join_anchor_self_ou';
+    const chatId = 'oc_join_anchor_self_ou';
+    register(appId, { autoStartOnGroupJoinAnchor: 'latest-message', regularGroupReplyMode: 'chat' });
+    modules.registry.getBot(appId)!.botOpenId = 'ou_join_anchor_self';
+    const selfCard = {
+      message_id: 'om_self_card',
+      create_time: '1700000002000',
+      msg_type: 'interactive',
+      sender: { id: 'ou_join_anchor_self', id_type: 'open_id', sender_type: 'app' },
+    };
+    mocks.listChatMessages.mockResolvedValueOnce([contextCard, selfCard]);
+
+    await daemon.__testOnly_handleBotAdded(chatId, 'ou_owner', appId);
+
+    expect(mocks.sendMessage).not.toHaveBeenCalled();
+    expect(daemon.__testOnly_activeSessions.get(types.sessionKey('om_self_card', appId))).toBeUndefined();
+    const ds = daemon.__testOnly_activeSessions.get(types.sessionKey('om_context_card', appId));
+    expect(ds?.scope).toBe('thread');
+    expect(ds?.session.rootMessageId).toBe('om_context_card');
+  });
+});
+
 describe('handleBotAdded — 非 shared 首轮 turn 身份与 provenance', () => {
   // 回归：bot.added 没有用户 message_id，非 shared 自动开工曾以
   // pendingTurnId=undefined fork，worker 发布的 managed_turn_origin 不含
@@ -1900,6 +2075,18 @@ async function collaborativeSession() {
 }
 
 describe('configured serial group input', () => {
+  it('keeps ordinary TraeX RPC corrections steerable unless the group explicitly serializes input', async () => {
+    const { ds, owner } = await collaborativeSession();
+    ds.session.cliId = 'traex';
+    ds.initConfig = { ...ds.initConfig, cliId: 'traex', codexRpcInput: true } as typeof ds.initConfig;
+    const cfg = modules.registry.getBot(ds.larkAppId).config;
+    cfg.groupSerialInput = undefined;
+    expect(modules.policy.shouldQueueAfterActiveTurn(ds, { turnId: 'om_correction', caller: owner })).toBe(false);
+    cfg.groupSerialInput = { [ds.chatId]: true };
+    expect(modules.policy.shouldQueueAfterActiveTurn(ds, { turnId: 'om_correction', caller: owner })).toBe(true);
+    expect(modules.policy.shouldQueueAfterActiveTurn(ds, { turnId: 'om_correction', caller: owner, dispatchAttempt: 1 })).toBe(false);
+  });
+
   it.each(['false', 'true'])('admits another member in order without an owner question with XPI=%s', async (xpiEnabled) => {
     vi.stubEnv('BOTMUX_XPI_ENABLED', xpiEnabled);
     const { ds, other } = await collaborativeSession();
@@ -2027,4 +2214,306 @@ it('does not resurrect a removed input when its outstanding card fails', async (
   await pending;
   expect(ds.session.crossPrincipalInterruptions).toBeUndefined();
   expect(ds.crossPrincipalWaitTimer).toBeUndefined();
+});
+
+describe('native-topic cross-principal text answers', () => {
+  let broker: typeof import('../src/core/ask-broker.js') | undefined;
+
+  beforeEach(async () => {
+    vi.stubEnv('BOTMUX_XPI_ENABLED', 'true');
+    broker = await vi.importActual<typeof import('../src/core/ask-broker.js')>('../src/core/ask-broker.js');
+    broker._resetForTest();
+    broker.setAskPersistStore(null);
+    broker.setCanTalkChecker(() => true);
+    broker.setCardDispatcher({
+      send: async ask => ({ messageId: `om_card_${ask.askId}` }),
+      onSettle: () => {},
+    });
+    mocks.registerHostAsk.mockReset().mockImplementation(input => broker!.registerHostAsk(input));
+  });
+
+  afterEach(() => {
+    broker?._resetForTest();
+    broker = undefined;
+    mocks.registerHostAsk.mockReset();
+    manualHostSequence = 0;
+  });
+
+  let manualHostSequence = 0;
+
+  function registerManualHost(ds: any, originKind: string, answererOpenId: string, timeoutMs = 3_600_000,
+    sessionId = ds.session.sessionId) {
+    const before = new Set(broker!._allAskIds());
+    const requestId = `manual-${originKind}-${++manualHostSequence}`;
+    const waiting = broker!.registerHostAsk({
+      larkAppId: ds.larkAppId, chatId: ds.chatId, rootMessageId: null,
+      sessionId, originKind, requestId, answererOpenId,
+      chatType: 'group', timeoutMs,
+      questions: [{ prompt: 'manual host choice', multiSelect: false,
+        options: [{ key: 'yes', label: 'yes' }, { key: 'no', label: 'no' }] }],
+    });
+    const askId = broker!._allAskIds().find(id => !before.has(id))!;
+    return { askId, waiting };
+  }
+
+  function hostOrigin(stage: 'classification' | 'wait'): string {
+    return stage === 'classification' ? 'host_cross_principal_classification' : 'host_cross_principal_wait';
+  }
+
+  async function stageHostScenario(stage: 'classification' | 'wait') {
+    const { ds, owner, other } = await collaborativeSession();
+    const { record } = modules.interruptions.stageCrossPrincipalInterruptionRecord({
+      session: ds.session, ownerTurnId: 'om_owner_active', owner, proposer: other,
+      message: { turnId: `om_${stage}_candidate_case`, text: 'evidence', userPrompt: 'evidence', createdAt: new Date().toISOString() },
+    });
+    if (stage === 'wait') {
+      record.phase = 'awaiting_owner';
+      record.ownerWaitDeadlineAt = Date.now() - 1;
+    }
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    return { ds, owner, other, record };
+  }
+
+  async function currentHosts(ds: any, originKind: string) {
+    await vi.waitFor(() => {
+      const delivered = broker!._allAskIds().some(id => {
+        const ask = broker!._getPending(id);
+        return ask?.sessionId === ds.session.sessionId && ask.originKind === originKind && !!ask.cardMessageId;
+      });
+      expect(delivered).toBe(true);
+    });
+    return broker!._allAskIds().map(id => broker!._getPending(id)!).filter(ask =>
+      ask.sessionId === ds.session.sessionId && ask.originKind === originKind && !ask.settled);
+  }
+
+  async function sendNativeChoice(ds: any, proposer: any, stage: 'classification' | 'wait', text: string, parentId?: string) {
+    const messageId = `om_${stage}_choice_${parentId ? 'quoted' : 'plain'}_${++manualHostSequence}`;
+    await modules.daemon.__testOnly_handleThreadReply({
+      sender: { sender_id: { open_id: proposer.requestUserOpenId }, sender_type: 'user' },
+      message: { message_id: messageId, chat_id: ds.chatId, chat_type: 'group', message_type: 'text',
+        root_id: 'om_native_choice_topic', parent_id: parentId ?? 'om_native_choice_parent', thread_id: 'omt_native_choice',
+        content: JSON.stringify({ text }), create_time: String(Date.now()) },
+    }, { chatId: ds.chatId, messageId, chatType: 'group', scope: 'chat',
+      anchor: ds.chatId, replyRootId: 'om_native_choice_topic', larkAppId: ds.larkAppId });
+  }
+
+  it.each([
+    { stage: 'classification', text: '对当前任务的建议', unauthorizedExact: false },
+    { stage: 'classification', text: '对当前任务的建议', unauthorizedExact: true },
+    { stage: 'wait', text: '继续等待', unauthorizedExact: false },
+    { stage: 'wait', text: '继续等待', unauthorizedExact: true },
+  ])('$stage 原生话题文字选择后，原卡超时不得再终止已推进的记录（精确 Ask 鉴权冲突=$unauthorizedExact）', async ({ stage, text, unauthorizedExact }) => {
+    const { ds, owner, other } = await collaborativeSession();
+    const { record } = modules.interruptions.stageCrossPrincipalInterruptionRecord({
+      session: ds.session, ownerTurnId: 'om_owner_active', owner, proposer: other,
+      message: { turnId: `om_${stage}_native_choice`, text: 'evidence', userPrompt: 'evidence', createdAt: new Date().toISOString() },
+    });
+    if (stage === 'wait') {
+      record.phase = 'awaiting_owner';
+      record.ownerWaitDeadlineAt = Date.now() - 1;
+    }
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    let ordinaryAskId: string | undefined;
+    if (unauthorizedExact) {
+      // The exact ordinary Ask wins candidate ordering but rejects `other`;
+      // the rootless XPI card must remain available to its authorized proposer.
+      void broker!.registerAsk({
+        larkAppId: ds.larkAppId, chatId: ds.chatId, rootMessageId: 'om_native_choice_topic',
+        sessionId: `ordinary-${stage}`, originKind: 'explicit', chatType: 'group',
+        answererOpenId: owner.requestUserOpenId, timeoutMs: 3_600_000,
+        questions: [{ prompt: 'ordinary exact question', multiSelect: false,
+          options: [{ key: 'yes', label: 'yes' }, { key: 'no', label: 'no' }] }],
+      });
+      const exactRoute = { larkAppId: ds.larkAppId, chatId: ds.chatId,
+        anchor: ds.chatId, messageRootId: 'om_native_choice_topic' };
+      await vi.waitFor(() => expect(broker!.listPendingAsksByAnchor(exactRoute)).toHaveLength(1));
+      ordinaryAskId = broker!.listPendingAsksByAnchor(exactRoute)[0]!.askId;
+    }
+    const driving = modules.daemon.__testOnly_driveCrossPrincipalInterruptions(ds);
+    await vi.waitFor(() => expect(mocks.registerHostAsk).toHaveBeenCalledTimes(1));
+    const pendingAsk = (await currentHosts(ds, hostOrigin(stage)))[0]!;
+    const originalCardDeadline = pendingAsk.deadlineAt;
+
+    // Move the human answer inside the card window, but far enough forward that
+    // the newly extended owner-wait deadline is strictly after the old card deadline.
+    await vi.advanceTimersByTimeAsync(1_000);
+    await modules.daemon.__testOnly_handleThreadReply({
+      sender: { sender_id: { open_id: other.requestUserOpenId }, sender_type: 'user' },
+      message: { message_id: `om_${stage}_choice`, chat_id: ds.chatId, chat_type: 'group', message_type: 'text',
+        root_id: 'om_native_choice_topic', parent_id: 'om_native_choice_parent', thread_id: 'omt_native_choice',
+        content: JSON.stringify({ text }), create_time: String(Date.now()) },
+    }, { chatId: ds.chatId, messageId: `om_${stage}_choice`, chatType: 'group', scope: 'chat',
+      anchor: ds.chatId, replyRootId: 'om_native_choice_topic', larkAppId: ds.larkAppId });
+
+    await vi.waitFor(() => expect(record.phase).toBe('awaiting_owner'));
+    const settledAfterText = broker!._getPending(pendingAsk.askId)?.settled === true;
+    const ordinarySettledAfterText = ordinaryAskId
+      ? broker!._getPending(ordinaryAskId)?.settled === true
+      : undefined;
+    const extendedDeadline = record.ownerWaitDeadlineAt;
+    await vi.advanceTimersByTimeAsync(originalCardDeadline - Date.now());
+    await driving;
+
+    expect({
+      settledAfterText,
+      ordinarySettledAfterText,
+      waitExtendedBeyondOldCardDeadline: extendedDeadline! > originalCardDeadline,
+      queueAfterOriginalCardTimeout: ds.session.crossPrincipalInterruptions?.map(item => item.id) ?? [],
+    }).toEqual({
+      settledAfterText: true,
+      ordinarySettledAfterText: unauthorizedExact ? false : undefined,
+      waitExtendedBeyondOldCardDeadline: true,
+      queueAfterOriginalCardTimeout: [record.id],
+    });
+  });
+
+  it.each(['classification', 'wait'] as const)('%s 的旧卡结果不得覆盖已经推进的 phase/round', async stage => {
+    const { ds, owner, other } = await collaborativeSession();
+    const { record } = modules.interruptions.stageCrossPrincipalInterruptionRecord({
+      session: ds.session, ownerTurnId: 'om_owner_active', owner, proposer: other,
+      message: { turnId: `om_${stage}_stale_result`, text: 'evidence', userPrompt: 'evidence', createdAt: new Date().toISOString() },
+    });
+    if (stage === 'wait') {
+      record.phase = 'awaiting_owner';
+      record.ownerWaitDeadlineAt = Date.now() - 1;
+    }
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    const driving = modules.daemon.__testOnly_driveCrossPrincipalInterruptions(ds);
+    await vi.waitFor(() => expect(mocks.registerHostAsk).toHaveBeenCalledTimes(1));
+    const pendingAsk = (await currentHosts(ds, hostOrigin(stage)))[0]!;
+    const originalCardDeadline = pendingAsk.deadlineAt;
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    if (stage === 'classification') {
+      modules.interruptions.markCrossPrincipalSuggestionWaiting(record, Date.now(), 600_000);
+    } else {
+      modules.interruptions.continueCrossPrincipalOwnerWait(record, Date.now(), 600_000);
+    }
+    const advancedPhase = record.phase;
+    const advancedRound = record.waitDecisionRound ?? 0;
+    await vi.advanceTimersByTimeAsync(originalCardDeadline - Date.now());
+    await driving;
+
+    expect({
+      advancedPhase,
+      advancedRound,
+      waitExtendedBeyondOldCardDeadline: record.ownerWaitDeadlineAt! > originalCardDeadline,
+      queueAfterOriginalCardTimeout: ds.session.crossPrincipalInterruptions?.map(item => item.id) ?? [],
+    }).toEqual({
+      advancedPhase: 'awaiting_owner',
+      advancedRound: stage === 'wait' ? 1 : 0,
+      waitExtendedBeyondOldCardDeadline: true,
+      queueAfterOriginalCardTimeout: [record.id],
+    });
+  });
+
+  it.each(['classification', 'wait'] as const)('%s 不得按注册顺序误答旧 session 的同 kind 卡', async stage => {
+    const { ds, other, record } = await stageHostScenario(stage);
+    const stale = registerManualHost(ds, hostOrigin(stage), other.requestUserOpenId, 3_600_000, 'stale-xpi-session');
+    const driving = modules.daemon.__testOnly_driveCrossPrincipalInterruptions(ds);
+    const [current] = await currentHosts(ds, hostOrigin(stage));
+    const originalCardDeadline = current.deadlineAt;
+    await vi.advanceTimersByTimeAsync(1_000);
+    await sendNativeChoice(ds, other, stage, stage === 'classification' ? '对当前任务的建议' : '继续等待');
+    await vi.advanceTimersByTimeAsync(0);
+    const staleResult = broker!._getPending(stale.askId)?.result?.kind;
+    const currentResult = broker!._getPending(current.askId)?.result?.kind;
+    await vi.advanceTimersByTimeAsync(originalCardDeadline - Date.now());
+    await driving;
+    expect({
+      staleResult,
+      currentResult,
+      queueAfterOriginalCardTimeout: ds.session.crossPrincipalInterruptions?.map(item => item.id) ?? [],
+    }).toEqual({ staleResult: undefined, currentResult: 'answered', queueAfterOriginalCardTimeout: [record.id] });
+  });
+
+  it('异 kind host 候选不得挡住当前 wait 卡接受继续等待', async () => {
+    const { ds, other, record } = await stageHostScenario('wait');
+    const wrongKind = registerManualHost(ds, 'host_cross_principal_classification', other.requestUserOpenId);
+    const driving = modules.daemon.__testOnly_driveCrossPrincipalInterruptions(ds);
+    const [current] = await currentHosts(ds, 'host_cross_principal_wait');
+    const originalCardDeadline = current.deadlineAt;
+    await vi.advanceTimersByTimeAsync(1_000);
+    await sendNativeChoice(ds, other, 'wait', '继续等待');
+    await vi.waitFor(() => expect(record.waitDecisionRound).toBe(1));
+    const wrongKindResult = broker!._getPending(wrongKind.askId)?.result?.kind;
+    const currentResult = broker!._getPending(current.askId)?.result?.kind;
+    await vi.advanceTimersByTimeAsync(originalCardDeadline - Date.now());
+    await driving;
+    expect({
+      wrongKindResult,
+      currentResult,
+      queueAfterOriginalCardTimeout: ds.session.crossPrincipalInterruptions?.map(item => item.id) ?? [],
+    }).toEqual({ wrongKindResult: undefined, currentResult: 'answered', queueAfterOriginalCardTimeout: [record.id] });
+  });
+
+  it('首张 host 候选已过期时仍可选择后续有效卡', async () => {
+    const { ds, owner, other, record } = await stageHostScenario('wait');
+    const expired = registerManualHost(ds, 'host_cross_principal_wait', other.requestUserOpenId, 500);
+    void broker!.registerAsk({
+      larkAppId: ds.larkAppId, chatId: ds.chatId, rootMessageId: 'om_native_choice_topic',
+      sessionId: 'ordinary-expired-coexist', originKind: 'explicit', chatType: 'group',
+      answererOpenId: owner.requestUserOpenId, timeoutMs: 3_600_000,
+      questions: [{ prompt: 'ordinary exact question', multiSelect: false,
+        options: [{ key: 'yes', label: 'yes' }, { key: 'no', label: 'no' }] }],
+    });
+    void modules.daemon.__testOnly_driveCrossPrincipalInterruptions(ds);
+    const [current] = (await currentHosts(ds, 'host_cross_principal_wait')).filter(ask => ask.askId !== expired.askId);
+    // Move past the first card deadline WITHOUT firing its timer: submission,
+    // not the timeout callback, must be what adjudicates it as expired.
+    vi.setSystemTime(Date.now() + 1_000);
+    await sendNativeChoice(ds, other, 'wait', '继续等待');
+    await vi.advanceTimersByTimeAsync(0);
+    expect({
+      expiredResult: broker!._getPending(expired.askId)?.result?.kind,
+      roundAfterText: record.waitDecisionRound ?? 0,
+      currentResult: broker!._getPending(current.askId)?.result?.kind,
+      queue: ds.session.crossPrincipalInterruptions?.map(item => item.id) ?? [],
+    }).toEqual({ expiredResult: 'timedOut', roundAfterText: 1, currentResult: 'answered', queue: [record.id] });
+  });
+
+  it.each([false, true])('多个有效同 kind host 未引用时不猜卡，显式引用后才结算目标卡（普通精确鉴权冲突=%s）', async ordinaryConflict => {
+    const { ds, owner, other, record } = await stageHostScenario('wait');
+    const otherWait = registerManualHost(ds, 'host_cross_principal_wait', other.requestUserOpenId);
+    if (ordinaryConflict) {
+      void broker!.registerAsk({
+        larkAppId: ds.larkAppId, chatId: ds.chatId, rootMessageId: 'om_native_choice_topic',
+        sessionId: 'ordinary-ambiguous-coexist', originKind: 'explicit', chatType: 'group',
+        answererOpenId: owner.requestUserOpenId, timeoutMs: 3_600_000,
+        questions: [{ prompt: 'ordinary exact question', multiSelect: false,
+          options: [{ key: 'yes', label: 'yes' }, { key: 'no', label: 'no' }] }],
+      });
+    }
+    const driving = modules.daemon.__testOnly_driveCrossPrincipalInterruptions(ds);
+    const current = (await currentHosts(ds, 'host_cross_principal_wait'))
+      .find(ask => ask.askId !== otherWait.askId)!;
+    const originalCardDeadline = current.deadlineAt;
+    const originalOwnerDeadline = record.ownerWaitDeadlineAt;
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    await sendNativeChoice(ds, other, 'wait', '继续等待');
+    const unquoted = {
+      otherResult: broker!._getPending(otherWait.askId)?.result?.kind,
+      currentResult: broker!._getPending(current.askId)?.result?.kind,
+      round: ds.session.crossPrincipalInterruptions?.[0]?.waitDecisionRound ?? 0,
+      deadlineUnchanged: ds.session.crossPrincipalInterruptions?.[0]?.ownerWaitDeadlineAt === originalOwnerDeadline,
+    };
+    expect(unquoted).toEqual({ otherResult: undefined, currentResult: undefined, round: 0, deadlineUnchanged: true });
+
+    await sendNativeChoice(ds, other, 'wait', '继续等待', current.cardMessageId);
+    await vi.waitFor(() => expect(ds.session.crossPrincipalInterruptions?.[0]?.waitDecisionRound).toBe(1));
+    const quoted = {
+      otherResult: broker!._getPending(otherWait.askId)?.result?.kind,
+      currentResult: broker!._getPending(current.askId)?.result?.kind,
+      ordinaryResult: ordinaryConflict ? broker!.listPendingAsksByAnchor({
+        larkAppId: ds.larkAppId, chatId: ds.chatId, anchor: ds.chatId, messageRootId: 'om_native_choice_topic',
+      })[0]?.result?.kind : undefined,
+    };
+    await vi.advanceTimersByTimeAsync(originalCardDeadline - Date.now());
+    await driving;
+    expect({
+      ...quoted,
+      queueAfterOriginalCardTimeout: ds.session.crossPrincipalInterruptions?.map(item => item.id) ?? [],
+    }).toEqual({ otherResult: undefined, currentResult: 'answered', ordinaryResult: undefined, queueAfterOriginalCardTimeout: [record.id] });
+  });
 });

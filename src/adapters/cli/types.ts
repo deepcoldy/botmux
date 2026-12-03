@@ -3,6 +3,7 @@ import type { TriggerUserAuthConfig } from '../../services/trigger-user-auth.js'
 import type { CodexServiceTier } from '../../services/codex-service-tier.js';
 import type { DebugModelCapabilities } from './model-catalog-json.js';
 import type { BackgroundTaskSignals, CodexBridgeEvent } from '../../services/codex-transcript.js';
+import type { BackendType } from '../backend/types.js';
 
 export interface PtyHandle {
   /** `false` means the backend rejected the write before it could confirm
@@ -14,12 +15,19 @@ export interface PtyHandle {
    *  occurred, so callers must treat false as ambiguous rather than proof that
    *  zero bytes landed. `void`/`true` means the write was issued. */
   sendText?(text: string): void | boolean;
+  /** Unframed bytes in one operation, without argv size limits. Only for CLIs
+   * with synchronous native text/key parsing; control bytes are caller-owned. */
+  sendUnbracketedText?(text: string): void | boolean;
   /** Send special keys via tmux send-keys, e.g. 'Enter', 'Escape', 'C-c' (tmux mode only).
    *  Returns `false` on an unconfirmed write (see sendText). */
   sendSpecialKeys?(...keys: string[]): void | boolean;
   /** Deliver one explicit bracketed-paste frame, preserving embedded newlines.
    * Unlike pasteText, this capability guarantees the boundary markers. */
   sendBracketedPaste?(text: string): void | boolean;
+  /** Deliver bracketed paste plus its submit Enter in ONE backend operation. No
+   * adapter delay or separate transport call may separate them. false/throw is
+   * ambiguous and must never cause an automatic replay. Used by Codex's terminal submit path. */
+  submitBracketedPaste?(text: string): void | boolean;
   /** Send multiple lines separated by a special soft-newline key in a single batch (tmux mode only). */
   sendLines?(lines: string[], softNewlineKey: string): void | boolean;
   /**
@@ -28,8 +36,10 @@ export interface PtyHandle {
    * double-Ctrl+C exit gestures can keep their own recovery outside the window.
    */
   readonly lastInjectedCancelAt?: number;
-  /** Paste text via tmux load-buffer + paste-buffer (auto-brackets if terminal supports it). */
-  pasteText?(text: string): void;
+  /** Paste text via tmux load-buffer + paste-buffer (auto-brackets if terminal supports it).
+   *  `false` means the backend could not confirm the paste: some bytes may
+   *  still have landed, so callers must not follow it with a submit key. */
+  pasteText?(text: string): void | boolean;
   /** Absolute path to Claude Code's session JSONL; set by worker for claude-code adapter.
    *  Used by writeInput to verify a paste+Enter actually committed (new user-content
    *  line appended) and retry Enter if not — rather than trusting fixed sleep timing. */
@@ -68,7 +78,13 @@ export type SubmitRecheckResult = boolean | {
    *  (see the Codex adapter). A candidate, never a binding: callers may use it
    *  only after independently proving the observed CLI process owns it. */
   unprovenCliSessionId?: string;
+  /** See the writeInput result's `proveConsumed` / `settleConsumed`. */
+  proveConsumed?: () => { cliSessionId?: string } | undefined;
+  settleConsumed?: () => void;
 };
+
+/** See {@link CliAdapter.sessionRenameSurface}. */
+export type SessionRenameSurface = 'settled' | 'unsubmitted' | 'occupied' | 'blocked' | 'unknown';
 
 /** What the adapter can prove about a failed runner-protocol write.
  *
@@ -88,13 +104,45 @@ export type RunnerSubmissionDisposition =
  * keep protocol ids separate from reply-routing ids. */
 export interface WriteInputContext {
   turnId?: string;
-  /** Owned, prompt-injected Codex input may carry a fresh correlation marker.
+  /** Commit worker-side turn/write state after the adapter's pre-write input
+   * checks, immediately before the actual paste. A pre-write refusal therefore
+   * leaves no durable turn, bridge mark, type-ahead or activation side effects.
+   * Returning false vetoes the paste when the worker's generation became stale. */
+  beforeSubmit?: () => boolean | void;
+  onInputPrepared?: (content: string) => void;
+  /** Transport acknowledged both paste and submit key; not a native receipt. */
+  onPasteAcknowledged?: () => void;
+  /** Durable replay identity. Runner adapters may forward this with turnId so
+   * late output from an older attempt cannot settle its successor. */
+  dispatchAttempt?: number;
+  /** Owned Codex input and adopted TRAE input may carry a fresh correlation marker.
    * An exact post-write history match then proves ownership even when the OS
    * sandbox prevents reading the CLI's open rollout file descriptors. */
   correlateTranscript?: true;
   trustedCaller?: TrustedCaller;
   /** codex-app only: this turn is authorized to steer into an active turn. */
   codexAppSteerable?: true;
+  /** Asked right before each submit key: has the CLI's input surface been
+   *  taken over meanwhile — TRAE's question page popping up between the paste
+   *  and its Enter — so the key would answer that page instead of submitting?
+   *  See TraeX's writeInput for how an adapter honours it. */
+  submitGuard?: SubmitGuard;
+}
+
+export interface SubmitGuard {
+  /** May reject before any paste bytes, after an adapter's awaited setup. */
+  beforeWrite?(): void;
+  /** A reason (shown to the user) while the surface is taken, else undefined.
+   *  `draft` = the message was pasted and its first Enter is pending (it sits
+   *  in the composer under the page); `retry` = a resend of an Enter that
+   *  may already have submitted. */
+  blocked(phase: 'draft' | 'retry'): Promise<string | undefined>;
+  /** False once the CLI this write started on is gone: stop waiting. */
+  current(): boolean;
+  /** How long a pasted draft may wait for the surface to come back. */
+  maxWaitMs: number;
+  /** Re-check cadence while waiting. */
+  pollMs: number;
 }
 
 /** A session discovered on disk that botmux can resume (import) into a topic —
@@ -125,7 +173,7 @@ export interface SkillDeliveryCapability {
 export interface McpGatewayInstallSpec {
   /** Stable CLI-global config file that receives the single `botmux` entry. */
   readonly configPath: string;
-  readonly format: 'codex-toml' | 'claude-json';
+  readonly format: 'codex-toml' | 'claude-json' | 'antigravity-json';
 }
 
 /** UTF-8 budget for a first prompt baked into launch argv.
@@ -164,6 +212,24 @@ export interface CliLaunchNotice {
   version: string;
   /** First version that accepts `flag`. */
   minVersion: string;
+}
+
+/** Options for {@link CliAdapter.detectModels}. */
+export interface CliModelDetectionOptions {
+  /** Effective process environment after inheritance and configured overlays. */
+  env?: NodeJS.ProcessEnv;
+  /** Botmux-owned global/Bot overlay promoted through Claude's --settings. */
+  settingsEnv?: NodeJS.ProcessEnv;
+  /** Claude only: false forbids falling back to the caller's implicit ~/.claude.
+   *  An explicit configDir remains allowed. Defaults to true for daemon probes. */
+  allowImplicitConfigRoot?: boolean;
+  /** `env` belongs to a separately launched core rather than this process:
+   *  the probe must run in it and inherit nothing from here. Set by the model
+   *  catalog when its caller probes for such a core (the WeCom Dashboard
+   *  configuration for its managed core). Adapters whose established probe
+   *  runs in this process's own environment switch to `env` only when this
+   *  is set; adapters that already use `env` may ignore it. */
+  isolatedEnv?: boolean;
 }
 
 export interface CliAdapter {
@@ -217,6 +283,12 @@ export interface CliAdapter {
      *  launch-time title flag may consume it; others should ignore it. */
     nativeSessionTitle?: string;
     botName?: string;
+    /** Resolved per-bot join bootstrap, frozen for this launch so native-title
+     * adapters can distinguish setup instructions from the first real task. */
+    groupJoinPrompt?: string;
+    /** Persisted normalized bootstrap used to recognize replay after its
+     * configured text changes between runner generations. */
+    groupJoinTitleBootstrap?: { digest: string; length: number };
     botOpenId?: string;
     /** This bot's larkAppId. Lets injectsSessionContext adapters (genius) resolve
      *  their per-bot built-in skill injection mode for the system-prompt catalog;
@@ -265,12 +337,19 @@ export interface CliAdapter {
      *  the identity routing_rules (no other bot to route to). Ignored for
      *  'send'. */
     solo?: boolean;
+    /** Lead-only chat manager session (claude-code only; ignored by other CLIs): block
+     *  file/web/agent tools, mount the dedicated lead-only guard plugin dir, append the lead-only prompt. */
+    leadOnly?: boolean;
     /** UI / response language for prompts injected into the CLI (e.g. zh / en). */
     locale?: import('../../i18n/index.js').Locale;
     /** Optional model name from BotConfig.model. Adapters whose CLI accepts a
      *  `--model` flag (or equivalent) inject it here; adapters whose CLI has no
      *  such concept simply ignore the field. Empty / undefined → CLI default. */
     model?: string;
+    /** Process-scoped Codex-compatible provider origin override. Used when the
+     *  active model provider shares an origin with a protected business target
+     *  and must enter through the session loopback HTTP bridge. */
+    modelProviderBaseUrlOverride?: { providerId: string; baseUrl: string };
     /** Optional per-bot turn timeout in milliseconds for runner-based adapters
      *  (dsh / MiniMax). Forwarded as `--turn-timeout-ms`; semantics belong to the runner;
      *  adapters without a runner turn timeout ignore the field. */
@@ -284,6 +363,11 @@ export interface CliAdapter {
      *  others ignore. Note the accepted set is per-CLI: `ultra` is codex/traex
      *  only — Claude Code rejects it with a warning, so its adapter filters. */
     reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
+    /** Codex App only: whether its runner may use the bare local
+     * `codex debug models` catalogue when a missing-thread resume falls back to
+     * a fresh thread/start. False for wrappers, Codex profiles and remote
+     * backends, whose actual provider the bare catalogue cannot attest. */
+    allowCodexReasoningCatalog?: boolean;
     /** Codex-only thread service tier. Missing inherits the executor's config. */
     codexProfile?: string;
     serviceTier?: CodexServiceTier;
@@ -292,6 +376,15 @@ export interface CliAdapter {
     modelBackendVariant?: 'standard' | 'max';
     /** When true, do not add adapter-default flags that bypass CLI approvals or disable sandboxing. */
     disableCliBypass?: boolean;
+    /** Version of the CLI binary this spawn will run ("1.17.11", "2.1.4", …), as
+     *  last probed by the daemon (`getCurrentCliVersion`). Adapters use it to gate
+     *  flags that only newer releases accept — passing an unknown flag makes some
+     *  CLIs print help and exit 1, which the daemon amplifies into a crash loop.
+     *  Missing or "unknown" means "not probed": adapters must then behave as if the
+     *  flag is unsupported (keep the old argv) rather than guess. */
+    cliVersion?: string;
+    /** True when attaching to an existing process; its version may differ from the installation. */
+    reattach?: boolean;
     /** Codex App only: restricted local browser extension bridge. */
     codexBrowser?: import('../../core/codex-browser-config.js').CodexBrowserConfig;
     /** Codex-family only: when true (default from the global `bypassCodexHookTrust`
@@ -350,6 +443,10 @@ export interface CliAdapter {
      *  prompt files can inspect the effective environment without mutating
      *  the worker process.env. */
     env?: NodeJS.ProcessEnv;
+    /** Composed session removals applied to the inherited environment BEFORE
+     *  `env` is overlaid. Adapters that resolve a config/data home while building
+     *  argv must apply the same ordering as the eventual CLI child environment. */
+    envUnset?: readonly string[];
     /** Extra arguments passed to the CLI via CLI_EXTRA_ARGS or configuration. */
     extraArgs?: string[];
     /** Explicit project trust override passed down to adapters with trust policies. */
@@ -387,8 +484,11 @@ export interface CliAdapter {
   /** Only meaningful with passesInitialPromptViaArgs. If set, prompts whose
    *  UTF-8 byte length is GREATER than this adapter-specific limit are not
    *  baked into launch args; the worker defers them to the normal post-start
-   *  input queue. This guards backend launchers (notably tmux) whose command
-   *  string limit can be much lower than OS ARG_MAX. */
+   *  input queue. The budget dates from the old inline tmux launch, whose
+   *  command string tmux capped far below OS ARG_MAX; panes now read the full
+   *  launch argv from a private pane-launch file, so that cap no longer binds
+   *  and the number is retained only to keep the args-baked vs queued split
+   *  unchanged. */
   readonly maxInitialPromptArgBytes?: number;
 
   /** Only meaningful with passesInitialPromptViaArgs. When true, the CLI
@@ -455,6 +555,26 @@ export interface CliAdapter {
     cliSessionId?: string;
   }): string | null;
 
+  /** Non-secret environment required by the local/copy-paste resume command.
+   * Callers apply it AFTER executable/wrapper decoration, so the string returned
+   * by buildResumeCommand keeps its existing grammar. `env` is the same per-bot
+   * overlay supplied to buildArgs, not a request to serialize the whole process
+   * environment. Implementations must allowlist individual location variables
+   * (never credentials/tokens) and return only those needed for resume. */
+  buildResumeCommandEnv?(opts: {
+    env?: NodeJS.ProcessEnv;
+    /** Removals applied to inherited values before the explicit `env` overlay,
+     *  matching buildArgs and the native child environment. */
+    envUnset?: readonly string[];
+  }): Readonly<Record<string, string>> | undefined;
+
+  /** Adapter-allowlisted variables that the copied/local resume shell must
+   *  actually unset, not merely leave without an assignment. */
+  buildResumeCommandEnvUnset?(opts: {
+    env?: NodeJS.ProcessEnv;
+    envUnset?: readonly string[];
+  }): readonly string[] | undefined;
+
   /** True when this adapter's `buildArgs` can only resume a PRECISE
    *  `resumeSessionId` — a resume without one silently starts a FRESH session
    *  (no `--continue` / "latest" fallback, which would risk loading a SIBLING
@@ -479,6 +599,14 @@ export interface CliAdapter {
    * handles (Antigravity after /fork). Prefer over the generic first-FD probe. */
   resolveActiveSessionId?(pty: Pick<PtyHandle, 'cliPid' | 'cliCwd'>): string | undefined;
 
+  /** Atomic identity + provenance when the adapter has both an authoritative
+   * native stream log and weaker process/fd discovery. Cold-resume policy must
+   * fence only the latter without rejecting a later native-log `/new`. */
+  resolveActiveSessionIdObservation?(pty: Pick<PtyHandle, 'cliPid' | 'cliCwd'>): {
+    sessionId: string;
+    source: 'native-log' | 'process-discovery';
+  } | undefined;
+
   /** True when this adapter finds the native session to resume by itself
    *  from the botmux session id (Kimi: its index + wire logs; the
    *  session it was started under), so no `cliSessionId` is needed. Whether a
@@ -486,6 +614,12 @@ export interface CliAdapter {
    *  answers; upper layers (resume receipt, closed card) ask it instead of
    *  assuming either way. */
   readonly resumeFindsOwnSession?: boolean;
+
+  /** This adapter performs asynchronous input-surface prechecks and invokes
+   * `context.beforeSubmit` only after they pass. The worker must therefore not
+   * also commit normal-write state through the transaction's early beforeWrite
+   * hook. Adapters without this capability retain the legacy beforeWrite path. */
+  readonly writeInputDefersPreparation?: true;
 
   /** Write user input to PTY. May fire writes asynchronously (e.g. Aiden delayed Enter).
    *  Resolves when all writes are complete.
@@ -518,7 +652,25 @@ export interface CliAdapter {
      *  terminal keybinding). Worker surfaces this immediately. */
     failureReason?: string;
     recheck?: () => SubmitRecheckResult | Promise<SubmitRecheckResult>;
+    /** The input may have landed but consumption is not proven yet: a read-only probe the worker
+     *  may poll later (without blocking the write path) for the same proof
+     *  `ownershipProven` would have carried. Returns the owned native session
+     *  once proven. Never re-sends input. */
+    proveConsumed?: () => { cliSessionId?: string } | undefined;
+    /** The probed input's turn reached its terminal unproven: release it so
+     *  it can no longer claim a record. */
+    settleConsumed?: () => void;
   }>;
+
+  /** Press the composer's SUBMIT key once for a draft already parked in the
+   *  input box (the cold-start late-SessionStart re-submit path). Must use the
+   *  same key resolution as {@link writeInput}: users can remap submit
+   *  (keybindings.json / CLAUDE_CODE_SUBMIT_KEY) and bind plain Enter to
+   *  chat:newline, in which case sending Enter would merely insert a newline.
+   *  Returns false when no terminal-sendable submit key is configured or the
+   *  backend could not confirm the send (ambiguous — callers must not retry on
+   *  a guess). Adapters without this method get a plain Enter. */
+  pressComposerSubmit?(pty: PtyHandle): boolean;
 
   /** Optional deterministic evidence that a slash-command LINE typed into the
    *  TUI (a bot startup command such as `/effort xhigh`) was executed, e.g.
@@ -528,6 +680,20 @@ export interface CliAdapter {
    *  Returns undefined when no such evidence is available — the worker then
    *  falls back to PTY evidence (output after the submit key, then the prompt). */
   commandExecutionProbe?(pty: PtyHandle, commandLine: string): (() => boolean) | undefined;
+
+  /** Wait for the first startup command to be accepted by a newly drawn TUI. */
+  readonly waitForStartupCommandInput?: (pty: PtyHandle, isCurrent: () => boolean) => Promise<void>;
+
+  /** Optional: a confirmation dialog the CLI raised for a startup-command LINE
+   *  botmux typed itself (e.g. Claude Code's "Change effort level?" prompt-cache
+   *  warning after `/effort max` in a resumed conversation). The worker passes
+   *  its authoritative screen while that command is still unconfirmed.
+   *  `accept: true` — the line's own argument already answers the dialog and
+   *  Enter on the focused option accepts it (the worker presses Enter);
+   *  `accept: false` — such a dialog is up but must stay for a person (the
+   *  queue stays held behind the command). null when no dialog for this line
+   *  is on screen. Pure and cheap: called at most once a second. */
+  startupCommandConfirmation?(screen: string, commandLine: string): { accept: boolean; detail: string } | null;
 
   /** Optional structured input path for adapters whose protocol can keep
    * application context out of the visible user message. The worker calls this
@@ -577,12 +743,14 @@ export interface CliAdapter {
     /** 待写入的配置文件路径（~ 由 installer 展开）。 */
     readonly configPath: string;
     /** 写入格式：决定 installer 如何合并进既有配置。 */
-    readonly format: 'claude-settings' | 'opencode-plugin' | 'opencode2-plugin' | 'grok-hooks' | 'zcode-hooks';
+    readonly format: 'claude-settings' | 'opencode-plugin' | 'opencode2-plugin' | 'grok-hooks' | 'zcode-hooks' | 'antigravity-hooks';
     /** 可选：SessionStart「真就绪」hook 命令。
      *  - claude-settings：写进全局 settings.json（兼进程级 --settings）
      *  - grok-hooks：写进 `~/.grok/hooks/*.json` 的 SessionStart
      *  命令缺 BOTMUX_* env 时静默 exit 0，不扰独立 CLI。 */
     readonly sessionStartCommand?: string;
+    /** 原生 Claude PreCompact 维护事件，不触发 prompt-ready。 */
+    readonly preCompactCommand?: string;
     /** 可选：UserPromptSubmit per-turn 上下文 hook 命令（#794）。
      *  - claude-settings：写进全局 settings.json 的 hooks.UserPromptSubmit
      *  hook 子进程按 stdin 的 prompt 内容指纹读回 daemon 预写的 sidecar，
@@ -600,6 +768,14 @@ export interface CliAdapter {
    *  skill 兜底）。注入机制由各 adapter 自行决定（Claude 走 --settings、
    *  OpenCode 走插件、CoCo 走 ensureAskHook）。 */
   readonly asksViaHook?: boolean;
+
+  /** The CLI's own native question page that the worker bridges to a Lark
+   *  question card on the terminal path (no RPC input): `traex` = TRAE CLI's
+   *  `AskUserQuestion` "Questions" panel (utils/traex-question-page.ts). While
+   *  it is on screen queued input is held off it, the quiet screen does not
+   *  end the turn, and the card's answer is entered as verified keys
+   *  (core/traex-question-bridge.ts). Undefined = no such page. */
+  readonly nativeQuestionPage?: 'traex';
 
   /** 命令式 hook 安装钩子：适用于无法靠纯写文件完成、需要 spawn CLI 子命令的场景
    *  （CoCo 需要 `coco plugin install`）。声明式写文件的 CLI 用 `hookInstall`；本方法
@@ -700,6 +876,16 @@ export interface CliAdapter {
    * snapshot. Must reject stale prompts, loading, dialogs, and unsent drafts.
    * This only releases startup type-ahead; it never proves an idle/turn boundary. */
   readonly startupReadyFromHistory?: (history: string) => boolean;
+  /** Positive evidence, judged on the backend's own cells and cursor, that the
+   * input box is empty and accepts a write now: the verdict the adapter's
+   * writeInput enforces. When defined and the backend reports its input state,
+   * a fresh spawn's first write waits for it instead of readyPattern, and the
+   * first-prompt soft timeout releases on it. */
+  readonly inputBoxReady?: (state: { viewport: string; cursor: { x: number; y: number } }) => boolean;
+  /** The pre-write input-box check writeInput starts with, run on a spawn's
+   * opening input before it leaves the worker's queue: a refusal (the reason)
+   * keeps it queued until inputBoxReady holds again instead of failing it. */
+  readonly settleInputBox?: (pty: PtyHandle) => Promise<string | undefined>;
 
   /**
    * Longer PTY-silence window used ONLY before this CLI process's FIRST idle
@@ -801,11 +987,12 @@ export interface CliAdapter {
 
   /** True when this CLI supports a UserPromptSubmit hook whose additionalContext
    *  is injected as an INVISIBLE system-reminder (not rendered into the visible
-   *  transcript). When true and the per-bot `envelopeInjection` setting is
-   *  `auto`, the daemon moves the per-turn reminder/whiteboard blocks out of the
-   *  user turn text and into a sidecar that `botmux user-prompt-hook` reads back.
-   *  Only set for CLIs verified end-to-end; codex renders hook context as a
-   *  visible developer message and must NOT set this. */
+   *  transcript). Enabled by default on local loopback-capable backends when
+   *  non-zero prompt injection is active and the hook is installed: the daemon
+   *  moves per-turn metadata blocks out of user turn text into a sidecar that
+   *  `botmux user-prompt-hook` claims via IPC. Only set for CLIs verified
+   *  end-to-end; codex renders hook context as a visible developer message and
+   *  must NOT set this. */
   readonly supportsInvisiblePromptHook?: boolean;
 
   /** The adapter exposes a transcript-backed end-of-turn boundary that the
@@ -830,6 +1017,56 @@ export interface CliAdapter {
    *  and the screen decides, as it does without OSC 7501. */
   readonly programStatusSubmitAwaitsBusy?: boolean;
 
+  /** The CLI reports an OSC 7501 terminal state (idle) before its composer
+   *  accepts input: omp 18.10 reports `idle` from `InteractiveMode.init()`
+   *  before its `session_start` hooks run, and a paste + Enter in that window
+   *  is dropped while writeInput still reports success. When true, IdleDetector
+   *  ignores idle/done/error reports until this process has published a first
+   *  idle from other evidence (screen quiescence / transcript) or reported
+   *  `working`/`blocked`; startup readiness stays on the screen heuristics, as
+   *  with program status off. Later reports are authoritative as usual. */
+  readonly programStatusStartupIdleUntrusted?: boolean;
+
+  /** Lowest CLI release whose OSC 7501 reports were verified for this adapter.
+   *  The worker parses reports only for a spawn whose probed version
+   *  (`SpawnContext.cliVersion`) is at least this. An older, unknown or
+   *  unparsable version, an adopted pane (its process version is not the
+   *  probed install) and an RPC viewer keep the screen heuristics, exactly as
+   *  without OSC 7501. Undefined = no version gate. */
+  readonly programStatusMinVersion?: string;
+
+  /** OSC 7501 reports describe this CLI's input cycles, not its composer:
+   *  - before the first botmux write cycle (`IdleDetector.reset({ inputCycle })`)
+   *    every report is ignored and startup readiness stays on the adapter's
+   *    screen gates (only the latest root report is remembered, see
+   *    `IdleDetector.lastProgramStatusReport`);
+   *  - after each write cycle the screen decides idle until the CLI reports
+   *    busy (`working` / `blocked`); terminal reports in between are ignored;
+   *  - from that busy report on the reports are authoritative as usual.
+   *  A cycle re-armed while a busy report is held keeps authority. For CLIs
+   *  that acknowledge a retained `done` with `idle` on the first keystroke,
+   *  report nothing for commands that start no work (`/status`, `/clear`),
+   *  and whose startup reports do not track composer readiness. Do not
+   *  combine with `programStatusSubmitAwaitsBusy`. */
+  readonly programStatusFollowsInputCycle?: boolean;
+
+  /** While OSC 7501 reports `blocked` (an approval dialog owns the input),
+   *  queued input is not typed ahead into the running turn: Enter would pick
+   *  the dialog's default answer. It goes in after the turn's terminal report,
+   *  like any input queued while not type-ahead capable. A `kind=question`
+   *  block is not held here: the next message is its answer (an adapter whose
+   *  question page would only take it as a note declares `nativeQuestionPage`
+   *  instead). */
+  readonly programStatusBlockedHoldsInput?: boolean;
+
+  /** The transcript's own turn terminal (`assistant_final`, fed through
+   *  `IdleDetector.fireIdle`) ends the turn even while OSC 7501 still holds
+   *  `working`; authority is dropped and the screen decides until the next
+   *  report. `blocked` still vetoes it. For CLIs whose `working` also covers
+   *  work beyond the botmux turn (Codex keeps active goals and pending
+   *  follow-ups `working`) and that have an exact transcript terminal. */
+  readonly programStatusYieldsToTranscriptTerminal?: boolean;
+
   /** A structured terminal closes the business turn but does not by itself
    *  prove the PTY composer is writable. On an authoritative local screen,
    *  require fresh composer evidence (`staticBusyClearPattern`, falling back
@@ -844,6 +1081,43 @@ export interface CliAdapter {
    *  The ambiguous item is never replayed by this fence; only later queued
    *  inputs survive for explicit recovery. */
   readonly quarantineUnconfirmedSubmits?: boolean;
+
+  /** The authoritative viewport proves the CLI still holds input it has
+   *  already taken and will start by itself: it is busy with earlier work, or
+   *  its own send queue is drawn (Doubao parks an Enter pressed during a turn
+   *  and writes the native user record only when that turn ends). While this
+   *  holds, unstarted structured heads keep their pre-start lease (bounded
+   *  from each mark), instead of being reported uncollected 20s after the
+   *  write. Undefined = no such evidence; leases run on their normal clock.
+   *  Contract: the CLI sends held input in submit order. A head the screen
+   *  showed NOT held after its write settled is not covered by a later busy
+   *  screen, and a receipt for a later input expires every earlier unstarted
+   *  head at once. */
+  screenHoldsSubmittedInput?(screen: string): boolean;
+
+  /** The authoritative viewport proves the CLI holds no pending input at all:
+   *  its composer is empty and it is neither busy nor showing queued input.
+   *  For an adapter that quarantines unconfirmed submits, two consecutive
+   *  receipt rechecks seeing this (receipt still missing) mean the parked
+   *  draft was cleared or replaced by hand; the quarantine and the turn's
+   *  attribution are released so later input is no longer held. */
+  screenShowsNoPendingInput?(screen: string): boolean;
+
+  /** Which blocking pages this CLI renders, as recognised by
+   *  `classifyStuckPage(screen, family)` (utils/stuck-detector.ts):
+   *  `codex-family` = the codex_core hook-review / migration / session-lock
+   *  pages; `kimi` = Kimi Code's cache-expiry menu. Opts the session into the
+   *  "CLI is stuck" card: queued input is held off any of those pages and the
+   *  card offers the page's safe keys (core/stuck-page-catalog.ts). Pages are
+   *  read as this family's only. Undefined = only the legacy hook-review input
+   *  hold, never a card. */
+  readonly stuckPageFamily?: import('../../utils/stuck-detector.js').StuckPageFamily;
+
+  /** The CLI's own prediction of the user's next input, read from the
+   *  rendered input box of an idle screen (cells, so dim/inverse attributes
+   *  survive). Undefined = none on screen or not recognised; adapters without
+   *  it never offer a next-step suggestion. */
+  readonly promptSuggestion?: (rows: readonly import('../../utils/terminal-cells.js').ScreenRow[]) => string | undefined;
 
   /** The adapter PUBLISHES a structured `limited` screen_update from a machine
    *  rate-limit signal in its transcript (not from scraping screen text). When
@@ -904,19 +1178,20 @@ export interface CliAdapter {
    *  free-text option, so this list is curation, not a hard whitelist. */
   readonly modelChoices?: readonly string[];
 
-  /** Optional live model discovery: enumerate the models this CLI can actually
-   *  use right now (e.g. `traex debug models` prints its full catalogue as
+  /** Optional live model discovery: enumerate configured model candidates,
+   *  not a guarantee of successful API access (e.g. `traex debug models` prints its full catalogue as
    *  JSON). The dashboard model picker invokes it on demand for the SELECTED
    *  CLI only — never in a scan over all adapters — and merges the result with
    *  `modelChoices`. Contract:
    *  - MUST be fail-soft: return null on any error, timeout, or unparseable
    *    output, never throw (the caller falls back to `modelChoices`);
-   *  - MUST be self-contained: one short-lived subprocess (or pure file read)
-   *    with a tight timeout (≤10s) and a capped output buffer — catalogue
-   *    JSON can be hundreds of KB;
+   *  - MUST be self-contained: one short-lived subprocess, a pure file read, or
+   *    a short-timeout (≤10s) request to an endpoint the CLI itself is already
+   *    configured for, with a tight timeout and a capped output buffer —
+   *    catalogue JSON can be hundreds of KB;
    *  - absent = the CLI cannot enumerate its models; the picker shows
    *    `modelChoices` only. */
-  readonly detectModels?: () => Promise<readonly string[] | null>;
+  readonly detectModels?: (options?: CliModelDetectionOptions) => Promise<readonly string[] | null>;
 
   /** Optional richer form of {@link detectModels}. Adapters that already parse
    *  a model catalogue should implement this and derive detectModels from it,
@@ -1068,6 +1343,14 @@ export interface CliAdapter {
      *  (claude-family), before parsing — so a host with many live sessions still
      *  surfaces `limit` resumable ones instead of being starved by exclusion. */
     exclude?: ReadonlySet<string>;
+    /** Effective bot env (when the adapter's session store relocates with per-bot
+     *  env such as `ATOMCODE_HOME`). Omitted by legacy callers → `process.env`. */
+    env?: NodeJS.ProcessEnv;
+    /** Exact id from a direct `/adopt <id>` invocation (`acp-<native>` wire id
+     *  or the CLI's bare native id). When set, adapters that can narrow their
+     *  store scan return only that session and are not bounded by the display
+     *  `limit`; the display-cap listing calls omit it. */
+    targetId?: string;
   }): Promise<ResumableSession[]>;
 
   /** Optional CLI version command override. Defaults to `[resolvedBin, '--version']`. */
@@ -1084,6 +1367,48 @@ export interface CliAdapter {
    *  by the daemon. Undefined means this adapter has no proven native rename
    *  command and must never receive a best-guess slash command. */
   buildSessionRenameCommand?(title: string): string;
+
+  /** Where the native rename typed by `buildSessionRenameCommand` stands, read
+   *  from the backend's current viewport (and cursor when the backend reports
+   *  it) after its Enter: `settled` — the composer is an empty native input
+   *  again; `unsubmitted` — the composer still holds exactly `command` (the
+   *  Enter became a newline or never arrived), so one more Enter submits it;
+   *  `occupied` — an ordinary busy turn owns input; `blocked` — a dialog,
+   *  confirmation, non-empty draft or paste chip owns the input focus and must
+   *  never be released by the timeout; `unknown` — the viewport cannot be
+   *  classified. Undefined keeps the historical bounded fail-open for
+   *  CLIs/backends without this capability. */
+  sessionRenameSurface?(
+    evidence: { viewport: string; cursor?: { x: number; y: number } },
+    command: string,
+  ): SessionRenameSurface;
+
+  /** Armed right before `command` is typed; the probe turns true once the CLI
+   *  durably recorded that exact title for `cliSessionId` (Codex/TRAE
+   *  `session_index.jsonl`). Missing native identity must disable the probe:
+   *  a same-title record from another thread is not evidence. A matching
+   *  receipt can settle an empty or unrecognised composer, never an occupied
+   *  one or an exact command still waiting in the composer. */
+  watchSessionRename?(
+    command: string,
+    context: {
+      /** Resolve at every poll: persistent reattach may prove native identity
+       * only after the rename was typed. The original byte baseline is kept. */
+      getCliSessionId: () => string | undefined;
+      /** Optional byte offset for a receipt watcher. Omitted means the current
+       * index size when armed. Recovery arms BEFORE reading the input surface
+       * and reuses that one probe across unknown retries, so a receipt in any
+       * intervening window counts; historical same-title receipts never prove
+       * that a surviving draft executed. */
+      fromByte?: number;
+    },
+  ): () => boolean;
+
+  /** CLI-native command that makes the CLI name the current interactive
+   *  session itself (Claude Code: a bare `/rename` derives a name from the
+   *  conversation). Botmux types it verbatim when `/rename` arrives without a
+   *  title. Undefined means a bare `/rename` keeps botmux's usage reply. */
+  readonly sessionAutoRenameCommand?: string;
 
   /** Structured-transcript bridge capability (see {@link StructuredBridgeSpec}).
    *  Declared by CLIs whose final answer can be harvested from an append-only
@@ -1106,6 +1431,7 @@ export type StructuredBridgeAttachMode =
 
 /** One incremental drain of a path-addressed transcript. */
 export interface StructuredBridgeDrainResult {
+  latestGoal?: import('../../services/native-goal-state.js').NativeGoalState | null;
   events: CodexBridgeEvent[];
   /** Byte offset of the last fully parsed line; hand it back as the next `offset`. */
   newOffset: number;
@@ -1121,10 +1447,16 @@ export interface StructuredBridgeDrainContext {
   /** Terminal `/adopt`: the drainer must post transcript text verbatim (no
    *  synthesised bare-sentinel). */
   adoptMode: boolean;
+  /** Effective backend used to submit the session's input. */
+  backendType?: BackendType;
+  /** The worker may have tagged managed raw-PTY Cursor inputs. */
+  cursorInputMarkers?: boolean;
   /** `state` returned by the previous drain; undefined right after attach/detach. */
   state: unknown;
   /** Release a provisionally held trailing final (drivers that hold one). */
   flushTrailingFinal?: boolean;
+  /** Candidate observed by a quiet viewport probe (Antigravity only). */
+  expectedTrailingFinal?: { uuid: string; offset: number };
   /** Number of turns the ATTRIBUTION QUEUE currently holds as started with no
    *  terminal yet, measured by the worker immediately before the drain.
    *  Drivers whose user and final records live in SEPARATE files (doubao:
@@ -1135,6 +1467,21 @@ export interface StructuredBridgeDrainContext {
    *  any transcript record (Esc interrupt), which a file-derived counter can
    *  never observe and would then over-count forever. */
   openTurns?: number;
+  /** Whether a native user record with this text would start a turn the
+   *  attribution queue is waiting for (non-adopt; complete normalised input
+   *  containment, not merely the shared envelope-prefix fingerprint). Lets a
+   *  two-file driver tell botmux's request row, whose prompt record has not
+   *  been read yet, from an old retry or any other user row. */
+  ownsNativeInput?: (text: string) => boolean;
+  /** Legacy ownership fallback for journal-restored marks whose full input was
+   *  deliberately not persisted. The driver additionally applies the original
+   *  same-text retry digest guard before using this weaker proof. */
+  ownsNativeInputByFingerprint?: (text: string) => boolean;
+  /** Exact queue owner of a native request row. The driver persists only this
+   *  identity with its parked offset, so later receipt/prune operations do not
+   *  assume that the first unstarted queue head owns the row. */
+  nativeInputOwner?: (text: string, requireCompleteInput: boolean) =>
+    { turnId: string; dispatchAttempt?: number } | undefined;
 }
 
 /**
@@ -1147,6 +1494,14 @@ export interface StructuredBridgeDrainContext {
 export interface StructuredBridgeSpec {
   /** Incrementally read the transcript at `path` from `offset`. */
   drain(path: string, offset: number, ctx: StructuredBridgeDrainContext): StructuredBridgeDrainResult;
+  /** Pure view of the driver state: the driver is waiting at a native record
+   *  of the NEXT pending input whose prompt record has not been read yet
+   *  (Doubao: a request row ahead of its assignment section). The worker keeps
+   *  that head's pre-start lease alive meanwhile. */
+  awaitsPendingInput?(state: unknown): boolean;
+  /** Queue identity of the native row on which awaitsPendingInput is parked.
+   *  Undefined for legacy driver state that predates explicit ownership. */
+  pendingInputOwner?(state: unknown): { turnId: string; dispatchAttempt?: number } | undefined;
   /**
    * When the worker commits `result.state` back into its single state slot:
    *  - `'drain'`: on every drain, including the one-off attach-time drains
@@ -1158,7 +1513,7 @@ export interface StructuredBridgeSpec {
   readonly stateCommit?: 'drain' | 'ingest';
   /** Transcript discovery. Lookups by session id are tried before pid. */
   readonly locate: {
-    bySessionId(sessionId: string, cwd?: string): string | undefined;
+    bySessionId(sessionId: string, cwd?: string, nativeSessionDir?: string): string | undefined;
     /** Absent for drivers addressed only by id (oh-my-pi, ebsd). */
     byPid?(pid: number): string | undefined;
   };
@@ -1195,7 +1550,7 @@ export interface StructuredBridgeSpec {
   };
 }
 
-export type CliId = 'claude-code' | 'seed' | 'relay' | 'aiden' | 'coco' | 'codex' | 'codex-app' | 'cursor' | 'genius' | 'opencode' | 'opencode2' | 'mimocode' | 'antigravity' | 'mtr' | 'hermes' | 'mira' | 'mir' | 'traex' | 'pi' | 'copilot' | 'oh-my-pi' | 'ebsd' | 'kimi' | 'grok' | 'kiro-cli' | 'riff' | 'reasonix' | 'dsh' | 'dsh-tui' | 'mojo' | 'minimax' | 'remote-runner' | 'codem' | 'zcode' | 'doubao';
+export type CliId = 'claude-code' | 'seed' | 'relay' | 'aiden' | 'coco' | 'codex' | 'codex-app' | 'cursor' | 'genius' | 'opencode' | 'opencode2' | 'mimocode' | 'antigravity' | 'mtr' | 'hermes' | 'mira' | 'mir' | 'traex' | 'pi' | 'copilot' | 'oh-my-pi' | 'ebsd' | 'kimi' | 'grok' | 'kiro-cli' | 'riff' | 'reasonix' | 'dsh' | 'dsh-tui' | 'mojo' | 'minimax' | 'remote-runner' | 'codem' | 'zcode' | 'doubao' | 'nca' | 'atomcode';
 
 /**
  * "这个 CLI 是不是 Codex App" 的唯一字面量出口（CliId 级判定）。

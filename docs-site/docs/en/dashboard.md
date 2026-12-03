@@ -36,7 +36,7 @@ The token is a login credential, like a long-lived key:
 
 | How you deploy | What the link looks like | Why |
 |---|---|---|
-| Bound to the central platform (remote access on and bound) | `https://m-<machineId>.<platform-domain>/`, **no token** | The platform sends you through single sign-on first and knows who you are. The token does nothing here and would only be a leak risk |
+| Bound to the [central platform](/en/platform) (remote access on and bound) | `https://m-<machineId>.<platform-domain>/`, **no token** | The platform sends you through single sign-on first and knows who you are. The token does nothing here and would only be a leak risk |
 | Your own reverse proxy (`BOTMUX_PUBLIC_URL`) or a Devbox short link | `https://<your-domain>/?t=<token>`, **with token** | The proxy only forwards requests and does not identify you, so the token is the only ticket in |
 | LAN only | `http://<lan-ip>:7891/?t=<token>`, **with token** | Same as above |
 
@@ -161,7 +161,7 @@ Common actions:
 
 - **New Chat**: pick the bots to add, and optionally bind a working directory (new threads start right there instead of asking you to pick a repo). After creating the group botmux adds you and tries to transfer group ownership to you.
 - **Duplicate**: create another group with the same bots, bound directory, and chat roles in one click.
-- **Manage**: opens the group settings drawer with five tabs:
+- **Manage**: opens the group settings drawer with six tabs:
 
 | Tab | Contents |
 |---|---|
@@ -169,6 +169,7 @@ Common actions:
 | Bot settings | Per bot for this group: reply mode, Oncall, default model for new threads, serial handling of multi-person messages, idle auto-close, run cards, pinning the live card |
 | Collaboration | Standard group (bots respond independently) or Project group (one coordinator bot orchestrates, each subtask gets its own thread) |
 | Member access | Managed from one bot's point of view: multi-select members for a **batch grant** (up to 50 at a time, optional message quota and duration, membership re-checked before writing), a **whole-chat grant** (same as sending a bare `/grant` in the group), and **Block / Unblock** for a single member |
+| Recall messages | Pick one of the bots in the chat and page through the group's messages (or open a topic to read replies). You can only select messages sent by that bot **itself**, up to 50 per batch, with a success or failure result for each message. Lark's recall time limit applies |
 | Leave / Disband | Have selected bots leave, or disband the group (only works when a bot is the owner). Related sessions are cleaned up automatically |
 
 ### Serial input and idle close
@@ -376,7 +377,7 @@ These fields only appear in session data from `/api/sessions` and `/events`; the
 
 | Field | Meaning |
 |------|---------|
-| `backendType` | The backend used at the latest launch (`pty` / `tmux` / `herdr` / `zellij` / `zmx`), for filtering and display; it may change after a cold resume if the config changed |
+| `backendType` | The backend used at the latest launch (`pty` / `tmux` / `herdr` / `zellij` / `zmx` / `hc`), for filtering and display; it may change after a cold resume if the config changed |
 | `backendSessionName` | Present only for managed persistent-backend sessions; currently `bmx-<first 8 chars of sessionId>`. PTY sessions, adopted sessions, and some old rows lack it. It is locator information only and **does not mean the process or socket is still alive** |
 | `titleUpdatedAt` | When the title was last updated (ISO-8601) |
 | `titleSource` | Where the title came from: `initial` / `user` / `agent` / `cli` / `dashboard` / `system`. For display and debugging only, **not usable as identity or audit evidence** |

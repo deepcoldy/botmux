@@ -64,7 +64,9 @@ export interface GroupContextDeliveryBinding {
 export type GroupContextNativeInputProofKind =
   | 'codex_history_match'
   | 'codex_rpc_turn_start'
-  | 'claude_transcript_user_record';
+  | 'codex_rpc_turn_steer'
+  | 'claude_transcript_user_record'
+  | 'antigravity_transcript_user_input';
 
 export interface GroupContextNativeInputProof {
   kind: GroupContextNativeInputProofKind;
@@ -73,7 +75,8 @@ export interface GroupContextNativeInputProof {
 }
 
 export const GROUP_CONTEXT_NATIVE_INPUT_PROOF_KINDS: readonly GroupContextNativeInputProofKind[] = [
-  'codex_history_match', 'codex_rpc_turn_start', 'claude_transcript_user_record',
+  'codex_history_match', 'codex_rpc_turn_start', 'codex_rpc_turn_steer', 'claude_transcript_user_record',
+  'antigravity_transcript_user_input',
 ];
 
 interface StoredContext {
@@ -383,7 +386,7 @@ function normalizePrepared(value: unknown): PreparedGroupContext {
       throw new Error('Invalid prepared group context attachments');
     }
     attachments = input.attachments.map(attachment => {
-      if (!attachment || !['image', 'file'].includes(attachment.type)
+      if (!attachment || !['image', 'file', 'video'].includes(attachment.type)
         || !validIdentity(attachment.path) || typeof attachment.name !== 'string'
         || (attachment.resourceKey !== undefined && typeof attachment.resourceKey !== 'string')
         || (attachment.mimeType !== undefined && typeof attachment.mimeType !== 'string')) {

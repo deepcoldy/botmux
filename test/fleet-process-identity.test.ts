@@ -25,6 +25,10 @@ describe('fleet process identity', () => {
     expect(builtinFleetEntryMatches('daemon', '/new/botmux __dashboard')).toBe(false);
     expect(builtinFleetEntryMatches('daemon', '/tmp/index-daemon.js.backup')).toBe(false);
     expect(builtinFleetEntryMatches('dashboard', '/usr/bin/node /new/dist/index-dashboard.js')).toBe(true);
+    expect(builtinFleetEntryMatches('topic-indexer', '/usr/bin/node /old/dist/index-topic-indexer.js')).toBe(true);
+    expect(builtinFleetEntryMatches('topic-indexer', '/new/botmux __topic-indexer')).toBe(true);
+    expect(builtinFleetEntryMatches('topic-indexer', '/new/botmux __daemon')).toBe(false);
+    expect(builtinFleetEntryMatches('topic-indexer', '/new/botmux __topic-indexer-helper')).toBe(false);
     expect(builtinFleetEntryMatches('supervisor', '/usr/bin/node /old/dist/index-supervisor.js')).toBe(true);
     expect(builtinFleetEntryMatches('supervisor', '/new/botmux __supervisor')).toBe(true);
     expect(builtinFleetEntryMatches('supervisor', '/new/botmux __supervisor-helper')).toBe(false);
@@ -130,6 +134,22 @@ describe('fleet process identity', () => {
     );
     expect(ok).toBe(true);
     expect(kill).toHaveBeenCalledOnce();
+    expect(kill).toHaveBeenCalledWith(61, 'SIGTERM');
+  });
+
+  it('uses a recorded legacy format for both inspection and signal attestation', () => {
+    const legacy = 'Fri Nov 27 19:32:34 2026';
+    const deps: FleetProcessIdentityRuntime = {
+      readIdentity: (_pid, recorded) => recorded === legacy ? legacy : 'lstart-utc-v1:Fri Nov 27 11:32:34 2026',
+      readCommandLine: () => '/opt/botmux __supervisor',
+      readPidNamespace: () => undefined,
+      pidExists: () => true,
+    };
+    expect(inspectFleetProcess(61, legacy, undefined, () => true, deps, false)).toEqual({
+      status: 'exact', attestation: { pid: 61, processStart: legacy },
+    });
+    const kill = vi.spyOn(process, 'kill').mockImplementation((() => true) as typeof process.kill);
+    expect(signalAttestedFleetProcess({ pid: 61, processStart: legacy }, 'SIGTERM', deps)).toBe(true);
     expect(kill).toHaveBeenCalledWith(61, 'SIGTERM');
   });
 

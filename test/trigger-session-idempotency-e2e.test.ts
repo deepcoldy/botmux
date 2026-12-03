@@ -75,6 +75,7 @@ let forkShouldThrow = false;
 const mockForkWorker = vi.fn(() => { if (forkShouldThrow) throw new Error('injected fork failure'); });
 const mockCloseSession = vi.fn(async () => ({ ok: true, outcome: 'closed', alreadyClosed: false, known: true }));
 vi.mock('../src/core/worker-pool.js', () => ({
+  dshRuntimeForSession: vi.fn((): 'official' | 'tui' | undefined => undefined),
   forkWorker: (...a: any[]) => mockForkWorker(...a),
   sendWorkerInput: vi.fn(() => true),
   getCurrentCliVersion: vi.fn(() => 'test'),
@@ -142,6 +143,14 @@ describe('triggerSessionTurn — idempotency dispatch (real stores)', () => {
   it('same key + DIFFERENT payload → 409 idempotency_conflict, no second fork', async () => {
     await triggerSessionTurn(freshAsyncReq('k-3', 'payload A'), { larkAppId: APP, activeSessions: new Map() });
     const conflict = await triggerSessionTurn(freshAsyncReq('k-3', 'payload B'), { larkAppId: APP, activeSessions: new Map() });
+    expect(conflict.ok).toBe(false);
+    expect(conflict.errorCode).toBe('idempotency_conflict');
+    expect(mockForkWorker).toHaveBeenCalledTimes(1);
+  });
+
+  it('same key with a runAs person against a request without one → 409, no second fork', async () => {
+    await triggerSessionTurn(freshAsyncReq('k-runas'), { larkAppId: APP, activeSessions: new Map() });
+    const conflict = await triggerSessionTurn({ ...freshAsyncReq('k-runas'), runAs: 'ou_person' }, { larkAppId: APP, activeSessions: new Map() });
     expect(conflict.ok).toBe(false);
     expect(conflict.errorCode).toBe('idempotency_conflict');
     expect(mockForkWorker).toHaveBeenCalledTimes(1);

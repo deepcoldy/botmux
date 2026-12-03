@@ -1,16 +1,18 @@
 import { randomBytes } from 'node:crypto';
-import { chmodSync, lstatSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createServer, type Server as NetServer, type Socket } from 'node:net';
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import {
-  PluginMcpGateway,
-  type GatewayLinkRefRegistrationHandler,
-  type GatewayTrustedResultDeliveryHandler,
-  type GatewayTrustedTurnIdentityProvider,
+import type { Duplex } from 'node:stream';
+import type {
+  GatewayLinkRefRegistrationHandler,
+  GatewayTrustedResultDeliveryHandler,
+  GatewayTrustedResultStatusHandler,
+  GatewayTrustedTurnIdentityProvider,
+  GatewayReadOnlyPolicy,
 } from './gateway.js';
 import { acceptMcpGatewayHandshake, mcpGatewayAuthTokenPath } from './socket-auth.js';
-import { sessionMcpGatewaySocketDir } from './socket-dir.js';
+import { ensurePrivateGatewayDir, sessionMcpGatewaySocketDir } from './socket-dir.js';
+import type { ProtectedMcpWorkerPolicy } from '../../protected-mcp-capabilities.js';
 
 export interface SessionMcpGatewayHost {
   socketPath: string;
@@ -32,33 +34,13 @@ export function sessionMcpGatewayPathRegex(
 }
 
 export {
+  ensurePrivateGatewayDir,
   pinSessionMcpGatewaySocketRoot,
   sessionMcpGatewaySocketDir,
   sessionMcpGatewaySocketPath,
   sessionMcpGatewaySocketRoot,
+  sessionProtectedHttpEgressSocketPath,
 } from './socket-dir.js';
-
-/** Create-or-verify the deterministic socket directory. Fail closed on
- *  anything that is not a 0700 directory owned by this uid: a symlink or a
- *  foreign-owned squat must abort session startup rather than let the Gateway
- *  serve (or the token be written) through an attacker-controlled path. */
-function ensurePrivateGatewayDir(dir: string): void {
-  try {
-    mkdirSync(dir, { mode: 0o700 });
-    return;
-  } catch (err: any) {
-    if (err?.code !== 'EEXIST') throw err;
-  }
-  const stat = lstatSync(dir);
-  if (!stat.isDirectory()) {
-    throw new Error(`Gateway socket dir ${dir} exists and is not a directory (planted symlink/file?)`);
-  }
-  const uid = process.getuid?.();
-  if (uid !== undefined && stat.uid !== uid) {
-    throw new Error(`Gateway socket dir ${dir} is owned by uid ${stat.uid} (expected ${uid})`);
-  }
-  if ((stat.mode & 0o077) !== 0) chmodSync(dir, 0o700);
-}
 
 /** Rotate the Gateway auth token atomically (tmp + rename) so a relay that
  *  re-reads the file mid-rotation always sees either the old or the new token,
@@ -82,9 +64,21 @@ export async function startSessionMcpGatewayHost(opts: {
   dataDir: string;
   trustedTurnIdentity?: GatewayTrustedTurnIdentityProvider;
   trustedResultDelivery?: GatewayTrustedResultDeliveryHandler;
+  trustedResultStatus?: GatewayTrustedResultStatusHandler;
+  protectedResultDeliveryAvailable?: () => boolean;
   linkRefRegistration?: GatewayLinkRefRegistrationHandler;
+  requestProtectedSecretChannel?: (capabilityId: string) => Promise<Duplex>;
+  protectedMcpPolicy?: ProtectedMcpWorkerPolicy;
+  protectedEgressSocketPath?: string;
+  readOnly?: GatewayReadOnlyPolicy;
   onError?: (error: Error) => void;
 }): Promise<SessionMcpGatewayHost> {
+  // Workers also import this module for socket paths. Load the SDK only
+  // when a session starts a gateway, before changing socket or token files.
+  const [{ StdioServerTransport }, { PluginMcpGateway }] = await Promise.all([
+    import('@modelcontextprotocol/sdk/server/stdio.js'),
+    import('./gateway.js'),
+  ]);
   const socketDir = sessionMcpGatewaySocketDir(opts.sessionId, opts.dataDir);
   const socketPath = join(socketDir, 'g.sock');
   ensurePrivateGatewayDir(socketDir);
@@ -116,7 +110,13 @@ export async function startSessionMcpGatewayHost(opts: {
       }, {
         trustedTurnIdentity: opts.trustedTurnIdentity,
         trustedResultDelivery: opts.trustedResultDelivery,
+        trustedResultStatus: opts.trustedResultStatus,
+        protectedResultDeliveryAvailable: opts.protectedResultDeliveryAvailable,
         linkRefRegistration: opts.linkRefRegistration,
+        requestProtectedSecretChannel: opts.requestProtectedSecretChannel,
+        protectedMcpPolicy: opts.protectedMcpPolicy,
+        protectedEgressSocketPath: opts.protectedEgressSocketPath,
+        readOnly: opts.readOnly,
       });
       let gatewayClose: Promise<void> | undefined;
       const closeGateway = (): Promise<void> => {

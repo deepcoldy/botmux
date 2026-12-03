@@ -67,8 +67,41 @@ async function call(method: string, path: string, d: DecisionBoardApiDeps, body?
 }
 
 describe('handleDecisionBoardApi', () => {
+  it('close-in-chat only forwards confirmation/version with trusted actor, never decision fields', async () => {
+    const d = deps({ canManageHost: false, identity: H5 });
+    const r = await call('POST', '/api/decision-board/cli_s/items/3/close-in-chat', d.deps,
+      { confirmed: true, baseRev: 5, key: 'A', text: 'forged note', submitter: 'forged' });
+    expect(r.out.status).toBe(200);
+    expect(d.calls).toHaveLength(1);
+    expect(d.calls[0].path).toBe('/api/decision-board/items/3/close-in-chat');
+    expect(JSON.parse(String(d.calls[0].init.body))).toEqual({ confirmed: true, baseRev: 5, submitter: 'u:on_owner' });
+    for (const body of [{ baseRev: 5 }, { confirmed: true, baseRev: '5' }, { confirmed: false, baseRev: 5 }]) {
+      expect((await call('POST', '/api/decision-board/cli_s/items/3/close-in-chat', d.deps, body)).out.status).toBe(400);
+    }
+    const denied = deps({ identity: null, canManageHost: false });
+    expect((await call('POST', '/api/decision-board/cli_s/items/3/close-in-chat', denied.deps, { confirmed: true, baseRev: 5 })).out.status).toBe(401);
+    expect(denied.calls).toEqual([]);
+    expect(d.calls).toHaveLength(1);
+    expect(workbenchH5Capability('POST', '/api/decision-board/cli_s/items/3/close-in-chat')).toBe('board.decide');
+  });
+
   it('不是看板路径不接手', async () => {
     expect((await call('GET', '/api/sessions', deps().deps)).handled).toBe(false);
+  });
+
+  it('本机外部客户端的 owner 路由不经 Dashboard 转发（管理身份和 H5 免登身份都一样）', async () => {
+    for (const over of [{}, { canManageHost: false, identity: H5 }]) {
+      const d = deps(over);
+      for (const [method, path] of [
+        ['GET', '/api/decision-board/cli_s/owner/items'],
+        ['GET', '/api/decision-board/cli_s/owner/items/3'],
+        ['POST', '/api/decision-board/cli_s/owner/items/3/decide'],
+      ] as const) {
+        const r = await call(method, path, d.deps, method === 'POST' ? { askKey: 'x', choice: 'A', requestId: 'req-00000001' } : undefined);
+        expect(r.out.status).toBe(404);
+      }
+      expect(d.calls).toEqual([]);
+    }
   });
 
   it('既不是管理身份也不是 H5 免登身份：401，不转发', async () => {
@@ -101,6 +134,17 @@ describe('handleDecisionBoardApi', () => {
     const local = deps();
     await call('POST', '/api/decision-board/cli_s/submit', local.deps, { nonce: 'n', items: [] });
     expect(JSON.parse(String(local.calls[0].init.body)).submitter).toBe('local');
+  });
+
+  it('存草稿时页面带的 askKey（写给哪一轮拍板）原样转给 daemon，迟到的保存才拦得住', async () => {
+    const d = deps();
+    await call('PUT', '/api/decision-board/cli_s/items/3/draft', d.deps, { text: 't', fileIds: [], baseRev: 2, askKey: '0123456789ab' });
+    expect(JSON.parse(String(d.calls[0].init.body))).toEqual({ author: 'owner', text: 't', fileIds: [], baseRev: 2, askKey: '0123456789ab' });
+    await call('PUT', '/api/decision-board/cli_s/items/3/draft', d.deps, { text: 't', fileIds: [], baseRev: 2, askKey: '' });
+    expect(JSON.parse(String(d.calls[1].init.body)).askKey).toBe('');
+    // 「只收进历史、不存成草稿」也要转过去，否则 daemon 会把迟到的图存成草稿、顶掉别的标签页的那份。
+    await call('PUT', '/api/decision-board/cli_s/items/3/draft', d.deps, { text: '', fileIds: ['f1'], baseRev: 2, askKey: '0123456789ab', archive: true });
+    expect(JSON.parse(String(d.calls[2].init.body))).toMatchObject({ archive: true, fileIds: ['f1'] });
   });
 
   it('写入要求 JSON 请求体；未知 bot 404', async () => {

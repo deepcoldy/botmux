@@ -1,7 +1,8 @@
+import { webhookCredentialProofHeader } from '../platform/webhook-user.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import type { TriggerRequest, TriggerResponse } from '../services/trigger-types.js';
-import { validateTriggerRequest } from '../services/trigger-types.js';
+import { hasTriggerIdentityClaim, validateTriggerRequest } from '../services/trigger-types.js';
 import {
   appendTriggerLog,
   type TriggerLogRequest,
@@ -103,9 +104,12 @@ export async function dispatchTriggerRequest(
   body: TriggerRequest,
   deps: TriggerApiDeps,
   logContext?: TriggerDispatchLogContext,
+  webhookUser?: { email: string; credentialProof?: string },
 ): Promise<{ status: number; body: TriggerResponse }> {
-  // Both turn and workflow are proxied by botId to the owning daemon's
-  // /api/trigger; the daemon IPC handler dispatches turn vs workflow.
+  // Both turn and workflow are proxied by botId to the owning daemon. Requests
+  // carrying host-only fields use /api/trigger/host, and requests carrying
+  // actorUnionId use /api/trigger/owner-union, so older daemons 404 rather than
+  // silently dropping them; the daemon IPC handler dispatches turn vs workflow.
   const botId = body.target.botId;
   if (!botId) {
     return {
@@ -114,12 +118,22 @@ export async function dispatchTriggerRequest(
     };
   }
 
+  const hostFields = body.runAs !== undefined || body.options?.workingDir !== undefined;
+  const ownerUnion = body.actorUnionId !== undefined;
+  let daemonPath = '/api/trigger';
+  if (webhookUser) daemonPath = '/api/trigger/webhook-user';
+  else if (ownerUnion) daemonPath = '/api/trigger/owner-union';
+  else if (hostFields) daemonPath = '/api/trigger/host';
+  else if (body.actor === 'owner') daemonPath = '/api/trigger/owner';
   let upstream: Response;
   try {
-    upstream = await deps.proxyToDaemon(botId, '/api/trigger', {
+    upstream = await deps.proxyToDaemon(botId, daemonPath, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body),
+      headers: {
+        'content-type': 'application/json',
+        ...(webhookUser?.credentialProof ? { [webhookCredentialProofHeader]: webhookUser.credentialProof } : {}),
+      },
+      body: JSON.stringify(webhookUser ? { ...body, runAs: webhookUser.email, payloadTrusted: undefined } : body),
     });
   } catch (error: any) {
     upstream = new Response(JSON.stringify({
@@ -142,6 +156,20 @@ export async function dispatchTriggerRequest(
     };
   }
 
+  if ((webhookUser || hostFields || ownerUnion) && upstream.status === 404 && parsed.errorCode === undefined) {
+    // An older daemon has no such route. Its router 404 carries no
+    // errorCode; a current daemon's session_not_found DOES, so do not mask that
+    // legitimate target failure as an upgrade problem.
+    upstream = new Response(JSON.stringify({
+      ok: false,
+      errorCode: 'daemon_upgrade_required',
+      error: webhookUser
+        ? 'target daemon does not support verified user webhooks; upgrade it before sending these requests'
+        : 'target daemon does not support runAs/options.workingDir/actorUnionId; upgrade it before using these fields',
+    }), { status: 503, headers: { 'content-type': 'application/json' } });
+    parsed = await upstream.json() as TriggerResponse;
+  }
+
   // Audit logging is BEST-EFFORT and must never reverse a delivery decision. By
   // this point the daemon has already accepted (or rejected) the turn, so a
   // throw here — disk full, EIO, EACCES — would turn a proven outcome into a 5xx
@@ -152,6 +180,7 @@ export async function dispatchTriggerRequest(
     appendTriggerLog({
       triggerId: parsed.triggerId ?? newTriggerId(),
       connectorId: body.source.connectorId,
+      ...(body.actor ? { actor: body.actor, sourceName: body.envelope.sourceName } : {}),
       requestId: logContext?.requestId ?? body.source.requestId,
       action: parsed.ok ? (parsed.action ?? 'delivered') : 'failed',
       status: parsed.ok ? 'ok' : 'error',
@@ -181,6 +210,7 @@ export async function handleDashboardTriggerApi(
   req: IncomingMessage,
   res: ServerResponse,
   deps: TriggerApiDeps,
+  allowOwnerActor = false,
 ): Promise<void> {
   let raw: unknown;
   try {
@@ -190,10 +220,20 @@ export async function handleDashboardTriggerApi(
     return jsonRes(res, 400, { ok: false, errorCode: 'bad_json', error });
   }
 
+  if (!allowOwnerActor && hasTriggerIdentityClaim(raw)) {
+    return jsonRes(res, 403, { ok: false, errorCode: 'actor_not_allowed', error: 'actor and runAs require the local Dashboard administrator token' });
+  }
   const valid = validateTriggerRequest(raw);
   if (!valid.ok) return jsonRes(res, valid.status, valid.body);
 
   const body = valid.request;
   const result = await dispatchTriggerRequest(body, deps);
   return jsonRes(res, result.status, result.body);
+}
+
+export async function rejectActorOnDeniedTrigger(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
+  const raw = await readJsonBodyWithLimit(req).catch(() => undefined);
+  if (!hasTriggerIdentityClaim(raw)) return false;
+  jsonRes(res, 403, { ok: false, errorCode: 'actor_not_allowed', error: 'actor and runAs require the local Dashboard administrator token' });
+  return true;
 }

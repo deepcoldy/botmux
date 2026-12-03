@@ -94,6 +94,7 @@ export const dashboardRoutes: DashboardRoute[] = [
   },
   pageRoute('workflows', '#/workflows', () => import('./v3-page.js'), 'renderV3RunsPage'),
   pageRoute('groups', '#/groups', () => import('./groups-page.js'), 'renderGroupsPage'),
+  pageRoute('federation', '#/federation', () => import('./federation-page.js'), 'renderFederationPage'),
   pageRoute('settings', '#/settings', () => import('./settings-page.js'), 'renderSettingsPage'),
   pageRoute('bot-defaults', '#/bot-defaults', () => import('./bot-defaults-page.js'), 'renderBotDefaultsPage'),
   // `#/agents`（复数）：`#/agent` 会被 startsWith 匹配吞掉 `#/agent-workbench`。
@@ -110,11 +111,14 @@ export const dashboardRoutes: DashboardRoute[] = [
   pageRoute('whiteboards', '#/whiteboards', () => import('./whiteboards-page.js'), 'renderWhiteboardsPage'),
   // 决策看板：`#/board`（汇总）、`#/board/<app>`、`#/board/<app>/<seq>`（详情）。没有别的路由以 `#/board` 开头。
   pageRoute('decision-board', '#/board', () => import('./decision-board-page.js'), 'renderDecisionBoardPage'),
+  // 任务分配总览（实时状态、画像卡片、分配记录与兜底换人链路）。
+  pageRoute('task-routing', '#/assign', () => import('./task-routing-page.js'), 'renderTaskRoutingPage'),
   pageRoute('doc-watches', '#/doc-watches', () => import('./doc-watches-page.js'), 'renderDocWatchesPage'),
   pageRoute('monitoring', '#/monitoring', () => import('./monitoring-page.js'), 'renderMonitoringPage'),
   pageRoute('sessions', '#/sessions', () => import('./sessions-page.js'), 'renderSessionsPage'),
   pageRoute('monitor-room', '#/monitor-room', () => import('./monitor-room.js'), 'renderMonitorRoomPage', true),
   pageRoute('insights', '#/insights', () => import('./insights-page.js'), 'renderInsightsPage'),
+  pageRoute('usage', '#/usage', () => import('./usage-page.js'), 'renderUsagePage'),
   pageRoute('feedback', '#/feedback', () => import('./feedback-page.js'), 'renderFeedbackPage'),
   pageRoute('terminal', '#/terminal', () => import('./terminal-page.js'), 'renderTerminalPage'),
 ];

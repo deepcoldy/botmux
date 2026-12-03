@@ -16,6 +16,7 @@ import { detectImageFormat } from '../../core/attachment-image-format.js';
 import { shellQuote } from '../../core/cli-launch-mode.js';
 import type { RiffHostBinding } from '../../services/riff-host-tools.js';
 import { RIFF_HOST_UNREACHABLE_HINT } from '../../services/riff-host-hint.js';
+import { t } from '../../i18n/index.js';
 
 /**
  * Fallback system prompt injected into every riff task when no explicit
@@ -24,7 +25,8 @@ import { RIFF_HOST_UNREACHABLE_HINT } from '../../services/riff-host-hint.js';
  * `botmux send` to reply (same as any other botmux-bridged CLI), not rely on
  * passive output capture. botmux is installed in the sandbox via setupCommands.
  */
-const DEFAULT_RIFF_SYSTEM_PROMPT = [
+function defaultRiffSystemPrompt(): string {
+  return [
   'You are running inside a botmux-bridged session: Feishu/Lark group ↔ riff agent sandbox.',
   'The user reads on Lark and cannot see your terminal output.',
   '',
@@ -35,8 +37,8 @@ const DEFAULT_RIFF_SYSTEM_PROMPT = [
   '',
   'IMPORTANT: `botmux send` / `botmux history` / `botmux quoted` / `botmux bots` are SHELL commands (CLI programs installed in $PATH), NOT MCP tools. Run them via the Bash tool — do not look for them in the MCP tool list.',
   '',
-  'To send a message to the user (the only way): run `botmux send "your message"` via Bash. Attach images with `--images /path`, files with `--files /path`.',
-  'Multi-line messages MUST use a heredoc — never `botmux send "line1\\nline2"`, since `\\n` may appear literally in Lark.',
+  "To send a message to the user (the only way): run `botmux send 'your message'` via Bash. Attach images with `--images /path`, files with `--files /path`.",
+  "Multi-line messages, or any message containing backticks (`code`), `$`, `$(...)`, or double quotes (even single-line), MUST use a quoted heredoc (`<<'EOF'`) / stdin or a UTF-8 `--content-file`. A short single line may use a single-quoted argument `botmux send '...'` ONLY when the body contains no single quote/apostrophe: an apostrophe such as `user's` closes the single quote early and the shell fails with an unmatched quote error, so `botmux send` is never invoked and the message is not delivered; a body containing an apostrophe MUST use the quoted heredoc or `--content-file`. Never put backticks/`$` inside double quotes `botmux send \"...\"` (shell command/variable expansion strips or executes them), and never write `botmux send \"line1\\nline2\"`, since `\\n` may appear literally in Lark.",
   "Correct multi-line example:\n  botmux send <<'EOF'\n  line 1\n  line 2\n  EOF",
   '',
   escapeXmlTagLikeTokens('Helpers: `botmux history` (read this session\'s history), `botmux quoted <message_id>` (fetch a quoted message), `botmux bots list` (list other bots in the group).'),
@@ -46,9 +48,11 @@ const DEFAULT_RIFF_SYSTEM_PROMPT = [
   'When to send: key conclusions, plans (wait for user approval before acting), final results, progress updates. A bare `print`/`echo` does NOT count as a reply.',
   'COMPLETION CONTRACT: a turn is complete ONLY after `botmux send` actually ran and printed ✓ success. Writing the answer solely in your final report/output does NOT reach the user — always run `botmux send` first, then summarize in the report.',
   'Keep final answers concise. For images/files: write them to disk then send via `botmux send --images/--files`.',
+  t('ai.followup.feishu_safe_emphasis', undefined, 'en'),
   '',
   'LAST-RESORT fallback (only if no host-tools binding is provided and the npm install itself fails): call the Feishu Open API directly with the injected BOTMUX_LARK_APP_ID/SECRET — fetch a tenant_access_token, then POST im/v1/messages?receive_id_type=chat_id to BOTMUX_CHAT_ID. Still never use non-BOTMUX credentials.',
-].join('\n');
+  ].join('\n');
+}
 
 /**
  * Mandatory setup commands run in the riff sandbox to ensure `botmux` is
@@ -58,10 +62,19 @@ const DEFAULT_RIFF_SYSTEM_PROMPT = [
  * so npm install works. Any user-configured setupCommands are appended AFTER
  * these mandatory commands.
  */
-/** riff（codex bridge）接受的思考等级档位——与服务端 shared/reasoningEffort 对齐。 */
+/** riff 接受的思考等级档位——与服务端 shared/reasoningEffort 对齐（codex 写入 model_reasoning_effort，claude 写入 CLAUDE_CODE_EFFORT_LEVEL）。 */
 export const RIFF_REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh'] as const;
 export const RIFF_SANDBOX_CLUSTERS = ['boe', 'cn'] as const;
 export type RiffSandboxCluster = typeof RIFF_SANDBOX_CLUSTERS[number];
+/** riff task-execute 支持的 harness / agent（与服务端 modelValidation 对齐；codex 默认，claude 支持 Claude Code 与 Gemini 4 强度）。 */
+export const RIFF_AGENTS = ['codex', 'claude'] as const;
+export type RiffAgent = typeof RIFF_AGENTS[number];
+/** 已下线的历史 riff agent（2026-07 服务端收敛前 bots.json 的可选值）：spawn 门禁放行、
+ *  派发时由 resolveRiffAgent 统一回落 codex，保证存量配置升级后仍可建会话。 */
+export const RIFF_RETIRED_AGENTS = ['aiden', 'aiden-claude', 'opencode'] as const;
+export function isRetiredRiffAgent(v: unknown): boolean {
+  return typeof v === 'string' && (RIFF_RETIRED_AGENTS as readonly string[]).includes(v);
+}
 
 const MANDATORY_SETUP_COMMANDS = [
   // Unconditional install/upgrade: a `which botmux` guard would skip the
@@ -82,12 +95,10 @@ export interface RiffBackendConfig {
   /** Worker-only dispatch factory. Never supplied by the Riff API or sandbox. */
   hostToolsBinding?: () => import('../../services/riff-host-tools.js').RiffHostBinding | undefined;
   templateId?: string;
-  /** @deprecated riff 服务端已收敛仅支持 codex（其它值 400）；本字段不再被读取，
-   *  任务一律以 agent=codex 创建。保留仅为兼容存量 bots.json。 */
+  /** riff task-execute 的执行引擎（`codex` 默认 / `claude`）。存量 bots.json 里的已下线值（`aiden` / `aiden-claude` / `opencode`，见 RIFF_RETIRED_AGENTS）会在运行时回落为 `codex`。 */
   agent?: string;
   model?: string;
-  /** codex 思考等级（low/medium/high/xhigh），写入沙箱 config.toml 的
-   *  model_reasoning_effort；留空走 riff 默认 medium。非法值静默丢弃。 */
+  /** 思考等级（low/medium/high/xhigh）：codex 写入沙箱 config.toml 的 model_reasoning_effort，claude 写入受控 flag settings 的 CLAUDE_CODE_EFFORT_LEVEL；留空走 riff 默认 medium。非法值静默丢弃。 */
   reasoningEffort?: string;
   /** Direct JWT token (takes precedence over jwtEnv). */
   jwt?: string;
@@ -175,7 +186,7 @@ export interface RiffBackendConfig {
    * System prompt injected into the riff task. Prepended to the userPrompt
    * (riff API has no separate system-prompt field) so the agent knows it is
    * running inside a botmux-bridged session. When unset, the built-in
-   * DEFAULT_RIFF_SYSTEM_PROMPT is used as a fallback.
+   * defaultRiffSystemPrompt() is used as a fallback.
    */
   systemPrompt?: string;
   /**
@@ -238,6 +249,17 @@ export function isValidRiffHostToolsUrl(v: unknown): v is string {
 
 export function isValidRiffSandboxCluster(v: unknown): v is RiffSandboxCluster {
   return RIFF_SANDBOX_CLUSTERS.includes(v as RiffSandboxCluster);
+}
+
+export function isValidRiffAgent(v: unknown): v is RiffAgent {
+  return RIFF_AGENTS.includes(v as RiffAgent);
+}
+
+/** Resolve the effective Riff `config.agent` for `/api/task-execute`.
+ *  Configured `codex` / `claude` pass through; unset or legacy retired values
+ *  (see RIFF_RETIRED_AGENTS, e.g. `aiden` in older `bots.json`) fall back to `codex`. */
+export function resolveRiffAgent(v: unknown): RiffAgent {
+  return isValidRiffAgent(v) ? v : 'codex';
 }
 
 /** Valid `riff.jwtHome` for the spawn gate: an absolute path, OR a blank string.
@@ -350,6 +372,29 @@ export function deriveRiffReposFromDirs(
 }
 
 /**
+ * task-cancel answers the same `{ success, error? }` envelope as the rest of
+ * the Riff API even with HTTP 200: the server returns 200 + `{ success:false }`
+ * for unknown/non-owned tasks, legacy read-only runners and runtime refusal
+ * (verified against the task-cancel route contract). Treating HTTP 200 as
+ * acceptance would make callers report a cancelled task that keeps running
+ * with the session's injected Lark credentials. Fail closed so the existing
+ * close reconciliation (queryRiffThreadTasks) can prove the terminal state.
+ */
+async function assertRiffCancelAccepted(resp: Response): Promise<void> {
+  if (!resp.ok) throw new Error(`task-cancel HTTP ${resp.status}`);
+  let body: { success?: unknown; error?: unknown } | null = null;
+  try {
+    body = (await resp.json()) as { success?: unknown; error?: unknown };
+  } catch {
+    throw new Error('task-cancel returned a non-JSON response');
+  }
+  if (body?.success !== true) {
+    const detail = typeof body?.error === 'string' && body.error.length > 0 ? `: ${body.error}` : '';
+    throw new Error(`task-cancel rejected${detail}`);
+  }
+}
+
+/**
  * Daemon-side orphan cancel: /close on a worker-less riff session must still
  * cancel the persisted remote task (the sandbox agent otherwise keeps running
  * with injected Lark credentials after the topic is closed). Bounded + one
@@ -373,13 +418,74 @@ export async function cancelRiffTaskById(
     const resp = await fetch(`${cfg.baseUrl}/api/task-cancel`, {
       method: 'POST', headers, body: JSON.stringify({ id: taskId }), signal: AbortSignal.timeout(4000),
     });
-    if (!resp.ok) throw new Error(`task-cancel HTTP ${resp.status}`);
+    await assertRiffCancelAccepted(resp);
   };
   try { await attempt(); return true; } catch {
     try { await attempt(); return true; } catch (err) {
       logger.warn(`[riff] orphan task-cancel failed (task ${taskId} may keep running remotely): ${err}`);
       return false;
     }
+  }
+}
+
+/** One task of a Riff thread, as seen by the daemon-side close reconciliation. */
+export interface RiffThreadTaskState {
+  id: string;
+  status?: string;
+  /** Status is one of TERMINAL_RIFF_STATUSES. Unknown or missing status is NOT
+   *  terminal: a state we cannot classify must not count as stopped. */
+  terminal: boolean;
+}
+
+/**
+ * Daemon-side listing of every task Riff holds under `threadId` (the worker
+ * sends the botmux sessionId as the thread id on task-execute). Used to prove a
+ * thread has nothing left running when the worker that tracked its in-flight
+ * requests is gone. Same identity rules as cancelRiffTaskById: a throwaway
+ * instance for JWT + lane headers, never a JWT refresh.
+ *
+ * Anything but a well-formed success envelope is an error, so an empty list
+ * always means "no tasks" and never "the query did not work".
+ */
+export async function queryRiffThreadTasks(
+  cfg: { baseUrl: string; jwt?: string; jwtEnv?: string; jwtHome?: string; extraHeaders?: Record<string, string> },
+  threadId: string,
+): Promise<{ ok: true; tasks: RiffThreadTaskState[] } | { ok: false; error: string }> {
+  try {
+    const headers: Record<string, string> = {};
+    const inst = new RiffBackend(cfg as RiffBackendConfig, 'thread-query');
+    const jwt = await inst['resolveJwt']({ allowRefresh: false });
+    if (jwt) headers['x-jwt-token'] = jwt;
+    inst['applyExtraHeaders'](headers);
+    const resp = await fetch(
+      `${cfg.baseUrl}/api/tasks?threadId=${encodeURIComponent(threadId)}&view=summary`,
+      { headers, signal: AbortSignal.timeout(8_000) },
+    );
+    if (!resp.ok) return { ok: false, error: `tasks query HTTP ${resp.status}` };
+    const body = (await resp.json()) as { success?: unknown; data?: unknown };
+    if (body?.success !== true || !Array.isArray(body.data)) {
+      return { ok: false, error: 'tasks query returned no task list' };
+    }
+    const tasks: RiffThreadTaskState[] = [];
+    for (const node of body.data as Array<{ id?: unknown; status?: unknown; threadId?: unknown }>) {
+      if (!node || typeof node.id !== 'string' || !node.id) {
+        return { ok: false, error: 'tasks query returned a task without an id' };
+      }
+      // A filter the server ignored would list other sessions' tasks; the
+      // caller would cancel them. Refuse the whole answer instead.
+      if (node.threadId !== undefined && node.threadId !== threadId) {
+        return { ok: false, error: 'tasks query returned a task from another thread' };
+      }
+      const status = typeof node.status === 'string' ? node.status : undefined;
+      tasks.push({
+        id: node.id,
+        ...(status !== undefined ? { status } : {}),
+        terminal: status !== undefined && TERMINAL_RIFF_STATUSES.has(status),
+      });
+    }
+    return { ok: true, tasks };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
 }
 
@@ -1086,6 +1192,17 @@ export class RiffBackend implements SessionBackend {
    * the prepare-close handshake so the daemon can persist a retry handle. */
   private closeFailureTaskId: string | null = null;
   private closeFailureError: string | null = null;
+  /** A create/follow-up that ended with no task id (a client timeout, a
+   *  dropped connection) and that nothing adopted since may still have created
+   *  a task server-side that this backend does not track. Until a close has
+   *  stopped everything running in the thread -- or the request's settle time
+   *  has passed with nothing running -- no close may report the remote as
+   *  stopped. Kept across close attempts: a retry must not forget it. */
+  private unansweredWrite: { sentAtMs: number; settleAtMs: number } | null = null;
+  /** Slack past a request's own fetch budget for Riff to finish creating the
+   *  task it accepted. A heuristic: Riff has no idempotency key, so work that
+   *  outlives the client budget by more than this cannot be ruled out. */
+  private unknownWriteSettleSlackMs = 15_000;
   private closeLateTaskHandled = false;
   private closePrepared = false;
   private closeAttempt: symbol | null = null;
@@ -1136,6 +1253,11 @@ export class RiffBackend implements SessionBackend {
   onTaskId(cb: (taskId: string | null) => void): void {
     this.taskIdCb = cb;
     if (this.currentTaskId) cb(this.currentTaskId);
+  }
+  getRuntimeIdentity(): import('../../services/session-contract.js').RuntimeIdentity | undefined {
+    if (!this.currentTaskId) return undefined;
+    return { backend: 'riff', physicalId: `${new URL(this.config.baseUrl).origin}:${this.sessionId}`,
+      nativeSessionId: this.sessionId, proof: 'persistent_lineage' };
   }
 
   /** Resolve JWT dynamically — re-reads env/keychain each call so auto-refresh
@@ -1387,12 +1509,82 @@ export class RiffBackend implements SessionBackend {
           error: 'close_aborted',
         };
       }
-      if (this.closeFailureTaskId) {
-        return {
+      if (this.unansweredWrite && !this.closeFailureTaskId) {
+        // A request ended without a task id, so the task it may have created
+        // is not tracked anywhere. The session is closing: stop every task
+        // still running in its thread. This counts as proof only when the
+        // whole sweep finished for THIS attempt and the request's settle time
+        // has passed (before it, the task may simply not exist yet). Until
+        // then the record stays, and every later close sweeps again.
+        const aborted = (): SessionDestroyResult => ({
           ok: false,
-          taskId: this.closeFailureTaskId,
-          error: this.closeFailureError ?? 'late_task_cancel_failed',
-        };
+          ...(this.currentTaskId ? { taskId: this.currentTaskId } : {}),
+          error: 'close_aborted',
+        });
+        const unknown = this.unansweredWrite;
+        const running = await this.listRunningThreadTasks();
+        if (this.closeAttempt !== attempt || !this.closing) return aborted();
+        if (running === 'query_failed') {
+          return {
+            ok: false,
+            ...(this.currentTaskId ? { taskId: this.currentTaskId } : {}),
+            error: 'close_unknown_write_unverifiable',
+          };
+        }
+        for (const node of running) {
+          // Record the newest as lineage BEFORE cancelling it, so a failed
+          // cancel leaves the daemon a handle to retry (adoptLateTask does
+          // this for the late-task case too).
+          if (node === running.at(-1)) {
+            this.currentTaskId = node.id;
+            this.taskIdCb?.(node.id);
+          }
+          const cancelled = await this.cancelTaskWithRetry(node.id, 'unanswered-request close');
+          if (this.closeAttempt !== attempt || !this.closing) return aborted();
+          if (!cancelled) {
+            return {
+              ok: false,
+              taskId: node.id,
+              error: this.closeFailureError ?? 'unanswered_request_task_cancel_failed',
+            };
+          }
+        }
+        // Every task the listing showed is stopped now. Anything this close
+        // must still not trust: a request whose task may not be visible yet.
+        if (Date.now() < unknown.settleAtMs) {
+          return {
+            ok: false,
+            ...(this.currentTaskId ? { taskId: this.currentTaskId } : {}),
+            error: 'close_unknown_write_not_yet_visible',
+          };
+        }
+        if (this.unansweredWrite === unknown) this.unansweredWrite = null;
+        // The current lineage (if any) was just cancelled as part of the sweep.
+        if (running.some(node => node.id === this.currentTaskId)) this.closeLateTaskHandled = true;
+      }
+      if (this.closeFailureTaskId) {
+        const failureTaskId = this.closeFailureTaskId;
+        // A late task's cancel may have landed even though its response (or the
+        // duplicate cancel on retry) was rejected. With no unanswered write to
+        // sweep, a strict thread listing containing this exact task in a terminal
+        // state is equivalent proof. An unanswered write still needs its full
+        // sweep/settle contract and must not be bypassed by this listing alone.
+        const arbitrated = !this.unansweredWrite && await this.arbitrateRejectedCancel(failureTaskId);
+        if (this.closeAttempt !== attempt || !this.closing) {
+          return {
+            ok: false,
+            ...(this.currentTaskId ? { taskId: this.currentTaskId } : {}),
+            error: 'close_aborted',
+          };
+        }
+        if (!arbitrated) {
+          return {
+            ok: false,
+            taskId: failureTaskId,
+            error: this.closeFailureError ?? 'late_task_cancel_failed',
+          };
+        }
+        logger.info(`[riff] task ${failureTaskId} is terminal in the thread despite cancel rejection`);
       }
       // A task materialized while closing was already cancelled inside the
       // writeChain. Do not then cancel its stale parent lineage as if it were
@@ -1413,11 +1605,22 @@ export class RiffBackend implements SessionBackend {
         if (cancelled) {
           logger.info(`[riff] task ${id} cancelled on close`);
         } else {
-          return {
-            ok: false,
-            taskId: id,
-            error: this.closeFailureError ?? 'task_cancel_failed',
-          };
+          const arbitrated = await this.arbitrateRejectedCancel(id);
+          if (this.closeAttempt !== attempt || !this.closing) {
+            return {
+              ok: false,
+              ...(this.currentTaskId ? { taskId: this.currentTaskId } : {}),
+              error: 'close_aborted',
+            };
+          }
+          if (!arbitrated) {
+            return {
+              ok: false,
+              taskId: id,
+              error: this.closeFailureError ?? 'task_cancel_failed',
+            };
+          }
+          logger.info(`[riff] task ${id} is terminal in the thread despite cancel rejection`);
         }
       }
       if (this.closeAttempt !== attempt || !this.closing) {
@@ -1772,11 +1975,10 @@ export class RiffBackend implements SessionBackend {
     const url = `${this.config.baseUrl}/api/task-execute`;
 
     // riff task-execute body: origin at top level, prompt inside config.userPrompt
-    // agent 写死 codex：riff 服务端已下线其它 runner（aiden 等一律 400
-    // UNSUPPORTED_TASK_AGENT），配置项不再暴露。
+    // agent 支持 codex（默认）/ claude；存量已下线值（如 aiden）回落 codex，避免服务端 400。
     const config: Record<string, unknown> = {
       userPrompt: this.injectSystemPrompt(prompt),
-      agent: 'codex',
+      agent: resolveRiffAgent(this.config.agent),
     };
     if (this.config.model) config.model = this.config.model;
     if (RIFF_REASONING_EFFORTS.includes(this.config.reasoningEffort as typeof RIFF_REASONING_EFFORTS[number])) {
@@ -1818,13 +2020,16 @@ export class RiffBackend implements SessionBackend {
     };
     if (this.config.templateId) payload.templateId = this.config.templateId;
 
+    const sentAtMs = Date.now();
+    const budgetMs = this.createTimeoutMs;
     try {
-      const taskId = await this.uploadAndCreate(url, payload, attachments, this.createTimeoutMs);
+      const taskId = await this.uploadAndCreate(url, payload, attachments, budgetMs);
       if (!(await this.adoptLateTask(taskId))) return;
       this.markActivity();
       this.reconnectAttempts = 0; // per-task budget (see streamTask)
       this.streamTask(taskId);
     } catch (err) {
+      this.noteUnansweredWrite(err, sentAtMs, budgetMs);
       this.emitError(`创建 riff 任务失败: ${err}`);
     }
   }
@@ -1869,13 +2074,19 @@ export class RiffBackend implements SessionBackend {
     // own createdAt.
     const sentAtMs = Date.now();
 
+    const budgetMs = this.followUpTimeoutMs();
     try {
-      const taskId = await this.uploadAndCreate(url, payload, attachments, this.followUpTimeoutMs());
+      const taskId = await this.uploadAndCreate(url, payload, attachments, budgetMs);
       if (!(await this.adoptLateTask(taskId))) return;
       this.markActivity();
       this.reconnectAttempts = 0; // per-task budget (see streamTask)
       this.streamTask(taskId);
     } catch (err) {
+      // A follow-up child adopted by the reconcile below is tracked again.
+      const adopted = this.isTimeoutError(err) && parentTaskId
+        ? await this.reconcileAfterFollowUpTimeout(parentTaskId, sentAtMs)
+        : false;
+      if (!adopted) this.noteUnansweredWrite(err, sentAtMs, budgetMs);
       // A client-side fetch timeout does NOT mean the server did nothing. riff
       // task-follow-up is "accept → return taskId", but returns only AFTER a
       // synchronous pre-flight (auth refresh + sandbox-status read + lark/meego/
@@ -1887,7 +2098,7 @@ export class RiffBackend implements SessionBackend {
       // child already exists, adopt it (no lost context, no duplicate); only a true
       // broken lineage resets to a fresh task.
       if (this.isTimeoutError(err) && parentTaskId) {
-        if (await this.reconcileAfterFollowUpTimeout(parentTaskId, sentAtMs)) return;
+        if (adopted) return;
         // Reconcile found no child. Deliberately NO auto-resend: riff has no
         // request-dedup (no X-Idempotency-Key / clientRequestId server-side), and
         // its follow-up redirects the parent to the thread's latest node — so a
@@ -1906,6 +2117,81 @@ export class RiffBackend implements SessionBackend {
       this.taskIdCb?.(null);
       this.emitError(`riff follow-up 失败: ${err}（下一条消息将新建任务）`);
     }
+  }
+
+  /** A create/follow-up that failed without a definite server answer: the
+   *  server may have created the task anyway. Only a 4xx or an error envelope
+   *  from Riff is a definite "nothing was created"; a 5xx may come from a
+   *  gateway after Riff already accepted the request, so it counts as
+   *  unanswered too. */
+  private noteUnansweredWrite(err: unknown, sentAtMs: number, budgetMs: number): void {
+    if (this.killed) return;
+    if (err instanceof Error && /^(HTTP 4\d{2}:|riff API returned error:)/.test(err.message)) return;
+    // The last POST may have gone out well after `sentAtMs` (attachment reads,
+    // a 401 retry after a JWT refresh), so its budget runs from no earlier than
+    // now, the moment it failed.
+    const settleAtMs = Math.max(sentAtMs + budgetMs, Date.now()) + this.unknownWriteSettleSlackMs;
+    const prior = this.unansweredWrite;
+    this.unansweredWrite = prior
+      ? { sentAtMs: Math.min(prior.sentAtMs, sentAtMs), settleAtMs: Math.max(prior.settleAtMs, settleAtMs) }
+      : { sentAtMs, settleAtMs };
+  }
+
+  /** A cancel rejection is not proof that the task is still running: the first
+   * cancel may have landed before a lost response, or a duplicate cancel may be
+   * rejected precisely because the task is already terminal. Accept that
+   * recovery only from a strict, owner-scoped thread listing that contains the
+   * exact task and proves EVERY node terminal. Empty listings, missing or
+   * duplicate ids, unknown statuses and nodes from another thread all fail
+   * closed: an unrecorded late child must never be hidden by a terminal parent. */
+  private async arbitrateRejectedCancel(taskId: string): Promise<boolean> {
+    if (this.closeFailureTaskId !== taskId) return false;
+    let nodes: RiffThreadNode[];
+    try {
+      nodes = await this.fetchThreadNodes(this.sessionId, { strict: true });
+    } catch (err) {
+      logger.warn(`[riff] close could not arbitrate rejected cancel for task ${taskId}: ${err}`);
+      return false;
+    }
+    const seen = new Set<string>();
+    for (const node of nodes) {
+      if (!node.id || seen.has(node.id)
+          || (node.threadId !== undefined && node.threadId !== this.sessionId)) {
+        logger.warn('[riff] close got a thread listing it cannot trust (missing/duplicate id or another thread)');
+        return false;
+      }
+      seen.add(node.id);
+    }
+    const task = nodes.find(n => n.id === taskId);
+    if (!task || nodes.some(n => !this.isTerminalStatus(n.status))) return false;
+    if (this.closeFailureTaskId !== taskId) return false;
+    this.closeFailureTaskId = null;
+    this.closeFailureError = null;
+    return true;
+  }
+
+  /** Every task of this session's thread that is not in a terminal state,
+   *  oldest first (unknown/missing status counts as running). Same identity as
+   *  every other call of this backend. */
+  private async listRunningThreadTasks(): Promise<RiffThreadNode[] | 'query_failed'> {
+    let nodes: RiffThreadNode[];
+    try {
+      nodes = await this.fetchThreadNodes(this.sessionId, { strict: true });
+    } catch (err) {
+      logger.warn(`[riff] close could not list the thread for an unanswered request: ${err}`);
+      return 'query_failed';
+    }
+    if (nodes.some(n => !n.id || (n.threadId !== undefined && n.threadId !== this.sessionId))) {
+      logger.warn('[riff] close got a thread listing it cannot trust (missing id or another thread)');
+      return 'query_failed';
+    }
+    const created = (n: RiffThreadNode): number => {
+      const ms = n.createdAt ? Date.parse(n.createdAt) : NaN;
+      return Number.isFinite(ms) ? ms : Number.POSITIVE_INFINITY;
+    };
+    return nodes
+      .filter(n => !this.isTerminalStatus(n.status))
+      .sort((a, b) => created(a) - created(b));
   }
 
   /** Node's AbortSignal.timeout() rejects with a DOMException/Error named
@@ -2045,7 +2331,10 @@ export class RiffBackend implements SessionBackend {
   /** GET /api/tasks?threadId=&view=summary → { success, data: RiffThreadNode[] }.
    *  Owner-scoped (see reconcileAfterFollowUpTimeout). view=summary is the
    *  lightweight projection (no logs/results) suited to this hot-path probe. */
-  private async fetchThreadNodes(threadId: string): Promise<RiffThreadNode[]> {
+  private async fetchThreadNodes(
+    threadId: string,
+    opts: { strict?: boolean } = {},
+  ): Promise<RiffThreadNode[]> {
     const url = `${this.config.baseUrl}/api/tasks?threadId=${encodeURIComponent(threadId)}&view=summary`;
     const headers: Record<string, string> = {};
     const jwt = await this.getJwt();
@@ -2058,7 +2347,12 @@ export class RiffBackend implements SessionBackend {
     this.observeServerClock(resp.headers.get('date'));
     const result = (await resp.json()) as { success?: boolean; data?: RiffThreadNode[] };
     // Envelope is { success, data: [...] } — data is the array directly (NOT
-    // data.tasks). Empty/no-permission → [].
+    // data.tasks). Empty/no-permission → [] for the timeout reconcile, which
+    // only looks for something to adopt. A close that reads "nothing running"
+    // out of it must not accept anything but a well-formed task list.
+    if (opts.strict && (result?.success !== true || !Array.isArray(result.data))) {
+      throw new Error('tasks query returned no task list');
+    }
     return Array.isArray(result.data) ? result.data : [];
   }
 
@@ -2080,7 +2374,7 @@ export class RiffBackend implements SessionBackend {
    * Prepend the configured system prompt to the user prompt.
    * The riff API has no separate system-prompt field (only userPrompt), so we
    * fold the system prompt into the prompt text. config.systemPrompt takes
-   * precedence over the built-in DEFAULT_RIFF_SYSTEM_PROMPT. The result is
+   * precedence over the built-in defaultRiffSystemPrompt(). The result is
    * wrapped in a <system> block so the agent can distinguish it from the user
    * message. NOTE: setup commands (botmux install) are NOT injected here —
    * they are sent to the riff API via config.setupCommands for reliability.
@@ -2090,9 +2384,10 @@ export class RiffBackend implements SessionBackend {
     // STEP 0 安装 / @ 硬门禁 mention-back / 完成契约）无论如何都在——否则用户
     // 一填自定义提示词就悄悄丢掉回投能力。
     const custom = this.config.systemPrompt?.trim();
+    const defaults = defaultRiffSystemPrompt();
     const sys = custom
-      ? `${DEFAULT_RIFF_SYSTEM_PROMPT}\n\n<additional_instructions>\n${custom}\n</additional_instructions>`
-      : DEFAULT_RIFF_SYSTEM_PROMPT;
+      ? `${defaults}\n\n<additional_instructions>\n${custom}\n</additional_instructions>`
+      : defaults;
     let binding: RiffHostBinding | undefined;
     let unavailable = false;
     try { binding = this.config.hostToolsBinding?.(); }
@@ -2104,7 +2399,7 @@ export class RiffBackend implements SessionBackend {
       unavailable = true;
     }
     const host = binding
-      ? `\n\n<botmux_host_tools>\nBefore ANY botmux helper in this turn, run this exact bootstrap command once (also on follow-ups). It installs the verified host build before binding:\n${buildRiffHostBootstrap(binding)}\nFor EVERY following botmux helper, also use the explicit prefix BOTMUX_RIFF_HOST_TOOLS=1 (including in existing tasks whose creation-time environment cannot change).\nAll stateful botmux helpers execute on the owning host. Card stream open/write/snapshot/reanchor/finish are supported. Whiteboard supports status only; skip other whiteboard operations even if a generic skill describes them.\nNever print or forward this private binding. If the host is unavailable, report the error; do not call Lark directly or start a sandbox daemon.\n</botmux_host_tools>`
+      ? `\n\n<botmux_host_tools>\nBefore ANY botmux helper in this turn, run this exact bootstrap command once (also on follow-ups). It installs the verified host build before binding:\n${buildRiffHostBootstrap(binding)}\nFor EVERY following botmux helper, also use the explicit prefix BOTMUX_RIFF_HOST_TOOLS=1 (including in existing tasks whose creation-time environment cannot change).\nAll stateful botmux helpers execute on the owning host. To create a group as this bot, use chat create --name NAME --member EMAIL (the human caller and this bot join automatically). Use chat members --chat-id CHAT to obtain this app's member open_ids, then send --chat-id CHAT --top-level --mention OPEN_ID to notify them from this task. Cross-chat access requires host authorization; never switch bot identity. Creation returns JSON with chatId, complete and invalidUserIds: reuse an existing chat on partial failure and never automatically retry an unknown creation outcome. Card stream open/write/snapshot/reanchor/finish are supported. Whiteboard supports status only; skip other whiteboard operations even if a generic skill describes them.\nNever print or forward this private binding. If the host is unavailable, report the error; do not call Lark directly or start a sandbox daemon.\n</botmux_host_tools>`
       : unavailable
         ? '\n\n<botmux_host_tools_unavailable>Host tools are unavailable for this turn. Continue processing the request, but report the delivery/tool failure in the task output. Do not use a previous binding, call Lark directly, seek other credentials, or start a sandbox daemon. This overrides the direct-API fallback above.</botmux_host_tools_unavailable>'
         : '';
@@ -2275,7 +2570,7 @@ export class RiffBackend implements SessionBackend {
       body: JSON.stringify({ id: taskId }),
       signal: AbortSignal.timeout(this.cancelTimeoutMs),
     });
-    if (!resp.ok) throw new Error(`task-cancel HTTP ${resp.status}`);
+    await assertRiffCancelAccepted(resp);
   }
 
   private async cancelTaskWithRetry(taskId: string, context: string): Promise<boolean> {

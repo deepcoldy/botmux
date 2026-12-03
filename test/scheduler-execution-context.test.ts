@@ -145,7 +145,7 @@ describe('scheduler execution context', () => {
     expect(mocks.claimRun).toHaveBeenCalledWith(task.id, expect.objectContaining({
       lastRunAt: received!.startedAt,
       lastRunId: received!.runId,
-    }));
+    }), undefined, { allowDisabled: true });
     const firedPayload = mocks.emitHook.mock.calls.find(([name]) => name === 'schedule.fired')?.[1];
     expect(firedPayload).not.toHaveProperty('chatIds');
   });
@@ -242,6 +242,7 @@ describe('scheduler execution context', () => {
       'schedule run interrupted by daemon restart',
       undefined,
       interrupted.lastRunId,
+      { retainRepeatTerminal: false },
     );
   });
 

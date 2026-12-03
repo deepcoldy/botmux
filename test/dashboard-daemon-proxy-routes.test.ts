@@ -7,6 +7,7 @@ import {
 } from '../src/dashboard/daemon-proxy-routes.js';
 import { REPLY_STYLE_REQUEST_MAX_BYTES } from '../src/dashboard/reply-style.js';
 import { ASK_OPTION_LAYOUT_REQUEST_MAX_BYTES } from '../src/im/lark/ask-option-layout.js';
+import { normalizeOwnerGroupFollowConfig } from '../src/services/owner-group-follow-policy.js';
 import { proxyRouteFor, resolveUpstream, runProxyRoute } from './helpers/daemon-proxy-harness.js';
 
 const JSON_HEAD = { 'content-type': 'application/json' };
@@ -23,9 +24,16 @@ const EXPECTED: ReadonlyArray<readonly [ProxyMethod, string, string, string]> = 
   ['PUT', '/api/bots/cli_a/startup-commands', '/api/bot-startup-commands', 'raw'],
   ['PUT', '/api/bots/cli_a/custom-passthrough', '/api/bot-custom-passthrough', 'raw'],
   ['PUT', '/api/bots/cli_a/cantalk-daemon-commands', '/api/bot-cantalk-daemon-commands', 'raw'],
+  ['PUT', '/api/bots/cli_a/bare-rename-passthrough', '/api/bot-bare-rename-passthrough', 'raw'],
   ['PUT', '/api/bots/cli_a/launch-shell', '/api/bot-launch-shell', 'raw'],
   ['PUT', '/api/bots/cli_a/oncall-group', '/api/bot-oncall-group', 'raw'],
+  ['GET', '/api/bots/cli_a/oncall-target', '/api/bot-oncall-target', 'none'],
+  ['PUT', '/api/bots/cli_a/oncall-target', '/api/bot-oncall-target', 'json'],
+  ['POST', '/api/bots/cli_a/oncall-target/choices', '/api/bot-oncall-target/choices', 'json'],
+  ['POST', '/api/bots/cli_a/oncall-target/check', '/api/bot-oncall-target/check', 'none'],
   ['PUT', '/api/bots/cli_a/steward', '/api/bot-steward', 'json'],
+  ['PUT', '/api/bots/cli_a/task-routing', '/api/bot-task-routing', 'json'],
+  ['PUT', '/api/bots/cli_a/owner-group-follow', '/api/bot-owner-group-follow', 'json'],
   ['PUT', '/api/bots/cli_a/actor-owner-bindings', '/api/bot-actor-owner-bindings', 'raw'],
   ['PUT', '/api/bots/cli_a/feedback', '/api/bot-feedback', 'raw'],
   ['PUT', '/api/bots/cli_a/chats/oc_1/feedback', '/api/chat-feedback/oc_1', 'raw'],
@@ -33,10 +41,14 @@ const EXPECTED: ReadonlyArray<readonly [ProxyMethod, string, string, string]> = 
   ['PUT', '/api/bots/cli_a/env', '/api/bot-env', 'raw'],
   ['PUT', '/api/bots/cli_a/env-policy', '/api/bot-env-policy', 'raw'],
   ['PUT', '/api/bots/cli_a/codex-auth-sync', '/api/bot-codex-auth-sync', 'raw'],
+  ['PUT', '/api/bots/cli_a/archive-codex', '/api/bot-archive-codex', 'raw'],
   ['GET', '/api/bots/cli_a/codex-config', '/api/bot-codex-config', 'none'],
   ['POST', '/api/bots/cli_a/codex-config/resync', '/api/bot-codex-config/resync', 'raw'],
   ['PUT', '/api/bots/cli_a/trigger-user-auth', '/api/bot-trigger-user-auth', 'raw'],
+  ['POST', '/api/bots/cli_a/bytedcli-command-discovery', '/api/bot-bytedcli-command-discovery', 'json'],
   ['PUT', '/api/bots/cli_a/lark-tool-binding', '/api/bot-lark-tool-binding', 'raw'],
+  ['PUT', '/api/bots/cli_a/lark-user-owner-fallback', '/api/bot-lark-user-owner-fallback', 'raw'],
+  ['PUT', '/api/bots/cli_a/auto-avoid-approval', '/api/bot-auto-avoid-approval', 'raw'],
   ['GET', '/api/bots/cli_a/trigger-user-auth-status', '/api/bot-trigger-user-auth-status', 'none'],
   ['PUT', '/api/bots/cli_a/riff', '/api/bot-riff', 'raw'],
   ['PUT', '/api/bots/cli_a/herdr', '/api/bot-herdr', 'raw'],
@@ -45,7 +57,9 @@ const EXPECTED: ReadonlyArray<readonly [ProxyMethod, string, string, string]> = 
   ['PUT', '/api/bots/cli_a/sandbox', '/api/bot-sandbox', 'raw'],
   ['PUT', '/api/bots/cli_a/read-isolation', '/api/bot-read-isolation', 'raw'],
   ['PUT', '/api/bots/cli_a/backend-type', '/api/bot-backend-type', 'raw'],
+  ['PUT', '/api/bots/cli_a/hc-herdr-tabs', '/api/bot-hc-herdr-tabs', 'raw'],
   ['PUT', '/api/bots/cli_a/card-prefs', '/api/bot-card-prefs', 'raw'],
+  ['PUT', '/api/bots/cli_a/quota-fallback-chain', '/api/bot-quota-fallback-chain', 'json'],
   ['PUT', '/api/bots/cli_a/substitute-mode', '/api/bot-substitute-mode', 'raw'],
   ['POST', '/api/bots/cli_a/substitute-targets/resolve', '/api/bot-substitute-targets/resolve', 'raw'],
   ['PUT', '/api/bots/cli_a/summary-range', '/api/bot-summary-range', 'raw'],
@@ -68,8 +82,10 @@ const EXPECTED: ReadonlyArray<readonly [ProxyMethod, string, string, string]> = 
   ['PUT', '/api/bots/cli_a/max-live-workers', '/api/bot-max-live-workers', 'raw'],
   ['PUT', '/api/bots/cli_a/no-progress-notify', '/api/bot-no-progress-notify', 'raw'],
   ['PUT', '/api/bots/cli_a/prompt-cache', '/api/bot-prompt-cache', 'raw'],
+  ['PUT', '/api/bots/cli_a/provider-recovery', '/api/bot-provider-recovery', 'raw'],
   ['PUT', '/api/bots/cli_a/idle-suspend-minutes', '/api/bot-idle-suspend-minutes', 'raw'],
   ['PUT', '/api/bots/cli_a/session-owner-reminder', '/api/bot-session-owner-reminder', 'raw'],
+  ['PUT', '/api/bots/cli_a/long-task-reminder', '/api/bot-long-task-reminder', 'raw'],
   ['GET', '/api/bots/cli_a/blocked-users', '/api/blocked-users', 'none'],
   ['PUT', '/api/bots/cli_a/blocked-users', '/api/blocked-users', 'raw'],
   ['POST', '/api/bots/cli_a/grants/chat', '/api/grants/chat', 'raw'],
@@ -240,6 +256,21 @@ describe('handleDaemonProxyRoute: bodies with a byte cap', () => {
 });
 
 describe('handleDaemonProxyRoute: JSON-validated routes', () => {
+  it('forwards a full owner follow configuration with multibyte patterns and excluded IDs', async () => {
+    const rules = Array.from({ length: 50 }, (_, i) => ({
+      field: 'description', op: 'startsWith', pattern: '群'.repeat(198) + String(i).padStart(2, '0'), caseSensitive: true,
+    }));
+    const ownerGroupFollow = {
+      enabled: true, includeRules: rules, excludeRules: rules,
+      excludeChatIds: Array.from({ length: 1000 }, (_, i) => `oc_${i.toString(16).padStart(32, '0')}`),
+    };
+    expect(normalizeOwnerGroupFollowConfig(ownerGroupFollow)).toEqual(ownerGroupFollow);
+    const body = JSON.stringify({ ownerGroupFollow });
+    const out = await runProxyRoute({ method: 'PUT', url: '/api/bots/cli_a/owner-group-follow', body });
+    expect(out.head).toEqual([200, JSON_HEAD]);
+    expect(out.proxyCalls).toEqual([{ appId: 'cli_a', path: '/api/bot-owner-group-follow', init: { method: 'PUT', headers: JSON_HEAD, body } }]);
+  });
+
   it.each([
     ['reply-style', '/api/bot-reply-style', REPLY_STYLE_REQUEST_MAX_BYTES],
     ['ask-option-layout', '/api/bot-ask-option-layout', ASK_OPTION_LAYOUT_REQUEST_MAX_BYTES],

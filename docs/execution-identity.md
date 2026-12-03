@@ -61,6 +61,8 @@ Direct 定时任务沿用持久化的可信创建者。模型翻转后的重发�
 
 开着身份鉴权（`triggerUserAuth` 开且至少管一个工具）时，direct/legacy 定时任务到点若没有可用身份——没有记录创建人（早期任务、bot 轮次或平台创建），或创建人/认领人已过不了 `canOperate`——本次照常无身份执行（受管工具被拒），同时在任务所在群发一张认领卡片（任务绑定固定话题时回复在话题里）。卡片写明任务、需要认领的原因和提示词摘要。
 
+创建人只记了 `open_id`、没有 `union_id` 的 active 任务，若 `creatorLarkAppId` 就是执行 bot（会话直建、委托提交等能证明该 `open_id` 属于创建人本人的入口会记这个字段），到点前先在执行 bot 的应用下查出 `union_id` 并写回，本次即按创建人身份执行。没有 `creatorLarkAppId` 的任务（如 Dashboard token 登录新建、名义上记为 bot owner 的任务）不补全，照常走认领卡片。
+
 - **一个任务一张卡**：卡片记录存在 `schedule-authority.sqlite` 的 `schedule_identity_claim_cards` 表。待认领期间每次到点只原地更新这张卡；同一执行轮次的重发（重启恢复、身份模型切换重发）不算新的到点。已认领的卡在认领人失权后、或旧卡超出飞书可编辑期限/被撤回时才发新卡。卡片位置在发出时确定（绑定话题的任务回复在话题里，否则在群顶层），之后任务才建立话题（`task` 位置首次执行）时卡片不迁移。
 - **身份恢复时收敛**：到点时创建人或认领人重新过了 `canOperate`，仍在待认领状态的卡原地改成「已认领」或「现在按创建人的身份执行、无需认领」，不再挂着待认领。
 - **身份来源**：只取卡片回调的 `operator.open_id` / `operator.union_id`（缺 union_id 时用该 open_id 查通讯录），按钮 value 只带任务 id 和 `claim_rev`。认领写进 authority 记录里任务的 `runAsClaim`（并投影到 `schedules.json`），创建人字段不变。
@@ -79,13 +81,22 @@ Direct 定时任务沿用持久化的可信创建者。模型翻转后的重发�
 - 请求体自带的 `ownerOpenId` / `ownerUnionId` 在宿主分支一律解构剥离，身份只来自上述校验结果；`creatorLarkAppId` 恒为执行 bot 自己。
 - 到点由 `resolveScheduledRunIdentity` 用同一个 `canOperate` 复核：通过则按该人发布凭证、不发卡；失权则照常进入 `creator_revoked` 认领流程（direct 任务可被认领）。
 
+### 触发 API 的 `runAs`
+
+`POST /api/trigger/host` 的顶层 `runAs`（`ou_` 或邮箱）让这一轮以指定的人执行，信任边界与 `--run-as` 相同：只有 Dashboard 管理员 token 和宿主签名的 IPC 调用可以带，普通 `/api/trigger` 一律返回 403 `run_as_not_allowed`。独立 host 路由让新旧 Dashboard / daemon 的混版调用都 fail-closed，旧 daemon 没有该路由时由 Dashboard 返回 503 `daemon_upgrade_required`。
+
+- 请求时由 `resolveRunAs`（`src/core/run-as.ts`，定时任务宿主分支共用）完成邮箱解析、`union_id` 解析和 `canOperate`，失败分别是 403 `run_as_unresolved` / `run_as_not_allowed`。
+- 轮次 id 以 `trg_runas_` 开头；首轮（新话题或无会话的 `rootMessageId`）和已有会话追加都会把此人记为该轮 reply target 的发送者与 `trustedCaller`。追加到 live worker 时始终 `queueAfterActiveTurn`：即使跨 principal 中断开关关闭、或前后是同一个真人，也不合并进 active turn，不继承它的 caller / identityTurnId。
+- 发布凭证时（`refreshTurnCliIdentity` 的写前校验）对记录的发送者再做一次 `canOperate`，并核对轮次仍然存活、worker 代数和 dispatch attempt 未变；proven 与 single 两种身份模型都在 live origin 上执行首次发布，瞬时失败后的重试写入沿用同一道校验。single 在 worker 激活新的 runAs 回合时先同步删除旧会话快照（失败则中止交付），wrapper 对 runAs 任一侧有回合标识时要求两侧回合戳完整且匹配，缺失 live marker / legacy 无戳快照不再放行。绑定 lark-cli 不经过该发布函数，因此 `/lark-tool-identity` 在首次发放前与异步凭证解析完成后分别按 live 配置重查 `canOperate`，并拒绝继承其它回合 identityTurnId 的 runAs 执行。任一失败就不发布，不会退回群主、发送者或创建者。同一轮内已写入凭证的续期不再核对，与 `--run-as` 定时任务一致。
+- 机器人需 `triggerUserAuth.enabled`，不需要 `allowOwnerActor`，`runAs` 指向机器人群主时也不需要（与 `--run-as` 语义一致）。此人只对该轮有效，后续人工消息按各自发送者发布。
+
 ### Dashboard 新建 / 编辑定时任务时的创建人
 
 Dashboard 有两种进入方式，记的创建人不同：
 
 | 进入方式 | 能证明的身份 | 新建任务记为 | 编辑保存 |
 |---|---|---|---|
-| 本机 token 链接（`?t=` / 管理 cookie） | 只证明持有 token，不知道是谁 | bot owner（部署 owner 的 union_id 与该 bot 的名单解析对得上时一并记 union_id），与之前一致 | 创建人、认领都不变 |
+| 本机 token 链接（`?t=` / 管理 cookie） | 只证明持有 token，不知道是谁 | bot owner（部署 owner 的 union_id 与该 bot 的名单解析对得上时一并记 union_id；对不上时只记 open_id，到点也不补全 union_id，按无身份任务发认领卡片），与之前一致 | 创建人、认领都不变 |
 | 经中心平台访问（平台用飞书 SSO 登录） | 平台注入的 `X-Botmux-Actor` = 登录人的 union_id | 登录人 | 登录人成为创建人，之前的认领被清掉 |
 
 - 平台的 `X-Botmux-Actor` 只在「这条连接确实是平台隧道桥接进来的」时才采信：隧道把桥接连接的本地端口登记在 `platform/tunnel-peers`，Dashboard 按请求的对端地址和端口核对。本机直连自带的同名头一律忽略。

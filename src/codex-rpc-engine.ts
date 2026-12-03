@@ -24,14 +24,18 @@
 import { spawn, execFileSync, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { createServer } from 'node:net';
 import { get as httpGet } from 'node:http';
-import { existsSync, readFileSync, writeFileSync, rmSync, mkdirSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, rmSync, mkdirSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
+import { readLinuxBootIdentity, readProcessStartIdentity } from './utils/process-identity.js';
 import { WebSocket } from 'ws';
 import { MIN_POLL_REQUEST_BUDGET_MS } from './core/codex-poll-budget.js';
 import {
   CODEX_OUTPUT_LIMIT_ERROR_CODE,
   CODEX_CAPACITY_ERROR_CODE,
+  CODEX_CONNECTION_ERROR_CODE,
+  CODEX_UPSTREAM_ERROR_CODE,
+  codexTaskFailureCode,
   isCodexCapacityError,
   isExactCodexOutputLimitError,
 } from './services/codex-transcript.js';
@@ -46,6 +50,15 @@ type LogFn = (msg: string) => void;
 function rpcTurnErrorCode(error: unknown, fallback = 'rpc_turn_failed'): string {
   if (isCodexCapacityError(error)) return CODEX_CAPACITY_ERROR_CODE;
   if (isExactCodexOutputLimitError(error)) return CODEX_OUTPUT_LIMIT_ERROR_CODE;
+  // Promote gateway-5xx / dropped-connection errors to the shared stable
+  // taxonomy even when the native RPC record carries a generic code (e.g.
+  // code=stream_error) that would otherwise shadow the transient message.
+  // Only the two transient codes are promoted; every other error keeps the
+  // historical code/message fallback below (auth, rate limit, unknown, …).
+  const classified = codexTaskFailureCode(error);
+  if (classified === CODEX_UPSTREAM_ERROR_CODE || classified === CODEX_CONNECTION_ERROR_CODE) {
+    return classified;
+  }
   if (error && typeof error === 'object') {
     const record = error as Record<string, unknown>;
     const code = String(record.code ?? '').trim();
@@ -71,10 +84,92 @@ async function findFreePort(): Promise<number> {
 
 const isAlive = pidIsSignalable;
 
+interface GroupMemberIdentity {
+  pid: number;
+  group: number;
+  startTime: string;
+}
+
+function readGroupMember(pid: number): GroupMemberIdentity | undefined {
+  if (process.platform !== 'linux') {
+    const startTime = readProcessStartIdentity(pid);
+    if (!startTime) return undefined;
+    if (process.platform === 'win32') return { pid, group: pid, startTime };
+    try {
+      const [group, state] = execFileSync('ps', ['-o', 'pgid=,stat=', '-p', String(pid)], {
+        encoding: 'utf8', timeout: 2_000, stdio: ['ignore', 'pipe', 'ignore'],
+        env: { PATH: '/usr/bin:/bin', LANG: 'C' },
+      }).trim().split(/\s+/);
+      if (state?.startsWith('Z') || !/^\d+$/.test(group ?? '')) return undefined;
+      return { pid, group: Number(group), startTime };
+    } catch { return undefined; }
+  }
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const fields = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/);
+    if (fields[0] === 'Z' || fields[0] === 'X') return undefined;
+    const group = Number(fields[2]);
+    const startTime = fields[19];
+    if (!Number.isSafeInteger(group) || !/^\d+$/.test(startTime ?? '')) return undefined;
+    return { pid, group, startTime };
+  } catch (error) {
+    if (['ENOENT', 'ESRCH'].includes((error as NodeJS.ErrnoException).code ?? '')) return undefined;
+    throw error;
+  }
+}
+
+function groupMembers(group: number): GroupMemberIdentity[] {
+  let pids: number[];
+  if (process.platform === 'linux') {
+    pids = readdirSync('/proc').filter(entry => /^\d+$/.test(entry)).map(Number);
+  } else if (process.platform === 'win32') {
+    pids = [group];
+  } else {
+    pids = execFileSync('ps', ['-axo', 'pid=,pgid='], {
+      encoding: 'utf8', timeout: 2_000, stdio: ['ignore', 'pipe', 'ignore'],
+      maxBuffer: PROCESS_TABLE_MAX_BUFFER, env: { PATH: '/usr/bin:/bin', LANG: 'C' },
+    }).trim().split('\n').map(line => line.trim().split(/\s+/).map(Number))
+      .filter(([pid, pgid]) => Number.isSafeInteger(pid) && pid > 1 && pgid === group)
+      .map(([pid]) => pid);
+  }
+  return pids.map(readGroupMember)
+    .filter((member): member is GroupMemberIdentity => member?.group === group);
+}
+
+interface GroupIdentity {
+  bootId: string;
+  members: GroupMemberIdentity[];
+}
+
+function bootId(): string | undefined {
+  return process.platform === 'linux' ? readLinuxBootIdentity() : process.platform;
+}
+
+function groupIdentityMatches(group: number, identity?: GroupIdentity): boolean {
+  if (!identity || !identity.bootId || identity.bootId !== bootId() || !Array.isArray(identity.members)) return false;
+  return identity.members.some(member => {
+    if (!Number.isSafeInteger(member?.pid) || member.pid <= 1 || member.group !== group
+      || typeof member.startTime !== 'string') return false;
+    const live = readGroupMember(member.pid);
+    return live?.group === group && live.startTime === member.startTime;
+  });
+}
+
+function isProcessGroupAlive(pid: number): boolean {
+  if (process.platform !== 'win32') return groupMembers(pid).length > 0;
+  if (process.platform === 'win32') return isAlive(pid);
+  return false;
+}
+
 /** Kill the whole process group (node wrapper + its native app-server child).
  *  The app-server is spawned `detached`, so its pid is the group leader. */
 function killGroup(pid: number, signal: NodeJS.Signals): void {
-  try { process.kill(-pid, signal); } catch { try { process.kill(pid, signal); } catch { /* gone */ } }
+  try {
+    if (process.platform === 'win32') process.kill(pid, signal);
+    else process.kill(-pid, signal);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+  }
 }
 
 export interface CodexRpcEngineOpts {
@@ -98,11 +193,19 @@ export interface CodexRpcEngineOpts {
   appServerFeatures?: string[];
   /** Generic process-scoped app-server config overrides. */
   appServerConfig?: string[];
+  /** Caller must apply CLI version and restricted-bot policy first. */
+  bypassHookTrust?: boolean;
   /** Bridge a native request_user_input server request to the host UI. */
   onRequestUserInput?: (params: unknown, signal: AbortSignal, identity?: CodexRpcTurnIdentity) => Promise<unknown>;
   /** Override the per-request JSON-RPC timeout (default REQUEST_TIMEOUT_MS).
    *  Mainly for tests that assert the wedged-app-server recovery path. */
   requestTimeoutMs?: number;
+  /** Final synchronous launch fence, after all async preparation and immediately
+   *  before the real process spawn. A throw aborts startup without a child. */
+  beforeSpawn?: () => void;
+  /** Called synchronously after the app-server child exists, before readiness
+   *  or initialize. Lets the runtime record process ownership immediately. */
+  onAppServerSpawn?: (pid: number) => void;
   /** Called once if the app-server dies unexpectedly (not via stop()). The
    *  worker uses it to kill the now-orphaned `codex --remote` pane so the normal
    *  exit→daemon-refork→resume path re-engages RPC on a fresh app-server (P1). */
@@ -112,6 +215,10 @@ export interface CodexRpcEngineOpts {
    *  resolving the ack. The worker uses that identity to release only the
    *  matching rpcActive bridge entry. */
   onTurnTerminal?: (terminal: CodexRpcTurnTerminal) => void;
+  /** The native thread's history was compacted (`thread/compacted`, or a
+   *  `contextCompaction` item, from auto-compaction or `/compact`). Content an
+   *  earlier turn delivered may no longer be in the model's context. */
+  onContextCompacted?: (threadId: string | undefined) => void;
 }
 
 export interface CodexRpcEngineDependencies {
@@ -124,6 +231,13 @@ export interface CodexRpcEngineDependencies {
     model?: string;
     serviceTier?: CodexServiceTier;
   }): Promise<CodexServiceTierCheck>;
+  /** Test seam: replace group signalling to simulate a verified group that
+   *  survives its bounded SIGKILL cleanup (an ordinary process cannot). */
+  killProcessGroup?(pid: number, signal: NodeJS.Signals): void;
+  /** Test seam: fault injected into the proc-table scan inside group-identity
+   *  capture, to prove a bookkeeping failure cannot change a determined turn
+   *  delivery result. */
+  groupIdentityScanError?: Error;
 }
 
 const DEFAULT_DEPENDENCIES: CodexRpcEngineDependencies = {
@@ -150,6 +264,44 @@ export interface CodexRpcTurnTerminal {
   errorCode?: string;
 }
 
+export class CodexRpcDeliveryError extends Error {
+  constructor(
+    message: string,
+    readonly code: 'rpc_turn_start_active' | 'rpc_turn_start_not_sent' | 'rpc_turn_start_ambiguous'
+      | 'rpc_turn_steer_not_sent' | 'rpc_turn_steer_ambiguous',
+    readonly deliveryDisposition: 'not_sent' | 'ambiguous',
+    readonly cause?: unknown,
+  ) {
+    super(message);
+    this.name = 'CodexRpcDeliveryError';
+  }
+}
+
+/** Preserve the wire error code: generic failures after dispatch remain
+ * ambiguous; only explicit protocol/precondition rejections prove no input. */
+class CodexRpcResponseError extends Error {
+  constructor(readonly code: number | undefined, message: string, readonly data?: unknown) {
+    super(message);
+    this.name = 'CodexRpcResponseError';
+  }
+}
+
+function definiteSteerRejection(error: unknown): boolean {
+  if (!(error instanceof CodexRpcResponseError)) return false;
+  if ([-32700, -32600, -32601, -32602].includes(error.code ?? 0)) return true;
+  let data = '';
+  try { data = JSON.stringify(error.data ?? ''); } catch { /* untrusted payload */ }
+  const detail = `${error.message} ${data}`.toLowerCase();
+  return detail.includes('no active turn to steer')
+    || detail.includes('activeturnnotsteerable')
+    || detail.includes('active turn not steerable')
+    || detail.includes('expectedturnid')
+    || detail.includes('expected turn id')
+    || detail.includes('cannot steer a review turn')
+    || detail.includes('cannot steer a compact turn')
+    || detail.includes('input must not be empty');
+}
+
 /** Server→client requests are auto-answered so codex never blocks on a human;
  *  botmux already runs codex with approvals bypassed. Mirrors codex-app-runner. */
 function autoApproval(method: string): unknown {
@@ -172,8 +324,11 @@ const MARKER_DIR = join(homedir(), '.botmux', 'data', 'codex-rpc-app-servers');
  *  FIRST turn on a cold app-server pays MCP/model-list startup latency. */
 const REQUEST_TIMEOUT_MS = 60_000;
 
+const APP_SERVER_STOP_GRACE_MS = 2_000;
+const APP_SERVER_STOP_KILL_SETTLE_MS = 250;
 
 export class CodexRpcEngine {
+  private groupIdentity?: GroupIdentity;
   private child?: ChildProcess;
   private ws?: WebSocket;
   private nextId = 1;
@@ -183,9 +338,18 @@ export class CodexRpcEngine {
     timer: ReturnType<typeof setTimeout>;
     method: string;
     turnIdentity?: CodexRpcTurnIdentity;
+    expectedSteerTurnId?: string;
     resumeTimeout: () => void;
   }>();
   private readonly turnOwners = new Map<string, CodexRpcTurnIdentity>();
+  private readonly turnOwnerGroups = new Map<string, CodexRpcTurnIdentity[]>();
+  private steerInFlight?: {
+    nativeTurnId: string;
+    terminal?: { status: CodexRpcTurnTerminalStatus; errorCode?: string };
+  };
+  private steeringUnsupported = false;
+  private terminalCallbacksPending = 0;
+  private readonly steeringClosedNativeTurns = new Set<string>();
   private readonly nativeTurnByOwner = new Map<string, string>();
   private readonly terminalNativeTurns = new Set<string>();
   private readonly deferredUnownedTerminals = new Map<string, {
@@ -208,7 +372,18 @@ export class CodexRpcEngine {
 
   get wsUrl(): string { return `ws://127.0.0.1:${this.port}`; }
   get activeThreadId(): string | undefined { return this.threadId; }
+  get activeNativeTurnId(): string | undefined { return this.turnOwners.keys().next().value; }
+  get canSteer(): boolean { return this.canSteerTurn(this.activeNativeTurnId); }
   get appServerPid(): number | undefined { return this.child?.pid; }
+
+  canSteerTurn(expectedTurnId: string | undefined = this.activeNativeTurnId): boolean {
+    return !!expectedTurnId && !this.closed && !this.deadNotified && !this.steeringUnsupported
+      && !this.steerInFlight && this.terminalCallbacksPending === 0
+      && this.turnOwners.size === 1 && this.turnOwners.has(expectedTurnId)
+      && !this.terminalNativeTurns.has(expectedTurnId)
+      && !this.steeringClosedNativeTurns.has(expectedTurnId)
+      && ![...this.pending.values()].some(p => p.method === 'turn/start' || p.method === 'turn/steer');
+  }
 
   private ownerKey(identity: CodexRpcTurnIdentity): string {
     return `${identity.turnId}\0${identity.dispatchAttempt ?? ''}`;
@@ -238,6 +413,7 @@ export class CodexRpcEngine {
     // it as active (which would leak ownership until engine teardown).
     if (!this.terminalNativeTurns.has(nativeTurnId)) {
       this.turnOwners.set(nativeTurnId, { ...identity });
+      this.turnOwnerGroups.set(nativeTurnId, [{ ...identity }]);
     }
     this.nativeTurnByOwner.set(ownerKey, nativeTurnId);
     const deferred = this.deferredUnownedTerminals.get(nativeTurnId);
@@ -247,12 +423,30 @@ export class CodexRpcEngine {
     }
   }
 
+  private bindNativeSteer(nativeTurnId: unknown, expectedTurnId: string, identity: CodexRpcTurnIdentity): void {
+    if (this.closed || this.deadNotified || nativeTurnId !== expectedTurnId
+      || this.steerInFlight?.nativeTurnId !== expectedTurnId
+      || !this.turnOwners.has(expectedTurnId)) {
+      throw new Error('turn/steer response did not confirm the expected active native turn');
+    }
+    const owners = this.turnOwnerGroups.get(expectedTurnId) ?? [this.turnOwners.get(expectedTurnId)!];
+    this.turnOwnerGroups.set(expectedTurnId, [...owners, { ...identity }]);
+    this.turnOwners.set(expectedTurnId, { ...identity });
+    this.nativeTurnByOwner.set(this.ownerKey(identity), expectedTurnId);
+  }
+
   private emitTurnTerminal(
     nativeTurnId: string,
     status: CodexRpcTurnTerminalStatus,
     errorCode?: string,
   ): void {
     if (!nativeTurnId || this.terminalNativeTurns.has(nativeTurnId)) return;
+    // A successful steer can race with completion. Do not settle its root
+    // before the matching response determines whether the correction joined.
+    if (!this.closed && !this.deadNotified && this.steerInFlight?.nativeTurnId === nativeTurnId) {
+      this.steerInFlight.terminal ??= { status, ...(errorCode ? { errorCode } : {}) };
+      return;
+    }
     const identity = this.turnOwners.get(nativeTurnId);
     if (!identity) {
       // An attached TUI can broadcast turns not submitted by this engine. Never
@@ -278,18 +472,33 @@ export class CodexRpcEngine {
       if (oldest) this.terminalNativeTurns.delete(oldest);
     }
     this.turnOwners.delete(nativeTurnId);
+    const identities = this.turnOwnerGroups.get(nativeTurnId) ?? [identity];
+    this.turnOwnerGroups.delete(nativeTurnId);
+    this.steeringClosedNativeTurns.delete(nativeTurnId);
+    // Refresh the recorded group membership at every turn boundary: tool
+    // children spawned during a turn are only provable as this app-server's
+    // descendants while the leader is alive. After a leader crash they are the
+    // exact members a successor needs to finish bounded cleanup (R4).
+    this.captureGroupIdentity();
     // Keep owner→native through the request continuation. A fast app-server can
     // send turn/completed in the same socket read as the turn/start response;
     // deleting here would make the awaiting sender falsely conclude that the
     // accepted response carried no native id.
+    // Retire the complete native group before callbacks: a root callback can
+    // synchronously redrive the worker but must never steer this settled turn.
+    this.terminalCallbacksPending += 1;
     try {
-      this.opts.onTurnTerminal?.({
-        identity: { ...identity },
-        nativeTurnId,
-        status,
-        ...(errorCode ? { errorCode } : {}),
-      });
-    } catch { /* worker callback is best-effort; engine transport must continue */ }
+      for (const owner of identities) {
+        try {
+          this.opts.onTurnTerminal?.({
+            identity: { ...owner }, nativeTurnId, status,
+            ...(errorCode ? { errorCode } : {}),
+          });
+        } catch { /* worker callback is best-effort; engine transport must continue */ }
+      }
+    } finally {
+      this.terminalCallbacksPending -= 1;
+    }
   }
 
   private emitAllTurnTerminals(
@@ -297,25 +506,35 @@ export class CodexRpcEngine {
     errorCode: string,
   ): void {
     for (const nativeTurnId of [...this.turnOwners.keys()]) {
-      this.emitTurnTerminal(nativeTurnId, status, errorCode);
+      // Teardown does not erase a native terminal that was already proven
+      // while a steer response was outstanding. The unacknowledged input is
+      // still excluded; accepted owners retain their actual outcome.
+      const buffered = this.steerInFlight?.nativeTurnId === nativeTurnId
+        ? this.steerInFlight.terminal : undefined;
+      this.emitTurnTerminal(nativeTurnId, buffered?.status ?? status, buffered ? buffered.errorCode : errorCode);
     }
   }
 
   /** Spawn the app-server, connect, and complete the initialize handshake. */
   async start(): Promise<void> {
-    this.reapStaleAppServer();
+    await this.reapStaleAppServer();
+    if (this.closed) throw new Error('codex app-server start cancelled');
     const tierCheck = await (this.dependencies.validateServiceTier ?? validateCodexServiceTier)({
       cliBin: this.opts.cliBin,
       env: this.opts.env,
       model: this.opts.model,
       serviceTier: this.opts.serviceTier,
     });
+    if (this.closed) throw new Error('codex app-server start cancelled');
     if (!tierCheck.ok) throw new Error(`Codex service tier rejected: ${tierCheck.error}`);
     this.port = await findFreePort();
+    if (this.closed) throw new Error('codex app-server start cancelled');
     const featureArgs = (this.opts.appServerFeatures ?? []).flatMap(feature => ['--enable', feature]);
     const configArgs = [...(this.opts.appServerConfig ?? [])]
       .flatMap(value => ['-c', value]);
-    this.child = this.dependencies.spawnProcess(this.opts.cliBin, ['app-server', ...featureArgs, ...configArgs, '--listen', `ws://127.0.0.1:${this.port}`], {
+    const globalArgs = this.opts.bypassHookTrust ? ['--dangerously-bypass-hook-trust'] : [];
+    this.opts.beforeSpawn?.();
+    this.child = this.dependencies.spawnProcess(this.opts.cliBin, [...globalArgs, 'app-server', ...featureArgs, ...configArgs, '--listen', `ws://127.0.0.1:${this.port}`], {
       cwd: this.opts.cwd,
       env: this.opts.env,
       stdio: ['ignore', 'ignore', 'pipe'],
@@ -324,6 +543,7 @@ export class CodexRpcEngine {
       detached: true,
     });
     this.child.unref(); // don't let the app-server keep the worker's loop alive
+    if (this.child.pid !== undefined) this.opts.onAppServerSpawn?.(this.child.pid);
     this.child.stderr?.on('data', (c: Buffer) => {
       this.lastStderr = (this.lastStderr + c.toString('utf8')).slice(-4000);
     });
@@ -340,6 +560,7 @@ export class CodexRpcEngine {
       capabilities: { experimentalApi: true },
     });
     this.notify('initialized');
+    this.captureGroupIdentity();
   }
 
   /** Create a fresh session thread. Its id (== codex rollout session id) is what
@@ -412,9 +633,19 @@ export class CodexRpcEngine {
   async sendTurn(
     content: string,
     identity: CodexRpcTurnIdentity,
-    opts?: { timeoutMs?: number; fatalOnTimeout?: boolean },
+    opts?: {
+      timeoutMs?: number;
+      fatalOnTimeout?: boolean;
+      /** Runs synchronously once the frame is on the socket, before any reply
+       *  can be processed. A `not_sent` rejection guarantees it never ran. */
+      onDispatch?: () => void;
+    },
   ): Promise<{ nativeTurnId: string }> {
-    if (!this.threadId) throw new Error('sendTurn before startThread/resumeThread');
+    if (!this.threadId) {
+      throw new CodexRpcDeliveryError(
+        'sendTurn before startThread/resumeThread', 'rpc_turn_start_not_sent', 'not_sent',
+      );
+    }
     const params: Json = {
       threadId: this.threadId,
       input: [{ type: 'text', text: content, text_elements: [] }],
@@ -423,10 +654,83 @@ export class CodexRpcEngine {
       sandboxPolicy: { type: 'dangerFullAccess' },
     };
     params.clientUserMessageId = identity.turnId;
-    await this.request('turn/start', params, opts, undefined, identity);
+    let dispatched = false;
+    const { onDispatch, ...requestOpts } = opts ?? {};
+    try {
+      await this.request('turn/start', params, requestOpts, () => {
+        dispatched = true;
+        onDispatch?.();
+      }, identity);
+    } catch (err) {
+      throw new CodexRpcDeliveryError(
+        err instanceof Error ? err.message : String(err),
+        dispatched ? 'rpc_turn_start_ambiguous' : 'rpc_turn_start_not_sent',
+        dispatched ? 'ambiguous' : 'not_sent',
+        err,
+      );
+    }
     const nativeTurnId = this.takeNativeTurnId(identity);
-    if (!nativeTurnId) throw new Error('turn/start ack did not bind a native turn id');
+    if (!nativeTurnId) {
+      throw new CodexRpcDeliveryError(
+        'turn/start ack did not bind a native turn id', 'rpc_turn_start_ambiguous', 'ambiguous',
+      );
+    }
+    this.captureGroupIdentity();
     return { nativeTurnId };
+  }
+
+  /** Append one authorized correction to an exact active native turn. A
+   * dispatched unknown result is never converted into a replacement start. */
+  async steerTurn(
+    content: string,
+    identity: CodexRpcTurnIdentity,
+    expectedTurnId: string,
+    opts?: { timeoutMs?: number; fatalOnTimeout?: boolean; onDispatch?: () => void },
+  ): Promise<{ nativeTurnId: string }> {
+    if (!this.threadId || !this.canSteerTurn(expectedTurnId)) {
+      throw new CodexRpcDeliveryError(
+        'native turn is not available for steering', 'rpc_turn_steer_not_sent', 'not_sent',
+      );
+    }
+    const owners = this.turnOwnerGroups.get(expectedTurnId) ?? [this.turnOwners.get(expectedTurnId)!];
+    if (owners.some(owner => this.ownerKey(owner) === this.ownerKey(identity))) {
+      throw new CodexRpcDeliveryError(
+        'Botmux input is already accepted in this native turn', 'rpc_turn_steer_not_sent', 'not_sent',
+      );
+    }
+    const flight: NonNullable<CodexRpcEngine['steerInFlight']> = { nativeTurnId: expectedTurnId };
+    this.steerInFlight = flight;
+    let dispatched = false;
+    const { onDispatch, ...requestOpts } = opts ?? {};
+    try {
+      await this.request('turn/steer', {
+        threadId: this.threadId,
+        input: [{ type: 'text', text: content, text_elements: [] }],
+        expectedTurnId,
+      }, requestOpts, () => { dispatched = true; onDispatch?.(); }, identity, expectedTurnId);
+      if (this.takeNativeTurnId(identity) !== expectedTurnId) {
+        throw new Error('turn/steer response did not confirm the expected active native turn');
+      }
+      this.captureGroupIdentity();
+      return { nativeTurnId: expectedTurnId };
+    } catch (error) {
+      const definite = !dispatched || definiteSteerRejection(error);
+      if (error instanceof CodexRpcResponseError && error.code === -32601) this.steeringUnsupported = true;
+      // A rejected precondition closes steering for this native turn. Retain
+      // the worker's FIFO input until its terminal instead of retrying busy.
+      if (definite) this.steeringClosedNativeTurns.add(expectedTurnId);
+      else this.failAll(error instanceof Error ? error : new Error(String(error)));
+      throw new CodexRpcDeliveryError(
+        error instanceof Error ? error.message : String(error),
+        definite ? 'rpc_turn_steer_not_sent' : 'rpc_turn_steer_ambiguous',
+        definite ? 'not_sent' : 'ambiguous', error,
+      );
+    } finally {
+      if (this.steerInFlight === flight) this.steerInFlight = undefined;
+      if (flight.terminal) {
+        this.emitTurnTerminal(expectedTurnId, flight.terminal.status, flight.terminal.errorCode);
+      }
+    }
   }
 
   /** 首条用户消息落盘后设置线程名；失败不得拖垮仍在执行的模型 turn。 */
@@ -531,6 +835,12 @@ export class CodexRpcEngine {
         () => { dispatched = true; },
         identity,
       );
+      // Mirror sendTurn(): a tool child spawned before this ack is only provable
+      // as this group's while the leader is alive. Snapshot now so a leader crash
+      // before the turn/completed event still leaves the successor a verified
+      // member — the completion callback never fires after a crash. capture is
+      // best-effort, so a scan fault cannot downgrade this already-acked result.
+      this.captureGroupIdentity();
       return { outcome: 'accepted', nativeTurnId: this.takeNativeTurnId(identity) };
     } catch (err) {
       if (!dispatched) {
@@ -550,53 +860,127 @@ export class CodexRpcEngine {
         // fallback: doing so could execute an already-landed first turn twice.
         this.log(`[codex-rpc] first-turn rollout probe failed (${(probeErr as Error).message}); keeping delivery ambiguous`);
       }
-      return landed
-        ? { outcome: 'accepted', nativeTurnId: undefined }
-        : { outcome: 'ambiguous' };
+      if (landed) {
+        // The frame was dispatched and persisted despite the lost ack; its tool
+        // children are still this leader's, so refresh membership on acceptance.
+        // capture is best-effort: rollout already proved the turn landed, so a
+        // scan fault cannot escape here into a duplicate paste fallback.
+        this.captureGroupIdentity();
+        return { outcome: 'accepted', nativeTurnId: undefined };
+      }
+      return { outcome: 'ambiguous' };
     }
   }
 
-  stop(): void {
+  stop(options: { scheduleKill?: boolean } = {}): void {
     if (this.closed) return;
     this.closed = true;
     this.emitAllTurnTerminals('stopped', 'rpc_engine_stopped');
     this.deferredUnownedTerminals.clear();
     try { this.ws?.close(); } catch { /* already gone */ }
     const pid = this.child?.pid;
-    if (pid && this.child?.exitCode == null && this.child?.signalCode == null) {
+    let signalError: unknown;
+    if (pid) {
       // Bounded SIGTERM → SIGKILL: don't leave a stubborn child as an untracked
       // orphan. The marker is removed by the child 'exit' handler (confirmed
       // dead), NOT here — if the child ignores SIGTERM and this worker then dies,
       // the surviving marker lets the next incarnation reap it (P1-2).
-      try { killGroup(pid, 'SIGTERM'); } catch { /* already gone */ }
-      const child = this.child!;
-      const t = setTimeout(() => {
-        if (child.exitCode == null && child.signalCode == null && isAlive(pid)) {
-          try { killGroup(pid, 'SIGKILL'); } catch { /* */ }
-        }
-      }, 2000);
-      child.once('exit', () => clearTimeout(t));
-      t.unref?.();
+      try {
+        this.captureGroupIdentity();
+        this.signalProcessGroup(pid, 'SIGTERM', this.wsUrl, this.groupIdentity);
+      } catch (error) { signalError = error; }
+      if (!signalError && options.scheduleKill !== false) {
+        const identity = this.groupIdentity;
+        const t = setTimeout(() => {
+          try { this.signalProcessGroup(pid, 'SIGKILL', this.wsUrl, identity); }
+          catch (error) { this.log(`[codex-rpc] refusing group cleanup: ${String(error)}`); }
+        }, APP_SERVER_STOP_GRACE_MS);
+        t.unref?.();
+      }
     } else {
       this.removeMarkerIfOwned();
     }
     this.failAll(new Error('engine stopped'));
+    // Unverifiable identity is a reason to leave the marker for the next
+    // incarnation, not to abort the caller: a throw here cascaded into
+    // process.exit(1) and made the session permanently unable to start RPC.
+    if (signalError) this.log(`[codex-rpc] refusing group cleanup: ${String(signalError)}`);
   }
 
-  /** Keep this owner alive until the actual native child exit is observed.
-   * stop() remains synchronous for restart callers; explicit close awaits this. */
-  async stopAndWait(timeoutMs = 3_500): Promise<boolean> {
-    const child = this.child;
-    if (!child) { this.stop(); return false; }
-    const exited = child.exitCode != null || child.signalCode != null;
-    if (exited) { this.stop(); return true; }
-    return new Promise<boolean>(resolve => {
-      const done = (ok: boolean) => { clearTimeout(timer); child.off('exit', onExit); resolve(ok); };
-      const onExit = () => done(true);
-      const timer = setTimeout(() => done(false), timeoutMs);
-      child.once('exit', onExit);
-      this.stop();
+  /** Keep the worker alive until all verified members of its detached group exit. */
+  async stopAndWait(timeoutMs = APP_SERVER_STOP_GRACE_MS + APP_SERVER_STOP_KILL_SETTLE_MS): Promise<boolean> {
+    this.stop({ scheduleKill: false });
+    const pid = this.child?.pid;
+    if (!pid) return false;
+    const grace = Math.min(timeoutMs, APP_SERVER_STOP_GRACE_MS);
+    if (!await this.waitForGroupExit(pid, grace)) {
+      try {
+        this.signalProcessGroup(pid, 'SIGKILL', this.wsUrl, this.groupIdentity);
+      } catch (error) {
+        this.log(`[codex-rpc] refusing group cleanup: ${String(error)}`);
+        return false;
+      }
+      if (!await this.waitForGroupExit(pid, Math.max(1, timeoutMs - grace))) {
+        throw new Error(`codex app-server process group ${pid} still alive after bounded cleanup`);
+      }
+    }
+    this.removeMarkerIfOwned();
+    return true;
+  }
+
+  private waitForGroupExit(pid: number, timeoutMs: number): Promise<boolean> {
+    if (!isProcessGroupAlive(pid)) return Promise.resolve(true);
+    return new Promise(resolve => {
+      const finish = (exited: boolean): void => {
+        clearInterval(poll);
+        clearTimeout(timer);
+        resolve(exited);
+      };
+      const poll = setInterval(() => {
+        try { if (!isProcessGroupAlive(pid)) finish(true); }
+        catch { finish(false); } // missing evidence must go through the signal identity gate
+      }, 25);
+      const timer = setTimeout(() => finish(false), timeoutMs);
     });
+  }
+
+  /** Capture the current process-group identity. Best-effort bookkeeping: the
+   *  proc-table scan and marker rewrite can fail, but such a fault must NEVER
+   *  break a live turn/startup/teardown flow — on failure we retain the prior
+   *  identity, and a later reap without fresh evidence simply fails closed. This
+   *  also protects the terminal-handler and sendTurn captures that fire on the
+   *  same clean-ack path as a first turn, not just the first-turn call sites. */
+  private captureGroupIdentity(): void {
+    const pid = this.child?.pid;
+    if (!pid || !this.processIsOurAppServer(pid, this.wsUrl)) return;
+    const currentBoot = bootId();
+    if (!currentBoot) return;
+    try {
+      // Test seam: raised where the real groupMembers() proc-table scan would.
+      if (this.dependencies.groupIdentityScanError) throw this.dependencies.groupIdentityScanError;
+      this.groupIdentity = { bootId: currentBoot, members: groupMembers(pid) };
+    } catch (error) {
+      this.log(`[codex-rpc] group identity scan failed; retaining prior identity: ${String(error)}`);
+      return;
+    }
+    const mp = this.markerPath();
+    if (!mp) return;
+    try {
+      const [markedPid, markedUrl] = readFileSync(mp, 'utf8').split('\n');
+      if (markedPid === String(pid) && markedUrl === this.wsUrl) {
+        writeFileSync(mp, `${pid}\n${this.wsUrl}\n${JSON.stringify(this.groupIdentity)}`, { mode: 0o600 });
+      }
+    } catch { /* cleanup still uses the in-memory identities */ }
+  }
+
+  private signalProcessGroup(pid: number, signal: NodeJS.Signals, url?: string, identity?: GroupIdentity): void {
+    if (!isProcessGroupAlive(pid)) return;
+    // A still-live original member proves PGID continuity even after the leader
+    // exits. PID + start time + boot ID must all match; PGID alone proves nothing.
+    if (!groupIdentityMatches(pid, identity) && !this.processIsOurAppServer(pid, url)) {
+      throw new Error(`exact app-server identity could not be verified for process group ${pid}`);
+    }
+    (this.dependencies.killProcessGroup ?? killGroup)(pid, signal);
   }
 
   // ---- app-server orphan marker (P0 teardown) ------------------------------
@@ -612,32 +996,65 @@ export class CodexRpcEngine {
    *  argv against `app-server` AND, when recorded, the exact `--listen <url>` a
    *  reused pid could not carry (P1-2). */
   private processIsOurAppServer(pid: number, markedUrl?: string): boolean {
-    let argv = '';
-    try { argv = readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' '); }
+    let args: string[];
+    try { args = readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0'); }
     catch {
-      try { argv = execFileSync('ps', ['-o', 'args=', '-p', String(pid)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: PROCESS_TABLE_MAX_BUFFER }); }
+      try {
+        args = execFileSync('ps', ['-o', 'args=', '-p', String(pid)], {
+          encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: PROCESS_TABLE_MAX_BUFFER,
+        }).trim().split(/\s+/);
+      }
       catch { return false; }
     }
-    if (!/\bapp-server\b/.test(argv)) return false;
-    if (markedUrl && !argv.includes(markedUrl)) return false;
+    if (!args.includes('app-server')) return false;
+    const listen = args.indexOf('--listen');
+    if (markedUrl && (listen < 0 || args[listen + 1] !== markedUrl)) return false;
     return true;
   }
 
   /** Kill an app-server left behind by a prior incarnation of this session
    *  (e.g. the worker was SIGKILLed so its exit hooks never ran). Identity-checked
    *  so a reused pid is never mis-killed. */
-  private reapStaleAppServer(): void {
+  private async reapStaleAppServer(): Promise<void> {
     const mp = this.markerPath();
     if (!mp || !existsSync(mp)) return;
+    // Flips true only AFTER the group's identity is proven. Every error past that
+    // point (a signal that fails with EPERM/…, a reap check that throws, or a
+    // group that survives its bounded cleanup) must fail closed: keep the marker
+    // and reject start(), rather than silently spawning a second app-server on top
+    // of an orphan that may still be operating the workspace.
+    let verified = false;
     try {
-      const [pidStr, markedUrl] = readFileSync(mp, 'utf8').trim().split('\n');
-      const pid = parseInt(pidStr, 10);
-      if (Number.isInteger(pid) && pid > 0 && isAlive(pid) && this.processIsOurAppServer(pid, markedUrl)) {
-        killGroup(pid, 'SIGKILL'); // orphan from a crashed worker — no grace needed
-        this.log(`[codex-rpc] reaped stale app-server pid ${pid}`);
+      const [pidStr, markedUrl, rawIdentity] = readFileSync(mp, 'utf8').trim().split('\n');
+      const pid = /^\d+$/.test(pidStr) ? Number(pidStr) : NaN;
+      if (!Number.isSafeInteger(pid) || pid <= 1 || !isProcessGroupAlive(pid)) {
+        rmSync(mp, { force: true });
+        return;
+      }
+      let identity: GroupIdentity | undefined;
+      try { identity = rawIdentity ? JSON.parse(rawIdentity) : undefined; } catch { /* legacy marker */ }
+      // Missing/legacy/corrupted identity is not evidence authorizing a signal.
+      // A surviving group we cannot prove is either an orphan from the prior
+      // incarnation or a recycled pid: deleting the marker is the safe outcome
+      // (baseline behavior) — aborting start() would turn fail-closed into a
+      // session that can never engage RPC again.
+      if (!groupIdentityMatches(pid, identity) && !this.processIsOurAppServer(pid, markedUrl)) {
+        rmSync(mp, { force: true });
+        return;
+      }
+      verified = true;
+      this.signalProcessGroup(pid, 'SIGKILL', markedUrl, identity);
+      if (!await this.waitForGroupExit(pid, APP_SERVER_STOP_KILL_SETTLE_MS)) {
+        throw new Error(`stale codex app-server process group ${pid} still alive after bounded cleanup`);
       }
       rmSync(mp, { force: true });
-    } catch { /* best effort */ }
+    } catch (error) {
+      // A verified group's signal/reap failure is fatal: the marker is retained so
+      // a later incarnation can retry, and start() rejects instead of overwriting
+      // the only record of a live orphan. Only unverified/marker-read failures are
+      // swallowed (they are not evidence authorizing a signal).
+      if (verified) throw error;
+    }
   }
 
   private writeMarker(): void {
@@ -656,6 +1073,7 @@ export class CodexRpcEngine {
   private removeMarkerIfOwned(): void {
     const mp = this.markerPath();
     if (!mp) return;
+    if (this.child?.pid && isProcessGroupAlive(this.child.pid)) return;
     try {
       const [pidStr, url] = readFileSync(mp, 'utf8').trim().split('\n');
       if (parseInt(pidStr, 10) === this.child?.pid && url === this.wsUrl) rmSync(mp, { force: true });
@@ -703,9 +1121,12 @@ export class CodexRpcEngine {
     opts?: { timeoutMs?: number; fatalOnTimeout?: boolean },
     onDispatch?: () => void,
     turnIdentity?: CodexRpcTurnIdentity,
+    expectedSteerTurnId?: string,
   ): Promise<any> {
-    if (turnIdentity && [...this.pending.values()].some(p => p.method === 'turn/start')) {
-      return Promise.reject(new Error('concurrent turn/start requests are not allowed'));
+    if ((turnIdentity || method === 'turn/steer')
+      && (this.terminalCallbacksPending > 0
+        || [...this.pending.values()].some(p => p.method === 'turn/start' || p.method === 'turn/steer'))) {
+      return Promise.reject(new Error('concurrent turn/start or turn/steer requests are not allowed'));
     }
     const timeoutMs = opts?.timeoutMs ?? this.opts.requestTimeoutMs ?? REQUEST_TIMEOUT_MS;
     const fatalOnTimeout = opts?.fatalOnTimeout !== false; // default fatal
@@ -748,6 +1169,7 @@ export class CodexRpcEngine {
           pending.timer = startTimer();
         },
         ...(turnIdentity ? { turnIdentity: { ...turnIdentity } } : {}),
+        ...(expectedSteerTurnId ? { expectedSteerTurnId } : {}),
       });
       // onDispatch fires ONLY after send() succeeds (ws was OPEN + no throw) — the
       // frame is then on the socket, so any later failure is "dispatched" and must
@@ -872,12 +1294,20 @@ export class CodexRpcEngine {
       this.pending.delete(msg.id);
       clearTimeout(p.timer);
       if (msg.error) {
-        p.reject(new Error(typeof msg.error === 'object' ? JSON.stringify(msg.error) : String(msg.error)));
+        p.reject(new CodexRpcResponseError(
+          typeof msg.error?.code === 'number' ? msg.error.code : undefined,
+          typeof msg.error === 'object' ? JSON.stringify(msg.error) : String(msg.error),
+          msg.error?.data,
+        ));
       } else {
         try {
           if (p.turnIdentity) {
-            const nativeTurnId = String(msg.result?.turn?.id ?? '');
-            this.bindNativeTurn(nativeTurnId, p.turnIdentity);
+            if (p.expectedSteerTurnId) {
+              this.bindNativeSteer(msg.result?.turnId, p.expectedSteerTurnId, p.turnIdentity);
+            } else {
+              const nativeTurnId = String(msg.result?.turn?.id ?? '');
+              this.bindNativeTurn(nativeTurnId, p.turnIdentity);
+            }
           }
           p.resolve(msg.result);
         } catch (err) {
@@ -919,6 +1349,12 @@ export class CodexRpcEngine {
       if (['turn/aborted', 'turn/cancelled', 'turn/canceled'].includes(msg.method) && nativeTurnId) {
         this.cancelUserInputRequests(nativeTurnId);
         this.emitTurnTerminal(nativeTurnId, 'aborted', msg.method.replace('turn/', 'rpc_turn_'));
+        return;
+      }
+      if (msg.method === 'thread/compacted'
+        || ((msg.method === 'item/started' || msg.method === 'item/completed')
+          && params.item?.type === 'contextCompaction')) {
+        this.opts.onContextCompacted?.(typeof params.threadId === 'string' ? params.threadId : this.threadId);
         return;
       }
       if (['turn/failed', 'turn/error'].includes(msg.method) && nativeTurnId) {

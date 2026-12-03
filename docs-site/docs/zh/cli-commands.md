@@ -30,7 +30,7 @@ botmux setup
 
 打开交互界面，可以首次配置、添加、编辑或删除机器人。默认会用飞书扫码登录，自动帮你建应用、开权限、配回调和发版本；不想自动配置开放平台可以加 `--no-open-platform-auto`。
 
-### 脚本化配置（不进交互界面）
+### 脚本化配置（不进交互界面） {#scripted-setup}
 
 适合写脚本或让 AI 帮你操作：
 
@@ -44,6 +44,31 @@ botmux setup
 | `botmux setup remove <进程名\|AppID> --yes` | 删除机器人 |
 
 `--allowed-users` 填机器人主人。新建应用时请用**完整邮箱、手机号或 `on_` 开头的 union_id**，不要填 `ou_` 开头的 open_id：open_id 只在签发它的那个飞书应用里有效，新应用还不存在，不可能有合法的 open_id。完整字段列表见 `botmux setup help`。
+
+只想在本机使用、不连接飞书时，可以创建本地机器人：
+
+```bash
+botmux setup add --local --name 研究室 --cli codex --default-working-dir ~ --json
+```
+
+也可以在 Dashboard「添加机器人」里选「仅本地」。这条路径不扫码，也不需要飞书 App ID / Secret；写进 `bots.json` 的 `local_*` id 是稳定的本机身份，不是飞书 App ID。`--name`、`--cli`、`--default-working-dir` 和 `--json` 都是可选参数，完整参数见 `botmux setup help`。
+
+#### 添加内置清单之外的权限 {#extra-scopes}
+
+脚本化添加时传 `--extra-scopes-file <json>`（仅飞书租户；Lark 需在开放平台手动添加）：
+
+```bash
+botmux setup add --create-app --allowed-users <邮箱> --extra-scopes-file ./scopes.json
+botmux setup configure <进程名|AppID> --extra-scopes-file ./scopes.json
+```
+
+文件格式同 `lark-scopes.json`（`{"scopes":{"tenant":[],"user":[]}}`）；也接受 `{"scopes":[{"scope":"x:y"}]}`，但这种写法一律按 user 权限申请，要申请 tenant 权限请用 `{"scopes":{"tenant":["x:y"]}}`。当前租户目录里没有的权限（包括只有另一种身份才有的权限）会跳过并列在结果里，不会中断流程。
+
+文件路径会记到该机器人配置，之后重跑 `configure` 自动沿用；记下的文件读不到时只提示并按内置清单继续。不再需要时运行下面的命令清除：
+
+```bash
+botmux setup configure <进程名|AppID> --extra-scopes-file -
+```
 
 ### 复制一个机器人
 
@@ -103,7 +128,7 @@ botmux lang en --bot 0   # 只改 bots.json 里第 0 个机器人
 
 `start` / `restart` 还接受 `--companion-secret-file <绝对路径> --companion-bot <appId>`，两个一起给时会为一个隔离测试机器人开启封闭的本机 API，见 [本地 Companion API](/companion-api)。
 
-## 升级
+## 升级 {#upgrade}
 
 ```bash
 botmux upgrade            # 升级到最新正式版（别名 botmux update）
@@ -112,6 +137,8 @@ botmux upgrade 3.28.0     # 安装指定版本
 ```
 
 升级完成后按提示运行 `botmux restart` 让新版本生效。如果你是从源码 checkout 运行的，`upgrade` 会改为 `git pull` + 重新构建 + 重启。v3.18.0 之前的老版本请改用 curl 安装脚本升级，见 [FAQ · 怎么升级？](/faq#怎么升级)。
+
+源码安装的 Dashboard「设置 → 版本与更新」还支持普通更新，以及预览、确认并备份后强制覆盖本地改动。强制更新会移除当前源码中的本地定制功能；操作前会展示改动并保存 Git 备份。恢复方法和安全限制见[本地源码更新](https://github.com/deepcoldy/botmux/blob/master/docs/local-source-update.md)。
 
 ## 管理会话
 
@@ -123,12 +150,14 @@ botmux list --plain  # 纯文本表格，适合脚本 / 管道
 botmux list --json   # JSON 输出
 ```
 
+如果相关机器人的旧 JSON 会话库尚未迁移到 SQLite，`--json` 会附带 `partial: true` 和 `reason: "unmigrated_store"`。已能读取的活跃会话仍列在 `sessions` 中。如果没有可见的活跃会话，这份不完整结果的退出码为 1。
+
 交互式列表里的按键：
 
 | 按键 | 作用 |
 |------|------|
 | `↑` / `↓`（或 `k` / `j`） | 选择会话 |
-| `Enter` | 连接到受管的 tmux / ZMX 终端；会话休眠时会先恢复再连接 |
+| `Enter` | 连接到受管的 tmux / ZMX / hc 终端；会话休眠时会先恢复再连接 |
 | `d`（或 `x`） | 删除选中的会话（按 `y` 确认） |
 | `q` / `Esc` | 退出 |
 
@@ -141,7 +170,7 @@ botmux list --json   # JSON 输出
 | `botmux delete <id>` | 关闭指定会话（别名 `del` / `rm`）。ID 写前几位即可，匹配到多个会提示你写长一点 |
 | `botmux delete all` | 关闭所有活跃会话 |
 | `botmux delete stopped` | 清理进程已退出的僵尸会话（休眠中、还能恢复的不动） |
-| `botmux resume <id>` | 恢复一个已关闭的会话，带着原上下文重新拉起 CLI（本地会话在下一条消息到来时拉起） |
+| `botmux resume <id>` | 重新激活已关闭的话题。本地 CLI 在收到下一条消息时启动。回执会提示是否需要开启没有旧上下文的新对话，或远程运行环境是否仍在恢复。 |
 | `botmux suspend <id\|all>` | 挂起会话：结束 CLI 进程，但会话保留，下条消息自动续上上下文 |
 | `botmux suspend --bot <appId>` | 挂起某个机器人的全部会话 |
 | `botmux suspend --isolated` | 挂起所有开了读隔离的机器人的会话。更新 CLI 登录凭证后用，下次启动会同步新凭证 |
@@ -173,6 +202,22 @@ botmux term-link [id]
 
 获取会话的可写 Web 终端。链接不会打印在终端里，而是由 daemon 以私密卡片发给机器人主人（群里只有你能看到，话题或单聊里退回私聊发送）。只有一个活跃会话时可以省略 `id`。详见 [Web 终端](/web-terminal)。
 
+## 从宿主 shell 主动发消息
+
+CI、告警系统和外部 Agent 可以用 `botmux post` 把已有内容作为飞书文本发送。指定运行中的 Bot App ID 和收件位置即可，无需会话 ID 或启动 AI 会话。
+
+```bash
+botmux post --bot cli_xxx --chat-id oc_xxx --request-id build_12345 --text "构建完成"
+botmux post --bot cli_xxx --chat-id oc_xxx --into om_xxx --text-file ./result.txt
+printf '%s\n' "需要人工处理" | botmux post --bot cli_xxx --user-open-id ou_xxx --text-file -
+```
+
+命令在有权访问本机 Botmux daemon 的宿主 shell 中运行。群消息要求 Bot 已入群。话题使用所属群 ID 和根消息 ID（`om_…`）。私聊使用发送 Bot 应用视角下的用户 `open_id`，接收人须在应用可见范围内。正文可用 `--text` 或 `--text-file`，上限为 8192 个 UTF-8 字节。
+
+`--bot` 只接受 `cli_` 开头的飞书 App ID。CI 或告警系统应通过 `--request-id` 传入稳定的事件 ID（8–64 个字母、数字、下划线或连字符），省略时 CLI 自动生成。成功时 stdout 的 JSON 回执包含 `requestId`、`messageId`、`replayed`、Bot 和目的地。群消息与请求绑定群发送 API 共用去重记录。
+
+参数无效退出 2。投递出错退出 1，stderr 输出 JSON。超时、连接中断或无法确认回执时返回 `outcome_unknown`，消息可能已发出。`retryable: true` 时，在首次尝试后 50 分钟内用相同的 Bot、目的地、正文和请求 ID 重试。窗口过期且结果仍未知时返回 `retryable: false`，请人工核对。相同 ID 改正文会返回 `request_conflict`，首次明确遭飞书拒绝后，记录保留期间用原 ID 和正文重试会返回原来的 `send_failed`。修改正文需使用新 ID。已成功的请求在有界归档保留期内返回原消息 ID。
+
 ## Dashboard 登录链接
 
 ```bash
@@ -182,7 +227,13 @@ botmux dashboard rotate    # 换一个新 token，旧链接失效
 
 Dashboard 的功能见 [Dashboard](/dashboard)。
 
-## 开机自启
+## 内存启动保护
+
+`botmux worker-budget status` 查看可用内存、预留余量、内存 PSI 门槛和当前是否允许启动 worker。内存不足时，daemon 的后台恢复只记录日志并汇总私信机器人 owner；群内的当前请求被拒绝时，只回复简短的暂不可用状态。
+
+owner 私信在 2 秒窗口内按机器人合并，受影响会话按唯一 session 计数。每个机器人与 owner 组合最多每 5 分钟尝试发送一次，冷却记录跨 daemon 重启保留；发送失败也进入冷却，后续拒绝在冷却结束后可再次触发通知。owner 暂时无法解析时只记日志。无法写入冷却记录时退化为进程内去重。此通知独立于 Dashboard 中可选的主机负载监控。
+
+## 开机自启 {#autostart}
 
 ```bash
 botmux autostart enable   # 注册开机自启（不需要 sudo）
@@ -267,8 +318,8 @@ botmux autostart status   # 查看状态
 
 | 命令 | 说明 |
 |------|------|
-| `botmux observe [--session <id>] [--lark-app <appId>]` | 通过 daemon 实时查询会话和 worker 状态（JSON）。查不到就显示 unknown，不读缓存 |
-| `botmux execution current --json` | 核对当前进程属于哪个机器人、会话、轮次和 worker |
+| `botmux observe [--session <id>] [--lark-app <appId>] [--include-task] [--active\|--since <时长>]` | 通过 daemon 实时查询会话和 worker 状态（JSON）。查不到就显示 unknown，不读缓存。`--include-task` 给每个会话加上任务状态（需要你 / 进行中 / 本轮已交付 / 没做完 / 空闲 / 已关闭，与 Dashboard 看板同一套判断）；`--active` 只列没关闭、并且在跑或 24 小时内有消息的会话，`--since 6h` 把窗口改成 6 小时 |
+| `botmux execution current --json [--cli]` | 核对当前进程所属执行；`--cli` 另返回实际 CLI 模式、系统账号和原生操作权限 |
 | `botmux actor current --json` | 返回经 daemon 验证的本轮发起人企业邮箱，以及当前群 ID 和轮次 ID（不含 open_id）。不在会话进程里运行时会拒绝 |
 
 ### 进阶能力（各有专页）
@@ -282,6 +333,7 @@ botmux autostart status   # 查看状态
 | `botmux goal run <目标>` | 在命令行无头跑一个目标，`--json` 输出结果 | [Workflow](/workflow) |
 | `botmux create-group --bot <名称> [--bot ...]` | 用一个或多个机器人新建飞书群 | [多机器人](/multi-bot) |
 | `botmux board ...` | 决策看板（只有管家机器人的会话可用） | [决策看板](/decision-board) |
+| `botmux owner-board boards\|list\|show\|decide --bot <appId>` | 本机其他工具读管家的决策看板、替你提交决定（JSON） | [决策看板](/decision-board) |
 | `botmux whiteboard ...` | 本地项目白板 | [白板](/whiteboard) |
 
 AI 怎么发现和使用这些命令，见 [Skill + CLI 交互](/skill-cli)。
@@ -335,3 +387,24 @@ botmux create-group --bot reviewer-a --bot reviewer-b --name "PR #123 评审" \
   - 转发时不会带上 Cookie、Authorization 等登录凭据。
 - **哪些能跨副本**：只有飞书卡片里自带凭据的终端链接能跨副本打开。Dashboard 里内嵌的终端、触屏动态链接、需要写权限的接管，都必须直接访问持有会话的副本（例如让负载均衡按会话粘滞），否则会返回 403。
 - 没开 primary 的部署不受以上影响。
+
+## 历史取证：先索引，再详情
+
+```bash
+botmux history --scope chat --view index --limit 50
+botmux history --view index --query "queue" --type text,interactive --since "2026-11-14T00:00:00+08:00"
+botmux quoted om_example_one om_example_two --no-download
+botmux quoted om_example_one --raw
+```
+
+默认 full 输出和单消息 quoted 的 JSON 形状保持兼容。index 不展开卡片/转发，返回最多 240 字符的预览和资源数量；指定消息详情仍保留全文和资源编号。`--no-download` 只跳过附件字节下载，默认 quoted 仍自动下载附件。
+
+筛选仅覆盖 `--limit` 读取的最近消息窗口，不能据此断言全群没有匹配。`--since` 包含边界，`--until` 不包含边界；时间推荐带时区。`retrieval` 报告读取窗口、筛选数量、详情失败和待展开 id。index 中 `queryMatch=deferred` 表示卡片/转发内容未核验，应按 id 读详情；index 与 `--with-card-json` 互斥。
+
+批量 quoted 返回 `messages` 和 `errors`；重复 id 去重，成功消息保持输入顺序，部分失败退出码 1 并保留已成功结果。请求缓存只在单次命令内生效，区分应用和卡片表示形式；下一次命令重新读取。两个命令均支持 `--help`。
+
+## 后台恢复诊断
+
+后台恢复遇到执行进程启动、DNS/执行环境准备失败时，诊断会汇总私信机器人当前 owner；当前请求只收到简短暂不可用状态。Pi 检测到安装版本变化也汇总通知 owner，并继续在当前任务结束后休眠、下次输入使用新版本启动。启动、安装变化和内存告警各自按 2 秒窗口聚合、5 分钟冷却，避免不同问题互相抑制。
+
+Mojo 的旧谱系隔离和历史配置提示保留为待交付状态。空白恢复及仅通知 owner 的历史输入重放都不会消费该状态；有明确 turn 的非空新输入接纳后，提示才投递到该输入的会话。输入拒绝或提示投递失败时保留待交付标记，后续输入可重试。静默任务、会议接收和无飞书通道仍遵循原有输出限制。

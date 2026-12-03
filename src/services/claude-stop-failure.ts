@@ -35,7 +35,7 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import {
-  classifyClaudeTerminalEvent, eventTimeMs, type ClaudeTerminalOutcome, type TranscriptEvent,
+  classifyClaudeTerminalEvent, eventTimeMs, isClaudeApiRequestBlob, type ClaudeTerminalOutcome, type TranscriptEvent,
 } from './claude-transcript.js';
 
 /** How long the transcript path gets to settle the failed turn before the
@@ -252,7 +252,7 @@ export class ClaudeStopFailureTranscriptEvidence {
   /** Feed every batch of events the bridge read from `path`. */
   observe(events: readonly TranscriptEvent[], path: string): void {
     for (const ev of events) {
-      if (!ev || typeof ev !== 'object' || ev.isSidechain === true || ev.isApiErrorMessage !== true) continue;
+      if (!ev || typeof ev !== 'object' || isClaudeApiRequestBlob(ev) || ev.isSidechain === true || ev.isApiErrorMessage !== true) continue;
       const role = ev.message?.role ?? ev.type;
       if (role !== 'assistant') continue;
       const atMs = eventTimeMs(ev);
@@ -341,7 +341,7 @@ export function decideClaudeStopFailureFallback(input: {
   surfaced: boolean;
 }): ClaudeStopFailureFallback {
   const { outcome } = input;
-  if (!outcome || outcome.status === 'completed') return { action: 'skip', reason: 'unclassified' };
+  if (!outcome || outcome.status === 'completed' || outcome.status === 'cancelled') return { action: 'skip', reason: 'unclassified' };
   if (outcome.status === 'rate_limited') return { action: 'skip', reason: 'rate_limited' };
   if (input.surfaced) return { action: 'skip', reason: 'surfaced' };
   if (input.turnId && !input.settled && input.cliIdle) {
@@ -381,6 +381,8 @@ export interface ClaudeStopFailureContext<TTimer = unknown> {
     errorCode: string,
     dispatchAttempt: number | undefined,
     retryable: boolean,
+    /** The hook's own error text (unmasked; the worker masks it). */
+    errorDetail?: string,
   ) => void;
   /** Plain chat notice; `replyTurnId` picks the reply target. */
   notify: (errorCode: string, replyTurnId: string | undefined) => void;
@@ -490,7 +492,10 @@ export function handleClaudeStopFailureReport<TTimer>(
       case 'emit':
         ctx.log(`Claude StopFailure fallback: the transcript never settled turn ${settleTurnId!.slice(0, 12)}; `
           + `emitting ${decision.status}/${decision.errorCode}`);
-        ctx.emit(settleTurnId!, decision.status, decision.errorCode, active.dispatchAttempt, decision.retryable);
+        ctx.emit(
+          settleTurnId!, decision.status, decision.errorCode, active.dispatchAttempt, decision.retryable,
+          report.lastAssistantMessage ?? report.errorDetails,
+        );
         return;
       case 'notify':
         // A closed turn gets one notice: whatever else fails after it stopped

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTraexAdapter } from '../src/adapters/cli/traex.js';
 import { IdleDetector } from '../src/utils/idle-detector.js';
+import { TerminalRenderer } from '../src/utils/terminal-renderer.js';
 import { traexRestoredComposerReady } from '../src/adapters/cli/traex-footer.js';
 
 // Real PTY frames sampled from traex 0.205.1-alpha.3 with node-pty +
@@ -28,6 +29,30 @@ const LOADED = `╭────────────────────�
 ╰─────────────────────────────────────────────────╯
 ❯ Find and fix a bug in @filename
   GPT-6-Astra xhigh · Context 100% left · /data00/home/huangyuhang.edu`;
+
+// Real tmux 160x50 frames from traecli 0.214.1. The empty composer paints in
+// ~1.5s, but the model/context footer only appears after the model list fetch
+// resolves (measured above 30s on a slow network); until then the only footer
+// row is the native shortcut hint. Requiring a Context row here held the first
+// prompt until the 90s hard timeout even though the composer already accepted
+// keystrokes.
+const SHORTCUT_ONLY_YOLO = [
+  '  █ ◆ ◆ █  TRAE CLI (v0.214.1)',
+  '  /tmp/traex0214/work',
+  '  permissions: YOLO mode',
+  '──────────────────────────────────────────────────────────',
+  '❯ Ask TRAE CLI to do anything',
+  '──────────────────────────────────────────────────────────',
+  '  ? for shortcuts',
+];
+const SHORTCUT_ONLY_STANDARD = [
+  '  █ ◆ ◆ █  TRAE CLI (v0.214.1)',
+  '  /tmp/traex0214/work',
+  '──────────────────────────────────────────────────────────',
+  '❯ Ask TRAE CLI to do anything',
+  '──────────────────────────────────────────────────────────',
+  '  ? for shortcuts',
+];
 
 const REPOSITORY_NOTICE = [
   '  █ ◆ ◆ █  TRAE CLI (v0.212.1)',
@@ -328,6 +353,49 @@ old completed response
     quiet();
     expect(idle).toHaveBeenCalledTimes(1);
   });
+
+  it('releases the startup hold when a 0.214.1 shortcut-only frame replaces the loading skeleton', () => {
+    detector.feed(LOADING);
+    quiet();
+    expect(idle).not.toHaveBeenCalled();
+    expect(detector.observeStartupHistory(SHORTCUT_ONLY_YOLO.join('\n'))).toBe(true);
+    expect(detector.isStartupPending()).toBe(false);
+  });
+
+  it('does not release the startup hold on the 0.205 combined shortcut/context loading row', () => {
+    detector.feed(LOADING);
+    const combined = SHORTCUT_ONLY_YOLO.slice(0, -1)
+      .concat('  ? for shortcuts                                                                                        100% context left')
+      .join('\n');
+    expect(detector.observeStartupHistory(combined)).toBe(false);
+    expect(detector.isStartupPending()).toBe(true);
+  });
+
+  it('releases the startup hold on a managed-config two-row footer with a bare hint row', () => {
+    detector.feed(LOADING);
+    quiet();
+    expect(idle).not.toHaveBeenCalled();
+    expect(detector.observeStartupHistory([
+      '──────────────────────────',
+      '❯ Ask TRAE CLI to do anything',
+      '──────────────────────────',
+      '  GPT-6.1-Sol · /tmp/repo · Context 100% left',
+      '  ? for shortcuts',
+    ].join('\n'))).toBe(true);
+    expect(detector.isStartupPending()).toBe(false);
+  });
+
+  it('releases the startup hold when a long cwd truncates the context row', () => {
+    detector.feed(LOADING);
+    expect(detector.observeStartupHistory([
+      '──────────────────────────',
+      '❯ Ask TRAE CLI to do anything',
+      '──────────────────────────',
+      '  GPT-6.1-Sol · /tmp/repo/very-long-directory-name-component-0123456789/very-long-directory-name-compo…',
+      '  ? for shortcuts',
+    ].join('\n'))).toBe(true);
+    expect(detector.isStartupPending()).toBe(false);
+  });
 });
 
 
@@ -337,6 +405,13 @@ const INITIALIZED_COMPOSER = [
   '──────────────────────────',
   '  GPT-6-Astra xhigh · /tmp/project · Context —',
   '  ☢ Full Access · ? for shortcuts',
+];
+const NARROW_INITIALIZED_COMPOSER = [
+  '────────',
+  '❯ Ask TRAE CLI to do anything',
+  '────────',
+  '  m · Context 99% left',
+  '  ? for shortcuts',
 ];
 
 describe('TraeX initialized composer', () => {
@@ -359,6 +434,70 @@ describe('TraeX initialized composer', () => {
     expect(traexRestoredComposerReady([...login, ...INITIALIZED_COMPOSER].join('\n'))).toBe(false);
   });
 
+  it.each([
+    ['429 error reply', '◆ Error 429: Too many requests', true],
+    ['bare rate-limit text', '◆ Too many requests', true],
+    ['bare 0.218 rate-limit prefix', '◆ Too many current requests', true],
+    ['old complete queue notice', "  └ Too many requests right now. You're in the queue at position 12.", false],
+    ['new complete queue notice', '  └ Too many current requests. Your queue position is 321.', false],
+  ])('distinguishes queue notices from terminal rate-limit text: %s', (_name, row, expected) => {
+    expect(traexRestoredComposerReady([row, ...INITIALIZED_COMPOSER].join('\n'))).toBe(expected);
+  });
+
+  it.each([
+    [
+      'branch-prefixed 0.218 notice',
+      '  └ Too many current requests. Your queue posi',
+      '  └ Too many current requests. Your queue position is 321.',
+    ],
+    [
+      'standalone 0.218 notice',
+      'Too many current requests. Your queue posi',
+      'Too many current requests. Your queue position is 321.',
+    ],
+    [
+      'standalone legacy notice',
+      "Too many requests right now. You're in t",
+      "Too many requests right now. You're in the queue.",
+    ],
+  ])('does not complete startup on a partially redrawn %s', (_name, partialRow, completeRow) => {
+    detector.feed(LOADING);
+    const partial = [partialRow, ...INITIALIZED_COMPOSER].join('\n');
+    const complete = [completeRow, ...INITIALIZED_COMPOSER].join('\n');
+    expect(detector.observeStartupHistory(partial)).toBe(false);
+    expect(detector.isStartupComplete()).toBe(false);
+    expect(detector.isStartupPending()).toBe(true);
+    expect(detector.observeStartupHistory(complete)).toBe(false);
+    expect(detector.isStartupComplete()).toBe(false);
+  });
+
+  // xterm-headless writes use async tasks; use real timers for this renderer
+  // probe and keep the Bun leg out of its known fake-timer interleaving.
+  it.skipIf(!!process.versions.bun).each([40, 48])(
+    'keeps soft-wrapped native queue notices busy at %s columns', async cols => {
+      vi.useRealTimers();
+      const render = async (rows: string[]): Promise<string> => {
+        const renderer = new TerminalRenderer(cols, 12);
+        try {
+          await renderer.writeAndFlush(rows.join('\n').replace(/\n/g, '\r\n'));
+          return renderer.rawSnapshot({ preserveFormatting: true });
+        } finally {
+          renderer.dispose();
+        }
+      };
+      expect(traexRestoredComposerReady(await render(NARROW_INITIALIZED_COMPOSER))).toBe(true);
+      for (const notice of [
+        "  └ Too many requests right now. You're in the queue at position 12.",
+        '  └ Too many current requests. Your queue position is 321.',
+        "Too many requests right now. You're in the queue.",
+        '  Too many current requests. Your queue position is 321.',
+      ]) {
+        const screen = await render([notice, ...NARROW_INITIALIZED_COMPOSER]);
+        expect(traexRestoredComposerReady(screen)).toBe(false);
+      }
+    },
+  );
+
   it('does not treat a completed reply mentioning login as an active login surface', () => {
     expect(traexRestoredComposerReady([
       '◆ The previous login said: Sign in to TraeCode CLI',
@@ -373,4 +512,213 @@ describe('TraeX initialized composer', () => {
       expect(traexRestoredComposerReady(['◆ Previous instructions:', `  ${line}`,
         '■ Conversation interrupted', ...INITIALIZED_COMPOSER].join('\n'))).toBe(true);
     });
+});
+
+// Real tmux 160x50 frames from traecli 0.214.1: see SHORTCUT_ONLY_* above.
+describe('TraeX 0.214.1 shortcut-only startup footer', () => {
+  it.each([
+    ['YOLO cold start', SHORTCUT_ONLY_YOLO],
+    ['standard workspace cold start', SHORTCUT_ONLY_STANDARD],
+    ['agents hint only', SHORTCUT_ONLY_YOLO.slice(0, -1).concat('  ← for agents')],
+    ['both hint tokens', SHORTCUT_ONLY_YOLO.slice(0, -1).concat('  ? for shortcuts · ← for agents')],
+  ])('accepts the initialized empty composer before the model footer resolves: %s', (_name, rows) => {
+    expect(traexRestoredComposerReady(rows.join('\n'))).toBe(true);
+  });
+
+  it('accepts the same frame on an exact resume', () => {
+    expect(traexRestoredComposerReady(SHORTCUT_ONLY_STANDARD.join('\n'), { resumedSession: true })).toBe(true);
+  });
+
+  it.each([
+    ['migration dialog below the hint', [
+      ...SHORTCUT_ONLY_YOLO,
+      '',
+      '  > Legacy TRAE CLI data detected',
+      '  Would you like to migrate detected data to the new TRAE CLI storage?',
+      '    1. Proceed with selected',
+      '    2. Skip for now',
+    ]],
+    ['draft in the composer', SHORTCUT_ONLY_YOLO.map(row => row.replace('Ask TRAE CLI to do anything', 'my unsent draft'))],
+    ['0.205 loading skeleton keeps its combined context row', [
+      ...SHORTCUT_ONLY_YOLO.slice(0, -1),
+      '  ? for shortcuts                                                                                        100% context left',
+    ]],
+    ['unknown notification sentence', SHORTCUT_ONLY_YOLO.slice(0, -1).concat('  Please wait while models load')],
+    ['hint row with extra suffix', SHORTCUT_ONLY_YOLO.slice(0, -1).concat('  ? for shortcuts  loading')],
+    ['login surface above the composer', ['Sign in to TraeCode CLI', ...SHORTCUT_ONLY_YOLO]],
+    ['picker composer row', SHORTCUT_ONLY_YOLO.map(row => row.replace('Ask TRAE CLI to do anything', '1. Continue'))],
+  ])('keeps non-ready or blocked surfaces gated: %s', (_name, rows) => {
+    expect(traexRestoredComposerReady(rows.join('\n'))).toBe(false);
+  });
+});
+
+// Real tmux frames from traecli 0.214.1 with the integration layer's managed
+// config. approval_policy=never and custom permission profiles suppress the
+// standard permission label; a cwd wider than the pane truncates the
+// model/context row (U+2026) before the Context cell renders. Both used to
+// fail the readiness predicate until the 90s hard timeout.
+const HINT_ONLY_ROW = '  ? for shortcuts';
+const TWO_ROW_BARE_HINT = [
+  '──────────────────────────────────────────────────────────',
+  '❯ Ask TRAE CLI to do anything',
+  '──────────────────────────────────────────────────────────',
+  '  GPT-6.1-Sol · /tmp/repo · Context 100% left',
+  HINT_ONLY_ROW,
+];
+const LONG_CWD_TRUNCATED = '  GPT-6.1-Sol · /tmp/repo/very-long-directory-name-component-0123456789/very-long-directory-name-compo…';
+
+describe('TraeX 0.214.1 managed-config footer variants', () => {
+  it.each([
+    ['approval_policy=never built-in profile', TWO_ROW_BARE_HINT],
+    ['custom qdh-topic profile', TWO_ROW_BARE_HINT.map(row => row.replace('/tmp/repo', '/tmp/qdh'))],
+    ['bare agents hint instead of shortcut hint', TWO_ROW_BARE_HINT.slice(0, -1).concat('  ← for agents')],
+    ['both hint tokens under a context row', TWO_ROW_BARE_HINT.slice(0, -1).concat('  ? for shortcuts · ← for agents')],
+  ])('accepts a two-row footer whose second row is a bare hint: %s', (_name, rows) => {
+    expect(traexRestoredComposerReady(rows.join('\n'))).toBe(true);
+  });
+
+  it.each([
+    ['truncated cwd with bare hint row', [
+      '──────────────────────────────────────────────────────────',
+      '❯ Ask TRAE CLI to do anything',
+      '──────────────────────────────────────────────────────────',
+      LONG_CWD_TRUNCATED,
+      HINT_ONLY_ROW,
+    ]],
+    ['truncated cwd with standard access row', [
+      '──────────────────────────────────────────────────────────',
+      '❯ Ask TRAE CLI to do anything',
+      '──────────────────────────────────────────────────────────',
+      LONG_CWD_TRUNCATED,
+      '  ▧ Workspace Edit (shift+tab to cycle) · ? for shortcuts · ← for agents',
+    ]],
+  ])('accepts a truncated model/cwd row ending in U+2026: %s', (_name, rows) => {
+    expect(traexRestoredComposerReady(rows.join('\n'))).toBe(true);
+    expect(traexRestoredComposerReady(rows.join('\n'), { resumedSession: true })).toBe(true);
+  });
+
+  it.each([
+    ['ascii dots are not native truncation', LONG_CWD_TRUNCATED.replace('…', '...')],
+    ['truncated row without cell separators', '  some truncated row without separators…'],
+    ['bordered banner row is not a footer cell', '  │ GPT-6.1-Sol · /tmp/repo/compo…'],
+    ['unknown label on the second row', '  qdh-topic something unknown'],
+    ['third footer row present', '  extra row'],
+    ['loading word in the model cell', '  loading · /tmp/repo · Context 100% left'],
+  ])('keeps non-matching footer shapes gated: %s', (_name, extraOrRow) => {
+    const base = [
+      '❯ Ask TRAE CLI to do anything',
+      '  GPT-6.1-Sol · /tmp/repo · Context 100% left',
+      HINT_ONLY_ROW,
+    ];
+    if (extraOrRow === '  extra row') {
+      expect(traexRestoredComposerReady([...base, extraOrRow].join('\n'))).toBe(false);
+      return;
+    }
+    if (extraOrRow === '  qdh-topic something unknown') {
+      expect(traexRestoredComposerReady([base[0]!, base[1]!, extraOrRow].join('\n'))).toBe(false);
+      return;
+    }
+    if (extraOrRow.startsWith('  loading')) {
+      expect(traexRestoredComposerReady([base[0]!, extraOrRow, HINT_ONLY_ROW].join('\n'))).toBe(false);
+      return;
+    }
+    expect(traexRestoredComposerReady([base[0]!, extraOrRow, HINT_ONLY_ROW].join('\n'))).toBe(false);
+  });
+});
+
+// Real tmux frames from traecli 0.214.1 with a startup diagnostic warning
+// (an unparsable SKILL.md): the bottom indicator is right-aligned on the hint
+// row as `⚠ N warning(s) · f2 to view`. It is a notice, not an input owner.
+const WARNING_SUFFIX = '⚠ 1 warning · f2 to view';
+const WARNING_SUFFIX_PLURAL = '⚠ 2 warnings · f2 to view';
+const hintRowWithWarning = (suffix: string, width = 160) => {
+  const hint = '  ? for shortcuts';
+  return hint + ' '.repeat(Math.max(1, width - hint.length - suffix.length)) + suffix;
+};
+
+describe('TraeX 0.214.1 warning indicator on the footer hint row', () => {
+  it.each([
+    ['single warning', WARNING_SUFFIX],
+    ['plural warnings', WARNING_SUFFIX_PLURAL],
+  ])('accepts a bare hint row carrying the %s suffix', (_name, suffix) => {
+    const rows = [
+      '──────────────────────────────────────────────────────────',
+      '❯ Ask TRAE CLI to do anything',
+      '──────────────────────────────────────────────────────────',
+      '  GPT-6.1-Sol · /tmp/repo · Context 100% left',
+      hintRowWithWarning(suffix),
+    ];
+    expect(traexRestoredComposerReady(rows.join('\n'))).toBe(true);
+  });
+
+  it('accepts the warning suffix on a shortcut-only single-row footer', () => {
+    const screen = [
+      '❯ Ask TRAE CLI to do anything',
+      hintRowWithWarning(WARNING_SUFFIX),
+    ].join('\n');
+    expect(traexRestoredComposerReady(screen)).toBe(true);
+  });
+
+  it('accepts the warning suffix together with a truncated long-cwd status row', () => {
+    const screen = [
+      '❯ Ask TRAE CLI to do anything',
+      '  GPT-6.1-Sol · /tmp/repo/very-long-directory-name-component-0123456789/very-long-directory-name-compo…',
+      hintRowWithWarning(WARNING_SUFFIX),
+    ].join('\n');
+    expect(traexRestoredComposerReady(screen)).toBe(true);
+  });
+
+  it.each([
+    ['ascii bang instead of the warning glyph', hintRowWithWarning(WARNING_SUFFIX).replace('⚠', '!')],
+    ['warning text without the f2 view action', '  ? for shortcuts   ⚠ 1 warning'],
+    ['non-numeric warning count', hintRowWithWarning(WARNING_SUFFIX).replace('1 warning', 'many warnings')],
+    ['unrelated sentence after the hint', '  ? for shortcuts   ⚠ something else'],
+  ])('rejects look-alike suffixes: %s', (_name, row) => {
+    expect(traexRestoredComposerReady([
+      '❯ Ask TRAE CLI to do anything',
+      '  GPT-6.1-Sol · /tmp/repo · Context 100% left',
+      row,
+    ].join('\n'))).toBe(false);
+  });
+
+  it('still rejects a draft even with the genuine warning suffix', () => {
+    expect(traexRestoredComposerReady([
+      '❯ my unsent draft',
+      '  GPT-6.1-Sol · /tmp/repo · Context 100% left',
+      hintRowWithWarning(WARNING_SUFFIX),
+    ].join('\n'))).toBe(false);
+  });
+
+  it('releases the IdleDetector startup hold on a warning-suffixed hint row', () => {
+    detector.feed(LOADING);
+    expect(detector.observeStartupHistory([
+      '❯ Ask TRAE CLI to do anything',
+      hintRowWithWarning(WARNING_SUFFIX),
+    ].join('\n'))).toBe(true);
+    expect(detector.isStartupPending()).toBe(false);
+  });
+
+  it.each([
+    ['medium pane degrades to warning count plus f2', '? for shortcuts   ⚠ 2 · f2'],
+    ['narrow pane drops the hint tokens and keeps warning plus f2', '               ⚠ 2 · f2'],
+    ['narrowest pane leaves the bare warning count', '          ⚠ 2'],
+  ])('accepts the width-degraded warning indicator: %s', (_name, row) => {
+    expect(traexRestoredComposerReady([
+      '❯ Ask TRAE CLI to do anything',
+      '  GPT-6.1-Sol · /tmp/repo · Context 100% left',
+      row,
+    ].join('\n'))).toBe(true);
+  });
+
+  it.each([
+    ['ascii glyph on the warning-only row', '! 2'],
+    ['non-numeric count on the warning-only row', '⚠ many'],
+    ['bare glyph without a count', '⚠'],
+    ['trailing text after a bare warning row', '⚠ 2 something'],
+  ])('rejects malformed warning-only rows: %s', (_name, row) => {
+    expect(traexRestoredComposerReady([
+      '❯ Ask TRAE CLI to do anything',
+      row,
+    ].join('\n'))).toBe(false);
+  });
 });

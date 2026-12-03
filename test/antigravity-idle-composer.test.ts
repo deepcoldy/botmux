@@ -1,11 +1,12 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, rmSync, mkdirSync, writeFileSync, renameSync, statSync, utimesSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
 import { join } from 'node:path';
 import {
   createAntigravityAdapter,
-  annotateAntigravityUsageLimit,
+  extractAntigravityErrorComposerKey,
   isAntigravityIdleComposerScreen,
+  isAntigravityInterruptedScreen,
 } from '../src/adapters/cli/antigravity.js';
 
 // Tail captured from a live agy 1.2.13 pane after /close + resume: the turn
@@ -69,17 +70,39 @@ describe('Antigravity idle-composer viewport classifier', () => {
     expect(createAntigravityAdapter().readyPattern!.test(screen)).toBe(true);
   });
 
+  it.each([
+    '> explain this shortcut (shift+tab to cycle)',
+    '> A u t o mode: edits & safe commands auto-approved (shift+tab to cycle)',
+    '> Auto mode: edits & safe commands auto-approved (shift+tab to cycle) continue',
+    '> explain this shortcut\n(shift+tab to cycle)',
+  ])('rejects a shortcut-shaped draft: %s', draft => {
+    expect(isAntigravityIdleComposerScreen(`output\n────\n${draft}\n────\n? for shortcuts`)).toBe(false);
+    expect(isAntigravityIdleComposerScreen(NATIVE_ERROR_SCREEN.replace('\n>\n', `\n${draft}\n`))).toBe(false);
+  });
+
+  it.each([
+    '> Auto mode: edits & safe commands\nauto-approved (shift+tab to cycle)',
+    '> Accept-edits mode: file edits auto-app\nroved (shift+tab to cycle)',
+    '> Plan mode: research & plan only\n(shift+tab to cycle)',
+    '> Best-of-N mode: fork into parallel arms\nand pick a winner (shift+tab to cycle)',
+  ])('recognizes a wrapped empty placeholder: %s', composer => {
+    const ready = `output\n────\n${composer}\n────\n? for shortcuts`;
+    expect(isAntigravityIdleComposerScreen(ready)).toBe(true);
+    expect(isAntigravityIdleComposerScreen(ready.replace('output\n────\n', ''))).toBe(true);
+    expect(isAntigravityIdleComposerScreen(ready.replace(/\n/g, '\r\n'))).toBe(true);
+    expect(isAntigravityIdleComposerScreen(NATIVE_ERROR_SCREEN.replace('\n>\n', `\n${composer}\n`))).toBe(true);
+  });
+
   it('accepts native error layouts in ANSI-colored CRLF captures', () => {
     const screen = NATIVE_ERROR_SCREEN.split('\n').map(line => `\x1b[31m${line}\x1b[0m`).join('\r\n');
     expect(isAntigravityIdleComposerScreen(screen)).toBe(true);
   });
 
   it('retains native quota provenance only for the latest actual quota error composer', () => {
-    const state = { limited: true as const, kind: 'usage' as const, retryAtMs: 1_000, retryLabel: '1m', retryReady: false };
-    expect(annotateAntigravityUsageLimit(QUOTA_ERROR_SCREEN, state).source).toBe('antigravity-error-composer');
-    expect(annotateAntigravityUsageLimit(QUOTA_ERROR_SCREEN + 'esc to cancel', state)).toBe(state);
-    expect(annotateAntigravityUsageLimit(QUOTA_ERROR_SCREEN + NATIVE_ERROR_SCREEN, state)).toBe(state);
-    expect(annotateAntigravityUsageLimit(QUOTA_ERROR_SCREEN.replace('⚠ Individual', '  ⚠ Individual'), state)).toBe(state);
+    expect(extractAntigravityErrorComposerKey(QUOTA_ERROR_SCREEN)).toBe('composer:native-error-fixture');
+    expect(extractAntigravityErrorComposerKey(QUOTA_ERROR_SCREEN + 'esc to cancel')).toBeUndefined();
+    expect(extractAntigravityErrorComposerKey(QUOTA_ERROR_SCREEN + NATIVE_ERROR_SCREEN)).toBeUndefined();
+    expect(extractAntigravityErrorComposerKey(QUOTA_ERROR_SCREEN.replace('⚠ Individual', '  ⚠ Individual'))).toBeUndefined();
   });
   it.each([NATIVE_ERROR_SCREEN, QUOTA_ERROR_SCREEN])('recognizes a native error parked at the footerless composer', screen => {
     expect(isAntigravityIdleComposerScreen(screen)).toBe(true);
@@ -132,12 +155,56 @@ describe('Antigravity idle-composer viewport classifier', () => {
   ])('rejects missing footer, a drafted composer or trailing output (%#)', screen => {
     expect(isAntigravityIdleComposerScreen(screen)).toBe(false);
   });
+
+  it('recognizes idle and interrupted screens even when a background status strip sits between composer and footer', () => {
+    const idleWithSubagentStrip = [
+      '▸ Thought for 5s, 446 tokens',
+      '────────────────────────────────────────────────────────────────────────',
+      '>',
+      '────────────────────────────────────────────────────────────────────────',
+      '● Agent(research: Reviewer) · Gemini 4 Neon  Auditing ... · 12s',
+      '────────────────────────────────────────────────────────────────────────',
+      '? for shortcuts   auto · Gemini 4 Neon · xhigh · 1 subagent(s)',
+      '',
+    ].join('\n');
+    expect(isAntigravityIdleComposerScreen(idleWithSubagentStrip)).toBe(true);
+    // Stripped rawSnapshot (box-drawing separators collapsed to blank lines)
+    expect(isAntigravityIdleComposerScreen(idleWithSubagentStrip.replace(/─+/g, ''))).toBe(true);
+
+    const interruptedWithDaemonStrip = [
+      '● Bash(git status) (ctrl+o to expand)',
+      '  ⎿  Interrupted · What should Antigravity CLI do instead?',
+      '────────────────────────────────────────────────────────────────────────',
+      '>',
+      '────────────────────────────────────────────────────────────────────────',
+      '● npm run dev',
+      '────────────────────────────────────────────────────────────────────────',
+      '? for shortcuts   auto · Gemini 4 Neon · xhigh · 1 task(s) · /tasks',
+      '',
+    ].join('\n');
+    expect(isAntigravityInterruptedScreen(interruptedWithDaemonStrip)).toBe(true);
+    expect(isAntigravityInterruptedScreen(interruptedWithDaemonStrip.replace(/─+/g, ''))).toBe(true);
+
+    // Must not mistake an Interrupted notice with a drafted composer or active `esc to cancel` as interrupted-ready.
+    expect(isAntigravityInterruptedScreen(interruptedWithDaemonStrip.replace('\n>\n', '\n> drafted follow-up\n'))).toBe(false);
+    expect(isAntigravityInterruptedScreen(interruptedWithDaemonStrip.replace('? for shortcuts', 'esc to cancel'))).toBe(false);
+  });
 });
 
 describe('Antigravity adapter isSessionBusy screen reconciliation', () => {
   let tmpHome: string;
   let previousHome: string | undefined;
   const cliSessionId = 'a164f906-bf70-4b02-92c8-28f4dc8d7306';
+
+  function resume(reattach = false) {
+    const adapter = createAntigravityAdapter();
+    adapter.buildArgs({ sessionId: 'test-resume', resume: true, resumeSessionId: cliSessionId, reattach });
+    return adapter;
+  }
+
+  function transcriptPath(name = 'transcript.jsonl') {
+    return join(tmpHome, '.gemini', 'antigravity-cli', 'brain', cliSessionId, '.system_generated', 'logs', name);
+  }
 
   beforeEach(() => {
     tmpHome = mkdtempSync(join(tmpdir(), 'bmx-agy-home-'));
@@ -151,6 +218,7 @@ describe('Antigravity adapter isSessionBusy screen reconciliation', () => {
       JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: 'do work' }),
       JSON.stringify({
         source: 'MODEL',
+        step_index: 2,
         type: 'PLANNER_RESPONSE',
         status: 'DONE',
         tool_calls: [{ name: 'run_command', args: { CommandLine: '"git status"' } }],
@@ -174,7 +242,7 @@ describe('Antigravity adapter isSessionBusy screen reconciliation', () => {
   });
 
   it('releases when the live TUI shows an empty composer at the ready footer', () => {
-    const adapter = createAntigravityAdapter();
+    const adapter = resume();
     expect(adapter.isSessionBusy!({
       cliSessionId,
       getCurrentScreen: () => RESUMED_IDLE_SCREEN,
@@ -182,7 +250,7 @@ describe('Antigravity adapter isSessionBusy screen reconciliation', () => {
   });
 
   it('releases when only a bare empty composer is visible (interruption notice scrolled away)', () => {
-    const adapter = createAntigravityAdapter();
+    const adapter = resume();
     expect(adapter.isSessionBusy!({
       cliSessionId,
       getCurrentScreen: () => PLAIN_IDLE_SCREEN,
@@ -197,7 +265,201 @@ describe('Antigravity adapter isSessionBusy screen reconciliation', () => {
     })).toBe(true);
   });
 
+  it('protects a live tool call behind the type-ahead composer, including after reattachment', () => {
+    for (const adapter of [createAntigravityAdapter(), resume(true)]) {
+      expect(adapter.isSessionBusy!({ cliSessionId, getCurrentScreen: () => PLAIN_IDLE_SCREEN })).toBe(true);
+      expect(adapter.isSessionBusy!({ cliSessionId, isCliProcessAlive: () => false })).toBe(false);
+    }
+  });
+
+  it('keeps a timestamped no-index cold tail stable across full and replacement, but not new work', () => {
+    const path = transcriptPath();
+    const tail = {
+      source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE',
+      created_at: '2026-11-24T00:00:00Z', content: 'old work',
+    };
+    writeFileSync(path, JSON.stringify(tail) + '\n');
+    const adapter = resume();
+    const probe = () => adapter.isSessionBusy!({ cliSessionId, getCurrentScreen: () => PLAIN_IDLE_SCREEN });
+    expect(probe()).toBe(false);
+
+    const full = transcriptPath('transcript_full.jsonl');
+    writeFileSync(full, JSON.stringify(tail) + '\n');
+    expect(probe()).toBe(false);
+
+    rmSync(full);
+    const replacement = transcriptPath('replacement.jsonl');
+    writeFileSync(replacement, JSON.stringify(tail) + '\n');
+    rmSync(path);
+    renameSync(replacement, path);
+    expect(probe()).toBe(false);
+
+    appendFileSync(path, JSON.stringify({ ...tail, created_at: '2026-11-24T00:01:00Z', content: 'new work' }) + '\n');
+    expect(probe()).toBe(true);
+  });
+
+  it('distinguishes different no-index inputs even when their timestamps collide', () => {
+    const path = transcriptPath();
+    const tail = {
+      source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE',
+      created_at: '2026-11-24T00:00:00Z', content: 'old work',
+    };
+    writeFileSync(path, JSON.stringify(tail) + '\n');
+    const adapter = resume();
+    const probe = () => adapter.isSessionBusy!({ cliSessionId, getCurrentScreen: () => PLAIN_IDLE_SCREEN });
+    expect(probe()).toBe(false);
+    appendFileSync(path, JSON.stringify({ ...tail, content: 'new work at the same timestamp' }) + '\n');
+    expect(probe()).toBe(true);
+  });
+
+  it('observes compact-first progress while full is stale or half-written', () => {
+    const path = transcriptPath();
+    const tail = {
+      source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE',
+      created_at: '2026-11-24T00:00:00Z', content: 'old work',
+    };
+    writeFileSync(path, JSON.stringify(tail) + '\n');
+    const full = transcriptPath('transcript_full.jsonl');
+    writeFileSync(full, JSON.stringify(tail) + '\n');
+    const adapter = resume();
+    const probe = () => adapter.isSessionBusy!({ cliSessionId, getCurrentScreen: () => PLAIN_IDLE_SCREEN });
+    expect(probe()).toBe(false);
+
+    appendFileSync(path, JSON.stringify({ type: 'GENERIC', step_index: 3, status: 'DONE', content: 'new tool result' }) + '\n');
+    writeFileSync(full, JSON.stringify(tail) + '\n{"step_index":');
+    expect(probe()).toBe(true);
+  });
+
+  it('does not release an equal-freshness busy/final disagreement', () => {
+    const path = transcriptPath();
+    const full = transcriptPath('transcript_full.jsonl');
+    writeFileSync(full, JSON.stringify({ type: 'PLANNER_RESPONSE', step_index: 2, status: 'DONE', tool_calls: [{ name: 'run_command' }] }) + '\n');
+    const adapter = resume();
+    const probe = () => adapter.isSessionBusy!({ cliSessionId, getCurrentScreen: () => PLAIN_IDLE_SCREEN });
+    expect(probe()).toBe(false);
+
+    appendFileSync(path, JSON.stringify({ type: 'GENERIC', step_index: 3, status: 'DONE', content: 'new tool result' }) + '\n');
+    writeFileSync(full, JSON.stringify({ type: 'PLANNER_RESPONSE', step_index: 2, status: 'DONE', content: 'old final' }) + '\n');
+    const sameTime = new Date('2026-11-24T00:00:00Z');
+    utimesSync(path, sameTime, sameTime);
+    utimesSync(full, sameTime, sameTime);
+    expect(probe()).toBe(true);
+  });
+
+  it('a newer closed compact final overtakes an older busy full tail', () => {
+    const path = transcriptPath();
+    const full = transcriptPath('transcript_full.jsonl');
+    writeFileSync(full, JSON.stringify({ type: 'PLANNER_RESPONSE', step_index: 2, status: 'DONE', tool_calls: [{ name: 'run_command' }] }) + '\n');
+    const old = new Date('2026-11-24T00:00:00Z');
+    utimesSync(full, old, old);
+    writeFileSync(path, JSON.stringify({ type: 'PLANNER_RESPONSE', step_index: 3, status: 'DONE', content: 'all done' }) + '\n');
+    const newer = new Date('2026-11-25T00:00:00Z');
+    utimesSync(path, newer, newer);
+    const adapter = createAntigravityAdapter();
+    expect(adapter.isSessionBusy!({
+      cliSessionId,
+      getCurrentScreen: () => PLAIN_IDLE_SCREEN,
+      isCliProcessAlive: () => true,
+    })).toBe(false);
+  });
+
+  it('treats a non-empty malformed compact tail as unknown work, not an older final', () => {
+    const path = transcriptPath();
+    writeFileSync(path, JSON.stringify({ type: 'PLANNER_RESPONSE', step_index: 2, status: 'DONE', content: 'done' }) + '\n');
+    const adapter = createAntigravityAdapter();
+    const probe = () => adapter.isSessionBusy!({ cliSessionId, getCurrentScreen: () => PLAIN_IDLE_SCREEN });
+    expect(probe()).toBe(false);
+
+    appendFileSync(path, '{"type":"USER_INPUT"');
+    expect(probe()).toBe(true);
+    appendFileSync(path, ',"content":"new work"}\n');
+    expect(probe()).toBe(true);
+    appendFileSync(path, JSON.stringify({ type: 'PLANNER_RESPONSE', step_index: 3, status: 'DONE', content: 'new final' }) + '\n');
+    expect(probe()).toBe(false);
+  });
+
+  it('stops treating the cold-resume transcript as stale as soon as agy appends work', () => {
+    const adapter = resume();
+    const probe = () => adapter.isSessionBusy!({ cliSessionId, getCurrentScreen: () => PLAIN_IDLE_SCREEN });
+    expect(probe()).toBe(false);
+    const path = join(tmpHome, '.gemini', 'antigravity-cli', 'brain', cliSessionId, '.system_generated', 'logs', 'transcript.jsonl');
+    appendFileSync(path, JSON.stringify({ type: 'CHECKPOINT' }) + '\n');
+    expect(probe()).toBe(false);
+    const full = join(path, '..', 'transcript_full.jsonl');
+    writeFileSync(full, JSON.stringify({ type: 'PLANNER_RESPONSE', step_index: 2, status: 'DONE', tool_calls: [{ name: 'run_command' }] }) + '\n');
+    expect(probe()).toBe(false);
+    appendFileSync(full, JSON.stringify({ type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'run_command' }] }) + '\n');
+    expect(probe()).toBe(true);
+    appendFileSync(full, JSON.stringify({ type: 'PLANNER_RESPONSE', content: 'done' }) + '\n');
+    // A full-only final in a later write generation closes the preceding work.
+    const later = new Date(statSync(full).mtimeMs + 1_000);
+    utimesSync(full, later, later);
+    expect(probe()).toBe(false);
+  });
+
   it('homedir() points at the sandboxed HOME so the transcript is actually read', () => {
     expect(homedir()).toBe(tmpHome);
+  });
+});
+
+describe('antigravity adapter — high-level invariants', () => {
+  it('exposes stable id, altScreen, readyPattern, and systemHints', () => {
+    const a = createAntigravityAdapter('/usr/local/bin/agy');
+    expect(a.id).toBe('antigravity');
+    expect(a.altScreen).toBe(true);
+    expect(a.readyPattern?.test('? for shortcuts')).toBe(true);
+    expect(a.readyPattern?.test('esc to cancel')).toBe(false);
+    expect(a.completionPattern).toBeUndefined();
+    expect(Array.isArray(a.systemHints)).toBe(true);
+    expect(a.systemHints!.length).toBeGreaterThan(0);
+  });
+});
+
+describe('Antigravity explicit interruption viewport', () => {
+  const interrupted = [
+    '● Bash(sleep 30)',
+    '  ⎿  Interrupted · What should Antigravity CLI do instead?',
+    '────────────────────────',
+    '>',
+    '────────────────────────',
+    '? for shortcuts          accept-edits · Gemini 3.8 Flash · high',
+    '',
+    '   ',
+  ].join('\n');
+
+  it('recognizes interrupted composer across plain, colored/CRLF, tall, box-stripped, and mode-placeholder forms', () => {
+    expect(isAntigravityInterruptedScreen(interrupted)).toBe(true);
+    const colored = '\x1b[?1049h\x1b[H\x1b[2J'
+      + interrupted.split('\n').map(line => `\x1b[38;2;100;100;100m${line}\x1b[0m`).join('\r\n');
+    expect(isAntigravityInterruptedScreen(colored)).toBe(true);
+    const tall = interrupted + '\n'.repeat(10_000);
+    expect(isAntigravityInterruptedScreen(tall)).toBe(true);
+    expect(isAntigravityInterruptedScreen(tall + 'new output')).toBe(false);
+    expect(isAntigravityInterruptedScreen(interrupted.replace(/[─━]/g, ''))).toBe(true);
+
+    for (const composer of [
+      '> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)',
+      '> Accept-edits mode: file edits auto-approved (shift+tab to cycle)',
+      '> Plan mode: research & plan only (shift+tab to cycle)',
+      '> Best-of-N mode: fork into parallel arms and pick a winner (shift+tab to cycle)',
+    ]) {
+      expect(isAntigravityInterruptedScreen(interrupted.replace('\n>\n', `\n${composer}\n`)), composer).toBe(true);
+    }
+  });
+
+  it('rejects stale history, drafted text, active work, or missing footer evidence', () => {
+    for (const screen of [
+      interrupted.replace('\n>\n', '\n> next request\n'),
+      interrupted.replace('\n>\n', '\n> explain this shortcut (shift+tab to cycle)\n'),
+      interrupted.replace('accept-edits', 'esc to cancel'),
+      interrupted + '\n● Bash(next command)',
+      interrupted.replace('────────────────────────\n>', 'A newer response\n>'),
+      interrupted.replace('  ⎿  Interrupted · What should Antigravity CLI do instead?\n', ''),
+      interrupted.replace('? for shortcuts', 'Allow this command?'),
+      interrupted.replace('\n>\n', '\n> Accept-edits mode: file edits auto-approved (shift+tab to cycle) continue please\n'),
+      '',
+    ]) {
+      expect(isAntigravityInterruptedScreen(screen)).toBe(false);
+    }
   });
 });

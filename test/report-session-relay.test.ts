@@ -19,7 +19,7 @@ import {
   resolveReportRelayFallbackTarget,
   type ReportSessionRelaySessionView,
 } from '../src/core/report-session-relay.js';
-import { createDispatchReportBinding, DISPATCH_REPORT_REGISTER_ROUTE } from '../src/core/dispatch-report-binding.js';
+import { createDispatchReportBinding, DISPATCH_REPORT_REGISTER_ROUTE, type DispatchReportAttachment } from '../src/core/dispatch-report-binding.js';
 import { routeHasNarrowUntrustedAuth } from '../src/core/dashboard-ipc-server.js';
 import { loopbackFetch } from '../src/core/loopback-fetch.js';
 
@@ -86,6 +86,96 @@ function authorize(
     ...overrides,
   });
 }
+
+describe('imported workstream report source authorization', () => {
+  const attachment: DispatchReportAttachment = {
+    sourceSessionId: 'session-source', sourceLarkAppId: 'cli_source', ownerKey: 'union:on_owner',
+    sourceRouteRevision: 1,
+    revision: 1, state: 'active', reportCapability: 'verified',
+  };
+  const registry = (overrides: Partial<DispatchReportAttachment> = {}) => ({
+    om_dispatch: {
+      ...REGISTRY.om_dispatch,
+      reportBinding: createDispatchReportBinding(BINDING_SECRET, {
+        ...REGISTRY.om_dispatch.reportBinding.payload,
+        attachment: { ...attachment, ...overrides },
+      }),
+    },
+  });
+
+  it('allows exactly the host-proven source session, app and owner', () => {
+    expect(authorize({
+      registry: registry(), session: session({ ownerKey: attachment.ownerKey, routeRevision: 1 }),
+    })).toMatchObject({ ok: true, source: { sessionId: 'session-source', larkAppId: 'cli_source' } });
+  });
+
+  it.each([
+    { sourceSessionId: 'replacement-session' },
+    { sourceLarkAppId: 'cli_another_bot' },
+    { ownerKey: 'union:on_other_owner' },
+    { sourceRouteRevision: 2 },
+  ])('refuses a report from a different source lifetime or owner', changed => {
+    expect(authorize({
+      registry: registry(changed), session: session({ ownerKey: attachment.ownerKey, routeRevision: 1 }),
+    })).toEqual({ ok: false, status: 403, error: 'dispatch_attachment_source_mismatch' });
+  });
+
+  it('does not accept caller-supplied owner identity when host owner proof is missing', () => {
+    expect(authorize({
+      registry: registry(),
+      raw: { sessionId: 'session-source', dispatchRoot: 'om_dispatch', content: 'report',
+        originCapability: CAPABILITY, ownerKey: attachment.ownerKey },
+    })).toEqual({ ok: false, status: 403, error: 'dispatch_attachment_source_mismatch' });
+  });
+
+  it('rejects a stale binding after a move away and back to the same root', () => {
+    expect(authorize({
+      registry: registry(),
+      session: session({ ownerKey: attachment.ownerKey, routeRevision: 3 }),
+      raw: { sessionId: 'session-source', dispatchRoot: 'om_dispatch', content: 'report',
+        originCapability: CAPABILITY, routeRevision: 1 },
+    })).toEqual({ ok: false, status: 403, error: 'dispatch_attachment_source_mismatch' });
+  });
+
+  it('requires host route proof rather than a request-body route revision', () => {
+    expect(authorize({
+      registry: registry(),
+      session: session({ ownerKey: attachment.ownerKey }),
+      raw: { sessionId: 'session-source', dispatchRoot: 'om_dispatch', content: 'report',
+        originCapability: CAPABILITY, routeRevision: 1 },
+    })).toEqual({ ok: false, status: 403, error: 'dispatch_attachment_source_mismatch' });
+  });
+
+  it.each([
+    { state: 'pending' as const },
+    { state: 'moved' as const },
+    { reportCapability: 'manual' as const },
+    { reportCapability: 'unavailable' as const },
+  ])('does not relay an inactive or unverified attachment', changed => {
+    expect(authorize({
+      registry: registry(changed), session: session({ ownerKey: attachment.ownerKey, routeRevision: 1 }),
+    })).toEqual({ ok: false, status: 403, error: 'dispatch_attachment_inactive' });
+  });
+
+  it('keeps legacy report authorization independent of the new owner field', () => {
+    expect(authorize({ session: session({ ownerKey: undefined }) }).ok).toBe(true);
+  });
+
+  it('requires source lifetime and owner proof for automatic imported reporting', () => {
+    const input = { registry: registry(), bindingSecret: BINDING_SECRET, dispatchRoot: 'om_dispatch',
+      sourceSessionId: 'session-source', sourceLarkAppId: 'cli_source', sourceOwnerKey: attachment.ownerKey,
+      sourceRouteRevision: 1,
+      content: 'a final answer' };
+    expect(prepareAutomaticDispatchReport(input)).toMatchObject({ ok: true, projectUpdate: {} });
+    expect(prepareAutomaticDispatchReport({ ...input, sourceSessionId: 'replacement-session' })).toBeUndefined();
+    expect(prepareAutomaticDispatchReport({ ...input, sourceLarkAppId: 'cli_other' })).toBeUndefined();
+    expect(prepareAutomaticDispatchReport({ ...input, sourceOwnerKey: undefined })).toBeUndefined();
+    expect(prepareAutomaticDispatchReport({ ...input, sourceRouteRevision: undefined })).toBeUndefined();
+    expect(prepareAutomaticDispatchReport({ ...input, sourceRouteRevision: 2 })).toBeUndefined();
+    expect(prepareAutomaticDispatchReport({ ...input, registry: registry({ state: 'closed' }) })).toBeUndefined();
+    expect(prepareAutomaticDispatchReport({ ...input, registry: registry({ reportCapability: 'manual' }) })).toBeUndefined();
+  });
+});
 
 describe('report session relay authorization', () => {
   it('binds delivery keys to content so changed content cannot replay an old receipt', () => {
@@ -262,6 +352,7 @@ describe('report session relay authorization', () => {
       requestId: 'report:session-source:1',
       receivedAt: '2026-08-07T07:00:00.000Z',
     })).toEqual({
+      options: { suppressFinalOutput: true },
       source: {
         type: 'ui', connectorId: 'botmux-report',
         requestId: 'report:session-source:1', receivedAt: '2026-08-07T07:00:00.000Z',
@@ -309,6 +400,7 @@ describe('report session relay authorization', () => {
       receivedAt: '2026-08-07T07:00:01.000Z',
       publishedMessageId: 'om_published',
     });
+    expect(trigger.options).toEqual({ suppressFinalOutput: true });
     expect(trigger.envelope.payload).toMatchObject({
       delivery: 'publish-and-relay', publishedMessageId: 'om_published',
     });
@@ -448,6 +540,33 @@ describe('report session relay fallback target', () => {
       target: { larkAppId: 'cli_orchestrator', sessionId: 'session-current' },
       reason: 'original_session_closed',
       originalChatId: 'oc_original',
+    });
+  });
+
+  it.each([undefined, 'chat'] as const)('rejects a closed thread-scope original row when signed scope is %s', scope => {
+    expect(resolveReportRelayFallbackTarget({
+      originalTarget: {
+        larkAppId: 'cli_orchestrator', sessionId: 'session-orchestrator', chatId: 'oc_original',
+        ...(scope ? { scope } : {}),
+      },
+      originalSession: {
+        larkAppId: 'cli_orchestrator', sessionId: 'session-orchestrator', chatId: 'oc_original',
+        scope: 'thread', status: 'closed',
+      },
+      sessions: [successor],
+    })).toMatchObject({ ok: false, error: 'fallback_scope_unsupported' });
+  });
+
+  it('rejects a moved original row instead of overriding the signed target chat', () => {
+    expect(resolveReportRelayFallbackTarget({
+      originalTarget,
+      originalSession: { ...originalClosed, chatId: 'oc_moved' },
+      sessions: [{ ...successor, chatId: 'oc_moved' }],
+    })).toEqual({
+      ok: false,
+      error: 'fallback_target_unavailable',
+      originalChatId: 'oc_original',
+      candidateCount: 0,
     });
   });
 
@@ -851,11 +970,19 @@ describe('report relay fallback (#2262)', () => {
       .toEqual({ ok: false, status: 400, error: 'relay_fallback_requires_relay' });
   });
 
-  it('treats a registry miss as a failure only for a named dispatch root', () => {
-    expect(wantsReportRelayFallbackOnMissingTarget(fallbackRaw({ explicitDispatchRoot: true }))).toBe(true);
-    expect(wantsReportRelayFallbackOnMissingTarget(fallbackRaw())).toBe(false);
-    expect(wantsReportRelayFallbackOnMissingTarget(fallbackRaw({ relayFallback: undefined, explicitDispatchRoot: true })))
-      .toBe(false);
+  it('publishes a registry miss for any proven dispatch topic, named or auto-inferred', () => {
+    const none = { dispatchKickoffBound: false };
+    const bound = { dispatchKickoffBound: true };
+    expect(wantsReportRelayFallbackOnMissingTarget(fallbackRaw({ explicitDispatchRoot: true }), none)).toBe(true);
+    // Auto-inferred root: same outcome as a named one once the daemon holds a
+    // bound dispatch kickoff for this topic.
+    expect(wantsReportRelayFallbackOnMissingTarget(fallbackRaw(), bound)).toBe(true);
+    // Neither: an ordinary topic, reported there by the CLI.
+    expect(wantsReportRelayFallbackOnMissingTarget(fallbackRaw(), none)).toBe(false);
+    for (const evidence of [none, bound]) {
+      expect(wantsReportRelayFallbackOnMissingTarget(fallbackRaw({ relayFallback: undefined, explicitDispatchRoot: true }), evidence))
+        .toBe(false);
+    }
   });
 
   it('leads the visible report with the undelivered reason and keeps the report intact', () => {
@@ -878,5 +1005,59 @@ describe('report relay fallback (#2262)', () => {
         publicationError: 'report_publication_unavailable', blockedBy }));
     expect(new Set([...blocked, published]).size).toBe(4);
     expect(describeReportRelayFallback(undefined)).toBeUndefined();
+  });
+});
+
+describe('source-topic direct reply authorization', () => {
+  const replyRegistry = {
+    om_reply: {
+      reportBinding: createDispatchReportBinding(BINDING_SECRET, {
+        dispatchRoot: 'om_reply',
+        targetLarkAppId: 'cli_orchestrator',
+        targetSessionId: 'session-orchestrator',
+        targetChatId: 'oc_orchestrator',
+        targetScope: 'thread',
+        sourceName: '直投子任务',
+        issuedAt: '2026-11-05T00:00:00.000Z',
+        reply: { rootMessageId: 'om_orch_root', sourceTurnId: 'om_current', reporterLarkAppId: 'cli_source' },
+      }),
+    },
+  };
+  const reporterSession = (larkAppId = 'cli_source'): ReportSessionRelaySessionView => ({
+    sessionId: 'session-source', larkAppId, chatId: 'oc_delivery_group', receiver: false,
+    scope: 'thread', rootMessageId: 'om_reply',
+    liveOrigin: { capability: CAPABILITY, turnId: 'turn-current', dispatchAttempt: 2 },
+  });
+  const decide = (
+    raw: Record<string, unknown>,
+    overrides: Partial<Parameters<typeof authorizeReportSessionRelayRequest>[0]> = {},
+  ) => authorizeReportSessionRelayRequest({
+    raw: { sessionId: 'session-source', dispatchRoot: 'om_reply', content: '完成',
+      originCapability: CAPABILITY, ...raw },
+    trustedHost: true, session: reporterSession(), selfLarkAppId: 'cli_source',
+    registry: replyRegistry, bindingSecret: BINDING_SECRET, ...overrides,
+  });
+
+  it('attaches the signed reply binding only for a completed relay report', () => {
+    const completed = decide({ status: 'completed' });
+    expect(completed.ok).toBe(true);
+    if (!completed.ok) throw new Error(completed.error);
+    expect(completed.replyBinding).toBe(replyRegistry.om_reply.reportBinding);
+    for (const status of ['blocked', 'in_progress', 'failed'] as const) {
+      const decision = decide({ status });
+      expect(decision.ok, status).toBe(true);
+      if (decision.ok) expect(decision.replyBinding, status).toBeUndefined();
+    }
+    for (const delivery of ['publish', 'publish-and-relay'] as const) {
+      const decision = decide({ status: 'completed', delivery });
+      expect(decision.ok, delivery).toBe(true);
+      if (decision.ok) expect(decision.replyBinding, delivery).toBeUndefined();
+    }
+  });
+
+  it('rejects a reporter app not named in the host-signed reply binding', () => {
+    expect(decide({ status: 'completed' }, {
+      session: reporterSession('cli_intruder'), selfLarkAppId: 'cli_intruder',
+    })).toEqual({ ok: false, status: 403, error: 'report_reply_reporter_mismatch' });
   });
 });

@@ -26,6 +26,8 @@ const mocks = vi.hoisted(() => ({
   overview: vi.fn(),
   issue: vi.fn(),
   issueDeps: { marker: 'issue-deps' },
+  boardCard: vi.fn(),
+  projectImportCard: vi.fn(),
   createDaemonClientFor: vi.fn((appId: string) => ({ client: appId })),
   v3: {
     gate: vi.fn(), blocked: vi.fn(), revisit: vi.fn(), loop: vi.fn(), revision: vi.fn(), runSave: vi.fn(), distill: vi.fn(),
@@ -40,6 +42,8 @@ vi.mock('../src/im/lark/groups-card.js', async (orig) => ({ ...(await orig<objec
 vi.mock('../src/im/lark/overview-card.js', async (orig) => ({ ...(await orig<object>()), handleOverviewCardAction: mocks.overview }));
 vi.mock('../src/im/lark/issue-command.js', async (orig) => ({ ...(await orig<object>()), handleIssueCardAction: mocks.issue }));
 vi.mock('../src/im/lark/issue-command-deps.js', async (orig) => ({ ...(await orig<object>()), buildIssueCommandDeps: () => mocks.issueDeps }));
+vi.mock('../src/core/decision-board/card-action.js', async (orig) => ({ ...(await orig<object>()), handleDecisionCardAction: mocks.boardCard }));
+vi.mock('../src/services/project-import-card-runtime.js', async (orig) => ({ ...(await orig<object>()), handleProjectImportCardAction: mocks.projectImportCard }));
 vi.mock('../src/daemon-internal-client-wrapper.js', async (orig) => ({ ...(await orig<object>()), createDaemonClientFor: mocks.createDaemonClientFor }));
 vi.mock('../src/im/lark/v3-gate-card-handler.js', async (orig) => ({ ...(await orig<object>()), handleV3GateAction: mocks.v3.gate }));
 vi.mock('../src/im/lark/v3-blocked-card-handler.js', async (orig) => ({ ...(await orig<object>()), handleV3BlockedAction: mocks.v3.blocked }));
@@ -64,7 +68,7 @@ const clickData = (action: string, extra: Record<string, unknown> = {}): any => 
 });
 
 beforeEach(() => {
-  for (const m of [mocks.settings, mocks.sessions, mocks.groupSessions, mocks.schedules, mocks.groups, mocks.overview, mocks.issue,
+  for (const m of [mocks.settings, mocks.sessions, mocks.groupSessions, mocks.schedules, mocks.groups, mocks.overview, mocks.issue, mocks.boardCard, mocks.projectImportCard,
     ...Object.values(mocks.v3), mocks.createDaemonClientFor]) m.mockClear();
 });
 
@@ -72,6 +76,7 @@ describe('前缀路由表', () => {
   it('表序与前缀逐项钉死', () => {
     expect(CARD_PREFIX_ROUTES.map(r => r.prefix)).toEqual([
       'dash_settings_', 'dash_sessions_', 'group_sessions_', 'dash_schedules_', 'dash_groups_', 'issue_', 'dash_overview_',
+      'board_card_', 'project_import_',
     ]);
   });
 
@@ -125,6 +130,22 @@ describe('前缀路由表', () => {
     const data = clickData('issue_refresh');
     expect(await handleCardAction(data, baseDeps(), 'cli_app')).toEqual({ toast: 'issue' });
     expect(mocks.issue).toHaveBeenCalledWith(data, 'cli_app', mocks.issueDeps);
+  });
+
+  it('board_card_ → handleDecisionCardAction(data, larkAppId)，不经 session 查找与 canOperate 门', async () => {
+    mocks.boardCard.mockResolvedValueOnce({ toast: { type: 'error', content: 'board' } });
+    const data = clickData('board_card_pick');
+    expect(await handleCardAction(data, baseDeps(), 'cli_app')).toEqual({ toast: { type: 'error', content: 'board' } });
+    expect(mocks.boardCard).toHaveBeenCalledWith(data, 'cli_app');
+    expect(mocks.issue).not.toHaveBeenCalled();
+  });
+
+  it('project_import_ → handleProjectImportCardAction(data, larkAppId)，由迁入卡 handler 独立校验 owner 与审计', async () => {
+    mocks.projectImportCard.mockResolvedValueOnce({ toast: { type: 'success', content: 'claimed' } });
+    const data = clickData('project_import_confirm');
+    expect(await handleCardAction(data, baseDeps(), 'cli_app')).toEqual({ toast: { type: 'success', content: 'claimed' } });
+    expect(mocks.projectImportCard).toHaveBeenCalledWith(data, 'cli_app');
+    expect(mocks.boardCard).not.toHaveBeenCalled();
   });
 
   it.each(['dash_settings_open', 'dash_overview_goto', 'issue_refresh'])('%s 缺 larkAppId 时不转交（落空继续往下走）', async (action) => {
@@ -198,16 +219,17 @@ describe('v3 路由表', () => {
 describe('敏感动作清单', () => {
   // 逐项钉死：漏登记 = 该动作绕过 canOperate、任何人都能点。新增 / 删除必须同步改这里。
   const EXPECTED = [
-    'cleanup_session_worktree', 'close', 'compact_session', 'disconnect', 'export_text', 'get_write_link', 'open_local_cli', 'open_local_terminal',
-    'quote_confirm', 'refresh_screenshot', 'reply_card_menu', 'reply_model_pick',
+    'cleanup_session_worktree', 'close', 'compact_session', 'disconnect', 'edit_failed_prompt', 'export_text', 'get_write_link', 'open_local_cli', 'open_local_terminal',
+    'purge_images_continue', 'quote_confirm', 'refresh_screenshot', 'reply_card_menu', 'reply_model_pick',
     'repo_manual_submit', 'repo_rebuild_worktree', 'repo_worktree_submit', 'restart', 'resume',
-    'retry_last_task', 'retry_turn', 'session_effort_apply', 'session_effort_pick', 'session_model_pick', 'set_reasoning_effort', 'skip_repo', 'stop_turn', 'takeover', 'term_action',
-    'toggle_display', 'toggle_idle_compact', 'toggle_stream', 'tui_keys', 'tui_text_input', 'wf_approve', 'wf_cancel', 'wf_reject',
+    'retry_edited_prompt', 'retry_last_task', 'retry_turn', 'session_effort_apply', 'session_effort_pick', 'session_model_pick', 'session_model_unpin', 'set_reasoning_effort', 'skip_repo', 'stop_turn', 'takeover', 'term_action',
+    'toggle_display', 'toggle_idle_compact', 'toggle_keys_panel', 'toggle_kimi_expiry_compact', 'toggle_stream', 'toggle_substitute', 'tui_keys', 'tui_text_input', 'wf_approve', 'wf_cancel', 'wf_reject',
     'worktree_toggle_mode',
   ];
 
-  it('清单逐项一致（含工作目录恢复卡的重建 worktree）', () => {
+  it('清单逐项一致（含工作目录恢复卡和 purge_images_continue）', () => {
     expect([...SENSITIVE_CARD_ACTIONS.keys()].sort()).toEqual(EXPECTED);
+    expect(SENSITIVE_CARD_ACTIONS.size).toBe(EXPECTED.length);
   });
 
   it('wf_approve / wf_reject / wf_cancel 仍过权限门（墓碑排在这道门之后）', () => {
@@ -215,12 +237,12 @@ describe('敏感动作清单', () => {
   });
 
   it('retry_turn / stop_turn / compact_session / quote_confirm 在册（原 test 的源码文本锁，改为查表）', () => {
-    for (const a of ['retry_turn', 'stop_turn', 'compact_session', 'quote_confirm']) {
+    for (const a of ['retry_turn', 'edit_failed_prompt', 'retry_edited_prompt', 'stop_turn', 'compact_session', 'quote_confirm']) {
       expect(sensitiveCardActionMeta(a), a).toBeDefined();
     }
   });
 
-  it('拒绝时给 toast 的只有「取权 / 打开」类动作、闲置自动压缩开关和关闭卡的清理 worktree，key 与原实现一致', () => {
+  it('拒绝时给 toast 的只有「取权 / 打开」类动作、两个自动压缩开关和关闭卡的清理 worktree，key 与原实现一致', () => {
     const withToast = [...SENSITIVE_CARD_ACTIONS].filter(([, m]) => m.denyToastKey).map(([a, m]) => [a, m.denyToastKey]);
     expect(withToast.sort()).toEqual([
       ['cleanup_session_worktree', 'card.worktree_cleanup.no_permission'],
@@ -228,6 +250,8 @@ describe('敏感动作清单', () => {
       ['open_local_cli', 'card.action.local_cli_no_permission'],
       ['open_local_terminal', 'card.action.local_terminal_no_permission'],
       ['toggle_idle_compact', 'card.idle_compact.no_permission'],
+      ['toggle_kimi_expiry_compact', 'card.kimi_expiry_compact.no_permission'],
+      ['toggle_substitute', 'cmd.substitute.owner_only'],
     ]);
   });
 
@@ -235,6 +259,11 @@ describe('敏感动作清单', () => {
     const exempt = [...SENSITIVE_CARD_ACTIONS].filter(([, m]) => m.pendingRepoOwnerException).map(([a]) => a).sort();
     expect(exempt).toEqual(['repo_manual_submit', 'repo_worktree_submit', 'skip_repo']);
     expect(sensitiveCardActionMeta('worktree_toggle_mode')?.pendingRepoOwnerException).toBeUndefined();
+  });
+
+  it('会话发起人例外只给 close', () => {
+    const exempt = [...SENSITIVE_CARD_ACTIONS].filter(([, m]) => m.sessionOwnerException).map(([a]) => a);
+    expect(exempt).toEqual(['close']);
   });
 
   it('未登记 / 非字符串 → undefined（不过门）', () => {

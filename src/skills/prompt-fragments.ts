@@ -71,7 +71,21 @@ export interface PromptFragmentSpec {
    *  every kind — variant/gated fragments are otherwise indistinguishable from
    *  always-on ones in a flat list. */
   gateLabel?: string;
+  /** Only rendered on a non-Feishu channel. Absent = today's behaviour (the
+   *  Feishu-facing catalog). A marked fragment stays out of every existing
+   *  listing — {@link PROMPT_FRAGMENTS}, the customization page, the
+   *  `botmux customize` CLI and fragment lookups — and is only in
+   *  {@link PROMPT_FRAGMENT_CATALOG}. */
+  channel?: PromptFragmentChannel;
+  /** The only locale this copy is ever rendered in; an override for any other
+   *  locale is never read. Absent = rendered in the session's locale (every
+   *  entry of this catalog). Used by channel copy registered outside it. */
+  fixedLocale?: Locale;
 }
+
+/** `native-gateway`: rendered only in a native IM gateway's dedicated core
+ *  (core/runtime-mode.ts isNativeGatewayCoreProcess). */
+export type PromptFragmentChannel = 'native-gateway';
 
 /** Presentation metadata for block ids. A block id may appear in more than one
  *  stage (cross-listed fragments); label/hint stay constant. */
@@ -116,6 +130,10 @@ export const BLOCK_META: Record<string, { label: string; hint?: string }> = {
     label: '<summary_memory> /summary 记忆文件规则',
     hint: '首轮与每轮共用',
   },
+  group_task: {
+    label: '/g 任务群开工',
+    hint: '/g 带任务建群后，新群会话的首轮输入',
+  },
   whiteboard_block: {
     label: '<whiteboard> 白板结构化指令',
     hint: '绑定白板的会话，首轮与每轮注入',
@@ -141,16 +159,18 @@ export const BLOCK_META: Record<string, { label: string; hint?: string }> = {
  * are the real i18n keys resolved by `buildBotmuxSystemPromptText` /
  * `buildBotmuxShellHints` (see src/adapters/cli/shared-hints.ts) and
  * `buildNewTopicBlocks` / `buildFollowUpBlocks` (see src/core/session-manager.ts).
+ * Includes channel-marked fragments; see {@link PROMPT_FRAGMENTS} for the
+ * listing every existing consumer reads.
  */
-export const PROMPT_FRAGMENTS: PromptFragmentSpec[] = [
+export const PROMPT_FRAGMENT_CATALOG: readonly PromptFragmentSpec[] = [
   // ───────────────────────── stage: 会话开始 (new) ─────────────────────────
 
   // <botmux_routing> — system-prompt path (claude-family / genius / grok)
   { key: 'ai.routing.intro', block: 'routing_system', stage: 'new', label: '开场说明（标准 send 模式）', kind: 'editable' },
   {
     key: 'ai.routing.intro_transcript', block: 'routing_system', stage: 'new', kind: 'editable',
-    label: '开场说明（transcript 自动转发模式）',
-    gateLabel: '仅 replyDelivery=transcript（daemon 自动转发最终回复）时替代上面的标准版',
+    label: '开场说明（自动转发最终回复模式）',
+    gateLabel: '仅 replyDelivery=transcript（自动转发最终回复）时替代上面的标准版',
   },
   { key: 'ai.routing.usage_send', block: 'routing_system', stage: 'new', label: '发送用法', kind: 'editable' },
   { key: 'ai.routing.usage_mention_gate', block: 'routing_system', stage: 'new', label: '@ 决策规则', kind: 'editable' },
@@ -180,8 +200,8 @@ export const PROMPT_FRAGMENTS: PromptFragmentSpec[] = [
   { key: 'ai.shell.intro', block: 'routing_shell', stage: 'new', label: 'Shell：开场说明（标准模式）', kind: 'editable' },
   {
     key: 'ai.shell.intro_transcript', block: 'routing_shell', stage: 'new', kind: 'editable',
-    label: 'Shell：开场说明（transcript 模式）',
-    gateLabel: '仅 replyDelivery=transcript 时替代标准版',
+    label: 'Shell：开场说明（自动转发最终回复模式）',
+    gateLabel: '仅 replyDelivery=transcript（自动转发最终回复）时替代标准版',
   },
   { key: 'ai.shell.commands_are_shell', block: 'routing_shell', stage: 'new', label: 'Shell：命令是 shell 程序、不是 MCP 工具', kind: 'editable' },
   { key: 'ai.shell.how_to_send', block: 'routing_shell', stage: 'new', label: 'Shell：如何发送', kind: 'editable' },
@@ -191,8 +211,13 @@ export const PROMPT_FRAGMENTS: PromptFragmentSpec[] = [
   { key: 'ai.shell.when_to_send', block: 'routing_shell', stage: 'new', label: 'Shell：何时发送（标准模式）', kind: 'editable' },
   {
     key: 'ai.shell.when_to_send_transcript', block: 'routing_shell', stage: 'new', kind: 'editable',
-    label: 'Shell：何时发送（transcript 模式）',
-    gateLabel: '仅 replyDelivery=transcript 时替代标准版',
+    label: 'Shell：何时发送（自动转发最终回复模式）',
+    gateLabel: '仅 replyDelivery=transcript（自动转发最终回复）时替代标准版',
+  },
+  {
+    key: 'ai.shell.send_without_skill_transcript', block: 'routing_shell', stage: 'new', kind: 'editable',
+    label: 'Shell：无原生 skill 通道时的最小发送操作说明',
+    gateLabel: '仅 replyDelivery=transcript 且适配器没有 skillsDir/pluginDir（当前为 Hermes）时注入；doubao 不教 send',
   },
   {
     key: 'ai.shell.no_visible_output_ok', block: 'routing_shell', stage: 'new', kind: 'editable',
@@ -208,6 +233,15 @@ export const PROMPT_FRAGMENTS: PromptFragmentSpec[] = [
   },
   { key: 'ai.shell.mention_gate', block: 'routing_shell', stage: 'new', label: 'Shell：@ 决策（硬性完整版）', kind: 'editable' },
 
+  // Native gateway core only: stands in for the ask entry / ask skill of the
+  // built-in skills that core no longer offers (skills/injection-mode.ts).
+  {
+    key: 'ai.native_gateway.ask_hint', block: 'routing_system', stage: 'new', kind: 'editable',
+    label: '提问提示（原生通道网关会话）',
+    gateLabel: '仅原生 IM 通道网关的专用 core、且 CLI 不经 hook 接管提问时：系统提示 CLI 写进系统提示，其它 CLI 写进首轮 prompt',
+    channel: 'native-gateway',
+  },
+
   // <identity> — per-bot name/open_id + multi-bot routing rules
   { key: 'ai.identity.routing_intro', block: 'identity', stage: 'new', label: '归属规则开场', kind: 'editable' },
   { key: 'ai.identity.rule_own_part', block: 'identity', stage: 'new', label: '规则：只做自己的部分', kind: 'editable' },
@@ -216,7 +250,7 @@ export const PROMPT_FRAGMENTS: PromptFragmentSpec[] = [
   { key: 'ai.identity.mention_must', block: 'identity', stage: 'new', label: '规则：协作必须 @', kind: 'editable' },
   {
     key: 'ai.identity.short_routing', block: 'identity', stage: 'new', label: '身份规则（内联提示路径精简版）', kind: 'editable',
-    gateLabel: '仅非系统提示路径 CLI 的首轮身份块；transcript / no-transport 会话不注入',
+    gateLabel: '仅非系统提示路径 CLI 的首轮身份块；no-transport、solo 或 doubao 自动转发会话不注入',
   },
   { key: 'ai.identity.unknown', block: 'identity', stage: 'new', label: '名称 / open_id 缺失时的兜底文本', kind: 'editable' },
 
@@ -236,16 +270,6 @@ export const PROMPT_FRAGMENTS: PromptFragmentSpec[] = [
 
   // <botmux_credentials> — trigger-user-auth sessions only
   {
-    key: 'ai.credentials.acting_identity', block: 'credentials', stage: 'new',
-    kind: 'placeholder', placeholders: ['tools'],
-    label: '凭证：当前授权身份说明', gateLabel: '仅该 bot 开启 trigger-user CLI 鉴权时注入',
-  },
-  {
-    key: 'ai.credentials.git_identity', block: 'credentials', stage: 'new',
-    kind: 'placeholder', placeholders: ['host'],
-    label: '凭证：git 鉴权身份说明', gateLabel: '仅当 bytedcli 在 tools 内且配置了 gitHost 时注入',
-  },
-  {
     key: 'ai.credentials.never_read_others', block: 'credentials', stage: 'new', kind: 'editable',
     label: '凭证：不得读取他人登录态', gateLabel: '仅 trigger-user 鉴权会话',
   },
@@ -254,20 +278,24 @@ export const PROMPT_FRAGMENTS: PromptFragmentSpec[] = [
     label: '凭证：不得转发 / 落盘', gateLabel: '仅 trigger-user 鉴权会话',
   },
   {
-    key: 'ai.credentials.on_auth_failure', block: 'credentials', stage: 'new', kind: 'editable',
-    label: '凭证：飞书鉴权失败处理流程', gateLabel: '仅当 lark-cli 在 triggerUserAuth.tools 内时注入',
+    key: 'ai.credentials.bytecloud_mixed_mode', block: 'credentials', stage: 'new', kind: 'editable',
+    label: '凭证：ByteCloud 混合模式 Git 推送', gateLabel: '仅 ByteCloud 混合模式会话',
   },
   {
-    key: 'ai.credentials.on_bytedcli_auth_failure', block: 'credentials', stage: 'new', kind: 'editable',
-    label: '凭证：ByteCloud 鉴权失败处理流程', gateLabel: '仅当 bytedcli 在 triggerUserAuth.tools 内时注入',
+    key: 'ai.credentials.on_auth_failure', block: 'credentials', stage: 'new', kind: 'editable',
+    label: '凭证：飞书鉴权失败处理流程', gateLabel: '仅当 lark-cli 在 triggerUserAuth.tools 内、且会话未启用飞书托管绑定时注入',
   },
   {
     key: 'ai.credentials.on_auth_link', block: 'credentials', stage: 'new', kind: 'editable',
-    label: '凭证：stderr 已附授权链接时', gateLabel: '仅 trigger-user 鉴权会话',
+    label: '凭证：stderr 已附授权链接时', gateLabel: '仅当 lark-cli 在 triggerUserAuth.tools 内、且会话未启用飞书托管绑定时注入',
+  },
+  {
+    key: 'ai.credentials.turn_speakers', block: 'credentials', stage: 'followup', kind: 'placeholder', placeholders: ['speakers'],
+    label: '凭证：本轮多人发言时按人选择身份（BOTMUX_AS）', gateLabel: '仅 trigger-user 鉴权会话且本轮有多位发言人',
   },
   {
     key: 'ai.credentials.on_missing_scope', block: 'credentials', stage: 'new', kind: 'editable',
-    label: '凭证：missing_scope 补授权流程', gateLabel: '仅当 lark-cli 在 triggerUserAuth.tools 内时注入',
+    label: '凭证：missing_scope 补授权流程', gateLabel: '仅当 lark-cli 在 triggerUserAuth.tools 内、且会话未启用飞书托管绑定时注入',
   },
 
   // ───────── cross-listed: 会话开始 + 每条新消息 (new + followup) ──────────
@@ -317,6 +345,11 @@ export const PROMPT_FRAGMENTS: PromptFragmentSpec[] = [
     gateLabel: '仅开启 summaryMemory 时',
   },
   {
+    key: 'ai.group_task.intro', block: 'group_task', stage: 'new', kind: 'editable',
+    label: '开工引导语（后接用户原话与来源定位）',
+    gateLabel: '仅 /g 带任务建群后，新群会话的首轮',
+  },
+  {
     key: 'ai.summary_memory.write_guard', block: 'summary_memory', stage: 'new', stages: ['followup'], kind: 'placeholder',
     placeholders: ['path'], label: '记忆：不得主动写文件',
     gateLabel: '仅开启 summaryMemory 时',
@@ -330,6 +363,16 @@ export const PROMPT_FRAGMENTS: PromptFragmentSpec[] = [
     key: 'ai.whiteboard.block_update', block: 'whiteboard_block', stage: 'new', stages: ['followup'], kind: 'placeholder',
     placeholders: ['id'], label: '白板：更新指令（CAS 版本号）',
     gateLabel: '白板开启且绑定白板时',
+  },
+  {
+    key: 'ai.whiteboard.block_read_lead_only', block: 'whiteboard_block', stage: 'new', stages: ['followup'], kind: 'editable',
+    label: '白板：读取指令（lead-only 负责人会话，不带 --id）',
+    gateLabel: '白板开启、绑定白板且为 lead-only 负责人会话时（替换通用读取指令）',
+  },
+  {
+    key: 'ai.whiteboard.block_update_lead_only', block: 'whiteboard_block', stage: 'new', stages: ['followup'], kind: 'editable',
+    label: '白板：更新指令（lead-only 负责人会话，不带 --id）',
+    gateLabel: '白板开启、绑定白板且为 lead-only 负责人会话时（替换通用更新指令）',
   },
   {
     key: 'ai.whiteboard.block_rewrite', block: 'whiteboard_block', stage: 'new', stages: ['followup'], kind: 'editable',
@@ -373,7 +416,7 @@ export const PROMPT_FRAGMENTS: PromptFragmentSpec[] = [
   // ───────────────────── stage: 每条新消息 (followup) ──────────────────────
 
   { key: 'ai.followup.reminder', block: 'followup', stage: 'followup', label: '续轮提醒（默认）', kind: 'editable' },
-  { key: 'ai.followup.feishu_safe_emphasis', block: 'followup', stage: 'followup', label: '飞书安全强调格式', kind: 'editable' },
+  { key: 'ai.followup.feishu_safe_emphasis', block: 'followup', stage: 'new', stages: ['followup'], label: '飞书安全强调格式', kind: 'editable' },
   {
     key: 'ai.followup.reminder_hook', block: 'followup', stage: 'followup', kind: 'editable',
     label: '续轮提醒（Claude Code hook 离带注入版）',
@@ -391,6 +434,12 @@ export const PROMPT_FRAGMENTS: PromptFragmentSpec[] = [
     gateLabel: '仅无传输会话（HTTP 虚拟会话 / apiOnly bot）',
   },
   {
+    key: 'ai.followup.reminder_native_gateway', block: 'followup', stage: 'followup', kind: 'editable',
+    label: '续轮提醒（原生通道网关会话）',
+    gateLabel: '仅原生 IM 通道网关的专用 core：代替 no-transport 程序会话那条',
+    channel: 'native-gateway',
+  },
+  {
     key: 'xpi.replay.prompt', block: 'xpi_replay', stage: 'followup', kind: 'placeholder',
     placeholders: ['ownerTask', 'suggestion'],
     label: 'XPI 建议采纳后重跑原任务的提示',
@@ -401,14 +450,27 @@ export const PROMPT_FRAGMENTS: PromptFragmentSpec[] = [
 
   {
     key: 'ai.send.after_success_hint', block: 'send_feedback', stage: 'send', kind: 'editable',
-    label: 'send 成功后的常规回显',
+    label: '最终答复发送成功回显',
+  },
+  {
+    key: 'ai.send.after_success_progress', block: 'send_feedback', stage: 'send', kind: 'editable',
+    label: '进度发送成功回显（未标记 final）',
+  },
+  {
+    key: 'ai.send.after_success_auxiliary', block: 'send_feedback', stage: 'send', kind: 'editable',
+    label: '补充消息发送成功回显',
   },
   {
     key: 'ai.send.after_success_unified', block: 'send_feedback', stage: 'send', kind: 'editable',
     label: '统一回复卡片：进度已更新回显',
-    gateLabel: '仅本轮发送走统一回复卡片、且未标记 --response-kind final 时',
+    gateLabel: '仅本轮发送走统一回复卡片、且发送类型为 progress 时',
   },
 ];
+
+/** The fragments of today's catalog: every unmarked entry of
+ *  {@link PROMPT_FRAGMENT_CATALOG}, in order. What the customization page, the
+ *  `botmux customize` CLI and the lookups below enumerate. */
+export const PROMPT_FRAGMENTS: PromptFragmentSpec[] = PROMPT_FRAGMENT_CATALOG.filter((f) => f.channel === undefined);
 
 const FRAGMENT_BY_KEY = new Map(PROMPT_FRAGMENTS.map((f) => [f.key, f]));
 
@@ -442,6 +504,12 @@ export function isConditionalFragment(key: string): boolean {
 export function validateFragmentOverride(key: string, value: string): string | undefined {
   const spec = FRAGMENT_BY_KEY.get(key);
   if (!spec) return undefined; // unknown key: no placeholder contract to enforce
+  return validateOverrideForSpec(spec, value);
+}
+
+/** The placeholder contract of {@link validateFragmentOverride}, for a spec the
+ *  caller already resolved (e.g. from a channel's own fragment set). */
+export function validateOverrideForSpec(spec: PromptFragmentSpec, value: string): string | undefined {
   if (spec.kind === 'placeholder' && spec.placeholders) {
     for (const token of spec.placeholders) {
       if (!value.includes(`{${token}}`)) {
@@ -450,6 +518,37 @@ export function validateFragmentOverride(key: string, value: string): string | u
     }
   }
   return undefined;
+}
+
+// ─── Native gateway channel ──────────────────────────────────────────────────
+
+/**
+ * Unmarked (Feishu) fragments that a native gateway's dedicated core renders
+ * too — the ones with an override in the channel's store that shows up in that
+ * core's sessions. Measured, not assumed: an override marker for every catalog
+ * key was rendered through that core's real prompt paths (all audiences, the
+ * claude-code / codex / codex-app / cursor adapters, zero-injection and hook
+ * envelope modes, the fleet-wide whiteboard / workflow / experimental toggles,
+ * hideLocalAddresses and lang=en); only these keys appeared. Every other
+ * unmarked fragment is collapsed out of a no-transport session there.
+ */
+export const NATIVE_GATEWAY_SHARED_FRAGMENT_KEYS: readonly string[] = [
+  'ai.routing.hidden_context_defense',
+  'ai.whiteboard.block_read',
+  'ai.whiteboard.block_update',
+  'ai.whiteboard.block_rewrite',
+  'ai.whiteboard.block_cas',
+  'ai.whiteboard.block_tail_no_transport',
+];
+
+/**
+ * The catalog fragments a native gateway's dedicated core renders, in catalog
+ * order: every `channel: 'native-gateway'` entry plus the shared keys above.
+ * (The gateway's own per-turn lines are registered by the gateway itself.)
+ */
+export function nativeGatewayCatalogFragments(): PromptFragmentSpec[] {
+  const shared = new Set(NATIVE_GATEWAY_SHARED_FRAGMENT_KEYS);
+  return PROMPT_FRAGMENT_CATALOG.filter((f) => f.channel === 'native-gateway' || (f.channel === undefined && shared.has(f.key)));
 }
 
 /** The shipped (factory) rendered string for a fragment key + locale. Used by

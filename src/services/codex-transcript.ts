@@ -1,3 +1,4 @@
+import { appliedReasoningSelectionFromRecord, type AppliedReasoningSelection } from './native-reasoning-observation.js';
 /**
  * Reader for Codex's per-session rollout JSONL.
  *
@@ -50,6 +51,7 @@ import {
   type Dirent,
 } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { nativeGoalFromEvent, type NativeGoalState } from './native-goal-state.js';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { codexHome, codexHistoryPath, codexSessionsRoot } from './codex-paths.js';
 import { openDatabaseSyncNow } from './sqlite-compat.js';
@@ -58,6 +60,7 @@ import type { CodexThreadSettings } from './codex-service-tier.js';
 // cot-subject 与 process-open-files 只用语言/Node 内建，等价于内联，不违反本模块 dependency-free 口径。
 import { listProcessOpenFiles } from '../utils/process-open-files.js';
 import { boundSubjectForTransport, subjectFromArgsString, subjectFromInputObject } from './cot-subject.js';
+import { isInternalCodexSessionMeta } from './codex-session-meta.js';
 
 const UNTRUSTED_SESSION_SCAN_MAX_DEPTH = 3;
 const UNTRUSTED_SESSION_SCAN_MAX_ENTRIES = 50_000;
@@ -180,6 +183,55 @@ export function codexHistorySidIsOwned(
   return ownedRollouts.has(cliSessionId.toLowerCase());
 }
 
+/** Select the sole top-level conversation id from the rollout files a live
+ *  Codex process holds open.
+ *
+ *  Codex keeps internal/subagent rollouts (`thread_source !== 'user'`,
+ *  `source.subagent`, `source.internal`) open alongside the user's top-level
+ *  rollout in the same process. Unlike `findCodexRolloutByPid`, which inspects
+ *  filenames alone and treats any multi-rollout fd table as ambiguous, this
+ *  helper verifies the first JSON record of every open rollout fd:
+ *   - Any unreadable, empty, partial-line, or invalid-JSON rollout fails closed
+ *     (`undefined`), because a newly opened file whose header is still being
+ *     flushed could be a `/new` top-level conversation.
+ *   - Verified `session_meta` rows flagged by `isInternalCodexSessionMeta` are
+ *     excluded as runtime helpers rather than top-level conversations.
+ *   - Every remaining rollout must agree on a single case-insensitive
+ *     `cliSessionId` (with `session_meta.payload.id`, when present, matching
+ *     the filename id); zero or multiple top-level ids return `undefined`. */
+export function selectCodexLiveSessionIdFromPaths(targets: Iterable<string>): string | undefined {
+  const byPath = new Map<string, CodexRolloutRef>();
+  for (const target of targets) {
+    const hit = matchCodexRolloutPath(target);
+    if (hit && !byPath.has(hit.path)) byPath.set(hit.path, hit);
+  }
+  if (byPath.size === 0) return undefined;
+  let topLevelId: string | undefined;
+  for (const hit of byPath.values()) {
+    const header = rolloutHeaderCheck(hit.path);
+    if (!header.verified) return undefined;
+    if (header.internal) continue;
+    if (header.sid && header.sid.toLowerCase() !== hit.cliSessionId.toLowerCase()) {
+      return undefined;
+    }
+    if (!topLevelId) {
+      topLevelId = hit.cliSessionId;
+    } else if (topLevelId.toLowerCase() !== hit.cliSessionId.toLowerCase()) {
+      return undefined;
+    }
+  }
+  return topLevelId;
+}
+
+/** Resolve the sole live top-level conversation id owned by `pid` from its
+ *  open rollout file descriptors, ignoring internal/subagent helper rollouts
+ *  while failing closed on unverified or multi-conversation fd tables. */
+export function readCodexLiveSessionId(pid: number): string | undefined {
+  const targets = listProcessOpenFiles(pid);
+  if (!targets) return undefined;
+  return selectCodexLiveSessionIdFromPaths(targets);
+}
+
 function findSingleCodexRollout(targets: Iterable<string>): CodexRolloutRef | undefined {
   let found: CodexRolloutRef | undefined;
   for (const target of targets) {
@@ -214,6 +266,83 @@ function matchCodexRolloutPath(target: string): CodexRolloutRef | undefined {
   return { path: target, cliSessionId: sid };
 }
 
+/** A non-blocking question the model asked through `request_user_input_async`.
+ *  The Codex app-server delivers the same item over JSON-RPC; a TUI session
+ *  has no such channel, so its rollout record is the only place the question
+ *  exists. Bounded and strict: a malformed record is ignored, never guessed. */
+export interface CodexAsyncQuestionRecord {
+  itemId: string;
+  threadId?: string;
+  nativeTurnId?: string;
+  questions: Array<{ title: string; options: string[] }>;
+}
+
+const CODEX_ASYNC_QUESTION_MAX = 8;
+const CODEX_ASYNC_QUESTION_OPTIONS_MAX = 20;
+const CODEX_ASYNC_QUESTION_TITLE_MAX = 4000;
+const CODEX_ASYNC_QUESTION_OPTION_MAX = 500;
+
+function codexAsyncQuestionRecord(payload: any): CodexAsyncQuestionRecord | undefined {
+  const item = payload?.item;
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return undefined;
+  if (typeof item.type !== 'string' || item.type.toLowerCase() !== 'agentmessage') return undefined;
+  if (item.delivery !== 'async' || !Array.isArray(item.questions) || item.questions.length === 0) return undefined;
+  const itemId = typeof item.id === 'string' ? item.id : '';
+  if (!itemId || itemId.length > 128) return undefined;
+  const questions: CodexAsyncQuestionRecord['questions'] = [];
+  for (const raw of item.questions.slice(0, CODEX_ASYNC_QUESTION_MAX)) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+    // The RPC parser refuses secret questions; a rollout card must not leak
+    // one into the chat either. Reject the whole batch, never downgrade it.
+    if (raw.isSecret === true) return undefined;
+    const title = typeof raw.title === 'string' ? raw.title.trim() : '';
+    if (!title || title.length > CODEX_ASYNC_QUESTION_TITLE_MAX) return undefined;
+    const rawOptions = raw.options;
+    if (rawOptions !== undefined && rawOptions !== null && !Array.isArray(rawOptions)) return undefined;
+    const options: string[] = [];
+    if (Array.isArray(rawOptions)) {
+      if (rawOptions.length > CODEX_ASYNC_QUESTION_OPTIONS_MAX) return undefined;
+      for (const option of rawOptions) {
+        if (typeof option !== 'string' || !option.trim()) return undefined;
+        options.push(option.slice(0, CODEX_ASYNC_QUESTION_OPTION_MAX));
+      }
+    }
+    questions.push({ title, options });
+  }
+  return {
+    itemId,
+    ...(typeof payload.thread_id === 'string' && payload.thread_id ? { threadId: payload.thread_id } : {}),
+    ...(typeof payload.turn_id === 'string' && payload.turn_id ? { nativeTurnId: payload.turn_id } : {}),
+    questions,
+  };
+}
+
+export function isCursorInputMarker(value: string | undefined): value is string {
+  return value !== undefined
+    && /^<botmux_routing>botmux_input_id: [0-9a-f]{32}<\/botmux_routing>$/.test(value);
+}
+
+/** Cursor's raw PTY can leave a backslash on the preceding line. Keep the
+ * correlation block on its own single line so the marker is unchanged.
+ *
+ * Real Cursor transcript user records are wrapped by Cursor itself in a
+ * `<timestamp>…</timestamp>` prefix and a `<user_query>…</user_query>`
+ * envelope whose closing tag is the record's last line (observed on
+ * cursor-agent 2026.08–2026.09 transcripts: every user row has this shape),
+ * so the marker is not the final line of `event.text`. Scan from the last
+ * line and take the last marker-shaped line: the write's own marker is
+ * appended after the prompt and therefore outranks any marker-shaped text
+ * the prompt itself may contain. The raw submitted message passed to
+ * `CodexBridgeQueue.mark` has no envelope and still resolves to its marker. */
+export function readCursorInputMarker(text: string): string | undefined {
+  const lines = text.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const candidate = lines[i]!.trim();
+    if (isCursorInputMarker(candidate)) return candidate;
+  }
+  return undefined;
+}
+
 export interface CodexBridgeEvent {
   /** Synthetic uuid for dedup: `<absPath>:<byteOffset>` of the line start.
    *  Stable across re-drains because rollout files are append-only. The
@@ -225,6 +354,16 @@ export interface CodexBridgeEvent {
    *  offset and of parse-time timestamp fallbacks. Absent only for events
    *  synthesized without a single backing record. */
   rawId?: string;
+  /** Byte offset of the originating record in this rollout generation. Kept
+   *  separately from {@link uuid} so content-addressed stable ids do not erase
+   *  the physical ordering evidence needed for deferred tool records. */
+  rolloutOffset?: number;
+  /** Rollout file that owns {@link rolloutOffset}. Byte offsets from different
+   *  generations have different origins and must never be ordered directly. */
+  rolloutPath?: string;
+  /** Physical tool-progress position for drivers without native timestamps.
+   * Compared only with the same file's submit cursor; never final evidence. */
+  progressCursor?: { jsonlPath: string; offset: number };
   /** Wall-clock ms parsed from the event's `timestamp` field. Falls back
    *  to Date.now() if missing/unparseable so the gate's window math still
    *  has something to compare against. */
@@ -245,12 +384,43 @@ export interface CodexBridgeEvent {
    *     instead of expiring, but is NOT started (the running work is not it)
    *   - 'cli_settled' (Pi) says the CLI finished all queued work; a head
    *     still held by it was not taken up and resumes its normal lease */
-  kind: 'user' | 'turn_started' | 'assistant_final' | 'turn_aborted' | 'turn_bind' | 'cot' | 'input_queued' | 'cli_settled';
+  kind: 'user' | 'turn_started' | 'assistant_final' | 'turn_aborted' | 'turn_bind' | 'cot' | 'input_queued' | 'cli_settled' | 'async_question';
   /** Concatenated text from the message's content blocks (input_text for
    *  user, output_text for assistant). Empty for 'cot' events. */
   text: string;
+  /** Model recorded on this final answer by its native transcript. */
+  replyModel?: string;
+  replyReasoningEffort?: string;
+  /** Exact alternative input spellings proved by the CLI's user record
+   * (e.g. TRAE's native skill expansion). An empty list requires the recorded
+   * input itself to match exactly. Never derived from assistant text. */
+  inputTextAliases?: string[];
+  /** Comparison-only input after soft-newline residue is stripped. The driver
+   * shares this object with the matching final so an ambiguous turn can be
+   * ignored as a unit, including during buffered replay. */
+  softNewlineInput?: { candidate: string };
+  /** Managed Cursor correlation. A terminal carries the same user record's
+   * marker and byte position. It identifies the reply route, not exact input. */
+  cursorInputMarker?: { value: string; userUuid: string; jsonlPath: string; userOffset: number };
   /** For kind 'cot': the thinking / tool-call entries parsed from this line. */
   cotEntries?: CodexCotEntry[];
+  /** For kind 'async_question': a non-blocking question the model asked. The
+   *  TUI has no JSON-RPC channel for it; it never starts or closes a turn. */
+  asyncQuestion?: CodexAsyncQuestionRecord;
+  /** For kind 'cot' (Codex): the text of an assistant message written inside
+   *  the turn — commentary, or the final answer just before `task_complete`.
+   *  Never a turn boundary and never part of the thinking timeline; it lets
+   *  the worker see what the model said right after a same-turn steer. */
+  assistantMessage?: string;
+  /** For kind 'cot' (Codex): the model called a tool here, but the call's
+   *  thinking-timeline entry is deferred (a wrapped shell call surfaces when
+   *  its command completes, or at the turn's end). Marks the moment only. */
+  toolCallBoundary?: true;
+  /** For kind 'cot' (Codex): a command's completion record. Its 'tool_call'
+   *  entry feeds the thinking timeline, but the record is written when the
+   *  command finished — possibly after later model output, or for an earlier
+   *  turn — so it is not where the model called a tool. */
+  toolCompletion?: true;
   /** Optional durable-delivery terminal outcome carried by bridges with an
    *  explicit completion record (for example Grok `turn_completed`). Codex
    *  final-answer records omit it and retain the historical completed
@@ -404,6 +574,7 @@ export function codexCotEntriesFromResponseItem(p: any): CodexCotEntry[] {
 export const CODEX_RATE_LIMIT_ERROR_CODE = 'codex_rate_limited';
 export const CODEX_AUTH_ERROR_CODE = 'codex_auth_failed';
 export const CODEX_INVALID_REQUEST_ERROR_CODE = 'codex_invalid_request';
+export const CODEX_MODEL_UNAVAILABLE_ERROR_CODE = 'codex_model_unavailable';
 export const CODEX_CONNECTION_ERROR_CODE = 'codex_connection_failed';
 /** Model gateway / upstream service failure (5xx, gRPC stream cancel, …):
  *  the request reached the model service but the SERVER side failed. Distinct
@@ -413,6 +584,12 @@ export const CODEX_CONNECTION_ERROR_CODE = 'codex_connection_failed';
 export const CODEX_UPSTREAM_ERROR_CODE = 'codex_upstream_error';
 /** Explicit model capacity refusal; generic 5xx/stream errors stay upstream. */
 export const CODEX_CAPACITY_ERROR_CODE = 'codex_capacity_exceeded';
+/** Request BODY exceeded the model gateway's byte limit (HTTP 413). Distinct
+ *  from `codex_connection_failed`: the host was reachable and answered, so
+ *  telling the user to check the network sends them chasing the wrong thing.
+ *  The cause is almost always conversation bloat — many base64 images in tool
+ *  output plus a long transcript — because the limit is on BYTES, not tokens. */
+export const CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE = 'codex_payload_too_large';
 export const CODEX_OUTPUT_LIMIT_ERROR_CODE = 'codex_output_limit_exceeded';
 export const CODEX_TASK_FAILED_ERROR_CODE = 'codex_task_failed';
 export const CODEX_OUTPUT_LIMIT_ERROR_MESSAGE = 'model output limit exceeded: max_output_tokens';
@@ -605,6 +782,15 @@ export function codexTaskFailureCode(error: unknown): string {
   if (/\b401\b|\b403\b|unauthorized|forbidden|authentication|invalid[_ -]?(?:api[_ -]?)?key/.test(normalized)) {
     return CODEX_AUTH_ERROR_CODE;
   }
+  // Request body over the gateway's byte cap. Checked before the generic
+  // invalid-request branch so a 413 is never reported as a malformed request,
+  // and before the connection branch (whose "please check the network" advice
+  // is actively misleading here — the service answered, it just refused the
+  // size). Matches both the status code and the openresty/nginx body text,
+  // because some gateways only put it in the HTML title.
+  if (/\b413\b|payload too large|request entity too large|body too large|entity too large/.test(normalized)) {
+    return CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE;
+  }
   if (/invalid_request|invalid request|validation|empty_string|\b400\b|\b-4003\b/.test(normalized)) {
     return CODEX_INVALID_REQUEST_ERROR_CODE;
   }
@@ -632,6 +818,16 @@ export function codexTaskFailureCode(error: unknown): string {
  *  so TRAE / pi keep their taxonomy (TraeX continuation would otherwise start
  *  retrying an exhausted quota as a transient rate limit). */
 export function codexRolloutFailureCode(error: unknown): string {
+  // Only an exact, structured provider code is evidence of model rejection.
+  // Do not classify a transient 503, an arbitrary message, or a tool's output
+  // as a withdrawn model. Keep the shared TraeX classifier unchanged.
+  const leaf = codexFailureLeaf(error);
+  if (leaf && typeof leaf === 'object') {
+    const code = (leaf as Record<string, unknown>).code;
+    if (typeof code === 'string' && /^(model_not_found|model_not_available|model_unavailable)$/.test(code)) {
+      return CODEX_MODEL_UNAVAILABLE_ERROR_CODE;
+    }
+  }
   if (isCodexUsageLimitError(error)) return CODEX_RATE_LIMIT_ERROR_CODE;
   if (isCodexCapacityError(error)) return CODEX_CAPACITY_ERROR_CODE;
   return codexTaskFailureCode(error);
@@ -889,6 +1085,9 @@ export function splitCodexEventsByCutoff(
 }
 
 export interface CodexDrainResult {
+  latestGoal?: NativeGoalState | null;
+  /** Native settings selection ACK, observed without waiting for turn_context. */
+  latestReasoningSelection?: import('./native-reasoning-observation.js').AppliedReasoningSelection;
   events: CodexBridgeEvent[];
   /** Byte offset of the last fully-parsed line + its trailing \n. The next
    *  drain should pass this back as fromOffset. */
@@ -930,6 +1129,7 @@ export interface CodexDrainState {
   nextOffset: number;
   turnStartOffset: number;
   activeNativeTurnId?: string;
+  activeTurnRuntime?: RolloutRuntimeSnapshot & { turnId: string };
   sourceSessionId?: string;
   sourcePath?: string;
 }
@@ -983,9 +1183,11 @@ const SESSION_META_HEADER_MAX_BYTES = 1024 * 1024;
  *  - unverified: no complete first line could be read (missing, being
  *    written, larger than the cap, symlink refusal, IO/parse error). Callers
  *    that need positive identification must treat unverified as untrusted. */
-type RolloutHeaderCheck = { verified: true; sid: string | null } | { verified: false };
+type RolloutHeaderCheck =
+  | { verified: true; sid: string | null; internal: boolean }
+  | { verified: false };
 
-function rolloutHeaderCheck(path: string, noFollow = false): RolloutHeaderCheck {
+export function rolloutHeaderCheck(path: string, noFollow = false): RolloutHeaderCheck {
   let fd: number | undefined;
   try {
     fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | (noFollow ? constants.O_NOFOLLOW : 0));
@@ -1013,11 +1215,16 @@ function rolloutHeaderCheck(path: string, noFollow = false): RolloutHeaderCheck 
     if (!complete) return { verified: false };
     let row: any;
     try { row = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { return { verified: false }; }
+    const isMeta = row?.type === 'session_meta'
+      && !!row.payload
+      && typeof row.payload === 'object'
+      && !Array.isArray(row.payload);
     return {
       verified: true,
-      sid: row?.type === 'session_meta' && typeof row.payload?.id === 'string'
+      sid: isMeta && typeof row.payload.id === 'string'
         ? row.payload.id
         : null,
+      internal: isMeta && isInternalCodexSessionMeta(row.payload),
     };
   } catch { return { verified: false }; }
   finally { if (fd !== undefined) closeSync(fd); }
@@ -1241,15 +1448,26 @@ function joinTextBlocks(content: unknown, kind: 'input_text' | 'output_text'): s
   return parts.join('');
 }
 
-/** Codex persists automatic context refreshes as role=user, including mid-turn
- * date/subagent updates. They must not look like local input to an adopt queue.
+/** Content kinds Codex writes as role=user on its own: environment refreshes
+ *  and the AGENTS.md instructions it injects at the start of a conversation
+ *  (fresh, or after /clear and /new). */
+const CODEX_HARNESS_USER_CONTENT_KINDS: ReadonlySet<string> = new Set([
+  'environments.environment_context',
+  'agents_md.instructions',
+]);
+
+/** Codex persists automatic context as role=user: date/subagent environment
+ * updates (also mid-turn) and the AGENTS.md block that opens a conversation.
+ * They must not look like input: an adopt queue would synthesise a local turn
+ * from them, and the AGENTS.md text contains common words ("继续", "test"), so
+ * its fingerprint check could start a short pending Lark message early.
  * Explicit content kinds win over text so a user can quote an environment block.
  * Older rollouts lack kinds; recognize only a complete standalone wrapper there. */
 function isCodexEnvironmentUpdate(metadata: unknown, text: string): boolean {
   if (metadata && typeof metadata === 'object' && 'content_item_kinds' in metadata) {
     const kinds: unknown = metadata.content_item_kinds;
     return Array.isArray(kinds) && kinds.length > 0
-      && kinds.every((kind: unknown) => kind === 'environments.environment_context');
+      && kinds.every((kind: unknown) => typeof kind === 'string' && CODEX_HARNESS_USER_CONTENT_KINDS.has(kind));
   }
   const trimmed = text.trim();
   const opening = '<environment_context>';
@@ -1666,7 +1884,7 @@ function terminalExecFallbacks(
     ]);
     return [{
       uuid: `${path}:${call.outputOffset}`, rawId: call.outputRawId, timestampMs: call.outputTimestampMs ?? Date.now(),
-      kind: 'cot' as const, text: '', cotEntries,
+      kind: 'cot' as const, text: '', cotEntries, toolCompletion: true as const,
     }];
   });
 }
@@ -1697,7 +1915,9 @@ export function drainCodexRollout(
 
   const events: CodexBridgeEvent[] = [];
   const spawnedSubagents: CodexSpawnedSubagent[] = [];
+  let latestGoal: NativeGoalState | null | undefined;
   let latestThreadSettings: CodexThreadSettings | undefined;
+  let latestReasoningSelection: AppliedReasoningSelection | undefined;
   let latestModel: string | undefined;
   let latestReasoningEffort: string | undefined;
   // Remember both deferred and ordinary calls seen in this drain. A plain
@@ -1718,6 +1938,7 @@ export function drainCodexRollout(
   };
   const turnExecEntries: TerminalExecEntry[] = [];
   let activeNativeTurnId = reusableState?.activeNativeTurnId;
+  let activeTurnRuntime = reusableState?.activeTurnRuntime;
   let nativeContextKnown = start === 0 || reusableState?.activeNativeTurnId !== undefined;
   let sourceSessionId = reusableState?.sourceSessionId;
   // Walk lines with their byte offsets so synthetic uuids are stable across
@@ -1728,6 +1949,7 @@ export function drainCodexRollout(
     const settings = codexThreadSettingsFromEvent(obj);
     if (settings) {
       latestThreadSettings = settings;
+      latestReasoningSelection = appliedReasoningSelectionFromRecord(obj) ?? latestReasoningSelection;
       continue;
     }
     // turn_context carries the executor model/effort on every turn (latest-wins,
@@ -1737,11 +1959,18 @@ export function drainCodexRollout(
     if (runtime) {
       if (runtime.model) latestModel = runtime.model;
       if (runtime.reasoningEffort) latestReasoningEffort = runtime.reasoningEffort;
+      const turnId = obj.payload.turn_id;
+      if (typeof turnId === 'string' && turnId) {
+        activeTurnRuntime = { ...runtime, turnId };
+        resolveTurnStartOffset();
+      }
       continue;
     }
     const p = obj?.payload;
     if (!p || typeof p !== 'object') continue;
     if (obj.type === 'session_meta' && typeof p.id === 'string' && p.id) sourceSessionId = p.id;
+    const goal = nativeGoalFromEvent(obj, sourceSessionId);
+    if (goal !== undefined) latestGoal = goal;
     const ts = typeof obj.timestamp === 'string' ? Date.parse(obj.timestamp) : NaN;
     const timestampMs = Number.isFinite(ts) ? ts : Date.now();
     const lineId = codexRolloutLineId(line);
@@ -1810,13 +2039,26 @@ export function drainCodexRollout(
     // collecting turn for the native CoT message; they never start or close
     // a turn (the boundaries above/below stay authoritative).
     if (obj.type === 'response_item') {
+      // Assistant messages: the final answer is still taken from task_complete
+      // (see below); this only exposes what the model said mid-turn.
+      if (p.type === 'message' && p.role === 'assistant') {
+        const message = joinTextBlocks(p.content, 'output_text');
+        if (message.trim()) {
+          events.push({ uuid: `${path}:${lineStart}`, rawId: lineId, timestampMs, kind: 'cot', text: '', cotEntries: [], assistantMessage: message });
+        }
+        continue;
+      }
       if (p.type === 'custom_tool_call' && typeof p.call_id === 'string' && p.call_id) {
         const deferred = p.name === 'exec' && hasWrappedExecCommand(typeof p.input === 'string' ? p.input : '');
         toolCallDeferralById.set(p.call_id, deferred);
-        if (deferred) continue;
+        if (deferred) {
+          events.push({ uuid: `${path}:${lineStart}`, rawId: lineId, timestampMs, kind: 'cot', text: '', cotEntries: [], toolCallBoundary: true });
+          continue;
+        }
       }
       if (p.type === 'function_call' && p.name === 'exec_command' && typeof p.call_id === 'string' && p.call_id) {
         toolCallDeferralById.set(p.call_id, true);
+        events.push({ uuid: `${path}:${lineStart}`, rawId: lineId, timestampMs, kind: 'cot', text: '', cotEntries: [], toolCallBoundary: true });
         continue;
       }
       if ((p.type === 'custom_tool_call_output' || p.type === 'function_call_output')
@@ -1828,6 +2070,16 @@ export function drainCodexRollout(
       const cotEntries = codexCotEntriesFromResponseItem(p);
       if (cotEntries.length > 0) {
         events.push({ uuid: `${path}:${lineStart}`, rawId: lineId, timestampMs, kind: 'cot', text: '', cotEntries });
+        continue;
+      }
+    }
+    // A non-blocking question is a completed async AgentMessage. It is not a
+    // turn boundary and not cosmetic CoT: surface it as its own event so the
+    // worker can card it without touching the queue's turn attribution.
+    if (obj.type === 'event_msg' && p.type === 'item_completed') {
+      const asyncQuestion = codexAsyncQuestionRecord(p);
+      if (asyncQuestion) {
+        events.push({ uuid: `${path}:${lineStart}`, rawId: lineId, timestampMs, kind: 'async_question', text: '', asyncQuestion });
         continue;
       }
     }
@@ -1846,7 +2098,7 @@ export function drainCodexRollout(
         .join('\n');
       const output = formatted || aggregated || streams;
       cotEntries.push({ kind: 'tool_result', id, result: truncateForCot(output, COT_TOOL_RESULT_MAX_CHARS) });
-      events.push({ uuid: `${path}:${lineStart}`, rawId: lineId, timestampMs, kind: 'cot', text: '', cotEntries });
+      events.push({ uuid: `${path}:${lineStart}`, rawId: lineId, timestampMs, kind: 'cot', text: '', cotEntries, toolCompletion: true });
       continue;
     }
     // A terminal without native identity cannot safely settle a queued turn.
@@ -1856,6 +2108,7 @@ export function drainCodexRollout(
       && (p.type === 'task_complete' || p.type === 'turn_aborted')
       && (typeof p.turn_id !== 'string' || p.turn_id.length === 0)) {
       activeNativeTurnId = undefined;
+      activeTurnRuntime = undefined;
       nativeContextKnown = true;
       turnStartOffset = lineEnd;
       turnFullyCovered = true;
@@ -1878,6 +2131,7 @@ export function drainCodexRollout(
       && typeof p.turn_id === 'string'
       && p.turn_id.length > 0) {
       const failed = p.error !== null && p.error !== undefined;
+      const replyRuntime = activeTurnRuntime?.turnId === p.turn_id ? activeTurnRuntime : undefined;
       const failureLimitKind = failed ? codexRolloutLimitKind(p.error) : undefined;
       const terminalTurnStart = turnFullyCovered
         ? (turnStartOffset ?? start)
@@ -1894,6 +2148,8 @@ export function drainCodexRollout(
         timestampMs,
         kind: 'assistant_final',
         text: typeof p.last_agent_message === 'string' ? p.last_agent_message : '',
+        ...(replyRuntime?.model ? { replyModel: replyRuntime.model } : {}),
+        ...(replyRuntime?.reasoningEffort ? { replyReasoningEffort: replyRuntime.reasoningEffort } : {}),
         ...(failed ? {
           terminalStatus: 'failed' as const,
           terminalErrorCode: codexRolloutFailureCode(p.error),
@@ -1904,6 +2160,7 @@ export function drainCodexRollout(
         ...(sourceSessionId ? { sourceSessionId } : {}),
       });
       activeNativeTurnId = undefined;
+      activeTurnRuntime = undefined;
       nativeContextKnown = true;
       turnStartOffset = lineEnd;
       turnFullyCovered = true;
@@ -1939,6 +2196,7 @@ export function drainCodexRollout(
         ...(sourceSessionId ? { sourceSessionId } : {}),
       });
       activeNativeTurnId = undefined;
+      activeTurnRuntime = undefined;
       nativeContextKnown = true;
       turnStartOffset = lineEnd;
       turnFullyCovered = true;
@@ -1956,14 +2214,17 @@ export function drainCodexRollout(
     newOffset,
     pendingTail,
     latestThreadSettings,
+    ...(latestReasoningSelection ? { latestReasoningSelection } : {}),
     latestModel,
     latestReasoningEffort,
+    ...(latestGoal !== undefined ? { latestGoal } : {}),
     ...(spawnedSubagents.length > 0 ? { spawnedSubagents } : {}),
     ...(turnStartOffset !== undefined ? {
       state: { nextOffset: newOffset, turnStartOffset,
         ...(activeNativeTurnId ? { activeNativeTurnId } : {}),
+        ...(activeTurnRuntime ? { activeTurnRuntime } : {}),
         ...(sourceSessionId ? { sourceSessionId } : {}),
-        ...(activeNativeTurnId || sourceSessionId ? { sourcePath: path } : {}),
+        ...(activeNativeTurnId || activeTurnRuntime || sourceSessionId ? { sourcePath: path } : {}),
       },
     } : {}),
   };
@@ -2080,4 +2341,81 @@ export function readLatestRolloutRuntime(path: string, scanMaxBytes: number): Ro
 
 export function readLatestCodexRuntime(path: string): RolloutRuntimeSnapshot {
   return readLatestRolloutRuntime(path, CODEX_RUNTIME_SCAN_MAX_BYTES);
+}
+
+/** Bounded tail read shared by the async-question recovery helpers. The
+ *  records they need are written by the active turn, so a multi-megabyte
+ *  rollout does not need a full scan. */
+function readRolloutTail(path: string, maxBytes: number): string | undefined {
+  if (!path) return undefined;
+  try {
+    const end = statSync(path).size;
+    const start = Math.max(0, end - Math.max(0, maxBytes));
+    if (end <= start) return undefined;
+    const fd = openSync(path, 'r');
+    try {
+      const buffer = Buffer.allocUnsafe(end - start);
+      const read = readSync(fd, buffer, 0, buffer.length, start);
+      return buffer.subarray(0, read).toString('utf8');
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether this rollout already carries the native reply envelope for the
+ *  question. The reply is an ordinary user message written after the
+ *  question, so a tail scan is sufficient. */
+export function codexRolloutHasAsyncQuestionReply(
+  path: string, itemId: string, maxBytes = 4 * 1024 * 1024,
+): boolean {
+  if (!itemId) return false;
+  const text = readRolloutTail(path, maxBytes);
+  return !!text && text.includes('send_user_message_question_reply') && text.includes(itemId);
+}
+
+/** The latest async question in the rollout tail that has no reply envelope
+ *  after it. A worker restart baselines the incremental drain at the end and
+ *  never replays the question, so recovery asks this once. */
+export function findPendingCodexAsyncQuestion(
+  path: string, maxBytes = 8 * 1024 * 1024,
+): CodexAsyncQuestionRecord | undefined {
+  const text = readRolloutTail(path, maxBytes);
+  if (!text) return undefined;
+  let pending: CodexAsyncQuestionRecord | undefined;
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    let parsed: any;
+    try { parsed = JSON.parse(line); } catch { continue; }
+    if (parsed?.type === 'event_msg' && parsed.payload?.type === 'item_completed') {
+      const question = codexAsyncQuestionRecord(parsed.payload);
+      if (question) { pending = question; continue; }
+    }
+    if (pending && line.includes('send_user_message_question_reply') && line.includes(pending.itemId)) {
+      pending = undefined;
+    }
+  }
+  return pending;
+}
+
+/** First occurrence of each async question in this drain, restricted to the
+ *  session's own native thread. The caller owns `seen`, so a re-drained range
+ *  cannot card the same item twice. */
+export function selectNewCodexAsyncQuestions(
+  events: ReadonlyArray<CodexBridgeEvent>,
+  ownedThread: string | undefined,
+  seen: Set<string>,
+): CodexAsyncQuestionRecord[] {
+  const selected: CodexAsyncQuestionRecord[] = [];
+  for (const event of events) {
+    if (event.kind !== 'async_question' || !event.asyncQuestion) continue;
+    const question = event.asyncQuestion;
+    if (seen.has(question.itemId)) continue;
+    if (ownedThread && question.threadId && question.threadId !== ownedThread) continue;
+    seen.add(question.itemId);
+    selected.push(question);
+  }
+  return selected;
 }

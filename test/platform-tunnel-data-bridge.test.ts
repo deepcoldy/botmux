@@ -1,7 +1,7 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { WebSocketServer, WebSocket, type RawData } from 'ws';
 import { connect, createServer, type Server as NetServer, type Socket } from 'node:net';
-import { spawnSyncTsEvalWithRepoImports, isBunRuntime } from './helpers/ts-runner.js';
+import { spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
 import { bridgeDataChannel } from '../src/platform/tunnel-client.js';
 
 /**
@@ -355,9 +355,9 @@ describe('platform tunnel data bridge — flow control and shutdown', () => {
     expect(maxAhead).toBeLessThan(TOTAL / 3);
   }, 30_000);
 
-  // Node-only for the same reason as the case below: bun 1.4.3's `ws` server
-  // ignores `autoPong: false` and still answers with the original payload.
-  it.runIf(!isBunRuntime())('does not count a pong that carries no offset as a confirmation', async () => {
+  // Needs a ws server that honours `autoPong: false`: npm ws, or bun >= 1.4.4
+  // (bun 1.4.3's server still answered with the original payload).
+  it('does not count a pong that carries no offset as a confirmation', async () => {
     // A hop that answers pings itself without echoing the payload must not open
     // the gate: such a pong proves nothing about what the platform has read.
     const TOTAL = 24 * 1024 * 1024;
@@ -401,11 +401,10 @@ describe('platform tunnel data bridge — flow control and shutdown', () => {
     expect(received).toBeLessThan(TOTAL / 3);
   }, 30_000);
 
-  // The platform stand-in pauses the raw upgrade socket. That pause holds under
-  // Node; Bun's `ws` server ignores it (documented above), so this case is the
-  // Node-only half of the backpressure guard. The production bridge still runs
-  // under bun on the other tests in this file.
-  it.runIf(!isBunRuntime())('stops reading the dashboard when the platform stops consuming', async () => {
+  // The platform stand-in pauses its server-side socket. npm ws and bun >= 1.4.4
+  // honour that pause; bun 1.4.3's server ignored both it and a raw
+  // `req.socket.pause()`.
+  it('stops reading the dashboard when the platform stops consuming', async () => {
     // THE BACKPRESSURE GUARD. `bufferedAmount` is permanently 0 on Bun and
     // `ws.pause()` is a no-op there, so the bridge must gate on something that
     // reflects real delivery. Without a working gate the bridge drains the local
@@ -430,14 +429,12 @@ describe('platform tunnel data bridge — flow control and shutdown', () => {
     await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
     const tcpPort = (srv.address() as { port: number }).port;
 
-    // Platform stand-in that NEVER reads: accept the upgrade, then pause the raw
-    // socket so nothing is consumed. Note this holds under Node (the runtime this
-    // suite runs on) — Bun's ws server ignores the pause, which is why production
-    // parity is argued from the client side, not from here.
+    // Platform stand-in that NEVER reads: accept the upgrade, then pause the
+    // socket so nothing is consumed.
     const wss = new WebSocketServer({ port: 0, perMessageDeflate: false });
     servers.push(wss);
     await new Promise<void>((r) => wss.on('listening', () => r()));
-    wss.on('connection', (sock, req) => { sockets.push(sock); req.socket.pause(); });
+    wss.on('connection', (sock) => { sockets.push(sock); sock.pause(); });
     const platformPort = (wss.address() as { port: number }).port;
 
     // The bridge under test: production function, platform side stalled.
@@ -585,4 +582,77 @@ describe('platform tunnel data bridge — graceful shutdown shape', () => {
     const total = 24 * 1024 * 1024;
     expect(stdout, `child stderr:\n${String(r.stderr ?? '')}`).toContain(`DELIVERED:${total}/${total} closed=true`);
   }, 90_000);
+});
+
+describe('platform tunnel data bridge — JSON text base64 encoding', () => {
+  it('transfers arbitrary binary payloads strictly over JSON text frames with application-level p/a drain ack', async () => {
+    const { isPlatformTunnelTextFramesPeer } = await import('../src/platform/tunnel-peers.js');
+    const size = 140 * 1024 + 19;
+    const payload = Buffer.alloc(size);
+    for (let i = 0; i < size; i++) payload[i] = (i * 31 + 7) & 0xff;
+
+    let peerFlagSeen = false;
+    let dashConnectedResolve!: () => void;
+    const dashConnected = new Promise<void>((r) => { dashConnectedResolve = r; });
+    const dash = createServer((s) => {
+      dashConnectedResolve();
+      s.on('error', () => { /* teardown */ });
+      const reqChunks: Buffer[] = [];
+      s.on('data', (chunk) => {
+        peerFlagSeen = isPlatformTunnelTextFramesPeer(s);
+        reqChunks.push(chunk);
+        if (Buffer.concat(reqChunks).includes('PING_REQ')) {
+          s.end(payload);
+        }
+      });
+    });
+    servers.push(dash);
+    await new Promise<void>((r) => dash.listen(0, '127.0.0.1', () => r()));
+
+    let sawBinaryFrame = false;
+    let sawProbe = false;
+    let dataFrames = 0;
+    const receivedChunks: Buffer[] = [];
+    let closedResolve!: () => void;
+    const closed = new Promise<void>((r) => { closedResolve = r; });
+
+    // autoPong: false proves drain uses JSON {"p":N} -> {"a":N}, never RFC 6455 ping/pong.
+    const platform = new WebSocketServer({ port: 0, perMessageDeflate: false, autoPong: false });
+    servers.push(platform);
+    await new Promise<void>((r) => platform.on('listening', () => r()));
+    platform.on('connection', (s) => {
+      sockets.push(s);
+      s.on('message', (raw: RawData, isBinary: boolean) => {
+        if (isBinary) sawBinaryFrame = true;
+        const msg = JSON.parse(toBuffer(raw).toString('utf8')) as { d?: string; p?: number };
+        if (typeof msg.d === 'string') {
+          const decoded = Buffer.from(msg.d, 'base64');
+          expect(decoded.length).toBeLessThanOrEqual(48 * 1024);
+          receivedChunks.push(decoded);
+          dataFrames++;
+        }
+        if (typeof msg.p === 'number') {
+          sawProbe = true;
+          s.send(JSON.stringify({ a: msg.p }), { binary: false });
+        }
+      });
+      s.on('close', () => closedResolve());
+      void dashConnected.then(() => {
+        s.send(JSON.stringify({ d: Buffer.from('PING_REQ').toString('base64') }), { binary: false });
+      });
+    });
+
+    const winner = clientTo((platform.address() as { port: number }).port);
+    await new Promise<void>((r, rej) => { winner.once('open', () => r()); winner.once('error', rej); });
+    bridgeDataChannel(winner, (dash.address() as { port: number }).port, { encoding: 'base64' });
+
+    await closed;
+    const got = Buffer.concat(receivedChunks);
+    expect(sawBinaryFrame).toBe(false);
+    expect(sawProbe).toBe(true);
+    expect(dataFrames).toBeGreaterThanOrEqual(3);
+    expect(peerFlagSeen).toBe(true);
+    expect(got.length).toBe(size);
+    expect(got.equals(payload)).toBe(true);
+  }, 20_000);
 });

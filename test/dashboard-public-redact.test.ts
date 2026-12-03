@@ -237,6 +237,15 @@ describe('redactSchedulesForPublic', () => {
     expect(input[0].preconditionScript).toBe('cat /host/private && echo 1');
   });
 
+  it('drops the until-done completion note but keeps the follow-up state, without mutating the input', () => {
+    const untilDone = { status: 'done', attempts: 2, doneAt: '2026-11-14T08:00:00Z', doneNote: '客户工单已关闭' };
+    const input = [{ id: 'sch2', name: '跟进', untilDone, notify: ['expired'], runStats: { consecutiveFailures: 0 } }];
+    const [row] = redactSchedulesForPublic(input) as any[];
+    expect(row.untilDone).toEqual({ status: 'done', attempts: 2, doneAt: '2026-11-14T08:00:00Z' });
+    expect(row).toMatchObject({ notify: ['expired'], runStats: { consecutiveFailures: 0 } });
+    expect(input[0].untilDone.doneNote).toBe('客户工单已关闭');
+  });
+
   it('tolerates malformed shapes without throwing', () => {
     expect(redactSchedulesForPublic([])).toEqual([]);
     expect(redactSchedulesForPublic([null] as unknown[])).toEqual([null]);
@@ -356,6 +365,17 @@ describe('session presentation redaction', () => {
     expect(out[0]).not.toHaveProperty('previewBotAt');
     expect(out[0]).not.toHaveProperty('previewBotState');
     expect(session.gitBranch).toBe('issue/CUSTOMER-123');
+  });
+
+  it('keeps the turn result for anonymous viewers but drops the reply first line', () => {
+    const lastTurn = { turnId: 't1', outcome: 'delivered', at: 300, summary: 'private reply' };
+    const rows = redactSessionsForPublic([{ ...session, lastTurn }]) as any[];
+    expect(rows[0].lastTurn).toEqual({ turnId: 't1', outcome: 'delivered', at: 300 });
+    const updated = redactSessionEventForPublic('session.update', { sessionId: 's1', patch: { lastTurn } }) as any;
+    expect(updated.patch.lastTurn).toEqual({ turnId: 't1', outcome: 'delivered', at: 300 });
+    expect(lastTurn.summary).toBe('private reply');
+    const workbench = projectSessionsForAudience([{ ...session, lastTurn }], 'workbench') as any[];
+    expect(workbench[0].lastTurn).toEqual(lastTurn);
   });
 
   it('applies the same policy to spawned and update SSE bodies', () => {
@@ -649,7 +669,8 @@ describe('redactSettingsForPublic', () => {
   });
 
   it('hides bot scheduling grants (chats and controller identity) from tokenless settings', () => {
-    const settings = { publicReadOnly: true, scheduleBotGrants: { createEnabled: true, selfManageEnabled: false,
+    const settings = { publicReadOnly: true, scheduleBotGrants: { createEnabled: true,
+      selfManageEnabled: false, childOneShotEnabled: true,
       grants: [{ id: 'team', sourceAppId: 'cli_a', targetAppIds: ['cli_b'], chatIds: ['oc_secret'],
         controllerUnionId: 'on_controller' }], botOptions: [] } };
     const out = redactSettingsForPublic(settings) as any;
@@ -700,6 +721,21 @@ describe('redactSettingsForPublic', () => {
     expect(settings.codexNotifier.lastError).not.toBeNull();
   });
 
+  it('hides task-routing policy and matcher configuration from tokenless settings', () => {
+    const settings = {
+      publicReadOnly: true,
+      taskRouting: {
+        enabled: true,
+        policy: 'private routing policy',
+        matcher: { mode: 'bot', botAppId: 'cli_private_judge' },
+      },
+    };
+    const out = redactSettingsForPublic(settings) as any;
+    expect(out).toEqual({ publicReadOnly: true });
+    expect(JSON.stringify(out)).not.toMatch(/private routing policy|cli_private_judge/);
+    expect(settings.taskRouting.policy).toBe('private routing policy');
+  });
+
   it('tolerates missing or malformed settings shapes', () => {
     expect(redactSettingsForPublic(null)).toBeNull();
     expect(redactSettingsForPublic({ publicReadOnly: true })).toEqual({ publicReadOnly: true });
@@ -747,5 +783,42 @@ describe('redactSettingsForPublic', () => {
       hostOverloadAlert: { enabled: true, targetBotAppId: 'cli_notify' },
     }) as any;
     expect(out).toEqual({ publicReadOnly: false });
+  });
+
+  it('projects only boolean/count queued-activation metadata without leaking tokens or buffered prompts', async () => {
+    const { queuedActivationRowFields } = await import('../src/core/dashboard-rows.js');
+    const rowFields = queuedActivationRowFields({
+      queuedActivationPending: true,
+      queuedActivationTail: [{
+        id: 't1',
+        order: 1,
+        userPrompt: 'SECRET_USER_PROMPT_PAYLOAD',
+        cliInput: { content: 'SECRET_CLI_INPUT_PAYLOAD' },
+        turnId: 'om_secret_turn',
+      }],
+    });
+    expect(rowFields).toEqual({ queuedActivationPending: true, queuedActivationTailCount: 1 });
+    const redacted = redactSessionsForPublic([{
+      sessionId: 's-act',
+      status: 'idle',
+      queued: false,
+      ...rowFields,
+    }]) as any[];
+    expect(redacted[0]).toMatchObject({
+      sessionId: 's-act',
+      queuedActivationPending: true,
+      queuedActivationTailCount: 1,
+    });
+    expect(JSON.stringify(redacted)).not.toContain('SECRET_USER_PROMPT_PAYLOAD');
+    expect(JSON.stringify(redacted)).not.toContain('SECRET_CLI_INPUT_PAYLOAD');
+
+    const clearedPatch = redactSessionEventForPublic('session.update', {
+      sessionId: 's-act',
+      patch: { queuedActivationPending: null, queuedActivationTailCount: null },
+    }) as any;
+    expect(clearedPatch.patch).toEqual({
+      queuedActivationPending: null,
+      queuedActivationTailCount: null,
+    });
   });
 });

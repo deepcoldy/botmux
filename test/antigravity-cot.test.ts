@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync, appendFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, appendFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { delay } from '../src/utils/timing.js';
@@ -12,9 +12,62 @@ import {
 } from '../src/services/antigravity-cot.js';
 import { isAntigravityTranscriptBusy } from '../src/adapters/cli/antigravity.js';
 import * as jsonlCursor from '../src/services/jsonl-cursor.js';
+import { publicReplyCardTools } from '../src/im/lark/turn-reply-card.js';
 import { jsonl, writeAntigravityTwoLogs } from './helpers/antigravity-two-logs.js';
 
 describe('antigravity-cot', () => {
+  // Same-text numeric and string ids must remain distinct whether they share a
+  // record or arrive in separate ones.
+  it.each([
+    {
+      layout: 'in the same record',
+      records: [[{ id: 42, name: 'run_command', args: {} }, { id: '42', name: 'read_file', args: {} }]],
+    },
+    {
+      layout: 'across records in one turn',
+      records: [[{ id: 42, name: 'run_command', args: {} }], [{ id: '42', name: 'read_file', args: {} }]],
+    },
+  ])('keeps numeric and same-text string ids distinct $layout', ({ records }) => {
+    const pending: { id: string; name: string }[] = [];
+    const entries = records.flatMap(toolCalls => extractAntigravityCotEntriesFromRecord({
+      step_index: 9, source: 'MODEL', type: 'PLANNER_RESPONSE', tool_calls: toolCalls,
+    }, pending));
+    const callIds = entries.map(e => (e as { id: string }).id);
+    expect(new Set(callIds).size).toBe(2);
+    expect(pending.map(p => p.id)).toEqual(callIds);
+
+    for (const content of ['result-A', 'result-B']) {
+      entries.push(...extractAntigravityCotEntriesFromRecord({
+        step_index: 10, source: 'MODEL', type: 'GENERIC', content,
+      }, pending));
+    }
+    expect(publicReplyCardTools(entries, true)).toEqual([
+      { id: callIds[0], name: 'run_command', subject: '', completed: true, result: 'result-A' },
+      { id: callIds[1], name: 'read_file', subject: '', completed: true, result: 'result-B' },
+    ]);
+  });
+
+  it('allocates unique fallback ids across records even after the pending queue empties', () => {
+    const pending: { id: string; name: string }[] = [];
+    const call = (rawId?: unknown) => extractAntigravityCotEntriesFromRecord({
+      step_index: 9, source: 'MODEL', type: 'PLANNER_RESPONSE',
+      tool_calls: [{ id: rawId, name: 'run_command', args: {} }],
+    }, pending);
+    const result = () => extractAntigravityCotEntriesFromRecord({
+      step_index: 10, source: 'MODEL', type: 'GENERIC', content: 'ok',
+    }, pending);
+
+    const firstId = (call()[0] as { id: string }).id;
+    // The first non-conflicting fallback keeps its pre-fix form for upgrades.
+    expect(firstId).toBe('call_9_0');
+    result();
+    // Pending emptiness does not end a native turn: a repeated step/index still
+    // must not reuse the id already present on the reply card.
+    const secondId = (call({ value: 'not an id' })[0] as { id: string }).id;
+    expect(secondId).not.toBe(firstId);
+    result();
+  });
+
   let tmpDir: string;
 
   beforeEach(() => {
@@ -141,6 +194,80 @@ describe('antigravity-cot', () => {
     expect(received).toEqual([{ kind: 'tool_result', id: 'call_pending', result: 'result after restore' }]);
   });
 
+  it('keeps non-conflicting legacy ids pairable when a running turn is restored after upgrade', async () => {
+    vi.useFakeTimers();
+    const transcriptPath = join(tmpDir, 'resume-upgrade-ids.jsonl');
+    writeFileSync(transcriptPath, jsonl([
+      { type: 'USER_INPUT', content: 'current turn' },
+      { step_index: 7, type: 'PLANNER_RESPONSE', tool_calls: [{ id: 'legacy-string', name: 'string_tool', args: {} }] },
+      { step_index: 7, type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'fallback_tool', args: {} }] },
+      { step_index: 7, type: 'PLANNER_RESPONSE', tool_calls: [{ id: 42, name: 'numeric_tool', args: {} }] },
+    ]));
+    // These are the call ids emitted by the pre-fix PR code. An in-place upgrade
+    // must not orphan their already-published cards when only results remain.
+    const preUpgradeCalls: AntigravityCotEntry[] = [
+      { kind: 'tool_call', id: 'legacy-string', name: 'string_tool', args: '{}' },
+      { kind: 'tool_call', id: 'call_7_0', name: 'fallback_tool', args: '{}' },
+      { kind: 'tool_call', id: '42', name: 'numeric_tool', args: '{}' },
+    ];
+    const restored: AntigravityCotEntry[] = [];
+    startAntigravityCot('conv-upgrade-ids', entries => restored.push(...entries), {
+      transcriptPath, pollIntervalMs: 20,
+    });
+    appendFileSync(transcriptPath, jsonl([
+      { step_index: 8, source: 'MODEL', type: 'GENERIC', content: 'string done' },
+      { step_index: 9, source: 'MODEL', type: 'GENERIC', content: 'fallback done' },
+      { step_index: 10, source: 'MODEL', type: 'GENERIC', content: 'numeric done' },
+    ]));
+    await vi.advanceTimersByTimeAsync(40);
+    expect(restored.map(entry => entry.kind === 'tool_result' ? entry.id : '')).toEqual(
+      preUpgradeCalls.map(entry => entry.kind === 'tool_call' ? entry.id : ''),
+    );
+    expect(publicReplyCardTools([...preUpgradeCalls, ...restored], true).map(tool => ({
+      name: tool.name, completed: tool.completed, result: tool.result,
+    }))).toEqual([
+      { name: 'string_tool', completed: true, result: 'string done' },
+      { name: 'fallback_tool', completed: true, result: 'fallback done' },
+      { name: 'numeric_tool', completed: true, result: 'numeric done' },
+    ]);
+  });
+
+  it('replays the live fallback id sequence when restoring pending tools', async () => {
+    vi.useFakeTimers();
+    const transcriptPath = join(tmpDir, 'resume-fallback-ids.jsonl');
+    writeFileSync(transcriptPath, jsonl([
+      { type: 'USER_INPUT', content: 'previous turn' },
+      { step_index: 7, type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'old_tool', args: {} }] },
+      { step_index: 7, source: 'MODEL', type: 'GENERIC', content: 'old result' },
+      { type: 'USER_INPUT', content: 'current turn' },
+      { step_index: 7, type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'run_command', args: {} }] },
+      { step_index: 7, type: 'PLANNER_RESPONSE', tool_calls: [{ id: { invalid: true }, name: 'read_file', args: {} }] },
+    ]));
+    const live: AntigravityCotEntry[] = [];
+    startAntigravityCot('conv-live-fallback-ids', entries => live.push(...entries), {
+      transcriptPath, mode: 'fresh', pollIntervalMs: 20,
+    });
+    const liveCalls = live.filter(entry => entry.kind === 'tool_call');
+    expect(liveCalls).toHaveLength(3);
+    const liveIds = liveCalls.slice(-2).map(entry => entry.id);
+    expect(new Set(liveIds).size).toBe(2);
+    stopAntigravityCot('conv-live-fallback-ids');
+
+    const restored: AntigravityCotEntry[] = [];
+    startAntigravityCot('conv-restored-fallback-ids', entries => restored.push(...entries), {
+      transcriptPath, pollIntervalMs: 20,
+    });
+    appendFileSync(transcriptPath, jsonl([
+      { step_index: 8, source: 'MODEL', type: 'GENERIC', content: 'result-A' },
+      { step_index: 9, source: 'MODEL', type: 'GENERIC', content: 'result-B' },
+    ]));
+    await vi.advanceTimersByTimeAsync(40);
+    expect(restored).toEqual([
+      { kind: 'tool_result', id: liveIds[0], result: 'result-A' },
+      { kind: 'tool_result', id: liveIds[1], result: 'result-B' },
+    ]);
+  });
+
   it('restores pending tools from the latest input instead of replaying old turns', async () => {
     vi.useFakeTimers();
     const transcriptPath = join(tmpDir, 'long-history.jsonl');
@@ -155,7 +282,10 @@ describe('antigravity-cot', () => {
       expect(entries).not.toHaveBeenCalled();
       appendFileSync(transcriptPath, jsonl([{ type: 'GENERIC', source: 'MODEL', step_index: 502, content: 'current result' }]));
       await vi.advanceTimersByTimeAsync(40);
-      expect(entries).toHaveBeenCalledWith([{ kind: 'tool_result', id: 'current-tool', result: 'current result' }]);
+      expect(entries).toHaveBeenCalledWith(
+        [{ kind: 'tool_result', id: 'current-tool', result: 'current result' }],
+        undefined,
+      );
     } finally { forward.mockRestore(); }
   });
 
@@ -340,6 +470,43 @@ describe('antigravity-cot', () => {
       await waitFor(() => finalTextOf(received) !== undefined);
       expect(finalTextOf(received)).toBe(logs.compactRecords[25].content);
     });
+
+    it('tags every entry batch with its USER_INPUT boundary and unwraps the submit envelope', async () => {
+      const logsDir = join(tmpDir, CID, '.system_generated', 'logs');
+      const fullPath = join(logsDir, 'transcript_full.jsonl');
+      const boundary = (text: string, createdAt: string) => JSON.stringify({
+        step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: createdAt,
+        content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nx\n</ADDITIONAL_METADATA>`,
+      });
+      const planner = (text: string, createdAt: string) => JSON.stringify({
+        step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',
+        created_at: createdAt, content: text,
+      });
+      const batches: Array<{ text: string; input?: string }> = [];
+      const cid = 'cot-boundary-conv';
+      const boundaryLogsDir = join(tmpDir, cid, '.system_generated', 'logs');
+      const boundaryFullPath = join(boundaryLogsDir, 'transcript_full.jsonl');
+      mkdirSync(boundaryLogsDir, { recursive: true });
+      startAntigravityCot(cid, (entries, turnInput) => {
+        batches.push({ text: entries.map(e => e.text ?? '').join('|'), input: turnInput?.text });
+      }, { brainDir: tmpDir, mode: 'fresh', pollIntervalMs: 50 });
+
+      writeFileSync(boundaryFullPath, [
+        boundary('First Lark prompt', '2026-11-18T01:00:00Z'),
+        planner('First answer', '2026-11-18T01:00:01Z'),
+      ].join('\n') + '\n');
+      await waitFor(() => batches.some(b => b.input === 'First Lark prompt'));
+      expect(batches.at(-1)).toEqual({ text: 'First answer', input: 'First Lark prompt' });
+
+      appendFileSync(boundaryFullPath, [
+        boundary('Local terminal prompt', '2026-11-18T01:00:02Z'),
+        planner('Local answer', '2026-11-18T01:00:03Z'),
+      ].join('\n') + '\n');
+      await waitFor(() => batches.some(b => b.input === 'Local terminal prompt'));
+      expect(batches.at(-1)).toEqual({ text: 'Local answer', input: 'Local terminal prompt' });
+      // No batch ever carries the raw envelope.
+      expect(batches.every(b => !b.input?.includes('USER_REQUEST'))).toBe(true);
+    });
   });
 
   describe('isAntigravityTranscriptBusy', () => {
@@ -403,6 +570,16 @@ describe('antigravity-cot', () => {
         JSON.stringify({ source: 'SYSTEM', type: 'CHECKPOINT', content: 'state snapshot' }) + '\n',
       );
       expect(isAntigravityTranscriptBusy(checkpointFile)).toBe(false);
+    });
+
+    it('distinguishes a task cancellation callback from a turn interruption', () => {
+      const file = join(tmpDir, 'task-canceled.jsonl');
+      const append = (record: object) => appendFileSync(file, JSON.stringify(record) + '\n');
+      append({ type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'run_command' }] });
+      append({ type: 'SYSTEM_MESSAGE', content: '[Message] sender=conv/task-1 priority=LOW content=Task id "conv/task-1" was canceled with result:\nTool execution was canceled' });
+      expect(isAntigravityTranscriptBusy(file)).toBe(true);
+      append({ type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\nThe user canceled the task.\n</SYSTEM_MESSAGE>' });
+      expect(isAntigravityTranscriptBusy(file)).toBe(false);
     });
 
     it('returns false on ERROR_MESSAGE after user prompt', () => {

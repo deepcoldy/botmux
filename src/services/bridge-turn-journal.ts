@@ -39,9 +39,20 @@ import { canHandoffFinalOutput, type FinalOutputSnapshot } from './final-output-
 
 export interface BridgeTurnJournalEntry {
   turnId: string;
+  /** Exact native user record already attributed before a persistent reattach. */
+  nativeUserProof?: { uuid: string; hash: string; timestampMs: number; trajectoryOffset: number };
   /** Only newly admitted turns under the negotiated protocol opt in. */
   handoffVersion?: 1;
   pendingFinal?: FinalOutputSnapshot;
+  /** Ordinary missing-final warning awaiting daemon persistence/delivery ACK.
+   * Such an entry is recovery-only and must never restore a CLI business turn. */
+  pendingNotice?: {
+    noticeId: string;
+    message: string;
+    createdAtMs: number;
+    /** Display-only retirement after an already delivered/submit-noticed turn. */
+    silent?: boolean;
+  };
   dispatchAttempt?: number;
   /** Admission-frozen mode for this exact turn. Absence is disabled and keeps
    *  journals written by older Botmux versions byte-compatible on read. */
@@ -50,6 +61,17 @@ export interface BridgeTurnJournalEntry {
    *  send-marker window and the split cutoff keep their original bounds. */
   markTimeMs: number;
   fingerprint?: string;
+  /** Full-input digest for driver-proved spelling aliases. Older journals
+   * omit it and cannot use an alias as exact-input evidence. */
+  inputTextHash?: string;
+  /** Digest of the whole normalised input, so a restored mark can still prove
+   * a record is exactly its input. Older journals omit it. */
+  wholeInputHash?: string;
+  /** A later whole-input record already passed this unstarted mark. Recovery
+   * restores the mark as passed (so the successor cannot be replayed into it)
+   * and uses this observed transcript floor plus the advanced byte cursor to
+   * distinguish old rows from its own still-late record. */
+  passedBySuccessor?: { replayFloorMs: number };
   contentNormalized?: string;
   /** Transcript file the mark was armed against. Restore is scoped to the
    *  SAME file — a rotation between generations makes attribution unsafe. */
@@ -165,6 +187,12 @@ export function readBridgeTurnJournal(path: string): BridgeTurnJournalEntry[] {
     && typeof entry?.markTimeMs === 'number'
     && typeof entry?.jsonlPath === 'string'
     && typeof entry?.offsetAtMark === 'number'
+    // Invalid passed metadata must drop the entry, never sanitize it into an
+    // ordinary old-cursor mark that could replay and duplicate its successor.
+    && (entry?.passedBySuccessor === undefined
+      || (isJsonObject(entry.passedBySuccessor)
+        && Number.isFinite(entry.passedBySuccessor.replayFloorMs)
+        && entry.passedBySuccessor.replayFloorMs >= 0))
     && (entry?.linkRefMode === undefined
       || entry.linkRefMode === 'observe'
       || entry.linkRefMode === 'enabled'))
@@ -175,10 +203,20 @@ export function readBridgeTurnJournal(path: string): BridgeTurnJournalEntry[] {
         || entry.pendingFinal.output.turnId !== entry.turnId)) {
         throw new Error('Invalid pending final handoff journal');
       }
-      const { mergedExecution, claimedAtMs, ...rest } = entry;
-      const plain = typeof claimedAtMs === 'number' && Number.isFinite(claimedAtMs)
-        ? { ...rest, claimedAtMs }
-        : rest;
+      if (entry.pendingNotice && (!/^[a-f0-9]{32}$/.test(entry.pendingNotice.noticeId)
+        || typeof entry.pendingNotice.message !== 'string'
+        || (!entry.pendingNotice.message && entry.pendingNotice.silent !== true)
+        || Buffer.byteLength(entry.pendingNotice.message) > 8 * 1024
+        || !Number.isFinite(entry.pendingNotice.createdAtMs))) {
+        throw new Error('Invalid pending bridge notice journal');
+      }
+      const { mergedExecution, claimedAtMs, inputTextHash, wholeInputHash, ...rest } = entry;
+      const plain = {
+        ...rest,
+        ...(typeof inputTextHash === 'string' && /^[a-f0-9]{64}$/.test(inputTextHash) ? { inputTextHash } : {}),
+        ...(typeof wholeInputHash === 'string' && /^[a-f0-9]{64}$/.test(wholeInputHash) ? { wholeInputHash } : {}),
+        ...(typeof claimedAtMs === 'number' && Number.isFinite(claimedAtMs) ? { claimedAtMs } : {}),
+      };
       // Invalid optional merge evidence must not discard the pending answer
       // or invent delivery credit. Older journals have no such field.
       if (!isJsonObject(mergedExecution)
@@ -195,25 +233,35 @@ export function readBridgeTurnJournal(path: string): BridgeTurnJournalEntry[] {
     });
 }
 
-export function writeBridgeTurnJournal(path: string, pending: BridgeTurnJournalEntry[], acknowledgedIntentId?: string): void {
-  // Takeover/pruning callers may know only CLI marks. Until its exact ACK,
-  // a persisted final snapshot must survive those older lifecycle operations.
-  const pinned = readBridgeTurnJournal(path).filter(entry => entry.pendingFinal && entry.pendingFinal.intentId !== acknowledgedIntentId);
+export function writeBridgeTurnJournal(path: string, pending: BridgeTurnJournalEntry[], acknowledgedIntentId?: string, acknowledgedNoticeId?: string): void {
+  // Takeover/pruning callers may know only CLI marks. Until their exact ACK,
+  // persisted final snapshots and notice obligations survive those operations.
+  // ACKs settle obligations independently. If one obligation on a combined
+  // entry is acknowledged, pin only the other one; re-pinning the old row
+  // wholesale would resurrect the acknowledged final/notice on the next ACK.
+  const pinned = readBridgeTurnJournal(path).flatMap(entry => {
+    if (!entry.pendingFinal && !entry.pendingNotice) return [];
+    const remaining = { ...entry };
+    if (remaining.pendingFinal?.intentId === acknowledgedIntentId) delete remaining.pendingFinal;
+    if (remaining.pendingNotice?.noticeId === acknowledgedNoticeId) delete remaining.pendingNotice;
+    return remaining.pendingFinal || remaining.pendingNotice ? [remaining] : [];
+  });
   pending = [...pending];
   for (const entry of pinned) {
     const index = pending.findIndex(item => item.turnId === entry.turnId && item.dispatchAttempt === entry.dispatchAttempt);
     if (index < 0) pending.push(entry);
-    else pending[index] = entry;
+    else pending[index] = { ...entry, ...pending[index] };
   }
-  const retained = pending.filter(entry => !!entry.pendingFinal || entry.handoffVersion === 1);
+  const retained = pending.filter(entry => !!entry.pendingFinal || !!entry.pendingNotice || entry.handoffVersion === 1);
   if (retained.length > MAX_JOURNAL_ENTRIES) throw new Error('final_output_handoff_backpressure');
   const slots = MAX_JOURNAL_ENTRIES - retained.length;
-  const ordinary = pending.filter(entry => !entry.pendingFinal && entry.handoffVersion !== 1);
+  const ordinary = pending.filter(entry => !entry.pendingFinal && !entry.pendingNotice && entry.handoffVersion !== 1);
   const selected = new Set([...retained, ...(slots > 0 ? ordinary.slice(-slots) : [])]);
   const bounded = pending.filter(entry => selected.has(entry));
   const payload: BridgeTurnJournalFile = { version: 1, pending: bounded };
   mkdirSync(dirname(path), { recursive: true });
-  atomicWriteFileSync(path, `${JSON.stringify(payload)}\n`, { mode: 0o600, followTargetSymlink: false, durable: pending.some(entry => entry.handoffVersion === 1) });
+  atomicWriteFileSync(path, `${JSON.stringify(payload)}\n`, { mode: 0o600, followTargetSymlink: false,
+    durable: pending.some(entry => entry.handoffVersion === 1 || entry.pendingNotice) });
 }
 
 export function stageBridgeFinalOutput(path: string, snapshot: FinalOutputSnapshot, allowFinalSnapshot = false): void {
@@ -240,6 +288,51 @@ export function acknowledgeBridgeFinalOutput(path: string, snapshot: FinalOutput
   writeBridgeTurnJournal(path, entries.filter(item => item !== entry), snapshot.intentId);
 }
 
+/** Atomically turn a missing-final owner into a durable notice obligation.
+ * The entry remains pinned until the daemon acknowledges its own durable record. */
+export function stageBridgeTurnNotice(
+  path: string,
+  input: { turnId: string; noticeId: string; message: string; createdAtMs: number; silent?: boolean },
+): void {
+  if (!/^[a-f0-9]{32}$/.test(input.noticeId) || (!input.message && input.silent !== true) || Buffer.byteLength(input.message) > 8 * 1024
+    || !Number.isFinite(input.createdAtMs)) throw new Error('invalid_bridge_notice');
+  const entries = readBridgeTurnJournal(path);
+  const index = entries.findIndex(item => item.turnId === input.turnId && item.dispatchAttempt === undefined);
+  const existing = index >= 0 ? entries[index] : undefined;
+  if (existing?.pendingNotice && existing.pendingNotice.noticeId !== input.noticeId) throw new Error('bridge_notice_conflict');
+  const pendingNotice = { noticeId: input.noticeId, message: input.message, createdAtMs: input.createdAtMs,
+    ...(input.silent ? { silent: true } : {}) };
+  if (existing?.pendingFinal) {
+    existing.pendingNotice = pendingNotice;
+  } else {
+    // A notice-only entry must be unusable by every business recovery path,
+    // including Doubao's direct nativeUserProof lookup during live-pane attach.
+    const noticeOnly: BridgeTurnJournalEntry = {
+      turnId: input.turnId, markTimeMs: existing?.markTimeMs ?? input.createdAtMs,
+      jsonlPath: 'structured-notice', offsetAtMark: 0, pendingNotice,
+    };
+    if (index < 0) entries.push(noticeOnly);
+    else entries[index] = noticeOnly;
+  }
+  writeBridgeTurnJournal(path, entries);
+}
+
+/** ACK cleanup is replay-safe. A failed write leaves the worker copy pending. */
+export function acknowledgeBridgeTurnNotice(path: string, turnId: string, noticeId: string): void {
+  const entries = readBridgeTurnJournal(path);
+  const entry = entries.find(item => item.pendingNotice?.noticeId === noticeId);
+  if (!entry) return;
+  if (entry.turnId !== turnId) throw new Error('bridge_notice_ack_mismatch');
+  let remaining = entries.filter(item => item !== entry);
+  if (entry.pendingFinal) {
+    const finalOnly = { ...entry };
+    delete finalOnly.pendingNotice;
+    remaining.push(finalOnly);
+  }
+  if (remaining.length === 0) { rmSync(path, { force: true }); return; }
+  writeBridgeTurnJournal(path, remaining, entry.pendingFinal?.intentId, noticeId);
+}
+
 export function appendBridgeTurnJournalEntry(path: string, entry: BridgeTurnJournalEntry): void {
   const pending = readBridgeTurnJournal(path)
     .filter(existing => !(existing.turnId === entry.turnId && existing.dispatchAttempt === entry.dispatchAttempt));
@@ -254,7 +347,7 @@ export function removeBridgeTurnJournalEntry(
 ): void {
   const pending = readBridgeTurnJournal(path);
   const remaining = pending.filter(entry =>
-    entry.pendingFinal || !(entry.turnId === turnId
+    entry.pendingFinal || entry.pendingNotice || !(entry.turnId === turnId
       && (dispatchAttempt === undefined || entry.dispatchAttempt === dispatchAttempt)));
   if (remaining.length === pending.length) return;
   if (remaining.length === 0) {
@@ -265,7 +358,7 @@ export function removeBridgeTurnJournalEntry(
 }
 
 export function clearBridgeTurnJournal(path: string): void {
-  const pinned = readBridgeTurnJournal(path).filter(entry => !!entry.pendingFinal);
+  const pinned = readBridgeTurnJournal(path).filter(entry => !!entry.pendingFinal || !!entry.pendingNotice);
   if (pinned.length > 0) { writeBridgeTurnJournal(path, pinned); return; }
   rmSync(path, { force: true });
 }
@@ -297,7 +390,8 @@ export function selectRestorableBridgeTurns(
   const maxAgeMs = opts.maxAgeMs ?? BRIDGE_TURN_RESTORE_MAX_AGE_MS;
   const liveCliStartedAtMs = opts.liveCliStartedAtMs;
   return entries
-    .filter(entry => entry.jsonlPath === opts.currentJsonlPath
+    .filter(entry => !entry.pendingNotice
+      && entry.jsonlPath === opts.currentJsonlPath
       && nowMs - entry.markTimeMs <= maxAgeMs
       && (liveCliStartedAtMs === undefined
         || (entry.claimedAtMs ?? entry.markTimeMs) >= liveCliStartedAtMs - LIVE_CLI_START_TOLERANCE_MS)

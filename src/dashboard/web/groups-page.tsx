@@ -1,3 +1,4 @@
+import { GroupMessageRecall } from './group-message-recall.js';
 import { GroupIdleCloseRow } from './group-idle-close.js';
 import { GroupCardModeRow } from './group-card-mode.js';
 import { GroupReplyModeRow, useGroupTopology } from './group-reply-mode.js';
@@ -25,6 +26,7 @@ import {
   saveGroupCollaborationMode,
   setGroupPinStreamingCard,
   type ProjectGroupRuntimeSummary,
+  type ProjectProgressCardCompletedDisplay,
   type ProjectProgressCardConfig,
   type ProjectProgressCardSectionId,
   type ProjectProgressCardTemplateId,
@@ -86,7 +88,7 @@ import { hashQueryParam, setHashQueryParam } from './dashboard-routes.js';
 
 type Translator = ReturnType<typeof useT>;
 
-type ManageTab = 'overview' | 'bots' | 'collab' | 'access' | 'danger';
+type ManageTab = 'overview' | 'bots' | 'collab' | 'access' | 'recall' | 'danger';
 
 type DialogState =
   | { type: 'create'; template?: GroupCloneTemplate }
@@ -424,7 +426,8 @@ function RoleCopyNote(props: { result: CopyChatRolesResult; bots: GroupBot[]; tr
       {tr('groups.cloneRolesFailed', { n: result.failed.length, ok: result.copied.length })}
       {result.failed.map(item => (
         <span key={item.larkAppId}>
-          <br /><code>{botNameById(item.larkAppId, props.bots)}</code>: {item.error}
+          <br /><code>{botNameById(item.larkAppId, props.bots)}</code>: {item.error === 'source_role_unconfirmed' ? tr('groups.cloneRoleSourceUnconfirmed')
+            : item.error === 'role_copy_unconfirmed' ? tr('groups.cloneRoleWriteUnconfirmed') : item.error}
         </span>
       ))}
     </p>
@@ -1046,6 +1049,7 @@ function collaborationModeSignature(
   coordinatorAppId: string,
   workerAppIds: Iterable<string>,
   autoEnrollWorkers: boolean,
+  importNotify: boolean,
   progressCard: ProjectProgressCardConfig,
 ): string {
   return JSON.stringify({
@@ -1053,7 +1057,16 @@ function collaborationModeSignature(
     coordinatorAppId: mode === 'project' ? coordinatorAppId : '',
     workerAppIds: mode === 'project' ? [...workerAppIds].sort() : [],
     autoEnrollWorkers: mode === 'project' ? autoEnrollWorkers : false,
-    progressCard: mode === 'project' ? progressCard : null,
+    importNotify: mode === 'project' ? importNotify : false,
+    progressCard: mode === 'project'
+      ? {
+          schemaVersion: progressCard.schemaVersion,
+          templateId: progressCard.templateId,
+          sections: progressCard.sections,
+          milestonesExpanded: progressCard.milestonesExpanded,
+          completedDisplay: progressCard.completedDisplay ?? 'all',
+        }
+      : null,
   });
 }
 
@@ -1085,6 +1098,9 @@ export function ProjectGroupModeSection(props: {
   const [autoEnrollWorkers, setAutoEnrollWorkers] = useState(
     chat.collaborationMode === 'project' ? chat.projectAutoEnrollWorkers === true : true,
   );
+  const [importNotify, setImportNotify] = useState(
+    chat.collaborationMode === 'project' && chat.projectImportNotify === true,
+  );
   const [progressCard, setProgressCard] = useState<ProjectProgressCardConfig>(
     () => chat.projectProgressCard ?? defaultProjectProgressCardConfig(),
   );
@@ -1092,10 +1108,12 @@ export function ProjectGroupModeSection(props: {
   const [saving, setSaving] = useState(false);
   const [status, setStatus] = useState<{ text: string; tone: 'ok' | 'warn' } | null>(null);
   const savedSignatureRef = useRef(collaborationModeSignature(
-    mode, coordinatorAppId, workerAppIds, autoEnrollWorkers, progressCard,
+    mode, coordinatorAppId, workerAppIds, autoEnrollWorkers, importNotify, progressCard,
   ));
 
-  const signature = collaborationModeSignature(mode, coordinatorAppId, workerAppIds, autoEnrollWorkers, progressCard);
+  const signature = collaborationModeSignature(
+    mode, coordinatorAppId, workerAppIds, autoEnrollWorkers, importNotify, progressCard,
+  );
   const dirty = signature !== savedSignatureRef.current;
 
   function selectMode(nextMode: 'standard' | 'project'): void {
@@ -1132,6 +1150,17 @@ export function ProjectGroupModeSection(props: {
     setStatus(null);
   }
 
+  function selectCompletedDisplay(completedDisplay: ProjectProgressCardCompletedDisplay): void {
+    setProgressCard(current => {
+      if (completedDisplay === 'all') {
+        const { completedDisplay: _omit, ...rest } = current;
+        return rest;
+      }
+      return { ...current, completedDisplay };
+    });
+    setStatus(null);
+  }
+
   async function save(): Promise<void> {
     if (props.disabled || saving || !dirty) return;
     if (mode === 'project' && !coordinatorAppId) {
@@ -1145,16 +1174,21 @@ export function ProjectGroupModeSection(props: {
         chat.chatId,
         mode === 'standard'
           ? { mode }
-          : { mode, coordinatorAppId, workerAppIds: [...workerAppIds], autoEnrollWorkers, progressCard },
+          : {
+              mode, coordinatorAppId, workerAppIds: [...workerAppIds], autoEnrollWorkers,
+              importedSessionPolicy: importNotify ? 'notify' : 'ignore', progressCard,
+            },
       );
       const nextCoordinator = response.config.coordinatorAppId ?? coordinatorAppId;
       const nextWorkers = response.config.workerAppIds ?? [];
       const nextAutoEnrollWorkers = response.config.autoEnrollWorkers === true;
+      const nextImportNotify = response.config.importedSessionPolicy === 'notify';
       const nextProgressCard = response.config.progressCard ?? progressCard;
       setAutoEnrollWorkers(nextAutoEnrollWorkers);
+      setImportNotify(nextImportNotify);
       setProgressCard(nextProgressCard);
       savedSignatureRef.current = collaborationModeSignature(
-        response.config.mode, nextCoordinator, nextWorkers, nextAutoEnrollWorkers, nextProgressCard,
+        response.config.mode, nextCoordinator, nextWorkers, nextAutoEnrollWorkers, nextImportNotify, nextProgressCard,
       );
       setRuntime(response.project);
       setStatus(response.cardRefresh === 'deferred'
@@ -1253,6 +1287,22 @@ export function ProjectGroupModeSection(props: {
                 <small>{tr('groups.projectAutoEnrollWorkersHelp')}</small>
               </span>
             </label>
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                data-project-import-notify={chat.chatId}
+                checked={importNotify}
+                disabled={props.disabled || saving}
+                onChange={event => {
+                  setImportNotify(event.currentTarget.checked);
+                  setStatus(null);
+                }}
+              />
+              <span className="checkbox-row-main">
+                <strong>{tr('groups.projectImportNotify')}</strong>
+                <small>{tr('groups.projectImportNotifyHelp')}</small>
+              </span>
+            </label>
           </div>
           <section className="g-project-role-config" aria-labelledby={`project-role-config-${chat.chatId}`}>
             <header>
@@ -1323,6 +1373,19 @@ export function ProjectGroupModeSection(props: {
                 ))}
               </div>
             </div>
+            <label className="g-card-completed-display">
+              <span>{tr('groups.projectCardCompletedDisplay')}</span>
+              <select
+                data-project-completed-display={chat.chatId}
+                value={progressCard.completedDisplay ?? 'all'}
+                disabled={props.disabled || saving || !progressCard.sections.includes('workstreams')}
+                onChange={event => selectCompletedDisplay(event.currentTarget.value as ProjectProgressCardCompletedDisplay)}
+              >
+                <option value="all">{tr('groups.projectCardCompletedDisplayAll')}</option>
+                <option value="collapsed">{tr('groups.projectCardCompletedDisplayCollapsed')}</option>
+                <option value="recent">{tr('groups.projectCardCompletedDisplayRecent')}</option>
+              </select>
+            </label>
             <label className="checkbox-row g-card-milestone-default">
               <input
                 type="checkbox"
@@ -1372,6 +1435,7 @@ const MANAGE_TABS: Array<{ id: ManageTab; labelKey: string }> = [
   { id: 'bots', labelKey: 'groups.tabBots' },
   { id: 'collab', labelKey: 'groups.tabCollab' },
   { id: 'access', labelKey: 'groups.tabAccess' },
+  { id: 'recall', labelKey: 'groups.recallTitle' },
   { id: 'danger', labelKey: 'groups.tabDanger' },
 ];
 
@@ -1549,6 +1613,8 @@ export function ManageDialog(props: {
   const [selectedBotId, setSelectedBotId] = useState(props.initialBotId ?? inChat[0]?.larkAppId ?? '');
   const [chatIdCopied, setChatIdCopied] = useState(false);
   const [leaveSelection, setLeaveSelection] = useState<Set<string>>(() => new Set());
+  const [leaving, setLeaving] = useState(false);
+  const leavePending = useRef(false);
   const inChatIdsRef = useRef(new Set(inChat.map(member => member.larkAppId)));
   inChatIdsRef.current = new Set(inChat.map(member => member.larkAppId));
   const availableRef = useRef(available);
@@ -1591,14 +1657,16 @@ export function ManageDialog(props: {
   }
 
   async function leaveSelected(): Promise<void> {
-    if (!isAlive()) return;
+    if (!isAlive() || leavePending.current) return;
     const selected = [...leaveSelection];
     if (selected.length === 0) { toast('至少选一个机器人', { kind: 'warning' }); return; }
-    const confirmed = await confirm({ title: '退出群聊', message: `确定让 ${selected.length} 个机器人退出群聊？该 bot 在此群的会话会一并关闭。`, danger: true });
-    if (!isAlive() || !confirmed) return;
-    const checked = selected.filter(appId => inChatIdsRef.current.has(appId));
-    if (checked.length === 0) return;
+    leavePending.current = true;
+    setLeaving(true);
     try {
+      const accepted = await confirm({ title: '退出群聊', message: `确定让 ${selected.length} 个机器人退出群聊？该 bot 在此群的会话会一并关闭。`, danger: true });
+      if (!accepted || !isAlive()) return;
+      const checked = selected.filter(appId => inChatIdsRef.current.has(appId));
+      if (checked.length === 0) return;
       const r = await fetch(`/api/groups/${encodeURIComponent(chat.chatId)}/leave`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -1607,8 +1675,23 @@ export function ManageDialog(props: {
       if (!isMounted()) return;
       const respBody = await r.json();
       if (!isMounted()) return;
-      const lines = (respBody.result ?? []).map((x: any) => {
-        if (!x.ok) return `${x.larkAppId}: 失败 (${x.error ?? 'unknown'})`;
+      if (!r.ok || !Array.isArray(respBody?.result)) {
+        toast(`退出群聊未获确认：${respBody?.error ?? `HTTP ${r.status}`}`, { kind: 'error' });
+        return;
+      }
+      const confirmed = new Set<string>();
+      let cleanupWarning = false;
+      const lines = checked.map(appId => {
+        const matches = respBody.result.filter((row: any) => row?.larkAppId === appId);
+        const x = matches.length === 1 ? matches[0] : undefined;
+        if (!x || typeof x.ok !== 'boolean') return `${appId}: 未获确认`;
+        if (!x.ok) return `${appId}: 失败 (${x.error ?? 'unknown'})`;
+        confirmed.add(appId);
+        if (x.closedSessions != null && (!Array.isArray(x.closedSessions)
+          || x.closedSessions.some((row: any) => typeof row?.ok !== 'boolean'))) {
+          cleanupWarning = true;
+          return `${appId}: OK（关联会话的关闭结果未获确认）`;
+        }
         const closed = (x.closedSessions ?? []) as any[];
         const failed = closed.filter(c => !c.ok).length;
         const ok = closed.length - failed;
@@ -1616,20 +1699,33 @@ export function ManageDialog(props: {
         // must not disappear into the plain "closed N" tally.
         const residuals = closed.filter(c => c.ok && c.residual)
           .map(c => describeCloseResidual(c.residual));
+        if (failed || residuals.length) cleanupWarning = true;
         const note = closed.length === 0
           ? ''
           : `（关闭 ${ok} 个会话${failed ? `，${failed} 个失败` : ''}`
             + `${residuals.length ? `，${residuals.length} 个有残留需人工清理：${residuals.join(', ')}` : ''}）`;
         return `${x.larkAppId}: OK${note}`;
       }).join('\n');
-      toast(lines || `Unexpected: ${JSON.stringify(respBody)}`, { kind: 'success' });
-      await props.onReloadGroups({ force: true });
-      if (!isMounted()) return;
+      const complete = confirmed.size === checked.length;
+      toast(lines, { kind: complete && !cleanupWarning ? 'success' : confirmed.size ? 'warning' : 'error' });
+      if (confirmed.size) {
+        setLeaveSelection(current => new Set([...current].filter(id => !confirmed.has(id))));
+      }
+      // 只要拿到了逐机器人的有效回执就强制刷新群名册：全部失败（典型是后端
+      // membership 探测返回 not_in_chat，说明界面成员缓存已陈旧）时也要让列表
+      // 与真实成员状态收敛；陈旧勾选由 [chat.memberBots] 的裁剪 effect 清除。
+      // 窗口仍只在全部勾选都确认时关闭。
+      try {
+        await props.onReloadGroups({ force: true });
+      } catch {
+        if (isMounted()) toast('群列表刷新失败，请手动刷新。', { kind: 'warning' });
+      }
+      if (isMounted() && complete) props.onClose();
     } catch (err) {
-      if (!isMounted()) return;
-      toast('Network error: ' + err, { kind: 'error' });
+      if (isMounted()) toast('退出群聊未获确认：' + err, { kind: 'error' });
     } finally {
-      if (isMounted()) props.onClose();
+      leavePending.current = false;
+      if (isMounted()) setLeaving(false);
     }
   }
 
@@ -1797,6 +1893,10 @@ export function ManageDialog(props: {
           {accessVisited ? <MemberAccessSection chat={chat} members={inChat} disabled={!available} tr={tr} /> : null}
         </section>
 
+        <section role="tabpanel" id="g-manage-panel-recall" aria-labelledby="g-manage-tab-recall" hidden={tab !== 'recall'}>
+          <GroupMessageRecall key={chat.chatId} chatId={chat.chatId} bots={inChat} active={tab === 'recall'} disabled={!available} />
+        </section>
+
         <section role="tabpanel" id="g-manage-panel-danger" aria-labelledby="g-manage-tab-danger" hidden={tab !== 'danger'}>
           <fieldset>
             <legend>{tr('groups.leaveTitle')}</legend>
@@ -1811,7 +1911,7 @@ export function ManageDialog(props: {
                       name="leave-bot"
                       value={member.larkAppId}
                       checked={leaveSelection.has(member.larkAppId)}
-                      disabled={!available}
+                      disabled={!available || leaving}
                       onChange={ev => toggleLeave(member.larkAppId, ev.currentTarget.checked)}
                     />
                     <span className="checkbox-row-main">
@@ -1823,7 +1923,7 @@ export function ManageDialog(props: {
               </div>
             )}
             <div className="actions">
-              <button id="g-leave-btn" type="button" disabled={!available || inChat.length === 0} onClick={() => void leaveSelected()}>{tr('groups.leaveSelected')}</button>
+              <button id="g-leave-btn" type="button" disabled={!available || leaving || inChat.length === 0} onClick={() => void leaveSelected()}>{tr('groups.leaveSelected')}</button>
             </div>
           </fieldset>
           <fieldset className="g-disband-field">
@@ -2243,7 +2343,7 @@ function GroupsPage() {
           onChange={ev => updateFilters({ q: ev.currentTarget.value })}
         />
         <DropdownMenu
-          className="groups-bot-filter"
+          className="groups-bot-filter dashboard-toolbar-menu"
           ariaLabel={tr('groups.botFilterLabel')}
           label={botFilterLabel}
           value={filters.botId}
@@ -2255,7 +2355,7 @@ function GroupsPage() {
         />
         {view === 'session' ? (
           <DropdownMenu
-            className="groups-session-sort"
+            className="groups-session-sort dashboard-toolbar-menu"
             ariaLabel={tr('groups.sessionSortLabel')}
             label={sessionSortOptions.find(option => option.value === sessionSort)?.label ?? ''}
             value={sessionSort}

@@ -4,6 +4,7 @@ import type {
 } from './role-profile-match.js';
 import { effectiveRoleKey, loadEffectiveRoleMap } from './role-batch.js';
 import { readJson } from './dashboard-api.js';
+import type { GroupDefaultModels } from '../../core/group-default-models.js';
 import type { ListenerContentPolicy } from '../../services/message-listener-content-policy.js';
 
 export interface BotInfo {
@@ -12,6 +13,11 @@ export interface BotInfo {
   inChat: boolean;
   hasRole: boolean;
   hasMessageListener?: boolean;
+  hasMessageListenerConfig?: boolean;
+  agentCliId?: string;
+  agentModel?: string;
+  agentReasoningEffort?: string;
+  defaultModels?: GroupDefaultModels;
   oncallChat: unknown;
 }
 
@@ -71,7 +77,8 @@ export interface MessageListenerData {
    * (catastrophic-backtracking DoS risk).
    */
   contentPolicy?: ListenerContentPolicy;
-  replyPolicy?: { mode?: 'thread' | 'chat'; sessionMode?: 'per_message' };
+  preflight?: import('../../services/message-listener-preflight-config.js').ListenerPreflightConfig;
+  replyPolicy?: { mode?: import('../../services/message-listener-reply-policy.js').MessageListenerReplyMode; sessionMode?: 'per_message' };
 }
 
 export function mergeListenerContentPolicy(
@@ -92,7 +99,7 @@ export interface MessageListenerPreviewItem {
   senderType: 'user' | 'bot';
 }
 
-export type MessageListenerRunPreviewState = 'triggered' | 'running' | 'replied' | 'failed';
+export type MessageListenerRunPreviewState = import('../../services/message-listener-run-preview-store.js').MessageListenerRunPreviewState;
 
 export interface MessageListenerRunPreviewResult {
   runId?: string;
@@ -113,6 +120,7 @@ export interface MessageListenerPreviewResponse {
   ok: boolean;
   requestedLimit: number;
   matches: MessageListenerPreviewItem[];
+  preflight?: import('../../services/message-listener-preflight-config.js').ListenerPreflightVerdict;
   runId?: string;
   results?: MessageListenerRunPreviewResult[];
   error?: string;
@@ -129,6 +137,10 @@ export interface GroupMemberDisplay {
   openId: string;
   name: string;
   memberType: 'user' | 'bot' | 'unknown';
+  /** The viewing bot's own row (it cannot be granted access to itself). */
+  self?: boolean;
+  /** Configured Feishu app ID when this bot maps to a local botmux bot. */
+  larkAppId?: string;
 }
 
 export interface RoleProfileSummary {
@@ -214,6 +226,14 @@ export function entryForBot(entries: RoleProfileEntry[], larkAppId: string | nul
   return larkAppId ? entries.find(entry => entry.larkAppId === larkAppId) : undefined;
 }
 
+/** Rank by configured listener count, then present Bot count; preserve the API order on ties. */
+export function sortRoleGroups(groups: readonly GroupInfo[]): GroupInfo[] {
+  return groups.map(group => {
+    const bots = group.memberBots.filter(bot => bot.inChat);
+    return { group, bots: bots.length, listeners: bots.filter(bot => bot.hasMessageListenerConfig ?? bot.hasMessageListener).length };
+  }).sort((a, b) => b.listeners - a.listeners || b.bots - a.bots).map(entry => entry.group);
+}
+
 export function filterRoleGroups(groups: GroupInfo[], filter: string): GroupInfo[] {
   const q = filter.toLowerCase();
   if (!q) return groups;
@@ -234,6 +254,9 @@ export function filterRoleProfiles(profiles: RoleProfileSummary[], filter: strin
 export async function loadGroups(): Promise<{ groups: GroupInfo[]; bots: DashboardBot[] }> {
   const r = await fetch('/api/groups');
   const data = await readJson(r);
+  // readJson deliberately turns error/non-JSON bodies into {}. Never interpret
+  // that fallback as an empty group tree: callers retain the last good snapshot.
+  if (!r.ok || !Array.isArray(data?.chats)) throw new Error('groups_read_failed');
   return {
     bots: (data.bots ?? []).map((bot: any) => ({
       larkAppId: bot.larkAppId,
@@ -249,6 +272,11 @@ export async function loadGroups(): Promise<{ groups: GroupInfo[]; bots: Dashboa
         inChat: member.inChat ?? false,
         hasRole: member.hasRole ?? false,
         hasMessageListener: member.hasMessageListener ?? false,
+        hasMessageListenerConfig: member.hasMessageListenerConfig ?? member.hasMessageListener ?? false,
+        agentCliId: member.agentCliId ?? member.cliId,
+        agentModel: member.agentModel,
+        agentReasoningEffort: member.agentReasoningEffort,
+        defaultModels: member.defaultModels,
         oncallChat: member.oncallChat ?? null,
       })),
     })),
@@ -269,7 +297,11 @@ export async function loadProfileEntries(profileId: string): Promise<RoleProfile
 
 export async function loadRole(larkAppId: string, chatId: string): Promise<RoleData> {
   const r = await fetch(`/api/roles/${encodeURIComponent(larkAppId)}/${encodeURIComponent(chatId)}`);
-  return readJson(r) as Promise<RoleData>;
+  const role = await readJson<RoleData>(r);
+  if (!r.ok || typeof role?.hasRole !== 'boolean'
+    || (role.hasRole ? typeof role.content !== 'string' : role.content != null)
+    || (role.chatId !== undefined && role.chatId !== chatId)) throw new Error('role_read_failed');
+  return role;
 }
 
 export async function saveRole(
@@ -352,8 +384,9 @@ export async function previewMessageListener(
   chatId: string,
   listener: MessageListenerData,
   limit: number,
+  preflight = false,
 ): Promise<MessageListenerPreviewResponse> {
-  const r = await fetch(`/api/message-listeners/${encodeURIComponent(larkAppId)}/${encodeURIComponent(chatId)}/preview`, {
+  const r = await fetch(`/api/message-listeners/${encodeURIComponent(larkAppId)}/${encodeURIComponent(chatId)}/${preflight ? 'preflight-preview' : 'preview'}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ listener, limit: normalizeListenerPreviewLimit(limit) }),
@@ -363,6 +396,7 @@ export async function previewMessageListener(
     ok: r.ok && body.ok !== false,
     requestedLimit: body.requestedLimit ?? normalizeListenerPreviewLimit(limit),
     matches: body.matches ?? [],
+    ...(preflight ? { preflight: body.preflight } : {}),
     error: body.error,
   };
 }
@@ -381,6 +415,7 @@ export async function runMessageListenerPreview(
   const body = await readJson(r);
   return {
     ok: r.ok && body.ok !== false,
+    runId: r.ok && typeof body.runId === 'string' && body.runId.trim() ? body.runId : undefined,
     requestedLimit: body.requestedLimit ?? normalizeListenerPreviewLimit(limit),
     matches: body.matches ?? [],
     results: body.results,
@@ -396,7 +431,7 @@ export async function loadMessageListenerRunPreviewStatus(
   const r = await fetch(`/api/message-listeners/${encodeURIComponent(larkAppId)}/${encodeURIComponent(chatId)}/run-preview/${encodeURIComponent(runId)}`);
   const body = await readJson(r);
   return {
-    ok: r.ok && body.ok !== false,
+    ok: r.ok && body.ok === true && body.runId === runId && Array.isArray(body.results),
     runId: body.runId,
     results: body.results,
     error: body.error,

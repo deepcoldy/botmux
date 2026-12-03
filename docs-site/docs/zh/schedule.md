@@ -167,19 +167,51 @@ botmux schedule remove <id>
 
 群里的 `/schedule list` 会显示每个任务的执行身份（`runAs`），没有可用身份的任务会提示「按身份鉴权的工具会 fail-closed」，见[执行身份](#执行身份与权限)。
 
-### 只改提示词
+### 原地修改频率、提示词或日历
 
 不用删了重建，用 `update` 原地改：
 
 ```bash
+botmux schedule update <id> --schedule "every 4h"         # 改执行频率，写法同 schedule add
 botmux schedule update <id> --prompt-file report-prompt.md
-# 短提示词也可以直接传（两种二选一）
+# 短提示词也可以直接传（--prompt 与 --prompt-file 二选一）
 botmux schedule update <id> --prompt "新的完整提示词"
+# 不用删任务就能开关静默执行
+botmux schedule update <id> --silent
+botmux schedule update <id> --no-silent
+# 可以一起改
+botmux schedule update <id> --schedule "0 9 * * 1-5" --prompt-file report-prompt.md
 ```
 
-任务 ID、定时规则、启停状态、执行位置和运行记录都保留，也不会补跑。正在跑的那次继续用旧 prompt，下一次用新的。
+`--schedule` 接受和 `schedule add` 一样的写法（`每日17:50`、`every 2h`、5 段 cron 等），写错了会直接报错并给出示例，任务不受影响。改频率后按新规则从现在起重新计算下次执行时间，不补跑、也不立即触发，命令输出会显示新规则和下次执行时间；暂停中的任务改完仍是暂停。任务正在执行的那几分钟里不能改频率（会提示等这次执行完），一次性时间也不能设成已经过去的时间。
 
-配置了 Bash 前置条件的任务不能用 `update` 改，请到 Dashboard 修改（前置条件绑定了任务内容的校验值，直接改 prompt 会让之后每次触发都校验失败）。
+任务 ID、执行位置、Bash 前置条件、工作日历、创建人身份、启停状态和运行记录都保留；静默设置可用 `--silent` / `--no-silent` 切换。正在跑的那次继续用旧配置，下一次用新的。权限与 Dashboard 编辑一致：能改提示词的人就能改频率；委托创建的任务需要重新授权。完整字段见 `botmux schedule update --help`。
+
+### 由其他机器人的群消息触发 {#message-trigger}
+
+有些机器人（比如邮件转发、CI 通知）会在群里 @本 bot 请它干活，但这类消息开出的普通会话是**那个机器人的身份**，只信任真人身份或「定时任务创建人」的工具（例如按人鉴权的取数工具）会拒绝。这种场景可以由真人先建一个定时任务，再挂上消息触发：
+
+```bash
+# 列出的机器人在本任务的群里 @本 bot 时触发一次，每小时最多 10 次
+botmux schedule update <id> --on-message-from ou_xxx,cli_xxx --max-per-hour 10
+# 只认带「取数」的消息、带「测试」的不触发，24 小时最多 30 次
+botmux schedule update <id> --on-message-from cli_xxx --trigger-include 取数 --trigger-exclude 测试 --max-per-day 30
+# 只想靠消息触发、不要定时跑：再把它暂停
+botmux schedule pause <id>
+# 关掉消息触发
+botmux schedule update <id> --no-message-trigger
+```
+
+`schedule add` 也接受同样的 `--on-message-from` 及下面这些参数，建完任务后立即挂上。重复设置 `--on-message-from` 是整体替换：没写的参数（限频、关键词、触发群）回到默认值。
+
+- **只支持长期重复执行的任务**：一次性任务、限定执行次数的任务和「直到完成」（`--until-done`）任务不能设置消息触发——每次执行都会计入它们的定时次数或计划，消息触发的一次额外执行会把定时的那次吃掉。需要「只靠消息跑」时，用一个重复任务（如 `每天9点`）再暂停它。已设消息触发的任务也不能改成一次性时间，要先 `--no-message-trigger`。
+- **以创建人身份执行**：触发后和 Dashboard「立即运行」一样跑一次任务，执行身份是任务的创建人（`runAs`），绝不会退回成发消息的机器人。没有创建人身份的任务不能设置；身份后来失效的任务收到消息时也不会执行，而是回一句提示。
+- **只认被列出的机器人**：发送方是机器人、在任务所在的群、@了本 bot、且平台标注的 ID（`ou_` / `on_` / `cli_`）在名单里才算匹配。真人消息、名单外的机器人、其他群的消息都按原来的方式处理。
+- **按正文过滤（可选）**：`--trigger-include 关键词,...` 要求正文至少包含其中一个，`--trigger-exclude 关键词,...` 包含任一个就不触发（不区分大小写，逗号分隔，关键词里可以有空格）。没通过过滤的消息不触发任务，按普通 bot 消息处理——比如对方发的测试消息可以用 `--trigger-exclude 测试` 放过。触发群默认就是任务的群；任务绑定了多个群时可用 `--trigger-chat-id oc_xxx` 指定其中一个。
+- **消息内容当数据**：任务提示词后面会附上触发消息的 ID、正文（最多 4000 字）和附件清单，用 JSON 编码放在单独的「不可信数据」块里，并明确告诉执行会话这些只是待处理的数据、要做什么以任务提示词为准；下载附件或看完整原文用 `botmux quoted <om_...>`。执行日志里这类记录的触发方式显示为「群消息触发」，并记下消息 ID。
+- **暂停与关闭**：暂停只停定时执行，消息仍可触发（便于「只按消息跑」）；要停掉消息触发用 `--no-message-trigger`；删除任务则全部停止。消息触发不改变下次定时执行的时间，也不受工作日历限制（同「立即运行」）。
+- **限频与排队**：默认每任务每小时 6 次（`--max-per-hour`，最多 60）；可再加 `--max-per-day N` 限制滚动 24 小时内的次数（最多 500，默认不另设）。超出任一限制都会在群里回提示，本条不触发。上一次还在执行时（以模型那一轮真正结束为准，不是消息转交给会话就算完；同一轮最长按 30 分钟计），新消息排进唯一的一个等待位，执行结束后约 30 秒内自动接着跑；等待期间首个到点的定时执行仍可照常开始，若已有更晚的执行越过等待消息，后续定时执行会先等这条消息补跑；等待位已被占用时再来的消息会收到「已有一条在排队」的提示，不会静默丢弃。补跑前会按最新的任务状态再检查一遍（创建人身份、触发配置、群、任务状态），不满足就丢弃这条排队消息并记日志；修改触发配置也会清掉已排队的消息。同一条消息 24 小时内重复投递只算一次。
+- **权限**：和修改提示词相同——bot 管理员，或开了「普通成员可建任务」时任务的创建人本人。委托创建的任务暂不支持。
 
 ## 执行日志与多群绑定（Dashboard） {#logs-and-multi-chat}
 
@@ -311,9 +343,9 @@ botmux schedule calendars                                  # 查看可用日历
 
 ### 内置中国法定工作日历
 
-ID 为 `cn`，显示为「中国法定工作日历」，时区 `Asia/Shanghai`，包含放假和周末补班。**目前已核实覆盖 2026-01-01 至 2026-12-31**，依据是[国务院办公厅关于2026年部分节假日安排的通知](https://www.gov.cn/zhengce/zhengceku/202511/content_7047091.htm)（国办发明电〔2025〕7号）。`schedule calendars` 会显示来源信息。
+ID 为 `cn`，显示为「中国法定工作日历」，时区 `Asia/Shanghai`，包含放假和周末补班。**目前已核实覆盖 2026-01-01 至 2027-12-31**，依据是[国务院办公厅关于2026年部分节假日安排的通知](https://www.gov.cn/zhengce/zhengceku/202511/content_7047091.htm)和[2027 年通知](https://www.gov.cn/zhengce/content/202611/content_7085101.htm)。`schedule calendars` 会显示来源信息。
 
-它表示全国统一的放假调休，不代表每个单位的实际排班；地方节日、企业排班、港澳台及其他国家不在内置范围。超出覆盖范围的日期（比如还没核实的 2027 年）不会推算，任务会停止自动执行并记录 `calendar_out_of_coverage`，跨年前请升级到包含下一年数据的版本。
+它表示全国统一的放假调休，不代表每个单位的实际排班；地方节日、企业排班、港澳台及其他国家不在内置范围。超出覆盖范围的日期不会推算，任务会停止自动执行并记录 `calendar_out_of_coverage`，跨年前请升级到包含下一年数据的版本。
 
 ### 自定义日历
 
@@ -419,6 +451,24 @@ BotMux 会先确认结果发出去了，再删除当前任务。如果返回里 
 
 任务的权威记录保存在宿主侧的 SQLite 数据库里，`schedules.json` 只是可重建的副本，手动往里加记录不会让任务生效。所以所有写操作都要送到所属 Bot 的 daemon；daemon 不可用时命令会直接报错，而不是只改 JSON 留下一个永远不跑的任务。
 
+## 高级：定时任务创建一次性子任务
+
+有些两阶段流程需要前一轮在当天稍后回查，例如凌晨汇总后在 18:00 再检查未完成项。管理员可在 Dashboard「全局设置 → 实验性配置」开启「定时任务创建一次性子任务」，或配置：
+
+```json
+{
+  "scheduleDelegation": {
+    "childOneShotEnabled": true,
+    "childOneShotMaxDelayMinutes": 1440,
+    "childOneShotMaxTasksPerTurn": 1
+  }
+}
+```
+
+开启后，已认证的定时轮可以执行普通的 `botmux schedule add <将来时间> <prompt> --topic`。权限只覆盖当前 Bot、当前群、当前话题和完全相同的工作目录；只接受 `once`，默认最远 24 小时、每轮 1 个。`childOneShotMaxDelayMinutes` 最多 7 天，`childOneShotMaxTasksPerTurn` 最多 16。
+
+父任务必须由真人直接创建（或是升级时迁移的同类任务），创建者仍须是 Bot 管理员和群成员。子任务只会在当前精确回合把这个已验证控制人作为 `lark-cli` / `bytedcli` 工具身份及 `botmux actor current` 的执行人；持久化任务仍没有 owner，因此 workflow 和 schedule 变更继续被拒绝。子任务不能自管理，也不能继续创建孙任务；调用方不能另行指定 owner。普通跨 Bot 委托任务仍保持匿名。目标 Bot 必须对 `lark-cli` 和 `bytedcli` 开启 `triggerUserAuth` 身份隔离，避免复用话题会话时继承旧凭据。同一请求重试返回原任务，不重复占用额度；删除任务不会退回当轮额度。
+
 ## 高级：跨 Bot 委托创建
 
 当真人在 Bot A 的当前回合里明确要 Bot B 建定时任务，A 需要在受管派发里显式申请：
@@ -449,10 +499,13 @@ botmux dispatch --bot-app cli_target --title "轮询任务" --brief "创建并�
 | `maxTasksPerTurn` | 一个派发回合最多建几个任务，默认 64，上限 1024 |
 | `runScopes` | 委托任务以后每次运行可沿用原真人的哪些个人凭据，目前只有 `bytedcli`，默认空 |
 | `selfManageEnabled` | 委托任务能否在自己的回合里暂停/删除自己，默认关 |
+| `childOneShotEnabled` | 允许定时轮在当前话题创建限域一次性子任务，默认关 |
+| `childOneShotMaxDelayMinutes` | 子任务最远执行时间，默认 1440 分钟，上限 10080 |
+| `childOneShotMaxTasksPerTurn` | 每个定时轮最多创建几个不同子任务，默认 1，上限 16 |
 | `defaultOnDispatchFromBotAppIds` | 这些来源 Bot 的受管派发默认带上 `schedule:create`；单次可用 `--no-delegate schedule:create` 取消 |
 | `botGrants` | 机器人调度授权：按「来源 Bot + 目标 Bot + 群」预先授权，非管理员触发的派单也能以「控制管理员」名义建任务；需同时打开 `createEnabled` |
 
-这几项也可以在 Dashboard 的「全局设置 → 实验性配置」里改（「跨 Bot 委托创建定时任务」「委托任务自管理」「机器人调度授权」）。
+开关也可以在 Dashboard 的「全局设置 → 实验性配置」里改；高级数值上限通过 `config.json` 设置。
 
 使用 `runScopes` 时，来源和目标 Bot 都要开启 `triggerUserAuth`，并让目标 Bot 的 `lark-cli`、`bytedcli` 都走身份隔离：
 

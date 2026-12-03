@@ -11,6 +11,20 @@ export function isSerialGroupInput(ds: DaemonSession, caller?: TrustedCaller): b
   return getBot(ds.larkAppId).config.groupSerialInput?.[ds.chatId] === true;
 }
 
+/** Explicit group FIFO is independent of the CLI's interactive steer channel.
+ * Transport admission and active-turn authority are enforced by the worker. */
+export function shouldQueueAfterActiveTurn(
+  ds: DaemonSession,
+  input: {
+    turnId?: string;
+    dispatchAttempt?: number;
+    codexAppSteerable?: true;
+    caller?: TrustedCaller;
+  },
+): boolean {
+  return input.dispatchAttempt === undefined && isSerialGroupInput(ds, input.caller);
+}
+
 /** Derive the stable task controller from the session owner, never from
  * historical caller fields that may belong to a different principal. */
 export function trustedSessionController(ds: DaemonSession): TrustedCaller | undefined {

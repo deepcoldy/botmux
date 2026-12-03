@@ -1,20 +1,25 @@
+import { createHash } from 'node:crypto';
+import { redactProtectedLarkEvent } from '../im/lark/protected-event.js';
 import { getAllBots, type BotState, type MessageListenerConfig } from '../bot-registry.js';
-import { extractCardContent, extractMentionIdentities, extractPostListenerText, unwrapUserDslContent } from '../im/lark/message-parser.js';
+import { extractCardContent, extractMentionIdentities, extractPostListenerText, extractResources, unwrapUserDslContent } from '../im/lark/message-parser.js';
 import { resolveCurrentChatBotOpenIdsByLarkAppIds } from '../im/lark/client.js';
 import { logger } from '../utils/logger.js';
 import { resolveListenerDocumentTitles } from './message-listener-document-titles.js';
+import { normalizeMessageListenerReplyMode, type MessageListenerReplyMode } from './message-listener-reply-policy.js';
 
 export const MAX_MESSAGE_LISTENER_PROMPT_BYTES = 32 * 1024;
 
 export type MessageListenerSenderType = 'user' | 'bot';
 
 export interface MessageListenerMatch {
+  preflight?: { config: NonNullable<MessageListenerConfig['preflight']>; revision: string };
   autoCloseAfterCompletion?: boolean;
   name?: string;
   replyCardTitle?: string;
   prompt: string;
   workingDir?: string;
-  replyMode: 'thread' | 'chat';
+  replyMode: MessageListenerReplyMode;
+  sourceMessageId?: string;
   messageText: string;
   messageTitle?: string;
   msgType: string;
@@ -39,7 +44,7 @@ export function messageTypeOf(message: any): string {
   return String(message?.message_type ?? message?.msg_type ?? '').trim() || 'text';
 }
 
-function listenerMessageRawContent(message: any): string {
+export function listenerMessageRawContent(message: any): string {
   const content = message?.content ?? message?.body?.content;
   return typeof content === 'string' ? content : '';
 }
@@ -133,6 +138,13 @@ export function extractListenerMessageText(message: any): string {
  * match — it only ever upgrades. Mutates `match` in place.
  */
 export function refreshListenerCardTextFromResolved(match: MessageListenerMatch, message: any): void {
+  const safe = redactProtectedLarkEvent({ message }).message;
+  if (safe !== message) {
+    match.messageText = extractListenerMessageText(safe);
+    match.messageTitle = undefined;
+    match.msgType = 'text';
+    return;
+  }
   if (match.msgType !== 'interactive') return;
   const text = extractListenerMessageText(message);
   if (text.trim()) match.messageText = text;
@@ -290,6 +302,10 @@ export function matchesContentPolicy(text: string, policy: MessageListenerConten
   return hits.some(Boolean);
 }
 
+export function listenerPreflightRevision(listener: MessageListenerConfig): string {
+  return createHash('sha256').update(JSON.stringify(listener)).digest('hex');
+}
+
 export function findMessageListenerForChat(bot: BotState, chatId: string): MessageListenerConfig | undefined {
   const listener = resolveEffectiveMessageListener(bot, chatId);
   if (!listener?.enabled) return undefined;
@@ -327,6 +343,8 @@ export function evaluateMessageListener(input: {
   explicitlyMentionedThisBot: boolean;
   messageTextOverride?: string;
 }): MessageListenerMatch | undefined {
+  const safe = redactProtectedLarkEvent({ message: input.message }).message;
+  if (safe !== input.message) input = { ...input, message: safe, messageTextOverride: undefined };
   if (input.explicitlyMentionedThisBot) return undefined;
   const messageId = String(input.message?.message_id ?? '');
   const rootId = input.message?.root_id ? String(input.message.root_id) : '';
@@ -360,7 +378,11 @@ export function evaluateMessageListener(input: {
   const messageText = input.messageTextOverride ?? extractListenerMessageText(input.message);
   // A rich post containing only @nodes has no text projection, but can still
   // satisfy an identity-only rule. The content policy below verifies the @.
-  if (!messageText && (msgType === 'text' || msgType === 'post') && !listener.contentPolicy?.includeMentionedOpenIds?.length) return undefined;
+  if (!messageText && (msgType === 'text' || msgType === 'post') && !listener.contentPolicy?.includeMentionedOpenIds?.length) {
+    const hasImage = listener.preflight?.enabled && msgType === 'post'
+      && extractResources('post', listenerMessageRawContent(input.message)).some(resource => resource.type === 'image');
+    if (!hasImage) return undefined;
+  }
   const messageTitle = extractListenerMessageTitle(input.message);
 
   // Daemon-side keyword pre-filter: the shared choke point for the
@@ -373,8 +395,10 @@ export function evaluateMessageListener(input: {
     replyCardTitle: listener.replyCardTitle,
     prompt: listener.prompt,
     workingDir: listener.workingDir,
-    replyMode: listener.replyPolicy?.mode === 'chat' ? 'chat' : 'thread',
+    replyMode: normalizeMessageListenerReplyMode(listener.replyPolicy?.mode),
+    sourceMessageId: messageId || undefined,
     ...(listener.autoCloseAfterCompletion === true ? { autoCloseAfterCompletion: true } : {}),
+    ...(listener.preflight?.enabled ? { preflight: { config: listener.preflight, revision: listenerPreflightRevision(listener) } } : {}),
     messageText,
     messageTitle,
     msgType,
@@ -388,6 +412,8 @@ export async function evaluateMessageListenerWithDocumentTitles(
   input: Parameters<typeof evaluateMessageListener>[0],
   deps: { resolveDocumentTitles?: (larkAppId: string, text: string) => Promise<string[]> } = {},
 ): Promise<MessageListenerMatch | undefined> {
+  const safe = redactProtectedLarkEvent({ message: input.message }).message;
+  if (safe !== input.message) input = { ...input, message: safe, messageTextOverride: undefined };
   const listener = findMessageListenerForChat(input.bot, input.chatId);
   const policy = listener?.contentPolicy;
   const localText = input.messageTextOverride ?? extractListenerMessageText(input.message);
@@ -590,6 +616,7 @@ export function renderMessageListenerInstruction(match: MessageListenerMatch): s
     '  <instruction>',
     match.prompt,
     '  </instruction>',
+    ...listenerDeliveryInstruction(match),
     '</message_listener>',
   ].filter(Boolean).join('\n');
 }
@@ -611,8 +638,10 @@ export function renderMessageListenerPrompt(match: MessageListenerMatch): string
     '  <instruction>',
     match.prompt,
     '  </instruction>',
+    ...listenerDeliveryInstruction(match),
     '  <observed_message',
     '    trusted="false"',
+    match.sourceMessageId ? `    message_id="${escapeXml(match.sourceMessageId)}"` : '',
     `    sender_type="${escapeXml(match.senderType)}"`,
     match.senderOpenId ? `    sender_open_id="${escapeXml(match.senderOpenId)}"` : '',
     match.senderName ? `    sender_name="${escapeXml(match.senderName)}"` : '',
@@ -623,6 +652,14 @@ export function renderMessageListenerPrompt(match: MessageListenerMatch): string
     '  </observed_message>',
     '</message_listener>',
   ].filter(Boolean).join('\n');
+}
+
+function listenerDeliveryInstruction(match: MessageListenerMatch): string[] {
+  return match.replyMode === 'none' ? [
+    '  <delivery mode="silent">',
+    'Run the configured task normally. Do not send acknowledgements, progress, final replies or error notices to the source group. Return your result in the assistant output for the session record. Explicit task actions targeting other groups still use the existing send tools and permissions.',
+    '  </delivery>',
+  ] : [];
 }
 
 function truncateUtf8(s: string, maxBytes: number): string {

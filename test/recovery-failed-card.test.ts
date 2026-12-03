@@ -7,6 +7,7 @@
 import { describe, expect, it } from 'vitest';
 import { buildRecoveryFailedCard, type RecoveryFailedCardOpts } from '../src/im/lark/card-builder.js';
 import { t } from '../src/i18n/index.js';
+import { formatClockTime } from '../src/utils/clock-time.js';
 import { CODEX_CAPACITY_ERROR_CODE } from '../src/services/codex-transcript.js';
 import {
   buildRecoveryRetryContent,
@@ -76,6 +77,15 @@ describe('recovery failure card', () => {
     });
   });
 
+  it('offers purge-and-continue for an image-poisoned ordinary recovery notice', () => {
+    const { buttons } = render({ retry: { kind: 'purge_images', turnId: 'om_A' } });
+    expect(buttons.some(b => b.value?.action === 'retry_recovery_turn')).toBe(false);
+    expect(buttons.some(b => b.value?.action === 'retry_turn')).toBe(false);
+    expect(buttons.find(b => b.value?.action === 'purge_images_continue')?.value).toMatchObject({
+      action: 'purge_images_continue', turn_id: 'om_A', session_id: 'sess-1', root_id: 'om_root',
+    });
+  });
+
   it('without re-delivery material offers no retry button', () => {
     for (const reason of ['no_input', 'scheduled', 'unsupported'] as const) {
       const { buttons, markdown } = render({ retry: { kind: 'none', reason } });
@@ -85,12 +95,50 @@ describe('recovery failure card', () => {
   });
 });
 
+describe('a recovery that stopped on its window', () => {
+  const endsAt = new Date('2026-11-13T12:02:58.000Z');
+  const providerRetryAt = new Date('2026-11-13T13:00:00.000Z');
+
+  it('says until when it kept continuing and why it stopped there', () => {
+    const outcomeKey = recoveryOutcomeI18nKey({ recoveryStatus: 'exhausted', continuations: 14, stopReason: 'window_closed' });
+    const { markdown } = render({ outcomeKey, continuations: 14, recoveryWindow: { endsAt, minutes: 55 } });
+    const text = markdown.join('\n');
+    expect(text).toContain(t(outcomeKey, { count: '14', windowEnd: formatClockTime(endsAt.getTime(), 'zh') }, 'zh'));
+    expect(text).toContain(formatClockTime(endsAt.getTime(), 'zh'));
+    expect(markdown).toContain(t('card.recovery_failed.window_hint', { minutes: '55' }, 'zh'));
+  });
+
+  it('names the provider\'s own time when that is what lay beyond the window', () => {
+    const outcomeKey = recoveryOutcomeI18nKey({ recoveryStatus: 'exhausted', continuations: 0, stopReason: 'provider_eta_beyond_window' });
+    const { markdown } = render({ outcomeKey, continuations: 0, recoveryWindow: { endsAt, minutes: 55, providerRetryAt } });
+    expect(markdown.join('\n')).toContain(formatClockTime(providerRetryAt.getTime(), 'zh'));
+  });
+
+  it('keeps the plain exhausted wording, without a window note, for a fixed-ladder recovery', () => {
+    const outcomeKey = recoveryOutcomeI18nKey({ recoveryStatus: 'exhausted', continuations: 2 });
+    expect(outcomeKey).toBe('card.recovery_failed.outcome.exhausted');
+    const { markdown } = render({ outcomeKey, continuations: 2 });
+    expect(markdown).not.toContain(t('card.recovery_failed.window_hint', { minutes: '55' }, 'zh'));
+  });
+
+  it('resolves every stop reason in both locales', () => {
+    for (const stopReason of ['window_closed', 'provider_eta_beyond_window', 'max_continuations'] as const) {
+      const key = recoveryOutcomeI18nKey({ recoveryStatus: 'exhausted', continuations: 3, stopReason });
+      for (const locale of ['zh', 'en'] as const) {
+        expect(t(key, { count: '3', windowEnd: '12:00', eta: '13:00' }, locale)).not.toBe(key);
+        expect(t(`worker.ordinary_recovery_${stopReason}`, { cliName: 'Claude', count: '3', minutes: '55', windowEnd: '12:00', eta: '13:00' }, locale))
+          .not.toBe(`worker.ordinary_recovery_${stopReason}`);
+      }
+    }
+  });
+});
+
 describe('cause classification', () => {
   it('gives distinct provider failures distinct human causes, and every key resolves in both locales', () => {
     const codes = [
       'provider_server_error', 'provider_unexpected_eof', 'provider_no_model_reply', 'provider_rate_limited',
       'provider_authentication_failed', 'provider_invalid_request', CODEX_CAPACITY_ERROR_CODE,
-      'recovery_outcome_unverified', 'recovery_restart_unverified', 'recovery_enqueue_failed',
+      'provider_image_too_small', 'recovery_outcome_unverified', 'recovery_restart_unverified', 'recovery_enqueue_failed',
       'recovery_persist_failed', 'recovery_disabled', 'something_new', undefined,
     ];
     const keys = codes.map(code => recoveryCauseI18nKey(code));
@@ -98,7 +146,7 @@ describe('cause classification', () => {
       for (const locale of ['zh', 'en'] as const) expect(t(key, undefined, locale)).not.toBe(key);
     }
     // Network/DNS-type failures and quota are told apart from each other.
-    expect(new Set(keys.slice(0, 7)).size).toBe(7);
+    expect(new Set(keys.slice(0, 8)).size).toBe(8);
     // An unknown code falls back to the generic sentence, never echoes itself.
     expect(t(recoveryCauseI18nKey('something_new'), undefined, 'zh')).not.toContain('something_new');
   });
@@ -119,6 +167,19 @@ describe('re-delivery content and permission', () => {
   it('bare 续轮的 <botmux_formatting> 块体不进恢复卡片任务行', () => {
     const bare = '继续看一下这个 PR\n\n<botmux_formatting>短进度优先纯文本；强调仅包短词或无中文标点的短语，标点和后文放在 `**` 外。</botmux_formatting>';
     expect(userMessageExcerpt(bare)).toBe('继续看一下这个 PR');
+  });
+
+  it('hook 模式开场与重投输入剥掉前置/后置上下文块体，任务行只显示用户原话', () => {
+    const hookOpening = [
+      '<role context="group">Internal role</role>',
+      '<chat_context_policy>Chat policy</chat_context_policy>',
+      '<shared_group_context>Group history</shared_group_context>',
+      '看下支付回调为什么失败',
+      '<attachments>file.log</attachments>',
+      '<botmux_link_refs>L1=https://example.test</botmux_link_refs>',
+    ].join('\n\n');
+    expect(userMessageExcerpt(hookOpening)).toBe('看下支付回调为什么失败');
+    expect(userMessageExcerpt(buildRecoveryRetryContent(hookOpening))).toBe('看下支付回调为什么失败');
   });
 
   it('allows the sender (while allowed to talk) and admins only', () => {

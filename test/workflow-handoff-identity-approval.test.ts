@@ -49,7 +49,7 @@ afterEach(() => {
 const MAIN = 'cli_main';
 const OWNER = 'ou_owner_in_main';
 const BOTS = [
-  { larkAppId: MAIN, name: 'main', cliId: 'claude-code', workingDir: '/tmp', triggerUserAuth: { enabled: true, tools: ['lark-cli', 'bytedcli'], fallback: 'none' } },
+  { larkAppId: MAIN, name: 'main', cliId: 'claude-code', workingDir: '/tmp', triggerUserAuth: { enabled: true, tools: ['lark-cli', 'bytedcli'] } },
   { larkAppId: 'cli_doc', name: 'doc', cliId: 'claude-code', workingDir: '/tmp' },
 ] as any[];
 const GROUP_TOPIC: RunChatBinding = { larkAppId: MAIN, chatId: 'oc_group', chatType: 'group', rootMessageId: 'om_root', ownerOpenId: OWNER };
@@ -249,6 +249,36 @@ describe('Saved Workflow /workflow run', () => {
     dataDir: join(root, 'data'), ref: workflowId, bots: BOTS, baseDir: join(root, 'runs'),
     context: { actor: SENDER, chatId: 'oc_a', chatType: 'group', rootMessageId: 'om_root', sessionId: 's', humanTurn: true },
     nodeExecutorPolicy: policy,
+  });
+
+  it.each([undefined, false, true])('scheduled owner identity follows bot gate opt-in %s', async enabled => {
+    const { policy, asked } = identityPolicy({ status: 'resolved', unionId: 'on_schedule_owner' }, ['lark-cli']);
+    const run = await instantiatePublishedSavedWorkflow({
+      dataDir: join(root, 'data'), ref: workflowId,
+      bots: BOTS.map(bot => ({ ...bot, workflowAutoApproveHumanGates: enabled })), baseDir: join(root, 'runs'),
+      context: { actor: SENDER, chatId: 'oc_a', chatType: 'group', rootMessageId: 'om_root', sessionId: 's', humanTurn: false,
+        scheduledTurnId: 'schedule:1234abcd:12345678-1234-1234-1234-123456789abc' },
+      nodeExecutorPolicy: executorPolicy(policy),
+    });
+    const envelope = loadAuthorizedV3Run(run.runDir).envelope;
+    if (enabled) {
+      expect(asked).toEqual([[MAIN, SENDER.openId]]);
+      expect(frozenHandoffIdentity(envelope)).toEqual({ openId: SENDER.openId, unionId: 'on_schedule_owner', tools: ['lark-cli'] });
+    } else {
+      expect(asked).toEqual([]);
+      expect(envelope.authorization).toMatchObject({ handoffIdentity: { unavailable: 'not_human_turn' } });
+    }
+  });
+
+  it('a scheduled opt-in refuses to silently lose an unresolvable owner', async () => {
+    const { policy } = identityPolicy({ status: 'unavailable' });
+    await expect(instantiatePublishedSavedWorkflow({
+      dataDir: join(root, 'data'), ref: workflowId,
+      bots: BOTS.map(bot => ({ ...bot, workflowAutoApproveHumanGates: true })), baseDir: join(root, 'runs'),
+      context: { actor: SENDER, chatId: 'oc_a', chatType: 'group', rootMessageId: 'om_root', sessionId: 's', humanTurn: false,
+        scheduledTurnId: 'schedule:1234abcd:12345678-1234-1234-1234-123456789abc' },
+      nodeExecutorPolicy: executorPolicy(policy),
+    })).rejects.toMatchObject({ code: 'executor_ineligible' });
   });
 
   it('the initiator is the sender of /workflow run (chatBinding.ownerOpenId)', async () => {

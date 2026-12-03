@@ -12,6 +12,10 @@
  * Both were invisible to `capabilities --json`. This script exercises the
  * layers that carry real risk under `bun build --compile`:
  *
+ *   0. screenshot     — the real terminal renderer encodes a PNG without an
+ *                       external native library or node_modules in its cwd.
+ *      statusline     — the short-lived hook writes a snapshot and forwards
+ *                       the original pipe bytes with the user command's exit.
  *   1. capabilities   — CLI graph loads at all (cheap canary, kept).
  *   1b. version       — the binary reports its own version rather than the
  *                       `unknown` sentinel. Compiled mode has no package.json on
@@ -88,6 +92,7 @@ const inheritedEnv = Object.fromEntries(
 );
 const childEnv = {
   ...inheritedEnv,
+  BOTMUX_TOPIC_SEARCH: '1',
   HOME: home,
   BOTMUX_DAEMON_IPC_BASE_PORT: String(PORTS.ipc),
   BOTMUX_WEB_PROXY_BASE_PORT: String(PORTS.proxy),
@@ -203,6 +208,60 @@ if (process.platform === 'darwin') {
     fail('codesign', `invalid Mach-O signature — newer macOS will SIGKILL this binary before it runs. ` +
       `Check the Bun that compiled it (1.4.0 is known-bad, need >= 1.4.1). codesign said: ${detail}`);
   }
+}
+
+try {
+  const screenshotPath = join(home, 'screenshot.png');
+  execFileSync(binary, ['__screenshot-smoke', screenshotPath], {
+    cwd: home,
+    env: { ...childEnv, NAPI_RS_NATIVE_LIBRARY_PATH: '', NODE_PATH: '' },
+    encoding: 'utf8',
+    timeout: 60_000,
+  });
+  const png = readFileSync(screenshotPath);
+  if (png.length < 33 || !png.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+      || png.toString('ascii', 12, 16) !== 'IHDR' || png.readUInt32BE(16) === 0 || png.readUInt32BE(20) === 0) {
+    fail('screenshot', 'the compiled screenshot renderer did not produce a valid PNG');
+  }
+  console.log(`smoke: ✅ screenshot — ${png.readUInt32BE(16)}×${png.readUInt32BE(20)} PNG (${png.length} bytes), no external native override`);
+} catch (error) {
+  fail('screenshot', `compiled terminal PNG rendering failed: ${error instanceof Error ? error.message : String(error)}`);
+}
+
+try {
+  const dataDir = join(home, '.botmux', 'data');
+  const input = Buffer.from(JSON.stringify({
+    session_id: 'claude-smoke',
+    context_window: { used_percentage: 27, context_window_size: 200_000 },
+    model: { id: 'smoke-model' },
+    message: '原始输入',
+  }) + '\n');
+  const hook = spawnSync(binary, ['statusline'], {
+    cwd: home,
+    env: {
+      ...childEnv,
+      SESSION_DATA_DIR: dataDir,
+      BOTMUX_SESSION_ID: 'compiled-smoke',
+      BOTMUX_STATUSLINE_GEN: 'compiled-smoke-generation',
+      BOTMUX_STATUSLINE_CHAIN: 'cat; printf "%s" "${BUN_JSC_numberOfGCMarkers-}${BUN_JSC_useConcurrentJIT-}"; exit 3',
+      BUN_JSC_numberOfGCMarkers: '1',
+      BUN_JSC_useConcurrentJIT: 'false',
+    },
+    input,
+    timeout: 20_000,
+  });
+  if (hook.error || hook.status !== 3 || !hook.stdout?.equals(input)) {
+    fail('statusline', `input or exit changed (status=${hook.status}, error=${hook.error?.message ?? ''}, stderr=${hook.stderr ?? ''})`);
+  }
+  const snapshot = JSON.parse(readFileSync(join(dataDir, 'statusline', 'compiled-smoke', 'latest.json'), 'utf8'));
+  if (snapshot.claudeSessionId !== 'claude-smoke' || snapshot.contextPercent !== 27
+      || snapshot.contextWindowTokens !== 200_000 || snapshot.model !== 'smoke-model'
+      || snapshot.launchGen !== 'compiled-smoke-generation') {
+    fail('statusline', 'compiled statusline wrote an unexpected snapshot');
+  }
+  console.log('smoke: ✅ statusline — exact incoming bytes, chain exit code, snapshot and launch generation');
+} catch (error) {
+  fail('statusline', error instanceof Error ? error.message : String(error));
 }
 
 // ── 1. capabilities: the CLI graph loads ─────────────────────────────────────
@@ -424,6 +483,34 @@ if ((row.restarts ?? 0) > 0) {
   fail('dashboard', `dashboard came online but had already restarted ${row.restarts}× (crashloop before settling)`);
 }
 console.log('smoke: ✅ dashboard — booted clean (0 restarts), embedded modules resolve');
+
+const topicDeadline = Date.now() + DASHBOARD_ONLINE_TIMEOUT_MS;
+let topicRow;
+let topicReady = false;
+while (Date.now() < topicDeadline) {
+  try { topicRow = JSON.parse(readFileSync(statePath,'utf8')).procs.find(p => p.name === 'topic-index'); } catch {}
+  try {
+    const status = JSON.parse(execFileSync(binary,['topic','status'],{ cwd: home,env: childEnv,encoding: 'utf8',timeout: 5000,stdio: ['ignore','pipe','pipe'] }));
+    topicReady = status.available && status.index.lastSyncAt !== null && status.engine.fts5Trigram;
+  } catch {}
+  if (topicReady && topicRow?.status === 'online' && topicRow.pid > 0 && alive(topicRow.pid)) break;
+  await delay(250);
+}
+if (!topicReady || topicRow?.status !== 'online' || !alive(topicRow.pid) || topicRow.restarts !== 0) {
+  fail('topic-index',`expected online with zero restarts: ${JSON.stringify(topicRow)}`);
+}
+console.log('smoke: ✅ topic-index — online, 0 restarts');
+const queryResultPath = join(home,'topic-query-result.json');
+execFileSync(binary,['__topic-search-query',queryResultPath],{
+  cwd: home,env: childEnv,encoding: 'utf8',timeout: 5000,
+  input: JSON.stringify({ dataDir: join(home,'.botmux','data'),request: { query: 'smoke',limit: 1,hits: 1 },options: { sessions: [] } }),
+  stdio: ['pipe','ignore','pipe'],
+});
+const queryEnvelope = JSON.parse(readFileSync(queryResultPath,'utf8'));
+if (!queryEnvelope.ok || !Array.isArray(queryEnvelope.result?.results)) {
+  fail('topic-search-query',`compiled query worker failed: ${JSON.stringify(queryEnvelope)}`);
+}
+console.log('smoke: ✅ topic-search-query — compiled worker returns a query envelope');
 
 // ── 4. the dashboard actually serves ────────────────────────────────────────
 // ANY HTTP status proves the listener bound (an unauthenticated `/` legitimately

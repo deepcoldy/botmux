@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
-const state = vi.hoisted(() => ({ dataDir: '' }));
+const state = { dataDir: '' };
 vi.mock('../src/config.js', () => ({ config: {
   session: { get dataDir() { return state.dataDir; } },
   dashboard: { externalHost: 'localhost', port: 7891 },
@@ -22,6 +22,7 @@ import { DEFAULT_TEAM_ID, getTeam } from '../src/services/team-store.js';
 import { registerDeployment, listFederatedDeployments } from '../src/services/federation-store.js';
 import { setBotOwner, getBotOwner } from '../src/services/bot-owner-store.js';
 import { claimPairing } from '../src/services/pairing-store.js';
+import { recordBotUnionId } from '../src/services/bot-union-ids-store.js';
 
 function url(p: string) { return new URL('http://x' + p); }
 
@@ -109,6 +110,32 @@ describe('handleFederationSpokeApi', () => {
     expect(json(res).error).toBe('not_a_local_bot');
   });
 
+  it.each(['unchanged', 'role', 'injectMode'])('conditional role updates preserve concurrent %s edits', async change => {
+    writeBots([{ larkAppId: 'cli_local', botOpenId: null, botName: 'Local', cliId: 'claude' }]);
+    const path = '/api/team/local-bots/cli_local/role';
+    const call = async (method: string, body?: unknown) => {
+      const res = makeRes();
+      await handleFederationSpokeApi(makeReq(method, path, body), res, url(path), { dataDir });
+      return res;
+    };
+    await call('PUT', { role: 'original', injectMode: 'once' });
+    const snapshot = json(await call('GET'));
+    const update = { role: 'policy update', injectMode: 'every', expectedRole: snapshot.role,
+      expectedInjectMode: snapshot.injectMode };
+    const req = makeReq('PUT', path, update);
+    req[Symbol.asyncIterator] = async function* () {
+      if (change !== 'unchanged') await call('PUT', { role: change === 'role' ? 'operator edit' : 'original',
+        injectMode: change === 'injectMode' ? 'every' : 'once' });
+      yield Buffer.from(JSON.stringify(update));
+    };
+    const res = makeRes();
+    await handleFederationSpokeApi(req, res, url(path), { dataDir });
+    expect(res.statusCode).toBe(change === 'unchanged' ? 200 : 409);
+    const actual = json(await call('GET'));
+    expect(actual.role).toBe(change === 'unchanged' ? 'policy update' : change === 'role' ? 'operator edit' : 'original');
+    expect(actual.injectMode).toBe(change === 'role' ? 'once' : 'every');
+  });
+
   it('identity: bind via /pair sets deployment owner + owns local bots (no-steal)', async () => {
     writeBots([
       { larkAppId: 'cli_mine', botOpenId: null, botName: '我的', cliId: 'claude' },
@@ -163,7 +190,7 @@ describe('handleFederationSpokeApi', () => {
       resolveAllowed: async (id) => (id === 'cli_a' ? [] : ['ou_1', 'ou_1', 'ou_2']),
       resolveUnion: async (_id, oid) => (oid === 'ou_1' ? { unionId: 'on_1', name: '甲' } : { unionId: 'on_2', name: '乙' }),
     });
-    expect(ensured).toEqual(['cli_a', 'cli_b']);   // skipped the empty bot; ensured a client for each candidate bot
+    expect([...new Set(ensured)]).toEqual(['cli_a', 'cli_b']); // empty skipped; contact awaits may revalidate each bot
     expect(cands).toEqual([{ unionId: 'on_1', name: '甲' }, { unionId: 'on_2', name: '乙' }]); // ou_1 deduped
   });
 
@@ -179,7 +206,7 @@ describe('handleFederationSpokeApi', () => {
       resolveAllowed: async () => ['ou_mail'],
       resolveUnion: async () => ({ unionId: 'on_mail', name: 'Mail Owner' }),
     });
-    expect(ensured).toEqual(['cli_mail']);
+    expect([...new Set(ensured)]).toEqual(['cli_mail']);
     expect(cands).toEqual([
       { unionId: 'on_direct', name: '' },
       { unionId: 'on_mail', name: 'Mail Owner' },
@@ -483,6 +510,7 @@ describe('handleFederationSpokeApi', () => {
 
   it('join-remote: posts local bots to the hub and stores the membership', async () => {
     writeBots([{ larkAppId: 'cli_me1', botOpenId: null, botName: '我的Bot', cliId: 'claude' }]);
+    recordBotUnionId(dataDir, 'cli_me1', 'on_learned_me');
     let captured: any = null;
     const fetcher = vi.fn(async (u: any, init: any) => {
       captured = { url: String(u), body: JSON.parse(init.body) };
@@ -499,6 +527,7 @@ describe('handleFederationSpokeApi', () => {
     expect(captured.url).toBe('http://hub:7891/api/federation/join'); // trailing slash normalized
     expect(captured.body.inviteCode).toBe('INV');
     expect(captured.body.deployment.bots.map((b: any) => b.larkAppId)).toEqual(['cli_me1']);
+    expect(captured.body.deployment.bots[0].botUnionId).toBe('on_learned_me');
     expect(captured.body.deployment.deploymentId).toMatch(/^dep_/);
     // membership stored
     const ms = listMemberships(dataDir);

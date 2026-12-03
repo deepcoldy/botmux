@@ -120,6 +120,105 @@ describe('IdleDetector program status', () => {
     detector.dispose();
   });
 
+  it('defers previous Claude summaries across a late child clear until fresh work completes', () => {
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working', id: 'agent' });
+    detector.observeProgramStatus({ state: 'done', msg: 'Previous answer' });
+    expect(idle).not.toHaveBeenCalled();
+    detector.observeProgramStatus({ state: 'done', id: 'agent' });
+    expect(idle).toHaveBeenCalledTimes(1);
+
+    detector.reset({ inputCycle: true });
+    const defer = vi.fn(() => true);
+    detector.noteClaudePtyWrite(defer);
+    detector.observeProgramStatus({ state: 'done', msg: 'Previous summary' });
+    detector.observeProgramStatus({ state: 'clear', id: 'agent' });
+    detector.observeProgramStatus({ state: 'done', msg: 'Revised previous summary' });
+    expect(defer).toHaveBeenCalledTimes(2);
+    expect(idle).toHaveBeenCalledTimes(1);
+
+    detector.observeProgramStatus({ state: 'working' });
+    detector.observeProgramStatus({ state: 'done', msg: 'Current answer' });
+    expect(defer).toHaveBeenCalledTimes(2);
+    expect(idle).toHaveBeenCalledTimes(2);
+    expect(idle).toHaveBeenLastCalledWith('program-status');
+    detector.dispose();
+  });
+
+  it('honors a native Claude terminal once the owning write no longer defers', () => {
+    const detector = new IdleDetector(makeCli());
+    detector.observeProgramStatus({ state: 'done', msg: 'Previous answer' });
+    detector.reset({ inputCycle: true });
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    const defer = vi.fn(() => false);
+    detector.noteClaudePtyWrite(defer);
+    detector.observeProgramStatus({ state: 'done', msg: 'Current answer' });
+    expect(defer).toHaveBeenCalledOnce();
+    expect(idle).toHaveBeenCalledWith('program-status');
+    detector.dispose();
+  });
+
+  it.each([
+    ['a bare done', { msg: undefined }],
+    ['an unchanged summary', {}],
+    ['a different app', { app: 'another-app', msg: 'Current answer' }],
+    ['a different kind', { kind: 'summary', msg: 'Current answer' }],
+    ['different progress', { progress: 100, msg: 'Current answer' }],
+  ] as const)('publishes %s without treating it as a previous Claude summary', (_name, update) => {
+    const detector = new IdleDetector(makeCli());
+    const previous = { state: 'done', app: 'claude-code', msg: 'Previous answer' } as const;
+    detector.observeProgramStatus(previous);
+    detector.reset({ inputCycle: true });
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    const defer = vi.fn(() => true);
+    detector.noteClaudePtyWrite(defer);
+
+    detector.observeProgramStatus({ ...previous, ...update });
+
+    expect(defer).not.toHaveBeenCalled();
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
+  it('does not carry a previous Claude done through two writes with no intervening report', () => {
+    const detector = new IdleDetector(makeCli());
+    detector.observeProgramStatus({ state: 'done', msg: 'Previous answer' });
+    const defer = vi.fn(() => true);
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(defer);
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(defer);
+
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'done', msg: 'Answer to the second write' });
+    expect(defer).not.toHaveBeenCalled();
+    expect(idle).toHaveBeenCalledWith('program-status');
+    detector.dispose();
+  });
+
+  it('does not deliver an old summary to a write started by the transcript drain', () => {
+    const detector = new IdleDetector(makeCli());
+    detector.observeProgramStatus({ state: 'done' });
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(() => {
+      detector.reset({ inputCycle: true });
+      return false;
+    });
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'done', msg: 'Previous result' });
+    expect(idle).not.toHaveBeenCalled();
+    detector.observeProgramStatus({ state: 'working' });
+    detector.observeProgramStatus({ state: 'done' });
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
   it('publishes error as a terminal edge and keeps the message', () => {
     const detector = new IdleDetector(makeCli());
     const cb = vi.fn();
@@ -222,6 +321,62 @@ describe('IdleDetector program status', () => {
     detector.feed('READY ❯');
     expect(detector.isStartupPending()).toBe(false);
     expect(cb).toHaveBeenCalledTimes(1);
+    expect(cb).toHaveBeenCalledWith('program-status');
+    detector.dispose();
+  });
+
+  it('keeps an untrusted startup terminal report off the prompt-ready path until another idle proves startup', () => {
+    const detector = new IdleDetector({ ...makeCli(), programStatusStartupIdleUntrusted: true });
+    const cb = vi.fn();
+    detector.onIdle(cb);
+    for (const state of ['idle', 'done', 'error'] as const) {
+      detector.observeProgramStatus({ state });
+      detector.observeProgramStatus({ state, id: 'child' });
+    }
+    expect(cb).not.toHaveBeenCalled();
+    expect(detector.programStatusActive()).toBe(false);
+    expect(detector.programStatusQuietMs()).toBe(Number.POSITIVE_INFINITY);
+
+    // Startup readiness stays on the screen heuristics.
+    detector.feed('prompt ❯');
+    vi.advanceTimersByTime(2_000);
+    expect(cb).toHaveBeenCalledTimes(1);
+    expect(cb).toHaveBeenCalledWith('screen');
+
+    // After that first idle, a terminal report is authoritative again.
+    detector.observeProgramStatus({ state: 'idle' });
+    expect(detector.programStatusActive()).toBe(true);
+    detector.reset();
+    detector.observeProgramStatus({ state: 'working' });
+    detector.observeProgramStatus({ state: 'idle' });
+    expect(cb).toHaveBeenCalledTimes(2);
+    expect(cb).toHaveBeenLastCalledWith('program-status');
+    detector.dispose();
+  });
+
+  it('lets a busy report during an untrusted startup engage authority and its terminal edge', () => {
+    for (const busy of [{ state: 'working' }, { state: 'blocked', kind: 'question' }] as const) {
+      const detector = new IdleDetector({ ...makeCli(), programStatusStartupIdleUntrusted: true });
+      const cb = vi.fn();
+      detector.onIdle(cb);
+      detector.observeProgramStatus(busy);
+      expect(detector.programStatusActive()).toBe(true);
+      detector.feed('prompt ❯');
+      vi.advanceTimersByTime(10_000);
+      expect(cb).not.toHaveBeenCalled();
+      detector.observeProgramStatus({ state: 'idle' });
+      expect(cb).toHaveBeenCalledTimes(1);
+      expect(cb).toHaveBeenCalledWith('program-status');
+      detector.dispose();
+    }
+  });
+
+  it('still trusts the first terminal report from adapters that do not opt out', () => {
+    const detector = new IdleDetector(makeCli());
+    const cb = vi.fn();
+    detector.onIdle(cb);
+    detector.observeProgramStatus({ state: 'idle' });
+    expect(detector.programStatusActive()).toBe(true);
     expect(cb).toHaveBeenCalledWith('program-status');
     detector.dispose();
   });

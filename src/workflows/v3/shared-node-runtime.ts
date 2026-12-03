@@ -789,7 +789,10 @@ export async function runWorkflow(
     );
   }
 
-  // First run only: stamp runStarted (idempotent on resume).
+  // First run only: stamp runStarted (idempotent on resume). A daemon-started
+  // run arrives with the journal already rooted by its start intent, which
+  // stamps `nodeExecutor` from the same run.json (start-intent.ts); a root
+  // written before that is never rewritten — readers fall back to run.json.
   if (readJournal(journalPath).length === 0) {
     appendEvent(journalPath, {
       type: 'runStarted',
@@ -3548,6 +3551,7 @@ export async function runWorkflow(
           }
           appendWorkerOutcome({
             type: 'nodeSucceeded', nodeId: node.id, ...(instanceId ? { instanceId } : {}), attemptId, manifestPath: result.manifestPath,
+            ...(result.runtime ? { runtime: result.runtime } : {}),
           });
           return;
         }
@@ -3557,11 +3561,19 @@ export async function runWorkflow(
         let errorCode: string | undefined;
         let selfReportedFail = false;
         let retryable: boolean | undefined;
-        if (!verdict.ok) {
+        if (result.status === 'fail' && result.error) {
+          errorClass = 'workerError';
+          errorCode = result.error.code;
+          message = result.error.message;
+        } else if (!verdict.ok) {
           // Manifest missing / malformed.  If the process itself also failed,
           // the worker crash is the root cause; otherwise it's a bad manifest.
           errorClass = result.status === 'ok' ? 'manifestInvalid' : 'workerError';
           message = (verdict.problems ?? ['manifest missing or invalid']).join('; ');
+          // Lead with the process root cause: "manifest not readable" alone
+          // hides e.g. a CLI that aborted its goal on an unavailable model
+          // (set with status ok too when the abort came after the manifest).
+          if (result.failureDetail) message = `${result.failureDetail}; ${message}`;
         } else {
           // Manifest is structurally valid but declares failure (or the
           // process failed despite an ok manifest) — surface the node's own
@@ -3580,10 +3592,16 @@ export async function runWorkflow(
               retryable = m.error.retryable;
             }
           } else {
-            message = 'runNode reported process failure';
+            message = result.failureDetail
+              ? `${result.failureDetail}; runNode reported process failure`
+              : 'runNode reported process failure';
           }
         }
-        const kind = classifyTerminal(errorClass, { selfReportedFail, retryable });
+        // A pool error marked retryable (e.g. a CLI startup dialog) needs a
+        // human step first: block for a manual retry, never fail outright.
+        const kind = result.status === 'fail' && result.error?.retryable === true
+          ? 'blocked'
+          : classifyTerminal(errorClass, { selfReportedFail, retryable });
         if (kind === 'blocked') {
           // Runtime human-ask: a self-reported block carrying ASK_HUMAN_ERROR_CODE
           // means the agent wrote a question to ask.json and stopped.  Surface
@@ -3597,11 +3615,13 @@ export async function runWorkflow(
             type: 'nodeBlocked',
             nodeId: node.id, ...(instanceId ? { instanceId } : {}), attemptId, errorClass, errorCode, message,
             ...(ask ? { ask } : {}),
+            ...(result.runtime ? { runtime: result.runtime } : {}),
           });
         } else {
           appendWorkerOutcome({
             type: 'nodeFailed',
             nodeId: node.id, ...(instanceId ? { instanceId } : {}), attemptId, errorClass, errorCode, message,
+            ...(result.runtime ? { runtime: result.runtime } : {}),
           });
         }
       })

@@ -4,6 +4,7 @@ import { builtinSkillContent, builtinSkillEntries, isWithheldFromWorkflowNodeSes
 import type { SessionSkillManifest } from './types.js';
 import { whiteboardEnabled } from '../../services/whiteboard-store.js';
 import { workflowSessionKind } from '../../workflows/session-kind.js';
+import { findActiveSessionIdByCliSessionId } from '../../services/session-store.js';
 
 export interface SkillCommandResult {
   code: number;
@@ -13,6 +14,43 @@ export interface SkillCommandResult {
 
 function sessionIdFromEnv(env: Record<string, string | undefined>): string | undefined {
   return env.BOTMUX_SESSION_ID;
+}
+
+/** Doubao native conversation ids are decimal snowflakes. Mirrors
+ *  DOUBAO_SESSION_ID in adapters/cli/doubao.ts; kept local so the lightweight
+ *  skill CLI path does not pull in the TUI adapter module. */
+const DOUBAO_CONVERSATION_ID_RE = /^\d{10,24}$/;
+
+/** Reverse lookup handed to resolveSessionId. Kept narrower than the real
+ *  store function (no dataDir) so the gating logic can be tested with a plain
+ *  recording fake instead of a SQLite fixture. */
+export type CliSessionIdLookup = (opts: { cliId: string; cliSessionId: string }) => string | undefined;
+
+/**
+ * Resolve the owning botmux session for a skill invocation.
+ *
+ * Normally BOTMUX_SESSION_ID is inherited from the CLI's tool shell. Doubao's
+ * sbox launches tool shells from the shared resident service with a sanitized
+ * environment (BOTMUX_SESSION_ID/BASH_ENV are stripped, no config knob exists),
+ * but it keeps the native conversation id in MCP_VM_CONVERSATION_ID. Map that
+ * back to the botmux session via the persisted doubao cliSessionId binding.
+ * Unknown / ambiguous / malformed ids stay undefined so the caller fails
+ * closed; any other CLI keeps the env-only path untouched.
+ */
+export function resolveSessionId(
+  env: Record<string, string | undefined>,
+  lookup: CliSessionIdLookup = findActiveSessionIdByCliSessionId,
+): string | undefined {
+  const explicit = env.BOTMUX_SESSION_ID?.trim();
+  if (explicit) return explicit;
+  const nativeId = env.MCP_VM_CONVERSATION_ID?.trim();
+  if (!nativeId || !DOUBAO_CONVERSATION_ID_RE.test(nativeId)) return undefined;
+  try {
+    return lookup({ cliId: 'doubao', cliSessionId: nativeId });
+  } catch {
+    // An unreadable session store must not guess a session: fail closed.
+    return undefined;
+  }
 }
 
 /** name\tdescription lines for the built-in botmux bridge skills — the ones the
@@ -47,6 +85,13 @@ export function runSkillSessionCommand(
   env: Record<string, string | undefined> = process.env,
 ): SkillCommandResult {
   if (isSkillHelpRequest(args)) return { code: 0, stdout: skillUsage(), stderr: '' };
+  // doubao sbox shells arrive without BOTMUX_SESSION_ID; resolve it from the
+  // native conversation id and expose it through the canonical env so manifest
+  // lookup and downstream helpers observe the same session identity.
+  const resolvedSessionId = resolveSessionId(env);
+  if (resolvedSessionId && resolvedSessionId !== env.BOTMUX_SESSION_ID) {
+    env = { ...env, BOTMUX_SESSION_ID: resolvedSessionId };
+  }
   const sub = args[0] ?? 'list';
   // A session executing a workflow node does that node itself: it is not
   // offered the multi-bot dispatch skills or the workflow skills its kind does
@@ -161,14 +206,24 @@ function unavailableSkillReason(
   err: any,
   env: Record<string, string | undefined>,
 ): string | null {
-  const skill = name ? manifest.prioritySkills.find((candidate) => candidate.name === name) : undefined;
-  if (!skill || skill.snapshotOf || skill.source?.type === 'project') return null;
+  if (!name) return null;
+  const skill = manifest.prioritySkills.find((candidate) => candidate.name === name);
+  if (!skill) {
+    const skipped = manifest.diagnostics.find((d) => d.skillName === name && d.code === 'skill_source_missing');
+    if (skipped) return `skill ${name} was skipped at session start because its source is unavailable: ${skipped.message}`;
+    return null;
+  }
+  if (skill.snapshotOf || skill.source?.type === 'project') return null;
   if (!['ENOENT', 'EACCES', 'EPERM', 'ENOTDIR', 'ELOOP'].includes(err?.code)) return null;
   const sandboxed = env.BOTMUX_READ_ISOLATION === '1';
   const where = sandboxed ? 'inside this sandboxed session' : 'from this session';
   const failed = manifest.diagnostics.find((d) => d.skillName === skill.name && d.level === 'error'
     && d.code.startsWith('skill_snapshot_'));
   if (failed) return `skill ${skill.name} is not available ${where}: ${failed.message}`;
+  if (!sandboxed && err?.code === 'ENOENT') {
+    return `skill ${skill.name} (${skill.source?.type ?? 'unknown'}) source path no longer exists (${skill.rootDir}) — `
+      + 'reinstall it in copy mode (`botmux skills install <path>` without --link) or run `botmux skills doctor`.';
+  }
   return `skill ${skill.name} is a linked/external skill (source ${skill.source?.type ?? 'unknown'}: ${skill.rootDir}) and is not available ${where} — `
     + 'only skills installed into the botmux skill store are snapshotted into sandboxed sessions. '
     + 'Install it in copy mode (`botmux skills install <path>` without --link) to use it here.';

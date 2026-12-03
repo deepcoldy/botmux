@@ -277,6 +277,156 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line
     expect(messages.some(message => message.type === 'error')).toBe(false);
   });
 
+  it.each([
+    { outcome: 'final', duringHostRestore: false },
+    { outcome: 'failure', duringHostRestore: false },
+    { outcome: 'final', duringHostRestore: true },
+    { outcome: 'restore-error', duringHostRestore: true },
+  ] as const)('suppresses a recovered $outcome after cancellation (during host restore=$duringHostRestore)', async ({ outcome, duringHostRestore }) => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-remote-cancel-recovery-'));
+    tempDirs.push(root);
+    const turnId = 'schedule:remote-cancel-recovery';
+    const commandsPath = join(root, 'commands.jsonl');
+    const releaseReadyPath = join(root, 'release-ready');
+    const releaseTerminalPath = join(root, 'release-terminal');
+    const terminalEmittedPath = join(root, 'terminal-emitted');
+    const provider = join(root, 'provider.mjs');
+    writeFileSync(provider, `#!/usr/bin/env node
+import fs from 'node:fs';
+import readline from 'node:readline';
+const protocol = 'botmux.remote-runner';
+const version = 1;
+const emit = event => process.stdout.write(JSON.stringify({ protocol, version, ...event }) + '\\n');
+const readyTimer = setInterval(() => {
+  if (!globalThis.resumeRequestId || !fs.existsSync(${JSON.stringify(releaseReadyPath)})) return;
+  clearInterval(readyTimer);
+  const state = { version: 1, provider: 'cancel-recovery-provider', generation: 7, remoteSessionId: 'remote-7', agentThreadId: 'thread-7' };
+  emit({ type: 'ready', requestId: globalThis.resumeRequestId, state, recoveredTurn: { turnId: ${JSON.stringify(turnId)}, generation: 7, dispatchAttempt: 3, startedAtMs: 1000 } });
+  const terminalTimer = setInterval(() => {
+    if (!fs.existsSync(${JSON.stringify(releaseTerminalPath)})) return;
+    clearInterval(terminalTimer);
+    if (${JSON.stringify(outcome)} !== 'failure') {
+      emit({ type: 'final', turnId: ${JSON.stringify(turnId)}, content: 'RECOVERED_AFTER_CANCEL', state });
+    } else {
+      emit({ type: 'failure', turnId: ${JSON.stringify(turnId)}, status: 'failed', code: 'cancel_probe_failure', message: 'late failure after cancellation', retryable: false });
+    }
+    fs.writeFileSync(${JSON.stringify(terminalEmittedPath)}, 'emitted\\n');
+  }, 10);
+  terminalTimer.unref();
+}, 10);
+readyTimer.unref();
+readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', line => {
+  const command = JSON.parse(line);
+  fs.appendFileSync(${JSON.stringify(commandsPath)}, JSON.stringify(command) + '\\n');
+  if (command.type === 'hello') {
+    emit({ type: 'hello', requestId: command.requestId, provider: 'cancel-recovery-provider', capabilities: ['start','resume','turn','cancel','detach','reattach','status','turn_recovery'] });
+  } else if (command.type === 'resume') {
+    globalThis.resumeRequestId = command.requestId;
+  } else if (command.type === 'cancel') {
+    emit({ type: 'status', requestId: command.requestId, status: 'closed' });
+  }
+});
+const keepAlive = setInterval(() => {}, 1000);
+process.stdin.on('end', () => { clearInterval(keepAlive); process.exit(0); });
+`);
+    chmodSync(provider, 0o755);
+    writeFileSync(commandsPath, '');
+    const dataDir = join(root, 'data');
+    const botsPath = join(root, 'bots.json');
+    writeFileSync(botsPath, JSON.stringify([{
+      larkAppId: 'app_remote_cancel_recovery', larkAppSecret: 'secret',
+      cliId: 'remote-runner', backendType: 'remote-runner', cliPathOverride: provider,
+      remoteRunner: {
+        expectedProvider: 'cancel-recovery-provider',
+        requiredCapabilities: ['start','resume','turn','cancel','detach','reattach','status','turn_recovery'],
+      },
+    }]));
+    const messages: WorkerToDaemon[] = [];
+    const logs: string[] = [];
+    let pendingLinkRefRequestId: string | undefined;
+    const child = spawnTsScript(resolve('src/worker.ts'), [], {
+      cwd: resolve('.'),
+      env: {
+        ...process.env,
+        HOME: root,
+        SESSION_DATA_DIR: dataDir,
+        BOTS_CONFIG: botsPath,
+        BOTMUX_SESSION_ID: 'sid-remote-cancel-recovery',
+        LARK_APP_ID: 'app_remote_cancel_recovery',
+        LARK_APP_SECRET: 'secret',
+      },
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    });
+    children.push(child);
+    child.stdout?.on('data', chunk => logs.push(String(chunk)));
+    child.stderr?.on('data', chunk => logs.push(String(chunk)));
+    child.on('message', raw => {
+      const message = raw as WorkerToDaemon;
+      messages.push(message);
+      if (message.type === 'link_ref_restore_mode') {
+        if (duringHostRestore) pendingLinkRefRequestId = message.requestId;
+        else child.send({ type: 'link_ref_restore_mode_result', requestId: message.requestId, mode: 'enabled' } satisfies DaemonToWorker);
+      }
+    });
+    child.send({
+      type: 'init', sessionId: 'sid-remote-cancel-recovery', chatId: 'oc_remote_cancel_recovery',
+      rootMessageId: 'om_remote_cancel_recovery', workingDir: root,
+      cliId: 'remote-runner', cliPathOverride: provider, backendType: 'remote-runner',
+      backendConfig: {
+        expectedProvider: 'cancel-recovery-provider',
+        requiredCapabilities: ['start','resume','turn','cancel','detach','reattach','status','turn_recovery'],
+      },
+      remoteBackendState: { version: 1, provider: 'cancel-recovery-provider', generation: 7, remoteSessionId: 'remote-7', agentThreadId: 'thread-7' },
+      prompt: 'opening whose submission evidence was lost', turnId, dispatchAttempt: 3,
+      queuedActivationToken: 'tok-remote-cancel-recovery', larkAppId: 'app_remote_cancel_recovery', larkAppSecret: 'secret',
+    } satisfies DaemonToWorker);
+    if (duringHostRestore) {
+      writeFileSync(releaseReadyPath, 'ready\n');
+      await waitFor(
+        () => pendingLinkRefRequestId !== undefined,
+        () => `recovered host restore did not begin\n${logs.join('')}\n${JSON.stringify(messages)}`,
+      );
+    }
+    child.send({ type: 'cancel_queued_turn', requestId: 'cancel-before-recovery', turnId, sessionCommand: { version: 2 } } satisfies DaemonToWorker);
+
+    await waitFor(
+      () => messages.some(message => message.type === 'queued_turn_cancel_result' && message.requestId === 'cancel-before-recovery'),
+      () => `remote cancellation did not settle\n${logs.join('')}\n${JSON.stringify(messages)}`,
+    );
+    expect(messages).toContainEqual(expect.objectContaining({
+      type: 'queued_turn_cancel_result', requestId: 'cancel-before-recovery', turnId, status: 'restart_required',
+    }));
+    if (duringHostRestore) {
+      if (outcome === 'restore-error') {
+        child.send({ type: 'link_ref_restore_mode_result', requestId: pendingLinkRefRequestId!, error: 'controlled_restore_failure' } as DaemonToWorker);
+      } else {
+        child.send({ type: 'link_ref_restore_mode_result', requestId: pendingLinkRefRequestId!, mode: 'enabled' } satisfies DaemonToWorker);
+      }
+    } else {
+      writeFileSync(releaseReadyPath, 'ready\n');
+    }
+    await waitFor(
+      () => messages.some(message => message.type === 'ready'),
+      () => `remote worker did not become ready\n${logs.join('')}\n${JSON.stringify(messages)}`,
+    );
+    writeFileSync(releaseTerminalPath, 'terminal\n');
+    await waitFor(
+      () => existsSync(terminalEmittedPath),
+      () => `provider did not emit its recovered ${outcome}\n${logs.join('')}`,
+    );
+    await new Promise<void>(resolveDelay => setTimeout(resolveDelay, 250));
+
+    const cancelResultIndex = messages.findIndex(message => message.type === 'queued_turn_cancel_result'
+      && message.requestId === 'cancel-before-recovery');
+    const afterCancel = messages.slice(cancelResultIndex + 1);
+    expect(afterCancel.filter(message => message.type === 'turn_input_committed' && message.turnId === turnId), JSON.stringify(messages)).toEqual([]);
+    expect(afterCancel.filter(message => message.type === 'queued_activation_submitted'), JSON.stringify(messages)).toEqual([]);
+    expect(afterCancel.filter(message => message.type === 'final_output' && message.turnId === turnId), JSON.stringify(messages)).toEqual([]);
+    expect(afterCancel.filter(message => message.type === 'turn_terminal' && message.turnId === turnId), `${JSON.stringify(messages)}\n${logs.join('')}`).toEqual([]);
+    const commands = readFileSync(commandsPath, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+    expect(commands.filter(command => command.type === 'turn')).toEqual([]);
+  });
+
   it('passes persisted provider state and defers a durable refork ACK until provider submission', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-remote-runner-resume-'));
     tempDirs.push(root);
@@ -900,5 +1050,152 @@ input.on('line', line => {
       () => child.exitCode !== null || child.signalCode !== null,
       () => `remote runner worker did not exit after close commit\n${logs.join('')}`,
     );
+  });
+});
+
+describe('delegated slash worker FIFO', () => {
+  it('delivers exact authenticated adopt/detach turns in order while the provider is busy', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-delegated-fifo-'));
+    tempDirs.push(root);
+    const commandsPath = join(root, 'commands.jsonl');
+    const releasePath = join(root, 'release-first-final');
+    const provider = join(root, 'provider.mjs');
+    // The real reference provider handles the contract; hold its first final
+    // at a controllable transport boundary so successor admission overlaps it.
+    writeFileSync(provider, `#!/usr/bin/env node
+import fs from 'node:fs';
+const write = process.stdout.write.bind(process.stdout);
+process.stdin.on('data', data => fs.appendFileSync(${JSON.stringify(commandsPath)}, data));
+process.stdout.write = (data, ...args) => {
+  const event = JSON.parse(String(data));
+  if (event.type === 'final' && event.turnId === 'om_adopt_1') {
+    const timer = setInterval(() => {
+      if (!fs.existsSync(${JSON.stringify(releasePath)})) return;
+      clearInterval(timer); write(data, ...args);
+    }, 5);
+    return true;
+  }
+  return write(data, ...args);
+};
+await import(${JSON.stringify(resolve('examples/remote-runner/reference-runner.mjs'))});
+`);
+    chmodSync(provider, 0o755);
+    const botsPath = join(root, 'bots.json');
+    writeFileSync(botsPath, JSON.stringify([{ larkAppId: 'cli_delegated', larkAppSecret: 'secret',
+      cliId: 'remote-runner', backendType: 'remote-runner', cliPathOverride: provider,
+      remoteRunner: { delegatedSlashCommands: ['/adopt', '/detach'] } }]));
+    const messages: WorkerToDaemon[] = [];
+    const logs: string[] = [];
+    const child = spawnTsScript(resolve('src/worker.ts'), [], { cwd: resolve('.'), env: {
+      ...process.env, HOME: root, SESSION_DATA_DIR: join(root, 'data'), BOTS_CONFIG: botsPath,
+      BOTMUX_SESSION_ID: 'sid-delegated', LARK_APP_ID: 'cli_delegated', LARK_APP_SECRET: 'secret',
+    }, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+    children.push(child);
+    child.stdout?.on('data', chunk => logs.push(String(chunk)));
+    child.stderr?.on('data', chunk => logs.push(String(chunk)));
+    child.on('message', raw => messages.push(raw as WorkerToDaemon));
+    const caller = { requestUserOpenId: 'ou_operator', requestLarkAppId: 'cli_delegated', senderType: 'user' as const };
+    const commands = () => existsSync(commandsPath)
+      ? readFileSync(commandsPath, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : [];
+    child.send({ type: 'init', sessionId: 'sid-delegated', chatId: 'oc_delegated', rootMessageId: 'om_root',
+      workingDir: root, cliId: 'remote-runner', cliPathOverride: provider, backendType: 'remote-runner',
+      backendConfig: { expectedProvider: 'reference', delegatedSlashCommands: ['/adopt', '/detach'] },
+      prompt: '/ADOPT  reference-thread:alpha', turnId: 'om_adopt_1', trustedCaller: caller,
+      larkAppId: 'cli_delegated', larkAppSecret: 'secret',
+    } satisfies DaemonToWorker);
+    await waitFor(() => commands().some(command => command.type === 'turn'), () => logs.join(''));
+    child.send({ type: 'message', content: '/DISCONNECT', turnId: 'om_detach_2', trustedCaller: caller } satisfies DaemonToWorker);
+    child.send({ type: 'message', content: '/adopt reference-thread:beta', turnId: 'om_adopt_3', trustedCaller: caller } satisfies DaemonToWorker);
+    await new Promise(resolveDelay => setTimeout(resolveDelay, 100));
+    expect(commands().filter(command => command.type === 'turn')).toHaveLength(1);
+    writeFileSync(releasePath, 'go');
+    await waitFor(() => messages.some(message => message.type === 'turn_terminal'
+      && message.turnId === 'om_adopt_3' && message.status === 'completed'),
+    () => `FIFO did not complete\n${logs.join('')}\n${JSON.stringify(messages)}`);
+    const turns = commands().filter(command => command.type === 'turn');
+    expect(turns.map(command => ({ content: command.content, turnId: command.turnId, trustedCaller: command.trustedCaller }))).toEqual([
+      { content: '/ADOPT  reference-thread:alpha', turnId: 'om_adopt_1', trustedCaller: caller },
+      { content: '/DISCONNECT', turnId: 'om_detach_2', trustedCaller: caller },
+      { content: '/adopt reference-thread:beta', turnId: 'om_adopt_3', trustedCaller: caller },
+    ]);
+    expect(commands().some(command => ['cancel', 'detach', 'terminal_input'].includes(command.type))).toBe(false);
+    const states = messages.filter(message => message.type === 'remote_backend_state');
+    expect(states.some(message => message.type === 'remote_backend_state' && !message.state.agentThreadId)).toBe(true);
+    expect(states.at(-1)).toMatchObject({ state: { agentThreadId: 'reference-thread:beta' } });
+  });
+});
+
+describe('delegated slash worker fast final', () => {
+  it('drains a queued successor when the provider ACK and final land in one stdout chunk', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-delegated-fast-final-'));
+    tempDirs.push(root);
+    const commandsPath = join(root, 'commands.jsonl');
+    const releasePath = join(root, 'release-first-turn');
+    const provider = join(root, 'provider.mjs');
+    // The first turn's busy ACK and final are written together, so the final
+    // re-arms readiness while flushPending still holds its mutex awaiting that
+    // ACK. The successor was queued during the hold and has no later idle edge.
+    writeFileSync(provider, `#!/usr/bin/env node
+import fs from 'node:fs';
+import readline from 'node:readline';
+const line = event => JSON.stringify({ protocol: 'botmux.remote-runner', version: 1, ...event }) + '\\n';
+const state = { version: 1, provider: 'fast', generation: 1, remoteSessionId: 'fast:1' };
+readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', raw => {
+  fs.appendFileSync(${JSON.stringify(commandsPath)}, raw + '\\n');
+  const command = JSON.parse(raw);
+  if (command.type === 'hello') return process.stdout.write(line({ type: 'hello', requestId: command.requestId, provider: 'fast',
+    capabilities: ['start', 'resume', 'turn', 'cancel', 'detach', 'reattach', 'status'] }));
+  if (command.type === 'start' || command.type === 'resume') return process.stdout.write(line({ type: 'ready', requestId: command.requestId, state }));
+  if (command.type === 'turn') {
+    const respond = () => process.stdout.write(line({ type: 'status', requestId: command.requestId, status: 'busy', state })
+      + line({ type: 'final', turnId: command.turnId, content: 'done ' + command.turnId, state }));
+    if (command.turnId !== 'om_fast_1') return respond();
+    const timer = setInterval(() => {
+      if (!fs.existsSync(${JSON.stringify(releasePath)})) return;
+      clearInterval(timer);
+      respond();
+    }, 5);
+    return;
+  }
+  if (command.type === 'cancel') return process.stdout.write(line({ type: 'status', requestId: command.requestId, status: 'closed', state }));
+  if (command.type === 'detach') return process.stdout.write(line({ type: 'status', requestId: command.requestId, status: 'detached', state }));
+  if (command.type === 'reattach' || command.type === 'status') return process.stdout.write(line({ type: 'status', requestId: command.requestId, status: 'ready', state }));
+});
+`);
+    chmodSync(provider, 0o755);
+    const botsPath = join(root, 'bots.json');
+    writeFileSync(botsPath, JSON.stringify([{ larkAppId: 'cli_fast_final', larkAppSecret: 'secret',
+      cliId: 'remote-runner', backendType: 'remote-runner', cliPathOverride: provider,
+      remoteRunner: { delegatedSlashCommands: ['/adopt', '/detach'] } }]));
+    const messages: WorkerToDaemon[] = [];
+    const logs: string[] = [];
+    const child = spawnTsScript(resolve('src/worker.ts'), [], { cwd: resolve('.'), env: {
+      ...process.env, HOME: root, SESSION_DATA_DIR: join(root, 'data'), BOTS_CONFIG: botsPath,
+      BOTMUX_SESSION_ID: 'sid-fast-final', LARK_APP_ID: 'cli_fast_final', LARK_APP_SECRET: 'secret',
+    }, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+    children.push(child);
+    child.stdout?.on('data', chunk => logs.push(String(chunk)));
+    child.stderr?.on('data', chunk => logs.push(String(chunk)));
+    child.on('message', raw => messages.push(raw as WorkerToDaemon));
+    const caller = { requestUserOpenId: 'ou_operator', requestLarkAppId: 'cli_fast_final', senderType: 'user' as const };
+    const turns = () => existsSync(commandsPath)
+      ? readFileSync(commandsPath, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+        .filter(command => command.type === 'turn').map(command => command.turnId) : [];
+    child.send({ type: 'init', sessionId: 'sid-fast-final', chatId: 'oc_fast_final', rootMessageId: 'om_root',
+      workingDir: root, cliId: 'remote-runner', cliPathOverride: provider, backendType: 'remote-runner',
+      backendConfig: { expectedProvider: 'fast', delegatedSlashCommands: ['/adopt', '/detach'] },
+      prompt: '/adopt alpha', turnId: 'om_fast_1', trustedCaller: caller,
+      larkAppId: 'cli_fast_final', larkAppSecret: 'secret',
+    } satisfies DaemonToWorker);
+    await waitFor(() => turns().includes('om_fast_1'), () => logs.join(''));
+    child.send({ type: 'message', content: '/detach', turnId: 'om_fast_2', trustedCaller: caller } satisfies DaemonToWorker);
+    await new Promise(resolveDelay => setTimeout(resolveDelay, 300));
+    expect(turns()).toEqual(['om_fast_1']);
+    writeFileSync(releasePath, 'go');
+    await waitFor(() => messages.some(message => message.type === 'turn_terminal'
+      && message.turnId === 'om_fast_2' && message.status === 'completed'),
+    () => `queued successor stranded after a same-chunk final\n${JSON.stringify(turns())}\n${logs.join('')}`);
+    expect(turns()).toEqual(['om_fast_1', 'om_fast_2']);
+    expect(messages.some(message => message.type === 'user_notify')).toBe(false);
   });
 });

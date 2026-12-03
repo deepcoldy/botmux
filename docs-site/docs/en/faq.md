@@ -20,7 +20,7 @@ Match your **symptom** first — each one has a different cause:
 | **No reaction at all** (not even an emoji) | Event subscription, release, or long connection not working | [A. No messages at all](#a-no-messages-at-all) |
 | Only **I (the owner)** can trigger it; others get an auth card or no reply | Others have no talk permission | [B. Others can't use it](#b-others-cant-use-it) |
 | It **only replies when @-mentioned** and you want it to reply without @ | The group's mention policy | [B. Others can't use it](#b-others-cant-use-it) |
-| The card says "working" and the terminal has output, but **nothing reaches Lark** | The model didn't call `botmux send` | [C. Terminal has output but nothing reached Lark](#c-terminal-has-output-but-nothing-reached-lark) |
+| The card says "working" and the terminal has output, but **nothing reaches Lark** | In send mode the model didn't call `botmux send`, or auto-forward final reply couldn't read the session record | [C. Terminal has output but nothing reached Lark](#c-terminal-has-output-but-nothing-reached-lark) |
 | The session **won't start**, and the first message errors with `zsh: parse error` | The login shell's startup file switches shells | [Session does not start](#session-does-not-start) |
 
 ### A. No messages at all
@@ -34,6 +34,51 @@ Check in order (PersonalAgent comes configured; normally you don't need to touch
 5. Once all of that checks out, run `botmux restart` from a clean shell.
 
 > To have an agent investigate, see "General troubleshooting approach" in [Common Pitfalls](/en/pitfalls): use `botmux logs` to find the launch command and reproduce it locally, then check the real error in the web terminal.
+
+#### Finish Open Platform setup manually {#manual-open-platform-setup}
+
+You need to finish the Open Platform configuration yourself when:
+
+- setup was run as `botmux setup --no-open-platform-auto`, explicitly skipping automatic configuration;
+- automatic configuration failed.
+
+Setup lists the remaining items and their links: enable bot capability, configure long-connection event subscriptions, import permissions, set the redirect URL, and create and publish a version. The full permission list is written to `~/.botmux/lark-scopes.json`. Choosing availability “Visible to me only” usually gets the version approved automatically. The checklist above covers the bot capability, `im.message.receive_v1`, `card.action.trigger`, and release required for ordinary messages.
+
+#### Let an AI run read-only diagnostics {#ai-diagnostics}
+
+Your installed AI CLI can inspect status and logs and suggest the most likely cause. First save the diagnostic task in a variable:
+
+```bash
+DIAG='botmux is not receiving messages in the Lark group. Diagnose read-only (do NOT change anything), run these in order and give the most likely cause + fix: botmux status (is the daemon running); botmux logs --lines 150 --no-follow (look for WebSocket connection failures, token/auth errors, permission errors 401/403/411/400, CLI spawn failures); cat ~/.botmux/bots.json (check AppID/Secret/CLI config); judge whether the long-lived WebSocket is blocked by a corporate network/proxy/firewall. Conclude at the end.'
+```
+
+Then run the line for your installed CLI:
+
+```bash
+claude -p "$DIAG" --allowedTools "Bash"   # Claude Code
+codex exec "$DIAG"                         # Codex
+coco  -p "$DIAG" --yolo                    # TRAE CLI 1.0 / CoCo (legacy)
+cursor-agent -p "$DIAG"                    # Cursor
+```
+
+All are non-interactive and print their conclusions before exiting. The `--allowedTools` / `--yolo` options only let the agent run commands to read logs.
+
+For manual troubleshooting, start with `botmux status`; after changing configuration, run `botmux restart`. If permissions are incomplete or the bot was built from an old app, recreate it with the latest `botmux setup` QR flow. If the long connection cannot get out, `botmux logs` usually shows a connection error. See [Common Pitfalls](/en/pitfalls) for more.
+
+#### Optional events: @ by editing, recall sync, disbanded groups {#optional-events}
+
+Missing any of these **does not affect ordinary messages**; only the related small feature. New bots subscribe to them automatically; for older bots, botmux tries to add them at startup using this machine's existing Open Platform login.
+
+| Event | Used for |
+|---|---|
+| `im.message.updated_v1` | Editing a message that didn't @ the bot to add the @, which then triggers a task |
+| `im.message.recalled_v1` | In group context sharing (`/context-sharing`), marking recalled messages in the record. Only added when that feature is on |
+| `im.chat.disbanded_v1` | Ending the bot's sessions in a group once it is disbanded (like `/close`: they can be resumed and worktrees are kept). Without it, those sessions are only closed at the next daemon restart |
+
+Things to note:
+
+- The startup top-up only adds events to the existing long-connection config. It does **not** change the delivery mode, change permissions, or publish a version. A log line saying the update request succeeded doesn't mean it's live. For production apps, review pending changes in the Open Platform, publish a version, then verify by editing a message that hasn't triggered the bot to add an @.
+- If the sender's chat access comes from team membership, an edited message also needs a contact lookup to get their `union_id`. This requires contact read permission (the default permission list includes `contact:user.id:readonly`) and the sender must be within the app's visibility scope. If the lookup fails, access is judged only by the original author's `open_id`; the editor's identity is never borrowed.
 
 ### B. Others can't use it
 
@@ -57,13 +102,15 @@ Full rules: [Permissions & Access](/en/permissions).
 
 ### C. Terminal has output but nothing reached Lark
 
-Output printed in the terminal is not the same as a message sent to Lark. For CLIs that send explicitly (Claude Code, Codex CLI, Antigravity, CoCo, and others), the model must run `botmux send` for the group to see anything:
+Output printed in the terminal is not the same as a message sent to Lark. First check how this bot delivers replies:
 
-- Every send needs one of `--mention-back`, `--mention`, or `--no-mention`; otherwise it errors and sends nothing.
-- If it only uses `echo` / `print`, or forgets `botmux send`, nothing goes out.
-- Pass multi-line content with a heredoc; don't write `"line one\nline two"`.
+- **Default (send) mode** (default for every CLI except Doubao): the model must run `botmux send` for the group to see anything.
+  - Every send needs one of `--mention-back`, `--mention`, or `--no-mention`; otherwise it errors and sends nothing.
+  - If it only uses `echo` / `print`, or forgets `botmux send`, nothing goes out.
+  - Pass multi-line content with a heredoc; don't write `"line one\nline two"`.
+- **Auto-forward final reply** (`replyDelivery: "transcript"`, opt-in; default for Doubao): botmux takes the turn's last answer from the CLI's session record and posts it. If nothing arrives, the session record usually wasn't read — the chat shows a notice that botmux couldn't read the turn; open the Web terminal for the result. You can also switch back to model-sent replies with `/botconfig set replyDelivery send`.
 
-Two cases where the model doesn't need to send by itself:
+Two more cases where the model doesn't need to send by itself:
 
 - **`codex-app`** (the Codex App protocol): botmux forwards the final reply automatically. Don't call `botmux send` for normal replies or they'll be posted twice; use it only for mid-turn progress, attachments, or @-mentioning another bot.
 - **Zero prompt injection mode** (`promptInjection: "none"`): botmux picks the final answer from the CLI's transcript and posts it to Lark. See [bots.json](/en/bots-json).
@@ -241,7 +288,7 @@ Pick one fix:
   PATH, nvm, and the like must live in the chosen shell's own startup file (such as `.zshrc`; for fish, `~/.config/fish/config.fish`).
 - **Fix the startup file**: only switch when you open a terminal by hand: `[ -z "$BASH_EXECUTION_STRING" ] && [ -t 1 ] && exec zsh` (put PATH, nvm, etc. before this line).
 
-Then run `botmux restart` and send another message. This only affects backends that start through a shell (`tmux` / `zellij` / `zmx`); the `pty` backend starts the CLI directly and isn't affected.
+Then run `botmux restart` and send another message. This only affects backends that start through a shell (`tmux` / `zellij` / `zmx` / `hc`); the `pty` backend starts the CLI directly and isn't affected.
 
 ### The Workbench or terminal won't load on my phone?
 

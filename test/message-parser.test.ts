@@ -7,8 +7,9 @@
  * Run:  pnpm vitest run test/message-parser.test.ts
  */
 import { describe, it, expect } from 'vitest';
-import { parseApiMessage, extractCardContent, extractResources, parseEventMessage, stripLeadingMentions, stripBotMentions, createImgNumberer, cardContentHasUpgradeFallback, isPureCardUpgradeFallback, mergeCardText, mentionOpenId, messageMentionsBot, extractPostAtParticipants, extractAudioMeta, AUDIO_PLACEHOLDER, CARD_EMBEDDED_PLACEHOLDER, isPlaceholderOnlyText, extractAuthoredMessageText, rawPlaceholderText, resolveMentions } from '../src/im/lark/message-parser.js';
+import { parseApiMessage, extractCardContent, extractResources, parseEventMessage, stripLeadingMentions, stripBotMentions, createImgNumberer, cardContentHasUpgradeFallback, isPureCardUpgradeFallback, mergeCardText, mentionOpenId, messageMentionsBot, extractPostAtParticipants, extractAudioMeta, AUDIO_PLACEHOLDER, CARD_EMBEDDED_PLACEHOLDER, isPlaceholderOnlyText, extractAuthoredMessageText, rawPlaceholderText, resolveMentions, unwrapParagraphWrappedText, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, extractShareChatId, formatShareChatPlaceholder } from '../src/im/lark/message-parser.js';
 import { buildMarkdownCard, buildReplyCardFooter, REPLY_CARD_FOOTER_MARKER } from '../src/im/lark/md-card.js';
+import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 import { stampBotmuxCallbackMarkers, hasBotmuxCallbackMarker, BOTMUX_CALLBACK_MARKER_KEY } from '../src/im/lark/callback-button-marker.js';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────
@@ -22,6 +23,77 @@ function makeMsg(msgType: string, content: object | string) {
     body: { content: typeof content === 'string' ? content : JSON.stringify(content) },
   };
 }
+
+describe('parseEventMessage sender identity', () => {
+  it('preserves the Feishu-stamped bot appId alongside unionId', () => {
+    const { parsed } = parseEventMessage({
+      sender: { sender_type: 'app', sender_id: { open_id: 'ou_ext', app_id: 'cli_ext', union_id: 'on_ext' } },
+      message: { message_id: 'om_ext', chat_id: 'oc_team', chat_type: 'group', message_type: 'text', content: JSON.stringify({ text: 'hello' }), create_time: '1000' },
+    });
+    expect(parsed).toMatchObject({ senderId: 'ou_ext', senderAppId: 'cli_ext', senderUnionId: 'on_ext', senderType: 'app' });
+  });
+});
+
+describe('structured mention keys in Feishu message text', () => {
+  const member = (key: string, name: string) => ({ key, name, id: { open_id: 'ou_' + key.slice(1) } });
+
+  function projections(text: string, mentions: ReturnType<typeof member>[]) {
+    const content = JSON.stringify({ text });
+    const { parsed } = parseEventMessage({
+      sender: { sender_type: 'user', sender_id: { open_id: 'ou_sender' } },
+      message: { message_id: 'om_mentions', chat_id: 'oc_team', chat_type: 'group', message_type: 'text', content, create_time: '1000', mentions },
+    });
+    const history = parseApiMessage({ ...makeMsg('text', content), mentions }, undefined, { resolveMentions: true });
+    expect(parsed.mentions?.map(row => row.openId)).toEqual(mentions.map(row => row.id.open_id));
+    return [parsed.content, history.content];
+  }
+
+  it('renders the full numbered key in live messages and REST history, in either metadata order', () => {
+    const mentions = [member('@_user_1', '小何'), member('@_user_10', '王明'), member('@_user_1000', '李·安')];
+    const input = '请「@_user_10」对接@_user_1、@_user_1000。再问@_user_10！';
+    const expected = '请「@王明」对接@小何、@李·安。再问@王明！';
+    for (const rows of [mentions, [...mentions].reverse()]) {
+      expect(projections(input, rows)).toEqual([expected, expected]);
+    }
+  });
+
+  it('never assigns a missing longer key to a known shorter one, including mixed inline at tags', () => {
+    const members = [member('@_user_1', '林一'), member('@_user_2', '周二')];
+    const expected = '确认：，交给 @林一';
+    expect(projections('确认：@_user_10，交给 <at id=ou_other_view></at>', members)).toEqual([expected, expected]);
+  });
+
+  it('reserves complete numbered tokens even alongside a custom prefix and Unicode punctuation', () => {
+    const members = [member('@_user_', '扩展'), member('@_user_10', '阿明'), member('@_user_10', '重复')];
+    const expected = '扩展 @扩展，@阿明！';
+    expect(projections('扩展 @_user_，@_user_10！@_user_1000', members)).toEqual([expected, expected]);
+  });
+
+  it('keeps a name containing literal at markup or a placeholder intact while rendering source tags', () => {
+    const members = [member('@_user_1', '小林<at id=all/>'), member('@_user_2', '陆</at>@_user_1')];
+    const expected = '@小林<at id=all/>，@陆</at>@_user_1，@所有人';
+    expect(projections('@_user_1，<at id=ou__user_2></at>，<at id=all/>', members)).toEqual([expected, expected]);
+  });
+
+  it('prefers an exact inline tag identity even when its label contains an unknown key', () => {
+    const members = [member('@_user_1', '王明')];
+    const expected = 'row    value @王明';
+    expect(projections('row    value <at id="ou__user_1">@_user_999</at>', members)).toEqual([expected, expected]);
+  });
+
+  it('removes an unknown key without flattening unrelated code indentation or a display name', () => {
+    const members = [member('@_user_1', 'Jan  Peter')];
+    const expected = '给 @Jan  Peter 看\n    sample()';
+    expect(projections('给 @_user_1 @_user_10 看\n    sample()', members)).toEqual([expected, expected]);
+  });
+
+  it('renders names as literal text without reinterpreting named members as new keys', () => {
+    const members = [member('@_user_1', "D$&/$'"), member('@_user_2', '@_user_1'), member('@ext.+', '何$&')];
+    const input = '问 @_user_2，与@_user_1、@ext.+ 确认';
+    const expected = "问 @@_user_1，与@D$&/$'、@何$& 确认";
+    expect(projections(input, members)).toEqual([expected, expected]);
+  });
+});
 
 // ─── API message metadata ─────────────────────────────────────────────────
 
@@ -1327,6 +1399,27 @@ describe('botmux internal callback buttons (🔊 语音总结 …) dropped from 
     expect(result.content).not.toContain('未来按钮');
   });
 
+  it('real streaming card with the key grid open: the keys toggle, key grid and 更多操作 panel do not leak unstamped', () => {
+    const card = buildStreamingCard(
+      'sid-1', 'om-1', 'https://term.example/t', 'title', 'screen text', 'working',
+      'claude-code', 'screenshot', 'nonce-1', undefined, false, false, 'zh', undefined,
+      undefined, true, undefined, undefined, undefined, undefined, undefined,
+      [], false, undefined, true,
+    );
+    expect(card).toContain('"toggle_keys_panel"');
+    expect(card).toContain('"term_action"');
+    expect(card).toContain('"collapsible_panel"');
+    const result = parseApiMessage(makeMsg('interactive', card));
+    expect(result.content).toContain('[🖥️ 打开 Web 终端](https://term.example/t)');
+    expect(result.content).not.toContain('终端按键');
+    for (const key of ['×', '^C', '⇥', '␣', '↵', '←', '↑', '↓', '→', '▲', '▼']) {
+      expect(result.content).not.toContain(`[${key}]`);
+    }
+    expect(card).toContain('隐藏输出');
+    expect(result.content).not.toContain('隐藏输出');
+    expect(result.content).not.toContain('导出文字');
+  });
+
   it('roundtrip: every callback button in a real egress-stamped card vanishes, jump URL stays', () => {
     // Full pipeline: stampBotmuxCallbackMarkers (what client.ts applies on
     // send/reply/ephemeral/update) → parseApiMessage (what the peer bot sees).
@@ -2550,5 +2643,134 @@ describe('resolveMentions & card <at id=...> tags', () => {
     const text = '```python\n    def foo():\n        return 42\n```\n<at id=ou_unknown></at>';
     const result = resolveMentions(text, []);
     expect(result).toBe('```python\n    def foo():\n        return 42\n```');
+  });
+});
+
+describe('paragraph-wrapped text unwrapping (<p>…</p>)', () => {
+  it('unwraps single and multi-paragraph <p>…</p> text in parseEventMessage, parseApiMessage, and rawPlaceholderText', () => {
+    const singleRaw = JSON.stringify({ text: '<p>继续推进下</p>' });
+    const multiRaw = JSON.stringify({ text: '<p>第一段</p><p>第二段</p>' });
+    const spacedMultiRaw = JSON.stringify({ text: '<p>a</p>\n<p>b</p>' });
+
+    expect(unwrapParagraphWrappedText('<p>继续推进下</p>')).toBe('继续推进下');
+    expect(unwrapParagraphWrappedText('<p>a</p><p>b</p>')).toBe('a\nb');
+    expect(unwrapParagraphWrappedTextContent(singleRaw)).toBe(JSON.stringify({ text: '继续推进下' }));
+    expect(unwrapParagraphWrappedTextContent(multiRaw)).toBe(JSON.stringify({ text: '第一段\n第二段' }));
+    expect(unwrapParagraphWrappedTextContent(spacedMultiRaw)).toBe(JSON.stringify({ text: 'a\nb' }));
+
+    const { parsed: singleEvent } = parseEventMessage({
+      sender: { sender_id: { open_id: 'ou_u' }, sender_type: 'user' },
+      message: {
+        message_id: 'om_p1',
+        message_type: 'text',
+        content: singleRaw,
+        chat_id: 'oc_c',
+        chat_type: 'group',
+        create_time: '1000',
+      },
+    } as any);
+    expect(singleEvent.content).toBe('继续推进下');
+    expect(parseApiMessage(makeMsg('text', { text: '<p>a</p><p>b</p>' })).content).toBe('a\nb');
+    expect(rawPlaceholderText('text', singleRaw)).toBe('继续推进下');
+    expect(extractAuthoredMessageText('text', multiRaw)).toBe('第一段\n第二段');
+  });
+
+  it('unwraps <p>/status</p> and <p>@_user_1 /status</p> so slash commands stay recognizable', () => {
+    const rawCmd = JSON.stringify({ text: '<p>/status</p>' });
+    expect(unwrapParagraphWrappedTextContent(rawCmd)).toBe(JSON.stringify({ text: '/status' }));
+
+    const rawMentionCmd = JSON.stringify({ text: '<p>@_user_1 /status</p>' });
+    const { parsed } = parseEventMessage({
+      sender: { sender_id: { open_id: 'ou_u' }, sender_type: 'user' },
+      message: {
+        message_id: 'om_pcmd',
+        message_type: 'text',
+        content: rawMentionCmd,
+        chat_id: 'oc_c',
+        chat_type: 'group',
+        create_time: '1000',
+        mentions: [{ key: '@_user_1', name: 'BotA', id: { open_id: 'ou_bot' } }],
+      },
+    } as any);
+    expect(parsed.content).toBe('@BotA /status');
+    expect(stripLeadingMentions(parsed.content, parsed.mentions)).toBe('/status');
+  });
+
+  it('preserves literal <p> text in technical discussions without false positives', () => {
+    const cases = [
+      '标签是 <p> 不是 <div>',
+      '前置文字 <p>中间</p>',
+      '<p>开头</p> 后置文字',
+      '<p>a</p> and <p>b</p>',
+      '<p>未闭合标签',
+    ];
+    for (const sample of cases) {
+      expect(unwrapParagraphWrappedText(sample)).toBe(sample);
+      const raw = JSON.stringify({ text: sample });
+      expect(unwrapParagraphWrappedTextContent(raw)).toBe(raw);
+      expect(parseApiMessage(makeMsg('text', { text: sample })).content).toBe(sample);
+    }
+  });
+
+  it('normalizeInboundTextEvent returns the original reference when unchanged and unwraps only text messages', () => {
+    const plain = {
+      message: { message_type: 'text', content: JSON.stringify({ text: '普通消息' }) },
+    };
+    expect(normalizeInboundTextEvent(plain)).toBe(plain);
+
+    const wrapped = {
+      message: { message_type: 'text', content: JSON.stringify({ text: '<p>继续推进下</p>' }) },
+    };
+    const normalized = normalizeInboundTextEvent(wrapped);
+    expect(normalized).not.toBe(wrapped);
+    expect(normalized.message.content).toBe(JSON.stringify({ text: '继续推进下' }));
+
+    const nonText = {
+      message: { message_type: 'share_chat', content: JSON.stringify({ chat_id: 'oc_123', text: '<p>x</p>' }) },
+    };
+    expect(normalizeInboundTextEvent(nonText)).toBe(nonText);
+  });
+});
+
+describe('share_chat message parsing', () => {
+  it('formats share_chat with chat_id fallback when chat name is unavailable', () => {
+    const chatId = 'oc_7fe75f3febb0561368395d896a1c6816';
+    const raw = JSON.stringify({ chat_id: chatId });
+    expect(extractShareChatId(raw)).toBe(chatId);
+    expect(formatShareChatPlaceholder(chatId)).toBe(`[分享群名片 (chat_id: ${chatId})]`);
+
+    const { parsed } = parseEventMessage({
+      sender: { sender_id: { open_id: 'ou_u' }, sender_type: 'user' },
+      message: {
+        message_id: 'om_share_chat_1',
+        message_type: 'share_chat',
+        content: raw,
+        chat_id: 'oc_current',
+        chat_type: 'group',
+        create_time: '1000',
+      },
+    } as any);
+    expect(parsed.content).toBe(`[分享群名片 (chat_id: ${chatId})]`);
+    expect(parseApiMessage(makeMsg('share_chat', { chat_id: chatId })).content).toBe(
+      `[分享群名片 (chat_id: ${chatId})]`,
+    );
+  });
+
+  it('formats share_chat with group name and preserves chat_id when name is present', () => {
+    const chatId = 'oc_7fe75f3febb0561368395d896a1c6816';
+    expect(formatShareChatPlaceholder(chatId, '架构讨论群')).toBe(`[分享群名片: 架构讨论群 (${chatId})]`);
+    expect(parseApiMessage(makeMsg('share_chat', { chat_id: chatId, chat_name: '架构讨论群' })).content).toBe(
+      `[分享群名片: 架构讨论群 (${chatId})]`,
+    );
+    expect(parseApiMessage(makeMsg('share_chat', { chat_id: chatId, chat_name: '', name: '研发群' })).content).toBe(
+      `[分享群名片: 研发群 (${chatId})]`,
+    );
+    expect(parseApiMessage(makeMsg('share_chat', 'not-json')).content).toBe('[分享群名片]');
+  });
+
+  it('classifies unnamed share_chat as placeholder-only while treating named share_chat as meaningful title input', () => {
+    expect(isPlaceholderOnlyText('[分享群名片]')).toBe(true);
+    expect(isPlaceholderOnlyText('[分享群名片 (chat_id: oc_123)]')).toBe(true);
+    expect(isPlaceholderOnlyText('[分享群名片: 架构讨论群 (oc_123)]')).toBe(false);
   });
 });

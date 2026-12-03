@@ -32,21 +32,17 @@ export function describeAxiosErr(err: any): string {
  * because the bot may be in the outer chat but not in the original chat the
  * nested merge_forward came from. The single-call design sidesteps that.
  */
-export async function buildForwardedTree(
+/**
+ * Fetch and recover all items for a `merge_forward` message in a single parent
+ * `im.v1.message.get` call (with fallback from `userCardContent:true` to `false`
+ * plus per-sub interactive card recovery). Shared between XML prompt rendering
+ * (`buildForwardedTree`) and the Dashboard structured session-history viewer.
+ */
+export async function fetchMergeForwardItems(
   larkAppId: string,
   rootMessageId: string,
-  numberer: ReturnType<typeof createImgNumberer>,
-  maxDepth: number,
   initialDetail?: { items?: any[] },
-): Promise<{ nodes: ForwardedNode[]; extraResources: MessageResource[] }> {
-  // Pass userCardContent:true so interactive sub-cards return their real v2
-  // body (schema/body/elements) instead of the simplified "请升级至最新版本"
-  // fallback. This combo 500s (Lark code 2200) on many merge_forward parents —
-  // still does as of Jun 2026 — so fall back to userCardContent:false on any
-  // error rather than dropping the whole forward tree. The false path returns
-  // rich cards as the placeholder shell; the per-sub recovery pass below then
-  // restores their real bodies for same-tenant subs (cross-tenant subs 232010
-  // and stay as the placeholder).
+): Promise<any[]> {
   let detail: any = Array.isArray(initialDetail?.items)
     && initialDetail.items.some(item => item?.message_id === rootMessageId) ? initialDetail : undefined;
   if (!detail) try {
@@ -55,24 +51,9 @@ export async function buildForwardedTree(
     logger.debug(`[merge_forward] userCardContent:true failed for ${rootMessageId}, falling back to false: ${describeAxiosErr(err)}`);
     detail = await getMessageDetail(larkAppId, rootMessageId, { userCardContent: false });
   }
-  // Card recovery/DSL unwrapping modifies items during this render. Do not
-  // mutate the caller's prefetched response or another consumer's render.
   const allItems: any[] = (detail?.items ?? []).map((item: any) => ({ ...item,
     ...(item.body ? { body: { ...item.body } } : {}) }));
-  const extraResources: MessageResource[] = [];
 
-  // Recover degraded interactive sub-cards. The parent fetch with
-  // userCardContent:true above 500s on many merge_forward parents (Lark
-  // server-side, code 2200) — we fall back to userCardContent:false, which
-  // returns RICH reply cards (long agent answers) as a bare "请升级至最新版本
-  // 客户端" placeholder + a single img. A PER-SUB refetch with
-  // userCardContent:true on the sub-message's OWN message_id recovers the full
-  // v2 body for SAME-tenant forwards (the common case — verified live: the bulk
-  // false call returns a 173-byte fallback shell, the per-sub true call returns
-  // the 6KB real body, code=0). Cross-tenant subs throw 232010 on the
-  // single-message endpoint — caught per-sub so we keep the simplified shape
-  // instead of dropping the card. Only subs that actually carry the fallback are
-  // refetched, so a successful true-first parent fetch costs zero extra calls.
   await Promise.all(
     allItems
       .filter(m => m?.msg_type === 'interactive' && cardContentHasUpgradeFallback(m.body?.content ?? ''))
@@ -89,6 +70,20 @@ export async function buildForwardedTree(
       }),
   );
 
+  return allItems;
+}
+
+export async function buildForwardedTree(
+  larkAppId: string,
+  rootMessageId: string,
+  numberer: ReturnType<typeof createImgNumberer>,
+  maxDepth: number,
+  initialDetail?: { items?: any[] },
+): Promise<{ nodes: ForwardedNode[]; extraResources: MessageResource[] }> {
+  const allItems = await fetchMergeForwardItems(larkAppId, rootMessageId, initialDetail);
+  const extraResources: MessageResource[] = [];
+  const resourcesByKey = new Map<string, MessageResource & { fallbackMessageIds: string[] }>();
+
   // Index children by upper_message_id for O(1) lookup during the walk.
   const childrenByParent = new Map<string, any[]>();
   for (const msg of allItems) {
@@ -99,7 +94,7 @@ export async function buildForwardedTree(
     childrenByParent.set(parent, list);
   }
 
-  function walk(parentId: string, depth: number): ForwardedNode[] {
+  function walk(parentId: string, depth: number, ancestors: string[] = []): ForwardedNode[] {
     const children = childrenByParent.get(parentId) ?? [];
     const nodes: ForwardedNode[] = [];
     for (const msg of children) {
@@ -125,14 +120,26 @@ export async function buildForwardedTree(
       }
 
       // Resources first so the numberer assigns [图片 N] in attachment order;
-      // text extraction below reuses those numbers. Do NOT override messageId —
-      // Lark requires the parent merge_forward's message_id to download
-      // resources (error 234003 if sub-message ID is used).
-      const subResources = extractResources(msg.msg_type ?? 'text', msg.body?.content ?? '', numberer);
-      extraResources.push(...subResources);
+      // text extraction below reuses those numbers. Keep the outer forward as
+      // the primary download ID: some forwards require it, while others return
+      // 234003 until the owning leaf or enclosing forward ID is used.
+      const subResources = extractResources(msg.msg_type ?? 'text', msg.body?.content ?? '');
+      const fallbackMessageIds = [...new Set([msg.message_id, parentId, ...ancestors])]
+        .filter((id): id is string => typeof id === 'string' && !!id && id !== rootMessageId);
+      for (const resource of subResources) {
+        const key = `${resource.type}:${resource.key}`;
+        const existing = resourcesByKey.get(key);
+        if (existing) {
+          existing.fallbackMessageIds = [...new Set([...existing.fallbackMessageIds, ...fallbackMessageIds])];
+        } else if (numberer.assign(key).isNew) {
+          const collected = { ...resource, fallbackMessageIds };
+          resourcesByKey.set(key, collected);
+          extraResources.push(collected);
+        }
+      }
 
       if (msg.msg_type === 'merge_forward' && depth < maxDepth) {
-        const inner = walk(msg.message_id, depth + 1);
+        const inner = walk(msg.message_id, depth + 1, [parentId, ...ancestors]);
         nodes.push({ senderOpenId, senderType, ...(senderName ? { senderName } : {}), children: inner });
       } else {
         const sub = parseApiMessage(msg, numberer);

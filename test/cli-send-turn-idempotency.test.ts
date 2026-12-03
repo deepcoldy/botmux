@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { execFileSync, spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -56,6 +56,31 @@ function createFixture(
 }
 
 describe('botmux send per-turn final idempotency', () => {
+  it('accepts a durable final for the current turn at its exact frozen destination', () => {
+    const turnId = 'om_turn_idempotency';
+    const f = createFixture(undefined, {
+      turnReplyContexts: {
+        [turnId]: { target: { mode: 'thread', rootMessageId: 'om_original_topic' } },
+      },
+    }, turnId);
+    try {
+      new TurnSendLedger(f.dataDir).enableHandoffFence({
+        larkAppId: 'cli_test', sessionId: f.sessionId, turnId,
+      }, true);
+
+      const attempt = f.run('final', 'answer');
+
+      expect(attempt.result.status, String(attempt.result.stderr)).toBe(0);
+      expect(attempt.requests).toHaveLength(1);
+      expect(attempt.requests[0]).toContain('/im/v1/messages/om_original_topic/reply');
+
+      const override = f.run('final', 'answer', ['--top-level']);
+      expect(override.result.status).toBe(2);
+      expect(override.requests).toHaveLength(0);
+      expect(String(override.result.stderr)).toContain('bound to the original conversation');
+    } finally { rmSync(f.root, { recursive: true, force: true }); }
+  }, 30_000);
+
   it('does not reserve or publish when a thread source has no message identity', () => {
     const f = createFixture('stop', { rootMessageId: '' });
     try {
@@ -204,7 +229,7 @@ describe('botmux send per-turn final idempotency', () => {
 
   it.each([
     ['another chat', ['--top-level', '--chat-id', 'oc_other']],
-    ['another mention target', ['--mention', 'ou_other:Other']],
+    ['another mention target', ['--mention', 'ou_bbb8a7001a23792d9ecee879da159939:Other']],
     ['voice instead of text', ['--voice']],
   ] as const)('refuses the same final body sent with %s instead of replaying success', (_label, args) => {
     const f = createFixture();
@@ -256,6 +281,61 @@ describe('botmux send per-turn final idempotency', () => {
       expect(String(changed.result.stderr)).toContain('本次请求的目标、提及或附件与已投递请求不同');
       expect(changed.requests).toHaveLength(0);
     } finally { rmSync(f.root, { recursive: true, force: true }); }
+  }, 40_000);
+
+  // The relay restages every attachment to relay-staging/<request id>-att<i>-<name>,
+  // so a retried final presents the same bytes under a new path and mtime.
+  function restage(f: { root: string }, attempt: number, name: string, bytes: string): string {
+    const path = join(f.root, 'relay-staging', `${attempt}0f3c-att0-${name}`);
+    mkdirSync(join(f.root, 'relay-staging'), { recursive: true });
+    writeFileSync(path, bytes);
+    utimesSync(path, attempt * 1000, attempt * 1000);
+    return path;
+  }
+
+  it.each([
+    ['file', (f: { root: string }, attempt: number, bytes: string) => ['--files', restage(f, attempt, 'report.md', bytes)]],
+    ['video', (f: { root: string }, attempt: number, bytes: string) => [
+      '--videos', restage(f, attempt, 'replay.mp4', bytes),
+      '--video-covers', restage(f, attempt, 'cover.png', `cover-${bytes}`),
+    ]],
+  ] as const)('replays a final with a %s attachment after the relay restages identical bytes', (_kind, attach) => {
+    const f = createFixture();
+    try {
+      const first = f.run('final', 'answer with attachment', attach(f, 1, 'same-bytes'));
+      expect(first.result.status, String(first.result.stderr)).toBe(0);
+      expect(first.requests.length).toBeGreaterThan(0);
+
+      const retry = f.run('final', 'answer with attachment', attach(f, 2, 'same-bytes'));
+      expect(retry.result.status, String(retry.result.stderr)).toBe(0);
+      expect(JSON.parse(String(retry.result.stdout).trim().split('\n').at(-1)!)).toMatchObject({ replayed: true });
+      expect(retry.requests).toHaveLength(0);
+
+      const changed = f.run('final', 'answer with attachment', attach(f, 3, 'other-bytes'));
+      expect(changed.result.status).toBe(2);
+      expect(String(changed.result.stderr)).toContain('本次请求的目标、提及或附件与已投递请求不同');
+      expect(changed.requests).toHaveLength(0);
+    } finally { rmSync(f.root, { recursive: true, force: true }); }
+  }, 60_000);
+
+  it('still sends a one-shot FIFO passed as --files on a durable final', () => {
+    const f = createFixture();
+    const fifo = join(f.root, 'pipe.md');
+    try { execFileSync('mkfifo', [fifo], { stdio: 'ignore' }); }
+    catch { rmSync(f.root, { recursive: true, force: true }); return; } // mkfifo unavailable — skip
+    const writer = spawn('sh', ['-c', `printf file-bytes > '${fifo}'`], { stdio: 'ignore' });
+    try {
+      const start = Date.now();
+      const r = f.run('final', 'answer with piped file', ['--files', fifo]);
+      expect(r.result.status, String(r.result.stderr)).toBe(0);
+      expect(r.requests.length).toBeGreaterThan(0);
+      // Hashing it for the fingerprint would consume the only read and leave
+      // the upload blocked until the spawn timeout (30s).
+      expect(Date.now() - start).toBeLessThan(10_000);
+    } finally {
+      writer.kill('SIGKILL');
+      rmSync(f.root, { recursive: true, force: true });
+    }
   }, 40_000);
 
   it('rejects a FIFO passed as --images on a durable final instead of hanging on the second read', () => {

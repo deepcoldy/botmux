@@ -39,6 +39,14 @@ export type V3ErrorClass =
 export type V3RunFailureReason = 'allSinksSkipped';
 export type V3BlockedRecovery = 'retry' | 'reviseWorkflow';
 
+export interface V3RuntimeAttestation {
+  cliId: string;
+  source: 'worker-active-runtime';
+  model: string | null;
+  reasoningEffort: string | null;
+  codexHome?: string;
+}
+
 export interface V3UncertainHostEffect {
   nodeId: string;
   instanceId: string;
@@ -131,10 +139,26 @@ export interface V3AutoProvenance {
  *  dependants ran out. */
 export type V3CheckpointReleaseReason = 'wakeTurnEnded' | 'wakeNotDelivered' | 'wakeSessionEnded' | 'holdTimeout';
 
+/** Authenticated run origin, supplied by the owning daemon, never IPC payload. */
+export type V3WorkflowGateOrigin = {
+  turnId: string;
+  ownerOpenId: string;
+  larkAppId: string;
+  chatId: string;
+  /** Required for relay/scheduled turns. Direct daemon-authenticated IM commands
+   *  may omit it only when the frozen run binding also has no live session. */
+  sessionId?: string;
+} & ({ kind: 'scheduled'; taskId: string } | { kind: 'chat' });
+
+export type V3WorkflowGateApproval = V3WorkflowGateOrigin & {
+  policy: 'workflowAutoApproveHumanGates';
+};
+
 export type V3Event =
   | {
       type: 'runStarted';
       runId: string;
+      workflowGateApproval?: V3WorkflowGateApproval;
       /** Stamped by a runtime executing goal nodes through bot sessions. */
       nodeExecutor?: 'bot';
     }
@@ -358,6 +382,7 @@ export type V3Event =
       instanceId?: string;
       attemptId: string;
       manifestPath: string;
+      runtime?: V3RuntimeAttestation;
     }
   | {
       type: 'nodeFailed';
@@ -367,6 +392,7 @@ export type V3Event =
       errorClass: V3ErrorClass;
       errorCode?: string;
       message?: string;
+      runtime?: V3RuntimeAttestation;
     }
   | {
       type: 'nodeBlocked';
@@ -376,6 +402,7 @@ export type V3Event =
       errorClass: V3ErrorClass;
       errorCode?: string;
       message?: string;
+      runtime?: V3RuntimeAttestation;
       recovery?: V3BlockedRecovery;
       ask?: GoalAsk;
       revisitTo?: string;
@@ -442,6 +469,7 @@ export type V3Event =
       resolution: 'approved' | 'rejected';
       by: string;
       selected?: string;
+      automaticApproval?: V3WorkflowGateApproval;
       hostApproval?: { attemptId: string; approvalDigest: string; inputHash: string };
     }
   | {

@@ -24,6 +24,7 @@ import {
   identityStorageModelForDaemonSession,
   recordWorkerIdentityDecision,
 } from '../src/core/worker-pool.js';
+import { headlessChatId } from '../src/services/headless-session-store.js';
 function sessionFixture(extra: Record<string, unknown> = {}): any {
   return {
     session: {
@@ -55,6 +56,20 @@ afterEach(() => {
 });
 
 describe('identityStorageModelForDaemonSession follows the worker report', () => {
+  it('withholds credentials when actual native spawn no longer matches the bot mode', () => {
+    const cfg = { larkAppId: 'cli_decision', apiOnly: false, backendType: 'pty', larkToolBinding: false };
+    vi.mocked(botRegistry.getBot).mockReturnValue({ config: cfg } as any);
+    const ds = sessionFixture();
+    recordWorkerIdentityDecision(ds, worker, 9, { model: 'proven', sandboxEngaged: false, loopbackShared: true,
+      cliExecution: { mode: 'native', executor: { kind: 'os-user', username: 'operator', uid: 1000 } } });
+    expect(identityStorageModelForDaemonSession(ds)).toBe('proven');
+    cfg.larkToolBinding = true;
+    expect(identityStorageModelForDaemonSession(ds)).toBe('single');
+    expect(identityDecisionConflict(ds)).toBeDefined();
+    cfg.larkToolBinding = false;
+    expect(identityStorageModelForDaemonSession(ds)).toBe('proven');
+  });
+
   it('defaults to single before any report regardless of frozen sandbox fields', () => {
     const ds = sessionFixture();
     expect(identityStorageModelForDaemonSession(ds)).toBe('single');
@@ -139,6 +154,30 @@ describe('fail-closed on impossible or malformed reports', () => {
       model: 'proven', sandboxEngaged: false, loopbackShared: true,
     });
     expect(identityDecisionConflict(ds)).toBeTruthy();
+    expect(identityStorageModelForDaemonSession(ds)).toBe('single');
+  });
+
+  it('honors a proven report from a verified headless session, whose worker runs the binding without chat transport', () => {
+    const ds = sessionFixture({
+      chatId: headlessChatId('hl_decision01'),
+      sessionExtra: { headless: { id: 'hl_decision01', source: 'cli', createdAt: '2026-11-08T00:00:00.000Z' } },
+    });
+    recordWorkerIdentityDecision(ds, worker, 9, {
+      model: 'proven', sandboxEngaged: false, loopbackShared: true,
+    });
+    expect(identityDecisionConflict(ds)).toBeUndefined();
+    expect(identityStorageModelForDaemonSession(ds)).toBe('proven');
+  });
+
+  it('refuses a proven report when the headless record does not own the session chat', () => {
+    const ds = sessionFixture({
+      chatId: headlessChatId('hl_someoneelse01'),
+      sessionExtra: { headless: { id: 'hl_decision01', source: 'cli', createdAt: '2026-11-08T00:00:00.000Z' } },
+    });
+    recordWorkerIdentityDecision(ds, worker, 9, {
+      model: 'proven', sandboxEngaged: false, loopbackShared: true,
+    });
+    expect(identityDecisionConflict(ds)).toMatch(/structurally cannot run proven/);
     expect(identityStorageModelForDaemonSession(ds)).toBe('single');
   });
 

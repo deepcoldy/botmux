@@ -17,9 +17,10 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, existsSync, writeFileSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import {
   prepareTriggerUserCliEnv,
+  publishedIdentityShape,
   renderIdentityEnv,
   renderIdentityWrapper,
   IDENTITY_DENIED_EXIT_CODE,
@@ -33,14 +34,17 @@ import {
   recallProvenIdentityContent,
   forgetProvenIdentityContent,
   sessionActiveTurnPath,
+  sessionIdentityBinDir,
   installIdentityWrapper,
   identityWrapperInstalled,
   renderGitAskpassScript,
+  renderGitCommitWrapper,
   installGitAskpass,
   gitIdentityConfigEnv,
   gitIdentityConfigPairs,
   applyTurnGitConfigEnv,
   prepareTurnGitConfigEnv,
+  type BytedCliIdentity,
 } from '../src/core/cli-identity.js';
 
 let dir: string;
@@ -48,6 +52,219 @@ beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'botmux-cli-identity-')); })
 afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
 
 const SESSION = 'sess-abc123';
+
+describe('per-turn git commit identity', () => {
+  it('looks up each commit, preserves authors on replay and refuses an unverified writer', () => {
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const repo = join(dir, 'repository');
+    const actor = join(dir, 'current actor');
+    const wrapper = join(dir, 'git');
+    writeFileSync(wrapper, renderGitCommitWrapper(realGit, ['cat', actor]), { mode: 0o755 });
+    const env = { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: '1' };
+    const git = (...args: string[]) => execFileSync(wrapper, ['-C', repo, ...args],
+      { env, encoding: 'utf8' }).trim();
+    const identity = () => git('log', '-1', '--format=%an <%ae> | %cn <%ce>');
+    execFileSync(realGit, ['init', '-q', '-b', 'main', repo], { env });
+    git('config', 'user.name', 'Host');
+    git('config', 'user.email', 'host@example.org');
+    git('config', 'author.email', 'host-author@example.org');
+    git('config', 'committer.email', 'host-committer@example.org');
+    writeFileSync(actor, 'one@example.org');
+    git('commit', '--allow-empty', '-m', 'one');
+    expect(identity()).toBe('one <one@example.org> | one <one@example.org>');
+    git('checkout', '-qb', 'topic');
+    writeFileSync(actor, 'two@example.org');
+    writeFileSync(join(repo, 'change'), 'two');
+    git('add', 'change');
+    git('commit', '-m', 'two');
+    expect(identity()).toBe('two <two@example.org> | two <two@example.org>');
+    git('checkout', '-q', 'main');
+    writeFileSync(actor, 'one@example.org');
+    git('cherry-pick', 'topic');
+    expect(identity()).toBe('two <two@example.org> | one <one@example.org>');
+    git('-c', 'user.email=explicit@example.org', 'commit', '--allow-empty',
+      '--author=Guest <guest@example.org>', '-m', 'override');
+    expect(identity()).toBe('Guest <guest@example.org> | one <explicit@example.org>');
+    const head = git('rev-parse', 'HEAD');
+    rmSync(actor);
+    expect(spawnSync(wrapper, ['-C', repo, 'commit', '--allow-empty', '-m', 'refused'], { env }).status).toBe(77);
+    expect(git('status', '--porcelain')).toBe('');
+    expect(git('rev-parse', 'HEAD')).toBe(head);
+  });
+
+  it('governs value-taking global options and ambient identity env vars', () => {
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const repo = join(dir, 'bypass-repo');
+    const actor = join(dir, 'bypass-actor');
+    const wrapper = join(dir, 'git');
+    writeFileSync(wrapper, renderGitCommitWrapper(realGit, ['cat', actor]), { mode: 0o755 });
+    const env = { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: '1' };
+    const git = (...args: string[]) => execFileSync(wrapper, ['-C', repo, ...args],
+      { env, encoding: 'utf8' }).trim();
+    const identity = () => git('log', '-1', '--format=%ae | %ce');
+    execFileSync(realGit, ['init', '-q', '-b', 'main', repo], { env });
+    git('config', 'user.name', 'Host');
+    git('config', 'user.email', 'host@example.org');
+    git('config', 'author.email', 'host-author@example.org');
+    git('config', 'committer.email', 'host-committer@example.org');
+    writeFileSync(actor, 'actor@example.org');
+
+    // A separate-argv global option used to terminate option parsing in the
+    // wrapper, so the commit subcommand passed through unwrapped and landed
+    // with the host's author/committer.
+    git('--shallow-file', join(dir, 'shallow'), 'commit', '--allow-empty', '-m', 'via-shallow-file');
+    expect(identity()).toBe('actor@example.org | actor@example.org');
+
+    // GIT_AUTHOR_*/GIT_COMMITTER_* outrank every -c config key in git; the
+    // wrapper must clear them so ambient shell exports cannot override the
+    // attested actor. Explicit argv overrides stay honored (covered above).
+    execFileSync(wrapper, ['-C', repo, 'commit', '--allow-empty', '-m', 'via-env'], {
+      env: {
+        ...env,
+        GIT_AUTHOR_NAME: 'Env Author', GIT_AUTHOR_EMAIL: 'env-author@example.org',
+        GIT_COMMITTER_NAME: 'Env Committer', GIT_COMMITTER_EMAIL: 'env-committer@example.org',
+      },
+      encoding: 'utf8',
+    });
+    expect(identity()).toBe('actor@example.org | actor@example.org');
+
+    // Parser-level guard for a value-taking global that this git version may
+    // not itself accept: with no resolvable actor the wrapper must refuse (77)
+    // before git runs, proving the option consumed its value instead of
+    // falling through to passthrough (which would surface git's own error).
+    rmSync(actor);
+    const unknownGlobal = spawnSync(wrapper,
+      ['-C', repo, '--replace-git-ref', 'refs/replace/x', 'commit', '--allow-empty', '-m', 'x'],
+      { env, encoding: 'utf8' });
+    expect(unknownGlobal.status).toBe(77);
+  });
+
+  it('keeps Git attribution enabled when worker filtering leaves no ordinary tools', () => {
+    const env: NodeJS.ProcessEnv = { PATH: process.env.PATH };
+    prepareTriggerUserCliEnv(env, dir, SESSION, {
+      enabled: true, tools: ['bytedcli'], gitCommitIdentity: true,
+    }, () => {}, 'single');
+    const wrapper = join(env.BOTMUX_IDENTITY_BIN!, 'git');
+    expect(existsSync(wrapper)).toBe(true);
+
+    // This is the exact shape after bound-Lark worker filtering hands lark-cli
+    // to its dedicated binding. The Git opt-in must survive both cleanup and
+    // the installation early return, independently of ordinary tools.
+    const filtered = { enabled: true, tools: [], gitCommitIdentity: true };
+    prepareTriggerUserCliEnv(env, dir, SESSION, filtered, () => {}, 'single');
+    expect(existsSync(wrapper)).toBe(true);
+
+    // A failed re-install must not expose the cleanup half of the write: the
+    // previously working wrapper stays until the replacement can be rendered.
+    const path = env.PATH;
+    try {
+      env.PATH = join(dir, 'no-git-on-path');
+      expect(() => prepareTriggerUserCliEnv(env, dir, SESSION, filtered, () => {}, 'single'))
+        .toThrow(/requires git on PATH/);
+      expect(existsSync(wrapper)).toBe(true);
+    } finally {
+      env.PATH = path;
+    }
+
+    prepareTriggerUserCliEnv(env, dir, SESSION, { ...filtered, gitCommitIdentity: false }, () => {}, 'single');
+    expect(existsSync(wrapper)).toBe(false);
+
+    const freshEnv: NodeJS.ProcessEnv = { PATH: process.env.PATH };
+    prepareTriggerUserCliEnv(freshEnv, dir, SESSION, filtered, () => {}, 'single');
+    expect(existsSync(wrapper)).toBe(true);
+    expect(freshEnv.PATH?.split(delimiter)).toContain(freshEnv.BOTMUX_IDENTITY_BIN);
+  });
+
+  it('refuses BOTMUX_AS on managed writes without changing other Git commands', () => {
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const repo = join(dir, 'speaker-repo');
+    const actor = join(dir, 'speaker-actor');
+    const wrapper = join(dir, 'git');
+    writeFileSync(wrapper, renderGitCommitWrapper(realGit, ['cat', actor]), { mode: 0o755 });
+    writeFileSync(actor, 'actor@example.org');
+    const env = { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: '1' };
+    const git = (...args: string[]) => execFileSync(realGit, ['-C', repo, ...args], { env, encoding: 'utf8' }).trim();
+    execFileSync(realGit, ['init', '-q', repo], { env });
+    git('config', 'user.name', 'Host');
+    git('config', 'user.email', 'host@example.org');
+    git('commit', '--allow-empty', '-m', 'base');
+    const head = git('rev-parse', 'HEAD');
+
+    const asEnv = { ...env, BOTMUX_AS: 'ou_other' };
+    const denied = spawnSync(wrapper, ['-C', repo, 'commit', '--allow-empty', '-m', 'wrong-speaker'], {
+      env: asEnv, encoding: 'utf8',
+    });
+    expect(denied.status).toBe(77);
+    expect(git('rev-parse', 'HEAD')).toBe(head);
+
+    // The guard belongs only to commit-family writes. In particular it must
+    // not disable ordinary reads or the separate speaker-aware push flow.
+    expect(spawnSync(wrapper, ['-C', repo, 'status', '--porcelain'], { env: asEnv }).status).toBe(0);
+    expect(spawnSync(wrapper, ['-C', repo, 'commit', '--allow-empty', '-m', 'empty-as'], {
+      env: { ...env, BOTMUX_AS: '' },
+    }).status).toBe(0);
+    expect(git('log', '-1', '--format=%ae | %ce')).toBe('actor@example.org | actor@example.org');
+  });
+
+  it('keeps governing the subcommand after --exec-path=<path>', () => {
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const execPath = execFileSync(realGit, ['--exec-path'], { encoding: 'utf8' }).trim();
+    const repo = join(dir, 'exec-path-repo');
+    const actor = join(dir, 'exec-path-actor');
+    const wrapper = join(dir, 'git');
+    writeFileSync(wrapper, renderGitCommitWrapper(realGit, ['cat', actor]), { mode: 0o755 });
+    const env = { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: '1' };
+    const git = (...args: string[]) => execFileSync(realGit, ['-C', repo, ...args], { env, encoding: 'utf8' }).trim();
+    execFileSync(realGit, ['init', '-q', repo], { env });
+    git('config', 'user.name', 'Host');
+    git('config', 'user.email', 'host@example.org');
+    git('commit', '--allow-empty', '-m', 'base');
+    const head = git('rev-parse', 'HEAD');
+    const args = [`--exec-path=${execPath}`, '-C', repo, 'commit', '--allow-empty', '-m', 'via-exec-path'];
+
+    // Unlike bare --exec-path, the equals form selects Git's core directory and
+    // then RUNS the subcommand. It must never become an actor/BOTMUX_AS bypass.
+    const denied = spawnSync(wrapper, args, { env, encoding: 'utf8' });
+    expect(denied.status).toBe(77);
+    expect(git('rev-parse', 'HEAD')).toBe(head);
+
+    writeFileSync(actor, 'actor@example.org');
+    const allowed = spawnSync(wrapper, args, { env, encoding: 'utf8' });
+    expect(allowed.status).toBe(0);
+    expect(git('log', '-1', '--format=%ae | %ce')).toBe('actor@example.org | actor@example.org');
+  });
+
+  it('passes through terminal global information options without an actor', () => {
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const wrapper = join(dir, 'git');
+    writeFileSync(wrapper, renderGitCommitWrapper(realGit, ['cat', join(dir, 'missing-actor')]), { mode: 0o755 });
+    const env = {
+      PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: '1',
+      GIT_PAGER: 'cat', PAGER: 'cat', MANPAGER: 'cat',
+    };
+    for (const args of [
+      ['--help', 'commit'], ['-h', 'commit'], ['--version', 'commit'],
+      ['--exec-path', 'commit'], ['--html-path', 'commit'],
+      ['--man-path', 'commit'], ['--info-path', 'commit'], ['--list-cmds=main', 'commit'],
+    ]) {
+      const expected = spawnSync(realGit, args, { env, encoding: 'utf8' });
+      expect(expected.status, args.join(' ')).toBe(0);
+      const actual = spawnSync(wrapper, args, { env, encoding: 'utf8' });
+      expect(actual.status, args.join(' ')).toBe(0);
+      expect(actual.stdout).toBe(expected.stdout);
+    }
+  });
+
+  it('installs the wrapper only for opted-in sessions and removes it on respawn', () => {
+    const env: NodeJS.ProcessEnv = { PATH: process.env.PATH };
+    const policy = { enabled: true, tools: ['bytedcli' as const], gitCommitIdentity: true };
+    prepareTriggerUserCliEnv(env, dir, SESSION, policy, () => {}, 'single');
+    const wrapper = join(env.BOTMUX_IDENTITY_BIN!, 'git');
+    expect(readFileSync(wrapper, 'utf8')).toContain('--git-actor-email');
+    prepareTriggerUserCliEnv(env, dir, SESSION, { ...policy, gitCommitIdentity: false }, () => {}, 'single');
+    expect(existsSync(wrapper)).toBe(false);
+  });
+});
 
 describe('renderIdentityEnv', () => {
   it('emits the pair lark-cli needs — token alone makes it refuse outright', () => {
@@ -235,7 +452,7 @@ describe('clearSessionIdentity', () => {
 describe('tmux env passthrough covers the identity vars', () => {
   it('forwards the shim and git-attribution vars into a pane', async () => {
     const { BOTMUX_INJECTED_ENV_KEYS } = await import('../src/utils/child-env.js');
-    for (const key of ['BOTMUX_IDENTITY_BIN', 'ZDOTDIR', 'BASH_ENV', 'GIT_ASKPASS', 'GIT_CONFIG_COUNT']) {
+    for (const key of ['BOTMUX_IDENTITY_BIN', 'BOTMUX_WRAPPER_BIN', 'ZDOTDIR', 'BASH_ENV', 'GIT_ASKPASS', 'GIT_CONFIG_COUNT']) {
       expect(BOTMUX_INJECTED_ENV_KEYS).toContain(key);
     }
   });
@@ -306,6 +523,70 @@ describe('applyTurnGitConfigEnv resets the direct-exec channel', () => {
 });
 
 describe('prepareTriggerUserCliEnv returns the turn git-config carrier', () => {
+  it('refuses machine credentials for managed Git on single-snapshot sessions, including when bytedcli is absent', () => {
+    const env: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: join(dir, 'gitconfig'), GIT_TERMINAL_PROMPT: '0',
+    };
+    writeFileSync(env.GIT_CONFIG_GLOBAL!, '[credential]\n'
+      + '\thelper = "!f() { echo username=machine; echo password=machine-token; }; f"\n');
+    const policy = { enabled: true, tools: ['bytedcli'] as const, gitHost: 'git.example.com' };
+    prepareTurnGitConfigEnv(env, dir, SESSION, { ...policy, tools: [...policy.tools] }, () => {}, 'single');
+    const fill = () => spawnSync('git', ['credential', 'fill'], {
+      cwd: dir, env, encoding: 'utf8', input: 'protocol=https\nhost=git.example.com\n\n',
+    });
+    publishActiveTurn(dir, SESSION, 'om_before');
+    expect(fill().stdout).toContain('username=machine');
+    publishActiveTurn(dir, SESSION, 'trg_runas_webhook_first');
+    const denied = fill();
+    expect(denied.status).not.toBe(0);
+    expect(denied.stdout).not.toContain('machine-token');
+    publishActiveTurn(dir, SESSION, 'om_after');
+    expect(fill().stdout).toContain('username=machine');
+  });
+
+  it('refuses a queued Webhook identity in a single-snapshot wrapper even when the live arrival names the same person', () => {
+    const real = join(dir, 'tool');
+    const wrapper = join(dir, 'bytedcli');
+    writeFileSync(real, '#!/bin/sh\nprintf called\n', { mode: 0o700 });
+    writeFileSync(wrapper, renderIdentityWrapper('bytedcli', real, 'single'), { mode: 0o700 });
+    const openId = 'ou_caller';
+    writeSessionIdentity(dir, SESSION, { tool: 'bytedcli', cloudJwt: 'ordinary', openId, turnId: 'om_previous' }, 'single');
+    const run = () => spawnSync(wrapper, ['some-service', 'list'], {
+      env: { PATH: process.env.PATH, SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION }, encoding: 'utf8',
+    });
+    publishActiveTurn(dir, SESSION, 'om_current', undefined, openId);
+    expect(run().stdout).toBe('called');
+    publishActiveTurn(dir, SESSION, 'om_current', undefined, openId, 'trg_runas_webhook_request');
+    const denied = run();
+    expect(denied.status).toBe(77);
+    expect(denied.stdout).toBe('');
+  });
+
+  it('keeps each Webhook HOME separate from stored logins and from earlier requests by the same person', () => {
+    const home = (turnId: string) => publishedIdentityShape(dir, SESSION, {
+      tool: 'bytedcli', openId: 'ou_caller', turnId,
+    }).home;
+    expect(home('om_before')).toBe(home('om_after'));
+    expect(new Set([home('om_before'), home('trg_runas_webhook_first'), home('trg_runas_webhook_second')]).size).toBe(3);
+    expect(home('trg_runas_webhook_first')).toBe(home('trg_runas_webhook_first'));
+  });
+
+  it('only passes credentials returned for this request to the real ByteCloud CLI', () => {
+    const real = join(dir, 'real');
+    const resolver = join(dir, 'resolve');
+    const wrapper = join(dir, 'bytedcli');
+    const privateHome = join(dir, 'request-home');
+    writeFileSync(real, '#!/bin/sh\nprintf "%s\\n" "$HOME" "$BYTEDCLI_USER_CLOUD_JWT" "${BYTEDCLI_USER_CODE_JWT:-absent}" "${CLOUD_JWT:-absent}"\n', { mode: 0o700 });
+    writeFileSync(resolver, `#!/bin/sh\nprintf '%s\\n' BOTMUX_IDENTITY_MODE=user BOTMUX_IDENTITY_TURN=trg_runas_webhook_first BOTMUX_IDENTITY_HOME=${privateHome} BYTEDCLI_USER_CLOUD_JWT=request-token\n`, { mode: 0o700 });
+    writeFileSync(wrapper, renderIdentityWrapper('bytedcli', real, 'proven', [resolver]), { mode: 0o700 });
+    const result = spawnSync(wrapper, ['some-service', 'list'], {
+      env: { PATH: process.env.PATH, HOME: dir, BYTEDCLI_USER_CODE_JWT: 'old-code', CLOUD_JWT: 'old-cloud' }, encoding: 'utf8',
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout.trim().split('\n')).toEqual([privateHome, 'request-token', 'absent', 'absent']);
+  });
+
   it('returns the host-scoped attribution pairs for an installed bytedcli wrapper', () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'pr2203-prepare-data-'));
     const binDir = mkdtempSync(join(tmpdir(), 'pr2203-prepare-bin-'));
@@ -316,7 +597,6 @@ describe('prepareTriggerUserCliEnv returns the turn git-config carrier', () => {
     const policy = {
       enabled: true,
       tools: ['bytedcli'],
-      fallback: 'bot-identity',
       gitHost: 'git.example.com',
     };
     try {
@@ -358,7 +638,6 @@ describe('prepareTurnGitConfigEnv resets every spawn site channel', () => {
   const identityPolicy = () => ({
     enabled: true,
     tools: ['bytedcli'],
-    fallback: 'bot-identity' as const,
     gitHost: 'git.example.com',
   });
 
@@ -510,6 +789,32 @@ describe('installLoginShellPathShim', () => {
       BASH_ENV: bashEnv,
     });
     expect(resolved).toBe(join(wrapperDir, 'faketool'));
+  });
+
+  it.each(SHELLS)('keeps the botmux wrapper directory after a %s login shell rebuilds PATH', shell => {
+    const wrapperDir = fakeWrapperDir();
+    const botmuxBinDir = join(dir, 'botmux-bin');
+    mkdirSync(botmuxBinDir, { recursive: true });
+    const botmuxProbe = join(botmuxBinDir, 'botmux-probe');
+    writeFileSync(botmuxProbe, '#!/bin/sh\nprintf botmux\n');
+    chmodSync(botmuxProbe, 0o755);
+    writeFileSync(join(dir, '.zprofile'), 'export PATH=/usr/bin:/bin\n');
+    writeFileSync(join(dir, '.bash_profile'), 'export PATH=/usr/bin:/bin\n');
+    const { zdotdir, bashEnv } = installLoginShellPathShim(wrapperDir);
+
+    const resolved = execFileSync(shell, ['-lc', 'command -v botmux-probe'], {
+      encoding: 'utf8',
+      env: {
+        PATH: loginShellPath(wrapperDir, botmuxBinDir),
+        HOME: dir,
+        BOTMUX_IDENTITY_BIN: wrapperDir,
+        BOTMUX_WRAPPER_BIN: botmuxBinDir,
+        ZDOTDIR: zdotdir,
+        BASH_ENV: bashEnv,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+    expect(resolved).toBe(botmuxProbe);
   });
 
   // Proves the test above is actually testing something: without the shim the
@@ -737,16 +1042,19 @@ describe('renderIdentityWrapper', () => {
   });
 
   it.each([
-    [[], {}, 'cn-tok'],
+    [['x'], {}, 'cn-tok'],
     [['--site', 'i18n-tt', 'auth', 'userinfo'], {}, 'i18n-tok'],
     [['--json', '--site=eu-ttp', 'x'], {}, 'i18n-tok'],
     [['--site', 'i18n-bd'], {}, 'bd-tok'],
     [['--site', 'i18n'], {}, 'bd-tok'],
-    [[], { BYTEDCLI_CLOUD_SITE: 'i18n' }, 'bd-tok'],
+    [['x'], { BYTEDCLI_CLOUD_SITE: 'i18n' }, 'bd-tok'],
     [['x'], { BYTEDCLI_CLOUD_SITE: 'us-ttp-usts' }, 'tx-tok'],
     [['--site', 'cn'], { BYTEDCLI_CLOUD_SITE: 'i18n' }, 'cn-tok'],
     [['--site', 'boe'], {}, 'cn-tok'],
     [['--', '--site', 'i18n'], {}, 'cn-tok'],
+    [['--site', 'ROW', 'auth'], { BYTEDCLI_CLOUD_SITE: 'us-ttp' }, 'i18n-tok'],
+    [['--site', 'prod'], { BYTEDCLI_CLOUD_SITE: 'I18N-TT' }, 'cn-tok'],
+    [['--', '--site', 'row'], { BYTEDCLI_CLOUD_SITE: ' usttp ' }, 'tx-tok'],
   ] as const)('selects the ByteCloud JWT for the call site: %j %j', (args, env, expected) => {
     const tool = join(dir, 'real-bytedcli.sh');
     writeFileSync(tool, '#!/bin/sh\nprintf "%s|%s|%s" "$BYTEDCLI_USER_CLOUD_JWT" "$BOTMUX_IDENTITY_CLOUD_JWT_I18N" "$*"\n');
@@ -754,7 +1062,7 @@ describe('renderIdentityWrapper', () => {
     const wrapperPath = join(dir, 'bytedcli');
     writeFileSync(wrapperPath, renderIdentityWrapper('bytedcli', tool));
     writeSessionIdentity(dir, SESSION, {
-      tool: 'bytedcli', cloudJwt: 'cn-tok', regionalCloudJwts: { i18n: 'i18n-tok', i18nbd: 'bd-tok', tx: 'tx-tok' },
+      tool: 'bytedcli', cloudJwt: 'cn-tok', regionalCloudJwts: { i18n: 'i18n-tok', i18nbd: 'bd-tok', tx: 'tx-tok', cn: 'cn-tok' },
     }, 'single');
     const out = runWrapper(wrapperPath, { SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION, ...env }, [...args]);
     // The regional variables stay internal; the arguments reach the tool unchanged.
@@ -769,9 +1077,10 @@ describe('renderIdentityWrapper', () => {
     writeFileSync(wrapper, renderIdentityWrapper('bytedcli', tool));
     writeSessionIdentity(dir, SESSION, {
       tool: 'bytedcli', cloudJwt: 'cn-tok',
-      regionalCloudJwts: { i18n: 'i18n-tok', i18nbd: 'bd-tok', tx: 'tx-tok' },
+      regionalCloudJwts: { i18n: 'i18n-tok', i18nbd: 'bd-tok', tx: 'tx-tok', cn: 'cn-tok' },
     }, 'single');
-    return runWrapper(wrapper, { SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION, ...env }, args);
+    // A bare invocation is the usage path and carries no identity; give the call an operand.
+    return runWrapper(wrapper, { SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION, ...env }, args.length ? args : ['x']);
   }
 
   // Required layer: bytedcli 0.178 normalized canonical sites and their
@@ -790,24 +1099,207 @@ describe('renderIdentityWrapper', () => {
     expect(bytedcliSiteToken([], { BYTEDCLI_CLOUD_SITE: site })).toBe(token);
   });
 
-  // Known-gap layer: alias/case normalization is deliberately deferred to
-  // #2506. That change must flip these assertions to the normalized token.
-  // Ordinary behavior assertions work under both Vitest and Bun 1.4.3;
-  // Bun does not implement it.fails.
-  it.each(['row', 'usttp', 'I18N-TT'])('known gap: alias/case %s selects the default JWT (#2506)', site => {
-    expect(bytedcliSiteToken(['--site', site])).toBe('cn-tok');
+  // bytedcli normalizeCloudSiteSelection: trim, lowercase, then resolve
+  // CLOUD_SITE_ALIAS_MAP (identical in 0.173–0.187).
+  const aliasSiteClaims = [
+    ['row', 'i18n-tok'], ['i18ntt', 'i18n-tok'], ['tiktok-row', 'i18n-tok'],
+    ['euttp', 'i18n-tok'], ['ttp-eu', 'i18n-tok'],
+    ['usttp', 'tx-tok'], ['tx-ttp', 'tx-tok'], ['ttp-us', 'tx-tok'], ['ttp-us-limited', 'tx-tok'],
+    ['usttpbdee', 'tx-tok'], ['usttpusts', 'tx-tok'],
+    ['prod', 'cn-tok'], ['online', 'cn-tok'], ['sinf-cn', 'cn-tok'], ['boei18n', 'cn-tok'], ['boe-i18n', 'cn-tok'],
+    ['I18N-TT', 'i18n-tok'], ['US-TTP', 'tx-tok'], ['I18N', 'bd-tok'], ['Row', 'i18n-tok'],
+    [' i18n-tt ', 'i18n-tok'], ['\tUSTTP\n', 'tx-tok'], ['  ', 'cn-tok'],
+  ] as const;
+  it.each(aliasSiteClaims)('normalizes the site like bytedcli before choosing the partition: %j', (site, token) => {
+    expect(bytedcliSiteToken(['--site', site])).toBe(token);
+    expect(bytedcliSiteToken([`--site=${site}`])).toBe(token);
+    expect(bytedcliSiteToken([], { BYTEDCLI_CLOUD_SITE: site })).toBe(token);
   });
 
-  it('keeps the default ByteCloud JWT for a site whose region has no token', () => {
+  // us-ttpbd is scoped to bmq / apm argos log / cloud-ticket; bytedcli sends
+  // an i18n-bd JWT for all three (jwt_site / authSite "i18n-bd").
+  it('uses the i18n-bd partition for the scoped us-ttpbd site', () => {
+    expect(bytedcliSiteToken(['--site', 'us-ttpbd', 'bmq'])).toBe('bd-tok');
+    expect(bytedcliSiteToken(['bmq'], { BYTEDCLI_CLOUD_SITE: 'US-TTPBD' })).toBe('bd-tok');
+  });
+
+  /** Run the bytedcli wrapper over `identity`; the tool prints the JWT it got. */
+  function bytedcliRun(
+    identity: Omit<BytedCliIdentity, 'tool'>,
+    args: string[],
+    env: Record<string, string> = {},
+  ): { status: number; stdout: string; stderr: string } {
     const tool = join(dir, 'real-bytedcli.sh');
     writeFileSync(tool, '#!/bin/sh\nprintf "%s" "$BYTEDCLI_USER_CLOUD_JWT"\n');
     chmodSync(tool, 0o755);
     const wrapperPath = join(dir, 'bytedcli');
     writeFileSync(wrapperPath, renderIdentityWrapper('bytedcli', tool));
-    writeSessionIdentity(dir, SESSION, { tool: 'bytedcli', cloudJwt: 'cn-tok' }, 'single');
-    expect(runWrapper(wrapperPath, {
-      SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION, BOTMUX_IDENTITY_CLOUD_JWT_I18N: 'forged',
-    }, ['--site', 'i18n-tt'])).toBe('cn-tok');
+    writeSessionIdentity(dir, SESSION, { tool: 'bytedcli', ...identity }, 'single');
+    const r = spawnSync('/bin/sh', [wrapperPath, ...args], {
+      encoding: 'utf8',
+      env: { PATH: '/usr/bin:/bin', SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION, ...env },
+    });
+    return { status: r.status ?? -1, stdout: r.stdout, stderr: r.stderr };
+  }
+
+  // A cn token sent to an overseas partition is refused there (HTTP 401, read
+  // by people as "not logged in"); the wrapper refuses first and names the
+  // partition, instead of sending the default token where it cannot work.
+  it.each([
+    [['--site', 'i18n-tt', 'aa', 'query'], {}, 'i18n-tt', 'i18n'],
+    [['--site=ROW', 'x'], {}, 'ROW', 'i18n'],
+    [['x'], { BYTEDCLI_CLOUD_SITE: 'i18n' }, 'i18n', 'i18nbd'],
+    [['--site', 'us-ttp', 'tce', 'list'], {}, 'us-ttp', 'tx'],
+  ] as const)('refuses a call whose partition has no token: %j %j', (args, env, site, region) => {
+    // Inherited copies of the regional variables are not this turn's tokens.
+    const r = bytedcliRun({ cloudJwt: 'cn-tok' }, [...args], {
+      ...env, BOTMUX_IDENTITY_CLOUD_JWT_I18N: 'forged', BOTMUX_IDENTITY_CLOUD_JWT_I18NBD: 'forged', BOTMUX_IDENTITY_CLOUD_JWT_TX: 'forged',
+    });
+    expect(r.status).toBe(IDENTITY_DENIED_EXIT_CODE);
+    expect(r.stdout).toBe('');
+    expect(r.stderr).toContain(`站点 ${site} 属于 ${region} 分区`);
+    expect(r.stderr).toContain('[reason=regional_jwt_missing]');
+  });
+
+  it('refuses only the partition without a token; the others and the default site still run', () => {
+    const identity = { cloudJwt: 'cn-tok', regionalCloudJwts: { i18n: 'i18n-tok', cn: 'cn-tok' } };
+    expect(bytedcliRun(identity, ['--site', 'i18n-tt', 'aa'])).toMatchObject({ status: 0, stdout: 'i18n-tok' });
+    expect(bytedcliRun(identity, ['aa'])).toMatchObject({ status: 0, stdout: 'cn-tok' });
+    expect(bytedcliRun(identity, ['--site', 'cn', 'aa'])).toMatchObject({ status: 0, stdout: 'cn-tok' });
+    const refused = bytedcliRun(identity, ['--site', 'i18n-bd', 'bmq']);
+    expect(refused.status).toBe(IDENTITY_DENIED_EXIT_CODE);
+    expect(refused.stdout).toBe('');
+    expect(refused.stderr).toContain('属于 i18nbd 分区');
+  });
+
+  it('says why the partition has no token, by who was asked for it', () => {
+    const hint = (identity: Parameters<typeof bytedcliRun>[0], env: Record<string, string> = {}) =>
+      bytedcliRun(identity, ['--site', 'i18n-tt', 'aa'], env).stderr;
+    const local = hint({ cloudJwt: 'cn-tok', regionalCloudJwtSource: 'local' });
+    const platform = hint({ cloudJwt: 'cn-tok', regionalCloudJwtSource: 'platform' });
+    const legacy = hint({ cloudJwt: 'cn-tok', regionalCloudJwtSource: 'platform-legacy' });
+    const unknown = hint({ cloudJwt: 'cn-tok' });
+    expect(new Set([local, platform, legacy, unknown]).size).toBe(4);
+    expect(local).toContain('本机');
+    expect(platform).toContain('平台为发起人签票');
+    expect(legacy).toContain('升级平台');
+    // An inherited source marker cannot reword the refusal of an identity that has none.
+    expect(hint({ cloudJwt: 'cn-tok' }, { BOTMUX_IDENTITY_REGIONAL_SOURCE: 'platform-legacy' })).toBe(unknown);
+  });
+
+  // bytedcli 0.191 reads these as i18n-tt too: `--cloud-site` is rewritten to
+  // `--site`, an empty `--site` counts as not given (the variable decides),
+  // and JS trim() also drops Unicode spaces.
+  it.each([
+    [['--cloud-site', 'i18n-tt', 'aa'], {}],
+    [['--cloud-site=row', 'aa'], {}],
+    [['--site', 'cn', '--cloud-site', 'I18N-TT', 'aa'], {}],
+    [['--site=', 'aa'], { BYTEDCLI_CLOUD_SITE: 'i18n-tt' }],
+    [['--site', '', 'aa'], { BYTEDCLI_CLOUD_SITE: 'row' }],
+    [['--site', '\u00a0i18n-tt\u3000', 'aa'], {}],
+    [['aa'], { BYTEDCLI_CLOUD_SITE: '\ufeffi18n-tt\u00a0' }],
+  ] as const)('reads the site the way bytedcli does: %j %j', (args, env) => {
+    const both = { cloudJwt: 'cn-tok', regionalCloudJwts: { i18n: 'i18n-tok' } };
+    expect(bytedcliRun(both, [...args], env)).toMatchObject({ status: 0, stdout: 'i18n-tok' });
+    const refused = bytedcliRun({ cloudJwt: 'cn-tok' }, [...args], env);
+    expect(refused.status).toBe(IDENTITY_DENIED_EXIT_CODE);
+    expect(refused.stderr).toContain('属于 i18n 分区');
+  });
+
+  it('lets a non-empty --site override the variable, as bytedcli does', () => {
+    const identity = { cloudJwt: 'i18n-tok', regionalCloudJwts: { i18n: 'i18n-tok', cn: 'cn-tok' } };
+    expect(bytedcliRun(identity, ['--site', 'cn', 'aa'], { BYTEDCLI_CLOUD_SITE: 'i18n-tt' }))
+      .toMatchObject({ status: 0, stdout: 'cn-tok' });
+  });
+
+  // Codebase authenticates with the Codebase JWT, Meego with the person's own
+  // login, help with nothing: none of them sends the partition's ByteCloud JWT.
+  it.each([
+    [['codebase', 'mr', 'list']],
+    [['-j', '--profile', 'p', 'meego', 'workitem']],
+    [['help', 'aa']],
+    [['aa', 'query', '--help']],
+    // Root help / version flags answer before any command runs.
+    [['-h', 'aa']],
+    [['--version', 'aa']],
+    [['-V', 'aa', 'query']],
+    [['--json']],
+  ] as const)('runs what never uses the partition token without that token: %j', args => {
+    expect(bytedcliRun({ cloudJwt: 'cn-tok' }, [...args], { BYTEDCLI_CLOUD_SITE: 'i18n-tt' }))
+      .toMatchObject({ status: 0, stdout: 'cn-tok' });
+  });
+
+  // A bare call or a lone help / version flag runs in a throwaway HOME without any credential.
+  it.each([[['--help']], [['-h']], [['--version']], [['-V']], [[]]] as const)(
+    'runs a bare call or a lone help / version flag without any token: %j', args => {
+      expect(bytedcliRun({ cloudJwt: 'cn-tok' }, [...args], { BYTEDCLI_CLOUD_SITE: 'i18n-tt' }))
+        .toMatchObject({ status: 0, stdout: '' });
+    },
+  );
+
+  it.each([
+    [['--profile', 'codebase', 'aa']],
+    [['--jq', 'help', 'aa']],
+    [['aa', 'codebase']],
+    [['aa', '-h', 'host']],
+    [['--', 'codebase']],
+    [['--', '--help']],
+  ] as const)('still refuses a command that only looks exempt: %j', args => {
+    const r = bytedcliRun({ cloudJwt: 'cn-tok' }, [...args], { BYTEDCLI_CLOUD_SITE: 'i18n-tt' });
+    expect(r.status).toBe(IDENTITY_DENIED_EXIT_CODE);
+    expect(r.stdout).toBe('');
+  });
+
+  // bytedcli enables positional options: a --site after the command is that
+  // command's own option (`bytecloud list-legacy-vregions --site i18n` filters
+  // a cn listing by site), not the site the call authenticates against. Such a
+  // call ran with the default token before regional refusals and still does.
+  it.each([
+    [['bytecloud', 'list-legacy-vregions', '--site', 'i18n'], {}],
+    [['-j', 'bytecloud', 'list-legacy-vdcs', '--site=i18n-tt'], {}],
+    [['--profile', 'p', 'aa', '--cloud-site', 'us-ttp'], {}],
+    [['--site', 'cn', 'aa', '--site', 'row'], { BYTEDCLI_CLOUD_SITE: 'i18n-tt' }],
+  ] as const)('does not refuse for a --site that belongs to the command: %j %j', (args, env) => {
+    expect(bytedcliRun({ cloudJwt: 'cn-tok', regionalCloudJwts: { cn: 'cn-tok' } }, [...args], env))
+      .toMatchObject({ status: 0, stdout: 'cn-tok' });
+  });
+
+  // The global site — before the command, else the variable — is what bytedcli
+  // authenticates against, whatever --site the command adds, so it decides the
+  // refusal and the partition it names.
+  it.each([
+    [['--site', 'i18n-tt', 'bytecloud', 'list-legacy-vregions', '--site', 'i18n'], {}, 'i18n-tt', 'i18n'],
+    [['aa', '--site', 'cn'], { BYTEDCLI_CLOUD_SITE: 'us-ttp' }, 'us-ttp', 'tx'],
+    // A root option's value is not the command: the --site after it is still global.
+    [['--jq', 'aa', '--site', 'i18n-tt', 'bb'], {}, 'i18n-tt', 'i18n'],
+  ] as const)('refuses by the global site, whatever the command adds: %j %j', (args, env, site, region) => {
+    const r = bytedcliRun({ cloudJwt: 'cn-tok', regionalCloudJwts: { i18nbd: 'bd-tok' } }, [...args], env);
+    expect(r.status).toBe(IDENTITY_DENIED_EXIT_CODE);
+    expect(r.stdout).toBe('');
+    expect(r.stderr).toContain(`站点 ${site} 属于 ${region} 分区`);
+  });
+
+  // Which token is sent is unchanged: a command that authenticates against its
+  // own --site (nac) still gets that partition's token.
+  it('still sends the partition token named by a --site after the command', () => {
+    expect(bytedcliSiteToken(['nac', 'aa', '--site', 'i18n-bd'])).toBe('bd-tok');
+  });
+
+  it('keeps the regional source marker away from the tool', () => {
+    const tool = join(dir, 'env-dump.sh');
+    writeFileSync(tool, '#!/bin/sh\nenv\n');
+    chmodSync(tool, 0o755);
+    const wrapperPath = join(dir, 'bytedcli');
+    writeFileSync(wrapperPath, renderIdentityWrapper('bytedcli', tool));
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'bytedcli', cloudJwt: 'cn-tok', regionalCloudJwts: { i18n: 'i18n-tok' }, regionalCloudJwtSource: 'platform',
+    }, 'single');
+    const out = runWrapper(wrapperPath, {
+      SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION, BOTMUX_IDENTITY_REGIONAL_SOURCE: 'inherited',
+    }, ['--site', 'i18n-tt', 'aa']);
+    expect(out).toContain('BYTEDCLI_USER_CLOUD_JWT=i18n-tok');
+    expect(out).not.toContain('BOTMUX_IDENTITY_REGIONAL_SOURCE');
+    expect(out).not.toContain('BOTMUX_IDENTITY_CLOUD_JWT_');
   });
 
   it('uses refreshed credentials on the next invocation in the same turn', () => {
@@ -978,6 +1470,29 @@ describe('renderIdentityWrapper', () => {
     writeFileSync(wrapperPath, renderIdentityWrapper('lark-cli', stubTool()));
     writeSessionIdentity(dir, SESSION, { tool: 'lark-cli', appId: 'a', userAccessToken: 'tok' }, 'single');
     expect(runWrapper(wrapperPath, { SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION })).toBe('a|tok|');
+  });
+
+  it('refuses a legacy unstamped identity when the live turn is runAs', () => {
+    const wrapperPath = join(dir, 'lark-cli');
+    writeFileSync(wrapperPath, renderIdentityWrapper('lark-cli', stubTool()));
+    publishActiveTurn(dir, SESSION, 'trg_runas_live', undefined, 'ou-runas');
+    // Simulate a stale legacy write landing after activation. It must not be
+    // accepted merely because one side of the turn binding is missing.
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'lark-cli', appId: 'a', userAccessToken: 'old-token', openId: 'ou-old',
+    }, 'single');
+    expect(runDenied(wrapperPath, { SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION }).status)
+      .toBe(IDENTITY_DENIED_EXIT_CODE);
+  });
+
+  it('refuses a runAs-stamped identity when the live turn marker is missing', () => {
+    const wrapperPath = join(dir, 'lark-cli');
+    writeFileSync(wrapperPath, renderIdentityWrapper('lark-cli', stubTool()));
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'lark-cli', appId: 'a', userAccessToken: 'runas-token', turnId: 'trg_runas_live', openId: 'ou-runas',
+    }, 'single');
+    expect(runDenied(wrapperPath, { SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION }).status)
+      .toBe(IDENTITY_DENIED_EXIT_CODE);
   });
 
   // Proven material may exist for a prepared turn, but the wrapper executes
@@ -1216,6 +1731,35 @@ describe('active-turn file is one atomic (turn, caller) pair', () => {
     publishActiveTurn(dir, SESSION, 'turn-A');
     expect(readFileSync(sessionActiveTurnPath(dir, SESSION), 'utf8').split('\n').slice(0, 2)).toEqual(['turn-A', '']);
   });
+  it('runAs activation removes the old single snapshot but same-turn rewrites preserve its replacement', () => {
+    publishActiveTurn(dir, SESSION, 'om_old', undefined, 'ou-old');
+    const path = writeSessionIdentity(dir, SESSION, {
+      tool: 'lark-cli', appId: 'a', userAccessToken: 'old-token', turnId: 'om_old', openId: 'ou-old',
+    }, 'single');
+
+    publishActiveTurn(dir, SESSION, 'trg_runas_new', undefined, 'ou-runas');
+    expect(existsSync(path)).toBe(false);
+
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'lark-cli', appId: 'a', userAccessToken: 'runas-token', turnId: 'trg_runas_new', openId: 'ou-runas',
+    }, 'single');
+    publishActiveTurn(dir, SESSION, 'trg_runas_new', undefined, 'ou-runas');
+    expect(existsSync(path)).toBe(true);
+    expect(readFileSync(path, 'utf8')).toContain('runas-token');
+  });
+
+  it('runAs snapshot invalidation failure escapes before the old live marker changes', () => {
+    publishActiveTurn(dir, SESSION, 'om_old', undefined, 'ou-old');
+    const before = readFileSync(sessionActiveTurnPath(dir, SESSION), 'utf8');
+    mkdirSync(sessionIdentityPath(dir, SESSION, 'lark-cli'));
+    expect(() => publishActiveTurn(dir, SESSION, 'trg_runas_new', undefined, 'ou-runas')).toThrow();
+    expect(readFileSync(sessionActiveTurnPath(dir, SESSION), 'utf8')).toBe(before);
+  });
+  it('runAs marker-write failure escapes while an ordinary turn keeps best-effort behavior', () => {
+    mkdirSync(sessionActiveTurnPath(dir, SESSION), { recursive: true });
+    expect(() => publishActiveTurn(dir, SESSION, 'trg_runas_new', undefined, 'ou-runas')).toThrow();
+    expect(() => publishActiveTurn(dir, SESSION, 'om_old', undefined, 'ou-old')).not.toThrow();
+  });
 });
 
 describe('installIdentityWrapper', () => {
@@ -1377,8 +1921,8 @@ describe('tool-owning process identity environment', () => {
     mkdirSync(bin);
     writeFileSync(join(bin, 'bytedcli'), '#!/bin/sh\nprintf "%s" "$BYTEDCLI_USER_CLOUD_JWT"\n', { mode: 0o755 });
     const env: NodeJS.ProcessEnv = { HOME: dir, PATH: `${bin}:/usr/bin:/bin` };
-    prepareTriggerUserCliEnv(env, dir, SESSION, { enabled: true, tools: ['bytedcli'], fallback: 'none' }, () => {});
-    const run = () => execFileSync('/bin/bash', ['-lc', 'bytedcli'], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    prepareTriggerUserCliEnv(env, dir, SESSION, { enabled: true, tools: ['bytedcli'] }, () => {});
+    const run = () => execFileSync('/bin/bash', ['-lc', 'bytedcli x'], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
     // No native/viewer CLI has been spawned. The model-owning process already
     // rejects absent identity rather than reaching the unwrapped binary.
     expect(run).toThrow();
@@ -1397,5 +1941,80 @@ describe('tool-owning process identity environment', () => {
     const env = { PATH: '/usr/bin:/bin' };
     prepareTriggerUserCliEnv(env, dir, SESSION, undefined, () => {});
     expect(env).toEqual({ PATH: '/usr/bin:/bin' });
+  });
+});
+
+// Merge regression for PR #4055 + #4040 (review P2): the git wrapper install
+// condition must not write a real_git='' wrapper in strict mode when no git is
+// visible on the initial PATH, or it would intercept a git added by a later
+// login-shell PATH and fail with 126. Webhook mode keeps the dynamic PATH search.
+describe('git wrapper install PATH boundary', () => {
+  it('strict mode without an initial git installs no empty-real_git wrapper, so a later PATH git is reachable', async () => {
+    // The strict broker entry resolves only under the Bun/TS runner context (same
+    // harness as test/bytedcli-strict-runtime.test.ts); the regression is in the
+    // wrapper install condition inside prepareTriggerUserCliEnv.
+    const { spawnSyncBunTsEvalWithRepoImports } = await import('./helpers/ts-runner.js');
+    const result = spawnSyncBunTsEvalWithRepoImports(`
+      import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync } from 'node:fs';
+      import { tmpdir } from 'node:os';
+      import { join, delimiter } from 'node:path';
+      import { spawnSync } from 'node:child_process';
+      import { prepareTriggerUserCliEnv, sessionIdentityBinDir } from './src/core/cli-identity.ts';
+      const root = mkdtempSync(join(tmpdir(), 'git-late-path-strict-'));
+      try {
+        const emptyBin = join(root, 'empty-bin');
+        mkdirSync(emptyBin, { recursive: true });
+        const lateBin = join(root, 'late-bin');
+        mkdirSync(lateBin, { recursive: true });
+        writeFileSync(join(lateBin, 'git'), '#!/bin/sh\\necho late-real-git\\n', { mode: 0o755 });
+        const env = { PATH: emptyBin, HOME: root, GIT_CONFIG_NOSYSTEM: '1' };
+        const policy = { enabled: true, tools: ['bytedcli'], bytecloudExecution: 'read-machine-write-actor', gitHost: 'code.example.com' };
+        prepareTriggerUserCliEnv(env, root, 'sess-abc123', policy, () => {}, 'proven',
+          { appId: 'app', ipcPort: 1 }, { loopbackShared: true });
+        const wrapperDir = sessionIdentityBinDir(root, 'sess-abc123');
+        if (existsSync(join(wrapperDir, 'git'))) throw new Error('strict mode installed an empty-real_git git wrapper');
+        const probe = spawnSync('git', ['--version'], {
+          encoding: 'utf8',
+          env: { ...process.env, PATH: wrapperDir + delimiter + lateBin },
+        });
+        if (probe.status !== 0 || probe.stdout.trim() !== 'late-real-git') {
+          throw new Error('late PATH git unreachable: status=' + probe.status + ' stdout=' + probe.stdout + ' stderr=' + probe.stderr);
+        }
+        process.stdout.write('strict-late-path-ok');
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    `, { cwd: process.cwd(), encoding: 'utf8', timeout: 30_000 });
+    expect(result.status, String(result.stderr)).toBe(0);
+    expect(result.stdout).toBe('strict-late-path-ok');
+  });
+
+  it('webhook mode still installs the dynamic-PATH git wrapper when no git is on the initial PATH', () => {
+    const root = mkdtempSync(join(tmpdir(), 'git-late-path-webhook-'));
+    try {
+      const emptyBin = join(root, 'empty-bin');
+      mkdirSync(emptyBin, { recursive: true });
+      const lateBin = join(root, 'late-bin');
+      mkdirSync(lateBin, { recursive: true });
+      writeFileSync(join(lateBin, 'git'), '#!/bin/sh\necho webhook-late-git\n', { mode: 0o755 });
+      const env: NodeJS.ProcessEnv = { PATH: emptyBin, HOME: root, GIT_CONFIG_NOSYSTEM: '1' };
+      const policy: any = {
+        enabled: true, tools: ['bytedcli'], capabilities: ['bytecloud'],
+        bytecloudExecution: 'trigger-user', gitHost: 'code.example.com',
+      };
+      prepareTriggerUserCliEnv(env, root, SESSION, policy, () => {}, 'proven',
+        { appId: 'app', ipcPort: 1 }, { loopbackShared: true });
+      const wrapperDir = sessionIdentityBinDir(root, SESSION);
+      expect(existsSync(join(wrapperDir, 'git'))).toBe(true);
+      expect(existsSync(join(wrapperDir, 'botmux-webhook-git-credential'))).toBe(true);
+      const probe = spawnSync(join(wrapperDir, 'git'), ['--version'], {
+        encoding: 'utf8',
+        env: { ...process.env, PATH: `${lateBin}${delimiter}${process.env.PATH ?? ''}` },
+      });
+      expect(probe.status, String(probe.stderr)).toBe(0);
+      expect(probe.stdout.trim()).toContain('webhook-late-git');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

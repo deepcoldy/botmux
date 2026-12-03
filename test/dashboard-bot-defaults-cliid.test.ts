@@ -1,16 +1,28 @@
 import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { displayCliId } from '../src/dashboard/web/bot-defaults.js';
+import { botEffectiveSummary, displayCliId, type BotDefaultsRow } from '../src/dashboard/web/bot-defaults.js';
+import { normalizeOwnerGroupFollowConfig } from '../src/services/owner-group-follow-policy.js';
 import {
   BotAgentSection,
   BotDefaultsTabs,
   CardBehaviorSection,
   patchCardPrefsFromBody,
   CodexAppDisplaySection,
+  OwnerGroupFollowControls,
+  TriggerUserAuthSection,
   type BotDefaultsTab,
 } from '../src/dashboard/web/bot-defaults-page.js';
-import { isOnboardingSubmitDisabled } from '../src/dashboard/web/bot-onboarding.js';
+import {
+  isOnboardingSubmitDisabled,
+  onboardingRetryMode,
+  selectDefaultOnboardingCliId,
+} from '../src/dashboard/web/bot-onboarding.js';
+import { shouldShowZeroBotOnboardingBanner } from '../src/dashboard/web/overview-page.js';
+import { ui } from '../src/dashboard/web/ui.js';
+import { DropdownMenu } from '../src/dashboard/web/dashboard-components.js';
+import { filterDropdownOptions } from '../src/dashboard/web/dropdown-shared.js';
+import { CLI_ALIASES, rawCliExecutable } from '../src/adapters/cli/registry.js';
 
 // Profile scanning has its own component/browser tests. Keep these agent-save
 // contract tests independent of that additional GET request.
@@ -22,13 +34,21 @@ vi.mock('../src/dashboard/web/codex-profile-picker.js', () => ({
 const originalFetch = globalThis.fetch;
 afterEach(() => { vi.unstubAllGlobals(); globalThis.fetch = originalFetch; });
 
-// Readiness timing/responses have dedicated coverage. Keep this fixture's
-// request recorders scoped to the save/model APIs they assert.
-function stubReadinessProbe(): void {
+// Readiness and pin summaries have dedicated coverage. Keep this fixture's
+// request recorders scoped to the save/model APIs they assert, without hiding writes.
+function stubAgentAuxiliaryReads(): void {
   const configuredFetch = globalThis.fetch;
-  vi.stubGlobal('fetch', ((url: any, init?: any) => String(url).includes('/api/cli-options/availability?')
-    ? Promise.resolve({ ok: true, json: async () => ({ status: 'unknown' }) } as Response)
-    : configuredFetch(url, init)) as typeof fetch);
+  vi.stubGlobal('fetch', ((url: any, init?: any) => {
+    if (!init?.method || init.method === 'GET') {
+      if (String(url).includes('/api/cli-options/availability?')) {
+        return Promise.resolve({ ok: true, json: async () => ({ status: 'unknown' }) } as Response);
+      }
+      if (/^\/api\/bots\/[^/]+\/model-pins$/.test(String(url))) {
+        return Promise.resolve({ ok: true, json: async () => ({ ok: true, total: 0, protected: 0 }) } as Response);
+      }
+    }
+    return configuredFetch(url, init);
+  }) as typeof fetch);
 }
 
 describe('bot defaults task tabs', () => {
@@ -74,6 +94,55 @@ describe('bot defaults task tabs', () => {
   });
 });
 
+describe('trigger-user credential sources', () => {
+  it('edits each override and keeps the policy when another setting changes', async () => {
+    const appId = 'cli_split_auth';
+    const request = vi.fn(async (_url: string, init?: RequestInit) => ({
+      ok: true,
+      json: async () => init?.method === 'PUT' ? { ok: true } : { ok: true, platformBound: true },
+    } as Response));
+    vi.stubGlobal('fetch', request);
+    function Harness() {
+      const [bot, setBot] = React.useState<BotDefaultsRow>({
+        larkAppId: appId,
+        triggerUserAuth: { enabled: true, credentialSource: 'platform' },
+      });
+      return React.createElement(TriggerUserAuthSection, {
+        bot, patchBot: (_appId, patch) => setBot(previous => typeof patch === 'function' ? patch(previous) : { ...previous, ...patch }),
+      });
+    }
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => { renderer = TestRenderer.create(React.createElement(Harness)); });
+    const control = (name: string) => renderer.root.findByProps({ 'data-action': name });
+    const change = async (name: string, value: string) => act(async () => {
+      control(name).props.onChange({ currentTarget: { value } });
+    });
+    const savedSource = () => {
+      const puts = request.mock.calls.filter(([, init]) => init?.method === 'PUT');
+      const body = puts.at(-1)?.[1]?.body;
+      expect(body).toBeDefined();
+      return JSON.parse(String(body)).triggerUserAuth.credentialSource;
+    };
+
+    expect(control('trigger-user-auth-source').props.value).toBe('platform');
+    await change('trigger-user-auth-source', 'split');
+    expect(savedSource()).toEqual({ default: 'platform' });
+    expect(control('trigger-user-auth-source-bytecloud').props.value).toBe('');
+    await change('trigger-user-auth-source-lark-user', 'local');
+    expect(savedSource()).toEqual({ default: 'platform', 'lark-user': 'local' });
+    await act(async () => {
+      control('trigger-user-auth-capability-meego').props.onChange({ currentTarget: { checked: false } });
+    });
+    expect(savedSource()).toEqual({ default: 'platform', 'lark-user': 'local' });
+    await change('trigger-user-auth-source-default', 'local');
+    await change('trigger-user-auth-source-lark-user', '');
+    expect(savedSource()).toEqual({ default: 'local' });
+    await change('trigger-user-auth-source', 'auto');
+    expect(savedSource()).toBe('auto');
+    await act(async () => { renderer.unmount(); });
+  });
+});
+
 describe('bot defaults cli label', () => {
   it('prefers /api/bots cliId before session fallback', () => {
     expect(displayCliId({ larkAppId: 'cli_traex', cliId: 'traex' }, 'codex')).toBe('traex');
@@ -103,6 +172,40 @@ describe('bot defaults cli label', () => {
     expect(root.findByProps({ 'data-input': 'agentCliId' }).props.value).toBe('traex');
     expect(root.findByProps({ 'data-input': 'agentModel' }).props.value).toBe('glm-5.1');
     expect(root.findAllByProps({ 'data-action': 'save-agent' })).toHaveLength(1);
+  });
+
+  it('searches launch commands and aliases without changing label or config ID matching', () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => ({
+      ok: true,
+      json: async () => url.includes('/availability?') ? { status: 'available' } : { models: [], source: 'static' },
+    })));
+    const option = (id: 'antigravity' | 'claude-code' | 'oh-my-pi', label: string) => ({
+      id, label, command: rawCliExecutable(id), searchTerms: CLI_ALIASES[id],
+    });
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(React.createElement(BotAgentSection, {
+        bot: { larkAppId: 'cli_search', cliId: 'antigravity', model: '' },
+        sessionFallback: 'antigravity',
+        cliState: {
+          options: [
+            option('antigravity', 'Antigravity'),
+            option('claude-code', 'Claude'),
+            option('oh-my-pi', 'Oh My Pi'),
+          ],
+          ttadkModelDefault: 'glm-5.1',
+          ttadkModelSuggestions: [],
+        },
+        patchBot: () => undefined,
+      }));
+    });
+    const options = renderer.root.findByProps({ dataInput: 'agentCliId' }).props.options;
+    const matches = (query: string) => filterDropdownOptions(options, query).map(item => item.value);
+    expect(matches('agy')).toEqual(['antigravity']);
+    expect(matches('CC')).toEqual(['claude-code']);
+    expect(matches('Oh My')).toEqual(['oh-my-pi']);
+    expect(matches('-my-pi')).toEqual(['oh-my-pi']);
+    act(() => renderer.unmount());
   });
 
   it('marks a locally missing Agent in the dropdown and shows an inline warning', () => {
@@ -143,7 +246,7 @@ describe('Codex-compatible runtime editor', () => {
   };
 
   function renderAgent(bot: Record<string, any>, patchBot = vi.fn()) {
-    stubReadinessProbe();
+    stubAgentAuxiliaryReads();
     let renderer!: TestRenderer.ReactTestRenderer;
     act(() => {
       renderer = TestRenderer.create(React.createElement(BotAgentSection, {
@@ -155,6 +258,46 @@ describe('Codex-compatible runtime editor', () => {
     });
     return { renderer, root: renderer.root, patchBot };
   }
+
+  it('edits a local launcher, preserves it on failure and explicitly clears it', async () => {
+    const puts: any[] = [];
+    let fail = true;
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      if (init?.method !== 'PUT') return { ok: true, json: async () => ({ models: [], source: 'static' }) };
+      const body = JSON.parse(String(init.body)); puts.push(body);
+      return { ok: !fail, status: fail ? 500 : 200, json: async () => fail
+        ? { error: 'fixture_save_failed' }
+        : { ok: true, cliId: 'codex', selectionKey: 'codex', model: '', wrapperCli: body.wrapperCli } };
+    }));
+    const { root } = renderAgent({ cliId: 'codex', localLauncherConfigSupported: true });
+    expect(root.findAllByProps({ 'data-input': 'agentLauncherCommand' })).toHaveLength(0);
+    act(() => root.findByProps({ dataInput: 'agentCliId' }).props.onChange('custom-local-cli'));
+    const input = () => root.findByProps({ 'data-input': 'agentLauncherCommand' });
+    const command = '"/opt/My Tools/launcher" --account "work profile"';
+    act(() => input().props.onChange({ currentTarget: { value: command } }));
+    await act(async () => root.findByProps({ 'data-action': 'save-agent' }).props.onClick());
+    expect(input().props.value).toBe(command);
+    expect(puts[0]).toMatchObject({ cliId: 'codex', wrapperCli: command });
+    fail = false;
+    await act(async () => root.findByProps({ 'data-action': 'save-agent' }).props.onClick());
+    act(() => root.findByProps({ dataInput: 'agentCliId' }).props.onChange('codex'));
+    await act(async () => root.findByProps({ 'data-action': 'save-agent' }).props.onClick());
+    expect(puts.at(-1)).toMatchObject({ replaceCliSelection: true });
+  });
+
+  it('does not offer launcher writes to old daemons and blocks invalid commands before PUT', async () => {
+    const request = vi.fn(async (_url: string, _init?: RequestInit) => ({ ok: true, json: async () => ({ models: [], source: 'static' }) }));
+    vi.stubGlobal('fetch', request);
+    const old = renderAgent({ cliId: 'codex' });
+    expect(old.root.findAllByProps({ 'data-input': 'agentLauncherCommand' })).toHaveLength(0);
+    const { root } = renderAgent({ cliId: 'codex', localLauncherConfigSupported: true });
+    act(() => root.findByProps({ dataInput: 'agentCliId' }).props.onChange('custom-local-cli'));
+    const input = root.findByProps({ 'data-input': 'agentLauncherCommand' });
+    act(() => input.props.onChange({ currentTarget: { value: '"unclosed' } }));
+    await act(async () => root.findByProps({ 'data-action': 'save-agent' }).props.onClick());
+    expect(root.findByProps({ 'data-input': 'agentLauncherCommand' }).props['aria-invalid']).toBe(true);
+    expect(request.mock.calls.filter(([, init]) => init?.method === 'PUT')).toHaveLength(0);
+  });
 
   it('sends the Codex profile only when edited, and resets touched state after authoritative clear', async () => {
     const original = globalThis.fetch;
@@ -279,8 +422,9 @@ describe('Codex-compatible runtime editor', () => {
       expect(requests[1]).not.toHaveProperty('replaceCliSelection');
       // The picker can deliberately choose the same key. This is distinguishable
       // from an untouched fallback key even for an unregistered Codex wrapper.
-      act(() => root.findByProps({ id: 'bd-menu-agentCliId' }).findAllByType('button')
-        .find(button => button.props['aria-current'] === 'true')!.props.onClick());
+      const cliMenu = root.find(node => node.type === DropdownMenu && node.props.id === 'bd-menu-agentCliId');
+      expect(cliMenu.props.notifyOnReselect).toBe(true);
+      act(() => cliMenu.props.onChange(cliMenu.props.value));
       await save();
       expect(requests[2]).toMatchObject({ cliId: key, replaceCliSelection: true });
       expect(patchBot).toHaveBeenLastCalledWith('cli_runtime', expect.objectContaining({ wrapperCli: null }));
@@ -620,7 +764,7 @@ describe('Codex-compatible runtime editor', () => {
       } as any;
     });
     try {
-      stubReadinessProbe();
+      stubAgentAuxiliaryReads();
       const grokCliState = {
         options: [
           { id: 'grok', label: 'Grok' },
@@ -672,7 +816,7 @@ describe('Codex-compatible runtime editor', () => {
       } as any;
     });
     try {
-      stubReadinessProbe();
+      stubAgentAuxiliaryReads();
       const traexCliState = {
         options: [
           { id: 'traex', label: 'TraeX' },
@@ -1187,7 +1331,7 @@ describe('Codex-compatible runtime editor', () => {
   };
 
   function renderBudget(bot: Record<string, any>, patchBot = vi.fn()) {
-    stubReadinessProbe();
+    stubAgentAuxiliaryReads();
     let renderer!: TestRenderer.ReactTestRenderer;
     act(() => {
       renderer = TestRenderer.create(React.createElement(BotAgentSection, {
@@ -1455,6 +1599,42 @@ describe('Codex-compatible runtime editor', () => {
         cliRuntime: null,
         cliPathOverride: legacyPath,
       }));
+    } finally {
+      (globalThis as any).fetch = previousFetch;
+    }
+  });
+
+  it('syncs authoritative sandbox fields into the effective summary after an agent save', async () => {
+    const previousFetch = globalThis.fetch;
+    (globalThis as any).fetch = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        cliId: 'codex', cliRuntime: null, cliPathOverride: null, wrapperCli: null,
+        model: '', selectionKey: 'codex', closedMismatchedSessions: 0,
+        localSandboxApplies: true, effectiveSandboxMode: 'scratch', sandboxEnvForce: 'scratch',
+      }),
+    } as any));
+    const original: BotDefaultsRow = {
+      larkAppId: 'cli_runtime', cliId: 'codex', model: '', sandboxMode: 'oncall',
+      localSandboxApplies: false, effectiveSandboxMode: 'off', sandboxEnvForce: 'oncall',
+    };
+    expect(botEffectiveSummary(original).sandbox).toBe('off');
+    try {
+      const { root, renderer, patchBot } = renderAgent(original);
+      await act(async () => {
+        root.findByProps({ 'data-action': 'save-agent' }).props.onClick();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(patchBot).toHaveBeenCalled();
+      const patch = patchBot.mock.calls.at(-1)![1] as Partial<BotDefaultsRow>;
+      expect(patch).toMatchObject({
+        localSandboxApplies: true, effectiveSandboxMode: 'scratch', sandboxEnvForce: 'scratch',
+      });
+      expect(botEffectiveSummary({ ...original, ...patch }).sandbox).toBe('scratch');
+      act(() => renderer.unmount());
     } finally {
       (globalThis as any).fetch = previousFetch;
     }
@@ -1928,6 +2108,283 @@ describe('bot onboarding Agent availability warning', () => {
     expect(isOnboardingSubmitDisabled(true, 'reuse')).toBe(true);
     expect(isOnboardingSubmitDisabled(false, 'checking')).toBe(true);
   });
+
+  it('keeps a failed local job on the local retry path', () => {
+    expect(onboardingRetryMode({ registrationMode: 'local' })).toBe('local');
+    expect(onboardingRetryMode({ registrationMode: 'manual' })).toBe('manual');
+    expect(onboardingRetryMode({ registrationMode: 'web' })).toBe('web');
+    expect(onboardingRetryMode({ registrationMode: 'compat' })).toBe('web');
+    expect(isOnboardingSubmitDisabled(false, 'checking', 'manual')).toBe(false);
+    expect(isOnboardingSubmitDisabled(true, 'qr', 'manual')).toBe(true);
+  });
+
+  it('auto-selects an installed local CLI when claude-code is missing without silently picking API-only mira/riff', () => {
+    expect(selectDefaultOnboardingCliId('claude-code', [
+      { id: 'claude-code', availabilityStatus: 'available', command: 'claude' },
+      { id: 'codex', availabilityStatus: 'available', command: 'codex' },
+    ])).toBe('claude-code');
+
+    expect(selectDefaultOnboardingCliId('claude-code', [
+      { id: 'claude-code', availabilityStatus: 'unavailable', command: 'claude' },
+      { id: 'mira', availabilityStatus: 'available' },
+      { id: 'riff', availabilityStatus: 'available' },
+      { id: 'codex', availabilityStatus: 'available', command: 'codex' },
+    ])).toBe('codex');
+
+    expect(selectDefaultOnboardingCliId('claude-code', [
+      { id: 'claude-code', availabilityStatus: 'unavailable', command: 'claude' },
+      { id: 'mira', availabilityStatus: 'available' },
+      { id: 'riff', availabilityStatus: 'available' },
+    ])).toBe('claude-code');
+  });
+
+  it('shows OverviewPage 0-bot onboarding banner only when confirmed authed, bootstrapped, and 0 configured bots', () => {
+    expect(shouldShowZeroBotOnboardingBanner({
+      authed: true,
+      groupsLoaded: true,
+      bootstrapped: true,
+      cardCount: 0,
+      configuredBotCount: 0,
+    })).toBe(true);
+    expect(shouldShowZeroBotOnboardingBanner({
+      authed: true,
+      groupsLoaded: true,
+      bootstrapped: true,
+      cardCount: 0,
+      configuredBotCount: null,
+    })).toBe(false);
+    expect(shouldShowZeroBotOnboardingBanner({
+      authed: true,
+      groupsLoaded: true,
+      bootstrapped: true,
+      cardCount: 0,
+      configuredBotCount: 1,
+    })).toBe(false);
+    expect(shouldShowZeroBotOnboardingBanner({
+      authed: false,
+      groupsLoaded: true,
+      bootstrapped: true,
+      cardCount: 0,
+      configuredBotCount: 0,
+    })).toBe(false);
+  });
+
+  it('queues a follow-up refreshConfiguredBotCount fetch when invalidated mid-flight so stale 0 cannot overwrite 1', async () => {
+    ui.authed = true;
+    ui.setConfiguredBotCount(0);
+    let resolveFirst!: (res: Response) => void;
+    let markFirstEntered!: () => void;
+    const firstEntered = new Promise<void>(resolve => { markFirstEntered = resolve; });
+    let calls = 0;
+    const mockFetch = vi.fn((_url: string | URL | Request) => {
+      calls += 1;
+      if (calls === 1) {
+        return new Promise<Response>(resolve => {
+          resolveFirst = resolve;
+          markFirstEntered();
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        json: async () => ({ authed: true, configuredBotCount: 1 }),
+      } as Response);
+    }) as unknown as typeof fetch;
+
+    const first = ui.refreshConfiguredBotCount(mockFetch);
+    await firstEntered;
+    // Onboarding completes while first /api/settings fetch is still pending.
+    const second = ui.refreshConfiguredBotCount(mockFetch);
+    resolveFirst({
+      ok: true,
+      json: async () => ({ authed: true, configuredBotCount: 0 }),
+    } as Response);
+    await Promise.all([first, second]);
+
+    expect(calls).toBe(2);
+    expect(ui.configuredBotCount).toBe(1);
+  });
+});
+
+describe('owner group follow transport gate', () => {
+  it('shows an unavailable explanation for apiOnly while preserving Feishu controls', () => {
+    const render = (apiOnly: boolean) => {
+      let renderer!: TestRenderer.ReactTestRenderer;
+      act(() => {
+        renderer = TestRenderer.create(React.createElement(OwnerGroupFollowControls, {
+          bot: { larkAppId: apiOnly ? 'local_x' : 'cli_x', apiOnly },
+          patchBot: vi.fn(),
+        }));
+      });
+      return renderer;
+    };
+    const local = render(true);
+    expect(local.root.findAll(node => node.props['data-owner-group-follow'] !== undefined)).toHaveLength(0);
+    expect(local.root.findAll(node => node.props['data-owner-group-follow-unavailable'] !== undefined)).toHaveLength(1);
+    act(() => { local.unmount(); });
+
+    const feishu = render(false);
+    expect(feishu.root.findAll(node => node.props['data-owner-group-follow'] !== undefined)).toHaveLength(1);
+    expect(feishu.root.findAll(node => node.props['data-owner-group-follow-unavailable'] !== undefined)).toHaveLength(0);
+    act(() => { feishu.unmount(); });
+  });
+});
+
+describe('owner group follow rule editor', () => {
+  const defect = { field: 'name', op: 'endsWith', pattern: '[缺陷同步群]' } as const;
+  const alertDescription = { field: 'description', op: 'regex', pattern: '报警处理群|告警处理|值班处理|alarm group|incident triage' } as const;
+  const closed = { field: 'name', op: 'contains', pattern: '[已关单]' } as const;
+  function render(config?: BotDefaultsRow['ownerGroupFollow']) {
+    let bot: BotDefaultsRow = { larkAppId: 'cli_follow', ownerGroupFollow: config };
+    let renderer!: TestRenderer.ReactTestRenderer;
+    const request = vi.fn(async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(init.body as string);
+      return new Response(JSON.stringify({ ok: true, ownerGroupFollow: normalizeOwnerGroupFollowConfig(body.ownerGroupFollow) ?? null }));
+    });
+    vi.stubGlobal('fetch', request);
+    const element = (): React.ReactElement => React.createElement(OwnerGroupFollowControls, {
+      bot,
+      patchBot: (appId, patch) => {
+        if (appId !== bot.larkAppId) return;
+        bot = typeof patch === 'function' ? patch(bot) : { ...bot, ...patch };
+        renderer.update(element());
+      },
+    });
+    act(() => { renderer = TestRenderer.create(element()); });
+    const action = (name: string) => renderer.root.findByProps({ 'data-action': name });
+    const click = (name: string) => act(() => { action(name).props.onClick(); });
+    return {
+      renderer, request, action, click,
+      preset: (name: string) => renderer.root.findByProps({ 'data-owner-group-follow-preset': name }),
+      list: (list: 'includeRules' | 'excludeRules') => renderer.root.findByProps({ 'data-owner-group-follow-rules': list }),
+      patterns: (list: 'includeRules' | 'excludeRules') => renderer.root
+        .findByProps({ 'data-owner-group-follow-rules': list }).findAllByProps({ 'data-input': 'ownerGroupFollowRulePattern' })
+        .map(node => node.props.value),
+      input: (name: string) => renderer.root.findByProps({ 'data-input': name }),
+      status: () => renderer.root.findByProps({ 'data-owner-group-follow-status': '' }).children.join(''),
+      async save() { await act(async () => { action('save-owner-group-follow-exclusions').props.onClick(); }); },
+      async toggle(checked: boolean) {
+        await act(async () => { action('toggle-owner-group-follow').props.onChange({ currentTarget: { checked } }); });
+      },
+      lastBody() { return JSON.parse(request.mock.lastCall![1].body as string).ownerGroupFollow; },
+      updateBot(next: BotDefaultsRow) { act(() => { bot = next; renderer.update(element()); }); },
+    };
+  }
+  const type = (node: TestRenderer.ReactTestInstance, value: string) => act(() => node.props.onChange({ currentTarget: { value } }));
+
+  it('switches scope with presets, deduplicates repeated clicks and clears only the include rules in all mode', async () => {
+    const h = render({ enabled: true, pollIntervalSeconds: 90, excludeChatIds: ['oc_legacy'] });
+    expect(h.action('owner-group-follow-scope-all').props['aria-pressed']).toBe(true);
+    expect(h.renderer.root.findAllByProps({ 'data-owner-group-follow-rules': 'includeRules' })).toHaveLength(0);
+    act(() => h.preset('exclude-closed').props.onClick());
+    expect(h.action('owner-group-follow-scope-all').props['aria-pressed']).toBe(true);
+    for (const name of ['defect-sync', 'alert-description', 'alert-description', 'generic-alert']) act(() => h.preset(name).props.onClick());
+    expect(h.action('owner-group-follow-scope-filtered').props['aria-pressed']).toBe(true);
+    expect(h.preset('alert-description').props).toMatchObject({ 'aria-pressed': true, className: 'is-applied' });
+    expect(h.patterns('includeRules')).toEqual([
+      defect.pattern, alertDescription.pattern, '告警|报警|故障|oncall|incident|🚨',
+    ]);
+    expect(h.patterns('excludeRules')).toEqual([closed.pattern]);
+    type(h.input('ownerGroupFollowExcluded'), 'oc_legacy\noc_new');
+    await h.save();
+    expect(h.request.mock.lastCall?.[0]).toBe('/api/bots/cli_follow/owner-group-follow');
+    expect(h.request.mock.lastCall?.[1].method).toBe('PUT');
+    expect(h.lastBody()).toEqual({
+      enabled: true, pollIntervalSeconds: 90, excludeChatIds: ['oc_legacy', 'oc_new'],
+      includeRules: [defect, alertDescription,
+        { field: 'any', op: 'regex', pattern: '告警|报警|故障|oncall|incident|🚨' },
+      ],
+      excludeRules: [closed],
+    });
+    h.click('owner-group-follow-scope-all');
+    expect(h.renderer.root.findAllByProps({ 'data-owner-group-follow-rules': 'includeRules' })).toHaveLength(0);
+    await h.save();
+    expect(h.lastBody()).toEqual({ enabled: true, pollIntervalSeconds: 90, excludeChatIds: ['oc_legacy', 'oc_new'], excludeRules: [closed] });
+  });
+
+  it('allows manual editing and blocks saving an empty, invalid or unsafe rule', async () => {
+    const h = render({ includeRules: [defect] });
+    expect(h.action('owner-group-follow-scope-filtered').props['aria-pressed']).toBe(true);
+    act(() => h.list('includeRules').findByProps({ className: 'ogf-remove-btn' }).props.onClick());
+    await h.save();
+    expect(h.status()).toMatch(/至少添加一条有效的包含规则|at least one valid include rule/);
+    expect(h.request).not.toHaveBeenCalled();
+
+    h.click('owner-group-follow-add-includeRules');
+    h.click('owner-group-follow-add-excludeRules');
+    const include = () => h.list('includeRules');
+    const exclude = () => h.list('excludeRules');
+    const includePattern = () => include().findByProps({ 'data-input': 'ownerGroupFollowRulePattern' });
+    const excludePattern = () => exclude().findByProps({ 'data-input': 'ownerGroupFollowRulePattern' });
+    type(include().findByProps({ 'data-input': 'ownerGroupFollowRuleField' }), 'description');
+    type(include().findByProps({ 'data-input': 'ownerGroupFollowRuleOp' }), 'regex');
+    type(includePattern(), '^Auto-created');
+    act(() => include().findByProps({ className: 'ogf-case-btn' }).props.onClick());
+    expect(include().findByProps({ className: 'ogf-case-btn' }).props['aria-pressed']).toBe(true);
+    expect(includePattern().props.className).toBe('is-mono');
+
+    type(exclude().findByProps({ 'data-input': 'ownerGroupFollowRuleOp' }), 'regex');
+    type(excludePattern(), '[');
+    expect(excludePattern().props['aria-invalid']).toBe(true);
+    expect(exclude().findByProps({ className: 'ogf-rule-error' }).children.join('')).toMatch(/语法有误|syntax error/);
+    await h.save();
+    expect(h.request).not.toHaveBeenCalled();
+    type(excludePattern(), '(a|aa)+');
+    expect(exclude().findByProps({ className: 'ogf-rule-error' }).children.join('')).toMatch(/高风险|risky repetition/);
+    await h.save();
+    expect(h.request).not.toHaveBeenCalled();
+    type(excludePattern(), '^Internal');
+    expect(excludePattern().props['aria-invalid']).toBe(false);
+    act(() => exclude().findByProps({ className: 'ogf-remove-btn' }).props.onClick());
+    expect(h.patterns('excludeRules')).toEqual([]);
+    await h.save();
+    expect(h.lastBody()).toEqual({
+      excludeChatIds: [], includeRules: [{ field: 'description', op: 'regex', pattern: '^Auto-created', caseSensitive: true }],
+    });
+  });
+
+  it('tests the unsaved draft against sample metadata and reports the winning rule', () => {
+    const h = render();
+    expect(h.renderer.root.findByType('details').props.open).toBeUndefined();
+    act(() => h.preset('defect-sync').props.onClick());
+    act(() => h.preset('alert-description').props.onClick());
+    act(() => h.preset('exclude-closed').props.onClick());
+    const result = () => h.renderer.root.findByType('output');
+    type(h.input('ownerGroupFollowTestName'), '日常讨论');
+    expect(result().props.className).toContain('is-skip');
+    expect(result().children.join('')).toMatch(/未命中任何包含规则|No include rule matched/);
+    type(h.input('ownerGroupFollowTestDescription'), 'Auto-created alarm group for latency triage');
+    expect(result().props.className).toContain('is-match');
+    expect(result().children.join('')).toMatch(/(?:命中包含规则|Matched include rule) #2/);
+    type(h.input('ownerGroupFollowTestName'), '[已关单] 日常讨论');
+    expect(result().props.className).toContain('is-skip');
+    expect(result().children.join('')).toMatch(/(?:命中排除规则|Matched exclude rule) #1/);
+    expect(h.request).not.toHaveBeenCalled();
+  });
+
+  it('toggles only saved settings and resets draft on authoritative filter changes and bot switches', async () => {
+    const saved = { enabled: true, pollIntervalSeconds: 90, includeRules: [defect], excludeRules: [closed], excludeChatIds: ['oc_saved'] };
+    const h = render(saved);
+    expect(h.action('owner-group-follow-toggle-exclude-rules').props['aria-expanded']).toBe(true);
+    h.click('owner-group-follow-toggle-exclude-rules');
+    expect(h.patterns('excludeRules')).toEqual([]);
+    h.click('owner-group-follow-toggle-exclude-rules');
+    expect(h.patterns('excludeRules')).toEqual([closed.pattern]);
+    act(() => h.preset('alert-description').props.onClick());
+    type(h.input('ownerGroupFollowExcluded'), 'oc_draft');
+    await h.toggle(false);
+    expect(h.lastBody()).toEqual({ ...saved, enabled: false });
+    expect(h.patterns('includeRules')).toHaveLength(2);
+    expect(h.input('ownerGroupFollowExcluded').props.value).toBe('oc_draft');
+    h.updateBot({ larkAppId: 'cli_follow', ownerGroupFollow: { ...saved, excludeChatIds: ['oc_remote'] } });
+    expect(h.patterns('includeRules')).toEqual([defect.pattern]);
+    expect(h.input('ownerGroupFollowExcluded').props.value).toBe('oc_remote');
+    type(h.input('ownerGroupFollowTestName'), 'draft test');
+    h.updateBot({ larkAppId: 'cli_new', ownerGroupFollow: { excludeRules: [closed] } });
+    expect(h.action('owner-group-follow-scope-all').props['aria-pressed']).toBe(true);
+    expect(h.patterns('excludeRules')).toEqual([closed.pattern]);
+    expect(h.input('ownerGroupFollowExcluded').props.value).toBe('');
+    expect(h.input('ownerGroupFollowTestName').props.value).toBe('');
+  });
 });
 
 describe('riff CLI switch persistence (PR #467 P1)', () => {
@@ -1961,10 +2418,14 @@ describe('riff CLI switch persistence (PR #467 P1)', () => {
     // （DropdownField 是自定义组件：按组件 prop dataInput 定位并调用其 onChange）
     act(() => { root.findByProps({ dataInput: 'agentCliId' }).props.onChange('riff'); });
     expect(root.findAllByProps({ 'data-action': 'save-agent' })).toHaveLength(0);
-    // Agent 配置已下线：面板不得再渲染 riff-agent 输入框
-    expect(root.findAllByProps({ 'data-input': 'riff-agent' })).toHaveLength(0);
+    // Riff Agent 下拉默认 codex，支持切换到 claude；切到 claude 后模型建议列表同步切换。
+    expect(root.findByProps({ dataInput: 'riff-agent' }).props.value).toBe('codex');
+    act(() => { root.findByProps({ dataInput: 'riff-agent' }).props.onChange('claude'); });
+    const datalistOptions = root.findByType('datalist').findAllByType('option').map(o => o.props.value);
+    expect(datalistOptions).toContain('gemini-4-neon');
+    expect(datalistOptions).toContain('glm-5.3');
     // 运行环境选择 CN、思考等级选择 xhigh → 保存的 PUT /riff 必须一起携带
-    // sandboxCluster / reasoningEffort。
+    // sandboxCluster / agent / reasoningEffort。
     act(() => { root.findByProps({ dataInput: 'riff-sandbox-cluster' }).props.onChange('cn'); });
     act(() => { root.findByProps({ dataInput: 'riff-reasoning-effort' }).props.onChange('xhigh'); });
     const baseUrlInput = root.findByProps({ 'data-input': 'riff-base-url' });
@@ -1975,7 +2436,58 @@ describe('riff CLI switch persistence (PR #467 P1)', () => {
     const puts = requests.filter(r => r.method === 'PUT');
     expect(puts.map(r => r.url.split('/').pop())).toEqual(['riff', 'agent']);
     expect(puts[1]!.body).toEqual({ cliId: 'riff', model: '' });
-    expect(JSON.parse(puts[0]!.body.riff)).toMatchObject({ sandboxCluster: 'cn', reasoningEffort: 'xhigh' });
+    expect(JSON.parse(puts[0]!.body.riff)).toMatchObject({ sandboxCluster: 'cn', agent: 'claude', reasoningEffort: 'xhigh' });
+  });
+
+  it('clears an explicitly configured model on either Riff agent transition before saving', async () => {
+    const requests: Array<{ method: string; url: string; body: any }> = [];
+    (globalThis as any).fetch = async (url: string, init?: any) => {
+      requests.push({ method: init?.method ?? 'GET', url: String(url), body: init?.body ? JSON.parse(init.body) : undefined });
+      const body = String(url).endsWith('/agent')
+        ? { ok: true, cliId: 'riff', wrapperCli: null, model: '', selectionKey: 'riff' }
+        : { ok: true, riff: init?.body ? JSON.parse(init.body).riff : JSON.stringify({}) };
+      return { ok: true, status: 200, json: async () => body } as any;
+    };
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(React.createElement(BotAgentSection, {
+        bot: {
+          larkAppId: 'cli_riff_agent_model', cliId: 'riff', model: '',
+          riff: {
+            baseUrl: 'https://riff.example', sandboxCluster: 'cn', agent: 'codex',
+            model: 'gpt-5.5', reasoningEffort: 'high',
+          },
+        },
+        sessionFallback: 'riff',
+        cliState: {
+          options: [{ id: 'codex', label: 'Codex' }, { id: 'riff', label: 'Riff' }],
+          ttadkModelDefault: 'glm-5.1',
+          ttadkModelSuggestions: [],
+        },
+        patchBot: () => undefined,
+      }));
+    });
+    const root = renderer.root;
+    expect(root.findByProps({ dataInput: 'riff-agent' }).props.value).toBe('codex');
+    expect(root.findByProps({ 'data-input': 'riff-model' }).props.value).toBe('gpt-5.5');
+
+    act(() => { root.findByProps({ dataInput: 'riff-agent' }).props.onChange('claude'); });
+    expect(root.findByProps({ 'data-input': 'riff-model' }).props.value).toBe('');
+    expect(root.findByProps({ dataInput: 'riff-reasoning-effort' }).props.value).toBe('high');
+
+    // The reset is deliberately unconditional, not based on either suggestion list.
+    act(() => { root.findByProps({ 'data-input': 'riff-model' }).props.onChange({ currentTarget: { value: 'glm-5.3' } }); });
+    act(() => { root.findByProps({ dataInput: 'riff-agent' }).props.onChange('codex'); });
+    expect(root.findByProps({ 'data-input': 'riff-model' }).props.value).toBe('');
+    act(() => { root.findByProps({ dataInput: 'riff-agent' }).props.onChange('claude'); });
+
+    await act(async () => { await root.findByProps({ 'data-action': 'save-riff' }).props.onClick(); });
+    const put = requests.find(r => r.method === 'PUT' && r.url.endsWith('/riff'))!;
+    const saved = JSON.parse(put.body.riff);
+    expect(saved).toMatchObject({
+      baseUrl: 'https://riff.example', sandboxCluster: 'cn', agent: 'claude', reasoningEffort: 'high',
+    });
+    expect(saved).not.toHaveProperty('model');
   });
 
   it('resets the native-subagent editor from the authoritative Trae-to-Riff response', async () => {
@@ -2305,6 +2817,47 @@ describe('reply-card usage display mode', () => {
     expect(renderer.root.findByProps({ 'data-card-pref-status': '' }).children.join(''))
       .toContain('write_failed');
   });
+
+  it('toggles showUsageQuota independently, rolls back on error, and hides when usageSupported is false', async () => {
+    const putCardPref = vi.fn(async (patch: Record<string, unknown>) => ({
+      ok: true,
+      status: 200,
+      body: { ok: true, ...patch },
+    }));
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(React.createElement(CardBehaviorSection, {
+        bot: { larkAppId: 'cli_quota', usageSupported: true },
+        putCardPref,
+      }));
+    });
+    const toggle = () => renderer.root.findByProps({ 'data-action': 'toggle-show-usage-quota' });
+    expect(toggle().props.checked).toBe(true);
+
+    await act(async () => {
+      toggle().props.onChange({ currentTarget: { checked: false } });
+      await Promise.resolve();
+    });
+    expect(putCardPref).toHaveBeenLastCalledWith({ showUsageQuota: false });
+    expect(toggle().props.checked).toBe(false);
+
+    // Rollback on failure
+    putCardPref.mockResolvedValueOnce({ ok: false, status: 500, body: { error: 'write_failed' } });
+    await act(async () => {
+      toggle().props.onChange({ currentTarget: { checked: true } });
+      await Promise.resolve();
+    });
+    expect(toggle().props.checked).toBe(false);
+
+    // Hidden when usageSupported is false
+    act(() => {
+      renderer.update(React.createElement(CardBehaviorSection, {
+        bot: { larkAppId: 'cli_quota', usageSupported: false },
+        putCardPref,
+      }));
+    });
+    expect(renderer.root.findAllByProps({ 'data-action': 'toggle-show-usage-quota' })).toHaveLength(0);
+  });
 });
 
 describe('card behavior defaults', () => {
@@ -2440,6 +2993,44 @@ describe('card behavior defaults', () => {
     expect(renderer.root.findByProps({ 'data-action': 'toggle-streaming-button-terminal' }).props.checked).toBe(false);
   });
 
+  it('places the default-on folded-layout switch beside the live-card buttons and saves both states', async () => {
+    const putCardPref = vi.fn(async (patch: Record<string, unknown>) => ({
+      ok: true, status: 200, body: { ok: true, ...patch },
+    }));
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(React.createElement(CardBehaviorSection, {
+        bot: { larkAppId: 'cli_layout', hiddenStreamingCardButtons: ['close'] }, putCardPref,
+      }));
+    });
+    const toggle = () => renderer.root.findByProps({ 'data-action': 'toggle-streaming-card-folded-layout' });
+    expect(toggle().props.checked).toBe(true);
+    const group = renderer.root.findByProps({ 'data-card-buttons-group': true });
+    expect(group.findByProps({ 'data-action': 'toggle-streaming-card-folded-layout' })).toBeDefined();
+    await act(async () => { toggle().props.onChange({ currentTarget: { checked: false } }); });
+    expect(putCardPref).toHaveBeenLastCalledWith({ streamingCardFoldedLayout: false });
+    expect(toggle().props.checked).toBe(false);
+    expect(renderer.root.findByProps({ 'data-action': 'toggle-streaming-button-close' }).props.checked).toBe(false);
+    await act(async () => { toggle().props.onChange({ currentTarget: { checked: true } }); });
+    expect(putCardPref).toHaveBeenLastCalledWith({ streamingCardFoldedLayout: true });
+    expect(toggle().props.checked).toBe(true);
+    act(() => renderer.unmount());
+  });
+
+  it('rolls the folded-layout switch back after a failed save', async () => {
+    const putCardPref = vi.fn(async () => ({ ok: false, status: 500, body: { ok: false, error: 'save_failed' } }));
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(React.createElement(CardBehaviorSection, {
+        bot: { larkAppId: 'cli_layout_fail', streamingCardFoldedLayout: false }, putCardPref,
+      }));
+    });
+    const toggle = () => renderer.root.findByProps({ 'data-action': 'toggle-streaming-card-folded-layout' });
+    await act(async () => { toggle().props.onChange({ currentTarget: { checked: true } }); });
+    expect(toggle().props.checked).toBe(false);
+    act(() => renderer.unmount());
+  });
+
   it('renders live-card controls in the compact button grid', () => {
     const putCardPref = vi.fn(async () => ({ ok: true, status: 200, body: { ok: true } }));
     let renderer!: TestRenderer.ReactTestRenderer;
@@ -2452,7 +3043,8 @@ describe('card behavior defaults', () => {
 
     const grid = renderer.root.findByProps({ 'data-card-button-grid': true });
     const toggles = grid.findAllByProps({ className: 'toggle-row bd-card-button-toggle' });
-    expect(toggles).toHaveLength(6);
+    // 紧凑网格逐一枚举 STREAMING_CARD_BUTTON_IDS（output/terminal/writeLink/compact/stop/close/substitute）。
+    expect(toggles).toHaveLength(7);
     expect(toggles.every(toggle => toggle.findAllByType('small').length === 0)).toBe(true);
   });
 
@@ -2628,11 +3220,31 @@ describe('reply footer controls', () => {
 
 
 describe('card pref save response backfills tool visibility onto the page row', () => {
+  it('clears stale classic layout when the response restores the default', () => {
+    const base = { larkAppId: 'layout', streamingCardFoldedLayout: false };
+    expect(patchCardPrefsFromBody(base, {}).streamingCardFoldedLayout).toBe(true);
+    expect(patchCardPrefsFromBody(base, { streamingCardFoldedLayout: false }).streamingCardFoldedLayout).toBe(false);
+  });
   it('maps replyCardShowTools from the PUT response body back onto the bot row', () => {
     const base = { larkAppId: 'cli_show_tools_backfill' };
     expect(patchCardPrefsFromBody(base, { replyCardShowTools: false }).replyCardShowTools).toBe(false);
     // A true response restores the default-on display state.
     expect(patchCardPrefsFromBody({ ...base, replyCardShowTools: false }, { replyCardShowTools: true }).replyCardShowTools).toBe(true);
+  });
+
+  it('maps both group-manager switches from the PUT response body back onto the bot row', () => {
+    const base = {
+      larkAppId: 'cli_chat_manager_backfill',
+      chatManagerEnabled: false,
+      chatManagerSharedTopic: false,
+    };
+    expect(patchCardPrefsFromBody(base, {
+      chatManagerEnabled: true,
+      chatManagerSharedTopic: true,
+    })).toMatchObject({
+      chatManagerEnabled: true,
+      chatManagerSharedTopic: true,
+    });
   });
 });
 

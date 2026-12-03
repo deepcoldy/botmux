@@ -3,7 +3,11 @@
  *
  * Run:  pnpm vitest run test/bot-registry.test.ts
  */
+// Must stay the first import: this file fakes node:fs, so refuse to run outside
+// the data-dir fence instead of touching live botmux data (see the helper).
+import './helpers/require-fenced-data-dir.js';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { resolve as resolvePath } from 'node:path';
 
 // ─── Mocks ────────────────────────────────────────────────────────────────
 
@@ -40,11 +44,21 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
 // Mock node:fs so loadBotConfigs doesn't touch real disk.
 vi.mock('node:fs', async (importOriginal) => {
   const orig = await importOriginal<typeof import('node:fs')>();
+  const existsSync = vi.fn((_path: unknown) => false);
   return {
     ...orig,
-    existsSync: vi.fn(() => false),
+    existsSync,
     readFileSync: vi.fn(() => ''),
-    statSync: vi.fn(() => ({ mtimeMs: 0 })),
+    // The loader decides the default bots.json path with statSync(); keep it in
+    // step with whatever existsSync() a test scripts (absent → ENOENT).
+    statSync: vi.fn((path: unknown) => {
+      if (!existsSync(path)) throw Object.assign(new Error(`ENOENT: no such file or directory, stat '${String(path)}'`), { code: 'ENOENT' });
+      return { mtimeMs: 0 };
+    }),
+    // Only consulted after stat said ENOENT/ENOTDIR (dangling-symlink check).
+    lstatSync: vi.fn((path: unknown) => {
+      throw Object.assign(new Error(`ENOENT: no such file or directory, lstat '${String(path)}'`), { code: 'ENOENT' });
+    }),
   };
 });
 
@@ -381,7 +395,10 @@ describe('parseBotConfigsFromText — brand', () => {
     const [valid] = mod.parseBotConfigsFromText(JSON.stringify([
       { larkAppId: 'a', larkAppSecret: 's', sessionOwnerReminder: reminder },
     ]));
-    expect(valid.sessionOwnerReminder).toEqual(reminder);
+    expect(valid.sessionOwnerReminder).toEqual({
+      ...reminder,
+      quietHours: { enabled: false, start: '22:00', end: '09:00' },
+    });
 
     const [invalid] = mod.parseBotConfigsFromText(JSON.stringify([
       { larkAppId: 'b', larkAppSecret: 's', sessionOwnerReminder: { ...reminder, intervalMinutes: 0 } },
@@ -1455,6 +1472,24 @@ describe('parseBotConfigsFromText — autoStartOnGroupJoinGateRequired', () => {
   });
 });
 
+describe('parseBotConfigsFromText — autoStartOnGroupJoinAnchor', () => {
+  let mod: Awaited<ReturnType<typeof freshImport>>;
+
+  beforeEach(async () => {
+    mod = await freshImport();
+  });
+
+  it('preserves only the non-default latest-message value', () => {
+    const parse = (value: unknown) => mod.parseBotConfigsFromText(JSON.stringify([
+      { larkAppId: 'a', larkAppSecret: 's', autoStartOnGroupJoinAnchor: value },
+    ]))[0].autoStartOnGroupJoinAnchor;
+    expect(parse('latest-message')).toBe('latest-message');
+    expect(parse('reply-mode')).toBeUndefined();
+    expect(parse('latestMessage')).toBeUndefined();
+    expect(parse(true)).toBeUndefined();
+  });
+});
+
 describe('parseBotConfigsFromText — replyStyle', () => {
   let mod: Awaited<ReturnType<typeof freshImport>>;
 
@@ -1507,14 +1542,14 @@ describe('parseBotConfigsFromText — replyStyle', () => {
   });
 });
 
-describe('parseBotConfigsFromText — envelopeInjection cold read', () => {
+describe('parseBotConfigsFromText — legacy envelopeInjection compatibility', () => {
   let mod: Awaited<ReturnType<typeof freshImport>>;
 
   beforeEach(async () => {
     mod = await freshImport();
   });
 
-  it('preserves auto and treats unset, off, and invalid values as the default', () => {
+  it('compatibly ignores legacy auto, off, and invalid values without error', () => {
     const [auto, unset, off, invalid] = mod.parseBotConfigsFromText(JSON.stringify([
       { larkAppId: 'auto', larkAppSecret: 's', envelopeInjection: 'auto' },
       { larkAppId: 'unset', larkAppSecret: 's' },
@@ -1522,10 +1557,13 @@ describe('parseBotConfigsFromText — envelopeInjection cold read', () => {
       { larkAppId: 'invalid', larkAppSecret: 's', envelopeInjection: 'sideways' },
     ]));
 
-    expect(auto.envelopeInjection).toBe('auto');
-    expect(unset.envelopeInjection).toBeUndefined();
-    expect(off.envelopeInjection).toBeUndefined();
-    expect(invalid.envelopeInjection).toBeUndefined();
+    expect(auto.larkAppId).toBe('auto');
+    expect(unset.larkAppId).toBe('unset');
+    expect(off.larkAppId).toBe('off');
+    expect(invalid.larkAppId).toBe('invalid');
+    for (const cfg of [auto, unset, off, invalid]) {
+      expect(cfg).not.toHaveProperty('envelopeInjection');
+    }
   });
 });
 
@@ -1803,11 +1841,28 @@ describe('loadBotConfigs — core-only synthesis (BOTMUX_CORE_ONLY=1)', () => {
     expect(cfg.backendType).toBe('pty');
   });
 
-  it('rejects an invalid core-only backend instead of falling back to tmux', () => {
+  it('applies every backend a native gateway may select for its core', async () => {
+    // The WeCom managed core validates its backend against CORE_ONLY_BACKENDS
+    // and passes the choice through BOTMUX_CORE_BACKEND.
+    const { CORE_ONLY_BACKENDS } = await import('../src/core/core-only-bot-profile.js');
     fsMock.existsSync.mockReturnValue(false);
     process.env.BOTMUX_CORE_ONLY = '1';
-    process.env.BOTMUX_CORE_BACKEND = 'zellij';
-    expect(() => mod.loadBotConfigs()).toThrow('BOTMUX_CORE_BACKEND must be tmux or pty');
+    for (const backend of CORE_ONLY_BACKENDS) {
+      process.env.BOTMUX_CORE_BACKEND = backend;
+      const [cfg] = mod.loadBotConfigs();
+      expect(cfg.backendType).toBe(backend);
+    }
+  });
+
+  it('rejects an invalid core-only backend instead of falling back to tmux', async () => {
+    const { CORE_ONLY_BACKENDS } = await import('../src/core/core-only-bot-profile.js');
+    fsMock.existsSync.mockReturnValue(false);
+    process.env.BOTMUX_CORE_ONLY = '1';
+    const nearMisses = CORE_ONLY_BACKENDS.flatMap(backend => [backend.toUpperCase(), ` ${backend}`]);
+    for (const backend of ['unknown', ...nearMisses]) {
+      process.env.BOTMUX_CORE_BACKEND = backend;
+      expect(() => mod.loadBotConfigs(), backend).toThrow(/BOTMUX_CORE_BACKEND/);
+    }
   });
 
   it('rejects a non-local_ synthetic id (identity must be a synthetic local slug)', () => {
@@ -1864,6 +1919,7 @@ describe('resolveBrandLabel — sandbox env-first (footer role name fix)', () =>
     app: process.env.BOTMUX_LARK_APP_ID,
     brand: process.env.BOTMUX_BRAND_LABEL,
     usageDisplay: process.env.BOTMUX_USAGE_DISPLAY,
+    showUsageQuota: process.env.BOTMUX_SHOW_USAGE_QUOTA,
     replyStyle: process.env.BOTMUX_REPLY_STYLE,
   };
   beforeEach(async () => { mod = await freshImport(); });
@@ -1874,6 +1930,8 @@ describe('resolveBrandLabel — sandbox env-first (footer role name fix)', () =>
     if (saved.brand === undefined) delete process.env.BOTMUX_BRAND_LABEL; else process.env.BOTMUX_BRAND_LABEL = saved.brand;
     if (saved.usageDisplay === undefined) delete process.env.BOTMUX_USAGE_DISPLAY;
     else process.env.BOTMUX_USAGE_DISPLAY = saved.usageDisplay;
+    if (saved.showUsageQuota === undefined) delete process.env.BOTMUX_SHOW_USAGE_QUOTA;
+    else process.env.BOTMUX_SHOW_USAGE_QUOTA = saved.showUsageQuota;
     if (saved.replyStyle === undefined) delete process.env.BOTMUX_REPLY_STYLE;
     else process.env.BOTMUX_REPLY_STYLE = saved.replyStyle;
   });
@@ -1939,6 +1997,25 @@ describe('resolveBrandLabel — sandbox env-first (footer role name fix)', () =>
     process.env.BOTMUX_USAGE_DISPLAY = 'off';
     mod.registerBot(makeCfg({ larkAppId: 'app_hot' }));
     expect(mod.resolveUsageDisplay('app_hot')).toBe('streaming');
+  });
+
+  it('resolves showUsageQuota from registry or own-bot sandbox env (default true)', () => {
+    expect(mod.resolveShowUsageQuota('app_default')).toBe(true);
+
+    mod.registerBot(makeCfg({ larkAppId: 'app_quota_off', showUsageQuota: false }));
+    expect(mod.resolveShowUsageQuota('app_quota_off')).toBe(false);
+
+    mod.registerBot(makeCfg({ larkAppId: 'app_quota_on' }));
+    expect(mod.resolveShowUsageQuota('app_quota_on')).toBe(true);
+
+    process.env.BOTMUX_LARK_APP_ID = 'app_sbx_quota';
+    process.env.BOTMUX_SHOW_USAGE_QUOTA = 'false';
+    expect(mod.resolveShowUsageQuota('app_sbx_quota')).toBe(false);
+    expect(mod.resolveShowUsageQuota('app_other_quota')).toBe(true);
+
+    // Live registry overrides a stale spawn env for the same app.
+    mod.registerBot(makeCfg({ larkAppId: 'app_sbx_quota' }));
+    expect(mod.resolveShowUsageQuota('app_sbx_quota')).toBe(true);
   });
 
   it('prefers the frozen replyStyle env for its own app but never leaks it across apps', () => {
@@ -2071,10 +2148,10 @@ describe('findOncallChatForAnyBot', () => {
   it('refreshes the sibling oncall cache when bots.json mtime changes', () => {
     process.env.BOTS_CONFIG = '/tmp/bots.json';
     fsMock.existsSync.mockReturnValue(true);
-    fsMock.statSync
-      .mockReturnValueOnce({ mtimeMs: 1 })
-      .mockReturnValueOnce({ mtimeMs: 2 })
-      .mockReturnValueOnce({ mtimeMs: 2 });
+    // Path resolution stats bots.json too, so drive the file's mtime as state
+    // rather than as a per-call sequence.
+    let mtimeMs = 1;
+    fsMock.statSync.mockImplementation(() => ({ mtimeMs }));
     fsMock.readFileSync.mockReturnValueOnce(JSON.stringify([{ larkAppId: 'app_a', larkAppSecret: 'sa' }]));
 
     const configs = mod.loadBotConfigs();
@@ -2085,6 +2162,7 @@ describe('findOncallChatForAnyBot', () => {
     expect(mod.findOncallChatForAnyBot('oc_new')).toBeUndefined();
 
     // A later mtime causes the cache to refresh and pick up sibling bindings.
+    mtimeMs = 2;
     fsMock.readFileSync.mockReturnValueOnce(JSON.stringify([
       { larkAppId: 'app_a', larkAppSecret: 'sa' },
       { larkAppId: 'app_b', larkAppSecret: 'sb', oncallChats: [{ chatId: 'oc_new', workingDir: '/repo' }] },
@@ -2199,12 +2277,14 @@ describe('loadBotConfigs', () => {
 
   it('should throw when no config source is available', () => {
     fsMock.existsSync.mockReturnValue(false);
+    fsMock.statSync.mockImplementation(() => { throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); });
     expect(() => mod.loadBotConfigs()).toThrow('No bot configuration found');
   });
 
   it('should throw when BOTS_CONFIG env points to a missing file', () => {
     process.env.BOTS_CONFIG = '/tmp/nowhere/bots.json';
     fsMock.existsSync.mockReturnValue(false);
+    fsMock.statSync.mockImplementation(() => { throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); });
     expect(() => mod.loadBotConfigs()).toThrow('BOTS_CONFIG file not found');
   });
 
@@ -2222,16 +2302,20 @@ describe('loadBotConfigs', () => {
     expect(configs[0].cliId).toBe('claude-code'); // default
   });
 
-  it('cold-reads envelopeInjection for the indexed daemon slot', () => {
+  it('compatibly ignores legacy envelopeInjection for the indexed daemon slot', () => {
     process.env.BOTS_CONFIG = '/tmp/bots.json';
     fsMock.existsSync.mockReturnValue(true);
-    fsMock.readFileSync.mockReturnValue(JSON.stringify([{
-      larkAppId: 'daemon_app',
-      larkAppSecret: 'secret',
-      envelopeInjection: 'auto',
-    }]));
+    fsMock.readFileSync.mockReturnValue(JSON.stringify([
+      { larkAppId: 'daemon_auto', larkAppSecret: 'secret', envelopeInjection: 'auto' },
+      { larkAppId: 'daemon_off', larkAppSecret: 'secret', envelopeInjection: 'off' },
+    ]));
 
-    expect(mod.loadBotConfigAtIndex(0).envelopeInjection).toBe('auto');
+    const first = mod.loadBotConfigAtIndex(0);
+    const second = mod.loadBotConfigAtIndex(1);
+    expect(first.larkAppId).toBe('daemon_auto');
+    expect(second.larkAppId).toBe('daemon_off');
+    expect(first).not.toHaveProperty('envelopeInjection');
+    expect(second).not.toHaveProperty('envelopeInjection');
   });
 
   it('cold-reads dshProfile for the indexed daemon slot', () => {
@@ -2784,12 +2868,148 @@ describe('loadBotConfigs when bots.json exists but is unreadable', () => {
     expect(() => mod.loadBotConfigs()).toThrow(/EPERM/);
   });
 
+  it('keeps the isolated empty-list fallback for cached reads, but a strict read surfaces the permission error', () => {
+    process.env.BOTMUX_READ_ISOLATION = '1';
+    expect(mod.loadBotConfigsCached()).toEqual([]);
+    expect(() => mod.loadBotConfigsCached({ strictRead: true })).toThrow(/EPERM/);
+  });
+
   it('still throws for a NON-permission read error even under isolation (only EPERM/EACCES are expected)', () => {
     process.env.BOTMUX_READ_ISOLATION = '1';
     vi.mocked(fs.readFileSync).mockImplementation(() => {
       throw Object.assign(new Error('EIO: i/o error'), { code: 'EIO' });
     });
     expect(() => mod.loadBotConfigs()).toThrow(/EIO/);
+  });
+});
+
+// resolve() as the loader does: drive letter and backslashes on Windows.
+const PINNED_BOTS_CONFIG = resolvePath('pinned', 'bots.json');
+
+describe('default bots.json path is decided by statSync()', () => {
+  let mod: Awaited<ReturnType<typeof freshImport>>;
+  let fs: typeof import('node:fs');
+  const savedEnv = { ...process.env };
+  const fsError = (code: string) => Object.assign(new Error(`${code}: stat '/h/.botmux/bots.json'`), { code });
+
+  beforeEach(async () => {
+    delete process.env.BOTS_CONFIG;
+    delete process.env.BOTMUX_CORE_ONLY;
+    mod = await freshImport();
+    fs = await import('node:fs');
+    // existsSync() answers false for absent AND uninspectable paths alike.
+    vi.mocked(fs.existsSync).mockReturnValue(false);
+  });
+
+  afterEach(() => {
+    process.env = { ...savedEnv };
+    vi.mocked(fs.statSync).mockReset();
+    vi.mocked(fs.readFileSync).mockReturnValue('' as never);
+  });
+
+  it('reports "no configuration" when the file is proven absent (ENOENT)', () => {
+    vi.mocked(fs.statSync).mockImplementation(() => { throw fsError('ENOENT'); });
+    expect(() => mod.loadBotConfigs()).toThrow(mod.BotConfigNotFoundError);
+  });
+
+  it('reports ENOTDIR (the config directory is not a directory) as unreadable, not "no configuration"', () => {
+    vi.mocked(fs.statSync).mockImplementation(() => { throw fsError('ENOTDIR'); });
+    let failure: unknown;
+    try { mod.loadBotConfigsCached({ strictRead: true }); } catch (err) { failure = err; }
+    expect(failure).toBeInstanceOf(mod.BotConfigLoadError);
+    expect(failure).toMatchObject({ reason: 'unreadable', code: 'ENOTDIR' });
+  });
+
+  it.each(['EACCES', 'EPERM'])('surfaces %s on the config path instead of "no configuration"', (code) => {
+    vi.mocked(fs.statSync).mockImplementation(() => { throw fsError(code); });
+    let failure: unknown;
+    try { mod.loadBotConfigsCached(); } catch (err) { failure = err; }
+    expect(failure).toBeInstanceOf(mod.BotConfigLoadError);
+    expect(failure).toMatchObject({ reason: 'permission_denied', code });
+  });
+
+  it.each(['EACCES', 'EPERM'])('reports %s on a pinned BOTS_CONFIG as a permission fault without falling back', (code) => {
+    process.env.BOTS_CONFIG = PINNED_BOTS_CONFIG;
+    vi.mocked(fs.statSync).mockImplementation((path: unknown) => {
+      if (String(path) === PINNED_BOTS_CONFIG) throw fsError(code);
+      return { mtimeMs: 0 } as never;
+    });
+    vi.mocked(fs.readFileSync).mockReturnValue(JSON.stringify([
+      { larkAppId: 'cli_default_registry', larkAppSecret: 'x', cliId: 'claude-code' },
+    ]) as never);
+    for (const load of [() => mod.loadBotConfigs(), () => mod.loadBotConfigsCached({ strictRead: true })]) {
+      let failure: unknown;
+      try { load(); } catch (err) { failure = err; }
+      expect(failure).toBeInstanceOf(mod.BotConfigLoadError);
+      expect(failure).toMatchObject({ reason: 'permission_denied', code, path: PINNED_BOTS_CONFIG });
+    }
+  });
+
+  it.each(['EACCES', 'EIO'])('treats a %s from the follow-up lstat as a read fault, not as "no configuration"', (code) => {
+    vi.mocked(fs.statSync).mockImplementation(() => { throw fsError('ENOENT'); });
+    vi.mocked(fs.lstatSync).mockImplementationOnce(() => { throw fsError(code); });
+    let failure: unknown;
+    try { mod.loadBotConfigsCached({ strictRead: true }); } catch (err) { failure = err; }
+    expect(failure).toBeInstanceOf(mod.BotConfigLoadError);
+    expect(failure).toMatchObject({ code, reason: code === 'EACCES' ? 'permission_denied' : 'unreadable' });
+  });
+
+  it.each(['ENOENT', 'ENOTDIR'])('keeps the errno of a pinned BOTS_CONFIG that is gone (%s) for a strict reader', (code) => {
+    process.env.BOTS_CONFIG = PINNED_BOTS_CONFIG;
+    vi.mocked(fs.statSync).mockImplementation(() => { throw fsError(code); });
+    expect(() => mod.loadBotConfigs()).toThrow(/BOTS_CONFIG file not found/);
+    let failure: unknown;
+    try { mod.loadBotConfigsCached({ strictRead: true }); } catch (err) { failure = err; }
+    expect(failure).toBeInstanceOf(mod.BotConfigLoadError);
+    expect(failure).toMatchObject({ reason: 'unreadable', code, path: PINNED_BOTS_CONFIG });
+  });
+
+  it('loads a file that a stat proves present even though existsSync() said no', () => {
+    vi.mocked(fs.statSync).mockImplementation((() => ({ mtimeMs: 0 })) as never);
+    vi.mocked(fs.readFileSync).mockReturnValue(JSON.stringify([
+      { larkAppId: 'cli_present', larkAppSecret: 'x', cliId: 'claude-code' },
+    ]) as never);
+    expect(mod.loadBotConfigs().map(bot => bot.larkAppId)).toEqual(['cli_present']);
+  });
+});
+
+describe('strict cached read never quotes bots.json content', () => {
+  let mod: Awaited<ReturnType<typeof freshImport>>;
+  let fs: typeof import('node:fs');
+  const savedEnv = { ...process.env };
+  const secret = 'sk-live-SENTINEL-4f9c';
+
+  beforeEach(async () => {
+    delete process.env.BOTS_CONFIG;
+    delete process.env.BOTMUX_CORE_ONLY;
+    mod = await freshImport();
+    fs = await import('node:fs');
+    vi.mocked(fs.existsSync).mockReturnValue(true);
+  });
+
+  afterEach(() => {
+    process.env = { ...savedEnv };
+    vi.mocked(fs.existsSync).mockReturnValue(false);
+    vi.mocked(fs.readFileSync).mockReturnValue('' as never);
+  });
+
+  it.each([
+    ['invalid_config', JSON.stringify([
+      { larkAppId: 'cli_app', larkAppSecret: 'x', cliId: 'claude-code' },
+      { larkAppId: 'cli_other', larkAppSecret: 'x', cliId: 'claude-code', sandboxWithholdBotSecret: secret },
+    ])],
+    ['invalid_json', `[{"larkAppId": "cli_other", "larkAppSecret": "${secret}"`],
+  ] as const)('classifies %s without the raw validator text', (reason, text) => {
+    vi.mocked(fs.readFileSync).mockReturnValue(text as never);
+    // The ordinary loader keeps its detailed message for local operators…
+    expect(() => mod.loadBotConfigsCached()).toThrow();
+    let failure: unknown;
+    try { mod.loadBotConfigsCached({ strictRead: true }); } catch (err) { failure = err; }
+    // …the strict one is safe to persist.
+    expect(failure).toBeInstanceOf(mod.BotConfigLoadError);
+    expect(failure).toMatchObject({ reason });
+    expect((failure as Error).message).not.toContain(secret);
+    expect((failure as Error).message).toContain('bots.json');
   });
 });
 
@@ -2938,5 +3158,34 @@ describe('network policy configuration loading', () => {
     const [config] = mod.parseBotConfigsFromText(JSON.stringify([makeCfg({ sandbox: true, sandboxNetwork: false, sandboxNetworkPolicy: { version: 1, public: { mode: 'allowlist', rules: [{ cidr: '8.8.8.8' }] }, private: { mode: 'block' } } })]));
     expect(config.sandboxNetwork).toBe(false);
     expect(config.sandboxNetworkPolicy!.public.rules![0]!.cidr).toBe('8.8.8.8/32');
+  });
+});
+
+describe('sandbox field types', () => {
+  it.each([
+    ['sandboxPaths.deny', { sandboxPaths: { deny: '~/.ssh' } }],
+    ['sandboxPaths.readOnly', { sandboxPaths: { readWrite: ['/srv'], readOnly: '/srv/ref' } }],
+    ['sandboxPaths.readWrite', { sandboxPaths: { readWrite: '/srv/work' } }],
+    ['sandboxPaths.deny', { sandboxPaths: { deny: ['~/.ssh', 7] } }],
+    ['sandboxPaths', { sandboxPaths: ['~/.ssh'] }],
+    ['scratchDenyPaths', { scratchDenyPaths: '~/.ssh' }],
+    ['sandboxNetwork', { sandboxNetwork: 'false' }],
+  ])('rejects a mistyped %s instead of reading it as unset', async (field, overrides) => {
+    const mod = await freshImport();
+    expect(() => mod.parseBotConfigsFromText(JSON.stringify([makeCfg({ sandbox: true, ...overrides })])))
+      .toThrow(`Bot config [0]: ${field} must be`);
+  });
+
+  it('keeps well-typed lists and treats null as not set', async () => {
+    const mod = await freshImport();
+    const [config] = mod.parseBotConfigsFromText(JSON.stringify([makeCfg({
+      sandbox: true,
+      sandboxPaths: { deny: [' ~/.ssh ', ''], readOnly: null },
+      scratchDenyPaths: null,
+      sandboxNetwork: null,
+    })]));
+    expect(config.sandboxPaths).toEqual({ readWrite: [], readOnly: [], deny: ['~/.ssh'] });
+    expect(config.scratchDenyPaths).toEqual([]);
+    expect(config.sandboxNetwork).toBeUndefined();
   });
 });

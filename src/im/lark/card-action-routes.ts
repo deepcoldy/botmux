@@ -13,8 +13,9 @@
  * - v3 路由：6 个谓词按原顺序逐个试，命中即返回；对应 deps 未接线时 run() 返回 undefined
  *   （与原 `if (!deps.xxx) return;` 一致）。它们在通用敏感动作权限门**之前**——
  *   v3 卡 value 没有 root_id/session_id，权限由各自 handler 的 binding 校验兜底。
- * - 敏感动作：只管「哪些 action 过 canOperate 门」以及门的两处例外（拒绝时给 toast、
- *   pendingRepo 阶段发起人放行）；门本身的判定流程仍在 card-handler.ts。
+ * - 敏感动作：只管「哪些 action 过 canOperate 门」以及门的三处例外（拒绝时给 toast、
+ *   pendingRepo 阶段发起人放行、话题会话发起人关闭自己的会话）；门本身的判定流程仍在
+ *   card-handler.ts。
  */
 import { localeForBot, type Locale } from '../../i18n/index.js';
 import { CLEANUP_SESSION_WORKTREE_ACTION } from './session-worktree-cleanup-card.js';
@@ -116,6 +117,24 @@ export const CARD_PREFIX_ROUTES: readonly CardPrefixRoute[] = [
   // `/dashboard overview`：goto 按钮通过重新请求对应的专用 Route B 端点重建目标卡
   // （sessions-list / schedules-list / settings-snapshot）。不新增端点、不用 multi_url 跨卡跳转。
   dashboardRoute('dash_overview_', async () => (await import('./overview-card.js')).handleOverviewCardAction),
+  // 决策看板的拍板卡片（管家群）：只认管家 bot 的 owner，权限门在 DecisionBoardService.cardClick 里，
+  // 不走 canOperate（那是 bot 管理员口径）。
+  {
+    prefix: 'board_card_',
+    async handle(data, larkAppId) {
+      const { handleDecisionCardAction } = await import('../../core/decision-board/card-action.js');
+      return handleDecisionCardAction(data, larkAppId);
+    },
+  },
+  // 项目群迁入会话确认登记卡片：只认项目主控会话的真人 owner（含无主会话跨应用 canOperate 校验），
+  // 权限门与审计在 handleProjectImportCardAction 内独立执行。
+  {
+    prefix: 'project_import_',
+    async handle(data, larkAppId) {
+      const { handleProjectImportCardAction } = await import('../../services/project-import-card-runtime.js');
+      return handleProjectImportCardAction(data, larkAppId);
+    },
+  },
 ];
 
 /** 命中前缀路由则返回它；`action` 非字符串或缺 `larkAppId` 一律不命中。 */
@@ -227,6 +246,17 @@ export interface SensitiveCardActionMeta {
    * 所有后续会话），属管理动作，必须走 canOperate。
    */
   readonly pendingRepoOwnerException?: true;
+  /**
+   * 按话题划分的会话（thread scope，含私聊）的发起人可以不过 canOperate 放行——能开会话
+   * 的人也该能收尾。
+   * 只对 thread scope 生效：chat scope 是整个群（或整个私聊）共用一个会话，发起人只是
+   * 第一个 @ 的人，不单独拥有处置权。共享 adopt 会话也不适用：那上面 `close` 的含义是
+   * 断开接进来的外部 CLI，不是关掉自己开的会话。
+   * 不复查 canTalk：关闭不向 CLI 注入任何输入，只是终止这个会话自己正在跑的回合；而授权
+   * 到期 / 额度用完的访客恰恰最需要关掉自己留下的会话。
+   * durable primary 模式下走不到这里：`close` 在 dispatcher 里就按 canOperate 截住了。
+   */
+  readonly sessionOwnerException?: true;
 }
 
 const NO_META: SensitiveCardActionMeta = {};
@@ -234,10 +264,15 @@ const NO_META: SensitiveCardActionMeta = {};
 // 不在本表、但有自己权限门的动作（别「顺手」补进来，会把合法点击者挡掉）：
 // - `retry_recovery_turn`（自动恢复失败卡的「重试」）：原发起人（仍能对话）或
 //   bot 管理员可点，门在 core/ordinary-recovery-retry.ts 的 handleOrdinaryRecoveryRetryClick。
+// - `board_card_*`（决策看板拍板卡片）：只认管家 bot 的 owner，门在 DecisionBoardService.cardClick。
+// - `stuck_key`（CLI 卡在阻塞页时卡片上的安全按键）：本轮发起人（仍能对话）可点
+//   只做拒绝/跳过的键，bot 管理员可点全部键；门在 core/stuck-warning-card.ts 的
+//   decideStuckKeyClick（键由服务端按页面类型 + 下标查 core/stuck-page-catalog.ts，
+//   卡片 value 不带键）。同卡的旧 `tui_keys` 按钮仍在本表里，只给管理员。
 
 export const SENSITIVE_CARD_ACTIONS: ReadonlyMap<string, SensitiveCardActionMeta> = new Map<string, SensitiveCardActionMeta>([
   ['restart', NO_META],
-  ['close', NO_META],
+  ['close', { sessionOwnerException: true }],
   ['resume', NO_META],
   // 会话关闭卡「清理 worktree」（#698）：删目录前还会在 handler 里按会话所在群复核一次。
   [CLEANUP_SESSION_WORKTREE_ACTION, { denyToastKey: 'card.worktree_cleanup.no_permission' }],
@@ -248,11 +283,16 @@ export const SENSITIVE_CARD_ACTIONS: ReadonlyMap<string, SensitiveCardActionMeta
   ['worktree_toggle_mode', NO_META],
   ['retry_last_task', NO_META],
   ['retry_turn', NO_META],
+  ['edit_failed_prompt', NO_META],
+  ['retry_edited_prompt', NO_META],
+  // 清理小图并续跑——会注入续跑输入并重载 CLI，等同 restart 级敏感动作。
+  ['purge_images_continue', NO_META],
   ['get_write_link', { denyToastKey: 'card.action.write_link_no_permission' }],
   ['open_local_terminal', { denyToastKey: 'card.action.local_terminal_no_permission' }],
   ['open_local_cli', { denyToastKey: 'card.action.local_cli_no_permission' }],
   ['toggle_stream', NO_META],
   ['toggle_display', NO_META],
+  ['toggle_keys_panel', NO_META],
   ['export_text', NO_META],
   ['term_action', NO_META],
   ['refresh_screenshot', NO_META],
@@ -268,11 +308,16 @@ export const SENSITIVE_CARD_ACTIONS: ReadonlyMap<string, SensitiveCardActionMeta
   ['compact_session', NO_META],
   // 闲置自动压缩开关（core/idle-auto-compact.ts）：改的是会话持久设置，同样过 canOperate。
   ['toggle_idle_compact', { denyToastKey: 'card.idle_compact.no_permission' }],
+  // 缓存过期自动压缩开关（core/kimi-cache-expiry.ts）：同样是会话持久设置，过 canOperate。
+  ['toggle_kimi_expiry_compact', { denyToastKey: 'card.kimi_expiry_compact.no_permission' }],
+  // 本群替身模式开关：写 per-bot + per-chat 运行态设置，同样过 canOperate。
+  ['toggle_substitute', { denyToastKey: 'cmd.substitute.owner_only' }],
   ['quote_confirm', NO_META],
   ['set_reasoning_effort', NO_META],
   // 普通回复卡右下角操作菜单（#1877）：展开菜单与模型选择注入都必须过 canOperate。
   ['reply_card_menu', NO_META],
   ['reply_model_pick', NO_META],
+  ['session_model_unpin', NO_META],
   ['session_model_pick', NO_META],
   ['session_effort_pick', NO_META],
   ['session_effort_apply', NO_META],

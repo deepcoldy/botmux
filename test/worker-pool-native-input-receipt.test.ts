@@ -10,9 +10,7 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { emitHookEventMock } = vi.hoisted(() => ({
-  emitHookEventMock: vi.fn(),
-}));
+const emitHookEventMock = vi.fn();
 
 vi.mock('../src/services/hook-runner.js', () => ({
   emitHookEvent: (...args: unknown[]) => emitHookEventMock(...args),
@@ -70,6 +68,7 @@ vi.mock('../src/services/frozen-card-store.js', () => ({
 }));
 
 vi.mock('../src/core/session-manager.js', () => ({
+  prepareFollowUpReforkInput: (_ds: unknown, input: unknown) => input,
   ensureSessionWhiteboard: vi.fn(),
   persistStreamCardState: vi.fn(),
 }));
@@ -159,6 +158,127 @@ function makeDs(worker: any): DaemonSession {
 
 async function flush(): Promise<void> { await new Promise(resolve => setTimeout(resolve, 0)); }
 
+describe('TraeX fixed context receipt fencing', () => {
+  it('persists receipts only from the exact current worker generation and native thread', async () => {
+    initWorkerPool({ sessionReply: vi.fn(), getSessionWorkingDir: () => '/repo', getActiveCount: () => 1, closeSession: vi.fn() } as any);
+    const worker = makeFakeWorker();
+    const ds = makeDs(worker);
+    ds.session.cliId = 'traex';
+    __testOnly_setupWorkerHandlers(ds, worker);
+    const receipt = {
+      nativeThreadId: 'native-known', roleDigest: 'a'.repeat(64), skillCatalogDigest: 'b'.repeat(64),
+      turnId: 'om_context', status: 'accepted' as const,
+    };
+    worker.emit('message', { type: 'traex_native_context_receipt', receipt });
+    await flush();
+    expect(ds.session.traexNativeContextReceipt).toEqual(receipt);
+    worker.emit('message', {
+      type: 'traex_native_context_receipt', receipt: { ...receipt, nativeThreadId: 'other-thread' },
+    });
+    await flush();
+    expect(ds.session.traexNativeContextReceipt).toEqual(receipt);
+    ds.workerGeneration = (ds.workerGeneration ?? 0) + 1;
+    worker.emit('message', { type: 'traex_native_context_receipt', receipt: { ...receipt, status: 'unknown' } });
+    await flush();
+    expect(ds.session.traexNativeContextReceipt).toEqual(receipt);
+  });
+
+  it('accepts the first cold-start receipt before the native id is persisted, then requires an exact match', async () => {
+    initWorkerPool({ sessionReply: vi.fn(), getSessionWorkingDir: () => '/repo', getActiveCount: () => 1, closeSession: vi.fn() } as any);
+    const worker = makeFakeWorker();
+    const ds = makeDs(worker);
+    ds.session.cliId = 'traex';
+    delete (ds.session as { cliSessionId?: string }).cliSessionId;
+    __testOnly_setupWorkerHandlers(ds, worker);
+    const receipt = {
+      nativeThreadId: 'native-cold', roleDigest: 'a'.repeat(64), skillCatalogDigest: 'b'.repeat(64),
+      turnId: 'om_first_turn', status: 'accepted' as const,
+    };
+    // The worker ACKs the first turn before persistCliSessionId reaches the daemon.
+    worker.emit('message', { type: 'traex_native_context_receipt', receipt });
+    await flush();
+    expect(ds.session.traexNativeContextReceipt).toEqual(receipt);
+
+    ds.session.cliSessionId = 'native-cold';
+    worker.emit('message', {
+      type: 'traex_native_context_receipt',
+      receipt: { ...receipt, turnId: 'om_second_turn', status: 'unknown' },
+    });
+    await flush();
+    expect(ds.session.traexNativeContextReceipt).toMatchObject({ turnId: 'om_second_turn', status: 'unknown' });
+
+    worker.emit('message', {
+      type: 'traex_native_context_receipt',
+      receipt: { ...receipt, nativeThreadId: 'native-other', turnId: 'om_third_turn' },
+    });
+    await flush();
+    expect(ds.session.traexNativeContextReceipt).toMatchObject({ turnId: 'om_second_turn' });
+  });
+});
+
+describe('prompt_submitted_input fencing', () => {
+  beforeEach(() => { vi.clearAllMocks(); });
+
+  it('delivers the live generation\'s match and drops a replaced worker\'s or an older generation\'s', async () => {
+    const onPromptSubmittedInput = vi.fn();
+    initWorkerPool({ sessionReply: vi.fn(), getSessionWorkingDir: () => '/repo', getActiveCount: () => 1, closeSession: vi.fn(), onPromptSubmittedInput } as any);
+    const worker = makeFakeWorker();
+    const ds = makeDs(worker);
+    __testOnly_setupWorkerHandlers(ds, worker);
+    const match = { type: 'prompt_submitted_input', turnId: 'workflow-event:run-1:3' };
+    worker.emit('message', match);
+    await flush();
+    expect(onPromptSubmittedInput).toHaveBeenCalledWith(ds, 'workflow-event:run-1:3', { workerGeneration: ds.session.workerGeneration });
+    onPromptSubmittedInput.mockClear();
+    ds.worker = makeFakeWorker();
+    worker.emit('message', match);
+    await flush();
+    ds.worker = worker;
+    ds.session.workerGeneration = (ds.session.workerGeneration ?? 1) + 1;
+    worker.emit('message', match);
+    await flush();
+    expect(onPromptSubmittedInput).not.toHaveBeenCalled();
+  });
+});
+
+describe('type_ahead_queued tracking', () => {
+  beforeEach(() => { vi.clearAllMocks(); });
+
+  it('records, reconciles and drops only the live worker generation\'s type-ahead turns', async () => {
+    initWorkerPool({ sessionReply: vi.fn(), getSessionWorkingDir: () => '/repo', getActiveCount: () => 1, closeSession: vi.fn() } as any);
+    const worker = makeFakeWorker();
+    const ds = makeDs(worker);
+    __testOnly_setupWorkerHandlers(ds, worker);
+    worker.emit('message', { type: 'type_ahead_queued', turnId: 'om_turn_2' });
+    worker.emit('message', { type: 'type_ahead_queued', turnId: 'om_turn_3' });
+    worker.emit('message', { type: 'type_ahead_queued', turnId: 'om_turn_2' });
+    await flush();
+    expect(ds.typeAheadPromptTurnIds).toEqual(['om_turn_2', 'om_turn_3']);
+
+    ds.worker = makeFakeWorker();
+    worker.emit('message', { type: 'type_ahead_queued', turnId: 'om_turn_4' });
+    worker.emit('message', { type: 'type_ahead_turn_dropped', turnId: 'om_turn_2' });
+    worker.emit('message', { type: 'type_ahead_queue_snapshot', turnIds: [] });
+    await flush();
+    expect(ds.typeAheadPromptTurnIds).toEqual(['om_turn_2', 'om_turn_3']);
+
+    ds.worker = worker;
+    worker.emit('message', { type: 'type_ahead_queue_snapshot', turnIds: ['om_turn_3', 'om_turn_5'] });
+    worker.emit('message', { type: 'type_ahead_turn_dropped', turnId: 'om_turn_3' });
+    await flush();
+    expect(ds.typeAheadPromptTurnIds).toEqual(['om_turn_5']);
+
+    worker.emit('message', { type: 'capture_identity', revision: 1, turnId: 'om_turn_5' });
+    await flush();
+    expect(ds.typeAheadPromptTurnIds).toEqual([]);
+
+    ds.typeAheadPromptTurnIds = ['om_turn_6'];
+    worker.emit('message', { type: 'capture_identity', revision: 0, turnId: 'om_turn_6' });
+    await flush();
+    expect(ds.typeAheadPromptTurnIds).toEqual(['om_turn_6']);
+  });
+});
+
 describe('native_input_consumed fencing', () => {
   beforeEach(() => { vi.clearAllMocks(); });
 
@@ -174,6 +294,23 @@ describe('native_input_consumed fencing', () => {
     expect(onNativeInputConsumed).toHaveBeenCalledTimes(1);
     expect(onNativeInputConsumed).toHaveBeenCalledWith(ds, receipt, { workerGeneration: ds.session.workerGeneration });
     expect(ds.session.workerGeneration).toBeGreaterThanOrEqual(1);
+  });
+
+  it('forwards a confirmed steer receipt only from its live worker generation', async () => {
+    const onNativeInputConsumed = vi.fn();
+    initWorkerPool({ sessionReply: vi.fn(), getSessionWorkingDir: () => '/repo', getActiveCount: () => 1, closeSession: vi.fn(), onNativeInputConsumed } as any);
+    const worker = makeFakeWorker();
+    const ds = makeDs(worker);
+    ds.session.cliId = 'traex';
+    __testOnly_setupWorkerHandlers(ds, worker);
+    const receipt = { type: 'native_input_consumed', turnId: 'om_correction', proofKind: 'codex_rpc_turn_steer', nativeSessionId: 'native-known', nativeTurnId: 'active-native' };
+    worker.emit('message', receipt);
+    await flush();
+    expect(onNativeInputConsumed).toHaveBeenCalledWith(ds, receipt, { workerGeneration: ds.session.workerGeneration });
+    ds.worker = makeFakeWorker();
+    worker.emit('message', receipt);
+    await flush();
+    expect(onNativeInputConsumed).toHaveBeenCalledTimes(1);
   });
 
   it('ignores receipts from a replaced worker or a changed generation', async () => {

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  claudeComposerHoldsInput,
   decideSessionStartGatedSubmitWarning,
   diagnoseSubmitFailure,
   diagnoseBackendSubmitFailure,
@@ -247,6 +248,8 @@ const DIAG_KEYS = [
   'submitDiag.logged_out',
   'submitDiag.interactive_menu',
   'submitDiag.draft_parked',
+  'submitDiag.draft_parked_held',
+  'submitDiag.session_locked',
 ] as const;
 
 describe('submitDiag i18n 文案接缝', () => {
@@ -323,6 +326,15 @@ describe('collapsed pasted-text chip in Claude composer', () => {
     expect(diagnoseSubmitFailure({ screenText: emptyComposer, cliId: 'claude-code' }).reason).toBe('unknown');
   });
 
+  it('ignores a complete historical composer example when the current composer is empty', () => {
+    const quotedComposer = [
+      RULE, '❯ [Pasted text #2 +3 lines]', RULE,
+      'That was the earlier example.',
+      RULE, '❯ ', RULE,
+    ].join('\n');
+    expect(diagnoseSubmitFailure({ screenText: quotedComposer, cliId: 'claude-code' }).reason).toBe('unknown');
+  });
+
   it('needs the composer prompt marker: a chip-shaped line elsewhere in a box is not a draft', () => {
     const noPrompt = [RULE, '[Pasted text #2 +3 lines]', '  some other pane content', RULE].join('\n');
     expect(diagnoseSubmitFailure({ screenText: noPrompt, cliId: 'claude-code' }).reason).toBe('unknown');
@@ -331,6 +343,108 @@ describe('collapsed pasted-text chip in Claude composer', () => {
   it('is gated to the claude-code family like the expanded-composer rule', () => {
     expect(diagnoseSubmitFailure({ screenText: parkedChipScreen, cliId: 'codex' }).reason).toBe('unknown');
     expect(diagnoseSubmitFailure({ screenText: parkedChipScreen }).reason).toBe('unknown');
+  });
+});
+
+describe('Doubao composer draft', () => {
+  const rule = '─'.repeat(40);
+  const NOW = 1_000_000;
+  it('reports a draft Doubao kept in its composer as parked, even while the pane is active', () => {
+    const screen = ['◆ FIRST_ANSWER', rule, '❯ second task: summarize the failures', rule, '  Default model · Default · /work'].join('\n');
+    expect(diagnoseSubmitFailure({ screenText: screen, cliId: 'doubao', nowMs: NOW, lastActivityAtMs: NOW }))
+      .toEqual({ reason: 'draft_parked', evidence: 'screen', matched: 'draft_parked:doubao_composer' });
+    // The same rows from another CLI are not read as a Doubao composer.
+    expect(diagnoseSubmitFailure({ screenText: screen, cliId: 'kimi' }).reason).toBe('unknown');
+  });
+
+  it('does not call an empty composer or a queued input a parked draft', () => {
+    const empty = [rule, '❯  Ask Doubao to do anything', rule].join('\n');
+    expect(diagnoseSubmitFailure({ screenText: empty, cliId: 'doubao' }).reason).toBe('unknown');
+    const queued = [rule, '❯  Ask Doubao to do anything', rule, '1 queued · second task · Ctrl+Q manage'].join('\n');
+    expect(diagnoseSubmitFailure({ screenText: queued, cliId: 'doubao' }).reason).toBe('unknown');
+  });
+});
+
+describe('claudeComposerHoldsInput', () => {
+  const RULE = '─'.repeat(40);
+  const input = 'please review the attached handoff and summarise the open risks';
+
+  it('matches the input soft-wrapped across composer rows', () => {
+    const screen = [RULE, '❯ please review the attached handoff and', '  summarise the open risks', RULE].join('\n');
+    expect(claudeComposerHoldsInput(screen, input)).toBe(true);
+  });
+
+  it('matches a typed multi-line draft whose soft newlines still show their backslash', () => {
+    const screen = [RULE, '❯ short\\', '  second line of the draft', RULE].join('\n');
+    expect(claudeComposerHoldsInput(screen, 'short\nsecond line of the draft')).toBe(true);
+  });
+
+  it('matches the collapsed chip of a multi-line paste', () => {
+    const screen = [RULE, '❯ [Pasted text #1 +12 lines]', RULE].join('\n');
+    expect(claudeComposerHoldsInput(screen, 'line one\nline two')).toBe(true);
+  });
+
+  describe('a long draft scrolled inside the composer', () => {
+    const lines = Array.from({ length: 25 }, (_, i) => `line ${i + 1} of the forwarded message`);
+    const longInput = lines.join('\n');
+    const scrolledScreen = [
+      '✻ Cogitated for 10m 6s · done 9:26 PM · 1 shell still running',
+      '─── ↑ 18 more ───────────────────────────────────────────',
+      ...lines.slice(-6).map(line => `  ${line}\\`),
+      RULE,
+      '  ⏵⏵ bypass permissions on · 1 shell',
+    ].join('\n');
+
+    it('matches the input by its tail when the head scrolled out', () => {
+      expect(claudeComposerHoldsInput(scrolledScreen, longInput)).toBe(true);
+    });
+
+    it('is diagnosed as a parked draft', () => {
+      const screen = scrolledScreen.replace('line 25 of the forwarded message', '</user_message>');
+      expect(diagnoseSubmitFailure({ screenText: screen, cliId: 'claude-code', nowMs: NOW }).reason).toBe('draft_parked');
+    });
+
+    it('matches by the user_message body when the envelope is shared', () => {
+      const wrap = (body: string) => `<botmux_formatting>fmt</botmux_formatting>\n<user_message>\n${body}\n</user_message>\n<sender id="ou_1" />\n<mentions>\n  @bot\n</mentions>`;
+      const bodyA = Array.from({ length: 20 }, (_, i) => `alpha row ${i} of the first draft`).join('\n');
+      const bodyB = Array.from({ length: 20 }, (_, i) => `bravo row ${i} of the second draft`).join('\n');
+      const screenOf = (wrapped: string) => {
+        const rows = wrapped.split('\n').slice(-12);
+        return [RULE.slice(0, 3) + ' ↑ 18 more ' + RULE, ...rows.map(r => `  ${r}\\`), RULE, '  ⏵⏵ bypass permissions on · 1 shell'].join('\n');
+      };
+      expect(claudeComposerHoldsInput(screenOf(wrap(bodyA)), wrap(bodyA))).toBe(true);
+      expect(claudeComposerHoldsInput(screenOf(wrap(bodyA)), wrap(bodyB))).toBe(false);
+    });
+
+    it('does not match a different scrolled draft', () => {
+      expect(claudeComposerHoldsInput(scrolledScreen, 'something else entirely, long enough to compare against')).toBe(false);
+    });
+  });
+
+  it('does not let a shared tail override a different visible head in an unscrolled composer', () => {
+    const sharedTail = ' common instruction suffix: keep the implementation unchanged and report test results.';
+    const wrap = (body: string) => `<botmux_formatting>fmt</botmux_formatting>\n<user_message>\n${body}\n</user_message>\n<sender id="ou_1" />`;
+    const input = wrap(`Handle the alpha file first.${sharedTail}`);
+    const otherDraft = wrap(`Handle a completely different bravo file.${sharedTail}`);
+    const screen = [
+      RULE,
+      ...otherDraft.split('\n').map((row, index) => `${index === 0 ? '❯ ' : '  '}${row}\\`),
+      RULE,
+      '  ? for shortcuts',
+    ].join('\n');
+
+    expect(claudeComposerHoldsInput(screen, otherDraft)).toBe(true);
+    expect(claudeComposerHoldsInput(screen, input)).toBe(false);
+  });
+
+  it('does not match once the input left the composer for the transcript', () => {
+    const screen = [`> ${input}`, '', '● Working on it', RULE, '❯ ', RULE].join('\n');
+    expect(claudeComposerHoldsInput(screen, input)).toBe(false);
+  });
+
+  it('does not match a different draft in the composer', () => {
+    const screen = [RULE, '❯ something the user typed in the web terminal', RULE].join('\n');
+    expect(claudeComposerHoldsInput(screen, input)).toBe(false);
   });
 });
 
@@ -423,6 +537,12 @@ describe('shouldWaitThroughBusyTurn', () => {
     expect(shouldWaitThroughBusyTurn({ ...base, diagnosisReason: 'interactive_menu' })).toBe(false);
   });
 
+  it('never extends over a recognised session writer lock', () => {
+    expect(shouldWaitThroughBusyTurn({
+      busy: true, diagnosisReason: 'session_locked', waitsSoFar: 0,
+    })).toBe(false);
+  });
+
   it('still extends when a draft is parked, because that alone proves nothing either way', () => {
     expect(shouldWaitThroughBusyTurn({ ...base, diagnosisReason: 'draft_parked' })).toBe(true);
   });
@@ -432,5 +552,50 @@ describe('shouldWaitThroughBusyTurn', () => {
     expect(shouldWaitThroughBusyTurn({ ...base, waitsSoFar: 11, maxWaits: 12 })).toBe(true);
     expect(shouldWaitThroughBusyTurn({ ...base, waitsSoFar: 12, maxWaits: 12 })).toBe(false);
     expect(shouldWaitThroughBusyTurn({ ...base, waitsSoFar: 99 })).toBe(false);
+  });
+
+  it('recognizes expanded hook-mode opening context blocks parked in Claude composer and keeps scrolled tail match', () => {
+    const rule = '─'.repeat(50);
+    const screen = [
+      'Claude Code',
+      rule,
+      '❯ <chat_context_policy>policy</chat_context_policy>',
+      '  帮我查一下接口延迟',
+      rule,
+    ].join('\n');
+    const diagnosis = diagnoseSubmitFailure({
+      cliId: 'claude-code',
+      screenText: screen,
+      nowMs: NOW,
+    });
+    expect(diagnosis.reason).toBe('draft_parked');
+    expect(diagnosis.matched).toBe('draft_parked:claude_composer');
+
+    const fullHookOpening = `${'很长的开场消息内容'.repeat(20)}\n\n<botmux_skills mode="priority">- deploy-service-alpha</botmux_skills>`;
+    const scrolledScreen = [
+      '─── ↑ 12 more ───',
+      '  <botmux_skills mode="priority">- deploy-service-alpha</botmux_skills>',
+      rule,
+    ].join('\n');
+    expect(claudeComposerHoldsInput(scrolledScreen, fullHookOpening)).toBe(true);
+
+    // Plain single-line bare hook draft (no XML tags) + ZWJ/ZWSP sanitization match.
+    const zwsp = String.fromCharCode(0x200B);
+    const zwj = String.fromCharCode(0x200D);
+    const bareHookInput = `${zwsp}👨${zwj}👩 排查登录接口超时`;
+    const plainScreen = [
+      rule,
+      '❯ 👨👩 排查登录接口超时',
+      rule,
+    ].join('\n');
+    expect(claudeComposerHoldsInput(plainScreen, bareHookInput)).toBe(true);
+    const bareDiag = diagnoseSubmitFailure({
+      cliId: 'claude-code',
+      screenText: plainScreen,
+      submittedInput: bareHookInput,
+      nowMs: NOW,
+    });
+    expect(bareDiag.reason).toBe('draft_parked');
+    expect(bareDiag.matched).toBe('draft_parked:claude_composer_input');
   });
 });

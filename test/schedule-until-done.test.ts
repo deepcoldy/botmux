@@ -23,6 +23,7 @@ import {
   untilDoneDeadlineDue,
   untilDoneResumeNextRunAt,
 } from '../src/services/schedule-until-done.js';
+import { validateMentionDecision } from '../src/services/send-policy.js';
 import type { ScheduledTask } from '../src/types.js';
 
 const NOW = Date.parse('2026-10-24T02:00:00.000Z');
@@ -313,6 +314,29 @@ describe('run context and display', () => {
     expect(buildUntilDoneRunPrompt(task({ untilDone: { status: 'done', attempts: 3 } }), 'run-3', fmt))
       .toBeUndefined();
     expect(buildUntilDoneRunPrompt(task(), 'run-4', fmt)).toBeUndefined();
+  });
+
+  it('silent 收尾轮必须显式 final send，非 silent 保持最终答复指引', () => {
+    const base = markUntilDoneFinalRun(task({ untilDone: open({ attempts: 2, deadline: iso(NOW) }) }), 'run-final');
+    const silent = buildUntilDoneRunPrompt({ ...base, silent: true }, 'run-final', fmt)!;
+    expect(silent).toContain('botmux send --response-kind final');
+    expect(silent).toContain('最终回复不会发到群里');
+    const taughtCommands = [...silent.matchAll(/`(botmux send --response-kind final[^`]*)`/g)].map(match => match[1]);
+    expect(taughtCommands).toHaveLength(2);
+    for (const command of taughtCommands) {
+      const tokens = command.split(/\s+/);
+      expect(validateMentionDecision({
+        enabled: true, sendTopLevel: false,
+        hasMentionArgs: tokens.includes('--mention'), mentionBack: tokens.includes('--mention-back'),
+        noMention: tokens.includes('--no-mention'), hasQuoteTargetSender: false,
+      }).ok, command).toBe(true);
+    }
+    expect(silent).toContain('交付结果');
+    expect(silent).not.toContain('做不完就在最终答复里');
+
+    const loud = buildUntilDoneRunPrompt({ ...base, silent: false }, 'run-final', fmt)!;
+    expect(loud).toContain('做不完就在最终答复里');
+    expect(loud).not.toContain('botmux send --response-kind final');
   });
 
   it('shows state and ledger only for tasks that have them', () => {

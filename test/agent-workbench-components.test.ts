@@ -23,6 +23,9 @@ import {
   type WorkbenchCapabilityActor,
 } from '../src/dashboard/auth.js';
 import { defaultWorkbenchLayout, type WorkbenchSessionRow } from '../src/dashboard/web/agent-workbench-model.js';
+import { store } from '../src/dashboard/web/store.js';
+import { useDashboardStore } from '../src/dashboard/web/react-hooks.js';
+import { CLOSED_HISTORY_SEARCH_DEBOUNCE_MS } from '../src/dashboard/web/closed-history-search.js';
 import {
   workbenchLayoutStorageKey,
   type WorkbenchStorage,
@@ -513,6 +516,36 @@ describe('Agent Workbench components', () => {
     act(() => renderer.unmount());
   });
 
+  it('dedupes repeated locate activations while the same session request is in flight', async () => {
+    // e2e 钉住真实浏览器里 pending 时按钮 disabled；这里直接调 onClick，覆盖绕过
+    // DOM 禁用态的重复激活（键盘/程序化），钉住列表级在途集合的重入守卫。
+    let resolveLocate: (() => void) | undefined;
+    const locateSession = vi.fn(() => new Promise<void>(resolve => { resolveLocate = resolve; }));
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(AgentWorkbenchView, kindViewProps(
+        kindSession({ chatType: 'thread', scope: 'thread' }),
+        { api: { ...api, locateSession } },
+      )));
+    });
+    const locateButton = () => locateButtons(renderer)[0];
+    await act(async () => { locateButton().props.onClick({ stopPropagation() {} }); });
+    expect(locateSession).toHaveBeenCalledTimes(1);
+    expect(textOf(locateButton())).toBe('发送中');
+    // 首次请求未结算时重复激活同一个 handler：在途集合必须挡住后续调用。
+    await act(async () => {
+      locateButton().props.onClick({ stopPropagation() {} });
+      locateButton().props.onClick({ stopPropagation() {} });
+    });
+    expect(locateSession).toHaveBeenCalledTimes(1);
+    expect(locateButton().props.disabled).toBe(true);
+    // 结算后只进入确认冷却，不补发请求。
+    await act(async () => { resolveLocate?.(); });
+    expect(locateSession).toHaveBeenCalledTimes(1);
+    expect(textOf(locateButton())).toBe('已发送');
+    act(() => renderer.unmount());
+  });
+
   it('binds a preview descriptor to the selected session and shows the weak-overlay boundary', async () => {
     const selected = sessions(1)[0];
     let renderer!: TestRenderer.ReactTestRenderer;
@@ -831,6 +864,42 @@ describe('Agent Workbench 未读与分组维度', () => {
     // 未读的 session-1 被抽走后，剩下的只有 Builder 那一组——空桶不产出组头。
     expect(groupHeaderLabels(renderer)).toEqual(['待你处理', 'Builder']);
     expect(unreadRowLabels(renderer)).toEqual(['Full title for session 1. 待你处理. 有新回复']);
+    act(() => renderer.unmount());
+  });
+});
+
+describe('Agent Workbench 搜索覆盖更早的已关闭会话', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    store.replaceSnapshot([], []);
+  });
+
+  /** 与真实路由页一致：会话列表来自共享 store。 */
+  function StoreBackedWorkbench(): React.JSX.Element {
+    const snapshot = useDashboardStore();
+    const rows = [...snapshot.sessions.values()] as WorkbenchSessionRow[];
+    return React.createElement(AgentWorkbenchView, kindViewProps(rows[0], { sessions: rows }));
+  }
+
+  it('输入搜索词后去服务端补查更早的已关闭会话，结果出现在列表里', async () => {
+    vi.useFakeTimers();
+    store.replaceSnapshot(sessions(3), [], undefined, { closedCursor: 'older', closedTotal: 900 });
+    const fetchMock = vi.fn(async (url: string) => new Response(JSON.stringify(
+      url === '/api/sessions?view=closed&q=ledger'
+        ? { sessions: [{ sessionId: 'session-archived', status: 'closed', title: 'Archived ledger migration', botName: 'Builder', lastMessageAt: 1_700_000_000_000 }], closedCursor: null }
+        : {},
+    )));
+    vi.stubGlobal('fetch', fetchMock);
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => { renderer = TestRenderer.create(React.createElement(StoreBackedWorkbench)); });
+    const search = renderer.root.find(node => node.type === 'input' && node.props.type === 'search');
+    await act(async () => { search.props.onChange({ currentTarget: { value: 'ledger' } }); });
+    const titles = () => renderer.root.findAll(node => node.props.role === 'option').map(node => String(node.props['aria-label']));
+    expect(titles().some(label => label.includes('Archived ledger migration'))).toBe(false);
+    await act(async () => { await vi.advanceTimersByTimeAsync(CLOSED_HISTORY_SEARCH_DEBOUNCE_MS); });
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(['/api/sessions?view=closed&q=ledger', '/api/sessions?view=content&q=ledger']);
+    expect(titles().some(label => label.includes('Archived ledger migration'))).toBe(true);
     act(() => renderer.unmount());
   });
 });

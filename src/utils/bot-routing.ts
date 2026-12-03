@@ -242,3 +242,50 @@ export function orderedFooterRecipients(opts: {
   for (const id of opts.cc ?? []) push(id);
   return out;
 }
+
+/**
+ * Drop the @s that would reach the dispatching bot of a `botmux dispatch`
+ * topic. That bot already receives the result through
+ * `botmux report --dispatch-root`; addressing it here instead starts a second,
+ * context-free session inside the very same sub-topic (#1887 / #2001). The
+ * daemon's own fallback cards answer to the same rule; this covers the reply
+ * the model itself sends, where the id arrives as the turn's reply target
+ * (`--mention-back`, or an explicit `--mention` copied from the brief).
+ *
+ * Resolution goes through {@link mentionedBotAppIds} one id at a time so this
+ * shares its precedence (cross-ref name match before a bots-info `botOpenId`)
+ * instead of re-deriving it. An ambiguous name resolves to no app at all, which
+ * keeps the @ — the safer side.
+ */
+export function withoutDispatchDispatcherAddressing(opts: {
+  dispatcherAppId: string;
+  entries: readonly BotMentionEntry[];
+  crossRef: Readonly<Record<string, string>>;
+  selfAppId: string;
+  mentionIds: readonly string[];
+}): string[] {
+  return opts.mentionIds.filter(openId => !mentionedBotAppIds(
+    [{ open_id: openId }], opts.entries, opts.crossRef, opts.selfAppId,
+  ).includes(opts.dispatcherAppId));
+}
+
+/**
+ * 派单 Bot 在该话题里是否已有未关闭的 thread 会话
+ *
+ * 去掉对派单 Bot 的 @ 只为避免在子话题里另起一个没有上下文的会话。派单 Bot 已经在
+ * 话题内有会话时（例如主责后来换到话题内接手），@ 只会叫醒这个现有会话，而签名绑定
+ * 仍指向话题外的原会话，此时继续去掉 @ 会让话题内的会话收不到回复。
+ */
+export function dispatcherHasLiveSessionInTopic(opts: {
+  dispatcherAppId: string;
+  dispatchRoot: string;
+  sessions: Iterable<{ larkAppId?: string; rootMessageId?: string; scope?: 'thread' | 'chat'; status?: string }>;
+}): boolean {
+  for (const session of opts.sessions) {
+    if (session.larkAppId === opts.dispatcherAppId
+      && session.rootMessageId === opts.dispatchRoot
+      && (session.scope ?? 'thread') === 'thread'
+      && session.status !== 'closed') return true;
+  }
+  return false;
+}

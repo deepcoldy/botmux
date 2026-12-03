@@ -12,9 +12,15 @@ import { DecisionBoardService, type DecisionBoardServiceDeps } from '../src/core
 import { composeStewardGuide, normalizeStewardConfig, parseBoardTurnId, stewardGuidePreset, type StewardConfig } from '../src/core/decision-board/model.js';
 import {
   evaluateHints,
+  formatHintNoticeCard,
+  formatHintTurnId,
+  hintEventText,
+  HINT_NOTICE_MAX_ENTRIES,
   parseCloseWhenSpec,
   parseDependsOnSpec,
+  parseHintTurnId,
   parseNextCheckSpec,
+  type HintNoticeEntry,
   type PrMergeState,
 } from '../src/core/decision-board/hints.js';
 import { createPrStateLookup, OPEN_RECHECK_MS } from '../src/core/decision-board/github-pr-state.js';
@@ -82,6 +88,62 @@ function hintEvents(seq: number) {
   return service.store().events(APP, seq).filter(e => e.kind === 'hint');
 }
 
+describe('提示公告卡片', () => {
+  const entry = (seq: number, extra: Partial<HintNoticeEntry> = {}): HintNoticeEntry => ({
+    seq,
+    title: `事项 ${seq}`,
+    hint: { kind: 'stale', reason: '过了复查时间还没有更新' },
+    link: `https://applink.feishu.cn/client/web_url/open?mode=sidebar-semi&item=${seq}`,
+    ...extra,
+  });
+  const parts = (json: string) => {
+    const card = JSON.parse(json);
+    return { card, content: card.body.elements[0].content as string, footer: card.body.elements[1].content as string };
+  };
+
+  it('蓝色紧凑卡片：事项标题是可点击文案，Markdown 特殊字符不会破坏链接', () => {
+    const link = 'https://applink.feishu.cn/client/web_url/open?mode=sidebar-semi&item=7';
+    const hint = { kind: 'close' as const, reason: 'PR o/r#1 已合入' };
+    const { card, content, footer } = parts(formatHintNoticeCard([
+      entry(7, { title: '处理 [支付] (新版) *灰度*', hint, link }),
+    ], 'zh')!);
+    expect(card).toMatchObject({ schema: '2.0', header: { template: 'blue', title: { tag: 'plain_text' } } });
+    expect(card.header.title.content).toContain('1');
+    expect(content).toBe(`[#7 处理 \\[支付\\] \\(新版\\) \\*灰度\\*](${link}) — ${hintEventText(hint, 'zh')}`);
+    expect(content).not.toContain(` ${link}`);
+    expect(footer).toMatch(/^<font color='grey'>.+<\/font>$/);
+  });
+
+  it('英文与无链接事项：保留双语原因，没有链接时退为普通标题文字', () => {
+    const hint = { kind: 'stale' as const, reason: 'past its next check time with no update' };
+    const { card, content, footer } = parts(formatHintNoticeCard([
+      entry(2, { title: 'Review [API]', link: undefined, hint }),
+    ], 'en')!);
+    expect(card.header.title.content).toContain('1');
+    expect(content).toBe(`#2 Review \\[API\\] — ${hintEventText(hint, 'en')}`);
+    expect(content).not.toContain('](');
+    expect(footer).toMatch(/^<font color='grey'>.+<\/font>$/);
+  });
+
+  it('超过 20 项只列前 20 项，并写明剩余数量', () => {
+    const { card, content } = parts(formatHintNoticeCard(Array.from({ length: 23 }, (_, i) => entry(i + 1)), 'zh')!);
+    const lines = content.split('\n');
+    expect(card.header.title.content).toContain('23');
+    expect(lines).toHaveLength(HINT_NOTICE_MAX_ENTRIES + 1);
+    expect(lines[0]).toContain('[#1 事项 1]');
+    expect(lines.at(-2)).toContain(`[#${HINT_NOTICE_MAX_ENTRIES} 事项 ${HINT_NOTICE_MAX_ENTRIES}]`);
+    expect(lines.at(-1)).toContain('3');
+    expect(content).not.toContain('#21 事项 21');
+  });
+
+  it('卡片超过尺寸预算时不截断内容，返回空让投递层走完整纯文本', () => {
+    const entries = Array.from({ length: HINT_NOTICE_MAX_ENTRIES }, (_, i) => entry(i + 1, {
+      hint: { kind: 'stale', reason: '长'.repeat(2_000) },
+    }));
+    expect(formatHintNoticeCard(entries, 'zh')).toBeUndefined();
+  });
+});
+
 describe('巡检提示', () => {
   it('挂了 PR、没写条件：PR 合入后标「建议关闭」、记一条系统历史，状态不变；只通知一次', async () => {
     const seq = await add('修登录', { links: ['pr=o/r#142'] });
@@ -96,10 +158,17 @@ describe('巡检提示', () => {
     expect(item(seq)).toMatchObject({ state: 'active', hint: { kind: 'close', key: 'close:pr:o/r#142' } });
     expect(hintEvents(seq)).toEqual([expect.objectContaining({ actor: 'system', text: '建议关闭：PR o/r#142 已合入' })]);
     expect(delivered).toHaveLength(1);
-    expect(delivered[0]!.turnId).toMatch(new RegExp(`^board:${APP}:hint-\\d+$`));
+    expect(delivered[0]!.turnId).toMatch(new RegExp(`^board:${APP}:hint-\\d+(?:-\\d+)?$`));
     expect(delivered[0]!.prompt).toContain('#1 修登录 — 建议关闭：PR o/r#142 已合入');
     expect(delivered[0]!.prompt).toContain('--dismiss-hint');
     expect(delivered[0]!.announcement.texts.join('')).toContain('【决策看板 · 提示】');
+    const promptLine = delivered[0]!.prompt.split('\n').find(line => line.startsWith('#1 修登录'))!;
+    const rawLink = promptLine.split(' ').at(-1)!;
+    expect(rawLink).toMatch(/^https:\/\/applink\.feishu\.cn\//);
+    expect(promptLine).toBe(`#1 修登录 — 建议关闭：PR o/r#142 已合入 ${rawLink}`);
+    const card = JSON.parse(delivered[0]!.announcement.card!);
+    expect(card.header.title.content).toContain('1');
+    expect(card.body.elements[0].content).toBe(`[#1 修登录](${rawLink}) — ${hintEventText({ kind: 'close', reason: 'PR o/r#142 已合入' }, 'zh')}`);
     expect(delivered[0]!.chatId).toBe('oc_steward');
     // 系统提示不冒充 owner：无身份投递。
     expect(delivered[0]).not.toHaveProperty('ownerOpenId');
@@ -177,9 +246,9 @@ describe('巡检提示', () => {
     await service.sweepHints(t0 + 4 * HOUR);
     expect(item(seq).hint).toBeUndefined();
 
-    // 重设复查时间：新的时间到了再标、再通知一次（key 带复查时间）。
-    await set(seq, { nextCheck: '+1h' });
-    await service.sweepHints(Date.now() + 2 * HOUR);
+    // 重设复查时间：新的时间到了再标、再通知一次（key 带复查时间）。时间按前面的往后走（历史是 t0+3.5h 记的）。
+    service.store().updateItem(APP, seq, { nextCheckAt: t0 + 5 * HOUR }, 'sess-1', t0 + 4 * HOUR);
+    await service.sweepHints(t0 + 6 * HOUR);
     expect(item(seq).hint).toMatchObject({ kind: 'stale' });
     expect(delivered).toHaveLength(2);
 
@@ -286,6 +355,25 @@ describe('巡检提示', () => {
     expect(delivered[2]!.prompt).not.toContain('修登录');
     // 提示回合 id 不会被当成批次号解析。
     expect(parseBoardTurnId(delivered[0]!.turnId)).toBeNull();
+  });
+
+  it('同毫秒两次 sweep 或提示通知生成的回合 turnId 互不相同（防撞 id）', async () => {
+    // 用未来时间：sweepHints 内 at = max(now, Date.now())，过去的注入值会被真实时钟顶掉，
+    // 两次 sweep 落到不同毫秒，同毫秒防撞 id 的后半段断言就不再咬回归。
+    const fixedNow = Date.now() + HOUR;
+    const id1 = formatHintTurnId('app_test', fixedNow);
+    const id2 = formatHintTurnId('app_test', fixedNow);
+    expect(id1).not.toBe(id2);
+    expect(parseHintTurnId(id1)).toMatchObject({ appId: 'app_test', round: fixedNow });
+    expect(parseHintTurnId(id2)).toMatchObject({ appId: 'app_test', round: fixedNow });
+
+    await add('任务1', { links: ['pr=o/r#101'] });
+    prStates.set('o/r#101', 'merged');
+    await service.sweepHints(fixedNow);
+    service.noteDeliveryFailure(delivered.at(-1)!.turnId, 'worker_rejected:busy', 'worker.input_rejected_before_admission');
+    await service.sweepHints(fixedNow);
+    const lastTwo = delivered.slice(-2);
+    expect(lastTwo[1]!.turnId).not.toBe(lastTwo[0]!.turnId);
   });
 
   it('投递一直抛错（可能已发出横幅）：同一条提示最多自动投 3 次', async () => {

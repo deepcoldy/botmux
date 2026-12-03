@@ -1,7 +1,9 @@
+import { bytecloudExportBlocked } from './bytedcli-strict-session.js';
 /** Registered scheduled jobs may outlive a turn; a Unix UID is never a job credential. */
 import { randomUUID } from 'node:crypto';
 import { statSync } from 'node:fs';
 import { sandboxBoolValue } from '../adapters/cli/sandbox-mode.js';
+import type { IdentityRouteTool } from '../services/trigger-user-auth.js';
 import { getBot, type BotConfig } from '../bot-registry.js';
 import { localeForBot } from '../i18n/index.js';
 import { canOperate } from '../im/lark/event-dispatcher.js';
@@ -20,13 +22,15 @@ import { backgroundAuthorityKey, backgroundCredentialPolicyKey, backgroundPeerBe
 import { noteSenderUnionId } from './platform-credential-source.js';
 import { resolveScheduledRunIdentity, type ScheduledRunIdentity } from './schedule-identity-claim.js';
 import { parseScheduledTurnId } from './scheduled-turn-provenance.js';
+import { bytedcliSessionWasStrict } from './bytedcli-broker-containment.js';
 import * as scheduler from './scheduler.js';
 import { publishTurnCliIdentity } from './turn-cli-identity.js';
+import { clearRestoredLapses } from './capability-authorization.js';
 import { releaseActiveIdentityTurn } from './active-identity-turns.js';
 import { larkTransportEnabled, type DaemonSession } from './types.js';
 import { findActiveBySessionId, identityStorageModelForDaemonSession } from './worker-pool.js';
 
-export type DetachedIdentityRouteTool = 'lark-cli' | 'bytedcli' | 'codebase';
+export type DetachedIdentityRouteTool = IdentityRouteTool;
 export interface AuthorizedScheduledSessionContext {
   ds?: DaemonSession; session: Session; larkAppId: string; chatId: string; botConfig: BotConfig;
   scheduledTurnId: string; taskId: string; authority: ScheduleAuthorityRecord; runIdentity: ScheduledRunIdentity;
@@ -190,8 +194,16 @@ export async function resolveDetachedScheduledExecutionIdentity(input: {
 }): Promise<{ larkAppId: string; identityTurnId: string; env: string } | null> {
   const ctx = resolveRegisteredBackgroundContext(input);
   if (!ctx) return null;
+  const strict = () => {
+    const ds=findActiveBySessionId(input.sessionId);
+    const row=ds?.session ?? sessionStore.getOwnedSession(input.sessionId);
+    let live:BotConfig|undefined;
+    try { live=getBot(ctx.larkAppId).config; } catch { return true; }
+    return bytecloudExportBlocked(input.sessionDataDir, input.sessionId, live.triggerUserAuth) || !!row?.bytecloudBrokerStrict || !!(ds && bytedcliSessionWasStrict(ds));
+  };
+  if(input.tool!=='lark-cli' && strict())return null;
   const turnId = `background:${ctx.job.id}`;
-  const referenceTool = input.tool === 'codebase' ? 'bytedcli' : input.tool;
+  const referenceTool = input.tool === 'codebase' || input.tool === 'bitscli' ? 'bytedcli' : input.tool;
   const current = () => recallProvenIdentityContent(input.sessionDataDir, input.sessionId, turnId, input.tool);
   // Legacy Lark UATs are opaque (no exp claim); ask the provider each time.
   if (referenceTool === 'lark-cli' || !current() || cachedIdentityNeedsRefresh(
@@ -203,9 +215,13 @@ export async function resolveDetachedScheduledExecutionIdentity(input: {
         if (!backgroundContextStillValid(input, ctx)) return;
         noteSenderUnionId(ctx.larkAppId, ctx.job.openId, ctx.job.unionId);
         try {
-          await publishTurnCliIdentity({ botConfig: ctx.botConfig, sessionDataDir: input.sessionDataDir,
+          const safeConfig = strict() ? {...ctx.botConfig,triggerUserAuth:{...ctx.botConfig.triggerUserAuth,
+            enabled:true,tools:['lark-cli' as const],capabilities:['lark-user' as const]}} : ctx.botConfig;
+          if(input.tool!=='lark-cli' && strict())return;
+          const outcomes = await publishTurnCliIdentity({ currentPolicy: () => getBot(ctx.larkAppId).config.triggerUserAuth, botConfig: safeConfig, sessionDataDir: input.sessionDataDir,
             sessionId: input.sessionId, senderOpenId: ctx.job.openId,
             locale: localeForBot(ctx.larkAppId), turnId, storageModel: 'proven' });
+          clearRestoredLapses({ appId: ctx.larkAppId, taskId: ctx.taskId, openId: ctx.job.openId, outcomes });
         } finally {
           // This cache is disposable, never an admitted ordinary message turn.
           releaseActiveIdentityTurn(input.sessionDataDir, input.sessionId, turnId);
@@ -232,6 +248,7 @@ export async function resolveDetachedScheduledExecutionIdentity(input: {
     cleanupBackgroundJobHome(ctx.job.id);
     return null;
   }
+  if(input.tool!=='lark-cli' && strict())return null;
   const env = current();
   return env ? { larkAppId: ctx.larkAppId, identityTurnId: ctx.job.turnId, env } : null;
 }

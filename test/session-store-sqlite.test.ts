@@ -10,7 +10,7 @@
  * Run:  bunx vitest run test/session-store-sqlite.test.ts
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, mkdirSync, writeFileSync, existsSync, readFileSync, readdirSync, rmSync } from 'fs';
+import { chmodSync, mkdtempSync, mkdirSync, writeFileSync, existsSync, readFileSync, readdirSync, rmSync, symlinkSync } from 'fs';
 import { spawn } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'path';
@@ -36,6 +36,7 @@ vi.mock('../src/services/frozen-card-store.js', () => ({
 }));
 
 import { chatSessionAnsweredRootAtTopLevel } from '../src/core/reply-target.js';
+import { SessionContractStore } from '../src/services/session-contract-store.js';
 import {
   __testOnly_setSqliteUnavailable,
   assertSqliteSupported,
@@ -56,6 +57,7 @@ import {
   listActiveSessionIdsAcrossStores,
   listSessionsStrict,
   readSessionsByRoots,
+  findActiveSessionIdByCliSessionId,
   SessionStoreSqliteUnavailableError,
   SessionStoreUnmigratedError,
 } from '../src/services/session-store.js';
@@ -551,6 +553,49 @@ describe('SQLite capability gate', () => {
 describe('listActiveSessionIdsAcrossStores', () => {
   const noKnownBots = () => new Set<string>();
 
+  function contractOnlyStore(appId: string): void {
+    new SessionContractStore(tempDir, appId).close();
+  }
+
+  it('ignores an unregistered contract-only database while protecting valid abandoned sessions', () => {
+    contractOnlyStore('old-contract-probe');
+    seedPersistedSessionRows(tempDir, 'removed-bot', { old: row('old') });
+    seedPersistedSessionRows(tempDir, 'appB', { current: row('current') });
+    expect([...listActiveSessionIdsAcrossStores(tempDir, { knownAppIds: () => new Set(['appB']) })].sort())
+      .toEqual(['current', 'old']);
+  });
+
+  it('still fails closed when a configured bot has only contract tables', () => {
+    contractOnlyStore('appA');
+    expect(() => listActiveSessionIdsAcrossStores(tempDir, { knownAppIds: () => new Set(['appA']) })).toThrow();
+  });
+
+  it('recognizes a complete legacy contract store without the later expression index', () => {
+    contractOnlyStore('legacy-contract-probe');
+    const db = new DatabaseSync(join(tempDir, 'session-stores', 'legacy-contract-probe', 'sessions.db'));
+    db.exec('DROP INDEX contract_execution_turns');
+    db.close();
+    expect([...listActiveSessionIdsAcrossStores(tempDir, { knownAppIds: noKnownBots })]).toEqual([]);
+  });
+
+  it('does not hide a user backup table whose name resembles a SQLite internal object', () => {
+    contractOnlyStore('contract-probe');
+    const db = new DatabaseSync(join(tempDir, 'session-stores', 'contract-probe', 'sessions.db'));
+    db.exec('CREATE TABLE sqliteX_backup (session_id TEXT)');
+    db.close();
+    expect(() => listActiveSessionIdsAcrossStores(tempDir, { knownAppIds: noKnownBots })).toThrow();
+  });
+
+  it('does not mistake a half-finished session-table migration for a contract-only store', () => {
+    seedPersistedSessionRows(tempDir, 'removed-bot', { active: row('active') });
+    contractOnlyStore('removed-bot');
+    const db = new DatabaseSync(join(tempDir, 'session-stores', 'removed-bot', 'sessions.db'));
+    db.exec('ALTER TABLE sessions RENAME TO sessions_backup');
+    expect(db.prepare('SELECT count(*) AS n FROM sessions_backup').get()).toMatchObject({ n: 1 });
+    db.close();
+    expect(() => listActiveSessionIdsAcrossStores(tempDir, { knownAppIds: noKnownBots })).toThrow();
+  });
+
   it('unions the active rows of every bot store and leaves closed rows out', () => {
     seedPersistedSessionRows(tempDir, 'appA', {
       a1: row('a1'),
@@ -654,4 +699,150 @@ describe('readSessionsByRoots (dispatch task-tree narrow read)', () => {
     expect(readSessionsByRoots(new Set(), { dataDir: tempDir })).toEqual([]);
     expect(readSessionsByRoots(new Set(['om_nope']), { dataDir: tempDir })).toEqual([]);
   });
+});
+
+describe('findActiveSessionIdByCliSessionId (doubao sbox reverse lookup)', () => {
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'propagates an unsearchable peer directory instead of ignoring its duplicate owner',
+    () => {
+      seedPersistedSessionRows(tempDir, 'appA', {
+        s1: row('s1', { cliId: 'doubao', cliSessionId: '38450000000000001' }),
+      });
+      seedPersistedSessionRows(tempDir, 'appB', {
+        s2: row('s2', { cliId: 'doubao', cliSessionId: '38450000000000001' }),
+      });
+      const peer = join(tempDir, 'session-stores', 'appB');
+      chmodSync(peer, 0);
+      try {
+        expect(() => findActiveSessionIdByCliSessionId({
+          cliId: 'doubao', cliSessionId: '38450000000000001', dataDir: tempDir,
+        })).toThrow();
+      } finally {
+        chmodSync(peer, 0o700);
+      }
+    },
+  );
+
+  it.skipIf(process.platform === 'win32').each(['directory', 'database'])(
+    'propagates a dangling peer %s symlink instead of returning a partial inventory',
+    (kind) => {
+      seedPersistedSessionRows(tempDir, 'appA', {
+        s1: row('s1', { cliId: 'doubao', cliSessionId: '38450000000000001' }),
+      });
+      const peer = join(tempDir, 'session-stores', 'appB');
+      if (kind === 'database') mkdirSync(peer);
+      symlinkSync(join(tempDir, 'missing'), kind === 'database' ? join(peer, 'sessions.db') : peer);
+      expect(() => findActiveSessionIdByCliSessionId({
+        cliId: 'doubao', cliSessionId: '38450000000000001', dataDir: tempDir,
+      })).toThrow();
+    },
+  );
+
+  it('ignores a legitimate peer directory that has not created a database yet', () => {
+    seedPersistedSessionRows(tempDir, 'appA', {
+      s1: row('s1', { cliId: 'doubao', cliSessionId: '38450000000000001' }),
+    });
+    mkdirSync(join(tempDir, 'session-stores', 'appPending'));
+    expect(findActiveSessionIdByCliSessionId({
+      cliId: 'doubao', cliSessionId: '38450000000000001', dataDir: tempDir,
+    })).toBe('s1');
+  });
+
+  it('ignores a stray non-directory entry (e.g. a Finder .DS_Store) in every strict inventory', () => {
+    seedPersistedSessionRows(tempDir, 'appA', {
+      s1: row('s1', { cliId: 'doubao', cliSessionId: '38450000000000001' }),
+    });
+    writeFileSync(join(tempDir, 'session-stores', '.DS_Store'), 'finder metadata');
+    expect(findActiveSessionIdByCliSessionId({
+      cliId: 'doubao', cliSessionId: '38450000000000001', dataDir: tempDir,
+    })).toBe('s1');
+    // The same strict listing backs the pre-existing fail-closed inventories.
+    expect([...listActiveSessionIdsAcrossStores(tempDir)]).toEqual(['s1']);
+    const copies = readSessionRowCopiesAcrossStores('s1', tempDir);
+    expect(copies.matches.map(s => s.sessionId)).toEqual(['s1']);
+    expect(copies.unreadableStores).toBe(0);
+  });
+
+  it('maps a native id back to its unique active botmux session across stores', () => {
+    seedPersistedSessionRows(tempDir, 'appCaptureA', {
+      s1: row('s1', { cliId: 'doubao', cliSessionId: '38450000000000001' }),
+    });
+    seedPersistedSessionRows(tempDir, 'appCaptureB', {
+      s2: row('s2', { cliId: 'doubao', cliSessionId: '38450000000000002' }),
+    });
+    expect(findActiveSessionIdByCliSessionId({ cliId: 'doubao', cliSessionId: '38450000000000001', dataDir: tempDir })).toBe('s1');
+    expect(findActiveSessionIdByCliSessionId({ cliId: 'doubao', cliSessionId: '38450000000000002', dataDir: tempDir })).toBe('s2');
+  });
+
+  it('does not match rows of another cliId even with the same native id', () => {
+    seedPersistedSessionRows(tempDir, 'appCodex', {
+      c1: row('c1', { cliId: 'codex', cliSessionId: '38450000000000001' }),
+    });
+    expect(findActiveSessionIdByCliSessionId({ cliId: 'doubao', cliSessionId: '38450000000000001', dataDir: tempDir })).toBeUndefined();
+  });
+
+  it('fails closed when two active doubao sessions share the native id (misbinding)', () => {
+    seedPersistedSessionRows(tempDir, 'appA', {
+      s1: row('s1', { cliId: 'doubao', cliSessionId: '38450000000000001' }),
+    });
+    seedPersistedSessionRows(tempDir, 'appB', {
+      s2: row('s2', { cliId: 'doubao', cliSessionId: '38450000000000001' }),
+    });
+    expect(findActiveSessionIdByCliSessionId({ cliId: 'doubao', cliSessionId: '38450000000000001', dataDir: tempDir })).toBeUndefined();
+  });
+
+  it('rejects an incomplete active inventory instead of silently dropping a malformed peer', () => {
+    seedPersistedSessionRows(tempDir, 'appA', {
+      s1: row('s1', { cliId: 'doubao', cliSessionId: '38450000000000001' }),
+    });
+    seedPersistedSessionRows(tempDir, 'appB', {
+      s2: row('s2', { sessionId: null, cliId: 'doubao', cliSessionId: '38450000000000001' }),
+    });
+
+    expect(() => findActiveSessionIdByCliSessionId({
+      cliId: 'doubao', cliSessionId: '38450000000000001', dataDir: tempDir,
+    })).toThrow(/malformed active session row/);
+  });
+
+  it('propagates an unreadable store directory instead of treating it as an empty inventory', () => {
+    const dataDir = join(tempDir, 'unreadable-inventory');
+    mkdirSync(dataDir);
+    writeFileSync(join(dataDir, 'session-stores'), 'not a directory');
+
+    expect(() => findActiveSessionIdByCliSessionId({
+      cliId: 'doubao', cliSessionId: '38450000000000001', dataDir,
+    })).toThrow();
+  });
+
+  it('rejects duplicate active rows even when they contain the same botmux session id', () => {
+    const shared = row('s1', { cliId: 'doubao', cliSessionId: '38450000000000001' });
+    seedPersistedSessionRows(tempDir, 'appA', { s1: shared });
+    seedPersistedSessionRows(tempDir, 'appB', { s1: shared });
+
+    expect(findActiveSessionIdByCliSessionId({
+      cliId: 'doubao', cliSessionId: '38450000000000001', dataDir: tempDir,
+    })).toBeUndefined();
+  });
+
+  it('ignores closed rows and unknown or empty ids', () => {
+    seedPersistedSessionRows(tempDir, 'appA', {
+      closed1: row('closed1', { cliId: 'doubao', cliSessionId: '38450000000000001', status: 'closed' }),
+    });
+    expect(findActiveSessionIdByCliSessionId({ cliId: 'doubao', cliSessionId: '38450000000000001', dataDir: tempDir })).toBeUndefined();
+    expect(findActiveSessionIdByCliSessionId({ cliId: 'doubao', cliSessionId: '99999999999999999', dataDir: tempDir })).toBeUndefined();
+    expect(findActiveSessionIdByCliSessionId({ cliId: 'doubao', cliSessionId: '  ', dataDir: tempDir })).toBeUndefined();
+  });
+});
+
+
+it('persists a monotonic ByteCloud strict fence across stale metadata and store reopen', () => {
+  const session = createSession('oc_strict', 'om_strict', 'strict');
+  const stale = { ...session };
+  session.bytecloudBrokerStrict = true;
+  session.bytecloudBrokerColdStart = true;
+  updateSession(session);
+  updateSession(stale);
+  init('test-app');
+  expect(getSessionFresh(session.sessionId)?.bytecloudBrokerStrict).toBe(true);
+  expect(getSessionFresh(session.sessionId)?.bytecloudBrokerColdStart).toBe(true);
 });

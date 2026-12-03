@@ -14,6 +14,7 @@ import {
   drainTraexRollout,
   findTraexRolloutSetByPid,
   findTraexRolloutBySessionId,
+  findTraexSessionIdByBotmuxSessionId,
   findTraexThreadByPid,
   readLatestTraexRuntime,
   traexHistoryMatchDelta,
@@ -135,6 +136,17 @@ function historyAppend(items: unknown[], timestamp = '2000-01-01T00:00:02.000Z')
       turn_id: '00000000-0000-7000-8000-000000000010',
       operation: 'append',
       items,
+    },
+  };
+}
+
+function traexResponseItem(item: object, turnId?: string) {
+  return {
+    timestamp: '2000-01-01T00:00:02.000Z',
+    type: 'response_item',
+    payload: {
+      ...item,
+      ...(turnId ? { internal_chat_message_metadata_passthrough: { turn_id: turnId } } : {}),
     },
   };
 }
@@ -638,6 +650,11 @@ describe('drainTraexRollout', () => {
     appendFileSync(path, line(canonicalCompletion(input.payload.item, input.timestamp))
       + line({ ...taskComplete('alerts are clear'), timestamp: '2000-01-01T00:05:00.000Z' }));
     queue.ingest(drainTraexRollout(path, started.newOffset).events);
+    expect(queue.peek()[0]).toMatchObject({
+      provisionalTaskStartedAtMs: undefined,
+      nativeUserProof: { timestampMs: Date.parse(input.timestamp) },
+    });
+    expect(queue.peek()[0]?.nativeUserProof?.uuid).toEqual(expect.any(String));
     expect(queue.drainEmittable()).toEqual([
       expect.objectContaining({ turnId: 'remote-turn', finalText: 'alerts are clear' }),
     ]);
@@ -965,6 +982,86 @@ describe('drainTraexRollout', () => {
     expect(queue.drainEmittable()).toEqual([
       expect.objectContaining({ turnId: 'remote-tool', finalText: 'tool completed' }),
     ]);
+  });
+
+  it('routes TraeX 0.215 response items to the active turn as they are written', () => {
+    const turnId = taskComplete().payload.turn_id;
+    const input = itemCompleted({
+      type: 'UserMessage', id: 'input-1', content: [{ type: 'text', text: 'inspect it' }],
+    }, turnId);
+    const reasoning = {
+      type: 'reasoning', id: 'rs_1', summary: [],
+      content: [{ type: 'reasoning_text', text: 'Inspect the input' }],
+      encrypted_content: 'opaque-data',
+    };
+    const call = { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'exec', arguments: '{"command":"pwd"}' };
+    const result = { type: 'function_call_output', call_id: 'call_1', output: 'ok' };
+    writeFileSync(path, [
+      line(input),
+      line(traexResponseItem(reasoning, turnId)),
+      line(traexResponseItem(call, turnId)),
+      line(traexResponseItem({ ...reasoning, id: 'unscoped' })),
+      line(assistantProgress('still running')),
+    ].join(''));
+
+    expect(drainTraexRollout(path, 0, { probe: true }).events.map(event => event.kind)).toEqual(['user']);
+    const queue = new CodexBridgeQueue();
+    const observed: string[] = [];
+    queue.mark('current-turn', 'inspect it', Date.parse(input.timestamp));
+    queue.setCotObserver((entries, turn) => {
+      observed.push(...entries.map(entry => `${turn.turnId}:${entry.kind}`));
+    });
+    const first = drainTraexRollout(path, 0);
+    expect(first.events.map(event => event.kind)).toEqual(['user', 'cot', 'cot']);
+    expect(first.events[1]).toMatchObject({
+      sourceTurnId: turnId,
+      cotEntries: [{ kind: 'thinking', text: 'Inspect the input' }],
+    });
+    queue.ingest(first.events);
+    expect(observed).toEqual(['current-turn:thinking', 'current-turn:tool_call']);
+    expect(queue.drainEmittable()).toEqual([]);
+
+    appendFileSync(path, line({
+      ...input, payload: { ...input.payload, item: {
+        type: 'Reasoning', id: 'rs_1', raw_content: ['Inspect the input'], summary_text: [],
+      } },
+    }) + line(traexResponseItem(result, turnId)) + line(taskComplete('done')));
+    queue.ingest(drainTraexRollout(path, first.newOffset).events);
+    expect(observed).toEqual(['current-turn:thinking', 'current-turn:tool_call', 'current-turn:tool_result']);
+    expect(queue.drainEmittable()).toEqual([
+      expect.objectContaining({ turnId: 'current-turn', finalText: 'done' }),
+    ]);
+  });
+
+  it('deduplicates both TraeX CoT formats across drains and preserves native turn ownership', () => {
+    const turnId = taskComplete().payload.turn_id;
+    const nextTurnId = '00000000-0000-7000-8000-000000000011';
+    const reasoning = {
+      type: 'reasoning', id: 'rs_1', summary: [{ type: 'summary_text', text: 'Inspect the input' }],
+    };
+    const call = { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'exec', arguments: '{}' };
+    const result = { type: 'function_call_output', call_id: 'call_1', output: 'ok' };
+    writeFileSync(path, line(historyAppend([reasoning])) + line(traexResponseItem(call, turnId)));
+    const first = drainTraexRollout(path, 0);
+    expect(first.events.flatMap(event => event.cotEntries ?? []).map(entry => entry.kind))
+      .toEqual(['thinking', 'tool_call']);
+
+    appendFileSync(path, [
+      line(traexResponseItem(reasoning, turnId)),
+      line(historyAppend([call, result])),
+      line(traexResponseItem(result, turnId)),
+      line(taskComplete('done')),
+      line(traexResponseItem(reasoning, nextTurnId)),
+      line(traexResponseItem(call, nextTurnId)),
+    ].join(''));
+    const next = drainTraexRollout(path, first.newOffset);
+    expect(next.events.map(event => [event.kind, event.sourceTurnId, event.cotEntries?.map(entry => entry.kind)]))
+      .toEqual([
+        ['cot', turnId, ['tool_result']],
+        ['assistant_final', turnId, undefined],
+        ['cot', nextTurnId, ['thinking']],
+        ['cot', nextTurnId, ['tool_call']],
+      ]);
   });
 
   it('emits TraeX reasoning and tool calls/results as ordered CoT events', () => {
@@ -2948,7 +3045,7 @@ describe('TraeX native thread metadata', () => {
    *  TraeX auto-naming), `title` only mirrors the first prompt (0.209) or stays
    *  empty (0.210, which fills `preview` instead of `first_user_message`). */
   function writeModernThreads(dbPath: string, rows: Array<{
-    id: string; name: string | null; title: string; firstUserMessage: string; preview: string;
+    id: string; name: string | null; title: string; firstUserMessage: string; preview: string; createdAt?: number;
   }>): void {
     const db = openDatabaseSyncNow(dbPath)!;
     db.exec([
@@ -2960,10 +3057,10 @@ describe('TraeX native thread metadata', () => {
     ].join('\n'));
     const insert = db.prepare(
       'INSERT INTO threads (id, rollout_path, created_at, updated_at, cwd, title, first_user_message, preview, name) '
-      + 'VALUES (?, ?, 1792249700, 1792249771, ?, ?, ?, ?, ?)',
+      + 'VALUES (?, ?, ?, 1792249771, ?, ?, ?, ?, ?)',
     );
     for (const row of rows) {
-      insert.run(row.id, `/root/.trae/cli/sessions/rollout-${row.id}.jsonl`, '/root/project', row.title, row.firstUserMessage, row.preview, row.name);
+      insert.run(row.id, `/root/.trae/cli/sessions/rollout-${row.id}.jsonl`, row.createdAt ?? 1792249700, '/root/project', row.title, row.firstUserMessage, row.preview, row.name);
     }
     db.close();
   }
@@ -3060,6 +3157,31 @@ describe('TraeX native thread metadata', () => {
     expect(readTraexThreadTitle('external-renamed', dbPath)).toBe('Release checklist');
     expect(readTraexThreadDetails(['botmux-laundered'], dbPath).get('botmux-laundered')?.botmuxOrigin).toBe(true);
     expect(readTraexThreadTitle('botmux-laundered', dbPath)).toBeUndefined();
+  });
+
+  it('falls back to immutable preview when TraeX 0.210 rewrites first_user_message without a session id', () => {
+    const dbPath = join(dir, 'state_5.sqlite');
+    writeModernThreads(dbPath, [
+      { id: 'botmux-laundered', name: 'Totally normal name', title: 'plain follow-up', firstUserMessage: 'plain follow-up', preview: BOTMUX_ENVELOPE },
+    ]);
+
+    expect(findTraexSessionIdByBotmuxSessionId('4f6c2e1a-1111-4222-8333-944455556666', dbPath))
+      .toBe('botmux-laundered');
+  });
+
+  it('keeps newest-first when an older preview and a newer first message share the same botmux id', () => {
+    const dbPath = join(dir, 'state_5.sqlite');
+    writeModernThreads(dbPath, [
+      {
+        id: 'older-preview', createdAt: 100, name: null, title: '', firstUserMessage: '', preview: BOTMUX_ENVELOPE,
+      },
+      {
+        id: 'newer-first-message', createdAt: 200, name: null, title: '', firstUserMessage: BOTMUX_ENVELOPE, preview: 'external opening',
+      },
+    ]);
+
+    expect(findTraexSessionIdByBotmuxSessionId('4f6c2e1a-1111-4222-8333-944455556666', dbPath))
+      .toBe('newer-first-message');
   });
 
   it('marks a botmux v3 goal worker as botmux-origin but keeps a user-run goal session', () => {

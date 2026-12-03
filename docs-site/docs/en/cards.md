@@ -16,7 +16,7 @@ Botmux uses Lark cards to show what the CLI is doing, and lets you control it ri
 A few notes:
 
 - Status marks and the status card are **either/or**: with the status card on, no reactions are added; with it off, the reaction is the only lightweight progress signal. Swap the two emoji with `receivedReactionEmoji` / `doneReactionEmoji` (see [bots.json](/en/bots-json)).
-- The thinking process needs Lark PC ≥ 7.70 or mobile ≥ 7.74, and only appears for CLIs that emit thinking (Claude Code, Codex, TraeX, Pi and others).
+- The thinking process needs Lark PC ≥ 7.70 or mobile ≥ 7.74, and only appears for CLIs that emit thinking (Claude Code, Codex, TraeX, Pi, Kimi and others).
 - To get "one card per turn" instead, see the "Dynamic single cards" section below.
 
 ## Terminal status card
@@ -46,26 +46,29 @@ The card body is a **live screenshot** of the terminal: xterm renders the CLI's 
 
 ### Card buttons
 
+Frequently used buttons sit on the card's main row. The low-frequency buttons marked "More Actions" below live in the "More Actions" collapsible panel under the main row; tap the panel title to open it.
+
 | Button | What it does |
 |--------|--------------|
-| 📖 Show Output / 📕 Hide Output | Expand or collapse the terminal screenshot; when expanded you also get 📝 Export Text and 🔃 Refresh |
+| 📖 Show Output / 📕 Hide Output | More Actions. Expand or collapse the terminal screenshot; when expanded the panel also has 📝 Export Text and 🔃 Refresh |
+| ⌨️ Terminal Keys ▾ / ▴ | Appears when output is shown; shows or hides the terminal keys at the bottom of the card (see [Interrupting or correcting a turn](#interrupting-or-correcting-a-turn) below) |
 | 🖥️ Open Web Terminal | **Read-only** terminal view |
-| 🔑 Get Write Link | Get a **writable** terminal link. Flat groups first try a "visible only to you" card; topics, private chats, or a failed send fall back to a DM |
+| 🔑 Get Write Link | More Actions. Get a **writable** terminal link. Flat groups first try a "visible only to you" card; topics, private chats, or a failed send fall back to a DM |
 | 🗜️ Compact | Send `/compact` to the CLI to compress context (shown only when the CLI supports it) |
-| ⏲️ Idle auto-compact: on/off | Compact automatically after the session sits idle, same as [`/idlecompact`](/en/slash-commands) |
+| ⏲️ Idle auto-compact: on/off | More Actions. Compact automatically after the session sits idle, same as [`/idlecompact`](/en/slash-commands) |
 | ⏹ Stop | Interrupt the current turn (same as ^C); the session stays. Only shown while the turn is still running |
-| ❌ Close Session | Close the session; adopted sessions show "⏏ Disconnect" here |
+| ❌ Close Session | Close the session; adopted sessions show "⏏ Disconnect" here. Admins can close any session; talk-only users can close the **topics they opened themselves** (per-topic direct messages included) |
 | 🔁 Retry Last Task | Appears when the quota recovers and the status becomes "Ready to retry" |
-| Reasoning effort dropdown | Codex sessions (tmux backend, no sandbox, not using RPC input) can change reasoning effort while running; it applies from the next turn |
+| Reasoning effort dropdown | Codex sessions (tmux backend, no sandbox, not using RPC input) can change reasoning effort while running; it applies from the next turn. For managed local Claude Code sessions, saves made while idle or suspended apply after the next restart or cold resume. `CLAUDE_CODE_EFFORT_LEVEL` and startup commands that set `/effort` take precedence |
 
 You can hide buttons you don't need in the Dashboard (see "Hiding card buttons" below).
 
 ### Interrupting or correcting a turn
 
-**You don't have to wait for it to finish.** With output shown, the bottom of the card has quick keys: Esc, ^C, Tab, Space, Enter, arrow keys, ⇞ Page ½ Up, ⇟ Page ½ Down. Tapping Esc presses Esc in the terminal; after interrupting, just send a new instruction.
+**You don't have to wait for it to finish.** With output shown, tap "⌨️ Terminal Keys ▾" and a set of terminal keys appears at the bottom of the card: × (Esc), ^C, ⇥ (Tab), ␣ (Space), ↵ (Enter), arrow keys, ▲ half page up, ▼ half page down. Tapping × presses Esc in the terminal; after interrupting, just send a new instruction.
 
-- The quick keys only appear when **output is shown**, and remote backends (Riff / Mojo) don't have them.
-- By default, messages you send while a turn is running are queued and fed in after it ends. To correct course immediately, tap Esc or ⏹ Stop first.
+- The terminal keys are only available when **output is shown**, and remote backends (Riff / Mojo) don't have them. They start hidden; once you show them, later cards of the same session keep them shown until you hide them again.
+- By default, messages you send while a turn is running are queued and fed in after it ends. To correct course immediately, tap × (Esc) or ⏹ Stop first.
 
 ### Card lifecycle
 
@@ -89,22 +92,24 @@ To open a new worktree from a repo, use the "🌿 Open a repo as a new worktree"
 
 ### AI question cards
 
-When the agent asks with `botmux ask`, or Claude Code / Codex asks a question on its own, a question card appears in the chat. Its "Can answer" field tells you who can answer.
+When the agent asks with `botmux ask`, or Claude Code / Codex asks a question on its own, a question card appears in the chat, titled "N questions need your answer". Each question has its own grey block with a small label for its kind ("Single choice · pick one" / "Multiple choice · pick any"), one row with a checkbox per option, and each option's description in grey under its label. The last small line shows the deadline and who can answer.
 
 | What you see | What to do |
 |--------------|------------|
-| Single / multiple choice | Press an option; for multi-select pick as many as you like, then press "Submit". Submitting with nothing selected needs a second "Confirm empty submit" |
-| Several questions on one card | Each is labeled "Question 1", "Question 2", ...; answer them all, then "Submit" once |
+| Single / multiple choice | Tick options (ticking stays in your client until you submit), then press "Submit" at the bottom once for the whole card. A single-choice question takes one tick; submitting a multi-choice card with nothing ticked needs a second "Confirm empty submit" |
+| A pop-up after "Submit" | Your ticks and text are still on the card: fix the question it names (more than one tick on a single choice, or a required question left empty), then press "Submit" again |
+| "Single choice · tap to submit" | With one single-choice question, no own-answer box and no preselection, tapping a row submits that option right away; there is no "Submit" button |
+| Green "Recommended" tag | The asker's recommended option (a trailing "(Recommended)" / 「（推荐）」 in its label becomes this tag); it is only a hint |
+| Options already ticked | These are the asker's defaults, only a draft. Nothing counts as an answer until you press "Submit", and you can change them |
+| "Add a note, or write your own answer if none fits" | Most questions have this box under their options (unless the asker turned it off, or the card has text / number fields). With options ticked, what you write is a note on that question and goes to the asker with them; with nothing ticked, it is that question's answer. Up to 1000 characters per question, 2000 per card |
 | Text / number fields | Fill them in; required fields can't be blank, and numbers must stay within any given range |
-| Options already selected | These are the asker's recommended defaults, only a draft. Nothing counts as an answer until you press "Submit", and you can change them |
-| "Other / custom answer" | Most questions have their own input box (unless the asker turned it off, or the card has text / number fields). Write your own answer when no option fits; it replaces only that question. Up to 1000 characters per question, 2000 per card |
-| "Can answer" @-mentions one person | The asker named an answerer with `--answerer`, and only that person can submit (questions routed in from another app show "designated member only" instead). It only limits who can answer; it is not a business approval |
+| The small line @-mentions one person | The asker named an answerer with `--answerer`, and only that person can submit (questions routed in from another app show "only the designated member may answer" instead). It only limits who can answer; it is not a business approval |
 
-Without a designated answerer, anyone in the chat who can talk to the bot can answer. If no option fits, you can also just reply in the topic with text. See [CLI commands](/en/cli-commands) for the flags.
+After you submit, the card turns green ("Submitted") and lists what you chose or wrote under each question with ✓ (a note on its own "Note: …" line) and who submitted it; a timed-out or invalidated card turns grey and still shows the questions. Without a designated answerer, anyone in the chat who can talk to the bot can answer. If no option fits, you can also just reply in the topic with text. When an ask has so many questions and options that checkboxes no longer fit on one card, the card only lists them; reply with your answer in the chat. See [CLI commands](/en/cli-commands) for the flags.
 
 ### Terminal permission card (Claude Code)
 
-Some Claude Code actions pop a confirmation dialog in the terminal, for example a risky `rm` caught by a built-in safety check, which appears even when permission prompts are skipped. Lark can't see that dialog, so the session would hang. Botmux turns it into a question card showing the tool name and the command or file path, with buttons labeled 「允许执行」 (allow) and 「拒绝」 (deny). The card text and buttons are currently Chinese only.
+Some Claude Code actions pop a confirmation dialog in the terminal, for example a risky `rm` caught by a built-in safety check, which appears even when permission prompts are skipped. Lark can't see that dialog, so the session would hang. Botmux turns it into a question card showing the tool name and the command or file path, with two options, 「允许执行」 (allow) and 「拒绝」 (deny); tapping a row submits it. The option labels are currently Chinese only.
 
 - Allow lets Claude run it; deny tells Claude no, and it continues another way.
 - It **waits 10 minutes by default**. If no one presses anything, it counts as denied and Claude is told it timed out.
@@ -130,7 +135,8 @@ Want only one card? Choose dynamic single card and turn off "**Show a separate s
 
 ### Which sessions are supported
 
-- Supported: ordinary Lark conversations with Claude Code, Codex, Grok, TraeX and Pi **without a file sandbox** (both regular groups and topics).
+- Supported: ordinary Lark conversations with Claude Code, Codex, Grok, TraeX, Pi and Kimi **without a file sandbox** (both regular groups and topics).
+- Kimi's process comes from its local session log, which Kimi writes once per completed model step: thinking and tools update step by step rather than token by token, and the closing answer is delivered by `botmux send` rather than repeated in the process.
 - Not supported, still using the default mode: file-sandbox sessions (including `readIsolation` and global `BOTMUX_SANDBOX=1`), API-only, non-Lark channels, remote Riff/Mojo, adopt, local terminal sync, doc comments, video meetings, scheduled tasks, and v3 workflows.
 - Sandbox state is fixed when the session starts; changing the bot's sandbox switch does not affect running sessions.
 
@@ -145,9 +151,9 @@ Want only one card? Choose dynamic single card and turn off "**Show a separate s
 
 ### Questions (Ask) live in the card too
 
-`botmux ask` in the same turn, and Claude Code / Codex questions, open right inside the reply card with a "Waiting for your response" title. Once answered, timed out or expired, they fold into the process; multiple questions show one after another without overwriting each other. Multi-select, text answers and answering from the Dashboard all work as usual.
+`botmux ask` in the same turn, and Claude Code / Codex questions, open right inside the reply card with a "Waiting for your response" title when one click answers them (a single single-choice question with no default pick and no box for your own answer, such as a permission confirmation) or when they are answered by a chat reply. Once answered, timed out or expired, they fold into the process; multiple questions show one after another without overwriting each other.
 
-Large forms with more than 16 options or question content over 3000 bytes are still sent as separate cards. Approval / authorization cards are also sent separately.
+Questions you tick or fill in and then Submit (multi-select, default picks, a note or your own answer, several questions at once, input forms) are sent as separate cards: the reply card is redrawn as the turn runs, and inside it your unsubmitted ticks and notes would be wiped. Large forms with more than 16 options or question content over 3000 bytes are also sent as separate cards. Approval / authorization cards are also sent separately.
 
 ### Working with `botmux send`
 
@@ -198,8 +204,11 @@ Values: `output` (show output, export text, refresh), `terminal`, `writeLink`, `
 | `writableTerminalLinkInCard` | Puts a writable terminal button in the card; anyone who sees the card can operate the terminal, so only enable it in trusted chats | Off |
 | `privateCard` | In regular groups, `/card` sends an admin-only static snapshot (it does not keep updating) | Off |
 | `replyCardActions` | Shows an "Open terminal / Switch model / Close session" menu at the bottom right of ordinary reply cards | Off |
+| `goalStatusCard` | When a Codex / TRAE session sets a native goal (`/goal`), posts one goal status card and updates it in place with the status and the CLI-counted elapsed time. Turning it on applies to new sessions (or after a session restarts); turning it off stops updating existing cards right away | Off |
 
 All of these can be changed in the Dashboard or with `/botconfig set <setting> on|off`.
+
+For managed local Claude Code sessions, the reply card’s **Switch model** menu item and the topic command `/models` open the same model and effort picker. The picker shows the observed runtime alongside the selections for the next launch. Changes apply on the next cold resume or after an explicit `/restart` while idle. Restarting stops background terminal tasks. Custom candidates come from the bot’s `customModels` setting. Available combinations depend on the CLI and gateway.
 
 ## Pinning the current status card
 
@@ -241,6 +250,8 @@ The usage line looks like `ctx 23% · 5h 18% · 7d 5% · This turn ↑12k ↓3k 
 
 This only affects display, not usage accounting.
 
+To hide only the `5h` / `7d` rolling account quota segments while keeping context and token usage visible, turn off **Show account quota (5h / 7d)** under **Bot Config → Message cards → Card content**, or run `/botconfig set showUsageQuota off` (`"showUsageQuota": false` in `bots.json`, takes effect immediately).
+
 ### Showing timing
 
 Off by default. Turn it on in the Dashboard under **Bot Config → Message cards → Task Cards → Waiting and execution time**, or send `/botconfig set showReplyTiming on` (`showReplyTiming` in `bots.json`). Once on, the final reply footer shows "waited 3.2s · ran 23.4s", starting with newly received messages.
@@ -280,9 +291,9 @@ Rules:
 
 ## Automatic-recovery failure card
 
-When an ordinary Claude message hits a transient model failure (API unreachable, DNS outage, dropped stream, ...), Botmux continues it automatically, at most twice. If it still fails in the end, a failure card is posted in the original chat (or topic). It is the only notice for that message:
+When an ordinary Claude message hits a transient model failure (API unreachable, DNS outage, dropped stream, ...), a bot with [auto-continue after provider failures](/global-settings#provider-recovery) turned on continues it automatically (off by default; when off, this failure card appears right away, marked "not continued"). If it still fails by the limit, a failure card is posted in the original chat (or topic). It is the only notice for that message:
 
-- It @-mentions the original sender, states the cause in one sentence (no raw error text), and adds an excerpt of the message, the time and how many continuations ran.
+- It @-mentions the original sender, states the cause in one sentence (no raw error text), and adds an excerpt of the message, the time, how many continuations ran, until when, when the provider expected to recover, and why it stopped there.
 - **🔁 Retry** sends the message again as the original sender; the answer still goes to the original chat or topic. Only the original sender (while they can still talk to the bot) or a bot admin can press it. Each card can be retried successfully once, then shows who retried. The retried message asks the AI to check the current state first and avoid repeating work already done.
 - A continuation that never produces a result (terminal idle for about a minute) also counts as failed, instead of staying "in progress" forever.
 - If the Lark API is also down when the card is due, it keeps retrying (up to 24 hours) and lands exactly once; a daemon restart won't send it twice.

@@ -4,6 +4,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  truncateSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -13,6 +14,7 @@ import {
   remoteRunnerSessionToolArgs,
   runRemoteRunnerSessionTool,
 } from '../src/services/remote-runner-session-tool.js';
+import { MAX_REMOTE_RUNNER_SESSION_TOOL_ATTACHMENT_BYTES } from '../src/adapters/backend/remote-runner-protocol.js';
 
 const roots: string[] = [];
 
@@ -21,6 +23,44 @@ afterEach(() => {
 });
 
 describe('remote runner session tool host bridge', () => {
+  it.each([0, 1])('retains the Remote Runner attachment byte boundary with offset %s', async offset => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-session-tool-limit-'));
+    roots.push(root);
+    const attachmentDir = join(root, 'attachments');
+    mkdirSync(attachmentDir);
+    const path = join(attachmentDir, 'image.png');
+    const size = MAX_REMOTE_RUNNER_SESSION_TOOL_ATTACHMENT_BYTES + offset;
+    writeFileSync(path, '');
+    truncateSync(path, size);
+    const fixture = join(root, 'fixture.mjs');
+    writeFileSync(fixture, `process.stdout.write(${JSON.stringify(JSON.stringify({
+      attachments: [{ path, name: 'image.png', type: 'image' }],
+    }))});`);
+    const result = await runRemoteRunnerSessionTool({ tool: 'quoted', messageId: 'om_boundary' }, {
+      sessionId: 'session-1', turnId: 'turn-1', chatId: 'oc_current', cliPath: fixture,
+      env: { PATH: process.env.PATH, SESSION_DATA_DIR: root },
+    });
+    if (offset === 0) {
+      expect(result.outcome).toBe('completed');
+      if (result.outcome !== 'completed') throw new Error('Expected a successful attachment transfer');
+      expect(result.exitCode).toBe(0);
+      const att = result.attachments![0]!;
+      expect('dataBase64' in att && Buffer.from(att.dataBase64, 'base64').length).toBe(size);
+    } else {
+      expect(result.outcome).toBe('completed');
+      if (result.outcome !== 'completed') throw new Error('Expected quoted text to survive oversized attachment');
+      expect(result.attachments).toBeUndefined();
+      const parsed = JSON.parse(result.stdout);
+      expect(parsed.attachments[0]).toMatchObject({
+        name: 'image.png',
+        unavailable: 'exceeds_remote_transfer_limit',
+        sizeBytes: size,
+        transferLimitBytes: MAX_REMOTE_RUNNER_SESSION_TOOL_ATTACHMENT_BYTES,
+      });
+      expect(parsed.attachments[0].path).toBeUndefined();
+    }
+  });
+
   it('maps structured requests to an allowlisted current-session argv', () => {
     expect(remoteRunnerSessionToolArgs({
       tool: 'history',
@@ -69,10 +109,11 @@ describe('remote runner session tool host bridge', () => {
     expect(remoteRunnerSessionToolArgs({
       tool: 'schedule.update',
       taskId: 'deadbeef',
+      schedule: 'every 4h',
       prompt: '新提示',
       calendar: null,
     }, 'session-1', 'oc_current')).toEqual([
-      'schedule', 'update', 'deadbeef', '--prompt=新提示', '--calendar=none',
+      'schedule', 'update', 'deadbeef', '--schedule=every 4h', '--prompt=新提示', '--calendar=none',
       '--remote-runner-session-tool',
     ]);
     expect(remoteRunnerSessionToolArgs({

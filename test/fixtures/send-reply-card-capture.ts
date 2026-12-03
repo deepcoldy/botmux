@@ -79,6 +79,8 @@ if (stubbedLargeUpload) {
 }
 
 const topicLookups = new Map<string, number>();
+let providerMessageSequence = 0;
+let providerFileUploadSequence = 0;
 
 (defaultHttpInstance as any).defaults.adapter = async (config: any) => {
   const url = new URL(config.url, 'https://open.feishu.cn');
@@ -96,15 +98,40 @@ const topicLookups = new Map<string, number>();
   if (url.pathname.includes('/auth/')) {
     data = { code: 0, tenant_access_token: 'test-token', expire: 7200 };
   } else if (url.pathname.includes('/im/v1/files')) {
+    providerFileUploadSequence += 1;
+    const failedSequence = Number(process.env.BOTMUX_TEST_FAIL_FILE_UPLOAD_SEQUENCE);
     data = process.env.BOTMUX_TEST_FAIL_FILE_UPLOAD === '1'
+      || (Number.isSafeInteger(failedSequence) && failedSequence > 0 && providerFileUploadSequence === failedSequence)
       ? { code: 99991400, msg: 'upload rejected by test' }
       : { code: 0, data: { file_key: 'file_test_upload' } };
   } else if (url.pathname.includes('/im/v1/images') && process.env.BOTMUX_TEST_ALLOW_IMAGE_UPLOAD === '1') {
+    // `<appId>:<sessionId>:<status>`: another process flips that session row
+    // while this send is still awaiting its image upload.
+    const flip = process.env.BOTMUX_TEST_IMAGE_UPLOAD_SESSION_STATUS?.split(':');
+    if (flip?.length === 3) {
+      const { mutatePersistedSessionRow } = await import('../helpers/session-store-disk.js');
+      mutatePersistedSessionRow(process.env.SESSION_DATA_DIR!, flip[0]!, flip[1]!, row => { row.status = flip[2]; });
+    }
     data = { code: 0, data: { image_key: 'img_test_upload' } };
   } else if (url.pathname.includes('/im/v1/messages') && ['POST', 'PATCH'].includes(method)) {
     const body = typeof config.data === 'string' ? JSON.parse(config.data) : config.data;
     console.log('CAPTURE_REPLY=' + JSON.stringify({ method, path: url.pathname, body }));
-    data = { code: 0, data: { message_id: 'om_separate_message' } };
+    data = { code: 0, data: { message_id: process.env.BOTMUX_TEST_DISTINCT_MESSAGE_IDS === '1'
+      ? `om_sent_${++providerMessageSequence}` : 'om_separate_message' } };
+  } else if (url.pathname.includes('/cardkit/') && process.env.BOTMUX_TEST_CARD_COMMAND === '1') {
+    const body = typeof config.data === 'string' ? JSON.parse(config.data) : config.data;
+    console.log('CAPTURE_CARD=' + JSON.stringify({ method, path: url.pathname, body }));
+    data = method === 'POST' && body?.message_id
+      ? { code: 0, data: { card_id: `card_${body.message_id}` } }
+      : { code: 0, data: {} };
+  } else if (url.pathname.includes('/im/v1/messages/') && method === 'DELETE'
+    && process.env.BOTMUX_TEST_CARD_COMMAND === '1') {
+    data = { code: 0, data: {} };
+  } else if (url.pathname.includes('/im/v1/messages/') && method === 'GET'
+    && process.env.BOTMUX_TEST_CARD_COMMAND === '1') {
+    const messageId = url.pathname.split('/').at(-1)!;
+    data = { code: 0, data: { items: [{ message_id: messageId, chat_id: 'oc_card', root_id: 'om_root',
+      msg_type: 'interactive', deleted: false, body: { content: '{}' } }] } };
   } else if (url.pathname.includes('/cardkit/v1/cards/') && method === 'PUT') {
     const body = typeof config.data === 'string' ? JSON.parse(config.data) : config.data;
     console.log('CAPTURE_REPLY=' + JSON.stringify({ method, path: url.pathname, body }));
@@ -129,9 +156,14 @@ const topicLookups = new Map<string, number>();
     const state = states[id] ?? 'live';
     if (state === 'error') throw new Error('topic lookup unavailable');
     data = state === 'withdrawn-code' ? { code: 230011, msg: 'withdrawn' }
-      : { code: 0, data: { items: [{ message_id: id, chat_id: 'oc_test',
+      : { code: 0, data: { items: state === 'missing' ? [] : [{ message_id: id, chat_id: 'oc_test',
         deleted: state === 'withdrawn' || (state === 'withdraw-after-preflight' && count > 1),
         body: { content: '{"text":"hello"}' } }] } };
+  } else if (url.pathname === '/open-apis/im/v1/messages' && process.env.BOTMUX_TEST_LIST_MESSAGES === '1') {
+    // Env-gated list endpoint (message.list walks); defaults to an empty page
+    // so read-only commands such as `botmux history` complete without extra
+    // per-test fixture surface.
+    data = { code: 0, data: { has_more: false, page_token: '', items: [] } };
   } else if (url.pathname.includes('/im/v1/messages/')) {
     // BOTMUX_TEST_THREAD_ID: the looked-up message now belongs to that topic.
     const threadId = process.env.BOTMUX_TEST_THREAD_ID;
@@ -267,6 +299,61 @@ if (process.env.BOTMUX_TEST_DEFERRED_TOPIC_DAEMON === '1') {
       status: result.ok ? 200 : (result as { status: number }).status,
       headers: { 'content-type': 'application/json' },
     });
+  });
+}
+if (process.env.BOTMUX_TEST_NATIVE_COT_BARRIER) {
+  __setLoopbackTransportForTests(async (url) => {
+    const path = new URL(url).pathname;
+    if (!path.endsWith('/reply-card-ready')) throw new Error(`Unexpected native CoT test route: ${path}`);
+    console.log('CAPTURE_NATIVE_READY');
+    // ready = live native thinking; ready-hidden = display failed/switched off;
+    // ready-legacy = an older daemon that answers without visibility.
+    const barrier = process.env.BOTMUX_TEST_NATIVE_COT_BARRIER ?? '';
+    const ok = barrier.startsWith('ready');
+    const body = barrier === 'ready-legacy' || !ok ? { ok } : { ok, nativeThinkingVisible: barrier === 'ready' };
+    return new Response(JSON.stringify(body), { status: ok ? 200 : 409 });
+  });
+}
+if (process.env.BOTMUX_TEST_FEEDBACK_LEASE_DAEMON) {
+  // A read-isolated CLI: its Seatbelt policy denies the shared lease directory
+  // (EPERM), so the send lease must come from the session's daemon. The
+  // daemon side answers with BOTMUX_TEST_FEEDBACK_LEASE_DAEMON=ok|refuse.
+  const originalMkdir = fs.mkdirSync.bind(fs);
+  fs.mkdirSync = ((path: fs.PathLike, options?: unknown) => {
+    if (String(path).endsWith('/feedback-send-leases')) {
+      throw Object.assign(new Error(`EPERM: operation not permitted, mkdir '${String(path)}'`), { code: 'EPERM' });
+    }
+    return originalMkdir(path, options as never);
+  }) as typeof fs.mkdirSync;
+  syncBuiltinESMExports();
+  if ((globalThis as { Bun?: unknown }).Bun) {
+    const bunTestModule = 'bun:test';
+    const { mock } = await import(bunTestModule);
+    const mockedFs = { ...fs, default: fs };
+    mock.module('node:fs', () => mockedFs);
+  }
+  __setLoopbackTransportForTests(async (url, init) => {
+    const target = new URL(url);
+    const body = typeof init.body === 'string' ? JSON.parse(init.body) : undefined;
+    if (target.pathname.endsWith('/api/session-origin/attest')) {
+      writeManagedOriginAttestationProof({
+        dataDir: process.env.SESSION_DATA_DIR!,
+        proof: {
+          domain: MANAGED_ORIGIN_PROOF_DOMAIN, version: 1, nonce: body.nonce, channelId: body.channelId,
+          sessionId: body.sessionId, turnId: process.env.BOTMUX_TURN_ID!, requiresCodexAppLedger: false, issuedAtMs: Date.now(),
+        },
+      });
+      return new Response(null, { status: 200 });
+    }
+    if (!target.pathname.endsWith('/feedback-send-lease')) throw new Error(`Unexpected daemon request ${target.pathname}`);
+    console.log('CAPTURE_LEASE=' + JSON.stringify({ path: target.pathname, body }));
+    const refuse = process.env.BOTMUX_TEST_FEEDBACK_LEASE_DAEMON === 'refuse';
+    const result = refuse
+      ? { ok: false, error: 'feedback_storage_maintenance' }
+      : body.action === 'acquire'
+        ? { ok: true, lease: `${body.processId}-0123abcd.json`, releaseToken: 'synthetic-release-token' }
+        : { ok: true };
+    return new Response(JSON.stringify(result), { status: refuse ? 409 : 200, headers: { 'content-type': 'application/json' } });
   });
 }
 // Any non-SDK network request also fails closed; this fixture never contacts Feishu.

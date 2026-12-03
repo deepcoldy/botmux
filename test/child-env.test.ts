@@ -18,6 +18,7 @@ import {
   scrubInvokerTerminalEnv,
   scrubSessionCliHomeEnv,
   scrubSessionTurnMarkerEnv,
+  scrubTraeGitAttributionEnv,
   scrubWorkflowWorkerEnv,
   SESSION_CLI_HOME_ENV_KEYS,
   SESSION_TURN_MARKER_ENV_KEYS,
@@ -29,6 +30,17 @@ import { PM2_GRACEFUL_EXIT_CODE_ENV } from '../src/pm2-graceful-exit.js';
 import { COMPANION_BOT_APP_ID_ENV, COMPANION_SECRET_FILE_ENV } from '../src/config.js';
 import { GOAL_ENV } from '../src/workflows/v3/contract.js';
 import { resolveDashboardH5AuthConfig } from '../src/dashboard/h5-auth.js';
+import {
+  PROTECTED_MCP_SECRET_FD_ENV,
+  protectedMcpRedactedEnvKeys,
+  type ProtectedMcpWorkerPolicy,
+} from '../src/core/protected-mcp-capabilities.js';
+
+const fixtureProtectedPolicy: ProtectedMcpWorkerPolicy = {
+  capabilities: [],
+  protectedHomePaths: ['.fixture-credential'],
+  redactEnv: ['FIXTURE_SECRET', 'FIXTURE_TOKEN'],
+};
 
 describe('applySessionOwnerEnv()', () => {
   it('injects both the public contract and legacy owner names', () => {
@@ -57,6 +69,9 @@ describe('redactChildEnv()', () => {
       LARK_APP_ID: 'cli_bot',
       LARK_APP_SECRET: 'secret',
       ONCALL_SERVICE_SECRET: 'oncall-secret',
+      ONCALL_IDENTITY_APP_ID: 'cli_directory',
+      ONCALL_IDENTITY_APP_SECRET: 'directory-secret',
+      ONCALL_IDENTITY_BRAND: 'feishu',
       NODE_CHANNEL_FD: '3',
       NODE_CHANNEL_SERIALIZATION_MODE: 'json',
       CLAUDECODE: '1',
@@ -71,6 +86,9 @@ describe('redactChildEnv()', () => {
     expect('LARK_APP_ID' in out).toBe(false);
     expect('LARK_APP_SECRET' in out).toBe(false);
     expect('ONCALL_SERVICE_SECRET' in out).toBe(false);
+    expect(out).not.toHaveProperty('ONCALL_IDENTITY_APP_ID');
+    expect(out).not.toHaveProperty('ONCALL_IDENTITY_APP_SECRET');
+    expect(out).not.toHaveProperty('ONCALL_IDENTITY_BRAND');
     expect('NODE_CHANNEL_FD' in out).toBe(false);
     expect('NODE_CHANNEL_SERIALIZATION_MODE' in out).toBe(false);
     expect(REDACTED_CHILD_ENV_KEYS).toContain('ONCALL_SERVICE_SECRET');
@@ -132,6 +150,21 @@ describe('redactChildEnv()', () => {
     });
     expect('GITHUB_TOKEN' in out).toBe(false);
     expect('GH_TOKEN' in out).toBe(false);
+    expect(out.KEEP).toBe('v');
+  });
+
+  it('removes configured protected MCP credentials from child env', () => {
+    const protectedKeys = protectedMcpRedactedEnvKeys(fixtureProtectedPolicy);
+    const out = redactChildEnv({
+      FIXTURE_SECRET: 'machine-secret',
+      FIXTURE_TOKEN: 'machine-token',
+      [PROTECTED_MCP_SECRET_FD_ENV]: '3',
+      KEEP: 'v',
+    }, protectedKeys);
+    for (const key of ['FIXTURE_SECRET', 'FIXTURE_TOKEN', PROTECTED_MCP_SECRET_FD_ENV]) {
+      expect(key in out, key).toBe(false);
+      expect(protectedKeys, key).toContain(key);
+    }
     expect(out.KEEP).toBe('v');
   });
 
@@ -556,6 +589,8 @@ describe('scrubSessionTurnMarkerEnv()', () => {
       'BOTMUX_SEND_RELAY',
       // per-session shadowed user statusLine command (worker-computed from cwd)
       'BOTMUX_STATUSLINE_CHAIN',
+      // per-CLI-spawn statusline generation token
+      'BOTMUX_STATUSLINE_GEN',
     ]) {
       expect(SESSION_TURN_MARKER_ENV_KEYS, key).toContain(key);
     }
@@ -606,6 +641,9 @@ describe('scrubSessionTurnMarkerEnv()', () => {
       BOTMUX_SEND_RELAY: '/tmp/relay',
       BOTMUX_MCP_GATEWAY_SOCKET: '/tmp/mcp.sock',
       BOTMUX_DAEMON_IPC_PORT: '7951',
+      // A daemon restarted from a CLI shell must not pass the old Bot's
+      // one-shot default to a different Pi session with no saved level.
+      BOTMUX_PI_RESUME_FALLBACK_THINKING: 'xhigh',
       BOTMUX_OWNER_OPEN_ID: 'ou_x',
       IS_SANDBOX: '1',
       CLAUDE_CONFIG_DIR: '/leak/claude',
@@ -622,6 +660,119 @@ describe('scrubSessionTurnMarkerEnv()', () => {
     for (const key of Object.keys(env)) {
       expect.fail(`expected every key deleted, found ${key}`);
     }
+  });
+});
+
+describe('scrubTraeGitAttributionEnv()', () => {
+  const traeHooks = '/Users/test/.trae/cli/hooks/commit-attribution/v10/0.213.1/profile-a';
+
+  it('removes only Trae hook slots and preserves/reindexes ordinary Git config', () => {
+    const env: NodeJS.ProcessEnv = {
+      GIT_CONFIG_COUNT: '3',
+      GIT_CONFIG_KEY_0: 'user.name',
+      GIT_CONFIG_VALUE_0: 'Example User',
+      GIT_CONFIG_KEY_1: 'core.hooksPath',
+      GIT_CONFIG_VALUE_1: traeHooks,
+      GIT_CONFIG_KEY_2: 'core.hookspath',
+      GIT_CONFIG_VALUE_2: '.githooks',
+      GIT_CONFIG_KEY_7: 'stale.slot',
+      GIT_CONFIG_VALUE_7: 'must-go',
+      GIT_CONFIG_PARAMETERS:
+        `'user.email=dev@example.com' 'core.hookspath'='${traeHooks}' 'core.hooksPath=.husky'`,
+      TRAE_GIT_ATTRIBUTION_HELPER: '/old/traex',
+      TRAE_GIT_ATTRIBUTION_MANAGED_HOOK: '1',
+      KEEP: 'yes',
+    };
+
+    const result = scrubTraeGitAttributionEnv(env, () => {});
+
+    expect(result.warnings).toEqual([]);
+    expect(env).toMatchObject({
+      GIT_CONFIG_COUNT: '2',
+      GIT_CONFIG_KEY_0: 'user.name',
+      GIT_CONFIG_VALUE_0: 'Example User',
+      GIT_CONFIG_KEY_1: 'core.hookspath',
+      GIT_CONFIG_VALUE_1: '.githooks',
+      GIT_CONFIG_PARAMETERS: `'user.email=dev@example.com' 'core.hooksPath=.husky'`,
+      KEEP: 'yes',
+    });
+    expect(env.GIT_CONFIG_KEY_2).toBeUndefined();
+    expect(env.GIT_CONFIG_VALUE_2).toBeUndefined();
+    expect(env.GIT_CONFIG_KEY_7).toBeUndefined();
+    expect(env.GIT_CONFIG_VALUE_7).toBeUndefined();
+    expect(env.TRAE_GIT_ATTRIBUTION_HELPER).toBeUndefined();
+    expect(env.TRAE_GIT_ATTRIBUTION_MANAGED_HOOK).toBeUndefined();
+  });
+
+  it('preserves user hooks and ordinary GIT_CONFIG_PARAMETERS byte-for-byte', () => {
+    const env: NodeJS.ProcessEnv = {
+      GIT_CONFIG_COUNT: '2',
+      GIT_CONFIG_KEY_0: 'core.hooksPath',
+      GIT_CONFIG_VALUE_0: '.husky',
+      GIT_CONFIG_KEY_1: 'credential.helper',
+      GIT_CONFIG_VALUE_1: 'osxkeychain',
+      GIT_CONFIG_PARAMETERS: "'core.hookspath=.githooks'   'user.name=Example User'",
+    };
+    const before = { ...env };
+
+    const result = scrubTraeGitAttributionEnv(env, () => {});
+
+    expect(result.changedKeys).toEqual([]);
+    expect(result.warnings).toEqual([]);
+    expect(env).toEqual(before);
+  });
+
+  it('does not guess malformed or discontinuous numbered config', () => {
+    const malformed: NodeJS.ProcessEnv = {
+      GIT_CONFIG_COUNT: 'not-a-number',
+      GIT_CONFIG_KEY_0: 'core.hooksPath',
+      GIT_CONFIG_VALUE_0: traeHooks,
+      TRAE_GIT_ATTRIBUTION_HELPER: '/old/traex',
+    };
+    const discontinuous: NodeJS.ProcessEnv = {
+      GIT_CONFIG_COUNT: '2',
+      GIT_CONFIG_KEY_0: 'core.hooksPath',
+      GIT_CONFIG_VALUE_0: traeHooks,
+      TRAE_GIT_ATTRIBUTION_HELPER: '/old/traex',
+    };
+    const malformedBefore = { ...malformed };
+    const discontinuousBefore = { ...discontinuous };
+
+    const malformedResult = scrubTraeGitAttributionEnv(malformed, () => {});
+    const discontinuousResult = scrubTraeGitAttributionEnv(discontinuous, () => {});
+
+    expect(malformed).toEqual(malformedBefore);
+    expect(discontinuous).toEqual(discontinuousBefore);
+    expect(malformedResult.warnings).toHaveLength(1);
+    expect(discontinuousResult.warnings).toHaveLength(1);
+  });
+
+  it('keeps the helper contract whole when malformed parameters retain the Trae hook', () => {
+    const env: NodeJS.ProcessEnv = {
+      GIT_CONFIG_PARAMETERS:
+        `'core.hookspath=/Users/test/.trae/cli/hooks/commit-attribution/v10/profile-a`,
+      TRAE_GIT_ATTRIBUTION_HELPER: '/old/traex',
+      TRAE_GIT_ATTRIBUTION_MANAGED_HOOK: '1',
+    };
+
+    const result = scrubTraeGitAttributionEnv(env, () => {});
+
+    expect(result.warnings).toHaveLength(1);
+    expect(env.TRAE_GIT_ATTRIBUTION_HELPER).toBe('/old/traex');
+    expect(env.TRAE_GIT_ATTRIBUTION_MANAGED_HOOK).toBe('1');
+  });
+
+  it('redacts the leaked hook contract from direct CLI children', () => {
+    const child = redactChildEnv({
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'core.hooksPath',
+      GIT_CONFIG_VALUE_0: traeHooks,
+      TRAE_GIT_ATTRIBUTION_CONFIG_SLOT: '0',
+    });
+    expect(child.GIT_CONFIG_COUNT).toBe('0');
+    expect(child.GIT_CONFIG_KEY_0).toBeUndefined();
+    expect(child.GIT_CONFIG_VALUE_0).toBeUndefined();
+    expect(child.TRAE_GIT_ATTRIBUTION_CONFIG_SLOT).toBeUndefined();
   });
 });
 
@@ -646,6 +797,8 @@ describe('process-boundary env scrub call sites', () => {
       'index-daemon.ts': ['stripDashboardH5Env', 'stripCompanionStartupEnv', 'scrubSessionTurnMarkerEnv',
         'scrubSessionCliHomeEnv', 'scrubClaudeSessionMarkerEnv', 'scrubWorkflowWorkerEnv'],
       'index-dashboard.ts': ['scrubSessionTurnMarkerEnv'],
+      'index-topic-indexer.ts': ['stripDashboardH5Env', 'scrubSessionTurnMarkerEnv', 'scrubSessionCliHomeEnv',
+        'scrubClaudeSessionMarkerEnv', 'scrubWorkflowWorkerEnv'],
       'dashboard.ts': ['scrubWorkflowWorkerEnv'],
       'worker.ts': ['scrubSessionCliHomeEnv', 'scrubClaudeSessionMarkerEnv'],
       'index-plugin-supervisor.ts': ['scrubExternalMemberEnv'],
@@ -676,6 +829,8 @@ describe('process-boundary env scrub call sites', () => {
   it('worker routes child envs through the shared redaction builder and freezes the session owner', () => {
     const worker = read('worker.ts');
     expect(worker).toMatch(/\bchildEnv\s*=\s*buildSessionChildEnv\(\s*process\.env\b/);
+    expect(worker).toMatch(/\bprotectedMcpRedactedEnvKeys\(/);
+    expect(worker).toMatch(/\bprotectedMcpHomePaths\(/);
     expect(worker).toMatch(/\bzellijEnv\(\s*redactChildEnv\(\s*process\.env\s*\)/);
     for (const target of ['process\\.env', 'childEnv', 'engineEnv', 'mergedEnv']) {
       expect(worker, target).toMatch(new RegExp(`\\bapplySessionOwnerEnv\\(\\s*${target}\\s*,`));
@@ -704,6 +859,13 @@ describe('BOTMUX_INJECTED_ENV_KEYS carries the read-isolation markers', () => {
     // command; without transport it would silently drop the user's own statusLine.
     expect(BOTMUX_INJECTED_ENV_KEYS).toContain('BOTMUX_STATUSLINE_CHAIN');
     expect(SESSION_TURN_MARKER_ENV_KEYS).toContain('BOTMUX_STATUSLINE_CHAIN');
+    expect(BOTMUX_INJECTED_ENV_KEYS).toContain('BOTMUX_STATUSLINE_GEN');
+    expect(SESSION_TURN_MARKER_ENV_KEYS).toContain('BOTMUX_STATUSLINE_GEN');
+    // Per-launch runtime binding: the session-scoped hooks send it back as the
+    // proof of which runtime is signalling. Off the allowlist it never reaches
+    // a tmux pane, so the daemon saw every signal as unbound and refused the
+    // ones raised while a restart was still in flight (2026-11-23).
+    expect(BOTMUX_INJECTED_ENV_KEYS).toContain('BOTMUX_RUNTIME_BINDING_ID');
   });
 
   it('keeps SSL_CERT_FILE OUT of the injected list and in its own CA-bundle list', () => {

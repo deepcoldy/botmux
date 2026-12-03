@@ -61,6 +61,8 @@ export const CLI_ID_CHOICES: Record<string, CliId> = {
   '33': 'codem',
   '34': 'zcode',
   '35': 'doubao',
+  '36': 'nca',
+  '37': 'atomcode',
 };
 
 const VALID_CLI_IDS: ReadonlySet<string> = new Set(Object.values(CLI_ID_CHOICES));
@@ -222,6 +224,11 @@ export interface BotConfigEditInput {
    *   - null      → 清空（删字段，回到 CLI 默认）
    */
   model?: string | null;
+  /**
+   * 机器人首次上线后私聊 owner 的欢迎语（只发一次）。undefined 不动；
+   * '-' 或空串清空。
+   */
+  welcomeMessage?: string;
   backendType?: string;
   workingDir?: string;
   /**
@@ -239,6 +246,10 @@ export interface BotConfigEditInput {
    *   - '' / '-' → 清空（回到默认 ON）
    */
   showInTeam?: string;
+  /** 飞书开放平台预判卡审批时草稿态自动二分避开需审权限（默认 ON；仅 false 落盘）。 */
+  autoAvoidApproval?: string;
+  /** AI 在后台盯长任务时将等待进展收进折叠区（默认 OFF；仅 true 落盘）。 */
+  foldBackgroundUpdates?: string;
   /** UI 语言：zh 或 en；'-' 或 null 清空。 */
   lang?: string | null;
 }
@@ -338,6 +349,10 @@ export function assertUniqueBotProcessNames(
     if (reserved.has(name)) {
       throw new Error(`进程名 "${name}" 是保留名, 请改用其他 "name" 值.`);
     }
+    const pluginPrefix = `${prefix}-plugin-`;
+    if (name.startsWith(pluginPrefix)) {
+      throw new Error(`进程名 "${name}" 使用了插件 service 保留前缀 "${pluginPrefix}", 请改 "name" 避免使用该前缀.`);
+    }
     const firstIndex = seen.get(name);
     if (firstIndex !== undefined) {
       throw new Error(
@@ -397,7 +412,7 @@ function applyOptionalBoolean(
 
 export function parseBotSelection(
   input: string,
-  bots: Array<{ larkAppId?: string; name?: unknown }>,
+  bots: Array<{ larkAppId?: string; name?: unknown; displayName?: unknown }>,
 ): number | undefined {
   const raw = input.trim();
   if (!raw) return undefined;
@@ -419,7 +434,10 @@ export function parseBotSelection(
   if (byConfiguredName >= 0) return byConfiguredName;
 
   const byProcessName = bots.findIndex((b, i) => botProcessName(b, i) === raw);
-  return byProcessName >= 0 ? byProcessName : undefined;
+  if (byProcessName >= 0) return byProcessName;
+  const displayed = bots.map((bot, index) => ({ bot, index }))
+    .filter(({ bot }) => typeof bot.displayName === 'string' && bot.displayName.trim() === raw);
+  return displayed.length === 1 ? displayed[0]!.index : undefined;
 }
 
 /**
@@ -433,12 +451,15 @@ export function parseBotSelection(
  *    talk + 自动开工，`defaultOncallAutoboundChats` 则相反，会让该群的自动
  *    绑定被误判成「已花掉」而不触发。`quotaFallbackBot` 也是源 Bot 的交接
  *    拓扑；复制到目标 Bot 可能变成自指或错误链路，必须由目标单独配置。
+ *    `extraScopesFile` 是源应用开放平台自动配置用过的清单；clone 建新应用时只申请
+ *    内置清单，继承路径会让新 Bot 的配置与它实际申请过的权限对不上。
  *
  * 单一真源：回归测试直接 import 本常量，避免测试再抄一份清单后与实现漂移
  * （新增实例态字段时两边都不报警）。新增此类字段请加在这里。
  */
 export const CLONE_EXCLUDED_KEYS = [
   'apiOnly',
+  'localIdentity',
   'name',
   'displayName',
   'messageListeners',
@@ -461,6 +482,8 @@ export const CLONE_EXCLUDED_KEYS = [
   'activationDeactivating',
   'activationStarting',
   'activationCommitted',
+  'extraScopesFile',
+  'approvalDeferredScopes',
 ] as const;
 
 /**
@@ -474,6 +497,7 @@ export const CLONE_IDENTITY_KEYS = [
   'brand',
   'allowedUsers',
   'ownerOpenId',
+  'ownerUnionId',
 ] as const;
 
 const CLONE_LAUNCH_MODE_KEYS = [
@@ -541,10 +565,22 @@ export function applyBotConfigEdits<T extends Record<string, any>>(
   bot: T,
   input: BotConfigEditInput,
 ): T {
+  if (bot.localIdentity === true && input.larkAppId !== undefined) {
+    const requestedAppId = trimmed(input.larkAppId);
+    if (requestedAppId !== bot.larkAppId) {
+      throw new Error('本地机器人 id 不可修改；请新建本地机器人。若需转飞书，请先显式移除 local 标记，再通过完整凭证校验。');
+    }
+  }
   const out: Record<string, any> = { ...bot };
 
   const appId = trimmed(input.larkAppId);
-  if (appId) out.larkAppId = appId;
+  if (appId) {
+    if (appId !== bot.larkAppId) {
+      // approvalDeferredScopes 是原飞书应用的权限审批记录，换绑新应用后不得继承。
+      delete out.approvalDeferredScopes;
+    }
+    out.larkAppId = appId;
+  }
 
   const name = normalizeBotProcessName(input.name);
   if (input.name !== undefined) {
@@ -654,13 +690,19 @@ export function applyBotConfigEdits<T extends Record<string, any>>(
     else delete out.model;
   }
 
+  if (input.welcomeMessage !== undefined) {
+    const v = input.welcomeMessage.trim();
+    if (!v || v === '-') delete out.welcomeMessage;
+    else out.welcomeMessage = v;
+  }
+
   if (input.backendType !== undefined) {
     const backendType = input.backendType.trim();
     if (backendType === '-') {
       delete out.backendType;
     } else if (backendType) {
-      if (backendType !== 'pty' && backendType !== 'tmux' && backendType !== 'herdr' && backendType !== 'zellij' && backendType !== 'zmx' && backendType !== 'riff' && backendType !== 'mojo' && backendType !== 'remote-runner') {
-        throw new Error(`backendType must be "pty", "tmux", "herdr", "zellij", "zmx", "riff", "mojo", or "remote-runner": ${backendType}`);
+      if (backendType !== 'pty' && backendType !== 'tmux' && backendType !== 'herdr' && backendType !== 'zellij' && backendType !== 'zmx' && backendType !== 'hc' && backendType !== 'riff' && backendType !== 'mojo' && backendType !== 'remote-runner') {
+        throw new Error(`backendType must be "pty", "tmux", "herdr", "zellij", "zmx", "hc", "riff", "mojo", or "remote-runner": ${backendType}`);
       }
       out.backendType = backendType;
     }
@@ -696,6 +738,10 @@ export function applyBotConfigEdits<T extends Record<string, any>>(
 
   // 平台团队展示默认 ON → 只把显式 false 落盘。
   applyOptionalBoolean(out, 'showInTeam', input.showInTeam, true);
+  // 开放平台卡审批自动避开默认 ON → 只把显式 false 落盘。
+  applyOptionalBoolean(out, 'autoAvoidApproval', input.autoAvoidApproval, true);
+  // 折叠后台等待进展默认 OFF → 只把显式 true 落盘。
+  applyOptionalBoolean(out, 'foldBackgroundUpdates', input.foldBackgroundUpdates, false);
 
   if (input.lang !== undefined) {
     if (input.lang === null || input.lang.trim() === '-') {

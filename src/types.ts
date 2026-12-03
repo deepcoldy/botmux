@@ -1,3 +1,4 @@
+import type { TurnSpeaker } from './core/turn-speakers.js';
 import type { BackendType, HerdrBackendConfig, PersistentBackendTarget } from './adapters/backend/types.js';
 import type { BotSkillPolicy } from './core/skills/types.js';
 // The IPC carries the USER-facing MojoConfig. EffectiveMojoConfig exists only
@@ -11,7 +12,7 @@ import type {
   RemoteRunnerBackendState,
   RemoteRunnerUsageReport,
 } from './adapters/backend/remote-runner-protocol.js';
-import type { CliUsageLimitState } from './utils/cli-usage-limit.js';
+import type { AntigravityTranscriptWriteBoundary, CliUsageLimitState } from './utils/cli-usage-limit.js';
 import type { VcMeetingActivityType } from './vc-agent/types.js';
 import type { CodexServiceTier, CodexServiceTierPreference, CodexServiceTierSnapshot } from './services/codex-service-tier.js';
 import type { CliId } from './adapters/cli/types.js';
@@ -71,6 +72,11 @@ export interface SessionTokenUsageSnapshot {
 export interface TrustedCaller {
   requestUserOpenId?: string;
   requestUserUnionId?: string;
+  /** Host-verified enterprise email for the exact human sender that opened this
+   * turn. Never inferred from message text, session ownership, a bot owner, or
+   * an unverified cache. Credential consumers must still require
+   * `senderType === 'user'`. */
+  verifiedEmail?: string;
   requestLarkAppId?: string;
   /** Where this identity came from. Absent = the ordinary IM path (the sender of
    *  the inbound message that opened this turn). `'schedule_creator'` = a
@@ -116,6 +122,16 @@ export interface TrustedCaller {
     unionId: string;
     email: string;
     source: 'bot_config';
+  };
+  /** Human principal of the exact source turn for a followed cross-chat bot
+   * reply. The immediate caller remains the bot above; credential consumers
+   * must opt in to this bounded continuation instead of rewriting senderType. */
+  taskContinuation?: {
+    appId: string;
+    openId: string;
+    unionId?: string;
+    sourceSessionId: string;
+    sourceTurnId: string;
   };
 }
 
@@ -228,10 +244,9 @@ export interface VcMeetingConsumerConfig {
 /** Runtime status the worker derives from screen content. */
 export type ScreenStatus = 'working' | 'idle' | 'analyzing' | 'limited' | 'stalled';
 /** Status shown on a streaming card — adds the pre-spawn 'starting' phase. */
-// 'interrupted' 是纯卡片侧 transient 状态：仅 card-handler 在「停止当前轮」按钮
-// 点击后重渲染卡片时传入（橙色 header + 已中断文案）。worker 的 screen_update IPC
-// 仍只发 ScreenStatus（不含 'interrupted'），所以 worker-pool 的 patch 永远不会传此值，
-// ~2s 后下一次 screen_update 自然把卡片覆盖回真实状态。
+// 'interrupted' 是纯卡片侧 transient 状态：card-handler 在「停止当前轮」按钮点击后传入，
+// worker-pool 仅在晚到的 starting 发布需要恢复已接受的 cancelled terminal 时传入。
+// worker 的 screen_update IPC 仍只发 ScreenStatus（不含 'interrupted'），普通状态帧会按真实状态重绘。
 export type StreamStatus = ScreenStatus | 'starting' | 'interrupted';
 
 /** One human/bot who took part in a turn's window — the union of every folded
@@ -276,6 +291,12 @@ export interface ReplyTargetEntry {
    *  `botmux send` treats an incomplete window as ambiguous → forces an explicit
    *  --mention decision rather than risk auto-@-ing the wrong single counterpart. */
   participantsIncomplete?: boolean;
+  /** When this turn arrived from a cross-chat followed thread in another group. */
+  crossChatOrigin?: {
+    sourceChatId: string;
+    followedChatId: string;
+    followedRootMessageId: string;
+  };
 }
 
 /** Record of the most recent failed/interrupted turn, persisted so `/retry`
@@ -283,10 +304,19 @@ export interface ReplyTargetEntry {
  *  (failed/ambiguous only); not cleared by new turn injection — only replaced
  *  by a newer failed turn. */
 export interface FailedTurnRecord {
+  /** Host-frozen credential domain and launch revision; never supplied by a recovery client. */
+  authentication?: { domain: string; revision: number };
   turnId: string;
   userPrompt: string;
   cliInput: string;
+  /** Provenance of the slim follow-up, retained so a cold retry can restore
+   *  its once-per-process declarations. Absent on openings/legacy records. */
+  isFollowUp?: true;
+  /** Per-turn hook envelope stripped from `cliInput` in hook mode, retained for lossless replay. */
+  hookEnvelope?: string;
   codexAppInput?: CodexAppTurnInput;
+  /** Daemon-retained attachments paired with the exact CLI input, for replay and quota handoff. */
+  attachments?: LarkAttachment[];
   failedAt: string;        // ISO
   errorCode?: string;
   status: 'failed' | 'ambiguous';
@@ -294,18 +324,68 @@ export interface FailedTurnRecord {
   lastRetryAt?: string;    // ISO
   /** Daemon-frozen principal, never supplied by a recovery client. */
   trustedCaller?: TrustedCaller;
+  /** A followed-chat failure never authenticates the external sender for
+   * recovery, even after both per-turn indexes have been pruned. */
+  crossChatOrigin?: {
+    sourceChatId: string;
+    followedChatId: string;
+    followedRootMessageId: string;
+  };
   originalTurnId?: string;
   silent?: boolean;
   /** Provisional native quota observation, not a failed terminal. Unclaimed
    * snapshots expire when the CLI leaves limited or completes this turn. */
   limitedSnapshot?: true;
+  /** The worker saw this turn end on API errors alone (turn_terminal
+   *  `directFailure`): the next input may cut it out and re-send its input. */
+  directFailure?: true;
+  traexPromptCheckpoint?: import("./services/traex-prompt-checkpoint.js").TraexPromptCheckpoint;
+  /** Current-turn transcript boundary backing an Antigravity limited snapshot's
+   *  directFailure proof. Missing legacy boundaries fail closed for auto-replay. */
+  antigravityWriteBoundary?: AntigravityTranscriptWriteBoundary;
+  /** The terminal's `retryable`, kept for the rewind decision. */
+  retryable?: boolean;
+  /** Frozen at the failure: this turn's answer was meant for the chat (not an
+   *  HTTP wait/async result, a suppressed or silent run, a document comment).
+   *  Only such a failed input may be folded into another chat turn. */
+  answersInChat?: true;
+  /** True when the failure settled an orphaned/recovered provider-owned remote turn. */
+  recoveredRemoteTurn?: true;
   recovery?: {
+    /** Metadata-only result archive, owned by the host recovery primitive. */
+    resultId?: string;
     requestId: string;
     mode: 'retry' | 'fresh';
     turnId: string;
     sessionId: string;
     state: 'attempting' | 'accepted' | 'cancelled' | 'dispatch_unknown';
   };
+}
+
+/** Daemon → worker, on a `message`: the transcript's last turn is a turn that
+ *  failed without any output (see services/failed-turn-rewind.ts). Cut it out
+ *  first — the way /rewind does — and write {@link content} instead of the
+ *  message's own content, so failures do not pile up as turns. When the worker
+ *  cannot cut it (busy, the transcript shows something else, a restart is
+ *  running…) the message goes in unchanged, exactly as without a directive. */
+export interface FailedTurnRewindDirective {
+  failedTurnId: string;
+  /** The failed turn's exact input: the transcript's last turn must be it. */
+  failedInput: string;
+  /** `resend`: the failed input again (retry button / automatic continuation).
+   *  `merge`: the failed input followed by this message's input. */
+  mode: 'resend' | 'merge' | 'edit';
+  requireRewind?: true;
+  traexPromptCheckpoint?: import('./services/traex-prompt-checkpoint.js').TraexPromptCheckpoint;
+  /** What the CLI gets once the turn is cut. */
+  content: string;
+  /** The final content already carries every hook envelope inline. The worker
+   * must retire (not rekey) this turn's sidecar only after the rewritten input
+   * is accepted; a failed respawn keeps the original sidecar for rollback. */
+  inlineEnvelope?: true;
+  /** Envelope expected to remain in this turn's sidecar for a resend. Kept so
+   * the worker can inline it after a rekey failure or restore it on rollback. */
+  hookEnvelope?: string;
 }
 
 /** Stable human/bot identity used only for principal-lane routing.  The
@@ -385,16 +465,17 @@ export interface PrincipalLaneBinding {
 }
 
 /**
- * One exact human turn admitted behind an already-running turn in the same
- * principal lane.  The final CLI payload is persisted so daemon-side FIFO does
- * not depend on re-parsing a Lark event after the transport has acknowledged
- * it.  `attempting` is a commit-unknown fence: a restart must never replay a
- * turn that may already have crossed the worker IPC boundary.
+ * One exact turn admitted behind an already-running turn in the same principal
+ * lane. The final CLI payload is persisted so daemon-side FIFO does not depend
+ * on re-parsing a Lark event after the transport has acknowledged it.
+ * `attempting` is a commit-unknown fence: a restart must never replay a turn
+ * that may already have crossed the worker IPC boundary. A legacy cross-chat
+ * callerless turn keeps `caller` absent; no owner/session identity is invented.
  */
 export interface PrincipalLaneQueuedTurn {
   version: 1;
   turnId: string;
-  caller: TrustedCaller;
+  caller?: TrustedCaller;
   userPrompt: string;
   title: string;
   cliInput: CliTurnPayload;
@@ -412,7 +493,7 @@ export interface PrincipalLaneDispatchUnknownNotice {
   version: 1;
   id: string;
   turnId: string;
-  caller: TrustedCaller;
+  caller?: TrustedCaller;
   detectedAt: string;
   noticePending: true;
 }
@@ -538,11 +619,31 @@ export interface WorkflowNodeSessionMarker {
 }
 
 export interface Session {
+  /** Host-sticky strict launch fence; a policy edit never reopens credential exports. */
+  bytecloudBrokerStrict?: true;
+  /** Persisted only before the first, credential-free managed generation. */
+  bytecloudBrokerColdStart?: true;
+  /** Last settled fixed context for one TraeX native thread. */
+  traexNativeContextReceipt?: import('./core/traex-native-context.js').TraexNativeContextReceipt;
+  nativeGoalStatusCard?: import('./core/goal-status-card.js').GoalStatusCardRecord;
+  nativeGoalCardOrigin?: import('./core/goal-status-card.js').GoalStatusCardOrigin;
+  sessionLifecycle?: import('./services/session-contract.js').SessionLifecycle;
+  sessionContractRevision?: number;
+  sessionRuntimeContract?: import('./services/session-contract-store.js').SessionContractSnapshot;
+  /** 已在来源话题直投的项目结果；下次输入携带引用，不额外启动模型。 */
+  reportReplyReferences?: import('./core/report-source-reply.js').ReportReplyReference[];
+  /** 最近一次真人输入/停止，用于使旧委托的自动直投失效。 */
+  reportReplyInputId?: string;
   /** Model-specific topic preference; does not modify the bot or native CLI defaults. */
   topicReasoningEffort?: { model: string; effort: import('./services/codex-reasoning-effort.js').CodexReasoningEffort };
   sessionId: string;
+  /** Rotated on every successful close and retained on resume. Cross-chat
+   * follow bindings from an older lifecycle must never become active again. */
+  followThreadEpoch?: string;
   /** Frozen opt-in at birth; ordinary sessions never inherit listener cleanup. */
   messageListenerAutoClose?: boolean;
+  /** Frozen origin of an isolated silent listener task; never a human reply route. */
+  messageListenerRun?: import('./core/message-listener-silence.js').SilentMessageListenerRun;
   /** Internal target-side owner for an idempotent dispatch-launch session. */
   dispatchLaunchId?: string;
   /** Immutable model/effort selected by the public topic dispatch seam. */
@@ -595,6 +696,11 @@ export interface Session {
     boundChatId?: string;
     boundRootMessageId?: string;
     boundScope?: 'thread' | 'chat';
+    /** A Dashboard workflow draft's clarify session: its failed turns carry
+     *  the provider's error text and the screen's tail to the draft's failure
+     *  panel (the only reader), until it is bound into its topic. Every other
+     *  session's terminal stays as it was — no screen capture, no extra fields. */
+    failureDiagnostics?: true;
   };
   /** A silent `executionPosition='new-topic'` schedule starts without a Lark
    *  root message. `routingAnchor` is the durable daemon-internal identity for
@@ -612,6 +718,22 @@ export interface Session {
      *  rewritten if the prompt never reached the CLI. */
     runId?: string;
   };
+  /** Host-written execution-ledger link; silent policy is frozen at admission. */
+  scheduledRun?: {
+    taskId: string;
+    runId: string;
+    turnId: string;
+    requesterSubjectId?: string;
+    silent?: boolean;
+    /** Missing on pre-trigger-ledger rows; dispatch backfills it from the host execution log. */
+    trigger?: 'scheduler' | 'dashboard' | 'message';
+    /** Host proof that this is an ordinary-recovery continuation, not another automatic tick. */
+    recoveryOfTurnId?: string;
+  };
+  /** Overlapping runs plus every still-outstanding input binding. Settled history is capped separately. */
+  scheduledRuns?: Record<string, NonNullable<Session['scheduledRun']>>;
+  /** Turn ids whose exact run binding must survive the settled-history cap until terminal/rejection. */
+  scheduledRunOutstanding?: Record<string, true>;
   /** Dedicated VC meeting consumer session identity. These sessions share the
    *  listener chat as their output route, but MUST NOT share the ordinary
    *  chat-scope routing slot (or another meeting/member's CLI context). */
@@ -628,6 +750,8 @@ export interface Session {
   nativeSessionTitleUserDefined?: boolean;
   /** 首轮只有机器人 mention 时，等待第一条有效正文生成原生标题。 */
   nativeSessionTitleAwaitingContent?: boolean;
+  /** Fingerprint of the join bootstrap, retained across configuration changes. */
+  automaticTitleBootstrap?: { digest: string; length: number };
   /** Last explicit title update. Undefined means the title is the legacy initial fallback. */
   titleUpdatedAt?: string;
   /** Informational origin label for UI/debugging, not a trusted audit identity. */
@@ -711,6 +835,9 @@ export interface Session {
    * durable delivery state (retried until Feishu accepts it, never re-sent once
    * delivered) plus the material for the card's retry button. Bounded. */
   ordinaryRecoveryNotices?: import('./services/ordinary-recovery-notice.js').OrdinaryRecoveryNoticeRecord[];
+  /** Failure cards / worker notices whose send hit a Feishu transport failure,
+   * retried until delivered (bounded, pending ones only). */
+  turnNotices?: import('./services/ordinary-recovery-notice.js').TurnNoticeRecord[];
   /**
    * Bounded, crash-recoverable proof that a durable-primary Inbox message
    * crossed the Remote Runner provider submission boundary. The turn id is the
@@ -724,6 +851,10 @@ export interface Session {
     committedAt: string;
     dispatchAttempt?: number;
   }>;
+  /** Exact closed lifecycle displaced by a primary-mode /repo switch. Persisted
+   * before worker startup so a delayed or restored first checkpoint cannot
+   * claim a different successor's closed lane. Absent means no takeover proof. */
+  durablePrimaryPredecessor?: { sessionId: string; contractRevision: number };
   /** Confirmed settings for an exact durable Inbox task that may retry before
    * provider submission. Never itself authorizes a business-turn replay. */
   codexEffortTaskConfirmations?: import('./services/codex-effort-task-state.js').EffortTaskConfirmation[];
@@ -733,6 +864,8 @@ export interface Session {
   /** Dashboard 看板视图的手动放置：列 id（backlog/todo/in_progress/in_review/done）。
    *  未设置时前端按运行状态推导默认列；一旦用户拖拽过就以此为准。 */
   kanbanColumn?: string;
+  /** 手动放置列的时刻（epoch ms）。之后任务状态一变，手动列就失效、按推导归列。 */
+  kanbanColumnAt?: number;
   /** 看板列内手动排序位置（拖拽时取相邻卡片中点，允许小数）。 */
   kanbanPosition?: number;
   /** Dashboard 会话锁定：锁定后自动清理空闲会话时跳过；手动关闭仍允许。 */
@@ -765,6 +898,11 @@ export interface Session {
   /** Exact final worker input retained for retry. This may include a triggering
    * group reply in addition to the original dashboard backlog prompt. */
   queuedActivationInput?: CliTurnPayload;
+  /** Literal raw opening retained while its activation has no submission ACK.
+   * Unlike pendingRawInput, this survives daemon restart and immediate raw starts
+   * that never had a pendingRepoSetup. Cleared with the activation journal. */
+  queuedActivationRawInput?: string;
+  queuedActivationRawTurnId?: string;
   queuedActivationTurnId?: string;
   queuedActivationDispatchAttempt?: number;
   /** Frozen resume mode for the exact journal head. Backlog activations are
@@ -773,6 +911,9 @@ export interface Session {
   /** Durable FIFO of exact turns accepted while an activation/setup gate owns
    * the route. Entries are removed only when promoted into the tokened journal. */
   queuedActivationTail?: QueuedActivationTailEntry[];
+  /** Exact scheduled turns cancelled before submission. Durable tombstones keep
+   * later promotion/restart from executing them after an operator pause/delete. */
+  cancelledActivationTurnIds?: string[];
   /** Monotonic per-session reservation cursor. Reserved synchronously before
    * async prompt materialization so completion order cannot reorder arrivals. */
   queuedActivationTailNextOrder?: number;
@@ -808,7 +949,25 @@ export interface Session {
    *  topic where a person most recently spoke without being dragged along by
    *  a bot's own output. */
   lastHumanMessageAt?: string;
+  /** 最近一轮的结果（已交付 / 中断 / 无最终输出），由 daemon 在轮次终态处写入。
+   *  只供会话任务状态推导使用（core/session-task-status.ts）。 */
+  lastTurn?: import('./core/session-task-status.js').SessionLastTurn;
   closedAt?: string;
+  /** Set when a HUMAN closed this session explicitly (`/close`, the card's close
+   *  button). Such a session is not resumed automatically when the topic gets a
+   *  new message (core/topic-session-continuity.ts); cleared on reactivation. */
+  userClosedAt?: string;
+  /** How this session relates to an earlier closed session of the same bot in
+   *  the same topic (core/topic-session-continuity.ts). Absent for a first
+   *  session. Shown in `botmux observe` so a lead can tell a continued
+   *  conversation from one that started over. */
+  continuity?: {
+    mode: 'resumed' | 'fresh-after-close' | 'fresh-requested';
+    previousSessionId?: string;
+    /** Why the previous session was not continued (fresh-* only). */
+    reason?: string;
+    at: string;
+  };
   /** Owning-daemon automatic scratch cleanup, tied to this exact close. It
    * preserves existing registered jobs, never permission to admit a new turn. */
   backgroundExecutionCleanupClosedAt?: string;
@@ -855,6 +1014,18 @@ export interface Session {
   remoteBackendState?: RemoteRunnerBackendState;
   /** Latest generation-fenced usage confirmed by a Remote Runner provider. */
   remoteRunnerUsage?: RemoteRunnerUsageReport;
+  /** Latest structured plan/TODO snapshot reported by a Remote Runner turn,
+   * persisted so replica handoff restores open checklist items immediately. */
+  openTodos?: import('./adapters/backend/remote-runner-protocol.js').RemoteRunnerTurnTodos;
+  /** Recent active turn owners persisted for cross-replica handoff recovery so
+   * a successor knows who owns an in-flight turn for active-turn steering. */
+  activeTurnOwners?: Array<{
+    turnId: string;
+    caller: TrustedCaller;
+    controller?: TrustedCaller;
+    userPrompt?: string;
+    recordedAtMs: number;
+  }>;
   /**
    * Crash journal for an explicit Mojo remote close.
    *
@@ -917,6 +1088,21 @@ export interface Session {
   /** Daemon-selected, app-scoped session owner. Frozen for the worker lifetime;
    *  not the current-turn sender. Absent for ownerless/foreign-bot sessions. */
   ownerOpenId?: string;       // receives owner-only replies/mentions
+  /** Host-certified bot/automation creation evidence. Missing ownerOpenId alone
+   *  never proves this; legacy or ambiguous sessions stay fail-closed. */
+  botOrigin?: true;
+  /** Host-persisted physical association version. Only explicit route/import
+   * commits advance this, never a worker restart or ordinary new turn. */
+  projectRouteRevision?: number;
+  projectImportSource?: 'relay' | 'bind' | 'adopt' | 'resume_import' | 'fork';
+  /** Write-ahead recovery marker for an explicitly enabled project import.
+   * Cleared only after durable outbox enqueue or a definite disabled policy. */
+  projectImportPending?: boolean;
+  /** 个人助理模式（bot `assistantMode`）下这个会话归属的人：决定 cwd / CLI 数据目录 /
+   *  沙盒子树 / `botmux quoted|history|list` 的可见范围。daemon 在建会话时按
+   *  resolveAssistantOwnerOpenId 定死，worker 生命周期内不变；非助理模式恒 undefined。
+   *  与 ownerOpenId 分开：后者是「谁收 owner-only 回复」，群里可能被 @ 自动建会话时清空。 */
+  assistantOwnerOpenId?: string;
   /** Best-effort human-readable chat name. Group sessions use the Lark group
    *  name when available; p2p sessions fall back to the initiating user name. */
   chatDisplayName?: string;
@@ -1058,27 +1244,65 @@ export interface Session {
   streamExpanded?: boolean;
   /** Card body display mode — 'hidden' | 'screenshot'. */
   displayMode?: DisplayMode;
+  /** Whether the streaming card's terminal-key grid is expanded (persisted). */
+  streamKeysPanelOpen?: boolean;
   /** Latest uploaded screenshot image_key, persisted so card can re-render after restart. */
   currentImageKey?: string;
   currentTurnTitle?: string;
   usageLimit?: CliUsageLimitState;
+  /** 最近的原生限额拒绝及首次截止时间，用于恢复时识别旧终端残留的提示 */
+  antigravityQuotaHistory?: readonly CliUsageLimitState[];
+  /** Single-source Antigravity recovery cursor (`lastConfirmed` + `recoveredEpisodeKey`),
+   *  persisted so reader-gap retention and tombstones survive restarts deterministically. */
+  antigravityQuotaCursor?: import('./services/antigravity-quota-state.js').AntigravityQuotaRecoveryCursor;
+  /** Native Antigravity episode keys already settled by account rotation (bounded FIFO, max 32). */
+  consumedAntigravityQuotaKeys?: readonly string[];
   /** Model fallback in effect. Persisted alongside usageLimit because the
    *  worker's baseline cursors to EOF after a restart — the switch record is
    *  already history by then and would never be drained again. */
   modelFallback?: ModelFallbackState;
   lastUserPrompt?: string;
   lastCliInput?: string;
+  /** Whether lastCliInput was built as a slim follow-up and therefore needs
+   *  its declarations restored at a cold fork. */
+  lastCliInputIsFollowUp?: true;
+  /** Per-turn hook envelope stripped from lastCliInput in hook mode, retained for lossless retry/replay. */
+  lastHookEnvelope?: string;
   /** Exact dispatch turn that owns lastCliInput; absent inputs cannot be replayed automatically. */
   lastCliInputTurnId?: string;
   /** Structured companion for lastCliInput so retry_last_task can preserve a
    * clean Codex App turn. The legacy string remains authoritative fallback. */
   lastCodexAppInput?: CodexAppTurnInput;
+  /** Attachments paired with lastCliInputTurnId; retained for exact failure recovery and quota handoff. */
+  lastAttachments?: LarkAttachment[];
   /** 最近一个失败或被中断的 turn 的记录，供 /retry 命令重注入。
    *  在 onTurnTerminal 回调中记录（failed/ambiguous），不随新 turn 注入清除——
    *  只被更新的失败 turn 覆盖。 */
   lastFailedTurn?: FailedTurnRecord;
+  /** The latest failure card posted to the chat, and the turn it reports.
+   *  A turn that re-sends that failed input reuses the card when it fails
+   *  the same way (services/failed-turn-rewind.ts). */
+  lastFailureCard?: { turnId: string; messageId: string };
+  /** A failed input that was cut from the transcript and re-sent (alone or
+   *  ahead of a newer input) as `turnId`. While that turn keeps failing
+   *  without output, the chain's one card is updated in place with the count
+   *  instead of a new card per failure. */
+  failedTurnRewindChain?: {
+    turnId: string;
+    /** The failed turn the chain started from: a retry or continuation aimed
+     *  at it may re-send what the chain carries now. */
+    originTurnId: string;
+    /** Consecutive failures of this input before `turnId` (the first is 1). */
+    failures: number;
+    cardMessageId?: string;
+  };
   /** Exact automatic recovery turn and its original, daemon-authenticated principal. */
   failedTurnRecovery?: {
+    resultId?: string;
+    /** Canonical recovery turn shared by all provider continuations. */
+    recoveryLogicalTurnId?: string;
+    /** Zero-based provider continuation; absent means the initial recovery. */
+    recoveryAttempt?: number;
     originalTurnId: string;
     turnId: string;
     caller: TrustedCaller;
@@ -1108,6 +1332,15 @@ export interface Session {
    * to this external server.
    */
   existingAppServerEndpoint?: string;
+  /** Frozen at ordinary-topic creation; input stays in the activation journal. */
+  sharedThreadOpening?: {
+    endpoint: string;
+    cwd?: string;
+    title?: string;
+    projectRouteRevision?: number;
+    phase?: 'creating' | 'created';
+    threadId?: string;
+  };
   /** Provenance: the botmux sessionId this session was forked from (`/fork`).
    *  Purely informational — surfaced in UI/pickers so a fork is distinguishable
    *  from its parent. Does not affect routing or lifecycle. */
@@ -1146,10 +1379,18 @@ export interface Session {
   cliId?: import('./adapters/cli/types.js').CliId;
   /** Frozen at creation; absent on historical/adopted sessions means default. */
   promptInjection?: 'default' | 'none';
+  /** Migration-only fallback for a persistent pane launched before
+   * BOTMUX_REPLY_DELIVERY existed. The first post-upgrade fork resolves and
+   * persists this value once; later forks MUST NOT recompute it from live bot
+   * config. A CLI switch invalidates it. Fresh panes use their environment
+   * snapshot instead, so this is not the current launch-delivery source of truth. */
+  replyDeliveryLegacy?: { cliId: CliId; mode: 'send' | 'transcript' };
   /** Bot-owned /cli selection, authoritative when present. */
   cliLaunchSnapshot?: SessionCliLaunchSnapshotV1;
   /** Durable account-directory routing, independent of the live bot defaults. */
   cliInstanceBinding?: import('./services/codex-instance-pool.js').SessionCliInstanceBindingV1;
+  /** Host-managed Antigravity account alias active when this session's `agy` spawned. */
+  antigravityAccountId?: string;
   creationSource?: import('./services/codex-instance-pool.js').SessionCreationSource;
   /** Concrete CLI distribution frozen with cliId. New sessions carry this
    * structured snapshot while cliPathOverride remains shadow-written for
@@ -1179,13 +1420,23 @@ export interface Session {
    * live config applies, which is what keeps a config change effective.
    */
   model?: string;
+  /** Confirmed native Codex selection and the launch baseline used to detect it.
+   * Separate from model so inherited defaults and one-shot choices stay live. */
+  codexModelSelection?: import('./services/codex-model-selection.js').CodexModelSelection;
+  /** Explicit user choice; never populated from inherited bot defaults (#773). */
+  modelPin?: import('./core/model-pin.js').ModelPin;
   /** Retained Auto-model selection for the exact native conversation. */
   traexAutoModelRuntime?: import('./services/traex-auto-model.js').TraexAutoModelRuntimeState;
+  /** Step of the bot's quota fallback chain this session moved to. Its model
+   * outranks every other launch-model source while its CLI is the session's. */
+  quotaFallback?: import('./services/quota-fallback-chain.js').QuotaFallbackSessionState;
   /** Group defaults at topic creation; absent on legacy sessions. */
   groupDefaultModels?: import('./core/group-default-models.js').GroupDefaultModels;
   /** Optional reasoning effort frozen at creation (per-turn API override).
    *  Meaningful for codex/codex-app/traex/grok; injected by adapters at spawn. */
   reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
+  /** Last explicit preference edit, only recorded while terminal writeback is enabled. */
+  terminalEffortPreferenceEdit?: { atMs: number; source: 'explicit' | 'terminal'; requestedAtMs?: number; enableEpoch?: number; nativeSessionId?: string; nativeModel?: string; nativeEffort?: string; nativeSnapshotHash?: string };
   /** Codex service tier frozen at session creation; legacy missing means inherit. */
   serviceTier?: CodexServiceTierPreference;
   /** Per-session opt-in idle auto-compaction (core/idle-auto-compact.ts).
@@ -1193,6 +1444,10 @@ export interface Session {
    *  are the persisted idle-stretch bookkeeping that lets the timer survive a
    *  daemon restart; only written while the feature is on. */
   idleAutoCompact?: import('./core/idle-auto-compact.js').IdleAutoCompactSetting;
+  /** Per-session opt-in 缓存过期自动压缩 (Kimi Code only): when Kimi's "cache
+   *  expired" menu parks a turn, press "Compact and continue" instead of
+   *  raising the stuck card. Absent = off. See core/kimi-cache-expiry.ts. */
+  kimiCacheExpiryAutoCompact?: { enabled: boolean };
   /** Optional TraeX backend variant frozen when this session first launches.
    * Missing preserves the historical inherit-from-TraeX-global behavior. */
   modelBackendVariant?: 'standard' | 'max';
@@ -1313,7 +1568,18 @@ export interface Session {
   sandboxReadonlyPaths?: string[];
   /** Network access decision recorded alongside `sandbox` at session creation. */
   sandboxNetwork?: boolean;
+  /** `sandboxWithholdBotSecret` recorded alongside `sandbox` at session creation. */
+  sandboxWithholdBotSecret?: boolean;
+  protectedResults?: boolean;
   sandboxNetworkPolicy?: import('./core/sandbox-network-policy.js').SandboxNetworkPolicy;
+  /**
+   * Protected plugin HTTP egress decision frozen for this session before its
+   * first worker starts. `undefined` is a legacy row that has not reached a
+   * post-upgrade fork boundary; `null` records that no protected egress policy
+   * applied at creation; an object is the complete DNS-frozen worker policy.
+   * Restores consume this snapshot instead of current plugin configuration.
+   */
+  protectedHttpEgressPolicy?: import('./core/protected-http-egress.js').ProtectedHttpEgressWorkerPolicy | null;
   /**
    * Set when the auto-worktree gate let this session DEGRADE to the real
    * default dir (worktree creation failed and the gate judged that no local
@@ -1368,6 +1634,9 @@ export interface CrossPrincipalInterruptionMessage {
   inThread?: boolean;
   attachments?: LarkAttachment[];
   mentions?: LarkMention[];
+  /** Opening post directly addressed this bot in its inline at nodes.
+   *  Kept separate from mentions so independent-child prompt rendering is unchanged. */
+  inlineMention?: true;
 }
 
 export interface CrossPrincipalInterruption {
@@ -1465,6 +1734,8 @@ export interface XpiSharedCwdQueuedTurn {
   cliInput: CliTurnPayload;
   createdAt: string;
   resume: boolean;
+  /** Explicit-@ receipt evidence retained while this turn waits for the shared cwd. */
+  explicitMention?: boolean;
   /** `attempting` is the durable commit-unknown barrier written before worker
    * IPC/fork. Omitted legacy values are interpreted as `queued`. */
   dispatchState?: 'queued' | 'attempting';
@@ -1553,6 +1824,7 @@ export interface ChatContext {
 }
 
 export interface SubstituteTriggerIdentity {
+  appId?: string;
   name?: string;
   openId?: string;
   userId?: string;
@@ -1589,6 +1861,9 @@ export interface LarkMessage {
    *  undefined for events that don't carry it (older formats, API-fetched
    *  messages). */
   senderUnionId?: string;
+  /** Bot sender's Feishu-stamped app_id. Platform external-roster authorization
+   *  pairs this with senderUnionId; human/card/dashboard messages leave it absent. */
+  senderAppId?: string;
   senderType: string;
   /** Server-provided sender display name (works for user AND bot senders).
    *  Only populated on API-fetched messages read with `with_sender_name=true`
@@ -1679,14 +1954,183 @@ export interface ScheduleUntilDone {
  *  streak). `expired`: an until-done task reached its deadline. */
 export type ScheduleNotifyEvent = 'failing' | 'expired';
 
+/** Per-target progress of a deferred run.
+ *
+ *  `waiting` has not been handed to any session yet and is safe to dispatch.
+ *  `dispatching` was persisted immediately before the IPC send; a crash in this
+ *  state becomes `ambiguous` on restart because we cannot prove whether the
+ *  worker accepted the turn.
+ *  `dispatched` means the target's turn input was accepted by a worker/CLI
+ *  session (accepted ≠ finished — this only prevents re-dispatch).
+ *  `ambiguous` must never be replayed automatically: doing so could execute the
+ *  same input twice. */
+export type ScheduleDeferredTargetState =
+  | 'waiting'
+  | 'dispatching'
+  | 'dispatched'
+  | 'ambiguous'
+  /** A worker owns this target's exact turn and is still waiting in its start
+   *  gate (input accepted by the queue, not yet submitted to the CLI). The run
+   *  must not settle success and a retry must NOT re-dispatch this target. */
+  | 'held';
+
+/** A scheduled run parked behind a managed-runtime handoff. */
+/** Execution-relevant task fields frozen when a run is first admitted.
+ *
+ *  A deferred retry must re-enter the SAME logical run: the prompt a person
+ *  accepted, the identity it runs as, and the routing it was created for are
+ *  not re-read from the live task row. Otherwise an edit made while one target
+ *  is still waiting would silently change what the remaining targets receive,
+ *  and a pause/revoke would either resurrect or half-deliver the run. Only
+ *  execution inputs live here — never mutable run state (lastStatus, nextRunAt,
+ *  runStats, repeat, deferredRun itself). */
+export interface ScheduledTaskDeferredContext {
+  prompt: string;
+  workingDir: string;
+  chatId: string;
+  chatIds?: string[];
+  rootMessageId?: string;
+  chatType?: ScheduledTask['chatType'];
+  scope?: ScheduledTask['scope'];
+  executionPosition?: ScheduledTask['executionPosition'];
+  topicTitle?: string;
+  larkAppId?: string;
+  creatorChatId?: string;
+  creatorRootMessageId?: string;
+  creatorLarkAppId?: string;
+  ownerOpenId?: string;
+  ownerUnionId?: string;
+  runAsClaim?: ScheduledTask['runAsClaim'];
+  model?: string;
+  reasoningEffort?: ScheduledTask['reasoningEffort'];
+  silent?: boolean;
+  deliver?: ScheduledTask['deliver'];
+  followActive?: boolean;
+}
+
+export interface ScheduledTaskDeferredRun {
+  /** Stable logical run identity reused by every retry until it settles. */
+  runId: string;
+  /** When the run first deferred (ISO). Never updated by later retries. */
+  since: string;
+  reason: 'traex_runtime';
+  /** Human-readable blocker summary for the dashboard / owner notice. */
+  detail?: string;
+  /** Effective extra prompt from the Bash precondition, preserved so a retry
+   *  runs the exact same prompt instead of silently dropping it. */
+  additionalPrompt?: string;
+  /** Precondition observation that admitted the original attempt, preserved so
+   *  the eventual run log reports what actually happened. */
+  precondition?: 'none' | 'disabled' | 'passed';
+  /** Earliest time the next retry may claim this parked run. */
+  retryAt?: string;
+  targets: Record<string, ScheduleDeferredTargetState>;
+  /** Targets whose exact turn is already owned by a worker that is waiting in
+   *  its start gate. Unlike `waiting`, these must not be re-dispatched; they
+   *  settle only after the worker reports the turn accepted. */
+  heldTargets?: Record<string, string>;
+  /** Exact turns the worker has proven accepted (queued/native submission).
+   *  A run settles only when every target is both `dispatched` and accepted;
+   *  fork return alone is never a success fact. */
+  acceptedTargets?: Record<string, string>;
+  /** Stable per-target scheduled turn ids. Persisted before dispatch so a
+   *  retry (or a daemon restart) cannot mint a second turn for the same
+   *  target; the worker's turn-id dedupe then rejects a duplicate input. */
+  targetTurnIds?: Record<string, string>;
+  /** Frozen execution inputs captured when this run was first admitted. A
+   *  retry overlays these onto the live task row so human edits after the
+   *  first partial dispatch cannot change what still-waiting targets receive. */
+  context?: ScheduledTaskDeferredContext;
+}
+
+/** Bot-level opt-in for human gates of authenticated chat or scheduled Saved Workflows. */
+export interface WorkflowHumanGatePolicy {
+  /** Absent/false preserves interactive approval. Does not authorize tool credentials. */
+  workflowAutoApproveHumanGates?: boolean;
+}
+
+/** Bot-level opt-in for auto-approving Claude Code terminal PermissionRequest prompts. */
+export interface PermissionRequestApprovalPolicy {
+  /** Absent/false preserves Lark confirmation cards. Only takes effect in bypassPermissions mode. */
+  autoApprovePermissionRequests?: boolean;
+}
+
+/** `schedule update --on-message-from`: fire the task when one of the listed
+ *  bots @-mentions this bot in `chatId`, instead of opening an ordinary turn
+ *  for that bot message. The fire runs as the task's run-as identity (its
+ *  creator or claimant, see `trustedCallerForScheduledTask`), never as the
+ *  sending bot; a task without that identity cannot carry a trigger. See
+ *  core/schedule-message-trigger.ts. */
+export interface ScheduleMessageTrigger {
+  /** Group whose messages are watched; always one of the task's own chats. */
+  chatId: string;
+  /** Bot sender ids as Lark stamps them on the inbound event: open_id (`ou_`,
+   *  as seen by this bot's app), union_id (`on_`) or app_id (`cli_`). */
+  senderIds: string[];
+  /** Fires admitted per trailing hour; absent = the module default. */
+  maxPerHour?: number;
+  /** Fires admitted per trailing 24 hours; absent = only the hourly limit. */
+  maxPerDay?: number;
+  /** Message text must contain at least one of these (case-insensitive
+   *  substring); absent = any text. Non-matching messages keep their ordinary
+   *  route. */
+  includeKeywords?: string[];
+  /** Message text containing any of these never fires the task. */
+  excludeKeywords?: string[];
+}
+
+/** An attachment of the triggering message, as the run receives it. */
+export interface ScheduleMessageTriggerAttachment {
+  type: 'image' | 'file' | 'video';
+  key: string;
+  name: string;
+}
+
+/** Daemon-written bookkeeping for `messageTrigger`. Not part of the task
+ *  definition: it never enters the canonical input hash or the background
+ *  authority key, and clearing the trigger clears it. */
+export interface ScheduleMessageTriggerState {
+  /** Fires admitted within the trailing day, oldest first. Doubles as the
+   *  per-message dedupe set (a replayed event cannot fire twice). */
+  fires?: Array<{ at: string; messageId: string }>;
+  /** One message that arrived while a run was in flight; the scheduler tick
+   *  fires it once that run's dispatch settles. */
+  pending?: {
+    messageId: string;
+    at: string;
+    senderId?: string;
+    /** Group the message arrived in (checked again when the slot drains). */
+    chatId?: string;
+    /** Bounded copy of the message (untrusted data) for the drained run. */
+    content?: string;
+    attachments?: ScheduleMessageTriggerAttachment[];
+  };
+}
+
 export interface ScheduledTask {
   id: string;
+  /** See ScheduleMessageTrigger. */
+  messageTrigger?: ScheduleMessageTrigger;
+  messageTriggerState?: ScheduleMessageTriggerState;
   /** Optional per-bot work-calendar name; filters automatic recurring dispatch only. */
   calendar?: string;
   calendarDayType?: import('./services/work-calendar.js').CalendarDayType;
   lastCalendarCheck?: import('./services/work-calendar.js').CalendarCheck;
   /** Durable CLI run-now request; consumed atomically when claiming a run. */
   manualRunRequested?: boolean;
+  /** Host-issued single-run exception to pause; never changes enabled. */
+  manualRunAuthorization?: { runId: string; turnIds: string[] };
+  /** Idempotence marker for a late delivery failure of lastRunId. */
+  deliveryFailureRunId?: string;
+  lastDeliveryErrorCode?: string;
+  deliveryFailureState?: {
+    runId: string;
+    targets: Record<string, string>;
+    counted: boolean;
+    previousStatus: ScheduledTask['lastStatus'];
+    previousError?: string;
+    previousConsecutiveFailures: number;
+  };
   /** Opaque pointer to a daemon-owned Bash precondition sidecar. The script is
    *  never stored in this sandbox-writable task row. Absence does not prove
    *  that no condition exists: runtime always checks the sidecar by task id. */
@@ -1751,6 +2195,14 @@ export interface ScheduledTask {
    *  which is what keeps identity-bound tools fail-closed instead of silently
    *  running as the bot. */
   ownerUnionId?: string;
+  /** `'talk'` = the creator could only talk to the bot (not an administrator)
+   *  when the task was created under the bot's `scheduleCreateByTalkers`
+   *  policy. Such a task is re-admitted through core/schedule-talker at every
+   *  fire (switch still on, creator still resolves, still may talk there, still
+   *  a member) and may only be managed by its creator or an administrator.
+   *  Absent = created by an administrator / the host terminal (historical
+   *  behavior). Decisions read it from the host authority record only. */
+  ownerAccess?: 'talk';
   /** A person who took over this task's run-as identity from the claim card
    *  (posted when trigger-user auth is on and the task has no usable identity).
    *  Written only by the daemon, from the Lark-verified card-callback operator,
@@ -1769,10 +2221,20 @@ export interface ScheduledTask {
   lastRunAt?: string;
   nextRunAt?: string;
   /** Durable state of the most recently claimed run. `running` is written
-   *  before asynchronous dispatch and settled only by the matching run id. */
-  lastStatus?: 'running' | 'ok' | 'error' | 'skipped';
+   *  before asynchronous dispatch and settled only by the matching run id.
+   *  `deferred` means the run could not start because an incompatible managed
+   *  runtime still occupies the shared cache; it is waiting, not finished. */
+  lastStatus?: 'running' | 'ok' | 'error' | 'skipped' | 'deferred';
   /** Scheduler-generated identity for the run represented by lastStatus. */
   lastRunId?: string;
+  /** Waiting state for a run held behind a managed-runtime handoff.
+   *
+   *  This is deliberately NOT a run-log outcome: it has no finishedAt and must
+   *  not consume a repeat/one-shot. It keeps the exact run identity (runId,
+   *  per-target turn ids, effective extra prompt) so a retry after the gate
+   *  opens re-enters the same logical run instead of minting a second turn.
+   *  Cleared by every terminal settlement (ok/error/skipped/calendar). */
+  deferredRun?: ScheduledTaskDeferredRun;
   lastError?: string;
   lastDeliveryError?: string;
   /** 管理员告警水印（#2334）：这串连续失败的管理员 DM 已在结算时记账（落盘
@@ -1830,14 +2292,16 @@ export interface ScheduledTask {
    *  session and then keep it. Creation surfaces say so out loud rather than
    *  letting the difference be discovered at fire time.
    *
-   *  Gated at fire time on the bot's CLI actually supporting the override
-   *  (isConfigurableReasoningCliId) — an unsupported pairing is dropped with a
-   *  warning, never a skipped run.
+   *  Gated at fire time by the per-task CLI policy (allowsTaskModelOverride),
+   *  independently of bot-level effort controls. An unsupported pairing is
+   *  dropped with a warning, never a skipped run.
    *
    *  It rides on the in-memory DaemonSession (spawnModelOverride), never on the
    *  session record, so a daemon restart drops it: a `topic` / `top-level` task
    *  whose session survives the restart re-forks on the bot's model. Persisting
-   *  it is not the fix — a stored session model outranks the bot's configured one
+   *  it is not the fix for inherited defaults. Explicit user modelPin has its
+   *  own visible/clearable lifecycle and never comes from this task default.
+   *  The old stored session model outranks the bot's configured one
    *  forever, which is the bug `resolveSessionLaunchModel` exists to undo. Same
    *  behavior as the trigger API's per-turn model. */
   model?: string;
@@ -1919,6 +2383,12 @@ export interface FrozenSessionReplyContext {
    * reads as "unknown" and callers must fail toward the pre-existing behavior.
    */
   inThread?: boolean;
+  /** When this turn arrived from a cross-chat followed thread in another group. */
+  crossChatOrigin?: {
+    sourceChatId: string;
+    followedChatId: string;
+    followedRootMessageId: string;
+  };
 }
 
 /** Host-side destination frozen when a Codex App turn crosses daemon
@@ -1955,6 +2425,13 @@ export interface CodexAppDispatchLedgerEntry {
   quoteTargetId?: string;
   replyTargetSenderOpenId?: string;
   replyTargetSenderIsBot?: boolean;
+  /** A followed-chat reply never authenticates its sender as the origin
+   * session's human principal, including after a warm worker recovery. */
+  crossChatOrigin?: {
+    sourceChatId: string;
+    followedChatId: string;
+    followedRootMessageId: string;
+  };
   /** Exact output channel selected at acceptance. Undefined is legacy Lark. */
   deliverySink?: CodexAppDeliverySink;
   /** Explicit daemon steer grant from interactive admission or a correlated
@@ -1980,9 +2457,20 @@ export interface CodexAppGenerationCommit {
 /** A legacy CLI prompt plus an optional backend-specific structured sidecar. */
 export interface CliTurnPayload {
   content: string;
+  /** Daemon-side provenance for a prompt built by buildFollowUpCliInput.
+   *  Persisted with queued/replay records so a later cold fork can restore the
+   *  once-per-process declarations without changing the live slim payload.
+   *  Workers never consume this marker as instruction or authority. */
+  isFollowUp?: true;
+  /** Per-turn metadata moved out of `content` into a prompt-ctx sidecar under
+   *  Claude Code UserPromptSubmit hook mode; retained by daemon for lossless
+   *  failed-turn retries and replays. */
+  hookEnvelope?: string;
   /** Daemon-frozen LinkRef mode plus admission-only source material. */
   linkRefs?: LinkRefTurnEnvelope;
   codexAppInput?: CodexAppTurnInput;
+  /** Daemon-side replay metadata paired with this exact input. Workers do not consume it directly. */
+  attachments?: LarkAttachment[];
   nativeSessionTitle?: string;
   nativeSessionTitlePrompt?: string;
   trustedCaller?: TrustedCaller;
@@ -2000,6 +2488,9 @@ export interface CliTurnPayload {
   rerouteEnvelope?: CrossPrincipalInterruptionMessage;
 }
 
+/** Exact provider control text plus the host-authenticated caller; no CLI sidecars. */
+export type AcceptedCommandInput = Pick<CliTurnPayload, 'content' | 'trustedCaller'>;
+
 /** Exact ordered successor retained behind an adapter-ACKed activation. */
 export interface QueuedActivationTailEntry {
   id: string;
@@ -2008,6 +2499,13 @@ export interface QueuedActivationTailEntry {
   cliInput: CliTurnPayload;
   turnId: string;
   dispatchAttempt?: number;
+  /** This inbound directly mentioned this bot; carry its silent receipt across the picker. */
+  explicitMention?: boolean;
+  /** Which runtime may execute this queued turn. `'new'` is stamped when the
+   *  entry was admitted while an install-change reclaim was pending: it must
+   *  never be injected into the old worker being retired, and it must not keep
+   *  that worker alive. Absent/`'old'` entries belong to the current runtime. */
+  ownerRuntime?: 'old' | 'new';
 }
 
 /** Durable opening/setup state while a repository picker or detached default
@@ -2015,6 +2513,7 @@ export interface QueuedActivationTailEntry {
  * this record after restart; the record is cleared only with the activation
  * journal's adapter-level ACK. */
 export interface PendingRepoSetup {
+  acceptedInput?: AcceptedCommandInput;
   mode: 'picker' | 'auto_worktree';
   linkRefMode?: import('./services/link-ref-types.js').LinkRefMode;
   prompt: string;
@@ -2032,6 +2531,7 @@ export interface PendingRepoSetup {
   codexAppMessageContext?: string;
   attachments?: LarkAttachment[];
   mentions?: LarkMention[];
+  inlineMention?: true;
   substituteTrigger?: SubstituteTrigger;
   sender?: { openId: string; type: 'user' | 'bot'; name?: string };
 }
@@ -2039,37 +2539,78 @@ export interface PendingRepoSetup {
 export interface CodexAppEffortResult {
   status: 'applied' | 'future_only' | 'invalid' | 'unavailable' | 'error';
   choices?: string[];
-  reason?: 'step_model_switching_disabled' | 'target_unavailable' | 'cli_next_turn' | 'cli_menu_unavailable';
+  reason?: 'step_model_switching_disabled' | 'target_unavailable' | 'cli_next_turn' | 'cli_menu_unavailable' | 'shared_adopt';
 }
 
 /** Messages sent from Daemon to Worker */
 type DaemonToWorkerBase =
+  | { type: 'goal_update_ack'; signature: string }
+  /** The turn's last reply card settled and the bot has replyCardRecap on:
+   *  once the CLI sits idle, report its terminal unfocused so that Claude Code
+   *  writes its away summary (services/away-summary-focus.ts). */
+  | { type: 'away_summary_focus'; turnId: string }
+  /** replyCardRecap was switched off after a request: cancel its wait and,
+   *  if botmux had reported focus out, report it back. */
+  | { type: 'away_summary_focus_cancel' }
+  | { type: 'runtime_contract_reserved'; bindingId: string; mayStart: boolean; runtime?: import('./services/session-contract.js').RuntimeRef;
+      /** Set with `mayStart: false` when no lifecycle operation takes the start over. */
+      startRefusal?: import('./services/runtime-reservation.js').RuntimeStartRefusal }
+  | { type: 'runtime_binding_aborted_ack'; bindingId: string }
+  | { type: 'continuation_failure_ack'; bindingId: string; execution: import('./services/session-contract.js').ExecutionRef }
+  /** The host refused this binding; the worker returns to its predecessor. */
+  | { type: 'runtime_binding_refused'; bindingId: string }
+  /** Physical identity only; older workers safely ignore this message type. */
+  | { type: 'runtime_contract_physical_assigned'; bindingId: string; runtime: import('./services/session-contract.js').RuntimeRef }
+  | { type: 'runtime_contract_assigned'; bindingId: string; runtime: import('./services/session-contract.js').RuntimeRef; mayExecute: boolean; /** Physical binding only; readiness and execution grants remain pending. */ physicalOnly?: true; executions?: import('./services/session-contract.js').ExecutionRef[]; admissionStates?: import('./services/session-contract.js').ExecutionAdmissionState[]; observedExecutions?: Array<{ runtime: import('./services/session-contract.js').RuntimeRef; execution: import('./services/session-contract.js').ExecutionRef }>; /** The host evaluated observer grants for this binding's native identity; executions absent from observedExecutions will not be granted to it. */ observerDecision?: true; continuation?: import('./services/session-contract.js').RuntimeExecutionContinuationResult }
+  | { type: 'execution_contract_assigned'; bindingId: string; execution: import('./services/session-contract.js').ExecutionRef }
   | import('./services/universal-output-handoff.js').OutputHandoffReceipt
   | import('./services/final-output-handoff.js').FinalOutputAccepted
+  | { type: 'structured_turn_not_collected_ack'; turnId: string; noticeId: string }
+  | { type: 'scheduled_input_admitted'; requestId: string; decision: import('./core/scheduled-input-admission.js').ScheduledInputAdmission }
   | { type: 'deployment_continuation_cancelled'; requestId: string; ok: boolean }
   | { type: 'codex_cli_effort'; requestId: string; effort: string; deadline: number }
   | { type: 'codex_cli_effort_cancel'; requestId: string }
   | { type: 'codex_app_effort'; requestId: string; effort: string }
+  | { type: 'atomcode_effort'; requestId: string; effort: string }
+  | { type: 'atomcode_config'; requestId: string; model?: string; effort?: string }
+  | { type: 'codex_app_interrupt'; requestId: string; generation: string; turnEpoch: number }
   | { type: 'worker_ipc_probe' }
+  | { type: 'observe_terminal_tail'; requestId: string; sessionId: string; lines: number }
+  | { type: 'protected_mcp_secret_channel_result'; requestId: string; ok: boolean; error?: string }
+  | { type: 'traex_model_pool_prune_result'; requestId: string; result: import('./services/traex-model-pool-prune.js').TraexModelPoolPruneResult }
   | { type: 'plugin_result_delivery_result'; requestId: string; ok: boolean; messageIds?: string[]; error?: string }
   | { type: 'link_ref_register_result'; requestId: string; ok: boolean; companion?: string; stats?: Partial<import('./services/link-ref-types.js').LinkRefExtractionStats>; error?: string }
   | { type: 'link_ref_resolve_result'; requestId: string; ok: boolean; payload?: import('./services/link-ref-resolver.js').ResolvedOutboundLinkRefs; error?: string }
   | { type: 'link_ref_restore_mode_result'; requestId: string; mode?: 'enabled'; error?: string }
-  | { type: 'init'; deploymentContinuation?: import('./services/deployment-continuation.js').DeploymentContinuation; sessionId: string; chatId: string; chatType?: 'group' | 'p2p'; rootMessageId: string; workingDir: string; cliId: string; cliRuntime?: import('./adapters/cli/runtime.js').CliRuntimeSnapshot; cliPathOverride?: string; cliConfigDir?: string; codexProfile?: string; codexProfileHome?: string; cliUpgrade?: import('./core/cli-version-history.js').CliUpgrade; wrapperCli?: string; cliLaunchMode?: CliLaunchMode; launchShell?: string; model?: string; modelBackendVariant?: 'standard' | 'max'; turnTimeoutMs?: number; dshProfile?: string; dshRuntime?: 'official' | 'tui'; reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra'; serviceTier?: CodexServiceTier; disableCliBypass?: boolean; noProgressNotify?: import('./services/no-progress-notify-policy.js').NoProgressNotifyPolicy; codexBrowser?: import('./core/codex-browser-config.js').CodexBrowserConfig; codexRpcInput?: boolean; codexAuthSync?: import('./services/codex-auth-sync.js').CodexAuthSyncMode; credentialsSourceDir?: string; triggerUserAuth?: import('./services/trigger-user-auth.js').TriggerUserAuthConfig; larkToolBinding?: boolean; existingAppServerEndpoint?: string; startupCommands?: string[]; initialNativeRename?: string; envPolicy?: import('./core/env-policy.js').EnvPolicy; env?: Record<string, string>; envUnset?: string[]; envFingerprint?: string; replyStyle?: import('./im/lark/reply-card-style.js').ReplyStyleConfig; sandbox?: boolean | 'off' | 'oncall' | 'scratch'; scratchStorage?: 'tmpfs' | 'disk'; scratchTmpfsSizeMb?: number; scratchDenyPaths?: string[]; sandboxPaths?: { readWrite?: string[]; readOnly?: string[]; deny?: string[] }; sandboxHidePaths?: string[]; sandboxReadonlyPaths?: string[]; sandboxNetwork?: boolean; sandboxNetworkPolicy?: import('./core/sandbox-network-policy.js').SandboxNetworkPolicy; readIsolation?: boolean; readDenyExtraPaths?: string[]; autoWorktreeFallbackDir?: string; daemonBootId?: string; backendType: BackendType; persistentBackendTarget?: PersistentBackendTarget; backendConfig?: RiffBackendConfig | MojoConfig | RemoteRunnerConfig | HerdrBackendConfig; remoteBackendState?: RemoteRunnerBackendState; remoteResumeMode?: 'reattach' | 'rebuild'; riffParentTaskId?: string; riffRepoDirs?: string[]; deferredScheduleRun?: Session['deferredScheduleRun']; nativeSessionTitle?: string; nativeSessionTitlePrompt?: string; prompt: string; promptCodexAppInput?: CodexAppTurnInput; linkRefMode?: 'observe' | 'enabled'; queuedActivationToken?: string; resume?: boolean; forkSession?: boolean; cliSessionId?: string; originalSessionId?: string; ownerOpenId?: string; webPort?: number; larkAppId: string; larkAppSecret: string; apiOnly?: boolean; replyDelivery?: 'send' | 'transcript'; promptInjection?: 'default' | 'none'; promptCacheTtl?: import('./services/prompt-cache-policy.js').PromptCacheTtl; solo?: boolean; workflowNodeSession?: true; loadedBotsConfigPath?: string; loadedBotsConfigProvenance?: import('./core/config-dir.js').BotsConfigProvenance; brand?: 'feishu' | 'lark'; botName?: string; botOpenId?: string; locale?: 'zh' | 'en'; turnId?: string; replyTurnId?: string; dispatchAttempt?: number; durablePrimaryInbox?: true; atMostOnce?: boolean; codexAppDispatchId?: string; codexAppSteerable?: true; codexAppRecoveredDispatches?: CodexAppDispatchLedgerEntry[]; codexAppGenerationCommits?: CodexAppGenerationCommit[]; vcMeetingImTurnOrigin?: VcMeetingImTurnOrigin; trustedCaller?: TrustedCaller; trustedController?: TrustedCaller; pluginBindings?: string[]; skillPolicy?: BotSkillPolicy; skillPluginDir?: string; skillReadonlyRoots?: string[]; adoptMode?: boolean; adoptSource?: 'tmux' | 'herdr' | 'zellij'; adoptTmuxTarget?: string; adoptZellijSession?: string; adoptZellijPaneId?: string; adoptHerdrSessionName?: string; adoptHerdrTarget?: string; adoptHerdrPaneId?: string; adoptPaneCols?: number; adoptPaneRows?: number; bridgeJsonlPath?: string; adoptCliPid?: number; adoptCwd?: string; adoptRestoredFromMetadata?: boolean; runnerBuildId?: string; persistedRunnerBuildId?: string; restartAttemptId?: string; turnCallerOpenId?: string }
+  | { type: 'init'; bytedcliContainment?: import('./core/bytedcli-broker-containment.js').BytedcliWorkerContainment; scheduledRun?: Session['scheduledRun']; scheduledRuns?: Session['scheduledRuns']; deploymentContinuation?: import('./services/deployment-continuation.js').DeploymentContinuation; sessionId: string; chatId: string; chatType?: 'group' | 'p2p'; rootMessageId: string; workingDir: string; cliId: string; cliRuntime?: import('./adapters/cli/runtime.js').CliRuntimeSnapshot; cliPathOverride?: string; cliConfigDir?: string; codexProfile?: string; codexProfileHome?: string; cliUpgrade?: import('./core/cli-version-history.js').CliUpgrade; cliVersion?: string; wrapperCli?: string; cliLaunchMode?: CliLaunchMode; launchShell?: string; model?: string; modelBackendVariant?: 'standard' | 'max'; turnTimeoutMs?: number; dshProfile?: string; dshRuntime?: 'official' | 'tui'; reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra'; serviceTier?: CodexServiceTier; disableCliBypass?: boolean; noProgressNotify?: import('./services/no-progress-notify-policy.js').NoProgressNotifyPolicy; codexBrowser?: import('./core/codex-browser-config.js').CodexBrowserConfig; codexRpcInput?: boolean; codexAuthSync?: import('./services/codex-auth-sync.js').CodexAuthSyncMode; credentialsSourceDir?: string; triggerUserAuth?: import('./services/trigger-user-auth.js').TriggerUserAuthConfig; larkToolBinding?: boolean; existingAppServerEndpoint?: string; startupCommands?: string[]; initialNativeRename?: string; envPolicy?: import('./core/env-policy.js').EnvPolicy; env?: Record<string, string>; envUnset?: string[]; envFingerprint?: string; replyStyle?: import('./im/lark/reply-card-style.js').ReplyStyleConfig; sandbox?: boolean | 'off' | 'oncall' | 'scratch'; scratchStorage?: 'tmpfs' | 'disk'; scratchTmpfsSizeMb?: number; scratchDenyPaths?: string[]; sandboxPaths?: { readWrite?: string[]; readOnly?: string[]; deny?: string[] }; sandboxHidePaths?: string[]; sandboxReadonlyPaths?: string[]; sandboxNetwork?: boolean; sandboxNetworkPolicy?: import('./core/sandbox-network-policy.js').SandboxNetworkPolicy; sandboxWithholdBotSecret?: boolean; protectedResults?: boolean; assistantTemplateDir?: string; assistantOwnerOpenId?: string; readIsolation?: boolean; readDenyExtraPaths?: string[]; autoWorktreeFallbackDir?: string; daemonBootId?: string; backendType: BackendType; hcHerdrTabTitle?: string; persistentBackendTarget?: PersistentBackendTarget; backendConfig?: RiffBackendConfig | MojoConfig | RemoteRunnerConfig | HerdrBackendConfig; remoteBackendState?: RemoteRunnerBackendState; remoteResumeMode?: 'reattach' | 'rebuild' | 'close-control' | 'orphan-reconcile'; riffParentTaskId?: string; riffRepoDirs?: string[]; deferredScheduleRun?: Session['deferredScheduleRun']; nativeSessionTitle?: string; nativeSessionTitlePrompt?: string; prompt: string; promptCodexAppInput?: CodexAppTurnInput; linkRefMode?: 'observe' | 'enabled'; queuedActivationToken?: string; resume?: boolean; forkSession?: boolean; cliSessionId?: string; originalSessionId?: string; ownerOpenId?: string; webPort?: number; larkAppId: string; larkAppSecret: string; apiOnly?: boolean; replyDelivery?: 'send' | 'transcript'; replyDeliveryLegacy?: 'send' | 'transcript'; promptInjection?: 'default' | 'none'; promptCacheTtl?: import('./services/prompt-cache-policy.js').PromptCacheTtl; solo?: boolean; leadOnly?: boolean; hideLocalAddresses?: true; goalStatusCard?: true; followUpReply?: true; foldBackgroundUpdates?: true; kimiCacheExpiryAutoCompact?: true; workflowNodeSession?: true; captureTurnFailureDiagnostics?: true; loadedBotsConfigPath?: string; loadedBotsConfigProvenance?: import('./core/config-dir.js').BotsConfigProvenance; brand?: 'feishu' | 'lark'; botName?: string; groupJoinPrompt?: string; groupJoinTitleBootstrap?: { digest: string; length: number }; botOpenId?: string; locale?: 'zh' | 'en'; turnId?: string; replyTurnId?: string; dispatchAttempt?: number; durablePrimaryInbox?: true; queueAfterActiveTurn?: true; atMostOnce?: boolean; codexAppDispatchId?: string; codexAppSteerable?: true; codexAppRecoveredDispatches?: CodexAppDispatchLedgerEntry[]; codexAppGenerationCommits?: CodexAppGenerationCommit[]; vcMeetingImTurnOrigin?: VcMeetingImTurnOrigin; trustedCaller?: TrustedCaller; trustedController?: TrustedCaller; pluginBindings?: string[]; protectedMcpPolicy?: import('./core/protected-mcp-capabilities.js').ProtectedMcpWorkerPolicy; protectedHttpEgressPolicy?: import('./core/protected-http-egress.js').ProtectedHttpEgressWorkerPolicy; protectedLoopbackProxyAttestation?: { secret: string; workerGeneration: number }; skillPolicy?: BotSkillPolicy; skillPluginDir?: string; skillReadonlyRoots?: string[]; adoptMode?: boolean; adoptSource?: 'tmux' | 'herdr' | 'zellij'; adoptTmuxTarget?: string; adoptZellijSession?: string; adoptZellijPaneId?: string; adoptHerdrSessionName?: string; adoptHerdrTarget?: string; adoptHerdrPaneId?: string; adoptPaneCols?: number; adoptPaneRows?: number; bridgeJsonlPath?: string; adoptCliPid?: number; adoptCwd?: string; adoptRestoredFromMetadata?: boolean; runnerBuildId?: string; persistedRunnerBuildId?: string; restartAttemptId?: string; statuslineLaunchGen?: string; turnCallerOpenId?: string }
+
     & { traexAutoModel?: import('./services/traex-auto-model.js').TraexAutoModelConfig }
+    & {
+      antigravityQuotaHistory?: readonly CliUsageLimitState[];
+      antigravityActiveQuota?: CliUsageLimitState;
+      antigravityQuotaCursor?: import('./services/antigravity-quota-state.js').AntigravityQuotaRecoveryCursor;
+    }
+    & { reconcileQueuedActivation?: import('./services/queued-activation-reconcile.js').ReconcileQueuedActivationHint }
   /** `model` rides along on every turn for the SAME reason the restart IPC carries
    *  it: the crash-loop park recovery respawns the CLI from inside the worker on
    *  the next message, with no restart IPC to refresh the snapshot. Same
    *  three-state contract (undefined = not carried → keep snapshot; null = launch
    *  with no model). It never affects the CLI already running. */
-  | { type: 'message'; queueAfterActiveTurn?: true; content: string; codexAppInput?: CodexAppTurnInput; linkRefMode?: 'observe' | 'enabled'; nativeSessionTitle?: string; nativeSessionTitlePrompt?: string; turnId?: string; replyTurnId?: string; dispatchAttempt?: number; durablePrimaryInbox?: true; codexAppDispatchId?: string; codexAppSteerable?: true; queuedActivationToken?: string; vcMeetingImTurnOrigin?: VcMeetingImTurnOrigin; trustedCaller?: TrustedCaller; trustedController?: TrustedCaller; rerouteEnvelope?: CrossPrincipalInterruptionMessage; atMostOnce?: true; mojoLivePatch?: MojoLivePatch; model?: string | null; larkToolBinding?: boolean | null; taskContinuation?: TaskContinuationDispatchMarker; turnCallerOpenId?: string }
+  | { type: 'request_next_step'; turnId: string; dispatchAttempt?: number; userPrompt?: string; answer: string }
+  | { type: 'message'; scheduledRun?: Session['scheduledRun']; queueAfterActiveTurn?: true; content: string; nativeQuestionAnswer?: { requestId: string }; codexAppInput?: CodexAppTurnInput; linkRefMode?: 'observe' | 'enabled'; nativeSessionTitle?: string; nativeSessionTitlePrompt?: string; turnId?: string; replyTurnId?: string; dispatchAttempt?: number; durablePrimaryInbox?: true; codexAppDispatchId?: string; codexAppSteerable?: true; activeTurnSteer?: true; steerSenderOpenId?: string; queuedActivationToken?: string; vcMeetingImTurnOrigin?: VcMeetingImTurnOrigin; trustedCaller?: TrustedCaller; trustedController?: TrustedCaller; rerouteEnvelope?: CrossPrincipalInterruptionMessage; atMostOnce?: true; mojoLivePatch?: MojoLivePatch; model?: string | null; reasoningEffort?: import('./services/codex-reasoning-effort.js').CodexReasoningEffort | null; larkToolBinding?: boolean | null; triggerUserAuth?: import('./services/trigger-user-auth.js').TriggerUserAuthConfig | null; replyDelivery?: 'send' | 'transcript'; startupCommands?: string[] | null; launchShell?: string | null; taskContinuation?: TaskContinuationDispatchMarker; turnCallerOpenId?: string; purgeUndersizedImages?: true; purgeToolImages?: true; failedTurnRewind?: FailedTurnRewindDirective }
   | { type: 'codex_app_dispatch_persisted'; requestId: string; ok: boolean; error?: string }
+  /** Answer to a `final_output` that carried `persistAckRequestId`: `ok` once
+   *  the daemon durably handed the final off (or deliberately did not post
+   *  it); false keeps the provider's copy for a later re-attach. */
+  | { type: 'final_output_persisted'; requestId: string; ok: boolean }
   /** Literal slash-command passthrough. `followUpContent` rides along so the
    *  worker enqueues it strictly AFTER the slash command's Enter — two separate
    *  IPCs would race: process.on('message') handlers don't serialize, and the
    *  raw_input branch awaits 200ms between sendText and Enter, a window where
    *  a separate `message` IPC could write into the PTY first. */
+  | { type: 'terminal_effort_writeback_ack'; nonce: string; preference: string }
   | { type: 'raw_input'; content: string; turnId?: string; trustedController?: TrustedCaller; followUpContent?: string; followUpTurnId?: string; followUpCodexAppInput?: CodexAppTurnInput; queuedActivationToken?: string; mojoLivePatch?: MojoLivePatch; turnCallerOpenId?: string; requireSafeComposer?: true }
+  | { type: 'antigravity_btw'; question: string; messageId: string; nativeSessionId: string }
   /** Rename the current CLI-native interactive session. The worker queues this
    *  administrative slash command until the TUI is idle and does not treat it
    *  as a model turn. Only adapters declaring buildSessionRenameCommand handle
@@ -2079,17 +2620,19 @@ type DaemonToWorkerBase =
   | { type: 'close_commit'; requestId: string }
   | { type: 'close_abort'; requestId: string }
   /** Fence new remote writes, drain accepted writes, and report exact lineage. */
-  | { type: 'remote_shutdown_prepare'; requestId: string; drainTimeoutMs?: number }
+  | { type: 'remote_shutdown_prepare'; requestId: string; drainTimeoutMs?: number; operationTimeoutMs?: number }
   /** Final lineage is durable; detach the worker generation. */
   | { type: 'remote_shutdown_commit'; requestId: string }
   /** Shutdown could not commit; restore remote write admission. */
-  | { type: 'remote_shutdown_abort'; requestId: string }
+  | { type: 'remote_shutdown_abort'; requestId: string; operationTimeoutMs?: number }
   /** Retire only this worker/observer during a routing transfer. Persistent
    * backends and Riff keep their owned CLI/task alive for the replacement
   * worker to reattach; PTY keeps its historical cold-resume behavior. */
   | { type: 'detach_for_transfer'; requestId: string }
   | { type: 'suspend' }
-  | { type: 'prompt_submitted' }
+  /** The CLI's UserPromptSubmit hook ran; the fingerprint and prefix of the
+   *  prompt it submitted, as the hook reported them. */
+  | { type: 'prompt_submitted'; fingerprint?: string; prefix?: string; nativeWake?: { requestId: string; taskIds: string[]; turnId?: string; dispatchAttempt?: number } }
   /** Kill the CLI and respawn it with --resume. `updateWorkingDir`（可选）
    *  用于角色切换的 cwd-move respawn：respawn 前把 worker 侧 lastInitConfig
    *  收敛到新目录，让 CLI 在新 cwd 冷启动（新 CLAUDE.md/记忆索引开场注入）
@@ -2100,8 +2643,15 @@ type DaemonToWorkerBase =
    *  /restart 真正生效（否则 live-worker restart 一直用 fork 时刻的旧快照）。
    *  三分态：undefined = 不携带（旧 daemon / 兜底，worker 保持快照不动）；
    *  null = 明确清空（dashboard 清除了 env，worker 移除快照）。 */
-  | { type: 'restart'; topicEffort?: import('./utils/traex-session-effort.js').TraexTopicEffortRestart; reason?: 'operator' | 'cli_crash'; attemptId?: string; updateWorkingDir?: string; env?: Record<string, string> | null; envUnset?: string[] | null; envFingerprint?: string; mojoLivePatch?: MojoLivePatch; model?: string | null; larkToolBinding?: boolean | null; codexRpcInput?: boolean;
-      traexAutoModel?: import('./services/traex-auto-model.js').TraexAutoModelConfig | null }
+  | { type: 'restart'; topicEffort?: import('./utils/traex-session-effort.js').TraexTopicEffortRestart; reason?: 'operator' | 'cli_crash' | 'account_rotation'; attemptId?: string; allowUnconfirmedActivationReplay?: true; updateWorkingDir?: string; env?: Record<string, string> | null; envUnset?: string[] | null; envFingerprint?: string; mojoLivePatch?: MojoLivePatch; model?: string | null; reasoningEffort?: import('./services/codex-reasoning-effort.js').CodexReasoningEffort | null; larkToolBinding?: boolean | null; triggerUserAuth?: import('./services/trigger-user-auth.js').TriggerUserAuthConfig | null; codexRpcInput?: boolean;
+      traexAutoModel?: import('./services/traex-auto-model.js').TraexAutoModelConfig | null;
+      /** Latest bot startupCommands / launchShell for the respawn (a frozen per-session
+       *  `/cli` selection keeps its own). Same tri-state; see core/respawn-config-patch.ts. */
+      startupCommands?: string[] | null; launchShell?: string | null;
+      /** Per-spawn statusline generation token handed to the replacement CLI process. */
+      statuslineLaunchGen?: string;
+      /** Latest effective replyDelivery for the respawned CLI's prompt and gate (undefined = keep the snapshot). */
+      replyDelivery?: 'send' | 'transcript' }
   /** Lease watchdog fencing: only the exact still-running durable attempt may
    * tear down/restart the CLI. A late command after terminal/current-turn
    * advance is ignored worker-side. */
@@ -2113,7 +2663,9 @@ type DaemonToWorkerBase =
   // Crash loop: daemon gave up auto-restarting and asks the worker to park a
   // diagnostic shell (bmx-diag-<sid>) preserving the last output. Deferred from
   // onExit so transient auto-restarted exits don't park-then-tear-down.
-  | { type: 'park_diagnostic' }
+  // `terminal: false` (backend-outage give-up): only stop and wait for the next
+  // message; do not create the bmx-diag shell on a tmux server that just failed.
+  | { type: 'park_diagnostic'; terminal?: boolean; failPending?: boolean }
   | {
       type: 'tui_keys';
       keys: string[];
@@ -2132,6 +2684,8 @@ type DaemonToWorkerBase =
   // this one-line prompt into the idle CLI with NO botmux turn identity, then
   // ack with prompt_cache_keepalive_result.
   | { type: 'prompt_cache_keepalive'; text: string }
+  /** Session setting 缓存过期自动压缩 changed (core/kimi-cache-expiry.ts). */
+  | { type: 'kimi_cache_expiry_auto_compact'; enabled: boolean }
   | {
       type: 'tui_text_input';
       keys: string[];
@@ -2146,16 +2700,35 @@ type DaemonToWorkerBase =
   | { type: 'coco_drive_picker'; navKeys: string[]; needsReviewSubmit: boolean; comment?: string | null }
   | { type: 'set_display_mode'; mode: DisplayMode }
   | { type: 'set_locale'; locale: 'zh' | 'en' }
+  /** The bot's followUpReply switch changed while this worker runs. */
+  | { type: 'set_follow_up_reply'; enabled: boolean }
+  /** The bot's foldBackgroundUpdates switch changed while this worker runs. */
+  | { type: 'set_fold_background_updates'; enabled: boolean }
+  /** A non-progress folded-turn reply was actually delivered by the daemon.
+   *  Only this receipt lets the worker leave its text out of the host final. */
+  | { type: 'absorbed_reply_delivered'; turnId: string; dispatchAttempt?: number; replyUuid: string }
   | { type: 'term_action'; key: TermActionKey }
   /** Exact turn-level interruption. The worker verifies `turnId` against its
    * own active turn before injecting Ctrl+C and acknowledges the result. */
-  | { type: 'interrupt_turn'; requestId: string; turnId: string }
+  | { type: 'interrupt_turn'; requestId: string; turnId: string; modelRemoval?: {
+      model: string; launchGeneration: string;
+      observation: import('./core/model-removal-interrupt.js').ModelRemovalObservation;
+    } }
+  /** Remote Runner `/stop`: interrupt whatever turn the worker is running and
+   * report what the provider proved before `deadline` (epoch ms). `issuedAt`
+   * is the stop message's create_time; a turn submitted clearly after it is
+   * left alone. */
+  | { type: 'stop_active_turn'; requestId: string; deadline: number; issuedAt?: number }
+  /** Cancel an exact unsubmitted turn while init/backend startup is still
+   *  pre-ready. Distinct from interrupt_turn: no active runtime is required. */
+  | { type: 'cancel_queued_turn'; requestId: string; turnId: string }
   | { type: 'refresh_screen' }
   // Claude-family SessionStart 信号：CLI hook 经 `botmux session-ready` 调到
   // daemon。requestId 让 daemon 等到 worker 已清掉启动选择器留下的旧 prompt
   // 证据再回复 hook，避免 Claude 在 worker 重置前继续渲染真正输入框。
   // source = SessionStart 的 startup/resume/… 。
   | { type: 'session_ready'; source?: string; requestId?: string }
+  | { type: 'claude_compaction_start'; startedAtMs: number; requestId?: string }
   // 结构化「回合空闲」信号：CLI 进程内的集成（当前只有 dsh-tui 的 cordis
   // wrapper 插件，在 agent/status 落到 idle 时）经 `botmux __turn-idle-v2` 调到
   // daemon，daemon 再转给该会话的 worker → idleDetector.fireIdle()。
@@ -2182,7 +2755,12 @@ type DaemonToWorkerBase =
     dispatchAttempt?: number;
   };
 
-export type DaemonToWorker = DaemonToWorkerBase extends infer Message
+export type DaemonToWorker = DaemonToWorkerTransport & {
+  sessionCommand?: import('./services/session-contract.js').SessionCommandContext;
+  traexNativeContextReceipt?: import('./core/traex-native-context.js').TraexNativeContextReceipt;
+};
+
+type DaemonToWorkerTransport = DaemonToWorkerBase extends infer Message
   ? Message extends { type: 'init' }
     ? Omit<Message, 'loadedBotsConfigPath' | 'adoptSource'> & {
         adoptSource?: 'tmux' | 'herdr' | 'zellij' | 'orca';
@@ -2193,12 +2771,19 @@ export type DaemonToWorker = DaemonToWorkerBase extends infer Message
         feedback?: import('./services/feedback-policy.js').FeedbackPolicy;
         cliInstanceBinding?: import('./services/codex-instance-pool.js').SessionCliInstanceBindingV1;
         terminalCardEpoch?: string;
+        /** Daemon-owned durable headless provenance, never taken from CLI env. */
+        headless?: Pick<NonNullable<Session['headless']>, 'id' | 'source'>;
         traexAutoModelRuntime?: import('./services/traex-auto-model.js').TraexAutoModelRuntimeState;
         /** Experimental, off by default: only an explicit true lets the worker
          *  suppress a failure notice after an exact acknowledged final. */
         suppressDeliveredFinalFailureNotice?: boolean;
         /** Explicit, off-by-default ordinary bridge handoff negotiation. */
-        finalOutputHandoff?: { version: 1 | 2; token: string; admitNew?: boolean };
+        sessionContract?: import('./services/session-contract.js').SessionContractBootstrap;
+        settledTurnTerminals?: Array<{ turnId: string; status: 'completed' }>;
+        finalOutputHandoff?: { version: 1 | 2; token: string; admitNew?: boolean; frozenImOnly?: true };
+        /** Daemon persists and ACKs structured missing-final notices. Without
+         * this bit workers retain legacy single-send/no-silent-display behavior. */
+        structuredNoticeAck?: true;
       }
     : Message
   : never;
@@ -2262,6 +2847,7 @@ export interface ModelFallbackState {
 }
 
 export interface WorkerFinalOutput {
+  sessionOutputOrigin?: import('./services/session-contract.js').SessionEventContext;
   type: 'final_output';
   /** Worker-side botmux session identity. Daemon validates this before
    *  routing the reply so a stale/wrongly-bound worker cannot post into
@@ -2283,11 +2869,20 @@ export interface WorkerFinalOutput {
   durationMs?: number;
   /** Literal CLI input time, from the same execution window as durationMs. */
   executionStartedAtMs?: number;
+  /** Model observed for this exact reply. Presentation only. */
+  replyModel?: string;
+  replyReasoningEffort?: string;
   /** Durable receiver attempt attribution. Final output suppression is
    *  attempt-scoped so a late attempt-N event cannot affect attempt N+1. */
   dispatchAttempt?: number;
   /** Admission-frozen mode for this exact turn. Absence is disabled. */
   linkRefMode?: 'observe' | 'enabled';
+  /** The worker waits for `final_output_persisted` with this id before letting
+   * the provider forget the final. */
+  persistAckRequestId?: string;
+  /** True when this final was re-delivered from `ready.pendingFinals`; the
+   * daemon tracks its `remote_final_acknowledged` before retiring a proof owner. */
+  pendingFinalRedelivery?: true;
   // Discriminator for the daemon-side renderer. Default ('bridge' /
   // omitted) renders `content` through the regular markdown card. The
   // local-turn variants ship the user prompt as a separate field so
@@ -2306,6 +2901,17 @@ export interface WorkerFinalOutput {
   /** Redacted terminal diagnostic only, without partial model text. May
    * surface as auxiliary failure UI when a loud trigger hides its answer. */
   turnFailureNotice?: string;
+  /** A signed Codex App final whose native terminal was interrupted. */
+  codexAppCancelled?: true;
+  /** True when `content` is the worker's "completed but no final text matched"
+   *  diagnostic, not a model answer: it must not count as the turn's delivered
+   *  final reply. Presentation is unchanged. */
+  emptyCompletedNotice?: boolean;
+  /** The transcript bridge recovered this turn from its journal after a
+   *  restart: which turn the reply answers, for a note above it. Presentation
+   *  only and outside the output's identity, so a recovered re-emit still
+   *  matches the live emit of the same reply. */
+  restoredTurn?: import('./services/restored-turn-label.js').RestoredTurnLabel;
   userText?: string;
   /** Two-phase Codex App final settlement; daemon persists before ACKing worker. */
   codexAppSettlement?: {
@@ -2338,14 +2944,32 @@ export interface WorkerFinalOutput {
     cacheCreateTokens: number;
   };
   handoff?: import('./services/universal-output-handoff.js').OutputHandoffClaim;
+  sessionContract?: import('./services/session-contract.js').SessionEventContext;
 }
 
 /** Messages sent from Worker to Daemon */
-export type WorkerToDaemon =
+export type WorkerToDaemon = WorkerToDaemonBase & { sessionContract?: import('./services/session-contract.js').SessionEventContext };
+
+export type WorkerToDaemonBase =
+  | { type: 'observe_terminal_tail_result'; requestId: string; sessionId: string; lines?: string[] }
+  | { type: 'bytedcli_containment'; report: import('./core/bytedcli-broker-containment.js').BytedcliContainmentReport }
+  | { type: 'traex_model_pool_prune'; requestId: string; expectedPolicyKey: string; availableModels: string[]; turnId?: string; dispatchAttempt?: number }
   | import('./services/final-output-handoff.js').FinalOutputOffer
+  | { type: 'admit_scheduled_input'; requestId: string; turnId: string }
   | { type: 'cancel_deployment_continuation'; requestId: string }
+  | { type: 'protected_mcp_secret_channel_request'; requestId: string; capabilityId: string }
   | ({ type: 'codex_app_effort_result'; requestId: string } & CodexAppEffortResult)
+  | ({ type: 'atomcode_effort_result'; requestId: string } & CodexAppEffortResult)
+  | ({ type: 'atomcode_config_result'; requestId: string } & CodexAppEffortResult)
+  | { type: 'codex_app_interrupt_target'; target?: { generation: string; turnEpoch: number; replyTurnId: string; dispatchAttempt?: number } }
+  | { type: 'codex_app_interrupt_result'; requestId: string; status: 'delivered' | 'stale_turn' | 'delivery_failed' }
   | ({ type: 'codex_cli_effort_result'; requestId: string } & CodexAppEffortResult)
+  | { type: 'runtime_binding_started'; bindingId: string; operationId?: string; continuation?: import('./services/session-contract.js').RuntimeExecutionContinuation }
+  | { type: 'runtime_binding_aborted'; bindingId: string; operationId?: string }
+  | { type: 'runtime_binding'; bindingId: string; identity: import('./services/session-contract.js').RuntimeIdentity; operationId?: string;
+      /** The same live CLI moved here from this binding (launcher PID
+       *  resolved, native session rotated); its in-flight turns continue. */
+      continuesBindingId?: string }
   | { type: 'worker_ipc_ready' }
   | ({ type: 'link_ref_register'; requestId: string } & import('./core/link-ref-ipc.js').McpLinkRefRegistrationRequest)
   | ({ type: 'link_ref_resolve'; requestId: string } & import('./core/link-ref-ipc.js').McpHostDeliveryLinkRefRequest)
@@ -2366,6 +2990,7 @@ export type WorkerToDaemon =
       expiresAt: string;
       fileCount: number;
       responseKind: 'final' | 'auxiliary';
+      readPolicy?: 'receipt-only';
     }
   | {
       type: 'ready';
@@ -2379,6 +3004,9 @@ export type WorkerToDaemon =
       /** Session-lifecycle read capability embedded in Lark cards. It survives
        * worker replacement but rotates when a closed session is resumed. */
       cardViewToken?: string;
+      /** The worker reattached an already-running persistent CLI. Ready carries
+       *  the same evidence as screen frames so maintenance cannot start first. */
+      persistentReattach?: true;
       spawnCommand?: string;
       replyAlreadySent?: boolean;
       turnId?: string;
@@ -2388,7 +3016,15 @@ export type WorkerToDaemon =
   /** The exact inbound turn is now durably owned by this worker generation's
    * CLI input queue. The daemon persists a root-bound receipt only after this
    * acknowledgement; IPC arrival alone is not acceptance. */
-  | { type: 'turn_input_committed'; turnId: string; dispatchAttempt?: number; durablePrimaryInbox?: true }
+  | { type: 'turn_input_committed'; turnId: string; dispatchAttempt?: number; durablePrimaryInbox?: true; activeTurnSteer?: true; recoveredTurn?: true; startedAtMs?: number }
+  /** Snapshot of input this worker holds that its CLI has not taken yet.
+   * `pending`: anything still queued, being written, or submitted with its
+   * receipt unresolved — destroying the CLI now would lose it. `writingTurnId`:
+   * the ordinary turn being written to the CLI right now; no exit path hands
+   * it to a successor worker. Sent before any other message whenever it
+   * changed, so it never trails the commit ACK or the screen status it
+   * qualifies. */
+  | { type: 'cli_input_backlog'; pending: boolean; writingTurnId?: string }
   /** Native write observation for display timing; never an admission or completion receipt. */
   | { type: 'turn_execution_started'; turnId: string; dispatchAttempt?: number; startedAtMs: number }
   /** The native CLI accepted this exact dispatched input into its own
@@ -2396,7 +3032,31 @@ export type WorkerToDaemon =
    * turn acknowledgement. Neither IPC arrival, queue ownership nor a generic
    * adapter `submitted` flag qualifies. The daemon covers shared group
    * background at this boundary; terminal completion stays the fallback. */
-  | { type: 'native_input_consumed'; ordinaryInteractive?: true; turnId: string; proofKind: 'codex_history_match' | 'codex_rpc_turn_start' | 'claude_transcript_user_record'; nativeSessionId?: string; nativeTurnId?: string }
+  | { type: 'native_input_consumed'; ordinaryInteractive?: true; turnId: string; dispatchAttempt?: number; proofKind: 'codex_history_match' | 'codex_rpc_turn_start' | 'codex_rpc_turn_steer' | 'claude_transcript_user_record' | 'antigravity_transcript_user_input'; nativeSessionId?: string; nativeTurnId?: string; absorbedIntoTurnId?: string; absorbedIntoDispatchAttempt?: number }
+  | { type: 'traex_native_context_receipt'; receipt: import('./core/traex-native-context.js').TraexNativeContextReceipt }
+  /** The CLI's UserPromptSubmit hook submitted a prompt that is, or starts
+   * with, the text this worker wrote for this turn. Read before the model
+   * starts on it; no stand-in for `native_input_consumed`. */
+  | { type: 'prompt_submitted_input'; turnId: string; dispatchAttempt?: number }
+  /** The current worker evaluated native task ownership and completed submit handling. */
+  | { type: 'prompt_submitted_processed'; requestId: string; disposition: 'retained' | 'revoked' | 'ordinary' | 'stale' }
+  /** The worker is about to type this turn into the CLI behind the running
+   * turn (type-ahead). Its UserPromptSubmit hook fires while the running turn
+   * is still the managed origin, so the daemon accepts this turn's prompt
+   * context sidecar at claim time as well. */
+  | { type: 'type_ahead_queued'; turnId: string }
+  /** A queued turn was dropped, folded or terminated before its hook claimed. */
+  | { type: 'type_ahead_turn_dropped'; turnId: string }
+  /** Complete live queue after binding a local CLI PID marker; includes records
+   * restored by a replacement worker and reconciles daemon-side stale entries. */
+  | { type: 'type_ahead_queue_snapshot'; turnIds: string[] }
+  /** Provenance-only signal for a Web Terminal / sandbox hook direct-submit.
+   *  Sent unconditionally when the submit hook fires, even when the worker has
+   *  no prompt_ready (the exact stuck-after-terminal case this card fix
+   *  targets): it opens the daemon's live-work episode without depending on a
+   *  ready→working screen edge, so a later working frame is never mistaken for
+   *  stale residue. Carries no status and never repaints the card by itself. */
+  | { type: 'direct_submit_started' }
   /** A live native terminal turn in a zero-injection session. Freeze its
    * reply destination before newer IM inputs can replace the sender. */
   | { type: 'terminal_turn_started'; turnId: string; startedAtMs: number; replyContextTurnId?: string }
@@ -2408,6 +3068,13 @@ export type WorkerToDaemon =
    *  scheduled fire still routes into its originating topic after 32+ newer
    *  turns. turnId null = task created from a local-terminal turn. */
   | { type: 'cron_task_anchors_sync'; anchors: Array<{ taskId: string; turnId: string | null }> }
+  /** Full snapshot of the Lark turns that this worker's still-running Claude
+   *  background tasks were launched from. Sent only where a wake answer is
+   *  forwarded (transcript delivery, not adopt / zero-injection), and only
+   *  when the set changes. The daemon keeps those turns' replyTargets records
+   *  past the 32-entry eviction until the set drops them or the worker exits,
+   *  so the wake answer still routes into its launching topic. */
+  | { type: 'background_task_pins_sync'; turnIds: string[] }
   /** Transport-only receipt for ordinary Lark IM delivery. Emitted
    * synchronously when the live worker's IPC handler claims the exact turn,
    * before slow startup work; input-queue ownership is acknowledged separately
@@ -2415,7 +3082,32 @@ export type WorkerToDaemon =
   | { type: 'turn_input_received'; turnId: string }
   /** The worker received an ordinary turn but could not place it into its CLI
    * input queue. This is safe to retry within the same worker generation. */
-  | { type: 'turn_input_rejected'; turnId: string; reason: string; rejectedBeforeAdmission?: true; activeTurnId?: string; activeCaller?: TrustedCaller; activeController?: TrustedCaller }
+  | { type: 'turn_input_rejected'; turnId: string; dispatchAttempt?: number; reason: string; rejectedBeforeAdmission?: true; activeTurnId?: string; activeCaller?: TrustedCaller; activeController?: TrustedCaller }
+  /** Internal settlement for a previously committed/submitted turn whose
+   * bridge attribution was dropped or retired without emitting `turn_terminal`
+   * (e.g. Claude head-of-line dropped turn, expired unstarted bridge mark,
+   * rate-limited skip, or failed non-durable mark). Clears only the exact
+   * `(turnId, dispatchAttempt)` obligation from daemon `acceptedInputTurns`
+   * without triggering failure notices, card writes, or retry side effects. */
+  | {
+    type: 'turn_input_superseded';
+    turnId: string;
+    dispatchAttempt?: number;
+    reason:
+      | 'bridge_head_of_line_dropped'
+      | 'bridge_mark_expired'
+      | 'bridge_rate_limited'
+      | 'submit_failed_bridge_mark_dropped'
+      | 'structured_pre_start_expired';
+    preStartDiagnostic?: import('./services/pre-start-diagnostic.js').PreStartDiagnostic;
+    rememberTerminal?: boolean;
+    /** Worker verified a precise same-turn `botmux send` final-delivery marker
+     *  (the same evidence the uncollected-notice suppression trusts): the
+     *  missing transcript head does not mean the reply was undelivered. The
+     *  daemon must skip the `no_transcript_start` interruption projection for
+     *  this supersession so an already-answered turn is not stuck on needs_you. */
+    finalSendDelivered?: boolean;
+  }
   /** Transfer-only completion fence. Emitted after the old worker has detached
    * its backend observer and disarmed sandbox teardown, immediately before it
    * exits. The daemon also waits for that child exit before forking replacement. */
@@ -2428,6 +3120,34 @@ export type WorkerToDaemon =
       credentialIsolated: boolean;
       cliPid?: number;
       cliProcStart?: string;
+      /** Actual executable image the CLI process is running, read from
+       * `/proc/<pid>/exe` at publish time. Absent when the platform has no
+       * proven source (macOS) or the pid is not the TRAE leaf yet. */
+      cliExe?: import('./services/cli-install-identity.js').ExecutableIdentity;
+      /** The configured install entry this worker's adapter resolved. The
+       *  daemon re-resolves it to detect an install replacement. It stays the
+       *  mutable configured path even when the exec target is a frozen copy. */
+      cliInstallEntry?: string;
+      /** `cliInstallEntry` statted right before the spawn that produced
+       * `cliSpawnGeneration`. Absent when it did not resolve. */
+      cliInstallAtSpawn?: import('./services/cli-install-identity.js').ExecutableIdentity;
+      /** Exact object this generation exec'd (snapshot copy or pinned path). */
+      cliLaunchTarget?: string;
+      /** Identity of `cliLaunchTarget` captured before exec. */
+      cliLaunchTargetIdentity?: import('./services/cli-install-identity.js').ExecutableIdentity;
+      /** Content combination key of the exec'd object. */
+      cliLaunchComboKey?: string;
+      /** Private snapshot directory backing `cliLaunchTarget`, if any. */
+      cliSnapshotDir?: string;
+      /** Monotonic per-worker CLI spawn counter. Late attestations from an
+       * older spawn are rejected by the daemon handler. */
+      cliSpawnGeneration?: number;
+      /** Per-spawn statusline generation token injected as BOTMUX_STATUSLINE_GEN
+       *  for this CLI process generation (omitted on warm reattach / adopt). */
+      statuslineLaunchGen?: string;
+      /** The worker actually reattached a surviving pane instead of spawning a
+       *  fresh CLI; the daemon must roll back any speculative launch fence. */
+      statuslineReattach?: boolean;
       /** RPC app-server root. Tool subprocesses are descendants of this
        * sibling rather than of the viewer CLI. */
       enginePid?: number;
@@ -2447,7 +3167,13 @@ export type WorkerToDaemon =
       reasoningEffort: string | null;
       modelBackendVariant?: 'standard' | 'max' | null;
       traexAutoModelRuntime?: import('./services/traex-auto-model.js').TraexAutoModelRuntimeState;
+      /** True when re-seeded from historical pre-spawn conversation metadata rather than a live post-spawn turn. */
+      seeded?: boolean;
     }
+  /** Claude statusline effort.level, independent of the transcript's serving model.
+   * null means the current native session has no usable effort reading. */
+  | ({ type: 'claude_effort' } & import('./services/claude-effort-observer.js').ClaudeEffortObservation)
+  | ({ type: 'native_reasoning' } & import('./services/native-reasoning-observation.js').NativeReasoningObservation)
   /** OBSERVED FACTS about Claude Code's automatic model switching — never a
    * decision. `claudeSessionId` (always present) says WHICH Claude conversation
    * they are about; `fallback` is a `scope:"session"` switch record this worker
@@ -2466,6 +3192,8 @@ export type WorkerToDaemon =
       claudeSessionId: string;
       fallback?: ModelFallbackState | null;
       servingModel?: string;
+      /** True when re-seeded from historical pre-spawn transcript rather than a live post-spawn turn. */
+      seeded?: boolean;
     }
   | { type: 'native_session_title_generated'; title: string }
   | {
@@ -2474,10 +3202,20 @@ export type WorkerToDaemon =
     signal: string | null;
     logTail?: string;
     canParkDiagnostic?: boolean;
+    /** Presentation-only evidence that this TraeX generation never reached a prompt. */
+    traexStartupFailure?: boolean;
+    /** Fresh local CLI exited before readiness / opening argv turn evidence. */
+    startupFailure?: boolean;
     /** A Codex App thread is still owned by another app-server writer. */
     codexAppActiveWriter?: boolean;
     /** Linux bwrap sandbox could not create this namespace on this host. */
     sandboxNamespace?: 'pid' | 'user';
+    /** The CLI did not exit on its own: the shared tmux server holding its
+     *  pane was lost (crash / kill / replaced / unreachable). The daemon
+     *  handles every such exit of one server as ONE backend outage
+     *  (backend-outage-coordinator.ts), outside the per-session crash loop. */
+    /** tmux: `socketName` is the `-L` name (absent = default server); hc: the core's socket path. */
+    backendLost?: { backend: 'tmux' | 'hc'; kind: 'replaced' | 'gone' | 'unreachable'; socketName?: string };
     turnId?: string;
     dispatchAttempt?: number;
   }
@@ -2491,20 +3229,66 @@ export type WorkerToDaemon =
       rpcGeneration: string;
       eligible: boolean;
     }
-  | { type: 'prompt_ready' }
+  | {
+      type: 'prompt_ready';
+      /** Set ONLY by PTY adapters without an explicit turn_terminal producer
+       *  (e.g. Antigravity in default mode) when a started turn finishes at
+       *  an idle prompt and releases active turn authority. */
+      settledTurn?: { turnId: string; dispatchAttempt?: number };
+      /** Earlier started turns explicitly displaced in this worker before
+       *  `settledTurn` finished (e.g. cross-principal isolation disabled
+       *  envelope takeover). Never inferred from daemon ACK ordering. */
+      displacedTurns?: Array<{ turnId: string; dispatchAttempt?: number }>;
+    }
   /** Ack for prompt_cache_keepalive: queued into the CLI, or refused because
    *  the session is no longer quietly idle (pending input, prompt not ready…). */
   | { type: 'prompt_cache_keepalive_result'; injected: boolean; reason?: string }
   | { type: 'cli_runtime_version'; version: string }
+  /** Fresh local Codex process, never a reattachment to an existing pane. */
+  | ({ type: 'codex_model_launch' } & import('./services/codex-model-selection.js').CodexModelLaunchObservation)
+  /** Codex entered an internal responses_retry backoff on a model capacity error
+   *  observed from `<CODEX_HOME>/logs_<N>.sqlite` before any rollout terminal. */
+  | {
+      type: 'codex_capacity_retry';
+      turnId: string;
+      nativeSessionId: string;
+      model?: string;
+      codexTurnId?: string;
+      retryAttempt?: number;
+      maxRetries?: number;
+      retryDelaySec?: number;
+      observedAtMs: number;
+    }
   /** The CLI said its own install changed under the running process (Pi after
    *  a global upgrade: on-demand modules then fail with "Cannot find module").
    *  The daemon retires the worker once the current turn settles, so the next
    *  turn cold-starts on the new install. */
   | { type: 'cli_install_changed'; runningVersion: string; installedVersion: string }
+  /** A managed TRAE spawn is holding its input because another runtime with
+   *  incompatible content still occupies the shared physical skills cache.
+   *  The worker keeps waiting inside the gate; this is a status edge (the
+   *  daemon may surface it), never an input receipt. */
+  | {
+      type: 'traex_runtime_deferred';
+      /** RPC engages before spawnCli creates a pending runtime binding. Its
+       *  wait must not borrow the previous runtime's binding as episode proof. */
+      preBinding?: true;
+      blockers: Array<{ occupantId: string; comboKey: string; phase: 'starting' | 'running' | 'draining'; fixedPath?: boolean; pid?: number }>;
+      detail: string;
+      /** Turn this spawn is holding. Lets the daemon correct a scheduled run
+       *  that was already accounted as dispatched but whose worker is waiting
+       *  in the start gate (no input was accepted yet). */
+      turnId?: string;
+      dispatchAttempt?: number;
+    }
+  | { type: 'antigravity_account'; accountId: string | null; attemptId?: string }
   | { type: 'runner_build_ready'; runnerBuildId: string }
   | {
       type: 'restart_result';
       untouched?: true;
+      /** Actual adapter capability at the prompt-ready edge that settles this
+       *  attempt. The daemon must not infer it from the pre-restart init snapshot. */
+      reliableTurnTerminal?: boolean;
       topicEffort?: { model: string; effort: import('./services/codex-reasoning-effort.js').CodexReasoningEffort; variant: 'standard' | 'max' };
       attemptId: string;
       status: 'succeeded' | 'failed' | 'timed_out';
@@ -2513,12 +3297,65 @@ export type WorkerToDaemon =
   /** Worker 已处理 SessionStart 信号并建立 post-hook prompt evidence fence。
    *  daemon 收到后才结束 `botmux session-ready` HTTP 请求。 */
   | { type: 'session_ready_ack'; requestId: string }
-  | { type: 'screen_update'; content: string; status: ScreenStatus; usageLimit?: CliUsageLimitState; turnId?: string; dispatchAttempt?: number;
+  | { type: 'goal_update'; goal: import('./services/native-goal-state.js').NativeGoalState | null; turnId?: string; dispatchAttempt?: number; signature?: string }
+  /** A writable Web Terminal submitted input directly to the CLI. Carries no
+   *  input bytes: only the attribution idle-compact needs to distinguish a
+   *  person's turn from a local command's own repaint. */
+  | { type: 'terminal_input'; submitted: true; at: number }
+  | { type: 'screen_update'; content: string; status: ScreenStatus; usageLimit?: CliUsageLimitState; structuredNativeGatewayLimit?: true; expiredAntigravityQuota?: CliUsageLimitState; antigravityQuotaCursor?: import('./services/antigravity-quota-state.js').AntigravityQuotaRecoveryCursor; turnId?: string; dispatchAttempt?: number; failureAfterFinalDelivered?: true;
+      /** Authoritative Claude viewport observation, never inferred from cropped card text. */
+      claudeBillingPromptActive?: boolean;
+      /** Worker 已从完整权威视口确认正常输入框，不能由裁剪后的卡片文本推断。 */
+      usageLimitRecovery?: 'antigravity-ready-composer';
+      /** The worker reattached an already-running persistent CLI rather than
+       *  spawning a new one. Lets the daemon preserve that CLI's in-flight
+       *  prompt-cache keep-alive attribution across worker replacement. */
+      persistentReattach?: true;
+      /** Set ONLY on the working frame a Web Terminal / sandbox hook
+       *  direct-submit publishes via the worker's clearTurnId path: real new
+       *  work that belongs to no managed turn. It explicitly reopens the card
+       *  to working after a post-terminal idle correction. A prompt-cache
+       *  keep-alive also clears the turn id but never sets this, so it cannot
+       *  flip a settled card back to working. Omitted everywhere else. */
+      directSubmit?: boolean;
       /** The main turn has ended but this many background tasks it launched are
        *  still running (card: 「主回合已结束 · 后台子任务运行中（N）」). Omitted
        *  otherwise. Never changes the reported status; the card shows it and the
        *  idle-worker sweeper will not suspend a session while it is set. */
-      backgroundTasks?: number }
+      backgroundTasks?: number;
+      /** Set when a non-persistent Monitor is still running while a suppressed
+       *  intermediate wake temporarily dropped `backgroundTasks` to 0. Keeps
+       *  the launching turn's held CoT bubble open on working/idle frames
+       *  without altering `ds.backgroundTaskCount`. */
+      cotHoldForBackground?: true;
+      /** Claude's one-shot away summary is waiting or blurred. Automatic
+       *  compact must defer maintenance input rather than restore focus and
+       *  cancel it. Always emitted by current workers; absent = older worker. */
+      awaySummaryPending?: boolean;
+      /** Native Claude session the two request clocks below belong to. A
+       *  transcript rotation changes this identity and makes the daemon drop
+       *  the previous conversation's timestamps before merging the new ones. */
+      modelRequestSessionId?: string;
+      /** Start (epoch ms) of the main conversation's latest served model
+       *  request this worker has read from the Claude transcript, whoever sent
+       *  it (a botmux turn, a background-task wake, a keep-alive, a plugin).
+       *  The prompt cache stays warm an hour from it; the idle auto-compact
+       *  uses it as its cache window. Omitted until one is seen. */
+      lastModelRequestAt?: number;
+      /** Completion (epoch ms) of the latest served response, leaving out idle
+       *  upkeep (botmux's own prompt-cache keep-alive, a plugin's prompt): the
+       *  session was last in use then (a person, a Lark message, a background
+       *  task waking the model, a scheduled fire). Response-generation time is
+       *  busy, so unlike the cache clock this is NOT the request start. The
+       *  wire name is kept for compatibility. Omitted until one is seen. */
+      lastActivityRequestAt?: number }
+  /** The CLI's own next-input suggestion on an idle screen (Claude Code's
+   *  greyed-out prompt suggestion), sent when it appears or changes. turnId is
+   *  the turn that just ended; the daemon shows it on that turn's last card. */
+  | { type: 'prompt_suggestion'; text: string; turnId?: string; dispatchAttempt?: number; editable?: true }
+  /** The CLI's own recap of the session (Claude Code's transcript away
+   *  summary), written while idle after a turn; turnId is that turn. */
+  | { type: 'cli_recap'; text: string; turnId?: string; dispatchAttempt?: number }
   /** Redacted execution observation for the daemon notification clock only. */
   | { type: 'turn_progress'; turnId: string; dispatchAttempt?: number; stage: import('./services/cli-progress-notice.js').ProgressStage }
   /** Incremental model thinking (CoT) attributed to an active Lark turn.
@@ -2529,6 +3366,8 @@ export type WorkerToDaemon =
    * Claude (transcript attribution) and Codex (bridge-queue cot observer)
    * bridges. Cosmetic channel: it must never influence turn
    * settlement, final_output attribution, or durable receipts. */
+  /** Cosmetic closure when a structured attribution lease retires without a task terminal. */
+  | { type: 'turn_display_retired'; turnId: string; dispatchAttempt?: number; message: string; silent?: boolean; noticeId?: string }
   | { type: 'thinking_update'; sessionId?: string; entries: CotEntry[]; turnId: string; dispatchAttempt?: number }
   /** A confirmed steer retired this exact timeline. Cosmetic only: this is
    * not a turn_terminal or a successful durable-delivery receipt. */
@@ -2536,19 +3375,51 @@ export type WorkerToDaemon =
   /** Executor-observed Codex tier, bound to this worker + rollout generation.
    * `null` explicitly clears any previous generation's snapshot. */
   | { type: 'codex_service_tier'; snapshot: CodexServiceTierSnapshot | null }
-  | { type: 'error'; message: string; turnId?: string; dispatchAttempt?: number; sandboxNamespace?: 'pid' | 'user' }
+  | { type: 'error'; message: string; turnId?: string; dispatchAttempt?: number; sandboxNamespace?: 'pid' | 'user'; workflowLogLimit?: true; /** Workflow worker only: Claude cleared the node's `/goal` (claude-transcript ClaudeGoalAbortWatch). */ goalAborted?: true }
   | { type: 'bridge_source_session'; bridge: 'hermes'; sourceSessionId: string }
   /** Worker observed a successful explicit `botmux send` for this turn, so
    * the daemon should treat listener-preview runs as visibly replied even
    * though transcript fallback output is suppressed to avoid duplicates. */
-  | { type: 'explicit_reply_observed'; turnId: string; messageId?: string; responseKind?: TurnSendKind; terminalCarrier?: TurnTerminalCarrierKind }
+  | { type: 'explicit_reply_observed'; turnId: string; messageId?: string; responseKind?: TurnSendKind; terminalCarrier?: TurnTerminalCarrierKind;
+      attachmentsExpected?: number;
+      deliveryReceipt?: import('./services/bridge-fallback-gate.js').BridgeSendMarker['deliveryReceipt'];
+      dispatchAttempt?: number;
+      deliveryKind?: import('./services/bridge-fallback-gate.js').BridgeSendMarker['deliveryKind'];
+      targetChatId?: string;
+      targetRootMessageId?: string;
+      targetSessionId?: string;
+      terminalIndependent?: true;
+      replyCardResponseKind?: TurnSendKind }
   | { type: 'tui_prompt_resolved'; selectedText?: string; cardMessageId?: string; turnId?: string; dispatchAttempt?: number }
   | { type: 'tui_prompt_submit_failed'; cardMessageId?: string; stuckNonce?: number; turnId?: string; dispatchAttempt?: number }
-  | { type: 'stuck_warning'; elapsedMs: number; snapshot: string; matchedPattern?: string; turnId?: string; dispatchAttempt?: number; cliLifetime?: number }
+  | { type: 'stuck_warning'; elapsedMs: number; snapshot: string; matchedPattern?: string; turnId?: string; dispatchAttempt?: number; cliLifetime?: number;
+      /** Why the card is raised. Absent = 'turn_stalled' (the StuckDetector
+       *  path that predates the field). 'input_held': a queued message is
+       *  being held off a blocking page; 'submit_unconfirmed': a written
+       *  message was never confirmed and the page explains why. */
+      reason?: 'turn_stalled' | 'input_held' | 'submit_unconfirmed';
+      /** Bounded plain-text bottom of the screen (core/stuck-page-catalog
+       *  stuckScreenTail) for the card. Only from an authoritative backend. */
+      screenTail?: string;
+      /** Already-localised context line shown above the page explanation
+       *  (e.g. the submit_unconfirmed notice this card replaces). */
+      noticeText?: string }
   | { type: 'stuck_warning_expired'; nonce: number; turnId?: string; dispatchAttempt?: number }
-  | { type: 'tui_keys_delivered'; nonce: number; turnId?: string; dispatchAttempt?: number }
+  | { type: 'tui_keys_delivered'; nonce: number; turnId?: string; dispatchAttempt?: number;
+      /** Key that was written (stuck cards only). */
+      key?: string;
+      /** Page re-classified on a fresh capture shortly after the key landed;
+       *  absent = no known blocking page any more. Only reported together
+       *  with afterScreenTail when the capture was authoritative. */
+      afterPageType?: string;
+      afterScreenTail?: string;
+      /** False when the post-key capture could not be taken. */
+      afterObserved?: boolean }
 
-  | { type: 'screenshot_uploaded'; imageKey: string; status: ScreenStatus; usageLimit?: CliUsageLimitState; turnId?: string; dispatchAttempt?: number;
+  | { type: 'screenshot_uploaded'; imageKey: string; status: ScreenStatus; usageLimit?: CliUsageLimitState; expiredAntigravityQuota?: CliUsageLimitState; antigravityQuotaCursor?: import('./services/antigravity-quota-state.js').AntigravityQuotaRecoveryCursor; turnId?: string; dispatchAttempt?: number;
+      usageLimitRecovery?: 'antigravity-ready-composer';
+      /** Same live-CLI reattach evidence as screen_update. */
+      persistentReattach?: true;
       /** capture_identity revision this frame was captured under (bound before
        *  the first await). Absent only from pre-capture-identity workers. */
       captureRevision?: number }
@@ -2557,6 +3428,10 @@ export type WorkerToDaemon =
    *  worker process; undefined turnId/attempt is a meaningful tuple. Not an
    *  input receipt: input_received/input_committed keep their own semantics. */
   | { type: 'capture_identity'; revision: number; turnId?: string; dispatchAttempt?: number }
+  /** Not a user notice: inputs the previous CLI had not finished were
+   *  re-queued to this one. The daemon shows it only on a backend-outage
+   *  status card (the outcome of the turn the outage cut). */
+  | { type: 'inflight_requeued'; count: number; message: string }
   | { type: 'user_notify'; message: string; turnId?: string; dispatchAttempt?: number; /** Identifies the Codex App no-progress nudge so the daemon can apply the
       * per-bot `noProgressNotify.enabled` mute against the LIVE registry (an
       * already-stalled turn is silenced immediately, no worker round-trip). */
@@ -2565,8 +3440,51 @@ export type WorkerToDaemon =
          *  re-renders the status card from its current state: a single
          *  working→idle edge PATCH may have been lost, and nothing else would
          *  ever correct a card still claiming the unsubmitted turn runs. */
-        | 'input_not_submitted' }
+        | 'input_not_submitted'
+        /** A structured input retired without a transcript start; only its UI ends. */
+        | 'structured_turn_not_collected'
+        /** Claude's own permission dialog seen on screen (claudeActionPrompt). The
+         *  daemon drops it while the PermissionRequest hook's card is pending. */
+        | 'claude_permission_prompt'
+        /** The CLI's resume was demoted to a fresh session. The worker reports
+         *  the FACT on every demotion; the daemon decides whether to speak
+         *  (per-session latch + history gate) and composes the copy. A worker
+         *  is reforked on every `/restart`, so it cannot own that latch. */
+        | 'resume_fallback'
+        /** A resumed CLI reported what the previous process left unfinished
+         *  (restart-interruption.ts). During a backend outage the daemon folds
+         *  it into the topic's single outage status card. */
+        | 'restart_interruption'
+        /** A known startup dialog (folder trust, login, …) holds a CLI that was
+         *  never input-ready. Chat sessions deliver it as plain text like an
+         *  unkinded notice; the v3 workflow pool fails the node on it. */
+        | 'cli_startup_blocked';
+      /** `kind='cli_startup_blocked'`: which dialog matched (core/cli-startup-blocker). */
+      startupBlocker?: Pick<import('./core/cli-startup-blocker.js').CliStartupBlocker, 'kind' | 'rule' | 'folder'>;
+      /** Durable missing-final notice UUID. The worker retries until the daemon's
+       * persisted notice record acknowledges it; older notices omit this field. */
+      noticeId?: string
+      /** Permission prompt persisted across fresh worker captures; no daemon-side grace needed. */
+      permissionPromptStable?: boolean;
+      /** Bounded plain-text bottom of the screen for an input_not_submitted
+       *  notice (core/stuck-page-catalog stuckScreenTail). The daemon renders
+       *  the notice as a card with this text; absent = plain text as before. */
+      screenTail?: string
+      /** `kind='resume_fallback'`: which tier demoted the launch. */
+      resumeTier?: import('./services/resume-fallback-notice.js').ResumeFallbackTier
+      /** `kind='resume_fallback'`: the worker's demotion reason (log only). */
+      resumeReason?: string
+      /** `kind='resume_fallback'`: false when nothing user-visible was lost
+       *  (claude-family first-turn launch recovery with no transcript ever). */
+      resumeLost?: boolean }
   | { type: 'turn_interrupt_result'; requestId: string; turnId: string; delivered: boolean; reason?: 'stale_turn' | 'unsupported' | 'delivery_failed' | 'fork_pending' }
+  /** Receipt of `stop_active_turn`. `sent` only means Ctrl-C reached a turn
+   * the provider had natively started; that turn's own `turn_terminal` says
+   * whether it stopped. */
+  | { type: 'stop_active_turn_result'; requestId: string; turnId?: string; outcome: 'sent' | 'not_ready' | 'no_active_turn' | 'unknown' }
+  /** In-turn controls negotiated by the live Remote Runner provider. */
+  | { type: 'active_turn_controls'; steer: boolean; interrupt: boolean }
+  | { type: 'queued_turn_cancel_result'; requestId: string; turnId: string; status: 'queued_removed' | 'restart_required' | 'not_found' }
   /** A normal success acknowledgement for one app-server accepted steer.
    * `appTurnId` is diagnostic/protocol identity; `turnId` is the immutable
    * botmux/Lark reply route. This must never enter the attention path. */
@@ -2581,6 +3499,25 @@ export type WorkerToDaemon =
     source: 'clipboard' | 'screen';
     turnId?: string;
   }
+  | { type: 'antigravity_btw_result'; messageId: string; question: string } & (
+    | { answer: string }
+    | { reason: 'busy' | 'unavailable' | 'unconfirmed' }
+  )
+  /** Adopt: the reply to a Lark message Claude Code folded into the running
+   *  turn (a mid-turn system reminder). Sent as soon as the model moved on
+   *  from it, or when the host turn ends if it never did. `turnId` is the
+   *  folded message's turn; presentation only — its terminal still follows
+   *  the host turn's. `replyUuid` is the transcript record the answer ends
+   *  at (stable across re-sends, so it keys the provider's idempotency);
+   *  `source: 'thinking'` marks an answer the model gave only in a thinking
+   *  summary. `turnReply` marks the reply as the turn's final: a Claude
+   *  folded turn has no other output, and under transcript delivery no
+   *  completion receipt needs a carrier it can be written into. A Codex
+   *  steered turn still ends with its own final, so it never sets this.
+   *  `progress` (Codex): not an answer to a folded message but what the model
+   *  said to this turn mid-work before going back to it; the turn's own
+   *  final still follows. */
+  | { type: 'absorbed_reply'; turnId: string; dispatchAttempt?: number; answer: string; replyUuid: string; source: 'text' | 'thinking'; turnReply?: true; progress?: true }
   | { type: 'receiver_reset_ready'; sessionId: string; turnId: string; dispatchAttempt: number }
   /** Runtime lease recovery ACK. Emitted only after the exact durable attempt
    * was either removed from the worker queue or its owned CLI was fenced. */
@@ -2591,7 +3528,7 @@ export type WorkerToDaemon =
       dispatchAttempt: number;
       disposition: 'queued_removed' | 'cli_fenced';
     }
-  | { type: 'managed_turn_origin'; sessionId: string; capability: string; policyCapability?: string; originChannelId?: string; turnId?: string; dispatchAttempt?: number; trustedCaller?: TrustedCaller | null; identityTurnId?: string; linkRefMode?: 'observe' | 'enabled' }
+  | { type: 'managed_turn_origin'; sessionId: string; capability: string; policyCapability?: string; originChannelId?: string; turnId?: string; dispatchAttempt?: number; trustedCaller?: TrustedCaller | null; identityTurnId?: string; speakers?: TurnSpeaker[]; provenanceIncomplete?: true; linkRefMode?: 'observe' | 'enabled' }
   /** Worker→daemon single-source identity storage decision, sent right after
    *  the worker resolved the actual spawn (or RPC engine): the effective model
    *  plus the spawn facts it was derived from. The daemon publishes identity
@@ -2600,8 +3537,10 @@ export type WorkerToDaemon =
    *  model switch (e.g. BOTMUX_SANDBOX changed before a restart) converges. */
   | {
       type: 'session_identity_decision';
+      attestedLoopback?: boolean;
       sessionId: string;
       model: IdentityStorageModel;
+      cliExecution?: import('./core/cli-execution-mode.js').WorkerCliExecution;
       /** Whether a local sandbox actually wraps the spawned process. */
       sandboxEngaged: boolean;
       /** Whether the daemon loopback is reachable inside the spawn. */
@@ -2642,19 +3581,68 @@ export type WorkerToDaemon =
        *  reached a final assistant turn; it does not imply any Lark fallback
        *  message was posted (silent/suppressed turns also complete). */
       status: 'completed' | 'failed' | 'cancelled' | 'ambiguous';
+      /** Background tasks (agents, workflows, shells, monitors) still running
+       *  when a `completed` turn ended. Absent means none. */
+      backgroundTasks?: number;
+      /** Worker intentionally retains this turn's managed-origin authority past
+       *  foreground terminal while owned finite background task(s) or their wake-up
+       *  micro-turn remain active. Daemon skips its defense-in-depth wipe of
+       *  `ds.managedTurnOrigin` (and retains `ds.activeInteractiveTurn` under XPI=ON);
+       *  a later `managed_turn_origin_revoked` (or new origin / CLI exit / worker exit)
+       *  clears it. Older workers omit this field (fail closed). */
+      authorityHeldForBackground?: true;
       errorCode?: string;
+      /** With `errorCode: 'safe_composer_required'` only: why the worker
+       *  refused the unattended maintenance write. Absent from older workers;
+       *  a value this daemon does not know reads as absent. */
+      composerRefusal?: string;
+      continuationFailure?: import('./services/session-contract.js').RuntimeExecutionContinuationFailure;
+      /** True when this terminal came from a provider-owned turn recovered
+       * during resume rather than freshly submitted by this worker. */
+      recoveredRemoteTurn?: true;
+      /** True when this failed/ambiguous terminal arrived after an explicit
+       *  `responseKind === 'final'` outbound reply was already confirmed
+       *  delivered for this exact turn/attempt/generation. */
+      failureAfterFinalDelivered?: true;
       /** Provider-neutral recovery hint. Only an explicit true authorizes the
        * daemon's bounded ordinary-turn continuation policy. */
       retryable?: boolean;
-      /** Positive silence evidence. Only set to 'nothing_to_send' when the
-       *  worker's bridge gate deliberately suppressed this turn as genuine
-       *  silence (the model terminated with a bare nothing-to-send sentinel and
-       *  no `botmux send`). It is the ONLY signal a durable/async caller may use
-       *  to settle a turn as completed-with-empty-output. Absent on every other
-       *  `completed` terminal — including the RPC-hydration timeout path, which
-       *  emits `completed` with no final_output after fs-lag and must NOT be
-       *  read as silence (that would mask a real, still-arriving answer). */
-      outputDisposition?: 'nothing_to_send';
+      /** Positive no-output evidence, keyed by cause. Consumers must treat an
+       *  unknown value exactly like an ABSENT one (settle only on the exact
+       *  value you positively know), so new members stay backward-safe for
+       *  older daemons.
+       *  - 'nothing_to_send': the worker's bridge gate deliberately suppressed
+       *    this turn as genuine silence (the model terminated with a bare
+       *    nothing-to-send sentinel and no `botmux send`). It is the ONLY signal
+       *    that lets a durable/async caller settle the turn as
+       *    completed-with-empty-output.
+       *  - 'boundary_unobserved': the claude transcript bridge popped a real
+       *    (non-local) turn at a screen-idle boundary WITHOUT observing any
+       *    transcript terminal (`!terminalObserved`: neither an assistant
+       *    stop_reason/API-error record nor a next-turn-start compatibility
+       *    boundary), WITHOUT emitting `final_output` / observing an explicit
+       *    final `botmux send`, and WITHOUT silence evidence. The dominant
+       *    cause is the CLI dying mid-turn (killed/crashed): the frozen pane
+       *    then looks idle to the screen detector, so this boundary is a
+       *    heuristic, not proof the model finished. An HTTP async/wait caller
+       *    must settle this fail-closed — no output was ever observed; the
+       *    claude bridge guarantees `final_output` precedes this terminal, so
+       *    no answer can still arrive.
+       *  - 'empty_answer': a structured, observed terminal had no answer on a
+       *    turn admitted with a required IM reply. It is neither delivery nor silence.
+       *  - 'explicit_final_delivered': the claude transcript bridge popped a
+       *    real (non-local) turn without transcript terminal evidence, but an
+       *    explicit final `botmux send` marker proves the answer was delivered
+       *    over IM and no `final_output` was emitted (the HTTP channel has no
+       *    captured content). HTTP wait/async callers settle
+       *    completed-with-empty-output — the turn is delivered, just not over
+       *    the HTTP transport. Rides the terminal so a restarted daemon still
+       *    converges instead of leaving the trigger `running`.
+       *  Absent on every other `completed` terminal — including the
+       *  RPC-hydration timeout path, which emits `completed` with no
+       *  final_output after fs-lag and must NOT be read as silence or as a dead
+       *  turn (that would mask a real, still-arriving answer). */
+      outputDisposition?: 'nothing_to_send' | 'empty_answer' | 'boundary_unobserved' | 'explicit_final_delivered';
       /** Wall-clock epoch ms at which the CLI turn actually reached its native
        *  terminal. Absent when the emitter cannot vouch for a real instant, in
        *  which case the recorder falls back to its own write time (which is NOT
@@ -2667,12 +3655,66 @@ export type WorkerToDaemon =
        *  instant is unknown — an absent duration is honest, a fabricated one is
        *  not. Always a non-negative integer when present. */
       durationMs?: number;
+      /** Non-completed terminals only, when the worker has it: the provider's
+       *  raw error text (Claude's API-error record, a structured bridge's
+       *  error summary), masked and clipped (services/turn-failure-diagnostics). */
+      errorDetail?: string;
+      /** Non-completed terminals only: the CLI screen's last rows when the
+       *  turn ended, masked and clipped. */
+      screenTail?: string;
+      /** Retryable failures only: epoch ms at which the provider's own error
+       *  text said the request may be retried (gateway "available at …",
+       *  Retry-After, "try again in 30s"). A scheduling hint for the daemon's
+       *  ordinary-turn recovery, which re-validates it. */
+      providerRetryAtMs?: number;
+      /** Non-completed terminals only: transcript time of the last request the
+       *  provider answered before this failure — when its prompt cache was last
+       *  refreshed. Bounds how long a recovery is worth waiting. */
+      providerLastSuccessAtMs?: number;
+      /** `failed` Claude Code terminals only: the transcript's last turn is this
+       *  turn's input answered by API errors alone — no tool call, no text. The
+       *  next input may cut it out instead of stacking on top (see
+       *  services/failed-turn-rewind.ts). */
+      directFailure?: true;
+      traexPromptCheckpoint?: import("./services/traex-prompt-checkpoint.js").TraexPromptCheckpoint;
+      /** Covered mid-turn absorbed member turn IDs folded into this host turn's
+       *  single execution (Claude `attachment(queued_command)`). Lets the daemon
+       *  register merged-turn membership before member terminals arrive. */
+      absorbedTurnIds?: string[];
+      /** Set on a turn folded mid-turn into an already-running host turn. */
+      absorbedIntoTurnId?: string;
+      absorbedIntoDispatchAttempt?: number;
+      /** Deterministic worker classification of whether this absorbed member was
+       *  covered by its host turn's execution/final, or must stay standalone. */
+      absorbedCoverage?: import('./core/turn-absorption.js').AbsorbedTurnCoverage;
+      /** Set on a structured-bridge turn (Codex/TraeX) whose final was already
+       *  delivered under a proven superseded predecessor turn. */
+      supersededFinalDelivered?: true;
+    }
+  | {
+      /** Outcome of a message's {@link FailedTurnRewindDirective}, sent before
+       *  the message reaches the CLI: `rewound` = the failed turn was cut and
+       *  the directive's content is what the CLI gets; `declined` = nothing
+       *  was cut and the message's own content goes in as usual. */
+      type: 'failed_turn_rewind';
+      turnId: string;
+      failedTurnId: string;
+      outcome: 'rewound' | 'declined';
+      /** The final rewritten input no longer uses its sidecar. */
+      inlineEnvelope?: true;
+      reason: string;
     }
   | { type: 'adopt_preamble'; userText: string; assistantText: string; turnId?: string }
   | { type: 'deferred_topic_materialized'; sessionId: string; turnId: string; rootMessageId: string }
   | { type: 'riff_access_url'; accessUrl: string; directAccessUrl?: string; turnId?: string; dispatchAttempt?: number }
   | { type: 'riff_task_id'; taskId: string | null }
   | { type: 'remote_backend_state'; state: RemoteRunnerBackendState }
+  | { type: 'remote_orphan_verdict'; verdict: import('./adapters/backend/remote-runner-protocol.js').RemoteRunnerOrphanVerdict }
+  | { type: 'remote_final_acknowledged'; turnId: string; ok: boolean }
+  | { type: 'remote_startup_progress'; stage: string | null; turnId?: string; dispatchAttempt?: number }
+  | { type: 'remote_turn_notice'; turnId?: string; notice: 'model_slow' | 'model_retrying' }
+  | { type: 'remote_turn_activity'; turnId?: string; kind: string }
+  | { type: 'remote_turn_todos'; turnId?: string; todos: import('./adapters/backend/remote-runner-protocol.js').RemoteRunnerTurnTodos }
   | { type: 'remote_usage'; usage: RemoteRunnerUsageReport }
   | {
       type: 'remote_shutdown_result';

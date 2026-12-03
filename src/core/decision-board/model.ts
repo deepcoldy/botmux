@@ -9,6 +9,7 @@
  */
 import type { Locale } from '../../i18n/types.js';
 import { chatAppLink, larkHosts, type Brand } from '../../im/lark/lark-hosts.js';
+import { compactNoticeCard, escapeNoticeMarkdown, noticeItemLink, noticeMarkdownLink } from './notice-card.js';
 
 export const BOARD_STATES = ['decide', 'accept', 'active', 'waiting', 'done', 'closed'] as const;
 export type BoardState = typeof BOARD_STATES[number];
@@ -62,7 +63,11 @@ export interface BoardLink {
 export type BoardChatCheck = 'verified' | 'unverified';
 
 export type BoardActor = 'steward' | 'owner' | 'system';
-export type BoardEventKind = 'create' | 'note' | 'state' | 'edit' | 'decision' | 'reply' | 'attach' | 'link' | 'hint';
+/**
+ * draft：owner 没提交的草稿，在这一项离开待拍板、结束或换了问题 / 选项时收进历史留底（不是决定，没有发给管家，
+ * 管家的 `board show` 也不列出来）。
+ */
+export type BoardEventKind = 'create' | 'note' | 'state' | 'edit' | 'decision' | 'reply' | 'attach' | 'link' | 'hint' | 'draft';
 
 /**
  * 这一项什么时候可以关：
@@ -125,6 +130,13 @@ export interface BoardItem {
   nextCheckAt?: number;
   /** 后台巡检当前给的提示；没有提示时缺省。 */
   hint?: BoardHint;
+  /**
+   * 上级事项（`--parent`）：这一项是它的一部分（子任务），可以多层。和依赖（等它先做完）不是一回事，
+   * 见 overview.ts。没有上级时缺省。
+   */
+  parentSeq?: number;
+  /** 管家写的「在等谁」（`--waiting-on`），如「PR 作者」「评审群双审」「外部团队」；没写时缺省。 */
+  waitingOn?: string;
 }
 
 export interface BoardEvent {
@@ -150,6 +162,10 @@ export interface BoardFile {
   createdAt: number;
 }
 
+/**
+ * owner 的草稿（一项一份）。只在它写给的那一轮拍板还在时算待提交：这一项离开待拍板、结束，或问题 / 选项
+ * 换了，就收进历史（kind = draft），不再出现在「提交 N 项」里。
+ */
 export interface BoardDraft {
   seq: number;
   author: string;
@@ -173,6 +189,16 @@ export interface BoardBatch {
   turnId?: string;
   deliveredAt?: number;
   error?: string;
+  /** 从哪里提交的：飞书拍板卡片为 'card'，本机外部客户端（`botmux owner-board`）为 'local'；缺省 = 网页看板。 */
+  source?: BatchSource;
+}
+
+/** 批次来源：网页看板（缺省）、管家群里的拍板卡片，或本机外部客户端。 */
+export type BatchSource = 'web' | 'card' | 'local';
+
+/** 一项一批、点了就交的来源（卡片、本机客户端）：同一项以后提交的为准。 */
+export function isInstantBatchSource(source: BatchSource | string | null | undefined): boolean {
+  return source === 'card' || source === 'local';
 }
 
 export interface BoardDecision {
@@ -183,6 +209,13 @@ export interface BoardDecision {
   fileIds: string[];
   itemRev: number;
   handledAt?: number;
+  /**
+   * 同一项后来又提交了决定（卡片、本机客户端参与时以后提交的为准）：覆盖它的批次号。还没送到管家时同时记
+   * handledAt（作废）；已送到的仍待执行，由管家按实际情况 --handled。
+   */
+  supersededBy?: number;
+  /** 决定时待拍板内容（问题 + 选项 + 推荐）的指纹；旧数据没有。 */
+  askKey?: string;
 }
 
 // ─── 字段上限 ───────────────────────────────────────────────────────────────
@@ -422,10 +455,20 @@ export interface StewardConfig {
    */
   autoJoinSoloGroups?: boolean;
   /**
+   * 事项进入待拍板（或改了选项）时，往管家群发一张能直接点选项的拍板卡片，之后原地更新。
+   * 默认开，只在关掉时写 `false`。
+   */
+  decisionCards?: boolean;
+  /**
    * 后台巡检（几分钟一次，不调模型）找出可以关 / 可以推进 / 过了复查时间的事项：在这一项上标提示、
    * 记一条历史，并给管家会话发一条合并的短通知。只提示，不改状态。默认关，只在打开时写 `true`。
    */
   closeHints?: boolean;
+  /**
+   * 事项关联的群里有一轮结束、举手或中断时，在这一项上标「子任务已交付 / 等人处理 / 中断」，
+   * 并给管家会话发一条合并的短通知。只提示，不改状态。默认关，只在打开时写 `true`。
+   */
+  taskHints?: boolean;
 }
 
 export const STEWARD_GUIDE_TEXT_MAX = 20_000;
@@ -440,7 +483,7 @@ export function normalizeStewardConfig(raw: unknown):
   if (raw === null || raw === undefined) return { ok: true, value: null };
   if (typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, reason: 'steward 必须是对象' };
   const r = raw as Record<string, unknown>;
-  const known = new Set(['enabled', 'chatId', 'guideMode', 'guideText', 'autoJoinNewGroups', 'autoJoinSoloGroups', 'closeHints']);
+  const known = new Set(['enabled', 'chatId', 'guideMode', 'guideText', 'autoJoinNewGroups', 'autoJoinSoloGroups', 'closeHints', 'decisionCards', 'taskHints']);
   const unknown = Object.keys(r).filter(k => !known.has(k));
   if (unknown.length) return { ok: false, reason: `steward 有未知字段：${unknown.join(', ')}` };
   if (r.enabled !== undefined && typeof r.enabled !== 'boolean') return { ok: false, reason: 'steward.enabled 必须是布尔值' };
@@ -450,8 +493,14 @@ export function normalizeStewardConfig(raw: unknown):
   if (r.autoJoinSoloGroups !== undefined && r.autoJoinSoloGroups !== null && typeof r.autoJoinSoloGroups !== 'boolean') {
     return { ok: false, reason: 'steward.autoJoinSoloGroups 必须是布尔值' };
   }
+  if (r.decisionCards !== undefined && r.decisionCards !== null && typeof r.decisionCards !== 'boolean') {
+    return { ok: false, reason: 'steward.decisionCards 必须是布尔值' };
+  }
   if (r.closeHints !== undefined && r.closeHints !== null && typeof r.closeHints !== 'boolean') {
     return { ok: false, reason: 'steward.closeHints 必须是布尔值' };
+  }
+  if (r.taskHints !== undefined && r.taskHints !== null && typeof r.taskHints !== 'boolean') {
+    return { ok: false, reason: 'steward.taskHints 必须是布尔值' };
   }
   let chatId: string | undefined;
   if (r.chatId !== undefined && r.chatId !== null && r.chatId !== '') {
@@ -482,10 +531,13 @@ export function normalizeStewardConfig(raw: unknown):
     ...(guideText ? { guideText } : {}),
     ...(r.autoJoinNewGroups === false ? { autoJoinNewGroups: false } : {}),
     ...(r.autoJoinSoloGroups === true ? { autoJoinSoloGroups: true } : {}),
+    ...(r.decisionCards === false ? { decisionCards: false } : {}),
     ...(r.closeHints === true ? { closeHints: true } : {}),
+    ...(r.taskHints === true ? { taskHints: true } : {}),
   };
   if (!value.enabled && !value.chatId && !value.guideMode && !value.guideText
-    && value.autoJoinNewGroups !== false && value.autoJoinSoloGroups !== true && value.closeHints !== true) {
+    && value.autoJoinNewGroups !== false && value.autoJoinSoloGroups !== true && value.closeHints !== true
+    && value.decisionCards !== false && value.taskHints !== true) {
     return { ok: true, value: null };
   }
   return { ok: true, value };
@@ -505,9 +557,19 @@ export function stewardReady(cfg: StewardConfig | undefined): cfg is StewardConf
   return !!cfg?.enabled && !!cfg.chatId;
 }
 
+/** 要不要往管家群发拍板卡片：管家可用（开关开 + 选了管家群）且没关「飞书卡片拍板」。 */
+export function stewardDecisionCardsOn(cfg: StewardConfig | undefined): cfg is StewardConfig & { chatId: string } {
+  return stewardReady(cfg) && cfg.decisionCards !== false;
+}
+
 /** 后台巡检开着：管家开着、选了管家群（通知要有地方投）、且打开了 closeHints。 */
 export function stewardCloseHintsOn(cfg: StewardConfig | undefined): boolean {
   return stewardReady(cfg) && cfg.closeHints === true;
+}
+
+/** 子任务提醒开着：管家可用（开关开 + 选了管家群）且打开了 taskHints。 */
+export function stewardTaskHintsOn(cfg: StewardConfig | undefined): cfg is StewardConfig & { chatId: string } {
+  return stewardReady(cfg) && cfg.taskHints === true;
 }
 
 /**
@@ -518,6 +580,9 @@ export function stewardJoinsNewGroups(cfg: StewardConfig | undefined, chat: { so
   if (cfg?.enabled !== true || cfg.autoJoinNewGroups === false) return false;
   return chat.soloGroup ? cfg.autoJoinSoloGroups === true : true;
 }
+
+/** 拍板卡片上最多放几个选项按钮；更多时卡片只给看板链接。 */
+export const DECISION_CARD_MAX_OPTIONS = 6;
 
 // ─── 管家规则（`botmux board guide`）────────────────────────────────────────
 // 不常驻：管家群里只有一行提示（renderStewardHintBlock），正文按需由 guide 输出。
@@ -534,12 +599,14 @@ const GUIDE_PRESET_ZH = `你是 owner 的管家，帮 owner 推进他交代的�
   确实没有群（只有 issue、还没开工、你自己处理）：写明原因 \`--no-chat "<原因>"\`，看板上显示「无群：<原因>」。
   群查不到时会拒绝写入：先核对群 ID；确实要先写上，加 \`--allow-unverified-chat\`（看板上标「未核实」）。
 - 已经有的用 \`botmux board set\` 更新，不重复建。\`botmux board list\` 里标「缺群」的项，补上群（\`set <编号> --link chat=oc_…\`）或无群原因。交代得不清楚的，先在群里问清楚。
+- 大任务拆成几步时，每一步建一项挂到大任务下面：\`--parent <大任务编号>\`（可以多层，\`--parent none\` 取消）。父子是「它是我的一部分」，依赖（\`--depends-on\`）是「等它先做完」：一项不能依赖自己的上级。子任务都结束后，看板会标出大任务「可以收尾」，核对后把大任务改成 done。
 
 ## 推进
 - 默认用你自己的 bot 身份到相关群发消息推进：\`botmux send --chat-id <群> --top-level --mention <open_id:名字> "…"\`。
   一条消息只 @ 一个 bot，@ 放在句首；对方正在工作就先不发，记进历史，下次再发；短时间内催过、对方没有新进展的，不重复催。
 - 看现场：\`botmux history --session-id <会话> --scope chat\`，以及仓库自己的工具（如 gh）。
 - 进展和卡点及时回写：\`botmux board set <编号> --state … --stage … --progress …\`，一句话用 \`--note\` 进历史。
+- 在等别人（PR 作者、评审、外部团队）时改成 waiting，写清在等谁和什么时候再看：\`--state waiting --waiting-on "PR 作者 改评审意见" --next-check +2d\`。暂时搁置的也这样写（waiting + \`--next-check\`），看板总览把它归到「暂时搁置」，到点移到「过了复查时间」。超过 3 天没有任何更新、又没约复查时间的项，总览会标「很久没动」：要么推进，要么写进展、约下次复查。
 - 按下方「推进标准」判断哪些事你能直接做。没写推进标准时只汇报和催办，不替 owner 合并、关闭、发版、部署、删除。
 
 ## 要 owner 拍板
@@ -547,11 +614,33 @@ const GUIDE_PRESET_ZH = `你是 owner 的管家，帮 owner 推进他交代的�
   \`botmux board set <编号> --state decide --ask "要你定的问题" --option "A=做法 → 结果和风险" --option "B=…" --recommend A --reason "理由"\`。
   给两三个选项，写清后果和你的推荐。
 - 写完在管家群里用 \`botmux send --attention=decision --mention-back "…"\` 说一声，附上 \`botmux board list\` 给出的链接；发出去之后给每项记一句 \`botmux board history <编号> "已报 owner"\`。
+- 管家开着「飞书卡片拍板」（默认开）时，botmux 会在改成 decide 或改了选项后自动往管家群发这一项的拍板卡片，之后原地更新；owner 在卡片上点的选项和网页提交一样，以「决策看板 · 批次」送到你这里。这时上面那条消息一句话说明要定什么即可，不用再列选项、不要自己发带选项的卡片。选项超过 ${DECISION_CARD_MAX_OPTIONS} 个时卡片只给看板链接。
+
+## 附图文说明（待拍板涉及代码或界面改动时）
+- 让 owner 不用翻群就能看懂要定什么：写成 decide 的同时附一份说明页，写清背景、改了什么、改前改后对比、测试结果：\`botmux board attach <编号> explainer.html --note "图文说明"\`。能录屏的再附一段视频（.mp4 / .webm，不超过 50MB；mp4 用 H.264、加 \`-movflags +faststart\`），可以和说明页放在同一条 attach 里。
+- 更新同一份说明时沿用同一个文件名，看板会自动只显示最新版，旧版收进「历史版本」。
+- 说明页是单个 .html 文件（UTF-8，不超过 10MB）：截图内嵌成 data URL，样式写在 \`<style>\` 里。看板上不跑脚本、不加载外链（网址图片、CDN 样式和字体都会被拦掉）；相关链接挂到事项的 \`--link\` 上，不写进说明页。
+- 最小模板（截图转 data URL：\`echo "data:image/png;base64,$(base64 -w0 shot.png)"\`）：
+\`\`\`html
+<!doctype html>
+<html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>#12 标题</title>
+<style>body{font:15px/1.6 system-ui,sans-serif;max-width:860px;margin:0 auto;padding:16px} img{max-width:100%;border:1px solid #ddd} .cmp{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}</style>
+</head><body>
+<h1>#12 标题</h1>
+<h2>背景</h2><p>为什么要改，一两句。</p>
+<h2>改了什么</h2><ul><li>…</li></ul>
+<h2>改前 / 改后</h2>
+<div class="cmp"><figure><img src="data:image/png;base64,…" alt=""><figcaption>改前</figcaption></figure><figure><img src="data:image/png;base64,…" alt=""><figcaption>改后</figcaption></figure></div>
+<h2>测试结果</h2><pre>跑了什么、结果</pre>
+</body></html>
+\`\`\`
 
 ## 执行一批决定（收到「决策看板 · 批次」消息时）
 - 逐项处理：先 \`botmux board show <编号>\` 看最新内容，再按决定执行。
 - 每项做完：\`botmux board history <编号> --handled "做了什么、结果"\`，需要时改状态。
 - 决定看不懂，或者和现状冲突：不要猜，写 \`--handled "要你再确认：…"\`，并把状态设回 decide。
+- 同一项在卡片和网页上先后都提交过时以后提交的为准，按批次消息里的标记做：「覆盖：批次 #N … 作废」——#N 那条已作废，不用执行也不用 --handled，只执行本次；「覆盖：批次 #N … 已送到你这里」——先给 #N 那条按实际情况 --handled（做了写做了什么，没做写「已被覆盖，未执行」），再执行本次；「已被覆盖」——这一项跳过，等后来那个批次。
 - 最后回一条汇总。
 
 ## 定时巡检（收到「决策看板 · 巡检」消息时）
@@ -583,23 +672,47 @@ const GUIDE_PRESET_EN = `You are the owner's steward. You push forward the devel
   If there really is no chat (only an issue, not started yet, or you handle it yourself), say why: \`--no-chat "<reason>"\`; the board shows "No chat: <reason>".
   A chat that cannot be found is rejected: check the chat ID first; to write it anyway, add \`--allow-unverified-chat\` (shown as "Unverified").
 - Update existing items with \`botmux board set\` instead of creating duplicates. For items marked "missing chat" in \`botmux board list\`, add the chat (\`set <n> --link chat=oc_…\`) or a no-chat reason. Ask in the chat first if the request is unclear.
+- When a big task splits into steps, create one item per step under it: \`--parent <big task n>\` (several levels are fine; \`--parent none\` detaches). Parent/child means "it is part of me"; a dependency (\`--depends-on\`) means "wait for it to finish first", so an item cannot depend on its own parent. Once all children have ended, the board marks the parent "ready to wrap up"; verify, then set the parent to done.
 
 ## Pushing work forward
 - By default, post as your own bot in the relevant chat: \`botmux send --chat-id <chat> --top-level --mention <open_id:name> "…"\`.
   Mention exactly one bot per message, at the start. If that bot is busy, do not post; note it in the history and retry later. Do not nag about the same thing again soon if nothing changed.
 - Check the facts: \`botmux history --session-id <session> --scope chat\`, plus the repository's own tools (e.g. gh).
 - Write progress and blockers back: \`botmux board set <n> --state … --stage … --progress …\`; add a one-line \`--note\` for the history.
+- When waiting on someone else (a PR author, reviewers, another team), set it to waiting and say who and when to look again: \`--state waiting --waiting-on "PR author addressing review" --next-check +2d\`. Do the same for anything parked for now (waiting + \`--next-check\`): the board overview files it under "Parked" and moves it to "Past check time" when due. Items with no update for over 3 days and no check time are flagged "Stalled" in the overview: push them forward, or write progress and set the next check.
 - Use the "Standard" section below to decide what you may do on your own. Without a standard, only report and nudge; never merge, close, release, deploy or delete on the owner's behalf.
 
 ## Asking the owner to decide
 - Anything you cannot decide, anything irreversible, or anything that would overturn an earlier owner decision becomes a decision item:
   \`botmux board set <n> --state decide --ask "question" --option "A=approach → outcome and risk" --option "B=…" --recommend A --reason "why"\`.
 - Then tell the owner in the steward chat with \`botmux send --attention=decision --mention-back "…"\`, including the links from \`botmux board list\`; once sent, note \`botmux board history <n> "reported to owner"\` on each item.
+- With "Decision cards in Feishu" on (the default), botmux posts this item's decision card in the steward chat after it becomes decide or its options change, and updates it in place; an option the owner picks on the card reaches you as a "Decision board · batch", same as a web submission. Then one sentence on what needs deciding is enough: do not repeat the options or post your own option card. With more than ${DECISION_CARD_MAX_OPTIONS} options the card only links to the board.
+
+## Attaching an explainer (decisions that involve code or UI changes)
+- Let the owner understand what to decide without reading the chats: when you make such an item decide, attach an explainer page covering the background, what changed, before / after, and test results: \`botmux board attach <n> explainer.html --note "explainer"\`. If it can be screen-recorded, attach a video too (.mp4 / .webm, at most 50MB; mp4 in H.264 with \`-movflags +faststart\`); it can go in the same attach as the page.
+- When updating the same explainer, reuse its filename; the board shows only the latest version and folds older ones into "History".
+- The page is a single .html file (UTF-8, at most 10MB): screenshots inlined as data URLs, styles in \`<style>\`. The board runs no scripts and loads nothing external (image URLs, CDN styles and fonts are all blocked); put related links on the item with \`--link\`, not in the page.
+- Minimal template (screenshot to data URL: \`echo "data:image/png;base64,$(base64 -w0 shot.png)"\`):
+\`\`\`html
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>#12 Title</title>
+<style>body{font:15px/1.6 system-ui,sans-serif;max-width:860px;margin:0 auto;padding:16px} img{max-width:100%;border:1px solid #ddd} .cmp{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}</style>
+</head><body>
+<h1>#12 Title</h1>
+<h2>Background</h2><p>Why this change, in a sentence or two.</p>
+<h2>What changed</h2><ul><li>…</li></ul>
+<h2>Before / after</h2>
+<div class="cmp"><figure><img src="data:image/png;base64,…" alt=""><figcaption>Before</figcaption></figure><figure><img src="data:image/png;base64,…" alt=""><figcaption>After</figcaption></figure></div>
+<h2>Test results</h2><pre>What you ran and the result</pre>
+</body></html>
+\`\`\`
 
 ## Executing a batch (when a "Decision board · batch" message arrives)
 - Item by item: \`botmux board show <n>\` for the latest state, then act on the decision.
 - After each one: \`botmux board history <n> --handled "what you did and the result"\`, and update the state if needed.
 - If a decision is unclear or conflicts with reality, do not guess: \`--handled "Please confirm: …"\` and set the state back to decide.
+- When an item was submitted from both the card and the web page, the later one wins; follow the marks in the batch message: "Supersedes … is void": batch #N's decision is void, neither execute nor --handled it, just execute this one; "Supersedes … already reached you": first --handled #N's decision as it actually went (what you did, or "superseded, not executed"), then execute this one; "Superseded": skip this item and wait for the later batch.
 - Finish with one summary reply.
 
 ## Scheduled patrol (when a "Decision board · patrol" message arrives)
@@ -659,12 +772,37 @@ function withHintRules(text: string, locale: Locale): string {
   return out;
 }
 
+// 「子任务提醒」开着时插在「定时巡检」前面的一小节。
+const TASK_HINT_SECTION: Record<Locale, { beforeSection: string; section: string }> = {
+  zh: {
+    beforeSection: '## 定时巡检（',
+    section: `## 子任务结果（收到「决策看板 · 子任务」消息时）
+- 事项关联的群里有一轮交付、举手或中断时自动发来，只是提示、状态没改：逐项 \`botmux board show <编号>\` 看群里的结果，用 \`botmux board set\` 回写进展或改状态；要 owner 拍板的照常转成待拍板。
+
+`,
+  },
+  en: {
+    beforeSection: '## Scheduled patrol (',
+    section: `## Subtask results (when a "Decision board · subtask" message arrives)
+- Sent automatically when a chat linked to an item finishes a turn, raises a hand or is interrupted. Hints only; no state was changed: for each item, \`botmux board show <n>\` to read the chat's result, then write back progress or change the state with \`botmux board set\`; anything the owner must decide becomes decide as usual.
+
+`,
+  },
+};
+
+function withTaskHintSection(text: string, locale: Locale): string {
+  const rules = TASK_HINT_SECTION[locale];
+  const at = text.indexOf(rules.beforeSection);
+  return at >= 0 ? text.slice(0, at) + rules.section + text.slice(at) : text;
+}
+
 const STANDARD_HEADING: Record<Locale, string> = { zh: '## 推进标准', en: '## Standard' };
 const CUSTOM_HEADING: Record<Locale, string> = { zh: '## owner 的自定义规则（与上文冲突时以这里为准）', en: '## Owner custom rules (these win over anything above)' };
 
 export function stewardGuidePreset(locale: Locale, cfg?: StewardConfig): string {
   const preset = locale === 'en' ? GUIDE_PRESET_EN : GUIDE_PRESET_ZH;
-  return stewardCloseHintsOn(cfg) ? withHintRules(preset, locale) : preset;
+  const withHints = stewardCloseHintsOn(cfg) ? withHintRules(preset, locale) : preset;
+  return stewardTaskHintsOn(cfg) ? withTaskHintSection(withHints, locale) : withHints;
 }
 
 /**
@@ -719,6 +857,21 @@ export interface BatchMessageEntry {
   fileCount: number;
   /** 这一项的主群：管家群里的回显和批次消息都带上，点了直接进群。 */
   primaryChat?: { text: string; url: string };
+  /** 看板详情地址：只用于群内卡片的事项标题链接，不进管家 prompt。 */
+  link?: string;
+  /** 在管家群的拍板卡片上点的、或本机外部客户端提交的（缺省 = 网页看板）。 */
+  source?: BatchSource;
+  /** 提交之后管家改过问题或选项：选项键可能已经换了意思，不附现在的选项原文。 */
+  optionsChanged?: boolean;
+  /** 这次决定作废了这些较早批次里对同一项的决定（以后提交的为准；它们还没送到管家，不用执行）。 */
+  supersedes?: number[];
+  /**
+   * 这次决定覆盖的较早决定里，已经送到管家、还没标执行的那些批次：管家可能已经在做，
+   * 要先按实际情况 --handled 那一条，再执行本次。
+   */
+  supersedesPending?: number[];
+  /** 投递前同一项已有更新的决定：这一条以那个批次为准，不用执行。 */
+  supersededBy?: number;
 }
 
 export interface BatchMessageInput {
@@ -743,6 +896,11 @@ function formatClock(ms: number, timeZone?: string): string {
   }
 }
 
+function formatBatchEntryTitle(e: BatchMessageEntry, locale: Locale): string {
+  const stateLabel = BOARD_STATE_LABELS[locale === 'en' ? 'en' : 'zh'][e.state];
+  return `#${e.seq} ${e.title}（${stateLabel}${e.stage ? `·${e.stage}` : ''}）`;
+}
+
 /**
  * 一批决定里逐项的那部分：编号、标题、状态、主群链接、选的选项（键 + 选项原文）、说明原文、附图数。
  * 管家会话里的批次消息和管家群里的回显共用这一份，两边对 owner 写了什么的呈现逐字一致。
@@ -756,17 +914,39 @@ export function formatBatchEntries(
 ): string {
   const zh = locale !== 'en';
   const blocks = entries.map(e => {
-    const stateLabel = BOARD_STATE_LABELS[zh ? 'zh' : 'en'][e.state];
-    const lines = [`#${e.seq} ${e.title}（${stateLabel}${e.stage ? `·${e.stage}` : ''}）`];
+    const lines = [formatBatchEntryTitle(e, locale)];
     // 主群紧跟标题：说明原文可能多行，放在它后面会像说明的一部分。群名 / 标签压成一行，不能借换行伪造下一行。
     if (e.primaryChat) lines.push(`${zh ? '主群：' : 'Main chat: '}${e.primaryChat.text.replace(/\s+/g, ' ').trim()} ${e.primaryChat.url}`);
     if (e.choice) {
       const tag = e.recommended ? (zh ? '（管家推荐）' : ' (recommended)') : '';
+      const changed = e.optionsChanged
+        ? (zh ? '（提交后你改过问题或选项，这个键现在可能是别的意思，先按提交时的意思和 owner 核对）'
+          : ' (you changed the question or options after it was submitted; this key may mean something else now, confirm with the owner)')
+        : '';
       lines.push(zh
-        ? `选：${e.choice}${e.choiceLabel ? ` ${e.choiceLabel}` : ''}${tag}`
-        : `Choice: ${e.choice}${e.choiceLabel ? ` ${e.choiceLabel}` : ''}${tag}`);
+        ? `选：${e.choice}${e.choiceLabel ? ` ${e.choiceLabel}` : ''}${tag}${changed}`
+        : `Choice: ${e.choice}${e.choiceLabel ? ` ${e.choiceLabel}` : ''}${tag}${changed}`);
     } else {
       lines.push(zh ? '选：未选' : 'Choice: none');
+    }
+    // 来源与覆盖关系紧跟「选」：放在多行说明后面会像说明的一部分。
+    if (e.source === 'card') lines.push(zh ? '来源：管家群的拍板卡片' : 'Source: decision card in the steward chat');
+    if (e.source === 'local') lines.push(zh ? '来源：本机客户端' : 'Source: a local client on this machine');
+    const ids = (list: number[]) => list.map(id => `#${id}`).join(zh ? '、' : ', ');
+    if (e.supersedes?.length) {
+      lines.push(zh
+        ? `覆盖：批次 ${ids(e.supersedes)} 里对这一项的决定作废，以本次为准`
+        : `Supersedes: the decision on this item in batch ${ids(e.supersedes)} is void; follow this one`);
+    }
+    if (e.supersedesPending?.length) {
+      lines.push(zh
+        ? `覆盖：批次 ${ids(e.supersedesPending)} 里对这一项的决定已送到你这里、还没标执行，以本次为准。先按实际情况给那一条 --handled（做了写做了什么，没做写「已被覆盖，未执行」），再执行本次`
+        : `Supersedes: batch ${ids(e.supersedesPending)} already reached you and is not marked handled; this one wins. First --handled that one as it actually went (what you did, or "superseded, not executed"), then execute this one`);
+    }
+    if (e.supersededBy !== undefined) {
+      lines.push(zh
+        ? `已被覆盖：这一项后来在批次 #${e.supersededBy} 改了决定，以那次为准，这条不用执行`
+        : `Superseded: batch #${e.supersededBy} changed the decision on this item; follow that one and skip this`);
     }
     if (e.text.trim()) {
       lines.push(`${zh ? '说明：' : 'Note:'}\n${e.text}`);
@@ -802,6 +982,38 @@ export function formatBatchMessage(input: BatchMessageInput): string {
  */
 export function formatBatchEcho(input: { header: string; entries: readonly BatchMessageEntry[]; locale: Locale }): string {
   return `${input.header}\n\n${formatBatchEntries(input.entries, input.locale, 'below')}`;
+}
+
+/**
+ * 群内卡片版回显。逐项内容仍由 {@link formatBatchEntries} 生成，只在转义后把标题 / 主群改成
+ * 可点击文案；因此选择、覆盖关系、说明原文与附图说明不会和纯文本降级分叉。
+ */
+export function formatBatchEchoCard(input: { header: string; entries: readonly BatchMessageEntry[]; locale: Locale }): string | undefined {
+  const zh = input.locale !== 'en';
+  const blocks = input.entries.map(e => {
+    const raw = formatBatchEntries([e], input.locale, 'below');
+    const plainTitle = `#${e.seq} ${e.title}`;
+    const header = formatBatchEntryTitle(e, input.locale);
+    if (!raw.startsWith(header) || !header.startsWith(plainTitle)) return escapeNoticeMarkdown(raw);
+    let rest = raw.slice(header.length);
+    // 标题、状态 / 阶段与后续内容分别转义；不用用户文本做 String.replace 的模式或替换串。
+    let out = `${noticeItemLink(e.seq, e.title, e.link)}${escapeNoticeMarkdown(raw.slice(plainTitle.length, header.length))}`;
+    if (e.primaryChat) {
+      const label = zh ? '主群：' : 'Main chat: ';
+      const text = e.primaryChat.text.replace(/\s+/g, ' ').trim();
+      const rawPrimary = `\n${label}${text} ${e.primaryChat.url}`;
+      // 主群恒在完整标题行之后；按这个位置切片，阶段 / 说明里伪造的同形文本不会被替换。
+      if (rest.startsWith(rawPrimary)) {
+        out += `\n${label}${noticeMarkdownLink(text, e.primaryChat.url)}`;
+        rest = rest.slice(rawPrimary.length);
+      }
+    }
+    return out + escapeNoticeMarkdown(rest);
+  });
+  return compactNoticeCard({
+    title: zh ? '决策看板 · 批次' : 'Decision board · batch',
+    lines: [`**${escapeNoticeMarkdown(input.header)}**\n\n${blocks.join('\n\n')}`],
+  });
 }
 
 /**

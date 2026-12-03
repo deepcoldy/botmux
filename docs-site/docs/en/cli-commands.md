@@ -30,7 +30,7 @@ botmux setup
 
 Opens an interactive UI to configure for the first time, or add, edit, or delete bots. By default it signs in with a Lark QR scan and creates the app, grants permissions, sets the redirect, and publishes a version for you. Add `--no-open-platform-auto` to skip the automatic Open Platform setup.
 
-### Scripted setup (no interactive UI)
+### Scripted setup (no interactive UI) {#scripted-setup}
 
 Good for scripts or for letting an AI do it:
 
@@ -44,6 +44,31 @@ Good for scripts or for letting an AI do it:
 | `botmux setup remove <process name\|AppID> --yes` | Delete a bot |
 
 `--allowed-users` is the bot owner. When creating a new app, use a **full email, phone number, or a union_id starting with `on_`**, not an open_id starting with `ou_`: an open_id is valid only in the Lark app that issued it, and the new app doesn't exist yet, so it can't have a valid open_id. See `botmux setup help` for every field.
+
+To use botmux only on this machine without connecting Lark, create a local bot:
+
+```bash
+botmux setup add --local --name lab --cli codex --default-working-dir ~ --json
+```
+
+You can also choose “Local only” in Dashboard → Add bot. This path needs neither a QR scan nor a Lark App ID / secret. The `local_*` id saved in `bots.json` is a stable local identity, not a Lark app id. `--name`, `--cli`, `--default-working-dir`, and `--json` are optional; see `botmux setup help` for every option.
+
+#### Add permissions beyond the built-in list {#extra-scopes}
+
+Pass `--extra-scopes-file <json>` during scripted setup (Feishu tenants only; on Lark, add the scopes manually in the developer console):
+
+```bash
+botmux setup add --create-app --allowed-users <email> --extra-scopes-file ./scopes.json
+botmux setup configure <process-name|AppID> --extra-scopes-file ./scopes.json
+```
+
+The file uses the `lark-scopes.json` shape (`{"scopes":{"tenant":[],"user":[]}}`). `{"scopes":[{"scope":"x:y"}]}` is also accepted, but every entry in that form is requested as a user scope; use `{"scopes":{"tenant":["x:y"]}}` for tenant scopes. Scopes missing from the tenant catalog (including scopes that only exist for the other identity type) are skipped and listed in the result instead of failing the run.
+
+The file path is saved on the bot, so later `configure` runs reuse it. If the saved file can't be read, setup warns and continues with the built-in list. Clear it with:
+
+```bash
+botmux setup configure <process-name|AppID> --extra-scopes-file -
+```
 
 ### Clone a bot
 
@@ -103,7 +128,7 @@ Common `botmux logs` options:
 
 `start` / `restart` also accept `--companion-secret-file <absolute path> --companion-bot <appId>`. Passing both enables a closed local API for one isolated test bot; see [Local Companion API](/en/companion-api).
 
-## Upgrade
+## Upgrade {#upgrade}
 
 ```bash
 botmux upgrade            # Upgrade to the latest stable release (alias: botmux update)
@@ -112,6 +137,8 @@ botmux upgrade 3.28.0     # Install a specific version
 ```
 
 When it finishes, run `botmux restart` as prompted to load the new version. If you run botmux from a source checkout, `upgrade` does `git pull` + rebuild + restart instead. On releases older than v3.18.0, upgrade with the curl install script instead; see [FAQ · How do I upgrade?](/en/faq#how-do-i-upgrade).
+
+For source installs, Dashboard → Settings → Version & Updates also supports a normal update and a force update that previews local changes, asks for confirmation, and creates a Git backup before overwriting them. Force updates remove local customizations from the current source tree. See the repository's [source update and recovery notes](https://github.com/deepcoldy/botmux/blob/master/docs/local-source-update.md) (Chinese) for recovery steps and safety limits.
 
 ## Manage sessions
 
@@ -123,12 +150,14 @@ botmux list --plain  # Plain-text table for scripts / pipes
 botmux list --json   # JSON output
 ```
 
+When a relevant bot still has a legacy JSON store awaiting SQLite migration, `--json` includes `partial: true` and `reason: "unmigrated_store"`. Readable active sessions stay in `sessions`. If none are visible, this incomplete result exits with code 1.
+
 Keys in the interactive list:
 
 | Key | Action |
 |------|------|
 | `↑` / `↓` (or `k` / `j`) | Select a session |
-| `Enter` | Attach to the managed tmux / ZMX terminal; a suspended session is resumed first |
+| `Enter` | Attach to the managed tmux / ZMX / hc terminal; a suspended session is resumed first |
 | `d` (or `x`) | Delete the selected session (press `y` to confirm) |
 | `q` / `Esc` | Quit |
 
@@ -141,7 +170,7 @@ Keys in the interactive list:
 | `botmux delete <id>` | Close a session (aliases `del` / `rm`). The first few characters of the ID are enough; if several match, you'll be asked for a longer prefix |
 | `botmux delete all` | Close all active sessions |
 | `botmux delete stopped` | Clean up zombie sessions whose process has exited (suspended sessions that can still resume are left alone) |
-| `botmux resume <id>` | Resume a closed session and relaunch the CLI with its previous context (local sessions relaunch when the next message arrives) |
+| `botmux resume <id>` | Reactivate a closed topic. The local CLI starts on the next message. The receipt indicates when it must start a fresh conversation without the old context or when remote recovery is still starting. |
 | `botmux suspend <id\|all>` | Suspend a session: the CLI process ends, but the session stays, and the next message picks up the context |
 | `botmux suspend --bot <appId>` | Suspend all sessions of one bot |
 | `botmux suspend --isolated` | Suspend sessions of every bot with read isolation. Use after updating CLI login credentials; the next launch syncs the new credentials |
@@ -173,6 +202,22 @@ botmux term-link [id]
 
 Gets a writable Web terminal for a session. The link isn't printed in the terminal; the daemon sends it to the bot owner as a private card (only you can see it in a group; in topics or direct chats it falls back to a direct message). You can omit `id` when there's only one active session. See [Web Terminal](/en/web-terminal).
 
+## Post a message from a host shell
+
+CI jobs, alerting systems, and external agents can use `botmux post` to deliver text they already have. Select a running bot by App ID and provide a destination. The command needs no session ID and starts no AI session.
+
+```bash
+botmux post --bot cli_xxx --chat-id oc_xxx --request-id build_12345 --text "Build complete"
+botmux post --bot cli_xxx --chat-id oc_xxx --into om_xxx --text-file ./result.txt
+printf '%s\n' "Manual action required" | botmux post --bot cli_xxx --user-open-id ou_xxx --text-file -
+```
+
+Run the command in a trusted host shell with access to the local Botmux daemon. The bot must already be in the group. For a topic, supply its group ID and root message ID (`om_…`). For a direct message, use the recipient's `open_id` in the sending bot's app scope. Lark must allow that bot to reach the recipient. Use `--text` or `--text-file` for up to 8192 UTF-8 bytes.
+
+`--bot` accepts a Feishu App ID starting with `cli_`. CI and alerting systems should pass a stable event ID with `--request-id` (8–64 letters, digits, underscores or hyphens). The CLI generates an ID when omitted. A successful JSON receipt on stdout includes `requestId`, `messageId`, `replayed`, the bot and the destination. Group posts share deduplication records with the request-bound group API.
+
+Invalid arguments exit with status 2. Delivery errors exit with status 1 and a JSON error on stderr. A timeout, interrupted connection or unverifiable receipt returns `outcome_unknown`; the message may already be visible. When `retryable` is true, retry within 50 minutes of the first attempt using the same bot, destination, text and request ID. An unresolved attempt past that window returns `retryable: false` and needs manual verification. Reusing the ID with different text returns `request_conflict`. While a definite first rejection is retained, retrying the original text replays that `send_failed`. Use a new request ID for corrected text. Completed requests replay the original message ID for as long as their record is retained in the bounded archive.
+
 ## Dashboard login link
 
 ```bash
@@ -182,7 +227,7 @@ botmux dashboard rotate    # Issue a new token; the old link stops working
 
 See [Dashboard](/en/dashboard) for what it can do.
 
-## Start on boot
+## Start on boot {#autostart}
 
 ```bash
 botmux autostart enable   # Register start-on-boot (no sudo needed)
@@ -267,7 +312,7 @@ These commands only read state; they change nothing.
 
 | Command | Description |
 |------|------|
-| `botmux observe [--session <id>] [--lark-app <appId>]` | Query session and worker state live through the daemon (JSON). If it can't get an answer it shows unknown and never reads a cache |
+| `botmux observe [--session <id>] [--lark-app <appId>] [--include-task] [--active\|--since <duration>]` | Query session and worker state live through the daemon (JSON). If it can't get an answer it shows unknown and never reads a cache. `--include-task` adds each session's task status (needs you / working / delivered / unfinished / idle / closed, the same judgement as the Dashboard board); `--active` lists only sessions that are not closed and are running or had a message in the last 24 hours, `--since 6h` changes the window to 6 hours |
 | `botmux execution current --json` | Check which bot, session, turn, and worker the current process belongs to |
 | `botmux actor current --json` | Return the daemon-verified enterprise email of this turn's sender, plus the current group ID and turn ID (no open_id). Refused when not run inside a session process |
 
@@ -282,6 +327,7 @@ These commands only read state; they change nothing.
 | `botmux goal run <goal>` | Run one goal headless from the command line; `--json` prints the result | [Workflow](/en/workflow) |
 | `botmux create-group --bot <name> [--bot ...]` | Create a Lark group with one or more bots | [Multi-bot](/en/multi-bot) |
 | `botmux board ...` | Decision board (steward bot sessions only) | [Decision Board](/en/decision-board) |
+| `botmux owner-board boards\|list\|show\|decide --bot <appId>` | Let other local tools read a steward's decision board and submit decisions for you (JSON) | [Decision Board](/en/decision-board) |
 | `botmux whiteboard ...` | Local project whiteboard | [Whiteboard](/en/whiteboard) |
 
 For how the AI discovers and uses these commands, see [Skill + CLI](/en/skill-cli).
@@ -335,3 +381,27 @@ A session runs only on the replica that owns it, while Lark callbacks and browse
   - Cookies, Authorization, and other login credentials are never forwarded.
 - **What works across replicas**: only terminal links in Lark cards, which carry their own credential. The terminal embedded in the Dashboard, the touch-screen dynamic link, and takeover with write access must reach the owning replica directly (e.g. session-sticky load balancing); otherwise they return 403.
 - Deployments without primary mode are unaffected.
+
+## Evidence retrieval: index first, then selected details
+
+```bash
+botmux history --scope chat --view index --limit 50
+botmux history --view index --query "queue" --type text,interactive --since "2026-11-14T00:00:00+08:00"
+botmux quoted om_example_one om_example_two --no-download
+```
+
+The default full history and single-message quoted JSON remain compatible. Index mode avoids card/forward expansion and returns previews of up to 240 characters plus resource counts. `--no-download` preserves resource metadata without downloading attachment bytes. Batch quoted accepts up to 20 IDs, deduplicates them, preserves successful input order, and returns `messages`/`errors`; partial failure exits with code 1 while retaining successful results.
+
+Filters apply only within the fetched `--limit` window. `--since` is inclusive and `--until` exclusive; use ISO timestamps with a timezone. The `retrieval` block reports counts, filters, deferred details and detail failures. An index candidate marked `queryMatch=deferred` requires a detail read to verify the keyword. Index mode cannot be combined with `--with-card-json`. Message requests are coalesced only within one invocation, separately by app and representation; the next invocation reads afresh. Both commands support `--help`.
+
+## Worker Memory Protection
+
+`botmux worker-budget status` shows available memory, the reserve, the memory PSI limit, and whether worker startup is allowed. Background recovery failures are logged and batched into a DM to the bot owner. A rejected current request receives only a brief unavailable status in its conversation.
+
+Owner DMs are batched per bot over 2 seconds and count distinct affected sessions. Each bot/owner pair attempts at most one DM every 5 minutes, with a cooldown that survives daemon restarts. Failed sends also enter cooldown; a later rejection can trigger another attempt after it expires. An unresolved owner is logged. If the cooldown cannot be persisted, deduplication falls back to the current process. These notifications are independent of the optional Dashboard host overload monitor.
+
+## Background Recovery Diagnostics
+
+Process-start and DNS/runtime preparation failures during background recovery are batched into a DM to the bot's current owner. A current request receives only a brief unavailable status. Pi installation changes also notify the owner while retaining suspension after the current task settles and cold-starting on the new version for the next input. Startup, installation and memory alerts have independent 2-second batching windows and 5-minute cooldowns.
+
+Mojo lineage-quarantine and legacy-configuration notices remain pending through blank recovery and owner-only historical input replay. They are delivered only after a nonempty input with an explicit turn is accepted. A rejected input or failed notice delivery keeps the pending marker for a later input. Silent tasks, meeting receivers and sessions without an IM transport retain their existing output restrictions.

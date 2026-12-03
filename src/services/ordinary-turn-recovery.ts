@@ -1,4 +1,5 @@
 import type { TrustedCaller } from '../types.js';
+import { PROVIDER_RETRY_HINT_MAX_AHEAD_MS } from './provider-retry-hint.js';
 
 export const ORDINARY_TURN_RECOVERY_PROMPT = [
   '[BOTMUX_RECOVERY]',
@@ -19,6 +20,8 @@ export const RECOVERY_OUTCOME_UNVERIFIED = 'recovery_outcome_unverified';
  *  overwrites both before the earlier turn's failure is known. */
 export interface OrdinaryTurnRetryInput {
   cliInput: string;
+  /** Hook-stripped per-turn envelope paired with `cliInput`, for lossless recovery re-delivery. */
+  hookEnvelope?: string;
   /** Daemon-authenticated caller of the original turn, when admission had one. */
   trustedCaller?: TrustedCaller;
 }
@@ -31,6 +34,148 @@ const MAX_QUEUED_RETRY_INPUTS = 8;
  *  recovery was in flight: the single recovery slot could not continue it, so
  *  it gets a failure notice instead of being forgotten. */
 export const RECOVERY_QUEUED_UNRECOVERED = 'recovery_queued_unrecovered';
+
+/** Error code of a failed turn whose continuation wait was taken over by a
+ *  scheduled fire (one slot per session): it is not continued, and gets its
+ *  failure card. A human message taking over stays silent, as before. */
+export const RECOVERY_SUPERSEDED_BY_SCHEDULE = 'recovery_superseded_by_schedule';
+
+/** Error code of a retryable failure that was not continued because automatic
+ *  continuation is switched off (`continuationsEnabled`): it settles at once
+ *  and raises the failure notice. */
+export const RECOVERY_OFF = 'recovery_off';
+
+/** Why a window-paced recovery stopped continuing (status `exhausted`). */
+export type OrdinaryTurnRecoveryStopReason =
+  /** Retried until the window closed; the provider never came back. */
+  | 'window_closed'
+  /** The provider's own "available at" lies beyond the window: waiting for it
+   *  would continue on an expired prompt cache, so no continuation is made. */
+  | 'provider_eta_beyond_window'
+  /** Runaway guard: this many continuations without finishing the turn. */
+  | 'max_continuations';
+
+/**
+ * Pacing of a window-paced recovery (2026-11-13: a gateway answered 503 "the
+ * earliest account is expected to be available at 11:10:16Z"; the fixed 2s/8s
+ * ladder spent both continuations before that time and gave up at 11:09).
+ *
+ * - A continuation is scheduled at the provider's own retry time when its
+ *   error names one (plus a little jitter so a fleet does not stampede it),
+ *   otherwise on the backoff ladder.
+ * - Continuations stop once the window closes. It is measured from the last
+ *   request the provider answered — while its (1 h) prompt cache is still warm
+ *   a continuation picks up cheaply; later it rewrites the whole context.
+ */
+export interface OrdinaryTurnRecoveryPacing {
+  /** Delays without a provider hint; the last entry repeats. Restarts after a
+   *  continuation that made progress (got a reply before failing again). */
+  backoffMs: readonly number[];
+  /** Window length from the last answered request. */
+  windowMs: number;
+  /** Floor from the first failure, for a turn whose last answered request is
+   *  already older than the window (cache gone anyway): still retry a while. */
+  minWindowMs: number;
+  /** Runaway guard over all continuations of one logical turn. */
+  maxContinuations: number;
+  /** A continuation scheduled at least this far out gets one "waiting for the
+   *  provider" notice per logical turn, so nobody mistakes it for a hang. */
+  waitNoticeMinDelayMs: number;
+  /** The window length is the prompt cache's (a 1-hour cache): user-facing
+   *  text may then explain the bound by the cache. */
+  followsPromptCache?: boolean;
+}
+
+export const DEFAULT_ORDINARY_TURN_RECOVERY_PACING: OrdinaryTurnRecoveryPacing = {
+  backoffMs: [2_000, 8_000, 30_000, 60_000, 120_000, 300_000],
+  windowMs: 55 * 60_000,
+  minWindowMs: 10 * 60_000,
+  maxContinuations: 20,
+  waitNoticeMinDelayMs: 60_000,
+};
+
+/** A provider hint this close to now (or past) is stale: use the ladder. */
+const PROVIDER_HINT_FRESH_MS = 1_000;
+/** Margin after the provider's time, for clock skew between it and us. */
+const PROVIDER_HINT_GRACE_MS = 1_000;
+const PROVIDER_HINT_JITTER_MIN_MS = 2_000;
+const PROVIDER_HINT_JITTER_MAX_MS = 15_000;
+/** Ladder steps this long and longer get jitter; the short ones are already
+ *  spread by when each session's own failure landed. */
+const BACKOFF_JITTER_MIN_STEP_MS = 30_000;
+const BACKOFF_JITTER_MAX_MS = 15_000;
+/** While the CLI is busy (a human typing in the web terminal, a background
+ *  wake) a due continuation waits and looks again this often. Once it has
+ *  seen the CLI busy, it also waits one more look after it went quiet, so the
+ *  result of that work (a human's terminal turn cancels the wait) lands first. */
+export const ORDINARY_RECOVERY_BUSY_RECHECK_MS = 15_000;
+/** A window-paced continuation whose timer fires later than this past the
+ *  window's end (the daemon was down, a closed session woke up) is not sent:
+ *  the recovery settles as `window_closed` instead. Covers timer lag only. */
+export const ORDINARY_RECOVERY_EXPIRED_GRACE_MS = 60_000;
+
+export type OrdinaryTurnRecoveryPlan =
+  | {
+    kind: 'retry';
+    nextAttemptAt: number;
+    windowEndsAt: number;
+    /** Set when the attempt follows the provider's own retry time. */
+    providerRetryAt?: number;
+  }
+  | {
+    kind: 'stop';
+    stopReason: OrdinaryTurnRecoveryStopReason;
+    windowEndsAt: number;
+    providerRetryAt?: number;
+  };
+
+/** Pure scheduling decision for the next continuation of a window-paced
+ *  recovery; see {@link OrdinaryTurnRecoveryPacing}. */
+export function planOrdinaryTurnRecoveryContinuation(input: {
+  now: number;
+  pacing: OrdinaryTurnRecoveryPacing;
+  random: () => number;
+  /** Continuations already dispatched for this logical turn. */
+  continuationsStarted: number;
+  /** Ladder restart point (continuationsStarted at the last progress). */
+  ladderBase: number;
+  firstFailureAt: number;
+  providerLastSuccessAt?: number;
+  providerRetryAt?: number;
+}): OrdinaryTurnRecoveryPlan {
+  const { now, pacing } = input;
+  const unit = (): number => {
+    const r = input.random();
+    return Number.isFinite(r) ? Math.min(Math.max(r, 0), 1) : 0;
+  };
+  const windowEndsAt = Math.max(
+    (input.providerLastSuccessAt ?? input.firstFailureAt) + pacing.windowMs,
+    input.firstFailureAt + pacing.minWindowMs,
+  );
+  if (input.continuationsStarted >= pacing.maxContinuations) {
+    return { kind: 'stop', stopReason: 'max_continuations', windowEndsAt };
+  }
+  const hint = input.providerRetryAt !== undefined && input.providerRetryAt > now + PROVIDER_HINT_FRESH_MS
+    ? input.providerRetryAt : undefined;
+  if (hint !== undefined) {
+    if (hint + PROVIDER_HINT_GRACE_MS > windowEndsAt) {
+      return { kind: 'stop', stopReason: 'provider_eta_beyond_window', windowEndsAt, providerRetryAt: hint };
+    }
+    const span = Math.min(PROVIDER_HINT_JITTER_MAX_MS, Math.max(PROVIDER_HINT_JITTER_MIN_MS, (hint - now) * 0.1));
+    const at = hint + PROVIDER_HINT_GRACE_MS + Math.floor(unit() * span);
+    return { kind: 'retry', nextAttemptAt: Math.min(at, windowEndsAt), windowEndsAt, providerRetryAt: hint };
+  }
+  const ladder = pacing.backoffMs;
+  const index = Math.min(Math.max(0, input.continuationsStarted - input.ladderBase), Math.max(0, ladder.length - 1));
+  const step = Math.max(0, ladder[index] ?? 0);
+  const jitter = step >= BACKOFF_JITTER_MIN_STEP_MS
+    ? Math.floor(unit() * Math.min(BACKOFF_JITTER_MAX_MS, step * 0.1)) : 0;
+  const at = now + step + jitter;
+  if (at <= windowEndsAt) return { kind: 'retry', nextAttemptAt: at, windowEndsAt };
+  // One last attempt right at the window's end, while the cache may be warm.
+  if (windowEndsAt > now) return { kind: 'retry', nextAttemptAt: windowEndsAt, windowEndsAt };
+  return { kind: 'stop', stopReason: 'window_closed', windowEndsAt };
+}
 
 export type OrdinaryTurnRecoveryStatus =
   | 'running'
@@ -58,6 +203,13 @@ export interface OrdinaryTurnRecoveryState {
    *  while the owner is still `running` means the owner's terminal was lost and
    *  the successor is adopted on the spot. Absent when empty. */
   queuedLogicalTurnIds?: string[];
+  /** Daemon-confirmed folded members of a failed host, keyed by queued logical
+   * turn and valued by that host. Unlike the terminal's transient absorption
+   * link, this survives host continuation and owner promotion: a late terminal
+   * for the promoted member still belongs to the old host, not a fresh recovery.
+   * Only members actually eligible for silent folding enter this map; visible or
+   * independently answered members keep their own recovery entitlement. */
+  foldedAbsorbedTurnHosts?: Record<string, string>;
   /** Logical turns (owner or queued successor) whose fire was a silent
    *  scheduled run. Frozen at admission from the daemon's runtime silent
    *  registry and persisted here, because that registry does not survive a
@@ -89,6 +241,32 @@ export interface OrdinaryTurnRecoveryState {
    *  the process dies between the state write and the notice write. Absent on
    *  pre-upgrade states, whose notice the old code already sent. */
   failureNoticeOwed?: true;
+  /** Window-paced recovery only (see {@link OrdinaryTurnRecoveryPacing}).
+   *  Epoch ms of the first failure of this logical turn's recovery. */
+  firstFailureAt?: number;
+  /** Window-paced: the last request the provider answered (newest seen on
+   *  any of this turn's failures) — the window's anchor. */
+  providerLastSuccessAt?: number;
+  /** Window-paced: no continuation is scheduled after this instant. */
+  windowEndsAt?: number;
+  /** Window-paced: the provider's own retry time behind the pending attempt,
+   *  or the one beyond the window that stopped the recovery. */
+  providerRetryAt?: number;
+  /** Window-paced: continuationsStarted at the last continuation that made
+   *  progress; the backoff ladder restarts from there. */
+  ladderBase?: number;
+  /** Window-paced: why the recovery stopped (status `exhausted`). */
+  stopReason?: OrdinaryTurnRecoveryStopReason;
+  /** Window-paced: when the one "waiting for the provider" notice of this
+   *  logical turn was raised. */
+  waitNoticeSentAt?: number;
+  /** Window-paced: the window length in effect when last scheduled, and
+   *  whether it was the prompt cache's — for the user-facing explanation. */
+  windowMinutes?: number;
+  windowFollowsCache?: true;
+  /** Number of absorbed queued follow-up turns folded into this logical turn's
+   *  failure so the failure card can inform the user without spamming N cards. */
+  unprocessedQueuedCount?: number;
 }
 
 /** A continuation has been delivered and is still awaiting its own terminal. */
@@ -117,11 +295,66 @@ function withQueuedLogicalTurnIds(
   return queued.length > 0 ? { ...rest, queuedLogicalTurnIds: [...queued] } : rest;
 }
 
+/** Register only daemon-confirmed folded members that are still queued under
+ * this exact host. Registration rides the host terminal's existing durable
+ * transition, so a failed write cannot start a continuation with forgotten
+ * provenance. */
+function withFoldedAbsorbedTurnHosts(
+  state: OrdinaryTurnRecoveryState,
+  terminal: OrdinaryTurnRecoveryTerminal,
+): OrdinaryTurnRecoveryState {
+  if (state.status !== 'running'
+    || terminal.turnId !== state.currentTurnId || !terminal.foldedAbsorbedTurnIds?.length) return state;
+  const queued = new Set(state.queuedLogicalTurnIds ?? []);
+  const additions = terminal.foldedAbsorbedTurnIds.filter((id, index, all) =>
+    id && id !== terminal.turnId && queued.has(id) && all.indexOf(id) === index
+    && state.foldedAbsorbedTurnHosts?.[id] !== terminal.turnId);
+  if (additions.length === 0) return state;
+  return {
+    ...state,
+    foldedAbsorbedTurnHosts: {
+      ...(state.foldedAbsorbedTurnHosts ?? {}),
+      ...Object.fromEntries(additions.map(id => [id, terminal.turnId])),
+    },
+  };
+}
+
+function pruneFoldedAbsorbedTurnHosts(state: OrdinaryTurnRecoveryState): OrdinaryTurnRecoveryState {
+  const { foldedAbsorbedTurnHosts, ...rest } = state;
+  if (!foldedAbsorbedTurnHosts) return rest;
+  if (state.status === 'completed' || state.status === 'cancelled') return rest;
+  const live = new Set([state.logicalTurnId, ...(state.queuedLogicalTurnIds ?? [])]);
+  const kept = Object.fromEntries(Object.entries(foldedAbsorbedTurnHosts).filter(([id]) => live.has(id)));
+  return Object.keys(kept).length > 0 ? { ...rest, foldedAbsorbedTurnHosts: kept } : rest;
+}
+
 export interface OrdinaryTurnRecoveryTerminal {
   turnId: string;
   status: 'completed' | 'failed' | 'cancelled' | 'ambiguous';
   errorCode?: string;
   retryable?: boolean;
+  /** Worker-reported provider retry time (turn_terminal field of the same
+   *  name); re-validated before use. */
+  providerRetryAtMs?: number;
+  /** Worker-reported last answered request (turn_terminal field). */
+  providerLastSuccessAtMs?: number;
+  /** Verified host turn into which this queued turn was deterministically folded
+   *  (Claude mid-turn absorption). When it matches the current recovery owner,
+   *  pruning this turn must not raise a separate `recovery_queued_unrecovered`
+   *  card or adopt/clobber the owner. */
+  absorbedIntoHostTurnId?: string;
+  /** The member ran inside the host but deliberately keeps an independent
+   * visible/recovery path (for example an already-visible failed card). It must
+   * be pruned without adopting/clobbering the still-running host, while retaining
+   * its own queued failure notice and retry input. */
+  absorbedRecoveryIndependent?: boolean;
+  /** On a failed/ambiguous host terminal: queued members that the daemon proved
+   * are unshown and eligible for silent folding. Used to persist their host
+   * provenance across a continuation and subsequent owner promotion. */
+  foldedAbsorbedTurnIds?: string[];
+  /** Number of unshown/folded absorbed follow-up turns that failed alongside
+   *  this host turn. Carried onto the host's recovery notice when > 0. */
+  unprocessedQueuedCount?: number;
 }
 
 export interface OrdinaryTurnRecoveryDispatch {
@@ -230,10 +463,31 @@ export interface OrdinaryTurnRecoveryDeps<TTimer = unknown> {
   mintContinuationTurnId?: (logicalTurnId: string, continuation: number) => string | undefined;
   now?: () => number;
   randomId?: () => string;
-  backoffMs?: readonly number[];
+  /** Uniform [0, 1) source for scheduling jitter (window-paced only). */
+  random?: () => number;
+  /** Fixed ladder: one continuation per entry, then `exhausted`. Ignored when
+   *  `pacing` is set. A function is read at every scheduling decision. */
+  backoffMs?: readonly number[] | (() => readonly number[]);
+  /** Window-paced recovery (see {@link OrdinaryTurnRecoveryPacing}). A
+   *  function is read at every scheduling decision, so a configuration change
+   *  applies to the next failure without re-attaching. */
+  pacing?: OrdinaryTurnRecoveryPacing | (() => OrdinaryTurnRecoveryPacing);
+  /** Whether a failure may be continued at all, read at every decision. False:
+   *  a retryable failure settles at once as {@link RECOVERY_OFF} with the
+   *  failure notice, and a pending wait is dropped when it comes due (settled
+   *  `recovery_disabled`, also with the notice). Turn bookkeeping is unaffected.
+   *  Absent = always enabled. Receives the failure's code: the new terminal's
+   *  when it arrives, the pending failure's when its wait comes due. */
+  continuationsEnabled?: (errorCode?: string) => boolean;
+  /** Window-paced: called once per logical turn, after the state is saved,
+   *  when a continuation is scheduled at least `waitNoticeMinDelayMs` out.
+   *  Never for a silent scheduled turn. Must not throw into the caller. */
+  notifyWaiting?: (state: OrdinaryTurnRecoveryState) => void;
   /** A narrow CLI may continue only these explicit failure codes. Other
-   * terminals settle bookkeeping silently and keep their normal UI path. */
-  recoverableErrorCodes?: readonly string[];
+   * terminals settle bookkeeping silently and keep their normal UI path.
+   * A function is read at every decision, so a configuration change applies
+   * without re-attaching. */
+  recoverableErrorCodes?: readonly string[] | (() => readonly string[]);
   /** Codex newer input supersedes the old recovery even during execution. */
   supersedeOnUserInput?: boolean;
   /** A newer user action may have failed to persist before the old process
@@ -248,6 +502,11 @@ export interface OrdinaryTurnRecoveryDeps<TTimer = unknown> {
    *  to work (e.g. it picked up the queued continuation) is left alone, and
    *  its next idle edge re-arms the check. */
   isCliBusy?: () => boolean;
+  /** Window-paced: the CLI is running something right now (a human typing in
+   *  the web terminal, a background wake). A due continuation waits for it
+   *  instead of queueing behind it. A usage limit is not "running": the
+   *  continuation goes ahead and meets the existing rate-limit handling. */
+  isCliOccupied?: () => boolean;
   /** Whether a type-ahead successor's non-completed terminal, arriving while
    *  the owner's recovery is in flight, deserves a failure notice (the daemon's
    *  shouldNotifyTurnFailure). When true, the coordinator claims that terminal
@@ -279,18 +538,36 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
   private timer: TTimer | undefined;
   private idleTimer: TTimer | undefined;
   private restoredRunningWithoutRecoveryAuthority = false;
+  /** Window-paced: the due continuation saw the CLI busy and owes one more
+   *  look once it is quiet (process-local; a restart starts afresh). */
+  private settleAfterBusy = false;
   private readonly now: () => number;
   private readonly randomId: () => string;
-  private readonly backoffMs: readonly number[];
+  private readonly random: () => number;
+  private readonly backoffMsSource: readonly number[] | (() => readonly number[]);
+  private readonly pacing: OrdinaryTurnRecoveryPacing | (() => OrdinaryTurnRecoveryPacing) | undefined;
 
   constructor(private readonly deps: OrdinaryTurnRecoveryDeps<TTimer>) {
     this.now = deps.now ?? Date.now;
     this.randomId = deps.randomId ?? (() => Math.random().toString(36).slice(2));
-    this.backoffMs = deps.backoffMs ?? [2_000, 8_000];
+    this.random = deps.random ?? Math.random;
+    this.backoffMsSource = deps.backoffMs ?? [2_000, 8_000];
+    this.pacing = deps.pacing;
+  }
+
+  private backoffLadder(): readonly number[] {
+    return typeof this.backoffMsSource === 'function' ? this.backoffMsSource() : this.backoffMsSource;
+  }
+
+  /** Undefined: every retryable failure may be continued (Claude). */
+  private recoverableCodes(): readonly string[] | undefined {
+    const codes = this.deps.recoverableErrorCodes;
+    return typeof codes === 'function' ? codes() : codes;
   }
 
   restore(state: OrdinaryTurnRecoveryState): void {
     this.cancelTimer();
+    this.settleAfterBusy = false;
     this.state = { ...state };
     // Observe an already admitted execution, including its successful result,
     // but the old durable row cannot authorise another continuation after
@@ -358,15 +635,29 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
     current: OrdinaryTurnRecoveryState,
     terminal: OrdinaryTurnRecoveryTerminal,
   ): OrdinaryTurnRecoveryState {
+    const withFoldedProvenance = withFoldedAbsorbedTurnHosts(current, terminal);
+    const foldedProvenanceAdded = withFoldedProvenance !== current;
+    current = withFoldedProvenance;
     if (terminal.turnId !== current.currentTurnId) {
       const queued = current.queuedLogicalTurnIds ?? [];
       if (!queued.includes(terminal.turnId)) return current;
       const remaining = withQueuedLogicalTurnIds(current, queued.filter(id => id !== terminal.turnId));
-      // The owner's own recovery is in flight (backoff timer, dispatching, or
-      // an already-delivered continuation that is still running) or the owner
-      // already settled: the successor ran on its own and is simply forgotten
-      // here — the delivered continuation keeps the slot.
-      if (!ownerAwaitingOwnTerminal(current)) {
+      // A queued follow-up deterministically folded into the current owner's
+      // turn failed (or completed) with that owner rather than running on its
+      // own. Prune it silently so it neither clobbers an awaiting host nor
+      // spams a duplicate `recovery_queued_unrecovered` failure card.
+      const absorbedIntoCurrentOwner = !!terminal.absorbedIntoHostTurnId
+        && (terminal.absorbedIntoHostTurnId === current.logicalTurnId
+          || terminal.absorbedIntoHostTurnId === current.currentTurnId);
+      if (absorbedIntoCurrentOwner && !terminal.absorbedRecoveryIndependent) {
+        return this.commit(remaining);
+      }
+      // An independently visible/answered absorbed member still proves this was
+      // not the host's lost terminal. Keep the host owner, but unlike a folded
+      // member preserve the member's own queued failure notice and retry input.
+      // The same warning path serves successors that finish while a host
+      // continuation/backoff already owns the slot.
+      if (absorbedIntoCurrentOwner || !ownerAwaitingOwnTerminal(current)) {
         // Raise the successor's own notice BEFORE pruning it (and its frozen
         // input) from the slot: the notice write lands first, so a crash in
         // between can only leave a harmless stale queue entry, never a lost
@@ -406,9 +697,21 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
       return this.onTerminal(adopted, terminal);
     }
     if (current.status !== 'running') return current;
+    const foldedHost = current.foldedAbsorbedTurnHosts?.[terminal.turnId];
+    if ((terminal.status === 'failed' || terminal.status === 'ambiguous')
+      && foldedHost !== undefined && terminal.absorbedIntoHostTurnId === foldedHost) {
+      // The old host's continuation already completed and promoted this member.
+      // Its late host-propagated failure is still folded evidence, not a fresh
+      // execution failure: close only the recovery slot (or hand it to the next
+      // independent queued turn) instead of opening another continuation.
+      terminal = { ...terminal, status: 'completed' };
+    }
     if (terminal.status === 'completed') {
       const [next, ...rest] = current.queuedLogicalTurnIds ?? [];
-      if (next === undefined) return this.commit({ ...current, status: 'completed' });
+      if (next === undefined) {
+        const { unprocessedQueuedCount: _dropped, ...completedBase } = current;
+        return this.commit({ ...completedBase, status: 'completed' });
+      }
       // Hand the slot to the type-ahead successor Claude is about to run, so
       // its failure has a recovery consumer instead of only the fallback card.
       // The silent marks ride along; commit prunes them to the new owner + queue.
@@ -419,32 +722,52 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
         status: 'running',
         ...(current.silentLogicalTurnIds ? { silentLogicalTurnIds: current.silentLogicalTurnIds } : {}),
         ...(current.retryInputs ? { retryInputs: current.retryInputs } : {}),
+        ...(current.foldedAbsorbedTurnHosts ? { foldedAbsorbedTurnHosts: current.foldedAbsorbedTurnHosts } : {}),
       }, rest));
     }
-    if (this.deps.recoverableErrorCodes
+    const recoverableCodes = this.recoverableCodes();
+    if (recoverableCodes
       && (terminal.status !== 'failed'
-        || !this.deps.recoverableErrorCodes.includes(terminal.errorCode ?? ''))) {
+        || !recoverableCodes.includes(terminal.errorCode ?? ''))) {
       return this.commit({ ...current, status: 'cancelled', nextAttemptAt: undefined });
     }
-    if (terminal.errorCode === 'provider_rate_limited') return current;
+    if (terminal.errorCode === 'provider_rate_limited') {
+      return foldedProvenanceAdded ? this.commit(current) : current;
+    }
+    const unprocessedQueuedCount = typeof terminal.unprocessedQueuedCount === 'number'
+      && Number.isInteger(terminal.unprocessedQueuedCount)
+      && terminal.unprocessedQueuedCount > 0
+      ? Math.max(current.unprocessedQueuedCount ?? 0, terminal.unprocessedQueuedCount)
+      : current.unprocessedQueuedCount;
+    const currentWithQueued = unprocessedQueuedCount !== undefined
+      ? { ...current, unprocessedQueuedCount }
+      : current;
     if (this.restoredRunningWithoutRecoveryAuthority) {
-      return this.requireAttention(current, 'recovery_restart_unverified');
+      return this.requireAttention(currentWithQueued, 'recovery_restart_unverified');
     }
     if (terminal.status !== 'failed'
       || terminal.retryable === false
-      || (!this.deps.recoverableErrorCodes && terminal.retryable !== true)) {
+      || (!recoverableCodes && terminal.retryable !== true)) {
       const next = {
-        ...current,
+        ...currentWithQueued,
         status: 'attention_required' as const,
         ...(terminal.errorCode ? { lastErrorCode: terminal.errorCode } : {}),
       };
       this.warnOnce(next);
       return next;
     }
-    const causeErrorCode = terminal.errorCode ?? current.causeErrorCode;
-    if (current.continuationsStarted >= this.backoffMs.length) {
+    const causeErrorCode = terminal.errorCode ?? currentWithQueued.causeErrorCode;
+    if (this.deps.continuationsEnabled?.(terminal.errorCode) === false) {
+      return this.settleNotContinued(currentWithQueued, terminal, causeErrorCode);
+    }
+    if (this.pacing) {
+      const pacing = typeof this.pacing === 'function' ? this.pacing() : this.pacing;
+      return this.scheduleWindowedContinuation(currentWithQueued, terminal, causeErrorCode, pacing);
+    }
+    const ladder = this.backoffLadder();
+    if (currentWithQueued.continuationsStarted >= ladder.length) {
       const exhausted = {
-        ...current,
+        ...currentWithQueued,
         status: 'exhausted' as const,
         lastErrorCode: terminal.errorCode,
         ...(causeErrorCode ? { causeErrorCode } : {}),
@@ -452,15 +775,106 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
       this.warnOnce(exhausted);
       return exhausted;
     }
-    const delayMs = this.backoffMs[current.continuationsStarted];
+    const delayMs = ladder[currentWithQueued.continuationsStarted];
     const next = this.commit({
-      ...current,
+      ...currentWithQueued,
       status: 'backoff',
       nextAttemptAt: this.now() + delayMs,
       lastErrorCode: terminal.errorCode,
       ...(causeErrorCode ? { causeErrorCode } : {}),
     });
     this.armBackoff();
+    return next;
+  }
+
+  /** Automatic continuation is off: the failure settles now and its notice
+   *  names the provider's own recovery time when it gave one. */
+  private settleNotContinued(
+    current: OrdinaryTurnRecoveryState,
+    terminal: OrdinaryTurnRecoveryTerminal,
+    causeErrorCode: string | undefined,
+  ): OrdinaryTurnRecoveryState {
+    const now = this.now();
+    const retryAt = Number.isFinite(terminal.providerRetryAtMs) && terminal.providerRetryAtMs! > now
+      && terminal.providerRetryAtMs! <= now + PROVIDER_RETRY_HINT_MAX_AHEAD_MS ? terminal.providerRetryAtMs : undefined;
+    const { providerRetryAt: _staleRetryAt, stopReason: _staleStop, ...rest } = current;
+    const settled: OrdinaryTurnRecoveryState = {
+      ...rest,
+      status: 'attention_required',
+      nextAttemptAt: undefined,
+      lastErrorCode: RECOVERY_OFF,
+      ...(causeErrorCode ? { causeErrorCode } : {}),
+      ...(retryAt !== undefined ? { providerRetryAt: retryAt } : {}),
+    };
+    this.warnOnce(settled);
+    return this.state ?? settled;
+  }
+
+  private scheduleWindowedContinuation(
+    current: OrdinaryTurnRecoveryState,
+    terminal: OrdinaryTurnRecoveryTerminal,
+    causeErrorCode: string | undefined,
+    pacing: OrdinaryTurnRecoveryPacing,
+  ): OrdinaryTurnRecoveryState {
+    const now = this.now();
+    // Worker-reported instants are hints: a future "last success" is clamped
+    // to now, a retry time beyond the hint horizon is dropped.
+    const reportedSuccess = Number.isFinite(terminal.providerLastSuccessAtMs)
+      ? Math.min(terminal.providerLastSuccessAtMs!, now) : undefined;
+    const reportedRetryAt = Number.isFinite(terminal.providerRetryAtMs)
+      && terminal.providerRetryAtMs! <= now + PROVIDER_RETRY_HINT_MAX_AHEAD_MS
+      ? terminal.providerRetryAtMs : undefined;
+    const providerLastSuccessAt = reportedSuccess === undefined ? current.providerLastSuccessAt
+      : Math.max(reportedSuccess, current.providerLastSuccessAt ?? reportedSuccess);
+    // A continuation that got a reply before failing again moved the task on:
+    // the ladder starts over instead of waiting at its longest step.
+    const progressed = current.continuationsStarted > 0 && reportedSuccess !== undefined
+      && current.dispatchedAt !== undefined && reportedSuccess > current.dispatchedAt;
+    const ladderBase = progressed ? current.continuationsStarted : (current.ladderBase ?? 0);
+    const firstFailureAt = current.firstFailureAt ?? now;
+    const plan = planOrdinaryTurnRecoveryContinuation({
+      now, pacing, random: this.random,
+      continuationsStarted: current.continuationsStarted,
+      ladderBase,
+      firstFailureAt,
+      ...(providerLastSuccessAt !== undefined ? { providerLastSuccessAt } : {}),
+      ...(reportedRetryAt !== undefined ? { providerRetryAt: reportedRetryAt } : {}),
+    });
+    const { providerRetryAt: _staleRetryAt, stopReason: _staleStop, windowFollowsCache: _staleFollows, ...rest } = current;
+    const base: OrdinaryTurnRecoveryState = {
+      ...rest,
+      windowMinutes: Math.round(pacing.windowMs / 60_000),
+      ...(pacing.followsPromptCache ? { windowFollowsCache: true as const } : {}),
+      lastErrorCode: terminal.errorCode,
+      ...(causeErrorCode ? { causeErrorCode } : {}),
+      firstFailureAt,
+      ...(providerLastSuccessAt !== undefined ? { providerLastSuccessAt } : {}),
+      windowEndsAt: plan.windowEndsAt,
+      ladderBase,
+      ...(plan.providerRetryAt !== undefined ? { providerRetryAt: plan.providerRetryAt } : {}),
+    };
+    if (plan.kind === 'stop') {
+      const exhausted: OrdinaryTurnRecoveryState = {
+        ...base, status: 'exhausted', nextAttemptAt: undefined, stopReason: plan.stopReason,
+      };
+      this.warnOnce(exhausted);
+      return this.state ?? exhausted;
+    }
+    const noticeDue = !!this.deps.notifyWaiting
+      && current.waitNoticeSentAt === undefined
+      && !isSilentLogicalTurn(current, current.logicalTurnId)
+      && plan.nextAttemptAt - now >= pacing.waitNoticeMinDelayMs;
+    const next = this.commit({
+      ...base,
+      status: 'backoff',
+      nextAttemptAt: plan.nextAttemptAt,
+      ...(noticeDue ? { waitNoticeSentAt: now } : {}),
+    });
+    this.settleAfterBusy = false;
+    this.armBackoff();
+    if (noticeDue) {
+      try { this.deps.notifyWaiting!(next); } catch { /* informational; the status card still shows it */ }
+    }
     return next;
   }
 
@@ -580,6 +994,18 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
       this.timer = undefined;
       const live = this.state;
       if (!live || live.status !== 'backoff') return;
+      if (this.deps.continuationsEnabled?.(live.lastErrorCode) === false) {
+        // Switched off during the wait: nothing is continued; say so. It ends
+        // like any failure left to a person — not `cancelled`, which would drop
+        // the frozen input the card's retry needs and keep the next message
+        // from clearing the attention this notice raises.
+        this.warnOnce({
+          ...live, status: 'attention_required', nextAttemptAt: undefined,
+          lastErrorCode: 'recovery_disabled',
+        });
+        return;
+      }
+      if (this.holdWindowedContinuation(live)) return;
       const continuation = live.continuationsStarted + 1;
       const turnId = this.deps.mintContinuationTurnId?.(live.logicalTurnId, continuation)
         ?? `bmx-recovery-${this.randomId()}`;
@@ -648,6 +1074,35 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
     });
   }
 
+  /** Window-paced only, when a due continuation fires. It is not sent:
+   *  - past its window (the daemon was down, a closed session woke up later):
+   *    the recovery settles as `window_closed`, with the usual notice;
+   *  - into a CLI someone is driving (web terminal, background wake): it looks
+   *    again shortly, and once more after the CLI went quiet; if the window
+   *    ends while the CLI is still busy it settles as `window_closed` rather
+   *    than typing into a CLI in use.
+   *  Returns true when the continuation was held back or settled. */
+  private holdWindowedContinuation(live: OrdinaryTurnRecoveryState): boolean {
+    if (!this.pacing || live.windowEndsAt === undefined) return false;
+    const now = this.now();
+    const occupied = this.deps.isCliOccupied?.() === true;
+    if (now > live.windowEndsAt + ORDINARY_RECOVERY_EXPIRED_GRACE_MS || (occupied && now >= live.windowEndsAt)) {
+      this.settleAfterBusy = false;
+      this.warnOnce({ ...live, status: 'exhausted', nextAttemptAt: undefined, stopReason: 'window_closed' });
+      return true;
+    }
+    if (!occupied && !this.settleAfterBusy) return false;
+    this.settleAfterBusy = occupied;
+    this.timer = this.deps.schedule(
+      Math.min(ORDINARY_RECOVERY_BUSY_RECHECK_MS, Math.max(0, live.windowEndsAt - now)),
+      () => {
+        this.timer = undefined;
+        this.armBackoff();
+      },
+    );
+    return true;
+  }
+
   private warnOnce(state: OrdinaryTurnRecoveryState): void {
     const prior = this.state;
     const alerted = this.commit({
@@ -662,7 +1117,7 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
 
   private commit(state: OrdinaryTurnRecoveryState): OrdinaryTurnRecoveryState {
     const prior = this.state;
-    const next = pruneRetryInputs(pruneSilentLogicalTurnIds({ ...state }));
+    const next = pruneRetryInputs(pruneSilentLogicalTurnIds(pruneFoldedAbsorbedTurnHosts({ ...state })));
     this.state = next;
     try {
       this.deps.persist(next);
@@ -674,7 +1129,7 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
   }
 
   private retain(state: OrdinaryTurnRecoveryState): void {
-    this.state = pruneRetryInputs(pruneSilentLogicalTurnIds({ ...state }));
+    this.state = pruneRetryInputs(pruneSilentLogicalTurnIds(pruneFoldedAbsorbedTurnHosts({ ...state })));
     this.deps.retain?.(this.state);
   }
 
@@ -694,7 +1149,8 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
   }
 
   handlesTerminal(terminal: OrdinaryTurnRecoveryTerminal, current: OrdinaryTurnRecoveryState): boolean {
-    if (!this.deps.recoverableErrorCodes) return true;
+    const recoverableCodes = this.recoverableCodes();
+    if (!recoverableCodes) return true;
     // RPC can report the terminal before its rollout fallback appears. Keep
     // owning that same failure during backoff/exhaustion so the late diagnostic
     // cannot duplicate the coordinator's notice. New input/cancellation fences
@@ -706,7 +1162,7 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
     return current.status !== 'cancelled'
       && (current.status !== 'completed' || recoveredPredecessor)
       && terminal.status === 'failed'
-      && this.deps.recoverableErrorCodes.includes(terminal.errorCode ?? '');
+      && recoverableCodes.includes(terminal.errorCode ?? '');
   }
 
   /** A queued successor's failure that onTerminal will raise as its own
@@ -719,7 +1175,7 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
 
   handlesRecoveredPredecessor(terminal: OrdinaryTurnRecoveryTerminal, current: OrdinaryTurnRecoveryState): boolean {
     return terminal.status === 'failed'
-      && this.deps.recoverableErrorCodes?.includes(terminal.errorCode ?? '') === true
+      && this.recoverableCodes()?.includes(terminal.errorCode ?? '') === true
       && current.continuationsStarted > 0 && terminal.turnId === current.logicalTurnId;
   }
 }
@@ -871,9 +1327,16 @@ export function ordinaryTurnRecoveryHandlesTerminal(
   // original owner itself is still running (no continuation dispatched). In any
   // other state its terminal is forgotten by the slot; a failure that the
   // policy owns is raised as the successor's own durable notice, anything else
-  // leaves the fallback notice in charge.
+  // leaves the fallback notice in charge. A queued successor deterministically
+  // folded into the current owner's failure is owned by the host's notice and
+  // silently pruned by onTerminal, so fallback notices must stay quiet too.
+  const queued = current.queuedLogicalTurnIds ?? [];
+  const foldedIntoCurrentOwner = !!terminal.absorbedIntoHostTurnId
+    && (terminal.absorbedIntoHostTurnId === current.logicalTurnId
+      || terminal.absorbedIntoHostTurnId === current.currentTurnId);
+  if (foldedIntoCurrentOwner && queued.includes(terminal.turnId)) return true;
   return (ownerAwaitingOwnTerminal(current)
-      && (current.queuedLogicalTurnIds ?? []).includes(terminal.turnId))
+      && queued.includes(terminal.turnId))
     || attachedRecoveries.get(session.sessionId)!.coordinator.handlesQueuedFailure(terminal, current);
 }
 
@@ -924,6 +1387,12 @@ export function cancelOrdinaryTurnRecoveryForStop(
   const attached = attachedRecoveries.get(session.sessionId);
   if (!attached || attached.session !== session) return session.ordinaryTurnRecovery;
   return attached.coordinator.cancelForStop();
+}
+
+/** A recovery coordinator currently owns this exact session object (its
+ *  timers are live). A persisted `backoff` without one is not going to run. */
+export function ordinaryTurnRecoveryArmed(session: OrdinaryTurnRecoverySession): boolean {
+  return attachedRecoveries.get(session.sessionId)?.session === session;
 }
 
 /** The CLI of this session reached an idle prompt (worker `prompt_ready`).

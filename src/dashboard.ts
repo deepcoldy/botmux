@@ -1,4 +1,11 @@
+import { parseByteRange } from './core/decision-board/files.js';
+import { WecomDashboard } from './dashboard/wecom/index.js';
+import { selectSessionPage } from './dashboard/session-pagination.js';
+import { createSessionContentSearch } from './dashboard/session-content-search.js';
+import { TopicIndexError } from './services/topic-search/query.js';
+import { queryTopicSearchOffMainThread } from './dashboard/topic-search-client.js';
 import { proxySessionStopControl } from './dashboard/session-stop-control.js';
+import { prepareDashboardGroupCreate } from './core/group-ipc-options.js';
 // src/dashboard.ts
 import { createServer, get as httpGet, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createServer as createTcpServer } from 'node:net';
@@ -12,8 +19,12 @@ import { join, dirname, extname, resolve, relative, isAbsolute } from 'node:path
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { handlePluginSettingsRequest } from './core/plugins/dashboard-settings.js';
+import { createHostPluginMarket, PluginMarketError } from './dashboard/plugin-market.js';
+import { pluginRecordHash } from './core/plugins/mutation-guard.js';
+import { withPluginServiceLock } from './core/plugins/service-manager.js';
+import { assertPluginPrerequisitesReady } from './core/plugins/prerequisites.js';
 import { createConfigApi } from './core/plugins/runtime.js';
-import { createHmac, randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { logger } from './utils/logger.js';
 import { isStandaloneBinary } from './core/self-spawn.js';
 import { handleXtermVendorHttp } from './core/xterm-vendor-serve.js';
@@ -29,7 +40,9 @@ import {
   writeTeamRoleFile,
   writeTeamRoleInjectMode,
 } from './core/role-resolver.js';
-import { readBotsJsonOrEmpty } from './setup/bots-store.js';
+import { readBotsJsonOrEmpty, readConfiguredBotCount } from './setup/bots-store.js';
+import { resolveBotsConfigFile } from './core/config-dir.js';
+import { findInvalidAllowedUserEntries, hasOwnerEntry, isMobileEntry } from './setup/bot-config-editor.js';
 import { listenWithProbe, LISTEN_RELEASE_WEDGED_CODE, type VerifyBoundResult } from './utils/listen-with-probe.js';
 import {
   parseCookie, buildSetCookie, verifyHmac, cliAuthBind,
@@ -56,7 +69,7 @@ import {
 import { DaemonRegistry, botsRosterSignature, trackRosterFrames } from './dashboard/registry.js';
 import { fanoutCrossPrincipalInterruptionDisable } from './dashboard/xpi-disable-fanout.js';
 import { Aggregator, subscribeDaemon } from './dashboard/aggregator.js';
-import { reconcileDaemonSessions, reconcileDaemonSnapshot } from './dashboard/daemon-reconcile.js';
+import { reconcileAllDaemonSessions, reconcileDaemonSnapshot } from './dashboard/daemon-reconcile.js';
 import { createSessionPresentationCoordinator } from './dashboard/session-presentation.js';
 import {
   adoptSessionGroupFields,
@@ -87,6 +100,7 @@ import {
   resolveSessionPreviewForProxy,
 } from './dashboard/preview-contract.js';
 import {
+  safeSessionPreviewTarget,
   sameSessionPreviewTarget,
   sessionPreviewTargetStillOwned,
   type SessionPreviewTarget,
@@ -97,6 +111,7 @@ import { jsonRes } from './dashboard/http.js';
 import { handleCustomizationApi } from './dashboard/customization-api.js';
 import { handleV3RunsApi } from './dashboard/v3-runs-api.js';
 import { handleWorkflowSidebar } from './dashboard/workflow-sidebar-api.js';
+import { handleOncallSidebar } from './dashboard/oncall-sidebar.js';
 import { publishDashboardH5Presence } from './core/dashboard-h5-presence.js';
 import {
   WORKFLOW_SIDEBAR_MEMBERSHIP_ROUTE,
@@ -114,12 +129,14 @@ import {
   WORKFLOW_DAEMON_IPC_ROUTE_PREFIX,
   type WorkflowDaemonIpcTarget,
 } from './workflows/v3/daemon-ipc-auth.js';
-import { handleDashboardTriggerApi } from './dashboard/trigger-api.js';
+import { handleDashboardTriggerApi, rejectActorOnDeniedTrigger } from './dashboard/trigger-api.js';
 import { BOT_PROXY_ROUTES, handleDaemonProxyRoute, type DaemonProxyDeps } from './dashboard/daemon-proxy-routes.js';
 import { handleSessionEnvRoute } from './dashboard/session-env-api.js';
 import { handleNativeSlashCommandsProxy } from './dashboard/native-slash-commands-proxy.js';
 import { handleConnectorApi } from './dashboard/connector-api.js';
 import { decisionBoardAccess, decisionBoardEntryRedirect, handleDecisionBoardApi } from './dashboard/decision-board-api.js';
+import { handleTaskRoutingApi } from './dashboard/task-routing-api.js';
+import { oneShotTitleAllowed } from './services/session-group-title.js';
 import { handleAgentProfilesApi } from './dashboard/agent-profiles-api.js';
 import {
   projectSessionEventForAudience,
@@ -131,6 +148,9 @@ import {
   sessionBoardAudienceFor,
 } from './dashboard/public-redact.js';
 import { handleWebhookRoute } from './dashboard/webhook-routes.js';
+import { handleUsageAnalyticsApi } from './dashboard/usage-analytics-api.js';
+import { handleSubstituteRoutesApi } from './dashboard/substitute-routes-api.js';
+import { createUsageAnalytics } from './services/usage-analytics.js';
 import { handleFeedbackAnalyticsApi } from './dashboard/feedback-analytics-api.js';
 import { handleFeedbackStorageApi } from './dashboard/feedback-storage-api.js';
 import { handleFeedbackExtensionApi } from './dashboard/feedback-extension-api.js';
@@ -139,10 +159,15 @@ import { handleFederationApi } from './dashboard/federation-api.js';
 import { buildFederatedRoster } from './services/federation-roster.js';
 import { resolveLiveBotTransport } from './services/team-roster.js';
 import { normalizeBotsInfoRouteEntries } from './services/bots-info-shape.js';
-import { readBotsInfoJson } from './services/bots-info-cache.js';
+import { createBotDisplayNameLookup, readPersistedBotNameMap } from './services/bot-display-name.js';
 import { handleFederationSpokeApi, syncAllMemberships, autoBindOwnerIfUnambiguous, type TeamSessionRowLike } from './dashboard/federation-spoke-api.js';
 import type { TeamGroupCreateResult, TeamGroupOwnerTransferResult } from './dashboard/federated-group-core.js';
-import { BotOnboardingManager } from './dashboard/bot-onboarding.js';
+import {
+  assertBotsJsonValidOrAbsent,
+  BotOnboardingManager,
+  isValidManualAppSecret,
+  MANUAL_FEISHU_APP_ID_RE,
+} from './dashboard/bot-onboarding.js';
 import { FeishuLoginManager } from './dashboard/feishu-login.js';
 import {
   createDashboardH5AuthController,
@@ -198,6 +223,7 @@ import {
 } from './services/model-catalog.js';
 import { cliAvailabilityResponse } from './dashboard/cli-availability-request.js';
 import { modelCatalogProbeContext } from './dashboard/model-catalog-request.js';
+import { loadCodexServiceTierCatalog } from './services/codex-service-tier-catalog.js';
 import { checkCliAvailability, preliminaryCliAvailability } from './setup/cli-availability.js';
 import { invalidWorkingDirs } from './utils/working-dir.js';
 import { applyGlobalSessionEnvOps, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, mergeDashboardConfig, mergeGlobalConfig, readGlobalConfig, type MaintenanceConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
@@ -221,6 +247,7 @@ import {
   runDurableConfigMutation,
   setDurableConfigCoordinator,
 } from './services/durable-config-mutation.js';
+import { sessionWriteOriginAllowed } from './dashboard/session-write-origin.js';
 import { parseCloseResidual, type ParsedCloseResidual } from './core/close-residual.js';
 import { dashboardSecretPath } from './core/dashboard-secret.js';
 import type { WorkspaceMetadata } from './core/workspace-metadata.js';
@@ -235,6 +262,7 @@ import {
   fetchRollbackVersions,
   compareVersions,
   isCanonicalStableVersion,
+  parseUpdateTarget,
   isNewerVersion,
   mirrorFallbackRetryMs,
   type ChangelogResult,
@@ -282,11 +310,13 @@ import { withFileLock, FileLockTimeoutError } from './utils/file-lock.js';
 // see dashboard/managed-spawn.ts.
 import { runGlobalInstall, runLocalDevStep, spawnStartBotLive, spawnStopBotLive, installDshProfileDeps } from './dashboard/managed-spawn.js';
 import { LocalDevForceUpdates } from './utils/local-dev-force-update.js';
+import { SourceReleaseInstall } from './core/source-release-install.js';
 import {
   applySettingsWrite,
   defaultSettingsWriteApplierDeps,
   hasResolvedCodexNotifierRecipient,
   resolveCodexNotifierRecipientView,
+  resolveGroupCreationSettings,
 } from './dashboard/settings-write-applier.js';
 import {
   addBotsToGroup,
@@ -312,12 +342,16 @@ import { listProjectGroups, type ProjectGroupState } from './services/project-gr
 import { resolveProjectProgressCardConfig } from './services/project-progress-card-config.js';
 import { listTeamReports, readTeamBoard, setTeamBoardEntry } from './services/team-board-store.js';
 import type { CliId } from './adapters/cli/types.js';
-import { ALL_CLI_IDS, createCliAdapterSync, resolveCommandReal } from './adapters/cli/registry.js';
+import { ALL_CLI_IDS, CLI_ALIASES, cliAdapterHasReliableTurnTerminal, createCliAdapterSync, rawCliExecutable, resolveCommandReal } from './adapters/cli/registry.js';
+import { resolveSessionEnv } from './core/session-env-resolve.js';
+import { createDashboardExecutableResolver, resolveDashboardRuntimeUpdateTargets } from './dashboard/cli-executable-resolver.js';
 import type { ConnectorDefinition } from './services/connector-store.js';
 import {
   buildSkillInstallAuditSummary,
+  installLocalSkillCopiesAsync,
   installLocalSkillLinks,
   readSkillRegistry,
+  recoverLocalSkillCopyTransactions,
   removeInstalledSkill,
   removeInstalledSkills,
   sweepStoreTrash,
@@ -341,7 +375,7 @@ import {
   enrichPacksForDashboard,
   sanitizeSkillForDashboard,
 } from './dashboard/skill-pack-response.js';
-import { effectiveDefaultWorkingDir, getBot, getLoadedConfigPath, loadBotConfigs, parseBotConfigsFromText, type BotConfig, type VcMeetingAgentConfig } from './bot-registry.js';
+import { effectiveDefaultWorkingDir, getBot, getLoadedConfigPath, loadBotConfigs, loadBotConfigsCached, parseBotConfigsFromText, type BotConfig, type VcMeetingAgentConfig } from './bot-registry.js';
 import { findRetiredCliBots, retiredCli } from './adapters/cli/retired-cli.js';
 import {
   findQuotaFallbackCycles,
@@ -349,8 +383,8 @@ import {
   type QuotaFallbackBotConfig,
 } from './services/quota-fallback.js';
 import { addChatToFeedGroup, createFeedGroup, FEED_GROUP_SCOPES, FeedGroupApiError, listFeedGroups } from './dashboard/feed-groups.js';
-import { generateAuthUrl, handleCallbackUrl, isCallbackUrl, callbackOrigin } from './utils/user-token.js';
-import { answerOAuthLoopbackCallback } from './utils/oauth-loopback-page.js';
+import { generateAuthUrl, handleCallbackUrl, handleCallbackUrlDetailed, isCallbackUrl, callbackOrigin } from './utils/user-token.js';
+import { answerOAuthLoopbackCallback, dashboardOAuthCallbackBody } from './utils/oauth-loopback-page.js';
 import { findEntryIndex, readRawConfig, requireConfigPath, rmwBotEntry, writeRawConfigAtomic } from './services/config-store.js';
 import {
   emitCodexNotifierOutboxItem,
@@ -366,8 +400,8 @@ import {
 import type { BotSkillPolicy, SkillPack, SkillPackage, SkillSelector } from './core/skills/types.js';
 import { discoverNativeCliSkillGroups } from './core/skills/discovery.js';
 import { analyzeSkillReferences, packsContainingSkill, type SkillReferenceBot, type SkillReferenceSummary } from './core/skills/references.js';
-import { discoverDashboardSkills, installDashboardSkill, parseDashboardSkillInstallRequest, parseInstallLocalLinksSources, MAX_LOCAL_LINK_SOURCES } from './dashboard/skill-install-request.js';
-import { botDefaultsPayload, botSummaryPayload, brandMapByAppId, mergeBotOncallFields, sparseOverridesFromRawBotConfig } from './dashboard/bot-payload.js';
+import { discoverDashboardSkills, installDashboardSkill, parseDashboardSkillInstallRequest, parseInstallLocalLinksMode, parseInstallLocalLinksSources, MAX_LOCAL_LINK_SOURCES } from './dashboard/skill-install-request.js';
+import { botDefaultsPayload, botSummaryPayload, brandMapByAppId, mergeBotOncallFields, sparseOverridesFromRawBotConfig, withConfiguredCliId, type ConfiguredBotAgentFields } from './dashboard/bot-payload.js';
 import {
   handleVcMeetingConsumerProfilesGet,
   handleVcMeetingConsumerProfilesPut,
@@ -386,7 +420,8 @@ import { readPlatformBinding } from './platform/binding.js';
 import { startPlatformTunnelClient, type PlatformBotInfo, type PlatformTeamSyncMessage } from './platform/tunnel-client.js';
 import { dashboardScheduleWriteHeaders } from './core/dashboard-schedule-creator.js';
 import { handleWorkflowInitiatorApi, workflowInitiatorPreGateDenial } from './dashboard/workflow-initiator-api.js';
-import { handleWorkflowDraftsApi, handleWorkflowOrchestratorBotsApi, workflowOrchestratorBotOptions } from './dashboard/workflow-drafts-api.js';
+import { handleWorkflowDraftsApi, handleWorkflowOrchestratorBotsApi, handleWorkflowProjectsApi, workflowOrchestratorBotOptions } from './dashboard/workflow-drafts-api.js';
+import { recentModelFailures } from './workflows/v3/draft-store.js';
 import { handleWorkflowLibraryApi } from './dashboard/workflow-library-api.js';
 import { applyPlatformTeamSync, getPlatformTeamSyncRev } from './services/platform-team-store.js';
 import { getBotUnionId } from './services/bot-union-ids-store.js';
@@ -397,9 +432,11 @@ import {
   compatMachineIdForAuthenticatedRequest,
   handleDesktopCompat,
 } from './dashboard/compat.js';
-import { isDashboardChunkJsPath, missingDashboardChunkModule } from './dashboard/stale-chunk-module.js';
+import { serveMissingDashboardChunk } from './dashboard/stale-chunk-http.js';
 import { aggregateRoleBatch, parseRoleBatchTargets } from './dashboard/roles-batch.js';
-import { automateOpenPlatformSetup, vcListenerEventGateError } from './setup/open-platform-automation.js';
+import { automateOpenPlatformSetup, withOpenPlatformAppLock, vcListenerEventGateError } from './setup/open-platform-automation.js';
+import { approvalAutomationOptionsForBot, mergeApprovalDeferredScopeBuckets, persistNewApprovalDeferredScopes } from './services/approval-deferred-scopes-store.js';
+import { buildApprovalConsoleUrl } from './setup/approval-scope-resolver.js';
 import { repairOpenPlatformRedirects } from './setup/open-platform-redirect-repair.js';
 import { VC_MEETING_FEATURE_SCOPES, VC_MEETING_REALTIME_VOICE_SCOPES } from './setup/verify-permissions.js';
 import { maybeInstallTraexPluginOnSettingsChange, TRAEX_RECOMMENDED_SOURCE, TRAEX_RECOMMENDED_REF } from './setup/ensure-herdr-integrations.js';
@@ -408,6 +445,20 @@ import { parseDashboardImageUploads } from './core/dashboard-images.js';
 import { checkLarkCliVersion, MIN_LARK_CLI_VERSION_FOR_VC_BOT } from './vc-agent/polling-source.js';
 import { larkHosts, normalizeBrand } from './im/lark/lark-hosts.js';
 import { buildResourceMonitorDaemonSeeds, createResourceMonitorService, handleResourceMonitorApi, toResourceMonitorSessionSeed } from './dashboard/resource-monitor-service.js';
+import { handleReplicaPoolApi } from './dashboard/replica-pool-api.js';
+import {
+  handleClusterObservabilityApi,
+  handleReplicaReadinessProbe,
+} from './dashboard/cluster-observability-api.js';
+import { createReplicaReadinessProbe } from './services/durable-cluster-observability.js';
+import {
+  createDurableReplicaPoolRegistry,
+  DURABLE_REPLICA_HEARTBEAT_DEFAULT_MS,
+  DURABLE_REPLICA_TTL_DEFAULT_MS,
+  durableReplicaPoolEnvConfig,
+  resolveReplicaIdFromEnv,
+} from './services/durable-replica-pool.js';
+import { startDurableHostReplicaHeartbeat } from './services/durable-replica-pool-runtime.js';
 import { readPluginRegistry } from './services/plugin-registry-store.js';
 import { pluginRuntimeDir, resolvePluginPath } from './core/plugins/paths.js';
 import { isValidPluginId, normalizePluginIdList } from './core/plugins/ids.js';
@@ -416,7 +467,12 @@ import { materializePlugin } from './core/plugins/materializer.js';
 import { resolveEffectivePluginIds, updateBotPluginOverride } from './core/plugins/effective.js';
 import { assertPluginBindingTransition, describePluginDependencyError } from './core/plugins/dependencies.js';
 import { inspectGatewayEntry } from './core/plugins/mcp/gateway-installer.js';
+import { readPluginWebhookToken } from './core/plugins/card-actions/auth.js';
+import { resolveRunningPluginServiceTarget } from './core/plugins/webhooks/service-target.js';
 import type { InstalledPluginRecord, PluginDashboardEntry } from './core/plugins/types.js';
+import { createPluginWebhookRouteHandler, earlyGuardPluginProxyRequest } from './dashboard/plugin-webhook-routes.js';
+import { createPluginServiceProxyHandler } from './dashboard/plugin-service-proxy.js';
+import { handleDashboardImUserBridgeHttp } from './dashboard/im-user-bridge-api.js';
 import { fetchDaemonIpc } from './core/daemon-ipc-auth.js';
 import { createLazyTopicLinkBackfill } from './dashboard/lazy-topic-link-backfill.js';
 import {
@@ -452,7 +508,8 @@ const dashboardAutostart = createDashboardAutostartController({
 /** Per-daemon budget for the cross-daemon insight overview fan-out — bounds
  *  aggregate latency when one daemon's insight parse is slow or hung. */
 const INSIGHT_FANOUT_TIMEOUT_MS = 10_000;
-const BOTS_JSON_PATH = join(homedir(), '.botmux', 'bots.json');
+const BOTS_JSON_PATH = resolveBotsConfigFile();
+const queryDashboardUsage = createUsageAnalytics();
 const REGISTRY_DIR = join(resolveBotmuxDataDir(), 'dashboard-daemons');
 // The dashboard probes upward if its configured port is busy (e.g. a second
 // botmux instance on this host). The actually-bound port is persisted here so
@@ -539,6 +596,13 @@ try {
 } catch (error) {
   logger.warn(`[dashboard] Failed to sweep expired plugin results: ${(error as Error).message}`);
 }
+const wecom = new WecomDashboard({
+  secret: SECRET,
+  audit: dashboardControlAudit,
+  resolveActor: dashboardRequestIdentity,
+  isAuthSessionLive: terminalAuthSessionLive,
+  dashboardPort: () => boundDashboardPort,
+});
 const terminalControl = new TerminalControlManager({
   secret: SECRET,
   audit: dashboardControlAudit,
@@ -622,6 +686,7 @@ const controlCsrfTokens = new ControlCsrfTokens();
  */
 function endDashboardAuthSession(authSessionId: string): void {
   terminalControl.releaseByAuthSession(authSessionId);
+  wecom.releaseAuthSession(authSessionId);
   previewInteraction.relockAuthSession(authSessionId);
   authSessionConnections.closeAuthSession(authSessionId);
   controlCsrfTokens.revokeAuthSession(authSessionId);
@@ -924,6 +989,15 @@ const previewGuardPage = createPreviewGuardPage({
   // 没权限」。这只是不渲染一个必然失败的入口，服务端门禁一分未松。
   canInteract: req => projectWorkbenchOperationCapabilities(dashboardRequestIdentity(req)).canInteract,
 });
+const sessionContentSearch = createSessionContentSearch({
+  search: (request, options) => {
+    if (process.env.BOTMUX_TOPIC_SEARCH === '0') throw new TopicIndexError('topic_search_disabled');
+    return queryTopicSearchOffMainThread(config.session.dataDir, request, options);
+  },
+  now: Date.now,
+  warn: reason => logger.warn(`[dashboard] content search unavailable: ${reason}`),
+});
+
 // Primary replicas need one shared route registry for Pod-local worker
 // terminals. Initialize it before the `/s/*` front proxy so a request landing
 // on a non-owner backend can resolve the current owner Dashboard NodePort.
@@ -933,9 +1007,62 @@ const dashboardCoordinationRuntime = coordinationModeIsPrimary()
       // Daemon providers own the Pod health snapshot/metrics. The dashboard's
       // narrow config/route provider must not race those reporters on one path.
       BOTMUX_COORDINATION_HEALTH_FILE: '',
-    }, { allowPrimary: true })
+    }, {
+      allowPrimary: true,
+      onProviderStderr: line => logger.warn(`[durable-provider] ${line}`),
+      onProviderWarning: message => logger.warn(`[durable-provider] ${message}`),
+    })
   : undefined;
 const terminalRouteInstanceId = (process.env.MY_POD_NAME || process.env.HOSTNAME || `dashboard-${process.pid}`).trim();
+const dashboardStartedAt = Date.now();
+const replicaPoolConfig = dashboardCoordinationRuntime?.mode === 'primary'
+  ? durableReplicaPoolEnvConfig(process.env, 'dashboard')
+  : {
+      // Non-primary mode never starts the pool or consumes its tuning knobs.
+      // Resolve only the display/routing identity; invalid pool tuning must not
+      // prevent an otherwise standalone Dashboard from starting.
+      enabled: false,
+      replicaId: resolveReplicaIdFromEnv(process.env, 'dashboard'),
+      heartbeatMs: DURABLE_REPLICA_HEARTBEAT_DEFAULT_MS,
+      ttlMs: DURABLE_REPLICA_TTL_DEFAULT_MS,
+    };
+const replicaPoolRegistry = dashboardCoordinationRuntime?.mode === 'primary'
+  ? createDurableReplicaPoolRegistry({
+      store: dashboardCoordinationRuntime.store,
+      ownerId: `replica-pool-dashboard:${replicaPoolConfig.replicaId}:${process.pid}`,
+      ttlMs: replicaPoolConfig.ttlMs,
+    })
+  : undefined;
+let dashboardShuttingDown = false;
+const replicaReadinessProbe = createReplicaReadinessProbe({
+  coordinationMode: dashboardCoordinationRuntime?.mode ?? 'disabled',
+  replicaId: replicaPoolConfig.replicaId,
+  ...(dashboardCoordinationRuntime?.mode === 'primary'
+    ? { store: dashboardCoordinationRuntime.store }
+    : {}),
+  isShuttingDown: () => dashboardShuttingDown,
+  onWarn: message => logger.warn(`[cluster-readiness] ${message}`),
+});
+const hostReplicaHeartbeat = dashboardCoordinationRuntime?.mode === 'primary' && replicaPoolConfig.enabled
+  ? startDurableHostReplicaHeartbeat({
+      store: dashboardCoordinationRuntime.store,
+      ownerId: `replica-pool-host:${replicaPoolConfig.replicaId}:${process.pid}`,
+      replicaId: replicaPoolConfig.replicaId,
+      heartbeatMs: replicaPoolConfig.heartbeatMs,
+      ttlMs: replicaPoolConfig.ttlMs,
+      versionTag: readBotmuxVersion(),
+      sampleHostMetrics: () => {
+        const host = resourceMonitor.current().host;
+        if (!host) return {};
+        return {
+          cpuPercent: host.cpuPct,
+          memoryUsedBytes: Math.max(0, host.memTotalBytes - host.memAvailableBytes),
+          memoryLimitBytes: host.memTotalBytes,
+        };
+      },
+      onWarn: message => logger.warn(`[replica-pool] ${message}`),
+    })
+  : undefined;
 const terminalRouteRegistry = dashboardCoordinationRuntime?.mode === 'primary'
   ? createDurableTerminalRouteRegistry({
       store: dashboardCoordinationRuntime.store,
@@ -1058,7 +1185,8 @@ const hostTerminalManager = createHostTerminalManager({
     for (const s of aggregator.getSessions()) {
       if (!s.sessionId.startsWith(prefix)) continue;
       const row = s as { botName?: unknown; title?: unknown };
-      const parts = [row.botName, row.title].filter((v): v is string => typeof v === 'string' && !!v.trim());
+      const botName = (s.larkAppId ? dashboardBotNameLookup()(s.larkAppId) : undefined) ?? row.botName;
+      const parts = [botName, row.title].filter((v): v is string => typeof v === 'string' && !!v.trim());
       return parts.length ? parts.join(' · ') : undefined;
     }
     return undefined;
@@ -1230,6 +1358,10 @@ const attaching = new Set<string>();   // dedup concurrent attaches per appId
 interface ResolvedDashboardSettings {
   /** Machine-wide prefix applied only by the `/group` and `/g` slash commands. */
   groupNamePrefix: string;
+  /** Machine-wide "group is ready" @-owner notice on every creation path. Default ON. */
+  groupOwnerNotice: boolean;
+  /** Machine-wide directory for new botmux-created worktrees; '' = next to the repo. */
+  worktreeRoot: string;
   publicReadOnly: boolean;
   openTerminalInFeishu: boolean;
   enableLocalCliOpen: boolean;
@@ -1242,15 +1374,23 @@ interface ResolvedDashboardSettings {
   herdrTraexPlugin: { enabled: boolean; source: string; ref: string; recommendedSource: string; recommendedRef: string };
   codexRpcInput: boolean;
   autoUpgradeCodexSessions: boolean;
+  terminalEffortWriteback?: boolean;
   /** Experimental, default OFF: reap tmux servers orphaned by a previous
    *  daemon generation at daemon startup (automatic process kill). */
   reapOrphanTmuxServers: boolean;
+  /** Default ON, REPORT-ONLY periodic orphan session sweep. */
+  tmuxOrphanSessionSweep: boolean;
+  /** Default OFF: narrow bare-wrapper kill arm of the session sweep. */
+  tmuxOrphanSessionBareWrapperKill: boolean;
   /** Whether botmux auto-bypasses Codex's interactive hook-trust gate for
    *  Codex-family plain-TUI launches. Default ON (only an explicit false disables). */
   bypassCodexHookTrust: boolean;
   hideCodexRateLimitModelNudge: boolean;
   /** Machine-wide reply-card footer brand signature switch. Default ON. */
   cardBrandLabel: boolean;
+  /** Turn initiator may press the safe keys on stuck cards. Default ON. */
+  stuckCardInitiatorKeys: boolean;
+  modelQueueNotify: boolean;
   codexNotifier: {
     enabled: boolean;
     targetBotAppId: string | null;
@@ -1292,11 +1432,12 @@ interface ResolvedDashboardSettings {
   noVisibleOutputHint: boolean;
   /** Experimental cross-principal turn isolation (XPI). Default OFF. */
   crossPrincipalInterruption: boolean;
-  /** Cross-bot schedule delegation: the two default-off switches and the
-   *  host bot grants. Private for anonymous read-only viewers. */
+  /** Schedule delegation switches and host bot grants. Private for anonymous
+   *  read-only viewers. */
   scheduleBotGrants: {
     createEnabled: boolean;
     selfManageEnabled: boolean;
+    childOneShotEnabled: boolean;
     grants: ScheduleBotGrant[];
     /** Hand-edited entries the reader dropped; a save would not keep them. */
     ignoredCount: number;
@@ -1330,6 +1471,8 @@ interface ResolvedDashboardSettings {
   workflow: { enabled: boolean; nodeExecutor: 'ephemeral' | 'bot'; handoffIdentity: boolean };
   /** Machine-wide Claude Code prompt-cache default; null = not configured. */
   promptCache: import('./services/prompt-cache-policy.js').PromptCacheConfig | null;
+  /** Machine-wide automatic continuation after provider failures; null = not configured (off). */
+  providerRecovery: import('./services/provider-recovery-policy.js').ProviderRecoveryConfig | null;
   /** 定时自动清理空闲会话。默认关闭。olderThanHours/intervalMinutes 反映当前
    *  生效值（含默认回退）。 */
   sessionCleanup: {
@@ -1341,6 +1484,17 @@ interface ResolvedDashboardSettings {
   /** Machine-wide multi-topic orchestration switch. Default ON; the nested
    *  dispatch task-tree card switch is default OFF. */
   multiTopic: { enabled: boolean; taskTreeCard: boolean };
+  /** Machine-wide task-routing config, including advanced fields for round-trip preservation. */
+  taskRouting: import('./core/task-routing/model.js').TaskRoutingGlobalConfig & {
+    enabled: boolean;
+    botOptions: Array<{
+      larkAppId: string;
+      botName: string | null;
+      cliId: string;
+      online: boolean;
+      oneShotAllowed: boolean;
+    }>;
+  };
   /** 远程访问: emit central-platform URLs (terminals / cards / webhooks) instead
    *  of local host:port. Off by default; only meaningful when bound. */
   remoteAccess: boolean;
@@ -1393,13 +1547,15 @@ async function validateCodexNotifierTargetBotAppId(
 function codexNotifierBotOptions(): ResolvedDashboardSettings['codexNotifier']['botOptions'] {
   try {
     const onlineByAppId = new Map(registry.list().map(bot => [bot.larkAppId, bot] as const));
-    return loadBotConfigs()
+    const configs = loadBotConfigs();
+    const nameOf = dashboardBotNameLookup(configs);
+    return configs
       .filter(bot => bot.cliId === 'codex' || bot.cliId === 'codex-app')
       .map(bot => {
         const resolvedOwners = onlineByAppId.get(bot.larkAppId)?.resolvedAllowedUsers ?? [];
         return {
           larkAppId: bot.larkAppId,
-          botName: bot.displayName ?? onlineByAppId.get(bot.larkAppId)?.botName ?? bot.name ?? null,
+          botName: nameOf(bot.larkAppId) ?? bot.name ?? null,
           cliId: onlineByAppId.get(bot.larkAppId)?.cliId ?? bot.cliId,
           ...resolveCodexNotifierRecipientView(bot.allowedUsers, resolvedOwners),
         };
@@ -1440,13 +1596,15 @@ async function validateHostOverloadAlertTargetBotAppId(
 function hostOverloadAlertBotOptions(): ResolvedDashboardSettings['hostOverloadAlert']['botOptions'] {
   try {
     const onlineByAppId = new Map(registry.list().map(bot => [bot.larkAppId, bot] as const));
-    return loadBotConfigs()
+    const configs = loadBotConfigs();
+    const nameOf = dashboardBotNameLookup(configs);
+    return configs
       .filter(bot => bot.apiOnly !== true) // apiOnly bots can't send Feishu messages
       .map(bot => {
         const resolvedOwners = onlineByAppId.get(bot.larkAppId)?.resolvedAllowedUsers ?? [];
         return {
           larkAppId: bot.larkAppId,
-          botName: bot.displayName ?? onlineByAppId.get(bot.larkAppId)?.botName ?? bot.name ?? null,
+          botName: nameOf(bot.larkAppId) ?? bot.name ?? null,
           cliId: onlineByAppId.get(bot.larkAppId)?.cliId ?? bot.cliId,
           apiOnly: bot.apiOnly === true,
           ...resolveCodexNotifierRecipientView(bot.allowedUsers, resolvedOwners),
@@ -1461,13 +1619,32 @@ function hostOverloadAlertBotOptions(): ResolvedDashboardSettings['hostOverloadA
  *  post into a chat, so they are neither source nor target). */
 function scheduleBotGrantBotOptions(): ResolvedDashboardSettings['scheduleBotGrants']['botOptions'] {
   try {
-    const onlineByAppId = new Map(registry.list().map(bot => [bot.larkAppId, bot] as const));
-    return loadBotConfigs()
+    const configs = loadBotConfigs();
+    const nameOf = dashboardBotNameLookup(configs);
+    return configs
       .filter(bot => bot.apiOnly !== true)
       .map(bot => ({
         larkAppId: bot.larkAppId,
-        botName: bot.displayName ?? onlineByAppId.get(bot.larkAppId)?.botName ?? bot.name ?? null,
+        botName: nameOf(bot.larkAppId) ?? bot.name ?? null,
       }));
+  } catch {
+    return [];
+  }
+}
+
+/** Local host bots selectable as the task-routing CLI one-shot semantic matcher. */
+function taskRoutingMatcherBotOptions(): ResolvedDashboardSettings['taskRouting']['botOptions'] {
+  try {
+    const onlineByAppId = new Map(registry.list().map(bot => [bot.larkAppId, bot] as const));
+    const configs = loadBotConfigs();
+    const nameOf = dashboardBotNameLookup(configs);
+    return configs.map(bot => ({
+      larkAppId: bot.larkAppId,
+      botName: nameOf(bot.larkAppId) ?? bot.name ?? null,
+      cliId: onlineByAppId.get(bot.larkAppId)?.cliId ?? bot.cliId,
+      online: onlineByAppId.has(bot.larkAppId),
+      oneShotAllowed: oneShotTitleAllowed(bot),
+    }));
   } catch {
     return [];
   }
@@ -1494,30 +1671,41 @@ function refreshLocalVcMeetingAgentConfig(appId: string): void {
   }
 }
 
-/** Workflow run view: live registry name first, then the persisted
- *  bots-info.json name (offline bots), read lazily once per request. */
-function v3RunBotNameResolver(): (larkAppId: string) => string | undefined {
-  let persisted: Map<string, string> | undefined;
-  return (appId) => registry.getByAppId(appId)?.botName
-    ?? (persisted ??= readPersistedBotNames()).get(appId);
+/**
+ * The dashboard's one appId → bot display-name lookup (services/bot-display-name.ts):
+ * bots.json displayName > live descriptor name > bots-info.json Feishu name.
+ * Built per request. It never invents a name from bots.json `name` (PM2
+ * suffix) or cliId; a few pickers / recovery rows still use `name` as their
+ * own last-resort label for a bot whose Feishu name was never learned.
+ */
+function dashboardBotNameLookup(configs?: readonly BotConfig[]): (larkAppId: string) => string | undefined {
+  let cfgs: readonly BotConfig[] = configs ?? [];
+  if (!configs) {
+    try { cfgs = loadBotConfigsCached(); } catch { /* setup can render before bots.json exists */ }
+  }
+  return createBotDisplayNameLookup({
+    configs: cfgs,
+    liveName: (appId) => registry.getByAppId(appId)?.botName,
+    dataDir: config.session.dataDir,
+  });
 }
 
-/** Map appId → persisted Feishu-probed botName from bots-info.json (offline
- *  bots keep a friendly name in the dashboard). Best-effort; empty on any error. */
-function readPersistedBotNames(): Map<string, string> {
-  const out = new Map<string, string>();
+/**
+ * Whether this host has a Feishu fleet: bots.json lists at least one bot. A
+ * missing registry (a WeCom-only host) counts as no fleet; an unreadable or
+ * malformed one counts as a fleet, so provider fallbacks stay off when unsure.
+ */
+function fleetBotsConfigured(): boolean {
   try {
-    const fp = join(config.session.dataDir, 'bots-info.json');
-    if (!existsSync(fp)) return out;
-    const entries = JSON.parse(readFileSync(fp, 'utf8')) as Array<{ larkAppId?: string; botName?: string | null }>;
-    if (!Array.isArray(entries)) return out;
-    for (const e of entries) {
-      if (typeof e?.larkAppId === 'string' && typeof e?.botName === 'string' && e.botName.trim()) {
-        out.set(e.larkAppId, e.botName.trim());
-      }
-    }
-  } catch { /* best-effort */ }
-  return out;
+    return loadBotConfigsCached().length > 0;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT';
+  }
+}
+
+/** Workflow run view names (online and offline bots alike). */
+function v3RunBotNameResolver(): (larkAppId: string) => string | undefined {
+  return dashboardBotNameLookup();
 }
 
 function vcMeetingConsumerProfilesApiDeps(): VcMeetingConsumerProfilesApiDeps {
@@ -1525,7 +1713,7 @@ function vcMeetingConsumerProfilesApiDeps(): VcMeetingConsumerProfilesApiDeps {
   // name in the agent dropdown instead of falling back to the raw appId. The
   // live registry only knows online bots; bots-info.json is written when a bot
   // is probed and survives across restarts. Built once per deps construction.
-  const persistedBotNames = readPersistedBotNames();
+  const nameOf = dashboardBotNameLookup();
   return {
     readCatalog: readVcMeetingSharedConsumerCatalogSnapshot,
     updateCatalog: input => runDurableConfigMutation({
@@ -1535,12 +1723,19 @@ function vcMeetingConsumerProfilesApiDeps(): VcMeetingConsumerProfilesApiDeps {
     }),
     loadBotConfigs,
     effectiveDefaultWorkingDir,
-    onlineBotName: appId => registry.getByAppId(appId)?.botName ?? persistedBotNames.get(appId),
+    onlineBotName: appId => nameOf(appId),
     isOnline: appId => !!registry.getByAppId(appId),
-    adapterReliableTurnTerminal: (cliId, cliPathOverride) => {
-      if (!cliId) return false;
+    adapterReliableTurnTerminal: bot => {
+      if (!bot.cliId) return false;
       try {
-        return createCliAdapterSync(cliId as CliId, cliPathOverride).reliableTurnTerminal === true;
+        const backendType = resolvePairedSpawnBackendType(
+          bot.cliId,
+          undefined,
+          bot.backendType,
+          config.daemon.backendType,
+        );
+        const sessionEnv = resolveSessionEnv({ bot, backendType }).env;
+        return cliAdapterHasReliableTurnTerminal(bot.cliId, bot.cliPathOverride, sessionEnv);
       } catch {
         return false;
       }
@@ -1778,14 +1973,34 @@ async function preflightVcMeetingBot(appId: string): Promise<{ ok: true } | { ok
     }
   } else {
     try {
-      const result = await automateOpenPlatformSetup({
-        appId: targetAppId,
-        brand,
-        maxWaitMs: 5_000,
-        onStatus: (msg) => logger.info(`[vc-agent] scope auto-import: ${msg}`),
+      const { result, deferredPersistWarning } = await withOpenPlatformAppLock(targetAppId, async () => {
+        const result = await automateOpenPlatformSetup({
+          appId: targetAppId,
+          brand,
+          maxWaitMs: 5_000,
+          ...approvalAutomationOptionsForBot(bot),
+          onStatus: (msg) => logger.info(`[vc-agent] scope auto-import: ${msg}`),
+        });
+        let deferredPersistWarning = '';
+        if (result.approvalDeferredScopes?.length) {
+          const persisted = await persistNewApprovalDeferredScopes(targetAppId, result.approvalDeferredScopes, {
+            onCommitted: buckets => {
+              bot.approvalDeferredScopes = mergeApprovalDeferredScopeBuckets(bot.approvalDeferredScopes, buckets);
+            },
+          });
+          if (!persisted.ok) {
+            deferredPersistWarning = `；暂缓记录写入 bots.json 失败（${persisted.reason}），下次运行仍会重试`;
+            logger.warn(`[vc-agent] failed to persist approval-deferred scopes for ${targetAppId}: ${persisted.reason}`);
+          }
+        }
+        return { result, deferredPersistWarning };
       });
       if (result.ok) {
+        const deferredNotice = result.approvalDeferredScopes?.length
+          ? `本次有 ${result.approvalDeferredScopes.length} 项权限因需人工审批被暂缓，尚未开通；请到 ${buildApprovalConsoleUrl(targetAppId, brand)} 手动申请${deferredPersistWarning}`
+          : '';
         logger.info(`[vc-agent] auto-imported ${result.scopeCount} scopes, subscribed ${result.subscribedEventCount} events for bot ${targetAppId}`);
+        if (deferredNotice) logger.warn(`[vc-agent] ${deferredNotice}`);
         if (result.scopeWarning) logger.warn(`[vc-agent] scope import warning: ${result.scopeWarning}`);
         if (result.eventWarning) logger.warn(`[vc-agent] event subscription warning: ${result.eventWarning}`);
         // 自动化「成功」不等于权限真开了：internal scope/update 可能静默跳过本租户
@@ -1794,7 +2009,11 @@ async function preflightVcMeetingBot(appId: string): Promise<{ ok: true } | { ok
         if (!scopeCheck.ok) {
           return {
             ok: false,
-            error: `vcMeetingBot_preflight_missing_scopes_after_auto: ${scopeCheck.error}。请到开放平台手动开通 VC 会议权限后重试。`,
+            error: `vcMeetingBot_preflight_missing_scopes_after_auto: ${scopeCheck.error}。${result.versionPendingReview
+              // 版本停在企业审核时权限还没生效，此时「手动开通」既做不到也不必要。
+              ? `新版本 ${result.pendingReviewAppVersion ?? result.versionId ?? ''} 已提交，正在等待企业管理员审核，`
+                + '审核通过后权限才生效，届时再重试（审批进度可在飞书「审批」里查看）。'
+              : '请到开放平台手动开通 VC 会议权限后重试。'}${deferredNotice ? `。${deferredNotice}` : ''}`,
           };
         }
         // 事件订阅同样关键：缺任一 VC 事件都收不到会议邀请(用 missingVcEvents 判定,
@@ -1836,11 +2055,13 @@ async function preflightVcMeetingBot(appId: string): Promise<{ ok: true } | { ok
         if (!scopeCheck.ok) {
           // 「应用正在审核中」时**手动也开不了**：审核期间开放平台锁定配置写入，连
           // scope/update 都拒（实测 code=10046）。给「请手动开通」这种做不到的建议
-          // 比不给更糟，所以这条单独措辞成「等审批通过」。
-          // ⚠️ 不说「等审批通过」：触发审批通常意味着有配置不合规，那一版不会自己通过。
+          // 比不给更糟。审批可能正常排队等企业管理员处理，也可能被版本里需企业管理员审批的
+          // 敏感权限或配置不合规卡住：先看审批进度，长期不动再取消敏感权限或修配置后撤回重提。
           const advice = reason === 'app_under_review'
-            ? '该应用有一个版本卡在飞书审核中，配置写入被锁（手动开通同样会被拒）。触发审批通常说明有配置不合规'
-              + '（最常见：权限的数据范围默认成「全部/全员」）；需人工到开放平台看审批详情、修掉不合规项后撤回该版本重提，再重试。'
+            ? '该应用有一个版本正在等待企业管理员审核，配置写入被锁（手动开通同样会被拒），审批进度可在飞书「审批」里查看，审核通过后再重试。'
+              + '若审批长时间没有进展或被驳回，通常是版本里有需要企业管理员审批的权限（例如用户身份的 im:resource），'
+              + '或权限数据范围默认成「全部/全员」等配置问题：在开放平台这一版的版本详情里取消用不到的敏感权限，'
+              + '或修好配置后撤回该版本重提，再重试。'
             : '请手动开通后重试。';
           return {
             ok: false,
@@ -1902,7 +2123,8 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
   const codexNotifierState = readCodexNotifierWorkerState(config.session.dataDir);
   const larkCli = checkLarkCliVersion();
   return {
-    groupNamePrefix: global.groupNamePrefix ?? '',
+    ...resolveGroupCreationSettings(global),
+    worktreeRoot: global.worktreeRoot ?? '',
     publicReadOnly: dashboard.publicReadOnly ?? config.dashboard.publicReadOnly,
     openTerminalInFeishu: dashboard.openTerminalInFeishu === true,
     enableLocalCliOpen: dashboard.enableLocalCliOpen === true,
@@ -1917,13 +2139,19 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
     },
     codexRpcInput: dashboard.codexRpcInput === true, // default OFF until live-verified
     autoUpgradeCodexSessions: dashboard.autoUpgradeCodexSessions === true, // default OFF until live-verified
+    terminalEffortWriteback: dashboard.terminalEffortWriteback === true,
     reapOrphanTmuxServers: dashboard.reapOrphanTmuxServers === true, // default OFF: automatic process kill, explicit opt-in
+    tmuxOrphanSessionSweep: dashboard.tmuxOrphanSessionSweep !== false, // default ON report-only; explicit false disables
+    tmuxOrphanSessionBareWrapperKill: dashboard.tmuxOrphanSessionBareWrapperKill === true, // default OFF narrow kill
     // default ON — only an explicit stored false disables (matches config.ts getter)
     bypassCodexHookTrust: dashboard.bypassCodexHookTrust !== false,
     hideCodexRateLimitModelNudge: dashboard.hideCodexRateLimitModelNudge !== false,
     // default ON — machine-wide footer brand signature switch; only an explicit
     // stored false suppresses brand rendering for every bot (matches bot-registry).
     cardBrandLabel: dashboard.cardBrandLabel !== false,
+    // default ON — only an explicit stored false disables (matches config.ts getter)
+    stuckCardInitiatorKeys: dashboard.stuckCardInitiatorKeys !== false,
+    modelQueueNotify: dashboard.modelQueueNotify === true,
     codexNotifier: {
       enabled: codexNotifier.enabled,
       targetBotAppId: codexNotifier.targetBotAppId ?? null,
@@ -1951,6 +2179,7 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
     scheduleBotGrants: {
       createEnabled: global.scheduleDelegation?.createEnabled === true, // default OFF
       selfManageEnabled: global.scheduleDelegation?.selfManageEnabled === true, // default OFF
+      childOneShotEnabled: global.scheduleDelegation?.childOneShotEnabled === true, // default OFF
       grants: global.scheduleDelegation?.botGrants ?? [],
       ignoredCount: ignoredScheduleBotGrantCount(),
       botOptions: scheduleBotGrantBotOptions(),
@@ -1982,9 +2211,15 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
       intervalMinutes: resolveCleanupIntervalMs(global.sessionCleanup) / 60_000,
     },
     promptCache: global.promptCache ?? null,
+    providerRecovery: global.providerRecovery ?? null,
     multiTopic: {
       enabled: global.multiTopic?.enabled !== false, // default ON
       taskTreeCard: global.multiTopic?.taskTreeCard === true, // default OFF
+    },
+    taskRouting: {
+      ...global.taskRouting,
+      enabled: global.taskRouting?.enabled === true, // default OFF
+      botOptions: taskRoutingMatcherBotOptions(),
     },
     remoteAccess: global.remoteAccess === true,
     oauthRedirectBase: global.oauthRedirectBase ?? null,
@@ -2181,6 +2416,26 @@ let updateInFlight = false;
 // update, and restart requests do not reuse the removed old runtime realpath.
 let lastSuccessfulUpdatePlan: GlobalInstallPlan | undefined;
 let pendingBinaryRestart: { target: string; version: string } | undefined;
+let sourceReleaseBackup: string | null | undefined;
+const sourceReleaseInstall = new SourceReleaseInstall();
+
+function restoreSourceReleaseInstall(): void {
+  if (!isLocalDevInstall()) {
+    sourceReleaseInstall.complete(process.execPath, isStandaloneBinary(), resolveCurrentVersion());
+    return;
+  }
+  const installed = sourceReleaseInstall.recover(botmuxInstallRoot(), (target, version) => verifyBinaryRestartTarget({ target, version }));
+  if (installed) {
+    pendingBinaryRestart = { target: installed.target, version: installed.version };
+    sourceReleaseBackup = installed.backupLauncher;
+    pendingLocalDevRestart = undefined;
+  } else {
+    // A deliberate source restoration must also retire this process's cached
+    // binary handoff, rather than keep blocking updates/restart on an old plan.
+    pendingBinaryRestart = undefined;
+    sourceReleaseBackup = undefined;
+  }
+}
 // Live progress of a standalone-binary download running in THIS dashboard
 // process (the ~174MB asset makes the run request long-lived). Surfaced via
 // /api/update/status for the UI poller; undefined outside a binary swap.
@@ -2228,7 +2483,7 @@ let rollbackVersionLookupInFlight: { current: string; value: Promise<RollbackVer
 async function cachedLatestVersion(force = false): Promise<LatestVersionCache> {
   const now = Date.now();
   const strategy = currentUpdateStrategy(botmuxInstallRoot());
-  const releaseBacked = strategy.kind === 'self-replace' || strategy.kind === 'install-release';
+  const releaseBacked = isLocalDevInstall() || strategy.kind === 'self-replace' || strategy.kind === 'install-release';
   if (!force
     && latestVersionCache?.releaseBacked === releaseBacked
     && now - latestVersionCache.at < latestVersionCache.ttlMs) {
@@ -2312,6 +2567,7 @@ async function cachedRollbackVersions(current: string, force = false): Promise<R
 }
 
 function currentInstalledVersion(): string {
+  restoreSourceReleaseInstall();
   if (pendingBinaryRestart) return pendingBinaryRestart.version;
   if (!lastSuccessfulUpdatePlan) return resolveCurrentVersion();
   const version = botmuxVersionAt(lastSuccessfulUpdatePlan.activePackageRoot);
@@ -2554,12 +2810,15 @@ const resourceMonitor = createResourceMonitorService({
   sessionHistoryMs: 3 * 60 * 60_000,
   aggregateHistoryMs: 24 * 60 * 60_000,
   listSessions: () => {
-    const names = new Map(registry.list().map(d => [d.larkAppId, d.botName] as const));
+    const nameOf = dashboardBotNameLookup(monitorBotConfigs());
     return aggregator.getSessions()
       .filter(s => s.status !== 'closed')
-      .map(s => toResourceMonitorSessionSeed(s, names.get(String(s.larkAppId ?? ''))));
+      .map(s => toResourceMonitorSessionSeed(s, nameOf(String(s.larkAppId ?? ''))));
   },
-  listDaemons: () => buildResourceMonitorDaemonSeeds(monitorBotConfigs(), registry.list()),
+  listDaemons: () => {
+    const configs = monitorBotConfigs();
+    return buildResourceMonitorDaemonSeeds(configs, registry.list(), dashboardBotNameLookup(configs));
+  },
 });
 resourceMonitor.start();
 
@@ -2777,22 +3036,6 @@ function serveStatic(
   }
 }
 
-function serveMissingDashboardChunkModule(req: IncomingMessage, res: ServerResponse, pathname: string): boolean {
-  if (!isDashboardChunkJsPath(pathname)) return false;
-  const body = missingDashboardChunkModule();
-  res.writeHead(200, {
-    'content-type': 'application/javascript',
-    'cache-control': 'no-store',
-    'content-length': String(Buffer.byteLength(body)),
-  });
-  if (req.method === 'HEAD') {
-    res.end();
-    return true;
-  }
-  res.end(body);
-  return true;
-}
-
 function dashboardEntriesForRecord(record: InstalledPluginRecord): PluginDashboardEntry[] {
   return record.contributions?.dashboard ?? [];
 }
@@ -2913,11 +3156,11 @@ async function listDashboardPluginsPayload(): Promise<Record<string, unknown>> {
   const pinnedSet = new Set(normalizePluginIdList(readGlobalConfig().dashboard?.pinnedPlugins) ?? []);
   let botConfigs: BotConfig[] = [];
   try { botConfigs = loadBotConfigs(); } catch { /* setup can render before bots.json exists */ }
-  const onlineByAppId = new Map(registry.list().map(bot => [bot.larkAppId, bot] as const));
+  const nameOf = dashboardBotNameLookup(botConfigs);
   const bots = botConfigs.map((bot, index) => {
     return {
       id: bot.larkAppId,
-      name: bot.displayName || onlineByAppId.get(bot.larkAppId)?.botName || bot.name || `Bot ${index + 1}`,
+      name: nameOf(bot.larkAppId) || `Bot ${index + 1}`,
       plugins: resolveEffectivePluginIds(bot, { plugins: globalPlugins }),
     };
   });
@@ -2939,10 +3182,13 @@ async function listDashboardPluginsPayload(): Promise<Record<string, unknown>> {
       id: record.id,
       packageName: record.packageName,
       version: record.version,
+      stateHash: pluginRecordHash(record),
       source: record.source,
       installedAt: record.installedAt,
       updatedAt: record.updatedAt,
       displayName: record.manifest.displayName,
+      description: record.description,
+      audience: record.manifest.audience,
       dependencies: record.manifest.dependencies?.plugins ?? [],
       contributions: record.contributions ?? {},
       skillsCount: record.contributions?.skills?.length ?? (record.manifest as any).skills?.length ?? 0,
@@ -2963,6 +3209,9 @@ async function listDashboardPluginsPayload(): Promise<Record<string, unknown>> {
 }
 
 async function writeGlobalPluginBinding(pluginId: string, enabled: boolean): Promise<void> {
+  // The live check runs plugin code for up to 20s. Keep it outside the config
+  // lease: the caller's plugin service lock already pins the registry record.
+  if (enabled) await assertPluginPrerequisitesReady(pluginId);
   await runDurableConfigMutation({
     scope: 'global',
     path: globalConfigPath(),
@@ -2978,9 +3227,14 @@ async function writeGlobalPluginBinding(pluginId: string, enabled: boolean): Pro
 }
 
 async function writeBotPluginBinding(pluginId: string, larkAppId: string, enabled: boolean): Promise<boolean> {
+  invalidateGlobalConfigCache();
   try { loadBotConfigs(); } catch { return false; }
   const path = requireConfigPath();
   const defaults = normalizePluginIdList(readGlobalConfig().plugins) ?? [];
+  if (defaults.includes(pluginId)) throw new Error('请先关闭全局启用，再按 Bot 配置');
+  // Never hold bots.json's cross-process lock (5s waiter budget) across the
+  // plugin's live check (up to 20s); the service lock still pins the record.
+  if (enabled) await assertPluginPrerequisitesReady(pluginId);
   return runDurableConfigMutation({
     scope: 'bots',
     path,
@@ -3022,9 +3276,9 @@ async function handlePluginManagementApi(
   const settingsMatch = url.pathname.match(/^\/api\/plugins\/([^/]+)\/settings$/);
   if (settingsMatch) {
     return handlePluginSettingsRequest(req, res, settingsMatch[1], {
-      isInstalled: pluginId => {
+      installedState: pluginId => {
         const record = requireInstalledPlugin(pluginId);
-        return !!record && dashboardEntriesForRecord(record).length > 0;
+        return record && dashboardEntriesForRecord(record).length > 0 ? pluginRecordHash(record) : null;
       },
       resolveEntry: pluginId => resolvePluginPath(pluginRuntimeDir(pluginId), 'server/settings.js'),
       createConfig: createConfigApi,
@@ -3059,7 +3313,7 @@ async function handlePluginManagementApi(
     const enabled = pluginEnabledPatch(body);
     if (enabled === null) return pluginJson(res, 400, { ok: false, error: 'invalid_enabled' });
     try {
-      await writeGlobalPluginBinding(pluginId, enabled);
+      await withPluginServiceLock(() => writeGlobalPluginBinding(pluginId, enabled));
     } catch (error) {
       const message = describePluginDependencyError(error);
       if (message) return pluginJson(res, 409, { ok: false, error: message });
@@ -3085,7 +3339,7 @@ async function handlePluginManagementApi(
       });
     }
     try {
-      if (!await writeBotPluginBinding(pluginId, larkAppId, enabled)) {
+      if (!await withPluginServiceLock(() => writeBotPluginBinding(pluginId, larkAppId, enabled))) {
         return pluginJson(res, 404, { ok: false, error: 'bot_not_found' });
       }
     } catch (error) {
@@ -3102,16 +3356,74 @@ async function handlePluginManagementApi(
     const pluginId = decodeURIComponent(match[1]);
     const action = match[2];
     if (!requireInstalledPlugin(pluginId)) return pluginJson(res, 404, { ok: false, error: 'plugin_not_found' });
+    const stopWithTeardown = async () => {
+      authSessionConnections.closeSessionStreams(`plugin:${pluginId}`);
+      try {
+        return await stopPluginServices([pluginId]);
+      } finally {
+        authSessionConnections.closeSessionStreams(`plugin:${pluginId}`);
+      }
+    };
     const reports = action === 'start'
       ? await startPluginServices([pluginId])
       : action === 'restart'
-        ? [...await stopPluginServices([pluginId]), ...await startPluginServices([pluginId])]
-        : await stopPluginServices([pluginId]);
+        ? [...await stopWithTeardown(), ...await startPluginServices([pluginId])]
+        : await stopWithTeardown();
     return pluginJson(res, 200, { ok: true, reports, ...(await listDashboardPluginsPayload()) });
   }
 
   return false;
 }
+
+const pluginMarket = createHostPluginMarket(id => {
+  if (readGlobalConfig().plugins?.includes(id)) return true;
+  return loadBotConfigsAllowMissingDefault().some(bot => bot.plugins?.includes(id));
+});
+
+function pluginProxyForbiddenPorts(): Set<number> {
+  const ports = new Set<number>();
+  if (boundDashboardPort > 0) ports.add(boundDashboardPort);
+  const onlineAppIds = new Set<string>();
+  for (const daemon of registry.list()) {
+    onlineAppIds.add(daemon.larkAppId);
+    if (daemon.ipcPort > 0) ports.add(daemon.ipcPort);
+  }
+  for (const row of aggregator.getSessions()) {
+    if (!onlineAppIds.has(row.larkAppId)) continue;
+    if (typeof row.proxyPort === 'number' && Number.isInteger(row.proxyPort) && row.proxyPort > 0) {
+      ports.add(row.proxyPort);
+    }
+    if (row.status === 'closed' || row.status === 'dormant') continue;
+    if (typeof row.webPort === 'number' && Number.isInteger(row.webPort) && row.webPort > 0) {
+      ports.add(row.webPort);
+    }
+    const previewTarget = safeSessionPreviewTarget(row.previewTarget);
+    if (previewTarget) {
+      ports.add(previewTarget.port);
+    }
+  }
+  return ports;
+}
+
+const pluginWebhookRoutes = createPluginWebhookRouteHandler({
+  trustedProxyHops: dashboardH5AuthConfig.trustedProxyHops,
+  resolveTarget: pluginId => resolveRunningPluginServiceTarget(pluginId, {
+    readToken: readPluginWebhookToken,
+    forbiddenPorts: pluginProxyForbiddenPorts,
+  }),
+});
+
+const pluginServiceProxy = createPluginServiceProxyHandler({
+  csrfTokens: controlCsrfTokens,
+  isAuthSessionLive: terminalAuthSessionLive,
+  resolveTarget: pluginId => resolveRunningPluginServiceTarget(pluginId, {
+    forbiddenPorts: pluginProxyForbiddenPorts,
+  }),
+  bindStream: (authSessionId, pluginId, close) => {
+    if (!terminalAuthSessionLive(authSessionId)) return false;
+    return authSessionConnections.register(authSessionId, close, `plugin:${pluginId}`);
+  },
+});
 
 // ─── HTTP routing ────────────────────────────────────────────────────────────
 
@@ -3244,16 +3556,11 @@ function configuredBrands(): Map<string, string | undefined> {
   return brandMapByAppId(loadBotConfigs);
 }
 
-type ConfiguredBotAgentFields = Partial<Pick<BotConfig,
-  'cliRuntime' | 'cliPathOverride' | 'wrapperCli' | 'cliLaunchMode' | 'model'
-  | 'modelBackendVariant' | 'reasoningEffort' | 'codexProfile' | 'serviceTier' | 'nativeSubagentRuntime'
-  | 'traexAutoModel' | 'turnTimeoutMs' | 'dshRuntime' | 'dshProfile' | 'cliConfigDir'
->> & { cliId?: string };
-
 function configuredBotAgentFields(): Map<string, ConfiguredBotAgentFields> {
   try {
     return new Map(loadBotConfigs().map(b => [b.larkAppId, {
       cliId: b.cliId,
+      apiOnly: b.apiOnly,
       cliRuntime: b.cliRuntime,
       // loadBotConfigs mirrors structured runtime.executable into this legacy
       // field in memory. Only forward a genuine path-only config to the private
@@ -3299,7 +3606,8 @@ async function configuredBotDefaultsRecoveryRows(
         blockByAppId.set(appId, { reason: 'quota_fallback_cycle', cycle });
       }
     }
-    const persistedNames = readPersistedBotNames();
+    const persistedNames = readPersistedBotNameMap(config.session.dataDir);
+    const nameOf = dashboardBotNameLookup(configs);
     // The loader leaves rows on a removed CLI (gemini) out of `configs`; show
     // them anyway so the owner sees why the Bot is down. They are parsed as
     // the replacement CLI only to fill the row, then carry their real cliId.
@@ -3326,8 +3634,9 @@ async function configuredBotDefaultsRecoveryRows(
         const rawEntry = rawByAppId.get(bot.larkAppId);
         const payload = botDefaultsPayload({
           larkAppId: bot.larkAppId,
-          botName: bot.displayName ?? bot.name ?? persistedNames.get(bot.larkAppId) ?? null,
+          botName: nameOf(bot.larkAppId) ?? bot.name ?? null,
           cliId: bot.cliId,
+          apiOnly: bot.apiOnly,
           brand: bot.brand,
           cliRuntime: bot.cliRuntime,
           cliPathOverride: bot.cliRuntime ? undefined : bot.cliPathOverride,
@@ -3348,6 +3657,8 @@ async function configuredBotDefaultsRecoveryRows(
         }, {
           displayName: bot.displayName ?? null,
           larkBotName: persistedNames.get(bot.larkAppId) ?? null,
+          commandTriggersConfigured: Boolean(bot.commandTriggers?.commands.length),
+          blockedUsersConfigured: Boolean(bot.blockedUsers?.length),
           // 离线行也要带上磁盘里的保存值（如竖放排版、默认关的 larkToolBinding），
           // 否则 daemon 不在线时 Dashboard 会把已保存的非默认态显示回默认态。
           ...sparseOverridesFromRawBotConfig(rawEntry),
@@ -3362,33 +3673,6 @@ async function configuredBotDefaultsRecoveryRows(
   } catch {
     return [];
   }
-}
-
-function withConfiguredCliId<T extends { larkAppId: string } & ConfiguredBotAgentFields>(
-  bot: T,
-  ids: Map<string, string> | Map<string, ConfiguredBotAgentFields>,
-): T & ConfiguredBotAgentFields {
-  const raw = ids.get(bot.larkAppId);
-  const fallback: ConfiguredBotAgentFields | undefined = typeof raw === 'string' ? { cliId: raw } : raw;
-  return {
-    ...bot,
-    cliId: bot.cliId || fallback?.cliId,
-    cliRuntime: bot.cliRuntime || fallback?.cliRuntime,
-    cliPathOverride: bot.cliPathOverride || fallback?.cliPathOverride,
-    wrapperCli: bot.wrapperCli || fallback?.wrapperCli,
-    cliLaunchMode: bot.cliLaunchMode || fallback?.cliLaunchMode,
-    model: bot.model || fallback?.model,
-    traexAutoModel: bot.traexAutoModel ?? fallback?.traexAutoModel,
-    modelBackendVariant: bot.modelBackendVariant ?? fallback?.modelBackendVariant,
-    reasoningEffort: bot.reasoningEffort || fallback?.reasoningEffort,
-    codexProfile: bot.codexProfile ?? fallback?.codexProfile,
-    serviceTier: bot.serviceTier || fallback?.serviceTier,
-    nativeSubagentRuntime: bot.nativeSubagentRuntime ?? fallback?.nativeSubagentRuntime,
-    turnTimeoutMs: bot.turnTimeoutMs ?? fallback?.turnTimeoutMs,
-    dshRuntime: bot.dshRuntime ?? fallback?.dshRuntime,
-    dshProfile: bot.dshProfile ?? fallback?.dshProfile,
-    cliConfigDir: bot.cliConfigDir ?? fallback?.cliConfigDir,
-  };
 }
 
 function liveBots(): { larkAppId: string; botName: string; cliId?: string; larkTransportEnabled?: boolean }[] {
@@ -3614,6 +3898,7 @@ async function buildGroupsMatrix(): Promise<GroupsMatrix> {
           firstSeenAt,
           hasRole,
           hasMessageListener,
+          hasMessageListenerConfig,
           observedBotNames,
           pinStreamingCardMasterEnabled,
           pinStreamingCardChatEnabled,
@@ -3646,6 +3931,7 @@ async function buildGroupsMatrix(): Promise<GroupsMatrix> {
           agentCliId, agentModel, agentReasoningEffort,
           hasRole: hasRole ?? false,
           hasMessageListener: hasMessageListener ?? false,
+          hasMessageListenerConfig: hasMessageListenerConfig ?? hasMessageListener ?? false,
           pinStreamingCardMasterEnabled: pinStreamingCardMasterEnabled ?? false,
           pinStreamingCardChatEnabled: pinStreamingCardChatEnabled ?? true,
           pinStreamingCardEffectiveEnabled: pinStreamingCardEffectiveEnabled ?? false,
@@ -3892,6 +4178,29 @@ function dashboardSkillsPayload(): Record<string, unknown> {
 
 // --- Skill pack dashboard helpers ------------------------------------------
 
+function parseOwnerEntries(raw: string): string[] {
+  const entries: string[] = [];
+  for (const segment of raw.split(/[,，;；\r\n]+/)) {
+    const trimmed = segment.trim();
+    if (!trimmed) continue;
+    // Preserve space-formatted international mobile numbers like "+86 130-1111-2222"
+    // while still splitting whitespace-separated non-mobile lists like "ou_a ou_b".
+    if (isMobileEntry(trimmed)) {
+      entries.push(trimmed);
+    } else {
+      for (const token of trimmed.split(/\s+/)) {
+        if (token) entries.push(token);
+      }
+    }
+  }
+  return entries;
+}
+
+function loadBotConfigsAllowMissingDefault(): BotConfig[] {
+  if (!process.env.BOTS_CONFIG && !existsSync(BOTS_JSON_PATH)) return [];
+  return loadBotConfigs();
+}
+
 function loadBotConfigsSafe(): BotConfig[] {
   try { return loadBotConfigs(); } catch { return []; }
 }
@@ -4080,7 +4389,7 @@ function terminalControlAvailability(sessionId: string):
  */
 async function liveDashboardSummary(): Promise<ReturnType<typeof buildDashboardSummary>> {
   const daemons = registry.list();
-  const configuredBots = loadBotConfigs();
+  const configuredBots = loadBotConfigsAllowMissingDefault();
   const snapshots = await Promise.all(daemons.map(async daemon => {
     const [sessionsResponse, schedulesResponse] = await Promise.all([
       fetchDaemonIpc(daemon.ipcPort, '/api/sessions', {
@@ -4191,6 +4500,7 @@ const companionApi = (() => {
 
 const server = createServer(async (req, res) => {
   try {
+    if (earlyGuardPluginProxyRequest(req, res)) return;
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
 
     // Loopback self-identification (no auth): echoes this process's nonce so the
@@ -4215,6 +4525,18 @@ const server = createServer(async (req, res) => {
     if (url.pathname === '/__health') {
       return jsonRes(res, 200, { ok: true });
     }
+
+    // Drain-aware readiness probe (no auth, minimal payload) — for load balancers / orchestrators
+    if (await handleReplicaReadinessProbe(req, res, url, {
+      probe: replicaReadinessProbe,
+      jsonRes,
+    })) {
+      return;
+    }
+
+    // The random capability grants access only to its issued native form.
+    if (await handleOncallSidebar(req, res, url, config.session.dataDir,
+      appId => loadBotConfigsCached().find(bot => bot.larkAppId === appId)?.oncallGroup)) return;
 
     // Pinned xterm 5.5.0 browser bundle (the #1940 set) for pages rendered at
     // the Dashboard root — the v3 terminal replay iframe — instead of a public
@@ -4307,7 +4629,12 @@ const server = createServer(async (req, res) => {
     // sessions and countersigned for the worker, which refuses one that arrived
     // any other way. That is why the view-link API hands out a same-origin path
     // instead of the daemon/worker origin — this is the only door.
+    if (await wecom.terminalHttp(req, res, url)) return;
     if (terminalFrontProxy.handleHttp(req, res, url)) return;
+
+    if (await pluginWebhookRoutes.handle(req, res, url)) {
+      return;
+    }
 
     if (await handleWebhookRoute(req, res, url, {
       proxyToDaemon,
@@ -4354,7 +4681,7 @@ const server = createServer(async (req, res) => {
         return;
       }
       // state 只在生成链接的那个 daemon 进程内存里，逐个询问在线 daemon。
-      let outcome: { ok: boolean; message: string } | null = null;
+      let outcome: { ok: boolean; message: string; warning?: string } | null = null;
       for (const d of registry.list()) {
         try {
           const r = await fetchDaemonIpc(d.ipcPort, '/api/oauth-callback', {
@@ -4363,7 +4690,10 @@ const server = createServer(async (req, res) => {
             body: JSON.stringify({ url: url.toString() }),
           });
           const j: any = await r.json().catch(() => null);
-          if (j?.matched) { outcome = { ok: !!j.ok, message: String(j.message ?? '') }; break; }
+          if (j?.matched) {
+            outcome = { ok: !!j.ok, message: String(j.message ?? ''), ...(typeof j.warning === 'string' && j.warning ? { warning: j.warning } : {}) };
+            break;
+          }
         } catch { /* daemon offline mid-iteration — try the next */ }
       }
       if (!outcome) {
@@ -4372,7 +4702,7 @@ const server = createServer(async (req, res) => {
       }
       page(
         outcome.ok ? '授权完成' : '授权失败',
-        outcome.ok ? '已完成授权，本页可以关闭。回到 Dashboard 即可看到状态更新。' : outcome.message,
+        dashboardOAuthCallbackBody(outcome),
         outcome.ok,
       );
       return;
@@ -4475,7 +4805,7 @@ const server = createServer(async (req, res) => {
     // Only the local legacy Dashboard cookie is management authority. Platform
     // identities — owner included — retain terminal/preview capability through
     // signed proxy grants, but cannot cross into host administration APIs.
-    const { legacyAuthed, canManageHost, workbenchOnlyIdentity, decision } = resolveDashboardRequestGate({
+    const { legacyAuthed, allowOwnerActor, canManageHost, workbenchOnlyIdentity, decision } = resolveDashboardRequestGate({
       method: req.method ?? 'GET',
       pathname: url.pathname,
       hasTokenParam: url.searchParams.has('t'),
@@ -4529,6 +4859,8 @@ const server = createServer(async (req, res) => {
     if (workflowInitiatorPreGateDenial(res, url.pathname, requestIdentity, canManageHost)) return;
 
     if (decision.kind === 'deny401') {
+      if (req.method === 'POST' && url.pathname === '/api/trigger'
+        && await rejectActorOnDeniedTrigger(req, res)) return;
       const loginUrl = buildPlatformDashboardLoginUrl();
       res.writeHead(401, {
         'content-type': 'text/html; charset=utf-8',
@@ -4550,6 +4882,16 @@ const server = createServer(async (req, res) => {
         'location': decision.redirectTo,
       });
       res.end();
+      return;
+    }
+
+    // 写接口的跨站门禁（cookie 是 Lax，跨站 POST 仍会带上）。放在鉴权判决之后、
+    // 所有 /api/ 路由之前，对 /api/ 下的非读方法拦截。
+    if (!sessionWriteOriginAllowed(req, url.pathname)) {
+      return dashboardControlJson(res, 403, { ok: false, error: 'control_origin_forbidden' });
+    }
+
+    if (await pluginServiceProxy.handle(req, res, url, { identity: requestIdentity, activeToken })) {
       return;
     }
 
@@ -4620,6 +4962,11 @@ const server = createServer(async (req, res) => {
       return;
     }
 
+    if (await wecom.handleSessionApi(req, res, url, {
+      hostAdmin: legacyAuthed && requestIdentity?.kind === 'legacy-dashboard',
+      csrfValid: () => Boolean(requestIdentity && enforceControlCsrf(req, res, requestIdentity)),
+      readBody: async () => await readJsonBody(req) as Record<string, unknown>,
+    })) return;
     // Server-authoritative terminal control lease. The API returns only mode
     // and timestamps; its signed read/write grant stays inside the central
     // proxy and is never placed in a URL or response body.
@@ -4692,8 +5039,39 @@ const server = createServer(async (req, res) => {
       return dashboardControlJson(res, 405, { ok: false, error: 'method_not_allowed' });
     }
 
+    if (await handleUsageAnalyticsApi(req, res, url, { canManageHost: authed, query: queryDashboardUsage })) return;
+    if (await handleSubstituteRoutesApi(req, res, url, {
+      isHostOwner: legacyAuthed && requestIdentity?.kind === 'legacy-dashboard',
+      dataDir: config.session.dataDir,
+      findBot: appId => loadBotConfigsCached().find(bot => bot.larkAppId === appId && !bot.apiOnly && !!bot.larkAppSecret),
+    })) return;
+
     if (url.pathname.startsWith('/api/feedback/analytics/')) {
       await handleFeedbackAnalyticsApi(req, res, url, { service: (await getFeedbackStorage(config.session.dataDir)).analytics });
+      return;
+    }
+    // WeCom onboarding jobs share the `/api/bot-onboarding/` prefix but live in
+    // their own `wecom-` namespace (`wecom-jobs`, `wecom-<uuid>[/action]`;
+    // Feishu job ids are `bot_*` / `botperm_*`). Only that namespace requires
+    // an identified manager plus the control CSRF token. Feishu onboarding
+    // routes keep the original gate (global auth + sessionWriteOriginAllowed):
+    // SPA tabs opened before an upgrade and the permission-recovery helpers do
+    // not send `x-botmux-csrf`. WeCom `start` is a body-selected platform on
+    // the shared route; its own branch below enforces the same CSRF check.
+    if (wecom.isOnboardingPath(url.pathname)) {
+      if (!authed || !requestIdentity) return jsonRes(res, 403, { error: 'onboarding_management_required' });
+      if (!enforceControlCsrf(req, res, requestIdentity)) return;
+      const handled = await wecom.handleOnboardingApi(req, res, url, {
+        actor: requestIdentity,
+        hostAdmin: legacyAuthed && requestIdentity.kind === 'legacy-dashboard',
+        csrfValid: () => true,
+      });
+      if (handled) return;
+    }
+    if (url.pathname.startsWith('/api/wecom/')) {
+      const hostAdmin = legacyAuthed && requestIdentity?.kind === 'legacy-dashboard';
+      if (hostAdmin && req.method !== 'GET' && !enforceControlCsrf(req, res, requestIdentity!)) return;
+      await wecom.handleConnectionsApi(req, res, url, { hostAdmin, csrfValid: hostAdmin, readBody: async () => await readJsonBody(req) as Record<string, unknown> });
       return;
     }
     if (url.pathname.startsWith('/api/feedback/storage')) {
@@ -4729,6 +5107,47 @@ const server = createServer(async (req, res) => {
       }, 500);
       req.on('close', () => clearInterval(timer));
       return;
+    }
+
+    if (url.pathname === '/api/plugins/market' || [
+      '/api/plugins/market/refresh', '/api/plugins/market/prepare',
+      '/api/plugins/market/install', '/api/plugins/market/uninstall',
+    ].includes(url.pathname)) {
+      if (!legacyAuthed || !requestIdentity) return jsonRes(res, 403, { ok: false, error: '仅本机管理身份可以安装和移除插件' });
+      if (req.method === 'GET' && url.pathname === '/api/plugins/market') {
+        return jsonRes(res, 200, await pluginMarket.catalog());
+      }
+      if (req.method !== 'POST') return jsonRes(res, 405, { ok: false, error: 'method_not_allowed' });
+      if (!enforceControlCsrf(req, res, requestIdentity)) return;
+      try {
+        const body = await readJsonBody(req, 32 * 1024) as Record<string, unknown> | null;
+        if (!body || typeof body !== 'object') return jsonRes(res, 400, { ok: false, error: 'bad_json' });
+        const freshIdentity = dashboardRequestIdentity(req);
+        if (!freshIdentity || freshIdentity.authSessionId !== requestIdentity.authSessionId
+          || !guardControlRequest({ headers: req.headers, authSessionId: freshIdentity.authSessionId, tokens: controlCsrfTokens }).ok) {
+          return jsonRes(res, 403, { ok: false, error: '插件操作授权已失效，请重新打开页面' });
+        }
+        const authorityDigest = createHash('sha256').update(currentDashboardToken() || '').digest('hex');
+        if (url.pathname === '/api/plugins/market/refresh') return jsonRes(res, 200, await pluginMarket.catalog(true));
+        if (url.pathname === '/api/plugins/market/prepare') {
+          return jsonRes(res, 200, { plan: await pluginMarket.prepare(body.id, requestIdentity.authSessionId) });
+        }
+        if (url.pathname === '/api/plugins/market/install') {
+          return jsonRes(res, 200, { ok: true, result: await pluginMarket.install(body.nonce, body.confirm, requestIdentity.authSessionId, authorityDigest) });
+        }
+        if (url.pathname === '/api/plugins/market/uninstall') {
+          await pluginMarket.uninstall(body, authorityDigest);
+          return jsonRes(res, 200, { ok: true });
+        }
+        return jsonRes(res, 404, { ok: false, error: 'not_found' });
+      } catch (error) {
+        if (error instanceof DashboardJsonBodyTooLargeError) {
+          return jsonRes(res, 413, { ok: false, error: 'body_too_large' });
+        }
+        return jsonRes(res, error instanceof PluginMarketError ? error.status : 502, {
+          ok: false, error: error instanceof PluginMarketError ? error.message : '操作未完成，请刷新已安装列表核对，并检查网络、依赖或后台服务状态',
+        });
+      }
     }
 
     if ((url.pathname === '/api/plugins' || url.pathname.startsWith('/api/plugins/'))
@@ -4833,7 +5252,7 @@ const server = createServer(async (req, res) => {
           ? html => injectControlCsrfMeta(html, controlCsrfTokens.mint(requestIdentity.authSessionId))
           : undefined,
       })) return;
-      if (serveMissingDashboardChunkModule(req, res, lookupPath)) return;
+      if (serveMissingDashboardChunk(req, res, lookupPath)) return;
     }
 
     // ─── Public API (cookie/token already validated above) ──────────────────
@@ -4844,48 +5263,144 @@ const server = createServer(async (req, res) => {
       return jsonRes(res, result.status, result.body);
     }
 
-    if (await handleResourceMonitorApi(req, res, url, resourceMonitor)) {
+    if (await handleResourceMonitorApi(req, res, url, resourceMonitor, () => registry.list())) {
+      return;
+    }
+
+    if (await handleReplicaPoolApi(req, res, url, {
+      coordinationMode: dashboardCoordinationRuntime?.mode ?? 'disabled',
+      localReplicaId: replicaPoolConfig.replicaId,
+      ...(replicaPoolRegistry ? { registry: replicaPoolRegistry } : {}),
+      localFallback: {
+        localReplicaId: replicaPoolConfig.replicaId,
+        versionTag: readBotmuxVersion(),
+        startedAt: dashboardStartedAt,
+        listLocalBots: () => {
+          const rows = aggregator.getSessions();
+          return registry.list().map(daemon => {
+            const botRows = rows.filter(r => r.larkAppId === daemon.larkAppId && r.status !== 'closed');
+            const activeTurns = botRows.filter(r => r.status === 'working' || r.status === 'starting').length;
+            return {
+              larkAppId: daemon.larkAppId,
+              activeSessions: botRows.length,
+              activeTurns,
+            };
+          });
+        },
+        sampleHostMetrics: () => {
+          const host = resourceMonitor.current().host;
+          if (!host) return {};
+          return {
+            cpuPercent: host.cpuPct,
+            memoryUsedBytes: Math.max(0, host.memTotalBytes - host.memAvailableBytes),
+            memoryLimitBytes: host.memTotalBytes,
+          };
+        },
+      },
+      isAdminAuthorized: () => Boolean(requestIdentity?.canManageHost),
+      enforceControlCsrf: (r, s) => Boolean(requestIdentity && enforceControlCsrf(r, s, requestIdentity)),
+      resolveActor: () => requestIdentity?.userId ?? (legacyAuthed ? 'legacy-admin' : undefined),
+      readJsonBody,
+      isBodyTooLarge: error => error instanceof DashboardJsonBodyTooLargeError,
+      jsonRes,
+      onWarn: message => logger.warn(`[replica-pool] ${message}`),
+    })) {
+      if (req.method === 'POST') replicaReadinessProbe.invalidate();
+      return;
+    }
+
+    if (await handleClusterObservabilityApi(req, res, url, {
+      coordinationMode: dashboardCoordinationRuntime?.mode ?? 'disabled',
+      localReplicaId: replicaPoolConfig.replicaId,
+      ...(dashboardCoordinationRuntime?.mode === 'primary'
+        ? { store: dashboardCoordinationRuntime.store }
+        : {}),
+      localFallback: {
+        localReplicaId: replicaPoolConfig.replicaId,
+        versionTag: readBotmuxVersion(),
+        startedAt: dashboardStartedAt,
+        listLocalBots: () => {
+          const rows = aggregator.getSessions();
+          return registry.list().map(daemon => {
+            const botRows = rows.filter(r => r.larkAppId === daemon.larkAppId && r.status !== 'closed');
+            const activeTurns = botRows.filter(r => r.status === 'working' || r.status === 'starting').length;
+            return {
+              larkAppId: daemon.larkAppId,
+              activeSessions: botRows.length,
+              activeTurns,
+            };
+          });
+        },
+        listLocalSessions: () => aggregator.getSessions().map(row => ({
+          larkAppId: row.larkAppId,
+          status: typeof row.status === 'string' ? row.status : undefined,
+        })),
+        sampleHostMetrics: () => {
+          const host = resourceMonitor.current().host;
+          if (!host) return {};
+          return {
+            cpuPercent: host.cpuPct,
+            memoryUsedBytes: Math.max(0, host.memTotalBytes - host.memAvailableBytes),
+            memoryLimitBytes: host.memTotalBytes,
+          };
+        },
+      },
+      isAuthorized: () => authed,
+      jsonRes,
+      onWarn: message => logger.warn(`[cluster-observability] ${message}`),
+    })) {
       return;
     }
 
     if (req.method === 'GET' && url.pathname === '/api/sessions') {
       if (coordinationModeIsPrimary()) {
-        const daemons = registry.list();
-        if (daemons.length === 0) {
+        const refreshed = await reconcileAllDaemonSessions(registry.list(), aggregator, 2_500);
+        if (!refreshed) {
           return jsonRes(res, 503, { ok: false, error: 'daemon_session_snapshot_unavailable' });
         }
-        const snapshots = await Promise.all(daemons.map(daemon =>
-          reconcileDaemonSessions(
-            daemon,
-            aggregator,
-            AbortSignal.timeout(2_500),
-          ),
-        ));
-        if (snapshots.some(snapshot => snapshot === undefined)) {
-          return jsonRes(res, 503, { ok: false, error: 'daemon_session_snapshot_unavailable' });
-        }
-        for (let index = 0; index < snapshots.length; index += 1) {
-          for (const row of snapshots[index] ?? []) {
-            sessionPresentation.schedule(daemons[index]!.larkAppId, row);
-          }
+        for (const { daemon, rows } of refreshed) {
+          for (const row of rows) sessionPresentation.schedule(daemon.larkAppId, row);
         }
       }
-      // Sessions spawned before a bot config carried a display name store the
-      // raw appId as botName — resolve through the live registry so consumers
-      // (dashboard) always see the human-facing name.
-      const names = new Map([...registry.list()].map(d => [d.larkAppId, d.botName] as const));
+      // SessionRow.botName is a snapshot (closed rows keep whatever name the
+      // bot had back then; early rows even hold the raw appId). Display always
+      // re-resolves by larkAppId; the stored row is left untouched.
+      const nameOf = dashboardBotNameLookup();
       groupsMatrixSnapshot.warm();
-      const sessions = enrichSessionsWithGroupNames(aggregator.getSessions().map(s => {
-        const n = names.get(s.larkAppId);
-        return n && n !== s.larkAppId && (!s.botName || s.botName === s.larkAppId)
-          ? { ...s, botName: n }
-          : s;
-      }), groupsMatrixSnapshot.peekPresentation());
-      const browserSessions = projectSessionPreviewsForBrowser(sessions);
-      lazyTopicLinkBackfill.trigger(browserSessions);
-      return jsonRes(res, 200, {
-        sessions: projectSessionsForAudience(browserSessions, sessionBoardAudience),
-      });
+      const groupPresentation = groupsMatrixSnapshot.peekPresentation();
+      // Private providers enter the list only after host-admin authentication,
+      // before sorting, search and pagination (including totals/cursors).
+      const hostAdmin = legacyAuthed && requestIdentity?.kind === 'legacy-dashboard';
+      // The board tells the host admin whether WeCom connections exist, so the browser only
+      // asks /api/wecom/* when there is something to show. Without connections there are no
+      // WeCom sessions to read and both provider fields are omitted: a Feishu-only deployment
+      // gets exactly the pre-WeCom body.
+      const wecomConnections = hostAdmin ? wecom.connectionCount() : 0;
+      const privateSnapshot = wecomConnections > 0 ? await wecom.sessionSnapshot() : { sessions: [], complete: false };
+      const merged = wecom.mergeSessionSnapshot<Record<string, unknown> & { sessionId: string }>(aggregator.getSessions(), hostAdmin, privateSnapshot);
+      const providerFields = {
+        ...(merged.wecomSessionIds ? { wecomSessionIds: merged.wecomSessionIds } : {}),
+        ...(wecomConnections > 0 ? { wecomConnectionCount: wecomConnections } : {}),
+      };
+      const rows=merged.sessions;
+      let page: ReturnType<typeof selectSessionPage<(typeof rows)[number]>>;
+      try {
+        page = selectSessionPage(rows, url.searchParams, {searchText: row => [
+          typeof row.larkAppId === 'string' ? nameOf(row.larkAppId) : undefined,
+          typeof row.chatId === 'string' ? groupPresentation.get(row.chatId)?.name : undefined,
+        ]});
+        if (url.searchParams.get('view') === 'content') {
+          page = await sessionContentSearch(url.searchParams.get('q') ?? '', sessionBoardAudience, rows);
+        }
+      } catch (error) { return jsonRes(res, 400, {ok:false,error:error instanceof Error ? error.message : 'invalid_session_page'}); }
+      const larkRows = page.sessions.filter(row=>row.provider!=='wecom') as ReturnType<typeof aggregator.getSessions>;
+      const enriched = enrichSessionsWithGroupNames(larkRows.map(row=>{
+        const name=row.larkAppId?nameOf(row.larkAppId):undefined;return name&&name!==row.botName?{...row,botName:name}:row;
+      }),groupPresentation);
+      const browserLark = projectSessionPreviewsForBrowser(enriched);
+      lazyTopicLinkBackfill.trigger(browserLark);
+      const projected = new Map((projectSessionsForAudience(browserLark,sessionBoardAudience) as Array<Record<string,unknown>&{sessionId:string}>).map(row=>[row.sessionId,row]));
+      return jsonRes(res,200,{...page,...providerFields,sessions:page.sessions.flatMap(row=>row.provider==='wecom'?[row]:projected.has(row.sessionId)?[projected.get(row.sessionId)!]:[])});
     }
 
     // Desktop / operator UI: aggregate pending ask-hooks across daemons.
@@ -5037,6 +5552,7 @@ const server = createServer(async (req, res) => {
         // 那里进来的机器主人和协管者都解析成 legacy 身份，能看到。
         hostTerminal: legacyAuthed,
         bound: readPlatformBinding() !== null,
+        ...(authed ? { configuredBotCount: readConfiguredBotCount(BOTS_JSON_PATH) } : {}),
       });
     }
     if (req.method === 'PUT' && url.pathname === '/api/settings') {
@@ -5119,7 +5635,9 @@ const server = createServer(async (req, res) => {
       // and tell an npm user their install method is unsupported. Resolve the
       // strategy by BINARY LOCATION first; only fall back to the package-root
       // classification for the Node path (unchanged there).
-      const updateStrategy = currentUpdateStrategy(classifyRoot);
+      const updateStrategy = pendingBinaryRestart
+        ? { kind: 'self-replace' as const, target: pendingBinaryRestart.target }
+        : currentUpdateStrategy(classifyRoot);
       const installPlan = updateStrategy.kind === 'package-manager'
         ? tryResolveGlobalInstallPlan(updateStrategy.packageRoot)
         : null;
@@ -5134,10 +5652,7 @@ const server = createServer(async (req, res) => {
       const latest = latestResult.value;
       let configuredUpdateTargets: ReturnType<typeof selectCodexRuntimeUpdateTargets> = [];
       try {
-        configuredUpdateTargets = selectCodexRuntimeUpdateTargets(
-          loadBotConfigs(),
-          (cliPathOverride) => createCliAdapterSync('codex', cliPathOverride).resolvedBin,
-        );
+        configuredUpdateTargets = await resolveDashboardRuntimeUpdateTargets(loadBotConfigsAllowMissingDefault());
       } catch {
         // Config unreadable or an adapter unavailable: fail closed and hide
         // persisted badges whose continued relevance cannot be established.
@@ -5159,7 +5674,7 @@ const server = createServer(async (req, res) => {
         ...(entry.installTarget ? { installTarget: entry.installTarget } : {}),
         lastCheckedAt: entry.lastCheckedAt,
       }));
-      const localDev = isLocalDevInstall();
+      const localDev = isLocalDevInstall() && !pendingBinaryRestart;
       const runningDaemons = registry.list().map(d => ({
         larkAppId: d.larkAppId,
         version: d.botmuxVersion,
@@ -5186,6 +5701,9 @@ const server = createServer(async (req, res) => {
         cliBehind: cliUpdates.some((entry) => entry.updateAvailable),
         cliUpdates,
         localDevInstall: localDev,
+        sourceReleaseAvailable: localDev && releaseAssetName() !== null,
+        sourceReleasePending: isLocalDevInstall() && !!pendingBinaryRestart,
+        ...(sourceReleaseBackup ? { sourceReleaseBackup } : {}),
         // Local-dev can self-update via git pull + build only when the checkout
         // the wrapper points at is a real git worktree; otherwise the button
         // stays disabled (there is nothing to pull).
@@ -5251,10 +5769,18 @@ const server = createServer(async (req, res) => {
       // 不含「改代码并重启」——那属于 debug shell 同一档的整机控制权。
       if (!legacyAuthed) return jsonRes(res, 401, { ok: false, error: 'unauthorized' });
       let forceToken: string | undefined;
+      let sourceReleaseVersion: string | undefined;
       if (req.headers['content-type']?.includes('application/json')) {
         try {
-          const body = await readJsonBody(req, 4096) as { forceLocal?: unknown; previewToken?: unknown } | null;
-          if (body?.forceLocal !== undefined) {
+          const body = await readJsonBody(req, 4096) as { forceLocal?: unknown; previewToken?: unknown; installRelease?: unknown; version?: unknown } | null;
+          if (body?.installRelease !== undefined) {
+            if (body.installRelease !== true || !isLocalDevInstall() || releaseAssetName() === null
+              || typeof body.version !== 'string' || !isCanonicalStableVersion(body.version)
+              || Object.keys(body).some(key => key !== 'installRelease' && key !== 'version')) {
+              return jsonRes(res, 400, { ok: false, error: 'invalid_source_release_install' });
+            }
+            sourceReleaseVersion = body.version;
+          } else if (body?.forceLocal !== undefined) {
             if (body.forceLocal !== true || typeof body.previewToken !== 'string' || !body.previewToken || !isLocalDevInstall()) {
               return jsonRes(res, 400, { ok: false, error: 'invalid_force_update' });
             }
@@ -5262,10 +5788,68 @@ const server = createServer(async (req, res) => {
           }
         } catch { return jsonRes(res, 400, { ok: false, error: 'bad_json' }); }
       }
+      restoreSourceReleaseInstall();
+      if (isLocalDevInstall() && pendingBinaryRestart) return jsonRes(res, 409, { ok: false, error: 'source_release_restart_required' });
+      if (sourceReleaseVersion) {
+        if (updateInFlight) return jsonRes(res, 409, { ok: false, error: 'update_in_flight' });
+        updateInFlight = true;
+        let acquired = false;
+        let blockedByRestart = false;
+        let oldVersion = '';
+        let source: string | undefined;
+        let blockedBySourceRelease = false;
+        let installed: Awaited<ReturnType<SourceReleaseInstall['install']>> | undefined;
+        try {
+          const latest = await cachedLatestVersion(false);
+          if (!latest.value) return jsonRes(res, 503, { ok: false, error: 'version_lookup_failed' });
+          if (latest.value !== sourceReleaseVersion) return jsonRes(res, 409, { ok: false, error: 'source_release_version_changed' });
+          oldVersion = currentInstalledVersion();
+          await withFileLock(globalInstallUpdateLockTarget(), async () => {
+            acquired = true;
+            if (hasActiveRestartLease()) { blockedByRestart = true; return; }
+            restoreSourceReleaseInstall();
+            if (pendingBinaryRestart) { blockedBySourceRelease = true; return; }
+            installed = await sourceReleaseInstall.install(sourceReleaseVersion!, botmuxInstallRoot(), async (target, beforeSwap) => {
+              const result = await applyStandaloneUpdate(sourceReleaseVersion!, {
+                currentVersion: oldVersion, target, updateTarget: parseUpdateTarget(sourceReleaseVersion!)!,
+              }, {
+                onProgress: progress => {
+                  if (progress.phase === 'swap') beforeSwap();
+                  binaryUpdateProgress = { version: sourceReleaseVersion!, ...progress };
+                },
+              });
+              if (result.skipped) throw new Error('source release installation was skipped');
+              source = result.source;
+            });
+            pendingLocalDevRestart = undefined;
+            pendingBinaryRestart = installed.state === 'completed' ? undefined : { target: installed.target, version: installed.version };
+            if (installed.state === 'completed') sourceReleaseBackup = undefined;
+          }, { maxWaitMs: 2_000 });
+        } catch (error) {
+          if (!acquired && error instanceof FileLockTimeoutError) return jsonRes(res, 409, { ok: false, error: 'update_in_flight' });
+          const code = (error as { code?: unknown }).code;
+          return jsonRes(res, typeof code === 'string' && code.startsWith('source_release_') ? 409 : 500, {
+            ok: false, error: typeof code === 'string' ? code : 'install_failed',
+            detail: error instanceof Error ? error.message : String(error),
+          });
+        } finally {
+          updateInFlight = false;
+          binaryUpdateProgress = undefined;
+        }
+        if (blockedByRestart) return jsonRes(res, 409, { ok: false, error: 'restart_in_flight' });
+        if (blockedBySourceRelease) return jsonRes(res, 409, { ok: false, error: 'source_release_restart_required' });
+        return jsonRes(res, 200, {
+          ok: true, oldVersion, newVersion: sourceReleaseVersion, source,
+          changed: installed?.state !== 'completed', restartRequired: installed?.state !== 'completed',
+          manager: 'binary', sourceReleaseInstalled: true,
+          ...(installed?.state === 'completed' ? { sourceReleaseCompleted: true } : {}),
+          backupLauncher: installed?.backupLauncher,
+        });
+      }
       // 本地 checkout：走 git pull --ff-only + bun run build（与 CLI cmdUpgradeLocalDev
       // 共用 local-dev-update 逻辑），而不是全局包管理器安装。重启仍走下方
       // /api/update/restart 的 lease/intent 路径。
-      if (isLocalDevInstall()) {
+      if (isLocalDevInstall() && !pendingBinaryRestart) {
         const node = checkNode();
         if (!node.ok) return jsonRes(res, 400, { ok: false, error: 'node_too_old', node });
         if (updateInFlight) return jsonRes(res, 409, { ok: false, error: 'update_in_flight' });
@@ -5273,10 +5857,13 @@ const server = createServer(async (req, res) => {
         let acquired = false;
         let blockedByRestart = false;
         let result: Awaited<ReturnType<typeof runLocalDevUpdate>> | undefined;
+        let blockedBySourceRelease = false;
         try {
           await withFileLock(globalInstallUpdateLockTarget(), async () => {
             acquired = true;
             if (hasActiveRestartLease()) { blockedByRestart = true; return; }
+            restoreSourceReleaseInstall();
+            if (pendingBinaryRestart) { blockedBySourceRelease = true; return; }
             pendingLocalDevRestart = undefined;
             result = await runLocalDevUpdate(forceToken);
           }, { maxWaitMs: 2_000 });
@@ -5303,6 +5890,7 @@ const server = createServer(async (req, res) => {
           updateInFlight = false;
         }
         if (blockedByRestart) return jsonRes(res, 409, { ok: false, error: 'restart_in_flight' });
+        if (blockedBySourceRelease) return jsonRes(res, 409, { ok: false, error: 'source_release_restart_required' });
         // Pin THIS build's checkout + HEAD so the follow-up restart applies it,
         // even if the wrapper is re-pointed by a concurrent `use:here` before the
         // user confirms the restart. Consumed (and re-verified) in /api/update/restart.
@@ -5326,7 +5914,9 @@ const server = createServer(async (req, res) => {
       // 编译版独立二进制（install.sh 形态）：没有包管理器拥有这个文件，改为下载
       // 对应平台的 release 资产、校验 SHA-256 后原子替换自身。npm 子包形态不走
       // 这里 —— 那棵树归 npm 所有，交回 npm 更新（见 binary-self-update.ts 头部）。
-      const runStrategy = currentUpdateStrategy(botmuxInstallRoot());
+      const runStrategy = pendingBinaryRestart
+        ? { kind: 'self-replace' as const, target: pendingBinaryRestart.target }
+        : currentUpdateStrategy(botmuxInstallRoot());
       if (runStrategy.kind === 'self-replace' || runStrategy.kind === 'install-release') {
         if (runStrategy.kind === 'install-release' && releaseAssetName() === null) {
           return jsonRes(res, 400, { ok: false, error: 'release_asset_unavailable' });
@@ -5646,6 +6236,7 @@ const server = createServer(async (req, res) => {
       // owner-only：重启会打断 owner 正在跑的所有会话。
       if (!legacyAuthed) return jsonRes(res, 401, { ok: false, error: 'unauthorized' });
       if (updateInFlight) return jsonRes(res, 409, { ok: false, error: 'update_in_flight' });
+      restoreSourceReleaseInstall();
       // (pm2 shutdown-capability preflight removed with the fleet pm2→supervisor
       // migration: the supervisor has no "bootstrap-shutdown-protocol" policy to
       // probe. A restart failure surfaces through the detached child's own error
@@ -5664,7 +6255,7 @@ const server = createServer(async (req, res) => {
       // the build; on drift/absence fail closed rather than restart the wrong tree.
       let localDevRestartError: { status: number; body: Record<string, unknown> } | undefined;
       let localDevTarget: string | undefined;
-      if (isLocalDevInstall()) {
+      if (isLocalDevInstall() && !pendingBinaryRestart) {
         const pinned = pendingLocalDevRestart;
         pendingLocalDevRestart = undefined; // consume regardless of outcome
         const decision = resolveLocalDevRestartTarget(pinned, resolveLocalDevCheckoutDir(), {
@@ -5900,6 +6491,13 @@ const server = createServer(async (req, res) => {
       const sources = parseInstallLocalLinksSources(parsed);
       if (sources.length === 0) return jsonRes(res, 400, { ok: false, error: 'sources_required' });
       if (sources.length > MAX_LOCAL_LINK_SOURCES) return jsonRes(res, 400, { ok: false, error: 'too_many_sources' });
+      const mode = parseInstallLocalLinksMode(parsed);
+      if (mode === 'copy') {
+        // Recursive copies use fs/promises inside the job; the HTTP request and
+        // Dashboard event loop stay responsive while the frontend polls it.
+        const job = startSkillJob('install', () => installLocalSkillCopiesAsync(sources));
+        return jsonRes(res, 202, { ok: true, job: publicSkillJob(job) });
+      }
       try {
         const skills = installLocalSkillLinks(sources);
         // Frontend re-fetches /api/skills (refresh()) after success, so we keep
@@ -6060,7 +6658,13 @@ const server = createServer(async (req, res) => {
     // ─── Customization center (built-in prompt/skill overrides) ──────────────
     // GET is a public read (overview only, no secrets); all mutations are
     // owner-gated (not on PUBLIC_READ_PATHS → decideDashboardAuth 401s guests).
-    if (await handleCustomizationApi(req, res, url)) {
+    // `?scope=wecom` is a WeCom surface: host admin only, writes CSRF-checked —
+    // the same test the `/api/wecom/*` routes apply above. The Feishu scope
+    // never consults it.
+    if (await handleCustomizationApi(req, res, url, {
+      wecomHostAdmin: legacyAuthed && requestIdentity?.kind === 'legacy-dashboard',
+      wecomCsrfValid: () => Boolean(requestIdentity && enforceControlCsrf(req, res, requestIdentity)),
+    })) {
       return;
     }
 
@@ -6076,12 +6680,27 @@ const server = createServer(async (req, res) => {
       readJsonBody,
       bots: () => {
         const online = new Map(registry.list().map(d => [d.larkAppId, d.botName] as const));
-        return monitorBotConfigs().map(cfg => ({
+        const configs = monitorBotConfigs();
+        const nameOf = dashboardBotNameLookup(configs);
+        return configs.map(cfg => ({
           larkAppId: cfg.larkAppId,
-          botName: online.get(cfg.larkAppId) || cfg.displayName || cfg.larkAppId,
+          botName: nameOf(cfg.larkAppId) || cfg.larkAppId,
           ...(cfg.steward ? { steward: cfg.steward } : {}),
           online: online.has(cfg.larkAppId),
         }));
+      },
+    })) {
+      return;
+    }
+
+    // ─── Bot 任务分配（实时状态 / 分配记录 / 无副作用试算推荐）──────────────────
+    // 不在 PUBLIC_READ_PATHS ⟹ 未认证已被 401；handler 内另要求 canManageHost。
+    if (await handleTaskRoutingApi(req, res, url, {
+      canManageHost: authed,
+      dataDir: config.session.dataDir,
+      readJsonBody,
+      serviceDeps: {
+        loadConfigs: monitorBotConfigs,
       },
     })) {
       return;
@@ -6102,7 +6721,7 @@ const server = createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/trigger') {
-      return handleDashboardTriggerApi(req, res, { proxyToDaemon });
+      return handleDashboardTriggerApi(req, res, { proxyToDaemon }, allowOwnerActor);
     }
 
     // CLI 下拉选项 (id=选择键 + 展示名), 单一事实源在 cli-selection.CLI_SELECT_OPTIONS,
@@ -6155,6 +6774,8 @@ const server = createServer(async (req, res) => {
             available: availability.available,
             availabilityStatus: availability.status,
             command: availability.command,
+            ...(o.wrapperCli ? { wrapperCli: o.wrapperCli } : {}),
+            searchTerms: CLI_ALIASES[o.cliId],
             availabilityReason: availability.reason,
             ...(o.cliLaunchMode ? { cliLaunchMode: o.cliLaunchMode } : {}),
             modelChoices,
@@ -6167,6 +6788,7 @@ const server = createServer(async (req, res) => {
         // ttadk 模型默认值 + 候选 (单一事实源在 cli-selection), 供前端模型框使用.
         ttadkModelDefault: TTADK_DEFAULT_MODEL,
         ttadkModelSuggestions: TTADK_MODEL_SUGGESTIONS,
+        canCreateWecomBot: legacyAuthed && requestIdentity?.kind === 'legacy-dashboard',
         suggestedAppName: botOnboarding.suggestedAppName(),
         // 未探测时整个字段缺席 (而不是 webSession: undefined)——JSON 里两者都不
         // 出现, 但显式写清意图: 调用方拿不到就该自己带 ?probe=session 再要一次,
@@ -6187,7 +6809,8 @@ const server = createServer(async (req, res) => {
       } catch {
         botConfig = undefined;
       }
-      const response = await cliAvailabilityResponse(key, botConfig, process.env);
+      const refresh = url.searchParams.get('refresh') === '1';
+      const response = await cliAvailabilityResponse(key, botConfig, process.env, undefined, undefined, { refresh });
       return jsonRes(res, response.statusCode, response.body);
     }
 
@@ -6210,20 +6833,46 @@ const server = createServer(async (req, res) => {
         botConfig = undefined;
       }
       const probeContext = modelCatalogProbeContext(key, botConfig, process.env);
+      const resolveExecutable = createDashboardExecutableResolver(probeContext.probeEnv ?? process.env);
       const body = await buildModelChoicesResponse(key, {
+        requireRuntimeCatalog: probeContext.requireRuntimeCatalog,
+        ...(probeContext.wrapperCli && probeContext.canProbe ? {
+          capabilitiesDetector: () => loadCodexServiceTierCatalog({
+            cliBin: probeContext.runtimeExecutable!, env: probeContext.probeEnv,
+            wrapperCli: probeContext.wrapperCli, model: probeContext.model,
+          }),
+        } : {}),
         runtimeContext: probeContext.runtimeContext,
         probeEnv: probeContext.probeEnv,
+        probeSettingsEnv: probeContext.probeSettingsEnv,
         runtimeExecutable: probeContext.runtimeExecutable,
-        adapterFactory: requestedCliId => createCliAdapterSync(
-          requestedCliId,
-          requestedCliId === probeContext.cliId ? probeContext.runtimeExecutable : undefined,
-        ),
+        resolveExecutable,
+        supportsModelDiscovery: requestedCliId => {
+          // A Bot whose persisted launch shape doesn't match the request (for
+          // example an unknown wrapper) must not borrow the host's catalogue.
+          if (!probeContext.canProbe) return false;
+          // Capability fields are static for a CLI. An absolute placeholder
+          // keeps even eager constructors (for example pi) from resolving the
+          // real command before this preflight has proved discovery is needed.
+          const adapter = createCliAdapterSync(requestedCliId, '/__botmux_model_capability_probe__');
+          return Boolean(adapter.detectModelCapabilities || adapter.detectModels);
+        },
+        adapterFactory: async (requestedCliId, pathOverride) => {
+          const command = pathOverride ?? rawCliExecutable(requestedCliId);
+          return createCliAdapterSync(
+            requestedCliId,
+            command ? await resolveExecutable(command) : undefined,
+            { configDir: probeContext.configDir },
+          );
+        },
       });
       return jsonRes(res, 200, body);
     }
 
     if (req.method === 'POST' && url.pathname === '/api/bot-onboarding/start') {
+      const MAX_ONBOARDING_BODY_BYTES = 64 * 1024;
       let parsed: {
+        platform?: unknown;
         appName?: unknown;
         cloneSourceAppId?: unknown;
         registrationMode?: unknown;
@@ -6233,15 +6882,54 @@ const server = createServer(async (req, res) => {
         workingDir?: unknown;
         dirMode?: unknown;
         model?: unknown;
+        autoAvoidApproval?: unknown;
         requireCriticalScopesBeforeActivation?: unknown;
+        brand?: unknown;
+        appId?: unknown;
+        appSecret?: unknown;
+        owner?: unknown;
+        allowedUsers?: unknown;
       };
       try {
         const chunks: Buffer[] = [];
-        for await (const c of req) chunks.push(c as Buffer);
+        let totalBytes = 0;
+        for await (const c of req) {
+          const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
+          totalBytes += buf.length;
+          if (totalBytes > MAX_ONBOARDING_BODY_BYTES) {
+            return jsonRes(res, 413, { ok: false, error: 'payload_too_large', message: '请求体过大。' });
+          }
+          chunks.push(buf);
+        }
         const raw = Buffer.concat(chunks).toString('utf8');
         parsed = raw ? JSON.parse(raw) : {};
       } catch {
         return jsonRes(res, 400, { ok: false, error: 'bad_json' });
+      }
+      if (parsed.platform === 'wecom') {
+        if (!legacyAuthed || requestIdentity?.kind !== 'legacy-dashboard') return jsonRes(res, 403, { ok: false, error: 'wecom_host_admin_required' });
+        // Same CSRF requirement as the `wecom-` job routes above; the Feishu
+        // branch of this shared route keeps its original gate.
+        if (!enforceControlCsrf(req, res, requestIdentity)) return;
+        try {
+          const job = await wecom.startOnboarding(parsed as Record<string, unknown>, requestIdentity);
+          return jsonRes(res, 202, { job });
+        } catch (error) {
+          const code = error instanceof Error && /^wecom_[a-z_]+$/.test(error.message) ? error.message : 'wecom_invalid_onboarding';
+          return jsonRes(res, 400, { ok: false, error: code });
+        }
+      }
+      if (parsed.platform !== undefined && parsed.platform !== 'lark' && parsed.platform !== 'feishu') {
+        return jsonRes(res, 400, { ok: false, error: 'invalid_platform' });
+      }
+      try {
+        assertBotsJsonValidOrAbsent(BOTS_JSON_PATH);
+      } catch (err: any) {
+        return jsonRes(res, 400, {
+          ok: false,
+          error: 'invalid_bots_json',
+          message: `现有 bots.json 格式损坏或不可读，已拒绝写入以保护原有配置：${err?.message ?? String(err)}`,
+        });
       }
       // CLI: 把下拉传来的选择键 (普通 cliId 或 aiden-x-claude/codex) 解析成
       // { cliId, wrapperCli }——空 → 默认 claude-code; 非法键 → 400.
@@ -6288,11 +6976,82 @@ const server = createServer(async (req, res) => {
         return jsonRes(res, 400, { ok: false, error: 'invalid_app_name', message: '应用名称不能超过 64 个字符' });
       }
       const registrationModeRaw = typeof parsed.registrationMode === 'string' ? parsed.registrationMode.trim() : '';
-      if (registrationModeRaw && registrationModeRaw !== 'web' && registrationModeRaw !== 'compat') {
-        return jsonRes(res, 400, { ok: false, error: 'invalid_registration_mode', message: 'registrationMode 必须是 web 或 compat' });
+      if (
+        registrationModeRaw
+        && registrationModeRaw !== 'sdk'
+        && registrationModeRaw !== 'web'
+        && registrationModeRaw !== 'compat'
+        && registrationModeRaw !== 'local'
+        && registrationModeRaw !== 'manual'
+      ) {
+        return jsonRes(res, 400, { ok: false, error: 'invalid_registration_mode', message: 'registrationMode 必须是 sdk、web、compat、local 或 manual' });
       }
-      const registrationMode = registrationModeRaw === 'compat' ? 'compat' as const : 'web' as const;
+      // 缺省走网页会话流程（内置表单同样走网页流程）；sdk 只在调用方显式传入时使用。
+      const registrationMode = registrationModeRaw === 'sdk'
+        || registrationModeRaw === 'compat'
+        || registrationModeRaw === 'local'
+        || registrationModeRaw === 'manual'
+        ? registrationModeRaw : 'web';
+      if (registrationMode === 'local' && typeof parsed.cloneSourceAppId === 'string' && parsed.cloneSourceAppId.trim()) {
+        return jsonRes(res, 400, { ok: false, error: 'local_clone_unsupported', message: '本地模式不克隆飞书机器人。' });
+      }
+      if (registrationMode === 'local' && parsed.requireCriticalScopesBeforeActivation === true) {
+        return jsonRes(res, 400, { ok: false, error: 'local_scope_gate_unsupported', message: '本地机器人没有飞书权限可校验。' });
+      }
+      if (registrationMode === 'manual' && typeof parsed.cloneSourceAppId === 'string' && parsed.cloneSourceAppId.trim()) {
+        return jsonRes(res, 400, { ok: false, error: 'manual_clone_unsupported', message: '手动填入已有应用凭证不支持克隆其他机器人配置。' });
+      }
+      if (registrationMode === 'manual' && parsed.requireCriticalScopesBeforeActivation === true) {
+        return jsonRes(res, 400, { ok: false, error: 'manual_scope_gate_unsupported', message: '手动模式不走开放平台自动权限激活。' });
+      }
+      let manualParams: { brand: 'feishu' | 'lark'; appId: string; appSecret: string; allowedUsers: string[] } | undefined;
+      if (registrationMode === 'manual') {
+        const brandRaw = typeof parsed.brand === 'string' ? parsed.brand.trim().toLowerCase() : '';
+        if (brandRaw && brandRaw !== 'feishu' && brandRaw !== 'lark') {
+          return jsonRes(res, 400, { ok: false, error: 'invalid_brand', message: 'brand 必须是 feishu 或 lark' });
+        }
+        const brand = brandRaw === 'lark' ? 'lark' as const : 'feishu' as const;
+        const appId = typeof parsed.appId === 'string' ? parsed.appId.trim() : '';
+        if (!MANUAL_FEISHU_APP_ID_RE.test(appId)) {
+          return jsonRes(res, 400, { ok: false, error: 'invalid_app_id', message: 'App ID 格式无效，请填写飞书/Lark 开放平台提供的 cli_ 开头 App ID。' });
+        }
+        if (!isValidManualAppSecret(parsed.appSecret)) {
+          return jsonRes(res, 400, { ok: false, error: 'invalid_app_secret', message: 'App Secret 不能为空且不能包含控制字符。' });
+        }
+        const appSecret = parsed.appSecret.trim();
+        const manualOwners = Array.isArray(parsed.allowedUsers)
+          ? parsed.allowedUsers.filter((v): v is string => typeof v === 'string').map(v => v.trim()).filter(Boolean)
+          : typeof parsed.owner === 'string'
+            ? parseOwnerEntries(parsed.owner)
+            : [];
+        const invalidOwners = findInvalidAllowedUserEntries(manualOwners);
+        if (invalidOwners.length > 0) {
+          return jsonRes(res, 400, {
+            ok: false,
+            error: 'invalid_entries',
+            message: `不是完整邮箱、手机号（大陆 11 位 / 海外带 + 国家码）、union_id(on_) 或 open_id(ou_)：${invalidOwners.join(', ')}`,
+          });
+        }
+        if (!hasOwnerEntry(manualOwners)) {
+          return jsonRes(res, 400, {
+            ok: false,
+            error: 'no_owner',
+            message: '至少需要填写一个完整邮箱、手机号（大陆 11 位 / 海外带 + 国家码）、union_id(on_) 或 open_id(ou_) 作为管理员。',
+          });
+        }
+        if (readBotsJsonOrEmpty(BOTS_JSON_PATH).some((entry: any) => entry?.larkAppId === appId)) {
+          return jsonRes(res, 409, {
+            ok: false,
+            error: 'duplicate_app',
+            message: `应用 ${appId} 已存在，请勿重复添加。`,
+          });
+        }
+        manualParams = { brand, appId, appSecret, allowedUsers: manualOwners };
+      }
       const sessionModeRaw = typeof parsed.sessionMode === 'string' ? parsed.sessionMode.trim() : '';
+      if (registrationMode !== 'web' && sessionModeRaw) {
+        return jsonRes(res, 400, { ok: false, error: 'invalid_session_mode', message: 'sessionMode 只用于飞书 Web 登录' });
+      }
       if (registrationMode === 'web' && sessionModeRaw && sessionModeRaw !== 'reuse' && sessionModeRaw !== 'qr') {
         return jsonRes(res, 400, { ok: false, error: 'invalid_session_mode', message: 'sessionMode 必须是 reuse 或 qr' });
       }
@@ -6324,15 +7083,21 @@ const server = createServer(async (req, res) => {
           : {}),
         registrationMode,
         ...(registrationMode === 'web' ? { sessionMode, expectedIdentity } : {}),
+        ...(manualParams ? manualParams : {}),
         cliId,
         wrapperCli,
         cliLaunchMode,
         workingDir,
         dirMode,
         model,
-        ...(parsed.requireCriticalScopesBeforeActivation === true
-          ? { requireCriticalScopesBeforeActivation: true }
-          : {}),
+        ...(registrationMode === 'local' || registrationMode === 'manual'
+          ? {}
+          : {
+              ...(typeof parsed.autoAvoidApproval === 'boolean' ? { autoAvoidApproval: parsed.autoAvoidApproval } : {}),
+              ...(parsed.requireCriticalScopesBeforeActivation === true
+                ? { requireCriticalScopesBeforeActivation: true }
+                : {}),
+            }),
       });
       return jsonRes(res, 202, { job: botOnboarding.get(job.id) });
     }
@@ -6441,18 +7206,37 @@ const server = createServer(async (req, res) => {
       } catch {
         return jsonRes(res, 400, { ok: false, error: 'bad_json' });
       }
-      // 接受 owner 字符串 (逗号/空白分隔) 或 allowedUsers 数组。
+      // 接受 owner 字符串 (逗号/空白分隔，保留带空格的国际手机号) 或 allowedUsers 数组。
       const entries = Array.isArray(parsedOwner.allowedUsers)
         ? parsedOwner.allowedUsers.filter((v): v is string => typeof v === 'string')
         : typeof parsedOwner.owner === 'string'
-          ? parsedOwner.owner.split(/[,\s]+/).map(s => s.trim()).filter(Boolean)
+          ? parseOwnerEntries(parsedOwner.owner)
           : [];
       const r = await botOnboarding.submitOwner(onboardingId, entries);
       if (!r.ok) {
-        const status = r.error === 'unknown_onboarding_job' ? 404 : 400;
+        const status = r.error === 'unknown_onboarding_job'
+          ? 404
+          : r.error === 'onboarding_cancelled'
+            ? 409
+            : 400;
         return jsonRes(res, status, r);
       }
       return jsonRes(res, 200, { job: botOnboarding.get(onboardingId) });
+    }
+    let mCancel: RegExpMatchArray | null;
+    if (req.method === 'POST' && (mCancel = url.pathname.match(/^\/api\/bot-onboarding\/([^/]+)\/cancel$/))) {
+      let onboardingId: string;
+      try {
+        onboardingId = decodeURIComponent(mCancel[1]);
+      } catch {
+        return jsonRes(res, 400, { ok: false, error: 'bad_request' });
+      }
+      const r = botOnboarding.cancel(onboardingId);
+      if (!r.ok) {
+        const status = r.error === 'unknown_onboarding_job' ? 404 : 409;
+        return jsonRes(res, status, r);
+      }
+      return jsonRes(res, 200, { ok: true, job: r.job });
     }
     let mOnboard: RegExpMatchArray | null;
     if (req.method === 'GET' && (mOnboard = url.pathname.match(/^\/api\/bot-onboarding\/([^/]+)$/))) {
@@ -6472,6 +7256,16 @@ const server = createServer(async (req, res) => {
     }
 
     let m: RegExpMatchArray | null;
+    const pinSessionRoute = url.pathname.match(/^\/api\/sessions\/([^/]+)\/model-pin$/);
+    const pinBotRoute = url.pathname.match(/^\/api\/bots\/([^/]+)\/model-pins$/);
+    if ((pinSessionRoute && req.method === 'DELETE') || (pinBotRoute && ['GET', 'DELETE'].includes(req.method ?? ''))) {
+      if (!authed) return jsonRes(res, 403, { ok: false, error: 'host_management_required' });
+      if (req.method !== 'GET' && !sessionWriteOriginAllowed(req, '/api/sessions/model-pins')) return jsonRes(res, 403, { ok: false, error: 'invalid_origin' });
+      const owner = pinBotRoute ? decodeURIComponent(pinBotRoute[1]) : aggregator.ownerOf(decodeURIComponent(pinSessionRoute![1]));
+      if (!owner) return jsonRes(res, 404, { ok: false, error: 'unknown_session' });
+      const upstream = await proxyToDaemon(owner, url.pathname, { method: req.method, signal: AbortSignal.timeout(15_000) });
+      res.writeHead(upstream.status, { 'content-type': 'application/json' }); res.end(await upstream.text()); return;
+    }
     if (req.method === 'POST' && (m = url.pathname.match(/^\/api\/sessions\/([^/]+)\/(close|locate|resume|restart|start)$/))) {
       const sid = decodeURIComponent(m[1]); const op = m[2] as DashboardSessionAction;
       // P1-11：locate 与接管/解锁同属工作台三项操作能力，同样是无 body POST。
@@ -6565,12 +7359,95 @@ const server = createServer(async (req, res) => {
       const sid = decodeURIComponent(m[1]);
       const owner = aggregator.ownerOf(sid);
       if (!owner) return jsonRes(res, 404, { ok: false, error: 'unknown_session' });
-      const upstream = await proxyToDaemon(owner, `/api/sessions/${sid}/history${url.search ?? ''}`, { method: 'GET' });
+      const upstream = await proxyToDaemon(owner, `/api/sessions/${encodeURIComponent(sid)}/history${url.search ?? ''}`, { method: 'GET' });
       res.writeHead(upstream.status, { 'content-type': 'application/json' });
       res.end(await upstream.text());
       return;
     }
 
+    // 会话历史按需表情回应批量拉取（owner-only）。
+    if (req.method === 'GET' && (m = url.pathname.match(/^\/api\/sessions\/([^/]+)\/history\/reactions$/))) {
+      const sid = decodeURIComponent(m[1]);
+      const owner = aggregator.ownerOf(sid);
+      if (!owner) return jsonRes(res, 404, { ok: false, error: 'unknown_session' });
+      const upstream = await proxyToDaemon(owner, `/api/sessions/${encodeURIComponent(sid)}/history/reactions${url.search ?? ''}`, { method: 'GET' });
+      res.writeHead(upstream.status, { 'content-type': 'application/json' });
+      res.end(await upstream.text());
+      return;
+    }
+
+    // 会话历史合并转发展开（owner-only）。
+    if (req.method === 'GET' && (m = url.pathname.match(/^\/api\/sessions\/([^/]+)\/history\/([^/]+)\/merge-forward$/))) {
+      const sid = decodeURIComponent(m[1]);
+      const mid = decodeURIComponent(m[2]);
+      const owner = aggregator.ownerOf(sid);
+      if (!owner) return jsonRes(res, 404, { ok: false, error: 'unknown_session' });
+      const upstream = await proxyToDaemon(owner, `/api/sessions/${encodeURIComponent(sid)}/history/${encodeURIComponent(mid)}/merge-forward`, { method: 'GET' });
+      res.writeHead(upstream.status, { 'content-type': 'application/json' });
+      res.end(await upstream.text());
+      return;
+    }
+
+    // 会话历史媒体资源代理（图片/文件/音视频；owner-only，透传安全响应头并保留二进制流）。
+    if (req.method === 'GET' && (m = url.pathname.match(/^\/api\/sessions\/([^/]+)\/media\/([^/]+)\/([^/]+)$/))) {
+      const sid = decodeURIComponent(m[1]);
+      const mid = decodeURIComponent(m[2]);
+      const rkey = decodeURIComponent(m[3]);
+      const owner = aggregator.ownerOf(sid);
+      if (!owner) return jsonRes(res, 404, { ok: false, error: 'unknown_session' });
+      const upstream = await proxyToDaemon(
+        owner,
+        `/api/sessions/${encodeURIComponent(sid)}/media/${encodeURIComponent(mid)}/${encodeURIComponent(rkey)}${url.search ?? ''}`,
+        { method: 'GET' },
+      );
+      const body = Buffer.from(await upstream.arrayBuffer());
+      const headers: Record<string, string> = {
+        'content-type': upstream.headers.get('content-type') || 'application/octet-stream',
+        'content-length': String(body.length),
+        'x-content-type-options': upstream.headers.get('x-content-type-options') || 'nosniff',
+      };
+      const disp = upstream.headers.get('content-disposition');
+      if (disp) headers['content-disposition'] = disp;
+      const csp = upstream.headers.get('content-security-policy');
+      if (csp) headers['content-security-policy'] = csp;
+      const cache = upstream.headers.get('cache-control');
+      if (cache) headers['cache-control'] = cache;
+      // The owner daemon already checked the session/resource binding and size
+      // before returning these bytes. Only playable inline media supports seeking.
+      if (upstream.status === 200 && disp === 'inline' && /^(?:audio|video)\//.test(headers['content-type']!)) {
+        headers['accept-ranges'] = 'bytes';
+        // The daemon doesn't provide an ETag/Last-Modified validator.
+        const range = parseByteRange(req.headers['if-range'] ? undefined : req.headers.range, body.length);
+        if (range.kind === 'unsatisfiable') {
+          headers['content-range'] = `bytes */${body.length}`;
+          headers['content-length'] = '0';
+          res.writeHead(416, headers);
+          res.end();
+          return;
+        }
+        if (range.kind === 'range') {
+          const chunk = body.subarray(range.start, range.end + 1);
+          headers['content-range'] = `bytes ${range.start}-${range.end}/${body.length}`;
+          headers['content-length'] = String(chunk.length);
+          res.writeHead(206, headers);
+          res.end(chunk);
+          return;
+        }
+      }
+      res.writeHead(upstream.status, headers);
+      res.end(body);
+      return;
+    }
+
+    if (await handleDashboardImUserBridgeHttp(req, res, url, {
+      identity: requestIdentity,
+      csrfTokens: controlCsrfTokens,
+      ownerOf: sid => aggregator.ownerOf(sid),
+      proxyToDaemon,
+      statusDeps: { forbiddenPorts: pluginProxyForbiddenPorts },
+    })) {
+      return;
+    }
     // 单会话元信息（状态/标题/cli/工作目录等）。dashboard 之前只代理了
     // GET /api/sessions（列表），没有单会话 :id 路由，编程式调用方（如任务
     // 编排器的「任务详情」面板）走 getMeta 会落到最底的 404 not_found_yet。
@@ -6636,6 +7513,16 @@ const server = createServer(async (req, res) => {
     // 会话 insight（只读 trace 分析：动作 span / 失败聚合 / 规则建议）。
     // owner-only：不在公开读白名单 → decideDashboardAuth 已对只读访客 401，
     // 公开/联邦访客看不到 tab 也拿不到 span。代理到 owner daemon 的同名 IPC。
+    if (req.method === 'GET' && (m = url.pathname.match(/^\/api\/sessions\/([^/]+)\/turns$/))) {
+      const sid = decodeURIComponent(m[1]);
+      const owner = aggregator.ownerOf(sid);
+      if (!owner) return jsonRes(res, 404, { ok: false, error: 'unknown_session' });
+      const upstream = await proxyToDaemon(owner, `/api/sessions/${encodeURIComponent(sid)}/turns${url.search}`, { method: 'GET' });
+      res.writeHead(upstream.status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      res.end(await upstream.text());
+      return;
+    }
+
     if (req.method === 'GET' && (m = url.pathname.match(/^\/api\/sessions\/([^/]+)\/insight$/))) {
       const sid = decodeURIComponent(m[1]);
       const owner = aggregator.ownerOf(sid);
@@ -6891,6 +7778,15 @@ const server = createServer(async (req, res) => {
     })) {
       return;
     }
+    // 「项目」 of 新建 / 运行模板 / 复制: read on the chosen bot's daemon.
+    if (await handleWorkflowProjectsApi(req, res, url, {
+      canManageHost: authed,
+      featureEnabled: () => isWorkflowFeatureEnabled() && workflowNodeExecutorMode() === 'bot',
+      runsDir: v3RunsDir(),
+      proxyToDaemon,
+    })) {
+      return;
+    }
 
     // Workflow templates (design 2026-11-03 workflow-dashboard-orchestration
     // D5): the list and detail read disk; saves and runs go to the daemon of
@@ -6913,17 +7809,14 @@ const server = createServer(async (req, res) => {
       canManageHost: authed,
       featureEnabled: () => isWorkflowFeatureEnabled() && workflowNodeExecutorMode() === 'bot',
       listBots: () => {
-        // Offline bots have no registry row: their name comes from bots-info.json.
-        const fileNames = new Map<string, string>();
-        try {
-          for (const entry of normalizeBotsInfoRouteEntries(readBotsInfoJson(config.session.dataDir))) {
-            if (entry.botName) fileNames.set(entry.larkAppId, entry.botName);
-          }
-        } catch { /* unreadable: ids */ }
+        const configs = loadBotConfigs();
+        const nameOf = dashboardBotNameLookup(configs);
         return workflowOrchestratorBotOptions(
-          loadBotConfigs(),
+          configs,
           (larkAppId) => !!registry.getByAppId(larkAppId),
-          (larkAppId) => registry.getByAppId(larkAppId)?.botName || fileNames.get(larkAppId) || larkAppId,
+          (larkAppId) => nameOf(larkAppId) || larkAppId,
+          // 「最近一次调用模型失败」: from the draft records on disk only.
+          recentModelFailures(v3RunsDir()),
         );
       },
     })) {
@@ -6989,6 +7882,7 @@ const server = createServer(async (req, res) => {
                     projectCoordinatorAppId: mode.coordinatorAppId,
                     projectWorkerAppIds: mode.workerAppIds ?? [],
                     projectAutoEnrollWorkers: mode.autoEnrollWorkers === true,
+                    projectImportNotify: mode.importedSessionPolicy === 'notify',
                     ...(!mode.progressCard
                       ? { projectProgressCard: resolveProjectProgressCardConfig(undefined) }
                       : {}),
@@ -7113,7 +8007,7 @@ const server = createServer(async (req, res) => {
     // GET    /api/message-listeners/:larkAppId/:chatId
     // PUT    /api/message-listeners/:larkAppId/:chatId
     // DELETE /api/message-listeners/:larkAppId/:chatId
-    // POST   /api/message-listeners/:larkAppId/:chatId/(preview|run-preview)
+    // POST   /api/message-listeners/:larkAppId/:chatId/(preview|run-preview|preflight-preview)
     // GET    /api/message-listeners/:larkAppId/:chatId/run-preview/:runId
     let mMessageListener: RegExpMatchArray | null;
     if ((mMessageListener = url.pathname.match(/^\/api\/message-listeners\/([^/]+)\/([^/]+)\/run-preview\/([^/]+)$/))) {
@@ -7131,7 +8025,7 @@ const server = createServer(async (req, res) => {
         return;
       }
     }
-    if ((mMessageListener = url.pathname.match(/^\/api\/message-listeners\/([^/]+)\/([^/]+)\/(preview|run-preview)$/))) {
+    if ((mMessageListener = url.pathname.match(/^\/api\/message-listeners\/([^/]+)\/([^/]+)\/(preview|run-preview|preflight-preview)$/))) {
       const larkAppId = decodeURIComponent(mMessageListener[1]);
       const chatId = decodeURIComponent(mMessageListener[2]);
       const op = mMessageListener[3];
@@ -7284,8 +8178,15 @@ const server = createServer(async (req, res) => {
 
     let mGroupMembersDisplay: RegExpMatchArray | null;
     if (req.method === 'GET' && (mGroupMembersDisplay = url.pathname.match(/^\/api\/groups\/([^/]+)\/([^/]+)\/members-display$/))) {
-      const larkAppId = decodeURIComponent(mGroupMembersDisplay[1]);
-      const chatId = decodeURIComponent(mGroupMembersDisplay[2]);
+      let larkAppId: string;
+      let chatId: string;
+      try {
+        larkAppId = decodeURIComponent(mGroupMembersDisplay[1]);
+        chatId = decodeURIComponent(mGroupMembersDisplay[2]);
+      } catch (err) {
+        if (err instanceof URIError) return jsonRes(res, 400, { ok: false, error: 'invalid_url_encoding' });
+        throw err;
+      }
       const upstream = await proxyToDaemon(larkAppId, `/api/groups/${encodeURIComponent(chatId)}/members-display`, { method: 'GET' });
       res.writeHead(upstream.status, { 'content-type': 'application/json' });
       res.end(await upstream.text());
@@ -7518,6 +8419,27 @@ const server = createServer(async (req, res) => {
       const raw = Buffer.concat(chunks).toString('utf8') || '{}';
       const result = await addBotsToGroup(chatId, raw, groupsActionDeps);
       return writeHandlerResult(res, result);
+    }
+
+    let mGroupMessages: RegExpMatchArray | null;
+    if ((mGroupMessages = url.pathname.match(/^\/api\/groups\/([^/]+)\/messages\/([^/]+)(\/recall)?$/))) {
+      const chatId = decodeURIComponent(mGroupMessages[1]);
+      const appId = decodeURIComponent(mGroupMessages[2]);
+      const recall = !!mGroupMessages[3];
+      if (req.method !== (recall ? 'POST' : 'GET')) return jsonRes(res, 405, { ok: false, error: 'method_not_allowed' });
+      let body: string | undefined;
+      if (recall) {
+        try { body = JSON.stringify(await readJsonBody(req)); }
+        catch { return jsonRes(res, 400, { ok: false, error: 'bad_json' }); }
+      }
+      const upstream = await proxyToDaemon(appId,
+        `/api/groups/${encodeURIComponent(chatId)}/messages${recall ? '/recall' : url.search}`, {
+          method: req.method,
+          ...(body ? { headers: { 'content-type': 'application/json' }, body } : {}),
+        });
+      res.writeHead(upstream.status, { 'content-type': 'application/json' });
+      res.end(await upstream.text());
+      return;
     }
 
     // Disband a chat. Body: `{ larkAppId }` — the bot whose daemon should
@@ -7797,6 +8719,10 @@ const server = createServer(async (req, res) => {
     // 原文查看与 tmux server 改动只给本机 owner（legacyAuthed），见 dashboard/session-env-api.ts。
     if (await handleSessionEnvRoute(req, res, url, {
       canReveal: legacyAuthed,
+      providerMachineHost: {
+        fleetConfigured: fleetBotsConfigured,
+        request: (path, init) => wecom.machineEnvironment(path, init),
+      },
       daemons: () => registry.list(),
       proxyToDaemon,
       readJsonBody: body => readJsonBody(body),
@@ -7935,7 +8861,7 @@ const server = createServer(async (req, res) => {
     // are app-scoped, so creator daemon and operator open_id come from the
     // SAME bot by construction. See dashboard/operator-selector.ts.
     if (req.method === 'POST' && url.pathname === '/api/groups/create') {
-      let parsed: { name?: unknown; larkAppIds?: unknown; userOpenIds?: unknown; ownerUnionIds?: unknown; bindWorkingDir?: unknown; roleProfileId?: unknown; feedGroupId?: unknown; newFeedGroupName?: unknown; feedGroupAppId?: unknown; chatMode?: unknown; botCollaboration?: unknown };
+      let parsed: unknown;
       try {
         const chunks: Buffer[] = [];
         for await (const c of req) chunks.push(c as Buffer);
@@ -7944,75 +8870,38 @@ const server = createServer(async (req, res) => {
       } catch {
         return jsonRes(res, 400, { ok: false, error: 'bad_json' });
       }
-      const selectedIds = Array.isArray(parsed.larkAppIds)
-        ? (parsed.larkAppIds as unknown[]).filter((x): x is string => typeof x === 'string')
-        : [];
-      if (selectedIds.length === 0) {
-        return jsonRes(res, 400, { ok: false, error: 'larkAppIds_required' });
-      }
-      const roleProfileId = typeof parsed.roleProfileId === 'string' && parsed.roleProfileId.trim()
-        ? parsed.roleProfileId.trim()
-        : null;
-      if (roleProfileId && !isValidRoleProfileId(roleProfileId)) {
-        return jsonRes(res, 400, { ok: false, error: 'invalid_role_profile_id' });
-      }
-      // Optional (workflow-dashboard-orchestration §8): topic group mode and
-      // the bots' collaboration grants. Not sent → forwarded body unchanged.
-      if (parsed.chatMode !== undefined && parsed.chatMode !== 'topic' && parsed.chatMode !== 'group') {
-        return jsonRes(res, 400, { ok: false, error: 'invalid_chat_mode' });
-      }
-      if (parsed.botCollaboration !== undefined && typeof parsed.botCollaboration !== 'boolean') {
-        return jsonRes(res, 400, { ok: false, error: 'invalid_bot_collaboration' });
-      }
-
-      const explicit = Array.isArray(parsed.userOpenIds)
-        ? (parsed.userOpenIds as unknown[]).filter((x): x is string => typeof x === 'string')
-        : [];
-
-      const pick = pickCreatorForGroup(selectedIds, (id) => {
+      const apiOnlyIds = new Set<string>();
+      try {
+        for (const bot of loadBotConfigs()) {
+          if (bot.apiOnly === true) apiOnlyIds.add(bot.larkAppId);
+        }
+      } catch { /* bots.json unavailable → rely on daemon descriptors */ }
+      const plan = prepareDashboardGroupCreate(parsed, (id) => {
         const d = registry.getByAppId(id);
         return d ? { larkAppId: d.larkAppId, resolvedAllowedUsers: d.resolvedAllowedUsers ?? [] } : undefined;
-      });
-      if (!pick) {
+      }, { isApiOnly: id => apiOnlyIds.has(id) });
+      if (!plan.ok) {
+        return jsonRes(res, plan.status, { ok: false, error: plan.error });
+      }
+      const creator = registry.getByAppId(plan.creatorLarkAppId);
+      if (!creator) {
         return jsonRes(res, 503, { ok: false, error: 'no_online_daemon' });
       }
-      const creator = registry.getByAppId(pick.creatorLarkAppId)!;
-      const merged = new Set<string>([...explicit, ...pick.userOpenIds]);
-      // 跨 app 邀请通道：按 union_id 加人（open_id 是 app 作用域的，union_id 稳定，
-      // 由 creator daemon 解析成本 app 的 open_id 再加）。平台「拉群」即走这条。
-      const ownerUnionIds = Array.isArray(parsed.ownerUnionIds)
-        ? (parsed.ownerUnionIds as unknown[]).filter((x): x is string => typeof x === 'string')
-        : [];
-      // Auto-invite/transfer/notify target: prefer the explicit open_id passed
-      // by the caller (rare API consumer use), else the creator bot's first
-      // resolved allowlist entry.
-      const autoInvited: string | null = explicit[0] ?? pick.userOpenIds[0] ?? null;
-
-      const forwardBody = {
-        name: typeof parsed.name === 'string' ? parsed.name : undefined,
-        larkAppIds: selectedIds,
-        userOpenIds: [...merged],
-        ownerUnionIds,
-        // Auto-transfer ownership to the auto-invited operator. Scope-safe
-        // because the open_id was sourced from the creator bot's own allowlist.
-        transferOwnerTo: autoInvited ?? undefined,
-        // Send an @-mention message into the new chat so the operator gets a
-        // Feishu push notification — being a chat member alone doesn't always
-        // surface the chat in their sidebar (esp. mobile).
-        notifyOwnerOpenId: autoInvited ?? undefined,
-        bindWorkingDir: typeof parsed.bindWorkingDir === 'string' && parsed.bindWorkingDir.trim()
-          ? parsed.bindWorkingDir.trim()
-          : undefined,
-        roleProfileId: roleProfileId ?? undefined,
-        ...(parsed.chatMode !== undefined ? { chatMode: parsed.chatMode } : {}),
-        ...(parsed.botCollaboration !== undefined ? { botCollaboration: parsed.botCollaboration } : {}),
-      };
-      const upstream = await fetchDaemonIpc(
-        creator.ipcPort,
-        '/api/groups/create',
-        { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(forwardBody) },
-      );
-      const upstreamText = await upstream.text();
+      const { autoInvited, roleProfileId, forwardBody } = plan;
+      const parsedRecord = parsed as Record<string, unknown>;
+      let upstream: Response;
+      let upstreamText: string;
+      try {
+        upstream = await fetchDaemonIpc(
+          creator.ipcPort,
+          '/api/groups/create',
+          { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(forwardBody) },
+        );
+        upstreamText = await upstream.text();
+      } catch (err) {
+        logger.warn(`[dashboard] POST /api/groups/create proxy failed for ${creator.larkAppId}: ${err instanceof Error ? err.message : String(err)}`);
+        return jsonRes(res, 502, { ok: false, error: 'group_create_proxy_failed' });
+      }
       let upstreamJson: any = null;
       try { upstreamJson = JSON.parse(upstreamText); } catch { /* leave null */ }
       if (upstreamJson && typeof upstreamJson === 'object') {
@@ -8031,9 +8920,9 @@ const server = createServer(async (req, res) => {
         } else {
           upstreamJson.autoInvitedOpenId = autoInvited;
         }
-        const existingFeedGroupId = typeof parsed.feedGroupId === 'string' ? parsed.feedGroupId.trim() : '';
-        const newFeedGroupName = typeof parsed.newFeedGroupName === 'string' ? parsed.newFeedGroupName.trim() : '';
-        const feedGroupAppId = typeof parsed.feedGroupAppId === 'string' ? parsed.feedGroupAppId.trim() : '';
+        const existingFeedGroupId = typeof parsedRecord.feedGroupId === 'string' ? parsedRecord.feedGroupId.trim() : '';
+        const newFeedGroupName = typeof parsedRecord.newFeedGroupName === 'string' ? parsedRecord.newFeedGroupName.trim() : '';
+        const feedGroupAppId = typeof parsedRecord.feedGroupAppId === 'string' ? parsedRecord.feedGroupAppId.trim() : '';
         if (upstream.ok && upstreamJson.ok && typeof upstreamJson.chatId === 'string' && (existingFeedGroupId || newFeedGroupName)) {
           try {
             const configuredFeedBot = loadBotConfigs().find(bot => bot.larkAppId === feedGroupAppId && !bot.apiOnly);
@@ -8292,7 +9181,15 @@ const server = createServer(async (req, res) => {
         const frame = roster.next(online);
         if (frame) stream.write(frame.event, { body: frame.body });
       });
-      res.on('close', () => { off(); offRoster(); clearInterval(hb); stream.dispose(); });
+      // WeCom sessions never travel on this stream. A host admin's stream (the
+      // test /api/sessions merges WeCom rows under) hears only that they changed,
+      // in a frame without data, and reads them from /api/wecom/sessions; every
+      // other stream subscribes to nothing.
+      const offWecomSessions = wecom.watchSessions(
+        legacyAuthed && requestIdentity?.kind === 'legacy-dashboard',
+        event => { stream.write(event, {}); },
+      );
+      res.on('close', () => { off(); offRoster(); offWecomSessions(); clearInterval(hb); stream.dispose(); });
       return;
     }
 
@@ -8318,7 +9215,7 @@ const oauthCallbackServer = createServer(async (req, res) => {
   // to send it.
   const page = await answerOAuthLoopbackCallback(url.toString(), {
     origin: callbackOrigin,
-    consume: handleCallbackUrl,
+    consume: handleCallbackUrlDetailed,
     onError: error => logger.warn(`[dashboard] OAuth loopback callback failed: ${(error as Error).message}`),
   });
   res.writeHead(page.status, {
@@ -8346,7 +9243,7 @@ oauthCallbackServer.listen(9768, '127.0.0.1', () => {
 // request line + headers verbatim, then pipe both directions. Mirrors how
 // terminal-proxy.ts bridges to the worker. Non-`/s/*` upgrades are dropped (the
 // dashboard SPA uses SSE, not WebSocket).
-server.on('upgrade', (req: IncomingMessage, clientSocket: Duplex, head: Buffer) => {
+server.on('upgrade', async (req: IncomingMessage, clientSocket: Duplex, head: Buffer) => {
   try {
     const rawUrl = req.url ?? '/';
     // Preview 的 WS 必须第一个判：沙箱化之后它来自不透明来源（`Origin: null`），
@@ -8378,6 +9275,7 @@ server.on('upgrade', (req: IncomingMessage, clientSocket: Duplex, head: Buffer) 
     if (upgradeRoute.route === 'host-terminal') {
       if (hostTerminalManager.handleUpgrade(req, clientSocket, head)) return;
     }
+    if (await wecom.terminalUpgrade(req, clientSocket, head)) return;
     if (terminalFrontProxy.handleUpgrade(req, clientSocket, head)) return;
     clientSocket.destroy();
   } catch {
@@ -8445,8 +9343,13 @@ listenWithProbe({
     logger.warn(`[terminal-route] advertised port ${terminalRoutePort} differs from the listening port ${port}; `
       + 'peer replicas will fail to reach terminals here — set BOTMUX_TERMINAL_ROUTE_PORT explicitly');
   }
-  // Reclaim any `.trash-*` skill trees left by an interrupted background unlink
-  // (crash/restart mid-delete). Best-effort and fire-and-forget.
+  // Resolve durable local-copy transactions first. Their `.copy-backup-*`
+  // trees are not ordinary trash and must never be swept before recovery.
+  try { recoverLocalSkillCopyTransactions(); } catch (err) {
+    logger.error(`[skills] Local-copy transaction recovery failed; it will retry before the next registry write: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  // Reclaim only ordinary `.trash-*` skill trees left by completed transactions
+  // or interrupted background unlink. Best-effort and fire-and-forget.
   sweepStoreTrash();
   startPlatformTunnelIfBound();
   // Scheduled auto-cleanup of idle sessions (config-gated, default OFF). Runs in
@@ -8500,7 +9403,15 @@ const federationSync = setInterval(() => {
   // sessionsProvider：顺带把本部署在各团队协作群里的会话裁剪行上报给团队 host
   // （hub 在 sync 响应里下发协作群清单，详见 syncAllMemberships）。
   // aggregator Row 是宽松索引类型，实际为 SessionRow（含 chatId 等字段）
-  syncAllMemberships(config.session.dataDir, fetch, liveBots(), () => aggregator.getSessions() as unknown as TeamSessionRowLike[])
+  syncAllMemberships(config.session.dataDir, fetch, liveBots(), () => {
+    // Session rows carry a botName snapshot; the hub's team board shows the
+    // current name, re-resolved by appId like /api/sessions.
+    const nameOf = dashboardBotNameLookup();
+    return aggregator.getSessions().map(s => {
+      const n = s.larkAppId ? nameOf(s.larkAppId) : undefined;
+      return n && n !== s.botName ? { ...s, botName: n } : s;
+    }) as unknown as TeamSessionRowLike[];
+  })
     .catch(() => { /* best-effort */ });
 }, 2 * 60 * 1000);
 federationSync.unref();
@@ -8631,6 +9542,8 @@ function handlePlatformTeamSync(payload: PlatformTeamSyncMessage): void {
 
 // Graceful shutdown
 async function shutdown(): Promise<void> {
+  dashboardShuttingDown = true;
+  replicaReadinessProbe.invalidate();
   codexNotifierAbort.abort();
   stopAutoCleanup();
   for (const sub of subs.values()) sub.off();
@@ -8639,6 +9552,7 @@ async function shutdown(): Promise<void> {
   resourceMonitor.stop();
   platformTunnel?.stop();
   hostTerminalManager.shutdown();
+  await hostReplicaHeartbeat?.stop(1_500);
   await closeFeedbackStorage(config.session.dataDir);
   setDurableConfigCoordinator(undefined);
   if (oauthCallbackServer.listening) oauthCallbackServer.close();

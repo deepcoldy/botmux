@@ -3,11 +3,15 @@
  *
  * Run:  pnpm vitest run test/cli-adapters.test.ts
  */
+// 第一个 import：测试围栏（unit-setup / bun-test-fence）没生效时整个文件直接拒跑。
+// 本文件有用例会写 homedir() 推导的目录（PI_PLUGIN_DIR/extensions、~/.botmux/dsh-question-bridge 等）；
+// 2026-11-06 一次绕过 setupFiles 的全量运行里，这些写入落在了真实的 ~/.botmux 下。
+import { isInsideDir } from './helpers/require-fenced-data-dir.js';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, appendFileSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, appendFileSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { codexHome } from '../src/services/codex-paths.js';
 
 // ---------------------------------------------------------------------------
@@ -24,7 +28,8 @@ vi.mock('node:child_process', () => ({
   execFile: vi.fn((_bin, _args, _opts, cb) => { cb(null, '{}'); }),
 }));
 
-import { createCliAdapterSync } from '../src/adapters/cli/registry.js';
+import { createCliAdapterSync, resolveEffectiveCliId } from '../src/adapters/cli/registry.js';
+import { t } from '../src/i18n/index.js';
 import { busyProbeRegion } from '../src/utils/busy-probe.js';
 import { shouldWriteNow } from '../src/utils/input-gate.js';
 import { isTypeAheadBlockedByBypass, resolvePtyInputPolicy } from '../src/utils/pty-input-policy.js';
@@ -34,11 +39,17 @@ import { createAidenAdapter } from '../src/adapters/cli/aiden.js';
 import { createCocoAdapter } from '../src/adapters/cli/coco.js';
 import { createCodexAdapter } from '../src/adapters/cli/codex.js';
 import { createCodexAppAdapter } from '../src/adapters/cli/codex-app.js';
-import { createCursorAdapter, CURSOR_PLUGIN_DIR } from '../src/adapters/cli/cursor.js';
+import { createCursorAdapter, CURSOR_PLUGIN_DIR, cursorStopLeftParkedFollowUp } from '../src/adapters/cli/cursor.js';
 import { createGeniusAdapter } from '../src/adapters/cli/genius.js';
 import { createOpenCodeAdapter, isOpenCodeSessionId } from '../src/adapters/cli/opencode.js';
 import { createMiMoCodeAdapter } from '../src/adapters/cli/mimocode.js';
-import { createAntigravityAdapter } from '../src/adapters/cli/antigravity.js';
+import { statuslineHookCommand } from '../src/adapters/hook-command.js';
+import {
+  createAntigravityAdapter,
+  resolveShadowedAntigravityStatusLine,
+  supportsAntigravityFeedbackSurveySetting,
+  supportsAntigravityStatusline,
+} from '../src/adapters/cli/antigravity.js';
 import { createMtrAdapter, mtrSessionIdForBotmuxSession } from '../src/adapters/cli/mtr.js';
 import { GOAL_ENV } from '../src/workflows/v3/contract.js';
 import { createHermesAdapter } from '../src/adapters/cli/hermes.js';
@@ -57,6 +68,7 @@ import { createReasonixAdapter } from '../src/adapters/cli/reasonix.js';
 import { createDshAdapter } from '../src/adapters/cli/dsh.js';
 import { createDshTuiAdapter } from '../src/adapters/cli/dsh-tui.js';
 import { buildBotmuxShellHints, buildBotmuxSystemPromptText } from '../src/adapters/cli/shared-hints.js';
+import { stripAnsiScreenText } from '../src/utils/idle-detector.js';
 import { ALL_CLI_IDS as REGISTRY_ALL_CLI_IDS } from '../src/adapters/cli/registry.js';
 import { isRemoteCliId } from '../src/core/remote-cli-ids.js';
 import type { CliAdapter, CliId, PtyHandle } from '../src/adapters/cli/types.js';
@@ -102,7 +114,7 @@ describe('createCliAdapterSync factory', () => {
     if (isRemoteCliId(id) && id !== 'remote-runner') expect(adapter.resolvedBin).toBe('');
     // dsh joins the bundled-Node-runner group (upstream #858): its resolvedBin is
     // the node binary, not the pinned path.
-    else if (id === 'codex-app' || id === 'mira' || id === 'mir' || id === 'dsh' || id === 'minimax') expect(adapter.resolvedBin).toBe(process.execPath);
+    else if (id === 'codex-app' || id === 'mira' || id === 'mir' || id === 'dsh' || id === 'minimax' || id === 'atomcode') expect(adapter.resolvedBin).toBe(process.execPath);
     else expect(adapter.resolvedBin).toBe(`/opt/${id}`);
   });
 });
@@ -185,6 +197,29 @@ describe('Codex zero injection isolation', () => {
   });
 });
 
+// The local-address rule is no longer injected into adapter system prompts
+// (removed by maintainer decision; the deterministic output policy handles
+// address rewriting). Every self-built adapter's routing block stays present
+// but must be free of the old rule copy.
+describe('local-address rule absent from adapter-built system prompts', () => {
+  const ruleFragment = '无法访问开发机文件或本机服务';
+  const adapters = [
+    ['claude-code', () => createClaudeCodeAdapter()],
+    ['genius', () => createGeniusAdapter('/bin/genius')],
+    ['grok', () => createGrokAdapter('/bin/grok')],
+    ['pi', () => createPiAdapter('/bin/pi', () => '/tmp/boundary.js')],
+    ['oh-my-pi', () => createOhMyPiAdapter('/bin/omp', () => '/tmp/boundary.js')],
+  ] as const;
+  it.each(adapters)('%s keeps the routing block and drops the local-address rule', (_name, create) => {
+    const env: Record<string, string> = {};
+    const args = create().buildArgs({ sessionId: 'sess-local-rule', resume: false, locale: 'zh', botName: 'B',
+      botOpenId: 'ou_b', env });
+    const prompt = [...args, ...Object.values(env)].join('\n');
+    expect(prompt).toContain('<botmux_routing>');
+    expect(prompt).not.toContain(ruleFragment);
+  });
+});
+
 describe('zero injection with structured final reply adapters', () => {
   it.each([false, true])('Grok omits only Botmux rules and preserves the task (resume=%s)', resume => {
     const args = createGrokAdapter('/bin/grok').buildArgs({ sessionId: 'zero-grok', resume,
@@ -224,13 +259,18 @@ describe('zero injection with structured final reply adapters', () => {
   }
 });
 
+// The .mjs is embedded verbatim for the real Pi process; importing the typed
+// twin alone cannot catch a behavior change in just one of the two copies.
+const piTurnBoundaryImplementations = [
+  ['typed twin (.ts)', async () => registerBotmuxTurnBoundaryExtension],
+  ['runtime source (.mjs)', async (): Promise<typeof registerBotmuxTurnBoundaryExtension> =>
+    (await import('../src/adapters/cli/pi-turn-boundary-extension.mjs' as string)).default],
+] as const;
+
 // Input submitted while Pi is busy is written to the session only when Pi
 // dequeues it; the extension records the acceptance at submit time instead.
 describe('pi turn-boundary extension: queued input marker', () => {
-  for (const [name, load] of [
-    ['typed twin', async () => (await import('../src/adapters/cli/pi-turn-boundary-extension.js')).default],
-    ['runtime source', async () => (await import('../src/adapters/cli/pi-turn-boundary-extension.mjs' as string)).default],
-  ] as const) {
+  for (const [name, load] of piTurnBoundaryImplementations) {
     it(`${name}: marks input Pi will queue, and nothing for idle input`, async () => {
       const register = await load();
       const handlers: Record<string, (event?: any) => any> = {};
@@ -339,7 +379,7 @@ describe('claude-code buildArgs', () => {
     const parsed = JSON.parse(args[idx + 1]);
     expect(Object.keys(parsed)).toEqual(['statusLine']);
     expect(parsed.statusLine.type).toBe('command');
-    expect(parsed.statusLine.command.endsWith('statusline')).toBe(true);
+    expect(parsed.statusLine.command).toBe(statuslineHookCommand());
     expect(adapter.hookInstall?.sessionStartCommand).toContain('session-ready');
   });
 
@@ -361,19 +401,31 @@ describe('claude-code buildArgs', () => {
     const idx = args.indexOf('--append-system-prompt');
     expect(idx).toBeGreaterThanOrEqual(0);
     const prompt = args[idx + 1];
+    expect(prompt).toContain("botmux send '消息'");
+    expect(prompt).not.toContain('botmux send "消息"');
     expect(prompt).toContain("botmux send <<'EOF'");
     expect(prompt).toContain('第一行');
     expect(prompt).toContain('第二行');
+    expect(prompt).toContain('反引号');
+    expect(prompt).toContain('botmux send "..."');
+    expect(prompt).toContain('命令替换');
     expect(prompt).toContain('botmux send "第一行\\n第二行"');
     expect(prompt).toContain('字面量');
     expect(prompt).toContain('JSON.stringify');
     expect(prompt).toContain('--content-file');
   });
 
-  it('keeps English system and inline shell hints aligned on raw multiline input', () => {
+  it('keeps English system and inline shell hints aligned on raw multiline input and shell quoting', () => {
     const systemPrompt = buildBotmuxSystemPromptText({ locale: 'en' });
     const shellHints = buildBotmuxShellHints('en').join('\n');
+    expect(systemPrompt).toContain("botmux send 'message'");
+    expect(systemPrompt).not.toContain('botmux send "message"');
+    expect(shellHints).toContain("botmux send 'your message'");
+    expect(shellHints).not.toContain('botmux send "your message"');
     for (const prompt of [systemPrompt, shellHints]) {
+      expect(prompt).toContain('backticks');
+      expect(prompt).toContain('botmux send "..."');
+      expect(prompt).toContain('command substitution');
       expect(prompt).toContain('JSON.stringify');
       expect(prompt).toContain('JSON-escaped text as a positional argument');
       expect(prompt).toContain('literal `\\n` back into newlines');
@@ -390,12 +442,14 @@ describe('claude-code buildArgs', () => {
       for (const prompt of prompts) {
         expect(prompt).toContain('botmux skill show botmux-send');
       }
-      // No-transport and transcript delivery must keep their existing contract:
-      // these modes do not advertise explicit send commands in routing hints.
-      expect(buildBotmuxSystemPromptText({ locale, noTransport: true })).not.toContain('botmux skill show botmux-send');
-      expect(buildBotmuxShellHints(locale, true).join('\n')).not.toContain('botmux skill show botmux-send');
+      // No-transport and transcript (auto-forward final reply) modes keep the
+      // routing block minimal: attachments / cards / cross-chat stay on-demand
+      // in the built-in `botmux-send` skill rather than in the always-on prompt.
       expect(buildBotmuxSystemPromptText({ locale, replyDelivery: 'transcript' })).not.toContain('botmux skill show botmux-send');
       expect(buildBotmuxShellHints(locale, false, 'transcript').join('\n')).not.toContain('botmux skill show botmux-send');
+      expect(buildBotmuxSystemPromptText({ locale, noTransport: true })).not.toContain('botmux skill show botmux-send');
+      expect(buildBotmuxShellHints(locale, true).join('\n')).not.toContain('botmux skill show botmux-send');
+      expect(buildBotmuxShellHints(locale, false, 'transcript', 'doubao').join('\n')).not.toContain('botmux skill show botmux-send');
     }
   });
 
@@ -507,24 +561,27 @@ describe('claude-code buildArgs', () => {
     expect(buildBotmuxShellHints('en', false, 'send').join('\n')).toBe(shellDefault);
   });
 
-  // ── replyDelivery=transcript（claude-code 的 daemon 缺省）：最终回复由 daemon 从
-  //    转写自动转发，两条注入路径都彻底不提 botmux send——没有 send 用法、heredoc、
-  //    @ 决策、附件用法；只留改口 intro、botmux history / bots list、哨兵（fallback
-  //    的抑制规则）、workflow 与防注入。
-  it('never mentions botmux send on EITHER injection path for replyDelivery=transcript, keeps the silence sentinel', () => {
+  // ── replyDelivery=transcript（自动转发最终回复，按需显式开启）：最终回复由 daemon
+  //    从会话记录自动转发。常驻路由块不再额外塞 `botmux send` 提示，也没有「不要发
+  //    进度 / 收到 / 阶段小结」这类限制；附件/卡片/跨群留在 botmux-send skill 按需
+  //    查阅；仅在多 bot `<identity>` 协作块里说明用 `--mention` / `--mention-back`。
+  it('adds no extra botmux send or anti-progress prompts to routing on EITHER injection path under replyDelivery=transcript', () => {
     const sys = buildBotmuxSystemPromptText({ locale: 'en', replyDelivery: 'transcript' });
     const shell = buildBotmuxShellHints('en', false, 'transcript').join('\n');
     for (const prompt of [sys, shell]) {
       expect(prompt).toContain('automatically forwarded back to Lark');
+      // No extra `botmux send` instructions or anti-progress prohibitions in routing.
       expect(prompt).not.toContain('botmux send');
-      expect(prompt).not.toContain("<<'EOF'");
-      expect(prompt).not.toContain('--mention');
-      expect(prompt).not.toContain('--images');
       expect(prompt).not.toContain('you MUST reply via');
       expect(prompt).not.toContain('the only way');
-      // 以「send 是最终回复」为前提的两条提示不再注入。
-      expect(prompt).not.toContain('--response-kind final');
+      expect(prompt).not.toContain('feedback buttons');
       expect(prompt).not.toContain('no visible');
+      expect(prompt).not.toContain("<<'EOF'");
+      expect(prompt).not.toContain('--images');
+      expect(prompt).not.toContain('--response-kind final');
+      expect(prompt).not.toContain('progress broadcasts');
+      expect(prompt).not.toContain('interim summaries');
+      expect(prompt).not.toContain('got it');
       // 哨兵语义与上下文命令保留。
       expect(prompt).toContain('BOTMUX_NOTHING_TO_SEND');
       expect(prompt).toContain('botmux history');
@@ -536,10 +593,29 @@ describe('claude-code buildArgs', () => {
       expect(prompt).toContain('自动转发回飞书');
       expect(prompt).not.toContain('botmux send');
       expect(prompt).not.toContain('唯一方式');
+      expect(prompt).not.toContain('必须用 `botmux send` 发送回复');
+      expect(prompt).not.toContain('进度播报');
+      expect(prompt).not.toContain('阶段小结');
+      expect(prompt).not.toContain('「收到」');
+      expect(prompt).not.toContain('「在看」');
+      expect(prompt).not.toContain("<<'EOF'");
+      expect(prompt).not.toContain('--images');
       expect(prompt).toContain('BOTMUX_NOTHING_TO_SEND');
       expect(prompt).toContain('botmux history');
     }
     expect(sys).not.toBe(buildBotmuxSystemPromptText({ locale: 'en' }));
+  });
+
+  // Doubao 的工具命令跑在账号级常驻进程里，模型执行的 botmux send 会按别的会话的
+  // 进程树归属（#2828）：它的 transcript 提示照旧一个字都不提 send。
+  it('doubao transcript hints keep the original no-send wording', () => {
+    for (const locale of ['zh', 'en'] as const) {
+      const doubao = buildBotmuxShellHints(locale, false, 'transcript', 'doubao').join('\n');
+      expect(doubao).not.toContain('botmux send');
+      expect(doubao).not.toContain('--mention');
+      expect(doubao).toContain('BOTMUX_NOTHING_TO_SEND');
+      expect(doubao).toContain('botmux history');
+    }
   });
 
   // ── #1504: Cursor detaches an over-long shell command into a background task
@@ -568,12 +644,14 @@ describe('claude-code buildArgs', () => {
     expect(cursorZh).toContain('不是飞书用户的新消息');
     expect(cursorZh).toContain('不要再 botmux send');
 
-    // transcript mode: same warning, but it must not reintroduce `botmux send`.
-    const cursorTranscript = buildBotmuxShellHints('en', false, 'transcript', 'cursor').join('\n');
-    expect(cursorTranscript).toContain('background task');
-    expect(cursorTranscript).toContain('BOTMUX_NOTHING_TO_SEND');
-    expect(cursorTranscript).not.toContain('botmux send');
-    expect(cursorTranscript).not.toBe(buildBotmuxShellHints('en', false, 'transcript').join('\n'));
+    // transcript mode: same warning, but the note itself must not ask for a send.
+    const cursorTranscriptLines = buildBotmuxShellHints('en', false, 'transcript', 'cursor');
+    const cursorTranscriptNote = cursorTranscriptLines.filter((l) => l.includes('Briefly inform the user about the task result'));
+    expect(cursorTranscriptNote).toHaveLength(1);
+    expect(cursorTranscriptNote[0]).toContain('BOTMUX_NOTHING_TO_SEND');
+    expect(cursorTranscriptNote[0]).not.toContain('botmux send');
+    expect(cursorTranscriptLines.filter((l) => l !== cursorTranscriptNote[0]))
+      .toEqual(buildBotmuxShellHints('en', false, 'transcript'));
 
     // Other CLIs: byte-identical to the no-cliId baseline.
     for (const cliId of ['codex', 'aiden', 'coco', 'opencode'] as const) {
@@ -585,7 +663,7 @@ describe('claude-code buildArgs', () => {
     expect(buildBotmuxShellHints('en', true, 'send', 'cursor')).toEqual(buildBotmuxShellHints('en', true));
   });
 
-  it('transcript identity keeps the three routing rules minus mention_must; solo drops routing_rules; noTransport still wins', () => {
+  it('transcript identity keeps every routing rule incl. mention_must (--mention / --mention-back); solo drops routing_rules; noTransport still wins', () => {
     const solo = buildBotmuxSystemPromptText({ locale: 'en', botName: 'Bot', botOpenId: 'ou_x', replyDelivery: 'transcript', solo: true });
     expect(solo).toContain('<name>Bot</name>');
     expect(solo).toContain('<open_id>ou_x</open_id>');
@@ -597,31 +675,36 @@ describe('claude-code buildArgs', () => {
     expect(group).toContain('Do only your part');
     expect(group).toContain('stay silent');
     expect(group).toContain('Do not pull other bots in');
-    // mention_must 整句围绕 botmux send --mention，transcript 下不注入。
-    expect(group).not.toContain('you MUST `botmux send --mention');
-    expect(group).not.toContain('botmux send');
+    // The auto-forwarded final card never @-s the bot that triggered the turn, so
+    // replying to or @-mentioning another bot still needs `--mention` / `--mention-back`.
+    expect(group).toContain('you MUST `botmux send --mention');
+    expect(group).toContain('--mention-back');
     // noTransport 优先级最高：transcript 标志不改变 no-transport 的折叠输出。
     const noTransport = buildBotmuxSystemPromptText({ locale: 'en', botName: 'Bot', botOpenId: 'ou_x', noTransport: true });
     expect(buildBotmuxSystemPromptText({ locale: 'en', botName: 'Bot', botOpenId: 'ou_x', noTransport: true, replyDelivery: 'transcript', solo: true })).toBe(noTransport);
     expect(buildBotmuxShellHints('en', true, 'transcript')).toEqual(buildBotmuxShellHints('en', true));
   });
 
-  it('forwards replyDelivery/solo into --append-system-prompt (claude-code daemon default = transcript, no botmux send), but v3 goal-mode pins send wording', () => {
+  it('forwards replyDelivery/solo into --append-system-prompt (no extra send prompt in routing, bot collaboration kept in identity), and v3 goal-mode pins send wording', () => {
     const args = adapter.buildArgs({ sessionId: 's', resume: false, botName: 'Bot', botOpenId: 'ou_x', replyDelivery: 'transcript', solo: true });
     const prompt = args[args.indexOf('--append-system-prompt') + 1];
     expect(prompt).toContain('自动转发回飞书');
     expect(prompt).not.toContain('botmux send');
-    expect(prompt).not.toContain("<<'EOF'");
-    expect(prompt).not.toContain('--mention');
+    expect(prompt).not.toContain('进度播报');
     expect(prompt).not.toContain('<routing_rules>');
     expect(prompt).toContain('BOTMUX_NOTHING_TO_SEND');
     expect(prompt).toContain('botmux history');
-    // 非 solo：identity 保留归属三条规则，仍不提 send。
+    // 非 solo：identity 保留全部归属规则，含回复 / @ 别的 bot 协作必须 --mention / --mention-back；
+    // routing 块本身仍不加额外的 botmux send 或禁止发进度提示。
     const groupArgs = adapter.buildArgs({ sessionId: 's', resume: false, botName: 'Bot', botOpenId: 'ou_x', replyDelivery: 'transcript', solo: false });
     const groupPrompt = groupArgs[groupArgs.indexOf('--append-system-prompt') + 1];
+    const routingBlock = groupPrompt.match(/<botmux_routing>[\s\S]*?<\/botmux_routing>/)?.[0] ?? '';
+    expect(routingBlock).not.toContain('botmux send');
+    expect(routingBlock).not.toContain('进度播报');
     expect(groupPrompt).toContain('<routing_rules>');
     expect(groupPrompt).toContain('只做分给自己的部分');
-    expect(groupPrompt).not.toContain('botmux send');
+    expect(groupPrompt).toContain('botmux send --mention');
+    expect(groupPrompt).toContain('--mention-back');
     const previous = process.env[GOAL_ENV.V3_MARKER];
     process.env[GOAL_ENV.V3_MARKER] = '1';
     try {
@@ -777,6 +860,24 @@ describe('coco buildArgs', () => {
     expect(args).not.toContain('--session-id');
   });
 
+  it('resumes the recorded native conversation from the worker and the local command', () => {
+    const nativeId = '11111111-1111-4111-8111-111111111111';
+    expect(adapter.buildArgs({ sessionId: 'sess-3', resume: true, resumeSessionId: nativeId }).slice(0, 2))
+      .toEqual(['--resume', nativeId]);
+    expect(adapter.buildResumeCommand?.({ sessionId: 'sess-3', cliSessionId: nativeId }))
+      .toBe(`coco --resume ${nativeId}`);
+    expect(adapter.buildArgs({ sessionId: 'sess-3', resume: false, resumeSessionId: nativeId }).slice(0, 2))
+      .toEqual(['--session-id', 'sess-3']);
+  });
+
+  it('uses the original session ID when a stored value is not a session name', () => {
+    const value = 'another/session';
+    expect(adapter.buildArgs({ sessionId: 'sess-3', resume: true, resumeSessionId: value }).slice(0, 2))
+      .toEqual(['--resume', 'sess-3']);
+    expect(adapter.buildResumeCommand?.({ sessionId: 'sess-3', cliSessionId: value }))
+      .toBe('coco --resume sess-3');
+  });
+
   it('disallows plan mode tools', () => {
     const args = adapter.buildArgs({ sessionId: 's', resume: false });
     // CoCo uses repeated --disallowed-tool flags
@@ -921,14 +1022,21 @@ describe('codex buildArgs', () => {
     expect(args).not.toContain('--dangerously-bypass-hook-trust');
   });
 
-  it('traex RPC mode: same --remote viewer args + update-check disabled', () => {
+  it.each([
+    { toggle: true, restricted: false, flag: true },
+    { toggle: true, restricted: true, flag: false },
+    { toggle: false, restricted: false, flag: false },
+    { toggle: false, restricted: true, flag: false },
+  ])('traex RPC viewer: toggle=$toggle restricted=$restricted', ({ toggle, restricted, flag }) => {
     const traex = createTraexAdapter('/bin/traex');
     const args = traex.buildArgs({
       sessionId: 'sess-rpc', resume: true,
       remoteWsUrl: 'ws://127.0.0.1:9932', remoteThreadId: 'thread-xyz',
-      bypassHookTrust: true,
+      bypassHookTrust: toggle,
+      disableCliBypass: restricted,
     });
     expect(args).toEqual([
+      ...(flag ? ['--dangerously-bypass-hook-trust'] : []),
       '--remote', 'ws://127.0.0.1:9932', 'resume', '--no-alt-screen',
       '-c', 'check_for_update_on_startup=false', 'thread-xyz',
     ]);
@@ -1168,6 +1276,28 @@ describe('codex buildArgs', () => {
     expect(fullArgs.includes('tui.auto_recap=false')).toBe(!forkSession);
   });
 
+  it.each([
+    { command: 'resume', forkSession: false },
+    { command: 'fork', forkSession: true },
+  ])('keeps the protected provider base URL override before $command', ({ command, forkSession }) => {
+    const args = adapter.buildArgs({
+      sessionId: 'sess-protected-provider',
+      resume: true,
+      resumeSessionId: 'codex-existing',
+      forkSession,
+      modelProviderBaseUrlOverride: {
+        providerId: 'mixoul',
+        baseUrl: 'http://127.0.0.1:0/dev_portal/relay/model',
+      },
+    });
+    const commandIdx = args.indexOf(command);
+    const override = 'model_providers.mixoul.base_url="http://127.0.0.1:0/dev_portal/relay/model"';
+    const overrideIdx = args.indexOf(override);
+    expect(overrideIdx).toBeGreaterThan(0);
+    expect(args[overrideIdx - 1]).toBe('-c');
+    expect(overrideIdx).toBeLessThan(commandIdx);
+  });
+
   it('disables automatic recap for a quiet resume without adding a prompt', () => {
     const normal = adapter.buildArgs({ sessionId: 'sess-quiet', resume: true, resumeSessionId: 'codex-existing' });
     const quiet = adapter.buildArgs({ sessionId: 'sess-quiet', resume: true, resumeSessionId: 'codex-existing', quietResume: true });
@@ -1231,6 +1361,33 @@ describe('codex-app buildArgs', () => {
     expect(args).toContain('--thread-id');
     expect(args).toContain('thread-123');
     expect(args).not.toContain('--strict-resume');
+  });
+
+  it('passes the frozen join bootstrap and replay fingerprint to the runner', () => {
+    const previous = { digest: 'a'.repeat(64), length: 42 };
+    const args = adapter.buildArgs({
+      sessionId: 'sess-app', resume: false,
+      groupJoinPrompt: '入群后等待真实任务', groupJoinTitleBootstrap: previous,
+    });
+    const promptIndex = args.indexOf('--group-join-prompt');
+    const digestIndex = args.indexOf('--group-join-title-digest');
+    const lengthIndex = args.indexOf('--group-join-title-length');
+    expect(args[promptIndex + 1]).toBe('入群后等待真实任务');
+    expect(args[digestIndex + 1]).toBe(previous.digest);
+    expect(args[lengthIndex + 1]).toBe('42');
+  });
+
+  it('disables the runner fallback catalogue when the bare Codex runtime cannot attest the provider', () => {
+    const direct = adapter.buildArgs({ sessionId: 'sess-app', resume: false });
+    expect(direct).not.toContain('--codex-reasoning-catalog');
+
+    const blind = adapter.buildArgs({
+      sessionId: 'sess-app', resume: true, resumeSessionId: 'thread-123',
+      allowCodexReasoningCatalog: false,
+    });
+    const index = blind.indexOf('--codex-reasoning-catalog');
+    expect(index).toBeGreaterThanOrEqual(0);
+    expect(blind[index + 1]).toBe('off');
   });
 
   it('requires strict thread resume for a quiet maintenance restore without injecting a prompt', () => {
@@ -1331,6 +1488,15 @@ describe('mira buildArgs', () => {
 describe('dsh buildArgs (runner model)', () => {
   const adapter = createDshAdapter('/opt/dsh/bin/dsh');
   const originalBridgeFlag = process.env.BOTMUX_DSH_ASK_BRIDGE;
+
+  it('forwards exact resume identity and keeps fresh launches distinct', () => {
+    const resumed = adapter.buildArgs({ sessionId: 'topic-a', resume: true, resumeSessionId: 'session-native-a' });
+    expect(resumed).toContain('--resume');
+    expect(resumed[resumed.indexOf('--resume-session-id') + 1]).toBe('session-native-a');
+    const fresh = adapter.buildArgs({ sessionId: 'topic-b', resume: false, resumeSessionId: 'stale-id' });
+    expect(fresh).not.toContain('--resume');
+    expect(fresh).not.toContain('stale-id');
+  });
 
   beforeEach(() => {
     process.env.BOTMUX_DSH_ASK_BRIDGE = '0';
@@ -1533,15 +1699,71 @@ describe('dsh-tui buildArgs (PTY TUI model)', () => {
     expect(args.some(a => /runner\.js$/.test(a))).toBe(false);
   });
 
-  it('passes --resume for session resume', () => {
+  it('passes --resume <native id> for a precise session resume', () => {
     const args = adapter.buildArgs({ sessionId: 's', resume: true, resumeSessionId: 'abc-123' });
-    expect(args).toContain('--resume');
-    expect(args).toContain('abc-123');
+    // Behaviour, not an argv snapshot: the id follows --resume, and nothing else
+    // (no bare --patch split, no stray resume flag) is added.
+    const resumeAt = args.indexOf('--resume');
+    expect(resumeAt).toBeGreaterThanOrEqual(0);
+    expect(args[resumeAt + 1]).toBe('abc-123');
+    expect(args.filter(arg => arg === '--resume')).toHaveLength(1);
   });
 
-  it('passes bare --resume (no session id) to read resume.txt', () => {
-    const args = adapter.buildArgs({ sessionId: 's', resume: true });
-    expect(args).toEqual(['--resume']);
+  // Regression: the launcher's bare `--resume` does NOT mean "this session" —
+  // it reads ~/.dsh-tui/resume.txt, the machine-wide pointer to whatever
+  // conversation any process touched last (possibly a sibling bot's). Without a
+  // native id the only safe launch is a fresh one: a bare --resume would
+  // silently resume somebody else's history.
+  it('never emits a bare --resume: a resume without a native id starts fresh', () => {
+    const args = adapter.buildArgs({ sessionId: 's', resume: true, resumeSessionId: undefined });
+    expect(args).not.toContain('--resume');
+    expect(args.filter(arg => arg.startsWith('--resume'))).toEqual([]);
+  });
+
+  // The adapter capability behind the worker's Tier-0 fresh demotion: without
+  // it the launch stays `resume: true` in every upper layer (closed card,
+  // resume receipt) even though the CLI starts blank.
+  it('declares resumeRequiresCliSessionId (an id is required to restore history)', () => {
+    expect(adapter.resumeRequiresCliSessionId).toBe(true);
+  });
+
+  // The worker never constructs the adapter from the raw bot `cliId`: a dsh
+  // bot with dshRuntime='tui' resolves through `resolveEffectiveCliId`. Pin the
+  // behaviour on THAT path, so a regression in the mapping (not just in the
+  // adapter literal) is caught.
+  it('the worker-resolved dsh-tui adapter cannot emit a bare --resume', () => {
+    const resolved = createCliAdapterSync(resolveEffectiveCliId('dsh', 'tui'));
+    expect(resolved.id).toBe('dsh-tui');
+    expect(resolved.resumeRequiresCliSessionId).toBe(true);
+    expect(resolved.buildArgs({ sessionId: 's', resume: true })).not.toContain('--resume');
+    expect(resolved.buildArgs({ sessionId: 's', resume: true, resumeSessionId: 'native-9' }))
+      .toContain('native-9');
+    // Headless dsh is a different adapter and keeps its own behaviour.
+    expect(createCliAdapterSync(resolveEffectiveCliId('dsh', 'official')).id).toBe('dsh');
+    expect(createCliAdapterSync(resolveEffectiveCliId('dsh', undefined)).id).toBe('dsh');
+  });
+
+  // dsh-tui paints the alternate screen and owns its transcript redraw, so a
+  // read-only web terminal has no xterm/tmux scrollback to page. The only way
+  // to reach history is forwarding SGR wheel events back to the CLI — the
+  // narrow, rate-limited `type:'scroll'` path this flag opts into.
+  it('declares readOnlyRemoteScroll so read-only viewers can forward wheel scroll', () => {
+    expect(createDshTuiAdapter().readOnlyRemoteScroll).toBe(true);
+  });
+
+  it('the worker-resolved dsh-tui adapter also forwards wheel scroll', () => {
+    const resolved = createCliAdapterSync(resolveEffectiveCliId('dsh', 'tui'));
+    expect(resolved.id).toBe('dsh-tui');
+    expect(resolved.readOnlyRemoteScroll).toBe(true);
+  });
+
+  // The opt-in is dsh-tui-only: headless dsh speaks JSON-RPC over a plain log
+  // and never parses SGR wheel input, so forwarding a wheel there would be a
+  // no-op while wrongly suppressing the read-only page's own fallback path.
+  it('headless dsh never opts into remote scroll', () => {
+    expect(createDshAdapter('/opt/dsh/bin/dsh').readOnlyRemoteScroll).toBeUndefined();
+    expect(createCliAdapterSync(resolveEffectiveCliId('dsh', 'official')).readOnlyRemoteScroll)
+      .toBeUndefined();
   });
 
   it('omits --resume on fresh spawn when the question bridge is disabled', () => {
@@ -1571,6 +1793,11 @@ describe('dsh-tui buildArgs (PTY TUI model)', () => {
       expect(args).not.toContain('--patch');
       expect(args).toContain('--resume');
       expect(args).toContain('abc-123');
+      // A resume intent WITHOUT the native id demotes to a fresh launch, but
+      // the question-bridge overlay must still ride along.
+      const demoted = bridgeAdapter.buildArgs({ sessionId: 's', resume: true });
+      expect(demoted).not.toContain('--resume');
+      expect(demoted.some(arg => arg.startsWith('--patch='))).toBe(true);
       const readonly = bridgeAdapter.sandboxReadonlyPaths?.();
       expect(readonly?.length).toBe(1);
       expect(patchArg).toContain(readonly![0]);
@@ -1779,6 +2006,8 @@ describe('mir buildArgs (runner model)', () => {
     expect(args).toContain('ou_x');
     expect(args).toContain('--locale');
     expect(args).toContain('zh');
+    expect(args).not.toContain('--no-transport');
+    expect(adapter.buildArgs({ sessionId: 's', resume: false, noTransport: true })).toContain('--no-transport');
   });
 
   it('ignores model (mircli model is a global file, not a flag)', () => {
@@ -1973,9 +2202,10 @@ describe('cursor buildArgs', () => {
 
   it('delivers the opening prompt through argv and enables post-ready type-ahead', () => {
     expect(adapter.passesInitialPromptViaArgs).toBe(true);
-    // Positional prompt is inside the tmux launch command. 8192 matches
-    // OpenCode: short turns stay on argv; longer ones defer until readyPattern.
-    expect(adapter.maxInitialPromptArgBytes).toBe(8192);
+    // Lark-sized opening prompts (10–19 KB) stay on argv; the budget itself
+    // is covered in initial-prompt-arg-limit.test.ts. Longer ones defer until
+    // readyPattern.
+    expect(adapter.maxInitialPromptArgBytes).toBeGreaterThan(19_000);
     expect(adapter.readyPattern?.test('  → Plan, search, build anything')).toBe(true);
     expect(adapter.deferFirstPromptTimeoutUntilReady).toBe(true);
     expect(adapter.supportsTypeAhead).toBe(true);
@@ -1993,6 +2223,112 @@ describe('cursor buildArgs', () => {
     // Guard against over-broad matching: the arrow-prefixed composer glyph is
     // required, so unrelated screen text with the phrase must not false-match.
     expect(adapter.readyPattern?.test('Plan, search, build anything')).toBe(false);
+  });
+
+  it('recognizes the Agent Local composer before, during, and after a turn', () => {
+    const empty = '  > Plan, search, build anything';
+    const busy = '  > Add a follow-up    ctrl+c to stop';
+    const busyAnsi = ' \u001b[48;5;233m \u001b[2m> \u001b[22m\u001b[7mA\u001b[27m\u001b[2mdd a follow-up\u001b[22m    \u001b[2mctrl+c to stop\u001b[22m \u001b[49m\r\n';
+    const idle = '  > Add a follow-up  \r\n';
+
+    expect(adapter.readyPattern?.test(`Cursor Agent (local-agent)\n${empty}`)).toBe(true);
+    expect(adapter.readyPattern?.test(idle)).toBe(true);
+    expect(adapter.readyPattern?.test(busy)).toBe(true);
+    expect(adapter.readyPattern?.test('Example: > Add a follow-up')).toBe(false);
+    expect(adapter.readyPattern?.test('> Add a follow-up before noon')).toBe(false);
+    expect(adapter.readyPattern?.test('>\nAdd a follow-up')).toBe(false);
+    expect(adapter.busyPattern?.test(busy)).toBe(true);
+    expect(adapter.busyPattern?.test('> press ctrl+c to stop')).toBe(false);
+    expect(adapter.screenShowsNoPendingInput?.('> press Escape    ctrl+c to stop\n  → Add a follow-up')).toBe(true);
+    expect(adapter.busyPattern?.test('> \npress ctrl+c to stop')).toBe(false);
+    expect(adapter.screenHoldsSubmittedInput?.(busyAnsi)).toBe(true);
+    expect(adapter.screenShowsNoPendingInput?.(busyAnsi)).toBe(false);
+    expect(adapter.screenShowsNoPendingInput?.(idle)).toBe(true);
+    expect(adapter.screenShowsNoPendingInput?.(`${idle}\n  > half-typed draft`)).toBe(false);
+    expect(adapter.screenHoldsSubmittedInput?.(`${busy}\r\n${idle}`)).toBe(false);
+    expect(adapter.screenShowsNoPendingInput?.(`${busy}\r\n${idle}`)).toBe(true);
+    expect(adapter.screenHoldsSubmittedInput?.(`${idle}\r\n${busy}`)).toBe(true);
+  });
+
+  it.each(['→', '>'])('recognizes the Cursor composer while a plan is available for review (%s)', glyph => {
+    const placeholder = `  ${glyph} Add a follow-up — /plan to review and build`;
+    expect(adapter.readyPattern?.test(placeholder)).toBe(true);
+    expect(adapter.readyPattern?.test(`${placeholder}    ctrl+c to stop`)).toBe(true);
+    expect(adapter.screenShowsNoPendingInput?.(placeholder)).toBe(true);
+  });
+
+  it('finds the Agent Local composer and queue above tmux viewport padding', () => {
+    const paddedViewport = (rows: string[]) => [
+      ...Array.from({ length: 19 }, (_, index) => `Earlier output ${index}`),
+      ...rows,
+      '  gateway-model',
+      ...Array<string>(16).fill('\u001b[49m    '),
+    ].join('\r\n');
+    const idle = '  > Add a follow-up';
+    const busy = `${idle}    ctrl+c to stop`;
+    const queued = ['  ┌─ follow-ups ────┐', '  │ Next request    │', '  └────────────────┘', idle];
+
+    expect(adapter.screenHoldsSubmittedInput?.(paddedViewport([busy]))).toBe(true);
+    expect(adapter.screenHoldsSubmittedInput?.(paddedViewport(queued))).toBe(true);
+    expect(adapter.screenShowsNoPendingInput?.(paddedViewport(queued))).toBe(false);
+    expect(adapter.screenShowsNoPendingInput?.(paddedViewport([idle]))).toBe(true);
+    expect(adapter.busyPattern?.test(busyProbeRegion(paddedViewport([busy]), 'cursor'))).toBe(true);
+    expect(adapter.busyPattern?.test(busyProbeRegion(paddedViewport([busy]), 'codex'))).toBe(false);
+  });
+
+  it('keeps an Agent Local draft starting with the placeholder pending', () => {
+    const placeholder = '  > Add a follow-up';
+    const draft = `${placeholder} before noon`;
+    const parked = '  ┌─ follow-ups ────┐\n  │ enter steer    │\n  └────────────────┘\n';
+
+    expect(adapter.screenShowsNoPendingInput?.(placeholder)).toBe(true);
+    expect(adapter.screenShowsNoPendingInput?.(`${placeholder}\n${draft}`)).toBe(false);
+    expect(adapter.screenShowsNoPendingInput?.('  > quote → Add a follow-up')).toBe(false);
+    expect(adapter.screenShowsNoPendingInput?.(`  → existing draft\n${placeholder}`)).toBe(false);
+    expect(adapter.screenShowsNoPendingInput?.('  → Add a follow-up\n  > interrupted draft')).toBe(false);
+    expect(cursorStopLeftParkedFollowUp(`${parked}${placeholder}`)).toBe(true);
+    expect(cursorStopLeftParkedFollowUp(`Example: enter steer\n${placeholder}`)).toBe(false);
+    expect(cursorStopLeftParkedFollowUp(`${parked}${placeholder}\n${draft}`)).toBe(false);
+    expect(cursorStopLeftParkedFollowUp(`  → Add a follow-up\n${parked}${draft}`)).toBe(false);
+  });
+
+  it('detects active composer busy state and follow-ups queue without matching scrollback prose', () => {
+    const busyAnsi = [
+      '  I inspected /ctrl+c to stop/i in cursor.ts',
+      '\u001b[0m\u001b[39m\u001b[49m \u001b[33m┌─ follow-ups ────┐',
+      '\u001b[39m \u001b[33m│ \u001b[2m\u001b[39m○ Next follow-up    \u001b[0m\u001b[33m\u001b[49m │',
+      '\u001b[39m \u001b[33m│ \u001b[2m\u001b[39menter steer · ↑ select/edit · esc cancel    \u001b[0m\u001b[33m\u001b[49m │',
+      '\u001b[39m \u001b[33m└────┘',
+      '\u001b[49m \u001b[48;5;233m \u001b[2m→ \u001b[0;7m\u001b[39m\u001b[48;5;233mA\u001b[0;2m\u001b[39m\u001b[48;5;233mdd a follow-up\u001b[0m\u001b[39m\u001b[48;5;233m    \u001b[2mctrl+c to stop\u001b[0m',
+    ].join('\n');
+    const parkedOnly = [
+      ' ┌─ follow-ups ────┐',
+      ' │ ○ Parked follow-up │',
+      ' └──────────────────┘',
+      '  → Add a follow-up',
+    ].join('\n');
+    const idleWithProse = [
+      '  Note: press ctrl+c to stop a running command.',
+      '  → Add a follow-up',
+      '  Gemini 4 Carbon High · 12.9%',
+    ].join('\n');
+    const draftWithQuotedPlaceholder = [
+      '  Quoted: → Add a follow-up',
+      '  → half-typed draft',
+    ].join('\n');
+
+    expect(adapter.busyPattern?.test('  → Add a follow-up    ctrl+c to stop')).toBe(true);
+    expect(adapter.busyPattern?.test(idleWithProse)).toBe(false);
+
+    expect(adapter.screenHoldsSubmittedInput?.(busyAnsi)).toBe(true);
+    expect(adapter.screenHoldsSubmittedInput?.(parkedOnly)).toBe(true);
+    expect(adapter.screenHoldsSubmittedInput?.(idleWithProse)).toBe(false);
+
+    expect(adapter.screenShowsNoPendingInput?.(idleWithProse)).toBe(true);
+    expect(adapter.screenShowsNoPendingInput?.(busyAnsi)).toBe(false);
+    expect(adapter.screenShowsNoPendingInput?.(parkedOnly)).toBe(false);
+    expect(adapter.screenShowsNoPendingInput?.(draftWithQuotedPlaceholder)).toBe(false);
+    expect(adapter.screenShowsNoPendingInput?.('  Loading workspace...')).toBe(false);
   });
 
   it('injects built-in plugin-dir by default and supports session-scoped skillPluginDir', () => {
@@ -2093,6 +2429,41 @@ describe('opencode buildArgs', () => {
     expect(args).toEqual([]);
   });
 
+  it('passes --auto when the probed CLI version accepts it (>= 1.17.12)', () => {
+    // V1 的默认 ask（external_directory / .env）在托管态没人看得见，turn 会
+    // 静默卡在原生弹窗上；--auto 是 opencode 1.17.12 才加的。
+    for (const cliVersion of ['1.17.12', '1.17.13', '1.19.1', 'v1.18.32', '2.1.4']) {
+      const args = adapter.buildArgs({ sessionId: 'sess-6', resume: false, cliVersion });
+      expect(args).toEqual(['--auto']);
+    }
+  });
+
+  it('omits --auto on versions that predate the flag (help-and-exit would crash-loop)', () => {
+    // adapter 注释里的实测基线就是 1.17.11 —— 传未知 flag 会打帮助退出 1，
+    // 再被 daemon 的自动重启放大成 crash-loop。
+    for (const cliVersion of ['1.17.11', '1.17.8', '1.16.0', '1.4.1', '1.0.0']) {
+      const args = adapter.buildArgs({ sessionId: 'sess-6', resume: false, cliVersion });
+      expect(args).toEqual([]);
+    }
+  });
+
+  it('omits --auto when the version was never probed', () => {
+    for (const cliVersion of [undefined, '', 'unknown']) {
+      const args = adapter.buildArgs({ sessionId: 'sess-6', resume: false, cliVersion });
+      expect(args).toEqual([]);
+    }
+  });
+
+  it('omits --auto when disableCliBypass is set even on a new version', () => {
+    const args = adapter.buildArgs({ sessionId: 'sess-6', resume: false, cliVersion: '1.19.1', disableCliBypass: true });
+    expect(args).toEqual([]);
+  });
+
+  it('mimo (same adapter family) never gets --auto: it has no such flag', () => {
+    const mimo = createMiMoCodeAdapter('/usr/bin/mimo');
+    expect(mimo.buildArgs({ sessionId: 'sess-6', resume: false, cliVersion: '2.1.4' })).toEqual(['--trust']);
+  });
+
   it('passes initialPrompt via --prompt flag', () => {
     const args = adapter.buildArgs({ sessionId: 'sess-6', resume: false, initialPrompt: 'hello world' });
     expect(args).toContain('--prompt');
@@ -2111,11 +2482,10 @@ describe('opencode buildArgs', () => {
     expect(adapter.passesInitialPromptViaArgs).toBe(true);
   });
 
-  it('declares maxInitialPromptArgBytes to guard tmux command-too-long', () => {
+  it('declares the retained maxInitialPromptArgBytes budget', () => {
     // OpenCode bakes the full first-round prompt into `--prompt <content>`.
-    // tmux new-session rejects long command strings well below OS ARG_MAX,
-    // so the adapter must declare a byte budget: short prompts keep --prompt,
-    // over-limit prompts defer to the post-start input queue.
+    // Keep the historical byte budget so short prompts retain --prompt while
+    // over-budget prompts retain the post-start input queue.
     expect(adapter.maxInitialPromptArgBytes).toBe(8192);
   });
 
@@ -2213,6 +2583,8 @@ describe('pi buildArgs', () => {
   });
 
   it('materializes turn-boundary extension to ~/.botmux/pi-skills/extensions for compiled binaries', () => {
+    // 写入目标 PI_PLUGIN_DIR 在模块加载时由 homedir() 推导：只在它落在本文件的测试围栏里时才写。
+    expect(isInsideDir(PI_PLUGIN_DIR, process.env.__TEST_DATA_DIR_FENCE)).toBe(true);
     const extPath = materializePiTurnBoundaryExtension();
     expect(extPath).toBeTruthy();
     expect(existsSync(extPath!)).toBe(true);
@@ -2229,6 +2601,84 @@ describe('pi buildArgs', () => {
     expect(modelIdx).toBeGreaterThanOrEqual(0);
     expect(args[modelIdx + 1]).toBe('custom/long-context-model');
     expect(args[0]).toBe('--extension');
+  });
+
+  it('passes a saved reasoning effort to Pi as --thinking, without a model required', () => {
+    // Dashboard 保存的档位必须抵达 Pi 进程：`--thinking` 与 `--model` 相互独立，
+    // 未显式配置模型的 Bot 也要能带上已保存档位启动。
+    const args = adapter.buildArgs({
+      sessionId: 'sess-pi',
+      resume: false,
+      reasoningEffort: 'xhigh',
+    });
+    const idx = args.indexOf('--thinking');
+    expect(idx).toBeGreaterThanOrEqual(0);
+    expect(args[idx + 1]).toBe('xhigh');
+    expect(args).not.toContain('--model');
+  });
+
+  it('lets Pi restore the session thinking level when resuming', () => {
+    const args = adapter.buildArgs({ sessionId: 'sess-pi', resume: true, reasoningEffort: 'high' });
+    expect(args).not.toContain('--thinking');
+    expect(args[args.indexOf('--session-id') + 1]).toBe('sess-pi');
+  });
+
+  describe.each(piTurnBoundaryImplementations)('resume fallback: %s', (_name, load) => {
+    it.each([
+      ['missing', 'startup', true],
+      ['present', 'startup', false],
+      ['removed after load', 'startup', false],
+      ['missing', 'not provided', true], // Older Pi without a reason field.
+      // Deliver the marker to each non-startup event directly: firing it only
+      // after startup would test env consumption, not the reason guard.
+      ['missing', 'new', false],
+      ['missing', 'resume', false],
+      ['missing', 'fork', false],
+      ['missing', 'reload', false],
+    ] as const)('handles a %s transcript (reason=%s)', async (transcriptState, reason, appliesFallback) => {
+      const register = await load();
+      const dir = mkdtempSync(join(tmpdir(), 'pi-resume-thinking-'));
+      const env: NodeJS.ProcessEnv = {};
+      const key = 'BOTMUX_PI_RESUME_FALLBACK_THINKING';
+      try {
+        const sessionId = randomUUID();
+        const transcript = join(dir, `session_${sessionId}.jsonl`);
+        if (transcriptState === 'present') writeFileSync(transcript, JSON.stringify({ type: 'session', id: sessionId, cwd: dir }) + '\n');
+        // A predicted reattach can become a cold spawn if its pane disappears.
+        expect(adapter.buildArgs({ sessionId, resume: true, reattach: true, reasoningEffort: 'high', env })).not.toContain('--thinking');
+        expect(env[key]).toBe('high');
+
+        const setThinkingLevel = vi.fn();
+        const ctx = { sessionManager: {
+          getSessionFile: () => transcript,
+          getEntries: () => transcriptState === 'removed after load' ? [{ type: 'message' }] : [],
+        } };
+        let start: ((event: { reason?: string }, context: typeof ctx) => void) | undefined;
+        register({
+          on: (name, handler) => { if (name === 'session_start') start = handler as typeof start; },
+          appendEntry: vi.fn(), setThinkingLevel,
+        });
+        vi.stubEnv(key, env[key]);
+        start!(reason === 'not provided' ? {} : { reason }, ctx);
+        expect(setThinkingLevel.mock.calls).toEqual(appliesFallback ? [['high']] : []);
+        expect(process.env[key]).toBeUndefined();
+      } finally {
+        vi.unstubAllEnvs();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  it('never puts a level Pi rejects (ultra) on Pi argv and adds no override when unset', () => {
+    // Hand-edited bots.json is filtered in the adapter too: `ultra` 不是 Pi
+    // `--thinking` 的合法值，绝不能进入启动 argv。
+    for (const effort of ['ultra', 'off', 'minimal'] as const) {
+      const args = adapter.buildArgs({ sessionId: 'sess-pi', resume: false, reasoningEffort: effort });
+      expect(args).not.toContain('--thinking');
+    }
+    // Pi 原生默认（未保存档位）不加额外覆盖。
+    const args = adapter.buildArgs({ sessionId: 'sess-pi', resume: false });
+    expect(args).not.toContain('--thinking');
   });
 
   it('injects session context and builtin skills via extension env and --skill', () => {
@@ -2927,7 +3377,7 @@ describe('mtr buildArgs', () => {
     expect(adapter.passesInitialPromptViaArgs).toBe(true);
   });
 
-  it('declares maxInitialPromptArgBytes to guard tmux command-too-long', () => {
+  it('declares the retained maxInitialPromptArgBytes budget', () => {
     // `--prompt` bakes the full first prompt into argv, same budget as OpenCode.
     expect(adapter.maxInitialPromptArgBytes).toBe(8192);
   });
@@ -3070,6 +3520,93 @@ describe('antigravity buildArgs', () => {
     const args = adapter.buildArgs({ sessionId: 'sess-7', resume: false });
     expect(args).not.toContain('sess-7');
     expect(args).not.toContain('--session-id');
+  });
+
+  it('sets Send Immediately and statusLine for agy >= 1.5.8, and disables the survey for >= 1.5.16', () => {
+    for (const cliVersion of ['1.5.8', '1.5.12', '1.5.15']) {
+      expect(supportsAntigravityFeedbackSurveySetting(cliVersion)).toBe(false);
+      const args = adapter.buildArgs({ sessionId: 'sess-7', resume: false, cliVersion });
+      const idx = args.indexOf('--settings');
+      expect(idx, `cliVersion=${cliVersion}`).toBeGreaterThanOrEqual(0);
+      expect(JSON.parse(args[idx + 1]!)).toEqual({
+        queuedMessages: 'send-immediately',
+        statusLine: {
+          type: 'command',
+          enabled: true,
+          command: statuslineHookCommand(),
+          stack_with_default: true,
+        },
+      });
+    }
+    for (const cliVersion of ['1.5.16', '1.5.17', '2.0.0', '1.5.16+build.1']) {
+      expect(supportsAntigravityFeedbackSurveySetting(cliVersion)).toBe(true);
+      const args = adapter.buildArgs({ sessionId: 'sess-7', resume: false, cliVersion });
+      const idx = args.indexOf('--settings');
+      expect(idx, `cliVersion=${cliVersion}`).toBeGreaterThanOrEqual(0);
+      expect(JSON.parse(args[idx + 1]!)).toEqual({
+        queuedMessages: 'send-immediately',
+        statusLine: {
+          type: 'command',
+          enabled: true,
+          command: statuslineHookCommand(),
+          stack_with_default: true,
+        },
+        showFeedbackSurvey: false,
+      });
+    }
+    expect(supportsAntigravityFeedbackSurveySetting('1.5.16-beta.1')).toBe(false);
+    // disableCliBypass keeps --settings (statusLine only, no bypass flag)
+    const noBypass = adapter.buildArgs({ sessionId: 'sess-7', resume: false, disableCliBypass: true, cliVersion: '1.5.12' });
+    expect(noBypass).not.toContain('--dangerously-skip-permissions');
+    expect(JSON.parse(noBypass[noBypass.indexOf('--settings') + 1]!)).not.toHaveProperty('queuedMessages');
+  });
+
+  it.each([undefined, '', 'unknown', '1.0.8', '1.5.4', '1.5.7', '1.5.8-beta.1'])(
+    'omits --settings when cliVersion is missing, older, or pre-release (%j)',
+    cliVersion => {
+      expect(supportsAntigravityStatusline(cliVersion)).toBe(false);
+      const args = adapter.buildArgs({ sessionId: 'sess-7', resume: false, cliVersion });
+      expect(args).not.toContain('--settings');
+    },
+  );
+});
+
+describe('resolveShadowedAntigravityStatusLine', () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+  });
+  const makeSettings = (content: string): string => {
+    const dir = mkdtempSync(join(tmpdir(), 'bmx-agy-sl-'));
+    dirs.push(dir);
+    const file = join(dir, 'settings.json');
+    writeFileSync(file, content, 'utf-8');
+    return file;
+  };
+
+  it('returns the user statusLine command (including UTF-8 BOM files)', () => {
+    const plain = makeSettings(JSON.stringify({ statusLine: { type: 'command', enabled: true, command: 'bash ~/.gemini/sl.sh' } }));
+    expect(resolveShadowedAntigravityStatusLine({ userSettingsPath: plain })).toEqual({ command: 'bash ~/.gemini/sl.sh' });
+    const withBom = makeSettings('\uFEFF' + JSON.stringify({ statusLine: { command: 'my-sl' } }));
+    expect(resolveShadowedAntigravityStatusLine({ userSettingsPath: withBom })).toEqual({ command: 'my-sl' });
+  });
+
+  it('returns {} when disabled, non-command, blank, corrupt, or missing', () => {
+    expect(resolveShadowedAntigravityStatusLine({
+      userSettingsPath: makeSettings(JSON.stringify({ statusLine: { type: 'command', enabled: false, command: 'my-sl' } })),
+    })).toEqual({});
+    expect(resolveShadowedAntigravityStatusLine({
+      userSettingsPath: makeSettings(JSON.stringify({ statusLine: { type: 'builtin', command: 'my-sl' } })),
+    })).toEqual({});
+    expect(resolveShadowedAntigravityStatusLine({
+      userSettingsPath: makeSettings(JSON.stringify({ statusLine: { type: 'command', command: '   ' } })),
+    })).toEqual({});
+    expect(resolveShadowedAntigravityStatusLine({
+      userSettingsPath: makeSettings('{corrupt'),
+    })).toEqual({});
+    expect(resolveShadowedAntigravityStatusLine({
+      userSettingsPath: join(tmpdir(), 'definitely-missing-agy-settings-99999.json'),
+    })).toEqual({});
   });
 });
 
@@ -3426,6 +3963,70 @@ describe('busyPattern', () => {
 });
 
 describe('idleToBusyPattern', () => {
+  it('oh-my-pi only revives idle from an active footer, not legacy Working prose', () => {
+    const adapter = createOhMyPiAdapter('/bin/omp');
+    const active = [
+      '⠇ 1h │ ⬢ model · xhigh │ 📁 …/repo ─────67%┃─272K─',
+      '  ⠋ 1.5s │ model │ 12%┃',
+      '● 🐴 ponytail: ⚡ FULL',
+    ];
+    for (const footer of active) {
+      expect(adapter.busyPattern!.test(footer)).toBe(true);
+      expect(adapter.idleToBusyPattern!.test(footer)).toBe(true);
+    }
+    for (const text of [
+      'Working... on the fix',
+      'The previous log contained Working… but the task is finished.',
+      'π │ model │ 📁 …/repo ─────67%┃─272K─',
+      '○ 🐴 ponytail: ⚡ FULL',
+      'The log said ● 🐴 ponytail: ⚡ FULL',
+      'Quoted footer: ⠇ 1h │ model │ 67%┃',
+      '⠇ 1h │ model\n67%┃',
+    ]) {
+      expect(adapter.idleToBusyPattern!.test(text)).toBe(false);
+    }
+    // Preserve the legacy viewport guard without using it as a new-turn edge.
+    expect(adapter.busyPattern!.test('Working…')).toBe(true);
+  });
+
+  it('oh-my-pi recognizes the real omp 18.10.1 default band footer, not its idle footer', () => {
+    const adapter = createOhMyPiAdapter('/bin/omp');
+    const fx = JSON.parse(readFileSync(new URL('./fixtures/omp-band-footer-v18.10.1.json', import.meta.url), 'utf8'));
+    for (const frame of [fx.workingFrame, fx.workingFrameWithStatusRow]) {
+      const stripped = stripAnsiScreenText(frame);
+      expect(adapter.idleToBusyPattern!.test(stripped)).toBe(true);
+      expect(adapter.busyPattern!.test(stripped)).toBe(true);
+    }
+    // Interrupted/finished turn: status glyph instead of a braille spinner.
+    expect(adapter.idleToBusyPattern!.test(stripAnsiScreenText(fx.idleFrame))).toBe(false);
+    // Plain-text equivalents of what the band footer renders.
+    expect(adapter.idleToBusyPattern!.test(' \ue0b6 ⠦ 1s \ue0b1 4o 1M \ue0b1 repo \ue0b0─0.9%────1M─')).toBe(true);
+    expect(adapter.idleToBusyPattern!.test(' ⠦ 1m30s  model   repo ─12%────')).toBe(true);
+    for (const text of [
+      // A spinner + elapsed line quoted in a reply, with no footer gauge.
+      '⠦ 1s waiting for the build',
+      'Quoted footer: ⠦ 1s  model   repo ─0.9%───',
+      // Footer split across lines must not combine.
+      '\ue0b6 ⠦ 1s \ue0b1 model\n─0.9%───',
+      // Idle band footer redrawn right after the previous row (no newline).
+      '  Working…\ue0b6 \u{f0d57} \ue0b1 4o 1M \ue0b0─0.9%───',
+      // Percentages not followed by the footer rule.
+      '⠦ 1s finished 100% of the tests.',
+    ]) {
+      expect(adapter.idleToBusyPattern!.test(text)).toBe(false);
+    }
+  });
+
+  it('oh-my-pi opts into OSC 7501 program status', () => {
+    expect(createOhMyPiAdapter('/bin/omp').supportsProgramStatus).toBe(true);
+  });
+
+  it('only oh-my-pi distrusts its startup OSC 7501 idle report (reported before session_start hooks)', () => {
+    expect(createOhMyPiAdapter('/bin/omp').programStatusStartupIdleUntrusted).toBe(true);
+    expect(createPiAdapter('/bin/pi').programStatusStartupIdleUntrusted).toBeUndefined();
+    expect(createClaudeCodeAdapter('/bin/claude').programStatusStartupIdleUntrusted).toBeUndefined();
+  });
+
   it('codex explicitly opts into idle→busy recovery with the strict active marker', () => {
     const adapter = createCodexAdapter('/bin/codex');
     const busy = adapter.idleToBusyPattern;
@@ -4104,7 +4705,10 @@ describe('grok buildArgs', () => {
     const args = adapter.buildArgs({ sessionId: sid, resume: false, initialPrompt: 'hello grok' });
     expect(args[args.length - 1]).toBe('hello grok');
     expect(adapter.passesInitialPromptViaArgs).toBe(true);
-    // Tighter than 8192: `--rules` is already in the tmux command.
+    // Tighter than 8192: the historical inline launch had to fit `--rules`
+    // and the first prompt together; pane-launch now carries both via a
+    // private file, so 4096 is retained only to keep the argv vs queue split
+    // unchanged.
     expect(adapter.maxInitialPromptArgBytes).toBe(4096);
   });
 
@@ -4653,6 +5257,16 @@ describe('traex/coco sandbox authPaths', () => {
       home('.coco-rollouts-migrated'),
       home('.coco-migrated'),
     ]);
+  });
+
+  it('antigravity terminal and ACP adapters share ~/.gemini/config/mcp_config.json', () => {
+    const terminal = createAntigravityAdapter('/bin/agy');
+    const acp = createCliAdapterSync('antigravity', '/bin/agy', { antigravityTransport: 'acp' });
+    expect(terminal.mcpGateway).toEqual({
+      configPath: '~/.gemini/config/mcp_config.json',
+      format: 'antigravity-json',
+    });
+    expect(acp.mcpGateway).toEqual(terminal.mcpGateway);
   });
 
   it('coco keeps ~/.trae/cli + ~/.cache/coco real (RW) and exposes the same migration markers READ-ONLY', () => {

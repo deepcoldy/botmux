@@ -1,13 +1,24 @@
-import { describe, it, expect, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, readdirSync, existsSync, realpathSync } from 'node:fs';
+import { describe, it, expect, afterEach, vi } from 'vitest';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, readdirSync, existsSync, realpathSync, unlinkSync } from 'node:fs';
 import { spawn, ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { FleetSupervisor, pidAlive, type FleetBotSpec } from '../src/core/fleet-supervisor.js';
+import {
+  FleetSupervisor,
+  pidAlive,
+  shouldMarkFleetProcStoppedAtStart,
+  shouldBlockRemovedStaleProcess,
+  shouldRetainFleetProcAtStart,
+  type FleetBotSpec,
+} from '../src/core/fleet-supervisor.js';
 import { fleetProcessIdentityRuntime } from '../src/core/fleet-process-identity.js';
-import { readDurableProcessIdentity } from '../src/utils/process-identity.js';
+import { readFleetDurableProcessIdentity } from '../src/utils/process-identity.js';
 import { readFleetState, mutateFleetState } from '../src/core/fleet-state-store.js';
-import { spawnTsScript } from './helpers/ts-runner.js';
+import { resolveTopicIndexSpec, waitFleetOnline } from '../src/core/fleet-runtime.js';
+import { spawnTsScript, tsRunnerPrefix } from './helpers/ts-runner.js';
+import { pathToFileURL } from 'node:url';
+import { readTopicStatus } from '../src/services/topic-search/status.js';
 
 const dirs: string[] = [];
 const hostProcs: ChildProcess[] = [];
@@ -84,6 +95,12 @@ async function spawnReadyOrphan(args: string[]): Promise<ChildProcess> {
   return child;
 }
 
+function differentStableIdentity(pid: number): string {
+  const current = readFleetDurableProcessIdentity(pid);
+  if (!current) throw new Error(`cannot read fixture identity for pid ${pid}`);
+  return `${current}:recycled`;
+}
+
 const bots: FleetBotSpec[] = [
   { name: 'botmux-0', appId: 'cli_a', botIndex: 0 },
   { name: 'botmux-1', appId: 'cli_b', botIndex: 1 },
@@ -96,6 +113,526 @@ async function waitFor(fn: () => boolean, timeoutMs = 5000): Promise<boolean> {
 }
 
 describe('FleetSupervisor (live, integration)', () => {
+  it('launches the real topic indexer, restarts it after a crash, and stops its child', async () => {
+    const root = tmp(); const statePath = join(root, 'fleet.json'); const dataDir = join(root, 'data');
+    const distDir = fakeDist(root, STAY);
+    writeFileSync(join(distDir, 'index-topic-indexer.js'), `import(${JSON.stringify(pathToFileURL(resolve('src/index-topic-indexer.ts')).href)});`);
+    const sup = new FleetSupervisor({ statePath, distDir, cwd: process.cwd(), logDir: join(root, 'logs'), daemonNodeArgs: tsRunnerPrefix().prefixArgs,
+      daemonEnv: { ...process.env, HOME: root, USERPROFILE: root, SESSION_DATA_DIR: dataDir, BOTMUX_TOPIC_SEARCH: '1' },
+      policy: { maxRestarts: 3, restartDelayMs: 20 }, log: () => {} });
+    let currentPid = 0;
+    try {
+      sup.start([resolveTopicIndexSpec()]);
+      expect(await waitFor(() => readTopicStatus(dataDir).index.lastSyncAt !== null, 15_000)).toBe(true);
+      currentPid = readFleetState(statePath)?.procs[0]?.pid ?? 0; expect(currentPid).toBeGreaterThan(1);
+      const original = currentPid; process.kill(original, 'SIGKILL');
+      expect(await waitFor(() => {
+        const row = readFleetState(statePath)?.procs[0];
+        return !!row && row.status === 'online' && row.pid > 1 && row.pid !== original && row.restarts >= 1;
+      }, 15_000)).toBe(true);
+      currentPid = readFleetState(statePath)?.procs[0]?.pid ?? 0;
+    } finally { await sup.stopAll(); }
+    expect(await waitFor(() => currentPid > 1 && !pidAlive(currentPid))).toBe(true);
+  }, 40_000);
+
+  it('reclaims a legacy topic-index orphan using the topic entry marker', async () => {
+    const root = tmp(); const statePath = join(root, 'fleet.json'); const distDir = fakeDist(root, STAY);
+    writeFileSync(join(distDir, 'index-topic-indexer.js'), STAY);
+    const orphan = await spawnReadyOrphan([join(distDir, 'index-topic-indexer.js')]);
+    const orphanPid = orphan.pid; if (!orphanPid) throw new Error('orphan failed to spawn');
+    mutateFleetState(statePath, () => ({ supervisorPid: 999_999, supervisorStartedAt: 'old', procs: [{
+      name: 'topic-index', appId: '', pid: orphanPid, generation: 1, status: 'online', restarts: 0, lastExitCode: null, startedAt: 'old',
+    }] }));
+    const sup = new FleetSupervisor({ statePath, distDir, daemonEnv: {}, cwd: root, log: () => {} });
+    try {
+      sup.start([resolveTopicIndexSpec()]);
+      expect(await waitFor(() => !pidAlive(orphanPid))).toBe(true);
+      expect(await waitFor(() => {
+        const row = readFleetState(statePath)?.procs[0];
+        return !!row && row.status === 'online' && row.pid > 1 && row.pid !== orphanPid;
+      })).toBe(true);
+    } finally { await sup.stopAll(); }
+  });
+
+  it('retires a removed topic-index orphan when topic search is off', async () => {
+    const root = tmp(); const statePath = join(root, 'fleet.json'); const distDir = fakeDist(root, STAY);
+    writeFileSync(join(distDir, 'index-topic-indexer.js'), STAY);
+    const orphan = await spawnReadyOrphan([join(distDir, 'index-topic-indexer.js')]);
+    const orphanPid = orphan.pid; if (!orphanPid) throw new Error('orphan failed to spawn');
+    mutateFleetState(statePath, () => ({ supervisorPid: 999_999, supervisorStartedAt: 'old', procs: [{
+      name: 'topic-index', appId: '', pid: orphanPid, generation: 1, status: 'online', restarts: 0, lastExitCode: null, startedAt: 'old',
+    }] }));
+    const sup = new FleetSupervisor({ statePath, distDir, daemonEnv: {}, cwd: root, log: () => {} });
+    try {
+      sup.start([]);
+      expect(await waitFor(() => !pidAlive(orphanPid))).toBe(true);
+      expect(await waitFor(() => readFleetState(statePath)?.procs.some(row => row.name === 'topic-index') === false)).toBe(true);
+    } finally { await sup.stopAll(); }
+  });
+
+  it('does not overwrite an unverifiable old App when its process name is reassigned', async () => {
+    const root = tmp(); const statePath = join(root, 'fleet.json');
+    const distDir = fakeDist(root, STAY);
+    const orphan = await spawnReadyOrphan([join(distDir, 'index-daemon.js')]);
+    mutateFleetState(statePath, () => ({
+      supervisorPid: 999_999, supervisorStartedAt: 'prior',
+      procs: [{ name: 'botmux-shared', appId: 'cli_old', pid: orphan.pid!, generation: 1,
+        status: 'online', restarts: 0, lastExitCode: null, startedAt: 'T' }],
+    }));
+    const spec = { name: 'botmux-shared', appId: 'cli_new', botIndex: 0 };
+    const sup = new FleetSupervisor({
+      statePath, distDir, daemonEnv: {}, cwd: root, log: () => {},
+      processIdentityRuntime: {
+        ...fleetProcessIdentityRuntime,
+        readIdentity: pid => pid === orphan.pid ? undefined : fleetProcessIdentityRuntime.readIdentity(pid),
+      },
+    });
+    try {
+      sup.start([spec]);
+      expect(readFleetState(statePath)!.procs).toMatchObject([{ appId: 'cli_old', pid: orphan.pid, status: 'launching' }]);
+      expect(waitFleetOnline([spec], 0, statePath).healthy).toBe(false);
+      expect(pidAlive(orphan.pid!)).toBe(true);
+    } finally { await sup.stopAll(); }
+  });
+
+  it.each(['restart', 'stop', 'remove'] as const)('honors %s while a slow orphan retirement overlaps reconcile', async action => {
+    const root = tmp(); const statePath = join(root, 'fleet.json');
+    const distDir = fakeDist(root, `
+process.on('SIGTERM', () => {});
+setInterval(() => {}, 1000);
+console.log('daemon pid=' + process.pid);
+`);
+    const orphan = await spawnReadyOrphan([join(distDir, 'index-daemon.js')]);
+    mutateFleetState(statePath, () => ({
+      supervisorPid: 999_999, supervisorStartedAt: 'prior',
+      procs: [{ name: 'botmux-old', appId: 'cli_a', pid: orphan.pid!, generation: 1,
+        status: 'online', restarts: 0, lastExitCode: null, startedAt: 'T' }],
+    }));
+    const sup = new FleetSupervisor({ statePath, distDir, daemonEnv: {}, cwd: root, killTimeoutMs: 1000, log: () => {} });
+    vi.useFakeTimers();
+    try {
+      sup.start([{ ...bots[0], name: 'botmux-renamed' }]);
+      sup.start([{ ...bots[0], name: 'botmux-renamed-again' }]);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(waitFleetOnline([{ ...bots[0], name: 'botmux-renamed' }], 0, statePath).healthy).toBe(false);
+      expect(readFleetState(statePath)!.procs).toMatchObject([{ pid: orphan.pid, status: 'launching' }]);
+      const stopped = action === 'stop'
+        ? sup.drainCommands([{ id: 'stop', op: 'stop-bot', name: 'botmux-renamed', appId: 'cli_a', botIndex: 0, at: 'T' }])
+        : Promise.resolve();
+      if (action === 'remove') sup.start([]);
+      const exited = once(orphan, 'exit');
+      orphan.kill('SIGKILL');
+      await exited;
+      await vi.advanceTimersByTimeAsync(2000);
+      await stopped;
+      const live = readFleetState(statePath)!.procs.filter(p => p.status === 'online' && pidAlive(p.pid));
+      expect(live).toHaveLength(action === 'restart' ? 1 : 0);
+      if (action === 'restart') expect(live[0].pid).not.toBe(orphan.pid);
+    } finally {
+      // Flush retirement before dropping fake timers, including assertion
+      // failures: otherwise the pending orphan-stop promise cannot settle.
+      if (orphan.exitCode === null && orphan.signalCode === null) {
+        const exited = once(orphan, 'exit');
+        orphan.kill('SIGKILL');
+        await exited;
+      }
+      await vi.advanceTimersByTimeAsync(2000);
+      vi.useRealTimers();
+      await sup.stopAll();
+    }
+  });
+
+  it.each(['online', 'launching'] as const)('retires a persisted %s daemon after its config was removed during downtime', async status => {
+    const root = tmp(); const statePath = join(root, 'fleet.json');
+    const distDir = fakeDist(root, `
+process.on('SIGTERM', () => {});
+setInterval(() => {}, 1000);
+console.log('daemon pid=' + process.pid);
+`);
+    const orphan = await spawnReadyOrphan([join(distDir, 'index-daemon.js')]);
+    mutateFleetState(statePath, () => ({
+      supervisorPid: 999_999, supervisorStartedAt: 'prior',
+      procs: [{ name: 'botmux-removed', appId: 'cli_a', pid: orphan.pid!, generation: 1,
+        status, restarts: 0, lastExitCode: null, startedAt: 'T',
+        processStart: readFleetDurableProcessIdentity(orphan.pid!) }],
+    }));
+    const sup = new FleetSupervisor({ statePath, distDir, daemonEnv: {}, cwd: root, killTimeoutMs: 50, log: () => {} });
+    try {
+      sup.start([]);
+      expect(readFleetState(statePath)!.procs).toMatchObject([{ pid: orphan.pid, status: 'launching' }]);
+      expect(await waitFor(() => !pidAlive(orphan.pid!))).toBe(true);
+      expect(await waitFor(() => (readFleetState(statePath)?.procs.length ?? 0) === 0)).toBe(true);
+    } finally { await sup.stopAll(); }
+  });
+
+  it.each(['online', 'launching'] as const)('does not signal a removed %s non-daemon member while resuming persisted retirement', async status => {
+    const root = tmp(); const statePath = join(root, 'fleet.json');
+    const orphan = await spawnReadyOrphan(['-e', `console.log('daemon pid=' + process.pid); setInterval(() => {}, 1000);`]);
+    mutateFleetState(statePath, () => ({
+      supervisorPid: 999_999, supervisorStartedAt: 'prior',
+      procs: [{ name: 'botmux-plugin-removed', appId: '', pid: orphan.pid!, generation: 1,
+        status, restarts: 0, lastExitCode: null, startedAt: 'T',
+        processStart: readFleetDurableProcessIdentity(orphan.pid!) }],
+    }));
+    const sup = new FleetSupervisor({ statePath, distDir: '', daemonEnv: {}, cwd: root, killTimeoutMs: 50, log: () => {} });
+    const signals = vi.spyOn(process, 'kill');
+    vi.useFakeTimers();
+    try {
+      sup.start([]);
+      await vi.advanceTimersByTimeAsync(150);
+      expect(signals.mock.calls.filter(([pid, signal]) => pid === orphan.pid && signal !== 0)).toEqual([]);
+      expect(pidAlive(orphan.pid!)).toBe(true);
+      expect(readFleetState(statePath)!.procs).toMatchObject([{ name: 'botmux-plugin-removed', status: 'launching', pid: orphan.pid }]);
+    } finally { vi.useRealTimers(); signals.mockRestore(); await sup.stopAll(); }
+  });
+
+  it.each(['online', 'launching'] as const)('clears a stale %s non-daemon row when its pid was recycled without signaling the unrelated process', async status => {
+    const root = tmp(); const statePath = join(root, 'fleet.json');
+    const unrelated = await spawnReadyOrphan(['-e', `console.log('daemon pid=' + process.pid); setInterval(() => {}, 1000);`]);
+    mutateFleetState(statePath, () => ({
+      supervisorPid: 0, supervisorStartedAt: 'prior',
+      procs: [{ name: 'botmux-plugin-recycled', appId: '', pid: unrelated.pid!, generation: 1,
+        status, restarts: 0, lastExitCode: null, startedAt: 'T',
+        processStart: differentStableIdentity(unrelated.pid!) }],
+    }));
+    const logs: string[] = [];
+    const sup = new FleetSupervisor({ statePath, distDir: '', daemonEnv: {}, cwd: root, killTimeoutMs: 50, log: m => logs.push(m) });
+    const signals = vi.spyOn(process, 'kill');
+    try {
+      sup.start([]);
+      expect(await waitFor(() => (readFleetState(statePath)?.procs.length ?? 0) === 0)).toBe(true);
+      expect(logs.some(m => m.includes('cannot prove removed'))).toBe(false);
+      expect(signals.mock.calls.filter(([pid, signal]) => pid === unrelated.pid && signal !== 0)).toEqual([]);
+      expect(pidAlive(unrelated.pid!)).toBe(true);
+      await sup.upsertExternal({
+        name: 'botmux-plugin-recycled', appId: '', botIndex: -1,
+        external: { command: process.execPath, args: ['-e', 'setInterval(() => {}, 1000);'] },
+      });
+      const row = readFleetState(statePath)!.procs.find(p => p.name === 'botmux-plugin-recycled');
+      expect(row?.status).toBe('online');
+      expect(row?.pid).toBeGreaterThan(1);
+      expect(row?.pid).not.toBe(unrelated.pid);
+    } finally { signals.mockRestore(); await sup.stopAll(); }
+  });
+
+  it('keeps a legacy macOS lstart row fail-closed across timezone rendering changes', async () => {
+    const root = tmp(); const statePath = join(root, 'fleet.json');
+    const unrelated = await spawnReadyOrphan(['-e', `console.log('daemon pid=' + process.pid); setInterval(() => {}, 1000);`]);
+    const recorded = 'Fri Nov 27 20:00:00 2026';
+    const afterZoneChange = 'Fri Nov 27 12:00:00 2026';
+    const platform = vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
+    const runtime = {
+      ...fleetProcessIdentityRuntime,
+      readIdentity: (pid: number, recordedProcessStart?: string) => pid === unrelated.pid
+        ? afterZoneChange
+        : fleetProcessIdentityRuntime.readIdentity(pid, recordedProcessStart),
+    };
+    mutateFleetState(statePath, () => ({
+      supervisorPid: 0, supervisorStartedAt: 'prior',
+      procs: [{ name: 'botmux-plugin-legacy-zone', appId: '', pid: unrelated.pid!, generation: 1,
+        status: 'online', restarts: 0, lastExitCode: null, startedAt: 'T', processStart: recorded }],
+    }));
+    const sup = new FleetSupervisor({ statePath, distDir: '', daemonEnv: {}, cwd: root, killTimeoutMs: 20,
+      log: () => {}, processIdentityRuntime: runtime });
+    const signals = vi.spyOn(process, 'kill');
+    try {
+      sup.start([]);
+      await expect(sup.upsertExternal({
+        name: 'botmux-plugin-legacy-zone', appId: '', botIndex: -1,
+        external: { command: process.execPath, args: ['-e', 'setInterval(() => {}, 1000);'] },
+      })).rejects.toThrow('failed to start');
+      expect(readFleetState(statePath)!.procs).toMatchObject([
+        { name: 'botmux-plugin-legacy-zone', status: 'launching', pid: unrelated.pid, processStart: recorded },
+      ]);
+      expect(pidAlive(unrelated.pid!)).toBe(true);
+      expect(signals.mock.calls.filter(([pid, signal]) => pid === unrelated.pid && signal !== 0)).toEqual([]);
+    } finally {
+      signals.mockRestore();
+      try { await sup.stopAll(); } finally { platform.mockRestore(); }
+    }
+  });
+
+  it('pins both synchronous start reconciliation guards independently', () => {
+    const proc = { pid: 61, status: 'online' as const, processStart: 'lstart-utc-v1:before' };
+    const runtime = {
+      readIdentity: () => 'lstart-utc-v1:after',
+      readCommandLine: () => undefined,
+      readPidNamespace: () => undefined,
+      pidExists: () => true,
+    };
+    expect(shouldRetainFleetProcAtStart(proc, {
+      namedSpec: false, matchingSpec: false, ownedOrRetiring: true,
+    }, runtime)).toBe(false);
+    expect(shouldMarkFleetProcStoppedAtStart(proc, runtime)).toBe(true);
+
+    const sameGeneration = { ...runtime, readIdentity: () => proc.processStart };
+    expect(shouldRetainFleetProcAtStart(proc, {
+      namedSpec: false, matchingSpec: false, ownedOrRetiring: true,
+    }, sameGeneration)).toBe(true);
+    expect(shouldMarkFleetProcStoppedAtStart(proc, sameGeneration)).toBe(false);
+  });
+
+  it('pins the removed stale-process retirement guard independently', () => {
+    const proc = { pid: 61, processStart: 'lstart-utc-v1:before' };
+    const recycled = {
+      readIdentity: () => 'lstart-utc-v1:after',
+      readCommandLine: () => undefined,
+      readPidNamespace: () => undefined,
+      pidExists: () => true,
+    };
+    expect(shouldBlockRemovedStaleProcess(proc, { status: 'stale' }, true, recycled)).toBe(false);
+    const sameGeneration = { ...recycled, readIdentity: () => proc.processStart };
+    expect(shouldBlockRemovedStaleProcess(proc, { status: 'stale' }, true, sameGeneration)).toBe(true);
+  });
+
+  it('does not treat a mixed legacy/current identity reading as PID reuse', () => {
+    const platform = vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
+    try {
+      const proc = { pid: 61, status: 'online' as const, processStart: 'lstart-utc-v1:before' };
+      const runtime = {
+        readIdentity: () => 'Fri Nov 27 12:00:00 2026',
+        readCommandLine: () => undefined,
+        readPidNamespace: () => undefined,
+        pidExists: () => true,
+      };
+      expect(shouldRetainFleetProcAtStart(proc, {
+        namedSpec: false, matchingSpec: false, ownedOrRetiring: true,
+      }, runtime)).toBe(true);
+      expect(shouldMarkFleetProcStoppedAtStart(proc, runtime)).toBe(false);
+    } finally { platform.mockRestore(); }
+  });
+
+  it('pins the legacy recorded-identity guard independently of the current format', () => {
+    const platform = vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
+    try {
+      const proc = { pid: 61, status: 'online' as const, processStart: 'Fri Nov 27 20:00:00 2026' };
+      const runtime = {
+        readIdentity: () => 'lstart-utc-v1:Fri Nov 27 12:00:00 2026',
+        readCommandLine: () => undefined,
+        readPidNamespace: () => undefined,
+        pidExists: () => true,
+      };
+      expect(shouldRetainFleetProcAtStart(proc, {
+        namedSpec: false, matchingSpec: false, ownedOrRetiring: true,
+      }, runtime)).toBe(true);
+      expect(shouldMarkFleetProcStoppedAtStart(proc, runtime)).toBe(false);
+    } finally { platform.mockRestore(); }
+  });
+
+  it('starts over a recycled row left by a failed retirement completion write', async () => {
+    const root = tmp(); const statePath = join(root, 'fleet.json');
+    const unrelated = await spawnReadyOrphan(['-e', `console.log('daemon pid=' + process.pid); setInterval(() => {}, 1000);`]);
+    const sup = new FleetSupervisor({ statePath, distDir: '', daemonEnv: {}, cwd: root, killTimeoutMs: 20, log: () => {} });
+    try {
+      sup.start([]);
+      // Model the durable half-write directly: retirement admission is durable,
+      // but its terminal write failed, leaving the old live PID for spawnBot.
+      mutateFleetState(statePath, cur => {
+        cur.procs.push({ name: 'botmux-plugin-half-write', appId: '', pid: unrelated.pid!, generation: 1,
+          status: 'launching', restarts: 0, lastExitCode: null, startedAt: 'T',
+          processStart: differentStableIdentity(unrelated.pid!) });
+        return cur;
+      });
+      await sup.upsertExternal({
+        name: 'botmux-plugin-half-write', appId: '', botIndex: -1,
+        external: { command: process.execPath, args: ['-e', 'setInterval(() => {}, 1000);'] },
+      });
+      expect(readFleetState(statePath)!.procs).toMatchObject([
+        { name: 'botmux-plugin-half-write', status: 'online' },
+      ]);
+      expect(readFleetState(statePath)!.procs[0].pid).not.toBe(unrelated.pid);
+      expect(pidAlive(unrelated.pid!)).toBe(true);
+    } finally { await sup.stopAll(); }
+  });
+
+  it('does not retain a recycled unowned row across stopAll', async () => {
+    const root = tmp(); const statePath = join(root, 'fleet.json');
+    const unrelated = await spawnReadyOrphan(['-e', `console.log('daemon pid=' + process.pid); setInterval(() => {}, 1000);`]);
+    const sup = new FleetSupervisor({ statePath, distDir: '', daemonEnv: {}, cwd: root, killTimeoutMs: 20, log: () => {} });
+    const signals = vi.spyOn(process, 'kill');
+    try {
+      sup.start([]);
+      mutateFleetState(statePath, cur => {
+        cur.procs.push({ name: 'botmux-plugin-shutdown', appId: '', pid: unrelated.pid!, generation: 1,
+          status: 'online', restarts: 0, lastExitCode: null, startedAt: 'T',
+          processStart: differentStableIdentity(unrelated.pid!) });
+        return cur;
+      });
+      await sup.stopAll();
+      expect(readFleetState(statePath)!.procs).toMatchObject([
+        { name: 'botmux-plugin-shutdown', status: 'stopped', pid: 0 },
+      ]);
+      expect(pidAlive(unrelated.pid!)).toBe(true);
+      expect(signals.mock.calls.filter(([pid, signal]) => pid === unrelated.pid && signal !== 0)).toEqual([]);
+    } finally { signals.mockRestore(); await sup.stopAll(); }
+  });
+
+  it('reclaims every live alias after a hard supervisor death and rename', async () => {
+    const root = tmp(); const statePath = join(root, 'fleet.json');
+    const distDir = fakeDist(root, STAY);
+    const orphans = await Promise.all([
+      spawnReadyOrphan([join(distDir, 'index-daemon.js')]),
+      spawnReadyOrphan([join(distDir, 'index-daemon.js')]),
+    ]);
+    mutateFleetState(statePath, () => ({
+      supervisorPid: 999_999, supervisorStartedAt: 'prior',
+      procs: orphans.map((child, index) => ({
+        name: `botmux-old-${index}`, appId: 'cli_a', pid: child.pid!, generation: 1,
+        status: 'online', restarts: 0, lastExitCode: null, startedAt: 'T',
+      })),
+    }));
+    const sup = new FleetSupervisor({ statePath, distDir, daemonEnv: {}, cwd: root, log: () => {} });
+    try {
+      sup.start([{ ...bots[0], name: 'botmux-renamed' }]);
+      expect(await waitFor(() => orphans.every(p => !pidAlive(p.pid!)))).toBe(true);
+      expect(await waitFor(() => readFleetState(statePath)!.procs.some(p => p.status === 'online' && pidAlive(p.pid)))).toBe(true);
+      expect(readFleetState(statePath)!.procs.filter(p => p.status === 'online')).toHaveLength(1);
+      await sup.drainCommands([{ id: 'stop', op: 'stop-bot', name: 'botmux-renamed', appId: 'cli_a', botIndex: 0, at: 'T' }]);
+      expect(readFleetState(statePath)!.procs.every(p => p.status === 'stopped')).toBe(true);
+      expect(orphans.every(p => !pidAlive(p.pid!))).toBe(true);
+    } finally { await sup.stopAll(); }
+  });
+
+  it('retains an unverifiable duplicate and blocks all starts for its App ID', async () => {
+    const root = tmp(); const statePath = join(root, 'fleet.json');
+    const distDir = fakeDist(root, STAY);
+    const first = await spawnReadyOrphan([join(distDir, 'index-daemon.js')]);
+    const unknown = await spawnReadyOrphan([join(distDir, 'index-daemon.js')]);
+    mutateFleetState(statePath, () => ({
+      supervisorPid: 999_999, supervisorStartedAt: 'prior',
+      procs: [first, unknown].map((child, index) => ({
+        name: `botmux-old-${index}`, appId: 'cli_a', pid: child.pid!, generation: 1,
+        status: 'online', restarts: 0, lastExitCode: null, startedAt: 'T',
+      })),
+    }));
+    const sup = new FleetSupervisor({
+      statePath, distDir, daemonEnv: {}, cwd: root, log: () => {},
+      processIdentityRuntime: {
+        ...fleetProcessIdentityRuntime,
+        readIdentity: pid => pid === unknown.pid ? undefined : fleetProcessIdentityRuntime.readIdentity(pid),
+      },
+    });
+    try {
+      sup.start([{ ...bots[0], name: 'botmux-renamed' }, bots[1]]);
+      expect(await waitFor(() => !pidAlive(first.pid!))).toBe(true);
+      sup.startOneBot({ ...bots[0], name: 'botmux-another-name' });
+      expect(readFleetState(statePath)!.procs.filter(p => p.appId === 'cli_a' && p.pid > 1))
+        .toMatchObject([{ name: 'botmux-old-1', pid: unknown.pid, status: 'launching' }]);
+      expect(readFleetState(statePath)!.procs.find(p => p.appId === 'cli_b')?.status).toBe('online');
+      await sup.drainCommands([
+        { id: 'stop-a', op: 'stop-bot', name: 'botmux-renamed', appId: 'cli_a', botIndex: 0, at: 'T' },
+        { id: 'stop-b', op: 'stop-bot', name: bots[1].name, appId: 'cli_b', botIndex: 1, at: 'T' },
+      ]);
+      expect(pidAlive(unknown.pid!)).toBe(true);
+      expect(readFleetState(statePath)!.procs.find(p => p.appId === 'cli_b')).toMatchObject({ status: 'stopped', pid: 0 });
+    } finally { await sup.stopAll(); }
+    expect(readFleetState(statePath)!.procs.find(p => p.pid === unknown.pid)?.status).toBe('launching');
+  });
+
+  it('replaces the persisted App ID when a stopped process name is reused by a new bot', async () => {
+    const root = tmp(); const statePath = join(root, 'fleet.json');
+    const sup = new FleetSupervisor({ statePath, distDir: fakeDist(root, STAY), daemonEnv: {}, cwd: root, log: () => {} });
+    try {
+      sup.start([bots[0]]);
+      await sup.stopOneBot(bots[0].name);
+      sup.startOneBot({ ...bots[0], appId: 'cli_replacement' });
+      expect(readFleetState(statePath)!.procs[0].appId).toBe('cli_replacement');
+      sup.startOneBot({ name: 'botmux-renamed', appId: 'cli_replacement', botIndex: 0 });
+      expect(readFleetState(statePath)!.procs.filter(p => p.status === 'online')).toHaveLength(1);
+    } finally { await sup.stopAll(); }
+  });
+
+  it('addresses a renamed bot by App ID even when its requested name belongs to a peer', async () => {
+    const root = tmp();
+    const statePath = join(root, 'fleet.json');
+    const sup = new FleetSupervisor({ statePath, distDir: fakeDist(root, STAY), daemonEnv: {}, cwd: root, log: () => {} });
+    try {
+      sup.start(bots);
+      const peerPid = readFleetState(statePath)!.procs.find(p => p.appId === bots[1].appId)!.pid;
+      await sup.drainCommands([{ id: 'stop', op: 'stop-bot', name: bots[1].name, appId: bots[0].appId, botIndex: 0, at: 'T' }]);
+      expect(readFleetState(statePath)!.procs.find(p => p.appId === bots[0].appId)!.status).toBe('stopped');
+      expect(pidAlive(peerPid)).toBe(true);
+      sup.startOneBot({ name: bots[1].name, appId: 'cli_copy', botIndex: 2 });
+      expect(readFleetState(statePath)!.procs.filter(p => p.status === 'online')).toHaveLength(1);
+      expect(pidAlive(peerPid)).toBe(true);
+    } finally { await sup.stopAll(); }
+  });
+
+  it.each([false, true])('deduplicates maintenance-deferred aliases and honors stop=%s before admission', async (stop) => {
+    const root = tmp();
+    const statePath = join(root, 'fleet.json');
+    const data = join(root, 'data'); mkdirSync(data);
+    const marker = join(data, 'feedback-maintenance.json');
+    writeFileSync(marker, JSON.stringify({ migrationId: 'test', state: 'frozen', generation: 1, participants: [], blockers: [] }));
+    const sup = new FleetSupervisor({ statePath, distDir: fakeDist(root, STAY), daemonEnv: { SESSION_DATA_DIR: data }, cwd: root, log: () => {} });
+    sup.start([]);
+    vi.useFakeTimers();
+    try {
+      sup.startOneBot(bots[0]);
+      sup.startOneBot({ ...bots[0], name: 'botmux-renamed' });
+      sup.start([{ ...bots[0], name: 'botmux-reconciled' }]);
+      expect(vi.getTimerCount()).toBe(1);
+      expect(readFleetState(statePath)!.procs).toMatchObject([{ appId: bots[0].appId, status: 'launching', pid: 0 }]);
+      if (stop) await sup.drainCommands([{ id: 'stop', op: 'stop-bot', name: 'botmux-renamed', appId: bots[0].appId, botIndex: 0, at: 'T' }]);
+      unlinkSync(marker);
+      vi.advanceTimersByTime(1000);
+      expect(readFleetState(statePath)!.procs.filter(p => p.status === 'online')).toHaveLength(stop ? 0 : 1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); await sup.stopAll(); }
+  });
+
+  it('keeps one daemon across a rename, while a copy with a new App ID starts independently', async () => {
+    const root = tmp();
+    const statePath = join(root, 'fleet.json');
+    const sup = new FleetSupervisor({ statePath, distDir: fakeDist(root, STAY), daemonEnv: {}, cwd: root, log: () => {} });
+    try {
+      sup.start([bots[0]]);
+      const pid = readFleetState(statePath)!.procs[0].pid;
+      await sup.drainCommands([{ id: 'rename', op: 'start-bot', name: 'botmux-renamed', appId: bots[0].appId, botIndex: 0, at: 'T' }]);
+      const rows = readFleetState(statePath)!.procs.filter(p => p.status === 'online');
+      expect(rows).toHaveLength(1);
+      expect(rows[0].pid).toBe(pid);
+      sup.startOneBot({ name: 'botmux-copy', appId: 'cli_copy', botIndex: 2 });
+      expect(readFleetState(statePath)!.procs.filter(p => p.status === 'online')).toHaveLength(2);
+      await sup.drainCommands([{ id: 'stop-renamed', op: 'stop-bot', name: 'botmux-renamed', appId: bots[0].appId, botIndex: 0, at: 'T' }]);
+      expect(pidAlive(pid)).toBe(false);
+      expect(readFleetState(statePath)!.procs.filter(p => p.status === 'online').map(p => p.appId)).toEqual(['cli_copy']);
+    } finally { await sup.stopAll(); }
+  });
+
+  it('reconciles changed names and duplicate App IDs without losing the original child', async () => {
+    const root = tmp();
+    const statePath = join(root, 'fleet.json');
+    const sup = new FleetSupervisor({ statePath, distDir: fakeDist(root, STAY), daemonEnv: {}, cwd: root, log: () => {} });
+    try {
+      sup.start([bots[0]]);
+      const pid = readFleetState(statePath)!.procs[0].pid;
+      sup.start([{ ...bots[0], name: 'botmux-renamed' }, { ...bots[0], name: 'botmux-alias' }]);
+      expect(readFleetState(statePath)!.procs.filter(p => p.status === 'online')).toMatchObject([{ pid, appId: bots[0].appId }]);
+      expect(readFleetState(statePath)!.procs).toHaveLength(1);
+    } finally { await sup.stopAll(); }
+  });
+
+  it('renamed start during crash backoff cancels the previous restart timer', async () => {
+    const root = tmp();
+    const statePath = join(root, 'fleet.json');
+    const sup = new FleetSupervisor({ statePath, distDir: fakeDist(root, STAY), daemonEnv: {}, cwd: root,
+      policy: { maxRestarts: 10, restartDelayMs: 60_000 }, log: () => {} });
+    try {
+      sup.start([bots[0]]);
+      const oldPid = readFleetState(statePath)!.procs[0].pid;
+      process.kill(oldPid, 'SIGKILL');
+      expect(await waitFor(() => readFleetState(statePath)?.procs[0]?.status === 'launching')).toBe(true);
+      sup.startOneBot({ ...bots[0], name: 'botmux-renamed' });
+      const rows = readFleetState(statePath)!.procs;
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ appId: bots[0].appId, status: 'online' });
+      expect(rows[0].pid).not.toBe(oldPid);
+      await sup.drainCommands([{ id: 'stop', op: 'stop-bot', name: 'botmux-renamed', appId: bots[0].appId, botIndex: 0, at: 'T' }]);
+      expect(readFleetState(statePath)!.procs.every(p => p.status === 'stopped')).toBe(true);
+    } finally { await sup.stopAll(); }
+  });
+
   it('does not forget a live external member when signalling fails', async () => {
     const root = tmp();
     const statePath = join(root, 'fleet.json');
@@ -269,39 +806,110 @@ setInterval(() => {}, 1000);
     expect(after.restarts).toBe(0);
   });
 
-  it('parks a proc errored after exceeding max_restarts', async () => {
+  it('recovers after an outage outlasts the fast-restart budget', async () => {
     const root = tmp();
     const statePath = join(root, 'fleet.json');
-    const CRASH = `process.exit(1);`;
+    const available = join(root, 'dependency-available');
+    const launches = join(root, 'launches');
+    const DEPENDENCY = `
+require('fs').appendFileSync(${JSON.stringify(launches)}, 'x');
+if (!require('fs').existsSync(${JSON.stringify(available)})) process.exit(1);
+${STAY}`;
     const sup = new FleetSupervisor({
-      statePath, distDir: fakeDist(root, CRASH), daemonEnv: {}, cwd: root,
-      policy: { maxRestarts: 3, restartDelayMs: 20 }, log: () => {},
+      statePath, distDir: fakeDist(root, DEPENDENCY), daemonEnv: {}, cwd: root,
+      policy: { maxRestarts: 3, restartDelayMs: 20, restartCooldownMs: 300, resetAfterMs: 60_000 }, log: () => {},
     });
-    sup.start([bots[0]]);
-    const parked = await waitFor(() => readFleetState(statePath)?.procs[0]?.status === 'errored', 8000);
-    expect(parked).toBe(true);
-    // exactly maxRestarts crash-restarts happened before parking
-    expect(readFleetState(statePath)!.procs[0].restarts).toBe(3);
+    try {
+      sup.start([bots[0]]);
+      expect(await waitFor(() => {
+        const p = readFleetState(statePath)?.procs[0];
+        return existsSync(launches) && readFileSync(launches, 'utf-8').length >= 6
+          && p?.status === 'launching';
+      })).toBe(true);
+      const count = readFileSync(launches, 'utf-8').length;
+      expect(readFleetState(statePath)!.procs[0].restarts).toBe(3);
+      await delay(100); // no rapid respawn once the budget is exhausted
+      expect(readFileSync(launches, 'utf-8').length).toBe(count);
 
-    await sup.stopAll();
+      writeFileSync(available, 'available');
+      expect(await waitFor(() => readFileSync(launches, 'utf-8').length > count
+        && readFleetState(statePath)?.procs[0]?.status === 'online')).toBe(true);
+      const pid = readFleetState(statePath)!.procs[0].pid;
+      await delay(400); // recovered child stays online across another cooldown
+      expect(readFleetState(statePath)!.procs[0]).toMatchObject({ pid, status: 'online' });
+      expect(pidAlive(pid)).toBe(true);
+    } finally {
+      await sup.stopAll();
+    }
   });
 
-  it('a fresh operator start resets a parked/crashed proc restart budget (crash respawn preserves it)', async () => {
+  it.each(['stopOneBot', 'stopAll'] as const)('%s cancels an exhausted-budget cooldown', async (stop) => {
     const root = tmp();
     const statePath = join(root, 'fleet.json');
-    // First: a crash-looper that parks at restarts=3.
+    const launches = join(root, 'launches');
+    const sup = new FleetSupervisor({
+      statePath, distDir: fakeDist(root, `require('fs').appendFileSync(${JSON.stringify(launches)}, 'x'); process.exit(1);`),
+      daemonEnv: {}, cwd: root,
+      policy: { maxRestarts: 0, restartDelayMs: 20, restartCooldownMs: 300 }, log: () => {},
+    });
+    try {
+      sup.start([bots[0]]);
+      expect(await waitFor(() => readFleetState(statePath)?.procs[0]?.status === 'launching')).toBe(true);
+      if (stop === 'stopOneBot') await sup.stopOneBot(bots[0].name);
+      else await sup.stopAll();
+      const count = readFileSync(launches, 'utf-8').length;
+      await delay(450);
+      expect(readFileSync(launches, 'utf-8').length).toBe(count);
+      expect(readFleetState(statePath)!.procs[0]).toMatchObject({ status: 'stopped', pid: 0 });
+    } finally {
+      await sup.stopAll();
+    }
+  });
+
+  it('a stable run resets the fast-restart budget on the next crash', async () => {
+    const root = tmp();
+    const statePath = join(root, 'fleet.json');
+    const sup = new FleetSupervisor({
+      statePath, distDir: fakeDist(root, STAY), daemonEnv: {}, cwd: root,
+      policy: { maxRestarts: 1, restartDelayMs: 20, restartCooldownMs: 1500, resetAfterMs: 200 }, log: () => {},
+    });
+    try {
+      sup.start([bots[0]]);
+      const first = readFleetState(statePath)!.procs[0].pid;
+      process.kill(first, 'SIGKILL');
+      expect(await waitFor(() => {
+        const p = readFleetState(statePath)?.procs[0];
+        return p?.status === 'online' && p.pid !== first && p.restarts === 1;
+      })).toBe(true);
+      const second = readFleetState(statePath)!.procs[0].pid;
+      await delay(250);
+      process.kill(second, 'SIGKILL');
+      expect(await waitFor(() => {
+        const p = readFleetState(statePath)?.procs[0];
+        return p?.status === 'online' && p.pid !== second && p.restarts === 1;
+      }, 1000)).toBe(true); // stable uptime restores the fast delay, not 1500ms
+    } finally {
+      await sup.stopAll();
+    }
+  });
+
+  it('a fresh operator start resets a crashed proc restart budget (crash respawn preserves it)', async () => {
+    const root = tmp();
+    const statePath = join(root, 'fleet.json');
+    // First: a crash-looper that reaches the cooldown at restarts=3.
     const crashSup = new FleetSupervisor({
       statePath, distDir: fakeDist(root, `process.exit(1);`), daemonEnv: {}, cwd: root,
       policy: { maxRestarts: 3, restartDelayMs: 20 }, log: () => {},
     });
     crashSup.start([bots[0]]);
-    await waitFor(() => readFleetState(statePath)?.procs[0]?.status === 'errored', 8000);
+    await waitFor(() => readFleetState(statePath)?.procs[0]?.status === 'launching'
+      && readFleetState(statePath)?.procs[0]?.restarts === 3, 8000);
     expect(readFleetState(statePath)!.procs[0].restarts).toBe(3);
     await crashSup.stopAll();
 
     // Now a FRESH operator start (new supervisor, healthy daemon) must give the
-    // proc a clean restart budget — not inherit the stale 3 that would park it one
-    // crash sooner. Swap the fake daemon to STAY (stays online).
+    // proc a clean restart budget, rather than inheriting a cooldown.
+    // Swap the fake daemon to STAY (stays online).
     writeFileSync(join(root, 'dist', 'index-daemon.js'), STAY);
     const freshSup = new FleetSupervisor({
       statePath, distDir: join(root, 'dist'), daemonEnv: {}, cwd: root,
@@ -546,12 +1154,12 @@ setInterval(() => {}, 1000);
     mutateFleetState(statePath, () => ({
       supervisorPid: owner.pid!,
       supervisorStartedAt: 'T-owner',
-      supervisorProcessStart: readDurableProcessIdentity(owner.pid!),
+      supervisorProcessStart: readFleetDurableProcessIdentity(owner.pid!),
       supervisorPidNamespace: fleetProcessIdentityRuntime.readPidNamespace(owner.pid!),
       supervisorCommand: fleetProcessIdentityRuntime.readCommandLine(owner.pid!),
       procs: [{
         name: 'botmux-0', appId: 'cli_a', pid: ownersDaemon.pid!, generation: 1, status: 'online',
-        processStart: readDurableProcessIdentity(ownersDaemon.pid!),
+        processStart: readFleetDurableProcessIdentity(ownersDaemon.pid!),
         restarts: 0, lastExitCode: null, startedAt: 'T',
       }],
     }));
@@ -617,7 +1225,7 @@ setInterval(() => {}, 1000);
       procs: [{
         name: 'botmux-0', appId: 'cli_a', pid: orphan.pid!, generation: 1, status: 'online',
         restarts: 0, lastExitCode: null, startedAt: 'T',
-        processStart: readDurableProcessIdentity(orphan.pid!),
+        processStart: readFleetDurableProcessIdentity(orphan.pid!),
       }],
     }));
 
@@ -648,7 +1256,7 @@ setInterval(() => {}, 1000);
       procs: [{
         name: 'botmux-0', appId: 'cli_a', pid: orphan.pid!, generation: 1, status: 'online',
         restarts: 0, lastExitCode: null, startedAt: 'T',
-        processStart: readDurableProcessIdentity(orphan.pid!),
+        processStart: readFleetDurableProcessIdentity(orphan.pid!),
       }],
     }));
 
@@ -695,7 +1303,7 @@ setInterval(() => {}, 1000);
     });
     expect(secondStarted).toBe(true);
     expect(readFleetState(statePath)?.procs.find(p => p.name === 'botmux-0')).toMatchObject({
-      pid: orphan.pid, status: 'online',
+      pid: orphan.pid, status: 'launching',
     });
     expect(pidAlive(orphan.pid!)).toBe(true);
     expect(logs.some(message => message.includes('leaving this member untouched'))).toBe(true);

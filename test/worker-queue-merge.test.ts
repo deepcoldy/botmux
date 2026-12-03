@@ -1,6 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import {
   handoffQueuedDurableInputsOnBackendExit,
+  inputForcesSerialTurn,
   mergeQueuedCliInput,
   pendingInputMayFlush,
   pendingInputAllowsTypeAhead,
@@ -9,6 +12,8 @@ import {
   shouldDeferInitialPromptForArgLimit,
   shouldStopPendingBatch,
   terminalReleasesDurableTurn,
+  automaticScheduledInputTask,
+  coalesceAutomaticScheduledInputs,
 } from '../src/utils/pending-input-queue.js';
 
 const imOrigin = {
@@ -35,7 +40,10 @@ describe('mergeQueuedCliInput', () => {
 
     expect(mergeQueuedCliInput(pending, { content: 'second', turnId: 't2', trustedCaller })).toBe(true);
 
-    expect(pending).toEqual([{ content: 'first\n\nsecond', turnId: 't2', trustedCaller }]);
+    expect(pending).toEqual([{
+      content: 'first\n\nsecond', turnId: 't2', trustedCaller,
+      structuredSourceTurnIds: ['t1', 't2'],
+    }]);
   });
 
   it('never merges queue items across trusted caller boundaries', () => {
@@ -48,6 +56,49 @@ describe('mergeQueuedCliInput', () => {
       trustedCaller: { requestUserUnionId: 'on_b', requestLarkAppId: 'app', senderType: 'user' as const },
     })).toBe(false);
     expect(pending).toHaveLength(1);
+  });
+
+  it('never merges different source tasks from the same reply bot', () => {
+    const caller = (openId: string, sourceTurnId: string) => ({
+      requestUserOpenId: 'ou_reply_bot', requestUserUnionId: 'on_reply_bot',
+      requestLarkAppId: 'app', senderType: 'bot' as const,
+      taskContinuation: {
+        appId: 'app', openId, sourceSessionId: 'source-session', sourceTurnId,
+      },
+    });
+    const pending = [{
+      content: 'task A result', turnId: 'om_reply_a',
+      trustedCaller: caller('ou_human_a', 'om_source_a'),
+    }];
+
+    expect(mergeQueuedCliInput(pending, {
+      content: 'task B result', turnId: 'om_reply_b',
+      trustedCaller: caller('ou_human_b', 'om_source_b'),
+    })).toBe(false);
+    expect(pending).toEqual([{
+      content: 'task A result', turnId: 'om_reply_a',
+      trustedCaller: caller('ou_human_a', 'om_source_a'),
+    }]);
+  });
+
+  it('retains ordinary merge behavior for the exact same continuation principal', () => {
+    const trustedCaller = {
+      requestUserOpenId: 'ou_reply_bot', requestUserUnionId: 'on_reply_bot',
+      requestLarkAppId: 'app', senderType: 'bot' as const,
+      taskContinuation: {
+        appId: 'app', openId: 'ou_human', sourceSessionId: 'source-session',
+        sourceTurnId: 'om_source',
+      },
+    };
+    const pending = [{ content: 'first', turnId: 'om_reply_a', trustedCaller }];
+
+    expect(mergeQueuedCliInput(pending, {
+      content: 'second', turnId: 'om_reply_b',
+      trustedCaller: { ...trustedCaller, taskContinuation: { ...trustedCaller.taskContinuation } },
+    })).toBe(true);
+    expect(pending[0]).toMatchObject({
+      content: 'first\n\nsecond', turnId: 'om_reply_b', trustedCaller,
+    });
   });
 
   it('never merges across a durable envelope boundary in either direction', () => {
@@ -114,6 +165,129 @@ describe('mergeQueuedCliInput', () => {
       turnId: 'im-2',
       vcMeetingImTurnOrigin: { ...imOrigin, larkMessageId: 'im-2' },
     })).toBe(true);
+  });
+});
+
+describe('inputForcesSerialTurn', () => {
+  const continuationCaller = {
+    requestUserOpenId: 'ou_reply_bot', requestLarkAppId: 'app', senderType: 'bot' as const,
+    taskContinuation: {
+      appId: 'app', openId: 'ou_human', sourceSessionId: 'source-session', sourceTurnId: 'om_source',
+    },
+  };
+
+  it('keeps an explicitly serial input serial', () => {
+    expect(inputForcesSerialTurn({ queueAfterActiveTurn: true })).toBe(true);
+  });
+
+  it('forces a serial boundary from the continuation principal even without the flag', () => {
+    expect(inputForcesSerialTurn({ trustedCaller: continuationCaller })).toBe(true);
+    expect(inputForcesSerialTurn({
+      queueAfterActiveTurn: true,
+      trustedCaller: continuationCaller,
+    })).toBe(true);
+  });
+
+  it('leaves ordinary inputs on the normal type-ahead path', () => {
+    expect(inputForcesSerialTurn({})).toBe(false);
+    expect(inputForcesSerialTurn({
+      trustedCaller: { requestUserOpenId: 'ou_human', requestLarkAppId: 'app', senderType: 'user' as const },
+    })).toBe(false);
+    expect(inputForcesSerialTurn({
+      trustedCaller: { requestUserOpenId: 'ou_reply_bot', requestLarkAppId: 'app', senderType: 'bot' as const },
+    })).toBe(false);
+  });
+
+  it('serializes callerless input while a continuation owns the active turn', () => {
+    expect(inputForcesSerialTurn({}, continuationCaller)).toBe(true);
+    expect(inputForcesSerialTurn({
+      trustedCaller: { requestUserOpenId: 'ou_other', requestLarkAppId: 'app', senderType: 'user' as const },
+    }, continuationCaller)).toBe(true);
+    expect(inputForcesSerialTurn({}, {
+      requestUserOpenId: 'ou_human', requestLarkAppId: 'app', senderType: 'user' as const,
+    })).toBe(false);
+  });
+});
+
+describe('sendToPty serial admission', () => {
+  it('tags callerless input as serial at the real non-adopt write boundary', () => {
+    const activeTurnAuthority = new ActiveTurnAuthority();
+    const activeCaller = {
+      requestUserOpenId: 'ou_reply_bot', requestLarkAppId: 'app', senderType: 'bot' as const,
+      taskContinuation: {
+        appId: 'app', openId: 'ou_human_a', sourceSessionId: 'source', sourceTurnId: 'om_source_a',
+      },
+    };
+    expect(activeTurnAuthority.reserve({ turnId: 'om_active_a', caller: activeCaller })).toBe(true);
+    expect(activeTurnAuthority.markStarted({ turnId: 'om_active_a', caller: activeCaller })).toBe(true);
+    const pendingMessages: any[] = [];
+    const sendToPty = loadWorkerFunction<(content: string, turnId?: string, opts?: any) => boolean>('sendToPty', {
+      rememberTurnLinkRefMode: () => {},
+      inputForcesSerialTurn,
+      activeTurnAuthority,
+      traexAutoModelRuntimeEligible: () => false,
+      traexAutoModelController: undefined,
+      deferTurnInputCommitUntilSubmission: () => false,
+      pendingMessages,
+      // Stop immediately after the item is materialized; the queue envelope is
+      // the behavior under test, not a real backend write.
+      initPromptMaterialized: false,
+      log: () => {},
+    });
+
+    expect(sendToPty('unverified follow-up', 'om_followup_b')).toBe(true);
+    expect(pendingMessages).toHaveLength(1);
+    expect(pendingMessages[0]).toMatchObject({
+      turnId: 'om_followup_b', queueAfterActiveTurn: true,
+    });
+  });
+});
+
+describe('daemon-message serial admission', () => {
+  it('normalizes a promoted continuation before the IPC authority precheck', async () => {
+    const activeTurnAuthority = new ActiveTurnAuthority();
+    const activeCaller = {
+      requestUserOpenId: 'ou_other', requestLarkAppId: 'app', senderType: 'user' as const,
+    };
+    expect(activeTurnAuthority.reserve({ turnId: 'om_running', caller: activeCaller })).toBe(true);
+    expect(activeTurnAuthority.markStarted({ turnId: 'om_running', caller: activeCaller })).toBe(true);
+    const sendToPty = vi.fn(() => true);
+    const sent: any[] = [];
+    const scope: Record<string, any> = {
+      activeTurnAuthority,
+      inputForcesSerialTurn,
+      crossPrincipalIsolationOn: () => true,
+      lastInitConfig: { adoptMode: false, cliId: 'claude-code' },
+      restoredDeploymentTurnId: undefined,
+      backend: {}, crashDiagnosticStopped: false,
+      discardDeploymentContinuation: vi.fn(), applyWorkerLaunchModel: vi.fn(),
+      applyRespawnConfigPatch: vi.fn(), respawnConfigPatchFromMessage: vi.fn(() => ({})),
+      finalHandoffAdmissionEnabled: false,
+      isOrdinaryImTurnId: () => false,
+      tmuxScrolledHalfPages: 0,
+      sendToPty,
+      deferTurnInputCommitUntilSubmission: () => false,
+      acknowledgeTurnInputCommitted: vi.fn(),
+      send: (msg: any) => sent.push(msg),
+      log: vi.fn(),
+    };
+    scope.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', scope);
+    scope.activeTurnBlocks = loadWorkerFunction('activeTurnBlocks', scope);
+    const receive = loadWorkerFunction<(raw: unknown) => Promise<void>>('handleContractDaemonMessage', scope);
+
+    await receive({
+      type: 'message', content: 'promoted tail', turnId: 'om_promoted',
+      trustedCaller: {
+        requestUserOpenId: 'ou_receipt_bot', requestLarkAppId: 'app', senderType: 'bot',
+        taskContinuation: {
+          appId: 'app', openId: 'ou_source_human', sourceSessionId: 'source', sourceTurnId: 'om_source',
+        },
+      },
+    });
+
+    expect(sent.filter(msg => msg.type === 'turn_input_rejected')).toEqual([]);
+    expect(sendToPty).toHaveBeenCalledOnce();
+    expect(sendToPty.mock.calls[0]?.[2]).toMatchObject({ queueAfterActiveTurn: true });
   });
 });
 
@@ -253,6 +427,11 @@ describe('durable turn queue boundary', () => {
       { content: 'ordinary turn 2' },
       true,
     )).toBe(false);
+    expect(shouldStopPendingBatch(
+      { content: 'ordinary turn 1' },
+      { content: 'scheduled follow-up', queueAfterActiveTurn: true },
+      true,
+    )).toBe(true);
     expect(shouldStopPendingBatch({ content: 'user 1' }, { content: 'user 2' })).toBe(false);
   });
 
@@ -389,4 +568,66 @@ it('keeps collaborative messages separate even from the same sender', () => {
     expect(tail.content).toBe('first');
     expect(tail.turnId).toBe('a');
   }
+});
+
+describe('automatic schedule enqueue coalescing', () => {
+  const caller = { requestUserOpenId: 'ou_owner', requestLarkAppId: 'app', senderType: 'user' as const, source: 'schedule_creator' as const };
+  const item = (n: number, trigger: 'scheduler' | 'dashboard' = 'scheduler', taskId = 'a1b2c3d4') => {
+    const turnId = `schedule:${taskId}:${n.toString(16).padStart(8, '0')}-1234-1234-1234-123456789abc`;
+    return { turnId, content: `complete envelope ${n}`, queueAfterActiveTurn: true as const,
+      trustedCaller: { ...caller, taskId }, replyTurnId: `reply-${n}`,
+      scheduledRun: { taskId, runId: `run-${n}`, turnId, trigger } };
+  };
+  const sender = (scope: Record<string, any>) => loadWorkerFunction<any>('sendToPty', {
+    rememberTurnLinkRefMode: () => {}, inputForcesSerialTurn, activeTurnAuthority: new ActiveTurnAuthority(),
+    traexAutoModelRuntimeEligible: () => false, log: () => {}, ...scope,
+  });
+
+  it.each(['materializing', 'restarting', 'busy'])('keeps only the newest whole envelope while %s', stage => {
+    const pendingMessages: any[] = [];
+    const rejected: any[] = [];
+    const scope = { pendingMessages, send: (msg: any) => rejected.push(msg),
+      initPromptMaterialized: stage !== 'materializing', cliRestartInProgress: stage === 'restarting',
+      backend: {}, cliAdapter: { mergeQueuedInput: true },
+      freshnessInputQueue: { enqueueNormal: (next: any) => pendingMessages.push(next) },
+      runtimePtyInputPolicy: () => ({ supportsTypeAhead: false }), pendingInputAllowsTypeAhead,
+      activeTurnBlocks: () => false, directRpcTurnBlocksTypeAhead: () => false, programStatusBlockedHoldsTypeAhead: () => false,
+      shouldWriteNow: () => false, shouldHoldCodexRunnerInput: () => false, cliName: () => 'codex',
+      scheduleBusyPatternIdleProbe: () => {}, sessionRenameInFlight: () => false,
+      flushPending: () => {}, hasStructuredLifecycleBlock: () => false,
+      mergeQueuedCliInput, preemptActiveTurnForNewMessage: () => false,
+    };
+    const sendToPty = sender(scope);
+    const old = item(1); const latest = item(2);
+    sendToPty(old.content, old.turnId, old);
+    sendToPty(latest.content, latest.turnId, latest);
+    expect(pendingMessages).toHaveLength(1);
+    expect(pendingMessages[0]).toMatchObject(latest);
+    expect(pendingMessages[0].content).toBe(latest.content);
+    expect(rejected).toEqual([expect.objectContaining({ type: 'turn_input_rejected', turnId: old.turnId })]);
+  });
+
+  it('preserves ordinary messages, dashboard/manual turns, other tasks and recovery continuations', () => {
+    const pendingMessages: any[] = [];
+    const sendToPty = sender({ pendingMessages, initPromptMaterialized: false, send: vi.fn() });
+    const old = item(1); const manual = item(2, 'dashboard'); const other = item(3, 'scheduler', 'bbbbbbbb');
+    const recovery = { ...item(4), trustedCaller: { ...caller, source: 'failed_turn_recovery' as const } };
+    sendToPty(old.content, old.turnId, old);
+    sendToPty('human message', 'om_human');
+    const unknownManual = { ...item(6), scheduledRun: { ...item(6).scheduledRun, trigger: undefined } };
+    for (const next of [manual, other, recovery, unknownManual, item(5)]) sendToPty(next.content, next.turnId, next);
+    expect(pendingMessages.map(x => x.turnId)).toEqual(['om_human', manual.turnId, other.turnId, recovery.turnId, unknownManual.turnId, item(5).turnId]);
+    expect(pendingMessages.map(x => x.content)).toEqual(['human message', manual.content, other.content, recovery.content, unknownManual.content, item(5).content]);
+  });
+
+  it('keeps host-marked ordinary recovery out of automatic tick coalescing and quota classification', () => {
+    const originalTurn = item(0).turnId;
+    const recovery = { ...item(1), content: '[BOTMUX_RECOVERY] continue from checkpoint',
+      scheduledRun: { ...item(1).scheduledRun, recoveryOfTurnId: originalTurn } };
+    const newerTick = item(2);
+    const pending = [recovery, newerTick];
+    expect(automaticScheduledInputTask(recovery)).toBeUndefined();
+    expect(coalesceAutomaticScheduledInputs(pending)).toEqual([]);
+    expect(pending).toEqual([recovery, newerTick]);
+  });
 });

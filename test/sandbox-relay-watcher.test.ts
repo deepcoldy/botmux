@@ -10,7 +10,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 
 import { startOutboxWatcher } from '../src/adapters/backend/sandbox.js';
 
@@ -88,14 +88,58 @@ describe('sandbox relay watcher host handoff', () => {
         '--session-id', 'forced-source',
       ]);
       const stagedImage = argv[argv.indexOf('--images') + 1];
-      expect(stagedImage.endsWith(`${id}-image0-${imageName}`)).toBe(true);
+      // Staged under the original basename (outbox prefix stripped) in a per-file dir.
+      expect(basename(stagedImage)).toBe('chart.png');
       // The bytes cross via the host-private staging dir, a sibling of the outbox —
       // never via a path that still names the sandbox-writable outbox. The fixture
       // reads them while the child runs because finish() deletes staging right after.
-      expect(dirname(stagedImage)).toBe(join(root, 'relay-staging'));
+      expect(dirname(dirname(stagedImage))).toBe(join(root, 'relay-staging'));
       expect(stagedImage.startsWith(outbox)).toBe(false);
       const { imageBytes } = JSON.parse(response.stdout) as { imageBytes: string };
       expect(imageBytes).toBe('PNG-BYTES');
+    } finally {
+      stop();
+    }
+  });
+
+  it('uploads relayed files under their original names and cleans the per-file staging dirs', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-relay-files-'));
+    roots.push(root);
+    const outbox = join(root, 'outbox');
+    mkdirSync(outbox);
+    const fixture = join(root, 'send-echo-files.mjs');
+    writeFileSync(fixture, `
+      import { readFileSync } from 'node:fs';
+      const argv = process.argv.slice(2);
+      const files = argv.flatMap((a, i) => a === '--files' ? [argv[i + 1]] : []);
+      process.stdout.write(JSON.stringify({ argv, files, bytes: files.map(f => readFileSync(f, 'utf8')) }));
+    `);
+    const id = 'files-1';
+    // Two attachments that share an original basename must not collide in staging.
+    const first = `${id}-0a1b2c3d-报告.xlsx`;
+    const second = `${id}-4e5f6a7b-报告.xlsx`;
+    const plain = 'notes.txt';
+    writeFileSync(join(outbox, `${id}.content`), 'files attached');
+    writeFileSync(join(outbox, first), 'ONE');
+    writeFileSync(join(outbox, second), 'TWO');
+    writeFileSync(join(outbox, plain), 'THREE');
+    writeFileSync(join(outbox, `${id}.req.json`), JSON.stringify({
+      contentFile: `${id}.content`,
+      attachments: [first, second, plain],
+      flags: ['--no-mention'],
+    }));
+    const stop = startOutboxWatcher(outbox, { ...process.env }, 'forced-source', { cliPath: fixture });
+    try {
+      const responsePath = join(outbox, `${id}.res.json`);
+      await vi.waitFor(() => expect(existsSync(responsePath)).toBe(true), { timeout: 5_000 });
+      const response = JSON.parse(readFileSync(responsePath, 'utf8')) as { code: number; stdout: string; stderr: string };
+      expect(response.code, response.stderr).toBe(0);
+      const { files, bytes } = JSON.parse(response.stdout) as { files: string[]; bytes: string[] };
+      expect(files.map(f => basename(f))).toEqual(['报告.xlsx', '报告.xlsx', 'notes.txt']);
+      expect(new Set(files.map(f => dirname(f))).size).toBe(3);
+      for (const f of files) expect(dirname(dirname(f))).toBe(join(root, 'relay-staging'));
+      expect(bytes).toEqual(['ONE', 'TWO', 'THREE']);
+      expect(readdirSync(join(root, 'relay-staging'))).toEqual([]);
     } finally {
       stop();
     }
@@ -133,6 +177,43 @@ describe('sandbox relay watcher host handoff', () => {
       expect(child.argv).toContain('cli_target');
       expect(child.argv).toContain('oc_target');
       expect(child.argv).toContain('schedule:create');
+    } finally {
+      stop();
+    }
+  });
+
+  it('supplies only the host-authorized live turn to a dispatch re-exec', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-relay-dispatch-turn-'));
+    roots.push(root);
+    const outbox = join(root, 'outbox');
+    mkdirSync(outbox);
+    const fixture = join(root, 'dispatch-turn-echo.mjs');
+    writeFileSync(fixture, `
+      process.stdout.write(JSON.stringify({
+        authorized: process.env.BOTMUX_HOST_RELAY_AUTHORIZED ?? null,
+        turnId: process.env.BOTMUX_TURN_ID ?? null,
+      }));
+    `);
+    const id = 'dispatch-turn';
+    writeFileSync(join(outbox, `${id}.content`), 'task');
+    writeFileSync(join(outbox, `${id}.req.json`), JSON.stringify({
+      command: 'dispatch', contentFile: `${id}.content`,
+      flags: ['--bot-app', 'cli_target', '--into', 'om_existing'],
+    }));
+    const stop = startOutboxWatcher(outbox, {
+      ...process.env,
+      BOTMUX_HOST_RELAY_AUTHORIZED: '',
+      BOTMUX_TURN_ID: 'stale-inherited-turn',
+    }, 'forced-source', {
+      cliPath: fixture,
+      authorize: () => ({ ok: true as const, origin: { turnId: 'om_active_turn' } }),
+    });
+    try {
+      const responsePath = join(outbox, `${id}.res.json`);
+      await vi.waitFor(() => expect(existsSync(responsePath)).toBe(true), { timeout: 5_000 });
+      const response = JSON.parse(readFileSync(responsePath, 'utf8')) as { code: number; stdout: string; stderr: string };
+      expect(response.code, response.stderr).toBe(0);
+      expect(JSON.parse(response.stdout)).toEqual({ authorized: '1', turnId: 'om_active_turn' });
     } finally {
       stop();
     }
@@ -387,7 +468,7 @@ describe('sandbox relay watcher host handoff', () => {
     }
   });
 
-  it('never promotes sandbox-supplied origin fields without host authorization (fail closed)', async () => {
+  it.each([false, true])('only host authorization supplies reply addressing (%s)', async (authorized) => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-relay-forged-'));
     roots.push(root);
     const outbox = join(root, 'outbox');
@@ -398,6 +479,7 @@ describe('sandbox relay watcher host handoff', () => {
       process.stdout.write(JSON.stringify({
         authorized: process.env.BOTMUX_HOST_RELAY_AUTHORIZED ?? null,
         turnId: process.env.BOTMUX_TURN_ID ?? null,
+        replyMessageId: process.env.BOTMUX_REPLY_MESSAGE_ID ?? null,
         dispatchAttempt: process.env.BOTMUX_DISPATCH_ATTEMPT ?? null,
         sessionId: process.env.BOTMUX_SESSION_ID ?? null,
       }));
@@ -418,9 +500,10 @@ describe('sandbox relay watcher host handoff', () => {
     const stop = startOutboxWatcher(outbox, {
       ...process.env,
       BOTMUX_TURN_ID: 'stale-inherited-turn',
+      BOTMUX_REPLY_MESSAGE_ID: 'om_forged',
       BOTMUX_DISPATCH_ATTEMPT: '7',
       BOTMUX_HOST_RELAY_AUTHORIZED: '',
-    }, 'forced-session', { cliPath: fixture }); // deliberately no authorize hook
+    }, 'forced-session', { cliPath: fixture, ...(authorized ? { authorize: () => ({ ok: true as const, origin: { turnId: 'om_active', replyMessageId: 'om_latest' } }) } : {}) });
 
     try {
       const responsePath = join(outbox, `${id}.res.json`);
@@ -428,13 +511,14 @@ describe('sandbox relay watcher host handoff', () => {
       const response = JSON.parse(readFileSync(responsePath, 'utf8')) as { code: number; stdout: string; stderr: string };
       expect(response.code, response.stderr).toBe(0);
       const child = JSON.parse(response.stdout) as {
-        authorized: string | null; turnId: string | null; dispatchAttempt: string | null; sessionId: string | null;
+        authorized: string | null; turnId: string | null; replyMessageId: string | null; dispatchAttempt: string | null; sessionId: string | null;
       };
       // The host re-exec itself is trusted, but with no authorize decision the
       // durable origin is dropped and inherited markers scrubbed — the forged
       // originTurnId/dispatchAttempt never reach the host send.
       expect(child.authorized).toBe('1');
-      expect(child.turnId).toBeNull();
+      expect(child.turnId).toBe(authorized ? 'om_active' : null);
+      expect(child.replyMessageId).toBe(authorized ? 'om_latest' : null);
       expect(child.dispatchAttempt).toBeNull();
       expect(child.sessionId).toBe('forced-session');
     } finally {

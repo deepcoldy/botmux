@@ -1,3 +1,5 @@
+import { resolveSessionModelPinView } from './session-model.js';
+import type { modelPinView } from './model-pin.js';
 import type { WorkspaceMetadata } from './workspace-metadata.js';
 // src/core/dashboard-rows.ts
 //
@@ -7,8 +9,11 @@ import type { WorkspaceMetadata } from './workspace-metadata.js';
 // module so worker-pool can import the composer without pulling in the IPC
 // server (which itself imports worker-pool — that would be a cycle).
 import type { DaemonSession } from './types.js';
+import { sessionWaiting, type SessionWaiting } from './session-waiting.js';
+import type { SessionLastTurn } from './session-task-status.js';
 import type { CodexAppDispatchLedgerEntry, ReplyTargetEntry, Session, StreamStatus } from '../types.js';
 import type { CliId } from '../adapters/cli/types.js';
+import { topicResumeBlockReason } from './topic-session-continuity.js';
 import { basename } from 'node:path';
 import { getTerminalAdvertisedPort } from './terminal-url.js';
 import { getBot, getBotBrand } from '../bot-registry.js';
@@ -20,6 +25,7 @@ import type { ObserveContext } from '../services/session-observe.js';
 import { readStatuslineSnapshot } from '../services/statusline-snapshot.js';
 import { config } from '../config.js';
 import { readSessionOpenTodos } from '../services/todo-state.js';
+import { normalizeRemoteRunnerTurnTodos } from '../adapters/backend/remote-runner-protocol.js';
 import { getIdentity } from '../im/lark/identity-cache.js';
 import { safeSessionPreviewTarget, type SessionPreviewTarget } from './session-preview.js';
 import {
@@ -28,8 +34,26 @@ import {
 } from './session-message-preview.js';
 import { isSuspendableBackendType, resolvePersistentBackendTarget } from './persistent-backend.js';
 import { isNativeTopicId } from './native-topic-id.js';
+import { sessionExecutionActivity } from './session-execution-activity.js';
+import type { ExecutionActivity } from './execution-activity.js';
+import { isActiveTurnSilentSchedule } from './silent-schedule-turns.js';
 
 export interface SessionRow extends SessionMessagePreview {
+  waiting?: SessionWaiting | null;
+  /** Current-turn execution observation (working rows only). */
+  executionActivity?: ExecutionActivity;
+  /** Display-only latest activity: the last routed input or a later real CLI
+   *  progress event. Kept apart from `lastMessageAt`, which stays the last
+   *  routed input — unread markers, sorting and the group secretary's
+   *  human-activity check read that one. */
+  lastActivityAt?: number;
+  modelPin?: ReturnType<typeof modelPinView>;
+  /** Closed rows only: whether a new message in the topic will resume this session. */
+  resumable?: boolean;
+  /** Closed rows only: why it will not be resumed (e.g. user_closed). */
+  resumeBlockedReason?: string;
+  /** See Session.continuity. */
+  continuity?: Session['continuity'];
   /** Present only when the session's frozen sandbox mode differs from what the
    *  bot's CURRENT config would give a new session (dashboard badge). */
   sandboxDrift?: { session: SandboxMode; current: SandboxMode };
@@ -89,6 +113,8 @@ export interface SessionRow extends SessionMessagePreview {
   /** 看板视图的手动放置（列 id / 列内排序位置），用户拖拽后持久化在 Session 上。
    *  未设置时前端按运行状态推导默认列。 */
   kanbanColumn?: string;
+  /** 手动放置列的时刻；之后任务状态变化即失效（见 web/kanban-model.ts）。 */
+  kanbanColumnAt?: number;
   kanbanPosition?: number;
   /** Locked sessions are protected from dashboard idle cleanup. */
   locked?: boolean;
@@ -114,6 +140,12 @@ export interface SessionRow extends SessionMessagePreview {
   /** Dashboard「创建会话」入待办池：会话已建但 CLI 未起（parked），等激活才开跑。
    *  前端据此在卡片上显示「待开始 / 开始」入口、并把卡片钉在待办池列。 */
   queued?: boolean;
+  /** Live or dormant row waiting for its opening / promoted-tail submission ACK
+   *  to clear the durable queued-activation gate. Omitted once settled. */
+  queuedActivationPending?: boolean;
+  /** Number of same-anchor turns currently buffered in queuedActivationTail
+   *  behind the activation gate. Omitted when 0. Never exposes raw prompt text. */
+  queuedActivationTailCount?: number;
   /** A TUI prompt card is open and waiting for the user's choice.
    *  Feeds the board view's needs-you column. */
   tuiPromptActive?: boolean;
@@ -122,7 +154,16 @@ export interface SessionRow extends SessionMessagePreview {
    *  board/overview can show *why* at a glance, plus `at` (epoch ms when it
    *  was raised) so the UI shows a true "waiting since" time — NOT lastMessageAt,
    *  which a silent raise never bumps. Feeds the needs-you column. */
-  agentAttention?: { kind: string; reason: string; at: number };
+  agentAttention?: { kind: string; reason: string; at: number; source?: 'agent' };
+  /** 最近一轮的结果（core/session-task-status.ts）。缺失 = 读不到，前端归空闲。 */
+  lastTurn?: SessionLastTurn;
+  /** Main turn ended but this many background tasks are still running (live rows only). */
+  backgroundTaskCount?: number;
+  /** True only while a live busy turn is proven to be a silent scheduled run
+   *  (no newer non-silent turn has opened on this session). */
+  activeTurnSilentSchedule?: boolean;
+  /** 当前忙碌段的起点（进入 starting/working/analyzing 的边沿），只在活跃会话上有。 */
+  busySinceAt?: number;
   /** 任务态（会话状态重设计 P2）：从 CLI transcript 读到的当前 TODO 完成度。
    *  与运行态正交——「运行态=空闲 + 有未完成 todo」正是要抓的「机器停了活没干完」。
    *  仅 Claude / Codex 家族能提取；其它 CLI、无 transcript、从未建 todo 时为 undefined
@@ -141,6 +182,8 @@ export interface SessionRow extends SessionMessagePreview {
    *  because exact backing teardown could not be proven. It is rendered as
    *  dormant (never closed) and remains explicitly closeable for a retry. */
   quarantined?: boolean;
+  /** This daemon failed to register the row during its last startup restore. Display only. */
+  restoreFailed?: true;
   /** Adopted external CLI PID, active rows only when the source backend exposed it. */
   adoptCliPid?: number;
   /** Riff AIO Sandbox web terminal link. When set, the dashboard "Web终端"
@@ -160,6 +203,16 @@ export interface SessionRow extends SessionMessagePreview {
   quoteTargetId?: string;
   quoteTargetSenderOpenId?: string;
   codexAppDispatchLedger?: CodexAppDispatchLedgerEntry[];
+}
+
+export function queuedActivationRowFields(
+  s: Pick<Session, 'queuedActivationPending' | 'queuedActivationTail'>,
+): Pick<SessionRow, 'queuedActivationPending' | 'queuedActivationTailCount'> {
+  const tailCount = s.queuedActivationTail?.length ?? 0;
+  return {
+    ...(s.queuedActivationPending === true ? { queuedActivationPending: true } : {}),
+    ...(tailCount > 0 ? { queuedActivationTailCount: tailCount } : {}),
+  };
 }
 
 function composeSendRoutingFields(
@@ -206,6 +259,13 @@ function sessionFeishuChatLink(session: Pick<Session, 'chatId' | 'headless'>, br
   return session.headless?.boundChatId
     ? feishuChatLink(session.headless.boundChatId, brand)
     : feishuChatLink(session.chatId, brand);
+}
+
+// Boot-local evidence, separate from durable quarantine, which reserves a route.
+const failedRestoreRows = new Set<string>();
+export function setDashboardRestoreFailure(sessionId: string, failed: boolean): void {
+  if (failed) failedRestoreRows.add(sessionId);
+  else failedRestoreRows.delete(sessionId);
 }
 
 let cachedBotName = '';
@@ -257,6 +317,8 @@ function readSessionRowUsage(s: Session, workingDir?: string): SessionRowUsage {
 }
 
 function sessionOpenTodos(s: Session, workingDir?: string, fresh?: boolean): SessionRow['openTodos'] {
+  const remotePersisted = normalizeRemoteRunnerTurnTodos(s.openTodos);
+  if (remotePersisted) return remotePersisted;
   return readSessionOpenTodos({
     cliId: s.cliId ?? 'unknown',
     sessionId: s.sessionId,
@@ -291,6 +353,11 @@ function backendSessionNameForRow(s: Session): string | undefined {
   ).sessionName;
 }
 
+function closedResumabilityFields(s: Session): Pick<SessionRow, 'resumable' | 'resumeBlockedReason'> {
+  const blocked = s.scope === 'chat' ? 'chat_scope' : topicResumeBlockReason(s);
+  return blocked ? { resumable: false, resumeBlockedReason: blocked } : { resumable: true };
+}
+
 function sessionRuntimeFields(s: Session): Pick<SessionRow, 'runtimeId' | 'runtimeDisplayName'> {
   if (s.cliRuntime) {
     return { runtimeId: s.cliRuntime.id, runtimeDisplayName: s.cliRuntime.displayName };
@@ -300,6 +367,13 @@ function sessionRuntimeFields(s: Session): Pick<SessionRow, 'runtimeId' | 'runti
     if (legacyName) return { runtimeId: legacyName, runtimeDisplayName: legacyName };
   }
   return {};
+}
+
+function modelPinField(s: Session, ds?: DaemonSession): Pick<SessionRow, 'modelPin'> {
+  if (!s.modelPin) return {};
+  let cfg: { cliId?: string } | undefined;
+  try { cfg = getBot(s.larkAppId!).config; } catch { /* orphan */ }
+  return { modelPin: resolveSessionModelPinView(ds ?? { session: s }, cfg as Parameters<typeof resolveSessionModelPinView>[1]) };
 }
 
 function sandboxDriftField(s: Session): Pick<SessionRow, 'sandboxDrift'> {
@@ -335,11 +409,22 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
   const brand = getBotBrand(ds.larkAppId);
   const topicLink = sessionThreadLink(ds.session, brand);
   const topicId = sessionThreadId(ds.session);
+  const executionActivity = sessionExecutionActivity(ds);
+  const waiting = sessionWaiting(ds);
+  const lastMessageAt = sessionLastActivityAtMs(ds.session) || ds.lastMessageAt;
+  const lastActivityAt = Math.max(lastMessageAt || 0, executionActivity?.lastProgressAtMs ?? 0);
+  const status: SessionRow['status'] = ds.session.queued
+    ? 'idle'
+    : (!ds.worker || ds.worker.killed
+        ? 'dormant'
+        : (ds.lastScreenStatus ?? (ds.workerReady === true ? 'working' : 'starting')));
+  const activeTurnSilentSchedule = isActiveTurnSilentSchedule(ds, status);
   return {
     sessionId: ds.session.sessionId,
     larkAppId: ds.larkAppId,
     botName: cachedBotName,
     cliId: ds.session.cliId ?? 'unknown',
+    ...(ds.session.continuity ? { continuity: ds.session.continuity } : {}),
     ...(ds.session.dispatchLaunchSpec ? {
       requestedLaunch: ds.session.dispatchLaunchSpec.requested,
       ...(ds.session.dispatchLaunchSpec.effectiveRuntime
@@ -350,6 +435,7 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     cliInstanceSource: ds.session.cliInstanceBinding?.source,
     creationSource: ds.session.creationSource,
     ...sessionRuntimeFields(ds.session),
+    ...modelPinField(ds.session, ds),
     // 待办池(queued)会话 CLI 没起，不该算「忙」——报 'idle' 免得 overview 的忙碌
     // 计数/小圆点把它当在跑。看板列由 deriveKanbanColumn 按手动 backlog 定，不受此影响。
     // For every other session, process residency is authoritative: suspension
@@ -359,14 +445,13 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     // first turn (screen updates are suppressed until the first idle prompt).
     // Long first turns — e.g. meeting agents fed a transcript delivery right at
     // spawn — previously sat in「启动中」for minutes; project them as working.
-    status: ds.session.queued
-      ? 'idle'
-      : (!ds.worker || ds.worker.killed
-          ? 'dormant'
-          : (ds.lastScreenStatus ?? (ds.workerReady === true ? 'working' : 'starting'))),
+    status,
     adopt: !!ds.adoptedFrom,
     spawnedAt: sessionCreatedAtMs(ds.session) || ds.spawnedAt,
-    lastMessageAt: sessionLastActivityAtMs(ds.session) || ds.lastMessageAt,
+    lastMessageAt,
+    ...(lastActivityAt > 0 ? { lastActivityAt } : {}),
+    ...(executionActivity ? { executionActivity } : {}),
+    waiting: waiting ?? null,
     workingDir: ds.workingDir,
     chatId: ds.chatId,
     chatType: ds.chatType,
@@ -382,6 +467,7 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     backendType: ds.session.backendType,
     backendSessionName: backendSessionNameForRow(ds.session),
     kanbanColumn: ds.session.kanbanColumn,
+    kanbanColumnAt: ds.session.kanbanColumnAt,
     kanbanPosition: ds.session.kanbanPosition,
     locked: !!ds.session.locked,
     // Read from the persisted Session — single source of truth.
@@ -401,10 +487,20 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     ...(topicId ? { threadId: topicId } : {}),
     pendingRepo: !!ds.pendingRepo,
     queued: !!ds.session.queued,
-    tuiPromptActive: !!ds.tuiPromptCardId,
+    ...queuedActivationRowFields(ds.session),
+    tuiPromptActive: !!ds.tuiPromptCardId || ds.stuckWarningNonce !== undefined,
     agentAttention: ds.agentAttention
-      ? { kind: ds.agentAttention.kind, reason: ds.agentAttention.reason, at: ds.agentAttention.at }
+      ? {
+          kind: ds.agentAttention.kind,
+          reason: ds.agentAttention.reason,
+          at: ds.agentAttention.at,
+          ...(ds.agentAttention.source ? { source: ds.agentAttention.source } : {}),
+        }
       : undefined,
+    ...(ds.session.lastTurn ? { lastTurn: ds.session.lastTurn } : {}),
+    ...(ds.backgroundTaskCount !== undefined ? { backgroundTaskCount: ds.backgroundTaskCount } : {}),
+    ...(activeTurnSilentSchedule ? { activeTurnSilentSchedule: true } : {}),
+    ...(ds.busySinceAt !== undefined ? { busySinceAt: ds.busySinceAt } : {}),
     ...maybeSessionRowUsage(ds.session, ds.workingDir, opts),
     openTodos: sessionOpenTodos(ds.session, ds.workingDir, opts?.fresh),
     ...(ds.worker?.pid !== undefined ? { workerPid: ds.worker.pid } : {}),
@@ -434,7 +530,10 @@ export function composeRowFromClosed(s: Session, opts?: DashboardRowOptions): Se
     cliInstanceSource: s.cliInstanceBinding?.source,
     creationSource: s.creationSource,
     ...sessionRuntimeFields(s),
+    ...modelPinField(s),
     status: 'closed',
+    ...closedResumabilityFields(s),
+    ...(s.continuity ? { continuity: s.continuity } : {}),
     adopt: !!s.adoptedFrom,
     spawnedAt: sessionCreatedAtMs(s),
     lastMessageAt: s.closedAt ? (parseSessionTime(s.closedAt) ?? sessionLastActivityAtMs(s)) : sessionLastActivityAtMs(s),
@@ -454,6 +553,7 @@ export function composeRowFromClosed(s: Session, opts?: DashboardRowOptions): Se
     backendType: s.backendType,
     backendSessionName: backendSessionNameForRow(s),
     kanbanColumn: s.kanbanColumn,
+    kanbanColumnAt: s.kanbanColumnAt,
     kanbanPosition: s.kanbanPosition,
     locked: !!s.locked,
     ownerOpenId: s.ownerOpenId,
@@ -495,6 +595,7 @@ export function composeRowFromPersistedActive(s: Session, opts?: DashboardRowOpt
     cliInstanceSource: s.cliInstanceBinding?.source,
     creationSource: s.creationSource,
     ...sessionRuntimeFields(s),
+    ...modelPinField(s),
     status: s.queued ? 'idle' : 'dormant',
     adopt: !!s.adoptedFrom,
     spawnedAt: sessionCreatedAtMs(s),
@@ -514,6 +615,7 @@ export function composeRowFromPersistedActive(s: Session, opts?: DashboardRowOpt
     backendType: s.backendType,
     backendSessionName: backendSessionNameForRow(s),
     kanbanColumn: s.kanbanColumn,
+    kanbanColumnAt: s.kanbanColumnAt,
     kanbanPosition: s.kanbanPosition,
     locked: !!s.locked,
     ownerOpenId: s.ownerOpenId,
@@ -522,8 +624,11 @@ export function composeRowFromPersistedActive(s: Session, opts?: DashboardRowOpt
     ...(topicLink ? { feishuThreadLink: topicLink } : {}),
     ...(topicId ? { threadId: topicId } : {}),
     queued: !!s.queued,
+    ...queuedActivationRowFields(s),
+    ...(s.lastTurn ? { lastTurn: s.lastTurn } : {}),
     hasHistory: !!(s.cliId || s.lastCliInput || s.backendType || s.adoptedFrom),
     quarantined: !!s.restoreQuarantinedAt,
+    ...(failedRestoreRows.has(s.sessionId) ? { restoreFailed: true as const } : {}),
     ...sandboxDriftField(s),
     ...maybeSessionRowUsage(s, undefined, opts),
     ...buildSessionMessagePreview(s),

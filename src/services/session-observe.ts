@@ -1,3 +1,5 @@
+import { normalizeSessionWaiting, type SessionWaiting } from '../core/session-wait-state.js';
+
 // Canonical worker/session observe projection.
 //
 // The `botmux observe` CLI uses this shape as the single, machine-readable fact
@@ -23,6 +25,13 @@
 //   and the observe contract will not synthesize one.
 // - rawStatus/raw fields let diagnostics keep the original SessionRow view
 //   without any consumer re-inferring canonical fields.
+
+import {
+  deriveSessionTaskStatus,
+  type NeedsYouReason,
+  type SessionTaskKind,
+} from '../core/session-task-status.js';
+import { normalizeExecutionActivity, type ExecutionActivity } from '../core/execution-activity.js';
 
 export const OBSERVE_SCHEMA_VERSION = 1 as const;
 
@@ -51,7 +60,10 @@ export type ObserveProbeStatus =
   | 'unauthorized'
   | 'unreachable'
   | 'not_found'
-  | 'daemon_offline';
+  | 'daemon_offline'
+  /** 指定的 Bot 不在本机 bots.json 里（多半在 federation 的另一台机器上）。
+   *  本机观察不到它，不代表它离线。 */
+  | 'not_hosted_here';
 
 export interface ObserveProbe {
   status: ObserveProbeStatus;
@@ -65,8 +77,8 @@ export interface ObserveProbe {
  *  - `usedTokens`: prompt size of the LATEST request (not a cumulative total).
  *  - `windowTokens`: the CLI's own reported window; null when unknown.
  *  - `compactions`: how many times the context was compacted; null = unknown.
- *  - `measuredAt`: epoch ms of the transcript entry `usedTokens` came from.
- *  - `source`: 'claude-transcript' | 'codex-rollout'. */
+ *  - `measuredAt`: epoch ms of the native measurement (or file-mtime bound).
+ *  - `source`: 'claude-transcript' | 'codex-rollout' | 'atomcode-index'. */
 export interface ObserveContext {
   usedTokens: number;
   windowTokens: number | null;
@@ -75,7 +87,27 @@ export interface ObserveContext {
   source: string;
 }
 
+/** Task status from `deriveSessionTaskStatus()` (core/session-task-status.ts),
+ *  the same derivation the Dashboard board, table and decision board use.
+ *  Only fields that apply to `kind` are present:
+ *  - needs_you: `reason`, optional `detail` (raise reason or error code) and `at`;
+ *  - working: optional `busySinceAt`;
+ *  - delivered: `at` and optional `summary` (first line of the final reply);
+ *  - unfinished: `remaining` open TODOs;
+ *  - closed: optional `at` (closedAt). */
+export interface ObserveTask {
+  kind: SessionTaskKind;
+  reason?: NeedsYouReason;
+  detail?: string;
+  at?: number;
+  busySinceAt?: number;
+  summary?: string;
+  remaining?: number;
+}
+
 export interface ObserveSession {
+  waiting?: SessionWaiting;
+  executionActivity?: ExecutionActivity;
   schemaVersion: typeof OBSERVE_SCHEMA_VERSION;
   observedAt: number;
   probe: ObserveProbe;
@@ -110,6 +142,13 @@ export interface ObserveSession {
   turn: ObserveTurn;
   phase: ObservePhase;
   queued: ObserveQueued;
+  /** True only while an active/dormant session holds an unsettled durable
+   *  queued-activation journal awaiting adapter submission ACK. Omitted when
+   *  inactive, closed, or probe failed. */
+  queuedActivationPending?: boolean;
+  /** Count of same-anchor turns currently buffered behind the queued-activation
+   *  gate. Omitted when 0, closed, or probe failed. */
+  queuedActivationTailCount?: number;
   pendingRepo?: boolean;
   tuiPromptActive?: boolean;
   attention?: { kind: string; reason: string; at: number };
@@ -119,10 +158,22 @@ export interface ObserveSession {
   parkedOrSuspended: ObserveBoolean;
   /** boolean | 'unknown'; use strict equality, never truthiness. */
   closed: ObserveBoolean;
+  /** Closed sessions only: a new message in the topic resumes this session
+   *  (true) or starts a fresh one (false, see resumeBlockedReason). */
+  resumable?: boolean;
+  resumeBlockedReason?: string;
+  /** How this session relates to an earlier closed one in the same topic:
+   *  resumed it, or started fresh (and why). Absent for a first session. */
+  continuity?: { mode: string; previousSessionId?: string; reason?: string; at?: string };
   /** Present only for a single-session probe (`--session`) of a Claude Code or
    *  Codex session whose transcript has a usable measurement; bulk listings skip
    *  transcript scans and therefore never carry it. */
   context?: ObserveContext;
+  /** Present only when requested (`--include-task`) and the daemon answered
+   *  with a known runtime status. */
+  task?: ObserveTask;
+  /** Opt-in only; never included in the raw session row or a bulk listing. */
+  terminalTail?: { status: 'ok'; lines: string[] } | { status: 'unavailable' };
   rawStatus?: string;
   raw?: unknown;
 }
@@ -175,6 +226,37 @@ function normalizeContext(raw: unknown): ObserveContext | undefined {
   return { usedTokens, windowTokens, compactions, measuredAt, source: c.source };
 }
 
+/** Project the shared task-status derivation; no re-derivation here. */
+export function observeTaskFromRow(row: RawSessionRow, now: number): ObserveTask {
+  const status = deriveSessionTaskStatus(row, now);
+  switch (status.kind) {
+    case 'needs_you':
+      return {
+        kind: status.kind,
+        reason: status.reason,
+        ...(status.detail ? { detail: status.detail } : {}),
+        ...(status.at !== undefined ? { at: status.at } : {}),
+      };
+    case 'working':
+      return { kind: status.kind, ...(status.since !== undefined ? { busySinceAt: status.since } : {}) };
+    case 'delivered':
+      return { kind: status.kind, at: status.at, ...(status.summary ? { summary: status.summary } : {}) };
+    case 'unfinished':
+      return { kind: status.kind, remaining: status.remaining };
+    case 'closed':
+      return { kind: status.kind, ...(status.at !== undefined ? { at: status.at } : {}) };
+    case 'idle':
+      return { kind: status.kind };
+  }
+}
+
+/** `--active` / `--since`: not closed, and either resident or active within the window. */
+export function isRecentlyActiveObserveSession(session: ObserveSession, cutoff: number): boolean {
+  if (session.closed === true) return false;
+  if (session.liveness === 'alive') return true;
+  return session.lastActivityAt !== undefined && session.lastActivityAt >= cutoff;
+}
+
 /**
  * Normalize a raw daemon SessionRow (whatever shape `GET /api/sessions` emits)
  * into the canonical ObserveSession. Never inspects live processes, backends,
@@ -188,7 +270,7 @@ function normalizeContext(raw: unknown): ObserveContext | undefined {
  */
 export function normalizeSessionRow(
   row: RawSessionRow,
-  options: { observedAt: number; probe?: ObserveProbe; includeRaw?: boolean },
+  options: { observedAt: number; probe?: ObserveProbe; includeRaw?: boolean; includeTask?: boolean },
 ): ObserveSession {
   const probe = options.probe ?? { status: 'ok', source: 'daemon-ipc' };
   const hasRuntimeFacts = probe.status === 'ok';
@@ -277,8 +359,20 @@ export function normalizeSessionRow(
     closed,
   };
 
+  if (hasRuntimeFacts && closed !== true) {
+    if (row.queuedActivationPending === true) observe.queuedActivationPending = true;
+    if (typeof row.queuedActivationTailCount === 'number'
+      && Number.isInteger(row.queuedActivationTailCount)
+      && row.queuedActivationTailCount > 0) {
+      observe.queuedActivationTailCount = row.queuedActivationTailCount;
+    }
+  }
   if (hasRuntimeFacts && typeof row.pendingRepo === 'boolean') observe.pendingRepo = row.pendingRepo;
   if (hasRuntimeFacts && typeof row.tuiPromptActive === 'boolean') observe.tuiPromptActive = row.tuiPromptActive;
+  if (hasKnownStatus && status !== 'closed') {
+    const waiting = normalizeSessionWaiting(row.waiting, options.observedAt);
+    if (waiting) observe.waiting = waiting;
+  }
   if (hasRuntimeFacts && row.agentAttention && typeof row.agentAttention === 'object') {
     const att = row.agentAttention as { kind?: unknown; reason?: unknown; at?: unknown };
     if (typeof att.kind === 'string' && typeof att.reason === 'string' && typeof att.at === 'number') {
@@ -297,7 +391,25 @@ export function normalizeSessionRow(
   if (hasRuntimeFacts) {
     const context = normalizeContext(row.contextUsage);
     if (context) observe.context = context;
+    const activity = normalizeExecutionActivity(row.executionActivity);
+    if (liveness === 'alive' && turn === 'working' && activity) observe.executionActivity = activity;
   }
+  if (closed === true && typeof row.resumable === 'boolean') {
+    observe.resumable = row.resumable;
+    if (!row.resumable && typeof row.resumeBlockedReason === 'string') observe.resumeBlockedReason = row.resumeBlockedReason;
+  }
+  if (row.continuity && typeof row.continuity === 'object') {
+    const c = row.continuity as { mode?: unknown; previousSessionId?: unknown; reason?: unknown; at?: unknown };
+    if (typeof c.mode === 'string') {
+      observe.continuity = {
+        mode: c.mode,
+        ...(typeof c.previousSessionId === 'string' ? { previousSessionId: c.previousSessionId } : {}),
+        ...(typeof c.reason === 'string' ? { reason: c.reason } : {}),
+        ...(typeof c.at === 'string' ? { at: c.at } : {}),
+      };
+    }
+  }
+  if (options.includeTask && hasKnownStatus) observe.task = observeTaskFromRow(row, options.observedAt);
   if (hasRuntimeFacts && status) observe.rawStatus = status;
   if (hasRuntimeFacts && options.includeRaw) observe.raw = row;
 
@@ -305,6 +417,8 @@ export function normalizeSessionRow(
 }
 
 export interface RawSessionRow {
+  waiting?: unknown;
+  executionActivity?: unknown;
   sessionId?: unknown;
   larkAppId?: unknown;
   botName?: unknown;
@@ -327,11 +441,16 @@ export interface RawSessionRow {
   adoptCliPid?: unknown;
   adopt?: unknown;
   queued?: unknown;
+  queuedActivationPending?: unknown;
+  queuedActivationTailCount?: unknown;
   pendingRepo?: unknown;
   tuiPromptActive?: unknown;
   agentAttention?: unknown;
   lastMessageAt?: unknown;
   workingDir?: unknown;
   contextUsage?: unknown;
+  resumable?: unknown;
+  resumeBlockedReason?: unknown;
+  continuity?: unknown;
   [key: string]: unknown;
 }

@@ -84,9 +84,15 @@ export interface AsyncStateInputs {
     failedAt?: number;
     errorCode?: 'trigger_failed';
     terminalErrorCode?: string;
+    terminalErrorDetail?: string;
+    terminalScreenTail?: string;
     usage?: TurnUsageBuckets;
     interruptedAt?: number;
   };
+  /** Copy the in-memory failure's raw error text and screen tail onto a
+   *  worker-terminal failure. Off for the HTTP trigger-result route: its
+   *  callers never got terminal text, and must not start to. */
+  includeFailureDiagnostics?: boolean;
   /** triggerId the in-memory result is keyed under (latest or explicit). */
   memTriggerId?: string;
   /** Durable persisted result (survives restart), if any. */
@@ -113,6 +119,8 @@ export interface AsyncStateInputs {
   /** triggerId from the request query, if the caller pinned one. */
   requestedTriggerId?: string;
 }
+
+export const HOST_MEMORY_ADMISSION_REJECTED = 'host_memory_admission_rejected';
 
 export function resolveAsyncTriggerState(inp: AsyncStateInputs): TriggerResponse {
   const { sessionId, chatId } = inp;
@@ -179,11 +187,21 @@ export function resolveAsyncTriggerState(inp: AsyncStateInputs): TriggerResponse
     };
   }
 
-  const explicitFailure = inp.memResult?.status === 'failed' && inp.memTriggerId
+  const explicitFailure: {
+    triggerId: string;
+    failedAt?: number;
+    terminalErrorCode?: string;
+    terminalErrorDetail?: string;
+    terminalScreenTail?: string;
+  } | undefined = inp.memResult?.status === 'failed' && inp.memTriggerId
     ? {
         triggerId: inp.memTriggerId,
         failedAt: inp.memResult.failedAt,
         terminalErrorCode: inp.memResult.terminalErrorCode,
+        ...(inp.includeFailureDiagnostics && inp.memResult.terminalErrorDetail
+          ? { terminalErrorDetail: inp.memResult.terminalErrorDetail } : {}),
+        ...(inp.includeFailureDiagnostics && inp.memResult.terminalScreenTail
+          ? { terminalScreenTail: inp.memResult.terminalScreenTail } : {}),
       }
     : inp.persisted?.result.status === 'failed'
       && inp.persisted.result.reason === 'turn_terminal'
@@ -194,6 +212,7 @@ export function resolveAsyncTriggerState(inp: AsyncStateInputs): TriggerResponse
         }
       : undefined;
   if (explicitFailure) {
+    const admissionRejected = explicitFailure.terminalErrorCode === HOST_MEMORY_ADMISSION_REJECTED;
     return {
       ok: true,
       state: 'failed',
@@ -201,11 +220,14 @@ export function resolveAsyncTriggerState(inp: AsyncStateInputs): TriggerResponse
       target: { kind: 'turn', sessionId, chatId },
       errorCode: 'trigger_failed',
       terminalErrorCode: explicitFailure.terminalErrorCode,
-      error: `worker reported terminal failure: ${explicitFailure.terminalErrorCode ?? 'unknown'}`,
+      ...(explicitFailure.terminalErrorDetail ? { terminalErrorDetail: explicitFailure.terminalErrorDetail } : {}),
+      ...(explicitFailure.terminalScreenTail ? { terminalScreenTail: explicitFailure.terminalScreenTail } : {}),
+      error: admissionRejected ? 'The worker could not start because of host memory pressure'
+        : `worker reported terminal failure: ${explicitFailure.terminalErrorCode ?? 'unknown'}`,
       finishedAt: explicitFailure.failedAt
         ? new Date(explicitFailure.failedAt).toISOString()
         : undefined,
-      message: 'async trigger failed (worker terminal)',
+      message: admissionRejected ? 'async trigger rejected before worker startup' : 'async trigger failed (worker terminal)',
     };
   }
 

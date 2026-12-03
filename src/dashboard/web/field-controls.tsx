@@ -9,6 +9,7 @@ import { useT } from './react-hooks.js';
 export type DropdownFieldOption<T extends string> = {
   value: T;
   label: ReactNode;
+  searchTerms?: readonly string[];
   hint?: ReactNode;
   disabled?: boolean;
 };
@@ -61,6 +62,7 @@ export function ModelPickerField(props: {
   value: string;
   onChange(next: string): void;
   options: readonly string[];
+  modelLabels?: Readonly<Record<string, string>>;
   disabled?: boolean;
   busy?: boolean;
   dataInput: string;
@@ -77,16 +79,33 @@ export function ModelPickerField(props: {
   const [customMode, setCustomMode] = useState(false);
   const datalistId = useId();
   const current = props.value;
+  const labelFor = (value: string) => props.modelLabels && Object.hasOwn(props.modelLabels, value)
+    ? props.modelLabels[value]! : value;
   const dropdownOptions = useMemo(() => {
     const opts: { value: string; label: ReactNode }[] = [];
     if (props.includeDefault) opts.push({ value: '', label: props.defaultLabel });
     if (current && !props.options.includes(current)) {
-      opts.push({ value: current, label: current });
+      opts.push({ value: current, label: labelFor(current) });
     }
-    for (const item of props.options) opts.push({ value: item, label: item });
+    for (const item of props.options) opts.push({ value: item, label: labelFor(item) });
     opts.push({ value: MODEL_PICKER_CUSTOM, label: props.customLabel });
+    // Include injected saved/default/custom choices in collision handling.
+    // A natural name can also equal a generated caption, so re-check after
+    // adding the quoted launch value (without changing the submitted value).
+    for (let round = 0; round < opts.length; round++) {
+      const counts = new Map<string, number>();
+      for (const option of opts) {
+        if (typeof option.label === 'string') counts.set(option.label, (counts.get(option.label) ?? 0) + 1);
+      }
+      if (![...counts.values()].some(count => count > 1)) break;
+      for (const option of opts) {
+        if (typeof option.label === 'string' && counts.get(option.label)! > 1) {
+          option.label = `${option.label} (${JSON.stringify(option.value)})`;
+        }
+      }
+    }
     return opts;
-  }, [current, props.options, props.customLabel, props.includeDefault, props.defaultLabel]);
+  }, [current, props.options, props.modelLabels, props.customLabel, props.includeDefault, props.defaultLabel]);
 
   return (
     <span className="bd-model-picker">
@@ -123,7 +142,8 @@ export function ModelPickerField(props: {
             className={['bd-model-menu', props.menuClassName].filter(Boolean).join(' ')}
             ariaLabel={props.ariaLabel}
             disabled={props.disabled}
-            label={current || props.defaultLabel}
+            label={dropdownOptions.find(option => option.value === current)?.label
+              ?? (current ? labelFor(current) : props.defaultLabel)}
             value={current}
             options={dropdownOptions}
             searchable

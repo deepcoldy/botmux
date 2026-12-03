@@ -78,11 +78,14 @@ The DM mode applies to **all DMs** with that bot, and maps to `p2pMode` in `bots
 |-------|------------------|
 | Starting | The first message arrived and the bot is launching the CLI |
 | Working | The CLI is thinking and running; the status card refreshes live |
+| Waiting for model capacity (queue notification enabled) | TRAE CLI explicitly reports capacity queueing; resumes Working when progress returns, including the first topic turn and collapsed output |
 | Awaiting input | This turn is done; you can send the next message |
 | Dormant | After a long idle period, or when too many sessions are live, the CLI process exits to free memory. The topic stays, and the next message restores the context automatically |
 | Closed | Someone sent `/close` or clicked the close button. A new message starts a new session; resume it to continue the old one |
 
 Each turn gets a new status card, and the previous card freezes in its final state so you can look back. Card colors and buttons are in [Live Streaming Cards](/en/cards); what triggers dormancy and whether a daemon restart loses context are in the [FAQ](/en/faq).
+
+Settings → Feishu Cards → Model queue notification is off by default for all bots on this machine through `dashboard.modelQueueNotify`. Changes take effect on the next card refresh. Turning it off preserves ordinary execution status and elapsed time. Only explicit capacity evidence activates the queue label; pending next-turn input and silence do not establish queueing.
 
 ## The four names of a session
 
@@ -108,13 +111,13 @@ When an agent renames the group on its own because the task moved to a new phase
 | Tier | What it allows | Who has it |
 |------|----------------|------------|
 | **Talk** | Ask questions, have it check logs, read code | Admins (`allowedUsers`), everyone in allowlisted groups (`allowedChatGroups`), guests granted access (`/grant`), on-call group members, and so on; anyone in `blockedUsers` is always denied |
-| **Operate** | botmux slash commands (such as `/cd`, `/restart`, `/close`, `/rename`, `/card`) and card buttons | Admins (`allowedUsers`). If no allowlist is configured at all, everyone has it |
+| **Operate** | botmux slash commands (such as `/cd`, `/restart`, `/close`, `/rename`, `/card`) and card buttons | Admins (`allowedUsers`). If no allowlist is configured at all, everyone has it. The person who opened a per-topic session (direct messages included) can additionally close it ("❌ Close Session" on the card) |
 | **Manage** | `/grant` / `/revoke` to authorize others, toggling on-call, etc. | The bot owner and admins |
 
 - botmux commands need operate access by default. A few only need talk access, such as `/resume`.
 - To let people with talk access run specific commands, add those commands to `canTalkDaemonCommands` in `bots.json`.
 
-With these tiers you can safely add the bot to an on-call group: everyone can ask, but only admins can change session state, and a stray click from someone else won't break the session. Full rules (quotas, expiry, "joining a group ≠ being authorized", block list, grant request cards) are in [Permissions & Access](/en/permissions).
+With these tiers you can safely add the bot to an on-call group: everyone can ask, and by default only admins can change session state—a stray click from someone else won't break the session; the one exception is that the person who opened a topic can close their own topic (see the Operate row above; the `/close` command still needs operate access). Full rules (quotas, expiry, "joining a group ≠ being authorized", block list, grant request cards) are in [Permissions & Access](/en/permissions).
 
 ## Common confusions
 

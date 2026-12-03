@@ -20,6 +20,7 @@ import {
   MULTILINE_COMMANDS,
   ROUTE_SPECIAL_COMMANDS,
   SESSIONLESS_DAEMON_COMMANDS,
+  commandCliIdMatches,
   commandSpec,
 } from '../src/core/command-schema.js';
 import { PASSTHROUGH_COMMANDS } from '../src/core/passthrough-commands.js';
@@ -34,13 +35,13 @@ import {
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
 const sorted = (s: ReadonlySet<string>) => [...s].sort();
-const INTENTIONAL_NEW_COMMANDS = new Set(['/context-sharing', '/queue', '/dash', '/logout', '/rewind', '/idlecompact', '/models']);
+const INTENTIONAL_NEW_COMMANDS = new Set(['/context-sharing', '/queue', '/dash', '/logout', '/rewind', '/idlecompact', '/models', '/modelpin']);
 const withoutIntentional = (s: ReadonlySet<string>) => new Set([...s].filter(c => !INTENTIONAL_NEW_COMMANDS.has(c)));
 
 describe('command schema ↔ 冻结的 legacy 集合', () => {
   it('DAEMON_COMMANDS 逐字相等', () => {
     expect(sorted(withoutIntentional(DAEMON_COMMANDS))).toEqual(sorted(ORACLE_DAEMON_COMMANDS));
-    expect(sorted(INTENTIONAL_NEW_COMMANDS)).toEqual(['/context-sharing', '/dash', '/idlecompact', '/logout', '/models', '/queue', '/rewind']);
+    expect(sorted(INTENTIONAL_NEW_COMMANDS)).toEqual(['/context-sharing', '/dash', '/idlecompact', '/logout', '/modelpin', '/models', '/queue', '/rewind']);
     expect(commandSpec('/context-sharing')).toMatchObject({ sessionPolicy: 'sessionless' });
     expect(commandSpec('/queue')).toMatchObject({ sessionPolicy: 'existingOnly', multiline: true });
     expect(commandSpec('/dash')).toMatchObject({ sessionPolicy: 'sessionless', mentionless: true });
@@ -66,8 +67,11 @@ describe('command schema ↔ 冻结的 legacy 集合', () => {
     for (const n of all) expect(n).toMatch(/^\/[a-z][a-z0-9-]*$/);
     expect(commandSpec('/G')?.name).toBe('/group');
   });
-  it('/effort 为 Codex CLI 与 App 注册，不遮蔽其它 CLI 的透传', () => {
-    expect(commandSpec('/effort')).toMatchObject({ cliId: ['codex-app', 'codex'], sessionPolicy: 'existingOnly' });
+  it('/effort 为 Codex CLI/App 与 AtomCode 注册，不遮蔽其它 CLI 的透传', () => {
+    expect(commandSpec('/effort')).toMatchObject({ cliId: ['codex-app', 'codex', 'atomcode'], sessionPolicy: 'existingOnly' });
+    expect(commandCliIdMatches(commandSpec('/effort')!.cliId!, 'atomcode')).toBe(true);
+    expect(commandCliIdMatches(commandSpec('/effort')!.cliId!, 'codex')).toBe(true);
+    expect(commandCliIdMatches(commandSpec('/effort')!.cliId!, 'claude-code')).toBe(false);
     expect(DAEMON_COMMANDS.has('/effort')).toBe(false);
     expect(EXISTING_SESSION_ONLY_DAEMON_COMMANDS.has('/effort')).toBe(false);
     expect(PASSTHROUGH_COMMANDS.has('/effort')).toBe(true);
@@ -102,6 +106,8 @@ describe('command schema ↔ /help 文案', () => {
       // pre-routing / dispatcher 层命令（与 test/slash-commands-doc-sync.test.ts 的 PREROUTING_COMMANDS 同源）
       'help.topic', 'help.summary', 'help.reply_mode', 'help.introduce', 'help.invite', 'help.grant', 'help.revoke',
       'help.workflow_run', 'help.workflow_cancel', 'help.tabs',
+      // remote-runner 下放开启时条件替换 /adopt、/detach 原生帮助，命令本身仍在 schema（#3469/#3481）
+      'help.remote_runner_adopt', 'help.remote_runner_detach',
     ]);
     for (const key of used) {
       if (/^help\.heading_/.test(key)) continue; // 节标题

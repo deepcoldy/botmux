@@ -1,6 +1,7 @@
 /**
  * Session cost calculator — computes token usage from JSONL logs.
  */
+import { createHash } from 'node:crypto';
 import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readSync, statSync, type Stats } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -11,7 +12,9 @@ import { findAidenLatestCheckpointByBotmuxSessionId, findAidenLatestCheckpointBy
 import {
   __resetTranscriptResolverCacheForTest,
   cachedTranscriptPathLookup,
+  kimiEnvForBot,
   resolveSessionTranscriptPath,
+  resolveSessionTranscriptPaths,
 } from '../services/transcript-resolver.js';
 import { scanJsonlFromFd, scanJsonlFromOffset, type JsonlCursor } from '../services/jsonl-cursor.js';
 import { estimateCostCny, type ResolvedModelPricing } from '../services/model-pricing.js';
@@ -25,11 +28,14 @@ import { readAntigravityTokenUsage } from '../services/antigravity-usage.js';
 import { readZcodeUsage } from '../services/zcode-usage.js';
 import { readZcodeSessionMarker, zcodeSessionDbPath } from '../services/zcode-session.js';
 import { readMinimaxUsage } from '../services/minimax-usage.js';
+import { readAtomcodeUsage } from '../services/atomcode-usage.js';
 import { readCursorUsage } from '../services/cursor-usage.js';
+import { readKimiModelContextWindow } from '../services/kimi-transcript.js';
 import { cursorConfigDirForBot } from '../services/cursor-paths.js';
 import { getBot } from '../bot-registry.js';
 import { botOneShotEnv } from './session-env-resolve.js';
 import { config } from '../config.js';
+import type { ModelTokenUsage } from '../services/model-token-usage.js';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -45,6 +51,9 @@ export interface SessionCost {
 export interface SessionTokenUsage extends SessionCost, SessionTokenUsageSnapshot {
   in: number;
   out: number;
+  /** Cumulative native execution-model attribution (when the CLI exposes it). */
+  models?: ModelTokenUsage[];
+  nativeCheckpoint?: string;
 }
 
 /** Latest Context Usage reported by the Agent CLI. A missing window means the
@@ -72,18 +81,29 @@ export interface SessionUsageSnapshot {
   model?: string;
   reasoningEffort?: string;
   costCny?: number;
+  /** Cumulative provider credit consumption (e.g. Qoder hosted subscription models). */
+  credits?: number;
+  /**
+   * Claude Code only: true when the latest `system/compact_boundary` marker is
+   * later in the transcript than the last main-chain context usage. In the
+   * window after `/compact` and before the next API response the statusline
+   * emits all-zero `current_usage` with the SAME session id/path, while
+   * `context.usedTokens` is still the pre-compact measurement; aggregation
+   * must not feed that stale value into a placeholder-zero fallback. False
+   * once a post-compact usage exists, and always absent/false for other CLIs.
+   */
+  contextCompactResetPending?: boolean;
 }
 
-/** What `SessionUsageSnapshot.context` was measured from, for `botmux observe`
- *  (Claude Code and Codex only). Kept out of the snapshot itself so the card
- *  pipeline keeps seeing exactly the shape it always did. `measuredAtMs` is the
- *  transcript entry's own timestamp (file mtime only when the entry carries
- *  none). `compactions` is null when it cannot be counted reliably (e.g. an
- *  oversized Codex rollout with no incremental cursor yet) — unknown, never 0. */
+/** What `SessionUsageSnapshot.context` was measured from, for `botmux observe`.
+ *  Kept out of the snapshot itself so the card pipeline keeps seeing exactly the
+ *  shape it always did. `measuredAtMs` is the transcript entry's own timestamp,
+ *  or a file-mtime upper bound for native formats without per-entry timestamps.
+ *  `compactions` is null when it cannot be counted reliably — unknown, never 0. */
 export interface SessionContextObservation {
   measuredAtMs: number;
   compactions: number | null;
-  source: 'claude-transcript' | 'codex-rollout';
+  source: 'claude-transcript' | 'codex-rollout' | 'atomcode-index';
 }
 
 export interface SessionTokenUsageQuery {
@@ -269,6 +289,14 @@ interface TokenUsageAggregate {
   /** `system/compact_boundary` entries seen (Claude Code). Codex compactions are
    *  counted separately — see services/codex-compaction-count.ts. */
   compactions: number;
+  /** Monotonic fold ordinal of every Claude entry line (order within one read). */
+  lineOrdinal: number;
+  /** Fold ordinal of the latest `system/compact_boundary` marker (0 = none). */
+  lastCompactBoundaryOrdinal: number;
+  /** Fold ordinal of the latest main-chain assistant usage that set
+   *  `latestContextUsage` (0 = none). Comparing the two ordinals tells whether
+   *  the last context measurement predates the latest compact reset. */
+  lastContextUsageOrdinal: number;
   latestCodexUsageSource: UsageSourceRecord | null;
   latestContextUsageSource: UsageSourceRecord | null;
   modelSource: UsageSourceRecord | null;
@@ -282,10 +310,15 @@ interface TokenUsageAggregate {
 
 /** Per-CLI transcript dialect. Each kind only counts the events that dialect
  *  defines as billable turns — no cross-CLI guessing on usage-shaped lines. */
-type UsageKind = 'claude' | 'codex' | 'coco' | 'pi' | 'grok' | 'generic';
+type UsageKind = 'claude' | 'codex' | 'coco' | 'pi' | 'grok' | 'kimi' | 'generic';
 
 interface UsageSourceRecord {
   offset: number;
+  checkpoint: string;
+}
+
+function checkpointHash(line: string): string {
+  return createHash('sha256').update(line).digest('hex');
 }
 
 const CODEX_USAGE_SOURCE_RECORD_MAX_BYTES = 64 * 1024;
@@ -295,6 +328,7 @@ function sourceRecordForLine(line: string, lineStart: number | undefined): Usage
   if (Buffer.byteLength(line, 'utf8') > CODEX_USAGE_SOURCE_RECORD_MAX_BYTES) return null;
   return {
     offset: lineStart,
+    checkpoint: checkpointHash(line),
   };
 }
 
@@ -320,6 +354,8 @@ function usageKindForCli(cliId: SessionTokenUsageQuery['cliId']): UsageKind {
       return 'pi';
     case 'grok':
       return 'grok';
+    case 'kimi':
+      return 'kimi';
     default:
       return 'generic';
   }
@@ -337,6 +373,9 @@ function newTokenUsageAggregate(): TokenUsageAggregate {
     latestContextUsage: null,
     latestContextAtMs: null,
     compactions: 0,
+    lineOrdinal: 0,
+    lastCompactBoundaryOrdinal: 0,
+    lastContextUsageOrdinal: 0,
     latestCodexUsageSource: null,
     latestContextUsageSource: null,
     modelSource: null,
@@ -349,12 +388,16 @@ function newTokenUsageAggregate(): TokenUsageAggregate {
 /** Claude Code / Seed: one JSONL line per content block; blocks of the same
  *  turn repeat the same message.id and usage snapshot — count once per id. */
 function foldClaudeLine(agg: TokenUsageAggregate, seenMessageIds: Set<string>, entry: any): void {
+  agg.lineOrdinal += 1;
   // A compaction leaves exactly one system/compact_boundary marker (the summary
   // and the post-compact messages are separate lines), so each marker is one
   // compaction. It does not touch the latest context measurement: the next
-  // assistant message supersedes it.
+  // assistant message supersedes it. The marker's fold ordinal is recorded so
+  // callers can tell the post-/compact all-zero statusline window (same native
+  // session identity, but the last usage is pre-compact) from a live session.
   if (entry?.type === 'system' && entry?.subtype === 'compact_boundary') {
     agg.compactions++;
+    agg.lastCompactBoundaryOrdinal = agg.lineOrdinal;
     return;
   }
   // A *real* new prompt starts a new user turn → reset the per-turn delta.
@@ -406,6 +449,7 @@ function foldClaudeLine(agg: TokenUsageAggregate, seenMessageIds: Set<string>, e
   if (contextTokens > 0 && entry.isSidechain !== true) {
     agg.latestContextUsage = { usedTokens: contextTokens };
     agg.latestContextAtMs = entryTimestampMs(entry);
+    agg.lastContextUsageOrdinal = agg.lineOrdinal;
   }
   if (!agg.model && typeof msg.model === 'string') agg.model = msg.model;
   agg.turns++;
@@ -600,6 +644,65 @@ function foldGrokLine(agg: TokenUsageAggregate, entry: any): void {
   agg.turns++;
 }
 
+/** Kimi Code main-agent wire log (`agents/main/wire.jsonl`, see
+ *  services/kimi-transcript.ts). `usage.record` is the single billed source:
+ *  one record per model call, including the compaction call
+ *  (`usageScope: "session"`). The same numbers are mirrored on `step.end` and
+ *  message metadata and must not be added again. Sub-agents log to their own
+ *  files and are not counted, like the other CLIs' main-transcript totals.
+ *  `token_counting.measured` / `.rebased` (after compaction) carry the current
+ *  context size; `llm.request` the model alias and thinking effort. */
+function foldKimiLine(agg: TokenUsageAggregate, entry: any): void {
+  if (!entry || typeof entry !== 'object') return;
+  if (typeof entry.agentId === 'string' && entry.agentId !== 'main') return;
+  switch (entry.type) {
+    case 'turn.prompt':
+      agg.turnInputTokens = 0;
+      agg.turnOutputTokens = 0;
+      return;
+    case 'llm.request': {
+      if (entry.kind !== undefined && entry.kind !== 'loop') return;
+      const model = firstNonEmptyString(entry.modelAlias, entry.model);
+      if (model) agg.model = model;
+      const effort = firstNonEmptyString(entry.thinkingEffort);
+      if (effort) agg.reasoningEffort = effort;
+      return;
+    }
+    case 'token_counting.measured':
+    case 'token_counting.rebased': {
+      const tokens = num(entry.tokens);
+      if (tokens > 0) {
+        agg.latestContextUsage = { usedTokens: tokens };
+        agg.latestContextAtMs = num(entry.time) > 0 ? num(entry.time) : null;
+      }
+      return;
+    }
+    case 'usage.record': {
+      const u = entry.usage;
+      if (!u || typeof u !== 'object') return;
+      const input = num(u.inputOther);
+      const output = num(u.output);
+      const cacheRead = num(u.inputCacheRead);
+      const cacheCreate = num(u.inputCacheCreation);
+      agg.inputTokens += input;
+      agg.outputTokens += output;
+      agg.cacheReadTokens += cacheRead;
+      agg.cacheCreateTokens += cacheCreate;
+      // Same "this turn" convention as Claude: new prompt-side tokens (cache
+      // reads only re-read context) plus output.
+      agg.turnInputTokens += input + cacheCreate;
+      agg.turnOutputTokens += output;
+      const model = firstNonEmptyString(entry.model);
+      if (model && !agg.model) agg.model = model;
+      agg.turns++;
+      return;
+    }
+  }
+}
+
+/** Wire records the Kimi fold reads; other (often large) lines skip JSON.parse. */
+const KIMI_USAGE_LINE_RE = /"(?:usage\.record|turn\.prompt|token_counting\.(?:measured|rebased)|llm\.request)"/;
+
 function foldPiLine(agg: TokenUsageAggregate, seenMessageIds: Set<string>, entry: any): void {
   if (entry?.type !== 'message' || entry?.message?.role !== 'assistant') return;
   const msg = entry.message;
@@ -675,6 +778,8 @@ function foldUsageLine(
       return foldPiLine(agg, seenMessageIds, entry);
     case 'grok':
       return foldGrokLine(agg, entry);
+    case 'kimi':
+      return foldKimiLine(agg, entry);
     case 'generic':
       return foldGenericLine(agg, seenMessageIds, entry);
   }
@@ -778,6 +883,7 @@ const warnedOversizedUsageFiles = new Set<string>();
 
 export function __resetSessionUsageCachesForTest(): void {
   usageFileCache.clear();
+  usageRecoveryCursor.clear();
   warnedOversizedUsageFiles.clear();
   piModelsCache = null;
   __resetCodexCompactionCountForTest();
@@ -805,6 +911,7 @@ function foldUsageJsonLine(
   lineStart?: number,
 ): void {
   if (!line.trim()) return;
+  if (kind === 'kimi' && !KIMI_USAGE_LINE_RE.test(line)) return;
   try {
     const entry = JSON.parse(line);
     if (kind !== 'codex') {
@@ -1171,7 +1278,13 @@ function readCodexTokenAggregateCached(
   return { agg: previewAgg, result };
 }
 
-function readSessionTokenAggregateCached(path: string, kind: CachedUsageKind, opts?: { fresh?: boolean }): UsageReadResult | null {
+function sameFileGrew(before: Stats, after: Stats | null): boolean {
+  return !!after && after.isFile() && before.dev === after.dev && before.ino === after.ino && after.size > before.size;
+}
+
+function readSessionTokenAggregateCached(
+  path: string, kind: CachedUsageKind, opts?: { fresh?: boolean }, retryAfter?: Stats,
+): UsageReadResult | null {
   const key = `${kind}:${path}`;
   let st: Stats | null = null;
   try {
@@ -1179,6 +1292,7 @@ function readSessionTokenAggregateCached(path: string, kind: CachedUsageKind, op
   } catch {
     st = null;
   }
+  if (retryAfter && !sameFileGrew(retryAfter, st)) return null;
 
   if (!st) {
     usageFileCache.delete(key);
@@ -1208,17 +1322,21 @@ function readSessionTokenAggregateCached(path: string, kind: CachedUsageKind, op
     return readCodexTokenAggregateCached(key, path, st, cached, now);
   }
 
-  if (st.size > MAX_USAGE_TRANSCRIPT_BYTES) {
+  const incremental = cached && cached.offset > 0 && canReuseUsageCache(cached, st) ? cached : undefined;
+  const oversizedClaude = kind === 'claude' && st.size > MAX_USAGE_TRANSCRIPT_BYTES;
+  const scanBytes = st.size - (oversizedClaude ? incremental?.offset ?? 0 : 0);
+  if (scanBytes > MAX_USAGE_TRANSCRIPT_BYTES) {
     // Warn once per transcript, not per observed size: an actively-growing
     // oversized file would otherwise re-warn and leak a Set entry every reparse.
     if (!warnedOversizedUsageFiles.has(key)) {
       warnedOversizedUsageFiles.add(key);
       logger.warn(
         `Skipping token usage scan for oversized transcript ${path} ` +
-        `(${st.size} bytes > ${MAX_USAGE_TRANSCRIPT_BYTES} bytes)`,
+        `(${scanBytes} bytes > ${MAX_USAGE_TRANSCRIPT_BYTES} bytes)`,
       );
     }
-    if (cached) return { agg: cached.previewAgg, result: cached.result };
+    if (cached && (!oversizedClaude || incremental)) return { agg: cached.previewAgg, result: cached.result };
+    if (oversizedClaude) usageFileCache.delete(key);
     return { agg: newTokenUsageAggregate(), result: null };
   }
 
@@ -1241,11 +1359,11 @@ function readSessionTokenAggregateCached(path: string, kind: CachedUsageKind, op
   let state: TokenUsageAggregate;
   let seenMessageIds: Set<string>;
   let baseOffset: number;
-  if (cached && cached.offset > 0 && canReuseUsageCache(cached, st)) {
+  if (incremental) {
     // Append-only growth: continue folding from the durable frontier.
-    state = cached.state;
-    seenMessageIds = cached.seenMessageIds;
-    baseOffset = cached.offset;
+    state = oversizedClaude ? cloneAggregate(incremental.state) : incremental.state;
+    seenMessageIds = oversizedClaude ? new Set(incremental.seenMessageIds) : incremental.seenMessageIds;
+    baseOffset = incremental.offset;
   } else {
     state = newTokenUsageAggregate();
     seenMessageIds = new Set();
@@ -1255,12 +1373,19 @@ function readSessionTokenAggregateCached(path: string, kind: CachedUsageKind, op
   let scanError: unknown = null;
   const scanned = scanJsonlFromOffset(path, baseOffset, {
     endOffset: st.size,
+    ...(oversizedClaude ? { expectedStat: st } : {}),
     onLine: (line, lineStart) => foldUsageJsonLine(kind, state, seenMessageIds, line, lineStart),
     onError: (error) => { scanError = error; },
   });
   if (!scanned) {
-    logger.error(`Failed to read transcript slice ${path}: ${scanError instanceof Error ? scanError.message : String(scanError)}`);
-    usageFileCache.delete(key);
+    if (scanError) logger.error(`Failed to read transcript slice ${path}: ${scanError instanceof Error ? scanError.message : String(scanError)}`);
+    if (!oversizedClaude) usageFileCache.delete(key);
+    if (oversizedClaude && !scanError && incremental) {
+      if (!retryAfter) return readSessionTokenAggregateCached(path, kind, { fresh: true }, st);
+      try {
+        if (sameFileGrew(st, statSync(path))) return { agg: incremental.previewAgg, result: incremental.result };
+      } catch { return null; }
+    }
     return null;
   }
   const completeBytes = scanned.newOffset - baseOffset;
@@ -1432,6 +1557,7 @@ function readSessionUsage(q: SessionTokenUsageQuery): UsageReadResult | null {
   if (!resolved || !existsSync(resolved.path)) return null;
   const cached = readSessionTokenAggregateCached(resolved.path, usageKindForCli(q.cliId), { fresh: q.fresh });
   const read = cached ? { ...cached, transcriptPath: resolved.path } : cached;
+  if (q.cliId === 'kimi' && read) return withKimiContextWindow(read, kimiEnvForBot(q.larkAppId));
   if (q.cliId !== 'grok' || !read) return read;
   // signals.json is a small rewritten snapshot beside updates.jsonl. Read it
   // on every card refresh: the append-only JSONL cache may legitimately be
@@ -1486,9 +1612,142 @@ function readSessionUsage(q: SessionTokenUsageQuery): UsageReadResult | null {
   return { agg, result, transcriptPath: resolved.path };
 }
 
-export function getSessionTokenUsage(q: SessionTokenUsageQuery): SessionTokenUsage | null {
+/** Kimi's context window is per model in its config.toml; read it on every
+ *  refresh (small file) so a model switch is reflected immediately. */
+function withKimiContextWindow(read: UsageReadResult, env: NodeJS.ProcessEnv): UsageReadResult {
+  const used = read.agg.latestContextUsage?.usedTokens;
+  if (!used || used <= 0) return read;
+  const windowTokens = readKimiModelContextWindow(read.agg.model || undefined, env);
+  if (!windowTokens) return read;
+  const agg = cloneAggregate(read.agg);
+  agg.latestContextUsage = {
+    usedTokens: used,
+    windowTokens,
+    percentUsed: Math.round(Math.max(0, Math.min(1, used / windowTokens)) * 100),
+  };
+  return { ...read, agg };
+}
+
+// Cache the last verified checkpoint so ordinary turns only read the new tail.
+const usageRecoveryCursor = new Map<string, {
+  dev: number; ino: number; offset: number; line: string; model: string;
+}>();
+
+/** Recover only a complete, monotone interval anchored by an exact native checkpoint. */
+export function getSessionUsageRecovery(
+  q: SessionTokenUsageQuery, previous: SessionTokenUsage, current: SessionTokenUsage,
+): Array<{ at: Date; usage: SessionTokenUsage; reset?: true }> | null {
+  if (q.cliId !== 'codex' && q.cliId !== 'traex') return null;
+  const fields = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheCreateTokens'] as const;
+  const equal = (a: SessionTokenUsage, b: SessionTokenUsage) => fields.every(k => a[k] === b[k]);
+  const recover = (paths: string[], resume?: typeof cursor) => {
+    const aggregate = newTokenUsageAggregate();
+    const recovered: Array<{ at: Date; usage: SessionTokenUsage; reset?: true }> = [];
+    let last = previous;
+    let anchored = false;
+    let previousAt: number | null = null;
+    let checkpoint: typeof cursor;
+    let invalid = false;
+    let remainingScanBytes = MAX_USAGE_TRANSCRIPT_BYTES;
+    const seenCheckpoints = new Set<string>();
+    for (const path of paths) {
+      const st = statSync(path);
+      if (resume && (st.dev !== resume.dev || st.ino !== resume.ino)) return null;
+      const fromOffset = resume?.offset ?? 0;
+      const scanBytes = Math.max(0, st.size - fromOffset);
+      if (scanBytes > remainingScanBytes) return null;
+      remainingScanBytes -= scanBytes;
+      const priorSegmentEnd = anchored ? previousAt : null;
+      // Model context belongs to this segment. A prior segment cannot supply it.
+      aggregate.model = resume?.model ?? '';
+      const scan = scanJsonlFromOffset(path, fromOffset, { endOffset: st.size, onLine(line, offset) {
+        if (invalid || !line.trim()) return;
+        if (resume && offset === resume.offset && line !== resume.line) { invalid = true; return; }
+        let entry: any;
+        try { entry = JSON.parse(line); } catch { invalid = anchored; return; }
+        foldCodexLine(aggregate, entry, () => null);
+        const usage = extractCodexTokenCountUsage(entry);
+        if (!usage) return;
+        usage.nativeCheckpoint = checkpointHash(line);
+        usage.model = firstNonEmptyString(entry.payload.context?.model, aggregate.model) ?? '';
+        const ms = entryTimestampMs(entry);
+        if (!anchored) {
+          seenCheckpoints.add(usage.nativeCheckpoint);
+          anchored = equal(usage, previous)
+            && (!previous.nativeCheckpoint || usage.nativeCheckpoint === previous.nativeCheckpoint);
+          if (anchored) previousAt = ms;
+          return;
+        }
+        if (seenCheckpoints.has(usage.nativeCheckpoint)) {
+          // A continuation may replay history across counter resets. Native row
+          // identity, not cumulative totals, distinguishes replay from new usage.
+          // Keep the cursor with the newest physical copy of the current point.
+          if (equal(usage, last) && usage.nativeCheckpoint === last.nativeCheckpoint) {
+            checkpoint = { dev: st.dev, ino: st.ino, offset, line, model: aggregate.model };
+          }
+          return;
+        }
+        seenCheckpoints.add(usage.nativeCheckpoint);
+        if (ms !== null && priorSegmentEnd !== null && ms <= priorSegmentEnd
+          && fields.every(k => usage[k] <= last[k])) return;
+        if (equal(usage, last)) {
+          last = usage;
+          checkpoint = { dev: st.dev, ino: st.ino, offset, line, model: aggregate.model };
+          return;
+        }
+        if (ms === null || (previousAt !== null && ms < previousAt)) {
+          invalid = true; return;
+        }
+        const reset = fields.some(k => usage[k] < last[k]);
+        if (reset && !previous.nativeCheckpoint) {
+          // Legacy totals alone cannot disambiguate the same checkpoint across resets.
+          invalid = true;
+          return;
+        }
+        recovered.push({ at: new Date(ms), usage, ...(reset ? { reset: true as const } : {}) });
+        checkpoint = { dev: st.dev, ino: st.ino, offset, line, model: aggregate.model };
+        last = usage;
+        previousAt = ms;
+      } });
+      // A trailing partial record is not durable. It cannot veto an interval
+      // whose final current checkpoint is proved by complete records below.
+      if (!scan || invalid) return null;
+    }
+    if (!anchored || !equal(last, current)
+      || (current.nativeCheckpoint && last.nativeCheckpoint !== current.nativeCheckpoint)) return null;
+    return { recovered, checkpoint };
+  };
+  const path = resolveSessionTranscriptPath(q)?.path;
+  if (!path) return null;
+  const cursor = usageRecoveryCursor.get(path);
+  try {
+    const result = (cursor && recover([path], cursor)) || recover(resolveSessionTranscriptPaths(q));
+    if (!result) return null;
+    if (result.checkpoint) {
+      if (usageRecoveryCursor.size >= USAGE_FILE_CACHE_MAX_ENTRIES && !usageRecoveryCursor.has(path)) {
+        usageRecoveryCursor.delete(usageRecoveryCursor.keys().next().value!);
+      }
+      usageRecoveryCursor.set(path, result.checkpoint);
+    }
+    return result.recovered;
+  } catch { return null; }
+}
+
+export function getSessionTokenUsage(q: SessionTokenUsageQuery, includeCheckpoint = false): SessionTokenUsage | null {
+  if (q.cliId === 'atomcode') {
+    const { snapshot, transcriptPath } = readAtomcodeSessionUsage(q);
+    if (!snapshot.tokens) return null;
+    return includeCheckpoint && transcriptPath
+      ? {
+          ...snapshot.tokens,
+          nativeCheckpoint: createHash('sha256').update(`atomcode-index\0${transcriptPath}`).digest('hex'),
+        }
+      : snapshot.tokens;
+  }
   if (q.cliId === 'minimax' || q.cliId === 'cursor') return getSessionUsageSnapshot(q).tokens;
-  return readSessionUsage(q)?.result ?? null;
+  const read = readSessionUsage(q);
+  const checkpoint = includeCheckpoint ? read?.agg.latestCodexUsageSource?.checkpoint : undefined;
+  return read?.result && checkpoint ? { ...read.result, nativeCheckpoint: checkpoint } : read?.result ?? null;
 }
 
 /** Provenance of the latest context measurement for `botmux observe`: only the
@@ -1515,6 +1774,24 @@ function observeContext(q: SessionTokenUsageQuery, read: UsageReadResult): Sessi
   return { measuredAtMs: Math.round(measuredAtMs), compactions, source: 'codex-rollout' };
 }
 
+function readAtomcodeSessionUsage(q: SessionTokenUsageQuery): {
+  snapshot: SessionUsageSnapshot;
+  transcriptPath?: string;
+} {
+  const resolved = resolveSessionTranscriptPath(q);
+  const snapshot = resolved && q.cliSessionId
+    ? readAtomcodeUsage(resolved.path, q.cliSessionId, q.fresh)
+    : null;
+  const costCny = snapshot?.tokens ? estimateCostCny(snapshot.tokens, q.pricing) : null;
+  return {
+    snapshot: {
+      ...(snapshot ?? { context: null, tokens: null, turnTokens: null }),
+      ...(costCny !== null && Number.isFinite(costCny) ? { costCny } : {}),
+    },
+    ...(resolved ? { transcriptPath: resolved.path } : {}),
+  };
+}
+
 export function getSessionUsageSnapshot(q: SessionTokenUsageQuery): SessionUsageSnapshot {
   if (q.cliId === 'cursor') {
     return readCursorUsage(cursorConfigDirForBot(q.larkAppId), config.session.dataDir,
@@ -1527,17 +1804,33 @@ export function getSessionUsageSnapshot(q: SessionTokenUsageQuery): SessionUsage
     return { ...(snapshot ?? { context: null, tokens: null, turnTokens: null }),
       ...(costCny !== null && Number.isFinite(costCny) ? { costCny } : {}) };
   }
+  if (q.cliId === 'atomcode') return readAtomcodeSessionUsage(q).snapshot;
   return usageSnapshotFromRead(q, readSessionUsage(q));
 }
 
-/** One transcript read feeding BOTH the cumulative token totals and the
- *  context gauge plus its provenance (`botmux observe` rows). Same file cache
- *  as getSessionUsageSnapshot, so asking for the extra provenance never costs a
- *  second scan. CLIs other than Claude Code / Codex get no observation. */
+/** One native read feeding BOTH the cumulative token totals and the context
+ *  gauge plus its provenance (`botmux observe` rows). Asking for the extra
+ *  provenance never costs a second native read. CLIs without a supported
+ *  absolute context measurement get no observation. */
 export function getSessionUsageWithContext(q: SessionTokenUsageQuery): {
   snapshot: SessionUsageSnapshot;
   contextObservation?: SessionContextObservation;
 } {
+  if (q.cliId === 'atomcode') {
+    const { snapshot, transcriptPath } = readAtomcodeSessionUsage(q);
+    let contextObservation: SessionContextObservation | undefined;
+    if (transcriptPath && snapshot.context && snapshot.context.usedTokens > 0) {
+      try {
+        const measuredAtMs = statSync(transcriptPath).mtimeMs;
+        if (Number.isFinite(measuredAtMs) && measuredAtMs > 0) {
+          contextObservation = {
+            measuredAtMs: Math.round(measuredAtMs), compactions: null, source: 'atomcode-index',
+          };
+        }
+      } catch { /* The file may have rotated after the read; omit unproven context. */ }
+    }
+    return { snapshot, ...(contextObservation ? { contextObservation } : {}) };
+  }
   if (q.cliId === 'cursor' || q.cliId === 'minimax') return { snapshot: getSessionUsageSnapshot(q) };
   const read = readSessionUsage(q);
   const contextObservation = read ? observeContext(q, read) : undefined;
@@ -1563,11 +1856,17 @@ function usageSnapshotFromRead(q: SessionTokenUsageQuery, read: UsageReadResult 
     context: agg?.latestContextUsage ?? null,
     tokens: read?.result ?? null,
     turnTokens,
+    // Compact-order signal is only folded for the Claude transcript dialect
+    // (claude-code / seed / relay); omit it for other CLIs so their snapshot
+    // shape stays exactly as before.
+    ...(agg && (q.cliId === 'claude-code' || q.cliId === 'seed' || q.cliId === 'relay')
+      ? { contextCompactResetPending: agg.lastCompactBoundaryOrdinal > agg.lastContextUsageOrdinal }
+      : {}),
     // Grok exposes a stable user-facing primaryModelId in signals.json.
     // Keep other CLIs unchanged: Relay-family transcript model strings may
     // be internal routing codes and intentionally never surface on cards.
-    ...((q.cliId === 'grok' || q.cliId === 'zcode') && agg?.model ? { model: agg.model } : {}),
-    ...((q.cliId === 'grok' || q.cliId === 'zcode') && agg?.reasoningEffort ? { reasoningEffort: agg.reasoningEffort } : {}),
+    ...((q.cliId === 'grok' || q.cliId === 'zcode' || q.cliId === 'kimi') && agg?.model ? { model: agg.model } : {}),
+    ...((q.cliId === 'grok' || q.cliId === 'zcode' || q.cliId === 'kimi') && agg?.reasoningEffort ? { reasoningEffort: agg.reasoningEffort } : {}),
     ...(costCny !== null && Number.isFinite(costCny) ? { costCny } : {}),
   };
 }

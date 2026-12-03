@@ -1,7 +1,9 @@
+import { REPORT_RELAY_CONNECTOR_ID } from '../services/trigger-types.js';
 import { createHash } from 'node:crypto';
 import type { VcMeetingLiveManagedOrigin } from '../services/vc-meeting-send-policy.js';
 import { authorizeSessionScopedIpc } from './daemon-ipc-session-auth.js';
-import { resolveVerifiedDispatchReportTarget } from './dispatch-report-binding.js';
+import { resolveVerifiedDispatchReportTarget, type SignedDispatchReportBinding } from './dispatch-report-binding.js';
+import { REPORT_SOURCE_REPLY_ROUTE } from './report-source-reply.js';
 import type { ProjectWorkstreamStatus } from '../services/project-group-store.js';
 
 export const REPORT_SESSION_RELAY_ROUTE = '/api/report-relay';
@@ -17,6 +19,11 @@ export interface ReportSessionRelaySessionView {
   receiver: boolean;
   scope?: 'thread' | 'chat';
   rootMessageId?: string;
+  /** Host-derived source owner identity. A caller-selectable field in the
+   * request body never supplies imported-workstream authority. */
+  ownerKey?: string;
+  /** Host-monotonic route epoch, distinct from worker/native restarts. */
+  routeRevision?: number;
   liveOrigin?: VcMeetingLiveManagedOrigin;
   quoteTargetId?: string;
   currentReplyTarget?: { rootMessageId?: string; turnId?: string };
@@ -66,6 +73,7 @@ export type ReportSessionRelayDecision =
       relayFallback?: true;
       publishTo?: 'thread' | 'chat';
       deliveryKey?: string;
+      replyBinding?: SignedDispatchReportBinding;
       projectUpdate: {
         status?: ProjectWorkstreamStatus;
         progress?: number;
@@ -83,6 +91,10 @@ export function prepareAutomaticDispatchReport(input: {
   dispatchRoot?: string;
   sourceSessionId: string;
   sourceLarkAppId: string;
+  /** Imported sources need the same owner proof as explicit reports. Legacy
+   * dispatched topics do not require this new field. */
+  sourceOwnerKey?: string;
+  sourceRouteRevision?: number;
   content: string;
 }): Extract<ReportSessionRelayDecision, { ok: true }> | undefined {
   if (!input.dispatchRoot || !input.content.trim()) return undefined;
@@ -90,6 +102,10 @@ export function prepareAutomaticDispatchReport(input: {
     secret: input.bindingSecret, dispatchRoot: input.dispatchRoot });
   if (!resolved.ok || resolved.binding.targetSessionId === input.sourceSessionId) return undefined;
   const binding = resolved.binding;
+  if (binding.attachment && (binding.attachment.sourceSessionId !== input.sourceSessionId
+    || binding.attachment.sourceLarkAppId !== input.sourceLarkAppId
+    || binding.attachment.ownerKey !== input.sourceOwnerKey
+    || binding.attachment.sourceRouteRevision !== input.sourceRouteRevision)) return undefined;
   return {
     ok: true,
     source: { sessionId: input.sourceSessionId, larkAppId: input.sourceLarkAppId },
@@ -264,6 +280,17 @@ export function authorizeReportSessionRelayRequest(
     };
   }
 
+  if (resolved.binding.reply && current.larkAppId !== resolved.binding.reply.reporterLarkAppId) {
+    return { ok: false, status: 403, error: 'report_reply_reporter_mismatch' };
+  }
+  const attachment = resolved.binding.attachment;
+  if (attachment && (attachment.sourceSessionId !== current.sessionId
+    || attachment.sourceLarkAppId !== current.larkAppId
+    || attachment.ownerKey !== current.ownerKey
+    || attachment.sourceRouteRevision !== current.routeRevision)) {
+    return { ok: false, status: 403, error: 'dispatch_attachment_source_mismatch' };
+  }
+
   return {
     ok: true,
     source: { sessionId: current.sessionId, larkAppId: current.larkAppId, chatId: current.chatId },
@@ -277,6 +304,8 @@ export function authorizeReportSessionRelayRequest(
     sourceName: resolved.binding.sourceName,
     content,
     delivery,
+    ...(resolved.binding.reply && delivery === 'relay' && projectStatus === 'completed'
+      ? { replyBinding: (input.registry[dispatchRoot] as { reportBinding: SignedDispatchReportBinding }).reportBinding } : {}),
     ...(verified.relayFallback ? { relayFallback: true as const } : {}),
     ...(delivery !== 'relay' ? {
       publishTo,
@@ -379,13 +408,21 @@ export function authorizeReportRelayFallbackPublication(
   };
 }
 
-/** Whether a registry miss should publish instead of failing: only when the
- * caller named the dispatch root. An implicit candidate miss is an ordinary
- * report, which the CLI places itself. */
-export function wantsReportRelayFallbackOnMissingTarget(raw: unknown): boolean {
+/** Whether a registry miss should publish the marked card instead of failing.
+ *
+ * The topic is a dispatch topic when the caller named the root (`--dispatch-root`,
+ * copied from a dispatch brief) OR the daemon holds a signed kickoff bound into
+ * this exact topic for this bot. The second leg makes an auto-inferred root
+ * behave exactly like a named one. A miss with neither is an ordinary topic
+ * (e.g. a same-topic handoff), which the CLI reports there itself. */
+export function wantsReportRelayFallbackOnMissingTarget(
+  raw: unknown,
+  evidence: { dispatchKickoffBound: boolean },
+): boolean {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
   const body = raw as Record<string, unknown>;
-  return body.relayFallback === 'publish' && body.explicitDispatchRoot === true;
+  return body.relayFallback === 'publish'
+    && (body.explicitDispatchRoot === true || evidence.dispatchKickoffBound);
 }
 
 export function buildRelayFallbackReportMarkdown(
@@ -439,14 +476,19 @@ export function resolveReportRelayFallbackTarget(input: {
   originalSession?: ReportSessionRelayTargetView;
   sessions: readonly ReportSessionRelayTargetView[];
 }): ReportSessionRelayFallbackDecision {
-  if (input.originalTarget.scope === 'thread') {
+  const original = input.originalSession;
+  const signedChatId = input.originalTarget.chatId;
+  const recordedChatId = original?.chatId;
+  const originalChatId = signedChatId ?? recordedChatId;
+  // 持久行可以补充旧绑定缺失的 scope/chat，但不能推翻已签字段；原会话实际是
+  // thread 时也不能借旧绑定缺少 scope 而落到同群 chat 会话。
+  if (input.originalTarget.scope === 'thread' || original?.scope === 'thread') {
     return {
       ok: false,
       error: 'fallback_scope_unsupported',
-      ...(input.originalTarget.chatId ? { originalChatId: input.originalTarget.chatId } : {}),
+      ...(originalChatId ? { originalChatId } : {}),
     };
   }
-  const original = input.originalSession;
   if (original && original.sessionId !== input.originalTarget.sessionId) {
     return { ok: false, error: 'fallback_not_applicable' };
   }
@@ -454,7 +496,6 @@ export function resolveReportRelayFallbackTarget(input: {
     return { ok: false, error: 'original_session_not_closed' };
   }
 
-  const originalChatId = original?.chatId ?? input.originalTarget.chatId;
   if (!originalChatId || !/^oc_[A-Za-z0-9_-]{1,128}$/.test(originalChatId)) {
     return { ok: false, error: 'original_chat_unproven' };
   }
@@ -508,13 +549,18 @@ export function buildOrchestratorReportTrigger(
   meta: { requestId: string; receivedAt: string; turnIdempotencyKey?: string; publishedMessageId?: string },
   target = decision.target,
 ): Record<string, unknown> {
+  // Report wakes are synthetic turns. Shared chat-scope copies the last human
+  // topic onto them, and /api/trigger has no stableTurnId, so this flag arms
+  // loud final suppression: the transcript fallback is dropped, including when
+  // the model sent nothing. An explicit `botmux send` is a separate delivery
+  // and still reaches the topic the model addressed.
+  const options: Record<string, unknown> = { suppressFinalOutput: true };
+  if (meta.turnIdempotencyKey) options.turnIdempotencyKey = meta.turnIdempotencyKey;
   return {
-    ...(meta.turnIdempotencyKey ? { options: {
-      turnIdempotencyKey: meta.turnIdempotencyKey,
-    } } : {}),
+    options,
     source: {
       type: 'ui',
-      connectorId: 'botmux-report',
+      connectorId: REPORT_RELAY_CONNECTOR_ID,
       requestId: meta.requestId,
       receivedAt: meta.receivedAt,
     },
@@ -572,6 +618,20 @@ export async function deliverReportSessionRelay(input: {
 }): Promise<{ status: number; body: Record<string, unknown> }> {
   const { decision } = input;
   if (input.beforeWrite) await input.beforeWrite();
+  if (decision.replyBinding) {
+    const direct = await input.fetchTarget(REPORT_SOURCE_REPLY_ROUTE, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ dispatchRoot: decision.dispatchRoot, binding: decision.replyBinding,
+        sourceLarkAppId: decision.source.larkAppId, content: decision.content }),
+    });
+    const body = await direct.json().catch(() => ({})) as Record<string, unknown>;
+    // 新输入或取消到达后，由原会话处理结果；未知的发布结果不切换出口。
+    if (direct.status !== 409 || body.error !== 'report_reply_source_changed') {
+      const project = direct.ok ? await input.postProjectUpdate(decision.target) : { projectSynced: false };
+      return { status: direct.status, body: { ...body, reportTarget: decision.target, ...project } };
+    }
+    if (input.beforeWrite) await input.beforeWrite();
+  }
   const response = await input.fetchTarget('/api/trigger', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },

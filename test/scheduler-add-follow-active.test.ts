@@ -13,21 +13,14 @@ import { tmpdir } from 'node:os';
 
 let tempDir: string;
 
-vi.mock('../src/config.js', () => ({
-  config: {
-    session: {
-      get dataDir() {
-        return join(tempDir, 'data');
-      },
-    },
-  },
-}));
-
 vi.mock('../src/utils/logger.js', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
 vi.mock('../src/services/hook-runner.js', () => ({ emitHookEvent: vi.fn() }));
 vi.mock('../src/core/dashboard-events.js', () => ({ dashboardEventBus: { publish: vi.fn() } }));
+
+import * as scheduleStore from '../src/services/schedule-store.js';
+import * as schedulerMod from '../src/core/scheduler.js';
 
 const TEST_APP = 'cli_testapp0000000001';
 
@@ -41,21 +34,23 @@ const PARAMS = {
   rootMessageId: 'om_origin',
   executionPosition: 'topic' as const,
   larkAppId: TEST_APP,
+  owner: { kind: 'ownerless' as const },
 };
 
 async function freshImport() {
-  vi.resetModules();
-  const store = await import('../src/services/schedule-store.js');
-  store.setScheduleScope(TEST_APP);
-  const scheduler = await import('../src/core/scheduler.js');
-  return { store, scheduler };
+  scheduleStore.__resetScheduleStoreForTest();
+  scheduleStore.setScheduleScope(TEST_APP);
+  return { store: scheduleStore, scheduler: schedulerMod };
 }
 
 beforeEach(() => {
   tempDir = mkdtempSync(join(tmpdir(), 'scheduler-add-follow-active-'));
+  vi.stubEnv('SESSION_DATA_DIR', join(tempDir, 'data'));
 });
 
 afterEach(() => {
+  scheduleStore.__resetScheduleStoreForTest();
+  vi.unstubAllEnvs();
   rmSync(tempDir, { recursive: true, force: true });
 });
 
@@ -97,6 +92,7 @@ describe('scheduler.addTask — task position (dedicated per-task topic)', () =>
     chatId: 'oc_test_chat',
     executionPosition: 'task' as const,
     larkAppId: TEST_APP,
+    owner: { kind: 'ownerless' as const },
   };
 
   it('creates a rootless task-position task bound to thread scope without requiring a root', async () => {
@@ -150,7 +146,7 @@ describe('scheduler.addTask — task position (dedicated per-task topic)', () =>
     })).toThrow('topic_title_owner_unavailable');
     expect(() => scheduler.addTask({
       ...TASK_PARAMS,
-      ownerOpenId: 'ou_owner123',
+      owner: { kind: 'human', openId: 'ou_owner123' },
       topicTitle: `${'x'.repeat(140)}${'{{owner}}'.repeat(6)}`,
     })).toThrow('topic_title_rendered_too_long');
   });
@@ -164,18 +160,18 @@ describe('scheduler.addTask — task position (dedicated per-task topic)', () =>
 });
 
 describe('scheduler.resolveTaskExecutionPosition — task position', () => {
-  async function resolve(overrides: Record<string, unknown>) {
-    vi.resetModules();
-    const { resolveTaskExecutionPosition } = await import('../src/core/scheduler.js');
-    return resolveTaskExecutionPosition(overrides as Parameters<typeof resolveTaskExecutionPosition>[0]);
+  function resolve(overrides: Record<string, unknown>) {
+    return schedulerMod.resolveTaskExecutionPosition(
+      overrides as Parameters<typeof schedulerMod.resolveTaskExecutionPosition>[0],
+    );
   }
 
-  it('stays task while the dedicated topic has not materialized', async () => {
-    expect(await resolve({ executionPosition: 'task', scope: 'thread' })).toBe('task');
+  it('stays task while the dedicated topic has not materialized', () => {
+    expect(resolve({ executionPosition: 'task', scope: 'thread' })).toBe('task');
   });
 
-  it('resolves a materialized task (root written back) to the topic/thread branch', async () => {
-    expect(await resolve({ executionPosition: 'task', scope: 'thread', rootMessageId: 'om_task_root' })).toBe('topic');
+  it('resolves a materialized task (root written back) to the topic/thread branch', () => {
+    expect(resolve({ executionPosition: 'task', scope: 'thread', rootMessageId: 'om_task_root' })).toBe('topic');
   });
 });
 

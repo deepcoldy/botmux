@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { canonicalJson } from '../utils/canonical-input-hash.js';
 import {
   CODEX_REASONING_EFFORTS,
-  cliModelSupportsReasoningEffort,
+  cliLaunchAcceptsReasoningEffort,
   type CodexReasoningEffort,
 } from '../services/codex-reasoning-effort.js';
 
@@ -83,6 +83,7 @@ export interface DispatchLaunchEffectiveOverride {
 export interface DispatchLaunchKickoffPayloadV1 {
   schemaVersion: typeof DISPATCH_LAUNCH_SCHEMA_VERSION;
   protocol: typeof DISPATCH_LAUNCH_PROTOCOL;
+  topicStart?: { rootMessageId: string; workingDir: string };
   title: string;
   brief: string;
   role?: string;
@@ -109,12 +110,17 @@ export interface DispatchLaunchPolicyV1 {
   allowedReasoningEfforts: CodexReasoningEffort[];
 }
 
+/** Local session backends a v1 launch may run on (wire values). */
+export const DISPATCH_LAUNCH_BACKEND_TYPES = ['pty', 'tmux', 'herdr', 'zellij', 'zmx', 'hc'] as const;
+
+export type DispatchLaunchBackendType = typeof DISPATCH_LAUNCH_BACKEND_TYPES[number];
+
 export interface DispatchLaunchIdentityV1 {
   cliId: 'codex';
   cliRuntimeDigest: string;
   executable: string;
   wrapperCli?: string;
-  backendType: 'pty' | 'tmux' | 'herdr' | 'zellij' | 'zmx';
+  backendType: DispatchLaunchBackendType;
   codexRpcInput: false;
   existingAppServer: false;
   botConfigDigest: string;
@@ -199,6 +205,8 @@ interface DispatchLaunchOperationBaseV1 {
   sourceTurnId: string;
   /** Frozen source testimony; never a target-verified bot identity. */
   callerUnionId?: string;
+  /** Target-side proof that this operation's source app credential verified. */
+  sourceProofVerified?: true;
   targetLarkAppId: string;
   chatId: string;
   kickoff: CanonicalDispatchLaunchKickoff;
@@ -318,9 +326,15 @@ export const effectiveOverrideSchema = z.object({
   reasoningEffort: reasoningEffortSchema.optional(),
 }).strict();
 
+const topicStartSchema = z.object({
+  rootMessageId: z.string().regex(/^om_[A-Za-z0-9_-]{1,128}$/),
+  workingDir: controlledString(DISPATCH_LAUNCH_CONTROL_LIMITS.workingDirChars),
+}).strict();
+
 const kickoffPayloadSchema = z.object({
   schemaVersion: z.literal(DISPATCH_LAUNCH_SCHEMA_VERSION),
   protocol: z.literal(DISPATCH_LAUNCH_PROTOCOL),
+  topicStart: topicStartSchema.optional(),
   title: z.string(),
   brief: z.string(),
   role: z.string().optional(),
@@ -339,7 +353,7 @@ const launchIdentitySchema = z.object({
   cliRuntimeDigest: digestSchema,
   executable: controlledString(DISPATCH_LAUNCH_CONTROL_LIMITS.executableChars),
   wrapperCli: controlledString(DISPATCH_LAUNCH_CONTROL_LIMITS.wrapperChars).optional(),
-  backendType: z.enum(['pty', 'tmux', 'herdr', 'zellij', 'zmx']),
+  backendType: z.enum(DISPATCH_LAUNCH_BACKEND_TYPES),
   codexRpcInput: z.literal(false),
   existingAppServer: z.literal(false),
   botConfigDigest: digestSchema,
@@ -401,6 +415,7 @@ const dispatchLaunchOperationBaseShape = {
     .max(DISPATCH_LAUNCH_CONTROL_LIMITS.callerUnionIdChars)
     .regex(/^on_[A-Za-z0-9]+$/, 'must be a Lark union_id')
     .optional(),
+  sourceProofVerified: z.literal(true).optional(),
   targetLarkAppId: larkAppIdSchema,
   chatId: identifierSchema,
   kickoff: canonicalKickoffSchema,
@@ -592,6 +607,7 @@ export function canonicalizeDispatchLaunchKickoff(
   const payload: DispatchLaunchKickoffPayloadV1 = {
     schemaVersion: DISPATCH_LAUNCH_SCHEMA_VERSION,
     protocol: DISPATCH_LAUNCH_PROTOCOL,
+    ...(input.topicStart ? { topicStart: topicStartSchema.parse(input.topicStart) } : {}),
     title: requiredText(input.title, 'title', DISPATCH_LAUNCH_KICKOFF_LIMITS.titleBytes),
     brief: requiredText(input.brief, 'brief', DISPATCH_LAUNCH_KICKOFF_LIMITS.briefBytes),
     ...(role ? { role } : {}),
@@ -639,8 +655,12 @@ export function resolveDispatchLaunchOverride(input: {
     };
   }
   const effectiveEffort = input.requested.reasoningEffort ?? input.targetReasoningEffort;
+  // Same rule as the dispatching CLI (dispatch-launch-spec): the target's own
+  // saved pair passed its config load and is judged by that keep-rule.
+  const inheritsSavedPair = input.requested.reasoningEffort === undefined
+    && effectiveModel === input.targetModel?.trim();
   if (effectiveEffort !== undefined
-      && !cliModelSupportsReasoningEffort(input.cliId, effectiveModel, effectiveEffort)) {
+      && !cliLaunchAcceptsReasoningEffort(input.cliId, effectiveModel, effectiveEffort, inheritsSavedPair)) {
     return {
       ok: false,
       errorCode: 'INVALID_MODEL_EFFORT_COMBINATION',
@@ -719,6 +739,7 @@ function parsedOrThrow<T>(schema: z.ZodType<T>, raw: unknown, label: string): T 
 export function parseDispatchLaunchOperation(raw: unknown): DispatchLaunchOperationV1 {
   const parsed = parsedOrThrow(DispatchLaunchOperationSchema, raw, 'dispatch launch operation');
   const recomputed = canonicalizeDispatchLaunchKickoff({
+    topicStart: parsed.kickoff.payload.topicStart,
     title: parsed.kickoff.payload.title,
     brief: parsed.kickoff.payload.brief,
     role: parsed.kickoff.payload.role,
@@ -746,6 +767,7 @@ export function parseDispatchLaunchOperation(raw: unknown): DispatchLaunchOperat
 export function parseDispatchLaunchPrepareRequest(raw: unknown): DispatchLaunchPrepareRequestV1 {
   const parsed = parsedOrThrow(DispatchLaunchPrepareRequestSchema, raw, 'dispatch launch prepare request');
   const recomputed = canonicalizeDispatchLaunchKickoff({
+    topicStart: parsed.kickoff.payload.topicStart,
     title: parsed.kickoff.payload.title,
     brief: parsed.kickoff.payload.brief,
     role: parsed.kickoff.payload.role,

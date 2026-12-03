@@ -36,7 +36,7 @@ export const NAV_ITEMS: NavItem[] = [
     ),
   },
   { id: 'sessions', href: '#/sessions', labelKey: 'nav.sessions', aliases: ['对话', 'conversations', 'chats'], icon: <path d="M2 3.5h12v7H6l-3 3v-3H2z" /> },
-  // 决策看板：只有至少一个 Bot 设为管家时才出现在侧边栏（见 app.tsx 的 sidebarNavItems）。
+  // 决策看板：至少一个 Bot 设为管家时可在精简侧边栏自动浮现。
   // 不是 manage 项：飞书 H5 免登的 owner 也要能从侧边栏进来。
   {
     id: 'decision-board',
@@ -44,6 +44,22 @@ export const NAV_ITEMS: NavItem[] = [
     labelKey: 'nav.decisionBoard',
     aliases: ['拍板', 'decisions'],
     icon: <><rect x="2.5" y="2" width="11" height="12" rx="1.8" /><path d="M5 5.6l1.1 1.1 2.1-2.1M5 10.4l1.1 1.1 2.1-2.1M9.9 5.7h1.6M9.9 10.5h1.6" /></>,
+  },
+  // 任务分配：在全局设置开启后可在精简侧边栏自动浮现。
+  {
+    id: 'task-routing',
+    href: '#/assign',
+    labelKey: 'nav.taskRouting',
+    aliases: ['派活', '分配任务', 'assign', 'bot assign'],
+    manage: true,
+    icon: (
+      <>
+        <circle cx="3.2" cy="8" r="1.8" />
+        <circle cx="12.8" cy="3.6" r="1.8" />
+        <circle cx="12.8" cy="12.4" r="1.8" />
+        <path d="M5 7.2 11 4.4M5 8.8 11 11.6" />
+      </>
+    ),
   },
   {
     // 驾驶舱（Agent Workbench）：桌面/移动壳内与带沉浸式标记的直达入口是无边框壳
@@ -66,6 +82,7 @@ export const NAV_ITEMS: NavItem[] = [
     ),
   },
   { id: 'roles', href: '#/roles', labelKey: 'nav.roles', manage: true, icon: <><path d="M8 1.8l5.2 2v3.4c0 3.4-2.2 5.9-5.2 7-3-1.1-5.2-3.6-5.2-7V3.8z" /><path d="M5.8 8l1.6 1.6 2.8-3" /></> },
+  { id: 'federation', href: '#/federation', label: '跨机团队', manage: true, icon: <path d="M3 3h4v4H3zM10 10h4v4h-4zM7 5h5v5" /> },
   { id: 'message-listeners', href: '#/message-listeners', labelKey: 'nav.messageListeners', manage: true, icon: <><circle cx="8" cy="8" r="5.5" /><path d="M8 4.7v3.7l2.4 1.5" /></> },
   {
     id: 'monitoring',
@@ -79,6 +96,7 @@ export const NAV_ITEMS: NavItem[] = [
     ),
   },
   { id: 'insights', href: '#/insights', labelKey: 'nav.insights', manage: true, icon: <><path d="M2 2v12h12M5 11V7M8.5 11V4.5M12 11V8.5" /></> },
+  { id: 'usage', href: '#/usage', labelKey: 'nav.usage', manage: true, aliases: ['token', '用量', '消耗', 'cost'], icon: <><path d="M2 13h12M4 10V6M8 10V2M12 10V4" /><circle cx="8" cy="13" r="1" /></> },
   { id: 'feedback', href: '#/feedback', labelKey: 'nav.feedback', manage: true, icon: <><path d="M2.2 3.2h11.6v8H8l-3.2 2.6v-2.6H2.2z" /><path d="M5 6.2h6M5 8.3h4" /></> },
   {
     id: 'workflows',
@@ -115,11 +133,37 @@ export const NAV_ITEMS: NavItem[] = [
  */
 export const NAV_GROUPS: Array<{ id: string; labelKey: string; items: string[] }> = [
   { id: 'overview', labelKey: 'nav.group.overview', items: ['overview'] },
-  { id: 'collab', labelKey: 'nav.group.collab', items: ['sessions', 'decision-board', 'agent-workbench', 'groups', 'schedules', 'workflows'] },
-  { id: 'workforce', labelKey: 'nav.group.workforce', items: ['roles', 'skills', 'customization', 'message-listeners', 'doc-watches', 'bot-defaults', 'agents'] },
-  { id: 'analytics', labelKey: 'nav.group.analytics', items: ['monitoring', 'insights', 'feedback'] },
+  { id: 'collab', labelKey: 'nav.group.collab', items: ['sessions', 'decision-board', 'task-routing', 'agent-workbench', 'groups', 'schedules', 'workflows'] },
+  { id: 'workforce', labelKey: 'nav.group.workforce', items: ['roles', 'federation', 'skills', 'customization', 'message-listeners', 'doc-watches', 'bot-defaults', 'agents'] },
+  { id: 'analytics', labelKey: 'nav.group.analytics', items: ['monitoring', 'insights', 'feedback', 'usage'] },
   { id: 'manage', labelKey: 'nav.group.manage', items: ['terminal', 'connectors', 'plugins', 'whiteboards', 'settings'] },
 ];
+
+/**
+ * 侧边栏鉴权可见性的纯判定。app.tsx 持有模块级登录态且 import 即有 DOM 启动副作用，
+ * 无法直接单测，故把判定抽到这个无副作用模块。
+ */
+
+/**
+ * manage 项只在 /api/settings 明确回答登录态、且当前是 owner 时可见。
+ * 登录态未知时 isAuthed 的默认值 true 不可信（见 app.tsx authStateKnown 注释），
+ * 探测失败期间宁可不展示管理入口，也不给只读访客露出会 401 的页面。
+ */
+export function isManageNavAllowed(authStateKnown: boolean, isAuthed: boolean): boolean {
+  return authStateKnown && isAuthed;
+}
+
+/**
+ * 决策看板入口可见性：owner 在尚未配置管家时也允许看到入口（页面本身是引导配置的空态）；
+ * 登录态未知、或明确的只读访客都不显示。已经探测到管家看板的历史路径保持不变。
+ */
+export function isDecisionBoardNavVisible(input: {
+  authStateKnown: boolean;
+  isAuthed: boolean;
+  stewardBoardExists: boolean;
+}): boolean {
+  return (input.authStateKnown && input.isAuthed) || input.stewardBoardExists;
+}
 
 /**
  * 不在侧边栏、但有独立地址的页面 / 页内 tab，⌘K 照样收录。父项在侧边栏里不可见（没权限、

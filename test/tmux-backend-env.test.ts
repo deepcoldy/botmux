@@ -32,6 +32,7 @@ import { PtyBackend } from '../src/adapters/backend/pty-backend.js';
 import { isBunRuntime } from './helpers/ts-runner.js';
 import { buildWrappedLaunch } from '../src/setup/cli-selection.js';
 import { installAidenCodexShim } from '../src/services/aiden-codex-shim.js';
+import { ALL_CLI_IDS, createCliAdapterSync } from '../src/adapters/cli/registry.js';
 import {
   buildBotmuxEnvAssignments,
   buildDebugKeepShellScript,
@@ -43,8 +44,27 @@ import {
   shellLaunchArgv,
   shellCommandArgv,
 } from '../src/adapters/backend/tmux-backend.js';
+import { tmuxEnv } from '../src/setup/ensure-tmux.js';
+import { userSystemdBusEnv } from '../src/core/session-scope.js';
 
 type ShellKindUnderTest = 'bash' | 'zsh' | 'sh' | 'fish';
+
+describe('TraeX runtime and helper environment', () => {
+  it('forwards the current helper, snapshot root and ownership identity to the pane', () => {
+    const out = buildBotmuxEnvAssignments({
+      TRAEX_CODE_MODE_HOST_PATH: '/snapshots/combo-a/traex-code-mode-host',
+      BOTMUX_TRAEX_SNAPSHOT_DIR: '/snapshots',
+      BOTMUX_TRAEX_OCCUPANT_ID: 'occupant-a',
+      BOTMUX_TRAEX_DOMAIN_KEY: 'domain-a',
+    });
+    expect(out).toEqual(expect.arrayContaining([
+      'TRAEX_CODE_MODE_HOST_PATH=/snapshots/combo-a/traex-code-mode-host',
+      'BOTMUX_TRAEX_SNAPSHOT_DIR=/snapshots',
+      'BOTMUX_TRAEX_OCCUPANT_ID=occupant-a',
+      'BOTMUX_TRAEX_DOMAIN_KEY=domain-a',
+    ]));
+  });
+});
 
 describe('host session scope reaches the pane', () => {
   it.each(['thread', 'chat', undefined])('passes host scope %s and rejects inherited or configured replacements', (scope) => {
@@ -297,6 +317,26 @@ describe('buildBotmuxEnvAssignments()', () => {
     expect(buildBotmuxEnvAssignments({ BOTMUX: '1' }).some(s => s.startsWith('BOTMUX_OWNER_OPEN_ID='))).toBe(false);
   });
 
+  it('forwards BOTMUX_RUNTIME_BINDING_ID so a restarted CLI can prove its runtime scope (2026-11-23)', () => {
+    // spawnCli sets this per launch on childEnv, which only the pty backend
+    // inherits wholesale. On tmux it reaches the CLI solely through this
+    // allowlist, and the session-scoped hooks (`botmux session-ready`,
+    // `botmux __turn-idle-v2`) carry it back as the proof of WHICH runtime is
+    // signalling. Missing here, the daemon took nativeSignal()'s unbound path,
+    // which refuses an unsettled runtime: every `/restart` lost its SessionStart
+    // readiness signal, waited out the worker's 45s ready-gate fallback, and
+    // reported a restart timeout for a CLI that was already at its prompt.
+    const out = buildBotmuxEnvAssignments({
+      BOTMUX: '1',
+      BOTMUX_RUNTIME_BINDING_ID: '7b1d2f64-0c2a-4d7e-9a11-5c0e2f8b3a44',
+      PATH: '/usr/bin',
+    });
+    expect(out).toContain('BOTMUX_RUNTIME_BINDING_ID=7b1d2f64-0c2a-4d7e-9a11-5c0e2f8b3a44');
+    // A launch with no binding (contract-less worker) must not forward a key at
+    // all: an empty or stale id would be a FALSE scope claim, worse than none.
+    expect(buildBotmuxEnvAssignments({ BOTMUX: '1' }).some(s => s.startsWith('BOTMUX_RUNTIME_BINDING_ID='))).toBe(false);
+  });
+
   it('forwards the host-resolved dispatch task-tree card switch into panes', () => {
     // The file-sandboxed CLI cannot read ~/.botmux/config.json; the daemon
     // projects the resolved value and it reaches the pane only because it is on
@@ -310,14 +350,43 @@ describe('buildBotmuxEnvAssignments()', () => {
       .not.toContain('BOTMUX_NOT_A_REAL_KNOB=x');
   });
 
+  it('re-publishes the fenced-run marker so a tmux-family pane cannot derive the host user bus (issue #3174)', () => {
+    // tmuxEnv() strips EVERY BOTMUX* key from the tmux client/server env and the
+    // marker is not in BOTMUX_INJECTED_ENV_KEYS, so the pane can only recover it
+    // through this per-pane env(1) assignment.
+    const fencedWorkerEnv = { PATH: '/usr/bin', HOME: '/tmp/u', BOTMUX_FENCED_RUN: '1' };
+    const stripped = tmuxEnv(fencedWorkerEnv);
+    expect(stripped.BOTMUX_FENCED_RUN).toBeUndefined();
+    const assignments = buildBotmuxEnvAssignments(fencedWorkerEnv);
+    expect(assignments).toContain('BOTMUX_FENCED_RUN=1');
+
+    // Reconstruct the pane env the shell wrapper actually sees: the tmux server
+    // global (marker stripped) overlaid with the per-pane KEY=VAL assignments.
+    const paneEnv: NodeJS.ProcessEnv = { ...stripped };
+    for (const assignment of assignments) {
+      const eq = assignment.indexOf('=');
+      if (eq > 0) paneEnv[assignment.slice(0, eq)] = assignment.slice(eq + 1);
+    }
+    expect(paneEnv.BOTMUX_FENCED_RUN).toBe('1');
+    // Marker restored: no canonical /run/user/<uid>/bus derivation and no socket
+    // probe even when a host bus socket exists.
+    expect(userSystemdBusEnv({ env: paneEnv, isSocket: () => true })).toBeUndefined();
+
+    // Unfenced production panes never emit the marker.
+    expect(buildBotmuxEnvAssignments({ BOTMUX: '1', PATH: '/usr/bin' })
+      .some(s => s.startsWith('BOTMUX_FENCED_RUN='))).toBe(false);
+  });
+
   it('forwards the reply-card usage visibility into persistent CLI panes', () => {
     const out = buildBotmuxEnvAssignments({
       BOTMUX: '1',
       BOTMUX_USAGE_DISPLAY: 'footer',
+      BOTMUX_SHOW_USAGE_QUOTA: 'false',
       BOTMUX_REPLY_STYLE: JSON.stringify({ layout: false, theme: 'minimal' }),
       PATH: '/usr/bin',
     });
     expect(out).toContain('BOTMUX_USAGE_DISPLAY=footer');
+    expect(out).toContain('BOTMUX_SHOW_USAGE_QUOTA=false');
     expect(out).toContain('BOTMUX_REPLY_STYLE={"layout":false,"theme":"minimal"}');
     expect(out).not.toContain('PATH=/usr/bin');
   });
@@ -369,6 +438,18 @@ describe('buildBotmuxEnvAssignments()', () => {
       'EBSD_BOTMUX_REPOSITORY_ROOT=/srv/repos',
       'EBSD_NO_UPDATE_CHECK=1',
     ]));
+  });
+
+  // 适配器 spawnEnv 只写进 worker 的 childEnv；tmux / zellij / zmx 的 pane 不继承
+  // childEnv，只认这条白名单注入。漏登记 = 只有 PTY 后端生效：豆包的
+  // DOUBAO_CLI_NO_UPDATE_CHECK 曾因此在默认的 tmux 后端失效，每次启动都卡在
+  // 启动器的 `Update now? [Y/N]`，只能打开 Web 终端手动输 N。
+  it.each(ALL_CLI_IDS)('forwards every spawnEnv key of the %s adapter into the pane', (id) => {
+    const spawnEnv = createCliAdapterSync(id, '/usr/bin/true').spawnEnv ?? {};
+    const out = buildBotmuxEnvAssignments({ BOTMUX: '1', ...spawnEnv });
+    for (const [key, value] of Object.entries(spawnEnv)) {
+      expect(out).toContain(`${key}=${value}`);
+    }
   });
 
   it('forwards list-bots API discovery flags so CLI bots list matches daemon behavior', () => {

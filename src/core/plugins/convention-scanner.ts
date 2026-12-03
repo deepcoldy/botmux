@@ -11,10 +11,25 @@ import type {
   PluginCardActionsContribution,
   PluginCommandEntry,
   PluginCommandsContribution,
+  PluginImUserBridgeContribution,
   PluginMcpServer,
   PluginServiceMode,
+  PluginWebhooksContribution,
   ScannedPluginContributions,
 } from './types.js';
+import { parsePluginImUserBridgeContribution } from './im-user-bridge/protocol.js';
+import {
+  assertWebhookRoutesAvoidReservedEndpoints,
+  collectReservedPluginCallbackEndpoints,
+  parsePluginWebhooksContribution,
+} from './webhooks/protocol.js';
+import {
+  isValidProtectedMcpCapabilityId,
+  PROTECTED_MCP_SECRET_FD_ENV,
+} from '../protected-mcp-capabilities.js';
+import { normalizeProtectedHttpEgressPolicy } from '../protected-http-egress.js';
+import { scanPluginBytedcliOperationPresets } from './bytedcli-operation-presets.js';
+import { parsePluginSubstituteIntentContribution } from './substitute-intent/protocol.js';
 
 function isFile(path: string): boolean {
   try {
@@ -83,6 +98,12 @@ function readMcpServer(raw: unknown, source: string, runtimeDir: string, name: s
   const record = optionalRecord(raw, `mcp_${source}`);
   const transport = record.transport === undefined ? 'stdio' : record.transport;
   if (transport === 'streamable-http') {
+    if (record.protectedCapability !== undefined) {
+      throw new Error(`protected_capability_requires_stdio:${name}`);
+    }
+    if (record.protectedEgressPolicy !== undefined) {
+      throw new Error(`protected_egress_policy_requires_stdio:${name}`);
+    }
     const url = optionalString(record.url);
     if (!url) throw new Error(`invalid_plugin_mcp_url:${name}`);
     let parsed: URL;
@@ -96,6 +117,19 @@ function readMcpServer(raw: unknown, source: string, runtimeDir: string, name: s
   if (transport !== 'stdio') throw new Error(`invalid_plugin_mcp_transport:${name}`);
   const command = readCommand(record.command, `mcp_command_${name}`);
   const env = readEnv(record.env, `mcp_env_${name}`);
+  if (env?.[PROTECTED_MCP_SECRET_FD_ENV] !== undefined) {
+    throw new Error(`reserved_plugin_mcp_env:${PROTECTED_MCP_SECRET_FD_ENV}`);
+  }
+  const protectedCapability = record.protectedCapability;
+  if (protectedCapability !== undefined && !isValidProtectedMcpCapabilityId(protectedCapability)) {
+    throw new Error(`invalid_plugin_mcp_protected_capability:${name}`);
+  }
+  const protectedEgressPolicy = record.protectedEgressPolicy === undefined
+    ? undefined
+    : normalizeProtectedHttpEgressPolicy(record.protectedEgressPolicy);
+  if (record.protectedEgressPolicy !== undefined && !protectedEgressPolicy) {
+    throw new Error(`invalid_plugin_mcp_protected_egress_policy:${name}`);
+  }
   const templated = [...command, ...Object.values(env ?? {})].find(value => /\$\{[^}]+\}/.test(value));
   if (templated) throw new Error(`unsupported_plugin_mcp_runtime_template:${name}`);
   for (const part of command) {
@@ -103,7 +137,14 @@ function readMcpServer(raw: unknown, source: string, runtimeDir: string, name: s
     const target = resolvePluginPath(runtimeDir, part, `mcp_command_${name}`);
     if (!existsSync(target)) throw new Error(`plugin_mcp_command_path_not_found:${name}:${part}`);
   }
-  return { name, transport, command, ...(env ? { env } : {}) };
+  return {
+    name,
+    transport,
+    command,
+    ...(env ? { env } : {}),
+    ...(protectedCapability ? { protectedCapability } : {}),
+    ...(protectedEgressPolicy ? { protectedEgressPolicy } : {}),
+  };
 }
 
 function readCliCommands(raw: unknown): PluginCliCommandIndexEntry[] {
@@ -303,10 +344,33 @@ const scanCommands = (
   } catch {
     throw new Error('invalid_plugin_commands_endpoint');
   }
-  return { schemaVersion: 1, endpoint, commands };
+  if (record.afterClose !== undefined && record.afterClose !== true) throw new Error('invalid_plugin_after_close');
+  if (record.replacesCloseTag !== undefined && (record.replacesCloseTag !== true || record.afterClose !== true)) throw new Error('invalid_plugin_close_tag_override');
+  return { schemaVersion: 1, endpoint, commands, ...(record.afterClose === true ? { afterClose: true } : {}), ...(record.replacesCloseTag === true ? { replacesCloseTag: true } : {}) };
+};
+
+const scanWebhooks = (
+  runtimeDir: string,
+  service: ScannedPluginContributions['service'],
+): PluginWebhooksContribution | undefined => {
+  const rel = 'webhooks/index.json';
+  if (!isFile(join(runtimeDir, rel))) return undefined;
+  if (!service) throw new Error('plugin_webhooks_service_required');
+  return parsePluginWebhooksContribution(JSON.parse(readFileSync(join(runtimeDir, rel), 'utf-8')));
+};
+
+const scanImUserBridge = (
+  runtimeDir: string,
+  service: ScannedPluginContributions['service'],
+): PluginImUserBridgeContribution | undefined => {
+  const rel = 'im-user-bridge/index.json';
+  if (!isFile(join(runtimeDir, rel))) return undefined;
+  if (!service) throw new Error('plugin_im_user_bridge_service_required');
+  return parsePluginImUserBridgeContribution(JSON.parse(readFileSync(join(runtimeDir, rel), 'utf-8')));
 };
 
 export function scanPluginContributions(runtimeDir: string, manifest: BotmuxPluginManifest): ScannedPluginContributions | undefined {
+  const bytedcliOperationPresets = scanPluginBytedcliOperationPresets(runtimeDir);
   const skills = scanSkills(runtimeDir, manifest.id);
   const mcp = scanMcp(runtimeDir, manifest.id);
   const dashboard = scanDashboard(runtimeDir, manifest.id);
@@ -314,15 +378,38 @@ export function scanPluginContributions(runtimeDir: string, manifest: BotmuxPlug
   const service = scanService(runtimeDir, manifest.service?.mode);
   const cardActions = scanCardActions(runtimeDir, service);
   const commands = scanCommands(runtimeDir, service);
+  const substituteIntentPath = join(runtimeDir, 'substitute-intent', 'index.json');
+  const hasSubstituteIntent = isFile(substituteIntentPath);
+  if (hasSubstituteIntent && !service) throw new Error('plugin_substitute_intent_service_required');
+  const substituteIntent = hasSubstituteIntent
+    ? parsePluginSubstituteIntentContribution(JSON.parse(readFileSync(substituteIntentPath, 'utf-8')))
+    : undefined;
+  const webhooks = scanWebhooks(runtimeDir, service);
+  const imUserBridge = scanImUserBridge(runtimeDir, service);
+  if (webhooks) {
+    assertWebhookRoutesAvoidReservedEndpoints(
+      webhooks,
+      collectReservedPluginCallbackEndpoints({ cardActions, commands, imUserBridge, substituteIntent }),
+    );
+  }
+  const prerequisiteEntry = 'prerequisites/index.mjs';
+  if (manifest.prerequisites && !isFile(resolvePluginPath(runtimeDir, prerequisiteEntry, 'prerequisites_entry'))) {
+    throw new Error('plugin_prerequisites_entry_not_found');
+  }
   const contributions: ScannedPluginContributions = {
+    ...(bytedcliOperationPresets ? { bytedcliOperationPresets } : {}),
     ...(skills ? { skills } : {}),
     ...(mcp ? { mcp } : {}),
     ...(dashboard ? { dashboard } : {}),
     ...(cli ? { cli } : {}),
     ...(service ? { service } : {}),
+    ...(manifest.prerequisites ? { prerequisites: { entry: prerequisiteEntry } } : {}),
   };
   if (cardActions) contributions.cardActions = cardActions;
   if (commands) contributions.commands = commands;
+  if (substituteIntent) contributions.substituteIntent = substituteIntent;
+  if (webhooks) contributions.webhooks = webhooks;
+  if (imUserBridge) contributions.imUserBridge = imUserBridge;
   return Object.keys(contributions).length > 0 ? contributions : undefined;
 }
 

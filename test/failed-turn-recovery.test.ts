@@ -1,4 +1,11 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { __testOnly_setRecoveryOutcomeStore } from '../src/core/recovery-outcome.js';
+import { RecoveryOutcomeStore } from '../src/services/recovery-outcomes.js';
 import { beforeEach, afterEach, describe, it, expect, vi } from 'vitest';
+import { recoveryCardOutput } from './helpers/recovery-reply-card.js';
+import { noteReplyCardTurnStarted } from '../src/core/reply-card-turn-start.js';
 import * as pool from '../src/core/worker-pool.js';
 import * as store from '../src/services/session-store.js';
 import * as permissions from '../src/im/lark/event-dispatcher.js';
@@ -15,8 +22,11 @@ let ds: any;
 let registry: Map<string, DaemonSession>;
 let rows: Map<string, any>;
 let order: string[];
+let outcomeRoot: string;
 
 beforeEach(() => {
+  outcomeRoot = mkdtempSync(join(tmpdir(), 'recovery-outcome-case-'));
+  __testOnly_setRecoveryOutcomeStore(new RecoveryOutcomeStore(outcomeRoot));
   order = [];
   ds = { session: { sessionId: 'old', larkAppId: 'cli_app', status: 'active', cliId: 'codex', chatId: 'oc_chat',
     rootMessageId: 'om_root', scope: 'thread', title: 'task', ownerOpenId: 'ou_owner_b',
@@ -60,6 +70,8 @@ beforeEach(() => {
   });
   vi.spyOn(manager, 'buildFollowUpCliInput').mockImplementation((prompt, id) => ({ content: `${id}:${prompt}` }));
 });
+afterEach(() => { __testOnly_setRecoveryOutcomeStore(); rmSync(outcomeRoot, { recursive: true, force: true }); });
+
 afterEach(() => vi.restoreAllMocks());
 
 describe('controlled failed-turn recovery', () => {
@@ -175,11 +187,28 @@ describe('controlled failed-turn recovery', () => {
       expect(target.session.lastFailedTurn?.turnId).toBe('om_next_human');
       expect(target.currentReplyTarget).toMatchObject({ rootMessageId: 'om_topic_b', turnId: 'om_next_human' });
     });
+  it('preserves follow-up provenance into a cold recovery retry', async () => {
+    ds.worker = null;
+    ds.session.lastFailedTurn.isFollowUp = true;
+
+    await recoverFailedTurn('old', request);
+
+    expect(pool.forkWorker).toHaveBeenCalledWith(ds,
+      expect.objectContaining({ content: 'original wrapped input', isFollowUp: true }),
+      expect.objectContaining({ resume: true }), expect.anything());
+  });
+
   it('replays exact input once with original user A, never the owner B', async () => {
     const first = await recoverFailedTurn('old', request);
     expect(first).toMatchObject({ ok: true, state: 'accepted', sessionId: 'old', originalTurnId: 'om_failed' });
+    if (!first.ok) throw new Error('recovery rejected');
+    expect(first.resultId).toMatch(/^[a-f0-9]{64}$/);
+    expect(ds.session.lastFailedTurn.recovery.resultId).toBe(first.resultId);
+    expect(ds.session.failedTurnRecovery.resultId).toBe(first.resultId);
+    expect(ds.session.failedTurnRecovery.recoveryLogicalTurnId).toBe(first.turnId);
+    expect(ds.session.failedTurnRecovery.recoveryAttempt).toBe(0);
     expect(pool.sendWorkerInput).toHaveBeenCalledWith(ds, { content: 'original wrapped input' }, expect.stringMatching(/^bmx-recovery-/),
-      { trustedCaller: { ...caller, source: 'failed_turn_recovery' }, atMostOnce: true });
+      { trustedCaller: { ...caller, source: 'failed_turn_recovery' }, atMostOnce: true, onDeferred: expect.any(Function) });
     expect(order.indexOf('persist')).toBeLessThan(order.indexOf('send'));
     expect(await recoverFailedTurn('old', request)).toEqual(first);
     expect(pool.sendWorkerInput).toHaveBeenCalledTimes(1);
@@ -187,6 +216,61 @@ describe('controlled failed-turn recovery', () => {
     expect(failedTurnCaller(ds, first.ok ? first.turnId : '')).toEqual(caller);
     expect(await recoverFailedTurn('old', { ...request, requestId: 'other' })).toEqual({ ok: false, error: 'failure_already_claimed' });
   });
+  it.each([false, true])('hands the reply card to an accepted recovery only when visible (silent: %s)', async silent => {
+    noteReplyCardTurnStarted(ds, request.turnId);
+    ds.session.lastFailedTurn.silent = silent;
+    ds.session.lastFailedTurn.answersInChat = true;
+    const result = await recoverFailedTurn('old', request);
+    if (!result.ok || result.state !== 'accepted') throw new Error('expected accepted recovery');
+    const output = await recoveryCardOutput(ds, result.turnId);
+    expect(output).toEqual(silent ? { recap: [], next: 0 } : { recap: [expect.stringContaining('已完成')], next: 1 });
+    const previous = await recoveryCardOutput(ds, request.turnId);
+    expect(previous.next).toBe(silent ? 1 : 0);
+  });
+
+  it.each(['chat', 'http', 'old'] as const)('uses failure-time destination proof after HTTP settlement (%s)', async source => {
+    noteReplyCardTurnStarted(ds, request.turnId);
+    ds.lastUserPrompt = 'original task';
+    ds.lastCliInput = 'wrapped input';
+    if (source === 'http') ds.pendingWaitPromises = new Map([[request.turnId, {}]]);
+    if (source !== 'old') {
+      recordFailedTurnTerminal(ds, { turnId: request.turnId, status: 'failed' },
+        { workerGeneration: 1, caller, silent: false });
+    }
+    delete ds.pendingWaitPromises;
+    const failedAt = ds.session.lastFailedTurn.failedAt;
+    const result = await recoverFailedTurn('old', { ...request, failedAt });
+    if (!result.ok || result.state !== 'accepted') throw new Error('expected accepted recovery');
+    expect((await recoveryCardOutput(ds, result.turnId)).next).toBe(source === 'chat' ? 1 : 0);
+    expect((await recoveryCardOutput(ds, request.turnId)).next).toBe(source === 'chat' ? 0 : 1);
+  });
+
+  it('retains the visible card when the original retry answers a non-chat destination', async () => {
+    noteReplyCardTurnStarted(ds, request.turnId);
+    ds.suppressedFinalOutputTurns = new Set([request.turnId]);
+    const result = await recoverFailedTurn('old', request);
+    if (!result.ok || result.state !== 'accepted') throw new Error('expected accepted recovery');
+    expect((await recoveryCardOutput(ds, result.turnId)).next).toBe(0);
+    expect((await recoveryCardOutput(ds, request.turnId)).next).toBe(1);
+  });
+
+  it.each(['accepted', 'rejected'] as const)('keeps the previous card until cold failed-turn admission settles (%s)', async outcome => {
+    ds.worker = null;
+    ds.session.lastFailedTurn.answersInChat = true;
+    noteReplyCardTurnStarted(ds, request.turnId);
+    let settle!: (value: 'accepted' | 'rejected') => void;
+    vi.mocked(pool.forkWorker).mockImplementationOnce((_target, _input, _resume, options) => {
+      settle = options!.onAdmission!;
+      options!.onAdmission!('deferred');
+      return true;
+    });
+    const result = await recoverFailedTurn('old', request);
+    if (!result.ok) throw new Error('expected queued recovery');
+    expect((await recoveryCardOutput(ds, result.turnId)).next).toBe(0);
+    settle(outcome);
+    expect((await recoveryCardOutput(ds, result.turnId)).next).toBe(outcome === 'accepted' ? 1 : 0);
+  });
+
   it('rebuilds a clean native conversation in the original topic with fresh prompt context', async () => {
     ds.session.cliSessionId = 'poisoned-native';
     const result = await recoverFailedTurn('old', { ...request, mode: 'fresh' });
@@ -396,6 +480,35 @@ describe('controlled failed-turn recovery', () => {
     expect(isSilentScheduledTurn(ds, result.turnId)).toBe(true);
     expect(pool.sendWorkerInput).toHaveBeenCalledWith(ds, expect.anything(), expect.anything(), expect.objectContaining({ trustedCaller: { ...caller, source: 'schedule_creator', taskId: 'abcdef12' } }));
   });
+  it('uses the exact persisted caller after scheduled live state is released', () => {
+    const scheduled = { ...caller, source: 'schedule_creator' as const, taskId: 'abcdef12' };
+    ds.session.lastFailedTurn.trustedCaller = scheduled;
+    ds.session.replyTargets = {};
+    ds.activeInteractiveTurn = undefined;
+    ds.scheduledTurnCallers = undefined;
+    expect(failedTurnCaller(ds, request.turnId, { includeRecordedCaller: true })).toEqual(scheduled);
+    expect(failedTurnCaller(ds, 'om_other', { includeRecordedCaller: true })).toBeUndefined();
+  });
+  it('does not revive a persisted caller for a cross-chat failure', () => {
+    ds.session.replyTargets = {};
+    ds.session.turnReplyContexts = {};
+    ds.activeInteractiveTurn = undefined;
+    ds.session.lastFailedTurn.crossChatOrigin = {
+      sourceChatId: 'oc_origin', followedChatId: 'oc_followed', followedRootMessageId: 'om_followed',
+    };
+    expect(failedTurnCaller(ds, request.turnId, { includeRecordedCaller: true })).toBeUndefined();
+  });
+  it.each(['retry', 'fresh'] as const)('preserves exact-input attachments through %s recovery', async mode => {
+    const attachments = [{ type: 'image' as const, name: 'evidence.png', path: '/tmp/evidence.png' }];
+    ds.session.lastFailedTurn.attachments = attachments;
+    const result = await recoverFailedTurn('old', { ...request, mode });
+    expect(result).toMatchObject({ ok: true, state: 'accepted' });
+    if (mode === 'retry') {
+      expect(pool.sendWorkerInput).toHaveBeenCalledWith(ds, expect.objectContaining({ attachments }), expect.anything(), expect.anything());
+    } else {
+      expect(manager.buildFollowUpCliInput).toHaveBeenCalledWith(expect.anything(), expect.anything(), expect.objectContaining({ attachments }));
+    }
+  });
   it('preserves clean Codex App task text and local image references on fresh recovery', async () => {
     ds.session.lastFailedTurn.codexAppInput = { text: 'original image task', clientUserMessageId: 'old-client-id', localImages: [{ path: '/tmp/image.png' }] };
     await recoverFailedTurn('old', { ...request, mode: 'fresh' });
@@ -414,6 +527,14 @@ describe('controlled failed-turn recovery', () => {
     vi.mocked(permissions.canTalk).mockReturnValue(false);
     expect(await recoverFailedTurn('old', request)).toEqual({ ok: false, error: 'original_actor_no_longer_allowed' });
     expect(pool.sendWorkerInput).not.toHaveBeenCalled();
+  });
+  it('cancels without dispatch when access is revoked at the final linearization edge', async () => {
+    vi.mocked(permissions.canTalk).mockReturnValueOnce(true).mockReturnValueOnce(false);
+    expect(await recoverFailedTurn('old', request)).toMatchObject({ ok: true, state: 'cancelled', resultId: expect.any(String) });
+    expect(permissions.canTalk).toHaveBeenCalledTimes(2);
+    expect(pool.sendWorkerInput).not.toHaveBeenCalled();
+    expect(pool.forkWorker).not.toHaveBeenCalled();
+    expect(ds.session.failedTurnRecovery).toBeUndefined();
   });
   it('never substitutes an owner for a failure without a principal snapshot', async () => {
     delete ds.session.lastFailedTurn.trustedCaller;
@@ -447,6 +568,59 @@ describe('controlled failed-turn recovery', () => {
     recordLimitedFailedTurn(ds, request.turnId);
     expect(ds.session.lastFailedTurn).toBe(first);
   });
+  it('does not record a carried-over limit for a turn that already completed', () => {
+    // Observed on a recovery turn: the earlier 429 left ds.usageLimit set, the
+    // recovery turn answered and settled `completed`, and the next idle frame
+    // was projected `limited` for the same turn id — recording it marked an
+    // answered turn as rate_limited and invited a second replay.
+    delete ds.session.lastFailedTurn;
+    ds.activeInteractiveTurn = { turnId: request.turnId, caller };
+    ds.lastUserPrompt = 'task'; ds.lastCliInput = 'wrapped';
+    ds.usageLimit = { limited: true, kind: 'rate' };
+    ds.terminalIdentityTurnIds = new Set([request.turnId]);
+    recordLimitedFailedTurn(ds, request.turnId);
+    expect(ds.session.lastFailedTurn).toBeUndefined();
+    // A turn still in flight (no terminal observed) records as before.
+    ds.terminalIdentityTurnIds = new Set(['om_other']);
+    recordLimitedFailedTurn(ds, request.turnId);
+    expect(ds.session.lastFailedTurn).toMatchObject({ turnId: request.turnId, limitedSnapshot: true });
+  });
+  it('rejects cross-chat caller capture and durable recovery even with a persisted trusted caller', async () => {
+    const crossChatOrigin = {
+      sourceChatId: 'oc_origin', followedChatId: 'oc_followed', followedRootMessageId: 'om_followed_root',
+    };
+    ds.session.replyTargets.om_failed.crossChatOrigin = crossChatOrigin;
+    ds.session.turnReplyContexts = {
+      om_failed: { target: { mode: 'thread', rootMessageId: 'om_root' }, crossChatOrigin },
+    };
+    expect(failedTurnCaller(ds, request.turnId)).toBeUndefined();
+    ds.lastUserPrompt = 'original task';
+    ds.lastCliInput = 'original wrapped input';
+    recordFailedTurnTerminal(ds, { turnId: request.turnId, status: 'failed' },
+      { workerGeneration: 1, caller, silent: false });
+    expect(ds.session.lastFailedTurn.crossChatOrigin).toEqual(crossChatOrigin);
+    ds.session.lastFailedTurn.failedAt = request.failedAt;
+    await expect(recoverFailedTurn('old', request)).resolves.toEqual({ ok: false, error: 'original_actor_unavailable' });
+    expect(pool.sendWorkerInput).not.toHaveBeenCalled();
+  });
+  it('rejects recovery after the short reply index is pruned but the cross-chat context survives', async () => {
+    const crossChatOrigin = {
+      sourceChatId: 'oc_origin', followedChatId: 'oc_followed', followedRootMessageId: 'om_followed_root',
+    };
+    ds.scope = ds.session.scope = 'chat';
+    beginReplyTargetTurn(ds, undefined, request.turnId, request.failedAt, {
+      senderOpenId: caller.requestUserOpenId,
+      participants: [{ openId: caller.requestUserOpenId, isBot: false }], crossChatOrigin,
+    });
+    for (let index = 0; index < 40; index++) {
+      beginReplyTargetTurn(ds, undefined, `om_later_${index}`, `2026-10-17T00:00:${String(index).padStart(2, '0')}.000Z`);
+    }
+    expect(ds.session.replyTargets[request.turnId]).toBeUndefined();
+    expect(ds.session.turnReplyContexts[request.turnId].crossChatOrigin).toEqual(crossChatOrigin);
+    expect(failedTurnCaller(ds, request.turnId)).toBeUndefined();
+    await expect(recoverFailedTurn('old', request)).resolves.toEqual({ ok: false, error: 'original_actor_unavailable' });
+    expect(pool.sendWorkerInput).not.toHaveBeenCalled();
+  });
   it('rejects bot/unknown attribution and does not infer a human from an owner', () => {
     ds.session.replyTargets = {}; delete ds.session.lastFailedTurn.trustedCaller;
     expect(failedTurnCaller(ds, request.turnId)).toBeUndefined();
@@ -469,6 +643,179 @@ describe('controlled failed-turn recovery', () => {
     expect(parseFailedTurnRecoveryRequest(request)).toEqual(request);
     for (const extra of [{ caller }, { instruction: 'other task' }, { larkAppId: 'other' }, { trustedCaller: caller }]) {
       expect(parseFailedTurnRecoveryRequest({ ...request, ...extra })).toBeUndefined();
+    }
+  });
+
+  it('tracks directFailure updates/revocations on unclaimed provisional snapshots without mutating real terminals or claimed recoveries', () => {
+    // 1. Real terminal record (!limitedSnapshot) MUST stay immutable to provisional limit proof changes.
+    ds.usageLimit = {
+      limited: true, kind: 'usage', retryAtMs: Date.now() + 60_000,
+      retryLabel: '1m', retryReady: false, source: 'antigravity-native-log', directFailure: true,
+    };
+    recordLimitedFailedTurn(ds, request.turnId);
+    expect(ds.session.lastFailedTurn.directFailure).toBeUndefined();
+
+    // 2. Provisional limitedSnapshot accepts directFailure addition and revocation, rolling back on SQLite error.
+    ds.session.lastFailedTurn = undefined;
+    ds.lastUserPrompt = 'do work';
+    ds.lastCliInput = 'do work';
+    ds.usageLimit.directFailure = undefined;
+    recordLimitedFailedTurn(ds, request.turnId);
+    expect(ds.session.lastFailedTurn?.limitedSnapshot).toBe(true);
+    expect(ds.session.lastFailedTurn?.directFailure).toBeUndefined();
+
+    const boundary = { sampledTranscriptPath: '/tmp/current.jsonl', minByteOffset: 42 };
+    ds.usageLimit = { ...ds.usageLimit, directFailure: true, antigravityWriteBoundary: boundary };
+    recordLimitedFailedTurn(ds, request.turnId);
+    expect(ds.session.lastFailedTurn?.directFailure).toBe(true);
+    expect(ds.session.lastFailedTurn?.antigravityWriteBoundary).toEqual(boundary);
+
+    // Revocation failure rolls back in-memory lastFailedTurn cleanly.
+    vi.spyOn(store, 'updateSession').mockImplementationOnce(() => { throw new Error('sqlite busy'); });
+    ds.usageLimit = { ...ds.usageLimit, directFailure: undefined };
+    expect(() => recordLimitedFailedTurn(ds, request.turnId)).toThrow('sqlite busy');
+    expect(ds.session.lastFailedTurn?.directFailure).toBe(true);
+    expect(ds.session.lastFailedTurn?.antigravityWriteBoundary).toEqual(boundary);
+
+    // Successful revocation clears directFailure and its boundary together.
+    recordLimitedFailedTurn(ds, request.turnId);
+    expect(ds.session.lastFailedTurn?.directFailure).toBeUndefined();
+    expect(ds.session.lastFailedTurn?.antigravityWriteBoundary).toBeUndefined();
+
+    // Claimed recovery freezes provisional snapshot.
+    ds.session.lastFailedTurn.recovery = { requestId: 'r1', mode: 'retry', turnId: 'bmx-r1', sessionId: 'old', state: 'attempting' };
+    ds.usageLimit = { ...ds.usageLimit, directFailure: true };
+    recordLimitedFailedTurn(ds, request.turnId);
+    expect(ds.session.lastFailedTurn?.directFailure).toBeUndefined();
+
+    // Completed turn in terminalIdentityTurnIds cannot recreate a provisional snapshot.
+    ds.session.lastFailedTurn = undefined;
+    ds.terminalIdentityTurnIds = new Set([request.turnId]);
+    recordLimitedFailedTurn(ds, request.turnId);
+    expect(ds.session.lastFailedTurn).toBeUndefined();
+  });
+
+  it.each([
+    'clone',
+    'new-turn',
+    'new-failed-at',
+    'recovery-claim',
+    'ownership-lost',
+    'generation-change',
+    'current-turn',
+    'new-limit',
+    'unrelated-completed',
+  ] as const)('enforces six-way fences on clearLimitedFailedTurn retry (%s)', mode => {
+    vi.useFakeTimers();
+    try {
+      ds.workerGeneration = 1;
+      ds.session.workerGeneration = 1;
+      ds.usageLimit = undefined;
+      ds.session.lastFailedTurn = {
+        turnId: 'om_A',
+        failedAt: '2026-10-16T00:00:00.000Z',
+        status: 'failed',
+        userPrompt: 'task A',
+        cliInput: 'task A',
+        retryCount: 0,
+        trustedCaller: caller,
+        limitedSnapshot: true,
+        directFailure: true,
+      };
+      ds.lastCliInputTurnId = 'om_A';
+
+      vi.spyOn(store, 'updateSession').mockImplementationOnce(() => { throw new Error('disk locked'); });
+      clearLimitedFailedTurn(ds, 'om_A');
+      expect(ds.session.lastFailedTurn?.turnId).toBe('om_A');
+
+      if (mode === 'clone') {
+        ds.session.lastFailedTurn = structuredClone(ds.session.lastFailedTurn);
+      } else if (mode === 'new-turn') {
+        ds.session.lastFailedTurn = { ...ds.session.lastFailedTurn, turnId: 'om_B' };
+      } else if (mode === 'new-failed-at') {
+        ds.session.lastFailedTurn = { ...ds.session.lastFailedTurn, failedAt: '2026-10-16T00:05:00.000Z' };
+      } else if (mode === 'recovery-claim') {
+        ds.session.lastFailedTurn.recovery = { requestId: 'r1', mode: 'retry', turnId: 'bmx-r1', sessionId: 'old', state: 'attempting' };
+      } else if (mode === 'ownership-lost') {
+        registry.clear();
+      } else if (mode === 'generation-change') {
+        ds.workerGeneration = 2;
+      } else if (mode === 'current-turn') {
+        ds.lastCliInputTurnId = 'om_newer';
+      } else if (mode === 'new-limit') {
+        ds.usageLimit = {
+          limited: true, kind: 'usage', retryAtMs: Date.now() + 60_000,
+          retryLabel: '1m', retryReady: false, source: 'antigravity-native-log',
+          nativeEpisodeKey: 'log:new-episode', directFailure: true,
+        };
+      } else if (mode === 'unrelated-completed') {
+        // unrelated turn B completing MUST NOT cancel turn A's sole cleanup retry!
+        recordFailedTurnTerminal(ds, { turnId: 'om_B', status: 'completed' }, {
+          workerGeneration: 1, caller, silent: false,
+        });
+      }
+
+      vi.advanceTimersByTime(600);
+
+      if (mode === 'clone' || mode === 'unrelated-completed') {
+        expect(ds.session.lastFailedTurn).toBeUndefined();
+      } else {
+        expect(ds.session.lastFailedTurn).toBeDefined();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(['retry', 'fresh'] as const)('cancels pending %s recovery when Web Terminal submits direct input during async waits', async mode => {
+    vi.spyOn(pool, 'prepareFailedTurnRecoveryIdentity').mockImplementationOnce(async () => {
+      // Simulate direct Web Terminal input arriving mid-await even without an IM cancel callback.
+      ds.lastDirectTerminalInputAt = Date.parse(request.failedAt) + 500;
+      noteFailedTurnRecoveryInput(ds.larkAppId, ds.session.rootMessageId, `web-terminal:${ds.lastDirectTerminalInputAt}`);
+    });
+    const result = await recoverFailedTurn(ds.session.sessionId, { ...request, mode });
+    expect(result).toMatchObject({ ok: true, state: 'cancelled' });
+    expect(pool.sendWorkerInput).not.toHaveBeenCalled();
+    expect(pool.forkWorker).not.toHaveBeenCalled();
+  });
+
+  it('blocks recovery after async await even without noteFailedTurnRecoveryInput when newerInput detects lastDirectTerminalInputAt', async () => {
+    vi.spyOn(pool, 'prepareFailedTurnRecoveryIdentity').mockImplementationOnce(async () => {
+      ds.lastDirectTerminalInputAt = Date.parse(request.failedAt) + 1000;
+    });
+    const result = await recoverFailedTurn(ds.session.sessionId, { ...request, mode: 'retry' });
+    expect(result).toMatchObject({ ok: true, state: 'cancelled' });
+    expect(pool.sendWorkerInput).not.toHaveBeenCalled();
+  });
+
+  it('preserves currentGenerationCompleted authorization when an un-authorized clearLimitedFailedTurn runs during the same SQLite outage', () => {
+    vi.useFakeTimers();
+    try {
+      ds.workerGeneration = 1;
+      ds.session.workerGeneration = 1;
+      ds.lastCliInputTurnId = 'om_A';
+      ds.usageLimit = {
+        limited: true, kind: 'usage', retryAtMs: Date.now() + 60_000,
+        retryLabel: '1m', retryReady: false, source: 'antigravity-native-log',
+      };
+      ds.session.lastFailedTurn = {
+        turnId: 'om_A', failedAt: '2026-10-16T00:00:00.000Z', status: 'failed',
+        userPrompt: 'task A', cliInput: 'task A', retryCount: 0, trustedCaller: caller,
+        limitedSnapshot: true,
+      };
+      vi.spyOn(store, 'updateSession')
+        .mockImplementationOnce(() => { throw new Error('sqlite busy 1'); })
+        .mockImplementationOnce(() => { throw new Error('sqlite busy 2'); });
+      // Authorized current-generation completion fails first, then un-authorized clear runs during the same outage.
+      recordFailedTurnTerminal(ds, { turnId: 'om_A', status: 'completed' }, {
+        workerGeneration: 1, caller, silent: false,
+      });
+      clearLimitedFailedTurn(ds);
+      // After SQLite recovers, preserved currentGenerationCompleted authorization still clears past sticky usageLimit.
+      vi.advanceTimersByTime(600);
+      expect(ds.session.lastFailedTurn).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

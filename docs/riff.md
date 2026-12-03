@@ -1,6 +1,6 @@
 # Riff 机器人接入指南
 
-> Riff 后端：消息发给飞书机器人 → riff 云端沙箱运行 codex agent → 结果自动回到飞书。agent 跑在远端沙箱里，本机无需安装任何 CLI；botmux 自动把仓库、环境变量、回投凭证带进沙箱。要求 botmux ≥ 2.109.0。
+> Riff 后端：消息发给飞书机器人 → riff 云端沙箱运行编码 agent（codex，或可选的 Claude Code）→ 结果自动回到飞书。agent 跑在远端沙箱里，本机无需安装任何 CLI；botmux 自动把仓库、环境变量、回投凭证带进沙箱。要求 botmux ≥ 2.109.0。
 
 ## 快速接入（约 5 分钟）
 
@@ -12,8 +12,9 @@
    |------|--------|
    | Base URL | **必填**。填你所在环境的 riff 服务地址（线上 / BOE 测试环境各一个域名，向 riff 团队或内部文档获取；形如 `https://riff.example.internal`） |
    | 运行环境 | 新任务使用的沙箱资源池：`BOE`（配置值 `boe`）或 `CN`（配置值 `cn`）；不配置时 Riff 默认 `boe`。该选择与 Base URL 所指向的 Riff 服务环境相互独立 |
-   | 模型 | **留空**（默认 `gpt-5.5`）；推荐可选：`gpt-5.5` / `gpt-5.6-sol` / `gpt-5.6-terra` / `gpt-5.6-luna` / `gpt-5.4` / `gpt-5.4-pro`（输入框有下拉建议） |
-   | 思考等级 | codex 推理强度（low / medium / high / xhigh），留空跟随默认 medium |
+   | Riff Agent | 任务执行引擎：`codex`（默认）或 `claude`（Claude Code，支持 Gemini 4 思考等级等）。不配置或存量已下线值（`aiden` / `aiden-claude` / `opencode`）一律回落 `codex`，下个新会话生效 |
+   | 模型 | **留空**（使用所选 Agent 的 riff 默认模型：codex 默认 `gpt-5.5`，claude 默认 `glm-5.3`）；推荐值随 Riff Agent 切换（输入框有下拉建议），仅接受 riff 支持清单内的值，非法名字会创建失败并回显完整清单 |
+   | 思考等级 | low / medium / high / xhigh，留空跟随默认 medium。codex 写入沙箱 `model_reasoning_effort`，claude 写入 `CLAUDE_CODE_EFFORT_LEVEL`；模型不支持显式档位时服务端返回 400 |
    | JWT 环境变量 | 一般**留空**，见「认证（JWT）」 |
    | System Prompt / 额外初始化命令 | 可选。自定义 System Prompt 是**追加**在内置路由规则之后，不会替换它 |
 
@@ -95,7 +96,20 @@ python3 -c "import json,os;print(json.load(open(os.path.expanduser('~/.config/ka
 
 普通飞书 Riff 会话的 `botmux` 操作由所属 worker 的宿主机执行。沙箱只传递命令、正文和附件；发卡回执、反馈快照、完成事件、出站 Hook、定时任务、授权申请、问答等待和举手状态均保存在宿主机。每轮（包括追问）自动注入 `BOTMUX_RIFF_HOST_TOOLS=1 botmux riff-host-bind …` 引导，必须先执行再调用工具；绑定包含私密的当前轮次凭据，不要转发或粘贴到群里。后续工具调用同样使用 `BOTMUX_RIFF_HOST_TOOLS=1 botmux …`，兼容创建时尚未启用该环境变量的旧任务。仅有旧绑定文件不会接管普通 CLI 命令。
 
-支持 `send`（含图片/文件/自定义卡片和举手）、`ask`、`auth`、`schedule`、`history`、`quoted`、`bots list`、`project`、`board`（含附件）、`card patch`、`card stream open/write/snapshot/reanchor/finish`、`whiteboard status`、`tabs`、`top-notice`，以及已有 workflow 的查询/运行/启动/重试/取消/授权。`send` 正文用 heredoc 或管道直接走 stdin（Riff 侧只认 stdin 正文，裸 `-` 位置参数不适用，会被工具通道判为未知 flag `riff_host_flag_unsupported:-`；裸 `-` 作 stdin 同义只在普通本地 CLI 成立），`send --content-file -` 不再支持，会在客户端预检阶段直接报错；`card stream write` 仍支持 `--content-file -` 从沙箱 stdin 读取内容。`send --voice/--card/--text` 保持原 CLI 的布尔参数语义，`--image/--file` 单数别名也可使用。其它白板操作及 `send --into/--chat-id` 等改投递目标的参数未开放。各命令原有的权限、功能开关及群/话题约束仍然生效；沙箱不能通过参数选择其它会话、应用、群聊或宿主机文件。`card patch` 必须核验消息属于当前群，查不到归属时拒绝修改；定时任务使用 worker 冻结的宿主工作目录，缺失时拒绝创建。`auth` 管理宿主机的授权申请与等待；沙箱里其它 CLI 如何使用用户授权仍由对应工具的凭证桥接负责，不会把用户 token 自动下发给沙箱。
+支持 `send`（含图片/文件/自定义卡片和举手）、`ask`、`auth`、`schedule`、`history`、`quoted`、`bots list`、`project`、`board`（含附件）、`card patch`、`card stream open/write/snapshot/reanchor/finish`、`whiteboard status`、`tabs`、`top-notice`，以及已有 workflow 的查询/运行/启动/重试/取消/授权。`send` 正文用 heredoc 或管道直接走 stdin（Riff 侧只认 stdin 正文，裸 `-` 位置参数不适用，会被工具通道判为未知 flag `riff_host_flag_unsupported:-`；裸 `-` 作 stdin 同义只在普通本地 CLI 成立），`send --content-file -` 不再支持，会在客户端预检阶段直接报错；`card stream write` 仍支持 `--content-file -` 从沙箱 stdin 读取内容。`send --voice/--card/--text` 保持原 CLI 的布尔参数语义，`--image/--file` 单数别名也可使用。支持 `send --chat-id <群>` 和 `--top-level` 向经过宿主授权的群发布；`--into` 和其它白板操作仍未开放。各命令原有的权限、功能开关及群/话题约束仍然生效；沙箱不能通过参数选择其它会话、应用或宿主机文件；指定其它群时，由 daemon 核验同租户群、机器人在群、当前真人发起人在群且有对话权限（与沙箱 outbox 的跨群发送同一规则：机器人发起的轮次按该机器人核验，必然被拒；本轮没有任何调用者身份时，例如无人触发的自动轮次，改用会话 owner 核验），权限或成员信息无法核验时拒绝。`card patch` 必须核验消息属于当前群，查不到归属时拒绝修改；定时任务使用 worker 冻结的宿主工作目录，缺失时拒绝创建。`auth` 管理宿主机的授权申请与等待；沙箱里其它 CLI 如何使用用户授权仍由对应工具的凭证桥接负责，不会把用户 token 自动下发给沙箱。
+
+`chat create --name <群名> [--member <邮箱或本应用 open_id> ...] [--chat-mode group|topic]` 使用当前机器人建群，机器人自身和当前真人发起人自动入群，不发送通知、不切换会话。邮箱在当前应用内解析，不能复用其它应用的 open_id。`chat members [--chat-id <群>]` 返回该应用下的 `{openId, name}`，可用于真实 @；目标群同样经过上述宿主授权检查。这两个命令要求可核验的当前真人回合，静默监听、会议接收和无飞书连接的会话不可调用。建群与 `/group` 命令同一权限：发起人须为管理员，或机器人已通过 `canTalkDaemonCommands` 向对话用户开放 `/group`；同时发起人须在新群中也有对话权限（白名单用户、全局授权或开放模式）。只对来源群生效的授权（单群授权、oncall 群、`allowedChatGroups`）不延伸到新群，这类发起人在任何平台写入之前就会被拒绝，避免建出无法继续通知的群。
+
+例如在原任务中依次执行（每轮先执行引导绑定）：
+
+```bash
+BOTMUX_RIFF_HOST_TOOLS=1 botmux chat create --name '缺陷验收' --member qa@example.com
+# 使用 JSON 回执中的 chatId。complete=false 时检查 invalidUserIds，复用已建群。
+BOTMUX_RIFF_HOST_TOOLS=1 botmux chat members --chat-id oc_created
+BOTMUX_RIFF_HOST_TOOLS=1 botmux send --chat-id oc_created --top-level --mention ou_qa '已部署到 PPE，请验收。'
+```
+
+建群回执包含 `chatId`、`complete`、`invalidUserIds` 和 `larkAppId`。成员邀请部分失败仍保留已建群 ID；响应丢失或结果未知时，不得用新操作 ID 自动重建。跨群发送保留原会话的位置和身份，输出原有发送回执；`card patch`、`quoted`、历史查询的当前群边界维持原规则。
 
 入口优先复用现有平台或 `BOTMUX_PUBLIC_URL` 的 `/s/<sessionId>/api/riff-host-tools` 转发；未配置公网入口时使用 worker 的 advertised 地址。若沙箱无法访问该地址，可在 `riff.hostToolsUrl` 配置转发到此 worker 的完整 HTTP(S) 地址（路径必须以 `/api/riff-host-tools` 结尾，支持 `{sessionId}` 占位符）。配置不能包含用户名/密码、查询参数、片段、引号、反斜杠、空白或控制字符；非法配置在 worker 启动时明确报错，不会先接受消息再静默失败。该入口使用独立的每轮凭据，通过 `x-riff-host-token` 请求头传递，终端的只读链接或操作 token 均不能调用它。客户端直接连接配置的入口，不跟随重定向，也不把凭据交给沙箱 HTTP 代理，因此转发地址须能从沙箱直达（可使用 IPv6）。
 

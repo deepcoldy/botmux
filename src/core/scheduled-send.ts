@@ -1,0 +1,375 @@
+import { existsSync, lstatSync, mkdirSync, readFileSync } from 'node:fs';
+import type { Session } from '../types.js';
+import { atomicWriteFileSync } from '../utils/atomic-write.js';
+import { FileLockTimeoutError, withFileLockSync } from '../utils/file-lock.js';
+import { TurnSendLedger } from '../services/turn-send-ledger.js';
+import { isManualScheduledTurn, parseScheduledTurnId } from './scheduled-turn-provenance.js';
+import type { ScheduleAuthorityRecord } from '../services/schedule-authority-store.js';
+
+type ScheduleSession = Pick<Session, 'sessionId' | 'larkAppId' | 'chatId' | 'scheduledRun' | 'scheduledRuns' | 'scheduledRunOutstanding' | 'ordinaryTurnRecovery'>;
+
+export type ScheduledRunTriggerEvidence = (taskId: string, runId: string) => 'scheduler' | 'dashboard' | 'message' | undefined;
+
+export function scheduledSessionRun(session: ScheduleSession | undefined, turnId: string | undefined): Session['scheduledRun'] {
+  if (!session || !turnId) return;
+  const run = session.scheduledRuns?.[turnId]
+    ?? (session.scheduledRun?.turnId === turnId ? session.scheduledRun : undefined);
+  const recovery = session.ordinaryTurnRecovery;
+  // Pre-provenance archives did not mark continuations on their run row. The
+  // current host recovery state supplies the same proof for a live legacy turn.
+  if (run && !run.recoveryOfTurnId && recovery?.currentTurnId === turnId
+    && recovery.logicalTurnId !== turnId && parseScheduledTurnId(recovery.logicalTurnId) === run.taskId) {
+    return { ...run, recoveryOfTurnId: recovery.logicalTurnId };
+  }
+  return run;
+}
+
+export function scheduledSessionRunWithEvidence(
+  session: ScheduleSession | undefined,
+  turnId: string | undefined,
+  loadTrigger: ScheduledRunTriggerEvidence,
+): Session['scheduledRun'] {
+  const run = scheduledSessionRun(session, turnId);
+  if (!run || run.trigger) return run;
+  const trigger = loadTrigger(run.taskId, run.runId);
+  return trigger ? { ...run, trigger } : run;
+}
+
+function pruneScheduledSessionRuns(session: Session): void {
+  const outstanding = session.scheduledRunOutstanding ?? {};
+  const entries = Object.entries(session.scheduledRuns ?? {});
+  const settled = entries.filter(([turnId]) => !outstanding[turnId]).slice(-100);
+  const keep = new Set([...Object.keys(outstanding), ...settled.map(([turnId]) => turnId)]);
+  session.scheduledRuns = Object.fromEntries(entries.filter(([turnId]) => keep.has(turnId)));
+}
+
+export function recordScheduledSessionRun(session: Session, run: NonNullable<Session['scheduledRun']>): void {
+  // Upgrade migration: retain the previous bounded cache as legacy outstanding
+  // work so an old unwritten dashboard turn cannot be evicted by new ticks. It is
+  // still bounded by the old 100-entry limit; new growth is limited to unsettled turns.
+  if (!session.scheduledRunOutstanding) {
+    const legacyRuns = { ...session.scheduledRuns };
+    if (session.scheduledRun && !legacyRuns[session.scheduledRun.turnId]) {
+      legacyRuns[session.scheduledRun.turnId] = session.scheduledRun;
+    }
+    session.scheduledRuns = legacyRuns;
+    session.scheduledRunOutstanding = Object.fromEntries(Object.keys(legacyRuns).map(turnId => [turnId, true as const]));
+  }
+  session.scheduledRun = run;
+  session.scheduledRunOutstanding[run.turnId] = true;
+  session.scheduledRuns = { ...session.scheduledRuns, [run.turnId]: run };
+  pruneScheduledSessionRuns(session);
+}
+
+/** Move a terminal/rejected turn out of outstanding storage. Its binding remains
+ * in the separately capped settled history for late output and audit readers. */
+export function settleScheduledSessionRun(session: Session, turnId: string): boolean {
+  if (!session.scheduledRunOutstanding?.[turnId]) return false;
+  const settledRun = session.scheduledRuns?.[turnId]
+    ?? (session.scheduledRun?.turnId === turnId ? session.scheduledRun : undefined);
+  if (settledRun) {
+    // Delivery failure reconciliation runs AFTER the terminal callback. Move the
+    // just-settled binding to the newest settled end so the 100-entry history cap
+    // evicts an older settled run, not the turn whose delivery is still being reconciled.
+    session.scheduledRuns = Object.fromEntries([
+      ...Object.entries(session.scheduledRuns ?? {}).filter(([id]) => id !== turnId),
+      [turnId, settledRun],
+    ]);
+  }
+  delete session.scheduledRunOutstanding[turnId];
+  pruneScheduledSessionRuns(session);
+  return true;
+}
+
+/** Only the daemon's recovery coordinator may link its freshly minted turn to
+ * the original run. A task prefix alone cannot extend a paused-run permit. */
+export function prepareScheduledRecoveryRun(session: Session, turnId: string, deps: {
+  getAuthority: (taskId: string) => ScheduleAuthorityRecord | undefined;
+  admitManualTurn: (taskId: string, runId: string, turnId: string) => boolean;
+  persist: () => void;
+}): void {
+  const recovery = session.ordinaryTurnRecovery;
+  if (!recovery || recovery.currentTurnId !== turnId || recovery.logicalTurnId === turnId
+    || !['dispatching', 'running'].includes(recovery.status)) return;
+  const taskId = parseScheduledTurnId(turnId);
+  if (!taskId || parseScheduledTurnId(recovery.logicalTurnId) !== taskId) return;
+  const original = scheduledSessionRun(session, recovery.logicalTurnId);
+  const authority = deps.getAuthority(taskId);
+  if (!original || !authority || original.taskId !== taskId || authority.task.lastRunId !== original.runId
+    || (authority.state !== 'active' && !(authority.state === 'completed'
+      && authority.task.disabledReason === 'once_completed')
+      && !(authority.state === 'paused' && isManualScheduledTurn(authority.task, recovery.logicalTurnId)
+        && deps.admitManualTurn(taskId, original.runId, turnId)))) {
+    throw new Error('scheduled recovery no longer owns its original execution');
+  }
+  recordScheduledSessionRun(session, { ...original, turnId, recoveryOfTurnId: recovery.logicalTurnId });
+  deps.persist();
+}
+
+/** Caller must supply a marker/host-attested origin, never a model env hint. */
+export function feedbackPolicyForScheduledSend<T extends { audience: string }>(input: {
+  policy: T | undefined;
+  requesterSubjectId?: string;
+  authenticatedTurnId?: string;
+  session: ScheduleSession | undefined;
+}): T | undefined {
+  const run = scheduledSessionRun(input.session, input.authenticatedTurnId);
+  return input.policy?.audience === 'requester' && !input.requesterSubjectId
+    && run && input.authenticatedTurnId === run.turnId
+    && parseScheduledTurnId(run.turnId) === run.taskId
+    ? undefined : input.policy;
+}
+
+interface SendFailure {
+  taskId: string;
+  runId: string;
+  turnId: string;
+  unknown: boolean;
+  error: string;
+}
+
+function failurePath(dataDir: string, session: ScheduleSession, turnId: string): string {
+  return new TurnSendLedger(dataDir).scheduleFailurePath({
+    larkAppId: session.larkAppId!, sessionId: session.sessionId, turnId,
+  });
+}
+
+function readFailure(dataDir: string, session: ScheduleSession, turnId: string): SendFailure | undefined {
+  const path = failurePath(dataDir, session, turnId);
+  if (!existsSync(path)) return;
+  const stat = lstatSync(path);
+  if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('Unsafe scheduled send observation');
+  const raw = JSON.parse(readFileSync(path, 'utf8')) as SendFailure;
+  const run = scheduledSessionRun(session, turnId);
+  if (raw.taskId !== run?.taskId || raw.runId !== run.runId || raw.turnId !== turnId
+    || typeof raw.unknown !== 'boolean' || typeof raw.error !== 'string') return;
+  return raw;
+}
+
+/** Observability only. This sidecar never grants identity or authorizes retry. */
+export class ScheduleSendAttempt {
+  private providerStarted = false;
+  constructor(private dataDir: string, private session: ScheduleSession, private turnId: string) {}
+  providerRequestStarted(): void { this.providerStarted = true; }
+  fail(error: unknown): void {
+    const run = scheduledSessionRun(this.session, this.turnId);
+    if (!run || !this.session.larkAppId || run.turnId !== this.turnId
+      || parseScheduledTurnId(this.turnId) !== run.taskId) return;
+    const path = failurePath(this.dataDir, this.session, this.turnId);
+    const ledger = new TurnSendLedger(this.dataDir);
+    const directory = ledger.sessionDirectory(this.session.sessionId);
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    for (const dir of [ledger.directory, directory]) {
+      if (!lstatSync(dir).isDirectory() || lstatSync(dir).isSymbolicLink()) {
+        throw new Error('Unsafe scheduled send directory');
+      }
+    }
+    withFileLockSync(path, () => {
+      const prior = readFailure(this.dataDir, this.session, this.turnId);
+      const receipt = ledger.read({ larkAppId: this.session.larkAppId!, sessionId: this.session.sessionId, turnId: this.turnId });
+      const unknown = this.providerStarted || prior?.unknown === true || !!receipt?.publication
+        || receipt?.nonIdempotentSequence?.inFlightStep !== undefined;
+      const failure: SendFailure = { ...run, unknown,
+        error: (prior && (prior.unknown || !unknown) ? prior.error
+          : error instanceof Error ? error.message : String(error)).slice(0, 2048) };
+      atomicWriteFileSync(path, JSON.stringify(failure), { mode: 0o600, durable: true, followTargetSymlink: false });
+    });
+  }
+}
+
+export type ScheduledSendSettlement =
+  | { state: 'ignored' | 'silent' | 'in_flight' }
+  | { state: 'delivered'; messageId: string }
+  | { state: 'failed'; taskId: string; runId: string; errorCode: 'schedule_send_rejected' | 'schedule_send_unknown'; error: string };
+
+/** How long a send that is still being delivered may hold back its settlement
+ * before it is accounted unknown. */
+export const SCHEDULED_SEND_IN_FLIGHT_LIMIT_MS = 10 * 60_000;
+
+export function scheduledSendInFlightRecheckMs(checks: number): number {
+  return Math.min(15_000, 500 * 2 ** Math.min(checks, 5));
+}
+
+export interface ScheduledSendInFlight {
+  /** The daemon is still running its own final delivery for this turn. */
+  daemonDelivering?: boolean;
+  /** Settlement has waited SCHEDULED_SEND_IN_FLIGHT_LIMIT_MS for the sender. */
+  expired?: boolean;
+}
+
+export function settleScheduledSend(
+  dataDir: string,
+  session: ScheduleSession,
+  turnId: string,
+  inFlight: ScheduledSendInFlight = {},
+): ScheduledSendSettlement {
+  const run = scheduledSessionRun(session, turnId);
+  if (!run || !session.larkAppId || run.turnId !== turnId || parseScheduledTurnId(turnId) !== run.taskId) {
+    return { state: 'ignored' };
+  }
+  const ledger = new TurnSendLedger(dataDir);
+  const key = { sessionId: session.sessionId, larkAppId: session.larkAppId, turnId };
+  const unknown = (error: string): ScheduledSendSettlement => ({ state: 'failed', taskId: run.taskId,
+    runId: run.runId, errorCode: 'schedule_send_unknown', error });
+  // A sender that is still delivering writes the receipt itself; its publication
+  // is pending, not unknown, until it finishes or the wait expires.
+  const whileDelivering = (): ScheduledSendSettlement => {
+    const receipt = ledger.read(key);
+    if (receipt?.final) return { state: 'delivered', messageId: receipt.final.messageId };
+    return inFlight.expired
+      ? unknown('scheduled final delivery was still in flight when settlement stopped waiting')
+      : { state: 'in_flight' };
+  };
+  const settle = (): ScheduledSendSettlement => {
+    const receipt = ledger.read(key);
+    if (receipt?.final) return { state: 'delivered', messageId: receipt.final.messageId };
+    const failure = readFailure(dataDir, session, turnId);
+    if (failure) {
+      return { state: 'failed', taskId: run.taskId, runId: run.runId,
+        errorCode: failure.unknown ? 'schedule_send_unknown' : 'schedule_send_rejected', error: failure.error };
+    }
+    // A hard kill (OOM/SIGKILL/lost response) after the provider request started
+    // leaves a fenced publication or in-flight chunk marker without a final receipt
+    // or failure sidecar: the message MAY have been delivered, so it must be
+    // accounted as unknown — never silently dropped. A later receipt reconciles it.
+    if (receipt?.publication || receipt?.nonIdempotentSequence?.inFlightStep !== undefined) {
+      return unknown('scheduled final delivery ended with an unconfirmed provider publication');
+    }
+    return { state: 'silent' };
+  };
+  if (inFlight.daemonDelivering) return whileDelivering();
+  const directory = ledger.sessionDirectory(session.sessionId);
+  if (!existsSync(directory) || !lstatSync(directory).isDirectory()) return settle();
+  // TurnSendLedger.execute holds the record lock for the whole provider call.
+  try {
+    return withFileLockSync(ledger.recordPath(key), settle, { maxWaitMs: 0 });
+  } catch (error) {
+    if (error instanceof FileLockTimeoutError) return whileDelivering();
+    throw error;
+  }
+}
+
+export interface ScheduledDeliveryAccounting {
+  /** Both return false once a newer run owns the task. */
+  recordFailure(taskId: string, runId: string, error: string, errorCode: string): boolean;
+  recordDelivered(taskId: string, runId: string): boolean;
+  /** Both return false while the run's execution-log row is not available. */
+  markRunLogFailed(taskId: string, runId: string, failure: { error: string; errorCode: string }): boolean;
+  markRunLogDelivered(taskId: string, runId: string): boolean;
+}
+
+export type ScheduledDeliveryStep =
+  | { next: 'in_flight' }
+  | { next: 'retry_log'; delivery: ScheduledSendSettlement }
+  | { next: 'settled'; delivery: ScheduledSendSettlement; superseded?: true };
+
+/** The task row decides whether the run still owns its accounting and the
+ * execution log follows that decision, so a superseded run's late observation
+ * changes neither. Every write is idempotent; call again after `retry_log`. */
+export function reconcileScheduledDelivery(
+  dataDir: string,
+  session: ScheduleSession,
+  turnId: string,
+  inFlight: ScheduledSendInFlight,
+  accounting: ScheduledDeliveryAccounting,
+): ScheduledDeliveryStep {
+  const delivery = settleScheduledSend(dataDir, session, turnId, inFlight);
+  if (delivery.state === 'in_flight') return { next: 'in_flight' };
+  const run = scheduledSessionRun(session, turnId);
+  if (!run || (delivery.state !== 'failed' && delivery.state !== 'delivered')) return { next: 'settled', delivery };
+  const current = delivery.state === 'failed'
+    ? accounting.recordFailure(run.taskId, run.runId, delivery.error, delivery.errorCode)
+    : accounting.recordDelivered(run.taskId, run.runId);
+  if (!current) return { next: 'settled', delivery, superseded: true };
+  const logged = delivery.state === 'failed'
+    ? accounting.markRunLogFailed(run.taskId, run.runId, { error: delivery.error, errorCode: delivery.errorCode })
+    : accounting.markRunLogDelivered(run.taskId, run.runId);
+  return logged ? { next: 'settled', delivery } : { next: 'retry_log', delivery };
+}
+
+/** The latest turn of each run that is still its task's latest run. A daemon
+ * restart drops pending settlements, so these are settled again (idempotently)
+ * on startup. A recovery turn continues its original run, so the turn it
+ * replaced is not settled again. */
+export function scheduledTurnsOfCurrentRuns<S extends ScheduleSession>(
+  sessions: readonly S[],
+  currentRunId: (taskId: string) => string | undefined,
+): Array<{ session: S; turnId: string }> {
+  const turns: Array<{ session: S; turnId: string }> = [];
+  for (const session of sessions) {
+    const runs = Object.entries(session.scheduledRuns ?? {});
+    if (session.scheduledRun) runs.push([session.scheduledRun.turnId, session.scheduledRun]);
+    const latest = new Map<string, string>();
+    for (const [turnId, run] of runs) {
+      if (run.turnId === turnId && currentRunId(run.taskId) === run.runId) {
+        latest.set(JSON.stringify([run.taskId, run.runId]), turnId);
+      }
+    }
+    for (const turnId of latest.values()) turns.push({ session, turnId });
+  }
+  return turns;
+}
+
+/** How long one accepted turn of a task may keep later message triggers
+ *  queued. A turn that never reports its end (a wedged CLI, an adapter that
+ *  lost the terminal) must not hold the task's trigger forever. */
+export const SCHEDULED_TURN_OPEN_MAX_MS = 30 * 60_000;
+/** Between a successful live injection and the worker's queue ACK the turn
+ *  is only on the host ledger. Bridge that short gap with the dispatch time. */
+export const SCHEDULED_TURN_ACK_GRACE_MS = 30_000;
+
+type TurnOpenSession = {
+  worker?: { killed?: boolean } | null;
+  workerGeneration?: number;
+  acceptedInputTurns?: Map<string, { workerGeneration: number; turnId: string; at: number }>;
+  session: Pick<Session, 'scheduledRunOutstanding' | 'queuedActivationTail'
+    | 'queuedActivationPending' | 'queuedActivationTurnId'>;
+};
+
+/**
+ * Whether a turn of `taskId` is still inside this session's model run: the
+ * live worker accepted it (queued behind other input or running) and it has
+ * not reached its terminal, rejection or supersession yet. Dispatch alone
+ * settles a scheduler run in about two seconds, long before the model has
+ * even seen the prompt, so the scheduler asks this before it decides that a
+ * new message trigger may fire instead of waiting in the task's queue slot.
+ */
+export function scheduledTaskTurnOpen(
+  ds: TurnOpenSession,
+  taskId: string,
+  nowMs: number,
+  dispatchedAt?: (turnId: string) => number | undefined,
+): boolean {
+  const liveWorker = !!ds.worker && !ds.worker.killed;
+  if (liveWorker) {
+    for (const entry of ds.acceptedInputTurns?.values() ?? []) {
+      if (entry.workerGeneration !== ds.workerGeneration) continue;
+      if (parseScheduledTurnId(entry.turnId) !== taskId) continue;
+      if (nowMs - entry.at < SCHEDULED_TURN_OPEN_MAX_MS) return true;
+    }
+  }
+  if (!dispatchedAt) return false;
+  // A durable activation head/tail admits input without a worker ACK. It stays
+  // real pending work through worker detach and replacement, so apply the
+  // per-turn cap even while no live worker is installed. A restart has no
+  // in-memory dispatch timestamp and intentionally retains the old behaviour.
+  const hostActivationTurns = new Set(
+    (ds.session.queuedActivationTail ?? []).map(entry => entry.turnId),
+  );
+  if (ds.session.queuedActivationPending && ds.session.queuedActivationTurnId) {
+    hostActivationTurns.add(ds.session.queuedActivationTurnId);
+  }
+  for (const turnId of Object.keys(ds.session.scheduledRunOutstanding ?? {})) {
+    if (parseScheduledTurnId(turnId) !== taskId) continue;
+    // Already accepted (or settled) turns were decided above.
+    if (liveWorker && [...ds.acceptedInputTurns?.values() ?? []].some(entry => entry.turnId === turnId)) continue;
+    const at = dispatchedAt(turnId);
+    const hostActivation = hostActivationTurns.has(turnId);
+    if (!liveWorker && !hostActivation) continue;
+    const openLimit = hostActivation
+      ? SCHEDULED_TURN_OPEN_MAX_MS
+      : SCHEDULED_TURN_ACK_GRACE_MS;
+    if (at !== undefined && nowMs - at < openLimit) return true;
+  }
+  return false;
+}

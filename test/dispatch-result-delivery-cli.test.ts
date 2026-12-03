@@ -13,6 +13,7 @@ function run(args: string[], zeroPrompt = false) {
     { larkAppId: 'cli_source', larkAppSecret: 'test', cliId: 'claude-code', allowedUsers: [] },
     { larkAppId: 'cli_worker', larkAppSecret: 'test', cliId: 'codex', allowedUsers: [],
       promptInjection: zeroPrompt ? 'none' : 'default' },
+    { larkAppId: 'cli_second', larkAppSecret: 'test', cliId: 'codex', allowedUsers: [] },
   ]));
   seedPersistedSessionRows(data, 'cli_source', { source: {
     sessionId: 'source', larkAppId: 'cli_source', chatId: 'oc_task', rootMessageId: 'om_task',
@@ -42,8 +43,32 @@ describe('dispatch result delivery CLI guards', () => {
     const result = run(['--bot-app', 'cli_worker', '--standby', '--repo', '/tmp', '--result-delivery', 'publish']);
     expect(result.status).toBe(1); expect(result.stderr).toContain('--bot-app 仅自动建立 talk-only chatGrant');
   });
-  it('rejects publication to a zero-prompt target', () => {
+  it('emits a structured retryable receipt for publication to a zero-prompt target', () => {
     const result = run(['--bot-app', 'cli_worker', '--result-delivery', 'publish'], true);
-    expect(result.status).toBe(1); expect(result.stderr).toContain('零注入模式使用自动回传');
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('零注入模式使用自动回传');
+    const receipt = JSON.parse(result.stderr.trim().split('\n').filter(Boolean).at(-1)!) as Record<string, unknown>;
+    expect(receipt).toMatchObject({
+      success: false,
+      errorCode: 'RESULT_DELIVERY_TARGET_UNSUPPORTED',
+      transportState: 'failed',
+    });
+    expect(String(receipt.detail)).toContain('零注入模式使用自动回传');
+  });
+  it.each([
+    { extra: ['--into', 'om_existing'], error: 'reply' },
+    { extra: ['--repo', '/tmp'], error: 'talk-only chatGrant' },
+    { extra: ['--model', 'model'], error: 'reply' },
+    { extra: ['--bot-app', 'cli_second'], error: 'reply' },
+  ])('rejects source replies for incompatible dispatch options $extra', ({ extra, error }) => {
+    const result = run(['--bot-app', 'cli_worker', '--result-delivery', 'reply', ...extra]);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(error);
+  });
+
+  it.each(['publish', 'publish-and-relay'])('rejects %s when --into has no verified dispatch binding', delivery => {
+    const result = run(['--bot-app', 'cli_worker', '--into', 'om_unregistered', '--result-delivery', delivery]);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('没有指向本会话的有效派单绑定');
   });
 });

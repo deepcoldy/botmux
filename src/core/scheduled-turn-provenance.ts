@@ -22,15 +22,12 @@
  *      (larkAppId/chatId) — the task cannot authorize a workflow command in a
  *      session belonging to another chat/bot.
  *   4. The injected owner gate still accepts the task's creator. The daemon
- *      (session-relay) injects the live resolvedAllowedUsers check, so a
- *      creator removed from the bot loses workflow authority immediately. The
- *      sandboxed CLI cannot read bots.json and injects a pass-through; the
- *      daemon re-checks before every mutation on the relay path. Note: the
- *      signed-envelope route (non-sandboxed CLIs with .dashboard-secret)
- *      verifies the shared secret but does not re-check owner membership —
- *      a removed creator's scheduled task can still start/cancel/retry runs
- *      in that configuration. This is a known limitation, not a regression:
- *      scheduled tasks themselves (prompt execution) never checked owner.
+ *      (session-relay and signed-envelope chat mutations) injects the live
+ *      resolvedAllowedUsers check after authenticating the per-turn session
+ *      capability, so a removed creator loses workflow authority immediately.
+ *      The sandboxed CLI cannot read bots.json and injects a pass-through;
+ *      its daemon re-checks before every mutation on the relay path. The CLI
+ *      schedules.json projection is only a preflight, never the final boundary.
  */
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
@@ -40,6 +37,8 @@ import { effectiveScheduleChatIds } from '../services/schedule-store.js';
 import { isAutoCompletedSchedule } from '../services/schedule-until-done.js';
 import type { ScheduledTask, TrustedCaller } from '../types.js';
 import { parseScheduleRunAsClaim, scheduledTaskRunAs } from './schedule-run-as.js';
+import { backgroundAuthorityKey } from './background-execution-policy.js';
+import type { ScheduleAuthorityRecord } from '../services/schedule-authority-store.js';
 
 /** Scheduled turn ids: `schedule:<taskId>:<uuid>`. Task ids come from two
  *  producers (see schedule-store.createTask): legacy `randomUUID().substring(0,
@@ -55,6 +54,43 @@ const SCHEDULED_TURN_RE = /^schedule:([0-9a-z_]{1,50}):[0-9a-f]{8}-[0-9a-f]{4}-[
 export function parseScheduledTurnId(turnId: string): string | null {
   const match = SCHEDULED_TURN_RE.exec(turnId);
   return match ? match[1]! : null;
+}
+
+export function isManualScheduleRun(task: ScheduledTask, runId: string | undefined): boolean {
+  return !!runId && task.lastRunId === runId && task.manualRunAuthorization?.runId === runId;
+}
+
+export function isManualScheduledTurn(task: ScheduledTask, turnId: string): boolean {
+  return parseScheduledTurnId(turnId) === task.id
+    && isManualScheduleRun(task, task.manualRunAuthorization?.runId)
+    && Array.isArray(task.manualRunAuthorization?.turnIds)
+    && task.manualRunAuthorization.turnIds.includes(turnId);
+}
+
+/** A lookup or credential publication may await while the user edits/revokes
+ * authority. Runtime accounting and topic materialization do not change this
+ * definition fence. Call again after each asynchronous admission boundary. */
+export function assertScheduledAuthorityCurrent(
+  original: ScheduleAuthorityRecord,
+  current: ScheduleAuthorityRecord | undefined,
+  context: { runId?: string; turnId?: string; allowCompleted?: boolean },
+): void {
+  const permitted = current && (current.state === 'active'
+    || (context.allowCompleted && current.state === 'completed' && isAutoCompletedSchedule(current.task))
+    || (current.state === 'paused' && (context.turnId
+      ? isManualScheduledTurn(current.task, context.turnId)
+      : isManualScheduleRun(current.task, context.runId))));
+  const controlKey = (record: ScheduleAuthorityRecord) => JSON.stringify({
+    kind: record.kind, controlOpenId: record.controlOpenId, controlUnionId: record.controlUnionId,
+    credentialOpenId: record.credentialOpenId, runScopes: record.runScopes,
+    grantId: record.grantId, selfManage: record.selfManage,
+  });
+  if (!permitted || !current
+    || (context.runId && current.task.lastRunId !== context.runId)
+    || backgroundAuthorityKey(current.task) !== backgroundAuthorityKey(original.task)
+    || controlKey(current) !== controlKey(original)) {
+    throw new Error('schedule authority changed during turn admission');
+  }
 }
 
 /** Mint the turn id for a semantic-recovery continuation of a scheduled turn.
@@ -215,7 +251,9 @@ export function authorizeScheduledTurn(input: {
     // authority for that exact still-live turn.
     const autoCompletedStillLive = isAutoCompletedSchedule(task)
       && input.isScheduledTurnLive?.(input.turnId) === true;
-    if (!autoCompletedStillLive) return { error: 'task_disabled' };
+    const manualStillLive = isManualScheduledTurn(task, input.turnId)
+      && input.isScheduledTurnLive?.(input.turnId) === true;
+    if (!autoCompletedStillLive && !manualStillLive) return { error: 'task_disabled' };
   }
 
   // A claim from the claim card replaces the creator as the acting identity.
@@ -251,7 +289,10 @@ export function authorizeScheduledTurn(input: {
   }
 
   const taskLarkAppId = task.larkAppId ?? input.sessionLarkAppId;
-  if (!input.isOwnerAllowed(taskLarkAppId, ownerOpenId)) {
+  if (task.ownerAccess === 'talk' || !input.isOwnerAllowed(taskLarkAppId, ownerOpenId)) {
+    // Talk-only creators never receive workflow mutation authority. Keep this
+    // in the shared authorizer: daemon relays read the host authority record,
+    // so removing the marker from a CLI-writable projection cannot bypass it.
     return { error: 'owner_revoked' };
   }
 

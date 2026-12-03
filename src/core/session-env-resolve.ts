@@ -7,6 +7,7 @@
  */
 import type { BackendType } from '../adapters/backend/types.js';
 import { readRawGlobalSessionEnv } from '../global-config.js';
+import type { Session } from '../types.js';
 import { botInjectedEnv, buildBotWorkerEnv, buildSessionChildEnv, type EnvPolicy } from './env-policy.js';
 import type { SessionEnvLockContext } from './per-bot-env.js';
 import { isRemoteBackendId } from './remote-cli-ids.js';
@@ -19,13 +20,14 @@ import {
 } from './session-env.js';
 import { sanitizePerBotEnv } from './per-bot-env.js';
 import { sessionEnvFingerprint } from '../services/session-env-stamp.js';
+import { capabilityOn, type TriggerUserAuthConfig } from '../services/trigger-user-auth.js';
 
 /** The bot-config fields the overlay depends on. */
 export interface SessionEnvBotInput {
   env?: Record<string, string>;
   envUnset?: string[];
   envPolicy?: EnvPolicy;
-  triggerUserAuth?: { enabled?: boolean };
+  triggerUserAuth?: Pick<TriggerUserAuthConfig, 'enabled' | 'tools' | 'capabilities'>;
   larkToolBinding?: boolean;
   apiOnly?: boolean;
   backendType?: BackendType;
@@ -37,15 +39,17 @@ export interface SessionEnvLaunchFacts {
    *  one-shot CLI process, a v3 workflow worker. */
   unwrapped?: boolean;
   /** The lark tool binding is off for this session although the bot enables
-   *  it: no IM transport (HTTP virtual chat) or an external Codex App Server
-   *  (worker.ts usesLarkToolBinding). */
+   *  it. Daemon callers derive it from larkToolBindingEffective, the same
+   *  predicate the worker's usesLarkToolBinding applies (HTTP virtual chat,
+   *  adopt, external Codex App Server, remote backend; a verified headless
+   *  session keeps the binding). */
   larkBindingOff?: boolean;
 }
 
 /**
  * Identity wrappers a launch runs (sessionEnvLock). Mirrors the worker's
- * gates: the lark tool binding is on unless disabled, transport-less, remote
- * or off for the session (usesLarkToolBinding); trigger-user auth is opt-in.
+ * gates: the lark tool binding is on unless disabled, apiOnly, remote or off
+ * for the session (larkBindingOff, see usesLarkToolBinding); trigger-user auth is opt-in.
  * Without launch facts this is the bot-level view the Dashboard edits against.
  */
 export function sessionEnvLockContextForBot(bot: SessionEnvBotInput, facts: SessionEnvLaunchFacts = {}): SessionEnvLockContext {
@@ -53,7 +57,7 @@ export function sessionEnvLockContextForBot(bot: SessionEnvBotInput, facts: Sess
   const trigger = bot.triggerUserAuth?.enabled === true;
   const larkBinding = !facts.larkBindingOff && bot.larkToolBinding !== false && bot.apiOnly !== true
     && !isRemoteBackendId(bot.backendType ?? 'pty');
-  return { identityShell: trigger || larkBinding, identityGit: trigger };
+  return { identityShell: trigger || larkBinding, identityGit: capabilityOn(bot.triggerUserAuth, 'bytecloud') };
 }
 
 /**
@@ -69,6 +73,13 @@ export function sessionEnvOverlayApplies(backendType: BackendType): boolean {
   return !BOT_ENV_ONLY_BACKENDS.has(backendType);
 }
 
+/** Bot env values target its default CLI. Frozen selections keep Bot removals. */
+export function sessionSkipsBotEnvSet(
+  session: Pick<Session, 'cliLaunchSnapshot' | 'cliInstanceBinding'> | undefined,
+): boolean {
+  return !!(session?.cliLaunchSnapshot || session?.cliInstanceBinding);
+}
+
 /** Read straight from config.json (not the 2s readGlobalConfig cache) so a
  *  session started right after a Dashboard save already gets the new layer. */
 export function readGlobalSessionEnvLayer(): EnvLayer {
@@ -77,6 +88,8 @@ export function readGlobalSessionEnvLayer(): EnvLayer {
 
 export interface ResolvedSessionEnv {
   composed: ComposedSessionEnv;
+  /** Wrapper ownership used to compose this launch's overlay. */
+  lockContext: SessionEnvLockContext;
   /** Composed `set` for the worker's `env` field; undefined when empty. */
   env?: Record<string, string>;
   /** Composed `unset`; undefined when empty. */
@@ -94,6 +107,8 @@ export function resolveSessionEnv(input: {
   global?: EnvLayer;
   facts?: SessionEnvLaunchFacts;
 }): ResolvedSessionEnv {
+  // A session can pin a different backend than the bot default.
+  const lockContext = sessionEnvLockContextForBot({ ...input.bot, backendType: input.backendType }, input.facts);
   let composed: ComposedSessionEnv;
   if (!sessionEnvOverlayApplies(input.backendType)) {
     composed = { set: input.skipBotSet ? {} : sanitizePerBotEnv(input.bot.env), unset: [] };
@@ -101,11 +116,12 @@ export function resolveSessionEnv(input: {
     const bot = botEnvLayer(input.bot);
     composed = composeSessionEnv(
       [input.global ?? readGlobalSessionEnvLayer(), input.skipBotSet ? { set: {}, unset: bot.unset } : bot],
-      sessionEnvLockContextForBot(input.bot, input.facts),
+      lockContext,
     );
   }
   return {
     composed,
+    lockContext,
     ...(Object.keys(composed.set).length ? { env: composed.set } : {}),
     ...(composed.unset.length ? { envUnset: composed.unset } : {}),
     fingerprint: sessionEnvFingerprint(composed, input.bot.envPolicy),
@@ -123,20 +139,55 @@ export function resolveSessionEnv(input: {
  * by definition; an ambient/per-bot GIT_CONFIG_COUNT or numbered pair can
  * reach git here. Tracked as follow-up after #2203.
  */
-export function botOneShotProbeEnv(base: NodeJS.ProcessEnv, bot: SessionEnvBotInput): { env: NodeJS.ProcessEnv; fingerprint: string } {
+export function botOneShotProbeEnv(base: NodeJS.ProcessEnv, bot: SessionEnvBotInput): {
+  env: NodeJS.ProcessEnv;
+  /** Composed global/Bot overlay promoted to the Claude launcher's --settings. */
+  settingsEnv: NodeJS.ProcessEnv;
+  fingerprint: string;
+} {
   // A one-shot is launched directly, never behind the identity wrappers.
   const resolved = resolveSessionEnv({ bot, backendType: bot.backendType ?? 'pty', facts: { unwrapped: true } });
+  const inherited = buildSessionChildEnv(base, bot.envPolicy, resolved.envUnset);
+  const settingsEnv = botInjectedEnv(resolved.env, bot.envPolicy);
   return {
-    env: {
-      ...buildSessionChildEnv(base, bot.envPolicy, resolved.envUnset),
-      ...botInjectedEnv(resolved.env, bot.envPolicy),
-    },
+    env: { ...inherited, ...settingsEnv },
+    settingsEnv,
     fingerprint: resolved.fingerprint,
   };
 }
 
 export function botOneShotEnv(base: NodeJS.ProcessEnv, bot: SessionEnvBotInput): NodeJS.ProcessEnv {
   return botOneShotProbeEnv(base, bot).env;
+}
+
+/**
+ * Effective env for AtomCode `/adopt` discovery on a topic. Mirrors the worker's
+ * `resolveSessionEnvForSession` (`skipBotSet` when the session carries a `/cli`
+ * launch snapshot or native instance binding) so `/adopt` scans the exact
+ * `ATOMCODE_HOME` that `forkWorker` will launch against.
+ */
+export function resolveAtomcodeAdoptEnv(
+  base: NodeJS.ProcessEnv,
+  bot: SessionEnvBotInput | undefined,
+  session?: { backendType?: BackendType; cliLaunchSnapshot?: unknown; cliInstanceBinding?: unknown },
+): NodeJS.ProcessEnv | undefined {
+  if (!bot) return undefined;
+  try {
+    const skipBotSet = !!(session?.cliLaunchSnapshot || session?.cliInstanceBinding);
+    if (!skipBotSet) return botOneShotEnv(base, bot);
+    const resolved = resolveSessionEnv({
+      bot,
+      backendType: session?.backendType ?? bot.backendType ?? 'pty',
+      skipBotSet: true,
+      facts: { unwrapped: true },
+    });
+    return {
+      ...buildSessionChildEnv(base, bot.envPolicy, resolved.envUnset),
+      ...botInjectedEnv(resolved.env, bot.envPolicy),
+    };
+  } catch {
+    return base;
+  }
 }
 
 /**

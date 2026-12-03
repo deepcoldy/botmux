@@ -3,6 +3,7 @@ import {
   reasoningEffortsForCliModel,
   type CodexReasoningEffort,
 } from './codex-reasoning-effort.js';
+import { parseTestMsEnv } from '../utils/timing.js';
 
 export const TRAEX_AUTO_MODEL_ID = 'auto';
 export const TRAEX_AUTO_MODEL_DEFAULT_QUEUE_TIMEOUT_MS = 30_000;
@@ -12,6 +13,7 @@ export const TRAEX_AUTO_MODEL_DEFAULT_SWITCH_COOLDOWN_MS = 60_000;
 export const TRAEX_AUTO_MODEL_DEFAULT_OVERLOAD_THRESHOLD_PERCENT = 100;
 export const TRAEX_AUTO_MODEL_MAX_OVERLOAD_THRESHOLD_PERCENT = 65_535;
 export const TRAEX_AUTO_MODEL_DEFAULT_PREFLIGHT_TIMEOUT_MS = 8_000;
+export const TRAEX_AUTO_MODEL_CONTINUATION_GRANT_TIMEOUT_MS = 30_000;
 export const TRAEX_AUTO_MODEL_MIN_PREFLIGHT_TIMEOUT_MS = 100;
 export const TRAEX_AUTO_MODEL_MAX_PREFLIGHT_TIMEOUT_MS = 30_000;
 
@@ -27,6 +29,9 @@ export interface TraexAutoModelPreviousSettings extends TraexAutoModelSettings {
 export interface TraexAutoModelConfig {
   enabled: true;
   models: string[];
+  /** Durable empty-pool tombstone after confirmed catalog removal. Never
+   * launch a native default or enlarge the user's allowlist in this state. */
+  catalogUnavailable?: true;
   /** Omitted preserves the original capacity/queue policy. */
   trigger?: 'capacity' | 'quota';
   /** Keys are concrete model ids. An explicit empty entry follows that model's
@@ -79,7 +84,7 @@ export function normalizeTraexAutoModelConfig(raw: unknown): TraexAutoModelConfi
   if (!Array.isArray(value.models)) {
     return { error: 'traexAutoModel.models must be an array' };
   }
-  if (value.models.length === 0) {
+  if (value.models.length === 0 && value.catalogUnavailable !== true) {
     return {
       error: 'traexAutoModel.models must contain at least one model',
     };
@@ -214,6 +219,7 @@ export function normalizeTraexAutoModelConfig(raw: unknown): TraexAutoModelConfi
     config: {
       enabled: true,
       models,
+      ...(models.length === 0 && value.catalogUnavailable === true ? { catalogUnavailable: true as const } : {}),
       ...(value.trigger !== undefined ? { trigger: value.trigger as 'capacity' | 'quota' } : {}),
       ...(modelSettings ? { modelSettings } : {}),
       ...(value.reselectPerTurn !== undefined ? { reselectPerTurn: value.reselectPerTurn as boolean } : {}),
@@ -281,6 +287,14 @@ export interface TraexAutoModelRuntimeState {
   skillCatalogFingerprint?: string;
   sharedSettings?: TraexAutoModelSettings;
   quotaBlocks?: Array<{ model: string; resetAtMs?: number }>;
+  stoppedRecoveryTurnId?: string;
+  catalogRemovedModels?: string[];
+  modelAccessRecovery?: {
+    turnId: string;
+    blockedModels: string[];
+    queuedModels: string[];
+    queuePositions?: Array<{ model: string; position: number; atMs: number }>;
+  };
 }
 
 export function traexAutoModelPolicyKey(config: TraexAutoModelConfig): string {
@@ -316,13 +330,14 @@ export type TraexAutoModelAction =
   | { kind: 'load_check'; turnId: string }
   | {
       kind: 'switch';
-      reason: 'new_turn' | 'quota_exhausted' | 'capacity_timeout' | 'queued_backup' | 'available_model' | 'shortest_queue' | 'lowest_load' | 'preflight_available' | 'preflight_lowest_load';
+      reason: 'new_turn' | 'quota_exhausted' | 'capacity_timeout' | 'queued_backup' | 'available_model' | 'shortest_queue' | 'lowest_load' | 'preflight_available' | 'preflight_lowest_load' | 'model_access_restricted' | 'catalog_unavailable';
       turnId: string;
       fromModel: string;
       toModel: string;
       toIndex: number;
       queuePosition?: number;
       loadPercent?: number;
+      restrictionRecovery?: true;
     }
   | {
       kind: 'exhausted';
@@ -331,6 +346,7 @@ export type TraexAutoModelAction =
       modelCount: number;
       queuePosition?: number;
       loadPercent?: number;
+      restrictionRecovery?: true;
     };
 
 export type TraexAutoModelPreflightDecision =
@@ -379,17 +395,60 @@ export class TraexAutoModelController {
   private progressSinceMs: number | undefined;
   private awaitingActivity = false;
   private quotaBlocks = new Map<string, { resetAtMs?: number }>();
+  private modelAccessRecoveryTurnId: string | undefined;
+  private stoppedRecoveryTurnId: string | undefined;
+  private accessBlockedModels = new Set<number>();
+  private accessQueuedModels = new Set<number>();
+  private catalogModels: ReadonlySet<string> | undefined;
+  private catalogRemovedModels = new Set<string>();
+  private catalogReadFailed = false;
+  private savedPolicyKey: string | undefined;
 
   readonly sharedSettings?: TraexAutoModelSettings;
 
   constructor(readonly config: TraexAutoModelConfig, restored?: TraexAutoModelRuntimeState,
     sharedSettings?: TraexAutoModelSettings) {
+    if (config.models.length === 0) throw new Error('TraeX auto-model pool has no available models; change the pool in the console');
     this.sharedSettings = sharedSettings === undefined ? undefined : { ...sharedSettings };
     if (restored && restored.policyKey === traexAutoModelPolicyKey(config)
       && config.models.includes(restored.model)) {
       if (restored.sharedSettings) this.sharedSettings = { ...restored.sharedSettings };
       this.currentIndex = config.models.indexOf(restored.model);
       this.exhausted = restored.waitingOnFinalModel;
+      for (const model of restored.catalogRemovedModels ?? []) {
+        if (typeof model === 'string') this.catalogRemovedModels.add(model.toLowerCase());
+      }
+      const access = restored.modelAccessRecovery;
+      if (access && typeof access.turnId === 'string' && access.turnId
+        && Array.isArray(access.blockedModels) && Array.isArray(access.queuedModels)) {
+        this.turnId = this.modelAccessRecoveryTurnId = access.turnId;
+        this.awaitingActivity = true;
+        this.searchingBackups = !this.exhausted;
+        for (const model of access.blockedModels) {
+          const index = config.models.indexOf(model);
+          if (index >= 0) this.accessBlockedModels.add(index);
+        }
+        for (const model of access.queuedModels) {
+          const index = config.models.indexOf(model);
+          if (index >= 0 && !this.accessBlockedModels.has(index)) this.accessQueuedModels.add(index);
+        }
+        if (Array.isArray(access.queuePositions)) {
+          const nowMs = Date.now();
+          for (const evidence of access.queuePositions) {
+            if (!evidence || typeof evidence !== 'object') continue;
+            const index = config.models.indexOf(evidence.model);
+            if (this.accessQueuedModels.has(index) && Number.isSafeInteger(evidence.position)
+              && evidence.position >= 0 && Number.isFinite(evidence.atMs) && evidence.atMs >= 0
+              && evidence.atMs <= nowMs && nowMs - evidence.atMs <= 10 * 60_000) {
+              this.queuePositions.set(index, { position: evidence.position, atMs: evidence.atMs });
+            }
+          }
+        }
+      }
+      if (typeof restored.stoppedRecoveryTurnId === 'string' && restored.stoppedRecoveryTurnId
+        && (!this.turnId || this.turnId === restored.stoppedRecoveryTurnId)) {
+        this.turnId = this.stoppedRecoveryTurnId = restored.stoppedRecoveryTurnId;
+      }
       if (config.trigger === 'quota' && Array.isArray(restored.quotaBlocks)) {
         for (const block of restored.quotaBlocks) {
           if (config.models.includes(block.model)) this.quotaBlocks.set(block.model, {
@@ -403,8 +462,19 @@ export class TraexAutoModelController {
 
   runtimeState(nativeSessionId: string): TraexAutoModelRuntimeState {
     return { model: this.currentModel(), waitingOnFinalModel: this.exhausted,
-      policyKey: traexAutoModelPolicyKey(this.config), nativeSessionId,
+      policyKey: this.savedPolicyKey ?? traexAutoModelPolicyKey(this.config), nativeSessionId,
+      ...(this.catalogRemovedModels.size ? { catalogRemovedModels: [...this.catalogRemovedModels] } : {}),
       ...(this.config.trigger === 'quota' ? { quotaBlocks: [...this.quotaBlocks].map(([model, block]) => ({ model, ...block })) } : {}),
+      ...(this.stoppedRecoveryTurnId ? { stoppedRecoveryTurnId: this.stoppedRecoveryTurnId } : {}),
+      ...(this.modelAccessRecoveryTurnId ? { modelAccessRecovery: {
+        turnId: this.modelAccessRecoveryTurnId,
+        blockedModels: [...this.accessBlockedModels].map(index => this.config.models[index]!),
+        queuedModels: [...this.accessQueuedModels].map(index => this.config.models[index]!),
+        queuePositions: [...this.queuePositions].filter(([index]) => this.accessQueuedModels.has(index)
+          && !this.accessBlockedModels.has(index)).map(([index, evidence]) => ({
+          model: this.config.models[index]!, ...evidence,
+        })),
+      } } : {}),
       ...(this.sharedSettings !== undefined ? { sharedSettings: { ...this.sharedSettings } } : {}) };
   }
 
@@ -427,6 +497,34 @@ export class TraexAutoModelController {
     return this.currentIndex;
   }
 
+  observeModelCatalog(models: ReadonlySet<string>): void {
+    if (models.size > 0) this.catalogModels = new Set([...models].map(model => model.toLowerCase()));
+  }
+
+  markCatalogPruned(removedModels: readonly string[], savedConfig: TraexAutoModelConfig): void {
+    for (const model of removedModels) this.catalogRemovedModels.add(model.toLowerCase());
+    this.savedPolicyKey = traexAutoModelPolicyKey(savedConfig);
+  }
+
+  catalogQueryFailed(turnId: string): void {
+    if (turnId !== this.turnId) return;
+    this.catalogReadFailed = true;
+    this.loadCheckPending = false;
+  }
+
+  private catalogEligible(index: number): boolean {
+    const key = this.config.models[index]?.toLowerCase();
+    return !!key && !this.catalogRemovedModels.has(key) && (!this.catalogModels || this.catalogModels.has(key));
+  }
+
+  catalogAdmissionDecision(turnId: string): TraexAutoModelAction {
+    if (this.catalogEligible(this.currentIndex) || this.recoveryStopped(turnId)) return { kind: 'none' };
+    const index = this.config.models.findIndex((_, i) => this.catalogEligible(i));
+    if (index < 0) return { kind: 'exhausted', turnId, model: this.currentModel(), modelCount: 0 };
+    return { kind: 'switch', reason: 'catalog_unavailable', turnId,
+      fromModel: this.currentModel(), toModel: this.config.models[index]!, toIndex: index };
+  }
+
   /** Read-only admission decision for one independent turn. Unknown loads are
    * skipped; if no known model is under the threshold, known loads are ranked
    * with pool order as the stable tie-breaker. The caller commits a switch only
@@ -438,7 +536,11 @@ export class TraexAutoModelController {
     options: { preferFirstModel?: boolean } = {},
   ): TraexAutoModelPreflightDecision {
     const currentModel = this.currentModel();
-    const checkedIndex = options.preferFirstModel ? 0 : this.currentIndex;
+    if (this.modelAccessRecoveryTurnId === turnId || this.recoveryStopped(turnId)) {
+      return { kind: 'keep', reason: 'disabled', model: currentModel, checkedModel: currentModel };
+    }
+    const checkedIndex = options.preferFirstModel
+      ? this.config.models.findIndex((_, i) => this.catalogEligible(i)) : this.currentIndex;
     const checkedModel = this.config.models[checkedIndex]!;
     if (!traexAutoModelPreflightEnabled(this.config)) {
       return { kind: 'keep', reason: 'disabled', model: currentModel, checkedModel };
@@ -446,6 +548,7 @@ export class TraexAutoModelController {
     const threshold = this.config.overloadThresholdPercent
       ?? TRAEX_AUTO_MODEL_DEFAULT_OVERLOAD_THRESHOLD_PERCENT;
     const loadAt = (index: number): number | undefined => {
+      if (!this.catalogEligible(index)) return undefined;
       const value = loads?.get(this.config.models[index]!.toLowerCase());
       return value !== undefined && Number.isFinite(value) && value >= 0 ? value : undefined;
     };
@@ -521,10 +624,47 @@ export class TraexAutoModelController {
     return this.queueSinceMs !== undefined || (this.exhausted && this.liveCapacityQueued);
   }
 
+  /**
+   * The pool is exhausted on a non-preferred model while per-turn reselection
+   * is on: an independent follow-up turn must wait for the preferred-model
+   * reset instead of being written into the current degraded model.
+   *
+   * Unlike {@link capacityCurrentlyBlocking} this deliberately ignores the
+   * pane observation (`liveCapacityQueued`): the degraded CLI returns to its
+   * composer and stops painting the capacity queue frame well before the
+   * preferred relaunch, so a screen-only latch lets the follow-up slip through
+   * as type-ahead onto the wrong model. The `exhausted` flag itself is cleared
+   * by the reselection switch, so this cannot hold past the reset. Off when
+   * reselection is disabled (the exhausted latch then correctly outlives the
+   * pane for the whole session). */
+  awaitingPreferredModelReset(): boolean {
+    return this.exhausted === true
+      && this.config.reselectPerTurn === true
+      && this.currentIndex > 0;
+  }
+
   /** A resumed continuation must show activity before queued corrections can
    * follow it; process startup alone does not finish a capacity transition. */
   awaitingModelActivity(): boolean {
     return this.awaitingActivity;
+  }
+
+  modelProgressConfirmed(): boolean {
+    return this.progressSinceMs !== undefined && Date.now() - this.progressSinceMs >= 2_000;
+  }
+
+  modelAccessRecoveryActive(): boolean {
+    return this.turnId !== undefined && this.modelAccessRecoveryTurnId === this.turnId;
+  }
+
+  requestRecoveryStop(turnId: string): boolean {
+    if (turnId !== this.turnId) return false;
+    this.stoppedRecoveryTurnId = turnId;
+    return true;
+  }
+
+  recoveryStopped(turnId: string): boolean {
+    return this.stoppedRecoveryTurnId === turnId;
   }
 
   /** Submission can leave the previous composer visible until the first
@@ -544,16 +684,28 @@ export class TraexAutoModelController {
 
   beginTurn(turnId: string, options: { retainCurrentModel?: boolean } = {}): TraexAutoModelAction {
     if (!turnId || this.turnId === turnId) return { kind: 'none' };
+    if (this.stoppedRecoveryTurnId !== turnId) this.stoppedRecoveryTurnId = undefined;
+    this.catalogReadFailed = false;
+    const catalogChoice = this.catalogAdmissionDecision(turnId);
+    if (catalogChoice.kind !== 'none') return catalogChoice;
+    if (this.modelAccessRecoveryTurnId !== turnId) {
+      if (this.modelAccessRecoveryTurnId) this.exhausted = false;
+      this.modelAccessRecoveryTurnId = undefined;
+      this.accessBlockedModels.clear();
+      this.accessQueuedModels.clear();
+    }
     const fromModel = this.currentModel();
     if (this.config.trigger === 'quota' && !options.retainCurrentModel) {
       this.turnId = turnId;
       this.awaitingActivity = false;
-      const toIndex = this.config.models.findIndex(model => !this.quotaBlocked(model, Date.now()));
+      const toIndex = this.config.models.findIndex((model, index) =>
+        this.catalogEligible(index) && !this.quotaBlocked(model, Date.now()));
       if (toIndex < 0) return { kind: 'exhausted', turnId, model: fromModel, modelCount: this.config.models.length };
       if (toIndex === this.currentIndex) return { kind: 'none' };
       return { kind: 'switch', reason: 'new_turn', turnId, fromModel, toModel: this.config.models[toIndex]!, toIndex };
     }
-    if (options.retainCurrentModel || !this.config.reselectPerTurn || this.currentIndex === 0) {
+    const preferredIndex = this.config.models.findIndex((_, i) => this.catalogEligible(i));
+    if (options.retainCurrentModel || !this.config.reselectPerTurn || this.currentIndex === preferredIndex) {
       this.turnId = turnId;
       this.queueSinceMs = undefined;
       this.liveCapacityQueued = false;
@@ -570,8 +722,8 @@ export class TraexAutoModelController {
       reason: 'new_turn',
       turnId,
       fromModel,
-      toModel: this.config.models[0]!,
-      toIndex: 0,
+      toModel: this.config.models[preferredIndex]!,
+      toIndex: preferredIndex,
     };
   }
 
@@ -599,25 +751,106 @@ export class TraexAutoModelController {
 
   observeQuotaFailure(turnId: string, quotas: ReadonlyMap<string, TraexQuotaEvidence> | null,
     nowMs = Date.now()): TraexAutoModelAction {
-    if (this.config.trigger !== 'quota' || turnId !== this.turnId) return { kind: 'none' };
+    if (this.config.trigger !== 'quota' || turnId !== this.turnId || this.recoveryStopped(turnId)) return { kind: 'none' };
     this.refreshQuotaEvidence(quotas, nowMs);
     if (!this.quotaBlocks.has(this.currentModel())) this.quotaBlocks.set(this.currentModel(), {});
     for (let index = this.currentIndex + 1; index < this.config.models.length; index++) {
-      if (this.quotaBlocked(this.config.models[index]!, nowMs)) continue;
+      if (!this.catalogEligible(index) || this.quotaBlocked(this.config.models[index]!, nowMs)) continue;
       return { kind: 'switch', reason: 'quota_exhausted', turnId, fromModel: this.currentModel(),
         toModel: this.config.models[index]!, toIndex: index };
     }
     return { kind: 'exhausted', turnId, model: this.currentModel(), modelCount: this.config.models.length };
   }
 
+  /** A native access refusal excludes only the attempted model, not its family.
+   * Queue candidates must have real queue evidence before a final wait. */
+  recordUnavailableModel(turnId: string): boolean {
+    if (turnId !== this.turnId || this.recoveryStopped(turnId)) return false;
+    this.modelAccessRecoveryTurnId = turnId;
+    this.accessBlockedModels.add(this.currentIndex);
+    this.accessQueuedModels.delete(this.currentIndex);
+    this.queuePositions.delete(this.currentIndex);
+    for (const index of this.queuePositions.keys()) {
+      if (!this.accessBlockedModels.has(index)) this.accessQueuedModels.add(index);
+    }
+    this.exhausted = false;
+    this.searchingBackups = true;
+    this.queueSinceMs = undefined;
+    this.liveCapacityQueued = false;
+    this.loadCheckPending = false;
+    return true;
+  }
+
+  observeModelAccessFailure(turnId: string, loads: ReadonlyMap<string, number> | null): TraexAutoModelAction {
+    if (!this.recordUnavailableModel(turnId)) return { kind: 'none' };
+    return this.selectModelAccessCandidate(turnId, loads);
+  }
+
+  private selectModelAccessCandidate(turnId: string, loads: ReadonlyMap<string, number> | null): TraexAutoModelAction {
+    const loadAt = (index: number): number | undefined => {
+      const value = loads?.get(this.config.models[index]!.toLowerCase());
+      return value !== undefined && Number.isFinite(value) && value >= 0 ? value : undefined;
+    };
+    const blocked = (index: number) => this.accessBlockedModels.has(index)
+      || this.quotaBlocked(this.config.models[index]!, Date.now());
+    const untried: number[] = [];
+    for (let offset = 1; offset <= this.config.models.length; offset++) {
+      const index = (this.currentIndex + offset) % this.config.models.length;
+      if (this.catalogEligible(index) && !blocked(index) && !this.accessQueuedModels.has(index)) untried.push(index);
+    }
+    const threshold = this.config.overloadThresholdPercent ?? TRAEX_AUTO_MODEL_DEFAULT_OVERLOAD_THRESHOLD_PERCENT;
+    const index = untried.find(candidate => loadAt(candidate) === undefined || loadAt(candidate)! <= threshold)
+      ?? untried[0];
+    if (index !== undefined) {
+      const percent = loadAt(index);
+      return { kind: 'switch', reason: percent !== undefined && percent <= threshold
+        ? 'available_model' : 'model_access_restricted', restrictionRecovery: true,
+        turnId, fromModel: this.currentModel(), toModel: this.config.models[index]!, toIndex: index,
+        ...(percent !== undefined ? { loadPercent: percent } : {}) };
+    }
+    const queued = [...this.accessQueuedModels].filter(candidate => this.catalogEligible(candidate) && !blocked(candidate))
+      .sort((a, b) => a - b);
+    if (!queued.length) {
+      this.exhausted = true;
+      return { kind: 'exhausted', restrictionRecovery: true, turnId,
+        model: this.currentModel(), modelCount: this.config.models.length };
+    }
+    let best = queued.includes(this.currentIndex) ? this.currentIndex : queued.at(-1)!;
+    let reason: 'lowest_load' | 'shortest_queue' = 'shortest_queue';
+    let position = Infinity;
+    if (queued.every(candidate => loadAt(candidate) !== undefined)) {
+      reason = 'lowest_load';
+      best = queued[0]!;
+      for (const candidate of queued) if (loadAt(candidate)! < loadAt(best)!) best = candidate;
+    } else {
+      for (const candidate of queued) {
+        const evidence = this.queuePositions.get(candidate);
+        if (evidence && evidence.atMs <= Date.now() && Date.now() - evidence.atMs <= 10 * 60_000
+          && evidence.position < position) { best = candidate; position = evidence.position; }
+      }
+    }
+    const evidence = { ...(loadAt(best) !== undefined ? { loadPercent: loadAt(best) } : {}),
+      ...(Number.isFinite(position) ? { queuePosition: position } : {}) };
+    if (best === this.currentIndex) {
+      this.exhausted = true;
+      return { kind: 'exhausted', restrictionRecovery: true, turnId,
+        model: this.currentModel(), modelCount: queued.length, ...evidence };
+    }
+    return { kind: 'switch', reason, restrictionRecovery: true, turnId,
+      fromModel: this.currentModel(), toModel: this.config.models[best]!, toIndex: best, ...evidence };
+  }
+
   /** Advance only after the host has admitted the exact native-session restart.
    * Refused proposals leave the real running model and controller in agreement. */
   commitSwitch(action: Extract<TraexAutoModelAction, { kind: 'switch' }>, nowMs = Date.now()): boolean {
     const admissionSwitch = action.reason === 'new_turn'
+      || action.reason === 'catalog_unavailable'
       || action.reason === 'preflight_available'
       || action.reason === 'preflight_lowest_load';
     if (action.fromModel !== this.currentModel()
       || this.config.models[action.toIndex] !== action.toModel
+      || !this.catalogEligible(action.toIndex)
+      || this.accessBlockedModels.has(action.toIndex) || this.recoveryStopped(action.turnId)
       || (!admissionSwitch && action.turnId !== this.turnId)) {
       return false;
     }
@@ -626,7 +859,8 @@ export class TraexAutoModelController {
     this.queueSinceMs = undefined;
     this.liveCapacityQueued = false;
     this.exhausted = action.reason === 'shortest_queue' || action.reason === 'lowest_load';
-    const preflight = action.reason === 'preflight_available' || action.reason === 'preflight_lowest_load';
+    const preflight = action.reason === 'preflight_available' || action.reason === 'preflight_lowest_load'
+      || action.reason === 'catalog_unavailable';
     this.searchingBackups = action.reason !== 'new_turn' && !preflight && !this.exhausted;
     this.awaitingActivity = action.reason !== 'new_turn' && !preflight;
     this.progressSinceMs = undefined;
@@ -643,6 +877,11 @@ export class TraexAutoModelController {
 
   endTurn(turnId: string): void {
     if (this.turnId !== turnId) return;
+    this.stoppedRecoveryTurnId = undefined;
+    if (this.modelAccessRecoveryTurnId) this.exhausted = false;
+    this.modelAccessRecoveryTurnId = undefined;
+    this.accessBlockedModels.clear();
+    this.accessQueuedModels.clear();
     this.awaitingActivity = false;
     this.turnId = undefined;
     this.queueSinceMs = undefined;
@@ -662,16 +901,21 @@ export class TraexAutoModelController {
    * zero. Reaching the end with complete data chooses one final lowest-load
    * wait, with preference order breaking ties. */
   resolveModelLoads(turnId: string, loads: ReadonlyMap<string, number> | null): TraexAutoModelAction {
-    if (turnId !== this.turnId || !this.loadCheckPending) return { kind: 'none' };
+    if (turnId !== this.turnId || !this.loadCheckPending || this.recoveryStopped(turnId)) return { kind: 'none' };
     this.loadCheckPending = false;
+    if (this.catalogReadFailed) return { kind: 'none' };
     if (this.queueSinceMs === undefined) return { kind: 'none' };
     this.loadCheckDone = true;
+    const catalogChoice = this.catalogAdmissionDecision(turnId);
+    if (catalogChoice.kind !== 'none') return catalogChoice;
+    if (this.modelAccessRecoveryTurnId === turnId) return this.selectModelAccessCandidate(turnId, loads);
     if (!loads) return { kind: 'none' };
     const loadAt = (index: number): number | undefined => {
       const value = loads.get(this.config.models[index]!.toLowerCase());
       return value !== undefined && Number.isFinite(value) && value >= 0 ? value : undefined;
     };
     for (let index = this.currentIndex + 1; index < this.config.models.length; index++) {
+      if (!this.catalogEligible(index)) continue;
       const percent = loadAt(index);
       if (percent === undefined || percent <= 100) {
         return { kind: 'switch', reason: percent === undefined
@@ -682,10 +926,11 @@ export class TraexAutoModelController {
     }
     // Do not rank incomplete snapshots. Sequential fallback can still observe
     // real queue positions and finish with a bounded final queue-rank choice.
-    if (this.config.models.some((_, index) => loadAt(index) === undefined)) return { kind: 'none' };
+    if (this.config.models.some((_, index) => this.catalogEligible(index) && loadAt(index) === undefined)) return { kind: 'none' };
     let bestIndex = -1;
     let bestLoad = Infinity;
     this.config.models.forEach((_, index) => {
+      if (!this.catalogEligible(index)) return;
       const percent = loadAt(index)!;
       if (percent < bestLoad) {
         bestIndex = index;
@@ -710,7 +955,8 @@ export class TraexAutoModelController {
     nowMs: number;
     queuePosition?: number;
   }): TraexAutoModelAction {
-    if (this.config.trigger === 'quota') {
+    if (input.turnId && (this.recoveryStopped(input.turnId) || this.catalogReadFailed)) return { kind: 'none' };
+    if (this.config.trigger === 'quota' && !this.modelAccessRecoveryTurnId) {
       if (input.turnId === this.turnId && (input.queued || input.progressing)) this.awaitingActivity = false;
       return { kind: 'none' };
     }
@@ -730,6 +976,7 @@ export class TraexAutoModelController {
       return { kind: 'none' };
     }
     this.progressSinceMs = undefined;
+    if (!this.accessBlockedModels.has(this.currentIndex)) this.accessQueuedModels.add(this.currentIndex);
     if (Number.isSafeInteger(input.queuePosition) && input.queuePosition! >= 0) {
       this.queuePositions.set(this.currentIndex, { position: input.queuePosition!, atMs: input.nowMs });
     }
@@ -738,12 +985,16 @@ export class TraexAutoModelController {
       this.queueSinceMs = input.nowMs;
       return { kind: 'none' };
     }
-    const confirmationMs = this.searchingBackups ? 1_000 : this.config.queueTimeoutMs;
+    const confirmationMs = this.searchingBackups
+      ? (parseTestMsEnv('BOTMUX_TEST_TRAEX_BACKUP_CONFIRM_MS') ?? 1_000)
+      : (parseTestMsEnv('BOTMUX_TEST_TRAEX_QUEUE_TIMEOUT_MS') ?? this.config.queueTimeoutMs);
     if (input.nowMs - this.queueSinceMs < confirmationMs) {
       return { kind: 'none' };
     }
+    const switchCooldownMs = parseTestMsEnv('BOTMUX_TEST_TRAEX_SWITCH_COOLDOWN_MS')
+      ?? (this.config.switchCooldownMs ?? TRAEX_AUTO_MODEL_DEFAULT_SWITCH_COOLDOWN_MS);
     if (!this.searchingBackups && this.lastSwitchAtMs !== undefined && input.nowMs - this.lastSwitchAtMs
-      < (this.config.switchCooldownMs ?? TRAEX_AUTO_MODEL_DEFAULT_SWITCH_COOLDOWN_MS)) {
+      < switchCooldownMs) {
       return { kind: 'none' };
     }
     if (!this.loadCheckDone) {
@@ -751,7 +1002,12 @@ export class TraexAutoModelController {
       return { kind: 'load_check', turnId: input.turnId };
     }
 
-    const nextIndex = this.currentIndex + 1;
+    if (this.modelAccessRecoveryTurnId === input.turnId) {
+      this.queueSinceMs = undefined;
+      return this.selectModelAccessCandidate(input.turnId, null);
+    }
+    let nextIndex = this.currentIndex + 1;
+    while (nextIndex < this.config.models.length && !this.catalogEligible(nextIndex)) nextIndex++;
     this.queueSinceMs = undefined;
     if (nextIndex >= this.config.models.length) {
       // Compare recent actual queue ranks, never the elapsed spinner duration.
@@ -759,6 +1015,7 @@ export class TraexAutoModelController {
       let bestIndex = this.currentIndex;
       let bestPosition = Infinity;
       for (const [index, evidence] of this.queuePositions) {
+        if (!this.catalogEligible(index)) continue;
         if (input.nowMs - evidence.atMs > 10 * 60_000) continue;
         if (evidence.position < bestPosition || (evidence.position === bestPosition && index < bestIndex)) {
           bestIndex = index;

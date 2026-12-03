@@ -58,7 +58,8 @@ describe('cursor attach baseline is footer-aware', () => {
 // seam，只能在源码里钉住 spawn 绑定、deferral 释放后即时 drain、TRAE final 直接 emit 的存在与顺序。
 describe('fresh TRAE RPC bridge attachment', () => {
   it('binds the app-server thread when no persisted CLI session id exists yet', () => {
-    const spawn = topLevelFunction('spawnCli');
+    // Admission now wraps spawning; the actual bridge attachment lives in the body.
+    const spawn = topLevelFunction('spawnCliBody');
     expect(spawn).toContain('cliSessionId: effectiveCliSessionId ?? remoteThreadId');
   });
 
@@ -71,9 +72,11 @@ describe('fresh TRAE RPC bridge attachment', () => {
   });
 
   it('emits a structured final without waiting for TUI ready detection', () => {
-    const ingest = topLevelFunction('codexBridgeIngest');
-    expect(ingest).toContain(
-      "if (structuredBridgeIs('traex') && hasAssistantFinal) emitReadyCodexTurns()",
-    );
+    // Pi 的忙屏队首提前交付把 traex/pi 的终态直连 emit 收进同一个
+    // `if (hasAssistantFinal)` 块；截取该块而不是全函数子串，防止 TRAE
+    // 直连漂移成每次 ingest 都 emit，或被套进 prompt-ready / 忙屏 defer。
+    const terminalEmit = bracedBlockFrom('if (hasAssistantFinal) {');
+    expect(terminalEmit).toContain("if (structuredBridgeIs('traex')) emitReadyCodexTurns();");
+    expect(terminalEmit).not.toMatch(/isPromptReady|deferPromptReadyWhileBusy/);
   });
 });

@@ -167,19 +167,51 @@ botmux schedule remove <id>
 
 In a chat, `/schedule list` shows each task's run-as identity (`runAs`). A task with no usable identity is flagged, because tools that need a user identity will fail closed. See [Run-as identity](#run-as-identity-and-permissions).
 
-### Change only the prompt
+### Edit the frequency, prompt or calendar in place
 
-No need to delete and recreate. Use `update`:
+No need to delete and recreate — use `update`:
 
 ```bash
+botmux schedule update <id> --schedule "every 4h"         # change the frequency; same syntax as schedule add
 botmux schedule update <id> --prompt-file report-prompt.md
-# Short prompts can be passed inline (use one or the other)
+# Short prompts can be passed inline (--prompt or --prompt-file, not both)
 botmux schedule update <id> --prompt "new full prompt"
+# Turn silent mode on or off without recreating the task
+botmux schedule update <id> --silent
+botmux schedule update <id> --no-silent
+# Fields can be combined
+botmux schedule update <id> --schedule "0 9 * * 1-5" --prompt-file report-prompt.md
 ```
 
-The task ID, schedule, enabled state, execution position and run history are kept, and nothing is re-run. A run already in progress keeps the old prompt; the next run uses the new one.
+`--schedule` accepts everything `schedule add` does (`每日17:50`, `every 2h`, 5-field cron, …); an expression it can't read is rejected with examples and the task is left alone. After a frequency change the next run is recomputed from now under the new rule — nothing is re-run or fired immediately — and the command prints the new rule and the next run time. A paused task stays paused. The frequency can't be changed while a run is in progress (you'll be asked to wait for it to finish), and a one-shot time can't be in the past.
 
-Tasks with a Bash precondition can't be changed with `update`; edit them in the Dashboard (the precondition is bound to a checksum of the task content, so changing the prompt directly would make every later run fail the check).
+The task ID, execution position, Bash precondition, work calendar, creator identity, enabled state and run history are kept; silent mode can be switched with `--silent` / `--no-silent`. A run already in progress keeps the old configuration; the next run uses the new one. Permissions match the Dashboard edit: whoever can change the prompt can change the frequency, and delegated tasks still need a new authorization. See `botmux schedule update --help` for every field.
+
+### Triggered by another bot's group message {#message-trigger}
+
+Some bots (a mail relay, a CI notifier…) @-mention this bot in a group to ask for work. An ordinary turn opened by such a message runs as **that bot**, so tools that only trust a person or a scheduled task's creator (for example a per-user data tool) refuse it. Instead, a person creates a scheduled task once and attaches a message trigger:
+
+```bash
+# Run once whenever a listed bot @-mentions this bot in the task's group, at most 10 times an hour
+botmux schedule update <id> --on-message-from ou_xxx,cli_xxx --max-per-hour 10
+# Only messages mentioning "report", never ones marked "test", at most 30 per 24 hours
+botmux schedule update <id> --on-message-from cli_xxx --trigger-include report --trigger-exclude test --max-per-day 30
+# Only want message-driven runs? Pause the timed schedule
+botmux schedule pause <id>
+# Turn the message trigger off
+botmux schedule update <id> --no-message-trigger
+```
+
+`schedule add` accepts `--on-message-from` and the options below, and attaches the trigger right after creating the task. Setting `--on-message-from` again replaces the whole trigger: options you leave out (limits, keywords, trigger group) go back to their defaults.
+
+- **Open-ended recurring tasks only**: one-shot tasks, tasks with a fixed number of runs and until-done (`--until-done`) tasks can't get a message trigger — every run counts against their plan, so an extra message run would use up a timed one. For a message-only task, use a recurring schedule (e.g. `每天9点`) and pause it. A task with a trigger can't be switched to a one-shot time either; remove the trigger with `--no-message-trigger` first.
+- **Runs as the creator**: a matching message runs the task once, like Dashboard "Run now", with the task's run-as identity (the creator). It never falls back to the sending bot. A task without a creator identity can't get a trigger, and if the identity is lost later, the message gets a short notice instead of a run.
+- **Only listed bots match**: the sender must be a bot, in the task's group, @-mentioning this bot, with a platform-stamped id (`ou_` / `on_` / `cli_`) on the list. Human messages, unlisted bots and other groups are handled exactly as before.
+- **Content filter (optional)**: `--trigger-include kw,...` requires the text to contain at least one keyword; `--trigger-exclude kw,...` refuses a message containing any of them (case-insensitive, comma separated, spaces allowed inside a keyword). A message that fails the filter doesn't fire the task and is handled as an ordinary bot message — for example, `--trigger-exclude test` lets the other bot's test messages through untouched. The trigger group defaults to the task's group; for a task bound to several groups, pick one with `--trigger-chat-id oc_xxx`.
+- **Message content is data**: the run's prompt gets the triggering message id, its text (up to 4000 characters) and its attachment list appended, JSON-encoded inside a separate untrusted-data block, with an explicit note that this is data to process and that the task prompt says what to do. The run downloads attachments or reads the full original with `botmux quoted <om_...>`. Run logs show these runs as "Group message trigger" with the message id.
+- **Pause vs. off**: pausing stops timed runs only; messages still trigger (handy for message-only tasks). `--no-message-trigger` stops message runs; removing the task stops everything. A message run doesn't move the next timed run and ignores the work calendar, like "Run now".
+- **Rate limit and queueing**: 6 runs per task per hour by default (`--max-per-hour`, up to 60); `--max-per-day N` adds a cap over a rolling 24 hours (up to 500, off by default). Past either limit the group gets a notice and the message doesn't run. While a run is in progress (until the model has actually finished that turn, not merely until the prompt was handed to the session; one turn counts for at most 30 minutes), one new message waits in a single queue slot and runs about 30 seconds after the current run ends; the first due timed run may still start while the message waits, but once a later run has overtaken it, further timed runs wait until that message fires; a further message while the slot is taken gets a "one is already queued" notice — nothing is dropped silently. Before the queued message runs, it is checked again against the task's latest state (creator identity, trigger settings, group, task state); if it no longer qualifies it is discarded and logged. Changing the trigger also discards a queued message. A message redelivered within 24 hours counts once.
+- **Permissions**: the same as editing the prompt — a bot administrator, or the task's own creator when members may create tasks. Delegated tasks aren't supported yet.
 
 ## Run logs and multiple groups (Dashboard) {#logs-and-multi-chat}
 
@@ -313,9 +345,9 @@ botmux schedule calendars                                                # list 
 
 ### Built-in China statutory calendar
 
-ID `cn`, shown as "China Statutory Work Calendar", time zone `Asia/Shanghai`, including holidays and weekend make-up workdays. **Currently verified for 2026-01-01 to 2026-12-31**, based on the [State Council General Office notice on 2026 holidays](https://www.gov.cn/zhengce/zhengceku/202511/content_7047091.htm) (Guobanfa Mingdian [2025] No. 7). `schedule calendars` prints the source details.
+ID `cn`, shown as "China Statutory Work Calendar", time zone `Asia/Shanghai`, including holidays and weekend make-up workdays. **Currently verified for 2026-01-01 to 2027-12-31**, based on the [State Council General Office notice on 2026 holidays](https://www.gov.cn/zhengce/zhengceku/202511/content_7047091.htm) and the [2027 notice](https://www.gov.cn/zhengce/content/202611/content_7085101.htm). `schedule calendars` prints the source details.
 
-It represents the nationwide holiday arrangement, not every organization's actual shifts; local holidays, company rosters, Hong Kong/Macao/Taiwan and other countries are out of scope. Dates outside coverage (such as the not-yet-verified 2027) are never guessed: the task stops running automatically and records `calendar_out_of_coverage`. Upgrade to a release with next year's data before the year ends.
+It represents the nationwide holiday arrangement, not every organization's actual shifts; local holidays, company rosters, Hong Kong/Macao/Taiwan and other countries are out of scope. Dates outside coverage are never guessed: the task stops running automatically and records `calendar_out_of_coverage`. Upgrade to a release with next year's data before the year ends.
 
 ### Custom calendars
 
@@ -423,6 +455,24 @@ BotMux first confirms the result was delivered, then deletes the current task. I
 
 The authoritative task records live in a host-side SQLite database; `schedules.json` is only a rebuildable copy, and hand-adding records there won't make a task run. So every write goes to the owning bot's daemon. If the daemon is unavailable the command fails loudly, instead of editing only the JSON and leaving a task that never runs.
 
+## Advanced: one-shot child tasks from scheduled runs
+
+Some two-stage workflows need a later same-day check, such as collecting data overnight and reviewing unfinished items at 18:00. An administrator can enable **Scheduled one-shot child tasks** under **Global Settings → Experimental**, or configure:
+
+```json
+{
+  "scheduleDelegation": {
+    "childOneShotEnabled": true,
+    "childOneShotMaxDelayMinutes": 1440,
+    "childOneShotMaxTasksPerTurn": 1
+  }
+}
+```
+
+An authenticated scheduled turn may then use the ordinary `botmux schedule add <future-time> <prompt> --topic` command. Authority is limited to the same bot, chat, current topic and exact working directory. Only `once` schedules are accepted; the defaults are within 24 hours and one child per turn. `childOneShotMaxDelayMinutes` is capped at 7 days and `childOneShotMaxTasksPerTurn` at 16.
+
+The parent must be a human-created direct task (or its migrated equivalent), and its controller must still be a bot administrator and chat member. The child exposes that verified controller only as the exact turn's `lark-cli` / `bytedcli` tool actor and for `botmux actor current`; its persisted task remains ownerless, so workflow and schedule mutations stay unauthorized. It cannot self-manage or create descendants, and the caller cannot nominate another owner. Ordinary cross-bot delegated tasks remain anonymous. The target bot must enable `triggerUserAuth` isolation for both `lark-cli` and `bytedcli`, preventing a reused topic session from inheriting stale credentials. Retrying the same request returns the original task without consuming another slot; deleting a task does not return the turn quota.
+
 ## Advanced: cross-bot delegated creation
 
 When a human explicitly asks Bot A, in the current turn, to have Bot B create a scheduled task, A must request the capability on the managed dispatch:
@@ -453,10 +503,13 @@ The host must also turn it on in `~/.botmux/config.json` (off by default):
 | `maxTasksPerTurn` | Max tasks per dispatch turn; default 64, max 1024 |
 | `runScopes` | Personal credentials a delegated task may reuse on later runs; currently only `bytedcli`; empty by default |
 | `selfManageEnabled` | Whether delegated tasks may pause/remove themselves from their own runs; off by default |
+| `childOneShotEnabled` | Allow a scheduled turn to create a scoped one-shot child in its current topic; off by default |
+| `childOneShotMaxDelayMinutes` | Maximum child delay; default 1440 minutes, max 10080 |
+| `childOneShotMaxTasksPerTurn` | Maximum distinct children per scheduled turn; default 1, max 16 |
 | `defaultOnDispatchFromBotAppIds` | Managed dispatches from these source bots request `schedule:create` by default; opt out per dispatch with `--no-delegate schedule:create` |
 | `botGrants` | Bot scheduling grants: pre-authorize by "source bot + target bots + chats", so dispatches not triggered by an admin can still create tasks on behalf of a "controller admin"; requires `createEnabled` |
 
-These are also editable in the Dashboard under **Global Settings → Experimental** (**Cross-bot delegated scheduled tasks**, **Delegated task self-management**, **Bot scheduling grants**).
+The switches are also editable in the Dashboard under **Global Settings → Experimental**; advanced numeric limits are configured in `config.json`.
 
 With `runScopes`, both the source and target bots must enable `triggerUserAuth`, and the target bot must route both `lark-cli` and `bytedcli` through identity isolation:
 

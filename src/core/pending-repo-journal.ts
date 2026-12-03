@@ -1,5 +1,5 @@
 import type { DaemonSession } from './types.js';
-import type { PendingRepoSetup } from '../types.js';
+import type { PendingRepoSetup, Session } from '../types.js';
 import { readGlobalConfig } from '../global-config.js';
 import { getBot } from '../bot-registry.js';
 import { resolveEffectiveLinkRefMode } from '../services/link-ref-config.js';
@@ -46,6 +46,7 @@ export function stagePendingRepoSetup(
     ...(args.branch ? { branch: args.branch } : {}),
     ...(args.reuseExisting !== undefined ? { reuseExisting: args.reuseExisting } : {}),
     ...(args.targetSubdir ? { targetSubdir: args.targetSubdir } : {}),
+    ...(ds.pendingAcceptedInput ? { acceptedInput: structuredClone(ds.pendingAcceptedInput) } : {}),
     ...(ds.pendingCodexAppText !== undefined ? { codexAppText: ds.pendingCodexAppText } : {}),
     ...(ds.pendingCodexAppApplicationContext
       ? { codexAppApplicationContext: ds.pendingCodexAppApplicationContext }
@@ -56,6 +57,7 @@ export function stagePendingRepoSetup(
     ...(ds.pendingAttachments?.length
       ? { attachments: ds.pendingAttachments.map(attachment => ({ ...attachment })) }
       : {}),
+    ...(ds.pendingInlineMention ? { inlineMention: true as const } : {}),
     ...(ds.pendingMentions?.length
       ? { mentions: ds.pendingMentions.map(mention => ({ ...mention })) }
       : {}),
@@ -96,6 +98,18 @@ export function persistPendingRepoCardMessageId(ds: DaemonSession, messageId: st
   }
 }
 
+export function retainQueuedActivationRawInput(session: Session, rawInput: string, rawTurnId?: string): void {
+  session.queuedActivationRawInput = rawInput;
+  session.queuedActivationRawTurnId = rawTurnId;
+}
+
+export function restoreQueuedActivationRawInput(ds: DaemonSession): void {
+  const raw = ds.session.queuedActivationRawInput;
+  if (raw === undefined) return;
+  ds.pendingRawInput = raw;
+  ds.pendingRawTurnId = ds.session.queuedActivationRawTurnId ?? ds.session.queuedActivationTurnId;
+}
+
 export function restorePendingRepoRuntime(ds: DaemonSession): boolean {
   const setup = ds.session.pendingRepoSetup;
   if (!setup || ds.session.queuedActivationPending) return false;
@@ -103,9 +117,12 @@ export function restorePendingRepoRuntime(ds: DaemonSession): boolean {
   ds.pendingPrompt = setup.prompt;
   ds.pendingRawInput = setup.rawInput;
   ds.pendingCodexAppText = setup.codexAppText;
+  ds.pendingAcceptedInput = setup.acceptedInput ? structuredClone(setup.acceptedInput) : undefined;
+  if (ds.pendingAcceptedInput) ds.pendingTrustedCaller = ds.pendingAcceptedInput.trustedCaller;
   ds.pendingCodexAppApplicationContext = setup.codexAppApplicationContext;
   ds.pendingCodexAppMessageContext = setup.codexAppMessageContext;
   ds.pendingAttachments = setup.attachments?.map(attachment => ({ ...attachment }));
+  ds.pendingInlineMention = setup.inlineMention;
   ds.pendingMentions = setup.mentions?.map(mention => ({ ...mention }));
   ds.pendingSubstituteTrigger = setup.substituteTrigger
     ? structuredClone(setup.substituteTrigger)

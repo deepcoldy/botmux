@@ -11,11 +11,20 @@
  * would restart the per-bot idle-suspend clock and reset the ping budget. So the
  * screen-status hook below recognises an in-flight keep-alive and restores the
  * idle stretch's original `idleSinceAt`; any other busy edge ends the stretch.
+ * Its idle→busy edge is not a new round either: worker-pool leaves
+ * `busySinceAt` unset for it, so a raised hand or a manual board column
+ * survives the ping.
  */
 import type { DaemonSession } from './types.js';
 import type { BotConfig } from '../bot-registry.js';
 import { readGlobalConfig } from '../global-config.js';
-import { readStatuslineSnapshot } from '../services/statusline-snapshot.js';
+import {
+  classifyStatuslineClaudeSession,
+  readStatuslineSnapshot,
+  type StatuslineClaudeSessionIdentity,
+} from '../services/statusline-snapshot.js';
+import { dashboardEventBus } from './dashboard-events.js';
+import { BUSY_RUNTIME_STATUSES } from './session-task-status.js';
 import {
   KEEPALIVE_IN_FLIGHT_STALE_MS,
   buildPromptCacheKeepalivePrompt,
@@ -28,7 +37,7 @@ import {
 /** Backends whose CLI runs in a local pane the worker can type into AND whose
  *  viewport the worker treats as authoritative (zmx can carry stale scrollback,
  *  so the keep-alive write gate could not trust it). */
-const LOCAL_BACKENDS = new Set(['pty', 'tmux', 'herdr', 'zellij']);
+const LOCAL_BACKENDS = new Set(['pty', 'tmux', 'herdr', 'zellij', 'hc']);
 
 export function botPromptCachePolicy(bot: Pick<BotConfig, 'promptCache'>): ResolvedPromptCachePolicy {
   return resolvePromptCachePolicy(readGlobalConfig().promptCache, bot.promptCache);
@@ -53,14 +62,38 @@ export function promptCacheKeepaliveIneligibility(ds: DaemonSession): string | u
   // Background tasks report back into the conversation on their own; a
   // keep-alive turn would only interleave with them.
   if (ds.backgroundTaskCount) return 'background_tasks';
+  // A failed turn waits for the provider and its continuation refreshes the
+  // cache. A keep-alive turn finishing in that wait would read as someone
+  // taking over in the web terminal, and cancel the continuation.
+  if (ds.session.ordinaryTurnRecovery?.status === 'backoff') return 'recovery_wait';
   return undefined;
 }
 
-/** Context size from the Claude Code statusline snapshot; undefined when absent/stale. */
-export function statuslineContextTokens(dataDir: string, sessionId: string, now: number): number | undefined {
+/** Context size from the Claude Code statusline snapshot; undefined when absent/stale.
+ *  Returns 0 on an explicit empty/reset context (`contextEmpty` or a rotated `/clear` session
+ *  whose placeholder-zero frame no longer matches the previous native session) so callers like
+ *  idle auto-compact do not fall through to a stale pre-`/clear` transcript. */
+export function statuslineContextTokens(
+  dataDir: string,
+  sessionId: string,
+  now: number,
+  opts?: { claudeSession?: StatuslineClaudeSessionIdentity },
+): number | undefined {
   const snap = readStatuslineSnapshot(dataDir, sessionId, { now });
-  if (snap?.contextPercent === undefined || snap.contextWindowTokens === undefined) return undefined;
-  return Math.round(snap.contextPercent * snap.contextWindowTokens / 100);
+  if (!snap) return undefined;
+  if (snap.contextEmpty) return 0;
+  if (snap.contextUsedTokens !== undefined && snap.contextUsedTokens > 0) return snap.contextUsedTokens;
+  if (snap.contextPercent !== undefined && snap.contextWindowTokens !== undefined) {
+    return Math.round(snap.contextPercent * snap.contextWindowTokens / 100);
+  }
+  if (
+    snap.contextPlaceholderZero
+    && opts?.claudeSession
+    && classifyStatuslineClaudeSession(snap, opts.claudeSession) === 'mismatch'
+  ) {
+    return 0;
+  }
+  return undefined;
 }
 
 export interface PromptCacheKeepaliveSweepOptions {
@@ -95,9 +128,10 @@ export function runPromptCacheKeepaliveSweep(
     });
     if (!verdict.due) continue;
     const text = buildPromptCacheKeepalivePrompt(ds.initConfig?.locale);
+    const workerGeneration = ds.workerGeneration;
     if (!opts.send(ds, text)) continue;
     const state = ds.promptCacheKeepalive ?? { pings: 0, idleSinceAt: ds.idleSinceAt! };
-    ds.promptCacheKeepalive = { ...state, inFlightSince: now };
+    ds.promptCacheKeepalive = { ...state, inFlightSince: now, inFlightWorkerGeneration: workerGeneration };
     sent += 1;
     opts.log(
       `[prompt-cache] keep-alive ${state.pings + 1}/${policy.keepalive.maxPings} → ${sessionId.slice(0, 8)} `
@@ -120,9 +154,61 @@ export function notePromptCacheKeepaliveResult(ds: DaemonSession, injected: bool
   }
 }
 
-/** A real turn started: the idle stretch (and its ping budget) is over. */
-export function resetPromptCacheKeepalive(ds: DaemonSession): void {
+/** A keep-alive prompt was typed and its busy period has not ended yet. */
+export function promptCacheKeepaliveInFlight(ds: DaemonSession, now = Date.now()): boolean {
+  const state = ds.promptCacheKeepalive;
+  // The sweep still observes its cooldown if delivery was never acknowledged.
+  // Only the receiving worker can attribute a busy screen to that ping.
+  return state?.inFlightSince !== undefined && state.inFlightWorkerGeneration === ds.workerGeneration
+    && now - state.inFlightSince < KEEPALIVE_IN_FLIGHT_STALE_MS;
+}
+
+/** A replacement worker proved it reattached the same persistent CLI, so the
+ *  keep-alive that CLI is still running belongs to this worker generation too.
+ *  Without this evidence the generation fence stays in force: a cold-spawned
+ *  CLI's real work must not inherit the previous CLI's in-flight marker. */
+export function notePromptCacheKeepalivePersistentReattach(
+  ds: DaemonSession,
+  persistentReattach: boolean | undefined,
+): void {
+  if (!persistentReattach) return;
+  const state = ds.promptCacheKeepalive;
+  if (!state || state.inFlightSince === undefined || state.inFlightWorkerGeneration === ds.workerGeneration) return;
+  ds.promptCacheKeepalive = { ...state, inFlightWorkerGeneration: ds.workerGeneration };
+}
+
+/**
+ * A real turn started: the idle stretch (and its ping budget) is over. A busy
+ * screen without `busySinceAt` is a keep-alive's busy period (or one the worker
+ * refused to type into); it now belongs to the real turn, so stamp it here
+ * instead of waiting for the next screen update.
+ */
+export function resetPromptCacheKeepalive(ds: DaemonSession, now = Date.now()): void {
   ds.promptCacheKeepalive = undefined;
+  if (ds.busySinceAt !== undefined || !BUSY_RUNTIME_STATUSES.has(ds.lastScreenStatus ?? '')) return;
+  ds.busySinceAt = now;
+  dashboardEventBus.publish({
+    type: 'session.update',
+    body: { sessionId: ds.session.sessionId, patch: { busySinceAt: now } },
+  });
+}
+
+/**
+ * A botmux turn is starting: it ends the idle stretch the keep-alive was
+ * extending. Except an unattended maintenance write (auto / idle /compact):
+ * the worker may still refuse it before typing anything, and resetting here
+ * would make the keep-alive fire again at once over a stretch nothing
+ * touched. If it does run, its busy edge ends the stretch in
+ * notePromptCacheKeepaliveScreenStatus. With a keep-alive in flight it resets
+ * as before: that busy edge would otherwise be taken for the keep-alive's.
+ */
+export function notePromptCacheKeepaliveTurnStarted(
+  ds: DaemonSession,
+  opts: { unattended?: boolean } = {},
+  now = Date.now(),
+): void {
+  if (opts.unattended && !promptCacheKeepaliveInFlight(ds, now)) return;
+  resetPromptCacheKeepalive(ds, now);
 }
 
 /**
@@ -138,8 +224,7 @@ export function notePromptCacheKeepaliveScreenStatus(
 ): void {
   const state = ds.promptCacheKeepalive;
   if (!state || prev === ds.lastScreenStatus) return;
-  const inFlight = state.inFlightSince !== undefined && now - state.inFlightSince < KEEPALIVE_IN_FLIGHT_STALE_MS;
-  if (!inFlight) {
+  if (!promptCacheKeepaliveInFlight(ds, now)) {
     if (ds.lastScreenStatus !== 'idle') ds.promptCacheKeepalive = undefined;
     return;
   }

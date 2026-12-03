@@ -22,12 +22,13 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   botUsesIsolatedCodexHome,
   codexConfigBackupName,
   isolatedCodexConfigPath,
   resyncIsolatedCodexConfig,
+  seedIsolatedCodexHome,
 } from '../src/services/codex-isolated-config.js';
 import { isRemoteBackendId, resolvePairedBackendId } from '../src/core/remote-cli-ids.js';
 import { __testOnly_resetBotRegistry, loadBotConfigs, registerBot } from '../src/bot-registry.js';
@@ -201,6 +202,171 @@ describe('resyncIsolatedCodexConfig', () => {
   });
 });
 
+describe('seedIsolatedCodexHome', () => {
+  function hostWith(files: { config?: string; agents?: string }): string {
+    const home = join(tmp(), 'home');
+    mkdirSync(join(home, '.codex'), { recursive: true });
+    if (files.config !== undefined) writeFile600(join(home, '.codex', 'config.toml'), files.config);
+    if (files.agents !== undefined) writeFileSync(join(home, '.codex', 'AGENTS.md'), files.agents, { mode: 0o644 });
+    return home;
+  }
+  const seed = (botHome: string, hostHome: string) => seedIsolatedCodexHome({ botHome, mode: 'isolated', log: () => {}, hostHome });
+
+  it('copies config.toml and AGENTS.md (0600) into a newly created bot codex home', () => {
+    const hostHome = hostWith({ config: 'model = "host"\n', agents: '# host rules\n' });
+    const botHome = join(tmp(), 'bots', 'fresh');
+
+    const codexHome = seed(botHome, hostHome);
+
+    expect(readFileSync(join(codexHome, 'config.toml'), 'utf8')).toBe('model = "host"\n');
+    expect(readFileSync(join(codexHome, 'AGENTS.md'), 'utf8')).toBe('# host rules\n');
+    expect(lstatSync(join(codexHome, 'AGENTS.md')).mode & 0o777).toBe(0o600);
+    expect(readFileSync(join(hostHome, '.codex', 'AGENTS.md'), 'utf8')).toBe('# host rules\n');
+  });
+
+  it('copies AGENTS.md into a new bot home even when the host has no config.toml', () => {
+    const hostHome = hostWith({ agents: '# host rules\n' });
+    const codexHome = seed(join(tmp(), 'bots', 'fresh'), hostHome);
+    expect(readFileSync(join(codexHome, 'AGENTS.md'), 'utf8')).toBe('# host rules\n');
+    expect(existsSync(join(codexHome, 'config.toml'))).toBe(false);
+  });
+
+  it('leaves a bot provisioned earlier without AGENTS.md exactly as it was', () => {
+    const hostHome = hostWith({ config: 'model = "host"\n', agents: '# host rules\n' });
+    const botHome = join(tmp(), 'bots', 'existing');
+    mkdirSync(join(botHome, 'codex'), { recursive: true, mode: 0o700 });
+    writeFile600(join(botHome, 'codex', 'config.toml'), 'model = "bot"\n');
+
+    const codexHome = seed(botHome, hostHome);
+
+    expect(readdirSync(codexHome).sort()).toEqual(['config.toml']);
+    expect(readFileSync(join(codexHome, 'config.toml'), 'utf8')).toBe('model = "bot"\n');
+  });
+
+  it('seeds AGENTS.md together with config.toml into a codex home pre-created by a login', () => {
+    const hostHome = hostWith({ config: 'model = "host"\n', agents: '# host rules\n' });
+    const botHome = join(tmp(), 'bots', 'logged-in');
+    mkdirSync(join(botHome, 'codex'), { recursive: true, mode: 0o700 });
+    writeFile600(join(botHome, 'codex', 'auth.json'), '{}');
+
+    const codexHome = seed(botHome, hostHome);
+
+    expect(readFileSync(join(codexHome, 'config.toml'), 'utf8')).toBe('model = "host"\n');
+    expect(readFileSync(join(codexHome, 'AGENTS.md'), 'utf8')).toBe('# host rules\n');
+  });
+
+  it('never overwrites a per-bot AGENTS.md, nor re-seeds one the bot removed', () => {
+    const hostHome = hostWith({ config: 'model = "host"\n', agents: '# host rules\n' });
+    const botHome = join(tmp(), 'bots', 'custom');
+    mkdirSync(join(botHome, 'codex'), { recursive: true, mode: 0o700 });
+    writeFile600(join(botHome, 'codex', 'AGENTS.md'), '# bot rules\n');
+
+    const codexHome = seed(botHome, hostHome);
+    expect(readFileSync(join(codexHome, 'AGENTS.md'), 'utf8')).toBe('# bot rules\n');
+
+    rmSync(join(codexHome, 'AGENTS.md'));
+    seed(botHome, hostHome);
+    expect(existsSync(join(codexHome, 'AGENTS.md'))).toBe(false);
+  });
+
+  it('does not write through a planted AGENTS.md symlink', () => {
+    const hostHome = hostWith({ config: 'model = "host"\n', agents: '# host rules\n' });
+    const root = tmp();
+    const victim = join(root, 'victim.md');
+    const botHome = join(root, 'bots', 'planted');
+    mkdirSync(join(botHome, 'codex'), { recursive: true, mode: 0o700 });
+    symlinkSync(victim, join(botHome, 'codex', 'AGENTS.md'));
+
+    seed(botHome, hostHome);
+
+    expect(existsSync(victim)).toBe(false);
+    expect(lstatSync(join(botHome, 'codex', 'AGENTS.md')).isSymbolicLink()).toBe(true);
+  });
+});
+
+describe('worker cold-spawn wiring', () => {
+  // 源码结构护栏(K3)：provisionIsolatedBotHome 埋在 worker.ts 闭包里、没有可导出的行为
+  // seam；上面 seedIsolatedCodexHome 的纯函数用例只证明它自身的行为，证明不了真实 caller
+  // 接了线。caller 若被改回直接调 provisionCodexAuth，AGENTS.md 首次播种会静默丢失而全部
+  // 行为用例仍绿，故在此钉住接线不变量：codex 冷启动分支必须经 seedIsolatedCodexHome。
+  it('provisions the isolated Codex home through seedIsolatedCodexHome', () => {
+    const worker = readFileSync(new URL('../src/worker.ts', import.meta.url), 'utf8');
+    const start = worker.indexOf('function provisionIsolatedBotHome(');
+    const body = worker.slice(start, worker.indexOf('\nfunction ', start + 1));
+    expect(start).toBeGreaterThan(-1);
+    expect(body).toMatch(/\} else \{\s*(?:\/\/[^\n]*\n\s*)*seedIsolatedCodexHome\(\{ botHome, mode: codexAuthSync, log \}\);/);
+    expect(body).not.toContain('provisionCodexAuth(');
+  });
+});
+
+describe('resyncIsolatedCodexConfig with AGENTS.md', () => {
+  function setup(bot: { config?: string; agents?: string }) {
+    const root = tmp();
+    const hostConfigPath = join(root, 'host-config.toml');
+    writeFile600(hostConfigPath, 'model = "host"\n');
+    const hostAgentsPath = join(root, 'host-AGENTS.md');
+    const botHome = join(root, 'bots', 'cli_a');
+    const codexDir = join(botHome, 'codex');
+    mkdirSync(codexDir, { recursive: true, mode: 0o700 });
+    if (bot.config !== undefined) writeFile600(join(codexDir, 'config.toml'), bot.config);
+    if (bot.agents !== undefined) writeFile600(join(codexDir, 'AGENTS.md'), bot.agents);
+    return { root, hostConfigPath, hostAgentsPath, botHome, codexDir };
+  }
+
+  it('reports a newly created config without claiming a backup when the second write fails', () => {
+    const t = setup({ agents: 'old instructions' });
+    writeFile600(t.hostAgentsPath, 'new instructions');
+    const now = new Date('2026-01-01T00:00:00Z');
+    mkdirSync(join(t.codexDir, codexConfigBackupName(now, 'AGENTS.md')));
+    const result = resyncIsolatedCodexConfig({ ...t, now });
+    expect(result).toMatchObject({ ok: false, error: 'agents_resync_unconfirmed', backupPath: null });
+    expect(readFileSync(join(t.codexDir, 'config.toml'), 'utf8')).toBe('model = "host"\n');
+    expect(existsSync(join(t.codexDir, codexConfigBackupName(now)))).toBe(false);
+    expect(readFileSync(join(t.codexDir, 'AGENTS.md'), 'utf8')).toBe('old instructions');
+  });
+
+  it('backs up and replaces the per-bot AGENTS.md when the host has one', () => {
+    const t = setup({ config: 'model = "old"\n', agents: '# bot rules\n' });
+    writeFileSync(t.hostAgentsPath, '# host rules\n', { mode: 0o644 });
+    const now = new Date('2026-11-07T01:02:03.456Z');
+
+    const result = resyncIsolatedCodexConfig({ botHome: t.botHome, hostConfigPath: t.hostConfigPath, hostAgentsPath: t.hostAgentsPath, now });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.agentsPath).toBe(join(result.path, '..', 'AGENTS.md'));
+    expect(readFileSync(result.agentsPath!, 'utf8')).toBe('# host rules\n');
+    expect(lstatSync(result.agentsPath!).mode & 0o777).toBe(0o600);
+    expect(result.agentsBackupPath!.endsWith('AGENTS.md.bak-2026-11-07T01-02-03-456Z')).toBe(true);
+    expect(readFileSync(result.agentsBackupPath!, 'utf8')).toBe('# bot rules\n');
+    expect(readFileSync(result.backupPath!, 'utf8')).toBe('model = "old"\n');
+  });
+
+  it('leaves the per-bot AGENTS.md alone when the host has none', () => {
+    const t = setup({ config: 'model = "old"\n', agents: '# bot rules\n' });
+
+    const result = resyncIsolatedCodexConfig({ botHome: t.botHome, hostConfigPath: t.hostConfigPath, hostAgentsPath: t.hostAgentsPath });
+
+    expect(result).toMatchObject({ ok: true, agentsPath: null, agentsBackupPath: null });
+    expect(readFileSync(join(t.codexDir, 'AGENTS.md'), 'utf8')).toBe('# bot rules\n');
+    expect(readdirSync(t.codexDir).filter(name => name.startsWith('AGENTS.md.bak-'))).toEqual([]);
+  });
+
+  it('refuses a planted AGENTS.md symlink before writing anything', () => {
+    const t = setup({ config: 'model = "old"\n' });
+    writeFile600(t.hostAgentsPath, '# host rules\n');
+    const victim = join(t.root, 'victim.md');
+    writeFile600(victim, 'do not overwrite\n');
+    symlinkSync(victim, join(t.codexDir, 'AGENTS.md'));
+
+    const result = resyncIsolatedCodexConfig({ botHome: t.botHome, hostConfigPath: t.hostConfigPath, hostAgentsPath: t.hostAgentsPath });
+
+    expect(result).toEqual({ ok: false, error: 'target_not_regular_file' });
+    expect(readFileSync(victim, 'utf8')).toBe('do not overwrite\n');
+    expect(readFileSync(join(t.codexDir, 'config.toml'), 'utf8')).toBe('model = "old"\n');
+  });
+});
+
 describe('daemon IPC /api/bot-codex-config', () => {
   const APP_ID = 'cli_codex_cfg_test';
   let dir: string;
@@ -216,10 +382,10 @@ describe('daemon IPC /api/bot-codex-config', () => {
     setLarkAppId(APP_ID);
     return startIpcServer({ port: 0, host: '127.0.0.1' }).then(h => { handle = h; });
   }
-  const call = (method: string, path: string) => fetch(`http://127.0.0.1:${handle!.port}${path}`, {
+  const call = (method: string, path: string, body = {}) => fetch(`http://127.0.0.1:${handle!.port}${path}`, {
     method,
     headers: { 'content-type': 'application/json' },
-    ...(method === 'POST' ? { body: '{}' } : {}),
+    ...(method === 'POST' ? { body: JSON.stringify(body) } : {}),
   });
 
   beforeEach(() => {
@@ -255,6 +421,10 @@ describe('daemon IPC /api/bot-codex-config', () => {
       exists: false,
       hostPath: join(dir, 'home', '.codex', 'config.toml'),
       hostExists: false,
+      agentsPath: join(dir, 'bots', APP_ID, 'codex', 'AGENTS.md'),
+      agentsExists: false,
+      hostAgentsPath: join(dir, 'home', '.codex', 'AGENTS.md'),
+      hostAgentsExists: false,
     });
   });
 
@@ -274,6 +444,128 @@ describe('daemon IPC /api/bot-codex-config', () => {
 
     const info = await (await call('GET', '/api/bot-codex-config')).json() as { exists: boolean; hostExists: boolean };
     expect(info).toMatchObject({ exists: true, hostExists: true });
+  });
+
+  it('POST resync also replaces AGENTS.md when the host has one, and GET reports both', async () => {
+    await boot({ cliId: 'codex', sandbox: 'oncall' });
+    writeFile600(join(dir, 'home', '.codex', 'config.toml'), 'model = "host"\n');
+    writeFile600(join(dir, 'home', '.codex', 'AGENTS.md'), '# host rules\n');
+
+    const res = await call('POST', '/api/bot-codex-config/resync');
+    expect(res.status).toBe(200);
+    const body = await res.json() as { agentsPath: string; agentsBackupPath: string | null };
+    expect(body.agentsPath.endsWith(join('bots', APP_ID, 'codex', 'AGENTS.md'))).toBe(true);
+    expect(body.agentsBackupPath).toBeNull();
+    expect(readFileSync(body.agentsPath, 'utf8')).toBe('# host rules\n');
+
+    const info = await (await call('GET', '/api/bot-codex-config')).json();
+    expect(info).toMatchObject({ agentsExists: true, hostAgentsExists: true });
+  });
+
+  it.each(['directory', 'dangling'] as const)('never advertises or silently skips a %s host AGENTS.md', async kind => {
+    await boot({ cliId: 'codex', codexAuthSync: 'isolated' });
+    const hostDir = join(dir, 'home', '.codex');
+    writeFile600(join(hostDir, 'config.toml'), 'new config');
+    if (kind === 'directory') mkdirSync(join(hostDir, 'AGENTS.md'));
+    else symlinkSync('missing-dotfile', join(hostDir, 'AGENTS.md'));
+    const codexDir = join(dir, 'bots', APP_ID, 'codex');
+    mkdirSync(codexDir, { recursive: true, mode: 0o700 });
+    writeFile600(join(codexDir, 'config.toml'), 'old config');
+    const info = await (await call('GET', '/api/bot-codex-config')).json();
+    expect(info.hostAgentsExists).toBe(false);
+    const res = await call('POST', '/api/bot-codex-config/resync');
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ ok: false, error: kind === 'directory' ? 'host_agents_not_file' : 'host_agents_unreadable' });
+    expect(readFileSync(join(codexDir, 'config.toml'), 'utf8')).toBe('old config');
+    expect(readdirSync(codexDir)).toEqual(['config.toml']);
+  });
+
+  it('rejects a changed confirmation scope and accepts a newly confirmed host dotfile symlink', async () => {
+    await boot({ cliId: 'codex', codexAuthSync: 'isolated' });
+    const hostDir = join(dir, 'home', '.codex');
+    writeFile600(join(hostDir, 'config.toml'), 'new config');
+    writeFile600(join(hostDir, 'rules.md'), 'actual rules');
+    const codexDir = join(dir, 'bots', APP_ID, 'codex');
+    mkdirSync(codexDir, { recursive: true, mode: 0o700 });
+    writeFile600(join(codexDir, 'config.toml'), 'old config');
+    const before = await (await call('GET', '/api/bot-codex-config')).json();
+    symlinkSync('rules.md', join(hostDir, 'AGENTS.md'));
+    const changed = await call('POST', '/api/bot-codex-config/resync', { expectedHostAgents: before.hostAgentsExists });
+    expect(changed.status).toBe(409);
+    expect(await changed.json()).toMatchObject({ ok: false, error: 'host_agents_changed' });
+    expect(readdirSync(codexDir)).toEqual(['config.toml']);
+    expect(readFileSync(join(codexDir, 'config.toml'), 'utf8')).toBe('old config');
+    const fresh = await (await call('GET', '/api/bot-codex-config')).json();
+    expect(fresh.hostAgentsExists).toBe(true);
+    expect((await call('POST', '/api/bot-codex-config/resync', { expectedHostAgents: true })).status).toBe(200);
+    expect(readFileSync(join(codexDir, 'AGENTS.md'), 'utf8')).toBe('actual rules');
+  });
+
+  it('keeps both targets when previously confirmed host instructions disappeared or the scope is invalid', async () => {
+    await boot({ cliId: 'codex', codexAuthSync: 'isolated' });
+    const hostDir = join(dir, 'home', '.codex');
+    writeFile600(join(hostDir, 'config.toml'), 'new config');
+    writeFile600(join(hostDir, 'AGENTS.md'), 'new rules');
+    const codexDir = join(dir, 'bots', APP_ID, 'codex');
+    mkdirSync(codexDir, { recursive: true, mode: 0o700 });
+    writeFile600(join(codexDir, 'config.toml'), 'old config');
+    writeFile600(join(codexDir, 'AGENTS.md'), 'old rules');
+    expect((await (await call('GET', '/api/bot-codex-config')).json()).hostAgentsExists).toBe(true);
+    rmSync(join(hostDir, 'AGENTS.md'));
+    const changed = await call('POST', '/api/bot-codex-config/resync', { expectedHostAgents: true });
+    expect(changed.status).toBe(409);
+    expect(await changed.json()).toMatchObject({ ok: false, error: 'host_agents_changed', hostAgentsExists: false });
+    expect((await call('POST', '/api/bot-codex-config/resync', { expectedHostAgents: 'false' })).status).toBe(400);
+    expect(readdirSync(codexDir).sort()).toEqual(['AGENTS.md', 'config.toml']);
+    expect(readFileSync(join(codexDir, 'config.toml'), 'utf8')).toBe('old config');
+    expect(readFileSync(join(codexDir, 'AGENTS.md'), 'utf8')).toBe('old rules');
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('keeps both targets when the host instructions exist but cannot be read', async () => {
+    await boot({ cliId: 'codex', codexAuthSync: 'isolated' });
+    const hostDir = join(dir, 'home', '.codex');
+    writeFile600(join(hostDir, 'config.toml'), 'new config');
+    const rules = join(hostDir, 'AGENTS.md');
+    writeFile600(rules, 'unreadable source');
+    const codexDir = join(dir, 'bots', APP_ID, 'codex');
+    mkdirSync(codexDir, { recursive: true, mode: 0o700 });
+    writeFile600(join(codexDir, 'config.toml'), 'old config');
+    writeFile600(join(codexDir, 'AGENTS.md'), 'old rules');
+    chmodSync(rules, 0);
+    try {
+      const info = await (await call('GET', '/api/bot-codex-config')).json();
+      expect(info.hostAgentsExists).toBe(false);
+      const res = await call('POST', '/api/bot-codex-config/resync');
+      expect(res.status).toBe(409);
+      expect(await res.json()).toMatchObject({ ok: false, error: 'host_agents_unreadable' });
+      expect(readdirSync(codexDir).sort()).toEqual(['AGENTS.md', 'config.toml']);
+      expect(readFileSync(join(codexDir, 'config.toml'), 'utf8')).toBe('old config');
+      expect(readFileSync(join(codexDir, 'AGENTS.md'), 'utf8')).toBe('old rules');
+    } finally { chmodSync(rules, 0o600); }
+  });
+
+  it('returns the confirmed config backup through IPC when the AGENTS replacement fails', async () => {
+    await boot({ cliId: 'codex', codexAuthSync: 'isolated' });
+    const hostDir = join(dir, 'home', '.codex');
+    writeFile600(join(hostDir, 'config.toml'), 'new config');
+    writeFile600(join(hostDir, 'AGENTS.md'), 'new rules');
+    const codexDir = join(dir, 'bots', APP_ID, 'codex');
+    mkdirSync(codexDir, { recursive: true, mode: 0o700 });
+    writeFile600(join(codexDir, 'config.toml'), 'old config');
+    writeFile600(join(codexDir, 'AGENTS.md'), 'old rules');
+    const now = new Date('2026-01-01T00:00:00Z');
+    mkdirSync(join(codexDir, codexConfigBackupName(now, 'AGENTS.md')));
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(now);
+      const response = await call('POST', '/api/bot-codex-config/resync', { expectedHostAgents: true });
+      expect(response.status).toBe(500);
+      const receipt = await response.json();
+      expect(receipt).toMatchObject({ ok: false, error: 'agents_resync_unconfirmed' });
+      expect(readFileSync(receipt.backupPath, 'utf8')).toBe('old config');
+      expect(readFileSync(join(codexDir, 'config.toml'), 'utf8')).toBe('new config');
+      expect(readFileSync(join(codexDir, 'AGENTS.md'), 'utf8')).toBe('old rules');
+    } finally { vi.useRealTimers(); }
   });
 
   it('POST resync surfaces a missing host config as 404 host_config_missing', async () => {

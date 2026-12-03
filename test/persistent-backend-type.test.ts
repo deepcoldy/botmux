@@ -12,7 +12,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 // Mutable per-test bot backend config the mocked getBot returns.
-const bot = vi.hoisted(() => ({ backendType: undefined as string | undefined }));
+const bot = { backendType: undefined as string | undefined };
 
 vi.mock('../src/bot-registry.js', () => ({
   getBot: vi.fn(() => ({ config: { backendType: bot.backendType } })),
@@ -300,6 +300,9 @@ describe('persistent post-kill probe policy', () => {
     { backendType: 'zmx', probe: 'missing', reject: false },
     { backendType: 'zmx', probe: 'unknown', reject: true },
     { backendType: 'zmx', probe: 'exists', reject: true },
+    { backendType: 'hc', probe: 'missing', reject: false },
+    { backendType: 'hc', probe: 'unknown', reject: true },
+    { backendType: 'hc', probe: 'exists', reject: true },
   ] as const)(
     '$backendType + $probe → reject=$reject',
     ({ backendType, probe, reject }) => {

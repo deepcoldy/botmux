@@ -1,4 +1,5 @@
 // Sessions page shared helpers: pure display helpers and small API utilities.
+import { isWecomSource, providerBotKey, sessionSupports } from './providers/registry.js';
 import {
   botDisplayName,
   chatDisplayTitle,
@@ -11,6 +12,35 @@ import { sessionTerminalHref } from './session-terminal.js';
 import { copyText } from './clipboard.js';
 import { toast } from './toast.js';
 import { sessionMutationBlockedText } from './session-mutation-blocked.js';
+import { deriveDisplayTaskStatus } from '../../core/session-task-status.js';
+import { matchesStatusFilter, SESSION_STATUS_FILTERS } from './session-task-view.js';
+import { hasManualSessionTitle, isBootstrapDisplayTitle } from '../../core/session-title-content.js';
+
+export function sessionDisplayTitle(row: Record<string, any>): string {
+  const title = String(row.title ?? '').trim();
+  if (!hasManualSessionTitle(row as { titleSource?: string; nativeSessionTitleUserDefined?: boolean }) && isBootstrapDisplayTitle(title)) {
+    return chatDisplayTitle(row) || title;
+  }
+  return title;
+}
+
+export function sessionLastActivityAt(row: Record<string, any>): number | undefined {
+  const times = [row.lastActivityAt, row.lastMessageAt].map(value => {
+    const number = Number(value);
+    return Number.isFinite(number) && number > 0 ? number : typeof value === 'string' ? Date.parse(value) : NaN;
+  }).filter(value => Number.isFinite(value) && value > 0);
+  return times.length ? Math.max(...times) : undefined;
+}
+
+export function sessionSupportReason(row: Record<string, any>, translate: typeof t = t): string {
+  if (typeof row.agentAttention?.reason === 'string' && row.agentAttention.reason.trim()) return row.agentAttention.reason;
+  if (row.agentAttention) return translate('sessions.board.signalAgent');
+  if (row.pendingRepo === true) return translate('sessions.board.signalRepo');
+  if (row.tuiPromptActive === true) return translate('sessions.board.signalPrompt');
+  if (row.status === 'limited') return translate('sessions.board.signalLimited');
+  if (row.status === 'stalled') return translate('sessions.board.signalStalled');
+  return '';
+}
 
 export function resumeErrorMessage(reason: unknown, translate: typeof t = t): string {
   if (reason === 'workspace_retired') return translate('sessions.resumeWorkspaceRetired');
@@ -87,25 +117,15 @@ export function sessionExchangePreview(row: Record<string, any>): SessionExchang
 // 'unknown' 兜底：没有 cliId 的会话在 filtered() 里按 'unknown' 归类。
 export const CLI_FILTER_OPTIONS = [...CLI_OPTIONS.map(o => o.id), 'unknown'];
 
-// 看板卡片左侧状态色条的语义分组：「启动中」并入「进行中」；「待办」是任务态（有未完成
-// TODO），不拿 idle 冒充——idle 且无未完成 todo 才是真「空闲」。
-export type BoardColumnId = 'needs-you' | 'working' | 'todo' | 'idle';
+// 看板卡片左侧状态色条的语义分组，与会话任务状态一一对应：需要你 / 进行中 / 没做完 /
+// 本轮已交付 / 空闲。
+export type BoardColumnId = 'needs-you' | 'working' | 'todo' | 'done' | 'idle';
 
 export function cssToken(value: unknown): string {
   return String(value ?? 'unknown').toLowerCase().replace(/[^a-z0-9_-]/g, '-');
 }
 
-export const SESSION_STATUS_OPTIONS = [
-  'starting',
-  'working',
-  'idle',
-  'dormant',
-  'analyzing',
-  'stalled',
-  'active',
-  'limited',
-  'closed',
-];
+export const SESSION_STATUS_OPTIONS: readonly string[] = SESSION_STATUS_FILTERS;
 
 export function sessionStatusText(status: unknown): string {
   const raw = String(status ?? 'unknown');
@@ -155,6 +175,13 @@ export function sessionDirectChatText(s: any): string {
 }
 
 export function sessionLocationText(s: any): string {
+  if (isWecomSource(s)) {
+    const kind = s.chatType === 'single' || s.chatType === 'p2p' ? t('sessions.wecomDirectChat') : t('sessions.wecomGroupChat');
+    const name = String(s.chatDisplayName ?? '').trim();
+    // 服务端给没取到群名的会话填的是「企微私聊」这类占位名，不重复显示。
+    const showName = name && !/^(?:企微|企业微信)?(?:私聊|单聊|群聊)$/.test(name);
+    return `${t('provider.wecom')} · ${kind}${showName ? ` · ${name}` : ''}`;
+  }
   const chatId = String(s?.chatId ?? '').trim();
   if (s?.chatType === 'p2p') return sessionDirectChatText(s);
   const name = chatDisplayTitle(s);
@@ -236,11 +263,13 @@ export function filterSessionRows<T extends Record<string, any>>(
     if (!filters.showUnknownChats && isUnknownChatSession(s)) return false;
     if (filters.status === '') {
       if (!options.keepClosed && s.status === 'closed') return false;
-    } else if (filters.status !== SESSION_STATUS_ANY && s.status !== filters.status) {
+    } else if (filters.status !== SESSION_STATUS_ANY && !matchesStatusFilter(s, filters.status)) {
       return false;
     }
-    if (filters.adopt && (filters.adopt === 'yes') !== !!s.adopt) return false;
-    if (filters.bot && String(s.larkAppId ?? '') !== filters.bot) return false;
+    if (filters.adopt === 'wecom') { if (!isWecomSource(s)) return false; }
+    else if (filters.adopt === 'lark') { if (isWecomSource(s)) return false; }
+    else if (filters.adopt && (filters.adopt === 'yes') !== !!s.adopt) return false;
+    if (filters.bot && providerBotKey(s) !== filters.bot) return false;
     if (filters.chat && String(s.chatId ?? '') !== filters.chat) return false;
     if (q && !sessionSearchText(s).includes(q)) return false;
     return true;
@@ -368,15 +397,14 @@ export function historySenderKey(message: any): string {
 }
 
 export function deriveSessionBoardColumn(s: any): BoardColumnId | null {
-  if (s.status === 'closed') return null;
-  // needs-you 保留 master 新增的 stalled 触发；starting 并入「进行中」(P1 命名收敛)。
-  if (s.pendingRepo || s.tuiPromptActive || s.agentAttention || s.status === 'limited' || s.status === 'stalled') return 'needs-you';
-  // 「启动中」并入「进行中」：starting / working / analyzing / active 同列。
-  if (s.status === 'starting' || s.status === 'working' || s.status === 'analyzing' || s.status === 'active') return 'working';
-  // 任务态优先于「空闲」：机器停了但还有未完成 TODO → 待办（真），正是要抓的
-  // 「活没干完」。读不到 todo（其它 CLI / 无 transcript）时退回空闲，不硬判。
-  if (hasOpenTodos(s)) return 'todo';
-  return 'idle';
+  switch (deriveDisplayTaskStatus(s).kind) {
+    case 'closed': return null;
+    case 'needs_you': return 'needs-you';
+    case 'working': return 'working';
+    case 'unfinished': return 'todo';
+    case 'delivered': return 'done';
+    default: return 'idle';
+  }
 }
 
 /** 会话是否有未完成 TODO（任务态）。openTodos 缺失 = 未知/不支持 → 视为无。 */
@@ -403,7 +431,22 @@ export function canRestartSession(s: any): boolean {
   // No restart for ANY remote CLI, matching the Feishu card render surface and
   // the server's 409 (remote_restart_unsupported): a riff worker refuses the
   // IPC, and a mojo worker executes it — cancelling the remote session.
-  return s.status !== 'closed' && !s.adopt && !s.pendingRepo && !isRemoteCliId(s.cliId);
+  return sessionSupports(s, 'restart') && s.status !== 'closed' && !s.adopt && !s.pendingRepo && !isRemoteCliId(s.cliId);
+}
+
+/**
+ * 会话详情抽屉底部的主操作组：'resume' 只放「恢复」，'live' 放接管 / 重启 / 关闭等
+ * 运行中操作，'none' 两组都不放。
+ *
+ * 飞书（不带 provider 的 legacy 行）只有 closed 才是「恢复」：dormant 只是 worker 退出后
+ * 的展示状态，底层会话没有关闭，对它发 resume 会被服务端以 not_closed 拒绝，所以它仍然
+ * 走运行中操作。企业微信行按服务端下发的能力：dormant 且声明可恢复时只放「恢复」。
+ */
+export function drawerFootActions(s: any): 'resume' | 'live' | 'none' {
+  const closed = s.status === 'closed';
+  if (!isWecomSource(s)) return closed ? 'resume' : 'live';
+  if ((closed || s.status === 'dormant') && sessionSupports(s, 'resume')) return 'resume';
+  return closed ? 'none' : 'live';
 }
 
 export interface PickerBot { larkAppId: string; botName: string; }

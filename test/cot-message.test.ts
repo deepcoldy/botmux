@@ -19,7 +19,7 @@ vi.mock('../src/bot-registry.js', () => ({
 import { mkdtempSync, existsSync, readdirSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { handleCotThinkingUpdate, finalizeCotMessage, abortCotMessage, sweepOrphanCotMessages, settleCotMessageForShutdown } from '../src/im/lark/cot-message.js';
+import { handleCotThinkingUpdate, finalizeCotMessage, cotMessageFinishStatus, abortCotMessage, sweepOrphanCotMessages, settleCotMessageForShutdown } from '../src/im/lark/cot-message.js';
 import { getBot } from '../src/bot-registry.js';
 import { armSilentScheduledTurn } from '../src/core/silent-schedule-turns.js';
 import { t, localeForBot } from '../src/i18n/index.js';
@@ -69,7 +69,72 @@ beforeEach(() => {
   rmSync(join(dataDir, 'roles'), { recursive: true, force: true });
 });
 
+import { setHideLocalAddressesResolver } from '../src/im/lark/local-address-switch.js';
+
+// The local-address cases in this file are for bots that turned on
+// BotConfig.hideLocalAddresses (default off; the off path is covered in
+// test/local-address-egress.test.ts). The registry is mocked here, so the
+// switch is answered directly.
+setHideLocalAddressesResolver(() => true);
+
 describe('handleCotThinkingUpdate', () => {
+  it('sanitizes native reasoning, tool titles and results while preserving execution args and event identities', async () => {
+    const ds = makeDs({ workingDir: '/custom/project' });
+    const args = JSON.stringify({ path: '/custom/project/src/index.ts', state: '/tmp/internal-state' });
+    const entries = [think('协作说明：[协作技能](/home/alice/.agents/skills/a/SKILL.md)\nhttp://localhost:3000/report'),
+      { kind: 'tool_call', id: 'call-identity', name: 'read', args },
+      { kind: 'tool_result', id: 'call-identity', result: '/etc/private.json\nhttps://example.com/home/page?file=/tmp/x' }];
+    handleCotThinkingUpdate(ds, upd(entries));
+    await flush();
+    const events = pushedEvents();
+    const reasoning = events.find(event => event.type === 'REASONING_MESSAGE_CONTENT')!.content;
+    expect(reasoning.delta).toContain('协作技能');
+    expect(reasoning.delta).not.toContain('/home/alice/');
+    expect(reasoning.delta).not.toContain('localhost');
+    const tool = events.find(event => event.type === 'TOOL_CALL_START')!.content;
+    expect(tool.title).toContain('src/index.ts');
+    expect(tool.title).not.toContain('/custom/project/');
+    expect(tool.toolCallId).toBe('call-identity');
+    expect(events.find(event => event.type === 'TOOL_CALL_ARGS')!.content.delta).toBe(args);
+    const result = JSON.parse(events.find(event => event.type === 'TOOL_CALL_RESULT')!.content.content);
+    expect(result.code).not.toContain('/etc/');
+    expect(result.code).toContain('https://example.com/home/page?file=/tmp/x');
+    expect(entries[0].text).toContain('/home/alice/');
+  });
+
+  it('pushes reasoning, tool titles and results as written for a bot that has not turned on hideLocalAddresses', async () => {
+    const restore = setHideLocalAddressesResolver(() => false);
+    try {
+      const ds = makeDs({ workingDir: '/custom/project' });
+      const args = JSON.stringify({ path: '/custom/project/src/index.ts' });
+      const entries = [think('协作说明：[协作技能](/home/alice/.agents/skills/a/SKILL.md)\nhttp://localhost:3000/report'),
+        { kind: 'tool_call', id: 'call-off', name: 'read', args },
+        { kind: 'tool_result', id: 'call-off', result: '/etc/private.json' }];
+      handleCotThinkingUpdate(ds, upd(entries));
+      await flush();
+      const events = pushedEvents();
+      const reasoning = events.find(event => event.type === 'REASONING_MESSAGE_CONTENT')!.content;
+      expect(reasoning.delta).toContain('[协作技能](/home/alice/.agents/skills/a/SKILL.md)');
+      expect(reasoning.delta).toContain('http://localhost:3000/report');
+      expect(events.find(event => event.type === 'TOOL_CALL_START')!.content.title).toContain('/custom/project/src/index.ts');
+      expect(events.find(event => event.type === 'TOOL_CALL_RESULT')!.content.content).toContain('/etc/private.json');
+    } finally {
+      restore();
+    }
+  });
+
+  it.each([false, true])('keeps restored silent listener thinking and late updates local with cotForced=%s', async cotForced => {
+    const ds = makeDs({ cotForced, session: JSON.parse(JSON.stringify({
+      rootMessageId: 'ml:om_source', messageListenerRun: { sourceMessageId: 'om_source', replyMode: 'none' },
+    })) });
+    expect(handleCotThinkingUpdate(ds, upd([think('private task')]))).toBe(false);
+    expect(finalizeCotMessage(ds, 'om_turn1', 'completed')).toBe(false);
+    expect(handleCotThinkingUpdate(ds, upd([say('late progress')]))).toBe(false);
+    await flush();
+    expect(request).not.toHaveBeenCalled();
+    expect(existsSync(orphanDir)).toBe(false);
+  });
+
   it.each([false, true])('keeps hidden recovery turns quiet after restore with cotForced=%s', async cotForced => {
     const ds = makeDs({ cotForced, session: JSON.parse(JSON.stringify({ hiddenThinkingTurns: ['trg_recovery'] })) });
     handleCotThinkingUpdate(ds, upd([say('User work')], 'om_user'));
@@ -341,7 +406,7 @@ describe('handleCotThinkingUpdate', () => {
    * a real shape harvested from on-disk transcripts, not an invented one.
    */
   it('carries the tool subject in the title across both CLIs\' arg shapes', async () => {
-    const ds = makeDs();
+    const ds = makeDs({ workingDir: '/root/iserver/botmux' });
     const titleOf = (id: string): string =>
       pushedEvents().find(e => e.type === 'TOOL_CALL_START' && e.content.toolCallId === id)!.content.title;
 
@@ -361,7 +426,8 @@ describe('handleCotThinkingUpdate', () => {
 
     expect(titleOf('t1')).toContain('git log --oneline -5');
     expect(titleOf('t1')).not.toContain('recent commits'); // description is not the subject
-    expect(titleOf('t2')).toContain('/root/iserver/botmux/src/daemon.ts');
+    expect(titleOf('t2')).toContain('src/daemon.ts');
+    expect(titleOf('t2')).not.toContain('/root/');
     expect(titleOf('t3')).toContain('pnpm run build');
     expect(titleOf('t3')).not.toContain('bash'); // argv boilerplate stripped
     expect(titleOf('t4')).toContain('free -h');
@@ -437,7 +503,7 @@ describe('handleCotThinkingUpdate', () => {
    * and silently fell back to plaintext.
    */
   it('detects the language from the untruncated path, not the shortened title', async () => {
-    const ds = makeDs();
+    const ds = makeDs({ workingDir: '/root/iserver/botmux' });
     const longPath = '/root/iserver/botmux/src/very/deeply/nested/directory/structure/that/goes/on/module.ts';
     expect(longPath.length).toBeGreaterThan(80); // the case only bites past the cap
     handleCotThinkingUpdate(ds, upd([
@@ -459,7 +525,7 @@ describe('handleCotThinkingUpdate', () => {
    * bare label.
    */
   it('recovers a subject by regex when oversized args arrive truncated', async () => {
-    const ds = makeDs();
+    const ds = makeDs({ workingDir: '/root/iserver/botmux' });
     const path = '/root/iserver/botmux/src/core/worker-pool.ts';
     const full = JSON.stringify({ file_path: path, content: 'x'.repeat(2000) });
     const truncated = full.slice(0, 600); // exactly what truncateForCot does
@@ -478,7 +544,8 @@ describe('handleCotThinkingUpdate', () => {
     const bodyOf = (id: string): any =>
       JSON.parse(pushedEvents().find(e => e.type === 'TOOL_CALL_RESULT' && e.content.toolCallId === id)!.content.content);
 
-    expect(titleOf('W')).toContain(path);
+    expect(titleOf('W')).toContain('src/core/worker-pool.ts');
+    expect(titleOf('W')).not.toContain('/root/');
     expect(titleOf('W')).not.toContain('{');       // never the JSON fragment
     expect(bodyOf('W').language).toBe('typescript'); // recovery feeds detection too
     // Incomplete pair → no match → bare label, exactly as before.
@@ -569,7 +636,7 @@ describe('handleCotThinkingUpdate', () => {
   });
 
   it('bounds a long subject for the title but resolves the language from its full form', async () => {
-    const ds = makeDs();
+    const ds = makeDs({ workingDir: '/root/iserver/botmux' });
     const longPath = '/root/iserver/botmux/src/very/deeply/nested/directory/structure/that/goes/on/module.ts';
     expect(longPath.length).toBeGreaterThan(80);
     handleCotThinkingUpdate(ds, upd([
@@ -737,6 +804,18 @@ describe('finalizeCotMessage', () => {
     expect(request.mock.calls.length).toBe(calls);
   });
 
+  it('reports the first finish status for the exact turn and attempt', () => {
+    const ds = makeDs();
+    expect(cotMessageFinishStatus(ds, { turnId: 'om_turn1', dispatchAttempt: 1 })).toBeUndefined();
+    finalizeCotMessage(ds, 'om_turn1', 'failed', 1);
+    expect(cotMessageFinishStatus(ds, { turnId: 'om_turn1', dispatchAttempt: 1 })).toBe('interrupted');
+    finalizeCotMessage(ds, 'om_turn1', 'completed', 1);
+    expect(cotMessageFinishStatus(ds, { turnId: 'om_turn1', dispatchAttempt: 1 })).toBe('interrupted');
+    finalizeCotMessage(ds, 'om_turn1', 'completed', 2);
+    expect(cotMessageFinishStatus(ds, { turnId: 'om_turn1', dispatchAttempt: 2 })).toBe('done');
+    expect(cotMessageFinishStatus(ds, { turnId: 'om_other', dispatchAttempt: 1 })).toBeUndefined();
+  });
+
   it('returns false for unknown turns and disabled states', async () => {
     const ds = makeDs();
     expect(finalizeCotMessage(ds, 'om_never_seen', 'completed')).toBe(false);
@@ -744,6 +823,154 @@ describe('finalizeCotMessage', () => {
     handleCotThinkingUpdate(ds, upd([think('x')]));
     await flush(); // create fails → disabled
     expect(finalizeCotMessage(ds, 'om_turn1', 'completed')).toBe(false);
+  });
+
+  it.each(['completed', 'failed', 'cancelled'] as const)(
+    'does not create an uncloseable bubble when thinking_update arrives after %s finalizeCotMessage in legacy mode',
+    async status => {
+      const ds = makeDs();
+      expect(finalizeCotMessage(ds, 'om_turn1', status, 1)).toBe(false);
+      expect(handleCotThinkingUpdate(ds, { ...upd([think('late after idle')], 'om_turn1'), dispatchAttempt: 1 })).toBe(false);
+      await flush();
+      expect(request).not.toHaveBeenCalled();
+
+      // A retry attempt (dispatchAttempt 2) of the same turn still creates and finishes normally.
+      expect(handleCotThinkingUpdate(ds, { ...upd([think('retry attempt')], 'om_turn1'), dispatchAttempt: 2 })).toBe(true);
+      await flush();
+      expect(request.mock.calls.filter(([req]) => req.method === 'POST')).toHaveLength(1);
+      expect(finalizeCotMessage(ds, 'om_turn1', 'completed', 2)).toBe(true);
+      await flush();
+      expect(pushedEvents().at(-1)!.type).toBe('RUN_FINISHED');
+    },
+  );
+
+  it('does not supersede a newer active turn when a late thinking_update arrives for an already-finalized older turn', async () => {
+    const ds = makeDs();
+    expect(finalizeCotMessage(ds, 'om_turn1', 'completed')).toBe(false);
+    expect(handleCotThinkingUpdate(ds, upd([think('turn 2 active')], 'om_turn2'))).toBe(true);
+    await flush();
+    request.mockClear();
+
+    expect(handleCotThinkingUpdate(ds, upd([think('stale turn 1')], 'om_turn1'))).toBe(false);
+    await flush();
+    expect(request).not.toHaveBeenCalled();
+
+    expect(finalizeCotMessage(ds, 'om_turn2', 'completed')).toBe(true);
+    await flush();
+    expect(pushedEvents().at(-1)!.type).toBe('RUN_FINISHED');
+  });
+
+  it('preserves unified mode late bubble creation after a previous turn settled', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, replyCardNativeCot: true } } as any);
+    const ds = makeDs();
+    expect(handleCotThinkingUpdate(ds, upd([think('turn 1')], 'om_turn1'), 'unified')).toBe(true);
+    await flush();
+    expect(finalizeCotMessage(ds, 'om_turn1', 'completed')).toBe(true);
+    await flush();
+    request.mockClear();
+
+    // Turn 2 finishes before emitting thinking, then unified reply prepares its bubble.
+    expect(finalizeCotMessage(ds, 'om_turn2', 'completed')).toBe(false);
+    expect(handleCotThinkingUpdate(ds, upd([think('turn 2')], 'om_turn2'), 'unified')).toBe(true);
+    await flush();
+    expect(request.mock.calls.filter(([req]) => req.method === 'POST')).toHaveLength(1);
+    expect(pushedEvents().at(-1)!.type).toBe('RUN_FINISHED');
+  });
+
+  it('unified mode swallows a late update for an early-finalized older turn without disrupting the live newer turn', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, replyCardNativeCot: true } } as any);
+    // The daemon's current turn is the newer T2, which owns the live CoT state.
+    const ds = makeDs({ currentTurnId: 'om_turn2' });
+    // The newer turn already owns a live unified CoT bubble and has not finalized.
+    expect(handleCotThinkingUpdate(ds, upd([think('turn 2 active')], 'om_turn2'), 'unified')).toBe(true);
+    await flush();
+    expect(request.mock.calls.filter(([req]) => req.method === 'POST')).toHaveLength(1);
+    request.mockClear();
+
+    // The older turn's terminal was processed before any of its own thinking created a state.
+    expect(finalizeCotMessage(ds, 'om_turn1', 'completed')).toBe(false);
+    // Its stale late update must be rejected: no new request and turn 2 stays the live state.
+    expect(handleCotThinkingUpdate(ds, upd([think('stale turn 1')], 'om_turn1'), 'unified')).toBe(false);
+    await flush();
+    expect(request).not.toHaveBeenCalled();
+
+    // The live newer turn still settles its own bubble exactly once.
+    expect(finalizeCotMessage(ds, 'om_turn2', 'completed')).toBe(true);
+    await flush();
+    const terminalEvents = pushedEvents().filter(event => event.type === 'RUN_FINISHED');
+    expect(terminalEvents).toHaveLength(1);
+    expect(pushedEvents().at(-1)!.type).toBe('RUN_FINISHED');
+  });
+
+  it('unified mode 补建当前轮的早终结更新，同时把仍活跃的旧轮气泡按顶替收口', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, replyCardNativeCot: true } } as any);
+    // Type-ahead admits T2 while T1 is still running: currentTurnId is T2 but
+    // the single live CotState still belongs to T1.
+    const ds = makeDs({ currentTurnId: 'om_turn2' });
+    expect(handleCotThinkingUpdate(ds, upd([think('turn 1 live')], 'om_turn1'), 'unified')).toBe(true);
+    await flush();
+    expect(request.mock.calls.filter(([req]) => req.method === 'POST')).toHaveLength(1);
+
+    // T2's terminal lands before any T2 thinking state exists (key -> earlyTerminals).
+    expect(finalizeCotMessage(ds, 'om_turn2', 'completed')).toBe(false);
+    // T2's own late unified update must not be swallowed by the live-T1 guard:
+    // the normal replacement settles T1 as superseded, and T2's state is born
+    // with the recorded terminal status so its bubble is created and closed at once.
+    expect(handleCotThinkingUpdate(ds, upd([think('turn 2 late')], 'om_turn2'), 'unified')).toBe(true);
+    for (let i = 0; i < 60; i++) await Promise.resolve();
+
+    // Both timelines create one bubble and each emits exactly one RUN_FINISHED.
+    expect(request.mock.calls.filter(([req]) => req.method === 'POST')).toHaveLength(2);
+    const terminalEvents = pushedEvents().filter(event => event.type === 'RUN_FINISHED');
+    expect(terminalEvents).toHaveLength(2);
+  });
+
+  it('unified 同 turn 较旧 dispatchAttempt 的迟到更新被拦截，活跃的较新 retry 继续收口一次', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, replyCardNativeCot: true } } as any);
+    // Same turnId across attempts; the daemon's current-turn authority is the turn itself.
+    const ds = makeDs({ currentTurnId: 'om_turn1' });
+    // Attempt 1 finalizes before any of its thinking creates a state.
+    expect(finalizeCotMessage(ds, 'om_turn1', 'completed', 1)).toBe(false);
+    // Retry attempt 2 creates the live unified CoT bubble.
+    expect(handleCotThinkingUpdate(ds, { ...upd([think('retry 2 live')], 'om_turn1'), dispatchAttempt: 2 }, 'unified')).toBe(true);
+    await flush();
+    expect(request.mock.calls.filter(([req]) => req.method === 'POST')).toHaveLength(1);
+    request.mockClear();
+
+    // The late update from the OLD attempt 1 must be swallowed: no request,
+    // and the live attempt-2 state must not be retired/replaced.
+    expect(handleCotThinkingUpdate(ds, { ...upd([think('stale attempt 1')], 'om_turn1'), dispatchAttempt: 1 }, 'unified')).toBe(false);
+    await flush();
+    expect(request).not.toHaveBeenCalled();
+
+    // The live attempt 2 keeps accepting updates and settles exactly once.
+    expect(handleCotThinkingUpdate(ds, { ...upd([think('retry 2 more')], 'om_turn1'), dispatchAttempt: 2 }, 'unified')).toBe(true);
+    await flush();
+    expect(finalizeCotMessage(ds, 'om_turn1', 'completed', 2)).toBe(true);
+    await flush();
+    const terminalEvents = pushedEvents().filter(event => event.type === 'RUN_FINISHED');
+    expect(terminalEvents).toHaveLength(1);
+    expect(pushedEvents().at(-1)!.type).toBe('RUN_FINISHED');
+  });
+
+  it('unified 同 turn 较新 dispatchAttempt 的早终结补建放行，旧 attempt 活跃气泡按顶替收口', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, replyCardNativeCot: true } } as any);
+    const ds = makeDs({ currentTurnId: 'om_turn1' });
+    // Attempt 1 owns the live bubble.
+    expect(handleCotThinkingUpdate(ds, { ...upd([think('attempt 1 live')], 'om_turn1'), dispatchAttempt: 1 }, 'unified')).toBe(true);
+    await flush();
+    expect(request.mock.calls.filter(([req]) => req.method === 'POST')).toHaveLength(1);
+
+    // The newer attempt 2 finalizes before its own thinking state exists.
+    expect(finalizeCotMessage(ds, 'om_turn1', 'completed', 2)).toBe(false);
+    // Its late update is the newer timeline: the guard must not block it;
+    // attempt 1 is settled as superseded and attempt 2 补建-and-closes.
+    expect(handleCotThinkingUpdate(ds, { ...upd([think('attempt 2 late')], 'om_turn1'), dispatchAttempt: 2 }, 'unified')).toBe(true);
+    for (let i = 0; i < 60; i++) await Promise.resolve();
+
+    expect(request.mock.calls.filter(([req]) => req.method === 'POST')).toHaveLength(2);
+    const terminalEvents = pushedEvents().filter(event => event.type === 'RUN_FINISHED');
+    expect(terminalEvents).toHaveLength(2);
   });
 
   it('falls back to explicit complete when the terminal batch fails', async () => {

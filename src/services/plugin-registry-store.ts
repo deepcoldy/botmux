@@ -34,7 +34,11 @@ function parsePluginRegistryText(text: string): PluginRegistryFile {
       if (!record.packageName || !record.version || !record.manifest) continue;
       plugins[id] = record;
     }
-    return { schemaVersion: 1, plugins };
+    const rawRevision = (parsed as { revision?: unknown })?.revision;
+    const revision = typeof rawRevision === 'number' && Number.isSafeInteger(rawRevision) && rawRevision > 0
+      ? rawRevision
+      : undefined;
+    return { schemaVersion: 1, plugins, ...(revision ? { revision } : {}) };
   } catch {
     return { schemaVersion: 1, plugins: {} };
   }
@@ -47,6 +51,21 @@ function parsePluginRegistry(): PluginRegistryFile {
     return parsePluginRegistryText(readFileSync(file, 'utf-8'));
   } catch {
     return { schemaVersion: 1, plugins: {} };
+  }
+}
+
+/** Read-only preflight for destructive cleanup, before a lazy migration can discard invalid records. */
+export function isPluginRegistryCompleteForCleanup(): boolean {
+  try {
+    const text = readFileSync(pluginRegistryPath(), 'utf8');
+    const raw = JSON.parse(text);
+    if (raw?.schemaVersion !== 1 || !raw.plugins || typeof raw.plugins !== 'object' || Array.isArray(raw.plugins)) return false;
+    const parsed = parsePluginRegistryText(text);
+    const ids = Object.keys(raw.plugins);
+    return ids.length === Object.keys(parsed.plugins).length
+      && ids.every(id => Object.hasOwn(parsed.plugins, id));
+  } catch {
+    return false;
   }
 }
 
@@ -65,9 +84,23 @@ function assertPublicPluginRegistry(registry: PluginRegistryFile): void {
   }
 }
 
+/** Read the durable mutation counter straight from disk. Callers already hold
+ *  the registry lock. Unlike a stat identity this never collides: every atomic
+ *  rewrite gets the next integer, including rewrites that restore the exact
+ *  same plugin set (the empty-slot A→B→A case). */
+function readRegistryRevisionUnlocked(): number {
+  try {
+    return parsePluginRegistryText(readFileSync(pluginRegistryPath(), 'utf-8')).revision ?? 0;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0;
+    throw error;
+  }
+}
+
 function writePluginRegistryUnlocked(registry: PluginRegistryFile): void {
   assertPublicPluginRegistry(registry);
   mkdirSync(dirname(pluginRegistryPath()), { recursive: true });
+  registry.revision = readRegistryRevisionUnlocked() + 1;
   atomicWriteFileSync(pluginRegistryPath(), JSON.stringify(registry, null, 2) + '\n', { mode: 0o600 });
 }
 
@@ -206,6 +239,46 @@ export function readPluginRegistry(): PluginRegistryFile {
     if (!isUnwritableLockError(error) && !isUnwritableMigrationError(error)) throw error;
     return readPluginRegistryReadOnly();
   }
+}
+
+/**
+ * Lock-free atomic snapshot for per-message HOT read paths (e.g. the substitute
+ * intent classifier resolving its selected plugin). Registry writes are atomic
+ * temp+rename performed under the lock, so a direct file read always observes a
+ * complete JSON snapshot. This never waits on the O_EXCL lock: the sync lock
+ * waiter retries with synchronous sleeps, and a contended write lock would
+ * otherwise block the whole daemon event loop for seconds. It uses the
+ * non-migrating read projection (no lazy writes); callers only read contribution
+ * declarations, and parse/read errors propagate to the caller's fail-open path.
+ */
+export function readPluginRegistrySnapshot(): PluginRegistryFile {
+  return readPluginRegistryReadOnly();
+}
+
+export interface PluginBytedcliPresetRegistry {
+  plugins: Record<string, {
+    id: unknown;
+    version: unknown;
+    manifest?: { id: unknown };
+    contributions?: { bytedcliOperationPresets?: unknown };
+  }>;
+}
+
+/** Read only declarative preset metadata. This never runs MCP migrations or
+ * returns private descriptors; an unrelated invalid MCP record must not block
+ * discovery or the existing manual policy controls. Registry swaps are atomic;
+ * preset application additionally holds the plugin lifecycle lock. */
+export function readPluginBytedcliPresetRegistry(): PluginBytedcliPresetRegistry {
+  const plugins: PluginBytedcliPresetRegistry['plugins'] = {};
+  for (const [id, record] of Object.entries(parsePluginRegistry().plugins)) {
+    plugins[id] = {
+      id: record.id,
+      version: record.version,
+      manifest: { id: record.manifest?.id },
+      contributions: { bytedcliOperationPresets: record.contributions?.bytedcliOperationPresets },
+    };
+  }
+  return { plugins };
 }
 
 export function writePluginRegistry(registry: PluginRegistryFile): void {

@@ -5,12 +5,13 @@
  * getOwnerOpenId, and it never copies the session owner or creator into the
  * caller or the reply-target sender.
  */
+import { assistantMultiUserGroupsOff, assistantSoloGroupAdmission, resolveAssistantSpawn } from '../core/assistant-spawn.js';
 import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { getBot } from '../bot-registry.js';
 import { config } from '../config.js';
-import { loadOrCreateDashboardSecret } from '../dashboard/auth.js';
+import { cardClickTurnDir, cardClickTurnSecret } from './card-click-turn-secret.js';
 import { localeForBot } from '../i18n/index.js';
 import {
   canOperate,
@@ -25,9 +26,12 @@ import { getIdentity, resolveSender } from '../im/lark/identity-cache.js';
 import { sendMessage } from '../im/lark/client.js';
 import { extractLarkBusinessCode } from '../im/lark/lark-errors.js';
 import { beginReplyTargetTurn } from '../core/reply-target.js';
-import { sessionKey, type DaemonSession } from '../core/types.js';
+import { activeSessionKey, sessionAnchorId, sessionKey, type DaemonSession } from '../core/types.js';
 import { sessionPromptInjection } from '../core/prompt-injection.js';
+import { plannedOpeningBackendType } from '../core/opening-backend.js';
 import { markSessionActivity } from '../core/session-activity.js';
+import { normalizeLastTurn } from '../core/session-task-status.js';
+import { currentReplyCardTurnId } from '../core/reply-card-turn-ownership.js';
 import { buildFollowUpCliInput, buildNewTopicCliInput, rememberLastCliInput } from '../core/session-manager.js';
 import { forkWorker, getCurrentCliVersion, sendWorkerInput, withActiveSessionKeyLock } from '../core/worker-pool.js';
 import { ensureQueue } from './message-queue.js';
@@ -71,6 +75,7 @@ export interface CardClickTurnBinderDeps {
 function boundFrom(ds: DaemonSession): CardClickBoundSession {
   return {
     sessionId: ds.session.sessionId,
+    anchorId: sessionAnchorId(ds),
     chatId: ds.chatId,
     chatType: ds.chatType,
     workingDir: ds.workingDir ?? ds.session.workingDir,
@@ -86,13 +91,7 @@ function directoryReady(dir: string): boolean {
   try { return existsSync(dir) && statSync(dir).isDirectory(); } catch { return false; }
 }
 
-const APP_ID_RE = /^[A-Za-z0-9_]{4,64}$/;
-
-/** Per-bot directory. The session data dir is shared by every bot daemon in a fleet. */
-export function cardClickTurnDir(dataDir: string, larkAppId: string): string {
-  if (!APP_ID_RE.test(larkAppId)) throw new Error('invalid app id');
-  return join(dataDir, 'card-click-turn', larkAppId);
-}
+export { cardClickTurnDir };
 
 /**
  * Known bot/app evidence for a card clicker. A cache miss is not evidence.
@@ -119,6 +118,7 @@ export function cardClickOperatorIsBotOrApp(
 
 export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
   const nonceStores = new Map<string, CardClickNonceStore>();
+  const pendingCardTurns = new WeakMap<DaemonSession, Set<string>>();
   const nonceStore = (larkAppId: string) => {
     const existing = nonceStores.get(larkAppId);
     if (existing) return existing;
@@ -126,9 +126,7 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
     nonceStores.set(larkAppId, store);
     return store;
   };
-  const secret = (larkAppId: string) => loadOrCreateDashboardSecret(
-    join(cardClickTurnDir(deps.dataDir(), larkAppId), 'secret'),
-  );
+  const secret = (larkAppId: string) => cardClickTurnSecret(deps.dataDir(), larkAppId);
 
   function findSession(larkAppId: string, claims: CardClickTurnClaims): CardClickBoundSession | undefined {
     if (claims.sessionId) {
@@ -147,8 +145,11 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
     claims: CardClickTurnClaims,
     senderOpenId: string,
     chatType: 'group' | 'p2p',
-  ): Promise<{ ok: true; session: CardClickBoundSession } | { ok: false; reason: string }> {
+  ): Promise<{ ok: true; session: CardClickBoundSession; created: boolean } | { ok: false; reason: string }> {
     if (!claims.chatId || !claims.workingDir) return { ok: false, reason: 'working_dir_required' };
+    // 个人助理模式：会话归该 chat 的主人、cwd 在主人 work/（不用卡片里签的目录）；未认领不建。
+    const assistantSpawn = resolveAssistantSpawn(larkAppId, claims.chatId, chatType, senderOpenId);
+    if (assistantSpawn.kind === 'unclaimed') return { ok: false, reason: 'assistant_unclaimed' };
     const key = sessionKey(claims.chatId, larkAppId);
     const registered = await withActiveSessionKeyLock(deps.activeSessions, key, async () => {
       const current = deps.activeSessions.get(key);
@@ -162,7 +163,8 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
       session.scope = 'chat';
       session.ownerOpenId = senderOpenId;
       session.creatorOpenId = senderOpenId;
-      session.workingDir = claims.workingDir;
+      session.workingDir = assistantSpawn.kind === 'owner' ? assistantSpawn.workDir : claims.workingDir;
+      if (assistantSpawn.kind === 'owner') session.assistantOwnerOpenId = assistantSpawn.openId;
       session.lastMessageAt = new Date(now).toISOString();
       sessionStore.updateSession(session);
       ensureQueue(claims.chatId!);
@@ -190,12 +192,59 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
     if (!registered.created && claims.workingDir && existingDir && existingDir !== claims.workingDir) {
       return { ok: false, reason: 'working_dir_mismatch' };
     }
-    return { ok: true, session: boundFrom(registered.ds) };
+    return { ok: true, session: boundFrom(registered.ds), created: registered.created };
   }
 
-  async function startTurn(
+  async function discardCreatedSession(bound: CardClickBoundSession): Promise<void> {
+    const ds = liveSession(bound);
+    const key = activeSessionKey(ds);
+    await withActiveSessionKeyLock(deps.activeSessions, key, async () => {
+      if (deps.activeSessions.get(key) !== ds || ds.session.status !== 'active' || pendingCardTurns.has(ds)) return;
+      if ((ds.worker && !ds.worker.killed) || ds.hasHistory || ds.session.cliSessionId
+        || ds.pendingPrompt || ds.initialStartPending || ds.currentTurnId || ds.activeInteractiveTurn || ds.session.lastTurn) return;
+      // close 是可能抛错的 durable 写入；只有成功落盘后才删除 registry，失败时保留可重试的同一对象。
+      sessionStore.closeSession(ds.session.sessionId);
+      deps.activeSessions.delete(key);
+    });
+  }
+
+  function nextStepCurrent(session: CardClickBoundSession, turnId: string): boolean {
+    const ds = liveSession(session);
+    const currentTurnId = currentReplyCardTurnId(ds);
+    if (deps.activeSessions.get(activeSessionKey(ds)) !== ds
+      || ds.session.status !== 'active'
+      || (currentTurnId !== undefined && currentTurnId !== turnId)
+      || getBot(ds.larkAppId).config.replyCardNextStep !== true) return false;
+    const delivered = normalizeLastTurn(ds.session.lastTurn);
+    const inputLineage = [ds.lastCliInputTurnId, ds.session.lastCliInputTurnId];
+    const routeLineage = [ds.currentReplyTarget?.turnId, ds.session.currentReplyTarget?.turnId];
+    if (inputLineage.some(candidate => candidate !== undefined && candidate !== turnId)
+      || routeLineage.some(candidate => candidate !== undefined && candidate !== turnId)) return false;
+    // Exact input/routing lineage wins because this turn's own activity stamp may
+    // be a few milliseconds later than startedAt. Without that lineage, use the
+    // timestamp only as a conservative fallback for a newer pending input.
+    const hasSameTurnLineage = inputLineage.includes(turnId) || routeLineage.includes(turnId);
+    const hasNewerActivity = delivered?.turnId === turnId && delivered.startedAt !== undefined
+      && !hasSameTurnLineage && ds.lastMessageAt > Math.max(delivered.startedAt, delivered.heldThrough ?? 0);
+    if (hasNewerActivity) return false;
+    const terminalKnown = ds.lastTurnTerminalTurnId !== undefined || ds.lastTurnTerminalStatus !== undefined;
+    const terminalCompleted = ds.lastTurnTerminalTurnId === turnId && ds.lastTurnTerminalStatus === 'completed';
+    if (terminalKnown && !terminalCompleted) return false;
+    if (terminalCompleted && currentTurnId === turnId) return true;
+    // After a restart, a late matching terminal may arrive before currentTurnId
+    // is rebuilt. The durable result must include its dispatch timestamp so an
+    // outcome that settled after newer input cannot authorize the old button.
+    return delivered?.turnId === turnId && delivered.outcome === 'delivered' && delivered.startedAt !== undefined;
+  }
+
+  async function assistantGroupAllowed(larkAppId: string, chatId: string, chatType: 'group' | 'p2p'): Promise<boolean> {
+    if (chatType === 'p2p' || !assistantMultiUserGroupsOff(larkAppId)) return true;
+    return assistantSoloGroupAdmission(larkAppId, chatId).then(admission => admission.ok, () => false);
+  }
+
+  async function startTurnInner(
     session: CardClickBoundSession,
-    args: { senderOpenId: string; memberUnionId?: string; prompt: string },
+    args: { senderOpenId: string; memberUnionId?: string; prompt: string; responseToTurnId?: string },
   ): Promise<{ ok: true; turnId: string } | { ok: false; reason: string }> {
     const ds = liveSession(session);
     const senderOpenId = args.senderOpenId;
@@ -211,25 +260,44 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
     }
     const turnId = `cct_${randomUUID()}`;
     const sender = await resolveSender(ds.larkAppId, senderOpenId, 'user');
+    if (args.responseToTurnId !== undefined && !nextStepCurrent(session, args.responseToTurnId)) {
+      return { ok: false, reason: 'expired' };
+    }
     const prior = {
       quoteTargetId: ds.session.quoteTargetId,
       quoteTargetSenderOpenId: ds.session.quoteTargetSenderOpenId,
       quoteTargetSenderIsBot: ds.session.quoteTargetSenderIsBot,
       lastCallerOpenId: ds.session.lastCallerOpenId,
-      replyTargets: ds.session.replyTargets ? structuredClone(ds.session.replyTargets) : undefined,
-      currentReplyTarget: ds.session.currentReplyTarget ? structuredClone(ds.session.currentReplyTarget) : undefined,
-      turnReplyContexts: ds.session.turnReplyContexts ? structuredClone(ds.session.turnReplyContexts) : undefined,
+      replyTarget: ds.session.replyTargets?.[turnId],
+      hadReplyTargets: ds.session.replyTargets !== undefined,
+      currentReplyTarget: ds.currentReplyTarget ? structuredClone(ds.currentReplyTarget) : undefined,
+      sessionCurrentReplyTarget: ds.session.currentReplyTarget ? structuredClone(ds.session.currentReplyTarget) : undefined,
+      turnReplyContext: ds.session.turnReplyContexts?.[turnId],
+      hadTurnReplyContexts: ds.session.turnReplyContexts !== undefined,
       activeInteractiveTurn: ds.activeInteractiveTurn,
     };
     const rollback = () => {
-      ds.session.quoteTargetId = prior.quoteTargetId;
-      ds.session.quoteTargetSenderOpenId = prior.quoteTargetSenderOpenId;
-      ds.session.quoteTargetSenderIsBot = prior.quoteTargetSenderIsBot;
-      ds.session.lastCallerOpenId = prior.lastCallerOpenId;
-      ds.session.replyTargets = prior.replyTargets;
-      ds.session.currentReplyTarget = prior.currentReplyTarget;
-      ds.session.turnReplyContexts = prior.turnReplyContexts;
-      ds.activeInteractiveTurn = prior.activeInteractiveTurn;
+      // Restore only state still owned by this cct turn. A different ingress may
+      // have taken over while identity preparation was awaiting external work.
+      if (ds.session.quoteTargetId === turnId) {
+        ds.session.quoteTargetId = prior.quoteTargetId;
+        ds.session.quoteTargetSenderOpenId = prior.quoteTargetSenderOpenId;
+        ds.session.quoteTargetSenderIsBot = prior.quoteTargetSenderIsBot;
+        ds.session.lastCallerOpenId = prior.lastCallerOpenId;
+      }
+      if (ds.session.replyTargets && (prior.replyTarget !== undefined || ds.session.replyTargets[turnId] !== undefined)) {
+        if (prior.replyTarget === undefined) delete ds.session.replyTargets[turnId];
+        else ds.session.replyTargets[turnId] = prior.replyTarget;
+        if (!prior.hadReplyTargets && Object.keys(ds.session.replyTargets).length === 0) ds.session.replyTargets = undefined;
+      }
+      if (ds.currentReplyTarget?.turnId === turnId) ds.currentReplyTarget = prior.currentReplyTarget;
+      if (ds.session.currentReplyTarget?.turnId === turnId) ds.session.currentReplyTarget = prior.sessionCurrentReplyTarget;
+      if (ds.session.turnReplyContexts && (prior.turnReplyContext !== undefined || ds.session.turnReplyContexts[turnId] !== undefined)) {
+        if (prior.turnReplyContext === undefined) delete ds.session.turnReplyContexts[turnId];
+        else ds.session.turnReplyContexts[turnId] = prior.turnReplyContext;
+        if (!prior.hadTurnReplyContexts && Object.keys(ds.session.turnReplyContexts).length === 0) ds.session.turnReplyContexts = undefined;
+      }
+      if (ds.activeInteractiveTurn?.turnId === turnId) ds.activeInteractiveTurn = prior.activeInteractiveTurn;
       try { sessionStore.updateSession(ds.session); } catch (err) {
         logger.warn(`[card-click-turn] rollback persist failed: ${err instanceof Error ? err.message : String(err)}`);
       }
@@ -243,9 +311,41 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
       participants: [{ openId: senderOpenId, isBot: false }],
       inThread: ds.scope === 'thread',
     });
+    // Identity preparation can await Lark. A newer input may take over while
+    // we wait, and its routing state must never be replaced by our rollback.
+    const mayRollback = () => args.responseToTurnId === undefined
+      || (deps.activeSessions.get(activeSessionKey(ds)) === ds
+        && ds.session.status === 'active'
+        && (currentReplyCardTurnId(ds) === undefined || currentReplyCardTurnId(ds) === args.responseToTurnId));
+    try {
+      await deps.noteTurnReceived(ds, turnId, args.prompt, sender, turnId);
+    } catch (err) {
+      if (mayRollback()) rollback();
+      logger.warn(`[card-click-turn] noteTurnReceived failed for ${turnId}: ${err instanceof Error ? err.message : String(err)}`);
+      return { ok: false, reason: 'delivery_failed' };
+    }
+    if (args.responseToTurnId !== undefined && !nextStepCurrent(session, args.responseToTurnId)) {
+      if (mayRollback()) rollback();
+      return { ok: false, reason: 'expired' };
+    }
+    // accept 后可能跨 ACK / 身份准备等待；最终复查后不再 await。
+    if (!(await assistantGroupAllowed(ds.larkAppId, ds.chatId, ds.chatType))) {
+      if (mayRollback()) rollback();
+      return { ok: false, reason: 'delivery_failed' };
+    }
+    if (args.responseToTurnId !== undefined && !nextStepCurrent(session, args.responseToTurnId)) {
+      if (mayRollback()) rollback();
+      return { ok: false, reason: 'expired' };
+    }
+    // 等待期间被关闭 / 被其它会话替换时，绝不能继续 fork 到失联 row。
+    if (deps.activeSessions.get(activeSessionKey(ds)) !== ds || ds.session.status !== 'active') {
+      if (mayRollback()) rollback();
+      return { ok: false, reason: 'delivery_failed' };
+    }
     const bot = getBot(ds.larkAppId);
     const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? bot.config.cliId;
-    const opening = !ds.hasHistory && (!ds.worker || ds.worker.killed);
+    const live = !!ds.worker && !ds.worker.killed;
+    const opening = !ds.hasHistory && !live;
     const input = opening
       ? buildNewTopicCliInput(
         args.prompt, ds.session.sessionId, cliId, undefined, undefined, undefined, undefined, undefined,
@@ -256,7 +356,7 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
           chatId: ds.chatId,
           turnId,
           trustedCaller,
-          sessionBackendType: ds.session.backendType,
+          sessionBackendType: plannedOpeningBackendType(ds, cliId, bot.config),
           selfMention: { name: bot.botName, openId: bot.botOpenId },
         },
       )
@@ -271,19 +371,11 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
         promptInjection: sessionPromptInjection(ds),
         trustedCaller,
       });
-    try {
-      await deps.noteTurnReceived(ds, turnId, args.prompt, sender, turnId);
-    } catch (err) {
-      rollback();
-      logger.warn(`[card-click-turn] noteTurnReceived failed for ${turnId}: ${err instanceof Error ? err.message : String(err)}`);
-      return { ok: false, reason: 'delivery_failed' };
-    }
     ds.activeInteractiveTurn = {
       turnId,
       caller: { ...trustedCaller },
       userPrompt: args.prompt,
     };
-    const live = !!ds.worker && !ds.worker.killed;
     const sent = live
       ? sendWorkerInput(ds, input, turnId, { trustedCaller })
       : forkWorker(ds, input, { resume: ds.hasHistory, turnId, trustedCaller });
@@ -301,10 +393,30 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
     return { ok: true, turnId };
   }
 
+  async function startTurn(
+    session: CardClickBoundSession,
+    args: { senderOpenId: string; memberUnionId?: string; prompt: string; responseToTurnId?: string },
+  ): Promise<{ ok: true; turnId: string } | { ok: false; reason: string }> {
+    const ds = liveSession(session);
+    const token = randomUUID();
+    const pending = pendingCardTurns.get(ds) ?? new Set<string>();
+    pending.add(token);
+    pendingCardTurns.set(ds, pending);
+    try {
+      return await startTurnInner(session, args);
+    } finally {
+      pending.delete(token);
+      if (pending.size === 0) pendingCardTurns.delete(ds);
+    }
+  }
+
   const runtimeDeps = (larkAppId: string): CardClickTurnRuntimeDeps => ({
     now: () => Date.now(),
     secret: () => secret(larkAppId),
-    nonces: { consume: (nonce, exp, now) => nonceStore(larkAppId).consume(nonce, exp, now) },
+    nonces: {
+      consume: (nonce, exp, now) => nonceStore(larkAppId).consume(nonce, exp, now),
+      release: nonce => nonceStore(larkAppId).release(nonce),
+    },
     isBotOrApp: (appId, openId, unionId) => cardClickOperatorIsBotOrApp(deps.dataDir(), appId, openId, unionId),
     evaluateTalk: (appId, chatId, openId, chatType, unionId) =>
       evaluateTalk(appId, chatId, openId, undefined, unionId, chatType),
@@ -312,6 +424,7 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
     grantCommandRestriction: (appId, chatId, openId) => grantCommandRestriction(appId, chatId, openId),
     findSession,
     createSession,
+    discardCreatedSession,
     workingDirReady: directoryReady,
     setWorkingDir: (session, dir) => {
       const ds = liveSession(session);
@@ -324,6 +437,8 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
       if (config.crossPrincipalInterruption) return 'cross_principal';
       return 'ok';
     },
+    nextStepCurrent,
+    assistantGroupAdmitted: assistantGroupAllowed,
     startTurn,
   });
 
@@ -334,6 +449,7 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
       operatorUnionId?: string;
       payload?: string;
       sig?: string;
+      editedPrompt?: unknown;
     }) {
       return acceptCardClickTurn(input, runtimeDeps(input.larkAppId));
     },

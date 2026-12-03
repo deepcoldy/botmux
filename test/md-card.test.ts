@@ -951,6 +951,19 @@ describe('buildMarkdownCard', () => {
     expect(fallbackElements).toEqual(explicitSendElements);
   });
 
+  it('omits raw Codex citations from the Feishu reply body', () => {
+    const firstCitation = '\uE200cite\uE202turn1view0\uE202turn0search1\uE201';
+    const secondCitation = '\uE200cite\uE202turn1view1\uE201';
+    const firstParagraph = '查看 [说明](https://example.com/docs)。';
+    const secondParagraph = '检查 `manifest.xml`。';
+    const markdown = `${firstParagraph}${firstCitation}\n\n${secondParagraph}${secondCitation}`;
+    const card = JSON.parse(buildCanonicalFinalReplyCard({ markdown, brand: '' }));
+
+    expect(mdElements(card.body.elements).map(element => element.content)).toEqual([
+      `${firstParagraph}\n\n${secondParagraph}`,
+    ]);
+  });
+
   it('renders native context in the reply-card footer (token stays off the footer)', () => {
     const json = buildMarkdownCard('hello', 'ou_abc', undefined, 'zh', undefined, 'filesystem', {
       context: { usedTokens: 159_861, windowTokens: 258_400, percentUsed: 62 },
@@ -1521,6 +1534,47 @@ describe('buildCardBodyElements image rows', () => {
     const out = buildCardBodyElements('text\n\n    ![](img_v2_a) ![](img_v2_b)');
     expect(out.some(e => e.tag === 'column_set')).toBe(false);
   });
+
+  it('an image row wrapped in a multi-line code span is NOT promoted to a native row', () => {
+    // markdown-it reads both `![](...)` as literal characters inside one code
+    // span. Promoting them to a native img row hands Feishu a key-shaped src as
+    // an img_key it cannot resolve, and then the whole card is rejected
+    // (230099/200570) — which costs the card even its real, valid images.
+    for (const input of [
+      '`markdown\n![](img_v3_02k_fake) ![](img_v3_02k_fake)\n`',
+      '``markdown\n![](img_v3_02k_fake) ![](img_v3_02k_fake)\n``',
+    ]) {
+      const out = buildCardBodyElements(input);
+      expect(out.some(e => e.tag === 'column_set')).toBe(false);
+      expect(out.some(e => e.tag === 'img')).toBe(false);
+      expect(mdElements(out).map(e => e.content).join('\n'))
+        .toContain('![](img_v3_02k_fake) ![](img_v3_02k_fake)');
+    }
+  });
+
+  it('a single image wrapped in a multi-line code span is not promoted to a native img', () => {
+    const input = '`markdown\n![](img_v3_02k_fake)\n`';
+    const out = buildCardBodyElements(input, undefined, undefined, 'small');
+    expect(out.some(e => e.tag === 'img')).toBe(false);
+    expect(mdElements(out).map(e => e.content).join('\n')).toContain('![](img_v3_02k_fake)');
+  });
+
+  it('rows after a code span that closes before them are still promoted', () => {
+    // Guards against over-suppression: only lines the parser really sees as
+    // code lose their row; the next real image line keeps its side-by-side row.
+    const out = buildCardBodyElements('`code\nspan`\n![](img_v2_k1) ![](img_v2_k2)');
+    const rows = out.filter(e => e.tag === 'column_set');
+    expect(rows).toHaveLength(1);
+    expect(rows[0].columns.map((c: any) => c.elements[0].img_key)).toEqual(['img_v2_k1', 'img_v2_k2']);
+  });
+
+  it('an unclosed backtick run is literal text, so the image row is still promoted', () => {
+    // CommonMark: no matching closing run → not a code span, the images are real.
+    const out = buildCardBodyElements('`not a code span\n![](img_v2_k1) ![](img_v2_k2)');
+    const rows = out.filter(e => e.tag === 'column_set');
+    expect(rows).toHaveLength(1);
+    expect(rows[0].columns.map((c: any) => c.elements[0].img_key)).toEqual(['img_v2_k1', 'img_v2_k2']);
+  });
 });
 
 describe('buildImageCardElements', () => {
@@ -1790,6 +1844,64 @@ describe('cardUsageFooterSegment — Claude Code statusline quota (ctx / 5h / 7d
       { context: null, tokens: null, quota: { contextPercent: 23.6, fiveHourPercent: 140, sevenDayPercent: -1 } },
       'zh',
     )).toBe('ctx 24% · 5h 100%');
+  });
+
+  it('falls back to transcript/DB context.percentUsed when Antigravity statusline omits contextPercent (5h + 7d still render)', () => {
+    const usage = {
+      context: { usedTokens: 230_000, windowTokens: 1_000_000, percentUsed: 23 },
+      tokens: { in: 300_000, out: 12_000 },
+      quota: { fiveHourPercent: 21, sevenDayPercent: 7 },
+    };
+    expect(cardUsageFooterSegment(usage, 'zh', 'footer')).toBe('ctx 23% · 5h 21% · 7d 7%');
+    expect(cardUsageFooterSegment(usage, 'zh', 'streaming')).toBe('ctx 23% · 5h 21% · 7d 7% · 累计 ↑300K ↓12K');
+  });
+
+  it('renders same-source token counts alongside percentage when quota includes contextUsedTokens', () => {
+    const usage = {
+      context: { usedTokens: 265_921 },
+      tokens: { in: 8_100_000, out: 29_200 },
+      turnTokens: { in: 2_700_000, out: 29_200 },
+      quota: { contextPercent: 27, contextUsedTokens: 265_921, contextWindowTokens: 1_000_000, fiveHourPercent: 18 },
+    };
+    expect(cardUsageFooterSegment(usage, 'zh', 'footer')).toBe('ctx 265.9K/1M (27%) · 5h 18%');
+    expect(cardUsageFooterSegment(usage, 'zh', 'streaming'))
+      .toBe('ctx 265.9K/1M (27%) · 5h 18% · 本轮 ↑2.7M ↓29.2K · 累计 ↑8.1M ↓29.2K');
+    // Without windowTokens, still renders `ctx <used> (<pct>%)`
+    expect(cardUsageFooterSegment(
+      { context: null, tokens: null, quota: { contextPercent: 27, contextUsedTokens: 265_921 } },
+      'zh',
+    )).toBe('ctx 265.9K (27%)');
+    // Compact hint appends cleanly after token + percent form
+    expect(cardUsageFooterSegment(
+      { context: null, tokens: null, quota: { contextPercent: 91, contextUsedTokens: 910_000, contextWindowTokens: 1_000_000 } },
+      'zh',
+      'streaming',
+      { compactHintThreshold: 90 },
+    )).toBe('ctx 910K/1M (91%) · 建议压缩');
+  });
+
+  it('renders token-only quota (`contextUsedTokens` without percent/window) without dropping it or falling back to mismatched transcript', () => {
+    // Only contextUsedTokens, no context -> renders `ctx 4.1K` (not null)
+    expect(cardUsageFooterSegment(
+      { context: null, tokens: null, quota: { contextUsedTokens: 4_096 } },
+      'zh',
+      'footer',
+    )).toBe('ctx 4.1K');
+    expect(cardUsageFooterSegment(
+      { context: null, tokens: null, quota: { contextUsedTokens: 4_096, fiveHourPercent: 18 } },
+      'zh',
+      'footer',
+    )).toBe('ctx 4.1K · 5h 18%');
+
+    // Old/mismatched transcript present -> still renders same-source `ctx 4.1K`, never `上下文 265.9K` or `ctx 4.1K (27%)`
+    const withStaleTranscript = {
+      context: { usedTokens: 265_921, windowTokens: 1_000_000, percentUsed: 27 },
+      tokens: null,
+      quota: { contextUsedTokens: 4_096 },
+    };
+    expect(cardUsageFooterSegment(withStaleTranscript, 'zh', 'footer')).toBe('ctx 4.1K');
+    expect(cardUsageFooterSegment(withStaleTranscript, 'zh', 'streaming')).toBe('ctx 4.1K');
+    expect(contextOverCompactThreshold(withStaleTranscript, 20)).toBe(false);
   });
 });
 

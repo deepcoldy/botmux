@@ -43,6 +43,16 @@ describe('worker IPC preload', () => {
     expect(host.send).toHaveBeenCalledWith({ type: 'turn_input_received', turnId: 'board:cli_s:3' });
   });
 
+  it('replays a contract-enabled init without publishing an unscoped receipt', () => {
+    const host = new FakeIpcHost(); const handled = vi.fn();
+    const init = { type: 'init', prompt: 'question', turnId: 'om_scoped',
+      sessionContract: { session: { appId: 'cli_test', sessionId: 'session' }, worker: { workerId: 'worker', generation: 1 } } };
+    installWorkerIpcPreload(host); host.emit('message', init);
+    expect(host.send).not.toHaveBeenCalled();
+    host.on('message', handled); host.emit(WORKER_IPC_HANDLER_READY_EVENT);
+    expect(handled).toHaveBeenCalledExactlyOnceWith(init);
+  });
+
   it('buffers non-ordinary init without forging a delivery receipt', () => {
     const host = new FakeIpcHost();
     const handled = vi.fn();
@@ -109,18 +119,19 @@ describe('worker IPC preload', () => {
   });
 
   // 源码结构护栏(K1)：编译态单文件二进制里 worker 是 re-exec 自身 + `__worker`，入口是
-  // standalone-entry；冷启动 init 必须先被预加载层接住并回执，再去加载完整 CLI 模块图
-  // （#1426：IPC 未就绪时 init 丢失）。这是二进制入口模块的加载顺序，测试进程里无法
-  // 以编译态复现，只能读入口与打包脚本。
-  it('boots compiled workers through the preload entry before the CLI graph', () => {
+  // standalone-entry；冷启动 init 必须先被预加载层接住并回执，再加载 worker。
+  // 普通命令走另一条分支，不能把整张 CLI 模块图带进每个 worker。
+  it('preloads IPC before entering the compiled worker directly', () => {
     const entry = readFileSync(resolve('src/standalone-entry.ts'), 'utf8');
     const build = readFileSync(resolve('scripts/build-bun-binary.mjs'), 'utf8');
 
-    const preload = entry.indexOf("import('./worker-ipc-preload.js')");
-    const wait = entry.indexOf('waitForWorkerIpcPreloadMessage(', preload);
+    const workerBranch = entry.split('} else if')[0]!;
+    const preload = workerBranch.indexOf("import('./worker-ipc-preload.js')");
+    const wait = workerBranch.indexOf('waitForWorkerIpcPreloadMessage(', preload);
     expect(preload).toBeGreaterThanOrEqual(0);
     expect(wait).toBeGreaterThan(preload);
-    expect(entry.indexOf("import('./cli.js')")).toBeGreaterThan(wait);
+    expect(workerBranch.indexOf("import('./worker.js')")).toBeGreaterThan(wait);
+    expect(workerBranch).not.toContain("import('./cli.js')");
     expect(build).toContain('standalone-entry.js');
   });
 });

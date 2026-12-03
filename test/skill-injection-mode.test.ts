@@ -20,6 +20,7 @@ import { createCliAdapterSync } from '../src/adapters/cli/registry.js';
 import { buildNewTopicPrompt } from '../src/core/session-manager.js';
 import { runSkillsAdminCommand } from '../src/core/skills/cli-admin-command.js';
 import { readFileSync } from 'node:fs';
+import { invalidateCustomizationCache, setSkillOverrideBody } from '../src/services/customization-store.js';
 
 const APP = 'cli_app_codex';
 
@@ -142,11 +143,11 @@ describe('resolveSkillInjectionSupport (dashboard control class)', () => {
       expect(resolveSkillInjectionSupport(id)).toBe('dynamic');
     }
     // global skills-dir CLIs → the global|prompt|off knob applies
-    for (const id of ['codex', 'opencode', 'coco', 'traex', 'mtr', 'kiro-cli', 'genius', 'grok'] as const) {
+    for (const id of ['codex', 'opencode', 'coco', 'traex', 'mtr', 'kiro-cli', 'genius', 'grok', 'antigravity'] as const) {
       expect(resolveSkillInjectionSupport(id)).toBe('global');
     }
     // no skill mechanism → control hidden
-    for (const id of ['antigravity', 'aiden', 'hermes', 'ebsd', 'mir', 'mira', 'codex-app'] as const) {
+    for (const id of ['aiden', 'hermes', 'ebsd', 'mir', 'mira', 'codex-app'] as const) {
       expect(resolveSkillInjectionSupport(id)).toBe('none');
     }
   });
@@ -201,7 +202,42 @@ describe('built-in skill catalog', () => {
     expect(block).toContain('JSON.stringify');
     expect(block).toContain('JSON 转义产生的 \\n 当字面量');
     // The compact prompt description must not replace the full/native metadata.
-    expect(entries.find((e) => e.name === 'botmux-send')?.description).toContain('向飞书话题发送消息');
+    expect(entries.find((e) => e.name === 'botmux-send')?.description).toContain('向飞书发送消息');
+  });
+
+  it('compacts shipped descriptions while retaining every available entry and full on-demand content', () => {
+    const entries = builtinSkillEntries({ asksViaHook: false, whiteboardEnabled: true, excludeRoutingCovered: true });
+    const block = buildBuiltinSkillCatalogBlock(entries);
+    const fullDescriptionChars = entries.reduce((sum, entry) => sum + entry.description.length, 0);
+    expect(block.length).toBeLessThan(fullDescriptionChars);
+    for (const entry of entries) {
+      expect(block).toContain(`- ${entry.name}:`);
+      expect(builtinSkillContent(entry.name)).toContain(`name: ${entry.name}`);
+    }
+    for (const name of ['botmux-schedule', 'botmux-ask', 'botmux-handoff']) {
+      const entry = entries.find((entry) => entry.name === name)!;
+      expect(block).not.toContain(entry.description);
+      expect(entry.content).toContain(entry.description);
+    }
+  });
+
+  it('retains proactive rename and schedule routing triggers in compact catalogs', () => {
+    const entries = builtinSkillEntries({ asksViaHook: false, whiteboardEnabled: false, excludeRoutingCovered: true });
+    for (const locale of [undefined, 'en'] as const) {
+      const block = buildBuiltinSkillCatalogBlock(entries, locale);
+      const renameLine = block.split('\n').find(line => line.startsWith('- botmux-session-rename:'));
+      const scheduleLine = block.split('\n').find(line => line.startsWith('- botmux-schedule:'));
+      expect(renameLine).toBeDefined();
+      expect(scheduleLine).toBeDefined();
+
+      // Discovery behavior: these catalog lines decide whether the model reads the full skill.
+      const renameTriggers = locale === 'en' ? ['stage', 'stale'] : ['新阶段', '标题已不准确'];
+      const scheduleTriggers = locale === 'en'
+        ? ['persistent', 'recurring', 'crontab', 'superpowers:schedule', '/loop']
+        : ['持久', 'recurring', 'crontab', 'superpowers:schedule', '/loop'];
+      for (const trigger of renameTriggers) expect(renameLine).toContain(trigger);
+      for (const trigger of scheduleTriggers) expect(scheduleLine).toContain(trigger);
+    }
   });
 
   it('adds the persistent-schedule boundary only to Remote Runner catalogs', () => {
@@ -260,6 +296,60 @@ describe('built-in skill catalog', () => {
     expect(zh).toContain('botmux &lt;子命令&gt; --help');
     expect(en).toContain('&lt;botmux_routing&gt;');
     expect(en).toContain('botmux &lt;cmd&gt; --help');
+  });
+});
+
+describe('compact catalog with user skill overrides', () => {
+  let dataDir: string;
+  beforeEach(() => {
+    dataDir = mkdtempSync(join(tmpdir(), 'botmux-catalog-override-'));
+    vi.stubEnv('SESSION_DATA_DIR', dataDir);
+    invalidateCustomizationCache();
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    invalidateCustomizationCache();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it.each(['botmux-send', 'botmux-schedule', 'botmux-handoff'])('preserves the explicit %s description', (name) => {
+    const description = 'CUSTOM_TRIGGER <fixture> & explicit user rules';
+    setSkillOverrideBody(name, `---\nname: ${name}\ndescription: ${description}\n---\nUSER_BODY`);
+    const entries = builtinSkillEntries({ asksViaHook: false, excludeRoutingCovered: true });
+    const block = buildBuiltinSkillCatalogBlock(entries);
+    expect(block).toContain('CUSTOM_TRIGGER &lt;fixture&gt; &amp; explicit user rules');
+    expect(builtinSkillContent(name)).toContain('USER_BODY');
+  });
+});
+
+describe('buildNewTopicPrompt built-in skill delivery (antigravity)', () => {
+  // agy 1.5.x loads ~/.gemini/config/skills; before, agy sessions got no
+  // built-in skill at all — not even the botmux-ask fallback for when its
+  // ask_question hook cannot take a question.
+  let home: string;
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), 'botmux-prompt-mode-agy-'));
+    vi.stubEnv('HOME', home);
+    invalidateGlobalConfigCache();
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    invalidateGlobalConfigCache();
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  it('prompt mode (default) advertises botmux-ask and the other built-ins', () => {
+    const p = buildNewTopicPrompt('hi', 'sess-agy', 'antigravity');
+    expect(p).toContain('<botmux_builtin_skills>');
+    expect(p).toContain('- botmux-ask:');
+    expect(p).toContain('- botmux-schedule:');
+  });
+
+  it('global mode installs into the directory agy reads instead of inlining', () => {
+    writeConfig({ skills: { builtinInjection: 'global' } });
+    expect(buildNewTopicPrompt('hi', 'sess-agy', 'antigravity')).not.toContain('<botmux_builtin_skills>');
+    writeBots([{ larkAppId: 'cli_app_agy', larkAppSecret: 's', cliId: 'antigravity' }], home);
+    expect(shouldInstallGlobalSkills(join(home, '.gemini', 'config', 'skills'))).toBe(true);
   });
 });
 

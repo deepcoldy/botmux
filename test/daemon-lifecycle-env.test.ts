@@ -2,12 +2,41 @@ import { describe, expect, it } from 'vitest';
 import { DAEMON_ENV_KEYS, resolveDaemonEnv } from '../src/cli/daemon-lifecycle-env.js';
 import { DASHBOARD_H5_ENV_KEYS, DASHBOARD_H5_ENV_PREFIX } from '../src/utils/child-env.js';
 import { resolveDashboardH5AuthConfig } from '../src/dashboard/h5-auth.js';
+import { resolveWorktreeCreateTimeoutMs } from '../src/config.js';
 
 it('reloads final-output handoff and clears a removed switch on managed restart', () => {
   expect(resolveDaemonEnv({ BOTMUX_SESSION_ID: 'session-1', BOTMUX_FINAL_OUTPUT_HANDOFF: '0' }, 'BOTMUX_FINAL_OUTPUT_HANDOFF=1'))
     .toMatchObject({ BOTMUX_FINAL_OUTPUT_HANDOFF: '1' });
   expect(resolveDaemonEnv({ BOTMUX_SESSION_ID: 'session-1', BOTMUX_FINAL_OUTPUT_HANDOFF: '1' }, 'WEB_HOST=0.0.0.0'))
     .toMatchObject({ BOTMUX_FINAL_OUTPUT_HANDOFF: '' });
+});
+
+it('reloads preview-card hook paths from .env on a session-origin restart, including rollback', () => {
+  const inherited = {
+    BOTMUX_SESSION_ID: 'session-1',
+    BOTMUX_PREVIEW_ACTION_HOOK: '/opt/old/action-hook',
+    BOTMUX_ON_SESSION_CLOSE_HOOK: '/opt/old/close-hook',
+  };
+  expect(resolveDaemonEnv(inherited, [
+    'BOTMUX_PREVIEW_ACTION_HOOK=/opt/new/action-hook',
+    'BOTMUX_ON_SESSION_CLOSE_HOOK=/opt/new/close-hook',
+  ].join('\n'))).toMatchObject({
+    BOTMUX_PREVIEW_ACTION_HOOK: '/opt/new/action-hook',
+    BOTMUX_ON_SESSION_CLOSE_HOOK: '/opt/new/close-hook',
+  });
+  // Keys removed from the file must resolve back to unset instead of keeping
+  // the stale inherited executable path.
+  expect(resolveDaemonEnv(inherited, 'WEB_HOST=0.0.0.0')).toMatchObject({
+    BOTMUX_PREVIEW_ACTION_HOOK: '',
+    BOTMUX_ON_SESSION_CLOSE_HOOK: '',
+  });
+});
+
+it('reloads edited Oncall connection settings instead of inheriting an old session snapshot', () => {
+  const resolved = resolveDaemonEnv({ BOTMUX_SESSION_ID: 'session-1', ONCALL_GROUP_ENDPOINT: 'https://old.example.test/chat/', ONCALL_EMAIL_DOMAIN: 'old.example.test' },
+    'ONCALL_GROUP_ENDPOINT=https://new.example.test/chat/\nONCALL_EMAIL_DOMAIN=new.example.test');
+  expect(resolved).toMatchObject({ ONCALL_GROUP_ENDPOINT: 'https://new.example.test/chat/', ONCALL_EMAIL_DOMAIN: 'new.example.test' });
+  expect(resolveDaemonEnv({ ...resolved, BOTMUX_SESSION_ID: 'session-1' }, '')).toMatchObject({ ONCALL_GROUP_ENDPOINT: '', ONCALL_EMAIL_DOMAIN: '' });
 });
 
 /**
@@ -148,6 +177,34 @@ describe('resolveDaemonEnv()', () => {
     ].join('\n'))).toMatchObject({
       BOTMUX_SENDER_RESOLVE_TIMEOUT_MS: '',
     });
+  });
+
+  it('re-reads the worktree create timeout from .env on a session-origin restart, including rollback', () => {
+    // Same lifecycle gap as the sender-resolve timeout above: this key is not
+    // scrubbed at the CLI pane boundary, so a restart from inside a session
+    // inherits the OLD daemon's value and the daemon's dotenv load never
+    // overrides an inherited key. The lifecycle snapshot must resolve it from
+    // the persisted file; otherwise editing ~/.botmux/.env has no effect and
+    // deleting the key can never restore the documented 60s default.
+    const inheritedWithStaleValue = {
+      BOTMUX_SESSION_ID: 'session-1',
+      BOTMUX_WORKTREE_CREATE_TIMEOUT_MS: '60000',
+    };
+
+    const edited = resolveDaemonEnv(inheritedWithStaleValue, [
+      'BOTMUX_WORKTREE_CREATE_TIMEOUT_MS=90000',
+    ].join('\n'));
+    expect(edited).toMatchObject({ BOTMUX_WORKTREE_CREATE_TIMEOUT_MS: '90000' });
+    // End-to-end consumption: the restarted daemon resolves the fresh budget.
+    expect(resolveWorktreeCreateTimeoutMs(edited)).toBe(90_000);
+
+    // Rollback: key removed from the file resolves to '' and the consumer
+    // falls back to its 60s default instead of keeping the stale value.
+    const removed = resolveDaemonEnv(inheritedWithStaleValue, [
+      'BOTMUX_FORWARD_FOLLOWUP_WAIT_MS=1500',
+    ].join('\n'));
+    expect(removed).toMatchObject({ BOTMUX_WORKTREE_CREATE_TIMEOUT_MS: '' });
+    expect(resolveWorktreeCreateTimeoutMs(removed)).toBe(60_000);
   });
 
   it('keeps ordinary shell overrides ahead of .env', () => {

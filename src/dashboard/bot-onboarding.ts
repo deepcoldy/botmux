@@ -1,14 +1,25 @@
 import { existsSync, readFileSync, rmSync, unlinkSync } from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
 import { dirname, join } from 'node:path';
-import { readBotsJsonOrEmpty, writeBotsJsonAtomic } from '../setup/bots-store.js';
+import { readBotsJsonOrEmpty, writeBotsJsonAtomic, mutateBotsJsonAtomic } from '../setup/bots-store.js';
+import { validateBotConfigEntries } from '../setup/bots-config-validation.js';
+import { parseBotConfigsFromText } from '../bot-registry.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { logger } from '../utils/logger.js';
-import { cloneBotConfig, normalizeBotConfig, findInvalidAllowedUserEntries, hasOwnerEntry } from '../setup/bot-config-editor.js';
+import {
+  assertUniqueBotProcessNames,
+  cloneBotConfig,
+  normalizeBotConfig,
+  parseBotConfigsJson,
+  findInvalidAllowedUserEntries,
+  hasOwnerEntry,
+} from '../setup/bot-config-editor.js';
 import {
   detectUnusableOwnerEntries,
   resolveScannerAllowedUser,
   resolveSessionEmailAllowedUser,
 } from '../setup/owner-identity.js';
+import { completeRegisteredApp, createRegistrationOptions } from '../setup/registration-manifest.js';
 import { tryRegisterApp, type RegisterAppOptions, type RegisterAppResult } from '../setup/register-app.js';
 import {
   validateCredentials,
@@ -23,10 +34,17 @@ import {
   automateOpenPlatformSetup,
   BOT_BASELINE_APP_EVENTS,
   BOT_BASELINE_CALLBACKS,
+  buildApprovalConsoleUrl,
   createFeishuOpenPlatformApp,
+  deferredScopesToBuckets,
   inspectCachedFeishuOpenPlatformSession,
+  withOpenPlatformAppLock,
+  mergeDeferredApprovalScopes,
+  resolveNextPersistedApprovalDeferredScopes,
+  type ApprovalDeferredScopeBuckets,
   type CreateFeishuOpenPlatformAppOptions,
   type CreateFeishuOpenPlatformAppResult,
+  type DeferredApprovalScope,
   type FeishuOpenPlatformSessionInspectionResult,
   type FeishuWebSessionIdentity,
   type OpenPlatformAutomationOptions,
@@ -35,6 +53,9 @@ import {
 import type { CliId } from '../adapters/cli/types.js';
 import type { Brand } from '../im/lark/lark-hosts.js';
 import { validateCliLaunchModeConfig } from '../core/cli-launch-mode.js';
+import { buildLocalBotRecord, reallocateLocalBotId } from '../setup/local-bot.js';
+import { checkCliAvailability } from '../setup/cli-availability.js';
+import { invalidWorkingDirs } from '../utils/working-dir.js';
 
 // Static default-imports of qrcode-terminal's vendored QRCode class (its public
 // API only prints to a terminal; we need the low-level class to render a QR into
@@ -47,13 +68,96 @@ import { validateCliLaunchModeConfig } from '../core/cli-launch-mode.js';
 import QRCode from 'qrcode-terminal/vendor/QRCode/index.js';
 import QRErrorCorrectLevel from 'qrcode-terminal/vendor/QRCode/QRErrorCorrectLevel.js';
 
+export const MANUAL_FEISHU_APP_ID_RE = /^cli_[A-Za-z0-9]{1,64}$/;
+export const MANUAL_APP_SECRET_MAX_LENGTH = 256;
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+export class DuplicateAppIdError extends Error {
+  readonly code = 'DUPLICATE_APP_ID' as const;
+  constructor(readonly appId: string) {
+    super(`应用 ${appId} 已存在于 bots.json 中，请勿重复添加。`);
+    this.name = 'DuplicateAppIdError';
+  }
+}
+
+export class InvalidBotsJsonError extends Error {
+  readonly code = 'INVALID_BOTS_JSON' as const;
+  constructor(message: string) {
+    super(message);
+    this.name = 'InvalidBotsJsonError';
+  }
+}
+
+class OnboardingCancelledError extends Error {
+  readonly code = 'ONBOARDING_CANCELLED' as const;
+  constructor() {
+    super('已取消本次添加');
+    this.name = 'OnboardingCancelledError';
+  }
+}
+
+export type CancelBotOnboardingResult =
+  | { ok: true; job: BotOnboardingSnapshot }
+  | {
+      ok: false;
+      error: 'unknown_onboarding_job' | 'already_completed' | 'not_cancellable';
+      job?: BotOnboardingSnapshot;
+      message?: string;
+    };
+
+/** Validate a candidate bots.json array against BOTH the pure validator AND the real daemon loader (`parseBotConfigsFromText`). */
+function assertBotsArrayValidForDaemon(entries: unknown): void {
+  const validation = validateBotConfigEntries(entries);
+  if (!validation.ok) {
+    throw new InvalidBotsJsonError(validation.message);
+  }
+  try {
+    parseBotConfigsFromText(JSON.stringify(entries));
+  } catch (err) {
+    throw new InvalidBotsJsonError(err instanceof Error ? err.message : String(err));
+  }
+}
+
+/** Exact JSON-record equality shared by manual/local/generic uncertain-commit reconciliation. */
+function sameBotRecord(candidate: unknown, expected: Record<string, any>): boolean {
+  if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return false;
+  try {
+    // bots.json is JSON, so compare the value that would actually be persisted:
+    // object key order and optional undefined fields do not create false drift,
+    // while nested env/sandbox and every scalar/array value remain significant.
+    const canonical = (value: unknown) => JSON.parse(JSON.stringify(value));
+    return isDeepStrictEqual(canonical(candidate), canonical(expected));
+  } catch {
+    return false;
+  }
+}
+
+/** Fail closed if `bots.json` exists on disk and is malformed, non-array, unreadable, or rejected by the daemon loader. */
+export function assertBotsJsonValidOrAbsent(botsJsonPath: string): void {
+  if (!existsSync(botsJsonPath)) return;
+  let parsed: unknown;
+  try {
+    parsed = parseBotConfigsJson(readFileSync(botsJsonPath, 'utf-8'), botsJsonPath);
+  } catch (err) {
+    throw new InvalidBotsJsonError(err instanceof Error ? err.message : String(err));
+  }
+  assertBotsArrayValidForDaemon(parsed);
+}
+
+export function isValidManualAppSecret(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  return trimmed.length > 0 && trimmed.length <= MANUAL_APP_SECRET_MAX_LENGTH && !CONTROL_CHAR_RE.test(trimmed);
+}
+
 export type BotOnboardingStatus =
   | 'starting'
   | 'waiting_for_scan'
   | 'verifying'
   // 正在自动配置开放平台权限 (导入 scope / redirect / 发版).
   | 'configuring_permissions'
-  // 仅显式兼容模式可能需要第二次扫码；Feishu 主路径不会进入此状态.
+  // 网页补配需要 owner 确认。
   | 'waiting_for_platform_scan'
   // 扫码人身份无法被新 app 验证 → 不落盘空 allowedUsers 的开放 bot, 等用户在
   // Dashboard 手动填写并通过校验的 owner 后才进入 completed (fail-closed).
@@ -70,8 +174,11 @@ export interface BotOnboardingPermission {
   skippedScopeCount?: number;
   /** 已提交发布的版本号 */
   versionId?: string;
+  /** 提交后回读仍是草稿或状态未知；有值时不能显示「已可使用 / 已提交发布」。 */
+  versionWarning?: string;
   /** 部分权限注册失败的告警 */
   scopeWarning?: string;
+  eventWarning?: string;
   /** Exact same-session event mode ACK for MOSA-managed activation. */
   eventMode?: number;
   /** Exact baseline event + callback count ACK for MOSA-managed activation. */
@@ -84,6 +191,23 @@ export interface BotOnboardingPermission {
   redirectConfigured?: boolean;
   /** redirect 白名单未配置成功的原因。 */
   redirectWarning?: string;
+  /**
+   * 版本已提交，但停在「审核中」等企业管理员审批（自动化提交后回读得到的事实）。审核通过前
+   * 新权限不生效——前端要明确说「在等审核」，否则用户会以为 botmux 卡住了。
+   */
+  versionPendingReview?: boolean;
+  /** 停在审核中的版本号（形如 1.0.1）。 */
+  pendingReviewAppVersion?: string;
+  /** 审批预判里的真人审批人（拿得到时）。 */
+  approvalHumanApprovers?: string[];
+  /** 注册/配置时因触发企业管理员审批而自动跳过的权限列表（供前端提示用户按需手动开通）。 */
+  approvalDeferredScopes?: DeferredApprovalScope[];
+  /** 为避开企业审批而自动关闭了应用的刷新 user_access_token 开关。 */
+  approvalDisabledRefreshToken?: boolean;
+  /** 初始预判命中人工审批时的审批人列表（用于向用户解释为何跳过了上述权限）。 */
+  approvalInitialApprovers?: string[];
+  /** 开放平台权限管理页深链（供用户按需手动勾选并提交审批）。 */
+  approvalConsoleUrl?: string;
   /** 失败原因 / 信息 (失败时给出手动步骤) */
   reason?: string;
   message?: string;
@@ -106,7 +230,7 @@ export interface BotOnboardingSnapshot {
   permissionStatusMsg?: string;
   appId?: string;
   appName?: string;
-  registrationMode?: 'web' | 'compat';
+  registrationMode?: 'sdk' | 'web' | 'compat' | 'local' | 'manual';
   /** Existing onboarding job whose exact App permission setup is being resumed. */
   recoveryOfJobId?: string;
   /** Monotonic permission-recovery attempt within the same immutable target lineage. */
@@ -159,8 +283,16 @@ export interface BotOnboardingInput {
   /** 飞书应用名称；普通创建留空生成 botmux-N，克隆留空生成 源名称-copy-时间戳。 */
   appName?: string;
   cloneSourceAppId?: string;
-  /** 默认 Feishu 单码主路径；compat 是用户明确确认过的 SDK 兼容模式。 */
-  registrationMode?: 'web' | 'compat';
+  /** 默认 Feishu 单码主路径；compat 是 SDK 兼容模式；sdk 是官方注册清单（仅显式传入）；local 不创建飞书应用；manual 手动填入已有飞书/Lark App ID 与 Secret。 */
+  registrationMode?: 'sdk' | 'web' | 'compat' | 'local' | 'manual';
+  /** manual 模式：租户品牌（feishu | lark），默认 feishu。 */
+  brand?: Brand;
+  /** manual 模式：已有飞书/Lark 应用的 App ID（cli_...）。 */
+  appId?: string;
+  /** manual 模式：已有飞书/Lark 应用的 App Secret（绝不进入 snapshot/日志）。 */
+  appSecret?: string;
+  /** manual 模式：应用 owner 白名单（邮箱/手机号/on_/ou_），经目标应用校验后落盘。 */
+  allowedUsers?: string[];
   /**
    * reuse: 使用表单已展示并确认的身份，缓存失效时不静默弹码；
    * qr: 用户明确选择首次登录/更换账号，强制生成新二维码。
@@ -179,6 +311,10 @@ export interface BotOnboardingInput {
    */
   dirMode?: 'fixed' | 'card';
   model?: string;
+  /**
+   * 飞书开放平台卡审批时是否草稿态自动二分避开需审权限（默认 true；false 关闭并落盘到 bots.json）。
+   */
+  autoAvoidApproval?: boolean;
   /**
    * MOSA-managed onboarding only. When true, a bot with incomplete critical
    * scope readback is persisted as activation-pending and cannot be loaded by
@@ -313,13 +449,15 @@ export interface BotOnboardingManagerOptions {
   pendingStorePath?: string;
   /** Private, secret-free recovery lineage used to turn restart into a fresh owner QR. */
   permissionRecoveryStorePath?: string;
-  /** 单次 Feishu Web 登录建应用主路径；测试可注入。 */
+  /** 显式网页创建和受管 onboarding 使用。 */
   createApp?: CreateAppFn;
   inspectSession?: InspectSessionFn;
-  /** SDK device flow fallback；显式只注入 registerApp 时保留旧测试路径。 */
+  /** 官方注册接口。 */
   registerApp?: RegisterAppFn;
   validateCredentials?: ValidateCredentialsFn;
+  detectUnusableOwners?: typeof detectUnusableOwnerEntries;
   automateOpenPlatform?: AutomateOpenPlatformFn;
+  completeRegisteredApp?: typeof completeRegisteredApp;
   verifyCriticalScopes?: VerifyCriticalScopesFn;
   /**
    * A single complete application-info response is not an activation ACK:
@@ -428,15 +566,20 @@ export function renderQrSvgDataUrl(value: string): string {
 
 export class BotOnboardingManager {
   private readonly jobs = new Map<string, BotOnboardingSnapshot>();
+  private readonly cancelledJobs = new Set<string>();
+  private readonly committedJobs = new Set<string>();
+  private readonly jobAbortControllers = new Map<string, AbortController>();
   // needs_owner 状态下「待落盘」的 bot 配置（含 secret）——故意不写进 bots.json,
   // 避免在 owner 确认前就有一个空 allowlist 的可启动 bot 留在磁盘上（重启即 fail-open）。
   // 也不放进 jobs 快照（那个会序列化给前端、会泄漏 secret）。owner 校验通过后才 append。
   private readonly pendingBots = new Map<string, Record<string, any>>();
-  private readonly createApp?: CreateAppFn;
+  private readonly createApp: CreateAppFn;
   private readonly inspectSession: InspectSessionFn;
   private readonly registerApp: RegisterAppFn;
   private readonly validateCredentials: ValidateCredentialsFn;
+  private readonly detectUnusableOwners: typeof detectUnusableOwnerEntries;
   private readonly automateOpenPlatform: AutomateOpenPlatformFn;
+  private readonly completeRegisteredApp: typeof completeRegisteredApp;
   private readonly verifyCriticalScopes: VerifyCriticalScopesFn;
   private readonly criticalScopeStableReads: number;
   private readonly criticalScopeMaxAttempts: number;
@@ -453,13 +596,13 @@ export class BotOnboardingManager {
   private permissionRecoveryStateError?: string;
 
   constructor(private readonly opts: BotOnboardingManagerOptions) {
-    // 生产默认走单次 Web session；旧单测/外部注入若只给 registerApp，则明确
-    // 视为要求直接测 SDK 路径，避免批量改写既有测试缝。
-    this.createApp = opts.createApp ?? (opts.registerApp ? undefined : createFeishuOpenPlatformApp);
+    this.createApp = opts.createApp ?? createFeishuOpenPlatformApp;
     this.inspectSession = opts.inspectSession ?? (() => inspectCachedFeishuOpenPlatformSession());
     this.registerApp = opts.registerApp ?? tryRegisterApp;
     this.validateCredentials = opts.validateCredentials ?? validateCredentials;
+    this.detectUnusableOwners = opts.detectUnusableOwners ?? detectUnusableOwnerEntries;
     this.automateOpenPlatform = opts.automateOpenPlatform ?? automateOpenPlatformSetup;
+    this.completeRegisteredApp = opts.completeRegisteredApp ?? completeRegisteredApp;
     this.verifyCriticalScopes = opts.verifyCriticalScopes ?? readCriticalScopesFromApplicationInfo;
     this.criticalScopeStableReads = Number.isInteger(opts.criticalScopeStableReads)
       && (opts.criticalScopeStableReads ?? 0) > 0
@@ -1051,7 +1194,7 @@ export class BotOnboardingManager {
       delete activating.activationDeactivating;
       delete activating.activationCommitting;
       next[addedBotIndex] = activating;
-      writeBotsJsonAtomic(this.opts.botsJsonPath, next);
+      writeBotsJsonAtomic(this.opts.botsJsonPath, next, bots);
     });
   }
 
@@ -1072,7 +1215,7 @@ export class BotOnboardingManager {
       const ready = { ...current, activationCommitted: { appId, jobId: id } };
       delete ready.activationStarting;
       next[addedBotIndex] = ready;
-      writeBotsJsonAtomic(this.opts.botsJsonPath, next);
+      writeBotsJsonAtomic(this.opts.botsJsonPath, next, bots);
     });
   }
 
@@ -1098,7 +1241,7 @@ export class BotOnboardingManager {
       delete pending.activationDeactivating;
       delete pending.activationCommitted;
       next[addedBotIndex] = pending;
-      writeBotsJsonAtomic(this.opts.botsJsonPath, next);
+      writeBotsJsonAtomic(this.opts.botsJsonPath, next, bots);
     });
     this.patch(id, {
       activationPending: true,
@@ -1127,7 +1270,7 @@ export class BotOnboardingManager {
       const ready = { ...current };
       delete ready.activationCommitted;
       next[addedBotIndex] = ready;
-      writeBotsJsonAtomic(this.opts.botsJsonPath, next);
+      writeBotsJsonAtomic(this.opts.botsJsonPath, next, bots);
     });
     this.finalizeManagedActivationJob(id);
   }
@@ -1157,11 +1300,17 @@ export class BotOnboardingManager {
       const ready = { ...current };
       delete ready.activationCommitted;
       next[addedBotIndex] = ready;
-      writeBotsJsonAtomic(this.opts.botsJsonPath, next);
+      writeBotsJsonAtomic(this.opts.botsJsonPath, next, bots);
     });
   }
 
   private async reconcileInterruptedManagedActivations(): Promise<void> {
+    try {
+      assertBotsJsonValidOrAbsent(this.opts.botsJsonPath);
+    } catch (err) {
+      this.permissionRecoveryStateError = err instanceof Error ? err.message : String(err);
+      return;
+    }
     const targets = readBotsJsonOrEmpty(this.opts.botsJsonPath).flatMap((bot: any, index) => {
       const marker = managedActivationMarker(bot);
       if (!marker) {
@@ -1295,7 +1444,7 @@ export class BotOnboardingManager {
         activationPending: true,
         activationDeactivating: { appId, jobId: id },
       };
-      writeBotsJsonAtomic(this.opts.botsJsonPath, next);
+      writeBotsJsonAtomic(this.opts.botsJsonPath, next, bots);
     });
     this.patch(id, { activationPending: true, activationDeactivating: true });
     this.persistPermissionRecoveryJobs();
@@ -1317,22 +1466,88 @@ export class BotOnboardingManager {
       const pending = { ...current, activationPending: true };
       delete pending.activationDeactivating;
       next[addedBotIndex] = pending;
-      writeBotsJsonAtomic(this.opts.botsJsonPath, next);
+      writeBotsJsonAtomic(this.opts.botsJsonPath, next, bots);
     });
     this.patch(id, { activationPending: true, activationDeactivating: false });
+  }
+
+  private isCancelled(id: string): boolean {
+    return this.cancelledJobs.has(id);
+  }
+
+  /**
+   * Cooperatively cancel an in-flight onboarding job so switching from QR scan to
+   * manual entry (or closing the modal) can never leave an abandoned background
+   * job creating an app, persisting `bots.json`, or starting an unexpected bot.
+   */
+  cancel(id: string): CancelBotOnboardingResult {
+    const current = this.jobs.get(id);
+    if (!current) {
+      return { ok: false, error: 'unknown_onboarding_job', message: '找不到对应的添加任务。' };
+    }
+    if (current.recoveryOfJobId) {
+      return { ok: false, error: 'not_cancellable', job: { ...current }, message: '权限恢复任务不支持取消。' };
+    }
+    if (current.status === 'failed') {
+      return { ok: true, job: { ...current } };
+    }
+    if (current.status === 'completed' || this.committedJobs.has(id)) {
+      return { ok: false, error: 'already_completed', job: { ...current }, message: '该机器人已写入配置，无法取消。' };
+    }
+
+    this.cancelledJobs.add(id);
+    const hadPending = this.pendingBots.delete(id);
+    const next: BotOnboardingSnapshot = {
+      ...current,
+      status: 'failed',
+      error: 'cancelled',
+      message: '已取消本次添加',
+      qrUrl: undefined,
+      qrDataUrl: undefined,
+      platformQrDataUrl: undefined,
+      updatedAt: this.now(),
+    };
+    this.jobs.set(id, next);
+    if (hadPending) {
+      this.savePendingJobs();
+    }
+    const controller = this.jobAbortControllers.get(id);
+    if (controller && !controller.signal.aborted) {
+      controller.abort(new OnboardingCancelledError());
+    }
+    return { ok: true, job: { ...next } };
   }
 
   start(input: BotOnboardingInput = {}): BotOnboardingJob {
     const id = `bot_${Math.random().toString(36).slice(2)}_${this.now().toString(36)}`;
     const createdAt = this.now();
+    const secretToRedact = typeof input.appSecret === 'string' && input.appSecret.trim()
+      ? input.appSecret.trim()
+      : '';
+    const sanitizeErrorMessage = (raw: string): string => (
+      secretToRedact ? raw.split(secretToRedact).join('[REDACTED]') : raw
+    );
+    const abortController = new AbortController();
+    this.jobAbortControllers.set(id, abortController);
     this.jobs.set(id, { id, status: 'starting', createdAt, updatedAt: createdAt });
-    const done = this.run(id, input).catch(err => {
-      this.patch(id, {
-        status: 'failed',
-        error: 'unexpected_error',
-        message: err instanceof Error ? err.message : String(err),
+    const done = this.run(id, input, abortController.signal)
+      .catch(err => {
+        if (err instanceof OnboardingCancelledError || this.isCancelled(id)) return;
+        const error = err instanceof InvalidBotsJsonError
+          ? 'invalid_bots_json'
+          : err instanceof DuplicateAppIdError
+            ? 'duplicate_app'
+            : 'unexpected_error';
+        const rawMessage = err instanceof Error ? err.message : String(err);
+        this.patch(id, {
+          status: 'failed',
+          error,
+          message: sanitizeErrorMessage(rawMessage),
+        });
+      })
+      .finally(() => {
+        this.jobAbortControllers.delete(id);
       });
-    });
     return { id, done };
   }
 
@@ -1626,6 +1841,7 @@ export class BotOnboardingManager {
   }
 
   private patch(id: string, patch: Partial<BotOnboardingSnapshot>): void {
+    if (this.cancelledJobs.has(id)) return;
     const current = this.jobs.get(id);
     if (!current) return;
     const next = { ...current, ...patch, updatedAt: this.now() };
@@ -1641,6 +1857,7 @@ export class BotOnboardingManager {
   }
 
   private confirmPlatformQrScan(id: string, confirmedAt: number): void {
+    if (this.cancelledJobs.has(id)) return;
     const current = this.jobs.get(id);
     if (!current || current.platformQrScanConfirmedAt !== undefined) return;
     if (!Number.isInteger(confirmedAt) || confirmedAt <= 0) {
@@ -1649,13 +1866,275 @@ export class BotOnboardingManager {
     this.patch(id, { platformQrScanConfirmedAt: confirmedAt });
   }
 
-  private async run(id: string, input: BotOnboardingInput = {}): Promise<void> {
+  /** Persist a local bot. Does not call Feishu, scan a QR, or create an app. */
+  private async runLocal(id: string, input: BotOnboardingInput): Promise<void> {
+    this.patch(id, { registrationMode: 'local' });
+    assertBotsJsonValidOrAbsent(this.opts.botsJsonPath);
+    if (input.cloneSourceAppId) {
+      this.patch(id, {
+        status: 'failed',
+        error: 'local_clone_unsupported',
+        message: '克隆会新建飞书应用。本地模式只创建不关联飞书的机器人。',
+      });
+      return;
+    }
+    const workingDir = input.workingDir?.trim() || '~';
+    const bad = invalidWorkingDirs({ workingDir });
+    if (bad.length > 0) {
+      this.patch(id, {
+        status: 'failed',
+        error: 'invalid_working_dir',
+        message: `目录不存在或不是目录: ${bad.join(', ')}`,
+      });
+      return;
+    }
+    const displayName = input.appName?.trim();
+    const cliId: CliId = input.cliId ?? 'claude-code';
+    const record = buildLocalBotRecord({
+      displayName,
+      cliId,
+      wrapperCli: input.wrapperCli,
+      cliLaunchMode: input.cliLaunchMode,
+      ...(input.dirMode === 'fixed' ? { defaultWorkingDir: workingDir } : { workingDir }),
+      model: input.model,
+      existingIds: readBotsJsonOrEmpty(this.opts.botsJsonPath)
+        .map((bot: { larkAppId?: string }) => bot?.larkAppId)
+        .filter((appId: string | undefined): appId is string => typeof appId === 'string' && appId.length > 0),
+    });
+    try {
+      validateCliLaunchModeConfig({
+        cliId: record.cliId,
+        cliLaunchMode: record.cliLaunchMode,
+        wrapperCli: record.wrapperCli,
+        cliRuntime: record.cliRuntime,
+        cliPathOverride: record.cliPathOverride,
+      }, 'Dashboard local bot');
+    } catch (error) {
+      this.patch(id, {
+        status: 'failed',
+        error: 'invalid_launch_mode_config',
+        message: error instanceof Error ? error.message : String(error),
+      });
+      return;
+    }
+    const availability = checkCliAvailability({
+      cliId: record.cliId,
+      cliPathOverride: record.cliPathOverride,
+      wrapperCli: record.wrapperCli,
+      cliLaunchMode: record.cliLaunchMode,
+    });
+    if (!availability.available) {
+      this.patch(id, {
+        status: 'failed',
+        error: 'cli_not_found',
+        message: `所选 Agent 当前无法启动：${availability.reason ?? '本地启动依赖不可用'}。未写入配置。`,
+      });
+      return;
+    }
+    if (this.isCancelled(id)) return;
+    const persisted = await this.persistNewLocalBot(id, record);
+    if (this.isCancelled(id)) return;
+    await this.runLiveStart(id, String(persisted.bot.larkAppId));
+    this.patch(id, {
+      status: 'completed',
+      appId: String(persisted.bot.larkAppId),
+      appName: displayName || String(persisted.bot.larkAppId),
+      cliId,
+      workingDir,
+      addedBotIndex: persisted.index,
+      message: 'larkAppId 是稳定的本地身份，不是飞书 App ID。',
+    });
+  }
+
+  /**
+   * Persist an existing Feishu/Lark app supplied via manual App ID + App Secret.
+   *
+   * Security boundaries:
+   * - Fail-closed on corrupt/non-array `bots.json` before any remote call or write.
+   * - Validates credentials via `validateCredentials` and verifies owner entries
+   *   against the target app via `src/setup/owner-identity.ts` (`detectUnusableOwnerEntries`).
+   * - Create-only atomic append under lock (rejects duplicate `larkAppId` instead of
+   *   silently overwriting an existing bot).
+   * - `appSecret` never enters job snapshots, logs, pending files, or error messages.
+   */
+  private async runManual(id: string, input: BotOnboardingInput): Promise<void> {
+    this.patch(id, { registrationMode: 'manual' });
+    assertBotsJsonValidOrAbsent(this.opts.botsJsonPath);
+    if (input.cloneSourceAppId) {
+      this.patch(id, {
+        status: 'failed',
+        error: 'manual_clone_unsupported',
+        message: '手动填入已有应用凭证不支持克隆其他机器人配置。',
+      });
+      return;
+    }
+    if (input.requireCriticalScopesBeforeActivation === true) {
+      this.patch(id, {
+        status: 'failed',
+        error: 'manual_scope_gate_unsupported',
+        message: '手动模式不走开放平台自动权限激活。',
+      });
+      return;
+    }
+    const brand: Brand = input.brand === 'lark' ? 'lark' : 'feishu';
+    const appId = typeof input.appId === 'string' ? input.appId.trim() : '';
+    const appSecret = typeof input.appSecret === 'string' ? input.appSecret.trim() : '';
+    if (!MANUAL_FEISHU_APP_ID_RE.test(appId)) {
+      this.patch(id, {
+        status: 'failed',
+        error: 'invalid_app_id',
+        message: 'App ID 格式无效，请填写飞书/Lark 开放平台提供的 cli_ 开头 App ID。',
+      });
+      return;
+    }
+    if (!isValidManualAppSecret(appSecret)) {
+      this.patch(id, {
+        status: 'failed',
+        error: 'invalid_app_secret',
+        message: 'App Secret 不能为空且不能包含控制字符。',
+      });
+      return;
+    }
+    const workingDir = input.workingDir?.trim() || '~';
+    const bad = invalidWorkingDirs({ workingDir });
+    if (bad.length > 0) {
+      this.patch(id, {
+        status: 'failed',
+        error: 'invalid_working_dir',
+        message: `目录不存在或不是目录: ${bad.join(', ')}`,
+      });
+      return;
+    }
+    const entries = (input.allowedUsers ?? []).map(entry => entry.trim()).filter(Boolean);
+    const invalidOwners = findInvalidAllowedUserEntries(entries);
+    if (invalidOwners.length > 0) {
+      this.patch(id, {
+        status: 'failed',
+        error: 'invalid_entries',
+        message: `不是完整邮箱、手机号（大陆 11 位 / 海外带 + 国家码）、union_id(on_) 或 open_id(ou_)：${invalidOwners.join(', ')}`,
+      });
+      return;
+    }
+    if (!hasOwnerEntry(entries)) {
+      this.patch(id, {
+        status: 'failed',
+        error: 'no_owner',
+        message: '至少需要填写一个完整邮箱、手机号（大陆 11 位 / 海外带 + 国家码）、union_id(on_) 或 open_id(ou_) 作为管理员。',
+      });
+      return;
+    }
+    const configuredBots = readBotsJsonOrEmpty(this.opts.botsJsonPath);
+    if (configuredBots.some((bot: any) => bot?.larkAppId === appId)) {
+      throw new DuplicateAppIdError(appId);
+    }
+    const cliId: CliId = input.cliId ?? 'claude-code';
+    const appName = input.appName?.trim() || undefined;
+    try {
+      validateCliLaunchModeConfig({
+        cliId,
+        cliLaunchMode: input.cliLaunchMode,
+        wrapperCli: input.wrapperCli,
+      }, 'Dashboard manual bot');
+    } catch (error) {
+      this.patch(id, {
+        status: 'failed',
+        error: 'invalid_launch_mode_config',
+        message: error instanceof Error ? error.message : String(error),
+      });
+      return;
+    }
+
+    this.patch(id, {
+      status: 'verifying',
+      appId,
+      brand,
+      cliId,
+      workingDir,
+      ...(appName ? { appName } : {}),
+    });
+
+    if (this.isCancelled(id)) return;
+    const cred = await this.validateCredentials(appId, appSecret, brand);
+    if (this.isCancelled(id)) return;
+    if (!cred.ok) {
+      const reason = 'message' in cred && typeof cred.message === 'string' && cred.message.trim()
+        ? cred.message.split(appSecret).join('[REDACTED]')
+        : 'App ID 或 App Secret 校验未通过，请确认凭证及飞书/Lark 区域选择是否正确。';
+      this.patch(id, {
+        status: 'failed',
+        error: 'credential_validation_failed',
+        message: reason,
+      });
+      return;
+    }
+
+    const unusable = await this.detectUnusableOwners(appId, appSecret, brand, entries);
+    if (this.isCancelled(id)) return;
+    if (unusable.length > 0) {
+      this.patch(id, {
+        status: 'failed',
+        error: 'unusable_owner',
+        message: `以下管理员身份在当前应用中无法解析（可能是其他应用的 open_id，或邮箱/手机号不在本企业）：${unusable.join(', ')}。请改用本企业邮箱、手机号或 union_id(on_)。`,
+      });
+      return;
+    }
+
+    const bot: Record<string, any> = {
+      larkAppId: appId,
+      larkAppSecret: appSecret,
+      cliId,
+      ...(input.wrapperCli ? { wrapperCli: input.wrapperCli } : {}),
+      ...(input.cliLaunchMode ? { cliLaunchMode: input.cliLaunchMode } : {}),
+      ...(input.dirMode === 'fixed' ? { defaultWorkingDir: workingDir } : { workingDir }),
+      ...(input.model ? { model: input.model } : {}),
+      // Match web/sdk onboarding: keep free-text user labels in `displayName`,
+      // never copying them into supervisor process identifier `name` (where
+      // "dashboard", "plugin-*", or duplicate labels would break live start/restart).
+      ...(appName ? { displayName: appName } : {}),
+      ...(brand === 'lark' ? { brand: 'lark' } : {}),
+      allowedUsers: entries,
+    };
+
+    const addedBotIndex = await this.persistNewManualBot(id, bot);
+    if (this.isCancelled(id)) return;
+    await this.runLiveStart(id, appId);
+    this.patch(id, {
+      status: 'completed',
+      appId,
+      appName: appName ?? appId,
+      brand,
+      cliId,
+      workingDir,
+      addedBotIndex,
+      remainingSteps: buildRemainingSteps(appId, brand),
+    });
+  }
+
+  private async run(id: string, input: BotOnboardingInput = {}, signal?: AbortSignal): Promise<void> {
+    if (this.isCancelled(id)) return;
+    if (input.registrationMode === 'local') {
+      await this.runLocal(id, input);
+      return;
+    }
+    if (input.registrationMode === 'manual') {
+      await this.runManual(id, input);
+      return;
+    }
+    assertBotsJsonValidOrAbsent(this.opts.botsJsonPath);
     const configuredBots = readBotsJsonOrEmpty(this.opts.botsJsonPath);
     const cloneSource = input.cloneSourceAppId
       ? configuredBots.find((bot: any) => bot?.larkAppId === input.cloneSourceAppId)
       : undefined;
     if (input.cloneSourceAppId && !cloneSource) {
       this.patch(id, { status: 'failed', error: 'clone_source_not_found', message: '源机器人不存在' });
+      return;
+    }
+    if (cloneSource?.localIdentity === true) {
+      this.patch(id, {
+        status: 'failed',
+        error: 'local_clone_unsupported',
+        message: '本地机器人不支持克隆；未创建飞书应用。',
+      });
       return;
     }
     // Freeze the resolved name before any asynchronous work. Later bot list
@@ -1668,8 +2147,9 @@ export class BotOnboardingManager {
           this.now(),
         )
       : resolveSetupAppName(input.appName, configuredBots.length);
+    const registrationMode = input.registrationMode ?? 'web';
     this.patch(id, {
-      registrationMode: input.registrationMode ?? 'web',
+      registrationMode,
       ...(input.requireCriticalScopesBeforeActivation
         ? { criticalScopeActivationRequired: true }
         : {}),
@@ -1678,12 +2158,18 @@ export class BotOnboardingManager {
       ...(input.registrationMode === 'compat' ? {} : { appName }),
     });
 
+    if (this.isCancelled(id)) return;
+
     let result: RegisterAppResult;
-    // Web 主路径的登录身份邮箱。免扫码/单扫链路没有 device-flow 的 userOpenId,
-    // 自动确认 owner 只能靠它——正是表单顶部「将使用 …」展示并确认过的账号。
+    // 网页创建使用已验证的会话邮箱作为 owner 候选。
     let sessionEmail: string | undefined;
-    if (input.registrationMode === 'compat' || !this.createApp) {
-      result = await this.registerWithSdk(id);
+    let initialApprovalDeferredScopes: DeferredApprovalScope[] | undefined;
+    let initialApprovalDisabledRefreshToken = false;
+    let initialApprovalApprovers: string[] | undefined;
+    const autoAvoidApproval = input.autoAvoidApproval !== false;
+    const registration = registrationMode === 'sdk' ? createRegistrationOptions(appName) : undefined;
+    if (registrationMode !== 'web') {
+      result = await this.registerWithSdk(id, registration, signal);
     } else {
       const created = await this.createApp({
         name: appName,
@@ -1691,7 +2177,10 @@ export class BotOnboardingManager {
           ? { disableQrLogin: true, expectedIdentity: input.expectedIdentity }
           : { forceQrLogin: true }),
         disableBytedcliFallback: true,
+        autoAvoidApproval,
+        ...(signal ? { signal } : {}),
         onQrCode: info => {
+          if (this.isCancelled(id)) return;
           this.patch(id, {
             status: 'waiting_for_scan',
             qrUrl: undefined,
@@ -1700,17 +2189,43 @@ export class BotOnboardingManager {
           });
         },
         onStatus: message => {
+          if (this.isCancelled(id)) return;
           this.patch(id, { message });
         },
       });
+      if (this.isCancelled(id)) return;
       if (created.ok) {
         result = created;
         sessionEmail = created.sessionIdentity?.email?.trim() || undefined;
+        if (created.approvalDeferredScopes?.length) {
+          initialApprovalDeferredScopes = created.approvalDeferredScopes;
+        }
+        if (created.approvalDisabledRefreshToken) {
+          initialApprovalDisabledRefreshToken = true;
+        }
+        if (created.approvalCompatibility?.initialHumanApprovers.length) {
+          initialApprovalApprovers = created.approvalCompatibility.initialHumanApprovers;
+        }
       } else if (created.appId) {
         this.patch(id, {
           status: 'failed',
           appId: created.appId,
           error: created.reason,
+          permission: {
+            ok: false,
+            reason: created.reason,
+            message: created.message,
+            ...(created.approvalDeferredScopes?.length
+              ? { approvalDeferredScopes: created.approvalDeferredScopes }
+              : {}),
+            ...(created.approvalDeferredScopes?.length || created.approvalDisabledRefreshToken
+              ? { approvalConsoleUrl: buildApprovalConsoleUrl(created.appId, 'feishu') }
+              : {}),
+            ...(created.approvalDisabledRefreshToken ? { approvalDisabledRefreshToken: true } : {}),
+            ...(created.approvalCompatibility?.initialHumanApprovers.length
+              ? { approvalInitialApprovers: created.approvalCompatibility.initialHumanApprovers }
+              : {}),
+          },
           message: `${created.message}；应用已经创建。为避免重复创建，本任务不会重试创建。可在开放平台读取 App Secret 后运行 botmux setup add --app-id ${created.appId} --app-secret <APP_SECRET> --allowed-users <OWNER_EMAIL> --open-platform-auto 继续。`,
         });
         return;
@@ -1722,14 +2237,17 @@ export class BotOnboardingManager {
       }
     }
 
+    if (this.isCancelled(id)) return;
+
     if (!result.ok) {
-      this.patch(id, { status: 'failed', error: result.error, message: result.message });
+      this.patch(id, { status: 'failed', error: result.error, message: result.message, qrUrl: undefined, qrDataUrl: undefined });
       return;
     }
     // brand (feishu / lark) 由扫码 tenant_brand 自动识别后落盘；daemon 链路
     // 全程从 BotConfig.brand 派生域名，feishu / lark 都能直接跑。
-    this.patch(id, { status: 'verifying', appId: result.appId, brand: result.brand, message: undefined });
+    this.patch(id, { status: 'verifying', appId: result.appId, brand: result.brand, message: undefined, qrUrl: undefined, qrDataUrl: undefined });
     const validation = await this.validateCredentials(result.appId, result.appSecret, result.brand);
+    if (this.isCancelled(id)) return;
     if (!validation.ok) {
       this.patch(id, {
         status: 'failed',
@@ -1770,6 +2288,12 @@ export class BotOnboardingManager {
       cliId = bot.cliId ?? 'claude-code';
       workingDir = bot.defaultWorkingDir ?? bot.workingDir ?? '~';
     }
+    if (input.autoAvoidApproval === false) {
+      bot.autoAvoidApproval = false;
+    } else if (input.autoAvoidApproval === true) {
+      delete bot.autoAvoidApproval;
+    }
+    const effectiveAutoAvoidApproval = bot.autoAvoidApproval !== false;
     try {
       validateCliLaunchModeConfig({
         cliId: bot.cliId,
@@ -1794,12 +2318,56 @@ export class BotOnboardingManager {
     // 只有「能确认 owner」时才落盘——见下方两条路径。
 
     // 跑 setup 同款开放平台自动配置 (导入权限 / 配 redirect / 建并发版)。
-    const auto = await this.runPermissionAutomation(id, result.appId, result.brand, {
+    if (this.isCancelled(id)) return;
+    const rawAuto = await this.runPermissionAutomation(id, result.appId, result.brand, {
       cliId,
       workingDir,
-      registrationMode: input.registrationMode ?? 'web',
+      registrationMode,
+      registration: registration?.addons && { credentials: result, addons: registration.addons },
       requireVerifiedEvents: input.requireCriticalScopesBeforeActivation === true,
+      excludeScopes: deferredScopesToBuckets(initialApprovalDeferredScopes),
+      autoAvoidApproval: effectiveAutoAvoidApproval,
+      signal,
     });
+    if (this.isCancelled(id)) return;
+    const mergedDeferredScopes = mergeDeferredApprovalScopes(
+      initialApprovalDeferredScopes,
+      rawAuto.approvalDeferredScopes,
+    );
+    const mergedDisabledRefreshToken = Boolean(
+      initialApprovalDisabledRefreshToken || rawAuto.approvalDisabledRefreshToken,
+    );
+    const auto: OpenPlatformAutomationResult = rawAuto.ok
+      ? {
+          ...rawAuto,
+          ...(mergedDeferredScopes.length > 0 ? { approvalDeferredScopes: mergedDeferredScopes } : {}),
+          ...(mergedDisabledRefreshToken ? { approvalDisabledRefreshToken: true } : {}),
+          ...(initialApprovalApprovers?.length && !rawAuto.approvalCompatibility?.initialHumanApprovers.length
+            ? {
+                approvalCompatibility: rawAuto.approvalCompatibility ?? {
+                  triggered: true,
+                  resolvedAutoApproved: true,
+                  deferredScopes: mergedDeferredScopes,
+                  disabledRefreshToken: mergedDisabledRefreshToken,
+                  initialHumanApprovers: initialApprovalApprovers,
+                  remainingHumanApprovers: [],
+                  probeCount: 0,
+                  stopReason: 'resolved_exact',
+                },
+              }
+            : {}),
+        }
+      : {
+          ...rawAuto,
+          ...(mergedDeferredScopes.length > 0 ? { approvalDeferredScopes: mergedDeferredScopes } : {}),
+          ...(mergedDisabledRefreshToken ? { approvalDisabledRefreshToken: true } : {}),
+        };
+    const deferredBuckets = deferredScopesToBuckets(mergedDeferredScopes);
+    if (deferredBuckets) {
+      // 落盘到 bots.json（含 needs_owner → submitOwner 路径），避免 daemon 启动权限自愈
+      // 把这些需审批权限悄悄补回去把应用锁进审核中。
+      bot.approvalDeferredScopes = deferredBuckets;
+    }
     // Every managed initial App first reaches one durable activation-pending
     // snapshot. Even when scopes are immediately stable, starting here would
     // leave a crash window between the exact PM2 ACK and persistence of the
@@ -1818,10 +2386,12 @@ export class BotOnboardingManager {
     // only when the scanner path verifies it belongs to THIS app (below).
     let ownerOpenId: string | undefined;
     if (result.userOpenId) {
+      if (this.isCancelled(id)) return;
       // registerApp 返回的 open_id 来自扫码链路; 用新 app 自身凭证验证, 失败不
       // fallback 写入该 (常为跨 app 的) ou_——避免把其他 app 视角的 open_id 固化
       // 成 owner, 导致 /grant 和授权卡片一直判 non-owner。
       ownerEntry = await resolveScannerAllowedUser(result.appId, result.appSecret, result.userOpenId, result.brand);
+      if (this.isCancelled(id)) return;
       // Verified against this app (ownerEntry set) → the native open_id is a
       // trustworthy owner anchor; store it raw so a boot-time contact-API blip
       // can't strip our only DM recipient. (Skip on the email path below: no
@@ -1829,15 +2399,19 @@ export class BotOnboardingManager {
       if (ownerEntry) ownerOpenId = result.userOpenId;
     }
     if (!ownerEntry && sessionEmail) {
+      if (this.isCancelled(id)) return;
       // Web 主路径：创建应用的登录账号邮箱就是 owner（表单第一步已展示并确认），
       // 不再让用户手填一遍。能解析成 union_id 就落 on_；无法证伪（scope 未生效 /
       // 网络错误）直接落邮箱，运行时 resolveAllowedUsers 会再解析成本 app open_id；
       // 只有确凿不在本企业时才回落 needs_owner。
       ownerEntry = await resolveSessionEmailAllowedUser(result.appId, result.appSecret, sessionEmail, result.brand);
+      if (this.isCancelled(id)) return;
     }
 
+    if (this.isCancelled(id)) return;
     if (ownerEntry) {
-      const addedBotIndex = await this.persistBot({ ...bot, allowedUsers: [ownerEntry], ...(ownerOpenId ? { ownerOpenId } : {}) });
+      const addedBotIndex = await this.persistBot(id, { ...bot, allowedUsers: [ownerEntry], ...(ownerOpenId ? { ownerOpenId } : {}) });
+      if (this.isCancelled(id)) return;
       if (!activationPending) {
         await this.runLiveStart(id, result.appId);
       }
@@ -1851,39 +2425,173 @@ export class BotOnboardingManager {
     }
   }
 
-  private async registerWithSdk(id: string): Promise<RegisterAppResult> {
+  private async registerWithSdk(id: string, options?: RegisterAppOptions, signal?: AbortSignal): Promise<RegisterAppResult> {
     return this.registerApp({
+      ...options,
+      ...(signal ? { signal } : {}),
       onQRCodeReady: info => {
+        if (this.isCancelled(id)) return;
         this.patch(id, {
           status: 'waiting_for_scan',
           qrUrl: info.url,
-          qrDataUrl: this.renderQrDataUrl(info.url),
+          qrDataUrl: options?.addons ? undefined : this.renderQrDataUrl(info.url),
           expireAt: this.now() + info.expireIn * 1000,
         });
       },
       onStatusChange: info => {
+        if (this.isCancelled(id)) return;
         if (info.status === 'slow_down') this.patch(id, { message: 'slow_down' });
         if (info.status === 'domain_switched') this.patch(id, { message: 'domain_switched' });
       },
     });
   }
 
-  /** 把 bot append/更新进 bots.json（按 larkAppId upsert, 幂等），返回它的行号。 */
-  private async persistBot(bot: Record<string, any>): Promise<number> {
-    return this.runBotsMutation(() => {
-      const bots = readBotsJsonOrEmpty(this.opts.botsJsonPath);
-      const normalized = normalizeBotConfig(bot);
-      const existing = bots.findIndex((b: any) => b?.larkAppId === bot.larkAppId);
-      if (existing >= 0) {
-        const next = [...bots];
-        next[existing] = normalized;
-        writeBotsJsonAtomic(this.opts.botsJsonPath, next);
-        return existing;
+  /**
+   * Locked read-modify-write that re-validates BOTH `previous` AND `next`
+   * against the full daemon loader (`parseBotConfigsFromText` + pure checks)
+   * INSIDE the file lock, closing TOCTOU gaps and preventing corrupt/drifted
+   * generations from ever being written to `bots.json`.
+   */
+  private mutateBotsJsonValidated<T>(
+    mutation: (previous: any[]) => { bots: any[]; result: T },
+  ): T {
+    let callbackEntered = false;
+    try {
+      return mutateBotsJsonAtomic(this.opts.botsJsonPath, previous => {
+        callbackEntered = true;
+        assertBotsArrayValidForDaemon(previous);
+        const outcome = mutation(previous);
+        assertBotsArrayValidForDaemon(outcome.bots);
+        return outcome;
+      });
+    } catch (err) {
+      if (
+        !callbackEntered
+        && (
+          err instanceof SyntaxError
+          || (err instanceof Error && err.message === `${this.opts.botsJsonPath} must contain a JSON array`)
+        )
+      ) {
+        throw new InvalidBotsJsonError(err.message);
       }
-      const index = bots.length;
-      writeBotsJsonAtomic(this.opts.botsJsonPath, [...bots, normalized]);
+      throw err;
+    }
+  }
+
+  /** Create-only local append: allocate against the locked generation, never upsert. */
+  private async persistNewLocalBot<T extends {
+    larkAppId?: string;
+    displayName?: string;
+    name?: string;
+  }>(id: string, record: T): Promise<{ bot: T & { larkAppId: string }; index: number }> {
+    if (this.isCancelled(id)) throw new OnboardingCancelledError();
+    let allocated: (T & { larkAppId: string }) | undefined;
+    try {
+      return await this.runBotsMutation(() => this.mutateBotsJsonValidated(bots => {
+        if (this.isCancelled(id)) throw new OnboardingCancelledError();
+        allocated = normalizeBotConfig(reallocateLocalBotId(
+          record,
+          bots.map((bot: any) => String(bot?.larkAppId ?? '')).filter(Boolean),
+        ));
+        const index = bots.length;
+        this.committedJobs.add(id);
+        return {
+          bots: [...bots, allocated],
+          result: { bot: allocated, index },
+        };
+      }));
+    } catch (error) {
+      // The file rename may already have succeeded when a coordinator's
+      // post-write commit fails. Reconcile that exact record instead of letting
+      // a no-appId failure trigger a second create/append on local retry.
+      if (!allocated || error instanceof OnboardingCancelledError) {
+        throw error;
+      }
+      const expected = allocated as Record<string, any>;
+      const bots = readBotsJsonOrEmpty(this.opts.botsJsonPath);
+      const index = bots.findIndex((bot: any) => sameBotRecord(bot, expected));
+      if (index < 0) {
+        this.committedJobs.delete(id);
+        throw error;
+      }
+      return { bot: bots[index], index };
+    }
+  }
+
+  /** Create-only atomic append for manual onboarding: rejects duplicate larkAppId & colliding process names under lock, and reconciles uncertain post-rename commits. */
+  private async persistNewManualBot(id: string, bot: Record<string, any>): Promise<number> {
+    if (this.isCancelled(id)) throw new OnboardingCancelledError();
+    const normalized = normalizeBotConfig(bot);
+    let writeAttempted = false;
+    try {
+      return await this.runBotsMutation(() => this.mutateBotsJsonValidated(previous => {
+        if (this.isCancelled(id)) throw new OnboardingCancelledError();
+        if (previous.some((entry: any) => entry?.larkAppId === normalized.larkAppId)) {
+          throw new DuplicateAppIdError(String(normalized.larkAppId));
+        }
+        const index = previous.length;
+        const next = [...previous, normalized];
+        assertUniqueBotProcessNames(next);
+        writeAttempted = true;
+        this.committedJobs.add(id);
+        return {
+          bots: next,
+          result: index,
+        };
+      }));
+    } catch (error) {
+      if (
+        !writeAttempted
+        || error instanceof OnboardingCancelledError
+        || error instanceof DuplicateAppIdError
+      ) {
+        throw error;
+      }
+      // If `renameSync` already committed the file before a coordinator post-write
+      // error threw, reconcile our exact record and continue to live-start instead
+      // of stranding the user with `duplicate_app` on retry.
+      const bots = readBotsJsonOrEmpty(this.opts.botsJsonPath);
+      const index = bots.findIndex(entry => sameBotRecord(entry, normalized));
+      if (index < 0) {
+        this.committedJobs.delete(id);
+        throw error;
+      }
       return index;
-    });
+    }
+  }
+
+  /** 把 bot append/更新进 bots.json（按 larkAppId upsert, 幂等），返回它的行号。 */
+  private async persistBot(id: string, bot: Record<string, any>): Promise<number> {
+    if (this.isCancelled(id)) throw new OnboardingCancelledError();
+    const normalized = normalizeBotConfig(bot);
+    let writeAttempted = false;
+    try {
+      return await this.runBotsMutation(() => this.mutateBotsJsonValidated(previous => {
+        if (this.isCancelled(id)) throw new OnboardingCancelledError();
+        const existing = previous.findIndex((b: any) => b?.larkAppId === bot.larkAppId);
+        writeAttempted = true;
+        this.committedJobs.add(id);
+        if (existing >= 0) {
+          const next = [...previous];
+          next[existing] = normalized;
+          return { bots: next, result: existing };
+        }
+        const index = previous.length;
+        return { bots: [...previous, normalized], result: index };
+      }));
+    } catch (error) {
+      if (!writeAttempted || error instanceof OnboardingCancelledError) throw error;
+      // A coordinator may lose its post-rename ACK. Reconcile the complete record
+      // before reporting failure, and never leave a failed next-generation check
+      // looking like a committed job to cancel().
+      const bots = readBotsJsonOrEmpty(this.opts.botsJsonPath);
+      const index = bots.findIndex(entry => sameBotRecord(entry, normalized));
+      if (index < 0) {
+        this.committedJobs.delete(id);
+        throw error;
+      }
+      return index;
+    }
   }
 
   /**
@@ -1893,6 +2601,7 @@ export class BotOnboardingManager {
    * 用户永久卡在 needs_owner。校验通过才落盘 allowedUsers 并进入 completed。
    */
   async submitOwner(id: string, rawEntries: string[]): Promise<{ ok: boolean; error?: string; message?: string }> {
+    if (this.isCancelled(id)) return { ok: false, error: 'onboarding_cancelled', message: '该添加任务已取消。' };
     const job = this.jobs.get(id);
     if (!job) return { ok: false, error: 'unknown_onboarding_job' };
     if (job.status !== 'needs_owner') return { ok: false, error: 'not_awaiting_owner' };
@@ -1912,7 +2621,18 @@ export class BotOnboardingManager {
     const appSecret = typeof pending.larkAppSecret === 'string' ? pending.larkAppSecret : '';
     const brand: Brand = job.brand ?? 'feishu';
 
-    const unusable = await detectUnusableOwnerEntries(appId, appSecret, brand, entries);
+    try {
+      assertBotsJsonValidOrAbsent(this.opts.botsJsonPath);
+    } catch (err) {
+      return {
+        ok: false,
+        error: 'invalid_bots_json',
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
+
+    const unusable = await this.detectUnusableOwners(appId, appSecret, brand, entries);
+    if (this.isCancelled(id)) return { ok: false, error: 'onboarding_cancelled', message: '该添加任务已取消。' };
     if (unusable.length > 0) {
       return {
         ok: false,
@@ -1922,11 +2642,22 @@ export class BotOnboardingManager {
     }
 
     // 校验通过才落盘：此刻 bot 第一次进入 bots.json, 且带着非空 allowedUsers。
-    const addedBotIndex = await this.persistBot({ ...pending, allowedUsers: entries });
+    let addedBotIndex: number;
+    try {
+      addedBotIndex = await this.persistBot(id, { ...pending, allowedUsers: entries });
+    } catch (err) {
+      if (err instanceof OnboardingCancelledError) {
+        return { ok: false, error: 'onboarding_cancelled', message: '该添加任务已取消。' };
+      }
+      if (err instanceof InvalidBotsJsonError) {
+        return { ok: false, error: 'invalid_bots_json', message: err.message };
+      }
+      throw err;
+    }
     this.pendingBots.delete(id);
     if (pending.activationPending === true) {
       this.patch(id, { activationPending: true });
-    } else {
+    } else if (!this.isCancelled(id)) {
       await this.runLiveStart(id, appId);
     }
     this.patch(id, { status: 'completed', addedBotIndex });
@@ -1947,10 +2678,17 @@ export class BotOnboardingManager {
     meta: {
       cliId: string;
       workingDir: string;
-      registrationMode: 'web' | 'compat';
+      registrationMode: 'sdk' | 'web' | 'compat';
+      registration?: { credentials: Extract<RegisterAppResult, { ok: true }>; addons: NonNullable<RegisterAppOptions['addons']> };
       requireVerifiedEvents: boolean;
+      excludeScopes?: ApprovalDeferredScopeBuckets;
+      autoAvoidApproval?: boolean;
+      signal?: AbortSignal;
     },
   ): Promise<OpenPlatformAutomationResult> {
+    if (this.isCancelled(id)) {
+      return { ok: false, reason: 'aborted', message: '用户已取消操作' };
+    }
     this.patch(id, {
       status: 'configuring_permissions',
       appId,
@@ -1960,22 +2698,40 @@ export class BotOnboardingManager {
 
     const callbacks = {
       onQrCode: (info: { qrText: string; qrPayload: string }) => {
+        if (this.isCancelled(id)) return;
         this.patch(id, {
           status: 'waiting_for_platform_scan',
           platformQrDataUrl: this.renderQrDataUrl(info.qrPayload),
         });
       },
       onQrScanConfirmed: (info: { confirmedAt: number }) => {
+        if (this.isCancelled(id)) return;
         this.confirmPlatformQrScan(id, info.confirmedAt);
       },
       onStatus: (msg: string) => {
+        if (this.isCancelled(id)) return;
         // onStatus follows onQrCode while polling; keep the QR visible.
         this.patch(id, { permissionStatusMsg: msg });
       },
     };
 
     try {
-      if (meta.registrationMode === 'compat') {
+      if (meta.registration && !meta.requireVerifiedEvents) {
+        const sessionFilePath = join(dirname(this.opts.botsJsonPath), 'onboarding-sessions', `${id}.json`);
+        try {
+          return await this.completeRegisteredApp(meta.registration.credentials, meta.registration.addons, this.automateOpenPlatform, {
+            ...callbacks,
+            sessionFilePath,
+            disableBytedcliFallback: true,
+            ...(meta.excludeScopes ? { excludeScopes: meta.excludeScopes } : {}),
+            ...(meta.autoAvoidApproval !== undefined ? { autoAvoidApproval: meta.autoAvoidApproval } : {}),
+            ...(meta.signal ? { signal: meta.signal } : {}),
+          });
+        } finally {
+          rmSync(sessionFilePath, { force: true });
+        }
+      }
+      if (meta.registrationMode !== 'web') {
         const sessionFilePath = join(
           dirname(this.opts.botsJsonPath),
           'onboarding-sessions',
@@ -1988,23 +2744,26 @@ export class BotOnboardingManager {
           callbacks,
           sessionFilePath,
           meta.requireVerifiedEvents,
-          // compat 路径同样是「刚注册出来的新应用」（registerWithSdk），白名单必然为空。
           true,
+          meta.registrationMode === 'sdk' ? false : undefined,
+          meta.autoAvoidApproval,
+          meta.signal,
         );
       }
       const first = await this.automateOpenPlatform({
         appId,
         brand,
-        // The Feishu primary path must never surprise the user with a second
-        // QR. It reuses the session created moments earlier or falls back to
-        // manual recovery. Only explicit compatibility mode may scan again.
-        disableQrLogin: meta.registrationMode === 'web',
-        disableBytedcliFallback: meta.registrationMode === 'web',
+        // 网页创建已取得会话，补配直接复用。
+        disableQrLogin: true,
+        disableBytedcliFallback: true,
         requireVerifiedEvents: meta.requireVerifiedEvents,
         // 这条链路只在 run() 的建应用流程里被调到（应用几分钟前刚由本任务创建），
         // 所以允许 redirect 白名单在读失败时覆盖写；存量 bot 的权限恢复走
         // runPermissionRecovery，那边不传。
         appJustCreated: true,
+        ...(meta.excludeScopes ? { excludeScopes: meta.excludeScopes } : {}),
+        ...(meta.autoAvoidApproval !== undefined ? { autoAvoidApproval: meta.autoAvoidApproval } : {}),
+        ...(meta.signal ? { signal: meta.signal } : {}),
         ...callbacks,
       });
       return first;
@@ -2038,18 +2797,29 @@ export class BotOnboardingManager {
     }
     this.patch(id, { status: 'configuring_permissions' });
     const sessionFilePath = join(dirname(this.opts.botsJsonPath), 'onboarding-sessions', `${id}.json`);
-    const auto = await this.runOwnerPermissionAutomation(id, appId, brand, {
-      onQrCode: (info: { qrText: string; qrPayload: string }) => {
-        this.patch(id, {
-          status: 'waiting_for_platform_scan',
-          platformQrDataUrl: this.renderQrDataUrl(info.qrPayload),
-        });
-      },
-      onQrScanConfirmed: (info: { confirmedAt: number }) => {
-        this.confirmPlatformQrScan(id, info.confirmedAt);
-      },
-      onStatus: (msg: string) => this.patch(id, { permissionStatusMsg: msg }),
-    }, sessionFilePath, requireCriticalScopesBeforeActivation);
+    const configuredBots = readBotsJsonOrEmpty(this.opts.botsJsonPath);
+    const targetBot = configuredBots[addedBotIndex]?.larkAppId === appId
+      ? configuredBots[addedBotIndex]
+      : configuredBots.find(b => b?.larkAppId === appId);
+    const targetAutoAvoidApproval = targetBot?.autoAvoidApproval !== false;
+    const auto = await withOpenPlatformAppLock(appId, async () => {
+      const result = await this.runOwnerPermissionAutomation(id, appId, brand, {
+        onQrCode: (info: { qrText: string; qrPayload: string }) => {
+          this.patch(id, {
+            status: 'waiting_for_platform_scan',
+            platformQrDataUrl: this.renderQrDataUrl(info.qrPayload),
+          });
+        },
+        onQrScanConfirmed: (info: { confirmedAt: number }) => {
+          this.confirmPlatformQrScan(id, info.confirmedAt);
+        },
+        onStatus: (msg: string) => this.patch(id, { permissionStatusMsg: msg }),
+      }, sessionFilePath, requireCriticalScopesBeforeActivation, false, undefined, targetAutoAvoidApproval);
+      if (result.ok || result.approvalDeferredScopes?.length) {
+        await this.syncBotApprovalDeferredScopes(appId, addedBotIndex, result);
+      }
+      return result;
+    });
     if (!auto.ok) {
       this.finalizePermissions(id, appId, brand, addedBotIndex, auto, 'failed', 'permission_recovery_failed');
       return;
@@ -2095,6 +2865,45 @@ export class BotOnboardingManager {
     await this.activateRecoveredBot(id, appId, addedBotIndex);
   }
 
+  private async syncBotApprovalDeferredScopes(
+    appId: string,
+    addedBotIndex: number,
+    auto: OpenPlatformAutomationResult,
+  ): Promise<void> {
+    // 快路径：新旧都没有任何 approvalDeferredScopes 时不触发额外的持久化写事务。
+    const preRead = readBotsJsonOrEmpty(this.opts.botsJsonPath);
+    const preEntry = preRead[addedBotIndex]?.larkAppId === appId
+      ? preRead[addedBotIndex]
+      : preRead.find(b => b?.larkAppId === appId);
+    if (!auto.approvalDeferredScopes?.length && !preEntry?.approvalDeferredScopes) {
+      return;
+    }
+    await this.runBotsMutation(() => {
+      const bots = readBotsJsonOrEmpty(this.opts.botsJsonPath);
+      const current = bots[addedBotIndex]?.larkAppId === appId
+        ? bots[addedBotIndex]
+        : bots.find(b => b?.larkAppId === appId);
+      if (!current || typeof current !== 'object') return;
+      const idx = bots.indexOf(current);
+      const existing = current.approvalDeferredScopes as ApprovalDeferredScopeBuckets | undefined;
+      const decision = resolveNextPersistedApprovalDeferredScopes(
+        existing,
+        auto,
+        auto.approvalDeferredScopes ?? [],
+      );
+      if (decision.action === 'keep') return;
+      const next = [...bots];
+      const updated = { ...current };
+      if (decision.action === 'set') updated.approvalDeferredScopes = decision.buckets;
+      else delete updated.approvalDeferredScopes;
+      if (JSON.stringify(current.approvalDeferredScopes ?? null) === JSON.stringify(updated.approvalDeferredScopes ?? null)) {
+        return;
+      }
+      next[idx] = updated;
+      writeBotsJsonAtomic(this.opts.botsJsonPath, next, bots);
+    });
+  }
+
   private async runOwnerPermissionAutomation(
     id: string,
     appId: string,
@@ -2103,6 +2912,9 @@ export class BotOnboardingManager {
     sessionFilePath: string,
     requireVerifiedEvents: boolean,
     appJustCreated = false,
+    allowBlindRedirectWrite?: false,
+    autoAvoidApproval?: boolean,
+    signal?: AbortSignal,
   ): Promise<OpenPlatformAutomationResult> {
     try {
       return await this.automateOpenPlatform({
@@ -2114,6 +2926,9 @@ export class BotOnboardingManager {
         disableBytedcliFallback: true,
         requireVerifiedEvents,
         appJustCreated,
+        ...(allowBlindRedirectWrite === false ? { allowBlindRedirectWrite } : {}),
+        ...(autoAvoidApproval !== undefined ? { autoAvoidApproval } : {}),
+        ...(signal ? { signal } : {}),
         ...callbacks,
       });
     } finally {
@@ -2134,18 +2949,38 @@ export class BotOnboardingManager {
     status: 'completed' | 'needs_owner' | 'failed',
     error?: string,
   ): void {
+    if (this.cancelledJobs.has(id)) return;
     const permission: BotOnboardingPermission = auto.ok
       ? {
           ok: true,
           scopeCount: auto.scopeCount,
           skippedScopeCount: auto.skippedScopeCount,
           versionId: auto.versionId,
+          versionWarning: auto.versionWarning,
           scopeWarning: auto.scopeWarning,
+          eventWarning: auto.eventWarning,
           eventMode: auto.eventMode,
           verifiedEventCount: auto.verifiedEventCount,
           // 白名单状态与 ok 分开透传：ok:true 也可能没写成 redirect（见类型注释）。
           redirectConfigured: auto.redirectConfigured,
           redirectWarning: auto.redirectWarning,
+          ...(auto.versionPendingReview
+            ? {
+                versionPendingReview: true,
+                pendingReviewAppVersion: auto.pendingReviewAppVersion,
+                approvalHumanApprovers: auto.approvalHumanApprovers,
+              }
+            : {}),
+          ...(auto.approvalDeferredScopes?.length
+            ? { approvalDeferredScopes: auto.approvalDeferredScopes }
+            : {}),
+          ...(auto.approvalDeferredScopes?.length || auto.approvalDisabledRefreshToken
+            ? { approvalConsoleUrl: buildApprovalConsoleUrl(appId, brand) }
+            : {}),
+          ...(auto.approvalDisabledRefreshToken ? { approvalDisabledRefreshToken: true } : {}),
+          ...(auto.approvalCompatibility?.initialHumanApprovers.length
+            ? { approvalInitialApprovers: auto.approvalCompatibility.initialHumanApprovers }
+            : {}),
         }
       : {
           ok: false,
@@ -2156,11 +2991,35 @@ export class BotOnboardingManager {
           versionId: auto.versionId,
           redirectConfigured: auto.redirectConfigured,
           redirectWarning: auto.redirectWarning,
+          ...(auto.approvalDeferredScopes?.length
+            ? { approvalDeferredScopes: auto.approvalDeferredScopes }
+            : {}),
+          ...(auto.approvalDeferredScopes?.length || auto.approvalDisabledRefreshToken
+            ? { approvalConsoleUrl: buildApprovalConsoleUrl(appId, brand) }
+            : {}),
+          ...(auto.approvalDisabledRefreshToken ? { approvalDisabledRefreshToken: true } : {}),
+          ...(auto.approvalCompatibility?.initialHumanApprovers.length
+            ? { approvalInitialApprovers: auto.approvalCompatibility.initialHumanApprovers }
+            : {}),
         };
+    // 「卡在企业审核」要落日志：Dashboard 弹窗一关就看不到了，排查时日志是唯一记录。
+    if (auto.ok && auto.versionPendingReview) {
+      logger.info(
+        `[bot-onboarding] ${appId}: 版本 ${auto.pendingReviewAppVersion ?? auto.versionId ?? 'n/a'} 已提交，`
+        + '等待企业管理员审核（审核通过前新权限不生效，进度可在飞书「审批」里查看）',
+      );
+    } else if (!auto.ok && auto.reason === 'app_under_review') {
+      logger.info(
+        `[bot-onboarding] ${appId}: 应用有版本正在等待企业管理员审核，开放平台审核期间锁定配置，`
+        + '自动配置暂停（审核通过后再补齐剩余配置）',
+      );
+    }
     this.patch(id, {
       status,
       ...(addedBotIndex !== undefined ? { addedBotIndex } : {}),
       platformQrDataUrl: undefined,
+      qrUrl: undefined,
+      qrDataUrl: undefined,
       permission,
       ...(error ? { error } : {}),
       ...(auto.ok ? {} : { remainingSteps: buildRemainingSteps(appId, brand) }),

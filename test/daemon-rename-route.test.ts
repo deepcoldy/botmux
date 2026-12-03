@@ -49,6 +49,7 @@ const mocks = vi.hoisted(() => {
     sendEphemeralCard: vi.fn(async () => 'om_ephemeral'),
     addReaction: vi.fn(async () => 'reaction_received'),
     getChatMode: vi.fn(async () => 'group' as 'group' | 'topic' | 'p2p'),
+    getChatName: vi.fn(async () => null as string | null),
     getChatNameAndMode: vi.fn(async () => ({ name: null, mode: 'group' as const })),
     daemonRequest: vi.fn(async () => ({ status: 200, raw: '', body: { sessions: [] } })),
     resolveSender: vi.fn(async (_appId: string, openId: string | undefined, senderType: string | undefined) => (
@@ -103,6 +104,7 @@ const mocks = vi.hoisted(() => {
       deps.ds.worktreeCreating = true;
     }),
     persistStreamCardState: vi.fn((impl: (...args: any[]) => any, ...args: any[]) => impl(...args)),
+    consumeQuota: vi.fn(async () => ({ tracked: true, allow: true, exhausted: false, used: 1, limit: 100 })),
   };
 });
 
@@ -133,6 +135,7 @@ vi.mock('../src/im/lark/client.js', async () => {
     addReaction: mocks.addReaction,
     getChatMode: mocks.getChatMode,
     getChatModeStrict: mocks.getChatMode,
+    getChatName: mocks.getChatName,
     getChatNameAndMode: mocks.getChatNameAndMode,
   };
 });
@@ -216,7 +219,13 @@ vi.mock('../src/im/lark/identity-cache.js', async () => {
   return { ...actual, resolveSender: (...args: any[]) => mocks.resolveSender(...args) };
 });
 
-import { registerBot } from '../src/bot-registry.js';
+vi.mock('../src/services/grant-store.js', async () => {
+  const actual = await vi.importActual<any>('../src/services/grant-store.js');
+  return { ...actual, consumeQuota: mocks.consumeQuota };
+});
+
+import { __testOnly_resetBotRegistry, loadBotConfigs, registerBot } from '../src/bot-registry.js';
+import { localeForBot, t } from '../src/i18n/index.js';
 import { sessionAnchorId, sessionKey } from '../src/core/types.js';
 import { __testOnly_setCascadeTiming } from '../src/core/cli-idle-wait.js';
 import { recordBotUnionId } from '../src/services/bot-union-ids-store.js';
@@ -240,6 +249,7 @@ import {
   reserveQueuedActivationTailAdmission,
 } from '../src/core/worker-pool.js';
 import { __testOnly_resetSessionTurnQueues, runSessionTurn } from '../src/core/session-turn-queue.js';
+import { readSessionTurns, recordSessionTurnInput, stageSessionTurnInbound } from '../src/services/session-turns.js';
 import type { DaemonSession } from '../src/core/types.js';
 import { getDocSubscription, putDocSubscription, removeDocSubscription } from '../src/services/doc-subs-store.js';
 import { config } from '../src/config.js';
@@ -254,6 +264,7 @@ import { __testOnly_setScheduleAuthorityStore } from '../src/daemon.js';
 import type { PendingAsk } from '../src/core/ask-types.js';
 import { canOperate, evaluateAskAnswerTalk } from '../src/im/lark/event-dispatcher.js';
 import type { ScheduleAuthorityStore } from '../src/services/schedule-authority-store.js';
+import { CODEX_ASYNC_RESTORE_ASK_ORIGIN } from '../src/services/codex-async-user-input.js';
 
 import { sessionIdentityPath } from '../src/core/cli-identity.js';
 import { _resetForTest as resetAsks, registerAsk } from '../src/core/ask-broker.js';
@@ -321,6 +332,30 @@ describe('document Ask production routing', () => {
       } finally { await server.close(); }
     },
   );
+
+  it('refuses to surface an ask card from a silent listener session into the source group', async () => {
+    registerBot({ larkAppId: APP, larkAppSecret: 's', cliId: 'codex', allowedUsers: [OWNER] });
+    const ds = seedThreadSession('ml:om_silent_source', 'silent listener task');
+    ds.session.messageListenerRun = { sourceMessageId: 'om_silent_source', replyMode: 'none' as const };
+    let card: PendingAsk | undefined;
+    setCardDispatcher({ async send(ask) { card = ask; return { messageId: 'om_should_not_send' }; } });
+    const secret = 'silent-ask-test-secret';
+    setIpcAuthSecret(secret);
+    const server = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+    try {
+      const path = '/api/asks';
+      const response = await fetch(`http://127.0.0.1:${server.port}${path}`, {
+        method: 'POST', headers: daemonIpcAuthHeaders({ secret, port: server.port, method: 'POST', path,
+          headers: { 'content-type': 'application/json' } }),
+        body: JSON.stringify({ sessionId: ds.session.sessionId, larkAppId: APP, chatId: CHAT,
+          rootMessageId: 'ml:om_silent_source', questions, timeoutMs: 60_000,
+          originKind: 'native-user-input', originTurnId: 'turn-silent' }),
+      });
+      expect(response.status).toBe(403);
+      expect(await response.json()).toMatchObject({ ok: false, error: 'silent_message_listener' });
+      expect(card).toBeUndefined();
+    } finally { await server.close(); }
+  });
 
   it.each(['button', 'dm-text'] as const)('keeps async document questions private and preserves their reply route after completion: %s', async answerMode => {
     const ds = seedDocument();
@@ -599,6 +634,27 @@ function seedLiveChatSession(send = vi.fn()): DaemonSession {
   return ds;
 }
 
+/** `/th` `/tw` 的「当前目录」：群里已有一个 chat 会话钉在返回的目录上。 */
+function registerBotWithCurrentDir(options: { gitRepo?: boolean; bot?: Record<string, unknown> } = {}): string {
+  const currentDir = makeRepoFixtureDir();
+  if (options.gitRepo) execFileSync('git', ['init', '-q'], { cwd: currentDir });
+  const bot = registerBot({
+    larkAppId: APP,
+    larkAppSecret: 's',
+    cliId: 'codex',
+    allowedUsers: [OWNER],
+    workingDirs: ['/tmp'],
+    disableStreamingCard: true,
+    ...options.bot,
+  });
+  bot.resolvedAllowedUsers = [OWNER];
+  const existing = seedLiveChatSession();
+  existing.workingDir = currentDir;
+  existing.session.workingDir = currentDir;
+  mocks.sessions.set(existing.session.sessionId, existing.session);
+  return currentDir;
+}
+
 function seedPendingRawSession(anchor: string): DaemonSession {
   const ds = seedThreadSession(anchor, 'pending raw');
   ds.pendingRepo = true;
@@ -659,6 +715,11 @@ function repliedText(): string {
     .join('\n');
 }
 
+/** Whether a reply carried this i18n entry (compared against the dictionary, not pinned copy). */
+function repliedKey(key: string, params?: Record<string, string>): boolean {
+  return repliedText().includes(t(key, params, localeForBot(APP)));
+}
+
 function crossRefPath(): string {
   return join(mocks.dataDir, `bot-openids-${APP}.json`);
 }
@@ -713,6 +774,79 @@ function resetRouteTestState(): void {
   });
   bot.resolvedAllowedUsers = [OWNER];
 }
+
+describe('shared topic opening recovery routing', () => {
+  beforeEach(resetRouteTestState);
+
+  function retainedOpening(root: string, bound = false): DaemonSession {
+    const ds = seedThreadSession(root, 'shared opening');
+    ds.session.cliId = 'codex';
+    if (bound) {
+      ds.session.cliSessionId = 'native-bound-thread';
+      ds.session.existingAppServerEndpoint = 'unix:///tmp/shared-test.sock';
+      ds.session.sharedThreadOpening = {
+        endpoint: 'unix:///tmp/shared-test.sock', cwd: '/tmp', title: 'shared opening',
+        phase: 'created', threadId: 'native-bound-thread',
+      };
+    }
+    ds.session.queuedActivationPending = true;
+    ds.session.queuedActivationToken = 'retained-opening-token';
+    ds.session.queuedActivationTurnId = 'om_retained_opening';
+    ds.session.queuedActivationInput = { content: 'FIRST' };
+    return ds;
+  }
+
+  it('buffers a successor without reforking while the opening still owns the runtime gate', async () => {
+    const root = 'om_shared_opening_wait';
+    const ds = retainedOpening(root);
+    ds.initialStartPending = true;
+    ds.initialStartClaimToken = 'opening-runtime-claim';
+
+    await handleThreadReply(makeEventData('om_shared_wait_successor', 'SECOND', root),
+      makeCtx(root, 'om_shared_wait_successor'));
+
+    expect(ds.session.queuedActivationTail).toEqual([
+      expect.objectContaining({ turnId: 'om_shared_wait_successor' }),
+    ]);
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+    expect(ds.initialStartPending).toBe(true);
+  });
+
+  it('retries the retained opening before its successor after a failed attempt releases the runtime gate', async () => {
+    const root = 'om_shared_opening_retry';
+    const ds = retainedOpening(root);
+    ds.initialStartPending = false;
+
+    await handleThreadReply(makeEventData('om_shared_retry_successor', 'SECOND', root),
+      makeCtx(root, 'om_shared_retry_successor'));
+
+    expect(ds.session.queuedActivationTail).toEqual([
+      expect.objectContaining({ turnId: 'om_shared_retry_successor' }),
+    ]);
+    expect(mocks.forkWorker).toHaveBeenCalledOnce();
+    expect(mocks.forkWorker.mock.calls[0]![1]).toEqual({ content: 'FIRST' });
+    expect(mocks.forkWorker.mock.calls[0]![2]).toMatchObject({ turnId: 'om_retained_opening' });
+  });
+
+  it('replays the bound shared head from the next IM after admission releases the runtime gate', async () => {
+    const root = 'om_shared_bound_retry';
+    const ds = retainedOpening(root, true);
+    ds.initialStartPending = false;
+
+    await handleThreadReply(makeEventData('om_shared_bound_successor', 'SECOND', root),
+      makeCtx(root, 'om_shared_bound_successor'));
+
+    expect(ds.session.queuedActivationTail).toEqual([
+      expect.objectContaining({ turnId: 'om_shared_bound_successor' }),
+    ]);
+    expect(mocks.forkWorker).toHaveBeenCalledOnce();
+    expect(mocks.forkWorker.mock.calls[0]![0]).toBe(ds);
+    expect(mocks.forkWorker.mock.calls[0]![1]).toEqual({ content: 'FIRST' });
+    expect(mocks.forkWorker.mock.calls[0]![2]).toMatchObject({
+      turnId: 'om_retained_opening',
+    });
+  });
+});
 
 describe('/rename production routing — must not pre-create a session (review P1)', () => {
   beforeEach(() => {
@@ -774,6 +908,43 @@ describe('/rename production routing — must not pre-create a session (review P
     rmSync(crossRefPath(), { force: true });
   });
 
+  it('does not download a new assistant owner attachment into the retiring owner bucket', async () => {
+    const ownerA = `ou_${'a'.repeat(32)}`;
+    const ownerB = `ou_${'b'.repeat(32)}`;
+    const { setAssistantOwner } = await import('../src/services/assistant-owner-store.js');
+    const { notifyAssistantOwnerChanged } = await import('../src/core/assistant-mode.js');
+    const bot = registerBot({
+      larkAppId: APP, larkAppSecret: 's', cliId: 'claude-code', allowedUsers: [ownerA, ownerB],
+      assistantMode: true, sandbox: 'oncall', workingDirs: ['/tmp'], disableStreamingCard: true,
+    });
+    bot.resolvedAllowedUsers = [ownerA, ownerB];
+    const send = vi.fn();
+    const ds = seedLiveChatSession(send);
+    ds.hasHistory = true;
+    ds.session.cliSessionId = 'cli-owner-a';
+    ds.session.chatType = 'group';
+    ds.session.assistantOwnerOpenId = ownerA;
+    ds.session.sandbox = 'oncall';
+    ds.session.sandboxWithholdBotSecret = true;
+    mocks.sessions.set(ds.session.sessionId, ds.session);
+    setAssistantOwner(mocks.dataDir, APP, CHAT, ownerA, 'claimed');
+    // Model a remote close that has started but cannot settle: the stale active
+    // row must remain unable to persist new-owner data in the meantime.
+    mocks.closeWorkerPoolSession.mockImplementation(() => new Promise(() => {}));
+    setAssistantOwner(mocks.dataDir, APP, CHAT, ownerB, 'admin');
+    notifyAssistantOwnerChanged(APP, CHAT, ownerB);
+    const data = makeEventData('om_owner_b_secret', 'secret attachment');
+    data.sender.sender_id.open_id = ownerB;
+    data.message.message_type = 'file';
+    data.message.content = JSON.stringify({ file_key: 'file_owner_b_secret', file_name: 'secret.txt' });
+    await handleThreadReply(data, { ...makeCtx(CHAT, 'om_owner_b_secret'), scope: 'chat', anchor: CHAT });
+    const bucketOwners = mocks.downloadResources.mock.calls
+      .filter(call => call[1] === 'om_owner_b_secret')
+      .map(call => call[4]);
+    expect(bucketOwners).toEqual([]);
+    expect(send.mock.calls.some(call => call[0]?.type === 'message')).toBe(false);
+  });
+
   describe('async Ask production HTTP route and inbound answer wiring', () => {
     async function setup(scope: 'chat' | 'thread' = 'thread') {
       const root = scope === 'thread' ? 'om_async_review_root' : CHAT;
@@ -792,11 +963,14 @@ describe('/rename production routing — must not pre-create a session (review P
       setCardDispatcher({ send: async ask => { cards.push(ask); return { messageId: `om_async_card_${cards.length}` }; } });
       setIpcAuthSecret('async-review-fixture-secret');
       const server = await startIpcServer({ host: '127.0.0.1', port: 0, authRequired: true });
-      function post(itemId: string, originTurnId = 'om_async_origin', text = false, timeoutMs = 60_000) {
+      function post(itemId: string, originTurnId = 'om_async_origin', text = false, timeoutMs = 60_000,
+        origin: 'async' | 'standalone' = 'async') {
         return fetchDaemonIpc(server.port, '/api/asks', { method: 'POST',
           body: JSON.stringify({ sessionId: ds.session.sessionId, chatId: CHAT, larkAppId: APP,
-            rootMessageId: scope === 'thread' ? root : null, originKind: 'native-user-input-async',
-            requestId: itemId, asyncUserInput: { threadId: 'native-review-thread', itemId },
+            rootMessageId: scope === 'thread' ? root : null,
+            originKind: origin === 'standalone' ? 'native-user-input-standalone' : 'native-user-input-async',
+            requestId: itemId,
+            ...(origin === 'standalone' ? {} : { asyncUserInput: { threadId: 'native-review-thread', itemId } }),
             originTurnId, timeoutMs,
             questions: [{ prompt: 'Choose?', multiSelect: false, options: text ? [] : [{ key: 'o0', label: 'Only option' }],
               ...(text ? { inputMode: 'text' } : {}) }],
@@ -995,6 +1169,50 @@ describe('/rename production routing — must not pre-create a session (review P
       } finally { await h.close(); }
     });
 
+    it('disambiguates standalone native cards from other pending asks before consuming text', async () => {
+      const h = await setup('thread');
+      let standaloneResponse: ReturnType<typeof h.post> | undefined;
+      try {
+        beginReplyTargetTurn(h.ds, h.root, 'om_async_origin', NOW, { senderOpenId: OWNER });
+        standaloneResponse = h.post('standalone_one', 'om_async_origin', true, 60_000, 'standalone');
+        await vi.waitFor(() => expect(h.cards).toHaveLength(1));
+        void registerAsk({ sessionId: h.ds.session.sessionId, larkAppId: APP, chatId: CHAT,
+          rootMessageId: h.root, originKind: 'hook', requestId: 'hook_two', timeoutMs: 60_000,
+          questions: [{ prompt: 'Hook choice?', multiSelect: false, options: [{ key: 'yes', label: 'Yes' }, { key: 'no', label: 'No' }] }] });
+        await vi.waitFor(() => expect(h.cards).toHaveLength(2));
+        const ordinary = makeEventData('om_standalone_unquoted', 'ordinary input', h.root);
+        ordinary.message.thread_id = 'omt_standalone_ask';
+        await handleThreadReply(ordinary, makeCtx(h.root, 'om_standalone_unquoted'));
+        expect(listPendingAsksByAnchor({ larkAppId: APP, chatId: CHAT, anchor: h.root })).toHaveLength(2);
+        expect(repliedText()).toContain('多张待答卡片');
+
+        const quoted = makeEventData('om_standalone_quoted', 'answer standalone', h.root);
+        quoted.message.thread_id = 'omt_standalone_ask';
+        quoted.message.parent_id = h.cards[0]!.cardMessageId ?? 'om_async_card_1';
+        await handleThreadReply(quoted, makeCtx(h.root, 'om_standalone_quoted'));
+        expect((await standaloneResponse).status).toBe(200);
+        expect(listPendingAsksByAnchor({ larkAppId: APP, chatId: CHAT, anchor: h.root })).toHaveLength(1);
+      } finally { await h.close(); }
+    });
+
+    it('disambiguates restored native text cards from other pending asks', async () => {
+      const h = await setup('thread');
+      try {
+        void registerAsk({ sessionId: h.ds.session.sessionId, larkAppId: APP, chatId: CHAT,
+          rootMessageId: h.root, originKind: CODEX_ASYNC_RESTORE_ASK_ORIGIN, requestId: 'restore_one', timeoutMs: 60_000,
+          questions: [{ prompt: 'Restored text?', inputMode: 'text', multiSelect: false, options: [] }] });
+        void registerAsk({ sessionId: h.ds.session.sessionId, larkAppId: APP, chatId: CHAT,
+          rootMessageId: h.root, originKind: 'hook', requestId: 'hook_two', timeoutMs: 60_000,
+          questions: [{ prompt: 'Hook choice?', multiSelect: false, options: [{ key: 'yes', label: 'Yes' }, { key: 'no', label: 'No' }] }] });
+        await vi.waitFor(() => expect(h.cards).toHaveLength(2));
+        const ordinary = makeEventData('om_restore_unquoted', 'ordinary input', h.root);
+        ordinary.message.thread_id = 'omt_restore_ask';
+        await handleThreadReply(ordinary, makeCtx(h.root, 'om_restore_unquoted'));
+        expect(listPendingAsksByAnchor({ larkAppId: APP, chatId: CHAT, anchor: h.root })).toHaveLength(2);
+        expect(repliedText()).toContain('多张待答卡片');
+      } finally { await h.close(); }
+    });
+
     it.each(['thread', 'chat'] as const)('disambiguates concurrent text cards by exact parent message in %s scope', async scope => {
       const h = await setup(scope);
       try {
@@ -1007,12 +1225,14 @@ describe('/rename production routing — must not pre-create a session (review P
         for (const parent of [undefined, 'om_unrelated']) {
           const id = parent ? 'om_bad_quote' : 'om_unquoted';
           const data = makeEventData(id, 'ordinary input', scope === 'thread' ? h.root : undefined);
+          if (scope === 'thread') data.message.thread_id = 'omt_async_ask';
           if (parent) data.message.parent_id = parent;
           await handleThreadReply(data, ctx(id));
           expect(listPendingAsksByAnchor({ larkAppId: APP, chatId: CHAT, anchor: h.root })).toHaveLength(2);
         }
         expect(repliedText()).toContain('多张待答卡片');
         const quoted = makeEventData('om_quote_card', 'my voice', scope === 'thread' ? h.root : undefined);
+        if (scope === 'thread') quoted.message.thread_id = 'omt_async_ask';
         quoted.message.parent_id = h.cards[0].cardMessageId ?? 'om_async_card_1';
         await handleThreadReply(quoted, ctx('om_quote_card'));
         expect((await one).status).toBe(200);
@@ -1275,6 +1495,52 @@ describe('/rename production routing — must not pre-create a session (review P
     expect(activeSessions.size).toBe(1);
     expect(activeSessions.get(sessionKey('om_root_2', APP))).toBe(ds);
     expect(repliedText()).toContain('会话标题已更新');
+  });
+
+  it.each([
+    { entry: 'new-topic', sender: 'peer', expectedIsBot: true },
+    { entry: 'thread', sender: 'peer', expectedIsBot: true },
+    { entry: 'thread', sender: 'human', expectedIsBot: false },
+  ] as const)('bare /rename preserves the route-resolved sender identity ($entry, $sender)', async ({ entry, sender, expectedIsBot }) => {
+    const peerOpenId = 'ou_bare_rename_peer';
+    const senderOpenId = sender === 'peer' ? peerOpenId : OWNER;
+    mkdirSync(mocks.dataDir, { recursive: true });
+    writeFileSync(crossRefPath(), JSON.stringify({ PeerBot: peerOpenId }));
+    const bot = registerBot({
+      larkAppId: APP,
+      larkAppSecret: 's',
+      cliId: 'claude-code',
+      allowedUsers: [OWNER, peerOpenId],
+      bareRenamePassthrough: true,
+    });
+    bot.resolvedAllowedUsers = [OWNER, peerOpenId];
+    const anchor = `om_bare_rename_${entry}_${sender}`;
+    const messageId = `${anchor}_message`;
+    const ds = seedThreadSession(anchor, 'bare rename sender identity');
+    ds.session.cliId = 'claude-code';
+    const send = vi.fn();
+    ds.worker = { killed: false, connected: true, send } as any;
+    const data = makeEventData(messageId, '/rename', entry === 'thread' ? anchor : undefined);
+    // Lark did not stamp sender_type. Only the route's cross-ref can distinguish
+    // the registered peer bot from the genuine human control.
+    data.sender = { sender_id: { open_id: senderOpenId } };
+
+    if (entry === 'new-topic') await handleNewTopic(data, makeCtx(anchor, messageId));
+    else await handleThreadReply(data, makeCtx(anchor, messageId));
+
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'raw_input', content: '/rename', turnId: messageId,
+    }));
+    expect(ds.session.quoteTargetSenderOpenId).toBe(senderOpenId);
+    expect(ds.session.quoteTargetSenderIsBot).toBe(expectedIsBot);
+    expect(ds.session.replyTargets?.[messageId]?.participants).toEqual([
+      expect.objectContaining({ openId: senderOpenId, isBot: expectedIsBot }),
+    ]);
+    expect(ds.session.turnReplyContexts?.[messageId]).toMatchObject({
+      replyTargetSenderOpenId: senderOpenId,
+      replyTargetSenderIsBot: expectedIsBot,
+    });
+    expect(mocks.updateSession).toHaveBeenCalledWith(ds.session);
   });
 
   it('non-allowedUsers sender: `/rename` is denied by canOperate on BOTH routes, nothing created/renamed', async () => {
@@ -1569,6 +1835,59 @@ describe('/rename production routing — must not pre-create a session (review P
     expect(openingInput).toContain('处理这份背景');
     expect(mocks.replyMessage.mock.calls[0]?.[2]).toBe('↪️ 已转入新话题，正在处理…');
     expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+  });
+
+  it('offers recent workspaces from the same human and group when a real topic opens', async () => {
+    const bot = registerBot({ larkAppId: APP, larkAppSecret: 'test', cliId: 'codex',
+      allowedUsers: [OWNER], workingDirs: ['/tmp'], disableStreamingCard: true });
+    bot.resolvedAllowedUsers = [OWNER];
+    const order = ['other', 'first', 'second', 'foreign', 'third', 'fourth', 'other-bot', 'new', 'other-assistant'];
+    mocks.scanMultipleProjects.mockReturnValue(order.map(name => ({ name, path: '/tmp/' + name, type: 'repo', branch: 'main' })));
+    const actual = await vi.importActual<typeof import('../src/services/session-store.js')>('../src/services/session-store.js');
+    actual.init(APP);
+    const rows = [
+      ['first', CHAT, OWNER, 6], ['first', CHAT, OWNER, 2], ['second', CHAT, OWNER, 5],
+      ['third', CHAT, OWNER, 4], ['fourth', CHAT, OWNER, 3], ['gone', CHAT, OWNER, 7],
+      ['foreign', CHAT, 'ou_other', 9], ['other', 'oc_elsewhere', OWNER, 9],
+    ] as const;
+    for (const [name, chat, owner, day] of rows) {
+      const row = actual.createSession(chat, 'om_history_' + name + day, name, 'group', 'thread');
+      actual.updateSession({ ...row, larkAppId: APP, ownerOpenId: owner, workingDir: '/tmp/' + name,
+        lastCliInput: 'work', lastMessageAt: `2026-11-0${day}T12:00:00Z`, status: 'closed' });
+    }
+    for (const [name, attributes] of [
+      ['other-bot', { larkAppId: 'cli_another', lastCliInput: 'work' }],
+      ['new', {}],
+      ['other-assistant', { assistantOwnerOpenId: 'ou_other', lastCliInput: 'work' }],
+    ] as const) {
+      const row = actual.createSession(CHAT, 'om_history_' + name, name, 'group', 'thread');
+      actual.updateSession({ ...row, larkAppId: APP, ownerOpenId: OWNER, workingDir: '/tmp/' + name,
+        lastMessageAt: '2026-11-09T12:00:00Z', status: 'closed', ...attributes });
+    }
+    const root = 'om_recent_picker';
+    await handleNewTopic(makeEventData(root, '/t'), makeCtx(root, root));
+    const card = JSON.parse(String(mocks.replyMessage.mock.calls[0]?.[2]));
+    const switches = card.elements.flatMap((e: any) => e.actions ?? []).filter((e: any) => e.value?.key === 'repo_switch');
+    expect(switches).toHaveLength(2);
+    expect(switches[0].options.map((o: any) => o.value)).toEqual(['/tmp/first', '/tmp/second', '/tmp/third']);
+    expect(switches[0].value.root_id).toBe(root);
+    expect(switches[1].options.map((o: any) => o.value)).toEqual(order.map(n => '/tmp/' + n));
+  });
+
+  it('still sends the full workspace picker when recent history cannot be read', async () => {
+    const bot = registerBot({ larkAppId: APP, larkAppSecret: 'test', cliId: 'codex',
+      allowedUsers: [OWNER], workingDirs: ['/tmp'], disableStreamingCard: true });
+    bot.resolvedAllowedUsers = [OWNER];
+    mocks.scanMultipleProjects.mockReturnValue(['one', 'two'].map(name => ({ name, path: '/tmp/' + name, type: 'repo', branch: 'main' })));
+    const store = await import('../src/services/session-store.js');
+    const history = vi.spyOn(store, 'listSessions').mockImplementation(() => { throw new Error('SQLite unavailable'); });
+    try {
+      const root = 'om_recent_unavailable';
+      await handleNewTopic(makeEventData(root, '/t'), makeCtx(root, root));
+      const card = JSON.parse(String(mocks.replyMessage.mock.calls[0]?.[2]));
+      const switches = card.elements.flatMap((e: any) => e.actions ?? []).filter((e: any) => e.value?.key === 'repo_switch');
+      expect(switches.map((s: any) => s.options.map((o: any) => o.value))).toEqual([['/tmp/one', '/tmp/two']]);
+    } finally { history.mockRestore(); }
   });
 
   it('no pinned cwd + bare `/t` keeps the repo picker setup flow', async () => {
@@ -2129,6 +2448,218 @@ describe('/rename production routing — must not pre-create a session (review P
   });
 
 
+
+  it.each([
+    ['skill', '/th /teach explain the implementation', '/teach explain the implementation', false],
+    ['cold-start passthrough', '/th\n/goal fix login', '/goal fix login', true],
+  ])('`/th` followed by a %s keeps the current working directory and forwards the slash text', async (_kind, text, forwarded, raw) => {
+    const currentDir = makeRepoFixtureDir();
+    const bot = registerBot({
+      larkAppId: APP,
+      larkAppSecret: 's',
+      cliId: 'codex',
+      allowedUsers: [OWNER],
+      workingDirs: ['/tmp'],
+      disableStreamingCard: true,
+    });
+    bot.resolvedAllowedUsers = [OWNER];
+    const existing = seedLiveChatSession();
+    existing.workingDir = currentDir;
+    existing.session.workingDir = currentDir;
+    mocks.sessions.set(existing.session.sessionId, existing.session);
+
+    await handleNewTopic(
+      makeEventData('om_th_slash', text),
+      makeCtx('om_th_slash', 'om_th_slash'),
+    );
+
+    const ds = activeSessions.get(sessionKey('om_th_slash', APP));
+    expect(ds?.workingDir).toBe(currentDir);
+    expect(ds?.pendingRepo).toBe(false);
+    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    if (raw) {
+      expect(mocks.forkWorker.mock.calls[0]?.[0]?.pendingRawInput).toBe(forwarded);
+      expect(mocks.forkWorker.mock.calls[0]?.[1]).toBe('');
+    } else {
+      expect(JSON.stringify(mocks.forkWorker.mock.calls[0])).toContain(forwarded);
+    }
+  });
+
+
+
+  it('`/th` + a precreate daemon command pins the command session to the current working directory', async () => {
+    const currentDir = makeRepoFixtureDir();
+    const bot = registerBot({
+      larkAppId: APP,
+      larkAppSecret: 's',
+      cliId: 'codex',
+      allowedUsers: [OWNER],
+      workingDirs: ['/tmp'],
+      disableStreamingCard: true,
+    });
+    bot.resolvedAllowedUsers = [OWNER];
+    const existing = seedLiveChatSession();
+    existing.workingDir = currentDir;
+    existing.session.workingDir = currentDir;
+    mocks.sessions.set(existing.session.sessionId, existing.session);
+
+    await handleNewTopic(
+      makeEventData('om_th_status', '/th /status'),
+      makeCtx('om_th_status', 'om_th_status'),
+    );
+
+    const ds = activeSessions.get(sessionKey('om_th_status', APP));
+    expect(ds?.workingDir).toBe(currentDir);
+    expect(ds?.session.workingDir).toBe(currentDir);
+    expect(mocks.createSession).toHaveBeenCalledTimes(1);
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+  });
+
+  it('`/th /status` leaves no pending opening behind: the next real task in the topic forks the CLI', async () => {
+    // 命令会话若留着 initialStartPending，话题里之后的每条消息都会排进 activation tail，
+    // 永远等不到一个不会发生的开场——整个话题被静默挂起。
+    const currentDir = registerBotWithCurrentDir();
+    await handleNewTopic(
+      makeEventData('om_th_status_next', '/th /status'),
+      makeCtx('om_th_status_next', 'om_th_status_next'),
+    );
+    const ds = activeSessions.get(sessionKey('om_th_status_next', APP))!;
+    expect(ds.initialStartPending).toBeFalsy();
+    expect(ds.pendingCodexAppText).toBeUndefined();
+
+    await handleThreadReply(
+      makeEventData('om_th_status_next_task', '修一下登录', 'om_th_status_next'),
+      makeCtx('om_th_status_next', 'om_th_status_next_task'),
+    );
+
+    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    expect(mocks.forkWorker.mock.calls[0]?.[0]).toBe(ds);
+    expect(ds.workingDir).toBe(currentDir);
+    expect(JSON.stringify(mocks.forkWorker.mock.calls[0]?.[1])).toContain('修一下登录');
+  });
+
+  it('`/th /cd <dir>` switches the directory instead of hitting the unsettled-opening guard', async () => {
+    registerBotWithCurrentDir();
+    await handleNewTopic(makeEventData('om_th_cd', '/th /cd /tmp'), makeCtx('om_th_cd', 'om_th_cd'));
+
+    const ds = activeSessions.get(sessionKey('om_th_cd', APP));
+    expect(ds?.initialStartPending).toBeFalsy();
+    expect(ds?.workingDir).toBe('/tmp');
+  });
+
+  it('`/th /restart` publishes the restart card instead of hitting the unsettled-opening guard', async () => {
+    registerBotWithCurrentDir();
+    await handleNewTopic(makeEventData('om_th_restart', '/th /restart'), makeCtx('om_th_restart', 'om_th_restart'));
+
+    expect(activeSessions.get(sessionKey('om_th_restart', APP))?.initialStartPending).toBeFalsy();
+    expect(mocks.replyMessage.mock.calls.some(call => call[3] === 'interactive')).toBe(true);
+  });
+
+  it('`/th /status` charges no message quota, like plain `/status`; `/th <task>` still charges', async () => {
+    const GUEST = 'ou_th_quota_guest';
+    registerBotWithCurrentDir({ bot: { globalGrants: [GUEST], canTalkDaemonCommands: ['/status'] } });
+    const guestEvent = (messageId: string, text: string) => {
+      const data = makeEventData(messageId, text);
+      data.sender = { sender_id: { open_id: GUEST }, sender_type: 'user' };
+      return data;
+    };
+
+    await handleNewTopic(guestEvent('om_th_quota_status', '/th /status'), makeCtx('om_th_quota_status', 'om_th_quota_status'));
+    expect(activeSessions.get(sessionKey('om_th_quota_status', APP))).toBeDefined();
+    expect(mocks.consumeQuota).not.toHaveBeenCalled();
+
+    await handleNewTopic(guestEvent('om_th_quota_task', '/th 修登录'), makeCtx('om_th_quota_task', 'om_th_quota_task'));
+    expect(mocks.consumeQuota).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['/th /status', '/th /goal 修登录'])('`%s` runs the defaultOncall auto-bind before picking the current directory', async (text) => {
+    // 自动绑定会写 bots.json，必须有已加载的配置路径；用完重置，免得路径漏到后面的用例。
+    const oncallDir = makeRepoFixtureDir();
+    const entry = {
+      larkAppId: APP, larkAppSecret: 's', cliId: 'codex', allowedUsers: [OWNER], workingDirs: ['/tmp'],
+      disableStreamingCard: true, defaultOncall: { enabled: true, workingDir: oncallDir, since: 1 },
+    };
+    writeFileSync(botsConfigPath(), JSON.stringify([entry]));
+    try {
+      loadBotConfigs();
+      registerBot(entry).resolvedAllowedUsers = [OWNER];
+
+      await handleNewTopic(makeEventData('om_th_oncall', text), makeCtx('om_th_oncall', 'om_th_oncall'));
+
+      expect(activeSessions.get(sessionKey('om_th_oncall', APP))?.workingDir).toBe(oncallDir);
+    } finally {
+      __testOnly_resetBotRegistry();
+    }
+  });
+
+  it.each(['/th /status', '/th /goal 修登录', '/tw /goal 修登录'])('`%s` with no reusable directory only replies, without creating a session', async (text) => {
+    registerBot({ larkAppId: APP, larkAppSecret: 's', cliId: 'codex', allowedUsers: [OWNER], workingDirs: ['/tmp'], disableStreamingCard: true })
+      .resolvedAllowedUsers = [OWNER];
+
+    await handleNewTopic(makeEventData('om_th_nodir', text), makeCtx('om_th_nodir', 'om_th_nodir'));
+
+    expect(repliedKey('daemon.force_topic_current_dir_missing')).toBe(true);
+    expect(activeSessions.get(sessionKey('om_th_nodir', APP))).toBeUndefined();
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+    expect(mocks.runAutoWorktreeCommit).not.toHaveBeenCalled();
+  });
+
+  it.each(['/th /compact', '/tw /compact'])('`%s` replies like `/t /compact` (needs an existing session) instead of cold-starting', async (text) => {
+    registerBotWithCurrentDir({ gitRepo: true });
+    await handleNewTopic(makeEventData('om_th_compact', text), makeCtx('om_th_compact', 'om_th_compact'));
+
+    expect(repliedKey('daemon.cmd_requires_session', { cmd: '/compact' })).toBe(true);
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+    expect(mocks.runAutoWorktreeCommit).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['/tw /status', '/status'],
+    ['/tw /close', '/close'],
+    ['/tw /cd /tmp', '/cd'],
+    ['/topic worktree /status', '/status'],
+  ])('`%s` is rejected up front: no session and no worktree build', async (text, cmd) => {
+    // worktree 在后台异步建，命令执行时还没有落地目录：/status 报基目录、/cd 被 worktree
+    // 盖掉、/close 之后 worktree 照建。这里必须在建会话之前就拒绝。
+    registerBotWithCurrentDir({ gitRepo: true });
+    await handleNewTopic(makeEventData('om_tw_cmd', text), makeCtx('om_tw_cmd', 'om_tw_cmd'));
+
+    expect(repliedKey('daemon.force_topic_worktree_command_unsupported', { cmd })).toBe(true);
+    expect(activeSessions.get(sessionKey('om_tw_cmd', APP))).toBeUndefined();
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(mocks.runAutoWorktreeCommit).not.toHaveBeenCalled();
+  });
+
+  it('`/tw /goal …` cold-starts the raw command in the forced worktree without a trailing empty `<user_message>` turn', async () => {
+    const currentDir = registerBotWithCurrentDir({ gitRepo: true });
+    await handleNewTopic(makeEventData('om_tw_goal', '/tw /goal 修登录'), makeCtx('om_tw_goal', 'om_tw_goal'));
+
+    const ds = activeSessions.get(sessionKey('om_tw_goal', APP))!;
+    const setup = (ds.session as any).pendingRepoSetup;
+    expect(ds.pendingRepo).toBe(true);
+    expect(ds.pendingCodexAppText).toBeUndefined();
+    expect(setup).toMatchObject({ rawInput: '/goal 修登录', force: true, reuseExisting: true });
+    expect(setup.codexAppText).toBeUndefined();
+    expect(mocks.runAutoWorktreeCommit).toHaveBeenCalledWith(expect.objectContaining({
+      ds,
+      baseDir: currentDir,
+      force: true,
+      reuseExisting: true,
+      branch: expect.stringMatching(/^wt\/botmux-/),
+    }));
+
+    const { commitRepoSelection } = await import('../src/im/lark/card-handler.js');
+    await commitRepoSelection({
+      ds, rootId: 'om_tw_goal', larkAppId: APP, activeSessions, sessionReply: async () => 'om_x',
+    }, currentDir, 'wt', { suppressConfirmReply: true });
+
+    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    expect(mocks.forkWorker.mock.calls[0]?.[1]).toBe('');
+    expect(ds.pendingRawInput).toBe('/goal 修登录');
+    expect(ds.pendingFollowUpInput).toBeUndefined();
+  });
 
   it('`/tw <content>` creates a topic that starts from a worktree of the current chat working directory', async () => {
     const repoRoot = makeRepoFixtureDir();
@@ -2716,6 +3247,43 @@ describe('/rename production routing — must not pre-create a session (review P
     }));
   });
 
+  it('wakes a startup-circuited raw activation on new input without releasing its ACK gate', async () => {
+    const anchor = 'om_raw_circuit_recovery';
+    const raw = '/goal OPENING_RAW_N';
+    const token = 'raw-circuit-token';
+    const send = vi.fn();
+    mocks.forkWorker.mockImplementationOnce((owner: any) => {
+      Object.assign(owner.session, { queued: false, queuedActivationPending: true,
+        queuedActivationToken: token, queuedActivationInput: { content: '' },
+        queuedActivationTurnId: anchor, queuedActivationResume: false });
+      owner.worker = { killed: false, send };
+    });
+    await handleNewTopic(makeEventData(anchor, raw), makeCtx(anchor, anchor));
+    const owner = activeSessions.get(sessionKey(anchor, APP))!;
+    expect(owner.pendingRawInput).toBe(raw);
+    expect(owner.initialStartPending).toBe(true);
+    // Production stop state: the worker survives, but cannot produce another
+    // prompt_ready until a coordinated restart actually reaches it.
+    owner.crashDiagnosticParked = true;
+    owner.cliStartupFailureReason = 'startup failed';
+    owner.workerReady = false;
+    await handleThreadReply(makeEventData('om_raw_recovery_1', 'RECOVER_ONE', anchor), makeCtx(anchor, 'om_raw_recovery_1'));
+    expect(send.mock.calls.map(c => c[0]).filter(m => m.type === 'restart')).toHaveLength(1);
+    expect(send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'message' }));
+    expect(owner.pendingRawInput).toBe(raw);
+    expect(owner.session.queuedActivationToken).toBe(token);
+    expect(owner.session.queuedActivationPending).toBe(true);
+    await handleThreadReply(makeEventData('om_raw_recovery_2', 'RECOVER_TWO', anchor), makeCtx(anchor, 'om_raw_recovery_2'));
+    expect(send.mock.calls.map(c => c[0]).filter(m => m.type === 'restart')).toHaveLength(1);
+    expect(owner.session.queuedActivationTail?.map(t => t.turnId)).toEqual(['om_raw_recovery_1', 'om_raw_recovery_2']);
+    // Only the real submission ACK may let N+1 cross the adapter boundary.
+    Object.assign(owner.session, { queuedActivationPending: undefined, queuedActivationToken: undefined,
+      queuedActivationInput: undefined, queuedActivationTurnId: undefined, queuedActivationResume: undefined,
+      pendingRepoSetup: undefined });
+    await expect(onQueuedActivationSubmitted(owner, token)).resolves.toBe(true);
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ type: 'message', turnId: 'om_raw_recovery_1' }));
+  });
+
   it('refuses an existing raw CLI passthrough while activation admission owns the route', async () => {
     const anchor = 'om_passthrough_activation';
     const owner = seedThreadSession(anchor, 'activation owner');
@@ -2832,7 +3400,16 @@ describe('/rename production routing — must not pre-create a session (review P
     ds.pendingCodexAppFollowUpContexts = bufs.map(() => '');
     // Every buffered message was clean-input-accepted (all true) — must NOT leak
     // into a steer authorization at any layer.
-    ds.pendingCodexAppFollowUpGateAccepted = [...gates];
+    ds.pendingCodexAppFollowUpGateAccepted = [...gates]
+
+    // Read model: stage the inbound rows the real daemon writes on admission,
+    // BEFORE the coalesced release merges them into the last attributed turn.
+    for (const [i, tid] of turnIds.entries()) {
+      stageSessionTurnInbound(config.session.dataDir, ds.session.sessionId, tid, {
+        via: 'trigger', messageId: tid, text: bufs[i]!,
+        placement: { kind: 'thread', rootMessageId: anchor },
+      });
+    }
 
     await expect(releaseQueuedActivationReservation(ds)).resolves.toBe(true);
 
@@ -2857,6 +3434,21 @@ describe('/rename production routing — must not pre-create a session (review P
     expect(msg.content).toContain('BUFFERED_ONE');
     if (bufs.length > 1) expect(msg.content).toContain('BUFFERED_TWO');
     expect(msg.codexAppSteerable).toBeUndefined();
+
+    // Replay the worker's default resolution (no explicit source ids) against
+    // the last attributed turnId: the release must have merged every buffered
+    // message's staged inbound into that turn.
+    const targetTurnId = turnIds.at(-1)!;
+    recordSessionTurnInput({
+      dataDir: config.session.dataDir,
+      sessionId: ds.session.sessionId,
+      turnId: targetTurnId,
+      input: bufs.join('\n\n'),
+      cliId: 'codex',
+    });
+    const turnsPage = readSessionTurns(config.session.dataDir, ds.session.sessionId, 0, 50);
+    expect(turnsPage.turns.find(turn => turn.turnId === targetTurnId)?.inbound.map(m => m.text))
+      .toEqual(bufs);
   });
 
   it('routes Codex /fast verbatim to a live session but never cold-starts one', async () => {
@@ -3070,45 +3662,107 @@ describe('/rename production routing — must not pre-create a session (review P
     }));
   });
 
-  it('fails closed on /fast for RPC-input / Riff backends (no raw_input, clear reply)', async () => {
-    const bot = registerBot({
-      larkAppId: APP,
-      larkAppSecret: 's',
-      cliId: 'codex',
-      allowedUsers: [OWNER],
-      oncallChats: [{ chatId: CHAT, workingDir: '/tmp' }],
-    });
-    bot.resolvedAllowedUsers = [OWNER];
-
-    // A codex session whose backend can't receive the /fast keystroke: Riff runs
-    // turns off the terminal (text+CR would become two remote tasks); RPC input
-    // mode's pane is a pure viewer. Either way the toggle can't reach the
-    // executor, so /fast must be rejected — never delivered as a no-op/junk.
-    for (const setup of [
-      (ds: any) => { ds.session.backendType = 'riff'; },
-      (ds: any) => { ds.initConfig = { type: 'init', codexRpcInput: true }; },
-    ]) {
-      activeSessions.clear();
-      mocks.replyMessage.mockClear();
-      const send = vi.fn();
-      const ds = seedLiveChatSession(send);
-      ds.session.cliId = 'codex';
-      setup(ds);
-      await handleThreadReply(
-        makeEventData('om_fast_fc', '/fast', 'om_fast_fc_root'),
-        {
-          chatId: CHAT,
-          messageId: 'om_fast_fc',
-          chatType: 'group',
-          scope: 'chat',
-          anchor: CHAT,
-          replyRootId: 'om_fast_fc_root',
-          larkAppId: APP,
-        },
-      );
-      expect(send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'raw_input' }));
-      expect(repliedText()).toMatch(/切不了 Codex 档位|can't toggle/);
+  describe('Riff /fast at production slash ingress', () => {
+    function riffBot(extra: Record<string, unknown> = {}) {
+      const bot = registerBot({ larkAppId: APP, larkAppSecret: 's', cliId: 'riff',
+        allowedUsers: [OWNER], defaultWorkingDir: '/tmp', ...extra });
+      bot.resolvedAllowedUsers = [OWNER];
     }
+
+    for (const entry of ['new-topic', 'thread'] as const) {
+      const call = async (text: string, id: string, sender = OWNER) => {
+        const root = entry === 'thread' ? 'om_riff_parent' : id;
+        const data = makeEventData(id, text, entry === 'thread' ? root : undefined);
+        data.sender.sender_id.open_id = sender;
+        const handle = entry === 'thread' ? handleThreadReply : handleNewTopic;
+        await handle(data, makeCtx(root, id));
+      };
+
+      it(`rejects /fast before creating a remote task at ${entry}`, async () => {
+        riffBot();
+        await call('/fast', 'om_riff_fast');
+        expect(repliedKey('daemon.fast_unsupported_backend')).toBe(true);
+        expect(mocks.createSession).not.toHaveBeenCalled();
+        expect(mocks.forkWorker).not.toHaveBeenCalled();
+        expect(activeSessions.size).toBe(0);
+      });
+
+      it(`preserves the grant restriction before the capability reply at ${entry}`, async () => {
+        const guest = 'ou_granted';
+        riffBot({ globalGrants: [guest], restrictGrantCommands: true });
+        await call('/fast', 'om_riff_grant', guest);
+        expect(repliedKey('cmd.grant_restricted', { cmd: '/fast' })).toBe(true);
+        expect(repliedKey('daemon.fast_unsupported_backend')).toBe(false);
+        expect(mocks.createSession).not.toHaveBeenCalled();
+      });
+    }
+
+    it('rejects /fast for a restored Riff session whose old row has only the frozen CLI', async () => {
+      const root = 'om_old_riff';
+      const ds = seedThreadSession(root, 'restored');
+      ds.hasHistory = true;
+      ds.session.cliId = 'riff';
+      await handleThreadReply(makeEventData('om_restored_riff', '/fast', root), makeCtx(root, 'om_restored_riff'));
+      expect(repliedKey('daemon.fast_unsupported_backend')).toBe(true);
+      expect(mocks.forkWorker).not.toHaveBeenCalled();
+      expect(activeSessions.get(sessionKey(root, APP))).toBe(ds);
+    });
+
+    it.each(['/fast', '/fast on', '/fastest', '/compact', '/fast\nplease review these paths'])(
+      'keeps the frozen Riff CLI and delivers ordinary slash messages (%s)', async text => {
+        // The bot now starts local Claude sessions. The already-running session is still Riff.
+        const send = vi.fn();
+        const ds = seedLiveChatSession(send);
+        ds.session.cliId = 'riff';
+        ds.session.backendType = 'riff';
+        await handleThreadReply(makeEventData('om_frozen_riff', text, CHAT),
+          { ...makeCtx(CHAT, 'om_frozen_riff'), scope: 'chat' });
+        if (text === '/fast' || text === '/fast on') {
+          expect(repliedKey('daemon.fast_unsupported_backend')).toBe(true);
+          expect(send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'message' }));
+        } else {
+          expect(repliedKey('daemon.fast_unsupported_backend')).toBe(false);
+          expect(send).toHaveBeenCalledWith(expect.objectContaining({ type: 'message', turnId: 'om_frozen_riff' }));
+        }
+        expect(send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'raw_input' }));
+      },
+    );
+  });
+
+  it.each([
+    ['codex', 'riff', false], // Legacy frozen backend, before CLI/backend pairing.
+    ['mojo', 'mojo', false],
+    ['codex', 'tmux', true],
+    ['traex', 'tmux', true],
+  ] as const)('rejects a live /fast with cli=%s, backend=%s and RPC=%s', async (cliId, backendType, codexRpcInput) => {
+    const send = vi.fn();
+    const ds = seedLiveChatSession(send);
+    ds.session.cliId = cliId;
+    ds.session.backendType = backendType;
+    ds.initConfig = { type: 'init', codexRpcInput } as any;
+    await handleThreadReply(makeEventData('om_fast_fc', '/fast', CHAT), {
+      ...makeCtx(CHAT, 'om_fast_fc'), scope: 'chat',
+    });
+    expect(repliedKey('daemon.fast_unsupported_backend')).toBe(true);
+    expect(send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'raw_input' }));
+    expect(send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'message' }));
+  });
+
+  it.each([
+    { cliId: 'codex', backendType: 'riff' }, // Launch pairing repairs a stale backend.
+    { cliId: 'traex', model: 'auto', codexRpcInput: true, traexAutoModel: { enabled: true } },
+    { cliId: 'codex', existingAppServer: { endpoint: 'ws://127.0.0.1:1' } },
+    { cliId: 'claude-code' },
+  ] as const)('preserves cold local /fast behavior for $cliId', async botConfig => {
+    const bot = registerBot({ larkAppId: APP, larkAppSecret: 's', allowedUsers: [OWNER],
+      ...botConfig } as Parameters<typeof registerBot>[0]);
+    bot.resolvedAllowedUsers = [OWNER];
+    const id = 'om_local_fast';
+    await handleNewTopic(makeEventData(id, '/fast'), makeCtx(id, id));
+    expect(repliedKey('daemon.fast_unsupported_backend')).toBe(false);
+    expect(repliedText()).toMatch(/需要活跃的 CLI 进程|需要在已有会话内使用/);
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
   });
 
   it.each(['persisted', 'live legacy'] as const)('zero-injection %s pending-repo attachments remain on separate turns', async (snapshot) => {
@@ -4804,5 +5458,428 @@ describe('runtime passthrough cascade (PR-3)', () => {
     );
     expect(raws().map((m: any) => m.content)).toEqual(['/model opus']);
     expect(raws()[0].turnId).toBe('om_casc_4');
+  });
+});
+
+describe('remote-runner delegated slash production ingress (#3469)', () => {
+  const GUEST = 'ou_delegated_guest';
+  function remoteBot(extra: Record<string, unknown> = {}) {
+    const bot = registerBot({ larkAppId: APP, larkAppSecret: 's', cliId: 'remote-runner',
+      backendType: 'remote-runner', allowedUsers: [OWNER], defaultWorkingDir: '/tmp',
+      remoteRunner: { delegatedSlashCommands: ['/adopt', '/detach'] }, ...extra });
+    bot.resolvedAllowedUsers = [OWNER];
+    return bot;
+  }
+  beforeEach(() => { resetRouteTestState(); remoteBot(); });
+
+  for (const route of ['new-topic', 'thread'] as const) {
+    const invoke = (text: string, id: string, sender = OWNER) => {
+      const data = makeEventData(id, text, route === 'thread' ? `root_${id}` : undefined);
+      data.sender.sender_id.open_id = sender;
+      const ctx = makeCtx(route === 'thread' ? `root_${id}` : id, id);
+      return route === 'thread' ? handleThreadReply(data, ctx) : handleNewTopic(data, ctx);
+    };
+    it(`${route}: cold-starts adopt as an exact authenticated structured turn`, async () => {
+      await invoke('/ADOPT  reference-thread:alpha', `om_delegated_${route}`);
+      await vi.waitFor(() => expect(mocks.forkWorker).toHaveBeenCalledTimes(1));
+      const call = mocks.forkWorker.mock.calls[0]!;
+      expect(call[1]).toMatchObject({ content: '/ADOPT  reference-thread:alpha' });
+      const ds = call[0];
+      expect(ds.session.source).not.toBe('external');
+      expect(ds.session.lastTrustedCaller ?? ds.pendingTrustedCaller ?? (call[1] as any).trustedCaller
+        ?? (call[2] as any)?.trustedCaller ?? (call[3] as any)?.trustedCaller).toBeDefined();
+      expect(mocks.forkAdoptWorker).not.toHaveBeenCalled();
+    });
+    it.each(['/detach', '/disconnect'])(`${route}: %s without a session creates no provider or session`, async text => {
+      await invoke(text, `om_unbound_${route}_${text.slice(1)}`);
+      expect(mocks.createSession).not.toHaveBeenCalled();
+      expect(mocks.forkWorker).not.toHaveBeenCalled();
+      expect(activeSessions.size).toBe(0);
+      expect(repliedKey('cmd.remote_runner.no_binding')).toBe(true);
+    });
+    it(`${route}: keeps canOperate authorization even though delivery is a turn`, async () => {
+      remoteBot({ globalGrants: [GUEST] });
+      await invoke('/adopt alpha', `om_denied_${route}`, GUEST);
+      expect(mocks.createSession).not.toHaveBeenCalled();
+      expect(mocks.forkWorker).not.toHaveBeenCalled();
+      expect(repliedKey('daemon.cmd_allowed_users_only', { cmd: '/adopt' })).toBe(true);
+    });
+    it(`${route}: allows explicit canTalk downgrade but grant restriction remains first`, async () => {
+      remoteBot({ globalGrants: [GUEST], canTalkDaemonCommands: ['/adopt'], restrictGrantCommands: true });
+      await invoke('/adopt alpha', `om_grant_block_${route}`, GUEST);
+      expect(mocks.forkWorker).not.toHaveBeenCalled();
+      expect(repliedKey('cmd.grant_restricted', { cmd: '/adopt' })).toBe(true);
+      remoteBot({ globalGrants: [GUEST], canTalkDaemonCommands: ['/adopt'] });
+      await invoke('/adopt alpha', `om_downgrade_${route}`, GUEST);
+      await vi.waitFor(() => expect(mocks.forkWorker).toHaveBeenCalledTimes(1));
+    });
+  }
+
+  it('preserves a queued backlog head and appends delegated adopt as its exact successor', async () => {
+    const root = 'om_delegated_backlog';
+    const ds = seedThreadSession(root, 'backlog');
+    Object.assign(ds.session, { cliId: 'remote-runner', backendType: 'remote-runner',
+      queued: true, queuedPrompt: 'EXISTING_BACKLOG_TASK' });
+    ds.workingDir = '/tmp';
+    mocks.forkWorker.mockImplementationOnce((current: any) => {
+      current.worker = { killed: false, send: vi.fn() };
+      current.session.queuedActivationPending = true;
+      current.session.queuedActivationToken = 'delegated-backlog-head';
+      return true;
+    });
+    await handleThreadReply(makeEventData('om_backlog_adopt', '/adopt reference-thread:alpha', root),
+      makeCtx(root, 'om_backlog_adopt'));
+    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    expect(mocks.forkWorker.mock.calls[0]![1].content).toContain('EXISTING_BACKLOG_TASK');
+    expect(mocks.forkWorker.mock.calls[0]![1].content).not.toContain('/adopt reference-thread:alpha');
+    expect(ds.session.queuedActivationTail).toEqual([expect.objectContaining({
+      turnId: 'om_backlog_adopt',
+      cliInput: expect.objectContaining({ content: '/adopt reference-thread:alpha',
+        trustedCaller: expect.objectContaining({ requestUserOpenId: OWNER }) }),
+    })]);
+  });
+
+  it('preserves detach/disconnect text and caller on a live worker without closing the local row', async () => {
+    const root = 'om_delegated_live';
+    const ds = seedThreadSession(root, 'remote binding');
+    ds.session.cliId = 'remote-runner';
+    ds.session.backendType = 'remote-runner';
+    ds.session.remoteBackendState = { version: 1, provider: 'reference', generation: 1,
+      remoteSessionId: 'remote:1', agentThreadId: 'reference-thread:alpha' };
+    ds.workingDir = '/tmp';
+    const send = vi.fn(() => true);
+    ds.worker = { killed: false, send } as any;
+    ds.cliReady = true;
+    for (const [i, text] of ['/disconnect', '/adopt reference-thread:beta'].entries()) {
+      await handleThreadReply(makeEventData(`om_live_delegated_${i}`, text, root), makeCtx(root, `om_live_delegated_${i}`));
+    }
+    const inputs = send.mock.calls.map(([message]) => message).filter(message => message.type === 'message');
+    expect(inputs.map(message => message.content)).toEqual(['/disconnect', '/adopt reference-thread:beta']);
+    expect(inputs[0].trustedCaller).toMatchObject({ requestUserOpenId: OWNER, requestLarkAppId: APP });
+    expect(ds.session.status).toBe('active');
+    expect(ds.session.remoteBackendState.agentThreadId).toBe('reference-thread:alpha');
+    expect(mocks.closeWorkerPoolSession).not.toHaveBeenCalled();
+  });
+});
+
+
+describe('delegated slash lifecycle guards', () => {
+  beforeEach(() => {
+    resetRouteTestState();
+    const bot = registerBot({ larkAppId: APP, larkAppSecret: 's', cliId: 'remote-runner',
+      backendType: 'remote-runner', allowedUsers: [OWNER], defaultWorkingDir: '/tmp',
+      remoteRunner: { delegatedSlashCommands: ['/adopt', '/detach'] } });
+    bot.resolvedAllowedUsers = [OWNER];
+  });
+  it.each(['new-topic', 'thread'])('rejects delegated detach in primary mode at %s ingress', async route => {
+    const coordination = await import('../src/services/durable-coordination-runtime.js');
+    const primary = vi.spyOn(coordination, 'coordinationModeIsPrimary').mockReturnValue(true);
+    try {
+      const root = 'om_primary_delegated_' + route;
+      const ds = seedThreadSession(root, 'primary');
+      ds.session.cliId = 'remote-runner';
+      ds.session.backendType = 'remote-runner';
+      const send = vi.fn();
+      ds.worker = { killed: false, send } as any;
+      const data = makeEventData('om_primary_msg_' + route, '/disconnect', route === 'thread' ? root : undefined);
+      if (route === 'thread') await handleThreadReply(data, makeCtx(root, 'om_primary_msg_' + route));
+      else await handleNewTopic(data, makeCtx('om_primary_msg_' + route, 'om_primary_msg_' + route));
+      expect(send).not.toHaveBeenCalled();
+      expect(mocks.forkWorker).not.toHaveBeenCalled();
+      expect(mocks.closeWorkerPoolSession).not.toHaveBeenCalled();
+      expect(repliedKey('cmd.detach.primary_unsupported')).toBe(true);
+    } finally { primary.mockRestore(); }
+  });
+  it('uses the frozen backend when the bot default changes', async () => {
+    const root = 'om_delegated_frozen';
+    const ds = seedThreadSession(root, 'local');
+    ds.session.cliId = 'claude-code';
+    ds.session.backendType = 'tmux';
+    const send = vi.fn();
+    ds.worker = { killed: false, send } as any;
+    await handleThreadReply(makeEventData('om_frozen_detach', '/detach', root), makeCtx(root, 'om_frozen_detach'));
+    expect(send).not.toHaveBeenCalled();
+    expect(repliedKey('cmd.detach.not_adopted')).toBe(true);
+  });
+  it.each([true, false])('treats a history-less restored row as bound only with a provider snapshot (snapshot=%s)', async snapshot => {
+    const root = 'om_delegated_restored_' + snapshot;
+    const ds = seedThreadSession(root, 'restored');
+    ds.session.cliId = 'remote-runner';
+    ds.session.backendType = 'remote-runner';
+    if (snapshot) {
+      ds.session.remoteBackendState = { version: 1, provider: 'reference', generation: 1,
+        remoteSessionId: 'remote:1', agentThreadId: 'reference-thread:alpha' };
+    }
+    ds.workingDir = '/tmp';
+    await handleThreadReply(makeEventData('om_restored_detach_' + snapshot, '/detach', root),
+      makeCtx(root, 'om_restored_detach_' + snapshot));
+    if (snapshot) {
+      await vi.waitFor(() => expect(mocks.forkWorker).toHaveBeenCalledTimes(1));
+      expect(mocks.forkWorker.mock.calls[0]![1]).toMatchObject({ content: '/detach' });
+      expect(repliedKey('cmd.remote_runner.no_binding')).toBe(false);
+    } else {
+      expect(mocks.forkWorker).not.toHaveBeenCalled();
+      expect(repliedKey('cmd.remote_runner.no_binding')).toBe(true);
+    }
+  });
+  const remoteSeed = (root: string) => {
+    const ds = seedThreadSession(root, 'remote binding');
+    ds.session.cliId = 'remote-runner';
+    ds.session.backendType = 'remote-runner';
+    ds.workingDir = '/tmp';
+    return ds;
+  };
+  it('stages delegated adopt as the durable opening of a bare pending repo selection', async () => {
+    const root = 'om_delegated_repo_bare';
+    const ds = remoteSeed(root);
+    ds.pendingRepo = true;
+    ds.pendingPrompt = '';
+    await handleThreadReply(makeEventData('om_repo_bare_adopt', '/ADOPT  reference-thread:alpha', root),
+      makeCtx(root, 'om_repo_bare_adopt'));
+    expect(ds.pendingAcceptedInput).toMatchObject({ content: '/ADOPT  reference-thread:alpha',
+      trustedCaller: expect.objectContaining({ requestUserOpenId: OWNER }) });
+    expect(ds.session.pendingRepoSetup?.acceptedInput).toMatchObject({ content: '/ADOPT  reference-thread:alpha' });
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+  });
+  it('queues delegated detach behind an existing pending repo opening as an exact tail', async () => {
+    const root = 'om_delegated_repo_tail';
+    const ds = remoteSeed(root);
+    ds.pendingRepo = true;
+    ds.pendingPrompt = 'EXISTING_OPENING';
+    await handleThreadReply(makeEventData('om_repo_tail_detach', '/disconnect', root), makeCtx(root, 'om_repo_tail_detach'));
+    expect(ds.session.queuedActivationTail).toEqual([expect.objectContaining({ turnId: 'om_repo_tail_detach',
+      cliInput: expect.objectContaining({ content: '/disconnect',
+        trustedCaller: expect.objectContaining({ requestUserOpenId: OWNER }) }) })]);
+    expect(ds.pendingAcceptedInput).toBeUndefined();
+  });
+  it('queues delegated detach behind a reserved initial start as an exact tail', async () => {
+    const root = 'om_delegated_initial_tail';
+    const ds = remoteSeed(root);
+    ds.initialStartPending = true;
+    ds.pendingPrompt = 'OPENING_IN_PREPARATION';
+    await handleThreadReply(makeEventData('om_initial_tail_detach', '/detach', root), makeCtx(root, 'om_initial_tail_detach'));
+    await vi.waitFor(() => expect(ds.session.queuedActivationTail).toEqual([expect.objectContaining({
+      turnId: 'om_initial_tail_detach', cliInput: expect.objectContaining({ content: '/detach' }) })]));
+  });
+  it('sends delegated adopt as the exact opening of a live empty-start worker', async () => {
+    const root = 'om_delegated_live_opening';
+    const ds = remoteSeed(root);
+    const send = vi.fn(() => true);
+    ds.worker = { killed: false, send } as any;
+    ds.cliReady = true;
+    ds.session.initialUserTurnPending = true;
+    await handleThreadReply(makeEventData('om_live_opening_adopt', '/ADOPT  reference-thread:alpha', root),
+      makeCtx(root, 'om_live_opening_adopt'));
+    const inputs = send.mock.calls.map(call => (call as unknown[])[0] as any).filter(message => message.type === 'message');
+    expect(inputs.map(message => message.content)).toEqual(['/ADOPT  reference-thread:alpha']);
+    expect(inputs[0].trustedCaller).toMatchObject({ requestUserOpenId: OWNER, requestLarkAppId: APP });
+  });
+  it('re-forks a suspended empty-start provider with delegated adopt as its exact opening', async () => {
+    const root = 'om_delegated_refork_opening';
+    const ds = remoteSeed(root);
+    ds.session.initialUserTurnPending = true;
+    ds.session.remoteBackendState = { version: 1, provider: 'reference', generation: 1, remoteSessionId: 'remote:1' };
+    await handleThreadReply(makeEventData('om_refork_opening_adopt', '/ADOPT  reference-thread:alpha', root),
+      makeCtx(root, 'om_refork_opening_adopt'));
+    await vi.waitFor(() => expect(mocks.forkWorker).toHaveBeenCalledTimes(1));
+    expect(mocks.forkWorker.mock.calls[0]![1]).toMatchObject({ content: '/ADOPT  reference-thread:alpha',
+      trustedCaller: expect.objectContaining({ requestUserOpenId: OWNER }) });
+  });
+});
+
+describe('handleThreadReply existing chat-scope session — coalesced forwardSeedData & share_chat', () => {
+  beforeEach(resetRouteTestState);
+  it('merges share_chat (resolved name + chat_id) + <p>继续推进下</p> into ONE worker input without redundant quote hint', async () => {
+    const targetChatId = 'oc_7fe75f3febb0561368395d896a1c6816';
+    mocks.getChatName.mockResolvedValueOnce('核心研发群');
+    const send = vi.fn(() => true);
+    const ds = seedLiveChatSession(send);
+    ds.cliReady = true;
+
+    const seed = {
+      sender: { sender_id: { open_id: OWNER }, sender_type: 'user' },
+      message: {
+        message_id: 'om_share_chat_seed',
+        chat_id: CHAT,
+        chat_type: 'group',
+        message_type: 'share_chat',
+        content: JSON.stringify({ chat_id: targetChatId }),
+        create_time: String(Date.now()),
+      },
+    };
+    const followup = {
+      sender: { sender_id: { open_id: OWNER }, sender_type: 'user' },
+      message: {
+        message_id: 'om_share_chat_followup',
+        root_id: 'om_share_chat_seed',
+        parent_id: 'om_share_chat_seed',
+        chat_id: CHAT,
+        chat_type: 'group',
+        message_type: 'text',
+        content: JSON.stringify({ text: '<p>继续推进下</p>' }),
+        create_time: String(Date.now()),
+      },
+    };
+
+    await handleThreadReply(followup, {
+      chatId: CHAT,
+      messageId: 'om_share_chat_followup',
+      chatType: 'group',
+      scope: 'chat',
+      anchor: CHAT,
+      larkAppId: APP,
+      forwardSeedData: seed,
+    });
+
+    const inputs = send.mock.calls.map(call => (call as unknown[])[0] as any).filter(m => m?.type === 'message');
+    expect(inputs).toHaveLength(1);
+    const delivered = String(inputs[0].content ?? '');
+    expect(delivered).toContain('<forwarded_context>');
+    expect(delivered).toContain(`[分享群名片: 核心研发群 (${targetChatId})]`);
+    expect(delivered).toContain('<user_request>\n继续推进下\n</user_request>');
+    expect(delivered).not.toContain('<p>');
+    expect(delivered).not.toContain('om_share_chat_seed');
+    // Turn title uses the follow-up request rather than raw <forwarded_context> XML.
+    expect(ds.currentTurnTitle).toBe('继续推进下');
+  });
+
+  it('keeps a distinct quoted parent when the thread root is the coalesced seed', async () => {
+    const send = vi.fn(() => true);
+    const ds = seedLiveChatSession(send);
+    ds.cliReady = true;
+    const seed = {
+      sender: { sender_id: { open_id: OWNER }, sender_type: 'user' },
+      message: {
+        message_id: 'om_quote_root_seed',
+        chat_id: CHAT,
+        chat_type: 'group',
+        message_type: 'share_chat',
+        content: JSON.stringify({ chat_id: 'oc_quote_root_target', chat_name: '研发群' }),
+        create_time: String(Date.now()),
+      },
+    };
+    const followup = {
+      sender: { sender_id: { open_id: OWNER }, sender_type: 'user' },
+      message: {
+        message_id: 'om_distinct_parent_followup',
+        root_id: 'om_quote_root_seed',
+        parent_id: 'om_other_quoted_parent',
+        chat_id: CHAT,
+        chat_type: 'group',
+        message_type: 'text',
+        content: JSON.stringify({ text: '结合引用继续处理' }),
+        create_time: String(Date.now()),
+      },
+    };
+
+    await handleThreadReply(followup, {
+      chatId: CHAT,
+      messageId: 'om_distinct_parent_followup',
+      chatType: 'group',
+      scope: 'chat',
+      anchor: CHAT,
+      larkAppId: APP,
+      forwardSeedData: seed,
+    });
+
+    const inputs = send.mock.calls.map(call => (call as unknown[])[0] as any).filter(m => m?.type === 'message');
+    expect(inputs).toHaveLength(1);
+    const delivered = String(inputs[0].content ?? '');
+    expect(delivered).toContain('<forwarded_context>');
+    expect(delivered).toContain('om_other_quoted_parent');
+  });
+
+  it('degrades share_chat gracefully when getChatName fails and binds file seed resources to seedMessageId', async () => {
+    mocks.getChatName.mockRejectedValueOnce(new Error('forbidden'));
+    const send = vi.fn(() => true);
+    const ds = seedLiveChatSession(send);
+    ds.cliReady = true;
+
+    const shareSeed = {
+      sender: { sender_id: { open_id: OWNER }, sender_type: 'user' },
+      message: {
+        message_id: 'om_share_fail_seed',
+        chat_id: CHAT,
+        chat_type: 'group',
+        message_type: 'share_chat',
+        content: JSON.stringify({ chat_id: 'oc_private_group' }),
+        create_time: String(Date.now()),
+      },
+    };
+    const shareFollowup = {
+      sender: { sender_id: { open_id: OWNER }, sender_type: 'user' },
+      message: {
+        message_id: 'om_share_fail_followup',
+        root_id: 'om_share_fail_seed',
+        parent_id: 'om_share_fail_seed',
+        chat_id: CHAT,
+        chat_type: 'group',
+        message_type: 'text',
+        content: JSON.stringify({ text: '看一下这个群' }),
+        create_time: String(Date.now()),
+      },
+    };
+
+    await handleThreadReply(shareFollowup, {
+      chatId: CHAT,
+      messageId: 'om_share_fail_followup',
+      chatType: 'group',
+      scope: 'chat',
+      anchor: CHAT,
+      larkAppId: APP,
+      forwardSeedData: shareSeed,
+    });
+
+    const firstInputs = send.mock.calls.map(call => (call as unknown[])[0] as any).filter(m => m?.type === 'message');
+    expect(firstInputs).toHaveLength(1);
+    expect(String(firstInputs[0].content ?? '')).toContain('[分享群名片 (chat_id: oc_private_group)]');
+
+    // Also verify file forward seed binds its resource download to the seed message_id
+    mocks.downloadResources.mockClear();
+    const fileSeed = {
+      sender: { sender_id: { open_id: OWNER }, sender_type: 'user' },
+      message: {
+        message_id: 'om_file_seed_id',
+        chat_id: CHAT,
+        chat_type: 'group',
+        message_type: 'file',
+        content: JSON.stringify({ file_key: 'file_seed_key', file_name: 'design.pdf' }),
+        create_time: String(Date.now()),
+      },
+    };
+    const fileFollowup = {
+      sender: { sender_id: { open_id: OWNER }, sender_type: 'user' },
+      message: {
+        message_id: 'om_file_followup_id',
+        root_id: 'om_file_seed_id',
+        parent_id: 'om_file_seed_id',
+        chat_id: CHAT,
+        chat_type: 'group',
+        message_type: 'text',
+        content: JSON.stringify({ text: '<p>总结这份 PDF</p>' }),
+        create_time: String(Date.now()),
+      },
+    };
+
+    await handleThreadReply(fileFollowup, {
+      chatId: CHAT,
+      messageId: 'om_file_followup_id',
+      chatType: 'group',
+      scope: 'chat',
+      anchor: CHAT,
+      larkAppId: APP,
+      forwardSeedData: fileSeed,
+    });
+
+    expect(mocks.downloadResources).toHaveBeenCalledWith(
+      APP,
+      'om_file_followup_id',
+      [expect.objectContaining({ type: 'file', key: 'file_seed_key', name: 'design.pdf', messageId: 'om_file_seed_id' })],
+      OWNER,
+    );
+    const secondInputs = send.mock.calls.map(call => (call as unknown[])[0] as any).filter(m => m?.type === 'message');
+    expect(secondInputs).toHaveLength(2);
+    expect(String(secondInputs[1].content ?? '')).toContain('[文件 1: design.pdf]');
+    expect(String(secondInputs[1].content ?? '')).toContain('<user_request>\n总结这份 PDF\n</user_request>');
   });
 });

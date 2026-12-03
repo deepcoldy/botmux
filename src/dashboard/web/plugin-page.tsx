@@ -3,13 +3,18 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ComponentType,
   type ReactNode,
 } from 'react';
 import { PLUGIN_PINS_CHANGED_EVENT } from './plugin-events.js';
+import { readControlCsrfToken } from './control-csrf.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { ModalDialog } from './modal-dialog.js';
+import { RefreshIconButton } from './dashboard-components.js';
+import type { PluginMarketEntry, PluginInstallPlan } from '../plugin-market.js';
+import './plugin-market.css';
 
 interface DashboardPluginEntry {
   pluginId: string;
@@ -76,13 +81,27 @@ interface ManagedPlugin {
   id: string;
   packageName: string;
   version: string;
+  source?: {
+    type?: 'npm' | 'local' | 'github-release' | string;
+    spec?: string;
+    link?: boolean;
+    repo?: string;
+    tag?: string;
+    asset?: string;
+    integrity?: string;
+  };
+  stateHash?: string;
   displayName?: string;
+  description?: string;
+  audience?: string;
   contributions?: {
     skills?: PluginSkillContribution[];
     mcp?: PluginMcpContribution;
     dashboard?: Array<{ id: string; route: string; entry: string }>;
     cli?: { entry?: string; commands?: PluginCliCommand[] };
     service?: { entry?: string; mode?: string };
+    webhooks?: { schemaVersion: 1; maxBodyBytes?: number; routes: Array<{ path: string; prefix?: true; endpoint?: string; maxBodyBytes?: number }> };
+    prerequisites?: { entry: string };
   };
   dependencies?: string[];
   skillsCount?: number;
@@ -115,10 +134,97 @@ interface PluginFeedback {
   message: string;
 }
 
+interface PluginNotice {
+  message: string;
+  pluginId?: string;
+  dashboardRoute?: string;
+}
+
 type PluginServiceAction = 'start' | 'stop' | 'restart';
 type PendingToggles = ReadonlyMap<string, boolean>;
-type PluginDashboardApi = ReturnType<typeof pluginDashboardApi>;
+export type PluginDashboardApi = ReturnType<typeof createPluginDashboardApi>;
 type PluginDashboardComponent = ComponentType<{ pluginId: string; api: PluginDashboardApi }>;
+interface PluginManagementContext {
+  presentation: { displayName: string; audience?: string; description?: string; version: string };
+  scope: {
+    globalEnabled: boolean;
+    globalPending: boolean;
+    busy: boolean;
+    bots: Array<{ id: string; name: string; enabled: boolean }>;
+    onToggle(scope: string, enabled: boolean): void;
+  };
+}
+interface IntegratedManagement {
+  Component?: ComponentType<{ pluginId: string; api: PluginDashboardApi; onReadinessChange(ready: boolean): void }>;
+  LayoutComponent?: ComponentType<{ pluginId: string; api: PluginDashboardApi; management: PluginManagementContext; onReadinessChange(ready: boolean): void }>;
+}
+
+export function integratedManagementExport(mod: unknown): IntegratedManagement | null {
+  const value = (mod as { management?: { version?: unknown; placement?: unknown; Component?: unknown } })?.management;
+  const layout = (mod as { managementLayout?: { version?: unknown; placement?: unknown; Component?: unknown } })?.managementLayout;
+  const Component = value?.version === 1 && value.placement === 'before-scope-controls' && typeof value.Component === 'function'
+    ? value.Component as IntegratedManagement['Component'] : undefined;
+  const LayoutComponent = layout?.version === 1 && layout.placement === 'dialog-body' && typeof layout.Component === 'function'
+    ? layout.Component as IntegratedManagement['LayoutComponent'] : undefined;
+  return Component || LayoutComponent ? {
+    ...(Component ? { Component } : {}), ...(LayoutComponent ? { LayoutComponent } : {}),
+  } : null;
+}
+
+/**
+ * The dialog can only mirror prerequisite readiness when a single same-origin
+ * management entry exists to mount. A prerequisites plugin without one has no
+ * surface to report state, so the frontend must not gate the toggles: the
+ * server-side assertPluginPrerequisitesReady stays the authoritative fail-closed
+ * check on every enable write.
+ */
+export function frontendManagesPrerequisiteGate(requiresPreparation: boolean, entryUrl: string | undefined): boolean {
+  return requiresPreparation && !!entryUrl;
+}
+
+function PluginManagementSurface(props: {
+  plugin: ManagedPlugin;
+  management: PluginManagementContext;
+  children(canEnable: boolean, layout: ReactNode): ReactNode;
+}): React.JSX.Element {
+  const [loaded, setLoaded] = useState(false);
+  const [surface, setSurface] = useState<IntegratedManagement | null>(null);
+  const [error, setError] = useState('');
+  const [ready, setReady] = useState(false);
+  const requiresPreparation = !!props.plugin.contributions?.prerequisites;
+  const entry = props.plugin.dashboard?.length === 1 ? props.plugin.dashboard[0] : undefined;
+  const managed = frontendManagesPrerequisiteGate(requiresPreparation, entry?.url);
+  useEffect(() => {
+    let cancelled = false;
+    setLoaded(false);
+    setSurface(null);
+    setError('');
+    setReady(false);
+    if (!entry?.url) { setLoaded(true); return; }
+    const url = new URL(entry!.url, location.href);
+    if (url.origin !== location.origin) { setLoaded(true); setError('插件管理入口必须来自当前宿主'); return; }
+    url.searchParams.set('managementVersion', props.plugin.version);
+    void import(/* @vite-ignore */ url.href).then(mod => {
+      if (!cancelled) { setSurface(integratedManagementExport(mod)); setLoaded(true); }
+    }).catch(() => {
+      if (!cancelled) { setError('插件管理面板加载失败，请刷新重试'); setLoaded(true); }
+    });
+    return () => { cancelled = true; };
+  }, [entry?.url, props.plugin.version]);
+  const api = useMemo(() => pluginDashboardApi(props.plugin.id), [props.plugin.id]);
+  const Component = surface?.Component;
+  const LayoutComponent = surface?.LayoutComponent;
+  return <>
+    {managed && !LayoutComponent ? <div data-plugin-prerequisites={props.plugin.id}>
+      {!loaded ? <div role="status" className="plugin-muted">正在检查安装和登录状态…</div>
+        : Component ? <Component pluginId={props.plugin.id} api={api} onReadinessChange={setReady} />
+          : <div className="plugin-warning" role="alert">{error || '前置状态暂不可用，请刷新重试'}</div>}
+    </div> : null}
+    {props.children(!managed || ready, LayoutComponent
+      ? <LayoutComponent pluginId={props.plugin.id} api={api} management={props.management} onReadinessChange={setReady} />
+      : null)}
+  </>;
+}
 
 async function fetchPluginEntries(): Promise<DashboardPluginEntry[]> {
   const res = await fetch('/api/plugins/dashboard');
@@ -209,6 +315,45 @@ function EmptyPanel(props: { children: ReactNode }): React.JSX.Element {
 function serviceLabel(report?: PluginServiceReport): string {
   if (!report) return 'unknown';
   return report.status || report.action;
+}
+
+export type InstalledPluginSourceKind = 'local' | 'npm' | 'github-release';
+
+export function classifyInstalledPluginSource(plugin: Pick<ManagedPlugin, 'source'>): InstalledPluginSourceKind {
+  if (plugin.source?.type === 'github-release') return 'github-release';
+  if (plugin.source?.type === 'local' || plugin.source?.spec?.startsWith('file:') === true) return 'local';
+  return 'npm';
+}
+
+export function installedPluginSourceLabel(plugin: Pick<ManagedPlugin, 'source'>): string {
+  const kind = classifyInstalledPluginSource(plugin);
+  if (kind === 'local') return '本地安装';
+  if (kind === 'github-release') {
+    if (plugin.source?.repo && plugin.source?.tag) {
+      return `GitHub Release (${plugin.source.repo}@${plugin.source.tag})`;
+    }
+    return 'GitHub Release';
+  }
+  return 'npm 安装';
+}
+
+export function isOfficialMarketPlugin(entry: Pick<PluginMarketEntry, 'official' | 'package'>): boolean {
+  return entry.official === true || entry.package.startsWith('@botmux-ai/');
+}
+
+export function marketEntrySourceLabel(entry: Pick<PluginMarketEntry, 'distribution'>): string {
+  return entry.distribution?.type === 'github-release' ? 'GitHub Release' : 'npm';
+}
+
+export function installPlanSourceLabel(
+  plan: Pick<PluginInstallPlan, 'sourceType' | 'releaseRepo' | 'releaseTag'>,
+): string {
+  if (plan.sourceType === 'github-release') {
+    if (plan.releaseRepo && plan.releaseTag) return `GitHub Release (${plan.releaseRepo}@${plan.releaseTag})`;
+    if (plan.releaseTag) return `GitHub Release (${plan.releaseTag})`;
+    return 'GitHub Release';
+  }
+  return 'npm';
 }
 
 function serviceDisplayLabel(report?: PluginServiceReport): string {
@@ -320,13 +465,9 @@ function DashboardActions(props: { plugin: ManagedPlugin }): React.JSX.Element |
   const entries = props.plugin.dashboard ?? [];
   if (entries.length === 0) return null;
   return (
-    <section className="plugin-action-group">
-      <div className="plugin-action-head">
-        <span>Dashboard</span>
-        <strong>{entries.length} 个页面</strong>
-      </div>
+    <section className="plugin-settings-access" aria-label="插件设置">
       <div className="plugin-action-links">
-        {entries.map(entry => <a className="btn-link primary" href={entry.route} key={entry.id}>打开 {entry.id}</a>)}
+        {entries.map(entry => <a className="btn-link primary" href={entry.route} key={entry.id}>{entries.length === 1 ? '打开设置' : `打开 ${entry.id}`}</a>)}
       </div>
     </section>
   );
@@ -338,17 +479,14 @@ function PluginActionArea(props: {
   onServiceAction(action: PluginServiceAction): void;
 }): React.JSX.Element | null {
   const hasService = Boolean(props.plugin.service);
-  const hasDashboard = (props.plugin.dashboard?.length ?? 0) > 0;
-  if (!hasService && !hasDashboard) return null;
+  if (!hasService) return null;
   return (
     <div className="plugin-action-area" aria-label={`${props.plugin.id} 插件操作`}>
       <div className="plugin-action-title">
-        <span>操作</span>
-        <small>固定操作区，下面的 tab 只展示信息</small>
+        <span>后台服务</span>
       </div>
       <div className="plugin-action-grid">
         <ServiceActions plugin={props.plugin} busy={props.busy} onAction={props.onServiceAction} />
-        <DashboardActions plugin={props.plugin} />
       </div>
     </div>
   );
@@ -492,7 +630,7 @@ function PluginTabs(props: { plugin: ManagedPlugin }): React.JSX.Element {
   return (
     <div className="plugin-tabs">
       <div className="plugin-tab-list" role="tablist" aria-label={`${props.plugin.id} 插件能力`}>
-        {tabs.map(tab => (
+        {tabs.filter(tab => tab.count > 0).map(tab => (
           <button
             type="button"
             className={`plugin-tab-button${activeTab === tab.id ? ' is-active' : ''}`}
@@ -504,7 +642,6 @@ function PluginTabs(props: { plugin: ManagedPlugin }): React.JSX.Element {
           >
             <strong>{tab.count}</strong>
             <span>{tab.label}</span>
-            <small>{tab.hint}</small>
           </button>
         ))}
       </div>
@@ -537,6 +674,7 @@ function PluginEnableRow(props: {
   hint: string;
   checked: boolean;
   busy: boolean;
+  canEnable: boolean;
   onToggle(scope: string, enabled: boolean): void;
 }): React.JSX.Element {
   return (
@@ -550,7 +688,7 @@ function PluginEnableRow(props: {
         data-plugin-toggle={props.scope}
         data-plugin-id={props.plugin.id}
         checked={props.checked}
-        disabled={props.busy}
+        disabled={props.busy || (!props.checked && !props.canEnable)}
         onChange={event => props.onToggle(props.scope, event.currentTarget.checked)}
       />
       <span className="switch" aria-hidden="true"></span>
@@ -563,6 +701,7 @@ function PluginBotSettings(props: {
   bots: PluginBotScope[];
   pendingToggles: PendingToggles;
   busy: boolean;
+  canEnable: boolean;
   globalEnabled: boolean;
   globalTogglePending: boolean;
   onToggle(scope: string, enabled: boolean): void;
@@ -581,7 +720,7 @@ function PluginBotSettings(props: {
             data-plugin-toggle="global"
             data-plugin-id={plugin.id}
             checked={props.globalEnabled}
-            disabled={props.busy}
+            disabled={props.busy || (!props.globalEnabled && !props.canEnable)}
             onChange={event => props.onToggle('global', event.currentTarget.checked)}
           />
           <span className="switch" aria-hidden="true"></span>
@@ -605,6 +744,7 @@ function PluginBotSettings(props: {
                 hint={`当前${enabledState}`}
                 checked={checked}
                 busy={props.busy}
+                canEnable={props.canEnable}
                 onToggle={props.onToggle}
                 key={bot.id}
               />
@@ -614,50 +754,6 @@ function PluginBotSettings(props: {
         </div>
       )}
     </section>
-  );
-}
-
-function PluginCapabilitySummary(props: {
-  plugin: ManagedPlugin;
-  globalEnabled: boolean;
-  enabledBotCount: number;
-  botCount: number;
-  expanded: boolean;
-  detailsId: string;
-  onToggle(): void;
-}): React.JSX.Element {
-  const commands = props.plugin.contributions?.cli?.commands ?? [];
-  const capabilities = [
-    { label: 'Skills', count: props.plugin.skillsCount ?? 0 },
-    { label: 'MCP', count: props.plugin.mcpCount ?? 0 },
-    { label: '命令', count: commands.length },
-    { label: 'Dashboard', count: props.plugin.dashboard?.length ?? 0 },
-  ].filter(item => item.count > 0);
-  return (
-    <button
-      type="button"
-      className="plugin-card-summary"
-      aria-expanded={props.expanded}
-      aria-controls={props.detailsId}
-      onClick={props.onToggle}
-    >
-      <span className="plugin-capability-summary" aria-label="插件能力摘要">
-        {capabilities.map(item => (
-          <span className="plugin-capability-chip" key={item.label}><strong>{item.count}</strong>{item.label}</span>
-        ))}
-        {props.plugin.service ? (
-          <span className={`plugin-capability-chip ${serviceStatusClass(props.plugin.serviceReport)}`}>
-            Service {serviceDisplayLabel(props.plugin.serviceReport)}
-          </span>
-        ) : null}
-        {capabilities.length === 0 && !props.plugin.service ? <span className="plugin-muted">未声明扩展能力</span> : null}
-      </span>
-      <span className="plugin-scope-summary">
-        {props.globalEnabled
-          ? `全部 ${props.botCount} 个 Bot`
-          : `${props.enabledBotCount}/${props.botCount} 个 Bot 单独启用`}
-      </span>
-    </button>
   );
 }
 
@@ -691,13 +787,21 @@ function PluginCard(props: {
   pendingToggles: PendingToggles;
   pendingPin?: boolean;
   busy: boolean;
+  expanded: boolean;
+  onExpandedChange(expanded: boolean): void;
   onToggle(scope: string, enabled: boolean): void;
   onPin(pinned: boolean): void;
   onServiceAction(action: PluginServiceAction): void;
+  marketEntry?: PluginMarketEntry;
+  onPrepare(): void;
+  onUninstall(): void;
 }): React.JSX.Element {
-  const { plugin } = props;
-  const [expanded, setExpanded] = useState(false);
+  const { plugin, expanded, onExpandedChange } = props;
   const title = plugin.displayName || plugin.id;
+  const description = plugin.description || props.marketEntry?.description;
+  const official = props.marketEntry?.id === plugin.id
+    && props.marketEntry.package === plugin.packageName
+    && isOfficialMarketPlugin(props.marketEntry);
   const depIds = plugin.dependencies ?? [];
   const enabledGlobal = pluginEnabledInScope(plugin, 'global', props.pendingToggles);
   const enabledBotCount = props.bots.filter(bot => pluginEnabledInScope(plugin, bot.id, props.pendingToggles)).length;
@@ -707,52 +811,67 @@ function PluginCard(props: {
   const pinned = props.pendingPin ?? plugin.pinnedToSidebar === true;
   const detailsId = `plugin-details-${plugin.id}`;
   return (
-    <article className={`bd-card plugin-card${expanded ? ' is-expanded' : ' is-collapsed'}`} data-plugin-card={plugin.id}>
+    <article className="bd-card plugin-card plugin-store-card" data-plugin-card={plugin.id}>
       <header className="plugin-card-head">
         <div className="plugin-title-block">
           <div className="plugin-title-row">
             <h2>{title}</h2>
+            {official ? <span className="plugin-official-badge" data-official-badge={plugin.id}>官方</span> : null}
             <span className={`plugin-status ${enabledAnywhere ? 'plugin-status-ok' : 'plugin-status-idle'}`}>
               {enabledGlobal ? '全局已启用' : enabledBotCount > 0 ? `${enabledBotCount} 个 Bot 已启用` : '未启用'}
             </span>
           </div>
-          <p>
-            <code>{plugin.id}</code>
-            <span>{plugin.packageName}@{plugin.version}</span>
-            {depIds.length > 0 ? <span>依赖 {depIds.join(', ')}</span> : null}
-          </p>
         </div>
-        <button
-          type="button"
-          className="btn-link plugin-expand-button"
-          data-plugin-expand={plugin.id}
-          aria-expanded={expanded}
-          aria-controls={detailsId}
-          onClick={() => setExpanded(current => !current)}
-        >
-          {expanded ? '收起详情' : '展开详情'}
-        </button>
       </header>
-      <PluginCapabilitySummary
-        plugin={plugin}
-        globalEnabled={enabledGlobal}
-        enabledBotCount={enabledBotCount}
-        botCount={props.bots.length}
-        expanded={expanded}
-        detailsId={detailsId}
-        onToggle={() => setExpanded(current => !current)}
-      />
-      {expanded ? (
+      {plugin.audience ? <div className="plugin-store-audience"><span>{plugin.audience}</span></div> : null}
+      {description ? <p className="plugin-store-description">{description}</p> : null}
+      <footer className="plugin-store-footer">
+        <span className="plugin-muted">v{plugin.version}</span>
+        <button type="button" className="btn-link" data-plugin-expand={plugin.id} onClick={() => onExpandedChange(true)}>管理</button>
+      </footer>
+      <ModalDialog open={expanded} onClose={() => onExpandedChange(false)} className="plugin-store-dialog" aria-label={title}>
+        <header className="plugin-store-dialog-head">
+          <div className="plugin-store-dialog-title-row">
+            <h2>{title}</h2>
+            {official ? <span className="plugin-official-badge">官方</span> : null}
+          </div>
+          <button type="button" className="btn-link plugin-store-close" aria-label="关闭" title="关闭" onClick={() => onExpandedChange(false)}>×</button>
+        </header>
         <div className="plugin-card-expanded" id={detailsId}>
+          {expanded ? <PluginManagementSurface plugin={plugin} management={{
+            presentation: { displayName: title, audience: plugin.audience, description, version: plugin.version },
+            scope: {
+              globalEnabled: enabledGlobal, globalPending: globalTogglePending, busy: props.busy,
+              bots: props.bots.map(bot => ({ id: bot.id, name: bot.name, enabled: pluginEnabledInScope(plugin, bot.id, props.pendingToggles) })),
+              onToggle: props.onToggle,
+            },
+          }}>{(canEnable, layout) => layout || <>
+          <div className="plugin-store-introduction">
+            {plugin.audience ? <div className="plugin-store-audience"><span>{plugin.audience}</span></div> : null}
+            {description ? <p>{description}</p> : null}
+          </div>
           <PluginBotSettings
             plugin={plugin}
             bots={props.bots}
             pendingToggles={props.pendingToggles}
             busy={props.busy}
+            canEnable={canEnable}
             globalEnabled={enabledGlobal}
             globalTogglePending={globalTogglePending}
             onToggle={props.onToggle}
           />
+          <DashboardActions plugin={plugin} />
+          <details className="plugin-advanced" key={expanded ? 'open' : 'closed'}>
+            <summary>高级设置</summary>
+            <div className="plugin-card-body">
+              <InfoRows rows={[
+                { label: '插件 ID', content: <InlineCode>{plugin.id}</InlineCode> },
+                { label: '软件包', content: <InlineCode>{plugin.packageName}</InlineCode> },
+                { label: '版本', content: plugin.version },
+                { label: '来源', content: installedPluginSourceLabel(plugin) },
+                ...(depIds.length ? [{ label: '依赖', content: depIds.join(', ') }] : []),
+              ]} />
+            </div>
           {hasDashboard ? (
             <div className="plugin-card-controls">
               <label className="toggle-row plugin-pin-toggle">
@@ -773,8 +892,14 @@ function PluginCard(props: {
           ) : null}
           <PluginActionArea plugin={plugin} busy={props.busy} onServiceAction={props.onServiceAction} />
           <div className="plugin-card-body"><PluginTabs plugin={plugin} /></div>
+          </details>
+          </>}</PluginManagementSurface> : null}
+          <footer className="plugin-store-dialog-foot">
+            {props.marketEntry?.package === plugin.packageName ? <button type="button" className="btn-link" disabled={props.busy} onClick={() => { onExpandedChange(false); props.onPrepare(); }}>检查更新</button> : null}
+            <button type="button" className="btn-link plugin-store-danger" disabled={props.busy} onClick={() => { onExpandedChange(false); props.onUninstall(); }}>卸载插件</button>
+          </footer>
         </div>
-      ) : null}
+      </ModalDialog>
     </article>
   );
 }
@@ -793,7 +918,7 @@ function updateSet<T>(source: ReadonlySet<T>, value: T, present: boolean): Set<T
   return next;
 }
 
-function PluginManagementPage(): React.JSX.Element {
+export function PluginManagementPage(): React.JSX.Element {
   const [payload, setPayload] = useState<PluginManagementPayload | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -801,20 +926,84 @@ function PluginManagementPage(): React.JSX.Element {
   const [pendingToggles, setPendingToggles] = useState<Map<string, boolean>>(() => new Map());
   const [pendingPins, setPendingPins] = useState<Map<string, boolean>>(() => new Map());
   const [feedback, setFeedback] = useState<PluginFeedback | null>(null);
+  const [view, setView] = useState<'installed' | 'discover'>(() => {
+    const hash = globalThis.location?.hash ?? '';
+    return hash.includes('view=discover') || hash.includes('view=market') ? 'discover' : 'installed';
+  });
+  const [query, setQuery] = useState('');
+  const [source, setSource] = useState<'all' | InstalledPluginSourceKind>('all');
+  const [catalog, setCatalog] = useState<{ items: PluginMarketEntry[]; stale: boolean; available: boolean } | null>(null);
+  const [catalogError, setCatalogError] = useState('');
+  const [catalogLoading, setCatalogLoading] = useState(false);
+  const [selected, setSelected] = useState<PluginMarketEntry | null>(null);
+  const [plan, setPlan] = useState<PluginInstallPlan | null>(null);
+  const [remove, setRemove] = useState<ManagedPlugin | null>(null);
+  const [operation, setOperation] = useState('');
+  const [notice, setNotice] = useState<PluginNotice | null>(null);
+  const operationRef = useRef(false);
+  const [expandedPluginId, setExpandedPluginId] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
+  const marketRequest = useCallback(async (action: string, body: unknown) => {
+    const csrf = readControlCsrfToken() ?? '';
+    const response = await fetch(`/api/plugins/market/${action}`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-csrf': csrf }, body: JSON.stringify(body),
+    });
+    const value = await response.json();
+    if (!response.ok || value.ok === false) throw new Error(value.error || `HTTP ${response.status}`);
+    return value;
+  }, []);
+  const loadCatalog = useCallback(async (force = false) => {
+    setCatalogLoading(true);
+    setCatalogError('');
+    try {
+      const result = force ? await marketRequest('refresh', {}) : await (async () => {
+        const response = await fetch('/api/plugins/market');
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        return data;
+      })();
+      setCatalog(result);
+    } catch (err) { setCatalogError(err instanceof Error ? err.message : '插件目录暂不可用'); }
+    finally { setCatalogLoading(false); }
+  }, [marketRequest]);
+
+  const load = useCallback(async (): Promise<PluginManagementPayload | null> => {
     setRefreshing(true);
     setError(null);
     try {
-      setPayload(await fetchPluginManagement());
+      const next = await fetchPluginManagement();
+      setPayload(next);
+      return next;
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+      return null;
     } finally {
       setRefreshing(false);
     }
   }, []);
 
   useEffect(() => { void load(); }, [load]);
+  useEffect(() => { void loadCatalog(); }, [loadCatalog]);
+  useEffect(() => {
+    if (!expandedPluginId || view !== 'installed' || typeof document === 'undefined' || typeof CSS === 'undefined') return;
+    const card = document.querySelector<HTMLElement>(`[data-plugin-card="${CSS.escape(expandedPluginId)}"]`);
+    card?.scrollIntoView?.({ block: 'nearest' });
+  }, [expandedPluginId, view]);
+
+  const perform = useCallback(async (label: string, action: () => Promise<void>) => {
+    if (operationRef.current) return;
+    operationRef.current = true;
+    setOperation(label);
+    setNotice(null);
+    try { await action(); }
+    catch (err) { setFeedback({ title: '插件操作未完成', message: err instanceof Error ? err.message : '请刷新已安装列表核对结果' }); }
+    finally { operationRef.current = false; setOperation(''); }
+  }, []);
+  const prepare = (entry: PluginMarketEntry) => void perform('正在核验版本…', async () => {
+    const result = await marketRequest('prepare', { id: entry.id });
+    setSelected(null);
+    setPlan(result.plan);
+  });
 
   const setPluginBusy = useCallback((pluginId: string, busy: boolean) => {
     setBusyPluginIds(current => updateSet(current, pluginId, busy));
@@ -844,7 +1033,7 @@ function PluginManagementPage(): React.JSX.Element {
     try {
       const next = await putPluginPin(pluginId, pinned);
       setPayload(next);
-      window.dispatchEvent(new Event(PLUGIN_PINS_CHANGED_EVENT));
+      globalThis.window?.dispatchEvent?.(new Event(PLUGIN_PINS_CHANGED_EVENT));
     } catch (err) {
       setFeedback({ title: '无法更新侧栏固定', message: err instanceof Error ? err.message : String(err) });
     } finally {
@@ -871,50 +1060,344 @@ function PluginManagementPage(): React.JSX.Element {
   }
 
   const enabledGlobalCount = payload.plugins.filter(plugin => pluginEnabledInScope(plugin, 'global', pendingToggles)).length;
+  const search = query.trim().toLocaleLowerCase();
+  const matches = (...values: Array<string | undefined>) => values.join(' ').toLocaleLowerCase().includes(search);
+  const installed = payload.plugins.filter(plugin => (
+    matches(plugin.id, plugin.displayName, plugin.packageName, plugin.description, plugin.audience)
+    && (source === 'all' || classifyInstalledPluginSource(plugin) === source)
+  ));
+  const discovered = (catalog?.items ?? []).filter(entry => matches(entry.id, entry.displayName, entry.description, entry.package));
+  const openInstalled = (id: string) => {
+    setSelected(null);
+    setView('installed');
+    setQuery('');
+    setSource('all');
+    setExpandedPluginId(id);
+  };
+  const planEntry = plan ? catalog?.items.find(entry => entry.id === plan.id) : undefined;
+  const planOfficial = !!plan && !!planEntry
+    && planEntry.id === plan.id
+    && planEntry.package === plan.packageName
+    && isOfficialMarketPlugin(planEntry);
+  const selectedExisting = selected ? payload.plugins.find(item => item.id === selected.id) : undefined;
   return (
-    <section className="page plugin-management-page">
+    <section className="page plugin-management-page plugin-market-page" data-native-plugin-center>
       <div className="page-heading">
         <div>
           <h1>插件</h1>
-          <p>卡片默认展示启用范围与能力摘要；展开后可管理单个 Bot、Service 和详细能力。全局启用对所有 Bot 生效，改动在新启动的 CLI 会话中生效。</p>
+          <p>{payload.plugins.length} 个已安装 · {enabledGlobalCount} 个全局启用</p>
         </div>
         <div className="plugin-heading-actions">
-          <button type="button" className="btn-link" data-plugin-refresh disabled={refreshing} onClick={() => void load()}>
-            {refreshing ? '刷新中...' : '刷新'}
-          </button>
+          <RefreshIconButton label="刷新插件" data-plugin-refresh disabled={refreshing || catalogLoading || !!operation} busy={refreshing || catalogLoading} onClick={() => { void load(); void loadCatalog(true); }} />
         </div>
       </div>
-      <div className="plugin-summary-grid">
-        <div className="bd-card plugin-summary-card"><span>已安装</span><strong>{payload.plugins.length}</strong></div>
-        <div className="bd-card plugin-summary-card"><span>全局启用</span><strong data-plugin-summary-enabled>{enabledGlobalCount}</strong></div>
+      <div className="plugin-store-toolbar">
+        <div className="plugin-store-tabs" role="tablist" aria-label="插件视图">
+          <button type="button" role="tab" data-plugin-view="installed" aria-selected={view === 'installed'} className={view === 'installed' ? 'is-active' : ''} onClick={() => setView('installed')}>已安装 <span>{payload.plugins.length}</span></button>
+          <button type="button" role="tab" data-plugin-view="market" aria-selected={view === 'discover'} className={view === 'discover' ? 'is-active' : ''} onClick={() => setView('discover')}>插件市场{catalog?.items.length ? <span>{catalog.items.length}</span> : null}</button>
+        </div>
+        <input type="search" aria-label="搜索插件" placeholder="搜索插件" value={query} onChange={event => setQuery(event.currentTarget.value)} />
+        {view === 'installed' ? <select aria-label="安装来源" value={source} onChange={event => setSource(event.currentTarget.value as 'all' | InstalledPluginSourceKind)}>
+          <option value="all">全部来源</option>
+          <option value="local">本地安装</option>
+          <option value="npm">npm 安装</option>
+          <option value="github-release">GitHub Release</option>
+        </select> : <a className="plugin-link" href="https://github.com/botmux-ai/plugin-market" target="_blank" rel="noreferrer">插件目录</a>}
       </div>
-      {payload.plugins.length === 0 ? (
-        <div className="bd-card empty">暂无已安装插件。用 <code>botmux plugin install</code> 安装后会出现在这里。</div>
-      ) : (
-        <div className="plugin-card-list">
-          {payload.plugins.map(plugin => (
+      {error ? <div className="plugin-warning" role="alert">{error}</div> : null}
+      {operation || notice ? (
+        <div className="plugin-store-notice" role="status" data-plugin-notice>
+          <span>{operation || notice?.message}</span>
+          {!operation && notice?.pluginId ? (
+            <div className="plugin-store-notice-actions">
+              <button
+                type="button"
+                className="btn-link primary"
+                data-plugin-notice-open={notice.pluginId}
+                onClick={() => openInstalled(notice.pluginId!)}
+              >
+                前往启用 / 管理
+              </button>
+              {notice.dashboardRoute ? (
+                <a
+                  className="btn-link"
+                  data-plugin-notice-settings={notice.pluginId}
+                  href={notice.dashboardRoute}
+                >
+                  打开配置
+                </a>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+      {view === 'installed' ? (
+        <div className="plugin-store-grid">
+          {installed.map(plugin => (
             <PluginCard
               key={plugin.id}
               plugin={plugin}
               bots={payload.bots}
               pendingToggles={pendingToggles}
               pendingPin={pendingPins.get(plugin.id)}
-              busy={busyPluginIds.has(plugin.id)}
+              busy={busyPluginIds.has(plugin.id) || !!operation}
+              expanded={expandedPluginId === plugin.id}
+              onExpandedChange={open => setExpandedPluginId(open ? plugin.id : null)}
               onToggle={(scope, enabled) => void handleToggle(plugin.id, scope, enabled)}
               onPin={pinned => void handlePin(plugin.id, pinned)}
               onServiceAction={action => void handleServiceAction(plugin.id, action)}
+              marketEntry={catalog?.items.find(entry => entry.id === plugin.id)}
+              onPrepare={() => { const entry = catalog?.items.find(item => item.id === plugin.id); if (entry) prepare(entry); }}
+              onUninstall={() => setRemove(plugin)}
             />
           ))}
+          {installed.length === 0 ? <div className="plugin-empty-state">没有匹配的已安装插件</div> : null}
         </div>
-      )}
+      ) : <>
+        {catalogError || catalog?.stale ? <div className="plugin-warning" role="alert">{catalogError || (catalog?.available ? '目录暂不可达，正在显示最近读取的目录' : '插件目录暂不可达')}</div> : null}
+        <div className="plugin-store-grid">
+          {discovered.map(entry => {
+            const existing = payload.plugins.find(item => item.id === entry.id);
+            const official = isOfficialMarketPlugin(entry);
+            return <article className="bd-card plugin-store-card" key={entry.id} data-market-plugin={entry.id}>
+              <header className="plugin-card-head"><div className="plugin-title-block">
+                <div className="plugin-title-row">
+                  <h2>{entry.displayName}</h2>
+                  {official ? <span className="plugin-official-badge" data-official-badge={entry.id}>官方</span> : null}
+                  {existing ? <span className="plugin-status plugin-status-ok">已安装</span> : null}
+                </div>
+                <p className="plugin-store-package">{entry.package}</p>
+              </div></header>
+              <p className="plugin-store-description">{entry.description}</p>
+              <div className="plugin-store-tags"><Tags values={entry.categories} /></div>
+              <footer className="plugin-store-footer">
+                <span className="plugin-muted" data-market-source={entry.id}>{marketEntrySourceLabel(entry)}</span>
+                <div className="plugin-store-card-actions">
+                  <button type="button" className="btn-link" data-market-detail={entry.id} disabled={!!operation} onClick={() => setSelected(entry)}>详情</button>
+                  {existing ? (
+                    <>
+                      <button type="button" className="btn-link" data-market-manage={entry.id} disabled={!!operation} onClick={() => openInstalled(entry.id)}>管理</button>
+                      {existing.packageName === entry.package ? (
+                        <button type="button" className="btn-link" data-market-update={entry.id} disabled={!!operation} onClick={() => prepare(entry)}>检查更新</button>
+                      ) : null}
+                    </>
+                  ) : (
+                    <button type="button" className="btn-link primary" data-market-install={entry.id} disabled={!!operation} onClick={() => prepare(entry)}>安装</button>
+                  )}
+                </div>
+              </footer>
+            </article>;
+          })}
+          {catalogLoading && !catalog ? <div className="plugin-empty-state">正在读取插件目录…</div> : null}
+          {catalog && !catalogLoading && discovered.length === 0 ? <div className="plugin-empty-state">没有匹配的插件</div> : null}
+        </div>
+      </>}
+      <ModalDialog open={!!selected} onClose={() => setSelected(null)} className="plugin-store-dialog" aria-label={selected?.displayName || '插件详情'}>
+        {selected ? <>
+          <header className="plugin-store-dialog-head">
+            <div>
+              <div className="plugin-store-dialog-title-row">
+                <h2>{selected.displayName}</h2>
+                {isOfficialMarketPlugin(selected) ? <span className="plugin-official-badge">官方</span> : null}
+              </div>
+              <p className="plugin-muted">{selected.package}</p>
+            </div>
+            <button type="button" className="btn-link plugin-store-close" aria-label="关闭" onClick={() => setSelected(null)}>×</button>
+          </header>
+          <div className="plugin-store-dialog-body">
+            <p>{selected.description}</p><Tags values={selected.categories} />
+            <InfoRows rows={[
+              { label: '兼容声明', content: selected.compatibility.botmux },
+              {
+                label: '分发来源',
+                content: selected.distribution?.type === 'github-release'
+                  ? <>GitHub Release（<InlineCode>{selected.distribution.repo}</InlineCode>）</>
+                  : 'npm',
+              },
+              {
+                label: '目录归属',
+                content: isOfficialMarketPlugin(selected) ? 'Botmux 官方插件' : '社区插件目录（非安全认证）',
+              },
+            ]} />
+            <div className="plugin-action-links"><a className="btn-link" href={selected.docs || selected.repo} target="_blank" rel="noreferrer">开发文档</a><a className="btn-link" href={selected.repo} target="_blank" rel="noreferrer">源代码</a></div>
+          </div>
+          <footer className="plugin-store-dialog-foot">
+            {selectedExisting ? (
+              <>
+                {selectedExisting.packageName === selected.package ? (
+                  <button type="button" className="btn-link" disabled={!!operation} onClick={() => prepare(selected)}>检查更新</button>
+                ) : null}
+                <button type="button" className="btn-link primary" onClick={() => openInstalled(selected.id)}>管理已安装插件</button>
+              </>
+            ) : (
+              <button type="button" className="btn-link primary" disabled={!!operation} onClick={() => prepare(selected)}>{operation || '安装插件'}</button>
+            )}
+          </footer>
+        </> : null}
+      </ModalDialog>
+      <ModalDialog open={!!plan} onRequestClose={() => { if (!operation) setPlan(null); }} onClose={() => { if (!operation) setPlan(null); }} backdropClose={false} className="plugin-store-dialog" aria-label="确认安装">
+        {plan ? <>
+          <header className="plugin-store-dialog-head">
+            <div className="plugin-store-dialog-title-row">
+              <h2>确认安装</h2>
+              {planOfficial ? <span className="plugin-official-badge">官方</span> : null}
+            </div>
+          </header>
+          <div className="plugin-store-dialog-body">
+            <InfoRows rows={[
+              { label: '软件包', content: plan.packageName },
+              { label: '固定版本', content: plan.version },
+              { label: '安装来源', content: installPlanSourceLabel(plan) },
+              { label: 'SHA-512', content: <code className="plugin-store-integrity">{plan.integrity}</code> },
+            ]} />
+            <div className="plugin-warning">
+              {planOfficial
+                ? 'Botmux 官方插件。插件启用后以本机用户权限运行，可访问本机资源。安装完成后不会自动启用，请在插件管理中按需启用。'
+                : '插件启用后以本机用户权限运行，可访问本机资源。社区目录收录不代表安全认证。安装完成后不会自动启用。'}
+            </div>
+          </div>
+          <footer className="plugin-store-dialog-foot">
+            <button type="button" className="btn-link" disabled={!!operation} onClick={() => setPlan(null)}>取消</button>
+            <button type="button" className="btn-link primary" data-market-confirm-install disabled={!!operation} onClick={() => void perform('正在安装…', async () => {
+              await marketRequest('install', { nonce: plan.nonce, confirm: true });
+              const installedId = plan.id;
+              const installedVersion = plan.version;
+              const fallbackName = planEntry?.displayName || installedId;
+              setPlan(null);
+              const refreshed = await load();
+              const installedRecord = refreshed?.plugins.find(item => item.id === installedId);
+              const displayName = installedRecord?.displayName || fallbackName;
+              setNotice({
+                message: `已安装 ${displayName} (v${installedVersion})，默认未启用，可前往插件卡片启用或配置。`,
+                pluginId: installedRecord?.id,
+                dashboardRoute: installedRecord?.dashboard?.[0]?.route,
+              });
+            })}>{operation || '信任并安装'}</button>
+          </footer>
+        </> : null}
+      </ModalDialog>
+      <ModalDialog open={!!remove} onRequestClose={() => { if (!operation) setRemove(null); }} onClose={() => { if (!operation) setRemove(null); }} backdropClose={false} className="plugin-store-dialog" aria-label="确认卸载">
+        {remove ? <>
+          <header className="plugin-store-dialog-head"><h2>卸载 {remove.displayName || remove.id}</h2></header>
+          <div className="plugin-store-dialog-body"><p>将删除插件文件和配置。请先关闭全部启用范围并停止后台服务。</p><p className="plugin-muted">{remove.packageName}@{remove.version}</p></div>
+          <footer className="plugin-store-dialog-foot">
+            <button type="button" className="btn-link" disabled={!!operation} onClick={() => setRemove(null)}>取消</button>
+            <button type="button" className="btn-link plugin-store-danger" disabled={!!operation} onClick={() => void perform('正在卸载…', async () => {
+              await marketRequest('uninstall', { id: remove.id, packageName: remove.packageName, version: remove.version, expectedState: remove.stateHash, confirm: true });
+              setRemove(null); await load(); globalThis.window?.dispatchEvent?.(new Event(PLUGIN_PINS_CHANGED_EVENT)); setNotice({ message: '已卸载插件' });
+            })}>{operation || '确认卸载'}</button>
+          </footer>
+        </> : null}
+      </ModalDialog>
       <FeedbackDialog feedback={feedback} onClose={() => setFeedback(null)} />
     </section>
   );
 }
 
-function pluginDashboardApi(pluginId: string) {
+const SERVICE_PROXY_PLUGIN_ID_RE = /^[a-z][a-z0-9._-]{0,63}$/;
+const SERVICE_PROXY_SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/;
+const SERVICE_PROXY_CONTROL_RE = /[\u0000-\u001f\u007f]/;
+const SERVICE_PROXY_ENCODED_SEP_RE = /%(?:2f|5c)/i;
+
+/**
+ * Validate and normalize a plugin-relative path into a same-origin Dashboard
+ * service proxy URL (`/api/plugins/<pluginId>/service...`). Rejects schemes,
+ * protocol-relative URLs, backslashes, `#`, control chars, and `.`/`..` path
+ * traversal segments while preserving raw query strings verbatim.
+ */
+export function resolvePluginServiceProxyUrl(pluginId: string, path: string): string {
+  if (typeof pluginId !== 'string' || !SERVICE_PROXY_PLUGIN_ID_RE.test(pluginId)) {
+    throw new TypeError('invalid_plugin_id');
+  }
+  if (typeof path !== 'string') {
+    throw new TypeError('invalid_service_fetch_path');
+  }
+  if (path !== path.trim() || SERVICE_PROXY_CONTROL_RE.test(path) || path.includes('#')) {
+    throw new TypeError('invalid_service_fetch_path');
+  }
+  if (
+    SERVICE_PROXY_SCHEME_RE.test(path)
+    || path.startsWith('//')
+    || path.startsWith('\\')
+    || path.startsWith('/\\')
+  ) {
+    throw new TypeError('invalid_service_fetch_path');
+  }
+
+  const queryIndex = path.indexOf('?');
+  const pathPart = queryIndex >= 0 ? path.slice(0, queryIndex) : path;
+  const queryPart = queryIndex >= 0 ? path.slice(queryIndex) : '';
+
+  if (pathPart.includes('//') || pathPart.includes('\\')) {
+    throw new TypeError('invalid_service_fetch_path');
+  }
+
+  let normalizedPath = '';
+  if (pathPart === '' || pathPart === '/') {
+    normalizedPath = pathPart;
+  } else {
+    const trimmedLeading = pathPart.startsWith('/') ? pathPart.slice(1) : pathPart;
+    const hasTrailingSlash = trimmedLeading.endsWith('/');
+    const body = hasTrailingSlash ? trimmedLeading.slice(0, -1) : trimmedLeading;
+    const segments = body.length > 0 ? body.split('/') : [];
+    for (const segment of segments) {
+      if (!segment || segment === '.' || segment === '..' || SERVICE_PROXY_ENCODED_SEP_RE.test(segment)) {
+        throw new TypeError('invalid_service_fetch_path');
+      }
+      let decoded: string;
+      try {
+        decoded = decodeURIComponent(segment);
+      } catch {
+        throw new TypeError('invalid_service_fetch_path');
+      }
+      if (
+        decoded === '.'
+        || decoded === '..'
+        || decoded.includes('/')
+        || decoded.includes('\\')
+        || SERVICE_PROXY_CONTROL_RE.test(decoded)
+      ) {
+        throw new TypeError('invalid_service_fetch_path');
+      }
+    }
+    normalizedPath = `/${trimmedLeading}`;
+  }
+
+  const prefix = `/api/plugins/${encodeURIComponent(pluginId)}/service`;
+  const expectedPathname = `${prefix}${normalizedPath}`;
+  const target = `${expectedPathname}${queryPart}`;
+  const check = new URL(target, 'https://botmux.invalid');
+  if (
+    check.origin !== 'https://botmux.invalid'
+    || (check.pathname !== prefix && !check.pathname.startsWith(`${prefix}/`))
+    || check.pathname.split('/').length !== expectedPathname.split('/').length
+    || check.pathname.endsWith('/') !== expectedPathname.endsWith('/')
+  ) {
+    throw new TypeError('invalid_service_fetch_path');
+  }
+  return target;
+}
+
+function buildServiceFetchHeaders(rawHeaders: HeadersInit | undefined): Headers {
+  if (!rawHeaders) return new Headers();
+  if (
+    rawHeaders instanceof Headers
+    || Array.isArray(rawHeaders)
+    || (typeof rawHeaders === 'object' && typeof (rawHeaders as { [Symbol.iterator]?: unknown })[Symbol.iterator] === 'function')
+  ) {
+    return new Headers(rawHeaders);
+  }
+  const headers = new Headers();
+  for (const [key, value] of Object.entries(rawHeaders)) {
+    if (value !== undefined) headers.set(key, String(value));
+  }
+  return headers;
+}
+
+export function createPluginDashboardApi(pluginId: string, fetchImpl?: typeof fetch) {
+  const doFetch: typeof fetch = (input, init) => (fetchImpl ?? globalThis.fetch)(input, init);
   async function settings(method: string, value?: unknown) {
-    const response = await fetch(`/api/plugins/${encodeURIComponent(pluginId)}/settings`, {
+    const response = await doFetch(`/api/plugins/${encodeURIComponent(pluginId)}/settings`, {
       method, headers: { 'content-type': 'application/json' },
       ...(method === 'PUT' ? { body: JSON.stringify(value) } : {}),
     });
@@ -924,8 +1407,25 @@ function pluginDashboardApi(pluginId: string) {
   }
   return {
     react: React,
+    managementFeatures: { dialogBody: true },
     getSettings: () => settings('GET'),
     saveSettings: (value: unknown) => settings('PUT', value),
+    async serviceFetch(path: string, init?: RequestInit): Promise<Response> {
+      const targetUrl = resolvePluginServiceProxyUrl(pluginId, path);
+      const headers = buildServiceFetchHeaders(init?.headers);
+      const csrfToken = readControlCsrfToken();
+      if (csrfToken) {
+        headers.set('x-botmux-csrf', csrfToken);
+      } else {
+        headers.delete('x-botmux-csrf');
+      }
+      return doFetch(targetUrl, {
+        ...init,
+        headers,
+        credentials: 'same-origin',
+        redirect: 'manual',
+      });
+    },
     async listBots() { return (await fetchPluginManagement()).bots; },
     async getServiceStatus() {
       const payload = await fetchPluginManagement();
@@ -941,6 +1441,10 @@ function pluginDashboardApi(pluginId: string) {
       return postServiceAction(pluginId, 'restart');
     },
   };
+}
+
+function pluginDashboardApi(pluginId: string) {
+  return createPluginDashboardApi(pluginId);
 }
 
 function PluginDashboardRoute(props: { hash: string }): React.JSX.Element {
