@@ -1,3 +1,4 @@
+import { parseByteRange } from './core/decision-board/files.js';
 import { WecomDashboard } from './dashboard/wecom/index.js';
 import { selectSessionPage } from './dashboard/session-pagination.js';
 import { createSessionContentSearch } from './dashboard/session-content-search.js';
@@ -7347,6 +7348,28 @@ const server = createServer(async (req, res) => {
       if (csp) headers['content-security-policy'] = csp;
       const cache = upstream.headers.get('cache-control');
       if (cache) headers['cache-control'] = cache;
+      // The owner daemon already checked the session/resource binding and size
+      // before returning these bytes. Only playable inline media supports seeking.
+      if (upstream.status === 200 && disp === 'inline' && /^(?:audio|video)\//.test(headers['content-type']!)) {
+        headers['accept-ranges'] = 'bytes';
+        // The daemon doesn't provide an ETag/Last-Modified validator.
+        const range = parseByteRange(req.headers['if-range'] ? undefined : req.headers.range, body.length);
+        if (range.kind === 'unsatisfiable') {
+          headers['content-range'] = `bytes */${body.length}`;
+          headers['content-length'] = '0';
+          res.writeHead(416, headers);
+          res.end();
+          return;
+        }
+        if (range.kind === 'range') {
+          const chunk = body.subarray(range.start, range.end + 1);
+          headers['content-range'] = `bytes ${range.start}-${range.end}/${body.length}`;
+          headers['content-length'] = String(chunk.length);
+          res.writeHead(206, headers);
+          res.end(chunk);
+          return;
+        }
+      }
       res.writeHead(upstream.status, headers);
       res.end(body);
       return;
@@ -7920,7 +7943,7 @@ const server = createServer(async (req, res) => {
     // GET    /api/message-listeners/:larkAppId/:chatId
     // PUT    /api/message-listeners/:larkAppId/:chatId
     // DELETE /api/message-listeners/:larkAppId/:chatId
-    // POST   /api/message-listeners/:larkAppId/:chatId/(preview|run-preview)
+    // POST   /api/message-listeners/:larkAppId/:chatId/(preview|run-preview|preflight-preview)
     // GET    /api/message-listeners/:larkAppId/:chatId/run-preview/:runId
     let mMessageListener: RegExpMatchArray | null;
     if ((mMessageListener = url.pathname.match(/^\/api\/message-listeners\/([^/]+)\/([^/]+)\/run-preview\/([^/]+)$/))) {
@@ -7938,7 +7961,7 @@ const server = createServer(async (req, res) => {
         return;
       }
     }
-    if ((mMessageListener = url.pathname.match(/^\/api\/message-listeners\/([^/]+)\/([^/]+)\/(preview|run-preview)$/))) {
+    if ((mMessageListener = url.pathname.match(/^\/api\/message-listeners\/([^/]+)\/([^/]+)\/(preview|run-preview|preflight-preview)$/))) {
       const larkAppId = decodeURIComponent(mMessageListener[1]);
       const chatId = decodeURIComponent(mMessageListener[2]);
       const op = mMessageListener[3];

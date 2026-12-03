@@ -460,6 +460,9 @@ export function cliSearchTerms(option: Pick<CliOption, 'command' | 'searchTerms'
 
 export type ModelCapabilities = {
   slug: string;
+  displayName?: string;
+  aliases?: string[];
+  nameAliasesComplete?: boolean;
   serviceTiers: string[];
   reasoningEfforts?: string[];
   contextWindow?: number;
@@ -987,6 +990,31 @@ export function mergeModelCandidates(
   return out;
 }
 
+/** Only catalog-proven, unique names can resolve an old display-name choice.
+ * Unknown or ambiguous names stay editable; an exact ID always wins. */
+export function resolveCatalogModelValue(value: string, capabilities: readonly ModelCapabilities[] = []): string {
+  if (capabilities.some(entry => entry.slug === value)) return value;
+  if (capabilities.some(entry => entry.nameAliasesComplete === false)) return value;
+  const normalize = (name: string) => name.trim().toLowerCase().replace(/[-\s]+/g, '');
+  const matches = capabilities.filter(entry =>
+    [entry.displayName, ...(entry.aliases ?? [])].some(name => name && normalize(name) === normalize(value)));
+  const ids = new Set(matches.map(entry => entry.slug));
+  return ids.size === 1 ? [...ids][0]! : value;
+}
+
+export function catalogModelLabels(models: readonly string[], capabilities: readonly ModelCapabilities[] = []): Record<string, string> {
+  const names = new Map(capabilities.map(entry => [entry.slug, entry.displayName]));
+  const counts = new Map<string, number>();
+  for (const slug of models) {
+    const name = names.get(slug) || slug;
+    counts.set(name, (counts.get(name) ?? 0) + 1);
+  }
+  return Object.fromEntries(models.map(slug => {
+    const name = names.get(slug) || slug;
+    return [slug, counts.get(name)! > 1 ? `${name} (${slug})` : name];
+  }));
+}
+
 /**
  * 按需探测某个 CLI 当前可用的模型列表（live 成功时权威，失败时回退静态）。
  * fail-soft：任何错误（网络/404/400/形状异常）都返回 null，调用方回退静态候选。
@@ -1031,7 +1059,7 @@ export async function fetchDetectedModels(
     const modelCapabilities = Array.isArray(body.modelCapabilities)
       ? body.modelCapabilities.flatMap((item: unknown) => {
           if (typeof item !== 'object' || item === null) return [];
-          const { slug, serviceTiers, reasoningEfforts, contextWindow, contextVariants } = item as Record<string, unknown>;
+          const { slug, displayName, aliases, nameAliasesComplete, serviceTiers, reasoningEfforts, contextWindow, contextVariants } = item as Record<string, unknown>;
           if (typeof slug !== 'string' || !Array.isArray(serviceTiers)) return [];
           const tiers = serviceTiers.filter((tier): tier is string => typeof tier === 'string');
           const variants = Array.isArray(contextVariants) ? contextVariants.flatMap(variant => {
@@ -1043,6 +1071,9 @@ export async function fetchDetectedModels(
             }];
           }) : undefined;
           return [{ slug, serviceTiers: tiers,
+            ...(typeof displayName === 'string' && displayName.trim() ? { displayName: displayName.trim() } : {}),
+            ...(Array.isArray(aliases) ? { aliases: aliases.filter((name): name is string => typeof name === 'string' && !!name.trim()).map(name => name.trim()) } : {}),
+            ...(nameAliasesComplete === false ? { nameAliasesComplete: false } : {}),
             ...(Array.isArray(reasoningEfforts) ? { reasoningEfforts: reasoningEfforts.filter((effort): effort is string => typeof effort === 'string') } : {}),
             ...(Number.isSafeInteger(contextWindow) && (contextWindow as number) > 0 ? { contextWindow: contextWindow as number } : {}),
             ...(variants?.length ? { contextVariants: variants } : {}),

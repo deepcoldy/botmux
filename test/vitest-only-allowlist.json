@@ -228,6 +228,7 @@
   "test/long-task-reminder-adversarial.test.ts",
   "test/meego-auth-file-race.test.ts",
   "test/meego-auth.test.ts",
+  "test/message-listener-preflight.test.ts",
   "test/message-queue.test.ts",
   "test/message-quota-enforcement.test.ts",
   "test/message-read-context.test.ts",
