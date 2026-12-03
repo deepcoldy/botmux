@@ -24964,7 +24964,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     const nextBoundaryMs = (i + 1 < ready.length ? ready[i + 1].markTimeMs : nextPendingMarkTimeMs);
     // A confirmed native abort still has uncertain effects; change only the
     // reply text, never the native terminal's ambiguity or replay eligibility.
-    const removalAbort = isModelRemovalAbort(lastModelRemovalInterrupt, turn, cliSpawnGeneration);
+    const removalAbort = isModelRemovalAbort(modelRemovalReceipts.get(turn.turnId), turn, cliSpawnGeneration);
     const noticeCode = removalAbort ? CODEX_MODEL_UNAVAILABLE_ERROR_CODE : turn.terminalErrorCode;
     const gateInput = bridgeGateInputForTurn(sessionId, turn, {
       markTimeMs: turn.markTimeMs,
@@ -25238,6 +25238,9 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
         outputDisposition,
       );
     }
+    // The emit-time notice override already consumed this turn's receipt;
+    // drop it so the per-turn map cannot grow across a long-lived worker.
+    modelRemovalReceipts.delete(turn.turnId);
   }
   retireStructuredTurnAttribution(ready.flatMap(turn => [...(turn.supersededTurns ?? []), turn]));
 }
@@ -28305,7 +28308,20 @@ function handleQueuedTurnCancel(requestId: string, turnId: string): void {
 /** Deliver Ctrl+C only when the daemon's requested turn is still the worker's
  *  active turn. This is deliberately separate from card `term_action`: a stale
  *  HTTP request must never interrupt a newer turn that reused this CLI process. */
-let lastModelRemovalInterrupt: ModelRemovalInterruptReceipt | undefined;
+/**
+ * Correlation receipts for catalog-driven model-removal interrupts, keyed by
+ * botmux turn id. A single process-global slot was overwritten when a second
+ * removal targeted a successor turn before the first turn's terminal was
+ * emitted; the first turn's emit-time match then failed and its
+ * model-unavailable guidance was silently dropped. One entry per turn keeps
+ * each turn's receipt resolvable until its terminal is emitted.
+ * `writeConfirmed` distinguishes a delivered keypress from a failed first
+ * write: an unconfirmed entry lets the critical-key bounded retry / a client
+ * retry re-send, while a confirmed delivery suppresses duplicate keypresses
+ * (a second Ctrl+C can quit an already idle Codex).
+ */
+type ModelRemovalReceiptEntry = ModelRemovalInterruptReceipt & { writeConfirmed?: boolean };
+const modelRemovalReceipts = new Map<string, ModelRemovalReceiptEntry>();
 
 async function handleExactTurnInterrupt(
   requestId: string, turnId: string,
@@ -28381,15 +28397,29 @@ async function handleExactTurnInterrupt(
       return sendCriticalControlKey(interruptKey, () => {
         if (backend !== targetBackend || !isCurrentExact()) return true;
         if (removal) {
-          if (lastModelRemovalInterrupt?.turnId === turnId
-            && lastModelRemovalInterrupt.generation === cliSpawnGeneration) {
+          const existing = modelRemovalReceipts.get(turnId);
+          if (existing && existing.generation === cliSpawnGeneration && existing.writeConfirmed) {
+            // This exact attempt's interrupt key was already delivered (or a
+            // duplicate request raced the recorded write): never inject a
+            // second keypress that could quit an already idle CLI.
             duplicateRemoval = true;
             return true;
           }
-          // Record before the transport write: a lost ACK must not inject a
-          // second keypress that could quit an already idle CLI.
-          lastModelRemovalInterrupt = { turnId, dispatchAttempt: currentBotmuxDispatchAttempt, generation: cliSpawnGeneration };
+          // Record before the transport write so a lost ACK / duplicate
+          // client request cannot double-send after a successful write. An
+          // unconfirmed entry means the previous write failed and the
+          // critical-key retry / client retry is allowed to write again.
+          const receipt: ModelRemovalReceiptEntry = existing
+            ?? { turnId, dispatchAttempt: currentBotmuxDispatchAttempt, generation: cliSpawnGeneration };
+          receipt.turnId = turnId;
+          receipt.dispatchAttempt = currentBotmuxDispatchAttempt;
+          receipt.generation = cliSpawnGeneration;
+          receipt.writeConfirmed = false;
+          modelRemovalReceipts.set(turnId, receipt);
           cliInterruptGeneration++;
+          const writeResult = sendTermActionOnce(targetBackend, interruptKey);
+          receipt.writeConfirmed = writeResult !== false;
+          return writeResult;
         }
         return sendTermActionOnce(targetBackend, interruptKey);
       });
