@@ -15,7 +15,7 @@ import { invalidateGlobalConfigCache } from '../src/global-config.js';
 import * as store from '../src/services/session-store.js';
 import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from '../src/services/sqlite-compat.js';
 import { createBotmuxExecutionCapacityPort } from '../src/workflows/v3/botmux-execution-capacity.js';
-import { prepareExecutionCapacityRequest } from '../src/workflows/v3/execution-capacity-preparation.js';
+import { prepareExecutionCapacityRequest, readExecutionCapacityPreparation } from '../src/workflows/v3/execution-capacity-preparation.js';
 import { validateDag } from '../src/workflows/v3/dag.js';
 import { appendEventDurable } from '../src/workflows/v3/journal.js';
 import { runWorkflow } from '../src/workflows/v3/shared-node-runtime.js';
@@ -89,7 +89,7 @@ describe('durable recovery barriers', () => {
     expect(store.readExecutionCapacityState(APP)!.records[grant.subjectId]).toEqual(before);
   });
 
-  it('holds the scheduler cancellation boundary while exact rollback recovery remains unsettled', async () => {
+  it('publishes cancellation without re-admitting work while exact rollback recovery remains unsettled', async () => {
     vi.useFakeTimers();
     const runId = 'recovery-return-barrier';
     const attemptId = 'work#001/attempts/001';
@@ -123,10 +123,10 @@ describe('durable recovery barriers', () => {
       await vi.advanceTimersByTimeAsync(0);
       expect(recoverUnexecuted).toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(1000);
-      expect(finished, 'false is a retry barrier, not a settled acknowledgement').toBe(false);
-      recovered = true;
-      await vi.advanceTimersByTimeAsync(1000);
       await expect(running).resolves.toMatchObject({ reason: 'terminal', runStatus: 'cancelled' });
+      expect(finished, 'cancellation must not be trapped by a retained recovery duty').toBe(true);
+      expect(recovered).toBe(false);
+      expect(readExecutionCapacityPreparation({ runId, attemptId, attemptDir: input.subject.attemptDir! })).toBeDefined();
     } finally {
       recovered = true;
       await vi.advanceTimersByTimeAsync(1000);
