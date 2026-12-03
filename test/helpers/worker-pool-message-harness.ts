@@ -4,6 +4,7 @@ import { scheduledSessionRun, settleScheduledSessionRun } from '../../src/core/s
 import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.js';
 import { clearWebhookToolCredential, forgetWebhookGitPreDispatchProcesses } from '../../src/core/webhook-tool-credential.js';
 import { loadWorkerPoolFunction } from './worker-pool-function-harness.js';
+import { readHistoricalSink } from '../../src/core/turn-reply-card.js';
 
 // Execute the pool's actual IPC branches without starting a daemon/fleet.
 export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<string, unknown>, asynchronous = false) {
@@ -31,6 +32,14 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // worker-pool function; extracted IPC clauses run under a plain `with(scope)`
   // and cannot see module-scope declarations, so wire the real implementation.
   if (!('clearRemoteTurnTiming' in scope)) scope.clearRemoteTurnTiming = loadWorkerPoolFunction('clearRemoteTurnTiming', scope);
+  // Required-reply terminal settlement crosses these module-level seams. Inject
+  // the real extracted functions without importing worker-pool itself: that
+  // would load the full daemon graph and conflict with isolated test mocks.
+  if (!('INTERNAL_BRIDGE_FINAL_REJECTION' in scope)) scope.INTERNAL_BRIDGE_FINAL_REJECTION = 'output_internal_bridge_text';
+  if (!('readHistoricalSink' in scope)) scope.readHistoricalSink = readHistoricalSink;
+  if (!('requiredReplyDisplayDecision' in scope)) scope.requiredReplyDisplayDecision = loadWorkerPoolFunction('requiredReplyDisplayDecision', scope);
+  if (!('settleCurrentTurnDisplay' in scope)) scope.settleCurrentTurnDisplay = loadWorkerPoolFunction('settleCurrentTurnDisplay', scope);
+  if (!('settleHistoricalTurnDisplay' in scope)) scope.settleHistoricalTurnDisplay = loadWorkerPoolFunction('settleHistoricalTurnDisplay', scope);
   const pool = ts.createSourceFile('worker-pool.ts', readFileSync(new URL('../../src/core/worker-pool.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true);
   const clauses: string[] = [];
   function visit(node: ts.Node) {

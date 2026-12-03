@@ -1,3 +1,9 @@
+import { normalizeOncallSelfImprovementConfig, type OncallSelfImprovementConfig } from '../services/oncall-improvement/policy.js';
+
+function oncallImprovementConfig(raw: unknown): OncallSelfImprovementConfig | null {
+  try { return normalizeOncallSelfImprovementConfig(raw) ?? null; }
+  catch { return null; }
+}
 import { defaultSummaryRangePrefs, summaryRangeFromLegacyContentTriggers } from '../services/summary-range-store.js';
 import { selectionKeyForBot } from '../setup/cli-selection.js';
 import { normalizeReplyFooter } from '../services/reply-footer.js';
@@ -305,6 +311,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
       const parsed = normalizeBotTaskRoutingConfig(j?.taskRouting);
       return parsed.ok ? parsed.value : null;
     })(),
+    oncallSelfImprovement: oncallImprovementConfig(j?.oncallSelfImprovement),
     ownerGroupFollow: j?.ownerGroupFollow && typeof j.ownerGroupFollow === 'object' ? j.ownerGroupFollow : null,
     noProgressNotify: j?.noProgressNotify && typeof j.noProgressNotify === 'object' ? j.noProgressNotify : null,
     promptCache: j?.promptCache && typeof j.promptCache === 'object' ? j.promptCache : null,
@@ -406,6 +413,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
   grantDelegateBots: string[] | undefined;
   archiveCodex: boolean | undefined;
   taskRouting: unknown;
+  oncallSelfImprovement: OncallSelfImprovementConfig | null;
   sessionOwnerReminder: SessionOwnerReminderConfig | null;
 } {
   return {
@@ -435,6 +443,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
     archiveCodex: typeof rawEntry?.archiveCodex === 'boolean' ? rawEntry.archiveCodex : undefined,
     // 离线 bot 也带回已保存的任务分配画像，避免 daemon 离线时 Bot 配置页把画像显示为空。
     taskRouting: rawEntry?.taskRouting,
+    oncallSelfImprovement: oncallImprovementConfig(rawEntry?.oncallSelfImprovement),
     // 离线 Bot 也带回已保存的主人提醒；缺省/非法值保持 null，由编辑器使用共享默认值。
     sessionOwnerReminder: normalizeSessionOwnerReminderConfig(rawEntry?.sessionOwnerReminder) ?? null,
   };

@@ -698,7 +698,12 @@ describe('reply-card runtime eligibility and recovery', () => {
     expect(updateMessage).not.toHaveBeenCalled();
   });
 
-  it('shows the selected runtime on unified cards even with usage off', async () => {
+  it.each([
+    { preferences: {}, visible: true },
+    { preferences: { replyFooterModel: false }, visible: false },
+    { preferences: { replyFooterEnabled: false }, visible: false },
+  ])('applies model visibility $visible to unified cards with usage off', async ({ preferences, visible }) => {
+    Object.assign(bot.config, preferences);
     const ds = session();
     ds.session.cliId = 'codex';
     ds.session.model = 'gpt-5.6-sol';
@@ -713,6 +718,10 @@ describe('reply-card runtime eligibility and recovery', () => {
     await updateTurnReplyCard(ds, 'om_mode', { kind: 'start' }, send);
     const card = JSON.parse(send.mock.calls[0]![0]);
     const line = card.body.elements.find((e: any) => e.element_id === 'botmux_turn_usage');
+    if (!visible) {
+      expect(line).toBeUndefined();
+      return;
+    }
     expect(line?.content).toContain('gpt-5.6-sol');
     expect(line?.content).toMatch(/\bhigh\b/);
     // The native selection must be labelled, even when token usage is off.
