@@ -34,11 +34,24 @@ export function supportsZeroPromptInjectionForBot(
   });
 }
 
+/** Stable code for the adopt zero-injection rejection. Render boundaries map
+ *  this to localized, actionable copy; the message stays the stable English
+ *  reason used by logs and the direct-throw unit assertions. */
+export const CODEX_APP_ADOPT_ZERO_INJECTION_UNSUPPORTED = 'codex_app_adopt_zero_injection_unsupported';
+
+export class CodexAppAdoptZeroInjectionError extends Error {
+  readonly code = CODEX_APP_ADOPT_ZERO_INJECTION_UNSUPPORTED;
+  constructor() {
+    super('Adopt rejected: zero prompt injection requires a CLI with automatic final reply capture');
+    this.name = 'CodexAppAdoptZeroInjectionError';
+  }
+}
+
 /** Check the actual App-thread transport before any takeover writes. */
 export function assertCodexAppAdoptPromptInjection(mode: PromptInjection, cfg: BotConfig): void {
   if (mode === 'none'
     && !supportsZeroPromptInjectionForBot(cfg.existingAppServer?.endpoint ? 'codex' : 'codex-app', cfg)) {
-    throw new Error('Adopt rejected: zero prompt injection requires a CLI with automatic final reply capture');
+    throw new CodexAppAdoptZeroInjectionError();
   }
 }
 

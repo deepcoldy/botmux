@@ -1121,6 +1121,7 @@ export const messages: Record<string, string> = {
   'cmd.codex_app_adopt.thread_not_found': 'Codex App conversation not found: {threadId}',
   'cmd.codex_app_adopt.list_failed': 'Failed to read Codex App conversations: {error}',
   'cmd.codex_app_adopt.success': '📱 Resumed Codex App conversation: {title}',
+  'cmd.codex_app_adopt.zero_injection_unsupported': 'This Codex App transport does not support zero prompt injection (it needs a CLI that captures the final reply automatically). The takeover was not performed; the session and pending input are unchanged. Set this bot’s prompt injection back to default or configure a shared App Server endpoint, and close any session already frozen to zero injection before taking over.',
   'cmd.codex_existing_app_server_adopt.success': '🔗 Shared the existing Codex App conversation: {title}. Lark and Codex App connect to the same thread; BotMux does not start or stop the development-machine App Server.\n\nIf the remote terminal first shows “Hooks need review”, choose “Continue without trusting” in Web Terminal. BotMux never auto-trusts all hooks.',
   'cmd.codex_existing_app_server_adopt.already_attached': 'This topic is already sharing a Codex App conversation. Run `/detach` to disconnect BotMux’s client before choosing another thread, and avoid submitting different tasks from both clients at once.',
   'cmd.oncall.need_group': '/oncall must be used in a group chat (as a new topic).',
