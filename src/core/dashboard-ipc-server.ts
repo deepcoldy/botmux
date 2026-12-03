@@ -14569,7 +14569,10 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         return { write: false, result: { error: 'reasoning_capabilities_unconfirmed' } };
       }
       if (isCustomCodexLauncher && keepUnconfirmedEffort) {
-        availabilityWarning ||= '启动器模型能力暂未确认，已保存的设置保持不变；实际启动只会传递确认支持的思考强度。';
+        // This covers both the unchanged re-save and an edited launcher/model
+        // whose saved effort is unchanged: only the effort is carried over, and
+        // the worker launch gate still drops it when the catalogue cannot vouch.
+        availabilityWarning ||= '启动器模型能力暂未确认，已保存的思考强度暂予保留；实际启动只会传递启动器确认支持的思考强度。';
       }
       if (nextReasoningEffort && effortModels.some(candidate =>
         !(model.toLowerCase() === TRAEX_AUTO_MODEL_ID && candidate && nextTraexAutoModel?.modelSettings && Object.prototype.hasOwnProperty.call(nextTraexAutoModel.modelSettings, candidate)) &&

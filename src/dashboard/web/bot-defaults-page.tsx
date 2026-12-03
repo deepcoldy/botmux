@@ -4187,6 +4187,16 @@ export function BotAgentSection(props: {
         setLauncherCommand(savedWrapperCli ?? '');
         setLauncherTouched(false);
         setLauncherError(null);
+        // The save may have changed the launcher/model shape, while detectedModels
+        // still describes the previous launcher's catalogue. Drop it in this same
+        // batch before launcherTouched=false re-arms the confirmed-catalogue
+        // auto-clear effect: otherwise the stale catalogue can refute the retained
+        // effort for the newly selected model and clear it before the replacement
+        // probe lands, so a second save would silently persist the empty effort.
+        // The bot-row change below re-triggers the catalogue fetch for the saved
+        // shape; the clear effect only runs again once that catalogue answers.
+        setDetectedModels(null);
+        setModelCatalogSettled(false);
         setNativePolicyTouched(false);
         const savedNativePolicy = res.body.nativeSubagentRuntime;
         setNativeModelMode(nativePolicyModeFrom(savedNativePolicy?.model));

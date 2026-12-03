@@ -468,4 +468,98 @@ describe('saved launcher capability adversarial probes', () => {
       if (renderer) act(() => renderer!.unmount());
     }
   });
+
+  it('does not let the previous launcher catalogue clear the retained effort after a launcher+model save', async () => {
+    // R2 P1 regression: the old launcher's confirmed catalogue may list the newly
+    // selected model with fewer levels (new-model only ['low']) while the new
+    // launcher's probe is still unconfirmed. After a successful save the client
+    // resets launcherTouched; the stale catalogue must be invalidated in the same
+    // batch so the auto-clear effect cannot wipe the retained 'high' before the
+    // replacement catalogue answers — otherwise a second save persists ''.
+    const oldCommand = '" /tmp/pr4518-stale-old" -c model_provider=oldgw';
+    const newCommand = '" /tmp/pr4518-stale-new" -c model_provider=newgw';
+    const oldCatalog = {
+      models: ['old-model', 'new-model'], source: 'live', capabilityStatus: 'confirmed',
+      reasoningEffortsByModel: { 'old-model': ['low', 'medium', 'high'], 'new-model': ['low'] },
+      modelCapabilities: [{ slug: 'old-model', serviceTiers: [] }, { slug: 'new-model', serviceTiers: [] }],
+    };
+    const newUnconfirmed = { models: [], source: 'static', capabilityStatus: 'unconfirmed' };
+    const agentRequests: Record<string, unknown>[] = [];
+    let modelsCalls = 0;
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      const u = String(url);
+      const json = (body: unknown) => ({ ok: true, status: 200, json: async () => body });
+      if (u.includes('/api/cli-options/models')) {
+        modelsCalls++;
+        return json(modelsCalls === 1 ? oldCatalog : newUnconfirmed);
+      }
+      if (u.includes('/api/cli-options/availability')) return json({ status: 'available' });
+      if (u.endsWith('/agent')) {
+        agentRequests.push(JSON.parse(String(init?.body ?? '{}')));
+        return json({
+          ok: true, cliId: 'codex', wrapperCli: newCommand, model: 'new-model',
+          reasoningEffort: 'high', selectionKey: 'codex', availabilityWarning: 'warn',
+        });
+      }
+      throw new Error(`unexpected fixture request: ${u}`);
+    });
+    const initialBot = {
+      larkAppId: appId, botName: 'Stale catalog', cliId: 'codex',
+      wrapperCli: oldCommand, model: 'old-model', reasoningEffort: 'high',
+      localLauncherConfigSupported: true, agentSelectionKey: 'codex',
+    } as BotDefaultsRow;
+    function Harness() {
+      const [bot, setBot] = React.useState<BotDefaultsRow>(initialBot);
+      return React.createElement(BotAgentSection, {
+        bot, sessionFallback: 'codex',
+        cliState: { options: [{ id: 'codex', label: 'Codex', modelChoices: [] }], ttadkModelDefault: '', ttadkModelSuggestions: [] },
+        patchBot: (_id: string, patch: Partial<BotDefaultsRow>) => setBot(current => ({ ...current, ...patch })),
+      });
+    }
+    const flush = async (ticks = 16) => {
+      for (let i = 0; i < ticks; i++) {
+        await Promise.resolve();
+        await new Promise(resolve => setTimeout(resolve, 0));
+      }
+    };
+    let renderer: TestRenderer.ReactTestRenderer | undefined;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(React.createElement(Harness));
+        await flush();
+      });
+      const effortValue = () => renderer!.root.findByProps({ dataInput: 'agentReasoningEffort' }).props.value as string;
+      expect(effortValue()).toBe('high');
+
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-input': 'agentLauncherCommand' }).props.onChange({
+          currentTarget: { value: newCommand },
+        });
+        await flush();
+      });
+      await act(async () => {
+        renderer!.root.findAllByProps({ dataInput: 'agentModel' }).pop()!.props.onChange('new-model');
+        await flush();
+      });
+      expect(effortValue()).toBe('high');
+
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-action': 'save-agent' }).props.onClick();
+        await flush(24);
+      });
+      // The stale old catalogue lists new-model only ['low']; without invalidation
+      // this draft is cleared to '' in the same effect flush as the save reset.
+      expect(effortValue()).toBe('high');
+
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-action': 'save-agent' }).props.onClick();
+        await flush(24);
+      });
+      expect(agentRequests.map(request => request.reasoningEffort)).toEqual(['high', 'high']);
+    } finally {
+      if (renderer) act(() => renderer!.unmount());
+      vi.unstubAllGlobals();
+    }
+  });
 });
