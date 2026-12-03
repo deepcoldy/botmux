@@ -69,6 +69,7 @@ export function hasCompletedTurn(ds: DaemonSession, turnId: string, dispatchAtte
   return terminal?.status === 'completed' && terminal.dispatchAttempt === dispatchAttempt;
 }
 const turnStarts = new WeakMap<DaemonSession, Map<string, number>>();
+const turnDispatches = new WeakMap<DaemonSession, Map<string, number>>();
 const excludedActivityAt = new WeakMap<DaemonSession, Map<string, number>>();
 const outcomeSeq = new WeakMap<DaemonSession, number>();
 /** 没写盘的「无最终输出」：它的最终回复晚到时仍可补登成已交付。 */
@@ -112,6 +113,16 @@ export function noteTurnStarted(ds: DaemonSession, turnId: string, at: number = 
 /** 这一轮开始的时刻；daemon 重启前开始的、或已被挤出记录窗口的轮没有。 */
 export function turnStartedAt(ds: DaemonSession, turnId: string): number | undefined {
   return turnStarts.get(ds)?.get(turnId);
+}
+
+/** 实际把这一轮交给 worker / fork 管线的时刻；不含此前的身份准备与持久化等待。 */
+export function noteTurnDispatched(ds: DaemonSession, turnId: string, at: number = Date.now()): void {
+  if (turnId) remember(turnDispatches, ds, turnId, at);
+}
+
+/** 实际转交时刻，只用于覆盖转交后、worker ACK 前的短窗口。 */
+export function turnDispatchedAt(ds: DaemonSession, turnId: string): number | undefined {
+  return turnDispatches.get(ds)?.get(turnId);
 }
 
 let restoredNotices: string[] | undefined;

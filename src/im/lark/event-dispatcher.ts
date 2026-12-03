@@ -650,7 +650,7 @@ async function tryAutoFixScopes(
   bot: BotState,
   brand: Brand,
   names: string[],
-  granted?: { tenant: string[]; user: string[] },
+  options: { granted?: { tenant: string[]; user: string[] }; startupSelfCheckBlocked?: true },
 ): Promise<boolean> {
   const owner = getOwnerOpenId(larkAppId);
   const active = activeScopeRepairs.get(larkAppId);
@@ -658,6 +658,7 @@ async function tryAutoFixScopes(
   active?.cancel.abort();
   if (!owner) return false;
   const requested = registrationScopeBuckets(filterScopeManifest(readDefaultScopeManifest(), names));
+  const { granted } = options;
   const rawMissing = granted ? diffScopeBuckets(requested, granted) : requested;
   const deferredBuckets = bot.config.approvalDeferredScopes;
   const missing = deferredBuckets
@@ -711,10 +712,13 @@ async function tryAutoFixScopes(
     const readback = await readRegistrationScopes({
       appId: larkAppId, appSecret: currentBot.config.larkAppSecret, brand,
     }, missing);
+    const nextCheck = options.startupSelfCheckBlocked
+      ? '此 Bot 下次启动时会重新核验跨 Bot @ 所需权限。如需提前复核，可在维护时运行 `botmux restart`，该命令会重启本机整组 Bot。'
+      : '';
     const detail = !readback
       ? '飞书已返回确认结果，当前无法回读授权状态，请到开放平台检查。'
       : scopeBucketCount(readback.missing) === 0
-        ? `已回读确认 ${readback.grantedCount} 项缺失权限全部补齐。`
+        ? `已回读确认 ${readback.grantedCount} 项缺失权限全部补齐。${nextCheck}`
         : `授权回读仍缺失：${describeMissingScopes(readback.missing)}。请在开放平台检查租户可授权范围。`;
     if (isCurrentOwner()) {
       await dmAdmin(larkAppId, owner, detail, 'scope repair readback', assertCurrentOwner);
@@ -847,7 +851,7 @@ async function checkRequiredScopesOnce(larkAppId: string, isCurrent: () => boole
         if (fixed.kind !== 'failed' || !isCurrent()) return;
       }
       // 自查被拒时无法证明其他权限缺失，先只申请用于自查的权限。
-      if (await tryAutoFixScopes(larkAppId, bot, brand, [SELF_MANAGE_SCOPE]) || !isCurrent()) return;
+      if (await tryAutoFixScopes(larkAppId, bot, brand, [SELF_MANAGE_SCOPE], { startupSelfCheckBlocked: true }) || !isCurrent()) return;
       const selfManageAuthUrl = buildScopeDeepLink(bot.config.larkAppId, SELF_MANAGE_SCOPE, brand);
       const targetAuthUrl = buildScopeDeepLink(bot.config.larkAppId, REQUIRED_BOT_AT_SCOPE, brand);
       logger.warn(
@@ -1047,7 +1051,7 @@ async function checkRequiredScopesOnce(larkAppId: string, isCurrent: () => boole
       }
       if (!underReview) {
         const confirmed = await tryAutoFixScopes(larkAppId, bot, brand,
-          [...missingCritical, ...missingOptional].map(scope => scope.name), grantedScopeBuckets);
+          [...missingCritical, ...missingOptional].map(scope => scope.name), { granted: grantedScopeBuckets });
         if (confirmed || !isCurrent()) return;
       }
     }
