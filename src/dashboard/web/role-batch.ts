@@ -41,6 +41,9 @@ export async function loadEffectiveRoleMap(
     roles.set(key, {
       content: hasEffectiveRole ? String(effectiveContent ?? '') : null,
       source: role.effectiveSource ?? (role.hasRole ? 'chat' : 'none'),
+      ...(role.compositionMode !== undefined && {
+        compositionMode: role.compositionMode === 'replace' || role.compositionMode === 'append' ? role.compositionMode : null,
+      }),
     });
   }
   return roles;
