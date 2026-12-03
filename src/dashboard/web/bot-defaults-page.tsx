@@ -38,7 +38,7 @@ import { SessionGroupNamingRow } from './session-group-naming-row.js';
 import { SubstituteRoutesPanel } from './substitute-routes-panel.js';
 import { DEFAULT_LONG_TASK_REMINDER, normalizeLongTaskReminderConfig } from '../../services/long-task-reminder-policy.js';
 import {
-  evaluateOwnerGroupFollowFilter, MAX_OWNER_GROUP_FOLLOW_RULES, validateOwnerGroupFollowRule,
+  DEFAULT_OWNER_GROUP_FOLLOW_ONCALL_MAX_MEMBERS, evaluateOwnerGroupFollowFilter, MAX_OWNER_GROUP_FOLLOW_RULES, validateOwnerGroupFollowRule,
   type OwnerGroupFollowConfig, type OwnerGroupFollowMatchResult, type OwnerGroupFollowRule,
 } from '../../services/owner-group-follow-policy.js';
 import { OWNER_GROUP_FOLLOW_PRESETS, missingOwnerGroupFollowRules } from './owner-group-follow-rules.js';
@@ -785,8 +785,10 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any): BotDefau
     replyCardMode: body.replyCardMode,
     hiddenStreamingCardButtons: body.hiddenStreamingCardButtons,
     streamingCardFoldedLayout: resolveStreamingCardFoldedLayout(body),
+    streamingCardAutoTitle: body.streamingCardAutoTitle,
     pinStreamingCard: body.pinStreamingCard,
     silentTurnReactions: body.silentTurnReactions,
+    suppressResumeSuccessNotice: body.suppressResumeSuccessNotice,
     codexAppCleanInput: body.codexAppCleanInput,
     codexBrowser: body.codexBrowser,
     codexBrowserAutoApproveOrigins: body.codexBrowserAutoApproveOrigins,
@@ -5533,6 +5535,7 @@ function ownerGroupFollowDraft(config: OwnerGroupFollowConfig | null | undefined
     includeRules: config?.includeRules ?? [],
     excludeRules: config?.excludeRules ?? [],
     excluded: (config?.excludeChatIds ?? []).join('\n'),
+    maxOncallChatMembers: String(config?.maxOncallChatMembers ?? DEFAULT_OWNER_GROUP_FOLLOW_ONCALL_MAX_MEMBERS),
   };
 }
 
@@ -5557,6 +5560,7 @@ function OwnerGroupFollowEditor(props: { bot: BotDefaultsRow; patchBot: PatchBot
     },
   });
   const includeRules = draft.filtered ? draft.includeRules : undefined;
+  const maxOncallChatMembers = Number(draft.maxOncallChatMembers);
   const invalidDraft = draft.filtered && !draft.includeRules.some(rule => !validateOwnerGroupFollowRule(rule))
     ? 'botDefaults.ownerGroupFollowIncludeRequired'
     : [...(includeRules ?? []), ...draft.excludeRules].some(rule => validateOwnerGroupFollowRule(rule))
@@ -5566,6 +5570,7 @@ function OwnerGroupFollowEditor(props: { bot: BotDefaultsRow; patchBot: PatchBot
     excludeChatIds: draft.excluded.split(/\s+/).filter(Boolean),
     includeRules,
     excludeRules: draft.excludeRules.length ? draft.excludeRules : undefined,
+    maxOncallChatMembers: maxOncallChatMembers === DEFAULT_OWNER_GROUP_FOLLOW_ONCALL_MAX_MEMBERS ? undefined : maxOncallChatMembers,
   };
   const updateRules = (list: 'includeRules' | 'excludeRules', rules: OwnerGroupFollowRule[]) => {
     setDraft(current => ({ ...current, [list]: rules }));
@@ -5586,6 +5591,15 @@ function OwnerGroupFollowEditor(props: { bot: BotDefaultsRow; patchBot: PatchBot
       onChange={enabled => { void save({ ...bot.ownerGroupFollow, enabled }); }}
     />
     <p className="bd-section-note">{tr('botDefaults.ownerGroupFollowAuth')}</p>
+    <div className="bd-row"><label>
+      <FieldTitle help={tr('botDefaults.ownerGroupFollowMaxMembersHelp')}>{tr('botDefaults.ownerGroupFollowMaxMembers')}</FieldTitle>
+      <input type="number" min={1} step={1} data-input="ownerGroupFollowMaxOncallChatMembers"
+        value={draft.maxOncallChatMembers} disabled={busy} onChange={event => {
+          const maxOncallChatMembers = event.currentTarget.value;
+          setDraft(current => ({ ...current, maxOncallChatMembers }));
+          setStatus(null);
+        }} />
+    </label></div>
     <div className="ogf-editor">
       <FieldTitle>{tr('botDefaults.ownerGroupFollowScope')}</FieldTitle>
       <div className="ogf-scope" data-owner-group-follow-scope role="group" aria-label={tr('botDefaults.ownerGroupFollowScope')}>
@@ -5627,11 +5641,14 @@ function OwnerGroupFollowEditor(props: { bot: BotDefaultsRow; patchBot: PatchBot
           setStatus(null);
         }} />
     </label></div>
-    <OwnerGroupFollowTester config={draftConfig} invalidDraft={invalidDraft} />
+    <OwnerGroupFollowTester config={draftConfig} invalidDraft={invalidDraft} defaultOncallEnabled={bot.defaultOncall?.enabled === true} />
     <div className="actions">
       <button type="button" data-action="save-owner-group-follow-exclusions" disabled={busy}
         onClick={() => {
           if (invalidDraft) { setStatus({ text: tr(invalidDraft) }); return; }
+          if (!Number.isSafeInteger(maxOncallChatMembers) || maxOncallChatMembers < 1) {
+            setStatus({ text: tr('botDefaults.ownerGroupFollowMaxMembersInvalid') }); return;
+          }
           void save(draftConfig, true);
         }}>
         {tr('botDefaults.save')}
@@ -5719,11 +5736,14 @@ const OWNER_GROUP_FOLLOW_RESULT_KEYS: Record<OwnerGroupFollowMatchResult['reason
   excluded_chat_id: 'botDefaults.ownerGroupFollowTestExcludedId',
 };
 
-function OwnerGroupFollowTester(props: { config: OwnerGroupFollowConfig; invalidDraft?: string }) {
+function OwnerGroupFollowTester(props: { config: OwnerGroupFollowConfig; invalidDraft?: string; defaultOncallEnabled: boolean }) {
   const tr = useT();
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const result = props.invalidDraft ? undefined : evaluateOwnerGroupFollowFilter(props.config, { name, description });
+  const resultKey = result && (props.defaultOncallEnabled && result.matched
+    ? result.reason === 'included_rule' ? 'botDefaults.ownerGroupFollowTestOncallIncluded' : 'botDefaults.ownerGroupFollowTestOncallAll'
+    : OWNER_GROUP_FOLLOW_RESULT_KEYS[result.reason]);
   return <details className="ogf-tester">
     <summary>{tr('botDefaults.ownerGroupFollowTester')}</summary>
     <div className="ogf-test-inputs">
@@ -5736,7 +5756,7 @@ function OwnerGroupFollowTester(props: { config: OwnerGroupFollowConfig; invalid
       </label>
     </div>
     <output className={`ogf-test-result ${result?.matched ? 'is-match' : 'is-skip'}`}>
-      {result ? tr(OWNER_GROUP_FOLLOW_RESULT_KEYS[result.reason], { index: (result.ruleIndex ?? 0) + 1 }) : tr(props.invalidDraft!)}
+      {resultKey ? tr(resultKey, { index: (result?.ruleIndex ?? 0) + 1 }) : tr(props.invalidDraft!)}
     </output>
   </details>;
 }
@@ -7853,8 +7873,10 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
   const [replyMode, setReplyMode] = useState(bot.replyCardMode ?? 'legacy');
   const [hiddenButtons, setHiddenButtons] = useState<StreamingCardButtonId[]>(bot.hiddenStreamingCardButtons ?? []);
   const [foldedLayout, setFoldedLayout] = useState(resolveStreamingCardFoldedLayout(bot));
+  const [autoTitle, setAutoTitle] = useState(bot.streamingCardAutoTitle === true);
   const [pinStreamingCard, setPinStreamingCard] = useState(bot.pinStreamingCard === true);
   const [silentReactions, setSilentReactions] = useState(bot.silentTurnReactions === true);
+  const [quietResumeNotice, setQuietResumeNotice] = useState(bot.suppressResumeSuccessNotice === true);
   const [writableLink, setWritableLink] = useState(bot.writableTerminalLinkInCard === true);
   const [goalStatusCard, setGoalStatusCard] = useState(bot.goalStatusCard === true);
   const [followUpReply, setFollowUpReply] = useState(bot.followUpReply === true);
@@ -7876,8 +7898,10 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
     setReplyMode(bot.replyCardMode ?? 'legacy');
     setHiddenButtons(bot.hiddenStreamingCardButtons ?? []);
     setFoldedLayout(resolveStreamingCardFoldedLayout(bot));
+    setAutoTitle(bot.streamingCardAutoTitle === true);
     setPinStreamingCard(bot.pinStreamingCard === true);
     setSilentReactions(bot.silentTurnReactions === true);
+    setQuietResumeNotice(bot.suppressResumeSuccessNotice === true);
     setWritableLink(bot.writableTerminalLinkInCard === true);
     setGoalStatusCard(bot.goalStatusCard === true);
     setFollowUpReply(bot.followUpReply === true);
@@ -7889,7 +7913,7 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
     setCotEnabled(bot.cotEnabled !== false);
     setShowTools(bot.replyCardShowTools !== false);
     setNativeCot(bot.replyCardNativeCot === true);
-  }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.pinStreamingCard, bot.privateCard, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.cotEnabled, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.silentTurnReactions, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
+  }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.streamingCardAutoTitle, bot.pinStreamingCard, bot.privateCard, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.cotEnabled, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
 
   async function savePatch(patch: CardPrefPatch, key: string, rollback?: () => void): Promise<void> {
     await saveBotField({
@@ -7996,6 +8020,20 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
             />
             <p role="status" data-card-pref-moot className="bd-card-mode-note">{tr('botDefaults.manualCardHint')}</p>
           </div>
+          <ToggleRow
+            checked={quietResumeNotice}
+            disabled={busy !== null}
+            supported={supports('suppressResumeSuccessNotice')}
+            dataAction="toggle-quiet-resume-notice"
+            title={tr('botDefaults.suppressResumeSuccessNotice')}
+            description={tr('botDefaults.suppressResumeSuccessNoticeDescription')}
+            help={tr('botDefaults.suppressResumeSuccessNoticeHelp')}
+            onChange={checked => {
+              const previous = quietResumeNotice;
+              setQuietResumeNotice(checked);
+              void savePatch({ suppressResumeSuccessNotice: checked }, 'quiet-resume-notice', () => setQuietResumeNotice(previous));
+            }}
+          />
           <ToggleRow
             checked={goalStatusCard}
             disabled={busy !== null}
@@ -8106,6 +8144,19 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
               const previous = foldedLayout;
               setFoldedLayout(checked);
               void savePatch({ streamingCardFoldedLayout: checked }, 'folded-layout', () => setFoldedLayout(previous));
+            }}
+          />
+          <ToggleRow
+            checked={autoTitle}
+            disabled={busy !== null}
+            supported={!props.supportedFields} dataAction="toggle-streaming-card-auto-title"
+            title={tr('botDefaults.streamingCardAutoTitle')}
+            description={tr('botDefaults.streamingCardAutoTitleDescription')}
+            help={tr('botDefaults.streamingCardAutoTitleHelp')}
+            onChange={checked => {
+              const previous = autoTitle;
+              setAutoTitle(checked);
+              void savePatch({ streamingCardAutoTitle: checked }, 'auto-title', () => setAutoTitle(previous));
             }}
           />
           <div className="bd-card-button-grid" data-card-button-grid>

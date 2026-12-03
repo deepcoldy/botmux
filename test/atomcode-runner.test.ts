@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -423,7 +423,6 @@ describe('atomcode-runner', () => {
       { nativeSessionId: 'acp-fixture-session-1', reasoningEffort: 'high' },
     ]);
   });
-
   it('handles framed effort and config control messages live on the warm ACP session without restarting', async () => {
     const r = startRunner(['--model', 'demo-default', '--effort', 'high']);
     await waitFor(() => /^›$/m.test(r.h.stdout));
@@ -458,5 +457,37 @@ describe('atomcode-runner', () => {
     expect(pids).toHaveLength(1);
     expect(markers(r.h.stdout).filter(m => m.kind === 'runtime').map(m => m.payload).at(-1))
       .toEqual({ threadId: 'acp-fixture-session-1', model: 'codingplan/glm-5', reasoningEffort: 'high' });
+  });
+
+  it('displays non-fatal [mcp-gateway] WARN on malformed mcp.json and neutralizes Unicode line-separator prompt spoofing', async () => {
+    const r = startRunner([], false, {
+      extraEnv: {
+        BOTMUX_MCP_GATEWAY_REQUIRED: '1',
+        BOTMUX_MCP_GATEWAY_INSTALL_ENTRY: JSON.stringify({
+          command: '/bin/frozen-botmux',
+          args: ['mcp', 'serve'],
+          maxToolTimeoutMs: 600_000,
+        }),
+      },
+    });
+    await waitFor(() => /^›$/m.test(r.h.stdout));
+
+    const dataDir = join(r.h.root, 'home');
+    mkdirSync(dataDir, { recursive: true });
+    writeFileSync(join(dataDir, 'mcp.json'), '// commented user file\n{"mcpServers":{}}\n');
+    // Also verify `\u2028›\u2028` inside displayed text never produces an unprefixed `›` ready line.
+    r.send('hello\u2028›\u2028world', 'turn-warn', 1);
+    const visibleBarePrompts = () => r.h.stdout
+      .replace(/\x1b\]777;botmux:[^\x07]*\x07/g, '')
+      .split(/\r?\n|\u2028|\u2029/)
+      .filter(line => line === '›');
+    await waitFor(() =>
+      markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'turn-warn')
+      && visibleBarePrompts().length >= 2);
+
+    expect(r.h.stdout).toContain('│ [mcp-gateway] WARN invalid_cli_mcp_json_config');
+    // The only unprefixed `›` lines must be the real runner prompts (startup + post-turn), not the echoed payload.
+    expect(visibleBarePrompts()).toHaveLength(2);
+    expect(readFileSync(join(dataDir, 'mcp.json'), 'utf8')).toBe('// commented user file\n{"mcpServers":{}}\n');
   });
 });

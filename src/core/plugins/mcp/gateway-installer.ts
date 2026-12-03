@@ -1,6 +1,17 @@
-import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { parse as parseToml } from 'smol-toml';
 import type { CliAdapter, McpGatewayInstallSpec } from '../../../adapters/cli/types.js';
@@ -20,6 +31,7 @@ import { effectiveMcpGatewayMaxToolTimeoutMs } from './runtime-options.js';
 
 const GATEWAY_START = '# >>> botmux mcp gateway';
 const GATEWAY_END = '# <<< botmux mcp gateway';
+const MAX_MCP_JSON_BYTES = 1024 * 1024;
 
 export interface GatewayEntryReport {
   cliId: string;
@@ -35,17 +47,18 @@ export interface GatewayEntry {
 }
 
 export function defaultGatewayEntry(): GatewayEntry {
-  // Canonicalize $HOME: on a symlinked-home host (/home/u → /data00/home/u) the
-  // lexical path is written into the CLI's MCP config, but the file sandbox binds
-  // only CANONICAL exec dirs — the lexical /home/u prefix doesn't exist in the
-  // bwrap root, so codex/opencode's `botmux mcp serve` launch fails with
-  // "No such file or directory" and MCP startup aborts. realpath the home root
-  // so the command path lands on a bound dir. Same file off-sandbox, so it's a
-  // safe no-op on non-symlinked hosts.
+  // Canonicalize $HOME and explicit BOTMUX_BIN_PATH: on a symlinked-home host
+  // (/home/u → /data00/home/u) a lexical path written into the CLI's MCP config
+  // misses bwrap's canonical exec mounts, causing `botmux mcp serve` ENOENT.
   let home = homedir();
   try { home = realpathSync(home); } catch { /* keep lexical if unresolvable */ }
+  const envBin = process.env.BOTMUX_BIN_PATH?.trim();
+  let command = envBin || join(home, '.botmux', 'bin', 'botmux');
+  if (envBin) {
+    try { command = realpathSync(envBin); } catch { /* keep lexical if unresolvable */ }
+  }
   return {
-    command: process.env.BOTMUX_BIN_PATH ?? join(home, '.botmux', 'bin', 'botmux'),
+    command,
     args: ['mcp', 'serve'],
     maxToolTimeoutMs: effectiveMcpGatewayMaxToolTimeoutMs(readGlobalConfig().mcpGatewayMaxToolTimeoutMs),
   };
@@ -278,12 +291,70 @@ interface JsonConfigSnapshot {
   raw: string | undefined;
 }
 
+/**
+ * Safely read a CLI MCP JSON config without following a leaf symlink, blocking
+ * on a FIFO/pipe, or reading an unbounded device/file into host memory.
+ * Returns `undefined` only when the leaf path truly does not exist (`ENOENT`).
+ */
+function readSafeRegularJsonFileSync(path: string): string | undefined {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT') return undefined;
+    if (code === 'ELOOP' || code === 'EISDIR' || code === 'ENXIO' || code === 'EOPNOTSUPP') {
+      throw new Error('cli_mcp_json_unsafe_file');
+    }
+    throw err;
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > MAX_MCP_JSON_BYTES) {
+      throw new Error('cli_mcp_json_unsafe_file');
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const buf = Buffer.allocUnsafe(64 * 1024);
+    while (true) {
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      total += n;
+      if (total > MAX_MCP_JSON_BYTES) {
+        throw new Error('cli_mcp_json_unsafe_file');
+      }
+      chunks.push(Buffer.from(buf.subarray(0, n)));
+    }
+    return Buffer.concat(chunks, total).toString('utf8');
+  } finally {
+    try { closeSync(fd); } catch { /* ignore */ }
+  }
+}
+
+function assertSafeJsonWriteTarget(path: string): void {
+  try {
+    const st = lstatSync(path);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new Error('cli_mcp_json_unsafe_file');
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return;
+    throw err;
+  }
+}
+
 function readJsonConfigSnapshot(path: string, allowEmpty = false): JsonConfigSnapshot {
-  if (!existsSync(path)) return { data: {}, raw: undefined };
-  const raw = readFileSync(path, 'utf-8');
+  const raw = readSafeRegularJsonFileSync(path);
+  if (raw === undefined) return { data: {}, raw: undefined };
   const text = raw.replace(/^\uFEFF/, '');
   if (allowEmpty && text.trim() === '') return { data: {}, raw };
-  const parsed = JSON.parse(text);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    // Never forward raw V8 SyntaxError snippets (which quote file contents).
+    throw new Error('invalid_cli_mcp_json_config');
+  }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('invalid_cli_mcp_json_config');
   return { data: parsed as Record<string, unknown>, raw };
 }
@@ -322,6 +393,21 @@ function antigravityGatewayJsonValue(entry: GatewayEntry): Record<string, unknow
   };
 }
 
+function atomcodeGatewayJsonValue(entry: GatewayEntry): Record<string, unknown> {
+  return {
+    args: entry.args,
+    command: entry.command,
+    disabled: false,
+    env: {
+      // AtomCode inherits the owning CLI process env into stdio MCP children.
+      // Keep forwarded session/socket keys unset here so standalone runs stay clean
+      // while managed Botmux sessions inherit the live gateway env automatically.
+      [MCP_GATEWAY_OWNER_ENV]: '1',
+    },
+    timeout_ms: effectiveMcpGatewayMaxToolTimeoutMs(entry.maxToolTimeoutMs),
+  };
+}
+
 function ensureClaudeEntry(path: string, entry: GatewayEntry): boolean {
   const data = parseJsonConfig(path);
   const servers = data.mcpServers && typeof data.mcpServers === 'object' && !Array.isArray(data.mcpServers)
@@ -330,45 +416,72 @@ function ensureClaudeEntry(path: string, entry: GatewayEntry): boolean {
   const desired = gatewayJsonValue(entry);
   if (JSON.stringify(servers.botmux) === JSON.stringify(desired)) return false;
   data.mcpServers = { ...servers, botmux: desired };
+  assertSafeJsonWriteTarget(path);
   mkdirSync(dirname(path), { recursive: true });
-  atomicWriteFileSync(path, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
+  atomicWriteFileSync(path, `${JSON.stringify(data, null, 2)}\n`, {
+    mode: 0o600,
+    followTargetSymlink: false,
+  });
   return true;
 }
 
-function antigravityServers(data: Record<string, unknown>): Record<string, unknown> {
+function managedJsonServers(data: Record<string, unknown>): Record<string, unknown> {
   if (data.mcpServers !== undefined && (!data.mcpServers || typeof data.mcpServers !== 'object' || Array.isArray(data.mcpServers))) {
     throw new Error('invalid_cli_mcp_json_config');
   }
   return (data.mcpServers as Record<string, unknown> | undefined) ?? {};
 }
 
-function ensureAntigravityEntry(path: string, entry: GatewayEntry): boolean {
-  // agy's initial migration creates a 0-byte `~/.gemini/config/mcp_config.json`
-  // that `agy mcp list/add` itself treats as empty `{}`; accept whitespace-only
-  // files while still rejecting malformed non-empty JSON or non-object servers.
-  const desired = antigravityGatewayJsonValue(entry);
-  // agy rewrites the whole file too and does not participate in Botmux's lock.
+function ensureManagedJsonServerEntry(path: string, desired: Record<string, unknown>): boolean {
+  // Both agy (initial migration) and atomcode accept a 0-byte / whitespace-only
+  // config as empty `{}`; accept whitespace-only files while still rejecting
+  // malformed non-empty JSON, JSONC comments, or non-object `mcpServers`.
+  // The CLI may also rewrite the whole file without participating in Botmux's lock.
   // Discard a stale merge when the pre-rename read observes an external write;
   // after bounded conflicts, warn without overwriting the user's latest file.
-  // This is BEST-EFFORT, not no-clobber CAS: an agy rename landing after the
-  // final comparison can still be replaced (concurrent agy writers race the
+  // This is BEST-EFFORT, not no-clobber CAS: an external rename landing after the
+  // final comparison can still be replaced (concurrent CLI writers race the
   // same way). A strict guarantee requires a shared writer/locking protocol.
   for (let attempt = 0; attempt < 3; attempt++) {
     const before = readJsonConfigSnapshot(path, true);
-    const servers = antigravityServers(before.data);
+    const servers = managedJsonServers(before.data);
     if (isDeepStrictEqual(servers.botmux, desired)) return false;
     const next = {
       ...before.data,
       mcpServers: { ...servers, botmux: desired },
     };
     const beforeWrite = readJsonConfigSnapshot(path, true);
-    antigravityServers(beforeWrite.data);
+    managedJsonServers(beforeWrite.data);
     if (beforeWrite.raw !== before.raw) continue;
+    assertSafeJsonWriteTarget(path);
     mkdirSync(dirname(path), { recursive: true });
-    atomicWriteFileSync(path, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+    atomicWriteFileSync(path, `${JSON.stringify(next, null, 2)}\n`, {
+      mode: 0o600,
+      followTargetSymlink: false,
+    });
     return true;
   }
   throw new Error('cli_mcp_json_config_changed');
+}
+
+function ensureAntigravityEntry(path: string, entry: GatewayEntry): boolean {
+  return ensureManagedJsonServerEntry(path, antigravityGatewayJsonValue(entry));
+}
+
+function ensureAtomcodeEntry(path: string, entry: GatewayEntry): boolean {
+  const desired = atomcodeGatewayJsonValue(entry);
+  // Fast read-only pre-check: avoid creating a lock file (or failing on a
+  // read-only mount) when the target config already carries the exact entry.
+  const precheck = readJsonConfigSnapshot(path, true);
+  if (precheck.raw !== undefined) {
+    const servers = managedJsonServers(precheck.data);
+    if (isDeepStrictEqual(servers.botmux, desired)) return false;
+  }
+  mkdirSync(dirname(path), { recursive: true });
+  // Canonicalize the parent directory for the lock target so daemon ensureCliEnv,
+  // host worker pre-spawn, and canonicalized runner processes share one lock.
+  const lockTarget = join(canonicalOrResolved(dirname(path)), basename(path));
+  return withFileLockSync(lockTarget, () => ensureManagedJsonServerEntry(path, desired));
 }
 
 function isOwnedJsonEntry(value: unknown): boolean {
@@ -378,7 +491,7 @@ function isOwnedJsonEntry(value: unknown): boolean {
     && (env as Record<string, unknown>)[MCP_GATEWAY_OWNER_ENV] === '1';
 }
 
-function isOwnedAntigravityEntry(value: unknown): boolean {
+function isOwnedEnabledJsonEntry(value: unknown): boolean {
   return isOwnedJsonEntry(value) && (value as Record<string, unknown>).disabled !== true;
 }
 
@@ -405,6 +518,9 @@ export function ensureGatewayEntry(
       case 'antigravity-json':
         changed = ensureAntigravityEntry(path, entry);
         break;
+      case 'atomcode-json':
+        changed = ensureAtomcodeEntry(path, entry);
+        break;
       default: {
         const _exhaustive: never = spec.format;
         throw new Error(`unsupported_mcp_gateway_format:${String(_exhaustive)}`);
@@ -428,23 +544,26 @@ export function inspectGatewayEntry(
   if (!spec) return { cliId: adapter.id, state: 'adapter-required' };
   const path = configPath(spec);
   try {
-    if (!existsSync(path)) return { cliId: adapter.id, state: 'absent', configPath: path };
     let configured: boolean;
     switch (spec.format) {
       case 'codex-toml':
+        if (!existsSync(path)) return { cliId: adapter.id, state: 'absent', configPath: path };
         configured = hasCodexBotmuxTable(readFileSync(path, 'utf-8'));
         break;
       case 'claude-json': {
-        const data = parseJsonConfig(path);
-        const servers = data.mcpServers;
+        const snap = readJsonConfigSnapshot(path);
+        if (snap.raw === undefined) return { cliId: adapter.id, state: 'absent', configPath: path };
+        const servers = snap.data.mcpServers;
         configured = !!servers && typeof servers === 'object' && !Array.isArray(servers)
           && isOwnedJsonEntry((servers as Record<string, unknown>).botmux);
         break;
       }
-      case 'antigravity-json': {
-        const data = parseJsonConfig(path, true);
-        const servers = antigravityServers(data);
-        configured = isOwnedAntigravityEntry(servers.botmux);
+      case 'antigravity-json':
+      case 'atomcode-json': {
+        const snap = readJsonConfigSnapshot(path, true);
+        if (snap.raw === undefined) return { cliId: adapter.id, state: 'absent', configPath: path };
+        const servers = managedJsonServers(snap.data);
+        configured = isOwnedEnabledJsonEntry(servers.botmux);
         break;
       }
       default: {
@@ -484,12 +603,15 @@ function frozenAcpGatewayEntry(env: NodeJS.ProcessEnv): GatewayEntry {
     const raw = env[MCP_GATEWAY_INSTALL_ENTRY_ENV];
     if (!raw) return defaultGatewayEntry();
     const parsed = JSON.parse(raw) as Partial<GatewayEntry>;
-    if (typeof parsed.command !== 'string' || !parsed.command
-      || !Array.isArray(parsed.args) || !parsed.args.every(arg => typeof arg === 'string')) {
+    const command = typeof parsed.command === 'string' ? parsed.command.trim() : '';
+    if (!command || !isAbsolute(command)
+      || !Array.isArray(parsed.args)
+      || parsed.args.length === 0
+      || !parsed.args.every(arg => typeof arg === 'string' && arg.length > 0)) {
       return defaultGatewayEntry();
     }
     return {
-      command: parsed.command,
+      command,
       args: [...parsed.args],
       maxToolTimeoutMs: effectiveMcpGatewayMaxToolTimeoutMs(parsed.maxToolTimeoutMs),
     };
@@ -550,4 +672,52 @@ export function ensureEffectiveHomeGatewayEntry(
       warning: err instanceof Error ? err.message : String(err),
     };
   }
+}
+
+function resolveAtomcodeGatewayConfigPath(env: NodeJS.ProcessEnv): string | undefined {
+  // Mirror atomcodeDataDir + native atomcode: preserve literal whitespace in
+  // non-blank HOME, only expand leading `~/`, and never write to relative paths.
+  const effectiveHome = env.HOME?.trim() ? env.HOME : homedir();
+  const configured = env.ATOMCODE_HOME?.trim();
+  if (configured) {
+    if (configured.startsWith('~/')) {
+      return isAbsolute(effectiveHome) ? join(effectiveHome, configured.slice(2), 'mcp.json') : undefined;
+    }
+    return isAbsolute(configured) ? join(configured, 'mcp.json') : undefined;
+  }
+  return isAbsolute(effectiveHome) ? join(effectiveHome, '.atomcode', 'mcp.json') : undefined;
+}
+
+/**
+ * Ensure `<ATOMCODE_HOME>/mcp.json` (or `<HOME>/.atomcode/mcp.json`) for a
+ * managed AtomCode launch environment before spawning or reattaching.
+ * Prefers the spawn-frozen gateway entry when present in `env`.
+ */
+export function ensureAtomcodeGatewayForEnv(
+  adapter: Pick<CliAdapter, 'id' | 'mcpGateway'>,
+  env: NodeJS.ProcessEnv,
+  entry?: GatewayEntry,
+): GatewayEntryReport | undefined {
+  const spec = adapter.mcpGateway;
+  if (!spec || spec.format !== 'atomcode-json') return undefined;
+  const targetPath = resolveAtomcodeGatewayConfigPath(env);
+  if (!targetPath) return undefined;
+  const desiredEntry = entry ?? frozenAcpGatewayEntry(env);
+  return ensureGatewayEntry(
+    { id: adapter.id, mcpGateway: { ...spec, configPath: targetPath } },
+    desiredEntry,
+  );
+}
+
+/**
+ * Ensure `<ATOMCODE_HOME>/mcp.json` before spawning an `atomcode acp` process
+ * when this session has an active Botmux MCP Gateway host (`REQUIRED=1`).
+ */
+export function ensureAtomcodeGatewayForAcpSession(
+  adapter: Pick<CliAdapter, 'id' | 'mcpGateway'>,
+  env: NodeJS.ProcessEnv,
+  entry?: GatewayEntry,
+): GatewayEntryReport | undefined {
+  if (env[MCP_GATEWAY_REQUIRED_ENV] !== '1') return undefined;
+  return ensureAtomcodeGatewayForEnv(adapter, env, entry);
 }
