@@ -1759,6 +1759,9 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   replyDelivery?: 'send' | 'transcript';
   /** Persist and recover final replies to this bot's ordinary human IM turns. */
   durableImReplies?: boolean;
+  /** Exact texts reserved for internal use by this bot's ordinary IM bridge.
+   * Applies to terminal-backed turns with durableImReplies enabled. */
+  imBridgeFinalExcludedTexts?: string[];
   /** Opt in to one evidence-only recovery of a missing Codex reply on direct human IM. */
   imEmptyReplyRecovery?: boolean;
   turnResults?: { enabled: boolean };
@@ -5009,6 +5012,10 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       topicUnavailablePolicy: entry.topicUnavailablePolicy === 'stop' ? 'stop' : undefined,
       replyDelivery: entry.replyDelivery === 'transcript' || entry.replyDelivery === 'send' ? entry.replyDelivery : undefined,
       durableImReplies: entry.durableImReplies === true || undefined,
+      imBridgeFinalExcludedTexts: Array.isArray(entry.imBridgeFinalExcludedTexts)
+        ? [...new Set<string>(entry.imBridgeFinalExcludedTexts.flatMap((text: unknown) =>
+          typeof text === 'string' && text.trim() ? [text.trim()] : []))]
+        : undefined,
       imEmptyReplyRecovery: entry.imEmptyReplyRecovery === true || undefined,
       promptInjection: entry.promptInjection === 'none' ? 'none' : undefined,
       // Legacy `envelopeInjection` ('auto' | 'off') keys in existing bots.json
