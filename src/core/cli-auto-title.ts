@@ -4,7 +4,7 @@ import { normalizeSessionTitle } from './session-board.js';
 import { hasManualSessionTitle } from './session-title-content.js';
 import { readAntigravityConversationTitle } from '../services/antigravity-discovery.js';
 import { findLatestClaudeTitles } from '../services/resumable-session-discovery.js';
-import { resolveSessionTranscriptPath } from '../services/transcript-resolver.js';
+import { resolveSessionTranscriptPath, type ResolvedTranscriptPath } from '../services/transcript-resolver.js';
 
 const BOTMUX_LARK_TITLE_PREFIX_RE = /^\[BotMux·Lark\]\s*/;
 
@@ -17,6 +17,23 @@ function isClaudeFamilyAutoTitleCli(cliId: string): cliId is CliId {
 export function normalizeCliAutoTitle(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
   return normalizeSessionTitle(raw.trimStart().replace(BOTMUX_LARK_TITLE_PREFIX_RE, '')) ?? undefined;
+}
+
+type CliTitleEpisodeState = Pick<Session, 'cliSessionId' | 'cliTitleNativeSessionId'>;
+
+/** Automatic and CLI-canonical card titles are meaningful only for the native
+ *  conversation that produced them. `/clear`, `/resume` and native fork change
+ *  that conversation without changing the BotMux session or its canonical
+ *  `session.title`, so card rendering needs an explicit episode association. */
+function cliTitleMatchesCurrentNativeSession(session: CliTitleEpisodeState): boolean {
+  return !!session.cliSessionId && session.cliTitleNativeSessionId === session.cliSessionId;
+}
+
+export function currentCliAutoTitle(
+  session: Pick<Session, 'cliAutoTitle' | 'cliSessionId' | 'cliTitleNativeSessionId'>,
+): string | undefined {
+  if (!cliTitleMatchesCurrentNativeSession(session)) return undefined;
+  return normalizeCliAutoTitle(session.cliAutoTitle);
 }
 
 /**
@@ -45,7 +62,7 @@ export function pickClaudeAutoTitle(titles: { customTitle?: string; aiTitle?: st
  *   4. Fallback to `currentTurnTitle || session.title || fallbackCliName`
  */
 export function resolveStreamingCardTitle(
-  session: Pick<Session, 'title' | 'titleSource' | 'cliAutoTitle' | 'nativeSessionTitleUserDefined'>,
+  session: Pick<Session, 'title' | 'titleSource' | 'cliAutoTitle' | 'cliSessionId' | 'cliTitleNativeSessionId' | 'nativeSessionTitleUserDefined'>,
   currentTurnTitle: string | undefined,
   fallbackCliName: string,
   options?: { autoTitle?: boolean },
@@ -57,9 +74,9 @@ export function resolveStreamingCardTitle(
     const manual = normalizeSessionTitle(session.title);
     if (manual) return manual;
   }
-  const auto = normalizeCliAutoTitle(session.cliAutoTitle);
+  const auto = currentCliAutoTitle(session);
   if (auto) return auto;
-  if (session.titleSource === 'cli') {
+  if (session.titleSource === 'cli' && cliTitleMatchesCurrentNativeSession(session)) {
     const cliCanonical = normalizeCliAutoTitle(session.title);
     if (cliCanonical) return cliCanonical;
   }
@@ -73,13 +90,16 @@ export function resolveStreamingCardTitle(
  * and differs from the previously recorded `cliAutoTitle`.
  */
 export function applyCliAutoTitleToSession(
-  session: Pick<Session, 'cliAutoTitle' | 'nativeSessionTitleUserDefined' | 'titleSource'>,
+  session: Pick<Session, 'cliAutoTitle' | 'cliSessionId' | 'cliTitleNativeSessionId' | 'nativeSessionTitleUserDefined' | 'titleSource'>,
   rawTitle: unknown,
 ): { changed: boolean; title?: string } {
   if (hasManualSessionTitle(session)) return { changed: false };
   const title = normalizeCliAutoTitle(rawTitle);
-  if (!title || session.cliAutoTitle === title) return { changed: false };
+  if (!title || (session.cliAutoTitle === title && session.cliTitleNativeSessionId === session.cliSessionId)) {
+    return { changed: false };
+  }
   session.cliAutoTitle = title;
+  session.cliTitleNativeSessionId = session.cliSessionId;
   return { changed: true, title };
 }
 
@@ -97,6 +117,24 @@ export function cliSupportsLiveAutoTitlePolling(cliId: string | undefined): bool
   return cliId === 'antigravity' || (!!cliId && isClaudeFamilyAutoTitleCli(cliId));
 }
 
+/** Read a resolved Claude transcript without dropping its CLI-writable-tree
+ *  security scope. Exported so the resolver→open boundary can be exercised with
+ *  a deterministic post-validation replacement; production enters through
+ *  {@link readLiveCliAutoTitle}. */
+export async function readClaudeAutoTitleFromTranscript(
+  resolved: ResolvedTranscriptPath | undefined,
+): Promise<string | undefined> {
+  if (!resolved || resolved.kind !== 'claude') return undefined;
+  try {
+    const titles = await findLatestClaudeTitles(resolved.path, {
+      writableTreeRoot: resolved.writableTreeRoot,
+    });
+    return pickClaudeAutoTitle(titles);
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Best-effort read of the latest native AI-summarized title for a live session.
  * Uses local CLI metadata/transcripts only — never spawns a CLI or LLM call.
@@ -110,28 +148,24 @@ export async function readLiveCliAutoTitle(query: LiveCliAutoTitleQuery): Promis
   }
   if (isClaudeFamilyAutoTitleCli(query.cliId)) {
     const cliId = query.cliId;
-    const transcriptPath = query.claudeTranscriptPath ?? (() => {
+    let resolved: ResolvedTranscriptPath | undefined;
+    if (query.claudeTranscriptPath) {
+      resolved = { path: query.claudeTranscriptPath, kind: 'claude' };
+    } else {
       try {
-        const resolved = resolveSessionTranscriptPath({
+        resolved = resolveSessionTranscriptPath({
           cliId,
           sessionId: query.sessionId,
           cliSessionId: query.cliSessionId,
           cwd: query.cwd,
           larkAppId: query.larkAppId,
           fresh: true,
-        });
-        return resolved?.kind === 'claude' ? resolved.path : undefined;
+        }) ?? undefined;
       } catch {
         return undefined;
       }
-    })();
-    if (!transcriptPath) return undefined;
-    try {
-      const titles = await findLatestClaudeTitles(transcriptPath);
-      return pickClaudeAutoTitle(titles);
-    } catch {
-      return undefined;
     }
+    return readClaudeAutoTitleFromTranscript(resolved);
   }
   return undefined;
 }
@@ -186,8 +220,11 @@ export function createCliAutoTitlePoller(deps: CliAutoTitlePollerDeps): CliAutoT
     trigger() {
       if (disposed) return;
       cancelTimer();
-      if (!deps.isEligible()) return;
       const myCycle = ++cycleId;
+      // Trigger is also the cancellation edge when a live config toggle makes
+      // the poller ineligible. Advancing the generation BEFORE that check
+      // invalidates an in-flight read even if the switch is quickly re-enabled.
+      if (!deps.isEligible()) return;
       const baseline = normalizeCliAutoTitle(deps.getCurrentTitle());
       let attempt = 0;
 

@@ -63,6 +63,7 @@ import {
 } from './pin-streaming-card-change.js';
 import { notifyFollowUpReplyChanged } from './follow-up-reply-change.js';
 import { notifyFoldBackgroundUpdatesChanged } from './fold-background-updates-change.js';
+import { notifyStreamingCardAutoTitleChanged } from './streaming-card-auto-title-change.js';
 import {
   cliModelMayKeepReasoningEffort,
   cliModelSupportsReasoningEffort,
@@ -912,6 +913,9 @@ async function applyConfigFieldInternal(
   if (spec.configKey === 'followUpReply') notifyFollowUpReplyChanged(larkAppId, bot.config.followUpReply === true);
   if (spec.configKey === 'foldBackgroundUpdates') {
     notifyFoldBackgroundUpdatesChanged(larkAppId, bot.config.foldBackgroundUpdates === true);
+  }
+  if (spec.configKey === 'streamingCardAutoTitle') {
+    notifyStreamingCardAutoTitleChanged(larkAppId, bot.config.streamingCardAutoTitle === true);
   }
   logger.info(`[config:${larkAppId}] set ${spec.key}: ${oldText} -> ${newText}${cleared ? ` (cleared unsupported ${formatClearedRemoteRunnerOptions(cleared, ', ')})` : ''}`);
   return { ok: true, oldText, newText, effect: spec.effect, ...(cleared ? { cleared } : {}) };

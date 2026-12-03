@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,6 +10,10 @@ import {
   registerFoldBackgroundUpdatesChangeHandler,
 } from '../src/services/fold-background-updates-change.js';
 import { botDefaultsPayload } from '../src/dashboard/bot-payload.js';
+import {
+  broadcastStreamingCardAutoTitleChange,
+  registerStreamingCardAutoTitleChangeHandler,
+} from '../src/services/streaming-card-auto-title-change.js';
 
 const previousBotsConfig = process.env.BOTS_CONFIG;
 const tempDirs: string[] = [];
@@ -353,5 +357,39 @@ describe('streamingCardAutoTitle bot switch persistence and /config alignment', 
     expect((await applyConfigField('cli_title_off', field, false)).ok).toBe(true);
     expect(getBotCardPrefs('cli_title_off').streamingCardAutoTitle).toBe(false);
     expect(f.read()[0]).not.toHaveProperty('streamingCardAutoTitle');
+  });
+
+  it('uses one post-write notification for Dashboard and /botconfig after live config is updated', async () => {
+    fixture();
+    const observed: Array<{ enabled: boolean; inMemory: boolean | undefined }> = [];
+    const unregister = registerStreamingCardAutoTitleChangeHandler((appId, enabled) => {
+      expect(appId).toBe('cli_title_off');
+      observed.push({ enabled, inMemory: getBot(appId).config.streamingCardAutoTitle });
+    });
+    try {
+      await updateBotCardPrefs('cli_title_off', { streamingCardAutoTitle: true });
+      await applyConfigField('cli_title_off', findConfigField('streamingCardAutoTitle')!, false);
+      await updateBotCardPrefs('cli_title_off', { goalStatusCard: true });
+    } finally {
+      unregister();
+    }
+    expect(observed).toEqual([
+      { enabled: true, inMemory: true },
+      { enabled: false, inMemory: undefined },
+    ]);
+  });
+
+  it('triggers and repaints every deduplicated matching session in both directions', () => {
+    const own = { larkAppId: 'cli_title_off', cliAutoTitleControl: { trigger: vi.fn() } };
+    const workerless = { larkAppId: 'cli_title_off' };
+    const other = { larkAppId: 'cli_title_on', cliAutoTitleControl: { trigger: vi.fn() } };
+    const repaint = vi.fn();
+
+    broadcastStreamingCardAutoTitleChange([own, own, workerless, other], 'cli_title_off', repaint);
+    broadcastStreamingCardAutoTitleChange([own, own, workerless, other], 'cli_title_off', repaint);
+
+    expect(own.cliAutoTitleControl.trigger).toHaveBeenCalledTimes(2);
+    expect(other.cliAutoTitleControl.trigger).not.toHaveBeenCalled();
+    expect(repaint.mock.calls).toEqual([[own], [workerless], [own], [workerless]]);
   });
 });

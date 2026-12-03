@@ -32,6 +32,7 @@ import { invalidateGlobalConfigCache, setGroupOwnerNoticeEnabled } from '../src/
 import * as pinStreamingCardModeStore from '../src/services/pin-streaming-card-mode-store.js';
 import * as followUpReplyChange from '../src/services/follow-up-reply-change.js';
 import * as foldBackgroundUpdatesChange from '../src/services/fold-background-updates-change.js';
+import * as streamingCardAutoTitleChange from '../src/services/streaming-card-auto-title-change.js';
 import * as scheduleStore from '../src/services/schedule-store.js';
 import { resolveScheduleModelOverride } from '../src/core/schedule-model-override.js';
 import {
@@ -2768,6 +2769,18 @@ describe('PUT /api/bot-card-prefs — streaming card auto title (streamingCardAu
     const configPath = join(dir, 'bots.json');
     const appId = 'test-auto-title-app';
     const prevBotsConfig = process.env.BOTS_CONFIG;
+    const previousRegistry = workerPool.getActiveSessionsRegistry();
+    const own = { larkAppId: appId, cliAutoTitleControl: { trigger: vi.fn() }, session: { sessionId: 's-title-own' } };
+    const other = { larkAppId: 'some-other-app', cliAutoTitleControl: { trigger: vi.fn() }, session: { sessionId: 's-title-other' } };
+    const repaint = vi.fn();
+    const unregister = streamingCardAutoTitleChange.registerStreamingCardAutoTitleChangeHandler(app => {
+      streamingCardAutoTitleChange.broadcastStreamingCardAutoTitleChange(
+        workerPool.getActiveSessionsRegistry()?.values() ?? [], app, repaint,
+      );
+    });
+    workerPool.setActiveSessionsRegistry(new Map<string, any>([
+      ['s-title-own', own], ['s-title-own-alias', own], ['s-title-other', other],
+    ]));
     try {
       process.env.BOTS_CONFIG = configPath;
       writeFileSync(configPath, JSON.stringify([{ larkAppId: appId, larkAppSecret: 'secret', cliId: 'antigravity' }], null, 2));
@@ -2795,7 +2808,18 @@ describe('PUT /api/bot-card-prefs — streaming card auto title (streamingCardAu
       expect(off.status).toBe(200);
       expect(await off.json()).toMatchObject({ ok: true, streamingCardAutoTitle: false });
       expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0]).not.toHaveProperty('streamingCardAutoTitle');
+
+      // ON starts a read and OFF invalidates it; both directions repaint the
+      // same active session once despite duplicate registry aliases.
+      expect(own.cliAutoTitleControl.trigger).toHaveBeenCalledTimes(2);
+      expect(other.cliAutoTitleControl.trigger).not.toHaveBeenCalled();
+      expect(repaint.mock.calls).toEqual([[own], [own]]);
+      expect((await put({ goalStatusCard: true })).status).toBe(200);
+      expect(own.cliAutoTitleControl.trigger).toHaveBeenCalledTimes(2);
+      expect(repaint).toHaveBeenCalledTimes(2);
     } finally {
+      unregister();
+      workerPool.setActiveSessionsRegistry(previousRegistry);
       if (handle) await handle.close();
       handle = null;
       if (prevBotsConfig === undefined) delete process.env.BOTS_CONFIG;

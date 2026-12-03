@@ -216,6 +216,7 @@ import { setDisplayNameRefresher, findConfigField, applyConfigField, setAssistan
 import { registerPinStreamingCardChangeHandler } from './services/pin-streaming-card-change.js';
 import { broadcastFollowUpReplyToWorkers, registerFollowUpReplyChangeHandler } from './services/follow-up-reply-change.js';
 import { broadcastFoldBackgroundUpdatesToWorkers, registerFoldBackgroundUpdatesChangeHandler } from './services/fold-background-updates-change.js';
+import { broadcastStreamingCardAutoTitleChange, registerStreamingCardAutoTitleChangeHandler } from './services/streaming-card-auto-title-change.js';
 import { getSkillFeedbackStore } from './services/skill-feedback-store.js';
 import { CardStreamStore } from './services/card-stream-store.js';
 import { CardRuntimeStatusBridge } from './services/card-runtime-status-bridge.js';
@@ -638,6 +639,7 @@ import {
   retiringWorkersForSession,
   reapOrphanWorkers,
   scheduleCardPatch,
+  scheduleStreamingCardTitlePatch,
   setCurrentCliVersion,
   getCurrentCliVersion,
   CARD_POSTING_SENTINEL,
@@ -38280,6 +38282,13 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       larkAppId,
       enabled,
       (ds, value) => sendFoldBackgroundUpdatesSetting(ds, value),
+    );
+  });
+  registerStreamingCardAutoTitleChangeHandler(larkAppId => {
+    broadcastStreamingCardAutoTitleChange(
+      activeSessions.values(),
+      larkAppId,
+      ds => scheduleStreamingCardTitlePatch(ds, { force: true }),
     );
   });
 

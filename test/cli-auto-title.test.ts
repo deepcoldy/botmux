@@ -12,8 +12,10 @@ import {
   resolveStreamingCardTitle,
 } from '../src/core/cli-auto-title.js';
 import { openDatabaseSyncNow } from '../src/services/sqlite-compat.js';
+import { loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
 
 const tempDirs: string[] = [];
+const CURRENT_NATIVE = { cliSessionId: 'native-1', cliTitleNativeSessionId: 'native-1' } as const;
 
 function makeTempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), 'botmux-cli-auto-title-'));
@@ -34,6 +36,7 @@ describe('resolveStreamingCardTitle', () => {
         title: '手动重命名',
         titleSource: 'user',
         nativeSessionTitleUserDefined: true,
+        ...CURRENT_NATIVE,
         cliAutoTitle: 'AI 自动总结标题',
       },
       '@bot 用户本轮输入原文',
@@ -55,6 +58,7 @@ describe('resolveStreamingCardTitle', () => {
         title: '排障｜支付链路超时',
         titleSource: 'user',
         nativeSessionTitleUserDefined: true,
+        ...CURRENT_NATIVE,
         cliAutoTitle: '支付超时分析',
       },
       '@bot 继续排查日志',
@@ -67,6 +71,7 @@ describe('resolveStreamingCardTitle', () => {
       {
         title: '开发｜权限白名单',
         titleSource: 'agent',
+        ...CURRENT_NATIVE,
         cliAutoTitle: '权限白名单实现',
       },
       '@bot 跑下单测',
@@ -78,6 +83,7 @@ describe('resolveStreamingCardTitle', () => {
     expect(resolveStreamingCardTitle(
       {
         title: '首轮原始输入',
+        ...CURRENT_NATIVE,
         cliAutoTitle: '[BotMux·Lark] Botmux 自动总结标题',
       },
       '@可可5 活动页和banner用到的key都全量了就可以勾掉checkl',
@@ -90,6 +96,7 @@ describe('resolveStreamingCardTitle', () => {
       {
         title: '[BotMux·Lark] 清理过期定时任务',
         titleSource: 'cli',
+        ...CURRENT_NATIVE,
       },
       '@bot 帮我看下任务状态',
       'Codex',
@@ -111,17 +118,75 @@ describe('resolveStreamingCardTitle', () => {
       { autoTitle: true },
     )).toBe('Claude');
   });
+
+  it('does not promote automatic or CLI-canonical titles from another native episode', () => {
+    const staleEpisode = { cliSessionId: 'native-new', cliTitleNativeSessionId: 'native-old' } as const;
+    expect(resolveStreamingCardTitle(
+      {
+        title: '旧 CLI canonical', titleSource: 'cli', cliAutoTitle: '旧自动摘要', ...staleEpisode,
+      },
+      '新会话输入',
+      'Claude',
+      { autoTitle: true },
+    )).toBe('新会话输入');
+
+    expect(resolveStreamingCardTitle(
+      {
+        title: '旧 CLI canonical', titleSource: 'cli', cliAutoTitle: '旧自动摘要',
+        cliSessionId: 'native-old', cliTitleNativeSessionId: 'native-old',
+      },
+      '同会话输入',
+      'Claude',
+      { autoTitle: true },
+    )).toBe('旧自动摘要');
+
+    expect(resolveStreamingCardTitle(
+      {
+        title: '手动标题', titleSource: 'user', nativeSessionTitleUserDefined: true,
+        cliAutoTitle: '旧自动摘要', ...staleEpisode,
+      },
+      '新会话输入',
+      'Claude',
+      { autoTitle: true },
+    )).toBe('手动标题');
+  });
+});
+
+describe('scheduleStreamingCardTitlePatch', () => {
+  it('allows a config transition to force the OFF repaint while ordinary updates remain gated', () => {
+    const ds = { larkAppId: 'app' };
+    const scheduleActiveRuntimePatch = vi.fn(() => true);
+    const patch = loadWorkerPoolFunction<(
+      session: typeof ds,
+      options?: { force?: boolean },
+    ) => boolean>('scheduleStreamingCardTitlePatch', {
+      getBot: () => ({ config: { streamingCardAutoTitle: false } }),
+      scheduleActiveRuntimePatch,
+    });
+
+    expect(patch(ds)).toBe(false);
+    expect(scheduleActiveRuntimePatch).not.toHaveBeenCalled();
+    expect(patch(ds, { force: true })).toBe(true);
+    expect(scheduleActiveRuntimePatch).toHaveBeenCalledExactlyOnceWith(ds);
+  });
 });
 
 describe('applyCliAutoTitleToSession & pickClaudeAutoTitle', () => {
   it('records initial title and follows subsequent updates while respecting manual renames', () => {
-    const session: { cliAutoTitle?: string; titleSource?: 'initial' | 'user' | 'agent' | 'cli' | 'dashboard' | 'system'; nativeSessionTitleUserDefined?: boolean } = {};
+    const session: {
+      cliAutoTitle?: string;
+      cliSessionId?: string;
+      cliTitleNativeSessionId?: string;
+      titleSource?: 'initial' | 'user' | 'agent' | 'cli' | 'dashboard' | 'system';
+      nativeSessionTitleUserDefined?: boolean;
+    } = { cliSessionId: 'native-1' };
 
     expect(applyCliAutoTitleToSession(session, '[BotMux·Lark] 初步排查')).toEqual({
       changed: true,
       title: '初步排查',
     });
     expect(session.cliAutoTitle).toBe('初步排查');
+    expect(session.cliTitleNativeSessionId).toBe('native-1');
 
     // Same title is a no-op
     expect(applyCliAutoTitleToSession(session, '初步排查')).toEqual({ changed: false });
@@ -138,6 +203,19 @@ describe('applyCliAutoTitleToSession & pickClaudeAutoTitle', () => {
     session.nativeSessionTitleUserDefined = true;
     expect(applyCliAutoTitleToSession(session, '迟到的自动摘要')).toEqual({ changed: false });
     expect(session.cliAutoTitle).toBe('修复并发锁并补充单测');
+  });
+
+  it('re-associates a legacy cached title even when its text is unchanged', () => {
+    const session = {
+      cliSessionId: 'native-current',
+      cliAutoTitle: '已有缓存标题',
+      cliTitleNativeSessionId: undefined as string | undefined,
+    };
+    expect(applyCliAutoTitleToSession(session, '已有缓存标题')).toEqual({
+      changed: true, title: '已有缓存标题',
+    });
+    expect(session.cliTitleNativeSessionId).toBe('native-current');
+    expect(applyCliAutoTitleToSession(session, '已有缓存标题')).toEqual({ changed: false });
   });
 
   it('prefers non-synthetic customTitle over aiTitle in Claude transcripts', () => {
@@ -367,6 +445,31 @@ describe('createCliAutoTitlePoller', () => {
     expect(observed).toEqual(['新周期标题']);
     expect(scheduled).toHaveLength(0);
 
+    poller.dispose();
+  });
+
+  it('invalidates an in-flight read when a config change makes the cycle ineligible', async () => {
+    let eligible = true;
+    let resolveRead!: (title: string) => void;
+    const onChanged = vi.fn();
+    const poller = createCliAutoTitlePoller({
+      isEligible: () => eligible,
+      getCurrentTitle: () => undefined,
+      readTitle: () => new Promise<string>(resolve => { resolveRead = resolve; }),
+      onTitleChanged: onChanged,
+      retryDelaysMs: [],
+    });
+    poller.trigger();
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+
+    // OFF cancels the generation. Re-enabling before the old read resolves must
+    // not make that stale read eligible again.
+    eligible = false;
+    poller.trigger();
+    eligible = true;
+    resolveRead('旧周期标题');
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+    expect(onChanged).not.toHaveBeenCalled();
     poller.dispose();
   });
 

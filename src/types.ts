@@ -748,6 +748,10 @@ export interface Session {
   nativeSessionTitle?: string;
   /** Latest AI-summarized title observed from the underlying CLI (e.g. Antigravity, Claude Code, Codex). */
   cliAutoTitle?: string;
+  /** Native conversation that produced cliAutoTitle and/or titleSource='cli'.
+   *  Card rendering must not promote those titles after /clear, /resume or a
+   *  native fork; the canonical session.title itself remains untouched. */
+  cliTitleNativeSessionId?: string;
   /** 用户显式改名后，不再用首次话题内容覆盖原生标题。 */
   nativeSessionTitleUserDefined?: boolean;
   /** 首轮只有机器人 mention 时，等待第一条有效正文生成原生标题。 */

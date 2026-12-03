@@ -59,6 +59,7 @@ import {
 } from './pin-streaming-card-change.js';
 import { notifyFollowUpReplyChanged } from './follow-up-reply-change.js';
 import { notifyFoldBackgroundUpdatesChanged } from './fold-background-updates-change.js';
+import { notifyStreamingCardAutoTitleChanged } from './streaming-card-auto-title-change.js';
 import {
   normalizeHiddenStreamingCardButtons,
   resolveStreamingCardFoldedLayout,
@@ -646,6 +647,9 @@ async function updateBotCardPrefsInternal(
   if (patch.followUpReply !== undefined) notifyFollowUpReplyChanged(larkAppId, r.result.followUpReply);
   if (patch.foldBackgroundUpdates !== undefined) {
     notifyFoldBackgroundUpdatesChanged(larkAppId, r.result.foldBackgroundUpdates);
+  }
+  if (patch.streamingCardAutoTitle !== undefined) {
+    notifyStreamingCardAutoTitleChanged(larkAppId, r.result.streamingCardAutoTitle);
   }
   logger.info(
     `[card-prefs:${larkAppId}] usageDisplay=${r.result.usageDisplay} ` +
