@@ -82,6 +82,11 @@ export class FinalOutputHandoffStore {
     const row = this.db.prepare('SELECT value FROM final_output_origins WHERE session_id=? AND turn_id=?').get(sessionId, turnId) as { value: string } | undefined;
     return row ? JSON.parse(row.value) : undefined;
   }
+  statesForTurn(sessionId: string, turnId: string): FinalHandoffState[] {
+    const rows = this.db.prepare("SELECT DISTINCT state FROM final_outputs WHERE json_extract(value,'$.output.sessionId')=? AND json_extract(value,'$.output.turnId')=?")
+      .all(sessionId, turnId) as { state: FinalHandoffState }[];
+    return rows.map(row => row.state);
+  }
   attentionPending(sessionId: string): StoredFinalOutput | undefined {
     const row = this.db.prepare("SELECT id FROM final_outputs WHERE state IN ('ambiguous','rejected') AND json_extract(value,'$.output.sessionId')=? ORDER BY created_at,id LIMIT 1")
       .get(sessionId) as { id: string } | undefined;
