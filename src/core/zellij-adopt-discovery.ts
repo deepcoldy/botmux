@@ -17,7 +17,7 @@ import { realpathSync } from 'node:fs';
 import type { CliId } from '../adapters/cli/types.js';
 import {
   readComm, readCwd, getChildPids, cliIdFromCommArgv, readCmdline,
-  readProcessStartTime, traexLiveTitle,
+  readProcessStartTime, traexLiveTitle, readLoadedExecutableBasename,
 } from './session-discovery.js';
 import { readClaudeSessionMeta } from '../services/claude-transcript.js';
 import { findCodexRolloutByPid } from '../services/codex-transcript.js';
@@ -56,6 +56,26 @@ function canonPath(p: string | undefined): string | undefined {
   return out.length > 1 && out.endsWith('/') ? out.slice(0, -1) : out;
 }
 
+/**
+ * Whether a process whose comm is `traex` is the REAL native TRAE executable,
+ * not a same-named launcher. A shell/interpreter wrapper script whose file is
+ * named `traex` reports comm `traex` on Linux (the shebang process is named
+ * after the script basename — reproduced on kernel 5.15 with a `#!/bin/sh`
+ * launcher), while `/proc/<pid>/exe` points at the interpreter
+ * (`dash`/`bash`/`node`); the native TRAE binary's loaded image basename is
+ * `traex`. Comm/ancestry alone cannot tell "launcher → native root" apart
+ * from "native root → nested subagent" when all three share comm `traex`, so
+ * the loaded image is the deterministic signal. When the loaded image cannot
+ * be read (process exited mid-scan, inspection denied, platform fallback
+ * unavailable), keep the comm-based trust — the same fail-keep rule as
+ * `resolveTraeAliasComm` — so proc-less environments do not lose the
+ * root-vs-subagent fix.
+ */
+function isNativeTraexRoot(pid: number): boolean {
+  const exeName = readLoadedExecutableBasename(pid);
+  return exeName === undefined || exeName === 'traex' || exeName === '.traex';
+}
+
 /** BFS the process tree under rootPid collecting every known CLI process with
  *  its cwd, for matching against dump-layout panes. Interpreter-wrapper chains
  *  (e.g. an fnm shim `node …/bin/codex` whose child is the native `codex`
@@ -80,7 +100,9 @@ function findAllClisUnder(
       const comm = readComm(pid);
       const cliId = cliIdFromCommArgv(comm, readCmdline(pid), filterCliId, filterExecutable);
       if (cliId) found.push({ pid, cliId, cwd: canonPath(readCwd(pid)) });
-      if (cliId === 'traex' && (comm === 'traex' || comm === '.traex')) nativeTraeRoots.add(pid);
+      if (cliId === 'traex' && (comm === 'traex' || comm === '.traex') && isNativeTraexRoot(pid)) {
+        nativeTraeRoots.add(pid);
+      }
       // readComm resolves this CoCo/TRAE alias using the loaded executable when possible.
       if (comm === 'traecli' || comm === '.traecli') unresolvedTraeTitles.push(pid);
       for (const ch of getChildPids(pid)) { parentOf.set(ch, pid); next.push(ch); }

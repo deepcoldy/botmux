@@ -468,13 +468,20 @@ export function readComm(pid: number): string | undefined {
   }
 }
 
-/** `traecli` is a legacy CoCo alias AND a modern TRAE process title. Only the
- * loaded executable can disambiguate them: argv[0] / the installation symlink
- * can still carry the alias, or can have been retargeted since this pid started.
- * Keep unknown identities on the legacy mapping; never choose a CLI merely
- * because that is what the caller wants. No cache: a pid may be reused. */
-function resolveTraeAliasComm(pid: number, comm: string): string {
-  if ((comm.startsWith('.') ? comm.slice(1) : comm) !== 'traecli') return comm;
+/**
+ * Basename of the executable the pid has LOADED (the kernel image behind the
+ * process), distinct from its comm and argv[0]. Linux reads `/proc/<pid>/exe`;
+ * when that is unavailable (or on macOS/other Unix) falls back to the first
+ * `lsof -d txt` record. Returns undefined when the process is gone or
+ * inspection is denied.
+ *
+ * This is the deterministic identity signal for alias/launcher shapes: a shell
+ * wrapper script whose FILE is named `traex` gets comm `traex` on Linux (the
+ * shebang process is named after the script basename — measured on 5.15),
+ * while its loaded executable is the interpreter (`dash`/`bash`/`node`); the
+ * native TRAE binary's loaded image is `traex`. No cache: a pid may be reused.
+ */
+export function readLoadedExecutableBasename(pid: number): string | undefined {
   let executable: string | undefined;
   if (IS_LINUX) {
     try { executable = readlinkSync(`/proc/${pid}/exe`); } catch { /* fall back to lsof */ }
@@ -492,9 +499,19 @@ function resolveTraeAliasComm(pid: number, comm: string): string {
       if (lines[0] === `p${pid}` && lines[1] === 'ftxt' && lines[2]?.startsWith('n/')) {
         executable = lines[2].slice(1);
       }
-    } catch { /* inspection denied / process exited: keep the legacy alias */ }
+    } catch { /* inspection denied / process exited */ }
   }
-  const name = executable ? basename(executable.replace(/ \(deleted\)$/, '')) : undefined;
+  return executable ? basename(executable.replace(/ \(deleted\)$/, '')) : undefined;
+}
+
+/** `traecli` is a legacy CoCo alias AND a modern TRAE process title. Only the
+ * loaded executable can disambiguate them: argv[0] / the installation symlink
+ * can still carry the alias, or can have been retargeted since this pid started.
+ * Keep unknown identities on the legacy mapping; never choose a CLI merely
+ * because that is what the caller wants. No cache: a pid may be reused. */
+function resolveTraeAliasComm(pid: number, comm: string): string {
+  if ((comm.startsWith('.') ? comm.slice(1) : comm) !== 'traecli') return comm;
+  const name = readLoadedExecutableBasename(pid);
   return name === 'traex' || name === 'coco' ? name : comm;
 }
 
