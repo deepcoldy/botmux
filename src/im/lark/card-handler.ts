@@ -41,6 +41,7 @@ import {
   snapshotTurnStreamingCardPostSlot,
 } from '../../core/streaming-card-post-slot.js';
 import { resolveHiddenStreamingCardButtons, resolveStreamingCardFoldedLayout } from './streaming-card-buttons.js';
+import { resolveStreamingCardTitle } from '../../core/cli-auto-title.js';
 import { writeSessionModelPin, recordTurnExplicitMention } from '../../core/worker-pool.js';
 import { failedTurnRewindInFlight } from '../../core/failed-turn-rewind.js';
 import { messageMentionsBot } from './message-parser.js';
@@ -87,6 +88,7 @@ import {
 } from '../../core/host-overload-alert.js';
 import { restartBrowser, resolveBrowserTargets } from '../../core/browser-restart.js';
 import { readGlobalConfig } from '../../global-config.js';
+import { handleSessionTagCardAction, SESSION_TAG_ACTIONS } from '../../services/session-tag.js';
 import { listOnlineDaemons } from '../../utils/daemon-discovery.js';
 import { fetchDaemonIpc } from '../../core/daemon-ipc-auth.js';
 import { recordObservedBots } from '../../services/observed-bots-store.js';
@@ -2412,6 +2414,26 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       return { toast: { type: 'error', content: '会议监听处理器未启用' } };
     }
     return deps.vcMeetingCardAction(data, larkAppId);
+  }
+
+  // The session-tag handler validates nonce, card id, and owner/operator rights.
+  if (typeof value?.action === 'string' && SESSION_TAG_ACTIONS.has(value.action)) {
+    return handleSessionTagCardAction(
+      { value, option: action?.option, operatorOpenId, operatorUnionId: data?.operator?.union_id, larkAppId, cardMessageId },
+      {
+        activeSessions,
+        canOperate,
+        // submit must see the same live directory as the options command
+        // (ds.workingDir first, then bot default / $HOME fallback), never the
+        // raw persisted session.workingDir.
+        workingDir: session => {
+          for (const ds of activeSessions.values()) {
+            if (ds.session.sessionId === session.sessionId) return getSessionWorkingDir(ds);
+          }
+          return getSessionWorkingDir({ workingDir: session.workingDir, larkAppId: session.larkAppId } as DaemonSession);
+        },
+      },
+    );
   }
 
   // Dashboard / Issue Board callbacks dispatch before session lookup. They do not
@@ -4751,11 +4773,17 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       let cardJson: string | undefined;
       if (ds.streamCardId && ds.streamCardId !== CARD_POSTING_SENTINEL && workerHasInitialized(ds)) {
         const readUrl = liveReadableTerminalUrlFor(ds);
+        const cardTitle = resolveStreamingCardTitle(
+          ds.session,
+          ds.currentTurnTitle,
+          getCliDisplayName(sessionCliId(ds)),
+          { autoTitle: getBot(ds.larkAppId).config.streamingCardAutoTitle === true },
+        );
         cardJson = buildStreamingCard(
           ds.session.sessionId,
           sessionAnchorId(ds),
           readUrl,
-          ds.currentTurnTitle,
+          cardTitle,
           '',
           'working',
           sessionCliId(ds),
@@ -5518,7 +5546,12 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       ): { cardJson: string; unavailable: boolean } => {
         const effectiveCliId = sessionCliId(ds);
         const readUrl = liveReadableTerminalUrlFor(ds);
-        const turnTitle = ds.currentTurnTitle || ds.session.title || getCliDisplayName(effectiveCliId);
+        const turnTitle = resolveStreamingCardTitle(
+          ds.session,
+          ds.currentTurnTitle,
+          getCliDisplayName(effectiveCliId),
+          { autoTitle: getBot(ds.larkAppId).config.streamingCardAutoTitle === true },
+        );
         // Only a frame whose capturing turn may be shown here (silent /
         // managed / substitute sources are filtered out).
         const imageKey = displayableStreamingCardImageKey(ds);
@@ -5760,7 +5793,12 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (ds.streamCardId && ds.streamCardId !== CARD_POSTING_SENTINEL && workerHasInitialized(ds)) {
         const effectiveCliId = sessionCliId(ds);
         const readUrl = liveReadableTerminalUrlFor(ds);
-        const turnTitle = ds.currentTurnTitle || ds.session.title || getCliDisplayName(effectiveCliId);
+        const turnTitle = resolveStreamingCardTitle(
+          ds.session,
+          ds.currentTurnTitle,
+          getCliDisplayName(effectiveCliId),
+          { autoTitle: getBot(ds.larkAppId).config.streamingCardAutoTitle === true },
+        );
         // workerHasInitialized() also passes for a restored session that kept
         // its Web Terminal port, so the status cannot assume a running CLI.
         const status = cachedStreamingCardStatus(ds);
@@ -5862,7 +5900,12 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (ds.streamCardId && ds.streamCardId !== CARD_POSTING_SENTINEL && workerHasInitialized(ds)) {
         const effectiveCliId = sessionCliId(ds);
         const readUrl = liveReadableTerminalUrlFor(ds);
-        const turnTitle = ds.currentTurnTitle || ds.session.title || getCliDisplayName(effectiveCliId);
+        const turnTitle = resolveStreamingCardTitle(
+          ds.session,
+          ds.currentTurnTitle,
+          getCliDisplayName(effectiveCliId),
+          { autoTitle: getBot(ds.larkAppId).config.streamingCardAutoTitle === true },
+        );
         const cardJson = buildStreamingCard(
           ds.session.sessionId,
           sessionAnchorId(ds),
@@ -6193,7 +6236,12 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (ds.streamCardId && ds.streamCardId !== CARD_POSTING_SENTINEL && workerHasInitialized(ds)) {
         const effectiveCliId = sessionCliId(ds);
         const readUrl = liveReadableTerminalUrlFor(ds);
-        const turnTitle = ds.currentTurnTitle || ds.session.title || getCliDisplayName(effectiveCliId);
+        const turnTitle = resolveStreamingCardTitle(
+          ds.session,
+          ds.currentTurnTitle,
+          getCliDisplayName(effectiveCliId),
+          { autoTitle: getBot(ds.larkAppId).config.streamingCardAutoTitle === true },
+        );
         // workerHasInitialized() also passes for a restored session that kept
         // its Web Terminal port, so the status cannot assume a running CLI.
         const status = cachedStreamingCardStatus(ds);

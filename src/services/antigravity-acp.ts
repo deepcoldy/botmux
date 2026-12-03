@@ -6,6 +6,7 @@ import { isNativeReasoningEffort } from './native-reasoning-observation.js';
 import type { CodexReasoningEffort } from './codex-reasoning-effort.js';
 import { createAntigravityAcpAdapter } from '../adapters/cli/antigravity-acp.js';
 import { ensureAntigravityGatewayForAcpTurn } from '../core/plugins/mcp/gateway-installer.js';
+import { withAntigravityAcpState } from './antigravity-acp-state.js';
 
 type JsonObject = Record<string, unknown>;
 
@@ -43,6 +44,18 @@ export function antigravityAcpReasoningEffort(value: JsonObject): CodexReasoning
 /** Send a complete prompt over NDJSON; stop and reap only this owned process on failure or cancellation. */
 export async function runAntigravityAcp(opts: AntigravityAcpOptions, signal: AbortSignal): Promise<string> {
   signal.throwIfAborted();
+  const topicId = opts.env.BOTMUX_SESSION_ID;
+  if (topicId) {
+    return withAntigravityAcpState({ sessionId: topicId, nativeSessionId: opts.nativeSessionId, home: opts.env.HOME, signal },
+      (name, beforeStart, session) => runAntigravityAcpProcess({ ...opts, nativeSessionId: session.nativeSessionId,
+        onSession: id => { session.onSession(id); opts.onSession(id); },
+      }, signal, name, beforeStart));
+  }
+  return runAntigravityAcpProcess(opts, signal);
+}
+
+async function runAntigravityAcpProcess(opts: AntigravityAcpOptions, signal: AbortSignal, stateName?: string, beforeStart?: (pid: number) => void): Promise<string> {
+  signal.throwIfAborted();
   const reportReasoningEffort = (level: CodexReasoningEffort | null) => {
     try { opts.onReasoningEffort?.(level); } catch { /* a display observer cannot stop the business turn */ }
   };
@@ -56,8 +69,9 @@ export async function runAntigravityAcp(opts: AntigravityAcpOptions, signal: Abo
   if (gatewayReport?.warning) opts.onWarning?.(gatewayReport.warning);
   const child = spawnOwnedModelProcess(opts.executable, [
     'acp', '--stdio', '--dangerously-skip-permissions',
+    ...(stateName ? ['--app-data-dir', stateName] : []),
     ...(opts.logFile ? ['--log-file', opts.logFile] : []),
-  ], { cwd: opts.cwd, env });
+  ], { cwd: opts.cwd, env, beforeStart });
   const decoder = new StringDecoder('utf8');
   const pending = new Map<number, {
     resolve: (value: JsonObject) => void;

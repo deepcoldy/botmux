@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { readFileSync } from 'node:fs';
 import { findOnlineDaemon } from '../utils/daemon-discovery.js';
 import { resolveBotmuxDataDir } from '../core/data-dir.js';
@@ -48,19 +49,37 @@ export async function cmdSessionInvoke(args: readonly string[]): Promise<number>
       path += `/${encodeURIComponent(requestId)}`;
       if (parsed.operation === 'cancel') { path += '/cancel'; method = 'POST'; }
     }
-    const call = async (target: string, verb = 'GET', data?: string) => {
+    const call = async (target: string, verb = 'GET', data?: string, waitSignal?: AbortSignal) => {
+      const transport = AbortSignal.timeout(10_000);
       const response = await fetchDaemonIpc(daemon.ipcPort, target, {
-        method: verb, body: data, headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(10_000),
+        method: verb, body: data, headers: { 'content-type': 'application/json' },
+        signal: waitSignal ? AbortSignal.any([transport, waitSignal]) : transport,
       });
       const value = await response.json() as any;
-      if (!response.ok) throw new Error(value.error ?? `HTTP_${response.status}`);
+      if (!response.ok || value?.ok === false) throw new Error(value?.error ?? `HTTP_${response.status}`);
+      if (value?.ok !== true || (parsed.operation === 'capabilities'
+        ? typeof value.capability?.supported !== 'boolean'
+        : value.result?.requestId !== requestId
+          || !['running', 'completed', 'failed', 'cancelled', 'timed_out'].includes(value.result?.state))) {
+        throw new Error('invalid_invocation_response');
+      }
       return value;
     };
-    let result = await call(path, method, body);
-    const end = Date.now() + parsed.waitMs;
-    while (result.result?.state === 'running' && Date.now() < end) {
-      await new Promise(resolve => setTimeout(resolve, Math.min(250, end - Date.now())));
-      result = await call(`${base}/${encodeURIComponent(requestId)}`);
+    // Submission and cancellation have their own transport deadline. A CLI
+    // wait budget only limits result reads and never cancels native inference.
+    let deadline = parsed.waitMs && parsed.operation === 'result' ? AbortSignal.timeout(parsed.waitMs) : undefined;
+    let result = await call(path, method, body, deadline);
+    if (parsed.waitMs && result.result?.state === 'running') {
+      deadline ??= AbortSignal.timeout(parsed.waitMs);
+      while (!deadline.aborted && result.result.state === 'running') {
+        try {
+          await delay(250, undefined, { signal: deadline });
+          result = await call(`${base}/${encodeURIComponent(requestId)}`, 'GET', undefined, deadline);
+        } catch (error) {
+          if (!deadline.aborted) throw error;
+          break;
+        }
+      }
     }
     process.stdout.write(`${JSON.stringify(result)}\n`);
     return result.result && !['running', 'completed'].includes(result.result.state) ? 1 : 0;
