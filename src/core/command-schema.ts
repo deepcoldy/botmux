@@ -82,6 +82,8 @@ export const COMMANDS: readonly CommandSpec[] = [
   { name: '/status', sessionPolicy: 'default', help: ['help.status'] },
   { name: '/models', sessionPolicy: 'sessionless', help: ['help.models'] },
   { name: '/modelpin', sessionPolicy: 'existingOnly', help: ['help.modelpin'] },
+  { name: '/tag', sessionPolicy: 'existingOnly', help: ['help.tag'],
+    notes: '查询、重发或清空当前会话的归属卡；绝不预建 worker:null 会话' },
   { name: '/retry', sessionPolicy: 'default', help: ['help.retry'] },
   {
     name: '/rewind', sessionPolicy: 'existingOnly', help: ['help.rewind'],
@@ -118,7 +120,7 @@ export const COMMANDS: readonly CommandSpec[] = [
   },
   {
     name: '/role', sessionPolicy: 'default', multiline: true,
-    help: ['help.role_show', 'help.role_set', 'help.role_team', 'help.role_cap', 'help.role_profile'],
+    help: ['help.role_show', 'help.role_set', 'help.role_mode', 'help.role_raw', 'help.role_team', 'help.role_cap', 'help.role_profile'],
     notes: '`set` 吃多行 Markdown 正文',
   },
   {
@@ -206,7 +208,7 @@ export const COMMANDS: readonly CommandSpec[] = [
     notes: '恰好 1 个 token（清理任务 ID）；主干 #956 引入，rebase 时与 oracle 同步登记',
   },
   { name: '/cli', sessionPolicy: 'default', help: [], notes: '恰好 1 个 token；`/help` 不展示' },
-  { name: '/effort', cliId: ['codex-app', 'codex'], sessionPolicy: 'existingOnly', multiline: true, literalBody: true, help: ['cmd.effort.usage'] },
+  { name: '/effort', cliId: ['codex-app', 'codex', 'atomcode'], sessionPolicy: 'existingOnly', multiline: true, literalBody: true, help: ['cmd.effort.usage'] },
   {
     name: '/resume', claimWithoutSessionOnly: true, permission: 'talk', sessionPolicy: 'sessionless', help: ['help.resume'],
     notes: '无会话时恢复本话题/本群已关闭的会话（不带参数 = 最近一个）；有会话时透传给 CLI 自带的 /resume。'

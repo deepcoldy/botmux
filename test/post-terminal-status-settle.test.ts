@@ -103,6 +103,7 @@ vi.mock('../src/services/frozen-card-store.js', () => ({
 }));
 
 vi.mock('../src/core/session-manager.js', () => ({
+  prepareFollowUpReforkInput: (_ds: unknown, input: unknown) => input,
   persistStreamCardState: vi.fn(),
   ensureSessionWhiteboard: vi.fn(),
   rememberLastCliInput: vi.fn(),
@@ -1041,7 +1042,9 @@ describe('starting card health watchdog', () => {
     await vi.advanceTimersByTimeAsync(0);
     updateMessageMock.mockClear();
     await vi.advanceTimersByTimeAsync(STARTING_CARD_HEALTH_DELAY_MS);
-    expect(patchedStatuses()).toEqual(['stalled']);
+    const statuses = patchedStatuses();
+    expect(statuses.at(-1)).toBe('stalled');
+    expect(statuses.every(status => status === 'starting' || status === 'stalled')).toBe(true);
   });
 
   it('cancels the degradation on a real working frame from the same turn', async () => {
@@ -1185,7 +1188,9 @@ describe('starting card health watchdog', () => {
       type: 'screen_update', content: 'predecessor still running', status: 'working', turnId: TURN,
     });
     await vi.advanceTimersByTimeAsync(STARTING_CARD_HEALTH_DELAY_MS);
-    expect(patchedStatuses()).toEqual([]);
+    const waitingPatches = patchedStatuses();
+    expect(waitingPatches.length).toBeGreaterThan(0);
+    expect(waitingPatches.every(status => status === 'working')).toBe(true);
 
     (ds.worker as any).emit('message', { type: 'capture_identity', revision: 2, turnId: queuedTurn });
     await vi.advanceTimersByTimeAsync(0);
@@ -1983,7 +1988,8 @@ describe('starting card live-working projection, folded follow-ups, races, and s
         // Turn 2 arrives mid-turn (type-ahead / folded follow-up) with zero screen_update during POST.
         const { postedStatus } = await postTurnCard(ds, followUpTurn);
         expect(postedStatus).toBe('working');
-        expect(ds.usageRefreshTimer).toBeUndefined();
+        // Native usage stays off; the independent waiting-time clock is armed.
+        expect(ds.usageRefreshTimer).toBeDefined();
         expect(ds.streamCardDisplayTarget).toMatchObject({
           messageId: `om_card_${followUpTurn}`,
           mode: 'waiting-exact-turn',
@@ -2046,14 +2052,16 @@ describe('starting card live-working projection, folded follow-ups, races, and s
     updateMessageMock.mockClear();
 
     // Host turn screen frame proves capture pipeline alive (real idle->working edge repaints once),
-    // disarms the folded watchdog, and subsequent working->working frames produce zero stalled or extra PATCHes.
+    // disarms the folded watchdog; later waiting-time PATCHes stay working and never stall.
     (ds1.worker as any).emit('message', { type: 'screen_update', content: 'host alive', status: 'working', turnId: TURN });
     await vi.advanceTimersByTimeAsync(0);
     expect(patchedStatuses()).toEqual(['working']);
     updateMessageMock.mockClear();
     (ds1.worker as any).emit('message', { type: 'screen_update', content: 'host steady', status: 'working', turnId: TURN });
     await vi.advanceTimersByTimeAsync(87 * 60_000);
-    expect(patchedStatuses()).toEqual([]);
+    const waitingPatches = patchedStatuses();
+    expect(waitingPatches.length).toBeGreaterThan(0);
+    expect(waitingPatches.every(status => status === 'working')).toBe(true);
 
     // Sub-case 2: Folded follow-up whose capture_identity never advances AND capture pipeline is truly wedged (0 frames):
     // starting-card-health MUST NOT defer indefinitely — it degrades to 'stalled' at 45s and recovers on host frame.
@@ -2074,7 +2082,9 @@ describe('starting card live-working projection, folded follow-ups, races, and s
     updateMessageMock.mockClear();
 
     await vi.advanceTimersByTimeAsync(STARTING_CARD_HEALTH_DELAY_MS);
-    expect(patchedStatuses()).toEqual(['stalled']);
+    const wedgedPatches = patchedStatuses();
+    expect(wedgedPatches.at(-1)).toBe('stalled');
+    expect(wedgedPatches.every(status => status === 'working' || status === 'stalled')).toBe(true);
     updateMessageMock.mockClear();
 
     // Recovery from host turn repaints back to 'working'.
@@ -2102,7 +2112,9 @@ describe('starting card live-working projection, folded follow-ups, races, and s
     expect(patchedStatuses()).toEqual(['working']);
     updateMessageMock.mockClear();
     await vi.advanceTimersByTimeAsync(STARTING_CARD_HEALTH_DELAY_MS);
-    expect(patchedStatuses()).toEqual(['stalled']);
+    const submittedPatches = patchedStatuses();
+    expect(submittedPatches.at(-1)).toBe('stalled');
+    expect(submittedPatches.every(status => status === 'working' || status === 'stalled')).toBe(true);
 
     const ds4 = setupLiveDs({ lastScreenStatus: 'idle' }, 'codex-app');
     (ds4.worker as any).emit('message', { type: 'capture_identity', revision: 1, turnId: TURN });
@@ -2114,10 +2126,17 @@ describe('starting card live-working projection, folded follow-ups, races, and s
     updateMessageMock.mockClear();
     // Pre-POST steer_accepted without live working proof also arms host-turn health (not deferred indefinitely).
     await vi.advanceTimersByTimeAsync(STARTING_CARD_HEALTH_DELAY_MS);
-    expect(patchedStatuses()).toEqual(['stalled']);
-    // Disarm ds4 before testing the cold-turn control so fake timers stay isolated.
+    const steeredPatches = patchedStatuses();
+    expect(steeredPatches.at(-1)).toBe('stalled');
+    expect(steeredPatches.every(status => status === 'working' || status === 'stalled')).toBe(true);
+    // Disarm all completed scenarios before the cold-turn control so their waiting
+    // clocks cannot write into the shared updateMessage mock.
     (ds4.worker as any).emit('message', terminalMsg(followUpTurn, 'completed'));
     await vi.advanceTimersByTimeAsync(0);
+    for (const earlier of [ds1, ds2, ds3, ds4]) {
+      earlier.session.status = 'closed';
+      syncUsageRefreshTimer(earlier);
+    }
 
     // Sub-case 4: Contrast controls — cold capturing turn (!unifiedReplyTurnNotCapturing) receiving native_input_consumed
     // with 0 rendered frames still degrades to 'stalled' at 45s, and an already-'stalled' card is NOT cleared by native_input_consumed.
@@ -2156,13 +2175,16 @@ describe('starting card live-working projection, folded follow-ups, races, and s
 
     const { postedStatus } = await postTurnCard(dsHang, followUpTurn);
     expect(postedStatus).toBe('working');
-    expect(dsHang.usageRefreshTimer).toBeUndefined();
+    // This is the waiting-time timer; this CLI/usage mode has no usage timer.
+    expect(dsHang.usageRefreshTimer).toBeDefined();
     updateMessageMock.mockClear();
 
-    // 60s of predecessor frames produce zero stalled badges.
+    // 60s of predecessor frames produce only working waiting-time refreshes.
     (dsHang.worker as any).emit('message', { type: 'screen_update', content: 'pi still t1', status: 'working', turnId: TURN });
     await vi.advanceTimersByTimeAsync(60_000);
-    expect(patchedStatuses()).toEqual([]);
+    const waitingPatches = patchedStatuses();
+    expect(waitingPatches.length).toBeGreaterThan(0);
+    expect(waitingPatches.every(status => status === 'working')).toBe(true);
 
     // Once capture_identity hands off to T2, silent capture pipeline stalls at 45s.
     (dsHang.worker as any).emit('message', { type: 'capture_identity', revision: 2, turnId: followUpTurn });
@@ -2372,7 +2394,9 @@ describe('starting card live-working projection, folded follow-ups, races, and s
       resolvePost2(`om_queued_mid_${midStatus}`);
       await posting2;
       await vi.advanceTimersByTimeAsync(STARTING_CARD_HEALTH_DELAY_MS);
-      expect(patchedStatuses()).toEqual([]);
+      const waitingPatches = patchedStatuses();
+      expect(waitingPatches.length).toBeGreaterThan(0);
+      expect(waitingPatches.every(status => status === 'working')).toBe(true);
     }
   });
 

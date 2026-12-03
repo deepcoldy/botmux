@@ -125,6 +125,7 @@ The optional `brand` says which platform the app belongs to: `feishu` (default, 
 | `quotaFallbackChain` | When CLI quota runs out, the same bot moves the session to the next CLI / model and continues. Off by default. See [Quota CLI / model switch](#quota-fallback-chain) below |
 | `quotaFallbackBot` | Hand the session to another bot when CLI quota runs out. Off by default. See [Quota handoff](#quota-fallback) below |
 | `codexCapacityRecovery` | Codex / Codex App only: automatically continue after an explicit model-capacity error. Off by default; at most two recovery inputs per task. Ordinary rate limits and exhausted quota don't count |
+| `codexTransientRecovery` | Codex / Codex App only: automatically continue after a model-gateway/upstream 5xx (such as 503) or a dropped connection, after 15/30/60/120/240 seconds — at most five times. Off by default; at most five recovery inputs per task. Authentication, invalid-request, rate-limit and exhausted-quota errors don't count |
 | `suppressDeliveredFinalFailureNotice` | Experimental, off by default. Once a turn's final answer has been delivered, a later model-service error no longer posts a "model connection failed" notice |
 | `turnTimeoutMs` | dsh / MiniMax only: per-turn time limit (ms, positive integer). Unset by default, meaning no limit. dsh: an idle watchdog that ends the turn after this long with no new events, plus a hard cap of 4x this value; MiniMax: total execution time for the turn, not reset by model output or tool progress, and time spent waiting for a human doesn't count. Other CLIs ignore it |
 | `codexRpcInput` | Experimental, Codex / TraeX only: send input over app-server JSON-RPC instead of typing into the terminal. `true` on, `false` off; if unset it follows the Dashboard global switch. `/stop` (use `/close` instead) and `/fast` are not supported in this mode. Can't be combined with `existingAppServer` |
@@ -550,7 +551,12 @@ What the cards look like and what each switch does: see [Live streaming cards](/
 | `replyCardShowTools` | `unified` only: `false` hides tool calls on the card; thinking summaries and progress still show |
 | `disableStreamingCard` | `true` stops sending the live terminal status card. The web terminal still runs and final answers are still sent |
 | `hiddenStreamingCardButtons` | Hide buttons on the live card: `output`, `terminal`, `writeLink`, `compact`, `stop`, `close`. E.g. `["terminal", "writeLink", "close"]`. Also `/botconfig set hiddenStreamingCardButtons terminal,close` |
+| `streamingCardCommandButtons` | Claude Code sessions only: up to 4 extra live-card buttons, each typing one fixed slash command into the session, e.g. `[{"label": "📊 Context", "command": "/context"}]`. `label` is at most 24 characters; `command` must be a single-line slash command. A click while the session is busy is queued and sent once it is free; it is not sent (and the session says so) if the session switches conversation, the buttons change, or the clicker loses operate permission in the meantime. Unset by default: the card is unchanged. See [Live streaming card](/en/cards#command-buttons) |
+| `claudeEffortApplyNow` | Claude Code only: after an effort pick on the live card, an idle session reloads in place (`--resume`, conversation kept) so the new effort applies right away. Off by default: the pick is saved for this session and applies at its next launch |
+| `claudeAdvisorButton` | Claude Code only: a **🧠 Advisor** button on the live card that types `/advisor <claudeAdvisorButtonModel>` into the session; once Claude Code reports the advisor set, the card says Advisor is on. Off by default. See [Live streaming card](/en/cards#advisor-button) |
+| `claudeAdvisorButtonModel` | Model the Advisor button passes to `/advisor`, such as `fable`, `opus`, `sonnet` or a full model id. Default `opus` |
 | `pinStreamingCard` | `true` pins the current live status card; off by default. A failed pin doesn't affect anything else. Turn it off for one group with `/card pin off` |
+| `streamingCardAutoTitle` | Prefer the manual session title or the CLI's native AI-summarized title (Antigravity, Claude Code / Aiden / Seed / Relay [Genius is currently excluded], and Codex) in the live card header and follow updates as the CLI refreshes its summary; off by default. Until a title is available the header falls back to the current-turn user input; reading local metadata adds no model calls. Codex adopt/external historical sessions without a replayable native-title event keep the fallback instead of backfilling an existing title. Configurable in Dashboard card behavior, via `/botconfig set streamingCardAutoTitle on`, or `botmux setup add/edit --streaming-card-auto-title true` |
 | `cotEnabled` | On by default: show the model's thinking and tool calls live as a native Feishu "thinking" message. Turn off for one group with `/cot off` |
 | `usageDisplay` | Where Context / Token usage shows: `streaming` (default, live card body), `footer` (answer card footer), `off`. Display only; usage accounting is unaffected. Legacy `showUsageInCardFooter: false` means `off` |
 | `showUsageQuota` | Whether to show `5h` / `7d` rolling account quota in the card usage line; on by default. Set `false` to hide `5h` / `7d` while keeping context usage, token stats, custom extensions, and model info. Display only |
@@ -562,6 +568,7 @@ What the cards look like and what each switch does: see [Live streaming cards](/
 | `goalStatusCard` | `true` makes Codex / TRAE sessions post one goal status card when a native goal is set, updated in place with the status and the CLI-counted elapsed time. Off by default. Silent, private-reply, document and meeting sessions never show it |
 | `privateCard` | `true` makes `/card` send a private card visible only to admins; regular groups only, and it doesn't refresh live |
 | `silentTurnReactions` | `true` stops adding the GoGoGo / ✅ reactions in sessions with the live card turned off |
+| `suppressResumeSuccessNotice` | Set to `true` to skip the standard Feishu success message when you resume a session. Card updates, recovery progress, errors, and warnings about missing history still appear. Defaults to `false`. |
 | `receivedReactionEmoji` / `doneReactionEmoji` | Replace the "received" / "done" reactions (Feishu emoji_type); defaults `GoGoGo` / `DONE`. Setting both to the same value avoids an early ✅ when a CLI is judged idle too soon |
 | `feedback` | Collect "usable / progress / wrong" feedback on final answer cards; off by default. See [Final answer feedback](#feedback) below |
 
@@ -579,7 +586,7 @@ The footer is the small line at the bottom of an answer card: signature, model, 
 | --- | --- | --- |
 | `replyFooterEnabled` | on | Master switch for the whole footer (including the divider and voice button) |
 | `replyFooterBrand` | on | Brand signature, still subject to `brandLabel` and the global signature switch |
-| `replyFooterModel` | on | Model name, reasoning effort and backend tier |
+| `replyFooterModel` | on | Model name, reasoning effort and backend tier in final reply footers and the progress summary of unified Feishu cards |
 | `replyFooterUsage` | on | Usage in the footer; only shows with `usageDisplay: "footer"` |
 | `replyFooterRecipients` | on | "Sent to" and its @ notification; @-mentions in the body are unaffected |
 | `replyFooterVoice` | on | The "voice summary" button when a voice service is configured |
@@ -625,6 +632,21 @@ Edit it visually in Dashboard "Bot Config → Message Cards → Final answer fee
 | `turnResults` | Structured per-turn results for external systems to read. See [Turn results](/en/turn-results) |
 
 > For Claude Code on local backends with the `UserPromptSubmit` hook installed, per-turn context injection via hook is now enabled by default (falling back automatically to inline when zero-injection is set, on remote backends, in non-loopback sandboxes, or when the hook is absent). Legacy `envelopeInjection` entries in existing `bots.json` files are compatibly ignored without errors.
+
+### Recovering an empty Codex reply
+
+Enable both fields in the selected bot entry and reload that bot. The setting applies to newly accepted messages.
+
+```json
+{
+  "durableImReplies": true,
+  "imEmptyReplyRecovery": true
+}
+```
+
+`durableImReplies` tracks receipts for turns that require a reply. `imEmptyReplyRecovery` defaults to off. When a human DM or an explicit group mention ends with an empty Codex answer, Botmux first checks for a delivered or pending original reply. A complete final text attributable to that exact turn can be delivered once to the original destination. With partial evidence, the user sees verified progress and delivery remains incomplete. Recovery uses existing evidence and never reruns the original task. It skips automatic delivery when a human starts a newer turn, a previous delivery has an unknown outcome, or background work is still running.
+
+Delivering recovered text and reporting verified progress both work without a model. To rank multiple progress items, configure a bot-specific loopback model proxy under `<dataDir>/im-delivery-model-proxy/<larkAppId>/`. Bind the proxy to `127.0.0.1`. Its `config.json` must restrict that client to the alias `im-delivery-<larkAppId>` mapped to the original model. Store its private client credential in `client-token` and set both files to mode `0600`.
 
 ### Auto-forward final reply (`replyDelivery: "transcript"`)
 
@@ -712,6 +734,52 @@ What happens:
 
 Technical details: [`docs/zero-prompt-injection.md`](https://github.com/deepcoldy/botmux/blob/master/docs/zero-prompt-injection.md).
 
+## Session attribution tag card (`sessionTag`) {#session-tag}
+
+Off by default. Only an explicit `"enabled": true` runs `optionsCommand` and posts an attribution card when a new session first starts its CLI. Resume, daemon-restart restore and adopt never fetch options again. Dashboard → Bot Config → Message Cards → Session attribution tag card edits the switch, commands and timeout. Group `/config` cannot change these executable paths or the switch.
+
+```json
+"sessionTag": {
+  "enabled": true,
+  "optionsCommand": "python3 /opt/session_tag.py options",
+  "submitCommand": "python3 /opt/session_tag.py submit",
+  "timeoutMs": 5000
+}
+```
+
+Both commands follow the [Hooks](/en/hooks) contract: no shell, a minimal environment without app secrets, JSON on stdin, and process-group termination on timeout. `timeoutMs` defaults to 5000 and is capped at 60000. Command drafts are preserved while disabled; enabling requires both commands.
+
+- `optionsCommand` receives `{ "event", "session_id", "lark_app_id", "chat_id", "root_message_id", "scope", "owner_open_id", "working_dir", "title" }` and must print exactly one JSON object on stdout.
+- `submitCommand` additionally receives `"selection": { "path": ["level-1 value", "level-2 value (optional)"], "toggles": { "<key>": true } }` and an increasing `"seq"`. Empty `path` means cleared. Durable `submittedSeq` tracks delivery; failures use backoff, and daemon restart resubmits undelivered selections.
+- Two levels plus toggle buttons are supported. Recommended level-1 options sort first with ⭐; the list always ends in None / clear. Caps: 60 level-1 options, 40 children each, 400 children total, and 6 toggles.
+- Options failure, timeout, or invalid output logs a warning, sends no card, and never blocks session startup. Submission is serialized per session and keeps only the newest pending selection.
+- Only the session starter or a user with operator permission can change it. Cards carry a session id and nonce; stale cards and other sessions are rejected.
+- Card id, option snapshot, selection and submission progress live on the session record. Callbacks do not rerun `optionsCommand`.
+- Passing the 14-day edit window or withdrawing the card sets `cardExpired`. `/tag resend` posts a replacement from the stored snapshot and rotates the nonce. `/tag` or `/tag status` reads it; `/tag clear` clears it, but asks you to wait if a submission is still running.
+
+Example options output:
+
+```json
+{
+  "title": "Choose session attribution",
+  "note": "Leave empty if none",
+  "placeholder": "Pick one",
+  "options": [
+    {
+      "value": "proj-a",
+      "text": "Core service performance",
+      "recommended": true,
+      "children": [{ "value": "proj-a-cache", "text": "Cache path" }]
+    }
+  ],
+  "toggles": [{ "key": "security", "text": "Security checks", "default": false }]
+}
+```
+
+Inside a session, `botmux tag get` reads the live metadata and `botmux tag get --json` prints JSON. The CLI launch environment also exposes `BOTMUX_SESSION_TAG_PATH` as a JSON array such as `["proj-a","proj-a-cache"]`. It follows the snapshot on the next CLI launch, is absent with no selection, and is cleared by `promptInjection: "none"`.
+
+The topic index also synchronizes this selection path. `botmux topic search --tag proj-a` without keywords lists topics under `proj-a` and its child paths, most recently active first. Add `--exact-tag` for a full-path match only, or `--exclude-anchor <anchor>` to omit the current topic. Keywords and the existing `--since`, `--until`, `--bot`, `--limit`, and `--format` options can be combined with tag filtering. Visibility filtering still applies first; tags never widen it.
+
 ## Proactive start
 
 By default a bot only starts working when @-mentioned. These fields make it more proactive; all of them can be set under "Proactive Start" in Dashboard "Bot Config → Common → Default Working Directory".
@@ -777,6 +845,7 @@ A listener config contains:
 | `senderPolicy.excludeSelf` | Default `true`: always ignore the bot's own messages, so it never triggers itself |
 | `messagePolicy.includeMsgTypes` | Message types to watch; text and rich text (`post`) by default |
 | `contentPolicy.includeKeywords` | Keyword filter, case-insensitive substring match |
+| `contentPolicy.excludeKeywords` | Hard exclusion keywords: any case-insensitive substring hit skips the message. It takes precedence over positive keywords and real @mentions and is unaffected by `matchMode`; absent or empty list means no exclusion |
 | `contentPolicy.includeMentionedOpenIds` | Match on who the message really @-mentions (`ou_xxx`, open_ids as seen by this app) |
 | `contentPolicy.matchMode` | `any` (default): any condition matches; `all`: every condition must match |
 | `contentPolicy.resolveDocumentTitles` | Default `false`. When keywords don't match, look up the **title** of Feishu doc links in the message with the bot's identity and match against that (the body isn't read) |

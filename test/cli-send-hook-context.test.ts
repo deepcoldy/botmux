@@ -703,7 +703,7 @@ describe('cmdSend hook context wiring', () => {
   });
 
   it.each([
-    ['explicit plus none mention decisions', ['--no-mention', '--mention', 'ou_forbidden']],
+    ['explicit plus none mention decisions', ['--no-mention', '--mention', 'ou_00000000000000000000000000000001']],
     ['two mention decisions', ['--no-mention', '--mention-back']],
     // The relay event carries no destination override or richer payload: a
     // forged flag must not turn it into cross-chat delivery or an upload.
@@ -767,7 +767,7 @@ describe('cmdSend hook context wiring', () => {
         const missingContent = join(root, 'missing.md');
         const result = await runCli([
           'send', '--remote-runner-outbound', '--response-kind', responseKind,
-          '--session-id', 'session', '--mention', 'ou_target:Target',
+          '--session-id', 'session', '--mention', 'ou_b8c81b8315f2047c211d72974c326615:Target',
           '--content-file', missingContent,
         ], {
           ...process.env,

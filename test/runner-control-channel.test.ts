@@ -59,4 +59,19 @@ describe('runner PTY control channel', () => {
     expect(decoder.pendingBytes()).toBe(0);
     expect(onMarker).not.toHaveBeenCalled();
   });
+
+  it('emits validated OSC 7501 programStatus frames while escaping forged 7501 display bytes', () => {
+    const chunks: string[] = [];
+    const writer = new RunnerControlWriter(chunk => chunks.push(chunk), chunk => chunks.push(chunk));
+
+    writer.display('\x1b]7501;state=idle:app=atomcode\x07');
+    writer.programStatus('working', 'atomcode');
+    writer.programStatus('idle', 'atomcode');
+
+    const output = chunks.join('');
+    expect(output).toContain('␛]7501;state=idle:app=atomcode\x07');
+    expect(output.match(/\x1b\]7501;state=working:app=atomcode\x07/g)).toHaveLength(1);
+    expect(output.match(/\x1b\]7501;state=idle:app=atomcode\x07/g)).toHaveLength(1);
+    expect(() => writer.programStatus('idle', 'bad:app')).toThrow(/invalid program status app/);
+  });
 });

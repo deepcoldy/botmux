@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { isTraeLoginCallbackEvent, redactTraeLoginCallbackEvent } from '../src/services/trae-login-message.js';
+import { containsTraeLoginSecret, isTraeLoginCallbackEvent, isTraeLoginSecretText, redactTraeLoginCallbackEvent } from '../src/services/trae-login-message.js';
 import { durableLarkMessageEvent } from '../src/services/durable-inbox-shadow.js';
 import { parseEventMessage, stripLeadingMentions } from '../src/im/lark/message-parser.js';
 import { classifySlash } from '../src/core/command-router.js';
+import { t } from '../src/i18n/index.js';
 
 const raw = { sender: { sender_type: 'user' }, message: { message_id: 'om_callback', chat_type: 'p2p',
   message_type: 'text', content: JSON.stringify({ text: '/dashboard trae-login complete request-id http://127.0.0.1:1234/authorize?token=SYNTHETIC_SECRET' }) } };
@@ -151,5 +152,52 @@ describe('sensitive callback control input', () => {
     const event = { message: { content: JSON.stringify({ text }) } };
     expect(isTraeLoginCallbackEvent(event)).toBe(true);
     expect(JSON.stringify(redactTraeLoginCallbackEvent(event))).not.toContain('INVALID_INPUT_SECRET');
+  });
+});
+
+describe('TRAE login secret material is a privacy class, not a command', () => {
+  const callbackBase = 'http://127.0.0.1:43210/authorize';
+  const loginUrl = 'https://console.enterprise.trae.cn/authorization?client_id=synthetic&state=CHALLENGE_STATE_SECRET&auth_callback_url='
+    + encodeURIComponent(callbackBase);
+  const text = (body: string, extra: Record<string, unknown> = {}) => ({ message: { message_id: 'om_secret', chat_type: 'p2p',
+    message_type: 'text', content: JSON.stringify({ text: body }), ...extra } });
+  const routed = (event: any) => classifySlash({ text: JSON.parse(event.message.content).text ?? '', context: 'thread', phase: 'closed',
+    passthrough: new Set(), coldStartPassthrough: new Set(), senderIsBot: false, acceptSlashFromBots: false });
+  const samples: Array<[string, any]> = [
+    ['zh daemon challenge', text(t('trae_login.challenge', { url: loginUrl, id: 'req-1' }, 'zh'))],
+    ['en daemon challenge', text(t('trae_login.challenge', { url: loginUrl, id: 'req-1' }, 'en'))],
+    ['bare loopback callback', text(`${callbackBase}?code=CALLBACK_CODE_SECRET&state=CALLBACK_STATE_SECRET`)],
+    ['localhost callback', text('登录完成了 http://localhost:43210/callback?ticket=CALLBACK_TICKET_SECRET')],
+    ['ipv6 callback', text('http://[::1]:43210/authorize?token=CALLBACK_TOKEN_SECRET')],
+    ['post code_block command', { message: { message_type: 'post', content: JSON.stringify({ zh_cn: { title: '', content: [
+      [{ tag: 'text', text: '帮我看下这个：' }],
+      [{ tag: 'code_block', language: 'PLAIN_TEXT', text: `/dashboard trae-login complete req-1 ${callbackBase}?token=CODE_BLOCK_SECRET\n` }],
+    ] } }) } }],
+    ['REST history body', { message: { msg_type: 'text', body: { content: JSON.stringify({ text: `${callbackBase}?token=REST_BODY_SECRET` }) } } }],
+  ];
+
+  it.each(samples)('detects %s without routing it as a login command', (_name, event) => {
+    expect(containsTraeLoginSecret(event)).toBe(true);
+    expect(isTraeLoginCallbackEvent(event)).toBe(false);
+    if (event.message.content && JSON.parse(event.message.content).text !== undefined) {
+      expect(routed(event)).not.toMatchObject({ cmd: '/dashboard' });
+    }
+  });
+
+  it.each(samples)('removes %s from durable payloads without forging a command', (_name, event) => {
+    const saved = JSON.stringify(durableLarkMessageEvent({ larkAppId: 'cli_test', eventId: 'im.message.receive_v1:cli_test:om_secret',
+      partitionKey: 'lark-message-routing:cli_test:oc_test', data: event, now: 100 }));
+    expect(saved).not.toMatch(/_SECRET|console\.enterprise\.trae\.cn/);
+    expect(saved).not.toContain('trae-login complete');
+  });
+
+  it.each([
+    'http://localhost:3000/?page=2',
+    '本地起服务后访问 http://127.0.0.1:8080/api/items 看看',
+    '请解释 /dashboard trae-login complete 这个命令的含义',
+    'https://example.com/authorize?token=x',
+  ])('leaves ordinary text visible: %s', body => {
+    expect(isTraeLoginSecretText(body)).toBe(false);
+    expect(containsTraeLoginSecret(text(body))).toBe(false);
   });
 });

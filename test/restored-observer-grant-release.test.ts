@@ -10,14 +10,12 @@ import { RestoredObserverGrantWait, RESTORED_OBSERVER_GRANT_WAIT_MS } from '../s
 import { sameWorker } from '../src/services/session-contract.js';
 import { isCodexAppCliId } from '../src/adapters/cli/types.js';
 import * as realSessions from '../src/services/session-store.js';
-import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { loadWorkerPoolClosure } from './helpers/worker-pool-function-harness.js';
 
-const cfg = vi.hoisted(() => ({ dir: '' }));
-vi.mock('../src/config.js', () => ({ config: { session: { get dataDir() { return cfg.dir; } } } }));
 vi.mock('../src/utils/logger.js', () => ({ logger: { info: vi.fn(), warn: vi.fn(), debug: vi.fn(), error: vi.fn() } }));
 const cleanup: Array<() => void> = [];
-afterEach(() => { vi.useRealTimers(); for (const fn of cleanup.splice(0).reverse()) fn(); });
+afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); for (const fn of cleanup.splice(0).reverse()) fn(); });
 
 interface Shape { cli: string; backend: string; workerLost?: boolean; operation?: boolean; nativeNeverBound?: boolean }
 
@@ -28,7 +26,7 @@ interface Shape { cli: string; backend: string; workerLost?: boolean; operation?
  * emitter, metadata stamp, host message handler and assignment handler.
  */
 function restoredReplacement(shape: Shape) {
-  const dir = mkdtempSync(join(tmpdir(), 'observer-release-')); cfg.dir = dir;
+  const dir = mkdtempSync(join(tmpdir(), 'observer-release-')); vi.stubEnv('SESSION_DATA_DIR', dir);
   cleanup.push(() => rmSync(dir, { force: true, recursive: true }));
   const appId = 'cli_observer_release'; realSessions.init(appId);
   const session: any = realSessions.createSession('oc_release', 'om_release', 'release', 'group', 'thread');
@@ -53,7 +51,8 @@ function restoredReplacement(shape: Shape) {
   const successor = controller.admitInput('turn-successor'); store.bindQueuedExecution(ref, successor, current);
   store.apply(ref, { type: 'execution_phase', runtime: current, execution: successor, phase: 'accepted' });
   scope.noteAdmission({ ref: successor, runtime: current, phase: 'accepted' }); scope.rememberExecution(successor, binding);
-  if (shape.operation) controller.controlStarted(controller.beginControl('cancel', undefined, predecessor).operation.operationId);
+  const operation = shape.operation ? controller.beginControl('cancel', undefined, predecessor).operation : undefined;
+  if (operation) controller.controlStarted(operation.operationId);
 
   const queue = new CodexBridgeQueue(() => 1_000);
   queue.restoreDrained(['turn-old', 'turn-successor'].map(turnId => ({ turnId, started: true, finalText: `${turnId} final`, terminalStatus: 'completed' as const })) as any);
@@ -61,9 +60,11 @@ function restoredReplacement(shape: Shape) {
   const hostEnv: any = { sessionController: controller, contractWorker: worker, ds, sameWorker, isCodexAppCliId,
     logger: { warn: vi.fn(), debug: vi.fn() }, t: 'release', handleLegacyWorkerMessage: vi.fn(),
     managedAuxUiSuppressed: () => true, ownsWorkerSession: () => true, isSessionTransferring: () => false,
-    finalizeCotMessage: vi.fn(), cb: {}, reportUndeliveredFinal: vi.fn() };
+    finalizeCotMessage: vi.fn(), cb: {}, reportUndeliveredFinal: vi.fn(),
+    settleHistoricalTurnDisplay: vi.fn(async () => {}),
+    settleCurrentTurnDisplay: vi.fn(async () => ({})) };
   const wait = new RestoredObserverGrantWait();
-  const workerEnv: any = { workerSessionEventScope: scope, restoredObserverGrantWait: wait };
+  const workerEnv: any = { workerSessionEventScope: scope, restoredObserverGrantWait: wait, flushPending: vi.fn() };
   const stamp = loadWorkerFunction<any>('sessionEventMetadata', workerEnv);
   const send = (message: any) => { sent.push(`${message.type}:${message.turnId}`); pending.push(hostEnv.handleWorkerMessage(stamp(message))); };
   const emit = loadWorkerFunction<() => void>('emitReadyCodexTurns', {
@@ -82,8 +83,10 @@ function restoredReplacement(shape: Shape) {
     retireStructuredTurnAttribution: vi.fn(),
   });
   workerEnv.codexBridgeDrainAndMaybeEmit = () => scope.run(binding, emit);
-  const assign = loadWorkerMessageHandler('runtime_contract_assigned', workerEnv);
-  ds.worker = { send: (message: any) => { if (message.type === 'runtime_contract_assigned') pending.push(assign(message)); } };
+  const assign = loadWorkerFunction<(raw: unknown) => Promise<void>>('handleContractDaemonMessage', workerEnv);
+  ds.worker = { send: (message: any) => {
+    if (message.type === 'runtime_contract_assigned' || message.type === 'runtime_contract_physical_assigned') pending.push(assign(message));
+  } };
   hostEnv.worker = ds.worker;
   hostEnv.handleWorkerMessage = loadWorkerPoolClosure<any>('handleWorkerMessage', hostEnv);
   const settle = async () => { while (pending.length) await Promise.all(pending.splice(0)); };
@@ -93,6 +96,11 @@ function restoredReplacement(shape: Shape) {
     // The live CLI's native session id reaches this binding.
     enrich: async () => { await hostEnv.handleWorkerMessage(scope.run(binding, () => stamp({ type: 'runtime_binding', bindingId: binding.bindingId, identity }))); await settle(); },
     phase: (execution: { executionId: string }) => store.execution(ref, execution.executionId)?.phase,
+    rejectControl: async () => {
+      controller.controlResult(operation!.operationId, 'rejected');
+      for (let index = 0; index < 20; index += 1) await Promise.resolve();
+      await settle();
+    },
   };
 }
 
@@ -122,7 +130,6 @@ describe('restored predecessor turns never hold their successors indefinitely', 
 
   it.each([
     { name: 'the host never saw the old worker exit', shape: { cli: 'codex', backend: 'tmux', workerLost: false }, predecessor: 'accepted' },
-    { name: 'a control operation blocks the grant', shape: { cli: 'codex', backend: 'tmux', operation: true }, predecessor: 'reconciling' },
   ])('releases successors once the host decided without a grant: $name', async ({ shape, predecessor }) => {
     const h = restoredReplacement(shape);
     await h.drain();
@@ -130,6 +137,16 @@ describe('restored predecessor turns never hold their successors indefinitely', 
     await h.enrich();
     expect(h.phase(h.successor)).toBe('succeeded');
     expect(h.phase(h.predecessor)).toBe(predecessor);
+  });
+
+  it('holds the observer decision during control and redrives both exact attempts after rejection', async () => {
+    const h = restoredReplacement({ cli: 'codex', backend: 'tmux', operation: true });
+    await h.drain(); await h.enrich();
+    expect(h.sent).toEqual([]);
+    expect(h.phase(h.successor)).toBe('accepted');
+    await h.rejectControl();
+    expect(h.phase(h.predecessor)).toBe('succeeded');
+    expect(h.phase(h.successor)).toBe('succeeded');
   });
 
   it('releases successors after the bounded wait when no native identity is ever bound', async () => {
@@ -172,7 +189,7 @@ describe('RestoredObserverGrantWait', () => {
 
 describe('worker loss reconciliation', () => {
   it('moves every unsettled attempt of the lost process to reconciling exactly once', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'worker-lost-')); cfg.dir = dir;
+    const dir = mkdtempSync(join(tmpdir(), 'worker-lost-')); vi.stubEnv('SESSION_DATA_DIR', dir);
     cleanup.push(() => rmSync(dir, { force: true, recursive: true }));
     const appId = 'cli_worker_lost'; const ref = { appId, sessionId: 'session-lost' };
     const store = new SessionContractStore(dir, appId); cleanup.push(() => store.close());

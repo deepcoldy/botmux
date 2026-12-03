@@ -9,6 +9,7 @@ import type { WorkspaceMetadata } from './workspace-metadata.js';
 // module so worker-pool can import the composer without pulling in the IPC
 // server (which itself imports worker-pool — that would be a cycle).
 import type { DaemonSession } from './types.js';
+import { sessionWaiting, type SessionWaiting } from './session-waiting.js';
 import type { SessionLastTurn } from './session-task-status.js';
 import type { CodexAppDispatchLedgerEntry, ReplyTargetEntry, Session, StreamStatus } from '../types.js';
 import type { CliId } from '../adapters/cli/types.js';
@@ -24,6 +25,7 @@ import type { ObserveContext } from '../services/session-observe.js';
 import { readStatuslineSnapshot } from '../services/statusline-snapshot.js';
 import { config } from '../config.js';
 import { readSessionOpenTodos } from '../services/todo-state.js';
+import { normalizeRemoteRunnerTurnTodos } from '../adapters/backend/remote-runner-protocol.js';
 import { getIdentity } from '../im/lark/identity-cache.js';
 import { safeSessionPreviewTarget, type SessionPreviewTarget } from './session-preview.js';
 import {
@@ -37,6 +39,7 @@ import type { ExecutionActivity } from './execution-activity.js';
 import { isActiveTurnSilentSchedule } from './silent-schedule-turns.js';
 
 export interface SessionRow extends SessionMessagePreview {
+  waiting?: SessionWaiting | null;
   /** Current-turn execution observation (working rows only). */
   executionActivity?: ExecutionActivity;
   /** Display-only latest activity: the last routed input or a later real CLI
@@ -179,6 +182,8 @@ export interface SessionRow extends SessionMessagePreview {
    *  because exact backing teardown could not be proven. It is rendered as
    *  dormant (never closed) and remains explicitly closeable for a retry. */
   quarantined?: boolean;
+  /** This daemon failed to register the row during its last startup restore. Display only. */
+  restoreFailed?: true;
   /** Adopted external CLI PID, active rows only when the source backend exposed it. */
   adoptCliPid?: number;
   /** Riff AIO Sandbox web terminal link. When set, the dashboard "Web终端"
@@ -256,6 +261,13 @@ function sessionFeishuChatLink(session: Pick<Session, 'chatId' | 'headless'>, br
     : feishuChatLink(session.chatId, brand);
 }
 
+// Boot-local evidence, separate from durable quarantine, which reserves a route.
+const failedRestoreRows = new Set<string>();
+export function setDashboardRestoreFailure(sessionId: string, failed: boolean): void {
+  if (failed) failedRestoreRows.add(sessionId);
+  else failedRestoreRows.delete(sessionId);
+}
+
 let cachedBotName = '';
 export function setBotName(name: string): void { cachedBotName = name; }
 export function getBotName(): string { return cachedBotName; }
@@ -305,6 +317,8 @@ function readSessionRowUsage(s: Session, workingDir?: string): SessionRowUsage {
 }
 
 function sessionOpenTodos(s: Session, workingDir?: string, fresh?: boolean): SessionRow['openTodos'] {
+  const remotePersisted = normalizeRemoteRunnerTurnTodos(s.openTodos);
+  if (remotePersisted) return remotePersisted;
   return readSessionOpenTodos({
     cliId: s.cliId ?? 'unknown',
     sessionId: s.sessionId,
@@ -396,6 +410,7 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
   const topicLink = sessionThreadLink(ds.session, brand);
   const topicId = sessionThreadId(ds.session);
   const executionActivity = sessionExecutionActivity(ds);
+  const waiting = sessionWaiting(ds);
   const lastMessageAt = sessionLastActivityAtMs(ds.session) || ds.lastMessageAt;
   const lastActivityAt = Math.max(lastMessageAt || 0, executionActivity?.lastProgressAtMs ?? 0);
   const status: SessionRow['status'] = ds.session.queued
@@ -436,6 +451,7 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     lastMessageAt,
     ...(lastActivityAt > 0 ? { lastActivityAt } : {}),
     ...(executionActivity ? { executionActivity } : {}),
+    waiting: waiting ?? null,
     workingDir: ds.workingDir,
     chatId: ds.chatId,
     chatType: ds.chatType,
@@ -472,7 +488,7 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     pendingRepo: !!ds.pendingRepo,
     queued: !!ds.session.queued,
     ...queuedActivationRowFields(ds.session),
-    tuiPromptActive: !!ds.tuiPromptCardId,
+    tuiPromptActive: !!ds.tuiPromptCardId || ds.stuckWarningNonce !== undefined,
     agentAttention: ds.agentAttention
       ? {
           kind: ds.agentAttention.kind,
@@ -612,6 +628,7 @@ export function composeRowFromPersistedActive(s: Session, opts?: DashboardRowOpt
     ...(s.lastTurn ? { lastTurn: s.lastTurn } : {}),
     hasHistory: !!(s.cliId || s.lastCliInput || s.backendType || s.adoptedFrom),
     quarantined: !!s.restoreQuarantinedAt,
+    ...(failedRestoreRows.has(s.sessionId) ? { restoreFailed: true as const } : {}),
     ...sandboxDriftField(s),
     ...maybeSessionRowUsage(s, undefined, opts),
     ...buildSessionMessagePreview(s),

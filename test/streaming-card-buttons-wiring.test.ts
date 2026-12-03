@@ -90,6 +90,10 @@ describe('streaming-card button policy wiring', () => {
       const missingLayout = sites.filter(s =>
         !s.includes('resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config)'));
       expect(missingLayout).toEqual([]);
+      // Every live/frozen streaming card call site must also forward the usage snapshot
+      // (PR #637 regression guard: otherwise auxiliary re-renders wipe the usage line).
+      const missingUsage = sites.filter(s => !s.includes('getDaemonStreamingCardUsageSnapshot'));
+      expect(missingUsage).toEqual([]);
     });
   }
 

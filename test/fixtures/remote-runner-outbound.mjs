@@ -34,6 +34,25 @@ function outbound(
   });
 }
 
+function emitLongTurnMessage(index, turnId) {
+  emit({
+    type: 'outbound_message',
+    operationId: `operation-${index}`,
+    turnId,
+    generation: 1,
+    content: `payload ${index}`,
+    responseKind: 'progress',
+    mention: 'none',
+    ...(index >= 10 ? {
+      images: [{
+        name: `proof-${index}.png`,
+        mimeType: 'image/png',
+        dataBase64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2ZkAAAAASUVORK5CYII=',
+      }],
+    } : {}),
+  });
+}
+
 readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', line => {
   const command = JSON.parse(line);
   if (command.type === 'hello') {
@@ -68,11 +87,9 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line
       expectedResults = 2;
       outbound('same-operation', command.turnId, 'same payload', 'explicit', ['ou_first:First']);
       outbound('same-operation', command.turnId, 'same payload', 'explicit', ['ou_second:Second']);
-    } else if (command.content === 'rate') {
-      expectedResults = 11;
-      for (let index = 0; index < expectedResults; index++) {
-        outbound(`operation-${index}`, command.turnId, `payload ${index}`);
-      }
+    } else if (command.content === 'long-turn') {
+      expectedResults = 15;
+      emitLongTurnMessage(0, command.turnId);
     } else if (command.content === 'final-outbound') {
       expectedResults = 1;
       outbound(
@@ -88,6 +105,8 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line
       status = 'ready';
       emit({ type: 'final', turnId: activeTurn.turnId, content: JSON.stringify(results) });
       activeTurn = undefined;
+    } else if (activeTurn.content === 'long-turn') {
+      emitLongTurnMessage(results.length, activeTurn.turnId);
     }
     return;
   }
