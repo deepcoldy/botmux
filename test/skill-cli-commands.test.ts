@@ -439,6 +439,57 @@ describe('botmux skill list --json', () => {
     }
   });
 
+  it('redacts unquoted space-bearing paths and SCP/non-HTTP git URLs in real diagnostic shapes', () => {
+    // The real skill_source_missing formatter embeds sourcePath UNQUOTED
+    // (`at ${sourcePath}.`); spaced home / Program Files paths and SCP or
+    // ssh:// source addresses must still be fully redacted. The generic token
+    // rules stop at whitespace and only cover http(s) URL preservation.
+    seedManifest({
+      workingDir: '/repo',
+      diagnostics: [
+        {
+          level: 'warn', code: 'skill_source_missing', skillName: 'spaced-mac',
+          message: 'skill "spaced-mac" (local-link) skipped: source unavailable (missing_root: ENOENT) at /Users/Alice/Library/Application Support/Some Skill/foo. Reinstall or run doctor.',
+        },
+        {
+          level: 'warn', code: 'skill_source_missing', skillName: 'spaced-linux',
+          message: 'skipped at /home/alice/My Skills/deploy/SKILL.md because missing',
+        },
+        {
+          level: 'warn', code: 'skill_source_missing', skillName: 'spaced-win',
+          message: 'skill "spaced-win" (local-link) skipped: source unavailable (missing_root: ENOENT) at D:\\Program Files\\Acme Tool\\SKILL.md. Repair it.',
+        },
+        {
+          level: 'error', code: 'git_fetch_failed',
+          message: 'git fetch failed: fatal: unable to access git@git.internal.example:team/secret-skill.git/ : Could not read from remote repository.',
+        },
+        {
+          level: 'error', code: 'git_fetch_failed',
+          message: 'clone failed for ssh://git@git.internal.example/team/secret-skill.git while fetching',
+        },
+      ],
+    });
+    const res = runSkillSessionCommand(['list', '--json'], ENV);
+    expect(res.code).toBe(0);
+    expect(res.stderr).toBe('');
+    const parsed = parseListJson(res.stdout);
+    expect(parsed.diagnostics.map((d) => d.message)).toEqual([
+      'skill "spaced-mac" (local-link) skipped: source unavailable (missing_root: ENOENT) at <path>. Reinstall or run doctor.',
+      'skipped at <path> because missing',
+      'skill "spaced-win" (local-link) skipped: source unavailable (missing_root: ENOENT) at <path>. Repair it.',
+      'git fetch failed: fatal: unable to access <path> : Could not read from remote repository.',
+      'clone failed for <path> while fetching',
+    ]);
+    for (const leaked of [
+      '/Users/Alice', 'Alice', 'Application Support', 'Some Skill',
+      '/home/alice', 'My Skills', 'deploy/SKILL.md',
+      'D:', 'Program Files', 'Acme Tool',
+      'git.internal.example', 'git@', 'ssh://',
+    ]) {
+      expect(res.stdout).not.toContain(leaked);
+    }
+  });
+
   it('includes plugin skills resolved through the real plugin resolution and snapshot pipeline', () => {
     const fakeHome = mkdtempSync(join(tmpdir(), 'botmux-skill-plugin-home-'));
     try {

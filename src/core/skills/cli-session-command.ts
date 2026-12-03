@@ -270,6 +270,55 @@ const POSIX_ABS_PATH_RE = new RegExp(
 );
 const PATH_SUBPATH_COLLAPSE_RE = new RegExp(`<path>(?:[\\\\/]${PATH_TOKEN_CHAR}+)+`, 'g');
 
+/** Strict (space-free) path component: no whitespace, separators, quotes,
+ *  brackets, or sentence punctuation. */
+const PATH_STRICT_SEG = `[^\\s\\\\/"'\`()<>\\[\\],;]+`;
+/** Word atom inside a space-bearing component. The extra `:` exclusion keeps
+ *  a spaced component from absorbing a following `D:\` drive prefix or prose
+ *  that contains a colon. */
+const PATH_SPACED_WORD = `[^\\s\\\\/"'\`()<>\\[\\],;:]+`;
+/** A path component that contains spaces (e.g. `Application Support`). */
+const PATH_SPACED_SEG = `${PATH_SPACED_WORD}(?:\\s+${PATH_SPACED_WORD})+`;
+/** One path component that is either strict or space-bearing. */
+const PATH_COMP = `(?:${PATH_STRICT_SEG}|${PATH_SPACED_SEG})`;
+
+/** Rooted POSIX path that contains a space in one of its components, with a
+ *  space-free final component and a right boundary so trailing prose is never
+ *  swallowed. Only space-bearing paths match; ordinary paths keep using the
+ *  existing POSIX rule below. Closes the gap for real diagnostics embedding
+ *  unquoted paths such as `/Users/Alice/Library/Application Support/Some Skill/foo`. */
+const SPACED_POSIX_PATH_RE = new RegExp(
+  `${PATH_LEFT_BOUNDARY}(`
+    + `\\/${PATH_SPACED_SEG}(?:\\/${PATH_COMP})*\\/${PATH_STRICT_SEG}`
+    + `|`
+    + `\\/${PATH_STRICT_SEG}(?:\\/${PATH_STRICT_SEG})*\\/${PATH_SPACED_SEG}(?:\\/${PATH_COMP})*\\/${PATH_STRICT_SEG}`
+    + `)${PATH_RIGHT_BOUNDARY}`,
+  'g',
+);
+
+/** Windows drive path containing a space in a component, e.g.
+ *  `D:\\Program Files\\Acme Tool\\SKILL.md` (separators may be `/` or `\\`). */
+const SPACED_WINDOWS_PATH_RE = new RegExp(
+  `${PATH_LEFT_BOUNDARY}([A-Za-z]:[\\\\/]`
+    + `(?:${PATH_SPACED_SEG}(?:[\\\\/]${PATH_COMP})*[\\\\/]${PATH_STRICT_SEG}`
+    + `|${PATH_STRICT_SEG}(?:[\\\\/]${PATH_STRICT_SEG})*[\\\\/]${PATH_SPACED_SEG}(?:[\\\\/]${PATH_COMP})*[\\\\/]${PATH_STRICT_SEG})`
+    + `)${PATH_RIGHT_BOUNDARY}`,
+  'g',
+);
+
+/** SCP-style git source addresses (`git@host:org/repo.git`) that are not among
+ *  the manifest's known source URLs. Public http(s) URLs are split out and
+ *  preserved before this segment is processed; everything matched here is a
+ *  host/source identifier and is redacted. */
+const SCP_GIT_URL_RE = new RegExp(`${PATH_LEFT_BOUNDARY}([A-Za-z0-9._-]+@[A-Za-z0-9.-]+:${PATH_TOKEN_CHAR}+)`, 'g');
+
+/** Non-HTTP scheme URLs inside a text segment (`ssh://`, `git://`, `ftp://`);
+ *  http(s) URLs were already preserved by the segment splitter. */
+const NON_HTTP_SCHEME_URL_RE = new RegExp(
+  `${PATH_LEFT_BOUNDARY}([A-Za-z][A-Za-z0-9+.-]*:\\/\\/${PATH_TOKEN_CHAR}+)`,
+  'gi',
+);
+
 function replaceTokenPreservingPunctuation(token: string): string {
   if (token.endsWith(':')) return '<path>:';
   if (token.endsWith('.') && token.length >= 2) {
@@ -284,6 +333,21 @@ function isWindowsDriveColonPrefix(text: string, colonOffset: number): boolean {
   const drive = text[colonOffset - 1] ?? '';
   if (!/[A-Za-z]/.test(drive)) return false;
   return colonOffset === 1 || !/[A-Za-z0-9_]/.test(text[colonOffset - 2] ?? '');
+}
+
+/** Replacement for a POSIX-shaped path match that must not split a Windows
+ *  drive path (`C:/Users/...`): the match can start at the colon with the
+ *  drive letter left outside, which would render `C:<path>`. Leave the whole
+ *  match for the Windows drive rule. */
+function replacePosixPathToken(
+  text: string,
+  match: string,
+  prefix: string,
+  token: string,
+  offset: number,
+): string {
+  if (prefix === ':' && isWindowsDriveColonPrefix(text, offset)) return match;
+  return `${prefix}${replaceTokenPreservingPunctuation(token)}`;
 }
 
 function replaceKnownEntries(text: string, entries: readonly string[]): string {
@@ -308,7 +372,15 @@ function redactNonUrlSegment(segment: string, knownPaths: readonly string[]): st
   for (const { quote, re } of QUOTED_PATH_RES) {
     out = out.replace(re, (_match, prefix: string) => `${prefix}${quote}<path>${quote}`);
   }
+  out = out.replace(SPACED_POSIX_PATH_RE, (match, prefix: string, token: string, offset: number) =>
+    replacePosixPathToken(out, match, prefix, token, offset));
+  out = out.replace(SPACED_WINDOWS_PATH_RE, (_match, prefix: string, token: string) =>
+    `${prefix}${replaceTokenPreservingPunctuation(token)}`);
+  out = out.replace(SCP_GIT_URL_RE, (_match, prefix: string, token: string) =>
+    `${prefix}${replaceTokenPreservingPunctuation(token)}`);
   out = out.replace(FILE_URI_RE, (_match, prefix: string, token: string) =>
+    `${prefix}${replaceTokenPreservingPunctuation(token)}`);
+  out = out.replace(NON_HTTP_SCHEME_URL_RE, (_match, prefix: string, token: string) =>
     `${prefix}${replaceTokenPreservingPunctuation(token)}`);
   out = replaceKnownEntries(out, knownPaths);
   out = out.replace(PATH_SUBPATH_COLLAPSE_RE, (match) => replaceTokenPreservingPunctuation(match));
