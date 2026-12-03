@@ -1042,8 +1042,13 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       // No transcript exists yet for the conversation this input lands in: a
       // known id whose brain file agy creates lazily (e.g. right after /new),
       // or a fresh launch whose native log is already being written with no
-      // streamed conversation yet. Any USER_INPUT that later appears there is
-      // this submit's.
+      // streamed conversation yet. Later USER_INPUT records are post-write,
+      // but a fresh zero-CID baseline alone cannot prove causation if a sibling
+      // consumes identical text and the user then resumes that sibling: the
+      // native evidence is identical whether that happens during or after this
+      // write. #4478 tracks the worker-side manual-intervention fence; adapter
+      // time-window guards cannot close it and also reject legitimate late own
+      // streams.
       const transcriptCreatedAfterSubmit = !initialTranscriptPath
         && !(initialCid && antigravityTranscriptExistenceUnknown(initialCid))
         && (!!initialCid || (awaitNativeStreamLog && !!sessionLog?.hasLogFile()));

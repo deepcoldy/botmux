@@ -416,6 +416,26 @@ describe('antigravity writeInput — history display truncated at 8 KiB', () => 
     expect(plain(recheck())).toEqual({ submitted: true, cliSessionId: cid, ownershipProven: true });
   });
 
+  it('keeps proof eligible when the own cold native stream flushes after writeInput returns', async () => {
+    const cid = randomUUID();
+    const { adapter, stream, startupLog } = launch();
+    startupLog();
+    const content = longInputWithSplitCodepoint();
+    const result = await adapter.writeInput(makePty(() => {
+      appendFileSync(HISTORY, historyLine(truncatedDisplay(content)));
+      userInput(cid, content);
+      // The native stream can flush after the in-band write has returned.
+    }), content);
+    expect(result).toMatchObject({ submitted: false });
+
+    stream(cid);
+    // A return-time CID cutoff would reject this legitimate late stream. The
+    // indistinguishable manual-resume boundary is tracked separately in #4478.
+    expect(plain((result as { recheck: () => unknown }).recheck())).toEqual({
+      submitted: true, cliSessionId: cid, ownershipProven: true,
+    });
+  });
+
   it('uses an owned long transcript proof even when the shared history becomes unreadable', async () => {
     const cid = randomUUID();
     const { adapter, stream, startupLog } = launch();
