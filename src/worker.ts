@@ -152,7 +152,7 @@ import { plausibleConfiguredBotmuxHome } from './core/skills/snapshot.js';
 import { skillStoreDir } from './core/skills/registry-paths.js';
 import { pluginsHome } from './core/plugins/paths.js';
 import { buildCloseResultMessage, normalizeDestroyResult, mayRestoreWriteAdmission, interpretAbortOutcome, classifyRestartTeardown, type RestartTeardownOutcome } from './adapters/backend/destroy-result.js';
-import { isRemoteBackendType, killPersistentBackendTarget, killPersistentSession, probePersistentBackendTarget, probePersistentBackendTargetAfterKill, probePersistentSession, resolvePersistentBackendTarget, shouldRejectPersistentPostKillProbe, type PersistentBackendType } from './core/persistent-backend.js';
+import { isRemoteBackendType, killOwnedPersistentBackendTarget, killPersistentBackendTarget, killPersistentSession, probePersistentBackendTarget, probePersistentBackendTargetAfterKill, probePersistentSession, resolvePersistentBackendTarget, shouldRejectPersistentPostKillProbe, type PersistentBackendType } from './core/persistent-backend.js';
 import { finalizeRawCommandDelivery, typeRawCommandLine, writeRawCommandLine } from './core/raw-command-writer.js';
 import { LocalPassthroughTurnTracker, isLocalPassthroughTurnEligible } from './core/local-passthrough-turn.js';
 import { isLocalCliCommand } from './core/passthrough-commands.js';
@@ -929,6 +929,7 @@ import {
   nativeStatusRelayWitnessSocket,
   nativeStatusRelayWitnessStillLive,
   verifyNativeStatusRelayWitness,
+  verifyRetiredNativeStatusRelayWitness,
 } from './core/native-status-relay-witness.js';
 import { resolveTmuxSocketRoot } from './adapters/backend/tmux-socket-root.js';
 import type { NativeStatusRelayWitness } from './types.js';
@@ -40799,6 +40800,14 @@ async function spawnCliBody(
         verifiedNativeRelayReattach = savedRelay;
         deferredNativeRelayOwnership = { generation: spawnGeneration, panePid: savedRelay.relay.pid };
       } else if (savedRelaySocket) {
+        // A relay that died while no backend was watching leaves a retained
+        // corpse. Retire only that exact corpse before the ordinary absence
+        // gate; a live respawn replacement never passes this proof.
+        if (savedRelay && verifyRetiredNativeStatusRelayWitness(savedRelay, nativeRelayOwner)) {
+          killOwnedPersistentBackendTarget(cfg.persistentBackendTarget!, {
+            sessionId: cfg.sessionId, larkAppId: cfg.larkAppId, nativeStatusRelayWitness: savedRelay,
+          });
+        }
         // Only absence on the recorded socket permits a new launch. Looking
         // for this name on other servers could select an unrelated pane. The
         // exact probe retries one inconclusive answer while the old socket is

@@ -58,8 +58,8 @@ import { parseCapturedScreenRows } from '../../utils/captured-screen-rows.js';
 import type { ScreenRow } from '../../utils/terminal-cells.js';
 import type { NativeStatusRelayWitness } from '../../types.js';
 import { readLinuxBootIdentity, readProcessStartIdentity } from '../../utils/process-identity.js';
-import { nativeStatusRelayWitnessStillLive } from '../../core/native-status-relay-witness.js';
-import { guardedTmuxPaneArgs, readGuardedTmuxPaneOutput } from './tmux-exact-pane-guard.js';
+import { nativeStatusRelayProcessRetired, nativeStatusRelayWitnessServerStillLive, nativeStatusRelayWitnessStillLive } from '../../core/native-status-relay-witness.js';
+import { guardedRetiredTmuxPaneKillArgs, guardedTmuxPaneArgs, readGuardedTmuxPaneOutput } from './tmux-exact-pane-guard.js';
 import {
   clampObserveTailLines,
   OBSERVE_TAIL_MAX_BUFFER_BYTES,
@@ -1197,6 +1197,21 @@ export class TmuxPipeBackend implements SessionBackend {
     return readGuardedTmuxPaneOutput(output);
   }
 
+  private runRetiredPinnedKill(): void {
+    const witness = this.nativeStatusRelayWitness;
+    if (!witness || !nativeStatusRelayWitnessServerStillLive(witness)
+      || !nativeStatusRelayProcessRetired(witness)) {
+      throw new Error('Native relay corpse identity is no longer owned');
+    }
+    const args = guardedRetiredTmuxPaneKillArgs(witness);
+    if (!args) throw new Error('Invalid retired pinned tmux operation');
+    assertTmuxCommandFits(args);
+    const output = execFileSync('tmux', args, {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 3000, env: tmuxEnv(),
+    });
+    readGuardedTmuxPaneOutput(output);
+  }
+
   private readPinned(command: readonly string[], timeout = 2000): string {
     const output = this.runPinned([command], timeout);
     this.requirePinnedBirth();
@@ -2008,9 +2023,12 @@ export class TmuxPipeBackend implements SessionBackend {
         // The command removes the proven process, so there is no post-effect
         // birth proof to consume. A timeout is deliberately not retried.
         try {
-          const args = this.pinnedArgs([['kill-session', '-t', this.sessionTarget]]);
-          const output = execFileSync('tmux', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 3000, env: tmuxEnv() });
-          readGuardedTmuxPaneOutput(output);
+          if (nativeStatusRelayProcessRetired(this.nativeStatusRelayWitness)) this.runRetiredPinnedKill();
+          else {
+            const args = this.pinnedArgs([['kill-session', '-t', this.sessionTarget]]);
+            const output = execFileSync('tmux', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 3000, env: tmuxEnv() });
+            readGuardedTmuxPaneOutput(output);
+          }
         } catch { /* missing or superseded owned pane */ }
       } else {
         TmuxBackend.killSession(this.sessionTarget, this.socketName);
@@ -2260,8 +2278,15 @@ export class TmuxPipeBackend implements SessionBackend {
     const witness = this.nativeStatusRelayWitness;
     if (witness) {
       const [paneId, dead, , panePid, serverPid, sessionId] = raw.trimEnd().split(':');
+      const observedPanePid = parsePositivePid(panePid);
+      const reportedPanePid = (panePid ?? '').trim();
+      const processMatches = dead === '1'
+        // Some tmux versions zero/blank a retained corpse's pane_pid. Preserve
+        // its exit status, but never accept a different positive replacement.
+        ? (reportedPanePid === '' || reportedPanePid === '0' || observedPanePid === witness.relay.pid)
+        : observedPanePid === witness.relay.pid;
       if (paneId !== witness.route.paneId || parsePositivePid(serverPid) !== witness.route.serverPid
-        || sessionId !== witness.route.sessionId || parsePositivePid(panePid) !== witness.relay.pid) {
+        || sessionId !== witness.route.sessionId || !processMatches) {
         return { state: 'missing', reason: 'pinned tmux pane route changed' };
       }
       if (dead === '1') {
@@ -2710,10 +2735,14 @@ export class TmuxPipeBackend implements SessionBackend {
    *  Best-effort and bounded: the pane is already dead, so failing here only
    *  leaves a stale session that the orphan reaper owns. */
   private killDeadPaneRemnant(): void {
-    // The tmux pane ID can outlive its PID through respawn-pane. A dead
-    // replacement does not prove it was our relay; leave it for normal
-    // whole-session lifecycle reconciliation instead of killing a sibling.
-    if (!this.ownsSession || this.nativeStatusRelayWitness) return;
+    if (!this.ownsSession) return;
+    if (this.nativeStatusRelayWitness) {
+      // A retained corpse has no live image left to attest. Require proof of
+      // relay retirement plus the same server incarnation, then let the tmux
+      // queue reject a live respawn replacement at the effect boundary.
+      try { this.runRetiredPinnedKill(); } catch { /* gone or identity changed */ }
+      return;
+    }
     try {
       execFileSync('tmux', [...this.tmuxArgs, 'kill-session', '-t', this.paneTarget], {
         stdio: 'ignore', timeout: 3000, env: tmuxEnv(),

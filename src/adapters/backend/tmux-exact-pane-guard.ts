@@ -22,9 +22,10 @@ function tmuxArgument(value: string): string {
 /** Build one guarded tmux 3.2+ queue from separate argv lists. The caller
  * supplies command names/options and independently validates the Linux proof.
  * An empty or missing receipt does not prove any operation took effect. */
-export function guardedTmuxPaneArgs(
+function guardedTmuxPaneArgsAtLife(
   witness: NativeStatusRelayWitness,
   commands: readonly (readonly string[])[],
+  life: 'live' | 'retired-corpse',
 ): string[] | undefined {
   const { socketPath, sessionId, paneId, serverPid } = witness.route;
   const { pid: panePid } = witness.relay;
@@ -34,18 +35,40 @@ export function guardedTmuxPaneArgs(
     || !Number.isSafeInteger(panePid) || panePid <= 1
     || !commands.length || commands.some(command => !command.length || command.some(arg => arg.includes('\0')))) return undefined;
 
+  const processProof = life === 'live'
+    ? `#{==:#{pane_pid},${panePid}}`
+    // tmux may zero the PID of a retained corpse. A positive PID still has
+    // to name the original relay, so a dead respawn replacement is not ours.
+    : `#{||:#{==:#{pane_pid},0},#{||:#{==:#{pane_pid},},#{==:#{pane_pid},${panePid}}}}`;
   const readIdentity = [
     `#{==:#{pid},${serverPid}}`,
     `#{==:#{session_id},${sessionId}}`,
     `#{==:#{pane_id},${paneId}}`,
-    `#{==:#{pane_pid},${panePid}}`,
-    '#{==:#{pane_dead},0}',
+    processProof,
+    `#{==:#{pane_dead},${life === 'live' ? 0 : 1}}`,
   ].reduceRight((next, check) => `#{&&:${check},${next}}`);
   const branch = commands.map(command => command.map(tmuxArgument).join(' ')).join(' ; ');
   return ['-S', socketPath, '-N', 'if-shell', '-F', '-t', paneId, readIdentity,
     `display-message -p ${EXACT_TMUX_PANE_ACCEPTED} ; ${branch}`,
     `display-message -p ${EXACT_TMUX_PANE_REFUSED}`,
   ];
+}
+
+/** Build one guarded tmux 3.2+ queue from separate argv lists. The caller
+ * supplies command names/options and independently validates the Linux proof.
+ * An empty or missing receipt does not prove any operation took effect. */
+export function guardedTmuxPaneArgs(
+  witness: NativeStatusRelayWitness,
+  commands: readonly (readonly string[])[],
+): string[] | undefined {
+  return guardedTmuxPaneArgsAtLife(witness, commands, 'live');
+}
+
+/** The only operation permitted after the recorded relay has retired: remove
+ * its retained corpse. The server queue rejects a live respawn replacement,
+ * even if an intervening client changed the selected pane or session. */
+export function guardedRetiredTmuxPaneKillArgs(witness: NativeStatusRelayWitness): string[] | undefined {
+  return guardedTmuxPaneArgsAtLife(witness, [['kill-session', '-t', witness.route.sessionId]], 'retired-corpse');
 }
 
 export function guardedTmuxPaneInputArgs(

@@ -91,7 +91,11 @@ function sameRelay(left: NativeStatusRelayImageIdentity | undefined, right: Nati
     && left.launchPlanDigest === right.launchPlanDigest && left.launchNonceDigest === right.launchNonceDigest;
 }
 
-function readPane(socketPath: string, paneId: string): { route: Omit<Route, 'serverStartTicks'>; pid: number } | undefined {
+function readPane(
+  socketPath: string,
+  paneId: string,
+  expectedDead: 0 | 1 = 0,
+): { route: Omit<Route, 'serverStartTicks'>; pid: number } | undefined {
   if (!tmuxPaneIdPattern.test(paneId)) return undefined;
   try {
     // Force UTF-8 for the reported path even when the worker inherits LC_ALL=C.
@@ -102,13 +106,16 @@ function readPane(socketPath: string, paneId: string): { route: Omit<Route, 'ser
     if (!out.endsWith(socketSuffix)) return undefined;
     const fields = out.slice(0, -socketSuffix.length).split('|');
     if (fields.length !== 7) return undefined;
-    const [dead, pidText, reportedPane, serverPidText, sessionId, sessionName, version] = fields;
-    if (dead !== '0' || reportedPane !== paneId || !tmuxSessionIdPattern.test(sessionId)
-      || !positiveDecimal.test(pidText) || !positiveDecimal.test(serverPidText)
+    const [dead, reportedPid, reportedPane, serverPidText, sessionId, sessionName, version] = fields;
+    // A retained corpse can have pane_pid=0. Keep that distinction out of the
+    // live proof, and let the retired verifier decide whether zero is safe.
+    const pidText = expectedDead === 1 && reportedPid === '' ? '0' : reportedPid;
+    if (dead !== String(expectedDead) || reportedPane !== paneId || !tmuxSessionIdPattern.test(sessionId)
+      || !unsignedDecimal.test(pidText) || !positiveDecimal.test(serverPidText)
       || !tmuxVersionAtLeast(parseTmuxVersion(version), 3, 2)) return undefined;
     const pid = Number(pidText);
     const serverPid = Number(serverPidText);
-    if (!isPid(pid) || !isPid(serverPid)) return undefined;
+    if (!Number.isSafeInteger(pid) || pid < 0 || (expectedDead === 0 && !isPid(pid)) || !isPid(serverPid)) return undefined;
     return { route: { socketPath, sessionName, sessionId, paneId, serverPid }, pid };
   } catch {
     return undefined;
@@ -139,12 +146,18 @@ export function captureNativeStatusRelayWitness(
   };
 }
 
-/** Cheap birth guard for an already-validated exact pane. No tmux subprocess. */
-export function nativeStatusRelayWitnessStillLive(witness: NativeStatusRelayWitness): boolean {
+/** The tmux server incarnation is still the one that created the witness. */
+export function nativeStatusRelayWitnessServerStillLive(witness: NativeStatusRelayWitness): boolean {
   return readLinuxBootIdentity() === witness.bootId
     && readProcessStartIdentity(witness.route.serverPid) === witness.route.serverStartTicks
+    && !isLinuxZombie(witness.route.serverPid);
+}
+
+/** Cheap birth guard for an already-validated exact pane. No tmux subprocess. */
+export function nativeStatusRelayWitnessStillLive(witness: NativeStatusRelayWitness): boolean {
+  return nativeStatusRelayWitnessServerStillLive(witness)
     && readProcessStartIdentity(witness.relay.pid) === witness.relay.startTicks
-    && !isLinuxZombie(witness.route.serverPid) && !isLinuxZombie(witness.relay.pid);
+    && !isLinuxZombie(witness.relay.pid);
 }
 
 /** A negative read alone cannot retire an observation. Prove that the relay's
@@ -161,6 +174,24 @@ export function nativeStatusRelayProcessRetired(witness: NativeStatusRelayWitnes
     return (error as NodeJS.ErrnoException).code === 'ESRCH';
   }
   return false;
+}
+
+/** Prove the retained tmux corpse left by THIS witness. A dead pane cannot
+ * supply a mapped image, so retirement replaces that half of the live proof.
+ * The queue built from this result must separately require pane_dead=1. */
+export function verifyRetiredNativeStatusRelayWitness(
+  witness: unknown,
+  owner: WitnessOwner,
+): witness is NativeStatusRelayWitness {
+  if (!nativeStatusRelayWitnessMatchesTarget(witness, owner)
+    || !nativeStatusRelayWitnessServerStillLive(witness)
+    || !nativeStatusRelayProcessRetired(witness)) return false;
+  const { route, relay } = witness;
+  const corpse = readPane(route.socketPath, route.paneId, 1);
+  if (!corpse || (corpse.pid !== 0 && corpse.pid !== relay.pid)
+    || corpse.route.serverPid !== route.serverPid || corpse.route.sessionId !== route.sessionId
+    || corpse.route.sessionName !== route.sessionName) return false;
+  return nativeStatusRelayWitnessServerStillLive(witness) && nativeStatusRelayProcessRetired(witness);
 }
 
 /** Re-prove a persisted route and mapped image before adopting it. */

@@ -13,6 +13,7 @@ import {
   nativeStatusRelayWitnessMatchesTarget,
   nativeStatusRelayWitnessSocket,
   verifyNativeStatusRelayWitness,
+  verifyRetiredNativeStatusRelayWitness,
 } from '../src/core/native-status-relay-witness.js';
 
 vi.mock('node:child_process', async importOriginal => ({
@@ -119,6 +120,22 @@ describe('native relay witness', () => {
     vi.mocked(readProcessStartIdentity).mockReturnValue('29292');
     expect(verifyNativeStatusRelayWitness(witness, owner)).toBe(false);
   });
+
+  it('verifies a retired corpse without accepting a live or positive-PID replacement', () => {
+    const witness = durable();
+    vi.mocked(readProcessStartIdentity).mockImplementation(pid => pid === 112 ? '986' : 'retired-old-birth');
+    vi.mocked(execFileSync).mockReturnValue(answer(witness, [1]));
+    expect(verifyRetiredNativeStatusRelayWitness(witness, owner)).toBe(true);
+    vi.mocked(execFileSync).mockReturnValue(answer(witness, [1, 0]));
+    expect(verifyRetiredNativeStatusRelayWitness(witness, owner)).toBe(true);
+    vi.mocked(execFileSync).mockReturnValue(answer(witness, [1, 999]));
+    expect(verifyRetiredNativeStatusRelayWitness(witness, owner)).toBe(false);
+    vi.mocked(execFileSync).mockReturnValue(answer(witness, [0]));
+    expect(verifyRetiredNativeStatusRelayWitness(witness, owner)).toBe(false);
+    vi.mocked(execFileSync).mockReturnValue(answer(witness, [1]));
+    vi.mocked(readProcessStartIdentity).mockImplementation(pid => pid === 112 ? '986' : pid === 114 ? '991' : undefined);
+    expect(verifyRetiredNativeStatusRelayWitness(witness, owner)).toBe(false);
+  });
 });
 
 function missingTmuxSession(): never {
@@ -151,6 +168,33 @@ describe('workerless native relay teardown', () => {
     expect(() => killOwnedPersistentBackendTarget(owner.target, { ...owner, nativeStatusRelayWitness: witness }))
       .toThrow('Could not confirm guarded native tmux teardown');
     expect(execFileSync).toHaveBeenCalledTimes(2);
+  });
+
+  it('removes the witnessed retained corpse and confirms the cold-respawn route is absent', () => {
+    const witness = durable();
+    vi.mocked(readProcessStartIdentity).mockImplementation(pid => pid === 112 ? '986' : 'retired-old-birth');
+    vi.mocked(execFileSync)
+      .mockReturnValueOnce(answer(witness, [1]))
+      .mockReturnValueOnce(`${EXACT_TMUX_PANE_ACCEPTED}\n`)
+      .mockImplementationOnce(missingTmuxSession);
+    killOwnedPersistentBackendTarget(owner.target, { ...owner, nativeStatusRelayWitness: witness });
+    expect(execFileSync).toHaveBeenNthCalledWith(2, 'tmux', [
+      '-S', witness.route.socketPath, '-N', 'if-shell', '-F', '-t', '%7',
+      expect.stringContaining('#{==:#{pane_dead},1}'), expect.stringContaining('"kill-session" "-t" "\\0445"'),
+      expect.stringContaining(EXACT_TMUX_PANE_REFUSED),
+    ], expect.any(Object));
+  });
+
+  it('keeps a live respawn replacement gated after the original relay retires', () => {
+    const witness = durable();
+    vi.mocked(readProcessStartIdentity).mockImplementation(pid => pid === 112 ? '986' : 'retired-old-birth');
+    // The original birth is gone, but the server still answers dead=0 for the
+    // respawned pane. Neither corpse verification nor a name-only kill may run.
+    vi.mocked(execFileSync).mockReturnValue(answer(witness, [0]));
+    expect(() => killOwnedPersistentBackendTarget(owner.target, { ...owner, nativeStatusRelayWitness: witness }))
+      .toThrow('Could not verify the recorded native tmux pane for teardown');
+    expect(execFileSync).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(execFileSync).mock.calls.some(call => call[1]?.includes('if-shell'))).toBe(false);
   });
 
   it('accepts an old checkpoint only if its relay is gone and the exact session is absent', () => {

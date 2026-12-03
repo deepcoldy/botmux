@@ -1,14 +1,18 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   EXACT_TMUX_PANE_ACCEPTED,
   EXACT_TMUX_PANE_REFUSED,
+  guardedRetiredTmuxPaneKillArgs,
   guardedTmuxPaneInputArgs,
   type ExactTmuxPaneInputOperation,
 } from '../src/adapters/backend/tmux-exact-pane-guard.js';
+import { TmuxBackend } from '../src/adapters/backend/tmux-backend.js';
 import { TmuxPipeBackend } from '../src/adapters/backend/tmux-pipe-backend.js';
+import { killOwnedPersistentBackendTarget } from '../src/core/persistent-backend.js';
+import { nativeStatusRelayWitnessSocket } from '../src/core/native-status-relay-witness.js';
 import { readLinuxBootIdentity, readProcessStartIdentity } from '../src/utils/process-identity.js';
 import type { NativeStatusRelayWitness } from '../src/types.js';
 
@@ -25,6 +29,11 @@ describe.skipIf(!hasTmux)('tmux exact-pane queue guard', () => {
     '-s', session, '--', 'sleep', '60');
   const run = (witness: NativeStatusRelayWitness, op: ExactTmuxPaneInputOperation = 'disable') => {
     const args = guardedTmuxPaneInputArgs(witness, op);
+    if (!args) throw new Error('fixture witness malformed');
+    return execFileSync('tmux', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 2500 }).trim();
+  };
+  const runRetiredKill = (witness: NativeStatusRelayWitness) => {
+    const args = guardedRetiredTmuxPaneKillArgs(witness);
     if (!args) throw new Error('fixture witness malformed');
     return execFileSync('tmux', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 2500 }).trim();
   };
@@ -71,6 +80,7 @@ describe.skipIf(!hasTmux)('tmux exact-pane queue guard', () => {
     tmux('respawn-pane', '-k', '-t', pane, '--', 'sleep', '60');
     expect(witnessFor(pane).relay.pid).not.toBe(witness.relay.pid);
     expect(run(witness)).toBe(EXACT_TMUX_PANE_REFUSED);
+    expect(runRetiredKill(witness)).toBe(EXACT_TMUX_PANE_REFUSED);
     expect(read(pane, '#{pane_input_off}')).toBe('0');
   });
 
@@ -114,6 +124,84 @@ describe.skipIf(!hasTmux)('tmux exact-pane queue guard', () => {
     // A retained corpse may no longer have a positive pane_pid. Use the
     // saved live tuple, as a worker would after its proof has gone stale.
     expect(run(live)).toBe(EXACT_TMUX_PANE_REFUSED);
+  });
+
+  it('retires a retained corpse only after its original pane process exits', async () => {
+    const pane = startSession('fixture');
+    const witness = witnessFor(pane);
+    expect(runRetiredKill(witness)).toBe(EXACT_TMUX_PANE_REFUSED);
+    expect(read(pane, '#{pane_id}')).toBe(pane);
+    tmux('set-option', '-t', 'fixture', 'remain-on-exit', 'on');
+    process.kill(witness.relay.pid, 'SIGKILL');
+    await vi.waitFor(() => expect(read(pane, '#{pane_dead}')).toBe('1'));
+    expect(runRetiredKill(witness)).toBe(EXACT_TMUX_PANE_ACCEPTED);
+    expect(TmuxBackend.probeSessionAtSocket('fixture', socket)).toBe('missing');
+  });
+
+  it.skipIf(process.platform !== 'linux')('reaps a witnessed dead pane through the backend lifecycle', async () => {
+    const pane = startSession('fixture');
+    const witness = witnessFor(pane);
+    const backend = new TmuxPipeBackend('fixture', {
+      ownsSession: true, isReattach: true, nativeStatusRelayWitness: witness,
+    });
+    const exits: Array<number | null> = [];
+    backend.onExit(code => exits.push(code));
+    try {
+      backend.spawn('', [], { cwd: directory, cols: 80, rows: 24, env: process.env });
+      process.kill(witness.relay.pid, 'SIGKILL');
+      await vi.waitFor(() => expect(read(pane, '#{pane_dead}')).toBe('1'));
+      // Drive the lifecycle event deterministically; the real tmux pane and the
+      // production exit/death/corpse path remain intact.
+      (backend as unknown as { handlePaneExit(): void }).handlePaneExit();
+      expect(exits).toEqual([1]);
+      expect(TmuxBackend.probeSessionAtSocket('fixture', socket)).toBe('missing');
+    } finally {
+      backend.kill();
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('retires a retained corpse through workerless owned teardown', async () => {
+    const target = { backendType: 'tmux' as const, sessionName: 'fixture', socketRoot: directory, socketName: 'native' };
+    socket = nativeStatusRelayWitnessSocket(target)!;
+    mkdirSync(dirname(socket), { recursive: true });
+    chmodSync(dirname(socket), 0o700);
+    const pane = startSession('fixture');
+    const witness = witnessFor(pane);
+    tmux('set-option', '-t', 'fixture', 'remain-on-exit', 'on');
+    process.kill(witness.relay.pid, 'SIGKILL');
+    await vi.waitFor(() => expect(read(pane, '#{pane_dead}')).toBe('1'));
+
+    killOwnedPersistentBackendTarget(target, {
+      sessionId: witness.sessionId, larkAppId: witness.larkAppId, nativeStatusRelayWitness: witness,
+    });
+    expect(TmuxBackend.probeSessionAtSocket('fixture', socket)).toBe('missing');
+  });
+
+  it.skipIf(process.platform !== 'linux')('destroys a retained corpse through the explicit-close backend path', async () => {
+    const pane = startSession('fixture');
+    const witness = witnessFor(pane);
+    const backend = new TmuxPipeBackend('fixture', {
+      ownsSession: true, isReattach: true, nativeStatusRelayWitness: witness,
+    });
+    tmux('set-option', '-t', 'fixture', 'remain-on-exit', 'on');
+    process.kill(witness.relay.pid, 'SIGKILL');
+    await vi.waitFor(() => expect(read(pane, '#{pane_dead}')).toBe('1'));
+    backend.destroySession();
+    expect(TmuxBackend.probeSessionAtSocket('fixture', socket)).toBe('missing');
+  });
+
+  it('preserves the corpse exit status when tmux clears its pane PID', () => {
+    const witness = witnessFor(startSession('fixture'));
+    const backend = new TmuxPipeBackend('fixture', {
+      ownsSession: true, isReattach: true, nativeStatusRelayWitness: witness,
+    });
+    const classify = (raw: string) => (backend as unknown as {
+      classifyLifecyclePane(value: string): { state: string; deathLine?: string };
+    }).classifyLifecyclePane(raw);
+    expect(classify(`${witness.route.paneId}:1:23:0:${witness.route.serverPid}:${witness.route.sessionId}`))
+      .toMatchObject({ state: 'missing', deathLine: `1:23:0:${witness.route.serverPid}` });
+    expect(classify(`${witness.route.paneId}:1:23:999:${witness.route.serverPid}:${witness.route.sessionId}`))
+      .toEqual({ state: 'missing', reason: 'pinned tmux pane route changed' });
   });
 
   it('rejects identities that could inject syntax into the server command', () => {
