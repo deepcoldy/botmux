@@ -1271,29 +1271,37 @@ describe('sessionTag adversarial timing regressions', () => {
 
   it('records a failed old-generation submit onto the replacement card after resend', async () => {
     const session = baseSession({ sessionTag: stateFor() });
-    const run = vi.fn(async () => ({ ok: false, error: 'exit 1' }));
+    const pending = deferred<{ ok: boolean }>();
+    const run = vi.fn(() => pending.promise);
     const patchCard = vi.fn(async () => {});
     const persist = vi.fn();
     click(session, 'recA', {
       run, persist,
       submitEnv: { sleep: async () => {}, patchCard },
     });
-    await tick();
-    // 第一次点击的提交重试用尽（3 次），此时还没有 resend。
-    expect(run).toHaveBeenCalledTimes(SESSION_TAG_SUBMIT_ATTEMPTS);
-    expect(session.sessionTag).toMatchObject({ seq: 1, failedSeq: 1 });
+    await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
+    const oldNonce = session.sessionTag!.nonce;
 
-    // 用户在失败后 /tag resend：轮换卡片，seq 与选择不变。
+    // 旧代际提交仍在途时 /tag resend：轮换卡片，seq 与选择不变。
     const ds = { session, scope: 'thread' as const, chatId: 'oc_chat', larkAppId: 'app_1' } as SessionTagSpawnTarget;
-    const patchBefore = patchCard.mock.calls.length;
     const resent = await resendSessionTagCard(ds, { sessionReply: async () => 'om_new2' }, {
       persist, submitEnv: { patchCard },
     });
     expect(resent.ok).toBe(true);
-    // resend 自身的收尾补丁渲染当前 failed 状态（同步失败）。
-    const resendPatch = String(patchCard.mock.calls.at(-1)![2]);
-    expect(resendPatch).toContain('同步失败');
-    expect(patchCard.mock.calls.length).toBeGreaterThan(patchBefore);
+    expect(session.sessionTag!.nonce).not.toBe(oldNonce);
+    expect(session.sessionTag!.failedSeq).toBeUndefined();
+
+    // 旧代际提交在 resend 之后才重试用尽：失败终态必须刷到替换卡。
+    pending.resolve({ ok: false });
+    await tick();
+
+    expect(run).toHaveBeenCalledTimes(SESSION_TAG_SUBMIT_ATTEMPTS);
+    const newCardPatches = patchCard.mock.calls
+      .filter(call => call[1] === 'om_new2')
+      .map(call => String(call[2]));
+    expect(newCardPatches.length).toBeGreaterThanOrEqual(2);
+    expect(newCardPatches.at(-1)).toContain('同步失败');
+    expect(session.sessionTag).toMatchObject({ seq: 1, failedSeq: 1, messageId: 'om_new2' });
   });
 
   it('does not call the provider when the durable selection write fails', () => {
