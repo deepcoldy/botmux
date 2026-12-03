@@ -90,9 +90,13 @@ const forkWorkerSpy = vi.fn();
 // default mirrors a settled last turn so the happy-path fork assertions stay.
 const sharedForkMock = vi.hoisted(() => ({
   requestImpl: undefined as ((method: string, params: any) => any) | undefined,
+  ctorThrow: undefined as Error | undefined,
 }));
 vi.mock('../src/core/shared-thread-opening.js', () => ({
   SharedThreadClient: class {
+    constructor() {
+      if (sharedForkMock.ctorThrow) throw sharedForkMock.ctorThrow;
+    }
     async initialize() {}
     async request(method: string, params: any) {
       if (sharedForkMock.requestImpl) return sharedForkMock.requestImpl(method, params);
@@ -389,6 +393,21 @@ describe('forkSession — frozen launch posture inheritance', () => {
     const src = makeSourceDs({ cliId: 'codex', existingAppServerEndpoint: 'unix:///tmp/server.sock' });
     registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
     await expect(callFork(src)).resolves.toEqual({ ok: false, error: 'fork_source_unavailable' });
+  });
+
+  it('maps a SharedThreadClient construction failure to fork_source_unavailable', async () => {
+    sharedForkMock.ctorThrow = new Error('invalid endpoint');
+    try {
+      const src = makeSourceDs({ cliId: 'codex', existingAppServerEndpoint: 'stale-dirty-endpoint' });
+      registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
+      // Construction is inside the source-read try: the failure is a typed
+      // refusal (so the command layer maps copy and cleans the anchor/group),
+      // not an escape to the outer command catch that only logs.
+      await expect(callFork(src)).resolves.toEqual({ ok: false, error: 'fork_source_unavailable' });
+      expect(forkWorkerSpy).not.toHaveBeenCalled();
+    } finally {
+      sharedForkMock.ctorThrow = undefined;
+    }
   });
 
   // ── THE P1 death-test: forking a SANDBOXED source must yield a SANDBOXED

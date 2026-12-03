@@ -20220,8 +20220,14 @@ async function forkFromSource(
     let sourceLastTurnId: string | undefined;
     const sourceEndpoint = ds.session.existingAppServerEndpoint;
     if (sourceEndpoint) {
-      const client = new SharedThreadClient(sourceEndpoint);
+      // Construct inside the try: endpoint normalization / URL parsing can throw
+      // synchronously for a stale or dirty persisted endpoint. Mapping that to
+      // fork_source_unavailable lets both /fork entries render the typed notice
+      // and run their anchor/group cleanup; an escape here reaches the outer
+      // handleCommand catch which only logs (the --create group would be left).
+      let client: SharedThreadClient | undefined;
       try {
+        client = new SharedThreadClient(sourceEndpoint);
         await client.initialize();
         const read = await client.request('thread/read', { threadId: lockedCliSessionId, includeTurns: true });
         if (read?.thread?.id !== lockedCliSessionId || !Array.isArray(read.thread.turns)) {
@@ -20235,7 +20241,7 @@ async function forkFromSource(
         logger.warn(`Shared fork source read failed: ${String(error)}`);
         return { ok: false, error: 'fork_source_unavailable' };
       } finally {
-        client.close();
+        client?.close();
       }
       const changed = revalidateSource?.();
       if (changed) return { ok: false, error: changed };
@@ -24162,9 +24168,23 @@ function forkWorkerPrepared(
           [ds.session.sessionId], rows => change(rows.get(ds.session.sessionId)!),
           { nonblocking: true, sharedThreadOpeningWrite: true },
         ).result, client);
+        // The empty fork opener (/fork --create with no task) starts with no
+        // activation token. If the user's first message lands while thread/fork
+        // is in flight, the shared-opening guard promotes that head and stamps a
+        // fresh token on the SAME runtime; this opener must then replay the
+        // current durable head (replaySharedThreadActivation reads it) instead
+        // of aborting on the token change and stranding the accepted task with
+        // no worker. A token change on a non-empty opener, or any
+        // active/generation/route/epoch mismatch (replaced/stale runtime),
+        // still aborts as before.
+        const activationTokenAdvanced = ds.session.queuedActivationToken !== activationToken;
+        const emptyReservationServedFirstHead = activationToken === undefined
+          && activationTokenAdvanced
+          && ds.session.queuedActivationPending === true
+          && !!ds.session.queuedActivationInput;
         if (findActiveBySessionId(ds.session.sessionId) !== ds || ds.session.status !== 'active'
           || ds.session.workerGeneration !== generation || ds.session.projectRouteRevision !== route
-          || ds.session.queuedActivationToken !== activationToken
+          || (activationTokenAdvanced && !emptyReservationServedFirstHead)
           || ds.session.backgroundExecutionEpoch !== backgroundEpoch) return;
         const saved = sessionStore.getOwnedSession(ds.session.sessionId);
         if (!saved?.cliSessionId || !saved.existingAppServerEndpoint) throw new Error('Shared binding missing');
