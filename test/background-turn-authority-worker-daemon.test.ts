@@ -592,6 +592,17 @@ describe('Issue #3636 Class A — End-to-End Worker + Daemon + IPC (botmux send 
     expect(h.hold.phase()).toBe('WAKE_PENDING');
     expect(h.ds.managedTurnOrigin?.turnId).toBe('om_turn_a');
 
+    // Claude runs the native prompt hook before the delivered user record is readable.
+    await h.scope.run(h.runtimeBinding, () => h.handlePromptSubmitted({
+      type: 'prompt_submitted',
+      nativeWake: { requestId: 'owned-wake', taskIds: ['bg_upload_1'], turnId: 'om_turn_a' },
+    }), execA);
+    await h.drainIpc();
+    expect(h.wire).toContainEqual(expect.objectContaining({ type: 'prompt_submitted_processed',
+      requestId: 'owned-wake', disposition: 'retained' }));
+    expect(h.wire.some(m => m.type === 'direct_submit_started')).toBe(false);
+    expect(h.ds.managedTurnOrigin?.capability).toBe(originalCap);
+
     // Wake micro-turn starts (tool-only, NO visible assistant text)
     h.scope.run(h.runtimeBinding, () => {
       h.env.observeClaudeBackgroundTasks([
@@ -917,6 +928,37 @@ describe('Issue #3636 Class A — End-to-End Worker + Daemon + IPC (botmux send 
     await h4.drainIpc();
     expect(h4.authority.snapshot()).toBeUndefined();
     expect(h4.ds.managedTurnOrigin?.turnId).toBeUndefined();
+  });
+
+  it('revokes on a native wake that does not belong to the held turn without consuming any IM receipt', async () => {
+    const h = await createEndToEndHarness();
+    const t0 = Date.now() - 2_000;
+    h.hold.reset(t0);
+    h.tracker.reset(t0);
+    const execution = await h.startManagedTurn('om_turn_a', USER_A);
+    h.scope.run(h.runtimeBinding, () => {
+      h.env.observeClaudeBackgroundTasks([
+        { type: 'user', uuid: 'launch', timestamp: evIso(t0 + 100), toolUseResult: { backgroundTaskId: 'owned-task' },
+          message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tool1', content: 'fixture' }] } },
+        { type: 'system', subtype: 'turn_duration', uuid: 'terminal', timestamp: evIso(t0 + 200) },
+      ]);
+      h.env.emitTurnTerminal('om_turn_a', 'completed');
+    }, execution);
+    await h.drainIpc();
+    expect(h.hold.phase()).toBe('HELD_WAITING_BG');
+    expect((await h.callLarkAsUser()).status).toBe(200);
+
+    const takeSubmittedIdentity = vi.fn(() => ({ turnId: 'om_queued_im' }));
+    h.env.writtenInputs = { takeSubmittedIdentity };
+    await h.scope.run(h.runtimeBinding, () => h.handlePromptSubmitted({
+      type: 'prompt_submitted',
+      nativeWake: { requestId: 'foreign-wake', taskIds: ['other-task'], turnId: 'om_turn_a' },
+    }), execution);
+    await h.drainIpc();
+    expect(takeSubmittedIdentity).not.toHaveBeenCalled();
+    expect(h.wire).toContainEqual(expect.objectContaining({ type: 'prompt_submitted_processed',
+      requestId: 'foreign-wake', disposition: 'revoked' }));
+    expect((await h.callLarkAsUser()).status).toBe(403);
   });
 
   it('Security (3.10): PID marker stamps backgroundHeld=true so a respawned worker refuses to resurrect om_turn_a', async () => {

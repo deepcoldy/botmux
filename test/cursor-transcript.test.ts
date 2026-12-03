@@ -1,16 +1,18 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { isBridgeNothingToSendFinal, bridgePostText } from '../src/services/bridge-fallback-gate.js';
-import { mkdtempSync, writeFileSync, appendFileSync, rmSync, statSync, mkdirSync, unlinkSync, readFileSync, truncateSync, existsSync } from 'node:fs';
+import { closeSync, openSync, mkdtempSync, writeFileSync, appendFileSync, rmSync, statSync, mkdirSync, unlinkSync, readFileSync, truncateSync, existsSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { appendCursorInputMarker, createCursorInputMarker, cursorBridgeSpec } from '../src/adapters/cli/cursor.js';
 import {
   baselineCursorTranscript,
   drainCursorTranscript,
   cursorChatIdFromStoreDbPath,
+  findCursorChatIdByPid,
   findCursorTranscriptByChatId,
+  findCursorTranscriptByPid,
   unwrapCursorUserInput,
 } from '../src/services/cursor-transcript.js';
 import { readCursorInputMarker } from '../src/services/codex-transcript.js';
@@ -96,6 +98,71 @@ describe('findCursorTranscriptByChatId', () => {
 
   it('returns undefined when the projects root is missing', () => {
     expect(findCursorTranscriptByChatId('x', join(dir, 'nope'))).toBeUndefined();
+  });
+});
+
+describe('findCursorChatIdByPid', () => {
+  const chatA = 'c8c78608-0eef-4930-8007-c41ba71ba05d';
+  const chatB = '331a727b-acab-4f8d-8f92-c5b925241747';
+
+  function storePath(project: string, chatId: string): string {
+    return join(dir, '.cursor', 'chats', project, chatId, 'store.db');
+  }
+
+  function withOpenFiles<T>(files: string[], probe: () => T): T {
+    const fds: number[] = [];
+    try {
+      for (const file of files) {
+        mkdirSync(dirname(file), { recursive: true });
+        writeFileSync(file, '');
+        fds.push(openSync(file, 'r'));
+      }
+      return probe();
+    } finally {
+      for (const fd of fds) closeSync(fd);
+    }
+  }
+
+  function probeOpenFiles(...files: string[]): string | undefined {
+    return withOpenFiles(files, () => findCursorChatIdByPid(process.pid));
+  }
+
+  it('counts a database and its SQLite sidecars as one store', () => {
+    const store = storePath('project', chatA);
+    expect(probeOpenFiles(store, `${store}-wal`, `${store}-shm`)).toBe(chatA);
+    expect(probeOpenFiles(`${store}-wal`)).toBe(chatA);
+  });
+
+  it('leaves two different open chats unresolved in either descriptor order', () => {
+    const first = storePath('first-project', chatA);
+    const second = `${storePath('second-project', chatB)}-shm`;
+    expect(probeOpenFiles(first, second)).toBeUndefined();
+    expect(probeOpenFiles(second, first)).toBeUndefined();
+  });
+
+  it('leaves two open stores with the same chat ID unresolved', () => {
+    expect(probeOpenFiles(storePath('first-project', chatA), storePath('second-project', chatA))).toBeUndefined();
+  });
+
+  it('preserves the unknown result if there is no matching descriptor', () => {
+    expect(probeOpenFiles(path)).toBeUndefined();
+    expect(findCursorChatIdByPid(0)).toBeUndefined();
+  });
+
+  it('only resolves a transcript for the single open store even when other transcripts exist', () => {
+    const projectsRoot = join(dir, 'projects');
+    const firstStore = storePath('first-project', chatA);
+    const secondStore = storePath('second-project', chatB);
+    const firstTranscript = join(projectsRoot, 'first-project', 'agent-transcripts', chatA, `${chatA}.jsonl`);
+    const secondTranscript = join(projectsRoot, 'second-project', 'agent-transcripts', chatB, `${chatB}.jsonl`);
+    for (const transcript of [firstTranscript, secondTranscript]) {
+      mkdirSync(dirname(transcript), { recursive: true });
+      writeFileSync(transcript, '');
+    }
+    const locate = () => findCursorTranscriptByPid(process.pid, projectsRoot);
+    expect(withOpenFiles([firstStore], locate)).toEqual({ path: firstTranscript, chatId: chatA });
+    expect(withOpenFiles([firstStore, secondStore], locate)).toBeUndefined();
+    expect(locate()).toBeUndefined();
   });
 });
 

@@ -132,6 +132,10 @@ export const BINARY_TRIGGER_RULES = Object.freeze([
       'src/index-topic-indexer.ts',
       'src/index-topic-search-query.ts',
       'src/services/statusline-command.ts',
+      // Leaf modules reached directly by the compiled standalone-entry session-ready arm
+      // (PR #4399): changes to either must still exercise the standalone binary jobs.
+      'src/services/session-ready-command.ts',
+      'src/core/session-scoped-signal.ts',
     ]),
     prefixes: Object.freeze([]),
     patterns: Object.freeze([]),
@@ -222,6 +226,7 @@ export const BUN_FULL_TRIGGER_RULES = Object.freeze([
     exact: Object.freeze([
       'scripts/run-bun-tests.mjs',
       'scripts/bun-test-shards.mjs',
+      'scripts/bun-test-batch.mjs',
       'scripts/merge-bun-test-timings.mjs',
       'scripts/duration-shards.mjs',
       'scripts/test-concurrency.mjs',
