@@ -167,3 +167,11 @@ it('keeps group model and listener configuration metadata when loading roles', a
     hasMessageListener: false, hasMessageListenerConfig: true,
   });
 });
+
+it('rejects HTTP errors and malformed group snapshots instead of returning an empty tree', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ chats: [], bots: [], error: 'upstream_unavailable' }), { status: 503 })));
+  await expect(loadGroups()).rejects.toThrow();
+
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ bots: [] }), { status: 200 })));
+  await expect(loadGroups()).rejects.toThrow();
+});

@@ -7,6 +7,7 @@ import {
   generateDispatchLaunchIpcNonce,
   loadDispatchLaunchIpcSecret,
   verifyDispatchLaunchIpcResponseSignature,
+  type DispatchLaunchIpcSourceCredential,
   type DispatchLaunchIpcTarget,
 } from './dispatch-launch-ipc-auth.js';
 import type { DispatchLaunchIpcMutation } from './dispatch-launch-ipc-body.js';
@@ -58,6 +59,7 @@ export async function requestDispatchLaunchIpc(input: {
   fetchImpl?: typeof fetch;
   timestamp?: string;
   nonce?: string;
+  sourceCredential?: DispatchLaunchIpcSourceCredential;
 }): Promise<DispatchLaunchIpcResponse> {
   const target = dispatchLaunchIpcTarget(input.daemon);
   const secret = input.secret ?? loadDispatchLaunchIpcSecret(input.secretPath);
@@ -68,6 +70,7 @@ export async function requestDispatchLaunchIpc(input: {
   const headers = dispatchLaunchIpcHeaders({
     secret, method, pathWithQuery, bodyRaw, target,
     timestamp: input.timestamp, nonce,
+    ...(input.sourceCredential ? { sourceCredential: input.sourceCredential } : {}),
   });
   let response: Response;
   try {

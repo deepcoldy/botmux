@@ -37,7 +37,7 @@
 
 import { describe, it, expect, afterEach } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, readFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, readFileSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { botmuxShimExecLine, botmuxCliInvocation, prepareDirectSandbox, probeHostCredentialIsolationMechanism } from '../src/adapters/backend/sandbox.js';
@@ -240,7 +240,7 @@ describe.skipIf(process.platform !== 'linux' || !bwrapUsable)('sandbox shim over
     const launcher = join(dir, 'botmux');
     writeFileSync(launcher, '#!/bin/sh\nexec /somewhere/botmux "$@"\n', { mode: 0o755 });
     chmodSync(launcher, 0o755);
-    expect(overlayTargets(launcher)).toEqual([launcher]);
+    expect(overlayTargets(launcher)).toEqual([realpathSync(launcher)]);
   });
 
   it('still overlays the stable main wrapper path so gateway/default botmux keeps relay mode', () => {
@@ -248,7 +248,7 @@ describe.skipIf(process.platform !== 'linux' || !bwrapUsable)('sandbox shim over
     const stable = join(dir, 'botmux');
     writeFileSync(stable, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
     chmodSync(stable, 0o755);
-    expect(overlayTargets(stable)).toEqual([stable]);
+    expect(overlayTargets(stable)).toEqual([realpathSync(stable)]);
   });
 
   it('still overlays the dedicated native hook wrapper if someone explicitly trusts that path', () => {
@@ -259,7 +259,7 @@ describe.skipIf(process.platform !== 'linux' || !bwrapUsable)('sandbox shim over
     writeFileSync(nativeHook, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
     chmodSync(stable, 0o755);
     chmodSync(nativeHook, 0o755);
-    expect(overlayTargets(nativeHook)).toEqual([nativeHook]);
+    expect(overlayTargets(nativeHook)).toEqual([realpathSync(nativeHook)]);
   });
 
   it('still overlays a separate configured gateway launcher', () => {
@@ -270,6 +270,6 @@ describe.skipIf(process.platform !== 'linux' || !bwrapUsable)('sandbox shim over
     writeFileSync(gateway, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
     chmodSync(stable, 0o755);
     chmodSync(gateway, 0o755);
-    expect(overlayTargets(gateway)).toEqual([gateway]);
+    expect(overlayTargets(gateway)).toEqual([realpathSync(gateway)]);
   });
 });
