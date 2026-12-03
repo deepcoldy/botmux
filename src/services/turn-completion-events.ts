@@ -3,6 +3,7 @@ import type { Session } from '../types.js';
 import {
   getSkillFeedbackStore,
   type TurnCompletionEventPayload,
+  type ResolveTurnTerminalStatus,
 } from './skill-feedback-store.js';
 import type { CompatibleFeedbackStore } from './feedback-storage-types.js';
 
@@ -71,6 +72,7 @@ export interface EnqueueTurnTerminalInput {
   sessionId: string;
   terminal: PersistedTurnTerminal;
   onError?: (error: unknown) => void;
+  resolveStatusAtWrite?: ResolveTurnTerminalStatus;
   /** Test/tuning knobs. */
   retryBaseMs?: number;
   maxRetryMs?: number;
@@ -185,7 +187,7 @@ async function attempt(key: string): Promise<void> {
       dispatchAttempt: input.terminal.dispatchAttempt,
       status: input.terminal.status,
       ...turnTerminalTiming(input.terminal),
-    });
+    }, ...(input.resolveStatusAtWrite ? [input.resolveStatusAtWrite] as const : []));
     if (result.done) {
       // A successful write proves the persistence pipeline is healthy again;
       // clear any failure-class tally so a past give-up cannot block a later
