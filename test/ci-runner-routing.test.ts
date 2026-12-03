@@ -746,3 +746,76 @@ describe.skipIf(process.platform !== 'linux')('ci.yml Vitest shard worker cap on
     expect(readFileSync(unsetLog, 'utf8').trim()).not.toContain('--maxWorkers');
   });
 });
+
+describe.skipIf(process.platform !== 'linux')('ci.yml Bun shard step keeps the runner default concurrency', () => {
+  interface CiStep {
+    name?: string;
+    run?: string;
+  }
+  const bunJob = CI.jobs['bun-test-shards'] as unknown as {
+    strategy?: { matrix?: { shard?: unknown[] } };
+    steps?: CiStep[];
+  };
+  const shardCount = Array.isArray(bunJob.strategy?.matrix?.shard) ? bunJob.strategy.matrix.shard.length : 0;
+  const shardStep = bunJob.steps?.find(step => step.name?.startsWith('Bun tests (shard'));
+
+  it('does not override BOTMUX_BUN_TEST_CONCURRENCY for any runner environment', () => {
+    expect(shardStep?.run).toBeTruthy();
+    expect(shardCount).toBe(3);
+    // The step must stay a single bun invocation. Re-adding a conditional
+    // export of BOTMUX_BUN_TEST_CONCURRENCY=6 recreates the first-wave
+    // contention that lost heavy Traex/Grok/AGY integration files in run
+    // 47111895453 (7 files across shards 1/2); the runner default (4 on the
+    // 8-core affinity slots) is the proven setting.
+    expect(shardStep!.run).not.toContain('BOTMUX_BUN_TEST_CONCURRENCY');
+    const sandbox = makeTempDir('botmux-ci-bun-concurrency-');
+    const fakeBin = join(sandbox, 'bin');
+    mkdirSync(fakeBin);
+    writeExecutable(
+      join(fakeBin, 'bun'),
+      `#!/bin/sh\nprintf '%s\\n' "$*" >> "$BUN_ARGS_LOG"\nprintf '%s\\n' "\${BOTMUX_BUN_TEST_CONCURRENCY-<unset>}" >> "$BUN_CONCURRENCY_LOG"\nexit 0\n`,
+    );
+    // Simulate GitHub's matrix interpolation; the rest is real shell.
+    const script = shardStep!.run!.replaceAll('${{ matrix.shard }}', '1');
+    const pathEnv = `${fakeBin}${delimiter}${process.env.PATH ?? '/usr/bin:/bin'}`;
+    const {
+      RUNNER_ENVIRONMENT: _inheritedRunnerEnv,
+      BOTMUX_BUN_TEST_CONCURRENCY: _inheritedBunConcurrency,
+      ...baseEnv
+    } = process.env;
+
+    const probe = (runnerEnv: string | undefined, argsLog: string, concurrencyLog: string) =>
+      spawnSync('bash', ['-c', script], {
+        encoding: 'utf8',
+        env: {
+          ...baseEnv,
+          ...(runnerEnv === undefined ? {} : { RUNNER_ENVIRONMENT: runnerEnv }),
+          BUN_ARGS_LOG: argsLog,
+          BUN_CONCURRENCY_LOG: concurrencyLog,
+          PATH: pathEnv,
+        },
+        timeout: 10_000,
+      });
+
+    const runProbe = (runnerEnv: string | undefined, label: string) => {
+      const argsLog = join(sandbox, `bun-${label}-args.log`);
+      const concurrencyLog = join(sandbox, `bun-${label}-concurrency.log`);
+      const result = probe(runnerEnv, argsLog, concurrencyLog);
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(0);
+      return {
+        args: readFileSync(argsLog, 'utf8').trim(),
+        concurrency: readFileSync(concurrencyLog, 'utf8').trim(),
+      };
+    };
+
+    const expectedArgs = `run test:bun -- --shard=1/${shardCount} --timings-output=artifacts/bun-shard-1.json`;
+    for (const [label, runnerEnv] of [['self', 'self-hosted'], ['hosted', 'github-hosted'], ['unset', undefined]] as const) {
+      const probed = runProbe(runnerEnv, label);
+      expect(probed.args).toBe(expectedArgs);
+      // No workflow-level override: the runner's own concurrency formula
+      // decides (default 4 on the self-hosted 8-core affinity slots).
+      expect(probed.concurrency).toBe('<unset>');
+    }
+  });
+});

@@ -1562,15 +1562,18 @@ export function prepareDirectSandbox(opts: {
   // different files — still gets the overlay.
   let selfExec: string | undefined;
   try { selfExec = realpathSync(process.execPath); } catch { selfExec = undefined; }
+  const boundTargets = new Set<string>();
   for (const rawTarget of [...new Set(opts.trustedBotmuxCommandPaths ?? [])]) {
     if (typeof rawTarget !== 'string' || !isAbsolute(rawTarget)) continue;
     const target = resolve(rawTarget);
     try {
-      if (!lstatSync(target).isFile()) continue;
       const resolvedTarget = realpathSync(target);
+      if (!statSync(resolvedTarget).isFile()) continue;
       // Compare resolved paths: either side may be reached through a symlink.
       if (selfExec !== undefined && resolvedTarget === selfExec) continue;
-      args.push('--ro-bind', shim, target);
+      if (boundTargets.has(resolvedTarget)) continue;
+      boundTargets.add(resolvedTarget);
+      args.push('--ro-bind', shim, resolvedTarget);
     } catch { /* missing/stale config target — PATH shim remains available */ }
   }
 

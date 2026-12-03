@@ -1175,27 +1175,32 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
       matrix: { shard },
     });
 
-    // Docs-only PR skips both shards completely.
-    for (const shard of [1, 2]) {
+    const bunShardIndexes = ci.jobs['bun-test-shards'].strategy?.matrix?.shard ?? [];
+    expect(bunShardIndexes).toEqual([1, 2, 3]);
+
+    // Docs-only PR skips every shard completely.
+    for (const shard of bunShardIndexes) {
       expect(stepRuns(bunInstallStep, bunCtx('true', 'skip', shard))).toBe(false);
       expect(stepRuns(bunTargetedStep, bunCtx('true', 'skip', shard))).toBe(false);
       expect(stepRuns(bunSuiteStep, bunCtx('true', 'skip', shard))).toBe(false);
       expect(stepRuns(bunUploadStep, bunCtx('true', 'skip', shard))).toBe(false);
     }
 
-    // Targeted PR: shard 1 installs/builds and runs targeted tests only; shard 2 exits immediately.
+    // Targeted PR: shard 1 installs/builds and runs targeted tests only; every other shard exits immediately.
     expect(stepRuns(bunInstallStep, bunCtx('false', 'targeted', 1))).toBe(true);
     expect(stepRuns(bunTargetedStep, bunCtx('false', 'targeted', 1))).toBe(true);
     expect(stepRuns(bunSuiteStep, bunCtx('false', 'targeted', 1))).toBe(false);
     expect(stepRuns(bunUploadStep, bunCtx('false', 'targeted', 1))).toBe(false);
-    expect(stepRuns(bunInstallStep, bunCtx('false', 'targeted', 2))).toBe(false);
-    expect(stepRuns(bunTargetedStep, bunCtx('false', 'targeted', 2))).toBe(false);
-    expect(stepRuns(bunSuiteStep, bunCtx('false', 'targeted', 2))).toBe(false);
-    expect(stepRuns(bunUploadStep, bunCtx('false', 'targeted', 2))).toBe(false);
+    for (const shard of bunShardIndexes.slice(1)) {
+      expect(stepRuns(bunInstallStep, bunCtx('false', 'targeted', shard))).toBe(false);
+      expect(stepRuns(bunTargetedStep, bunCtx('false', 'targeted', shard))).toBe(false);
+      expect(stepRuns(bunSuiteStep, bunCtx('false', 'targeted', shard))).toBe(false);
+      expect(stepRuns(bunUploadStep, bunCtx('false', 'targeted', shard))).toBe(false);
+    }
 
-    // Full mode (master push / sensitive PR / fail-open empty output): both shards run full suite + upload timings.
+    // Full mode (master push / sensitive PR / fail-open empty output): every shard runs full suite + uploads timings.
     for (const [docsOnly, bunMode] of [['false', 'full'], ['false', ''], ['', '']] as const) {
-      for (const shard of [1, 2]) {
+      for (const shard of bunShardIndexes) {
         expect(stepRuns(bunInstallStep, bunCtx(docsOnly, bunMode, shard))).toBe(true);
         expect(stepRuns(bunTargetedStep, bunCtx(docsOnly, bunMode, shard))).toBe(false);
         expect(stepRuns(bunSuiteStep, bunCtx(docsOnly, bunMode, shard))).toBe(true);
@@ -1304,7 +1309,7 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
     expect(ci.jobs['bun-test']?.name ?? 'bun-test').toBe('bun-test');
     expect(ci.jobs.test.strategy?.matrix?.shard).toEqual([1]);
     expect(ci.jobs.test['timeout-minutes']).toBeGreaterThanOrEqual(30);
-    expect(ci.jobs['bun-test-shards'].strategy?.matrix?.shard).toEqual([1, 2]);
+    expect(ci.jobs['bun-test-shards'].strategy?.matrix?.shard).toEqual([1, 2, 3]);
     expect(ci.jobs['bun-test-shards']['timeout-minutes']).toBeGreaterThanOrEqual(55);
   });
 
