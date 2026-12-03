@@ -140,6 +140,79 @@ describe('TmuxBackend.probeSession', () => {
   });
 });
 
+describe('TmuxBackend.probeSessionForReadIsolation', () => {
+  const socketName = 'fenced-bot';
+  const uid = typeof process.getuid === 'function' ? process.getuid() : -1;
+  const socketRoot = '/frozen-tmux-root-that-is-not-present';
+  const socketPath = `${socketRoot}/tmux-${uid}/${socketName}`;
+  const hasSession = ['-S', socketPath, 'has-session', '-t', NAME];
+
+  it.each(['exists', 'missing'] as const)('does not retry an authoritative %s', answer => {
+    if (answer === 'exists') mockedExecFileSync.mockReturnValue(Buffer.alloc(0));
+    else mockedExecFileSync.mockImplementation(() => { throw err({ status: 1, stderr: Buffer.from('no such session') }); });
+    const onUnknown = vi.fn();
+
+    expect(TmuxBackend.probeSessionForReadIsolation(NAME, { socketName, socketRoot, onUnknown }).probe).toBe(answer);
+    expect(onUnknown).not.toHaveBeenCalled();
+    expect(mockedExecFileSync.mock.calls.map(([command, argv]) => [command, argv])).toEqual([['tmux', hasSession]]);
+  });
+
+  it('recovers after a transient strict probe failure on the same socket and session', () => {
+    mockedExecFileSync
+      .mockImplementationOnce(() => { throw err({ status: 1, stderr: Buffer.from('server exited unexpectedly') }); })
+      .mockReturnValueOnce(Buffer.alloc(0));
+    const onUnknown = vi.fn();
+
+    expect(TmuxBackend.probeSessionForReadIsolation(NAME, { socketName, socketRoot, onUnknown }).probe).toBe('exists');
+    expect(onUnknown).toHaveBeenCalledExactlyOnceWith({
+      attempt: 1, reason: 'server-exited', status: 1, elapsedMs: expect.any(Number),
+    });
+    expect(mockedExecFileSync.mock.calls.map(([command, argv]) => [command, argv])).toEqual([
+      ['tmux', hasSession],
+      ['tmux', hasSession],
+    ]);
+  });
+
+  it('retains unknown after the bounded retry and checks the same socket for cold-machine evidence', () => {
+    mockedExecFileSync
+      .mockImplementationOnce(() => { throw err({ code: 'ETIMEDOUT', status: 1, signal: 'SIGTERM' }); })
+      .mockImplementationOnce(() => { throw err({
+        status: 1, stderr: Buffer.from('error connecting to /local-only/path (Connection refused)'),
+      }); })
+      .mockReturnValueOnce(Buffer.alloc(0));
+    const onUnknown = vi.fn();
+
+    const result = TmuxBackend.probeSessionForReadIsolation(NAME, { socketName, socketRoot, onUnknown });
+    expect(result.probe).toBe('unknown');
+    expect(result.serverAbsentOnColdMachine()).toBe(false);
+    expect(onUnknown.mock.calls).toEqual([
+      [{ attempt: 1, reason: 'timeout', errno: 'ETIMEDOUT', status: 1, signal: 'SIGTERM', elapsedMs: expect.any(Number) }],
+      [{ attempt: 2, reason: 'connection-refused', status: 1, elapsedMs: expect.any(Number) }],
+    ]);
+    expect(mockedExecFileSync.mock.calls.map(([command, argv]) => [command, argv])).toEqual([
+      ['tmux', hasSession],
+      ['tmux', hasSession],
+      ['tmux', ['-S', socketPath, 'list-sessions']],
+    ]);
+  });
+
+  it('does not accept missing-socket evidence for a different path', () => {
+    const stderr = Buffer.from('error connecting to /different-tmux-root/tmux-123/fenced-bot (No such file or directory)');
+    mockedExecFileSync.mockImplementation(() => { throw err({ status: 1, stderr }); });
+    const onUnknown = vi.fn();
+
+    const result = TmuxBackend.probeSessionForReadIsolation(NAME, { socketName, socketRoot, onUnknown });
+    expect(result.probe).toBe('unknown');
+    expect(result.serverAbsentOnColdMachine()).toBe(false);
+    expect(onUnknown.mock.calls.map(([diagnostic]) => diagnostic.reason)).toEqual(['socket-missing', 'socket-missing']);
+    expect(mockedExecFileSync.mock.calls.map(([command, argv]) => [command, argv])).toEqual([
+      ['tmux', hasSession],
+      ['tmux', hasSession],
+      ['tmux', ['-S', socketPath, 'list-sessions']],
+    ]);
+  });
+});
+
 describe('TmuxBackend.serverAbsentOnColdMachine (read-isolation cold-machine check)', () => {
   // A reboot wipes /tmp, so before anything has started a server every probe
   // reads the socket-missing connect error. 2026-10-02: every read-isolated bot
