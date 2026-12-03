@@ -30,6 +30,9 @@ const readyOffer: WorktreeCleanupOffer = {
   },
 };
 
+const busyOffer: WorktreeCleanupOffer = { dir: '/wt/busy', status: 'busy', activeCount: 2 };
+const uncheckedOffer: WorktreeCleanupOffer = { dir: '/wt/unchecked', status: 'unchecked', error: 'git exploded' };
+
 function firstMarkdown(card: any): string {
   return card.body.elements.find((element: any) => element.tag === 'markdown').content;
 }
@@ -98,4 +101,60 @@ describe('/dismiss receipt copy', () => {
       });
     }
   }
+});
+
+describe('/dismiss receipt action hint is gated on ready offers', () => {
+  const nonReadyScenarios = [
+    {
+      label: 'busy-only',
+      offers: [busyOffer],
+      statusKey: 'cmd.dismiss.receipt_busy',
+      params: { path: busyOffer.dir, count: String(busyOffer.activeCount) },
+    },
+    {
+      label: 'unchecked-only',
+      offers: [uncheckedOffer],
+      statusKey: 'cmd.dismiss.receipt_unchecked',
+      params: { path: uncheckedOffer.dir, error: uncheckedOffer.error },
+    },
+  ] as const;
+
+  for (const loc of LOCALES) {
+    for (const scenario of nonReadyScenarios) {
+      it(`${loc}: ${scenario.label} lists the status reason but never promises a one-click cleanup`, () => {
+        const card = JSON.parse(buildDismissReceiptCard({
+          invokerOpenId: OWNER,
+          closedSessionCount: 2,
+          offers: [...scenario.offers],
+          loc,
+        }));
+        // The body markdown is exactly the session-count sentence: no cleanup hint.
+        expect(firstMarkdown(card)).toBe(t('cmd.dismiss.receipt_body_sessions', { count: '2' }, loc));
+        expect(firstMarkdown(card)).not.toContain(t('cmd.dismiss.receipt_worktrees_kept', undefined, loc));
+        // No cleanup button is rendered when no offer is ready.
+        expect(card.body.elements.some((element: any) => element.tag === 'button')).toBe(false);
+        // Positive control: the worktree list still renders the per-item reason
+        // explaining why this worktree cannot be cleaned up right now.
+        const list = card.body.elements.find((element: any) =>
+          element.tag === 'markdown'
+          && typeof element.content === 'string'
+          && element.content.includes(t('cmd.dismiss.receipt_worktrees', undefined, loc)));
+        expect(list).toBeTruthy();
+        expect(list.content).toContain(t(scenario.statusKey, scenario.params, loc));
+      });
+    }
+  }
+
+  it('zh/en: a mixed card keeps the hint because at least one offer is ready', () => {
+    for (const loc of LOCALES) {
+      const card = JSON.parse(buildDismissReceiptCard({
+        invokerOpenId: OWNER,
+        closedSessionCount: 1,
+        offers: [busyOffer, readyOffer],
+        loc,
+      }));
+      expect(firstMarkdown(card)).toContain(t('cmd.dismiss.receipt_worktrees_kept', undefined, loc));
+      expect(card.body.elements.some((element: any) => element.tag === 'button')).toBe(true);
+    }
+  });
 });

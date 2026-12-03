@@ -117,7 +117,10 @@ export function buildDismissReceiptCard(args: {
   const body = closedSessionCount > 0
     ? t('cmd.dismiss.receipt_body_sessions', { count: String(closedSessionCount) }, loc)
     : t('cmd.dismiss.receipt_body', undefined, loc);
-  const content = offers.length > 0
+  // The one-click cleanup button is rendered only for `ready` offers below.
+  // The action hint must make that promise only when at least one offer is
+  // cleanable; busy/unchecked offers are still listed with their own reasons.
+  const content = ready.length > 0
     ? `${body} ${t('cmd.dismiss.receipt_worktrees_kept', undefined, loc)}`
     : body;
   const elements: unknown[] = [{ tag: 'markdown', content }];
