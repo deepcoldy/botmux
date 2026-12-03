@@ -5490,7 +5490,7 @@ export async function executeScheduledTask(
       throw new Error(`schedule task ${id} no longer exists`);
     }
   };
-  task = applyFollowActive(task, { persist: persistLanding });
+  task = applyFollowActive(task, { persist: persistLanding, persistRequired: true });
   const followActiveFreshTopic = followActiveOpenedFreshTopic(taskBeforeFollowActive, task);
 
   const larkClient = await import('../im/lark/client.js');
@@ -5775,7 +5775,7 @@ export async function executeScheduledTask(
       // next fire stays here (step 3) instead of opening one more topic. A
       // silent fresh topic has no real root yet (deferred until the first
       // `botmux send`), so it is not recorded and the next fire re-resolves.
-      if (followActiveFreshTopic) recordFollowActiveFreshTopic(taskBeforeFollowActive, anchor, persistLanding);
+      if (followActiveFreshTopic) recordFollowActiveFreshTopic(taskBeforeFollowActive, anchor, persistLanding, { persistRequired: true });
     }
   } else if (executionPosition === 'task') {
     // Dedicated per-task topic, first fire: the task has no materialized root
@@ -5831,9 +5831,10 @@ export async function executeScheduledTask(
           const topicSeed = topicTitle
             || t('scheduler.task_started', { name: task.name }, localeForBot(larkAppId));
           const seed = await sendMessage(larkAppId, task.chatId, topicSeed);
-          // Write the root straight into the task row and rebind any protected
-          // precondition sidecar atomically: every later fire resolves to this
-          // exact thread and resumes the session created below.
+          // The published seed and its before/after transition intent commit
+          // together. If sidecar binding fails, the root and intent remain
+          // pending: this fire stops, and the next fire replays recovery before
+          // routing instead of posting another visible seed.
           bindRuntimeTaskRootMessageId(task.id, seed, larkAppId, 'task-materialize');
           return { anchor: seed, rootMessageId: seed, isContinuation: false };
         },

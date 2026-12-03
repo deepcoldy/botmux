@@ -3003,4 +3003,52 @@ describe('executeScheduledTaskWithPrecondition + executeScheduledTask — cross-
     expect(active.has(sessionKey('om_fresh_2', APP))).toBe(true);
     expect(realScheduler.getRuntimeTask(task.id, APP)?.rootMessageId).toBeUndefined();
   });
+
+  it('task-position seed + transient bind failure reuses the published root on the next fire', async () => {
+    const { readFileSync, writeFileSync } = await import('node:fs');
+    const { schedulePreconditionPath } = await import('../src/services/schedule-precondition-store.js');
+    const task = createTaskWithOptionalPrecondition({
+      name: '首跑重绑瞬时失败',
+      schedule: 'every 30m',
+      prompt: '检查服务状态',
+      workingDir: root,
+      chatId: CHAT,
+      chatType: 'group',
+      larkAppId: APP,
+      executionPosition: 'task',
+      scope: 'thread',
+      owner: { kind: 'ownerless' },
+    }, APP, 'printf 1');
+    const sidecar = schedulePreconditionPath(APP, task.id);
+    const originalSidecar = readFileSync(sidecar, 'utf8');
+    let seq = 0;
+    sendMessageMock.mockImplementation(async () => {
+      const seed = `om_transient_seed_${++seq}`;
+      if (seq === 1) writeFileSync(sidecar, '{corrupt', { mode: 0o600 });
+      return seed;
+    });
+    forkWorkerMock.mockImplementation((ds: DaemonSession) => {
+      ds.worker = { killed: false, send: vi.fn() } as any;
+    });
+    const active = new Map<string, DaemonSession>();
+    const run = () => executeScheduledTaskWithPrecondition(
+      realScheduler.getRuntimeTask(task.id, APP)!,
+      APP,
+      extra => executeScheduledTask(realScheduler.getRuntimeTask(task.id, APP)!, active, refreshCliVersion, extra),
+    );
+
+    await expect(run()).rejects.toMatchObject({ code: 'corrupt_record' });
+    expect(realScheduler.getRuntimeTask(task.id, APP)?.rootMessageId).toBe('om_transient_seed_1');
+    expect(authority.getPendingRuntimeRootTransition(APP, task.id)?.transition)
+      .toMatchObject({ reason: 'task-materialize', afterRootMessageId: 'om_transient_seed_1' });
+    expect(active.size).toBe(0);
+
+    writeFileSync(sidecar, originalSidecar, { mode: 0o600 });
+    await expect(run()).resolves.toBe('executed');
+
+    expect(sendMessageMock).toHaveBeenCalledTimes(1);
+    expect(active.get(sessionKey('om_transient_seed_1', APP))).toBeTruthy();
+    expect(active.has(sessionKey('om_transient_seed_2', APP))).toBe(false);
+    expect(authority.getPendingRuntimeRootTransition(APP, task.id)).toBeUndefined();
+  });
 });

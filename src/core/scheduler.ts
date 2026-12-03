@@ -7,6 +7,9 @@ import {
   rebindSchedulePreconditionForRuntimeRoot,
   removeSchedulePrecondition,
   repairAuthoritativeTaskRootPreconditionBinding,
+  resolveSchedulePrecondition,
+  proveSchedulePreconditionRootRollback,
+  SchedulePreconditionStoreError,
 } from '../services/schedule-precondition-store.js';
 import { checkTaskCalendar, manualCalendarCheck, normalizeCalendarBinding, normalizeCalendarDayType } from '../services/work-calendar.js';
 import { appendScheduleRunLog, queryScheduleRunLogs, removeScheduleRunLogs } from '../services/schedule-run-log-store.js';
@@ -45,7 +48,10 @@ import {
   untilDoneResumeNextRunAt,
   type UntilDoneConfigInput,
 } from '../services/schedule-until-done.js';
-import type { ScheduleAuthorityStore } from '../services/schedule-authority-store.js';
+import type {
+  ScheduleAuthorityStore,
+  ScheduleRuntimeRootTransitionReason,
+} from '../services/schedule-authority-store.js';
 import type { CommitDelegatedScheduleResult, DelegatedScheduleControl } from '../services/schedule-authority-store.js';
 import { assertScheduleTopicTitleTemplateValid } from './schedule-topic-title.js';
 import { isManualScheduleRun, parseScheduledTurnId } from './scheduled-turn-provenance.js';
@@ -327,16 +333,85 @@ export function updateRuntimeTaskState(
   return !!mutateRuntimeTask(id, task => ({ ...task, ...updates }), appId);
 }
 
-export type RuntimeTaskRootBindReason = 'task-materialize' | 'follow-active';
+export type RuntimeTaskRootBindReason = ScheduleRuntimeRootTransitionReason;
+
+/** Replay one exact host-written root transition. The authority COMMIT and the
+ * pending intent are atomic; this second step finishes the sidecar and clears
+ * the intent only after the protected record is current (or already was when a
+ * crash happened between sidecar fsync and intent cleanup). */
+export function recoverRuntimeTaskRootBinding(task: ScheduledTask, appId?: string): boolean {
+  if (authorityUnavailable || !authorityStore) return false;
+  const effectiveAppId = authorityAppId(appId ?? task.larkAppId);
+  if (!effectiveAppId || !authorityStore.isInitialized(effectiveAppId)) return false;
+  const pending = authorityStore.getPendingRuntimeRootTransition(effectiveAppId, task.id);
+  if (!pending) return false;
+
+  const preconditionAppId = pending.afterTask.larkAppId ?? effectiveAppId;
+  let alreadyBound = false;
+  try {
+    const resolved = resolveSchedulePrecondition(pending.afterTask, preconditionAppId);
+    alreadyBound = pending.transition.preconditionRef
+      ? resolved.kind === 'configured'
+      : resolved.kind === 'none';
+  } catch (error) {
+    if (!(error instanceof SchedulePreconditionStoreError) || error.code !== 'canonical_input_mismatch') {
+      throw error;
+    }
+  }
+  if (!alreadyBound) {
+    if (!pending.transition.preconditionRef) {
+      throw new Error('schedule_runtime_root_transition_precondition_missing');
+    }
+    rebindSchedulePreconditionForRuntimeRoot(pending.beforeTask, pending.afterTask, preconditionAppId);
+  }
+  authorityStore.completeRuntimeRootTransition(
+    effectiveAppId,
+    task.id,
+    pending.transition.afterCanonicalInputHash,
+  );
+  return true;
+}
+
+/** Trusted recovery for a first-JSON-enrollment mismatch. Do not move the
+ * sidecar forward to the imported root. Instead, roll the authority root back
+ * to the exact prior value proved by its protected record, then re-resolve. */
+export function rollbackJsonImportedTaskRootFromPrecondition(
+  task: ScheduledTask,
+  appId?: string,
+): ScheduledTask | undefined {
+  if (authorityUnavailable || !authorityStore) return;
+  const effectiveAppId = authorityAppId(appId ?? task.larkAppId);
+  if (!effectiveAppId || !authorityStore.isInitialized(effectiveAppId)) return;
+  const record = authorityStore.getRecord(effectiveAppId, task.id);
+  if (!record || record.state === 'revoked' || record.runtimeRootRepairProvenance !== 'json-import') return;
+  const proof = proveSchedulePreconditionRootRollback(record.task, effectiveAppId);
+  if (!proof) return;
+
+  const updated = mutateRuntimeTask(task.id, current => (
+    current.rootMessageId === record.task.rootMessageId
+      ? { ...current, rootMessageId: proof.rootMessageId }
+      : undefined
+  ), effectiveAppId);
+  if (!updated || updated.rootMessageId !== proof.rootMessageId) return;
+  // The proof was read under the sidecar lock; verify once more after the
+  // authority CAS so a concurrent protected-record transition cannot be
+  // mistaken for a successful recovery.
+  resolveSchedulePrecondition(updated, updated.larkAppId ?? effectiveAppId);
+  dashboardEventBus.publish({
+    type: 'schedule.updated',
+    body: { id: task.id, patch: { rootMessageId: updated.rootMessageId ?? null } },
+  });
+  return updated;
+}
 
 /**
  * Host-trusted runtime `rootMessageId` writeback (dedicated per-task topic
  * first-fire materialization or `followActive` landing-point update).
  *
- * Updates the task row and synchronously rebinds its protected Bash
- * precondition sidecar through the transition-verified store API. If sidecar
- * rebinding fails (e.g. tampering, corruption, I/O error), only our
- * `rootMessageId` change is rolled back and the error is rethrown fail-closed.
+ * With the daemon authority, the root update and a before/after-hash transition
+ * intent commit atomically. Sidecar failure leaves BOTH the published root and
+ * its pending intent in place, so the current/next fire fails closed and can
+ * replay the exact transition without posting a replacement topic seed.
  */
 export function bindRuntimeTaskRootMessageId(
   id: string,
@@ -351,8 +426,7 @@ export function bindRuntimeTaskRootMessageId(
   const effectiveAppId = authorityAppId(appId);
   let capturedBefore: ScheduledTask | undefined;
   let changed = false;
-
-  const updated = mutateRuntimeTask(id, current => {
+  const mutate = (current: ScheduledTask): ScheduledTask | undefined => {
     capturedBefore = structuredClone(current);
     if (reason === 'task-materialize') {
       if (current.executionPosition !== 'task') return undefined;
@@ -364,8 +438,25 @@ export function bindRuntimeTaskRootMessageId(
     }
     changed = true;
     return { ...current, rootMessageId: normalizedRoot };
-  }, appId);
+  };
 
+  if (authorityStore && effectiveAppId && authorityStore.isInitialized(effectiveAppId)) {
+    const updated = authorityStore.updateTask(effectiveAppId, id, mutate, {
+      reason,
+      afterRoot: normalizedRoot,
+    });
+    if (!updated) return false;
+    project(updated);
+    // Also completes a pending intent when this call was a no-op because the
+    // authority root had already committed before an earlier failure.
+    recoverRuntimeTaskRootBinding(updated, effectiveAppId);
+    return true;
+  }
+
+  // Standalone legacy callers have no host SQLite in which to persist an
+  // intent. Keep the original rollback semantics; daemon runtime paths above
+  // never use this compatibility branch.
+  const updated = mutateRuntimeTask(id, mutate, appId);
   if (!updated || !capturedBefore) return false;
   if (!changed) return true;
 
@@ -392,21 +483,9 @@ export function bindRuntimeTaskRootMessageId(
   return true;
 }
 
-/** True only when the task row is served by the host-only SQLite authority
- *  store (never the sandbox-writable schedules.json projection). */
-export function hasAuthoritativeTask(id: string, appId?: string): boolean {
-  if (authorityUnavailable || !authorityStore) return false;
-  const effectiveAppId = authorityAppId(appId);
-  if (!effectiveAppId || !authorityStore.isInitialized(effectiveAppId)) return false;
-  const record = authorityStore.getRecord(effectiveAppId, id);
-  return !!record && record.state !== 'revoked';
-}
-
-/** Repair host-authoritative tasks whose protected precondition sidecar stayed
- *  on the pre-writeback root (pre-fix `executionPosition: 'task'` first fire,
- *  pre-fix `followActive` move, or a crash between authority write and sidecar
- *  rebind). Callers MUST pass tasks loaded from an already-initialized host
- *  authority store, never from a fresh import of `schedules.json`. */
+/** Recover exact pending transitions first. Only rows that were already
+ * authoritative when this migration shipped retain the legacy prior-hash
+ * repair; first-JSON-enrollment rows never gain that privilege on reboot. */
 export function repairAuthoritativePreconditionBindings(
   appId: string,
   tasks: readonly ScheduledTask[],
@@ -414,10 +493,16 @@ export function repairAuthoritativePreconditionBindings(
   let repaired = 0;
   for (const task of tasks) {
     try {
-      if (repairAuthoritativeTaskRootPreconditionBinding(task, appId)) {
+      const recovered = recoverRuntimeTaskRootBinding(task, appId);
+      const record = authorityStore?.getRecord(appId, task.id);
+      const legacyRepaired = record && record.state !== 'revoked'
+        && record.runtimeRootRepairProvenance !== 'json-import'
+        ? repairAuthoritativeTaskRootPreconditionBinding(task, appId)
+        : false;
+      if (recovered || legacyRepaired) {
         repaired += 1;
         logger.info(
-          `[schedule-precondition] repaired authoritative runtime root binding for task ${task.id}`,
+          `[schedule-precondition] ${recovered ? 'replayed pending' : 'repaired legacy'} runtime root binding for task ${task.id}`,
         );
       }
     } catch (error) {

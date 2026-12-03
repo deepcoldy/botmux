@@ -784,12 +784,69 @@ export function rebindSchedulePreconditionForRuntimeRoot(
   });
 }
 
+function legacyPriorRuntimeRoots(task: ScheduledTask): Array<string | undefined> {
+  if (task.executionPosition === 'task') return [undefined];
+  if (task.followActive === true
+    && (task.executionPosition === undefined || task.executionPosition === 'topic')
+    && typeof task.creatorRootMessageId === 'string'
+    && task.creatorRootMessageId.trim().length > 0
+    && task.creatorRootMessageId !== task.rootMessageId) {
+    return [task.creatorRootMessageId];
+  }
+  return [];
+}
+
+interface PriorRuntimeRootProof {
+  rootMessageId?: string;
+  beforeCanonicalInputHash: string;
+  currentCanonicalInputHash: string;
+}
+
+function matchLegacyPriorRuntimeRoot(
+  task: ScheduledTask,
+  record: ActiveSchedulePreconditionRecord,
+): PriorRuntimeRootProof | undefined {
+  const currentCanonicalInputHash = computeInputHash(canonicalScheduleInput(task));
+  if (record.canonicalInputHash === currentCanonicalInputHash) return;
+  for (const rootMessageId of legacyPriorRuntimeRoots(task)) {
+    const beforeCanonicalInputHash = computeInputHash(canonicalScheduleInput({ ...task, rootMessageId }));
+    if (record.canonicalInputHash === beforeCanonicalInputHash) {
+      return { rootMessageId, beforeCanonicalInputHash, currentCanonicalInputHash };
+    }
+  }
+  return;
+}
+
+export type SchedulePreconditionRootRollbackProof = PriorRuntimeRootProof;
+
 /**
- * One-time host repair for a host-authoritative task whose protected sidecar
- * hash was left on its pre-writeback root (e.g. a dedicated `task`-position
- * task materialized on an older build, a `followActive` task that moved from
- * `creatorRootMessageId`, or a crash between authority write and sidecar
- * rebind).
+ * Prove a safe recovery direction for an untrusted first-JSON-enrollment row:
+ * move the AUTHORITY ROOT BACK to the exact prior root frozen in the active
+ * sidecar. This never blesses the imported current root. The caller must apply
+ * the returned root to the authority with a CAS and then resolve again.
+ */
+export function proveSchedulePreconditionRootRollback(
+  task: ScheduledTask,
+  appId: string,
+  options: SchedulePreconditionStoreOptions = {},
+): SchedulePreconditionRootRollbackProof | undefined {
+  assertTaskIdentity(task, appId);
+  const marker = taskRef(task);
+  if (!marker) return;
+  const currentRoot = typeof task.rootMessageId === 'string' ? task.rootMessageId.trim() : '';
+  if (!currentRoot || !assertStorageLayout(appId, options.dataDir, false)) return;
+  const path = schedulePreconditionPath(appId, task.id, options.dataDir);
+  return withFileLockSync(path, () => {
+    const record = readRecord(appId, task.id, options);
+    if (!record || record.state !== 'active' || marker !== record.preconditionRef) return;
+    if (!isCanonicalIsoDate(task.createdAt) || record.taskCreatedAt !== task.createdAt) return;
+    return matchLegacyPriorRuntimeRoot(task, record);
+  });
+}
+/**
+ * One-time host repair for an already-authoritative legacy task whose sidecar
+ * hash was left on its pre-writeback root by the pre-journal runtime path.
+ * New crashes are recovered from the exact SQLite transition intent instead.
  *
  * Callers MUST pass a task loaded from the host-only authority store, never
  * from the sandbox-writable `schedules.json` projection. Repair succeeds ONLY
@@ -809,19 +866,7 @@ export function repairAuthoritativeTaskRootPreconditionBinding(
   const currentRoot = typeof task.rootMessageId === 'string' ? task.rootMessageId.trim() : '';
   if (!currentRoot) return false;
 
-  const expectedPriorRoots: Array<string | undefined> = [];
-  if (task.executionPosition === 'task') {
-    expectedPriorRoots.push(undefined);
-  } else if (
-    task.followActive === true
-    && (task.executionPosition === undefined || task.executionPosition === 'topic')
-    && typeof task.creatorRootMessageId === 'string'
-    && task.creatorRootMessageId.trim().length > 0
-    && task.creatorRootMessageId !== task.rootMessageId
-  ) {
-    expectedPriorRoots.push(task.creatorRootMessageId);
-  }
-  if (expectedPriorRoots.length === 0) return false;
+  if (legacyPriorRuntimeRoots(task).length === 0) return false;
 
   if (!assertStorageLayout(appId, options.dataDir, false)) return false;
   const path = schedulePreconditionPath(appId, task.id, options.dataDir);
@@ -832,17 +877,12 @@ export function repairAuthoritativeTaskRootPreconditionBinding(
     if (record.state !== 'active') return false;
     if (!isCanonicalIsoDate(task.createdAt) || record.taskCreatedAt !== task.createdAt) return false;
 
-    const currentHash = computeInputHash(canonicalScheduleInput(task));
-    if (record.canonicalInputHash === currentHash) return false;
-
-    const matchesPrior = expectedPriorRoots.some(priorRoot =>
-      computeInputHash(canonicalScheduleInput({ ...task, rootMessageId: priorRoot })) === record.canonicalInputHash,
-    );
-    if (!matchesPrior) return false;
+    const proof = matchLegacyPriorRuntimeRoot(task, record);
+    if (!proof) return false;
 
     writeRecord({
       ...record,
-      canonicalInputHash: currentHash,
+      canonicalInputHash: proof.currentCanonicalInputHash,
       updatedAt: nowIso(options),
     }, options);
     return true;

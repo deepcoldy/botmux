@@ -22,6 +22,27 @@ import { reserveManagedDirectories } from './managed-directory-retention.js';
 
 export type ScheduleAuthorityKind = 'legacy' | 'direct' | 'delegated';
 export type ScheduleAuthorityState = 'active' | 'paused' | 'completed' | 'revoked';
+export type ScheduleRuntimeRootRepairProvenance = 'authority' | 'json-import';
+export type ScheduleRuntimeRootTransitionReason = 'task-materialize' | 'follow-active';
+
+export interface ScheduleRuntimeRootTransition {
+  reason: ScheduleRuntimeRootTransitionReason;
+  state: 'pending';
+  beforeRootMessageId?: string;
+  afterRootMessageId: string;
+  beforeCanonicalInputHash: string;
+  afterCanonicalInputHash: string;
+  taskCreatedAt: string;
+  preconditionRef?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PendingScheduleRuntimeRootTransition {
+  transition: ScheduleRuntimeRootTransition;
+  beforeTask: ScheduledTask;
+  afterTask: ScheduledTask;
+}
 
 export interface DelegatedScheduleControl {
   openId: string;
@@ -46,6 +67,10 @@ export interface ScheduleAuthorityRecord {
   sourceSessionId?: string;
   targetTurnId?: string;
   targetGeneration?: number;
+  /** Durable origin of the authority row. Optional only for structural test
+   * fixtures; real SQLite reads always populate it. JSON imports must never
+   * acquire the legacy-authoritative root-repair privilege on a later boot. */
+  runtimeRootRepairProvenance?: ScheduleRuntimeRootRepairProvenance;
 }
 
 /** Why a scheduled run found no usable identity (claim card wording). */
@@ -122,7 +147,7 @@ function parseTask(raw: unknown, expectedAppId?: string): ScheduledTask {
 
 const AUTHORITY_TASK_COLUMNS = [
   'schema_version', 'app_id', 'task_id', 'kind', 'state', 'task_json', 'canonical_hash',
-  'control_open_id', 'control_union_id', 'credential_open_id', 'run_scopes_json',
+  'root_repair_provenance', 'control_open_id', 'control_union_id', 'credential_open_id', 'run_scopes_json',
   'self_manage', 'grant_id', 'request_hash', 'source_message_id', 'source_session_id',
   'target_turn_id', 'target_generation', 'created_at', 'updated_at',
 ] as const;
@@ -137,6 +162,8 @@ function createAuthorityTasksTableSql(tableName: string, ifNotExists = false): s
       state TEXT NOT NULL CHECK(state IN ('active','paused','completed','revoked')),
       task_json TEXT NOT NULL,
       canonical_hash TEXT NOT NULL,
+      root_repair_provenance TEXT NOT NULL DEFAULT 'authority'
+        CHECK(root_repair_provenance IN ('authority','json-import')),
       control_open_id TEXT,
       control_union_id TEXT,
       credential_open_id TEXT,
@@ -220,7 +247,32 @@ export class ScheduleAuthorityStore {
       if (!columns.has('self_manage')) {
         db.exec('ALTER TABLE schedule_authority_tasks ADD COLUMN self_manage INTEGER NOT NULL DEFAULT 0;');
       }
+      if (!columns.has('root_repair_provenance')) {
+        // Rows that were already authoritative at this migration retain the
+        // legacy repair privilege. initializeApp marks later JSON imports
+        // explicitly and permanently as 'json-import'.
+        db.exec(`ALTER TABLE schedule_authority_tasks ADD COLUMN root_repair_provenance
+          TEXT NOT NULL DEFAULT 'authority'
+          CHECK(root_repair_provenance IN ('authority','json-import'));`);
+      }
       migrateLegacyGrantUnique(db);
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS schedule_runtime_root_transitions (
+          app_id TEXT NOT NULL,
+          task_id TEXT NOT NULL,
+          reason TEXT NOT NULL CHECK(reason IN ('task-materialize','follow-active')),
+          state TEXT NOT NULL CHECK(state = 'pending'),
+          before_root TEXT,
+          after_root TEXT NOT NULL,
+          before_canonical_hash TEXT NOT NULL,
+          after_canonical_hash TEXT NOT NULL,
+          task_created_at TEXT NOT NULL,
+          precondition_ref TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (app_id, task_id)
+        );
+      `);
       db.exec(`
         CREATE TABLE IF NOT EXISTS schedule_identity_claim_cards (
           app_id TEXT NOT NULL,
@@ -270,8 +322,8 @@ export class ScheduleAuthorityStore {
         const insert = this.db.prepare(`
           INSERT INTO schedule_authority_tasks
             (schema_version, app_id, task_id, kind, state, task_json, canonical_hash,
-             control_open_id, control_union_id, run_scopes_json, created_at, updated_at)
-          VALUES (1, ?, ?, 'legacy', ?, ?, ?, ?, ?, '[]', ?, ?)
+             root_repair_provenance, control_open_id, control_union_id, run_scopes_json, created_at, updated_at)
+          VALUES (1, ?, ?, 'legacy', ?, ?, ?, 'json-import', ?, ?, '[]', ?, ?)
         `);
         for (const task of validated) {
           insert.run(
@@ -312,7 +364,8 @@ export class ScheduleAuthorityStore {
 
   getRecord(appId: string, taskId: string): ScheduleAuthorityRecord | undefined {
     const row = this.db.prepare(`
-      SELECT schema_version, kind, state, task_json, canonical_hash, control_open_id, control_union_id,
+      SELECT schema_version, kind, state, task_json, canonical_hash, root_repair_provenance,
+             control_open_id, control_union_id,
              credential_open_id, run_scopes_json, self_manage, grant_id, request_hash, source_message_id,
              source_session_id, target_turn_id, target_generation
       FROM schedule_authority_tasks WHERE app_id = ? AND task_id = ?
@@ -330,6 +383,9 @@ export class ScheduleAuthorityStore {
     if (row.self_manage !== 0 && row.self_manage !== 1) {
       throw new Error('schedule_authority_self_manage_corrupt');
     }
+    if (row.root_repair_provenance !== 'authority' && row.root_repair_provenance !== 'json-import') {
+      throw new Error('schedule_authority_root_repair_provenance_corrupt');
+    }
     const task = parseTask(row.task_json, appId);
     if (String(row.canonical_hash) !== taskHash(task)) {
       throw new Error('schedule_authority_canonical_mismatch');
@@ -343,6 +399,7 @@ export class ScheduleAuthorityStore {
       ...(typeof row.credential_open_id === 'string' ? { credentialOpenId: row.credential_open_id } : {}),
       runScopes: runScopes as TriggerUserAuthTool[],
       selfManage: row.self_manage === 1,
+      runtimeRootRepairProvenance: row.root_repair_provenance,
       ...(typeof row.grant_id === 'string' ? { grantId: row.grant_id } : {}),
       ...(typeof row.request_hash === 'string' ? { requestHash: row.request_hash } : {}),
       ...(typeof row.source_message_id === 'string' ? { sourceMessageId: row.source_message_id } : {}),
@@ -502,7 +559,12 @@ export class ScheduleAuthorityStore {
     }
   }
 
-  updateTask(appId: string, taskId: string, mutate: (task: ScheduledTask) => ScheduledTask | undefined): ScheduledTask | undefined {
+  updateTask(
+    appId: string,
+    taskId: string,
+    mutate: (task: ScheduledTask) => ScheduledTask | undefined,
+    runtimeRootTransition?: { reason: ScheduleRuntimeRootTransitionReason; afterRoot: string },
+  ): ScheduledTask | undefined {
     this.db.exec('BEGIN IMMEDIATE;');
     let retired: string[] = [];
     let releaseEdit: (() => void) | undefined;
@@ -521,6 +583,32 @@ export class ScheduleAuthorityStore {
         || backgroundAuthorityKey(next) !== backgroundAuthorityKey(record.task)) {
         delete next.manualRunAuthorization;
       }
+
+      const beforeHash = taskHash(record.task);
+      const afterHash = taskHash(next);
+      let pending: ScheduleRuntimeRootTransition | undefined;
+      if (runtimeRootTransition) {
+        const afterRoot = runtimeRootTransition.afterRoot.trim();
+        const beforeNonRootHash = taskHash({ ...record.task, rootMessageId: undefined });
+        const afterNonRootHash = taskHash({ ...next, rootMessageId: undefined });
+        if (!afterRoot || next.rootMessageId !== afterRoot
+          || next.preconditionRef !== record.task.preconditionRef
+          || next.createdAt !== record.task.createdAt
+          || beforeNonRootHash !== afterNonRootHash || beforeHash === afterHash) {
+          throw new Error('schedule_runtime_root_transition_invalid');
+        }
+        pending = this.readRuntimeRootTransition(appId, taskId);
+        if (pending && (pending.reason !== runtimeRootTransition.reason
+          || pending.beforeRootMessageId !== record.task.rootMessageId
+          || pending.afterRootMessageId !== afterRoot
+          || pending.beforeCanonicalInputHash !== beforeHash
+          || pending.afterCanonicalInputHash !== afterHash
+          || pending.taskCreatedAt !== record.task.createdAt
+          || pending.preconditionRef !== record.task.preconditionRef)) {
+          throw new Error('schedule_runtime_root_transition_conflict');
+        }
+      }
+
       // An edit (e.g. a prompt that now names a managed version) publishes new
       // references with the UPDATE; register only the delta vs the old row.
       releaseEdit = reserveManagedDirectories(next, record.task);
@@ -533,11 +621,12 @@ export class ScheduleAuthorityStore {
           .run(appId, taskId);
         retired = this.backgroundJobIds(appId, taskId);
       }
+      const now = new Date().toISOString();
       this.db.prepare(`
         UPDATE schedule_authority_tasks
         SET state = ?, task_json = ?, canonical_hash = ?, updated_at = ?
         WHERE app_id = ? AND task_id = ?
-      `).run(state, JSON.stringify(next), taskHash(next), new Date().toISOString(), appId, taskId);
+      `).run(state, JSON.stringify(next), afterHash, now, appId, taskId);
       // For a non-delegated task the control columns ARE its creator (captured
       // from the task at creation). Keep them in step when an edit records a
       // new creator. A delegated task's control is the delegation and is never
@@ -548,6 +637,33 @@ export class ScheduleAuthorityStore {
           UPDATE schedule_authority_tasks SET control_open_id = ?, control_union_id = ?
           WHERE app_id = ? AND task_id = ?
         `).run(next.ownerOpenId ?? null, next.ownerUnionId ?? null, appId, taskId);
+      }
+
+      if (runtimeRootTransition) {
+        if (pending) {
+          this.db.prepare(`UPDATE schedule_runtime_root_transitions SET updated_at = ?
+            WHERE app_id = ? AND task_id = ? AND state = 'pending'`).run(now, appId, taskId);
+        } else {
+          this.db.prepare(`
+            INSERT INTO schedule_runtime_root_transitions
+              (app_id, task_id, reason, state, before_root, after_root,
+               before_canonical_hash, after_canonical_hash, task_created_at,
+               precondition_ref, created_at, updated_at)
+            VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(
+            appId, taskId, runtimeRootTransition.reason,
+            record.task.rootMessageId ?? null, runtimeRootTransition.afterRoot.trim(),
+            beforeHash, afterHash, record.task.createdAt,
+            record.task.preconditionRef ?? null, now, now,
+          );
+        }
+      } else if (beforeHash !== afterHash) {
+        // A different canonical edit invalidates any older root intent. Managed
+        // precondition edits replay that intent before reaching this write;
+        // all other canonical writers must fail closed rather than replay a
+        // transition whose before/after identity no longer matches.
+        this.db.prepare('DELETE FROM schedule_runtime_root_transitions WHERE app_id = ? AND task_id = ?')
+          .run(appId, taskId);
       }
       this.db.exec('COMMIT;');
       retired.forEach(cleanupBackgroundJobHome);
@@ -560,14 +676,91 @@ export class ScheduleAuthorityStore {
     }
   }
 
+  private readRuntimeRootTransition(appId: string, taskId: string): ScheduleRuntimeRootTransition | undefined {
+    const row = this.db.prepare(`
+      SELECT reason, state, before_root, after_root, before_canonical_hash,
+             after_canonical_hash, task_created_at, precondition_ref, created_at, updated_at
+      FROM schedule_runtime_root_transitions WHERE app_id = ? AND task_id = ?
+    `).get(appId, taskId) as Record<string, unknown> | undefined;
+    if (!row) return;
+    if ((row.reason !== 'task-materialize' && row.reason !== 'follow-active')
+      || row.state !== 'pending'
+      || (row.before_root !== null && typeof row.before_root !== 'string')
+      || typeof row.after_root !== 'string' || row.after_root.trim().length === 0
+      || typeof row.before_canonical_hash !== 'string'
+      || typeof row.after_canonical_hash !== 'string'
+      || typeof row.task_created_at !== 'string'
+      || (row.precondition_ref !== null && typeof row.precondition_ref !== 'string')
+      || typeof row.created_at !== 'string' || typeof row.updated_at !== 'string') {
+      throw new Error('schedule_runtime_root_transition_corrupt');
+    }
+    return {
+      reason: row.reason,
+      state: 'pending',
+      ...(typeof row.before_root === 'string' ? { beforeRootMessageId: row.before_root } : {}),
+      afterRootMessageId: row.after_root,
+      beforeCanonicalInputHash: row.before_canonical_hash,
+      afterCanonicalInputHash: row.after_canonical_hash,
+      taskCreatedAt: row.task_created_at,
+      ...(typeof row.precondition_ref === 'string' ? { preconditionRef: row.precondition_ref } : {}),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  /** Load an exact, still-current pending transition. Any canonical drift,
+   *  identity drift or root drift refuses recovery instead of choosing a
+   *  heuristic prior root. */
+  getPendingRuntimeRootTransition(appId: string, taskId: string): PendingScheduleRuntimeRootTransition | undefined {
+    const transition = this.readRuntimeRootTransition(appId, taskId);
+    if (!transition) return;
+    const record = this.getRecord(appId, taskId);
+    if (!record || record.state === 'revoked') {
+      throw new Error('schedule_runtime_root_transition_task_missing');
+    }
+    const afterTask = record.task;
+    if (afterTask.createdAt !== transition.taskCreatedAt
+      || afterTask.rootMessageId !== transition.afterRootMessageId
+      || afterTask.preconditionRef !== transition.preconditionRef
+      || taskHash(afterTask) !== transition.afterCanonicalInputHash) {
+      throw new Error('schedule_runtime_root_transition_after_mismatch');
+    }
+    const beforeTask: ScheduledTask = {
+      ...afterTask,
+      rootMessageId: transition.beforeRootMessageId,
+    };
+    if (taskHash(beforeTask) !== transition.beforeCanonicalInputHash) {
+      throw new Error('schedule_runtime_root_transition_before_mismatch');
+    }
+    return { transition, beforeTask, afterTask };
+  }
+
+  completeRuntimeRootTransition(appId: string, taskId: string, expectedAfterHash: string): void {
+    const result = this.db.prepare(`DELETE FROM schedule_runtime_root_transitions
+      WHERE app_id = ? AND task_id = ? AND state = 'pending' AND after_canonical_hash = ?`)
+      .run(appId, taskId, expectedAfterHash);
+    if (Number(result.changes) !== 1) throw new Error('schedule_runtime_root_transition_completion_conflict');
+  }
+
   revoke(appId: string, taskId: string): boolean {
     // Job reads join the authority row, so this atomic tombstone also retires jobs.
-    const result = this.db.prepare(`
-      UPDATE schedule_authority_tasks SET state = 'revoked', updated_at = ?
-      WHERE app_id = ? AND task_id = ? AND state != 'revoked'
-    `).run(new Date().toISOString(), appId, taskId);
-    if (Number(result.changes) > 0) this.backgroundJobIds(appId, taskId).forEach(cleanupBackgroundJobHome);
-    return Number(result.changes) > 0;
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const result = this.db.prepare(`
+        UPDATE schedule_authority_tasks SET state = 'revoked', updated_at = ?
+        WHERE app_id = ? AND task_id = ? AND state != 'revoked'
+      `).run(new Date().toISOString(), appId, taskId);
+      if (Number(result.changes) > 0) {
+        this.db.prepare('DELETE FROM schedule_runtime_root_transitions WHERE app_id = ? AND task_id = ?')
+          .run(appId, taskId);
+      }
+      this.db.exec('COMMIT;');
+      if (Number(result.changes) > 0) this.backgroundJobIds(appId, taskId).forEach(cleanupBackgroundJobHome);
+      return Number(result.changes) > 0;
+    } catch (error) {
+      try { this.db.exec('ROLLBACK;'); } catch { /* no-op */ }
+      throw error;
+    }
   }
 
   private backgroundJobIds(appId: string, taskId: string): string[] {

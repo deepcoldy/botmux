@@ -37238,12 +37238,12 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     scheduleAuthorityStore ??= ScheduleAuthorityStore.open(config.session.dataDir);
     const authorityAlreadyInitialized = scheduleAuthorityStore.isInitialized(cfg.larkAppId);
     scheduleAuthorityStore.initializeApp(cfg.larkAppId, scheduleStore.listTasks());
+    scheduler.setScheduleAuthorityStore(scheduleAuthorityStore);
     const authoritativeTasks = scheduleAuthorityStore.listTasks(cfg.larkAppId);
     if (authorityAlreadyInitialized) {
       scheduler.repairAuthoritativePreconditionBindings(cfg.larkAppId, authoritativeTasks);
     }
     scheduleStore.replaceAuthoritativeProjection(authoritativeTasks, cfg.larkAppId);
-    scheduler.setScheduleAuthorityStore(scheduleAuthorityStore);
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     logger.error(

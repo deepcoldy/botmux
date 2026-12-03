@@ -263,23 +263,45 @@ function restoreUpdatedTaskRow(
   }, appId);
 }
 
+interface ResolvedExistingPrecondition {
+  task: ScheduledTask;
+  condition: ReturnType<typeof resolveSchedulePrecondition>;
+}
+
 function resolveExistingPreconditionForManagedEdit(
   task: ScheduledTask,
   appId: string,
-): ReturnType<typeof resolveSchedulePrecondition> {
+): ResolvedExistingPrecondition {
   try {
-    return resolveSchedulePrecondition(task, appId);
+    return { task, condition: resolveSchedulePrecondition(task, appId) };
   } catch (error) {
-    if (
-      error instanceof SchedulePreconditionStoreError
-      && error.code === 'canonical_input_mismatch'
-      && scheduler.hasAuthoritativeTask(task.id, appId)
-      && repairAuthoritativeTaskRootPreconditionBinding(task, appId)
-    ) {
-      logger.info(
-        `[schedule-precondition] repaired authoritative runtime root binding during edit for task ${task.id}`,
-      );
-      return resolveSchedulePrecondition(task, appId);
+    if (!(error instanceof SchedulePreconditionStoreError) || error.code !== 'canonical_input_mismatch') {
+      throw error;
+    }
+
+    // A host-written intent is trustworthy regardless of row provenance. It
+    // proves both endpoints and may belong to a JSON-imported task whose root
+    // was materialized only after enrollment.
+    if (scheduler.recoverRuntimeTaskRootBinding(task, appId)) {
+      const current = scheduler.getRuntimeTask(task.id, appId);
+      if (!current) throw error;
+      return { task: current, condition: resolveSchedulePrecondition(current, appId) };
+    }
+
+    const authority = scheduler.getScheduleAuthorityRecord(task.id, appId);
+    if (authority && authority.state !== 'revoked') {
+      if (authority.runtimeRootRepairProvenance === 'json-import') {
+        // The imported current root is not evidence. Recovery is allowed only
+        // in the opposite direction: restore the prior root proved by sidecar.
+        const recovered = scheduler.rollbackJsonImportedTaskRootFromPrecondition(authority.task, appId);
+        if (recovered) {
+          logger.info(`[schedule-precondition] rolled back untrusted imported root during edit for task ${task.id}`);
+          return { task: recovered, condition: resolveSchedulePrecondition(recovered, appId) };
+        }
+      } else if (repairAuthoritativeTaskRootPreconditionBinding(authority.task, appId)) {
+        logger.info(`[schedule-precondition] repaired authoritative runtime root binding during edit for task ${task.id}`);
+        return { task: authority.task, condition: resolveSchedulePrecondition(authority.task, appId) };
+      }
     }
     throw error;
   }
@@ -309,7 +331,7 @@ export function updateTaskWithOptionalPrecondition(
 ): SchedulePreconditionUpdateResult {
   // The rollback below writes this snapshot back into the authority, so it must
   // never come from the sandbox-writable schedules.json projection.
-  const before = scheduler.getRuntimeTask(id, appId);
+  let before = scheduler.getRuntimeTask(id, appId);
   if (!before) return { ok: false, error: 'not_found' };
 
   // CLI managed updates and Dashboard edits share this seam. A schedule edit
@@ -344,8 +366,9 @@ export function updateTaskWithOptionalPrecondition(
   // blessed by an ordinary task edit. Only a provably host-authoritative
   // pre-writeback runtime-root mismatch is eligible for one-time repair.
   const resolvedBefore = resolveExistingPreconditionForManagedEdit(before, appId);
-  const existing = resolvedBefore.kind === 'configured'
-    ? { enabled: resolvedBefore.enabled, source: resolvedBefore.source }
+  before = resolvedBefore.task;
+  const existing = resolvedBefore.condition.kind === 'configured'
+    ? { enabled: resolvedBefore.condition.enabled, source: resolvedBefore.condition.source }
     : undefined;
   const mutation = normalizeMutation(precondition, existing);
 
@@ -458,7 +481,8 @@ export function toggleTaskDeliveryWithPrecondition(
 ): ScheduleDeliveryUpdateResult {
   const before = scheduler.getRuntimeTask(id, appId);
   if (!before) return { ok: false, error: 'not_found' };
-  const configured = resolveExistingPreconditionForManagedEdit(before, appId).kind === 'configured';
+  const resolved = resolveExistingPreconditionForManagedEdit(before, appId);
+  const configured = resolved.condition.kind === 'configured';
 
   const result = scheduler.toggleDelivery(id);
   if (result.ok && configured) {
