@@ -30794,6 +30794,19 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
       return true;
     }
   }
+  // With acceptSlashFromBots=false the router short-circuits bot-sent slash
+  // text to `forward/bot_gated` BEFORE parsing, so none of the command guards
+  // run. The bot's ordinary conversation policy is unchanged for safe text, but
+  // a blocked modal command on the first line must not reach the CLI either
+  // (a peer bot's /usage otherwise opens the same focus-stealing modal).
+  if (slashDecision.kind === 'forward' && slashDecision.reason === 'bot_gated') {
+    const gatedLeadingReply = blockedLeadingTextReply(cmdContent, botCfg);
+    if (gatedLeadingReply) {
+      await commandDepsForInvocation({ scope, chatId, anchor, messageId: parsed.messageId, replyRootId, senderIsBot: isForeignBotSender })
+        .sessionReply(anchor, gatedLeadingReply, 'text', larkAppId);
+      return true;
+    }
+  }
   if (isCommandDecision(slashDecision)) {
     const { cmd, content: commandContent } = slashDecision;
     const invocationDeps = commandDepsForInvocation({
@@ -35296,6 +35309,18 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
     if (leadingReply) {
       await commandDepsForInvocation({ scope, chatId: routingChatId, anchor, messageId: parsed.messageId, replyRootId, senderIsBot: isForeignBotSender })
         .sessionReply(anchor, leadingReply, 'text', larkAppId);
+      return true;
+    }
+  }
+  // acceptSlashFromBots=false short-circuits bot slash text to bot_gated before
+  // parsing (R3 blocker 1); apply the same first-line safety guard with the
+  // frozen session CLI/transport. Safe bot conversation still falls through.
+  if (slashDecision && slashDecision.kind === 'forward' && slashDecision.reason === 'bot_gated') {
+    const gatedBotCfg = getBot(larkAppId).config;
+    const gatedLeadingReply = blockedLeadingTextReply(cmdContent, gatedBotCfg, existingDs);
+    if (gatedLeadingReply) {
+      await commandDepsForInvocation({ scope, chatId: routingChatId, anchor, messageId: parsed.messageId, replyRootId, senderIsBot: isForeignBotSender })
+        .sessionReply(anchor, gatedLeadingReply, 'text', larkAppId);
       return true;
     }
   }
