@@ -156,6 +156,7 @@ export function startFeedbackMaintenanceParticipant(
 ): () => void {
   let running = false;
   let stoppedOutbox = false;
+  let reportFailureLogged = false;
   const tick = async () => {
     if (running) return;
     running = true;
@@ -186,10 +187,19 @@ export function startFeedbackMaintenanceParticipant(
     } catch {
       writeFeedbackParticipant(dataDir, { generation: -1, ready: false, blockers: ['participant_check_failed'] });
     } finally { running = false; }
+    reportFailureLogged = false;
   };
-  const timer = setInterval(() => { void tick(); }, 500);
+  const runTick = () => {
+    // The fallback report can fail on the same filesystem as the primary one.
+    void tick().catch((error: unknown) => {
+      if (reportFailureLogged) return;
+      reportFailureLogged = true;
+      console.error(`[${new Date().toISOString()}] [ERROR] Feedback maintenance participant report unavailable:`, error);
+    });
+  };
+  const timer = setInterval(runTick, 500);
   timer.unref();
-  void tick();
+  runTick();
   return () => clearInterval(timer);
 }
 
