@@ -188,10 +188,15 @@ export async function platformReceive(ctx: {
       ? buildWecomHelpCard(`help_${createHash('sha256').update(ctx.message.messageId).digest('hex').slice(0, 32)}`)
       : undefined;
     if (card) {
-      await ctx.transport.sendCard!(ctx.message.conversationId, card);
-    } else {
-      await ctx.transport.reply(ctx.message, wecomHelpText());
+      try {
+        await ctx.transport.sendCard!(ctx.message.conversationId, card);
+        return true;
+      } catch {
+        // The platform can refuse the pushed card (seen in a group chat); the
+        // same lines as text, in reply to the message, still answer it.
+      }
     }
+    await ctx.transport.reply(ctx.message, wecomHelpText());
     return true;
   }
   return false;
