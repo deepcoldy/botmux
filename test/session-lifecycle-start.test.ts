@@ -2793,8 +2793,7 @@ describe('host memory pressure worker admission', () => {
       getActiveCount: () => 1,
       closeSession: vi.fn(),
     });
-    // Both synchronous forks read marginal (the retry re-check is the third
-    // read and resolves allowed via the default mock); they must coalesce.
+    // Both synchronous forks read marginal and share the same reclaim pass.
     checkWorkerAdmissionMock.mockReturnValueOnce(marginalDecision as any);
     checkWorkerAdmissionMock.mockReturnValueOnce(marginalDecision as any);
     const ds = makeDs();
@@ -2811,9 +2810,8 @@ describe('host memory pressure worker admission', () => {
 
     expect(forkMock).toHaveBeenCalledTimes(1);
     expect(admissions).toEqual(['deferred', 'deferred', 'accepted', 'accepted']);
-    // Coalescing means exactly ONE re-check: the two synchronous fork reads +
-    // one retry re-read + one recursive fork read = 4 admission evaluations.
-    expect(checkWorkerAdmissionMock.mock.calls).toHaveLength(4);
+    // Two initial reads, one fresh read per waiter, and one recursive fork read.
+    expect(checkWorkerAdmissionMock.mock.calls).toHaveLength(5);
 
     const worker = forkMock.mock.results[0]!.value;
     worker.emit('message', { type: 'worker_ipc_ready' });
@@ -2828,6 +2826,48 @@ describe('host memory pressure worker admission', () => {
       content: 'second prompt',
       atMostOnce: true,
     }));
+  });
+
+  it('reports independent outcomes for concurrent marginal forks for different sessions', async () => {
+    vi.useFakeTimers();
+    const sessionReply = vi.fn(async () => 'om_reply');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => REPO,
+      getActiveCount: () => 2, closeSession: vi.fn() });
+    const allowed = { ...marginalDecision, allowed: true, reasons: [] };
+    const blocked = { ...marginalDecision,
+      pressure: { ...marginalDecision.pressure, memoryFullAvg10: 25 } };
+    checkWorkerAdmissionMock.mockReturnValueOnce(marginalDecision as any)
+      .mockReturnValueOnce(marginalDecision as any)
+      .mockReturnValueOnce(allowed as any).mockReturnValueOnce(blocked as any)
+      .mockReturnValue(allowed as any);
+    const first = makeDs();
+    const second = makeDs();
+    second.session.sessionId = 'sid-second-marginal';
+    second.session.rootMessageId = 'om_second_root';
+    setActiveSessionsRegistry(new Map([[activeSessionKey(first), first], [activeSessionKey(second), second]]));
+    const firstAdmission = vi.fn();
+    const secondAdmission = vi.fn();
+    const blockedNotice = vi.fn();
+
+    expect(forkWorker(first, 'first prompt', 'om_first', { onAdmission: firstAdmission })).toBe(true);
+    expect(forkWorker(second, 'second prompt', 'om_second', {
+      onAdmission: secondAdmission, onAdmissionBlocked: blockedNotice,
+    })).toBe(true);
+    expect(firstAdmission.mock.calls).toEqual([['deferred']]);
+    expect(secondAdmission.mock.calls).toEqual([['deferred']]);
+    await vi.advanceTimersByTimeAsync(2_000);
+
+    expect(firstAdmission.mock.calls).toEqual([['deferred'], ['accepted']]);
+    expect(secondAdmission.mock.calls).toEqual([['deferred'], ['rejected']]);
+    expect(blockedNotice).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ turnId: 'om_second' }));
+    expect(sessionReply).not.toHaveBeenCalled();
+    expect(forkMock).toHaveBeenCalledTimes(1);
+    expect(second.worker).toBeNull();
+    const worker = forkMock.mock.results[0]!.value;
+    worker.emit('message', { type: 'worker_ipc_ready' });
+    expect(vi.mocked(worker.send).mock.calls.at(-1)?.[0]).toMatchObject({
+      type: 'init', prompt: 'first prompt', turnId: 'om_first',
+    });
   });
 
   it('keeps a coalesced grouped fork in the leased queue instead of routing without a slot', async () => {
@@ -11285,6 +11325,105 @@ describe('worker startup failure delivery', () => {
     expect(sessionReply.mock.calls[0]?.[1]).toContain('CLI relaunch dependency disappeared');
   });
 
+  it.each(['managed', 'adopt'] as const)('lets the %s worker finish an acknowledged transfer after a real late IPC write', async mode => {
+    // Use an actual IPC channel: send() on the disconnected ChildProcess emits
+    // a next-tick error, separately from the child's subsequent exit. The
+    // snippet is self-contained (no repo imports); spawnTsEval picks the
+    // runtime eval form and passes cwd/stdio (including the 'ipc' slot) through.
+    const child = spawnTsEval(`
+      process.on('message', msg => {
+        if (msg.type !== 'detach_for_transfer') return;
+        process.send({ type: 'transfer_detached', requestId: msg.requestId }, () => process.disconnect());
+      });
+      setInterval(() => {}, 60000);
+    `, { cwd: REPO, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+    const exited = new Promise<void>(resolve => child.once('exit', () => resolve()));
+    const onOwnerDiagnostic = vi.fn();
+    const sessionReply = vi.fn(async () => 'om_reply');
+    initWorkerPool({ sessionReply, onOwnerDiagnostic, getSessionWorkingDir: () => REPO,
+      getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs(mode === 'adopt' ? { adoptedFrom: {
+      tmuxTarget: 'fixture:0.0', originalCliPid: 23456, cliId: 'codex', cwd: REPO,
+    } } : {});
+    forkMock.mockImplementationOnce(() => child);
+    try {
+      if (mode === 'adopt') forkAdoptWorker(ds, { turnId: 'om_adopt' });
+      else forkWorker(ds, 'hello', { turnId: 'om_start' });
+      expect(ds.worker).toBe(child);
+      const disconnected = once(child, 'disconnect');
+      const detached = detachWorkerForTransfer(ds, { timeoutMs: 3000 });
+      await disconnected;
+      // The responder has an acknowledged transfer, but exit has not released
+      // the exact child yet. A late reply must not interfere with its fence.
+      expect(ds.worker).toBe(child);
+      expect(child.exitCode).toBeNull();
+      const writeError = new Promise<NodeJS.ErrnoException>(resolve => child.once('error', resolve));
+      // Deliver the last worker message now, as if its handler had been queued
+      // behind the detach. The production handler writes its goal_update_ack.
+      child.emit('message', { type: 'goal_update', goal: null, signature: 'last-goal-update' } satisfies WorkerToDaemon);
+      expect((await writeError).code).toBe('ERR_IPC_CHANNEL_CLOSED');
+      expect(ds.worker).toBe(child);
+      expect(onOwnerDiagnostic).not.toHaveBeenCalled();
+      expect(emitHookEventMock).not.toHaveBeenCalledWith('session.requires_attention',
+        expect.objectContaining({ reason: 'worker_fork_error' }));
+      child.kill('SIGTERM');
+      await expect(detached).resolves.toBe(true);
+      expect(ds.worker).toBeNull();
+      expect(sessionReply).not.toHaveBeenCalled();
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      await exited;
+    }
+  });
+
+  it.each(['managed', 'adopt'] as const)('reports a disconnected but unretired %s worker as a real fault', async mode => {
+    const onOwnerDiagnostic = vi.fn();
+    initWorkerPool({ sessionReply: vi.fn(async () => 'om_reply'), onOwnerDiagnostic, getSessionWorkingDir: () => REPO,
+      getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs(mode === 'adopt' ? { adoptedFrom: {
+      tmuxTarget: 'fixture:0.0', originalCliPid: 23456, cliId: 'codex', cwd: REPO,
+    } } : {});
+    // The session still has an older retiring child while this replacement
+    // becomes current. Only the precise retired child can suppress an IPC error.
+    const previous = makeFakeWorker();
+    ds.worker = previous;
+    if (mode === 'adopt') forkAdoptWorker(ds, { turnId: 'om_adopt' });
+    else forkWorker(ds, 'hello', { turnId: 'om_start' });
+    const child = ds.worker!;
+    expect(child).not.toBe(previous);
+    expect(previous.kill).toHaveBeenCalled();
+    Object.assign(child, { connected: false, signalCode: null, exitCode: null });
+    child.emit('error', Object.assign(new Error('broken pipe'), { code: 'EPIPE' }));
+    await vi.waitFor(() => expect(onOwnerDiagnostic).toHaveBeenCalledOnce());
+    previous.emit('exit', 0);
+    expect(emitHookEventMock).toHaveBeenCalledWith('session.requires_attention', expect.objectContaining({ reason: 'worker_fork_error' }));
+  });
+
+  it.each([['EPIPE', 0], ['ECONNRESET', 0], ['EIO', 1]] as const)('classifies %s during transfer by its error code', async (code, expectedDiagnostics) => {
+    const onOwnerDiagnostic = vi.fn();
+    initWorkerPool({ sessionReply: vi.fn(async () => 'om_reply'), onOwnerDiagnostic, getSessionWorkingDir: () => REPO,
+      getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    forkWorker(ds, 'hello', { turnId: 'om_start' });
+    const child = ds.worker!;
+    Object.assign(child, { connected: true, signalCode: null, exitCode: null });
+    let requestId: string | undefined;
+    vi.mocked(child.send).mockImplementation((msg: any, callback?: any) => {
+      if (msg.type === 'detach_for_transfer') requestId = msg.requestId;
+      callback?.(null);
+      return true;
+    });
+    const detached = detachWorkerForTransfer(ds, { timeoutMs: 1000 });
+    expect(requestId).toBeTruthy();
+    // Even an EPIPE-looking message is not proof of IPC failure without
+    // one of the expected transport codes.
+    child.emit('error', Object.assign(new Error('EPIPE in a child operation'), { code }));
+    expect(onOwnerDiagnostic).toHaveBeenCalledTimes(expectedDiagnostics);
+    child.emit('message', { type: 'transfer_detached', requestId });
+    child.emit('exit', 0, null);
+    await detached;
+  });
+
   it('marks a current adopt fork failure as requiring attention and replies once', async () => {
     const onOwnerDiagnostic = vi.fn();
     const sessionReply = vi.fn(async () => 'om_error_reply');
@@ -12929,6 +13068,246 @@ describe('Codex capacity recovery', () => {
     expect(continuations(worker)).toHaveLength(1);
     expect(ds.session.ordinaryTurnRecovery?.status).toBe('completed');
   });
+});
+
+describe('Codex transient (gateway 5xx / connection) recovery', () => {
+  /** One live bot object, so a `/botconfig` flip mid-test is visible to the
+   *  already-attached coordinator exactly as in production. */
+  async function boot(botOverrides: Record<string, unknown> = {}) {
+    const bot = defaultBot({ codexTransientRecovery: true, ...botOverrides });
+    vi.mocked(getBot).mockImplementation(() => bot);
+    vi.useFakeTimers();
+    const sessionReply = vi.fn(async () => 'om_card');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => REPO, getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    forkWorker(ds, 'original task', 'om_gateway');
+    const worker = forkMock.mock.results.at(-1)!.value;
+    worker.emit('message', { type: 'ready', port: 3456, token: 'token' });
+    worker.emit('message', { type: 'turn_input_received', turnId: 'om_gateway' });
+    worker.emit('message', { type: 'turn_input_committed', turnId: 'om_gateway' });
+    await vi.advanceTimersByTimeAsync(0);
+    vi.mocked(worker.send).mockImplementation((_message: any, callback?: (err?: Error | null) => void) => {
+      callback?.(null); return true;
+    });
+    worker.send.mockClear(); sessionReply.mockClear();
+    return { bot, ds, worker, sessionReply };
+  }
+  function continuations(worker: any) {
+    return vi.mocked(worker.send).mock.calls.map(call => call[0] as any)
+      .filter(message => message?.type === 'message' && message.turnId?.startsWith('bmx-recovery-'));
+  }
+  function fail(ds: DaemonSession, worker: any, turnId = 'om_gateway', errorCode = 'codex_upstream_error') {
+    worker.emit('message', { type: 'final_output', turnId, lastUuid: turnId, content: 'gateway diagnostic', turnFailed: true, turnFailureCode: errorCode });
+    worker.emit('message', { type: 'turn_terminal', sessionId: ds.session.sessionId, turnId, status: 'failed', errorCode });
+  }
+  function accept(worker: any, turnId: string) {
+    worker.emit('message', { type: 'turn_input_received', turnId });
+    worker.emit('message', { type: 'turn_input_committed', turnId });
+  }
+  /** Fail the original turn and every continuation until the ladder runs out. */
+  async function failUntilExhausted(ds: DaemonSession, worker: any, errorCode: string) {
+    fail(ds, worker, 'om_gateway', errorCode);
+    await vi.advanceTimersByTimeAsync(0);
+    for (let index = 0; index < 20; index++) {
+      if (ds.session.ordinaryTurnRecovery?.status !== 'backoff') break;
+      await vi.advanceTimersByTimeAsync(Math.max(0, ds.session.ordinaryTurnRecovery.nextAttemptAt! - Date.now()));
+      await vi.advanceTimersByTimeAsync(0);
+      const continued = continuations(worker)[index];
+      accept(worker, continued.turnId);
+      fail(ds, worker, continued.turnId, errorCode);
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    await vi.advanceTimersByTimeAsync(600_000);
+  }
+
+  it.each(['codex_upstream_error', 'codex_connection_failed'])(
+    'continues %s five times without an early card, then posts one generic failure card', async errorCode => {
+      const { ds, worker, sessionReply } = await boot();
+      await failUntilExhausted(ds, worker, errorCode);
+      const sent = continuations(worker);
+      expect(sent).toHaveLength(5);
+      expect(new Set(sent.map(message => message.turnId)).size).toBe(5);
+      expect(sent[0].content).toContain('checkpoint');
+      expect(ds.session.ordinaryTurnRecovery).toMatchObject({ status: 'exhausted', continuationsStarted: 5 });
+      // Six failed terminals, one card: nothing was posted while recovering.
+      expect(sessionReply).toHaveBeenCalledOnce();
+      expect(sessionReply.mock.calls[0][1]).toContain('recovery-failed');
+      expect(ds.agentAttention?.reason).not.toMatch(/切换模型|change models/);
+    },
+  );
+
+  it('waits longer between later attempts', async () => {
+    const { ds, worker } = await boot();
+    fail(ds, worker);
+    await vi.advanceTimersByTimeAsync(0);
+    const delays: number[] = [];
+    for (let index = 0; index < 5; index++) {
+      const state = ds.session.ordinaryTurnRecovery!;
+      expect(state.status).toBe('backoff');
+      delays.push(state.nextAttemptAt! - Date.now());
+      await vi.advanceTimersByTimeAsync(state.nextAttemptAt! - Date.now());
+      await vi.advanceTimersByTimeAsync(0);
+      const continued = continuations(worker)[index];
+      accept(worker, continued.turnId);
+      fail(ds, worker, continued.turnId);
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    for (let index = 1; index < delays.length; index++) expect(delays[index]).toBeGreaterThan(delays[index - 1]);
+  });
+
+  it('a 503 that recovers on a continuation settles without any failure card', async () => {
+    const { ds, worker, sessionReply } = await boot();
+    fail(ds, worker);
+    await vi.advanceTimersByTimeAsync(15_000);
+    const [continued] = continuations(worker);
+    accept(worker, continued.turnId);
+    worker.emit('message', { type: 'turn_terminal', sessionId: ds.session.sessionId, turnId: continued.turnId, status: 'completed' });
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(continuations(worker)).toHaveLength(1);
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('completed');
+    expect(sessionReply).not.toHaveBeenCalled();
+  });
+
+  it('with only capacity recovery on, a 503 keeps its immediate failure card', async () => {
+    const { ds, worker, sessionReply } = await boot({ codexTransientRecovery: undefined, codexCapacityRecovery: true });
+    fail(ds, worker);
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(continuations(worker)).toHaveLength(0);
+    expect(sessionReply).toHaveBeenCalledOnce();
+  });
+
+  it('with only transient recovery on, a capacity refusal keeps its immediate failure card', async () => {
+    const { ds, worker, sessionReply } = await boot();
+    fail(ds, worker, 'om_gateway', 'codex_capacity_exceeded');
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(continuations(worker)).toHaveLength(0);
+    expect(sessionReply).toHaveBeenCalledOnce();
+  });
+
+  it('turning the switch on applies from the next turn without restarting the session', async () => {
+    const { bot, ds, worker, sessionReply } = await boot({ codexTransientRecovery: undefined, codexCapacityRecovery: true });
+    bot.config.codexTransientRecovery = true;
+    expect(sendWorkerInput(ds, 'next task', 'om_next')).toBe(true);
+    accept(worker, 'om_next');
+    await vi.advanceTimersByTimeAsync(0);
+    fail(ds, worker, 'om_next');
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(continuations(worker)).toHaveLength(1);
+    expect(sessionReply).not.toHaveBeenCalled();
+  });
+
+  it('turning the switch on between the two IPCs of a failure keeps that failure on its card', async () => {
+    const { bot, ds, worker, sessionReply } = await boot({ codexTransientRecovery: undefined, codexCapacityRecovery: true });
+    diagnostic(worker, 'om_gateway', 'codex_upstream_error');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionReply).toHaveBeenCalledOnce();
+    bot.config.codexTransientRecovery = true;
+    terminal(ds, worker, 'om_gateway', 'codex_upstream_error');
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(continuations(worker)).toHaveLength(0);
+    expect(sessionReply).toHaveBeenCalledOnce();
+  });
+
+  it('turning the switch off during a wait stops at the due time with exactly one notice', async () => {
+    const { bot, ds, worker, sessionReply } = await boot({ codexCapacityRecovery: true });
+    fail(ds, worker);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('backoff');
+    bot.config.codexTransientRecovery = false;
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(continuations(worker)).toHaveLength(0);
+    expect(ds.session.ordinaryTurnRecovery).toMatchObject({ status: 'attention_required', lastErrorCode: 'recovery_disabled' });
+    expect(sessionReply).toHaveBeenCalledOnce();
+    expect(ds.agentAttention?.reason).not.toMatch(/容量|capacity/i);
+  });
+
+  it('new user input during the wait cancels recovery', async () => {
+    const { ds, worker } = await boot();
+    fail(ds, worker);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(sendWorkerInput(ds, 'new task', 'om_new')).toBe(true);
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(continuations(worker)).toHaveLength(0);
+  });
+
+  // A failure arrives as two IPCs (diagnostic final_output and turn_terminal)
+  // in either order; a switch flipped between them must still yield one card.
+  function diagnostic(worker: any, turnId: string, errorCode: string) {
+    worker.emit('message', { type: 'final_output', turnId, lastUuid: turnId, content: 'gateway diagnostic', turnFailed: true, turnFailureCode: errorCode });
+  }
+  function terminal(ds: DaemonSession, worker: any, turnId: string, errorCode: string) {
+    worker.emit('message', { type: 'turn_terminal', sessionId: ds.session.sessionId, turnId, status: 'failed', errorCode });
+  }
+  const CAPACITY_TEXT = /容量|capacity/i;
+
+  it.each([
+    ['both switches on', { codexCapacityRecovery: true }],
+    ['transient only', {}],
+  ])('diagnostic first, switch off, terminal: exactly one card (%s)', async (_label, overrides) => {
+    const { bot, ds, worker, sessionReply } = await boot(overrides);
+    diagnostic(worker, 'om_gateway', 'codex_upstream_error');
+    await vi.advanceTimersByTimeAsync(0);
+    bot.config.codexTransientRecovery = false;
+    terminal(ds, worker, 'om_gateway', 'codex_upstream_error');
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(continuations(worker)).toHaveLength(0);
+    expect(sessionReply).toHaveBeenCalledOnce();
+    expect(ds.agentAttention?.reason).not.toMatch(CAPACITY_TEXT);
+  });
+
+  it.each([
+    ['both switches on', { codexCapacityRecovery: true }],
+    ['transient only', {}],
+  ])('terminal first, switch off during the wait, late diagnostic: exactly one card (%s)', async (_label, overrides) => {
+    const { bot, ds, worker, sessionReply } = await boot(overrides);
+    terminal(ds, worker, 'om_gateway', 'codex_upstream_error');
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('backoff');
+    bot.config.codexTransientRecovery = false;
+    diagnostic(worker, 'om_gateway', 'codex_upstream_error');
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(continuations(worker)).toHaveLength(0);
+    expect(sessionReply).toHaveBeenCalledOnce();
+    expect(ds.agentAttention?.reason).not.toMatch(CAPACITY_TEXT);
+  });
+
+  it('capacity-only opt-out between the two IPCs keeps the capacity wording', async () => {
+    const { bot, ds, worker, sessionReply } = await boot({ codexTransientRecovery: undefined, codexCapacityRecovery: true });
+    diagnostic(worker, 'om_gateway', 'codex_capacity_exceeded');
+    await vi.advanceTimersByTimeAsync(0);
+    bot.config.codexCapacityRecovery = false;
+    terminal(ds, worker, 'om_gateway', 'codex_capacity_exceeded');
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(sessionReply).toHaveBeenCalledOnce();
+    expect(ds.agentAttention?.reason).toMatch(CAPACITY_TEXT);
+  });
+
+  it('a later turn after turning the switch off gets the ordinary 503 card again', async () => {
+    const { bot, ds, worker, sessionReply } = await boot({ codexCapacityRecovery: true });
+    bot.config.codexTransientRecovery = false;
+    expect(sendWorkerInput(ds, 'next task', 'om_next')).toBe(true);
+    worker.emit('message', { type: 'turn_input_received', turnId: 'om_next' });
+    worker.emit('message', { type: 'turn_input_committed', turnId: 'om_next' });
+    await vi.advanceTimersByTimeAsync(0);
+    sessionReply.mockClear();
+    fail(ds, worker, 'om_next');
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(continuations(worker)).toHaveLength(0);
+    expect(sessionReply).toHaveBeenCalledOnce();
+    // The turn's own diagnostic as an ordinary reply, not a recovery notice.
+    expect(sessionReply.mock.calls[0][1]).toContain('gateway diagnostic');
+    expect(ds.agentAttention?.reason ?? '').not.toMatch(/自动续跑|continuation/i);
+  });
+
+  it.each(['codex_auth_failed', 'codex_rate_limited', 'codex_invalid_request', 'codex_payload_too_large'])(
+    'never continues %s', async errorCode => {
+      const { ds, worker, sessionReply } = await boot({ codexCapacityRecovery: true });
+      fail(ds, worker, 'om_gateway', errorCode);
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(continuations(worker)).toHaveLength(0);
+      expect(sessionReply).toHaveBeenCalledOnce();
+    },
+  );
 });
 
 it('an admitted Codex successor fences old recovery even when saving its new state fails', async () => {

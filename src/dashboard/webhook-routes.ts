@@ -38,6 +38,7 @@ import {
 import { jsonRes } from './http.js';
 import { logger } from '../utils/logger.js';
 import { dispatchTriggerRequest, newTriggerId, queryTriggerResult, type TriggerApiDeps } from './trigger-api.js';
+import { ensureDashboardLarkClient } from './lark-client.js';
 
 const replayNonces = new Map<string, number>();
 const rateBuckets = new Map<string, { windowStart: number; count: number }>();
@@ -248,6 +249,10 @@ interface ConnectorMentionIdentityDeps {
   getProfile: (botId: string, userId: string, idType: 'open_id') => Promise<{ status: string }>;
 }
 
+export interface DefaultConnectorMentionIdentityDeps extends Partial<ConnectorMentionIdentityDeps> {
+  ensureClient?: (botId: string) => unknown;
+}
+
 /** Resolve indirect identities normally, but require direct open_ids from the
  * untrusted payload to be visible through this target Bot before accepting them. */
 export async function resolveConnectorMentionIdentities(
@@ -268,12 +273,48 @@ export async function resolveConnectorMentionIdentities(
   return resolved;
 }
 
-async function defaultResolveMentionIdentities(botId: string, identities: string[]): Promise<Map<string, string>> {
-  const { getUserProfileStrict, resolveAllowedUsersWithMap } = await import('../im/lark/client.js');
-  return resolveConnectorMentionIdentities(botId, identities, {
-    resolveRaw: resolveAllowedUsersWithMap,
-    getProfile: getUserProfileStrict,
-  });
+export async function defaultResolveMentionIdentities(
+  botId: string,
+  identities: string[],
+  deps: DefaultConnectorMentionIdentityDeps = {},
+): Promise<Map<string, string>> {
+  // Dashboard only proxies bot turns; unlike a daemon it does not register every
+  // configured bot at boot. Initialize the TARGET app before either contact path
+  // can call getBotClient. The helper also re-reads bots.json on every request.
+  const ensureClient = deps.ensureClient ?? ensureDashboardLarkClient;
+  const lookupClient = ensureClient(botId);
+  try {
+    const { getUserProfileStrict, resolveAllowedUsersWithMap } = await import('../im/lark/client.js');
+    const resolved = await resolveConnectorMentionIdentities(botId, identities, {
+      resolveRaw: deps.resolveRaw ?? resolveAllowedUsersWithMap,
+      // Direct open_ids are untrusted and app-scoped. The ordinary profile cache
+      // has no transport generation, so neither its positive nor negative entries
+      // may authorize a mention after the target bot's client has been replaced.
+      getProfile: deps.getProfile ?? ((id, userId, idType) => getUserProfileStrict(
+        id, userId, idType, undefined, { useCache: false },
+      )),
+    });
+    // A contact request can outlive a bots.json edit or another webhook's client
+    // refresh. Re-read the current config and accept the answer only from the SAME
+    // client generation that started it; removal/apiOnly failure is caught below.
+    if (ensureClient(botId) !== lookupClient) {
+      logger.warn(
+        `[webhook] Lark client for bot ${botId} changed during mention identity resolution; `
+        + 'discarding the previous generation result and using plain-text names',
+      );
+      return new Map();
+    }
+    return resolved;
+  } catch (error) {
+    // The template renderer still emits safe display names on failure. Keep the
+    // cause visible here instead of letting that best-effort catch erase it.
+    const message = error instanceof Error ? error.message : String(error);
+    logger.warn(
+      `[webhook] mention identity resolution failed for bot ${botId}: ${message.replace(/\s+/g, ' ').slice(0, 300)}; `
+      + 'using plain-text names',
+    );
+    return new Map();
+  }
 }
 
 /** Template rendering is asynchronous because identities from untrusted event

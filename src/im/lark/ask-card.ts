@@ -17,7 +17,7 @@ import { logger } from '../../utils/logger.js';
 import { t, localeForBot, type Locale } from '../../i18n/index.js';
 import {
   ASK_CARD_ELEMENT_LIMIT, ASK_DENSITIES, askCardConfig, askFooter, askPresentation, askReplyHint, buildAskChoiceBody, buildAskListBody,
-  buildAskSettledBody, countCardElements, deadlineLine, escapeMd, escapeQuestion, pendingHeader, settledHeader, submittedByLine,
+  buildAskSettledBody, countCardElements, deadlineLine, escapeAnswerText, escapeMd, escapeQuestion, pendingHeader, settledHeader, submittedByLine,
   type AskDensity,
 } from './ask-card-look.js';
 import { formValueTypes, parseAskChoiceFormValue } from './ask-choice-form.js';
@@ -26,7 +26,18 @@ import { TRANSIENT_LARK_CODES } from './api-gate.js';
 import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from './turn-reply-card-size.js';
 import { larkCodeFromMessage, structuredLarkCode } from './lark-errors.js';
 import { requestGrantForAskClicker } from './ask-grant-request.js';
+import { isBotAdmin } from './grant-owner.js';
 import { publishReplyCardAsk, replyCardAskCanAct } from '../../core/turn-reply-ask.js';
+import {
+  isHookPermissionAsk,
+  PERMISSION_ALLOW_ALWAYS_KEY,
+  permissionAnswerAllowsAlways,
+} from '../../core/ask-hook/types.js';
+import {
+  setBotAutoApprovePermissionRequests,
+  type PermissionAutoApproveWriteResult,
+} from '../../services/permission-auto-approve-store.js';
+import { BoundedMap } from '../../utils/bounded-map.js';
 
 /** 旧单选即答动作（保留兼容旧卡片回调；Task 5 新增 ask_submit 路径）。 */
 export const ASK_SELECT_ACTION = 'ask_select';
@@ -42,6 +53,10 @@ export const ASK_FORM_ACTION = 'ask_form_submit';
  *  (`custom_<i>`) arrives in `form_value`. A new action name, so a daemon that predates it
  *  ignores the click instead of reading it as an older submit. */
 export const ASK_CHOICE_SUBMIT_ACTION = 'ask_choice_submit';
+
+/** Stateless card action on a settled permission card to turn off per-bot
+ *  `autoApprovePermissionRequests` (binds `lark_app_id`; survives daemon restarts). */
+export const PERMISSION_AUTO_APPROVE_DISABLE_ACTION = 'permission_auto_approve_disable';
 
 import { parseAskCustomFields, supportsAskCustomInput } from '../../core/ask-custom-input.js';
 import { permissionAskSettleStatus } from './ask-permission-status.js';
@@ -69,10 +84,21 @@ export interface AskCardDispatcherDeps {
   uploadFile?: typeof uploadFile;
 }
 
-/** 点击处理的可注入依赖。目前只有「未授权 → 弹授权卡」这一路（供单测替换）。 */
+/** Card message IDs whose 「关闭自动允许」 button was already processed; prevents a
+ *  queued async `onSettle` PATCH from overwriting the grey "已关闭自动允许" card back
+ *  to the green "已开启 + 关闭自动允许" card. */
+const disabledPermissionCards = new BoundedMap<string, number>(256);
+
+/** 点击处理的可注入依赖（供单测替换授权卡、管理员校验与持久化写入）。 */
 export interface AskCardActionDeps {
   requestGrant?: typeof requestGrantForAskClicker;
   larkAppId?: string;
+  isBotAdmin?: (larkAppId: string, openId: string | undefined) => boolean;
+  setAutoApprovePermissionRequests?: (
+    larkAppId: string,
+    enabled: boolean,
+    options?: { expectedEpoch?: number },
+  ) => Promise<PermissionAutoApproveWriteResult>;
 }
 
 export function createLarkAskCardDispatcher(
@@ -161,6 +187,14 @@ export function createLarkAskCardDispatcher(
     async onSettle(ask, result) {
       if (ask.replyCardTarget) { await publishReplyCardAsk(ask, result); return; }
       if (!ask.cardMessageId) return;
+      if (
+        result.kind === 'answered'
+        && isHookPermissionAsk(ask)
+        && permissionAnswerAllowsAlways(result)
+        && disabledPermissionCards.has(`${ask.larkAppId}:${ask.cardMessageId}`)
+      ) {
+        return;
+      }
       try {
         await update(ask.larkAppId, ask.cardMessageId, buildAskCard(ask, result));
       } catch (err) {
@@ -235,7 +269,7 @@ export function classifyAskDispatchError(err: unknown): { retryable: boolean; de
 
 export function isAskCardAction(action?: string): boolean {
   return action === ASK_SELECT_ACTION || action === ASK_SUBMIT_ACTION || action === ASK_TOGGLE_ACTION || action === ASK_FORM_ACTION
-    || action === ASK_CHOICE_SUBMIT_ACTION;
+    || action === ASK_CHOICE_SUBMIT_ACTION || action === PERMISSION_AUTO_APPROVE_DISABLE_ACTION;
 }
 
 /** A draft is kept only when the card that shows it still fits a reply / card request. */
@@ -284,6 +318,10 @@ export async function handleAskCardAction(
   const action = asString(value?.action);
   if (!isAskCardAction(action)) return undefined;
 
+  if (action === PERMISSION_AUTO_APPROVE_DISABLE_ACTION) {
+    return handleDisablePermissionAutoApproveAction(data, deps);
+  }
+
   const askId = asString(value?.ask_id);
   const nonce = asString(value?.nonce);
   const by = data.operator?.open_id;
@@ -331,6 +369,10 @@ export async function handleAskCardAction(
       // unverified wire shape going wrong. Field names and types only, never the values.
       logger.warn(`[ask:${askId}] choice form submitted without any option field: ${JSON.stringify(formValueTypes(formValue))}`);
     }
+    const prep = needsPermissionAllowAlways(pending, nonce, by, read.selections, Object.keys(read.fields).length === 0)
+      ? await preparePermissionAllowAlways(pending, by, locale, deps)
+      : undefined;
+    if (prep?.kind === 'reject') return prep.response;
     const outcome = submitAskChoices({ askId, nonce, by, selections: read.selections, fields: read.fields,
       revision: asNumber(value?.revision), confirmEmpty: value?.confirm_empty === 'true' || value?.confirm_empty === true,
       canRenderDraft: askDraftFits });
@@ -338,6 +380,7 @@ export async function handleAskCardAction(
       const result = getAskSnapshot(askId)?.result;
       return result ? settledCardResponse(askId, result) : undefined;
     }
+    if (prep?.revertOnReject) await prep.revertOnReject();
     if (outcome === 'needs_empty_confirm') return armEmptyConfirmResponse(askId, locale);
     if (outcome === 'draft_conflict') {
       const current = getAskSnapshot(askId);
@@ -372,8 +415,15 @@ export async function handleAskCardAction(
   if (action === ASK_SELECT_ACTION) {
     const selected = asString(value?.key);
     if (!selected) return staleToast(locale);
+    const prep = needsPermissionAllowAlways(pending, nonce, by, [[selected]])
+      ? await preparePermissionAllowAlways(pending, by, locale, deps)
+      : undefined;
+    if (prep?.kind === 'reject') return prep.response;
     const outcome = tryResolveAsk({ askId, nonce, selected, by });
-    if (outcome !== 'accepted') return outcomeResponse(outcome);
+    if (outcome !== 'accepted') {
+      if (prep?.revertOnReject) await prep.revertOnReject();
+      return outcomeResponse(outcome);
+    }
     return settledCardResponse(askId, {
       kind: 'answered',
       answers: [[selected]],
@@ -415,9 +465,16 @@ export async function handleAskCardAction(
       // 推断问题数量：找最大 qN 的 N+1
       const questionCount = guessQuestionCount(formValue);
       const selections = parseFormSelections(formValue, questionCount);
+      const prep = needsPermissionAllowAlways(pending, nonce, by, selections)
+        ? await preparePermissionAllowAlways(pending, by, locale, deps)
+        : undefined;
+      if (prep?.kind === 'reject') return prep.response;
       const outcome = submitAsk({ askId, nonce, by, selections, confirmEmpty });
-      if (outcome === 'needs_empty_confirm') return armEmptyConfirmResponse(askId, locale);
-      if (outcome !== 'accepted') return outcomeResponse(outcome);
+      if (outcome !== 'accepted') {
+        if (prep?.revertOnReject) await prep.revertOnReject();
+        if (outcome === 'needs_empty_confirm') return armEmptyConfirmResponse(askId, locale);
+        return outcomeResponse(outcome);
+      }
       return settledCardResponse(askId, {
         kind: 'answered',
         answers: selections,
@@ -429,11 +486,28 @@ export async function handleAskCardAction(
     // 累积按钮路径。submitAsk 在鉴权 + nonce + 单选约束全过后，若「全多选且全空」返回
     // needs_empty_confirm（防手滑）——空提交二次确认的判定全在 broker 内，卡片不再自行
     // 预检（否则会绕过 nonce/canTalk，且需重复 mixed-question 规则）。
-    const outcome = submitAsk({ askId, nonce, by, confirmEmpty });
-    if (outcome === 'needs_empty_confirm') return armEmptyConfirmResponse(askId, locale);
-    if (outcome !== 'accepted') return outcomeResponse(outcome);
+    // Pin selections before awaiting allow_always persistence so a concurrent
+    // ASK_TOGGLE_ACTION cannot flip the settled choice from allow_always to deny.
+    const pinnedSelections = pending?.selections?.map(s => [...s]);
+    const prep = needsPermissionAllowAlways(pending, nonce, by, pinnedSelections ?? [])
+      ? await preparePermissionAllowAlways(pending, by, locale, deps)
+      : undefined;
+    if (prep?.kind === 'reject') return prep.response;
+    const outcome = submitAsk({
+      askId,
+      nonce,
+      by,
+      ...(prep ? { selections: pinnedSelections } : {}),
+      confirmEmpty,
+    });
+    if (outcome !== 'accepted') {
+      if (prep?.revertOnReject) await prep.revertOnReject();
+      if (outcome === 'needs_empty_confirm') return armEmptyConfirmResponse(askId, locale);
+      return outcomeResponse(outcome);
+    }
     const updated = getAskSnapshot(askId);
-    const answers = updated?.selections ?? updated?.questions.map(() => []) ?? [];
+    if (updated?.result) return settledCardResponse(askId, updated.result);
+    const answers = (prep ? pinnedSelections : updated?.selections) ?? updated?.questions.map(() => []) ?? [];
     return settledCardResponse(askId, {
       kind: 'answered',
       answers,
@@ -654,7 +728,11 @@ function renderAskCardWithCap(
           : escapeMd(result.reason));
     const body = buildAskSettledBody(ask, result, { locale, prompt, descriptionCap, detail, density });
     header = settledHeader(ask, result, locale, permission?.headline);
-    elements.push(...body.elements, askFooter(result.kind === 'answered'
+    elements.push(...body.elements);
+    if (permission?.autoApproveEnabled) {
+      elements.push(buildDisablePermissionAutoApproveElement(ask.larkAppId, locale));
+    }
+    elements.push(askFooter(result.kind === 'answered'
       ? submittedByLine(result.by, ask, locale) : deadlineLine(ask, locale)));
     descriptionsTruncated = body.descriptionsTruncated;
   } else {
@@ -817,4 +895,215 @@ function asNumber(value: unknown): number {
   if (typeof value === 'number') return value;
   if (typeof value === 'string' && value.trim() !== '') return Number(value);
   return Number.NaN;
+}
+
+type AllowAlwaysPrep =
+  | { kind: 'proceed'; revertOnReject?: () => Promise<void> }
+  | { kind: 'reject'; response: { toast: { type: string; content: string } } };
+
+function needsPermissionAllowAlways(
+  pending: PendingAsk | undefined,
+  nonce: string,
+  by: string,
+  allSelections: ReadonlyArray<ReadonlyArray<string>>,
+  emptyExtraFields = true,
+): pending is PendingAsk {
+  if (!pending || !isHookPermissionAsk(pending) || !emptyExtraFields) {
+    return false;
+  }
+  // Strict single-question, single-option arity check: malformed/multi-selection
+  // submissions must be rejected synchronously by the broker without touching disk.
+  if (allSelections.length !== 1 || allSelections[0]?.length !== 1 || allSelections[0][0] !== PERMISSION_ALLOW_ALWAYS_KEY) {
+    return false;
+  }
+  // Stale, settled, expired, or responder-locked asks fall through to the broker
+  // without mutating bots.json so the caller receives the accurate outcome.
+  if (pending.settled || pending.nonce !== nonce) return false;
+  if (pending.deadlineAt !== 0 && Date.now() >= pending.deadlineAt) return false;
+  if (pending.answererOpenId && pending.answererOpenId !== by) return false;
+  return true;
+}
+
+async function preparePermissionAllowAlways(
+  pending: PendingAsk,
+  by: string,
+  locale: Locale,
+  deps: AskCardActionDeps,
+): Promise<AllowAlwaysPrep> {
+  const checkAdmin = deps.isBotAdmin ?? isBotAdmin;
+  if (!checkAdmin(pending.larkAppId, by)) {
+    return {
+      kind: 'reject',
+      response: {
+        toast: {
+          type: 'warning',
+          content: t('card.ask.toast.permission_auto_approve_admin_only', undefined, locale),
+        },
+      },
+    };
+  }
+
+  const setAutoApprove = deps.setAutoApprovePermissionRequests ?? setBotAutoApprovePermissionRequests;
+  let saved: PermissionAutoApproveWriteResult;
+  try {
+    saved = await setAutoApprove(pending.larkAppId, true);
+  } catch (err) {
+    logger.warn(`[ask:${pending.askId}] failed to enable autoApprovePermissionRequests for ${pending.larkAppId}: ${err instanceof Error ? err.message : String(err)}`);
+    return {
+      kind: 'reject',
+      response: {
+        toast: {
+          type: 'error',
+          content: t('card.ask.toast.permission_auto_approve_save_failed', undefined, locale),
+        },
+      },
+    };
+  }
+  if (!saved.ok) {
+    logger.warn(`[ask:${pending.askId}] failed to enable autoApprovePermissionRequests for ${pending.larkAppId}: ${saved.reason}`);
+    return {
+      kind: 'reject',
+      response: {
+        toast: {
+          type: 'error',
+          content: t('card.ask.toast.permission_auto_approve_save_failed', undefined, locale),
+        },
+      },
+    };
+  }
+  const savedEpoch = 'epoch' in saved ? saved.epoch : undefined;
+  return {
+    kind: 'proceed',
+    revertOnReject: saved.changed
+      ? async () => {
+          const current = getAskSnapshot(pending.askId);
+          if (current?.result?.kind === 'answered' && permissionAnswerAllowsAlways(current.result)) return;
+          try {
+            const rollback = await setAutoApprove(
+              pending.larkAppId,
+              false,
+              savedEpoch !== undefined ? { expectedEpoch: savedEpoch } : undefined,
+            );
+            if (!rollback.ok) {
+              logger.warn(`[ask:${pending.askId}] failed to rollback autoApprovePermissionRequests for ${pending.larkAppId}: ${rollback.reason}`);
+            }
+          } catch (err) {
+            logger.warn(`[ask:${pending.askId}] failed to rollback autoApprovePermissionRequests for ${pending.larkAppId}: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+      : undefined,
+  };
+}
+
+function buildDisablePermissionAutoApproveElement(larkAppId: string, locale: Locale): Record<string, unknown> {
+  return {
+    tag: 'column_set',
+    flex_mode: 'none',
+    columns: [{
+      tag: 'column',
+      width: 'auto',
+      elements: [{
+        tag: 'button',
+        type: 'default',
+        size: 'small',
+        text: { tag: 'plain_text', content: t('card.ask.permission_disable_auto_approve_btn', undefined, locale) },
+        behaviors: [{
+          type: 'callback',
+          value: {
+            action: PERMISSION_AUTO_APPROVE_DISABLE_ACTION,
+            lark_app_id: larkAppId,
+          },
+        }],
+      }],
+    }],
+  };
+}
+
+function disabledByLine(by: string, locale: Locale): string {
+  const grey = (text: string) => `<font color='grey'>${text}</font>`;
+  if (/^ou_[A-Za-z0-9_-]+$/.test(by)) {
+    const [before = '', after = ''] = t('card.ask.footer.disabled_by', { by: '\u0000' }, locale).split('\u0000');
+    return `${before ? grey(before) : ''}<person id='${by}' show_name=true show_avatar=false style='normal'></person>${after ? grey(after) : ''}`;
+  }
+  const who = escapeAnswerText(by.length > 28 ? `${by.slice(0, 28)}…` : by);
+  return grey(t('card.ask.footer.disabled_by', { by: who }, locale));
+}
+
+/** Terminal Card 2.0 rendered in-place after an admin clicks 「关闭自动允许」. */
+export function buildPermissionAutoApproveDisabledCard(locale: Locale, by?: string): string {
+  const elements: Array<Record<string, unknown>> = [
+    { tag: 'markdown', content: t('card.ask.permission_auto_approve_disabled_detail', undefined, locale) },
+  ];
+  if (by) {
+    elements.push(askFooter(disabledByLine(by, locale)));
+  }
+  return JSON.stringify({
+    schema: '2.0',
+    config: askCardConfig(),
+    header: {
+      title: { tag: 'plain_text', content: t('card.ask.header.permission_auto_approve_disabled', undefined, locale) },
+      template: 'grey',
+      padding: '12px 12px 12px 12px',
+    },
+    body: {
+      vertical_spacing: '12px',
+      elements,
+    },
+  });
+}
+
+async function handleDisablePermissionAutoApproveAction(
+  data: AskCardActionData,
+  deps: AskCardActionDeps,
+): Promise<{ toast: { type: string; content: string } } | Record<string, unknown>> {
+  const targetAppId = asString(data.action?.value?.lark_app_id);
+  const receivingAppId = deps.larkAppId;
+  const by = data.operator?.open_id;
+  const fallbackLocale = localeForBot(receivingAppId ?? targetAppId);
+
+  // Require both a verified receiving app id and an exact match with the button's
+  // target app id — never fall back to an untrusted payload lark_app_id.
+  if (!receivingAppId || !targetAppId || targetAppId !== receivingAppId) {
+    return staleToast(fallbackLocale);
+  }
+  const appId = receivingAppId;
+  const locale = localeForBot(appId);
+
+  const checkAdmin = deps.isBotAdmin ?? isBotAdmin;
+  if (!by || !checkAdmin(appId, by)) {
+    return {
+      toast: {
+        type: 'warning',
+        content: t('card.ask.toast.permission_auto_approve_admin_only_disable', undefined, locale),
+      },
+    };
+  }
+
+  const setAutoApprove = deps.setAutoApprovePermissionRequests ?? setBotAutoApprovePermissionRequests;
+  let saved: PermissionAutoApproveWriteResult;
+  try {
+    saved = await setAutoApprove(appId, false);
+  } catch (err) {
+    logger.warn(`[ask:permission-auto-approve:${appId}] failed to disable autoApprovePermissionRequests: ${err instanceof Error ? err.message : String(err)}`);
+    return {
+      toast: {
+        type: 'error',
+        content: t('card.ask.toast.permission_auto_approve_save_failed', undefined, locale),
+      },
+    };
+  }
+  if (!saved.ok) {
+    logger.warn(`[ask:permission-auto-approve:${appId}] failed to disable autoApprovePermissionRequests: ${saved.reason}`);
+    return {
+      toast: {
+        type: 'error',
+        content: t('card.ask.toast.permission_auto_approve_save_failed', undefined, locale),
+      },
+    };
+  }
+  const cardMsgId = data.context?.open_message_id ?? data.open_message_id;
+  if (cardMsgId) {
+    disabledPermissionCards.set(`${appId}:${cardMsgId}`, Date.now());
+  }
+  return JSON.parse(buildPermissionAutoApproveDisabledCard(locale, by)) as Record<string, unknown>;
 }

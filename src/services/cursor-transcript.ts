@@ -3,8 +3,7 @@
  *
  * `cursor-agent` keeps each chat's authoritative store in a SQLite file
  *   ~/.cursor/chats/<projectHash>/<chatId>/store.db
- * (held open via fd for the whole session) and, in parallel, mirrors the
- * conversation into an append-only JSONL transcript at
+ * and mirrors the conversation into an append-only JSONL transcript at
  *   ~/.cursor/projects/<projectSlug>/agent-transcripts/<chatId>/<chatId>.jsonl
  *
  * The bridge reads the JSONL (not the SQLite store) because it's plain text —
@@ -76,6 +75,7 @@ import { listProcessOpenFiles } from '../utils/process-open-files.js';
 
 
 const CHAT_ID_RE = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+const CURSOR_STORE_DB_PATH_RE = new RegExp(`/\\.cursor/chats/[^/]+/(${CHAT_ID_RE})/store\\.db(-wal|-shm)?$`, 'i');
 
 /** Default `~/.cursor/projects` root. Overridable by callers (tests) so the
  *  scan doesn't depend on a real home directory. */
@@ -90,27 +90,29 @@ export function cursorProjectsRoot(): string {
  *  the open fd and the transcript file. Returns undefined for non-matching
  *  paths. */
 export function cursorChatIdFromStoreDbPath(path: string): string | undefined {
-  const re = new RegExp(`/\\.cursor/chats/[^/]+/(${CHAT_ID_RE})/store\\.db(?:-wal|-shm)?$`, 'i');
-  const m = re.exec(path);
-  return m ? m[1] : undefined;
+  return CURSOR_STORE_DB_PATH_RE.exec(path)?.[1];
 }
 
-/** Find the chatId of an externally-running cursor-agent process by reading
- *  the store.db file it keeps open. cursor-agent holds an fd on its current
- *  chat's SQLite store for the whole session lifetime, which makes this the
- *  authoritative pid→chatId binding — far more reliable than scanning chat
- *  dirs by mtime (which would race with sibling cursor-agent panes).
+/** Find the chatId when a cursor-agent process holds exactly one chat store
+ *  open. SQLite can hold the main file and its WAL and SHM sidecars at the
+ *  same time. Multiple stores or no readable matching descriptor leave the
+ *  current chat unknown.
  *
  *  Linux: `/proc/<pid>/fd/*` fast path. macOS / BSD: `lsof -p <pid> -Fn`
  *  fallback (same shape as codex-transcript.findCodexRolloutByPid). */
 export function findCursorChatIdByPid(pid: number): string | undefined {
   const targets = listProcessOpenFiles(pid);
   if (!targets) return undefined;
+  let observed: { chatId: string; store: string } | undefined;
   for (const target of targets) {
-    const chatId = cursorChatIdFromStoreDbPath(target);
-    if (chatId) return chatId;
+    const match = CURSOR_STORE_DB_PATH_RE.exec(target);
+    if (!match) continue;
+    const [, chatId, sidecar] = match;
+    const store = sidecar ? target.slice(0, -sidecar.length) : target;
+    if (observed && observed.store !== store) return undefined;
+    observed ??= { chatId, store };
   }
-  return undefined;
+  return observed?.chatId;
 }
 
 /** Locate the agent-transcript JSONL for a given chatId. The chatId is a
