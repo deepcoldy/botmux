@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { IncomingMessage, ServerResponse } from 'node:http';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
 import { createDurableReplicaPoolRegistry } from '../src/services/durable-replica-pool.js';
 import { createDurableScheduleCoordinator } from '../src/services/durable-schedule-coordinator.js';
@@ -188,7 +188,7 @@ describe('cluster observability and readiness HTTP API', () => {
     await handleClusterObservabilityApi(p1.req, rProm.res, p1.url, { ...authDeps, jsonRes: rProm.jsonRes });
     expect(rProm.read().status).toBe(200);
     expect(rProm.read().headers['content-type']).toContain('text/plain');
-    expect(rProm.read().body).toContain('botmux_cluster_info{coordination_mode="disabled",local_replica_id="local-1"} 1');
+    expect(rProm.read().body).toContain('botmux_cluster_info{coordination_mode="disabled",local_replica_id="local-1",scope="cluster"} 1');
 
     // Query validation errors return 400.
     for (const badPath of [
@@ -197,6 +197,8 @@ describe('cluster observability and readiness HTTP API', () => {
       '/api/cluster/schedule-claims?taskId=task-1',
       '/api/cluster/schedule-claims?limit=999',
       '/api/cluster/schedule-claims?includeExpired=maybe',
+      '/api/cluster/schedule-claims?includeSettled=maybe',
+      '/api/cluster/schedule-claims?state=bogus',
     ]) {
       const rBad = makeRes();
       const b = makeReq('GET', badPath);
@@ -248,7 +250,7 @@ describe('cluster observability and readiness HTTP API', () => {
     await handleClusterObservabilityApi(ap.req, rAcceptProm.res, ap.url, { ...deps, jsonRes: rAcceptProm.jsonRes });
     expect(rAcceptProm.read().status).toBe(200);
     expect(rAcceptProm.read().body).toContain('botmux_cluster_active_sessions 4');
-    expect(rAcceptProm.read().body).toContain('botmux_cluster_schedule_claims{state="active"} 1');
+    expect(rAcceptProm.read().body).toContain('botmux_cluster_schedule_claims{state="live_fence"} 1');
 
     // JSON metrics response.
     const rJsonMetrics = makeRes();
@@ -257,8 +259,9 @@ describe('cluster observability and readiness HTTP API', () => {
     expect(rJsonMetrics.read().status).toBe(200);
     expect(rJsonMetrics.read().json).toMatchObject({
       ok: true,
+      scope: { kind: 'cluster' },
       summary: { online: 1, totalActiveSessions: 4 },
-      schedules: { supported: true, activeClaims: 1 },
+      schedules: { supported: true, liveFenceClaims: 1 },
     });
 
     // Schedule claims filtered by larkAppId + taskId.
@@ -270,7 +273,7 @@ describe('cluster observability and readiness HTTP API', () => {
       ok: true,
       supported: true,
       totalMatched: 1,
-      claims: [{ larkAppId: 'cli_api_a', taskId: 'task-a', ownerReplicaId: 'pod-1' }],
+      claims: [{ larkAppId: 'cli_api_a', taskId: 'task-a', ownerReplicaId: 'pod-1', state: 'live_fence' }],
     });
 
     // Total primary store outage -> 503 on both JSON overview and Prometheus scrape.
@@ -298,5 +301,100 @@ describe('cluster observability and readiness HTTP API', () => {
     expect(rDownProm.read().status).toBe(503);
 
     await store.close();
+  });
+
+  it('stops multi-page scanning on client disconnect and enforces end-to-end request deadline', async () => {
+    const store = new SqliteDurableCoordinationStore(':memory:');
+    let sessionListCalls = 0;
+    let markFirstPageEntered!: () => void;
+    let releaseFirstPage!: () => void;
+    const firstPageEntered = new Promise<void>(r => { markFirstPageEntered = r; });
+    const firstPageGate = new Promise<void>(r => { releaseFirstPage = r; });
+    let markHandlerDone!: () => void;
+    const handlerDone = new Promise<void>(r => { markHandlerDone = r; });
+
+    const slowPagedStore = Object.assign(Object.create(Object.getPrototypeOf(store)), store, {
+      listSessions: async (arg: { afterSessionKey?: string; limit: number }) => {
+        sessionListCalls += 1;
+        const pageNo = sessionListCalls;
+        if (pageNo === 1) {
+          markFirstPageEntered();
+          await firstPageGate;
+        }
+        return {
+          records: [],
+          ...(pageNo < 5 ? { nextSessionKey: `cursor-${pageNo}` } : {}),
+        };
+      },
+    });
+
+    const server = createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      await handleClusterObservabilityApi(req, res, url, {
+        coordinationMode: 'primary',
+        localReplicaId: 'pod-abort',
+        store: slowPagedStore,
+        localFallback: { localReplicaId: 'pod-abort', startedAt: 1_000, listLocalBots: () => [] },
+        isAuthorized: () => true,
+        timeoutMs: 5_000,
+        jsonRes: (r, status, body) => {
+          r.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+          r.end(JSON.stringify(body));
+        },
+      });
+      markHandlerDone();
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = server.address();
+    if (!addr || typeof addr === 'string') throw new Error('expected TCP port');
+
+    try {
+      // 1. Client aborts during page 1 -> handler stops immediately and never scans pages 2..5!
+      const ac = new AbortController();
+      const fetchPromise = fetch(`http://127.0.0.1:${addr.port}/api/cluster/overview`, {
+        signal: ac.signal,
+      }).catch(() => undefined);
+      await firstPageEntered;
+      expect(sessionListCalls).toBe(1);
+      ac.abort();
+      await fetchPromise;
+      await handlerDone;
+      releaseFirstPage();
+      await new Promise(r => setTimeout(r, 20));
+      expect(sessionListCalls).toBe(1);
+
+      // 2. End-to-end deadline bounds a hung store and returns 503 promptly.
+      let hungTimer: ReturnType<typeof setTimeout> | undefined;
+      const hungStore = Object.assign(Object.create(Object.getPrototypeOf(store)), store, {
+        listAuxiliaryStates: async () => new Promise<{ records: never[] }>(resolve => {
+          hungTimer = setTimeout(() => resolve({ records: [] }), 2_000);
+          hungTimer.unref?.();
+        }),
+        listSessions: async () => new Promise<{ records: never[] }>(resolve => {
+          const t = setTimeout(() => resolve({ records: [] }), 2_000);
+          t.unref?.();
+        }),
+      });
+      const rTimeout = makeRes();
+      const tReq = makeReq('GET', '/api/cluster/overview');
+      const started = Date.now();
+      await handleClusterObservabilityApi(tReq.req, rTimeout.res, tReq.url, {
+        coordinationMode: 'primary',
+        localReplicaId: 'pod-timeout',
+        store: hungStore,
+        localFallback: { localReplicaId: 'pod-timeout', startedAt: 1_000, listLocalBots: () => [] },
+        isAuthorized: () => true,
+        timeoutMs: 50,
+        jsonRes: rTimeout.jsonRes,
+      });
+      const elapsed = Date.now() - started;
+      if (hungTimer) clearTimeout(hungTimer);
+      expect(rTimeout.read().status).toBe(503);
+      expect(rTimeout.read().json).toMatchObject({ ok: false, error: 'cluster_observability_unavailable' });
+      expect(elapsed).toBeLessThan(800);
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      await store.close();
+    }
   });
 });

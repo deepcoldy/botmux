@@ -13,6 +13,7 @@ import {
 } from '../src/services/durable-schedule-coordinator.js';
 import {
   aggregateClusterResources,
+  classifyScheduleFireClaim,
   collectClusterOverview,
   createReplicaReadinessProbe,
   formatClusterMetricsPrometheus,
@@ -20,7 +21,9 @@ import {
   summarizeDurableSessions,
   type ClusterObservabilityOverview,
 } from '../src/services/durable-cluster-observability.js';
-import type { ScheduledTask } from '../src/types.js';
+import { durablePrimarySessionProjection } from '../src/services/durable-session-primary.js';
+import { durableSessionShadowProjection } from '../src/services/durable-session-shadow.js';
+import type { ScheduledTask, Session } from '../src/types.js';
 
 function makeScheduleTask(overrides: Partial<ScheduledTask> = {}): ScheduledTask {
   return {
@@ -39,10 +42,23 @@ function makeScheduleTask(overrides: Partial<ScheduledTask> = {}): ScheduledTask
   };
 }
 
-async function writeCanonicalSession(
+function makeSession(overrides: Partial<Session> & { sessionId: string; larkAppId: string }): Session {
+  return {
+    chatId: `oc_${overrides.sessionId}`,
+    rootMessageId: `om_root_${overrides.sessionId}`,
+    title: 'SECRET_SESSION_PROMPT',
+    status: 'active',
+    cliId: 'claude',
+    workingDir: '/tmp/secret-dir',
+    createdAt: '2026-12-03T00:00:00.000Z',
+    ...overrides,
+  } as Session;
+}
+
+async function writeRawSession(
   store: SqliteDurableCoordinationStore,
   sessionKey: string,
-  value: Record<string, unknown>,
+  value: unknown,
 ): Promise<void> {
   const lease = await store.acquireSessionLease({
     sessionKey,
@@ -56,6 +72,22 @@ async function writeCanonicalSession(
     value: value as never,
   });
   await store.releaseSessionLease(lease.lease);
+}
+
+async function writeCanonicalPrimarySession(
+  store: SqliteDurableCoordinationStore,
+  session: Session,
+): Promise<void> {
+  const larkAppId = session.larkAppId!;
+  const messageId = `om_msg_${session.sessionId}`;
+  const seeded = durablePrimarySessionProjection(session, {
+    eventId: `im.message.receive_v1:${larkAppId}:${messageId}`,
+    partitionKey: `lark-message-routing:${larkAppId}:${session.chatId}`,
+    larkAppId,
+    messageId,
+    data: {},
+  });
+  await writeRawSession(store, seeded.sessionKey, seeded.value);
 }
 
 describe('durable cluster observability and readiness probe', () => {
@@ -328,25 +360,25 @@ describe('durable cluster observability and readiness probe', () => {
     });
     await regB.setControlMode({ replicaId: 'pod-b', mode: 'draining', reason: 'upgrade' });
 
-    // Seed canonical sessions across 2 apps + 1 malformed record (carrying secret prompt text).
-    await writeCanonicalSession(store, 'session-1', {
-      version: 1,
-      type: 'botmux.session.primary',
-      session: { larkAppId: 'cli_app_a', status: 'active', prompt: 'SECRET_SESSION_PROMPT' },
-    });
-    await writeCanonicalSession(store, 'session-2', {
-      version: 1,
-      type: 'botmux.session.primary',
-      session: { larkAppId: 'cli_app_a', status: 'closed' },
-    });
-    await writeCanonicalSession(store, 'session-3', {
-      version: 1,
-      type: 'botmux.session.primary',
-      session: { larkAppId: 'cli_app_b', status: 'active' },
-    });
-    await writeCanonicalSession(store, 'session-corrupt', { broken: true });
+    // Seed canonical primary sessions across 2 apps + 1 malformed record (carrying secret prompt text).
+    await writeCanonicalPrimarySession(store, makeSession({
+      sessionId: 'session-1',
+      larkAppId: 'cli_app_a',
+      status: 'active',
+    }));
+    await writeCanonicalPrimarySession(store, makeSession({
+      sessionId: 'session-2',
+      larkAppId: 'cli_app_a',
+      status: 'closed',
+    }));
+    await writeCanonicalPrimarySession(store, makeSession({
+      sessionId: 'session-3',
+      larkAppId: 'cli_app_b',
+      status: 'active',
+    }));
+    await writeRawSession(store, 'session-corrupt', { broken: true });
 
-    // Seed schedule claims: 1 active settled on pod-a, 1 active on pod-b, 1 expired, 1 corrupt, plus gc-lease.
+    // Seed schedule claims: 1 settled retained on pod-a, 1 live fence on pod-b, 1 expired, 1 corrupt, plus gc-lease.
     const schedA = createDurableScheduleCoordinator({
       store,
       replicaId: 'pod-a',
@@ -362,7 +394,7 @@ describe('durable cluster observability and readiness probe', () => {
       retentionMs: 20_000,
     });
 
-    // Expired claim at t=10_000 (expires at 30_000 < 50_000).
+    // Expired non-lifecycle claim at t=10_000 (expires at 30_000 < 50_000 -> gc_eligible).
     now = 10_000;
     await schedA.claimOccurrence({
       task: makeScheduleTask({ id: 'task-expired', larkAppId: 'cli_app_a', nextRunAt: '2026-12-03T00:05:00.000Z' }),
@@ -371,9 +403,14 @@ describe('durable cluster observability and readiness probe', () => {
       runId: 'run-exp',
     });
 
-    // Active claims at t=50_000.
+    // Settled repeat claim at t=50_000 (settled_retained -> NOT counted in liveFenceClaims or recentClaims).
     now = 50_000;
-    const taskA = makeScheduleTask({ id: 'task-live-a', larkAppId: 'cli_app_a', nextRunAt: '2026-12-03T00:10:00.000Z' });
+    const taskA = makeScheduleTask({
+      id: 'task-settled-a',
+      larkAppId: 'cli_app_a',
+      nextRunAt: '2026-12-03T00:10:00.000Z',
+      repeat: { times: 3, completed: 0 },
+    });
     const claimA = await schedA.claimOccurrence({
       task: taskA,
       larkAppId: 'cli_app_a',
@@ -390,6 +427,7 @@ describe('durable cluster observability and readiness probe', () => {
       settlement: { outcome: 'ok', settledAt: now, repeat: { completed: 1, exhausted: false } },
     });
     expect(settleRes).toMatchObject({ kind: 'settled' });
+    // Live fence claim on pod-b at t=51_000.
     now = 51_000;
     await schedB.claimOccurrence({
       task: makeScheduleTask({ id: 'task-live-b', larkAppId: 'cli_app_b', nextRunAt: '2026-12-03T00:15:00.000Z' }),
@@ -418,6 +456,7 @@ describe('durable cluster observability and readiness probe', () => {
     });
 
     expect(overview.degradedSections).toEqual([]);
+    expect(overview.scope).toEqual({ kind: 'cluster' });
     expect(overview.replicas.summary).toMatchObject({
       total: 2,
       online: 2,
@@ -451,27 +490,25 @@ describe('durable cluster observability and readiness probe', () => {
     });
     expect(overview.schedules).toMatchObject({
       supported: true,
-      activeClaims: 2,
-      expiredClaims: 1,
+      liveFenceClaims: 1,
+      settledRetainedClaims: 1,
+      reclaimableClaims: 0,
+      gcEligibleClaims: 1,
       quarantined: 1, // corrupt record counted; gc-lease NOT counted!
       byReplica: [
-        { replicaId: 'pod-a', activeClaims: 1, lastClaimedAt: 50_000 },
-        { replicaId: 'pod-b', activeClaims: 1, lastClaimedAt: 51_000 },
+        { replicaId: 'pod-b', liveFenceClaims: 1, lastClaimedAt: 51_000 },
       ],
       byApp: [
-        { larkAppId: 'cli_app_a', activeClaims: 1 },
-        { larkAppId: 'cli_app_b', activeClaims: 1 },
+        { larkAppId: 'cli_app_b', liveFenceClaims: 1 },
       ],
       truncated: false,
     });
+    expect(overview.schedules.recentClaims).toHaveLength(1);
     expect(overview.schedules.recentClaims[0]).toMatchObject({
       taskId: 'task-live-b',
       ownerReplicaId: 'pod-b',
-    });
-    expect(overview.schedules.recentClaims[1]).toMatchObject({
-      taskId: 'task-live-a',
-      ownerReplicaId: 'pod-a',
-      settlementOutcome: 'ok',
+      state: 'live_fence',
+      gcEligible: false,
     });
 
     // Privacy invariant: raw prompt/chat secrets must never appear in overview JSON or Prometheus output.
@@ -488,24 +525,35 @@ describe('durable cluster observability and readiness probe', () => {
     expect(prom).toContain('botmux_replica_up{replica_id="pod-a"} 1');
     expect(prom).toContain('botmux_replica_draining{replica_id="pod-b"} 1');
     expect(prom).toContain('botmux_cluster_durable_sessions{status="active"} 2');
-    expect(prom).toContain('botmux_cluster_schedule_claims{state="active"} 2');
-    expect(prom).toContain('botmux_cluster_schedule_claims_by_replica{replica_id="pod-a"} 1');
+    expect(prom).toContain('botmux_cluster_schedule_claims{state="live_fence"} 1');
+    expect(prom).toContain('botmux_cluster_schedule_claims{state="settled_retained"} 1');
+    expect(prom).toContain('botmux_cluster_schedule_claims{state="gc_eligible"} 1');
+    expect(prom).toContain('botmux_cluster_schedule_claims_by_replica{replica_id="pod-b"} 1');
+    expect(prom).toContain('botmux_cluster_section_degraded{section="replicas"} 0');
+    expect(prom).toContain('botmux_cluster_section_truncated{section="sessions"} 0');
     expect(prom.endsWith('\n')).toBe(true);
 
-    // Scoped schedule-claims query narrows by larkAppId and taskId, and respects includeExpired.
-    const appAClaims = await listClusterScheduleClaims(store, {
+    // Scoped schedule-claims query: default returns only live_fence; includeSettled/includeExpired expand it.
+    const appALiveOnly = await listClusterScheduleClaims(store, { now, larkAppId: 'cli_app_a' });
+    expect(appALiveOnly.claims).toEqual([]);
+
+    const appAWithSettled = await listClusterScheduleClaims(store, {
       now,
       larkAppId: 'cli_app_a',
-      includeExpired: false,
+      includeSettled: true,
     });
-    expect(appAClaims.claims.map(c => c.taskId)).toEqual(['task-live-a']);
+    expect(appAWithSettled.claims).toMatchObject([{
+      taskId: 'task-settled-a',
+      state: 'settled_retained',
+      settlementOutcome: 'ok',
+    }]);
 
     const appAAll = await listClusterScheduleClaims(store, {
       now,
       larkAppId: 'cli_app_a',
-      includeExpired: true,
+      state: 'all',
     });
-    expect(appAAll.claims.map(c => c.taskId)).toEqual(['task-live-a', 'task-expired']);
+    expect(appAAll.claims.map(c => c.taskId)).toEqual(['task-settled-a', 'task-expired']);
 
     // Client-side re-filtering works even if a provider ignores listSessions hints.
     const hintIgnoringStore = {
@@ -515,10 +563,26 @@ describe('durable cluster observability and readiness probe', () => {
     const filteredSessions = await summarizeDurableSessions(hintIgnoringStore, { larkAppId: 'cli_app_b' });
     expect(filteredSessions).toMatchObject({ total: 1, active: 1, closed: 0 });
 
-    // Pagination cap sets truncated: true without throwing.
-    const capped = await summarizeDurableSessions(store, { pageLimit: 1, maxPages: 1 });
-    expect(capped.truncated).toBe(true);
-    expect(capped.total).toBe(1);
+    // Pagination cap sets truncated: true, records degradedSections, and omits incomplete Prometheus totals.
+    const cappedOverview = await collectClusterOverview({
+      coordinationMode: 'primary',
+      localReplicaId: 'pod-a',
+      store,
+      localFallback: { localReplicaId: 'pod-a', startedAt: 10_000, listLocalBots: () => [] },
+      sessionPageLimit: 1,
+      sessionMaxPages: 1,
+      now: () => now,
+    });
+    expect(cappedOverview.sessions.truncated).toBe(true);
+    expect(cappedOverview.degradedSections).toContainEqual({
+      section: 'sessions',
+      error: 'pagination_truncated',
+      reason: 'truncated',
+    });
+    const cappedProm = formatClusterMetricsPrometheus(cappedOverview);
+    expect(cappedProm).toContain('botmux_cluster_section_truncated{section="sessions"} 1');
+    expect(cappedProm).toContain('botmux_cluster_section_degraded{section="sessions"} 1');
+    expect(cappedProm).not.toContain('botmux_cluster_durable_sessions{');
 
     // Partial degradation: failing listSessions does not break replicas or schedules.
     const partialStore = Object.assign(Object.create(Object.getPrototypeOf(store)), store, {
@@ -531,9 +595,300 @@ describe('durable cluster observability and readiness probe', () => {
       localFallback: { localReplicaId: 'pod-a', startedAt: 10_000, listLocalBots: () => [] },
       now: () => now,
     });
-    expect(partialOverview.degradedSections).toEqual([{ section: 'sessions', error: 'sessions_timeout' }]);
+    expect(partialOverview.degradedSections).toEqual([{ section: 'sessions', error: 'sessions_timeout', reason: 'failed' }]);
     expect(partialOverview.replicas.summary.online).toBe(2);
-    expect(partialOverview.schedules.activeClaims).toBe(2);
+    expect(partialOverview.schedules.liveFenceClaims).toBe(1);
+
+    await store.close();
+  });
+
+  it('aligns schedule claim states with coordinator live-fence, settled-retention, released-open, and unadmitted-timeout semantics', async () => {
+    let now = 100_000;
+    const store = new SqliteDurableCoordinationStore(':memory:', { now: () => now });
+    const coordA = createDurableScheduleCoordinator({
+      store,
+      replicaId: 'pod-a',
+      ownerId: 'sched-a',
+      now: () => now,
+      retentionMs: 5_000,
+    });
+    const coordB = createDurableScheduleCoordinator({
+      store,
+      replicaId: 'pod-b',
+      ownerId: 'sched-b',
+      now: () => now,
+      retentionMs: 5_000,
+    });
+
+    // 1. Repeat occurrence claimed at 100_000 and settled at 104_000 -> expiresAt extended to 109_000,
+    //    must be classified as settled_retained (NOT live_fence, NOT in recentClaims).
+    const repeatTask = makeScheduleTask({
+      id: 'task-repeat-settled',
+      larkAppId: 'cli_sem',
+      repeat: { times: 5, completed: 0 },
+    });
+    const c1 = await coordA.claimOccurrence({
+      task: repeatTask,
+      larkAppId: 'cli_sem',
+      deadlineDue: false,
+      runId: 'run-r1',
+    });
+    expect(c1.kind).toBe('claimed');
+    now = 104_000;
+    const s1 = await coordA.settleOccurrence({
+      task: repeatTask,
+      larkAppId: 'cli_sem',
+      runId: 'run-r1',
+      ...(c1.kind === 'claimed' ? { occurrenceKey: c1.record.occurrenceKey } : {}),
+      settlement: { outcome: 'ok', settledAt: now, repeat: { completed: 1, exhausted: false } },
+    });
+    expect(s1.kind).toBe('settled');
+
+    // 2. Admitted lifecycle occurrence that passes retention (expiresAt <= now) without settling:
+    //    still a live coordination fence (coordinator returns already_claimed), so state must be live_fence!
+    now = 100_000;
+    const liveTask = makeScheduleTask({
+      id: 'task-repeat-admitted-live',
+      larkAppId: 'cli_sem',
+      repeat: { times: 5, completed: 0 },
+    });
+    const c2 = await coordA.claimOccurrence({
+      task: liveTask,
+      larkAppId: 'cli_sem',
+      deadlineDue: false,
+      runId: 'run-r2',
+    });
+    expect(c2.kind).toBe('claimed');
+    if (c2.kind !== 'claimed') throw new Error('expected claim');
+    const a2 = await coordA.admitOccurrence({
+      task: liveTask,
+      larkAppId: 'cli_sem',
+      occurrenceKey: c2.record.occurrenceKey,
+      runId: 'run-r2',
+    });
+    expect(a2.kind).toBe('admitted');
+
+    // 3. Released-open untilDone closing run (no finalRetryAt) -> reclaimable within retention.
+    const releasedTask = makeScheduleTask({
+      id: 'task-ud-released',
+      larkAppId: 'cli_sem',
+      untilDone: { status: 'open', attempts: 1, deadline: '2026-12-03T00:05:00.000Z' },
+    });
+    now = 108_000;
+    const c3 = await coordA.claimOccurrence({
+      task: releasedTask,
+      larkAppId: 'cli_sem',
+      deadlineDue: true,
+      runId: 'run-ud1',
+    });
+    expect(c3.kind).toBe('claimed');
+    if (c3.kind !== 'claimed') throw new Error('expected claim');
+    const s3 = await coordA.settleOccurrence({
+      task: releasedTask,
+      larkAppId: 'cli_sem',
+      runId: 'run-ud1',
+      occurrenceKey: c3.record.occurrenceKey,
+      settlement: { outcome: 'skipped', settledAt: now, untilDone: releasedTask.untilDone! },
+    });
+    expect(s3.kind).toBe('settled');
+
+    // Evaluate at t=108_500:
+    // - task-repeat-settled: expiresAt=109_000 -> settled_retained
+    // - task-repeat-admitted-live: expiresAt=105_000 < 108_500, admitted & unsettled -> STILL live_fence!
+    // - task-ud-released: expiresAt=113_000, released-open -> reclaimable
+    now = 108_500;
+    // Verify coordinator itself still blocks peer claim on task-repeat-admitted-live:
+    const peerRetry = await coordB.claimOccurrence({
+      task: liveTask,
+      larkAppId: 'cli_sem',
+      deadlineDue: false,
+      runId: 'run-r2-peer',
+    });
+    expect(peerRetry.kind).toBe('already_claimed');
+
+    const defaultList = await listClusterScheduleClaims(store, { now, larkAppId: 'cli_sem' });
+    expect(defaultList.totalMatched).toBe(1);
+    expect(defaultList.claims[0]).toMatchObject({
+      taskId: 'task-repeat-admitted-live',
+      state: 'live_fence',
+      gcEligible: false,
+    });
+
+    const overview = await collectClusterOverview({
+      coordinationMode: 'primary',
+      localReplicaId: 'pod-a',
+      store,
+      localFallback: { localReplicaId: 'pod-a', startedAt: 1_000, listLocalBots: () => [] },
+      larkAppId: 'cli_sem',
+      now: () => now,
+    });
+    expect(overview.schedules).toMatchObject({
+      liveFenceClaims: 1,
+      settledRetainedClaims: 1,
+      reclaimableClaims: 1,
+      gcEligibleClaims: 0,
+    });
+    expect(overview.schedules.recentClaims.map(c => c.taskId)).toEqual(['task-repeat-admitted-live']);
+
+    // Direct classifier check for timed-out unadmitted lifecycle claim -> reclaimable (not gcEligible).
+    expect(classifyScheduleFireClaim({
+      version: 1,
+      type: 'botmux.schedule-fire',
+      larkAppId: 'cli_sem',
+      taskId: 'task-unadmitted',
+      occurrenceKey: 'interval:5:1',
+      ownerReplicaId: 'pod-a',
+      runId: 'run-u',
+      claimedAt: 1_000,
+      expiresAt: 100_000,
+      lifecycle: 'repeat',
+    }, 70_000)).toEqual({ state: 'reclaimable', gcEligible: false });
+
+    await store.close();
+  });
+
+  it('skips valid shadow session rows and quarantines forged or key-mismatched primary envelopes', async () => {
+    const store = new SqliteDurableCoordinationStore(':memory:', { now: () => 10_000 });
+    const shadow = durableSessionShadowProjection(makeSession({
+      sessionId: 'shadow-only',
+      larkAppId: 'cli_app_a',
+      status: 'active',
+    }));
+    await writeRawSession(store, shadow.sessionKey, shadow.value);
+
+    // Forged primary with version=999 and missing admission must be quarantined (not counted!).
+    await writeRawSession(store, 'fake-primary-key', {
+      version: 999,
+      type: 'botmux.session.primary',
+      session: { sessionId: 'forged-1', larkAppId: 'cli_app_a', status: 'active' },
+    });
+
+    // Valid primary payload stored under a mismatched sessionKey must also be quarantined.
+    const validProj = durablePrimarySessionProjection(makeSession({
+      sessionId: 'mismatch-1',
+      larkAppId: 'cli_app_a',
+      status: 'active',
+    }), {
+      eventId: 'im.message.receive_v1:cli_app_a:om_m1',
+      partitionKey: 'lark-message-routing:cli_app_a:oc_mismatch-1',
+      larkAppId: 'cli_app_a',
+      messageId: 'om_m1',
+      data: {},
+    });
+    await writeRawSession(store, 'wrong-routing-key', validProj.value);
+
+    const summary = await summarizeDurableSessions(store);
+    expect(summary).toEqual({
+      supported: true,
+      total: 0,
+      active: 0,
+      closed: 0,
+      quarantined: 2, // forged primary + key-mismatched primary; shadow skipped cleanly!
+      byApp: [],
+      truncated: false,
+    });
+    await store.close();
+  });
+
+  it('omits replica gauges instead of synthesizing zeros when replicas section fails, and scopes larkAppId consistently', async () => {
+    const now = 50_000;
+    const store = new SqliteDurableCoordinationStore(':memory:', { now: () => now });
+    const reg = createDurableReplicaPoolRegistry({ store, ownerId: 'pod-shared', now: () => now, ttlMs: 30_000 });
+    await reg.publishBotNode({
+      replicaId: 'pod-shared',
+      larkAppId: 'cli_app_a',
+      status: 'serving',
+      claimPausedReason: 'none',
+      activeSessions: 2,
+      activeTurns: 1,
+      maxSessions: 10,
+      startedAt: 1_000,
+      appliedControlGeneration: 0,
+    });
+    await reg.publishBotNode({
+      replicaId: 'pod-shared',
+      larkAppId: 'cli_app_b',
+      status: 'serving',
+      claimPausedReason: 'none',
+      activeSessions: 7,
+      activeTurns: 3,
+      maxSessions: 20,
+      startedAt: 1_000,
+      appliedControlGeneration: 0,
+    });
+    for (let i = 0; i < 2; i += 1) {
+      await writeCanonicalPrimarySession(store, makeSession({ sessionId: `a-${i}`, larkAppId: 'cli_app_a', status: 'active' }));
+    }
+    for (let i = 0; i < 7; i += 1) {
+      await writeCanonicalPrimarySession(store, makeSession({ sessionId: `b-${i}`, larkAppId: 'cli_app_b', status: 'active' }));
+    }
+
+    // 1. App-scoped primary overview: replicas.summary, bots, and sessions all match cli_app_a (2, NOT 9!).
+    const appAOverview = await collectClusterOverview({
+      coordinationMode: 'primary',
+      localReplicaId: 'pod-shared',
+      store,
+      localFallback: { localReplicaId: 'pod-shared', startedAt: 1_000, listLocalBots: () => [] },
+      larkAppId: 'cli_app_a',
+      now: () => now,
+    });
+    expect(appAOverview.scope).toEqual({ kind: 'app', larkAppId: 'cli_app_a' });
+    expect(appAOverview.sessions.total).toBe(2);
+    expect(appAOverview.replicas.summary).toMatchObject({
+      total: 1,
+      online: 1,
+      totalActiveSessions: 2,
+      totalActiveTurns: 1,
+      totalMaxSessions: 10,
+    });
+    expect(appAOverview.replicas.replicas[0]?.bots.map(b => b.larkAppId)).toEqual(['cli_app_a']);
+
+    // 2. App-scoped local disabled fallback matches the same consistency.
+    const localAppA = await collectClusterOverview({
+      coordinationMode: 'disabled',
+      localReplicaId: 'pod-local',
+      localFallback: {
+        localReplicaId: 'pod-local',
+        startedAt: 1_000,
+        listLocalBots: () => [
+          { larkAppId: 'cli_app_a', activeSessions: 2, activeTurns: 1 },
+          { larkAppId: 'cli_app_b', activeSessions: 7, activeTurns: 3 },
+        ],
+        listLocalSessions: () => [
+          { larkAppId: 'cli_app_a', status: 'working' },
+          { larkAppId: 'cli_app_a', status: 'idle' },
+          { larkAppId: 'cli_app_b', status: 'working' },
+        ],
+      },
+      larkAppId: 'cli_app_a',
+      now: () => now,
+    });
+    expect(localAppA.replicas.summary.totalActiveSessions).toBe(2);
+    expect(localAppA.replicas.replicas[0]?.bots.map(b => b.larkAppId)).toEqual(['cli_app_a']);
+    expect(localAppA.sessions.total).toBe(2);
+
+    // 3. Replicas/schedules auxiliary listing failure while sessions succeed:
+    //    Prometheus must NOT synthesize botmux_cluster_replicas 0 or botmux_cluster_active_sessions 0!
+    const auxBrokenStore = Object.assign(Object.create(Object.getPrototypeOf(store)), store, {
+      listAuxiliaryStates: async () => { throw new Error('aux_listing_down'); },
+    });
+    const degradedOverview = await collectClusterOverview({
+      coordinationMode: 'primary',
+      localReplicaId: 'pod-shared',
+      store: auxBrokenStore,
+      localFallback: { localReplicaId: 'pod-shared', startedAt: 1_000, listLocalBots: () => [] },
+      now: () => now,
+    });
+    expect(degradedOverview.degradedSections.map(d => d.section).sort()).toEqual(['replicas', 'schedules']);
+    const degradedProm = formatClusterMetricsPrometheus(degradedOverview);
+    expect(degradedProm).toContain('botmux_cluster_section_degraded{section="replicas"} 1');
+    expect(degradedProm).toContain('botmux_cluster_section_degraded{section="schedules"} 1');
+    expect(degradedProm).toContain('botmux_cluster_section_degraded{section="sessions"} 0');
+    expect(degradedProm).toContain('botmux_cluster_durable_sessions{status="active"} 9');
+    expect(degradedProm).not.toContain('botmux_cluster_replicas{');
+    expect(degradedProm).not.toContain('botmux_cluster_active_sessions');
+    expect(degradedProm).not.toContain('botmux_replica_up');
+    expect(degradedProm).not.toContain('botmux_cluster_schedule_claims{');
 
     await store.close();
   });
@@ -613,12 +968,14 @@ describe('durable cluster observability and readiness probe', () => {
       sessions: { supported: false, total: 0, active: 0, closed: 0, quarantined: 0, byApp: [], truncated: false },
       schedules: {
         supported: true,
-        activeClaims: 250,
-        expiredClaims: 0,
+        liveFenceClaims: 250,
+        settledRetainedClaims: 0,
+        reclaimableClaims: 0,
+        gcEligibleClaims: 0,
         quarantined: 0,
         byReplica: Array.from({ length: 250 }, (_, i) => ({
           replicaId: `pod-cap-${i}`,
-          activeClaims: 1,
+          liveFenceClaims: 1,
           lastClaimedAt: 1,
         })),
         byApp: [],

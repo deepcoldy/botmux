@@ -1,6 +1,7 @@
 import type {
   DurableAuxiliaryStateRecord,
   DurableCoordinationStore,
+  DurableSessionRecord,
 } from './durable-coordination.js';
 import {
   aggregateReplicaCluster,
@@ -8,14 +9,16 @@ import {
   durableReplicaControlKey,
   normalizeReplicaId,
   parseDurableReplicaControlState,
+  selectTargetReplica,
   type AggregatedReplicaSnapshot,
   type DurableReplicaClusterSnapshot,
   type DurableReplicaNodeState,
 } from './durable-replica-pool.js';
-import { listDurableSessionPages } from './durable-session-list.js';
+import { parseDurablePrimarySessionRecord } from './durable-session-primary.js';
 import {
   DURABLE_SCHEDULE_FIRE_GC_LEASE_KEY,
   DURABLE_SCHEDULE_FIRE_PREFIX,
+  DURABLE_SCHEDULE_UNADMITTED_TIMEOUT_DEFAULT_MS,
   durableScheduleFireKey,
   parseDurableScheduleFireRecord,
   type DurableScheduleFireRecord,
@@ -24,6 +27,7 @@ import {
 export const CLUSTER_READINESS_CACHE_TTL_DEFAULT_MS = 2_000;
 export const CLUSTER_READINESS_ERROR_CACHE_TTL_MAX_MS = 1_000;
 export const CLUSTER_READINESS_PROBE_TIMEOUT_DEFAULT_MS = 1_500;
+export const CLUSTER_OBSERVABILITY_TIMEOUT_DEFAULT_MS = 10_000;
 export const CLUSTER_SESSIONS_PAGE_LIMIT_DEFAULT = 250;
 export const CLUSTER_SESSIONS_MAX_PAGES_DEFAULT = 64;
 export const CLUSTER_SCHEDULES_PAGE_LIMIT_DEFAULT = 250;
@@ -75,6 +79,23 @@ export interface ClusterDurableSessionsSummary {
   truncated: boolean;
 }
 
+/**
+ * Lifecycle-aware state of a schedule fire record aligned with coordinator
+ * admission/claim/GC semantics:
+ * - `live_fence`: active deduplication fence blocking peer claims (unsettled
+ *   lifecycle records remain `live_fence` even past `expiresAt`, matching GC).
+ * - `reclaimable`: released-open until-done closing run or timed-out unadmitted
+ *   lifecycle claim that a healthy peer may immediately overwrite via CAS.
+ * - `settled_retained`: settled occurrence kept within retention window for
+ *   observation/audit (not an active in-flight fence).
+ * - `gc_eligible`: past retention window and eligible for GC removal.
+ */
+export type ClusterScheduleClaimState =
+  | 'live_fence'
+  | 'reclaimable'
+  | 'settled_retained'
+  | 'gc_eligible';
+
 export interface ClusterScheduleClaimView {
   larkAppId: string;
   taskId: string;
@@ -83,7 +104,8 @@ export interface ClusterScheduleClaimView {
   runId: string;
   claimedAt: number;
   expiresAt: number;
-  expired: boolean;
+  state: ClusterScheduleClaimState;
+  gcEligible: boolean;
   plannedNextRunAt?: string;
   admittedAt?: number;
   settlementOutcome?: 'ok' | 'error' | 'skipped';
@@ -92,19 +114,21 @@ export interface ClusterScheduleClaimView {
 
 export interface ClusterScheduleReplicaSummary {
   replicaId: string;
-  activeClaims: number;
+  liveFenceClaims: number;
   lastClaimedAt: number;
 }
 
 export interface ClusterScheduleAppSummary {
   larkAppId: string;
-  activeClaims: number;
+  liveFenceClaims: number;
 }
 
 export interface ClusterScheduleClaimsSummary {
   supported: boolean;
-  activeClaims: number;
-  expiredClaims: number;
+  liveFenceClaims: number;
+  settledRetainedClaims: number;
+  reclaimableClaims: number;
+  gcEligibleClaims: number;
   quarantined: number;
   byReplica: ClusterScheduleReplicaSummary[];
   byApp: ClusterScheduleAppSummary[];
@@ -115,12 +139,18 @@ export interface ClusterScheduleClaimsSummary {
 export interface ClusterDegradedSection {
   section: 'replicas' | 'sessions' | 'schedules';
   error: string;
+  reason?: 'failed' | 'truncated';
 }
+
+export type ClusterObservabilityScope =
+  | { kind: 'cluster' }
+  | { kind: 'app'; larkAppId: string };
 
 export interface ClusterObservabilityOverview {
   observedAt: number;
   coordinationMode: ClusterCoordinationMode;
   localReplicaId: string;
+  scope: ClusterObservabilityScope;
   replicas: DurableReplicaClusterSnapshot;
   resources: ClusterAggregateResources;
   sessions: ClusterDurableSessionsSummary;
@@ -198,10 +228,146 @@ function raceWithTimeout<T>(
   });
 }
 
+function createAbortError(code: 'observability_aborted' | 'observability_timeout'): Error {
+  return new Error(code);
+}
+
+function createBoundedAbortScope(options?: {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}): {
+  signal: AbortSignal;
+  timedOut: () => boolean;
+  dispose: () => void;
+} {
+  const controller = new AbortController();
+  let didTimeout = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const onExternalAbort = () => {
+    if (!controller.signal.aborted) controller.abort(createAbortError('observability_aborted'));
+  };
+
+  if (options?.signal) {
+    if (options.signal.aborted) {
+      controller.abort(createAbortError('observability_aborted'));
+    } else {
+      options.signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  const timeoutMs = options?.timeoutMs;
+  if (timeoutMs !== undefined && !controller.signal.aborted) {
+    if (timeoutMs <= 0) {
+      didTimeout = true;
+      controller.abort(createAbortError('observability_timeout'));
+    } else {
+      timer = setTimeout(() => {
+        didTimeout = true;
+        if (!controller.signal.aborted) controller.abort(createAbortError('observability_timeout'));
+      }, timeoutMs);
+      timer.unref?.();
+    }
+  }
+
+  return {
+    signal: controller.signal,
+    timedOut: () => didTimeout,
+    dispose: () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      if (options?.signal) {
+        options.signal.removeEventListener('abort', onExternalAbort);
+      }
+    },
+  };
+}
+
+function abortReasonError(signal: AbortSignal): Error {
+  if (signal.reason instanceof Error) return signal.reason;
+  return createAbortError('observability_aborted');
+}
+
+function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    promise.catch(() => undefined);
+    return Promise.reject(abortReasonError(signal));
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      promise.catch(() => undefined);
+      reject(abortReasonError(signal));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      value => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      error => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 function sanitizeSectionError(error: unknown, fallback: string): string {
   const raw = error instanceof Error ? error.message : String(error ?? '');
   if (/^[a-z0-9_:-]{1,96}$/i.test(raw)) return raw;
   return fallback;
+}
+
+/**
+ * Classify a parsed schedule fire record consistently with both coordinator
+ * claim/reclaim rules and GC retention rules.
+ */
+export function classifyScheduleFireClaim(
+  record: DurableScheduleFireRecord,
+  now: number,
+  unadmittedTimeoutMs: number = DURABLE_SCHEDULE_UNADMITTED_TIMEOUT_DEFAULT_MS,
+): { state: ClusterScheduleClaimState; gcEligible: boolean } {
+  const pastRetention = record.expiresAt <= now;
+
+  // Unsettled lifecycle record: GC explicitly preserves it as a live coordination
+  // fence even past `expiresAt` (only settlement makes it GC-eligible). However,
+  // an unadmitted lifecycle claim past `unadmittedTimeoutMs` is reclaimable by a peer.
+  if (record.lifecycle && !record.settlement) {
+    if (!record.admittedAt && now - record.claimedAt >= unadmittedTimeoutMs) {
+      return { state: 'reclaimable', gcEligible: false };
+    }
+    return { state: 'live_fence', gcEligible: false };
+  }
+
+  // Settled record: check released-open until-done closing run (no finalRetryAt)
+  // which peers may immediately reclaim, vs normal settled retention history.
+  if (record.settlement) {
+    if (pastRetention) {
+      return { state: 'gc_eligible', gcEligible: true };
+    }
+    const releasedOpenUntilDone = record.settlement.untilDone?.status === 'open'
+      && !record.settlement.untilDone.finalRetryAt;
+    return {
+      state: releasedOpenUntilDone ? 'reclaimable' : 'settled_retained',
+      gcEligible: false,
+    };
+  }
+
+  // Ordinary non-lifecycle claim (cron/interval/once): active dedup fence until retention expiry.
+  if (pastRetention) {
+    return { state: 'gc_eligible', gcEligible: true };
+  }
+  return { state: 'live_fence', gcEligible: false };
 }
 
 /**
@@ -357,6 +523,112 @@ export function aggregateClusterResources(
   };
 }
 
+/**
+ * Narrow a cluster replica snapshot to a single `larkAppId` so that replica rows,
+ * capacity/workload totals, and `recommendedTarget` all share the exact same app scope
+ * as the app-filtered sessions and schedules sections.
+ */
+export function scopeReplicaClusterToApp(
+  snapshot: DurableReplicaClusterSnapshot,
+  larkAppId: string,
+): DurableReplicaClusterSnapshot {
+  const scopedReplicas: AggregatedReplicaSnapshot[] = [];
+
+  for (const replica of snapshot.replicas) {
+    const bot = replica.bots.find(b => b.larkAppId === larkAppId);
+    if (!bot) continue;
+    const online = bot.liveness === 'online';
+    const liveness: 'online' | 'offline' = online ? 'online' : 'offline';
+    const activeSessions = online ? bot.activeSessions : 0;
+    const activeTurns = online ? bot.activeTurns : 0;
+    const maxSessions = online ? bot.maxSessions : undefined;
+    const utilizationRatio = maxSessions !== undefined && maxSessions > 0
+      ? Number((activeSessions / maxSessions).toFixed(4))
+      : undefined;
+    const effectiveStatus = !online
+      ? 'offline'
+      : (replica.desiredMode === 'draining' || bot.status === 'draining')
+        ? 'draining'
+        : 'serving';
+    const drainConfirmed = replica.desiredMode === 'draining' && (
+      !online || (bot.status === 'draining' && bot.appliedControlGeneration >= replica.controlGeneration)
+    );
+    const drained = replica.desiredMode === 'draining' && drainConfirmed && activeTurns === 0 && activeSessions === 0;
+    const claimPausedReasons = online && bot.claimPausedReason !== 'none' ? [bot.claimPausedReason] : [];
+
+    scopedReplicas.push({
+      replicaId: replica.replicaId,
+      liveness,
+      effectiveStatus,
+      desiredMode: replica.desiredMode,
+      controlGeneration: replica.controlGeneration,
+      drainConfirmed,
+      drained,
+      claimPausedReasons,
+      activeSessions,
+      activeTurns,
+      ...(maxSessions !== undefined ? { maxSessions } : {}),
+      ...(utilizationRatio !== undefined ? { utilizationRatio } : {}),
+      ...(replica.cpuPercent !== undefined ? { cpuPercent: replica.cpuPercent } : {}),
+      ...(replica.memoryUsedBytes !== undefined ? { memoryUsedBytes: replica.memoryUsedBytes } : {}),
+      ...(replica.memoryLimitBytes !== undefined ? { memoryLimitBytes: replica.memoryLimitBytes } : {}),
+      ...(replica.versionTag !== undefined ? { versionTag: replica.versionTag } : {}),
+      ...(replica.startedAt !== undefined ? { startedAt: replica.startedAt } : {}),
+      lastHeartbeatAt: bot.heartbeatAt,
+      expiresAt: bot.expiresAt,
+      bots: [bot],
+      ...(replica.control ? { control: replica.control } : {}),
+    });
+  }
+
+  let online = 0;
+  let serving = 0;
+  let draining = 0;
+  let drainedCount = 0;
+  let offline = 0;
+  let totalActiveSessions = 0;
+  let totalActiveTurns = 0;
+  let boundedCapacityKnown = scopedReplicas.some(r => r.liveness === 'online');
+  let totalMaxSessions = 0;
+
+  for (const r of scopedReplicas) {
+    if (r.liveness === 'online') {
+      online += 1;
+      totalActiveSessions += r.activeSessions;
+      totalActiveTurns += r.activeTurns;
+      if (r.maxSessions === undefined) {
+        boundedCapacityKnown = false;
+      } else {
+        totalMaxSessions += r.maxSessions;
+      }
+    } else {
+      offline += 1;
+    }
+    if (r.effectiveStatus === 'serving') serving += 1;
+    else if (r.effectiveStatus === 'draining') draining += 1;
+    if (r.drained) drainedCount += 1;
+  }
+
+  const target = selectTargetReplica(scopedReplicas, { larkAppId });
+  return {
+    observedAt: snapshot.observedAt,
+    replicas: scopedReplicas,
+    summary: {
+      total: scopedReplicas.length,
+      online,
+      serving,
+      draining,
+      drained: drainedCount,
+      offline,
+      totalActiveSessions,
+      totalActiveTurns,
+      ...(boundedCapacityKnown && totalMaxSessions > 0 ? { totalMaxSessions } : {}),
+    },
+    ...(target ? { recommendedTarget: target.replicaId } : {}),
+    quarantinedCount: snapshot.quarantinedCount,
+  };
+}
+
 function buildLocalReplicaSnapshot(
   localFallback: ClusterLocalFallbackInput,
   now: number,
@@ -397,12 +669,13 @@ function buildLocalReplicaSnapshot(
     expiresAt: now + 60_000,
     appliedControlGeneration: 0,
   });
-  return aggregateReplicaCluster({
+  const base = aggregateReplicaCluster({
     nodes,
     controls: [],
     now,
     ...(botAppIdFilter ? { botAppIdFilter } : {}),
   });
+  return botAppIdFilter ? scopeReplicaClusterToApp(base, botAppIdFilter) : base;
 }
 
 function summarizeLocalSessions(
@@ -449,6 +722,7 @@ export async function summarizeDurableSessions(
     larkAppId?: string;
     pageLimit?: number;
     maxPages?: number;
+    signal?: AbortSignal;
   },
 ): Promise<ClusterDurableSessionsSummary> {
   if (!store.listSessions) {
@@ -463,39 +737,57 @@ export async function summarizeDurableSessions(
     throw new Error('maxPages must be a positive safe integer');
   }
   const appFilter = options?.larkAppId ? validateObservabilitySegment(options.larkAppId, 'larkAppId') : undefined;
+  const signal = options?.signal;
 
   let total = 0;
   let active = 0;
   let closed = 0;
   let quarantined = 0;
-  let pagesRead = 0;
   let truncated = false;
   const byApp = new Map<string, ClusterAppSessionCount>();
+  let afterSessionKey: string | undefined;
 
-  for await (const page of listDurableSessionPages(store, {
-    limit: pageLimit,
-    omitHistory: true,
-    ...(appFilter ? { larkAppId: appFilter } : {}),
-  })) {
-    pagesRead += 1;
-    if (pagesRead > maxPages) {
-      truncated = true;
-      break;
+  for (let page = 0; page < maxPages; page += 1) {
+    if (signal?.aborted) throw abortReasonError(signal);
+    const listed = await raceWithSignal(
+      store.listSessions({
+        limit: pageLimit,
+        omitHistory: true,
+        ...(appFilter ? { larkAppId: appFilter } : {}),
+        ...(afterSessionKey === undefined ? {} : { afterSessionKey }),
+      }),
+      signal,
+    );
+    if (listed.nextSessionKey !== undefined && afterSessionKey !== undefined
+        && Buffer.compare(Buffer.from(listed.nextSessionKey), Buffer.from(afterSessionKey)) <= 0) {
+      throw new Error('durable_session_cursor_not_advancing');
     }
-    for (const rec of page) {
-      const value = rec.value;
-      if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    for (const rec of listed.records as DurableSessionRecord[]) {
+      const rawVal = rec.value && typeof rec.value === 'object' && !Array.isArray(rec.value)
+        ? rec.value as Record<string, unknown>
+        : undefined;
+      if (!rawVal) {
         quarantined += 1;
         continue;
       }
-      const session = (value as Record<string, unknown>).session;
-      if (!session || typeof session !== 'object' || Array.isArray(session)) {
+      // Shadow projections left at the same key before switching to primary mode
+      // count as no canonical primary session per durable-session-primary contract.
+      if (rawVal.type === 'botmux.session.shadow') {
+        continue;
+      }
+      if (rawVal.type !== 'botmux.session.primary') {
         quarantined += 1;
         continue;
       }
-      const rawSession = session as Record<string, unknown>;
-      const status = rawSession.status;
-      const larkAppId = typeof rawSession.larkAppId === 'string' ? rawSession.larkAppId.trim() : '';
+      let session: ReturnType<typeof parseDurablePrimarySessionRecord>['session'];
+      try {
+        session = parseDurablePrimarySessionRecord(rec).session;
+      } catch {
+        quarantined += 1;
+        continue;
+      }
+      const larkAppId = session.larkAppId?.trim();
+      const status = session.status;
       if ((status !== 'active' && status !== 'closed') || !larkAppId) {
         quarantined += 1;
         continue;
@@ -515,6 +807,15 @@ export async function summarizeDurableSessions(
       if (status === 'closed') bucket.closed += 1;
       else bucket.active += 1;
     }
+
+    if (!listed.nextSessionKey) {
+      afterSessionKey = undefined;
+      break;
+    }
+    afterSessionKey = listed.nextSessionKey;
+    if (page + 1 >= maxPages) {
+      truncated = true;
+    }
   }
 
   return {
@@ -528,7 +829,12 @@ export async function summarizeDurableSessions(
   };
 }
 
-function toScheduleClaimView(record: DurableScheduleFireRecord, now: number): ClusterScheduleClaimView {
+function toScheduleClaimView(
+  record: DurableScheduleFireRecord,
+  now: number,
+  unadmittedTimeoutMs?: number,
+): ClusterScheduleClaimView {
+  const { state, gcEligible } = classifyScheduleFireClaim(record, now, unadmittedTimeoutMs);
   return {
     larkAppId: record.larkAppId,
     taskId: record.taskId,
@@ -537,7 +843,8 @@ function toScheduleClaimView(record: DurableScheduleFireRecord, now: number): Cl
     runId: record.runId,
     claimedAt: record.claimedAt,
     expiresAt: record.expiresAt,
-    expired: record.expiresAt <= now,
+    state,
+    gcEligible,
     ...(record.plannedNextRunAt !== undefined ? { plannedNextRunAt: record.plannedNextRunAt } : {}),
     ...(record.admittedAt !== undefined ? { admittedAt: record.admittedAt } : {}),
     ...(record.settlement
@@ -564,6 +871,7 @@ async function scanScheduleFirePrefix(
     prefix: string;
     pageLimit: number;
     maxPages: number;
+    signal?: AbortSignal;
     onRecord: (record: DurableScheduleFireRecord) => void;
     onQuarantine: () => void;
   },
@@ -573,11 +881,15 @@ async function scanScheduleFirePrefix(
   }
   let afterStateKey: string | undefined;
   for (let page = 0; page < input.maxPages; page += 1) {
-    const res = await store.listAuxiliaryStates({
-      prefix: input.prefix,
-      ...(afterStateKey ? { afterStateKey } : {}),
-      limit: input.pageLimit,
-    });
+    if (input.signal?.aborted) throw abortReasonError(input.signal);
+    const res = await raceWithSignal(
+      store.listAuxiliaryStates({
+        prefix: input.prefix,
+        ...(afterStateKey ? { afterStateKey } : {}),
+        limit: input.pageLimit,
+      }),
+      input.signal,
+    );
     for (const rec of res.records as DurableAuxiliaryStateRecord[]) {
       if (!rec.stateKey.startsWith(input.prefix)) continue;
       if (rec.stateKey === DURABLE_SCHEDULE_FIRE_GC_LEASE_KEY) continue;
@@ -608,6 +920,8 @@ export async function summarizeDurableScheduleClaims(
     recentLimit?: number;
     pageLimit?: number;
     maxPages?: number;
+    unadmittedTimeoutMs?: number;
+    signal?: AbortSignal;
   },
 ): Promise<ClusterScheduleClaimsSummary> {
   const ts = options?.now ?? Date.now();
@@ -628,42 +942,54 @@ export async function summarizeDurableScheduleClaims(
     ? `${DURABLE_SCHEDULE_FIRE_PREFIX}${appFilter}::`
     : DURABLE_SCHEDULE_FIRE_PREFIX;
 
-  let activeClaims = 0;
-  let expiredClaims = 0;
+  let liveFenceClaims = 0;
+  let settledRetainedClaims = 0;
+  let reclaimableClaims = 0;
+  let gcEligibleClaims = 0;
   let quarantined = 0;
   const byReplica = new Map<string, ClusterScheduleReplicaSummary>();
   const byApp = new Map<string, ClusterScheduleAppSummary>();
-  const activeViews: ClusterScheduleClaimView[] = [];
+  const liveViews: ClusterScheduleClaimView[] = [];
 
   const scan = await scanScheduleFirePrefix(store, {
     prefix,
     pageLimit,
     maxPages,
+    ...(options?.signal ? { signal: options.signal } : {}),
     onQuarantine: () => { quarantined += 1; },
     onRecord: parsed => {
       if (appFilter && parsed.larkAppId !== appFilter) return;
-      if (parsed.expiresAt <= ts) {
-        expiredClaims += 1;
+      const view = toScheduleClaimView(parsed, ts, options?.unadmittedTimeoutMs);
+      if (view.state === 'settled_retained') {
+        settledRetainedClaims += 1;
         return;
       }
-      activeClaims += 1;
+      if (view.state === 'reclaimable') {
+        reclaimableClaims += 1;
+        return;
+      }
+      if (view.state === 'gc_eligible') {
+        gcEligibleClaims += 1;
+        return;
+      }
+      liveFenceClaims += 1;
       let rep = byReplica.get(parsed.ownerReplicaId);
       if (!rep) {
-        rep = { replicaId: parsed.ownerReplicaId, activeClaims: 0, lastClaimedAt: parsed.claimedAt };
+        rep = { replicaId: parsed.ownerReplicaId, liveFenceClaims: 0, lastClaimedAt: parsed.claimedAt };
         byReplica.set(parsed.ownerReplicaId, rep);
       }
-      rep.activeClaims += 1;
+      rep.liveFenceClaims += 1;
       if (parsed.claimedAt > rep.lastClaimedAt) rep.lastClaimedAt = parsed.claimedAt;
 
       let app = byApp.get(parsed.larkAppId);
       if (!app) {
-        app = { larkAppId: parsed.larkAppId, activeClaims: 0 };
+        app = { larkAppId: parsed.larkAppId, liveFenceClaims: 0 };
         byApp.set(parsed.larkAppId, app);
       }
-      app.activeClaims += 1;
+      app.liveFenceClaims += 1;
 
       if (recentLimit > 0) {
-        activeViews.push(toScheduleClaimView(parsed, ts));
+        liveViews.push(view);
       }
     },
   });
@@ -671,8 +997,10 @@ export async function summarizeDurableScheduleClaims(
   if (!scan.supported) {
     return {
       supported: false,
-      activeClaims: 0,
-      expiredClaims: 0,
+      liveFenceClaims: 0,
+      settledRetainedClaims: 0,
+      reclaimableClaims: 0,
+      gcEligibleClaims: 0,
       quarantined: 0,
       byReplica: [],
       byApp: [],
@@ -681,15 +1009,17 @@ export async function summarizeDurableScheduleClaims(
     };
   }
 
-  activeViews.sort(compareClaimsNewestFirst);
+  liveViews.sort(compareClaimsNewestFirst);
   return {
     supported: true,
-    activeClaims,
-    expiredClaims,
+    liveFenceClaims,
+    settledRetainedClaims,
+    reclaimableClaims,
+    gcEligibleClaims,
     quarantined,
     byReplica: [...byReplica.values()].sort((a, b) => a.replicaId.localeCompare(b.replicaId)),
     byApp: [...byApp.values()].sort((a, b) => a.larkAppId.localeCompare(b.larkAppId)),
-    recentClaims: activeViews.slice(0, recentLimit),
+    recentClaims: liveViews.slice(0, recentLimit),
     truncated: scan.truncated,
   };
 }
@@ -700,10 +1030,15 @@ export async function listClusterScheduleClaims(
     now?: number;
     larkAppId?: string;
     taskId?: string;
+    state?: ClusterScheduleClaimState | 'all';
+    includeSettled?: boolean;
     includeExpired?: boolean;
     limit?: number;
     pageLimit?: number;
     maxPages?: number;
+    unadmittedTimeoutMs?: number;
+    signal?: AbortSignal;
+    timeoutMs?: number;
   },
 ): Promise<ClusterScheduleClaimsListResult> {
   const ts = options?.now ?? Date.now();
@@ -718,6 +1053,8 @@ export async function listClusterScheduleClaims(
   if (taskFilter && !appFilter) {
     throw new Error('task_id_requires_lark_app_id');
   }
+  const stateFilter = options?.state;
+  const includeSettled = options?.includeSettled === true;
   const includeExpired = options?.includeExpired === true;
   const prefix = appFilter
     ? taskFilter
@@ -725,42 +1062,83 @@ export async function listClusterScheduleClaims(
       : `${DURABLE_SCHEDULE_FIRE_PREFIX}${appFilter}::`
     : DURABLE_SCHEDULE_FIRE_PREFIX;
 
+  const scope = createBoundedAbortScope({
+    ...(options?.signal ? { signal: options.signal } : {}),
+    ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+  });
+
   const matched: ClusterScheduleClaimView[] = [];
   let quarantinedCount = 0;
 
-  const scan = await scanScheduleFirePrefix(store, {
-    prefix,
-    pageLimit,
-    maxPages,
-    onQuarantine: () => { quarantinedCount += 1; },
-    onRecord: parsed => {
-      if (appFilter && parsed.larkAppId !== appFilter) return;
-      if (taskFilter && parsed.taskId !== taskFilter) return;
-      if (!includeExpired && parsed.expiresAt <= ts) return;
-      matched.push(toScheduleClaimView(parsed, ts));
-    },
-  });
+  try {
+    const scan = await scanScheduleFirePrefix(store, {
+      prefix,
+      pageLimit,
+      maxPages,
+      signal: scope.signal,
+      onQuarantine: () => { quarantinedCount += 1; },
+      onRecord: parsed => {
+        if (appFilter && parsed.larkAppId !== appFilter) return;
+        if (taskFilter && parsed.taskId !== taskFilter) return;
+        const view = toScheduleClaimView(parsed, ts, options?.unadmittedTimeoutMs);
+        if (stateFilter) {
+          if (stateFilter !== 'all' && view.state !== stateFilter) return;
+        } else {
+          if (view.state === 'settled_retained' && !includeSettled) return;
+          if (view.state === 'reclaimable' && !includeSettled && !includeExpired) return;
+          if (view.state === 'gc_eligible' && !includeExpired) return;
+        }
+        matched.push(view);
+      },
+    });
 
-  if (!scan.supported) {
+    if (!scan.supported) {
+      return {
+        observedAt: ts,
+        supported: false,
+        claims: [],
+        totalMatched: 0,
+        quarantinedCount: 0,
+        truncated: false,
+      };
+    }
+
+    matched.sort(compareClaimsNewestFirst);
     return {
       observedAt: ts,
-      supported: false,
-      claims: [],
-      totalMatched: 0,
-      quarantinedCount: 0,
-      truncated: false,
+      supported: true,
+      claims: matched.slice(0, limit),
+      totalMatched: matched.length,
+      quarantinedCount,
+      truncated: scan.truncated,
     };
+  } finally {
+    scope.dispose();
   }
+}
 
-  matched.sort(compareClaimsNewestFirst);
-  return {
-    observedAt: ts,
-    supported: true,
-    claims: matched.slice(0, limit),
-    totalMatched: matched.length,
-    quarantinedCount,
-    truncated: scan.truncated,
-  };
+function wrapStoreWithAbort(
+  store: DurableCoordinationStore,
+  signal: AbortSignal,
+): DurableCoordinationStore {
+  return Object.assign(Object.create(Object.getPrototypeOf(store)), store, {
+    ...(store.listAuxiliaryStates
+      ? {
+          listAuxiliaryStates: (arg: Parameters<NonNullable<DurableCoordinationStore['listAuxiliaryStates']>>[0]) => {
+            if (signal.aborted) return Promise.reject(abortReasonError(signal));
+            return raceWithSignal(store.listAuxiliaryStates!(arg), signal);
+          },
+        }
+      : {}),
+    ...(store.listSessions
+      ? {
+          listSessions: (arg: Parameters<NonNullable<DurableCoordinationStore['listSessions']>>[0]) => {
+            if (signal.aborted) return Promise.reject(abortReasonError(signal));
+            return raceWithSignal(store.listSessions!(arg), signal);
+          },
+        }
+      : {}),
+  });
 }
 
 export async function collectClusterOverview(input: {
@@ -775,11 +1153,17 @@ export async function collectClusterOverview(input: {
   sessionMaxPages?: number;
   schedulePageLimit?: number;
   scheduleMaxPages?: number;
+  unadmittedTimeoutMs?: number;
+  signal?: AbortSignal;
+  timeoutMs?: number;
   onWarn?(message: string): void;
 }): Promise<ClusterObservabilityOverview> {
   const nowFn = input.now ?? Date.now;
   const ts = nowFn();
   const appFilter = input.larkAppId ? validateObservabilitySegment(input.larkAppId, 'larkAppId') : undefined;
+  const scope: ClusterObservabilityScope = appFilter
+    ? { kind: 'app', larkAppId: appFilter }
+    : { kind: 'cluster' };
 
   if (input.coordinationMode !== 'primary' || !input.store) {
     const replicas = buildLocalReplicaSnapshot(input.localFallback, ts, appFilter);
@@ -787,13 +1171,16 @@ export async function collectClusterOverview(input: {
       observedAt: ts,
       coordinationMode: input.coordinationMode,
       localReplicaId: input.localReplicaId,
+      scope,
       replicas,
       resources: aggregateClusterResources(replicas.replicas),
       sessions: summarizeLocalSessions(input.localFallback.listLocalSessions?.(), appFilter),
       schedules: {
         supported: false,
-        activeClaims: 0,
-        expiredClaims: 0,
+        liveFenceClaims: 0,
+        settledRetainedClaims: 0,
+        reclaimableClaims: 0,
+        gcEligibleClaims: 0,
         quarantined: 0,
         byReplica: [],
         byApp: [],
@@ -804,98 +1191,130 @@ export async function collectClusterOverview(input: {
     };
   }
 
-  const store = input.store;
-  const degradedSections: ClusterDegradedSection[] = [];
-  const registry = createDurableReplicaPoolRegistry({
-    store,
-    ownerId: `cluster-observability:${input.localReplicaId}`,
-    now: () => ts,
+  const abortScope = createBoundedAbortScope({
+    ...(input.signal ? { signal: input.signal } : {}),
+    timeoutMs: input.timeoutMs ?? CLUSTER_OBSERVABILITY_TIMEOUT_DEFAULT_MS,
   });
 
-  const [replicasRes, sessionsRes, schedulesRes] = await Promise.all([
-    registry.listClusterSnapshot({
-      ...(appFilter ? { botAppIdFilter: appFilter } : {}),
-      onQuarantine: (stateKey, error) => {
-        input.onWarn?.(
-          `quarantined replica record ${stateKey}: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      },
-    }).then(
-      value => ({ ok: true as const, value }),
-      error => ({ ok: false as const, error }),
-    ),
-    summarizeDurableSessions(store, {
-      ...(appFilter ? { larkAppId: appFilter } : {}),
-      ...(input.sessionPageLimit !== undefined ? { pageLimit: input.sessionPageLimit } : {}),
-      ...(input.sessionMaxPages !== undefined ? { maxPages: input.sessionMaxPages } : {}),
-    }).then(
-      value => ({ ok: true as const, value }),
-      error => ({ ok: false as const, error }),
-    ),
-    summarizeDurableScheduleClaims(store, {
-      now: ts,
-      ...(appFilter ? { larkAppId: appFilter } : {}),
-      ...(input.recentScheduleClaimsLimit !== undefined ? { recentLimit: input.recentScheduleClaimsLimit } : {}),
-      ...(input.schedulePageLimit !== undefined ? { pageLimit: input.schedulePageLimit } : {}),
-      ...(input.scheduleMaxPages !== undefined ? { maxPages: input.scheduleMaxPages } : {}),
-    }).then(
-      value => ({ ok: true as const, value }),
-      error => ({ ok: false as const, error }),
-    ),
-  ]);
-
-  let replicas: DurableReplicaClusterSnapshot;
-  if (replicasRes.ok) {
-    replicas = replicasRes.value;
-  } else {
-    degradedSections.push({
-      section: 'replicas',
-      error: sanitizeSectionError(replicasRes.error, 'replica_pool_unavailable'),
+  try {
+    const store = wrapStoreWithAbort(input.store, abortScope.signal);
+    const degradedSections: ClusterDegradedSection[] = [];
+    const registry = createDurableReplicaPoolRegistry({
+      store,
+      ownerId: `cluster-observability:${input.localReplicaId}`,
+      now: () => ts,
     });
-    replicas = aggregateReplicaCluster({ nodes: [], controls: [], now: ts, quarantinedCount: 0 });
-  }
 
-  let sessions: ClusterDurableSessionsSummary;
-  if (sessionsRes.ok) {
-    sessions = sessionsRes.value;
-  } else {
-    degradedSections.push({
-      section: 'sessions',
-      error: sanitizeSectionError(sessionsRes.error, 'durable_sessions_unavailable'),
-    });
-    sessions = { supported: false, total: 0, active: 0, closed: 0, quarantined: 0, byApp: [], truncated: false };
-  }
+    const [replicasRes, sessionsRes, schedulesRes] = await Promise.all([
+      registry.listClusterSnapshot({
+        ...(appFilter ? { botAppIdFilter: appFilter } : {}),
+        onQuarantine: (stateKey, error) => {
+          input.onWarn?.(
+            `quarantined replica record ${stateKey}: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        },
+      }).then(
+        value => ({ ok: true as const, value: appFilter ? scopeReplicaClusterToApp(value, appFilter) : value }),
+        error => ({ ok: false as const, error }),
+      ),
+      summarizeDurableSessions(store, {
+        ...(appFilter ? { larkAppId: appFilter } : {}),
+        ...(input.sessionPageLimit !== undefined ? { pageLimit: input.sessionPageLimit } : {}),
+        ...(input.sessionMaxPages !== undefined ? { maxPages: input.sessionMaxPages } : {}),
+        signal: abortScope.signal,
+      }).then(
+        value => ({ ok: true as const, value }),
+        error => ({ ok: false as const, error }),
+      ),
+      summarizeDurableScheduleClaims(store, {
+        now: ts,
+        ...(appFilter ? { larkAppId: appFilter } : {}),
+        ...(input.recentScheduleClaimsLimit !== undefined ? { recentLimit: input.recentScheduleClaimsLimit } : {}),
+        ...(input.schedulePageLimit !== undefined ? { pageLimit: input.schedulePageLimit } : {}),
+        ...(input.scheduleMaxPages !== undefined ? { maxPages: input.scheduleMaxPages } : {}),
+        ...(input.unadmittedTimeoutMs !== undefined ? { unadmittedTimeoutMs: input.unadmittedTimeoutMs } : {}),
+        signal: abortScope.signal,
+      }).then(
+        value => ({ ok: true as const, value }),
+        error => ({ ok: false as const, error }),
+      ),
+    ]);
 
-  let schedules: ClusterScheduleClaimsSummary;
-  if (schedulesRes.ok) {
-    schedules = schedulesRes.value;
-  } else {
-    degradedSections.push({
-      section: 'schedules',
-      error: sanitizeSectionError(schedulesRes.error, 'durable_schedules_unavailable'),
-    });
-    schedules = {
-      supported: false,
-      activeClaims: 0,
-      expiredClaims: 0,
-      quarantined: 0,
-      byReplica: [],
-      byApp: [],
-      recentClaims: [],
-      truncated: false,
+    let replicas: DurableReplicaClusterSnapshot;
+    if (replicasRes.ok) {
+      replicas = replicasRes.value;
+    } else {
+      degradedSections.push({
+        section: 'replicas',
+        error: sanitizeSectionError(replicasRes.error, 'replica_pool_unavailable'),
+        reason: 'failed',
+      });
+      replicas = aggregateReplicaCluster({ nodes: [], controls: [], now: ts, quarantinedCount: 0 });
+    }
+
+    let sessions: ClusterDurableSessionsSummary;
+    if (sessionsRes.ok) {
+      sessions = sessionsRes.value;
+      if (sessions.truncated) {
+        degradedSections.push({
+          section: 'sessions',
+          error: 'pagination_truncated',
+          reason: 'truncated',
+        });
+      }
+    } else {
+      degradedSections.push({
+        section: 'sessions',
+        error: sanitizeSectionError(sessionsRes.error, 'durable_sessions_unavailable'),
+        reason: 'failed',
+      });
+      sessions = { supported: false, total: 0, active: 0, closed: 0, quarantined: 0, byApp: [], truncated: false };
+    }
+
+    let schedules: ClusterScheduleClaimsSummary;
+    if (schedulesRes.ok) {
+      schedules = schedulesRes.value;
+      if (schedules.truncated) {
+        degradedSections.push({
+          section: 'schedules',
+          error: 'pagination_truncated',
+          reason: 'truncated',
+        });
+      }
+    } else {
+      degradedSections.push({
+        section: 'schedules',
+        error: sanitizeSectionError(schedulesRes.error, 'durable_schedules_unavailable'),
+        reason: 'failed',
+      });
+      schedules = {
+        supported: false,
+        liveFenceClaims: 0,
+        settledRetainedClaims: 0,
+        reclaimableClaims: 0,
+        gcEligibleClaims: 0,
+        quarantined: 0,
+        byReplica: [],
+        byApp: [],
+        recentClaims: [],
+        truncated: false,
+      };
+    }
+
+    return {
+      observedAt: ts,
+      coordinationMode: input.coordinationMode,
+      localReplicaId: input.localReplicaId,
+      scope,
+      replicas,
+      resources: aggregateClusterResources(replicas.replicas),
+      sessions,
+      schedules,
+      degradedSections,
     };
+  } finally {
+    abortScope.dispose();
   }
-
-  return {
-    observedAt: ts,
-    coordinationMode: input.coordinationMode,
-    localReplicaId: input.localReplicaId,
-    replicas,
-    resources: aggregateClusterResources(replicas.replicas),
-    sessions,
-    schedules,
-    degradedSections,
-  };
 }
 
 function escapePromLabel(value: string): string {
@@ -914,6 +1333,11 @@ function formatLabels(labels: Readonly<Record<string, string>>): string {
 
 /**
  * Render a cluster observability overview in Prometheus text exposition format 0.0.4.
+ *
+ * Integrity invariants:
+ * - Never synthesizes zero-value capacity/workload gauges when a section failed.
+ * - Omits incomplete aggregate totals when pagination truncated, while always
+ *   exposing `botmux_cluster_section_degraded` and `botmux_cluster_section_truncated`.
  */
 export function formatClusterMetricsPrometheus(
   overview: ClusterObservabilityOverview,
@@ -938,81 +1362,106 @@ export function formatClusterMetricsPrometheus(
     }
   };
 
-  pushMetric('botmux_cluster_info', 'BotMux cluster coordination metadata.', 'gauge', [
-    {
-      labels: {
-        coordination_mode: overview.coordinationMode,
-        local_replica_id: overview.localReplicaId,
-      },
-      value: 1,
-    },
-  ]);
-
-  const s = overview.replicas.summary;
-  pushMetric('botmux_cluster_replicas', 'Replica counts by lifecycle state.', 'gauge', [
-    { labels: { state: 'total' }, value: s.total },
-    { labels: { state: 'online' }, value: s.online },
-    { labels: { state: 'serving' }, value: s.serving },
-    { labels: { state: 'draining' }, value: s.draining },
-    { labels: { state: 'drained' }, value: s.drained },
-    { labels: { state: 'offline' }, value: s.offline },
-  ]);
-
-  pushMetric('botmux_cluster_active_sessions', 'Total active sessions across online replicas.', 'gauge', [
-    { value: s.totalActiveSessions },
-  ]);
-  pushMetric('botmux_cluster_active_turns', 'Total in-flight turns across online replicas.', 'gauge', [
-    { value: s.totalActiveTurns },
-  ]);
-  if (s.totalMaxSessions !== undefined) {
-    pushMetric('botmux_cluster_max_sessions', 'Total bounded session capacity across online replicas.', 'gauge', [
-      { value: s.totalMaxSessions },
-    ]);
+  const degradedBySection = new Map<ClusterDegradedSection['section'], ClusterDegradedSection>();
+  for (const entry of overview.degradedSections) {
+    degradedBySection.set(entry.section, entry);
   }
+  const replicasDegraded = degradedBySection.has('replicas');
+  const sessionsDegraded = degradedBySection.has('sessions') || overview.sessions.truncated;
+  const schedulesDegraded = degradedBySection.has('schedules') || overview.schedules.truncated;
 
-  pushMetric('botmux_cluster_quarantined_records', 'Malformed coordination records quarantined during read.', 'gauge', [
-    { labels: { source: 'replicas' }, value: overview.replicas.quarantinedCount },
-    { labels: { source: 'sessions' }, value: overview.sessions.quarantined },
-    { labels: { source: 'schedules' }, value: overview.schedules.quarantined },
+  const infoLabels: Record<string, string> = {
+    coordination_mode: overview.coordinationMode,
+    local_replica_id: overview.localReplicaId,
+    scope: overview.scope?.kind ?? 'cluster',
+    ...(overview.scope?.kind === 'app' ? { lark_app_id: overview.scope.larkAppId } : {}),
+  };
+  pushMetric('botmux_cluster_info', 'BotMux cluster coordination metadata.', 'gauge', [
+    { labels: infoLabels, value: 1 },
   ]);
 
   pushMetric('botmux_cluster_degraded_sections', 'Number of observability sections currently degraded.', 'gauge', [
     { value: overview.degradedSections.length },
   ]);
+  pushMetric('botmux_cluster_section_degraded', 'Whether an observability section is currently degraded (1) or healthy (0).', 'gauge', [
+    { labels: { section: 'replicas' }, value: replicasDegraded ? 1 : 0 },
+    { labels: { section: 'sessions' }, value: sessionsDegraded ? 1 : 0 },
+    { labels: { section: 'schedules' }, value: schedulesDegraded ? 1 : 0 },
+  ]);
+  pushMetric('botmux_cluster_section_truncated', 'Whether an observability section hit its pagination cap (1) or completed (0).', 'gauge', [
+    { labels: { section: 'sessions' }, value: overview.sessions.truncated ? 1 : 0 },
+    { labels: { section: 'schedules' }, value: overview.schedules.truncated ? 1 : 0 },
+  ]);
 
-  const reps = overview.replicas.replicas.slice(0, maxSeries);
-  pushMetric('botmux_replica_up', 'Whether a replica is currently online (1) or offline (0).', 'gauge',
-    reps.map(r => ({ labels: { replica_id: r.replicaId }, value: r.liveness === 'online' ? 1 : 0 })));
-  pushMetric('botmux_replica_draining', 'Whether a replica is currently draining (1) or not (0).', 'gauge',
-    reps.map(r => ({ labels: { replica_id: r.replicaId }, value: r.effectiveStatus === 'draining' ? 1 : 0 })));
-  pushMetric('botmux_replica_drained', 'Whether a draining replica has confirmed drain with zero active work.', 'gauge',
-    reps.map(r => ({ labels: { replica_id: r.replicaId }, value: r.drained ? 1 : 0 })));
-  pushMetric('botmux_replica_active_sessions', 'Active sessions reported by each replica.', 'gauge',
-    reps.map(r => ({ labels: { replica_id: r.replicaId }, value: r.activeSessions })));
-  pushMetric('botmux_replica_active_turns', 'In-flight turns reported by each replica.', 'gauge',
-    reps.map(r => ({ labels: { replica_id: r.replicaId }, value: r.activeTurns })));
-  pushMetric('botmux_replica_max_sessions', 'Configured session soft limit per replica.', 'gauge',
-    reps.filter(r => r.maxSessions !== undefined).map(r => ({
-      labels: { replica_id: r.replicaId },
-      value: r.maxSessions!,
-    })));
-  pushMetric('botmux_replica_cpu_percent', 'Reported host CPU utilization percent per replica.', 'gauge',
-    reps.filter(r => r.cpuPercent !== undefined).map(r => ({
-      labels: { replica_id: r.replicaId },
-      value: r.cpuPercent!,
-    })));
-  pushMetric('botmux_replica_memory_used_bytes', 'Reported host memory used in bytes per replica.', 'gauge',
-    reps.filter(r => r.memoryUsedBytes !== undefined).map(r => ({
-      labels: { replica_id: r.replicaId },
-      value: r.memoryUsedBytes!,
-    })));
-  pushMetric('botmux_replica_memory_limit_bytes', 'Reported host memory limit in bytes per replica.', 'gauge',
-    reps.filter(r => r.memoryLimitBytes !== undefined).map(r => ({
-      labels: { replica_id: r.replicaId },
-      value: r.memoryLimitBytes!,
-    })));
+  const quarantinedSamples: Array<{ labels: Record<string, string>; value: number }> = [];
+  if (!replicasDegraded) {
+    quarantinedSamples.push({ labels: { source: 'replicas' }, value: overview.replicas.quarantinedCount });
+  }
+  if (!degradedBySection.has('sessions') && overview.sessions.supported) {
+    quarantinedSamples.push({ labels: { source: 'sessions' }, value: overview.sessions.quarantined });
+  }
+  if (!degradedBySection.has('schedules') && overview.schedules.supported) {
+    quarantinedSamples.push({ labels: { source: 'schedules' }, value: overview.schedules.quarantined });
+  }
+  pushMetric('botmux_cluster_quarantined_records', 'Malformed coordination records quarantined during read.', 'gauge', quarantinedSamples);
 
-  if (overview.sessions.supported) {
+  if (!replicasDegraded) {
+    const s = overview.replicas.summary;
+    pushMetric('botmux_cluster_replicas', 'Replica counts by lifecycle state.', 'gauge', [
+      { labels: { state: 'total' }, value: s.total },
+      { labels: { state: 'online' }, value: s.online },
+      { labels: { state: 'serving' }, value: s.serving },
+      { labels: { state: 'draining' }, value: s.draining },
+      { labels: { state: 'drained' }, value: s.drained },
+      { labels: { state: 'offline' }, value: s.offline },
+    ]);
+
+    pushMetric('botmux_cluster_active_sessions', 'Total active sessions across online replicas.', 'gauge', [
+      { value: s.totalActiveSessions },
+    ]);
+    pushMetric('botmux_cluster_active_turns', 'Total in-flight turns across online replicas.', 'gauge', [
+      { value: s.totalActiveTurns },
+    ]);
+    if (s.totalMaxSessions !== undefined) {
+      pushMetric('botmux_cluster_max_sessions', 'Total bounded session capacity across online replicas.', 'gauge', [
+        { value: s.totalMaxSessions },
+      ]);
+    }
+
+    const reps = overview.replicas.replicas.slice(0, maxSeries);
+    pushMetric('botmux_replica_up', 'Whether a replica is currently online (1) or offline (0).', 'gauge',
+      reps.map(r => ({ labels: { replica_id: r.replicaId }, value: r.liveness === 'online' ? 1 : 0 })));
+    pushMetric('botmux_replica_draining', 'Whether a replica is currently draining (1) or not (0).', 'gauge',
+      reps.map(r => ({ labels: { replica_id: r.replicaId }, value: r.effectiveStatus === 'draining' ? 1 : 0 })));
+    pushMetric('botmux_replica_drained', 'Whether a draining replica has confirmed drain with zero active work.', 'gauge',
+      reps.map(r => ({ labels: { replica_id: r.replicaId }, value: r.drained ? 1 : 0 })));
+    pushMetric('botmux_replica_active_sessions', 'Active sessions reported by each replica.', 'gauge',
+      reps.map(r => ({ labels: { replica_id: r.replicaId }, value: r.activeSessions })));
+    pushMetric('botmux_replica_active_turns', 'In-flight turns reported by each replica.', 'gauge',
+      reps.map(r => ({ labels: { replica_id: r.replicaId }, value: r.activeTurns })));
+    pushMetric('botmux_replica_max_sessions', 'Configured session soft limit per replica.', 'gauge',
+      reps.filter(r => r.maxSessions !== undefined).map(r => ({
+        labels: { replica_id: r.replicaId },
+        value: r.maxSessions!,
+      })));
+    pushMetric('botmux_replica_cpu_percent', 'Reported host CPU utilization percent per replica.', 'gauge',
+      reps.filter(r => r.cpuPercent !== undefined).map(r => ({
+        labels: { replica_id: r.replicaId },
+        value: r.cpuPercent!,
+      })));
+    pushMetric('botmux_replica_memory_used_bytes', 'Reported host memory used in bytes per replica.', 'gauge',
+      reps.filter(r => r.memoryUsedBytes !== undefined).map(r => ({
+        labels: { replica_id: r.replicaId },
+        value: r.memoryUsedBytes!,
+      })));
+    pushMetric('botmux_replica_memory_limit_bytes', 'Reported host memory limit in bytes per replica.', 'gauge',
+      reps.filter(r => r.memoryLimitBytes !== undefined).map(r => ({
+        labels: { replica_id: r.replicaId },
+        value: r.memoryLimitBytes!,
+      })));
+  }
+
+  if (overview.sessions.supported && !sessionsDegraded) {
     pushMetric('botmux_cluster_durable_sessions', 'Canonical session counts in shared coordination store.', 'gauge', [
       { labels: { status: 'active' }, value: overview.sessions.active },
       { labels: { status: 'closed' }, value: overview.sessions.closed },
@@ -1030,18 +1479,20 @@ export function formatClusterMetricsPrometheus(
     );
   }
 
-  if (overview.schedules.supported) {
-    pushMetric('botmux_cluster_schedule_claims', 'Cross-replica schedule fire claims by expiry state.', 'gauge', [
-      { labels: { state: 'active' }, value: overview.schedules.activeClaims },
-      { labels: { state: 'expired' }, value: overview.schedules.expiredClaims },
+  if (overview.schedules.supported && !schedulesDegraded) {
+    pushMetric('botmux_cluster_schedule_claims', 'Cross-replica schedule fire claims by lifecycle/retention state.', 'gauge', [
+      { labels: { state: 'live_fence' }, value: overview.schedules.liveFenceClaims },
+      { labels: { state: 'settled_retained' }, value: overview.schedules.settledRetainedClaims },
+      { labels: { state: 'reclaimable' }, value: overview.schedules.reclaimableClaims },
+      { labels: { state: 'gc_eligible' }, value: overview.schedules.gcEligibleClaims },
     ]);
     pushMetric(
       'botmux_cluster_schedule_claims_by_replica',
-      'Active cross-replica schedule fire claims grouped by owning replica.',
+      'Live cross-replica schedule fire fences grouped by owning replica.',
       'gauge',
       overview.schedules.byReplica.map(r => ({
         labels: { replica_id: r.replicaId },
-        value: r.activeClaims,
+        value: r.liveFenceClaims,
       })),
     );
   }
