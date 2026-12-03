@@ -9587,6 +9587,8 @@ botmux v${getVersion()} — IM ↔ AI 编程 CLI 桥接
               通过 daemon 实时 IPC 输出 canonical worker/session JSON；失败保持 unknown，不回退缓存
               --include-task 附任务状态；--active / --since 只列没关闭且在跑或窗口内有消息的会话
               --session <id> --tail-lines <N> 附脱敏的只读终端尾屏
+  tag get [--json]
+              只读查询当前会话的归属标签；经 daemon 实时 IPC，不使用旧缓存兜底
   owner-board boards|list|show|decide --bot <appId> …
               本机外部客户端读管家的决策看板、提交决定（JSON，宿主机 host HMAC；见 botmux owner-board --help）
   interaction-context --bot <appId> --session <id> [--actor <openId>]
@@ -9685,7 +9687,9 @@ ${SEND_HELP_BODY}
   quoted <message_id> [<id> ...] [--raw] [--no-download]
                                        按消息 id 定向读取（最多 20 条）；默认下载附件，--no-download 只取文本和资源信息；
                                        --raw 附原始内容（卡片 → cardJson，其它 → rawContent）
-  topic search <词...> [--limit N] [--hits N] [--since 时间] [--until 时间] [--bot name|appId] [--format json|text]
+  topic search [<词...>] [--tag path] [--exact-tag] [--exclude-anchor anchor]
+          [--limit N] [--hits N] [--since 时间] [--until 时间] [--bot name|appId] [--format json|text]
+                                       按正文或归属标签检索；--tag 默认按层级前缀匹配，可不带关键词
   topic show <anchor|messageId> [--limit N] [--format json|text]
   topic status                       查看话题索引状态
   topic reindex [--rebuild]           同步或重建话题索引
@@ -25181,6 +25185,11 @@ switch (command) {
     }
     const { cmdSession } = await import('./cli/session-command.js');
     process.exitCode = await cmdSession(process.argv.slice(3));
+    break;
+  }
+  case 'tag': {
+    const { runTagCommand } = await import('./cli/tag-command.js');
+    process.exitCode = await runTagCommand(process.argv.slice(3));
     break;
   }
   case 'observe': {

@@ -1450,6 +1450,7 @@ export const messages: Record<string, string> = {
   'cmd.tag.resend_failed': '重发归属卡失败：{reason}。没有标签时请先等待新会话自动发卡。',
   'cmd.tag.operator_only': '只有会话发起人或管理员可以清空或重发归属卡。',
   'cmd.tag.clear_busy': '当前有标签提交正在执行，请等它结束后再清空。',
+  'cmd.tag.clear_failed': '清空指令未能送达归属 Provider，标签仍保留；卡片显示同步失败，可在卡片上重试。',
   'card.fork_panel.col_link': '跳转',
   'card.fork_panel.empty': '本会话还没有分身任务。用 `/fork <任务>` 创建第一个分身。',
 

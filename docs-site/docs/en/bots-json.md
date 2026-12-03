@@ -734,6 +734,52 @@ What happens:
 
 Technical details: [`docs/zero-prompt-injection.md`](https://github.com/deepcoldy/botmux/blob/master/docs/zero-prompt-injection.md).
 
+## Session attribution tag card (`sessionTag`) {#session-tag}
+
+Off by default. Only an explicit `"enabled": true` runs `optionsCommand` and posts an attribution card when a new session first starts its CLI. Resume, daemon-restart restore and adopt never fetch options again. Dashboard → Bot Config → Message Cards → Session attribution tag card edits the switch, commands and timeout. Group `/config` cannot change these executable paths or the switch.
+
+```json
+"sessionTag": {
+  "enabled": true,
+  "optionsCommand": "python3 /opt/session_tag.py options",
+  "submitCommand": "python3 /opt/session_tag.py submit",
+  "timeoutMs": 5000
+}
+```
+
+Both commands follow the [Hooks](/en/hooks) contract: no shell, a minimal environment without app secrets, JSON on stdin, and process-group termination on timeout. `timeoutMs` defaults to 5000 and is capped at 60000. Command drafts are preserved while disabled; enabling requires both commands.
+
+- `optionsCommand` receives `{ "event", "session_id", "lark_app_id", "chat_id", "root_message_id", "scope", "owner_open_id", "working_dir", "title" }` and must print exactly one JSON object on stdout.
+- `submitCommand` additionally receives `"selection": { "path": ["level-1 value", "level-2 value (optional)"], "toggles": { "<key>": true } }` and an increasing `"seq"`. Empty `path` means cleared. Durable `submittedSeq` tracks delivery; failures use backoff, and daemon restart resubmits undelivered selections.
+- Two levels plus toggle buttons are supported. Recommended level-1 options sort first with ⭐; the list always ends in None / clear. Caps: 60 level-1 options, 40 children each, 400 children total, and 6 toggles.
+- Options failure, timeout, or invalid output logs a warning, sends no card, and never blocks session startup. Submission is serialized per session and keeps only the newest pending selection.
+- Only the session starter or a user with operator permission can change it. Cards carry a session id and nonce; stale cards and other sessions are rejected.
+- Card id, option snapshot, selection and submission progress live on the session record. Callbacks do not rerun `optionsCommand`.
+- Passing the 14-day edit window or withdrawing the card sets `cardExpired`. `/tag resend` posts a replacement from the stored snapshot and rotates the nonce. `/tag` or `/tag status` reads it; `/tag clear` clears it, but asks you to wait if a submission is still running.
+
+Example options output:
+
+```json
+{
+  "title": "Choose session attribution",
+  "note": "Leave empty if none",
+  "placeholder": "Pick one",
+  "options": [
+    {
+      "value": "proj-a",
+      "text": "Core service performance",
+      "recommended": true,
+      "children": [{ "value": "proj-a-cache", "text": "Cache path" }]
+    }
+  ],
+  "toggles": [{ "key": "security", "text": "Security checks", "default": false }]
+}
+```
+
+Inside a session, `botmux tag get` reads the live metadata and `botmux tag get --json` prints JSON. The CLI launch environment also exposes `BOTMUX_SESSION_TAG_PATH` as a JSON array such as `["proj-a","proj-a-cache"]`. It follows the snapshot on the next CLI launch, is absent with no selection, and is cleared by `promptInjection: "none"`.
+
+The topic index also synchronizes this selection path. `botmux topic search --tag proj-a` without keywords lists topics under `proj-a` and its child paths, most recently active first. Add `--exact-tag` for a full-path match only, or `--exclude-anchor <anchor>` to omit the current topic. Keywords and the existing `--since`, `--until`, `--bot`, `--limit`, and `--format` options can be combined with tag filtering. Visibility filtering still applies first; tags never widen it.
+
 ## Proactive start
 
 By default a bot only starts working when @-mentioned. These fields make it more proactive; all of them can be set under "Proactive Start" in Dashboard "Bot Config → Common → Default Working Directory".

@@ -745,6 +745,52 @@ Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直�
 
 技术细节见 [`docs/zero-prompt-injection.md`](https://github.com/deepcoldy/botmux/blob/master/docs/zero-prompt-injection.md)。
 
+## 会话归属标签卡（`sessionTag`） {#session-tag}
+
+默认关闭。只有显式写 `"enabled": true`，新会话首次启动 CLI 时才会执行 `optionsCommand`、发送归属标签卡；resume、daemon 重启恢复和 adopt 不会重新取选项。也可以在 Dashboard「Bot 配置 → 消息卡片 → 会话归属标签卡」里编辑开关、命令和超时。群聊 `/config` 不能修改这些可执行命令路径或开关。
+
+```json
+"sessionTag": {
+  "enabled": true,
+  "optionsCommand": "python3 /opt/session_tag.py options",
+  "submitCommand": "python3 /opt/session_tag.py submit",
+  "timeoutMs": 5000
+}
+```
+
+两条命令的执行方式同 [Hooks](/hooks)：不经 shell、只带最小环境变量、不含应用密钥，stdin 是 JSON，超时杀整个进程组。`timeoutMs` 默认 5000，上限 60000。关闭时会保留命令草稿；启用时两条命令都必填。
+
+- `optionsCommand` 的 stdin：`{ "event", "session_id", "lark_app_id", "chat_id", "root_message_id", "scope", "owner_open_id", "working_dir", "title" }`；stdout 必须恰好是一个 JSON 对象。
+- `submitCommand` 另收 `"selection": { "path": ["一级值", "二级值（可选）"], "toggles": { "<key>": true } }` 和递增的 `"seq"`。空 `path` 表示清空；`submittedSeq` 用来记录已送达进度，失败会退避重试，daemon 重启后会补交未送达选择。
+- 卡片最多两级，另有开关按钮；一级推荐项置顶并标 ⭐，末尾固定「不选 / 清空」。最多 60 个一级项、每项 40 个子项、子项总计 400 个、6 个开关。
+- 选项命令失败、超时或输出非法时只记录警告，不发卡，也不阻塞会话启动。提交按会话串行，只保留最新待提交状态。
+- 只有会话发起人或对该群有操作权限的人能改。卡片带会话 id 和 nonce；旧卡或其他会话的回调会被拒绝。
+- 卡片 id、选项快照、选择和提交进度都存在会话记录里，回调不重新执行 `optionsCommand`。
+- 超过 14 天编辑窗口或原卡撤回后会标记 `cardExpired`。发送 `/tag resend` 可用原快照重发新卡并轮换 nonce；`/tag` 或 `/tag status` 查询，`/tag clear` 清空；有提交正在执行时 clear 会提示稍后再试。
+
+选项输出示例：
+
+```json
+{
+  "title": "选择会话归属",
+  "note": "不选可留空",
+  "placeholder": "选一项",
+  "options": [
+    {
+      "value": "proj-a",
+      "text": "核心服务性能优化",
+      "recommended": true,
+      "children": [{ "value": "proj-a-cache", "text": "缓存路径" }]
+    }
+  ],
+  "toggles": [{ "key": "security", "text": "安全检查", "default": false }]
+}
+```
+
+会话内可运行 `botmux tag get` 查看实时只读结果，或 `botmux tag get --json` 取 JSON。CLI 启动环境另有 `BOTMUX_SESSION_TAG_PATH`，值是选择路径的 JSON 数组，例如 `["proj-a","proj-a-cache"]`；它在下一次 CLI 启动时按快照更新，没有选择时不设置，`promptInjection: "none"` 时清空。
+
+已建立的话题索引会同步这个选择路径。`botmux topic search --tag proj-a` 不带关键词时按最近活跃时间列出 `proj-a` 及其子路径下的话题；加 `--exact-tag` 只保留完整路径完全相同的话题，加 `--exclude-anchor <anchor>` 排除当前话题。也可以同时提供正文关键词以及 `--since`、`--until`、`--bot`、`--limit`、`--format`。权限域过滤仍然先生效，标签不会扩大可见范围。
+
 ## 主动开工
 
 默认 bot 只在被 @ 时才开工。下面这些字段让它主动一点，都可以在 Dashboard「Bot 配置 → 常用 → 默认工作目录」下的「主动开工」里设置。
