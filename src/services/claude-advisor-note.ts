@@ -89,7 +89,15 @@ function userRecordText(line: string, nativeSessionId: string): { text: string; 
   let record: any;
   try { record = JSON.parse(line); } catch { return undefined; }
   if (record?.type !== 'user' || record.sessionId !== nativeSessionId || record.isSidechain === true) return undefined;
-  const text = record.message?.content;
+  const rawContent = record.message?.content;
+  // Claude Code records local-command lines as a plain string today; also accept
+  // the content-block array shape by concatenating its text blocks, so a future
+  // CLI representation does not silently drop the Advisor note.
+  const text = typeof rawContent === 'string'
+    ? rawContent
+    : Array.isArray(rawContent)
+      ? rawContent.map((block: any) => (block && typeof block.text === 'string' ? block.text : '')).join('\n')
+      : undefined;
   if (typeof text !== 'string') return undefined;
   const atMs = Date.parse(record.timestamp);
   return { text, key: typeof record.uuid === 'string' ? record.uuid : String(record.timestamp), atMs: Number.isFinite(atMs) ? atMs : 0 };

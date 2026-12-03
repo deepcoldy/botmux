@@ -164,6 +164,13 @@ describe('readLatestClaudeAdvisorReceipt', () => {
     expect(read()).toBeUndefined();
   });
 
+  it('reads local-command records when message.content is a content-block array', () => {
+    const cmdLine = userLine([{ type: 'text', text: '<command-name>/advisor</command-name>\n            <command-message>advisor</command-message>' }]);
+    const outLine = userLine([{ type: 'text', text: '<local-command-stdout>Advisor set to Fable 5.2</local-command-stdout>' }]);
+    writeFileSync(path, cmdLine + outLine);
+    expect(read()?.note).toEqual({ kind: 'on', name: 'Fable 5.2' });
+  });
+
   it('a user message quoting the tags is not a command', () => {
     writeFileSync(path, command('advisor', 'fable')
       + userLine('what does <command-name>/advisor</command-name> do?')
