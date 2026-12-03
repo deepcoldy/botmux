@@ -127,10 +127,27 @@ export function resolveOncallGroupTarget(
 }
 
 export function normalizeOncallGroupTarget(input: unknown): OncallGroupTarget {
-  const target = input as OncallGroupTarget;
-  businessTarget(target);
-  normalizeOncallConnection(target);
-  return target;
+  const business = businessTarget(input as StoredTarget);
+  const conn = normalizeOncallConnection(input as Partial<OncallGroupTarget>);
+  return { ...business, ...conn };
+}
+
+export function oncallGroupTargetFingerprint(target: OncallGroupTarget): string {
+  return JSON.stringify(normalizeOncallGroupTarget(target));
+}
+
+export function sameOncallGroupTarget(
+  left: OncallGroupTarget | string | undefined,
+  right: OncallGroupTarget | string | undefined,
+): boolean {
+  if (left === undefined || right === undefined) return false;
+  try {
+    const a = oncallGroupTargetFingerprint(typeof left === 'string' ? JSON.parse(left) : left);
+    const b = oncallGroupTargetFingerprint(typeof right === 'string' ? JSON.parse(right) : right);
+    return a === b;
+  } catch {
+    return false;
+  }
 }
 
 

@@ -267,7 +267,7 @@ describe('Oncall card field mapping', () => {
   });
 
   it('renders disabled submitting state, error banner, stable formVersion, and preserved formValues', () => {
-    const baseDraft = draft([text('node'), choice('select')]);
+    const baseDraft = draft([{ ...text('node'), validations: [{ type: 'required' }] }, choice('select')]);
     baseDraft.version = 3;
     baseDraft.formVersion = 1;
     baseDraft.submittingAttemptId = 'attempt-1';
@@ -276,18 +276,23 @@ describe('Oncall card field mapping', () => {
     const submittingCard = JSON.parse(buildOncallFormCard(baseDraft));
     const submittingForm = submittingCard.body.elements.find((item: any) => item.tag === 'form');
     expect(submittingForm.name).toBe('botmux_oncall_custom_form_1');
+    // Feishu Card Schema 2.0 rejects disabled+required fields (10002) and forms without a submit button (300123).
     expect(submittingForm.elements.find((item: any) => item.name === 'oncall_field_0')).toMatchObject({
       default_value: '已填写内容',
+      required: false,
       disabled: true,
     });
     expect(submittingForm.elements.find((item: any) => item.name === 'oncall_field_1')).toMatchObject({
       initial_option: oncallOptionValue(1),
+      required: false,
       disabled: true,
     });
     expect(submittingForm.elements.at(-1).columns[0].elements[0]).toMatchObject({
+      form_action_type: 'submit',
       disabled: true,
       text: { content: '正在发起人工 Oncall…' },
     });
+    expect(submittingForm.elements.at(-1).columns[0].elements[0].behaviors).toBeUndefined();
     expect(submittingForm.elements.at(-1).columns[1].elements[0]).toMatchObject({
       disabled: true,
       behaviors: [],
@@ -301,8 +306,17 @@ describe('Oncall card field mapping', () => {
     expect(retryForm.name).toBe('botmux_oncall_custom_form_1');
     expect(retryForm.elements.find((item: any) => item.name === 'oncall_field_0')).toMatchObject({
       default_value: '已填写内容',
+      required: true,
+    });
+    expect(retryForm.elements.find((item: any) => item.name === 'oncall_field_1')).toMatchObject({
+      initial_option: oncallOptionValue(1),
+      required: true,
     });
     expect(retryForm.elements.find((item: any) => item.name === 'oncall_field_0').disabled).toBeUndefined();
+    expect(retryForm.elements.at(-1).columns[0].elements[0]).toMatchObject({
+      form_action_type: 'submit',
+      behaviors: [{ type: 'callback', value: { action: 'oncall_group_form_botmux_submit', draftId: baseDraft.id, version: 3 } }],
+    });
     expect(retryForm.elements.at(-1).columns[0].elements[0].disabled).toBeUndefined();
   });
 });

@@ -75,7 +75,7 @@ export function buildOncallFormCard(draft: OncallFormDraft): string {
             { tag: 'markdown', content: escapeLarkMd(field.label) + (field.required ? " <font color='red'>*</font>" : '') },
             ...help,
             {
-              tag: 'select_static', name: fieldName, required: field.required, width: 'fill',
+              tag: 'select_static', name: fieldName, required: !submitting && field.required, width: 'fill',
               placeholder: plainText(placeholder ?? '请选择'),
               ...(initialOption ? { initial_option: initialOption } : {}),
               ...(submitting ? { disabled: true } : {}),
@@ -90,7 +90,7 @@ export function buildOncallFormCard(draft: OncallFormDraft): string {
           : (typeof field.defaultValue === 'string' ? field.defaultValue : '');
         return [
           {
-            tag: 'input', name: fieldName, required: field.required, label: plainText(field.label), label_position: 'top',
+            tag: 'input', name: fieldName, required: !submitting && field.required, label: plainText(field.label), label_position: 'top',
             max_length: ONCALL_FIELD_LIMIT,
             ...(placeholder ? { placeholder: plainText(placeholder) } : {}),
             ...(defaultValue ? { default_value: defaultValue } : {}),
@@ -101,12 +101,14 @@ export function buildOncallFormCard(draft: OncallFormDraft): string {
         ];
       }),
       // Cancel has its own callback so only confirmation triggers native form validation.
+      // Feishu Card Schema 2.0 requires a form container to retain at least one submit button even while disabled.
       actionRow(
         {
           tag: 'button', name: 'botmux_oncall_submit', type: 'primary', text: confirmText,
+          form_action_type: 'submit',
           ...(submitting
             ? { disabled: true }
-            : { form_action_type: 'submit', behaviors: [{ type: 'callback', value: value('oncall_group_form_botmux_submit') }] }),
+            : { behaviors: [{ type: 'callback', value: value('oncall_group_form_botmux_submit') }] }),
         },
         {
           tag: 'interactive_container', has_border: true, border_color: 'grey', corner_radius: '6px',

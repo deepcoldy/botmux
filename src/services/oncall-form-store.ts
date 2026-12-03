@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLock, withFileLockSync } from '../utils/file-lock.js';
 import { oncallSourceEnabled, OncallGroupStore, sourceGroupChatId, type OncallGroupSource } from './oncall-group-store.js';
-import { resolveOncallGroupTarget } from './oncall-group-client.js';
+import { resolveOncallGroupTarget, sameOncallGroupTarget } from './oncall-group-client.js';
 import type { NativeOncallResultQuery, NativeOncallScan, OncallChoices } from './oncall-platform.js';
 import { nativeFormPolicyMatches, type OncallForwardMode, type OncallGroupPolicy } from './oncall-group-policy.js';
 import type { OncallCardField } from './oncall-custom-form.js';
@@ -123,7 +123,7 @@ export class OncallFormStore {
       const policy = readPolicy(appId);
       const groupChatId = sourceGroupChatId(draft.source);
       if (!oncallSourceEnabled(policy, draft.source) || !nativeFormPolicyMatches(policy, attempt.policyFingerprint, groupChatId)
-        || JSON.stringify(resolveOncallGroupTarget(this.dataDir, appId, policy, groupChatId)) !== draft.targetFingerprint) return;
+        || !sameOncallGroupTarget(resolveOncallGroupTarget(this.dataDir, appId, policy, groupChatId), draft.targetFingerprint)) return;
       const request = new OncallGroupStore(this.dataDir).getRequest(draft.source);
       if (request && request.status !== 'failed') return;
       return attempt;
@@ -174,8 +174,11 @@ export class OncallFormStore {
       const draft = this.read<OncallFormDraft>(file);
       if (!draft || draft.appId !== appId || draft.ownerOpenId !== owner || (draft.closed && !options.allowClosed)
         || (!options.allowExpired && Date.now() - draft.createdAtMs > FORM_LIFETIME_MS)) throw new Error('此表单已失效或不属于当前用户');
-      try { return await operation(draft, () => this.write(file, draft)); }
-      finally { this.write(file, draft); }
+      const before = JSON.stringify(draft);
+      let persisted = false;
+      const persist = () => { persisted = true; this.write(file, draft); };
+      try { return await operation(draft, persist); }
+      finally { if (persisted || JSON.stringify(draft) !== before) this.write(file, draft); }
     }, { maxWaitMs: 30_000 });
   }
 }

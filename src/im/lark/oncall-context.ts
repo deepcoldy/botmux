@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { getBot } from '../../bot-registry.js';
 import { config } from '../../config.js';
 import { readOncallDeploymentEnv } from '../../services/oncall-deployment-config.js';
-import { OncallGroupApiError, resolveOncallGroupTarget, type OncallGroupTarget } from '../../services/oncall-group-client.js';
+import { OncallGroupApiError, resolveOncallGroupTarget, sameOncallGroupTarget, type OncallGroupTarget } from '../../services/oncall-group-client.js';
 import type { OncallFormDraft } from '../../services/oncall-form-store.js';
 import {
   effectiveOncallPolicySnapshot,
@@ -59,7 +59,7 @@ export function assertOncallRouteUnchanged(
   const latestPolicy = getBot(appId).config.oncallGroup;
   if ((source && !oncallSourceEnabled(latestPolicy, source))
     || effectiveOncallPolicySnapshot(latestPolicy, groupChatId) !== expectedPolicySnapshot
-    || JSON.stringify(loadRouteTarget(appId, latestPolicy, groupChatId)) !== expectedTargetFingerprint) {
+    || !sameOncallGroupTarget(loadRouteTarget(appId, latestPolicy, groupChatId), expectedTargetFingerprint)) {
     throw new Error(message);
   }
 }

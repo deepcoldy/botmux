@@ -5,7 +5,7 @@ import { publicReverseProxyBaseUrl } from '../../platform/binding.js';
 import { botmuxOncallFields, botmuxOncallFieldsStructureEqual, extractBotmuxOncallFormValues, serializeBotmuxOncallForm, type BotmuxFormFallbackInfo } from '../../services/oncall-custom-form.js';
 import { readOncallDeploymentEnv } from '../../services/oncall-deployment-config.js';
 import { OncallFormStore, type OncallFormDraft, type OncallNativeSubmissionAttempt } from '../../services/oncall-form-store.js';
-import { createOncallGroup, OncallGroupApiError } from '../../services/oncall-group-client.js';
+import { createOncallGroup, OncallGroupApiError, oncallGroupTargetFingerprint, sameOncallGroupTarget } from '../../services/oncall-group-client.js';
 import {
   effectiveOncallPolicySnapshot,
   nativeFormPolicyFingerprint,
@@ -73,14 +73,14 @@ export async function openOncallForm(source: OncallGroupSource, operator: NonNul
     description,
     oncallUsername: username,
     formVersion: 0,
-    targetFingerprint: JSON.stringify(target),
+    targetFingerprint: oncallGroupTargetFingerprint(target),
     visibility: 'thread',
   });
   await forms.use(source.appId, draft.id, ownerOpenId, async (current, persist) => {
     if (effectiveOncallPolicySnapshot(getBot(source.appId).config.oncallGroup, groupChatId) !== policySnapshot) {
       throw new Error('转人工配置已变更，请重新打开');
     }
-    if (current.targetFingerprint !== JSON.stringify(target)) {
+    if (!sameOncallGroupTarget(current.targetFingerprint, target)) {
       throw new Error('业务目标已变更，请先取消旧表单后重新打开');
     }
     if (!current.nativeEntry && !current.botmuxFields) await prepareOncallFormSelection(current, username);
@@ -334,7 +334,7 @@ export function assertOncallFormCurrent(latest: OncallFormDraft): void {
     && currentRequest?.attemptId === latest.submittingAttemptId
     && currentRequest.status === 'pending');
   if (!classifiedCardPolicy(policy, latest)
-    || (latest.targetFingerprint && latest.targetFingerprint !== JSON.stringify(loadRouteTarget(latest.appId, policy, groupChatId)))
+    || (latest.targetFingerprint && !sameOncallGroupTarget(latest.targetFingerprint, loadRouteTarget(latest.appId, policy, groupChatId)))
     || (latest.nativeEntry && !nativeFormPolicyMatches(policy, latest.nativeEntry.policyFingerprint, groupChatId))
     || (currentRequest && currentRequest.status !== 'failed' && !ownPendingSubmission)) {
     throw new Error('表单配置或请求状态已变更，请重新打开入口');
@@ -440,7 +440,7 @@ export async function handleOncallFormAction(data: CardActionData, appId: string
       }
       const route = readOncallRoutePolicy(appId, source);
       if (!classifiedCardPolicy(route.policy, draft)) throw new Error('转人工配置已变更，请重新打开入口');
-      if (draft.targetFingerprint && draft.targetFingerprint !== JSON.stringify(loadRouteTarget(appId, route.policy, route.groupChatId))) {
+      if (draft.targetFingerprint && !sameOncallGroupTarget(draft.targetFingerprint, loadRouteTarget(appId, route.policy, route.groupChatId))) {
         throw new Error('业务目标已变更，请取消旧表单后重新打开');
       }
       const old = store.getRequest(source);
@@ -504,7 +504,7 @@ export async function handleOncallFormAction(data: CardActionData, appId: string
         // Selection may have loaded while another process claimed this question.
         const currentRoute = readOncallRoutePolicy(appId, source);
         if (!classifiedCardPolicy(currentRoute.policy, draft)
-          || JSON.stringify(loadRouteTarget(appId, currentRoute.policy, route.groupChatId)) !== JSON.stringify(target)) {
+          || !sameOncallGroupTarget(loadRouteTarget(appId, currentRoute.policy, route.groupChatId), target)) {
           throw new Error('配置已变更，请重新打开表单');
         }
         const { fields, reason } = selectedBotmuxForm(currentRoute.effectivePolicy, draft, selection.workflow);
@@ -576,7 +576,7 @@ export async function handleOncallFormAction(data: CardActionData, appId: string
           if (reason) draft.nativeFormReason = reason;
           else delete draft.nativeFormReason;
           clearFormSubmissionState(draft);
-          draft.targetFingerprint = JSON.stringify(target);
+          draft.targetFingerprint = oncallGroupTargetFingerprint(target);
           draft.version++;
           persist();
           return {

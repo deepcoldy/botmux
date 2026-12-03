@@ -3,7 +3,7 @@ import { getBot } from '../../bot-registry.js';
 import { config } from '../../config.js';
 import { readOncallDeploymentEnv } from '../../services/oncall-deployment-config.js';
 import { OncallFormStore, type OncallNativeSubmissionAttempt } from '../../services/oncall-form-store.js';
-import { ONCALL_GROUP_CREATE_TIMEOUT_MS } from '../../services/oncall-group-client.js';
+import { ONCALL_GROUP_CREATE_TIMEOUT_MS, sameOncallGroupTarget } from '../../services/oncall-group-client.js';
 import { nativeFormPolicyMatches } from '../../services/oncall-group-policy.js';
 import {
   OncallGroupStore,
@@ -53,7 +53,7 @@ async function reconcileOncallCreation(source: OncallGroupSource, owns: () => bo
       const latestPolicy = getBot(source.appId).config.oncallGroup;
       return owns()
         && oncallSourceEnabled(latestPolicy, source)
-        && JSON.stringify(loadRouteTarget(source.appId, latestPolicy, sourceGroupChatId(source))) === JSON.stringify(request.creation!.target);
+        && sameOncallGroupTarget(loadRouteTarget(source.appId, latestPolicy, sourceGroupChatId(source)), request.creation!.target);
     };
     if (!allowed()) return;
     const secret = readOncallDeploymentEnv().ONCALL_SERVICE_SECRET?.trim() ?? '';
@@ -92,7 +92,7 @@ async function closeRecoveredOncallForm(source: OncallGroupSource, owns: () => b
         const policy = getBot(draft.appId).config.oncallGroup;
         const groupChatId = sourceGroupChatId(draft.source);
         const targetMismatch = Boolean(draft.targetFingerprint
-          && draft.targetFingerprint !== JSON.stringify(loadRouteTarget(draft.appId, policy, groupChatId)));
+          && !sameOncallGroupTarget(loadRouteTarget(draft.appId, policy, groupChatId), draft.targetFingerprint));
         if (!oncallCardUnchangeable(error) && classifiedCardPolicy(policy, draft) && !targetMismatch) throw error;
         // Card expired/withdrawn or policy changed: settle by closing the draft so the user can reopen from the reply card.
         draft.closed = true;
@@ -131,14 +131,23 @@ export async function reconcileNativeOncallSubmissions(
   }
   for (const candidate of pending) {
     if (!owns()) return;
-    if (scan) {
-      const policy = getBot(appId).config.oncallGroup;
-      const candidateGroupChatId = sourceGroupChatId(candidate.source);
-      const eligible = candidate.nativeSubmission?.attempts.filter(item => nativeFormPolicyMatches(policy, item.policyFingerprint, candidateGroupChatId)) ?? [];
-      if (isRecentHostedSubmission(eligible, Date.now()) !== (scan === 'recent-hosted')) continue;
-    }
+    const candidatePolicy = getBot(appId).config.oncallGroup;
+    const candidateGroupChatId = sourceGroupChatId(candidate.source);
+    const candidateEligible = candidate.nativeSubmission?.attempts.filter(item => nativeFormPolicyMatches(candidatePolicy, item.policyFingerprint, candidateGroupChatId)) ?? [];
+    if (scan && isRecentHostedSubmission(candidateEligible, Date.now()) !== (scan === 'recent-hosted')) continue;
     const key = JSON.stringify([config.session.dataDir, appId, candidate.id]);
     if (Date.now() < (nativeSubmissionChecks.get(key) ?? 0)) continue;
+    let candidateTargetMatches = false;
+    try {
+      candidateTargetMatches = sameOncallGroupTarget(loadRouteTarget(appId, candidatePolicy, candidateGroupChatId), candidate.targetFingerprint);
+    } catch {
+      candidateTargetMatches = false;
+    }
+    if (!classifiedCardPolicy(candidatePolicy, candidate) || !candidateEligible.length || !candidateTargetMatches) {
+      // Policy or route changed after the form was issued; pause quietly until restored or expired.
+      nativeSubmissionChecks.set(key, Date.now() + 60_000);
+      continue;
+    }
     // An overlapping tick must not queue behind the lock and bypass backoff.
     nativeSubmissionChecks.set(key, Infinity);
     let retryAt: number | undefined;
@@ -152,7 +161,7 @@ export async function reconcileNativeOncallSubmissions(
           const policy = getBot(appId).config.oncallGroup;
           if (!owns() || !classifiedCardPolicy(policy, draft)
             || (attempt && !nativeFormPolicyMatches(policy, attempt.policyFingerprint, draftGroupChatId))
-            || JSON.stringify(loadRouteTarget(appId, policy, draftGroupChatId)) !== draft.targetFingerprint) {
+            || !sameOncallGroupTarget(loadRouteTarget(appId, policy, draftGroupChatId), draft.targetFingerprint)) {
             throw new Error('原生提单配置已变化，暂不关联或转交');
           }
         };

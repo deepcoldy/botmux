@@ -1,4 +1,5 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { logger } from '../src/utils/logger.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -353,5 +354,152 @@ describe('oncall multi-route runtime, form isolation, private intake and recover
 
     await reconcileNativeOncallSubmissions('app');
     expect(store.getRequest(dmSource)).toMatchObject({ status: 'succeeded', flowId: '888', openChatId: 'oc_native1001', forwardMode: 'none' });
+  });
+
+  it('matches legacy targetFingerprint key order across single-to-multi-route upgrade and pauses quietly on ineligible drafts', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-06-01T02:00:00Z'));
+    try {
+    mocks.bot.config.oncallGroup = {
+      enabled: true,
+      chatIds: ['oc_corp', 'oc_settle'],
+      privateIntakeChatIds: ['oc_settle'],
+      flowMode: 'classify',
+      formDisplay: 'thread_card',
+      forwardMode: 'merge',
+      routes: [
+        {
+          id: 'rule_corp',
+          chatIds: ['oc_corp'],
+          target: { tenantId: 1001, typeId: 98057, region: 'cn_all' },
+          flowMode: 'classify',
+        },
+        {
+          id: 'rule_settle',
+          chatIds: ['oc_settle'],
+          privateIntakeChatIds: ['oc_settle'],
+          target: { tenantId: 2002 },
+          flowMode: 'classify',
+        },
+      ],
+    };
+    const store = new OncallGroupStore(dir);
+    const forms = new OncallFormStore(dir);
+
+    // 1. Legacy single-route targetFingerprint had endpoint/emailDomain serialized before tenantId/typeId/region.
+    const legacyCorpSource: OncallGroupSource = {
+      ...corpSource,
+      cardJson: JSON.stringify({ schema: '2.0', body: { elements: [] } }),
+    };
+    store.registerTurn('app', legacyCorpSource.sessionId!, legacyCorpSource.questionId, { chatId: legacyCorpSource.chatId });
+    store.recordSource(legacyCorpSource);
+    const legacyTargetFingerprint = JSON.stringify({
+      endpoint: 'https://oncall.example.test/api/inf/v1/chat/',
+      emailDomain: 'example.test',
+      tenantId: 1001,
+      typeId: 98057,
+      region: 'cn_all',
+    });
+    const corpDraft = forms.open({
+      appId: 'app',
+      ownerOpenId: 'ou_owner',
+      source: legacyCorpSource,
+      choices: { regions: { cn_all: [{ id: 101, name: '对公分类', tenant_id: 1001, type_action: 'create_chat', workflow_id: 501 }] } },
+      region: 'cn_all',
+      typeId: 101,
+      priority: 'P2',
+      description: 'legacy',
+      visibility: 'thread',
+      messageId: 'om_legacy_form',
+      targetFingerprint: legacyTargetFingerprint,
+      oncallUsername: 'owner',
+    });
+    const corpSourceLocation = `https://oncall.example.test/chat?bm_form=${corpDraft.id}.0123456789abcdef01234567&tenant=1001`;
+    await forms.use('app', corpDraft.id, 'ou_owner', async current => {
+      current.nativeSubmission = {
+        attempts: [{
+          sourceLocation: corpSourceLocation,
+          username: 'owner',
+          preparedAtMs: Date.now(),
+          policyFingerprint: JSON.stringify({ enabled: true, flowMode: 'classify', formDisplay: 'thread_card', forwardMode: 'merge' }),
+          forwardMode: 'merge',
+          typeId: 101,
+          region: 'cn_all',
+          sidebarLink: { token: 'tok_legacy', href: 'https://applink.feishu.cn/client/web_url/open?url=https%3A%2F%2Foncall.example.test%2Fchat' },
+          hostedSourceLocation: corpSourceLocation,
+        }],
+      };
+    });
+    expect(forms.readNativeSidebarLink('app', corpDraft.id, 'tok_legacy', () => mocks.bot.config.oncallGroup)).toContain('applink.feishu.cn');
+
+    // 2. Public group draft whose group later switched to privateIntakeChatIds should pause quietly without warning spam.
+    const settleSource: OncallGroupSource = {
+      appId: 'app',
+      sessionId: 'sess-switched-private',
+      chatId: 'oc_settle',
+      rootId: 'om_settle_q',
+      messageId: 'om_settle_a',
+      questionId: 'om_settle_q',
+      answer: 'reply',
+      cardJson: JSON.stringify({ schema: '2.0', body: { elements: [] } }),
+    };
+    const settleDraft = forms.open({
+      appId: 'app',
+      ownerOpenId: 'ou_owner',
+      source: settleSource,
+      choices: { regions: { cn: [{ id: 201, name: '结算分类', tenant_id: 2002, type_action: 'create_chat', workflow_id: 601 }] } },
+      region: 'cn',
+      typeId: 201,
+      priority: 'P2',
+      description: 'switched',
+      visibility: 'thread',
+      messageId: 'om_settle_form',
+      targetFingerprint: JSON.stringify(resolveOncallGroupTarget(dir, 'app', mocks.bot.config.oncallGroup, 'oc_settle')),
+      oncallUsername: 'owner',
+    });
+    await forms.use('app', settleDraft.id, 'ou_owner', async current => {
+      current.nativeSubmission = {
+        attempts: [{
+          sourceLocation: `https://oncall.example.test/chat?bm_form=${settleDraft.id}.abcdef0123456789abcdef01&tenant=2002`,
+          username: 'owner',
+          preparedAtMs: Date.now(),
+          policyFingerprint: JSON.stringify({ enabled: true, flowMode: 'classify', formDisplay: 'thread_card', forwardMode: 'merge' }),
+          forwardMode: 'merge',
+          typeId: 201,
+          region: 'cn',
+        }],
+      };
+    });
+
+    vi.setSystemTime(Date.now() + 5_000);
+    const warnings = vi.spyOn(logger, 'warn');
+    fetcher.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.includes('/oncall_flow/list')) {
+        expect(JSON.parse(String(init?.body)).filter_fields).toContainEqual({ field: 'tenant_id', value: [1001], operator: 'in' });
+        return response([{
+          id: 901,
+          tenant_id: 1001,
+          region: 'cn_all',
+          oncall_question_type_id: 101,
+          originator_user: 'owner',
+          stage: 'launch_oncall',
+          chat_id: 'chat_901',
+          source_location: corpSourceLocation,
+          oncall_start_time: '2026-06-01 10:00:03',
+        }]);
+      }
+      if (url.includes('/chat_id_to_open_chat_id')) return response('oc_legacy901');
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    await reconcileNativeOncallSubmissions('app');
+    vi.setSystemTime(Date.now() + 6_000);
+    await reconcileNativeOncallSubmissions('app');
+    expect(store.getRequest(legacyCorpSource)).toMatchObject({ status: 'succeeded', flowId: '901', openChatId: 'oc_legacy901' });
+    expect(store.getRequest(settleSource)).toBeUndefined();
+    expect(warnings).not.toHaveBeenCalledWith(expect.stringContaining('Native submission reconciliation will retry'));
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
