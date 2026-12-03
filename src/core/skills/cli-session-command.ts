@@ -1,5 +1,6 @@
 import { readSessionSkillManifest, SkillManifestReadError, SkillManifestParseError } from './manifest-store.js';
 import { listSkillResources, readSkillEntrypoint, readSkillResource } from './resource-reader.js';
+import { isSafeRedactionCandidate } from './source-health.js';
 import { builtinSkillContent, builtinSkillEntries, isWithheldFromWorkflowNodeSession } from '../../skills/injection-mode.js';
 import type { SessionSkillManifest, SkillDiagnostic, SkillSource } from './types.js';
 import { whiteboardEnabled } from '../../services/whiteboard-store.js';
@@ -304,8 +305,8 @@ const DIAG_PATH_CONTEXT = `(^|[^A-Za-z0-9._/\\\\~-])((?:at|from|for)\\s|:\\s)`;
  *  sentence-ending `.` and the repair guidance that follows it. */
 const SPACED_FINAL_POSIX_PATH_RE = new RegExp(
   `${DIAG_PATH_CONTEXT}(`
-    + `\\/${PATH_SPACED_SEG}(?:\\/${PATH_STRICT_SEG})*`
-    + `|\\/${PATH_STRICT_SEG}(?:\\/${PATH_COMP})*\\/${PATH_SPACED_SEG}(?:\\/${PATH_STRICT_SEG})*`
+    + `\\/${PATH_SPACED_SEG}(?:\\/${PATH_COMP})*`
+    + `|\\/${PATH_STRICT_SEG}(?:\\/${PATH_COMP})*\\/${PATH_SPACED_SEG}(?:\\/${PATH_COMP})*`
     + `)${PATH_SPACED_FINAL_BOUNDARY}`,
   'g',
 );
@@ -315,8 +316,8 @@ const SPACED_FINAL_POSIX_PATH_RE = new RegExp(
  *  Plans.`). */
 const SPACED_FINAL_WINDOWS_PATH_RE = new RegExp(
   `${DIAG_PATH_CONTEXT}([A-Za-z]:[\\\\/]`
-    + `(?:${PATH_SPACED_SEG}(?:[\\\\/]${PATH_STRICT_SEG})*`
-    + `|${PATH_STRICT_SEG}(?:[\\\\/]${PATH_COMP})*[\\\\/]${PATH_SPACED_SEG}(?:[\\\\/]${PATH_STRICT_SEG})*)`
+    + `(?:${PATH_SPACED_SEG}(?:[\\\\/]${PATH_COMP})*`
+    + `|${PATH_STRICT_SEG}(?:[\\\\/]${PATH_COMP})*[\\\\/]${PATH_SPACED_SEG}(?:[\\\\/]${PATH_COMP})*)`
     + `)${PATH_SPACED_FINAL_BOUNDARY}`,
   'g',
 );
@@ -325,7 +326,7 @@ const SPACED_FINAL_WINDOWS_PATH_RE = new RegExp(
  *  diagnostic context (`at file:///home/alice/Acme Confidential Plans.`).
  *  Space-free file URIs keep using FILE_URI_RE below. */
 const SPACED_FINAL_FILE_URI_RE = new RegExp(
-  `${DIAG_PATH_CONTEXT}([Ff][Ii][Ll][Ee]:\\/\\/[^\\s"'\`()<>\\[\\],;]*?${PATH_SPACED_SEG}(?:\\/${PATH_STRICT_SEG})*)${PATH_SPACED_FINAL_BOUNDARY}`,
+  `${DIAG_PATH_CONTEXT}([Ff][Ii][Ll][Ee]:\\/\\/[^\\s"'\`()<>\\[\\],;]*?${PATH_SPACED_SEG}(?:\\/${PATH_COMP})*)${PATH_SPACED_FINAL_BOUNDARY}`,
   'g',
 );
 
@@ -456,6 +457,35 @@ function redactNonUrlSegment(segment: string, knownPaths: readonly string[]): st
   return out;
 }
 
+/** Exact literal source-path candidates recorded by the preflight, longest
+ *  first. The boundary check avoids replacing a prefix of a longer path and
+ *  keeps the sentence-ending `.` and repair guidance intact. */
+function redactExactCandidates(message: string, candidates: readonly string[] | undefined): string {
+  if (!candidates || candidates.length === 0) return message;
+  const ordered = [...candidates]
+    .filter(isSafeRedactionCandidate)
+    .sort((a, b) => b.length - a.length);
+  let out = message;
+  for (const candidate of ordered) {
+    const re = new RegExp(
+      `${PATH_LEFT_BOUNDARY}(${escapeRegExp(candidate)})${PATH_RIGHT_BOUNDARY}`,
+      'g',
+    );
+    out = out.replace(re, (_match, prefix: string) => `${prefix}<path>`);
+  }
+  return out;
+}
+
+/** Redact one diagnostic message: exact internal source paths first, then the
+ *  generic host-path rules for any free text left over. */
+function redactDiagnosticMessage(
+  message: string,
+  manifest: SessionSkillManifest | null,
+  known: KnownHostRedactions = manifestHostPaths(manifest),
+): string {
+  return redactHostPaths(redactExactCandidates(message, manifest?.redactionCandidates), known);
+}
+
 function redactHostPaths(message: string, known: KnownHostRedactions): string {
   // Manifest-owned git source URLs are redacted first, before preserving other http(s) URLs.
   const afterKnownUrls = replaceKnownEntries(message, known.urls);
@@ -545,7 +575,7 @@ function skillListJson(
     level: d.level,
     code: d.code,
     ...(d.skillName ? { skillName: d.skillName } : {}),
-    message: redactHostPaths(typeof d.message === 'string' ? d.message : String(d.message ?? ''), knownPaths),
+    message: redactDiagnosticMessage(typeof d.message === 'string' ? d.message : String(d.message ?? ''), manifest, knownPaths),
   }));
   return JSON.stringify({
     sessionId,
@@ -700,7 +730,7 @@ function unavailableSkillReason(
   const skill = manifest.prioritySkills.find((candidate) => candidate.name === name);
   if (!skill) {
     const skipped = manifest.diagnostics.find((d) => d.skillName === name && d.code === 'skill_source_missing');
-    if (skipped) return `skill ${name} was skipped at session start because its source is unavailable: ${skipped.message}`;
+    if (skipped) return `skill ${name} was skipped at session start because its source is unavailable: ${redactDiagnosticMessage(skipped.message, manifest)}`;
     return null;
   }
   if (skill.snapshotOf || skill.source?.type === 'project') return null;
@@ -709,7 +739,7 @@ function unavailableSkillReason(
   const where = sandboxed ? 'inside this sandboxed session' : 'from this session';
   const failed = manifest.diagnostics.find((d) => d.skillName === skill.name && d.level === 'error'
     && d.code.startsWith('skill_snapshot_'));
-  if (failed) return `skill ${skill.name} is not available ${where}: ${failed.message}`;
+  if (failed) return `skill ${skill.name} is not available ${where}: ${redactDiagnosticMessage(failed.message, manifest)}`;
   if (!sandboxed && err?.code === 'ENOENT') {
     return `skill ${skill.name} (${skill.source?.type ?? 'unknown'}) source path no longer exists (${skill.rootDir}) — `
       + 'reinstall it in copy mode (`botmux skills install <path>` without --link) or run `botmux skills doctor`.';

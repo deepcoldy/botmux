@@ -592,6 +592,139 @@ describe('botmux skill list --json', () => {
     expect(res.stdout).not.toContain('Acme Plans');
   });
 
+  it('redacts multi-spaced source paths and dot/word-boundary tails through the real preflight → manifest chain', () => {
+    const cases = [
+      { name: 'spaced-multi-win', path: 'D:\\Program Files\\Acme Tool\\Confidential Plans' },
+      { name: 'spaced-multi-posix', path: '/work trees/my project/Confidential Plans' },
+      { name: 'spaced-multi-uri', path: 'file:///D:/Program Files/Acme Tool/Confidential Plans' },
+      { name: 'spaced-multi-dot', path: '/home/alice/Acme Corp. Confidential Plans' },
+      { name: 'spaced-multi-words', path: '/home/alice/one two three four five six seven eight' },
+    ];
+    const preflight = filterAvailableSessionSkills({
+      sessionId: 'spaced-multi-e2e',
+      cliId: 'codex',
+      workingDir: '/repo',
+      policyMode: 'priority',
+      prioritySkills: cases.map(({ name, path }) => ({
+        id: name,
+        name,
+        description: name,
+        tags: [],
+        rootDir: path,
+        entrypoint: 'SKILL.md',
+        source: { type: 'local-link' as const, path },
+        priorityReason: 'bot:include',
+      })),
+      diagnostics: [],
+      generatedAt: '2026-12-04T00:00:00.000Z',
+    });
+    expect(preflight.availableSkills).toHaveLength(0);
+    expect(preflight.unavailableSkills).toHaveLength(cases.length);
+    expect(preflight.manifest.redactionCandidates).toEqual(expect.arrayContaining(cases.map(({ path }) => path)));
+    writeSessionSkillManifest(preflight.manifest);
+    const res = runSkillSessionCommand(['list', '--json'], { BOTMUX_SESSION_ID: 'spaced-multi-e2e' });
+    expect(res.code).toBe(0);
+    expect(res.stderr).toBe('');
+    const parsed = parseListJson(res.stdout);
+    expect(parsed.diagnostics).toHaveLength(cases.length);
+    preflight.unavailableSkills.forEach((entry, i) => {
+      const expected = formatUnavailableSkillDiagnostic({ ...entry, sourcePath: '<path>' });
+      expect(parsed.diagnostics[i].message).toBe(expected);
+      expect(parsed.diagnostics[i].message).toContain('at <path>. ');
+      expect(parsed.diagnostics[i].message.endsWith(repairGuidanceForSkill(entry))).toBe(true);
+    });
+    const serialized = JSON.stringify(parsed);
+    for (const { path } of cases) expect(serialized).not.toContain(path);
+    for (const leak of ['Acme', 'Confidential', 'Plans', 'Program Files', 'work trees', 'my project', 'seven eight', 'Corp.', 'file://', 'D:']) {
+      expect(serialized).not.toContain(leak);
+    }
+    expect(parsed).not.toHaveProperty('redactionCandidates');
+    expect(serialized).not.toContain('redactionCandidates');
+    const textRes = runSkillSessionCommand(['list'], { BOTMUX_SESSION_ID: 'spaced-multi-e2e' });
+    expect(textRes.code).toBe(0);
+    expect(textRes.stdout).not.toContain('redactionCandidates');
+    expect(textRes.stdout).not.toContain('Acme');
+  });
+
+  it('falls back to generic multi-spaced path rules for an old manifest without redaction candidates', () => {
+    const paths = [
+      'D:\\Program Files\\Acme Tool\\Confidential Plans',
+      '/work trees/my project/Confidential Plans',
+      'file:///D:/Program Files/Acme Tool/Confidential Plans',
+    ];
+    const diagnostics = paths.map((path, i) => ({
+      level: 'warn' as const,
+      code: 'skill_source_missing',
+      skillName: `legacy-spaced-${i}`,
+      message: formatUnavailableSkillDiagnostic({
+        name: `legacy-spaced-${i}`,
+        sourceType: 'local-link',
+        reason: 'missing_root',
+        detail: 'ENOENT',
+        sourcePath: path,
+      } as never),
+    }));
+    seedManifest({ prioritySkills: [], diagnostics });
+    const res = runSkillSessionCommand(['list', '--json'], ENV);
+    expect(res.code).toBe(0);
+    expect(res.stderr).toBe('');
+    const parsed = parseListJson(res.stdout);
+    expect(parsed.diagnostics).toHaveLength(paths.length);
+    paths.forEach((_path, i) => {
+      expect(parsed.diagnostics[i].message).toBe(formatUnavailableSkillDiagnostic({
+        name: `legacy-spaced-${i}`,
+        sourceType: 'local-link',
+        reason: 'missing_root',
+        detail: 'ENOENT',
+        sourcePath: '<path>',
+      } as never));
+    });
+    const serialized = JSON.stringify(parsed);
+    for (const leak of ['Acme', 'Confidential', 'Plans', 'Program Files', 'work trees', 'my project', 'file://', 'D:']) {
+      expect(serialized).not.toContain(leak);
+    }
+    expect(serialized).not.toContain('redactionCandidates');
+  });
+
+  it('preserves user-source repair guidance while redacting a dotted multi-spaced path', () => {
+    const path = '/home/alice/Acme Corp. Confidential Plans';
+    const preflight = filterAvailableSessionSkills({
+      sessionId: 'spaced-user-guidance',
+      cliId: 'codex',
+      workingDir: '/repo',
+      policyMode: 'priority',
+      prioritySkills: [{
+        id: 'user-spaced',
+        name: 'user-spaced',
+        description: 'user-spaced',
+        tags: [],
+        rootDir: path,
+        entrypoint: 'SKILL.md',
+        source: { type: 'user', root: path },
+        priorityReason: 'bot:include',
+      }],
+      diagnostics: [],
+      generatedAt: '2026-12-04T00:00:00.000Z',
+    });
+    expect(preflight.unavailableSkills).toHaveLength(1);
+    expect(preflight.unavailableSkills[0].sourceType).toBe('user');
+    writeSessionSkillManifest(preflight.manifest);
+    const res = runSkillSessionCommand(['list', '--json'], { BOTMUX_SESSION_ID: 'spaced-user-guidance' });
+    expect(res.code).toBe(0);
+    const parsed = parseListJson(res.stdout);
+    const message = parsed.diagnostics[0].message;
+    expect(message).toBe(formatUnavailableSkillDiagnostic({
+      ...preflight.unavailableSkills[0],
+      sourcePath: '<path>',
+    }));
+    expect(message).toContain('at <path>.');
+    expect(message).toContain('Repair or reinstall the package/source directory that provides "user-spaced"');
+    expect(message).toContain('then restart the session.');
+    expect(message).not.toContain('Confidential');
+    expect(message).not.toContain('Plans');
+    expect(JSON.stringify(parsed)).not.toContain('redactionCandidates');
+  });
+
   it('includes plugin skills resolved through the real plugin resolution and snapshot pipeline', () => {
     const fakeHome = mkdtempSync(join(tmpdir(), 'botmux-skill-plugin-home-'));
     try {

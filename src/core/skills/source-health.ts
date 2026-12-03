@@ -17,6 +17,39 @@ export interface UnavailableSkillEntry {
   detail?: string;
 }
 
+/** Minimum length for an exact redaction candidate. Short strings such as
+ *  `/`, `\`, `.`, `C:\`, or `~/` are never candidates: replacing them would
+ *  corrupt ordinary prose instead of removing a host path. */
+const MIN_REDACTION_CANDIDATE_LENGTH = 4;
+
+/** A safe exact-match candidate must look like a real path/URI and must not be
+ *  a bare root. */
+export function isSafeRedactionCandidate(candidate: unknown): candidate is string {
+  if (typeof candidate !== 'string') return false;
+  if (candidate.length < MIN_REDACTION_CANDIDATE_LENGTH) return false;
+  if (!/[\\/]/.test(candidate)) return false;
+  if (/^[\\/]+$/.test(candidate)) return false;
+  if (/^[A-Za-z]:[\\/]?$/.test(candidate)) return false;
+  if (/^(?:\.{1,2}|~)[\\/]?$/.test(candidate)) return false;
+  return true;
+}
+
+/** Merge internal redaction candidates, dropping unsafe/duplicate entries and
+ *  sorting longest-first so a longer path is claimed before its prefix. */
+export function mergeRedactionCandidates(
+  existing: readonly string[] | undefined,
+  additions: readonly string[] | undefined,
+): string[] {
+  const seen = new Set<string>();
+  const merged: string[] = [];
+  for (const candidate of [...(existing ?? []), ...(additions ?? [])]) {
+    if (!isSafeRedactionCandidate(candidate) || seen.has(candidate)) continue;
+    seen.add(candidate);
+    merged.push(candidate);
+  }
+  return merged.sort((a, b) => b.length - a.length);
+}
+
 export type SkillSourceHealth =
   | { ok: true }
   | { ok: false; reason: SkillSourceIssueReason; detail?: string };
@@ -213,11 +246,16 @@ export function filterAvailableSessionSkills(manifest: SessionSkillManifest): Se
     });
   }
 
+  const redactionCandidates = mergeRedactionCandidates(
+    manifest.redactionCandidates,
+    unavailableSkills.map((entry) => entry.sourcePath),
+  );
   return {
     manifest: {
       ...manifest,
       prioritySkills: availableSkills,
       diagnostics: [...manifest.diagnostics, ...skillDiagnostics],
+      ...(redactionCandidates.length > 0 ? { redactionCandidates } : {}),
     },
     availableSkills,
     unavailableSkills,
