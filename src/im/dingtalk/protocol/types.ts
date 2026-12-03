@@ -30,8 +30,14 @@ export class DingtalkHaltedError extends Error {
 export class DingtalkDeliveryUncertainError extends Error {
   constructor() { super('dingtalk_delivery_unconfirmed'); }
 }
+export type DingtalkChannel = 'stream_open' | 'oauth' | 'session_webhook' | 'proactive';
+export type DingtalkFailureReason = 'proactive_permission_denied' | 'delivery_rejected';
 export class DingtalkRequestRejectedError extends Error {
-  constructor(readonly status: number) { super('dingtalk_request_rejected'); }
+  readonly reasonCode: DingtalkFailureReason;
+  constructor(readonly status: number, readonly channel?: DingtalkChannel, readonly platformCode?: string) {
+    super('dingtalk_request_rejected');
+    this.reasonCode = channel === 'proactive' && status === 403 ? 'proactive_permission_denied' : 'delivery_rejected';
+  }
 }
 /** A preparatory request failed; no business-message POST has been attempted. */
 export class DingtalkRetryableError extends Error {

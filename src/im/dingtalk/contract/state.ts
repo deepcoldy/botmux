@@ -59,6 +59,7 @@ export const taskSchema = z.object({
   message: messageSchema, route: z.string(),
   kind: z.enum(['turn', 'reply', 'management']),
   phase: z.enum(['pending', 'applying', 'running', 'ready', 'sending', 'cancelling', 'isolated', 'done', 'uncertain', 'revoked', 'failed']),
+  failureReason: z.enum(['proactive_permission_denied', 'delivery_rejected']).optional(),
   request: frozenRequest.optional(),
   workspace: dingtalkWorkspaceSchema.optional(),
   management: dingtalkManagementIntentSchema.optional(),

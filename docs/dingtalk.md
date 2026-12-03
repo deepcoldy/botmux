@@ -39,6 +39,8 @@ botmux dingtalk stop --config /absolute/registered/config.json
 
 ### 配置
 
+「回复里隐藏开发机地址」默认开启：回复里的回环地址、开发机主机名和本机网卡地址被隐藏，工作区内的绝对路径转换为相对路径。个人独享机器人如需保留排障链接，可关闭 `hideLocalAddresses`；保存后下一条回复即生效，无需重启。群聊也会看到原文，请只在信任所有收件人时关闭。
+
 可以修改名称、CLI、后端、模型、工作目录、群会话模式和允许名单。模型是手动输入，不启动模型探测进程。工作目录必须是宿主已有绝对目录，保存前解析真实路径；空模型表示使用 CLI 默认值。
 
 管理员名单只读，允许名单不能移除任何既有管理员，也不能含 `*`。身份、凭据来源、专用端口、core 身份和状态目录不允许通过此表单改写。浏览器不接收 Client Secret、密钥文件路径或环境变量值。
@@ -67,6 +69,8 @@ botmux dingtalk stop --config /absolute/registered/config.json
 
 ### 日志
 
+主动发送单聊或群聊消息返回 HTTP 403 时，`botmux dingtalk logs` 和 Dashboard 网关日志会提示检查企业内机器人的主动发送权限。该消息不会重发，Stream 不会因此断开；有效 `sessionWebhook` 上的日常短回复不需要主动发送权限。
+
 可选择网关或专用 core 的 stdout/stderr。每条流最多读取末尾 256 KiB，最多展示 2000 行，并保留截断提示。配置或期望状态 JSON 损坏时，仍可查到安全登记路径内的日志。缺文件不等于离线；软链、非普通文件不会被当作日志读取。
 
 日志可能含任务内容，仅供宿主管理员排障；对外分享前应自行脱敏。
@@ -84,5 +88,7 @@ botmux dingtalk stop --config /absolute/registered/config.json
 ## 验收状态
 
 截图来自隔离 HOME、假身份和模拟 API 的真实浏览器组件渲染，不包含真实租户或凭据。离线验收另覆盖真实 Dashboard 进程的鉴权、CSRF、请求体限制和其它平台快照兼容。
+
+**离线全进程回归**：在仓库根目录使用 `bun scripts/fenced-run.ts -- bun test ./test/dingtalk-sim.integration.test.ts`，或 `bun scripts/fenced-run.ts -- node node_modules/vitest/vitest.mjs run test/dingtalk-sim.integration.test.ts`。需要 Node、Bun、已安装的仓库依赖，以及可以创建 PTY、绑定环回端口、检查子进程的 macOS/Linux 宿主。该测试临时编译当前源码，运行真实配对向导、Fleet、网关、专用 core 和 Dashboard；只有模型 CLI 和钉钉平台是夹具。所有钉钉请求通过测试专用的传输注入发送到本地端口，不需要钉钉凭据、系统证书或 hosts 改动。
 
 上线前仍须在目标租户逐项验证：应用发布和权限、私聊与群 `@`、挑战配对、长任务的回复地址过期回退、断线恢复、启停和单实例约束。不要把离线用例或页面截图当作真实钉钉收发已通过。

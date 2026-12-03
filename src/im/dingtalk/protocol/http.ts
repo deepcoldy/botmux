@@ -1,7 +1,7 @@
-import { DingtalkDeliveryUncertainError, DingtalkRequestRejectedError } from './types.js';
+import { DingtalkDeliveryUncertainError, DingtalkRequestRejectedError, type DingtalkChannel } from './types.js';
 
 /** Bounded streaming read: response.text() would allocate unbounded input first. */
-export async function boundedJson(response: Response): Promise<Record<string, unknown>> {
+export async function boundedJson(response: Response, limit = 1024 * 1024): Promise<Record<string, unknown>> {
   const reader = response.body?.getReader();
   if (!reader) throw new DingtalkDeliveryUncertainError();
   const chunks: Uint8Array[] = [];
@@ -11,14 +11,14 @@ export async function boundedJson(response: Response): Promise<Record<string, un
       const next = await reader.read();
       if (next.done) break;
       size += next.value.byteLength;
-      if (size > 1024 * 1024) throw new DingtalkDeliveryUncertainError();
-      chunks.push(next.value);
+      if (size > limit) throw new DingtalkDeliveryUncertainError();
+      if (next.value.byteLength) chunks.push(next.value);
     }
     const value: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error();
     return value as Record<string, unknown>;
   } catch {
-    await reader.cancel().catch(() => {});
+    void reader.cancel().catch(() => {});
     throw new DingtalkDeliveryUncertainError();
   } finally { reader.releaseLock(); }
 }
@@ -30,6 +30,7 @@ export async function postDingtalkJson(
   body: unknown,
   token?: string,
   signal?: AbortSignal,
+  channel?: DingtalkChannel,
 ): Promise<Record<string, unknown>> {
   let response: Response;
   try {
@@ -44,8 +45,12 @@ export async function postDingtalkJson(
     });
   } catch { throw new DingtalkDeliveryUncertainError(); }
   if (response.status >= 400 && response.status < 500) {
-    await response.body?.cancel().catch(() => {});
-    throw new DingtalkRequestRejectedError(response.status);
+    let platformCode: string | undefined;
+    try {
+      const { code } = await boundedJson(response, 16 * 1024);
+      if (typeof code === 'string' && code.length > 0 && code.length <= 128 && !/[^A-Za-z0-9._-]/.test(code)) platformCode = code;
+    } catch {}
+    throw new DingtalkRequestRejectedError(response.status, channel, platformCode);
   }
   if (!response.ok) {
     await response.body?.cancel().catch(() => {});

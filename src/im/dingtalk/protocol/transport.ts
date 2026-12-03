@@ -78,7 +78,7 @@ export class DingtalkStream {
             clientId: this.options.clientId, clientSecret: secret,
             subscriptions: [{ type: 'CALLBACK', topic: ROBOT_TOPIC }],
             ua: 'botmux-dingtalk/1',
-          }, undefined, signal);
+          }, undefined, signal, 'stream_open');
         if (signal.aborted) break;
         const url = dingtalkSocketUrl(opened.endpoint, opened.ticket);
         await this.connect(url, signal, () => { attempt = 0; this.notify('connected'); });
