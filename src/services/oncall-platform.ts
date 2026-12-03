@@ -187,8 +187,6 @@ export interface NativeOncallResultQuery {
   preparedAtMs?: number;
   hostedSourceLocation?: string;
   receipt?: { flowId: string; openChatId: string };
-  /** Caller-verified: no other overlapping native draft exists for this (tenant, user). */
-  allowOriginOnlyChannelMatch?: boolean;
 }
 export interface NativeOncallResult { flowId: string; openChatId: string; handoffAtMs: number }
 export interface NativeOncallResultCandidate<T extends NativeOncallResultQuery = NativeOncallResultQuery> {
@@ -229,14 +227,6 @@ function parsePlatformTimeMs(value: unknown): number | undefined {
   return Number.isFinite(parsed) ? parsed : undefined;
 }
 
-function isStrippedOriginSource(value: unknown, expectedOrigin: string): boolean {
-  if (typeof value !== 'string') return false;
-  let actual: URL;
-  try { actual = new URL(value); } catch { return false; }
-  return actual.origin === expectedOrigin && (actual.pathname === '/' || actual.pathname === '')
-    && !actual.search && !actual.hash;
-}
-
 function nativeSourceMatcher(query: NativeOncallResultQuery) {
   const source = new URL(query.sourceLocation);
   const formId = source.searchParams.get('bm_form');
@@ -244,32 +234,21 @@ function nativeSourceMatcher(query: NativeOncallResultQuery) {
   // Oncall stamps `source_type` when an unsubmitted platform draft flow is
   // first opened and keeps it if a later topic or category reuses that flow at
   // handoff, while `source_location` is captured from the submitting page.
-  // Therefore a stale `source_type` must not veto a self-consistent marked URL,
-  // and `source_type` may only identify an origin-stripped ticket when the
-  // caller verified no competing native draft exists for this user and target.
+  // Therefore a stale `source_type` must not veto a self-consistent marked URL.
+  // An origin-stripped source carries no deterministic form identity; such rows
+  // stay unclaimed and are handled manually rather than guessed from a channel.
   const conflictingChannel = (value: unknown) =>
     typeof value === 'string' && /^botmux_[a-f0-9]{24}$/.test(value) && value !== tag;
   return {
     formId,
-    matches(value: unknown, channel: unknown, createTime?: unknown): boolean {
+    matches(value: unknown, channel: unknown): boolean {
       if (!formId) return !conflictingChannel(channel) && value === query.sourceLocation;
       if (typeof value !== 'string') return false;
       let actual: URL;
       try { actual = new URL(value); } catch { return false; }
-      if (actual.origin === source.origin && actual.pathname === source.pathname
+      return actual.origin === source.origin && actual.pathname === source.pathname
         && actual.searchParams.getAll('bm_form').length === 1 && actual.searchParams.get('bm_form') === formId
-        && !actual.searchParams.getAll('bizFrom').some(conflictingChannel)) {
-        return true;
-      }
-      if (query.allowOriginOnlyChannelMatch && tag && channel === tag
-        && isStrippedOriginSource(value, source.origin)) {
-        if (query.preparedAtMs !== undefined && createTime !== undefined && createTime !== null && createTime !== '') {
-          const createdMs = parsePlatformTimeMs(createTime);
-          if (createdMs === undefined || createdMs < Math.floor(query.preparedAtMs / 1000) * 1000) return false;
-        }
-        return true;
-      }
-      return false;
+        && !actual.searchParams.getAll('bizFrom').some(conflictingChannel);
     },
   };
 }
@@ -328,7 +307,7 @@ export async function readNativeOncallResultCandidates<T extends NativeOncallRes
     const matches = sources.map((source, index) => {
       const expectedSource = exactSources[index];
       return (!exactSource || !expectedSource || row?.source_location === expectedSource)
-        && source.matches(row?.source_location, row?.source_type, row?.create_time);
+        && source.matches(row?.source_location, row?.source_type);
     });
     if (!matches.some(Boolean)) return;
     if (row.tenant_id !== target.tenantId || row.originator_user !== username || row.stage !== 'launch_oncall'
@@ -418,6 +397,6 @@ export async function readNativeOncallResultCandidates<T extends NativeOncallRes
     if (attempt.receipt && (attempt.receipt.flowId !== result.flowId || attempt.receipt.openChatId !== openChatId)) {
       return false;
     }
-    return nativeSourceMatcher(attempt).matches(row.source_location, row.source_type, row.create_time);
+    return nativeSourceMatcher(attempt).matches(row.source_location, row.source_type);
   }).map(attempt => ({ attempt, result }));
 }

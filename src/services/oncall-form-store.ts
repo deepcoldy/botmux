@@ -61,10 +61,7 @@ export interface OncallFormDraft {
   visibility?: 'private' | 'thread';
   publishStartedAtMs?: number;
   messageId?: string;
-  /** True once any native sidebar link was issued for this draft (retained after cancellation). */
-  nativeLinkIssued?: boolean;
   closed?: boolean;
-  closedAtMs?: number;
   createdAtMs: number;
 }
 
@@ -149,41 +146,6 @@ export class OncallFormStore {
       }
     }
     return ids;
-  }
-  /**
-   * Returns true if another native-sidebar draft for the same (appId, target, username)
-   * could overlap this draft's window and reuse its `bizFrom` / `source_type` channel
-   * on a different topic. Fails closed (returns true) on unreadable files.
-   */
-  hasCompetingNativeDraft(appId: string, draftId: string, targetFingerprint: string | undefined, username: string, preparedAtMs: number): boolean {
-    if (!targetFingerprint || !username) return true;
-    let files: string[];
-    try { files = readdirSync(this.directory); }
-    catch (error: any) { return error?.code !== 'ENOENT'; }
-    for (const name of files) {
-      if (!name.endsWith('.json')) continue;
-      let other: OncallFormDraft | undefined;
-      try { other = this.read<OncallFormDraft>(join(this.directory, name)); }
-      catch { return true; }
-      if (!other || other.appId !== appId || !other.id || other.id === draftId) continue;
-      if (other.targetFingerprint !== targetFingerprint) continue;
-      const sameUser = other.oncallUsername === username
-        || other.nativeSubmission?.attempts.some(item => item.username === username);
-      if (!sameUser) continue;
-      const hadNative = other.nativeLinkIssued === true || Boolean(other.nativeFormLink)
-        || Boolean(other.nativeEntry) || Boolean(other.nativeSubmission?.attempts.length);
-      if (!hadNative) continue;
-      if (other.createdAtMs >= preparedAtMs) return true;
-      if (preparedAtMs - other.createdAtMs < FORM_LIFETIME_MS) {
-        const closedBefore = other.closed === true && (
-          other.closedAtMs !== undefined
-            ? other.closedAtMs < preparedAtMs
-            : other.nativeSubmission?.completed === true
-        );
-        if (!closedBefore) return true;
-      }
-    }
-    return false;
   }
   pendingNativeSubmissions(appId: string): OncallFormDraft[] {
     let files: string[];

@@ -300,81 +300,24 @@ describe('native submission completion', () => {
     expect(mocks.merge).not.toHaveBeenCalled();
   });
 
-  it('reconciles an origin-stripped direct submission via its unique source_type when no competing draft exists', async () => {
+  it('does not claim an origin-stripped ticket from its channel alone (pure-origin fallback withdrawn)', async () => {
+    // The origin-only auto-claim was withdrawn after independent review: its
+    // uniqueness precondition could not cover cross-app competing drafts or the
+    // generic answer-card native entries (which carry no bm_form and live outside
+    // the form-draft store). A matching channel tag plus a fresh create_time is
+    // therefore insufficient; a source URL without the form marker stays unbound
+    // and the card is retained for manual handling.
     const d = await open();
     submitted(d);
     const attempt = d.nativeSubmission.attempts[0]!;
-    const channel = new URL(attempt.sourceLocation).searchParams.get('bizFrom');
-    rows[0].source_type = channel;
+    rows[0].source_type = new URL(attempt.sourceLocation).searchParams.get('bizFrom');
     rows[0].source_location = 'https://oncall.example.test/';
     rows[0].create_time = new Date(started + 1000).toISOString();
     await reconcileAndDeliver();
-    expect(new OncallGroupStore(dir).getRequest(source)).toMatchObject({
-      status: 'succeeded', flowId: '1234', openChatId: 'oc_destination',
-    });
-    expect(mocks.update.mock.calls.some(([, message, card]) => message === source.messageId && card.includes('进入人工 Oncall 群'))).toBe(true);
-    expect(mocks.merge).toHaveBeenCalledOnce();
-    expect((await current(d)).nativeSubmission?.completed).toBe(true);
-    expect((await current(d)).closedAtMs).toBeGreaterThanOrEqual(started);
-  });
-
-  it('allows origin-stripped channel match on a later topic after an earlier draft already completed', async () => {
-    const first = await open();
-    submitted(first);
-    await reconcileAndDeliver();
-    expect((await current(first)).nativeSubmission?.completed).toBe(true);
-
-    const secondSource = { ...source, sessionId: 'session-b', rootId: 'om_bq', questionId: 'om_bq', messageId: 'om_ba' };
-    const groups = new OncallGroupStore(dir);
-    groups.registerTurn(appId, secondSource.sessionId, secondSource.questionId);
-    groups.recordSource({ ...secondSource, cardJson: JSON.stringify({ schema: '2.0', body: { elements: [] } }) });
-    mocks.thread.mockResolvedValue({ verifiedThread: true, messages: [
-      { message_id: 'om_bq', create_time: String(started + 50_000) },
-      { message_id: 'om_ba', create_time: String(started + 51_000) },
-    ] });
-    vi.setSystemTime(started + 60_000);
-    const second = await open(secondSource);
-    const attempt = second.nativeSubmission.attempts[0]!;
-    rows = [{
-      id: 5678, tenant_id: 12, originator_user: 'actor', oncall_question_type_id: 34, region: 'cn',
-      stage: 'launch_oncall', chat_id: '9876543210',
-      source_type: new URL(attempt.sourceLocation).searchParams.get('bizFrom'),
-      source_location: 'https://oncall.example.test/',
-      create_time: new Date(started + 61_000).toISOString(),
-      update_time: new Date(started + 62_000).toISOString(),
-      create_chat_time: new Date(started + 62_000).toISOString(),
-    }];
-    vi.setSystemTime(started + 65_000);
-    await reconcileAndDeliver();
-    expect(groups.getRequest(secondSource)).toMatchObject({ status: 'succeeded', flowId: '5678', openChatId: 'oc_destination' });
-    expect(mocks.merge).toHaveBeenCalledTimes(2);
-  });
-
-  it('refuses origin-stripped channel match when the platform ticket predates the attempt or a competing draft was later cancelled', async () => {
-    const first = await open();
-    submitted(first);
-    const attempt = first.nativeSubmission.attempts[0]!;
-    rows[0].source_type = new URL(attempt.sourceLocation).searchParams.get('bizFrom');
-    rows[0].source_location = 'https://oncall.example.test/';
-    // Default submitted() has create_time = started - 45_000 (< preparedAtMs), so it must not match.
-    await reconcileAndDeliver();
     expect(new OncallGroupStore(dir).getRequest(source)).toBeUndefined();
-
-    // Even with a fresh create_time, opening and cancelling a second native draft for the same user blocks fallback.
-    const other = { ...source, sessionId: 'session-b', rootId: 'om_bq', questionId: 'om_bq', messageId: 'om_ba' };
-    const groups = new OncallGroupStore(dir);
-    groups.registerTurn(appId, other.sessionId, other.questionId);
-    groups.recordSource({ ...other, cardJson: JSON.stringify({ schema: '2.0', body: { elements: [] } }) });
-    vi.setSystemTime(started + 1000);
-    const second = await open(other);
-    await handleOncallFormAction({ operator: { open_id: 'ou_actor' }, context: { open_chat_id: other.chatId, open_message_id: second.messageId },
-      action: { value: { action: 'oncall_group_form_cancel', draftId: second.id, version: second.version } } } as any, appId);
-    rows[0].create_time = new Date(started + 2000).toISOString();
-    vi.setSystemTime(started + 25_000);
-    await reconcileAndDeliver();
-    expect(groups.getRequest(source)).toBeUndefined();
-    expect(groups.getRequest(other)).toBeUndefined();
+    expect(mocks.update).not.toHaveBeenCalled();
     expect(mocks.merge).not.toHaveBeenCalled();
+    expect((await current(d)).nativeSubmission?.completed).toBeFalsy();
   });
 
   it('leaves the source untouched when the ticket carries a conflicting form identity', async () => {
