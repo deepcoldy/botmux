@@ -1091,4 +1091,22 @@ describe('folded HTTP merged-turn fanout settlement (PR #4444 R1 blocker)', () =
     expect(ds.pendingWaitPromises!.has('trg_silent_wait_B')).toBe(false);
     expect(recordTerminalFailureStrictMock).not.toHaveBeenCalled();
   });
+
+  it('durably settles a nothing_to_send member after daemon restart with no in-memory projection', async () => {
+    const ds = makeDs();
+    ds.session.chatId = ds.chatId = 'http_async_fixture';
+    // Post-restart state: the in-memory projection Map is empty while the
+    // durable async-trigger store still holds the pending row (recordPending
+    // at dispatch). The nothing_to_send terminal must still write a strict
+    // completed-empty terminal, otherwise the poller keeps returning running.
+    ds.asyncTriggerResults = new Map();
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+
+    (ds.worker as any).emit('message', terminalMsg('trg_silent_restart_B', { outputDisposition: 'nothing_to_send' }));
+
+    await vi.waitFor(() => expect(recordCompletedStrictMock).toHaveBeenCalledWith(
+      'sid-async-settle', 'trg_silent_restart_B', '', expect.any(Number), 'app_test',
+    ));
+    expect(recordTerminalFailureStrictMock.mock.calls.filter(call => call[1] === 'trg_silent_restart_B')).toEqual([]);
+  });
 });

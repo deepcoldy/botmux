@@ -33823,6 +33823,35 @@ function setupWorkerHandlers(
             // concurrent sibling keyed turn's convergence entry is untouched.
             ds.idempotentAsyncTurns?.delete(msg.turnId);
             logger.info(`[${t}] Settled async HTTP turn ${msg.turnId.substring(0, 8)} completed (empty output; nothing-to-send)`);
+          } else if (!pendingAsync && virtualDeliverySinkForChatId(ds.chatId) === 'http_async') {
+            // Daemon restart (or an unhydrated projection): the in-memory Map
+            // has no entry for this turn while the durable trigger row is still
+            // pending. Settle completed-empty via the STRICT write so a
+            // restarted resolver reads a terminal instead of polling running
+            // forever — the same virtual-sink strict fallback the
+            // boundary_unobserved arm uses for its failure terminal.
+            const completedAt = Date.now();
+            rememberHttpTerminal(ds, msg.turnId);
+            try {
+              const outcome = asyncTriggerStore.recordCompletedStrict(
+                ds.session.sessionId, msg.turnId, '', completedAt, ds.larkAppId,
+              );
+              if (outcome === 'terminal') {
+                // Durable already holds a terminal (racing final/failure); drop
+                // any stale projection so trigger-result reads the durable proof.
+                ds.asyncTriggerResults?.delete(msg.turnId);
+              }
+              ds.idempotentAsyncTurns?.delete(msg.turnId);
+              logger.info(`[${t}] Settled async HTTP turn ${msg.turnId.substring(0, 8)} completed-empty (nothing-to-send durable fallback)`);
+            } catch (err) {
+              logger.error(
+                `[${t}] Failed to persist nothing-to-send completion for `
+                + `${msg.turnId.substring(0, 8)}: ${err instanceof Error ? err.message : String(err)}`,
+              );
+              failCloseSessionAfterAsyncPersistFailure(
+                ds, msg.turnId, 'nothing-to-send completion persist failure',
+              );
+            }
           }
         }
         // Resolve the terminal-strip route once and share it with the legacy
