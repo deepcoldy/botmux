@@ -39,6 +39,7 @@ export function botProfileSectionSupported(
   if (section.provider) return section.provider === caps.provider && caps.platformSections;
   if (section.id === 'agent') return caps.agent;
   if (section.id === 'working-dir') return caps.workingDirectory;
+  if (section.id === 'oncall-self-improve') return caps.provider === 'lark' && caps.workingDirectory;
   if (section.id === 'role') return caps.role;
   if (section.id === 'backend') return caps.backend;
   if (section.tab === 'sessions') return caps.sessions;

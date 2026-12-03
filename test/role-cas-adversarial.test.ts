@@ -56,9 +56,9 @@ function request(body: unknown, pause?: () => Promise<void>): any {
     yield bytes.subarray(middle);
   } };
 }
-async function call(body?: unknown, pause?: () => Promise<void>, field = 'role') {
+async function call(body?: unknown, pause?: () => Promise<void>, field = 'role', dataDir = state.dataDir) {
   const res: any = { status: 0, body: '', setHeader() {}, writeHead(status: number) { this.status = status; }, end(body: string) { this.body = body; } };
-  await route(request(body, pause), res, new URL(`http://localhost/api/team/local-bots/cli_test/${field}`), { dataDir: state.dataDir });
+  await route(request(body, pause), res, new URL(`http://localhost/api/team/local-bots/cli_test/${field}`), { dataDir });
   return { status: res.status, ...JSON.parse(res.body) };
 }
 beforeEach(() => {
@@ -114,6 +114,42 @@ describe('role condition request-stream review', () => {
     expect(result.error).toBe('role_read_failed');
     expect(readFileSync(rolePath, 'utf-8')).toBe('original');
     expect(readFileSync(metaPath, 'utf-8')).toBe(malformed);
+  });
+
+  it('displays the requested data directory and falls back even when default metadata is valid', async () => {
+    await call({ role: 'default installation', injectMode: 'once' });
+    const otherDir = join(state.dataDir, 'alternate-installation');
+    const roles = join(otherDir, 'team-roles');
+    mkdirSync(roles, { recursive: true });
+    writeFileSync(join(otherDir, 'bots-info.json'), readFileSync(join(state.dataDir, 'bots-info.json')));
+    writeFileSync(join(roles, 'cli_test.md'), 'alternate role');
+    writeFileSync(join(roles, 'cli_test.meta.json'), '{"inject":');
+    expect(await call(undefined, undefined, 'role', otherDir)).toMatchObject({
+      status: 200, role: 'alternate role', injectMode: 'every',
+    });
+    expect(await call()).toMatchObject({ role: 'default installation', injectMode: 'once' });
+  });
+
+  it('uses the alternate directory for both values in a conditional PUT', async () => {
+    await call({ role: 'default installation', injectMode: 'every' });
+    const otherDir = join(state.dataDir, 'alternate-installation');
+    mkdirSync(otherDir);
+    writeFileSync(join(otherDir, 'bots-info.json'), readFileSync(join(state.dataDir, 'bots-info.json')));
+    await call({ role: 'alternate role', injectMode: 'once' }, undefined, 'role', otherDir);
+    expect(await call({ role: 'replacement', expectedRole: 'alternate role', expectedInjectMode: 'once' },
+      undefined, 'role', otherDir)).toMatchObject({ status: 200, role: 'replacement', injectMode: 'once' });
+    expect(await call()).toMatchObject({ role: 'default installation', injectMode: 'every' });
+  });
+
+  it('classifies an unreadable role as a read failure and preserves the mode', async () => {
+    await call({ role: 'original', injectMode: 'once' });
+    const rolePath = join(state.dataDir, 'team-roles', 'cli_test.md');
+    unlinkSync(rolePath);
+    mkdirSync(rolePath);
+    const result = await call({ role: 'replacement', injectMode: 'every', expectedRole: '', expectedInjectMode: 'once' });
+    expect(result).toMatchObject({ status: 500, error: 'role_read_failed' });
+    expect(statSync(rolePath).isDirectory()).toBe(true);
+    expect(readTeamRoleInjectModeStrict('cli_test')).toBe('once');
   });
 
   it('accepts an explicit valid every value in the sidecar', async () => {

@@ -143,6 +143,7 @@ export function parseAntigravityInsight(path: string, opts: InsightReaderOptions
   const spans: RawInsightSpan[] = [];
   const pending: RawInsightSpan[] = [];
   const turnPrompts: InsightParseResult['turnPrompts'] = [];
+  const turnActivityMs: Array<number | undefined> = [];
   let currentTurn = -1;
   let firstEventMs: number | undefined;
 
@@ -151,6 +152,7 @@ export function parseAntigravityInsight(path: string, opts: InsightReaderOptions
     if (ms !== undefined) firstEventMs = firstEventMs === undefined ? ms : Math.min(firstEventMs, ms);
     if (entry?.source === 'USER_EXPLICIT' && entry?.type === 'USER_INPUT') {
       currentTurn++;
+      turnActivityMs[currentTurn] = ms;
       const preview = safePromptPreview(extractPrompt(entry.content), opts.promptMax);
       if (preview) turnPrompts[currentTurn] = preview;
       continue;
@@ -216,5 +218,6 @@ export function parseAntigravityInsight(path: string, opts: InsightReaderOptions
     asOf: read.asOf,
     firstEventMs,
     turnPrompts,
+    turnActivityMs,
   };
 }
