@@ -427,6 +427,38 @@ describe('real CLI send into a running reply card', () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
+  it('applies modelDisplayNames on the no-daemon send fallback footer', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-footer-display-name-'));
+    const dataDir = join(root, 'data');
+    try {
+      writeFileSync(join(root, 'bots.json'), JSON.stringify([{
+        larkAppId: key.larkAppId, larkAppSecret: 'test-secret', cliId: 'codex',
+        modelDisplayNames: { 'selected-model': 'Readable Model' },
+      }]));
+      seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
+        sessionId: key.sessionId, status: 'active', cliId: 'codex', cliSessionId: 'native_reply',
+        model: 'selected-model', reasoningEffort: 'high',
+        larkAppId: key.larkAppId, chatId: 'oc_test', rootMessageId: 'om_root', scope: 'thread', chatType: 'group', workingDir: root,
+      } });
+      const result = await runCaptureCli(['send', '--no-mention', '--response-kind', 'final', 'Answer with a mapped model label'], {
+        cwd: fileURLToPath(new URL('..', import.meta.url)),
+        env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+          BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId },
+        timeout: 60_000,
+      });
+      expect(result.status, String(result.stderr)).toBe(0);
+      const captured = String(result.stdout).split('\n').filter(line => line.startsWith('CAPTURE_REPLY='))
+        .map(line => JSON.parse(line.slice('CAPTURE_REPLY='.length)));
+      expect(captured).toHaveLength(1);
+      const card = JSON.parse(captured[0].body.content);
+      const footer = card.body.elements.find((e: any) => e.element_id === 'botmux_reply_footer');
+      expect(footer, 'reply footer should be rendered with the default footer policy').toBeDefined();
+      const footerText = String(footer.content).replace(/ /g, ' ');
+      expect(footerText).toContain('**Readable Model**');
+      expect(footerText).not.toContain('**selected-model**');
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 60_000);
+
   it.concurrent.each<{
     cliId: string; args: string[]; senderIsBot: boolean | undefined; merged: boolean;
     sandbox?: boolean; sandboxEnv?: NodeJS.ProcessEnv; reserveCard?: boolean; oncall?: boolean;
@@ -1043,6 +1075,50 @@ describe('normal CLI send reply rendering snapshot', () => {
       expect(card.includes('](https://m-example.botmux.example/)')).toBe(!hidden);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
+
+  it('binds the local display map and keeps effort source on a successful old-daemon render snapshot', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-send-render-ipc-map-'));
+    const dataDir = join(root, 'data');
+    try {
+      mkdirSync(join(root, '.botmux'), { recursive: true, mode: 0o700 });
+      writeFileSync(join(root, '.botmux', '.dashboard-secret'), 'host-secret', { mode: 0o600 });
+      writeFileSync(join(root, 'bots.json'), JSON.stringify([{
+        larkAppId: key.larkAppId, larkAppSecret: 'test-secret', cliId: 'codex',
+        modelDisplayNames: { 'selected-model': 'Readable Model' },
+      }]));
+      seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
+        sessionId: key.sessionId, status: 'active', cliId: 'codex', larkAppId: key.larkAppId,
+        chatId: 'oc_test', rootMessageId: 'om_root', scope: 'thread', chatType: 'group', workingDir: root,
+      } });
+      mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+      writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify({ sessionId: key.sessionId, turnId: key.turnId }));
+      // An older daemon answers /reply-render-snapshot successfully but returns
+      // a raw model snapshot (no modelDisplayName) with the last-execution source.
+      const result = await runCaptureCli(['send', '--no-mention', '--response-kind', 'final', 'IPC MAPPED BODY'], {
+        cwd: fileURLToPath(new URL('..', import.meta.url)),
+        env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+          BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId,
+          BOTMUX_DAEMON_IPC_PORT: '7951',
+          BOTMUX_TEST_REPLY_RENDER_SNAPSHOT: JSON.stringify({
+            usage: { context: null, tokens: null, model: 'selected-model', reasoningEffort: 'high', reasoningEffortSource: 'last-execution' },
+            footerPreferences: { replyFooterEnabled: true },
+          }) },
+        timeout: 60_000,
+      });
+      expect(result.status, String(result.stderr)).toBe(0);
+      expect(String(result.stdout)).toContain('CAPTURE_RENDER_QUERY=');
+      const captured = String(result.stdout).split('\n').filter(line => line.startsWith('CAPTURE_REPLY='))
+        .map(line => JSON.parse(line.slice('CAPTURE_REPLY='.length)));
+      expect(captured).toHaveLength(1);
+      const card = JSON.parse(captured[0].body.content);
+      const footer = card.body.elements.find((e: any) => e.element_id === 'botmux_reply_footer');
+      expect(footer, 'footer should render with replyFooterEnabled').toBeDefined();
+      const footerText = String(footer.content).replace(/ /g, ' ');
+      expect(footerText).toContain('**Readable Model**');
+      expect(footerText).toMatch(/最近执行|last run/);
+      expect(footerText).not.toContain('**selected-model**');
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 60_000);
 });
 
 describe('CLI local fallback snapshot selects the host console entry', () => {

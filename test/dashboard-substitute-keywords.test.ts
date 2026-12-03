@@ -53,6 +53,22 @@ describe('substitute keyword editor', () => {
     expect(patchBot).toHaveBeenCalledWith('app_test', { substituteMode: expect.objectContaining({ keywords: ['独立卡', 'Oncall'] }) });
   });
 
+  it('saves the peer switch and sender list separately from substitute targets', async () => {
+    await render();
+    const control = renderer.root.findByProps({ 'data-action': 'toggle-substitute-ignore-mutual' });
+    const list = renderer.root.findByProps({ 'data-input': 'substituteIgnoredSenders' });
+    expect(control.props.checked).toBe(false);
+    await act(async () => control.props.onChange({ currentTarget: { checked: true }, target: { checked: true } }));
+    await act(async () => list.props.onChange({ currentTarget: { value: 'ou_person, colleague@example.com' } }));
+    replyWith();
+    await act(async () => renderer.root.findByProps({ 'data-action': 'save-substitute-mode' }).props.onClick());
+    expect(sendJson).toHaveBeenCalledWith('PUT', expect.any(String), expect.objectContaining({
+      ignoreMentionsBetweenTargets: true, ignoredSenderOpenIds: ['ou_person', 'colleague@example.com'],
+      targets: bot.substituteMode!.targets,
+    }));
+    expect(list.props.value).toBe('');
+  });
+
   it('clears keywords and follows config refreshes without retaining a previous bot value', async () => {
     await render();
     replyWith();

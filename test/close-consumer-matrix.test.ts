@@ -256,7 +256,7 @@ const CONSUMERS: Record<string, Rule> = {
     why: 'Assistant-mode owner left / mode enabled: stops workers that cannot be suspended; '
       + 'no UI is waiting, the wrapper logs refusal and residual.',
   },
-  'daemon.ts::handleThreadReplyAdmitted::closeSession': {
+  'daemon.ts::handleThreadReplyAdmittedInner::closeSession': {
     category: 'user_surface',
     why: '`@session fresh` (dispatch --into --session-mode fresh) on a live topic session: a refusal '
       + 'keeps the session and replies error + remote taskId in the topic; a residual is replied with '

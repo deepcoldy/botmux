@@ -168,6 +168,12 @@ export const BUN_ISOLATED_FILES = new Set([
   // Real native lease drivers keep module/store state and owned process groups;
   // durable-wait setup timed out only in the same shared batch, isolated retries pass.
   'test/guard-adequacy-224a.test.ts',
+  // Managed-spawn process-tree cleanup spawns a detached installer whose PID
+  // is read from a marker file; under shared-batch co-process interference a
+  // sibling's leaked child_process/fs mock makes the marker read back 0
+  // (expected > 1 at test/dashboard-managed-spawn-process-tree.test.ts:35;
+  // CI run 47078598379 shard 1 batch-only, isolated retry passed).
+  'test/dashboard-managed-spawn-process-tree.test.ts',
 ]);
 
 const GLOBAL_ROOTS = new Set([

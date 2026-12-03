@@ -43,6 +43,7 @@ import type { CodexServiceTier } from './services/codex-service-tier.js';
 import { validateCodexServiceTier, type CodexServiceTierCheck } from './services/codex-service-tier-catalog.js';
 import { pidIsSignalable } from './utils/process-alive.js';
 import { PROCESS_TABLE_MAX_BUFFER } from './utils/exec-limits.js';
+import type { CodexModelPinApply, CodexModelPinApplied } from './services/codex-model-selection.js';
 
 type Json = Record<string, any>;
 type LogFn = (msg: string) => void;
@@ -575,7 +576,11 @@ export class CodexRpcEngine {
   /** Resume the persisted thread after a botmux reconnect (P0 resume-survival),
    *  so RPC mode stays engaged across daemon restarts instead of reverting to
    *  the paste path. */
-  async resumeThread(threadId: string): Promise<string> {
+  private appliedPin?: CodexModelPinApplied;
+
+  get appliedModelPin(): CodexModelPinApplied | undefined { return this.appliedPin; }
+
+  async resumeThread(threadId: string, applyPin?: CodexModelPinApply): Promise<string> {
     // forResume=true: a cold resume must NOT re-send ANY model-related override.
     // The codex/TraeX app-server sees any single override (model OR
     // model_reasoning_effort) as "caller is pinning config" and early-returns out
@@ -592,6 +597,19 @@ export class CodexRpcEngine {
     delete params.serviceName; // resume keeps the original thread's identity
     const r = await this.request('thread/resume', params);
     this.threadId = String(r?.thread?.id ?? threadId);
+    this.appliedPin = undefined;
+    if (applyPin) {
+      if (this.threadId !== threadId) throw new Error('Codex model pin resume changed the native thread');
+      // Restore the persisted model/provider/effort triple FIRST. Unlike a
+      // resume config override, a settings update changes only the requested
+      // fields and cannot reset the original provider to the process default.
+      await this.request('thread/settings/update', {
+        threadId,
+        model: applyPin.model,
+        ...(applyPin.reasoningEffort ? { effort: applyPin.reasoningEffort } : {}),
+      });
+      this.appliedPin = { ...applyPin, nativeSessionId: threadId };
+    }
     return this.threadId;
   }
 

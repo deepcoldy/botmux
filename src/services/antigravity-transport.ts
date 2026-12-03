@@ -1,6 +1,7 @@
 /** Host-owned transport identity prevents writing ACP frames into a surviving native TUI. */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { atomicWriteFileSync } from '../utils/atomic-write.js';
 
 /** Resolve only this bot's explicit opt-in; never inherit another bot's transport. */
 export function antigravityTransport(env: Readonly<Record<string, string>> | undefined): 'terminal' | 'acp' {
@@ -10,19 +11,21 @@ export function antigravityTransport(env: Readonly<Record<string, string>> | und
   throw new Error('AGY_BOTMUX_TRANSPORT must be terminal or acp');
 }
 
-/** Freeze the actual fresh process transport; a warm pane cannot change protocols in place. */
+/** A topic keeps its native transport across cold restarts too: terminal and
+ * ACP have different authoritative stores and cannot share a conversation. */
 export function verifyAntigravityTransport(opts: {
   dataDir: string;
   sessionId: string;
   transport: 'terminal' | 'acp';
   reattach: boolean;
+  nativeSessionId?: string;
 }): void {
   const path = join(opts.dataDir, 'antigravity-transport', `${encodeURIComponent(opts.sessionId)}.txt`);
-  if (opts.reattach) {
+  if (opts.reattach || opts.nativeSessionId || existsSync(path)) {
     const stored = existsSync(path) ? readFileSync(path, 'utf8').trim() : 'terminal';
     if (stored !== opts.transport) throw new Error('Antigravity transport differs from the surviving session; restore its transport setting or start a new session.');
     return;
   }
   mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, opts.transport + '\n', { mode: 0o600 });
+  atomicWriteFileSync(path, opts.transport + '\n', { mode: 0o600 });
 }

@@ -31,6 +31,13 @@ export interface OwnerGroupFollowState {
   authNoticeAt?: number;
 }
 
+export function canClaimFollowEntry(entry: FollowEntry, now: number): boolean {
+  return entry.attempts < 3 && (
+    entry.status === 'pending' && (entry.retryAt ?? 0) <= now
+    || entry.status === 'inviting' && now - (entry.startedAt ?? now) >= 120_000
+  );
+}
+
 /** One journal per bot; no credentials or message contents are persisted. */
 export class OwnerGroupFollowStore {
   readonly path: string;
@@ -175,15 +182,21 @@ export class OwnerGroupFollowStore {
     const updated = this.update(epoch, state => {
       if (expectedRevision !== undefined && state.revision !== expectedRevision) return false;
       const entry = state.entries[chatId];
-      if (!entry || entry.attempts >= 3) return false;
-      const ready = entry.status === 'pending' && (entry.retryAt ?? 0) <= now;
-      const stale = entry.status === 'inviting' && now - (entry.startedAt ?? now) >= 120_000;
-      if (!ready && !stale) return false;
+      if (!entry || !canClaimFollowEntry(entry, now)) return false;
       const attemptId = randomUUID();
       state.entries[chatId] = { status: 'inviting', attempts: entry.attempts + 1, attemptId, startedAt: now };
       result = { attemptId, revision: state.revision + 1 };
     });
     return updated ? result : undefined;
+  }
+  skipOversizedChat(epoch: string, chatId: string, expectedRevision: number): number | undefined {
+    const updated = this.update(epoch, state => {
+      if (state.revision !== expectedRevision) return false;
+      // The chat is already in the observed baseline. Dropping its entry
+      // prevents backfill when its size or the limit changes.
+      delete state.entries[chatId];
+    });
+    return updated ? expectedRevision + 1 : undefined;
   }
   finish(epoch: string, chatId: string, attemptId: string, result: 'joined' | 'approval' | 'failed' | 'retry' | 'authorization', now: number): number | undefined {
     let revision: number | undefined;
