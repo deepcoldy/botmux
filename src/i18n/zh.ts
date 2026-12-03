@@ -1741,6 +1741,7 @@ export const messages: Record<string, string> = {
   'role.mode_needs_content': '本群还没有 Role 正文，请在模式后附上 Markdown。',
   'role.mode_saved': '✅ 本群 Role 模式已保存为 {mode}。',
   'role.effective_truncated': '组合后的 Role 超过字节上限，已截断。',
+  'role.content_truncated': '本群 Role 正文超过 {max} 字节上限，已截断到上限。',
   'role.write_failed_state': 'Role 保存失败。当前模式为 {mode}，群正文 {bytes} 字节。可用 /role raw 核对正文后重试。',
   'role.write_unconfirmed': 'Role 保存失败，当前配置待核对。',
   'role.src_team': '（来源：团队级默认）',

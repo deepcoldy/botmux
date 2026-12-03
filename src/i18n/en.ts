@@ -1743,6 +1743,7 @@ export const messages: Record<string, string> = {
   'role.mode_needs_content': 'This chat has no role text yet. Include Markdown after the mode.',
   'role.mode_saved': '✅ Chat role mode saved as {mode}.',
   'role.effective_truncated': 'The combined role exceeded the byte limit and was truncated.',
+  'role.content_truncated': 'Chat role text exceeded the {max}-byte limit and was truncated to the limit.',
   'role.write_failed_state': 'Role save failed. The current mode is {mode} and the chat text is {bytes} bytes. Use /role raw to check it before retrying.',
   'role.write_unconfirmed': 'Role save failed. The current configuration could not be confirmed.',
   'role.src_team': '(source: team default)',
