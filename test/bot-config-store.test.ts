@@ -1940,6 +1940,62 @@ describe('bot-config store', () => {
     expect(registry.getBot('app_default').config.pinStreamingCard).toBeUndefined();
   });
 
+  it.each(['claudeEffortApplyNow', 'claudeAdvisorButton'] as const)('%s is an immediate default-off switch; only on is written', async (key) => {
+    const { registry, store } = await loaded();
+    const spec = store.findConfigField(key)!;
+
+    const on = await store.applyConfigField('app_default', spec, true);
+    expect(on).toMatchObject({ ok: true, oldText: 'off', newText: 'on' });
+    expect(readConfig()[key]).toBe(true);
+    expect(registry.getBot('app_default').config[key]).toBe(true);
+
+    const off = await store.applyConfigField('app_default', spec, false);
+    expect(off).toMatchObject({ ok: true, oldText: 'on', newText: 'off' });
+    expect(readConfig()[key]).toBeUndefined();
+    expect(registry.getBot('app_default').config[key]).toBeUndefined();
+  });
+
+  it('claudeAdvisorButtonModel: /botconfig takes one model name and clears back to the default', async () => {
+    const { registry, store } = await loaded();
+    const spec = store.findConfigField('claudeAdvisorButtonModel')!;
+    for (const bad of ['fable; /clear', 'fable opus', '/advisor', 'x'.repeat(65)]) {
+      expect(store.coerceConfigValue(spec, bad)).toMatchObject({ ok: false, reason: 'invalid_claude_advisor_button_model' });
+    }
+    const good = store.coerceConfigValue(spec, ' fable ');
+    expect(good).toEqual({ ok: true, value: 'fable' });
+
+    const set = await store.applyConfigField('app_default', spec, (good as { value: unknown }).value);
+    expect(set.ok).toBe(true);
+    expect(readConfig().claudeAdvisorButtonModel).toBe('fable');
+    expect(registry.getBot('app_default').config.claudeAdvisorButtonModel).toBe('fable');
+
+    const cleared = await store.applyConfigField('app_default', spec, null);
+    expect(cleared.ok).toBe(true);
+    expect(readConfig().claudeAdvisorButtonModel).toBeUndefined();
+    expect(registry.getBot('app_default').config.claudeAdvisorButtonModel).toBeUndefined();
+  });
+
+  it('streamingCardCommandButtons: /botconfig refuses a bad list and writes a good one to disk and the live bot', async () => {
+    const { registry, store } = await loaded();
+    const spec = store.findConfigField('streamingCardCommandButtons')!;
+    const advisor = [{ label: '🧠 Advisor', command: '/advisor fable' }];
+    expect(store.coerceConfigValue(spec, JSON.stringify([...advisor, { label: 'x', command: 'rm -rf /' }])).ok).toBe(false);
+    expect(store.coerceConfigValue(spec, JSON.stringify([{ label: 'x', command: '/clear\u001b[2J' }])).ok).toBe(false);
+    expect(store.coerceConfigValue(spec, '[]').ok).toBe(false);
+    const good = store.coerceConfigValue(spec, JSON.stringify([{ label: ' 🧠 Advisor ', command: '/advisor fable' }]));
+    expect(good).toEqual({ ok: true, value: advisor });
+
+    const set = await store.applyConfigField('app_default', spec, (good as { value: unknown }).value);
+    expect(set.ok).toBe(true);
+    expect(readConfig().streamingCardCommandButtons).toEqual(advisor);
+    expect(registry.getBot('app_default').config.streamingCardCommandButtons).toEqual(advisor);
+
+    const cleared = await store.applyConfigField('app_default', spec, null);
+    expect(cleared.ok).toBe(true);
+    expect(readConfig().streamingCardCommandButtons).toBeUndefined();
+    expect(registry.getBot('app_default').config.streamingCardCommandButtons).toBeUndefined();
+  });
+
   it('notifies pinStreamingCard changes only after disk and live memory are synchronized', async () => {
     const { registry, store, pinStreamingCardChange } = await loaded();
     const spec = store.findConfigField('PINSTREAMINGCARD')!;

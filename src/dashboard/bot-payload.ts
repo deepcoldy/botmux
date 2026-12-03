@@ -251,6 +251,8 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     replyCardMode: j?.replyCardMode === 'unified' || j?.replyCardMode === 'final-only' ? 'unified' : 'legacy',
     hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(j?.hiddenStreamingCardButtons) ?? [],
     streamingCardFoldedLayout: resolveStreamingCardFoldedLayout(j ?? {}),
+    claudeEffortApplyNow: j?.claudeEffortApplyNow === true,
+    claudeAdvisorButton: j?.claudeAdvisorButton === true,
     streamingCardAutoTitle: j?.streamingCardAutoTitle === true,
     pinStreamingCard: j?.pinStreamingCard === true,
     silentTurnReactions: j?.silentTurnReactions === true,

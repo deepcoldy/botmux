@@ -785,6 +785,8 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any): BotDefau
     replyCardMode: body.replyCardMode,
     hiddenStreamingCardButtons: body.hiddenStreamingCardButtons,
     streamingCardFoldedLayout: resolveStreamingCardFoldedLayout(body),
+    claudeEffortApplyNow: body.claudeEffortApplyNow,
+    claudeAdvisorButton: body.claudeAdvisorButton,
     streamingCardAutoTitle: body.streamingCardAutoTitle,
     pinStreamingCard: body.pinStreamingCard,
     silentTurnReactions: body.silentTurnReactions,
@@ -7870,6 +7872,8 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
   const [replyMode, setReplyMode] = useState(bot.replyCardMode ?? 'legacy');
   const [hiddenButtons, setHiddenButtons] = useState<StreamingCardButtonId[]>(bot.hiddenStreamingCardButtons ?? []);
   const [foldedLayout, setFoldedLayout] = useState(resolveStreamingCardFoldedLayout(bot));
+  const [effortApplyNow, setEffortApplyNow] = useState(bot.claudeEffortApplyNow === true);
+  const [advisorButton, setAdvisorButton] = useState(bot.claudeAdvisorButton === true);
   const [autoTitle, setAutoTitle] = useState(bot.streamingCardAutoTitle === true);
   const [pinStreamingCard, setPinStreamingCard] = useState(bot.pinStreamingCard === true);
   const [silentReactions, setSilentReactions] = useState(bot.silentTurnReactions === true);
@@ -7895,6 +7899,8 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
     setReplyMode(bot.replyCardMode ?? 'legacy');
     setHiddenButtons(bot.hiddenStreamingCardButtons ?? []);
     setFoldedLayout(resolveStreamingCardFoldedLayout(bot));
+    setEffortApplyNow(bot.claudeEffortApplyNow === true);
+    setAdvisorButton(bot.claudeAdvisorButton === true);
     setAutoTitle(bot.streamingCardAutoTitle === true);
     setPinStreamingCard(bot.pinStreamingCard === true);
     setSilentReactions(bot.silentTurnReactions === true);
@@ -7910,7 +7916,7 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
     setCotEnabled(bot.cotEnabled !== false);
     setShowTools(bot.replyCardShowTools !== false);
     setNativeCot(bot.replyCardNativeCot === true);
-  }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.streamingCardAutoTitle, bot.pinStreamingCard, bot.privateCard, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.cotEnabled, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
+  }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.streamingCardAutoTitle, bot.claudeEffortApplyNow, bot.claudeAdvisorButton, bot.pinStreamingCard, bot.privateCard, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.cotEnabled, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
 
   async function savePatch(patch: CardPrefPatch, key: string, rollback?: () => void): Promise<void> {
     await saveBotField({
@@ -8143,6 +8149,34 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
               void savePatch({ streamingCardFoldedLayout: checked }, 'folded-layout', () => setFoldedLayout(previous));
             }}
           />
+          {(bot.cliId ?? 'claude-code') === 'claude-code' && (
+            <ToggleRow
+              checked={effortApplyNow}
+              disabled={busy !== null}
+              supported={!props.supportedFields} dataAction="toggle-claude-effort-apply-now"
+              title={tr('botDefaults.claudeEffortApplyNow')}
+              help={tr('botDefaults.claudeEffortApplyNowHelp')}
+              onChange={checked => {
+                const previous = effortApplyNow;
+                setEffortApplyNow(checked);
+                void savePatch({ claudeEffortApplyNow: checked }, 'effort-apply-now', () => setEffortApplyNow(previous));
+              }}
+            />
+          )}
+          {(bot.cliId ?? 'claude-code') === 'claude-code' && (
+            <ToggleRow
+              checked={advisorButton}
+              disabled={busy !== null}
+              supported={!props.supportedFields} dataAction="toggle-claude-advisor-button"
+              title={tr('botDefaults.claudeAdvisorButton')}
+              help={tr('botDefaults.claudeAdvisorButtonHelp')}
+              onChange={checked => {
+                const previous = advisorButton;
+                setAdvisorButton(checked);
+                void savePatch({ claudeAdvisorButton: checked }, 'advisor-button', () => setAdvisorButton(previous));
+              }}
+            />
+          )}
           <ToggleRow
             checked={autoTitle}
             disabled={busy !== null}

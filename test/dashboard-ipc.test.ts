@@ -2907,6 +2907,47 @@ describe('PUT /api/bot-card-prefs — folded layout', () => {
   });
 });
 
+describe.each(['claudeEffortApplyNow', 'claudeAdvisorButton'] as const)('PUT /api/bot-card-prefs — %s', (key) => {
+  it('is off by default, persists only on, and reaches the live bot', async () => {
+    const dir = mkdtempSync(join(tmpdir(), `dashboard-ipc-${key}-`));
+    const configPath = join(dir, 'bots.json');
+    const appId = `test-${key}-app`;
+    const prevBotsConfig = process.env.BOTS_CONFIG;
+    try {
+      process.env.BOTS_CONFIG = configPath;
+      writeFileSync(configPath, JSON.stringify([{ larkAppId: appId, larkAppSecret: 'secret', cliId: 'claude-code' }], null, 2));
+      loadBotConfigs().forEach((c: any) => registerBot(c));
+      setLarkAppId(appId);
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const base = `http://127.0.0.1:${handle.port}`;
+      const put = (body: unknown) => fetch(`${base}/api/bot-card-prefs`, {
+        method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+      });
+      const shown = async () => (await (await fetch(`${base}/api/bot-default-oncall`)).json())[key];
+
+      expect(await shown()).toBe(false);
+      const on = await put({ [key]: true });
+      expect(on.status).toBe(200);
+      expect(await on.json()).toMatchObject({ ok: true, [key]: true });
+      expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0][key]).toBe(true);
+      expect(getBot(appId).config[key]).toBe(true);
+      expect(await shown()).toBe(true);
+
+      const off = await put({ [key]: false });
+      expect(await off.json()).toMatchObject({ ok: true, [key]: false });
+      expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0]).not.toHaveProperty(key);
+      expect(getBot(appId).config[key]).toBeUndefined();
+      expect(await shown()).toBe(false);
+    } finally {
+      if (handle) await handle.close();
+      handle = null;
+      if (prevBotsConfig === undefined) delete process.env.BOTS_CONFIG;
+      else process.env.BOTS_CONFIG = prevBotsConfig;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('PUT /api/bot-card-prefs — Codex browser bridge', () => {
   it('persists the default-off toggle and rejects incompatible sandbox config', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-codex-browser-'));
