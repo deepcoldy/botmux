@@ -3,7 +3,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { deliverProtectedObjectLink } from '../src/services/protected-object-link.js';
-import { ProtectedResultStore, PROTECTED_RESULT_PLACEHOLDER, type ProtectedResultContext } from '../src/services/protected-result-store.js';
+import { ProtectedResultStore, type ProtectedResultContext } from '../src/services/protected-result-store.js';
 
 const roots: string[] = [];
 const context: ProtectedResultContext = {appId: 'cli_component', pluginId: 'data-mcp', sessionId: 'session_component',
@@ -33,7 +33,14 @@ describe('protected object link delivery', () => {
     expect([...markdown.matchAll(/\]\((https:\/\/[^)]+)\)/g)].map(match => match[1])).toEqual(['https://tenant.feishu.cn/docx/doc_component']);
     expect(card).not.toMatch(/PRIVATE|CANARY|title|records|rows|columns/);
     const raw = {message_id: 'om_link_receipt', chat_id: context.chatId, msg_type: 'interactive', body: {content: card}};
-    expect(store.redactMessage(raw).body?.content).toContain(PROTECTED_RESULT_PLACEHOLDER);
+    // R12 title-only projection: a delivered data-mcp card is redacted to the
+    // real card header title (or the explicit no-title fallback for this
+    // titleless link card). The doc link and card body must not reach the
+    // outer model through message redaction.
+    const redactedContent = store.redactMessage(raw).body?.content ?? '';
+    expect(redactedContent).toContain('[查数结果卡标题]');
+    expect(redactedContent).not.toContain('doc_component');
+    expect(redactedContent).not.toContain('https://tenant.feishu.cn');
     const copy = {...raw, message_id: 'om_manual_copy', chat_id: 'oc_other'};
     expect(store.redactMessage(copy)).toBe(copy);
     expect(store.isObjectProtected({kind: 'document', id: input.object.id})).toBe(true);

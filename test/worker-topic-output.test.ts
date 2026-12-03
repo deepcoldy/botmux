@@ -343,7 +343,20 @@ describe('worker final-output topic transport', () => {
       ownerOpenId: 'ou_requester', larkAppId: APP, sessionId: ds.session.sessionId, turnId: 'om_turn_old' });
     const sent: any[] = [];
     const worker = Object.assign(new EventEmitter(), { pid: process.pid, connected: true,
-      send: (message: unknown) => { sent.push(message); return true; },
+      send: (message: unknown) => {
+        sent.push(message);
+        // The real worker answers the R12 cross-process call-currentness check.
+        // This EventEmitter mock must emulate that IPC reply; otherwise the
+        // daemon's async authority recheck waits 5s and the delivery result
+        // never reaches the test's short waitFor window.
+        const check = message as { type?: string; requestId?: string };
+        if (check.type === 'plugin_result_delivery_check' && check.requestId) {
+          setImmediate(() => worker.emit('message', {
+            type: 'plugin_result_delivery_check_result', requestId: check.requestId, current: true,
+          }));
+        }
+        return true;
+      },
       stdout: new EventEmitter(), stderr: new EventEmitter(), killed: false, kill: () => true });
     ds.worker = worker as never;
     __testOnly_setupWorkerHandlers(ds, ds.worker!, undefined, 1);
