@@ -2047,6 +2047,12 @@ export interface WorkflowHumanGatePolicy {
   workflowAutoApproveHumanGates?: boolean;
 }
 
+/** Bot-level opt-in for auto-approving Claude Code terminal PermissionRequest prompts. */
+export interface PermissionRequestApprovalPolicy {
+  /** Absent/false preserves Lark confirmation cards. Only takes effect in bypassPermissions mode. */
+  autoApprovePermissionRequests?: boolean;
+}
+
 /** `schedule update --on-message-from`: fire the task when one of the listed
  *  bots @-mentions this bot in `chatId`, instead of opening an ordinary turn
  *  for that bot message. The fire runs as the task's run-as identity (its
@@ -2565,6 +2571,7 @@ type DaemonToWorkerBase =
   | { type: 'codex_app_effort'; requestId: string; effort: string }
   | { type: 'codex_app_interrupt'; requestId: string; generation: string; turnEpoch: number }
   | { type: 'worker_ipc_probe' }
+  | { type: 'observe_terminal_tail'; requestId: string; sessionId: string; lines: number }
   | { type: 'protected_mcp_secret_channel_result'; requestId: string; ok: boolean; error?: string }
   | { type: 'traex_model_pool_prune_result'; requestId: string; result: import('./services/traex-model-pool-prune.js').TraexModelPoolPruneResult }
   | { type: 'plugin_result_delivery_result'; requestId: string; ok: boolean; messageIds?: string[]; error?: string }
@@ -2937,6 +2944,7 @@ export interface WorkerFinalOutput {
 export type WorkerToDaemon = WorkerToDaemonBase & { sessionContract?: import('./services/session-contract.js').SessionEventContext };
 
 export type WorkerToDaemonBase =
+  | { type: 'observe_terminal_tail_result'; requestId: string; sessionId: string; lines?: string[] }
   | { type: 'bytedcli_containment'; report: import('./core/bytedcli-broker-containment.js').BytedcliContainmentReport }
   | { type: 'traex_model_pool_prune'; requestId: string; expectedPolicyKey: string; availableModels: string[]; turnId?: string; dispatchAttempt?: number }
   | import('./services/final-output-handoff.js').FinalOutputOffer
@@ -3080,7 +3088,14 @@ export type WorkerToDaemonBase =
       | 'bridge_rate_limited'
       | 'submit_failed_bridge_mark_dropped'
       | 'structured_pre_start_expired';
+    preStartDiagnostic?: import('./services/pre-start-diagnostic.js').PreStartDiagnostic;
     rememberTerminal?: boolean;
+    /** Worker verified a precise same-turn `botmux send` final-delivery marker
+     *  (the same evidence the uncollected-notice suppression trusts): the
+     *  missing transcript head does not mean the reply was undelivered. The
+     *  daemon must skip the `no_transcript_start` interruption projection for
+     *  this supersession so an already-answered turn is not stuck on needs_you. */
+    finalSendDelivered?: boolean;
   }
   /** Transfer-only completion fence. Emitted after the old worker has detached
    * its backend observer and disarmed sandbox teardown, immediately before it
