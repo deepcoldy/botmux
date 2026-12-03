@@ -129,6 +129,11 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'pendingOrdinaryImDeliveries') return scope.pendingOrdinaryImDeliveries ??= new Map();
   if (key === 'workerCommittedTurnIds') return scope.workerCommittedTurnIds ??= new WeakMap();
   if (key === 'collectSessionTurnGarbage') return () => {};
+  // The sliced legacy message handler fans presentation-only waiting updates
+  // (Dashboard patch + card repaint) through this module-local function. Slice
+  // harnesses exercise contract/admission boundaries; the fan-out itself is
+  // covered by test/background-wait-card.test.ts against the real handler.
+  if (key === 'publishWaitingStateChange') return () => {};
   if (typeof key === 'string' && ['canForkRegisteredSession', 'ownsCodexAppFinalDelivery', 'completeWorkerOrdinaryImDelivery',
     'guardRecoveredImOutput', 'recoveryOutputId', 'recoveryTurnIsCurrent',
     'clearOrdinaryImDelivery', 'recordWorkerCommittedTurn', 'speculateStatuslineLaunchGen',

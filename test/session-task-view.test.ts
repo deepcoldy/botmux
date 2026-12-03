@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { sessionTaskStatusText, sessionTaskTone, matchesStatusFilter } from '../src/dashboard/web/session-task-view.js';
+import { sessionTaskStatusText, sessionTaskTone, matchesStatusFilter, sessionWaitingText, sessionTaskCardLine } from '../src/dashboard/web/session-task-view.js';
 import { deriveKanbanColumn } from '../src/dashboard/web/kanban-model.js';
 import { deriveDisplayTaskStatus } from '../src/core/session-task-status.js';
 import { Store } from '../src/dashboard/web/store.js';
@@ -99,5 +99,48 @@ describe('Store clears a stale restoreFailed marker via lifecycle patches', () =
     expect(row.status).toBe('active');
     expect(row.restoreFailed).toBeFalsy();
     expect(sessionTaskStatusText(row)).not.toBe(t('sessions.restoreFailed'));
+  });
+});
+
+// PR #4053 后续：previous_turn 等待按 typeAheadPromptTurnIds + CLI 能力拆成
+// Pending / Steer / Queued 三个精确状态，Dashboard 表格徽标与看板卡片行共用
+// sessionWaitingText，且 0 秒首拍不拼接计时前缀。
+describe('sessionWaitingText previous_turn dispatch states', () => {
+  const now = 5_000;
+  const waiting = (state: 'pending' | 'steer' | 'queued', elapsedSeconds = 4) => ({
+    reason: 'previous_turn' as const,
+    sinceMs: 1_000,
+    observedAtMs: 5_000,
+    elapsedSeconds,
+    dispatch: { state, cliId: 'codex' },
+  });
+
+  it.each(['pending', 'steer', 'queued'] as const)('renders the %s dispatch label with elapsed', state => {
+    const expected = `${t(`sessions.wait.dispatch.${state}`)} · ${t('sessions.wait.elapsed', { seconds: 4 })}`;
+    expect(sessionWaitingText(waiting(state), now)).toBe(expected);
+  });
+
+  it('omits the elapsed prefix on the zero-second first observation', () => {
+    const raw = { reason: 'previous_turn' as const, sinceMs: now, observedAtMs: now, elapsedSeconds: 0,
+      dispatch: { state: 'pending' as const } };
+    expect(sessionWaitingText(raw, now)).toBe(t('sessions.wait.dispatch.pending'));
+  });
+
+  it('falls back to the generic previous_turn label for legacy payloads without dispatch', () => {
+    const legacy = { reason: 'previous_turn' as const, sinceMs: 1_000, observedAtMs: 5_000, elapsedSeconds: 4 };
+    expect(sessionWaitingText(legacy, now))
+      .toBe(`${t('sessions.wait.previous_turn')} · ${t('sessions.wait.elapsed', { seconds: 4 })}`);
+  });
+
+  it('feeds the dispatch label into the kanban card task line', () => {
+    const line = sessionTaskCardLine({ kind: 'working' } as any, now, undefined, waiting('steer'));
+    expect(line).not.toBeNull();
+    expect(line?.label).toBe(`${t('sessions.wait.dispatch.steer')} · ${t('sessions.wait.elapsed', { seconds: 4 })}`);
+    expect(line?.tone).toBe('work');
+  });
+
+  it('keeps the closed-row guard for dispatch waits', () => {
+    expect(sessionTaskCardLine({ kind: 'closed' } as any, now, undefined, waiting('queued'))).toBeNull();
+    expect(sessionTaskStatusText({ status: 'closed', waiting: waiting('queued') }, now)).toBe(t('sessions.task.closed'));
   });
 });

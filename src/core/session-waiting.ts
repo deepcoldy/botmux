@@ -1,6 +1,7 @@
 import type { DaemonSession } from './types.js';
 import { sessionExecutionActivity } from './session-execution-activity.js';
 import type { SessionWaitReason, SessionWaiting } from './session-wait-state.js';
+import { classifyPreviousTurnDispatch } from './wait-dispatch.js';
 export type { SessionWaiting } from './session-wait-state.js';
 
 const observed = new WeakMap<DaemonSession, { scope: string; reason: SessionWaitReason; sinceMs: number }>();
@@ -52,5 +53,25 @@ export function sessionWaiting(ds: DaemonSession, nowMs = Date.now()): SessionWa
   // A backwards wall clock never creates a negative or invented duration.
   sinceMs = Math.min(sinceMs, nowMs);
   observed.set(ds, { scope, reason, sinceMs });
-  return { reason, sinceMs, observedAtMs: nowMs, elapsedSeconds: Math.floor((nowMs - sinceMs) / 1000) };
+  const waiting: SessionWaiting = {
+    reason,
+    sinceMs,
+    observedAtMs: nowMs,
+    elapsedSeconds: Math.floor((nowMs - sinceMs) / 1000),
+  };
+  if (reason === 'previous_turn') {
+    // Pure presentation projection over the worker's type-ahead evidence and
+    // the frozen launch mode; it never feeds admission or dispatch.
+    const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
+    waiting.dispatch = {
+      state: classifyPreviousTurnDispatch({
+        targetTurnId: target?.mode === 'waiting-exact-turn' ? target.turnId : turnId,
+        queuedTurnIds: ds.typeAheadPromptTurnIds,
+        cliId,
+        rpcInput: ds.initConfig?.codexRpcInput === true,
+      }),
+      ...(cliId ? { cliId } : {}),
+    };
+  }
+  return waiting;
 }

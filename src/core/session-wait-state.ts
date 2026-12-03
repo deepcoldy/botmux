@@ -5,12 +5,39 @@ export const SESSION_WAIT_REASONS = [
   'repository', 'model_capacity', 'model_limit', 'tool', 'user_input',
 ] as const;
 export type SessionWaitReason = typeof SESSION_WAIT_REASONS[number];
+
+/**
+ * Precise delivery projection for a `previous_turn` wait.
+ *
+ * - `pending`: the target turn has not yet been reported by the worker as
+ *   `type_ahead_queued`; it is still in Botmux's own dispatch buffer.
+ * - `steer`: the worker has reported the prompt as delivered into the CLI and
+ *   that CLI has a native busy-turn ingress (active-turn steer/merge, or a
+ *   steer-aware live input pipeline whose hint also covers ordered next-turn
+ *   execution).
+ * - `queued`: the prompt is inside the CLI's own per-turn queue and runs only
+ *   after the active turn finishes.
+ *
+ * The field is optional on the wire so older daemons / snapshots that only
+ * carry `reason: 'previous_turn'` keep rendering the generic copy.
+ */
+export const WAIT_DISPATCH_STATES = ['pending', 'steer', 'queued'] as const;
+export type WaitDispatchState = typeof WAIT_DISPATCH_STATES[number];
+
+export interface WaitDispatchProjection {
+  state: WaitDispatchState;
+  /** CLI id resolved by the daemon at observation time; renderers map it to a display name. */
+  cliId?: string;
+}
+
 export interface SessionWaiting {
   reason: SessionWaitReason;
   /** First observation of this reason in this exact turn/generation. */
   sinceMs: number;
   observedAtMs: number;
   elapsedSeconds: number;
+  /** Only present for `reason === 'previous_turn'`; see {@link WaitDispatchProjection}. */
+  dispatch?: WaitDispatchProjection;
 }
 
 /** Keep the scheduler's eligibility identical to the card's contradiction gate. */
@@ -25,6 +52,18 @@ export function sessionWaitingMatchesCardStatus(
   return true;
 }
 
+function normalizeWaitDispatch(raw: unknown): WaitDispatchProjection | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const value = raw as Record<string, unknown>;
+  if (typeof value.state !== 'string'
+    || !WAIT_DISPATCH_STATES.includes(value.state as WaitDispatchState)) {
+    return undefined;
+  }
+  const dispatch: WaitDispatchProjection = { state: value.state as WaitDispatchState };
+  if (typeof value.cliId === 'string' && value.cliId.length > 0) dispatch.cliId = value.cliId;
+  return dispatch;
+}
+
 /** Cross-process input: validate the evidence and derive durations ourselves. */
 export function normalizeSessionWaiting(raw: unknown, nowMs?: number): SessionWaiting | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
@@ -33,6 +72,11 @@ export function normalizeSessionWaiting(raw: unknown, nowMs?: number): SessionWa
     || !Number.isFinite(value.observedAtMs) || value.observedAtMs < value.sinceMs) return undefined;
   const observedAtMs = nowMs !== undefined && Number.isFinite(nowMs)
     ? Math.max(value.observedAtMs, nowMs) : value.observedAtMs;
-  return { reason: value.reason, sinceMs: value.sinceMs, observedAtMs,
+  const normalized: SessionWaiting = { reason: value.reason, sinceMs: value.sinceMs, observedAtMs,
     elapsedSeconds: Math.floor((observedAtMs - value.sinceMs) / 1000) };
+  // A malformed optional projection must never invalidate the whole wait fact;
+  // consumers fall back to the generic previous_turn copy.
+  const dispatch = normalizeWaitDispatch((value as { dispatch?: unknown }).dispatch);
+  if (dispatch) normalized.dispatch = dispatch;
+  return normalized;
 }
