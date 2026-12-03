@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util';
+import type { PersistentBackendTarget } from '../adapters/backend/types.js';
 import type { DaemonSession } from './types.js';
 import {
   cliReportsTurnTerminals,
@@ -168,6 +170,45 @@ function uniqueLiveWorkers(activeSessions: Map<string, DaemonSession>): DaemonSe
   });
 }
 
+interface LiveWorkerTarget {
+  registryKey: string;
+  ds: DaemonSession;
+  sessionId: string;
+  worker: NonNullable<DaemonSession['worker']>;
+  generation: DaemonSession['workerGeneration'];
+}
+
+function liveWorkerTarget(registryKey: string, ds: DaemonSession): LiveWorkerTarget | undefined {
+  const worker = ds.worker;
+  if (!worker || worker.killed) return undefined;
+  return { registryKey, ds, sessionId: ds.session.sessionId, worker, generation: ds.workerGeneration };
+}
+
+function stillOwnsLiveWorker(activeSessions: Map<string, DaemonSession>, target: LiveWorkerTarget): boolean {
+  // The registry is keyed by route, not durable session id. Revalidation must
+  // also distinguish in-place worker replacement on the same DaemonSession.
+  return activeSessions.get(target.registryKey) === target.ds
+    && target.ds.session.sessionId === target.sessionId
+    && target.ds.worker === target.worker && !target.worker.killed
+    && target.ds.workerGeneration === target.generation;
+}
+
+function isUniqueLiveWorkerRepresentative(
+  activeSessions: Map<string, DaemonSession>,
+  target: LiveWorkerTarget,
+): boolean {
+  // Strict selection de-duplicates live rows by session id BEFORE checking
+  // eligibility. Preserve that ownership rule across a yield: a previously
+  // worker-less earlier route may have become live, and suspending the later
+  // snapshot could release the backing shared by that newer generation.
+  for (const ds of activeSessions.values()) {
+    if (ds.session.sessionId !== target.sessionId) continue;
+    if (!ds.worker || ds.worker.killed) continue;
+    return ds === target.ds;
+  }
+  return false;
+}
+
 function conservativeIdleActivityAt(ds: DaemonSession): number | undefined {
   const persisted = Date.parse(ds.session.lastMessageAt ?? '');
   // idleSinceAt and spawnedAt are conservative safety clocks: an old message
@@ -329,44 +370,66 @@ function expectedReleasedProcessTypes(ds: DaemonSession, backendType: string): s
  * never proposed. Selection uses daemon-owned runtime state, not `botmux list`
  * process guesses.
  */
-export function selectIdleSuspendCandidates(
+function strictIdleCandidateState(ds: DaemonSession, olderThanMs: number, now: number) {
+  if (!Number.isFinite(olderThanMs) || olderThanMs <= 0 || !Number.isFinite(now) || now <= 0) return;
+  if (ds.session.status !== 'active' || ds.adoptedFrom || ds.session.adoptedFrom
+    || ds.initConfig?.adoptMode || ds.session.locked === true
+    || getSessionPersistentBackendType(ds) === undefined
+    || ds.workerReady !== true || ds.lastScreenStatus !== 'idle'
+    || hasUnsettledIdleSuspendState(ds)) return;
+  const lastActivityAt = conservativeIdleActivityAt(ds);
+  if (lastActivityAt === undefined || lastActivityAt > now || now - lastActivityAt < olderThanMs) return;
+  const backend = persistentBackendTargetForSession(ds);
+  if (!backend) return;
+  return { lastActivityAt, backend };
+}
+
+interface StrictIdleWorkerTarget extends LiveWorkerTarget {
+  candidate: IdleSuspendCandidate;
+  backing: PersistentBackendTarget;
+}
+
+function strictIdleWorkerTargets(
   activeSessions: Map<string, DaemonSession>,
   opts: IdleAgeSweepOptions,
-): IdleSuspendCandidate[] {
-  if (!Number.isFinite(opts.olderThanMs) || opts.olderThanMs <= 0) return [];
+): StrictIdleWorkerTarget[] {
   const now = opts.now ?? Date.now();
-  if (!Number.isFinite(now) || now <= 0) return [];
-
-  return uniqueLiveWorkers(activeSessions)
-    .filter(ds => ds.session.status === 'active')
-    .filter(ds => !ds.adoptedFrom && !ds.session.adoptedFrom && !ds.initConfig?.adoptMode)
-    .filter(ds => ds.session.locked !== true)
-    .filter(ds => getSessionPersistentBackendType(ds) !== undefined)
-    .filter(ds => ds.workerReady === true && ds.lastScreenStatus === 'idle')
-    .filter(ds => !hasUnsettledIdleSuspendState(ds))
-    .map((ds): IdleSuspendCandidate | undefined => {
-      const lastActivityAt = conservativeIdleActivityAt(ds);
-      if (lastActivityAt === undefined || lastActivityAt > now
-        || now - lastActivityAt < opts.olderThanMs) return undefined;
-      const backend = persistentBackendTargetForSession(ds);
-      if (!backend) return undefined;
-      const backendTarget = 'agentName' in backend && backend.agentName
-        ? `${backend.sessionName}:${backend.agentName}`
-        : backend.sessionName;
-      return {
-        sessionId: ds.session.sessionId,
+  const seen = new Set<string>();
+  const targets: StrictIdleWorkerTarget[] = [];
+  for (const [key, ds] of activeSessions) {
+    const target = liveWorkerTarget(key, ds);
+    if (!target || seen.has(target.sessionId)) continue;
+    seen.add(target.sessionId);
+    const state = strictIdleCandidateState(ds, opts.olderThanMs, now);
+    if (!state) continue;
+    const { lastActivityAt, backend } = state;
+    const backendTarget = 'agentName' in backend && backend.agentName
+      ? `${backend.sessionName}:${backend.agentName}`
+      : backend.sessionName;
+    targets.push({
+      ...target,
+      backing: { ...backend },
+      candidate: {
+        sessionId: target.sessionId,
         larkAppId: ds.larkAppId,
         title: ds.session.title ?? '',
         lastActivityAt,
         idleForMs: now - lastActivityAt,
-        ...(ds.worker?.pid !== undefined ? { workerPid: ds.worker.pid } : {}),
+        ...(target.worker.pid !== undefined ? { workerPid: target.worker.pid } : {}),
         backendType: backend.backendType,
         backendTarget,
         processTypes: expectedReleasedProcessTypes(ds, backend.backendType),
-      };
-    })
-    .filter((candidate): candidate is IdleSuspendCandidate => candidate !== undefined)
-    .sort((a, b) => a.lastActivityAt - b.lastActivityAt);
+      },
+    });
+  }
+  return targets.sort((a, b) => a.candidate.lastActivityAt - b.candidate.lastActivityAt);
+}
+
+export function selectIdleSuspendCandidates(
+  activeSessions: Map<string, DaemonSession>,
+  opts: IdleAgeSweepOptions,
+): IdleSuspendCandidate[] {
+  return strictIdleWorkerTargets(activeSessions, opts).map(target => target.candidate);
 }
 
 export function sweepIdleWorkersByAge(
@@ -439,10 +502,8 @@ export async function sweepIdleWorkersByAgeAsync(
  *
  * `selectIds` narrows the strict candidate set (the CPU policy only acts on
  * sessions whose sampled CPU crossed its threshold); `undefined` means "all
- * strict candidates". The guard set is ALWAYS {@link selectIdleSuspendCandidates}
- * — both for the initial selection and for the pre-suspend re-check — so an
- * operator-triggered sweep and an automatic reclaim can never disagree about
- * which sessions are safe to park.
+ * strict candidates". Initial selection and per-worker revalidation share the
+ * same eligibility predicate. Only the initial snapshot needs an LRU sort.
  */
 export async function suspendSelectedIdleCandidatesAsync(
   activeSessions: Map<string, DaemonSession>,
@@ -456,33 +517,25 @@ export async function suspendSelectedIdleCandidatesAsync(
     : undefined;
   if (maxCandidates === 0) return { candidates: [], suspended: [], failures: [] };
 
-  let candidates = selectIdleSuspendCandidates(activeSessions, opts);
+  let targets = strictIdleWorkerTargets(activeSessions, opts);
   if (selectIds !== undefined) {
-    candidates = candidates.filter(candidate => selectIds.has(candidate.sessionId));
+    targets = targets.filter(target => selectIds.has(target.sessionId));
   }
-  if (maxCandidates !== undefined) candidates = candidates.slice(0, maxCandidates);
+  if (maxCandidates !== undefined) targets = targets.slice(0, maxCandidates);
 
   const suspended: IdleSuspendCandidate[] = [];
   const failures: IdleAgeSweepFailure[] = [];
-  for (const candidate of candidates) {
+  for (const target of targets) {
     await yieldBetweenCandidates();
     if (opts.shouldAbort?.()) break;
-    // Re-run the full guard set rather than re-checking one field: the
-    // eligibility predicate must stay identical to the dry-run selection.
-    const stillEligible = selectIdleSuspendCandidates(activeSessions, {
-      ...opts,
-      now: opts.now ?? Date.now(),
-    }).some(item => item.sessionId === candidate.sessionId
-      && (selectIds === undefined || selectIds.has(item.sessionId)));
-    if (!stillEligible) {
-      failures.push({ candidate, error: 'session_changed' });
-      continue;
-    }
-    const bySessionId = new Map(
-      uniqueLiveWorkers(activeSessions).map(ds => [ds.session.sessionId, ds] as const),
-    );
-    const ds = bySessionId.get(candidate.sessionId);
-    if (!ds) {
+    const { candidate, ds } = target;
+    const stillEligible = stillOwnsLiveWorker(activeSessions, target)
+      && isUniqueLiveWorkerRepresentative(activeSessions, target)
+      && (selectIds === undefined || selectIds.has(target.sessionId))
+      && strictIdleCandidateState(ds, opts.olderThanMs, opts.now ?? Date.now());
+    // The same worker can publish a new backing address over IPC. Leave it
+    // for the next sweep rather than suspend that target with the old preview.
+    if (!stillEligible || !isDeepStrictEqual(stillEligible.backend, target.backing)) {
       failures.push({ candidate, error: 'session_changed' });
       continue;
     }
@@ -503,7 +556,7 @@ export async function suspendSelectedIdleCandidatesAsync(
       );
     }
   }
-  return { candidates, suspended, failures };
+  return { candidates: targets.map(target => target.candidate), suspended, failures };
 }
 
 export function sweepIdleWorkersByAgeAfterTurnDrain(
@@ -622,51 +675,39 @@ function holdsReclaimForUnsettledTurn(ds: DaemonSession, now: number): boolean {
  * Order by the last activity, including the idle edge: a long-running turn
  * can have the oldest message and still have just finished work.
  */
+function canReclaimIdleWorker(ds: DaemonSession, now: number): boolean {
+  // The normal worker-null resume path does not reattach adopted panes.
+  // Check both the runtime mirror and the persisted adoption marker.
+  return !ds.adoptedFrom && !ds.session.adoptedFrom
+    && isSuspendableBackendType(ds.initConfig?.backendType)
+    && ds.lastScreenStatus === 'idle'
+    // Background work dies with the CLI. An idle screen can also precede
+    // input acceptance or the terminal and delivery of an accepted turn.
+    && !(ds.backgroundTaskCount && ds.backgroundTaskCount > 0)
+    && !hasUnacceptedCliInput(ds)
+    && !holdsReclaimForUnsettledTurn(ds, now);
+}
+
 function suspendableIdleCandidates(
   activeSessions: Map<string, DaemonSession>,
   now: number = Date.now(),
-): DaemonSession[] {
-  return liveWorkers(activeSessions)
-    // Never suspend an adopted session. forkAdoptWorker stamps its
-    // initConfig.backendType as tmux/herdr/zellij/zmx (so it would otherwise pass
-    // isSuspendableBackendType), but the worker-null resume path in daemon.ts
-    // re-forks via forkWorker — NOT forkAdoptWorker — so a suspended adopt
-    // session would come back as a normal botmux bmx-* session, losing its
-    // observe/bridge semantics and pushing wrapped messages into the user's
-    // un-injected external CLI. Check both the runtime mirror and the persisted
-    // marker so a restored adopt session is excluded too.
-    .filter(ds => !ds.adoptedFrom && !ds.session.adoptedFrom)
-    .filter(ds => isSuspendableBackendType(ds.initConfig?.backendType))
-    // Correctness guard (not a timeout): never suspend a session that is
-    // currently producing output — that would cut off an in-flight reply.
-    .filter(ds => ds.lastScreenStatus === 'idle')
-    // Same guard for work the turn left running: a CI monitor or test run in
-    // the background (the card's 「后台子任务运行中（N）」) dies with the CLI and
-    // a cold resume cannot bring it back, so the session would never hear its
-    // result. Such a session counts as busy until the task stops.
-    .filter(ds => !(ds.backgroundTaskCount && ds.backgroundTaskCount > 0))
-    // An idle screen does not mean the input has landed: a freshly woken
-    // session shows its prompt while the message that woke it is still queued
-    // or being typed, and suspending then destroys it with the CLI.
-    .filter(ds => !hasUnacceptedCliInput(ds))
-    // The input landed, but the turn it started has not settled (output side
-    // of the guard above): its answer would be lost with the worker.
-    .filter(ds => !holdsReclaimForUnsettledTurn(ds, now))
-    .sort((a, b) => (conservativeIdleActivityAt(a) ?? 0) - (conservativeIdleActivityAt(b) ?? 0)
-      || (a.lastMessageAt || 0) - (b.lastMessageAt || 0));
+): LiveWorkerTarget[] {
+  const ranked: Array<{ target: LiveWorkerTarget; activity: number; lastMessage: number }> = [];
+  for (const [key, ds] of activeSessions) {
+    const target = liveWorkerTarget(key, ds);
+    if (!target || !canReclaimIdleWorker(ds, now)) continue;
+    ranked.push({ target, activity: conservativeIdleActivityAt(ds) ?? 0, lastMessage: ds.lastMessageAt || 0 });
+  }
+  return ranked.sort((a, b) => a.activity - b.activity || a.lastMessage - b.lastMessage)
+    .map(entry => entry.target);
 }
 
-function isCurrentSuspendableIdleCandidate(
-  activeSessions: Map<string, DaemonSession>,
-  candidate: DaemonSession,
-  now: number = Date.now(),
-): boolean {
-  // Require the exact generation object selected before the async boundary.
-  // A replacement generation with the same durable session id is new work and
-  // must wait for a later sweep instead of inheriting this candidate snapshot.
-  // Reuse the selector itself so later guard additions cannot drift between
-  // initial selection and the pre-kill recheck.
-  return suspendableIdleCandidates(activeSessions, now).includes(candidate);
+function exceedsLiveWorkerCap(activeSessions: Map<string, DaemonSession>, cap: number): boolean {
+  let count = 0;
+  for (const ds of activeSessions.values()) {
+    if (ds.worker && !ds.worker.killed && ++count > cap) return true;
+  }
+  return false;
 }
 
 function idleTtlExpiredNow(ds: DaemonSession, opts: IdleWorkerSweepOptions): boolean {
@@ -741,7 +782,7 @@ export function sweepIdleWorkers(
 
   const suspended: IdleWorkerSweepResult[] = [];
   let liveCount = running.length;
-  for (const ds of suspendableIdleCandidates(activeSessions, now)) {
+  for (const { ds } of suspendableIdleCandidates(activeSessions, now)) {
     const isTtl = ttlExpired.has(ds.session.sessionId);
     // TTL victims suspend regardless of the cap; a non-TTL candidate only
     // fills the count backfill while still over cap (TTL suspensions lower
@@ -776,13 +817,13 @@ export async function sweepIdleWorkersAsync(
 
   const candidates = suspendableIdleCandidates(activeSessions, opts.now ?? Date.now());
   const suspended: IdleWorkerSweepResult[] = [];
-  for (const candidate of candidates) {
+  for (const target of candidates) {
     await yieldBetweenCandidates();
-    if (!isCurrentSuspendableIdleCandidate(activeSessions, candidate, opts.now ?? Date.now())) continue;
-
+    const candidate = target.ds;
+    if (!stillOwnsLiveWorker(activeSessions, target)
+      || !canReclaimIdleWorker(candidate, opts.now ?? Date.now())) continue;
     const isTtl = idleTtlExpiredNow(candidate, opts);
-    const isOverCap = cap > 0 && liveWorkers(activeSessions).length > cap;
-    if (!isTtl && !isOverCap) continue;
+    if (!isTtl && (cap <= 0 || !exceedsLiveWorkerCap(activeSessions, cap))) continue;
     const reason = isTtl ? IDLE_TTL_REASON : 'live_worker_cap';
     if (!suspendAutomaticCandidate(candidate, reason, 'cap_ttl')) continue;
     suspended.push({ sessionId: candidate.session.sessionId, reason });
@@ -804,7 +845,7 @@ export function reclaimIdleWorkersForAdmission(
   const maxSuspend = opts.maxSuspend ?? ADMISSION_RECLAIM_MAX_SUSPEND;
   if (maxSuspend <= 0) return [];
   const suspended: IdleWorkerSweepResult[] = [];
-  for (const ds of suspendableIdleCandidates(activeSessions)) {
+  for (const { ds } of suspendableIdleCandidates(activeSessions)) {
     if (suspended.length >= maxSuspend) break;
     if (opts.excludeSessionId !== undefined && ds.session.sessionId === opts.excludeSessionId) continue;
     if (!suspendWorker(ds, ADMISSION_RECLAIM_REASON)) continue;
@@ -842,12 +883,11 @@ export async function reclaimIdleWorkersForAdmissionAsync(
   const maxSuspend = opts.maxSuspend ?? ADMISSION_RECLAIM_MAX_SUSPEND;
   const effectTimeoutMs = opts.mutationEffectTimeoutMs ?? ADMISSION_RECLAIM_EFFECT_TIMEOUT_MS;
   if (maxSuspend <= 0 || effectTimeoutMs <= 0 || opts.shouldAbort?.()) return [];
-  const candidates = suspendableIdleCandidates(activeSessions).flatMap(ds => {
+  const candidates = suspendableIdleCandidates(activeSessions).flatMap(target => {
+    const { ds } = target;
     if (!isInAdmissionReclaimScope(ds, opts)) return [];
     const backendKey = admissionReclaimBackendKey(ds);
-    return backendKey === undefined ? [] : [{
-      ds, worker: ds.worker, generation: ds.workerGeneration, sessionId: ds.session.sessionId, backendKey,
-    }];
+    return backendKey === undefined ? [] : [{ target, ds, sessionId: target.sessionId, backendKey }];
   });
   if (candidates.length === 0) return [];
   const suspended: IdleWorkerSweepResult[] = [];
@@ -863,16 +903,16 @@ export async function reclaimIdleWorkersForAdmissionAsync(
     timer.unref?.();
   });
   try {
-    for (const { ds, worker, generation, sessionId, backendKey } of candidates) {
+    for (const { target, ds, sessionId, backendKey } of candidates) {
       if (suspended.length >= maxSuspend || !hasTime() || opts.shouldAbort?.()) break;
       await yieldBetweenCandidates();
       if (!hasTime() || opts.shouldAbort?.()) break;
       // The primary controller can await its durable intent before applying it.
       // Its effect must stay within this bot's lease and the bounded rescue.
       const stillOwned = () => hasTime() && !opts.shouldAbort?.() && isInAdmissionReclaimScope(ds, opts)
-        && ds.session.sessionId === sessionId && ds.worker === worker && ds.workerGeneration === generation
+        && stillOwnsLiveWorker(activeSessions, target)
         && admissionReclaimBackendKey(ds) === backendKey
-        && isCurrentSuspendableIdleCandidate(activeSessions, ds) && hasTime();
+        && canReclaimIdleWorker(ds, Date.now()) && hasTime();
       try {
         if (!await Promise.race([suspendWorkerAsync(ds, ADMISSION_RECLAIM_REASON, stillOwned), timedOut])) continue;
       } catch (error) {
