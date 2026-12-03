@@ -57,7 +57,10 @@ import {
   codexRecoveryEnabled, isCodexRecoverableErrorCode, isCodexTransientErrorCode,
 } from '../services/codex-app-failure.js';
 import { codexAppSettlementOutcome } from '../services/runner-final-outcome.js';
+import { isBoundedObserveTail } from '../services/observe-terminal-tail-ipc.js';
+import { parseObserveTailLines } from '../services/observe-terminal-tail.js';
 import { turnFailureDiagnostics } from '../services/turn-failure-diagnostics.js';
+import { preStartDiagnosticDetail } from '../services/pre-start-diagnostic.js';
 import { canTalk, evaluateTalk } from '../im/lark/event-dispatcher.js';
 import { cancelDeploymentContinuation, deploymentContinuationClaimCurrent } from '../services/deployment-continuation.js';
 import { deploymentContinuationAuthority } from './deployment-continuation-authority.js';
@@ -421,7 +424,7 @@ import { attachWorkflowSidebarEntry, workflowNodeSessionEntry } from '../im/lark
 import { resolveWorkflowEntryLink } from './workflow-entry-link.js';
 import { beginFinalOutputDelivery, onFinalOutputDeliverySettled, waitForTurnFinalOutputDeliveryDrain } from './final-output-delivery-drain.js';
 import { BUSY_RUNTIME_STATUSES } from './session-task-status.js';
-import { hasCompletedTurn, holdLastTurnThroughExcludedTerminal, isTurnOutcomeExcluded, noteFinalOutputReceipt, noteLateFinalReply, recordTurnOutcome } from './turn-outcome.js';
+import { hasCompletedTurn, holdLastTurnThroughExcludedTerminal, isTurnOutcomeExcluded, noteFinalOutputReceipt, noteLateFinalReply, recordTurnOutcome, recordUnstartedTurnExpiry } from './turn-outcome.js';
 import { validateFinalOutputSnapshot, type FinalOutputOffer } from '../services/final-output-handoff.js';
 import { FinalOutputHandoffStore, type StoredFinalOutput } from '../services/final-output-handoff-store.js';
 import { FinalOutputHandoffHost, FinalOutputRejectedError, type FinalOutputDeliveryControl } from '../services/final-output-handoff-host.js';
@@ -15089,6 +15092,7 @@ function failRequiredReplyCotHolds(ds: DaemonSession): void {
 function settleBackgroundStateOnCliLoss(ds: DaemonSession): boolean {
   const hadBackgroundTaskCount = ds.backgroundTaskCount !== undefined;
   ds.backgroundTaskCount = undefined;
+  ds.turnReactionsDeferredForBackground = undefined;
   const held = ds.cotHeldForBackground;
   if (held) {
     ds.cotHeldForBackground = undefined;
@@ -15233,6 +15237,7 @@ export function suspendWorker(ds: DaemonSession, reason = 'suspended_idle', stil
   ds.latestSilentScheduledTurn = undefined;
   ds.lastPublishedActiveTurnSilentSchedule = false;
   ds.backgroundTaskCount = undefined;
+  ds.turnReactionsDeferredForBackground = undefined;
   releaseHeldCotMessage(ds);
   failRequiredReplyCotHolds(ds);
   ds.awaySummaryPending = undefined;
@@ -16234,7 +16239,7 @@ export function closeSession(sessionId: string, opts?: Parameters<typeof closeSe
 
 async function closeSessionBody(
   sessionId: string,
-  opts?: { awaitWorkerExit?: boolean; workspaceRetirement?: Session['workspaceRetirement']; cardVisibility?: 'private' | 'public'; explicitClose?: boolean; userClosed?: boolean; backgroundExecutionCleanup?: boolean; archiveCodex?: boolean; remoteOrphanProof?: true; onArchiveError?: (error: string) => Promise<unknown>; onCodexCleanupRelease?: (ticket: CodexCleanupReleaseTicket) => void },
+  opts?: { awaitWorkerExit?: boolean; workspaceRetirement?: Session['workspaceRetirement']; cardVisibility?: 'private' | 'public'; explicitClose?: boolean; userClosed?: boolean; backgroundExecutionCleanup?: boolean; archiveCodex?: boolean; remoteOrphanProof?: true; onArchiveError?: (error: string) => Promise<unknown>; onCodexCleanupRelease?: (ticket: CodexCleanupReleaseTicket) => void; onClosedCardQueued?: (receipt: Promise<boolean>, replyTargetKey?: string) => void },
 ): Promise<CloseSessionResult> {
   // `awaitWorkerExit` (default true): whether to block on the worker process
   // actually exiting before returning. A busy CLI wedges in node-pty teardown
@@ -16606,6 +16611,15 @@ async function closeSessionBody(
         pendingStreamingCardPatchFence.set(ds, captureStreamingCardPatchFence(ds, ds.streamCardId));
         ds.pendingCardId = ds.streamCardId;
         ds.pendingCardJson = buildClosedSessionCard(ds, localeForBot(ds.larkAppId));
+        // The closed card replaces any waiting screen patch. Settle that
+        // renderer separately so its callback cannot consume the close receipt.
+        pendingStreamingCardPatchSettlement.get(ds)?.(false);
+        pendingStreamingCardPatchSettlement.delete(ds);
+        pendingStreamingCardPatchVisibleStatus.delete(ds);
+        if (opts?.onClosedCardQueued) {
+          const receipt = new Promise<boolean>(resolve => pendingStreamingCardPatchSettlement.set(ds, resolve));
+          opts.onClosedCardQueued(receipt, ds.streamCardReplyTargetKey);
+        }
         if (!ds.cardPatchInFlight) flushCardPatch(ds);
       }
     } catch (error) {
@@ -18574,6 +18588,58 @@ export function updateCodexAppEffort(
     } catch {
       finish({ status: 'error' });
     }
+  });
+}
+
+const observeTailInFlight = new WeakSet<ChildProcess>();
+
+/** A transient read of the exact current child; never pass through the session
+ * event reducer, create an operation or acquire any terminal input authority. */
+export async function readWorkerObserveTerminalTail(ds: DaemonSession, lines: number): Promise<string[] | undefined> {
+  const { worker, workerGeneration, session } = ds;
+  if (!worker || observeTailInFlight.has(worker) || parseObserveTailLines(lines) === undefined) return;
+  const sessionId = session.sessionId;
+  const controller = controllerForSession(ds);
+  const runtime = controller?.currentRuntime();
+  const isCurrent = (): boolean => (
+    ds.worker === worker && ds.workerGeneration === workerGeneration && ds.session === session
+    && session.workerGeneration === workerGeneration && session.status === 'active'
+    && !worker.killed && worker.connected && ds.workerReady === true
+    && findActiveBySessionId(sessionId) === ds
+    && !isSessionTransferring(ds) && !isSessionLifecycleInFlight(ds)
+    && (!controller || (controller.allowsInput() && sameRuntime(runtime, controller.currentRuntime())))
+  );
+  if (!isCurrent()) return;
+  const requestId = randomUUID();
+  observeTailInFlight.add(worker);
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = (tail?: string[]): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      observeTailInFlight.delete(worker);
+      worker.off('message', onMessage);
+      worker.off('exit', onExit);
+      worker.off('disconnect', onExit);
+      resolve(tail);
+    };
+    const onExit = (): void => finish();
+    const onMessage = (msg: WorkerToDaemon): void => {
+      if (msg?.type !== 'observe_terminal_tail_result' || msg.requestId !== requestId || msg.sessionId !== sessionId) return;
+      finish(isCurrent() && isBoundedObserveTail(msg.lines, lines) ? msg.lines : undefined);
+    };
+    const timer = setTimeout(onExit, 3_000);
+    timer.unref?.();
+    worker.on('message', onMessage);
+    worker.once('exit', onExit);
+    worker.once('disconnect', onExit);
+    try {
+      // A ready worker has already crossed the process IPC bootstrap. Do not
+      // queue reads for a future runtime if that ever changes.
+      worker.send({ type: 'observe_terminal_tail', requestId, sessionId, lines } satisfies DaemonToWorker,
+        err => { if (err) finish(); });
+    } catch { finish(); }
   });
 }
 
@@ -22187,6 +22253,8 @@ export type ForkWorkerOptions = {
   remoteResumeMode?: 'reattach' | 'rebuild' | 'close-control' | 'orphan-reconcile';
   /** Replace the direct provider reply when the caller owns a durable output lane. */
   onAdmissionBlocked?: (notice: WorkerAdmissionBlockedNotice) => void;
+  /** Report a final host-memory refusal for this exact input before worker startup. */
+  onHostMemoryAdmissionRejected?: (turnId: string) => void;
   /** Called once when an admitted worker exits before its ready boundary. */
   onPreReadyExit?: () => void;
   /** Called once after this exact fork reaches its process-level ready IPC. */
@@ -23450,6 +23518,7 @@ function forkWorkerPrepared(
         // registry guard also rejects revived-generation forks.
         if (findActiveBySessionId(ds.session.sessionId) !== ds) return;
         if (outcome.result !== 'allowed') {
+          if (initTurnId) opts.onHostMemoryAdmissionRejected?.(initTurnId);
           notifyBlocked(outcome.decision, outcome.reclaimed);
           opts.onAdmission?.('rejected');
           return;
@@ -23512,6 +23581,7 @@ function forkWorkerPrepared(
       });
       return true;
     }
+    if (initTurnId) opts.onHostMemoryAdmissionRejected?.(initTurnId);
     notifyBlocked(admission, opts.admissionReclaimedCount ?? 0);
     reportAdmission('rejected');
     return true;
@@ -27441,6 +27511,27 @@ function setupWorkerHandlers(
             schedulePostTerminalStatusSettle(ds, { turnId: terminalTurnId, status: 'completed' });
           }
         }
+        // An ordinary pre-start lease expiry never emits turn_terminal: the
+        // transcript never showed the turn starting, so the bridge cannot
+        // collect its reply. Persist the interrupted outcome for the exact
+        // current turn while it still represents the session state; the
+        // freshness/exclusion guards live in the outcome module. Durable
+        // attempts keep their own ambiguous terminal settlement above.
+        // A deferred exact receipt check may retire the mark before the
+        // lease does. Only an allowlisted, write-attributed diagnostic makes
+        // that ordinary submit failure equivalent to the no-start expiry.
+        // A verified precise botmux-send final marker means the turn was
+        // already answered out of the transcript path: skip the projection
+        // (the worker's notice suppression trusts the same evidence) so the
+        // session is not left on needs_you with no later terminal correction.
+        if ((msg.reason === 'structured_pre_start_expired'
+          || (msg.reason === 'submit_failed_bridge_mark_dropped'
+            && preStartDiagnosticDetail(msg.preStartDiagnostic) !== undefined))
+          && msg.dispatchAttempt === undefined
+          && msg.finalSendDelivered !== true
+          && ownsLifecycleMutation()) {
+          recordUnstartedTurnExpiry(ds, { turnId: msg.turnId, diagnostic: msg.preStartDiagnostic });
+        }
         // Terminal-like attempt-less supersession needs an EXACT tombstone for
         // late starts, not the legacy null wildcard that also fences numeric
         // retries by timestamp. Reconfirmable drops write neither kind.
@@ -29819,12 +29910,48 @@ function setupWorkerHandlers(
           // / just being processed. Grok card-off sessions hit this when the
           // ready-gate settle fired idle ~seconds after GoGoGo while the CLI
           // was still running the prompt.
+          const latestPendingAck = ds.pendingAckReactions?.at(-1);
+          const latestPendingAckTurnId = latestPendingAck?.turnId ?? latestPendingAck?.messageId;
+          if ((ds.lastScreenStatus === 'working' || ds.lastScreenStatus === 'analyzing')
+            && ds.turnReactionsDeferredForBackground
+            && shouldRebindDeferredBackgroundReaction(
+              ds.turnReactionsDeferredForBackground,
+              msg,
+              workerGeneration,
+              ds.currentTurnId,
+              latestPendingAckTurnId,
+            )) {
+            // Only a proven newer turn may replace the deferred batch. A
+            // background wake / in-flight frame for the original turn keeps it.
+            ds.turnReactionsDeferredForBackground = undefined;
+          }
           if (ds.lastScreenStatus === 'idle' || ds.lastScreenStatus === 'limited') {
             recordUsageForDaemonSession(ds);
             if (ds.lastScreenStatus === 'idle' && (prevStatus === 'working' || prevStatus === 'analyzing')) {
-              void finishTurnReactions(ds);
+              if (ds.backgroundTaskCount || msg.cotHoldForBackground === true) {
+                if (!ds.turnReactionsDeferredForBackground) {
+                  // Snapshot the ack batch and its exact worker identity. An
+                  // old-turn working/idle cycle cannot widen this batch with
+                  // acknowledgements accepted by a newer turn.
+                  ds.turnReactionsDeferredForBackground = {
+                    ackMessageIds: (ds.pendingAckReactions ?? []).map(ack => ack.messageId),
+                    ...(msg.turnId ? { turnId: msg.turnId } : {}),
+                    ...(msg.dispatchAttempt !== undefined ? { dispatchAttempt: msg.dispatchAttempt } : {}),
+                    workerGeneration,
+                  };
+                }
+              } else if (!ds.turnReactionsDeferredForBackground) {
+                void finishTurnReactions(ds);
+              }
               if (screenTurnId && !sessionUsesTurnTerminal(ds, botCfg)) {
-                finalizeCotMessage(ds, screenTurnId, 'completed', msg.dispatchAttempt);
+                const backgroundTasks = ds.backgroundTaskCount
+                  ?? (msg.cotHoldForBackground ? 1 : undefined);
+                finalizeOrHoldCotMessage(ds, {
+                  turnId: screenTurnId,
+                  status: 'completed',
+                  dispatchAttempt: msg.dispatchAttempt,
+                  ...(backgroundTasks !== undefined ? { backgroundTasks } : {}),
+                });
                 ds.cotForced = undefined;
                 ds.lastThinkingUpdate = undefined;
               }
@@ -29842,8 +29969,9 @@ function setupWorkerHandlers(
             queueMicrotask(cb.enforceLiveSessionCap);
           }
         // Background work can start or finish while the coarse status stays
-        // idle/working. Publish only that fact here; usage, reactions and the
-        // other side effects above remain exclusive to real status edges.
+        // idle/working. Publish that fact here. The deferred reaction batch is
+        // settled by settleDeferredBackgroundReactions on every frame below,
+        // which also covers hold-only frames and limited→idle recovery.
         } else if (
           prevBackgroundTaskCount !== ds.backgroundTaskCount
           || prevActiveTurnSilentSchedule !== nextActiveTurnSilentSchedule
@@ -29866,6 +29994,12 @@ function setupWorkerHandlers(
             },
           });
         }
+
+        // Settle the reaction batch deferred at a background-busy idle edge.
+        // Runs after this frame's status/count projection and edge bookkeeping
+        // so the snapshot, the cotHold-only veto and cross-status recovery all
+        // converge here exactly once.
+        settleDeferredBackgroundReactions(ds, msg, workerGeneration);
 
         // A hidden run retains its identity after the worker retires its capture
         // turn; retained sessions require an exact host-written run association.
@@ -35147,6 +35281,8 @@ function setupWorkerHandlers(
     if (metadata && !retainPhysicalExit) sessionController.store.acknowledgeDeferred(sessionController.ref, metadata.eventId);
   };
   worker.on('message', msg => {
+    // Consumed only by the exact child's correlated private read listener.
+    if ((msg as WorkerToDaemon)?.type === 'observe_terminal_tail_result') return;
     const pending = handleWorkerMessage(msg as WorkerToDaemon);
     // EventEmitter ignores the return value, so keep an explicit rejection
     // observer. Direct callers can still await the actual admission/effect.
@@ -35384,6 +35520,7 @@ function setupWorkerHandlers(
       ds.latestSilentScheduledTurn = undefined;
       ds.lastPublishedActiveTurnSilentSchedule = false;
       ds.backgroundTaskCount = undefined;
+      ds.turnReactionsDeferredForBackground = undefined;
       if (exitedPreviewTarget !== undefined) publishSessionPreviewCleared(ds.session.sessionId);
       dashboardEventBus.publish({
         type: 'session.update',
@@ -36243,6 +36380,17 @@ async function finishTurnReactions(
     !terminal || (ack.turnId ?? ack.messageId) === terminal.turnId;
   const list = pending.filter(belongs);
   ds.pendingAckReactions = pending.filter(ack => !belongs(ack));
+  await swapAckReactionBatch(ds, list, terminal);
+}
+
+/** Perform the ✋ removal + done-emoji swap for an already-selected ack batch.
+ *  Shared by the normal idle-edge settlement and the background-deferred
+ *  snapshot settlement. */
+async function swapAckReactionBatch(
+  ds: DaemonSession,
+  list: NonNullable<DaemonSession['pendingAckReactions']>,
+  terminal?: { turnId: string; delivered: boolean; owns: () => boolean },
+): Promise<void> {
   const silent = silentTurnReactions(ds);
   const doneEmoji = doneReactionEmojiFor(ds);
   for (const ack of list) {
@@ -36261,6 +36409,86 @@ async function finishTurnReactions(
       logger.debug(`[reaction] failed to add done reaction to ${ack.messageId}: ${err?.message ?? err}`);
     }
   }
+}
+
+type DeferredBackgroundReactionBatch = NonNullable<DaemonSession['turnReactionsDeferredForBackground']>;
+
+/** Return true only when a working/analyzing frame proves a newer admitted
+ * turn/attempt in the same generation. Missing or unrelated old identity keeps
+ * the original snapshot instead of falling back to a full pending-ack swap. */
+function shouldRebindDeferredBackgroundReaction(
+  deferred: DeferredBackgroundReactionBatch,
+  frame: { turnId?: string; dispatchAttempt?: number },
+  workerGeneration: number,
+  admittedTurnId: string | undefined,
+  latestPendingAckTurnId: string | undefined,
+): boolean {
+  // A replacement generation must never inherit the old deferred batch.
+  if (deferred.workerGeneration !== workerGeneration) return true;
+  if (!frame.turnId) return false;
+  // A synthesized local/scheduled background wake belongs to the existing
+  // background lifetime, not to a newly accepted user turn. If the deferred
+  // turn itself is synthetic, only the exact/newer identity rules below apply.
+  if (isSynthesizedBackgroundTurnId(frame.turnId)
+    && !isSynthesizedBackgroundTurnId(deferred.turnId)) return false;
+  if (deferred.turnId === frame.turnId) {
+    // A newer attempt of the same turn may rebind only when it is also the
+    // latest acknowledged turn; an older attempt cannot evict the snapshot.
+    return deferred.dispatchAttempt !== undefined
+      && frame.dispatchAttempt !== undefined
+      && frame.dispatchAttempt > deferred.dispatchAttempt
+      && frame.turnId === latestPendingAckTurnId
+      && (admittedTurnId === undefined || admittedTurnId === frame.turnId);
+  }
+  // A different turn must be both the currently admitted execution and the
+  // newest pending acknowledgement. An old current/previous frame therefore
+  // cannot capture a message that was accepted later but has not started.
+  return frame.turnId === admittedTurnId && frame.turnId === latestPendingAckTurnId;
+}
+
+/** Settle the reaction batch deferred at a background-busy working→idle edge.
+ *
+ * The latch carries the exact pending-ack message ids captured at that edge,
+ * so the drain never DONE-s a message admitted during the deferral window
+ * (type-ahead / the next turn accepted while the old background task runs).
+ * The check is evaluated on every screen_update frame after state projection,
+ * not only on the count-change branch:
+ *  - a `cotHoldForBackground: true` frame carries no numeric count because a
+ *    bounded Monitor is still alive; it is not a real zero;
+ *  - a limited→idle recovery is a status-transition frame whose prev status is
+ *    `limited`, so the edge settlement and the same-status count branch both
+ *    miss it; the per-frame check settles it exactly once.
+ * The latch is cleared before the async swap so a repeated frame cannot settle
+ * the same snapshot twice. */
+function settleDeferredBackgroundReactions(
+  ds: DaemonSession,
+  frame: { cotHoldForBackground?: boolean } | undefined,
+  workerGeneration: number,
+): void {
+  const deferred = ds.turnReactionsDeferredForBackground;
+  if (!deferred) return;
+  if (deferred.workerGeneration !== workerGeneration) {
+    ds.turnReactionsDeferredForBackground = undefined;
+    return;
+  }
+  // Outcome-based reaction CLIs settle via the turn_terminal delivery path;
+  // the screen idle edge's no-arg settlement is a no-op for them.
+  if (usesOutcomeBasedTurnReactions(ds)) {
+    ds.turnReactionsDeferredForBackground = undefined;
+    return;
+  }
+  if (ds.lastScreenStatus !== 'idle'
+    || ds.backgroundTaskCount
+    || frame?.cotHoldForBackground === true) {
+    return;
+  }
+  ds.turnReactionsDeferredForBackground = undefined;
+  const snapshot = new Set(deferred.ackMessageIds);
+  const pending = ds.pendingAckReactions ?? [];
+  const batch = pending.filter(ack => snapshot.has(ack.messageId));
+  if (batch.length === 0) return;
+  ds.pendingAckReactions = pending.filter(ack => !snapshot.has(ack.messageId));
+  void swapAckReactionBatch(ds, batch);
 }
 
 /** Deliver a bridge `final_output` to Lark. The current worker generation pops
