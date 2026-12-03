@@ -3,8 +3,9 @@ import type {
   RoleProfileEntryLike,
 } from './role-profile-match.js';
 import { effectiveRoleKey, loadEffectiveRoleMap } from './role-batch.js';
-import { readJson } from './dashboard-api.js';
+import { readJson, requestJson } from './dashboard-api.js';
 import type { GroupDefaultModels } from '../../core/group-default-models.js';
+import type { RoleCompositionMode } from '../../core/role-resolver.js';
 import type { ListenerContentPolicy } from '../../services/message-listener-content-policy.js';
 
 export interface BotInfo {
@@ -35,12 +36,16 @@ export interface GroupInfo {
 
 export type RoleInjectMode = 'every' | 'once';
 
+export type { RoleCompositionMode };
+
 export interface RoleData {
   chatId: string;
   content: string | null;
   byteLength: number;
   hasRole: boolean;
   injectMode?: RoleInjectMode;
+  compositionMode?: RoleCompositionMode | null;
+  effectiveTruncated?: boolean;
   dispatchCompletionEnabled?: boolean;
   replyPrivately?: boolean;
   privateReplyNotice?: string;
@@ -70,9 +75,10 @@ export interface MessageListenerData {
     scope?: 'top_level';
   };
   /**
-   * Optional daemon-side keyword pre-filter. Absent or all-empty = match every
+   * Optional daemon-side keyword pre-filter. No inclusion/exclusion terms = match every
    * message. Keywords are case-insensitive substrings. matchMode 'any'
    * (default) needs one keyword to hit; 'all' needs every keyword to hit.
+   * Any excludeKeywords hit rejects the message regardless of matchMode.
    * V1 is keyword-only: regexes are not evaluated on the daemon main loop
    * (catastrophic-backtracking DoS risk).
    */
@@ -301,22 +307,27 @@ export async function loadRole(larkAppId: string, chatId: string): Promise<RoleD
   if (!r.ok || typeof role?.hasRole !== 'boolean'
     || (role.hasRole ? typeof role.content !== 'string' : role.content != null)
     || (role.chatId !== undefined && role.chatId !== chatId)) throw new Error('role_read_failed');
+  if (role.compositionMode !== undefined && role.compositionMode !== 'append' && role.compositionMode !== 'replace') {
+    return { ...role, compositionMode: null };
+  }
   return role;
 }
 
-export async function saveRole(
-  larkAppId: string,
-  chatId: string,
-  content: string,
-  injectMode: RoleInjectMode,
-  dispatchCompletionEnabled: boolean,
-): Promise<boolean> {
+export type RoleSavePayload = { compositionMode: RoleCompositionMode } | {
+  content: string;
+  injectMode: RoleInjectMode;
+  dispatchCompletionEnabled: boolean;
+  compositionMode?: RoleCompositionMode;
+};
+
+export async function saveRole(larkAppId: string, chatId: string, payload: RoleSavePayload): Promise<boolean> {
   const r = await fetch(`/api/roles/${encodeURIComponent(larkAppId)}/${encodeURIComponent(chatId)}`, {
     method: 'PUT',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ content, injectMode, dispatchCompletionEnabled }),
+    body: JSON.stringify(payload),
   });
-  return r.ok;
+  const body = await readJson<{ ok?: boolean; changed?: boolean }>(r);
+  return r.ok && body?.ok === true && (!('content' in payload) || body.changed !== false);
 }
 
 /** Persist only the injection mode (no content) — used when toggling the mode
@@ -439,9 +450,9 @@ export async function loadMessageListenerRunPreviewStatus(
 }
 
 export async function loadGroupMemberDisplays(larkAppId: string, chatId: string): Promise<GroupMemberDisplay[]> {
-  const r = await fetch(`/api/groups/${encodeURIComponent(larkAppId)}/${encodeURIComponent(chatId)}/members-display`);
-  const data = await readJson(r);
-  return data.members ?? [];
+  const data = await requestJson(`/api/groups/${encodeURIComponent(larkAppId)}/${encodeURIComponent(chatId)}/members-display`);
+  if (!Array.isArray(data?.members)) throw new Error('invalid_member_roster');
+  return data.members;
 }
 
 export async function loadProfileEntry(profileId: string, larkAppId: string): Promise<RoleProfileEntryData> {

@@ -132,6 +132,20 @@ describe('copyChatRoles — chat-level roles only', () => {
     expect(puts.some(p => p.url.startsWith('/api/roles/cli_b/'))).toBe(false);
   });
 
+  it('copies a known composition mode and refuses an unconfirmed one before writing', async () => {
+    const put = vi.fn(() => json({ ok: true, changed: true }));
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'PUT') return put();
+      return json({ hasRole: true, content: 'extension', compositionMode: url.includes('cli_a') ? 'append' : null });
+    }));
+    const outcome = await copyChatRoles('oc_src', 'oc_new', ['cli_a', 'cli_b']);
+    expect(outcome.copied).toEqual(['cli_a']);
+    expect(outcome.failed).toEqual([{ larkAppId: 'cli_b', error: 'source_role_unconfirmed' }]);
+    const calls = vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === 'PUT');
+    expect(calls).toHaveLength(1);
+    expect(JSON.parse(String(calls[0][1]?.body))).toEqual({ content: 'extension', compositionMode: 'append' });
+  });
+
   it('fails closed when hasRole is not true even if the GET carries content', async () => {
     // hasRole 是独立于 content.trim() 的门：异常/畸形回包（hasRole 非 true 却带正文）
     // 不允许 PUT 成群级角色——真实 daemon 下两者同源（hasRole = content !== null），

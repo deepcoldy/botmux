@@ -12,6 +12,10 @@
  * 顺序约束：表按「先匹配先处理」逐条检查；调用点必须放在原来那批手写块所在的位置。
  * 表内各条的 path 两两互斥（同路径不同方法才会共享正则），所以表内顺序不影响结果。
  */
+import { createHash } from 'node:crypto';
+import { guardControlRequest, type ControlCsrfTokens } from './control-csrf.js';
+import type { DashboardRequestIdentity } from './request-identity.js';
+import { jsonRes } from './http.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { ASK_OPTION_LAYOUT_REQUEST_MAX_BYTES } from '../im/lark/ask-option-layout.js';
 import { REPLY_STYLE_REQUEST_MAX_BYTES } from './reply-style.js';
@@ -376,4 +380,61 @@ export async function handleDaemonProxyRoute(
     return true;
   }
   return false;
+}
+
+/** Owner-only surface. Construct trusted identity headers from authenticated Dashboard state. */
+export async function handleOncallImprovementProxy(
+  req: IncomingMessage, res: ServerResponse, url: URL, deps: DaemonProxyDeps,
+  identity: DashboardRequestIdentity | null, csrfTokens: ControlCsrfTokens,
+): Promise<boolean> {
+  const match = /^\/api\/bots\/([^/]+)\/oncall-self-improvement(?:\/(check|authorize|run|approve|reject|rollback|pair))?$/.exec(url.pathname);
+  if (!match) return false;
+  const action = match[2];
+  const method = req.method ?? 'GET';
+  if ((action && method !== 'POST') || (!action && method !== 'GET' && method !== 'PUT')) {
+    jsonRes(res, 405, { ok: false, error: 'method_not_allowed' });
+    return true;
+  }
+  if (!identity?.canManageHost) {
+    jsonRes(res, 403, { ok: false, error: 'owner_required' });
+    return true;
+  }
+  if (method !== 'GET') {
+    const guard = guardControlRequest({ headers: req.headers, authSessionId: identity.authSessionId, tokens: csrfTokens });
+    if (!guard.ok) {
+      jsonRes(res, guard.status, { ok: false, error: guard.error });
+      return true;
+    }
+  }
+  const browserId = req.headers['x-botmux-oncall-browser'];
+  const proof = identity.kind === 'legacy-dashboard' && typeof browserId === 'string' && /^[a-f0-9]{32}$/i.test(browserId)
+    ? createHash('sha256').update(JSON.stringify([identity.authSessionId, browserId])).digest('hex') : undefined;
+  const principal = identity.principalUnionId;
+  if (!principal && !proof) {
+    jsonRes(res, 403, { ok: false, error: 'owner_required' });
+    return true;
+  }
+  let appId: string;
+  try { appId = decodeURIComponent(match[1]!); }
+  catch {
+    jsonRes(res, 400, { ok: false, error: 'invalid_app_id' });
+    return true;
+  }
+  let body: string | undefined;
+  if (method !== 'GET') {
+    try { body = JSON.stringify(await deps.readJsonBody(req, 24 * 1024)); }
+    catch (error) {
+      jsonRes(res, deps.isBodyTooLarge(error) ? 413 : 400, { ok: false, error: deps.isBodyTooLarge(error) ? 'body_too_large' : 'bad_json' });
+      return true;
+    }
+  }
+  const before = method === 'GET' ? url.searchParams.get('before') : null;
+  const query = before && /^[0-9a-f-]{36}$/i.test(before) ? `?before=${encodeURIComponent(before)}` : '';
+  const response = await deps.proxyToDaemon(appId, '/api/oncall-self-improvement' + (action ? `/${action}` : '') + query, {
+    method, body, headers: { 'content-type': 'application/json', ...(principal ? { 'x-botmux-oncall-owner-union': principal } : {}),
+      ...(proof ? { 'x-botmux-oncall-browser-proof': proof } : {}) },
+  });
+  res.writeHead(response.status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+  res.end(await response.text());
+  return true;
 }

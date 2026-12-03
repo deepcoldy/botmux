@@ -29,4 +29,6 @@
 
 实时监听、历史补扫、预览使用同一匹配逻辑。开启文档标题匹配时，标题只能补充文本关键词，不能补足缺失的 @ 身份。直接 @ 当前机器人的消息仍走原有显式调用流程。
 
+还可以配置 [排除关键词（硬过滤）](message-listener-exclude-keywords.md)：`contentPolicy.excludeKeywords` 命中任意词就跳过消息，即使正向文本或身份关键词同时命中也不会触发。
+
 ![用户身份关键词配置](images/message-listener-identity-keywords.jpg)

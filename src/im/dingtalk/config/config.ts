@@ -32,7 +32,10 @@ export function parseDingtalkConfig(value: unknown): DingtalkConfig {
 
 /** Read only the open descriptor; never stat then follow a replaced symlink.
  * Onboarding writes this immutable credential separately from config.json. */
-export function readDingtalkSecret(config: DingtalkConfig, env: NodeJS.ProcessEnv = process.env): string {
+export function readDingtalkSecret(
+  config: Pick<DingtalkConfig, 'secretFile' | 'secretEnv'>,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
   let secret: string | undefined;
   try {
     if (config.secretEnv) secret = env[config.secretEnv];

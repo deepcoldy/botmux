@@ -34,11 +34,9 @@ import { config, isWildcardBindHost } from './config.js';
 import { createCompanionApi, loadCompanionSecret, type CompanionRuntime } from './dashboard/companion-api.js';
 import { handleOncallServiceSecret } from './dashboard/oncall-service-secret.js';
 import {
-  deleteTeamRoleFile,
-  readTeamRoleInjectMode,
-  resolveTeamRoleFile,
-  writeTeamRoleFile,
-  writeTeamRoleInjectMode,
+  readTeamRoleForDisplay,
+  withTeamRoleLock,
+  updateTeamRole,
 } from './core/role-resolver.js';
 import { readBotsJsonOrEmpty, readConfiguredBotCount } from './setup/bots-store.js';
 import { resolveBotsConfigFile } from './core/config-dir.js';
@@ -130,7 +128,7 @@ import {
   type WorkflowDaemonIpcTarget,
 } from './workflows/v3/daemon-ipc-auth.js';
 import { handleDashboardTriggerApi, rejectActorOnDeniedTrigger } from './dashboard/trigger-api.js';
-import { BOT_PROXY_ROUTES, handleDaemonProxyRoute, type DaemonProxyDeps } from './dashboard/daemon-proxy-routes.js';
+import { BOT_PROXY_ROUTES, handleDaemonProxyRoute, handleOncallImprovementProxy, type DaemonProxyDeps } from './dashboard/daemon-proxy-routes.js';
 import { handleSessionEnvRoute } from './dashboard/session-env-api.js';
 import { handleNativeSlashCommandsProxy } from './dashboard/native-slash-commands-proxy.js';
 import { handleConnectorApi } from './dashboard/connector-api.js';
@@ -446,6 +444,11 @@ import { checkLarkCliVersion, MIN_LARK_CLI_VERSION_FOR_VC_BOT } from './vc-agent
 import { larkHosts, normalizeBrand } from './im/lark/lark-hosts.js';
 import { buildResourceMonitorDaemonSeeds, createResourceMonitorService, handleResourceMonitorApi, toResourceMonitorSessionSeed } from './dashboard/resource-monitor-service.js';
 import { handleReplicaPoolApi } from './dashboard/replica-pool-api.js';
+import {
+  handleClusterObservabilityApi,
+  handleReplicaReadinessProbe,
+} from './dashboard/cluster-observability-api.js';
+import { createReplicaReadinessProbe } from './services/durable-cluster-observability.js';
 import {
   createDurableReplicaPoolRegistry,
   DURABLE_REPLICA_HEARTBEAT_DEFAULT_MS,
@@ -1028,6 +1031,16 @@ const replicaPoolRegistry = dashboardCoordinationRuntime?.mode === 'primary'
       ttlMs: replicaPoolConfig.ttlMs,
     })
   : undefined;
+let dashboardShuttingDown = false;
+const replicaReadinessProbe = createReplicaReadinessProbe({
+  coordinationMode: dashboardCoordinationRuntime?.mode ?? 'disabled',
+  replicaId: replicaPoolConfig.replicaId,
+  ...(dashboardCoordinationRuntime?.mode === 'primary'
+    ? { store: dashboardCoordinationRuntime.store }
+    : {}),
+  isShuttingDown: () => dashboardShuttingDown,
+  onWarn: message => logger.warn(`[cluster-readiness] ${message}`),
+});
 const hostReplicaHeartbeat = dashboardCoordinationRuntime?.mode === 'primary' && replicaPoolConfig.enabled
   ? startDurableHostReplicaHeartbeat({
       store: dashboardCoordinationRuntime.store,
@@ -4446,14 +4459,12 @@ const companionApi = (() => {
     operations: {
       readRole: () => {
         requireBoundBot();
-        return { role: resolveTeamRoleFile(appId) ?? '', injectMode: readTeamRoleInjectMode(appId), revision: null };
+        return { ...withTeamRoleLock(appId, () => readTeamRoleForDisplay(appId)), revision: null };
       },
       writeRole: ({ role, injectMode }) => {
         requireBoundBot();
-        if (role.trim()) writeTeamRoleFile(appId, role);
-        else deleteTeamRoleFile(appId);
-        writeTeamRoleInjectMode(appId, injectMode);
-        return { role: resolveTeamRoleFile(appId) ?? '', injectMode: readTeamRoleInjectMode(appId), revision: null };
+        const applied = updateTeamRole(appId, { role, injectMode })!;
+        return { role: applied.role, injectMode: applied.injectMode, revision: null };
       },
       readRuntime,
       writeRuntime: async (runtime) => {
@@ -4509,6 +4520,14 @@ const server = createServer(async (req, res) => {
     // Health probe (no auth) — for pm2
     if (url.pathname === '/__health') {
       return jsonRes(res, 200, { ok: true });
+    }
+
+    // Drain-aware readiness probe (no auth, minimal payload) — for load balancers / orchestrators
+    if (await handleReplicaReadinessProbe(req, res, url, {
+      probe: replicaReadinessProbe,
+      jsonRes,
+    })) {
+      return;
     }
 
     // The random capability grants access only to its issued native form.
@@ -5281,6 +5300,50 @@ const server = createServer(async (req, res) => {
       isBodyTooLarge: error => error instanceof DashboardJsonBodyTooLargeError,
       jsonRes,
       onWarn: message => logger.warn(`[replica-pool] ${message}`),
+    })) {
+      if (req.method === 'POST') replicaReadinessProbe.invalidate();
+      return;
+    }
+
+    if (await handleClusterObservabilityApi(req, res, url, {
+      coordinationMode: dashboardCoordinationRuntime?.mode ?? 'disabled',
+      localReplicaId: replicaPoolConfig.replicaId,
+      ...(dashboardCoordinationRuntime?.mode === 'primary'
+        ? { store: dashboardCoordinationRuntime.store }
+        : {}),
+      localFallback: {
+        localReplicaId: replicaPoolConfig.replicaId,
+        versionTag: readBotmuxVersion(),
+        startedAt: dashboardStartedAt,
+        listLocalBots: () => {
+          const rows = aggregator.getSessions();
+          return registry.list().map(daemon => {
+            const botRows = rows.filter(r => r.larkAppId === daemon.larkAppId && r.status !== 'closed');
+            const activeTurns = botRows.filter(r => r.status === 'working' || r.status === 'starting').length;
+            return {
+              larkAppId: daemon.larkAppId,
+              activeSessions: botRows.length,
+              activeTurns,
+            };
+          });
+        },
+        listLocalSessions: () => aggregator.getSessions().map(row => ({
+          larkAppId: row.larkAppId,
+          status: typeof row.status === 'string' ? row.status : undefined,
+        })),
+        sampleHostMetrics: () => {
+          const host = resourceMonitor.current().host;
+          if (!host) return {};
+          return {
+            cpuPercent: host.cpuPct,
+            memoryUsedBytes: Math.max(0, host.memTotalBytes - host.memAvailableBytes),
+            memoryLimitBytes: host.memTotalBytes,
+          };
+        },
+      },
+      isAuthorized: () => authed,
+      jsonRes,
+      onWarn: message => logger.warn(`[cluster-observability] ${message}`),
     })) {
       return;
     }
@@ -6778,6 +6841,7 @@ const server = createServer(async (req, res) => {
         runtimeContext: probeContext.runtimeContext,
         probeEnv: probeContext.probeEnv,
         probeSettingsEnv: probeContext.probeSettingsEnv,
+        probeConfigDir: probeContext.configDir,
         runtimeExecutable: probeContext.runtimeExecutable,
         resolveExecutable,
         supportsModelDiscovery: requestedCliId => {
@@ -8663,6 +8727,7 @@ const server = createServer(async (req, res) => {
       jsonRes,
     })) return;
 
+    if (await handleOncallImprovementProxy(req, res, url, daemonProxyDeps, requestIdentity, controlCsrfTokens)) return;
     if (await handleDaemonProxyRoute(BOT_PROXY_ROUTES, req, res, url, daemonProxyDeps)) return;
 
     // GET  /api/bots/:appId/slash-commands — native Lark slash-command catalog.
@@ -9475,6 +9540,8 @@ function handlePlatformTeamSync(payload: PlatformTeamSyncMessage): void {
 
 // Graceful shutdown
 async function shutdown(): Promise<void> {
+  dashboardShuttingDown = true;
+  replicaReadinessProbe.invalidate();
   codexNotifierAbort.abort();
   stopAutoCleanup();
   for (const sub of subs.values()) sub.off();

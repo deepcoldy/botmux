@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
@@ -219,6 +219,9 @@ describe('detectModels（live 探测，fail-soft）', () => {
         resolveExecutable: () => '/virtual/claude',
         probeEnv: overlay,
         probeSettingsEnv: overlay,
+        // 与 adapterFactory 闭包的 configDir 同源（生产三个调用方均同时传
+        // probeConfigDir 与工厂 configDir）；缓存身份与探测快照必须同一根。
+        probeConfigDir: root,
         adapterFactory: () => createClaudeCodeAdapter('/virtual/claude', root),
       });
       expect(models).toEqual(['bot-gateway-model']);
@@ -226,6 +229,147 @@ describe('detectModels（live 探测，fail-soft）', () => {
       expect(String(vi.mocked(fetchMock).mock.calls[0]?.[0])).toBe('http://bot.invalid/v1/models');
     } finally {
       vi.unstubAllGlobals();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('claude-code 读取 settings.json modelPicker 并在修改 settings.json 后失效缓存，保留带冒号模型 ID', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-catalog-picker-'));
+    const settingsPath = join(root, 'settings.json');
+    try {
+      const dir = join(root, 'cache', 'model-catalog');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'published-a.json'), JSON.stringify({
+        surfaces: { cc: { model_selector_config: [{ models: [{ id: 'claude-opus-5-5' }] }] } },
+      }));
+      writeFileSync(settingsPath, JSON.stringify({
+        modelPicker: {
+          replaceBuiltInOptions: true,
+          options: [
+            { model: 'agent-plan:0:doubao-seed-evolving-latest-version' },
+            { model: 'team-plan:62:gpt-6-2-sol' },
+          ],
+        },
+      }));
+
+      const catalog = createModelCatalog();
+      const opts = {
+        now: () => 1_700_000_000_000,
+        probeConfigDir: root,
+        runtimeExecutable: '/virtual/claude',
+        resolveExecutable: () => '/virtual/claude',
+        adapterFactory: () => createClaudeCodeAdapter('/virtual/claude', root),
+      };
+      expect(await catalog.detectModels('claude-code', opts)).toEqual([
+        'agent-plan:0:doubao-seed-evolving-latest-version',
+        'team-plan:62:gpt-6-2-sol',
+      ]);
+
+      // 修改 settings.json 后，即使仍在 TTL 内也应感知变更并重新读取
+      writeFileSync(settingsPath, JSON.stringify({
+        modelPicker: {
+          replaceBuiltInOptions: true,
+          options: [
+            { model: 'team-plan:62:gpt-6-2-sol' },
+            { model: 'agent-plan:0:glm-5-4-261123' },
+          ],
+        },
+      }));
+      const future = new Date(Date.now() + 60_000);
+      utimesSync(settingsPath, future, future);
+
+      expect(await catalog.detectModels('claude-code', opts)).toEqual([
+        'team-plan:62:gpt-6-2-sol',
+        'agent-plan:0:glm-5-4-261123',
+      ]);
+
+      // Bot 配置页响应构造直接消费同一 live 目录，不截断/过滤带冒号 ID
+      const response = await buildModelChoicesResponse('claude-code', {
+        ...opts,
+        runtimeContext: `test-picker-${root}`,
+      });
+      expect(response.source).toBe('live');
+      expect(response.models).toEqual([
+        'team-plan:62:gpt-6-2-sol',
+        'agent-plan:0:glm-5-4-261123',
+      ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('在途探测期间 settings 内容变更时，并发请求不共享旧配置的 in-flight operation', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-catalog-inflight-'));
+    const settingsPath = join(root, 'settings.json');
+    writeFileSync(settingsPath, JSON.stringify({
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'model-a' }] },
+    }));
+    try {
+      let resolveFirst!: (models: string[] | null) => void;
+      let markFirstStarted!: () => void;
+      const firstStarted = new Promise<void>(resolve => { markFirstStarted = resolve; });
+      let probeCalls = 0;
+      const adapterFactory = () => ({
+        detectModels: () => {
+          probeCalls += 1;
+          if (probeCalls === 1) {
+            markFirstStarted();
+            return new Promise<string[] | null>(resolve => { resolveFirst = resolve; });
+          }
+          return Promise.resolve(['replacement-b']);
+        },
+      }) as any;
+      const opts = {
+        now: () => 1_700_000_000_000,
+        probeConfigDir: root,
+        runtimeExecutable: '/virtual/claude',
+        resolveExecutable: () => '/virtual/claude',
+        adapterFactory,
+      };
+      const catalog = createModelCatalog();
+      const first = catalog.detectModels('claude-code', opts);
+      await firstStarted;
+
+      // 第一次探测仍在途时修改 settings（配置身份变化），随后发起第二次请求。
+      writeFileSync(settingsPath, JSON.stringify({
+        modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'replacement-b' }] },
+      }));
+      const second = catalog.detectModels('claude-code', opts);
+
+      resolveFirst(['model-a']);
+      const [firstModels, secondModels] = await Promise.all([first, second]);
+      expect(firstModels).toEqual(['model-a']);
+      // 第二次请求必须按新配置独立探测，而不是加入第一次的旧 operation 共享 model-a。
+      expect(secondModels).toEqual(['replacement-b']);
+      expect(probeCalls).toBe(2);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('claude 探测把与缓存身份同源的 settings 快照传给 adapter', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-catalog-snapshot-'));
+    writeFileSync(join(root, 'settings.json'), JSON.stringify({
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'snap-model' }] },
+    }));
+    let captured: { identity?: string; picker?: { models?: string[] } } | undefined;
+    const catalog = createModelCatalog();
+    try {
+      const models = await catalog.detectModels('claude-code', {
+        probeConfigDir: root,
+        runtimeExecutable: '/virtual/claude',
+        resolveExecutable: () => '/virtual/claude',
+        adapterFactory: () => ({
+          detectModels: async (opts: { claudeSettingsSnapshot?: { identity?: string; picker?: { models?: string[] } } }) => {
+            captured = opts?.claudeSettingsSnapshot;
+            return ['snap-model'];
+          },
+        }) as any,
+      });
+      expect(models).toEqual(['snap-model']);
+      expect(captured?.identity).toContain(root);
+      expect(captured?.picker?.models).toEqual(['snap-model']);
+    } finally {
       rmSync(root, { recursive: true, force: true });
     }
   });

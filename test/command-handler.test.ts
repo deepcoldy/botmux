@@ -105,12 +105,15 @@ vi.mock('../src/global-config.js', () => ({
 }));
 
 // Mock role/profile stores so /role routing tests assert on calls (no real FS).
-vi.mock('../src/core/role-resolver.js', () => ({
+vi.mock('../src/core/role-resolver.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../src/core/role-resolver.js')>(),
   MAX_ROLE_BYTES: 32 * 1024,
   writeRoleFile: vi.fn(),
   deleteRoleFile: vi.fn(() => true),
   resolveRoleFile: vi.fn(() => null),
-  resolveRole: vi.fn(() => ({ content: null, source: 'none' })),
+  resolveRole: vi.fn(() => ({ content: null, source: 'none', compositionMode: 'replace', effectiveTruncated: false })),
+  readRoleFileStrict: vi.fn(() => ({ kind: 'missing' })),
+  writeRoleComposition: vi.fn(),
   resolveTeamRoleFile: vi.fn(() => null),
   writeTeamRoleFile: vi.fn(),
   deleteTeamRoleFile: vi.fn(() => true),
@@ -456,6 +459,7 @@ vi.mock('../src/utils/logger.js', () => ({
 
 vi.mock('../src/core/worker-pool.js', () => ({
   resetSessionCodexModelSelection: vi.fn(() => true),
+  scheduleStreamingCardTitlePatch: vi.fn(() => false),
   killWorker: vi.fn(),
   teardownAuthoritativePersistentBackingBeforeClose: vi.fn(),
   suspendWorker: vi.fn(() => false),
@@ -800,7 +804,7 @@ import { setCardMode } from '../src/services/card-mode-store.js';
 import { setChatStreamingCardPin } from '../src/services/pin-streaming-card-mode-store.js';
 import { setCotMode } from '../src/services/cot-mode-store.js';
 import { handleCotThinkingUpdate } from '../src/im/lark/cot-message.js';
-import { writeRoleFile, deleteRoleFile, writeTeamRoleFile, deleteTeamRoleFile, resolveRole, resolveRoleFile } from '../src/core/role-resolver.js';
+import { writeRoleFile, deleteRoleFile, writeTeamRoleFile, deleteTeamRoleFile, resolveRole, resolveRoleFile, readRoleFileStrict, writeRoleComposition, MAX_ROLE_BYTES } from '../src/core/role-resolver.js';
 import { setBotCapability, clearBotCapability } from '../src/services/bot-profile-store.js';
 import {
   listRoleProfiles,
@@ -2576,6 +2580,38 @@ describe('handleCommand', () => {
     });
   });
 
+  it.each([
+    { outcome: 'restored' as const, reply: undefined },
+    { outcome: 'fresh' as const, reply: 'card.action.resume_success_fresh' as const },
+    { outcome: 'failed' as const, reply: 'card.action.resume_start_failed' as const },
+  ])('/resume with quiet notices preserves $outcome behavior', async ({ outcome, reply }) => {
+    vi.mocked(getBot).mockImplementation((id: string) => {
+      const bot = defaultGetBot(id);
+      return { ...bot, config: { ...bot.config, suppressResumeSuccessNotice: true } } as any;
+    });
+    const closed = makeSession({
+      status: 'closed',
+      cliId: 'copilot',
+      cliSessionId: outcome === 'fresh' ? undefined : 'cli-session-id',
+    });
+    vi.mocked(sessionStore.getOwnedSession).mockReturnValueOnce(closed);
+    vi.mocked(resumeSession).mockResolvedValueOnce(outcome === 'failed'
+      ? { ok: false, error: 'resume_start_failed' }
+      : { ok: true, ds: makeDaemonSession({ session: { ...closed, status: 'active' } }) });
+    const deps = makeDeps();
+
+    await handleCommand('/resume', ROOT_ID, makeLarkMessage(`/resume ${closed.sessionId}`), deps, LARK_APP_ID);
+
+    expect(resumeSession).toHaveBeenCalledWith(closed.sessionId, deps.activeSessions);
+    if (reply) {
+      expect(deps.sessionReply).toHaveBeenCalledWith(
+        ROOT_ID, t(reply, { cliName: 'copilot' }, 'zh'), undefined, LARK_APP_ID, 'msg_001',
+      );
+    } else {
+      expect(deps.sessionReply).not.toHaveBeenCalled();
+    }
+  });
+
   describe('/fork sub-topic', () => {
     it.each(['available', 'withdrawn', 'source changed', 'source replaced'] as const)(
       'queues a dedicated-group /fork until idle with original command %s', async condition => {
@@ -2624,6 +2660,29 @@ describe('handleCommand', () => {
         }
       },
     );
+
+    it('maps a shared source read failure to the localized fork-source notice', async () => {
+      const { ds, deps } = await queueDedicatedForkForTest('om_fork_src_unavailable');
+      vi.mocked(forkSession).mockResolvedValueOnce({ ok: false, error: 'fork_source_unavailable' } as any);
+      ds.lastScreenStatus = 'idle';
+      await drainQueuedForks(ds);
+      const texts = vi.mocked(deps.sessionReply).mock.calls.map(call => String(call[1] ?? ''));
+      expect(texts).toContain(t('cmd.fork.fork_source_unavailable', undefined, 'zh'));
+      // The raw internal error code must never be rendered to the user.
+      expect(texts.some(text => text.includes('fork_source_unavailable'))).toBe(false);
+    });
+
+    it('shows retry guidance and does not requeue a server-only inProgress fork', async () => {
+      const { ds, deps, msg } = await queueDedicatedForkForTest('om_fork_server_busy');
+      vi.mocked(forkSession).mockResolvedValueOnce({ ok: false, error: 'fork_source_turn_in_progress' } as any);
+      ds.lastScreenStatus = 'idle';
+      await drainQueuedForks(ds);
+      const texts = vi.mocked(deps.sessionReply).mock.calls.map(call => String(call[1] ?? ''));
+      expect(texts).toContain(t('cmd.fork.server_turn_in_progress', undefined, 'zh'));
+      expect(texts.some(text => text.includes('fork_source_turn_in_progress'))).toBe(false);
+      // The distinct server-busy code must not re-enter the local-idle queue.
+      expect(isPendingForkTopic(ds, msg.messageId)).toBe(false);
+    });
 
     async function queueDedicatedForkForTest(messageId = 'om_queued_fixture') {
       vi.mocked(isSessionGroup).mockReturnValue(true);
@@ -3673,6 +3732,37 @@ describe('handleCommand', () => {
       expect(ds.session.forkChildSessionIds).toEqual(['child-pinned']);
     });
 
+    it('renders the localized fork-source notice when the shared source read fails in the --create path', async () => {
+      useBotDefault('chat');
+      vi.mocked(forkSession).mockResolvedValueOnce({ ok: false, error: 'fork_source_unavailable' } as any);
+      const ds = makeDaemonSession({
+        scope: 'chat',
+        lastScreenStatus: 'idle',
+        session: makeSession({ ownerOpenId: 'ou_sender', scope: 'chat' }),
+      });
+      const deps = makeDeps(ds);
+      await handleCommand('/fork', ROOT_ID, makeLarkMessage('/fork --create 分身群'), deps, LARK_APP_ID);
+      const texts = vi.mocked(deps.sessionReply).mock.calls.map(call => String(call[1] ?? ''));
+      expect(texts).toContain(t('cmd.fork.fork_source_unavailable', undefined, 'zh'));
+      expect(texts.some(text => text.includes('fork_source_unavailable'))).toBe(false);
+    });
+
+    it('renders retry guidance for a server-only inProgress fork in the --create path without queueing', async () => {
+      useBotDefault('chat');
+      vi.mocked(forkSession).mockResolvedValueOnce({ ok: false, error: 'fork_source_turn_in_progress' } as any);
+      const ds = makeDaemonSession({
+        scope: 'chat',
+        lastScreenStatus: 'idle',
+        session: makeSession({ ownerOpenId: 'ou_sender', scope: 'chat' }),
+      });
+      const deps = makeDeps(ds);
+      await handleCommand('/fork', ROOT_ID, makeLarkMessage('/fork --create 服务器忙'), deps, LARK_APP_ID);
+      const texts = vi.mocked(deps.sessionReply).mock.calls.map(call => String(call[1] ?? ''));
+      expect(texts).toContain(t('cmd.fork.server_turn_in_progress', undefined, 'zh'));
+      expect(texts.some(text => text.includes('fork_source_turn_in_progress'))).toBe(false);
+      expect(isPendingForkTopic(ds, ROOT_ID)).toBe(false);
+    });
+
     it.each(['chat', 'chat-topic', 'shared'] as const)('Bot 默认 %s：顶层本来就落在 chatId，不写群级覆盖', async (mode) => {
       useBotDefault(mode);
 
@@ -4359,7 +4449,7 @@ describe('handleCommand', () => {
       expect(sendUserMessage).not.toHaveBeenCalled();
     });
     it('reports successful deletion privately rather than to the deleted group', async () => {
-      vi.mocked(dismissSessionGroup).mockResolvedValue({ status: 'dismissed', workingDirs: ['/home/testuser/project'] });
+      vi.mocked(dismissSessionGroup).mockResolvedValue({ status: 'dismissed', workingDirs: ['/home/testuser/project'], closedSessionCount: 1 });
       const deps = makeDeps();
       await handleCommand('/dismiss', CHAT_ID, makeLarkMessage('/dismiss --confirm=' + 'a'.repeat(64), { chatId: CHAT_ID }), deps, LARK_APP_ID);
       expect(sendUserMessage).toHaveBeenCalledWith(LARK_APP_ID, 'ou_sender', expect.stringContaining('已解散'), 'interactive');
@@ -4369,13 +4459,13 @@ describe('handleCommand', () => {
       expect(deps.sessionReply).not.toHaveBeenCalled();
     });
     it('titles the private receipt for an ordinary group', async () => {
-      vi.mocked(dismissSessionGroup).mockResolvedValue({ status: 'dismissed', workingDirs: [], ordinaryGroup: true });
+      vi.mocked(dismissSessionGroup).mockResolvedValue({ status: 'dismissed', workingDirs: [], closedSessionCount: 0, ordinaryGroup: true });
       await handleCommand('/dismiss', CHAT_ID, makeLarkMessage('/dismiss --confirm=' + 'a'.repeat(64), { chatId: CHAT_ID }), makeDeps(), LARK_APP_ID);
       const card = JSON.parse(vi.mocked(sendUserMessage).mock.calls[0]![2] as string);
       expect(card.header.title.content).toBe('✅ 群已解散');
     });
     it('offers one-click cleanup of the linked worktrees the closed sessions used', async () => {
-      vi.mocked(dismissSessionGroup).mockResolvedValue({ status: 'dismissed', workingDirs: ['/home/testuser/project-wt-task'] });
+      vi.mocked(dismissSessionGroup).mockResolvedValue({ status: 'dismissed', workingDirs: ['/home/testuser/project-wt-task'], closedSessionCount: 1 });
       vi.mocked(isLinkedWorktree).mockResolvedValueOnce(true);
       await handleCommand('/dismiss', CHAT_ID, makeLarkMessage('/dismiss --confirm=' + 'a'.repeat(64), { chatId: CHAT_ID }), makeDeps(), LARK_APP_ID);
       expect(putWorktreeCleanupJob).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
@@ -9589,6 +9679,40 @@ describe('handleCommand', () => {
       expect(reply).not.toContain('tmux pane');
     });
 
+    it('/adopt <id> suppresses the ordinary resume receipt when the bot opted in', async () => {
+      const previousGetBot = vi.mocked(getBot).getMockImplementation()!;
+      vi.mocked(getBot).mockImplementation(((id?: string) => {
+        const bot = defaultGetBot(id ?? LARK_APP_ID);
+        return { ...bot, config: { ...bot.config, suppressResumeSuccessNotice: true } } as any;
+      }) as any);
+      onTestFinished(() => { vi.mocked(getBot).mockImplementation(previousGetBot); });
+      const scratch = makeDaemonSession({
+        hasHistory: false,
+        session: makeSession({ sessionId: 'scratch-session', cliId: undefined }),
+      });
+      const closed = makeSession({
+        sessionId: 'adopt-quiet-id',
+        status: 'closed',
+        cliId: 'claude-code',
+        cliSessionId: 'adopt-quiet-native-id',
+      });
+      const restored = makeDaemonSession({ session: { ...closed, status: 'active' } });
+      vi.mocked(sessionStore.getOwnedSession).mockReturnValueOnce(closed);
+      vi.mocked(resumeSession).mockResolvedValueOnce({ ok: true, ds: restored });
+      const deps = makeDeps(scratch);
+
+      await handleCommand(
+        '/adopt',
+        ROOT_ID,
+        makeLarkMessage('/adopt adopt-quiet-id'),
+        deps,
+        LARK_APP_ID,
+      );
+
+      expect(resumeSession).toHaveBeenCalledWith(closed.sessionId, deps.activeSessions);
+      expect(deps.sessionReply).not.toHaveBeenCalled();
+    });
+
     it('resolves a closed Botmux session by its CLI-native id without duplicating ownership', async () => {
       const scratch = makeDaemonSession({
         hasHistory: false,
@@ -12520,6 +12644,84 @@ describe('/role subcommand routing', () => {
     expect(reply).toContain('TEAMROLE_MARKER');
   });
 
+  it('routes raw, mode-only and combined role commands while keeping set as a literal edit', async () => {
+    vi.mocked(readRoleFileStrict).mockReturnValue({ kind: 'readable', content: 'GROUP_ONLY' });
+    const deps = makeDeps(makeDaemonSession());
+    for (const msg of [
+      '/role raw', '/role set-mode append', '/role set-mode replace first\nsecond',
+      '/role set-mode invalid', '/role set --mode append as text',
+    ]) {
+      await handleCommand('/role', ROOT_ID, makeLarkMessage(msg), deps, LARK_APP_ID);
+    }
+    expect(deps.sessionReply).toHaveBeenNthCalledWith(1, ROOT_ID, expect.stringContaining('GROUP_ONLY'), undefined, LARK_APP_ID);
+    expect(writeRoleComposition).toHaveBeenCalledTimes(2);
+    expect(writeRoleComposition).toHaveBeenNthCalledWith(1, LARK_APP_ID, CHAT_ID, 'append', undefined);
+    expect(writeRoleComposition).toHaveBeenNthCalledWith(2, LARK_APP_ID, CHAT_ID, 'replace', 'first\nsecond');
+    expect(writeRoleFile).toHaveBeenCalledTimes(1);
+    expect(writeRoleFile).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID, '--mode append as text');
+  });
+
+  it.each([
+    ['/role set group text', true],
+    ['/role set group text', false],
+    ['/role set-mode append', true],
+    ['/role set-mode replace', false],
+    ['/role set-mode append group text', true],
+    ['/role set-mode append group text', false],
+  ] as const)('reports effective role truncation after a successful "%s" (truncated=%s)', async (command, effectiveTruncated) => {
+    const modeOnlyOrCombined = command.startsWith('/role set-mode ');
+    const write = modeOnlyOrCombined ? writeRoleComposition : writeRoleFile;
+    vi.mocked(resolveRole).mockImplementationOnce(() => {
+      expect(write).toHaveBeenCalledTimes(1);
+      return {
+        content: 'effective role', source: 'chat',
+        compositionMode: command === '/role set-mode replace' ? 'replace' : 'append',
+        effectiveTruncated,
+      };
+    });
+
+    const deps = makeDeps(makeDaemonSession());
+    await handleCommand('/role', ROOT_ID, makeLarkMessage(command), deps, LARK_APP_ID);
+    expect(resolveRole).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID);
+    expect(deps.sessionReply).toHaveBeenCalledTimes(1);
+    const [, reply] = vi.mocked(deps.sessionReply).mock.calls[0];
+    expect(reply.includes(t('role.effective_truncated', undefined, 'zh'))).toBe(effectiveTruncated);
+  });
+
+  it.each([
+    ['/role set', (big: string) => `/role set ${big}`],
+    ['/role set-mode replace', (big: string) => `/role set-mode replace ${big}`],
+  ] as const)('warns about the chat-body cap for oversized %s even when combined truncation is not reported', async (_label, buildCommand) => {
+    // 20,000 CJK chars = 60,000 UTF-8 bytes > the 32 KiB cap; the write path
+    // truncates the body, but resolveRole only flags combined overflow.
+    const big = '字'.repeat(20_000);
+    vi.mocked(resolveRole).mockImplementationOnce(() => ({
+      content: 'effective role', source: 'chat', compositionMode: 'replace', effectiveTruncated: false,
+    }));
+    const deps = makeDeps(makeDaemonSession());
+    await handleCommand('/role', ROOT_ID, makeLarkMessage(buildCommand(big)), deps, LARK_APP_ID);
+    expect(deps.sessionReply).toHaveBeenCalledTimes(1);
+    const [, reply] = vi.mocked(deps.sessionReply).mock.calls[0];
+    expect(reply).toContain(t('role.content_truncated', { max: MAX_ROLE_BYTES }, 'zh'));
+    expect(reply).not.toContain(t('role.effective_truncated', undefined, 'zh'));
+  });
+
+  it('does not add the body-cap notice for an in-limit /role set', async () => {
+    const deps = makeDeps(makeDaemonSession());
+    await handleCommand('/role', ROOT_ID, makeLarkMessage('/role set 短正文'), deps, LARK_APP_ID);
+    expect(deps.sessionReply).toHaveBeenCalledTimes(1);
+    const [, reply] = vi.mocked(deps.sessionReply).mock.calls[0];
+    expect(reply).not.toContain(t('role.content_truncated', { max: MAX_ROLE_BYTES }, 'zh'));
+  });
+
+  it('does not apply a non-empty profile when the target role cannot be read, even with force', async () => {
+    vi.mocked(readRoleProfileEntry).mockReturnValue('PROFILE_ROLE');
+    vi.mocked(readRoleFileStrict).mockReturnValue({ kind: 'read-error', error: 'EISDIR' });
+    const deps = makeDeps(makeDaemonSession());
+    await handleCommand('/role', ROOT_ID, makeLarkMessage('/role profile apply p --force'), deps, LARK_APP_ID);
+    expect(writeRoleComposition).not.toHaveBeenCalled();
+  });
+
   it('routes "/role profile list" through role-profile-store and marks this bot status', async () => {
     vi.mocked(listRoleProfiles).mockReturnValue([{ profileId: 'collab-main', entryCount: 2, updatedAt: null }]);
     vi.mocked(readRoleProfileEntry).mockReturnValue('profile role');
@@ -12533,39 +12735,39 @@ describe('/role subcommand routing', () => {
   });
 
   it('routes "/role profile save <profile>" from the effective role', async () => {
-    vi.mocked(resolveRole).mockReturnValue({ content: 'EFFECTIVE_ROLE', source: 'chat' });
+    vi.mocked(resolveRole).mockReturnValue({ content: 'EFFECTIVE_ROLE', source: 'chat', compositionMode: 'append', effectiveTruncated: false });
     const deps = makeDeps(makeDaemonSession());
     await handleCommand('/role', ROOT_ID, makeLarkMessage('/role profile save collab-main'), deps, LARK_APP_ID);
     expect(resolveRole).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID);
     expect(writeRoleProfileEntry).toHaveBeenCalledWith('/fake/data', 'collab-main', LARK_APP_ID, 'EFFECTIVE_ROLE');
   });
 
-  it('routes "/role profile apply <profile>" to write this chat role when empty', async () => {
+  it('routes "/role profile apply <profile>" to write this chat role in replace mode when empty', async () => {
     vi.mocked(readRoleProfileEntry).mockReturnValue('PROFILE_ROLE');
-    vi.mocked(resolveRoleFile).mockReturnValue(null);
+    vi.mocked(readRoleFileStrict).mockReturnValue({ kind: 'missing' });
     const deps = makeDeps(makeDaemonSession());
     await handleCommand('/role', ROOT_ID, makeLarkMessage('/role profile apply collab-main'), deps, LARK_APP_ID);
     expect(readRoleProfileEntry).toHaveBeenCalledWith('/fake/data', 'collab-main', LARK_APP_ID);
-    expect(resolveRoleFile).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID);
-    expect(writeRoleFile).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID, 'PROFILE_ROLE');
+    expect(readRoleFileStrict).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID);
+    expect(writeRoleComposition).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID, 'replace', 'PROFILE_ROLE');
   });
 
   it('refuses "/role profile apply <profile>" when chat role exists without --force', async () => {
     vi.mocked(readRoleProfileEntry).mockReturnValue('PROFILE_ROLE');
-    vi.mocked(resolveRoleFile).mockReturnValue('EXISTING_CHAT_ROLE');
+    vi.mocked(readRoleFileStrict).mockReturnValue({ kind: 'readable', content: 'EXISTING_CHAT_ROLE' });
     const deps = makeDeps(makeDaemonSession());
     await handleCommand('/role', ROOT_ID, makeLarkMessage('/role profile apply collab-main'), deps, LARK_APP_ID);
-    expect(writeRoleFile).not.toHaveBeenCalled();
+    expect(writeRoleComposition).not.toHaveBeenCalled();
     const reply = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
     expect(reply).toContain('--force');
   });
 
   it('allows "/role profile apply <profile> --force" to overwrite chat role', async () => {
     vi.mocked(readRoleProfileEntry).mockReturnValue('PROFILE_ROLE');
-    vi.mocked(resolveRoleFile).mockReturnValue('EXISTING_CHAT_ROLE');
+    vi.mocked(readRoleFileStrict).mockReturnValue({ kind: 'readable', content: 'EXISTING_CHAT_ROLE' });
     const deps = makeDeps(makeDaemonSession());
     await handleCommand('/role', ROOT_ID, makeLarkMessage('/role profile apply collab-main --force'), deps, LARK_APP_ID);
-    expect(writeRoleFile).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID, 'PROFILE_ROLE');
+    expect(writeRoleComposition).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID, 'replace', 'PROFILE_ROLE');
   });
 
   it('treats an empty role profile entry as clearing this chat role when forced', async () => {
