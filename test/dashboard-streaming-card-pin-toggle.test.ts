@@ -13,9 +13,9 @@ import { StreamingCardPinToggle } from '../src/dashboard/web/streaming-card-pin-
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
-const groupsPageMount = vi.hoisted(() => ({ node: null as unknown }));
-const confirmDialog = vi.hoisted(() => ({ confirm: vi.fn(async () => false) }));
-const toastModule = vi.hoisted(() => ({ toast: vi.fn() }));
+const groupsPageMount = { node: null as unknown };
+const confirmDialog = { confirm: vi.fn(async () => false) };
+const toastModule = { toast: vi.fn() };
 
 vi.mock('../src/dashboard/web/react-mount.js', () => ({
   mountReactPage: (_root: HTMLElement, node: unknown) => {
@@ -25,11 +25,11 @@ vi.mock('../src/dashboard/web/react-mount.js', () => ({
 }));
 
 vi.mock('../src/dashboard/web/confirm-modal.js', () => ({
-  confirm: confirmDialog.confirm,
+  confirm: (...a: any[]) => confirmDialog.confirm(...a),
 }));
 
 vi.mock('../src/dashboard/web/toast.js', () => ({
-  toast: toastModule.toast,
+  toast: (...a: any[]) => toastModule.toast(...a),
 }));
 
 function findByDataAction(

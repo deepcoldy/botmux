@@ -52,6 +52,7 @@ import {
 } from './preferences.js';
 import { OPEN_CREATE_SESSION_EVENT, consumePendingCreateSession } from './create-session-entry.js';
 import { clearHashQueryParam, hashQueryParam } from './dashboard-routes.js';
+import { useClosedHistorySearch } from './closed-history-search.js';
 import {
   CLI_FILTER_OPTIONS,
   ICON,
@@ -95,8 +96,12 @@ import {
   findMentionTrigger,
   insertBotMention,
   insertImageMarkers,
-  removeAndReindexImageMarkers,
+  mapRangeThroughEdit,
+  recoverTextEdit,
+  removeOwnedImageMarkers,
   type MentionTrigger,
+  type TextEdit,
+  type TextRange,
 } from './create-session-composer.js';
 import { store } from './store.js';
 import {
@@ -232,7 +237,13 @@ export function useSessionHistoryState() {
           } : prev);
           return;
         }
-        const messages: HistoryMessageItem[] = Array.isArray(body.messages) ? body.messages : [];
+        if (!isHistoryPage(body)) {
+          setHistoryState(prev => prev && prev.sessionId === row.sessionId ? {
+            ...prev, loading: false, error: t('sessions.history.invalidPage'),
+          } : prev);
+          return;
+        }
+        const messages: HistoryMessageItem[] = body.messages;
         const scope = body.scope === 'chat' ? 'chat' : 'thread';
         setHistoryState(prev => prev && prev.sessionId === row.sessionId ? {
           sessionId: row.sessionId,
@@ -262,7 +273,7 @@ export function useSessionHistoryState() {
     if (!current || current.loading || current.loadingMore || !current.hasMore || !current.pageToken) return;
     const { sessionId, pageToken } = current;
     const seq = requestGenRef.current;
-    setHistoryState(prev => prev && prev.sessionId === sessionId ? { ...prev, loadingMore: true } : prev);
+    setHistoryState(prev => prev && prev.sessionId === sessionId ? { ...prev, loadingMore: true, loadMoreFailed: false } : prev);
     void (async () => {
       try {
         const r = await fetch(
@@ -271,11 +282,8 @@ export function useSessionHistoryState() {
         if (requestGenRef.current !== seq) return;
         const body = await r.json().catch(() => ({}));
         if (requestGenRef.current !== seq) return;
-        if (!r.ok || body?.ok === false) {
-          setHistoryState(curr => curr?.sessionId === sessionId ? { ...curr, loadingMore: false } : curr);
-          return;
-        }
-        const older: HistoryMessageItem[] = Array.isArray(body.messages) ? body.messages : [];
+        if (!r.ok || body?.ok === false || !isHistoryPage(body, pageToken)) throw new Error('history_page_unavailable');
+        const older: HistoryMessageItem[] = body.messages;
         loadedOlderRef.current = true;
         setHistoryState(curr => {
           if (!curr || curr.sessionId !== sessionId || requestGenRef.current !== seq) return curr;
@@ -292,7 +300,7 @@ export function useSessionHistoryState() {
         hydrateHistoryReactions(sessionId, older, seq);
       } catch {
         if (requestGenRef.current !== seq) return;
-        setHistoryState(curr => curr?.sessionId === sessionId ? { ...curr, loadingMore: false } : curr);
+        setHistoryState(curr => curr?.sessionId === sessionId ? { ...curr, loadingMore: false, loadMoreFailed: true } : curr);
       }
     })();
   }, [hydrateHistoryReactions]);
@@ -387,14 +395,74 @@ type CreateSessionState = {
 
 type CreateSessionImage = {
   id: string;
-  ordinal: number;
   marker: string;
+  /** Range of this image's generated marker occurrence inside draft.content. */
+  markerRange: TextRange;
+  /** Separator spaces inserted for this marker, rather than pre-existing text. */
+  ownedSeparators: TextRange[];
   name: string;
   mimeType: string;
   size: number;
-  dataBase64: string;
-  previewUrl: string;
+  data: { dataBase64: string; previewUrl: string } | null;
 };
+type CreateSessionDraft = { content: string; images: CreateSessionImage[] };
+
+function createSessionImageMarker(ordinal: number): string {
+  return `[${t('sessions.create.imageMarker', { n: String(ordinal) })}]`;
+}
+
+function mapCreateSessionImagesThroughEdit(
+  images: readonly CreateSessionImage[],
+  edit: TextEdit,
+): CreateSessionImage[] {
+  return images.map(image => ({
+    ...image,
+    markerRange: mapRangeThroughEdit(image.markerRange, edit),
+    ownedSeparators: image.ownedSeparators.map(range => mapRangeThroughEdit(range, edit)),
+  }));
+}
+
+function mapCreateSessionImagesThroughChange(
+  images: readonly CreateSessionImage[],
+  oldText: string,
+  newText: string,
+  caret?: number,
+): CreateSessionImage[] {
+  return mapCreateSessionImagesThroughEdit(images, recoverTextEdit(oldText, newText, caret));
+}
+
+function removeCreateSessionImage(
+  draft: CreateSessionDraft,
+  id: string,
+): { draft: CreateSessionDraft; mapOffset: (offset: number) => number } {
+  const removed = draft.images.find(image => image.id === id);
+  if (!removed) return { draft, mapOffset: offset => offset };
+  const remaining = draft.images.filter(image => image.id !== id);
+  const reconciled = removeOwnedImageMarkers({
+    text: draft.content,
+    removedRange: removed.markerRange,
+    removedMarker: removed.marker,
+    removedSeparators: removed.ownedSeparators,
+    remaining: remaining.map(image => ({
+      marker: image.marker,
+      range: image.markerRange,
+      separators: image.ownedSeparators,
+    })),
+    markerForIndex: index => createSessionImageMarker(index + 1),
+  });
+  return {
+    draft: {
+      content: reconciled.text,
+      images: remaining.map((image, index) => ({
+        ...image,
+        marker: reconciled.markers[index]!.marker,
+        markerRange: reconciled.markers[index]!.range,
+        ownedSeparators: reconciled.markers[index]!.separators,
+      })),
+    },
+    mapOffset: reconciled.mapOffset,
+  };
+}
 
 type IdleCleanupCounts = { idle: number; dormant: number };
 
@@ -1202,6 +1270,14 @@ const KANBAN_ICONS: SessionsKanbanIcons = {
   unlock: ICON.unlock,
 };
 
+function isHistoryPage(body: unknown, previousToken?: string): boolean {
+  if (!body || typeof body !== 'object') return false;
+  const page = body as { messages?: unknown; hasMore?: unknown; pageToken?: unknown };
+  if (!Array.isArray(page.messages) || !page.messages.every(item => item && typeof item === 'object' && !Array.isArray(item))) return false;
+  if (page.hasMore !== undefined && typeof page.hasMore !== 'boolean') return false;
+  return !page.hasMore || (typeof page.pageToken === 'string' && !!page.pageToken.trim() && page.pageToken !== previousToken);
+}
+
 export function HistoryModal(props: {
   state: HistoryState | null;
   onClose: () => void;
@@ -1268,6 +1344,7 @@ export function HistoryModal(props: {
               <IconActionButton id="history-close" icon={ICON.close} label={t('sessions.dismiss')} onClick={props.onClose} />
             </span>
           </div>
+          {props.state.loadMoreFailed ? <div className="history-page-error" role="alert">{t('sessions.history.earlierFail')}</div> : null}
           <div className="history-body" ref={bodyRef}>
             {props.state.loading ? <LoadingState label={t('sessions.history.loading')} className="term-modal-loading" compact /> : null}
             {!props.state.loading && props.state.error ? (
@@ -1810,8 +1887,15 @@ function CreateSessionDialog(props: {
     };
   }, [props]);
 
-  const [content, setContent] = useState('');
-  const [images, setImages] = useState<CreateSessionImage[]>([]);
+  const [draft, setDraft] = useState<CreateSessionDraft>({ content: '', images: [] });
+  const draftRef = useRef(draft);
+  const nextAttachmentId = useRef(0);
+  const { content, images } = draft;
+  const pendingImages = images.some(image => image.data === null);
+  const updateDraft = useCallback((next: CreateSessionDraft): void => {
+    draftRef.current = next;
+    setDraft(next);
+  }, []);
   const [selectedBots, setSelectedBots] = useState<Set<string>>(new Set());
   const [mode, setMode] = useState<'lead' | 'all'>('lead');
   const [lead, setLead] = useState('');
@@ -1830,12 +1914,35 @@ function CreateSessionDialog(props: {
   const [mentionTrigger, setMentionTrigger] = useState<MentionTrigger | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
   const contentRef = useRef<HTMLTextAreaElement>(null);
-  const nextImageOrdinalRef = useRef(1);
+  // Async marker removal maps the caret through the text delta; restore it
+  // after React commits the new controlled value (a rAF can run before commit
+  // for promise-callback updates and then be overwritten by the value reset).
+  const pendingCaretRef = useRef<{ start: number; end: number; content: string } | null>(null);
+  // A native cut/paste move preserves attachment identity explicitly; stale
+  // ranges never fall back to adopting marker-like user text by label.
+  const markerMoveRef = useRef<{ id: string; marker: string } | null>(null);
+
+  useLayoutEffect(() => {
+    const pending = pendingCaretRef.current;
+    if (!pending) return;
+    pendingCaretRef.current = null;
+    const textarea = contentRef.current;
+    if (textarea && textarea.value === pending.content) {
+      textarea.setSelectionRange(pending.start, pending.end);
+    }
+  }, [draft]);
+
+  useLayoutEffect(() => {
+    markerMoveRef.current = null;
+    updateDraft({ content: '', images: [] });
+    return () => {
+      markerMoveRef.current = null;
+      draftRef.current = { content: '', images: [] };
+    };
+  }, [state, updateDraft]);
 
   useEffect(() => {
     if (!state) return;
-    setContent('');
-    setImages([]);
     setSelectedBots(new Set());
     setMode('lead');
     setLead('');
@@ -1848,7 +1955,6 @@ function CreateSessionDialog(props: {
     feed.reset();
     setMentionTrigger(null);
     setMentionIndex(0);
-    nextImageOrdinalRef.current = 1;
   }, [state]);
 
   if (!state) return null;
@@ -1893,8 +1999,19 @@ function CreateSessionDialog(props: {
 
   const chooseMentionBot = (bot: PickerBot): void => {
     if (!mentionTrigger) return;
-    const inserted = insertBotMention(content, mentionTrigger, bot.botName);
-    setContent(inserted.text);
+    const previous = draftRef.current;
+    const inserted = insertBotMention(previous.content, mentionTrigger, bot.botName);
+    const mappedImages = mapCreateSessionImagesThroughChange(previous.images, previous.content, inserted.text);
+    const separator = inserted.caret > 0 ? { start: inserted.caret - 1, end: inserted.caret } : null;
+    const images = mappedImages.map(image => {
+      const ownsMentionSeparator = separator
+        && image.markerRange.start === inserted.caret
+        && inserted.text.slice(separator.start, separator.end) === ' '
+        && inserted.text.slice(image.markerRange.start, image.markerRange.end) === image.marker;
+      if (!ownsMentionSeparator) return image;
+      return { ...image, ownedSeparators: [...image.ownedSeparators, separator] };
+    });
+    updateDraft({ content: inserted.text, images });
     setMentionTrigger(null);
     setMentionIndex(0);
     setSelectedBots(prev => new Set(prev).add(bot.larkAppId));
@@ -1926,12 +2043,65 @@ function CreateSessionDialog(props: {
     }
   };
 
-  const handleContentPaste = async (event: ReactClipboardEvent<HTMLTextAreaElement>): Promise<void> => {
-    const pasted = [...event.clipboardData.files].filter(file => file.type.startsWith('image/'));
-    if (pasted.length === 0) return;
+  const handleContentCut = (event: ReactClipboardEvent<HTMLTextAreaElement>): void => {
+    markerMoveRef.current = null;
+    const textarea = event.currentTarget;
+    const { selectionStart: start, selectionEnd: end } = textarea;
+    const previous = draftRef.current;
+    const moved = previous.images.find(image => image.markerRange.start === start
+      && image.markerRange.end === end
+      && previous.content.slice(start, end) === image.marker);
+    if (!moved) return;
+    try {
+      event.clipboardData.setData('text/plain', moved.marker);
+    } catch {
+      return;
+    }
     event.preventDefault();
-    const pasteStart = event.currentTarget.selectionStart ?? content.length;
-    const pasteEnd = event.currentTarget.selectionEnd ?? pasteStart;
+    const next = previous.content.slice(0, start) + previous.content.slice(end);
+    const images = mapCreateSessionImagesThroughEdit(previous.images, { start, end, replacement: '' })
+      .map(image => image.id === moved.id ? { ...image, ownedSeparators: [] } : image);
+    markerMoveRef.current = { id: moved.id, marker: moved.marker };
+    pendingCaretRef.current = { start, end: start, content: next };
+    updateDraft({ content: next, images });
+    setMentionTrigger(null);
+  };
+
+  const handleContentPaste = (event: ReactClipboardEvent<HTMLTextAreaElement>): void => {
+    const pasted = [...event.clipboardData.files].filter(file => file.type.toLowerCase().startsWith('image/'));
+    const move = markerMoveRef.current;
+    if (pasted.length === 0) {
+      const pastedText = event.clipboardData.getData('text/plain');
+      const textarea = event.currentTarget;
+      const previous = draftRef.current;
+      const moved = move && pastedText === move.marker
+        ? previous.images.find(image => image.id === move.id && image.marker === move.marker)
+        : undefined;
+      if (move && moved) {
+        event.preventDefault();
+        markerMoveRef.current = null;
+        const start = textarea.selectionStart;
+        const end = textarea.selectionEnd;
+        const next = previous.content.slice(0, start) + move.marker + previous.content.slice(end);
+        const images = mapCreateSessionImagesThroughEdit(previous.images, { start, end, replacement: move.marker })
+          .map(image => image.id === moved.id ? {
+            ...image,
+            markerRange: { start, end: start + move.marker.length },
+            ownedSeparators: [],
+          } : image);
+        pendingCaretRef.current = { start: start + move.marker.length, end: start + move.marker.length, content: next };
+        updateDraft({ content: next, images });
+        setMentionTrigger(null);
+        return;
+      }
+      markerMoveRef.current = null;
+      return;
+    }
+    markerMoveRef.current = null;
+    event.preventDefault();
+    if (submitting) return;
+    const textarea = event.currentTarget;
+    const { content, images } = draftRef.current;
     const supported = pasted.filter(file => CREATE_IMAGE_TYPES.has(file.type.toLowerCase()));
     if (supported.length !== pasted.length) {
       toast(t('sessions.create.imageUnsupported'), { kind: 'warning' });
@@ -1951,41 +2121,72 @@ function CreateSessionDialog(props: {
       toast(t('sessions.create.imageTotalLimit'), { kind: 'warning' });
       return;
     }
-    try {
-      const firstOrdinal = nextImageOrdinalRef.current;
-      const added = await Promise.all(supported.map(async (file, index): Promise<CreateSessionImage> => {
-        const previewUrl = await imageFileDataUrl(file);
+    const markerLabels = supported.map((_file, index) => createSessionImageMarker(images.length + index + 1));
+    // Reserve the positions before reading any files. A completion may fill a
+    // reservation, but cannot replace newer text or reinsert a removed image.
+    const inserted = insertImageMarkers(
+      content,
+      textarea.selectionStart,
+      textarea.selectionEnd,
+      markerLabels,
+    );
+    const queued: CreateSessionImage[] = supported.map((file, index) => {
+      const ordinal = images.length + index + 1;
+      return {
+        id: String(++nextAttachmentId.current),
+        marker: markerLabels[index]!,
+        markerRange: inserted.markerRanges[index]!.range,
+        ownedSeparators: inserted.markerRanges[index]!.separators,
+        name: file.name || `pasted-image-${ordinal}`,
+        mimeType: file.type.toLowerCase(),
+        size: file.size,
+        data: null,
+      };
+    });
+    const shiftedImages = mapCreateSessionImagesThroughEdit(images, inserted.edit);
+    updateDraft({ content: inserted.text, images: [...shiftedImages, ...queued] });
+    setMentionTrigger(null);
+    requestAnimationFrame(() => {
+      if (textarea === contentRef.current && textarea === document.activeElement && textarea.value === inserted.text) {
+        textarea.setSelectionRange(inserted.caret, inserted.caret);
+      }
+    });
+    for (const [index, file] of supported.entries()) {
+      const { id } = queued[index]!;
+      void imageFileDataUrl(file).then(previewUrl => {
         const comma = previewUrl.indexOf(',');
         if (comma < 0) throw new Error('bad_image_data');
-        const ordinal = firstOrdinal + index;
-        return {
-          id: `${Date.now()}-${index}-${Math.random().toString(36).slice(2)}`,
-          ordinal,
-          marker: `[${t('sessions.create.imageMarker', { n: String(ordinal) })}]`,
-          name: file.name || `pasted-image-${images.length + index + 1}`,
-          mimeType: file.type.toLowerCase(),
-          size: file.size,
-          dataBase64: previewUrl.slice(comma + 1),
-          previewUrl,
-        };
-      }));
-      nextImageOrdinalRef.current += added.length;
-      const inserted = insertImageMarkers(content, pasteStart, pasteEnd, added.map(image => image.marker));
-      setContent(inserted.text);
-      setImages(prev => [...prev, ...added]);
-      setMentionTrigger(null);
-      requestAnimationFrame(() => {
-        const textarea = contentRef.current;
-        if (!textarea) return;
-        textarea.focus();
-        textarea.setSelectionRange(inserted.caret, inserted.caret);
+        const current = draftRef.current;
+        if (!current.images.some(image => image.id === id)) return;
+        const data = { dataBase64: previewUrl.slice(comma + 1), previewUrl };
+        updateDraft({ ...current, images: current.images.map(image => image.id === id ? { ...image, data } : image) });
+      }).catch(() => {
+        const textareaEl = contentRef.current;
+        const selection = textareaEl && document.activeElement === textareaEl
+          ? { start: textareaEl.selectionStart, end: textareaEl.selectionEnd }
+          : null;
+        const current = draftRef.current;
+        const removal = removeCreateSessionImage(current, id);
+        if (removal.draft === current) return;
+        updateDraft(removal.draft);
+        if (selection) {
+          pendingCaretRef.current = {
+            start: removal.mapOffset(selection.start),
+            end: removal.mapOffset(selection.end),
+            content: removal.draft.content,
+          };
+        }
+        setMentionTrigger(previous => previous
+          ? { ...previous, start: removal.mapOffset(previous.start), end: removal.mapOffset(previous.end) }
+          : previous);
+        toast(t('sessions.create.imageReadFailed'), { kind: 'error' });
       });
-    } catch {
-      toast(t('sessions.create.imageReadFailed'), { kind: 'error' });
     }
   };
   const submit = async (event: FormEvent) => {
     event.preventDefault();
+    const { content, images } = draftRef.current;
+    if (submitting || images.some(image => image.data === null)) return;
     const text = content.trim();
     if (!text) { toast(t('sessions.create.errContent'), { kind: 'warning' }); return; }
     if (checkedIds.length === 0) { toast(t('sessions.create.errNoBot'), { kind: 'warning' }); return; }
@@ -2011,11 +2212,11 @@ function CreateSessionDialog(props: {
           feedGroupId: feed.selectedId || undefined,
           newFeedGroupName: feed.newName.trim() || undefined,
           feedGroupAppId: (feed.selectedId || feed.newName.trim()) ? feed.appId : undefined,
-          images: images.map(image => ({
+          images: images.flatMap(image => image.data ? [{
             name: image.name,
             mimeType: image.mimeType,
-            dataBase64: image.dataBase64,
-          })),
+            dataBase64: image.data.dataBase64,
+          }] : []),
         }),
       });
       const body = await r.json().catch(() => null);
@@ -2029,9 +2230,7 @@ function CreateSessionDialog(props: {
         if (keepOpen) {
           // 连续创建：不切成功页、不关弹窗，保留机器人勾选等配置，清空内容/群名继续下一条
           setKeptSuccess(body);
-          setContent('');
-          setImages([]);
-          nextImageOrdinalRef.current = 1;
+          updateDraft({ content: '', images: [] });
           setName('');
         } else {
           props.onSuccess(body);
@@ -2058,17 +2257,26 @@ function CreateSessionDialog(props: {
               placeholder={t('sessions.create.contentPlaceholder')}
               aria-describedby="cs-content-help"
               required
+              disabled={submitting}
               value={content}
               onChange={event => {
                 const textarea = event.currentTarget;
                 const next = textarea.value;
-                setContent(next);
+                markerMoveRef.current = null;
+                const previous = draftRef.current;
+                const caret = textarea.selectionStart === textarea.selectionEnd ? textarea.selectionStart : undefined;
+                updateDraft({
+                  content: next,
+                  images: mapCreateSessionImagesThroughChange(previous.images, previous.content, next, caret),
+                });
                 setMentionTrigger(findMentionTrigger(next, textarea.selectionStart ?? next.length));
                 setMentionIndex(0);
               }}
               onClick={event => setMentionTrigger(findMentionTrigger(content, event.currentTarget.selectionStart ?? content.length))}
               onKeyDown={handleContentKeyDown}
-              onPaste={event => { void handleContentPaste(event); }}
+              onCut={handleContentCut}
+              onCopy={() => { markerMoveRef.current = null; }}
+              onPaste={handleContentPaste}
               onBlur={() => setTimeout(() => setMentionTrigger(null), 0)}
             />
             {mentionTrigger ? (
@@ -2095,7 +2303,7 @@ function CreateSessionDialog(props: {
             <div className="cs-image-list" aria-label={t('sessions.create.pastedImages')}>
               {images.map(image => (
                 <figure key={image.id} className="cs-image-item">
-                  <img src={image.previewUrl} alt={image.name} />
+                  {image.data ? <img src={image.data.previewUrl} alt={image.name} /> : <span role="status">{t('common.loading')}</span>}
                   <figcaption title={`${image.marker} ${image.name}`}>
                     <strong>{image.marker}</strong>
                     <span>{image.name}</span>
@@ -2105,21 +2313,10 @@ function CreateSessionDialog(props: {
                     className="cs-image-remove"
                     aria-label={t('sessions.create.removeImage', { name: `${image.marker} ${image.name}` })}
                     title={t('sessions.create.removeImage', { name: `${image.marker} ${image.name}` })}
+                    disabled={submitting}
                     onClick={() => {
-                      const remaining = images.filter(item => item.id !== image.id);
-                      const reconciled = removeAndReindexImageMarkers(
-                        content,
-                        image.marker,
-                        remaining.map(item => item.marker),
-                        index => `[${t('sessions.create.imageMarker', { n: String(index + 1) })}]`,
-                      );
-                      setContent(reconciled.text);
-                      setImages(remaining.map((item, index) => ({
-                        ...item,
-                        ordinal: index + 1,
-                        marker: reconciled.markers[index]!,
-                      })));
-                      nextImageOrdinalRef.current = remaining.length + 1;
+                      const removal = removeCreateSessionImage(draftRef.current, image.id);
+                      updateDraft(removal.draft);
                     }}
                   >
                     <svg aria-hidden="true" viewBox="0 0 24 24">
@@ -2241,7 +2438,7 @@ function CreateSessionDialog(props: {
             <span>{t('sessions.create.keepOpen')}</span>
           </label>
           <button type="button" id="cs-cancel" onClick={props.onClose}>{t('sessions.create.cancel')}</button>
-          <button type="submit" className="cs-submit" disabled={submitting || bots.length === 0}>{submitting ? t('sessions.create.submitting') : t('sessions.create.submit')}</button>
+          <button type="submit" className="cs-submit" disabled={submitting || pendingImages || bots.length === 0}>{submitting ? t('sessions.create.submitting') : t('sessions.create.submit')}</button>
         </div>
       </form>
     </article>
@@ -2299,6 +2496,9 @@ export function SessionsPage(): React.JSX.Element {
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
   const [hiddenColumns, setHiddenColumns] = useState<Set<string>>(() => new Set(readStoredHiddenTableColumns(windowStorage())));
   const [viewMode, setViewMode] = useState<SessionsViewMode>(() => readStoredSessionsViewMode(windowStorage()));
+  const mayShowClosed = filters.status === 'closed' || filters.status === SESSION_STATUS_ANY
+    || (viewMode === 'kanban' && filters.status === '');
+  useClosedHistorySearch(bootstrapped && closedCursor !== null && mayShowClosed ? filters.q : '', undefined, null);
   const [tableLimit, setTableLimit] = useState(TABLE_PAGE_SIZE);
   const viewStageInitialRef = useRef(true);
   const viewStageRef = useRef<HTMLDivElement | null>(null);
@@ -2778,12 +2978,20 @@ export function SessionsPage(): React.JSX.Element {
   }, [openTerminalModal]);
 
   const runBulkClose = useCallback(async (): Promise<void> => {
-    const ids = [...selected].filter(id => sessionSupports(rowsById.get(id), 'close'));
+    // Snapshot the rows the user confirmed against. Mutation options for
+    // controlled platforms carry the row's controlGeneration, and the server
+    // rejects a stale generation: the request must use the generation present
+    // when the batch started, not a newer one that arrives while the confirm
+    // modal is open. Live store rows are used only for the closed/capability
+    // gates inside the worker.
+    const targets = selectedRows.filter(row => sessionSupports(row, 'close'));
+    const ids = targets.map(row => row.sessionId);
     if (ids.length === 0) return;
     if (!await confirm({ title: '关闭会话', message: t('sessions.closeBulkConfirm', { count: ids.length }), danger: true })) return;
     setBulkCloseProgress({ done: 0, total: ids.length });
     let done = 0;
-    let failed = 0;
+    const confirmed = new Set<string>();
+    const snapshotById = new Map(targets.map(row => [row.sessionId, row]));
     // Counted separately: a residual is NOT a failure (the row closed) but must
     // never be folded into the silent success total.
     const residualIds: string[] = [];
@@ -2792,20 +3000,21 @@ export function SessionsPage(): React.JSX.Element {
     async function worker() {
       while (queue.length) {
         const sid = queue.shift()!;
-        const row = rowsById.get(sid);
-        if (!row || !sessionSupports(row, 'close')) continue;
         try {
-          const r = await fetch(`/api/sessions/${encodeURIComponent(sid)}/close`, { method: 'POST', ...providerMutationOptions(row) });
-          const body = await r.json().catch(() => ({}));
-          if (!r.ok || body?.ok === false) {
-            failed += 1;
-          } else {
+          const live = store.sessions.get(sid);
+          if (!live || live.status === 'closed' || !sessionSupports(live, 'close')) continue;
+          const snapshot = snapshotById.get(sid) ?? live;
+          const r = await fetch(`/api/sessions/${encodeURIComponent(sid)}/close`, { method: 'POST', ...providerMutationOptions(snapshot) });
+          const body = await r.json().catch(() => null);
+          if (r.ok && body?.ok === true) {
+            confirmed.add(sid);
             if (body?.archiveError) archiveErrors.push(String(body.archiveError));
             const residual = parseCloseResidual(body);
             if (residual) residualIds.push(describeCloseResidual(residual));
           }
         } catch {
-          failed += 1;
+          // A transport error is not a close acknowledgement. Keep the row
+          // selected if it is still open when the user returns to the list.
         } finally {
           done += 1;
           setBulkCloseProgress({ done, total: ids.length });
@@ -2814,9 +3023,35 @@ export function SessionsPage(): React.JSX.Element {
     }
     await Promise.all(Array.from({ length: Math.min(6, ids.length) }, () => worker()));
     setBulkCloseProgress(null);
-    setSelected(new Set());
+    const batchIds = new Set(ids);
+    // Checkbox pruning is scoped to this batch's own ids: a batch row that
+    // closed, vanished or lost close capability mid-batch is no longer a
+    // retryable close target and is dropped so it cannot flip canClose=false
+    // and hide the bulk-close button for the rows that actually failed.
+    // Selections the user added while the batch was in flight are outside
+    // batchIds and must survive settlement untouched.
+    const isRetryableClose = (id: string): boolean => {
+      const row = store.sessions.get(id);
+      return !!row && row.status !== 'closed' && sessionSupports(row, 'close');
+    };
+    setSelected(prev => new Set([...prev].filter(id => {
+      if (confirmed.has(id)) return false;
+      if (!batchIds.has(id)) return true;
+      return isRetryableClose(id);
+    })));
     refresh();
-    if (failed > 0) toast(`Failed: ${failed}/${ids.length}`, { kind: 'error' });
+    // The receipt covers every batch row without an explicit ok acknowledgement
+    // that still exists and is open — including a row the worker skipped because
+    // its close capability disappeared while the confirm was open. "Still
+    // retryable" (checkbox retention) and "close unconfirmed" (the receipt) are
+    // different predicates; closed or vanished rows are excluded so they never
+    // produce a false count.
+    const isUnconfirmedOpen = (id: string): boolean => {
+      const row = store.sessions.get(id);
+      return !!row && row.status !== 'closed';
+    };
+    const unconfirmed = ids.filter(id => !confirmed.has(id) && isUnconfirmedOpen(id)).length;
+    if (unconfirmed > 0) toast(t('sessions.closeBulkUnconfirmed', { count: unconfirmed, total: ids.length }), { kind: 'error' });
     if (archiveErrors.length) toast(t('sessions.codexArchiveFailed', { count: archiveErrors.length, detail: archiveErrors.join(', ') }), { kind: 'warning' });
     if (residualIds.length > 0) {
       // Fires even when nothing failed — otherwise an all-residual batch is
@@ -2826,7 +3061,7 @@ export function SessionsPage(): React.JSX.Element {
       toast(`⚠️ ${residualIds.length}/${ids.length} closed locally but left a residual `
         + `requiring manual cleanup: ${residualIds.join(', ')}`, { kind: 'warning' });
     }
-  }, [refresh, selected, rowsById]);
+  }, [refresh, selectedRows]);
 
   const runBulkLock = useCallback(async (locked: boolean): Promise<void> => {
     const targetRows = [...selected]
@@ -3142,14 +3377,19 @@ export function SessionsPage(): React.JSX.Element {
       />
       {bootstrapped && closedCursor !== null ? (
         <div className="sessions-history-pagination" role="status">
-          <span>{t('sessions.historyPartial', { count: closedTotal })}</span>{' '}
+          <span>{t(mayShowClosed && filters.q.trim() ? 'sessions.historySearchPartial' : 'sessions.historyPartial', { count: closedTotal })}</span>{' '}
           <button type="button" disabled={historyLoading} onClick={() => void loadMoreHistory()}>
             {t(historyLoading ? 'sessions.historyLoading' : 'sessions.historyLoadMore')}
           </button>
         </div>
       ) : null}
       <BulkBar
-        canClose={selectedRows.every(row=>sessionSupports(row,'close'))}
+        // The close action operates on the closeable subset (runBulkClose
+        // filters selectedRows by capability), so the button stays available
+        // whenever at least one selected row can close — a preserved
+        // out-of-batch selection that cannot close must not hide the action
+        // and strand a retained failed row's retry (review 6160329546).
+        canClose={selectedRows.some(row=>sessionSupports(row,'close'))}
         canLock={selectedRows.every(row=>sessionSupports(row,'lock'))}
         canMonitor={selectedRows.every(row=>sessionSupports(row,'monitorRoom'))}
         selectedCount={selected.size}

@@ -33,6 +33,9 @@ import { ctrlChord, hostTerminalKeyBytes, type HostTerminalKey } from './host-te
 
 export type { HostTerminalKey } from './host-terminal-keys.js';
 import { copyText } from './clipboard.js';
+import { decodeTerminalClipboard } from './host-terminal-clipboard.js';
+import { toast } from './toast.js';
+import { t } from './ui.js';
 
 export type HostTerminalStatus = 'starting' | 'connecting' | 'open' | 'reconnecting' | 'exited' | 'failed';
 export type RendererMode = 'webgl' | 'dom';
@@ -44,6 +47,8 @@ const DEFAULT_FONT_SIZE = 13;
 const MAX_WEBGL_VIEWS = 4;
 const ACK_IDLE_MS = 40;
 const RESIZE_SEND_MS = 60;
+/** 权限提示可能被长期搁置；超时只提供手动兜底，原 Promise 的迟到结果仍会被观察。 */
+const CLIPBOARD_WRITE_TIMEOUT_MS = 4_000;
 
 const FONT_FAMILY = [
   '"JetBrains Mono"', '"SF Mono"', 'Menlo', 'Monaco', '"Cascadia Mono"', 'Consolas',
@@ -125,6 +130,18 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const body = await r.json().catch(() => ({})) as { ok?: boolean; error?: string } & T;
   if (!r.ok || body.ok === false) throw new Error(body.error || `HTTP ${r.status}`);
   return body;
+}
+
+async function settleClipboardWrite(operation: Promise<boolean>): Promise<boolean> {
+  let timer: number | null = null;
+  const timeout = new Promise<boolean>(resolve => {
+    timer = window.setTimeout(() => resolve(false), CLIPBOARD_WRITE_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([operation, timeout]);
+  } finally {
+    if (timer !== null) window.clearTimeout(timer);
+  }
 }
 
 const encoder = new TextEncoder();
@@ -217,6 +234,11 @@ export class HostTerminalView {
   private touchX = 0;
   private touchCarry = 0;
   private resizeObserver: ResizeObserver;
+  private clipboardRequest = 0;
+  /** 最新一次有效 OSC / 显式按钮点击希望留在系统剪贴板里的文本。 */
+  private clipboardText = '';
+  /** 每个连接代次最多一个补写循环；token 也让重连后的旧循环失效。 */
+  private clipboardRepair: object | null = null;
 
   constructor(
     readonly target: HostTerminalTarget,
@@ -248,6 +270,14 @@ export class HostTerminalView {
       event.preventDefault();
       window.open(uri, '_blank', 'noopener,noreferrer');
     }));
+    this.term.parser.registerOscHandler(52, data => {
+      if (this.canCopyFromTerminal()) {
+        const text = decodeTerminalClipboard(data);
+        if (text) void this.copyFromTerminal(text);
+      }
+      // Clipboard permission prompts must not stall xterm parsing / PTY acks.
+      return true;
+    });
     // onData 同时承载两种字节：用户输入（按键 / 粘贴 / 鼠标上报）和 xterm 对程序查询
     // （DA / DSR / OSC 颜色…）的自动应答。后者不能接管尺寸、不能吃掉粘滞 Ctrl——否则一个
     // 只是在旁观的浏览器会因为程序发了个查询就把 PTY 尺寸抢走。xterm 只在内部 coreService
@@ -323,6 +353,104 @@ export class HostTerminalView {
   }
 
   focus(): void { this.term.focus(); }
+
+  private canCopyFromTerminal(): boolean {
+    return !this.disposed && this.active && this.element.isConnected && this.owner
+      && this.replaying === 0 && this.parseGen === this.connGen
+      && this.ws?.readyState === WebSocket.OPEN && !document.hidden && document.hasFocus();
+  }
+
+  private clipboardViewCurrent(generation: number): boolean {
+    return generation === this.connGen && this.canCopyFromTerminal();
+  }
+
+  private clipboardCurrent(generation: number, request: number): boolean {
+    return request === this.clipboardRequest && this.clipboardViewCurrent(generation);
+  }
+
+  /**
+   * 观察真实复制操作的完成，而不是只观察超时包装：旧写入迟到成功后会覆盖新文本，
+   * 必须补写最新意图；请求序号本身无法撤销已经发生的系统剪贴板副作用。
+   */
+  private writeClipboard(text: string, manual: boolean, generation: number, request: number): Promise<boolean> {
+    const operation = (async (): Promise<boolean> => {
+      try {
+        // Automatic requests use the async API only: an unfocused temporary
+        // textarea can steal focus / dismiss the mobile keyboard. The explicit
+        // button may use the existing legacy / manual-copy fallback.
+        if (manual) return await copyText(text, t('terminal.clipboard.manual'), this.element);
+        if (!navigator.clipboard?.writeText) return false;
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {
+        return false;
+      }
+    })();
+    void operation.then(copied => {
+      if (copied && !this.disposed && generation === this.connGen && request !== this.clipboardRequest) {
+        this.repairClipboard(generation);
+      }
+    });
+    return manual ? operation : settleClipboardWrite(operation);
+  }
+
+  /** 旧写入完成后补写最新文本；循环期间到达的新意图也会接续收敛。 */
+  private repairClipboard(generation: number): void {
+    if (this.disposed || generation !== this.connGen || this.clipboardRepair) return;
+    const token = {};
+    this.clipboardRepair = token;
+    void (async () => {
+      try {
+        while (!this.disposed && generation === this.connGen && this.clipboardRepair === token) {
+          const request = this.clipboardRequest;
+          const text = this.clipboardText;
+          const copied = await this.writeClipboard(text, false, generation, request);
+          if (this.disposed || generation !== this.connGen || this.clipboardRepair !== token) return;
+          if (request !== this.clipboardRequest) continue;
+          if (!copied && this.canCopyFromTerminal()) this.offerClipboardCopy(text, generation);
+          return;
+        }
+      } finally {
+        if (this.clipboardRepair === token) this.clipboardRepair = null;
+      }
+    })();
+  }
+
+  private offerClipboardCopy(text: string, generation: number): void {
+    toast(t('terminal.clipboard.request', { count: [...text].length }), {
+      duration: 15_000,
+      action: {
+        label: t('terminal.clipboard.copy'),
+        onClick: () => {
+          // 显式点击是最新的用户意图：同连接旧按钮仍复制自己捕获的文本；
+          // 重连、dispose、后台或旁观状态仍使按钮失效。
+          if (!this.clipboardViewCurrent(generation)) return;
+          const request = ++this.clipboardRequest;
+          this.clipboardText = text;
+          void this.writeClipboard(text, true, generation, request).then(ok => {
+            if (!this.clipboardCurrent(generation, request)) return;
+            this.term.focus();
+            toast(t(ok ? 'terminal.clipboard.copied' : 'terminal.clipboard.failed'), {
+              kind: ok ? 'success' : 'error',
+            });
+          });
+        },
+      },
+    });
+  }
+
+  private async copyFromTerminal(text: string): Promise<void> {
+    const generation = this.connGen;
+    const request = ++this.clipboardRequest;
+    this.clipboardText = text;
+    const copied = await this.writeClipboard(text, false, generation, request);
+    if (!this.clipboardCurrent(generation, request)) return;
+    if (copied) {
+      toast(t('terminal.clipboard.copied'), { kind: 'success' });
+      return;
+    }
+    this.offerClipboardCopy(text, generation);
+  }
 
   /**
    * 触屏补丁：
@@ -520,6 +648,7 @@ export class HostTerminalView {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.clipboardRepair = null;
     if (this.reconnectTimer !== null) clearTimeout(this.reconnectTimer);
     if (this.ackTimer !== null) clearTimeout(this.ackTimer);
     if (this.resizeTimer !== null) clearTimeout(this.resizeTimer);
@@ -544,6 +673,7 @@ export class HostTerminalView {
     this.ws = ws;
     this.jsonFrames = false;
     const thisGen = ++this.connGen;
+    this.clipboardRepair = null;
     // 解析进度走到这条新连接的数据时才切代次；旧连接给的主控身份也到此作废，等新 role。
     this.term.write(EMPTY_BYTES, () => {
       this.parseGen = thisGen;
@@ -848,12 +978,12 @@ export class HostTerminalWorkspace {
   }
 
   /** 打开目标：tmux/herdr 已有标签就切过去，否则新建。 */
-  async open(target: HostTerminalTarget): Promise<void> {
+  async open(target: HostTerminalTarget, reopenIndex?: number): Promise<void> {
     if (target.kind !== 'shell') {
       const existing = this.views.find(v => v.key === hostTerminalTargetKey(target) && v.status !== 'exited' && v.status !== 'failed');
       if (existing) { this.activate(existing.uid); return; }
     }
-    const view = this.createView(target);
+    const view = this.createView(target, reopenIndex);
     this.activeUid = view.uid;
     this.applyActive(true);
     this.emit();
@@ -872,8 +1002,14 @@ export class HostTerminalWorkspace {
       // 创建请求在途时选择器触发的同步可能已经把这个终端接回来了：留那一个，丢掉占位。
       const twin = this.views.find(v => v !== view && v.id === terminal.id);
       if (twin) {
+        const selected = this.activeUid === view.uid;
+        if (reopenIndex !== undefined) {
+          // 保留占位标签的实际位置，用户可能在等 POST 时又开关了别的标签。
+          this.views.splice(this.views.indexOf(twin), 1);
+          this.views.splice(this.views.indexOf(view), 0, twin);
+        }
         this.removeView(view);
-        this.activate(twin.uid);
+        if (selected) this.activate(twin.uid);
         return;
       }
       view.bind(terminal);
@@ -886,15 +1022,9 @@ export class HostTerminalWorkspace {
   /** 已退出的标签原地重开同一目标。 */
   async reopen(view: HostTerminalView): Promise<void> {
     const index = this.views.indexOf(view);
+    if (index < 0) return;
     this.removeView(view);
-    await this.open(view.target);
-    // 新标签放回原来的位置。
-    const fresh = this.activeView;
-    if (fresh && index >= 0) {
-      this.views.splice(this.views.indexOf(fresh), 1);
-      this.views.splice(Math.min(index, this.views.length), 0, fresh);
-      this.emit();
-    }
+    await this.open(view.target, index);
   }
 
   async close(view: HostTerminalView): Promise<void> {
@@ -926,9 +1056,9 @@ export class HostTerminalWorkspace {
     this.emit();
   }
 
-  private createView(target: HostTerminalTarget): HostTerminalView {
+  private createView(target: HostTerminalTarget, index = this.views.length): HostTerminalView {
     const view = new HostTerminalView(target, this.emit, v => this.activate(v.uid));
-    this.views.push(view);
+    this.views.splice(index, 0, view);
     if (this.host) view.attach(this.host);
     view.setFontSize(this.fontSize);
     return view;

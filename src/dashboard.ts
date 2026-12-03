@@ -148,6 +148,7 @@ import {
 } from './dashboard/public-redact.js';
 import { handleWebhookRoute } from './dashboard/webhook-routes.js';
 import { handleUsageAnalyticsApi } from './dashboard/usage-analytics-api.js';
+import { handleSubstituteRoutesApi } from './dashboard/substitute-routes-api.js';
 import { createUsageAnalytics } from './services/usage-analytics.js';
 import { handleFeedbackAnalyticsApi } from './dashboard/feedback-analytics-api.js';
 import { handleFeedbackStorageApi } from './dashboard/feedback-storage-api.js';
@@ -5017,6 +5018,11 @@ const server = createServer(async (req, res) => {
     }
 
     if (await handleUsageAnalyticsApi(req, res, url, { canManageHost: authed, query: queryDashboardUsage })) return;
+    if (await handleSubstituteRoutesApi(req, res, url, {
+      isHostOwner: legacyAuthed && requestIdentity?.kind === 'legacy-dashboard',
+      dataDir: config.session.dataDir,
+      findBot: appId => loadBotConfigsCached().find(bot => bot.larkAppId === appId && !bot.apiOnly && !!bot.larkAppSecret),
+    })) return;
 
     if (url.pathname.startsWith('/api/feedback/analytics/')) {
       await handleFeedbackAnalyticsApi(req, res, url, { service: (await getFeedbackStorage(config.session.dataDir)).analytics });

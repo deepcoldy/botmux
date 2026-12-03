@@ -23,6 +23,7 @@ import {
   useWorkbenchAppearanceRoot,
 } from './agent-workbench-appearance-menu.js';
 import { WorkbenchSessionList } from './agent-workbench-session-list.js';
+import { WorkbenchLinkedSessionNotice, type WorkbenchLinkedSession } from './agent-workbench-linked-session.js';
 // 终端面板用的同一份触屏契约（P1-17）：坞里的终端链接不能自己另发一条裸 Cookie 地址。
 import { useTerminalViewLink, useTouchEnvironment } from './agent-workbench-touch.js';
 
@@ -34,6 +35,7 @@ export interface AgentWorkbenchDockViewProps {
    *  「常驻链接」画不画，缺省 false = fail closed。 */
   manageAuthed?: boolean;
   initialSessionId?: string | null;
+  linkedSession?: WorkbenchLinkedSession | null;
   locale?: string;
   now?: number;
   api?: WorkbenchApi;
@@ -120,6 +122,7 @@ export function AgentWorkbenchDockView(props: AgentWorkbenchDockViewProps): Reac
       <WorkbenchSessionList
         sessions={props.sessions}
         selectedSessionId={selectedId}
+        linkedSessionId={props.linkedSession?.id}
         locale={props.locale}
         now={props.now}
         online={props.online}
@@ -167,7 +170,8 @@ export function AgentWorkbenchDockView(props: AgentWorkbenchDockViewProps): Reac
               {previewLink ? <a href={previewLink} target="_blank" rel="noopener noreferrer">网页链接</a> : <span aria-disabled="true">无网页预览</span>}
             </div>
           </>
-        ) : <p>请选择一个会话。</p>}
+        ) : props.linkedSession && props.linkedSession.id === selectedId
+          ? <WorkbenchLinkedSessionNotice link={props.linkedSession} /> : <p>请选择一个会话。</p>}
       </section>
       <footer>轻量会话坞 · 终端/网页请在完整工作台查看 · 聊天使用飞书原生窗口</footer>
     </main>

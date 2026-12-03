@@ -123,7 +123,7 @@ import {
 import type { DaemonSession, GroupJoinContext } from './types.js';
 import { stagePendingRepoSetup, persistPendingRepoCardMessageId, restorePendingRepoRuntime, restoreQueuedActivationRawInput } from './pending-repo-journal.js';
 import { announceSessionRow, clearAgentAttention, markSessionActivity, stampHumanActivity, announcePendingRepoSession } from './session-activity.js';
-import { noteTurnStarted } from './turn-outcome.js';
+import { noteTurnDispatched, noteTurnStarted } from './turn-outcome.js';
 import { applyFollowActive, followActiveOpenedFreshTopic, recordFollowActiveFreshTopic } from './schedule-follow-active.js';
 import { resolveScheduleModelOverride } from './schedule-model-override.js';
 import { scanMultipleProjects } from '../services/project-scanner.js';
@@ -6131,6 +6131,7 @@ export async function executeScheduledTask(
               scheduledTurnId,
               scheduledTrustedCaller ? { trustedCaller: scheduledTrustedCaller } : {},
             )) {
+              noteTurnDispatched(existing, scheduledTurnId);
               logger.info(`[scheduler] Task "${task.name}" injected into live session ${existing.session.sessionId}${silent ? ' (silent)' : ''}`);
               return 'dispatched';
             }
@@ -6147,7 +6148,9 @@ export async function executeScheduledTask(
             if (silent) disarmRefusedSilentScheduledTurn(existing, scheduledTurnId);
             return 'deferred';
           }
-          forkWorker(existing, input, { resume: existing.hasHistory, turnId: scheduledTurnId });
+          if (forkWorker(existing, input, { resume: existing.hasHistory, turnId: scheduledTurnId })) {
+            noteTurnDispatched(existing, scheduledTurnId);
+          }
         } catch (err) {
           if (silent) disarmSilentScheduledTurn(existing, scheduledTurnId);
           throw err;
@@ -6301,7 +6304,7 @@ export async function executeScheduledTask(
         await closeSession(session.sessionId);
         return 'deferred';
       }
-      forkWorker(ds, prompt, scheduledTurnId);
+      if (forkWorker(ds, prompt, scheduledTurnId)) noteTurnDispatched(ds, scheduledTurnId);
     } catch (err) {
       if (silent) disarmSilentScheduledTurn(ds, scheduledTurnId);
       await releaseStartRefusedForMissingDir(ds, err);

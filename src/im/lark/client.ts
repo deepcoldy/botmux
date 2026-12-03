@@ -5,7 +5,8 @@ import { dirname, extname, basename, join, sep } from 'node:path';
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
 import { Readable } from 'node:stream';
-import { Client } from '@larksuiteoapi/node-sdk';
+import type { Client } from '@larksuiteoapi/node-sdk';
+import { larkSdk } from './lark-sdk.js';
 import { getBotClient, getBotUploadClient, getAllBots, getBot, formatLarkError, LarkTransportDisabledError } from '../../bot-registry.js';
 import { loadBotConfigs, LARK_REQUEST_TIMEOUT_MS } from '../../bot-registry.js';
 import { config } from '../../config.js';
@@ -124,6 +125,7 @@ function getAllBotClients(opts: { refresh?: boolean } = {}) {
       normalizeBrand(cfg.brand as any),
     ]));
     if (!allBotClients || allBotClientsFingerprint !== fingerprint) {
+      const { Client } = larkSdk();
       allBotClients = cfgs.map((cfg) => ({
         appId: cfg.larkAppId,
         cliId: cfg.cliId,
@@ -864,9 +866,11 @@ export async function getUserProfileStrict(
   userId: string,
   idType: 'open_id' | 'union_id' = 'open_id',
   requestOptions?: LarkRequestOptions,
+  options: { useCache?: boolean } = {},
 ): Promise<UserProfileLookup> {
+  const useCache = options.useCache !== false;
   const key = `${larkAppId}:${idType}:${userId}`;
-  const hit = userProfileCache.get(key);
+  const hit = useCache ? userProfileCache.get(key) : undefined;
   if (hit !== undefined) return typeof hit === 'string' ? { status: hit } : { status: 'ok', profile: hit };
   let out: UserProfileLookup;
   try {
@@ -894,7 +898,7 @@ export async function getUserProfileStrict(
       out = { status: 'error' };
     }
   }
-  if (out.status !== 'error') {
+  if (useCache && out.status !== 'error') {
     if (userProfileCache.size >= USER_PROFILE_CACHE_MAX) userProfileCache.clear();
     userProfileCache.set(key, out.status === 'ok' ? out.profile : out.status);
   }

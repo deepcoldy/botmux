@@ -6,6 +6,7 @@ import { useDashboardStore } from './react-hooks.js';
 import { ui } from './ui.js';
 import { parseWorkbenchHash, type WorkbenchSessionRow } from './agent-workbench-model.js';
 import { AgentWorkbenchView } from './agent-workbench-view.js';
+import { useWorkbenchLinkedSession } from './agent-workbench-linked-session.js';
 
 function AgentWorkbenchRoutePage(): React.JSX.Element {
   const snapshot = useDashboardStore();
@@ -15,6 +16,8 @@ function AgentWorkbenchRoutePage(): React.JSX.Element {
     return () => window.clearInterval(timer);
   }, []);
   const route = parseWorkbenchHash(window.location.hash);
+  const initialSessionId = route?.surface === 'main' ? route.sessionId : null;
+  const linkedSession = useWorkbenchLinkedSession(initialSessionId, snapshot);
   const sessions = [...snapshot.sessions.values()] as WorkbenchSessionRow[];
   const canGuide = ui.authed || ui.workbenchCapabilities.canRequestGuidance;
   if (new URLSearchParams(location.search).get('duty') === '1') {
@@ -32,7 +35,8 @@ function AgentWorkbenchRoutePage(): React.JSX.Element {
       // 「常驻链接」是管理面能力，只认本机完整管理身份（loadAuthState 从
       // /api/settings 的 authed 写入；H5/平台身份在那里就被置 false）。
       manageAuthed={ui.authed}
-      initialSessionId={route?.surface === 'main' ? route.sessionId : null}
+      initialSessionId={initialSessionId}
+      linkedSession={linkedSession}
       locale="zh-CN"
       now={now}
     />
