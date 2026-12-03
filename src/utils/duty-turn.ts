@@ -68,6 +68,23 @@ export function dutyTurnInProgress(ds: { pendingWaitPromises?: Map<string, unkno
   return false;
 }
 
+/**
+ * Live streaming-card / auxiliary card UI is suppressed only while a private
+ * duty turn is the active turn. `dutyPrivateTranscript` is a persistent session
+ * marker (the session has hosted a private operator turn); it must NOT latch
+ * card suppression for every later ordinary Feishu turn — the same per-turn
+ * discipline the substitute-turn gate uses (a session-level latch would
+ * permanently kill normal-turn cards). The persistent marker still gates
+ * terminal-screenshot sources and send-attestation separately.
+ */
+export function dutyStreamingCardSuppressed(
+  ds: { currentTurnId?: string; pendingWaitPromises?: Map<string, unknown> },
+  turnId?: string,
+): boolean {
+  if (dutyTurnInProgress(ds, turnId)) return true;
+  return isDutyTurn(ds.currentTurnId) || isDutyOwnerTurn(ds.currentTurnId);
+}
+
 export function privateHistoryDeliveryContext(turnId?: string): string {
   const delivery = isDutyPublishTurn(turnId)
     ? 'The operator enabled sending for this turn. Only if their latest dashboard instruction asks to send, run botmux send --response-kind auxiliary --no-mention with the intended public message and no destination flags. Wait for the send receipt before reporting success. Do not quote private dashboard context.'

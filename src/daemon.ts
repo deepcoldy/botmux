@@ -1,6 +1,6 @@
 import { installCredentialRecovery } from './core/credential-recovery.js';
 import { computeCodexAppSteerable } from './utils/codex-app-steerable.js';
-import { dutyTurnInProgress, isDutyTurn } from './utils/duty-turn.js';
+import { dutyStreamingCardSuppressed, isDutyTurn } from './utils/duty-turn.js';
 import { recentRepoChoices } from './core/recent-repo-choices.js';
 import { freezeBytedcliHostLayout } from './core/bytedcli-host-layout.js';
 import { resolveAskDeliveryRoute } from './core/native-gateway-ask-dispatch.js';
@@ -4794,8 +4794,8 @@ function startMemoryDiagnostics(): ReturnType<typeof setInterval> | undefined {
  * Lark message ids start with `om_` and chat ids with `oc_`, so the two
  * address spaces never collide; the lookup just tries both.
  */
-function streamingCardDisabledFor(ds: DaemonSession, turnId?: string): boolean {
-  if (ds.session.dutyPrivateTranscript || dutyTurnInProgress(ds, turnId)) return true;
+export function streamingCardDisabledFor(ds: DaemonSession, turnId?: string): boolean {
+  if (dutyStreamingCardSuppressed(ds, turnId)) return true;
   if (isSilentMessageListenerSession(ds.session)) return true;
   if (privateReplyEnabled(ds.session)) return true;
   if (ds.streamingCardForced) return false;
