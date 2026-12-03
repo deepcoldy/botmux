@@ -18,6 +18,10 @@ if (process.argv[2] === 'statusline') {
   // sandbox-network-runner 在隔离 namespace 内外各启动一次，不需要 cli.js 的完整模块图；
   // 在入口层直连叶子模块，与源码态行为一致，同时让 src/cli.ts 脱离沙盒网络运行时链路。
   await import('./sandbox-network-runner.js');
+} else if (process.argv[2] === '__program-status-relay') {
+  // Each Claude tmux pane keeps this relay for its lifetime. Enter it just as
+  // the Node launcher does, without retaining the command dispatch graph.
+  await import('./program-status-relay.js');
 } else {
   await import('./cli.js');
 }

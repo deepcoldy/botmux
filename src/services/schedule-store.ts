@@ -1082,7 +1082,7 @@ export function updateTask(
 
 export type ScheduleRunClaimResult =
   | { ok: true; task: ScheduledTask }
-  | { ok: false; error: 'not_found' | 'already_running' };
+  | { ok: false; error: 'not_found' | 'already_running' | 'disabled' };
 
 /** Atomically claim a task for dispatch. The file lock makes this the single
  * admission point shared by natural ticks and Dashboard run-now requests. */
@@ -1090,6 +1090,7 @@ export function claimRun(
   id: string,
   claim: Pick<ScheduledTask, 'lastRunAt' | 'nextRunAt' | 'lastRunId'> & Partial<Pick<ScheduledTask, 'untilDone'>>,
   appId?: string,
+  options: { allowDisabled?: boolean } = {},
 ): ScheduleRunClaimResult {
   return mutateTasks<ScheduleRunClaimResult>(working => {
     const task = working.get(id);
@@ -1098,6 +1099,9 @@ export function claimRun(
       return { result: { ok: false, error: 'already_running' } as const, changed: false };
     }
     const manualRunRequested = task.manualRunRequested;
+    if (!task.enabled && !manualRunRequested && !options.allowDisabled) {
+      return { result: { ok: false, error: 'disabled' } as const, changed: false };
+    }
     delete task.manualRunRequested;
     Object.assign(task, claim, {
       lastStatus: 'running' as const,
@@ -1205,7 +1209,7 @@ export function markRun(
   error?: string,
   deliveryError?: string,
   runId?: string,
-  options: { settleParked?: boolean } = {},
+  options: { settleParked?: boolean; retainRepeatTerminal?: boolean } = {},
 ): { removedAfterTimes?: number; crossedFailureThreshold?: boolean; consecutiveFailures?: number } {
   let crossedFailureThreshold = false;
   let consecutiveFailures = 0;
@@ -1261,6 +1265,15 @@ export function markRun(
       task.repeat.completed = (task.repeat.completed ?? 0) + 1;
       const times = task.repeat.times;
       if (times !== null && times !== undefined && times > 0 && task.repeat.completed >= times) {
+        if (options.retainRepeatTerminal) {
+          // Durable coordination needs a restart-recoverable tombstone until the
+          // shared settlement is acknowledged. Non-gated legacy keeps deletion.
+          task.enabled = false;
+          task.disabledReason = 'once_completed';
+          task.nextRunAt = undefined;
+          working.set(id, task);
+          return { result: undefined, changed: true };
+        }
         working.delete(id);
         return { result: times, changed: true };
       }

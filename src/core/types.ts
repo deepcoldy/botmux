@@ -706,6 +706,17 @@ export interface DaemonSession {
   /** A completed turn whose CoT message is left open while background tasks
    *  run; closing it renders 「任务已完成」. See finalizeOrHoldCotMessage. */
   cotHeldForBackground?: { turnId: string; dispatchAttempt?: number };
+  /** Working→idle deferred the ✋→✅ reaction swap because background tasks
+   *  were still running at that edge. The exact ack batch and its worker
+   *  turn/attempt/generation are captured together: old-turn frames cannot
+   *  evict or widen the snapshot, and a replacement generation cannot settle
+   *  it. Cleared on a proven newer working turn, CLI loss, or snapshot drain. */
+  turnReactionsDeferredForBackground?: {
+    ackMessageIds: string[];
+    turnId?: string;
+    dispatchAttempt?: number;
+    workerGeneration: number;
+  };
   /** answerRequired turns need two independent settlement facts. A map avoids
    * a newer terminal evicting an older turn whose durable reply is still due. */
   requiredReplyCotHolds?: Map<string, {
@@ -1223,6 +1234,10 @@ export interface DaemonSession {
     content?: string;
     errorCode?: 'trigger_failed';
     terminalErrorCode?: string;
+    /** Fresh virtual HTTP admission has deferred, and no worker owns the input yet. */
+    awaitingWorkerAdmission?: true;
+    /** A pre-spawn host-memory rejection awaiting its durable terminal write. */
+    hostMemoryRejectedAt?: number;
     /** In memory only (never in the durable async store): the provider's raw
      *  error text and the screen tail the worker's failed terminal carried,
      *  masked and clipped (services/turn-failure-diagnostics). */

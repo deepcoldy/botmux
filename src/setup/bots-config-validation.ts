@@ -172,6 +172,9 @@ export function validateBotConfigEntries(parsed: unknown): BotConfigValidationRe
           throw new Error(`Bot config [${i}]: protectedResultTools requires protectedResults and explicit plugin tool names`);
         }
       }
+      if (entry.autoApprovePermissionRequests != null && typeof entry.autoApprovePermissionRequests !== 'boolean') {
+        throw new Error(`Bot config [${i}]: autoApprovePermissionRequests must be true or false`);
+      }
       if (
         entry.protectedResults === true
         && (!(entry.sandbox === true || entry.sandbox === 'oncall') || entry.larkToolBinding === false)
