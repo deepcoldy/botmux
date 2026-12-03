@@ -126,7 +126,7 @@ function AttachmentPreview({ file, disabled, remove }: { file: File; disabled: b
     return () => URL.revokeObjectURL(url);
   }, [file]);
   return <button type="button" aria-label={'移除 ' + file.name} disabled={disabled} onClick={remove}>
-    {CREATE_IMAGE_TYPES.has(file.type) ? <img src={src} alt={file.name} /> : <strong>{file.name}</strong>}
+    {CREATE_IMAGE_TYPES.has(file.type) ? <img src={src} alt={file.name} /> : <strong title={file.name}>{file.name}</strong>}
     <span aria-hidden="true">×</span>
   </button>;
 }
@@ -168,39 +168,46 @@ export function AssistantComposer({ history }: { history: ReturnType<typeof useP
     finally { setReading(false); }
   }
   return <div className="user-bridge-composer">
-    <label className="user-bridge-header" htmlFor="history-assistant-input">{view?.active ? '当前正在处理：' + view.active.question : '与助手私聊 · 仅后台可见'}</label>
-    {view?.active?.target && <div className="user-bridge-input-row" role="group" aria-label="消息队列">
-      <span>{view.active.queued} 条消息排队中</span>
-      <button type="button" title="用排队消息引导当前轮" aria-label="用排队消息引导当前轮" disabled={sending}
-        onClick={() => void request('guide', { target: view.active!.target })}>↑</button>
-    </div>}
-    {attachments.length > 0 && <div className="guidance-image-previews">{attachments.map((file, i) =>
-      <AttachmentPreview key={i} file={file} disabled={sending || reading}
-        remove={() => setAttachments(prev => prev.filter((_, index) => index !== i))} />)}</div>}
-      <textarea ref={composer} id="history-assistant-input" className="user-bridge-textarea" rows={2} maxLength={8000}
-        onPaste={e => {
-          if (sending || reading) return;
-          const items = Array.from(e.clipboardData.items ?? []);
-          const files = e.clipboardData.files.length ? Array.from(e.clipboardData.files)
-            : items.flatMap(item => { const file = item.kind === 'file' ? item.getAsFile() : null; return file ? [file] : []; });
-          if (files.length) { e.preventDefault(); addFiles(files); }
-        }} placeholder="给当前 AI 会话补充，可粘贴截图…" value={text} readOnly={sending || reading} onChange={e => setText(e.target.value)} onKeyDown={e => {
-          if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) {
-            e.preventDefault();
-            void send();
-          }
-        }} />
-    <div className="guidance-composer-actions">
-      <input ref={picker} type="file" multiple hidden onChange={e => {
-        const files = Array.from(e.target.files ?? []); e.target.value = ''; addFiles(files);
-      }} />
-      <button type="button" className="guidance-add-file" disabled={disabled} onClick={() => picker.current?.click()}>添加文件</button>
-      <button type="button" className="user-bridge-send-btn" disabled={!canSend}
-        onClick={() => void send()}>{view?.active ? '加入队列' : '私下发送'}</button>
+    <div className="user-bridge-header guidance-header">
+      <label htmlFor="history-assistant-input" title={view?.active?.question}>{view?.active ? '当前正在处理：' + view.active.question : '与助手私聊 · 仅后台可见'}</label>
+      {view?.active?.target && <div className="guidance-queue" role="group" aria-label="消息队列">
+        <span>{view.active.queued} 条消息排队中</span>
+        <button type="button" title="用排队消息引导当前轮" aria-label="用排队消息引导当前轮" disabled={sending}
+          onClick={() => void request('guide', { target: view.active!.target })}>↑</button>
+      </div>}
     </div>
-    {attachmentError && <span role="alert">{attachmentError}</span>}
-    {(error || view?.error) && <div role="alert">{error || view?.error}
+    <div className="guidance-editor">
+      {attachments.length > 0 && <div className="guidance-image-previews">{attachments.map((file, i) =>
+        <AttachmentPreview key={i} file={file} disabled={sending || reading}
+          remove={() => setAttachments(prev => prev.filter((_, index) => index !== i))} />)}</div>}
+      <textarea ref={composer} id="history-assistant-input" className="user-bridge-textarea" rows={2} maxLength={8000}
+          onPaste={e => {
+            if (sending || reading) return;
+            const items = Array.from(e.clipboardData.items ?? []);
+            const files = e.clipboardData.files.length ? Array.from(e.clipboardData.files)
+              : items.flatMap(item => { const file = item.kind === 'file' ? item.getAsFile() : null; return file ? [file] : []; });
+            if (files.length) { e.preventDefault(); addFiles(files); }
+          }} placeholder="给当前 AI 会话补充，可粘贴截图…" value={text} readOnly={sending || reading} onChange={e => setText(e.target.value)} onKeyDown={e => {
+            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) {
+              e.preventDefault();
+              void send();
+            }
+          }} />
+      <div className="guidance-composer-actions">
+        <input ref={picker} type="file" multiple hidden onChange={e => {
+          const files = Array.from(e.target.files ?? []); e.target.value = ''; addFiles(files);
+        }} />
+        <button type="button" className="guidance-add-file" disabled={disabled} onClick={() => picker.current?.click()}>
+          <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><path d="m20 11-8 8a5 5 0 0 1-7-7l9-9a3.5 3.5 0 0 1 5 5l-9 9a2 2 0 0 1-3-3l8-8" /></svg>
+          添加文件
+        </button>
+        <button type="button" className="user-bridge-send-btn" disabled={!canSend}
+          onClick={() => void send()}>{view?.active ? '加入队列' : '私下发送'}</button>
+      </div>
+    </div>
+    {attachmentError && <span className="user-bridge-error" role="alert">{attachmentError}</span>}
+    {(error || view?.error) && <div className="user-bridge-error" role="alert">{error || view?.error}
       <button type="button" onClick={() => void request('open')}>刷新</button></div>}
-    {view?.busy && <span role="status">等待助手回复…</span>}
+    {view?.busy && <span className="user-bridge-header" role="status">等待助手回复…</span>}
   </div>;
 }

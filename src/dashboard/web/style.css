@@ -37448,14 +37448,3 @@ dialog.onboarding-dialog .onboarding-field > input[type="password"] { box-sizing
 
 .wb-private-guidance .wg-pinned { position: sticky; top: -1.4rem; z-index: 1; background: var(--bg); padding-block: .3rem; }
 .wb-private-guidance .wg-pinned .wg-question p { max-height: 5rem; overflow: auto; }
-
-.guidance-image-previews { display: flex; flex-wrap: wrap; gap: .5rem; margin-block: .5rem; }
-.guidance-image-previews button { position: relative; padding: 0; background: transparent; border: 0; cursor: pointer; }
-.guidance-image-previews img { display: block; height: 54px; max-width: 110px; object-fit: contain; border-radius: 4px; }
-.guidance-image-previews span { position: absolute; right: 0; top: 0; color: white; background: #333; border-radius: 50%; width: 16px; }
-
-.guidance-image-previews strong { display: block; padding: .45rem 1.5rem .45rem .65rem; border: 1px solid currentColor; border-radius: 4px; overflow-wrap: anywhere; font-weight: 500; }
-
-.guidance-composer-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.guidance-add-file { color: var(--muted); padding: 4px 6px; border: 0; background: transparent; cursor: pointer; }
-.guidance-add-file:hover { color: var(--fg); }
