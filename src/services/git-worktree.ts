@@ -12,7 +12,7 @@ import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { promisify } from 'node:util';
 import { accessSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, readlinkSync, realpathSync, statSync } from 'node:fs';
-import { basename, dirname, join, parse, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import { logger } from '../utils/logger.js';
 import { withFileLock } from '../utils/file-lock.js';
@@ -152,6 +152,17 @@ export function worktreeTargetPath(repo: string, dirName: string): string {
 
 let warnedUnusableRoot: string | undefined;
 
+function writableWorktreeRoot(configured: string): string | undefined {
+  try {
+    const root = realpathSync(expandHomePath(configured));
+    if (!statSync(root).isDirectory()) return undefined;
+    accessSync(root, fsConstants.W_OK);
+    return root;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * The configured `worktreeRoot` with symlinks resolved, so lock files and
  * recorded paths match the realpath cleanup computes; `undefined` when unset
@@ -162,21 +173,42 @@ let warnedUnusableRoot: string | undefined;
 function usableWorktreeRoot(): string | undefined {
   const configured = readGlobalConfig().worktreeRoot;
   if (!configured) return undefined;
-  try {
-    const root = realpathSync(expandHomePath(configured));
-    if (statSync(root).isDirectory()) {
-      accessSync(root, fsConstants.W_OK);
-      warnedUnusableRoot = undefined;
-      return root;
-    }
-  } catch {
-    // Missing, unreadable or not writable: same fallback as a non-directory.
+  const root = writableWorktreeRoot(configured);
+  if (root) {
+    warnedUnusableRoot = undefined;
+    return root;
   }
   if (warnedUnusableRoot !== configured) {
     warnedUnusableRoot = configured;
     logger.warn(`[git-worktree] worktreeRoot ${configured} is not an existing writable directory; creating worktrees next to their repo`);
   }
   return undefined;
+}
+
+// Placement records the real path, even when the setting names a symlink.
+// Resolve the surviving ancestors/links without creating the missing target.
+function pathWithMissingRoot(path: string, visited = new Set<string>()): string {
+  try { return realpathSync(path); } catch { /* missing or dangling */ }
+  const parent = dirname(path);
+  if (parent === path || visited.has(path)) return path;
+  visited.add(path);
+  let link: string | undefined;
+  try { link = readlinkSync(path); } catch { /* regular or missing path */ }
+  return link
+    ? pathWithMissingRoot(resolve(parent, link), visited)
+    : join(pathWithMissingRoot(parent, visited), basename(path));
+}
+
+function recordedWorktreeRootError(target: string): Error | undefined {
+  const configured = readGlobalConfig().worktreeRoot;
+  if (!configured || writableWorktreeRoot(configured)) return;
+  const root = resolve(expandHomePath(configured));
+  for (const candidate of [root, pathWithMissingRoot(root)]) {
+    const suffix = relative(candidate, target);
+    if (!isAbsolute(suffix) && suffix.split(sep)[0] !== '..') {
+      return new Error(`worktreeRoot is unavailable: ${configured}. Restore the directory before retrying ${target}`);
+    }
+  }
 }
 
 /** A linked worktree resolves to its repo's MAIN checkout (entry 0 of
@@ -350,6 +382,8 @@ async function createRepoWorktreeUnlocked(
     if (reused) return reused;
   }
 
+  const rootError = explicitPath && recordedWorktreeRootError(wtPath);
+  if (rootError) throw rootError;
   mkdirSync(dirname(wtPath), { recursive: true });
 
   if (await localBranchExists(repo, branch)) {
@@ -404,7 +438,34 @@ export function withWorktreeTargetLock<T>(
 ): Promise<T> {
   const target = resolve(worktreePath);
   mkdirSync(dirname(target), { recursive: true });
+  return lockExistingParent(target, fn);
+}
+
+function lockExistingParent<T>(target: string, fn: () => Promise<T>): Promise<T> {
   return withFileLock(target, fn, { maxWaitMs: 180_000 });
+}
+
+async function withWorktreeCreationLock<T>(
+  repoPath: string, target: string, branch: string | undefined,
+  run: (reused?: WorktreeCreation) => Promise<T>,
+): Promise<T> {
+  // The lock creates its parent directory before running the callback.
+  const rootError = recordedWorktreeRootError(target);
+  if (!rootError) return withWorktreeTargetLock(target, run);
+  // Normalize exactly like createRepoWorktreeUnlocked does (opts.branch is
+  // trimmed there before any branch comparison); a whitespace-padded branch
+  // must match the registered branch instead of failing the reuse check.
+  const wantedBranch = branch?.trim() || undefined;
+  // The same branch may already live on a healthy volume. Only reuse that
+  // verified checkout, under its own lock. Never create the offline target.
+  const repo = await resolveMainWorktree(resolve(repoPath));
+  const found = wantedBranch && await reuseWorktreeForBranch(repo, resolve(target), wantedBranch);
+  if (!found) throw rootError;
+  return lockExistingParent(found.path, async () => {
+    const existing = await reuseCompatibleWorktree(repo, found.path, found.branch);
+    if (!existing) throw rootError;
+    return run(existing);
+  });
 }
 
 export async function createRepoWorktreeAndCommit<T>(
@@ -412,15 +473,15 @@ export async function createRepoWorktreeAndCommit<T>(
   opts: CreateRepoWorktreeOptions,
   commit: (creation: WorktreeCreation) => Promise<T>,
 ): Promise<{ creation: WorktreeCreation; result: T }> {
-  const run = async () => {
-    const creation = await createRepoWorktreeUnlocked(repoPath, opts);
+  const run = async (lockedWorktree?: WorktreeCreation) => {
+    const creation = lockedWorktree ?? await createRepoWorktreeUnlocked(repoPath, opts);
     const finish = async () => {
       if (opts.ignoreRemoteBranch) {
         await tryGit(['branch', '--unset-upstream'], creation.path, 5_000);
       }
       return { creation, result: await commit(creation) };
     };
-    if (!opts.worktreePath || resolve(creation.path) === resolve(opts.worktreePath)) return finish();
+    if (lockedWorktree || !opts.worktreePath || resolve(creation.path) === resolve(opts.worktreePath)) return finish();
     // Reused by branch from an earlier root: cleanup locks that real path,
     // not the requested one, and may have removed it before we got the lock.
     return withWorktreeTargetLock(creation.path, async () => {
@@ -429,7 +490,7 @@ export async function createRepoWorktreeAndCommit<T>(
     });
   };
   return opts.reuseExisting && opts.worktreePath
-    ? withWorktreeTargetLock(opts.worktreePath, run)
+    ? withWorktreeCreationLock(repoPath, opts.worktreePath, opts.branch, run)
     : run();
 }
 
@@ -437,8 +498,8 @@ export async function createRepoWorktree(
   repoPath: string,
   opts: CreateRepoWorktreeOptions = {},
 ): Promise<WorktreeCreation> {
-  const run = async () => {
-    const creation = await createRepoWorktreeUnlocked(repoPath, opts);
+  const run = async (lockedWorktree?: WorktreeCreation) => {
+    const creation = lockedWorktree ?? await createRepoWorktreeUnlocked(repoPath, opts);
     if (opts.ignoreRemoteBranch) {
       await tryGit(['branch', '--unset-upstream'], creation.path, 5_000);
     }
@@ -446,7 +507,7 @@ export async function createRepoWorktree(
   };
   return !opts.reuseExisting || !opts.worktreePath
     ? run()
-    : withWorktreeTargetLock(opts.worktreePath, run);
+    : withWorktreeCreationLock(repoPath, opts.worktreePath, opts.branch, run);
 }
 
 
@@ -917,9 +978,19 @@ export async function restoreDeletedWorktree(
 ): Promise<WorktreeCreation> {
   const target = resolve(worktreePath);
   if (existsSync(target)) throw new Error(`worktree target already exists: ${target}`);
+  // The registration may still point at a checkout on the disconnected disk.
+  const rootError = recordedWorktreeRootError(target);
+  if (rootError) throw rootError;
   const listing = await git(['worktree', 'list', '--porcelain'], origin.repo);
   if (parseWorktreeList(listing).some(entry => resolve(entry.path) === target)) {
-    await git(['worktree', 'remove', '--force', target], origin.repo, 30_000);
+    if (existsSync(target)) throw new Error(`worktree target already exists: ${target}`);
+    const offline = recordedWorktreeRootError(target);
+    if (offline) throw offline;
+    // Plain remove (no --force), via the shared helper whose dirty/untracked
+    // refusal is behavior-tested: a missing checkout still clears the
+    // registration, while a checkout that returned with uncommitted files
+    // makes Git reject the deletion.
+    await removeCleanWorktree(origin.repo, target);
   }
   return createRepoWorktree(origin.repo, { branch: origin.branch, worktreePath: target });
 }

@@ -401,3 +401,65 @@ describe('Antigravity adapter isSessionBusy screen reconciliation', () => {
     expect(homedir()).toBe(tmpHome);
   });
 });
+
+describe('antigravity adapter — high-level invariants', () => {
+  it('exposes stable id, altScreen, readyPattern, and systemHints', () => {
+    const a = createAntigravityAdapter('/usr/local/bin/agy');
+    expect(a.id).toBe('antigravity');
+    expect(a.altScreen).toBe(true);
+    expect(a.readyPattern?.test('? for shortcuts')).toBe(true);
+    expect(a.readyPattern?.test('esc to cancel')).toBe(false);
+    expect(a.completionPattern).toBeUndefined();
+    expect(Array.isArray(a.systemHints)).toBe(true);
+    expect(a.systemHints!.length).toBeGreaterThan(0);
+  });
+});
+
+describe('Antigravity explicit interruption viewport', () => {
+  const interrupted = [
+    '● Bash(sleep 30)',
+    '  ⎿  Interrupted · What should Antigravity CLI do instead?',
+    '────────────────────────',
+    '>',
+    '────────────────────────',
+    '? for shortcuts          accept-edits · Gemini 3.8 Flash · high',
+    '',
+    '   ',
+  ].join('\n');
+
+  it('recognizes interrupted composer across plain, colored/CRLF, tall, box-stripped, and mode-placeholder forms', () => {
+    expect(isAntigravityInterruptedScreen(interrupted)).toBe(true);
+    const colored = '\x1b[?1049h\x1b[H\x1b[2J'
+      + interrupted.split('\n').map(line => `\x1b[38;2;100;100;100m${line}\x1b[0m`).join('\r\n');
+    expect(isAntigravityInterruptedScreen(colored)).toBe(true);
+    const tall = interrupted + '\n'.repeat(10_000);
+    expect(isAntigravityInterruptedScreen(tall)).toBe(true);
+    expect(isAntigravityInterruptedScreen(tall + 'new output')).toBe(false);
+    expect(isAntigravityInterruptedScreen(interrupted.replace(/[─━]/g, ''))).toBe(true);
+
+    for (const composer of [
+      '> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)',
+      '> Accept-edits mode: file edits auto-approved (shift+tab to cycle)',
+      '> Plan mode: research & plan only (shift+tab to cycle)',
+      '> Best-of-N mode: fork into parallel arms and pick a winner (shift+tab to cycle)',
+    ]) {
+      expect(isAntigravityInterruptedScreen(interrupted.replace('\n>\n', `\n${composer}\n`)), composer).toBe(true);
+    }
+  });
+
+  it('rejects stale history, drafted text, active work, or missing footer evidence', () => {
+    for (const screen of [
+      interrupted.replace('\n>\n', '\n> next request\n'),
+      interrupted.replace('\n>\n', '\n> explain this shortcut (shift+tab to cycle)\n'),
+      interrupted.replace('accept-edits', 'esc to cancel'),
+      interrupted + '\n● Bash(next command)',
+      interrupted.replace('────────────────────────\n>', 'A newer response\n>'),
+      interrupted.replace('  ⎿  Interrupted · What should Antigravity CLI do instead?\n', ''),
+      interrupted.replace('? for shortcuts', 'Allow this command?'),
+      interrupted.replace('\n>\n', '\n> Accept-edits mode: file edits auto-approved (shift+tab to cycle) continue please\n'),
+      '',
+    ]) {
+      expect(isAntigravityInterruptedScreen(screen)).toBe(false);
+    }
+  });
+});

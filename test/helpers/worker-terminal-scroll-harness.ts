@@ -18,7 +18,7 @@ export const FORGED_INPUT_HEX = Buffer.from(FORGED_INPUT).toString('hex');
 
 type ReadyMessage = Extract<WorkerToDaemon, { type: 'ready' }>;
 type ErrorMessage = Extract<WorkerToDaemon, { type: 'error' }>;
-type TestCliId = 'opencode' | 'opencode2' | 'pi';
+type TestCliId = 'opencode' | 'opencode2' | 'pi' | 'codem';
 
 type WorkerHarness = {
   readonly child: ChildProcess;

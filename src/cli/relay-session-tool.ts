@@ -4,8 +4,10 @@
  *
  * When a bot sets `sandboxWithholdBotSecret`, its file sandbox cannot read
  * `<BOT_HOME>/send-cred.json`, so these commands cannot call Lark themselves.
- * Instead they drop one structured request into the session outbox; the host
- * watcher re-runs the command with real credentials, forces this session's id,
+ * `protectedResults` also selects this host reader even when credentials remain
+ * readable: exact human read authority is revalidated on the host, while its
+ * read-only protected index is the fail-closed direct fallback. The sandbox drops
+ * one structured request into the session outbox; the host watcher re-runs the command with real credentials, forces this session's id,
  * and (for `quoted`) refuses a message outside this session's chat. The request
  * reuses the remote-runner session-tool contract, so the host never executes
  * sandbox-supplied argv.

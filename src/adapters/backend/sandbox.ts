@@ -1562,15 +1562,18 @@ export function prepareDirectSandbox(opts: {
   // different files — still gets the overlay.
   let selfExec: string | undefined;
   try { selfExec = realpathSync(process.execPath); } catch { selfExec = undefined; }
+  const boundTargets = new Set<string>();
   for (const rawTarget of [...new Set(opts.trustedBotmuxCommandPaths ?? [])]) {
     if (typeof rawTarget !== 'string' || !isAbsolute(rawTarget)) continue;
     const target = resolve(rawTarget);
     try {
-      if (!lstatSync(target).isFile()) continue;
       const resolvedTarget = realpathSync(target);
+      if (!statSync(resolvedTarget).isFile()) continue;
       // Compare resolved paths: either side may be reached through a symlink.
       if (selfExec !== undefined && resolvedTarget === selfExec) continue;
-      args.push('--ro-bind', shim, target);
+      if (boundTargets.has(resolvedTarget)) continue;
+      boundTargets.add(resolvedTarget);
+      args.push('--ro-bind', shim, resolvedTarget);
     } catch { /* missing/stale config target — PATH shim remains available */ }
   }
 
@@ -2265,6 +2268,13 @@ export function buildRelayHostEnv(
   // path then correctly demands a pane channel we intentionally remove below.
   delete env.BOTMUX_READ_ISOLATED;
   delete env.BOTMUX_READ_ISOLATION;
+  // Host-read credentials are minted only after session-tool authorization.
+  // Never inherit a pane-controlled or stale value into an unrelated relay.
+  for (const key of [
+    'BOTMUX_PROTECTED_SESSION_TOOL_READ', 'BOTMUX_PROTECTED_READ_OPEN_ID',
+    'BOTMUX_PROTECTED_READ_UNION_ID', 'BOTMUX_PROTECTED_READ_USER_TOKEN',
+    'BOTMUX_PROTECTED_READ_CHANNEL_ID', 'BOTMUX_PROTECTED_READ_CAPABILITY',
+  ]) delete env[key];
   delete env.BOTMUX_LINK_REFS_MODE;
   delete env.BOTMUX_LINK_REF_TURN_MODE;
   // This channel locates the pane's read-isolation proof, not the host
@@ -2352,6 +2362,13 @@ export function startOutboxWatcher(
     /** Serve `session-tool` requests (history / quoted) for this session's
      *  chat. Absent → such requests are rejected. Requires `authorize`. */
     sessionToolChatId?: string;
+    /** Marker selects host-only exact read grants. Content is not an authority:
+     * a pane can rewrite it, but protected direct fallback remains redacted. */
+    sessionToolProtectedResults?: boolean;
+    /** Rebuild exact human read authority only after the outbox origin passed
+     * the worker's live-turn check. Undefined keeps every protected read masked. */
+    sessionToolReadAuthority?: (origin: { capability: string; turnId: string; dispatchAttempt?: number }) =>
+      Promise<import('../../services/protected-session-tool-read.js').ProtectedSessionToolReadAuthority | undefined>;
   } = {},
 ): () => void {
   const cliInvocation = botmuxCliInvocation(opts.cliPath);
@@ -2393,7 +2410,8 @@ export function startOutboxWatcher(
 
   if (opts.sessionToolChatId) {
     try {
-      atomicWriteFileSync(join(outbox, RELAY_SESSION_TOOLS_MARKER), '1\n', { mode: 0o600, followTargetSymlink: false });
+      atomicWriteFileSync(join(outbox, RELAY_SESSION_TOOLS_MARKER),
+        opts.sessionToolProtectedResults ? 'protected-results\n' : '1\n', { mode: 0o600, followTargetSymlink: false });
     } catch { /* the sandbox then keeps its direct path and fails visibly */ }
   }
 
@@ -2405,11 +2423,18 @@ export function startOutboxWatcher(
       finish(id, reqPath, name, [], 2, '', 'relay rejected: session tools are not served for this sandbox');
       return;
     }
-    const authorization = authorize({ capability: v.value.originCapability });
+    const claimedCapability = v.value.originCapability;
+    if (!claimedCapability) { finish(id, reqPath, name, [], 2, '', 'relay rejected: session tools need an origin capability'); return; }
+    const authorization = authorize({ capability: claimedCapability });
     if (!authorization.ok) { finish(id, reqPath, name, [], 2, '', `relay rejected: ${authorization.error}`); return; }
     const turnId = authorization.origin.turnId;
     if (!turnId) { finish(id, reqPath, name, [], 2, '', 'relay rejected: session tools need a live turn'); return; }
     try {
+      const protectedRead = await opts.sessionToolReadAuthority?.({
+        capability: claimedCapability, turnId,
+        ...(authorization.origin.dispatchAttempt !== undefined
+          ? { dispatchAttempt: authorization.origin.dispatchAttempt } : {}),
+      });
       const { runRemoteRunnerSessionTool } = await import('../../services/remote-runner-session-tool.js');
       // Relayed `quoted` downloads land in a host-private sibling of the outbox,
       // never in the shared attachments bucket the sandbox can write to (where a
@@ -2426,6 +2451,7 @@ export function startOutboxWatcher(
         env: { ...baseEnv, BOTMUX_ATTACHMENTS_ROOT: attachmentsRoot },
         ...(opts.cliPath ? { cliPath: opts.cliPath } : {}),
         maxAttachmentBytes: RELAY_SESSION_TOOL_ATTACHMENT_BYTES,
+        ...(protectedRead ? { protectedRead } : {}),
       });
       if (result.outcome === 'completed') {
         finish(id, reqPath, name, [], result.exitCode, result.stdout, result.stderr,

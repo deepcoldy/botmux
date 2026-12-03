@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const confirmMock = vi.hoisted(() => vi.fn(async () => true));
-vi.mock('../src/dashboard/web/confirm-modal.js', () => ({ confirm: confirmMock }));
+const confirmMock = vi.fn(async () => true);
+vi.mock('../src/dashboard/web/confirm-modal.js', () => ({ confirm: (...a: any[]) => confirmMock(...a) }));
 
 const { createHashChangeHandler, holdHashNavigation, navigateToHash, pendingLeavePrompt, setLeaveGuard } = await import('../src/dashboard/web/leave-guard.js');
 
@@ -13,7 +13,7 @@ describe('leave guard', () => {
   const location = { hash: '#/message-listeners' };
 
   beforeEach(() => {
-    confirmMock.mockReset();
+    confirmMock.mockReset().mockResolvedValue(true);
     replaceState.mockReset();
     vi.stubGlobal('history', { state: null, replaceState });
     vi.stubGlobal('location', location);

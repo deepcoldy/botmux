@@ -571,8 +571,9 @@ export function createCodexAdapter(pathOverride?: string): CliAdapter {
         // Enter is a separate write right after the frame (see the tmux
         // backend's submitBracketedPaste): in one write it can be stranded in
         // the tty when the frame fills Codex's 1024-byte read exactly.
-        if (pty.submitBracketedPaste) pty.submitBracketedPaste(content);
-        else if (pty.write(wrapBracketedPaste(content)) !== false) pty.write('\r');
+        if (pty.submitBracketedPaste) {
+          if (pty.submitBracketedPaste(content) === true) context?.onPasteAcknowledged?.();
+        } else if (pty.write(wrapBracketedPaste(content)) !== false) pty.write('\r');
       } catch { /* The frame may have landed before acknowledgement failed. */ }
       const match = await waitForHistoryAppend(historyPath, baseByte, content, 3200, acceptSid, proveSid);
       if (match.found) return historyMatchResult(match, cliPid !== undefined);
