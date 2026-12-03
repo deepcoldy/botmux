@@ -686,6 +686,9 @@ export interface CliAdapter {
    *  falls back to PTY evidence (output after the submit key, then the prompt). */
   commandExecutionProbe?(pty: PtyHandle, commandLine: string): (() => boolean) | undefined;
 
+  /** Wait for the first startup command to be accepted by a newly drawn TUI. */
+  readonly waitForStartupCommandInput?: (pty: PtyHandle, isCurrent: () => boolean) => Promise<void>;
+
   /** Optional: a confirmation dialog the CLI raised for a startup-command LINE
    *  botmux typed itself (e.g. Claude Code's "Change effort level?" prompt-cache
    *  warning after `/effort max` in a resumed conversation). The worker passes
@@ -1451,6 +1454,8 @@ export interface StructuredBridgeDrainContext {
   adoptMode: boolean;
   /** Effective backend used to submit the session's input. */
   backendType?: BackendType;
+  /** The worker may have tagged managed raw-PTY Cursor inputs. */
+  cursorInputMarkers?: boolean;
   /** `state` returned by the previous drain; undefined right after attach/detach. */
   state: unknown;
   /** Release a provisionally held trailing final (drivers that hold one). */
