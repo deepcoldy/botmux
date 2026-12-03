@@ -148,6 +148,7 @@ import {
 } from './dashboard/public-redact.js';
 import { handleWebhookRoute } from './dashboard/webhook-routes.js';
 import { handleUsageAnalyticsApi } from './dashboard/usage-analytics-api.js';
+import { handleSubstituteRoutesApi } from './dashboard/substitute-routes-api.js';
 import { createUsageAnalytics } from './services/usage-analytics.js';
 import { handleFeedbackAnalyticsApi } from './dashboard/feedback-analytics-api.js';
 import { handleFeedbackStorageApi } from './dashboard/feedback-storage-api.js';
@@ -5015,6 +5016,11 @@ const server = createServer(async (req, res) => {
     }
 
     if (await handleUsageAnalyticsApi(req, res, url, { canManageHost: authed, query: queryDashboardUsage })) return;
+    if (await handleSubstituteRoutesApi(req, res, url, {
+      isHostOwner: legacyAuthed && requestIdentity?.kind === 'legacy-dashboard',
+      dataDir: config.session.dataDir,
+      findBot: appId => loadBotConfigsCached().find(bot => bot.larkAppId === appId && !bot.apiOnly && !!bot.larkAppSecret),
+    })) return;
 
     if (url.pathname.startsWith('/api/feedback/analytics/')) {
       await handleFeedbackAnalyticsApi(req, res, url, { service: (await getFeedbackStorage(config.session.dataDir)).analytics });
@@ -7911,7 +7917,7 @@ const server = createServer(async (req, res) => {
     // GET    /api/message-listeners/:larkAppId/:chatId
     // PUT    /api/message-listeners/:larkAppId/:chatId
     // DELETE /api/message-listeners/:larkAppId/:chatId
-    // POST   /api/message-listeners/:larkAppId/:chatId/(preview|run-preview)
+    // POST   /api/message-listeners/:larkAppId/:chatId/(preview|run-preview|preflight-preview)
     // GET    /api/message-listeners/:larkAppId/:chatId/run-preview/:runId
     let mMessageListener: RegExpMatchArray | null;
     if ((mMessageListener = url.pathname.match(/^\/api\/message-listeners\/([^/]+)\/([^/]+)\/run-preview\/([^/]+)$/))) {
@@ -7929,7 +7935,7 @@ const server = createServer(async (req, res) => {
         return;
       }
     }
-    if ((mMessageListener = url.pathname.match(/^\/api\/message-listeners\/([^/]+)\/([^/]+)\/(preview|run-preview)$/))) {
+    if ((mMessageListener = url.pathname.match(/^\/api\/message-listeners\/([^/]+)\/([^/]+)\/(preview|run-preview|preflight-preview)$/))) {
       const larkAppId = decodeURIComponent(mMessageListener[1]);
       const chatId = decodeURIComponent(mMessageListener[2]);
       const op = mMessageListener[3];

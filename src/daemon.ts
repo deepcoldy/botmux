@@ -1,3 +1,4 @@
+import { installCredentialRecovery } from './core/credential-recovery.js';
 import { recentRepoChoices } from './core/recent-repo-choices.js';
 import { freezeBytedcliHostLayout } from './core/bytedcli-host-layout.js';
 import { resolveAskDeliveryRoute } from './core/native-gateway-ask-dispatch.js';
@@ -328,6 +329,7 @@ import {
   startDurableReplicaPoolRuntime,
   type DurableReplicaPoolRuntime,
 } from './services/durable-replica-pool-runtime.js';
+import { createDurableScheduleCoordinator } from './services/durable-schedule-coordinator.js';
 import {
   runDurableConfigMutation,
   setDurableConfigCoordinator,
@@ -347,6 +349,7 @@ import { isMessageListenerTaskAnchor, isSilentMessageListenerSession, messageLis
 import * as chatFirstSeenStore from './services/chat-first-seen-store.js';
 import { ensureDefaultOncallBound } from './services/oncall-store.js';
 import { OncallGroupStore } from './services/oncall-group-store.js';
+import { admitSubstituteRoute } from './services/substitute-route-audit.js';
 import * as scheduleStore from './services/schedule-store.js';
 import { migrateSharedSchedulesAtStartup } from './services/schedule-split-migration.js';
 import { ensureSchedulePreconditionRoot } from './services/schedule-precondition-store.js';
@@ -850,6 +853,7 @@ import {
   SCHEDULED_SEND_IN_FLIGHT_LIMIT_MS,
   scheduledSendInFlightRecheckMs,
   scheduledSessionRun,
+  scheduledTaskTurnOpen,
   scheduledTurnsOfCurrentRuns,
   type ScheduledDeliveryStep,
   type ScheduledSendSettlement,
@@ -976,6 +980,7 @@ import {
   refreshListenerCardTextFromResolved,
   refreshListenerForwardTextFromParsed,
 } from './services/message-listener.js';
+import { closeListenerPreflightPools } from './services/message-listener-preflight.js';
 import { renderCommandTriggerPrompt } from './services/command-trigger.js';
 import { runSandboxOrphanSweep } from './core/sandbox-orphan-sweep.js';
 import { TmuxBackend } from './adapters/backend/tmux-backend.js';
@@ -1320,7 +1325,7 @@ import {
   markPassthroughActivity,
   stampHumanActivity,
 } from './core/session-activity.js';
-import { nextTurnInputOrder, noteTurnInputActivity, noteTurnStarted } from './core/turn-outcome.js';
+import { nextTurnInputOrder, noteTurnInputActivity, noteTurnStarted, turnDispatchedAt } from './core/turn-outcome.js';
 import { emitSessionLifecycleHook } from './services/session-lifecycle-hooks.js';
 import { botAutoWorktreeEnabled } from './services/default-worktree.js';
 import { createRepoWorktree, isGitWorkTree } from './services/git-worktree.js';
@@ -4824,6 +4829,13 @@ function registerOncallTurn(ds: DaemonSession, turnId: string): void {
   }
 }
 
+function observeAdmittedSubstituteTurn(ds: DaemonSession, turnId: string): void {
+  const origin = ds.session.turnReplyContexts?.[turnId];
+  if (origin?.sourceMessageId && !origin.crossChatOrigin && ds.chatId) {
+    admitSubstituteRoute(config.session.dataDir, ds.larkAppId, ds.chatId, origin.sourceMessageId, ds.session.sessionId, turnId);
+  }
+}
+
 export async function noteTurnReceived(
   ds: DaemonSession,
   triggerMessageId: string,
@@ -4834,6 +4846,7 @@ export async function noteTurnReceived(
 ): Promise<void> {
   const bot = getBot(ds.larkAppId).config;
   registerOncallTurn(ds, _turnId ?? triggerMessageId);
+  observeAdmittedSubstituteTurn(ds, _turnId ?? triggerMessageId);
   if (bot.showReplyTiming === true) {
     const turnId = _turnId ?? triggerMessageId;
     const received = ds.turnReceivedAtMs ??= new Map();
@@ -24330,6 +24343,7 @@ async function claimNewDaemonSession(
       if (turnId) registerOncallTurn(incoming, turnId);
       map.set(key, incoming);
       recordSessionGroupResident(incoming, key);
+      if (turnId) observeAdmittedSubstituteTurn(incoming, turnId);
       return { accepted: true as const, key, owner: incoming };
     }
 
@@ -33027,6 +33041,7 @@ async function handleThreadReplyAdmitted(
       }
       sessionStore.updateSession(dsPre.session);
       if (nativeTopicChanged) publishNativeTopicLinkPatch(dsPre);
+      observeAdmittedSubstituteTurn(dsPre, parsed.messageId);
       markIngressAdmitted(ctx);
       logger.info(
         `[${tag(dsPre)}] Reused durable-primary provider submit proof for `
@@ -37759,6 +37774,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   const memoryAdmissionOwnerAlerts = new WorkerAdmissionOwnerAlerts(ownerAlertDependencies);
   const workerOwnerDiagnostics = new WorkerOwnerDiagnostics(ownerAlertDependencies);
   let bytedcliRetireSession: ((sessionId: string, workerGeneration?: number) => Promise<void>) | undefined;
+  installCredentialRecovery(() => [...activeSessions.values()]);
   initWorkerPool({
     onOwnerDiagnostic: (ds, diagnostic) =>
       workerOwnerDiagnostics.report(ds.larkAppId, ds.session.sessionId, diagnostic),
@@ -38041,7 +38057,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       // never produce a feedback delivery, so skip them outright; everyone else
       // enqueues (a hosted-team may have enabled feedback with no bot-level
       // config, so we must not gate on bot config alone).
-      if (!getBot(ds.larkAppId).config.apiOnly) {
+      if (context.deliveryStatus !== 'pending' && !getBot(ds.larkAppId).config.apiOnly) {
         void enqueueTurnTerminal({
           dataDir: config.session.dataDir,
           botAppId: ds.larkAppId,
@@ -38049,7 +38065,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           terminal: {
             turnId: terminal.turnId,
             dispatchAttempt: terminal.dispatchAttempt,
-            status: terminal.status,
+            status: context.deliveryStatus ?? terminal.status,
             // Carry the worker's real completion instant and native execution
             // span. Without these the store can only stamp its own write time
             // and leave duration NULL, which is what made recorded "completion
@@ -40011,6 +40027,22 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         onWarn: message => logger.warn(`[replica-pool] ${message}`),
       });
     }
+    const scheduleReplicaId = replicaPoolConfig?.replicaId
+      ?? durableReplicaPoolEnvConfig(process.env, 'daemon').replicaId;
+    const durableScheduleCoordinator = createDurableScheduleCoordinator({
+      store: durableCoordinationRuntime.store,
+      replicaId: scheduleReplicaId,
+      ownerId: `schedule-daemon:${scheduleReplicaId}:${cfg.larkAppId}:${getDaemonBootId()}`,
+      shouldYield: () => {
+        if (daemonShuttingDown) return { yield: true, reason: 'shutdown' };
+        if (durableReplicaPoolRuntime?.shouldPauseClaims()) {
+          return { yield: true, reason: durableReplicaPoolRuntime.currentDecision().reason };
+        }
+        return { yield: false };
+      },
+      onWarn: message => logger.warn(`[durable-schedule] ${message}`),
+    });
+    scheduler.setDurableScheduleGate(durableScheduleCoordinator.gate);
   } else {
     useOrdinaryOutputDelivery();
   }
@@ -40964,6 +40996,16 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     }
   });
   scheduler.setOwnerFilter(cfg.larkAppId, idx === 0);
+  // Message triggers wait while a turn of the task is still in a model session,
+  // not just until its dispatch returned (see setScheduledTurnOpenProbe).
+  scheduler.setScheduledTurnOpenProbe(task => {
+    const now = Date.now();
+    for (const ds of activeSessions.values()) {
+      if (task.larkAppId && ds.larkAppId !== task.larkAppId) continue;
+      if (scheduledTaskTurnOpen(ds, task.id, now, turnId => turnDispatchedAt(ds, turnId))) return true;
+    }
+    return false;
+  });
   scheduler.setParkedRunCancellationHandler((task, runId) => {
     cancelPreReadyScheduledWorkers(activeSessions.values(), runId, async ds => {
       await closeSessionForBackgroundCleanup(ds.session.sessionId, 'scheduled run cancelled');
@@ -42013,6 +42055,10 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     setDurableSessionSendHandler(null);
     setDurableSessionLifecycleHandler(null);
     setDurableSessionListHandler(null);
+    await scheduler.flushDurableScheduleSettlements().catch(error => {
+      logger.warn(`[scheduler] durable settlement flush failed during shutdown: ${String(error)}`);
+    });
+    scheduler.setDurableScheduleGate(null);
     for (const watcher of durableConfigReloadWatchers) {
       await watcher.stop().catch(() => watcher.terminate());
     }
@@ -42072,6 +42118,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     }
   };
 
+  process.once('exit', () => closeListenerPreflightPools(true));
   process.on('SIGTERM', () => { shutdown().catch(err => { logger.error(`shutdown failed: ${err?.message ?? err}`); process.exit(1); }); });
   process.on('SIGINT', () => { shutdown().catch(err => { logger.error(`shutdown failed: ${err?.message ?? err}`); process.exit(1); }); });
   // SIGTERM/SIGINT handlers and the supervisor-shutdown IPC handler must be

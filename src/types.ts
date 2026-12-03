@@ -304,6 +304,8 @@ export interface ReplyTargetEntry {
  *  (failed/ambiguous only); not cleared by new turn injection — only replaced
  *  by a newer failed turn. */
 export interface FailedTurnRecord {
+  /** Host-frozen credential domain and launch revision; never supplied by a recovery client. */
+  authentication?: { domain: string; revision: number };
   turnId: string;
   userPrompt: string;
   cliInput: string;
@@ -2569,6 +2571,8 @@ type DaemonToWorkerBase =
   | { type: 'codex_cli_effort'; requestId: string; effort: string; deadline: number }
   | { type: 'codex_cli_effort_cancel'; requestId: string }
   | { type: 'codex_app_effort'; requestId: string; effort: string }
+  | { type: 'atomcode_effort'; requestId: string; effort: string }
+  | { type: 'atomcode_config'; requestId: string; model?: string; effort?: string }
   | { type: 'codex_app_interrupt'; requestId: string; generation: string; turnEpoch: number }
   | { type: 'worker_ipc_probe' }
   | { type: 'observe_terminal_tail'; requestId: string; sessionId: string; lines: number }
@@ -2629,7 +2633,7 @@ type DaemonToWorkerBase =
   | { type: 'suspend' }
   /** The CLI's UserPromptSubmit hook ran; the fingerprint and prefix of the
    *  prompt it submitted, as the hook reported them. */
-  | { type: 'prompt_submitted'; fingerprint?: string; prefix?: string }
+  | { type: 'prompt_submitted'; fingerprint?: string; prefix?: string; nativeWake?: { requestId: string; taskIds: string[]; turnId?: string; dispatchAttempt?: number } }
   /** Kill the CLI and respawn it with --resume. `updateWorkingDir`（可选）
    *  用于角色切换的 cwd-move respawn：respawn 前把 worker 侧 lastInitConfig
    *  收敛到新目录，让 CLI 在新 cwd 冷启动（新 CLAUDE.md/记忆索引开场注入）
@@ -2708,7 +2712,10 @@ type DaemonToWorkerBase =
   | { type: 'term_action'; key: TermActionKey }
   /** Exact turn-level interruption. The worker verifies `turnId` against its
    * own active turn before injecting Ctrl+C and acknowledges the result. */
-  | { type: 'interrupt_turn'; requestId: string; turnId: string }
+  | { type: 'interrupt_turn'; requestId: string; turnId: string; modelRemoval?: {
+      model: string; launchGeneration: string;
+      observation: import('./core/model-removal-interrupt.js').ModelRemovalObservation;
+    } }
   /** Remote Runner `/stop`: interrupt whatever turn the worker is running and
    * report what the provider proved before `deadline` (epoch ms). `issuedAt`
    * is the stop message's create_time; a turn submitted clearly after it is
@@ -2954,6 +2961,8 @@ export type WorkerToDaemonBase =
   | { type: 'cancel_deployment_continuation'; requestId: string }
   | { type: 'protected_mcp_secret_channel_request'; requestId: string; capabilityId: string }
   | ({ type: 'codex_app_effort_result'; requestId: string } & CodexAppEffortResult)
+  | ({ type: 'atomcode_effort_result'; requestId: string } & CodexAppEffortResult)
+  | ({ type: 'atomcode_config_result'; requestId: string } & CodexAppEffortResult)
   | { type: 'codex_app_interrupt_target'; target?: { generation: string; turnEpoch: number; replyTurnId: string; dispatchAttempt?: number } }
   | { type: 'codex_app_interrupt_result'; requestId: string; status: 'delivered' | 'stale_turn' | 'delivery_failed' }
   | ({ type: 'codex_cli_effort_result'; requestId: string } & CodexAppEffortResult)
@@ -3031,6 +3040,8 @@ export type WorkerToDaemonBase =
    * with, the text this worker wrote for this turn. Read before the model
    * starts on it; no stand-in for `native_input_consumed`. */
   | { type: 'prompt_submitted_input'; turnId: string; dispatchAttempt?: number }
+  /** The current worker evaluated native task ownership and completed submit handling. */
+  | { type: 'prompt_submitted_processed'; requestId: string; disposition: 'retained' | 'revoked' | 'ordinary' | 'stale' }
   /** The worker is about to type this turn into the CLI behind the running
    * turn (type-ahead). Its UserPromptSubmit hook fires while the running turn
    * is still the managed origin, so the daemon accepts this turn's prompt

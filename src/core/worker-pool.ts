@@ -1,3 +1,5 @@
+import { preflightRequesterAuth } from './requester-auth-preflight.js';
+import { rememberCredentialRevision } from './credential-recovery.js';
 import { linkRecoveryOutcomeContinuation, observeRecoveryStarted } from './recovery-outcome.js';
 import { finalBridgeSendMarkerCoversOwnThread, type BridgeSendMarker } from '../services/bridge-fallback-gate.js';
 import { canonicalPathNearest } from './cli-identity.js';
@@ -61,6 +63,9 @@ import { isBoundedObserveTail } from '../services/observe-terminal-tail-ipc.js';
 import { parseObserveTailLines } from '../services/observe-terminal-tail.js';
 import { turnFailureDiagnostics } from '../services/turn-failure-diagnostics.js';
 import { preStartDiagnosticDetail } from '../services/pre-start-diagnostic.js';
+import { existingImDeliveryOutput, recoverEmptyImReply, type ImRecoveryOutcome } from '../services/im-delivery-recovery.js';
+import { readImDeliveryRecoveryOrigin } from '../services/im-delivery-recovery-evidence.js';
+import { enqueueTurnTerminal } from '../services/turn-completion-events.js';
 import { canTalk, evaluateTalk } from '../im/lark/event-dispatcher.js';
 import { cancelDeploymentContinuation, deploymentContinuationClaimCurrent } from '../services/deployment-continuation.js';
 import { deploymentContinuationAuthority } from './deployment-continuation-authority.js';
@@ -179,7 +184,7 @@ import type { WorkerOwnerDiagnostic } from './worker-owner-diagnostic.js';
 import { RETIRED_RUNTIME_SUCCESSOR_COOLDOWN_MS, WORKER_EXIT_RUNTIME_RETIRED } from './retired-runtime-exit.js';
 import { hasUnsentInputs, unsentInputJournalFile } from '../services/unsent-input-journal.js';
 import { checkWorkerAdmission, tierWorkerAdmission, type WorkerAdmissionDecision } from './worker-budget.js';
-import { coalesceMarginalAdmissionRetry } from './admission-reclaim.js';
+import { MarginalAdmissionRescue } from './admission-reclaim.js';
 import { reclaimIdleWorkersForAdmissionAfterTurnDrain, unsettledReplyHoldUntil } from './idle-worker-sweeper.js';
 import { createWorkerStderrRing, WORKER_ERROR_MARKER, type WorkerStderrRing } from './worker-stderr-ring.js';
 import * as sessionStore from '../services/session-store.js';
@@ -217,7 +222,7 @@ import { buildClosedSessionCard } from './closed-session-card.js';
 import { cardMessageTitle, staleWorkingCardIds, streamingCardTitleClaimsWork } from './restored-card-status.js';
 import { codexServiceTierBadge, isCodexServiceTierCliId, type CodexServiceTier } from '../services/codex-service-tier.js';
 import { isFableModelId, normalizeClaudeModelId, ABSORBED_REPLY_MAX_CHARS } from '../services/claude-transcript.js';
-import { cliModelMayKeepReasoningEffort, cliModelSupportsReasoningEffort, isBackendVariantCliId, isConfigurableReasoningCliId, reasoningEffortsForCliModel } from '../services/codex-reasoning-effort.js';
+import { ATOMCODE_REASONING_EFFORTS, cliModelMayKeepReasoningEffort, cliModelSupportsReasoningEffort, isBackendVariantCliId, isCodexReasoningEffort, isConfigurableReasoningCliId, reasoningEffortsForCliModel } from '../services/codex-reasoning-effort.js';
 import { RPC_CAPABLE_CLIS } from '../codex-rpc-lifecycle.js';
 import { resolveCodexRpcInput } from '../services/codex-rpc-input-policy.js';
 import { loadFrozenCards, saveFrozenCards } from '../services/frozen-card-store.js';
@@ -432,7 +437,8 @@ import { readBridgeTurnJournal } from '../services/bridge-turn-journal.js';
 import { isHumanInboundTurnId, setFinalOutputOriginRecorder } from './reply-target.js';
 import { durableImRepliesEnabled } from '../bot-registry.js';
 import { outputSnapshot } from '../services/universal-output-handoff.js';
-import { outputDeliveryJournal, type OutputDeliveryRecord, type OutputReceipt, type OutputSink } from '../services/output-delivery-journal.js';
+import { nativeFinalPublicationContent, outputDeliveryJournal, type OutputDeliveryRecord, type OutputReceipt, type OutputSink } from '../services/output-delivery-journal.js';
+import { recordSubstituteRouteReply } from '../services/substitute-route-audit.js';
 import { OutputDeliveryCoordinator, OutputDeliveryTerminalError, type OutputDeliveryControl } from '../services/output-delivery-coordinator.js';
 import { TurnSendLedger, FinalPublicationUnknownError } from '../services/turn-send-ledger.js';
 import { createTurnResultRuntime, setTurnResultRuntime } from './turn-result-runtime.js';
@@ -1686,7 +1692,7 @@ export interface WorkerPoolCallbacks {
   onTurnTerminal?: (
     ds: DaemonSession,
     terminal: Extract<WorkerToDaemon, { type: 'turn_terminal' }>,
-    context: { workerGeneration: number },
+    context: { workerGeneration: number; deliveryStatus?: 'failed' | 'pending' },
   ) => void | Promise<void>;
   /** The live worker generation proved that this exact input entered the
    * native conversation. Fenced to the current generation before delivery;
@@ -1872,7 +1878,9 @@ export function initWorkerPool(cb: WorkerPoolCallbacks): void {
     if (ordinaryIm) {
       outputDeliveryJournal(config.session.dataDir, ds.larkAppId).rememberSink(ds.session.sessionId, turnId,
         { kind: 'im', context, chatId: ds.chatId, chatType: ds.chatType, privateReply: privateReplyEnabled(ds.session),
-          ...(answerRequired ? { answerRequired: true } : {}) });
+          ...(answerRequired ? { answerRequired: true } : {}),
+          ...(answerRequired && getBot(ds.larkAppId).config.imEmptyReplyRecovery === true
+            && sessionCliId(ds, getBot(ds.larkAppId).config) === 'codex' ? { recoverEmptyReply: true } : {}) });
     }
     new TurnSendLedger(config.session.dataDir).enableHandoffFence({ larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId }, answerRequired);
     if (global && turnId.startsWith('om_')) finalOutputHandoffHost(ds.larkAppId).store.rememberOrigin(ds.session.sessionId, turnId, context.target, context.requesterOpenId, Date.now(), { chatId: ds.chatId, chatType: ds.chatType });
@@ -2073,6 +2081,11 @@ function finalOutputHandoffHost(appId: string): FinalOutputHandoffHost {
 async function pumpFinalOutputHandoffs(): Promise<void> {
   if (!callbacks) return;
   for (const appId of new Set([...listActiveSessions().map(ds => ds.larkAppId), ...(callbacks.larkAppId ? [callbacks.larkAppId] : []), ...[...finalOutputHandoffHosts.values()].map(host => host.store.appId)])) {
+    try {
+      if (getBot(appId).config.imEmptyReplyRecovery === true) {
+        await reconcileImDeliveryTerminals(outputDeliveryJournal(config.session.dataDir, appId));
+      }
+    } catch (error) { logger.warn('[im-delivery] Pending terminal lookup deferred: ' + String(error)); }
     if (!FinalOutputHandoffStore.exists(config.session.dataDir, appId)) continue;
     try { await finalOutputHandoffHost(appId).pump(); }
     catch (error) { logger.warn(`[final-handoff] recovery deferred: ${String(error)}`); }
@@ -2113,10 +2126,12 @@ async function recoverColdImReplies(ds: DaemonSession): Promise<void> {
     if (!execution || !sameExecution(execution.ref, ref)) return undefined;
     return { origin, execution };
   };
-  const showFailure = (turnId: string, sink: Extract<OutputSink, { kind: 'im' }>, reason: unknown, terminal = false) => {
-    if (owns() && raiseDaemonAttention(ds, 'blocked', FINAL_HANDOFF_DELIVERY_REASON, turnId)) {
+  const showFailure = (output: OutputDeliveryRecord['output'], sink: Extract<OutputSink, { kind: 'im' }>, reason: unknown, terminal = false) => {
+    const {turnId} = output;
+    const mayNotify = sink.recoverEmptyReply ? imOutputStatusAuthority(ds, output, owns) : owns;
+    if (mayNotify() && raiseDaemonAttention(ds, 'blocked', FINAL_HANDOFF_DELIVERY_REASON, turnId)) {
       publishAttentionPatch(ds);
-      publishScopedImDeliveryStatus(ds, turnId, sink, owns, terminal);
+      publishScopedImDeliveryStatus(ds, turnId, sink, mayNotify, terminal);
       logger.warn(`[${tag(ds)}] Cold IM reply remains in the delivery journal: ${String(reason)}`);
     }
   };
@@ -2132,7 +2147,7 @@ async function recoverColdImReplies(ds: DaemonSession): Promise<void> {
     }
     const proof = proveExecution(snapshot);
     if (!proof) {
-      showFailure(output.turnId, sink, 'execution_scope_unproven', true);
+      showFailure(output, sink, 'execution_scope_unproven', true);
       continue;
     }
     journal.accept({ ...snapshot, origin: proof.origin }, sink);
@@ -2145,6 +2160,9 @@ async function recoverColdImReplies(ds: DaemonSession): Promise<void> {
     await coordinator.deliver(record, {
       owns,
       process: async (stored, control) => {
+        if (control.record.sink.kind === 'im' && control.record.sink.recoverEmptyReply) {
+          control = guardRecoveredImOutput(ds, control);
+        }
         const proof = proveExecution(stored);
         if (!proof) throw new OutputDeliveryTerminalError('execution_scope_unproven');
         assertFrozenImDeliveryAllowed(ds, sink);
@@ -2164,6 +2182,9 @@ async function recoverColdImReplies(ds: DaemonSession): Promise<void> {
         } catch (error) { throw classifyFinalPublicationError(error); }
       },
       settled: settled => {
+        if (settled.sink.kind === 'im' && settled.sink.recoverEmptyReply) {
+          void reconcileImDeliveryTerminals(journal, settled.output.sessionId, settled.output.turnId, ds);
+        }
         const copy = fileCopy.get(settled.id);
         if (copy) {
           try { producer.remove(copy); }
@@ -2173,6 +2194,7 @@ async function recoverColdImReplies(ds: DaemonSession): Promise<void> {
           if (settled.receipt?.status === 'delivered' && settled.receipt.messageId
             && !settled.output.turnFailed && !settled.output.emptyCompletedNotice) {
             const { turnId, dispatchAttempt, content } = settled.output;
+            recordSubstituteRouteReply(config.session.dataDir, ds.larkAppId, ds.chatId, ds.session.sessionId, turnId, settled.receipt.messageId);
             noteFinalOutputReceipt(ds, turnId, { text: content }, { exactAttempt: { dispatchAttempt } });
             // A worker-less session in the same daemon can still own this exact
             // in-memory hold. After a daemon restart the CoT and hold are gone;
@@ -2193,12 +2215,118 @@ async function recoverColdImReplies(ds: DaemonSession): Promise<void> {
         }
       },
       error: (error, terminal) => {
+        if (terminal && sink.recoverEmptyReply) void reconcileImDeliveryTerminals(journal, session.sessionId, output.turnId, ds);
         if (!(error instanceof OutputDeliveryTerminalError && error.message === 'output_execution_cancelled')) {
-          showFailure(output.turnId, sink, error, terminal);
+          showFailure(output, sink, error, terminal);
         }
       },
     });
   }
+}
+
+const settlingImDeliveryTerminals = new Set<string>();
+
+/** Reconcile receipts for recovery-enabled IM turns only. Technical terminal
+ * callbacks are never replayed here. A producer without a definitive outcome
+ * continues to own the output, including across worker/daemon restarts. */
+async function reconcileImDeliveryTerminals(journal: ReturnType<typeof outputDeliveryJournal>, sessionId?: string, turnId?: string, active?: DaemonSession): Promise<void> {
+  try {
+    for (const item of journal.pendingImDeliveryTerminals(sessionId, turnId)) {
+      const key = { larkAppId: journal.appId, sessionId: item.sessionId, turnId: item.turnId, dispatchAttempt: item.dispatchAttempt };
+      const ledger = new TurnSendLedger(config.session.dataDir);
+      const readStatus = () => {
+        const final = ledger.readFinalForAttempt(key);
+        const outputs = journal.forTurn(item.sessionId, item.turnId).filter(record =>
+          record.output.dispatchAttempt === item.dispatchAttempt && record.sink.kind === 'im'
+          && record.sink.chatId === item.chatId && record.sink.context.sourceMessageId === item.turnId
+          && record.sink.context.requesterOpenId === item.senderOpenId);
+        const delivered = !!final?.messageId || outputs.some(record => record.state === 'settled'
+          && record.receipt?.status === 'delivered' && !!record.receipt.messageId
+          && !record.output.turnFailed && !record.output.emptyCompletedNotice);
+        // A transient provider/permission problem remains pending. Only terminal
+        // records for this exact attempt can prove its transport will not retry.
+        const failed = (item.historicalUnanswered && !outputs.length) || outputs.length > 0 && outputs.every(record => record.state === 'rejected'
+          || (record.state === 'settled' && (record.receipt?.status === 'suppressed'
+            || record.output.turnFailed || record.output.emptyCompletedNotice)));
+        return delivered ? 'completed' as const : failed ? 'failed' as const : undefined;
+      };
+      // This first read only admits likely work to the queue. The store can
+      // remain busy while the original provider's positive ACK arrives.
+      const initial = item.decidedStatus ?? readStatus();
+      if (!initial) continue;
+      const projection = JSON.stringify([journal.filename, item.sessionId, item.turnId, item.dispatchAttempt]);
+      if (settlingImDeliveryTerminals.has(projection)) continue;
+      settlingImDeliveryTerminals.add(projection);
+      try {
+        let error: unknown;
+        let committed: 'completed' | 'failed' | undefined;
+        await enqueueTurnTerminal({ dataDir: config.session.dataDir, botAppId: journal.appId, sessionId: item.sessionId,
+          terminal: { turnId: item.turnId, dispatchAttempt: item.dispatchAttempt, status: initial,
+            completedAtMs: item.completedAtMs, durationMs: item.durationMs },
+          resolveStatusAtWrite: () => {
+            error = undefined;
+            committed = journal.decideImDeliveryTerminal(item, () => ledger.tryWithReceiptLock(key, readStatus));
+            return committed;
+          },
+          onError: cause => { error = cause; } });
+        if (error) throw error;
+        // Feedback, CoT and dashboard share the durable write-time decision.
+        if (committed && journal.finishImDeliveryTerminal(item, committed)) {
+          const status = committed;
+          const ds = active?.session.sessionId === item.sessionId ? active : findActiveBySessionId(item.sessionId);
+          if (ds?.larkAppId === journal.appId) {
+            const settled = settleRequiredReplyCotMessage(ds, item.turnId, item.dispatchAttempt, status);
+            if (!settled && item.historicalWithoutBackground && hasCotMessageForTurn(ds, item)) {
+              finalizeCotMessage(ds, item.turnId, status, item.dispatchAttempt);
+            }
+          }
+          publishTurnFinished({ larkAppId: journal.appId, chatId: item.chatId, session: { sessionId: item.sessionId } },
+            { turnId: item.turnId, dispatchAttempt: item.dispatchAttempt, senderOpenId: item.senderOpenId, status });
+        }
+      } catch (error) { logger.warn('[im-delivery] Feedback terminal waiting: ' + String(error)); }
+      finally { settlingImDeliveryTerminals.delete(projection); }
+    }
+  } catch (error) {
+    logger.warn('[im-delivery] Reply terminal reconciliation deferred: ' + String(error));
+  }
+}
+
+function recoveryOutputId(turnId: string): string { return 'im-recovery:' + turnId; }
+
+function recoveryTurnIsCurrent(ds: DaemonSession, turnId: string, attempt?: number): boolean {
+  const high = ds.turnDispatchAttemptHighWater;
+  return !isSessionTransferring(ds) && getBot(ds.larkAppId).config.imEmptyReplyRecovery === true
+    && (ds.lastCliInputTurnId ?? ds.session.lastCliInputTurnId) === turnId
+    && (!ds.currentTurnId || ds.currentTurnId === turnId)
+    && (latestUnsettledAcceptedInput(ds)?.turnId ?? turnId) === turnId
+    && (!high || high.turnId !== turnId || high.dispatchAttempt === (attempt ?? 1))
+    && !ds.pendingFollowUpTurnIds?.some(id => id !== turnId);
+}
+
+function imOutputStatusAuthority(ds: DaemonSession, output: OutputDeliveryRecord['output'], owns: () => boolean): () => boolean {
+  return output.lastUuid === recoveryOutputId(output.turnId)
+    ? () => owns() && recoveryTurnIsCurrent(ds, output.turnId, output.dispatchAttempt)
+    : owns;
+}
+
+/** Also fences late/cold retries of a recovery draft when a human has taken over. */
+function guardRecoveredImOutput(ds: DaemonSession, control: OutputDeliveryControl): OutputDeliveryControl {
+  const {output, sink} = control.record;
+  if (output.lastUuid !== recoveryOutputId(output.turnId)) return control;
+  const check = () => {
+    if (sink.kind !== 'im' || !sink.recoverEmptyReply || !recoveryTurnIsCurrent(ds, output.turnId, output.dispatchAttempt)) {
+      throw new OutputDeliveryTerminalError('im_reply_recovery_superseded');
+    }
+    assertFrozenImDeliveryAllowed(ds, sink);
+  };
+  check();
+  return { ...control, owns: () => {
+    try { check(); return control.owns(); } catch { return false; }
+  },
+    effect: (key, dispatch) => control.effect(key, hooks => {
+      check();
+      return dispatch({ ...hooks, beforeProviderEffect: () => { check(); hooks.beforeProviderEffect(); } });
+    }) };
 }
 
 function assertFrozenImDeliveryAllowed(ds: DaemonSession, sink: Extract<OutputSink, { kind: 'im' }>): void {
@@ -15063,6 +15191,7 @@ function settleRequiredReplyCotMessage(
   ds: DaemonSession,
   turnId: string,
   dispatchAttempt?: number,
+  status: 'completed' | 'failed' = 'completed',
 ): boolean {
   const key = requiredReplyCotHoldKey(turnId, dispatchAttempt);
   const pendingReceipts = ds.pendingRequiredReplyMissingReceipts;
@@ -15071,7 +15200,7 @@ function settleRequiredReplyCotMessage(
   const held = ds.requiredReplyCotHolds?.get(key);
   if (!held) return false;
   held.replyPending = false;
-  held.finishStatus = 'completed';
+  held.finishStatus = status;
   if (!held.backgroundPending) {
     ds.requiredReplyCotHolds!.delete(key);
     finalizeCotMessage(ds, held.turnId, held.finishStatus, held.dispatchAttempt);
@@ -18445,8 +18574,9 @@ export function interruptCodexAppTurn(
 /** Native settings use their own receipt, without rotating business-turn state. */
 const pendingCodexCliEffort = new WeakSet<DaemonSession>();
 const pendingCodexAppEffort = new WeakSet<DaemonSession>();
+const pendingAtomcodeControl = new WeakSet<DaemonSession>();
 export function isSessionEffortChangeInFlight(ds: DaemonSession): boolean {
-  return pendingCodexCliEffort.has(ds) || pendingCodexAppEffort.has(ds);
+  return pendingCodexCliEffort.has(ds) || pendingCodexAppEffort.has(ds) || pendingAtomcodeControl.has(ds);
 }
 
 /** A native menu receipt saves a future-turn preference, never activeRuntime. */
@@ -18600,6 +18730,195 @@ export function updateCodexAppEffort(
   });
 }
 
+/** Hot-switch AtomCode's reasoning effort in-session without restarting the CLI.
+ *  Idle warm connections apply immediately via ACP `session/set_config_option`;
+ *  busy or cold-idle sessions store the desired level for the next turn/resume. */
+export function updateAtomcodeEffort(
+  ds: DaemonSession,
+  effort: string,
+  timeoutMs = 20_000,
+  canApply: () => boolean = () => true,
+  actor?: PinEffortActor,
+): Promise<import('../types.js').CodexAppEffortResult> {
+  const worker = ds.worker;
+  if ((ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId) !== 'atomcode'
+    || !worker || worker.killed || !ds.workerReady || !ds.cliReady
+    || ds.session.status !== 'active' || isSessionTransferring(ds)
+    || ds.adoptedFrom || ds.session.adoptedFrom || ds.initConfig?.adoptMode
+    || isSessionRestartInFlight(ds) || isSessionEffortChangeInFlight(ds) || !effortAuthorityAllowed(canApply)) {
+    return Promise.resolve({ status: 'unavailable' });
+  }
+  const normalized = effort.trim().toLowerCase();
+  if (!ATOMCODE_REASONING_EFFORTS.includes(normalized as import('../services/codex-reasoning-effort.js').CodexReasoningEffort)) {
+    return Promise.resolve({ status: 'invalid', choices: [...ATOMCODE_REASONING_EFFORTS] });
+  }
+  const stamp = effortSelectionStamp(ds);
+  const initialModel = currentEffortModel(ds);
+  const initialPinJson = JSON.stringify(ds.session.modelPin ?? null);
+  const initialEffort = ds.session.reasoningEffort;
+  const initialTopicEffortJson = JSON.stringify(ds.session.topicReasoningEffort ?? null);
+  const generation = ds.workerGeneration;
+  const sessionGeneration = ds.session.workerGeneration;
+  const nativeId = ds.session.cliSessionId;
+  pendingAtomcodeControl.add(ds);
+  const requestId = randomUUID();
+  return new Promise(resolve => {
+    let settled = false;
+    const sameSelection = () => effortSelectionStamp(ds) === stamp
+      // First-turn active_runtime arriving mid-/effort populates activeModel without mutating any user preference.
+      || (!initialModel
+        && JSON.stringify(ds.session.modelPin ?? null) === initialPinJson
+        && ds.session.reasoningEffort === initialEffort
+        && JSON.stringify(ds.session.topicReasoningEffort ?? null) === initialTopicEffortJson);
+    const current = () => ds.worker === worker && ds.workerGeneration === generation
+      && ds.session.workerGeneration === sessionGeneration
+      // Before Turn 1 completes session/new, cliSessionId starts undefined and binds once on the same worker generation.
+      && (nativeId === undefined || ds.session.cliSessionId === nativeId)
+      && ds.session.status === 'active'
+      && !isSessionRestartInFlight(ds) && effortAuthorityAllowed(canApply) && sameSelection();
+    const finish = (result: import('../types.js').CodexAppEffortResult): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      worker.off('message', onMessage);
+      worker.off('exit', onExit);
+      pendingAtomcodeControl.delete(ds);
+      resolve(result);
+    };
+    const onMessage = (msg: WorkerToDaemon): void => {
+      if (msg.type !== 'atomcode_effort_result' || msg.requestId !== requestId) return;
+      if (!current()) return finish({ status: 'error' });
+      if (msg.status === 'applied' || msg.status === 'future_only') {
+        const selected = normalized as NonNullable<Session['reasoningEffort']>;
+        try { persistEffortSelection(ds, selected, currentEffortModel(ds), actor); }
+        catch { return finish({ status: 'error' }); }
+        if (ds.initConfig) ds.initConfig.reasoningEffort = selected;
+        scheduleActiveRuntimePatch(ds);
+      }
+      finish(msg);
+    };
+    const onExit = (): void => finish({ status: 'error' });
+    const timer = setTimeout(() => finish({ status: 'error' }), timeoutMs);
+    timer.unref?.();
+    worker.on('message', onMessage);
+    worker.once('exit', onExit);
+    try {
+      if (!afterWorkerIpcBootstrap(worker, () => {
+        if (settled) return;
+        if (!current()) return finish({ status: 'unavailable' });
+        worker.send({ type: 'atomcode_effort', requestId, effort: normalized } satisfies DaemonToWorker);
+      })) {
+        finish({ status: 'unavailable' });
+      }
+    } catch {
+      finish({ status: 'error' });
+    }
+  });
+}
+
+/** Hot-switch AtomCode's model (and optional effort) in-session without restarting
+ *  the runner/CLI. Falls back cleanly (`unavailable`) when the session is busy,
+ *  resets to an unknown config.toml default model, clears a previously active
+ *  effort back to CLI default, or is otherwise ineligible for live switching. */
+export function updateAtomcodeRuntimeConfig(
+  ds: DaemonSession,
+  patch?: { model?: string; effort?: string },
+  timeoutMs = 20_000,
+): Promise<import('../types.js').CodexAppEffortResult> {
+  const worker = ds.worker;
+  if ((ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId) !== 'atomcode'
+    || !worker || worker.killed || !ds.workerReady || !ds.cliReady
+    || ds.session.status !== 'active' || isSessionTransferring(ds)
+    || ds.adoptedFrom || ds.session.adoptedFrom || ds.initConfig?.adoptMode
+    || isSessionRestartInFlight(ds) || isSessionEffortChangeInFlight(ds)) {
+    return Promise.resolve({ status: 'unavailable' });
+  }
+  let targetModel = patch?.model?.trim() || undefined;
+  let targetEffort = patch?.effort?.trim().toLowerCase() || undefined;
+  if (!patch) {
+    try {
+      const botCfg = getBot(ds.larkAppId).config;
+      targetModel = resolveSessionLaunchModel(ds, botCfg)?.trim() || undefined;
+      targetEffort = resolveSessionLaunchEffort(ds, botCfg, targetModel, ds.session.reasoningEffort);
+    } catch {
+      return Promise.resolve({ status: 'unavailable' });
+    }
+    // `/modelpin` / `--follow-bot` cannot hot-switch without an explicit target model
+    // (restoring config.toml's default_model requires restart) or when clearing a
+    // previously BotMux-configured effort override back to CLI default.
+    if (!targetModel) {
+      return Promise.resolve({ status: 'unavailable' });
+    }
+    if (!targetEffort && ds.initConfig?.reasoningEffort) {
+      return Promise.resolve({ status: 'unavailable' });
+    }
+  }
+  if (!targetModel && !targetEffort) {
+    return Promise.resolve({ status: 'unavailable' });
+  }
+  if (targetEffort && !ATOMCODE_REASONING_EFFORTS.includes(targetEffort as import('../services/codex-reasoning-effort.js').CodexReasoningEffort)) {
+    return Promise.resolve({ status: 'invalid', choices: [...ATOMCODE_REASONING_EFFORTS] });
+  }
+  const generation = ds.workerGeneration;
+  const sessionGeneration = ds.session.workerGeneration;
+  const nativeId = ds.session.cliSessionId;
+  pendingAtomcodeControl.add(ds);
+  const requestId = randomUUID();
+  return new Promise(resolve => {
+    let settled = false;
+    const current = () => ds.worker === worker && ds.workerGeneration === generation
+      && ds.session.workerGeneration === sessionGeneration
+      && (nativeId === undefined || ds.session.cliSessionId === nativeId)
+      && ds.session.status === 'active'
+      && !isSessionRestartInFlight(ds);
+    const finish = (result: import('../types.js').CodexAppEffortResult): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      worker.off('message', onMessage);
+      worker.off('exit', onExit);
+      pendingAtomcodeControl.delete(ds);
+      resolve(result);
+    };
+    const onMessage = (msg: WorkerToDaemon): void => {
+      if (msg.type !== 'atomcode_config_result' || msg.requestId !== requestId) return;
+      if (!current()) return finish({ status: 'error' });
+      if (msg.status === 'applied' || msg.status === 'future_only') {
+        if (ds.initConfig) {
+          if (targetModel) ds.initConfig.model = targetModel;
+          if (targetEffort && isCodexReasoningEffort(targetEffort)) {
+            ds.initConfig.reasoningEffort = targetEffort;
+          }
+        }
+        scheduleActiveRuntimePatch(ds);
+      }
+      finish(msg);
+    };
+    const onExit = (): void => finish({ status: 'error' });
+    const timer = setTimeout(() => finish({ status: 'error' }), timeoutMs);
+    timer.unref?.();
+    worker.on('message', onMessage);
+    worker.once('exit', onExit);
+    try {
+      if (!afterWorkerIpcBootstrap(worker, () => {
+        if (settled) return;
+        if (!current()) return finish({ status: 'unavailable' });
+        worker.send({
+          type: 'atomcode_config',
+          requestId,
+          ...(targetModel ? { model: targetModel } : {}),
+          ...(targetEffort ? { effort: targetEffort } : {}),
+        } satisfies DaemonToWorker);
+      })) {
+        finish({ status: 'unavailable' });
+      }
+    } catch {
+      finish({ status: 'error' });
+    }
+  });
+}
+
+
 const observeTailInFlight = new WeakSet<ChildProcess>();
 
 /** A transient read of the exact current child; never pass through the session
@@ -18659,6 +18978,7 @@ export function interruptExactWorkerTurn(
   ds: DaemonSession,
   turnId: string,
   timeoutMs = 10_000,
+  modelRemoval?: Extract<DaemonToWorker, { type: 'interrupt_turn' }>['modelRemoval'],
 ): Promise<ExactTurnInterruptResult> {
   const worker = ds.worker;
   if (!worker || worker.killed) return Promise.resolve({ ok: false, reason: 'no_worker' });
@@ -18713,6 +19033,7 @@ export function interruptExactWorkerTurn(
     worker.on('message', onMessage);
     worker.once('exit', onExit);
     const queued = afterWorkerIpcBootstrap(worker, () => worker.send({ type: 'interrupt_turn', requestId, turnId,
+      ...(modelRemoval ? { modelRemoval } : {}),
       ...(controller && execution ? { sessionCommand: { version: 2 as const, runtime: currentRuntime, execution: execution.ref, operationId } } : {}) } satisfies DaemonToWorker));
     if (!queued) finish({ ok: false, reason: 'no_worker' });
   });
@@ -22262,6 +22583,8 @@ export type ForkWorkerOptions = {
   remoteResumeMode?: 'reattach' | 'rebuild' | 'close-control' | 'orphan-reconcile';
   /** Replace the direct provider reply when the caller owns a durable output lane. */
   onAdmissionBlocked?: (notice: WorkerAdmissionBlockedNotice) => void;
+  /** Report a final host-memory refusal for this exact input before worker startup. */
+  onHostMemoryAdmissionRejected?: (turnId: string) => void;
   /** Called once when an admitted worker exits before its ready boundary. */
   onPreReadyExit?: () => void;
   /** Called once after this exact fork reaches its process-level ready IPC. */
@@ -22303,12 +22626,7 @@ export type ForkWorkerOptions = {
   marginalReclaimScheduled?: boolean;
 };
 
-/**
- * In-flight marginal-admission retries keyed by session, so two forks racing
- * into the marginal band for the same worker-less session coalesce onto one
- * reclaim+wait+recheck (see coalesceMarginalAdmissionRetry).
- */
-const marginalAdmissionRetries = new WeakMap<DaemonSession, Promise<import('./admission-reclaim.js').MarginalAdmissionRetryOutcome>>();
+const marginalAdmissionRescue = new MarginalAdmissionRescue();
 
 /**
  * Maintain the in-memory `idleSinceAt` stamp alongside a screen-status change:
@@ -23509,29 +23827,33 @@ function forkWorkerPrepared(
         `[${tag(ds)}] Memory admission marginal (${admission.reasons.join('; ')}); `
         + `reclaiming idle workers and re-checking once`,
       );
+      const { larkAppId } = ds;
+      const { sessionId } = ds.session;
+      const isCurrent = () => ds.larkAppId === larkAppId && ds.session.sessionId === sessionId
+        && findActiveBySessionId(sessionId) === ds;
       opts.marginalReclaimScheduled = true;
       reportAdmission('deferred');
-      void coalesceMarginalAdmissionRetry(marginalAdmissionRetries, ds, {
-        reclaim: async () => {
+      void marginalAdmissionRescue.retry(larkAppId, { sessionId, isCurrent }, {
+        reclaim: ({ excludedSessionIds, hasCurrentWaiter }) => {
           const sessions = getActiveSessionsRegistry();
-          if (!sessions || findActiveBySessionId(ds.session.sessionId) !== ds) return [];
-          return reclaimIdleWorkersForAdmissionAfterTurnDrain(ds.larkAppId, sessions, {
-            excludeSessionId: ds.session.sessionId,
+          if (!sessions) return [];
+          return reclaimIdleWorkersForAdmissionAfterTurnDrain(larkAppId, sessions, {
+            excludedSessionIds,
+            shouldAbort: () => !hasCurrentWaiter(),
           });
         },
         readAdmission: () => checkWorkerAdmission(readGlobalConfig().worker),
       }).then(outcome => {
-        // The session may have been closed/superseded while we waited; the
-        // registry guard also rejects revived-generation forks.
-        if (findActiveBySessionId(ds.session.sessionId) !== ds) return;
+        // The session may have been closed, moved, or replaced while waiting.
+        if (!isCurrent()) return;
         if (outcome.result !== 'allowed') {
+          if (initTurnId) opts.onHostMemoryAdmissionRejected?.(initTurnId);
           notifyBlocked(outcome.decision, outcome.reclaimed);
           opts.onAdmission?.('rejected');
           return;
         }
-        // A concurrent marginal waiter sharing this outcome may have re-entered
-        // first (its .then runs an earlier microtask and assigns the worker
-        // synchronously). Route this input into the live worker instead of
+        // Another admitted waiter may already have spawned this session.
+        // Route this input into the live worker instead of
         // kill-reforking it; an empty wake-up is already satisfied by the
         // leading spawn. The recursive call below reports its own admission.
         if (ds.worker && !ds.worker.killed) {
@@ -23580,13 +23902,14 @@ function forkWorkerPrepared(
           `[${tag(ds)}] Marginal admission reclaim failed: `
           + `${error instanceof Error ? error.message : String(error)}`,
         );
-        if (findActiveBySessionId(ds.session.sessionId) === ds) {
+        if (isCurrent()) {
           notifyBlocked(admission, 0);
           opts.onAdmission?.('rejected');
         }
       });
       return true;
     }
+    if (initTurnId) opts.onHostMemoryAdmissionRejected?.(initTurnId);
     notifyBlocked(admission, opts.admissionReclaimedCount ?? 0);
     reportAdmission('rejected');
     return true;
@@ -24753,6 +25076,8 @@ function forkWorkerPrepared(
     if (initMsg.turnId) initMsg.sessionCommand = { version: 2, execution: runtimeController.admitInput(initMsg.turnId, initMsg.dispatchAttempt) };
   }
   ds.initConfig = initMsg;
+  rememberCredentialRevision(ds);
+  void preflightRequesterAuth(ds).catch(error => logger.debug(`Requester auth preflight unavailable: ${String(error)}`));
   // New generation ledger. NOT a plain reset: the previous generation's keys are
   // parked until its worker is observed to exit, because the double-fork guard
   // kills asynchronously and spawns the replacement synchronously.
@@ -27048,6 +27373,9 @@ function setupWorkerHandlers(
     await coordinator.deliver(record, {
       owns: authority,
       process: async (record, control) => {
+        if (control.record.sink.kind === 'im' && control.record.sink.recoverEmptyReply) {
+          control = guardRecoveredImOutput(ds, control);
+        }
         const sink = record.sink;
         if (sink.kind === 'im') assertFrozenImDeliveryAllowed(ds, sink);
         if (sink.kind === 'http') {
@@ -27090,6 +27418,9 @@ function setupWorkerHandlers(
         return receipt;
       },
       settled: async record => {
+        if (record.sink.kind === 'im' && record.sink.recoverEmptyReply) {
+          void reconcileImDeliveryTerminals(journal, record.output.sessionId, record.output.turnId, ds);
+        }
         const requiredReplyDelivered = record.sink.kind === 'im' && record.sink.answerRequired === true
           && record.receipt?.status === 'delivered' && !!record.receipt.messageId
           && !record.output.turnFailed && !record.output.emptyCompletedNotice;
@@ -27113,6 +27444,9 @@ function setupWorkerHandlers(
         const claim = { type: 'final_output_settled' as const, id: record.id, fingerprint: record.fingerprint, token: ds.initConfig?.finalOutputHandoff?.token ?? '' };
         if (authority() && requiredReplyDelivered) {
           const { turnId, content } = record.output;
+          if (record.receipt?.messageId) {
+            recordSubstituteRouteReply(config.session.dataDir, ds.larkAppId, ds.chatId, ds.session.sessionId, turnId, record.receipt.messageId);
+          }
           noteFinalOutputReceipt(ds, turnId, { text: content }, { exactAttempt: { dispatchAttempt: record.output.dispatchAttempt } });
           // A delivered reply alone is not terminal evidence. Only an exact hold
           // or the registered completed turn may settle the reaction.
@@ -27148,10 +27482,15 @@ function setupWorkerHandlers(
         }
       },
       error: (error, terminal) => {
-        if (raiseDaemonAttention(ds, 'blocked', FINAL_HANDOFF_DELIVERY_REASON, record.output.turnId)) {
+        if (terminal && record.sink.kind === 'im' && record.sink.recoverEmptyReply) {
+          void reconcileImDeliveryTerminals(journal, record.output.sessionId, record.output.turnId, ds);
+        }
+        const mayNotify = record.sink.kind === 'im' && record.sink.recoverEmptyReply
+          ? imOutputStatusAuthority(ds, record.output, authority) : authority;
+        if (mayNotify() && raiseDaemonAttention(ds, 'blocked', FINAL_HANDOFF_DELIVERY_REASON, record.output.turnId)) {
           publishAttentionPatch(ds);
           if (record.sink.kind === 'im' && record.sink.answerRequired) {
-            publishScopedImDeliveryStatus(ds, record.output.turnId, record.sink, authority, terminal);
+            publishScopedImDeliveryStatus(ds, record.output.turnId, record.sink, mayNotify, terminal);
           }
         }
         logger.warn(`[${t}] Universal output ${terminal ? 'terminally rejected' : 'remains durable'}: ${String(error)}`);
@@ -27786,6 +28125,11 @@ function setupWorkerHandlers(
         break;
       }
       case 'turn_input_committed': {
+        if (ds.worker === worker && ds.workerGeneration === workerGeneration && ds.session.workerGeneration === workerGeneration
+          && ds.activeInteractiveTurn?.turnId === msg.turnId) {
+          void preflightRequesterAuth(ds, { caller: ds.activeInteractiveTurn.caller, turnId: msg.turnId })
+            .catch(error => logger.debug(`Requester auth preflight unavailable: ${String(error)}`));
+        }
         // Bind the receipt to the exact live worker generation. A late ACK
         // from a replaced worker cannot make the replacement appear to have
         // accepted this dispatch turn.
@@ -32015,6 +32359,9 @@ function setupWorkerHandlers(
           });
           if (msg.responseKind === 'final') noteLateFinalReply(ds, msg.turnId);
         }
+        // NOTE: the substitute route "answered" audit is recorded only after the
+        // own-thread check below: an explicit_reply_observed may report a
+        // detoured/cross-chat send whose messageId does not answer this route.
         if (ds.session.principalLane && msg.messageId) {
           const binding = readPrincipalLaneTurnBinding(ds, msg.turnId);
           if (!binding
@@ -32084,6 +32431,13 @@ function setupWorkerHandlers(
               sessionId: ds.session.sessionId, chatId: ds.chatId, rootMessageId: ds.session.rootMessageId,
             }, marker);
           if (ownThread) {
+            // Only a final message whose marker covers THIS session's thread is
+            // evidence that the substitute route was answered; detoured sends
+            // (deliveryKind !== current_session_send or foreign target) must not
+            // flip the audit row to answered with a foreign message id.
+            if (ownsLifecycleMutation() && msg.messageId && msg.responseKind === 'final') {
+              recordSubstituteRouteReply(config.session.dataDir, ds.larkAppId, ds.chatId, ds.session.sessionId, msg.turnId, msg.messageId);
+            }
             const binding = turnResultBinding(ds, msg.turnId, msg.dispatchAttempt, workerGeneration);
             observeTurnResultDelivery(binding, { status: 'unavailable', reason: 'explicit_reply' }, {
               channel: 'im', platform: 'lark',
@@ -32587,8 +32941,48 @@ function setupWorkerHandlers(
           return isFinalTurnTerminalCarrier(ds.turnTerminalCarriers?.get(absorbedHost.hostTurnId))
             || absorbedSettledInHostLedger();
         };
-        const emptyRequiredReply = requiresReply && msg.status === 'completed'
+        let emptyRequiredReply = requiresReply && msg.status === 'completed'
           && (msg.outputDisposition === 'nothing_to_send' || msg.outputDisposition === 'empty_answer');
+        let recovery: ImRecoveryOutcome | undefined;
+        let verifyRecoveryWrite: (() => void) | undefined;
+        if (emptyRequiredReply && msg.outputDisposition === 'empty_answer' && !msg.absorbedIntoTurnId
+          && frozenSink?.kind === 'im' && frozenSink.recoverEmptyReply && journal
+          && !msg.backgroundTasks && !answered()
+          && !managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)) {
+          const key = { larkAppId: ds.larkAppId, sessionId: msg.sessionId, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt };
+          const isCurrent = () => ownsLifecycleMutation() && recoveryTurnIsCurrent(ds, msg.turnId, msg.dispatchAttempt)
+            && !managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt);
+          const assertCurrent = () => {
+            if (!isCurrent()) throw new Error('im_reply_recovery_superseded');
+            assertFrozenImDeliveryAllowed(ds, frozenSink);
+          };
+          verifyRecoveryWrite = assertCurrent;
+          const binding = ds.session.cliInstanceBinding ?? ds.initConfig?.cliInstanceBinding;
+          recovery = await recoverEmptyImReply({
+            dataDir: config.session.dataDir, key, sink: frozenSink, journal,
+            botOpenId: getBot(ds.larkAppId).botOpenId, codexHome: binding?.codexHome,
+            assertCurrent,
+            publishFinal: async content => {
+              assertCurrent();
+              const output: Extract<WorkerToDaemon, { type: 'final_output' }> = { type: 'final_output', sessionId: msg.sessionId,
+                turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt, content,
+                lastUuid: recoveryOutputId(msg.turnId), sessionContract: msg.sessionContract };
+              await runOutput(journal.accept(outputSnapshot(ds.larkAppId, output), frozenSink));
+            },
+          });
+          logger.info(`[${t}] IM reply recovery turn=${msg.turnId.substring(0, 16)} result=${recovery.kind}`);
+          if (recovery.kind === 'ineligible') { recovery = undefined; verifyRecoveryWrite = undefined; }
+          if (!ownsLifecycleMutation()) break;
+        }
+        // An existing journal entry owns the real final's delivery and reconciliation.
+        const deferredDelivery = !!(journal && frozenSink?.kind === 'im' && frozenSink.recoverEmptyReply
+          && (recovery?.kind === 'existing_output' || journal.ownsImDeliveryTerminal(msg.sessionId, msg.turnId, msg.dispatchAttempt)));
+        if (deferredDelivery && journal && frozenSink?.kind === 'im' && frozenSink.context.requesterOpenId) {
+          emptyRequiredReply = false;
+          journal.rememberImDeliveryTerminal({ sessionId: msg.sessionId, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt,
+            senderOpenId: frozenSink.context.requesterOpenId, chatId: frozenSink.chatId,
+            completedAtMs: msg.completedAtMs, durationMs: msg.durationMs });
+        }
         // The exact turn is over. This is the only boundary that releases the
         // accepted-input guard for it, and only for the exact attempt it names:
         // a late terminal from an older attempt must not release a newer one.
@@ -32952,6 +33346,7 @@ function setupWorkerHandlers(
         const requiredReplyPending = requiresReply && msg.status === 'completed'
           && !answered() && !emptyRequiredReply;
         const requiredReplyMissingNeeded = emptyRequiredReply && !answered()
+          && recovery?.kind !== 'superseded'
           && !managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt);
         let requiredReplyMissingPublisher: (() => void) | undefined;
         let requiredReplyMissingPublishRequested = false;
@@ -33060,7 +33455,9 @@ function setupWorkerHandlers(
         // replay can still emit. Same rule as the Codex App settlement below.
         let terminalPersisted = true;
         try {
-          await cb.onTurnTerminal?.(ds, msg, { workerGeneration });
+          const deliveryStatus = deferredDelivery ? 'pending' as const
+            : recovery && emptyRequiredReply && !answered() ? 'failed' as const : undefined;
+          await cb.onTurnTerminal?.(ds, msg, { workerGeneration, ...(deliveryStatus ? { deliveryStatus } : {}) });
         } catch (err: any) {
           terminalPersisted = false;
           // The durable receipt remains non-terminal and can be reconciled;
@@ -33068,7 +33465,10 @@ function setupWorkerHandlers(
           logger.error(`[${t}] Failed to persist turn_terminal for ${msg.turnId.substring(0, 8)}: ${err.message}`);
           if (msg.continuationFailure) throw err;
         }
-        if (terminalPersisted) publishTurnFinished(ds, msg);
+        if (terminalPersisted) {
+          if (deferredDelivery) await reconcileImDeliveryTerminals(journal!, msg.sessionId, msg.turnId, ds);
+          else publishTurnFinished(ds, recovery && emptyRequiredReply && !answered() ? { ...msg, status: 'failed' } : msg);
+        }
         // A TRAE failed final is allowed to precede its terminal. Now that the
         // exact failed-turn record is durable, add its recovery controls to the
         // same carrier instead of posting a second card.
@@ -33721,7 +34121,8 @@ function setupWorkerHandlers(
           trimOldest(posted, SILENT_RECEIPT_DEDUPE_MAX);
           const finish = beginFinalOutputDelivery(ds, msg.turnId);
           void scopedReply(
-            tr(requiresReply ? 'worker.required_reply_missing' : 'worker.silent_turn_receipt', undefined, localeForBot(ds.larkAppId)),
+            recovery?.kind === 'partial' || recovery?.kind === 'uncertain' ? recovery.text :
+              tr(requiresReply ? 'worker.required_reply_missing' : 'worker.silent_turn_receipt', undefined, localeForBot(ds.larkAppId)),
             'text',
             msg.turnId,
             { uuid: silentTurnReceiptUuid(ds.session.sessionId, msg.turnId),
@@ -33729,6 +34130,9 @@ function setupWorkerHandlers(
                 replyTarget: frozenSink.context.target,
                 beforeWrite: () => {
                   if (answered()) throw requiredReplyMissingSuppressed;
+                  if (verifyRecoveryWrite) {
+                    try { verifyRecoveryWrite(); } catch { throw requiredReplyMissingSuppressed; }
+                  }
                 },
               } : {}) },
           ).catch(err => {
@@ -34648,6 +35052,7 @@ function setupWorkerHandlers(
           // terminal state.
           if (ownsLifecycleMutation() && msg.turnReply && typeof result.value === 'string' && result.value) {
             recordTurnTerminalCarrier(ds, msg.turnId, { messageId: result.value, kind: 'non_patchable', responseKind: 'final' });
+            recordSubstituteRouteReply(config.session.dataDir, ds.larkAppId, ds.chatId, ds.session.sessionId, msg.turnId, result.value);
             noteFinalOutputReceipt(ds, msg.turnId, { text: msg.answer });
           }
           // IPC arrival is not delivery. Only the successful POST lets the
@@ -35060,7 +35465,35 @@ function setupWorkerHandlers(
     // normal historical terminal; continuation-failure terminals settle through
     // deliverContinuationFailure below. These facts never drive the successor
     // runtime's readiness or queue.
-    if (admission.kind === 'historical' && msg.type === 'turn_terminal' && !msg.continuationFailure) {
+    let deferredHistorical = false;
+    if (admission.kind === 'historical' && msg.type === 'turn_terminal' && !msg.continuationFailure
+      && ds.initConfig?.finalOutputHandoff?.version === 2 && journal) {
+      const sink = journal.sink(msg.sessionId, msg.turnId);
+      deferredHistorical = sink?.kind === 'im' && !!sink.recoverEmptyReply
+        && journal.ownsImDeliveryTerminal(msg.sessionId, msg.turnId, msg.dispatchAttempt);
+      // This can be the FIRST terminal for the original turn. Never generate
+      // or initiate a send from a retired execution. Classify only a committed
+      // direct human input at its original frozen IM destination.
+      if (!deferredHistorical && !msg.absorbedIntoTurnId && msg.status === 'completed' && msg.outputDisposition === 'empty_answer'
+        && sink?.kind === 'im' && sink.recoverEmptyReply && sink.answerRequired && sink.context.requesterIsBot === false
+        && !sink.context.crossChatOrigin && sink.context.sourceMessageId === msg.turnId && sink.context.requesterOpenId
+        && !managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)
+        && getBot(ds.larkAppId).config.imEmptyReplyRecovery === true) {
+        const dataDir = config.session.dataDir;
+        const key = { larkAppId: ds.larkAppId, sessionId: msg.sessionId, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt };
+        const origin = readImDeliveryRecoveryOrigin({ dataDir, ...key, sourceMessageId: msg.turnId, chatId: sink.chatId,
+          chatType: sink.chatType, botOpenId: getBot(ds.larkAppId).botOpenId, expectedSenderOpenId: sink.context.requesterOpenId });
+        if (origin) {
+          const owner = existingImDeliveryOutput({ dataDir, key, journal }, new TurnSendLedger(dataDir));
+          journal.rememberImDeliveryTerminal({ sessionId: msg.sessionId, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt,
+            chatId: sink.chatId, senderOpenId: sink.context.requesterOpenId, completedAtMs: msg.completedAtMs, durationMs: msg.durationMs,
+            ...(!msg.backgroundTasks ? { historicalWithoutBackground: true } : {}),
+            ...(owner?.kind !== 'delivered' && owner?.kind !== 'existing_output' ? { historicalUnanswered: true } : {}) });
+          deferredHistorical = true;
+        }
+      }
+    }
+    if (admission.kind === 'historical' && msg.type === 'turn_terminal' && !msg.continuationFailure && !deferredHistorical) {
       const ownsDisplay = () => ownsWorkerSession() && !isSessionTransferring(ds);
       const turnId = msg.turnId;
       if (ownsDisplay() && !isReplayOfHeldCotTerminal(ds, msg)) {
@@ -35265,7 +35698,11 @@ function setupWorkerHandlers(
     const deliver = async (): Promise<void> => {
       if (msg.type === 'turn_terminal' && msg.continuationFailure) enqueueContinuationFailureNotice(ds, msg.continuationFailure);
       if (deliveryAdmission.kind === 'historical') {
-        if (msg.type === 'turn_terminal') await cb.onTurnTerminal?.(ds, msg, { workerGeneration: metadata!.producer.generation });
+        if (msg.type === 'turn_terminal') {
+          await cb.onTurnTerminal?.(ds, msg, { workerGeneration: metadata!.producer.generation,
+            ...(deferredHistorical ? { deliveryStatus: 'pending' as const } : {}) });
+          if (deferredHistorical) await reconcileImDeliveryTerminals(journal!, msg.sessionId, msg.turnId, ds);
+        }
         if (msg.type === 'final_output' || msg.type === 'absorbed_reply') await sessionController.run(deliveryAdmission, () => handleLegacyWorkerMessage(msg));
       } else {
         if (msg.type === 'final_output') msg = { ...msg, sessionOutputOrigin: msg.sessionOutputOrigin ?? deliveryAdmission.context };
@@ -35864,7 +36301,7 @@ async function deliverFinalOutputWithOutputControl(
   let receipt: OutputReceipt | undefined;
   const ledger = new TurnSendLedger(config.session.dataDir);
   const publication = await ledger.execute({ larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt },
-    'final', JSON.stringify([control.record.sink, control.record.fingerprint]), async uuid => {
+    'final', nativeFinalPublicationContent(control.record), async uuid => {
       control.publicationUuid = uuid;
       receipt = await dispatch();
       if (!receipt?.messageId) throw new Error('output_publication_unconfirmed');
@@ -37538,6 +37975,9 @@ function deliverFinalOutput(
       const messageId = durableDelivery?.messageId ?? unifiedReply?.messageId ?? await (managedReceiver
         ? sendFinal(providerOutput.content)
         : replyWithImageFallback(providerOutput.content, providerOutput.msgType, sendFinal, imageFallback));
+      if (messageId && !managedReceiver && !handoff?.suppressed && !msg.turnFailed && !msg.emptyCompletedNotice) {
+        recordSubstituteRouteReply(config.session.dataDir, ds.larkAppId, ds.chatId, ds.session.sessionId, msg.turnId, messageId);
+      }
       if (!isStillOwned()) {
         // The provider already returned its stable message id. Ownership loss
         // only suppresses later local bookkeeping; it cannot make that external

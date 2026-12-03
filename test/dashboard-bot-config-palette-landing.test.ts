@@ -566,3 +566,34 @@ describe('WeCom-specific entries by deployment', () => {
     expect(nativeElements(root)).toEqual([]);
   });
 });
+
+describe('substitute routing audit panel apiOnly gate', () => {
+  afterEach(async () => {
+    await unmountRendered();
+    publishProviderRoster('lark', 1);
+    publishProviderRoster('wecom', 0);
+  });
+
+  const panelTitleNodes = (root: ReactTestInstance): string[] => root
+    .findAll(node => typeof node.type === 'string' && node.type === 'span'
+      && String(node.props.className ?? '').split(/\s+/).includes('bd-section-title'))
+    .map(node => textOf(node).trim())
+    .filter(text => text === t('substituteRoutes.title'));
+
+  it('keeps the ⌘K section tile but does not render the Lark-message panel for apiOnly bots', async () => {
+    publishProviderRoster('lark', 1);
+    const root = await renderCard(larkCard({ apiOnly: true }));
+    // The palette landing anchor (section id) stays mounted for the index contract.
+    const tile = root.findAll(node => typeof node.type === 'string'
+      && node.props.id === 'bd-section-substitute-routes');
+    expect(tile).toHaveLength(1);
+    // The panel depends on the bot's Lark credentials and is excluded for apiOnly.
+    expect(panelTitleNodes(root)).toEqual([]);
+  });
+
+  it('renders the audit panel title for a normal Lark bot', async () => {
+    publishProviderRoster('lark', 1);
+    const root = await renderCard(larkCard());
+    expect(panelTitleNodes(root).length).toBeGreaterThan(0);
+  });
+});

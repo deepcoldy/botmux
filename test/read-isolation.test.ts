@@ -1130,6 +1130,12 @@ describe('CLI protected capability wiring', () => {
   };
 
   const code = blankComments(cliSource);
+  // PR #4399 moved the reporter to core/session-scoped-signal.ts and the
+  // session-ready carrier to services/session-ready-command.ts (the compiled
+  // standalone-entry leaf). The frozen-origin reachability invariant now spans
+  // these three files, so the guard below scans the whole transport boundary.
+  const signalCode = blankComments(readFileSync(new URL('../src/core/session-scoped-signal.ts', import.meta.url), 'utf8'));
+  const readyCode = blankComments(readFileSync(new URL('../src/services/session-ready-command.ts', import.meta.url), 'utf8'));
 
   // 源码结构护栏(K2)：`botmux send` 的读隔离分类与拒绝在 cmdSend 长函数里，内核 deny 无法在单测里伪造，
   // 没有 seam。不变量：固定 sentinel 被内核拒读即判定为读隔离发送；读隔离却拿不到绑定的 capability 时
@@ -1148,41 +1154,70 @@ describe('CLI protected capability wiring', () => {
    * caller-supplied identity — EXCEPT for the turn-idle v2 report, whose origin
    * (turnId/attempt/capability) was frozen by the in-CLI plugin AT THE EVENT and is
    * transported verbatim (see cmdTurnIdle). That widening is only acceptable because
-   * the exemption is unreachable from every user-facing command:
-   * `postSessionScopedSignal` is module-local, only `cmdTurnIdle` (the versioned
-   * internal `__turn-idle-v2` subcommand, never named by a user or an adapter
-   * command line) constructs a frozen origin, and only its `/api/turn-idle` call
-   * passes one. Wire a caller-supplied origin into `send` / reply / relay (or into
-   * the session-ready, claude-compaction-start or claude-stop-failure call, or into
-   * any new transport call) and one of these assertions goes red — the mention/
-   * carrier sets are computed from the source, not from a substring's presence.
+   * the exemption is unreachable from every user-facing command: the frozen origin is
+   * constructed only inside `cmdTurnIdle` (the versioned internal `__turn-idle-v2`
+   * subcommand, never named by a user or an adapter command line), and only its
+   * `/api/turn-idle` carrier passes one.
+   *
+   * PR #4399 moved `postSessionScopedSignal` to `src/core/session-scoped-signal.ts`
+   * and the session-ready carrier to `src/services/session-ready-command.ts` (the
+   * compiled standalone-entry leaf). The reachability guard therefore scans the whole
+   * transport boundary: wire a caller-supplied origin into any carrier, or move the
+   * frozen producer/exemption elsewhere, and one of these assertions goes red — the
+   * mention/carrier sets are computed from the sources, not from a substring's presence.
    */
   // 源码结构护栏(K2)：调用方可供给的身份只能经内部 turn-idle 事件进入 reporter，其余入口必须自己解析
-  // live origin；这是跨函数的可达性约束，只能对源码做函数归属扫描（8da52fe7ab）。
-  it('keeps the frozen origin reachable only from the internal turn-idle event', () => {
-    // Every mention — the opts type, the opts read, the field assignments, the
-    // construction and the pass-through — must sit in one of these two functions.
+  // live origin；#4399 后该约束跨 cli.ts / core/session-scoped-signal.ts /
+  // services/session-ready-command.ts 三个文件，只能对源码做函数归属扫描（8da52fe7ab；#4399 迁移）。
+  it('keeps the frozen origin reachable only from the internal turn-idle event across the transport boundary', () => {
+    // Every frozenOrigin mention left in cli.ts must be inside cmdTurnIdle (the
+    // single producer and the one pass-through); inside the extracted reporter
+    // every mention is inside postSessionScopedSignal; the session-ready leaf
+    // never references the frozen origin at all.
     expect(
       [...new Set([...code.matchAll(/frozenOrigin/g)]
         .map(m => enclosingFunctionName(code, m.index!)))].sort(),
-    ).toEqual(['cmdTurnIdle', 'postSessionScopedSignal']);
+    ).toEqual(['cmdTurnIdle']);
+    expect(
+      [...new Set([...signalCode.matchAll(/frozenOrigin/g)]
+        .map(m => enclosingFunctionName(signalCode, m.index!)))].sort(),
+    ).toEqual(['postSessionScopedSignal']);
+    expect(readyCode).not.toMatch(/frozenOrigin/);
     // Without a frozen origin the reporter re-resolves the live one itself.
-    expect(code).toMatch(/liveOrigin = frozenOrigin \? undefined : resolveSessionContext\(/);
+    expect(signalCode).toMatch(/liveOrigin = frozenOrigin \? undefined : resolveSessionContext\(/);
     // Exactly one producer, inside cmdTurnIdle, behind the v2 payload check.
     const producers = [...code.matchAll(/frozenOrigin = \{/g)];
     expect(producers).toHaveLength(1);
     const versionCheckAt = code.lastIndexOf('TURN_IDLE_PROTOCOL_VERSION', producers[0].index!);
     expect(enclosingFunctionName(code, versionCheckAt)).toBe('cmdTurnIdle');
-    // …and exactly four carriers. session-ready, claude-compaction-start and
-    // claude-stop-failure pass NO opts (so they must resolve the live origin
-    // themselves); turn-idle passes the frozen one.
-    expect([...code.matchAll(/await postSessionScopedSignal\(/g)]
-      .map(m => enclosingFunctionName(code, m.index!)).sort())
-      .toEqual(['cmdClaudeCompactionStart', 'cmdClaudeStopFailure', 'cmdSessionReady', 'cmdTurnIdle']);
-    expect(code).toMatch(/await postSessionScopedSignal\('\/api\/session-ready', \{[^}]*\}\);/);
+    // …and exactly four real carriers across the boundary. The three cli.ts
+    // carriers (compaction, stop-failure, turn-idle) stay there; the session-ready
+    // carrier moved to runSessionReady in the leaf command. Only turn-idle passes
+    // the frozen opts; the other three pass NO opts and self-resolve live origin.
+    const carrierFns = [
+      ...[...code.matchAll(/await postSessionScopedSignal\(/g)]
+        .map(m => enclosingFunctionName(code, m.index!)),
+      ...[...readyCode.matchAll(/await postSessionScopedSignal\(/g)]
+        .map(m => enclosingFunctionName(readyCode, m.index!)),
+    ].sort();
+    expect(carrierFns).toEqual([
+      'cmdClaudeCompactionStart',
+      'cmdClaudeStopFailure',
+      'cmdTurnIdle',
+      'runSessionReady',
+    ]);
+    // Each route keeps its exact payload shape and opts boundary. The
+    // session-ready regex ends at the payload call's `);`, so a third frozen
+    // opts argument would make it red.
+    expect(readyCode).toMatch(/await postSessionScopedSignal\('\/api\/session-ready', \{[^}]*\}\);/);
     expect(code).toMatch(/await postSessionScopedSignal\('\/api\/claude-compaction-start-v1', \{[^}]*\}\);/);
     expect(code).toMatch(/await postSessionScopedSignal\('\/api\/claude-stop-failure', \{[^}]*\}\);/);
     expect(code).toMatch(/await postSessionScopedSignal\('\/api\/turn-idle', \{[^}]*\}, \{\s*frozenOrigin\s*\}\);/);
+    // The moved reporter keeps the dual auth routing and capability resolution
+    // that this read-isolation guard exists to protect.
+    expect(signalCode).toMatch(/readManagedOriginCapability\(/);
+    expect(signalCode).toMatch(/fetchDaemonIpc\(/);
+    expect(signalCode).toMatch(/loopbackFetch\(/);
   });
 });
 

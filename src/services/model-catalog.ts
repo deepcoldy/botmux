@@ -25,6 +25,7 @@ import { CLI_MODEL_CHOICES } from '../adapters/cli/model-choices.js';
 import { parseDebugModelCapabilitiesJson, type DebugModelCapabilities } from '../adapters/cli/model-catalog-json.js';
 import type { CliAdapter, CliId, CliModelDetectionOptions } from '../adapters/cli/types.js';
 import { detectAidenCodexModels } from './aiden-model-catalog.js';
+import { atomcodeConfigIdentity } from './atomcode-models.js';
 import { codexConfigIdentity } from './codex-service-tier-catalog.js';
 import { createHash } from 'node:crypto';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
@@ -188,7 +189,15 @@ async function detectModelCatalogWith(
       : '';
     const executable = opts?.runtimeExecutable ?? rawCliExecutable(opt.cliId);
     const isolated = opts?.isolatedProbeEnv === true;
-    const operationKey = `operation:${opt.key}\0${opts?.runtimeContext ?? ''}\0${envKey}\0${opt.key === 'aiden-x-codex' ? 'aiden' : executable ?? ''}${isolated ? '\0isolated' : ''}`;
+    const readConfigIdentity = (): string => (
+      isCodexReasoningCliId(opt.cliId)
+        ? codexConfigIdentity(probeEnv ?? process.env)
+        : opt.cliId === 'atomcode'
+          ? atomcodeConfigIdentity(probeEnv ?? process.env)
+          : ''
+    );
+    const configIdentity = readConfigIdentity();
+    const operationKey = `operation:${opt.key}\0${opts?.runtimeContext ?? ''}\0${envKey}\0${opt.key === 'aiden-x-codex' ? 'aiden' : executable ?? ''}\0${configIdentity}${isolated ? '\0isolated' : ''}`;
     const pendingOperation = inFlight.get(operationKey);
     if (pendingOperation) return pendingOperation;
 
@@ -212,8 +221,6 @@ async function detectModelCatalogWith(
               executable,
               opts?.resolveExecutable ?? resolveCommand,
             );
-        // Codex reads its catalogue under CODEX_HOME/config.toml; key on it too.
-        const configIdentity = isCodexReasoningCliId(opt.cliId) ? codexConfigIdentity(probeEnv ?? process.env) : '';
         const cacheKey = `${opt.key}\0${opts?.runtimeContext ?? ''}\0${envKey}\0${runtimeIdentity}\0${configIdentity}${isolated ? '\0isolated' : ''}`;
         const cached = cache.get(cacheKey);
         if (cached && now() - cached.at < MODEL_DETECT_TTL_MS) {
@@ -257,7 +264,11 @@ async function detectModelCatalogWith(
                 ? { modelCapabilities: capabilities }
                 : {}),
             };
-            cache.set(cacheKey, { at: now(), ...detected });
+            // Only cache when config.toml did not rotate mid-probe, preventing
+            // a newer read from being stored under an older configIdentity key.
+            if (!configIdentity || readConfigIdentity() === configIdentity) {
+              cache.set(cacheKey, { at: now(), ...detected });
+            }
             return detected;
           } catch {
             return null;
@@ -424,11 +435,17 @@ export async function buildModelChoicesResponse(
   );
   const browserCapabilities = live?.modelCapabilities?.map(entry => ({
     slug: entry.slug,
+    ...(entry.displayName ? { displayName: entry.displayName } : {}),
+    ...(entry.aliases?.length ? { aliases: entry.aliases } : {}),
+    ...(entry.nameAliasesComplete === false ? { nameAliasesComplete: false } : {}),
     serviceTiers: entry.serviceTiers,
     ...(selectedCliId === 'traex' ? {
       ...(entry.reasoningEfforts ? { reasoningEfforts: entry.reasoningEfforts } : {}),
       ...(entry.contextWindow ? { contextWindow: entry.contextWindow } : {}),
       ...(entry.contextVariants ? { contextVariants: entry.contextVariants } : {}),
+    } : selectedCliId === 'atomcode' ? {
+      ...(entry.reasoningEfforts ? { reasoningEfforts: entry.reasoningEfforts } : {}),
+      ...(entry.contextWindow ? { contextWindow: entry.contextWindow } : {}),
     } : {}),
   }));
   const backendVariantsByModel = remoteCatalog
