@@ -30770,7 +30770,7 @@ async function handleTrustedCodexAppMarker(
     send({ type: 'codex_app_interrupt_target', target: codexAppInterruptTarget });
     return true;
   }
-  if (kind === 'btw_result' && control?.socket && lastInitConfig?.cliId === 'codex-app') {
+  if (kind === 'btw_result' && control?.socket && isCodexAppCliId(lastInitConfig?.cliId)) {
     const { requestId, answer, reason, truncated } = payload;
     if (typeof requestId !== 'string') return false;
     if (typeof answer === 'string' && answer.trim() && (truncated === undefined || truncated === true)) {
@@ -31107,7 +31107,7 @@ async function handleTrustedCodexAppMarker(
     // Old surviving runners omit this signed capability, so the worker
     // does not send a control record they cannot parse.
     const sideThreadId = payload.sideQuestionThreadId;
-    if (control?.socket && lastInitConfig?.cliId === 'codex-app'
+    if (control?.socket && isCodexAppCliId(lastInitConfig?.cliId)
         && typeof sideThreadId === 'string' && sideThreadId && sideThreadId.length <= 128) {
       codexAppBtwCapability = { socket: control.socket, threadId: sideThreadId };
     }
@@ -56142,7 +56142,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       const capability = codexAppBtwCapability;
       if (!socket || socket.destroyed || !connection?.authenticated || !connection.identity
           || !codexAppControlProven || codexAppControlFatal || codexAppControlStopping
-          || cliRestartInProgress || closeRequested || lastInitConfig?.cliId !== 'codex-app'
+          || cliRestartInProgress || closeRequested || !isCodexAppCliId(lastInitConfig?.cliId)
           || lastInitConfig.adoptMode || capability?.socket !== socket
           || capability.threadId !== msg.nativeSessionId || !validCodexAppSideQuestion(msg.question)) {
         sendCodexAppBtwResult(msg, { reason: 'unavailable' });
