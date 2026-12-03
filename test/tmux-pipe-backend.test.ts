@@ -1122,6 +1122,34 @@ describe('TmuxPipeBackend input addressing', () => {
     expect(getExecFileCalls().some(call => (call[1] as string[]).includes('C-s'))).toBe(false);
   });
 
+  it('never sends the submit key after a paste failure while the pane stays alive', () => {
+    const be = new TmuxPipeBackend('0:5.0');
+    be.spawn('', [], spawnOpts());
+    mockedExecFileSync.mockClear();
+    // The paste command fails with a transient error, but every liveness probe
+    // answers a healthy pane (pane id present, pane_dead=0). A corpse/missing
+    // classification would latch `exited` and make the later key send refuse at
+    // its own guard, masking a missing caller-side guard; here the
+    // submitUnbracketedText false-return guard is the only thing that must stop
+    // the submit key from following a rejected paste.
+    mockedExecFileSync.mockImplementation(((_file: string, args: string[]) => {
+      if (Array.isArray(args) && args.includes('display-message')) {
+        return '%0:0:0:0:0:0:0';
+      }
+      if (pasteBufferArgv(args)) throw new Error('transient tmux paste failure');
+      return '';
+    }) as typeof execFileSync);
+
+    expect(be.submitUnbracketedText('message', 'C-s')).toBe(false);
+    const callsAfterSubmit = getExecFileCalls();
+    expect(callsAfterSubmit.some(call => (call[1] as string[]).includes('C-s'))).toBe(false);
+    // Positive control: with the same healthy probe the named-key transport
+    // still delivers, so the negative assertion above is not vacuous.
+    expect(be.sendSpecialKeys('C-s')).toBe(true);
+    expect(getExecFileCalls().some(call => (call[1] as string[]).slice(-1)[0] === 'C-s')).toBe(true);
+    mockedExecFileSync.mockReset();
+  });
+
   it('uses a fresh named tmux buffer for each paste', () => {
     const be = new TmuxPipeBackend('0:5.0');
     be.spawn('', [], spawnOpts());
