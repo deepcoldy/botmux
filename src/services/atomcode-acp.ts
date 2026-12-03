@@ -2,6 +2,14 @@ import { spawnOwnedModelProcess } from './constrained-invocation/native-process.
 import { applySessionOwnerEnv } from '../utils/child-env.js';
 import { isNativeReasoningEffort } from './native-reasoning-observation.js';
 import type { CodexReasoningEffort } from './codex-reasoning-effort.js';
+import { ensureAtomcodeGatewayForAcpSession } from '../core/plugins/mcp/gateway-installer.js';
+
+// Lightweight descriptor so `atomcode-runner` avoids pulling in `adapters/cli/registry.ts`
+// and all 25+ CLI adapters at startup (~218ms cold-start savings).
+const ATOMCODE_ACP_GATEWAY_ADAPTER = {
+  id: 'atomcode' as const,
+  mcpGateway: { configPath: '', format: 'atomcode-json' as const },
+};
 
 type Json = Record<string, any>;
 
@@ -80,6 +88,8 @@ export interface AtomcodeAcpSessionOptions {
   onRuntime?: (runtime: AtomcodeAcpRuntime) => void;
   /** Server-acknowledged reasoning effort (`null` when ACP reports `off` or an unrecognised value). */
   onReasoningEffort?: (effort: CodexReasoningEffort | null) => void;
+  /** Non-fatal setup diagnostics (for example MCP Gateway config warnings). */
+  onWarning?: (warning: string) => void;
 }
 
 export interface AtomcodeAcpResult {
@@ -167,6 +177,7 @@ interface OpenConnectionOptions {
   permission: 'full' | 'smart';
   onSession?: (sessionId: string) => void;
   onRuntimeState?: (runtime: AtomcodeAcpRuntime, effort: CodexReasoningEffort | null | undefined, force?: boolean) => void;
+  onWarning?: (warning: string) => void;
   onDisconnected?: () => void;
 }
 
@@ -365,6 +376,13 @@ class AtomcodeAcpConnection {
     signal: AbortSignal,
   ): Promise<AtomcodeAcpConnection> {
     signal.throwIfAborted();
+    const gatewayReport = ensureAtomcodeGatewayForAcpSession(
+      ATOMCODE_ACP_GATEWAY_ADAPTER,
+      opts.env,
+    );
+    if (gatewayReport?.warning) {
+      try { opts.onWarning?.(gatewayReport.warning); } catch { /* non-fatal diagnostic */ }
+    }
     const conn = new AtomcodeAcpConnection(opts);
     const onOpenAbort = () => conn.fail(new Error('atomcode_acp_aborted'));
     signal.addEventListener('abort', onOpenAbort, { once: true });
@@ -1038,6 +1056,7 @@ export class AtomcodeAcpSession {
               if (this.disposed || (opened && this.connection !== opened)) return;
               this.publishRuntimeState(runtime, effort, force === true);
             },
+            onWarning: this.opts.onWarning,
             onDisconnected: () => {
               if (opened && this.connection === opened) {
                 // Track background exit cleanup so the next turn awaits lease release.
