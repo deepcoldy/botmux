@@ -6379,12 +6379,13 @@ export function CodexIsolatedConfigInfo(props: { bot: BotDefaultsRow }) {
   const [status, setStatus] = useState<StatusMessage>(null);
   const url = `/api/bots/${encodeURIComponent(bot.larkAppId)}/codex-config`;
 
-  const load = useCallback(async (): Promise<void> => {
+  const load = useCallback(async (keepCurrentOnError = false): Promise<void> => {
     try {
       const res = await sendJson<CodexConfigInfo>('GET', url);
-      setInfo(res.ok ? res.body : null);
+      if (res.ok) setInfo(res.body);
+      else if (!keepCurrentOnError) setInfo(null);
     } catch {
-      setInfo(null);
+      if (!keepCurrentOnError) setInfo(null);
     }
   }, [url]);
 
@@ -6406,8 +6407,10 @@ export function CodexIsolatedConfigInfo(props: { bot: BotDefaultsRow }) {
     setBusy(true);
     setStatus(null);
     try {
-      const res = await sendJson<{ ok: boolean; backupPath?: string | null; agentsBackupPath?: string | null; error?: string; message?: string }>('POST', `${url}/resync`, {});
-      if (res.ok) {
+      const res = await sendJson<{ ok?: boolean; backupPath?: string | null; agentsBackupPath?: string | null; error?: string; message?: string }>(
+        'POST', `${url}/resync`, { expectedHostAgents: withAgents },
+      );
+      if (res.ok && res.body?.ok === true) {
         const backups = [res.body.backupPath, res.body.agentsBackupPath].filter(Boolean).join(', ');
         setStatus({
           text: backups
@@ -6417,12 +6420,20 @@ export function CodexIsolatedConfigInfo(props: { bot: BotDefaultsRow }) {
         });
         await load();
       } else {
-        setStatus({
-          text: res.body?.error === 'host_config_missing'
-            ? tr('botDefaults.codexConfigHostMissing', { host: info.hostPath })
-            : `${tr('botDefaults.codexConfigResyncFailed')}: ${res.body?.message ?? res.body?.error ?? res.status}`,
-          ok: false,
-        });
+        const error = res.body?.error;
+        let text = `${tr('botDefaults.codexConfigResyncFailed')}: ${res.body?.message ?? error ?? res.status}`;
+        if (error === 'host_config_missing') text = tr('botDefaults.codexConfigHostMissing', { host: info.hostPath });
+        if (error === 'host_agents_not_file' || error === 'host_agents_unreadable') text = tr('botDefaults.codexConfigAgentsUnreadable');
+        if (error === 'agents_resync_unconfirmed') {
+          text = res.body.backupPath
+            ? tr('botDefaults.codexConfigAgentsPartialWithBackup', { backup: res.body.backupPath })
+            : tr('botDefaults.codexConfigAgentsPartial');
+        }
+        if (error === 'host_agents_changed') {
+          text = tr('botDefaults.codexConfigAgentsChanged');
+          await load(true);
+        }
+        setStatus({ text, ok: false });
       }
     } catch (error) {
       setStatus({ text: `${tr('botDefaults.codexConfigResyncFailed')}: ${(error as Error).message}`, ok: false });
@@ -11981,6 +11992,7 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
   const [p2pOpen, setP2pOpen] = useState(props.bot.p2pOpen === true);
   const [talkerSchedules, setTalkerSchedules] = useState(props.bot.scheduleCreateByTalkers === true);
   const [autoWorkflowGates, setAutoWorkflowGates] = useState(props.bot.workflowAutoApproveHumanGates === true);
+  const [autoApprovePermission, setAutoApprovePermission] = useState(props.bot.autoApprovePermissionRequests === true);
   const [trustSameOwner, setTrustSameOwner] = useState(props.bot.trustSameOwnerBots !== false);
   const [delegateBots, setDelegateBots] = useState<string[]>(props.bot.grantDelegateBots ?? []);
   const [delegateBotsInput, setDelegateBotsInput] = useState((props.bot.grantDelegateBots ?? []).join(', '));
@@ -12019,6 +12031,10 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
   }, [props.bot.workflowAutoApproveHumanGates]);
 
   useEffect(() => {
+    setAutoApprovePermission(props.bot.autoApprovePermissionRequests === true);
+  }, [props.bot.autoApprovePermissionRequests]);
+
+  useEffect(() => {
     setTrustSameOwner(props.bot.trustSameOwnerBots !== false);
   }, [props.bot.trustSameOwnerBots]);
 
@@ -12048,6 +12064,7 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
       p2pOpen?: boolean;
       scheduleCreateByTalkers?: boolean;
       workflowAutoApproveHumanGates?: boolean;
+      autoApprovePermissionRequests?: boolean;
       trustSameOwnerBots?: boolean;
       grantDelegateBots?: string[];
       grantDefaultDurationMs?: number | null;
@@ -12076,6 +12093,7 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
         setP2pOpen(body.p2pOpen === true);
         setTalkerSchedules(body.scheduleCreateByTalkers === true);
         setAutoWorkflowGates(body.workflowAutoApproveHumanGates === true);
+        setAutoApprovePermission(body.autoApprovePermissionRequests === true);
         setTrustSameOwner(body.trustSameOwnerBots !== false);
         setDelegateBots(nextDelegateBots);
         setDuration(nextDuration);
@@ -12092,6 +12110,7 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
           p2pOpen: body.p2pOpen === true,
           scheduleCreateByTalkers: body.scheduleCreateByTalkers === true,
           workflowAutoApproveHumanGates: body.workflowAutoApproveHumanGates === true,
+          autoApprovePermissionRequests: body.autoApprovePermissionRequests === true,
           trustSameOwnerBots: body.trustSameOwnerBots !== false,
           grantDelegateBots: nextDelegateBots,
           grantDefaultDurationMs: nextDuration,
@@ -12267,6 +12286,18 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
             const previous = autoWorkflowGates;
             setAutoWorkflowGates(checked);
             void savePatch({ workflowAutoApproveHumanGates: checked }, 'autoWorkflowGates', () => setAutoWorkflowGates(previous));
+          }}
+        />
+        <ToggleRow
+          checked={autoApprovePermission}
+          disabled={busy !== null}
+          dataAction="toggle-auto-approve-permission-requests"
+          title={tr('botDefaults.autoApprovePermissionRequests')}
+          help={tr('botDefaults.autoApprovePermissionRequestsHelp')}
+          onChange={checked => {
+            const previous = autoApprovePermission;
+            setAutoApprovePermission(checked);
+            void savePatch({ autoApprovePermissionRequests: checked }, 'autoApprovePermission', () => setAutoApprovePermission(previous));
           }}
         />
         <ToggleRow

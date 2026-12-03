@@ -259,6 +259,37 @@ describe('program-status relay launch plan', () => {
   });
 });
 
+describe('compiled entry routing for the program-status relay', () => {
+  // 源码结构护栏(K4)：本改动的全部目的是让编译单文件二进制在入口层直连 relay 叶子
+  // 模块、跳过 src/cli.ts 命令图；测试进程无法复现编译态的入口选择（relay 依据
+  // isStandaloneBinary() 把 plan 的 argv 下标从 2 切到 3，只有 /$bunfs/ 编译形态成立），
+  // 只能读 src/standalone-entry.ts 核对这条独占 if/else-if 链的接线。守的不变量：
+  // `__program-status-relay` 令牌命中的分支动态导入 ./program-status-relay.js、
+  // 不碰 ./cli.js，且该分支在以 ./cli.js 兜底的同一条链上，不会穿透到命令分发图。
+  it('routes __program-status-relay directly to the relay module in the exclusive entry chain', () => {
+    const entry = readFileSync(resolve(REPO_ROOT, 'src/standalone-entry.ts'), 'utf8');
+
+    const branch = entry.match(
+      /\} else if \(process\.argv\[2\] === '__program-status-relay'\) \{(.*?)\n\}/s,
+    );
+    expect(branch, 'standalone-entry.ts must declare an __program-status-relay else-if branch').not.toBeNull();
+    expect(branch![1]).toContain("await import('./program-status-relay.js')");
+    expect(branch![1]).not.toContain('./cli.js');
+
+    // The relay branch belongs to the single exclusive chain whose final else
+    // still loads the CLI graph for every other token.
+    const relayTokenAt = entry.indexOf("'__program-status-relay'");
+    expect(relayTokenAt).toBeGreaterThan(0);
+    const chainTail = entry.slice(relayTokenAt);
+    expect(chainTail).toMatch(/\}\s*else\s*\{[\s\S]*?await import\('\.\/cli\.js'\)/);
+
+    // The relay module is a self-executing entry: import-time code consumes the
+    // launch plan and owns the process lifecycle (there is no run() to call).
+    const relaySource = readFileSync(resolve(REPO_ROOT, 'src/program-status-relay.ts'), 'utf8');
+    expect(relaySource).toContain('consumeProgramStatusRelayPlan(');
+  });
+});
+
 const hasTmux = spawnSync('tmux', ['-V'], { stdio: 'ignore' }).status === 0;
 
 // Mimics Claude Code's startup probe: OSC 7501 query + DA1 sentinel in ONE

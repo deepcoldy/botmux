@@ -84,13 +84,6 @@ function browserStorage(): WorkbenchStorage | null {
   try { return window.localStorage; } catch { return null; }
 }
 
-/** 组头是真按钮，Enter / Space 该由浏览器派给它自己。列表的 keydown 挂在滚动容器
- *  上，事件会冒泡上来，不认一下就会「折叠一次 + 再选中一次」两件事一起发生。 */
-function fromGroupToggle(target: EventTarget | null): boolean {
-  const node = target as { closest?: (selector: string) => unknown } | null;
-  return typeof node?.closest === 'function' && node.closest('.wb-session-group-toggle') !== null;
-}
-
 /** 分组头的图标：动态维度（机器人/会话/CLI）的组没有语义颜色，用中性圆点。 */
 function headerIcon(item: Extract<WorkbenchListItem, { kind: 'header' }>): string {
   if (item.isNeedsYou) return GROUP_ICON['needs-you'];
@@ -240,6 +233,7 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
   const viewportHeight = useViewportHeight(scrollerRef);
   // 冷却状态挂在列表上而不是按钮上：行是虚拟滚动的，按钮滚出视口就卸载，
   // 状态放按钮里会被一次滚动清空，用户就能连点绕过 30s 限流。
+  const locatePending = useRef(new Set<string>());
   const [locateAt, setLocateAt] = useState<ReadonlyMap<string, number>>(() => new Map());
   const [locateError, setLocateError] = useState<ReadonlyMap<string, string>>(() => new Map());
   const [, setLocateTick] = useState(0);
@@ -313,7 +307,8 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
 
   const onLocate = props.onLocate;
   const startLocate = (sessionId: string) => {
-    if (!onLocate) return;
+    if (!onLocate || locatePending.current.has(sessionId)) return;
+    locatePending.current.add(sessionId);
     setLocateAt(previous => new Map(previous).set(sessionId, Date.now()));
     setLocateError(previous => {
       if (!previous.has(sessionId)) return previous;
@@ -323,9 +318,11 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
     });
     void onLocate(sessionId).then(
       () => {
+        locatePending.current.delete(sessionId);
         setLocateAt(previous => new Map(previous).set(sessionId, Date.now()));
       },
       (error: unknown) => {
+        locatePending.current.delete(sessionId);
         setLocateError(previous => new Map(previous).set(sessionId, locateErrorText(error)));
         const retryAfterMs = locateRetryAfterMs(error);
         setLocateAt(previous => {
@@ -364,9 +361,10 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
 
   const onListKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.altKey || event.ctrlKey || event.metaKey) return;
-    // 焦点在组头按钮上时，Enter / Space 是它自己的激活键，列表别再抢一次。
-    // j/k 和方向键照旧生效，从组头也能直接开始上下走。
-    if ((event.key === 'Enter' || event.key === ' ') && fromGroupToggle(event.target)) return;
+    // Let native links and buttons handle their own activation, including the
+    // chat anchor we focus when Enter is first pressed on the list itself.
+    const target = event.target as Element | null;
+    if ((event.key === 'Enter' || event.key === ' ') && target?.closest?.('a[href], button')) return;
     if (event.key === 'j' || event.key === 'ArrowDown') {
       event.preventDefault();
       moveSelection(1);
@@ -586,25 +584,25 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
                         const elapsed = Date.now() - at;
                         const cooling = at > 0 && elapsed < LOCATE_COOLDOWN_MS;
                         const failure = locateError.get(session.sessionId);
-                        const located = cooling && !failure && elapsed < LOCATE_SUCCESS_MS;
-                        const label = cooling
-                          ? '定位已发送，30 秒后可再次使用'
-                          : failure
-                            ? `定位失败：${failure}`
-                            : '在话题里 @ 我定位';
+                        const pending = locatePending.current.has(session.sessionId);
+                        const located = !pending && cooling && !failure && elapsed < LOCATE_SUCCESS_MS;
+                        const seconds = Math.ceil((LOCATE_COOLDOWN_MS - elapsed) / 1000);
+                        const label = pending ? '正在发送话题定位'
+                          : failure ? `定位失败：${failure}${cooling ? `，${seconds} 秒后可重试` : ''}`
+                          : cooling ? `定位已发送，${seconds} 秒后可再次使用` : '在话题里 @ 我定位';
                         return (
                           <button
                             type="button"
                             className={`wb-session-row-action is-locate${located ? ' is-located' : ''}`}
                             title={label}
                             aria-label={`${label} — ${title}`}
-                            disabled={cooling}
+                            disabled={pending || cooling}
                             onClick={event => {
                               event.stopPropagation();
                               props.onSeen?.(session.sessionId);
                               startLocate(session.sessionId);
                             }}
-                          >{located ? '已发送' : '定位'}</button>
+                          >{pending ? '发送中' : located ? '已发送' : cooling && failure ? '稍后重试' : '定位'}</button>
                         );
                       })() : null}
                       {/* 「跳转」是新增的只读入口，仅在服务端已经拿到原生 `omt_`

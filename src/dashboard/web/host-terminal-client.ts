@@ -848,12 +848,12 @@ export class HostTerminalWorkspace {
   }
 
   /** 打开目标：tmux/herdr 已有标签就切过去，否则新建。 */
-  async open(target: HostTerminalTarget): Promise<void> {
+  async open(target: HostTerminalTarget, reopenIndex?: number): Promise<void> {
     if (target.kind !== 'shell') {
       const existing = this.views.find(v => v.key === hostTerminalTargetKey(target) && v.status !== 'exited' && v.status !== 'failed');
       if (existing) { this.activate(existing.uid); return; }
     }
-    const view = this.createView(target);
+    const view = this.createView(target, reopenIndex);
     this.activeUid = view.uid;
     this.applyActive(true);
     this.emit();
@@ -872,8 +872,14 @@ export class HostTerminalWorkspace {
       // 创建请求在途时选择器触发的同步可能已经把这个终端接回来了：留那一个，丢掉占位。
       const twin = this.views.find(v => v !== view && v.id === terminal.id);
       if (twin) {
+        const selected = this.activeUid === view.uid;
+        if (reopenIndex !== undefined) {
+          // 保留占位标签的实际位置，用户可能在等 POST 时又开关了别的标签。
+          this.views.splice(this.views.indexOf(twin), 1);
+          this.views.splice(this.views.indexOf(view), 0, twin);
+        }
         this.removeView(view);
-        this.activate(twin.uid);
+        if (selected) this.activate(twin.uid);
         return;
       }
       view.bind(terminal);
@@ -886,15 +892,9 @@ export class HostTerminalWorkspace {
   /** 已退出的标签原地重开同一目标。 */
   async reopen(view: HostTerminalView): Promise<void> {
     const index = this.views.indexOf(view);
+    if (index < 0) return;
     this.removeView(view);
-    await this.open(view.target);
-    // 新标签放回原来的位置。
-    const fresh = this.activeView;
-    if (fresh && index >= 0) {
-      this.views.splice(this.views.indexOf(fresh), 1);
-      this.views.splice(Math.min(index, this.views.length), 0, fresh);
-      this.emit();
-    }
+    await this.open(view.target, index);
   }
 
   async close(view: HostTerminalView): Promise<void> {
@@ -926,9 +926,9 @@ export class HostTerminalWorkspace {
     this.emit();
   }
 
-  private createView(target: HostTerminalTarget): HostTerminalView {
+  private createView(target: HostTerminalTarget, index = this.views.length): HostTerminalView {
     const view = new HostTerminalView(target, this.emit, v => this.activate(v.uid));
-    this.views.push(view);
+    this.views.splice(index, 0, view);
     if (this.host) view.attach(this.host);
     view.setFontSize(this.fontSize);
     return view;
