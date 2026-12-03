@@ -10010,6 +10010,8 @@ describe('PUT /api/bot-substitute-mode', () => {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           enabled: true,
+          ignoreMentionsBetweenTargets: true,
+          ignoredSenderOpenIds: ['ou_colleague', ' ou_colleague '],
           targets: [{ userId: 'u_alice', name: 'Alice' }],
           disclosure: 'prefix',
           replyMode: 'quote',
@@ -10024,6 +10026,8 @@ describe('PUT /api/bot-substitute-mode', () => {
         substituteMode: { replyMode: 'quote', excludedChats: ['oc_x', 'oc_y'], keywords: ['incident', 'Oncall'] },
       });
       expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0].substituteMode).toMatchObject({
+        ignoreMentionsBetweenTargets: true,
+        ignoredSenderOpenIds: ['ou_colleague'],
         replyMode: 'quote',
         excludedChats: ['oc_x', 'oc_y'],
         keywords: ['incident', 'Oncall'],
@@ -10036,6 +10040,8 @@ describe('PUT /api/bot-substitute-mode', () => {
       expect((await cleared.json()).substituteMode).not.toHaveProperty('keywords');
       expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0].substituteMode).not.toHaveProperty('keywords');
       expect(getBot(appId).config.substituteMode).not.toHaveProperty('keywords');
+      expect(getBot(appId).config.substituteMode).not.toHaveProperty('ignoredSenderOpenIds');
+      expect(getBot(appId).config.substituteMode).not.toHaveProperty('ignoreMentionsBetweenTargets');
     } finally {
       if (prevBotsConfig === undefined) delete process.env.BOTS_CONFIG;
       else process.env.BOTS_CONFIG = prevBotsConfig;
@@ -13035,7 +13041,7 @@ describe('GET /api/groups/:chatId/members-display', () => {
       handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
       const res = await fetch(`http://127.0.0.1:${handle.port}/api/groups/oc_members_self/members-display`);
       expect(res.status).toBe(200);
-      expect(spy).toHaveBeenCalledWith('cli_members_self', 'oc_members_self');
+      expect(spy).toHaveBeenCalledWith('cli_members_self', 'oc_members_self', config.chatBotDiscovery.listBotsApiTimeoutMs);
       expect((await res.json()).members).toEqual([
         { openId: 'ou_person', name: 'Person', memberType: 'unknown' },
         { openId: 'ou_self_bot', name: 'Self Bot', memberType: 'bot', self: true },
@@ -13600,12 +13606,16 @@ describe('role profile IPC routes', () => {
   // field by field and silently omitted contentPolicy, so preview ran with "no
   // content filter" and reported EVERY message as a match — a false positive
   // that contradicts what the saved listener actually does at runtime.
-  it('applies the submitted contentPolicy keyword filter in preview', async () => {
+  it.each([
+    { contentPolicy: { includeKeywords: ['告警'] }, rejectedText: '今天天气不错', cliId: 'codex' },
+    { contentPolicy: { includeKeywords: ['告警'], excludeKeywords: ['测试'] }, rejectedText: '测试 CPU 告警 500', cliId: 'codex' },
+    { contentPolicy: { excludeKeywords: ['测试'] }, rejectedText: '测试 CPU 告警 500', cliId: 'claude-code' },
+  ])('applies the submitted contentPolicy keyword filter in preview: $contentPolicy', async ({ contentPolicy, rejectedText, cliId }) => {
     setLarkAppId('cli_listener');
     registerBot({
       larkAppId: 'cli_listener',
       larkAppSecret: 'secret',
-      cliId: 'codex',
+      cliId,
     });
     const now = Date.now();
     const historySpy = vi.spyOn(larkClient, 'listChatMessagesUntil').mockResolvedValue([
@@ -13613,7 +13623,7 @@ describe('role profile IPC routes', () => {
         message_id: 'om_no_keyword',
         create_time: String(now - 10_000),
         msg_type: 'text',
-        body: { content: JSON.stringify({ text: '今天天气不错' }) },
+        body: { content: JSON.stringify({ text: rejectedText }) },
         sender: { id: 'ou_allowed', sender_type: 'user', sender_name: '张三' },
       },
       {
@@ -13637,7 +13647,7 @@ describe('role profile IPC routes', () => {
             prompt: '分析告警',
             senderPolicy: { mode: 'all_except_excluded' },
             messagePolicy: { includeMsgTypes: ['text'], scope: 'top_level' },
-            contentPolicy: { includeKeywords: ['告警'] },
+            contentPolicy,
           },
         }),
       });
@@ -13940,30 +13950,28 @@ describe('role profile IPC routes', () => {
     }
   });
 
-  it('does not match or fork a run-preview session for a history message that explicitly @mentions this bot', async () => {
+  it.each(['ou_this_bot', 'ou_peer'])('does not fork a run-preview for a direct bot mention or silent peer handoff (%s)', async recipient => {
     setLarkAppId('cli_listener_run');
     registerBot({
       larkAppId: 'cli_listener_run',
       larkAppSecret: 'secret',
       cliId: 'codex',
       workingDir: process.cwd(),
+      substituteMode: { enabled: true, targets: [{ openId: 'ou_allowed' }, { openId: 'ou_peer' }], ignoreMentionsBetweenTargets: true },
     });
     getBot('cli_listener_run').botOpenId = 'ou_this_bot';
     const activeSessions = new Map<string, any>();
     const now = Date.now();
-    // Same allowed sender + type as the happy path, but the message explicitly
-    // @mentions THIS bot → realtime/poll routing hands it to normal @-routing,
-    // so preview must NOT match it and run-preview must NOT fork a session.
     const historySpy = vi.spyOn(larkClient, 'listChatMessagesUntil').mockResolvedValue([
       {
         message_id: 'om_mention_run',
         create_time: String(now - 5_000),
         msg_type: 'text',
-        body: { content: JSON.stringify({ text: '@bot CPU 告警' }) },
+        body: { content: JSON.stringify({ text: '@_user_1 CPU 告警' }) },
         sender: { id: 'ou_allowed', sender_type: 'user', sender_name: '张三' },
         // REST message-list shape: mention id is a bare string + id_type (not
         // the WS object form) — this is what listChatMessagesUntil returns.
-        mentions: [{ key: '@_user_1', id: 'ou_this_bot', id_type: 'open_id', name: 'bot' }],
+        mentions: [{ key: '@_user_1', id: recipient, id_type: 'open_id', name: 'bot' }],
       },
     ]);
     const inChatSpy = vi.spyOn(groupsStore, 'isInChat').mockResolvedValue(true);
@@ -14012,7 +14020,10 @@ describe('role profile IPC routes', () => {
   // Regression: run-preview spawns REAL turns off the matches, so dropping
   // contentPolicy did not merely misreport — it forked sessions (and burned
   // model calls) for messages the saved listener would never wake on.
-  it('does not fork a run-preview session for a message the contentPolicy filters out', async () => {
+  it.each([
+    { includeKeywords: ['告警'] },
+    { excludeKeywords: ['中午'] },
+  ])('does not fork a run-preview session for a message the contentPolicy filters out: %j', async contentPolicy => {
     setLarkAppId('cli_listener_run');
     registerBot({
       larkAppId: 'cli_listener_run',
@@ -14049,7 +14060,7 @@ describe('role profile IPC routes', () => {
             prompt: '分析告警',
             senderPolicy: { mode: 'all_except_excluded' },
             messagePolicy: { includeMsgTypes: ['text'], scope: 'top_level' },
-            contentPolicy: { includeKeywords: ['告警'] },
+            contentPolicy,
           },
         }),
       });

@@ -850,6 +850,7 @@ Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直�
 | `senderPolicy.excludeSelf` | 默认 `true`，总是忽略 bot 自己发的消息，防止自己触发自己 |
 | `messagePolicy.includeMsgTypes` | 监听哪些消息类型，默认文本和富文本（`post`） |
 | `contentPolicy.includeKeywords` | 关键词过滤，不区分大小写的子串匹配 |
+| `contentPolicy.excludeKeywords` | 排除关键词硬过滤：命中任意词即跳过该消息，大小写不敏感子串匹配；优先于正向关键词和真实 @ 身份，不受 `matchMode` 影响；缺省或空列表不排除 |
 | `contentPolicy.includeMentionedOpenIds` | 按消息里真实 @ 了谁来匹配（`ou_xxx`，本应用视角的 open_id） |
 | `contentPolicy.matchMode` | `any`（默认）任一条件命中即可；`all` 要求全部命中 |
 | `contentPolicy.resolveDocumentTitles` | 默认 `false`。关键词没命中时，再用 bot 身份查一下消息里飞书文档链接的**标题**来匹配（不读正文） |

@@ -9992,6 +9992,8 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
   }
   const [disclosure, setDisclosure] = useState<'prefix' | 'none'>(initial?.disclosure === 'none' ? 'none' : 'prefix');
   const [replyMode, setReplyMode] = useState<'thread' | 'quote'>(initial?.replyMode === 'quote' ? 'quote' : 'thread');
+  const [ignoreMutual, setIgnoreMutual] = useState(initial?.ignoreMentionsBetweenTargets === true);
+  const [ignoredSenders, setIgnoredSenders] = useState(() => formatSubstituteChats(initial?.ignoredSenderOpenIds));
   const [controlCard, setControlCard] = useState(initial?.disableControlCard !== true);
   const [chatsText, setChatsText] = useState(() => formatSubstituteChats(initial?.chats));
   const [excludedChatsText, setExcludedChatsText] = useState(() => formatSubstituteChats(initial?.excludedChats));
@@ -10129,6 +10131,8 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
     setDisclosure(next?.disclosure === 'none' ? 'none' : 'prefix');
     setReplyMode(next?.replyMode === 'quote' ? 'quote' : 'thread');
     setControlCard(next?.disableControlCard !== true);
+    setIgnoreMutual(next?.ignoreMentionsBetweenTargets === true);
+    setIgnoredSenders(formatSubstituteChats(next?.ignoredSenderOpenIds));
     setChatsText(formatSubstituteChats(next?.chats));
     setExcludedChatsText(formatSubstituteChats(next?.excludedChats));
     setKeywordsText((next?.keywords ?? []).join('\n'));
@@ -10140,7 +10144,7 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
     setTargetRows(targets.length ? targets.map(target => makeTargetDraft(target)) : [makeTargetDraft()]);
   }, [props.bot.larkAppId, props.bot.substituteMode]);
 
-  async function save(body: { enabled: boolean; targets: BotSubstituteTarget[]; keywords?: string[]; disclosure?: 'prefix' | 'none'; chats?: string[]; excludedChats?: string[]; replyMode?: 'thread' | 'quote'; disableControlCard?: boolean; topicGroups?: boolean; topicActiveSessionTrigger?: boolean; substituteTopicSessions?: boolean; substituteIntentPlugin?: string }): Promise<void> {
+  async function save(body: BotSubstituteMode & { substituteTopicSessions?: boolean; substituteIntentPlugin?: string }): Promise<void> {
     setBusy(true);
     setStatus(null);
     try {
@@ -10160,6 +10164,8 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
         setDisclosure(next?.disclosure === 'none' ? 'none' : 'prefix');
         setReplyMode(next?.replyMode === 'quote' ? 'quote' : 'thread');
         setControlCard(next?.disableControlCard !== true);
+        setIgnoreMutual(next?.ignoreMentionsBetweenTargets === true);
+        setIgnoredSenders(formatSubstituteChats(next?.ignoredSenderOpenIds));
         setChatsText(formatSubstituteChats(next?.chats));
         setExcludedChatsText(formatSubstituteChats(next?.excludedChats));
         setKeywordsText((next?.keywords ?? []).join('\n'));
@@ -10244,7 +10250,7 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
       setStatus({ text: `✗ ${tr('botDefaults.substituteTargetsInvalid')}` });
       return;
     }
-    void save({ enabled, targets, keywords: parseSubstituteChats(keywordsText), disclosure, chats: parseSubstituteChats(chatsText), excludedChats: parseSubstituteChats(excludedChatsText), replyMode, disableControlCard: !controlCard, topicGroups, topicActiveSessionTrigger, substituteTopicSessions: topicSessions, substituteIntentPlugin: intentPlugin });
+    void save({ enabled, targets, ignoreMentionsBetweenTargets: ignoreMutual, ignoredSenderOpenIds: parseSubstituteChats(ignoredSenders), keywords: parseSubstituteChats(keywordsText), disclosure, chats: parseSubstituteChats(chatsText), excludedChats: parseSubstituteChats(excludedChatsText), replyMode, disableControlCard: !controlCard, topicGroups, topicActiveSessionTrigger, substituteTopicSessions: topicSessions, substituteIntentPlugin: intentPlugin });
   }
 
   const disclosureOptions: DropdownFieldOption<'prefix' | 'none'>[] = [
@@ -10279,6 +10285,22 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
             onChange={event => setKeywordsText(event.currentTarget.value)}
           />
           <p className="help">{tr('botDefaults.substituteKeywordsHelp')}</p>
+        </label>
+      </div>
+      <ToggleRow
+        checked={ignoreMutual}
+        disabled={busy}
+        dataAction="toggle-substitute-ignore-mutual"
+        title={tr('botDefaults.substituteIgnoreMutual')}
+        help={tr('botDefaults.substituteIgnoreMutualHelp')}
+        onChange={setIgnoreMutual}
+      />
+      <div className="bd-row">
+        <label>
+          <FieldTitle help={tr('botDefaults.substituteIgnoredSendersHelp')}>{tr('botDefaults.substituteIgnoredSenders')}</FieldTitle>
+          <textarea data-input="substituteIgnoredSenders" rows={2} value={ignoredSenders} disabled={busy}
+            onChange={event => setIgnoredSenders(event.currentTarget.value)} />
+          <p className="help">{tr('botDefaults.substituteIgnoredSendersHelp')}</p>
         </label>
       </div>
       <ToggleRow
@@ -10501,7 +10523,7 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
           type="button"
           data-action="off-substitute-mode"
           disabled={busy}
-          onClick={() => void save({ enabled: false, targets: [] })}
+          onClick={() => void save({ enabled: false, targets: [], disclosure })}
         >
           {tr('botDefaults.substituteOff')}
         </button>

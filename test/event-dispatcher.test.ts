@@ -206,6 +206,7 @@ const mockListChatMessages = vi.fn(async () => [] as any[]);
 const mockListChatMessagesUntil = vi.fn(async () => [] as any[]);
 const mockListThreadMessages = vi.fn(async () => [] as any[]);
 const mockGetMessageDetail = vi.fn(async () => ({ items: [] as any[] }));
+const mockResolveMessageSenderUnionId = vi.hoisted(() => vi.fn(async (_app: string, _message: string): Promise<string | null> => null));
 const mockResolveUnionIdFromOpenId = vi.fn(async () => null as string | null);
 const mockResolveUnionIdFromOpenIdStrict = vi.fn(async () => ({ status: 'unavailable' as const }));
 // 默认所有 open_id 都判为「非真人」（bot）→ 保持既有用例「全部登记」的预期；
@@ -240,6 +241,7 @@ vi.mock('../src/im/lark/client.js', () => ({
   updateMessage: (...args: any[]) => mockUpdateMessage(...args),
   updateInteractiveCardByToken: (...args: any[]) => mockUpdateInteractiveCardByToken(...args),
   getMessageDetail: (...args: any[]) => mockGetMessageDetail(...args),
+  resolveMessageSenderUnionId: mockResolveMessageSenderUnionId,
   resolveUnionIdFromOpenId: (...args: any[]) => mockResolveUnionIdFromOpenId(...args),
   resolveUnionIdFromOpenIdStrict: (...args: any[]) => mockResolveUnionIdFromOpenIdStrict(...args),
   isHumanOpenId: (...args: any[]) => mockIsHumanOpenId(...args),
@@ -338,6 +340,7 @@ vi.mock('../src/im/lark/transport/resilient-ws-client.js', () => ({
 
 import { __resetAnchorQueues } from '../src/utils/anchor-serializer.js';
 import { __pollMessageListenersOnceForTest, __recoverDurablePrimaryIngressOnceForTest, __resetListenerCircuitsForTest, __setListenerClockForTest, __resetMessageListenerPollCursorForTest, __resetEventClaimsForTest, __resetChatStatsForTest, canOperate, canTalk, createLarkEventDispatcherRuntime, decideRouting, ensureBotOpenId, getGroupStats, isBotMentioned, learnSameOwnerSiblingCrossRef, maybeApplyForceTopicOverride, mentionsAnotherInChatMember, mentionsAnotherMember, markForwardFollowupsSessionsReady, primaryIngressRecoveryScope, rawMessageIngressAnchor, startLarkEventDispatcher, updateBotOpenIdCrossRef, writeBotInfoFile, type EventHandlers } from '../src/im/lark/event-dispatcher.js';
+import * as secretaryV2Command from '../src/secretary-v2/command.js';
 import { resetAssistantMultiUserNoticesForTest } from '../src/im/lark/assistant-command.js';
 import { setAssistantOwner } from '../src/services/assistant-owner-store.js';
 import { writeGroupCollaborationMode } from '../src/services/group-collaboration-mode-store.js';
@@ -1072,6 +1075,8 @@ function setupBotState(opts?: {
   substituteMode?: {
 	    enabled: boolean;
 	    targets: Array<{ appId?: string; openId?: string; userId?: string; unionId?: string; name?: string }>;
+	    ignoreMentionsBetweenTargets?: boolean;
+	    ignoredSenderOpenIds?: string[];
 	    keywords?: string[];
 	    disclosure?: 'prefix' | 'none';
 	    chats?: string[];
@@ -2882,6 +2887,53 @@ describe('Lark event dispatcher — durable primary processor', () => {
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
     runtime.close();
+  });
+
+  it('runs secretary-v2 owner observer after durable recovery union-id resolution', async () => {
+    // Review 6133967167 (R5): the observer must sit after the lark-history
+    // recovery leg fills sender union_id (secretary-v2 no-ops without union).
+    // Snapshot the union at observer-call time because the sender is mutated
+    // in place earlier in the handler. The message also satisfies substitute
+    // silence, so the final ordering is resolve-union -> observe -> silence return.
+    setupBotState({ allowedUsers: ['ou_someone_else'], substituteMode: {
+      enabled: true, ignoreMentionsBetweenTargets: true,
+      targets: [{ openId: USER_OPEN_ID }, { openId: 'ou_sub' }],
+    } });
+    mockGetChatMode.mockResolvedValue('group');
+    mockResolveUnionIdFromOpenIdStrict.mockResolvedValueOnce({
+      status: 'resolved', unionId: 'on_owner',
+    });
+    const handlers = makeHandlers();
+    const runtime = createLarkEventDispatcherRuntime(MY_APP_ID, 'secret', handlers);
+    const unionAtObserve: Array<string | undefined> = [];
+    const observerSpy = vi.spyOn(secretaryV2Command, 'observeSecretaryV2OwnerMessage')
+      .mockImplementation((_appId: string, data: any) => {
+        unionAtObserve.push(data?.sender?.sender_id?.union_id);
+      });
+    const data = {
+      ...makeUserMessageEvent({
+        senderOpenId: USER_OPEN_ID,
+        content: JSON.stringify({ text: '@_user_1 help' }),
+        messageId: 'om_recovery_union_order',
+        chatId: 'chat-primary',
+        chatType: 'group',
+        mentions: [{ key: '@_user_1', name: 'ou_sub', id: { open_id: 'ou_sub' } }],
+      }),
+      __durableRecovery: { source: 'lark-history' },
+    };
+
+    try {
+      await processPrimary(runtime, data, 'om_recovery_union_order');
+
+      expect(observerSpy).toHaveBeenCalledTimes(1);
+      expect(unionAtObserve[0]).toBe('on_owner');
+      // The substitute silence still suppresses routing after the observer runs.
+      expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+      expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    } finally {
+      observerSpy.mockRestore();
+      runtime.close();
+    }
   });
 
   it('suppresses sessionless commands before replying and safely completes the claim', async () => {
@@ -5650,6 +5702,86 @@ describe('message listener polling backfill', () => {
       config.session.dataDir = previousDataDir;
       rmSync(dataDir, { recursive: true, force: true });
     }
+  });
+
+  it('skips a rich-post handoff on poll, while still delivering an outsider message to the listener', async () => {
+    setupBotState({
+      substituteMode: { enabled: true, ignoreMentionsBetweenTargets: true,
+        targets: [{ openId: USER_OPEN_ID }, { openId: 'ou_peer' }] },
+      messageListeners: { chat_listener: { enabled: true, prompt: 'watch', senderPolicy: { includeSenderTypes: ['user'] } } },
+    });
+    const history = [USER_OPEN_ID, 'ou_outside'].map(senderOpenId => ({
+      ...makeHistoryMessage({ senderOpenId, messageId: 'msg-' + senderOpenId, chatId: 'chat_listener',
+        messageType: 'post', content: JSON.stringify({ title: '', content: [[{ tag: 'at', user_id: '@_user_1' }, { tag: 'text', text: ' help' }]] }) }),
+      mentions: [{ key: '@_user_1', id: 'ou_peer', id_type: 'open_id' }],
+    }));
+    mockListChatMessagesUntil.mockResolvedValueOnce(history);
+    await __pollMessageListenersOnceForTest(MY_APP_ID, handlers);
+    await flushEventWork();
+    expect(handlers.handleNewTopic.mock.calls.map(call => call[1].messageId)).toEqual(['msg-ou_outside']);
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+  });
+
+  it('recovers a union-only substitute sender from the original message during backfill', async () => {
+    setupBotState({
+      substituteMode: { enabled: true, ignoreMentionsBetweenTargets: true,
+        targets: [{ unionId: 'on_peer' }, { openId: 'ou_recipient' }] },
+      messageListeners: { chat_listener: { enabled: true, prompt: 'watch' } },
+    });
+    mockResolveMessageSenderUnionId.mockResolvedValueOnce('on_peer');
+    mockListChatMessagesUntil.mockResolvedValueOnce([{
+      ...makeHistoryMessage({ senderOpenId: USER_OPEN_ID, messageId: 'om_union_peer', chatId: 'chat_listener',
+        content: JSON.stringify({ text: '@_user_1 help' }) }),
+      mentions: [{ key: '@_user_1', id: 'ou_recipient', id_type: 'open_id' }],
+    }]);
+    await __pollMessageListenersOnceForTest(MY_APP_ID, handlers);
+    await flushEventWork();
+    expect(mockResolveMessageSenderUnionId).toHaveBeenCalledWith(MY_APP_ID, 'om_union_peer');
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+  });
+
+  it('stops the poll round after an aborted silence-history lookup instead of scanning remaining messages', async () => {
+    // Review 6126517841 P2: shouldSilenceSubstituteHistoryMessage awaits
+    // union/app identity lookups; if the poll watchdog aborts during that await,
+    // the loop must return before touching the next message (otherwise the
+    // abandoned round keeps issuing Lark API calls and overlaps the next round).
+    setupBotState({
+      substituteMode: { enabled: true, ignoreMentionsBetweenTargets: true,
+        targets: [{ unionId: 'on_peer' }, { openId: 'ou_recipient' }] },
+      messageListeners: { chat_listener: { enabled: true, prompt: 'watch' } },
+    });
+    const history = ['om_union_abort_1', 'om_union_abort_2'].map(messageId => ({
+      ...makeHistoryMessage({ senderOpenId: USER_OPEN_ID, messageId, chatId: 'chat_listener',
+        content: JSON.stringify({ text: '@_user_1 help' }) }),
+      mentions: [{ key: '@_user_1', id: 'ou_recipient', id_type: 'open_id' }],
+    }));
+    mockListChatMessagesUntil.mockResolvedValueOnce(history);
+    // This module-level mock keeps call history across tests in this file; clear
+    // the previous union test's call so the count assertion only sees this round.
+    mockResolveMessageSenderUnionId.mockClear();
+    let releaseFirstUnion: ((value: string | null) => void) | undefined;
+    const firstUnion = new Promise<string | null>(resolve => { releaseFirstUnion = resolve; });
+    mockResolveMessageSenderUnionId.mockImplementationOnce(() => firstUnion);
+
+    const controller = new AbortController();
+    const pollDone = __pollMessageListenersOnceForTest(MY_APP_ID, handlers, Date.now(), controller.signal);
+    // Wait for THIS round's first lookup (not a stale call from an earlier test).
+    await vi.waitFor(
+      () => expect(mockResolveMessageSenderUnionId).toHaveBeenCalledWith(MY_APP_ID, 'om_union_abort_1'),
+      { timeout: 10_000 },
+    );
+
+    controller.abort();
+    releaseFirstUnion?.('on_peer');
+    await expect(pollDone).resolves.toBeUndefined();
+    await flushEventWork();
+
+    // The aborted round must not resolve the second message's sender identity.
+    expect(mockResolveMessageSenderUnionId).toHaveBeenCalledTimes(1);
+    expect(mockResolveMessageSenderUnionId).toHaveBeenCalledWith(MY_APP_ID, 'om_union_abort_1');
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
   });
 
   it('routes a recent top-level Argos interactive card found in chat history', async () => {
@@ -8696,6 +8828,62 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
       }
     }
   }
+
+  it.each([
+    { label: 'one peer', mutual: true, sender: USER_OPEN_ID, to: ['ou_sub'], silent: true },
+    { label: 'two peers', mutual: true, sender: USER_OPEN_ID, to: ['ou_sub', 'ou_second'], silent: true },
+    { label: 'mixed recipients', mutual: true, sender: USER_OPEN_ID, to: ['ou_sub', 'ou_outside'], silent: false },
+    { label: 'default off', sender: USER_OPEN_ID, to: ['ou_sub'], silent: false },
+    { label: 'outside sender', mutual: true, sender: 'ou_outside', to: ['ou_sub'], silent: false },
+    { label: 'self only', mutual: true, sender: USER_OPEN_ID, to: [USER_OPEN_ID], silent: false },
+    { label: 'direct bot mention', mutual: true, sender: USER_OPEN_ID, to: ['ou_sub', MY_OPEN_ID], silent: false },
+    { label: 'listed non-target', sender: 'ou_listed', to: ['ou_sub', 'ou_outside'], silent: true },
+    { label: 'listed sender addresses the bot', sender: 'ou_listed', to: ['ou_sub', MY_OPEN_ID], silent: false },
+  ])('substituteMode: $label in an active group', async ({ mutual, sender, to, silent }) => {
+    setupBotState({ allowedUsers: [sender], regularGroupMentionMode: 'never', substituteMode: {
+      enabled: true, targets: [USER_OPEN_ID, 'ou_sub', 'ou_second'].map(openId => ({ openId })),
+      ignoreMentionsBetweenTargets: mutual, ignoredSenderOpenIds: ['ou_listed'],
+    } });
+    mockGetChatMode.mockResolvedValue('group');
+    handlers.isSessionOwner.mockReturnValue(true);
+    const mentions = to.map((open_id, i) => ({ key: '@_user_' + i, name: open_id, id: { open_id } }));
+    const event = makeUserMessageEvent({ senderOpenId: sender, mentions,
+      content: JSON.stringify({ text: mentions.map(m => m.key).join(' ') + ' help' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    const calls = [...handlers.handleNewTopic.mock.calls, ...handlers.handleThreadReply.mock.calls];
+    expect(calls).toHaveLength(silent ? 0 : 1);
+  });
+
+  it('substitute-silenced owner reply still runs the secretary-v2 owner alert observer', async () => {
+    // Review 6133780355 (R4): secretary v2's observer clears escalations on the
+    // owner's ANY reply, including messages that the substitute silence rule
+    // drops before session routing. The observer must run before the silence
+    // early-return; otherwise a silenced owner reply never clears an escalation.
+    const observerSpy = vi.spyOn(secretaryV2Command, 'observeSecretaryV2OwnerMessage');
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never', substituteMode: {
+      enabled: true, targets: [USER_OPEN_ID, 'ou_sub'].map(openId => ({ openId })),
+      ignoreMentionsBetweenTargets: true,
+    } });
+    mockGetChatMode.mockResolvedValue('group');
+    handlers.isSessionOwner.mockReturnValue(true);
+    const mentions = [{ key: '@_user_0', name: 'ou_sub', id: { open_id: 'ou_sub' } }];
+    const event = makeUserMessageEvent({ senderOpenId: USER_OPEN_ID, mentions,
+      content: JSON.stringify({ text: '@_user_0 help' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    // The substitute silence still suppresses session routing...
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    // ...but the secretary-v2 owner-reply observer must still fire exactly once.
+    expect(observerSpy).toHaveBeenCalledTimes(1);
+    expect(observerSpy).toHaveBeenCalledWith(MY_APP_ID, expect.objectContaining({
+      sender: expect.objectContaining({ sender_type: 'user' }),
+    }), expect.any(String));
+    observerSpy.mockRestore();
+  });
 
   it('isolates actionable mentions by question and preserves their native thread for follow-ups', async () => {
     setupBotState({
