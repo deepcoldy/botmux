@@ -231,6 +231,10 @@ describe("crash-loop diagnostic terminal (daemon 'claude_exit' handler)", () => 
         HOME: root,
         DSH_HOME: join(root, '.dsh'),
         NODE_ENV: 'test',
+        // This scenario still crosses both real idle edges (before the queued
+        // prompt and after its final), but need not pay the production 2s
+        // quiet window twice on an already CPU-saturated CI runner.
+        BOTMUX_TEST_IDLE_QUIESCENCE_MS: '100',
         NODE_OPTIONS: [process.env.NODE_OPTIONS, '--import=tsx'].filter(Boolean).join(' '),
         BOTMUX_TEST_DSH_RUNNER_PATH: resolve('test/fixtures/dsh-initialize-timeout-runner.ts'),
         BOTMUX_WORKER_HTTP_HOST: '127.0.0.1',
@@ -280,13 +284,20 @@ describe("crash-loop diagnostic terminal (daemon 'claude_exit' handler)", () => 
       }, { timeout: 20_000 });
 
       const requests = readJsonLines(sdkLog);
-      expect(requests.flatMap((row) => {
+      const timeline = requests.flatMap((row) => {
         if (row.initialize) return ['initialize'];
         if (row.rpcTimedOut) return [`timeout:${row.rpcTimedOut}`];
         if (row.resume) return ['resume'];
         if (row.prompt) return ['prompt'];
         return [];
-      })).toEqual(['initialize', 'timeout:initialize', 'initialize', 'resume', 'prompt']);
+      });
+      // The short transport timer starts when initialize is queued. Under CPU
+      // starvation the fake server's receive log can therefore land just after
+      // the timeout log. Preserve the protocol requirement: exactly one timed-
+      // out first attempt, then one fresh initialize → resume → prompt sequence.
+      expect(timeline).toHaveLength(5);
+      expect(timeline.slice(0, 2)).toEqual(expect.arrayContaining(['initialize', 'timeout:initialize']));
+      expect(timeline.slice(-3)).toEqual(['initialize', 'resume', 'prompt']);
       expect(requests.filter(row => row.resume)).toEqual([{ resume: { sessionId: `session-${sid}` } }]);
       const sentPrompt = requests.find(row => row.prompt)?.prompt;
       expect(sentPrompt.sessionId).toBe(`session-${sid}`);
