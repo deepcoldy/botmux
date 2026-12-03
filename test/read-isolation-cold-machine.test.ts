@@ -84,6 +84,7 @@ describe('worker wiring', () => {
     expect(call).not.toBeNull();
     expect(src).toMatch(/const tmuxPaneProbe = persistentTarget\?\.backendType === 'tmux'\s*\? TmuxBackend\.probeSessionForReadIsolation\(persistentTarget\.sessionName, \{\s*socketName: persistentTarget\.socketName,\s*socketRoot: persistentTarget\.socketRoot,/);
     expect(src).toMatch(/const rawPaneProbe = zmxOwnedProbe\?\.probe \?\? tmuxPaneProbe\?\.probe/);
+    expect(src).toMatch(/reattachSelected: selectedBackend\.isReattach === true,/);
     expect(src.match(/resolveReadIsolationPaneProbe\(/g)).toHaveLength(1);
     expect(src.match(/serverAbsentOnColdMachine\(/g)).toHaveLength(1);
     // The gate's state machine consumes the resolved probe, never the raw one.

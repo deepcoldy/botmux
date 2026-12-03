@@ -210,6 +210,8 @@ interface TmuxProbeFailure {
 interface FrozenTmuxProbeSocket {
   path: string;
   env: NodeJS.ProcessEnv;
+  /** The recorded socket's ENOENT cannot authorize a migration decision. */
+  socketMissingMustStayUnknown?: boolean;
 }
 
 function tmuxProbeFailure(error: unknown, elapsedMs: number): TmuxProbeFailure {
@@ -384,6 +386,8 @@ export class TmuxBackend {
   static probeSessionForReadIsolation(name: string, options: {
     socketName?: string;
     socketRoot?: string;
+    /** A missing-socket verdict must not clear the pane this launch may reattach. */
+    reattachSelected?: boolean;
     onUnknown: (failure: TmuxProbeFailure & { attempt: number }) => void;
   }): { probe: SessionProbe; serverAbsentOnColdMachine: () => boolean } {
     const env = tmuxEnv();
@@ -402,7 +406,15 @@ export class TmuxBackend {
       return { probe: 'unknown', serverAbsentOnColdMachine: () => false };
     }
     const uid = typeof process.getuid === 'function' ? process.getuid() : -1;
-    const socket = { path: tmuxSocketPathIn(root, uid, socketName), env };
+    // A reattach was selected BEFORE this probe. The root may have been missing
+    // at that launch probe (so tmux used /tmp), then recreated before this call;
+    // checking realpath only here cannot prove both sides used one server. Keep
+    // socket ENOENT unknown for every explicit-root reattach. The process census
+    // cannot override that answer either: it cannot prove a fallback pane died.
+    // A fresh cold selection retains dedicated-socket evidence, so unrelated
+    // tmux processes do not block its first launch.
+    const socketMissingMustStayUnknown = socketRoot !== undefined && options.reattachSelected === true;
+    const socket = { path: tmuxSocketPathIn(root, uid, socketName), env, socketMissingMustStayUnknown };
     let attempt = 0;
     const probe = TmuxBackend.probeSessionWithRetry(name, {
       attempts: 2,
@@ -415,7 +427,8 @@ export class TmuxBackend {
     });
     return {
       probe,
-      serverAbsentOnColdMachine: () => TmuxBackend.serverAbsentOnColdMachine(socketName, socket),
+      serverAbsentOnColdMachine: () => !socketMissingMustStayUnknown
+        && TmuxBackend.serverAbsentOnColdMachine(socketName, socket),
     };
   }
 
@@ -505,7 +518,11 @@ export class TmuxBackend {
           // evidence there: independent of socketMissingIsMissing, which skips it.
           // (A missing census, a still-bound unlinked path, or 'appeared' = a
           // server bound the path after this answer: all stay unknown.)
+          // An explicit-root launch that may reattach is the exception: launch
+          // selection may have reached a live fallback server, so this pathname
+          // cannot prove that pane is absent.
           if ((socketName !== undefined || coldEvidenceOnDefaultServer)
+            && !readIsolation?.socketMissingMustStayUnknown
             && coldLinuxTmuxEvidence(e, readIsolation?.path) === 'absent') return 'missing';
         }
         if (isTmuxServerLevelErrorText(stderrText)) return unknown();

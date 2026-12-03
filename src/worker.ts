@@ -41938,6 +41938,7 @@ async function spawnCliBody(
       ? TmuxBackend.probeSessionForReadIsolation(persistentTarget.sessionName, {
           socketName: persistentTarget.socketName,
           socketRoot: persistentTarget.socketRoot,
+          reattachSelected: selectedBackend.isReattach === true,
           onUnknown: diagnostic => log(`[read-isolation] tmux pane probe inconclusive ${JSON.stringify(diagnostic)}`),
         })
       : undefined;

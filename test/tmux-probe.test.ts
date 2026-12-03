@@ -32,7 +32,7 @@ vi.mock('node:child_process', () => {
 
 import { execSync, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { realpathSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { persistentReattachBias, selectSessionBackend } from '../src/adapters/backend/session-backend-selector.js';
@@ -162,6 +162,26 @@ describe('TmuxBackend.probeSessionForReadIsolation', () => {
     expect(TmuxBackend.probeSessionForReadIsolation(NAME, { socketName, socketRoot, onUnknown }).probe).toBe(answer);
     expect(onUnknown).not.toHaveBeenCalled();
     expect(mockedExecFileSync.mock.calls.map(([command, argv]) => [command, argv])).toEqual([['tmux', hasSession]]);
+  });
+
+  it.skipIf(process.platform !== 'linux')('keeps authoritative dedicated-socket absence for a fresh cold selection', () => {
+    const root = mkdtempSync(join('/tmp', 'tmux-ri-cold-'));
+    const path = join(root, `tmux-${uid}`, socketName);
+    const stderr = Buffer.from(`error connecting to ${path} (No such file or directory)`);
+    mockedExecFileSync.mockImplementation(() => { throw err({ status: 1, stderr }); });
+    const onUnknown = vi.fn();
+    try {
+      const result = TmuxBackend.probeSessionForReadIsolation(NAME, {
+        socketName, socketRoot: root, reattachSelected: false, onUnknown,
+      });
+      expect(result.probe).toBe('missing');
+      expect(onUnknown).not.toHaveBeenCalled();
+      expect(mockedExecFileSync.mock.calls.map(([command, argv]) => [command, argv])).toEqual([
+        ['tmux', ['-S', path, 'has-session', '-t', NAME]],
+      ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('recovers after a transient strict probe failure on the same socket and session', () => {
