@@ -79,17 +79,22 @@ export default { ...original, test: { ...original.test, projects } };\n`);
       if (existsSync(verification)) cpSync(verification, join(directory, 'cleanup-verification.json'));
       if (options.archive) cpSync(archive, join(directory, 'explicit-evidence'), { recursive: true });
     }
-    if (observed.error) throw observed.error;
+    if (observed.error) {
+      throw new Error(`nested receiver runner failed: ${observed.error.message}\nstdout:\n${observed.stdout ?? ''}\nstderr:\n${observed.stderr ?? ''}`, { cause: observed.error });
+    }
     if (observed.signal || observed.status === null) throw new Error('nested native fixture did not reach a terminal exit');
     const exit = observed.status;
     expect(existsSync(output), 'the real correlation fixture must run and emit native JSON').toBe(true);
     const native = JSON.parse(readFileSync(output, 'utf8'));
-    expect(native.numPassedTests + native.numFailedTests).toBe(1);
+    const nestedFailures = native.testResults.flatMap((suite: any) => suite.assertionResults ?? [])
+      .flatMap((test: any) => test.failureMessages ?? []).join('\n');
+    const nestedDiagnostics = `nested failures:\n${nestedFailures}\nstdout:\n${observed.stdout ?? ''}\nstderr:\n${observed.stderr ?? ''}`;
+    expect(native.numPassedTests + native.numFailedTests, nestedDiagnostics).toBe(1);
     if (options.failFinish) {
       expect(exit).not.toBe(0); expect(native.numFailedTests, 'the intended finish fault must actually hit').toBe(1);
       expect(native.testResults.flatMap((suite: any) => suite.assertionResults).flatMap((test: any) => test.failureMessages ?? []).join('\n'))
         .toContain('synthetic-birth-fixture-finish-failure');
-    } else { expect(exit).toBe(0); expect(native.numPassedTests).toBe(1); }
+    } else { expect(exit, nestedDiagnostics).toBe(0); expect(native.numPassedTests, nestedDiagnostics).toBe(1); }
     expect(existsSync(join(cwd, 'probe-data')), 'default fixture data must never be created in cwd').toBe(false);
     expect(existsSync(verification), 'native child observes cleanup before the wrapper removes its home').toBe(true);
     const cleanup = JSON.parse(readFileSync(verification, 'utf8'));
