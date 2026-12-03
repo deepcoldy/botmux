@@ -20,11 +20,17 @@ vi.mock('../src/config.js', () => ({
 vi.mock('../src/utils/logger.js', () => ({
   logger: { info: vi.fn(), error: vi.fn(), debug: vi.fn(), warn: vi.fn() },
 }));
-const liveRegistry = vi.hoisted(() => ({ sessions: [] as unknown[] }));
+// Plain module holder instead of vi.hoisted: vi.hoisted is a vitest transform
+// primitive that the Bun leg cannot execute (the partition selector defers the
+// file and the allowlist gate then fails). The mock factories only close over
+// this binding and read it when a test calls the mocked functions, by which
+// time the module body has initialized it — the same deferred-read pattern as
+// the `tempDir` getter in the config mock above.
+const liveRegistryState: { sessions: unknown[] } = { sessions: [] };
 vi.mock('../src/core/worker-pool.js', () => ({
-  listActiveSessions: () => liveRegistry.sessions,
+  listActiveSessions: () => liveRegistryState.sessions,
   setActiveSessionsRegistry: (registry?: Map<string, unknown>) => {
-    liveRegistry.sessions = registry ? [...registry.values()] : [];
+    liveRegistryState.sessions = registry ? [...registry.values()] : [];
   },
 }));
 vi.mock('../src/services/frozen-card-store.js', () => ({ deleteFrozenCards: vi.fn() }));
@@ -139,12 +145,15 @@ describe('task-tree refresh keeps closed child rows via the real seam', () => {
       workerReady: true,
       lastScreenStatus: 'idle',
       pendingRepo: false,
+      tuiPromptCardId: undefined,
+      stuckWarningNonce: 42,
       busySinceAt: at - 60_000,
     } as never]]));
 
     const rows = listDispatchTreeSessionRows(new Set(['om_child']), tempDir);
     expect(rows[0]?.taskFacts).toMatchObject({
       status: 'idle', lastMessageAt: at - 1, busySinceAt: at - 60_000,
+      tuiPromptActive: true,
       lastTurn: { outcome: 'delivered', at },
     });
     const result = await cards().refresh(ORCH);

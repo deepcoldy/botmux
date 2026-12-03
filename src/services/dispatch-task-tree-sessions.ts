@@ -39,7 +39,7 @@ function projectTaskFacts(stored: Session, live: DaemonSession | undefined): Ses
     status: live ? liveRuntimeStatus(live) : persisted.status,
     closedAt: epochMs(persisted.closedAt),
     pendingRepo: live ? !!live.pendingRepo : undefined,
-    tuiPromptActive: live ? !!live.tuiPromptCardId : undefined,
+    tuiPromptActive: live ? (!!live.tuiPromptCardId || live.stuckWarningNonce !== undefined) : undefined,
     agentAttention: live?.agentAttention,
     busySinceAt: live?.busySinceAt,
     lastMessageAt: epochMs(persisted.lastMessageAt) ?? epochMs(live?.lastMessageAt),
