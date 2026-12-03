@@ -19,6 +19,7 @@ import { join } from 'node:path';
 import { openRotatedAppendLog } from '../utils/log-rotate.js';
 import { isStandaloneBinary, resolveEntrySpawn, type BotmuxEntry } from './self-spawn.js';
 import { scrubExternalMemberEnv } from '../utils/child-env.js';
+import { scrubSessionTempEnv } from './session-temp.js';
 import {
   canFleetIdentityProvePidReuse,
   isLinuxZombie,
@@ -961,16 +962,23 @@ export class FleetSupervisor {
     // (a sibling's CLI home, the dashboard app secret, the graceful sentinel).
     // A service needing its own data root must resolve it internally.
     let childEnv: NodeJS.ProcessEnv;
+    // The spawn cwd is decided here and reused below. The env scrub must resolve
+    // RELATIVE manifest values against this same cwd: a manifest can pair a
+    // relative session-shaped TMPDIR with its own absolute cwd, and resolving
+    // against the supervisor's cwd would let the value evade the layout check
+    // while the child resolves it back to the session scratch.
+    const childCwd = spec.external?.cwd ?? this.opts.cwd;
     if (spec.external) {
       childEnv = { ...this.opts.daemonEnv, ...(spec.external.env ?? {}) };
       scrubExternalMemberEnv(childEnv);
+      scrubSessionTempEnv(childEnv, childCwd);
     } else if (entry === 'daemon') {
       childEnv = { ...this.opts.daemonEnv, BOTMUX_BOT_INDEX: String(spec.botIndex) };
     } else {
       childEnv = { ...this.opts.daemonEnv };
     }
     const child = spawn(command, [...nodeArgs, ...args], {
-      cwd: spec.external?.cwd ?? this.opts.cwd,
+      cwd: childCwd,
       stdio,
       env: childEnv,
       windowsHide: true,

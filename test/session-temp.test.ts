@@ -3,15 +3,18 @@ import { createServer } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { EventEmitter } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
 import {
   applySessionTempEnv,
   cleanupSessionTempDir,
   cleanupSessionTempDirAfterExit,
   ensureSessionTempDir,
+  scrubSessionTempEnv,
   sessionTempDir,
   sweepOrphanSessionTempDirs,
 } from '../src/core/session-temp.js';
@@ -267,6 +270,208 @@ describe('session temp', () => {
     for (const key of ['TMPDIR', 'TMP', 'TEMP']) expect(client[key]).toBeUndefined();
     expect(client.PATH?.split(':')).toContain('/usr/bin');
     expect(env.TMPDIR).toBe('/session/scratch');
+  });
+});
+
+describe('scrubSessionTempEnv', () => {
+  const KEYS = ['TMPDIR', 'TMP', 'TEMP'] as const;
+  const envWith = (path: string): NodeJS.ProcessEnv => ({ TMPDIR: path, TMP: path, TEMP: path, KEEP_ME: 'yes' });
+
+  it('strips the scratch spelled through the current HOME alias and cache root', () => {
+    const home = homedir();
+    const data = dataDir();
+    const scratch = sessionTempDir(data, 'sess-same-home');
+    const env = envWith(scratch);
+    scrubSessionTempEnv(env);
+    for (const key of KEYS) expect(env[key], `${key} should be stripped`).toBeUndefined();
+    expect(env.KEEP_ME).toBe('yes');
+
+    const cacheSpelling = join(home, '.cache', 'botmux', 'session-tmp', 'ab', 'cd');
+    const cacheEnv = envWith(cacheSpelling);
+    scrubSessionTempEnv(cacheEnv);
+    for (const key of KEYS) expect(cacheEnv[key], `${key} cache spelling should be stripped`).toBeUndefined();
+  });
+
+  // Regression: a supported per-bot `env.HOME` override
+  // (core/per-bot-env.ts locks HOME as "may override, never unset") makes the
+  // nested `botmux plugin ...` process run with a HOME different from the one
+  // the worker used to mint the session scratch. The scrubber must recognise the
+  // path from its deterministic layout instead of recomputing roots from its
+  // own HOME.
+  it('strips a scratch minted under a different HOME (per-bot HOME override)', () => {
+    const workerHome = dataDir();
+    vi.stubEnv('HOME', workerHome);
+    const workerData = dataDir();
+    const scratchFromWorker = sessionTempDir(workerData, 'sess-home-override');
+    if (process.getuid) expect(scratchFromWorker).toMatch(new RegExp(`^/tmp/bm${process.getuid()}/[0-9a-f]{8}/[0-9a-f]{8}/[0-9a-f]{16}$`));
+
+    const overrideHome = dataDir();
+    vi.stubEnv('HOME', overrideHome);
+    const env = envWith(scratchFromWorker);
+    scrubSessionTempEnv(env);
+    for (const key of KEYS) {
+      expect(env[key], `${key} must be stripped despite the HOME mismatch`).toBeUndefined();
+    }
+    expect(env.KEEP_ME).toBe('yes');
+
+    const profile8 = createHash('sha256').update(resolve(workerData)).digest('hex').slice(0, 8);
+    const key16 = createHash('sha256').update('sess-home-override').digest('hex').slice(0, 16);
+    const cacheUnderWorker = join(workerHome, '.cache', 'botmux', 'session-tmp', profile8, key16);
+    const cacheEnv = envWith(cacheUnderWorker);
+    scrubSessionTempEnv(cacheEnv);
+    for (const key of KEYS) {
+      expect(cacheEnv[key], `${key} worker-cache spelling must be stripped under the override HOME`).toBeUndefined();
+    }
+  });
+
+  it('keeps operator TMPDIR values that are not botmux session paths', () => {
+    // Build the dynamic operator root under the platform-neutral system temp
+    // parent. On POSIX use /tmp literally: when this suite runs inside a
+    // botmux review session, os.tmpdir() is the session's own /tmp/bm<uid>
+    // alias and a fixture nested there would itself match the session layout.
+    const neutralTempParent = process.platform === 'win32' ? tmpdir() : '/tmp';
+    const operatorRoot = mkdtempSync(join(neutralTempParent, 'scrub-operator-'));
+    roots.push(operatorRoot);
+    const operatorPaths = [
+      join(operatorRoot, 'operator-tmp'),
+      join(operatorRoot, 'home', 'tmp', 'mine'),
+      '/var/tmp/operator',
+      '/tmp/ordinary-tmp',
+    ];
+    for (const path of operatorPaths) {
+      const env = envWith(path);
+      scrubSessionTempEnv(env);
+      for (const key of KEYS) expect(env[key], `${key}=${path} must be preserved`).toBe(path);
+      expect(env.KEEP_ME).toBe('yes');
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('leaves POSIX backslash filenames and hardcoded hub lookalikes untouched', () => {
+    // On POSIX backslash is a legal filename character, not a separator: these
+    // strings must not be recognised as the session-tmp layout.
+    const backslashPaths = [
+      '/srv/operator\\.cache\\botmux\\session-tmp\\custom',
+      '/tmp/bm0/00112233\\aabbccdd\\0011223344556677',
+    ];
+    for (const path of backslashPaths) {
+      const env = { TMPDIR: path, TMP: path, TEMP: path };
+      scrubSessionTempEnv(env);
+      for (const key of KEYS) expect(env[key], `backslash path ${path} must be preserved`).toBe(path);
+    }
+    const lookalike = '/tmp/bm0/not-hex/zz/qq';
+    const env = { TMPDIR: lookalike };
+    scrubSessionTempEnv(env);
+    expect(env.TMPDIR).toBe(lookalike);
+  });
+
+  it('leaves blank and whitespace-only values untouched', () => {
+    const env: NodeJS.ProcessEnv = { TMPDIR: '/tmp/x', TMP: '   ', TEMP: '' };
+    scrubSessionTempEnv(env);
+    expect(env.TMPDIR).toBe('/tmp/x');
+    expect(env.TMP).toBe('   ');
+    expect(env.TEMP).toBe('');
+  });
+
+  it.skipIf(process.platform === 'win32')('strips cache descendants even when a nested segment is named session-tmp', () => {
+    // R4 review 6141033366: checking only the LAST `session-tmp` segment let a
+    // same-named descendant shadow the real `.cache/botmux/session-tmp` root.
+    const workerHome = '/tmp/plugin-worker-home-wdfYCC';
+    const nestedPaths = [
+      `${workerHome}/.cache/botmux/session-tmp/2696fe33/9711a620ec764b1a/session-tmp/nested`,
+      `${workerHome}/.cache/botmux/session-tmp/2696fe33/9711a620ec764b1a/ordinary/session-tmp/nested`,
+      `${workerHome}/.cache/botmux/session-tmp/2696fe33/9711a620ec764b1a/session-tmp`,
+      // Legacy layout whose session segment is literally "session-tmp".
+      `${workerHome}/.cache/botmux/session-tmp/2696fe3344556677/session-tmp`,
+      // Ordinary descendant under the root still strips.
+      `${workerHome}/.cache/botmux/session-tmp/2696fe33/9711a620ec764b1a/whatever`,
+    ];
+    for (const path of nestedPaths) {
+      const env = { TMPDIR: path, TMP: path, TEMP: path };
+      scrubSessionTempEnv(env);
+      for (const key of KEYS) expect(env[key], `nested cache path ${path} must be stripped`).toBeUndefined();
+    }
+    // A bare `session-tmp` segment without the `.cache/botmux` prefix is not a
+    // botmux cache root and must be preserved.
+    const ordinaryNested = '/srv/ordinary/session-tmp/nested';
+    const kept = { TMPDIR: ordinaryNested };
+    scrubSessionTempEnv(kept);
+    expect(kept.TMPDIR).toBe(ordinaryNested);
+  });
+
+  it.skipIf(!process.getuid)('validates hub hex segments against the current uid', () => {
+    const hub = `/tmp/bm${process.getuid!()}`;
+    const malformed = `${hub}/not-hex/zz/qq`;
+    const malformedEnv = { TMPDIR: malformed };
+    scrubSessionTempEnv(malformedEnv);
+    expect(malformedEnv.TMPDIR).toBe(malformed);
+
+    const wellFormed = `${hub}/00112233/aabbccdd/0011223344556677`;
+    const wellFormedEnv = { TMPDIR: wellFormed };
+    scrubSessionTempEnv(wellFormedEnv);
+    expect(wellFormedEnv.TMPDIR).toBeUndefined();
+  });
+
+  it.skipIf(!process.getuid)('resolves relative values against the supplied child cwd', () => {
+    const suffix = `bm${process.getuid!()}/d8576815/ada5f69d/abe633f3a47a2758`;
+    // A manifest pairing cwd=/tmp with this relative value resolves to the real
+    // session scratch in the child; the scrub must use that cwd base.
+    const poisoned = { TMPDIR: suffix, TMP: suffix, TEMP: suffix };
+    scrubSessionTempEnv(poisoned, '/tmp');
+    for (const key of KEYS) expect(poisoned[key], 'relative session spelling under child cwd must be stripped').toBeUndefined();
+
+    // A relative value resolving to an ordinary directory is kept.
+    const ordinary = { TMPDIR: './operator-tmp' };
+    scrubSessionTempEnv(ordinary, '/tmp');
+    expect(ordinary.TMPDIR).toBe('./operator-tmp');
+
+    // Absolute values are recognised structurally regardless of the cwd base.
+    const absolute = { TMPDIR: `/tmp/${suffix}` };
+    scrubSessionTempEnv(absolute, '/nonexistent-scrub-cwd');
+    expect(absolute.TMPDIR).toBeUndefined();
+  });
+
+  // R5 review 6142159327: the `cwd = process.cwd()` default parameter was
+  // evaluated eagerly on every call, so a process whose cwd had been deleted
+  // threw uv_cwd even for absolute TMPDIR or an empty env (a fleet supervisor
+  // started from a since-removed checkout hits this on the next env scrub).
+  // Run the probe in an independent child that deletes its OWN cwd; the test
+  // runner's cwd is never removed.
+  it.skipIf(process.platform === 'win32')('does not read process.cwd() eagerly when the cwd was deleted', () => {
+    const modulePath = fileURLToPath(new URL('../src/core/session-temp.js', import.meta.url));
+    const probeSource = `
+      import { mkdtempSync, rmSync } from 'node:fs';
+      import { tmpdir } from 'node:os';
+      import { join } from 'node:path';
+      import { scrubSessionTempEnv } from ${JSON.stringify(modulePath)};
+      const dir = mkdtempSync(join(tmpdir(), 'uv-cwd-probe-'));
+      process.chdir(dir);
+      rmSync(dir, { recursive: true, force: true });
+      const out = { phases: {} };
+      try {
+        scrubSessionTempEnv({ TMPDIR: '/tmp/absolute-operator-tmp', TMP: '/tmp/absolute-operator-tmp', TEMP: '/tmp/absolute-operator-tmp' });
+        out.phases.absolute = 'ok';
+      } catch (e) { out.phases.absolute = String((e && e.code) || e); }
+      try {
+        scrubSessionTempEnv({});
+        out.phases.empty = 'ok';
+      } catch (e) { out.phases.empty = String((e && e.code) || e); }
+      try {
+        const env = { TMPDIR: '/tmp/absolute-operator-tmp' };
+        scrubSessionTempEnv(env);
+        out.phases.absoluteKept = env.TMPDIR;
+      } catch (e) { out.phases.absoluteKept = 'THREW:' + String((e && e.code) || e); }
+      console.log('PROBE_RESULT ' + JSON.stringify(out));
+    `;
+    const probe = spawnSyncTsEvalWithRepoImports(probeSource, { encoding: 'utf8', timeout: 60_000 });
+    expect(probe.status, `probe failed: ${probe.stderr}`).toBe(0);
+    const line = (probe.stdout ?? '').split('\n').map((l) => l.trim()).find((l) => l.startsWith('PROBE_RESULT '));
+    expect(line, `no probe result; stdout=${probe.stdout} stderr=${probe.stderr}`).toBeTruthy();
+    const result = JSON.parse(line!.slice('PROBE_RESULT '.length)) as {
+      phases: Record<string, string>;
+    };
+    expect(result.phases.absolute, `absolute TMPDIR scrub must not touch cwd: ${JSON.stringify(result)}`).toBe('ok');
+    expect(result.phases.empty, `empty env must not touch cwd: ${JSON.stringify(result)}`).toBe('ok');
+    expect(result.phases.absoluteKept).toBe('/tmp/absolute-operator-tmp');
   });
 });
 
