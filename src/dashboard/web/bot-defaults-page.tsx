@@ -5124,7 +5124,6 @@ function OncallImprovementSection({ bot, patchBot, active }: { bot: BotDefaultsR
   const [pages, setPages] = useState<string[]>([]);
   const before = pages.at(-1);
   const working = bot.defaultOncall?.enabled === true;
-  const headers = { 'x-botmux-oncall-browser': browser, ...controlCsrfHeaders() };
 
   useEffect(() => {
     if (!active || busy) return;
@@ -5149,6 +5148,7 @@ function OncallImprovementSection({ bot, patchBot, active }: { bot: BotDefaultsR
     setBusy(true); setNotice(''); setAuthUrl('');
     try {
       const saved = command === 'save';
+      const headers = { 'x-botmux-oncall-browser': browser, ...controlCsrfHeaders() };
       const result = await sendJson(saved ? 'PUT' : 'POST', saved ? url : `${url}/${command}`, body, headers);
       if (command === 'rollback' && Array.isArray(result.body?.proposals)) {
         setView(result.body);
@@ -5198,7 +5198,7 @@ function OncallImprovementSection({ bot, patchBot, active }: { bot: BotDefaultsR
         <input value={draft.timezone} list="oncall-improvement-timezones" disabled={disabled}
           onChange={e => setDraft({ ...draft, timezone: e.currentTarget.value })} /></label>
       <datalist id="oncall-improvement-timezones">
-        {['UTC', ...Intl.supportedValuesOf('timeZone')].map(zone => <option key={zone} value={zone} />)}
+        {Array.from(new Set(['UTC', ...Intl.supportedValuesOf('timeZone')])).map(zone => <option key={zone} value={zone} />)}
       </datalist>
     </div>
     <div className="oncall-improve-status" role="status">
