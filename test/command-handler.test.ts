@@ -2312,8 +2312,9 @@ describe('PASSTHROUGH_COMMANDS set', () => {
     }
 
     // Bare selector-modal commands are blocked; parameterized calls stay allowed.
-    expect(resolveAdapterArgRequiredPassthroughCommands('app-1', 'antigravity'))
-      .toEqual(expect.arrayContaining(['/model', '/effort', '/plugin']));
+    // Authenticated real-PTY matrix on agy 1.5.22 confirms all three bare forms
+    // open esc-close modals in the production fleet state.
+    expect(resolveAdapterArgRequiredPassthroughCommands('app-1', 'antigravity')).toEqual(['/model', '/effort', '/plugin']);
     for (const cmd of ['/model', '/effort', '/plugin']) {
       expect(classifyPassthroughRequiresArgs(cmd, cmd, 'app-1', 'antigravity')).toEqual({
         kind: 'requires_args',
@@ -2329,6 +2330,21 @@ describe('PASSTHROUGH_COMMANDS set', () => {
     expect(classifyPassthroughRequiresArgs('/model', '/model gemini-3.1-pro', 'app-1', 'antigravity')).toBeUndefined();
     expect(classifyPassthroughRequiresArgs('/effort', '/effort high', 'app-1', 'antigravity')).toBeUndefined();
     expect(classifyPassthroughRequiresArgs('/plugin', '/plugin list', 'app-1', 'antigravity')).toBeUndefined();
+
+    // Transport-aware adapter capabilities: the ACP adapter is runner-framed and
+    // declares no TUI modal lists, so ACP sessions keep /usage and bare /model.
+    expect(resolveAdapterExcludedPassthroughCommands('app-1', 'antigravity', 'acp')).toEqual([]);
+    expect(resolveAdapterArgRequiredPassthroughCommands('app-1', 'antigravity', 'acp')).toEqual([]);
+    const agyAcp = resolvePassthroughCommands('app-1', 'antigravity', true, 'acp');
+    expect(agyAcp.has('/usage')).toBe(true);
+    expect(agyAcp.has('/model')).toBe(true);
+    expect(classifyBlockedPassthroughCommand('/usage', 'app-1', 'antigravity', 'acp')).toBeUndefined();
+    expect(classifyPassthroughRequiresArgs('/model', '/model', 'app-1', 'antigravity', 'acp')).toBeUndefined();
+    expect(classifyBlockedPassthroughCommand('/usage', 'app-1', 'antigravity', 'terminal')).toEqual({
+      kind: 'excluded_by_adapter',
+      cmd: '/usage',
+      cliId: 'antigravity',
+    });
 
     // Zero breaking change for other interactive CLIs.
     for (const otherCli of ['claude-code', 'codex', 'seed', 'relay', 'pi', 'traex', 'zcode']) {
@@ -2376,6 +2392,38 @@ describe('PASSTHROUGH_COMMANDS set', () => {
         .toContain('/term');
       expect(formatBlockedPassthroughReply({ kind: 'requires_args', cmd: '/model', cliId: 'antigravity' }, 'zh'))
         .toContain('/model <模型名>');
+    } finally {
+      vi.mocked(getBot).mockImplementation(previous);
+    }
+  });
+
+  it('matches a disabled command family by first token for card-style full invocations', () => {
+    // Reply-card model picker passes the full `/model <slug>` string as `cmd`;
+    // normalizing the whole string would turn it into `/model-gpt-test` and miss
+    // a `disabledPassthroughCommands: ['/model']` entry (R1 blocker 1).
+    const previous = vi.mocked(getBot).getMockImplementation()!;
+    const bot = defaultGetBot('app-1');
+    try {
+      bot.config.disabledPassthroughCommands = ['/model'];
+      vi.mocked(getBot).mockReturnValue(bot);
+
+      expect(classifyBlockedPassthroughCommand('/model gpt-test', 'app-1')).toEqual({
+        kind: 'disabled_by_bot',
+        cmd: '/model',
+        cliId: 'claude-code',
+      });
+      expect(classifyBlockedPassthroughCommand('/model gemini-3.1-pro --reasoning=high', 'app-1')).toEqual({
+        kind: 'disabled_by_bot',
+        cmd: '/model',
+        cliId: 'claude-code',
+      });
+      expect(classifyBlockedPassthroughCommand('/model', 'app-1')).toEqual({
+        kind: 'disabled_by_bot',
+        cmd: '/model',
+        cliId: 'claude-code',
+      });
+      // Unrelated command families are unaffected.
+      expect(classifyBlockedPassthroughCommand('/modelx', 'app-1')).toBeUndefined();
     } finally {
       vi.mocked(getBot).mockImplementation(previous);
     }

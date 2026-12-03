@@ -220,6 +220,18 @@ import { runGroupContextSlashCommand } from './group-context-command.js';
 // unchanged.
 import { DAEMON_COMMANDS, PASSTHROUGH_COMMANDS, normalizePassthroughCommand, parseCustomPassthroughInput, cliHasNoRawPassthroughSurface, slashInvocationHasArgs } from './passthrough-commands.js';
 export { DAEMON_COMMANDS, PASSTHROUGH_COMMANDS };
+import { antigravityTransport } from '../services/antigravity-transport.js';
+
+/** Resolve the Antigravity transport for adapter-capability display/routing;
+ *  an invalid env value fails safe to the terminal TUI rules (the wedge
+ *  protection stays on). Non-Antigravity CLIs never pass the result through. */
+function guardTransportFromEnv(env?: Readonly<Record<string, string>>): 'terminal' | 'acp' {
+  try {
+    return antigravityTransport(env);
+  } catch {
+    return 'terminal';
+  }
+}
 
 /**
  * Daemon commands that act on the chat itself rather than opening a
@@ -277,6 +289,7 @@ function resolveAdapterPassthroughList(
   field: 'defaultPassthroughCommands' | 'excludedPassthroughCommands' | 'passthroughCommandsRequiringArgs',
   larkAppId?: string,
   cliIdOverride?: string,
+  transport?: 'terminal' | 'acp',
 ): string[] {
   if (!larkAppId && !cliIdOverride) return [];
   try {
@@ -284,7 +297,14 @@ function resolveAdapterPassthroughList(
     const cliId = (cliIdOverride ?? bot?.config.cliId) as CliId | undefined;
     if (!cliId) return [];
     const cliPathOverride = bot && cliId === bot.config.cliId ? bot.config.cliPathOverride : undefined;
-    const adapter = createCliAdapterSync(cliId, cliPathOverride);
+    // Antigravity's ACP adapter is runner-framed and declares no TUI modal
+    // lists; resolving the terminal adapter for an ACP session would wrongly
+    // apply the modal guards. The transport must match the running session.
+    const adapter = createCliAdapterSync(
+      cliId,
+      cliPathOverride,
+      cliId === 'antigravity' && transport ? { antigravityTransport: transport } : undefined,
+    );
     const normalized = (adapter[field] ?? [])
       .map(normalizePassthroughCommand)
       .filter((c): c is string => !!c);
@@ -294,16 +314,16 @@ function resolveAdapterPassthroughList(
   }
 }
 
-export function resolveAdapterDefaultPassthroughCommands(larkAppId?: string, cliIdOverride?: string): string[] {
-  return resolveAdapterPassthroughList('defaultPassthroughCommands', larkAppId, cliIdOverride);
+export function resolveAdapterDefaultPassthroughCommands(larkAppId?: string, cliIdOverride?: string, transport?: 'terminal' | 'acp'): string[] {
+  return resolveAdapterPassthroughList('defaultPassthroughCommands', larkAppId, cliIdOverride, transport);
 }
 
-export function resolveAdapterExcludedPassthroughCommands(larkAppId?: string, cliIdOverride?: string): string[] {
-  return resolveAdapterPassthroughList('excludedPassthroughCommands', larkAppId, cliIdOverride);
+export function resolveAdapterExcludedPassthroughCommands(larkAppId?: string, cliIdOverride?: string, transport?: 'terminal' | 'acp'): string[] {
+  return resolveAdapterPassthroughList('excludedPassthroughCommands', larkAppId, cliIdOverride, transport);
 }
 
-export function resolveAdapterArgRequiredPassthroughCommands(larkAppId?: string, cliIdOverride?: string): string[] {
-  return resolveAdapterPassthroughList('passthroughCommandsRequiringArgs', larkAppId, cliIdOverride);
+export function resolveAdapterArgRequiredPassthroughCommands(larkAppId?: string, cliIdOverride?: string, transport?: 'terminal' | 'acp'): string[] {
+  return resolveAdapterPassthroughList('passthroughCommandsRequiringArgs', larkAppId, cliIdOverride, transport);
 }
 
 export function resolveBotDisabledPassthroughCommands(larkAppId?: string): Set<string> {
@@ -342,7 +362,7 @@ export function resolveBotDisabledPassthroughCommands(larkAppId?: string): Set<s
  * cycle). Re-exported here so existing callers are unaffected. */
 export { cliHasNoRawPassthroughSurface } from './passthrough-commands.js';
 
-export function resolvePassthroughCommands(larkAppId?: string, cliIdOverride?: string, includeCustom = true): Set<string> {
+export function resolvePassthroughCommands(larkAppId?: string, cliIdOverride?: string, includeCustom = true, transport?: 'terminal' | 'acp'): Set<string> {
   const effective = new Set(PASSTHROUGH_COMMANDS);
   if (!larkAppId && !cliIdOverride) return effective;
   // Resolve the EFFECTIVE CLI once and thread it through every layer below
@@ -372,10 +392,10 @@ export function resolvePassthroughCommands(larkAppId?: string, cliIdOverride?: s
   // typed command never reaches a slash parser. Keep all of these on the
   // normal structured turn path.
   if (cliHasNoRawPassthroughSurface(effectiveCliId)) return new Set();
-  for (const c of resolveAdapterDefaultPassthroughCommands(larkAppId, effectiveCliId)) {
+  for (const c of resolveAdapterDefaultPassthroughCommands(larkAppId, effectiveCliId, transport)) {
     effective.add(c);
   }
-  for (const c of resolveAdapterExcludedPassthroughCommands(larkAppId, effectiveCliId)) {
+  for (const c of resolveAdapterExcludedPassthroughCommands(larkAppId, effectiveCliId, transport)) {
     effective.delete(c);
   }
   if (includeCustom && larkAppId) {
@@ -414,6 +434,20 @@ function resolveEffectiveCliId(larkAppId?: string, cliIdOverride?: string): stri
 }
 
 /**
+ * Command-family identity for guard matching. Callers pass either the bare
+ * token the router extracted (`/model`) or a FULL invocation — the reply-card
+ * model picker calls the delivery seam with `/model <slug>` as `cmd`.
+ * Classification must match the command family: take the first whitespace
+ * token and normalize that, so arguments are never folded into the name
+ * (`/model gpt-test` must stay `/model`, not become `/model-gpt-test` and slip
+ * past a `disabledPassthroughCommands: ['/model']` entry).
+ */
+function normalizeCommandToken(cmd: string): string | null {
+  const token = cmd.trim().split(/\s+/)[0] ?? '';
+  return normalizePassthroughCommand(token);
+}
+
+/**
  * Determine why a slash command not in the effective passthrough set should be
  * intercepted with a friendly notice instead of forwarded to the CLI as plain
  * conversation text:
@@ -422,6 +456,9 @@ function resolveEffectiveCliId(larkAppId?: string, cliIdOverride?: string): stri
  *    Antigravity's blocking interactive TUI modals `/usage`, `/context`,
  *    `/mcp`, `/diff`) and not re-enabled via `customPassthroughCommands`.
  *
+ * `transport` selects the adapter capability set for the session's actual
+ * transport (Antigravity ACP is runner-framed and declares no TUI lists).
+ *
  * CLIs with no raw passthrough surface (`codex-app`, `riff`, …) always return
  * undefined so their structured-turn forwarding semantics stay untouched.
  */
@@ -429,18 +466,19 @@ export function classifyBlockedPassthroughCommand(
   cmd: string,
   larkAppId?: string,
   cliIdOverride?: string,
+  transport?: 'terminal' | 'acp',
 ): Extract<PassthroughBlockDecision, { kind: 'disabled_by_bot' | 'excluded_by_adapter' }> | undefined {
   const effectiveCliId = resolveEffectiveCliId(larkAppId, cliIdOverride);
   if (cliHasNoRawPassthroughSurface(effectiveCliId)) return undefined;
-  const normalized = normalizePassthroughCommand(cmd);
+  const normalized = normalizeCommandToken(cmd);
   if (!normalized) return undefined;
   if (resolveBotDisabledPassthroughCommands(larkAppId).has(normalized)) {
     return { kind: 'disabled_by_bot', cmd: normalized, cliId: effectiveCliId };
   }
   if (
     effectiveCliId
-    && resolveAdapterExcludedPassthroughCommands(larkAppId, effectiveCliId).includes(normalized)
-    && !resolvePassthroughCommands(larkAppId, effectiveCliId).has(normalized)
+    && resolveAdapterExcludedPassthroughCommands(larkAppId, effectiveCliId, transport).includes(normalized)
+    && !resolvePassthroughCommands(larkAppId, effectiveCliId, true, transport).has(normalized)
   ) {
     return { kind: 'excluded_by_adapter', cmd: normalized, cliId: effectiveCliId };
   }
@@ -450,20 +488,23 @@ export function classifyBlockedPassthroughCommand(
 /**
  * Determine whether a passthrough command must be blocked because it was sent
  * without arguments on an adapter where the bare form opens a blocking TUI
- * modal (e.g. Antigravity's bare `/model`, `/effort`, `/plugin`).
+ * modal (Antigravity's bare `/model`, `/effort`, `/plugin` on agy 1.5.22 in
+ * the authenticated fleet state — see the adapter declaration for the PTY
+ * evidence and the degraded-probe caveat).
  */
 export function classifyPassthroughRequiresArgs(
   cmd: string,
   content: string,
   larkAppId?: string,
   cliIdOverride?: string,
+  transport?: 'terminal' | 'acp',
 ): Extract<PassthroughBlockDecision, { kind: 'requires_args' }> | undefined {
   const effectiveCliId = resolveEffectiveCliId(larkAppId, cliIdOverride);
   if (!effectiveCliId || cliHasNoRawPassthroughSurface(effectiveCliId)) return undefined;
-  const normalized = normalizePassthroughCommand(cmd);
+  const normalized = normalizeCommandToken(cmd);
   if (!normalized) return undefined;
   if (slashInvocationHasArgs(content)) return undefined;
-  if (resolveAdapterArgRequiredPassthroughCommands(larkAppId, effectiveCliId).includes(normalized)) {
+  if (resolveAdapterArgRequiredPassthroughCommands(larkAppId, effectiveCliId, transport).includes(normalized)) {
     return { kind: 'requires_args', cmd: normalized, cliId: effectiveCliId };
   }
   return undefined;
@@ -8240,14 +8281,19 @@ export async function handleCommand(
         // early empty return here and skip filesystem discovery (the runner
         // protocols reject raw input; ebsd requires its service-user envelope).
         const noPassthrough = cliHasNoRawPassthroughSurface(effectiveCliId);
-        const adapterExcluded = noPassthrough ? new Set<string>() : new Set(resolveAdapterExcludedPassthroughCommands(larkAppId, effectiveCliId));
+        // Transport must match the live session's frozen spawn env (then the bot
+        // config): an Antigravity ACP session has no TUI modal lists to show.
+        const listTransport = effectiveCliId === 'antigravity'
+          ? guardTransportFromEnv(ds?.initConfig?.env ?? botCfg?.env)
+          : undefined;
+        const adapterExcluded = noPassthrough ? new Set<string>() : new Set(resolveAdapterExcludedPassthroughCommands(larkAppId, effectiveCliId, listTransport));
         const botDisabled = noPassthrough ? new Set<string>() : resolveBotDisabledPassthroughCommands(larkAppId);
         const builtin = noPassthrough
           ? []
           : [...PASSTHROUGH_COMMANDS].filter(c => !adapterExcluded.has(c) && !botDisabled.has(c));
         const adapterDefaults = noPassthrough
           ? []
-          : resolveAdapterDefaultPassthroughCommands(larkAppId, effectiveCliId).filter(c => !adapterExcluded.has(c) && !botDisabled.has(c));
+          : resolveAdapterDefaultPassthroughCommands(larkAppId, effectiveCliId, listTransport).filter(c => !adapterExcluded.has(c) && !botDisabled.has(c));
         // 只展示「实际生效」的 custom 命令：用与 resolvePassthroughCommands 同一套
         // normalize 过滤掉手写 bots.json 里遮蔽 daemon 命令 / 非法 / 被 disabled 覆盖的项
         // （parser 出于兼容会保留它们，但路由会丢弃），避免 `/status` 之类被展示成可用却走 daemon。
@@ -8265,7 +8311,11 @@ export async function handleCommand(
         let cliAdapter;
         if (!noPassthrough) {
           try {
-            cliAdapter = createCliAdapterSync(effectiveCliId, adapterPathOverride);
+            cliAdapter = createCliAdapterSync(
+              effectiveCliId,
+              adapterPathOverride,
+              effectiveCliId === 'antigravity' && listTransport ? { antigravityTransport: listTransport } : undefined,
+            );
           } catch (err) {
             logger.warn(`[${logTag}] /list-slash-command could not create adapter for ${effectiveCliId}: ${err instanceof Error ? err.message : String(err)}`);
           }
@@ -8293,7 +8343,11 @@ export async function handleCommand(
           ? sessionCliDisplayName(ds)
           : configuredRuntimeDisplayName(botCfg?.cliRuntime)
             ?? getCliDisplayName(botCfg?.cliId ?? 'claude-code');
-        const passthroughCommands = [...resolvePassthroughCommands(helpAppId, ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId)];
+        const helpCliIdForPassthrough = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId;
+        const helpTransport = helpCliIdForPassthrough === 'antigravity'
+          ? guardTransportFromEnv(ds?.initConfig?.env ?? botCfg?.env)
+          : undefined;
+        const passthroughCommands = [...resolvePassthroughCommands(helpAppId, helpCliIdForPassthrough, true, helpTransport)];
         const delegatedCommands = sessionDelegatedSlashCommands(botCfg, ds, config.daemon.backendType);
         const helpCliId = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId ?? botCfg?.cliId ?? '';
         const help = [

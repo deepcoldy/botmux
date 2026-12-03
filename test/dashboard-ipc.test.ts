@@ -15278,4 +15278,23 @@ describe('Dashboard default CLI passthrough configuration', () => {
     }
     expect(body.disabledPassthroughCommands).toBe('');
   });
+
+  it('keeps Antigravity modal commands in defaultPassthroughCommands for ACP transport', async () => {
+    const appId = 'app_agy_acp_defaults';
+    registerBot({
+      larkAppId: appId,
+      larkAppSecret: 'fixture',
+      cliId: 'antigravity',
+      env: { AGY_BOTMUX_TRANSPORT: 'acp' },
+    });
+    setLarkAppId(appId);
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+    const response = await fetch(`http://127.0.0.1:${handle.port}/api/bot-default-oncall`);
+    expect(response.status).toBe(200);
+    const body = await response.json() as any;
+    // The ACP adapter is runner-framed and declares no TUI modal exclusions.
+    for (const modalCmd of ['/usage', '/context', '/mcp', '/diff', '/model']) {
+      expect(body.defaultPassthroughCommands).toContain(modalCmd);
+    }
+  });
 });

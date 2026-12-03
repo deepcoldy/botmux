@@ -6,6 +6,8 @@ import {
   classifyBlockedPassthroughCommand,
   classifyPassthroughRequiresArgs,
   formatBlockedPassthroughReply,
+  resolveAdapterArgRequiredPassthroughCommands,
+  resolveAdapterExcludedPassthroughCommands,
   resolvePassthroughCommands,
 } from '../src/core/command-handler.js';
 import { classifySlash } from '../src/core/command-router.js';
@@ -20,6 +22,7 @@ function setupBot(overrides: {
   lang?: 'zh' | 'en';
   customPassthroughCommands?: string[];
   disabledPassthroughCommands?: string[];
+  env?: Record<string, string>;
 } = {}) {
   __testOnly_resetBotRegistry();
   registerBot({
@@ -29,6 +32,7 @@ function setupBot(overrides: {
     lang: overrides.lang ?? 'zh',
     customPassthroughCommands: overrides.customPassthroughCommands,
     disabledPassthroughCommands: overrides.disabledPassthroughCommands,
+    env: overrides.env,
   });
   const bot = getBot(APP_ID);
   const replySpy = vi.fn(async () => ({ code: 0, data: { message_id: 'om_reply' } }));
@@ -145,47 +149,151 @@ describe('Antigravity passthrough modal guard & bot-level disable', () => {
     },
   );
 
-  it.each([
-    ['/model', '/model gemini-3.1-pro'],
-    ['/effort', '/effort high'],
-    ['/plugin', '/plugin list'],
-  ])(
-    'blocks bare Antigravity selector command %s while allowing parameterized %s',
-    async (bare, withArg) => {
-      const { replySpy } = setupBot({ cliId: 'antigravity', lang: 'zh' });
-      const ds = liveSession('antigravity');
+  it('blocks bare Antigravity selector command /model while allowing parameterized and card-shaped invocations', async () => {
+    const { replySpy } = setupBot({ cliId: 'antigravity', lang: 'zh' });
+    const ds = liveSession('antigravity');
+    expect(classifyPassthroughRequiresArgs('/model', '/model', APP_ID, 'antigravity')).toEqual({
+      kind: 'requires_args',
+      cmd: '/model',
+      cliId: 'antigravity',
+    });
+    expect(classifyPassthroughRequiresArgs('/model', '/model gemini-3.1-pro', APP_ID, 'antigravity')).toBeUndefined();
+
+    const blocked = deliverPassthrough(ds, '/model', '/model', 'om_root', APP_ID, {
+      messageId: 'om_bare',
+      replyRootId: 'om_root',
+      senderOpenId: 'ou_owner',
+      senderIsBot: false,
+      substitute: false,
+    });
+    expect(blocked).toBe(false);
+    expect(ds.worker!.send).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(replySpy).toHaveBeenCalledTimes(1));
+
+    // Reply-card model picker calls deliverPassthroughCommand(ds, '/model <slug>', …)
+    // with the FULL string as both cmd and content (card-handler reply_model_pick).
+    const allowed = deliverPassthrough(ds, '/model gemini-3.1-pro', '/model gemini-3.1-pro', 'om_root', APP_ID, {
+      messageId: 'om_arg',
+      replyRootId: 'om_root',
+      senderOpenId: 'ou_owner',
+      senderIsBot: false,
+      substitute: false,
+    });
+    expect(allowed).toBe(true);
+    expect(ds.worker!.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'raw_input',
+      content: '/model gemini-3.1-pro',
+    }));
+  });
+
+  it('guards all three bare selector commands on agy 1.5.22 authenticated PTY; parameterized forms pass', () => {
+    setupBot({ cliId: 'antigravity' });
+    // Real-PTY matrix on agy 1.5.22 with the authenticated fleet HOME:
+    // bare /model → Switch Model, bare /effort → Set Effort, bare /plugin →
+    // Plugins (all esc-close modals); `/effort high` and `/plugin list` run
+    // inline. (A dummy-credential isolated HOME degrades these to unknown/hint.)
+    expect(resolveAdapterArgRequiredPassthroughCommands(APP_ID, 'antigravity')).toEqual(['/model', '/effort', '/plugin']);
+    for (const bare of ['/model', '/effort', '/plugin']) {
       expect(classifyPassthroughRequiresArgs(bare, bare, APP_ID, 'antigravity')).toEqual({
         kind: 'requires_args',
         cmd: bare,
         cliId: 'antigravity',
       });
-      expect(classifyPassthroughRequiresArgs(bare, withArg, APP_ID, 'antigravity')).toBeUndefined();
+      expect(classifyPassthroughRequiresArgs(bare, `${bare}   `, APP_ID, 'antigravity')).toEqual({
+        kind: 'requires_args',
+        cmd: bare,
+        cliId: 'antigravity',
+      });
+    }
+    expect(classifyPassthroughRequiresArgs('/model', '/model gemini-3.1-pro', APP_ID, 'antigravity')).toBeUndefined();
+    expect(classifyPassthroughRequiresArgs('/effort', '/effort high', APP_ID, 'antigravity')).toBeUndefined();
+    expect(classifyPassthroughRequiresArgs('/plugin', '/plugin list', APP_ID, 'antigravity')).toBeUndefined();
+    // The commands themselves stay in the effective passthrough set.
+    for (const cmd of ['/model', '/effort', '/plugin']) {
+      expect(resolvePassthroughCommands(APP_ID, 'antigravity').has(cmd)).toBe(true);
+    }
+  });
 
-      const blocked = deliverPassthrough(ds, bare, bare, 'om_root', APP_ID, {
-        messageId: 'om_bare',
+  it('denies the whole /model family when /model is disabled, including card-style full invocation', async () => {
+    const { replySpy } = setupBot({
+      cliId: 'antigravity',
+      disabledPassthroughCommands: ['/model'],
+    });
+    const ds = liveSession('antigravity');
+    // Token-level classification must see `/model`, not normalize the argument
+    // into a fake `/model-gpt-test` command name.
+    expect(classifyBlockedPassthroughCommand('/model gpt-test', APP_ID, 'antigravity')).toEqual({
+      kind: 'disabled_by_bot',
+      cmd: '/model',
+      cliId: 'antigravity',
+    });
+    for (const full of ['/model gpt-test', '/model gemini-3.1-pro --reasoning=high']) {
+      const sendsBefore = (ds.worker!.send as ReturnType<typeof vi.fn>).mock.calls.length;
+      const accepted = deliverPassthrough(ds, full, full, 'om_root', APP_ID, {
+        messageId: `om_card_${full.length}_${sendsBefore}`,
         replyRootId: 'om_root',
         senderOpenId: 'ou_owner',
         senderIsBot: false,
         substitute: false,
       });
-      expect(blocked).toBe(false);
-      expect(ds.worker!.send).not.toHaveBeenCalled();
-      await vi.waitFor(() => expect(replySpy).toHaveBeenCalledTimes(1));
+      expect(accepted).toBe(false);
+      expect(ds.worker!.send).toHaveBeenCalledTimes(sendsBefore);
+    }
+    await vi.waitFor(() => expect(replySpy).toHaveBeenCalledTimes(2));
+    const sentContent = String((replySpy.mock.calls[0] as any[])[0]?.data?.content ?? '');
+    expect(sentContent).toContain('/model');
+    expect(sentContent).toContain('disabledPassthroughCommands');
+  });
 
-      const allowed = deliverPassthrough(ds, bare, withArg, 'om_root', APP_ID, {
-        messageId: 'om_arg',
-        replyRootId: 'om_root',
-        senderOpenId: 'ou_owner',
-        senderIsBot: false,
-        substitute: false,
-      });
-      expect(allowed).toBe(true);
-      expect(ds.worker!.send).toHaveBeenCalledWith(expect.objectContaining({
-        type: 'raw_input',
-        content: withArg,
-      }));
-    },
-  );
+  it('does not apply terminal TUI modal guards to Antigravity ACP (runner-framed) sessions', async () => {
+    const { replySpy } = setupBot({
+      cliId: 'antigravity',
+      lang: 'zh',
+      env: { AGY_BOTMUX_TRANSPORT: 'acp' },
+    });
+    const ds = liveSession('antigravity');
+    // The ACP adapter (antigravity-acp.ts, runnerFramedInput) declares no modal lists.
+    expect(resolveAdapterExcludedPassthroughCommands(APP_ID, 'antigravity', 'acp')).toEqual([]);
+    expect(resolveAdapterArgRequiredPassthroughCommands(APP_ID, 'antigravity', 'acp')).toEqual([]);
+    const acpSet = resolvePassthroughCommands(APP_ID, 'antigravity', true, 'acp');
+    expect(acpSet.has('/usage')).toBe(true);
+    expect(acpSet.has('/model')).toBe(true);
+    expect(classifyBlockedPassthroughCommand('/usage', APP_ID, 'antigravity', 'acp')).toBeUndefined();
+    expect(classifyPassthroughRequiresArgs('/model', '/model', APP_ID, 'antigravity', 'acp')).toBeUndefined();
+    // Router keeps these on the passthrough lane for the ACP framed turn.
+    const decision = classifySlash({
+      cliId: 'antigravity',
+      text: '/usage',
+      context: 'thread',
+      phase: 'ready',
+      passthrough: acpSet,
+      coldStartPassthrough: new Set(),
+      senderIsBot: false,
+      acceptSlashFromBots: true,
+    });
+    expect(decision).toEqual({ kind: 'passthrough', cmd: '/usage', content: '/usage', delivery: 'to_session' });
+    // The delivery seam resolves transport from the registered bot env (the fake
+    // session has no initConfig), so the ACP command reaches the worker.
+    const accepted = deliverPassthrough(ds, '/usage', '/usage', 'om_root', APP_ID, {
+      messageId: 'om_acp',
+      replyRootId: 'om_root',
+      senderOpenId: 'ou_owner',
+      senderIsBot: false,
+      substitute: false,
+    });
+    expect(accepted).toBe(true);
+    expect(ds.worker!.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'raw_input',
+      content: '/usage',
+    }));
+    expect(replySpy).not.toHaveBeenCalled();
+    // The terminal transport still applies the guards (same bot config shape).
+    expect(classifyBlockedPassthroughCommand('/usage', APP_ID, 'antigravity', 'terminal')).toEqual({
+      kind: 'excluded_by_adapter',
+      cmd: '/usage',
+      cliId: 'antigravity',
+    });
+  });
 
   it('honors frozen session CLI and bot-level disabledPassthroughCommands without regressing Claude Code', async () => {
     // Bot currently points to antigravity, but an existing frozen claude-code session

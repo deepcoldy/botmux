@@ -28114,13 +28114,30 @@ function coldStartPassthroughCommands(larkAppId: string): ReadonlySet<string> {
   return new Set(resolveAdapterDefaultPassthroughCommands(larkAppId).filter(c => !disabled.has(c)));
 }
 
+/** Transport governing the Antigravity modal guards for a routing/delivery
+ *  decision: the live session's frozen spawn env wins (the ACP/TUI protocol
+ *  cannot switch under a surviving pane — see verifyAntigravityTransport), then
+ *  the bot's current env. Invalid values fail safe to terminal so the
+ *  modal-wedge protection stays on. Non-Antigravity CLIs return 'terminal'
+ *  unused by the classifier. */
+function guardAntigravityTransport(botCfg: BotConfig, ds?: DaemonSession): 'terminal' | 'acp' {
+  const cliId = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId ?? botCfg.cliId;
+  if (cliId !== 'antigravity') return 'terminal';
+  try {
+    return antigravityTransport(ds?.initConfig?.env ?? botCfg.env);
+  } catch {
+    return 'terminal';
+  }
+}
+
 function blockedPassthroughCommandReply(
   cmd: string,
   botCfg: BotConfig,
   ds?: DaemonSession,
 ): string | undefined {
   const cliId = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId ?? botCfg.cliId;
-  const blocked = classifyBlockedPassthroughCommand(cmd, botCfg.larkAppId, cliId);
+  const transport = guardAntigravityTransport(botCfg, ds);
+  const blocked = classifyBlockedPassthroughCommand(cmd, botCfg.larkAppId, cliId, transport);
   return blocked ? formatBlockedPassthroughReply(blocked, localeForBot(botCfg.larkAppId)) : undefined;
 }
 
@@ -28131,7 +28148,8 @@ function passthroughRequiresArgsReply(
   ds?: DaemonSession,
 ): string | undefined {
   const cliId = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId ?? botCfg.cliId;
-  const blocked = classifyPassthroughRequiresArgs(cmd, content, botCfg.larkAppId, cliId);
+  const transport = guardAntigravityTransport(botCfg, ds);
+  const blocked = classifyPassthroughRequiresArgs(cmd, content, botCfg.larkAppId, cliId, transport);
   return blocked ? formatBlockedPassthroughReply(blocked, localeForBot(botCfg.larkAppId)) : undefined;
 }
 
@@ -30667,7 +30685,7 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
     text: cmdContent,
     context: 'new-topic',
     phase: 'none',
-    passthrough: resolvePassthroughCommands(larkAppId),
+    passthrough: resolvePassthroughCommands(larkAppId, undefined, true, guardAntigravityTransport(botCfg)),
     coldStartPassthrough: coldStartPassthroughCommands(larkAppId),
     senderIsBot: senderIsBotForSlashGate,
     acceptSlashFromBots: botAcceptsSlashFromBots(larkAppId),
@@ -35058,6 +35076,9 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
   const passthroughCliId = existingDs?.session.cliLaunchSnapshot?.cliId
     ?? existingDs?.session.cliId
     ?? getBot(larkAppId).config.cliId;
+  // Transport is frozen per session (Antigravity ACP vs terminal TUI); the
+  // routing set and the delivery guards must resolve the same adapter lists.
+  const passthroughTransport = guardAntigravityTransport(getBot(larkAppId).config, existingDs);
   // 分类交给纯函数路由器（core/command-router.ts）：相位按 existingDs 推导，透传集按
   // 冻结的会话 CLI 求值（R2）。thread 入口今天与新话题入口的差异（/card /cot 无前置特判、
   // /term 在透传闸之后）由 schema 的 special.thread 如实保留。
@@ -35070,7 +35091,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
       phase: deriveSessionPhase(existingDs),
       sessionIsCommandScratch: !!existingDs && isResumeRecoveryPlaceholder(existingDs),
       sessionHasBackendState: existingDs?.session.remoteBackendState !== undefined,
-      passthrough: resolvePassthroughCommands(larkAppId, passthroughCliId),
+      passthrough: resolvePassthroughCommands(larkAppId, passthroughCliId, true, passthroughTransport),
       coldStartPassthrough: coldStartPassthroughCommands(larkAppId),
       senderIsBot: isBotSenderType || isForeignBotSender,
       acceptSlashFromBots: botAcceptsSlashFromBots(larkAppId),

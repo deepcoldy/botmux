@@ -119,12 +119,20 @@ export const ANTIGRAVITY_EXCLUDED_PASSTHROUGH_COMMANDS: readonly string[] = [
   '/diff',
 ];
 
-/** Antigravity passthrough commands that open an interactive selector modal
- *  when invoked bare (no arguments), while executing inline and returning to
- *  the composer when given arguments. Verified on agy 1.5.22:
- *    - `/model`  (bare → SelectorModel; `/model <name>` → inline switch)
- *    - `/effort` (bare → EffortSelectorModel; `/effort <level>` → inline set)
- *    - `/plugin` (bare → PluginsModel; `/plugin <subcmd>` → inline output) */
+/** Antigravity passthrough commands that open a blocking interactive selector
+ *  when sent WITHOUT arguments, while executing safely inline when given
+ *  arguments. Verified in a real PTY on agy 1.5.22 with the authenticated
+ *  fleet HOME (the production state):
+ *    - `/model`  (bare → Switch Model selector; `/model <name>` → inline switch)
+ *    - `/effort` (bare → Set Effort selector; `/effort <level>` → inline set)
+ *    - `/plugin` (bare → Plugins modal; `/plugin list` → inline plugin list)
+ *  All three bare modals steal focus and wait for `esc`, so their content
+ *  never reaches Lark and later messages wedge behind them (same failure
+ *  shape as the excluded four). Note: an isolated HOME with invalid/dummy
+ *  credentials runs a degraded CLI where bare `/plugin` answers
+ *  `Unknown command` and bare `/effort` only prints a hint — that probe
+ *  environment does not match the authenticated bots this adapter serves;
+ *  do not narrow this list from degraded-session observations alone. */
 export const ANTIGRAVITY_ARG_REQUIRED_PASSTHROUGH_COMMANDS: readonly string[] = [
   '/model',
   '/effort',

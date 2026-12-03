@@ -13214,7 +13214,14 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     pendingTurnCount,
     activeUsageLimit,
     startupCommands,
-    defaultPassthroughCommands: [...resolvePassthroughCommands(cachedLarkAppId, undefined, false)],
+    defaultPassthroughCommands: [...resolvePassthroughCommands(
+      cachedLarkAppId,
+      undefined,
+      false,
+      // The Dashboard defaults list must match the adapter capability set for
+      // the bot's configured Antigravity transport (ACP has no TUI modal lists).
+      getBot(cachedLarkAppId).config.env?.AGY_BOTMUX_TRANSPORT === 'acp' ? 'acp' : 'terminal',
+    )],
     customPassthroughCommands,
     disabledPassthroughCommands,
     canTalkDaemonCommands,
