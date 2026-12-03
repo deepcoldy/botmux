@@ -47,6 +47,8 @@ describe('DingTalk protocol boundaries', () => {
   });
   it('chunks UTF-8 and does not split emoji or disclose loopback terminal URLs', () => {
     expect(dingtalkTextParts('\n \t')).toEqual([]);
+    expect(dingtalkTextParts('a'.repeat(3000) + '\n  ')).toEqual(['a'.repeat(3000)]);
+    expect(dingtalkTextParts('    indented code\n ')).toEqual(['    indented code']);
     const text = '中文😀'.repeat(1000);
     const parts = dingtalkTextParts(text);
     expect(parts.join('')).toBe(text);

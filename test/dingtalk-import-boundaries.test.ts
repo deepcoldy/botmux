@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { posix } from 'node:path';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
@@ -70,14 +70,48 @@ describe('DingTalk import boundaries', () => {
     for (const file of files) visit(file, []);
     expect(files.length).toBeGreaterThan(0); // The scanner must see the actual modules.
   });
-  it('does not let the shared core import the native DingTalk implementation', () => {
+  it('allows only the two fleet composers to import configuration/contract leaves', () => {
     const root = new URL('../src/core/', import.meta.url);
     const files = (readdirSync(root, { recursive: true }) as string[]).filter(file => file.endsWith('.ts'));
     for (const file of files) {
       for (const { specifier } of imports(readFileSync(new URL(file, root), 'utf8'))) {
         if (!specifier.startsWith('.')) continue;
         const destination = posix.normalize(posix.join('core', posix.dirname(file), specifier));
-        expect({ file, forbidden: destination.startsWith('im/dingtalk/') }).toEqual({ file, forbidden: false });
+        const leaf = destination.startsWith('im/dingtalk/config/') || destination.startsWith('im/dingtalk/contract/');
+        const composer = ['fleet-dingtalk-members.ts', 'fleet-runtime.ts'].includes(file);
+        expect({ file, forbidden: destination.startsWith('im/dingtalk/') && !(composer && leaf) }).toEqual({ file, forbidden: false });
+      }
+    }
+  });
+  it('keeps config and contract static value closures out of runtime and other platforms', () => {
+    const src = new URL('../src/', import.meta.url);
+    const cache = new Map<string, string[]>();
+    const edges = (file: string) => {
+      if (cache.has(file)) return cache.get(file)!;
+      const result: string[] = [];
+      for (const {specifier, runtime} of imports(readFileSync(new URL(file, src), 'utf8'))) {
+        if (!runtime || !specifier.startsWith('.')) continue;
+        const candidate = posix.normalize(posix.join(posix.dirname(file), specifier));
+        const target = [candidate.replace(/\.js$/, '.ts'), candidate.replace(/\.js$/, '.tsx'), candidate]
+          .find(path => existsSync(new URL(path, src)));
+        if (target) result.push(target);
+      }
+      cache.set(file, result); return result;
+    };
+    for (const dir of ['config', 'contract']) {
+      const root = new URL(`im/dingtalk/${dir}/`, src);
+      const files = (readdirSync(root, {recursive: true}) as string[]).filter(file => file.endsWith('.ts'));
+      for (const file of files) {
+        const pending = [`im/dingtalk/${dir}/${file}`], seen = new Set<string>();
+        while (pending.length) {
+          const next = pending.pop()!;
+          if (seen.has(next)) continue;
+          seen.add(next);
+          const forbidden = /^(?:cli|dashboard|im\/(?:lark|wecom)|im\/dingtalk\/gateway)\//.test(next)
+            || ['bot-registry.ts','adapters/cli/registry.ts'].includes(next);
+          expect({entry:file, module:next, forbidden}).toEqual({entry:file, module:next, forbidden:false});
+          pending.push(...edges(next));
+        }
       }
     }
   });
