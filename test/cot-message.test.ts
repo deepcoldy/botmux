@@ -925,6 +925,54 @@ describe('finalizeCotMessage', () => {
     expect(terminalEvents).toHaveLength(2);
   });
 
+  it('unified 同 turn 较旧 dispatchAttempt 的迟到更新被拦截，活跃的较新 retry 继续收口一次', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, replyCardNativeCot: true } } as any);
+    // Same turnId across attempts; the daemon's current-turn authority is the turn itself.
+    const ds = makeDs({ currentTurnId: 'om_turn1' });
+    // Attempt 1 finalizes before any of its thinking creates a state.
+    expect(finalizeCotMessage(ds, 'om_turn1', 'completed', 1)).toBe(false);
+    // Retry attempt 2 creates the live unified CoT bubble.
+    expect(handleCotThinkingUpdate(ds, { ...upd([think('retry 2 live')], 'om_turn1'), dispatchAttempt: 2 }, 'unified')).toBe(true);
+    await flush();
+    expect(request.mock.calls.filter(([req]) => req.method === 'POST')).toHaveLength(1);
+    request.mockClear();
+
+    // The late update from the OLD attempt 1 must be swallowed: no request,
+    // and the live attempt-2 state must not be retired/replaced.
+    expect(handleCotThinkingUpdate(ds, { ...upd([think('stale attempt 1')], 'om_turn1'), dispatchAttempt: 1 }, 'unified')).toBe(false);
+    await flush();
+    expect(request).not.toHaveBeenCalled();
+
+    // The live attempt 2 keeps accepting updates and settles exactly once.
+    expect(handleCotThinkingUpdate(ds, { ...upd([think('retry 2 more')], 'om_turn1'), dispatchAttempt: 2 }, 'unified')).toBe(true);
+    await flush();
+    expect(finalizeCotMessage(ds, 'om_turn1', 'completed', 2)).toBe(true);
+    await flush();
+    const terminalEvents = pushedEvents().filter(event => event.type === 'RUN_FINISHED');
+    expect(terminalEvents).toHaveLength(1);
+    expect(pushedEvents().at(-1)!.type).toBe('RUN_FINISHED');
+  });
+
+  it('unified 同 turn 较新 dispatchAttempt 的早终结补建放行，旧 attempt 活跃气泡按顶替收口', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, replyCardNativeCot: true } } as any);
+    const ds = makeDs({ currentTurnId: 'om_turn1' });
+    // Attempt 1 owns the live bubble.
+    expect(handleCotThinkingUpdate(ds, { ...upd([think('attempt 1 live')], 'om_turn1'), dispatchAttempt: 1 }, 'unified')).toBe(true);
+    await flush();
+    expect(request.mock.calls.filter(([req]) => req.method === 'POST')).toHaveLength(1);
+
+    // The newer attempt 2 finalizes before its own thinking state exists.
+    expect(finalizeCotMessage(ds, 'om_turn1', 'completed', 2)).toBe(false);
+    // Its late update is the newer timeline: the guard must not block it;
+    // attempt 1 is settled as superseded and attempt 2 补建-and-closes.
+    expect(handleCotThinkingUpdate(ds, { ...upd([think('attempt 2 late')], 'om_turn1'), dispatchAttempt: 2 }, 'unified')).toBe(true);
+    for (let i = 0; i < 60; i++) await Promise.resolve();
+
+    expect(request.mock.calls.filter(([req]) => req.method === 'POST')).toHaveLength(2);
+    const terminalEvents = pushedEvents().filter(event => event.type === 'RUN_FINISHED');
+    expect(terminalEvents).toHaveLength(2);
+  });
+
   it('falls back to explicit complete when the terminal batch fails', async () => {
     const ds = makeDs();
     handleCotThinkingUpdate(ds, upd([think('step 1')]));
