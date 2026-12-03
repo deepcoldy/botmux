@@ -14,7 +14,8 @@ import { parseInviteConfig, type InviteConfig } from './services/invite-config.j
 import { readGlobalConfig } from './global-config.js';
 import { getTurnResultRuntime } from './core/turn-result-runtime.js';
 import { parseSandboxNetworkPolicy } from './core/sandbox-network-policy.js';
-import * as Lark from '@larksuiteoapi/node-sdk';
+import type { Client as LarkClient } from '@larksuiteoapi/node-sdk';
+import { larkSdk } from './im/lark/lark-sdk.js';
 import { normalizeCodexInstancePool, registerCodexInstanceBot, clearCodexInstanceBots, validateCodexInstanceRoster } from './services/codex-instance-pool.js';
 import { readFileSync, existsSync, lstatSync, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -81,6 +82,7 @@ import { normalizeCredentialsSourceDir } from './services/cli-credential-source.
 import { resolveBotmuxConfigDir, resolveBotsConfigFile, type BotsConfigProvenance } from './core/config-dir.js';
 import { normalizeSubstituteMode } from './services/substitute-mode-normalize.js';
 import { normalizeListenerContentPolicy, type ListenerContentPolicy } from './services/message-listener-content-policy.js';
+import { normalizeListenerPreflight } from './services/message-listener-preflight-config.js';
 import { normalizeCommandTriggers } from './services/command-trigger-normalize.js';
 import { isValidPluginId, normalizePluginIdList } from './core/plugins/ids.js';
 import {
@@ -260,7 +262,7 @@ let cachedLarkUploadHttpPool: { instance: unknown } | null | undefined;
 export function larkUploadHttpInstance(): unknown {
   if (cachedLarkUploadHttpPool !== undefined) return cachedLarkUploadHttpPool?.instance ?? null;
   cachedLarkUploadHttpPool = createLarkUploadHttpPool(
-    Lark as unknown as { defaultHttpInstance?: any },
+    larkSdk() as unknown as { defaultHttpInstance?: any },
     { timeoutMs: LARK_UPLOAD_TIMEOUT_MS },
   );
   return cachedLarkUploadHttpPool?.instance ?? null;
@@ -331,6 +333,7 @@ export interface MessageListenerConfig {
    * `{"messageListeners":{"oc_xxx":{"enabled":true,"prompt":"...","contentPolicy":{"includeKeywords":["ask"],"includeMentionedOpenIds":["ou_example"],"matchMode":"all"}}}}`
    */
   contentPolicy?: ListenerContentPolicy;
+  preflight?: import('./services/message-listener-preflight-config.js').ListenerPreflightConfig;
   replyPolicy?: {
     /** `thread` replies under the triggering message; `chat` posts at group top level. */
     mode?: import('./services/message-listener-reply-policy.js').MessageListenerReplyMode;
@@ -1233,6 +1236,7 @@ function normalizeMessageListenerConfig(raw: unknown, botIndex: number, chatId: 
     ? entry.contentPolicy as Record<string, unknown>
     : undefined;
   const contentPolicy = normalizeListenerContentPolicy(contentRaw);
+  const preflight = chatId === 'global' ? undefined : normalizeListenerPreflight(entry.preflight);
 
   return {
     enabled,
@@ -1244,6 +1248,7 @@ function normalizeMessageListenerConfig(raw: unknown, botIndex: number, chatId: 
     ...(Object.keys(senderPolicy).length > 0 ? { senderPolicy } : {}),
     ...(Object.keys(messagePolicy).length > 0 ? { messagePolicy } : {}),
     ...(contentPolicy ? { contentPolicy } : {}),
+    ...(preflight ? { preflight } : {}),
     replyPolicy: {
       mode: normalizeMessageListenerReplyMode(entry.replyPolicy && typeof entry.replyPolicy === 'object'
         ? (entry.replyPolicy as Record<string, unknown>).mode : undefined),
@@ -1754,6 +1759,11 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   replyDelivery?: 'send' | 'transcript';
   /** Persist and recover final replies to this bot's ordinary human IM turns. */
   durableImReplies?: boolean;
+  /** Exact texts reserved for internal use by this bot's ordinary IM bridge.
+   * Applies to terminal-backed turns with durableImReplies enabled. */
+  imBridgeFinalExcludedTexts?: string[];
+  /** Opt in to one evidence-only recovery of a missing Codex reply on direct human IM. */
+  imEmptyReplyRecovery?: boolean;
   turnResults?: { enabled: boolean };
   /** Skip Botmux prompt/skill/context injection and auto-forward final replies.
    * Existing prompt and skill customizations remain saved. */
@@ -2814,12 +2824,12 @@ export interface BotState {
    *  before returning it), so we skip construction entirely rather than feed the
    *  SDK a placeholder. Every consumer reaches it via getBotClient (which gates
    *  apiOnly) or getAllBotClients (which filters apiOnly), so the null is unreachable. */
-  client: Lark.Client | null;
+  client: LarkClient | null;
   /** Same credentials/domain as `client`, but bound to a dedicated http
    * instance with the looser upload timeout. Only media uploads use it. NULL for
    * apiOnly bots for the same reason as `client` (no credential to construct one);
    * getBotUploadClient gates apiOnly before returning it, so the null is unreachable. */
-  uploadClient: Lark.Client | null;
+  uploadClient: LarkClient | null;
   botOpenId?: string;
   botName?: string;       // Lark app display name (from /bot/v3/info)
   botAvatarUrl?: string;  // Lark app avatar URL (from /bot/v3/info)
@@ -3017,9 +3027,10 @@ export function registerBot(cfg: BotConfig): BotState {
   // (getBotClient throws LarkTransportDisabledError first; getAllBotClients filters
   // apiOnly), so leave both client and uploadClient null. Zero Feishu transport is
   // the whole contract.
-  let client: Lark.Client | null = null;
-  let uploadClient: Lark.Client | null = null;
+  let client: LarkClient | null = null;
+  let uploadClient: LarkClient | null = null;
   if (cfg.apiOnly !== true) {
+    const { Client } = larkSdk();
     const clientParams = {
       appId: cfg.larkAppId,
       appSecret: cfg.larkAppSecret,
@@ -3028,14 +3039,14 @@ export function registerBot(cfg: BotConfig): BotState {
       domain: sdkDomain(normalizeBrand(cfg.brand)),
       logger: larkLogger,
     };
-    client = new Lark.Client(clientParams);
+    client = new Client(clientParams);
     configureLarkClientHttpTimeout(client);
     // Media uploads reuse the same credentials/domain but ride a dedicated http
     // instance with the looser upload timeout. When the SDK no longer exposes a
     // separable instance, fall back to the interactive client (uploads keep 15s).
     const uploadHttpInstance = larkUploadHttpInstance();
     uploadClient = uploadHttpInstance
-      ? new Lark.Client({ ...clientParams, httpInstance: uploadHttpInstance as any })
+      ? new Client({ ...clientParams, httpInstance: uploadHttpInstance as any })
       : client;
   }
   const state: BotState = {
@@ -3208,7 +3219,7 @@ export function hotReloadBotConfigSnapshot(
   return { changedKeys };
 }
 
-export function getBotClient(larkAppId: string): Lark.Client {
+export function getBotClient(larkAppId: string): LarkClient {
   const bot = getBot(larkAppId);
   // Bot-level transport boundary at the TRUE shared base. `apiOnly` (core-only)
   // means zero Feishu network — reads AND writes — not merely "no sends". Every
@@ -3244,8 +3255,9 @@ const detachedLarkLogger = {
   trace: (..._msg: any[]) => { /* dropped */ },
 };
 
-export function createDetachedLarkClient(cfg: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand'>): Lark.Client {
-  const client = new Lark.Client({
+export function createDetachedLarkClient(cfg: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand'>): LarkClient {
+  const { Client } = larkSdk();
+  const client = new Client({
     appId: cfg.larkAppId,
     appSecret: cfg.larkAppSecret,
     domain: sdkDomain(normalizeBrand(cfg.brand)),
@@ -3257,7 +3269,7 @@ export function createDetachedLarkClient(cfg: Pick<BotConfig, 'larkAppId' | 'lar
 
 /** Client bound to the looser upload timeout. Use only for media uploads
  * (image/file); every other call uses `getBotClient` and its interactive bound. */
-export function getBotUploadClient(larkAppId: string): Lark.Client {
+export function getBotUploadClient(larkAppId: string): LarkClient {
   const bot = getBot(larkAppId);
   // Same bot-level transport boundary as getBotClient: apiOnly (core-only) bots
   // make zero Feishu network calls, so they never have an upload client. Fail
@@ -5000,6 +5012,11 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       topicUnavailablePolicy: entry.topicUnavailablePolicy === 'stop' ? 'stop' : undefined,
       replyDelivery: entry.replyDelivery === 'transcript' || entry.replyDelivery === 'send' ? entry.replyDelivery : undefined,
       durableImReplies: entry.durableImReplies === true || undefined,
+      imBridgeFinalExcludedTexts: Array.isArray(entry.imBridgeFinalExcludedTexts)
+        ? [...new Set<string>(entry.imBridgeFinalExcludedTexts.flatMap((text: unknown) =>
+          typeof text === 'string' && text.trim() ? [text.trim()] : []))]
+        : undefined,
+      imEmptyReplyRecovery: entry.imEmptyReplyRecovery === true || undefined,
       promptInjection: entry.promptInjection === 'none' ? 'none' : undefined,
       // Legacy `envelopeInjection` ('auto' | 'off') keys in existing bots.json
       // are compatibly ignored: Claude Code hook injection is now default-on.

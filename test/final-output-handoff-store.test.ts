@@ -36,6 +36,9 @@ describe('durable output owner', () => {
     expect(replay.target).toEqual(target);
     expect(replay.actorOpenId).toBe('ou_actor');
     expect(next.pending()).toHaveLength(1);
+    expect(next.statesForTurn(output.sessionId, output.turnId)).toEqual(['prepared']);
+    expect(next.statesForTurn('another-session', output.turnId)).toEqual([]);
+    expect(next.statesForTurn(output.sessionId, 'om_other')).toEqual([]);
     expect(() => next.accept(finalOutputSnapshot(app, { ...output, content: 'changed' }), target, 'ou_actor')).toThrow('conflict');
   });
 

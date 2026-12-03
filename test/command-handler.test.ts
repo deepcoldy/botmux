@@ -473,6 +473,15 @@ vi.mock('../src/core/worker-pool.js', () => ({
   }),
   isSessionTransferring: vi.fn(() => false),
   updateCodexAppEffort: vi.fn(async () => ({ status: 'applied' })),
+  updateAtomcodeEffort: vi.fn(async () => ({ status: 'future_only', reason: 'cli_next_turn' })),
+  updateAtomcodeRuntimeConfig: vi.fn(async () => ({ status: 'applied' })),
+  writeSessionModelPin: vi.fn((ds: any, pin: any) => {
+    const prev = ds.session.modelPin;
+    if (!pin && !prev) return false;
+    ds.session.modelPin = pin;
+    return true;
+  }),
+  sessionAcceptsDirectCommand: vi.fn((ds: any) => !!ds?.workerReady && !!ds?.cliReady && ds?.lastScreenStatus === 'idle'),
   interruptCodexAppTurn: vi.fn(async () => 'delivered'),
   updateCodexCliEffort: vi.fn(async () => ({ status: 'future_only', reason: 'cli_next_turn' })),
   sendWorkerSessionInput: vi.fn(() => true),
@@ -803,7 +812,7 @@ import { withBotTurnMutation } from '../src/core/bot-turn-mutation-gate.js';
 import { setProjectAssociationConsumer } from '../src/core/project-session-association-events.js';
 import type { DaemonSession } from '../src/core/types.js';
 import type { LarkMessage, Session } from '../src/types.js';
-import { type CloseSessionResult, closeSession, closeSession as closeWorkerPoolSession, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, forkSession, isForkCapableSession, getCurrentCliVersion, deliverEphemeralOrReply, deliverWritableTerminalCardTo, requestSessionRestart, updateCodexAppEffort, updateCodexCliEffort, sendWorkerSessionInput, withActiveSessionKeyLock, postFreshStreamingCard, reconcileBotStreamingCardPins, dshRuntimeForSession } from '../src/core/worker-pool.js';
+import { type CloseSessionResult, closeSession, closeSession as closeWorkerPoolSession, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, forkSession, isForkCapableSession, getCurrentCliVersion, deliverEphemeralOrReply, deliverWritableTerminalCardTo, requestSessionRestart, writeSessionModelPin, updateAtomcodeEffort, updateAtomcodeRuntimeConfig, updateCodexAppEffort, updateCodexCliEffort, sendWorkerSessionInput, withActiveSessionKeyLock, postFreshStreamingCard, reconcileBotStreamingCardPins, dshRuntimeForSession } from '../src/core/worker-pool.js';
 import { dashboardEventBus, type DashboardEvent } from '../src/core/dashboard-events.js';
 import { publishClosedSessionPatch } from '../src/core/session-activity.js';
 import { getOwnerOpenId } from '../src/bot-registry.js';
@@ -13027,6 +13036,130 @@ describe('Codex App /effort command', () => {
     await handleCommand('/effort', ROOT_ID, makeLarkMessage(text), deps, LARK_APP_ID);
     expect(updateCodexAppEffort).not.toHaveBeenCalled();
     expect(deps.sessionReply).toHaveBeenCalledWith(ROOT_ID, t('cmd.effort.usage'), undefined, LARK_APP_ID, 'msg_001');
+  });
+
+  it('routes /effort to updateAtomcodeEffort for atomcode sessions without restarting CLI', async () => {
+    const ds = makeDaemonSession({ session: makeSession({ cliId: 'atomcode' }), lastScreenStatus: 'idle' });
+    const deps = makeDeps(ds);
+    vi.mocked(updateAtomcodeEffort).mockResolvedValueOnce({ status: 'future_only', reason: 'cli_next_turn' });
+    await handleCommand('/effort', ROOT_ID, makeLarkMessage('/effort max'), deps, LARK_APP_ID);
+    expect(updateAtomcodeEffort).toHaveBeenCalledWith(ds, 'max', undefined, expect.any(Function), { source: 'command', setBy: 'ou_sender' });
+    expect(updateCodexAppEffort).not.toHaveBeenCalled();
+    expect(deps.sessionReply).toHaveBeenCalledWith(ROOT_ID,
+      t('cmd.effort.cli_next_turn', { effort: 'max', choices: '' }), undefined, LARK_APP_ID, 'msg_001');
+    expect(requestSessionRestart).not.toHaveBeenCalled();
+
+    vi.mocked(updateAtomcodeEffort).mockResolvedValueOnce({ status: 'invalid', choices: ['high', 'max'] });
+    await handleCommand('/effort', ROOT_ID, makeLarkMessage('/effort low'), deps, LARK_APP_ID);
+    expect(deps.sessionReply).toHaveBeenCalledWith(ROOT_ID,
+      t('cmd.effort.invalid', { effort: 'low', choices: 'high, max' }), undefined, LARK_APP_ID, 'msg_001');
+
+    vi.mocked(updateAtomcodeEffort).mockResolvedValueOnce({ status: 'unavailable' });
+    await handleCommand('/effort', ROOT_ID, makeLarkMessage('/effort high'), deps, LARK_APP_ID);
+    expect(deps.sessionReply).toHaveBeenCalledWith(ROOT_ID,
+      t('cmd.effort.atomcode_unavailable', { effort: 'high', choices: '' }), undefined, LARK_APP_ID, 'msg_001');
+
+    await handleCommand('/effort', ROOT_ID, makeLarkMessage('/effort'), deps, LARK_APP_ID);
+    expect(deps.sessionReply).toHaveBeenCalledWith(ROOT_ID,
+      t('cmd.effort.atomcode_usage'), undefined, LARK_APP_ID, 'msg_001');
+
+    // Pre-Turn-1 cliSessionId binding (undefined -> acp-turn1) must keep canApply() returning true.
+    ds.session.cliSessionId = undefined;
+    let canApplyResult: boolean | undefined;
+    vi.mocked(updateAtomcodeEffort).mockImplementationOnce(async (target, _effort, _timeout, canApply) => {
+      target.session.cliSessionId = 'acp-turn1';
+      canApplyResult = canApply?.();
+      return { status: 'future_only', reason: 'cli_next_turn' };
+    });
+    await handleCommand('/effort', ROOT_ID, makeLarkMessage('/effort max'), deps, LARK_APP_ID);
+    expect(canApplyResult).toBe(true);
+  });
+
+  it('hot-switches AtomCode /modelpin live, rolls back on invalid, and falls back to restart on unavailable', async () => {
+    vi.mocked(getBot).mockImplementation(((id?: string) => ({
+      ...defaultGetBot(id),
+      config: { ...defaultGetBot(id).config, cliId: 'atomcode' as const },
+    })) as any);
+    const worker = { killed: false, send: vi.fn() } as any;
+    const ds = makeDaemonSession({
+      worker,
+      workerReady: true,
+      cliReady: true,
+      lastScreenStatus: 'idle',
+      session: makeSession({
+        cliId: 'atomcode',
+        backendType: 'pty',
+        cliLaunchSnapshot: { cliId: 'atomcode', model: 'AtomGit-qwen3.8-27b', reasoningEffort: 'high' } as any,
+      }),
+    });
+    const deps = makeDeps(ds);
+
+    // 1. Live hot-switch applied -> no restart
+    vi.mocked(updateAtomcodeRuntimeConfig).mockResolvedValueOnce({ status: 'applied' });
+    await handleCommand('/modelpin', ROOT_ID, makeLarkMessage('/modelpin AtomGit-glm5.3-flash high'), deps, LARK_APP_ID);
+    expect(updateAtomcodeRuntimeConfig).toHaveBeenCalledWith(ds);
+    expect(requestSessionRestart).not.toHaveBeenCalled();
+    expect(ds.session.modelPin).toMatchObject({ model: 'AtomGit-glm5.3-flash', effort: 'high' });
+    expect(String(vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1])).toContain('已实时热切换生效（无需重启 CLI）');
+
+    // 2. Invalid -> restores previous modelPin
+    vi.mocked(updateAtomcodeRuntimeConfig).mockResolvedValueOnce({ status: 'invalid', choices: ['AtomGit-qwen3.8-27b', 'AtomGit-glm5.3-flash'] });
+    await handleCommand('/modelpin', ROOT_ID, makeLarkMessage('/modelpin nonexistent-model max'), deps, LARK_APP_ID);
+    expect(requestSessionRestart).not.toHaveBeenCalled();
+    expect(ds.session.modelPin).toMatchObject({ model: 'AtomGit-glm5.3-flash', effort: 'high' });
+    expect(String(vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1])).toContain('已恢复原话题模型设置');
+
+    // 3. Invalid after concurrent pin overwrite -> does NOT clobber newer pin
+    const concurrentPin = { model: 'AtomGit-qwen3.8-27b', effort: 'max' as const, source: 'command' as const, setBy: 'ou_other', setAt: new Date().toISOString() };
+    vi.mocked(updateAtomcodeRuntimeConfig).mockImplementationOnce(async (target) => {
+      target.session.modelPin = concurrentPin;
+      return { status: 'invalid', choices: ['AtomGit-qwen3.8-27b'] };
+    });
+    await handleCommand('/modelpin', ROOT_ID, makeLarkMessage('/modelpin stale-bad-model max'), deps, LARK_APP_ID);
+    expect(ds.session.modelPin).toBe(concurrentPin);
+
+    // 4. Unavailable -> falls back to requestSessionRestart
+    vi.mocked(updateAtomcodeRuntimeConfig).mockResolvedValueOnce({ status: 'unavailable' });
+    await handleCommand('/modelpin', ROOT_ID, makeLarkMessage('/modelpin AtomGit-qwen3.8-27b max'), deps, LARK_APP_ID);
+    expect(requestSessionRestart).toHaveBeenCalledTimes(1);
+  });
+
+  it('AtomCode /modelpin invalid: rollback write failure is reported honestly and the rejected pin stays', async () => {
+    // 复审 P2（PR #4273）：首次 pin 写入成功、ACP 判 invalid 后回滚写库抛错时，
+    // 不得回复「已恢复原话题模型设置」；必须告知回滚失败、被拒配置仍保存。
+    vi.mocked(getBot).mockImplementation(((id?: string) => ({
+      ...defaultGetBot(id),
+      config: { ...defaultGetBot(id).config, cliId: 'atomcode' as const },
+    })) as any);
+    const worker = { killed: false, send: vi.fn() } as any;
+    const ds = makeDaemonSession({
+      worker,
+      workerReady: true,
+      cliReady: true,
+      lastScreenStatus: 'idle',
+      session: makeSession({
+        cliId: 'atomcode',
+        backendType: 'pty',
+        cliLaunchSnapshot: { cliId: 'atomcode', model: 'AtomGit-qwen3.8-27b', reasoningEffort: 'high' } as any,
+      }),
+    });
+    const deps = makeDeps(ds);
+    // 第一次 writeSessionModelPin（写入被拒新 pin）成功；第二次（回滚到 beforePin）存储失败。
+    vi.mocked(writeSessionModelPin)
+      .mockImplementationOnce((target: any, pin: any) => { target.session.modelPin = pin; return true; })
+      .mockImplementationOnce(() => { throw new Error('SQLITE_READONLY'); });
+    vi.mocked(updateAtomcodeRuntimeConfig).mockResolvedValueOnce({
+      status: 'invalid', choices: ['AtomGit-qwen3.8-27b', 'AtomGit-glm5.3-flash'],
+    });
+
+    await handleCommand('/modelpin', ROOT_ID, makeLarkMessage('/modelpin rejected-model max'), deps, LARK_APP_ID);
+
+    // 回滚失败后内存中仍是本次被拒的 pin（真实实现的写失败补偿同样回到被拒 pin）。
+    expect(ds.session.modelPin).toMatchObject({ model: 'rejected-model', effort: 'max' });
+    const reply = String(vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1]);
+    expect(reply).toContain('回滚失败');
+    expect(reply).not.toContain('已恢复原话题模型设置');
+    expect(requestSessionRestart).not.toHaveBeenCalled();
   });
 
   it('rejects unauthorized callers and missing sessions', async () => {

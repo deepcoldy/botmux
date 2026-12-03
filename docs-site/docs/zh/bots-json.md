@@ -591,7 +591,7 @@ Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直�
 | --- | --- | --- |
 | `replyFooterEnabled` | 开 | 整个页脚（含分隔线和语音按钮）的总开关 |
 | `replyFooterBrand` | 开 | 品牌签名，仍受 `brandLabel` 和全局签名开关约束 |
-| `replyFooterModel` | 开 | 模型名、思考强度和后端规格 |
+| `replyFooterModel` | 开 | 最终答复页脚和飞书动态单卡处理中摘要行的模型名、思考强度和后端规格 |
 | `replyFooterUsage` | 开 | 页脚里的用量，只在 `usageDisplay: "footer"` 时显示 |
 | `replyFooterRecipients` | 开 | 「发送给」以及对应的 @ 通知；正文里的 @ 不受影响 |
 | `replyFooterVoice` | 开 | 配了语音服务时的「语音总结」按钮 |
@@ -637,6 +637,21 @@ Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直�
 | `turnResults` | 提供每一轮的结构化结果，供外部系统读取。见[单轮结果](/turn-results) |
 
 > Claude Code 在本地后端且已安装 `UserPromptSubmit` hook 时，默认通过 hook 注入每轮上下文（输入框只保留消息本身；零注入、远端后端、非回环沙盒或未安装 hook 时自动回退内联）。旧配置中已有的 `envelopeInjection` 字段会被兼容忽略，不会引起解析报错。
+
+### Codex 空答复补交
+
+在需要试点的机器人条目中同时启用以下两个字段，然后重新加载该机器人。设置对新受理的消息生效。
+
+```json
+{
+  "durableImReplies": true,
+  "imEmptyReplyRecovery": true
+}
+```
+
+`durableImReplies` 为应答消息保留投递回执。`imEmptyReplyRecovery` 默认关闭。开启后，如果 Codex 在真人私聊或群内明确 @ 机器人的回合以空正文结束，Botmux 会先检查原答复是否已送达或正在投递。原生记录里有完整、归属明确的最终文字时，Botmux 可以向原话题补交一次。只有进展时，消息会标明缺少完整答复，交付状态保持未完成。补交只处理已有结果，原任务的业务操作只执行原来那一次。用户进入下一轮、原投递结果未知或后台任务仍在运行时，Botmux 会跳过自动补发。
+
+补交原文和列出已验证的进展都无需配置模型。需要模型为多条进展排序时，可使用该机器人专用的本地模型代理。配置放在 `<dataDir>/im-delivery-model-proxy/<larkAppId>/`。代理监听 `127.0.0.1`，`config.json` 只允许该客户端访问 `im-delivery-<larkAppId>`，指向原轮模型，`client-token` 存放对应的私有凭据。两个文件的权限设为 `0600`。
 
 ### 自动转发最终回复（`replyDelivery: "transcript"`）
 
