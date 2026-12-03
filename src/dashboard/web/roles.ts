@@ -77,6 +77,7 @@ export interface MessageListenerData {
    * (catastrophic-backtracking DoS risk).
    */
   contentPolicy?: ListenerContentPolicy;
+  preflight?: import('../../services/message-listener-preflight-config.js').ListenerPreflightConfig;
   replyPolicy?: { mode?: import('../../services/message-listener-reply-policy.js').MessageListenerReplyMode; sessionMode?: 'per_message' };
 }
 
@@ -119,6 +120,7 @@ export interface MessageListenerPreviewResponse {
   ok: boolean;
   requestedLimit: number;
   matches: MessageListenerPreviewItem[];
+  preflight?: import('../../services/message-listener-preflight-config.js').ListenerPreflightVerdict;
   runId?: string;
   results?: MessageListenerRunPreviewResult[];
   error?: string;
@@ -252,6 +254,9 @@ export function filterRoleProfiles(profiles: RoleProfileSummary[], filter: strin
 export async function loadGroups(): Promise<{ groups: GroupInfo[]; bots: DashboardBot[] }> {
   const r = await fetch('/api/groups');
   const data = await readJson(r);
+  // readJson deliberately turns error/non-JSON bodies into {}. Never interpret
+  // that fallback as an empty group tree: callers retain the last good snapshot.
+  if (!r.ok || !Array.isArray(data?.chats)) throw new Error('groups_read_failed');
   return {
     bots: (data.bots ?? []).map((bot: any) => ({
       larkAppId: bot.larkAppId,
@@ -292,7 +297,11 @@ export async function loadProfileEntries(profileId: string): Promise<RoleProfile
 
 export async function loadRole(larkAppId: string, chatId: string): Promise<RoleData> {
   const r = await fetch(`/api/roles/${encodeURIComponent(larkAppId)}/${encodeURIComponent(chatId)}`);
-  return readJson(r) as Promise<RoleData>;
+  const role = await readJson<RoleData>(r);
+  if (!r.ok || typeof role?.hasRole !== 'boolean'
+    || (role.hasRole ? typeof role.content !== 'string' : role.content != null)
+    || (role.chatId !== undefined && role.chatId !== chatId)) throw new Error('role_read_failed');
+  return role;
 }
 
 export async function saveRole(
@@ -375,8 +384,9 @@ export async function previewMessageListener(
   chatId: string,
   listener: MessageListenerData,
   limit: number,
+  preflight = false,
 ): Promise<MessageListenerPreviewResponse> {
-  const r = await fetch(`/api/message-listeners/${encodeURIComponent(larkAppId)}/${encodeURIComponent(chatId)}/preview`, {
+  const r = await fetch(`/api/message-listeners/${encodeURIComponent(larkAppId)}/${encodeURIComponent(chatId)}/${preflight ? 'preflight-preview' : 'preview'}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ listener, limit: normalizeListenerPreviewLimit(limit) }),
@@ -386,6 +396,7 @@ export async function previewMessageListener(
     ok: r.ok && body.ok !== false,
     requestedLimit: body.requestedLimit ?? normalizeListenerPreviewLimit(limit),
     matches: body.matches ?? [],
+    ...(preflight ? { preflight: body.preflight } : {}),
     error: body.error,
   };
 }

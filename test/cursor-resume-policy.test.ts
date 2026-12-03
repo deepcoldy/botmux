@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  cursorChatIdObserveDelayMs,
   shouldObserveCursorChatId,
   shouldPersistObservedCursorChatId,
 } from '../src/services/cursor-resume-policy.js';
@@ -71,5 +72,31 @@ describe('cursor resume policy', () => {
       cliId: 'codex',
       effectiveResume: false,
     })).toBe(false);
+  });
+});
+
+describe('cursor chat id observer cadence', () => {
+  // Probe times (ms after spawn) of an observer whose chat never shows up.
+  const probeTimes: number[] = [];
+  for (let t = 250, probes = 0; t < 30 * 60_000; t += cursorChatIdObserveDelayMs(probes++)) probeTimes.push(t);
+  const firstProbeAfter = (ms: number) => probeTimes.find(t => t >= ms)!;
+
+  it('probes at least as often as before through the first 30 s', () => {
+    expect(probeTimes.filter(t => t <= 30_000).length).toBeGreaterThanOrEqual(60);
+  });
+
+  // Production: a typed opening prompt opened store.db 38–41 s after spawn;
+  // the old observer had stopped at ~30 s.
+  it('still finds a chat that opens long after the first 30 s, within seconds', () => {
+    for (const openedAt of [41_000, 5 * 60_000, 25 * 60_000]) {
+      expect(firstProbeAfter(openedAt) - openedAt).toBeLessThanOrEqual(5_000);
+    }
+  });
+
+  it('backs off after the first 30 s and then settles at a constant cadence', () => {
+    const delays = Array.from({ length: 400 }, (_, probes) => cursorChatIdObserveDelayMs(probes));
+    for (let i = 1; i < delays.length; i++) expect(delays[i]).toBeGreaterThanOrEqual(delays[i - 1]!);
+    expect(delays.at(-1)).toBeGreaterThan(delays[0]!);
+    expect(delays.at(-1)).toBe(delays.at(-200));
   });
 });

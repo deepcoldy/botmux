@@ -14,7 +14,7 @@ function fixture(files: Record<string, string>) {
   temporary.push(dir);
   mkdirSync(join(dir, 'scripts'));
   mkdirSync(join(dir, 'test/helpers'), { recursive: true });
-  for (const file of ['run-bun-tests.mjs', 'bun-test-shards.mjs', 'duration-shards.mjs', 'test-concurrency.mjs', 'merge-bun-test-timings.mjs', 'test-process-reaper.mjs']) {
+  for (const file of ['run-bun-tests.mjs', 'bun-test-shards.mjs', 'bun-test-batch.mjs', 'duration-shards.mjs', 'test-concurrency.mjs', 'merge-bun-test-timings.mjs', 'test-process-reaper.mjs']) {
     copyFileSync(join(ROOT, 'scripts', file), join(dir, 'scripts', file));
   }
   copyFileSync(join(ROOT, 'test/helpers/bun-leg-selectors.ts'), join(dir, 'test/helpers/bun-leg-selectors.ts'));
@@ -29,14 +29,14 @@ function fixture(files: Record<string, string>) {
 
 const passing = `import { test, expect } from 'bun:test'; test('passes', () => expect(1).toBe(1));`;
 
-function launch(dir: string, args: string[], script = 'run-bun-tests.mjs') {
+function launch(dir: string, args: string[], script = 'run-bun-tests.mjs', extraEnv: Record<string, string> = {}) {
   const child = spawnTsScript(join(dir, 'scripts', script), args, {
     cwd: dir, stdio: ['ignore', 'pipe', 'pipe'],
     // This fixture has a handful of pure files. CI avoids nesting the local
     // whole-machine test slot while exercising the runner inside a unit test.
     env: {
       ...process.env, CI: 'true', BOTMUX_BUN_TEST_CONCURRENCY: '2',
-      GITHUB_SHA: 'fixture-revision', GITHUB_RUN_ID: dir,
+      GITHUB_SHA: 'fixture-revision', GITHUB_RUN_ID: dir, ...extraEnv,
     },
   });
   let output = '';
@@ -100,13 +100,119 @@ describe('real Bun runner shard execution', () => {
     expect(JSON.parse(readFileSync(mergedOutput, 'utf8'))).toEqual({ previous: 'timings' });
   });
 
+  it('rejects a green-looking batch that omits an empty file, then attributes it in isolation', async () => {
+    const dir = fixture({
+      'test/pass.test.ts': passing,
+      'test/empty.test.ts': 'export {};',
+    });
+    const output = join(dir, 'bun-shard-1.json');
+    const result = await launch(dir, [`--timings-output=${output}`]).completed;
+    expect(result.code, result.output).toBe(1);
+    expect(result.output).toContain('invalid batch execution evidence');
+    expect(result.output).toContain('BATCH FALLBACK');
+    const report = JSON.parse(readFileSync(output, 'utf8'));
+    expect(report.files.find((file: { file: string }) => file.file === 'test/pass.test.ts').ok).toBe(true);
+    expect(report.files.find((file: { file: string }) => file.file === 'test/empty.test.ts').ok).toBe(false);
+    expect(() => mergeBunShardReports([report], 1)).toThrow(/failing/);
+  });
+
+  it('accepts legitimate conditionally skipped files in batched and isolated modes', async () => {
+    const dir = fixture({
+      'test/pass.test.ts': passing,
+      'test/conditional-skip.test.ts': `import { test, expect } from 'bun:test'; test.skipIf(process.platform !== 'linux')('Linux-only coverage', () => { expect(1).toBe(1); });`,
+    });
+    for (const batchSize of ['50', '1']) {
+      const output = join(dir, `bun-shard-${batchSize}.json`);
+      const result = await launch(dir, [`--timings-output=${output}`], 'run-bun-tests.mjs', { BOTMUX_BUN_TEST_BATCH_SIZE: batchSize }).completed;
+      expect(result.code, result.output).toBe(0);
+      const report = JSON.parse(readFileSync(output, 'utf8'));
+      expect(report.complete).toBe(true);
+      expect(report.files.every((file: { ok: boolean }) => file.ok)).toBe(true);
+      expect(() => mergeBunShardReports([report], 1)).not.toThrow();
+    }
+  });
+
+  it('uses the final Bun summary when test output contains a summary-like line', async () => {
+    const dir = fixture({
+      'test/pass.test.ts': `${passing}\nconsole.log('Ran 0 tests across 99 files.');`,
+    });
+    const result = await launch(dir, []).completed;
+    expect(result.code, result.output).toBe(0);
+    expect(result.output).toContain('1/1 files green');
+  });
+
+  it('marks a batch-only failure red even when every isolated retry passes', async () => {
+    // The batch-only verdict needs a batch that fails while every one-file
+    // retry passes. An env write at the second file's module top level is a
+    // scheduling race: under a loaded CI shard Bun ran the first file's test
+    // before evaluating the second file's side effect, so the batch went green
+    // and this assertion saw exit 0 (CI run 46841795291, job 143324027432).
+    // Binding the SAME loopback port from both files is order-independent: the
+    // kernel grants the bind to exactly one listener, so the other file's claim
+    // rejects with EADDRINUSE inside the shared batch; each file alone binds
+    // cleanly in its isolated retry (the batch process has exited and released
+    // the port). A random port per fixture keeps unrelated CI listeners out.
+    const port = 41000 + Math.floor(Math.random() * 10000);
+    const portHelper = `import { createServer } from 'node:net';
+const held: unknown[] = [];
+export function claimSharedPort(port: number): Promise<'claimed'> {
+  return new Promise((resolve, reject) => {
+    const server = createServer();
+    server.on('error', reject);
+    server.listen(port, '127.0.0.1', () => {
+      held.push(server);
+      resolve('claimed');
+    });
+  });
+}
+`;
+    const claimTest = (label: string) => `import { test, expect } from 'bun:test';
+import { claimSharedPort } from './helpers/port-claim';
+test(${JSON.stringify(label)}, async () => {
+  expect(await claimSharedPort(${port})).toBe('claimed');
+});
+`;
+    const dir = fixture({
+      'test/helpers/port-claim.ts': portHelper,
+      'test/a.test.ts': claimTest('co-batch shared-port claim A'),
+      'test/b.test.ts': claimTest('co-batch shared-port claim B'),
+    });
+    const output = join(dir, 'bun-shard-1.json');
+    const result = await launch(dir, [`--timings-output=${output}`]).completed;
+    expect(result.code, result.output).toBe(1);
+    expect(result.output).toContain('BATCH-ONLY FAILURE');
+    expect(result.output).toContain('BUN_ISOLATED_FILES');
+    expect(result.output).toContain('0/2 files green');
+    const report = JSON.parse(readFileSync(output, 'utf8'));
+    expect(report.complete).toBe(true);
+    expect(report.files).toHaveLength(2);
+    expect(report.files.every((file: { ok: boolean; failureKind: string }) => !file.ok && file.failureKind === 'batch-only')).toBe(true);
+    expect(() => mergeBunShardReports([report], 1)).toThrow(/failing/);
+  });
+
+  it('batches only the selected --files-from targets alongside isolated files', async () => {
+    const dir = fixture({
+      'test/a.test.ts': passing,
+      'test/b.test.ts': passing,
+      'test/c.test.ts': `import { test } from 'bun:test'; test('unrequested failure', () => { throw new Error('must not run'); });`,
+      'test/d.integration.test.ts': passing,
+    });
+    const targets = join(dir, 'targets.txt');
+    writeFileSync(targets, 'test/a.test.ts\ntest/b.test.ts\ntest/d.integration.test.ts\n');
+    const result = await launch(dir, [`--files-from=${targets}`]).completed;
+    expect(result.code, result.output).toBe(0);
+    expect(result.output).toContain('2 batchable in 1 batch(es) of <=50, 1 isolated');
+    expect(result.output).toContain('3/3 files green');
+    expect(result.output).not.toContain('unrequested failure');
+  });
+
   it('keeps completed-file timings after cancellation and leaves the report incomplete', async () => {
     const dir = fixture({
       'test/a.test.ts': passing,
       'test/b.test.ts': `import { test } from 'bun:test'; test('waiting', async () => { await new Promise(r => setTimeout(r, 30000)); });`,
     });
     const output = join(dir, 'bun-shard-1.json');
-    const running = launch(dir, [`--timings-output=${output}`]);
+    const running = launch(dir, [`--timings-output=${output}`], 'run-bun-tests.mjs', { BOTMUX_BUN_TEST_BATCH_SIZE: '1' });
     try {
       const deadline = Date.now() + 10_000;
       while (!existsSync(output) || JSON.parse(readFileSync(output, 'utf8')).files.length === 0) {
@@ -119,6 +225,41 @@ describe('real Bun runner shard execution', () => {
       const report = JSON.parse(readFileSync(output, 'utf8'));
       expect(report.complete).toBe(false);
       expect(report.files.some((file: { file: string }) => file.file === 'test/a.test.ts')).toBe(true);
+      expect(() => mergeBunShardReports([report], 1)).toThrow(/incomplete/);
+    } finally {
+      running.child.kill('SIGTERM');
+      await running.completed;
+    }
+  });
+
+  it('checkpoints each completed retry before cancellation finishes a failed batch fallback', async () => {
+    const dir = fixture({
+      'test/helpers/state.ts': 'export const setValue = next => { process.env.BUN_BATCH_RETRY_FIXTURE = next; }; export const getValue = () => process.env.BUN_BATCH_RETRY_FIXTURE ?? "clean";',
+      'test/a.test.ts': `import { test, expect } from 'bun:test'; import { getValue, setValue } from './helpers/state'; test('passes alone and pollutes the next file', () => { expect(getValue()).toBe('clean'); setValue('polluted-a'); });`,
+      'test/b.test.ts': `import { test, expect } from 'bun:test'; import { getValue, setValue } from './helpers/state'; test('passes alone and pollutes the next file', () => { expect(getValue()).toBe('clean'); setValue('polluted-b'); });`,
+      'test/z.test.ts': `import { test, expect } from 'bun:test'; import { getValue } from './helpers/state'; test('hangs only in its clean isolated retry', async () => { if (getValue() === 'clean') await new Promise(r => setTimeout(r, 30000)); expect(1).toBe(1); });`,
+    });
+    const output = join(dir, 'bun-shard-1.json');
+    const running = launch(dir, [`--timings-output=${output}`]);
+    try {
+      const deadline = Date.now() + 30_000;
+      for (;;) {
+        const report = existsSync(output) ? JSON.parse(readFileSync(output, 'utf8')) : { files: [] };
+        if (report.files.length >= 2) break;
+        if (Date.now() > deadline) {
+          running.child.kill('SIGTERM');
+          const stopped = await running.completed;
+          throw new Error(`first two isolated retries did not checkpoint before cancellation\n${stopped.output}`);
+        }
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      running.child.kill('SIGTERM');
+      const result = await running.completed;
+      expect(result.code).not.toBe(0);
+      const report = JSON.parse(readFileSync(output, 'utf8'));
+      expect(report.complete).toBe(false);
+      expect(report.files.map((file: { file: string }) => file.file)).toEqual(['test/a.test.ts', 'test/b.test.ts']);
+      expect(report.files.every((file: { ok: boolean }) => file.ok)).toBe(true);
       expect(() => mergeBunShardReports([report], 1)).toThrow(/incomplete/);
     } finally {
       running.child.kill('SIGTERM');
@@ -152,6 +293,33 @@ describe('real Bun runner shard execution', () => {
     expect(existsSync(output)).toBe(false);
   });
 
+  it('invalidates previous green timings before rejecting an invalid batch size', async () => {
+    const dir = fixture({ 'test/pass.test.ts': passing });
+    const output = join(dir, 'bun-shard-1.json');
+    const passed = await launch(dir, [`--timings-output=${output}`]).completed;
+    expect(passed.code, passed.output).toBe(0);
+    expect(JSON.parse(readFileSync(output, 'utf8')).complete).toBe(true);
+    const failed = await launch(dir, [`--timings-output=${output}`], 'run-bun-tests.mjs', { BOTMUX_BUN_TEST_BATCH_SIZE: '0' }).completed;
+    expect(failed.code, failed.output).toBe(2);
+    expect(failed.output).toContain('BOTMUX_BUN_TEST_BATCH_SIZE');
+    const report = JSON.parse(readFileSync(output, 'utf8'));
+    expect(report.complete).toBe(false);
+    expect(report.files).toEqual([]);
+    expect(() => mergeBunShardReports([report], 1)).toThrow(/incomplete/);
+  });
+
+  it('fails closed when an explicit --files-from target is deferred/absent instead of silently skipping it (R3 guard-eligibility hole)', async () => {
+    const dir = fixture({
+      'test/pass.test.ts': passing,
+      'test/deferred.test.ts': "import { vi } from 'vitest'; vi." + "hoisted(); throw new Error('deferred must not run');",
+    });
+    const listFile = join(dir, 'targets.txt');
+    writeFileSync(listFile, 'test/pass.test.ts\ntest/deferred.test.ts\n');
+    const result = await launch(dir, ['--files-from', listFile]).completed;
+    expect(result.code, result.output).toBe(1);
+    expect(result.output).toContain('deferred or absent');
+    expect(result.output).toContain('test/deferred.test.ts');
+  });
   it('invalidates old successful evidence before selector startup can fail', async () => {
     const dir = fixture({ 'test/pass.test.ts': passing });
     const output = join(dir, 'bun-shard-1.json');

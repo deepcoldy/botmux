@@ -71,6 +71,46 @@ async function fixture(
 }
 
 describe('feedback maintenance participant with runtime health', () => {
+  it('continues ticking when both participant reports fail and resumes reporting after recovery', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'feedback-participant-'));
+    cleanups.push(() => rm(directory, { recursive: true, force: true }));
+    await beginFeedbackMaintenance(directory, 'participant-test');
+    const participantDir = join(directory, 'feedback-participants');
+    await writeFile(participantDir, 'a file prevents creating the report directory');
+
+    let tick!: () => void;
+    const clock = vi.spyOn(globalThis, 'setInterval').mockImplementation((callback) => {
+      tick = callback as () => void;
+      return { unref() {} } as unknown as ReturnType<typeof setInterval>;
+    });
+    const reportError = vi.spyOn(logger, 'error').mockImplementation(() => {});
+    let attempts = 0;
+    const stop = startFeedbackMaintenanceParticipant(directory, () => {
+      attempts++;
+      return { busy: true, pending: 0, failed: 0 };
+    }, async () => {}, async () => {});
+    cleanups.push(async () => { stop(); clock.mockRestore(); });
+
+    await vi.waitFor(() => expect(reportError).toHaveBeenCalledTimes(1));
+    tick();
+    await vi.waitFor(() => expect(attempts).toBe(2));
+    expect(reportError).toHaveBeenCalledTimes(1);
+
+    await rm(participantDir);
+    tick();
+    await vi.waitFor(async () => {
+      const report = await inspectFeedbackMaintenance(directory, 'participant-test');
+      expect(report.participants).toHaveLength(1);
+      expect(report.participants[0]).toMatchObject({ migrationId: 'participant-test', ready: false });
+      expect(report.blockers).toContain('active_turns');
+    });
+
+    await rm(participantDir, { recursive: true });
+    await writeFile(participantDir, 'report directory is blocked again');
+    tick();
+    await vi.waitFor(() => expect(reportError).toHaveBeenCalledTimes(2));
+  });
+
   it('does not reopen a frozen PostgreSQL source before the cutover generation changes', async () => {
     const f = await fixture();
     await f.checkpoint(true);
