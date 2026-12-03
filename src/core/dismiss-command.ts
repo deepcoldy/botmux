@@ -36,7 +36,7 @@ export type DismissResult =
   | { status: 'close_failed' | 'residual'; detail?: string }
   | { status: 'peer_offline'; larkAppIds: string[] }
   /** `workingDirs`: where the closed sessions ran, for the worktree cleanup offer. */
-  | { status: 'dismissed'; workingDirs: string[]; ordinaryGroup?: true }
+  | { status: 'dismissed'; workingDirs: string[]; closedSessionCount: number; ordinaryGroup?: true }
   | { status: 'unsupported' | 'owner_only' | 'no_permission' | 'shared_adopt' | 'changed' | 'disband_failed' | 'unavailable' };
 
 type CloseFailure = { kind: 'failed' | 'residual'; reason: string };
@@ -160,7 +160,12 @@ async function dismissOrdinaryGroup(args: DismissRequest): Promise<DismissResult
     return { status: 'disband_failed' };
   }
   const workingDirs = targets.map(workingDirOf).filter((dir): dir is string => !!dir);
-  return { status: 'dismissed', workingDirs: [...new Set(workingDirs)], ordinaryGroup: true };
+  return {
+    status: 'dismissed',
+    workingDirs: [...new Set(workingDirs)],
+    closedSessionCount: targets.length,
+    ordinaryGroup: true,
+  };
 }
 
 /**
@@ -232,7 +237,11 @@ export async function dismissSessionGroup(args: DismissRequest): Promise<Dismiss
       removeSessionGroup(args.chatId);
       const workingDirs = [live?.workingDir ?? session.workingDir, ...others.map(workingDirOf)]
         .filter((dir): dir is string => !!dir);
-      return { status: 'dismissed', workingDirs: [...new Set(workingDirs)] };
+      return {
+        status: 'dismissed',
+        workingDirs: [...new Set(workingDirs)],
+        closedSessionCount: others.length + (closed.alreadyClosed ? 0 : 1),
+      };
     });
   } catch (err) {
     logger.warn(`[dismiss] group preserved or deletion unconfirmed: ${err}`);

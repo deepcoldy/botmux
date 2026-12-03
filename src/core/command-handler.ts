@@ -3028,7 +3028,13 @@ export async function handleCommand(
           try {
             const offers = await offerWorktreeCleanup(appId, result.workingDirs);
             await sendUserMessage(appId, message.senderId,
-              buildDismissReceiptCard({ offers, invokerOpenId: message.senderId, ordinaryGroup: result.ordinaryGroup, loc }), 'interactive');
+              buildDismissReceiptCard({
+                offers,
+                closedSessionCount: result.closedSessionCount,
+                invokerOpenId: message.senderId,
+                ordinaryGroup: result.ordinaryGroup,
+                loc,
+              }), 'interactive');
           } catch (err) { logger.warn(`[dismiss] private receipt failed: ${err}`); }
         } else if (result.status === 'confirm') {
           await sessionReply(rootId, buildDismissConfirmCard({
