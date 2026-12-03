@@ -324,27 +324,7 @@ function main() {
     try {
       run(root, 'ditto', [appDir, join(dmgStaging, 'Botmux.app')]);
       symlinkSync('/Applications', join(dmgStaging, 'Applications'));
-      createDmgWithRetry({
-        dmgPath,
-        stagingDir: dmgStaging,
-        runHdiutilCreate: (args) => {
-          const result = spawnSync('hdiutil', args, { cwd: root, encoding: 'utf-8' });
-          // Forward hdiutil's own progress/error output so it stays in the CI log.
-          if (result.stdout) process.stdout.write(result.stdout);
-          if (result.stderr) process.stderr.write(result.stderr);
-          return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '', error: result.error };
-        },
-        cleanupBetweenRetries: () => {
-          // Scope to the volume name and target DMG this job owns; never detach
-          // arbitrary images or touch mounts unrelated to this build.
-          spawnSync('hdiutil', ['detach', '/Volumes/Botmux', '-force'], { stdio: 'ignore' });
-          rmSync(dmgPath, { force: true });
-        },
-        sleep: (ms) => spawnSync('sleep', [String(Math.max(1, Math.round(ms / 1000)))], { stdio: 'ignore' }),
-        // Surface each retry in the CI log so the bounded retry is observable
-        // when the transient contention actually fires on a macOS runner.
-        log: (message) => console.log(message),
-      });
+      createDmgWithRetry(buildDmgRetryOptions({ root, dmgPath, stagingDir: dmgStaging }));
     } catch (error) {
       rmSync(dmgStaging, { recursive: true, force: true });
       fail(error?.message ?? String(error));
@@ -454,6 +434,7 @@ function mb(bytes) {
 // once. See issue #4506 (arm64 and x64 DMG builds both hit it in CI).
 export const DMG_CREATE_MAX_ATTEMPTS = 3;
 export const DMG_CREATE_RETRY_DELAY_MS = [2_000, 5_000];
+export const DMG_VOLUME_NAME = 'Botmux';
 
 export function isTransientHdiutilBusy(output) {
   return /resource busy/i.test(String(output ?? ''));
@@ -522,6 +503,110 @@ export function createDmgWithRetry(options) {
     sleep?.(delayMs);
   }
   throw new Error('createDmgWithRetry: unreachable');
+}
+
+// Ownership-scoped retry cleanup.
+//
+// `hdiutil create -volname Botmux` mounts its temporary image at
+// /Volumes/Botmux; if that path is already taken by a mount that predates this
+// build (a user's mounted Botmux installer, another checkout packaging at the
+// same time), macOS puts this attempt's mount at /Volumes/Botmux 1. A fixed
+// `hdiutil detach /Volumes/Botmux -force` would then eject a mount this build
+// does not own and miss the mount it does own. We snapshot the Botmux-family
+// mount points immediately before each attempt and, after a busy failure,
+// detach only mount points that appeared during that attempt: a temporal
+// ownership proof that needs no macOS-specific image-path guessing.
+export function parseHdiutilInfoMountPoints(infoOutput) {
+  const mountPoints = [];
+  for (const line of String(infoOutput ?? '').split('\n')) {
+    const idx = line.indexOf('/Volumes/');
+    if (idx === -1) continue;
+    const mountPoint = line.slice(idx).trim();
+    if (mountPoint && !mountPoints.includes(mountPoint)) mountPoints.push(mountPoint);
+  }
+  return mountPoints;
+}
+
+function escapeRegExpLiteral(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function isDmgVolumeMountPoint(mountPoint, volumeName = DMG_VOLUME_NAME) {
+  const base = `/Volumes/${volumeName}`;
+  if (mountPoint === base) return true;
+  // macOS suffixes a colliding mount name with " 1", " 2", ...
+  return new RegExp(`^${escapeRegExpLiteral(base)} \\d+$`).test(mountPoint);
+}
+
+export function selectAttemptOwnedMounts(beforeMountPoints, afterMountPoints, volumeName = DMG_VOLUME_NAME) {
+  const before = new Set(beforeMountPoints);
+  return afterMountPoints.filter(
+    (mountPoint) => isDmgVolumeMountPoint(mountPoint, volumeName) && !before.has(mountPoint),
+  );
+}
+
+export function detachAttemptOwnedMounts({
+  beforeMountPoints,
+  afterMountPoints,
+  volumeName = DMG_VOLUME_NAME,
+  detach,
+}) {
+  const owned = selectAttemptOwnedMounts(beforeMountPoints, afterMountPoints, volumeName);
+  for (const mountPoint of owned) detach(mountPoint);
+  return owned;
+}
+
+function listDmgVolumeMountPoints(volumeName) {
+  const result = spawnSync('hdiutil', ['info'], { encoding: 'utf-8' });
+  if (result.status !== 0) return [];
+  return parseHdiutilInfoMountPoints(result.stdout).filter((mountPoint) =>
+    isDmgVolumeMountPoint(mountPoint, volumeName));
+}
+
+/**
+ * Build the production injected dependencies for createDmgWithRetry.
+ * Extracted as an exported factory so the real spawn/log/cleanup wiring and
+ * the mount-ownership boundary are behavior-tested without running main() or
+ * needing macOS.
+ */
+export function buildDmgRetryOptions({ root, dmgPath, stagingDir, volumeName = DMG_VOLUME_NAME }) {
+  // Mount points present immediately before the current attempt; the runner
+  // wrapper refreshes this snapshot on every attempt.
+  const mountPointsBeforeAttempt = new Set();
+  return {
+    dmgPath,
+    stagingDir,
+    volumeName,
+    runHdiutilCreate: (args) => {
+      mountPointsBeforeAttempt.clear();
+      for (const mountPoint of listDmgVolumeMountPoints(volumeName)) {
+        mountPointsBeforeAttempt.add(mountPoint);
+      }
+      const result = spawnSync('hdiutil', args, { cwd: root, encoding: 'utf-8' });
+      // Forward hdiutil's own progress/error output so it stays in the CI log.
+      if (result.stdout) process.stdout.write(result.stdout);
+      if (result.stderr) process.stderr.write(result.stderr);
+      return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '', error: result.error };
+    },
+    cleanupBetweenRetries: () => {
+      const afterMountPoints = listDmgVolumeMountPoints(volumeName);
+      detachAttemptOwnedMounts({
+        beforeMountPoints: [...mountPointsBeforeAttempt],
+        afterMountPoints,
+        volumeName,
+        detach: (mountPoint) => {
+          spawnSync('hdiutil', ['detach', mountPoint, '-force'], { stdio: 'ignore' });
+        },
+      });
+      // The target DMG is always owned by this job; remove a partial image so
+      // the next attempt starts clean (hdiutil -ov would overwrite anyway).
+      rmSync(dmgPath, { force: true });
+    },
+    sleep: (ms) => spawnSync('sleep', [String(Math.max(1, Math.round(ms / 1000)))], { stdio: 'ignore' }),
+    // Surface each retry in the CI log so the bounded retry is observable
+    // when the transient contention actually fires on a macOS runner.
+    log: (message) => console.log(message),
+  };
 }
 
 function run(root, cmd, argv, opts = {}) {
