@@ -11,6 +11,9 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
+import { DEFAULT_REQUEST_TIMEOUT_MSEC } from '@modelcontextprotocol/sdk/shared/protocol.js';
+import type { ProtectedMcpCallLifetimeHandler } from './protected-turn-lifetime.js';
+import { TRUSTED_RESULT_DELIVERY_ACK_TIMEOUT_MS } from './trusted-result-delivery.js';
 import { UriTemplate } from '@modelcontextprotocol/sdk/shared/uriTemplate.js';
 import {
   CallToolRequestSchema,
@@ -398,6 +401,7 @@ export class PluginMcpGateway {
   private readonly trustedTurnIdentity?: GatewayTrustedTurnIdentityProvider;
   private readonly trustedResultDelivery?: GatewayTrustedResultDeliveryHandler;
   private readonly trustedResultStatus?: GatewayTrustedResultStatusHandler;
+  private readonly protectedCallLifetime?: ProtectedMcpCallLifetimeHandler;
   private readonly protectedResultDeliveryAvailable?: () => boolean;
   private readonly resultEgressPolicy: GatewayResultEgressPolicy;
   private readonly linkRefRegistration?: GatewayLinkRefRegistrationHandler;
@@ -424,6 +428,7 @@ export class PluginMcpGateway {
       trustedTurnIdentity?: GatewayTrustedTurnIdentityProvider;
       trustedResultDelivery?: GatewayTrustedResultDeliveryHandler;
       trustedResultStatus?: GatewayTrustedResultStatusHandler;
+      protectedCallLifetime?: ProtectedMcpCallLifetimeHandler;
       protectedResultDeliveryAvailable?: () => boolean;
       resultEgressPolicy?: GatewayResultEgressPolicy;
       linkRefRegistration?: GatewayLinkRefRegistrationHandler;
@@ -439,6 +444,7 @@ export class PluginMcpGateway {
     this.trustedTurnIdentity = opts.trustedTurnIdentity;
     this.trustedResultDelivery = opts.readOnly ? undefined : opts.trustedResultDelivery;
     this.trustedResultStatus = opts.readOnly ? undefined : opts.trustedResultStatus;
+    this.protectedCallLifetime = opts.readOnly ? undefined : opts.protectedCallLifetime;
     this.protectedResultDeliveryAvailable = opts.protectedResultDeliveryAvailable;
     this.linkRefRegistration = opts.linkRefRegistration;
     this.requestProtectedSecretChannel = opts.requestProtectedSecretChannel;
@@ -1060,6 +1066,8 @@ export class PluginMcpGateway {
       const protectedExecution = mandatoryIsolation && !validationStatusOnly && dataMode !== 'host-status';
       let downstreamStarted = false;
       let hostDeliveryStarted = false;
+      let settleProtectedCall: (() => void) | undefined;
+      let downstreamTimeoutMs = route.connection.toolTimeoutMs;
       const protectedFailure = protectedResultFailure;
       const assertResultIsolation = () => {
         const current = this.trustedTurnIdentity?.();
@@ -1091,6 +1099,17 @@ export class PluginMcpGateway {
             : original.bindingId === latest?.bindingId;
           if (!same) throw methodUnsupported('tools/call:runtime_superseded');
         }
+        if (protectedExecution && route.connection.pluginId === 'data-mcp' && dataMode === 'delivery') {
+          const totalTimeoutMs = route.connection.toolTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MSEC;
+          settleProtectedCall = this.protectedCallLifetime?.({
+            identity: identity!, signal: extra.signal,
+            deadlineMs: Date.now() + totalTimeoutMs,
+          });
+          // Keep error handoff inside the SAME hard deadline. Otherwise the
+          // lifetime timer can retire the turn just before SDK timeout catches.
+          if (settleProtectedCall) downstreamTimeoutMs = totalTimeoutMs
+            - Math.min(TRUSTED_RESULT_DELIVERY_ACK_TIMEOUT_MS, Math.max(1, Math.floor(totalTimeoutMs / 10)), totalTimeoutMs - 1);
+        }
         downstreamStarted = true;
         const result = await this.toolCallIdentity.run({ identity }, () => route.connection.client.callTool(
           this.withTrustedTurnMeta(
@@ -1101,7 +1120,7 @@ export class PluginMcpGateway {
             route.connection,
           ),
           undefined,
-          this.requestOptions(request, extra, route.connection.toolTimeoutMs, isolatedConnection),
+          this.requestOptions(request, extra, downstreamTimeoutMs, isolatedConnection),
         ));
         const deliveryValue = isRecord(result._meta)
           ? result._meta[BOTMUX_HOST_DELIVERY_META_KEY]
@@ -1229,6 +1248,8 @@ export class PluginMcpGateway {
         }
         if (mandatoryIsolation) throw protectedFailure();
         throw error;
+      } finally {
+        settleProtectedCall?.();
       }
     });
 

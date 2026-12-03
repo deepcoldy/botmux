@@ -425,6 +425,7 @@ import type {
   GatewayTrustedResultDeliveryHandler,
 } from './core/plugins/mcp/gateway.js';
 import { protectedResultEgressPolicy } from './core/plugins/mcp/result-egress-policy.js';
+import { ProtectedMcpTurnLifetime } from './core/plugins/mcp/protected-turn-lifetime.js';
 import {
   awaitTrustedResultDeliveryAck,
   consumeTrustedResultDeliverySources,
@@ -3493,6 +3494,7 @@ function stopSessionProtectedHttpEgressHost(): void {
 }
 
 function stopSessionMcpGatewayHost(): void {
+  if (typeof protectedMcpTurnLifetime !== 'undefined') protectedMcpTurnLifetime.clear();
   stopSessionProtectedHttpEgressHost();
   const host = sessionMcpGatewayHost;
   sessionMcpGatewayHost = null;
@@ -3753,6 +3755,10 @@ async function startAndRecordSessionMcpGatewayHost(sessionId: string): Promise<v
       },
     } } : {}),
     trustedResultDelivery: deliverPluginResultThroughHost,
+    protectedCallLifetime: call => {
+      if (!isClaudeFamilyCli() || lastInitConfig?.adoptMode === true || lastInitConfig?.protectedResults !== true) return undefined;
+      return protectedMcpTurnLifetime.begin(call);
+    },
     ...(lastInitConfig?.protectedResults === true ? {
       resultEgressPolicy: protectedResultEgressPolicy(true, lastInitConfig.protectedResultTools),
       protectedResultDeliveryAvailable: () => protectedResultProfileAvailable({
@@ -10638,6 +10644,9 @@ function releaseActiveTurnAuthority(
     && typeof activeTurnAuthority?.snapshot === 'function'
     ? activeTurnAuthority.snapshot()
     : undefined;
+  if (currentActive && typeof protectedMcpTurnLifetime !== 'undefined'
+    && typeof isDeferrableAuthorityReleaseReason === 'function' && isDeferrableAuthorityReleaseReason(reason)
+    && protectedMcpTurnLifetime.holds(currentActive.turnId, currentActive.dispatchAttempt)) return false;
   if (currentActive
     && typeof isDeferrableAuthorityReleaseReason === 'function'
     && isDeferrableAuthorityReleaseReason(reason)
@@ -10650,6 +10659,9 @@ function releaseActiveTurnAuthority(
     ? activeTurnAuthority.releaseExact(exact)
     : activeTurnAuthority.clear();
   if (!released) return false;
+  if (released.turnId && typeof protectedMcpTurnLifetime !== 'undefined') {
+    protectedMcpTurnLifetime.revoke(released.turnId, released.dispatchAttempt);
+  }
   if (typeof backgroundAuthorityHold !== 'undefined') {
     backgroundAuthorityHold.clearIfOwner(released.turnId, released.dispatchAttempt);
   }
@@ -10682,6 +10694,11 @@ function currentGatewayTrustedTurnIdentity(): GatewayTrustedTurnIdentity {
     ...(currentBotmuxLinkRefMode ? { linkRefMode: currentBotmuxLinkRefMode } : {}),
   };
 }
+
+const protectedMcpTurnLifetime = new ProtectedMcpTurnLifetime({
+  currentIdentity: currentGatewayTrustedTurnIdentity,
+  onStop: event => log(`[mcp-delivery] call settled turn=${event.turnId.slice(0, 16)} attempt=${event.dispatchAttempt ?? '-'} reason=${event.reason}`),
+});
 
 function publishSandboxRelayCapability(opts: { failClosed?: boolean; contractGranted?: true } = {}): boolean {
   const daemonIpcPort = parseDaemonIpcPort(process.env.BOTMUX_DAEMON_IPC_PORT);
@@ -52814,6 +52831,15 @@ function emitTurnTerminal(
 ): void {
   if (!sessionId || !turnId) return;
   if (workerSessionEventScope && !workerSessionEventScope.ownsExecutionEvent(turnId, dispatchAttempt)) return;
+  if (typeof protectedMcpTurnLifetime !== 'undefined') {
+    const resume = () => emitTurnTerminal(
+      turnId, status, errorCode, dispatchAttempt, outputDisposition, retryable, completedAtMs,
+      errorDetail, continuationFailure, providerTiming, composerRefusal, mergedTurnMeta, remoteMeta,
+    );
+    if (status === 'completed' && protectedMcpTurnLifetime.deferTerminal(turnId, dispatchAttempt,
+      workerSessionEventScope ? workerSessionEventScope.bind(resume) : resume)) return;
+    if (status !== 'completed') protectedMcpTurnLifetime.revoke(turnId, dispatchAttempt);
+  }
   if (traexQuotaPending?.turnId === turnId) traexQuotaPending = undefined;
   if (traexModelAccessSwitchNotice?.action.turnId === turnId) traexModelAccessSwitchNotice = undefined;
   if (typeof localPassthroughTurnTracker !== 'undefined') localPassthroughTurnTracker.drop(turnId, dispatchAttempt);

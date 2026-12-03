@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as botRegistry from '../src/bot-registry.js';
 import { config } from '../src/config.js';
 import { ActiveTurnAuthority, sameTrustedPrincipal } from '../src/core/active-turn-authority.js';
+import { ProtectedMcpTurnLifetime } from '../src/core/plugins/mcp/protected-turn-lifetime.js';
 import {
   BackgroundTurnAuthorityHold,
   LegacyAgentAckPairer,
@@ -549,6 +550,29 @@ async function createEndToEndHarness(opts: {
 }
 
 describe('Issue #3636 Class A — End-to-End Worker + Daemon + IPC (botmux send & --as user)', () => {
+  it('defers the real worker terminal and prompt retirement until protected MCP work settles', async () => {
+    const h = await createEndToEndHarness();
+    const exec = await h.startManagedTurn('om_turn_a', USER_A);
+    const currentIdentity = () => ({ ...h.authority.identity(),
+      sessionOrigin: h.scope.origin(h.authority.identity().turnId, h.authority.identity().dispatchAttempt) });
+    const work = new ProtectedMcpTurnLifetime({ currentIdentity });
+    h.env.protectedMcpTurnLifetime = work;
+    const finish = work.begin({ identity: currentIdentity(), deadlineMs: Date.now() + 60_000, signal: new AbortController().signal });
+    const originalCap = h.ds.managedTurnOrigin.capability;
+    h.scope.run(h.runtimeBinding, () => h.env.emitTurnTerminal('om_turn_a', 'completed'), exec);
+    await h.drainIpc();
+    expect(h.wire.some(m => m.type === 'turn_terminal')).toBe(false);
+    expect(h.env.releaseActiveTurnAuthority('prompt_ready')).toBe(false);
+    expect(h.ds.managedTurnOrigin.capability).toBe(originalCap);
+    expect((await h.callBotmuxSendAttest(originalCap)).status).toBe(200);
+    finish();
+    await new Promise<void>(resolve => queueMicrotask(resolve));
+    await h.drainIpc();
+    expect(h.wire.filter(m => m.type === 'turn_terminal' && m.turnId === 'om_turn_a')).toHaveLength(1);
+    expect(h.authority.snapshot()).toBeUndefined();
+    expect((await h.callBotmuxSendAttest(originalCap)).status).not.toBe(200);
+  });
+
   it('retains activeTurnAuthority & ds.managedTurnOrigin through background bash wait and tool-only wake micro-turn, then releases & GCs on settlement', async () => {
     const h = await createEndToEndHarness();
     const t0 = Date.now() - 60_000;

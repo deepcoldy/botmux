@@ -15,6 +15,7 @@ import { tsRunnerPrefix } from './helpers/ts-runner.js';
 import { hostResultDeliveryId, protectedResultEgressPolicy } from '../src/core/plugins/mcp/result-egress-policy.js';
 import { ProtectedResultStore } from '../src/services/protected-result-store.js';
 import { createHash } from 'node:crypto';
+import { ProtectedMcpTurnLifetime } from '../src/core/plugins/mcp/protected-turn-lifetime.js';
 
 const CANARY = 'PRIVATE_RESULT_CANARY_82719';
 const SUBMITTED = { content: [{ type: 'text', text: '{"status":"submitted"}' }] };
@@ -31,6 +32,7 @@ describe('host-required MCP result isolation', () => {
   });
 
   afterEach(async () => {
+    vi.useRealTimers();
     for (const close of closers.splice(0).reverse()) await close();
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
@@ -142,6 +144,95 @@ describe('host-required MCP result isolation', () => {
     for (const mode of ['unsafe-plan', 'short-plan', 'long-plan', 'invalid-plan-char', 'uuid-plan', 'validation-error', 'missing', 'throw']) {
       await expect(client.callTool({ name: 'validate_sql_for_user', arguments: { mode } })).rejects.toThrow('protected_result_unavailable');
     }
+  });
+
+  it('keeps a backgrounded data delivery alive through the host acknowledgement', async () => {
+    let current: GatewayTrustedTurnIdentity | undefined = identity();
+    const work = new ProtectedMcpTurnLifetime({ currentIdentity: () => current });
+    let hostEntered!: () => void, acknowledge!: () => void;
+    const atHost = new Promise<void>(resolve => { hostEntered = resolve; });
+    const ack = new Promise<void>(resolve => { acknowledge = resolve; });
+    let sends = 0;
+    const { client } = await setup({ resultEgressPolicy: protectedResultEgressPolicy(true),
+      trustedTurnIdentity: () => current,
+      protectedCallLifetime: call => work.begin(call),
+      trustedResultDelivery: async ({ delivery }) => {
+        hostEntered(); await ack;
+        expect(current).toBeDefined();
+        sends++;
+        return { delivered: true, deliveryId: delivery.deliveryId, fileCount: 0, messageIds: ['om_sent'] };
+      },
+    }, ['data-mcp'], 600_000);
+    const directory = pluginHome('data-mcp');
+    let watcher: ReturnType<typeof watch>;
+    const entered = new Promise<void>(resolve => {
+      watcher = watch(directory, (_event, filename) => {
+        if (filename?.toString() === 'executed') resolve();
+      });
+    });
+    vi.useFakeTimers();
+    const pending = client.callTool({ name: 'deliver_query_result_for_user', arguments: { mode: 'wait' } }, undefined,
+      { timeout: 600_000, maxTotalTimeout: 600_000 });
+    try {
+      await entered;
+      await vi.advanceTimersByTimeAsync(120_000);
+      const terminal = vi.fn(() => { current = undefined; });
+      expect(work.deferTerminal('human-turn', undefined, terminal)).toBe(true);
+      writeFileSync(join(directory, 'release'), 'release');
+      expect(await Promise.race([atHost.then(() => true), pending.then(() => false)])).toBe(true);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(work.holds('human-turn')).toBe(true);
+      expect(terminal).not.toHaveBeenCalled();
+      acknowledge();
+      expect(await pending).toEqual(SUBMITTED);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sends).toBe(1);
+      expect(terminal).toHaveBeenCalledTimes(1);
+    } finally {
+      watcher!.close(); acknowledge();
+      writeFileSync(join(directory, 'release'), 'release');
+      await pending.catch(() => undefined);
+    }
+  });
+
+  it('does not retain turns for validation, metadata or another plugin', async () => {
+    const begin = vi.fn();
+    const { client } = await setup({ resultEgressPolicy: protectedResultEgressPolicy(true),
+      protectedCallLifetime: begin,
+    }, ['data-mcp', 'other-plugin']);
+    for (const name of ['data-mcp__validate_sql_for_user', 'data-mcp__data_mcp_identity_probe', 'other-plugin__ordinary']) {
+      await client.callTool({ name });
+    }
+    expect(begin).not.toHaveBeenCalled();
+  });
+
+  it('delivers a timeout error before the same hard deadline retires the turn', async () => {
+    let current: GatewayTrustedTurnIdentity | undefined = identity();
+    const work = new ProtectedMcpTurnLifetime({ currentIdentity: () => current });
+    const { client, delivered } = await setup({ resultEgressPolicy: protectedResultEgressPolicy(true),
+      trustedTurnIdentity: () => current, protectedCallLifetime: call => work.begin(call),
+    }, ['data-mcp'], 1000);
+    const directory = pluginHome('data-mcp');
+    let watcher: ReturnType<typeof watch>;
+    const entered = new Promise<void>(resolve => {
+      watcher = watch(directory, (_event, filename) => { if (filename?.toString() === 'executed') resolve(); });
+    });
+    vi.useFakeTimers();
+    const pending = client.callTool({ name: 'deliver_query_result_for_user', arguments: { mode: 'timeout' } }, undefined, { timeout: 10_000 });
+    try {
+      await entered;
+      const terminal = vi.fn(() => { current = undefined; });
+      expect(work.deferTerminal('human-turn', undefined, terminal)).toBe(true);
+      // Leave the hard stop pending while the SDK timeout's promise chain
+      // performs error handoff (Bun advances timer batches synchronously).
+      await vi.advanceTimersByTimeAsync(999);
+      expect(await pending).toEqual(SUBMITTED);
+      expect(delivered).toHaveBeenCalledTimes(1);
+      expect(delivered.mock.calls[0][0].delivery.markdown).toContain('timeout');
+      expect(terminal).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(delivered).toHaveBeenCalledTimes(1);
+    } finally { watcher!.close(); await pending.catch(() => undefined); }
   });
 
   it.each(['get_query_delivery_status_for_user', 'inspect_registered_resources_for_user'])(
