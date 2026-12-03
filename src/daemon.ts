@@ -160,6 +160,7 @@ import { settleTurnReplyCards, sweepInterruptedReplyCards } from './core/turn-re
 import { resolveBrowserTargets, detectRunningBrowsers } from './core/browser-restart.js';
 import { countHostOverload } from './im/lark/card-handler.js';
 import { startOncallHandoffRecovery } from './im/lark/oncall-group.js';
+import { startOncallImprovement } from './services/oncall-improvement/runtime.js';
 import { startOwnerGroupFollow } from './services/owner-group-follow-runtime.js';
 import { startMaintenance, stopMaintenance, globalInstallUpdateLockTarget } from './core/maintenance.js';
 import { createBotmuxUpdateNotifier, buildBotmuxUpdateNoticeCard } from './core/botmux-update-notify.js';
@@ -40293,6 +40294,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   // 文档订阅恢复 + 评论轮询：都是主动调飞书文档 API 的路径。apiOnly（core-only）
   // bot 从不连飞书，且其合成身份不会有真实文档订阅——整块跳过，否则非 pristine
   // dataDir 上的遗留订阅会让「无飞书连接」的 bot 每 5 秒主动打飞书。
+  const oncallImprovement = startOncallImprovement(cfg.larkAppId, config.session.dataDir);
   const ownerGroupFollower = cfg.apiOnly ? undefined : startOwnerGroupFollow(cfg.larkAppId, config.session.dataDir);
   let docCommentPollTimer: ReturnType<typeof setInterval> | undefined;
   const stopOncallHandoffRecovery = cfg.apiOnly ? undefined : startOncallHandoffRecovery(cfg.larkAppId);
@@ -41975,6 +41977,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     stopCliRuntimeUpdateMonitor();
     v3ProgressCardManager.close();
     clearInterval(maintenanceHeartbeat);
+    oncallImprovement?.stop();
     ownerGroupFollower?.stop();
     clearInterval(docCommentPollTimer);
     stopOncallHandoffRecovery?.();
@@ -42293,6 +42296,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     clearInterval(grantExpirySweepTimer);
     clearInterval(bytedcliRenewalTimer);
     stopAllMeegoPollers();
+    oncallImprovement?.stop();
     ownerGroupFollower?.stop();
     clearInterval(docCommentPollTimer);
     stopOncallHandoffRecovery?.();

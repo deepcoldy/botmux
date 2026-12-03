@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
 import { resolveCommand } from './registry.js';
 import { BOTMUX_SHELL_HINTS } from './shared-hints.js';
-import { TMUX_INITIAL_PROMPT_ARG_BUDGET, type CliAdapter, type PtyHandle, type StructuredBridgeSpec } from './types.js';
+import type { CliAdapter, PtyHandle, StructuredBridgeSpec } from './types.js';
 
 import { busyProbeRegion } from '../../utils/busy-probe.js';
 import { stripAnsiScreenText } from '../../utils/idle-detector.js';
@@ -15,11 +15,41 @@ import { readCursorInputMarker, type CodexBridgeEvent } from '../../services/cod
 import { builtinPluginDirForSession } from '../../skills/workflow-node-plugin-dir.js';
 import { builtinSkillsOffered } from '../../skills/injection-mode.js';
 
-/** PTYs that have already received a writeInput. The first write lands while
- *  cursor-agent's TUI is still doing its startup render, so it needs a longer
+/** PTYs that have already received a writeInput. A first write that may land
+ *  while cursor-agent's TUI is still doing its startup render needs a longer
  *  settle + throttle than later writes. Tracked by identity so the warmup state
  *  is shared across adapter instances. Mirrors claude-code's first-write guard. */
 const cursorFirstWriteSeen = new WeakSet<PtyHandle>();
+
+/** Does the backend's own screen show Cursor's composer (idle, or busy with an
+ *  argv-baked opening turn) right now, i.e. is the startup render over? The
+ *  worker normally flushes the opening input only after this readyPattern,
+ *  but its first-prompt hard timeout writes regardless; only such an
+ *  unconfirmed first write still needs the startup settle. Backends without
+ *  a screen capture (raw PTY) count as unconfirmed. */
+async function cursorComposerOnScreen(pty: PtyHandle): Promise<boolean> {
+  let screen: string | undefined;
+  try {
+    screen = pty.captureViewportAsync ? await pty.captureViewportAsync() : pty.captureCurrentScreen?.();
+  } catch {
+    return false;
+  }
+  return !!screen && CURSOR_READY_COMPOSER.test(busyProbeRegion(screen, 'cursor'));
+}
+
+/** UTF-8 budget for an opening prompt baked into cursor-agent's launch argv.
+ *  The shared `TMUX_INITIAL_PROMPT_ARG_BUDGET` (8 KB) was sized for the
+ *  old inline tmux command; botmux's Lark envelope alone (routing, skill
+ *  catalog, sender/attachments blocks; mostly CJK at 3 bytes a character)
+ *  already puts ordinary opening prompts at 10–19 KB, so under it every one
+ *  of them was typed. Every launch layer — the private pane-launch file,
+ *  `/usr/bin/env`, the session-scope `sh` and `systemd-run --scope` (which
+ *  also copies the command line into the scope's description), bwrap, the
+ *  cursor-agent shell wrappers — hands the prompt on as its own argv element,
+ *  so the binding limit is Linux's MAX_ARG_STRLEN: through that chain a
+ *  131071-byte argument still arrives intact and 131072 fails to exec.
+ *  64 KiB keeps half of it in reserve. */
+export const CURSOR_INITIAL_PROMPT_ARG_BUDGET = 64 * 1024;
 
 /** botmux ships its built-in skills as a plugin here and injects it per-session via
  *  `--plugin-dir` (see buildArgs). Kept out of the global `~/.cursor/skills` so a
@@ -221,13 +251,14 @@ export function createCursorAdapter(pathOverride?: string): CliAdapter {
     },
 
     // Cursor accepts a positional prompt and does not hand it to the TUI until
-    // authentication and startup have completed. Keep short opening turns on
-    // that path: writing them to the PTY after the worker's bounded startup
+    // authentication and startup have completed. Keep opening turns on that
+    // path: writing them to the PTY after the worker's bounded startup
     // timeout can otherwise feed the prompt into a still-active browser-login
-    // flow. Over-limit prompts defer to the post-start queue, which waits for
-    // readyPattern (composer mounted) before typing.
+    // flow, and typing a ~100-line prompt line by line takes 15–30 s before
+    // Cursor even opens the chat. Over-budget prompts defer to the post-start
+    // queue, which waits for readyPattern (composer mounted) before typing.
     passesInitialPromptViaArgs: true,
-    maxInitialPromptArgBytes: TMUX_INITIAL_PROMPT_ARG_BUDGET,
+    maxInitialPromptArgBytes: CURSOR_INITIAL_PROMPT_ARG_BUDGET,
 
     buildSessionRenameCommand: (title) => `/rename ${title}`,
 
@@ -275,12 +306,17 @@ export function createCursorAdapter(pathOverride?: string): CliAdapter {
       };
       const emitEnter = () => (useKeys ? pty.sendSpecialKeys!('Enter') : pty.write('\r'));
 
-      const isFirstWrite = !cursorFirstWriteSeen.has(pty);
-      if (isFirstWrite) {
+      // Typing pace is 30 ms a line once Cursor's composer is up: 80 ms on a
+      // ~100-line opening prompt cost 13–17 s of pure waiting. A first write
+      // whose composer is not confirmed on screen keeps the startup settle and
+      // the slower pace.
+      let warmup = false;
+      if (!cursorFirstWriteSeen.has(pty)) {
         cursorFirstWriteSeen.add(pty);
-        await delay(200);
+        warmup = !(await cursorComposerOnScreen(pty));
+        if (warmup) await delay(200);
       }
-      const throttleMs = isFirstWrite ? 80 : 30;
+      const throttleMs = warmup ? 80 : 30;
       const tick = () => delay(throttleMs);
 
       const lines = content.split('\n');
